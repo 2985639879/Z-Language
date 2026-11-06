@@ -1,0 +1,21 @@
+module main;
+
+import std.io;
+
+// 代码体积基准程序：无泛型/无 dyn/无错误集的功能相近对照（控制组）。
+
+fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+fn twice(a: i32) -> i32 {
+    return add(a, a);
+}
+
+fn main() -> !void {
+    let a = add(1, 2);
+    let b = twice(3);
+    io.print_int(a as i64);
+    io.print_int(b as i64);
+    io.println(" g_baseline");
+}

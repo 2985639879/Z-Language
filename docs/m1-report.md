@@ -23,13 +23,13 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **996 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **999 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 正向端到端 | `sh tests/run.sh` | **19/19**，stdout 与 `.expected` 逐字节一致 |
 | 负向（编译器必须拒绝） | `sh tests/run.sh` | **37/37**，退出码 1 + 预期诊断码 |
 | 标准库自测 | `./z test std` | 5 passed（`#[test]` 路径） |
-| 格式化门禁 | `tools/fmt_check.sh` | 78 文件 canonical + 幂等 + **format→parse** 门禁 |
+| 格式化门禁 | `tools/fmt_check.sh` | 84 文件 canonical + 幂等 + **format→parse** 门禁 |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 见 §4，三方 hits/checksum 一致 |
 | 产物自包含 | `file $(z build …)` | `ELF 64-bit … statically linked` |
 
@@ -100,6 +100,17 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   方法体内再实例化；`dyn` 调用泛型方法 → E0706。
 - 消歧规则：`<` 词法相邻 + 平衡扫描 + 后接 `(`/`{`；`a < b`、`f < T > (x)` 保持比较。
 - 限制：部分显式+部分推断 → E0500；泛型方法作值/函数值 M3；`comptime N` 值参数、泛型 interface M2-7。
+
+## 4.8 M2-7 单态化预算与代码体积门禁（§5.4）
+
+- `z build --stats`：`monomorph: funcs=N aggregates=M methods=K total=T` + `C lines/C bytes`
+  （示例：`generics_explicit.z` → funcs=3 aggregates=4 methods=2 total=9）。
+- 预算：`--monomorph-budget N` > `z.pkg [compiler] monomorph_budget` > 默认 256；超限 `E0510`
+  （`9 instances > budget 2` 实测）。
+- 代码体积门禁：`benchmarks/code_size/` 6 个固定程序 + committed baseline（ReleaseSafe 静态 musl），
+  逐程序比较：≤5% OK、>5% REVIEW(exit 1)、>10% BLOCK(exit 1)；`--update-baseline` 需人工评审；
+  首次真实基线已入库（如 `g_funcs` 1,031,584 B / 241 C 行 / 7 实例），回归 +0.00% PASS。
+- 限制：单项目级预算（per-module 后续）；`z check/lint` 不跑预算；未做 ReleaseFast 体积对比。
 
 ## 5. 已实现 / 未实现（摘要）
 

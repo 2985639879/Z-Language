@@ -45,6 +45,9 @@ const usage_text =
     \\OPTIONS:
     \\    -o, --output <path>   output binary path (build)
     \\    -O <mode>             Debug | ReleaseSafe (default) | ReleaseFast
+    \\    --stats               print check-elimination / monomorphization statistics
+    \\    --monomorph-budget N  max monomorphized instances (default: z.pkg or 256)
+    \\    --ablate-checks       benchmark-only ablation (never ship)
     \\    --emit-c              keep and print the generated C file
     \\    --keep-c              keep the generated C file next to the binary
     \\
@@ -143,6 +146,16 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                 opts.keep_c = true;
             } else if (std.mem.eql(u8, a, "--stats")) {
                 opts.stats = true;
+            } else if (std.mem.eql(u8, a, "--monomorph-budget")) {
+                i += 1;
+                if (i >= rest.len) {
+                    try stderr.writeAll("z build: --monomorph-budget requires a number\n");
+                    return 2;
+                }
+                opts.monomorph_budget = std.fmt.parseInt(u32, rest[i], 10) catch {
+                    try stderr.print("z build: invalid monomorph budget '{s}'\n", .{rest[i]});
+                    return 2;
+                };
             } else if (std.mem.eql(u8, a, "--ablate-checks")) {
                 // §8.4.2 ablation study ONLY: disables runtime safety checks to
                 // measure overhead. Never use for release builds (§8.4.4).

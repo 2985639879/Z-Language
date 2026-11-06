@@ -1,0 +1,73 @@
+module main;
+
+import std.io;
+
+// 代码体积基准程序：两个具体错误集 + 穷尽 match。
+
+error FsError {
+    not_found
+    permission_denied
+}
+
+error ParseError {
+    bad_syntax
+    eof
+}
+
+fn open(which: i32) -> FsError!i32 {
+    if (which == 1) {
+        return error.not_found;
+    }
+    if (which == 2) {
+        return error.permission_denied;
+    }
+    return 1;
+}
+
+fn parse(n: i32) -> ParseError!i32 {
+    if (n == 0) {
+        return error.eof;
+    }
+    if (n == 9) {
+        return error.bad_syntax;
+    }
+    return 2;
+}
+
+fn fs_code(which: i32) -> i32 {
+    let v = open(which) catch |err| {
+        return match err {
+            .not_found => {
+                -1
+            }
+            .permission_denied => {
+                -2
+            }
+        };
+    };
+    return v;
+}
+
+fn parse_code(n: i32) -> i32 {
+    let v = parse(n) catch |err| {
+        return match err {
+            .eof => {
+                -4
+            }
+            .bad_syntax => {
+                -5
+            }
+        };
+    };
+    return v;
+}
+
+fn main() -> !void {
+    io.print_int(fs_code(0) as i64);
+    io.print_int(fs_code(1) as i64);
+    io.print_int(fs_code(2) as i64);
+    io.print_int(parse_code(1) as i64);
+    io.print_int(parse_code(0) as i64);
+    io.print_int(parse_code(9) as i64);
+    io.println(" g_errors");
+}

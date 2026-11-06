@@ -1,0 +1,44 @@
+module main;
+
+import std.io;
+
+// 代码体积基准程序：多泛型函数实例（i32 / i64 / f64 / str）。
+
+fn id<T>(x: T) -> T {
+    return x;
+}
+
+fn add_one<T: Numeric>(x: T) -> T {
+    return x + 1;
+}
+
+fn first<T>(items: []T) -> ?T {
+    if (@len(items) == 0) {
+        return null;
+    }
+    return items[0];
+}
+
+fn main() -> !void {
+    let a = id(1); // id$i32
+    let b = id("x"); // id$str
+    let c = id(2.5); // id$f64
+    let d: i64 = 7;
+    let e = id(d); // id$i64
+    let f = add_one(3); // add_one$i32
+    let g: i64 = 4;
+    let h = add_one(g); // add_one$i64
+    let xs = [3]i32{ 1, 2, 3 };
+    let m = first(xs[0..]); // first$i32
+
+    io.print_int(a as i64);
+    io.print_int(e);
+    io.print_int(f as i64);
+    io.print_int(h);
+    io.print_int(c as i64);
+    io.println(b);
+    if (m) |v| {
+        io.print_int(v as i64);
+    }
+    io.println(" g_funcs");
+}

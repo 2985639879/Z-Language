@@ -33,7 +33,7 @@
 | §4.5 | 可空类型 | ✅ | `?T`、`if |v|`、`orelse`、`.?`；隐式解包 E0401/E0402 |
 | §5.1–5.2 | 泛型单态化/语法 | ✅ | 泛型函数（M2-2）、泛型 struct/class/enum + 方法（M2-3）、**显式类型实参 turbofish / `Type<T>{...}` / `@sizeOf(T)` / 方法自身类型参数（M2-6，RFC-0007）**：多实例、去重、约束、E0509；未支持：`comptime N` 值参数、泛型 interface（M2-7） |
 | §5.3 | comptime | ⛔ | M1 不支持 `comptime` 块/反射（`@sizeOf` 内建除外），遇到报未实现 |
-| §5.4 | 单态化预算/代码体积门禁 | 🟡 | 等价实例化去重已实现并验证（函数/聚合 C 层各 1 份）；预算与体积门禁脚本 M3 |
+| §5.4 | 单态化预算/代码体积门禁 | ✅ | 等价实例化去重（C 层 1 份）；**预算 `monomorph_budget`（CLI/`z.pkg`/默认 256）超限 E0510（M2-7）**；**代码体积门禁 `benchmarks/code_size`（baseline；>5% REVIEW、>10% BLOCK）**；ReleaseFast 体积对比未做（M3） |
 | §6.1–6.4 | 错误处理 | 🟡 | `!T`/`!void`、逐行 try、catch、match；E0601/E0602/E0603；**具体错误集 `Set!T` + E0606/E0607/E0608（M2-1，RFC-0002）**；错误 payload 未实现（RFC-0003） |
 | §6.5 | 块级 try | ✅ | 纯脱糖；块内就地 catch E0602；与逐行 try 产物等价性用例在 `tests/` |
 | §6.6 | 错误收敛分层 | 🟡 | 边界层模式在 examples/std 中示范；自动化检查（L0004 `!T` 泛滥）M2 |
@@ -94,7 +94,7 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 | 验收项 | 命令 | 实测结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | 成功，`zig-out/bin/z` |
-| 编译器单测 | `zig build test` | 996 项通过（11 个模块，exit 0） |
+| 编译器单测 | `zig build test` | 999 项通过（11 个模块，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 零警告零错误 |
 | 正向端到端 | `sh tests/run.sh` | positive **25/25**，negative **37/37**，RESULT: PASS |
 | 格式化门禁 | `tools/fmt_check.sh` | 63 个文件 canonical + 两遍逐字节幂等 |
@@ -147,7 +147,7 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
   泛型 base 声明不产码，去重每实例 1 份。
 - std：新增 `std/collections.z`（`Box<T>`/`Pair<A,B>`）。
 - 验收：正向 **23/23**（新增 generic_aggregates/generic_enums e2e）、负向 **26/26**
-  （E0500/E0501/E0502 泛型聚合变体）、`zig build test` **996** 项、fmt 78 文件幂等（含 format→parse 门禁）。
+  （E0500/E0501/E0502 泛型聚合变体）、`zig build test` **999** 项、fmt 84 文件幂等（含 format→parse 门禁）。
 - 已知限制：turbofish / 显式类型实参 struct init（`Box<i32>{...}`）/ 方法自身类型参数 /
   comptime 值参数仍 E0500（M2-4）；泛型 interface 声明仍不支持。
 
@@ -189,5 +189,16 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
   泛型方法实例 + receiver 调用、turbofish 与推断共用同一 C 函数；dyn vtable 进一步按需。
 - fmt：turbofish/显式 init/`@sizeOf` 排版 + 消歧（与 parser 规则一致）+ ≈711 例属性矩阵。
 - 验收：正向 **25/25**、负向 **37/37**（新增 6 组 E0500/E0501/E0502/E0202）、`zig build test` 全绿、
-  fmt 78 文件 canonical + parseable；去重证据：`z_g_find_max_i32` 单一定义。
+  fmt 84 文件 canonical + parseable；去重证据：`z_g_find_max_i32` 单一定义。
 - 限制：部分显式+部分推断不支持（E0500）；泛型方法不能作值/不能 dyn 调用；`@sizeOf` 裸标识符按类型优先。
+
+## 附 9：M2-7（2026-11-06）— 单态化预算与代码体积门禁（§5.4）
+
+- `z build --stats` 新增 `monomorph: funcs/aggregates/methods/total` 与 `C bytes`；
+  `--monomorph-budget N`、`z.pkg [compiler] monomorph_budget`、默认 256；超限 → E0510。
+- `benchmarks/code_size/`：6 个固定程序 + committed baseline（-O ReleaseSafe、静态 musl），
+  门禁 Δ≤5% OK、>5% REVIEW(exit 1)、>10% BLOCK(exit 1)；`--update-baseline` 需人工评审；
+  首次基线（二进制字节/C 行/实例数）已入库，回归 +0.00% PASS。
+- 实例统计示例：`generics_explicit.z` → `funcs=3 aggregates=4 methods=2 total=9`；
+  `--monomorph-budget 2` 触发 E0510（真实输出）。
+- 限制：baseline 绑定工具链/平台/构建模式；C lines/实例数仅归因；未做 ReleaseFast 体积对比。

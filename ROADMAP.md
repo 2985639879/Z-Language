@@ -17,7 +17,8 @@
 - [x] 泛型函数完整单态化 + 去重 + 深度上限（RFC-0004，M2-2）
 - [x] 泛型聚合（struct/class/enum）+ 泛型方法单态化（RFC-0005，M2-3，2026-11-06）
 - [x] turbofish/显式类型实参、显式 struct init、`@sizeOf(T)`、方法自身类型参数（RFC-0007，M2-6）
-- [ ] `comptime N` 值参数、泛型 interface（M2-7）、函数值/闭包
+- [x] 单态化预算（E0510）+ 代码体积门禁（benchmarks/code_size，baseline，§5.4）
+- [ ] `comptime N` 值参数、泛型 interface、函数值/闭包（M2-7 剩余）
 - turbofish/值参数 + 单态化代码体积门禁
 - 项目内 import、`z pkg` 最小闭环、`z audit` 锁文件
 - `.zui` 编译期转换为 UI 构建代码 + headless 渲染

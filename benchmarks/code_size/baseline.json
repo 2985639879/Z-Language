@@ -1,0 +1,78 @@
+{
+  "gate": {
+    "block_pct": 10.0,
+    "review_pct": 5.0
+  },
+  "generated_at": "2026-11-06T16:54:02Z",
+  "optimize": "ReleaseSafe",
+  "platform": "Linux 6.12.90+deb13-amd64 (x86_64)",
+  "programs": {
+    "g_aggregates": {
+      "binary_bytes": 1030160,
+      "c_bytes": 5906,
+      "c_lines": 190,
+      "monomorph": {
+        "aggregates": 4,
+        "funcs": 0,
+        "methods": 2,
+        "total": 6
+      }
+    },
+    "g_baseline": {
+      "binary_bytes": 1028888,
+      "c_bytes": 3526,
+      "c_lines": 133,
+      "monomorph": {
+        "aggregates": 0,
+        "funcs": 0,
+        "methods": 0,
+        "total": 0
+      }
+    },
+    "g_dyn": {
+      "binary_bytes": 1028952,
+      "c_bytes": 4881,
+      "c_lines": 180,
+      "monomorph": {
+        "aggregates": 0,
+        "funcs": 0,
+        "methods": 0,
+        "total": 0
+      }
+    },
+    "g_errors": {
+      "binary_bytes": 1031024,
+      "c_bytes": 7707,
+      "c_lines": 272,
+      "monomorph": {
+        "aggregates": 0,
+        "funcs": 0,
+        "methods": 0,
+        "total": 0
+      }
+    },
+    "g_funcs": {
+      "binary_bytes": 1031584,
+      "c_bytes": 7205,
+      "c_lines": 241,
+      "monomorph": {
+        "aggregates": 0,
+        "funcs": 7,
+        "methods": 0,
+        "total": 7
+      }
+    },
+    "g_stdlib": {
+      "binary_bytes": 1072696,
+      "c_bytes": 52368,
+      "c_lines": 1968,
+      "monomorph": {
+        "aggregates": 0,
+        "funcs": 3,
+        "methods": 0,
+        "total": 3
+      }
+    }
+  },
+  "toolchain": "z 0.1.0 (edition z2026, toolchain Zig 0.14.1)"
+}

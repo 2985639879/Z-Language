@@ -300,6 +300,18 @@ let p2 = b.with<i64>(5);             // 显式 U = i64
    泛型方法作值 → E0500。
 5. 仍不支持（M2-7）：泛型 interface、`comptime N` 值参数、函数值/闭包作类型实参。
 
+### 4.5.3 单态化预算与代码体积门禁（M2-7，§5.4）
+
+- **实例统计**：`z build --stats` 输出 `monomorph: funcs=N aggregates=M methods=K total=T`
+  （去重后的实例数，含 `C lines`/`C bytes`）。
+- **预算**：每个编译单元的单态化实例总数受 `monomorph_budget` 限制，优先级
+  CLI `--monomorph-budget N` > 项目清单 `z.pkg` 的 `[compiler] monomorph_budget = N` > 默认 **256**；
+  超限 → 编译失败 `E0510`（提示提高预算、使用 `dyn` 或拆分泛型代码）。
+- **代码体积门禁**：`benchmarks/code_size/` 对固定程序集比较二进制体积与已提交 baseline：
+  ≤5% OK；>5% 触发评审（CI exit 1，REVIEW）；>10% 阻断（BLOCK）；基线更新必须
+  `--update-baseline` + 人工评审（工具链升级时重新基线化）。
+- 等价实例去重（§5.4.3）由 mangled 键保证：`f<i32>(x)` 与推断调用共享同一实例。
+
 ## 5. 语句（全部以 `;` 结尾，block-like 除外）
 
 ```z

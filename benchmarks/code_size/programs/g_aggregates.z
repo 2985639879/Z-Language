@@ -1,0 +1,37 @@
+module main;
+
+import std.io;
+
+// 代码体积基准程序：泛型聚合 + 泛型方法多实例。
+
+struct Pair<A, B> {
+    first: A
+    second: B
+}
+
+struct Box<T> {
+    value: T
+
+    fn get(self: &Box<T>) -> T {
+        return self.value;
+    }
+
+    fn with<U>(self: &Box<T>, other: U) -> Pair<T, U> {
+        return Pair { first: self.value, second: other };
+    }
+}
+
+fn main() -> !void {
+    let bi = Box<i32> { value: 7 };
+    let bs = Box<str> { value: "x" };
+    let p1 = bi.with("hi"); // Box$i32.with$str
+    let p2 = bi.with<i64>(5); // Box$i32.with$i64
+
+    io.print_int(bi.get() as i64);
+    io.println(bs.get());
+    io.print_int(p1.first as i64);
+    io.println(p1.second);
+    io.print_int(p2.first as i64);
+    io.print_int(p2.second);
+    io.println(" g_aggregates");
+}

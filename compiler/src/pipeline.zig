@@ -42,7 +42,114 @@ pub const BuildOptions = struct {
     /// §8.4.2 ablation (benchmark-only): compile with `-DZRT_ABLATE_CHECKS`.
     /// NEVER use for production builds (spec §8.4.4).
     ablate_checks: bool = false,
+    /// §5.4.1 monomorphization budget. Resolution order: this CLI value >
+    /// `z.pkg`'s `[compiler] monomorph_budget` > `default_monomorph_budget`.
+    monomorph_budget: ?u32 = null,
 };
+
+/// §5.4.1 default budget when neither the CLI nor `z.pkg` overrides it.
+pub const default_monomorph_budget: u32 = 256;
+
+/// §5.4.1: one budget entry per generic instantiation point.
+pub const MonomorphCounts = struct {
+    funcs: usize = 0,
+    aggregates: usize = 0,
+    methods: usize = 0,
+    total: usize = 0,
+};
+
+/// §5.4.1 classification: kind=.aggregate -> aggregates; kind=.func with a
+/// `base_name` containing '.' (e.g. "Box$i32.with") -> methods; other funcs ->
+/// funcs. `total` is exactly `Program.instantiations.items.len`.
+pub fn monomorphCounts(program: *const types.Program) MonomorphCounts {
+    var c = MonomorphCounts{};
+    for (program.instantiations.items) |inst| {
+        switch (inst.kind) {
+            .aggregate => c.aggregates += 1,
+            .func => {
+                if (std.mem.indexOfScalar(u8, inst.base_name, '.') != null) {
+                    c.methods += 1;
+                } else {
+                    c.funcs += 1;
+                }
+            },
+        }
+    }
+    c.total = program.instantiations.items.len;
+    return c;
+}
+
+/// Machine-readable `--stats` line (§5.4.1 observability).
+pub fn formatMonomorphStats(alloc: std.mem.Allocator, counts: MonomorphCounts) ![]const u8 {
+    return std.fmt.allocPrint(alloc, "monomorph: funcs={d} aggregates={d} methods={d} total={d}\n", .{
+        counts.funcs, counts.aggregates, counts.methods, counts.total,
+    });
+}
+
+/// §5.4.1 budget diagnostic; the message is kept in one place so `--stats`
+/// consumers/tests can assert on it.
+pub fn formatMonomorphBudgetExceeded(alloc: std.mem.Allocator, count: usize, budget: u32) ![]const u8 {
+    return std.fmt.allocPrint(alloc,
+        "error[E0510]: monomorphization budget exceeded: {d} instances > budget {d} " ++
+            "(raise `monomorph_budget` in z.pkg, use `dyn`, or split generic code)", .{ count, budget });
+}
+
+/// Parse `[compiler] monomorph_budget = N` out of a z.pkg manifest body.
+fn parseManifestMonomorphBudget(text: []const u8) ?u32 {
+    var in_compiler = false;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (line[0] == '[') {
+            in_compiler = std.mem.eql(u8, line, "[compiler]");
+            continue;
+        }
+        if (!in_compiler) continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const key = std.mem.trim(u8, line[0..eq], " \t");
+        const val = std.mem.trim(u8, line[eq + 1 ..], " \t");
+        if (!std.mem.eql(u8, key, "monomorph_budget")) continue;
+        return std.fmt.parseInt(u32, val, 10) catch null;
+    }
+    return null;
+}
+
+/// Read the project manifest budget: first `<dir of input>/z.pkg`, then the
+/// current working directory (`z build src/main.z` from the project root).
+/// Missing/invalid manifests gracefully fall back to the default.
+pub fn readManifestMonomorphBudget(alloc: std.mem.Allocator, input_path: []const u8) ?u32 {
+    var candidates = std.ArrayList([]const u8).init(alloc);
+    const dir = std.fs.path.dirname(input_path);
+    if (dir) |d| {
+        if (d.len != 0) candidates.append(std.fmt.allocPrint(alloc, "{s}/z.pkg", .{d}) catch return null) catch return null;
+    }
+    candidates.append("z.pkg") catch return null;
+    for (candidates.items) |path| {
+        const text = std.fs.cwd().readFileAlloc(alloc, path, 1024 * 1024) catch continue;
+        if (parseManifestMonomorphBudget(text)) |n| return n;
+    }
+    return null;
+}
+
+/// §5.4.1 budget priority: CLI > z.pkg > default 256.
+pub fn resolveMonomorphBudget(alloc: std.mem.Allocator, input_path: []const u8, cli: ?u32) u32 {
+    if (cli) |b| return b;
+    if (readManifestMonomorphBudget(alloc, input_path)) |b| return b;
+    return default_monomorph_budget;
+}
+
+/// §5.4.1 gate: fail the build with E0510 when the number of instantiation
+/// points exceeds the resolved budget.
+fn enforceMonomorphBudget(alloc: std.mem.Allocator, compiled: *Compiled, opts: BuildOptions) !void {
+    const program = compiled.program orelse return;
+    const budget = resolveMonomorphBudget(alloc, opts.input, opts.monomorph_budget);
+    const count = program.instantiations.items.len;
+    if (count <= budget) return;
+    const msg = try formatMonomorphBudgetExceeded(alloc, count, budget);
+    std.io.getStdErr().writer().print("{s}\n", .{msg}) catch {};
+    return error.CompileFailed;
+}
 
 const max_source_bytes = 64 * 1024 * 1024;
 
@@ -490,6 +597,8 @@ pub fn build(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
     const runtime_dir = try findRuntimeDir(alloc, root);
     const zig = try findZig(alloc, root);
     const compiled = try compileUnit(alloc, root, opts.input);
+    // §5.4.1: reject over-budget monomorphization before emitting any C.
+    try enforceMonomorphBudget(alloc, compiled, opts);
 
     const stem = moduleNameFromPath(alloc, opts.input) catch "main";
     std.fs.cwd().makePath("build") catch {};
@@ -539,6 +648,12 @@ fn buildWith(
             .{ stats.emitted, stats.eliminated, stats.iter, stats.const_, stats.merge, stats.dup },
         ) catch {};
         std.io.getStdOut().writer().print("C lines: {d}\n", .{c_lines}) catch {};
+        std.io.getStdOut().writer().print("C bytes: {d}\n", .{c_source.len}) catch {};
+        if (compiled.program) |*program| {
+            const counts = monomorphCounts(program);
+            const line = formatMonomorphStats(alloc, counts) catch "";
+            std.io.getStdOut().writer().writeAll(line) catch {};
+        }
     }
     if (opts.emit_c or opts.keep_c) {
         std.io.getStdOut().writer().print("C: {s}\n", .{c_path}) catch {};
@@ -997,4 +1112,123 @@ test "pipeline: --ablate-checks build runs with identical output (§8.4.5 equiva
     };
     const run = try std.process.Child.run(.{ .allocator = alloc, .argv = &[_][]const u8{out}, .max_output_bytes = 1024 });
     try std.testing.expectEqualStrings("ablate ok\n", run.stdout);
+}
+
+// ---------------------------------------------------------------------------
+// §5.4 monomorphization budget / statistics (M2-7a)
+
+test "pipeline: §5.4 monomorph counters classify funcs/aggregates/methods" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var ctx = try types.TypeCtx.init(alloc);
+    const i32_id = try ctx.add(.{ .int = .{ .bits = 32, .signed = true } });
+    var prog = types.Program.init(alloc, &ctx);
+    try prog.instantiations.append(.{ .base_name = "id", .kind = .func, .type_args = &[_]types.TypeId{i32_id}, .mangled = "id$i32" });
+    try prog.instantiations.append(.{ .base_name = "Box", .kind = .aggregate, .type_args = &[_]types.TypeId{i32_id}, .mangled = "Box$i32" });
+    try prog.instantiations.append(.{ .base_name = "Box$i32.with", .kind = .func, .type_args = &[_]types.TypeId{i32_id}, .mangled = "Box$i32.with$i32" });
+    const counts = monomorphCounts(&prog);
+    try std.testing.expectEqual(@as(usize, 1), counts.funcs);
+    try std.testing.expectEqual(@as(usize, 1), counts.aggregates);
+    try std.testing.expectEqual(@as(usize, 1), counts.methods);
+    try std.testing.expectEqual(@as(usize, 3), counts.total);
+    const line = try formatMonomorphStats(alloc, counts);
+    try std.testing.expectEqualStrings("monomorph: funcs=1 aggregates=1 methods=1 total=3\n", line);
+}
+
+test "pipeline: §5.4 z.pkg [compiler] monomorph_budget parsing + CLI priority" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const dir = "/tmp/z_pipeline_m7_manifest";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makePath(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    const pkg_path = dir ++ "/z.pkg";
+    try writeFileAny(pkg_path,
+        \\# project manifest
+        \\[package]
+        \\name = "demo"
+        \\
+        \\[compiler]
+        \\monomorph_budget = 3
+        \\
+    );
+    const input = dir ++ "/main.z";
+    try writeFileAny(input, "module main;\n");
+    try std.testing.expectEqual(@as(u32, 3), readManifestMonomorphBudget(alloc, input).?);
+    // Priority: CLI > z.pkg > default.
+    try std.testing.expectEqual(@as(u32, 7), resolveMonomorphBudget(alloc, input, 7));
+    try std.testing.expectEqual(@as(u32, 3), resolveMonomorphBudget(alloc, input, null));
+    // Missing/invalid manifest falls back to the default.
+    const bare_dir = "/tmp/z_pipeline_m7_manifest_bare";
+    std.fs.cwd().deleteTree(bare_dir) catch {};
+    try std.fs.cwd().makePath(bare_dir);
+    defer std.fs.cwd().deleteTree(bare_dir) catch {};
+    try writeFileAny(bare_dir ++ "/main.z", "module main;\n");
+    try std.testing.expectEqual(default_monomorph_budget, resolveMonomorphBudget(alloc, bare_dir ++ "/main.z", null));
+    const bad = dir ++ "/bad.pkg";
+    try writeFileAny(bad, "[compiler]\nmonomorph_budget = not_a_number\n");
+    try std.testing.expect(parseManifestMonomorphBudget("[compiler]\nmonomorph_budget = not_a_number\n") == null);
+    // A budget in another section is ignored.
+    try std.testing.expect(parseManifestMonomorphBudget("[package]\nmonomorph_budget = 9\n") == null);
+}
+
+test "pipeline: §5.4 E0510 budget gate — trigger, default pass, z.pkg, CLI override" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("std/io.z", .{}) catch return error.SkipZigTest;
+
+    const dir = "/tmp/z_pipeline_m7_budget";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makePath(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    const src = dir ++ "/g.z";
+    // Two monomorphized instances of `id` (i32 + str).
+    try writeFileAny(src,
+        \\module main;
+        \\
+        \\fn id<T>(x: T) -> T {
+        \\    return x;
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let a = id<i32>(1);
+        \\    let b = id<str>("x");
+        \\}
+        \\
+    );
+    const out = dir ++ "/g";
+
+    // 1) Budget 1 < 2 instances -> E0510 + error.CompileFailed.
+    if (build(alloc, .{ .input = src, .output = out, .optimize = .Debug, .monomorph_budget = 1 })) |_| {
+        return error.TestUnexpectedResult;
+    } else |e| {
+        try std.testing.expectEqual(error.CompileFailed, e);
+    }
+    const msg = try formatMonomorphBudgetExceeded(alloc, 2, 1);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "E0510") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "2 instances > budget 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "monomorph_budget") != null);
+
+    // 2) Default budget (256) -> builds.
+    const ok_bin = try build(alloc, .{ .input = src, .output = out, .optimize = .Debug });
+    try std.testing.expect(ok_bin.len != 0);
+
+    // 3) z.pkg budget=1 (no CLI) -> fails; CLI value overrides z.pkg.
+    try writeFileAny(dir ++ "/z.pkg",
+        \\[compiler]
+        \\monomorph_budget = 1
+        \\
+    );
+    if (build(alloc, .{ .input = src, .output = out, .optimize = .Debug })) |_| {
+        return error.TestUnexpectedResult;
+    } else |e| {
+        try std.testing.expectEqual(error.CompileFailed, e);
+    }
+    const overridden = try build(alloc, .{ .input = src, .output = out, .optimize = .Debug, .monomorph_budget = 64 });
+    try std.testing.expect(overridden.len != 0);
 }

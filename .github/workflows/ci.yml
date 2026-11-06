@@ -38,6 +38,9 @@ jobs:
       - name: Safety overhead benchmark (quick, §8.4)
         run: BENCH_QUICK=1 bash benchmarks/safety/run.sh
 
+      - name: Code-size gate (§5.4, baseline compare)
+        run: bash benchmarks/code_size/run.sh
+
       - name: Text search benchmark report (§8.2 gate)
         run: bash benchmarks/text_search/run.sh
 
@@ -48,3 +51,5 @@ jobs:
           path: |
             benchmarks/text_search/results.md
             benchmarks/safety/results.md
+            benchmarks/code_size/results.md
+            benchmarks/code_size/results.json

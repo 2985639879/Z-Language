@@ -1,0 +1,43 @@
+module main;
+
+import std.io;
+
+// 代码体积基准程序：interface + 2 impl + dyn 胖指针/vtable/thunk。
+
+interface Shape {
+    fn area(self: &Self) -> f64;
+}
+
+struct Point {
+    x: f64
+    y: f64
+}
+
+impl Shape for Point {
+    fn area(self: &Point) -> f64 {
+        return self.x * self.y;
+    }
+}
+
+struct Rect {
+    w: f64
+    h: f64
+}
+
+impl Shape for Rect {
+    fn area(self: &Rect) -> f64 {
+        return self.w * self.h;
+    }
+}
+
+fn total(s: dyn Shape) -> f64 {
+    return s.area();
+}
+
+fn main() -> !void {
+    let p = Point { x: 3.0, y: 4.0 };
+    let r = Rect { w: 2.0, h: 5.0 };
+    io.print_int(total(&p) as i64);
+    io.print_int(total(&r) as i64);
+    io.println(" g_dyn");
+}

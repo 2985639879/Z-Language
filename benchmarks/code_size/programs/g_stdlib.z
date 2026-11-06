@@ -1,0 +1,26 @@
+module main;
+
+import std.io;
+import std.text;
+import std.core;
+import std.mem;
+import std.sort;
+
+// 代码体积基准程序：标准库典型使用（text / core / mem / sort）。
+
+fn main() -> !void {
+    let hay = "the quick brown fox";
+    let pos = text.find(hay, "fox");
+    if (pos) |i| {
+        io.print_int(i as i64);
+    }
+    io.print_bool(text.starts_with(hay, "the"));
+
+    var xs = [8]i32{ 5, 2, 9, 1, 7, 3, 8, 4 };
+    sort.sort_i32(xs[0..]);
+    io.print_bool(sort.is_sorted(xs[0..]));
+
+    io.print_int(mem.align_up(20, 16) as i64);
+    io.print_int(core.max_of(3, 7) as i64);
+    io.println(" g_stdlib");
+}
