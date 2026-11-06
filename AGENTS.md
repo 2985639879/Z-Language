@@ -17,6 +17,10 @@
 
 M1 语言子集、诊断码、内置函数见 [`docs/m1-language.md`](docs/m1-language.md)，**以该文件为准**。
 
+> **M1.1 语法**：语句以 `;` 终止（RFC-0001 / ADR-0004）；block-like 语句（`if`/`while`/`for`/`match`/
+> 裸块/`unsafe{}`/`try{}`/`defer{}`）不需要 `;`；换行是纯排版 trivia，无自动分号插入。
+> 所有 `.z` 源码必须通过 `z fmt`（唯一权威）并且 `z fmt --check` 零改动。
+
 ## 1. 工具链（已锁定）
 
 - Zig **0.14.1**：`/home/ZLanguage/.toolchain/zig-x86_64-linux-0.14.1/zig`

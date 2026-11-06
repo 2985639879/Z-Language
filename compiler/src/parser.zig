@@ -1,20 +1,31 @@
 //! Z parser — recursive descent with error recovery (§8.3(2)).
 //!
-//! Produces `ast.File` from the token stream of `lexer.zig`. Design:
+//! Produces `ast.File` from the token stream of `lexer.zig`. Design (M1.1,
+//! RFC-0001 / ADR-0004 — **statements are `;`-terminated**):
 //!
-//!  * **Newlines are statement terminators.** Newlines are *trivia* (skipped
-//!    automatically) inside `()` `[]` and type-argument `<>` contexts; the
-//!    parser tracks this with the `nl_sig` flag, which is saved/restored
-//!    around bracketed regions. Blocks (`{}`) always restore significance, so
-//!    `f(if (c) { a \n b } else { ... })` works.
+//!  * **`;` terminates statements.** `let`/`var`/expression statements/
+//!    assignments/`return`/`break`/`continue`/`defer expr`, plus `module`/
+//!    `import`/`const` and body-less `fn` signatures (extern / interface) MUST
+//!    end with `;`; a missing `;` is `E0104` with the note "Z statements must
+//!    end with ';'".
+//!  * **Block-like statements take no `;`.** `if`/`while`/`for`/`match`/bare
+//!    block/`unsafe {}`/`try {}`/`defer {}` end at their `}`; one optional `;`
+//!    after them is accepted and produces no statement node.
+//!  * **Newlines are pure layout trivia** (`nl_trivia`, default). They never
+//!    terminate statements and are skipped everywhere — no automatic semicolon
+//!    insertion. The only exception is member lists where the grammar allows a
+//!    newline as a *separator*: struct/class fields, enum variants,
+//!    interface/impl methods, `match` arms and struct-literal fields.
 //!  * **Comments are removed up front.** A block comment containing a newline
-//!    is replaced with a synthetic `newline` token, so multi-line block
-//!    comments still terminate statements.
+//!    becomes a synthetic `newline` token; that is layout trivia except inside
+//!    member lists, where it separates members.
 //!  * **Block tail expression.** A block's value is its last *expression
-//!    statement* when it is not terminated by an explicit `;` (docs §5).
-//!  * **Error recovery.** Every enclosure (`{}`, `struct/class/enum/interface/
-//!    impl` bodies, top level) recovers by syncing on newline / `}` / EOF.
-//!    At least one diagnostic is emitted per malformed construct and every
+//!    statement* when it was not terminated by an explicit `;` (a trailing
+//!    block-like expression statement qualifies too). An expression statement
+//!    immediately before `}` is a tail expression and needs no `;`.
+//!  * **Error recovery.** Statements sync on `;` / `}` / EOF, members on
+//!    `,` / newline / `;` / `}` / EOF, items on `;` / `}` / EOF at brace depth
+//!    0. At least one diagnostic is emitted per malformed construct and every
 //!    loop guarantees forward progress (no infinite loops).
 //!
 //! Representation decisions (agreed with Lead / broadcast to the team):
@@ -30,9 +41,10 @@
 //!  * Array literal `[3]i32{...}` / `[_]i32{...}` → `ast.Expr.array_lit`;
 //!    `[N]T` type → `TypeRef.array`, `[_]T` → `TypeRef.inferred_array`.
 //!
-//! Diagnostics: E0104 = expected token / malformed construct; E0105 = expected
-//! expression (and "M1 does not support X" for parsed-but-unsupported syntax).
-//! Lexical diagnostics (E0101–E0103) come from `lexer.zig`.
+//! Diagnostics: E0104 = expected token / malformed construct, including a
+//! missing `;`; E0105 = expected expression (and "M1 does not support X" for
+//! parsed-but-unsupported syntax). Lexical diagnostics (E0101–E0103) come from
+//! `lexer.zig`.
 //!
 //! Known gaps (documented, no silent acceptance):
 //!  * Generic *enum/interface* declarations (`enum Option<T>`) cannot be
@@ -187,6 +199,42 @@ fn visOf(pub_: bool) ast.Visibility {
     return if (pub_) .public else .private;
 }
 
+/// True for top-level declarations that must be terminated by `;`.
+fn itemNeedsSemicolon(item: ast.Item) bool {
+    return switch (item) {
+        .const_decl => true,
+        // Body-less function declarations are signatures (`extern fn ...;`).
+        .fn_decl => |f| f.body == null,
+        else => false,
+    };
+}
+
+/// Human-readable declaration kind used in the "expected ';' after ..." message.
+fn itemTerminatorName(item: ast.Item) []const u8 {
+    return switch (item) {
+        .const_decl => "const declaration",
+        .fn_decl => |f| if (f.body == null) "function signature" else "function declaration",
+        .struct_decl => "struct declaration",
+        .enum_decl => "enum declaration",
+        .interface_decl => "interface declaration",
+        .impl_decl => "impl declaration",
+    };
+}
+
+/// Block-like statements end at their `}` and do not require a `;` (RFC-0001).
+/// They may be followed by one optional `;`, which is swallowed.
+fn isBlockLikeStmt(s: *const ast.Stmt) bool {
+    return switch (s.*) {
+        .while_stmt, .for_stmt, .block_stmt => true,
+        .defer_stmt => |d| d.body.* == .block_stmt,
+        .expr_stmt => |e| switch (e.expr.*) {
+            .if_expr, .match_expr, .block, .unsafe_block, .try_block => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Parser
 // ---------------------------------------------------------------------------
@@ -196,8 +244,11 @@ const Parser = struct {
     toks: []const token.Token,
     i: usize = 0,
     diags: *diag.DiagBag,
-    /// True when a newline terminates statements (inside blocks / top level).
-    nl_sig: bool = true,
+    /// True when newlines are pure layout trivia (the default). Member-list
+    /// contexts (struct/class/enum/interface/impl bodies, `match` arms and
+    /// struct-literal fields) set this to false so that a newline acts as a
+    /// member separator, exactly like a comma.
+    nl_trivia: bool = true,
     /// Extra `>` logically available from a split `>>` type-argument closer.
     pending_gt: u8 = 0,
     /// One-token pushback used to split `>=` / `>>=` in type-argument lists.
@@ -247,9 +298,11 @@ const Parser = struct {
         return true;
     }
 
-    /// Skip newlines only when they are trivia (inside `()`/`[]`/`<>`).
+    /// Skip newlines when they are layout trivia (the default). In member-list
+    /// contexts (`nl_trivia == false`) a newline is a separator and is left for
+    /// the caller to consume.
     fn skipNl(self: *Parser) void {
-        if (self.nl_sig) return;
+        if (!self.nl_trivia) return;
         while (self.at(.newline)) self.bump();
     }
 
@@ -403,12 +456,12 @@ const Parser = struct {
                 }
                 self.bump();
             }
-            self.skipNewlines();
+            self.skipNl();
         }
 
         // Preamble: `module` and `import` declarations.
         while (!self.at(.eof)) {
-            self.skipNewlines();
+            self.skipNl();
             if (self.at(.eof)) break;
             if (self.at(.kw_module)) {
                 const save = self.i;
@@ -418,7 +471,7 @@ const Parser = struct {
                     if (self.i == save) self.bump();
                     continue;
                 };
-                try self.endTopLevel();
+                try self.endTopLevel(true, "module declaration");
                 continue;
             }
             if (self.at(.kw_import)) {
@@ -429,7 +482,7 @@ const Parser = struct {
                     continue;
                 };
                 try imports.append(imp);
-                try self.endTopLevel();
+                try self.endTopLevel(true, "import declaration");
                 continue;
             }
             break;
@@ -437,7 +490,7 @@ const Parser = struct {
 
         // Items.
         while (!self.at(.eof)) {
-            self.skipNewlines();
+            self.skipNl();
             if (self.at(.eof)) break;
             if (self.at(.kw_import)) {
                 const save = self.i;
@@ -447,7 +500,7 @@ const Parser = struct {
                     continue;
                 };
                 try imports.append(imp);
-                try self.endTopLevel();
+                try self.endTopLevel(true, "import declaration");
                 continue;
             }
             const save = self.i;
@@ -457,7 +510,7 @@ const Parser = struct {
                 continue;
             };
             try items.append(item);
-            try self.endTopLevel();
+            try self.endTopLevel(itemNeedsSemicolon(item), itemTerminatorName(item));
         }
 
         return ast.File{
@@ -469,15 +522,20 @@ const Parser = struct {
         };
     }
 
-    fn endTopLevel(self: *Parser) ParseError!void {
-        if (self.eat(.semicolon)) return;
-        if (self.at(.newline)) {
+    /// Terminator after a top-level declaration. `;` is mandatory for
+    /// statement-like declarations (`module`/`import`/`const` and body-less
+    /// `fn` signatures); items ending in `}` take one optional `;`, which is
+    /// accepted and ignored. On a missing `;` the next token is *not* consumed
+    /// so the following declaration can still be parsed.
+    fn endTopLevel(self: *Parser, require_semi: bool, what: []const u8) ParseError!void {
+        self.skipNl();
+        if (self.at(.semicolon)) {
             self.bump();
             return;
         }
-        if (self.at(.eof)) return;
-        try self.errf("E0104", spanOf(self.cur()), "expected newline after top-level declaration, found '{s}'", .{describe(self.cur())});
-        self.recoverToItemBoundary();
+        if (!require_semi) return;
+        try self.errf("E0104", spanOf(self.cur()), "expected ';' after {s}", .{what});
+        try self.diags.noteHere(spanOf(self.cur()), "Z declarations must end with ';' (RFC-0001 / ADR-0004)", .{});
     }
 
     fn parseDottedName(self: *Parser) ParseError![]const u8 {
@@ -539,7 +597,7 @@ const Parser = struct {
                 self.bump();
             }
             try list.append(name);
-            self.skipNewlines();
+            self.skipNl();
         }
         return list.toOwnedSlice();
     }
@@ -588,6 +646,7 @@ const Parser = struct {
         var ret: ?*ast.TypeRef = null;
         if (self.eat(.arrow)) ret = try self.parseType();
         var body: ?*ast.Block = null;
+        self.skipNl(); // newlines are trivia at top level / in blocks
         if (self.at(.l_brace)) {
             body = try self.parseBlock();
         } else if (body_required) {
@@ -610,9 +669,9 @@ const Parser = struct {
     }
 
     fn parseGenericParams(self: *Parser) ParseError![]const ast.GenericParam {
-        const old = self.nl_sig;
-        self.nl_sig = false;
-        defer self.nl_sig = old;
+        const old = self.nl_trivia;
+        self.nl_trivia = true;
+        defer self.nl_trivia = old;
         try self.expectLt();
         var list = std.ArrayList(ast.GenericParam).init(self.alloc);
         while (true) {
@@ -633,9 +692,9 @@ const Parser = struct {
     }
 
     fn parseParams(self: *Parser) ParseError![]const ast.Param {
-        const old = self.nl_sig;
-        self.nl_sig = false;
-        defer self.nl_sig = old;
+        const old = self.nl_trivia;
+        self.nl_trivia = true;
+        defer self.nl_trivia = old;
         _ = try self.expect(.l_paren);
         var list = std.ArrayList(ast.Param).init(self.alloc);
         while (true) {
@@ -676,9 +735,9 @@ const Parser = struct {
         var generics: []const ast.GenericParam = &.{};
         if (self.at(.lt)) generics = try self.parseGenericParams();
         _ = try self.expect(.l_brace);
-        const old = self.nl_sig;
-        self.nl_sig = true;
-        defer self.nl_sig = old;
+        const old = self.nl_trivia;
+        self.nl_trivia = false;
+        defer self.nl_trivia = old;
         var fields = std.ArrayList(ast.FieldDecl).init(self.alloc);
         var methods = std.ArrayList(*ast.FnDecl).init(self.alloc);
         while (true) {
@@ -741,9 +800,9 @@ const Parser = struct {
             _ = try self.parseGenericParams();
         }
         _ = try self.expect(.l_brace);
-        const old = self.nl_sig;
-        self.nl_sig = true;
-        defer self.nl_sig = old;
+        const old = self.nl_trivia;
+        self.nl_trivia = false;
+        defer self.nl_trivia = old;
         var variants = std.ArrayList(ast.EnumVariant).init(self.alloc);
         while (true) {
             self.skipSeparators();
@@ -788,9 +847,9 @@ const Parser = struct {
             _ = try self.parseGenericParams();
         }
         _ = try self.expect(.l_brace);
-        const old = self.nl_sig;
-        self.nl_sig = true;
-        defer self.nl_sig = old;
+        const old = self.nl_trivia;
+        self.nl_trivia = false;
+        defer self.nl_trivia = old;
         var methods = std.ArrayList(*ast.FnDecl).init(self.alloc);
         while (true) {
             self.skipSeparators();
@@ -805,6 +864,17 @@ const Parser = struct {
                     continue;
                 };
                 try methods.append(f);
+                if (f.body == null) {
+                    // Interface method signatures are `;`-terminated (RFC-0001).
+                    self.skipNl();
+                    if (!self.eat(.semicolon)) {
+                        try self.errf("E0104", spanOf(self.cur()), "expected ';' after interface method signature", .{});
+                        try self.diags.noteHere(spanOf(self.cur()), "Z interface method signatures must end with ';' (RFC-0001 / ADR-0004)", .{});
+                        self.recoverToMemberBoundary();
+                    }
+                    if (self.i == save) self.bump();
+                    continue;
+                }
             } else {
                 try self.errf("E0104", spanOf(self.cur()), "expected 'fn' in interface body, found '{s}'", .{describe(self.cur())});
                 self.recoverToMemberBoundary();
@@ -831,9 +901,9 @@ const Parser = struct {
         _ = try self.expect(.kw_for);
         const target = try self.expectIdent("target type name");
         _ = try self.expect(.l_brace);
-        const old = self.nl_sig;
-        self.nl_sig = true;
-        defer self.nl_sig = old;
+        const old = self.nl_trivia;
+        self.nl_trivia = false;
+        defer self.nl_trivia = old;
         var methods = std.ArrayList(*ast.FnDecl).init(self.alloc);
         while (true) {
             self.skipSeparators();
@@ -895,9 +965,9 @@ const Parser = struct {
         const t = self.cur();
         switch (t.tag) {
             .l_bracket => {
-                const old = self.nl_sig;
-                self.nl_sig = false;
-                defer self.nl_sig = old;
+                const old = self.nl_trivia;
+                self.nl_trivia = true;
+                defer self.nl_trivia = old;
                 self.bump(); // '['
                 self.skipNl();
                 if (self.at(.star)) {
@@ -951,9 +1021,9 @@ const Parser = struct {
             },
             .kw_fn => {
                 self.bump();
-                const old = self.nl_sig;
-                self.nl_sig = false;
-                defer self.nl_sig = old;
+                const old = self.nl_trivia;
+                self.nl_trivia = true;
+                defer self.nl_trivia = old;
                 _ = try self.expect(.l_paren);
                 var params = std.ArrayList(*ast.TypeRef).init(self.alloc);
                 while (true) {
@@ -1002,9 +1072,9 @@ const Parser = struct {
     }
 
     fn parseTypeArgs(self: *Parser) ParseError![]const *ast.TypeRef {
-        const old = self.nl_sig;
-        self.nl_sig = false;
-        defer self.nl_sig = old;
+        const old = self.nl_trivia;
+        self.nl_trivia = true;
+        defer self.nl_trivia = old;
         try self.expectLt();
         var args = std.ArrayList(*ast.TypeRef).init(self.alloc);
         while (true) {
@@ -1069,29 +1139,32 @@ const Parser = struct {
 
     fn parseBlock(self: *Parser) ParseError!*ast.Block {
         const start = self.cur();
-        const old = self.nl_sig;
-        self.nl_sig = true;
-        defer self.nl_sig = old;
+        // Inside a block statements are `;`-terminated, so newlines are trivia.
+        const old = self.nl_trivia;
+        self.nl_trivia = true;
+        defer self.nl_trivia = old;
         _ = try self.expect(.l_brace);
         var stmts = std.ArrayList(*ast.Stmt).init(self.alloc);
         var tail: ?*ast.Expr = null;
-        var last_had_semicolon = true;
+        var last_is_tail_candidate = false;
         while (true) {
+            // Newlines are trivia; stray `;` are empty statements (no AST node).
             self.skipSeparators();
             if (self.at(.r_brace) or self.at(.eof)) break;
             const save = self.i;
-            const s = self.parseStatement() catch {
+            const stmt = self.parseStatement() catch {
                 self.recoverToStmtBoundary();
-                last_had_semicolon = true;
+                last_is_tail_candidate = false;
                 if (self.i == save) self.bump();
                 continue;
             };
-            last_had_semicolon = try self.finishStatement();
-            try stmts.append(s);
+            const had_semicolon = try self.finishStatement(stmt);
+            try stmts.append(stmt);
+            last_is_tail_candidate = !had_semicolon;
             if (self.i == save) self.bump();
         }
-        // Block tail: last expression statement not terminated by an explicit `;`.
-        if (!last_had_semicolon and stmts.items.len > 0) {
+        // Block tail: last expression statement that was not terminated by `;`.
+        if (last_is_tail_candidate and stmts.items.len > 0) {
             const last = stmts.items[stmts.items.len - 1];
             if (last.* == .expr_stmt) {
                 tail = last.expr_stmt.expr;
@@ -1105,17 +1178,34 @@ const Parser = struct {
         return p;
     }
 
-    /// Ends a statement; returns true when terminated by an explicit `;`.
-    fn finishStatement(self: *Parser) ParseError!bool {
-        if (self.eat(.semicolon)) return true;
-        if (self.at(.newline)) {
-            self.bump();
+    /// End-of-statement validation (strict M1.1, RFC-0001 / ADR-0004):
+    ///  * statement-like statements (`let`/`var`/expr/assign/`return`/`break`/
+    ///    `continue`/`defer expr`) must be followed by `;`, else `E0104`;
+    ///  * block-like statements end at `}` and need no `;` (one optional `;`
+    ///    is swallowed);
+    ///  * a trailing expression statement directly before `}` is a tail
+    ///    expression and needs no `;`.
+    /// Returns true when a `;` was consumed, i.e. when the statement is *not* a
+    /// tail-expression candidate.
+    fn finishStatement(self: *Parser, stmt: *ast.Stmt) ParseError!bool {
+        self.skipNl();
+        if (isBlockLikeStmt(stmt)) {
+            if (self.at(.semicolon)) {
+                self.bump();
+                return true;
+            }
             return false;
         }
-        if (self.at(.r_brace) or self.at(.eof)) return false;
-        try self.errf("E0104", spanOf(self.cur()), "expected newline or ';' after statement, found '{s}'", .{describe(self.cur())});
+        // Trailing expression directly before the closing brace: tail expression.
+        if (stmt.* == .expr_stmt and (self.at(.r_brace) or self.at(.eof))) return false;
+        if (self.at(.semicolon)) {
+            self.bump();
+            return true;
+        }
+        try self.errf("E0104", spanOf(self.cur()), "expected ';' after statement", .{});
+        try self.diags.noteHere(spanOf(self.cur()), "Z statements must end with ';' (RFC-0001 / ADR-0004)", .{});
         self.recoverToStmtBoundary();
-        return false;
+        return true;
     }
 
     fn finishMember(self: *Parser) void {
@@ -1137,6 +1227,7 @@ const Parser = struct {
             .kw_let, .kw_var => return self.parseLetStmt(),
             .kw_return => {
                 self.bump();
+                self.skipNl();
                 var value: ?*ast.Expr = null;
                 if (!self.atStatementEnd()) value = try self.parseExpr();
                 return self.mkStmt(.{ .return_stmt = .{ .value = value, .span = self.sp(t) } });
@@ -1181,7 +1272,7 @@ const Parser = struct {
 
     fn atStatementEnd(self: *const Parser) bool {
         return switch (self.cur().tag) {
-            .newline, .semicolon, .r_brace, .eof => true,
+            .semicolon, .r_brace, .eof => true,
             else => false,
         };
     }
@@ -1212,9 +1303,9 @@ const Parser = struct {
         const start = self.advance(); // `while`
         var cond: *ast.Expr = undefined;
         {
-            const old = self.nl_sig;
-            self.nl_sig = false;
-            defer self.nl_sig = old;
+            const old = self.nl_trivia;
+            self.nl_trivia = true;
+            defer self.nl_trivia = old;
             const old_struct = self.allow_struct_init;
             self.allow_struct_init = true;
             defer self.allow_struct_init = old_struct;
@@ -1542,9 +1633,9 @@ const Parser = struct {
     }
 
     fn parseCallArgs(self: *Parser) ParseError![]const *ast.Expr {
-        const old = self.nl_sig;
-        self.nl_sig = false;
-        defer self.nl_sig = old;
+        const old = self.nl_trivia;
+        self.nl_trivia = true;
+        defer self.nl_trivia = old;
         const old_struct = self.allow_struct_init;
         self.allow_struct_init = true;
         defer self.allow_struct_init = old_struct;
@@ -1563,9 +1654,9 @@ const Parser = struct {
     }
 
     fn parseIndexOrSlice(self: *Parser, obj: *ast.Expr) ParseError!*ast.Expr {
-        const old = self.nl_sig;
-        self.nl_sig = false;
-        defer self.nl_sig = old;
+        const old = self.nl_trivia;
+        self.nl_trivia = true;
+        defer self.nl_trivia = old;
         const old_struct = self.allow_struct_init;
         self.allow_struct_init = true;
         defer self.allow_struct_init = old_struct;
@@ -1669,9 +1760,9 @@ const Parser = struct {
     }
 
     fn parseParenExpr(self: *Parser) ParseError!*ast.Expr {
-        const old = self.nl_sig;
-        self.nl_sig = false;
-        defer self.nl_sig = old;
+        const old = self.nl_trivia;
+        self.nl_trivia = true;
+        defer self.nl_trivia = old;
         const old_struct = self.allow_struct_init;
         self.allow_struct_init = true;
         defer self.allow_struct_init = old_struct;
@@ -1725,9 +1816,9 @@ const Parser = struct {
     }
 
     fn parseStructInit(self: *Parser, start: token.Token, type_name: []const u8) ParseError!*ast.Expr {
-        const old = self.nl_sig;
-        self.nl_sig = true;
-        defer self.nl_sig = old;
+        const old = self.nl_trivia;
+        self.nl_trivia = false;
+        defer self.nl_trivia = old;
         _ = try self.expect(.l_brace);
         var fields = std.ArrayList(ast.FieldInit).init(self.alloc);
         while (true) {
@@ -1768,9 +1859,9 @@ const Parser = struct {
         var payload: ?*ast.Expr = null;
         var span = self.sp(dot);
         if (self.at(.l_paren)) {
-            const old = self.nl_sig;
-            self.nl_sig = false;
-            defer self.nl_sig = old;
+            const old = self.nl_trivia;
+            self.nl_trivia = true;
+            defer self.nl_trivia = old;
             self.bump(); // '('
             payload = try self.parseExpr();
             self.skipNl();
@@ -1818,9 +1909,9 @@ const Parser = struct {
             first = false;
             var cond: *ast.Expr = undefined;
             {
-                const old = self.nl_sig;
-                self.nl_sig = false;
-                defer self.nl_sig = old;
+                const old = self.nl_trivia;
+                self.nl_trivia = true;
+                defer self.nl_trivia = old;
                 const old_struct = self.allow_struct_init;
                 self.allow_struct_init = true;
                 defer self.allow_struct_init = old_struct;
@@ -1836,23 +1927,10 @@ const Parser = struct {
             }
             const then_block = try self.parseBlock();
             try branches.append(.{ .cond = cond, .capture = capture, .then = then_block });
-            // Look for `else` (newlines before `else` allowed).
-            var found_else = false;
-            if (self.nl_sig) {
-                const save = self.i;
-                const save_pb = self.pushback;
-                self.skipNewlines();
-                if (self.at(.kw_else)) {
-                    found_else = true;
-                } else {
-                    self.i = save;
-                    self.pushback = save_pb;
-                }
-            } else {
-                self.skipNl();
-                found_else = self.at(.kw_else);
-            }
-            if (!found_else) break;
+            // Newlines are layout trivia (except in member lists), so `else`
+            // may follow on a later line.
+            self.skipNl();
+            if (!self.at(.kw_else)) break;
             self.bump(); // `else`
             if (self.at(.kw_if)) continue;
             else_block = try self.parseBlock();
@@ -1877,9 +1955,9 @@ const Parser = struct {
         };
         self.allow_struct_init = old_struct;
         _ = try self.expect(.l_brace);
-        const old = self.nl_sig;
-        self.nl_sig = true;
-        defer self.nl_sig = old;
+        const old = self.nl_trivia;
+        self.nl_trivia = false;
+        defer self.nl_trivia = old;
         var arms = std.ArrayList(ast.MatchExpr.Arm).init(self.alloc);
         while (true) {
             self.skipSeparators();
@@ -1920,9 +1998,9 @@ const Parser = struct {
                 const name = try self.expectIdent("variant pattern name");
                 var binding: ?[]const u8 = null;
                 if (self.at(.l_paren)) {
-                    const old = self.nl_sig;
-                    self.nl_sig = false;
-                    defer self.nl_sig = old;
+                    const old = self.nl_trivia;
+                    self.nl_trivia = true;
+                    defer self.nl_trivia = old;
                     self.bump();
                     self.skipNl();
                     if (self.cur().tag == .ident) {
@@ -2006,9 +2084,9 @@ const Parser = struct {
 
     fn parseArrayLiteral(self: *Parser) ParseError!*ast.Expr {
         const start = self.cur(); // '['
-        const old = self.nl_sig;
-        self.nl_sig = false;
-        defer self.nl_sig = old;
+        const old = self.nl_trivia;
+        self.nl_trivia = true;
+        defer self.nl_trivia = old;
         self.bump(); // '['
         self.skipNl();
         var ty: ?*ast.TypeRef = null;
@@ -2059,26 +2137,33 @@ const Parser = struct {
     // Recovery
     // -----------------------------------------------------------------------
 
+    /// Statement-level recovery (RFC-0001 sync set): `;` / `}` / EOF.
     fn recoverToStmtBoundary(self: *Parser) void {
-        if (self.at(.newline)) {
-            self.bump();
-            return;
+        while (!self.at(.eof)) {
+            switch (self.cur().tag) {
+                .semicolon => {
+                    self.bump();
+                    return;
+                },
+                .r_brace, .eof => return,
+                else => self.bump(), // newlines are layout trivia
+            }
         }
-        if (self.at(.r_brace) or self.at(.eof)) return;
-        while (!self.at(.newline) and !self.at(.r_brace) and !self.at(.eof)) self.bump();
-        if (self.at(.newline)) self.bump();
     }
 
+    /// Member-list recovery: sync on `,` / newline / `;` / `}` / EOF.
     fn recoverToMemberBoundary(self: *Parser) void {
         if (self.at(.newline) or self.at(.comma) or self.at(.semicolon)) {
             self.bump();
             return;
         }
         if (self.at(.r_brace) or self.at(.eof)) return;
-        while (!self.at(.newline) and !self.at(.comma) and !self.at(.r_brace) and !self.at(.eof)) self.bump();
-        if (self.at(.newline) or self.at(.comma)) self.bump();
+        while (!self.at(.newline) and !self.at(.comma) and !self.at(.semicolon) and
+            !self.at(.r_brace) and !self.at(.eof)) self.bump();
+        if (self.at(.newline) or self.at(.comma) or self.at(.semicolon)) self.bump();
     }
 
+    /// Top-level recovery: sync on `;` / `}` / EOF at brace depth 0.
     fn recoverToItemBoundary(self: *Parser) void {
         var depth: usize = 0;
         while (!self.at(.eof)) {
@@ -2091,7 +2176,7 @@ const Parser = struct {
                     }
                     depth -= 1;
                 },
-                .newline => {
+                .semicolon => {
                     if (depth == 0) {
                         self.bump();
                         return;
@@ -2164,44 +2249,44 @@ fn firstFn(file: ast.File) *ast.FnDecl {
 // ---- §12 acceptance example -------------------------------------------------
 
 const example_program =
-    \\module main
+    \\module main;
     \\
-    \\import std.io
-    \\import std.text
+    \\import std.io;
+    \\import std.text;
     \\
     \\struct Counter {
     \\    value: i32
-    \\    fn add(self: &mut Counter, n: i32) -> void { self.value = self.value + n }
+    \\    fn add(self: &mut Counter, n: i32) -> void { self.value = self.value + n; }
     \\}
     \\
     \\fn safe_div(a: i32, b: i32) -> !i32 {
     \\    if (b == 0) {
-    \\        return error.divide_by_zero
+    \\        return error.divide_by_zero;
     \\    }
-    \\    return a / b
+    \\    return a / b;
     \\}
     \\
     \\fn main() -> !void {
-    \\    var c = Counter { value: 0 }
-    \\    c.add(1)
-    \\    c.add(2)
-    \\    io.print_int(c.value as i64)
-    \\    io.newline()
+    \\    var c = Counter { value: 0 };
+    \\    c.add(1);
+    \\    c.add(2);
+    \\    io.print_int(c.value as i64);
+    \\    io.newline();
     \\
     \\    let r = safe_div(10, 2) catch |e| {
-    \\        io.println("division failed")
-    \\        return
-    \\    }
-    \\    io.print_int(r as i64)
-    \\    io.newline()
+    \\        io.println("division failed");
+    \\        return;
+    \\    };
+    \\    io.print_int(r as i64);
+    \\    io.newline();
     \\
-    \\    let maybe = text.find("hello world", "wor")
+    \\    let maybe = text.find("hello world", "wor");
     \\    if (maybe) |idx| {
-    \\        io.print("found at ")
-    \\        io.print_int(idx as i64)
-    \\        io.newline()
+    \\        io.print("found at ");
+    \\        io.print_int(idx as i64);
+    \\        io.newline();
     \\    } else {
-    \\        io.println("not found")
+    \\        io.println("not found");
     \\    }
     \\}
     \\
@@ -2303,10 +2388,10 @@ test "parser: module and imports with alias" {
     defer arena.deinit();
     var bag = diag.DiagBag.init(arena.allocator());
     const file = try parseFile(arena.allocator(),
-        \\module my.app
+        \\module my.app;
         \\
-        \\import std.io
-        \\import std.text as txt
+        \\import std.io;
+        \\import std.text as txt;
         \\
     , &bag);
     try testing.expectEqual(@as(usize, 0), bag.error_count);
@@ -2321,7 +2406,7 @@ test "parser: function declaration with return type" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var bag = diag.DiagBag.init(arena.allocator());
-    const file = try parseFile(arena.allocator(), "fn add(a: i32, b: i32) -> i32 { return a + b }", &bag);
+    const file = try parseFile(arena.allocator(), "fn add(a: i32, b: i32) -> i32 { return a + b; }", &bag);
     try testing.expectEqual(@as(usize, 0), bag.error_count);
     const f = firstFn(file);
     try testing.expectEqualStrings("add", f.name);
@@ -2337,7 +2422,7 @@ test "parser: pub + generics + doc comment" {
     var bag = diag.DiagBag.init(arena.allocator());
     const src =
         \\/// 返回最大值
-        \\pub fn find_max<T: Ordered, U>(items: []T) -> ?T { return null }
+        \\pub fn find_max<T: Ordered, U>(items: []T) -> ?T { return null; }
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
     try testing.expectEqual(@as(usize, 0), bag.error_count);
@@ -2358,7 +2443,7 @@ test "parser: attrs #[test] and extern fn" {
         \\#[test]
         \\fn t() -> void { }
         \\
-        \\extern fn strlen(s: str) -> usize
+        \\extern fn strlen(s: str) -> usize;
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
     try testing.expectEqual(@as(usize, 0), bag.error_count);
@@ -2378,8 +2463,8 @@ test "parser: struct fields + methods + pub visibility" {
         \\pub struct Point {
         \\    x: f64
         \\    pub y: f64,
-        \\    fn norm(self: &Point) -> f64 { return self.x * self.x + self.y * self.y }
-        \\    fn move_by(self: &mut Point, dx: f64, dy: f64) -> void { self.x = self.x + dx }
+        \\    fn norm(self: &Point) -> f64 { return self.x * self.x + self.y * self.y; }
+        \\    fn move_by(self: &mut Point, dx: f64, dy: f64) -> void { self.x = self.x + dx; }
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -2441,11 +2526,11 @@ test "parser: interface + impl" {
     var bag = diag.DiagBag.init(arena.allocator());
     const src =
         \\interface Shape {
-        \\    fn area(self: &Self) -> f64
+        \\    fn area(self: &Self) -> f64;
         \\}
         \\
         \\impl Shape for Point {
-        \\    fn area(self: &Point) -> f64 { return 0.0 }
+        \\    fn area(self: &Point) -> f64 { return 0.0; }
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -2466,8 +2551,8 @@ test "parser: const declaration" {
     defer arena.deinit();
     var bag = diag.DiagBag.init(arena.allocator());
     const file = try parseFile(arena.allocator(),
-        \\const MAX: usize = 1024
-        \\pub const NAME = "z"
+        \\const MAX: usize = 1024;
+        \\pub const NAME = "z";
     , &bag);
     try testing.expectEqual(@as(usize, 0), bag.error_count);
     try testing.expectEqual(@as(usize, 2), file.items.len);
@@ -2532,19 +2617,19 @@ test "parser: statements let/var/assign/compound" {
     var bag = diag.DiagBag.init(arena.allocator());
     const src =
         \\fn f() -> void {
-        \\    let x = 1
-        \\    var y: i32 = 2
-        \\    x = 3
-        \\    y += 1
-        \\    y -= 1
-        \\    y *= 2
-        \\    y /= 2
-        \\    y %= 2
-        \\    y &= 1
-        \\    y |= 1
-        \\    y ^= 1
-        \\    y <<= 1
-        \\    y >>= 1
+        \\    let x = 1;
+        \\    var y: i32 = 2;
+        \\    x = 3;
+        \\    y += 1;
+        \\    y -= 1;
+        \\    y *= 2;
+        \\    y /= 2;
+        \\    y %= 2;
+        \\    y &= 1;
+        \\    y |= 1;
+        \\    y ^= 1;
+        \\    y <<= 1;
+        \\    y >>= 1;
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -2567,12 +2652,12 @@ test "parser: return/break/continue/defer" {
     var bag = diag.DiagBag.init(arena.allocator());
     const src =
         \\fn f() -> void {
-        \\    defer cleanup()
+        \\    defer cleanup();
         \\    while (true) {
-        \\        break
-        \\        continue
+        \\        break;
+        \\        continue;
         \\    }
-        \\    return
+        \\    return;
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -2620,14 +2705,14 @@ test "parser: precedence and associativity" {
     var bag = diag.DiagBag.init(arena.allocator());
     const file = try parseFile(arena.allocator(),
         \\fn f() -> i32 {
-        \\    let a = 1 + 2 * 3
-        \\    let b = (1 + 2) * 3
-        \\    let c = true or false and true
-        \\    let d = 1 | 2 ^ 3 & 4
-        \\    let e = 1 << 2 + 3
-        \\    let g = 1 == 2 or 3 != 4
-        \\    let h = not true and false
-        \\    return -a * 2
+        \\    let a = 1 + 2 * 3;
+        \\    let b = (1 + 2) * 3;
+        \\    let c = true or false and true;
+        \\    let d = 1 | 2 ^ 3 & 4;
+        \\    let e = 1 << 2 + 3;
+        \\    let g = 1 == 2 or 3 != 4;
+        \\    let h = not true and false;
+        \\    return -a * 2;
         \\}
     , &bag);
     try testing.expectEqual(@as(usize, 0), bag.error_count);
@@ -2673,12 +2758,12 @@ test "parser: orelse and catch precedence" {
     var bag = diag.DiagBag.init(arena.allocator());
     const src =
         \\fn f() -> i32 {
-        \\    let a = x orelse y catch 0
-        \\    let b = f() catch |e| { return 0 }
-        \\    let c = f() catch 1
-        \\    let d = a or b
-        \\    let e = try f() + 1
-        \\    return a
+        \\    let a = x orelse y catch 0;
+        \\    let b = f() catch |e| { return 0; };
+        \\    let c = f() catch 1;
+        \\    let d = a or b;
+        \\    let e = try f() + 1;
+        \\    return a;
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -2706,12 +2791,12 @@ test "parser: postfix chain call/index/slice/field/unwrap/cast" {
     var bag = diag.DiagBag.init(arena.allocator());
     const src =
         \\fn f(a: []i32) -> i32 {
-        \\    let x = g(1, 2)[0].field.?
-        \\    let y = a[1..3]
-        \\    let z = a[..3]
-        \\    let w = a[1..]
-        \\    let v = a[..]
-        \\    return x as i32
+        \\    let x = g(1, 2)[0].field.?;
+        \\    let y = a[1..3];
+        \\    let z = a[..3];
+        \\    let w = a[1..];
+        \\    let v = a[..];
+        \\    return x as i32;
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -2740,10 +2825,10 @@ test "parser: try expression / try block / try ErrSet block" {
     var bag = diag.DiagBag.init(arena.allocator());
     const src =
         \\fn f() -> !i32 {
-        \\    let a = try g()
-        \\    let b = try { g() }
-        \\    let c = try FileError { g() }
-        \\    return try g()
+        \\    let a = try g();
+        \\    let b = try { g() };
+        \\    let c = try FileError { g() };
+        \\    return try g();
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -2763,18 +2848,18 @@ test "parser: match patterns" {
     const src =
         \\fn f(op: Op) -> i32 {
         \\    match op {
-        \\        .add => { return 1 }
-        \\        .number(n) => { return n }
-        \\        else => { return 0 }
+        \\        .add => { return 1; }
+        \\        .number(n) => { return n; }
+        \\        else => { return 0; }
         \\    }
         \\    match 1 {
-        \\        x => { return 1 }
-        \\        _ => { return 2 }
-        \\        2 => { return 3 }
-        \\        true => { return 4 }
-        \\        "s" => { return 5 }
+        \\        x => { return 1; }
+        \\        _ => { return 2; }
+        \\        2 => { return 3; }
+        \\        true => { return 4; }
+        \\        "s" => { return 5; }
         \\    }
-        \\    return 0
+        \\    return 0;
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -2803,12 +2888,12 @@ test "parser: struct init single-line, multiline, empty" {
     var bag = diag.DiagBag.init(arena.allocator());
     const src =
         \\fn f() -> void {
-        \\    let a = Point { x: 1.0, y: 2.0 }
+        \\    let a = Point { x: 1.0, y: 2.0 };
         \\    let b = Point {
         \\        x: 1.0
         \\        y: 2.0,
-        \\    }
-        \\    let c = Point {}
+        \\    };
+        \\    let c = Point {};
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -2830,12 +2915,12 @@ test "parser: builtins and enum literals and error values" {
     var bag = diag.DiagBag.init(arena.allocator());
     const src =
         \\fn f() -> !i32 {
-        \\    @print("hi")
-        \\    @println("x")
-        \\    let a = @len(xs)
-        \\    let b = .add
-        \\    let c = .number(3)
-        \\    return error.divide_by_zero
+        \\    @print("hi");
+        \\    @println("x");
+        \\    let a = @len(xs);
+        \\    let b = .add;
+        \\    let c = .number(3);
+        \\    return error.divide_by_zero;
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -2861,7 +2946,7 @@ test "parser: unsafe block and #![unsafe] file attribute" {
         \\
         \\fn f(p: *u8) -> void {
         \\    unsafe {
-        \\        let x = *p
+        \\        let x = *p;
         \\    }
         \\}
     ;
@@ -2881,12 +2966,12 @@ test "parser: array literals" {
     var bag = diag.DiagBag.init(arena.allocator());
     const src =
         \\fn f() -> void {
-        \\    let a = [3]i32{1, 2, 3}
+        \\    let a = [3]i32{1, 2, 3};
         \\    let b = [_]u8{
         \\        1,
         \\        2,
-        \\    }
-        \\    let c = [2]Point{Point { x: 1 }, Point { x: 2 }}
+        \\    };
+        \\    let c = [2]Point{Point { x: 1 }, Point { x: 2 }};
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -2914,15 +2999,15 @@ test "parser: newlines are trivia inside parens/brackets/type args" {
         \\    let x = g(
         \\        1,
         \\        2,
-        \\    )
+        \\    );
         \\    let y = xs[
         \\        0
-        \\    ]
+        \\    ];
         \\    let z = g(1 +
-        \\        2)
+        \\        2);
         \\    return f(
         \\        x,
-        \\    )
+        \\    );
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -2953,12 +3038,12 @@ test "parser: block tail expression rule" {
     var bag = diag.DiagBag.init(arena.allocator());
     const src =
         \\fn f() -> i32 {
-        \\    let a = { 1 + 2 }
+        \\    let a = { 1 + 2 };
         \\    let b = {
         \\        1
-        \\    }
-        \\    let c = { let q = 1; q }
-        \\    let d = { 5; }
+        \\    };
+        \\    let c = { let q = 1; q };
+        \\    let d = { 5; };
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -2974,15 +3059,15 @@ test "parser: block tail expression rule" {
     try testing.expect(d.tail == null and d.stmts.len == 1);
 }
 
-test "parser: multiline block comment terminates a statement" {
+test "parser: multiline block comment is trivia between statements" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var bag = diag.DiagBag.init(arena.allocator());
     const src =
         \\fn f() -> void {
         \\    let x = 1 /* comment
-        \\    spanning lines */
-        \\    let y = 2
+        \\    spanning lines */;
+        \\    let y = 2;
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -2991,12 +3076,133 @@ test "parser: multiline block comment terminates a statement" {
     try testing.expectEqual(@as(usize, 2), b.stmts.len);
 }
 
-test "parser: E0104 missing newline between statements" {
-    try expectCodes("fn f() -> void { let x = 1 let y = 2 }", &.{"E0104"});
+test "parser: M1.1 E0104 missing ';' after let (message + note)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let x = 1
+        \\    return;
+        \\}
+    ;
+    _ = try parseFile(arena.allocator(), src, &bag);
+    var saw = false;
+    for (bag.items.items) |d| {
+        if (!std.mem.eql(u8, d.code, "E0104")) continue;
+        if (std.mem.indexOf(u8, d.message, "expected ';' after statement") == null) continue;
+        saw = true;
+        try testing.expect(d.note != null);
+        try testing.expect(std.mem.indexOf(u8, d.note.?, "Z statements must end with ';'") != null);
+    }
+    try testing.expect(saw);
 }
 
-test "parser: E0105 expected expression" {
-    try expectCodes("fn f() -> i32 { let x = 1 + }", &.{"E0105"});
+test "parser: M1.1 E0104 missing ';' after return" {
+    try expectCodes("fn f() -> i32 {\n    return 1\n}", &.{"E0104"});
+}
+
+test "parser: M1.1 E0104 missing ';' after expression statement" {
+    try expectCodes("fn f() -> void {\n    foo()\n    bar();\n}", &.{"E0104"});
+}
+
+test "parser: M1.1 E0104 missing ';' after module declaration" {
+    try expectCodes("module main\n", &.{"E0104"});
+}
+
+test "parser: M1.1 E0104 missing ';' after import" {
+    try expectCodes("import std.io\n", &.{"E0104"});
+}
+
+test "parser: M1.1 E0104 missing ';' after const" {
+    try expectCodes("const X: i32 = 1\n", &.{"E0104"});
+}
+
+test "parser: M1.1 E0104 missing ';' after break/continue" {
+    try expectCodes("fn f() -> void {\n    while (true) {\n        break\n    }\n}", &.{"E0104"});
+}
+
+test "parser: M1.1 E0104 missing ';' after defer expr" {
+    try expectCodes("fn f() -> void {\n    defer cleanup()\n}", &.{"E0104"});
+}
+
+test "parser: M1.1 E0105 expected expression" {
+    try expectCodes("fn f() -> i32 { let x = 1 +; }", &.{"E0105"});
+}
+
+test "parser: M1.1 block-like statements need no ';' (tail if expression)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn sign(x: i32) -> i32 {
+        \\    if (x > 0) {
+        \\        1
+        \\    } else if (x < 0) {
+        \\        -1
+        \\    } else {
+        \\        0
+        \\    }
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expectEqual(@as(usize, 0), b.stmts.len);
+    try testing.expect(b.tail != null and b.tail.?.* == .if_expr);
+}
+
+test "parser: M1.1 tail expression `fn f() -> i32 { 1 }`" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), "fn f() -> i32 { 1 }", &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expectEqual(@as(usize, 0), b.stmts.len);
+    try testing.expect(b.tail != null and b.tail.?.* == .int_lit);
+}
+
+test "parser: M1.1 tail expression `{ let x = 1; x }`" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> i32 {
+        \\    let a = { let x = 1; x };
+        \\    return a;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expectEqual(@as(usize, 2), b.stmts.len);
+    const inner = b.stmts[0].let_decl.init.?.block;
+    try testing.expectEqual(@as(usize, 1), inner.stmts.len);
+    try testing.expect(inner.tail != null and inner.tail.?.* == .ident);
+}
+
+test "parser: M1.1 optional ';' after block-like statements yields no empty stmt" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f(c: bool) -> void {
+        \\    if (c) { }
+        \\    ;
+        \\    ;
+        \\    while (false) { };
+        \\    {
+        \\    };
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    // if, while, block, return — the swallowed `;` produce no statement nodes.
+    try testing.expectEqual(@as(usize, 4), b.stmts.len);
+    try testing.expect(b.tail == null);
 }
 
 test "parser: E0104 malformed declaration recovers" {
@@ -3005,7 +3211,7 @@ test "parser: E0104 malformed declaration recovers" {
     var bag = diag.DiagBag.init(arena.allocator());
     const src =
         \\fn ( { }
-        \\let x = 1
+        \\let x = 1;
         \\fn ok() -> void { }
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -3040,14 +3246,14 @@ test "parser: unsupported async reports E0105 (not silently ignored)" {
     try expectCodes("fn f() -> void { async { } }", &.{"E0105"});
 }
 
-test "parser: interface method without body needs no semicolon" {
+test "parser: interface method signature with semicolon" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var bag = diag.DiagBag.init(arena.allocator());
     const src =
         \\interface Shape {
-        \\    fn area(self: &Self) -> f64
-        \\    fn name(self: &Self) -> str
+        \\    fn area(self: &Self) -> f64;
+        \\    fn name(self: &Self) -> str;
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -3064,10 +3270,10 @@ test "parser: else on its own line" {
     const src =
         \\fn f(c: bool) -> i32 {
         \\    if (c) {
-        \\        return 1
+        \\        return 1;
         \\    }
         \\    else {
-        \\        return 2
+        \\        return 2;
         \\    }
         \\}
     ;
@@ -3085,7 +3291,7 @@ test "parser: nested generic annotation followed by assignment (>>= split)" {
     var bag = diag.DiagBag.init(arena.allocator());
     const src =
         \\fn f(m: Map<str, List<i32>>) -> void {
-        \\    let x: Map<str, List<i32>>= m
+        \\    let x: Map<str, List<i32>>= m;
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -3150,10 +3356,10 @@ test "parser: defer block and for over a call" {
     const src =
         \\fn f() -> void {
         \\    defer {
-        \\        cleanup()
+        \\        cleanup();
         \\    }
         \\    for item in get_items() {
-        \\        use(item)
+        \\        use(item);
         \\    }
         \\}
     ;
@@ -3184,7 +3390,7 @@ test "parser: block-level try containing an inner catch (parsed; E0602 is checke
     const src =
         \\fn f() -> !void {
         \\    try {
-        \\        let x = g() catch 0
+        \\        let x = g() catch 0;
         \\        h(x)
         \\    }
         \\}
@@ -3213,7 +3419,7 @@ test "parser: const with struct literal initializer" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var bag = diag.DiagBag.init(arena.allocator());
-    const file = try parseFile(arena.allocator(), "const ORIGIN: Point = Point { x: 0.0, y: 0.0 }\n", &bag);
+    const file = try parseFile(arena.allocator(), "const ORIGIN: Point = Point { x: 0.0, y: 0.0 };\n", &bag);
     try testing.expectEqual(@as(usize, 0), bag.error_count);
     try testing.expect(file.items[0].const_decl.value.* == .struct_init);
 }
@@ -3222,7 +3428,7 @@ test "parser: CRLF line endings" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var bag = diag.DiagBag.init(arena.allocator());
-    const src = "fn f() -> i32 {\r\n    let x = 1\r\n    return x\r\n}\r\n";
+    const src = "fn f() -> i32 {\r\n    let x = 1;\r\n    return x;\r\n}\r\n";
     const file = try parseFile(arena.allocator(), src, &bag);
     try testing.expectEqual(@as(usize, 0), bag.error_count);
     try testing.expectEqual(@as(usize, 2), firstFn(file).body.?.stmts.len);
@@ -3237,15 +3443,15 @@ test "parser: comment-only file" {
     try testing.expectEqual(@as(usize, 0), file.items.len);
 }
 
-test "parser: nested block comment with newline keeps statements separated" {
+test "parser: nested block comment across lines is trivia" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var bag = diag.DiagBag.init(arena.allocator());
     const src =
         \\fn f() -> void {
         \\    let a = 1 /* outer /* inner
-        \\    */ still outer */
-        \\    let b = 2
+        \\    */ still outer */;
+        \\    let b = 2;
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -3260,10 +3466,10 @@ test "parser: match on call subject" {
     const src =
         \\fn f() -> i32 {
         \\    match get_op() {
-        \\        .add => { return 1 }
-        \\        else => { return 0 }
+        \\        .add => { return 1; }
+        \\        else => { return 0; }
         \\    }
-        \\    return 0
+        \\    return 0;
         \\}
     ;
     const file = try parseFile(arena.allocator(), src, &bag);
@@ -3279,8 +3485,8 @@ test "parser: struct literal inside for body (allow_struct_init restore)" {
     const src =
         \\fn f(items: []i32) -> void {
         \\    for item in items {
-        \\        let p = Point { x: item }
-        \\        use(p)
+        \\        let p = Point { x: item };
+        \\        use(p);
         \\    }
         \\}
     ;
@@ -3289,4 +3495,87 @@ test "parser: struct literal inside for body (allow_struct_init restore)" {
     const body = firstFn(file).body.?.stmts[0].for_stmt.body;
     try testing.expect(body.stmts[0].* == .let_decl);
     try testing.expect(body.stmts[0].let_decl.init.?.* == .struct_init);
+}
+
+// ---------------------------------------------------------------------------
+// M1.1 strict semicolon tests (RFC-0001 / ADR-0004)
+// ---------------------------------------------------------------------------
+// In strict mode a `;` is mandatory for statement-like constructs; block-like
+// statements take one optional `;`; a trailing expression before `}` is a tail
+// expression without `;`. Newlines are pure layout trivia (except in member
+// lists, where they separate members).
+
+test "parser: semicolons after module/import/const (M1.1)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\module main;
+        \\
+        \\import std.io;
+        \\import std.text as txt;
+        \\
+        \\const MAX: usize = 1024;
+        \\pub const NAME = "z";
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqualStrings("main", file.module);
+    try testing.expectEqual(@as(usize, 2), file.imports.len);
+    try testing.expectEqualStrings("txt", file.imports[1].alias.?);
+    try testing.expectEqual(@as(usize, 2), file.items.len);
+    try testing.expect(file.items[0].const_decl.ty != null);
+    try testing.expectEqual(ast.Visibility.public, file.items[1].const_decl.visibility);
+}
+
+test "parser: semicolons after extern fn and interface signatures (M1.1)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\extern fn strlen(s: str) -> usize;
+        \\
+        \\interface Shape {
+        \\    fn area(self: &Self) -> f64;
+        \\    fn name(self: &Self) -> str;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 2), file.items.len);
+    const strlen = file.items[0].fn_decl;
+    try testing.expect(strlen.is_extern and strlen.body == null);
+    const iface = file.items[1].interface_decl;
+    try testing.expectEqual(@as(usize, 2), iface.methods.len);
+    try testing.expect(iface.methods[0].body == null);
+    try testing.expect(iface.methods[1].body == null);
+}
+
+test "parser: statement semicolons, one-line statements, optional block-like ';' (M1.1)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f(c: bool, xs: []i32) -> void {
+        \\    let x = 1;
+        \\    var y: i32 = 2; var z = 3;
+        \\    y = 4;
+        \\    y += 1;
+        \\    if (c) { };
+        \\    while (false) { }
+        \\    for i in xs { }
+        \\    {
+        \\    };
+        \\    ;
+        \\    defer cleanup();
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    // let, var, var, assign, compound, if, while, for, block, defer, return
+    try testing.expectEqual(@as(usize, 11), b.stmts.len);
+    try testing.expect(b.tail == null);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
 }

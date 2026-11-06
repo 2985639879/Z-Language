@@ -434,12 +434,12 @@ fn cmdNew(alloc: std.mem.Allocator, name: []const u8, stdout: anytype, stderr: a
         \\
     , .{name});
     const main_z =
-        \\module main
+        \\module main;
         \\
-        \\import std.io
+        \\import std.io;
         \\
         \\fn main() -> !void {
-        \\    io.println("hello from Z")
+        \\    io.println("hello from Z");
         \\}
         \\
     ;

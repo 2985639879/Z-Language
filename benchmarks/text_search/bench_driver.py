@@ -138,7 +138,7 @@ def build_empty_z(tmpdir):
     src = os.path.join(tmpdir, "bench_empty.z")
     binary = os.path.join(tmpdir, "bench_empty")
     with open(src, "w", encoding="utf-8") as f:
-        f.write("module main\n\nfn main() -> !void {\n}\n")
+        f.write("module main;\n\nfn main() -> !void {\n}\n")
     z_build(src, binary)
     return binary
 

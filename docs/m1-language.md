@@ -4,14 +4,17 @@
 > 与 [`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)
 > 冲突时，规范优先；本文只是把 v8.0 中 M1 落地的部分**具体化**，未列入的能力一律
 > 为「M1 不支持」（见 §14），必须报诊断而不是静默忽略。
+>
+> **M1.1 语法修订**：语句以 `;` 终止（RFC-0001 / ADR-0004）。换行是纯排版 trivia，
+> 不做自动分号插入（ASI）。所有示例与迁移后的源码均使用 `;`。
 
 ## 1. 编译单元
 
 ```z
-module main            // 可选，默认取文件名
+module main;               // 模块声明以 `;` 结尾（可省略，默认取文件名）
 
-import std.io          // 解析为 <root>/std/io.z
-import std.text as txt // 别名
+import std.io;             // `import <模块>;` 解析为 <root>/std/io.z
+import std.text as txt;    // 别名
 
 // ... 顶层声明
 ```
@@ -20,13 +23,15 @@ import std.text as txt // 别名
   `std.*`；M2 支持项目内相对 import）。
 - 顶层声明：`fn` / `struct` / `class` / `enum` / `interface` / `impl` / `const`。
 - `pub` 前缀导出；默认私有。
+- `module`、`import`、`const` 以 `;` 结尾；`fn`/`struct`/`class`/`enum`/`interface`/`impl`
+  以它们的 `}` 结束，不需要 `;`。
 
 ## 2. 词法
 
 - 行注释 `//`、文档注释 `///`、块注释 `/* ... */`（可嵌套）。
-- **换行是语句终止符**（Z 不用分号；`;` 也接受但 fmt 会移除）。
-  - 圆括号 `()`、方括号 `[]`、类型参数 `<>` 内部换行是普通空白。
-  - 表达式**不允许**跨行（除上述括号内）；需要拆行时加括号。
+- **语句以 `;` 终止**；换行在 `()`、`[]`、`<>`、`{}` 内都是 trivia。
+  - 一行可写多条语句（`f(); g();`），一条语句也可跨多行（在括号/花括号内）。
+  - **没有自动分号插入**：漏写 `;` 是编译错误 `E0104`，不会靠换行猜测。
 - 字面量：十进制/十六进制 `0x`/二进制 `0b`/八进制 `0o` 整数，可带 `_`；
   浮点 `1.5`、`1e9`；`true`/`false`；`null`；`'c'`；`"..."`（支持 `\n \t \\ \" \0 \xNN \u{...}`）。
 - 标识符 `[A-Za-z_][A-Za-z0-9_]*`；关键字见 `token.zig`。
@@ -41,9 +46,9 @@ import std.text as txt // 别名
 | `str` | `[]const u8` 的别名，字符串字面量类型 |
 | `[]T` | 切片（`T` 为 `u8` 时即字节切片） |
 | `[N]T` | 定长数组；`[_]T` 仅用于字面量/初始化时长度推断 |
-| `[*]T` | 多项指针（仅 `unsafe` 模块） |
+| `[*]T` | 多项指针（仅 `unsafe` 上下文） |
 | `&T` / `&mut T` | 共享/独占借用 |
-| `*T` / `*mut T` | 裸指针（仅 `unsafe` 模块） |
+| `*T` / `*mut T` | 裸指针（仅 `unsafe` 上下文） |
 | `?T` | 可空 |
 | `!T` | 错误联合；`!void` 合法 |
 | `Name` / `Name<T,...>` | 用户类型 |
@@ -54,77 +59,137 @@ import std.text as txt // 别名
 ## 4. 声明
 
 ```z
-// 函数
-fn add(a: i32, b: i32) -> i32 { return a + b }
+// 函数：块体，不需要结尾 `;`
+fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
 
 // pub + 文档注释
 /// 返回最大值
-pub fn find_max<T: Ordered>(items: []T) -> ?T { ... }
+pub fn find_max<T: Ordered>(items: []T) -> ?T {
+    if (@len(items) == 0) {
+        return null;
+    }
+    var best = items[0];
+    for item in items[1..] {
+        if (item > best) {
+            best = item;
+        }
+    }
+    return best;
+}
 
 // 可变参数：调用点必须传左值
-fn bump(mut x: i32) -> i32 { x = x + 1; return x }
+fn bump(mut x: i32) -> i32 {
+    x = x + 1;
+    return x;
+}
 
-// extern（C ABI，M1 仅允许出现在 std 模块）
-extern fn strlen(s: str) -> usize
+// extern（C ABI，M1 仅允许出现在 std 模块）：无函数体，必须 `;`
+extern fn strlen(s: str) -> usize;
 
-// 结构体：字段 + 方法
+// 结构体：字段一行一个（逗号分隔也接受），方法在体内
 struct Point {
     x: f64
     y: f64
 
-    fn norm(self: &Point) -> f64 { return self.x * self.x + self.y * self.y }
-    fn move_by(self: &mut Point, dx: f64, dy: f64) -> void { self.x = self.x + dx }
+    fn norm(self: &Point) -> f64 {
+        return self.x * self.x + self.y * self.y;
+    }
+    fn move_by(self: &mut Point, dx: f64, dy: f64) -> void {
+        self.x = self.x + dx;
+        self.y = self.y + dy;
+    }
 }
 
-// 类：同 struct，但默认非 Copy（移动语义）、可有 Drop::drop
+// 类：同 struct，但默认非 Copy（移动语义）、可有显式析构方法 drop
 class Buffer {
     ptr: [*]u8
     len: usize
-    fn drop(self: &mut Buffer) -> void { ... }   // 显式析构，defer buf.drop()
+
+    fn drop(self: &mut Buffer) -> void {
+        mem.heap_free(self.ptr, self.len);
+    }
 }
 
-// 枚举
+// 枚举：变体逗号分隔（换行亦可），尾逗号允许
 enum Op { add, sub, number(i32) }
 
-// 接口（M1 仅静态分发）
+// 接口（M1 仅静态分发）：方法签名以 `;` 结尾
 interface Shape {
-    fn area(self: &Self) -> f64
+    fn area(self: &Self) -> f64;
 }
 
 impl Shape for Point {
-    fn area(self: &Point) -> f64 { return 0.0 }
+    fn area(self: &Point) -> f64 {
+        return self.x * self.y;
+    }
 }
 
-// 常量
-const MAX: usize = 1024
+// 常量：`;` 结尾
+const MAX: usize = 1024;
 ```
 
-- 字段/枚举项用换行或逗号分隔，尾逗号允许。
+- 方法**静态分发**：`p.area()` 在编译期按 `p` 的静态类型解析；`dyn Shape`
+  解析后报 `E0604`（M2 实现）。
 - `Self` 在 `interface`/`impl` 中表示实现类型。
-- M1 方法**静态分发**：`p.area()` 在编译期按 `p` 的静态类型解析；`dyn Shape`
-  解析但报 `E0604`（M2 实现）。
 
-## 5. 语句
+## 5. 语句（全部以 `;` 结尾，block-like 除外）
 
 ```z
-let x = 1              // 不可变，类型推断
-var y: i32 = 2         // 可变
-x = 3                  // E0301：不可变赋值
-y += 1                 // 复合赋值：+= -= *= /= %= &= |= ^= <<= >>=
-return expr            // 或 return
-break / continue
-defer stmt             // 作用域退出时逆序执行；M1 仅块作用域（循环体内禁止）
-while (cond) { ... }
-for item in items { ... }          // items: []T / [N]T / str
-if (cond) { ... } else if (...) { ... } else { ... }
-if (maybe) |v| { ... } else { ... } // 可空捕获
-{ ... }                // 块语句
+let x = 1;                 // 不可变，类型推断，`;` 必须
+var y: i32 = 2;            // 可变
+x = 3;                     // E0301：不可变赋值
+y += 1;                    // 复合赋值：+= -= *= /= %= &= |= ^= <<= >>=
+return expr;               // 或 return;
+break;                     // 循环内
+continue;                  // 循环内
+defer expr;                // 作用域退出时逆序执行；M1 仅块作用域（循环体内禁止）
+defer { expr; };           // 块形式：`defer { ... }` 不需要 `;`
 ```
 
-- 赋值是语句，不是表达式。
-- 块的值 = 块内最后一个**表达式语句**（无分号/后无更多语句时）；值未被使用时丢弃。
-  推荐显式 `return`。
-- `defer` 内的语句在 `return`/`try` 传播/块结束时都执行；逆序。
+block-like 语句（以 `}` 结束，不需要 `;`）：
+
+```z
+while (cond) {
+    body();
+}
+for item in items {        // items: []T / [N]T / str
+    body(item);
+}
+if (cond) {
+    a();
+} else if (other) {
+    b();
+} else {
+    c();
+}
+if (maybe) |v| {           // 可空捕获
+    use(v);
+} else {
+    fallback();
+}
+{                          // 裸块
+    scoped();
+}
+try {                      // 块级 try：块内每个 !T 调用自动传播
+    let data = load();
+    parse(data);
+}
+unsafe {                   // 裸指针操作
+    p.* = 1;
+}
+```
+
+规则：
+
+- `let`/`var`/赋值/表达式语句/`return`/`break`/`continue`/`defer expr` 必须以 `;` 结尾。
+- `if`/`while`/`for`/`match`/裸块/`unsafe {}`/`try {}`/`defer {}` 作为语句时不需要 `;`；
+  其后允许一个可选的 `;`（空语句），`z fmt` 会移除。
+- **块的值** = 块内最后一个**不以 `;` 结尾**的表达式语句（tail expression）；带 `;`
+  的表达式语句丢弃其值。block-like 表达式同样可作为 tail。
+- `defer` 内的语句在 `return` / `try` 传播 / 块结束时都执行；逆序。
+- 一处语句结束、下一处开始的判断只依赖 `;` 与 `}`，不依赖换行。
 
 ## 6. 表达式与优先级（从低到高）
 
@@ -152,19 +217,19 @@ if (maybe) |v| { ... } else { ... } // 可空捕获
 
 ```z
 match value {
-    .add => { return 1 }
-    .number(n) => { return n }
-    else => { return 0 }
+    .add => { return 1; }
+    .number(n) => { return n; }
+    else => { return 0; }
 }
 ```
   模式：`.variant`、`.variant(bind)`、`ident`（绑定/else 等价）、整数字面量、`bool`、
   字符串、`_`、`else`。M1 要求 `match` 覆盖枚举时必须列出全部 variant 或带 `else`。
-- 结构体初始化：`Point { x: 1.0, y: 2.0 }`（字段可换行）。
-- 数组字面量：`[3]i32{1, 2, 3}`、`[_]i32{1, 2, 3}`（长度推断；元素类型必须可推断）。
+  分支体为块（不需要 `;`）或表达式（需要 `,` 分隔）。
+- 结构体初始化：`Point { x: 1.0, y: 2.0 }`（字段逗号或换行分隔）。
+- 数组字面量：`[3]i32{1, 2, 3}`、`[_]i32{1, 2, 3}`（长度推断）。
 - 枚举：`.add`、`.number(3)`；类型由上下文推断。
 - 可空：`x orelse d`、`x.?`（空则 panic）、`if (x) |v| {...}`。禁止隐式解包。
 - 错误联合：`!T` 值只能被 `try`、`catch`、或整体 `match` 消费；否则 E0601。
-  `catch` 的 handler 必须是表达式或块。
 - 类型转换：`expr as T`（数值间允许；指针/整数间需 `unsafe`）。
 
 ## 7. 内置函数（`@` 前缀）
@@ -188,16 +253,15 @@ match value {
 ## 8. 错误处理 M1 规则
 
 1. 可能失败必须 `!T`；不得哨兵值。
-2. 每个 `!T` 调用必须被 `try` / `catch` / `match` / `orelse`? （`orelse` 只用于可空）
-   覆盖，否则 `E0601`。
+2. 每个 `!T` 调用必须被 `try` / `catch` / `match` 覆盖，否则 `E0601`。
 3. 空 `catch` 吞错 → `E0603`。
-4. `catch |err|` 绑定可用；handler 中 `return err` 合法（`err` 类型为错误）。
+4. `catch |err|` 绑定可用；handler 中 `return err;` 合法（`err` 类型为错误）。
 5. 错误名全局唯一、按名字 intern 成 `u32`；M1 不做具体错误集（M2）。
-6. 纯计算函数不得返回 `!T`（语义检查警告 `L0004`，不阻断）。
+6. 纯计算函数不得返回 `!T`（语义检查警告 `L0004`，M2，不阻断）。
 
 ## 9. 可空规则
 
-1. `?T` 必须显式处理：`if (x) |v|`、`x orelse d`、`x.?`。
+1. `?T` 必须显式处理：`if (x) |v| { ... }`、`x orelse d`、`x.?`。
 2. `null` 只能赋给 `?T`；`T` → `?T` 隐式提升允许。
 3. `?T` → `T` 隐式转换是 `E0401`。
 
@@ -212,61 +276,64 @@ match value {
    - 不可移动 `x`、不可赋值 `x` → `E0303`；
    - 同一作用域内不能同时存在 `&mut x` 与其他对 `x` 的借用 → `E0303`。
 5. `&mut T` 只能从 `var` 绑定得到 → `E0303`。
-6. 裸指针 `*T`/`[*]T` 仅在 `unsafe` 模块/块可用（M1：文件顶部 `#![unsafe]` 或
-   `unsafe { ... }` 块）。
+6. 裸指针 `*T`/`[*]T` 仅在 `unsafe` 上下文（文件顶部 `#![unsafe]` 或
+   `unsafe { ... }` 块）可用，否则 `E0701`。
 
 ## 11. 模块与可见性
 
-- `import` 后在文件中可直接用 `模块名.符号`（M1 简化：仅 std）。
-- 私有符号跨模块访问 → `E0205`。
+- `import std.text as txt;` 后可用 `txt.find(...)`。
+- 私有符号跨模块访问 → `E0205`（M1 仅别名路径检查）。
 
 ## 12. 一个完整 M1 程序（验收样例）
 
 ```z
-module main
+module main;
 
-import std.io
-import std.text
+import std.io;
+import std.text;
 
 struct Counter {
     value: i32
-    fn add(self: &mut Counter, n: i32) -> void { self.value = self.value + n }
+
+    fn add(self: &mut Counter, n: i32) -> void {
+        self.value = self.value + n;
+    }
 }
 
 fn safe_div(a: i32, b: i32) -> !i32 {
     if (b == 0) {
-        return error.divide_by_zero
+        return error.divide_by_zero;
     }
-    return a / b
+    return a / b;
 }
 
 fn main() -> !void {
-    var c = Counter { value: 0 }
-    c.add(1)
-    c.add(2)
-    io.print_int(c.value as i64)
-    io.newline()
+    var c = Counter { value: 0 };
+    c.add(1);
+    c.add(2);
+    io.print_int(c.value as i64);
+    io.newline();
 
     let r = safe_div(10, 2) catch |e| {
-        io.println("division failed")
-        return
-    }
-    io.print_int(r as i64)
-    io.newline()
+        io.println("division failed");
+        return;
+    };
+    io.print_int(r as i64);
+    io.newline();
 
-    let maybe = text.find("hello world", "wor")
+    let maybe = text.find("hello world", "wor");
     if (maybe) |idx| {
-        io.print("found at ")
-        io.print_int(idx as i64)
-        io.newline()
+        io.print("found at ");
+        io.print_int(idx as i64);
+        io.newline();
     } else {
-        io.println("not found")
+        io.println("not found");
     }
 }
 ```
 
-> `error.divide_by_zero`：错误值字面量语法（M1 需支持），代码生成 intern 为全局
-> 错误码；`return error.NAME` 只能在 `!T` 函数中。
+> `error.divide_by_zero`：错误值字面量语法，代码生成 intern 为全局错误码；
+> `return error.NAME;` 只能在 `!T` 函数中。
 
 ## 13. C 后端语义约定（backend 必须实现）
 
@@ -280,11 +347,11 @@ fn main() -> !void {
 ## 14. M1 明确不支持（必须报“未实现”，禁止静默忽略/降级）
 
 - `async`/`await`/`scope`/`detach`、通道、并发原语（§10）
-- `dyn` 动态分发（解析后报错）
+- `dyn` 动态分发（解析后报 E0604）
 - `comptime` 块、编译期反射
 - 具体错误集枚举（`FileError!void`）、错误 payload
 - 闭包、lambda、表达式体 `on_*`
-- 运算符重载、`Drop` 自动调用（M1 用显式 `defer x.drop()`）
+- 运算符重载、`Drop` 自动调用（M1 用显式 `defer x.drop();`）
 - 泛型类型实例化的完整单态化（M1 先支持泛型函数的简单实例化，`List<T>` 视工时）
 - `.zui` 只做解析/格式化/`emit-z`（UI 运行时不在 M1）
 - 包管理 `z pkg`、`z fix`、LSP/DAP、REPL、增量编译、JIT（roadmap）
@@ -297,13 +364,14 @@ fn main() -> !void {
 | 编译器单测 | `zig build test` | 全绿 |
 | 正向用例 | `./z test tests/cases` | 全部 stdout 与 `.expected` 一致 |
 | 负向用例 | `./z check tests/negative/*.z` | 退出码 1 且输出含预期诊断码 |
-| 格式化 | `./z fmt --check examples` | 幂等、退出码 0 |
+| 分号门禁 | `tests/negative/E0104_missing_semicolon.z` | 缺 `;` 必须报 E0104 |
+| 格式化 | `./z fmt --check examples std tests` | 幂等、退出码 0、输出含 `;` |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 输出 Z SIMD / 朴素 / libc 对比表 |
 
 ## 16. 工作分配提示（给各 teammate）
 
-- frontend：`token.zig` 已含全部 tag（含 `newline`/注释）；按本文 §1–§6 出 AST。
+- frontend：`token.zig` 已含全部 tag（含 `newline`/注释/`semicolon`）；按本文 §1–§6 出 AST。
 - semantics：本文 §8–§11 + `types.zig` 契约；诊断码见 AGENTS.md §4。
 - backend：本文 §13 + `pipeline.zig` 接口；运行时在 `runtime/`；import 需展开。
 - stdlib：按本文 §12 写正/负向用例与 `std/`；验收门禁 §15。
-- tooling：`z fmt` 按 §2/§5 风格；`.zui` 按规范 §11.1。
+- tooling：`z fmt` 按 §2/§5 风格（保留并输出 `;`）；`.zui` 按规范 §11.1。

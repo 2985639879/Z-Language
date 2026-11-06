@@ -1,11 +1,11 @@
-module main
+module main;
 
 fn boom() -> !i32 {
-    return error.boom
+    return error.boom;
 }
 
 fn main() -> !void {
     try {
-        let x = boom() catch 0
+        let x = boom() catch 0;
     }
 }

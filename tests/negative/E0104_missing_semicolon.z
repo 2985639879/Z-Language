@@ -1,0 +1,9 @@
+module main;
+
+import std.io;
+
+fn main() -> !void {
+    let x = 1 // 缺少 `;`（E0104 负向用例）：下一行是另一条语句。
+    io.print_int(x as i64);
+    io.newline();
+}

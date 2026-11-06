@@ -1,13 +1,13 @@
-module main
+module main;
 
-import std.io
+import std.io;
 
 fn main() -> !void {
-    io.println("hello, Z!")
-    io.print("abc")
-    io.print("\n")
-    io.print("tab:\there\n")
-    io.print("quote: \"q\" backslash: \\\n")
-    io.print("hex: \x41\n")
-    io.print("unicode: \u{4e2d}\n")
+    io.println("hello, Z!");
+    io.print("abc");
+    io.print("\n");
+    io.print("tab:\there\n");
+    io.print("quote: \"q\" backslash: \\\n");
+    io.print("hex: \x41\n");
+    io.print("unicode: \u{4e2d}\n");
 }

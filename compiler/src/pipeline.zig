@@ -871,13 +871,16 @@ test "pipeline: end-to-end hello (parse -> check -> C -> zig cc -> run)" {
     const dir = "/tmp/z_pipeline_test";
     std.fs.cwd().makePath(dir) catch {};
     const src_path = "/tmp/z_pipeline_test/hello.z";
+    // RFC-0001: statements/imports are `;`-terminated; block-like statements
+    // (`if`/`while`/`for`/`match`/裸块/unsafe/try) keep no trailing `;`, and a
+    // block tail expression stays semicolon-free.
     try writeFileAny(src_path,
-        \\module main
+        \\module main;
         \\
-        \\import std.io
+        \\import std.io;
         \\
         \\fn main() -> !void {
-        \\    io.println("hello from pipeline")
+        \\    io.println("hello from pipeline");
         \\}
         \\
     );

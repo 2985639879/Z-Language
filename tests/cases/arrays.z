@@ -1,37 +1,37 @@
-module main
+module main;
 
-import std.io
+import std.io;
 
 fn main() -> !void {
-    let xs = [5]i32{ 10, 20, 30, 40, 50 }
-    io.print("len=")
-    io.print_int(@len(xs) as i64)
-    io.newline()
+    let xs = [5]i32{ 10, 20, 30, 40, 50 };
+    io.print("len=");
+    io.print_int(@len(xs) as i64);
+    io.newline();
 
-    var total: i32 = 0
+    var total: i32 = 0;
     for x in xs {
-        total += x
+        total += x;
     }
-    io.print("sum=")
-    io.print_int(total as i64)
-    io.newline()
+    io.print("sum=");
+    io.print_int(total as i64);
+    io.newline();
 
-    io.print("xs2=")
-    io.print_int(xs[2] as i64)
-    io.newline()
+    io.print("xs2=");
+    io.print_int(xs[2] as i64);
+    io.newline();
 
-    var first3: i32 = 0
-    var i: usize = 0
+    var first3: i32 = 0;
+    var i: usize = 0;
     while (i < 3) {
-        first3 += xs[i]
-        i += 1
+        first3 += xs[i];
+        i += 1;
     }
-    io.print("first3=")
-    io.print_int(first3 as i64)
-    io.newline()
+    io.print("first3=");
+    io.print_int(first3 as i64);
+    io.newline();
 
-    let ys = [_]i32{ 1, 2, 3 }
-    io.print("ys_len=")
-    io.print_int(@len(ys) as i64)
-    io.newline()
+    let ys = [_]i32{ 1, 2, 3 };
+    io.print("ys_len=");
+    io.print_int(@len(ys) as i64);
+    io.newline();
 }

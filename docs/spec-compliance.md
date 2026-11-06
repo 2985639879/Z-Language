@@ -93,15 +93,23 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 | 验收项 | 命令 | 实测结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | 成功，`zig-out/bin/z` |
-| 编译器单测 | `zig build test` | 460 项通过（11 个模块 test binary，exit 0） |
+| 编译器单测 | `zig build test` | 515 项通过（10 个模块 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 零警告零错误 |
-| 正向端到端 | `sh tests/run.sh` | positive **18/18**，negative **12/12**，RESULT: PASS |
-| 格式化门禁 | `tools/fmt_check.sh` | 42 个文件 canonical + 两遍逐字节幂等 |
+| 正向端到端 | `sh tests/run.sh` | positive **19/19**，negative **14/14**，RESULT: PASS |
+| 格式化门禁 | `tools/fmt_check.sh` | 46 个文件 canonical + 两遍逐字节幂等 |
 | `.zui` 编译期转换 | `z ui dump` / `z ui emit-z examples/todo.zui` | 树形 dump 36 行、emit-z 67 行 Z builder，无运行时解析器 |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 2–64B 模式：SIMD vs 纯标量 **4.6–11.5×**；vs libc `strstr` 0.7–1.5×；三方 hits/checksum 一致 |
 | 脚手架 | `z new demo && z run demo/src/main.z` | 输出 `hello from Z` |
 | 标准库 API 可调用性 | `tests/cases/stdlib_api.z` | `std.sort`（数组→切片）、`mem.Arena` 跨模块方法、`std.text` 搜索、`std.core` 全部经端到端验证 |
-| 诊断 | `z check` 负向集 | 11 类诊断码（E0201/2/3、E0301/2/3、E0401/2、E0601/2/3）均按预期触发 |
+| 诊断 | `z check` 负向集 | 13 类诊断码（E0104、E0201/2/3、E0301/2/3、E0401/2、E0601/2/3）均按预期触发 |
 
 **仍然不声称**（与上文一致）：安全消除 pass 与 ≤5% 开销目标（M2）、相对 Zig 标准库
 ≥5× 文本搜索目标（需 Zig FFI 桥，M1 未提供）、并发/HTTP/LSP/DAP/包管理（M2+）。
+
+## 附 2：M1.1（2026-11-06）— 语句分隔符改为 `;`
+
+- 规范所有者要求语句必须有 `;` 分隔符；按 §20.1 走 RFC：[`rfcs/rfc-0001`](../rfcs/rfc-0001-semicolon-statements.md) + [`adr/0004`](../adr/0004-semicolon-statements.md)。
+- 影响：parser 严格化（缺 `;` → E0104）；换行成为纯 trivia；`z fmt` 保留/规范化 `;`；
+  全仓库 40 个 `.z` + 编译器内嵌片段迁移；新增负向用例 `E0104_missing_semicolon[_import]`。
+- 验收：`tests/run.sh` 正向 **19/19**、负向 **14/14**；`zig build test` **515** 项；fmt 44 文件幂等。
+- 这属于 §3.1.1「同一语义只有一种写法」的落实：语句边界由 `;` 唯一决定，不做 ASI。

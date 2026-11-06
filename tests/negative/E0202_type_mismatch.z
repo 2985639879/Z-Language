@@ -1,5 +1,5 @@
-module main
+module main;
 
 fn main() -> void {
-    let s: i32 = "hello"
+    let s: i32 = "hello";
 }

@@ -5,20 +5,32 @@
 //! `.z` formatter design (token-driven, no parser dependency):
 //!   * input is `lexer.tokenize`'s token stream (the frozen `token.zig`
 //!     contract); the formatter never re-scans the raw source itself,
+//!   * **statements end with `;`** (RFC-0001 / ADR-0004): the formatter
+//!     preserves the `;`, prints it with no preceding space and puts the next
+//!     statement on its own line. Block-like statements (`if`/`while`/`for`/
+//!     `match`/bare block/`unsafe {}`/`try {}`/`defer {}`) and declarations
+//!     end with `}`; one optional `;` after them is swallowed (empty
+//!     statement) so there is exactly one way to write a block-like statement,
+//!   * physical newlines are pure layout trivia (no automatic semicolon
+//!     insertion); they only separate declarations/members/match arms and
+//!     preserve up to one blank line between statements,
+//!   * `fmt` is **not** a syntax fixer: a missing `;` is left as-is (the
+//!     parser reports E0104) rather than being invented,
 //!   * 4-space indentation per brace level,
-//!   * one statement per line: physical `newline` tokens at bracket depth 0
-//!     terminate a line; `;` is accepted on input and removed,
 //!   * canonical spacing around operators, `:`, `,`, `.`, `..`, `.?`, `?T`,
-//!     `!T`, `&mut T`, `|v|` captures, generic `<>` vs comparison `<`,
+//!     `!T`, `?*T`, `&mut T`, `|v|` captures, generic `<>` vs comparison `<`,
 //!   * `{ ... }` blocks are multi-line; empty blocks are `{}`; struct/enum
 //!     initializers (`Point { x: 1.0, y: 2.0 }`) stay on one line when they
 //!     fit in 100 columns, otherwise break at commas; typed array literals use
 //!     `[3]i32{ 1, 2, 3 }` (short) or break one element per line (long),
+//!   * declaration bodies (`struct`/`class`/`enum`/`interface`/`impl`) put one
+//!     member per line without commas; body-less `fn` signatures keep their
+//!     `;`; match arms keep commas and go one per line,
 //!   * comments (`//`, `///`, `/* */`) are preserved; leading comments stay on
 //!     their own line, trailing line comments stay trailing,
 //!   * at most one consecutive blank line is kept; blank lines directly after
 //!     `{` or before `}` are dropped,
-//!   * lines longer than 100 columns are wrapped at comma boundaries inside
+//!   * lines longer than 100 columns are wrapped at token boundaries inside
 //!     `()` / `[]` / `<>` (one extra indent level),
 //!   * `format(format(x)) == format(x)` by construction: every layout
 //!     decision is a pure function of the token stream, so a second pass sees
@@ -28,7 +40,9 @@
 //!   * expression lines that cannot break at a comma are left long (> 100),
 //!   * physical newlines inside `<...>` generic argument lists that are *not*
 //!     recognised as generic are treated as statement boundaries,
-//!   * `.ztheme` / `z.pkg` formatting is not implemented (M2).
+//!   * `.ztheme` / `z.pkg` formatting is not implemented (M2),
+//!   * a comment after a block-like statement `}` is moved to its own next
+//!     line (trailing comments after `;` stay trailing).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -113,8 +127,48 @@ fn isContinuation(t: token.Tag) bool {
 // Formatter
 // ===========================================================================
 
-const InlineStyle = enum { array, struct_init };
 const max_inline_stack = 32;
+
+/// What kind of `{ ... }` a brace frame is.
+const BraceKind = enum {
+    /// Statements live here: `;`-terminated statements, block-like statements.
+    stmt_block,
+    /// `struct`/`class`/`enum`/`interface`/`impl` member list: one member per
+    /// line, no `;` except for body-less `fn` signatures.
+    decl_body,
+    /// `match { ... }` arm list: one arm per line, comma-separated.
+    match_body,
+    /// Multi-line struct initializer / typed array literal: comma separated.
+    literal,
+};
+
+const BraceFrame = struct {
+    kind: BraceKind,
+    /// Closing this frame ends a statement/declaration (block-like statements
+    /// and declarations) instead of continuing an expression.
+    is_stmt: bool,
+    /// `pending` stack length to truncate back to when a statement ends.
+    pending_floor: usize,
+};
+
+const CtorKind = enum {
+    if_,
+    while_,
+    for_,
+    match_,
+    unsafe_,
+    try_,
+    else_,
+    catch_,
+    defer_,
+    fn_,
+    decl,
+};
+
+const PendingCtor = struct {
+    kind: CtorKind,
+    is_stmt: bool,
+};
 
 const Formatter = struct {
     alloc: Allocator,
@@ -125,7 +179,12 @@ const Formatter = struct {
     line_width: usize = 0,
     line_first_tag: ?token.Tag = null,
 
-    indent: u32 = 0,
+    brace_stack: std.ArrayList(BraceFrame),
+    /// Block-like constructs whose opening `{` has not been seen yet. Used to
+    /// classify braces (statement block vs declaration body vs match body) and
+    /// to know whether a closing `}` ends a statement.
+    pending: std.ArrayList(PendingCtor),
+
     paren_depth: u32 = 0,
     bracket_depth: u32 = 0,
     angle_depth: u32 = 0,
@@ -141,9 +200,23 @@ const Formatter = struct {
     prev: ?token.Tag = null,
     prev_prev: ?token.Tag = null,
     prev_unary: bool = false,
+    /// The previous token was a *type prefix* sigil (`?T`, `!T`) rather than an
+    /// expression unary operator: those hug whatever follows (`?*T`, `![]u8`).
+    prev_unary_soft: bool = false,
     capture_open: bool = false,
     /// Set right before emitting an array-literal `{` so spacing skips it.
     brace_no_space: bool = false,
+
+    /// True when the next significant token begins a statement (after `;`,
+    /// after a block-like `}`, at block/member/arm start, at file start).
+    at_stmt_start: bool = true,
+    /// `else` / `catch` blocks of an if/try chain are statement-like when the
+    /// chain itself began a statement.
+    pending_else_stmt: bool = false,
+    pending_catch_stmt: bool = false,
+    /// A `;` was emitted and a trailing comment follows on the same line; the
+    /// statement is finished after the comment line ends.
+    pend_finish_after_comment: bool = false,
 
     fn init(alloc: Allocator, toks: []const token.Token) Formatter {
         return .{
@@ -151,8 +224,12 @@ const Formatter = struct {
             .toks = toks,
             .out = std.ArrayList(u8).init(alloc),
             .line = std.ArrayList(u8).init(alloc),
+            .brace_stack = std.ArrayList(BraceFrame).init(alloc),
+            .pending = std.ArrayList(PendingCtor).init(alloc),
         };
     }
+
+    // ---- main loop ---------------------------------------------------------
 
     fn run(self: *Formatter) ![]u8 {
         var i: usize = 0;
@@ -165,7 +242,7 @@ const Formatter = struct {
             switch (t.tag) {
                 .eof => break,
                 .newline => {
-                    try self.handleNewline(i);
+                    try self.handleNewline();
                     i += 1;
                 },
                 .line_comment, .doc_comment => {
@@ -177,25 +254,17 @@ const Formatter = struct {
                     i += 1;
                 },
                 .semicolon => {
-                    // §2: `;` accepted on input, removed by fmt.
-                    if (self.line.items.len != 0) try self.endLine();
+                    i = try self.handleSemicolon(i);
+                },
+                .comma => {
+                    try self.handleComma(t, i);
                     i += 1;
                 },
                 .l_brace => {
                     i = try self.handleOpenBrace(i);
-                    continue;
                 },
                 .r_brace => {
                     i = try self.handleCloseBrace(i);
-                    continue;
-                },
-                .comma => {
-                    try self.emitToken(t, false);
-                    if (self.paren_depth == 0 and self.bracket_depth == 0 and self.angle_depth == 0 and self.indent > 0) {
-                        // Field / enum-variant / struct-init list.
-                        try self.endLine();
-                    }
-                    i += 1;
                 },
                 else => {
                     try self.emitExprToken(t, i);
@@ -207,7 +276,16 @@ const Formatter = struct {
         return self.out.toOwnedSlice();
     }
 
-    // ---- low-level line handling -------------------------------------------
+    // ---- low-level line handling ------------------------------------------
+
+    fn depth(self: *Formatter) u32 {
+        return @intCast(self.brace_stack.items.len);
+    }
+
+    fn topKind(self: *Formatter) ?BraceKind {
+        if (self.brace_stack.items.len == 0) return null;
+        return self.brace_stack.items[self.brace_stack.items.len - 1].kind;
+    }
 
     fn writeSpaces(self: *Formatter, n: u32) !void {
         var k: u32 = 0;
@@ -215,7 +293,7 @@ const Formatter = struct {
     }
 
     fn continuationLevel(self: *Formatter) u32 {
-        return self.indent + @as(u32, if (self.paren_depth + self.bracket_depth + self.angle_depth > 0) 1 else 0);
+        return self.depth() + @as(u32, if (self.paren_depth + self.bracket_depth + self.angle_depth > 0) 1 else 0);
     }
 
     fn ensureLineStart(self: *Formatter) !void {
@@ -231,19 +309,26 @@ const Formatter = struct {
     fn forceLineStart(self: *Formatter) !void {
         if (self.line.items.len != 0) return;
         self.pending_newlines = 0;
-        try self.writeSpaces(self.indent * 4);
+        try self.writeSpaces(self.depth() * 4);
     }
 
     fn setPrev(self: *Formatter, tag: token.Tag, unary: bool) void {
         self.prev_prev = self.prev;
         self.prev = tag;
         self.prev_unary = unary;
+        self.prev_unary_soft = false;
     }
 
     fn appendText(self: *Formatter, text: []const u8) !void {
         if (self.line.items.len == 0) try self.ensureLineStart();
         try self.line.appendSlice(text);
         self.line_width += widthOf(text);
+    }
+
+    fn appendPunct(self: *Formatter, c: u8) !void {
+        if (self.line.items.len == 0) try self.ensureLineStart();
+        try self.line.append(c);
+        self.line_width += 1;
     }
 
     fn endLine(self: *Formatter) !void {
@@ -264,6 +349,43 @@ const Formatter = struct {
         self.pending_inline_pad = false;
     }
 
+    /// Called for every significant token: clears `at_stmt_start` unless the
+    /// token is a transparent prefix (`#`, `pub`) or part of `#[...]`.
+    fn noteToken(self: *Formatter, tag: token.Tag) void {
+        if (!self.at_stmt_start) return;
+        if (tag == .hash or tag == .kw_pub) return;
+        if (self.line_first_tag) |first| {
+            if (first == .hash) return;
+        }
+        self.at_stmt_start = false;
+    }
+
+    // ---- statement bookkeeping -------------------------------------------
+
+    fn pendingFloor(self: *Formatter) usize {
+        if (self.brace_stack.items.len == 0) return 0;
+        return self.brace_stack.items[self.brace_stack.items.len - 1].pending_floor;
+    }
+
+    fn truncatePending(self: *Formatter) void {
+        const floor = self.pendingFloor();
+        if (self.pending.items.len > floor) self.pending.shrinkRetainingCapacity(floor);
+    }
+
+    fn finishStatement(self: *Formatter) void {
+        self.truncatePending();
+        self.at_stmt_start = true;
+        self.pending_else_stmt = false;
+        self.pending_catch_stmt = false;
+    }
+
+    fn resetForNextMatchArm(self: *Formatter) void {
+        self.truncatePending();
+        self.at_stmt_start = true;
+        self.pending_else_stmt = false;
+        self.pending_catch_stmt = false;
+    }
+
     // ---- spacing -----------------------------------------------------------
 
     fn needsSpace(self: *Formatter, cur: token.Tag) bool {
@@ -278,7 +400,7 @@ const Formatter = struct {
             if (prev == .lt) return false;
         }
 
-        // Array-literal inline groups are unpadded: `[3]i32{1, 2, 3}`.
+        // Array-literal inline groups are unpadded: `[3]i32{1, 2, 3}`-ish.
         if (self.inline_depth > 0 and prev == .l_brace and self.inline_depth <= max_inline_stack) {
             if (!self.inline_pad[self.inline_depth - 1]) return false;
         }
@@ -301,7 +423,7 @@ const Formatter = struct {
 
         // Nothing hugs the closing punctuation or the suffix operators.
         switch (cur) {
-            .comma, .semicolon, .r_paren, .r_bracket, .dot, .dot_question, .dot_dot, .colon, .r_brace => return false,
+            .comma, .semicolon, .r_paren, .r_bracket, .dot_question, .dot_dot, .colon, .r_brace => return false,
             else => {},
         }
 
@@ -311,7 +433,10 @@ const Formatter = struct {
             else => {},
         }
         if (self.angle_depth > 0 and prev == .lt) return false;
-        if (self.prev_unary) return false;
+        if (self.prev_unary) {
+            if (self.prev_unary_soft) return false;
+            if (!isBinaryLike(cur)) return false;
+        }
 
         // Type suffixes: `[]T`, `[N]T`, `[*]T`, `[]const u8`.
         if (prev == .r_bracket) {
@@ -340,25 +465,26 @@ const Formatter = struct {
                 else => true,
             };
         }
-        // `f<T>(` and generic close before call.
         if (prev == .gt and cur == .l_paren) return false;
         return true;
     }
 
     fn emitToken(self: *Formatter, t: token.Token, unary: bool) !void {
+        if (self.line.items.len != 0 and
+            self.inline_depth == 0 and
+            self.paren_depth + self.bracket_depth + self.angle_depth > 0 and
+            !isCloser(t.tag))
+        {
+            const need_sep = self.needsSpace(t.tag);
+            const projected = self.continuationLevel() * 4 + self.line_width +
+                @as(usize, if (need_sep) 1 else 0) + widthOf(t.text);
+            if (projected > max_line_width) try self.endLine();
+        }
+        self.noteToken(t.tag);
         if (self.line.items.len == 0) {
             try self.ensureLineStart();
             self.line_first_tag = t.tag;
         } else {
-            if (self.inline_depth == 0 and
-                self.paren_depth + self.bracket_depth + self.angle_depth > 0 and
-                !isCloser(t.tag))
-            {
-                const need_sep = self.needsSpace(t.tag);
-                const projected = self.continuationLevel() * 4 + self.line_width +
-                    @as(usize, if (need_sep) 1 else 0) + widthOf(t.text);
-                if (projected > max_line_width) try self.endLine();
-            }
             var need = self.needsSpace(t.tag);
             if (self.pending_inline_pad) {
                 self.pending_inline_pad = false;
@@ -377,6 +503,7 @@ const Formatter = struct {
     // ---- token classes -----------------------------------------------------
 
     fn emitExprToken(self: *Formatter, t: token.Token, i: usize) !void {
+        const stmt_start = self.at_stmt_start;
         switch (t.tag) {
             .l_paren => {
                 try self.emitToken(t, false);
@@ -406,12 +533,8 @@ const Formatter = struct {
                 if (generic and self.angle_depth > 0) self.angle_depth -= 1;
             },
             .gt_gt => {
-                if (self.angle_depth > 0) {
-                    try self.emitToken(t, false);
-                    self.angle_depth -|= 2;
-                } else {
-                    try self.emitToken(t, false);
-                }
+                try self.emitToken(t, false);
+                if (self.angle_depth > 0) self.angle_depth -|= 2;
             },
             .pipe => {
                 if (self.capture_open) {
@@ -430,46 +553,118 @@ const Formatter = struct {
             },
             .question, .bang => {
                 try self.emitToken(t, true);
+                self.prev_unary_soft = true;
+            },
+            // ---- block-like constructs: remember how to classify their `{` --
+            .kw_if => {
+                const st = if (self.prev != null and self.prev.? == .kw_else) self.pending_else_stmt else stmt_start;
+                try self.pending.append(.{ .kind = .if_, .is_stmt = st });
+                try self.emitToken(t, false);
+            },
+            .kw_while => {
+                try self.pending.append(.{ .kind = .while_, .is_stmt = stmt_start });
+                try self.emitToken(t, false);
+            },
+            .kw_for => {
+                try self.pending.append(.{ .kind = .for_, .is_stmt = stmt_start });
+                try self.emitToken(t, false);
+            },
+            .kw_match => {
+                try self.pending.append(.{ .kind = .match_, .is_stmt = stmt_start });
+                try self.emitToken(t, false);
+            },
+            .kw_unsafe => {
+                try self.pending.append(.{ .kind = .unsafe_, .is_stmt = stmt_start });
+                try self.emitToken(t, false);
+            },
+            .kw_try => {
+                try self.pending.append(.{ .kind = .try_, .is_stmt = stmt_start });
+                try self.emitToken(t, false);
+            },
+            .kw_else => {
+                // `else =>` in a match is an arm pattern, not an else block.
+                const next_idx = self.nextSigIndex(i + 1, true);
+                const is_arm = next_idx != null and self.toks[next_idx.?].tag == .fat_arrow;
+                if (!is_arm) try self.pending.append(.{ .kind = .else_, .is_stmt = self.pending_else_stmt });
+                try self.emitToken(t, false);
+            },
+            .kw_catch => {
+                try self.pending.append(.{ .kind = .catch_, .is_stmt = self.pending_catch_stmt });
+                try self.emitToken(t, false);
+            },
+            .kw_defer => {
+                const next_idx = self.nextSigIndex(i + 1, true);
+                if (next_idx != null and self.toks[next_idx.?].tag == .l_brace) {
+                    try self.pending.append(.{ .kind = .defer_, .is_stmt = true });
+                }
+                try self.emitToken(t, false);
+            },
+            .kw_fn => {
+                if (stmt_start) try self.pending.append(.{ .kind = .fn_, .is_stmt = true });
+                try self.emitToken(t, false);
+            },
+            .kw_struct, .kw_class, .kw_enum, .kw_interface, .kw_impl => {
+                if (stmt_start) try self.pending.append(.{ .kind = .decl, .is_stmt = true });
+                try self.emitToken(t, false);
             },
             else => try self.emitToken(t, false),
         }
     }
 
-    // ---- newlines / comments ----------------------------------------------
-
-    fn nextSigTag(self: *Formatter, from: usize, skip_comments: bool) ?token.Tag {
+    fn nextSigIndex(self: *Formatter, from: usize, skip_comments: bool) ?usize {
         var j = from;
         while (j < self.toks.len) : (j += 1) {
             const t = self.toks[j].tag;
             if (t == .newline) continue;
-            if (isComment(t) and skip_comments) continue;
-            return t;
+            if (skip_comments and isComment(t)) continue;
+            return j;
         }
         return null;
     }
 
-    fn handleNewline(self: *Formatter, i: usize) !void {
-        // Inside brackets/TypeArgs newlines are ordinary whitespace.
-        if (self.paren_depth + self.bracket_depth + self.angle_depth > 0) return;
+    fn peekTagSkippingNewlines(self: *Formatter, from: usize) ?token.Tag {
+        var j = from;
+        while (j < self.toks.len and self.toks[j].tag == .newline) : (j += 1) {}
+        if (j >= self.toks.len) return null;
+        return self.toks[j].tag;
+    }
 
-        const prev = self.prev orelse {
+    fn skipNewlines(self: *Formatter, from: usize) usize {
+        var j = from;
+        while (j < self.toks.len and self.toks[j].tag == .newline) : (j += 1) {}
+        return j;
+    }
+
+    fn maybeSwallowSemicolon(self: *Formatter, from: usize) usize {
+        var j = from;
+        while (j < self.toks.len and self.toks[j].tag == .newline) : (j += 1) {}
+        if (j < self.toks.len and self.toks[j].tag == .semicolon) return j + 1;
+        return from;
+    }
+
+    fn exprContinues(self: *Formatter, from: usize) bool {
+        const tag = self.peekTagSkippingNewlines(from) orelse return false;
+        return isExprContinuation(tag);
+    }
+
+    // ---- newlines / comments ----------------------------------------------
+
+    fn handleNewline(self: *Formatter) !void {
+        // Newlines are pure layout trivia inside `()`, `[]`, `<>`.
+        if (self.paren_depth + self.bracket_depth + self.angle_depth > 0) return;
+        const top = self.topKind();
+        if (self.line.items.len == 0) {
             self.pending_newlines += 1;
             return;
-        };
-        // A brace opening on the next line joins the current header
-        // (`if (x)` / `fn f()` / `struct P` / `} else`).
-        if (self.line.items.len != 0) {
-            if (self.nextSigTag(i + 1, false)) |nxt| {
-                if (nxt == .l_brace and prev != .r_brace and prev != .l_brace) return;
-            }
-            if (isContinuation(prev)) return;
-            try self.endLine();
-            // The newline that terminates the statement counts as one; a blank
-            // line then reaches 2 and is preserved as a single blank line.
-            self.pending_newlines = 1;
-        } else {
-            self.pending_newlines += 1;
         }
+        // Declaration members and match arms are separated by newlines.
+        if (top != null and (top.? == .decl_body or top.? == .match_body)) {
+            try self.endLine();
+            self.pending_newlines = 1;
+            if (top.? == .decl_body) self.finishStatement() else self.resetForNextMatchArm();
+            return;
+        }
+        // Otherwise the newline is trivia inside a statement: ignored.
     }
 
     fn handleLineComment(self: *Formatter, t: token.Token) !void {
@@ -477,12 +672,23 @@ const Formatter = struct {
             try self.line.append(' ');
             self.line_width += 1;
             try self.line.appendSlice(t.text);
-            try self.endLine();
         } else {
             try self.ensureLineStart();
             self.line_first_tag = t.tag;
             try self.line.appendSlice(t.text);
-            try self.endLine();
+        }
+        try self.endLine();
+        if (self.pend_finish_after_comment) {
+            self.pend_finish_after_comment = false;
+            self.finishStatement();
+        }
+        const top = self.topKind();
+        if (top != null) {
+            if (top.? == .decl_body) {
+                self.finishStatement();
+            } else if (top.? == .match_body) {
+                self.resetForNextMatchArm();
+            }
         }
     }
 
@@ -492,6 +698,11 @@ const Formatter = struct {
             try self.line.append(' ');
             self.line_width += 1;
             try self.line.appendSlice(t.text);
+            if (self.pend_finish_after_comment) {
+                self.pend_finish_after_comment = false;
+                try self.endLine();
+                self.finishStatement();
+            }
             return;
         }
         if (self.line.items.len != 0) try self.endLine();
@@ -501,16 +712,107 @@ const Formatter = struct {
         self.at_start = false;
         self.pending_newlines = 0;
         self.last_line_opens_block = false;
-        // Clear any pending state: no tokens were emitted.
         self.line_first_tag = null;
+        if (self.pend_finish_after_comment) {
+            self.pend_finish_after_comment = false;
+            self.finishStatement();
+        }
+    }
+
+    // ---- `;` and `,` -------------------------------------------------------
+
+    fn hasTrailingComment(self: *Formatter, from: usize) bool {
+        if (from >= self.toks.len) return false;
+        const t = self.toks[from];
+        return switch (t.tag) {
+            .line_comment, .doc_comment => true,
+            .block_comment => std.mem.indexOfScalar(u8, t.text, '\n') == null,
+            else => false,
+        };
+    }
+
+    fn handleSemicolon(self: *Formatter, i: usize) !usize {
+        // Invalid `;` inside brackets: emit it verbatim (no layout change).
+        if (self.paren_depth + self.bracket_depth + self.angle_depth > 0) {
+            try self.emitToken(self.toks[i], false);
+            return i + 1;
+        }
+        // Empty statement / stray `;`: swallow (block-like statements may be
+        // followed by one optional `;`, which fmt removes).
+        if (self.line.items.len == 0) return i + 1;
+
+        const top = self.topKind();
+        if (top != null and top.? == .decl_body) {
+            // Body-less fn signatures keep `;`; stray `;` on a field/variant
+            // line is dropped.
+            const keep = blk: {
+                const first = self.line_first_tag orelse break :blk false;
+                break :blk first == .kw_fn or first == .kw_extern or first == .kw_pub;
+            };
+            if (keep) try self.appendPunct(';');
+            if (keep and self.hasTrailingComment(i + 1)) {
+                self.pend_finish_after_comment = true;
+                return i + 1;
+            }
+            try self.endLine();
+            self.finishStatement();
+            return i + 1;
+        }
+
+        try self.appendPunct(';');
+        if (self.hasTrailingComment(i + 1)) {
+            self.pend_finish_after_comment = true;
+            return i + 1;
+        }
+        try self.endLine();
+        self.finishStatement();
+        return i + 1;
+    }
+
+    fn handleComma(self: *Formatter, t: token.Token, i: usize) !void {
+        const simple = self.paren_depth + self.bracket_depth + self.angle_depth == 0;
+        if (simple) {
+            const top = self.topKind();
+            const trailing = self.hasTrailingComment(i + 1);
+            if (top != null) {
+                switch (top.?) {
+                    .decl_body => {
+                        // §RFC-0001: fields/variants are one per line, no comma;
+                        // a trailing comment stays on the member line.
+                        if (self.line.items.len != 0 and !trailing) {
+                            try self.endLine();
+                            self.finishStatement();
+                        }
+                        return;
+                    },
+                    .match_body => {
+                        // Match arms are comma separated; one arm per line.
+                        if (self.line.items.len != 0) {
+                            try self.appendPunct(',');
+                            if (!trailing) {
+                                try self.endLine();
+                                self.resetForNextMatchArm();
+                            }
+                        } else {
+                            try self.appendPunct(',');
+                        }
+                        return;
+                    },
+                    .literal => {
+                        try self.appendPunct(',');
+                        if (!trailing) try self.endLine();
+                        return;
+                    },
+                    .stmt_block => {},
+                }
+            }
+        }
+        try self.emitToken(t, false);
     }
 
     // ---- braces ------------------------------------------------------------
 
-    /// `[3]i32{` / `[_]i32{` / `[N]u8{` — a typed array literal.  A `{` after
-    /// a many-item pointer type (`[*]u8 {`) or a slice (`[]u8 {`) is a block.
     fn isTypedArrayLiteralBrace(self: *Formatter, open_i: usize) bool {
-        // token before `{` must be a type name (`i32`, `List<T>`, ...)
         if (open_i == 0) return false;
         var j = open_i - 1;
         while (j > 0 and isComment(self.toks[j].tag)) : (j -= 1) {}
@@ -518,12 +820,10 @@ const Formatter = struct {
             .ident, .kw_self_type, .gt => {},
             else => return false,
         }
-        // token before that must be `]`
         if (j == 0) return false;
         j -= 1;
         while (j > 0 and isComment(self.toks[j].tag)) : (j -= 1) {}
         if (self.toks[j].tag != .r_bracket) return false;
-        // ... whose contents are a length: `[3]`, `[_]`, `[N]` — not `[*]`/`[]`.
         if (j == 0) return false;
         j -= 1;
         while (j > 0 and isComment(self.toks[j].tag)) : (j -= 1) {}
@@ -559,11 +859,9 @@ const Formatter = struct {
         return self.startsFieldList(open_i);
     }
 
-    /// Return the index of the matching `}` when the brace group fits on the
-    /// current line and contains no comments; null means "use block layout".
     fn scanInlineFit(self: *Formatter, open_i: usize) ?usize {
-        var depth: i32 = 0;
-        var width: usize = self.indent * 4 + self.line_width;
+        var nest: i32 = 0;
+        var width: usize = self.continuationLevel() * 4 + self.line_width;
         var j = open_i;
         while (j < self.toks.len) : (j += 1) {
             const t = self.toks[j];
@@ -572,13 +870,13 @@ const Formatter = struct {
                 .line_comment, .doc_comment, .block_comment => return null,
                 .newline => continue,
                 .l_brace => {
-                    depth += 1;
+                    nest += 1;
                     width += 2;
                 },
                 .r_brace => {
-                    depth -= 1;
+                    nest -= 1;
                     width += 2;
-                    if (depth == 0) return if (width <= max_line_width) j else null;
+                    if (nest == 0) return if (width <= max_line_width) j else null;
                 },
                 .comma => width += 2,
                 else => width += widthOf(t.text) + 1,
@@ -588,26 +886,51 @@ const Formatter = struct {
         return null;
     }
 
+    fn takeConstructFrame(self: *Formatter) BraceFrame {
+        var kind: BraceKind = .stmt_block;
+        var is_stmt = self.at_stmt_start;
+        if (self.pending.pop()) |p| {
+            is_stmt = p.is_stmt;
+            kind = switch (p.kind) {
+                .match_ => .match_body,
+                .decl => .decl_body,
+                else => .stmt_block,
+            };
+        }
+        return .{ .kind = kind, .is_stmt = is_stmt, .pending_floor = self.pending.items.len };
+    }
+
     fn handleOpenBrace(self: *Formatter, i: usize) !usize {
-        // Empty block / empty literal: `{}`.
+        const is_array = self.isTypedArrayLiteralBrace(i);
+        const is_struct_init = !is_array and self.isStructInitBrace(i);
+
+        // Empty braces: `{}`.
         if (i + 1 < self.toks.len and self.toks[i + 1].tag == .r_brace) {
-            if (!self.isTypedArrayLiteralBrace(i) and self.line.items.len != 0 and self.needsSpace(.l_brace)) {
-                try self.line.append(' ');
+            if (is_array) {
+                try self.appendText("{}");
+                self.setPrev(.r_brace, false);
+                return i + 2;
+            }
+            if (is_struct_init) {
+                self.brace_no_space = false;
+                try self.emitToken(self.toks[i], false);
+                try self.line.append('}');
                 self.line_width += 1;
+                self.setPrev(.r_brace, false);
+                return i + 2;
             }
-            if (self.line.items.len == 0) {
-                try self.ensureLineStart();
-                self.line_first_tag = .l_brace;
-            }
-            try self.line.appendSlice("{}");
-            self.line_width += 2;
+            // Empty construct / bare block.
+            const frame = self.takeConstructFrame();
+            self.brace_no_space = false;
+            try self.emitToken(self.toks[i], false);
+            try self.line.append('}');
+            self.line_width += 1;
             self.setPrev(.r_brace, false);
-            return i + 2;
+            return self.postCloseBlock(frame, i + 2);
         }
 
-        if (self.isTypedArrayLiteralBrace(i)) {
-            if (self.scanInlineFit(i)) |_| {
-                // `[3]i32{ 1, 2, 3 }` — no space before `{`, padded inside.
+        if (is_array) {
+            if (self.scanInlineFit(i) != null) {
                 try self.appendText("{");
                 self.line_first_tag = self.line_first_tag orelse .l_brace;
                 self.inline_depth = 1;
@@ -616,16 +939,15 @@ const Formatter = struct {
                 self.setPrev(.l_brace, false);
                 return i + 1;
             }
-            // Long typed array literal: one element per line, one indent level.
-            try self.appendText("{");
-            self.setPrev(.l_brace, false);
+            self.brace_no_space = true;
+            try self.emitToken(self.toks[i], false);
             try self.endLine();
-            self.indent += 1;
+            try self.brace_stack.append(.{ .kind = .literal, .is_stmt = false, .pending_floor = self.pending.items.len });
             return i + 1;
         }
 
-        if (self.isStructInitBrace(i)) {
-            if (self.scanInlineFit(i)) |_| {
+        if (is_struct_init) {
+            if (self.scanInlineFit(i) != null) {
                 self.brace_no_space = false;
                 try self.emitToken(self.toks[i], false);
                 self.inline_depth = 1;
@@ -633,54 +955,118 @@ const Formatter = struct {
                 self.pending_inline_pad = true;
                 return i + 1;
             }
+            self.brace_no_space = false;
+            try self.emitToken(self.toks[i], false);
+            try self.endLine();
+            try self.brace_stack.append(.{ .kind = .literal, .is_stmt = false, .pending_floor = self.pending.items.len });
+            return i + 1;
         }
 
-        // Ordinary block: `header {` then indented body.
+        // Ordinary block / declaration body / match body.
+        const frame = self.takeConstructFrame();
         self.brace_no_space = false;
         try self.emitToken(self.toks[i], false);
         try self.endLine();
-        self.indent += 1;
+        try self.brace_stack.append(frame);
+        self.at_stmt_start = true;
         return i + 1;
     }
 
     fn handleCloseBrace(self: *Formatter, i: usize) !usize {
         if (self.line.items.len != 0) try self.endLine();
-        if (self.indent > 0) self.indent -= 1;
+        if (self.brace_stack.items.len == 0) {
+            // Unbalanced `}`: emit it defensively.
+            try self.forceLineStart();
+            try self.appendPunct('}');
+            self.line_first_tag = .r_brace;
+            self.setPrev(.r_brace, false);
+            try self.endLine();
+            return i + 1;
+        }
+        const frame = self.brace_stack.pop().?;
         try self.forceLineStart();
         try self.line.append('}');
         self.line_width = 1;
         self.line_first_tag = .r_brace;
         self.setPrev(.r_brace, false);
-
-        // `} else {`, `} catch |e| {` stay on one line.  A match-arm pattern
-        // `else =>` is *not* an else-block and must start a new line.
-        var k = i + 1;
-        while (k < self.toks.len and self.toks[k].tag == .newline) : (k += 1) {}
-        if (k < self.toks.len and (self.toks[k].tag == .kw_else or self.toks[k].tag == .kw_catch)) {
-            if (self.toks[k].tag == .kw_else) {
-                var m = k + 1;
-                while (m < self.toks.len and (self.toks[m].tag == .newline or isComment(self.toks[m].tag))) : (m += 1) {}
-                if (m < self.toks.len and self.toks[m].tag == .fat_arrow) {
-                    try self.endLine();
-                    return i + 1;
-                }
-            }
-            self.pending_newlines = 0;
-            return k;
-        }
-        try self.endLine();
-        return i + 1;
+        return self.postCloseBlock(frame, i + 1);
     }
 
-    // ---- inline `{ x: 1 }` layout -----------------------------------------
+    fn postCloseBlock(self: *Formatter, frame: BraceFrame, next_i: usize) !usize {
+        const parent_match = if (self.brace_stack.items.len > 0)
+            self.brace_stack.items[self.brace_stack.items.len - 1].kind == .match_body
+        else
+            false;
+
+        switch (frame.kind) {
+            .decl_body => {
+                try self.endLine();
+                self.finishStatement();
+                return self.maybeSwallowSemicolon(next_i);
+            },
+            .match_body => {
+                if (frame.is_stmt) {
+                    try self.endLine();
+                    self.finishStatement();
+                    return self.maybeSwallowSemicolon(next_i);
+                }
+                if (parent_match) {
+                    if (self.peekTagSkippingNewlines(next_i) == .comma) return next_i;
+                    try self.endLine();
+                    self.resetForNextMatchArm();
+                    return next_i;
+                }
+                if (self.exprContinues(next_i)) return next_i;
+                try self.endLine();
+                return next_i;
+            },
+            .literal => {
+                if (parent_match) {
+                    if (self.peekTagSkippingNewlines(next_i) == .comma) return next_i;
+                    try self.endLine();
+                    self.resetForNextMatchArm();
+                    return next_i;
+                }
+                if (self.exprContinues(next_i)) return next_i;
+                try self.endLine();
+                return next_i;
+            },
+            .stmt_block => {
+                if (frame.is_stmt) {
+                    const next = self.peekTagSkippingNewlines(next_i);
+                    if (next == .kw_else) {
+                        self.pending_else_stmt = true;
+                        self.pending_newlines = 0;
+                        return self.skipNewlines(next_i);
+                    }
+                    if (next == .kw_catch) {
+                        self.pending_catch_stmt = true;
+                        self.pending_newlines = 0;
+                        return self.skipNewlines(next_i);
+                    }
+                    try self.endLine();
+                    self.finishStatement();
+                    return self.maybeSwallowSemicolon(next_i);
+                }
+                if (parent_match) {
+                    if (self.peekTagSkippingNewlines(next_i) == .comma) return next_i;
+                    try self.endLine();
+                    self.resetForNextMatchArm();
+                    return next_i;
+                }
+                if (self.exprContinues(next_i)) return next_i;
+                try self.endLine();
+                return next_i;
+            },
+        }
+    }
+
+    // ---- inline `{ x: 1 }` / `{ 1, 2, 3 }` layout -------------------------
 
     fn stepInline(self: *Formatter, t: token.Token, i: *usize) !void {
         switch (t.tag) {
-            .newline => {
-                i.* += 1;
-            },
+            .newline => i.* += 1,
             .line_comment, .doc_comment, .block_comment => {
-                // scanInlineFit refuses comments, so this is unreachable; be safe.
                 try self.handleLineComment(t);
                 i.* += 1;
             },
@@ -689,13 +1075,11 @@ const Formatter = struct {
                 try self.emitToken(t, false);
                 self.brace_no_space = false;
                 if (self.inline_depth >= max_inline_stack - 1) {
-                    // Defensive: absurd nesting, fall back to unpadded.
                     self.inline_depth += 1;
                     i.* += 1;
                     return;
                 }
                 self.inline_depth += 1;
-                // Nested brace inside an inline group keeps `{ ... }` padding.
                 self.inline_pad[self.inline_depth - 1] = true;
                 self.pending_inline_pad = true;
                 i.* += 1;
@@ -727,8 +1111,7 @@ const Formatter = struct {
 };
 
 /// Heuristic: is this `<` the start of a generic argument list rather than a
-/// comparison?  Scans forward for a matching `>` that is followed by a token
-/// that can legally follow a type.
+/// comparison?
 fn isGenericOpen(toks: []const token.Token, i: usize) bool {
     var depth: i32 = 0;
     var j = i;
@@ -748,9 +1131,6 @@ fn isGenericOpen(toks: []const token.Token, i: usize) bool {
             .l_bracket, .r_bracket, .l_paren, .r_paren => {},
             else => return false,
         }
-        // Never scan past the end of the physical line: generic lists in Z
-        // are written on one line (newlines inside `<>` are whitespace, but a
-        // comparison can never continue on the next line).
         if (toks[j].tag == .newline or toks[j].tag == .eof) return false;
     }
     return false;
@@ -765,6 +1145,38 @@ fn genericCloseFollows(toks: []const token.Token, from: usize) bool {
         .question, .bang, .arrow, .eq, .dot, .lt, .gt, .gt_gt => true,
         .newline, .semicolon, .eof => true,
         .kw_as => true,
+        else => false,
+    };
+}
+
+/// Operators that need a space before them even right after a prefix operator
+/// (`p.* = 1`, not `p.*= 1`).
+fn isBinaryLike(t: token.Tag) bool {
+    return switch (t) {
+        .plus, .minus, .star, .slash, .percent => true,
+        .amp, .pipe, .caret, .tilde => true,
+        .eq, .eq_eq, .bang_eq, .lt, .lt_eq, .gt, .gt_eq => true,
+        .lt_lt, .gt_gt => true,
+        .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq => true,
+        .amp_eq, .pipe_eq, .caret_eq => true,
+        .arrow, .fat_arrow => true,
+        .kw_and, .kw_or, .kw_in, .kw_orelse, .kw_catch, .kw_as => true,
+        else => false,
+    };
+}
+
+fn isExprContinuation(t: token.Tag) bool {
+    return switch (t) {
+        .semicolon, .comma, .r_paren, .r_bracket, .dot, .dot_question, .l_paren, .l_bracket => true,
+        .kw_as, .kw_orelse, .kw_catch, .kw_else => true,
+        .plus, .minus, .star, .slash, .percent => true,
+        .amp, .pipe, .caret => true,
+        .eq, .eq_eq, .bang_eq, .lt, .lt_eq, .gt, .gt_eq => true,
+        .lt_lt, .gt_gt => true,
+        .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq => true,
+        .amp_eq, .pipe_eq, .caret_eq => true,
+        .fat_arrow, .arrow => true,
+        .kw_and, .kw_or, .kw_in => true,
         else => false,
     };
 }
@@ -796,9 +1208,9 @@ test "fmt: function declarations and blocks" {
     defer arena.deinit();
     const a = arena.allocator();
     try expectFormat(a,
-        \\fn add(a: i32,b: i32)->i32{return a+b}
+        \\fn add(a: i32,b: i32)->i32{return a+b;}
         \\
-    , "fn add(a: i32, b: i32) -> i32 {\n    return a + b\n}\n");
+    , "fn add(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n");
 }
 
 test "fmt: module + imports + blank line separation" {
@@ -806,27 +1218,17 @@ test "fmt: module + imports + blank line separation" {
     defer arena.deinit();
     const a = arena.allocator();
     const out = try expectStable(a,
-        "module main\n\n\n\n" ++
-        \\import std.io
-        \\import std.text   as   txt
+        "module main;\n\n\n\n" ++
+        \\import std.io;
+        \\import std.text   as   txt;
         \\
         \\fn main() -> !void {
-        \\    io.println("hello")
+        \\    io.println("hello");
         \\}
         \\
     );
-    try testing.expect(std.mem.startsWith(u8, out, "module main\n\nimport std.io\nimport std.text as txt\n\nfn main() -> !void {\n"));
+    try testing.expect(std.mem.startsWith(u8, out, "module main;\n\nimport std.io;\nimport std.text as txt;\n\nfn main() -> !void {\n"));
     try testing.expect(std.mem.indexOf(u8, out, "\n\n\n") == null);
-}
-
-test "fmt: semicolons are removed and split statements" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    try expectFormat(a,
-        \\fn f() -> void { var x = 1; x = x + 1; return }
-        \\
-    , "fn f() -> void {\n    var x = 1\n    x = x + 1\n    return\n}\n");
 }
 
 test "fmt: struct/enum declarations multi-line, empty blocks inline" {
@@ -840,7 +1242,7 @@ test "fmt: struct/enum declarations multi-line, empty blocks inline" {
         \\
     );
     try testing.expectEqualStrings(
-        "struct Point {\n    x: f64,\n    y: f64\n}\nenum Op {\n    add,\n    sub,\n    number(i32)\n}\nstruct Empty {}\n",
+        "struct Point {\n    x: f64\n    y: f64\n}\nenum Op {\n    add\n    sub\n    number(i32)\n}\nstruct Empty {}\n",
         out,
     );
 }
@@ -849,24 +1251,25 @@ test "fmt: struct initializer stays inline when short, breaks when long" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const short = try expectStable(a, "fn f() -> void { let p = Point { x: 1.0, y: 2.0 } }\n");
-    try testing.expect(std.mem.indexOf(u8, short, "let p = Point { x: 1.0, y: 2.0 }\n") != null);
+    const short = try expectStable(a, "fn f() -> void { let p = Point { x: 1.0, y: 2.0 }; }\n");
+    try testing.expect(std.mem.indexOf(u8, short, "let p = Point { x: 1.0, y: 2.0 };\n") != null);
     const long_src =
-        "fn f() -> void { let p = Point { x: 1000000.0, y: 2000000.0, z: 3000000.0, w: 4000000.0, v: 5000000.0, u: 6000000.0 } }\n";
+        "fn f() -> void { let p = Point { x: 1000000.0, y: 2000000.0, z: 3000000.0, w: 4000000.0, v: 5000000.0, u: 6000000.0 }; }\n";
     const long = try expectStable(a, long_src);
     try testing.expect(std.mem.indexOf(u8, long, "let p = Point {\n") != null);
     try testing.expect(std.mem.indexOf(u8, long, "        x: 1000000.0,\n") != null);
+    try testing.expect(std.mem.indexOf(u8, long, "    };\n") != null);
 }
 
 test "fmt: typed array literals short and long" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const short = try expectStable(a, "fn f() -> void { let a = [3]i32{1,2,3} }\n");
-    try testing.expect(std.mem.indexOf(u8, short, "let a = [3]i32{ 1, 2, 3 }\n") != null);
-    const short2 = try expectStable(a, "fn f() -> void { let a = [_]i32{ 1, 2, 3 } }\n");
-    try testing.expect(std.mem.indexOf(u8, short2, "let a = [_]i32{ 1, 2, 3 }\n") != null);
-    const long_src = "fn f() -> void { let a = [6]i32{111111111111, 222222222222, 333333333333, 444444444444, 555555555555, 666666666666} }\n";
+    const short = try expectStable(a, "fn f() -> void { let a = [3]i32{1,2,3}; }\n");
+    try testing.expect(std.mem.indexOf(u8, short, "let a = [3]i32{ 1, 2, 3 };\n") != null);
+    const short2 = try expectStable(a, "fn f() -> void { let a = [_]i32{ 1, 2, 3 }; }\n");
+    try testing.expect(std.mem.indexOf(u8, short2, "let a = [_]i32{ 1, 2, 3 };\n") != null);
+    const long_src = "fn f() -> void { let a = [6]i32{111111111111, 222222222222, 333333333333, 444444444444, 555555555555, 666666666666}; }\n";
     const long = try expectStable(a, long_src);
     try testing.expect(std.mem.indexOf(u8, long, "let a = [6]i32{\n") != null);
     try testing.expect(std.mem.indexOf(u8, long, "        111111111111,\n") != null);
@@ -877,9 +1280,9 @@ test "fmt: array literal of struct initializers nests inline correctly" {
     defer arena.deinit();
     const a = arena.allocator();
     const out = try expectStable(a,
-        "fn f() -> void { let ps = [2]Point{Point{x:1.0,y:2.0},Point{x:3.0,y:4.0}} }\n",
+        "fn f() -> void { let ps = [2]Point{Point{x:1.0,y:2.0},Point{x:3.0,y:4.0}}; }\n",
     );
-    try testing.expect(std.mem.indexOf(u8, out, "let ps = [2]Point{ Point { x: 1.0, y: 2.0 }, Point { x: 3.0, y: 4.0 } }\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let ps = [2]Point{ Point { x: 1.0, y: 2.0 }, Point { x: 3.0, y: 4.0 } };\n") != null);
 }
 
 test "fmt: generic angles vs comparison operators" {
@@ -888,10 +1291,10 @@ test "fmt: generic angles vs comparison operators" {
     const a = arena.allocator();
     const out = try expectStable(a,
         \\fn find_max<T: Ordered>(items: []T) -> ?T {
-        \\    if (a<b) { return null }
-        \\    if (a <= b) { return null }
-        \\    let m = Map<str, i32> {}
-        \\    return null
+        \\    if (a<b) { return null; }
+        \\    if (a <= b) { return null; }
+        \\    let m = Map<str, i32> {};
+        \\    return null;
         \\}
         \\
     );
@@ -907,20 +1310,22 @@ test "fmt: unary vs binary operators, &mut, not, ?T, !T" {
     const a = arena.allocator();
     const out = try expectStable(a,
         \\fn f(mut x: i32) -> !void {
-        \\    let y = -x + 2 * 3
-        \\    let z = a & b | c ^ ~d
-        \\    let p: &mut Point = &mut x
-        \\    let q: ?*T = null
-        \\    let n = not true and false
-        \\    return error.nope
+        \\    let y = -x + 2 * 3;
+        \\    let z = a & b | c ^ ~d;
+        \\    let p: &mut Point = &mut x;
+        \\    let q: ?*T = null;
+        \\    let n = not true and false;
+        \\    let deref = p.* = 3;
+        \\    return error.nope;
         \\}
         \\
     );
-    try testing.expect(std.mem.indexOf(u8, out, "let y = -x + 2 * 3") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "let z = a & b | c ^ ~d") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "let p: &mut Point = &mut x") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "let q: ?*T = null") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "let n = not true and false") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let y = -x + 2 * 3;") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let z = a & b | c ^ ~d;") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let p: &mut Point = &mut x;") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let q: ?*T = null;") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let n = not true and false;") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let deref = p.* = 3;") != null);
 }
 
 test "fmt: if/else/while/for/match/capture" {
@@ -929,21 +1334,21 @@ test "fmt: if/else/while/for/match/capture" {
     const a = arena.allocator();
     const out = try expectStable(a,
         \\fn f(items: []i32) -> void {
-        \\    for item in items { if (item == 0) { break } else { continue } }
-        \\    while (x < 10) { x += 1 }
-        \\    if (maybe) |v| { use(v) } else { other() }
+        \\    for item in items { if (item == 0) { break; } else { continue; } }
+        \\    while (x < 10) { x += 1; }
+        \\    if (maybe) |v| { use(v); } else { other(); }
         \\    match value {
-        \\        .add => { return 1 }
-        \\        .number(n) => { return n }
-        \\        else => { return 0 }
+        \\        .add => { return 1; }
+        \\        .number(n) => { return n; }
+        \\        else => { return 0; }
         \\    }
         \\}
         \\
     );
-    try testing.expect(std.mem.indexOf(u8, out, "for item in items {\n        if (item == 0) {\n            break\n        } else {\n            continue\n        }\n    }") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "while (x < 10) {\n        x += 1\n    }") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "if (maybe) |v| {\n        use(v)\n    } else {\n        other()\n    }") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "match value {\n        .add => {\n            return 1\n        }") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "for item in items {\n        if (item == 0) {\n            break;\n        } else {\n            continue;\n        }\n    }") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "while (x < 10) {\n        x += 1;\n    }") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "if (maybe) |v| {\n        use(v);\n    } else {\n        other();\n    }") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "match value {\n        .add => {\n            return 1;\n        }") != null);
 }
 
 test "fmt: try / catch / orelse / defer / unsafe" {
@@ -952,21 +1357,21 @@ test "fmt: try / catch / orelse / defer / unsafe" {
     const a = arena.allocator();
     const out = try expectStable(a,
         \\fn f() -> !void {
-        \\    let r = safe_div(10, 2) catch |e| { return e }
-        \\    let v = r orelse 0
-        \\    try { risky() }
-        \\    let x = maybe.?
-        \\    defer buf.drop()
-        \\    unsafe { let p = *raw }
+        \\    let r = safe_div(10, 2) catch |e| { return e; };
+        \\    let v = r orelse 0;
+        \\    try { risky(); }
+        \\    let x = maybe.?;
+        \\    defer buf.drop();
+        \\    unsafe { let p = *raw; }
         \\}
         \\
     );
-    try testing.expect(std.mem.indexOf(u8, out, "let r = safe_div(10, 2) catch |e| {\n        return e\n    }") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "let v = r orelse 0") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "try {\n        risky()\n    }") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "let x = maybe.?") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "defer buf.drop()") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "unsafe {\n        let p = *raw\n    }") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let r = safe_div(10, 2) catch |e| {\n        return e;\n    };") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let v = r orelse 0;") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "try {\n        risky();\n    }") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let x = maybe.?;") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "defer buf.drop();") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "unsafe {\n        let p = *raw;\n    }") != null);
 }
 
 test "fmt: pointer/slice types before a block brace are not array literals" {
@@ -975,27 +1380,27 @@ test "fmt: pointer/slice types before a block brace are not array literals" {
     const a = arena.allocator();
     const out = try expectStable(a,
         \\fn alloc(n: usize) -> ![*]u8 {
-        \\    return @alloc(n)
+        \\    return @alloc(n);
         \\}
         \\fn bytes(s: []u8) -> []const u8 {
-        \\    return s[0..1]
+        \\    return s[0..1];
         \\}
         \\fn grid(g: [4][4]u8) -> void {
-        \\    return
+        \\    return;
         \\}
         \\
     );
-    try testing.expect(std.mem.indexOf(u8, out, "fn alloc(n: usize) -> ![*]u8 {\n    return @alloc(n)\n}") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "fn bytes(s: []u8) -> []const u8 {\n    return s[0..1]\n}") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "fn grid(g: [4][4]u8) -> void {\n    return\n}") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn alloc(n: usize) -> ![*]u8 {\n    return @alloc(n);\n}") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn bytes(s: []u8) -> []const u8 {\n    return s[0..1];\n}") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn grid(g: [4][4]u8) -> void {\n    return;\n}") != null);
 }
 
 test "fmt: slices and ranges" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const out = try expectStable(a, "fn f(a: []i32) -> []i32 { return a[1..3] }\n");
-    try testing.expect(std.mem.indexOf(u8, out, "return a[1..3]") != null);
+    const out = try expectStable(a, "fn f(a: []i32) -> []i32 { return a[1..3]; }\n");
+    try testing.expect(std.mem.indexOf(u8, out, "return a[1..3];") != null);
 }
 
 test "fmt: comments are preserved" {
@@ -1006,15 +1411,15 @@ test "fmt: comments are preserved" {
         \\// header
         \\/// doc for f
         \\fn f() -> void {
-        \\    let x = 1 // trailing note
+        \\    let x = 1; // trailing note
         \\    /* block */
-        \\    let y = 2
+        \\    let y = 2;
         \\}
         \\
     );
     try testing.expect(std.mem.startsWith(u8, out, "// header\n/// doc for f\nfn f() -> void {\n"));
-    try testing.expect(std.mem.indexOf(u8, out, "let x = 1 // trailing note\n") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "    /* block */\n    let y = 2\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let x = 1; // trailing note\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "    /* block */\n    let y = 2;\n") != null);
 }
 
 test "fmt: blank lines collapse to one" {
@@ -1023,15 +1428,15 @@ test "fmt: blank lines collapse to one" {
     const a = arena.allocator();
     const out = try expectStable(a,
         \\fn a() -> void {
-        \\    let x = 1
+        \\    let x = 1;
         \\
         \\
         \\
-        \\    let y = 2
+        \\    let y = 2;
         \\}
         \\
     );
-    try testing.expect(std.mem.indexOf(u8, out, "let x = 1\n\n    let y = 2") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let x = 1;\n\n    let y = 2;") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\n\n\n") == null);
 }
 
@@ -1039,7 +1444,7 @@ test "fmt: long argument lists wrap at commas under 100 columns" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const src = "fn f() -> void { call_with_many_arguments(first_argument_value, second_argument_value, third_argument_value, fourth_argument_value, fifth_argument_value) }\n";
+    const src = "fn f() -> void { call_with_many_arguments(first_argument_value, second_argument_value, third_argument_value, fourth_argument_value, fifth_argument_value); }\n";
     const out = try expectStable(a, src);
     var it = std.mem.splitScalar(u8, out, '\n');
     while (it.next()) |line| {
@@ -1047,14 +1452,15 @@ test "fmt: long argument lists wrap at commas under 100 columns" {
         try testing.expect(widthOf(line) <= max_line_width);
     }
     try testing.expect(std.mem.indexOf(u8, out, "call_with_many_arguments(first_argument_value,") != null);
+    try testing.expect(std.mem.endsWith(u8, out, "fifth_argument_value);\n}\n"));
 }
 
 test "fmt: attributes on their own line" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const out = try expectStable(a, "#[test] fn t() -> void { assert(true) }\n");
-    try testing.expect(std.mem.indexOf(u8, out, "#[test]\nfn t() -> void {\n    assert(true)\n}\n") != null);
+    const out = try expectStable(a, "#[test] fn t() -> void { assert(true); }\n");
+    try testing.expect(std.mem.indexOf(u8, out, "#[test]\nfn t() -> void {\n    assert(true);\n}\n") != null);
 }
 
 test "fmt: builtins, enum literals, struct init fields" {
@@ -1063,15 +1469,124 @@ test "fmt: builtins, enum literals, struct init fields" {
     const a = arena.allocator();
     const out = try expectStable(a,
         \\fn f() -> void {
-        \\    let n = @sizeOf(Point) + @len(items)
-        \\    let o = .number(3)
-        \\    let p = Point{x:1.0,y:2.0}
+        \\    let n = @sizeOf(Point) + @len(items);
+        \\    let o = .number(3);
+        \\    let p = Point{x:1.0,y:2.0};
         \\}
         \\
     );
     try testing.expect(std.mem.indexOf(u8, out, "@sizeOf(Point)") != null);
-    try testing.expect(std.mem.indexOf(u8, out, ".number(3)") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "Point { x: 1.0, y: 2.0 }") != null);
+    try testing.expect(std.mem.indexOf(u8, out, ".number(3);") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let p = Point { x: 1.0, y: 2.0 };") != null);
+}
+
+test "fmt: declaration headers keep semicolons" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try expectStable(a,
+        \\module main;
+        \\import std.io;
+        \\const MAX: usize = 1024;
+        \\extern fn strlen(s: str) -> usize;
+        \\interface Shape {
+        \\    fn area(self: &Self) -> f64;
+        \\}
+        \\
+    );
+    try testing.expect(std.mem.indexOf(u8, out, "module main;\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "import std.io;\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "const MAX: usize = 1024;\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "extern fn strlen(s: str) -> usize;\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "    fn area(self: &Self) -> f64;\n") != null);
+}
+
+test "fmt: block-like statements drop an optional trailing semicolon" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try expectStable(a,
+        \\fn g() -> void {
+        \\    if (a) { b(); };
+        \\    while (c) { d(); };
+        \\    for i in xs { e(); };
+        \\    { f(); };
+        \\    match x { .a => { g(); } };
+        \\}
+        \\
+    );
+    try testing.expect(std.mem.indexOf(u8, out, "    }\n    while (c) {") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "    }\n    for i in xs {") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "    }\n    {") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "}^") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "};\n") == null);
+}
+
+test "fmt: missing semicolon is not auto-inserted" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // fmt is not a syntax fixer: the missing `;` is preserved as-is and the
+    // output stays idempotent (RFC-0001: parser reports E0104, not fmt).
+    const out = try expectStable(a,
+        \\fn h() -> void {
+        \\    let x = 1
+        \\}
+        \\
+    );
+    try testing.expectEqualStrings("fn h() -> void {\n    let x = 1\n}\n", out);
+}
+
+test "fmt: one-line multiple statements are split" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try expectStable(a, "fn f() -> void { a(); b(); c(); }\n");
+    try testing.expectEqualStrings("fn f() -> void {\n    a();\n    b();\n    c();\n}\n", out);
+}
+
+test "fmt: tail expressions keep no semicolon" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try expectStable(a,
+        \\fn one() -> i32 { 1 }
+        \\fn sign(x: i32) -> i32 {
+        \\    if (x > 0) {
+        \\        1
+        \\    } else if (x < 0) {
+        \\        -1
+        \\    } else {
+        \\        0
+        \\    }
+        \\}
+        \\fn tail_match(op: Op) -> i32 {
+        \\    match op {
+        \\        .a => 1,
+        \\        .b => 2,
+        \\    }
+        \\}
+        \\
+    );
+    try testing.expect(std.mem.indexOf(u8, out, "fn one() -> i32 {\n    1\n}\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "if (x > 0) {\n        1\n    } else if (x < 0) {\n        -1\n    } else {\n        0\n    }") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "match op {\n        .a => 1,\n        .b => 2,\n    }\n}") != null);
+}
+
+test "fmt: statements separated by `;` keep canonical spacing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try expectStable(a, "fn f() -> void { let   x=1;  x+=2;  return; }\n");
+    try testing.expectEqualStrings("fn f() -> void {\n    let x = 1;\n    x += 2;\n    return;\n}\n", out);
+}
+
+test "fmt: trailing comment after a statement stays trailing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try expectStable(a, "fn f() -> void { let x = 1; // note\n}\n");
+    try testing.expectEqualStrings("fn f() -> void {\n    let x = 1; // note\n}\n", out);
 }
 
 test "fmt: larger program is idempotent" {
@@ -1079,36 +1594,60 @@ test "fmt: larger program is idempotent" {
     defer arena.deinit();
     const a = arena.allocator();
     const src =
-        \\module main
+        \\module main;
         \\
-        \\import std.io
-        \\import std.text
+        \\import std.io;
+        \\import std.text;
         \\
         \\struct Counter {
         \\    value: i32
-        \\    fn add(self: &mut Counter,n: i32)->void { self.value=self.value+n }
+        \\    fn add(self: &mut Counter,n: i32)->void { self.value=self.value+n; }
         \\}
         \\
         \\fn safe_div(a: i32,b: i32)->!i32 {
-        \\    if (b==0){return error.divide_by_zero}
-        \\    return a/b
+        \\    if (b==0){return error.divide_by_zero;}
+        \\    return a/b;
         \\}
         \\
         \\fn main() -> !void {
-        \\    var c = Counter{value:0}
-        \\    c.add(1);c.add(2)
-        \\    io.print_int(c.value as i64)
-        \\    let r = safe_div(10, 2) catch |e| { io.println("division failed"); return }
-        \\    io.print_int(r as i64)
-        \\    let maybe = text.find("hello world","wor")
-        \\    if (maybe) |idx| { io.print("found at "); io.print_int(idx as i64) } else { io.println("not found") }
+        \\    var c = Counter{value:0};
+        \\    c.add(1);c.add(2);
+        \\    io.print_int(c.value as i64);
+        \\    let r = safe_div(10, 2) catch |e| { io.println("division failed"); return; };
+        \\    io.print_int(r as i64);
+        \\    let maybe = text.find("hello world","wor");
+        \\    if (maybe) |idx| { io.print("found at "); io.print_int(idx as i64); } else { io.println("not found"); }
         \\}
         \\
     ;
     const out = try expectStable(a, src);
-    try testing.expect(std.mem.indexOf(u8, out, "struct Counter {\n    value: i32\n    fn add(self: &mut Counter, n: i32) -> void {\n        self.value = self.value + n\n    }\n}") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "fn safe_div(a: i32, b: i32) -> !i32 {\n    if (b == 0) {\n        return error.divide_by_zero\n    }\n    return a / b\n}") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "let r = safe_div(10, 2) catch |e| {\n        io.println(\"division failed\")\n        return\n    }") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "struct Counter {\n    value: i32\n    fn add(self: &mut Counter, n: i32) -> void {\n        self.value = self.value + n;\n    }\n}") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn safe_div(a: i32, b: i32) -> !i32 {\n    if (b == 0) {\n        return error.divide_by_zero;\n    }\n    return a / b;\n}") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let r = safe_div(10, 2) catch |e| {\n        io.println(\"division failed\");\n        return;\n    };") != null);
+}
+
+test "fmt: format is idempotent on statement/expression blocks" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\fn k() -> void {
+        \\    let v = if (c) { 1; } else { 2; };
+        \\    let w = match op {
+        \\        .a => 1,
+        \\        .b => 2,
+        \\    };
+        \\    let z = { let t = 3; t };
+        \\    let u = try { load(); } catch |e| { fallback(e); };
+        \\    let q = unsafe { raw };
+        \\}
+        \\
+    ;
+    const out = try expectStable(a, src);
+    try testing.expect(std.mem.indexOf(u8, out, "let v = if (c) {\n        1;\n    } else {\n        2;\n    };") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let w = match op {\n        .a => 1,\n        .b => 2,\n    };") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let z = {\n        let t = 3;\n        t\n    };") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "} catch |e| {\n        fallback(e);\n    };") != null);
 }
 
 test "fmt: isUiPath and formatUiSource delegate to zui" {

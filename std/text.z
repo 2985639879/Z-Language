@@ -15,190 +15,190 @@
 /// C 运行时 SIMD 子串搜索内核。
 /// 返回首个匹配的字节下标；未找到返回 -1（isize 哨兵，lead 2026-11-06 确认）。
 /// 复杂度：典型 O(n+m)，最坏 O(n*m)；分配：无；线程安全：是。
-extern fn zrt_str_find_simd(hay: str, needle: str) -> isize
+extern fn zrt_str_find_simd(hay: str, needle: str) -> isize;
 
 /// C 运行时朴素子串搜索内核（差分测试用参考实现）。
 /// 语义与 `zrt_str_find_simd` 完全一致（空 needle 返回 0，未找到返回 -1）。
 /// 复杂度 O(n*m)；分配：无；线程安全：是。
-extern fn zrt_str_find_naive(hay: str, needle: str) -> isize
+extern fn zrt_str_find_naive(hay: str, needle: str) -> isize;
 
 /// 在 `hay` 中查找 `needle` 首次出现的字节下标（SIMD 内核）。
 /// 参数约束：任意字节序列；不做 Unicode 规范化。
 /// 错误条件：无——空 needle 返回 0，needle 长于 hay 返回 null。
 /// 复杂度：典型 O(n+m)，最坏 O(n*m)；分配：无；线程安全：是。
 pub fn find(hay: str, needle: str) -> ?usize {
-    let r = zrt_str_find_simd(hay, needle)
+    let r = zrt_str_find_simd(hay, needle);
     if (r < 0) {
-        return null
+        return null;
     }
-    return r as usize
+    return r as usize;
 }
 
 /// 与 `find` 完全等价，但走 runtime 朴素内核（用于正确性差分与基准对照）。
 /// 复杂度 O(n*m)；分配：无；线程安全：是。
 pub fn find_naive(hay: str, needle: str) -> ?usize {
-    let r = zrt_str_find_naive(hay, needle)
+    let r = zrt_str_find_naive(hay, needle);
     if (r < 0) {
-        return null
+        return null;
     }
-    return r as usize
+    return r as usize;
 }
 
 /// 纯 Z 标量参考实现（不依赖 runtime），语义同 `find`。
 /// 复杂度：最坏 O(n*m)，无退化输入上限声明；分配：无；线程安全：是。
 /// 用途：差分测试基准实现，非热点路径（`non-optimized-path`，§2.4 例外条款）。
 pub fn find_scalar(hay: str, needle: str) -> ?usize {
-    let hlen = @len(hay)
-    let nlen = @len(needle)
+    let hlen = @len(hay);
+    let nlen = @len(needle);
     if (nlen == 0) {
-        return 0 as usize
+        return 0 as usize;
     }
     if (nlen > hlen) {
-        return null
+        return null;
     }
-    var i: usize = 0
+    var i: usize = 0;
     while (i + nlen <= hlen) {
-        var j: usize = 0
-        var matched = true
+        var j: usize = 0;
+        var matched = true;
         while (j < nlen) {
             if (hay[i + j] != needle[j]) {
-                matched = false
-                break
+                matched = false;
+                break;
             }
-            j += 1
+            j += 1;
         }
         if (matched) {
-            return i
+            return i;
         }
-        i += 1
+        i += 1;
     }
-    return null
+    return null;
 }
 
 /// 从下标 `start` 起查找 `needle` 首次出现的位置。
 /// 参数约束：start <= @len(hay)，否则返回 null。
 /// 复杂度：最坏 O(n*m)；分配：无；线程安全：是。
 pub fn find_from(hay: str, needle: str, start: usize) -> ?usize {
-    let hlen = @len(hay)
-    let nlen = @len(needle)
+    let hlen = @len(hay);
+    let nlen = @len(needle);
     if (start > hlen) {
-        return null
+        return null;
     }
     if (nlen == 0) {
-        return start
+        return start;
     }
     if (nlen > hlen - start) {
-        return null
+        return null;
     }
-    var i = start
+    var i = start;
     while (i + nlen <= hlen) {
-        var j: usize = 0
-        var matched = true
+        var j: usize = 0;
+        var matched = true;
         while (j < nlen) {
             if (hay[i + j] != needle[j]) {
-                matched = false
-                break
+                matched = false;
+                break;
             }
-            j += 1
+            j += 1;
         }
         if (matched) {
-            return i
+            return i;
         }
-        i += 1
+        i += 1;
     }
-    return null
+    return null;
 }
 
 /// `find` 的别名（SEMVER 稳定的可读名字）。
 /// 复杂度同 `find`；分配：无；线程安全：是。
 pub fn index_of(hay: str, needle: str) -> ?usize {
-    return find(hay, needle)
+    return find(hay, needle);
 }
 
 /// `hay` 是否以 `prefix` 开头（空 prefix 恒真）。
 /// 复杂度 O(@len(prefix))；分配：无；线程安全：是。
 pub fn starts_with(s: str, prefix: str) -> bool {
-    let plen = @len(prefix)
+    let plen = @len(prefix);
     if (plen > @len(s)) {
-        return false
+        return false;
     }
-    var i: usize = 0
+    var i: usize = 0;
     while (i < plen) {
         if (s[i] != prefix[i]) {
-            return false
+            return false;
         }
-        i += 1
+        i += 1;
     }
-    return true
+    return true;
 }
 
 /// `s` 是否以 `suffix` 结尾（空 suffix 恒真）。
 /// 复杂度 O(@len(suffix))；分配：无；线程安全：是。
 pub fn ends_with(s: str, suffix: str) -> bool {
-    let slen = @len(s)
-    let xlen = @len(suffix)
+    let slen = @len(s);
+    let xlen = @len(suffix);
     if (xlen > slen) {
-        return false
+        return false;
     }
-    let off = slen - xlen
-    var i: usize = 0
+    let off = slen - xlen;
+    var i: usize = 0;
     while (i < xlen) {
         if (s[off + i] != suffix[i]) {
-            return false
+            return false;
         }
-        i += 1
+        i += 1;
     }
-    return true
+    return true;
 }
 
 /// 两个字节串是否逐字节相等（长度不同立即返回 false）。
 /// 复杂度 O(min(n,m))；分配：无；线程安全：是。
 pub fn eql(a: str, b: str) -> bool {
-    let n = @len(a)
+    let n = @len(a);
     if (n != @len(b)) {
-        return false
+        return false;
     }
-    var i: usize = 0
+    var i: usize = 0;
     while (i < n) {
         if (a[i] != b[i]) {
-            return false
+            return false;
         }
-        i += 1
+        i += 1;
     }
-    return true
+    return true;
 }
 
 /// 统计字节 `b` 在 `s` 中出现的次数。
 /// 复杂度 O(n)；分配：无；线程安全：是。
 pub fn count_byte(s: str, b: u8) -> usize {
-    let n = @len(s)
-    var count: usize = 0
-    var i: usize = 0
+    let n = @len(s);
+    var count: usize = 0;
+    var i: usize = 0;
     while (i < n) {
         if (s[i] == b) {
-            count += 1
+            count += 1;
         }
-        i += 1
+        i += 1;
     }
-    return count
+    return count;
 }
 
 /// ASCII 大写转小写；非 A-Z 字节原样返回。
 /// 复杂度 O(1)；分配：无；线程安全：是。
 pub fn ascii_lower_byte(b: u8) -> u8 {
     if (b >= 65 and b <= 90) {
-        return b + 32
+        return b + 32;
     }
-    return b
+    return b;
 }
 
 /// ASCII 小写转大写；非 a-z 字节原样返回。
 /// 复杂度 O(1)；分配：无；线程安全：是。
 pub fn ascii_upper_byte(b: u8) -> u8 {
     if (b >= 97 and b <= 122) {
-        return b - 32
+        return b - 32;
     }
-    return b
+    return b;
 }
 
 // ---------------------------------------------------------------------------
@@ -209,114 +209,114 @@ pub fn ascii_upper_byte(b: u8) -> u8 {
 #[test]
 fn test_find_agrees_with_scalar() -> !void {
     if (not same_find("hello world", "wor")) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (not same_find("hello world", "hello")) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (not same_find("hello world", "zzz")) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (not same_find("hello world", "")) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (not same_find("", "x")) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (not same_find("aaaa", "aa")) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
-    return
+    return;
 }
 
 /// 两个 find 入口是否一致（都用 ?usize 表示，逐分支比较避免依赖可选等值语法）。
 fn same_find(hay: str, needle: str) -> bool {
-    let a = find(hay, needle)
-    let b = find_scalar(hay, needle)
+    let a = find(hay, needle);
+    let b = find_scalar(hay, needle);
     if (a) |pa| {
         if (b) |pb| {
-            return pa == pb
+            return pa == pb;
         }
-        return false
+        return false;
     }
     if (b) |pb| {
-        return false
+        return false;
     }
-    return true
+    return true;
 }
 
 /// starts_with / ends_with 的边界（空串、全串、超长）。
 #[test]
 fn test_affix_boundaries() -> !void {
     if (not starts_with("abc", "")) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (not starts_with("abc", "abc")) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (starts_with("abc", "abcd")) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (not ends_with("abc", "")) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (not ends_with("abc", "bc")) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (ends_with("abc", "xbc")) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
-    return
+    return;
 }
 
 /// find_from / count_byte / ascii 折叠的边界自测。
 #[test]
 fn test_find_from_and_count() -> !void {
-    let hay = "abcabc"
-    let a = find_from(hay, "abc", 1)
+    let hay = "abcabc";
+    let a = find_from(hay, "abc", 1);
     if (a) |pa| {
         if (pa != 3) {
-            return error.text_test_failed
+            return error.text_test_failed;
         }
     } else {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
-    let b = find_from(hay, "abc", 4)
+    let b = find_from(hay, "abc", 4);
     if (b) |pb| {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (count_byte(hay, 97) != 2) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (ascii_lower_byte(65) != 97) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (ascii_lower_byte(122) != 122) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (ascii_upper_byte(97) != 65) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (ascii_upper_byte(48) != 48) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
-    return
+    return;
 }
 
 /// eql 的长度/内容边界。
 #[test]
 fn test_eql() -> !void {
     if (not eql("", "")) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (not eql("ab", "ab")) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (eql("ab", "abc")) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
     if (eql("abc", "abd")) {
-        return error.text_test_failed
+        return error.text_test_failed;
     }
-    return
+    return;
 }

@@ -12,26 +12,26 @@
 //! 全部函数：分配 0 字节（原地），线程安全：是（不触碰全局状态）。
 
 /// 小数组阈值：不超过此长度时 `sort_i32` 选择插入排序。
-pub const INSERTION_THRESHOLD: usize = 32
+pub const INSERTION_THRESHOLD: usize = 32;
 
 /// 插入排序：原地、稳定。
 /// 参数约束：`items` 任意长度（0/1 元素直接返回）。
 /// 复杂度：最好 O(n)，最坏 O(n²)，空间 O(1)；分配：无；线程安全：是。
 pub fn insertion_sort(mut items: []i32) -> void {
-    let n = @len(items)
+    let n = @len(items);
     if (n < 2) {
-        return
+        return;
     }
-    var i: usize = 1
+    var i: usize = 1;
     while (i < n) {
-        let key = items[i]
-        var j = i
+        let key = items[i];
+        var j = i;
         while (j > 0 and items[j - 1] > key) {
-            items[j] = items[j - 1]
-            j -= 1
+            items[j] = items[j - 1];
+            j -= 1;
         }
-        items[j] = key
-        i += 1
+        items[j] = key;
+        i += 1;
     }
 }
 
@@ -39,43 +39,43 @@ pub fn insertion_sort(mut items: []i32) -> void {
 /// 参数约束：`items` 任意长度。
 /// 复杂度：O(n log n) 最好/最坏/平均；空间 O(1)；分配：无；线程安全：是。
 pub fn heap_sort(mut items: []i32) -> void {
-    let n = @len(items)
+    let n = @len(items);
     if (n < 2) {
-        return
+        return;
     }
     // 建堆：从最后一个非叶结点向前 sift-down。
-    var start = n / 2
+    var start = n / 2;
     while (start > 0) {
-        start -= 1
-        sift_down(items, start, n)
+        start -= 1;
+        sift_down(items, start, n);
     }
     // 依次把堆顶（当前最大）换到末尾，再缩小堆。
-    var end = n
+    var end = n;
     while (end > 1) {
-        end -= 1
-        let tmp = items[0]
-        items[0] = items[end]
-        items[end] = tmp
-        sift_down(items, 0, end)
+        end -= 1;
+        let tmp = items[0];
+        items[0] = items[end];
+        items[end] = tmp;
+        sift_down(items, 0, end);
     }
 }
 
 /// 对 `items[start..end)` 的子堆做 sift-down（大顶堆）。
 /// 复杂度 O(log(end-start))；分配：无；线程安全：是。
 fn sift_down(mut items: []i32, start: usize, end: usize) -> void {
-    var root = start
+    var root = start;
     while (root * 2 + 1 < end) {
-        var child = root * 2 + 1
+        var child = root * 2 + 1;
         if (child + 1 < end and items[child] < items[child + 1]) {
-            child += 1
+            child += 1;
         }
         if (items[root] < items[child]) {
-            let tmp = items[root]
-            items[root] = items[child]
-            items[child] = tmp
-            root = child
+            let tmp = items[root];
+            items[root] = items[child];
+            items[child] = tmp;
+            root = child;
         } else {
-            return
+            return;
         }
     }
 }
@@ -85,22 +85,22 @@ fn sift_down(mut items: []i32, start: usize, end: usize) -> void {
 /// 分配：无；线程安全：是。
 pub fn sort_i32(mut items: []i32) -> void {
     if (@len(items) <= INSERTION_THRESHOLD) {
-        insertion_sort(items)
-        return
+        insertion_sort(items);
+        return;
     }
-    heap_sort(items)
+    heap_sort(items);
 }
 
 /// 判断切片是否非降序。
 /// 复杂度 O(n)；分配：无；线程安全：是。
 pub fn is_sorted(items: []i32) -> bool {
-    let n = @len(items)
-    var i: usize = 1
+    let n = @len(items);
+    var i: usize = 1;
     while (i < n) {
         if (items[i - 1] > items[i]) {
-            return false
+            return false;
         }
-        i += 1
+        i += 1;
     }
-    return true
+    return true;
 }

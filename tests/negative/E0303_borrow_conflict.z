@@ -1,7 +1,7 @@
-module main
+module main;
 
 fn main() -> void {
-    var x = 1
-    let a = &mut x
-    let b = &x
+    var x = 1;
+    let a = &mut x;
+    let b = &x;
 }

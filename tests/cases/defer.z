@@ -1,31 +1,31 @@
-module main
+module main;
 
-import std.io
+import std.io;
 
 fn demo_block() -> void {
-    defer io.println("defer A")
-    defer io.println("defer B")
-    io.println("body")
+    defer io.println("defer A");
+    defer io.println("defer B");
+    io.println("body");
 }
 
 fn demo_return() -> void {
-    defer io.println("defer return")
-    io.println("before return")
-    return
+    defer io.println("defer return");
+    io.println("before return");
+    return;
 }
 
 fn demo_error() -> !void {
-    defer io.println("defer error")
-    return error.demo_failure
+    defer io.println("defer error");
+    return error.demo_failure;
 }
 
 fn main() -> !void {
-    io.println("start")
-    demo_block()
-    io.println("after block")
-    demo_return()
+    io.println("start");
+    demo_block();
+    io.println("after block");
+    demo_return();
     demo_error() catch |e| {
-        io.println("caught demo_error")
-    }
-    io.println("end")
+        io.println("caught demo_error");
+    };
+    io.println("end");
 }

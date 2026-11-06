@@ -9,10 +9,14 @@
 //!
 //! Lexical rules (docs/m1-language.md §2):
 //!  * `//` line comment, `///` doc comment, `/* ... */` nestable block comment.
-//!  * A physical `\n` produces one `newline` token (Z is newline-terminated).
-//!    CRLF is accepted: `\r` is whitespace, `\n` is the newline token.
-//!  * `()` `[]` `<>` newline-is-trivia handling is done by the parser (the
-//!    lexer always emits newline tokens so `z fmt` can reconstruct layout).
+//!  * A physical `\n` produces one `newline` token. Since M1.1 (RFC-0001 /
+//!    ADR-0004) statements are `;`-terminated and newlines are pure layout
+//!    trivia for the parser; the lexer still emits newline tokens because
+//!    `z fmt` reconstructs layout from them and some member lists (struct
+//!    fields, enum variants, `match` arms, struct-literal fields) may use a
+//!    newline as a separator. CRLF is accepted: `\r` is whitespace, `\n` is
+//!    the newline token.
+//!  * Newline handling is entirely the parser's business (`nl_trivia`).
 //!  * Integers: `123`, `0x1f`, `0b1010`, `0o77`, `_` separators allowed.
 //!  * Floats: `1.5`, `1e9`, `1.5e-3`.
 //!  * `'c'` chars and `"..."` strings with `\n \t \r \\ \" \' \0 \xNN \u{...}`.
@@ -943,7 +947,7 @@ test "lexer: comments" {
         \\// line
         \\/// doc
         \\/* block /* nested */ still */
-        \\let x = 1
+        \\let x = 1;
     ;
     const toks = try tokenize(arena.allocator(), src, &bag);
     try testing.expectEqual(@as(usize, 0), bag.error_count);
@@ -1014,7 +1018,7 @@ test "lexer: line and column tracking" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var bag = diag.DiagBag.init(arena.allocator());
-    const toks = try tokenize(arena.allocator(), "let x = 1\nvar y = 2\n", &bag);
+    const toks = try tokenize(arena.allocator(), "let x = 1;\nvar y = 2;\n", &bag);
     try testing.expectEqual(@as(usize, 0), bag.error_count);
     var saw_var = false;
     for (toks) |t| {
@@ -1086,7 +1090,7 @@ test "lexer: every token text is a slice of the source" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var bag = diag.DiagBag.init(arena.allocator());
-    const src = "module main\nlet s = \"hi\" // c\n";
+    const src = "module main;\nlet s = \"hi\"; // c\n";
     const toks = try tokenize(arena.allocator(), src, &bag);
     try testing.expectEqual(@as(usize, 0), bag.error_count);
     for (toks) |t| {

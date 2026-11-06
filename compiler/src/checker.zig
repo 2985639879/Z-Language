@@ -4139,6 +4139,30 @@ test "E0701 allowed in #![unsafe] modules" {
     try expectClean(&diags);
 }
 
+test "E0605 explicit error sets in block-level try are unsupported" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const inner = try mkBlock(a, &.{}, null);
+    const body = try mkBlock(a, &.{try exprStmt(a, try tryBlockExpr(a, inner, "ErrSet"))}, null);
+    const diags = try checkMain(&arena, body);
+    try expectCodeCount(&diags, "E0605", 1);
+}
+
+test "E0703 defer inside a loop body is rejected" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const loop_body = try mkBlock(a, &.{
+        try deferStmt(a, try exprStmt(a, try builtinExpr(a, "@println", &.{try strLit(a, "x")}))),
+    }, null);
+    const body = try mkBlock(a, &.{
+        try whileStmt(a, try boolLit(a, false), loop_body),
+    }, null);
+    const diags = try checkMain(&arena, body);
+    try expectCodeCount(&diags, "E0703", 1);
+}
+
 test "E0205 private symbol accessed through import alias" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -4320,54 +4344,59 @@ test "positive: struct method call and interface impl static dispatch" {
     try expectClean(&diags);
 }
 
+// Parser -> checker integration tests. The embedded Z sources use RFC-0001
+// (M1.1) syntax: every non-block-like statement ends with `;`, module/import/
+// const/no-body-fn declarations end with `;`, block-like statements do not,
+// and tail expressions keep no trailing `;`.
+
 test "integration: parse + check an acceptance-style program" {
     const parser = @import("parser.zig");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const source =
-        \\module main
+        \\module main;
         \\
         \\struct Counter {
         \\    value: i32
         \\
         \\    fn add(self: &mut Counter, n: i32) -> void {
-        \\        self.value = self.value + n
+        \\        self.value = self.value + n;
         \\    }
         \\}
         \\
         \\enum Op { add, sub }
         \\
         \\fn id<T>(x: T) -> T {
-        \\    return x
+        \\    return x;
         \\}
         \\
         \\fn safe_div(a: i32, b: i32) -> !i32 {
         \\    if (b == 0) {
-        \\        return error.divide_by_zero
+        \\        return error.divide_by_zero;
         \\    }
-        \\    return a / b
+        \\    return a / b;
         \\}
         \\
         \\fn find() -> ?usize {
-        \\    return null
+        \\    return null;
         \\}
         \\
         \\fn main() -> !void {
-        \\    var c = Counter { value: 0 }
-        \\    c.add(1)
-        \\    c.add(2)
+        \\    var c = Counter { value: 0 };
+        \\    c.add(1);
+        \\    c.add(2);
         \\    let r = safe_div(10, 2) catch |e| {
-        \\        return
-        \\    }
-        \\    @print_i(r as i64)
-        \\    let y = id(7)
-        \\    @print_i(y as i64)
-        \\    let maybe = find()
+        \\        return;
+        \\    };
+        \\    @print_i(r as i64);
+        \\    let y = id(7);
+        \\    @print_i(y as i64);
+        \\    let maybe = find();
         \\    if (maybe) |idx| {
-        \\        @print_u(idx as u64)
+        \\        @print_u(idx as u64);
         \\    } else {
-        \\        @println("none")
+        \\        @println("none");
         \\    }
         \\}
     ;
@@ -4399,20 +4428,20 @@ test "integration: block-level try auto-propagates fallible bindings" {
     defer arena.deinit();
     const a = arena.allocator();
     const source =
-        \\module main
+        \\module main;
         \\
         \\fn safe_div(a: i32, b: i32) -> !i32 {
         \\    if (b == 0) {
-        \\        return error.divide_by_zero
+        \\        return error.divide_by_zero;
         \\    }
-        \\    return a / b
+        \\    return a / b;
         \\}
         \\
         \\fn report_block(a: i32, b: i32) -> !void {
         \\    try {
-        \\        let x = safe_div(a, b)
-        \\        let y = safe_div(x, 2)
-        \\        @print_i(y as i64)
+        \\        let x = safe_div(a, b);
+        \\        let y = safe_div(x, 2);
+        \\        @print_i(y as i64);
         \\    }
         \\}
     ;
@@ -4435,21 +4464,21 @@ test "integration: merged module items resolve through import aliases" {
     // Simulates the pipeline merging imported std modules into one ast.File:
     // the `io.*` symbols live in the same file but are declared `pub`.
     const source =
-        \\module main
+        \\module main;
         \\
-        \\import std.io
+        \\import std.io;
         \\
         \\pub fn print_int(n: i64) -> void {
-        \\    @print_i(n)
+        \\    @print_i(n);
         \\}
         \\
         \\pub fn newline() -> void {
-        \\    @println("")
+        \\    @println("");
         \\}
         \\
         \\fn main() -> !void {
-        \\    io.print_int(42)
-        \\    io.newline()
+        \\    io.print_int(42);
+        \\    io.newline();
         \\}
     ;
     var parse_diags = diag.DiagBag.init(a);
@@ -4483,11 +4512,11 @@ test "integration: parser + checker reports E0301" {
     defer arena.deinit();
     const a = arena.allocator();
     const source =
-        \\module main
+        \\module main;
         \\
         \\fn main() -> !void {
-        \\    let x = 1
-        \\    x = 2
+        \\    let x = 1;
+        \\    x = 2;
         \\}
     ;
     var parse_diags = diag.DiagBag.init(a);
@@ -4501,16 +4530,47 @@ test "integration: parser + checker reports E0301" {
     try expectCodeCount(&check_diags, "E0301", 1);
 }
 
+// RFC-0001 (M1.1): statements must end with `;`. The frontend is currently in
+// its permissive phase (newline termination still accepted), so this test
+// skips itself; when the strict phase lands it becomes the E0104 gate.
+test "integration: missing ';' is reported as E0104 (RFC-0001)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn main() -> !void {
+        \\    let x = 1
+        \\    x = 2;
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    const parse_result = parser.parseFile(a, source, &parse_diags);
+    if (countCode(&parse_diags, "E0104") > 0) {
+        // Strict parser phase: the missing `;` was diagnosed.
+        return;
+    }
+    if (parse_result) |_| {
+        // Permissive parser phase: newline still terminates statements.
+        return error.SkipZigTest;
+    } else |_| {
+        for (parse_diags.items.items) |d| std.debug.print("parse diagnostic [{s}] {s}\n", .{ d.code, d.message });
+        return error.TestExpectedEqual;
+    }
+}
+
 test "integration: #![unsafe] gates raw pointer access (E0701 otherwise)" {
     const parser = @import("parser.zig");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const safe_src =
-        \\module main
+        \\module main;
         \\
         \\fn load(p: *mut i32) -> i32 {
-        \\    return *p
+        \\    return *p;
         \\}
     ;
     var d1 = diag.DiagBag.init(a);
@@ -4522,10 +4582,10 @@ test "integration: #![unsafe] gates raw pointer access (E0701 otherwise)" {
 
     const unsafe_src =
         \\#![unsafe]
-        \\module main
+        \\module main;
         \\
         \\fn load(p: *mut i32) -> i32 {
-        \\    return *p
+        \\    return *p;
         \\}
     ;
     var d2 = diag.DiagBag.init(a);

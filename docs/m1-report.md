@@ -1,8 +1,9 @@
-# M1 交付报告 — 可运行的 Z 工具链
+# M1 / M1.1 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-- 当前里程碑：**M1**（语言子集契约见 [`m1-language.md`](m1-language.md)）
+- 当前里程碑：**M1.1**（语言子集契约见 [`m1-language.md`](m1-language.md)）
+- M1.1 变更：语句分隔符改为必须的 `;`（[RFC-0001](../rfcs/rfc-0001-semicolon-statements.md)、[ADR-0004](../adr/0004-semicolon-statements.md)）
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -16,13 +17,13 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **460 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **515 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
-| 正向端到端 | `sh tests/run.sh` | **18/18**，stdout 与 `.expected` 逐字节一致 |
-| 负向（编译器必须拒绝） | `sh tests/run.sh` | **12/12**，退出码 1 + 预期诊断码 |
+| 正向端到端 | `sh tests/run.sh` | **19/19**，stdout 与 `.expected` 逐字节一致 |
+| 负向（编译器必须拒绝） | `sh tests/run.sh` | **14/14**，退出码 1 + 预期诊断码 |
 | 标准库自测 | `./z test std` | 5 passed（`#[test]` 路径） |
-| 格式化门禁 | `tools/fmt_check.sh` | 43 个文件 canonical + 两遍逐字节幂等 |
+| 格式化门禁 | `tools/fmt_check.sh` | 46 个文件 canonical + 两遍逐字节幂等 |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 见 §4，三方 hits/checksum 一致 |
 | 产物自包含 | `file $(z build …)` | `ELF 64-bit … statically linked` |
 
@@ -46,12 +47,12 @@
 
 | 模式长度 | Z SIMD | GB/s | Z 纯标量 | libc `strstr` | vs 标量 | vs libc |
 |---|---|---|---|---|---|---|
-| 2 | 12.13 µs | 21.6 | 69.34 µs | 11.11 µs | 5.72× | 0.92× |
-| 3 | 11.85 µs | 22.1 | 73.91 µs | 10.97 µs | 6.24× | 0.93× |
-| 4 | 12.58 µs | 20.8 | 68.87 µs | 11.53 µs | 5.48× | 0.92× |
-| 8 | 12.16 µs | 21.6 | 88.85 µs | 11.02 µs | 7.31× | 0.91× |
-| 16 | 12.82 µs | 20.5 | 92.09 µs | 11.44 µs | 7.18× | 0.89× |
-| 64 | 12.28 µs | 21.4 | 140.26 µs | 11.02 µs | 11.42× | 0.90× |
+| 2 | 12.64 µs | 20.8 | 77.50 µs | 11.44 µs | 6.13× | 0.91× |
+| 3 | 11.86 µs | 22.1 | 72.68 µs | 11.33 µs | 6.13× | 0.96× |
+| 4 | 12.03 µs | 21.8 | 71.47 µs | 11.49 µs | 5.94× | 0.96× |
+| 8 | 12.91 µs | 20.3 | 105.09 µs | 10.92 µs | 8.14× | 0.85× |
+| 16 | 12.23 µs | 21.4 | 88.96 µs | 10.65 µs | 7.27× | 0.87× |
+| 64 | 12.28 µs | 21.3 | 136.56 µs | 11.00 µs | 11.12× | 0.90× |
 
 **如实说明**：短模式相对纯 Z 标量 5.5–6.2×（达到 §8.2.7 的 ≥5× 线），与高度优化的
 libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Horspool 属 M2。

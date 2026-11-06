@@ -1,29 +1,29 @@
-module main
+module main;
 
-import std.io
-import std.text
+import std.io;
+import std.text;
 
 fn main() -> !void {
-    io.print_char('Z')
-    io.newline()
+    io.print_char('Z');
+    io.newline();
 
-    io.print_char('A')
-    io.print_char('!')
-    io.newline()
+    io.print_char('A');
+    io.print_char('!');
+    io.newline();
 
-    io.print_int(text.ascii_lower_byte(81) as i64)
-    io.newline()
+    io.print_int(text.ascii_lower_byte(81) as i64);
+    io.newline();
 
-    io.print_int(text.ascii_upper_byte(113) as i64)
-    io.newline()
+    io.print_int(text.ascii_upper_byte(113) as i64);
+    io.newline();
 
-    io.print_int(text.ascii_lower_byte(65) as i64)
-    io.newline()
+    io.print_int(text.ascii_lower_byte(65) as i64);
+    io.newline();
 
-    io.print_char('\x41')
-    io.newline()
+    io.print_char('\x41');
+    io.newline();
 
-    io.print_char('\t')
-    io.print_char('<')
-    io.newline()
+    io.print_char('\t');
+    io.print_char('<');
+    io.newline();
 }

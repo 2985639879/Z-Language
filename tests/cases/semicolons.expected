@@ -1,0 +1,6 @@
+sign(5)=1
+sign(-5)=-1
+sign(0)=0
+one_line=3
+paren=6
+pos

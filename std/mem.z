@@ -12,7 +12,7 @@
 //! 线程安全：否（Arena 不是 Send/Sync，调用方不得跨线程共享）。
 
 /// 分配块的默认对齐（与 `@alloc` 的 16 字节对齐一致，§7）。
-const CHUNK_ALIGN: usize = 16
+const CHUNK_ALIGN: usize = 16;
 
 /// 单调递增的 bump Arena。
 ///
@@ -29,42 +29,42 @@ class Arena {
     /// 错误条件：剩余空间不足时返回 `error.arena_out_of_memory`（不扩容、不降级）。
     /// 复杂度 O(1) 摊销；分配：仅首次 `arena_init`；线程安全：否。
     fn alloc(self: &mut Arena, n: usize) -> ![*]u8 {
-        let aligned = align_up(n, CHUNK_ALIGN)
-        let end = self.used + aligned
+        let aligned = align_up(n, CHUNK_ALIGN);
+        let end = self.used + aligned;
         if (end > self.cap) {
-            return error.arena_out_of_memory
+            return error.arena_out_of_memory;
         }
-        let p = self.base + self.used
-        self.used = end
-        return p
+        let p = self.base + self.used;
+        self.used = end;
+        return p;
     }
 
     /// 重置 Arena：已分配块仍归 Arena 所有，后续 `alloc` 从头开始。
     /// 复杂度 O(1)；分配：无；线程安全：否。
     fn reset(self: &mut Arena) -> void {
-        self.used = 0
+        self.used = 0;
     }
 
     /// 释放底层块；之后不得再调用 `alloc`/`reset`。
     /// 复杂度 O(1)；分配：无（释放一次）；线程安全：否。
     fn deinit(self: &mut Arena) -> void {
         if (self.cap > 0) {
-            @free(self.base, self.cap)
+            @free(self.base, self.cap);
         }
-        self.used = 0
-        self.cap = 0
+        self.used = 0;
+        self.cap = 0;
     }
 
     /// 已使用字节数（含对齐填充）。
     /// 复杂度 O(1)；分配：无；线程安全：否。
     fn used_bytes(self: &Arena) -> usize {
-        return self.used
+        return self.used;
     }
 
     /// 容量字节数。
     /// 复杂度 O(1)；分配：无；线程安全：否。
     fn capacity(self: &Arena) -> usize {
-        return self.cap
+        return self.cap;
     }
 }
 
@@ -73,32 +73,32 @@ class Arena {
 /// 错误条件：`@alloc` 失败时传播分配错误。
 /// 复杂度 O(1)；分配：一次 `cap` 字节；线程安全：否。
 pub fn arena_init(cap: usize) -> !Arena {
-    let mem = try @alloc(cap)
-    return Arena { base: mem, cap: cap, used: 0 }
+    let mem = try @alloc(cap);
+    return Arena { base: mem, cap: cap, used: 0 };
 }
 
 /// 把 `n` 向上对齐到 `a` 的倍数（`a` 必须是 2 的幂）。
 /// 复杂度 O(1)；分配：无；线程安全：是。
 pub fn align_up(n: usize, a: usize) -> usize {
-    let rem = n % a
+    let rem = n % a;
     if (rem == 0) {
-        return n
+        return n;
     }
-    return n + (a - rem)
+    return n + (a - rem);
 }
 
 /// 直接向堆申请 `n` 字节（16 字节对齐）。
 /// 错误条件：分配失败返回错误联合；调用方必须用 `try`/`catch` 消费。
 /// 复杂度 O(1)；分配：一次；线程安全：是（分配器内部同步由 runtime 保证）。
 pub fn heap_alloc(n: usize) -> ![*]u8 {
-    return @alloc(n)
+    return @alloc(n);
 }
 
 /// 释放 `heap_alloc`/`@alloc` 返回的块。
 /// 参数约束：`p` 与 `n` 必须与分配时完全一致（大小不匹配是未定义行为）。
 /// 复杂度 O(1)；分配：无（释放）；线程安全：是。
 pub fn heap_free(p: [*]u8, n: usize) -> void {
-    @free(p, n)
+    @free(p, n);
 }
 
 // ---------------------------------------------------------------------------
@@ -109,73 +109,73 @@ pub fn heap_free(p: [*]u8, n: usize) -> void {
 #[test]
 fn test_arena_bump_reset_deinit() -> !void {
     var arena = arena_init(64) catch |e| {
-        return e
-    }
+        return e;
+    };
     let p1 = arena.alloc(8) catch |e| {
-        return e
-    }
+        return e;
+    };
     // alloc(8) 按 16 字节对齐 => 实际消耗 16 字节。
     if (arena.used_bytes() != 16) {
-        arena.deinit()
-        return error.arena_test_failed
+        arena.deinit();
+        return error.arena_test_failed;
     }
     let p2 = arena.alloc(20) catch |e| {
-        arena.deinit()
-        return e
-    }
+        arena.deinit();
+        return e;
+    };
     // alloc(20) 对齐到 32 => 16 + 32 = 48 字节。
     if (arena.used_bytes() != 48) {
-        arena.deinit()
-        return error.arena_test_failed
+        arena.deinit();
+        return error.arena_test_failed;
     }
-    arena.reset()
+    arena.reset();
     if (arena.used_bytes() != 0) {
-        arena.deinit()
-        return error.arena_test_failed
+        arena.deinit();
+        return error.arena_test_failed;
     }
     let p3 = arena.alloc(16) catch |e| {
-        arena.deinit()
-        return e
-    }
+        arena.deinit();
+        return e;
+    };
     if (arena.used_bytes() != 16) {
-        arena.deinit()
-        return error.arena_test_failed
+        arena.deinit();
+        return error.arena_test_failed;
     }
-    arena.deinit()
-    return
+    arena.deinit();
+    return;
 }
 
 /// Arena 空间不足必须返回错误而不是越界写。
 #[test]
 fn test_arena_oom() -> !void {
     var arena = arena_init(16) catch |e| {
-        return e
-    }
+        return e;
+    };
     let p = arena.alloc(100) catch |e| {
-        arena.deinit()
-        return
-    }
-    arena.deinit()
-    return error.arena_test_expected_oom
+        arena.deinit();
+        return;
+    };
+    arena.deinit();
+    return error.arena_test_expected_oom;
 }
 
 /// align_up 的边界：已对齐、跨多个对齐块、0。
 #[test]
 fn test_align_up() -> !void {
     if (align_up(0, 16) != 0) {
-        return error.align_test_failed
+        return error.align_test_failed;
     }
     if (align_up(1, 16) != 16) {
-        return error.align_test_failed
+        return error.align_test_failed;
     }
     if (align_up(16, 16) != 16) {
-        return error.align_test_failed
+        return error.align_test_failed;
     }
     if (align_up(17, 16) != 32) {
-        return error.align_test_failed
+        return error.align_test_failed;
     }
     if (align_up(64, 16) != 64) {
-        return error.align_test_failed
+        return error.align_test_failed;
     }
-    return
+    return;
 }

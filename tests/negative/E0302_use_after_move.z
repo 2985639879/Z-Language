@@ -1,15 +1,15 @@
-module main
+module main;
 
 class Buffer {
     len: usize
 }
 
 fn consume(b: Buffer) -> void {
-    let n = b.len
+    let n = b.len;
 }
 
 fn main() -> void {
-    let a = Buffer { len: 4 }
-    consume(a)
-    let n = a.len
+    let a = Buffer { len: 4 };
+    consume(a);
+    let n = a.len;
 }

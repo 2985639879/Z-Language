@@ -1,42 +1,42 @@
-module main
+module main;
 
-import std.io
+import std.io;
 
 fn fact(n: i64) -> i64 {
     if (n <= 1) {
-        return 1
+        return 1;
     }
-    return n * fact(n - 1)
+    return n * fact(n - 1);
 }
 
 fn fib(n: i32) -> i64 {
     if (n < 2) {
-        return n as i64
+        return n as i64;
     }
-    return fib(n - 1) + fib(n - 2)
+    return fib(n - 1) + fib(n - 2);
 }
 
 fn gcd(a: i64, b: i64) -> i64 {
     if (b == 0) {
-        return a
+        return a;
     }
-    return gcd(b, a % b)
+    return gcd(b, a % b);
 }
 
 fn main() -> !void {
-    io.print("fact10=")
-    io.print_int(fact(10))
-    io.newline()
+    io.print("fact10=");
+    io.print_int(fact(10));
+    io.newline();
 
-    io.print("fib10=")
-    io.print_int(fib(10))
-    io.newline()
+    io.print("fib10=");
+    io.print_int(fib(10));
+    io.newline();
 
-    io.print("gcd=")
-    io.print_int(gcd(1071, 462))
-    io.newline()
+    io.print("gcd=");
+    io.print_int(gcd(1071, 462));
+    io.newline();
 
-    io.print("fact20=")
-    io.print_int(fact(20))
-    io.newline()
+    io.print("fact20=");
+    io.print_int(fact(20));
+    io.newline();
 }

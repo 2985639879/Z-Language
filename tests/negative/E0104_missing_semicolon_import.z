@@ -1,0 +1,6 @@
+module main;
+
+import std.io // 缺少 `;`（E0104 负向用例）
+fn main() -> !void {
+    io.println("x");
+}
