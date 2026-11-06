@@ -1,6 +1,6 @@
 # RFC-0002: 具体错误集（concrete error sets）与穷尽性检查
 
-- 状态：草案 → 待实现（M2-1）
+- 状态：**已实现（M2-1，2026-11-06）**
 - 关联规范：§6.1.3（错误集可具体化、`match` 穷尽性）、§6.2、§3.1（显式优于隐式）、
   §19.2 门禁 5、§22（错误处理检查清单）
 - 前置：RFC-0001（分号语法）
@@ -115,3 +115,19 @@ Lead：契约变更（ast/types v1.4）、集成与门禁、RFC 决议。
 - 错误 payload（`error.not_found(path)`）→ RFC-0003。
 - 跨模块错误集 re-export 与可见性 → 随 §13 包管理。
 - `anyerror` 显式写法是否加入 → 暂不（M2 只在推断中隐式出现）。
+
+---
+
+## 实现记录（M2-1 落地）
+
+- parser：`error` 为上下文关键字（未改 token 冻结契约），支持 `error Name { ... }`、`pub error`、
+  `Set!T`（含嵌套 payload）；空集合允许。
+- checker：错误集收集 + `E0607`；`Set!T` 成员/传播 `E0606`；`match err` 穷尽性 `E0608`；
+  变体注册进全局错误码表（0=ok，确定性分配）；旧 `!T` 语义不变。
+- codegen：`Set!T` 与 `!T` 同 C 类型（ABI 不变）；`Z_ERR_<name>` 常量；
+  `match err` → 比较链，穷尽时以 `zrt_panic` 静态消息保护。
+- fmt：`error` 声明与 `Set!T` 格式化（幂等）。
+- stdlib：`std/mem.arena_init` 改为 `AllocError!Arena` 示范；新增 errorsets 正/负向用例。
+- **M2-1 取舍**：错误变体名全局唯一 ⇒ 非空集合间不存在真子集传播（同集/空集收窄合法）；
+  推断 `!T` 仍视为 any（M2.2 收紧）；`L0006` 未使用变体 warning 未实现。
+- 验证：`zig build test` 600 项；`tests/run.sh` 正向 20/20、负向 19/19；fmt 52 文件幂等。

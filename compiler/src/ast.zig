@@ -33,8 +33,10 @@ pub const TypeRef = union(enum) {
     inferred_array: *TypeRef,
     /// `?T`
     optional: *TypeRef,
-    /// `!T` — error union; `!void` uses `named` named "void".
+    /// `!T` — inferred error union; `!void` uses `named` named "void".
     error_union: *TypeRef,
+    /// `Set!T` — concrete error set union (RFC-0002).
+    error_set_union: struct { set: []const u8, payload: *TypeRef },
     /// `&T` / `&mut T`
     ptr: Ptr,
     /// `*T` / `*mut T` — raw pointer, unsafe only.
@@ -60,7 +62,7 @@ pub const TypeRef = union(enum) {
     };
 
     pub fn isErrorUnion(self: TypeRef) bool {
-        return self == .error_union;
+        return self == .error_union or self == .error_set_union;
     }
 
     /// Deep structural equality (used by the checker for constraint checks).
@@ -78,6 +80,8 @@ pub const TypeRef = union(enum) {
             .many_ptr => |x| eql(x.*, b.many_ptr.*),
             .optional => |x| eql(x.*, b.optional.*),
             .error_union => |x| eql(x.*, b.error_union.*),
+            .error_set_union => |x| std.mem.eql(u8, x.set, b.error_set_union.set) and
+                eql(x.payload.*, b.error_set_union.payload.*),
             .array => |x| x.len == b.array.len and eql(x.elem.*, b.array.elem.*),
             .inferred_array => |x| eql(x.*, b.inferred_array.*),
             .ptr => |x| x.mutable == b.ptr.mutable and eql(x.child.*, b.ptr.child.*),
@@ -344,6 +348,19 @@ pub const ConstDecl = struct {
     span: Span,
 };
 
+pub const ErrorVariant = struct {
+    name: []const u8,
+    span: Span,
+};
+
+/// `error Name { variant, ... }` — concrete error set (RFC-0002).
+pub const ErrorSetDecl = struct {
+    name: []const u8,
+    variants: []const ErrorVariant,
+    visibility: Visibility = .private,
+    span: Span,
+};
+
 pub const ImportDecl = struct {
     module: []const u8,
     alias: ?[]const u8, // `import std.text as text`
@@ -357,6 +374,7 @@ pub const Item = union(enum) {
     interface_decl: *InterfaceDecl,
     impl_decl: *ImplDecl,
     const_decl: *ConstDecl,
+    error_set_decl: *ErrorSetDecl,
 };
 
 pub const File = struct {
@@ -428,5 +446,6 @@ pub fn itemSpan(i: *const Item) Span {
         .interface_decl => |x| x.span,
         .impl_decl => |x| x.span,
         .const_decl => |x| x.span,
+        .error_set_decl => |x| x.span,
     };
 }

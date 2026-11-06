@@ -56,6 +56,9 @@ pub fn check(
         .iface_decls = std.StringHashMap(*const ast.InterfaceDecl).init(alloc),
         .const_decls = std.StringHashMap(*const ast.ConstDecl).init(alloc),
         .const_order = std.ArrayList(*const ast.ConstDecl).init(alloc),
+        .error_set_decls = std.StringHashMap(*const ast.ErrorSetDecl).init(alloc),
+        .variant_sets = std.StringHashMap([]const u8).init(alloc),
+        .call_decls = std.AutoHashMap(*const ast.Expr, *const ast.FnDecl).init(alloc),
         .prim_map = std.StringHashMap(types.TypeId).init(alloc),
         .generic_inst_args = std.StringHashMap([]const types.TypeId).init(alloc),
         .in_progress = std.StringHashMap(void).init(alloc),
@@ -93,6 +96,8 @@ const Symbol = struct {
     stmt_mut_borrow: bool = false,
     stmt_shared_borrow: bool = false,
     borrow_report_serial: u64 = 0,
+    /// Concrete error set of a catch-bound error value (RFC-0002); null = any.
+    err_set: ?[]const u8 = null,
 };
 
 const Scope = struct {
@@ -105,6 +110,8 @@ const FnCtx = struct {
     is_fallible: bool,
     self_type: ?TypeId,
     subst: ?*std.StringHashMap(TypeId),
+    /// Concrete error set declared by `Set!T` (RFC-0002); null = inferred/any.
+    declared_set: ?[]const u8 = null,
 };
 
 const MethodBody = struct {
@@ -131,6 +138,20 @@ fn tagOf(t: types.Type) std.meta.Tag(types.Type) {
     return std.meta.activeTag(t);
 }
 
+/// Reference to the abstract error set carried by an error-typed value/expression
+/// (RFC-0002). `types.Type` has no concrete-set variant (C ABI is unchanged), so
+/// error-set provenance is tracked in checker side tables.
+const ErrRef = union(enum) {
+    /// Not an error value.
+    none,
+    /// Error value whose set could not be determined (inferred/any).
+    any,
+    /// Concrete error set by name.
+    set: []const u8,
+    /// One specific error value; `set` is null when it belongs to no/ambiguous set.
+    variant: struct { set: ?[]const u8, name: []const u8 },
+};
+
 // ---------------------------------------------------------------------------
 // Checker
 // ---------------------------------------------------------------------------
@@ -154,6 +175,11 @@ const Checker = struct {
     iface_decls: std.StringHashMap(*const ast.InterfaceDecl),
     const_decls: std.StringHashMap(*const ast.ConstDecl),
     const_order: std.ArrayList(*const ast.ConstDecl),
+    error_set_decls: std.StringHashMap(*const ast.ErrorSetDecl),
+    /// Error variant name -> declaring error set (M2-1 forbids cross-set duplicates).
+    variant_sets: std.StringHashMap([]const u8),
+    /// Call expression -> resolved function declaration, for error-set provenance.
+    call_decls: std.AutoHashMap(*const ast.Expr, *const ast.FnDecl),
     prim_map: std.StringHashMap(TypeId),
     generic_inst_args: std.StringHashMap([]const types.TypeId),
     in_progress: std.StringHashMap(void),
@@ -199,6 +225,9 @@ const Checker = struct {
         self.iface_decls.deinit();
         self.const_decls.deinit();
         self.const_order.deinit();
+        self.error_set_decls.deinit();
+        self.variant_sets.deinit();
+        self.call_decls.deinit();
         self.prim_map.deinit();
         self.generic_inst_args.deinit();
         self.in_progress.deinit();
@@ -301,11 +330,14 @@ const Checker = struct {
 
     /// Inside a block-level `try { ... }` every fallible call is wrapped in an
     /// implicit `try` (docs/m1-language.md §8). Returns the payload type when
-    /// that auto-propagation applies.
-    fn autoPropagated(self: *Checker, ty: TypeId) ?TypeId {
+    /// that auto-propagation applies (checking RFC-0002 error-set membership).
+    fn autoPropagated(self: *Checker, e: *const ast.Expr, ty: TypeId) !?TypeId {
         if (self.in_try_block == 0) return null;
         const t = self.ctx.get(ty);
-        if (tagOf(t) == .error_union) return t.error_union;
+        if (tagOf(t) == .error_union) {
+            try self.checkErrorPropagation(e, ast.exprSpan(e), "implicit propagation inside a block-level `try`");
+            return t.error_union;
+        }
         return null;
     }
 
@@ -373,6 +405,120 @@ const Checker = struct {
 
     fn errorUnionUnknown(self: *Checker) !TypeId {
         return self.ctx.add(.{ .error_union = types.unknown_type });
+    }
+
+    // -- concrete error sets (RFC-0002) ------------------------------------
+
+    /// Error-set provenance of a value without emitting diagnostics.
+    fn errRefOfExpr(self: *Checker, e: *const ast.Expr) ErrRef {
+        if (self.errorLitOf(e)) |name| return self.errRefOfVariant(name);
+        return switch (e.*) {
+            .ident => |x| blk: {
+                const sym = self.lookupSymbol(x.name) orelse break :blk .any;
+                if (!self.isErrorType(sym.ty)) break :blk .none;
+                if (sym.err_set) |s| break :blk .{ .set = s };
+                break :blk .any;
+            },
+            .call => |x| blk: {
+                _ = x;
+                if (self.call_decls.get(e)) |decl| break :blk self.errRefOfDecl(decl);
+                break :blk .any;
+            },
+            .try_expr => |x| self.errRefOfExpr(x.operand),
+            .block => |b| if (b.tail) |t| self.errRefOfExpr(t) else .none,
+            .unsafe_block => |u| if (u.block.tail) |t| self.errRefOfExpr(t) else .none,
+            .catch_expr => .none,
+            else => .any,
+        };
+    }
+
+    fn errRefOfDecl(self: *Checker, decl: *const ast.FnDecl) ErrRef {
+        _ = self;
+        const r = decl.ret orelse return .none;
+        return switch (r.*) {
+            .error_set_union => |x| .{ .set = x.set },
+            .error_union => .any,
+            else => .none,
+        };
+    }
+
+    fn errRefOfVariant(self: *Checker, name: []const u8) ErrRef {
+        var found: ?[]const u8 = null;
+        var count: usize = 0;
+        var it = self.prog.error_sets.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.*.contains(name)) {
+                count += 1;
+                found = entry.value_ptr.*.name;
+            }
+        }
+        if (count == 1) return .{ .variant = .{ .set = found, .name = name } };
+        return .{ .variant = .{ .set = null, .name = name } };
+    }
+
+    /// Resolve the error set of a `match error.NAME` subject (E0607 if unknown/ambiguous).
+    fn errRefOfMatchVariant(self: *Checker, name: []const u8, span: Span) !ErrRef {
+        var found: ?[]const u8 = null;
+        var second: ?[]const u8 = null;
+        var it = self.prog.error_sets.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.*.contains(name)) {
+                if (found == null) {
+                    found = entry.value_ptr.*.name;
+                } else {
+                    second = entry.value_ptr.*.name;
+                }
+            }
+        }
+        if (found == null) {
+            try self.errf("E0607", span, "cannot determine the error set of 'error.{s}'; declare it in an `error` set", .{name});
+            return .{ .variant = .{ .set = null, .name = name } };
+        }
+        if (second != null) {
+            try self.errf("E0607", span, "error '{s}' is declared in multiple error sets ('{s}', '{s}'); M2-1 requires globally unique error variants", .{ name, found.?, second.? });
+            return .{ .variant = .{ .set = null, .name = name } };
+        }
+        return .{ .variant = .{ .set = found, .name = name } };
+    }
+
+    /// Propagating a value into a function annotated `Set!T` requires errors(value) ⊆ Set.
+    fn checkErrorPropagation(self: *Checker, e: *const ast.Expr, span: Span, what: []const u8) !void {
+        const fn_ctx = self.currentFn() orelse return;
+        const dst = fn_ctx.declared_set orelse return;
+        const dst_info = self.prog.error_sets.get(dst) orelse return;
+        switch (self.errRefOfExpr(e)) {
+            .none, .any => return,
+            .set => |src| try self.checkErrorSetSubset(src, dst, span, what, fn_ctx.name),
+            .variant => |v| {
+                if (dst_info.contains(v.name)) return;
+                try self.errf("E0606", span, "{s} propagates error '{s}' which is not a member of error set '{s}' declared by function '{s}'", .{ what, v.name, dst, fn_ctx.name });
+            },
+        }
+    }
+
+    fn checkErrorSetSubset(self: *Checker, src: []const u8, dst: []const u8, span: Span, what: []const u8, fn_name: []const u8) !void {
+        if (std.mem.eql(u8, src, dst)) return;
+        const src_info = self.prog.error_sets.get(src) orelse return;
+        const dst_info = self.prog.error_sets.get(dst) orelse return;
+        var missing = std.ArrayList(u8).init(self.alloc);
+        defer missing.deinit();
+        for (src_info.variants) |v| {
+            if (!dst_info.contains(v.name)) {
+                if (missing.items.len > 0) try missing.appendSlice(", ");
+                try missing.appendSlice(v.name);
+            }
+        }
+        if (missing.items.len == 0) return;
+        try self.errf("E0606", span, "{s} can propagate error(s) {s} from error set '{s}' which are not in error set '{s}' declared by function '{s}'; widen the return type or handle them with `catch`", .{ what, missing.items, src, dst, fn_name });
+    }
+
+    /// `return error.X;` in a `Set!T` function requires X ∈ Set.
+    fn checkErrorLiteralMembership(self: *Checker, name: []const u8, span: Span) !void {
+        const fn_ctx = self.currentFn() orelse return;
+        const dst = fn_ctx.declared_set orelse return;
+        const info = self.prog.error_sets.get(dst) orelse return;
+        if (info.contains(name)) return;
+        try self.errf("E0606", span, "error '{s}' is not a member of error set '{s}' declared by function '{s}'; add it to the set or handle it with `catch`", .{ name, dst, fn_ctx.name });
     }
 
     fn addType(self: *Checker, t: types.Type) !TypeId {
@@ -520,6 +666,10 @@ const Checker = struct {
                 }
                 if (n.args.len > 0) return self.instantiateGenericAggregate(n.name, n.args, span);
                 if (self.isUserTypeName(n.name)) return self.ctx.add(.{ .named = n.name });
+                if (self.prog.error_sets.contains(n.name)) {
+                    try self.errf("E0607", span, "error set '{s}' cannot be used as a value type; write '{s}!T' for a fallible return type", .{ n.name, n.name });
+                    return self.t_unknown;
+                }
                 try self.errf("E0201", span, "unknown type '{s}'", .{n.name});
                 return self.t_unknown;
             },
@@ -533,6 +683,16 @@ const Checker = struct {
             },
             .optional => |child| return self.ctx.add(.{ .optional = try self.resolveType(child, span) }),
             .error_union => |child| return self.ctx.add(.{ .error_union = try self.resolveType(child, span) }),
+            .error_set_union => |x| {
+                if (!self.prog.error_sets.contains(x.set)) {
+                    try self.errf("E0607", span, "unknown error set '{s}'; declare it with `error {s} {{ ... }}`", .{ x.set, x.set });
+                }
+                const payload = try self.resolveType(x.payload, span);
+                // The type context mirrors the C ABI: `Set!T` and `!T` share the
+                // same error-union representation; the concrete set lives in
+                // Program.fn_error_sets / Program.error_sets.
+                return self.ctx.add(.{ .error_union = payload });
+            },
             .ptr => |p| return self.ctx.add(.{ .ptr = .{ .child = try self.resolveType(p.child, span), .mutable = p.mutable } }),
             .raw_ptr => |p| return self.ctx.add(.{ .raw_ptr = .{ .child = try self.resolveType(p.child, span), .mutable = p.mutable } }),
             .func => |f| {
@@ -560,6 +720,10 @@ const Checker = struct {
         return self.prog.aggregates.contains(name) or
             self.prog.enums.contains(name) or
             self.prog.interfaces.contains(name);
+    }
+
+    fn errorSetInfo(self: *Checker, name: []const u8) ?*types.ErrorSetInfo {
+        return self.prog.error_sets.get(name);
     }
 
     fn resolveQualifiedType(self: *Checker, alias: []const u8, name: []const u8, args: []const *ast.TypeRef, span: Span) !TypeId {
@@ -677,7 +841,10 @@ const Checker = struct {
         const at = self.ctx.get(actual);
         const et = self.ctx.get(expected);
         if (tagOf(at) == .error_union) {
-            if (self.in_try_block > 0) return self.expectValue(e, at.error_union, expected, span);
+            if (self.in_try_block > 0) {
+                if (e) |ex| try self.checkErrorPropagation(ex, span, "implicit propagation inside a block-level `try`");
+                return self.expectValue(e, at.error_union, expected, span);
+            }
             if (e != null and self.isErrorValueExpr(e.?)) return actual;
             try self.errf("E0601", span, "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(actual)});
             return actual;
@@ -949,6 +1116,7 @@ const Checker = struct {
         self.file = file;
         try self.collectImports(file);
         try self.predeclare(file);
+        try self.collectErrorSets(file);
         try self.collectFns(file);
         try self.fillTypes(file);
         try self.collectConsts(file);
@@ -967,6 +1135,42 @@ const Checker = struct {
             }
             try self.imports.put(alias, imp.module);
         }
+    }
+
+    fn collectErrorSets(self: *Checker, file: *ast.File) !void {
+        for (file.items) |item| switch (item) {
+            .error_set_decl => |decl| {
+                if (self.prog.error_sets.contains(decl.name) or self.isUserTypeName(decl.name) or self.fn_decls.contains(decl.name)) {
+                    try self.errf("E0607", decl.span, "duplicate error set name '{s}'; error set, type and function names must be unique", .{decl.name});
+                    continue;
+                }
+                try self.visibility.put(decl.name, decl.visibility);
+                try self.error_set_decls.put(decl.name, decl);
+                var variants = std.ArrayList(types.ErrorVariantInfo).init(self.alloc);
+                for (decl.variants) |v| {
+                    var duplicate = false;
+                    for (variants.items) |existing| {
+                        if (std.mem.eql(u8, existing.name, v.name)) {
+                            try self.errf("E0607", v.span, "duplicate error variant '{s}' in error set '{s}'", .{ v.name, decl.name });
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (duplicate) continue;
+                    if (self.variant_sets.get(v.name)) |other_set| {
+                        try self.errf("E0607", v.span, "error variant '{s}' is already declared in error set '{s}'; variants must be globally unique in M2-1", .{ v.name, other_set });
+                        continue;
+                    }
+                    const code = try self.registerError(v.name);
+                    try self.variant_sets.put(v.name, decl.name);
+                    try variants.append(.{ .name = v.name, .code = code });
+                }
+                const info = try self.alloc.create(types.ErrorSetInfo);
+                info.* = .{ .name = decl.name, .variants = try variants.toOwnedSlice() };
+                try self.prog.error_sets.put(decl.name, info);
+            },
+            else => {},
+        };
     }
 
     fn predeclare(self: *Checker, file: *ast.File) !void {
@@ -1017,6 +1221,9 @@ const Checker = struct {
     fn collectFns(self: *Checker, file: *ast.File) !void {
         for (file.items) |item| switch (item) {
             .fn_decl => |decl| {
+                if (self.prog.error_sets.contains(decl.name)) {
+                    try self.errf("E0607", decl.span, "function '{s}' clashes with an error set name; error set, type and function names must be unique", .{decl.name});
+                }
                 if (self.fn_decls.contains(decl.name)) {
                     try self.errf("E0201", decl.span, "duplicate function definition '{s}'", .{decl.name});
                     continue;
@@ -1199,6 +1406,9 @@ const Checker = struct {
     fn collectConsts(self: *Checker, file: *ast.File) !void {
         for (file.items) |item| switch (item) {
             .const_decl => |decl| {
+                if (self.prog.error_sets.contains(decl.name)) {
+                    try self.errf("E0607", decl.span, "const '{s}' clashes with an error set name; names must be unique", .{decl.name});
+                }
                 if (self.const_decls.contains(decl.name) or self.fn_decls.contains(decl.name)) {
                     try self.errf("E0201", decl.span, "duplicate definition '{s}'", .{decl.name});
                     continue;
@@ -1258,6 +1468,30 @@ const Checker = struct {
 
     // -- function signatures / bodies --------------------------------------
 
+    /// Record the concrete error set (or "" for inferred `!T`) of a function
+    /// signature; keyed exactly like Program.fn_sigs (free fn name, "Type.method",
+    /// or mangled generic instantiation name).
+    fn registerFnErrorSet(self: *Checker, key: []const u8, decl: *const ast.FnDecl) !void {
+        if (self.prog.fn_error_sets.contains(key)) return;
+        const r = decl.ret orelse return;
+        switch (r.*) {
+            .error_set_union => |x| try self.prog.fn_error_sets.put(key, x.set),
+            .error_union => try self.prog.fn_error_sets.put(key, ""),
+            else => {},
+        }
+    }
+
+    fn declaredSetOfDecl(self: *Checker, decl: *const ast.FnDecl) ?[]const u8 {
+        const r = decl.ret orelse return null;
+        switch (r.*) {
+            .error_set_union => |x| {
+                if (self.prog.error_sets.contains(x.set)) return x.set;
+                return null;
+            },
+            else => return null,
+        }
+    }
+
     fn buildFnSigFor(self: *Checker, decl: *const ast.FnDecl, key_name: []const u8, self_type: ?TypeId, subst: ?*std.StringHashMap(TypeId), type_arg_names: []const []const u8) !types.FnSig {
         const saved_self = self.cur_self_type;
         const saved_subst = self.active_subst;
@@ -1273,6 +1507,7 @@ const Checker = struct {
             params[i] = .{ .name = p.name, .ty = ty, .mutable = p.is_mut };
         }
         const ret = if (decl.ret) |r| try self.resolveType(r, decl.span) else self.t_void;
+        try self.registerFnErrorSet(key_name, decl);
         return .{ .name = key_name, .params = params, .ret = ret, .decl = decl, .type_arg_names = type_arg_names };
     }
 
@@ -1337,6 +1572,7 @@ const Checker = struct {
             .is_fallible = tagOf(self.ctx.get(ret)) == .error_union,
             .self_type = self_type,
             .subst = subst,
+            .declared_set = self.declaredSetOfDecl(decl),
         });
         defer _ = self.fn_stack.pop();
         self.stmt_serial += 1;
@@ -1361,6 +1597,7 @@ const Checker = struct {
             }
             if (fallible) {
                 if (tagOf(self.ctx.get(tail_ty)) == .error_union) {
+                    try self.checkErrorPropagation(tail, ast.exprSpan(tail), "`return`");
                     try self.consumeValue(tail, tail_ty, ast.exprSpan(tail));
                     return;
                 }
@@ -1410,6 +1647,7 @@ const Checker = struct {
                 } else if (tagOf(self.ctx.get(ty)) == .error_union) {
                     if (self.in_try_block > 0) {
                         // Block-level try auto-propagates statement-position fallible calls.
+                        try self.checkErrorPropagation(x.expr, x.span, "implicit propagation inside a block-level `try`");
                     } else {
                         try self.errf("E0601", x.span, "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(ty)});
                     }
@@ -1466,7 +1704,7 @@ const Checker = struct {
             },
             .for_stmt => |x| {
                 var iter_ty = try self.checkExpr(x.iter, null);
-                if (self.autoPropagated(iter_ty)) |inner| {
+                if (try self.autoPropagated(x.iter, iter_ty)) |inner| {
                     iter_ty = inner;
                 } else if (tagOf(self.ctx.get(iter_ty)) == .error_union) {
                     try self.errf("E0601", ast.exprSpan(x.iter), "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(iter_ty)});
@@ -1516,7 +1754,7 @@ const Checker = struct {
                 if (self.isErrorValueExpr(init)) {
                     try self.errf("E0601", ast.exprSpan(init), "error value is not handled; return it from a fallible function or use `catch`", .{});
                 } else if (tagOf(self.ctx.get(vt)) == .error_union) {
-                    if (self.autoPropagated(vt)) |inner| {
+                    if (try self.autoPropagated(init, vt)) |inner| {
                         // Block-level try: the call is implicitly `try`-ed.
                         vt = inner;
                     } else {
@@ -1589,16 +1827,19 @@ const Checker = struct {
                 const inner = self.ctx.get(ret).error_union;
                 if (self.errorLitOf(value)) |name| {
                     _ = try self.registerError(name);
+                    try self.checkErrorLiteralMembership(name, ast.exprSpan(value));
                     const ty = try self.checkExpr(value, ret);
                     _ = ty;
                     return;
                 }
                 const vt = try self.checkExpr(value, ret);
                 if (self.isErrorType(vt)) {
+                    try self.checkErrorPropagation(value, ast.exprSpan(value), "`return`");
                     try self.consumeValue(value, vt, ast.exprSpan(value));
                     return;
                 }
                 if (tagOf(self.ctx.get(vt)) == .error_union) {
+                    try self.checkErrorPropagation(value, ast.exprSpan(value), "`return`");
                     try self.consumeValue(value, vt, ast.exprSpan(value));
                     return;
                 }
@@ -1645,7 +1886,7 @@ const Checker = struct {
             .field => |x| self.exprField(e, x),
             .index => |x| self.exprIndex(x),
             .slice_expr => |x| self.exprSlice(x),
-            .call => |x| self.exprCall(x, expected),
+            .call => |x| self.exprCall(e, x, expected),
             .unary => |x| self.exprUnary(x),
             .binary => |x| self.exprBinary(x),
             .struct_init => |x| self.exprStructInit(x, expected),
@@ -1742,7 +1983,7 @@ const Checker = struct {
             }
         }
         var obj_ty = try self.checkExpr(x.obj, null);
-        if (self.autoPropagated(obj_ty)) |inner| obj_ty = inner;
+        if (try self.autoPropagated(x.obj, obj_ty)) |inner| obj_ty = inner;
         const obj_tag = tagOf(self.ctx.get(obj_ty));
         if (obj_tag == .error_union) {
             try self.errf("E0601", x.span, "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(obj_ty)});
@@ -1797,7 +2038,7 @@ const Checker = struct {
 
     fn exprIndex(self: *Checker, x: anytype) !TypeId {
         var obj_ty = try self.checkExpr(x.obj, null);
-        if (self.autoPropagated(obj_ty)) |inner| obj_ty = inner;
+        if (try self.autoPropagated(x.obj, obj_ty)) |inner| obj_ty = inner;
         if (tagOf(self.ctx.get(obj_ty)) == .error_union) {
             try self.errf("E0601", x.span, "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(obj_ty)});
             return types.unknown_type;
@@ -1820,7 +2061,7 @@ const Checker = struct {
 
     fn exprSlice(self: *Checker, x: anytype) !TypeId {
         var obj_ty = try self.checkExpr(x.obj, null);
-        if (self.autoPropagated(obj_ty)) |inner| obj_ty = inner;
+        if (try self.autoPropagated(x.obj, obj_ty)) |inner| obj_ty = inner;
         if (tagOf(self.ctx.get(obj_ty)) == .error_union) {
             try self.errf("E0601", x.span, "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(obj_ty)});
             return types.unknown_type;
@@ -1887,27 +2128,49 @@ const Checker = struct {
 
     // -- calls --------------------------------------------------------------
 
-    fn exprCall(self: *Checker, call: anytype, expected: ?TypeId) !TypeId {
+    fn exprCall(self: *Checker, e: *ast.Expr, call: anytype, expected: ?TypeId) !TypeId {
         _ = expected;
-        switch (call.callee.*) {
-            .ident => |id| {
-                if (self.lookupSymbol(id.name)) |sym| {
-                    return self.callViaValue(call, sym.ty);
+        const ret = switch (call.callee.*) {
+            .ident => |id| blk: {
+                if (self.lookupSymbol(id.name)) |sym| break :blk try self.callViaValue(call, sym.ty);
+                break :blk try self.callGlobal(call, id.name, null);
+            },
+            .field => |fld| blk: {
+                if (importAliasOfExpr(fld.obj)) |alias| {
+                    if (self.imports.get(alias)) |module| break :blk try self.callGlobal(call, fld.name, module);
                 }
-                return self.callGlobal(call, id.name, null);
+                break :blk try self.callFieldOrMethod(call, fld);
+            },
+            else => blk: {
+                const callee_ty = try self.checkExpr(call.callee, null);
+                break :blk try self.callViaValue(call, callee_ty);
+            },
+        };
+        // Remember which declaration a call resolves to; RFC-0002 uses this to
+        // derive the call's concrete error set for propagation/exhaustiveness.
+        if (self.calleeDeclOf(call.callee)) |decl| try self.call_decls.put(e, decl);
+        return ret;
+    }
+
+    fn calleeDeclOf(self: *Checker, callee: *const ast.Expr) ?*const ast.FnDecl {
+        switch (callee.*) {
+            .ident => |id| {
+                if (self.lookupSymbol(id.name) != null) return null; // function-typed local
+                if (self.generic_fns.get(id.name)) |d| return d;
+                return self.fn_decls.get(id.name);
             },
             .field => |fld| {
                 if (importAliasOfExpr(fld.obj)) |alias| {
-                    if (self.imports.get(alias)) |module| {
-                        return self.callGlobal(call, fld.name, module);
+                    if (self.imports.get(alias) != null) {
+                        if (self.generic_fns.get(fld.name)) |d| return d;
+                        return self.fn_decls.get(fld.name);
                     }
                 }
-                return self.callFieldOrMethod(call, fld);
+                const base_ty = self.prog.typeOf(fld.obj);
+                if (base_ty != types.unknown_type) return self.findMethodDecl(base_ty, fld.name);
+                return null;
             },
-            else => {
-                const callee_ty = try self.checkExpr(call.callee, null);
-                return self.callViaValue(call, callee_ty);
-            },
+            else => return null,
         }
     }
 
@@ -2015,7 +2278,7 @@ const Checker = struct {
 
     fn callFieldOrMethod(self: *Checker, call: anytype, fld: anytype) !TypeId {
         var base_ty = try self.checkExpr(fld.obj, null);
-        if (self.autoPropagated(base_ty)) |inner| base_ty = inner;
+        if (try self.autoPropagated(fld.obj, base_ty)) |inner| base_ty = inner;
         if (self.findMethodDecl(base_ty, fld.name)) |mdecl| {
             return self.callMethod(call, fld, base_ty, mdecl);
         }
@@ -2300,7 +2563,7 @@ const Checker = struct {
             },
             .deref => {
                 var ty = try self.checkExpr(x.operand, null);
-                if (self.autoPropagated(ty)) |inner| ty = inner;
+                if (try self.autoPropagated(x.operand, ty)) |inner| ty = inner;
                 const tv = self.ctx.get(ty);
                 const tag = tagOf(tv);
                 if (tag == .raw_ptr or tag == .many_ptr) {
@@ -2318,7 +2581,7 @@ const Checker = struct {
             },
             .neg => {
                 var ty = try self.checkExpr(x.operand, null);
-                if (self.autoPropagated(ty)) |inner| ty = inner;
+                if (try self.autoPropagated(x.operand, ty)) |inner| ty = inner;
                 if (!self.isNumericType(ty)) {
                     try self.errf("E0202", x.span, "unary `-` requires a numeric operand, found '{s}'", .{self.describe(ty)});
                 }
@@ -2326,13 +2589,13 @@ const Checker = struct {
             },
             .not => {
                 var ty = try self.checkExpr(x.operand, null);
-                if (self.autoPropagated(ty)) |inner| ty = inner;
+                if (try self.autoPropagated(x.operand, ty)) |inner| ty = inner;
                 _ = try self.expectValue(x.operand, ty, self.t_bool, x.span);
                 return self.t_bool;
             },
             .bit_not => {
                 var ty = try self.checkExpr(x.operand, null);
-                if (self.autoPropagated(ty)) |inner| ty = inner;
+                if (try self.autoPropagated(x.operand, ty)) |inner| ty = inner;
                 if (!self.isIntegerType(ty)) {
                     try self.errf("E0202", x.span, "`~` requires an integer operand, found '{s}'", .{self.describe(ty)});
                 }
@@ -2344,8 +2607,8 @@ const Checker = struct {
     fn exprBinary(self: *Checker, x: anytype) !TypeId {
         var lt = try self.checkExpr(x.lhs, null);
         var rt = try self.checkExpr(x.rhs, null);
-        if (self.autoPropagated(lt)) |inner| lt = inner;
-        if (self.autoPropagated(rt)) |inner| rt = inner;
+        if (try self.autoPropagated(x.lhs, lt)) |inner| lt = inner;
+        if (try self.autoPropagated(x.rhs, rt)) |inner| rt = inner;
         const ltag = tagOf(self.ctx.get(lt));
         const rtag = tagOf(self.ctx.get(rt));
         // Consume nullable/fallible mismatches with actionable diagnostics first.
@@ -2647,7 +2910,7 @@ const Checker = struct {
     fn exprCast(self: *Checker, x: anytype) !TypeId {
         const target = try self.resolveType(x.ty, x.span);
         var from = try self.checkExpr(x.operand, null);
-        if (self.autoPropagated(from)) |inner| from = inner;
+        if (try self.autoPropagated(x.operand, from)) |inner| from = inner;
         if (self.castAllowed(from, target, x.span)) return target;
         try self.errf("E0202", x.span, "cannot cast '{s}' to '{s}'", .{ self.describe(from), self.describe(target) });
         return target;
@@ -2681,12 +2944,13 @@ const Checker = struct {
         if (!fn_ctx.is_fallible) {
             try self.errf("E0601", x.span, "cannot use `try` in function '{s}' returning '{s}'; handle the error with `catch` or change the return type to a `!T`", .{ fn_ctx.name, self.describe(fn_ctx.ret) });
         }
+        try self.checkErrorPropagation(x.operand, x.span, "`try`");
         return inner;
     }
 
     fn exprTryBlock(self: *Checker, x: anytype, expected: ?TypeId) !TypeId {
         if (x.error_set != null) {
-            try self.errf("E0605", x.span, "explicit error sets in block-level `try` are not supported in M1", .{});
+            try self.errf("E0605", x.span, "explicit error-set narrowing in block-level `try` is not supported in M2-1; use `try` on individual calls", .{});
         }
         const fn_ctx = self.currentFn() orelse {
             try self.errf("E0601", x.span, "block-level `try` requires a function context", .{});
@@ -2724,10 +2988,16 @@ const Checker = struct {
             else => {},
         }
         const handler_is_error = self.errorLitOf(x.handler) != null;
+        const operand_ref = self.errRefOfExpr(x.operand);
         self.pushScope();
         defer self.popScope();
         if (x.binding) |b| {
-            _ = try self.declareSymbol(b, self.t_error, false, .local, x.span);
+            const bind_sym = try self.declareSymbol(b, self.t_error, false, .local, x.span);
+            switch (operand_ref) {
+                .set => |s| bind_sym.err_set = s,
+                .variant => |v| bind_sym.err_set = v.set,
+                else => bind_sym.err_set = null,
+            }
         }
         const hty = if (handler_is_error) try self.checkExpr(x.handler, null) else try self.checkExpr(x.handler, inner);
         if (handler_is_error) {
@@ -2735,11 +3005,13 @@ const Checker = struct {
             if (!fn_ctx.is_fallible) {
                 try self.errf("E0601", x.span, "cannot propagate an error from `catch` in non-fallible function '{s}'", .{fn_ctx.name});
             }
+            try self.checkErrorPropagation(x.handler, x.span, "`catch` handler");
         } else if (self.isErrorType(hty)) {
             const fn_ctx = self.currentFn() orelse return inner;
             if (!fn_ctx.is_fallible) {
                 try self.errf("E0601", x.span, "cannot return an error from `catch` in non-fallible function '{s}'", .{fn_ctx.name});
             }
+            try self.checkErrorPropagation(x.handler, spanOfExpr(x.handler), "`catch` handler");
         } else if (!empty_handler) {
             _ = try self.expectValue(x.handler, hty, inner, ast.exprSpan(x.handler));
         }
@@ -2748,7 +3020,7 @@ const Checker = struct {
 
     fn exprOrelse(self: *Checker, x: anytype) !TypeId {
         var op_ty = try self.checkExpr(x.operand, null);
-        if (self.autoPropagated(op_ty)) |p| op_ty = p;
+        if (try self.autoPropagated(x.operand, op_ty)) |p| op_ty = p;
         const inner = self.optionalInner(op_ty) orelse {
             try self.errf("E0402", x.span, "`orelse` can only be applied to an optional value, found '{s}'; use `catch` for error unions", .{self.describe(op_ty)});
             _ = try self.checkExpr(x.fallback, null);
@@ -2760,7 +3032,7 @@ const Checker = struct {
 
     fn exprUnwrap(self: *Checker, x: anytype) !TypeId {
         var op_ty = try self.checkExpr(x.operand, null);
-        if (self.autoPropagated(op_ty)) |p| op_ty = p;
+        if (try self.autoPropagated(x.operand, op_ty)) |p| op_ty = p;
         if (self.optionalInner(op_ty)) |inner| return inner;
         try self.errf("E0402", x.span, "cannot use `.?` on non-optional type '{s}'", .{self.describe(op_ty)});
         return types.unknown_type;
@@ -2880,7 +3152,7 @@ const Checker = struct {
             saw_branch = true;
             if (br.capture) |cap| {
                 var cond_ty = try self.checkExpr(br.cond, null);
-                if (self.autoPropagated(cond_ty)) |p| cond_ty = p;
+                if (try self.autoPropagated(br.cond, cond_ty)) |p| cond_ty = p;
                 var inner: TypeId = types.unknown_type;
                 if (self.optionalInner(cond_ty)) |t| {
                     inner = t;
@@ -2899,7 +3171,7 @@ const Checker = struct {
                 try self.mergeArm(&merged, &have, &any_nonvoid, res, expected);
             } else {
                 var cond_ty = try self.checkExpr(br.cond, null);
-                if (self.autoPropagated(cond_ty)) |p| cond_ty = p;
+                if (try self.autoPropagated(br.cond, cond_ty)) |p| cond_ty = p;
                 if (tagOf(self.ctx.get(cond_ty)) == .error_union) {
                     try self.errf("E0601", ast.exprSpan(br.cond), "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(cond_ty)});
                 } else if (tagOf(self.ctx.get(cond_ty)) == .optional) {
@@ -2971,8 +3243,124 @@ const Checker = struct {
         try self.errf("E0202", .{}, "`if` branches have incompatible types '{s}' and '{s}'", .{ self.describe(merged.*), self.describe(ty) });
     }
 
+    fn exprMatchErrorSet(self: *Checker, x: *ast.MatchExpr, ref: ErrRef, single_variant: ?[]const u8, expected: ?TypeId) !TypeId {
+        var covered = std.ArrayList([]const u8).init(self.alloc);
+        defer covered.deinit();
+        var has_catch_all = false;
+        var merged: TypeId = self.t_void;
+        var have: bool = false;
+        var any_nonvoid = false;
+        var all_diverge = x.arms.len > 0;
+        for (x.arms) |arm| {
+            self.pushScope();
+            defer self.popScope();
+            switch (arm.pattern) {
+                .variant => |p| {
+                    if (p.binding != null) {
+                        try self.errf("E0202", p.span, "error variants have no payload in M2-1; use '.{s}'", .{p.name});
+                    }
+                    switch (ref) {
+                        .set => |sname| {
+                            if (self.prog.error_sets.get(sname)) |info| {
+                                if (!info.contains(p.name)) {
+                                    try self.errf("E0202", p.span, "error set '{s}' has no error '{s}'", .{ sname, p.name });
+                                }
+                            }
+                        },
+                        .variant => |v| {
+                            if (v.set) |sname| {
+                                if (self.prog.error_sets.get(sname)) |info| {
+                                    if (!info.contains(p.name)) {
+                                        try self.errf("E0202", p.span, "error set '{s}' has no error '{s}'", .{ sname, p.name });
+                                    }
+                                }
+                            }
+                        },
+                        else => {},
+                    }
+                    for (covered.items) |c| {
+                        if (std.mem.eql(u8, c, p.name)) {
+                            try self.errf("E0202", p.span, "duplicate match arm for error '.{s}'", .{p.name});
+                        }
+                    }
+                    try covered.append(p.name);
+                },
+                .bind => |p| {
+                    has_catch_all = true;
+                    const sym = try self.declareSymbol(p.name, self.t_error, false, .local, p.span);
+                    switch (ref) {
+                        .set => |s| sym.err_set = s,
+                        .variant => |v| sym.err_set = v.set,
+                        else => sym.err_set = null,
+                    }
+                },
+                .wildcard => has_catch_all = true,
+                else => try self.errf("E0202", x.span, "this pattern is not valid for an error value; use '.variant_name', a binding, or an 'else'/'_' arm", .{}),
+            }
+            const res = try self.checkBlock(arm.body, expected);
+            if (!res.diverges) all_diverge = false;
+            try self.mergeArm(&merged, &have, &any_nonvoid, res, expected);
+        }
+        if (!has_catch_all) {
+            switch (ref) {
+                .any => try self.errf("E0608", x.span, "match on an inferred (`any`) error value requires an 'else' arm; M2-1 cannot prove exhaustiveness for inferred error sets", .{}),
+                .set => |sname| {
+                    if (self.prog.error_sets.get(sname)) |info| {
+                        var missing = std.ArrayList(u8).init(self.alloc);
+                        defer missing.deinit();
+                        for (info.variants) |v| {
+                            var is_covered = false;
+                            for (covered.items) |c| {
+                                if (std.mem.eql(u8, c, v.name)) {
+                                    is_covered = true;
+                                    break;
+                                }
+                            }
+                            if (!is_covered) {
+                                if (missing.items.len > 0) try missing.appendSlice(", ");
+                                try missing.appendSlice(v.name);
+                            }
+                        }
+                        if (missing.items.len > 0) {
+                            try self.errf("E0608", x.span, "match on error set '{s}' is not exhaustive: missing error(s) {s}; add an 'else' arm or list every variant", .{ sname, missing.items });
+                        }
+                    }
+                },
+                .variant => |v| {
+                    const req = single_variant orelse v.name;
+                    var is_covered = false;
+                    for (covered.items) |c| {
+                        if (std.mem.eql(u8, c, req)) {
+                            is_covered = true;
+                            break;
+                        }
+                    }
+                    if (!is_covered) {
+                        try self.errf("E0608", x.span, "match on 'error.{s}' is not exhaustive; add a '.{s}' arm or an 'else' arm", .{ req, req });
+                    }
+                },
+                .none => try self.errf("E0608", x.span, "cannot determine the error value's set; add an 'else' arm", .{}),
+            }
+        }
+        if (!have) {
+            if (all_diverge) return types.unknown_type;
+            return self.t_void;
+        }
+        return merged;
+    }
+
     fn exprMatch(self: *Checker, x: *ast.MatchExpr, expected: ?TypeId) !TypeId {
+        // `match error.NAME { ... }` — a single-error value; exhaustiveness is
+        // against that one error (RFC-0002 §"穷尽 match").
+        if (self.errorLitOf(x.subject)) |vname| {
+            _ = try self.checkExpr(x.subject, null);
+            const ref = try self.errRefOfMatchVariant(vname, ast.exprSpan(x.subject));
+            return self.exprMatchErrorSet(x, ref, vname, expected);
+        }
         var subject_ty = try self.checkExpr(x.subject, null);
+        if (self.isErrorType(subject_ty)) {
+            return self.exprMatchErrorSet(x, self.errRefOfExpr(x.subject), null, expected);
+        }
         const subj_tag = tagOf(self.ctx.get(subject_ty));
         if (subj_tag == .error_union) {
             subject_ty = self.ctx.get(subject_ty).error_union;
@@ -3207,6 +3595,10 @@ fn optOf(alloc: std.mem.Allocator, child: *ast.TypeRef) !*ast.TypeRef {
     return makeType(alloc, .{ .optional = child });
 }
 
+fn errSetUnionOf(alloc: std.mem.Allocator, set: []const u8, payload: *ast.TypeRef) !*ast.TypeRef {
+    return makeType(alloc, .{ .error_set_union = .{ .set = set, .payload = payload } });
+}
+
 fn errOf(alloc: std.mem.Allocator, child: *ast.TypeRef) !*ast.TypeRef {
     return makeType(alloc, .{ .error_union = child });
 }
@@ -3439,6 +3831,20 @@ fn structDeclEx(alloc: std.mem.Allocator, kind: ast.AggregateKind, name: []const
     return p;
 }
 
+fn errVariant(name: []const u8) ast.ErrorVariant {
+    return .{ .name = name, .span = tspan(1) };
+}
+
+fn errorSetDeclEx(alloc: std.mem.Allocator, name: []const u8, visibility: ast.Visibility, variants: []const ast.ErrorVariant) !*ast.ErrorSetDecl {
+    const p = try alloc.create(ast.ErrorSetDecl);
+    p.* = .{ .name = name, .visibility = visibility, .variants = variants, .span = tspan(1) };
+    return p;
+}
+
+fn errorSetDecl(alloc: std.mem.Allocator, name: []const u8, variants: []const ast.ErrorVariant) !*ast.ErrorSetDecl {
+    return errorSetDeclEx(alloc, name, .private, variants);
+}
+
 fn enumDecl(alloc: std.mem.Allocator, name: []const u8, variants: []const ast.EnumVariant) !*ast.EnumDecl {
     const p = try alloc.create(ast.EnumDecl);
     p.* = .{ .name = name, .variants = variants, .span = tspan(1) };
@@ -3557,6 +3963,13 @@ fn checkMain(arena: *std.heap.ArenaAllocator, body: *ast.Block) !diag.DiagBag {
 
 fn i32T(alloc: std.mem.Allocator) !*ast.TypeRef {
     return named(alloc, "i32");
+}
+
+fn errSetFile(alloc: std.mem.Allocator, sets: []const *ast.ErrorSetDecl, fns: []const *ast.FnDecl) !ast.File {
+    var items = std.ArrayList(ast.Item).init(alloc);
+    for (sets) |sd| try items.append(.{ .error_set_decl = sd });
+    for (fns) |fd| try items.append(.{ .fn_decl = fd });
+    return .{ .module = "main", .imports = &.{}, .items = try items.toOwnedSlice(), .span = tspan(1) };
 }
 
 test "positive: Program is fully populated" {
@@ -4597,6 +5010,424 @@ test "integration: #![unsafe] gates raw pointer access (E0701 otherwise)" {
     try expectClean(&c2);
     _ = &p1;
     _ = &p2;
+}
+
+// ===========================================================================
+// RFC-0002 concrete error sets
+// ===========================================================================
+
+test "integration: concrete error set + exhaustive match (parser -> checker)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error FileError {
+        \\    not_found
+        \\    permission_denied
+        \\}
+        \\
+        \\fn read() -> FileError!i32 {
+        \\    return error.not_found;
+        \\}
+        \\
+        \\fn report() -> !void {
+        \\    let x = read() catch |err| {
+        \\        match err {
+        \\            .not_found => { return; }
+        \\            .permission_denied => { return; }
+        \\        }
+        \\    };
+        \\    @print_i(x as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = parser.parseFile(a, source, &parse_diags) catch |e| {
+        for (parse_diags.items.items) |d| std.debug.print("parse diagnostic [{s}] {s}\n", .{ d.code, d.message });
+        return e;
+    };
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var check_diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &check_diags);
+    defer prog.deinit();
+    try expectClean(&check_diags);
+    const info = prog.error_sets.get("FileError").?;
+    try testing.expectEqual(@as(usize, 2), info.variants.len);
+    try testing.expectEqualStrings("FileError", prog.fn_error_sets.get("read").?);
+    // `report` returns inferred `!void`, so its recorded set is the empty marker.
+    try testing.expectEqualStrings("", prog.fn_error_sets.get("report").?);
+    try testing.expectEqual(info.codeOf("not_found").?, prog.error_names.get("not_found").?);
+}
+
+test "integration: E0606 return error outside concrete set (parser -> checker)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error E { a }
+        \\error F { b }
+        \\
+        \\fn f() -> E!i32 {
+        \\    return error.b;
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var check_diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &check_diags);
+    defer prog.deinit();
+    try expectCodeCount(&check_diags, "E0606", 1);
+    try expectDiagContains(&check_diags, "E0606", "b");
+}
+
+test "integration: E0608 non-exhaustive error match (parser -> checker)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error E {
+        \\    a
+        \\    b
+        \\}
+        \\
+        \\fn f() -> E!void {
+        \\    return error.a;
+        \\}
+        \\
+        \\fn g() -> !void {
+        \\    f() catch |err| {
+        \\        match err {
+        \\            .a => { return; }
+        \\        }
+        \\    }
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var check_diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &check_diags);
+    defer prog.deinit();
+    try expectCodeCount(&check_diags, "E0608", 1);
+    try expectDiagContains(&check_diags, "E0608", "b");
+}
+
+test "integration: E0607 duplicate error variant across sets (parser -> checker)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error E { dup }
+        \\error F { dup }
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var check_diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &check_diags);
+    defer prog.deinit();
+    try expectCodeCount(&check_diags, "E0607", 1);
+}
+
+
+
+test "positive: concrete error sets are collected and fn sets recorded" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const set_e = try errorSetDecl(a, "E", &.{ errVariant("a"), errVariant("b") });
+
+    const f_body = try mkBlock(a, &.{try returnStmt(a, try ident(a, "error.a"))}, null);
+    const f = try fnDecl(a, "f", &.{}, try errSetUnionOf(a, "E", try i32T(a)), f_body);
+
+    const g_body = try mkBlock(a, &.{
+        try letStmt(a, "x", null, try tryExpr(a, try callExpr(a, try ident(a, "f"), &.{})), false),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try ident(a, "x"), try named(a, "i64"))})),
+        try returnStmt(a, null),
+    }, null);
+    const g = try fnDecl(a, "g", &.{}, try errSetUnionOf(a, "E", try named(a, "void")), g_body);
+
+    const plain_body = try mkBlock(a, &.{try returnStmt(a, try intLit(a, 7))}, null);
+    const plain = try fnDecl(a, "plain", &.{}, try errOf(a, try i32T(a)), plain_body);
+
+    var file = try errSetFile(a, &.{set_e}, &.{ f, g, plain });
+
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+
+    const info = prog.error_sets.get("E").?;
+    try testing.expectEqual(@as(usize, 2), info.variants.len);
+    try testing.expect(info.contains("a"));
+    try testing.expect(info.contains("b"));
+    try testing.expectEqual(info.codeOf("a").?, prog.error_names.get("a").?);
+    try testing.expectEqualStrings("E", prog.fn_error_sets.get("f").?);
+    try testing.expectEqualStrings("E", prog.fn_error_sets.get("g").?);
+    try testing.expectEqualStrings("", prog.fn_error_sets.get("plain").?);
+    try testing.expect(!prog.fn_error_sets.contains("main"));
+    try testing.expectEqualStrings("!i32", ctx.describe(prog.fn_sigs.get("f").?.ret));
+    try testing.expectEqualStrings("!void", ctx.describe(prog.fn_sigs.get("g").?.ret));
+
+    // expr_types: `try f()` has the payload type, the error literal has the
+    // function's error-union type (payload unchanged by the concrete set).
+    const try_expr = g_body.stmts[0].let_decl.init.?;
+    try testing.expectEqualStrings("i32", ctx.describe(prog.typeOf(try_expr)));
+    const f_ret_val = f_body.stmts[0].return_stmt.value.?;
+    try testing.expectEqualStrings("!i32", ctx.describe(prog.typeOf(f_ret_val)));
+}
+
+test "E0606 return error not in declared set" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const set_e = try errorSetDecl(a, "E", &.{errVariant("a")});
+    const set_f = try errorSetDecl(a, "F", &.{errVariant("b")});
+    const f = try fnDecl(a, "f", &.{}, try errSetUnionOf(a, "E", try i32T(a)), try mkBlock(a, &.{try returnStmt(a, try ident(a, "error.b"))}, null));
+    var file = try errSetFile(a, &.{ set_e, set_f }, &.{f});
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0606", 1);
+    try expectDiagContains(&diags, "E0606", "'b'");
+    try expectDiagContains(&diags, "E0606", "'E'");
+}
+
+test "E0606 try propagates a non-subset error set" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // M2-1 requires globally unique variants, so distinct sets have disjoint
+    // variants; a non-empty subset relation is therefore only possible between
+    // the *same* set (or from an empty set). "try" into the same set is allowed.
+    const src_set = try errorSetDecl(a, "SrcSet", &.{errVariant("s_err")});
+    const narrow_set = try errorSetDecl(a, "NarrowSet", &.{errVariant("n_err")});
+
+    const src = try fnDecl(a, "src", &.{}, try errSetUnionOf(a, "SrcSet", try named(a, "void")), try mkBlock(a, &.{try returnStmt(a, try ident(a, "error.s_err"))}, null));
+    const dst_bad = try fnDecl(a, "dst_bad", &.{}, try errSetUnionOf(a, "NarrowSet", try named(a, "void")), try mkBlock(a, &.{
+        try exprStmt(a, try tryExpr(a, try callExpr(a, try ident(a, "src"), &.{}))),
+    }, null));
+    // Same-set propagation chain: allowed (src errors == dst errors).
+    const dst_ok = try fnDecl(a, "dst_ok", &.{}, try errSetUnionOf(a, "SrcSet", try named(a, "void")), try mkBlock(a, &.{
+        try exprStmt(a, try tryExpr(a, try callExpr(a, try ident(a, "src"), &.{}))),
+    }, null));
+
+    var file = try errSetFile(a, &.{ src_set, narrow_set }, &.{ src, dst_bad, dst_ok });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0606", 1);
+    try expectDiagContains(&diags, "E0606", "s_err");
+}
+
+test "E0606 catch handler propagating err into a smaller set" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src_set = try errorSetDecl(a, "SrcSet", &.{errVariant("s_err")});
+    const narrow_set = try errorSetDecl(a, "NarrowSet", &.{errVariant("n_err")});
+    const src = try fnDecl(a, "src", &.{}, try errSetUnionOf(a, "SrcSet", try i32T(a)), try mkBlock(a, &.{try returnStmt(a, try ident(a, "error.s_err"))}, null));
+    const handler = try blockExpr(a, try mkBlock(a, &.{try returnStmt(a, try ident(a, "e"))}, null));
+    const g_body = try mkBlock(a, &.{
+        try letStmt(a, "q", null, try catchExpr(a, try callExpr(a, try ident(a, "src"), &.{}), "e", handler), false),
+    }, null);
+    const g = try fnDecl(a, "g", &.{}, try errSetUnionOf(a, "NarrowSet", try named(a, "void")), g_body);
+    var file = try errSetFile(a, &.{ src_set, narrow_set }, &.{ src, g });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0606", 1);
+    try expectDiagContains(&diags, "E0606", "s_err");
+}
+
+test "E0607 duplicate error set name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const one = try errorSetDecl(a, "Dup", &.{errVariant("a")});
+    const two = try errorSetDecl(a, "Dup", &.{errVariant("b")});
+    var file = try errSetFile(a, &.{ one, two }, &.{});
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0607", 1);
+}
+
+test "E0607 error set name clashes with function name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const set = try errorSetDecl(a, "Clash", &.{errVariant("a")});
+    const fn_decl_ = try fnDecl(a, "Clash", &.{}, null, try mkBlock(a, &.{}, null));
+    var file = try errSetFile(a, &.{set}, &.{fn_decl_});
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0607", 1);
+}
+
+test "E0607 duplicate variant inside one set" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const set = try errorSetDecl(a, "E", &.{ errVariant("a"), errVariant("a") });
+    var file = try errSetFile(a, &.{set}, &.{});
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0607", 1);
+}
+
+test "E0607 duplicate variant across sets" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = try errorSetDecl(a, "E", &.{errVariant("same")});
+    const f = try errorSetDecl(a, "F", &.{errVariant("same")});
+    var file = try errSetFile(a, &.{ e, f }, &.{});
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0607", 1);
+    try expectDiagContains(&diags, "E0607", "same");
+}
+
+test "E0607 unknown error set in return type" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try fnDecl(a, "f", &.{}, try errSetUnionOf(a, "Nope", try i32T(a)), try mkBlock(a, &.{try returnStmt(a, try intLit(a, 1))}, null));
+    var file = try errSetFile(a, &.{}, &.{f});
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0607", 1);
+    try expectDiagContains(&diags, "E0607", "Nope");
+}
+
+test "E0607 error set name reused as value type" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const set = try errorSetDecl(a, "E", &.{errVariant("a")});
+    const f_body = try mkBlock(a, &.{try letStmt(a, "x", try named(a, "E"), try intLit(a, 1), false)}, null);
+    const f = try fnDecl(a, "f", &.{}, null, f_body);
+    var file = try errSetFile(a, &.{set}, &.{f});
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0607", 1);
+}
+
+test "E0608 concrete-set match missing variant" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const set = try errorSetDecl(a, "E", &.{ errVariant("a"), errVariant("b") });
+    const f = try fnDecl(a, "f", &.{}, try errSetUnionOf(a, "E", try named(a, "void")), try mkBlock(a, &.{try returnStmt(a, try ident(a, "error.a"))}, null));
+    const match_arm = variantArm("a", null, try mkBlock(a, &.{try returnStmt(a, null)}, null));
+    const handler = try blockExpr(a, try mkBlock(a, &.{
+        try exprStmt(a, try matchExpr(a, try ident(a, "e"), &.{match_arm})),
+    }, null));
+    const g_body = try mkBlock(a, &.{
+        try exprStmt(a, try catchExpr(a, try callExpr(a, try ident(a, "f"), &.{}), "e", handler)),
+    }, null);
+    const g = try fnDecl(a, "g", &.{}, try errOf(a, try named(a, "void")), g_body);
+    var file = try errSetFile(a, &.{set}, &.{ f, g });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0608", 1);
+    try expectDiagContains(&diags, "E0608", "b");
+    try expectDiagContains(&diags, "E0608", "E");
+}
+
+test "positive: exhaustive concrete-set match with else" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const set = try errorSetDecl(a, "E", &.{errVariant("a")});
+    const f = try fnDecl(a, "f", &.{}, try errSetUnionOf(a, "E", try named(a, "void")), try mkBlock(a, &.{try returnStmt(a, try ident(a, "error.a"))}, null));
+    const handler = try blockExpr(a, try mkBlock(a, &.{
+        try exprStmt(a, try matchExpr(a, try ident(a, "e"), &.{
+            variantArm("a", null, try mkBlock(a, &.{try returnStmt(a, null)}, null)),
+            wildcardArm(try mkBlock(a, &.{try returnStmt(a, null)}, null)),
+        })),
+    }, null));
+    const g_body = try mkBlock(a, &.{
+        try exprStmt(a, try catchExpr(a, try callExpr(a, try ident(a, "f"), &.{}), "e", handler)),
+    }, null);
+    const g = try fnDecl(a, "g", &.{}, try errOf(a, try named(a, "void")), g_body);
+    var file = try errSetFile(a, &.{set}, &.{ f, g });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0608 inferred (any) error match requires else" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const any_f = try fnDecl(a, "anyf", &.{}, try errOf(a, try named(a, "void")), try mkBlock(a, &.{try returnStmt(a, try ident(a, "error.whatever"))}, null));
+    const match_arm = variantArm("whatever", null, try mkBlock(a, &.{try returnStmt(a, null)}, null));
+    const handler = try blockExpr(a, try mkBlock(a, &.{
+        try exprStmt(a, try matchExpr(a, try ident(a, "e"), &.{match_arm})),
+    }, null));
+    const g_body = try mkBlock(a, &.{
+        try exprStmt(a, try catchExpr(a, try callExpr(a, try ident(a, "anyf"), &.{}), "e", handler)),
+    }, null);
+    const g = try fnDecl(a, "g", &.{}, try errOf(a, try named(a, "void")), g_body);
+    var file = try errSetFile(a, &.{}, &.{ any_f, g });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0608", 1);
+}
+
+test "E0607 match error.NAME not in any set" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try mkBlock(a, &.{
+        try exprStmt(a, try matchExpr(a, try ident(a, "error.zzz"), &.{
+            variantArm("zzz", null, try mkBlock(a, &.{try returnStmt(a, null)}, null)),
+        })),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = try fnDecl(a, "g", &.{}, null, body) }});
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0607", 1);
+}
+
+test "positive: Set!T payload types are preserved (Set!?i32, Set!void)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const set = try errorSetDecl(a, "E", &.{errVariant("a")});
+    const f = try fnDecl(a, "f", &.{}, try errSetUnionOf(a, "E", try optOf(a, try i32T(a))), try mkBlock(a, &.{try returnStmt(a, try nullLit(a))}, null));
+    const h = try fnDecl(a, "h", &.{}, try errSetUnionOf(a, "E", try named(a, "void")), try mkBlock(a, &.{try returnStmt(a, null)}, null));
+    var file = try errSetFile(a, &.{set}, &.{ f, h });
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expectEqualStrings("!?i32", ctx.describe(prog.fn_sigs.get("f").?.ret));
+    try testing.expectEqualStrings("!void", ctx.describe(prog.fn_sigs.get("h").?.ret));
+    try testing.expectEqualStrings("E", prog.fn_error_sets.get("h").?);
+}
+
+test "positive: inferred !T semantics unchanged when error sets exist" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const set = try errorSetDecl(a, "E", &.{errVariant("a")});
+    const legacy = try fnDecl(a, "legacy", &.{}, try errOf(a, try i32T(a)), try mkBlock(a, &.{try returnStmt(a, try ident(a, "error.legacy_err"))}, null));
+    const main_body = try mkBlock(a, &.{try exprStmt(a, try builtinExpr(a, "@println", &.{try strLit(a, "ok")}))}, null);
+    const main_fn = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), main_body);
+    var file = try errSetFile(a, &.{set}, &.{ legacy, main_fn });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
 }
 
 test "positive: error names are interned deterministically" {

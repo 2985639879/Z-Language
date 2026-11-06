@@ -14,6 +14,12 @@
 /// 分配块的默认对齐（与 `@alloc` 的 16 字节对齐一致，§7）。
 const CHUNK_ALIGN: usize = 16;
 
+/// Arena 初始化的具体错误集（RFC-0002 标准库示范）：失败原因只有 out_of_memory。
+/// `arena_init` 用 `AllocError!Arena` 精确声明契约，调用方可以穷尽 match。
+error AllocError {
+    out_of_memory
+}
+
 /// 单调递增的 bump Arena。
 ///
 /// 约束：`cap` 必须来自一次 `@alloc(cap)`；`deinit` 之后不得再分配。
@@ -69,11 +75,13 @@ class Arena {
 }
 
 /// 创建容量为 `cap` 字节的 Arena。
-/// 参数约束：`cap > 0`（0 容量会立即 `OutOfMemory`，由调用方决定是否合法）。
-/// 错误条件：`@alloc` 失败时传播分配错误。
+/// 参数约束：`cap > 0`（0 容量会立即失败，由调用方决定是否合法）。
+/// 错误条件：`@alloc` 失败时返回 `error.out_of_memory`；错误集恰为 `AllocError`。
 /// 复杂度 O(1)；分配：一次 `cap` 字节；线程安全：否。
-pub fn arena_init(cap: usize) -> !Arena {
-    let mem = try @alloc(cap);
+pub fn arena_init(cap: usize) -> AllocError!Arena {
+    let mem = @alloc(cap) catch |e| {
+        return error.out_of_memory;
+    };
     return Arena { base: mem, cap: cap, used: 0 };
 }
 
@@ -177,5 +185,20 @@ fn test_align_up() -> !void {
     if (align_up(64, 16) != 64) {
         return error.align_test_failed;
     }
+    return;
+}
+
+/// 具体错误集 `AllocError` 可被穷尽 match（RFC-0002 标准库示范）。
+#[test]
+fn test_alloc_error_set_exhaustive() -> !void {
+    var arena = arena_init(16) catch |err| {
+        match err {
+            .out_of_memory => {
+                return error.arena_test_failed;
+            }
+        }
+        return;
+    };
+    arena.deinit();
     return;
 }

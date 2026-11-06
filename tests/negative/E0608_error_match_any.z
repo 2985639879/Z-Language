@@ -1,0 +1,25 @@
+module main;
+
+import std.io;
+
+// 推断 `!T`：错误集为 any。
+fn any_read() -> !i32 {
+    return error.some_error;
+}
+
+// any 错误集的 match 没有 else → E0608。
+fn code() -> i32 {
+    let v = any_read() catch |err| {
+        return match err {
+            .whatever => {
+                -1
+            }
+        };
+    };
+    return v;
+}
+
+fn main() -> !void {
+    io.print_int(code() as i64);
+    io.newline();
+}

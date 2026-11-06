@@ -1,0 +1,11 @@
+file_code(0)=1
+file_code(1)=-1
+file_code(2)=-2
+parse_code(1)=2
+parse_code(0)=-4
+parse_code(9)=-5
+file_plus(0)=11
+inferred_code(0)=1
+inferred_code(1)=-6
+inferred_code(2)=0
+errorsets: done

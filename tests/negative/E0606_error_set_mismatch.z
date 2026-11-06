@@ -1,0 +1,14 @@
+module main;
+
+error FileError {
+    not_found
+    permission_denied
+}
+
+// `other_error` 不属于 FileError → E0606。
+fn bad() -> FileError!i32 {
+    return error.other_error;
+}
+
+fn main() -> !void {
+}

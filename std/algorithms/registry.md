@@ -23,7 +23,7 @@
 | 二叉堆排序 | `std.sort.heap_sort` | O(n log n) | O(n log n) | O(1) | 无 | — | pdqsort / 归并排序（M2） | implemented（e2e：`tests/cases/stdlib_api.z` 用 `xs[0..]` 调用验证） | stdlib |
 | 排序入口（自适应选择） | `std.sort.sort_i32` | n≤32 O(n²)，否则 O(n log n) | O(n log n) | O(1) | 无 | — | 同上 | implemented（e2e：`tests/cases/stdlib_api.z` 用 `xs[0..]` 调用验证） | stdlib |
 | 有序性判定 | `std.sort.is_sorted` | O(n) | O(n) | O(1) | 无 | — | — | implemented（e2e：`tests/cases/stdlib_api.z` 用 `xs[0..]` 调用验证） | stdlib |
-| Arena bump 分配 | `std.mem.Arena.alloc` | O(1) 摊销 | 空间不足返回 `error.arena_out_of_memory` | O(1) | 一次 `@alloc` | — | 空闲链表 / 对象池（M2） | implemented（`z test std` 覆盖） | stdlib |
+| Arena bump 分配 | `std.mem.Arena.alloc` | O(1) 摊销 | 空间不足返回 `error.arena_out_of_memory` | O(1) | 一次 `@alloc` | — | 空闲链表 / 对象池（M2） | implemented（`z test std` 覆盖）；`arena_init` 使用具体错误集 `AllocError!Arena`（RFC-0002 示范） | stdlib |
 | 16 字节对齐上取整 | `std.mem.align_up` | O(1) | O(1) | O(1) | 无 | — | — | implemented（#[test] + e2e） | stdlib |
 | 堆分配包装 | `std.mem.heap_alloc` / `heap_free` | O(1) | 分配失败返回错误 | O(1) | 一次 | — | Arena / 对象池 | implemented（e2e + unsafe 指针校验） | stdlib |
 | 整数区间限制 | `std.core.clamp_i32` / `clamp_i64` / `clamp_f64` | O(1) | O(1) | O(1) | 无 | — | — | implemented（e2e） | stdlib |

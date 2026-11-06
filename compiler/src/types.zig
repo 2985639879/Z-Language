@@ -255,6 +255,27 @@ pub const InterfaceInfo = struct {
     methods: std.StringHashMap(*const ast.FnDecl),
 };
 
+/// Concrete error set (RFC-0002). Variant codes are the same global codes stored
+/// in `Program.error_names` (C ABI unchanged: uint32, 0 == ok).
+pub const ErrorVariantInfo = struct {
+    name: []const u8,
+    code: u32,
+};
+
+pub const ErrorSetInfo = struct {
+    name: []const u8,
+    variants: []const ErrorVariantInfo,
+
+    pub fn contains(self: *const ErrorSetInfo, variant: []const u8) bool {
+        for (self.variants) |v| if (std.mem.eql(u8, v.name, variant)) return true;
+        return false;
+    }
+    pub fn codeOf(self: *const ErrorSetInfo, variant: []const u8) ?u32 {
+        for (self.variants) |v| if (std.mem.eql(u8, v.name, variant)) return v.code;
+        return null;
+    }
+};
+
 pub const ConstInfo = struct {
     name: []const u8,
     ty: TypeId,
@@ -285,6 +306,11 @@ pub const Program = struct {
     consts: std.StringHashMap(ConstInfo),
     /// Global error code assignment. Code 0 is reserved for "ok".
     error_names: std.StringHashMap(u32),
+    /// Concrete error sets by name (RFC-0002).
+    error_sets: std.StringHashMap(*ErrorSetInfo),
+    /// Function -> concrete error set name. Key matches `fn_sigs` keys; an empty
+    /// value means "inferred/any" (`!T`). Functions with `Set!T` map to `Set`.
+    fn_error_sets: std.StringHashMap([]const u8),
     /// `#[test]` functions in the compilation unit, in declaration order.
     tests: std.ArrayList(*const ast.FnDecl),
     instantiations: std.ArrayList(Instantiation),
@@ -301,6 +327,8 @@ pub const Program = struct {
             .interfaces = std.StringHashMap(*InterfaceInfo).init(alloc),
             .consts = std.StringHashMap(ConstInfo).init(alloc),
             .error_names = std.StringHashMap(u32).init(alloc),
+            .error_sets = std.StringHashMap(*ErrorSetInfo).init(alloc),
+            .fn_error_sets = std.StringHashMap([]const u8).init(alloc),
             .tests = std.ArrayList(*const ast.FnDecl).init(alloc),
             .instantiations = std.ArrayList(Instantiation).init(alloc),
         };
@@ -316,6 +344,8 @@ pub const Program = struct {
         self.interfaces.deinit();
         self.consts.deinit();
         self.error_names.deinit();
+        self.error_sets.deinit();
+        self.fn_error_sets.deinit();
         self.tests.deinit();
         self.instantiations.deinit();
     }
@@ -326,6 +356,17 @@ pub const Program = struct {
 
     pub fn setTypeOf(self: *Program, e: *const ast.Expr, ty: TypeId) !void {
         try self.expr_types.put(e, ty);
+    }
+
+    pub fn errorSet(self: *const Program, name: []const u8) ?*const ErrorSetInfo {
+        return self.error_sets.get(name);
+    }
+
+    /// Concrete error set of a function, or null for inferred/any.
+    pub fn errorSetOfFn(self: *const Program, fn_name: []const u8) ?[]const u8 {
+        const named = self.fn_error_sets.get(fn_name) orelse return null;
+        if (named.len == 0) return null;
+        return named;
     }
 
     pub fn lookupFn(self: *const Program, name: []const u8) ?*const FnSig {

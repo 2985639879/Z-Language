@@ -1,0 +1,19 @@
+module main;
+
+// 集名重复 → E0607。
+error DupError {
+    variant_a
+}
+
+error DupError {
+    variant_b
+}
+
+// 同一集合内变体重复 → E0607。
+error DupVariant {
+    repeated
+    repeated
+}
+
+fn main() -> !void {
+}

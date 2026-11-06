@@ -615,6 +615,8 @@ const Self = struct {
             .inferred_array => |e| Ty{ .slice = try self.mk(try self.tyFromRef(e)) },
             .optional => |e| Ty{ .optional = try self.mk(try self.tyFromRef(e)) },
             .error_union => |e| Ty{ .error_union = try self.mk(try self.tyFromRef(e)) },
+            // RFC-0002 §C: `Set!T` and `!T` share the same C ABI (zerr_T / uint32_t).
+            .error_set_union => |e| Ty{ .error_union = try self.mk(try self.tyFromRef(e.payload)) },
             .ptr => |p| Ty{ .ptr = .{ .child = try self.mk(try self.tyFromRef(p.child)), .mutable = p.mutable } },
             .raw_ptr => |p| Ty{ .raw_ptr = .{ .child = try self.mk(try self.tyFromRef(p.child)), .mutable = p.mutable } },
             .func => |f| blk: {
@@ -730,6 +732,10 @@ const Self = struct {
                 .const_decl => |cd| {
                     try self.addConst(m, cd);
                 },
+                // RFC-0002: error-set declarations produce no C code; their
+                // variant codes are registered via Program.error_names (and
+                // defensively interned in scanItemErrors).
+                .error_set_decl => |_| {},
             }
         }
     }
@@ -968,6 +974,11 @@ const Self = struct {
                 for (impl.methods) |md| try self.scanFnErrors(md);
             },
             .const_decl => |cd| try self.scanExprErrors(cd.value),
+            .error_set_decl => |esd| {
+                for (esd.variants) |v| {
+                    _ = try self.internError(v.name);
+                }
+            },
         }
     }
 
@@ -1361,7 +1372,7 @@ const Self = struct {
                     }
                 },
                 .const_decl => |cd| try self.genGlobalConst(m, cd),
-                .enum_decl, .interface_decl => {},
+                .enum_decl, .interface_decl, .error_set_decl => {},
             };
         }
         // Bodies, in declaration order.
@@ -1389,7 +1400,7 @@ const Self = struct {
                         }
                     }
                 },
-                .const_decl, .enum_decl, .interface_decl => {},
+                .const_decl, .enum_decl, .interface_decl, .error_set_decl => {},
             };
         }
     }
@@ -1469,7 +1480,7 @@ const Self = struct {
             }.lt);
             while (i < sorted.items.len) : (i += 1) {
                 const e = sorted.items[i];
-                try w.print("#define Z_E_{s} {d}u\n", .{ try self.sanitize(e.name), e.code });
+                try w.print("#define Z_ERR_{s} {d}u\n", .{ try self.sanitize(e.name), e.code });
             }
         }
         try self.output.appendSlice("\n/* ---- globals ---- */\n");
@@ -2378,33 +2389,73 @@ const Self = struct {
         const stc = try self.cType(subj_ty);
         const stmp = try self.tmp("z_ms");
         try self.line(buf, "{s} {s} = {s};", .{ stc, stmp, subj.text });
+        try self.line(buf, "(void){s};", .{stmp});
         const en = self.enumForTy(subj_ty);
         var rty: Ty = if (expect) |t| t else Ty.void;
         if (expect == null and m.arms.len > 0) rty = try self.inferBlockTy(m.arms[0].body);
         var slot: ?[]const u8 = null;
         if (!isVoid(rty)) slot = try self.declareTemp(buf, rty, "z_mr");
-        try self.emitMatchChain(buf, m, 0, stmp, subj_ty, en, slot, rty);
+        // RFC-0002 §C.3: an error-value `match` over a concrete set is checked
+        // exhaustive by the checker. When there is no `else`/wildcard arm the
+        // comparison chain must not fall through: guard the unknown-code case
+        // with a zero-allocation `zrt_panic` (external ABI codes).
+        var has_wildcard = false;
+        for (m.arms) |arm| switch (arm.pattern) {
+            .bind, .wildcard => has_wildcard = true,
+            else => {},
+        };
+        const err_guard: ?[]const u8 = if (isErrCodeTy(subj_ty) and !has_wildcard)
+            "error-set match: unreachable error code"
+        else
+            null;
+        try self.emitMatchChain(buf, m, 0, stmp, subj_ty, en, slot, rty, err_guard);
         if (slot) |s| return .{ .text = s, .ty = rty };
         return .{ .text = "((void)0)", .ty = Ty.void };
     }
 
-    fn emitMatchChain(self: *Self, buf: *Buf, m: *const ast.MatchExpr, idx: usize, stmp: []const u8, subj_ty: Ty, en: ?*EnumInfoC, slot: ?[]const u8, rty: Ty) !void {
-        if (idx >= m.arms.len) return;
+    fn emitMatchChain(self: *Self, buf: *Buf, m: *const ast.MatchExpr, idx: usize, stmp: []const u8, subj_ty: Ty, en: ?*EnumInfoC, slot: ?[]const u8, rty: Ty, err_guard: ?[]const u8) !void {
+        if (idx >= m.arms.len) {
+            if (err_guard) |msg| {
+                try self.line(buf, "zrt_panic(zstr_make((const uint8_t*)\"{s}\", {d}));", .{ msg, msg.len });
+            }
+            return;
+        }
         const arm = m.arms[idx];
         var cond: ?[]const u8 = null;
         switch (arm.pattern) {
             .variant => |p| {
-                const en_info = en orelse
-                    return self.cgErr("E0901", p.span, "codegen: variant pattern on a non-enum subject", .{});
-                const vidx = en_info.variantIndex(p.name) orelse
-                    return self.cgErr("E0901", p.span, "codegen: enum '{s}' has no variant '{s}'", .{ en_info.name, p.name });
-                const v = en_info.variants[vidx];
-                cond = try self.fmt("({s}).tag == {s}_{s}", .{ stmp, en_info.c_name, try self.sanitize(v.name) });
+                if (isErrCodeTy(subj_ty)) {
+                    if (p.binding != null) {
+                        return self.cgErr("E0901", p.span, "codegen: error-set variants have no payload binding in M2-1", .{});
+                    }
+                    _ = try self.errorCodeOf(p.name); // ensure Z_ERR_<name> is defined
+                    cond = try self.fmt("({s}) == Z_ERR_{s}", .{ stmp, try self.sanitize(p.name) });
+                } else {
+                    const en_info = en orelse
+                        return self.cgErr("E0901", p.span, "codegen: variant pattern on a non-enum subject", .{});
+                    const vidx = en_info.variantIndex(p.name) orelse
+                        return self.cgErr("E0901", p.span, "codegen: enum '{s}' has no variant '{s}'", .{ en_info.name, p.name });
+                    const v = en_info.variants[vidx];
+                    cond = try self.fmt("({s}).tag == {s}_{s}", .{ stmp, en_info.c_name, try self.sanitize(v.name) });
+                }
             },
             .bind, .wildcard => cond = null,
-            .int_lit => |p| cond = try self.fmt("({s}) == ({d})", .{ stmp, p.value }),
-            .bool_lit => |p| cond = if (p.value) try self.fmt("({s})", .{stmp}) else try self.fmt("(!({s}))", .{stmp}),
+            .int_lit => |p| {
+                if (isErrCodeTy(subj_ty)) {
+                    return self.cgErr("E0901", p.span, "codegen: only `.variant` patterns can match an error set value", .{});
+                }
+                cond = try self.fmt("({s}) == ({d})", .{ stmp, p.value });
+            },
+            .bool_lit => |p| {
+                if (isErrCodeTy(subj_ty)) {
+                    return self.cgErr("E0901", p.span, "codegen: only `.variant` patterns can match an error set value", .{});
+                }
+                cond = if (p.value) try self.fmt("({s})", .{stmp}) else try self.fmt("(!({s}))", .{stmp});
+            },
             .string_lit => |p| {
+                if (isErrCodeTy(subj_ty)) {
+                    return self.cgErr("E0901", p.span, "codegen: only `.variant` patterns can match an error set value", .{});
+                }
                 const lit = try self.strVal(p.text);
                 cond = try self.fmt("zrt_str_eq(({s}), {s})", .{ stmp, lit.text });
             },
@@ -2419,7 +2470,7 @@ const Self = struct {
         self.indent -= 1;
         try self.line(buf, "}} else {{", .{});
         self.indent += 1;
-        try self.emitMatchChain(buf, m, idx + 1, stmp, subj_ty, en, slot, rty);
+        try self.emitMatchChain(buf, m, idx + 1, stmp, subj_ty, en, slot, rty, err_guard);
         self.indent -= 1;
         try self.line(buf, "}}", .{});
     }
@@ -3133,6 +3184,13 @@ fn isUnknown(t: Ty) bool {
     };
 }
 
+fn isErrCodeTy(t: Ty) bool {
+    return switch (t) {
+        .error_code => true,
+        else => false,
+    };
+}
+
 fn isOptionalTy(t: Ty) bool {
     return switch (t) {
         .optional => true,
@@ -3312,6 +3370,25 @@ const TestBuilder = struct {
             .methods = methods,
             .span = .{},
         };
+        return p;
+    }
+
+    fn boolLit(self: *TestBuilder, value: bool) *ast.Expr {
+        return self.e(.{ .bool_lit = .{ .value = value, .span = .{} } });
+    }
+
+    /// RFC-0002: `Set!T` type reference.
+    fn errSetTy(self: *TestBuilder, set: []const u8, payload: *ast.TypeRef) *ast.TypeRef {
+        const p = self.alloc.create(ast.TypeRef) catch unreachable;
+        p.* = .{ .error_set_union = .{ .set = set, .payload = payload } };
+        return p;
+    }
+
+    fn errSetDecl(self: *TestBuilder, name: []const u8, variants: []const []const u8) *ast.ErrorSetDecl {
+        const p = self.alloc.create(ast.ErrorSetDecl) catch unreachable;
+        const vs = self.alloc.alloc(ast.ErrorVariant, variants.len) catch unreachable;
+        for (variants, 0..) |v, i| vs[i] = .{ .name = v, .span = .{} };
+        p.* = .{ .name = name, .variants = vs, .span = .{} };
         return p;
     }
 
@@ -3580,8 +3657,107 @@ test "codegen: error union + catch, error codes, test mode" {
         .{ .fn_decl = main },
     });
     const c = try t.emitProgram(f);
-    try testing.expect(std.mem.indexOf(u8, c, "Z_E_divide_by_zero") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "Z_ERR_divide_by_zero") != null);
     try testing.expect(std.mem.indexOf(u8, c, "zerr") == null); // typedefs are ze_*
     try testing.expect(std.mem.indexOf(u8, c, "zrt_div_i32") != null);
     try t.compileRun(c, "5\n");
+}
+
+
+test "codegen: concrete error sets (Set!T) + exhaustive match err (RFC-0002)" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const bool_t = t.namedTy("bool");
+    const i32t = t.namedTy("i32");
+    const void_t = t.namedTy("void");
+
+    // error FileError { not_found, permission_denied }
+    const es_decl = t.errSetDecl("FileError", &[_][]const u8{ "not_found", "permission_denied" });
+
+    // fn classify(fail: bool) -> FileError!i32 { if (fail) { return error.not_found; } return 7; }
+    const ife = t.e(.{ .if_expr = @constCast(&ast.IfExpr{
+        .branches = &[_]ast.IfExpr.Branch{.{
+            .cond = t.ident("fail"),
+            .capture = null,
+            .then = t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.not_found"))}, null),
+        }},
+        .else_block = null,
+        .span = .{},
+    }) });
+    const classify_body = t.block(&[_]*ast.Stmt{
+        t.exprStmt(ife),
+        t.retStmt(t.intLit("7")),
+    }, null);
+    const classify = t.fnDeclPtr("classify", &[_]ast.Param{
+        .{ .name = "fail", .ty = bool_t, .span = .{} },
+    }, t.errSetTy("FileError", i32t), classify_body, &[_][]const u8{});
+
+    // fn ping() -> FileError!void { return; }  (Set!void == !void C ABI)
+    const ping_body = t.block(&[_]*ast.Stmt{t.retStmt(null)}, null);
+    const ping = t.fnDeclPtr("ping", &[_]ast.Param{}, t.errSetTy("FileError", void_t), ping_body, &[_][]const u8{});
+
+    // let v = classify(true) catch |err| {
+    //     match err {
+    //         .not_found => { @println("not_found") },
+    //         .permission_denied => { @println("permission_denied") },
+    //     }
+    //     return 0;
+    // };
+    const arm1 = ast.MatchExpr.Arm{
+        .pattern = .{ .variant = .{ .name = "not_found", .binding = null, .span = .{} } },
+        .body = t.block(&[_]*ast.Stmt{
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("not_found")})),
+        }, null),
+    };
+    const arm2 = ast.MatchExpr.Arm{
+        .pattern = .{ .variant = .{ .name = "permission_denied", .binding = null, .span = .{} } },
+        .body = t.block(&[_]*ast.Stmt{
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("permission_denied")})),
+        }, null),
+    };
+    const match_e = t.e(.{ .match_expr = @constCast(&ast.MatchExpr{
+        .subject = t.ident("err"),
+        .arms = &[_]ast.MatchExpr.Arm{ arm1, arm2 },
+        .span = .{},
+    }) });
+    const handler_block = t.block(&[_]*ast.Stmt{
+        t.exprStmt(match_e),
+        t.retStmt(t.intLit("0")),
+    }, null);
+    const catch_e = t.e(.{ .catch_expr = .{
+        .operand = t.call(t.ident("classify"), &[_]*ast.Expr{t.boolLit(true)}),
+        .binding = "err",
+        .handler = t.e(.{ .block = handler_block }),
+        .span = .{},
+    } });
+    const main_body = t.block(&[_]*ast.Stmt{
+        t.letStmt("v", null, catch_e, false),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.ident("v"), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+    }, null);
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errSetTy("FileError", void_t), main_body, &[_][]const u8{});
+
+    const f = t.file(&[_]ast.Item{
+        .{ .error_set_decl = es_decl },
+        .{ .fn_decl = classify },
+        .{ .fn_decl = ping },
+        .{ .fn_decl = main },
+    });
+    const c = try t.emitProgram(f);
+
+    // 1) Set!T maps to the same C representation as !T: zerr_T / uint32_t.
+    try testing.expect(std.mem.indexOf(u8, c, "ze_int32_t") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "uint32_t z_ping(void);") != null);
+    // 2) error-set variants become Z_ERR_<name> constants.
+    try testing.expect(std.mem.indexOf(u8, c, "Z_ERR_not_found") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "Z_ERR_permission_denied") != null);
+    // 3) match err lowers to comparison chain + zero-alloc panic guard (no else arm).
+    try testing.expect(std.mem.indexOf(u8, c, "== Z_ERR_not_found") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "== Z_ERR_permission_denied") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "zrt_panic(zstr_make(") != null);
+    // 4) Item.error_set_decl emits no C symbol.
+    try testing.expect(std.mem.indexOf(u8, c, "z_FileError") == null);
+
+    try t.compileRun(c, "not_found\n");
 }

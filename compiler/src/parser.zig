@@ -40,6 +40,16 @@
 //!    `ast.File.is_unsafe`. Other `#![...]` file attributes are ignored.
 //!  * Array literal `[3]i32{...}` / `[_]i32{...}` → `ast.Expr.array_lit`;
 //!    `[N]T` type → `TypeRef.array`, `[_]T` → `TypeRef.inferred_array`.
+//!  * `Set!T` → `ast.TypeRef.error_set_union{ .set = "Set", .payload = T }`
+//!    (RFC-0002). The prefix `!T` form stays `TypeRef.error_union`.
+//!  * Top-level `error Name { variant, ... }` → `ast.Item.error_set_decl`.
+//!    `error` is a **contextual keyword**: `token.zig` has no `error` keyword,
+//!    so it is recognized only as top-level `ident("error") ident "{"`. It
+//!    remains usable as an ordinary identifier elsewhere (`let error = ...;`,
+//!    `fn error(...)`, and the `error.NAME` literal form). Variants have no
+//!    payload in M2-1 and are comma- or newline-separated (trailing comma
+//!    allowed); an **empty** error set is accepted at parse level (the checker
+//!    owns duplicate-variant / unused-variant diagnostics E0607/L0006).
 //!
 //! Diagnostics: E0104 = expected token / malformed construct, including a
 //! missing `;`; E0105 = expected expression (and "M1 does not support X" for
@@ -205,6 +215,8 @@ fn itemNeedsSemicolon(item: ast.Item) bool {
         .const_decl => true,
         // Body-less function declarations are signatures (`extern fn ...;`).
         .fn_decl => |f| f.body == null,
+        // `error Name { ... }` ends with `}` (RFC-0002), no `;` needed.
+        .error_set_decl => false,
         else => false,
     };
 }
@@ -218,6 +230,7 @@ fn itemTerminatorName(item: ast.Item) []const u8 {
         .enum_decl => "enum declaration",
         .interface_decl => "interface declaration",
         .impl_decl => "impl declaration",
+        .error_set_decl => "error set declaration",
     };
 }
 
@@ -616,6 +629,11 @@ const Parser = struct {
             }
             return .{ .fn_decl = try self.parseFnDecl(start, visibility, true, attrs, false) };
         }
+        // Contextual keyword `error` (not in token.zig): a top-level
+        // `error Name {` introduces a concrete error set (RFC-0002).
+        if (self.isErrorSetDeclStart()) {
+            return .{ .error_set_decl = try self.parseErrorSetDecl(start, visibility) };
+        }
         switch (self.cur().tag) {
             .kw_fn => return .{ .fn_decl = try self.parseFnDecl(start, visibility, false, attrs, true) },
             .kw_struct, .kw_class => return .{ .struct_decl = try self.parseStructDecl(start, visibility) },
@@ -956,6 +974,55 @@ const Parser = struct {
         return decl;
     }
 
+    /// True when the cursor is on a top-level `error Name {` (RFC-0002).
+    /// `error` is deliberately not a token keyword: it keeps working as an
+    /// ordinary identifier everywhere else.
+    fn isErrorSetDeclStart(self: *const Parser) bool {
+        if (self.cur().tag != .ident or !std.mem.eql(u8, self.cur().text, "error")) return false;
+        var n: usize = 1;
+        while (self.peekRaw(n).tag == .newline) n += 1; // layout trivia
+        if (self.peekRaw(n).tag != .ident) return false;
+        n += 1;
+        while (self.peekRaw(n).tag == .newline) n += 1;
+        return self.peekRaw(n).tag == .l_brace;
+    }
+
+    /// `error Name { variant, ... }` — concrete error set (RFC-0002).
+    /// Variants are comma- or newline-separated (trailing comma allowed) and
+    /// carry no payload in M2-1. An empty set is accepted at parse level.
+    fn parseErrorSetDecl(self: *Parser, start: token.Token, visibility: ast.Visibility) ParseError!*ast.ErrorSetDecl {
+        self.bump(); // contextual `error`
+        const name = try self.expectIdent("error set name");
+        _ = try self.expect(.l_brace);
+        const old = self.nl_trivia;
+        self.nl_trivia = false; // newlines separate variants (like `enum`)
+        defer self.nl_trivia = old;
+        var variants = std.ArrayList(ast.ErrorVariant).init(self.alloc);
+        while (true) {
+            self.skipSeparators();
+            if (self.at(.r_brace) or self.at(.eof)) break;
+            const save = self.i;
+            const vstart = self.cur();
+            const vname = self.expectIdent("error variant name") catch {
+                self.recoverToMemberBoundary();
+                if (self.i == save) self.bump();
+                continue;
+            };
+            try variants.append(.{ .name = vname, .span = self.sp(vstart) });
+            self.finishMember();
+            if (self.i == save) self.bump();
+        }
+        _ = try self.expect(.r_brace);
+        const decl = try self.alloc.create(ast.ErrorSetDecl);
+        decl.* = .{
+            .name = name,
+            .variants = try variants.toOwnedSlice(),
+            .visibility = visibility,
+            .span = self.sp(start),
+        };
+        return decl;
+    }
+
     // -----------------------------------------------------------------------
     // Types
     // -----------------------------------------------------------------------
@@ -1059,6 +1126,26 @@ const Parser = struct {
                     self.bump();
                     const part = self.advance().text;
                     name = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ name, part });
+                }
+                // `Set!T` — concrete error-set union (RFC-0002). The bare
+                // prefix form `!T` is handled by the `.bang` branch above and
+                // stays `.error_union` (inferred error set). When newlines are
+                // layout trivia, `Set` and `!` may be split across lines; only
+                // consume such newlines when a `!` really follows, so that a
+                // newline acting as a member-list separator is left intact.
+                var is_set_union = self.at(.bang);
+                if (!is_set_union and self.nl_trivia and self.at(.newline)) {
+                    var n: usize = 1;
+                    while (self.peekRaw(n).tag == .newline) n += 1;
+                    if (self.peekRaw(n).tag == .bang) {
+                        while (self.at(.newline)) self.bump();
+                        is_set_union = true;
+                    }
+                }
+                if (is_set_union) {
+                    self.bump(); // '!'
+                    const payload = try self.parseType();
+                    return self.mkType(.{ .error_set_union = .{ .set = name, .payload = payload } });
                 }
                 var args: []const *ast.TypeRef = &.{};
                 if (self.at(.lt)) args = try self.parseTypeArgs();
@@ -3578,4 +3665,265 @@ test "parser: statement semicolons, one-line statements, optional block-like ';'
     try testing.expectEqual(@as(usize, 11), b.stmts.len);
     try testing.expect(b.tail == null);
     try testing.expectEqual(@as(usize, 0), bag.error_count);
+}
+
+// ---------------------------------------------------------------------------
+// M2-1 concrete error sets (RFC-0002)
+// ---------------------------------------------------------------------------
+
+test "parser: M2.1 error set declaration (newline-separated variants)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\error FileError {
+        \\    not_found
+        \\    permission_denied
+        \\    is_a_directory
+        \\}
+        \\
+        \\fn f() -> void {
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 2), file.items.len);
+    try testing.expect(file.items[0] == .error_set_decl);
+    const es = file.items[0].error_set_decl;
+    try testing.expectEqualStrings("FileError", es.name);
+    try testing.expectEqual(ast.Visibility.private, es.visibility);
+    try testing.expectEqual(@as(usize, 3), es.variants.len);
+    try testing.expectEqualStrings("not_found", es.variants[0].name);
+    try testing.expectEqualStrings("permission_denied", es.variants[1].name);
+    try testing.expectEqualStrings("is_a_directory", es.variants[2].name);
+}
+
+test "parser: M2.1 pub error set with comma-separated variants and trailing comma" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\pub error IOError { read, write, }
+        \\
+        \\const BUF: usize = 8;
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const es = file.items[0].error_set_decl;
+    try testing.expectEqualStrings("IOError", es.name);
+    try testing.expectEqual(ast.Visibility.public, es.visibility);
+    try testing.expectEqual(@as(usize, 2), es.variants.len);
+    try testing.expectEqualStrings("read", es.variants[0].name);
+    try testing.expectEqualStrings("write", es.variants[1].name);
+}
+
+test "parser: M2.1 empty error set is accepted (checker owns diagnostics)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), "error Empty { }\n", &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expect(file.items[0] == .error_set_decl);
+    try testing.expectEqual(@as(usize, 0), file.items[0].error_set_decl.variants.len);
+}
+
+test "parser: M2.1 ';' after error set declaration is optional and swallowed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), "error E { a };\nfn f() -> void { return; }\n", &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 2), file.items.len);
+}
+
+test "parser: M2.1 Set!T return type (concrete error set union)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\error FileError { not_found, permission_denied }
+        \\
+        \\fn read(path: str) -> FileError![]u8 {
+        \\    return error.not_found;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const f = file.items[1].fn_decl;
+    const ret = f.ret.?;
+    try testing.expect(ret.* == .error_set_union);
+    try testing.expectEqualStrings("FileError", ret.error_set_union.set);
+    try testing.expect(ret.error_set_union.payload.* == .slice);
+}
+
+test "parser: M2.1 Set!T mixed with inferred !T and nested payloads" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\error E { io }
+        \\
+        \\fn any_err() -> !i32 {
+        \\    return 0;
+        \\}
+        \\
+        \\fn concrete() -> E!i32 {
+        \\    return error.io;
+        \\}
+        \\
+        \\fn opt_payload() -> E!?i32 {
+        \\    return 0;
+        \\}
+        \\
+        \\fn void_payload() -> E!void {
+        \\    return;
+        \\}
+        \\
+        \\fn slice_payload(xs: []u8) -> E![]u8 {
+        \\    return xs;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 6), file.items.len);
+    const any_ret = file.items[1].fn_decl.ret.?;
+    try testing.expect(any_ret.* == .error_union);
+    const concrete = file.items[2].fn_decl.ret.?;
+    try testing.expect(concrete.* == .error_set_union);
+    try testing.expectEqualStrings("E", concrete.error_set_union.set);
+    try testing.expect(concrete.error_set_union.payload.* == .named);
+    const opt = file.items[3].fn_decl.ret.?;
+    try testing.expect(opt.* == .error_set_union and opt.error_set_union.payload.* == .optional);
+    const void_ret = file.items[4].fn_decl.ret.?;
+    try testing.expect(void_ret.* == .error_set_union);
+    try testing.expectEqualStrings("void", void_ret.error_set_union.payload.named.name);
+    const slice_ret = file.items[5].fn_decl.ret.?;
+    try testing.expect(slice_ret.* == .error_set_union and slice_ret.error_set_union.payload.* == .slice);
+}
+
+test "parser: M2.1 Set!T in params, fields and function types" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\error E { io }
+        \\
+        \\struct Holder {
+        \\    cb: fn (i32) -> E!i32
+        \\}
+        \\
+        \\fn use(cb: fn (i32) -> E!i32, x: E!i32) -> void {
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const holder = file.items[1].struct_decl;
+    const cb_ty = holder.fields[0].ty;
+    try testing.expect(cb_ty.* == .func);
+    try testing.expect(cb_ty.func.ret.?.* == .error_set_union);
+    const use_f = file.items[2].fn_decl;
+    try testing.expect(use_f.params[1].ty.* == .error_set_union);
+}
+
+test "parser: M2.1 contextual 'error' still works as an identifier" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\error E { io }
+        \\
+        \\fn f() -> void {
+        \\    let error = 1;
+        \\    return;
+        \\}
+        \\
+        \\fn error_name() -> E!i32 {
+        \\    return error.io;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 3), file.items.len);
+    const body = file.items[1].fn_decl.body.?;
+    try testing.expectEqualStrings("error", body.stmts[0].let_decl.name);
+    // `error.io` still becomes the error-literal ident form.
+    const ret = file.items[2].fn_decl.body.?.stmts[0].return_stmt.value.?;
+    try testing.expect(ret.* == .ident);
+    try testing.expectEqualStrings("error.io", ret.ident.name);
+}
+
+test "parser: M2.1 error set recovery - missing '}' reports E0104" {
+    try expectCodes("error E {\n    a\n", &.{"E0104"});
+}
+
+test "parser: M2.1 error set recovery - missing variant name reports E0104" {
+    try expectCodes("error E {, a }\n", &.{"E0104"});
+}
+
+test "parser: M2.1 error set item mixed with other declarations" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\module main;
+        \\
+        \\import std.io;
+        \\
+        \\pub error AppError { bad_input }
+        \\
+        \\enum Mode { fast, slow }
+        \\
+        \\const LIMIT: i32 = 3;
+        \\
+        \\pub fn run() -> AppError!void {
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 4), file.items.len);
+    try testing.expect(file.items[0] == .error_set_decl);
+    try testing.expect(file.items[1] == .enum_decl);
+    try testing.expect(file.items[2] == .const_decl);
+    try testing.expect(file.items[3] == .fn_decl);
+    try testing.expect(file.items[3].fn_decl.ret.?.* == .error_set_union);
+}
+
+test "parser: M2.1 error set declaration tolerates layout newlines" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\error
+        \\E
+        \\{
+        \\    a
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expect(file.items[0] == .error_set_decl);
+    try testing.expectEqualStrings("E", file.items[0].error_set_decl.name);
+    try testing.expectEqual(@as(usize, 1), file.items[0].error_set_decl.variants.len);
+}
+
+test "parser: M2.1 Set!T tolerates a layout newline before '!'" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\error E { io }
+        \\
+        \\fn f() -> E
+        \\!i32 {
+        \\    return 0;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const ret = file.items[1].fn_decl.ret.?;
+    try testing.expect(ret.* == .error_set_union);
+    try testing.expectEqualStrings("E", ret.error_set_union.set);
 }

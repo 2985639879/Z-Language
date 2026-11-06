@@ -1,0 +1,143 @@
+module main;
+
+import std.io;
+
+// 具体错误集（RFC-0002 / M2-1）端到端：
+//   * 两个错误集声明（FileError / ParseError）；
+//   * 具体集函数（`FileError!i32`）返回 `error.X`；
+//   * 调用方对具体集做**穷尽 match**（match 表达式 + 块尾表达式）；
+//   * try 子集传播链（同集 FileError ⊆ FileError 的逐层传播）；
+//   * 推断 `!T` 与具体集混用（any 错误集的 match 必须带 else）。
+
+error FileError {
+    not_found
+    permission_denied
+}
+
+error ParseError {
+    bad_syntax
+    eof
+}
+
+/// 具体集函数：只允许 FileError。
+fn open_file(which: i32) -> FileError!i32 {
+    if (which == 1) {
+        return error.not_found;
+    }
+    if (which == 2) {
+        return error.permission_denied;
+    }
+    return 1;
+}
+
+/// 另一个具体集函数。
+fn parse(text: i32) -> ParseError!i32 {
+    if (text == 0) {
+        return error.eof;
+    }
+    if (text == 9) {
+        return error.bad_syntax;
+    }
+    return 2;
+}
+
+/// try 同集传播链：FileError ⊆ FileError。
+fn file_plus(which: i32) -> FileError!i32 {
+    let v = try open_file(which);
+    return v + 10;
+}
+
+/// 推断 `!T` 吸收具体集错误（any）。
+fn inferred_call(which: i32) -> !i32 {
+    if (which == 0) {
+        return try open_file(0);
+    }
+    if (which == 1) {
+        return try parse(0);
+    }
+    return 0;
+}
+
+/// 具体集穷尽 match（match 表达式，arms 为块尾表达式）。
+fn file_code(which: i32) -> i32 {
+    let v = open_file(which) catch |err| {
+        return match err {
+            .not_found => {
+                -1
+            }
+            .permission_denied => {
+                -2
+            }
+        };
+    };
+    return v;
+}
+
+/// 另一个具体集的穷尽 match。
+fn parse_code(text: i32) -> i32 {
+    let v = parse(text) catch |err| {
+        return match err {
+            .eof => {
+                -4
+            }
+            .bad_syntax => {
+                -5
+            }
+        };
+    };
+    return v;
+}
+
+/// any 错误集的 match 必须带 else（这里带 else，合法）。
+fn inferred_code(which: i32) -> i32 {
+    let v = inferred_call(which) catch |err| {
+        return match err {
+            else => {
+                -6
+            }
+        };
+    };
+    return v;
+}
+
+fn main() -> !void {
+    io.print("file_code(0)=");
+    io.print_int(file_code(0) as i64);
+    io.newline();
+    io.print("file_code(1)=");
+    io.print_int(file_code(1) as i64);
+    io.newline();
+    io.print("file_code(2)=");
+    io.print_int(file_code(2) as i64);
+    io.newline();
+
+    io.print("parse_code(1)=");
+    io.print_int(parse_code(1) as i64);
+    io.newline();
+    io.print("parse_code(0)=");
+    io.print_int(parse_code(0) as i64);
+    io.newline();
+    io.print("parse_code(9)=");
+    io.print_int(parse_code(9) as i64);
+    io.newline();
+
+    io.print("file_plus(0)=");
+    let fp = file_plus(0) catch |err| {
+        io.println("file_plus failed");
+        return;
+    };
+    io.print_int(fp as i64);
+    io.newline();
+
+    io.print("inferred_code(0)=");
+    io.print_int(inferred_code(0) as i64);
+    io.newline();
+    io.print("inferred_code(1)=");
+    io.print_int(inferred_code(1) as i64);
+    io.newline();
+    io.print("inferred_code(2)=");
+    io.print_int(inferred_code(2) as i64);
+    io.newline();
+
+    io.println("errorsets: done");
+}

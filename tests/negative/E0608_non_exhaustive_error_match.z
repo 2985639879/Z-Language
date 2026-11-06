@@ -1,0 +1,29 @@
+module main;
+
+import std.io;
+
+error FileError {
+    not_found
+    permission_denied
+}
+
+fn read() -> FileError!i32 {
+    return error.not_found;
+}
+
+// 具体集 match 缺少 .permission_denied 且无 else → E0608。
+fn code() -> i32 {
+    let v = read() catch |err| {
+        return match err {
+            .not_found => {
+                -1
+            }
+        };
+    };
+    return v;
+}
+
+fn main() -> !void {
+    io.print_int(code() as i64);
+    io.newline();
+}

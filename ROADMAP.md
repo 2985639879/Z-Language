@@ -13,7 +13,8 @@
 - 交付报告：[`docs/m1-report.md`](docs/m1-report.md)
 
 ## M2 — 类型系统与工程完备
-- 具体错误集、`dyn` 动态分发、Drop 自动调用、接口一致性检查
+- [x] 具体错误集 + 穷尽性检查（RFC-0002，M2-1，2026-11-06）
+- [ ] 错误 payload（RFC-0003）、`dyn` 动态分发、Drop 自动调用、接口一致性检查
 - 泛型完整单态化 + 去重 + 代码体积门禁
 - 项目内 import、`z pkg` 最小闭环、`z audit` 锁文件
 - `.zui` 编译期转换为 UI 构建代码 + headless 渲染

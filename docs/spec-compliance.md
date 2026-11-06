@@ -34,7 +34,7 @@
 | §5.1–5.2 | 泛型单态化/语法 | 🟡 | 语法与泛型函数简单实例化；等价实例化去重已做（mangled 名）；`List<T>` 等泛型类型实例化 M2 |
 | §5.3 | comptime | ⛔ | M1 不支持 `comptime` 块/反射（`@sizeOf` 内建除外），遇到报未实现 |
 | §5.4 | 单态化预算/代码体积门禁 | 🟡 | 去重已实现；预算与体积门禁脚本 M2 |
-| §6.1–6.4 | 错误处理 | ✅ | `!T`/`!void`、逐行 try、catch、match；E0601/E0602/E0603；零分配错误返回 |
+| §6.1–6.4 | 错误处理 | 🟡 | `!T`/`!void`、逐行 try、catch、match；E0601/E0602/E0603；**具体错误集 `Set!T` + E0606/E0607/E0608（M2-1，RFC-0002）**；错误 payload 未实现（RFC-0003） |
 | §6.5 | 块级 try | ✅ | 纯脱糖；块内就地 catch E0602；与逐行 try 产物等价性用例在 `tests/` |
 | §6.6 | 错误收敛分层 | 🟡 | 边界层模式在 examples/std 中示范；自动化检查（L0004 `!T` 泛滥）M2 |
 | §7.1–7.2 | 两级引用/FFI 禁令 | 🟡 | 运行时 C 静态链接（等价 A 级）；B 级 FFI 审计门禁 M2（M1 无 B 级调用） |
@@ -93,10 +93,10 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 | 验收项 | 命令 | 实测结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | 成功，`zig-out/bin/z` |
-| 编译器单测 | `zig build test` | 515 项通过（10 个模块 test binary，exit 0） |
+| 编译器单测 | `zig build test` | 600 项通过（10 个模块 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 零警告零错误 |
-| 正向端到端 | `sh tests/run.sh` | positive **19/19**，negative **14/14**，RESULT: PASS |
-| 格式化门禁 | `tools/fmt_check.sh` | 46 个文件 canonical + 两遍逐字节幂等 |
+| 正向端到端 | `sh tests/run.sh` | positive **20/20**，negative **19/19**，RESULT: PASS |
+| 格式化门禁 | `tools/fmt_check.sh` | 52 个文件 canonical + 两遍逐字节幂等 |
 | `.zui` 编译期转换 | `z ui dump` / `z ui emit-z examples/todo.zui` | 树形 dump 36 行、emit-z 67 行 Z builder，无运行时解析器 |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 2–64B 模式：SIMD vs 纯标量 **4.6–11.5×**；vs libc `strstr` 0.7–1.5×；三方 hits/checksum 一致 |
 | 脚手架 | `z new demo && z run demo/src/main.z` | 输出 `hello from Z` |
@@ -111,5 +111,16 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 - 规范所有者要求语句必须有 `;` 分隔符；按 §20.1 走 RFC：[`rfcs/rfc-0001`](../rfcs/rfc-0001-semicolon-statements.md) + [`adr/0004`](../adr/0004-semicolon-statements.md)。
 - 影响：parser 严格化（缺 `;` → E0104）；换行成为纯 trivia；`z fmt` 保留/规范化 `;`；
   全仓库 40 个 `.z` + 编译器内嵌片段迁移；新增负向用例 `E0104_missing_semicolon[_import]`。
-- 验收：`tests/run.sh` 正向 **19/19**、负向 **14/14**；`zig build test` **515** 项；fmt 44 文件幂等。
+- 验收：`tests/run.sh` 正向 **20/20**、负向 **19/19**；`zig build test` **600** 项；fmt 52 文件幂等。
 - 这属于 §3.1.1「同一语义只有一种写法」的落实：语句边界由 `;` 唯一决定，不做 ASI。
+
+## 附 3：M2-1（2026-11-06）— 具体错误集（RFC-0002）
+
+- 语法：`error Name { variant, ... }`、`Set!T`（`error` 为上下文关键字，未改 token 契约）。
+- 语义：错误集收集/命名（E0607）、`Set!T` 成员与传播检查（E0606）、`match err` 穷尽性（E0608）；
+  旧 `!T` 推断语义不变；C ABI 不变（`uint32_t` 错误码，0=ok）。
+- 后端：`Z_ERR_<name>` 常量、穷尽 match 比较链 + `zrt_panic` 静态保护（零分配）。
+- 标准库示范：`std/mem.arena_init -> AllocError!Arena`。
+- 验收：正向 **20/20**、负向 **19/19**（新增 E0606×2/E0607/E0608×2）、`zig build test` **600** 项、
+  fmt 52 文件幂等；`errorsets.z` 端到端输出正确。
+- M2-1 取舍：变体名全局唯一 ⇒ 非空集合间无真子集传播；推断 `!T` 暂视为 any（M2.2 收紧）。

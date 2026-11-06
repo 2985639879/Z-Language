@@ -33,6 +33,29 @@ fn test_max() -> void {
     assert(max_i32(1, 2) == 2);
 }
 
+/// 具体错误集（RFC-0002）：变体一行一个，无逗号。
+error FileError {
+    not_found
+    permission_denied
+    is_a_directory
+}
+pub error ConfigError {
+    missing_key
+}
+
+/// 具体错误集错误联合 `Set!T`（`!` 前后无空格）。
+fn read_config(path: str) -> FileError!i32 {
+    if (@len(path) == 0) {
+        return error.not_found;
+    }
+    return 1;
+}
+
+fn try_read(path: str) -> FileError!?[]u8 {
+    let v: FileError![3]i32 = [3]i32{ 1, 2, 3 };
+    return null;
+}
+
 fn main() -> !void {
     var total: i64 = 0;
     for i in 0..10 {

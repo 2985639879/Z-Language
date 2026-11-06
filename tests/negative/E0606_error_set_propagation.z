@@ -1,0 +1,26 @@
+module main;
+
+error FileError {
+    not_found
+    permission_denied
+}
+
+// 空集：SmallError ⊆ 任意集合，但 FileError ⊄ SmallError。
+error SmallError {
+}
+
+fn big(ok: bool) -> FileError!i32 {
+    if (ok) {
+        return 1;
+    }
+    return error.permission_denied;
+}
+
+// try 传播到更小的集合 → E0606。
+fn small() -> SmallError!i32 {
+    let v = try big(false);
+    return v;
+}
+
+fn main() -> !void {
+}

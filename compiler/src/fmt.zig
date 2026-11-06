@@ -23,9 +23,12 @@
 //!     initializers (`Point { x: 1.0, y: 2.0 }`) stay on one line when they
 //!     fit in 100 columns, otherwise break at commas; typed array literals use
 //!     `[3]i32{ 1, 2, 3 }` (short) or break one element per line (long),
-//!   * declaration bodies (`struct`/`class`/`enum`/`interface`/`impl`) put one
-//!     member per line without commas; body-less `fn` signatures keep their
-//!     `;`; match arms keep commas and go one per line,
+//!   * declaration bodies (`struct`/`class`/`enum`/`interface`/`impl` and
+//!     `error Name { ... }` error sets) put one member/variant per line without
+//!     commas; body-less `fn` signatures keep their `;`; match arms keep commas
+//!     and go one per line,
+//!   * concrete error-set unions `Set!T` (RFC-0002) are printed tight, exactly
+//!     like `!T`, including `Set!?T`, `Set![]u8`, `Set![N]T`, `Set![*]u8`;
 //!   * comments (`//`, `///`, `/* */`) are preserved; leading comments stay on
 //!     their own line, trailing line comments stay trailing,
 //!   * at most one consecutive blank line is kept; blank lines directly after
@@ -459,6 +462,8 @@ const Formatter = struct {
             };
         }
         if (cur == .l_brace) return !self.brace_no_space;
+        // Concrete error-set union `Set!T` (RFC-0002): the `!` hugs the set name.
+        if (cur == .bang and prev == .ident) return false;
         if (cur == .question or cur == .bang) {
             return switch (prev) {
                 .amp, .star, .question, .bang => false,
@@ -605,6 +610,23 @@ const Formatter = struct {
             },
             .kw_struct, .kw_class, .kw_enum, .kw_interface, .kw_impl => {
                 if (stmt_start) try self.pending.append(.{ .kind = .decl, .is_stmt = true });
+                try self.emitToken(t, false);
+            },
+            .ident => {
+                // `error Name { ... }` / `pub error Name { ... }` (RFC-0002):
+                // `error` is not a keyword (token.zig is frozen), so recognise
+                // the declaration by shape: ident("error") + ident + `{`.
+                if (stmt_start and std.mem.eql(u8, t.text, "error")) {
+                    if (self.nextSigIndex(i + 1, true)) |name_idx| {
+                        if (self.toks[name_idx].tag == .ident) {
+                            if (self.nextSigIndex(name_idx + 1, true)) |brace_idx| {
+                                if (self.toks[brace_idx].tag == .l_brace) {
+                                    try self.pending.append(.{ .kind = .decl, .is_stmt = true });
+                                }
+                            }
+                        }
+                    }
+                }
                 try self.emitToken(t, false);
             },
             else => try self.emitToken(t, false),
@@ -901,8 +923,13 @@ const Formatter = struct {
     }
 
     fn handleOpenBrace(self: *Formatter, i: usize) !usize {
-        const is_array = self.isTypedArrayLiteralBrace(i);
-        const is_struct_init = !is_array and self.isStructInitBrace(i);
+        const top_ctor: ?CtorKind = if (self.pending.items.len > 0)
+            self.pending.items[self.pending.items.len - 1].kind
+        else
+            null;
+        const body_of_decl = top_ctor != null and (top_ctor.? == .decl or top_ctor.? == .fn_);
+        const is_array = !body_of_decl and self.isTypedArrayLiteralBrace(i);
+        const is_struct_init = !body_of_decl and !is_array and self.isStructInitBrace(i);
 
         // Empty braces: `{}`.
         if (i + 1 < self.toks.len and self.toks[i + 1].tag == .r_brace) {
@@ -1667,4 +1694,96 @@ test "fmt: invalid source reports FormatFailed" {
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectError(error.FormatFailed, formatSource(a, "bad.z", "\"unterminated\n"));
+}
+
+test "fmt: error set declarations (RFC-0002)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try expectStable(a,
+        \\error FileError { not_found, permission_denied }
+        \\pub error ParseError { bad_syntax,
+        \\    eof }
+        \\error Empty {}
+        \\
+    );
+    try testing.expectEqualStrings(
+        "error FileError {\n    not_found\n    permission_denied\n}\npub error ParseError {\n    bad_syntax\n    eof\n}\nerror Empty {}\n",
+        out,
+    );
+}
+
+test "fmt: concrete error set types keep Set!T tight" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try expectStable(a,
+        \\error FileError { not_found, permission_denied }
+        \\fn read(path: str) -> FileError![]u8 {
+        \\    return error.not_found;
+        \\}
+        \\fn opt() -> FileError!?usize { return null; }
+        \\fn ptr() -> FileError!&i32 { return 0; }
+        \\fn grid() -> FileError![3]i32 { return 0; }
+        \\fn many() -> FileError![*]u8 { return 0; }
+        \\fn raw() -> FileError!*mut u8 { return 0; }
+        \\fn map(x: FileError!Map<str, i32>) -> FileError!void { return; }
+        \\
+    );
+    try testing.expect(std.mem.indexOf(u8, out, "fn read(path: str) -> FileError![]u8 {") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn opt() -> FileError!?usize {") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn ptr() -> FileError!&i32 {") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn grid() -> FileError![3]i32 {") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn many() -> FileError![*]u8 {") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn raw() -> FileError!*mut u8 {") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "x: FileError!Map<str, i32>") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "return error.not_found;") != null);
+}
+
+test "fmt: declaration bodies are not mistaken for literals" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Empty bodies and `[N]T` / `Set!T` return types must not be parsed as
+    // struct/array literals by the formatter's layout heuristics.
+    const out = try expectStable(a,
+        \\error NoError {}
+        \\struct Unit {}
+        \\enum None {}
+        \\fn empty() -> FileError!void {}
+        \\fn grid() -> FileError![3]i32 { return 0; }
+        \\
+    );
+    try testing.expect(std.mem.indexOf(u8, out, "error NoError {}\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "struct Unit {}\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "enum None {}\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn empty() -> FileError!void {}\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fn grid() -> FileError![3]i32 {\n    return 0;\n}\n") != null);
+}
+
+test "fmt: error sets mix with M1.1 semicolon rules" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try expectStable(a,
+        \\module main;
+        \\error FileError { not_found }
+        \\fn read(path: str) -> FileError!i32 {
+        \\    if (path.len == 0) { return error.not_found; }
+        \\    let v = 1; return v;
+        \\}
+        \\fn caller() -> FileError!i32 {
+        \\    let v = read("a") catch |err| {
+        \\        return match err {
+        \\            .not_found => error.not_found,
+        \\        };
+        \\    };
+        \\    return v;
+        \\}
+        \\
+    );
+    try testing.expect(std.mem.indexOf(u8, out, "module main;\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "return error.not_found;") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let v = 1;\n    return v;") != null);
+    try testing.expect(std.mem.indexOf(u8, out, ".not_found => error.not_found,\n        };") != null);
 }

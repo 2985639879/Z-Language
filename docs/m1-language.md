@@ -50,7 +50,8 @@ import std.text as txt;    // 别名
 | `&T` / `&mut T` | 共享/独占借用 |
 | `*T` / `*mut T` | 裸指针（仅 `unsafe` 上下文） |
 | `?T` | 可空 |
-| `!T` | 错误联合；`!void` 合法 |
+| `!T` | 错误联合（推断错误集）；`!void` 合法 |
+| `Set!T` | 具体错误集联合（RFC-0002）；`Set!void` 合法 |
 | `Name` / `Name<T,...>` | 用户类型 |
 | `fn (A, B) -> C` | 函数类型（仅字段/参数，不支持闭包） |
 
@@ -259,6 +260,51 @@ match value {
 5. 错误名全局唯一、按名字 intern 成 `u32`；M1 不做具体错误集（M2）。
 6. 纯计算函数不得返回 `!T`（语义检查警告 `L0004`，M2，不阻断）。
 
+## 8.5 具体错误集（M2-1，RFC-0002）
+
+```z
+error FileError {
+    not_found
+    permission_denied
+}
+
+fn read(path: str) -> FileError!i32 {
+    if (path.len == 0) {
+        return error.not_found;        // 必须属于 FileError，否则 E0606
+    }
+    return 42;
+}
+
+fn main() -> !void {
+    let v = read("") catch |err| {
+        match err {                    // 具体集：必须穷尽全部变体或带 else
+            .not_found => {
+                io.println("not found");
+                return;
+            }
+            .permission_denied => {
+                io.println("denied");
+                return;
+            }
+        }
+    };
+}
+```
+
+规则：
+
+1. 顶层 `error Name { variant, ... }` 声明错误集；变体逗号或换行分隔、无 payload（payload 属 RFC-0003）；
+   名字/变体全局唯一（跨集合重复变体 → `E0607`）。
+2. `Set!T` 是**精确契约**：函数体内 `return error.X;` 要求 `X ∈ Set`（`E0606`）；
+   `try f()` / `return f()` / `catch |e| { return e; }` 要求 `errors(f) ⊆ Set`（`E0606`，列出缺失变体）；
+   调用推断 `!T` 函数按 any 放宽（M2-1 过渡，M2.2 收紧）。
+3. `!T`（推断）保持 M1 语义：错误集视为 any。
+4. `match err`（err 为错误值）：具体集必须穷尽全部变体或带 `else`，否则 `E0608`（列出缺失）；
+   any 错误值必须带 `else`，否则 `E0608`。
+5. `Set!T` 与 `!T` 的 C ABI 相同（`uint32_t` 错误码，0 = ok）：错误码全局唯一、确定性分配；
+   穷尽 match 生成的比较链末尾带 `zrt_panic` 保护（零分配静态消息）。
+6. 变体名全局唯一 ⇒ 非空集合之间的**真子集**传播不存在；同集合传播与空集收窄合法（M2-1 取舍）。
+
 ## 9. 可空规则
 
 1. `?T` 必须显式处理：`if (x) |v| { ... }`、`x orelse d`、`x.?`。
@@ -349,7 +395,7 @@ fn main() -> !void {
 - `async`/`await`/`scope`/`detach`、通道、并发原语（§10）
 - `dyn` 动态分发（解析后报 E0604）
 - `comptime` 块、编译期反射
-- 具体错误集枚举（`FileError!void`）、错误 payload
+- 错误 payload（`error.not_found(path)`，RFC-0003）
 - 闭包、lambda、表达式体 `on_*`
 - 运算符重载、`Drop` 自动调用（M1 用显式 `defer x.drop();`）
 - 泛型类型实例化的完整单态化（M1 先支持泛型函数的简单实例化，`List<T>` 视工时）
