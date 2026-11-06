@@ -1,0 +1,11 @@
+make_i32=none
+make_str=none
+explicit_max=9
+infer_max=9
+box_i32=7
+pair=x 1
+with=7 hi
+with_explicit=7 5
+sizeof_i32=4
+sizeof_dyn=16
+sizeof_array=64

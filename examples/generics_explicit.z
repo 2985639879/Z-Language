@@ -1,0 +1,32 @@
+module main;
+
+import std.io;
+
+struct Pair<A, B> {
+    first: A
+    second: B
+}
+
+struct Box<T> {
+    value: T
+
+    fn with<U>(self: &Box<T>, other: U) -> Pair<T, U> {
+        return Pair { first: self.value, second: other };
+    }
+}
+
+fn main() -> !void {
+    // 显式类型实参 + 显式 struct init + 泛型方法（推断 U）。
+    let b = Box<i32> { value: 7 };
+    let p = b.with("x");
+    io.print("box=");
+    io.print_int(b.value as i64);
+    io.print(" pair=");
+    io.print_int(p.first as i64);
+    io.print(" ");
+    io.println(p.second);
+
+    io.print("sizeof_i32=");
+    io.print_int(@sizeOf(i32) as i64);
+    io.newline();
+}

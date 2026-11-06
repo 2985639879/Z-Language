@@ -41,6 +41,13 @@
 //!    `fillImpl` fills Program.impls (E0704 duplicate impls) with methods in
 //!    interface declaration order (`fn_key` = "Type.method"); interface method
 //!    calls on a dyn receiver resolve against the interface declaration.
+//!  * Explicit type arguments (RFC-0007): turbofish `f<T>(args)` resolves the
+//!    full type-argument list (all-explicit or all-inferred; partial is E0500),
+//!    `Type<T> { ... }` wins over the context type (E0202 on conflict), and
+//!    `@sizeOf(T)` resolves a TypeRef. Methods with their own type parameters
+//!    are monomorphized per call using a combined env (aggregate generics ++
+//!    method generics); keys look like `Box$i32.with$str` and are recorded in
+//!    Program.fn_sigs / instantiations / call_mangled.
 //!  * Cross-module visibility (E0205) is checked when a symbol is accessed
 //!    through an `import` alias; the AST carries no per-item module tag, so
 //!    bare-name accesses inside one merged compilation unit are not checked.
@@ -88,6 +95,7 @@ pub fn check(
         .variant_sets = std.StringHashMap([]const u8).init(alloc),
         .call_decls = std.AutoHashMap(*const ast.Expr, *const ast.FnDecl).init(alloc),
         .dyn_checked = std.StringHashMap(void).init(alloc),
+        .generic_methods = std.StringHashMap(GenericMethodCtx).init(alloc),
         .prim_map = std.StringHashMap(types.TypeId).init(alloc),
         .in_progress = std.StringHashMap(void).init(alloc),
         .inst_stack = std.ArrayList([]const u8).init(alloc),
@@ -146,6 +154,17 @@ const FnCtx = struct {
 const MethodBody = struct {
     decl: *const ast.FnDecl,
     self_type: TypeId,
+};
+
+/// Context for a method that has its own type parameters (RFC-0007): the
+/// aggregate instance arguments are needed to build the combined substitution
+/// environment `agg.generics ++ method.generics`.
+const GenericMethodCtx = struct {
+    decl: *const ast.FnDecl,
+    agg_ty: TypeId,
+    agg_mangled: []const u8,
+    agg_generics: []const ast.GenericParam,
+    agg_args: []const TypeId,
 };
 
 const BlockResult = struct {
@@ -211,6 +230,8 @@ const Checker = struct {
     call_decls: std.AutoHashMap(*const ast.Expr, *const ast.FnDecl),
     /// Interfaces whose dyn-usability was already validated (one E0706 set each).
     dyn_checked: std.StringHashMap(void),
+    /// "<agg-mangled>.<method>" -> instantiation context for generic methods.
+    generic_methods: std.StringHashMap(GenericMethodCtx),
     prim_map: std.StringHashMap(TypeId),
     in_progress: std.StringHashMap(void),
     /// Stack of mangled names currently being checked (E0509 chain diagnostics).
@@ -262,6 +283,7 @@ const Checker = struct {
         self.variant_sets.deinit();
         self.call_decls.deinit();
         self.dyn_checked.deinit();
+        self.generic_methods.deinit();
         self.prim_map.deinit();
         self.in_progress.deinit();
         self.inst_stack.deinit();
@@ -959,12 +981,22 @@ const Checker = struct {
             var clones = std.ArrayList(*const ast.FnDecl).init(self.alloc);
             defer clones.deinit();
             for (sd.methods) |md| {
-                if (md.generics.len > 0) {
-                    try self.errf("E0500", md.span, "generic method '{s}' with its own type parameters is not supported yet (M2-4); move it to a free generic function", .{md.name});
-                    continue;
-                }
                 if (info.methods.contains(md.name)) {
                     try self.errf("E0201", md.span, "duplicate method '{s}' in type '{s}'", .{ md.name, mangled });
+                    continue;
+                }
+                if (md.generics.len > 0) {
+                    // RFC-0007: generic methods are instantiated per call; the
+                    // aggregate instance supplies the T substitution.
+                    const ctx_key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ mangled, md.name });
+                    try self.generic_methods.put(ctx_key, .{
+                        .decl = md,
+                        .agg_ty = inst_ty,
+                        .agg_mangled = mangled,
+                        .agg_generics = sd.generics,
+                        .agg_args = type_args,
+                    });
+                    try info.methods.put(md.name, md);
                     continue;
                 }
                 const key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ mangled, md.name });
@@ -1531,16 +1563,26 @@ const Checker = struct {
                 try self.errf("E0201", m.span, "duplicate method '{s}' in type '{s}'", .{ m.name, decl.name });
                 continue;
             }
+            const self_ty0 = try self.ctx.add(.{ .named = decl.name });
             if (m.generics.len > 0) {
-                try self.errf("E0500", m.span, "generic methods with their own type parameters are not supported yet (M2-4); make it a free generic function", .{});
+                // RFC-0007: method with its own type params is instantiated per
+                // call (combined env: aggregate generics ++ method generics).
+                const ctx_key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ decl.name, m.name });
+                try self.generic_methods.put(ctx_key, .{
+                    .decl = m,
+                    .agg_ty = self_ty0,
+                    .agg_mangled = decl.name,
+                    .agg_generics = decl.generics,
+                    .agg_args = &.{},
+                });
+                try info.methods.put(m.name, m);
                 continue;
             }
             try info.methods.put(m.name, m);
             const key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ decl.name, m.name });
-            const self_ty = try self.ctx.add(.{ .named = decl.name });
-            const sig = try self.buildFnSigFor(m, key, self_ty, null, &.{});
+            const sig = try self.buildFnSigFor(m, key, self_ty0, null, &.{});
             try self.prog.fn_sigs.put(key, sig);
-            try self.method_bodies.append(.{ .decl = m, .self_type = self_ty });
+            try self.method_bodies.append(.{ .decl = m, .self_type = self_ty0 });
         }
     }
 
@@ -1572,7 +1614,7 @@ const Checker = struct {
                 continue;
             }
             if (m.generics.len > 0) {
-                try self.errf("E0500", m.span, "generic interface methods are not supported yet (M2-3)", .{});
+                try self.errf("E0500", m.span, "generic interface methods are not supported yet (M2-7)", .{});
                 continue;
             }
             try info.methods.put(m.name, m);
@@ -1600,7 +1642,7 @@ const Checker = struct {
         defer impl_methods.deinit();
         for (decl.methods) |m| {
             if (m.generics.len > 0) {
-                try self.errf("E0500", m.span, "generic impl methods are not supported yet (M2-3)", .{});
+                try self.errf("E0500", m.span, "generic impl methods are not supported yet (M2-7; they need generic interface methods)", .{});
                 continue;
             }
             const iface_method = iface.methods.get(m.name) orelse {
@@ -2344,7 +2386,7 @@ const Checker = struct {
         }
         if (self.prog.consts.get(x.name)) |ci| return ci.ty;
         if (self.generic_fns.get(x.name)) |decl| {
-            try self.errf("E0500", x.span, "generic function '{s}' cannot be used as a value (M2-3); call it with concrete argument types", .{decl.name});
+            try self.errf("E0500", x.span, "generic function '{s}' cannot be used as a value (function values are M3); call it with concrete arguments", .{decl.name});
             return types.unknown_type;
         }
         if (self.fn_decls.get(x.name)) |decl| {
@@ -2405,7 +2447,7 @@ const Checker = struct {
         }
         if (self.findMethodDecl(obj_ty, x.name)) |mdecl| {
             if (mdecl.generics.len > 0) {
-                try self.errf("E0500", x.span, "generic method '{s}' cannot be used as a value (M2-3)", .{x.name});
+                try self.errf("E0500", x.span, "generic method '{s}' cannot be used as a value (function values are M3); call it directly", .{x.name});
                 return types.unknown_type;
             }
             const self_ty = try self.methodSelfTypeId(obj_ty);
@@ -2431,7 +2473,7 @@ const Checker = struct {
         }
         if (self.generic_fns.get(name)) |decl| {
             try self.checkExternalVisibility(name, span, module);
-            try self.errf("E0500", span, "generic function '{s}' cannot be used as a value (M2-3); call it with concrete argument types", .{decl.name});
+            try self.errf("E0500", span, "generic function '{s}' cannot be used as a value (function values are M3); call it with concrete arguments", .{decl.name});
             return types.unknown_type;
         }
         if (self.fn_decls.get(name)) |decl| {
@@ -2545,7 +2587,7 @@ const Checker = struct {
                 if (importAliasOfExpr(fld.obj)) |alias| {
                     if (self.imports.get(alias)) |module| break :blk try self.callGlobal(call, fld.name, module, e);
                 }
-                break :blk try self.callFieldOrMethod(call, fld);
+                break :blk try self.callFieldOrMethod(call, fld, e);
             },
             else => blk: {
                 const callee_ty = try self.checkExpr(call.callee, null);
@@ -2586,6 +2628,9 @@ const Checker = struct {
             return self.callGeneric(call, decl, call_expr);
         }
         if (self.fn_decls.get(name)) |decl| {
+            if (call.type_args.len > 0) {
+                try self.errf("E0500", ast.exprSpan(call.callee), "function '{s}' is not generic and does not take type arguments", .{name});
+            }
             const sig = self.prog.fn_sigs.get(decl.name) orelse blk: {
                 const s = try self.buildFnSigFor(decl, decl.name, null, null, &.{});
                 try self.prog.fn_sigs.put(decl.name, s);
@@ -2682,7 +2727,7 @@ const Checker = struct {
         }
     }
 
-    fn callFieldOrMethod(self: *Checker, call: anytype, fld: anytype) !TypeId {
+    fn callFieldOrMethod(self: *Checker, call: anytype, fld: anytype, call_expr: *const ast.Expr) !TypeId {
         var base_ty = try self.checkExpr(fld.obj, null);
         if (try self.autoPropagated(fld.obj, base_ty)) |inner| base_ty = inner;
         // RFC-0006: receiver statically typed `dyn Interface` -> vtable call.
@@ -2690,7 +2735,7 @@ const Checker = struct {
             return self.callDynMethod(call, fld, base_ty, iface_name);
         }
         if (self.findMethodDecl(base_ty, fld.name)) |mdecl| {
-            return self.callMethod(call, fld, base_ty, mdecl);
+            return self.callMethod(call, fld, base_ty, mdecl, call_expr);
         }
         const field_ty = self.fieldTypeOf(base_ty, fld.name) orelse {
             if (self.aggregateNameOf(base_ty) != null) {
@@ -2722,10 +2767,12 @@ const Checker = struct {
         return types.unknown_type;
     }
 
-    fn callMethod(self: *Checker, call: anytype, fld: anytype, base_ty: TypeId, mdecl: *const ast.FnDecl) !TypeId {
+    fn callMethod(self: *Checker, call: anytype, fld: anytype, base_ty: TypeId, mdecl: *const ast.FnDecl, call_expr: *const ast.Expr) !TypeId {
         if (mdecl.generics.len > 0) {
-            try self.errf("E0500", fld.span, "generic methods with their own type parameters are not supported yet (M2-4); make '{s}' a free generic function", .{mdecl.name});
-            return types.unknown_type;
+            return self.callGenericMethod(call, fld, base_ty, mdecl, call_expr);
+        }
+        if (call.type_args.len > 0) {
+            try self.errf("E0500", fld.span, "method '{s}' is not generic and does not take type arguments", .{mdecl.name});
         }
         const agg_name = self.aggregateNameOf(base_ty) orelse {
             try self.errf("E0202", fld.span, "type '{s}' has no methods", .{self.describe(base_ty)});
@@ -2769,30 +2816,47 @@ const Checker = struct {
 
         var subst = std.StringHashMap(TypeId).init(self.alloc);
         defer subst.deinit();
-        for (decl.generics) |g| {
-            var found: ?TypeId = null;
-            for (decl.params, 0..) |p, i| {
-                if (i >= arg_tys.items.len) break;
-                if (try self.inferSubst(p.ty, arg_tys.items[i], g.name, &subst)) |t| {
-                    found = t;
-                    break;
+        if (call.type_args.len > 0) {
+            // RFC-0007: explicit type arguments win; M2-6 only supports
+            // all-explicit or all-inferred (partial explicit args are E0500).
+            if (call.type_args.len != decl.generics.len) {
+                try self.errf("E0500", call.span, "generic function '{s}' expects {d} explicit type argument(s), found {d} (M2-6 supports all-explicit or all-inferred, not partial)", .{ decl.name, decl.generics.len, call.type_args.len });
+                return types.unknown_type;
+            }
+            for (decl.generics, call.type_args) |g, tref| {
+                const id = try self.resolveType(tref, call.span);
+                if (id == types.unknown_type) return types.unknown_type;
+                try subst.put(g.name, id);
+            }
+        } else {
+            for (decl.generics) |g| {
+                var found: ?TypeId = null;
+                for (decl.params, 0..) |p, i| {
+                    if (i >= arg_tys.items.len) break;
+                    if (try self.inferSubst(p.ty, arg_tys.items[i], g.name, &subst)) |t| {
+                        found = t;
+                        break;
+                    }
+                }
+                if (found == null) {
+                    try self.errf("E0502", call.span, "cannot infer type parameter '{s}' of generic function '{s}' from the call arguments; add a concrete argument that mentions it or use explicit type arguments", .{ g.name, decl.name });
+                    try subst.put(g.name, types.unknown_type);
                 }
             }
-            if (found == null) {
-                try self.errf("E0502", call.span, "cannot infer type parameter '{s}' of generic function '{s}' from the call arguments; add a concrete argument that mentions it", .{ g.name, decl.name });
-                try subst.put(g.name, types.unknown_type);
-            }
-        }
-        // Integer/float literals infer as concrete default types for monomorphization.
-        for (decl.generics) |g| {
-            if (subst.getPtr(g.name)) |tp| {
-                const tt = self.ctx.get(tp.*);
-                if (tagOf(tt) == .comptime_int) tp.* = self.t_i32;
-                if (tagOf(tt) == .comptime_float) tp.* = self.t_f64;
+            // Integer/float literals infer as concrete default types.
+            for (decl.generics) |g| {
+                if (subst.getPtr(g.name)) |tp| {
+                    const tt = self.ctx.get(tp.*);
+                    if (tagOf(tt) == .comptime_int) tp.* = self.t_i32;
+                    if (tagOf(tt) == .comptime_float) tp.* = self.t_f64;
+                }
             }
         }
         var type_args = try self.alloc.alloc(TypeId, decl.generics.len);
-        for (decl.generics, 0..) |g, i| type_args[i] = subst.get(g.name) orelse types.unknown_type;
+        for (decl.generics, 0..) |g, i| {
+            type_args[i] = subst.get(g.name) orelse types.unknown_type;
+            if (type_args[i] == types.unknown_type) return types.unknown_type;
+        }
         const ret = try self.instantiateGenericFn(decl, type_args, call.span);
         const mangled = try self.mangleName(decl.name, type_args);
         // RFC-0004: codegen resolves the C symbol via Program.call_mangled.
@@ -2817,6 +2881,201 @@ const Checker = struct {
             try self.setCalleeFuncType(call.callee, sig);
         }
         return ret;
+    }
+
+    fn findGenericMethodInstantiation(self: *Checker, base_name: []const u8, type_args: []const TypeId) ?*const types.Instantiation {
+        if (self.prog.findInstantiation(base_name, type_args)) |inst| {
+            if (inst.kind == .func) return inst;
+        }
+        for (self.prog.instantiations.items) |*inst| {
+            if (inst.kind != .func) continue;
+            if (!std.mem.eql(u8, inst.base_name, base_name)) continue;
+            if (inst.type_args.len != type_args.len) continue;
+            var same = true;
+            for (inst.type_args, type_args) |x, y| {
+                if (x != y) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return inst;
+        }
+        return null;
+    }
+
+    fn coerceArgsWithTypes(self: *Checker, call: anytype, sig: types.FnSig, arg_tys: []const TypeId, fn_name: []const u8, first: usize) !void {
+        const want = sig.params.len - first;
+        if (call.args.len != want) {
+            try self.errf("E0202", call.span, "function '{s}' expects {d} argument(s), found {d}", .{ fn_name, want, call.args.len });
+        }
+        const n = @min(call.args.len, want);
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const pi = sig.params[first + i];
+            _ = try self.expectValue(call.args[i], arg_tys[i], pi.ty, ast.exprSpan(call.args[i]));
+            if (pi.mutable) try self.requireMutableArg(call.args[i], fn_name, i);
+            try self.consumeValue(call.args[i], pi.ty, ast.exprSpan(call.args[i]));
+        }
+    }
+
+    /// RFC-0007: instantiate a method with its own type parameters for a known
+    /// aggregate instance (combined env: aggregate generics ++ method generics).
+    fn callGenericMethod(self: *Checker, call: anytype, fld: anytype, base_ty: TypeId, mdecl: *const ast.FnDecl, call_expr: *const ast.Expr) !TypeId {
+        const agg_name = self.aggregateNameOf(base_ty) orelse {
+            try self.errf("E0202", fld.span, "type '{s}' has no methods", .{self.describe(base_ty)});
+            return types.unknown_type;
+        };
+        const ctx_key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ agg_name, mdecl.name });
+        const ctx = self.generic_methods.get(ctx_key) orelse {
+            try self.errf("E0500", fld.span, "generic method '{s}' cannot be instantiated for '{s}' in M2-6 (unsupported shape)", .{ mdecl.name, self.describe(base_ty) });
+            for (call.args) |a| _ = try self.checkExpr(a, null);
+            return types.unknown_type;
+        };
+        const agg_ty = try self.ctx.add(.{ .named = agg_name });
+        const first_param: usize = if (mdecl.params.len > 0 and mdecl.params[0].is_self) 1 else 0;
+        // Receiver checks (mirror static method calls).
+        if (first_param == 1) {
+            if (typeRefPtrMutable(mdecl.params[0].ty)) |want_mut| {
+                if (want_mut) {
+                    const lv = try self.analyzeLValue(fld.obj);
+                    if (!lv.valid or !lv.mutable) {
+                        try self.errf("E0303", fld.span, "cannot call method '{s}' on an immutable value; the receiver is `&mut {s}`", .{ mdecl.name, self.describe(agg_ty) });
+                    }
+                }
+                if (self.rootSymbolOf(fld.obj)) |root| try self.recordBorrow(root, want_mut, fld.span, false);
+            } else if (!self.isCopyType(base_ty)) {
+                try self.consumeValue(fld.obj, base_ty, fld.span);
+            }
+        }
+        const want_args = mdecl.params.len - first_param;
+        if (call.args.len != want_args) {
+            try self.errf("E0202", call.span, "method '{s}' expects {d} argument(s), found {d}", .{ mdecl.name, want_args, call.args.len });
+        }
+        var arg_tys = std.ArrayList(TypeId).init(self.alloc);
+        defer arg_tys.deinit();
+        for (call.args) |a| try arg_tys.append(try self.checkExpr(a, null));
+
+        var method_args = try self.alloc.alloc(TypeId, mdecl.generics.len);
+        if (call.type_args.len > 0) {
+            if (call.type_args.len != mdecl.generics.len) {
+                try self.errf("E0500", call.span, "generic method '{s}' expects {d} explicit type argument(s), found {d} (M2-6 supports all-explicit or all-inferred, not partial)", .{ mdecl.name, mdecl.generics.len, call.type_args.len });
+                return types.unknown_type;
+            }
+            for (mdecl.generics, call.type_args, 0..) |g, tref, i| {
+                _ = g;
+                const id = try self.resolveType(tref, call.span);
+                if (id == types.unknown_type) return types.unknown_type;
+                method_args[i] = id;
+            }
+        } else {
+            // Infer the method's own type params from argument types, using an
+            // aggregate-substituted clone of the declaration.
+            var agg_names = std.ArrayList([]const u8).init(self.alloc);
+            defer agg_names.deinit();
+            for (ctx.agg_generics) |g| try agg_names.append(g.name);
+            var agg_refs = std.ArrayList(*ast.TypeRef).init(self.alloc);
+            defer agg_refs.deinit();
+            for (ctx.agg_args) |t| {
+                const r = (try types.typeToRef(self.ctx, self.alloc, t)) orelse {
+                    try self.errf("E0500", fld.span, "cannot monomorphize generic method '{s}': aggregate type argument '{s}' has no source-level representation", .{ mdecl.name, self.describe(t) });
+                    return types.unknown_type;
+                };
+                try agg_refs.append(r);
+            }
+            var env0 = instantiate.Env.init(self.alloc, agg_names.items, agg_refs.items);
+            const subst_decl = try env0.fnDecl(ctx.decl, "infer$tmp");
+            var subst = std.StringHashMap(TypeId).init(self.alloc);
+            defer subst.deinit();
+            for (mdecl.generics) |g| {
+                var found: ?TypeId = null;
+                for (subst_decl.params, 0..) |p, i| {
+                    if (i < first_param) continue;
+                    const ai = i - first_param;
+                    if (ai >= arg_tys.items.len) break;
+                    if (try self.inferSubst(p.ty, arg_tys.items[ai], g.name, &subst)) |t| {
+                        found = t;
+                        break;
+                    }
+                }
+                if (found == null) {
+                    try self.errf("E0502", call.span, "cannot infer type parameter '{s}' of generic method '{s}' from the call arguments; add an argument that mentions it or use explicit type arguments", .{ g.name, mdecl.name });
+                    try subst.put(g.name, types.unknown_type);
+                }
+            }
+            for (mdecl.generics) |g| {
+                if (subst.getPtr(g.name)) |tp| {
+                    const tt = self.ctx.get(tp.*);
+                    if (tagOf(tt) == .comptime_int) tp.* = self.t_i32;
+                    if (tagOf(tt) == .comptime_float) tp.* = self.t_f64;
+                }
+            }
+            for (mdecl.generics, 0..) |g, i| {
+                method_args[i] = subst.get(g.name) orelse types.unknown_type;
+                if (method_args[i] == types.unknown_type) return types.unknown_type;
+            }
+        }
+        try self.checkTypeParamConstraints(mdecl.generics, method_args, call.span, ctx_key);
+
+        const base_name = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ agg_name, mdecl.name });
+        const mangled = try self.mangleName(base_name, method_args);
+        var combined = try self.alloc.alloc(TypeId, ctx.agg_args.len + method_args.len);
+        for (ctx.agg_args, 0..) |t, i| combined[i] = t;
+        for (method_args, 0..) |t, i| combined[ctx.agg_args.len + i] = t;
+
+        if (self.findGenericMethodInstantiation(base_name, combined)) |inst| {
+            if (self.prog.fn_sigs.get(inst.mangled)) |sig| {
+                try self.prog.call_mangled.put(call_expr, inst.mangled);
+                try self.coerceArgsWithTypes(call, sig, arg_tys.items, mdecl.name, first_param);
+                try self.setCalleeFuncType(call.callee, sig);
+                return sig.ret;
+            }
+        }
+        if (self.generic_depth >= max_mono_depth) {
+            try self.monoDepthExceeded(call.span, ctx_key, mangled);
+            return types.unknown_type;
+        }
+        // Combined substitution environment for the clone.
+        var param_names = std.ArrayList([]const u8).init(self.alloc);
+        defer param_names.deinit();
+        for (ctx.agg_generics) |g| try param_names.append(g.name);
+        for (mdecl.generics) |g| try param_names.append(g.name);
+        var arg_refs = std.ArrayList(*ast.TypeRef).init(self.alloc);
+        defer arg_refs.deinit();
+        for (ctx.agg_args) |t| {
+            const r = (try types.typeToRef(self.ctx, self.alloc, t)) orelse return types.unknown_type;
+            try arg_refs.append(r);
+        }
+        for (method_args) |t| {
+            const r = (try types.typeToRef(self.ctx, self.alloc, t)) orelse return types.unknown_type;
+            try arg_refs.append(r);
+        }
+        var env = instantiate.Env.init(self.alloc, param_names.items, arg_refs.items);
+        const clone = try env.fnDecl(ctx.decl, mangled);
+        const sig = try self.buildFnSigFor(clone, mangled, ctx.agg_ty, null, &.{});
+        try self.prog.fn_sigs.put(mangled, sig);
+        try self.prog.instantiations.append(.{
+            .base_name = base_name,
+            .kind = .func,
+            .type_args = try self.alloc.dupe(TypeId, combined),
+            .type_names = try self.concreteTypeNames(combined),
+            .mangled = mangled,
+            .fn_decl = clone,
+        });
+        try self.prog.call_mangled.put(call_expr, mangled);
+        try self.coerceArgsWithTypes(call, sig, arg_tys.items, mdecl.name, first_param);
+        if (!self.in_progress.contains(mangled)) {
+            try self.in_progress.put(mangled, {});
+            self.generic_depth += 1;
+            try self.inst_stack.append(mangled);
+            defer {
+                _ = self.inst_stack.pop();
+                self.generic_depth -= 1;
+            }
+            try self.checkFnBody(clone, ctx.agg_ty, null);
+            _ = self.in_progress.remove(mangled);
+        }
+        try self.setCalleeFuncType(call.callee, sig);
+        return sig.ret;
     }
 
     fn inferSubst(self: *Checker, ref: *const ast.TypeRef, actual: TypeId, gname: []const u8, map: *std.StringHashMap(TypeId)) !?TypeId {
@@ -3202,7 +3461,27 @@ const Checker = struct {
     // -- aggregates ---------------------------------------------------------
 
     fn exprStructInit(self: *Checker, x: anytype, expected: ?TypeId) !TypeId {
-        const ty = self.resolveStructInitType(x.type_name, expected, x.span) orelse return types.unknown_type;
+        var ty: TypeId = types.unknown_type;
+        // When explicit args conflict with the context type we report one E0202
+        // here and return the context type so the parent coercion doesn't repeat
+        // the same mismatch diagnostic (the program is erroneous either way).
+        var coerced_to: ?TypeId = null;
+        if (x.type_args.len > 0) {
+            // RFC-0007: `Box<i32> { ... }` — explicit type arguments win; when a
+            // context type is also present it must match.
+            ty = try self.instantiateGenericAggregate(x.type_name, x.type_args, x.span);
+            if (ty == types.unknown_type) return types.unknown_type;
+            if (expected) |exp| {
+                if (valueExpectedId(self, exp)) |ve| {
+                    if (ve != types.unknown_type and ve != ty) {
+                        try self.errf("E0202", x.span, "explicit type arguments produce '{s}' but the context expects '{s}'", .{ self.describe(ty), self.describe(ve) });
+                        coerced_to = ve;
+                    }
+                }
+            }
+        } else {
+            ty = self.resolveStructInitType(x.type_name, expected, x.span) orelse return types.unknown_type;
+        }
         const agg_name = self.aggregateNameOf(ty) orelse {
             try self.errf("E0202", x.span, "type '{s}' is not a struct or class", .{self.describe(ty)});
             return types.unknown_type;
@@ -3239,7 +3518,7 @@ const Checker = struct {
                 try self.errf("E0203", x.span, "missing field '{s}' in '{s}' initializer", .{ fi.name, agg_name });
             }
         }
-        return ty;
+        return coerced_to orelse ty;
     }
 
     fn resolveStructInitType(self: *Checker, type_name: []const u8, expected: ?TypeId, span: Span) ?TypeId {
@@ -3563,6 +3842,14 @@ const Checker = struct {
             return self.t_usize;
         }
         if (std.mem.eql(u8, name, "sizeOf")) {
+            if (x.type_arg) |tref| {
+                // RFC-0007: `@sizeOf(T)` — the argument is a type (TypeRef).
+                if (args.len != 0) {
+                    try self.errf("E0202", x.span, "`@sizeOf` takes exactly one type argument", .{});
+                }
+                _ = try self.resolveType(tref, x.span);
+                return self.t_usize;
+            }
             try self.expectNArgs(name, args, 1, x.span);
             if (args.len > 0) {
                 switch (args[0].*) {
@@ -3955,6 +4242,15 @@ const Checker = struct {
 // Free helpers
 // ---------------------------------------------------------------------------
 
+/// `<TypeRef>.mutable` when the ref is `&T`/`&mut T`/`*T`/`*mut T`.
+fn typeRefPtrMutable(ref: *const ast.TypeRef) ?bool {
+    return switch (ref.*) {
+        .ptr => |p| p.mutable,
+        .raw_ptr => |p| p.mutable,
+        else => null,
+    };
+}
+
 /// True when a source type mentions `Self` anywhere (RFC-0006 E0706 checks).
 fn typeRefContainsSelf(ref: *const ast.TypeRef) bool {
     return switch (ref.*) {
@@ -4149,6 +4445,10 @@ fn callExpr(alloc: std.mem.Allocator, callee: *ast.Expr, args: []const *ast.Expr
     return makeExpr(alloc, .{ .call = .{ .callee = callee, .args = args, .span = tspan(1) } });
 }
 
+fn callExprT(alloc: std.mem.Allocator, callee: *ast.Expr, type_args: []const *ast.TypeRef, args: []const *ast.Expr) !*ast.Expr {
+    return makeExpr(alloc, .{ .call = .{ .callee = callee, .args = args, .type_args = type_args, .span = tspan(1) } });
+}
+
 fn unaryExpr(alloc: std.mem.Allocator, op: ast.UnaryOp, operand: *ast.Expr) !*ast.Expr {
     return makeExpr(alloc, .{ .unary = .{ .op = op, .operand = operand, .span = tspan(1) } });
 }
@@ -4164,6 +4464,10 @@ fn fieldInit(alloc: std.mem.Allocator, name: []const u8, value: *ast.Expr) !ast.
 
 fn structInitExpr(alloc: std.mem.Allocator, type_name: []const u8, fields: []const ast.FieldInit) !*ast.Expr {
     return makeExpr(alloc, .{ .struct_init = .{ .type_name = type_name, .fields = fields, .span = tspan(1) } });
+}
+
+fn structInitExprT(alloc: std.mem.Allocator, type_name: []const u8, type_args: []const *ast.TypeRef, fields: []const ast.FieldInit) !*ast.Expr {
+    return makeExpr(alloc, .{ .struct_init = .{ .type_name = type_name, .type_args = type_args, .fields = fields, .span = tspan(1) } });
 }
 
 fn arrayLitExpr(alloc: std.mem.Allocator, ty_ref: ?*ast.TypeRef, elems: []const *ast.Expr) !*ast.Expr {
@@ -4200,6 +4504,10 @@ fn unwrapExpr(alloc: std.mem.Allocator, operand: *ast.Expr) !*ast.Expr {
 
 fn builtinExpr(alloc: std.mem.Allocator, name: []const u8, args: []const *ast.Expr) !*ast.Expr {
     return makeExpr(alloc, .{ .builtin = .{ .name = name, .args = args, .span = tspan(1) } });
+}
+
+fn builtinExprT(alloc: std.mem.Allocator, name: []const u8, type_arg: ?*ast.TypeRef, args: []const *ast.Expr) !*ast.Expr {
+    return makeExpr(alloc, .{ .builtin = .{ .name = name, .args = args, .type_arg = type_arg, .span = tspan(1) } });
 }
 
 fn blockExpr(alloc: std.mem.Allocator, block_ptr: *ast.Block) !*ast.Expr {
@@ -6519,7 +6827,7 @@ test "E0500 generic aggregate used without type arguments" {
     try expectCodeCount(&diags, "E0500", 1);
 }
 
-test "E0500 generic method on generic aggregate (own type params, M2-4)" {
+test "positive: generic method declaration on generic aggregate (RFC-0007)" {
     const parser = @import("parser.zig");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -6547,11 +6855,10 @@ test "E0500 generic method on generic aggregate (own type params, M2-4)" {
     var diags = diag.DiagBag.init(a);
     var prog = try check(a, &ctx, &file, &diags);
     defer prog.deinit();
-    try expectCodeCount(&diags, "E0500", 1);
+    try expectClean(&diags);
+    try testing.expect(prog.aggregates.contains("Box$i32"));
 }
 
-
-// ===========================================================================
 // RFC-0006 dyn dispatch & interface consistency
 // ===========================================================================
 
@@ -7035,4 +7342,404 @@ test "E0202 dyn method argument type mismatch" {
     var prog = try check(a, &ctx, &file, &diags);
     defer prog.deinit();
     try expectCodeCount(&diags, "E0202", 1);
+}
+
+
+// ===========================================================================
+// RFC-0007 explicit type arguments & generic methods
+// ===========================================================================
+
+test "positive: turbofish explicit type args and dedupe with inference" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const make_fn = try genericFnDecl(a, "make", &.{genericParam("T", &.{})}, &.{}, try optOf(a, try named(a, "T")), try mkBlock(a, &.{
+        try returnStmt(a, try nullLit(a)),
+    }, null));
+    const id_fn = try genericFnDecl(a, "id", &.{genericParam("T", &.{})}, &.{paramDecl("x", try named(a, "T"))}, try named(a, "T"), try mkBlock(a, &.{
+        try returnStmt(a, try ident(a, "x")),
+    }, null));
+
+    const make_i32 = try callExprT(a, try ident(a, "make"), &.{try named(a, "i32")}, &.{});
+    const make_str = try callExprT(a, try ident(a, "make"), &.{try named(a, "str")}, &.{});
+    const id_i64 = try callExprT(a, try ident(a, "id"), &.{try named(a, "i64")}, &.{try intLit(a, 1)});
+    const id_infer = try callExpr(a, try ident(a, "id"), &.{try intLit(a, 2)});
+    const id_i64_again = try callExprT(a, try ident(a, "id"), &.{try named(a, "i64")}, &.{try intLit(a, 3)});
+
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "a", null, make_i32, false),
+        try letStmt(a, "b", null, make_str, false),
+        try letStmt(a, "c", null, id_i64, false),
+        try letStmt(a, "d", null, id_infer, false),
+        try letStmt(a, "e", null, id_i64_again, false),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try ident(a, "c"), try named(a, "i64"))})),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try ident(a, "d"), try named(a, "i64"))})),
+    }, null);
+    const main_fn = try fnDecl(a, "main", &.{}, null, main_body);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = make_fn }, .{ .fn_decl = id_fn }, .{ .fn_decl = main_fn } });
+
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+
+    try testing.expectEqual(@as(usize, 4), prog.instantiations.items.len);
+    try testing.expect(prog.fn_sigs.contains("make$i32"));
+    try testing.expect(prog.fn_sigs.contains("make$str"));
+    try testing.expect(prog.fn_sigs.contains("id$i64"));
+    try testing.expect(prog.fn_sigs.contains("id$i32"));
+    try testing.expectEqualStrings("?i32", ctx.describe(prog.typeOf(make_i32)));
+    try testing.expectEqualStrings("?str", ctx.describe(prog.typeOf(make_str)));
+    try testing.expectEqualStrings("i64", ctx.describe(prog.typeOf(id_i64)));
+    try testing.expectEqualStrings("i32", ctx.describe(prog.typeOf(id_infer)));
+    // Turbofish and inference for the same (fn, type args) share one instance.
+    try testing.expectEqualStrings(prog.mangledCall(id_i64).?, prog.mangledCall(id_i64_again).?);
+    try testing.expectEqualStrings("id$i64", prog.mangledCall(id_i64).?);
+}
+
+test "E0500 explicit type argument count mismatch" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id_fn = try genericFnDecl(a, "id", &.{genericParam("T", &.{})}, &.{paramDecl("x", try named(a, "T"))}, try named(a, "T"), try mkBlock(a, &.{
+        try returnStmt(a, try ident(a, "x")),
+    }, null));
+    const bad_call = try callExprT(a, try ident(a, "id"), &.{ try named(a, "i32"), try named(a, "str") }, &.{try intLit(a, 1)});
+    const main_body = try mkBlock(a, &.{try letStmt(a, "v", null, bad_call, false)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = id_fn }, .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) } });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0500", 1);
+}
+
+test "E0500 explicit type args on a non-generic function" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain = try fnDecl(a, "plain", &.{paramDecl("x", try i32T(a))}, try i32T(a), try mkBlock(a, &.{try returnStmt(a, try ident(a, "x"))}, null));
+    const bad_call = try callExprT(a, try ident(a, "plain"), &.{try i32T(a)}, &.{try intLit(a, 1)});
+    const main_body = try mkBlock(a, &.{try letStmt(a, "v", null, bad_call, false)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = plain }, .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) } });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0500", 1);
+}
+
+test "E0501 explicit type argument constraint" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b_decl = try structDeclEx(a, .struct_, "B", &.{fieldDecl(a, "len", try named(a, "usize"))}, &.{});
+    const mx = try genericFnDecl(a, "mx", &.{genericParam("T", &.{"Ordered"})}, &.{ paramDecl("a", try named(a, "T")), paramDecl("b", try named(a, "T")) }, try named(a, "T"), try mkBlock(a, &.{try returnStmt(a, try ident(a, "a"))}, null));
+    const bad_call = try callExprT(a, try ident(a, "mx"), &.{try named(a, "B")}, &.{
+        try structInitExpr(a, "B", &.{try fieldInit(a, "len", try intLit(a, 1))}),
+        try structInitExpr(a, "B", &.{try fieldInit(a, "len", try intLit(a, 2))}),
+    });
+    const main_body = try mkBlock(a, &.{try letStmt(a, "v", null, bad_call, false)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = b_decl },
+        .{ .fn_decl = mx },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0501", 1);
+}
+
+test "positive: explicit struct init Box<i32>{...}" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const box = try structDeclEx(a, .struct_, "Box", &.{fieldDecl(a, "value", try named(a, "T"))}, &.{});
+    box.generics = try a.dupe(ast.GenericParam, &.{genericParam("T", &.{})});
+    const init = try structInitExprT(a, "Box", &.{try i32T(a)}, &.{try fieldInit(a, "value", try intLit(a, 7))});
+    const main_body = try mkBlock(a, &.{try letStmt(a, "b", null, init, false)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .struct_decl = box }, .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) } });
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expect(prog.aggregates.contains("Box$i32"));
+    try testing.expectEqualStrings("Box$i32", ctx.describe(prog.typeOf(init)));
+    try testing.expectEqualStrings("i32", ctx.describe(prog.aggregates.get("Box$i32").?.fields[0].ty));
+}
+
+test "E0202 explicit struct init conflicts with expected type" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const box = try structDeclEx(a, .struct_, "Box", &.{fieldDecl(a, "value", try named(a, "T"))}, &.{});
+    box.generics = try a.dupe(ast.GenericParam, &.{genericParam("T", &.{})});
+    const init = try structInitExprT(a, "Box", &.{try i32T(a)}, &.{try fieldInit(a, "value", try intLit(a, 7))});
+    const main_body = try mkBlock(a, &.{try letStmt(a, "b", try namedArgs(a, "Box", &.{try named(a, "str")}), init, false)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .struct_decl = box }, .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) } });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0202", 1);
+    try expectDiagContains(&diags, "E0202", "explicit type arguments");
+}
+
+test "E0500 explicit struct init on a non-generic type" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try structDeclEx(a, .struct_, "P", &.{fieldDecl(a, "x", try i32T(a))}, &.{});
+    const init = try structInitExprT(a, "P", &.{try i32T(a)}, &.{try fieldInit(a, "x", try intLit(a, 1))});
+    const main_body = try mkBlock(a, &.{try letStmt(a, "p", null, init, false)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .struct_decl = p }, .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) } });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0500", 1);
+}
+
+test "positive: @sizeOf with type arguments" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const iface_method = try fnDeclEx(a, "area", &.{selfParam(try refOf(a, try named(a, "Self"), false))}, try named(a, "f64"), null, .private, &.{}, &.{});
+    const iface = try interfaceDecl(a, "Shape", &.{iface_method});
+    const s_i32 = try builtinExprT(a, "@sizeOf", try i32T(a), &.{});
+    const s_dyn = try builtinExprT(a, "@sizeOf", try named(a, "dyn Shape"), &.{});
+    const s_arr = try builtinExprT(a, "@sizeOf", try arrayOf(a, 16, try i32T(a)), &.{});
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "n1", null, s_i32, false),
+        try letStmt(a, "n2", null, s_dyn, false),
+        try letStmt(a, "n3", null, s_arr, false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .interface_decl = iface }, .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) } });
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    const usize_ty = try ctx.add(.{ .int = .{ .bits = 64, .signed = false } });
+    try testing.expectEqual(usize_ty, prog.typeOf(s_i32));
+    try testing.expectEqual(usize_ty, prog.typeOf(s_dyn));
+    try testing.expectEqual(usize_ty, prog.typeOf(s_arr));
+    try testing.expect(prog.dyn_interfaces.contains("Shape"));
+}
+
+test "positive: generic method Box<i32>.with<U> (infer, explicit, dedupe)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const pair = try structDeclEx(a, .struct_, "Pair", &.{
+        fieldDecl(a, "first", try named(a, "A")),
+        fieldDecl(a, "second", try named(a, "B")),
+    }, &.{});
+    // struct Pair<A, B> generics must be set: rebuild via decl generics field.
+    pair.generics = try a.dupe(ast.GenericParam, &.{ genericParam("A", &.{}), genericParam("B", &.{}) });
+
+    const with_ret = try namedArgs(a, "Pair", &.{ try named(a, "T"), try named(a, "U") });
+    const with_body = try mkBlock(a, &.{
+        try returnStmt(a, try structInitExpr(a, "Pair", &.{
+            try fieldInit(a, "first", try fieldExpr(a, try selfRef(a), "value")),
+            try fieldInit(a, "second", try ident(a, "other")),
+        })),
+    }, null);
+    const with_method = try genericFnDecl(a, "with", &.{genericParam("U", &.{})}, &.{
+        selfParam(try refOf(a, try namedArgs(a, "Box", &.{try named(a, "T")}), false)),
+        paramDecl("other", try named(a, "U")),
+    }, with_ret, with_body);
+    const box = try structDeclEx(a, .struct_, "Box", &.{fieldDecl(a, "value", try named(a, "T"))}, &.{with_method});
+    box.generics = try a.dupe(ast.GenericParam, &.{genericParam("T", &.{})});
+
+    const b_init = try structInitExpr(a, "Box", &.{try fieldInit(a, "value", try intLit(a, 7))});
+    const b_decl_ty = try namedArgs(a, "Box", &.{try i32T(a)});
+    const with_infer = try callExpr(a, try fieldExpr(a, try ident(a, "b"), "with"), &.{try strLit(a, "x")});
+    const with_explicit = try callExprT(a, try fieldExpr(a, try ident(a, "b"), "with"), &.{try named(a, "str")}, &.{try strLit(a, "y")});
+    const with_f64 = try callExprT(a, try fieldExpr(a, try ident(a, "b"), "with"), &.{try named(a, "f64")}, &.{try floatLit(a, "1.5")});
+
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "b", b_decl_ty, b_init, false),
+        try letStmt(a, "p1", null, with_infer, false),
+        try letStmt(a, "p2", null, with_explicit, false),
+        try letStmt(a, "p3", null, with_f64, false),
+        try exprStmt(a, try builtinExpr(a, "@println", &.{try fieldExpr(a, try ident(a, "p1"), "second")})),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try fieldExpr(a, try ident(a, "p1"), "first"), try named(a, "i64"))})),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = pair },
+        .{ .struct_decl = box },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) },
+    });
+
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expect(prog.aggregates.contains("Box$i32"));
+    try testing.expect(prog.aggregates.contains("Pair$i32$str"));
+    try testing.expect(prog.aggregates.contains("Pair$i32$f64"));
+    try testing.expect(prog.fn_sigs.contains("Box$i32.with$str"));
+    try testing.expect(prog.fn_sigs.contains("Box$i32.with$f64"));
+    try testing.expectEqualStrings("Pair$i32$str", ctx.describe(prog.typeOf(with_infer)));
+    try testing.expectEqualStrings("Box$i32.with$str", prog.mangledCall(with_infer).?);
+    try testing.expectEqualStrings(prog.mangledCall(with_infer).?, prog.mangledCall(with_explicit).?);
+    // infer(str) + explicit(str) dedupe -> one entry; f64 -> second entry.
+    var method_insts: usize = 0;
+    for (prog.instantiations.items) |inst| {
+        if (inst.kind == .func and std.mem.eql(u8, inst.base_name, "Box$i32.with")) method_insts += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), method_insts);
+}
+
+test "positive: generic method on a non-generic aggregate" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const wrap = try genericFnDecl(a, "wrap", &.{genericParam("U", &.{})}, &.{
+        selfParam(try refOf(a, try named(a, "Counter"), false)),
+        paramDecl("u", try named(a, "U")),
+    }, try named(a, "U"), try mkBlock(a, &.{try returnStmt(a, try ident(a, "u"))}, null));
+    const counter = try structDeclEx(a, .struct_, "Counter", &.{fieldDecl(a, "value", try i32T(a))}, &.{wrap});
+    const init = try structInitExpr(a, "Counter", &.{try fieldInit(a, "value", try intLit(a, 1))});
+    const call = try callExpr(a, try fieldExpr(a, try ident(a, "c"), "wrap"), &.{try intLit(a, 5)});
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "c", null, init, false),
+        try letStmt(a, "x", null, call, false),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try ident(a, "x"), try named(a, "i64"))})),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .struct_decl = counter }, .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) } });
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expect(prog.fn_sigs.contains("Counter.wrap$i32"));
+    try testing.expectEqualStrings("Counter.wrap$i32", prog.mangledCall(call).?);
+}
+
+test "E0502 generic method type parameter cannot be inferred" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const none_method = try genericFnDecl(a, "none", &.{genericParam("U", &.{})}, &.{
+        selfParam(try refOf(a, try namedArgs(a, "Box", &.{try named(a, "T")}), false)),
+    }, try optOf(a, try named(a, "U")), try mkBlock(a, &.{try returnStmt(a, try nullLit(a))}, null));
+    const box = try structDeclEx(a, .struct_, "Box", &.{fieldDecl(a, "value", try named(a, "T"))}, &.{none_method});
+    box.generics = try a.dupe(ast.GenericParam, &.{genericParam("T", &.{})});
+    const b_init = try structInitExpr(a, "Box", &.{try fieldInit(a, "value", try intLit(a, 7))});
+    const call = try callExpr(a, try fieldExpr(a, try ident(a, "b"), "none"), &.{});
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "b", try namedArgs(a, "Box", &.{try i32T(a)}), b_init, false),
+        try letStmt(a, "x", null, call, false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .struct_decl = box }, .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) } });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0502", 1);
+}
+
+test "E0500 partial explicit type args on generic method" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pair_method = try genericFnDecl(a, "pair", &.{ genericParam("U", &.{}), genericParam("V", &.{}) }, &.{
+        selfParam(try refOf(a, try namedArgs(a, "Box", &.{try named(a, "T")}), false)),
+        paramDecl("u", try named(a, "U")),
+        paramDecl("v", try named(a, "V")),
+    }, try named(a, "U"), try mkBlock(a, &.{try returnStmt(a, try ident(a, "u"))}, null));
+    const box = try structDeclEx(a, .struct_, "Box", &.{fieldDecl(a, "value", try named(a, "T"))}, &.{pair_method});
+    box.generics = try a.dupe(ast.GenericParam, &.{genericParam("T", &.{})});
+    const b_init = try structInitExpr(a, "Box", &.{try fieldInit(a, "value", try intLit(a, 7))});
+    const call = try callExprT(a, try fieldExpr(a, try ident(a, "b"), "pair"), &.{try named(a, "str")}, &.{ try strLit(a, "x"), try intLit(a, 1) });
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "b", try namedArgs(a, "Box", &.{try i32T(a)}), b_init, false),
+        try letStmt(a, "x", null, call, false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .struct_decl = box }, .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) } });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0500", 1);
+}
+
+
+test "integration: parser->checker turbofish, explicit init, @sizeOf, generic method (RFC-0007)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Pair<A, B> {
+        \\    first: A
+        \\    second: B
+        \\}
+        \\
+        \\struct Box<T> {
+        \\    value: T
+        \\
+        \\    fn with<U>(self: &Box<T>, other: U) -> Pair<T, U> {
+        \\        return Pair { first: self.value, second: other };
+        \\    }
+        \\}
+        \\
+        \\fn make<T>() -> ?T {
+        \\    return null;
+        \\}
+        \\
+        \\fn id<T>(x: T) -> T {
+        \\    return x;
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let a = make<i32>();
+        \\    let b = make<str>();
+        \\    let c = id<i64>(1);
+        \\    let d = id(2);
+        \\    let bx = Box<i32> { value: 7 };
+        \\    let p1 = bx.with("hi");
+        \\    let p2 = bx.with<str>("yo");
+        \\    let n = @sizeOf(i32);
+        \\    @print_i(n as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+
+    try testing.expect(prog.aggregates.contains("Box$i32"));
+    try testing.expect(prog.aggregates.contains("Pair$i32$str"));
+    try testing.expect(prog.fn_sigs.contains("make$i32"));
+    try testing.expect(prog.fn_sigs.contains("make$str"));
+    try testing.expect(prog.fn_sigs.contains("id$i64"));
+    try testing.expect(prog.fn_sigs.contains("id$i32"));
+    try testing.expect(prog.fn_sigs.contains("Box$i32.with$str"));
+
+    var main_decl: ?*const ast.FnDecl = null;
+    for (file.items) |item| switch (item) {
+        .fn_decl => |fd| if (std.mem.eql(u8, fd.name, "main")) {
+            main_decl = fd;
+        },
+        else => {},
+    };
+    const body = main_decl.?.body.?;
+    const a_init = body.stmts[0].let_decl.init.?;
+    const c_init = body.stmts[2].let_decl.init.?;
+    const d_init = body.stmts[3].let_decl.init.?;
+    const bx_init = body.stmts[4].let_decl.init.?;
+    const p1_init = body.stmts[5].let_decl.init.?;
+    const p2_init = body.stmts[6].let_decl.init.?;
+    const n_init = body.stmts[7].let_decl.init.?;
+    try testing.expectEqualStrings("?i32", ctx.describe(prog.typeOf(a_init)));
+    try testing.expectEqualStrings("i64", ctx.describe(prog.typeOf(c_init)));
+    try testing.expectEqualStrings("i32", ctx.describe(prog.typeOf(d_init)));
+    try testing.expectEqualStrings("Box$i32", ctx.describe(prog.typeOf(bx_init)));
+    try testing.expectEqualStrings("Pair$i32$str", ctx.describe(prog.typeOf(p1_init)));
+    try testing.expectEqualStrings("make$i32", prog.mangledCall(a_init).?);
+    try testing.expectEqualStrings("Box$i32.with$str", prog.mangledCall(p1_init).?);
+    try testing.expectEqualStrings(prog.mangledCall(p1_init).?, prog.mangledCall(p2_init).?);
+    const usize_ty = try ctx.add(.{ .int = .{ .bits = 64, .signed = false } });
+    try testing.expectEqual(usize_ty, prog.typeOf(n_init));
 }

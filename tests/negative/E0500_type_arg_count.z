@@ -1,0 +1,13 @@
+module main;
+
+// 类型实参个数不符 → E0500。
+fn make<T>() -> ?T {
+    return null;
+}
+
+fn use_make() -> void {
+    let v = make<i32, str>();
+}
+
+fn main() -> !void {
+}

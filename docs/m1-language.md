@@ -170,7 +170,7 @@ fn main() -> !void {
     同一作用域内再借用同一对象会报 `E0303`。
 - `Self` 在 `interface`/`impl` 中表示实现类型。
 
-## 4.5 泛型（M2-2 / M2-3，RFC-0004 / RFC-0005）
+## 4.5 泛型（M2-2 / M2-3 / M2-6，RFC-0004 / RFC-0005 / RFC-0007）
 
 ```z
 fn identity<T>(x: T) -> T {
@@ -205,8 +205,7 @@ let m = find_max(nums[0..]);    // 实例化 find_max$i32
    显式注解局部变量（`let big: i64 = ...;`）或显式 `as` 转换。
 5. C 符号命名：实例化函数使用 `z_g_<mangled>` 前缀，与用户函数命名空间隔离，
    并对 sanitize 撞名确定性加后缀；v1 不承诺稳定 ABI（§13.4.6）。
-6. 仍不支持（`E0500`，M2-3）：泛型聚合 `List<T>`、泛型方法、泛型函数作值、
-   turbofish/显式类型实参、`comptime N` 值参数实例化。
+6. 显式类型实参（turbofish）与泛型方法见 §4.5.2；泛型函数作值仍 `E0500`（函数值 M3）。
 7. 单态化预算与代码体积门禁（§5.4.2）在 M3 接入；当前以去重正确性 + 实例数量记录为准。
 
 ### 4.5.1 泛型聚合与泛型 enum（M2-3，RFC-0005）
@@ -255,8 +254,51 @@ fn main() -> !void {
 4. 嵌套实例化（`Box<Box<i32>>`）与泛型函数/聚合混用（`fn make_box<T>(v: T) -> Box<T>`）支持；
    等价实例去重。
 5. C 符号：实例类型 `z_g_<mangled>`（`z_g_Box_i32`）；实例方法 `z_g_Box_i32_get`。
-6. 仍不支持（`E0500`，M2-4）：泛型 interface 声明、方法自身再带类型参数、`f<T>(...)`/`Box<T>{...}`
-   显式类型实参（turbofish）、`comptime N` 值参数。
+6. 显式类型实参与泛型方法见 §4.5.2；仍不支持（`E0500`，M2-7）：泛型 interface 声明、
+   `comptime N` 值参数。
+
+### 4.5.2 显式类型实参与泛型方法（M2-6，RFC-0007）
+
+```z
+fn make<T>() -> ?T { ... }
+
+let a = make<i32>();                 // turbofish：显式类型实参
+let b = find_max<i32>(items);        // 显式优先；与推断调用去重为同一实例
+let boxed = Box<i32> { value: 7 };   // 显式实例化 struct init（可无期望类型上下文）
+let p = Pair<str, i32> { first: "x", second: 1 };
+
+let n = @sizeOf(i32);                // 4
+let d = @sizeOf(dyn Shape);          // 16（胖指针）
+let arr = @sizeOf([16]i32);          // 64
+```
+
+```z
+struct Box<T> {
+    value: T
+
+    // 方法自身类型参数（M2-6）：U 在调用点推断或显式指定
+    fn with<U>(self: &Box<T>, other: U) -> Pair<T, U> {
+        return Pair { first: self.value, second: other };
+    }
+}
+
+let p1 = b.with("x");                // 推断 U = str
+let p2 = b.with<i64>(5);             // 显式 U = i64
+```
+
+规则：
+
+1. **turbofish** `callee<T1, T2>(args)`：`<` 必须与 callee **词法相邻**、`>` 后紧跟 `(`；
+   否则按比较运算解析（`a < b` 不受影响）。类型实参个数必须等于泛型参数个数（E0500），
+   约束按显式实参检查（E0501）。M2-6 采用"全显式或全推断"，部分显式 → E0500。
+2. **显式 struct init** `Type<T> { ... }`：显式类型优先于期望类型；与期望类型不兼容 → E0202；
+   无显式且无期望 → E0502。左侧仅支持裸类型名（`ns.Type<T>{...}` M2-7）。
+3. **`@sizeOf(Type)`**：实参按**类型**解析（`i32`/`Point`/`dyn Shape`/`[16]i32`/`[]u8`/`?T`/`E!T`）；
+   `@sizeOf(expr)` 表达式形式仍兼容（裸标识符按类型优先解释，注意与变量名冲突的写法需加括号/临时变量）。
+4. **泛型方法**：键 `<agg-mangled>.<method>$<typeargs>`（如 `Box$i32.with$str`）；实例化/去重/
+   E0509 深度与泛型函数一致；方法体内部的类型参数全部替换；`dyn` 调用泛型方法 → E0706；
+   泛型方法作值 → E0500。
+5. 仍不支持（M2-7）：泛型 interface、`comptime N` 值参数、函数值/闭包作类型实参。
 
 ## 5. 语句（全部以 `;` 结尾，block-like 除外）
 
@@ -371,7 +413,7 @@ match value {
 | `@free` | `([*]u8, usize) -> void` | |
 | `@panic` | `(str) -> void` | 不返回；不分配、不格式化（§8.4.3） |
 | `@len` | `([]T) -> usize` | |
-| `@sizeOf` | `(T) -> usize` | 编译期 |
+| `@sizeOf` | `(T) -> usize` | 编译期；实参是**类型**（`@sizeOf(i32)`、`@sizeOf(dyn Shape)`、`@sizeOf([16]i32)`），表达式形式兼容 |
 | `@exit` | `(i32) -> void` | |
 
 ## 8. 错误处理 M1 规则
@@ -520,7 +562,7 @@ fn main() -> !void {
 - 错误 payload（`error.not_found(path)`，RFC-0003）
 - 闭包、lambda、表达式体 `on_*`
 - 运算符重载、`Drop` 自动调用（M1 用显式 `defer x.drop();`）
-- 泛型 interface、方法自身类型参数、显式类型实参（turbofish）、`comptime N` 值参数（`E0500`，M2-4）
+- 泛型 interface、`comptime N` 值参数、函数值/闭包作类型实参（`E0500`，M2-7）
 - `.zui` 只做解析/格式化/`emit-z`（UI 运行时不在 M1）
 - 包管理 `z pkg`、`z fix`、LSP/DAP、REPL、增量编译、JIT（roadmap）
 - 标准库范围仅 `std.io` / `std.text` / `std.mem` / `std.core` 的 M1 子集

@@ -1,4 +1,4 @@
-# M1 → M2-5 交付报告 — 可运行的 Z 工具链
+# M1 → M2-6 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
@@ -9,6 +9,7 @@
 - M2-3 变更：泛型聚合（struct/class/enum）与泛型方法（[RFC-0005](../rfcs/rfc-0005-generic-aggregates.md)）
 - M2-4 变更：安全检查消除 pass + §8.4 开销测量（[`docs/safety-checks.md`](safety-checks.md)，实测未达标）
 - M2-5 变更：`dyn` 动态分发 + 接口一致性（[RFC-0006](../rfcs/rfc-0006-dyn-dispatch.md)）；Drop 按规范保持显式
+- M2-6 变更：显式类型实参（turbofish）/ 显式 struct init / `@sizeOf(T)` / 泛型方法（[RFC-0007](../rfcs/rfc-0007-explicit-type-args.md)）
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -22,13 +23,13 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **928 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **996 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 正向端到端 | `sh tests/run.sh` | **19/19**，stdout 与 `.expected` 逐字节一致 |
-| 负向（编译器必须拒绝） | `sh tests/run.sh` | **31/31**，退出码 1 + 预期诊断码 |
+| 负向（编译器必须拒绝） | `sh tests/run.sh` | **37/37**，退出码 1 + 预期诊断码 |
 | 标准库自测 | `./z test std` | 5 passed（`#[test]` 路径） |
-| 格式化门禁 | `tools/fmt_check.sh` | 70 文件 canonical + 幂等 + **format→parse** 门禁 |
+| 格式化门禁 | `tools/fmt_check.sh` | 78 文件 canonical + 幂等 + **format→parse** 门禁 |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 见 §4，三方 hits/checksum 一致 |
 | 产物自包含 | `file $(z build …)` | `ELF 64-bit … statically linked` |
 
@@ -89,6 +90,16 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - 同时修复 **fmt 破坏性 bug**：struct init 换行分隔符在格式化时丢失（2592 例矩阵修复前 1232 broken，
   修复后 0 broken）；`tools/fmt_check.sh` 新增 "format→parse" 门禁。
 - 限制：无 downcast / `Box<dyn>`（M3）；`@sizeOf(dyn Shape)` 源码写法暂不支持；dyn 借用无 NLL。
+
+## 4.7 M2-6 显式类型实参 + 泛型方法（§5.2）
+
+- **turbofish**：`make<i32>()`、`find_max<i32>(items)`；与推断共用 mangled/去重（`z_g_find_max_i32` 单一定义）。
+- **显式 struct init**：`Box<i32> { value: 7 }`、`Pair<str, i32> { ... }`（可无期望类型上下文）。
+- **`@sizeOf(Type)`**：`@sizeOf(i32)`=4、`@sizeOf(dyn Shape)`=16、`@sizeOf([16]i32)`=64；表达式形式兼容。
+- **泛型方法（方法自身类型参数）**：`Box<T>.with<U>`，键 `Box$i32.with$str`，推断/显式/去重/E0509、
+  方法体内再实例化；`dyn` 调用泛型方法 → E0706。
+- 消歧规则：`<` 词法相邻 + 平衡扫描 + 后接 `(`/`{`；`a < b`、`f < T > (x)` 保持比较。
+- 限制：部分显式+部分推断 → E0500；泛型方法作值/函数值 M3；`comptime N` 值参数、泛型 interface M2-7。
 
 ## 5. 已实现 / 未实现（摘要）
 

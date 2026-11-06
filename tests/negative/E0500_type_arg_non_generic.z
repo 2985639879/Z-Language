@@ -1,0 +1,15 @@
+module main;
+
+import std.io;
+
+fn plain(x: i32) -> i32 {
+    return x + 1;
+}
+
+// 非泛型函数带类型实参 → E0500。
+fn use_plain() -> void {
+    let v = plain<i32>(1);
+}
+
+fn main() -> !void {
+}

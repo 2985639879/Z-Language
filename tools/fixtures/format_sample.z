@@ -75,6 +75,27 @@ fn grid(a: FileError![3]i32) -> FileError![3]i32 {
     return a;
 }
 
+/// RFC-0007：turbofish / 显式 init / @sizeOf(Type) 的 fmt 样例。
+struct Box<T> {
+    value: T
+}
+
+struct Pair<A, B> {
+    first: A
+    second: B
+}
+
+fn make<T>() -> ?T {
+    return null;
+}
+
+fn generics_explicit_sample() -> void {
+    let b = Box<i32> { value: 7 };
+    let p = Pair<str, i32> { first: "x", second: 1 };
+    let a = make<i32>();
+    let n = @sizeOf(i32);
+}
+
 fn main() -> !void {
     var total: i64 = 0;
     let arr = [5]i32{ 1, 2, 3, 4, 5 };

@@ -1,0 +1,20 @@
+module main;
+
+struct NotOrdered {
+    x: i32
+}
+
+fn max_of<T: Ordered>(a: T, b: T) -> T {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+// 显式类型实参 NotOrdered 不满足 T: Ordered → E0501。
+fn call_bad(p: NotOrdered, q: NotOrdered) -> void {
+    let r = max_of<NotOrdered>(p, q);
+}
+
+fn main() -> !void {
+}

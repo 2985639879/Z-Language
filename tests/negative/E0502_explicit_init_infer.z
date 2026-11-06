@@ -1,0 +1,10 @@
+module main;
+
+struct Box<T> {
+    value: T
+}
+
+// 无显式类型实参、也无期望类型 → E0502（提示标注 `Box<T>` 或写 `Box<i32> { ... }`）。
+fn main() -> !void {
+    let b = Box { value: 1 };
+}

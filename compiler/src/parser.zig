@@ -40,6 +40,16 @@
 //!    `ast.File.is_unsafe`. Other `#![...]` file attributes are ignored.
 //!  * Array literal `[3]i32{...}` / `[_]i32{...}` → `ast.Expr.array_lit`;
 //!    `[N]T` type → `TypeRef.array`, `[_]T` → `TypeRef.inferred_array`.
+//!  * Turbofish `f<T1, T2>(...)` fills `Expr.call.type_args`; explicit struct
+//!    init `Type<T> { ... }` fills `Expr.struct_init.type_args` (RFC-0007).
+//!    Disambiguation: the `<` must be **lexically adjacent** to the callee,
+//!    a paren-balanced scan across `<`/`>` must close at depth 0, and the `>`
+//!    must be followed by `(` (call) or `{` (struct init); otherwise the `<`
+//!    stays a comparison operator (so `a<b`, `x < y and z > w` are unaffected).
+//!  * `@sizeOf(T)` fills `Expr.builtin.type_arg`: the parenthesised token
+//!    sequence is first tried as a `TypeRef`; if that fails (or does not end at
+//!    `)`) the parser silently backtracks and parses a normal expression
+//!    argument, keeping `@sizeOf(expr)` working (RFC-0007 compat fallback).
 //!  * `Set!T` → `ast.TypeRef.error_set_union{ .set = "Set", .payload = T }`
 //!    (RFC-0002). The prefix `!T` form stays `TypeRef.error_union`.
 //!  * Top-level `error Name { variant, ... }` → `ast.Item.error_set_decl`.
@@ -334,6 +344,102 @@ const Parser = struct {
                 else => return,
             }
         }
+    }
+
+    // ---- backtracking checkpoints (silent trial parses) --------------------
+
+    const Checkpoint = struct {
+        i: usize,
+        pushback: ?token.Token,
+        nl_trivia: bool,
+        pending_gt: u8,
+        diag_len: usize,
+        errors: usize,
+        warnings: usize,
+    };
+
+    fn checkpoint(self: *const Parser) Checkpoint {
+        return .{
+            .i = self.i,
+            .pushback = self.pushback,
+            .nl_trivia = self.nl_trivia,
+            .pending_gt = self.pending_gt,
+            .diag_len = self.diags.items.items.len,
+            .errors = self.diags.error_count,
+            .warnings = self.diags.warning_count,
+        };
+    }
+
+    /// Restore parser state. When `drop_diagnostics` is true, diagnostics emitted
+    /// between the checkpoint and now are discarded too (silent trial parse).
+    fn restore(self: *Parser, cp: Checkpoint, drop_diagnostics: bool) void {
+        self.i = cp.i;
+        self.pushback = cp.pushback;
+        self.nl_trivia = cp.nl_trivia;
+        self.pending_gt = cp.pending_gt;
+        if (drop_diagnostics) {
+            self.diags.items.shrinkRetainingCapacity(cp.diag_len);
+            self.diags.error_count = cp.errors;
+            self.diags.warning_count = cp.warnings;
+        }
+    }
+
+    /// Restore only the position (keep diagnostics) — used by the turbofish
+    /// failure fallback, where the emitted E0104 must be reported (RFC-0007).
+    fn restorePos(self: *Parser, cp: Checkpoint) void {
+        self.restore(cp, false);
+    }
+
+    // ---- turbofish disambiguation (RFC-0007) ------------------------------
+
+    const TurbofishKind = enum { none, call, init };
+
+    /// True when the current token starts exactly where the previous token ends
+    /// (no whitespace / newline / comment in between).
+    fn adjacentToPrevious(self: *const Parser) bool {
+        if (self.pushback != null) return false;
+        if (self.i == 0) return false;
+        const prev = self.toks[self.i - 1];
+        const cur_tok = self.toks[self.i];
+        return @as(usize, prev.offset) + prev.text.len == @as(usize, cur_tok.offset);
+    }
+
+    /// Classify a `<` as turbofish start using the RFC-0007 rules:
+    ///  1. adjacent to the previous token;
+    ///  2. paren-angle-balanced scan reaches `>` at depth 0 (splitting `>>`);
+    ///  3. the `>` is followed by `(` (call) or `{` (struct init).
+    /// Anything else is a comparison operator.
+    fn turbofishKind(self: *const Parser) TurbofishKind {
+        if (!self.at(.lt)) return .none;
+        if (!self.adjacentToPrevious()) return .none;
+        var depth: i32 = 1;
+        var j: usize = self.i + 1;
+        const limit = @min(self.toks.len, self.i + 512);
+        while (j < limit) : (j += 1) {
+            const t = self.toks[j];
+            switch (t.tag) {
+                .newline => continue, // layout trivia inside `<>`
+                .lt => depth += 1,
+                .gt => depth -= 1,
+                .gt_gt => depth -= 2,
+                // Tokens that cannot legally occur in a type-argument list, or
+                // that would make the scan cross an expression boundary.
+                .lt_lt, .lt_lt_eq, .gt_eq, .gt_gt_eq, .l_brace, .r_brace, .semicolon, .eof => return .none,
+                else => {},
+            }
+            if (depth <= 0) {
+                if (depth != 0) return .none; // `>>` overshot: not a turbofish
+                var k = j + 1;
+                while (k < self.toks.len and self.toks[k].tag == .newline) k += 1;
+                if (k >= self.toks.len) return .none;
+                return switch (self.toks[k].tag) {
+                    .l_paren => .call,
+                    .l_brace => .init,
+                    else => .none,
+                };
+            }
+        }
+        return .none;
     }
 
     // ---- diagnostics / spans ----------------------------------------------
@@ -1701,10 +1807,27 @@ const Parser = struct {
                     });
                 },
                 .l_paren => {
-                    const args = try self.parseCallArgs();
-                    var span = ast.exprSpan(e);
-                    if (args.len > 0) span = diag.Span.merge(span, ast.exprSpan(args[args.len - 1]));
-                    e = try self.mkExpr(.{ .call = .{ .callee = e, .args = args, .span = span } });
+                    e = try self.finishCall(e, &.{});
+                },
+                .lt => {
+                    // Turbofish / explicit type arguments (RFC-0007).
+                    const kind = self.turbofishKind();
+                    if (kind == .none) break; // `<` is a comparison operator
+                    // Explicit struct init needs a plain type name on the left.
+                    if (kind == .init and e.* != .ident) break;
+                    const cp = self.checkpoint();
+                    const type_args = self.parseTypeArgs() catch {
+                        // Malformed type-argument list (RFC-0007 disambiguation
+                        // rule 3): keep the reported E0104, restore the position
+                        // and fall back to a comparison expression.
+                        self.restorePos(cp);
+                        break;
+                    };
+                    if (kind == .init) {
+                        e = try self.parseStructInit(ast.exprSpan(e), e.ident.name, type_args);
+                        continue;
+                    }
+                    e = try self.finishCall(e, type_args);
                 },
                 .l_bracket => {
                     e = try self.parseIndexOrSlice(e);
@@ -1720,6 +1843,20 @@ const Parser = struct {
             }
         }
         return e;
+    }
+
+    /// Parse `(<args>)` after a callee and build the `call` node (with optional
+    /// turbofish `type_args`, RFC-0007).
+    fn finishCall(self: *Parser, callee: *ast.Expr, type_args: []const *ast.TypeRef) ParseError!*ast.Expr {
+        const args = try self.parseCallArgs();
+        var span = ast.exprSpan(callee);
+        if (args.len > 0) span = diag.Span.merge(span, ast.exprSpan(args[args.len - 1]));
+        return self.mkExpr(.{ .call = .{
+            .callee = callee,
+            .args = args,
+            .type_args = type_args,
+            .span = span,
+        } });
     }
 
     fn parseCallArgs(self: *Parser) ParseError![]const *ast.Expr {
@@ -1876,7 +2013,7 @@ const Parser = struct {
             });
         }
         if (self.allow_struct_init and self.at(.l_brace) and self.looksLikeStructInit()) {
-            return self.parseStructInit(t, name);
+            return self.parseStructInit(spanOf(t), name, &.{});
         }
         return self.mkExpr(.{ .ident = .{ .name = name, .span = spanOf(t) } });
     }
@@ -1905,7 +2042,12 @@ const Parser = struct {
         return false;
     }
 
-    fn parseStructInit(self: *Parser, start: token.Token, type_name: []const u8) ParseError!*ast.Expr {
+    fn parseStructInit(
+        self: *Parser,
+        start_span: diag.Span,
+        type_name: []const u8,
+        type_args: []const *ast.TypeRef,
+    ) ParseError!*ast.Expr {
         const old = self.nl_trivia;
         self.nl_trivia = false;
         defer self.nl_trivia = old;
@@ -1934,10 +2076,14 @@ const Parser = struct {
             try self.errf("E0104", spanOf(self.cur()), "expected ',' or newline between struct fields, found '{s}'", .{describe(self.cur())});
             self.recoverToMemberBoundary();
         }
-        const span_end = self.sp(start);
+        const span_end = if (self.i > 0)
+            diag.Span.merge(start_span, spanOf(self.toks[self.i - 1]))
+        else
+            start_span;
         _ = try self.expect(.r_brace);
         return self.mkExpr(.{ .struct_init = .{
             .type_name = type_name,
+            .type_args = type_args,
             .fields = try fields.toOwnedSlice(),
             .span = span_end,
         } });
@@ -1974,11 +2120,38 @@ const Parser = struct {
             try self.errf("E0104", spanOf(self.cur()), "expected '(' after builtin name '{s}', found '{s}'", .{ name, describe(self.cur()) });
             return error.ParseError;
         }
+        // `@sizeOf(Type)` (RFC-0007): prefer a TypeRef argument. On success the
+        // builtin carries `type_arg`; otherwise we silently backtrack and parse
+        // a normal expression argument, keeping `@sizeOf(expr)` compatible.
+        if (std.mem.eql(u8, name, "@sizeOf")) {
+            const cp = self.checkpoint();
+            {
+                const old = self.nl_trivia;
+                self.nl_trivia = true;
+                defer self.nl_trivia = old;
+                self.bump(); // '('
+                self.skipNl();
+                if (self.parseType() catch null) |ty| {
+                    self.skipNl();
+                    if (self.at(.r_paren)) {
+                        self.bump();
+                        return self.mkExpr(.{ .builtin = .{
+                            .name = name,
+                            .args = &.{},
+                            .type_arg = ty,
+                            .span = diag.Span.merge(spanOf(at_tok), spanOf(self.toks[self.i - 1])),
+                        } });
+                    }
+                }
+            }
+            self.restore(cp, true); // drop diagnostics of the failed trial
+        }
         const args = try self.parseCallArgs();
         return self.mkExpr(.{
             .builtin = .{
                 .name = name,
                 .args = args,
+                .type_arg = null,
                 .span = diag.Span.merge(spanOf(at_tok), self.sp(self.toks[self.i - 1])),
             },
         });
@@ -4026,4 +4199,259 @@ test "parser: M2.3 generic enum payload with composite type and nesting" {
 
 test "parser: M2.3 generic interface declaration is still rejected (E0104)" {
     try expectCodes("interface Foo<T> { fn f(self: &Self) -> T; }\n", &.{"E0104"});
+}
+
+// ---------------------------------------------------------------------------
+// M2-6 explicit type arguments (RFC-0007): turbofish, explicit init, @sizeOf(T)
+// ---------------------------------------------------------------------------
+
+test "parser: M2.6 turbofish calls (single/multi/nested/method)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let a = make<i32>();
+        \\    let b = find_max<i32>(items);
+        \\    let c = Box<Box<i32>>(x);
+        \\    let d = b.with<str>("x");
+        \\    let e = make<Pair<i32, str>>(y);
+        \\    let u = make<i32>().?;
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+
+    const a = b.stmts[0].let_decl.init.?;
+    try testing.expect(a.* == .call);
+    try testing.expectEqual(@as(usize, 1), a.call.type_args.len);
+    try testing.expectEqualStrings("i32", a.call.type_args[0].named.name);
+    try testing.expectEqual(@as(usize, 0), a.call.args.len);
+    try testing.expectEqualStrings("make", a.call.callee.ident.name);
+
+    const bcall = b.stmts[1].let_decl.init.?;
+    try testing.expect(bcall.* == .call);
+    try testing.expectEqual(@as(usize, 1), bcall.call.type_args.len);
+    try testing.expectEqual(@as(usize, 1), bcall.call.args.len);
+
+    const c = b.stmts[2].let_decl.init.?;
+    try testing.expect(c.* == .call);
+    // `Box<Box<i32>>(x)` — callee `Box`, explicit type arg `Box<i32>`.
+    const c_arg = c.call.type_args[0];
+    try testing.expectEqualStrings("Box", c_arg.named.name);
+    try testing.expectEqual(@as(usize, 1), c_arg.named.args.len);
+    try testing.expectEqualStrings("i32", c_arg.named.args[0].named.name);
+
+    // Turbofish on a method call: callee is a field access.
+    const d = b.stmts[3].let_decl.init.?;
+    try testing.expect(d.* == .call);
+    try testing.expect(d.call.callee.* == .field);
+    try testing.expectEqualStrings("with", d.call.callee.field.name);
+    try testing.expectEqual(@as(usize, 1), d.call.type_args.len);
+    try testing.expectEqualStrings("str", d.call.type_args[0].named.name);
+    try testing.expectEqual(@as(usize, 1), d.call.args.len);
+
+    const e = b.stmts[4].let_decl.init.?;
+    try testing.expectEqualStrings("Pair", e.call.type_args[0].named.name);
+    try testing.expectEqual(@as(usize, 2), e.call.type_args[0].named.args.len);
+
+    // Postfix continues after a turbofish call.
+    const u = b.stmts[5].let_decl.init.?;
+    try testing.expect(u.* == .unwrap);
+    try testing.expect(u.unwrap.operand.* == .call);
+    try testing.expectEqual(@as(usize, 1), u.unwrap.operand.call.type_args.len);
+}
+
+test "parser: M2.6 explicit struct init type args" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let b = Box<i32> { value: 7 };
+        \\    let p = Pair<str, i32> { first: "x", second: 1 };
+        \\    let n = Box<i32>{ value: 7 };
+        \\    let nested = Box<Box<i32>> { value: n };
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+
+    const box = b.stmts[0].let_decl.init.?;
+    try testing.expect(box.* == .struct_init);
+    try testing.expectEqualStrings("Box", box.struct_init.type_name);
+    try testing.expectEqual(@as(usize, 1), box.struct_init.type_args.len);
+    try testing.expectEqualStrings("i32", box.struct_init.type_args[0].named.name);
+    try testing.expectEqual(@as(usize, 1), box.struct_init.fields.len);
+
+    const pair = b.stmts[1].let_decl.init.?;
+    try testing.expect(pair.* == .struct_init);
+    try testing.expectEqual(@as(usize, 2), pair.struct_init.type_args.len);
+    try testing.expectEqualStrings("str", pair.struct_init.type_args[0].named.name);
+    try testing.expectEqualStrings("i32", pair.struct_init.type_args[1].named.name);
+    try testing.expectEqual(@as(usize, 2), pair.struct_init.fields.len);
+
+    const no_space = b.stmts[2].let_decl.init.?;
+    try testing.expect(no_space.* == .struct_init);
+    try testing.expectEqual(@as(usize, 1), no_space.struct_init.type_args.len);
+
+    const nested = b.stmts[3].let_decl.init.?;
+    try testing.expect(nested.* == .struct_init);
+    const nested_arg = nested.struct_init.type_args[0];
+    try testing.expectEqualStrings("Box", nested_arg.named.name);
+    try testing.expectEqualStrings("i32", nested_arg.named.args[0].named.name);
+}
+
+test "parser: M2.6 '<' disambiguation - comparisons are not turbofish" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let a = 1 < 2;
+        \\    let b = x<y;
+        \\    let c = x < y and z > w;
+        \\    let d = f < T > (x);
+        \\    let g = 1 < 2;
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+
+    // `1 < 2` and `x<y` stay comparisons (`<` not followed by a balanced `>`).
+    const a = b.stmts[0].let_decl.init.?;
+    try testing.expect(a.* == .binary and a.binary.op == .lt);
+    const bx = b.stmts[1].let_decl.init.?;
+    try testing.expect(bx.* == .binary and bx.binary.op == .lt);
+    // `x < y and z > w`
+    const c = b.stmts[2].let_decl.init.?;
+    try testing.expect(c.* == .binary and c.binary.op == .and_);
+    try testing.expect(c.binary.lhs.* == .binary and c.binary.lhs.binary.op == .lt);
+    try testing.expect(c.binary.rhs.* == .binary and c.binary.rhs.binary.op == .gt);
+    // `f < T > (x)` — whitespace before `<` disables turbofish: comparisons.
+    const d = b.stmts[3].let_decl.init.?;
+    try testing.expect(d.* == .binary and d.binary.op == .gt);
+    try testing.expect(d.binary.lhs.* == .binary and d.binary.lhs.binary.op == .lt);
+    // Adjacent `a<b>(c)` is a turbofish call by the RFC rule.
+    const file2 = try parseFile(arena.allocator(), "fn h() -> void {\n    let q = a<b>(c);\n    return;\n}\n", &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const q = firstFn(file2).body.?.stmts[0].let_decl.init.?;
+    try testing.expect(q.* == .call);
+    try testing.expectEqual(@as(usize, 1), q.call.type_args.len);
+    try testing.expectEqualStrings("b", q.call.type_args[0].named.name);
+}
+
+test "parser: M2.6 @sizeOf(Type) parses a TypeRef" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\const A: usize = @sizeOf(i32);
+        \\const B: usize = @sizeOf(Point);
+        \\const C: usize = @sizeOf(dyn Shape);
+        \\const D: usize = @sizeOf([16]i32);
+        \\const E: usize = @sizeOf([]u8);
+        \\const F: usize = @sizeOf(?i32);
+        \\const G: usize = @sizeOf(E!i32);
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 7), file.items.len);
+
+    const a = file.items[0].const_decl.value;
+    try testing.expect(a.* == .builtin);
+    try testing.expectEqualStrings("@sizeOf", a.builtin.name);
+    try testing.expectEqual(@as(usize, 0), a.builtin.args.len);
+    try testing.expectEqualStrings("i32", a.builtin.type_arg.?.named.name);
+
+    const b = file.items[1].const_decl.value;
+    try testing.expectEqualStrings("Point", b.builtin.type_arg.?.named.name);
+
+    const c = file.items[2].const_decl.value;
+    try testing.expectEqualStrings("dyn Shape", c.builtin.type_arg.?.named.name);
+
+    const d = file.items[3].const_decl.value;
+    try testing.expect(d.builtin.type_arg.?.* == .array);
+    try testing.expectEqual(@as(u64, 16), d.builtin.type_arg.?.array.len);
+    try testing.expectEqualStrings("i32", d.builtin.type_arg.?.array.elem.named.name);
+
+    const e = file.items[4].const_decl.value;
+    try testing.expect(e.builtin.type_arg.?.* == .slice);
+    const f = file.items[5].const_decl.value;
+    try testing.expect(f.builtin.type_arg.?.* == .optional);
+    const g = file.items[6].const_decl.value;
+    try testing.expect(g.builtin.type_arg.?.* == .error_set_union);
+    try testing.expectEqualStrings("E", g.builtin.type_arg.?.error_set_union.set);
+}
+
+test "parser: M2.6 @sizeOf(expr) fallback and other builtins unaffected" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f(x: i32) -> void {
+        \\    let a = @sizeOf(1 + 2);
+        \\    let b = @print("hi");
+        \\    let c = @sizeOf(get_n());
+        \\    let d = @sizeOf(x);
+        \\    let e = @sizeOf(Point { x: 1 });
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+
+    // Non-type expression: silent fallback to an expression argument.
+    const a = b.stmts[0].let_decl.init.?;
+    try testing.expect(a.* == .builtin and a.builtin.type_arg == null);
+    try testing.expectEqual(@as(usize, 1), a.builtin.args.len);
+    try testing.expect(a.builtin.args[0].* == .binary);
+
+    // Other builtins keep expression arguments.
+    const pb = b.stmts[1].let_decl.init.?;
+    try testing.expectEqualStrings("@print", pb.builtin.name);
+    try testing.expect(pb.builtin.type_arg == null);
+    try testing.expectEqual(@as(usize, 1), pb.builtin.args.len);
+
+    const c = b.stmts[2].let_decl.init.?;
+    try testing.expect(c.builtin.type_arg == null);
+    try testing.expectEqual(@as(usize, 1), c.builtin.args.len);
+    try testing.expect(c.builtin.args[0].* == .call);
+
+    // A bare identifier is treated as a *type* by the type-first rule.
+    const d = b.stmts[3].let_decl.init.?;
+    try testing.expect(d.builtin.type_arg != null);
+    try testing.expectEqualStrings("x", d.builtin.type_arg.?.named.name);
+
+    // Struct literal is not a type: fallback to expression.
+    const e = b.stmts[4].let_decl.init.?;
+    try testing.expect(e.builtin.type_arg == null);
+    try testing.expectEqual(@as(usize, 1), e.builtin.args.len);
+    try testing.expect(e.builtin.args[0].* == .struct_init);
+}
+
+test "parser: M2.6 malformed turbofish reports E0104 and recovers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let x = g<,>(1);
+        \\    return;
+        \\}
+    ;
+    _ = try parseFile(arena.allocator(), src, &bag);
+    try testing.expect(bag.error_count >= 1);
+    var saw_e0104 = false;
+    for (bag.items.items) |d| {
+        if (std.mem.eql(u8, d.code, "E0104")) saw_e0104 = true;
+    }
+    try testing.expect(saw_e0104);
 }

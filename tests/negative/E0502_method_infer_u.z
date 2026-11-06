@@ -1,0 +1,17 @@
+module main;
+
+struct Box<T> {
+    value: T
+
+    // U 只出现在返回类型，调用点无法从实参推断 → E0502。
+    fn mk<U>(self: &Box<T>) -> ?U {
+        return null;
+    }
+}
+
+fn use_box(b: &Box<i32>) -> void {
+    let v = b.mk();
+}
+
+fn main() -> !void {
+}

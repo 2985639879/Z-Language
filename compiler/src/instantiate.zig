@@ -19,6 +19,9 @@
 //!    bodies is substituted too), `generics` is cleared, `kind`/`visibility`/
 //!    `span` are preserved and the declaration is renamed. Generic enum
 //!    declarations (`enum Maybe<T>`) are supported since contract v1.6.
+//!  * RFC-0007 AST fields are cloned too: `Expr.call.type_args` and
+//!    `Expr.struct_init.type_args` (fresh `*ast.TypeRef` per element, with
+//!    substitutions) and `Expr.builtin.type_arg` (`@sizeOf(T)`).
 //!  * `Env.fnDecl(decl, new_name)` returns a completely fresh `ast.FnDecl`:
 //!    every `Expr`/`Stmt`/`Block`/`Pattern`/`FieldInit`/`IfExpr`/`MatchExpr`
 //!    node is newly allocated, `name = new_name`, `generics = &.{}`, and
@@ -225,6 +228,12 @@ pub const Env = struct {
 
     // ---- expression / statement / block cloning ---------------------------
 
+    fn typeRefList(self: *Env, items: []const *ast.TypeRef) AllocError![]const *ast.TypeRef {
+        const out = try self.alloc.alloc(*ast.TypeRef, items.len);
+        for (items, 0..) |t, i| out[i] = try self.typeRef(t);
+        return out;
+    }
+
     fn exprList(self: *Env, elems: []const *ast.Expr) AllocError![]const *ast.Expr {
         const out = try self.alloc.alloc(*ast.Expr, elems.len);
         for (elems, 0..) |e, i| out[i] = try self.expr(e);
@@ -262,11 +271,15 @@ pub const Env = struct {
                 .end = if (x.end) |en| try self.expr(en) else null,
                 .span = x.span,
             } },
-            .call => |x| .{ .call = .{
-                .callee = try self.expr(x.callee),
-                .args = try self.exprList(x.args),
-                .span = x.span,
-            } },
+            .call => |x| .{
+                .call = .{
+                    .callee = try self.expr(x.callee),
+                    .args = try self.exprList(x.args),
+                    // Turbofish type arguments (RFC-0007) are cloned + substituted.
+                    .type_args = try self.typeRefList(x.type_args),
+                    .span = x.span,
+                },
+            },
             .unary => |x| .{ .unary = .{
                 .op = x.op,
                 .operand = try self.expr(x.operand),
@@ -278,11 +291,15 @@ pub const Env = struct {
                 .rhs = try self.expr(x.rhs),
                 .span = x.span,
             } },
-            .struct_init => |x| .{ .struct_init = .{
-                .type_name = x.type_name,
-                .fields = try self.fieldInits(x.fields),
-                .span = x.span,
-            } },
+            .struct_init => |x| .{
+                .struct_init = .{
+                    .type_name = x.type_name,
+                    // Explicit init type arguments `Box<i32> { ... }` (RFC-0007).
+                    .type_args = try self.typeRefList(x.type_args),
+                    .fields = try self.fieldInits(x.fields),
+                    .span = x.span,
+                },
+            },
             .array_lit => |x| .{ .array_lit = .{
                 .ty = if (x.ty) |ty| try self.typeRef(ty) else null,
                 .elems = try self.exprList(x.elems),
@@ -316,11 +333,15 @@ pub const Env = struct {
                 .span = x.span,
             } },
             .unwrap => |x| .{ .unwrap = .{ .operand = try self.expr(x.operand), .span = x.span } },
-            .builtin => |x| .{ .builtin = .{
-                .name = x.name,
-                .args = try self.exprList(x.args),
-                .span = x.span,
-            } },
+            .builtin => |x| .{
+                .builtin = .{
+                    .name = x.name,
+                    .args = try self.exprList(x.args),
+                    // `@sizeOf(T)` type argument (RFC-0007).
+                    .type_arg = if (x.type_arg) |t| try self.typeRef(t) else null,
+                    .span = x.span,
+                },
+            },
             .if_expr => |x| .{ .if_expr = try self.ifExpr(x) },
             .match_expr => |x| .{ .match_expr = try self.matchExpr(x) },
             .block => |x| .{ .block = try self.block(x) },
@@ -1111,4 +1132,74 @@ test "instantiate: enumDecl substitutes variant payload types" {
     // Input untouched.
     try testing.expectEqualStrings("T", namedName(decl.variants[1].payload.?));
     try testing.expectEqualStrings("T", namedName(decl.variants[2].payload.?.slice));
+}
+
+test "instantiate: RFC-0007 call/struct-init/builtin type args are cloned & substituted" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const f = try parseFirstFn(alloc,
+        \\fn f<T>(x: T) -> void {
+        \\    let a = make<T>();
+        \\    let b = Box<T> { value: x };
+        \\    let c = @sizeOf(T);
+        \\    let d = @sizeOf(i32);
+        \\    let e = make<Pair<T, i32>>(x);
+        \\    return;
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+
+    const i32_ref = try namedType(alloc, "i32");
+    var params = [_][]const u8{"T"};
+    var args = [_]*ast.TypeRef{i32_ref};
+    var env = Env.init(alloc, &params, &args);
+    const clone = try env.fnDecl(f, "f$i32");
+    const orig_body = f.body.?;
+    const body = clone.body.?;
+
+    // Turbofish call: type_args cloned + T substituted.
+    const orig_a = findLet(orig_body, "a").let_decl.init.?;
+    const new_a = findLet(body, "a").let_decl.init.?;
+    try testing.expect(new_a.* == .call and orig_a.* == .call);
+    try testing.expectEqual(@as(usize, 1), new_a.call.type_args.len);
+    try testing.expectEqualStrings("i32", namedName(new_a.call.type_args[0]));
+    try testing.expect(ptrDiff(new_a.call.type_args.ptr, orig_a.call.type_args.ptr));
+    try testing.expect(ptrDiff(new_a.call.type_args[0], orig_a.call.type_args[0]));
+    try testing.expectEqualStrings("T", namedName(orig_a.call.type_args[0]));
+
+    // Explicit struct init: type_args cloned + T substituted, fields cloned.
+    const orig_b = findLet(orig_body, "b").let_decl.init.?;
+    const new_b = findLet(body, "b").let_decl.init.?;
+    try testing.expect(new_b.* == .struct_init);
+    try testing.expectEqual(@as(usize, 1), new_b.struct_init.type_args.len);
+    try testing.expectEqualStrings("i32", namedName(new_b.struct_init.type_args[0]));
+    try testing.expect(ptrDiff(new_b.struct_init.type_args[0], orig_b.struct_init.type_args[0]));
+    try testing.expect(ptrDiff(new_b.struct_init.fields[0].value, orig_b.struct_init.fields[0].value));
+
+    // @sizeOf(T) -> @sizeOf(i32); @sizeOf(i32) stays i32 (fresh clone).
+    const orig_c = findLet(orig_body, "c").let_decl.init.?;
+    const new_c = findLet(body, "c").let_decl.init.?;
+    try testing.expect(new_c.* == .builtin);
+    try testing.expectEqualStrings("i32", namedName(new_c.builtin.type_arg.?));
+    try testing.expect(ptrDiff(new_c.builtin.type_arg.?, orig_c.builtin.type_arg.?));
+    try testing.expectEqualStrings("T", namedName(orig_c.builtin.type_arg.?));
+    const new_d = findLet(body, "d").let_decl.init.?;
+    try testing.expect(new_d.* == .builtin);
+    try testing.expectEqualStrings("i32", namedName(new_d.builtin.type_arg.?));
+
+    // Nested type args inside a turbofish: Pair<T, i32> -> Pair<i32, i32>.
+    const new_e = findLet(body, "e").let_decl.init.?;
+    try testing.expect(new_e.* == .call);
+    const pair_arg = new_e.call.type_args[0];
+    try testing.expectEqualStrings("Pair", namedName(pair_arg));
+    try testing.expectEqual(@as(usize, 2), pair_arg.named.args.len);
+    try testing.expectEqualStrings("i32", namedName(pair_arg.named.args[0]));
+    try testing.expectEqualStrings("i32", namedName(pair_arg.named.args[1]));
+
+    // Input AST untouched.
+    try testing.expectEqualStrings("T", namedName(orig_a.call.type_args[0]));
+    try testing.expectEqualStrings("T", namedName(orig_b.struct_init.type_args[0]));
+    try testing.expectEqualStrings("T", namedName(orig_c.builtin.type_arg.?));
 }

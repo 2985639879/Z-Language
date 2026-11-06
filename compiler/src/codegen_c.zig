@@ -412,6 +412,9 @@ const Self = struct {
     dyn_vt_names: std.StringHashMap([]const u8),
     /// Emitted vtable instances + their thunks, in deterministic order.
     dyn_vts: std.ArrayList(*DynVt),
+    /// Vtable objects actually referenced by a coercion (§7.4: unused impls of a
+    /// dyn interface produce no vtable code, avoiding -Wunused-const-variable).
+    dyn_vt_used: std.StringHashMap(void),
     next_error_code: u32 = 1,
 
     // emitted artefacts (assembled at the end, dependency ordered)
@@ -472,6 +475,7 @@ const Self = struct {
             .dyn_slots = std.StringHashMap([]SlotInfo).init(alloc),
             .dyn_vt_names = std.StringHashMap([]const u8).init(alloc),
             .dyn_vts = std.ArrayList(*DynVt).init(alloc),
+            .dyn_vt_used = std.StringHashMap(void).init(alloc),
             .check_cache = std.StringHashMap([]const u8).init(alloc),
             .loop_indices = std.ArrayList(LoopIndexCtx).init(alloc),
             .units = std.ArrayList([]const u8).init(alloc),
@@ -2388,6 +2392,9 @@ const Self = struct {
         const names = try self.sortedMethodNames(&ai.methods, decl);
         for (names) |mname| {
             const mdecl = ai.methods.get(mname) orelse continue;
+            // RFC-0007: methods with their own type parameters are monomorphized
+            // as standalone instantiations ("Norm$i32.with$str"), not here.
+            if (mdecl.generics.len != 0) continue;
             const info = try self.alloc.create(FnInfo);
             const key = try self.fmt("{s}.{s}", .{ inst.mangled, mname });
             var params = std.ArrayList(ParamC).init(self.alloc);
@@ -2677,15 +2684,13 @@ const Self = struct {
                     .thunks = thunks.items,
                 };
                 try self.dyn_vts.append(vt);
-                // Forward-declare the vtable object so earlier function bodies can
-                // reference it during dyn coercion (completed by emitDynArtifacts).
-                try self.protos.append(try self.fmt("static const {s} {s};", .{ vt_type, vt_c }));
             }
         }
     }
 
     fn emitDynArtifacts(self: *Self) !void {
         for (self.dyn_vts.items) |vt| {
+            if (!self.dyn_vt_used.contains(vt.vt_c)) continue;
             for (vt.thunks) |th| {
                 var out = Buf.init(self.alloc);
                 try out.writer().print("static {s} {s}(void* self", .{ th.ret_c, th.name });
@@ -2771,15 +2776,24 @@ const Self = struct {
     /// already substituted to concrete types, so the normal FnInfo/genFnBody
     /// path applies unchanged.
     fn makeInstFn(self: *Self, inst: *const types.Instantiation) !*FnInfo {
+        if (self.inst_fns.get(inst.mangled)) |existing| return existing;
         const fd = inst.fn_decl orelse
             return self.cgErr("E0901", .{}, "codegen: instantiation '{s}' has no fn_decl", .{inst.mangled});
-        const base = self.findAnyFnByName(inst.base_name);
-        const mod = if (base) |b| ModuleInput{
-            .name = b.module,
-            .path = b.module_path,
-            .file = self.opts.modules[0].file,
-        } else self.opts.modules[0];
-        const info = try self.makeFn(mod, fd, false, null);
+        // RFC-0007: generic method instantiation — base_name is
+        // "<aggregate-instance>.<method>", so it is emitted as a method whose
+        // `self` is the instantiated aggregate.
+        const dot = std.mem.indexOfScalar(u8, inst.base_name, '.');
+        const self_agg: ?[]const u8 = if (dot) |d| inst.base_name[0..d] else null;
+        const is_method = self_agg != null;
+        var mod = self.opts.modules[0];
+        if (self_agg) |sn| {
+            if (self.inst_aggs.get(sn)) |agg_i| {
+                mod = .{ .name = agg_i.module, .path = self.modulePathOf(agg_i.module), .file = self.opts.modules[0].file };
+            }
+        } else if (self.findAnyFnByName(inst.base_name)) |b| {
+            mod = .{ .name = b.module, .path = b.module_path, .file = self.opts.modules[0].file };
+        }
+        const info = try self.makeFn(mod, fd, is_method, self_agg);
         // RFC-0004 mangling: `id$i32` sanitizes to `id_i32`, which could alias a
         // user function `fn id_i32`. Dedicated `z_g_` prefix + uniqueness check
         // keeps instantiation symbols out of the user symbol namespace.
@@ -2862,8 +2876,8 @@ const Self = struct {
         if (self.program) |p| {
             for (p.instantiations.items) |*inst| {
                 if (inst.kind != .func) continue; // generic aggregates: E0500 (M2-3)
-                const info = try self.makeInstFn(inst);
                 if (self.inst_emitted.contains(inst.mangled)) continue;
+                const info = try self.makeInstFn(inst);
                 try self.inst_emitted.put(try self.alloc.dupe(u8, inst.mangled), {});
                 try self.genProto(info);
                 try inst_ready.append(info);
@@ -3078,6 +3092,17 @@ const Self = struct {
         const key = try self.fmt("{s}\x00{s}", .{ iface, tname });
         const vt = self.dyn_vt_names.get(key) orelse
             return self.cgErr("E0901", .{}, "codegen: no vtable was generated for `impl {s} for {s}`", .{ iface, tname });
+        if (!self.dyn_vt_used.contains(vt)) {
+            try self.dyn_vt_used.put(try self.alloc.dupe(u8, vt), {});
+            // Forward-declare the object now so this body may reference it; the
+            // definition is emitted by emitDynArtifacts at the end.
+            for (self.dyn_vts.items) |cand| {
+                if (std.mem.eql(u8, cand.vt_c, vt)) {
+                    try self.protos.append(try self.fmt("static const {s} {s};", .{ cand.vt_type_c, cand.vt_c }));
+                    break;
+                }
+            }
+        }
         const dyn_c = try self.ensureDyn(iface);
         return .{
             .text = try self.fmt("({s}){{ .ptr = (void*)({s}), .vt = &{s} }}", .{ dyn_c, v.text, vt }),
@@ -3353,7 +3378,7 @@ const Self = struct {
             .catch_expr => |x| return self.catchExpr(buf, e, x.operand, x.binding, x.handler, expect),
             .orelse_expr => |x| return self.orelseExpr(buf, e, x.operand, x.fallback, expect),
             .unwrap => |x| return self.unwrapExpr(buf, e, x.operand),
-            .builtin => |x| return self.maybeAutoTry(buf, try self.builtinExpr(buf, x.name, x.args, x.span, expect)),
+            .builtin => |x| return self.maybeAutoTry(buf, try self.builtinExpr(buf, x.name, x.args, x.type_arg, x.span, expect)),
             .if_expr => |x| return self.ifExpr(buf, x, expect),
             .match_expr => |x| return self.matchExpr(buf, x, expect),
             .block => |x| return self.blockValue(buf, x, expect, false),
@@ -4012,11 +4037,31 @@ const Self = struct {
         var agg: ?*AggInfo = null;
         // 1) Checker-resolved expression type (instance names are mangled).
         if (self.programTy(e)) |t| agg = self.aggForTy(t);
-        // 2) Expected type from the surrounding annotation/return type.
+        // 2) Explicit type arguments: `Box<i32> { ... }` (RFC-0007). The
+        // checker normally writes the instance type into expr_types; this is
+        // the fallback when only the literal carries type_args.
+        if (agg == null and e.* == .struct_init and e.struct_init.type_args.len > 0) {
+            const base_last = try self.lastPathComponent(type_name);
+            var mangled: []const u8 = base_last;
+            for (e.struct_init.type_args) |ta| {
+                mangled = try self.fmt("{s}${s}", .{ mangled, try self.mangleRef(ta) });
+            }
+            if (self.inst_aggs.get(mangled)) |a| {
+                agg = a;
+            } else if (self.program) |p| {
+                if (p.aggregates.get(mangled) != null) {
+                    return self.cgErr("E0901", ast.exprSpan(e), "codegen: generic aggregate instance '{s}' was not registered for emission (checker should add a Program.instantiation)", .{mangled});
+                }
+            }
+            if (agg == null) {
+                return self.cgErr("E0901", ast.exprSpan(e), "codegen: explicit type arguments on struct literal do not resolve to a known instance ('{s}')", .{mangled});
+            }
+        }
+        // 3) Expected type from the surrounding annotation/return type.
         if (agg == null) {
             if (expect) |t| agg = self.aggForTy(t);
         }
-        // 3) Fall back to the literal's name (non-generic structs only).
+        // 4) Fall back to the literal's name (non-generic structs only).
         if (agg == null) {
             const last = try self.lastPathComponent(type_name);
             if (self.inst_aggs.get(last)) |a| {
@@ -4751,7 +4796,7 @@ const Self = struct {
 
     // -- builtins -----------------------------------------------------------
 
-    fn builtinExpr(self: *Self, buf: *Buf, name: []const u8, args: []const *ast.Expr, span: diag.Span, expect: ?Ty) !Val {
+    fn builtinExpr(self: *Self, buf: *Buf, name: []const u8, args: []const *ast.Expr, type_arg: ?*const ast.TypeRef, span: diag.Span, expect: ?Ty) !Val {
         _ = expect;
         if (std.mem.eql(u8, name, "@print") or std.mem.eql(u8, name, "@println")) {
             if (args.len != 1) return self.cgErr("E0901", span, "codegen: {s} takes exactly 1 argument", .{name});
@@ -4821,6 +4866,12 @@ const Self = struct {
             }
         }
         if (std.mem.eql(u8, name, "@sizeOf")) {
+            // RFC-0007: `@sizeOf(Type)` — the parser hands us a TypeRef.
+            if (type_arg) |tr| {
+                const ty = try self.tyFromRef(tr);
+                const c = try self.cType(ty);
+                return .{ .text = try self.fmt("((size_t)sizeof({s}))", .{c}), .ty = usizeTy() };
+            }
             if (args.len != 1) return self.cgErr("E0901", span, "codegen: @sizeOf takes 1 argument", .{});
             // Type-name form: `@sizeOf(i32)`, `@sizeOf(Box<i32>)`, `@sizeOf(dyn Shape)`.
             if (args[0].* == .ident) {
@@ -5657,6 +5708,24 @@ const TestBuilder = struct {
 
     fn structInit(self: *TestBuilder, type_name: []const u8, fields: []const ast.FieldInit) *ast.Expr {
         return self.e(.{ .struct_init = .{ .type_name = type_name, .fields = fields, .span = .{} } });
+    }
+
+    fn structInitExplicit(self: *TestBuilder, type_name: []const u8, type_args: []const *ast.TypeRef, fields: []const ast.FieldInit) *ast.Expr {
+        return self.e(.{ .struct_init = .{ .type_name = type_name, .type_args = type_args, .fields = fields, .span = .{} } });
+    }
+
+    fn callExplicit(self: *TestBuilder, callee: *ast.Expr, type_args: []const *ast.TypeRef, args: []const *ast.Expr) *ast.Expr {
+        return self.e(.{ .call = .{ .callee = callee, .args = args, .type_args = type_args, .span = .{} } });
+    }
+
+    fn builtinTypeArg(self: *TestBuilder, name: []const u8, tr: *ast.TypeRef, args: []const *ast.Expr) *ast.Expr {
+        return self.e(.{ .builtin = .{ .name = name, .args = args, .type_arg = tr, .span = .{} } });
+    }
+
+    fn arrayTy(self: *TestBuilder, len: u64, elem: *ast.TypeRef) *ast.TypeRef {
+        const p = self.alloc.create(ast.TypeRef) catch unreachable;
+        p.* = .{ .array = .{ .len = len, .elem = elem } };
+        return p;
     }
 
     fn s(self: *TestBuilder, v: ast.Stmt) *ast.Stmt {
@@ -7040,6 +7109,32 @@ test "codegen: dyn dispatch (RFC-0006) — fat pointer, vtables, ?dyn, @sizeOf" 
         .{ .name = "d", .ty = t.namedTy("dyn Shape"), .span = .{} },
     }, &[_]*ast.FnDecl{});
 
+    // impl Shape for Square — never coerced to dyn, so no vtable may be emitted
+    // (§7.4; also avoids -Wunused-const-variable).
+    const sq_area = t.fnDeclPtr(
+        "area",
+        &[_]ast.Param{.{ .name = "self", .ty = t.ptrTy(t.namedTy("Square"), false), .is_self = true, .span = .{} }},
+        f64t,
+        t.block(&[_]*ast.Stmt{t.retStmt(t.binary(.mul, t.field(t.selfRef(), "s"), t.field(t.selfRef(), "s")))}, null),
+        &[_][]const u8{},
+    );
+    const sq_scale = t.fnDeclPtr(
+        "scale",
+        &[_]ast.Param{
+            .{ .name = "self", .ty = t.ptrTy(t.namedTy("Square"), true), .is_self = true, .span = .{} },
+            .{ .name = "k", .ty = f64t, .span = .{} },
+        },
+        null,
+        t.block(&[_]*ast.Stmt{
+            t.assignStmt(t.field(t.selfRef(), "s"), .assign, t.binary(.mul, t.field(t.selfRef(), "s"), t.ident("k"))),
+        }, null),
+        &[_][]const u8{},
+    );
+    const square_decl = t.structDecl("Square", &[_]ast.FieldDecl{
+        .{ .name = "s", .ty = f64t, .span = .{} },
+    }, &[_]*ast.FnDecl{});
+    const impl_square = t.implDecl("Shape", "Square", &[_]*ast.FnDecl{ sq_area, sq_scale });
+
     const impl_point = t.implDecl("Shape", "Point", &[_]*ast.FnDecl{ p_area, p_scale });
     const impl_circle = t.implDecl("Shape", "Circle", &[_]*ast.FnDecl{ c_area, c_scale });
 
@@ -7058,6 +7153,10 @@ test "codegen: dyn dispatch (RFC-0006) — fat pointer, vtables, ?dyn, @sizeOf" 
     try prog.impls.append(.{ .interface = "Shape", .target = "Point", .methods = &[_]types.ImplMethod{
         .{ .name = "area", .fn_key = "Point.area" },
         .{ .name = "scale", .fn_key = "Point.scale" },
+    } });
+    try prog.impls.append(.{ .interface = "Shape", .target = "Square", .methods = &[_]types.ImplMethod{
+        .{ .name = "area", .fn_key = "Square.area" },
+        .{ .name = "scale", .fn_key = "Square.scale" },
     } });
     try prog.impls.append(.{ .interface = "Shape", .target = "Circle", .methods = &[_]types.ImplMethod{
         .{ .name = "area", .fn_key = "Circle.area" },
@@ -7120,8 +7219,10 @@ test "codegen: dyn dispatch (RFC-0006) — fat pointer, vtables, ?dyn, @sizeOf" 
         .{ .interface_decl = other_iface },
         .{ .struct_decl = point_decl },
         .{ .struct_decl = circle_decl },
+        .{ .struct_decl = square_decl },
         .{ .struct_decl = holder_decl },
         .{ .impl_decl = impl_point },
+        .{ .impl_decl = impl_square },
         .{ .impl_decl = impl_circle },
         .{ .fn_decl = idyn },
         .{ .fn_decl = main },
@@ -7146,9 +7247,169 @@ test "codegen: dyn dispatch (RFC-0006) — fat pointer, vtables, ?dyn, @sizeOf" 
     // §7.4: interface "Other" not used behind dyn -> no dyn/vtable code.
     try testing.expect(std.mem.indexOf(u8, c, "z_dyn_Other") == null);
     try testing.expect(std.mem.indexOf(u8, c, "z_vt_Other") == null);
+    // Used-only: Square implements Shape but is never coerced -> no vtable/thunk.
+    try testing.expect(std.mem.indexOf(u8, c, "z_vt_Shape_Square") == null);
+    try testing.expect(std.mem.indexOf(u8, c, "z_vt_Shape_Circle") != null);
 
     // dyn parameters/returns and dyn struct fields lower to the same fat pointer.
     try testing.expect(std.mem.indexOf(u8, c, "z_dyn_Shape z_idyn(z_dyn_Shape d)") != null);
     try testing.expect(std.mem.indexOf(u8, c, "z_dyn_Shape d;") != null); // Holder field
     try t.compileRun(c, "25\n100\n4\n100\n100\n100\n16\n");
+}
+
+
+test "codegen: RFC-0007 explicit type args — @sizeOf(Type), explicit init, turbofish dedupe, generic method" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+
+    var ctx = try types.TypeCtx.init(t.alloc);
+    const i32_id = try ctx.add(.{ .int = .{ .bits = 32, .signed = true } });
+    const str_id = try ctx.add(.str);
+    _ = try ctx.add(.void);
+    const box_i32_id = try ctx.add(.{ .named = "Box$i32" });
+    const self_ptr_i32 = try ctx.add(.{ .ptr = .{ .child = box_i32_id, .mutable = false } });
+    var prog = types.Program.init(t.alloc, &ctx);
+
+    const f64t = t.namedTy("f64");
+    // interface Shape { fn area(self: &Self) -> f64; } — used only for @sizeOf(dyn Shape).
+    const if_area = t.fnDeclPtr(
+        "area",
+        &[_]ast.Param{.{ .name = "self", .ty = t.ptrTy(t.namedTy("Self"), false), .is_self = true, .span = .{} }},
+        f64t,
+        t.block(&[_]*ast.Stmt{}, null),
+        &[_][]const u8{},
+    );
+    if_area.body = null;
+    const shape_iface = t.ifaceDecl("Shape", &[_]*ast.FnDecl{if_area});
+    const shape_info = try t.alloc.create(types.InterfaceInfo);
+    var shape_methods = std.StringHashMap(*const ast.FnDecl).init(t.alloc);
+    try shape_methods.put("area", if_area);
+    shape_info.* = .{ .name = "Shape", .methods = shape_methods, .method_names = &[_][]const u8{"area"} };
+    try prog.interfaces.put("Shape", shape_info);
+    try prog.dyn_interfaces.put("Shape", {});
+
+    // ---- generic Box<T> with a *generic method* with<U> (must not be emitted
+    // as a plain aggregate method: it is monomorphized separately).
+    const with_tmpl = t.fnDeclPtr(
+        "with",
+        &[_]ast.Param{
+            .{ .name = "self", .ty = t.ptrTy(t.namedTy("Box"), false), .is_self = true, .span = .{} },
+            .{ .name = "other", .ty = t.namedTy("U"), .span = .{} },
+        },
+        t.namedTy("U"),
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("other"))}, null),
+        &[_][]const u8{},
+    );
+    with_tmpl.generics = &[_]ast.GenericParam{.{ .name = "U" }};
+    const box_decl = t.structDecl("Box", &[_]ast.FieldDecl{
+        .{ .name = "value", .ty = t.namedTy("T"), .span = .{} },
+    }, &[_]*ast.FnDecl{with_tmpl});
+    box_decl.generics = &[_]ast.GenericParam{.{ .name = "T" }};
+    try prog.aggregates.put("Box$i32", try t.aggInfo("Box$i32", &[_]types.FieldInfo{
+        .{ .name = "value", .ty = i32_id, .public = true },
+    }, &[_]TestMethod{
+        .{ .name = "with", .decl = with_tmpl },
+    }));
+
+    // ---- instantiated method clone: Box$i32.with$str
+    const with_str = t.fnDeclPtr(
+        "with",
+        &[_]ast.Param{
+            .{ .name = "self", .ty = t.ptrTy(t.namedTy("Box$i32"), false), .is_self = true, .span = .{} },
+            .{ .name = "other", .ty = t.namedTy("str"), .span = .{} },
+        },
+        t.namedTy("str"),
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("other"))}, null),
+        &[_][]const u8{},
+    );
+    try prog.fn_sigs.put("Box$i32.with$str", .{
+        .name = "Box$i32.with$str",
+        .params = &[_]types.ParamInfo{
+            .{ .name = "self", .ty = self_ptr_i32, .mutable = false },
+            .{ .name = "other", .ty = str_id, .mutable = false },
+        },
+        .ret = str_id,
+        .decl = with_str,
+    });
+
+    // ---- generic fn id<T>(x: T) -> T with its i32 instance (turbofish + inferred)
+    const id_tmpl = t.fnDeclPtr(
+        "id",
+        &[_]ast.Param{.{ .name = "x", .ty = t.namedTy("T"), .span = .{} }},
+        t.namedTy("T"),
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("x"))}, null),
+        &[_][]const u8{},
+    );
+    id_tmpl.generics = &[_]ast.GenericParam{.{ .name = "T" }};
+    const id_i32 = t.fnDeclPtr(
+        "id",
+        &[_]ast.Param{.{ .name = "x", .ty = t.namedTy("i32"), .span = .{} }},
+        t.namedTy("i32"),
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("x"))}, null),
+        &[_][]const u8{},
+    );
+    try prog.fn_sigs.put("id$i32", .{
+        .name = "id$i32",
+        .params = &[_]types.ParamInfo{.{ .name = "x", .ty = i32_id, .mutable = false }},
+        .ret = i32_id,
+        .decl = id_i32,
+    });
+
+    try prog.instantiations.append(.{ .base_name = "Box", .kind = .aggregate, .type_args = &[_]types.TypeId{i32_id}, .type_names = &[_][]const u8{"i32"}, .mangled = "Box$i32", .struct_decl = box_decl });
+    try prog.instantiations.append(.{ .base_name = "Box$i32.with", .kind = .func, .type_args = &[_]types.TypeId{ i32_id, str_id }, .type_names = &[_][]const u8{ "i32", "str" }, .mangled = "Box$i32.with$str", .fn_decl = with_str });
+    try prog.instantiations.append(.{ .base_name = "id", .kind = .func, .type_args = &[_]types.TypeId{i32_id}, .type_names = &[_][]const u8{"i32"}, .mangled = "id$i32", .fn_decl = id_i32 });
+
+    // ---- main
+    const b_ident = t.ident("b");
+    const id1 = t.callExplicit(t.ident("id"), &[_]*ast.TypeRef{t.namedTy("i32")}, &[_]*ast.Expr{t.intLit("5")});
+    const id2 = t.call(t.ident("id"), &[_]*ast.Expr{t.intLit("6")});
+    try prog.call_mangled.put(id1, "id$i32");
+    try prog.call_mangled.put(id2, "id$i32");
+    const with_call = t.call(t.field(b_ident, "with"), &[_]*ast.Expr{t.strLit("x")});
+    try prog.call_mangled.put(with_call, "Box$i32.with$str");
+    const main_body = t.block(&[_]*ast.Stmt{
+        // Explicit type arguments on the literal, no expected type (RFC-0007).
+        t.letStmt("b", null, t.structInitExplicit("Box", &[_]*ast.TypeRef{t.namedTy("i32")}, &[_]ast.FieldInit{
+            .{ .name = "value", .value = t.intLit("7"), .span = .{} },
+        }), true),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.field(b_ident, "value"), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{with_call})),
+        // @sizeOf(type_arg): scalar, array, dyn fat pointer.
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.builtinTypeArg("@sizeOf", t.namedTy("i32"), &[_]*ast.Expr{}), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.builtinTypeArg("@sizeOf", t.arrayTy(16, t.namedTy("i32")), &[_]*ast.Expr{}), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.builtinTypeArg("@sizeOf", t.namedTy("dyn Shape"), &[_]*ast.Expr{}), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        // Turbofish and inferred calls share the same mangled instance.
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(id1, t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(id2, t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+    }, null);
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, main_body, &[_][]const u8{});
+    const f = t.file(&[_]ast.Item{
+        .{ .interface_decl = shape_iface },
+        .{ .fn_decl = id_tmpl },
+        .{ .fn_decl = main },
+    });
+
+    const c = try t.emitProgramWithProgram(f, &prog);
+    // @sizeOf(type_arg) lowers through cType.
+    try testing.expect(std.mem.indexOf(u8, c, "sizeof(int32_t)") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "sizeof(za16_") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "sizeof(z_dyn_Shape)") != null);
+    // Explicit struct init resolves the instance type without an annotation.
+    try testing.expect(std.mem.indexOf(u8, c, "(z_g_Box_i32){.value = 7}") != null);
+    // Turbofish and inferred calls use one shared C instance: 1 proto + 1 def + 2 calls.
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, c, "z_g_id_i32("));
+    // Generic method instantiation: C name sanitizes '.' / '$' to '_'.
+    try testing.expect(std.mem.indexOf(u8, c, "z_g_Box_i32_with_str(") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "z_g_Box_i32_with_str(&(") != null);
+    // The generic base declaration itself must not be emitted.
+    try testing.expect(std.mem.indexOf(u8, c, "struct z_Box {") == null);
+
+    try t.compileRun(c, "7\nx\n4\n64\n16\n5\n6\n");
 }

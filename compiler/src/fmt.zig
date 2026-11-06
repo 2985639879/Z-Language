@@ -480,7 +480,7 @@ const Formatter = struct {
 
         if (cur == .l_paren) {
             return switch (prev) {
-                .ident, .r_paren, .r_bracket, .kw_self, .dot_question, .gt => false,
+                .ident, .r_paren, .r_bracket, .kw_self, .dot_question, .gt, .gt_gt => false,
                 else => true,
             };
         }
@@ -512,7 +512,7 @@ const Formatter = struct {
             self.inline_depth == 0 and
             !direct_struct_field and
             self.paren_depth + self.bracket_depth + self.angle_depth > 0 and
-            !isCloser(t.tag))
+            !isCloser(t.tag) and !noWrapBefore(t.tag))
         {
             const need_sep = self.needsSpace(t.tag);
             const projected = self.continuationLevel() * 4 + self.line_width +
@@ -562,7 +562,7 @@ const Formatter = struct {
                 if (self.line_first_tag == .hash and self.bracket_depth == 0) try self.endLine();
             },
             .lt => {
-                const generic = self.angle_depth > 0 or isGenericOpen(self.toks, i);
+                const generic = self.angle_depth > 0 or angleRole(self.toks, i) == .generic;
                 if (generic) self.angle_depth += 1;
                 try self.emitToken(t, false);
             },
@@ -930,7 +930,7 @@ const Formatter = struct {
 
     fn isStructInitBrace(self: *Formatter, open_i: usize) bool {
         const prev = self.prev orelse return false;
-        if (prev != .ident and prev != .gt and prev != .kw_self_type) return false;
+        if (prev != .ident and prev != .gt and prev != .gt_gt and prev != .kw_self_type) return false;
         if (self.prev_prev) |pp| {
             switch (pp) {
                 .kw_if, .kw_while, .kw_for, .kw_match, .kw_else => return false,
@@ -1293,41 +1293,104 @@ const Formatter = struct {
     }
 };
 
-/// Heuristic: is this `<` the start of a generic argument list rather than a
-/// comparison?
-fn isGenericOpen(toks: []const token.Token, i: usize) bool {
-    var depth: i32 = 0;
-    var j = i;
-    while (j < toks.len) : (j += 1) {
+const AngleRole = enum { comparison, generic };
+
+/// RFC-0007 turbofish / explicit struct-init classification, identical to
+/// `parser.zig`'s `turbofishKind`:
+///   1. `<` is byte-adjacent to the previous token,
+///   2. a `<`/`>` balanced scan (splitting `>>`) reaches depth 0,
+///   3. the closing `>` is followed (after layout newlines) by `(` or `{`.
+const TurbofishKind = enum { none, call, init };
+
+fn turbofishKind(toks: []const token.Token, i: usize) TurbofishKind {
+    if (i == 0) return .none;
+    const prev = toks[i - 1];
+    if (@as(usize, prev.offset) + prev.text.len != @as(usize, toks[i].offset)) return .none;
+    var depth: i32 = 1;
+    var j: usize = i + 1;
+    const limit = @min(toks.len, i + 512);
+    while (j < limit) : (j += 1) {
         switch (toks[j].tag) {
+            .newline => continue,
+            .lt => depth += 1,
+            .gt => depth -= 1,
+            .gt_gt => depth -= 2,
+            .lt_lt, .lt_lt_eq, .gt_eq, .gt_gt_eq, .l_brace, .r_brace, .semicolon, .eof => return .none,
+            else => {},
+        }
+        if (depth <= 0) {
+            if (depth != 0) return .none;
+            var k = j + 1;
+            while (k < toks.len and toks[k].tag == .newline) k += 1;
+            if (k >= toks.len) return .none;
+            return switch (toks[k].tag) {
+                .l_paren => .call,
+                .l_brace => .init,
+                else => .none,
+            };
+        }
+    }
+    return .none;
+}
+
+/// Type-context generic argument list (annotations, return types, nested type
+/// arguments, `@sizeOf(Type)`).  `(`/`{` after the closing `>` are deliberately
+/// *not* accepted here: those require the RFC-0007 adjacency rule above, so a
+/// spaced `a < b > (c)` is never mistaken for a type-argument list.
+fn isTypeArgsOpen(toks: []const token.Token, i: usize) bool {
+    if (i == 0) return false;
+    switch (toks[i - 1].tag) {
+        .ident, .kw_self_type, .gt, .gt_gt, .r_bracket => {},
+        else => return false,
+    }
+    var depth: i32 = 0;
+    var j: usize = i;
+    const limit = @min(toks.len, i + 512);
+    while (j < limit) : (j += 1) {
+        switch (toks[j].tag) {
+            .newline => continue,
             .lt => depth += 1,
             .gt => {
                 depth -= 1;
-                if (depth == 0) return genericCloseFollows(toks, j + 1);
+                if (depth == 0) return typeArgsCloseFollows(toks, j + 1);
             },
             .gt_gt => {
                 depth -= 2;
-                if (depth <= 0) return genericCloseFollows(toks, j + 1);
+                if (depth == 0) return typeArgsCloseFollows(toks, j + 1);
+                if (depth < 0) return false;
             },
-            .ident, .kw_self_type, .kw_self, .kw_mut, .kw_const => {},
-            .comma, .dot, .colon, .arrow, .question, .amp, .star => {},
+            .ident, .kw_self_type, .kw_self, .kw_mut, .kw_const, .kw_dyn, .kw_fn => {},
+            .comma, .dot, .colon, .arrow, .question, .bang, .amp, .star, .int_lit => {},
             .l_bracket, .r_bracket, .l_paren, .r_paren => {},
             else => return false,
         }
-        if (toks[j].tag == .newline or toks[j].tag == .eof) return false;
     }
     return false;
 }
 
-fn genericCloseFollows(toks: []const token.Token, from: usize) bool {
+fn typeArgsCloseFollows(toks: []const token.Token, from: usize) bool {
     var j = from;
-    while (j < toks.len and isComment(toks[j].tag)) : (j += 1) {}
-    if (j >= toks.len) return false;
+    while (j < toks.len and (toks[j].tag == .newline or isComment(toks[j].tag))) : (j += 1) {}
+    if (j >= toks.len) return true;
     return switch (toks[j].tag) {
-        .l_paren, .l_brace, .l_bracket, .r_paren, .r_bracket, .comma, .colon => true,
-        .question, .bang, .arrow, .eq, .dot, .lt, .gt, .gt_gt => true,
-        .newline, .semicolon, .eof => true,
-        .kw_as => true,
+        .arrow, .eq, .colon, .comma, .r_paren, .r_bracket, .r_brace => true,
+        .question, .bang, .dot, .lt, .gt, .gt_gt => true,
+        .semicolon, .eof, .kw_as => true,
+        else => false,
+    };
+}
+
+fn angleRole(toks: []const token.Token, i: usize) AngleRole {
+    if (turbofishKind(toks, i) != .none) return .generic;
+    if (isTypeArgsOpen(toks, i)) return .generic;
+    return .comparison;
+}
+
+/// Line breaks before these tokens would change how the code parses
+/// (`callee<T>(`, `Type<T> {`, and `<` type arguments must stay adjacent).
+fn noWrapBefore(t: token.Tag) bool {
+    return switch (t) {
+        .lt, .l_paren, .l_brace => true,
         else => false,
     };
 }
@@ -2184,4 +2247,338 @@ test "fmt: struct init in call arguments does not wrap mid-field" {
     const out = try expectStable(a, src);
     try testing.expectEqual(@as(usize, 0), try parseErrorCount(a, out));
     try testing.expect(std.mem.indexOf(u8, out, "});") != null);
+}
+
+// ---------------------------------------------------------------------------
+// RFC-0007: turbofish / explicit struct init / `@sizeOf(Type)` formatting.
+// The `<` disambiguation must mirror `parser.zig` exactly: a spaced
+// `a < b > (c)` stays a comparison.
+// ---------------------------------------------------------------------------
+
+test "fmt: turbofish type arguments are tight" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try expectStable(a,
+        \\fn main() -> !void {
+        \\    let a = make<i32>();
+        \\    let b = make<Box<i32>, str>();
+        \\    let c = nested<Box<Box<i32>>>(x);
+        \\    let d = pair< A, B >(1, 2);
+        \\}
+        \\
+    );
+    try testing.expect(std.mem.indexOf(u8, out, "let a = make<i32>();") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let b = make<Box<i32>, str>();") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let c = nested<Box<Box<i32>>>(x);") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let d = pair<A, B>(1, 2);") != null);
+}
+
+test "fmt: explicit struct init with type arguments" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try expectStable(a,
+        \\fn main() -> !void {
+        \\    let b = Box<i32> { value: 7 };
+        \\    let p = Pair<str, i32>{first:"x",second:1};
+        \\    let q = Nested<Box<str>> { inner: Box<str> { value: "y" } };
+        \\    let r: Box<i32> = Box<i32>{value:7};
+        \\}
+        \\
+    );
+    try testing.expect(std.mem.indexOf(u8, out, "let b = Box<i32> { value: 7 };") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let p = Pair<str, i32> { first: \"x\", second: 1 };") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let q = Nested<Box<str>> { inner: Box<str> { value: \"y\" } };") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let r: Box<i32> = Box<i32> { value: 7 };") != null);
+    // Long explicit init expands like any struct initializer, keeping `,`/`;`.
+    const long = try expectStable(a,
+        \\fn main() -> !void {
+        \\    let p = Pair<str, List<i32>> { first: "a very long first field value for wrapping", second: 2000000000, third: 3000000000 };
+        \\}
+        \\
+    );
+    try testing.expect(std.mem.indexOf(u8, long, "let p = Pair<str, List<i32>> {\n") != null);
+    try testing.expect(std.mem.indexOf(u8, long, "    };\n") != null);
+    try testing.expectEqual(@as(usize, 0), try parseErrorCount(a, long));
+}
+
+test "fmt: @sizeOf type arguments format like types" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try expectStable(a,
+        \\fn main() -> !void {
+        \\    let n = @sizeOf(i32);
+        \\    let d = @sizeOf(dyn Shape);
+        \\    let p = @sizeOf(Point);
+        \\    let s = @sizeOf([16]i32);
+        \\    let m = @sizeOf(Map<str, List<i32>>);
+        \\    let q = @sizeOf(?T);
+        \\    let x = @sizeOf(v);
+        \\}
+        \\
+    );
+    try testing.expect(std.mem.indexOf(u8, out, "let n = @sizeOf(i32);") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let d = @sizeOf(dyn Shape);") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let p = @sizeOf(Point);") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let s = @sizeOf([16]i32);") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let m = @sizeOf(Map<str, List<i32>>);") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let q = @sizeOf(?T);") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let x = @sizeOf(v);") != null);
+    try testing.expectEqual(@as(usize, 0), try parseErrorCount(a, out));
+}
+
+test "fmt: '<' comparison is not misjudged as type arguments (RFC-0007)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try expectStable(a,
+        \\fn main() -> !void {
+        \\    let a = 1<2;
+        \\    let b = 3 < 4;
+        \\    let c = x<y and z>w;
+        \\    let d = f < T > (x);
+        \\    let e = a<b;
+        \\}
+        \\
+    );
+    try testing.expect(std.mem.indexOf(u8, out, "let a = 1 < 2;") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let b = 3 < 4;") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let c = x < y and z > w;") != null);
+    // Spaced `< T > (` is a comparison chain for the parser; fmt must not
+    // rewrite it into turbofish.
+    try testing.expect(std.mem.indexOf(u8, out, "let d = f < T >(x);") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "f<T>") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "let e = a < b;") != null);
+}
+
+test "fmt: type arguments in annotations/return types stay tight" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try expectStable(a,
+        \\fn f(x: List<i32>, y: Map<str, List<T>>) -> Pair<str, i32> {
+        \\    return Pair<str, i32>{first:"x",second:1};
+        \\}
+        \\
+    );
+    try testing.expect(std.mem.indexOf(u8, out, "(x: List<i32>, y: Map<str, List<T>>) -> Pair<str, i32> {") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "return Pair<str, i32> { first: \"x\", second: 1 };") != null);
+    try testing.expectEqual(@as(usize, 0), try parseErrorCount(a, out));
+}
+
+test "fmt: generic method turbofish" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try expectStable(a,
+        \\fn main() -> !void {
+        \\    let b = Box<i32> { value: 1 };
+        \\    let s = b.with<str>("x");
+        \\    let t = b.with("y");
+        \\}
+        \\
+    );
+    try testing.expect(std.mem.indexOf(u8, out, "let s = b.with<str>(\"x\");") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "let t = b.with(\"y\");") != null);
+    try testing.expectEqual(@as(usize, 0), try parseErrorCount(a, out));
+}
+
+// -- RFC-0007 property matrix ------------------------------------------------
+
+fn buildTypeArgList(alloc: Allocator, count: usize, depth: usize, wide: bool) ![]const u8 {
+    var buf = std.ArrayList(u8).init(alloc);
+    try buf.appendSlice("<");
+    var idx: usize = 0;
+    while (idx < count) : (idx += 1) {
+        if (idx != 0) try buf.appendSlice(", ");
+        const base = if (wide) "VeryLongGenericTypeNameForFmtMatrix" else switch (idx % 4) {
+            0 => "i32",
+            1 => "str",
+            2 => "Point",
+            else => "bool",
+        };
+        var d: usize = 0;
+        while (d < depth) : (d += 1) {
+            try buf.appendSlice("Box<");
+        }
+        try buf.appendSlice(base);
+        d = 0;
+        while (d < depth) : (d += 1) try buf.append('>');
+    }
+    try buf.appendSlice(">");
+    return buf.toOwnedSlice();
+}
+
+const RfcCtx = enum { let_plain, let_typed, ret, call_arg, if_branch, match_arm, nested_block, tail_expr, trailing_comment };
+
+fn wrapRfcContext(alloc: Allocator, ctx: RfcCtx, expr: []const u8) ![]const u8 {
+    const header =
+        \\struct Box<T> { value: T }
+        \\struct Pair<A, B> { first: A, second: B }
+        \\struct Point { x: f64, y: f64 }
+        \\fn make<T>() -> T { return 0; }
+        \\fn id<T>(x: T) -> T { return x; }
+        \\
+    ;
+    var buf = std.ArrayList(u8).init(alloc);
+    try buf.appendSlice(header);
+    switch (ctx) {
+        .let_plain => {
+            try buf.appendSlice("fn run() -> void {\n    let v = ");
+            try buf.appendSlice(expr);
+            try buf.appendSlice(";\n    let q = 1;\n}\n");
+        },
+        .let_typed => {
+            try buf.appendSlice("fn run() -> void {\n    let v: i32 = ");
+            try buf.appendSlice(expr);
+            try buf.appendSlice(";\n}\n");
+        },
+        .ret => {
+            try buf.appendSlice("fn run() -> i32 {\n    return ");
+            try buf.appendSlice(expr);
+            try buf.appendSlice(";\n}\n");
+        },
+        .call_arg => {
+            try buf.appendSlice("fn take<T>(x: T) -> T { return x; }\nfn run() -> void {\n    let v = take(");
+            try buf.appendSlice(expr);
+            try buf.appendSlice(");\n}\n");
+        },
+        .if_branch => {
+            try buf.appendSlice("fn run(c: bool) -> void {\n    if (c) {\n        let v = ");
+            try buf.appendSlice(expr);
+            try buf.appendSlice(";\n    } else {\n        let q = 2;\n    }\n}\n");
+        },
+        .match_arm => {
+            try buf.appendSlice("enum Op { add, sub }\nfn run(op: Op) -> i32 {\n    return match op {\n        .add => ");
+            try buf.appendSlice(expr);
+            try buf.appendSlice(",\n        .sub => 0,\n    };\n}\n");
+        },
+        .nested_block => {
+            try buf.appendSlice("fn run() -> void {\n    {\n        let v = ");
+            try buf.appendSlice(expr);
+            try buf.appendSlice(";\n    }\n}\n");
+        },
+        .tail_expr => {
+            try buf.appendSlice("fn run() -> i32 {\n    ");
+            try buf.appendSlice(expr);
+            try buf.appendSlice("\n}\n");
+        },
+        .trailing_comment => {
+            try buf.appendSlice("fn run() -> void {\n    let v = ");
+            try buf.appendSlice(expr);
+            try buf.appendSlice("; // trailing comment\n}\n");
+        },
+    }
+    return buf.toOwnedSlice();
+}
+
+fn buildExplicitInit(alloc: Allocator, type_args: []const u8, fields: usize, sep: FieldSep, wide: bool) ![]const u8 {
+    var buf = std.ArrayList(u8).init(alloc);
+    try buf.appendSlice("Pair");
+    try buf.appendSlice(type_args);
+    try buf.appendSlice(" { ");
+    var idx: usize = 0;
+    while (idx < fields) : (idx += 1) {
+        if (idx != 0) {
+            switch (sep) {
+                .commas, .trailing_comma => try buf.appendSlice(", "),
+                .newlines => try buf.append('\n'),
+                .mixed => {
+                    if (idx % 2 == 0) try buf.appendSlice(", ") else try buf.append('\n');
+                },
+            }
+        }
+        if (idx % 2 == 0) {
+            try buf.appendSlice("first: ");
+            try buf.appendSlice(if (wide) "\"a very long first field value to force layout wrapping in the matrix\"" else "\"x\"");
+            try buf.append(' ');
+        } else {
+            try buf.appendSlice("second: ");
+            if (wide) try buf.appendSlice("2000000000000000000 ") else try buf.appendSlice("1 ");
+        }
+    }
+    if (sep == .trailing_comma) try buf.appendSlice(",");
+    try buf.appendSlice("}");
+    return buf.toOwnedSlice();
+}
+
+fn buildSizeOfType(variant: usize) []const u8 {
+    return switch (variant % 7) {
+        0 => "i32",
+        1 => "dyn Shape",
+        2 => "Point",
+        3 => "[16]i32",
+        4 => "Map<str, List<i32>>",
+        5 => "?T",
+        else => "*mut u8",
+    };
+}
+
+test "fmt: RFC-0007 explicit type args never break parsing (property matrix)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const contexts = [_]RfcCtx{
+        .let_plain, .let_typed, .ret,        .call_arg, .if_branch,
+        .match_arm, .nested_block, .tail_expr, .trailing_comment,
+    };
+    var cases: usize = 0;
+
+    // 1) turbofish calls: type-arg count x nesting depth x width x context.
+    var count: usize = 1;
+    while (count <= 4) : (count += 1) {
+        var depth: usize = 0;
+        while (depth <= 2) : (depth += 1) {
+            for ([_]bool{ false, true }) |wide| {
+                for (contexts) |ctx| {
+                    const targs = try buildTypeArgList(a, count, depth, wide);
+                    const expr = try std.fmt.allocPrint(a, "make{s}()", .{targs});
+                    const src = try wrapRfcContext(a, ctx, expr);
+                    if (try parseErrorCount(a, src) != 0) continue;
+                    cases += 1;
+                    const formatted = try fmtForTest(a, src);
+                    try testing.expectEqual(@as(usize, 0), try parseErrorCount(a, formatted));
+                    try testing.expectEqualStrings(formatted, try fmtForTest(a, formatted));
+                }
+            }
+        }
+    }
+
+    // 2) explicit struct init: field count x separator style x wide x context.
+    var fields: usize = 1;
+    while (fields <= 6) : (fields += 1) {
+        for ([_]FieldSep{ .commas, .newlines, .mixed, .trailing_comma }) |sep| {
+            for ([_]bool{ false, true }) |wide| {
+                for (contexts) |ctx| {
+                    const targs = try buildTypeArgList(a, 2, 1, false);
+                    const init = try buildExplicitInit(a, targs, fields, sep, wide);
+                    const src = try wrapRfcContext(a, ctx, init);
+                    if (try parseErrorCount(a, src) != 0) continue;
+                    cases += 1;
+                    const formatted = try fmtForTest(a, src);
+                    try testing.expectEqual(@as(usize, 0), try parseErrorCount(a, formatted));
+                    try testing.expectEqualStrings(formatted, try fmtForTest(a, formatted));
+                }
+            }
+        }
+    }
+
+    // 3) `@sizeOf(Type)` variants in the same contexts.
+    var variant: usize = 0;
+    while (variant < 7) : (variant += 1) {
+        for (contexts) |ctx| {
+            const ty = buildSizeOfType(variant);
+            const expr = try std.fmt.allocPrint(a, "@sizeOf({s})", .{ty});
+            const src = try wrapRfcContext(a, ctx, expr);
+            if (try parseErrorCount(a, src) != 0) continue;
+            cases += 1;
+            const formatted = try fmtForTest(a, src);
+            try testing.expectEqual(@as(usize, 0), try parseErrorCount(a, formatted));
+            try testing.expectEqualStrings(formatted, try fmtForTest(a, formatted));
+        }
+    }
+
+    try testing.expect(cases >= 400);
 }

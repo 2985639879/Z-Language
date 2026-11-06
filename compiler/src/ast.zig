@@ -165,10 +165,22 @@ pub const Expr = union(enum) {
     field: struct { obj: *Expr, name: []const u8, span: Span },
     index: struct { obj: *Expr, index: *Expr, span: Span },
     slice_expr: struct { obj: *Expr, start: ?*Expr, end: ?*Expr, span: Span },
-    call: struct { callee: *Expr, args: []const *Expr, span: Span },
+    call: struct {
+        callee: *Expr,
+        args: []const *Expr,
+        /// Turbofish / explicit type arguments: `f<i32>(x)` (RFC-0007).
+        type_args: []const *TypeRef = &.{},
+        span: Span,
+    },
     unary: struct { op: UnaryOp, operand: *Expr, span: Span },
     binary: struct { op: BinaryOp, lhs: *Expr, rhs: *Expr, span: Span },
-    struct_init: struct { type_name: []const u8, fields: []const FieldInit, span: Span },
+    struct_init: struct {
+        type_name: []const u8,
+        /// Explicit type arguments: `Box<i32> { ... }` (RFC-0007).
+        type_args: []const *TypeRef = &.{},
+        fields: []const FieldInit,
+        span: Span,
+    },
     /// Array literal: `[3]i32{1,2,3}`, `[_]i32{...}` or `[3]i32{ a, b, c }`.
     /// `ty` is null only for `[_]T{...}` with elided element type (not M1).
     array_lit: struct { ty: ?*TypeRef, elems: []const *Expr, span: Span },
@@ -180,7 +192,13 @@ pub const Expr = union(enum) {
     catch_expr: struct { operand: *Expr, binding: ?[]const u8, handler: *Expr, span: Span },
     orelse_expr: struct { operand: *Expr, fallback: *Expr, span: Span },
     unwrap: struct { operand: *Expr, span: Span }, // `x.?`
-    builtin: struct { name: []const u8, args: []const *Expr, span: Span }, // `@print(...)`
+    builtin: struct {
+        name: []const u8,
+        args: []const *Expr,
+        /// Type argument for builtins that take a type: `@sizeOf(T)` (RFC-0007).
+        type_arg: ?*TypeRef = null,
+        span: Span,
+    },
     if_expr: *IfExpr,
     match_expr: *MatchExpr,
     block: *Block,
