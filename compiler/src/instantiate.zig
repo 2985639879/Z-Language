@@ -1,0 +1,775 @@
+//! AST monomorphization: deep-clone a generic function body with its type
+//! parameters substituted by concrete type references (RFC-0004, §5.4).
+//!
+//! OWNER: frontend teammate. Contract: `ast.zig` / `types.zig`.
+//!
+//! The clone lives in the compiler arena and is immutable afterwards; the
+//! checker re-checks the clone (with no substitution context) so that every
+//! monomorphization has its own AST nodes -> own `Program.expr_types` entries.
+//!
+//! Design notes:
+//!  * `Env.typeRef(t)` substitutes every `named{name ∈ params, args == []}`
+//!    with a **fresh deep clone** of the matching concrete type argument and
+//!    recursively substitutes inside all composite type forms
+//!    (`slice`/`many_ptr`/`array`/`inferred_array`/`optional`/`error_union`/
+//!    `error_set_union`/`ptr`/`raw_ptr`/`func`/`named.args`).
+//!  * `Env.fnDecl(decl, new_name)` returns a completely fresh `ast.FnDecl`:
+//!    every `Expr`/`Stmt`/`Block`/`Pattern`/`FieldInit`/`IfExpr`/`MatchExpr`
+//!    node is newly allocated, `name = new_name`, `generics = &.{}`, and
+//!    `params`/`ret`/body types are substituted. `visibility`, `is_extern`,
+//!    `attrs` and `span` are preserved.
+//!  * The input AST is never mutated and owns no memory of the clone. The only
+//!    values shared with the input are immutable `[]const u8` slices (names,
+//!    literal text, decoded string bytes) and `Span` structs; AST *nodes* and
+//!    node arrays are never aliased.
+//!  * Allocation failure is reported as Zig errors (the caller typically uses
+//!    an arena allocator, so no manual freeing is needed).
+
+const std = @import("std");
+const ast = @import("ast.zig");
+
+/// The clone only ever fails on allocation (callers normally use an arena).
+const AllocError = std.mem.Allocator.Error;
+
+/// Substitution environment: `params[i]` is replaced by `args[i]`.
+pub const Env = struct {
+    alloc: std.mem.Allocator,
+    params: []const []const u8,
+    args: []const *ast.TypeRef,
+
+    pub fn init(alloc: std.mem.Allocator, params: []const []const u8, args: []const *ast.TypeRef) Env {
+        return .{ .alloc = alloc, .params = params, .args = args };
+    }
+
+    fn lookupParam(self: *const Env, name: []const u8) ?*const ast.TypeRef {
+        for (self.params, 0..) |p, i| {
+            if (std.mem.eql(u8, p, name)) {
+                if (i >= self.args.len) return null; // defensive: malformed env
+                return self.args[i];
+            }
+        }
+        return null;
+    }
+
+    /// Substitute `t`, returning an arena-allocated clone.
+    pub fn typeRef(self: *Env, t: *const ast.TypeRef) AllocError!*ast.TypeRef {
+        // A bare generic parameter (`T`, no arguments) is replaced by a fresh
+        // clone of the concrete type argument.
+        if (t.* == .named and t.named.args.len == 0) {
+            if (self.lookupParam(t.named.name)) |arg| return self.groundClone(arg);
+        }
+        const out = try self.alloc.create(ast.TypeRef);
+        out.* = switch (t.*) {
+            .named => |n| blk: {
+                const args = try self.alloc.alloc(*ast.TypeRef, n.args.len);
+                for (n.args, 0..) |a, i| args[i] = try self.typeRef(a);
+                break :blk .{ .named = .{ .name = n.name, .args = args } };
+            },
+            .slice => |c| .{ .slice = try self.typeRef(c) },
+            .many_ptr => |c| .{ .many_ptr = try self.typeRef(c) },
+            .array => |a| .{ .array = .{ .len = a.len, .elem = try self.typeRef(a.elem) } },
+            .inferred_array => |c| .{ .inferred_array = try self.typeRef(c) },
+            .optional => |c| .{ .optional = try self.typeRef(c) },
+            .error_union => |c| .{ .error_union = try self.typeRef(c) },
+            .error_set_union => |x| .{
+                .error_set_union = .{ .set = x.set, .payload = try self.typeRef(x.payload) },
+            },
+            .ptr => |x| .{ .ptr = .{ .child = try self.typeRef(x.child), .mutable = x.mutable } },
+            .raw_ptr => |x| .{ .raw_ptr = .{ .child = try self.typeRef(x.child), .mutable = x.mutable } },
+            .func => |f| blk: {
+                const params = try self.alloc.alloc(*ast.TypeRef, f.params.len);
+                for (f.params, 0..) |pa, i| params[i] = try self.typeRef(pa);
+                break :blk .{
+                    .func = .{
+                        .params = params,
+                        .ret = if (f.ret) |r| try self.typeRef(r) else null,
+                    },
+                };
+            },
+        };
+        return out;
+    }
+
+    /// Deep clone without substitution. Used for concrete type arguments (which
+    /// are ground types produced by `TypeCtx.typeToRef`) so that different
+    /// instantiations never share a `*ast.TypeRef`.
+    fn groundClone(self: *Env, t: *const ast.TypeRef) AllocError!*ast.TypeRef {
+        const out = try self.alloc.create(ast.TypeRef);
+        out.* = switch (t.*) {
+            .named => |n| blk: {
+                const args = try self.alloc.alloc(*ast.TypeRef, n.args.len);
+                for (n.args, 0..) |a, i| args[i] = try self.groundClone(a);
+                break :blk .{ .named = .{ .name = n.name, .args = args } };
+            },
+            .slice => |c| .{ .slice = try self.groundClone(c) },
+            .many_ptr => |c| .{ .many_ptr = try self.groundClone(c) },
+            .array => |a| .{ .array = .{ .len = a.len, .elem = try self.groundClone(a.elem) } },
+            .inferred_array => |c| .{ .inferred_array = try self.groundClone(c) },
+            .optional => |c| .{ .optional = try self.groundClone(c) },
+            .error_union => |c| .{ .error_union = try self.groundClone(c) },
+            .error_set_union => |x| .{
+                .error_set_union = .{ .set = x.set, .payload = try self.groundClone(x.payload) },
+            },
+            .ptr => |x| .{ .ptr = .{ .child = try self.groundClone(x.child), .mutable = x.mutable } },
+            .raw_ptr => |x| .{ .raw_ptr = .{ .child = try self.groundClone(x.child), .mutable = x.mutable } },
+            .func => |f| blk: {
+                const params = try self.alloc.alloc(*ast.TypeRef, f.params.len);
+                for (f.params, 0..) |pa, i| params[i] = try self.groundClone(pa);
+                break :blk .{
+                    .func = .{
+                        .params = params,
+                        .ret = if (f.ret) |r| try self.groundClone(r) else null,
+                    },
+                };
+            },
+        };
+        return out;
+    }
+
+    /// Deep-clone `decl` with substitutions applied and renamed to `new_name`.
+    ///
+    /// `generics` is cleared because the clone is fully monomorphic. The input
+    /// `decl` is not modified. Returns a fresh `*ast.FnDecl` from `self.alloc`.
+    pub fn fnDecl(self: *Env, decl: *const ast.FnDecl, new_name: []const u8) AllocError!*ast.FnDecl {
+        const params = try self.alloc.alloc(ast.Param, decl.params.len);
+        for (decl.params, 0..) |p, i| {
+            params[i] = .{
+                .name = p.name,
+                .ty = try self.typeRef(p.ty),
+                .is_mut = p.is_mut,
+                .is_self = p.is_self,
+                .span = p.span,
+            };
+        }
+        const attrs = try self.alloc.alloc([]const u8, decl.attrs.len);
+        for (decl.attrs, 0..) |a, i| attrs[i] = a;
+        const out = try self.alloc.create(ast.FnDecl);
+        out.* = .{
+            .name = new_name,
+            .params = params,
+            .ret = if (decl.ret) |r| try self.typeRef(r) else null,
+            .body = if (decl.body) |b| try self.block(b) else null,
+            .visibility = decl.visibility,
+            .generics = &.{}, // monomorphized: no generic parameters remain
+            .is_extern = decl.is_extern,
+            .attrs = attrs,
+            .span = decl.span,
+        };
+        return out;
+    }
+
+    // ---- expression / statement / block cloning ---------------------------
+
+    fn exprList(self: *Env, elems: []const *ast.Expr) AllocError![]const *ast.Expr {
+        const out = try self.alloc.alloc(*ast.Expr, elems.len);
+        for (elems, 0..) |e, i| out[i] = try self.expr(e);
+        return out;
+    }
+
+    fn fieldInits(self: *Env, fields: []const ast.FieldInit) AllocError![]const ast.FieldInit {
+        const out = try self.alloc.alloc(ast.FieldInit, fields.len);
+        for (fields, 0..) |f, i| {
+            out[i] = .{ .name = f.name, .value = try self.expr(f.value), .span = f.span };
+        }
+        return out;
+    }
+
+    fn expr(self: *Env, e: *const ast.Expr) AllocError!*ast.Expr {
+        const out = try self.alloc.create(ast.Expr);
+        out.* = switch (e.*) {
+            .int_lit => |x| .{ .int_lit = x },
+            .float_lit => |x| .{ .float_lit = x },
+            .string_lit => |x| .{ .string_lit = x },
+            .char_lit => |x| .{ .char_lit = x },
+            .bool_lit => |x| .{ .bool_lit = x },
+            .null_lit => |x| .{ .null_lit = x },
+            .ident => |x| .{ .ident = x },
+            .self_ref => |x| .{ .self_ref = x },
+            .field => |x| .{ .field = .{ .obj = try self.expr(x.obj), .name = x.name, .span = x.span } },
+            .index => |x| .{ .index = .{
+                .obj = try self.expr(x.obj),
+                .index = try self.expr(x.index),
+                .span = x.span,
+            } },
+            .slice_expr => |x| .{ .slice_expr = .{
+                .obj = try self.expr(x.obj),
+                .start = if (x.start) |s| try self.expr(s) else null,
+                .end = if (x.end) |en| try self.expr(en) else null,
+                .span = x.span,
+            } },
+            .call => |x| .{ .call = .{
+                .callee = try self.expr(x.callee),
+                .args = try self.exprList(x.args),
+                .span = x.span,
+            } },
+            .unary => |x| .{ .unary = .{
+                .op = x.op,
+                .operand = try self.expr(x.operand),
+                .span = x.span,
+            } },
+            .binary => |x| .{ .binary = .{
+                .op = x.op,
+                .lhs = try self.expr(x.lhs),
+                .rhs = try self.expr(x.rhs),
+                .span = x.span,
+            } },
+            .struct_init => |x| .{ .struct_init = .{
+                .type_name = x.type_name,
+                .fields = try self.fieldInits(x.fields),
+                .span = x.span,
+            } },
+            .array_lit => |x| .{ .array_lit = .{
+                .ty = if (x.ty) |ty| try self.typeRef(ty) else null,
+                .elems = try self.exprList(x.elems),
+                .span = x.span,
+            } },
+            .enum_lit => |x| .{ .enum_lit = .{
+                .name = x.name,
+                .payload = if (x.payload) |p| try self.expr(p) else null,
+                .span = x.span,
+            } },
+            .cast => |x| .{ .cast = .{
+                .operand = try self.expr(x.operand),
+                .ty = try self.typeRef(x.ty),
+                .span = x.span,
+            } },
+            .try_expr => |x| .{ .try_expr = .{ .operand = try self.expr(x.operand), .span = x.span } },
+            .try_block => |x| .{ .try_block = .{
+                .block = try self.block(x.block),
+                .error_set = x.error_set,
+                .span = x.span,
+            } },
+            .catch_expr => |x| .{ .catch_expr = .{
+                .operand = try self.expr(x.operand),
+                .binding = x.binding,
+                .handler = try self.expr(x.handler),
+                .span = x.span,
+            } },
+            .orelse_expr => |x| .{ .orelse_expr = .{
+                .operand = try self.expr(x.operand),
+                .fallback = try self.expr(x.fallback),
+                .span = x.span,
+            } },
+            .unwrap => |x| .{ .unwrap = .{ .operand = try self.expr(x.operand), .span = x.span } },
+            .builtin => |x| .{ .builtin = .{
+                .name = x.name,
+                .args = try self.exprList(x.args),
+                .span = x.span,
+            } },
+            .if_expr => |x| .{ .if_expr = try self.ifExpr(x) },
+            .match_expr => |x| .{ .match_expr = try self.matchExpr(x) },
+            .block => |x| .{ .block = try self.block(x) },
+            .unsafe_block => |x| .{ .unsafe_block = .{ .block = try self.block(x.block), .span = x.span } },
+        };
+        return out;
+    }
+
+    fn ifExpr(self: *Env, x: *const ast.IfExpr) AllocError!*ast.IfExpr {
+        const branches = try self.alloc.alloc(ast.IfExpr.Branch, x.branches.len);
+        for (x.branches, 0..) |b, i| {
+            branches[i] = .{
+                .cond = try self.expr(b.cond),
+                .capture = b.capture,
+                .then = try self.block(b.then),
+            };
+        }
+        const out = try self.alloc.create(ast.IfExpr);
+        out.* = .{
+            .branches = branches,
+            .else_block = if (x.else_block) |b| try self.block(b) else null,
+            .span = x.span,
+        };
+        return out;
+    }
+
+    fn matchExpr(self: *Env, x: *const ast.MatchExpr) AllocError!*ast.MatchExpr {
+        const arms = try self.alloc.alloc(ast.MatchExpr.Arm, x.arms.len);
+        for (x.arms, 0..) |a, i| {
+            // `Pattern` contains no AST nodes; a value copy is a full clone.
+            arms[i] = .{ .pattern = a.pattern, .body = try self.block(a.body) };
+        }
+        const out = try self.alloc.create(ast.MatchExpr);
+        out.* = .{
+            .subject = try self.expr(x.subject),
+            .arms = arms,
+            .span = x.span,
+        };
+        return out;
+    }
+
+    fn block(self: *Env, b: *const ast.Block) AllocError!*ast.Block {
+        const stmts = try self.alloc.alloc(*ast.Stmt, b.stmts.len);
+        for (b.stmts, 0..) |s, i| stmts[i] = try self.stmt(s);
+        const out = try self.alloc.create(ast.Block);
+        out.* = .{
+            .stmts = stmts,
+            .tail = if (b.tail) |t| try self.expr(t) else null,
+            .span = b.span,
+        };
+        return out;
+    }
+
+    fn stmt(self: *Env, s: *const ast.Stmt) AllocError!*ast.Stmt {
+        const out = try self.alloc.create(ast.Stmt);
+        out.* = switch (s.*) {
+            .let_decl => |x| .{ .let_decl = .{
+                .name = x.name,
+                .ty = if (x.ty) |t| try self.typeRef(t) else null,
+                .init = if (x.init) |e| try self.expr(e) else null,
+                .is_var = x.is_var,
+                .span = x.span,
+            } },
+            .expr_stmt => |x| .{ .expr_stmt = .{ .expr = try self.expr(x.expr), .span = x.span } },
+            .assign => |x| .{ .assign = .{
+                .target = try self.expr(x.target),
+                .op = x.op,
+                .value = try self.expr(x.value),
+                .span = x.span,
+            } },
+            .return_stmt => |x| .{ .return_stmt = .{
+                .value = if (x.value) |e| try self.expr(e) else null,
+                .span = x.span,
+            } },
+            .break_stmt => |x| .{ .break_stmt = x },
+            .continue_stmt => |x| .{ .continue_stmt = x },
+            .defer_stmt => |x| .{ .defer_stmt = .{ .body = try self.stmt(x.body), .span = x.span } },
+            .while_stmt => |x| .{ .while_stmt = .{
+                .cond = try self.expr(x.cond),
+                .body = try self.block(x.body),
+                .span = x.span,
+            } },
+            .for_stmt => |x| .{ .for_stmt = .{
+                .binding = x.binding,
+                .iter = try self.expr(x.iter),
+                .body = try self.block(x.body),
+                .span = x.span,
+            } },
+            .block_stmt => |x| .{ .block_stmt = .{ .block = try self.block(x.block), .span = x.span } },
+        };
+        return out;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+const diag = @import("diag.zig");
+const parser = @import("parser.zig");
+
+fn parseFirstFn(alloc: std.mem.Allocator, src: []const u8, bag: *diag.DiagBag) !*ast.FnDecl {
+    const file = try parser.parseFile(alloc, src, bag);
+    for (file.items) |item| {
+        if (item == .fn_decl) return item.fn_decl;
+    }
+    return error.NoFunctionInSnippet;
+}
+
+fn namedType(alloc: std.mem.Allocator, name: []const u8) !*ast.TypeRef {
+    const t = try alloc.create(ast.TypeRef);
+    t.* = .{ .named = .{ .name = name } };
+    return t;
+}
+
+fn namedName(t: *const ast.TypeRef) []const u8 {
+    return t.named.name;
+}
+
+fn ptrDiff(a: anytype, b: @TypeOf(a)) bool {
+    return @intFromPtr(a) != @intFromPtr(b);
+}
+
+fn findLet(block: *const ast.Block, name: []const u8) *ast.Stmt {
+    for (block.stmts) |s| {
+        if (s.* == .let_decl and std.mem.eql(u8, s.let_decl.name, name)) return s;
+    }
+    unreachable;
+}
+
+test "instantiate: typeRef substitutes a generic param with a fresh clone" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const f = try parseFirstFn(alloc,
+        \\fn id<T>(x: T) -> T {
+        \\    return x;
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+
+    const i32_ref = try namedType(alloc, "i32");
+    var params = [_][]const u8{"T"};
+    var args = [_]*ast.TypeRef{i32_ref};
+    var env = Env.init(alloc, &params, &args);
+
+    const t1 = try env.typeRef(f.params[0].ty);
+    const t2 = try env.typeRef(f.params[0].ty);
+    try testing.expect(t1.* == .named);
+    try testing.expectEqualStrings("i32", namedName(t1));
+    // Freshly allocated nodes: neither aliases the input nor the type argument.
+    try testing.expect(ptrDiff(t1, f.params[0].ty));
+    try testing.expect(ptrDiff(t1, i32_ref));
+    try testing.expect(ptrDiff(t1, t2));
+    // Input AST is untouched.
+    try testing.expectEqualStrings("T", namedName(f.params[0].ty));
+
+    // A name that is not a generic parameter is cloned verbatim.
+    const widget = try env.typeRef(f.ret.?); // T -> i32 as well (sanity)
+    try testing.expectEqualStrings("i32", namedName(widget));
+}
+
+test "instantiate: fnDecl deep-clones, renames, strips generics; input untouched" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const f = try parseFirstFn(alloc,
+        \\fn id<T>(x: T) -> T {
+        \\    return x;
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+
+    const i32_ref = try namedType(alloc, "i32");
+    var params = [_][]const u8{"T"};
+    var args = [_]*ast.TypeRef{i32_ref};
+    var env = Env.init(alloc, &params, &args);
+    const clone = try env.fnDecl(f, "id$i32");
+
+    // Naming / generics.
+    try testing.expectEqualStrings("id$i32", clone.name);
+    try testing.expectEqualStrings("id", f.name);
+    try testing.expectEqual(@as(usize, 0), clone.generics.len);
+    try testing.expectEqual(@as(usize, 1), f.generics.len);
+
+    // No node alias anywhere in the cloned tree.
+    try testing.expect(ptrDiff(clone, f));
+    try testing.expect(ptrDiff(clone.params.ptr, f.params.ptr));
+    try testing.expect(ptrDiff(clone.params[0].ty, f.params[0].ty));
+    try testing.expect(ptrDiff(clone.ret.?, f.ret.?));
+    try testing.expect(ptrDiff(clone.body.?, f.body.?));
+    try testing.expect(ptrDiff(clone.body.?.stmts.ptr, f.body.?.stmts.ptr));
+    try testing.expect(ptrDiff(clone.body.?.stmts[0], f.body.?.stmts[0]));
+    try testing.expect(ptrDiff(clone.body.?.stmts[0].return_stmt.value.?, f.body.?.stmts[0].return_stmt.value.?));
+
+    // Substitution applied to params and return type.
+    try testing.expectEqualStrings("i32", namedName(clone.params[0].ty));
+    try testing.expectEqualStrings("i32", namedName(clone.ret.?));
+    // ... while the input stays generic.
+    try testing.expectEqualStrings("T", namedName(f.params[0].ty));
+    try testing.expectEqualStrings("T", namedName(f.ret.?));
+    try testing.expectEqualStrings("x", clone.params[0].name);
+}
+
+test "instantiate: two instantiations are independent; input unchanged" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const f = try parseFirstFn(alloc,
+        \\fn id<T>(x: T) -> T {
+        \\    return x;
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+
+    const i32_ref = try namedType(alloc, "i32");
+    const str_ref = try namedType(alloc, "str");
+    var p1 = [_][]const u8{"T"};
+    var a1 = [_]*ast.TypeRef{i32_ref};
+    var p2 = [_][]const u8{"T"};
+    var a2 = [_]*ast.TypeRef{str_ref};
+    var env_i32 = Env.init(alloc, &p1, &a1);
+    var env_str = Env.init(alloc, &p2, &a2);
+
+    const c_i32 = try env_i32.fnDecl(f, "id$i32");
+    const c_str = try env_str.fnDecl(f, "id$str");
+
+    try testing.expectEqualStrings("i32", namedName(c_i32.params[0].ty));
+    try testing.expectEqualStrings("str", namedName(c_str.params[0].ty));
+    try testing.expect(ptrDiff(c_i32.params[0].ty, c_str.params[0].ty));
+    try testing.expect(ptrDiff(c_i32.body.?, c_str.body.?));
+    try testing.expect(ptrDiff(c_i32.body.?.stmts[0], c_str.body.?.stmts[0]));
+    try testing.expectEqualStrings("id$i32", c_i32.name);
+    try testing.expectEqualStrings("id$str", c_str.name);
+
+    // Creating the second clone did not modify the first or the original.
+    try testing.expectEqualStrings("i32", namedName(c_i32.params[0].ty));
+    try testing.expectEqualStrings("T", namedName(f.params[0].ty));
+}
+
+test "instantiate: nested type forms are substituted recursively" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const f = try parseFirstFn(alloc,
+        \\fn nested<T>(
+        \\    a: []T,
+        \\    b: ?T,
+        \\    c: !T,
+        \\    d: [3]T,
+        \\    e: &T,
+        \\    f: *mut T,
+        \\    g: Pair<str, T>,
+        \\    h: fn (T) -> T,
+        \\    i: E!T,
+        \\    j: Widget,
+        \\) -> void {
+        \\    return;
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 10), f.params.len);
+
+    const i32_ref = try namedType(alloc, "i32");
+    var params = [_][]const u8{"T"};
+    var args = [_]*ast.TypeRef{i32_ref};
+    var env = Env.init(alloc, &params, &args);
+    const clone = try env.fnDecl(f, "nested$i32");
+    const p = clone.params;
+
+    try testing.expect(p[0].ty.* == .slice);
+    try testing.expectEqualStrings("i32", namedName(p[0].ty.slice));
+    try testing.expect(p[1].ty.* == .optional);
+    try testing.expectEqualStrings("i32", namedName(p[1].ty.optional));
+    try testing.expect(p[2].ty.* == .error_union);
+    try testing.expectEqualStrings("i32", namedName(p[2].ty.error_union));
+    try testing.expect(p[3].ty.* == .array and p[3].ty.array.len == 3);
+    try testing.expectEqualStrings("i32", namedName(p[3].ty.array.elem));
+    try testing.expect(p[4].ty.* == .ptr and !p[4].ty.ptr.mutable);
+    try testing.expectEqualStrings("i32", namedName(p[4].ty.ptr.child));
+    try testing.expect(p[5].ty.* == .raw_ptr and p[5].ty.raw_ptr.mutable);
+    try testing.expectEqualStrings("i32", namedName(p[5].ty.raw_ptr.child));
+    try testing.expect(p[6].ty.* == .named);
+    try testing.expectEqualStrings("Pair", namedName(p[6].ty));
+    try testing.expectEqual(@as(usize, 2), p[6].ty.named.args.len);
+    try testing.expectEqualStrings("str", namedName(p[6].ty.named.args[0]));
+    try testing.expectEqualStrings("i32", namedName(p[6].ty.named.args[1]));
+    try testing.expect(p[7].ty.* == .func);
+    try testing.expectEqualStrings("i32", namedName(p[7].ty.func.params[0]));
+    try testing.expectEqualStrings("i32", namedName(p[7].ty.func.ret.?));
+    try testing.expect(p[8].ty.* == .error_set_union);
+    try testing.expectEqualStrings("E", p[8].ty.error_set_union.set);
+    try testing.expectEqualStrings("i32", namedName(p[8].ty.error_set_union.payload));
+    // Non-parameter names are preserved verbatim.
+    try testing.expectEqualStrings("Widget", namedName(p[9].ty));
+
+    // Composite nodes are fresh clones (no alias with the input).
+    try testing.expect(ptrDiff(p[0].ty, f.params[0].ty));
+    try testing.expect(ptrDiff(p[0].ty.slice, f.params[0].ty.slice));
+    try testing.expect(ptrDiff(p[6].ty.named.args.ptr, f.params[6].ty.named.args.ptr));
+    try testing.expect(ptrDiff(p[7].ty.func.params.ptr, f.params[7].ty.func.params.ptr));
+    // Input AST still says T everywhere.
+    try testing.expectEqualStrings("T", namedName(f.params[0].ty.slice));
+    try testing.expectEqualStrings("T", namedName(f.params[8].ty.error_set_union.payload));
+}
+
+test "instantiate: body deep clone covers all statement/expression kinds" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const f = try parseFirstFn(alloc,
+        \\fn rich<T>(x: T, n: i32, arr: []T) -> T {
+        \\    var y = x;
+        \\    let a = [2]T{x, x};
+        \\    let p = Point { px: n, py: n };
+        \\    let c = n as i64;
+        \\    let r = maybe catch 0;
+        \\    let o = maybe orelse x;
+        \\    let u = x.?;
+        \\    let b = @len(arr);
+        \\    let v = arr[0];
+        \\    let w = arr[0..1];
+        \\    let fld = p.px;
+        \\    let e = .add;
+        \\    let s = "hi";
+        \\    let ch = 'a';
+        \\    let bt = true;
+        \\    let z = null;
+        \\    let fl = 1.5;
+        \\    let tb = try { helper(x); };
+        \\    if (n > 0) { y = x; } else { y = x; }
+        \\    while (n > 0) { break; }
+        \\    for item in arr { y = item; }
+        \\    match n { 0 => { return x; } else => { return x; } }
+        \\    defer cleanup();
+        \\    unsafe { y = x; }
+        \\    return y;
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+
+    const i32_ref = try namedType(alloc, "i32");
+    var params = [_][]const u8{"T"};
+    var args = [_]*ast.TypeRef{i32_ref};
+    var env = Env.init(alloc, &params, &args);
+    const clone = try env.fnDecl(f, "rich$i32");
+    const orig_body = f.body.?;
+    const body = clone.body.?;
+    try testing.expectEqual(orig_body.stmts.len, body.stmts.len);
+
+    // Every statement node (and every nested block) is a fresh allocation.
+    for (orig_body.stmts, body.stmts) |orig_s, new_s| {
+        try testing.expect(ptrDiff(orig_s, new_s));
+    }
+
+    // array_lit: type `[2]T` substituted to `[2]i32`, elements cloned.
+    const a_orig = findLet(orig_body, "a").let_decl.init.?;
+    const a_new = findLet(body, "a").let_decl.init.?;
+    try testing.expect(a_new.* == .array_lit and a_new.array_lit.ty != null);
+    try testing.expectEqual(@as(u64, 2), a_new.array_lit.ty.?.array.len);
+    try testing.expectEqualStrings("i32", namedName(a_new.array_lit.ty.?.array.elem));
+    try testing.expectEqual(@as(usize, 2), a_new.array_lit.elems.len);
+    try testing.expect(ptrDiff(a_new.array_lit.elems.ptr, a_orig.array_lit.elems.ptr));
+    try testing.expect(ptrDiff(a_new.array_lit.elems[0], a_orig.array_lit.elems[0]));
+    try testing.expectEqualStrings("T", namedName(a_orig.array_lit.ty.?.array.elem));
+
+    // struct_init fields are cloned.
+    const p_orig = findLet(orig_body, "p").let_decl.init.?;
+    const p_new = findLet(body, "p").let_decl.init.?;
+    try testing.expect(p_new.* == .struct_init);
+    try testing.expectEqual(@as(usize, 2), p_new.struct_init.fields.len);
+    try testing.expect(ptrDiff(p_new.struct_init.fields.ptr, p_orig.struct_init.fields.ptr));
+    try testing.expect(ptrDiff(p_new.struct_init.fields[0].value, p_orig.struct_init.fields[0].value));
+
+    // cast target type substituted/cloned.
+    const c_new = findLet(body, "c").let_decl.init.?;
+    try testing.expect(c_new.* == .cast);
+    try testing.expectEqualStrings("i64", namedName(c_new.cast.ty));
+    // catch / orelse / unwrap / builtin / index / slice / field / enum_lit kept.
+    try testing.expect(findLet(body, "r").let_decl.init.?.* == .catch_expr);
+    try testing.expect(findLet(body, "o").let_decl.init.?.* == .orelse_expr);
+    try testing.expect(findLet(body, "u").let_decl.init.?.* == .unwrap);
+    try testing.expect(findLet(body, "b").let_decl.init.?.* == .builtin);
+    try testing.expect(findLet(body, "v").let_decl.init.?.* == .index);
+    try testing.expect(findLet(body, "w").let_decl.init.?.* == .slice_expr);
+    try testing.expect(findLet(body, "fld").let_decl.init.?.* == .field);
+    try testing.expect(findLet(body, "e").let_decl.init.?.* == .enum_lit);
+    try testing.expect(findLet(body, "tb").let_decl.init.?.* == .try_block);
+
+    // Control-flow statements: blocks/branches/arms are fresh clones too.
+    var saw_if = false;
+    var saw_match = false;
+    var saw_unsafe = false;
+    for (body.stmts, orig_body.stmts) |new_s, orig_s| {
+        if (new_s.* == .expr_stmt) {
+            switch (new_s.expr_stmt.expr.*) {
+                .if_expr => |x| {
+                    saw_if = true;
+                    try testing.expect(ptrDiff(x, orig_s.expr_stmt.expr.if_expr));
+                    try testing.expectEqual(@as(usize, 1), x.branches.len);
+                    try testing.expect(ptrDiff(x.branches.ptr, orig_s.expr_stmt.expr.if_expr.branches.ptr));
+                    try testing.expect(ptrDiff(x.branches[0].cond, orig_s.expr_stmt.expr.if_expr.branches[0].cond));
+                    try testing.expect(ptrDiff(x.branches[0].then, orig_s.expr_stmt.expr.if_expr.branches[0].then));
+                    try testing.expect(x.else_block != null);
+                },
+                .match_expr => |x| {
+                    saw_match = true;
+                    try testing.expectEqual(@as(usize, 2), x.arms.len);
+                    try testing.expect(ptrDiff(x.arms.ptr, orig_s.expr_stmt.expr.match_expr.arms.ptr));
+                    try testing.expect(ptrDiff(x.arms[0].body, orig_s.expr_stmt.expr.match_expr.arms[0].body));
+                },
+                .unsafe_block => |x| {
+                    saw_unsafe = true;
+                    try testing.expect(ptrDiff(x.block, orig_s.expr_stmt.expr.unsafe_block.block));
+                },
+                else => {},
+            }
+        }
+    }
+    try testing.expect(saw_if and saw_match and saw_unsafe);
+}
+
+test "instantiate: call expressions inside the body are cloned" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const f = try parseFirstFn(alloc,
+        \\fn caller<T>(x: T, n: i32) -> T {
+        \\    let z = helper(x, n);
+        \\    let w = other(z, x);
+        \\    return z;
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+
+    const i32_ref = try namedType(alloc, "i32");
+    var params = [_][]const u8{"T"};
+    var args = [_]*ast.TypeRef{i32_ref};
+    var env = Env.init(alloc, &params, &args);
+    const clone = try env.fnDecl(f, "caller$i32");
+    const orig_z = findLet(f.body.?, "z").let_decl.init.?;
+    const new_z = findLet(clone.body.?, "z").let_decl.init.?;
+    try testing.expect(new_z.* == .call and orig_z.* == .call);
+    try testing.expect(ptrDiff(new_z.call.callee, orig_z.call.callee));
+    try testing.expectEqual(@as(usize, 2), new_z.call.args.len);
+    try testing.expect(ptrDiff(new_z.call.args.ptr, orig_z.call.args.ptr));
+    for (new_z.call.args, orig_z.call.args) |new_arg, orig_arg| {
+        try testing.expect(ptrDiff(new_arg, orig_arg));
+    }
+    // A nested call (inside expression position) is cloned as well.
+    const orig_w = findLet(f.body.?, "w").let_decl.init.?;
+    const new_w = findLet(clone.body.?, "w").let_decl.init.?;
+    try testing.expect(new_w.* == .call);
+    try testing.expect(ptrDiff(new_w.call.args[0], orig_w.call.args[0]));
+}
+
+test "instantiate: attrs/visibility/is_extern/span preserved; extern has no body" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const f = try parseFirstFn(alloc,
+        \\#[test]
+        \\pub extern fn raw<T>(p: T) -> T;
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expect(f.is_extern and f.body == null);
+
+    const i32_ref = try namedType(alloc, "i32");
+    var params = [_][]const u8{"T"};
+    var args = [_]*ast.TypeRef{i32_ref};
+    var env = Env.init(alloc, &params, &args);
+    const clone = try env.fnDecl(f, "raw$i32");
+    try testing.expect(clone.is_extern);
+    try testing.expect(clone.body == null);
+    try testing.expectEqual(ast.Visibility.public, clone.visibility);
+    try testing.expect(clone.isTest());
+    try testing.expectEqual(@as(usize, 1), clone.attrs.len);
+    try testing.expectEqualStrings("test", clone.attrs[0]);
+    try testing.expectEqual(f.span.line, clone.span.line);
+    try testing.expectEqualStrings("i32", namedName(clone.params[0].ty));
+    try testing.expectEqualStrings("i32", namedName(clone.ret.?));
+}
+
+test "instantiate: multiple generic params + unmatched names preserved" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const f = try parseFirstFn(alloc,
+        \\fn pair<A, B>(a: A, b: B) -> Map<A, B> {
+        \\    return undefined;
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+
+    const i32_ref = try namedType(alloc, "i32");
+    const str_ref = try namedType(alloc, "str");
+    var params = [_][]const u8{ "A", "B" };
+    var args = [_]*ast.TypeRef{ i32_ref, str_ref };
+    var env = Env.init(alloc, &params, &args);
+    const clone = try env.fnDecl(f, "pair$i32$str");
+    try testing.expectEqualStrings("i32", namedName(clone.params[0].ty));
+    try testing.expectEqualStrings("str", namedName(clone.params[1].ty));
+    const ret = clone.ret.?;
+    try testing.expect(ret.* == .named and std.mem.eql(u8, ret.named.name, "Map"));
+    try testing.expectEqual(@as(usize, 2), ret.named.args.len);
+    try testing.expectEqualStrings("i32", namedName(ret.named.args[0]));
+    try testing.expectEqualStrings("str", namedName(ret.named.args[1]));
+}

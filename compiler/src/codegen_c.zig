@@ -272,6 +272,14 @@ const Self = struct {
     aliases: std.StringHashMap([]const u8), // "module\0alias" -> target module
     error_codes: std.StringHashMap(u32),
     error_list: std.ArrayList(ErrEntry),
+    /// RFC-0004: mangled instantiation name -> generated FnInfo (codegen view).
+    inst_fns: std.StringHashMap(*FnInfo),
+    /// Dedup: mangled instantiations already emitted (one C function each).
+    inst_emitted: std.StringHashMap(void),
+    /// All C symbol names claimed so far (functions/methods/aggregates/enums/
+    /// consts). Monomorphized clones get a `z_g_` prefix and a unique suffix
+    /// when sanitize() would otherwise collide with a user symbol.
+    used_c_names: std.StringHashMap(void),
     next_error_code: u32 = 1,
 
     // emitted artefacts (assembled at the end, dependency ordered)
@@ -317,6 +325,9 @@ const Self = struct {
             .aliases = std.StringHashMap([]const u8).init(alloc),
             .error_codes = std.StringHashMap(u32).init(alloc),
             .error_list = std.ArrayList(ErrEntry).init(alloc),
+            .inst_fns = std.StringHashMap(*FnInfo).init(alloc),
+            .inst_emitted = std.StringHashMap(void).init(alloc),
+            .used_c_names = std.StringHashMap(void).init(alloc),
             .units = std.ArrayList([]const u8).init(alloc),
             .unit_names = std.StringHashMap(void).init(alloc),
             .unit_in_progress = std.StringHashMap(void).init(alloc),
@@ -696,6 +707,7 @@ const Self = struct {
         }
         // Pass 3: deterministic, readable C names.
         try self.finalizeFnNames();
+        try self.registerUsedNames();
         for (self.agg_order.items) |agg| {
             try self.agg_forward.append(agg.c_name);
         }
@@ -1341,6 +1353,95 @@ const Self = struct {
         return Ty.void;
     }
 
+    // -- RFC-0004: generic monomorphization ---------------------------------
+
+    /// Record every C symbol name that is already assigned, so monomorphized
+    /// clones can never alias a user function/method/aggregate/enum/const.
+    fn registerUsedNames(self: *Self) !void {
+        var fit = self.fn_by_mod.iterator();
+        while (fit.next()) |entry| {
+            const f = entry.value_ptr.*;
+            if (f.c_name.len != 0) try self.used_c_names.put(f.c_name, {});
+        }
+        for (self.agg_order.items) |agg| {
+            try self.used_c_names.put(agg.c_name, {});
+            var mit = agg.methods.iterator();
+            while (mit.next()) |entry| {
+                const f = entry.value_ptr.*;
+                if (f.c_name.len != 0) try self.used_c_names.put(f.c_name, {});
+            }
+        }
+        for (self.enum_order.items) |en| {
+            try self.used_c_names.put(en.c_name, {});
+            try self.used_c_names.put(en.tag_c, {});
+        }
+        var cit = self.consts.iterator();
+        while (cit.next()) |entry| {
+            try self.used_c_names.put(entry.value_ptr.*.c_name, {});
+        }
+    }
+
+    /// Claim `base` if free, else deterministically suffix `_2`, `_3`, ...
+    fn uniqueCName(self: *Self, base: []const u8) ![]const u8 {
+        if (!self.used_c_names.contains(base)) {
+            try self.used_c_names.put(try self.alloc.dupe(u8, base), {});
+            return self.alloc.dupe(u8, base);
+        }
+        var n: u32 = 2;
+        while (true) : (n += 1) {
+            const cand = try self.fmt("{s}_{d}", .{ base, n });
+            if (!self.used_c_names.contains(cand)) {
+                try self.used_c_names.put(cand, {});
+                return cand;
+            }
+        }
+    }
+
+    /// Look up any top-level function by source name (used to inherit the
+    /// module/#line context for a monomorphized clone).
+    fn findAnyFnByName(self: *Self, name: []const u8) ?*FnInfo {
+        if (self.fn_by_name.get(name)) |list| {
+            for (list.items) |f| {
+                if (!f.is_method) return f;
+            }
+        }
+        return null;
+    }
+
+    /// Build the codegen view of one `Program.instantiations` entry. The
+    /// checker stores a *cloned* `FnDecl` whose parameter/return TypeRefs are
+    /// already substituted to concrete types, so the normal FnInfo/genFnBody
+    /// path applies unchanged.
+    fn makeInstFn(self: *Self, inst: *const types.Instantiation) !*FnInfo {
+        const fd = inst.fn_decl orelse
+            return self.cgErr("E0901", .{}, "codegen: instantiation '{s}' has no fn_decl", .{inst.mangled});
+        const base = self.findAnyFnByName(inst.base_name);
+        const mod = if (base) |b| ModuleInput{
+            .name = b.module,
+            .path = b.module_path,
+            .file = self.opts.modules[0].file,
+        } else self.opts.modules[0];
+        const info = try self.makeFn(mod, fd, false, null);
+        // RFC-0004 mangling: `id$i32` sanitizes to `id_i32`, which could alias a
+        // user function `fn id_i32`. Dedicated `z_g_` prefix + uniqueness check
+        // keeps instantiation symbols out of the user symbol namespace.
+        info.c_name = try self.uniqueCName(try self.fmt("z_g_{s}", .{try self.sanitize(inst.mangled)}));
+        try self.inst_fns.put(try self.alloc.dupe(u8, inst.mangled), info);
+        return info;
+    }
+
+    /// Resolve a mangled call target, creating its FnInfo on first use.
+    fn ensureInstFn(self: *Self, mangled: []const u8) ?*FnInfo {
+        if (self.inst_fns.get(mangled)) |f| return f;
+        const p = self.program orelse return null;
+        for (p.instantiations.items) |*inst| {
+            if (inst.kind != .func) continue;
+            if (!std.mem.eql(u8, inst.mangled, mangled)) continue;
+            return self.makeInstFn(inst) catch null;
+        }
+        return null;
+    }
+
     // -- generation: declarations, prototypes, globals ----------------------
 
     fn genAll(self: *Self) !void {
@@ -1357,17 +1458,24 @@ const Self = struct {
             self.cur_module_path = m.path;
             for (m.file.items) |item| switch (item) {
                 .fn_decl => |fd| {
+                    // RFC-0004 §代码生成: generic declarations never emit C;
+                    // their monomorphized clones are emitted below.
+                    if (fd.generics.len != 0) continue;
                     const info = self.resolveModuleFn(m.name, fd.name) orelse continue;
                     try self.genProto(info);
                 },
                 .struct_decl => |sd| {
                     const agg = self.aggs.get(try self.lastPathComponent(sd.name)) orelse continue;
                     var it = agg.methods.iterator();
-                    while (it.next()) |entry| try self.genProto(entry.value_ptr.*);
+                    while (it.next()) |entry| {
+                        if (entry.value_ptr.*.decl.generics.len != 0) continue; // E0500 (M2-3)
+                        try self.genProto(entry.value_ptr.*);
+                    }
                 },
                 .impl_decl => |impl| {
                     const agg = self.aggs.get(try self.lastPathComponent(impl.target)) orelse continue;
                     for (impl.methods) |md| {
+                        if (md.generics.len != 0) continue;
                         if (agg.methods.get(md.name)) |info| try self.genProto(info);
                     }
                 },
@@ -1375,18 +1483,32 @@ const Self = struct {
                 .enum_decl, .interface_decl, .error_set_decl => {},
             };
         }
+        // RFC-0004: one C prototype+definition per deduped function instantiation.
+        var inst_ready = std.ArrayList(*FnInfo).init(self.alloc);
+        if (self.program) |p| {
+            for (p.instantiations.items) |*inst| {
+                if (inst.kind != .func) continue; // generic aggregates: E0500 (M2-3)
+                const info = try self.makeInstFn(inst);
+                if (self.inst_emitted.contains(inst.mangled)) continue;
+                try self.inst_emitted.put(try self.alloc.dupe(u8, inst.mangled), {});
+                try self.genProto(info);
+                try inst_ready.append(info);
+            }
+        }
         // Bodies, in declaration order.
         for (self.opts.modules) |m| {
             self.cur_module = m.name;
             self.cur_module_path = m.path;
             for (m.file.items) |item| switch (item) {
                 .fn_decl => |fd| {
+                    if (fd.generics.len != 0) continue; // emitted via instantiations only
                     const info = self.resolveModuleFn(m.name, fd.name) orelse continue;
                     if (fd.body != null and !info.is_extern) try self.genFnBody(info);
                 },
                 .struct_decl => |sd| {
                     const agg = self.aggs.get(try self.lastPathComponent(sd.name)) orelse continue;
                     for (sd.methods) |md| {
+                        if (md.generics.len != 0) continue;
                         if (agg.methods.get(md.name)) |info| {
                             if (md.body != null) try self.genFnBody(info);
                         }
@@ -1395,6 +1517,7 @@ const Self = struct {
                 .impl_decl => |impl| {
                     const agg = self.aggs.get(try self.lastPathComponent(impl.target)) orelse continue;
                     for (impl.methods) |md| {
+                        if (md.generics.len != 0) continue;
                         if (agg.methods.get(md.name)) |info| {
                             if (md.body != null) try self.genFnBody(info);
                         }
@@ -1402,6 +1525,9 @@ const Self = struct {
                 },
                 .const_decl, .enum_decl, .interface_decl, .error_set_decl => {},
             };
+        }
+        for (inst_ready.items) |info| {
+            try self.genFnBody(info);
         }
     }
 
@@ -1619,7 +1745,7 @@ const Self = struct {
             .field => |x| return self.fieldExpr(buf, e, x.obj, x.name),
             .index => |x| return self.indexExpr(buf, e, x.obj, x.index),
             .slice_expr => |x| return self.sliceExpr(buf, e, x.obj, x.start, x.end),
-            .call => |x| return self.callExpr(buf, x.callee, x.args),
+            .call => |x| return self.callExpr(buf, e, x.callee, x.args),
             .unary => |x| return self.unaryExpr(buf, x.op, x.operand, expect),
             .binary => |x| return self.binaryExpr(buf, x.op, x.lhs, x.rhs),
             .struct_init => |x| return self.structInit(buf, e, x.type_name, x.fields),
@@ -2501,10 +2627,25 @@ const Self = struct {
 
     // -- calls --------------------------------------------------------------
 
-    fn callExpr(self: *Self, buf: *Buf, callee: *const ast.Expr, args: []const *ast.Expr) !Val {
+    fn callExpr(self: *Self, buf: *Buf, call_expr: *const ast.Expr, callee: *const ast.Expr, args: []const *ast.Expr) !Val {
+        // RFC-0004: monomorphized call sites are keyed by the call expression;
+        // resolve them through `fn_sigs` by mangled name instead of source name.
+        if (self.program) |p| {
+            if (p.mangledCall(call_expr)) |mangled| {
+                const info = self.ensureInstFn(mangled) orelse
+                    return self.cgErr("E0901", ast.exprSpan(callee), "codegen: no instantiation for mangled call '{s}'", .{mangled});
+                // Instantiated functions are free functions (generic methods are
+                // E0500 in M2-2), so no receiver is passed even if the callee is
+                // module-qualified (`m.f(...)`).
+                return self.maybeAutoTry(buf, try self.emitCall(buf, info, null, args, callee));
+            }
+        }
         switch (callee.*) {
             .ident => |x| {
                 if (self.resolveFn(self.cur_module, x.name)) |f| {
+                    if (f.decl.generics.len != 0) {
+                        return self.cgErr("E0901", x.span, "codegen: generic function '{s}' called without a monomorphization mapping (checker bug)", .{x.name});
+                    }
                     return self.maybeAutoTry(buf, try self.emitCall(buf, f, null, args, callee));
                 }
                 return self.cgErr("E0901", x.span, "codegen: call to unresolved function '{s}'", .{x.name});
@@ -2515,6 +2656,9 @@ const Self = struct {
                     if (self.lookupLocal(obj_ident.name) == null) {
                         if (self.resolveAlias(self.cur_module, obj_ident.name)) |target| {
                             if (self.resolveModuleFn(target, x.name)) |f| {
+                                if (f.decl.generics.len != 0) {
+                                    return self.cgErr("E0901", ast.exprSpan(callee), "codegen: generic function '{s}' called without a monomorphization mapping (checker bug)", .{x.name});
+                                }
                                 return self.maybeAutoTry(buf, try self.emitCall(buf, f, null, args, callee));
                             }
                         }
@@ -3025,6 +3169,9 @@ const Self = struct {
         try self.line(&buf, "{s} {s}({s}) {{", .{ retc, f.c_name, params });
         for (f.params) |p| {
             try self.registerLocal(p.name, p.cname, p.ty, false);
+            // Unused parameters are a user-code concern (checker/lint); do not
+            // leak -Wunused-parameter into the generated C's warning stream.
+            try self.line(&buf, "(void){s};", .{p.cname});
         }
         for (body.stmts) |st| try self.stmt(&buf, st, false);
         var tail_returned = false;
@@ -3416,6 +3563,16 @@ const TestBuilder = struct {
         return out.items;
     }
 
+    /// Emit with a checked `types.Program` (type oracle + instantiations).
+    fn emitProgramWithProgram(self: *TestBuilder, f: *const ast.File, prog: *const types.Program) ![]const u8 {
+        var out = std.ArrayList(u8).init(self.alloc);
+        try emit(self.alloc, .{
+            .program = prog,
+            .modules = &[_]ModuleInput{.{ .name = "main", .path = "test.z", .file = f }},
+        }, out.writer());
+        return out.items;
+    }
+
     // -- compile & run the emitted C with zig cc + runtime/zrt.c ------------
 
     fn findZig(self: *TestBuilder) ?[]const u8 {
@@ -3760,4 +3917,279 @@ test "codegen: concrete error sets (Set!T) + exhaustive match err (RFC-0002)" {
     try testing.expect(std.mem.indexOf(u8, c, "z_FileError") == null);
 
     try t.compileRun(c, "not_found\n");
+}
+
+
+test "codegen: generic fn monomorphization (RFC-0004) — two instantiations" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+
+    // Type oracle: i32 and str ids.
+    var ctx = try types.TypeCtx.init(t.alloc);
+    const i32_id = try ctx.add(.{ .int = .{ .bits = 32, .signed = true } });
+    const str_id = try ctx.add(.str);
+    var prog = types.Program.init(t.alloc, &ctx);
+
+    // Cloned FnDecls produced by the checker for each instantiation.
+    const clone_i32 = t.fnDeclPtr(
+        "id",
+        &[_]ast.Param{.{ .name = "x", .ty = t.namedTy("i32"), .span = .{} }},
+        t.namedTy("i32"),
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("x"))}, null),
+        &[_][]const u8{},
+    );
+    const clone_str = t.fnDeclPtr(
+        "id",
+        &[_]ast.Param{.{ .name = "x", .ty = t.namedTy("str"), .span = .{} }},
+        t.namedTy("str"),
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("x"))}, null),
+        &[_][]const u8{},
+    );
+
+    // Generic base declarations: must NOT be emitted (one instantiated, one not).
+    const base = t.fnDeclPtr(
+        "id",
+        &[_]ast.Param{.{ .name = "x", .ty = t.namedTy("T"), .span = .{} }},
+        t.namedTy("T"),
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("x"))}, null),
+        &[_][]const u8{},
+    );
+    base.generics = &[_]ast.GenericParam{.{ .name = "T" }};
+    const unused_generic = t.fnDeclPtr(
+        "unused",
+        &[_]ast.Param{.{ .name = "x", .ty = t.namedTy("T"), .span = .{} }},
+        t.namedTy("T"),
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("x"))}, null),
+        &[_][]const u8{},
+    );
+    unused_generic.generics = &[_]ast.GenericParam{.{ .name = "T" }};
+
+    // Two call sites, resolved through Program.call_mangled.
+    const call_i32 = t.call(t.ident("id"), &[_]*ast.Expr{t.intLit("5")});
+    const call_str = t.call(t.ident("id"), &[_]*ast.Expr{t.strLit("hi")});
+    const main_body = t.block(&[_]*ast.Stmt{
+        t.letStmt("a", null, call_i32, false),
+        t.letStmt("s", null, call_str, false),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.ident("a"), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.ident("s")})),
+    }, null);
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, main_body, &[_][]const u8{});
+    const f = t.file(&[_]ast.Item{
+        .{ .fn_decl = base },
+        .{ .fn_decl = unused_generic },
+        .{ .fn_decl = main },
+    });
+
+    try prog.fn_sigs.put("id$i32", .{
+        .name = "id$i32",
+        .params = &[_]types.ParamInfo{.{ .name = "x", .ty = i32_id, .mutable = false }},
+        .ret = i32_id,
+        .decl = clone_i32,
+    });
+    try prog.fn_sigs.put("id$str", .{
+        .name = "id$str",
+        .params = &[_]types.ParamInfo{.{ .name = "x", .ty = str_id, .mutable = false }},
+        .ret = str_id,
+        .decl = clone_str,
+    });
+    try prog.call_mangled.put(call_i32, "id$i32");
+    try prog.call_mangled.put(call_str, "id$str");
+    try prog.instantiations.append(.{
+        .base_name = "id",
+        .kind = .func,
+        .type_args = &[_]types.TypeId{i32_id},
+        .type_names = &[_][]const u8{"i32"},
+        .mangled = "id$i32",
+        .fn_decl = clone_i32,
+    });
+    try prog.instantiations.append(.{
+        .base_name = "id",
+        .kind = .func,
+        .type_args = &[_]types.TypeId{str_id},
+        .type_names = &[_][]const u8{"str"},
+        .mangled = "id$str",
+        .fn_decl = clone_str,
+    });
+
+    const c = try t.emitProgramWithProgram(f, &prog);
+
+    // Exactly one C definition per mangled instantiation.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "int32_t z_g_id_i32(int32_t x) {"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "zstr z_g_id_str(zstr x) {"));
+    // Call sites point at the two distinct mangled functions.
+    try testing.expect(std.mem.indexOf(u8, c, "z_g_id_i32(5)") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "z_g_id_str(") != null);
+    // Generic declarations are not emitted: no substituted placeholder type and
+    // the non-instantiated generic fn has no symbol.
+    try testing.expect(std.mem.indexOf(u8, c, "z_T") == null);
+    try testing.expect(std.mem.indexOf(u8, c, "z_unused") == null);
+
+    try t.compileRun(c, "5\nhi\n");
+}
+
+
+test "codegen: generic instantiation C name never aliases a user function (collision fix)" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+
+    var ctx = try types.TypeCtx.init(t.alloc);
+    const i32_id = try ctx.add(.{ .int = .{ .bits = 32, .signed = true } });
+    var prog = types.Program.init(t.alloc, &ctx);
+
+    // Generic base: fn max<T>(a: T, b: T) -> T { if (a > b) { return a; } return b; }
+    const max_body = t.block(&[_]*ast.Stmt{
+        t.exprStmt(t.e(.{ .if_expr = @constCast(&ast.IfExpr{
+            .branches = &[_]ast.IfExpr.Branch{.{
+                .cond = t.binary(.gt, t.ident("a"), t.ident("b")),
+                .capture = null,
+                .then = t.block(&[_]*ast.Stmt{t.retStmt(t.ident("a"))}, null),
+            }},
+            .else_block = t.block(&[_]*ast.Stmt{t.retStmt(t.ident("b"))}, null),
+            .span = .{},
+        }) })),
+    }, null);
+    const generic_max = t.fnDeclPtr(
+        "max",
+        &[_]ast.Param{
+            .{ .name = "a", .ty = t.namedTy("T"), .span = .{} },
+            .{ .name = "b", .ty = t.namedTy("T"), .span = .{} },
+        },
+        t.namedTy("T"),
+        max_body,
+        &[_][]const u8{},
+    );
+    generic_max.generics = &[_]ast.GenericParam{.{ .name = "T" }};
+
+    // Cloned concrete instance max$i32 (same body, substituted types).
+    const clone_max = t.fnDeclPtr(
+        "max",
+        &[_]ast.Param{
+            .{ .name = "a", .ty = t.namedTy("i32"), .span = .{} },
+            .{ .name = "b", .ty = t.namedTy("i32"), .span = .{} },
+        },
+        t.namedTy("i32"),
+        max_body,
+        &[_][]const u8{},
+    );
+
+    // User function whose C name (`z_max_i32`) used to collide with the instance.
+    const user_max = t.fnDeclPtr(
+        "max_i32",
+        &[_]ast.Param{
+            .{ .name = "a", .ty = t.namedTy("i32"), .span = .{} },
+            .{ .name = "b", .ty = t.namedTy("i32"), .span = .{} },
+        },
+        t.namedTy("i32"),
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("a"))}, null),
+        &[_][]const u8{},
+    );
+
+    const max_call = t.call(t.ident("max"), &[_]*ast.Expr{ t.intLit("3"), t.intLit("5") });
+    const main_body = t.block(&[_]*ast.Stmt{
+        t.letStmt("m", null, max_call, false),
+        t.letStmt("u", null, t.call(t.ident("max_i32"), &[_]*ast.Expr{ t.intLit("1"), t.intLit("2") }), false),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.ident("m"), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.ident("u"), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+    }, null);
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, main_body, &[_][]const u8{});
+    const f = t.file(&[_]ast.Item{
+        .{ .fn_decl = generic_max },
+        .{ .fn_decl = user_max },
+        .{ .fn_decl = main },
+    });
+
+    try prog.fn_sigs.put("max$i32", .{
+        .name = "max$i32",
+        .params = &[_]types.ParamInfo{
+            .{ .name = "a", .ty = i32_id, .mutable = false },
+            .{ .name = "b", .ty = i32_id, .mutable = false },
+        },
+        .ret = i32_id,
+        .decl = clone_max,
+    });
+    try prog.call_mangled.put(max_call, "max$i32");
+    try prog.instantiations.append(.{
+        .base_name = "max",
+        .kind = .func,
+        .type_args = &[_]types.TypeId{i32_id},
+        .type_names = &[_][]const u8{"i32"},
+        .mangled = "max$i32",
+        .fn_decl = clone_max,
+    });
+
+    const c = try t.emitProgramWithProgram(f, &prog);
+    // Instance and user function are distinct C symbols; neither is redefined.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "int32_t z_g_max_i32(int32_t a, int32_t b) {"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "int32_t z_max_i32(int32_t a, int32_t b) {"));
+    try testing.expect(std.mem.indexOf(u8, c, "z_g_max_i32(3, 5)") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "z_max_i32(1, 2)") != null);
+    try t.compileRun(c, "5\n1\n");
+}
+
+test "codegen: instance names stay unique even if sanitize() collides" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+
+    var ctx = try types.TypeCtx.init(t.alloc);
+    const i32_id = try ctx.add(.{ .int = .{ .bits = 32, .signed = true } });
+    var prog = types.Program.init(t.alloc, &ctx);
+
+    const body = t.block(&[_]*ast.Stmt{t.retStmt(t.ident("x"))}, null);
+    const clone = t.fnDeclPtr(
+        "f",
+        &[_]ast.Param{.{ .name = "x", .ty = t.namedTy("i32"), .span = .{} }},
+        t.namedTy("i32"),
+        body,
+        &[_][]const u8{},
+    );
+    const generic_f = t.fnDeclPtr(
+        "f",
+        &[_]ast.Param{.{ .name = "x", .ty = t.namedTy("T"), .span = .{} }},
+        t.namedTy("T"),
+        body,
+        &[_][]const u8{},
+    );
+    generic_f.generics = &[_]ast.GenericParam{.{ .name = "T" }};
+    const main = t.fnDeclPtr(
+        "main",
+        &[_]ast.Param{},
+        null,
+        t.block(&[_]*ast.Stmt{
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("ok")})),
+        }, null),
+        &[_][]const u8{},
+    );
+    const f = t.file(&[_]ast.Item{
+        .{ .fn_decl = generic_f },
+        .{ .fn_decl = main },
+    });
+
+    // Both mangled names sanitize to `f_a_b` => the second needs a suffix.
+    for ([_][]const u8{ "f$a_b", "f$a$b" }) |mangled| {
+        try prog.fn_sigs.put(mangled, .{
+            .name = mangled,
+            .params = &[_]types.ParamInfo{.{ .name = "x", .ty = i32_id, .mutable = false }},
+            .ret = i32_id,
+            .decl = clone,
+        });
+        try prog.instantiations.append(.{
+            .base_name = "f",
+            .kind = .func,
+            .type_args = &[_]types.TypeId{i32_id},
+            .type_names = &[_][]const u8{"i32"},
+            .mangled = mangled,
+            .fn_decl = clone,
+        });
+    }
+
+    const c = try t.emitProgramWithProgram(f, &prog);
+    try testing.expect(std.mem.indexOf(u8, c, "z_g_f_a_b(") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "z_g_f_a_b_2(") != null);
+    try t.compileRun(c, "ok\n");
 }

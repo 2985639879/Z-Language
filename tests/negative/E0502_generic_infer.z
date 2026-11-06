@@ -1,0 +1,17 @@
+module main;
+
+import std.io;
+
+// T 只出现在返回类型，调用点无法从实参推断 → E0502。
+fn make<T>() -> ?T {
+    return null;
+}
+
+fn main() -> !void {
+    let v = make();
+    if (v) |x| {
+        io.println("some");
+    } else {
+        io.println("none");
+    }
+}

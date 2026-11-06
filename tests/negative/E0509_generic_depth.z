@@ -1,0 +1,17 @@
+module main;
+
+import std.io;
+
+// 每层实例化把 T 换成 []T，产生无限多不同实例化 → 深度超限 E0509。
+fn grow<T>(x: T) -> T {
+    let y = [1]T{ x };
+    let s = y[0..];
+    let z = grow(s);
+    return s[0];
+}
+
+fn main() -> !void {
+    let v = grow(1);
+    io.print_int(v as i64);
+    io.newline();
+}

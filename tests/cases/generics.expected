@@ -1,0 +1,14 @@
+id_i32=7
+id_i64=9000000007
+id_f64=2
+id_bool=true
+id_char=Z
+max_i32=9
+max_f64=4
+twice_i32=5
+twice_i64=9000000005
+or_error_ok=42
+or_error_err=caught
+or_error_err=7
+dedup=1 1 1
+generics: done

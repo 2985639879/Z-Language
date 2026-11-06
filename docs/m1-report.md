@@ -1,10 +1,11 @@
-# M1 → M2-1 交付报告 — 可运行的 Z 工具链
+# M1 → M2-2 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
 - 当前里程碑：**M1.1**（语言子集契约见 [`m1-language.md`](m1-language.md)）
 - M1.1 变更：语句分隔符改为必须的 `;`（[RFC-0001](../rfcs/rfc-0001-semicolon-statements.md)、[ADR-0004](../adr/0004-semicolon-statements.md)）
 - M2-1 变更：具体错误集 `error Set { ... }` / `Set!T` / 穷尽性检查（[RFC-0002](../rfcs/rfc-0002-concrete-error-sets.md)）
+- M2-2 变更：泛型函数完整单态化 + 去重（[RFC-0004](../rfcs/rfc-0004-generic-monomorphization.md)）
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -18,13 +19,13 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **600 项通过**（10 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **752 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 正向端到端 | `sh tests/run.sh` | **19/19**，stdout 与 `.expected` 逐字节一致 |
-| 负向（编译器必须拒绝） | `sh tests/run.sh` | **19/19**，退出码 1 + 预期诊断码 |
+| 负向（编译器必须拒绝） | `sh tests/run.sh` | **23/23**，退出码 1 + 预期诊断码 |
 | 标准库自测 | `./z test std` | 5 passed（`#[test]` 路径） |
-| 格式化门禁 | `tools/fmt_check.sh` | 52 个文件 canonical + 两遍逐字节幂等 |
+| 格式化门禁 | `tools/fmt_check.sh` | 57 个文件 canonical + 两遍逐字节幂等 |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 见 §4，三方 hits/checksum 一致 |
 | 产物自包含 | `file $(z build …)` | `ELF 64-bit … statically linked` |
 
@@ -48,12 +49,12 @@
 
 | 模式长度 | Z SIMD | GB/s | Z 纯标量 | libc `strstr` | vs 标量 | vs libc |
 |---|---|---|---|---|---|---|
-| 2 | 12.01 µs | 21.8 | 72.16 µs | 11.59 µs | 6.01× | 0.97× |
-| 3 | 15.59 µs | 16.8 | 80.83 µs | 15.70 µs | 5.19× | 1.01× |
-| 4 | 12.53 µs | 20.9 | 68.33 µs | 11.33 µs | 5.45× | 0.90× |
-| 8 | 12.07 µs | 21.7 | 95.34 µs | 10.52 µs | 7.90× | 0.87× |
-| 16 | 12.30 µs | 21.3 | 93.30 µs | 23.14 µs | 7.59× | 1.88× |
-| 64 | 11.97 µs | 21.9 | 144.26 µs | 10.66 µs | 12.06× | 0.89× |
+| 2 | 12.27 µs | 21.4 | 70.14 µs | 11.11 µs | 5.71× | 0.91× |
+| 3 | 12.28 µs | 21.4 | 73.97 µs | 11.23 µs | 6.02× | 0.91× |
+| 4 | 12.02 µs | 21.8 | 69.69 µs | 12.13 µs | 5.80× | 1.01× |
+| 8 | 12.33 µs | 21.3 | 91.91 µs | 10.71 µs | 7.46× | 0.87× |
+| 16 | 11.62 µs | 22.6 | 89.78 µs | 11.10 µs | 7.73× | 0.95× |
+| 64 | 12.80 µs | 20.5 | 135.42 µs | 11.18 µs | 10.58× | 0.87× |
 
 **如实说明**：短模式相对纯 Z 标量 5.5–6.2×（达到 §8.2.7 的 ≥5× 线），与高度优化的
 libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Horspool 属 M2。
@@ -62,14 +63,14 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 
 ## 5. 已实现 / 未实现（摘要）
 
-**已实现**（有测试/门禁）：显式错误 `!T` 与**具体错误集 `Set!T`**（`error Set {...}` 声明、成员/传播检查 E0606、命名 E0607、穷尽 `match` E0608，RFC-0002/M2-1）、显式错误传播（逐行 `try`、块级 `try` 纯脱糖、`catch`、`match`）、
+**已实现**（有测试/门禁）：显式错误 `!T` 与**具体错误集 `Set!T`**（`error Set {...}` 声明、成员/传播检查 E0606、命名 E0607、穷尽 `match` E0608，RFC-0002/M2-1）、显式错误传播（逐行 `try`、块级 `try` 纯脱糖、`catch`、`match`）、**泛型函数完整单态化**（多类型实例化/去重/约束/E0509，RFC-0004/M2-2）、
 可空 `?T`（`if |v|` / `orelse` / `.?`）、移动语义与 use-after-move、语句级借用检查、
 `&mut` 规则、struct/class/enum/interface/impl、静态方法分派（含跨模块）、数组字面量、
 数组→切片、`defer` LIFO（含 return/try 传播出口）、`#[test]`、`extern fn`、C ABI、
 `z fmt`、`.zui` 编译期转换、诊断码 30+、`z lint` L0001–L0003。
 
 **未实现**（遇到显式报错，M2+ 见 [ROADMAP](../ROADMAP.md)）：错误 payload、并发/通道/取消、`dyn`、
-`comptime`、完整泛型单态化（M1 每泛型函数单实例）、闭包、Drop 自动调用、
+`comptime`、泛型聚合/方法/turbofish、闭包、Drop 自动调用、
 包管理、LSP/DAP/REPL、增量编译/热重载、UI 运行时、HTTP/数据层。
 
 ## 6. 关键限制（不掩饰）

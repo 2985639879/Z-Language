@@ -31,9 +31,9 @@
 | §4.3 | 生命周期 | 🟡 | 借用/不可逃逸/移动失效由 checker 检查（语句级近似）；跨线程 Send/Sync M2 |
 | §4.4 | 接口分发 | 🟡 | 默认静态分发已落地；`dyn` 解析后报未实现（M2 才有 vtable） |
 | §4.5 | 可空类型 | ✅ | `?T`、`if |v|`、`orelse`、`.?`；隐式解包 E0401/E0402 |
-| §5.1–5.2 | 泛型单态化/语法 | 🟡 | 语法与泛型函数简单实例化；等价实例化去重已做（mangled 名）；`List<T>` 等泛型类型实例化 M2 |
+| §5.1–5.2 | 泛型单态化/语法 | 🟡 | **泛型函数完整单态化（M2-2，RFC-0004）：多类型实例化、去重、约束、E0509 深度**；泛型聚合/方法/turbofish 未实现（M2-3） |
 | §5.3 | comptime | ⛔ | M1 不支持 `comptime` 块/反射（`@sizeOf` 内建除外），遇到报未实现 |
-| §5.4 | 单态化预算/代码体积门禁 | 🟡 | 去重已实现；预算与体积门禁脚本 M2 |
+| §5.4 | 单态化预算/代码体积门禁 | 🟡 | 等价实例化去重已实现并验证（C 层 1 原型+1 定义）；预算与体积门禁脚本 M3 |
 | §6.1–6.4 | 错误处理 | 🟡 | `!T`/`!void`、逐行 try、catch、match；E0601/E0602/E0603；**具体错误集 `Set!T` + E0606/E0607/E0608（M2-1，RFC-0002）**；错误 payload 未实现（RFC-0003） |
 | §6.5 | 块级 try | ✅ | 纯脱糖；块内就地 catch E0602；与逐行 try 产物等价性用例在 `tests/` |
 | §6.6 | 错误收敛分层 | 🟡 | 边界层模式在 examples/std 中示范；自动化检查（L0004 `!T` 泛滥）M2 |
@@ -93,10 +93,10 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 | 验收项 | 命令 | 实测结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | 成功，`zig-out/bin/z` |
-| 编译器单测 | `zig build test` | 600 项通过（10 个模块 test binary，exit 0） |
+| 编译器单测 | `zig build test` | 752 项通过（11 个模块 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 零警告零错误 |
-| 正向端到端 | `sh tests/run.sh` | positive **20/20**，negative **19/19**，RESULT: PASS |
-| 格式化门禁 | `tools/fmt_check.sh` | 52 个文件 canonical + 两遍逐字节幂等 |
+| 正向端到端 | `sh tests/run.sh` | positive **21/21**，negative **23/23**，RESULT: PASS |
+| 格式化门禁 | `tools/fmt_check.sh` | 57 个文件 canonical + 两遍逐字节幂等 |
 | `.zui` 编译期转换 | `z ui dump` / `z ui emit-z examples/todo.zui` | 树形 dump 36 行、emit-z 67 行 Z builder，无运行时解析器 |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 2–64B 模式：SIMD vs 纯标量 **4.6–11.5×**；vs libc `strstr` 0.7–1.5×；三方 hits/checksum 一致 |
 | 脚手架 | `z new demo && z run demo/src/main.z` | 输出 `hello from Z` |
@@ -124,3 +124,14 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 - 验收：正向 **20/20**、负向 **19/19**（新增 E0606×2/E0607/E0608×2）、`zig build test` **600** 项、
   fmt 52 文件幂等；`errorsets.z` 端到端输出正确。
 - M2-1 取舍：变体名全局唯一 ⇒ 非空集合间无真子集传播；推断 `!T` 暂视为 any（M2.2 收紧）。
+
+## 附 4：M2-2（2026-11-06）— 泛型完整单态化（RFC-0004）
+
+- `compiler/src/instantiate.zig`：类型替换 + 全 AST 深拷贝（8 专项测试）。
+- checker：去重（`findInstantiation`）、克隆体独立检查、调用点 `call_mangled`、
+  递归防环、深度上限 64 → `E0509`；删除 M1"每泛型函数单实例"限制。
+- codegen：按 `Program.instantiations` 生成实例（`z_g_<mangled>` 前缀，用户命名空间隔离 +
+  撞名确定性后缀，修复 `max<T>` vs `max_i32` 的 C 重定义）。
+- 验收：正向 **21/21**、负向 **23/23**（E0500/E0501/E0502/E0509）、`zig build test` **752** 项、
+  fmt 57 文件幂等；`generics.z` 生成 C 中 10 个实例符号各 1 份定义（去重成立）。
+- 范围外（M2-3）：泛型聚合/泛型方法/泛型函数作值/turbofish/`comptime N` 值参数。

@@ -135,6 +135,45 @@ const MAX: usize = 1024;
   解析后报 `E0604`（M2 实现）。
 - `Self` 在 `interface`/`impl` 中表示实现类型。
 
+## 4.5 泛型（M2-2，RFC-0004）
+
+```z
+fn identity<T>(x: T) -> T {
+    return x;
+}
+
+fn find_max<T: Ordered>(items: []T) -> ?T {
+    if (@len(items) == 0) {
+        return null;
+    }
+    var best = items[0];
+    for item in items[1..] {
+        if (item > best) {
+            best = item;
+        }
+    }
+    return best;
+}
+
+let a = identity(7);            // 实例化 identity$i32
+let b = identity("hi");         // 实例化 identity$str
+let m = find_max(nums[0..]);    // 实例化 find_max$i32
+```
+
+规则（M2-2）：
+
+1. **编译期单态化**：每个 `(泛型函数, 具体类型实参列表)` 组合生成一份专用代码，
+   无运行时类型信息/装箱/vtable；等价实例化**去重**（同类型组合只生成一份）。
+2. 类型实参由调用实参推断；无法推断报 `E0502`；约束不满足报 `E0501`。
+3. 递归/嵌套实例化允许；单态化深度上限 64，超限报 `E0509`（附实例化链）。
+4. 整数字面量传给泛型参数时按 `i32` 归一化（M1 规则继承）：需要 `i64`/`u64` 实例化时
+   显式注解局部变量（`let big: i64 = ...;`）或显式 `as` 转换。
+5. C 符号命名：实例化函数使用 `z_g_<mangled>` 前缀，与用户函数命名空间隔离，
+   并对 sanitize 撞名确定性加后缀；v1 不承诺稳定 ABI（§13.4.6）。
+6. 仍不支持（`E0500`，M2-3）：泛型聚合 `List<T>`、泛型方法、泛型函数作值、
+   turbofish/显式类型实参、`comptime N` 值参数实例化。
+7. 单态化预算与代码体积门禁（§5.4.2）在 M3 接入；当前以去重正确性 + 实例数量记录为准。
+
 ## 5. 语句（全部以 `;` 结尾，block-like 除外）
 
 ```z
@@ -398,7 +437,7 @@ fn main() -> !void {
 - 错误 payload（`error.not_found(path)`，RFC-0003）
 - 闭包、lambda、表达式体 `on_*`
 - 运算符重载、`Drop` 自动调用（M1 用显式 `defer x.drop();`）
-- 泛型类型实例化的完整单态化（M1 先支持泛型函数的简单实例化，`List<T>` 视工时）
+- 泛型聚合/泛型方法/泛型函数作值/显式类型实参（`E0500`，M2-3）
 - `.zui` 只做解析/格式化/`emit-z`（UI 运行时不在 M1）
 - 包管理 `z pkg`、`z fix`、LSP/DAP、REPL、增量编译、JIT（roadmap）
 - 标准库范围仅 `std.io` / `std.text` / `std.mem` / `std.core` 的 M1 子集

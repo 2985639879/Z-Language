@@ -1,0 +1,12 @@
+module main;
+
+fn identity<T>(x: T) -> T {
+    return x;
+}
+
+// 泛型函数作为值（函数指针）仍不支持 → E0500。
+fn main() -> !void {
+    let f = identity;
+    let v = f(1);
+    let x = v;
+}

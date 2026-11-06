@@ -1,7 +1,7 @@
 # Z 语言与工具链（M1）
 
 > 设计规范：[`language-spec/Z-Language-Spec-v8.0.md`](language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M1.1 / M2-1 — 可运行的最小 Z 工具链**（设计见 [`docs/m1-language.md`](docs/m1-language.md)，语法变更见 [`rfcs/rfc-0001-semicolon-statements.md`](rfcs/rfc-0001-semicolon-statements.md)）
+> 当前里程碑：**M1.1 / M2-1 / M2-2 — 可运行的最小 Z 工具链**（设计见 [`docs/m1-language.md`](docs/m1-language.md)，语法变更见 [`rfcs/rfc-0001-semicolon-statements.md`](rfcs/rfc-0001-semicolon-statements.md)）
 
 Z 是一门编译型、显式错误、显式所有权、安全默认的系统语言，宿主实现语言为 Zig（锁定 0.14.1）。
 M1 打通完整链路：
@@ -34,18 +34,19 @@ zig build test                   # 编译器单元测试
 | 能力 | 状态 | 证据 |
 |---|---|---|
 | 词法/语法（含 `;` 语句、error 集、`Set!T`） | ✅ | `zig test lexer/parser`：24 + 104 项 |
-| 类型/所有权/错误/可空 检查 | ✅ | `zig test checker`：180 项；负向用例 19/19 |
+| 类型/所有权/错误/可空/泛型 检查 | ✅ | `zig test checker`：196 项；负向用例 23/23 |
 | C99 后端 + 自包含二进制 | ✅ | `z build` 产出静态二进制；`--emit-c` 可审查 |
 | 具体错误集 + 穷尽性检查（RFC-0002） | ✅ | E0606/E0607/E0608 负向用例；`errorsets.z` 端到端 |
+| 泛型函数完整单态化 + 去重（RFC-0004） | ✅ | `instantiate.zig` + `generics.z`；5 种 identity 实例、C 层去重 |
 | 运行时（分配/panic/字符串/SIMD 搜索） | ✅ | `zig cc -Wall -Wextra -Werror` 零警告；三方差分一致 |
-| `z check/build/run/test/fmt/lint/new/ui/version` | ✅ | 端到端用例 20/20 |
+| `z check/build/run/test/fmt/lint/new/ui/version` | ✅ | 端到端用例 21/21 |
 | 标准库 M1 子集（io/core/text/mem/sort） | ✅ | `tests/cases` 覆盖；算法注册表已建 |
 | 格式化（.z/.zui） | ✅ | 42 个文件两遍幂等；`tools/fmt_check.sh` |
 | 文本搜索基准 | ✅ | SIMD 对纯标量 4.6–11.5×，与 libc 同量级（见 `benchmarks/text_search/results.md`） |
-| 错误 payload、并发、包管理、.zui 运行时、JIT/增量、LSP/DAP、泛型完整单态化 | ⛔ M2+ | 见 [`ROADMAP.md`](ROADMAP.md)，遇到即显式报错 |
+| 错误 payload、并发、包管理、.zui 运行时、JIT/增量、LSP/DAP、泛型聚合/方法 | ⛔ M2+ | 见 [`ROADMAP.md`](ROADMAP.md)，遇到即显式报错 |
 
-编译器单元测试合计 **600** 项（token 1 / types 1 / lexer 24 / parser 104 / checker 180 /
-codegen 7 / pipeline 189 / fmt 75 / zui 19）。M1 交付报告见 [`docs/m1-report.md`](docs/m1-report.md)；逐节实现状态见
+编译器单元测试合计 **752** 项（token 1 / types 2 / lexer 24 / parser 104 / instantiate 112 /
+checker 196 / codegen 11 / pipeline 208 / fmt 75 / zui 19）。M1 交付报告见 [`docs/m1-report.md`](docs/m1-report.md)；逐节实现状态见
 [`docs/spec-compliance.md`](docs/spec-compliance.md)，诊断码见 [`docs/diagnostics.md`](docs/diagnostics.md)。
 
 ## 仓库结构

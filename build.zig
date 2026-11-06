@@ -33,6 +33,7 @@ pub fn build(b: *std.Build) void {
         "ast",
         "lexer",
         "parser",
+        "instantiate",
         "types",
         "checker",
         "codegen_c",

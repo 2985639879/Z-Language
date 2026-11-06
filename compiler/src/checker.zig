@@ -17,11 +17,14 @@
 //!  * `!T` expressions must be consumed by `try`/`catch`/`match`/propagating
 //!    `return`; statement-position error unions inside a block-level `try` are
 //!    auto-propagated (E0601 otherwise).
-//!  * Generic functions are monomorphized on first call. The frozen
-//!    `types.Program.expr_types` table is keyed by AST node (no per-instantiation
-//!    side table), so M1 supports only ONE instantiation per generic function;
-//!    a second, different instantiation reports E0500 instead of silently
-//!    mis-typing the body.
+//!  * Generic functions are fully monomorphized (RFC-0004): each distinct
+//!    `(base_name, type_args)` gets a deep-cloned declaration via
+//!    `instantiate.zig`, registered in `Program.fn_sigs` / `Program.instantiations`
+//!    and checked with no substitution context, so every instantiation owns its
+//!    AST nodes and `Program.expr_types` entries. Equivalent instantiations are
+//!    deduplicated with `Program.findInstantiation`; call sites record the chosen
+//!    mangled symbol in `Program.call_mangled`. Depth is bounded (E0509). Generic
+//!    aggregates/methods and generic functions used as values remain E0500 (M2-3).
 //!  * Cross-module visibility (E0205) is checked when a symbol is accessed
 //!    through an `import` alias; the AST carries no per-item module tag, so
 //!    bare-name accesses inside one merged compilation unit are not checked.
@@ -30,9 +33,13 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const types = @import("types.zig");
 const diag = @import("diag.zig");
+const instantiate = @import("instantiate.zig");
 
 const TypeId = types.TypeId;
 const Span = diag.Span;
+
+/// RFC-0004: max nesting depth of monomorphization before E0509.
+const max_mono_depth: u32 = 64;
 
 pub fn check(
     alloc: std.mem.Allocator,
@@ -60,8 +67,8 @@ pub fn check(
         .variant_sets = std.StringHashMap([]const u8).init(alloc),
         .call_decls = std.AutoHashMap(*const ast.Expr, *const ast.FnDecl).init(alloc),
         .prim_map = std.StringHashMap(types.TypeId).init(alloc),
-        .generic_inst_args = std.StringHashMap([]const types.TypeId).init(alloc),
         .in_progress = std.StringHashMap(void).init(alloc),
+        .inst_stack = std.ArrayList([]const u8).init(alloc),
         .method_bodies = std.ArrayList(MethodBody).init(alloc),
         .next_error_code = 1,
         .file_is_unsafe = file.is_unsafe,
@@ -181,8 +188,9 @@ const Checker = struct {
     /// Call expression -> resolved function declaration, for error-set provenance.
     call_decls: std.AutoHashMap(*const ast.Expr, *const ast.FnDecl),
     prim_map: std.StringHashMap(TypeId),
-    generic_inst_args: std.StringHashMap([]const types.TypeId),
     in_progress: std.StringHashMap(void),
+    /// Stack of mangled names currently being checked (E0509 chain diagnostics).
+    inst_stack: std.ArrayList([]const u8),
     method_bodies: std.ArrayList(MethodBody),
 
     // Cached primitive type ids.
@@ -211,6 +219,7 @@ const Checker = struct {
     active_subst: ?*std.StringHashMap(TypeId) = null,
     cur_self_type: ?TypeId = null,
     generic_depth: u32 = 0,
+    depth_limit_reported: bool = false,
 
     fn deinit(self: *Checker) void {
         for (self.scopes.items) |*s| s.symbols.deinit();
@@ -229,8 +238,8 @@ const Checker = struct {
         self.variant_sets.deinit();
         self.call_decls.deinit();
         self.prim_map.deinit();
-        self.generic_inst_args.deinit();
         self.in_progress.deinit();
+        self.inst_stack.deinit();
         self.method_bodies.deinit();
     }
 
@@ -775,12 +784,14 @@ const Checker = struct {
         };
         try self.prog.aggregates.put(mangled, info);
         if (decl.methods.len > 0) {
-            try self.errf("E0500", span, "generic aggregate '{s}' with methods is not supported in M1; use a non-generic type", .{base_name});
+            try self.errf("E0500", span, "generic aggregate '{s}' with methods is not supported yet (M2-3); use a non-generic type", .{base_name});
         }
+        const agg_names = try self.concreteTypeNames(type_args);
         try self.prog.instantiations.append(.{
             .base_name = base_name,
             .kind = .aggregate,
             .type_args = type_args,
+            .type_names = agg_names,
             .mangled = mangled,
             .struct_decl = decl,
         });
@@ -1272,7 +1283,7 @@ const Checker = struct {
         const info = self.prog.aggregates.get(decl.name) orelse return;
         if (decl.generics.len > 0) {
             if (decl.methods.len > 0) {
-                try self.errf("E0500", decl.span, "generic aggregate '{s}' with methods is not supported in M1; use a non-generic type", .{decl.name});
+                try self.errf("E0500", decl.span, "generic aggregate '{s}' with methods is not supported yet (M2-3); use a non-generic type", .{decl.name});
             }
             return;
         }
@@ -1293,7 +1304,7 @@ const Checker = struct {
                 continue;
             }
             if (m.generics.len > 0) {
-                try self.errf("E0500", m.span, "generic methods are not supported in M1; make it a free function", .{});
+                try self.errf("E0500", m.span, "generic methods are not supported yet (M2-3); make it a free generic function", .{});
                 continue;
             }
             try info.methods.put(m.name, m);
@@ -1328,7 +1339,7 @@ const Checker = struct {
                 continue;
             }
             if (m.generics.len > 0) {
-                try self.errf("E0500", m.span, "generic interface methods are not supported in M1", .{});
+                try self.errf("E0500", m.span, "generic interface methods are not supported yet (M2-3)", .{});
                 continue;
             }
             try info.methods.put(m.name, m);
@@ -1347,7 +1358,7 @@ const Checker = struct {
         const target_ty = try self.ctx.add(.{ .named = decl.target });
         for (decl.methods) |m| {
             if (m.generics.len > 0) {
-                try self.errf("E0500", m.span, "generic impl methods are not supported in M1", .{});
+                try self.errf("E0500", m.span, "generic impl methods are not supported yet (M2-3)", .{});
                 continue;
             }
             const iface_method = iface.methods.get(m.name) orelse {
@@ -1952,7 +1963,7 @@ const Checker = struct {
         }
         if (self.prog.consts.get(x.name)) |ci| return ci.ty;
         if (self.generic_fns.get(x.name)) |decl| {
-            try self.errf("E0500", x.span, "generic function '{s}' cannot be used as a value in M1; call it with concrete argument types", .{decl.name});
+            try self.errf("E0500", x.span, "generic function '{s}' cannot be used as a value (M2-3); call it with concrete argument types", .{decl.name});
             return types.unknown_type;
         }
         if (self.fn_decls.get(x.name)) |decl| {
@@ -1999,7 +2010,7 @@ const Checker = struct {
         }
         if (self.findMethodDecl(obj_ty, x.name)) |mdecl| {
             if (mdecl.generics.len > 0) {
-                try self.errf("E0500", x.span, "generic method '{s}' cannot be used as a value in M1", .{x.name});
+                try self.errf("E0500", x.span, "generic method '{s}' cannot be used as a value (M2-3)", .{x.name});
                 return types.unknown_type;
             }
             const self_ty = try self.methodSelfTypeId(obj_ty);
@@ -2025,7 +2036,7 @@ const Checker = struct {
         }
         if (self.generic_fns.get(name)) |decl| {
             try self.checkExternalVisibility(name, span, module);
-            try self.errf("E0500", span, "generic function '{s}' cannot be used as a value in M1; call it with concrete argument types", .{decl.name});
+            try self.errf("E0500", span, "generic function '{s}' cannot be used as a value (M2-3); call it with concrete argument types", .{decl.name});
             return types.unknown_type;
         }
         if (self.fn_decls.get(name)) |decl| {
@@ -2133,11 +2144,11 @@ const Checker = struct {
         const ret = switch (call.callee.*) {
             .ident => |id| blk: {
                 if (self.lookupSymbol(id.name)) |sym| break :blk try self.callViaValue(call, sym.ty);
-                break :blk try self.callGlobal(call, id.name, null);
+                break :blk try self.callGlobal(call, id.name, null, e);
             },
             .field => |fld| blk: {
                 if (importAliasOfExpr(fld.obj)) |alias| {
-                    if (self.imports.get(alias)) |module| break :blk try self.callGlobal(call, fld.name, module);
+                    if (self.imports.get(alias)) |module| break :blk try self.callGlobal(call, fld.name, module, e);
                 }
                 break :blk try self.callFieldOrMethod(call, fld);
             },
@@ -2174,10 +2185,10 @@ const Checker = struct {
         }
     }
 
-    fn callGlobal(self: *Checker, call: anytype, name: []const u8, module: ?[]const u8) !TypeId {
+    fn callGlobal(self: *Checker, call: anytype, name: []const u8, module: ?[]const u8, call_expr: *const ast.Expr) !TypeId {
         if (module) |m| try self.checkExternalVisibility(name, ast.exprSpan(call.callee), m);
         if (self.generic_fns.get(name)) |decl| {
-            return self.callGeneric(call, decl);
+            return self.callGeneric(call, decl, call_expr);
         }
         if (self.fn_decls.get(name)) |decl| {
             const sig = self.prog.fn_sigs.get(decl.name) orelse blk: {
@@ -2314,7 +2325,7 @@ const Checker = struct {
 
     fn callMethod(self: *Checker, call: anytype, fld: anytype, base_ty: TypeId, mdecl: *const ast.FnDecl) !TypeId {
         if (mdecl.generics.len > 0) {
-            try self.errf("E0500", fld.span, "generic methods are not supported in M1; make '{s}' a free generic function", .{mdecl.name});
+            try self.errf("E0500", fld.span, "generic methods are not supported yet (M2-3); make '{s}' a free generic function", .{mdecl.name});
             return types.unknown_type;
         }
         const agg_name = self.aggregateNameOf(base_ty) orelse {
@@ -2349,7 +2360,7 @@ const Checker = struct {
         return ret;
     }
 
-    fn callGeneric(self: *Checker, call: anytype, decl: *const ast.FnDecl) !TypeId {
+    fn callGeneric(self: *Checker, call: anytype, decl: *const ast.FnDecl, call_expr: *const ast.Expr) !TypeId {
         if (call.args.len != decl.params.len) {
             try self.errf("E0202", call.span, "function '{s}' expects {d} argument(s), found {d}", .{ decl.name, decl.params.len, call.args.len });
         }
@@ -2385,6 +2396,10 @@ const Checker = struct {
         for (decl.generics, 0..) |g, i| type_args[i] = subst.get(g.name) orelse types.unknown_type;
         const ret = try self.instantiateGenericFn(decl, type_args, call.span);
         const mangled = try self.mangleName(decl.name, type_args);
+        // RFC-0004: codegen resolves the C symbol via Program.call_mangled.
+        if (self.prog.fn_sigs.contains(mangled)) {
+            try self.prog.call_mangled.put(call_expr, mangled);
+        }
         // Coerce arguments against the substituted parameter types.
         for (decl.params, 0..) |p, i| {
             if (i >= call.args.len) break;
@@ -2456,46 +2471,104 @@ const Checker = struct {
         }
     }
 
+    fn typeIdToRef(self: *Checker, id: TypeId) !?*ast.TypeRef {
+        return types.typeToRef(self.ctx, self.alloc, id);
+    }
+
+    /// Convert type arguments back to source-level TypeRefs + display names.
+    fn concreteTypeRefs(self: *Checker, type_args: []const TypeId, span: Span, decl: *const ast.FnDecl) ![]const *ast.TypeRef {
+        const refs = try self.alloc.alloc(*ast.TypeRef, type_args.len);
+        for (type_args, 0..) |t, i| {
+            refs[i] = (try self.typeIdToRef(t)) orelse {
+                try self.errf("E0500", span, "cannot monomorphize generic function '{s}': type argument '{s}' has no source-level representation", .{ decl.name, self.describe(t) });
+                return error.ConcreteTypeRefUnavailable;
+            };
+        }
+        return refs;
+    }
+
+    fn concreteTypeNames(self: *Checker, type_args: []const TypeId) ![]const []const u8 {
+        const names = try self.alloc.alloc([]const u8, type_args.len);
+        for (type_args, 0..) |t, i| names[i] = self.describe(t);
+        return names;
+    }
+
     fn instantiateGenericFn(self: *Checker, decl: *const ast.FnDecl, type_args: []const TypeId, span: Span) !TypeId {
         if (type_args.len != decl.generics.len) {
             try self.errf("E0500", span, "generic function '{s}' expects {d} type argument(s), found {d}", .{ decl.name, decl.generics.len, type_args.len });
             return types.unknown_type;
         }
-        const mangled = try self.mangleName(decl.name, type_args);
-        if (self.prog.fn_sigs.get(mangled)) |sig| return sig.ret;
-        if (self.generic_inst_args.get(decl.name)) |prev| {
-            if (!typeIdListsEqual(prev, type_args)) {
-                var prev_desc = std.ArrayList(u8).init(self.alloc);
-                defer prev_desc.deinit();
-                for (prev, 0..) |t, i| {
-                    if (i > 0) try prev_desc.appendSlice(", ");
-                    try prev_desc.appendSlice(self.describe(t));
-                }
-                try self.errf("E0500", span, "M1 limitation: generic function '{s}' is already instantiated with ({s}); multiple instantiations per generic function are not supported (use a concrete wrapper)", .{ decl.name, prev_desc.items });
-                return types.unknown_type;
-            }
-        } else {
-            const dupe = try self.alloc.dupe(TypeId, type_args);
-            try self.generic_inst_args.put(decl.name, dupe);
+        // E0502 was already reported for unknown inference results; do not
+        // attempt to monomorphize with `<unknown>`.
+        for (type_args) |t| {
+            if (t == types.unknown_type) return types.unknown_type;
         }
+        const mangled = try self.mangleName(decl.name, type_args);
+
+        // §5.4.3 dedup: an equivalent instantiation is reused, never re-cloned.
+        if (self.prog.findInstantiation(decl.name, type_args)) |existing| {
+            if (self.prog.fn_sigs.get(existing.mangled)) |sig| return sig.ret;
+            return types.unknown_type;
+        }
+
+        // RFC-0004: bound monomorphization depth; report the instantiation chain.
+        if (self.generic_depth >= max_mono_depth) {
+            if (!self.depth_limit_reported) {
+                self.depth_limit_reported = true;
+                var chain = std.ArrayList(u8).init(self.alloc);
+                defer chain.deinit();
+                for (self.inst_stack.items, 0..) |m, i| {
+                    if (i > 0) try chain.appendSlice(" -> ");
+                    try chain.appendSlice(m);
+                }
+                if (chain.items.len > 0) try chain.appendSlice(" -> ");
+                try chain.appendSlice(mangled);
+                try self.errf("E0509", span, "monomorphization depth limit ({d}) exceeded while instantiating '{s}'; instantiation chain: {s}", .{ max_mono_depth, decl.name, chain.items });
+            }
+            return types.unknown_type;
+        }
+
+        // Convert the inferred TypeIds into AST type refs before cloning.
+        const arg_refs = self.concreteTypeRefs(type_args, span, decl) catch |e| {
+            if (e == error.ConcreteTypeRefUnavailable) return types.unknown_type;
+            return e;
+        };
+        const type_names = try self.concreteTypeNames(type_args);
+
+        // Constraints are checked against the concrete arguments (E0501).
         try self.checkGenericConstraints(decl, type_args, span);
-        var subst = std.StringHashMap(TypeId).init(self.alloc);
-        defer subst.deinit();
-        for (decl.generics, type_args) |g, t| try subst.put(g.name, t);
-        const sig = try self.buildFnSigFor(decl, mangled, null, &subst, &.{});
+
+        // Deep-clone the declaration with all generic params substituted.
+        var param_names = std.ArrayList([]const u8).init(self.alloc);
+        defer param_names.deinit();
+        for (decl.generics) |g| try param_names.append(g.name);
+        var env = instantiate.Env.init(self.alloc, param_names.items, arg_refs);
+        const clone = try env.fnDecl(decl, mangled);
+
+        // Register the instantiated signature (decl = clone, concrete type names).
+        const sig = try self.buildFnSigFor(clone, mangled, null, null, type_names);
         try self.prog.fn_sigs.put(mangled, sig);
         try self.prog.instantiations.append(.{
             .base_name = decl.name,
             .kind = .func,
             .type_args = try self.alloc.dupe(TypeId, type_args),
+            .type_names = type_names,
             .mangled = mangled,
-            .fn_decl = decl,
+            .fn_decl = clone,
         });
+
+        // Check the clone as an ordinary concrete function (no substitution
+        // context): every instantiation gets its own AST nodes thus its own
+        // Program.expr_types entries.
         if (!self.in_progress.contains(mangled)) {
             try self.in_progress.put(mangled, {});
             self.generic_depth += 1;
-            try self.checkFnBody(decl, null, &subst);
-            self.generic_depth -= 1;
+            try self.inst_stack.append(mangled);
+            defer {
+                _ = self.inst_stack.pop();
+                self.generic_depth -= 1;
+            }
+            try self.checkFnBody(clone, null, null);
             _ = self.in_progress.remove(mangled);
         }
         return sig.ret;
@@ -2784,7 +2857,7 @@ const Checker = struct {
         if (self.prog.aggregates.contains(type_name)) {
             const agg = self.prog.aggregates.get(type_name).?;
             if (agg.generics.len > 0) {
-                self.errf("E0500", span, "generic aggregate '{s}' requires an explicit instantiation; annotate the binding with `{s}<T>` and initialize with `{s}{{...}}`", .{ type_name, type_name, type_name }) catch {};
+                self.errf("E0500", span, "generic aggregate '{s}' requires an explicit instantiation (generic aggregate variables are not supported yet, M2-3); annotate the binding as `{s}<T>` and initialize with `{s}{{...}}`", .{ type_name, type_name, type_name }) catch {};
                 return null;
             }
             return self.ctx.add(.{ .named = type_name }) catch null;
@@ -3505,14 +3578,6 @@ fn derefChild(t: types.Type) ?TypeId {
         .many_ptr => |c| c,
         else => null,
     };
-}
-
-fn typeIdListsEqual(a: []const TypeId, b: []const TypeId) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |x, y| {
-        if (x != y) return false;
-    }
-    return true;
 }
 
 fn valueExpectedId(self: *Checker, expected: TypeId) ?TypeId {
@@ -4466,23 +4531,6 @@ test "positive: generic function instantiation is recorded" {
     try testing.expectEqual(@as(usize, 1), prog.instantiations.items.len);
     try testing.expectEqualStrings("id$i32", prog.instantiations.items[0].mangled);
     try testing.expect(prog.fn_sigs.contains("id$i32"));
-}
-
-test "E0500 second instantiation of the same generic is rejected (M1 limitation)" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const id_fn = try genericFnDecl(a, "id2", &.{genericParam("T", &.{})}, &.{paramDecl("x", try named(a, "T"))}, try named(a, "T"), try mkBlock(a, &.{try returnStmt(a, try ident(a, "x"))}, null));
-    const body = try mkBlock(a, &.{
-        try letStmt(a, "v", null, try callExpr(a, try ident(a, "id2"), &.{try intLit(a, 7)}), false),
-        try letStmt(a, "w", null, try callExpr(a, try ident(a, "id2"), &.{try boolLit(a, true)}), false),
-    }, null);
-    var file = try mkFile(a, "main", &.{}, &.{
-        .{ .fn_decl = id_fn },
-        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
-    });
-    const diags = try runChecked(&arena, &file);
-    try expectCodeCount(&diags, "E0500", 1);
 }
 
 test "E0501 generic constraint not satisfied" {
@@ -5445,4 +5493,268 @@ test "positive: error names are interned deterministically" {
     try expectClean(&diags);
     try testing.expectEqual(@as(u32, 1), prog.error_names.get("alpha").?);
     try testing.expectEqual(@as(u32, 2), prog.error_names.get("beta").?);
+}
+
+
+// ===========================================================================
+// RFC-0004 multi-instantiation monomorphization
+// ===========================================================================
+
+test "positive: one generic fn instantiates for 4 concrete types" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const id_fn = try genericFnDecl(a, "id", &.{genericParam("T", &.{})}, &.{paramDecl("x", try named(a, "T"))}, try named(a, "T"), try mkBlock(a, &.{
+        try returnStmt(a, try ident(a, "x")),
+    }, null));
+
+    const c1 = try callExpr(a, try ident(a, "id"), &.{try intLit(a, 1)});
+    const c2 = try callExpr(a, try ident(a, "id"), &.{try castExpr(a, try intLit(a, 1), try named(a, "i64"))});
+    const c3 = try callExpr(a, try ident(a, "id"), &.{try floatLit(a, "1.5")});
+    const c4 = try callExpr(a, try ident(a, "id"), &.{try strLit(a, "hi")});
+
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "v1", null, c1, false),
+        try letStmt(a, "v2", null, c2, false),
+        try letStmt(a, "v3", null, c3, false),
+        try letStmt(a, "v4", null, c4, false),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try ident(a, "v1"), try named(a, "i64"))})),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try ident(a, "v2")})),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try ident(a, "v3"), try named(a, "i64"))})),
+        try exprStmt(a, try builtinExpr(a, "@println", &.{try ident(a, "v4")})),
+    }, null);
+    const main_fn = try fnDecl(a, "main", &.{}, null, main_body);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = id_fn }, .{ .fn_decl = main_fn } });
+
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+
+    try testing.expectEqual(@as(usize, 4), prog.instantiations.items.len);
+    const expected_names = [_][]const u8{ "i32", "i64", "f64", "str" };
+    const expected_mangled = [_][]const u8{ "id$i32", "id$i64", "id$f64", "id$str" };
+    const calls = [_]*ast.Expr{ c1, c2, c3, c4 };
+    for (expected_names, expected_mangled, calls, 0..) |name, mangled, call_expr, i| {
+        try testing.expectEqualStrings(name, prog.instantiations.items[i].type_names[0]);
+        try testing.expectEqualStrings(mangled, prog.instantiations.items[i].mangled);
+        try testing.expectEqualStrings(name, ctx.describe(prog.typeOf(call_expr)));
+        try testing.expectEqualStrings(mangled, prog.mangledCall(call_expr).?);
+        try testing.expect(prog.fn_sigs.contains(mangled));
+        // Every instantiation gets its own cloned declaration/AST nodes.
+        try testing.expect(prog.fn_sigs.get(mangled).?.decl != id_fn);
+        try testing.expect(prog.instantiations.items[i].fn_decl != null);
+        try testing.expect(prog.instantiations.items[i].fn_decl.? != id_fn);
+    }
+}
+
+test "positive: equivalent generic instantiations are deduplicated" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id_fn = try genericFnDecl(a, "id", &.{genericParam("T", &.{})}, &.{paramDecl("x", try named(a, "T"))}, try named(a, "T"), try mkBlock(a, &.{
+        try returnStmt(a, try ident(a, "x")),
+    }, null));
+    const c1 = try callExpr(a, try ident(a, "id"), &.{try intLit(a, 1)});
+    const c2 = try callExpr(a, try ident(a, "id"), &.{try intLit(a, 2)});
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "x", null, c1, false),
+        try letStmt(a, "y", null, c2, false),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try ident(a, "x"), try named(a, "i64"))})),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try ident(a, "y"), try named(a, "i64"))})),
+    }, null);
+    const main_fn = try fnDecl(a, "main", &.{}, null, main_body);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = id_fn }, .{ .fn_decl = main_fn } });
+
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expectEqual(@as(usize, 1), prog.instantiations.items.len);
+    try testing.expectEqualStrings(prog.mangledCall(c1).?, prog.mangledCall(c2).?);
+    try testing.expectEqualStrings("id$i32", prog.mangledCall(c1).?);
+}
+
+test "positive: self-recursive generic instantiation terminates" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rec_fn = try genericFnDecl(a, "rec", &.{genericParam("T", &.{})}, &.{paramDecl("x", try named(a, "T"))}, null, try mkBlock(a, &.{
+        try exprStmt(a, try callExpr(a, try ident(a, "rec"), &.{try ident(a, "x")})),
+    }, null));
+    const main_body = try mkBlock(a, &.{
+        try exprStmt(a, try callExpr(a, try ident(a, "rec"), &.{try intLit(a, 1)})),
+    }, null);
+    const main_fn = try fnDecl(a, "main", &.{}, null, main_body);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = rec_fn }, .{ .fn_decl = main_fn } });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "positive: nested generic calls instantiate both functions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const inner_fn = try genericFnDecl(a, "inner", &.{genericParam("T", &.{})}, &.{paramDecl("x", try named(a, "T"))}, try named(a, "T"), try mkBlock(a, &.{
+        try returnStmt(a, try ident(a, "x")),
+    }, null));
+    const outer_fn = try genericFnDecl(a, "outer", &.{genericParam("T", &.{})}, &.{paramDecl("x", try named(a, "T"))}, try named(a, "T"), try mkBlock(a, &.{
+        try returnStmt(a, try callExpr(a, try ident(a, "inner"), &.{try ident(a, "x")})),
+    }, null));
+    const outer_call = try callExpr(a, try ident(a, "outer"), &.{try intLit(a, 5)});
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "v", null, outer_call, false),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try ident(a, "v"), try named(a, "i64"))})),
+    }, null);
+    const main_fn = try fnDecl(a, "main", &.{}, null, main_body);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = inner_fn }, .{ .fn_decl = outer_fn }, .{ .fn_decl = main_fn } });
+
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expectEqual(@as(usize, 2), prog.instantiations.items.len);
+    try testing.expect(prog.fn_sigs.contains("outer$i32"));
+    try testing.expect(prog.fn_sigs.contains("inner$i32"));
+    try testing.expectEqualStrings("i32", ctx.describe(prog.typeOf(outer_call)));
+}
+
+test "E0509 monomorphization depth exceeded" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var items = std.ArrayList(ast.Item).init(a);
+    const total: usize = 70;
+    var i: usize = 0;
+    while (i < total) : (i += 1) {
+        const name = try std.fmt.allocPrint(a, "g{d}", .{i});
+        var body: *ast.Block = undefined;
+        if (i + 1 < total) {
+            const next = try std.fmt.allocPrint(a, "g{d}", .{i + 1});
+            const args = try a.alloc(*ast.Expr, 1);
+            args[0] = try ident(a, "x");
+            const call = try callExpr(a, try ident(a, next), args);
+            const stmts = try a.alloc(*ast.Stmt, 1);
+            stmts[0] = try exprStmt(a, call);
+            body = try mkBlock(a, stmts, null);
+        } else {
+            body = try mkBlock(a, &.{}, null);
+        }
+        const params = try a.alloc(ast.Param, 1);
+        params[0] = paramDecl("x", try named(a, "T"));
+        const generics = try a.alloc(ast.GenericParam, 1);
+        generics[0] = genericParam("T", &.{});
+        try items.append(.{ .fn_decl = try genericFnDecl(a, name, generics, params, null, body) });
+    }
+    const main_args = try a.alloc(*ast.Expr, 1);
+    main_args[0] = try intLit(a, 1);
+    const main_call = try callExpr(a, try ident(a, "g0"), main_args);
+    const main_stmts = try a.alloc(*ast.Stmt, 1);
+    main_stmts[0] = try exprStmt(a, main_call);
+    try items.append(.{ .fn_decl = try fnDecl(a, "main", &.{}, null, try mkBlock(a, main_stmts, null)) });
+    var file = try mkFile(a, "main", &.{}, try items.toOwnedSlice());
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0509", 1);
+    try expectDiagContains(&diags, "E0509", "depth limit");
+}
+
+test "E0509 recursive generic with growing type args is bounded" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `grow<T>` calls `grow(&x)` -> grow$&T -> grow$&&T -> ... distinct
+    // instantiations each level; the depth limit must stop the unfold.
+    const grow_fn = try genericFnDecl(a, "grow", &.{genericParam("T", &.{})}, &.{paramDecl("x", try named(a, "T"))}, null, try mkBlock(a, &.{
+        try exprStmt(a, try callExpr(a, try ident(a, "grow"), &.{try unaryExpr(a, .addr_of, try ident(a, "x"))})),
+    }, null));
+    const main_body = try mkBlock(a, &.{
+        try exprStmt(a, try callExpr(a, try ident(a, "grow"), &.{try intLit(a, 1)})),
+    }, null);
+    const main_fn = try fnDecl(a, "main", &.{}, null, main_body);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = grow_fn }, .{ .fn_decl = main_fn } });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0509", 1);
+}
+
+test "positive: generic function returning !T" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mk_fn = try genericFnDecl(a, "mk", &.{genericParam("T", &.{})}, &.{paramDecl("x", try named(a, "T"))}, try errOf(a, try named(a, "T")), try mkBlock(a, &.{
+        try returnStmt(a, try ident(a, "x")),
+    }, null));
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "v", null, try catchExpr(a, try callExpr(a, try ident(a, "mk"), &.{try intLit(a, 5)}), "e", try blockExpr(a, try mkBlock(a, &.{try returnStmt(a, null)}, null))), false),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try ident(a, "v"), try named(a, "i64"))})),
+    }, null);
+    const main_fn = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), main_body);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = mk_fn }, .{ .fn_decl = main_fn } });
+
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expectEqual(@as(usize, 1), prog.instantiations.items.len);
+    try testing.expect(prog.fn_sigs.contains("mk$i32"));
+    try testing.expectEqualStrings("!i32", ctx.describe(prog.fn_sigs.get("mk$i32").?.ret));
+    try testing.expectEqualStrings("", prog.fn_error_sets.get("mk$i32").?);
+}
+
+test "integration: parser->checker generics instantiate 4 types (RFC-0004)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn id<T>(x: T) -> T {
+        \\    return x;
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let v1 = id(1);
+        \\    let v2 = id(1 as i64);
+        \\    let v3 = id(1.5);
+        \\    let v4 = id("hi");
+        \\    @print_i(v1 as i64);
+        \\    @print_i(v2);
+        \\    @print_i(v3 as i64);
+        \\    @println(v4);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expectEqual(@as(usize, 4), prog.instantiations.items.len);
+
+    var main_decl: ?*const ast.FnDecl = null;
+    for (file.items) |item| switch (item) {
+        .fn_decl => |fd| if (std.mem.eql(u8, fd.name, "main")) {
+            main_decl = fd;
+        },
+        else => {},
+    };
+    const body = main_decl.?.body.?;
+    const expected_names = [_][]const u8{ "i32", "i64", "f64", "str" };
+    for (expected_names, 0..) |name, i| {
+        const call_expr = body.stmts[i].let_decl.init.?;
+        try testing.expectEqualStrings(name, ctx.describe(prog.typeOf(call_expr)));
+        try testing.expect(prog.mangledCall(call_expr) != null);
+    }
 }

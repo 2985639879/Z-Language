@@ -199,6 +199,54 @@ pub const TypeCtx = struct {
     }
 };
 
+/// Convert an interned type back into an AST type reference (arena allocated).
+/// Used by monomorphization (RFC-0004): checker converts inferred type args into
+/// source-level type refs before cloning a generic body.
+/// Returns null for types that have no source-level spelling (unknown).
+pub fn typeToRef(self: *const TypeCtx, alloc: std.mem.Allocator, id: TypeId) !?*ast.TypeRef {
+    const t = self.get(id);
+    const r = try alloc.create(ast.TypeRef);
+    switch (t) {
+        .unknown, .null_type, .comptime_int, .comptime_float => return null,
+        .void => r.* = .{ .named = .{ .name = "void" } },
+        .bool_ => r.* = .{ .named = .{ .name = "bool" } },
+        .char_ => r.* = .{ .named = .{ .name = "char" } },
+        .int => |i| {
+            const s = switch (i.bits) {
+                8 => if (i.signed) "i8" else "u8",
+                16 => if (i.signed) "i16" else "u16",
+                32 => if (i.signed) "i32" else "u32",
+                64 => if (i.signed) "i64" else "u64",
+                else => return null,
+            };
+            r.* = .{ .named = .{ .name = s } };
+        },
+        .float => |f| {
+            r.* = .{ .named = .{ .name = if (f.bits == 32) "f32" else "f64" } };
+        },
+        .str => r.* = .{ .named = .{ .name = "str" } },
+        .named => |n| r.* = .{ .named = .{ .name = n } },
+        .slice => |e| r.* = .{ .slice = try typeToRef(self, alloc, e) orelse return null },
+        .many_ptr => |e| r.* = .{ .many_ptr = try typeToRef(self, alloc, e) orelse return null },
+        .optional => |e| r.* = .{ .optional = try typeToRef(self, alloc, e) orelse return null },
+        .error_union => |e| r.* = .{ .error_union = try typeToRef(self, alloc, e) orelse return null },
+        .array => |a| r.* = .{ .array = .{ .len = a.len, .elem = try typeToRef(self, alloc, a.elem) orelse return null } },
+        .ptr => |p| r.* = .{ .ptr = .{ .child = try typeToRef(self, alloc, p.child) orelse return null, .mutable = p.mutable } },
+        .raw_ptr => |p| r.* = .{ .raw_ptr = .{ .child = try typeToRef(self, alloc, p.child) orelse return null, .mutable = p.mutable } },
+        .func => |f| {
+            const params = try alloc.alloc(*ast.TypeRef, f.params.len);
+            for (f.params, 0..) |pid, i| {
+                params[i] = try typeToRef(self, alloc, pid) orelse return null;
+            }
+            r.* = .{ .func = .{
+                .params = params,
+                .ret = try typeToRef(self, alloc, f.ret) orelse return null,
+            } };
+        },
+    }
+    return r;
+}
+
 // ---------------------------------------------------------------------------
 // Program: the checker's output, the backend's input.
 // ---------------------------------------------------------------------------
@@ -287,6 +335,8 @@ pub const Instantiation = struct {
     base_name: []const u8,
     kind: enum { func, aggregate },
     type_args: []const TypeId,
+    /// Source-level names of the type arguments (diagnostics / mangling).
+    type_names: []const []const u8 = &.{},
     mangled: []const u8,
     fn_decl: ?*const ast.FnDecl = null,
     struct_decl: ?*const ast.StructDecl = null,
@@ -311,6 +361,9 @@ pub const Program = struct {
     /// Function -> concrete error set name. Key matches `fn_sigs` keys; an empty
     /// value means "inferred/any" (`!T`). Functions with `Set!T` map to `Set`.
     fn_error_sets: std.StringHashMap([]const u8),
+    /// Call-site expression -> mangled function key. The checker fills this for
+    /// calls to generic functions so codegen can resolve the instantiation.
+    call_mangled: std.AutoHashMap(*const ast.Expr, []const u8),
     /// `#[test]` functions in the compilation unit, in declaration order.
     tests: std.ArrayList(*const ast.FnDecl),
     instantiations: std.ArrayList(Instantiation),
@@ -329,6 +382,7 @@ pub const Program = struct {
             .error_names = std.StringHashMap(u32).init(alloc),
             .error_sets = std.StringHashMap(*ErrorSetInfo).init(alloc),
             .fn_error_sets = std.StringHashMap([]const u8).init(alloc),
+            .call_mangled = std.AutoHashMap(*const ast.Expr, []const u8).init(alloc),
             .tests = std.ArrayList(*const ast.FnDecl).init(alloc),
             .instantiations = std.ArrayList(Instantiation).init(alloc),
         };
@@ -346,6 +400,7 @@ pub const Program = struct {
         self.error_names.deinit();
         self.error_sets.deinit();
         self.fn_error_sets.deinit();
+        self.call_mangled.deinit();
         self.tests.deinit();
         self.instantiations.deinit();
     }
@@ -356,6 +411,28 @@ pub const Program = struct {
 
     pub fn setTypeOf(self: *Program, e: *const ast.Expr, ty: TypeId) !void {
         try self.expr_types.put(e, ty);
+    }
+
+    /// Mangled key for a call expression to a generic function, if known.
+    pub fn mangledCall(self: *const Program, e: *const ast.Expr) ?[]const u8 {
+        return self.call_mangled.get(e);
+    }
+
+    /// Find an existing monomorphization by base name + concrete type args.
+    pub fn findInstantiation(self: *const Program, base_name: []const u8, type_args: []const TypeId) ?*const Instantiation {
+        for (self.instantiations.items) |*inst| {
+            if (!std.mem.eql(u8, inst.base_name, base_name)) continue;
+            if (inst.type_args.len != type_args.len) continue;
+            var same = true;
+            for (inst.type_args, type_args) |a, b| {
+                if (a != b) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return inst;
+        }
+        return null;
     }
 
     pub fn errorSet(self: *const Program, name: []const u8) ?*const ErrorSetInfo {
@@ -397,4 +474,39 @@ test "type ctx interning" {
 
     const slice = try ctx.add(.{ .slice = i32_ty });
     try std.testing.expectEqualStrings("[]i32", ctx.describe(slice));
+}
+
+test "typeToRef roundtrip for nested types" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = try TypeCtx.init(arena.allocator());
+
+    const i32_ty = try ctx.add(.{ .int = .{ .bits = 32, .signed = true } });
+    const slice_ty = try ctx.add(.{ .slice = i32_ty });
+    const slice_ref = (try typeToRef(&ctx, arena.allocator(), slice_ty)).?;
+    try std.testing.expect(slice_ref.* == .slice);
+
+    const opt_ty = try ctx.add(.{ .optional = i32_ty });
+    const opt_ref = (try typeToRef(&ctx, arena.allocator(), opt_ty)).?;
+    try std.testing.expect(opt_ref.* == .optional);
+
+    const err_ty = try ctx.add(.{ .error_union = i32_ty });
+    const err_ref = (try typeToRef(&ctx, arena.allocator(), err_ty)).?;
+    try std.testing.expect(err_ref.* == .error_union);
+
+    const arr_ty = try ctx.add(.{ .array = .{ .len = 4, .elem = i32_ty } });
+    const arr_ref = (try typeToRef(&ctx, arena.allocator(), arr_ty)).?;
+    try std.testing.expectEqual(@as(u64, 4), arr_ref.array.len);
+
+    // pointer / many-ptr / named
+    const ptr_ty = try ctx.add(.{ .ptr = .{ .child = i32_ty, .mutable = true } });
+    const ptr_ref = (try typeToRef(&ctx, arena.allocator(), ptr_ty)).?;
+    try std.testing.expect(ptr_ref.ptr.mutable);
+
+    const named_ty = try ctx.add(.{ .named = "Point" });
+    const named_ref = (try typeToRef(&ctx, arena.allocator(), named_ty)).?;
+    try std.testing.expectEqualStrings("Point", named_ref.named.name);
+
+    // unknown cannot be spelled
+    try std.testing.expect((try typeToRef(&ctx, arena.allocator(), unknown_type)) == null);
 }

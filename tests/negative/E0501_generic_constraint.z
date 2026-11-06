@@ -1,0 +1,22 @@
+module main;
+
+import std.io;
+
+struct NotOrdered {
+    x: i32
+}
+
+fn greater<T: Ordered>(a: T, b: T) -> T {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+// NotOrdered 不满足 T: Ordered → E0501。
+fn main() -> !void {
+    let p = NotOrdered { x: 1 };
+    let q = NotOrdered { x: 2 };
+    let r = greater(p, q);
+    io.println("unreachable");
+}
