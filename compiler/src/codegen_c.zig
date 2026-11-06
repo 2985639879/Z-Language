@@ -186,11 +186,14 @@ const FieldC = struct {
 
 const AggInfo = struct {
     decl: *const ast.StructDecl,
-    name: []const u8, // simple name
+    name: []const u8, // simple name (or checker-mangled instance name)
     module: []const u8,
     c_name: []const u8,
     fields: []FieldC,
     methods: std.StringHashMap(*FnInfo),
+    /// Deterministic method emission order (declaration order, then name-sorted
+    /// leftovers for instantiations built from a Program method map).
+    method_order: []const *FnInfo = &.{},
 };
 
 const VariantC = struct {
@@ -200,7 +203,7 @@ const VariantC = struct {
 };
 
 const EnumInfoC = struct {
-    decl: *const ast.EnumDecl,
+    decl: ?*const ast.EnumDecl = null,
     name: []const u8,
     module: []const u8,
     c_name: []const u8,
@@ -280,6 +283,15 @@ const Self = struct {
     /// consts). Monomorphized clones get a `z_g_` prefix and a unique suffix
     /// when sanitize() would otherwise collide with a user symbol.
     used_c_names: std.StringHashMap(void),
+    /// RFC-0005: generic aggregate/enum instances, keyed by checker-mangled name
+    /// (e.g. "Box$i32"). Kept apart from user declarations so generic bases are
+    /// never emitted unless instantiated.
+    inst_aggs: std.StringHashMap(*AggInfo),
+    inst_agg_order: std.ArrayList(*AggInfo),
+    inst_enums: std.StringHashMap(*EnumInfoC),
+    inst_enum_order: std.ArrayList(*EnumInfoC),
+    inst_agg_done: std.StringHashMap(void),
+    inst_enum_done: std.StringHashMap(void),
     next_error_code: u32 = 1,
 
     // emitted artefacts (assembled at the end, dependency ordered)
@@ -328,6 +340,12 @@ const Self = struct {
             .inst_fns = std.StringHashMap(*FnInfo).init(alloc),
             .inst_emitted = std.StringHashMap(void).init(alloc),
             .used_c_names = std.StringHashMap(void).init(alloc),
+            .inst_aggs = std.StringHashMap(*AggInfo).init(alloc),
+            .inst_agg_order = std.ArrayList(*AggInfo).init(alloc),
+            .inst_enums = std.StringHashMap(*EnumInfoC).init(alloc),
+            .inst_enum_order = std.ArrayList(*EnumInfoC).init(alloc),
+            .inst_agg_done = std.StringHashMap(void).init(alloc),
+            .inst_enum_done = std.StringHashMap(void).init(alloc),
             .units = std.ArrayList([]const u8).init(alloc),
             .unit_names = std.StringHashMap(void).init(alloc),
             .unit_in_progress = std.StringHashMap(void).init(alloc),
@@ -532,6 +550,8 @@ const Self = struct {
 
     fn ensureNamed(self: *Self, raw_name: []const u8) ![]const u8 {
         const last = try self.lastPathComponent(raw_name);
+        if (self.inst_aggs.contains(last)) return self.ensureInstAgg(last);
+        if (self.inst_enums.contains(last)) return self.ensureInstEnum(last);
         const san = try self.sanitize(last);
         if (isPrimitiveName(last)) {
             const t = try self.tyFromNamed(last, &.{});
@@ -541,6 +561,9 @@ const Self = struct {
         if (self.unit_in_progress.contains(last)) return c_name; // pointer cycles use the forward typedef
         if (self.unit_names.contains(c_name)) return c_name;
         if (self.aggs.get(last)) |agg| {
+            if (agg.decl.generics.len != 0) {
+                return self.cgErr("E0901", .{}, "codegen: generic aggregate '{s}' needs a known instantiation (annotate the binding, e.g. `Box<i32>`)", .{last});
+            }
             try self.unit_in_progress.put(try self.alloc.dupe(u8, last), {});
             var code = Buf.init(self.alloc);
             try code.writer().print("struct {s} {{\n", .{c_name});
@@ -593,8 +616,52 @@ const Self = struct {
 
     // -- ast.TypeRef -> Ty --------------------------------------------------
 
+    /// Mirror of the checker's `mangleType`/`mangleName` for AST type refs, so
+    /// `Box<i32>` in source (or a clone) resolves to the Program instance key
+    /// `Box$i32`. Keep in sync with compiler/src/checker.zig.
+    fn mangleRef(self: *Self, r: *const ast.TypeRef) anyerror![]const u8 {
+        return switch (r.*) {
+            .named => |n| blk: {
+                var out: []const u8 = try self.alloc.dupe(u8, n.name);
+                for (n.args) |a| {
+                    out = try self.fmt("{s}${s}", .{ out, try self.mangleRef(a) });
+                }
+                break :blk out;
+            },
+            .slice => |e| self.fmt("slice_{s}", .{try self.mangleRef(e)}),
+            .many_ptr => |e| self.fmt("mptr_{s}", .{try self.mangleRef(e)}),
+            .array => |a| self.fmt("arr{d}_{s}", .{ a.len, try self.mangleRef(a.elem) }),
+            .inferred_array => |e| self.fmt("arr_{s}", .{try self.mangleRef(e)}),
+            .optional => |e| self.fmt("opt_{s}", .{try self.mangleRef(e)}),
+            .error_union => |e| self.fmt("err_{s}", .{try self.mangleRef(e)}),
+            // Error-set unions are not part of checker mangling yet; approximate.
+            .error_set_union => |x| self.fmt("err_{s}", .{try self.mangleRef(x.payload)}),
+            .ptr => |x| if (x.mutable)
+                self.fmt("mutref_{s}", .{try self.mangleRef(x.child)})
+            else
+                self.fmt("ref_{s}", .{try self.mangleRef(x.child)}),
+            .raw_ptr => |x| if (x.mutable)
+                self.fmt("mutptr_{s}", .{try self.mangleRef(x.child)})
+            else
+                self.fmt("ptr_{s}", .{try self.mangleRef(x.child)}),
+            .func => "fn",
+        };
+    }
+
+    fn mangleRefNamed(self: *Self, name: []const u8, args: []const *ast.TypeRef) anyerror![]const u8 {
+        var out: []const u8 = try self.alloc.dupe(u8, name);
+        for (args) |a| {
+            out = try self.fmt("{s}${s}", .{ out, try self.mangleRef(a) });
+        }
+        return out;
+    }
+
+    /// Does `name` denote a checker-mangled generic aggregate/enum instance?
+    fn isInstTypeName(self: *Self, name: []const u8) bool {
+        return self.inst_aggs.contains(name) or self.inst_enums.contains(name);
+    }
+
     fn tyFromNamed(self: *Self, name: []const u8, args: []const *ast.TypeRef) !Ty {
-        _ = args; // M1: generic arguments are handled by checker monomorphization
         if (std.mem.eql(u8, name, "void")) return Ty.void;
         if (std.mem.eql(u8, name, "bool")) return Ty.bool_;
         if (std.mem.eql(u8, name, "char")) return Ty.char_;
@@ -614,6 +681,18 @@ const Self = struct {
         if (std.mem.eql(u8, name, "Self")) return self.self_ty orelse Ty.unknown;
         // `dyn X` is rejected by the checker in M1 (§14); keep a named placeholder.
         if (std.mem.eql(u8, name, "_")) return Ty.unknown;
+        // RFC-0005: `Box<i32>` / `Pair<i32, str>` / `Box<Box<i32>>` map to the
+        // checker-mangled instance name stored in Program.aggregates/enums.
+        if (args.len != 0) {
+            const mangled = try self.mangleRefNamed(name, args);
+            if (self.program) |p| {
+                if (p.aggregates.contains(mangled) or p.enums.contains(mangled)) {
+                    return Ty{ .named = mangled };
+                }
+            }
+            // Generic base without a resolvable instance: callers emit E0901.
+            return Ty{ .named = try self.alloc.dupe(u8, name) };
+        }
         return Ty{ .named = try self.alloc.dupe(u8, name) };
     }
 
@@ -708,7 +787,9 @@ const Self = struct {
         // Pass 3: deterministic, readable C names.
         try self.finalizeFnNames();
         try self.registerUsedNames();
+        try self.registerInstantiations();
         for (self.agg_order.items) |agg| {
+            if (agg.decl.generics.len != 0) continue; // RFC-0005: generic base has no C symbol
             try self.agg_forward.append(agg.c_name);
         }
         // Collect every `error.NAME` literal from all modules, then sort codes.
@@ -817,6 +898,7 @@ const Self = struct {
             .c_name = c_name,
             .fields = fields.items,
             .methods = std.StringHashMap(*FnInfo).init(self.alloc),
+            .method_order = &.{},
         };
         try self.aggs.put(name, agg);
         try self.agg_order.append(agg);
@@ -1147,8 +1229,9 @@ const Self = struct {
     fn aggForTy(self: *Self, ty: Ty) ?*AggInfo {
         return switch (ty) {
             .named => |n| blk: {
+                if (self.inst_aggs.get(n)) |a| break :blk a;
                 const last = self.lastPathComponent(n) catch break :blk null;
-                break :blk self.aggs.get(last);
+                break :blk self.aggs.get(last) orelse self.inst_aggs.get(last);
             },
             else => null,
         };
@@ -1157,8 +1240,9 @@ const Self = struct {
     fn enumForTy(self: *Self, ty: Ty) ?*EnumInfoC {
         return switch (ty) {
             .named => |n| blk: {
+                if (self.inst_enums.get(n)) |e| break :blk e;
                 const last = self.lastPathComponent(n) catch break :blk null;
-                break :blk self.enums.get(last);
+                break :blk self.enums.get(last) orelse self.inst_enums.get(last);
             },
             else => null,
         };
@@ -1171,6 +1255,10 @@ const Self = struct {
 
     fn findEnumByVariant(self: *Self, name: []const u8) ?*EnumInfoC {
         for (self.enum_order.items) |en| {
+            if (en.decl != null and en.decl.?.generics.len != 0) continue; // generic base: needs an instance
+            if (en.variantIndex(name) != null) return en;
+        }
+        for (self.inst_enum_order.items) |en| {
             if (en.variantIndex(name) != null) return en;
         }
         return null;
@@ -1353,6 +1441,216 @@ const Self = struct {
         return Ty.void;
     }
 
+    // -- RFC-0005: generic aggregates/enums ---------------------------------
+
+    fn modulePathOf(self: *Self, module: []const u8) []const u8 {
+        for (self.opts.modules) |m| {
+            if (std.mem.eql(u8, m.name, module)) return m.path;
+        }
+        return self.opts.modules[0].path;
+    }
+
+    /// Deterministic method name ordering: declaration order first, then any
+    /// Program-only methods (e.g. impl blocks) sorted by name.
+    fn sortedMethodNames(self: *Self, methods: *const std.StringHashMap(*const ast.FnDecl), decl: *const ast.StructDecl) ![]const []const u8 {
+        var names = std.ArrayList([]const u8).init(self.alloc);
+        for (decl.methods) |md| {
+            if (methods.contains(md.name)) try names.append(md.name);
+        }
+        var missing = std.ArrayList([]const u8).init(self.alloc);
+        var it = methods.iterator();
+        while (it.next()) |entry| {
+            var known = false;
+            for (names.items) |n| {
+                if (std.mem.eql(u8, n, entry.key_ptr.*)) known = true;
+            }
+            if (!known) try missing.append(entry.key_ptr.*);
+        }
+        std.mem.sort([]const u8, missing.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+        try names.appendSlice(missing.items);
+        return names.items;
+    }
+
+    fn registerInstantiations(self: *Self) !void {
+        const p = self.program orelse return;
+        for (p.instantiations.items) |*inst| {
+            if (inst.kind != .aggregate) continue;
+            if (self.inst_aggs.contains(inst.mangled) or self.inst_enums.contains(inst.mangled)) continue;
+            if (p.aggregates.get(inst.mangled)) |ai| {
+                try self.makeInstAgg(inst, ai);
+            } else if (p.enums.get(inst.mangled)) |ei| {
+                try self.makeInstEnum(inst, ei);
+            }
+            // Aggregates without Program metadata are reported explicitly when
+            // referenced (ensureInstAgg / struct init).
+        }
+    }
+
+    fn makeInstAgg(self: *Self, inst: *const types.Instantiation, ai: *types.AggregateInfo) !void {
+        const base = self.aggs.get(try self.lastPathComponent(inst.base_name));
+        const decl: *const ast.StructDecl = if (inst.struct_decl) |sd|
+            sd
+        else if (base) |b|
+            b.decl
+        else
+            return self.cgErr("E0901", .{}, "codegen: aggregate instantiation '{s}' has no declaration", .{inst.mangled});
+        const agg = try self.alloc.create(AggInfo);
+        var fields = std.ArrayList(FieldC).init(self.alloc);
+        for (ai.fields) |fi| {
+            try fields.append(.{ .name = fi.name, .ty = try self.tyFromTypeId(fi.ty) });
+        }
+        const c_name = try self.uniqueCName(try self.fmt("z_g_{s}", .{try self.sanitize(inst.mangled)}));
+        const module_name = if (base) |b| b.module else self.opts.modules[0].name;
+        const module_path = self.modulePathOf(module_name);
+        agg.* = .{
+            .decl = decl,
+            .name = try self.alloc.dupe(u8, inst.mangled),
+            .module = module_name,
+            .c_name = c_name,
+            .fields = fields.items,
+            .methods = std.StringHashMap(*FnInfo).init(self.alloc),
+            .method_order = &.{},
+        };
+        try self.inst_aggs.put(agg.name, agg);
+        try self.inst_agg_order.append(agg);
+        try self.agg_forward.append(c_name);
+
+        var order = std.ArrayList(*FnInfo).init(self.alloc);
+        const names = try self.sortedMethodNames(&ai.methods, decl);
+        for (names) |mname| {
+            const mdecl = ai.methods.get(mname) orelse continue;
+            const info = try self.alloc.create(FnInfo);
+            const key = try self.fmt("{s}.{s}", .{ inst.mangled, mname });
+            var params = std.ArrayList(ParamC).init(self.alloc);
+            var ret: Ty = Ty.void;
+            if (p_sig: {
+                if (self.program) |prog| break :p_sig prog.fn_sigs.get(key);
+                break :p_sig null;
+            }) |sig| {
+                for (sig.params, 0..) |pi, idx| {
+                    const is_self = idx == 0 and idx < mdecl.params.len and mdecl.params[idx].is_self;
+                    const pname = if (idx < mdecl.params.len) mdecl.params[idx].name else try self.fmt("a{d}", .{idx});
+                    const cname = if (is_self) "self" else try self.cIdent(pname);
+                    try params.append(.{
+                        .name = pname,
+                        .cname = cname,
+                        .ty = try self.tyFromTypeId(pi.ty),
+                        .is_self = is_self,
+                    });
+                }
+                ret = try self.tyFromTypeId(sig.ret);
+            } else {
+                for (mdecl.params) |prm| {
+                    try params.append(.{
+                        .name = prm.name,
+                        .cname = if (prm.is_self) "self" else try self.cIdent(prm.name),
+                        .ty = try self.tyFromRef(prm.ty),
+                        .is_self = prm.is_self,
+                    });
+                }
+                ret = if (mdecl.ret) |r| try self.tyFromRef(r) else Ty.void;
+            }
+            info.* = .{
+                .decl = mdecl,
+                .module = module_name,
+                .module_path = module_path,
+                .ret = ret,
+                .params = params.items,
+                .is_extern = false,
+                .is_test = false,
+                .is_method = true,
+                .self_agg = agg.name,
+                .c_name = try self.uniqueCName(try self.fmt("z_g_{s}_{s}", .{ try self.sanitize(inst.mangled), try self.sanitize(mname) })),
+            };
+            try agg.methods.put(try self.alloc.dupe(u8, mname), info);
+            // Also reachable via Program.call_mangled(call_expr) == "Box$i32.get".
+            try self.inst_fns.put(try self.alloc.dupe(u8, key), info);
+            try order.append(info);
+        }
+        agg.method_order = order.items;
+    }
+
+    fn makeInstEnum(self: *Self, inst: *const types.Instantiation, ei: *types.EnumInfo) !void {
+        const en = try self.alloc.create(EnumInfoC);
+        var variants = std.ArrayList(VariantC).init(self.alloc);
+        for (ei.variants, 0..) |v, i| {
+            try variants.append(.{
+                .name = v.name,
+                .payload = if (v.payload) |pid| try self.tyFromTypeId(pid) else null,
+                .tag = @intCast(i),
+            });
+        }
+        const c_name = try self.uniqueCName(try self.fmt("z_g_{s}", .{try self.sanitize(inst.mangled)}));
+        en.* = .{
+            .decl = null,
+            .name = try self.alloc.dupe(u8, inst.mangled),
+            .module = self.opts.modules[0].name,
+            .c_name = c_name,
+            .tag_c = try self.fmt("{s}_tag", .{c_name}),
+            .variants = variants.items,
+        };
+        try self.inst_enums.put(en.name, en);
+        try self.inst_enum_order.append(en);
+    }
+
+    fn ensureInstAgg(self: *Self, mangled: []const u8) ![]const u8 {
+        const agg = self.inst_aggs.get(mangled) orelse
+            return self.cgErr("E0901", .{}, "codegen: generic aggregate instance '{s}' is not registered (checker should have instantiated it)", .{mangled});
+        if (self.inst_agg_done.contains(mangled)) return agg.c_name;
+        if (self.unit_in_progress.contains(agg.c_name)) return agg.c_name; // forward typedef handles cycles
+        try self.unit_in_progress.put(try self.alloc.dupe(u8, agg.c_name), {});
+        var code = Buf.init(self.alloc);
+        try code.writer().print("struct {s} {{\n", .{agg.c_name});
+        if (agg.fields.len == 0) try code.writer().print("  char _z_pad;\n", .{});
+        for (agg.fields) |fld| {
+            const fc = try self.cType(fld.ty);
+            try code.writer().print("  {s} {s};\n", .{ fc, try self.cIdent(fld.name) });
+        }
+        try code.writer().print("}};", .{});
+        try self.addUnit(agg.c_name, code.items);
+        _ = self.unit_in_progress.remove(agg.c_name);
+        try self.inst_agg_done.put(try self.alloc.dupe(u8, mangled), {});
+        return agg.c_name;
+    }
+
+    fn ensureInstEnum(self: *Self, mangled: []const u8) ![]const u8 {
+        const en = self.inst_enums.get(mangled) orelse
+            return self.cgErr("E0901", .{}, "codegen: generic enum instance '{s}' is not registered (checker should have instantiated it)", .{mangled});
+        if (self.inst_enum_done.contains(mangled)) return en.c_name;
+        if (self.unit_in_progress.contains(en.c_name)) return en.c_name;
+        try self.unit_in_progress.put(try self.alloc.dupe(u8, en.c_name), {});
+        var code = Buf.init(self.alloc);
+        try code.writer().print("typedef enum {{\n", .{});
+        for (en.variants, 0..) |v, i| {
+            try code.writer().print("  {s}_{s} = {d},\n", .{ en.c_name, try self.sanitize(v.name), i });
+        }
+        try code.writer().print("}} {s};\n", .{en.tag_c});
+        try code.writer().print("typedef struct {{\n  {s} tag;\n", .{en.tag_c});
+        var have_payload = false;
+        for (en.variants) |v| if (v.payload != null) {
+            have_payload = true;
+        };
+        if (have_payload) {
+            try code.writer().print("  union {{\n", .{});
+            for (en.variants) |v| {
+                if (v.payload) |pty| {
+                    const pc = try self.cType(pty);
+                    try code.writer().print("    {s} {s};\n", .{ pc, try self.cIdent(v.name) });
+                }
+            }
+            try code.writer().print("  }} u;\n", .{});
+        }
+        try code.writer().print("}} {s};", .{en.c_name});
+        try self.addUnit(en.c_name, code.items);
+        _ = self.unit_in_progress.remove(en.c_name);
+        try self.inst_enum_done.put(try self.alloc.dupe(u8, mangled), {});
+        return en.c_name;
+    }
+
     // -- RFC-0004: generic monomorphization ---------------------------------
 
     /// Record every C symbol name that is already assigned, so monomorphized
@@ -1444,15 +1742,28 @@ const Self = struct {
 
     // -- generation: declarations, prototypes, globals ----------------------
 
+    fn emitInstUnits(self: *Self) !void {
+        for (self.inst_enum_order.items) |en| _ = try self.ensureInstEnum(en.name);
+        for (self.inst_agg_order.items) |agg| _ = try self.ensureInstAgg(agg.name);
+    }
+
     fn genAll(self: *Self) !void {
         // Enums/aggregates first so #line directives and type units are ordered.
+        // RFC-0005: generic base declarations never emit C; instances do.
         for (self.opts.modules) |m| {
             for (m.file.items) |item| switch (item) {
-                .struct_decl => |sd| _ = try self.ensureNamed(sd.name),
-                .enum_decl => |ed| _ = try self.ensureNamed(ed.name),
+                .struct_decl => |sd| {
+                    if (sd.generics.len != 0) continue;
+                    _ = try self.ensureNamed(sd.name);
+                },
+                .enum_decl => |ed| {
+                    if (ed.generics.len != 0) continue;
+                    _ = try self.ensureNamed(ed.name);
+                },
                 else => {},
             };
         }
+        try self.emitInstUnits();
         for (self.opts.modules) |m| {
             self.cur_module = m.name;
             self.cur_module_path = m.path;
@@ -1465,10 +1776,11 @@ const Self = struct {
                     try self.genProto(info);
                 },
                 .struct_decl => |sd| {
+                    if (sd.generics.len != 0) continue; // emitted via instances
                     const agg = self.aggs.get(try self.lastPathComponent(sd.name)) orelse continue;
                     var it = agg.methods.iterator();
                     while (it.next()) |entry| {
-                        if (entry.value_ptr.*.decl.generics.len != 0) continue; // E0500 (M2-3)
+                        if (entry.value_ptr.*.decl.generics.len != 0) continue;
                         try self.genProto(entry.value_ptr.*);
                     }
                 },
@@ -1495,6 +1807,9 @@ const Self = struct {
                 try inst_ready.append(info);
             }
         }
+        for (self.inst_agg_order.items) |agg| {
+            for (agg.method_order) |info| try self.genProto(info);
+        }
         // Bodies, in declaration order.
         for (self.opts.modules) |m| {
             self.cur_module = m.name;
@@ -1506,6 +1821,7 @@ const Self = struct {
                     if (fd.body != null and !info.is_extern) try self.genFnBody(info);
                 },
                 .struct_decl => |sd| {
+                    if (sd.generics.len != 0) continue; // emitted via instances
                     const agg = self.aggs.get(try self.lastPathComponent(sd.name)) orelse continue;
                     for (sd.methods) |md| {
                         if (md.generics.len != 0) continue;
@@ -1528,6 +1844,11 @@ const Self = struct {
         }
         for (inst_ready.items) |info| {
             try self.genFnBody(info);
+        }
+        for (self.inst_agg_order.items) |agg| {
+            for (agg.method_order) |info| {
+                if (info.decl.body != null) try self.genFnBody(info);
+            }
         }
     }
 
@@ -1748,7 +2069,7 @@ const Self = struct {
             .call => |x| return self.callExpr(buf, e, x.callee, x.args),
             .unary => |x| return self.unaryExpr(buf, x.op, x.operand, expect),
             .binary => |x| return self.binaryExpr(buf, x.op, x.lhs, x.rhs),
-            .struct_init => |x| return self.structInit(buf, e, x.type_name, x.fields),
+            .struct_init => |x| return self.structInit(buf, e, expect, x.type_name, x.fields),
             .array_lit => |x| return self.arrayLit(buf, e, x.ty, x.elems),
             .enum_lit => |x| return self.enumLit(buf, e, x.name, x.payload, expect),
             .cast => |x| {
@@ -2131,23 +2452,41 @@ const Self = struct {
         }
     }
 
-    fn structInit(self: *Self, buf: *Buf, e: *const ast.Expr, type_name: []const u8, fields: []const ast.FieldInit) !Val {
-        _ = e;
-        const last = try self.lastPathComponent(type_name);
-        const agg = self.aggs.get(last) orelse
-            return self.cgErr("E0901", .{}, "codegen: unknown struct type '{s}'", .{type_name});
+    fn structInit(self: *Self, buf: *Buf, e: *const ast.Expr, expect: ?Ty, type_name: []const u8, fields: []const ast.FieldInit) !Val {
+        var agg: ?*AggInfo = null;
+        // 1) Checker-resolved expression type (instance names are mangled).
+        if (self.programTy(e)) |t| agg = self.aggForTy(t);
+        // 2) Expected type from the surrounding annotation/return type.
+        if (agg == null) {
+            if (expect) |t| agg = self.aggForTy(t);
+        }
+        // 3) Fall back to the literal's name (non-generic structs only).
+        if (agg == null) {
+            const last = try self.lastPathComponent(type_name);
+            if (self.inst_aggs.get(last)) |a| {
+                agg = a;
+            } else if (self.aggs.get(last)) |a| {
+                if (a.decl.generics.len != 0) {
+                    return self.cgErr("E0901", ast.exprSpan(e), "codegen: generic aggregate '{s}' struct literal needs a known instantiation (annotate the binding, e.g. `Box<i32>`)", .{last});
+                }
+                agg = a;
+            }
+        }
+        const a = agg orelse
+            return self.cgErr("E0901", ast.exprSpan(e), "codegen: unknown struct type '{s}'", .{type_name});
+        if (self.inst_aggs.contains(a.name)) _ = try self.ensureInstAgg(a.name);
         var out = Buf.init(self.alloc);
-        try out.writer().print("({s}){{", .{agg.c_name});
+        try out.writer().print("({s}){{", .{a.c_name});
         for (fields, 0..) |fld, i| {
-            const fld_info = self.fieldOf(agg, fld.name) orelse
-                return self.cgErr("E0901", fld.span, "codegen: unknown field '{s}' on '{s}'", .{ fld.name, agg.name });
+            const fld_info = self.fieldOf(a, fld.name) orelse
+                return self.cgErr("E0901", fld.span, "codegen: unknown field '{s}' on '{s}'", .{ fld.name, a.name });
             const raw_fld = try self.expr(buf, fld.value, fld_info.ty);
             const fv = try self.coerce(raw_fld, fld_info.ty);
             if (i != 0) try out.appendSlice(", ");
             try out.writer().print(".{s} = {s}", .{ try self.cIdent(fld.name), fv.text });
         }
         try out.appendSlice("}");
-        return .{ .text = out.items, .ty = Ty{ .named = agg.name } };
+        return .{ .text = out.items, .ty = Ty{ .named = a.name } };
     }
 
     fn arrayLit(self: *Self, buf: *Buf, e: *const ast.Expr, maybe_ty: ?*ast.TypeRef, elems: []const *ast.Expr) !Val {
@@ -2634,9 +2973,21 @@ const Self = struct {
             if (p.mangledCall(call_expr)) |mangled| {
                 const info = self.ensureInstFn(mangled) orelse
                     return self.cgErr("E0901", ast.exprSpan(callee), "codegen: no instantiation for mangled call '{s}'", .{mangled});
-                // Instantiated functions are free functions (generic methods are
-                // E0500 in M2-2), so no receiver is passed even if the callee is
-                // module-qualified (`m.f(...)`).
+                // RFC-0005: an instantiated aggregate method call may also be
+                // keyed by mangled name ("Box$i32.get"); pass the receiver.
+                if (info.is_method) {
+                    if (callee.* != .field) {
+                        return self.cgErr("E0901", ast.exprSpan(callee), "codegen: instance method '{s}' needs a receiver", .{mangled});
+                    }
+                    const recv = try self.expr(buf, callee.field.obj, null);
+                    const via_ptr = switch (recv.ty) {
+                        .ptr, .raw_ptr => true,
+                        else => false,
+                    };
+                    return self.maybeAutoTry(buf, try self.emitCall(buf, info, .{ .recv = recv, .via_ptr = via_ptr }, args, callee));
+                }
+                // Plain instantiated free function (works for module-qualified
+                // `m.f(...)` too: no receiver is passed).
                 return self.maybeAutoTry(buf, try self.emitCall(buf, info, null, args, callee));
             }
         }
@@ -3375,6 +3726,11 @@ fn isCKeyword(name: []const u8) bool {
 
 const testing = std.testing;
 
+const TestMethod = struct {
+    name: []const u8,
+    decl: *const ast.FnDecl,
+};
+
 const TestBuilder = struct {
     arena: std.heap.ArenaAllocator,
     alloc: std.mem.Allocator,
@@ -3476,6 +3832,12 @@ const TestBuilder = struct {
         return p;
     }
 
+    fn namedTyArgs(self: *TestBuilder, name: []const u8, args: []const *ast.TypeRef) *ast.TypeRef {
+        const p = self.alloc.create(ast.TypeRef) catch unreachable;
+        p.* = .{ .named = .{ .name = name, .args = args } };
+        return p;
+    }
+
     fn ptrTy(self: *TestBuilder, child: *ast.TypeRef, mutable: bool) *ast.TypeRef {
         const p = self.alloc.create(ast.TypeRef) catch unreachable;
         p.* = .{ .ptr = .{ .child = child, .mutable = mutable } };
@@ -3529,6 +3891,26 @@ const TestBuilder = struct {
         const p = self.alloc.create(ast.TypeRef) catch unreachable;
         p.* = .{ .error_set_union = .{ .set = set, .payload = payload } };
         return p;
+    }
+
+    /// Build a `types.AggregateInfo` for a generic aggregate instance.
+    fn aggInfo(
+        self: *TestBuilder,
+        name: []const u8,
+        fields: []const types.FieldInfo,
+        method_pairs: []const TestMethod,
+    ) !*types.AggregateInfo {
+        const info = try self.alloc.create(types.AggregateInfo);
+        var methods = std.StringHashMap(*const ast.FnDecl).init(self.alloc);
+        for (method_pairs) |mp| try methods.put(mp.name, mp.decl);
+        info.* = .{
+            .name = name,
+            .kind = .struct_,
+            .fields = fields,
+            .methods = methods,
+            .generics = &.{},
+        };
+        return info;
     }
 
     fn errSetDecl(self: *TestBuilder, name: []const u8, variants: []const []const u8) *ast.ErrorSetDecl {
@@ -4192,4 +4574,272 @@ test "codegen: instance names stay unique even if sanitize() collides" {
     try testing.expect(std.mem.indexOf(u8, c, "z_g_f_a_b(") != null);
     try testing.expect(std.mem.indexOf(u8, c, "z_g_f_a_b_2(") != null);
     try t.compileRun(c, "ok\n");
+}
+
+
+test "codegen: generic aggregates (Box<T>, Pair<A,B>, nested) typedefs/methods/init (RFC-0005)" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+
+    // ---- types
+    var ctx = try types.TypeCtx.init(t.alloc);
+    const i32_id = try ctx.add(.{ .int = .{ .bits = 32, .signed = true } });
+    const str_id = try ctx.add(.str);
+    const void_id = try ctx.add(.void);
+    const box_i32_id = try ctx.add(.{ .named = "Box$i32" });
+    const box_str_id = try ctx.add(.{ .named = "Box$str" });
+    const pair_id = try ctx.add(.{ .named = "Pair$i32$str" });
+    const box_box_id = try ctx.add(.{ .named = "Box$Box$i32" });
+    _ = pair_id;
+    _ = box_box_id;
+    const self_ptr_i32 = try ctx.add(.{ .ptr = .{ .child = box_i32_id, .mutable = false } });
+    const self_mut_i32 = try ctx.add(.{ .ptr = .{ .child = box_i32_id, .mutable = true } });
+    const self_ptr_str = try ctx.add(.{ .ptr = .{ .child = box_str_id, .mutable = false } });
+    var prog = types.Program.init(t.alloc, &ctx);
+
+    // ---- cloned method decls (bodies are concrete; sigs drive param types)
+    const get_i32 = t.fnDeclPtr(
+        "get",
+        &[_]ast.Param{.{ .name = "self", .ty = t.ptrTy(t.namedTy("Box"), false), .is_self = true, .span = .{} }},
+        t.namedTy("T"),
+        t.block(&[_]*ast.Stmt{t.retStmt(t.field(t.selfRef(), "value"))}, null),
+        &[_][]const u8{},
+    );
+    const set_i32 = t.fnDeclPtr(
+        "set",
+        &[_]ast.Param{
+            .{ .name = "self", .ty = t.ptrTy(t.namedTy("Box"), true), .is_self = true, .span = .{} },
+            .{ .name = "v", .ty = t.namedTy("T"), .span = .{} },
+        },
+        null,
+        t.block(&[_]*ast.Stmt{
+            t.assignStmt(t.field(t.selfRef(), "value"), .assign, t.ident("v")),
+        }, null),
+        &[_][]const u8{},
+    );
+    const get_str = t.fnDeclPtr(
+        "get",
+        &[_]ast.Param{.{ .name = "self", .ty = t.ptrTy(t.namedTy("Box"), false), .is_self = true, .span = .{} }},
+        t.namedTy("T"),
+        t.block(&[_]*ast.Stmt{t.retStmt(t.field(t.selfRef(), "value"))}, null),
+        &[_][]const u8{},
+    );
+
+    // ---- generic base declarations (never emitted as C)
+    const box_decl = t.structDecl("Box", &[_]ast.FieldDecl{
+        .{ .name = "value", .ty = t.namedTy("T"), .span = .{} },
+    }, &[_]*ast.FnDecl{ get_i32, set_i32 });
+    box_decl.generics = &[_]ast.GenericParam{.{ .name = "T" }};
+    const pair_decl = t.structDecl("Pair", &[_]ast.FieldDecl{
+        .{ .name = "first", .ty = t.namedTy("A"), .span = .{} },
+        .{ .name = "second", .ty = t.namedTy("B"), .span = .{} },
+    }, &[_]*ast.FnDecl{});
+    pair_decl.generics = &[_]ast.GenericParam{.{ .name = "A" }, .{ .name = "B" }};
+
+    // ---- Program aggregates for each instance (checker's metadata)
+    try prog.aggregates.put("Box$i32", try t.aggInfo("Box$i32", &[_]types.FieldInfo{
+        .{ .name = "value", .ty = i32_id, .public = true },
+    }, &[_]TestMethod{
+        .{ .name = "get", .decl = get_i32 },
+        .{ .name = "set", .decl = set_i32 },
+    }));
+    try prog.aggregates.put("Box$str", try t.aggInfo("Box$str", &[_]types.FieldInfo{
+        .{ .name = "value", .ty = str_id, .public = true },
+    }, &[_]TestMethod{
+        .{ .name = "get", .decl = get_str },
+    }));
+    try prog.aggregates.put("Pair$i32$str", try t.aggInfo("Pair$i32$str", &[_]types.FieldInfo{
+        .{ .name = "first", .ty = i32_id, .public = true },
+        .{ .name = "second", .ty = str_id, .public = true },
+    }, &[_]TestMethod{}));
+    try prog.aggregates.put("Box$Box$i32", try t.aggInfo("Box$Box$i32", &[_]types.FieldInfo{
+        .{ .name = "value", .ty = box_i32_id, .public = true },
+    }, &[_]TestMethod{}));
+
+    // ---- fn_sigs for instance methods (keys "Box$i32.get", ...)
+    try prog.fn_sigs.put("Box$i32.get", .{
+        .name = "Box$i32.get",
+        .params = &[_]types.ParamInfo{.{ .name = "self", .ty = self_ptr_i32, .mutable = false }},
+        .ret = i32_id,
+        .decl = get_i32,
+    });
+    try prog.fn_sigs.put("Box$i32.set", .{
+        .name = "Box$i32.set",
+        .params = &[_]types.ParamInfo{
+            .{ .name = "self", .ty = self_mut_i32, .mutable = true },
+            .{ .name = "v", .ty = i32_id, .mutable = false },
+        },
+        .ret = void_id,
+        .decl = set_i32,
+    });
+    try prog.fn_sigs.put("Box$str.get", .{
+        .name = "Box$str.get",
+        .params = &[_]types.ParamInfo{.{ .name = "self", .ty = self_ptr_str, .mutable = false }},
+        .ret = str_id,
+        .decl = get_str,
+    });
+
+    // ---- instantiations (order defines emission/dedupe)
+    try prog.instantiations.append(.{
+        .base_name = "Box", .kind = .aggregate,
+        .type_args = &[_]types.TypeId{i32_id}, .type_names = &[_][]const u8{"i32"},
+        .mangled = "Box$i32", .struct_decl = box_decl,
+    });
+    try prog.instantiations.append(.{
+        .base_name = "Box", .kind = .aggregate,
+        .type_args = &[_]types.TypeId{str_id}, .type_names = &[_][]const u8{"str"},
+        .mangled = "Box$str", .struct_decl = box_decl,
+    });
+    try prog.instantiations.append(.{
+        .base_name = "Pair", .kind = .aggregate,
+        .type_args = &[_]types.TypeId{ i32_id, str_id }, .type_names = &[_][]const u8{ "i32", "str" },
+        .mangled = "Pair$i32$str", .struct_decl = pair_decl,
+    });
+    try prog.instantiations.append(.{
+        .base_name = "Box", .kind = .aggregate,
+        .type_args = &[_]types.TypeId{box_i32_id}, .type_names = &[_][]const u8{"Box$i32"},
+        .mangled = "Box$Box$i32", .struct_decl = box_decl,
+    });
+
+    // ---- main: struct init / field access / instance method calls
+    const b_ty = t.namedTyArgs("Box", &[_]*ast.TypeRef{t.namedTy("i32")});
+    const s_ty = t.namedTyArgs("Box", &[_]*ast.TypeRef{t.namedTy("str")});
+    const bb_ty = t.namedTyArgs("Box", &[_]*ast.TypeRef{t.namedTyArgs("Box", &[_]*ast.TypeRef{t.namedTy("i32")})});
+    const p_ty = t.namedTyArgs("Pair", &[_]*ast.TypeRef{ t.namedTy("i32"), t.namedTy("str") });
+    const b_ident = t.ident("b");
+    const s_ident = t.ident("s");
+    const bb_ident = t.ident("bb");
+    const p_ident = t.ident("p");
+    const main_body = t.block(&[_]*ast.Stmt{
+        t.letStmt("b", b_ty, t.structInit("Box", &[_]ast.FieldInit{
+            .{ .name = "value", .value = t.intLit("7"), .span = .{} },
+        }), true),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.field(b_ident, "get"), &[_]*ast.Expr{}), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.call(t.field(b_ident, "set"), &[_]*ast.Expr{t.intLit("9")})),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.field(b_ident, "get"), &[_]*ast.Expr{}), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.letStmt("s", s_ty, t.structInit("Box", &[_]ast.FieldInit{
+            .{ .name = "value", .value = t.strLit("hi"), .span = .{} },
+        }), true),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.call(t.field(s_ident, "get"), &[_]*ast.Expr{})})),
+        t.letStmt("bb", bb_ty, t.structInit("Box", &[_]ast.FieldInit{
+            .{ .name = "value", .value = t.structInit("Box", &[_]ast.FieldInit{
+                .{ .name = "value", .value = t.intLit("5"), .span = .{} },
+            }), .span = .{} },
+        }), true),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.field(t.field(bb_ident, "value"), "get"), &[_]*ast.Expr{}), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.letStmt("p", p_ty, t.structInit("Pair", &[_]ast.FieldInit{
+            .{ .name = "first", .value = t.intLit("1"), .span = .{} },
+            .{ .name = "second", .value = t.strLit("x"), .span = .{} },
+        }), true),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.field(p_ident, "first"), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.field(p_ident, "second")})),
+    }, null);
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, main_body, &[_][]const u8{});
+    const f = t.file(&[_]ast.Item{
+        .{ .struct_decl = box_decl },
+        .{ .struct_decl = pair_decl },
+        .{ .fn_decl = main },
+    });
+
+    const c = try t.emitProgramWithProgram(f, &prog);
+
+    // One typedef per instance; generic base declarations emit nothing.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "struct z_g_Box_i32 {"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "struct z_g_Box_str {"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "struct z_g_Pair_i32_str {"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "struct z_g_Box_Box_i32 {"));
+    try testing.expect(std.mem.indexOf(u8, c, "struct z_Box {") == null);
+    try testing.expect(std.mem.indexOf(u8, c, "struct z_Pair {") == null);
+    // Nested instance field uses the nested instance C type.
+    try testing.expect(std.mem.indexOf(u8, c, "z_g_Box_i32 value;") != null);
+    // Methods: exactly one prototype + one definition each.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "z_g_Box_i32_get(z_g_Box_i32* self);"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "z_g_Box_i32_get(z_g_Box_i32* self) {"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "z_g_Box_i32_set(z_g_Box_i32* self, int32_t v);"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "z_g_Box_i32_set(z_g_Box_i32* self, int32_t v) {"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "z_g_Box_str_get(z_g_Box_str* self);"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "z_g_Box_str_get(z_g_Box_str* self) {"));
+    // Instance struct literals and method calls are wired.
+    try testing.expect(std.mem.indexOf(u8, c, "(z_g_Box_i32){.value = 7}") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "(z_g_Box_Box_i32){.value = (z_g_Box_i32){.value = 5}}") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "z_g_Box_i32_get(&(b))") != null);
+
+    try t.compileRun(c, "7\n9\nhi\n5\n1\nx\n");
+}
+
+test "codegen: generic enum instance (Maybe<T>) typedef + payload + match (RFC-0005)" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+
+    var ctx = try types.TypeCtx.init(t.alloc);
+    const i32_id = try ctx.add(.{ .int = .{ .bits = 32, .signed = true } });
+    const maybe_id = try ctx.add(.{ .named = "Maybe$i32" });
+    _ = maybe_id;
+    var prog = types.Program.init(t.alloc, &ctx);
+
+    const base_enum = t.enumDecl("Maybe", &[_]ast.EnumVariant{
+        .{ .name = "none", .payload = null, .span = .{} },
+        .{ .name = "some", .payload = t.namedTy("T"), .span = .{} },
+    });
+    base_enum.generics = &[_]ast.GenericParam{.{ .name = "T" }};
+
+    const inst = try t.alloc.create(types.EnumInfo);
+    inst.* = .{
+        .name = "Maybe$i32",
+        .variants = &[_]types.VariantInfo{
+            .{ .name = "none", .payload = null, .tag = 0 },
+            .{ .name = "some", .payload = i32_id, .tag = 1 },
+        },
+    };
+    try prog.enums.put("Maybe$i32", inst);
+    try prog.instantiations.append(.{
+        .base_name = "Maybe", .kind = .aggregate,
+        .type_args = &[_]types.TypeId{i32_id}, .type_names = &[_][]const u8{"i32"},
+        .mangled = "Maybe$i32", .struct_decl = null,
+    });
+
+    const m_ty = t.namedTyArgs("Maybe", &[_]*ast.TypeRef{t.namedTy("i32")});
+    const m_ident = t.ident("m");
+    const arm_none = ast.MatchExpr.Arm{
+        .pattern = .{ .variant = .{ .name = "none", .binding = null, .span = .{} } },
+        .body = t.block(&[_]*ast.Stmt{
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("none")})),
+        }, null),
+    };
+    const arm_some = ast.MatchExpr.Arm{
+        .pattern = .{ .variant = .{ .name = "some", .binding = "v", .span = .{} } },
+        .body = t.block(&[_]*ast.Stmt{
+            t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.ident("v"), t.namedTy("i64"))})),
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        }, null),
+    };
+    const match_e = t.e(.{ .match_expr = @constCast(&ast.MatchExpr{
+        .subject = m_ident,
+        .arms = &[_]ast.MatchExpr.Arm{ arm_none, arm_some },
+        .span = .{},
+    }) });
+    const main_body = t.block(&[_]*ast.Stmt{
+        t.letStmt("m", m_ty, t.enumLit("some", t.intLit("3")), false),
+        t.exprStmt(match_e),
+    }, null);
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, main_body, &[_][]const u8{});
+    const f = t.file(&[_]ast.Item{
+        .{ .enum_decl = base_enum },
+        .{ .fn_decl = main },
+    });
+
+    const c = try t.emitProgramWithProgram(f, &prog);
+    // Instance enum typedef + tag constants, generic base emits nothing.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "} z_g_Maybe_i32_tag;"));
+    try testing.expect(std.mem.indexOf(u8, c, "z_g_Maybe_i32_some") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "z_Maybe_tag") == null);
+    try testing.expect(std.mem.indexOf(u8, c, ".tag = z_g_Maybe_i32_some, .u = { .some = 3 }") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "== z_g_Maybe_i32_some") != null);
+    try t.compileRun(c, "3\n");
 }

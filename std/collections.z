@@ -1,0 +1,62 @@
+//! Z M2-3 标准库：泛型容器（RFC-0005 示范）。
+//!
+//! 仅提供无分配器的最小容器 `Box<T>` / `Pair<A, B>`；需要分配器的 `List<T>` 等
+//! 容器留待 M2-4。所有方法复杂度 O(1)、无分配、线程安全（值内联存储）。
+
+/// 单值容器：内联存储一个 T。
+pub struct Box<T> {
+    value: T
+
+    /// 读取值的拷贝。
+    /// 复杂度 O(1)；分配：无；线程安全：是。
+    pub fn get(self: &Box<T>) -> T {
+        return self.value;
+    }
+
+    /// 写入新值。
+    /// 复杂度 O(1)；分配：无；线程安全：是。
+    pub fn set(self: &mut Box<T>, v: T) -> void {
+        self.value = v;
+    }
+}
+
+/// 双值容器：两个字段类型可以不同。
+pub struct Pair<A, B> {
+    first: A
+    second: B
+
+    /// 交换字段类型顺序，返回 `Pair<B, A>`。
+    /// 复杂度 O(1)；分配：无；线程安全：是。
+    pub fn swap(self: &mut Pair<A, B>) -> Pair<B, A> {
+        return Pair { first: self.second, second: self.first };
+    }
+}
+
+/// `Box<i32>` / `Box<str>` 两实例 + `Pair<i32, i64>` swap 的 std 自测。
+#[test]
+fn test_box_and_pair() -> !void {
+    var b32: Box<i32> = Box { value: 5 };
+    if (b32.get() != 5) {
+        return error.collections_test_failed;
+    }
+    b32.set(9);
+    if (b32.get() != 9) {
+        return error.collections_test_failed;
+    }
+
+    let s: Box<str> = Box { value: "collections" };
+    if (@len(s.get()) != 11) {
+        return error.collections_test_failed;
+    }
+
+    let big: i64 = 9000000007;
+    var p: Pair<i32, i64> = Pair { first: 1, second: big };
+    let q = p.swap();
+    if (q.first != big) {
+        return error.collections_test_failed;
+    }
+    if (q.second != 1) {
+        return error.collections_test_failed;
+    }
+    return;
+}

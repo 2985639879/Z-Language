@@ -1,0 +1,30 @@
+module main;
+
+import std.io;
+
+enum Maybe<T> {
+    none
+    some(T)
+}
+
+fn main() -> !void {
+    let a: Maybe<i32> = .some(7);
+    match a {
+        .some(v) => {
+            io.print_int(v as i64);
+        }
+        .none => {
+            io.println("none");
+        }
+    }
+    io.newline();
+    let b: Maybe<str> = .none;
+    match b {
+        .some(s) => {
+            io.println(s);
+        }
+        .none => {
+            io.println("none");
+        }
+    }
+}

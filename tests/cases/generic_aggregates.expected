@@ -1,0 +1,8 @@
+box_i32=7
+box_i32_after_set=42
+box_str=hello
+pair_first=one
+pair_second=1
+nested_outer=99
+make_i32=5
+make_str=boxed

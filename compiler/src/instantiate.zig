@@ -13,6 +13,12 @@
 //!    recursively substitutes inside all composite type forms
 //!    (`slice`/`many_ptr`/`array`/`inferred_array`/`optional`/`error_union`/
 //!    `error_set_union`/`ptr`/`raw_ptr`/`func`/`named.args`).
+//!  * `Env.structDecl(decl, new_name)` / `Env.enumDecl(decl, new_name)` clone a
+//!    generic aggregate/enum (RFC-0005): field types and enum variant payloads
+//!    are substituted, methods are cloned through `fnDecl` (so `T` inside method
+//!    bodies is substituted too), `generics` is cleared, `kind`/`visibility`/
+//!    `span` are preserved and the declaration is renamed. Generic enum
+//!    declarations (`enum Maybe<T>`) are supported since contract v1.6.
 //!  * `Env.fnDecl(decl, new_name)` returns a completely fresh `ast.FnDecl`:
 //!    every `Expr`/`Stmt`/`Block`/`Pattern`/`FieldInit`/`IfExpr`/`MatchExpr`
 //!    node is newly allocated, `name = new_name`, `generics = &.{}`, and
@@ -153,6 +159,65 @@ pub const Env = struct {
             .generics = &.{}, // monomorphized: no generic parameters remain
             .is_extern = decl.is_extern,
             .attrs = attrs,
+            .span = decl.span,
+        };
+        return out;
+    }
+
+    /// Deep-clone a generic `struct`/`class` with type parameters substituted
+    /// and renamed to `new_name` (RFC-0005). Method declarations are cloned via
+    /// [`fnDecl`] with their **original names preserved** (the checker registers
+    /// them under mangled keys such as `Box$i32.get`; `aggregate.methods` lookup
+    /// keeps using the plain method name). `generics` is cleared; `kind`,
+    /// `visibility` and `span` are preserved. The input AST is not modified.
+    pub fn structDecl(self: *Env, decl: *const ast.StructDecl, new_name: []const u8) AllocError!*ast.StructDecl {
+        const fields = try self.alloc.alloc(ast.FieldDecl, decl.fields.len);
+        for (decl.fields, 0..) |f, i| {
+            fields[i] = .{
+                .name = f.name,
+                .ty = try self.typeRef(f.ty),
+                .visibility = f.visibility,
+                .span = f.span,
+            };
+        }
+        const methods = try self.alloc.alloc(*ast.FnDecl, decl.methods.len);
+        for (decl.methods, 0..) |m, i| {
+            // Method name stays as written; only the body/signature types change.
+            methods[i] = try self.fnDecl(m, m.name);
+        }
+        const out = try self.alloc.create(ast.StructDecl);
+        out.* = .{
+            .kind = decl.kind,
+            .name = new_name,
+            .visibility = decl.visibility,
+            .generics = &.{}, // monomorphized: no generic parameters remain
+            .fields = fields,
+            .methods = methods,
+            .span = decl.span,
+        };
+        return out;
+    }
+
+    /// Deep-clone a generic enum with type parameters substituted and renamed
+    /// to `new_name` (RFC-0005 / contract v1.6). Variant payload types are
+    /// substituted (including composite forms such as `[]T` / `?T` / `Box<T>`);
+    /// `generics` is cleared; `name`, `visibility` and `span` are preserved; the
+    /// input AST is not modified.
+    pub fn enumDecl(self: *Env, decl: *const ast.EnumDecl, new_name: []const u8) AllocError!*ast.EnumDecl {
+        const variants = try self.alloc.alloc(ast.EnumVariant, decl.variants.len);
+        for (decl.variants, 0..) |v, i| {
+            variants[i] = .{
+                .name = v.name,
+                .payload = if (v.payload) |p| try self.typeRef(p) else null,
+                .span = v.span,
+            };
+        }
+        const out = try self.alloc.create(ast.EnumDecl);
+        out.* = .{
+            .name = new_name,
+            .visibility = decl.visibility,
+            .generics = &.{}, // monomorphized: no generic parameters remain
+            .variants = variants,
             .span = decl.span,
         };
         return out;
@@ -364,6 +429,22 @@ fn parseFirstFn(alloc: std.mem.Allocator, src: []const u8, bag: *diag.DiagBag) !
         if (item == .fn_decl) return item.fn_decl;
     }
     return error.NoFunctionInSnippet;
+}
+
+fn parseFirstStruct(alloc: std.mem.Allocator, src: []const u8, bag: *diag.DiagBag) !*ast.StructDecl {
+    const file = try parser.parseFile(alloc, src, bag);
+    for (file.items) |item| {
+        if (item == .struct_decl) return item.struct_decl;
+    }
+    return error.NoStructInSnippet;
+}
+
+fn parseFirstEnum(alloc: std.mem.Allocator, src: []const u8, bag: *diag.DiagBag) !*ast.EnumDecl {
+    const file = try parser.parseFile(alloc, src, bag);
+    for (file.items) |item| {
+        if (item == .enum_decl) return item.enum_decl;
+    }
+    return error.NoEnumInSnippet;
 }
 
 fn namedType(alloc: std.mem.Allocator, name: []const u8) !*ast.TypeRef {
@@ -772,4 +853,262 @@ test "instantiate: multiple generic params + unmatched names preserved" {
     try testing.expectEqual(@as(usize, 2), ret.named.args.len);
     try testing.expectEqualStrings("i32", namedName(ret.named.args[0]));
     try testing.expectEqualStrings("str", namedName(ret.named.args[1]));
+}
+
+// ---------------------------------------------------------------------------
+// M2-3 generic aggregates (RFC-0005)
+// ---------------------------------------------------------------------------
+
+const box_source =
+    \\struct Box<T> {
+    \\    value: T
+    \\
+    \\    fn get(self: &Box<T>) -> T {
+    \\        return self.value;
+    \\    }
+    \\
+    \\    fn set(self: &mut Box<T>, v: T) -> void {
+    \\        self.value = v;
+    \\    }
+    \\}
+;
+
+test "instantiate: structDecl substitutes fields + method signature/body (T=i32)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const decl = try parseFirstStruct(alloc, box_source, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 1), decl.generics.len);
+    try testing.expectEqual(@as(usize, 2), decl.methods.len);
+
+    const i32_ref = try namedType(alloc, "i32");
+    var params = [_][]const u8{"T"};
+    var args = [_]*ast.TypeRef{i32_ref};
+    var env = Env.init(alloc, &params, &args);
+    const clone = try env.structDecl(decl, "Box$i32");
+
+    // Declaration identity / shape.
+    try testing.expectEqualStrings("Box$i32", clone.name);
+    try testing.expectEqual(ast.AggregateKind.struct_, clone.kind);
+    try testing.expectEqual(@as(usize, 0), clone.generics.len);
+    try testing.expect(ptrDiff(clone, decl));
+    try testing.expect(ptrDiff(clone.fields.ptr, decl.fields.ptr));
+    try testing.expect(ptrDiff(clone.methods.ptr, decl.methods.ptr));
+
+    // Field type substituted, fresh node.
+    try testing.expectEqual(@as(usize, 1), clone.fields.len);
+    try testing.expectEqualStrings("i32", namedName(clone.fields[0].ty));
+    try testing.expect(ptrDiff(clone.fields[0].ty, decl.fields[0].ty));
+
+    // Methods are cloned via fnDecl: names preserved, bodies deep-copied,
+    // `self: &Box<T>` and the return `T` substituted.
+    const get = clone.methods[0];
+    try testing.expectEqualStrings("get", get.name);
+    try testing.expectEqual(@as(usize, 0), get.generics.len);
+    try testing.expect(get.params[0].is_self);
+    try testing.expect(get.params[0].ty.* == .ptr);
+    const self_box = get.params[0].ty.ptr.child;
+    try testing.expect(self_box.* == .named);
+    try testing.expectEqualStrings("Box", namedName(self_box));
+    try testing.expectEqual(@as(usize, 1), self_box.named.args.len);
+    try testing.expectEqualStrings("i32", namedName(self_box.named.args[0]));
+    try testing.expectEqualStrings("i32", namedName(get.ret.?));
+    try testing.expect(ptrDiff(get, decl.methods[0]));
+    try testing.expect(ptrDiff(get.body.?, decl.methods[0].body.?));
+    try testing.expect(ptrDiff(get.body.?.stmts[0], decl.methods[0].body.?.stmts[0]));
+    const ret_val = get.body.?.stmts[0].return_stmt.value.?;
+    try testing.expect(ret_val.* == .field);
+    try testing.expect(ptrDiff(ret_val, decl.methods[0].body.?.stmts[0].return_stmt.value.?));
+
+    const set = clone.methods[1];
+    try testing.expectEqualStrings("set", set.name);
+    try testing.expectEqual(@as(usize, 2), set.params.len);
+    try testing.expectEqualStrings("i32", namedName(set.params[1].ty)); // v: T
+    try testing.expect(set.params[0].ty.ptr.mutable);
+    const assign = set.body.?.stmts[0];
+    try testing.expect(assign.* == .assign);
+    try testing.expect(ptrDiff(assign, decl.methods[1].body.?.stmts[0]));
+
+    // Input AST untouched.
+    try testing.expectEqual(ast.AggregateKind.struct_, decl.kind);
+    try testing.expectEqual(@as(usize, 1), decl.generics.len);
+    try testing.expectEqualStrings("T", namedName(decl.fields[0].ty));
+    try testing.expectEqualStrings("T", namedName(decl.methods[0].ret.?));
+    try testing.expectEqualStrings("T", namedName(decl.methods[1].params[1].ty));
+    try testing.expectEqualStrings("T", namedName(decl.methods[0].params[0].ty.ptr.child.named.args[0]));
+}
+
+test "instantiate: Box<T> T=str clone is independent from T=i32 clone" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const decl = try parseFirstStruct(alloc, box_source, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+
+    const i32_ref = try namedType(alloc, "i32");
+    const str_ref = try namedType(alloc, "str");
+    var p1 = [_][]const u8{"T"};
+    var a1 = [_]*ast.TypeRef{i32_ref};
+    var p2 = [_][]const u8{"T"};
+    var a2 = [_]*ast.TypeRef{str_ref};
+    var env_i32 = Env.init(alloc, &p1, &a1);
+    var env_str = Env.init(alloc, &p2, &a2);
+    const b_i32 = try env_i32.structDecl(decl, "Box$i32");
+    const b_str = try env_str.structDecl(decl, "Box$str");
+
+    try testing.expectEqualStrings("i32", namedName(b_i32.fields[0].ty));
+    try testing.expectEqualStrings("str", namedName(b_str.fields[0].ty));
+    try testing.expectEqualStrings("i32", namedName(b_i32.methods[0].ret.?));
+    try testing.expectEqualStrings("str", namedName(b_str.methods[0].ret.?));
+    try testing.expectEqualStrings("str", namedName(b_str.methods[1].params[1].ty));
+    try testing.expect(ptrDiff(b_i32.fields[0].ty, b_str.fields[0].ty));
+    try testing.expect(ptrDiff(b_i32.methods[0], b_str.methods[0]));
+    try testing.expect(ptrDiff(b_i32.methods[0].body.?, b_str.methods[0].body.?));
+    // Neither clone leaks into the other or into the input.
+    try testing.expectEqualStrings("i32", namedName(b_i32.fields[0].ty));
+    try testing.expectEqualStrings("T", namedName(decl.fields[0].ty));
+}
+
+test "instantiate: Pair<A, B> class clone (kind/visibility/self/return/struct init)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const decl = try parseFirstStruct(alloc,
+        \\pub class Pair<A, B> {
+        \\    first: A
+        \\    second: B
+        \\
+        \\    fn swap(self: &mut Pair<A, B>) -> Pair<A, B> {
+        \\        return Pair { first: self.second, second: self.first };
+        \\    }
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(ast.AggregateKind.class, decl.kind);
+
+    const i32_ref = try namedType(alloc, "i32");
+    const str_ref = try namedType(alloc, "str");
+    var params = [_][]const u8{ "A", "B" };
+    var args = [_]*ast.TypeRef{ i32_ref, str_ref };
+    var env = Env.init(alloc, &params, &args);
+    const clone = try env.structDecl(decl, "Pair$i32$str");
+
+    try testing.expectEqual(ast.AggregateKind.class, clone.kind); // kind preserved
+    try testing.expectEqual(ast.Visibility.public, clone.visibility); // visibility preserved
+    try testing.expectEqual(@as(usize, 0), clone.generics.len);
+    try testing.expectEqualStrings("Pair$i32$str", clone.name);
+    try testing.expectEqualStrings("i32", namedName(clone.fields[0].ty));
+    try testing.expectEqualStrings("str", namedName(clone.fields[1].ty));
+
+    const swap = clone.methods[0];
+    const self_pair = swap.params[0].ty.ptr.child;
+    try testing.expectEqualStrings("Pair", namedName(self_pair));
+    try testing.expectEqual(@as(usize, 2), self_pair.named.args.len);
+    try testing.expectEqualStrings("i32", namedName(self_pair.named.args[0]));
+    try testing.expectEqualStrings("str", namedName(self_pair.named.args[1]));
+    const ret = swap.ret.?;
+    try testing.expectEqualStrings("Pair", namedName(ret));
+    try testing.expectEqualStrings("i32", namedName(ret.named.args[0]));
+    try testing.expectEqualStrings("str", namedName(ret.named.args[1]));
+
+    // Method body struct literal / field accesses are deep-cloned.
+    const ret_expr = swap.body.?.stmts[0].return_stmt.value.?;
+    try testing.expect(ret_expr.* == .struct_init);
+    try testing.expectEqual(@as(usize, 2), ret_expr.struct_init.fields.len);
+    const orig_ret_expr = decl.methods[0].body.?.stmts[0].return_stmt.value.?;
+    try testing.expect(ptrDiff(ret_expr.struct_init.fields.ptr, orig_ret_expr.struct_init.fields.ptr));
+    try testing.expect(ptrDiff(ret_expr.struct_init.fields[0].value, orig_ret_expr.struct_init.fields[0].value));
+
+    // Input untouched.
+    try testing.expectEqualStrings("A", namedName(decl.fields[0].ty));
+    try testing.expectEqualStrings("B", namedName(decl.methods[0].ret.?.named.args[1]));
+}
+
+test "instantiate: nested Box<Box<i32>> substitution" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const decl = try parseFirstStruct(alloc, box_source, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+
+    // Type argument: Box<i32>
+    const inner_i32 = try namedType(alloc, "i32");
+    const box_i32 = try alloc.create(ast.TypeRef);
+    const inner_args = try alloc.alloc(*ast.TypeRef, 1);
+    inner_args[0] = inner_i32;
+    box_i32.* = .{ .named = .{ .name = "Box", .args = inner_args } };
+
+    var params = [_][]const u8{"T"};
+    var args = [_]*ast.TypeRef{box_i32};
+    var env = Env.init(alloc, &params, &args);
+    const clone = try env.structDecl(decl, "Box$Box$i32");
+
+    // Instantiating `Box<T>` with `T = Box<i32>` gives the instance `Box$Box$i32`
+    // whose field type is `Box<i32>` (a reference to the nested instantiation).
+    const field_ty = clone.fields[0].ty;
+    try testing.expectEqualStrings("Box", namedName(field_ty));
+    try testing.expectEqual(@as(usize, 1), field_ty.named.args.len);
+    try testing.expectEqualStrings("i32", namedName(field_ty.named.args[0]));
+
+    // The nested type is a fresh deep clone (no alias with the type argument),
+    // including the nested argument node itself.
+    try testing.expect(ptrDiff(field_ty, box_i32));
+    try testing.expect(ptrDiff(field_ty.named.args.ptr, box_i32.named.args.ptr));
+    try testing.expect(ptrDiff(field_ty.named.args[0], inner_i32));
+    try testing.expect(ptrDiff(field_ty.named.args[0], box_i32.named.args[0]));
+
+    // Method return type is `T` -> `Box<i32>` as well.
+    const ret = clone.methods[0].ret.?;
+    try testing.expectEqualStrings("Box", namedName(ret));
+    try testing.expectEqualStrings("i32", namedName(ret.named.args[0]));
+
+    // Input untouched.
+    try testing.expectEqualStrings("T", namedName(decl.fields[0].ty));
+}
+
+test "instantiate: enumDecl substitutes variant payload types" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const decl = try parseFirstEnum(alloc,
+        \\pub enum Maybe<T> {
+        \\    none,
+        \\    some(T),
+        \\    many([]T),
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 3), decl.variants.len);
+    try testing.expectEqual(@as(usize, 1), decl.generics.len);
+    try testing.expectEqualStrings("T", decl.generics[0].name);
+
+    const i32_ref = try namedType(alloc, "i32");
+    var params = [_][]const u8{"T"};
+    var args = [_]*ast.TypeRef{i32_ref};
+    var env = Env.init(alloc, &params, &args);
+    const clone = try env.enumDecl(decl, "Maybe$i32");
+
+    try testing.expectEqualStrings("Maybe$i32", clone.name);
+    try testing.expectEqual(ast.Visibility.public, clone.visibility); // preserved
+    try testing.expectEqual(@as(usize, 0), clone.generics.len); // cleared
+    try testing.expect(ptrDiff(clone, decl));
+    try testing.expect(ptrDiff(clone.variants.ptr, decl.variants.ptr));
+    try testing.expectEqual(@as(usize, 3), clone.variants.len);
+    try testing.expect(clone.variants[0].payload == null); // none
+    try testing.expectEqualStrings("some", clone.variants[1].name);
+    try testing.expectEqualStrings("i32", namedName(clone.variants[1].payload.?));
+    try testing.expect(clone.variants[2].payload.?.* == .slice);
+    try testing.expectEqualStrings("i32", namedName(clone.variants[2].payload.?.slice));
+    try testing.expect(ptrDiff(clone.variants[1].payload.?, decl.variants[1].payload.?));
+    try testing.expect(ptrDiff(clone.variants[2].payload.?.slice, decl.variants[2].payload.?.slice));
+
+    // Input untouched.
+    try testing.expectEqualStrings("T", namedName(decl.variants[1].payload.?));
+    try testing.expectEqualStrings("T", namedName(decl.variants[2].payload.?.slice));
 }

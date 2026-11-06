@@ -57,9 +57,12 @@
 //! `lexer.zig`.
 //!
 //! Known gaps (documented, no silent acceptance):
-//!  * Generic *enum/interface* declarations (`enum Option<T>`) cannot be
-//!    represented by the M1 AST (`EnumDecl`/`InterfaceDecl` have no generics);
-//!    the parser reports E0104 and drops the parameter list.
+//!  * Generic **enums** (`enum Maybe<T> { none, some(T) }`) are parsed into
+//!    `EnumDecl.generics` (contract v1.6 / RFC-0005); variant payloads may use
+//!    the type parameters. Generic *methods* remain a checker-level E0500.
+//!  * Generic **interface** declarations are still not representable (no
+//!    `generics` field on `InterfaceDecl`, and M2-3 only covers structs/classes/
+//!    enums): the parser reports E0104 and drops the parameter list.
 //!  * `#[attr(args)]` arguments are not representable in `FnDecl.attrs`
 //!    (`[]const []const u8` holds names only); the arguments are parsed and
 //!    dropped. Attributes on non-`fn` items are dropped likewise.
@@ -812,11 +815,10 @@ const Parser = struct {
     fn parseEnumDecl(self: *Parser, start: token.Token, visibility: ast.Visibility) ParseError!*ast.EnumDecl {
         self.bump(); // `enum`
         const name = try self.expectIdent("enum name");
-        if (self.at(.lt)) {
-            // AST gap: EnumDecl has no generics field (reported to Lead).
-            try self.errf("E0104", spanOf(self.cur()), "generic enum declarations are not representable in the M1 AST", .{});
-            _ = try self.parseGenericParams();
-        }
+        // Generic enums (`enum Maybe<T> { none, some(T) }`) are supported since
+        // contract v1.6 / RFC-0005; variant payloads may reference the params.
+        var generics: []const ast.GenericParam = &.{};
+        if (self.at(.lt)) generics = try self.parseGenericParams();
         _ = try self.expect(.l_brace);
         const old = self.nl_trivia;
         self.nl_trivia = false;
@@ -851,6 +853,7 @@ const Parser = struct {
         decl.* = .{
             .name = name,
             .visibility = visibility,
+            .generics = generics,
             .variants = try variants.toOwnedSlice(),
             .span = self.sp(start),
         };
@@ -3926,4 +3929,101 @@ test "parser: M2.1 Set!T tolerates a layout newline before '!'" {
     const ret = file.items[1].fn_decl.ret.?;
     try testing.expect(ret.* == .error_set_union);
     try testing.expectEqualStrings("E", ret.error_set_union.set);
+}
+
+// ---------------------------------------------------------------------------
+// M2-3 generic enum declarations (contract v1.6 / RFC-0005)
+// ---------------------------------------------------------------------------
+
+test "parser: M2.3 generic enum declaration with payload referencing T" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\enum Maybe<T> {
+        \\    none,
+        \\    some(T),
+        \\}
+        \\
+        \\fn f() -> void {
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 2), file.items.len);
+    try testing.expect(file.items[0] == .enum_decl);
+    const e = file.items[0].enum_decl;
+    try testing.expectEqualStrings("Maybe", e.name);
+    try testing.expectEqual(ast.Visibility.private, e.visibility);
+    try testing.expectEqual(@as(usize, 1), e.generics.len);
+    try testing.expectEqualStrings("T", e.generics[0].name);
+    try testing.expectEqual(@as(usize, 2), e.variants.len);
+    try testing.expect(e.variants[0].payload == null);
+    try testing.expect(e.variants[1].payload != null);
+    try testing.expectEqualStrings("T", e.variants[1].payload.?.named.name);
+}
+
+test "parser: M2.3 pub generic enum with constraint and multiple params" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\pub enum Result<T: Ordered, E> {
+        \\    ok(T)
+        \\    err(E)
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const e = file.items[0].enum_decl;
+    try testing.expectEqualStrings("Result", e.name);
+    try testing.expectEqual(ast.Visibility.public, e.visibility);
+    try testing.expectEqual(@as(usize, 2), e.generics.len);
+    try testing.expectEqualStrings("T", e.generics[0].name);
+    try testing.expectEqual(@as(usize, 1), e.generics[0].constraints.len);
+    try testing.expectEqualStrings("Ordered", e.generics[0].constraints[0]);
+    try testing.expectEqualStrings("E", e.generics[1].name);
+    try testing.expectEqual(@as(usize, 2), e.variants.len);
+    try testing.expectEqualStrings("T", e.variants[0].payload.?.named.name);
+    try testing.expectEqualStrings("E", e.variants[1].payload.?.named.name);
+}
+
+test "parser: M2.3 non-generic enum still has empty generics (no regression)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), "enum Op { add, sub, number(i32) }\n", &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const e = file.items[0].enum_decl;
+    try testing.expectEqual(@as(usize, 0), e.generics.len);
+    try testing.expectEqual(@as(usize, 3), e.variants.len);
+}
+
+test "parser: M2.3 generic enum payload with composite type and nesting" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\enum Tree<T> {
+        \\    leaf(T)
+        \\    branch([]Tree<T>)
+        \\    empty
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const e = file.items[0].enum_decl;
+    try testing.expectEqual(@as(usize, 1), e.generics.len);
+    try testing.expectEqual(@as(usize, 3), e.variants.len);
+    const branch_payload = e.variants[1].payload.?;
+    try testing.expect(branch_payload.* == .slice);
+    const inner = branch_payload.slice;
+    try testing.expectEqualStrings("Tree", inner.named.name);
+    try testing.expectEqual(@as(usize, 1), inner.named.args.len);
+    try testing.expectEqualStrings("T", inner.named.args[0].named.name);
+}
+
+test "parser: M2.3 generic interface declaration is still rejected (E0104)" {
+    try expectCodes("interface Foo<T> { fn f(self: &Self) -> T; }\n", &.{"E0104"});
 }

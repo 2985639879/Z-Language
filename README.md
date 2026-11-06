@@ -45,8 +45,8 @@ zig build test                   # 编译器单元测试
 | 文本搜索基准 | ✅ | SIMD 对纯标量 4.6–11.5×，与 libc 同量级（见 `benchmarks/text_search/results.md`） |
 | 错误 payload、并发、包管理、.zui 运行时、JIT/增量、LSP/DAP、泛型聚合/方法 | ⛔ M2+ | 见 [`ROADMAP.md`](ROADMAP.md)，遇到即显式报错 |
 
-编译器单元测试合计 **752** 项（token 1 / types 2 / lexer 24 / parser 104 / instantiate 112 /
-checker 196 / codegen 11 / pipeline 208 / fmt 75 / zui 19）。M1 交付报告见 [`docs/m1-report.md`](docs/m1-report.md)；逐节实现状态见
+编译器单元测试合计 **809** 项（token 1 / types 2 / lexer 24 / parser 109 / instantiate 122 /
+checker 215 / codegen 13 / pipeline 229 / fmt 75 / zui 19）。M1 交付报告见 [`docs/m1-report.md`](docs/m1-report.md)；逐节实现状态见
 [`docs/spec-compliance.md`](docs/spec-compliance.md)，诊断码见 [`docs/diagnostics.md`](docs/diagnostics.md)。
 
 ## 仓库结构

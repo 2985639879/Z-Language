@@ -1,0 +1,14 @@
+module main;
+
+import std.io;
+
+struct Box<T> {
+    value: T
+}
+
+// 无期望类型时无法推断 Box 的类型实参 → E0502（提示标注类型）。
+fn main() -> !void {
+    let b = Box { value: 1 };
+    io.print_int(b.value as i64);
+    io.newline();
+}

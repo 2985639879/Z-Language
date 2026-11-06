@@ -322,6 +322,8 @@ pub const EnumVariant = struct {
 pub const EnumDecl = struct {
     name: []const u8,
     visibility: Visibility = .private,
+    /// Generic type parameters (`enum Maybe<T> { ... }`), RFC-0005.
+    generics: []const GenericParam = &.{},
     variants: []const EnumVariant,
     span: Span,
 };

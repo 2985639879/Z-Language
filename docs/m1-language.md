@@ -135,7 +135,7 @@ const MAX: usize = 1024;
   解析后报 `E0604`（M2 实现）。
 - `Self` 在 `interface`/`impl` 中表示实现类型。
 
-## 4.5 泛型（M2-2，RFC-0004）
+## 4.5 泛型（M2-2 / M2-3，RFC-0004 / RFC-0005）
 
 ```z
 fn identity<T>(x: T) -> T {
@@ -173,6 +173,55 @@ let m = find_max(nums[0..]);    // 实例化 find_max$i32
 6. 仍不支持（`E0500`，M2-3）：泛型聚合 `List<T>`、泛型方法、泛型函数作值、
    turbofish/显式类型实参、`comptime N` 值参数实例化。
 7. 单态化预算与代码体积门禁（§5.4.2）在 M3 接入；当前以去重正确性 + 实例数量记录为准。
+
+### 4.5.1 泛型聚合与泛型 enum（M2-3，RFC-0005）
+
+```z
+struct Box<T> {
+    value: T
+
+    fn get(self: &Box<T>) -> T {
+        return self.value;
+    }
+    fn set(self: &mut Box<T>, v: T) -> void {
+        self.value = v;
+    }
+}
+
+struct Pair<A, B> {
+    first: A
+    second: B
+
+    fn swap(self: &mut Pair<A, B>) -> Pair<B, A> {
+        return Pair { first: self.second, second: self.first };
+    }
+}
+
+enum Maybe<T> {
+    none,
+    some(T),
+}
+
+fn main() -> !void {
+    var b: Box<i32> = Box { value: 7 };       // 类型实参由标注给出
+    b.set(42);
+    var p: Pair<i32, str> = Pair { first: 1, second: "x" };
+    let q = p.swap();                          // Pair<str, i32>
+    let m: Maybe<str> = .some("hi");
+}
+```
+
+规则：
+
+1. 实例化点在**类型出现的位置**（标注/参数/返回/字段/`as` 目标）；结构体初始化可省略类型实参
+   （`Box { value: 7 }`），由期望类型解析；无上下文 → `E0502`（提示标注类型）。
+2. 方法随聚合实例化（`Box$i32.get`），方法体内 `T` 全部替换；方法调用静态分派。
+3. 泛型 enum 可声明（`enum Maybe<T>`），字面量 `.some(x)`/`.none` 与 `match` 由期望类型解析实例。
+4. 嵌套实例化（`Box<Box<i32>>`）与泛型函数/聚合混用（`fn make_box<T>(v: T) -> Box<T>`）支持；
+   等价实例去重。
+5. C 符号：实例类型 `z_g_<mangled>`（`z_g_Box_i32`）；实例方法 `z_g_Box_i32_get`。
+6. 仍不支持（`E0500`，M2-4）：泛型 interface 声明、方法自身再带类型参数、`f<T>(...)`/`Box<T>{...}`
+   显式类型实参（turbofish）、`comptime N` 值参数。
 
 ## 5. 语句（全部以 `;` 结尾，block-like 除外）
 
@@ -437,7 +486,7 @@ fn main() -> !void {
 - 错误 payload（`error.not_found(path)`，RFC-0003）
 - 闭包、lambda、表达式体 `on_*`
 - 运算符重载、`Drop` 自动调用（M1 用显式 `defer x.drop();`）
-- 泛型聚合/泛型方法/泛型函数作值/显式类型实参（`E0500`，M2-3）
+- 泛型 interface、方法自身类型参数、显式类型实参（turbofish）、`comptime N` 值参数（`E0500`，M2-4）
 - `.zui` 只做解析/格式化/`emit-z`（UI 运行时不在 M1）
 - 包管理 `z pkg`、`z fix`、LSP/DAP、REPL、增量编译、JIT（roadmap）
 - 标准库范围仅 `std.io` / `std.text` / `std.mem` / `std.core` 的 M1 子集

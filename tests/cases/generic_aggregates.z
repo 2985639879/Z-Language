@@ -1,0 +1,70 @@
+module main;
+
+import std.io;
+
+// 泛型聚合与泛型方法（RFC-0005 / M2-3）端到端：
+//   * struct Box<T>（字段 + get/set 方法）：Box<i32> 与 Box<str> 两实例；
+//   * struct Pair<A, B> + swap：Pair<i32, str> 实例（返回 Pair<B, A>）；
+//   * 嵌套 Box<Box<i32>>；
+//   * 泛型函数与泛型聚合混用：make_box<T> 产生 Box<i32> / Box<str>。
+
+struct Box<T> {
+    value: T
+
+    fn get(self: &Box<T>) -> T {
+        return self.value;
+    }
+
+    fn set(self: &mut Box<T>, v: T) -> void {
+        self.value = v;
+    }
+}
+
+struct Pair<A, B> {
+    first: A
+    second: B
+
+    fn swap(self: &mut Pair<A, B>) -> Pair<B, A> {
+        return Pair { first: self.second, second: self.first };
+    }
+}
+
+fn make_box<T>(v: T) -> Box<T> {
+    return Box { value: v };
+}
+
+fn main() -> !void {
+    var bi: Box<i32> = Box { value: 7 };
+    io.print("box_i32=");
+    io.print_int(bi.get() as i64);
+    io.newline();
+    bi.set(42);
+    io.print("box_i32_after_set=");
+    io.print_int(bi.get() as i64);
+    io.newline();
+
+    let bs: Box<str> = Box { value: "hello" };
+    io.print("box_str=");
+    io.println(bs.get());
+
+    var p: Pair<i32, str> = Pair { first: 1, second: "one" };
+    let q = p.swap();
+    io.print("pair_first=");
+    io.println(q.first);
+    io.print("pair_second=");
+    io.print_int(q.second as i64);
+    io.newline();
+
+    let bb: Box<Box<i32>> = Box { value: Box { value: 99 } };
+    io.print("nested_outer=");
+    io.print_int(bb.get().get() as i64);
+    io.newline();
+
+    let m1 = make_box(5);
+    let m2 = make_box("boxed");
+    io.print("make_i32=");
+    io.print_int(m1.get() as i64);
+    io.newline();
+    io.print("make_str=");
+    io.println(m2.get());
+}

@@ -1,0 +1,16 @@
+module main;
+
+import std.io;
+
+struct Box<T> {
+    value: T
+}
+
+// 泛型聚合未实例化（缺少类型实参）→ E0500。
+struct Holder {
+    inner: Box
+}
+
+fn main() -> !void {
+    io.println("unreachable");
+}

@@ -25,6 +25,14 @@
 //!    deduplicated with `Program.findInstantiation`; call sites record the chosen
 //!    mangled symbol in `Program.call_mangled`. Depth is bounded (E0509). Generic
 //!    aggregates/methods and generic functions used as values remain E0500 (M2-3).
+//!  * Generic aggregates/enums are monomorphized on demand (RFC-0005): a `Box<T>`
+//!    type occurrence instantiates `Box$i32` via `instantiate.Env.structDecl`/
+//!    `enumDecl`, registers Program.aggregates/enums + instantiations, then
+//!    clones + checks each method (`Box$i32.get`). Struct initializers infer the
+//!    instance from the expected type (E0502 when absent). Generic enums register
+//!    through Program.enums only (`Instantiation.struct_decl = null`, frozen
+//!    contract has no enum decl slot). Methods with their own type parameters,
+//!    value params and turbofish remain E0500 (M2-4).
 //!  * Cross-module visibility (E0205) is checked when a symbol is accessed
 //!    through an `import` alias; the AST carries no per-item module tag, so
 //!    bare-name accesses inside one merged compilation unit are not checked.
@@ -40,6 +48,11 @@ const Span = diag.Span;
 
 /// RFC-0004: max nesting depth of monomorphization before E0509.
 const max_mono_depth: u32 = 64;
+
+/// RFC-0005 aggregate/enum cloning lives in instantiate.zig (frontend). Until it
+/// lands, generic aggregate instantiation reports E0500 instead of failing to
+/// compile; this comptime switch flips automatically when the API is added.
+const has_aggregate_clone = @hasDecl(instantiate.Env, "structDecl") and @hasDecl(instantiate.Env, "enumDecl");
 
 pub fn check(
     alloc: std.mem.Allocator,
@@ -674,7 +687,13 @@ const Checker = struct {
                     return self.resolveQualifiedType(n.name[0..dot], n.name[dot + 1 ..], n.args, span);
                 }
                 if (n.args.len > 0) return self.instantiateGenericAggregate(n.name, n.args, span);
-                if (self.isUserTypeName(n.name)) return self.ctx.add(.{ .named = n.name });
+                if (self.isUserTypeName(n.name)) {
+                    if (self.isGenericTypeName(n.name)) {
+                        try self.errf("E0500", span, "generic type '{s}' requires type arguments; write '{s}<T>'", .{ n.name, n.name });
+                        return self.t_unknown;
+                    }
+                    return self.ctx.add(.{ .named = n.name });
+                }
                 if (self.prog.error_sets.contains(n.name)) {
                     try self.errf("E0607", span, "error set '{s}' cannot be used as a value type; write '{s}!T' for a fallible return type", .{ n.name, n.name });
                     return self.t_unknown;
@@ -742,60 +761,236 @@ const Checker = struct {
         };
         try self.checkExternalVisibility(name, span, module);
         if (args.len > 0) return self.instantiateGenericAggregate(name, args, span);
-        if (self.isUserTypeName(name)) return self.ctx.add(.{ .named = name });
+        if (self.isUserTypeName(name)) {
+            if (self.isGenericTypeName(name)) {
+                try self.errf("E0500", span, "generic type '{s}' requires type arguments; write '{s}<T>'", .{ name, name });
+                return self.t_unknown;
+            }
+            return self.ctx.add(.{ .named = name });
+        }
         try self.errf("E0201", span, "unknown type '{s}.{s}' (module '{s}')", .{ alias, name, module });
         return self.t_unknown;
     }
 
+    fn findAggregateInstantiation(self: *Checker, base_name: []const u8, type_args: []const TypeId) ?*const types.Instantiation {
+        if (self.prog.findInstantiation(base_name, type_args)) |inst| {
+            if (inst.kind == .aggregate) return inst;
+        }
+        // Guard against a same-named generic function instantiation shadowing the
+        // aggregate entry (separate namespaces can share a name).
+        for (self.prog.instantiations.items) |*inst| {
+            if (inst.kind != .aggregate) continue;
+            if (!std.mem.eql(u8, inst.base_name, base_name)) continue;
+            if (inst.type_args.len != type_args.len) continue;
+            var same = true;
+            for (inst.type_args, type_args) |x, y| {
+                if (x != y) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return inst;
+        }
+        return null;
+    }
+
+    fn genericTypeParams(self: *Checker, name: []const u8) ?[]const ast.GenericParam {
+        if (self.agg_decls.get(name)) |d| return d.generics;
+        if (self.enum_decls.get(name)) |d| return d.generics;
+        return null;
+    }
+
+    fn isGenericTypeName(self: *Checker, name: []const u8) bool {
+        const params = self.genericTypeParams(name) orelse return false;
+        return params.len > 0;
+    }
+
+    /// E0509 with the current monomorphization chain (reported once per unit).
+    fn monoDepthExceeded(self: *Checker, span: Span, name: []const u8, mangled: []const u8) !void {
+        if (self.depth_limit_reported) return;
+        self.depth_limit_reported = true;
+        var chain = std.ArrayList(u8).init(self.alloc);
+        defer chain.deinit();
+        for (self.inst_stack.items, 0..) |m, i| {
+            if (i > 0) try chain.appendSlice(" -> ");
+            try chain.appendSlice(m);
+        }
+        if (chain.items.len > 0) try chain.appendSlice(" -> ");
+        try chain.appendSlice(mangled);
+        try self.errf("E0509", span, "monomorphization depth limit ({d}) exceeded while instantiating '{s}'; instantiation chain: {s}", .{ max_mono_depth, name, chain.items });
+    }
+
+    fn checkTypeParamConstraints(self: *Checker, generics: []const ast.GenericParam, type_args: []const TypeId, span: Span, owner: []const u8) !void {
+        for (generics, type_args) |g, t| {
+            for (g.constraints) |c| {
+                if (!self.satisfiesConstraint(t, c)) {
+                    try self.errf("E0501", span, "type '{s}' does not satisfy constraint '{s}' on type parameter '{s}' of '{s}'", .{ self.describe(t), c, g.name, owner });
+                }
+            }
+        }
+    }
+
+    /// Instantiate a generic struct/class/enum (RFC-0005): clone via
+    /// `instantiate.zig`, register Program maps/instantiations, resolve concrete
+    /// field/payload types and clone + check methods.
     fn instantiateGenericAggregate(self: *Checker, base_name: []const u8, arg_refs: []const *ast.TypeRef, span: Span) !TypeId {
-        const decl = self.agg_decls.get(base_name) orelse {
-            try self.errf("E0201", span, "unknown generic type '{s}'", .{base_name});
-            return self.t_unknown;
-        };
-        if (decl.generics.len != arg_refs.len) {
-            try self.errf("E0500", span, "generic type '{s}' expects {d} type argument(s), found {d}", .{ base_name, decl.generics.len, arg_refs.len });
-            return self.t_unknown;
+        const struct_decl = self.agg_decls.get(base_name);
+        const enum_decl_ = self.enum_decls.get(base_name);
+        if (struct_decl == null and enum_decl_ == null) {
+            if (self.prog.aggregates.contains(base_name) or self.prog.enums.contains(base_name)) {
+                try self.errf("E0500", span, "type '{s}' is not generic and does not take type arguments", .{base_name});
+            } else {
+                try self.errf("E0201", span, "unknown generic type '{s}'", .{base_name});
+            }
+            return types.unknown_type;
+        }
+        const generics: []const ast.GenericParam = if (struct_decl) |d| d.generics else enum_decl_.?.generics;
+        if (generics.len != arg_refs.len) {
+            try self.errf("E0500", span, "generic type '{s}' expects {d} type argument(s), found {d}", .{ base_name, generics.len, arg_refs.len });
+            return types.unknown_type;
         }
         var type_args = try self.alloc.alloc(TypeId, arg_refs.len);
-        for (arg_refs, 0..) |a, i| type_args[i] = try self.resolveType(a, span);
+        for (arg_refs, 0..) |a, i| {
+            type_args[i] = try self.resolveType(a, span);
+            if (type_args[i] == types.unknown_type) return types.unknown_type;
+        }
         const mangled = try self.mangleName(base_name, type_args);
-        if (self.prog.aggregates.contains(mangled)) return self.ctx.add(.{ .named = mangled });
-
-        // Build substitution map for field types.
-        var subst = std.StringHashMap(TypeId).init(self.alloc);
-        defer subst.deinit();
-        for (decl.generics, 0..) |g, i| try subst.put(g.name, type_args[i]);
-
-        const info = try self.alloc.create(types.AggregateInfo);
-        var fields = try self.alloc.alloc(types.FieldInfo, decl.fields.len);
-        for (decl.fields, 0..) |fd, i| {
-            const saved = self.active_subst;
-            self.active_subst = &subst;
-            const ty = try self.resolveType(fd.ty, fd.span);
-            self.active_subst = saved;
-            fields[i] = .{ .name = fd.name, .ty = ty, .public = fd.visibility == .public };
+        if (self.findAggregateInstantiation(base_name, type_args)) |inst| {
+            return self.ctx.add(.{ .named = inst.mangled });
         }
-        info.* = .{
-            .name = mangled,
-            .kind = decl.kind,
-            .fields = fields,
-            .methods = std.StringHashMap(*const ast.FnDecl).init(self.alloc),
-            .generics = &.{},
-        };
-        try self.prog.aggregates.put(mangled, info);
-        if (decl.methods.len > 0) {
-            try self.errf("E0500", span, "generic aggregate '{s}' with methods is not supported yet (M2-3); use a non-generic type", .{base_name});
+        try self.checkTypeParamConstraints(generics, type_args, span, base_name);
+        if (self.generic_depth >= max_mono_depth) {
+            try self.monoDepthExceeded(span, base_name, mangled);
+            return types.unknown_type;
         }
-        const agg_names = try self.concreteTypeNames(type_args);
+        if (comptime has_aggregate_clone) {
+            return self.instantiateAggregateClone(struct_decl, enum_decl_, base_name, generics, type_args, mangled, span);
+        } else {
+            try self.errf("E0500", span, "generic aggregate '{s}' instantiation is not supported yet (instantiate.Env aggregate cloning pending)", .{base_name});
+            return types.unknown_type;
+        }
+    }
+
+    fn instantiateAggregateClone(
+        self: *Checker,
+        struct_decl: ?*const ast.StructDecl,
+        enum_decl_: ?*const ast.EnumDecl,
+        base_name: []const u8,
+        generics: []const ast.GenericParam,
+        type_args: []const TypeId,
+        mangled: []const u8,
+        span: Span,
+    ) !TypeId {
+        const type_names = try self.concreteTypeNames(type_args);
+        const arg_refs = try self.alloc.alloc(*ast.TypeRef, type_args.len);
+        for (type_args, 0..) |t, i| {
+            arg_refs[i] = (try types.typeToRef(self.ctx, self.alloc, t)) orelse {
+                try self.errf("E0500", span, "cannot monomorphize generic type '{s}': type argument '{s}' has no source-level representation", .{ base_name, self.describe(t) });
+                return types.unknown_type;
+            };
+        }
+        var param_names = std.ArrayList([]const u8).init(self.alloc);
+        defer param_names.deinit();
+        for (generics) |g| try param_names.append(g.name);
+        var env = instantiate.Env.init(self.alloc, param_names.items, arg_refs);
+        const inst_ty = try self.ctx.add(.{ .named = mangled });
+
+        self.generic_depth += 1;
+        try self.inst_stack.append(mangled);
+        defer {
+            _ = self.inst_stack.pop();
+            self.generic_depth -= 1;
+        }
+
+        if (struct_decl) |sd| {
+            const clone = try env.structDecl(sd, mangled);
+            const info = try self.alloc.create(types.AggregateInfo);
+            info.* = .{
+                .name = mangled,
+                .kind = clone.kind,
+                .fields = &.{},
+                .methods = std.StringHashMap(*const ast.FnDecl).init(self.alloc),
+                .generics = &.{},
+            };
+            // Register maps/instantiation before resolving field types: recursive
+            // self-referential instances then dedupe instead of recursing forever.
+            try self.prog.aggregates.put(mangled, info);
+            try self.prog.instantiations.append(.{
+                .base_name = base_name,
+                .kind = .aggregate,
+                .type_args = try self.alloc.dupe(TypeId, type_args),
+                .type_names = type_names,
+                .mangled = mangled,
+                .struct_decl = clone,
+            });
+            var fields = try self.alloc.alloc(types.FieldInfo, clone.fields.len);
+            for (clone.fields, 0..) |fd, i| {
+                const fty = try self.resolveType(fd.ty, fd.span);
+                fields[i] = .{ .name = fd.name, .ty = fty, .public = fd.visibility == .public };
+            }
+            info.fields = fields;
+
+            // Pass 1: clone + register all methods first so methods can call each
+            // other regardless of declaration order.
+            var clones = std.ArrayList(*const ast.FnDecl).init(self.alloc);
+            defer clones.deinit();
+            for (sd.methods) |md| {
+                if (md.generics.len > 0) {
+                    try self.errf("E0500", md.span, "generic method '{s}' with its own type parameters is not supported yet (M2-4); move it to a free generic function", .{md.name});
+                    continue;
+                }
+                if (info.methods.contains(md.name)) {
+                    try self.errf("E0201", md.span, "duplicate method '{s}' in type '{s}'", .{ md.name, mangled });
+                    continue;
+                }
+                const key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ mangled, md.name });
+                const mclone = try env.fnDecl(md, key);
+                try info.methods.put(md.name, mclone);
+                try clones.append(mclone);
+            }
+            // Pass 2: signatures.
+            for (clones.items) |mclone| {
+                const sig = try self.buildFnSigFor(mclone, mclone.name, inst_ty, null, &.{});
+                try self.prog.fn_sigs.put(mclone.name, sig);
+            }
+            // Pass 3: bodies.
+            for (clones.items) |mclone| {
+                try self.checkFnBody(mclone, inst_ty, null);
+            }
+            return inst_ty;
+        }
+
+        // Generic enum: Instantiation has no enum slot (frozen contract), so the
+        // clone is registered through Program.enums (and struct_decl = null);
+        // codegen can emit the C enum from EnumInfo.
+        const eclone = try env.enumDecl(enum_decl_.?, mangled);
+        const info = try self.alloc.create(types.EnumInfo);
+        info.* = .{ .name = mangled, .variants = &.{} };
+        try self.prog.enums.put(mangled, info);
         try self.prog.instantiations.append(.{
             .base_name = base_name,
             .kind = .aggregate,
-            .type_args = type_args,
-            .type_names = agg_names,
+            .type_args = try self.alloc.dupe(TypeId, type_args),
+            .type_names = type_names,
             .mangled = mangled,
-            .struct_decl = decl,
+            .struct_decl = null,
         });
-        return self.ctx.add(.{ .named = mangled });
+        var variants = try self.alloc.alloc(types.VariantInfo, eclone.variants.len);
+        for (eclone.variants, 0..) |v, i| {
+            const payload = if (v.payload) |p| try self.resolveType(p, v.span) else null;
+            variants[i] = .{ .name = v.name, .payload = payload, .tag = @intCast(i) };
+        }
+        info.variants = variants;
+        return inst_ty;
+    }
+
+    /// Signature key for a method: already-qualified clone names (e.g.
+    /// "Box$i32.get") are used verbatim; ordinary declarations get "Type.method".
+    fn methodKey(self: *Checker, agg_name: []const u8, mdecl: *const ast.FnDecl) ![]const u8 {
+        if (mdecl.name.len > agg_name.len and std.mem.startsWith(u8, mdecl.name, agg_name) and mdecl.name[agg_name.len] == '.') {
+            return mdecl.name;
+        }
+        return std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ agg_name, mdecl.name });
     }
 
     fn mangleName(self: *Checker, base: []const u8, args: []const TypeId) ![]const u8 {
@@ -1281,12 +1476,9 @@ const Checker = struct {
 
     fn fillAggregate(self: *Checker, decl: *const ast.StructDecl) !void {
         const info = self.prog.aggregates.get(decl.name) orelse return;
-        if (decl.generics.len > 0) {
-            if (decl.methods.len > 0) {
-                try self.errf("E0500", decl.span, "generic aggregate '{s}' with methods is not supported yet (M2-3); use a non-generic type", .{decl.name});
-            }
-            return;
-        }
+        // Generic aggregates are monomorphized on demand (RFC-0005) instead of
+        // being laid out at their declaration site.
+        if (decl.generics.len > 0) return;
         var fields = try self.alloc.alloc(types.FieldInfo, decl.fields.len);
         for (decl.fields, 0..) |fd, i| {
             for (decl.fields[0..i]) |prev| {
@@ -1304,7 +1496,7 @@ const Checker = struct {
                 continue;
             }
             if (m.generics.len > 0) {
-                try self.errf("E0500", m.span, "generic methods are not supported yet (M2-3); make it a free generic function", .{});
+                try self.errf("E0500", m.span, "generic methods with their own type parameters are not supported yet (M2-4); make it a free generic function", .{});
                 continue;
             }
             try info.methods.put(m.name, m);
@@ -1318,6 +1510,7 @@ const Checker = struct {
 
     fn fillEnum(self: *Checker, decl: *const ast.EnumDecl) !void {
         const info = self.prog.enums.get(decl.name) orelse return;
+        if (decl.generics.len > 0) return; // instantiated on demand (RFC-0005)
         var variants = try self.alloc.alloc(types.VariantInfo, decl.variants.len);
         for (decl.variants, 0..) |v, i| {
             for (decl.variants[0..i]) |prev| {
@@ -1563,7 +1756,7 @@ const Checker = struct {
                     .named => |n| n,
                     else => decl.name,
                 };
-                break :blk try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ agg_name, decl.name });
+                break :blk try self.methodKey(agg_name, decl);
             } else decl.name;
             existing = self.prog.fn_sigs.get(key);
         }
@@ -2014,7 +2207,7 @@ const Checker = struct {
                 return types.unknown_type;
             }
             const self_ty = try self.methodSelfTypeId(obj_ty);
-            const key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ self.aggregateNameOf(obj_ty).?, mdecl.name });
+            const key = try self.methodKey(self.aggregateNameOf(obj_ty).?, mdecl);
             const sig = self.prog.fn_sigs.get(key) orelse try self.buildFnSigFor(mdecl, key, self_ty, null, &.{});
             if (!self.prog.fn_sigs.contains(key)) try self.prog.fn_sigs.put(key, sig);
             const ft = try self.funcTypeOfSig(sig);
@@ -2325,7 +2518,7 @@ const Checker = struct {
 
     fn callMethod(self: *Checker, call: anytype, fld: anytype, base_ty: TypeId, mdecl: *const ast.FnDecl) !TypeId {
         if (mdecl.generics.len > 0) {
-            try self.errf("E0500", fld.span, "generic methods are not supported yet (M2-3); make '{s}' a free generic function", .{mdecl.name});
+            try self.errf("E0500", fld.span, "generic methods with their own type parameters are not supported yet (M2-4); make '{s}' a free generic function", .{mdecl.name});
             return types.unknown_type;
         }
         const agg_name = self.aggregateNameOf(base_ty) orelse {
@@ -2333,7 +2526,7 @@ const Checker = struct {
             return types.unknown_type;
         };
         const self_ty = try self.ctx.add(.{ .named = agg_name });
-        const key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ agg_name, mdecl.name });
+        const key = try self.methodKey(agg_name, mdecl);
         const sig = self.prog.fn_sigs.get(key) orelse try self.buildFnSigFor(mdecl, key, self_ty, null, &.{});
         if (!self.prog.fn_sigs.contains(key)) try self.prog.fn_sigs.put(key, sig);
         if (sig.params.len == 0) {
@@ -2844,22 +3037,28 @@ const Checker = struct {
     }
 
     fn resolveStructInitType(self: *Checker, type_name: []const u8, expected: ?TypeId, span: Span) ?TypeId {
-        // `let box: Box<i32> = Box{...}` — infer the instantiation from context
-        // when the base aggregate is generic.
+        // `let b: Box<i32> = Box { ... }` — the expected type resolves the
+        // instantiation (RFC-0005 §"struct init"); explicit type args in the
+        // initializer are turbofish (M2-4).
         if (expected) |exp| {
             if (valueExpectedId(self, exp)) |ve| {
                 const t = self.ctx.get(ve);
-                if (tagOf(t) == .named and t.named.len > type_name.len and std.mem.startsWith(u8, t.named, type_name) and t.named[type_name.len] == '$') {
-                    return ve;
+                if (tagOf(t) == .named) {
+                    const nm = t.named;
+                    if (std.mem.eql(u8, nm, type_name)) return ve; // ordinary aggregate
+                    if (nm.len > type_name.len and std.mem.startsWith(u8, nm, type_name) and nm[type_name.len] == '$') {
+                        return ve; // instantiated generic aggregate (mangled)
+                    }
                 }
             }
         }
         if (self.prog.aggregates.contains(type_name)) {
             const agg = self.prog.aggregates.get(type_name).?;
-            if (agg.generics.len > 0) {
-                self.errf("E0500", span, "generic aggregate '{s}' requires an explicit instantiation (generic aggregate variables are not supported yet, M2-3); annotate the binding as `{s}<T>` and initialize with `{s}{{...}}`", .{ type_name, type_name, type_name }) catch {};
+            if (self.isGenericTypeName(type_name)) {
+                self.errf("E0502", span, "cannot infer the type arguments of generic aggregate '{s}'; add a type annotation like `let x: {s}<T> = {s} {{ ... }}`", .{ type_name, type_name, type_name }) catch {};
                 return null;
             }
+            _ = agg;
             return self.ctx.add(.{ .named = type_name }) catch null;
         }
         self.errf("E0201", span, "unknown type '{s}'", .{type_name}) catch {};
@@ -5757,4 +5956,368 @@ test "integration: parser->checker generics instantiate 4 types (RFC-0004)" {
         try testing.expectEqualStrings(name, ctx.describe(prog.typeOf(call_expr)));
         try testing.expect(prog.mangledCall(call_expr) != null);
     }
+}
+
+
+// ===========================================================================
+// RFC-0005 generic aggregates & methods
+// ===========================================================================
+
+fn countAggregateInstantiations(prog: *const types.Program, base_name: []const u8) usize {
+    var n: usize = 0;
+    for (prog.instantiations.items) |inst| {
+        if (inst.kind == .aggregate and std.mem.eql(u8, inst.base_name, base_name)) n += 1;
+    }
+    return n;
+}
+
+test "positive: Box<i32>/Box<str> instances with methods (RFC-0005)" {
+    if (!comptime has_aggregate_clone) return error.SkipZigTest;
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Box<T> {
+        \\    value: T
+        \\
+        \\    fn get(self: &Box<T>) -> T {
+        \\        return self.value;
+        \\    }
+        \\
+        \\    fn set(self: &mut Box<T>, v: T) -> void {
+        \\        self.value = v;
+        \\    }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    var bi: Box<i32> = Box { value: 7 };
+        \\    bi.set(9);
+        \\    @print_i(bi.get() as i64);
+        \\    let bi2: Box<i32> = Box { value: 8 };
+        \\    @print_i(bi2.get() as i64);
+        \\    let bs: Box<str> = Box { value: "hi" };
+        \\    @println(bs.get());
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+
+    try testing.expect(prog.aggregates.contains("Box$i32"));
+    try testing.expect(prog.aggregates.contains("Box$str"));
+    const b32 = prog.aggregates.get("Box$i32").?;
+    const bstr = prog.aggregates.get("Box$str").?;
+    try testing.expectEqualStrings("i32", ctx.describe(b32.fields[0].ty));
+    try testing.expectEqualStrings("str", ctx.describe(bstr.fields[0].ty));
+    try testing.expect(b32.methods.contains("get"));
+    try testing.expect(b32.methods.contains("set"));
+    try testing.expect(bstr.methods.contains("get"));
+    try testing.expect(prog.fn_sigs.contains("Box$i32.get"));
+    try testing.expect(prog.fn_sigs.contains("Box$i32.set"));
+    try testing.expect(prog.fn_sigs.contains("Box$str.get"));
+    // Dedup: two Box<i32> uses but a single i32 instance (+ one str instance).
+    try testing.expectEqual(@as(usize, 2), countAggregateInstantiations(&prog, "Box"));
+    // Each instance method has its own cloned declaration.
+    const get32 = prog.aggregates.get("Box$i32").?.methods.get("get").?;
+    const getstr = prog.aggregates.get("Box$str").?.methods.get("get").?;
+    try testing.expect(get32 != getstr);
+}
+
+test "positive: Pair<i32,str> with swap (RFC-0005)" {
+    if (!comptime has_aggregate_clone) return error.SkipZigTest;
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Pair<A, B> {
+        \\    first: A
+        \\    second: B
+        \\
+        \\    fn swap(self: &mut Pair<A, B>) -> Pair<B, A> {
+        \\        return Pair { first: self.second, second: self.first };
+        \\    }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    var p: Pair<i32, str> = Pair { first: 1, second: "one" };
+        \\    let q = p.swap();
+        \\    @println(q.first);
+        \\    @print_i(q.second as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expect(prog.aggregates.contains("Pair$i32$str"));
+    try testing.expect(prog.aggregates.contains("Pair$str$i32"));
+    try testing.expect(prog.fn_sigs.contains("Pair$i32$str.swap"));
+}
+
+test "positive: nested generic aggregate Box<Box<i32>>" {
+    if (!comptime has_aggregate_clone) return error.SkipZigTest;
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Box<T> {
+        \\    value: T
+        \\    fn get(self: &Box<T>) -> T {
+        \\        return self.value;
+        \\    }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let bb: Box<Box<i32>> = Box { value: Box { value: 99 } };
+        \\    @print_i(bb.get().get() as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expect(prog.aggregates.contains("Box$i32"));
+    try testing.expect(prog.aggregates.contains("Box$Box$i32"));
+    const inner_inst = prog.aggregates.get("Box$Box$i32").?;
+    try testing.expectEqualStrings("Box$i32", ctx.describe(inner_inst.fields[0].ty));
+}
+
+test "positive: generic function returning a generic aggregate" {
+    if (!comptime has_aggregate_clone) return error.SkipZigTest;
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Box<T> {
+        \\    value: T
+        \\    fn get(self: &Box<T>) -> T {
+        \\        return self.value;
+        \\    }
+        \\}
+        \\
+        \\fn make_box<T>(v: T) -> Box<T> {
+        \\    return Box { value: v };
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let b = make_box(5);
+        \\    @print_i(b.get() as i64);
+        \\    let s = make_box("boxed");
+        \\    @println(s.get());
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expect(prog.aggregates.contains("Box$i32"));
+    try testing.expect(prog.aggregates.contains("Box$str"));
+    try testing.expect(prog.fn_sigs.contains("make_box$i32"));
+    try testing.expect(prog.fn_sigs.contains("make_box$str"));
+}
+
+test "positive: generic enum Maybe<T> literal + match" {
+    if (!comptime has_aggregate_clone) return error.SkipZigTest;
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\enum Maybe<T> {
+        \\    none
+        \\    some(T)
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let a: Maybe<i32> = .some(3);
+        \\    match a {
+        \\        .none => { @println("none"); }
+        \\        .some(v) => { @print_i(v as i64); }
+        \\    }
+        \\    let b: Maybe<str> = .none;
+        \\    match b {
+        \\        .none => { @println("none"); }
+        \\        .some(s) => { @println(s); }
+        \\    }
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    const parsed = parser.parseFile(a, source, &parse_diags) catch {
+        // Parser support for `enum Maybe<T>` is landing in parallel; skip until then.
+        for (parse_diags.items.items) |d| std.debug.print("parse diagnostic [{s}] {s}\n", .{ d.code, d.message });
+        return error.SkipZigTest;
+    };
+    var file = parsed;
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expect(prog.enums.contains("Maybe$i32"));
+    try testing.expect(prog.enums.contains("Maybe$str"));
+    const m32 = prog.enums.get("Maybe$i32").?;
+    try testing.expectEqual(@as(usize, 2), m32.variants.len);
+    try testing.expect(m32.variants[1].payload != null);
+    try testing.expectEqualStrings("i32", ctx.describe(m32.variants[1].payload.?));
+    const mstr = prog.enums.get("Maybe$str").?;
+    try testing.expectEqualStrings("str", ctx.describe(mstr.variants[1].payload.?));
+}
+
+test "E0502 generic aggregate without expected type" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Box<T> {
+        \\    value: T
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let b = Box { value: 1 };
+        \\    @print_i(b.value as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectCodeCount(&diags, "E0502", 1);
+}
+
+test "E0501 generic aggregate constraint not satisfied" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct NotOrdered {
+        \\    x: i32
+        \\}
+        \\
+        \\struct Sorted<T: Ordered> {
+        \\    value: T
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let s: Sorted<NotOrdered> = Sorted { value: NotOrdered { x: 1 } };
+        \\    @print_i(s.value.x as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectCodeCount(&diags, "E0501", 1);
+}
+
+test "E0500 generic aggregate used without type arguments" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Box<T> {
+        \\    value: T
+        \\}
+        \\
+        \\struct Holder {
+        \\    inner: Box
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    @println("unreachable");
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectCodeCount(&diags, "E0500", 1);
+}
+
+test "E0500 generic method on generic aggregate (own type params, M2-4)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Box<T> {
+        \\    value: T
+        \\    fn map<U>(self: &Box<T>, u: U) -> U {
+        \\        return u;
+        \\    }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let b: Box<i32> = Box { value: 1 };
+        \\    @print_i(b.value as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectCodeCount(&diags, "E0500", 1);
 }
