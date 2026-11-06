@@ -1,0 +1,37 @@
+module main
+
+// 文本搜索自检（可 `./z run benchmarks/text_search/bench_find.z` 直接跑）。
+// 覆盖：stdlib SIMD 内核 vs 纯 Z 标量参考实现的一致性（§8.2.6 差分测试）。
+import std.io
+import std.text
+
+const CORPUS: str = "the quick brown fox jumps over the lazy dog"
+
+fn check_one(needle: str) -> void {
+    let a = text.find(CORPUS, needle)
+    let b = text.find_scalar(CORPUS, needle)
+    if (a) |pa| {
+        if (b) |pb| {
+            if (pa == pb) {
+                io.print_int(pa as i64)
+                io.newline()
+                return
+            }
+        }
+        io.println("disagree")
+        return
+    }
+    if (b) |pb| {
+        io.println("disagree")
+        return
+    }
+    io.println("none")
+}
+
+fn main() -> !void {
+    check_one("fox")
+    check_one("dog")
+    check_one("the")
+    check_one("zzz")
+    check_one("")
+}

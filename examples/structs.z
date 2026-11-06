@@ -1,0 +1,37 @@
+module main
+
+import std.io
+
+/// 全 Copy 的 struct：按值复制，可重复使用。
+struct Point {
+    x: f64
+    y: f64
+
+    /// 到原点距离的平方。复杂度 O(1)；分配：无。
+    fn norm2(self: &Point) -> f64 {
+        return self.x * self.x + self.y * self.y
+    }
+}
+
+/// 带可变方法的 struct。
+struct Counter {
+    value: i32
+
+    fn add(self: &mut Counter, n: i32) -> void {
+        self.value = self.value + n
+    }
+}
+
+fn main() -> !void {
+    var counter = Counter { value: 0 }
+    counter.add(2)
+    counter.add(3)
+    io.print("counter = ")
+    io.print_int(counter.value as i64)
+    io.newline()
+
+    let p = Point { x: 3.0, y: 4.0 }
+    io.print("norm2 = ")
+    io.print_int(p.norm2() as i64)
+    io.newline()
+}

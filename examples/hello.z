@@ -1,0 +1,7 @@
+module main
+
+import std.io
+
+fn main() -> !void {
+    io.println("hello, Z!")
+}

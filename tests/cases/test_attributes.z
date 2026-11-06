@@ -1,0 +1,28 @@
+module main
+
+import std.io
+import std.text
+
+#[test]
+fn test_find() -> !void {
+    let p = text.find("abcabc", "bca")
+    if (p) |i| {
+        if (i != 1) {
+            return error.test_failed
+        }
+        return
+    }
+    return error.test_failed
+}
+
+#[test]
+fn test_starts_with() -> !void {
+    if (not text.starts_with("hello", "he")) {
+        return error.test_failed
+    }
+    return
+}
+
+fn main() -> !void {
+    io.println("test attributes present")
+}

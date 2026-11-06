@@ -1,0 +1,13 @@
+sorted=1 2 3 4 5 7 8 9 
+is_sorted=true
+find=10
+starts=true
+ends=true
+index_of=16
+count_o=4
+min=3 max=7 clamp=10 abs=9
+cap=64
+used1=16
+used2=48
+after_reset=0
+done

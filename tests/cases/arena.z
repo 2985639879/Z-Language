@@ -1,0 +1,36 @@
+module main
+
+// std.mem：对齐计算 + 堆分配/释放。
+//
+// 说明：std.mem 的 `Arena` 类已实现（bump 分配/重置/释放），但 M1 codegen 的
+// 跨模块 class 方法分派尚未打通（`z run` 报 E0901 "no method ... for receiver"，
+// 已上报 backend/lead）。在本仓库同一模块内（stdlib 自身的 #[test]）Arena 方法
+// 可正常编译运行；本用例覆盖 std.mem 的纯函数与堆路径，Arena 类路径见
+// `z test std` 中的 std/mem.z #[test]。
+import std.io
+import std.mem
+
+fn main() -> !void {
+    io.print("align20=")
+    io.print_int(mem.align_up(20, 16) as i64)
+    io.newline()
+    io.print("align16=")
+    io.print_int(mem.align_up(16, 16) as i64)
+    io.newline()
+    io.print("align64=")
+    io.print_int(mem.align_up(64, 16) as i64)
+    io.newline()
+
+    let p = mem.heap_alloc(64) catch |e| {
+        io.println("alloc failed")
+        return
+    }
+    let addr = unsafe {
+        p as usize
+    }
+    io.print("addr_nonzero=")
+    io.print_bool(addr != 0)
+    io.newline()
+    mem.heap_free(p, 64)
+    io.println("freed")
+}

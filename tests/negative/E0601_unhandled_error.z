@@ -1,0 +1,9 @@
+module main
+
+fn boom() -> !i32 {
+    return error.boom
+}
+
+fn main() -> void {
+    let x = boom()
+}

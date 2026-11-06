@@ -1,0 +1,85 @@
+module main
+
+import std.io
+
+fn main() -> !void {
+    let a: i32 = 17
+    let b: i32 = 5
+
+    io.print("add=")
+    io.print_int((a + b) as i64)
+    io.newline()
+
+    io.print("sub=")
+    io.print_int((a - b) as i64)
+    io.newline()
+
+    io.print("mul=")
+    io.print_int((a * b) as i64)
+    io.newline()
+
+    io.print("div=")
+    io.print_int((a / b) as i64)
+    io.newline()
+
+    io.print("mod=")
+    io.print_int((a % b) as i64)
+    io.newline()
+
+    io.print("band=")
+    io.print_int((a & b) as i64)
+    io.newline()
+
+    io.print("bor=")
+    io.print_int((a | b) as i64)
+    io.newline()
+
+    io.print("bxor=")
+    io.print_int((a ^ b) as i64)
+    io.newline()
+
+    io.print("shl=")
+    io.print_int((a << 2) as i64)
+    io.newline()
+
+    io.print("shr=")
+    io.print_int((a >> 2) as i64)
+    io.newline()
+
+    io.print("bnot=")
+    io.print_int((~a) as i64)
+    io.newline()
+
+    io.print("eq=")
+    io.print_bool(a == b)
+    io.newline()
+
+    io.print("lt=")
+    io.print_bool(a < b)
+    io.newline()
+
+    io.print("ge=")
+    io.print_bool(a >= b)
+    io.newline()
+
+    io.print("and=")
+    io.print_bool(a > 10 and b < 10)
+    io.newline()
+
+    io.print("or=")
+    io.print_bool(a < 10 or b < 10)
+    io.newline()
+
+    io.print("not=")
+    io.print_bool(not (a == b))
+    io.newline()
+
+    let big: i64 = 9007199254740993
+    io.print("big=")
+    io.print_int(big + 7)
+    io.newline()
+
+    io.print("cast=")
+    io.print_int((a as i64) * 10000000000)
+    io.newline()
+}

@@ -1,0 +1,30 @@
+window TodoApp {
+    title: "任务"
+    size: (420, 560)
+    theme: Minimal
+
+    column padding: 24 spacing: 16 {
+        row {
+            label "任务" style: font.title
+            spacer
+            label style: font.caption bind: state.summary
+        }
+
+        input id: new_todo placeholder: "添加一项…" on_submit: add_todo
+
+        list id: items spacing: 4 {
+            for item in state.todos key: item.id {
+                row {
+                    checkbox bind: item.done on_change: toggle(item.id)
+                    label bind: item.text
+                    spacer
+                    button "×" on_click: remove(item.id)
+                }
+            }
+        }
+
+        row {
+            button "清除已完成" on_click: clear_done
+        }
+    }
+}

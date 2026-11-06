@@ -1,0 +1,10 @@
+start
+body
+defer B
+defer A
+after block
+before return
+defer return
+defer error
+caught demo_error
+end

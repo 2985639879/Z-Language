@@ -1,0 +1,58 @@
+module main
+
+// 文本搜索基准模板：由 benchmarks/text_search/run.sh 用确定性子替换生成。
+// 占位符：@CORPUS@ @NEEDLE@ @ITERS@ @FINDEXPR@
+// 语料只含小写字母与空格，needle 含大写字母（语料中不会偶然出现）。
+import std.io
+import std.text
+
+const CORPUS: str = "@CORPUS@"
+const NEEDLE: str = "@NEEDLE@"
+const ITERS: usize = @ITERS@
+
+// 纯 Z 标量对照实现（逐字节首字节扫描 + 内层比较）。
+fn find_scalar_z(h: str, n: str) -> ?usize {
+    let hlen = @len(h)
+    let nlen = @len(n)
+    if (nlen == 0) {
+        return 0 as usize
+    }
+    if (nlen > hlen) {
+        return null
+    }
+    var i: usize = 0
+    while (i + nlen <= hlen) {
+        var j: usize = 0
+        var matched = true
+        while (j < nlen) {
+            if (h[i + j] != n[j]) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if (matched) {
+            return i
+        }
+        i += 1
+    }
+    return null
+}
+
+fn main() -> !void {
+    var hits: usize = 0
+    var checksum: usize = 0
+    var k: usize = 0
+    while (k < ITERS) {
+        let pos = @FINDEXPR@
+        if (pos) |p| {
+            hits += 1
+            checksum += p
+        }
+        k += 1
+    }
+    io.print_int(hits as i64)
+    io.print(" ")
+    io.print_int(checksum as i64)
+    io.newline()
+}

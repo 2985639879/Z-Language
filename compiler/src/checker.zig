@@ -3,20 +3,4555 @@
 //!
 //! Fills a `types.Program` consumed by `codegen_c.zig`.
 //! OWNER: semantics teammate.
+//!
+//! Design notes / M1 approximations (all documented in the completion report):
+//!  * Two-phase checking: all top-level signatures and type layouts are
+//!    collected before any function body is checked, so mutual recursion and
+//!    forward references work.
+//!  * Borrow tracking is statement-scoped (docs/m1-language.md §10.4): a borrow
+//!    created in a statement expires at the end of that statement. If the
+//!    borrow value is bound to a local (`let p = &mut x`) it escapes the
+//!    statement and lives until the end of the enclosing block. This hybrid
+//!    catches both "same-statement" and "cross-statement via binding" conflicts
+//!    (docs/architecture.md §4) without a CFG/NLL analysis.
+//!  * `!T` expressions must be consumed by `try`/`catch`/`match`/propagating
+//!    `return`; statement-position error unions inside a block-level `try` are
+//!    auto-propagated (E0601 otherwise).
+//!  * Generic functions are monomorphized on first call. The frozen
+//!    `types.Program.expr_types` table is keyed by AST node (no per-instantiation
+//!    side table), so M1 supports only ONE instantiation per generic function;
+//!    a second, different instantiation reports E0500 instead of silently
+//!    mis-typing the body.
+//!  * Cross-module visibility (E0205) is checked when a symbol is accessed
+//!    through an `import` alias; the AST carries no per-item module tag, so
+//!    bare-name accesses inside one merged compilation unit are not checked.
 
 const std = @import("std");
 const ast = @import("ast.zig");
 const types = @import("types.zig");
 const diag = @import("diag.zig");
 
-pub fn check(alloc: std.mem.Allocator, ctx: *types.TypeCtx, file: *ast.File, diags: *diag.DiagBag) !types.Program {
-    _ = alloc;
-    _ = ctx;
-    _ = file;
-    _ = diags;
-    return error.NotImplemented;
+const TypeId = types.TypeId;
+const Span = diag.Span;
+
+pub fn check(
+    alloc: std.mem.Allocator,
+    ctx: *types.TypeCtx,
+    file: *ast.File,
+    diags: *diag.DiagBag,
+) !types.Program {
+    var c = Checker{
+        .alloc = alloc,
+        .ctx = ctx,
+        .diags = diags,
+        .prog = types.Program.init(alloc, ctx),
+        .scopes = std.ArrayList(Scope).init(alloc),
+        .fn_stack = std.ArrayList(FnCtx).init(alloc),
+        .imports = std.StringHashMap([]const u8).init(alloc),
+        .visibility = std.StringHashMap(ast.Visibility).init(alloc),
+        .fn_decls = std.StringHashMap(*const ast.FnDecl).init(alloc),
+        .generic_fns = std.StringHashMap(*const ast.FnDecl).init(alloc),
+        .agg_decls = std.StringHashMap(*const ast.StructDecl).init(alloc),
+        .enum_decls = std.StringHashMap(*const ast.EnumDecl).init(alloc),
+        .iface_decls = std.StringHashMap(*const ast.InterfaceDecl).init(alloc),
+        .const_decls = std.StringHashMap(*const ast.ConstDecl).init(alloc),
+        .const_order = std.ArrayList(*const ast.ConstDecl).init(alloc),
+        .prim_map = std.StringHashMap(types.TypeId).init(alloc),
+        .generic_inst_args = std.StringHashMap([]const types.TypeId).init(alloc),
+        .in_progress = std.StringHashMap(void).init(alloc),
+        .method_bodies = std.ArrayList(MethodBody).init(alloc),
+        .next_error_code = 1,
+        .file_is_unsafe = file.is_unsafe,
+    };
+    defer c.deinit();
+    try c.initPrims();
+    try c.run(file);
+    return c.prog;
 }
 
-test "checker stub compiles" {
-    try std.testing.expect(true);
+// ---------------------------------------------------------------------------
+// Scopes / symbols
+// ---------------------------------------------------------------------------
+
+const SymKind = enum { local, param, self_, const_ };
+
+const Symbol = struct {
+    name: []const u8,
+    ty: TypeId,
+    mutable: bool,
+    kind: SymKind,
+    moved: bool = false,
+    move_span: Span = .{},
+    // Borrow liveness. `stmt_*` borrows expire when the statement serial
+    // advances; `block_*` borrows (escaped through a binding) live until the
+    // declaring scope dies.
+    block_mut_borrow: bool = false,
+    block_shared_borrow: bool = false,
+    mut_borrow_span: ?Span = null,
+    shared_borrow_span: ?Span = null,
+    stmt_serial: u64 = 0,
+    stmt_mut_borrow: bool = false,
+    stmt_shared_borrow: bool = false,
+    borrow_report_serial: u64 = 0,
+};
+
+const Scope = struct {
+    symbols: std.StringHashMap(*Symbol),
+};
+
+const FnCtx = struct {
+    name: []const u8,
+    ret: TypeId,
+    is_fallible: bool,
+    self_type: ?TypeId,
+    subst: ?*std.StringHashMap(TypeId),
+};
+
+const MethodBody = struct {
+    decl: *const ast.FnDecl,
+    self_type: TypeId,
+};
+
+const BlockResult = struct {
+    ty: TypeId,
+    has_tail: bool,
+    diverges: bool,
+};
+
+const LValue = struct {
+    ty: TypeId,
+    mutable: bool,
+    root: ?*Symbol,
+    valid: bool,
+    /// The expression was already type-checked while analyzing the lvalue.
+    checked: bool,
+};
+
+fn tagOf(t: types.Type) std.meta.Tag(types.Type) {
+    return std.meta.activeTag(t);
+}
+
+// ---------------------------------------------------------------------------
+// Checker
+// ---------------------------------------------------------------------------
+
+const Checker = struct {
+    alloc: std.mem.Allocator,
+    ctx: *types.TypeCtx,
+    diags: *diag.DiagBag,
+    prog: types.Program,
+    file: *ast.File = undefined,
+    file_is_unsafe: bool = false,
+
+    scopes: std.ArrayList(Scope),
+    fn_stack: std.ArrayList(FnCtx),
+    imports: std.StringHashMap([]const u8),
+    visibility: std.StringHashMap(ast.Visibility),
+    fn_decls: std.StringHashMap(*const ast.FnDecl),
+    generic_fns: std.StringHashMap(*const ast.FnDecl),
+    agg_decls: std.StringHashMap(*const ast.StructDecl),
+    enum_decls: std.StringHashMap(*const ast.EnumDecl),
+    iface_decls: std.StringHashMap(*const ast.InterfaceDecl),
+    const_decls: std.StringHashMap(*const ast.ConstDecl),
+    const_order: std.ArrayList(*const ast.ConstDecl),
+    prim_map: std.StringHashMap(TypeId),
+    generic_inst_args: std.StringHashMap([]const types.TypeId),
+    in_progress: std.StringHashMap(void),
+    method_bodies: std.ArrayList(MethodBody),
+
+    // Cached primitive type ids.
+    t_unknown: TypeId = 0,
+    t_void: TypeId = 0,
+    t_bool: TypeId = 0,
+    t_char: TypeId = 0,
+    t_i32: TypeId = 0,
+    t_i64: TypeId = 0,
+    t_u8: TypeId = 0,
+    t_u64: TypeId = 0,
+    t_usize: TypeId = 0,
+    t_f64: TypeId = 0,
+    t_str: TypeId = 0,
+    t_comptime_int: TypeId = 0,
+    t_comptime_float: TypeId = 0,
+    t_null: TypeId = 0,
+    t_error: TypeId = 0,
+
+    next_error_code: u32,
+    stmt_serial: u64 = 0,
+    in_try_block: u32 = 0,
+    loop_depth: u32 = 0,
+    unsafe_depth: u32 = 0,
+    borrow_escape: bool = false,
+    active_subst: ?*std.StringHashMap(TypeId) = null,
+    cur_self_type: ?TypeId = null,
+    generic_depth: u32 = 0,
+
+    fn deinit(self: *Checker) void {
+        for (self.scopes.items) |*s| s.symbols.deinit();
+        self.scopes.deinit();
+        self.fn_stack.deinit();
+        self.imports.deinit();
+        self.visibility.deinit();
+        self.fn_decls.deinit();
+        self.generic_fns.deinit();
+        self.agg_decls.deinit();
+        self.enum_decls.deinit();
+        self.iface_decls.deinit();
+        self.const_decls.deinit();
+        self.const_order.deinit();
+        self.prim_map.deinit();
+        self.generic_inst_args.deinit();
+        self.in_progress.deinit();
+        self.method_bodies.deinit();
+    }
+
+    fn initPrims(self: *Checker) !void {
+        self.t_unknown = types.unknown_type;
+        self.t_void = try self.ctx.add(.void);
+        self.t_bool = try self.ctx.add(.bool_);
+        self.t_char = try self.ctx.add(.char_);
+        self.t_i32 = try self.ctx.add(.{ .int = .{ .bits = 32, .signed = true } });
+        self.t_i64 = try self.ctx.add(.{ .int = .{ .bits = 64, .signed = true } });
+        self.t_u8 = try self.ctx.add(.{ .int = .{ .bits = 8, .signed = false } });
+        self.t_u64 = try self.ctx.add(.{ .int = .{ .bits = 64, .signed = false } });
+        self.t_usize = self.t_u64;
+        self.t_f64 = try self.ctx.add(.{ .float = .{ .bits = 64 } });
+        self.t_str = try self.ctx.add(.str);
+        self.t_comptime_int = try self.ctx.add(.comptime_int);
+        self.t_comptime_float = try self.ctx.add(.comptime_float);
+        self.t_null = try self.ctx.add(.null_type);
+        self.t_error = try self.ctx.add(.{ .named = "error" });
+
+        try self.prim_map.put("void", self.t_void);
+        try self.prim_map.put("bool", self.t_bool);
+        try self.prim_map.put("char", self.t_char);
+        try self.prim_map.put("str", self.t_str);
+        try self.prim_map.put("f32", try self.ctx.add(.{ .float = .{ .bits = 32 } }));
+        try self.prim_map.put("f64", self.t_f64);
+        const widths = [_]u16{ 8, 16, 32, 64 };
+        const signed_names = [_][]const u8{ "i8", "i16", "i32", "i64" };
+        const unsigned_names = [_][]const u8{ "u8", "u16", "u32", "u64" };
+        for (widths, signed_names) |bits, name| {
+            try self.prim_map.put(name, try self.ctx.add(.{ .int = .{ .bits = bits, .signed = true } }));
+        }
+        for (widths, unsigned_names) |bits, name| {
+            try self.prim_map.put(name, try self.ctx.add(.{ .int = .{ .bits = bits, .signed = false } }));
+        }
+        // docs/m1-language.md §3: isize/usize map to ptrdiff_t/size_t; the frozen
+        // types.Type has no dedicated variant, so they are modelled as 64-bit ints.
+        try self.prim_map.put("isize", self.t_i64);
+        try self.prim_map.put("usize", self.t_usize);
+    }
+
+    // -- diagnostics helpers ------------------------------------------------
+
+    fn errf(self: *Checker, code: []const u8, span: Span, comptime fmt: []const u8, args: anytype) !void {
+        try self.diags.errf(code, span, fmt, args);
+    }
+
+    fn describe(self: *Checker, id: TypeId) []const u8 {
+        return self.ctx.describe(id);
+    }
+
+    // -- scope helpers ------------------------------------------------------
+
+    fn pushScope(self: *Checker) void {
+        self.scopes.append(.{ .symbols = std.StringHashMap(*Symbol).init(self.alloc) }) catch unreachable;
+    }
+
+    fn popScope(self: *Checker) void {
+        var s = self.scopes.pop().?;
+        s.symbols.deinit();
+    }
+
+    fn declareSymbol(self: *Checker, name: []const u8, ty: TypeId, mutable: bool, kind: SymKind, span: Span) !*Symbol {
+        const scope = &self.scopes.items[self.scopes.items.len - 1];
+        if (scope.symbols.contains(name)) {
+            try self.errf("E0201", span, "duplicate local '{s}' in this scope; rename or move it to an inner scope", .{name});
+        }
+        const sym = try self.alloc.create(Symbol);
+        sym.* = .{ .name = name, .ty = ty, .mutable = mutable, .kind = kind };
+        try scope.symbols.put(name, sym);
+        return sym;
+    }
+
+    fn lookupSymbol(self: *Checker, name: []const u8) ?*Symbol {
+        var i = self.scopes.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.scopes.items[i].symbols.get(name)) |sym| return sym;
+        }
+        return null;
+    }
+
+    fn currentFn(self: *Checker) ?*FnCtx {
+        if (self.fn_stack.items.len == 0) return null;
+        return &self.fn_stack.items[self.fn_stack.items.len - 1];
+    }
+
+    fn curSelfType(self: *Checker) ?TypeId {
+        if (self.cur_self_type) |t| return t;
+        if (self.currentFn()) |f| return f.self_type;
+        return self.cur_self_type;
+    }
+
+    fn isUnsafeContext(self: *Checker) bool {
+        return self.file_is_unsafe or self.unsafe_depth > 0;
+    }
+
+    /// Inside a block-level `try { ... }` every fallible call is wrapped in an
+    /// implicit `try` (docs/m1-language.md §8). Returns the payload type when
+    /// that auto-propagation applies.
+    fn autoPropagated(self: *Checker, ty: TypeId) ?TypeId {
+        if (self.in_try_block == 0) return null;
+        const t = self.ctx.get(ty);
+        if (tagOf(t) == .error_union) return t.error_union;
+        return null;
+    }
+
+    fn requireUnsafe(self: *Checker, span: Span, what: []const u8) !bool {
+        if (self.isUnsafeContext()) return true;
+        try self.errf("E0701", span, "{s} requires an `unsafe` context; use `unsafe {{ ... }}` or add `#![unsafe]` to the module", .{what});
+        return false;
+    }
+
+    // -- primitive / type helpers ------------------------------------------
+
+    fn valueExpected(self: *Checker, expected: ?TypeId) ?TypeId {
+        const e = expected orelse return null;
+        const t = self.ctx.get(e);
+        return switch (t) {
+            .error_union => t.error_union,
+            .optional => t.optional,
+            else => e,
+        };
+    }
+
+    fn isVoidLike(self: *Checker, id: TypeId) bool {
+        const t = self.ctx.get(id);
+        return switch (t) {
+            .void => true,
+            .error_union => tagOf(self.ctx.get(t.error_union)) == .void,
+            else => false,
+        };
+    }
+
+    fn isErrorType(self: *Checker, id: TypeId) bool {
+        if (id == self.t_error) return true;
+        const t = self.ctx.get(id);
+        return tagOf(t) == .named and std.mem.eql(u8, t.named, "error");
+    }
+
+    fn errorLitOf(self: *Checker, e: *const ast.Expr) ?[]const u8 {
+        _ = self;
+        return switch (e.*) {
+            .ident => |x| if (std.mem.startsWith(u8, x.name, "error.")) x.name["error.".len..] else null,
+            .field => |x| blk: {
+                switch (x.obj.*) {
+                    .ident => |id| {
+                        if (std.mem.eql(u8, id.name, "error")) break :blk x.name;
+                    },
+                    else => {},
+                }
+                break :blk null;
+            },
+            else => null,
+        };
+    }
+
+    fn isErrorValueExpr(self: *Checker, e: *const ast.Expr) bool {
+        return self.errorLitOf(e) != null;
+    }
+
+    fn registerError(self: *Checker, name: []const u8) !u32 {
+        if (self.prog.error_names.get(name)) |code| return code;
+        const code = self.next_error_code;
+        self.next_error_code += 1;
+        try self.prog.error_names.put(name, code);
+        return code;
+    }
+
+    fn errorUnionUnknown(self: *Checker) !TypeId {
+        return self.ctx.add(.{ .error_union = types.unknown_type });
+    }
+
+    fn addType(self: *Checker, t: types.Type) !TypeId {
+        return self.ctx.add(t);
+    }
+
+    fn isCopyType(self: *Checker, id: TypeId) bool {
+        return self.isCopyDepth(id, 0);
+    }
+
+    fn isCopyDepth(self: *Checker, id: TypeId, depth: u32) bool {
+        if (depth > 32) return false;
+        const t = self.ctx.get(id);
+        return switch (t) {
+            .unknown, .void, .bool_, .char_, .int, .float, .str, .many_ptr, .ptr, .raw_ptr, .func, .comptime_int, .comptime_float, .null_type, .slice => true,
+            .array => |a| self.isCopyDepth(a.elem, depth + 1),
+            .optional => |inner| self.isCopyDepth(inner, depth + 1),
+            .error_union => |inner| self.isCopyDepth(inner, depth + 1),
+            .named => |n| blk: {
+                if (self.prog.aggregates.get(n)) |agg| {
+                    if (agg.kind == .class) break :blk false;
+                    for (agg.fields) |f| {
+                        if (!self.isCopyDepth(f.ty, depth + 1)) break :blk false;
+                    }
+                    break :blk true;
+                }
+                if (self.prog.enums.get(n)) |en| {
+                    for (en.variants) |v| {
+                        if (v.payload) |p| {
+                            if (!self.isCopyDepth(p, depth + 1)) break :blk false;
+                        }
+                    }
+                    break :blk true;
+                }
+                break :blk false;
+            },
+        };
+    }
+
+    fn numericTag(self: *Checker, id: TypeId) ?std.meta.Tag(types.Type) {
+        const t = self.ctx.get(id);
+        return switch (t) {
+            .int, .comptime_int, .float, .comptime_float => tagOf(t),
+            else => null,
+        };
+    }
+
+    fn isIntegerType(self: *Checker, id: TypeId) bool {
+        const t = self.ctx.get(id);
+        return tagOf(t) == .int or tagOf(t) == .comptime_int;
+    }
+
+    fn isNumericType(self: *Checker, id: TypeId) bool {
+        return self.numericTag(id) != null;
+    }
+
+    fn typesCompatible(self: *Checker, a: TypeId, b: TypeId) bool {
+        if (a == b) return true;
+        if (a == types.unknown_type or b == types.unknown_type) return true;
+        const ta = self.ctx.get(a);
+        const tb = self.ctx.get(b);
+        if (tagOf(ta) == .comptime_int and tagOf(tb) == .int) return true;
+        if (tagOf(tb) == .comptime_int and tagOf(ta) == .int) return true;
+        if (tagOf(ta) == .comptime_float and tagOf(tb) == .float) return true;
+        if (tagOf(tb) == .comptime_float and tagOf(ta) == .float) return true;
+        if (tagOf(ta) == .str and tagOf(tb) == .slice) return tb.slice == self.t_u8;
+        if (tagOf(tb) == .str and tagOf(ta) == .slice) return ta.slice == self.t_u8;
+        return false;
+    }
+
+    fn aggregateNameOf(self: *Checker, id: TypeId) ?[]const u8 {
+        const t = self.ctx.get(id);
+        return switch (t) {
+            .named => |n| if (self.prog.aggregates.contains(n)) n else null,
+            .ptr => |p| self.aggregateNameOf(p.child),
+            .raw_ptr => |p| self.aggregateNameOf(p.child),
+            else => null,
+        };
+    }
+
+    fn pointerMutability(self: *Checker, id: TypeId) ?bool {
+        const t = self.ctx.get(id);
+        return switch (t) {
+            .ptr => |p| p.mutable,
+            .raw_ptr => |p| p.mutable,
+            .many_ptr => false,
+            else => null,
+        };
+    }
+
+    fn fieldTypeOf(self: *Checker, ty: TypeId, name: []const u8) ?TypeId {
+        var t = self.ctx.get(ty);
+        switch (t) {
+            .ptr => |p| t = self.ctx.get(p.child),
+            .raw_ptr => |p| t = self.ctx.get(p.child),
+            .many_ptr => |child| t = self.ctx.get(child),
+            else => {},
+        }
+        if (tagOf(t) != .named) return null;
+        const agg = self.prog.aggregates.get(t.named) orelse return null;
+        const idx = agg.fieldIndex(name) orelse return null;
+        return agg.fields[idx].ty;
+    }
+
+    fn findMethodDecl(self: *Checker, ty: TypeId, name: []const u8) ?*const ast.FnDecl {
+        const agg_name = self.aggregateNameOf(ty) orelse return null;
+        const agg = self.prog.aggregates.get(agg_name) orelse return null;
+        return agg.methods.get(name);
+    }
+
+    fn methodSelfTypeId(self: *Checker, base_ty: TypeId) !TypeId {
+        const agg_name = self.aggregateNameOf(base_ty) orelse return types.unknown_type;
+        return self.ctx.add(.{ .named = agg_name });
+    }
+
+    fn funcTypeOfSig(self: *Checker, sig: types.FnSig) !TypeId {
+        var params = try self.alloc.alloc(TypeId, sig.params.len);
+        for (sig.params, 0..) |p, i| params[i] = p.ty;
+        return self.ctx.add(.{ .func = .{ .params = params, .ret = sig.ret } });
+    }
+
+    // -- type resolution ----------------------------------------------------
+
+    fn resolveType(self: *Checker, ref: *const ast.TypeRef, span: Span) anyerror!TypeId {
+        switch (ref.*) {
+            .named => |n| {
+                if (self.lookupSubst(n.name)) |id| return id;
+                if (std.mem.eql(u8, n.name, "Self")) {
+                    if (self.curSelfType()) |st| return st;
+                    try self.errf("E0201", span, "'Self' is only valid inside a method or impl/interface declaration", .{});
+                    return self.t_unknown;
+                }
+                if (std.mem.startsWith(u8, n.name, "dyn ")) {
+                    try self.errf("E0604", span, "dynamic dispatch is not supported in M1 ('{s}'); use a concrete type or an interface with static dispatch", .{n.name});
+                    return self.t_unknown;
+                }
+                if (self.prim_map.get(n.name)) |id| {
+                    if (n.args.len != 0) {
+                        try self.errf("E0201", span, "primitive type '{s}' does not take type arguments", .{n.name});
+                    }
+                    return id;
+                }
+                if (std.mem.indexOfScalar(u8, n.name, '.')) |dot| {
+                    return self.resolveQualifiedType(n.name[0..dot], n.name[dot + 1 ..], n.args, span);
+                }
+                if (n.args.len > 0) return self.instantiateGenericAggregate(n.name, n.args, span);
+                if (self.isUserTypeName(n.name)) return self.ctx.add(.{ .named = n.name });
+                try self.errf("E0201", span, "unknown type '{s}'", .{n.name});
+                return self.t_unknown;
+            },
+            .slice => |child| return self.ctx.add(.{ .slice = try self.resolveType(child, span) }),
+            .many_ptr => |child| return self.ctx.add(.{ .many_ptr = try self.resolveType(child, span) }),
+            .array => |a| return self.ctx.add(.{ .array = .{ .len = a.len, .elem = try self.resolveType(a.elem, span) } }),
+            .inferred_array => |elem| {
+                _ = elem;
+                try self.errf("E0202", span, "`[_]T` is only allowed as the type of an array literal; use `[N]T` here", .{});
+                return self.t_unknown;
+            },
+            .optional => |child| return self.ctx.add(.{ .optional = try self.resolveType(child, span) }),
+            .error_union => |child| return self.ctx.add(.{ .error_union = try self.resolveType(child, span) }),
+            .ptr => |p| return self.ctx.add(.{ .ptr = .{ .child = try self.resolveType(p.child, span), .mutable = p.mutable } }),
+            .raw_ptr => |p| return self.ctx.add(.{ .raw_ptr = .{ .child = try self.resolveType(p.child, span), .mutable = p.mutable } }),
+            .func => |f| {
+                var params = try self.alloc.alloc(TypeId, f.params.len);
+                for (f.params, 0..) |p, i| params[i] = try self.resolveType(p, span);
+                const ret = if (f.ret) |r| try self.resolveType(r, span) else self.t_void;
+                return self.ctx.add(.{ .func = .{ .params = params, .ret = ret } });
+            },
+        }
+    }
+
+    fn lookupSubst(self: *Checker, name: []const u8) ?TypeId {
+        if (self.active_subst) |m| {
+            if (m.get(name)) |id| return id;
+        }
+        if (self.currentFn()) |f| {
+            if (f.subst) |m| {
+                if (m.get(name)) |id| return id;
+            }
+        }
+        return null;
+    }
+
+    fn isUserTypeName(self: *Checker, name: []const u8) bool {
+        return self.prog.aggregates.contains(name) or
+            self.prog.enums.contains(name) or
+            self.prog.interfaces.contains(name);
+    }
+
+    fn resolveQualifiedType(self: *Checker, alias: []const u8, name: []const u8, args: []const *ast.TypeRef, span: Span) !TypeId {
+        const module = self.imports.get(alias) orelse {
+            try self.errf("E0201", span, "unknown module alias '{s}'; import it first", .{alias});
+            return self.t_unknown;
+        };
+        try self.checkExternalVisibility(name, span, module);
+        if (args.len > 0) return self.instantiateGenericAggregate(name, args, span);
+        if (self.isUserTypeName(name)) return self.ctx.add(.{ .named = name });
+        try self.errf("E0201", span, "unknown type '{s}.{s}' (module '{s}')", .{ alias, name, module });
+        return self.t_unknown;
+    }
+
+    fn instantiateGenericAggregate(self: *Checker, base_name: []const u8, arg_refs: []const *ast.TypeRef, span: Span) !TypeId {
+        const decl = self.agg_decls.get(base_name) orelse {
+            try self.errf("E0201", span, "unknown generic type '{s}'", .{base_name});
+            return self.t_unknown;
+        };
+        if (decl.generics.len != arg_refs.len) {
+            try self.errf("E0500", span, "generic type '{s}' expects {d} type argument(s), found {d}", .{ base_name, decl.generics.len, arg_refs.len });
+            return self.t_unknown;
+        }
+        var type_args = try self.alloc.alloc(TypeId, arg_refs.len);
+        for (arg_refs, 0..) |a, i| type_args[i] = try self.resolveType(a, span);
+        const mangled = try self.mangleName(base_name, type_args);
+        if (self.prog.aggregates.contains(mangled)) return self.ctx.add(.{ .named = mangled });
+
+        // Build substitution map for field types.
+        var subst = std.StringHashMap(TypeId).init(self.alloc);
+        defer subst.deinit();
+        for (decl.generics, 0..) |g, i| try subst.put(g.name, type_args[i]);
+
+        const info = try self.alloc.create(types.AggregateInfo);
+        var fields = try self.alloc.alloc(types.FieldInfo, decl.fields.len);
+        for (decl.fields, 0..) |fd, i| {
+            const saved = self.active_subst;
+            self.active_subst = &subst;
+            const ty = try self.resolveType(fd.ty, fd.span);
+            self.active_subst = saved;
+            fields[i] = .{ .name = fd.name, .ty = ty, .public = fd.visibility == .public };
+        }
+        info.* = .{
+            .name = mangled,
+            .kind = decl.kind,
+            .fields = fields,
+            .methods = std.StringHashMap(*const ast.FnDecl).init(self.alloc),
+            .generics = &.{},
+        };
+        try self.prog.aggregates.put(mangled, info);
+        if (decl.methods.len > 0) {
+            try self.errf("E0500", span, "generic aggregate '{s}' with methods is not supported in M1; use a non-generic type", .{base_name});
+        }
+        try self.prog.instantiations.append(.{
+            .base_name = base_name,
+            .kind = .aggregate,
+            .type_args = type_args,
+            .mangled = mangled,
+            .struct_decl = decl,
+        });
+        return self.ctx.add(.{ .named = mangled });
+    }
+
+    fn mangleName(self: *Checker, base: []const u8, args: []const TypeId) ![]const u8 {
+        var out = try self.alloc.dupe(u8, base);
+        for (args) |a| {
+            out = try std.fmt.allocPrint(self.alloc, "{s}${s}", .{ out, try self.mangleType(a) });
+        }
+        return out;
+    }
+
+    fn mangleType(self: *Checker, id: TypeId) ![]const u8 {
+        const t = self.ctx.get(id);
+        return switch (t) {
+            .unknown => "unknown",
+            .void => "void",
+            .bool_ => "bool",
+            .char_ => "char",
+            .int => |i| try self.alloc.dupe(u8, i.name()),
+            .float => |f| if (f.bits == 32) "f32" else "f64",
+            .str => "str",
+            .slice => |e| std.fmt.allocPrint(self.alloc, "slice_{s}", .{try self.mangleType(e)}),
+            .many_ptr => |e| std.fmt.allocPrint(self.alloc, "mptr_{s}", .{try self.mangleType(e)}),
+            .array => |a| std.fmt.allocPrint(self.alloc, "arr{d}_{s}", .{ a.len, try self.mangleType(a.elem) }),
+            .optional => |e| std.fmt.allocPrint(self.alloc, "opt_{s}", .{try self.mangleType(e)}),
+            .error_union => |e| std.fmt.allocPrint(self.alloc, "err_{s}", .{try self.mangleType(e)}),
+            .ptr => |p| std.fmt.allocPrint(self.alloc, "{s}{s}", .{ if (p.mutable) "mutref_" else "ref_", try self.mangleType(p.child) }),
+            .raw_ptr => |p| std.fmt.allocPrint(self.alloc, "{s}{s}", .{ if (p.mutable) "mutptr_" else "ptr_", try self.mangleType(p.child) }),
+            .named => |n| n,
+            .func => "fn",
+            .comptime_int => "comptime_int",
+            .comptime_float => "comptime_float",
+            .null_type => "null",
+        };
+    }
+
+    // -- visibility ---------------------------------------------------------
+
+    fn checkExternalVisibility(self: *Checker, name: []const u8, span: Span, module: []const u8) !void {
+        const vis = self.visibility.get(name) orelse return;
+        if (vis == .private) {
+            try self.errf("E0205", span, "'{s}' is private in module '{s}'; declare it with `pub` to use it from another module", .{ name, module });
+        }
+    }
+
+    // -- coercion -----------------------------------------------------------
+
+    fn expectValue(self: *Checker, e: ?*const ast.Expr, actual: TypeId, expected: TypeId, span: Span) !TypeId {
+        if (expected == types.unknown_type or actual == types.unknown_type) return actual;
+        if (actual == expected) return actual;
+        if (self.isErrorType(actual)) {
+            const et = self.ctx.get(expected);
+            if (tagOf(et) == .error_union) return actual;
+        }
+        const at = self.ctx.get(actual);
+        const et = self.ctx.get(expected);
+        if (tagOf(at) == .error_union) {
+            if (self.in_try_block > 0) return self.expectValue(e, at.error_union, expected, span);
+            if (e != null and self.isErrorValueExpr(e.?)) return actual;
+            try self.errf("E0601", span, "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(actual)});
+            return actual;
+        }
+        if (tagOf(et) == .error_union) {
+            return self.expectValue(e, actual, et.error_union, span);
+        }
+        if (tagOf(et) == .optional) {
+            if (tagOf(at) == .null_type) return expected;
+            if (tagOf(at) == .optional) {
+                if (self.expectValueInner(at.optional, et.optional)) return expected;
+                try self.errf("E0202", span, "expected '{s}', found '{s}'", .{ self.describe(expected), self.describe(actual) });
+                return actual;
+            }
+            if (self.expectValueInner(actual, et.optional)) return expected;
+            try self.errf("E0202", span, "expected '{s}', found '{s}'", .{ self.describe(expected), self.describe(actual) });
+            return actual;
+        }
+        if (tagOf(at) == .null_type) {
+            try self.errf("E0401", span, "expected '{s}', found `null`; `null` is only valid where an optional '?T' is expected", .{self.describe(expected)});
+            return actual;
+        }
+        if (tagOf(at) == .optional) {
+            try self.errf("E0401", span, "expected '{s}', found '{s}'; handle the optional with `if (x) |v|`, `x orelse default`, or `x.?`", .{ self.describe(expected), self.describe(actual) });
+            return actual;
+        }
+        if (self.typesCompatible(actual, expected)) return expected;
+        const an = self.numericTag(actual);
+        const en = self.numericTag(expected);
+        if (an != null and en != null) {
+            try self.errf("E0202", span, "expected '{s}', found '{s}'; numeric types do not convert implicitly, use an explicit `as` cast", .{ self.describe(expected), self.describe(actual) });
+            return actual;
+        }
+        try self.errf("E0202", span, "expected '{s}', found '{s}'", .{ self.describe(expected), self.describe(actual) });
+        return actual;
+    }
+
+    fn expectValueInner(self: *Checker, actual: TypeId, expected: TypeId) bool {
+        return self.typesCompatible(actual, expected) or actual == types.unknown_type;
+    }
+
+    // -- coercing expression helpers ---------------------------------------
+
+    fn checkExprExpected(self: *Checker, e: *ast.Expr, expected: TypeId) !TypeId {
+        const ty = try self.checkExpr(e, expected);
+        return self.expectValue(e, ty, expected, ast.exprSpan(e));
+    }
+
+    // -- ownership helpers --------------------------------------------------
+
+    fn rootSymbolOf(self: *Checker, e: *ast.Expr) ?*Symbol {
+        return switch (e.*) {
+            .ident => |x| self.lookupSymbol(x.name),
+            .self_ref => self.lookupSymbol("self"),
+            .field => |x| self.rootSymbolOf(x.obj),
+            .index => |x| self.rootSymbolOf(x.obj),
+            .slice_expr => |x| self.rootSymbolOf(x.obj),
+            .unwrap => |x| self.rootSymbolOf(x.operand),
+            else => null,
+        };
+    }
+
+    fn activeMutBorrow(self: *Checker, sym: *Symbol) bool {
+        return sym.block_mut_borrow or (sym.stmt_serial == self.stmt_serial and sym.stmt_mut_borrow);
+    }
+
+    fn activeSharedBorrow(self: *Checker, sym: *Symbol) bool {
+        return sym.block_shared_borrow or (sym.stmt_serial == self.stmt_serial and sym.stmt_shared_borrow);
+    }
+
+    fn activeAnyBorrow(self: *Checker, sym: *Symbol) bool {
+        return self.activeMutBorrow(sym) or self.activeSharedBorrow(sym);
+    }
+
+    fn recordBorrow(self: *Checker, sym: *Symbol, mutable: bool, span: Span, escape: bool) !void {
+        if (mutable) {
+            if (self.activeMutBorrow(sym)) {
+                try self.errf("E0303", span, "cannot borrow '{s}' as mutable: it is already mutably borrowed", .{sym.name});
+                if (sym.mut_borrow_span) |bs| try self.diags.noteHere(bs, "first mutable borrow is here", .{});
+                return;
+            }
+            if (self.activeSharedBorrow(sym)) {
+                try self.errf("E0303", span, "cannot borrow '{s}' as mutable while it is also borrowed as shared", .{sym.name});
+                if (sym.shared_borrow_span) |bs| try self.diags.noteHere(bs, "shared borrow is here", .{});
+                return;
+            }
+            if (sym.mut_borrow_span == null) sym.mut_borrow_span = span;
+            if (escape) sym.block_mut_borrow = true else {
+                sym.stmt_serial = self.stmt_serial;
+                sym.stmt_mut_borrow = true;
+            }
+        } else {
+            if (self.activeMutBorrow(sym)) {
+                try self.errf("E0303", span, "cannot borrow '{s}' as shared while it is mutably borrowed", .{sym.name});
+                if (sym.mut_borrow_span) |bs| try self.diags.noteHere(bs, "mutable borrow is here", .{});
+                return;
+            }
+            if (sym.shared_borrow_span == null) sym.shared_borrow_span = span;
+            if (escape) sym.block_shared_borrow = true else {
+                sym.stmt_serial = self.stmt_serial;
+                sym.stmt_shared_borrow = true;
+            }
+        }
+    }
+
+    fn reportBorrowConflict(self: *Checker, sym: *Symbol, span: Span, action: []const u8) !void {
+        if (sym.borrow_report_serial == self.stmt_serial) return;
+        sym.borrow_report_serial = self.stmt_serial;
+        try self.errf("E0303", span, "cannot {s} '{s}' while it is borrowed", .{ action, sym.name });
+        if (sym.mut_borrow_span) |bs| {
+            try self.diags.noteHere(bs, "borrow is here", .{});
+        } else if (sym.shared_borrow_span) |bs| {
+            try self.diags.noteHere(bs, "borrow is here", .{});
+        }
+    }
+
+    fn checkNoBorrowForMutation(self: *Checker, sym: *Symbol, action: []const u8, span: Span) !void {
+        if (self.activeAnyBorrow(sym)) try self.reportBorrowConflict(sym, span, action);
+    }
+
+    fn recordedMoveSpan(self: *Checker, sym: *Symbol) Span {
+        _ = self;
+        return sym.move_span;
+    }
+
+    fn moveRoot(self: *Checker, e: *ast.Expr, span: Span) !void {
+        const sym = self.rootSymbolOf(e) orelse return;
+        if (self.activeAnyBorrow(sym)) try self.reportBorrowConflict(sym, span, "move");
+        sym.moved = true;
+        sym.move_span = span;
+    }
+
+    fn consumeValue(self: *Checker, e: *ast.Expr, ty: TypeId, span: Span) !void {
+        if (self.isCopyType(ty)) return;
+        try self.moveRoot(e, span);
+    }
+
+    fn useSymbol(self: *Checker, sym: *Symbol, span: Span, as_lvalue: bool) !void {
+        if (sym.moved and !as_lvalue) {
+            try self.errf("E0302", span, "use of moved value '{s}'", .{sym.name});
+            try self.diags.noteHere(sym.move_span, "value was moved here", .{});
+        }
+        if (self.activeMutBorrow(sym) and !as_lvalue) try self.reportBorrowConflict(sym, span, "use");
+    }
+
+    // -- lvalue analysis ----------------------------------------------------
+
+    fn analyzeLValue(self: *Checker, e: *ast.Expr) !LValue {
+        switch (e.*) {
+            .ident => |x| {
+                const sym = self.lookupSymbol(x.name) orelse {
+                    try self.errf("E0201", spanOfExpr(e), "undefined symbol '{s}'", .{x.name});
+                    return .{ .ty = types.unknown_type, .mutable = false, .root = null, .valid = false, .checked = true };
+                };
+                try self.useSymbol(sym, x.span, true);
+                return .{ .ty = sym.ty, .mutable = sym.mutable, .root = sym, .valid = true, .checked = true };
+            },
+            .self_ref => {
+                const sym = self.lookupSymbol("self") orelse {
+                    try self.errf("E0201", spanOfExpr(e), "'self' used outside a method", .{});
+                    return .{ .ty = types.unknown_type, .mutable = false, .root = null, .valid = false, .checked = true };
+                };
+                const ty = sym.ty;
+                const mutable = if (self.pointerMutability(ty)) |m| m else sym.mutable;
+                return .{ .ty = ty, .mutable = mutable, .root = sym, .valid = true, .checked = true };
+            },
+            .field => |x| {
+                const base = try self.analyzeLValue(x.obj);
+                var base_ty = base.ty;
+                var mutable = base.mutable;
+                if (self.pointerMutability(base_ty)) |m| {
+                    mutable = m;
+                    base_ty = derefChild(self.ctx.get(base_ty)) orelse base_ty;
+                }
+                if (!base.valid) mutable = false;
+                const ft = self.fieldTypeOf(base_ty, x.name) orelse {
+                    if (self.aggregateNameOf(base_ty) != null) {
+                        if (self.findMethodDecl(base_ty, x.name) != null) {
+                            try self.errf("E0301", x.span, "cannot assign to method '{s}'; methods are not assignable", .{x.name});
+                        } else {
+                            try self.errf("E0203", x.span, "no field '{s}' on type '{s}'", .{ x.name, self.describe(base_ty) });
+                        }
+                    } else {
+                        try self.errf("E0203", x.span, "type '{s}' has no field '{s}'", .{ self.describe(base_ty), x.name });
+                    }
+                    return .{ .ty = types.unknown_type, .mutable = false, .root = base.root, .valid = false, .checked = true };
+                };
+                return .{ .ty = ft, .mutable = mutable, .root = base.root, .valid = base.valid, .checked = true };
+            },
+            .index => |x| {
+                const base = try self.analyzeLValue(x.obj);
+                var mutable = base.mutable;
+                if (self.pointerMutability(base.ty)) |m| mutable = m;
+                const elem = self.elementTypeOf(base.ty) orelse {
+                    try self.errf("E0202", x.span, "cannot index a value of type '{s}'", .{self.describe(base.ty)});
+                    return .{ .ty = types.unknown_type, .mutable = false, .root = base.root, .valid = false, .checked = true };
+                };
+                _ = try self.checkExprExpected(x.index, self.t_usize);
+                return .{ .ty = elem, .mutable = mutable, .root = base.root, .valid = base.valid, .checked = true };
+            },
+            .slice_expr => |x| {
+                const base = try self.analyzeLValue(x.obj);
+                var base_ty = base.ty;
+                var mutable = base.mutable;
+                if (self.pointerMutability(base_ty)) |m| {
+                    mutable = m;
+                    base_ty = derefChild(self.ctx.get(base_ty)) orelse base_ty;
+                }
+                if (x.start) |st2| _ = try self.checkExprExpected(st2, self.t_usize);
+                if (x.end) |en2| _ = try self.checkExprExpected(en2, self.t_usize);
+                switch (self.ctx.get(base_ty)) {
+                    .array => |a| return .{ .ty = try self.ctx.add(.{ .slice = a.elem }), .mutable = mutable, .root = base.root, .valid = base.valid, .checked = true },
+                    .slice => return .{ .ty = base_ty, .mutable = mutable, .root = base.root, .valid = base.valid, .checked = true },
+                    .str => return .{ .ty = self.t_str, .mutable = false, .root = base.root, .valid = base.valid, .checked = true },
+                    .many_ptr => |elem| {
+                        _ = try self.requireUnsafe(x.span, "slicing a many-item pointer");
+                        return .{ .ty = try self.ctx.add(.{ .slice = elem }), .mutable = mutable, .root = base.root, .valid = base.valid, .checked = true };
+                    },
+                    else => {
+                        try self.errf("E0202", x.span, "cannot slice a value of type '{s}'", .{self.describe(base_ty)});
+                        return .{ .ty = types.unknown_type, .mutable = false, .root = base.root, .valid = false, .checked = true };
+                    },
+                }
+            },
+            .unwrap => |x| {
+                const base = try self.analyzeLValue(x.operand);
+                const inner = self.optionalInner(base.ty) orelse {
+                    try self.errf("E0402", x.span, "cannot unwrap non-optional type '{s}' with `.?`", .{self.describe(base.ty)});
+                    return .{ .ty = types.unknown_type, .mutable = false, .root = base.root, .valid = false, .checked = true };
+                };
+                return .{ .ty = inner, .mutable = base.mutable, .root = base.root, .valid = base.valid, .checked = true };
+            },
+            else => {
+                const ty = try self.checkExpr(e, null);
+                try self.errf("E0301", spanOfExpr(e), "invalid assignment target; expected a variable, field, or index expression", .{});
+                return .{ .ty = ty, .mutable = false, .root = null, .valid = false, .checked = true };
+            },
+        }
+    }
+
+    fn optionalInner(self: *Checker, ty: TypeId) ?TypeId {
+        const t = self.ctx.get(ty);
+        if (tagOf(t) == .optional) return t.optional;
+        return null;
+    }
+
+    fn errorInner(self: *Checker, ty: TypeId) ?TypeId {
+        const t = self.ctx.get(ty);
+        if (tagOf(t) == .error_union) return t.error_union;
+        return null;
+    }
+
+    fn elementTypeOf(self: *Checker, ty: TypeId) ?TypeId {
+        const t = self.ctx.get(ty);
+        return switch (t) {
+            .slice => |e| e,
+            .array => |a| a.elem,
+            .many_ptr => |e| e,
+            .str => self.t_u8,
+            else => null,
+        };
+    }
+
+    // =======================================================================
+    // Phase 1/2: declaration collection & Program fill
+    // =======================================================================
+
+    fn run(self: *Checker, file: *ast.File) !void {
+        self.file = file;
+        try self.collectImports(file);
+        try self.predeclare(file);
+        try self.collectFns(file);
+        try self.fillTypes(file);
+        try self.collectConsts(file);
+        try self.checkConsts();
+        try self.checkBodies(file);
+    }
+
+    fn collectImports(self: *Checker, file: *ast.File) !void {
+        for (file.imports) |imp| {
+            const alias = imp.alias orelse lastSegment(imp.module);
+            if (self.imports.get(alias)) |existing| {
+                if (!std.mem.eql(u8, existing, imp.module)) {
+                    try self.errf("E0201", imp.span, "import alias '{s}' already refers to '{s}'", .{ alias, existing });
+                }
+                continue;
+            }
+            try self.imports.put(alias, imp.module);
+        }
+    }
+
+    fn predeclare(self: *Checker, file: *ast.File) !void {
+        for (file.items) |item| switch (item) {
+            .struct_decl => |decl| {
+                if (self.isUserTypeName(decl.name)) {
+                    try self.errf("E0201", decl.span, "duplicate type definition '{s}'", .{decl.name});
+                    continue;
+                }
+                try self.visibility.put(decl.name, decl.visibility);
+                const info = try self.alloc.create(types.AggregateInfo);
+                info.* = .{
+                    .name = decl.name,
+                    .kind = decl.kind,
+                    .fields = &.{},
+                    .methods = std.StringHashMap(*const ast.FnDecl).init(self.alloc),
+                    .generics = decl.generics,
+                };
+                try self.prog.aggregates.put(decl.name, info);
+                try self.agg_decls.put(decl.name, decl);
+            },
+            .enum_decl => |decl| {
+                if (self.isUserTypeName(decl.name)) {
+                    try self.errf("E0201", decl.span, "duplicate type definition '{s}'", .{decl.name});
+                    continue;
+                }
+                try self.visibility.put(decl.name, decl.visibility);
+                const info = try self.alloc.create(types.EnumInfo);
+                info.* = .{ .name = decl.name, .variants = &.{} };
+                try self.prog.enums.put(decl.name, info);
+                try self.enum_decls.put(decl.name, decl);
+            },
+            .interface_decl => |decl| {
+                if (self.isUserTypeName(decl.name)) {
+                    try self.errf("E0201", decl.span, "duplicate type definition '{s}'", .{decl.name});
+                    continue;
+                }
+                try self.visibility.put(decl.name, decl.visibility);
+                const info = try self.alloc.create(types.InterfaceInfo);
+                info.* = .{ .name = decl.name, .methods = std.StringHashMap(*const ast.FnDecl).init(self.alloc) };
+                try self.prog.interfaces.put(decl.name, info);
+                try self.iface_decls.put(decl.name, decl);
+            },
+            else => {},
+        };
+    }
+
+    fn collectFns(self: *Checker, file: *ast.File) !void {
+        for (file.items) |item| switch (item) {
+            .fn_decl => |decl| {
+                if (self.fn_decls.contains(decl.name)) {
+                    try self.errf("E0201", decl.span, "duplicate function definition '{s}'", .{decl.name});
+                    continue;
+                }
+                try self.visibility.put(decl.name, decl.visibility);
+                try self.fn_decls.put(decl.name, decl);
+                if (decl.generics.len > 0) {
+                    try self.generic_fns.put(decl.name, decl);
+                    // Base signature uses <unknown> for generic parameters; real
+                    // signatures are registered per instantiation under mangled names.
+                    var subst = std.StringHashMap(TypeId).init(self.alloc);
+                    defer subst.deinit();
+                    for (decl.generics) |g| try subst.put(g.name, types.unknown_type);
+                    var names = try self.alloc.alloc([]const u8, decl.generics.len);
+                    for (decl.generics, 0..) |g, i| names[i] = g.name;
+                    const sig = try self.buildFnSigFor(decl, decl.name, null, &subst, names);
+                    try self.prog.fn_sigs.put(decl.name, sig);
+                } else {
+                    const sig = try self.buildFnSigFor(decl, decl.name, null, null, &.{});
+                    try self.prog.fn_sigs.put(decl.name, sig);
+                }
+                if (decl.hasAttr("test")) try self.prog.tests.append(decl);
+                if (std.mem.eql(u8, decl.name, "main")) {
+                    if (self.prog.main_fn != null) {
+                        try self.errf("E0201", decl.span, "duplicate `main` function", .{});
+                    } else {
+                        self.prog.main_fn = decl;
+                    }
+                }
+            },
+            else => {},
+        };
+    }
+
+    fn fillTypes(self: *Checker, file: *ast.File) !void {
+        for (file.items) |item| switch (item) {
+            .struct_decl => |decl| try self.fillAggregate(decl),
+            .enum_decl => |decl| try self.fillEnum(decl),
+            .interface_decl => |decl| try self.fillInterface(decl),
+            .impl_decl => |decl| try self.fillImpl(decl),
+            else => {},
+        };
+    }
+
+    fn fillAggregate(self: *Checker, decl: *const ast.StructDecl) !void {
+        const info = self.prog.aggregates.get(decl.name) orelse return;
+        if (decl.generics.len > 0) {
+            if (decl.methods.len > 0) {
+                try self.errf("E0500", decl.span, "generic aggregate '{s}' with methods is not supported in M1; use a non-generic type", .{decl.name});
+            }
+            return;
+        }
+        var fields = try self.alloc.alloc(types.FieldInfo, decl.fields.len);
+        for (decl.fields, 0..) |fd, i| {
+            for (decl.fields[0..i]) |prev| {
+                if (std.mem.eql(u8, prev.name, fd.name)) {
+                    try self.errf("E0201", fd.span, "duplicate field '{s}' in type '{s}'", .{ fd.name, decl.name });
+                }
+            }
+            const ty = try self.resolveType(fd.ty, fd.span);
+            fields[i] = .{ .name = fd.name, .ty = ty, .public = fd.visibility == .public };
+        }
+        info.fields = fields;
+        for (decl.methods) |m| {
+            if (info.methods.contains(m.name)) {
+                try self.errf("E0201", m.span, "duplicate method '{s}' in type '{s}'", .{ m.name, decl.name });
+                continue;
+            }
+            if (m.generics.len > 0) {
+                try self.errf("E0500", m.span, "generic methods are not supported in M1; make it a free function", .{});
+                continue;
+            }
+            try info.methods.put(m.name, m);
+            const key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ decl.name, m.name });
+            const self_ty = try self.ctx.add(.{ .named = decl.name });
+            const sig = try self.buildFnSigFor(m, key, self_ty, null, &.{});
+            try self.prog.fn_sigs.put(key, sig);
+            try self.method_bodies.append(.{ .decl = m, .self_type = self_ty });
+        }
+    }
+
+    fn fillEnum(self: *Checker, decl: *const ast.EnumDecl) !void {
+        const info = self.prog.enums.get(decl.name) orelse return;
+        var variants = try self.alloc.alloc(types.VariantInfo, decl.variants.len);
+        for (decl.variants, 0..) |v, i| {
+            for (decl.variants[0..i]) |prev| {
+                if (std.mem.eql(u8, prev.name, v.name)) {
+                    try self.errf("E0201", v.span, "duplicate enum variant '{s}' in '{s}'", .{ v.name, decl.name });
+                }
+            }
+            const payload = if (v.payload) |p| try self.resolveType(p, v.span) else null;
+            variants[i] = .{ .name = v.name, .payload = payload, .tag = @intCast(i) };
+        }
+        info.variants = variants;
+    }
+
+    fn fillInterface(self: *Checker, decl: *const ast.InterfaceDecl) !void {
+        const info = self.prog.interfaces.get(decl.name) orelse return;
+        for (decl.methods) |m| {
+            if (info.methods.contains(m.name)) {
+                try self.errf("E0201", m.span, "duplicate interface method '{s}' in '{s}'", .{ m.name, decl.name });
+                continue;
+            }
+            if (m.generics.len > 0) {
+                try self.errf("E0500", m.span, "generic interface methods are not supported in M1", .{});
+                continue;
+            }
+            try info.methods.put(m.name, m);
+        }
+    }
+
+    fn fillImpl(self: *Checker, decl: *const ast.ImplDecl) !void {
+        const iface = self.prog.interfaces.get(decl.interface) orelse {
+            try self.errf("E0201", decl.span, "unknown interface '{s}'", .{decl.interface});
+            return;
+        };
+        const agg = self.prog.aggregates.get(decl.target) orelse {
+            try self.errf("E0201", decl.span, "unknown target type '{s}' for impl", .{decl.target});
+            return;
+        };
+        const target_ty = try self.ctx.add(.{ .named = decl.target });
+        for (decl.methods) |m| {
+            if (m.generics.len > 0) {
+                try self.errf("E0500", m.span, "generic impl methods are not supported in M1", .{});
+                continue;
+            }
+            const iface_method = iface.methods.get(m.name) orelse {
+                try self.errf("E0203", m.span, "interface '{s}' has no method '{s}'", .{ decl.interface, m.name });
+                if (agg.methods.contains(m.name)) {
+                    try self.errf("E0201", m.span, "duplicate method '{s}' on type '{s}'", .{ m.name, decl.target });
+                }
+                continue;
+            };
+            if (agg.methods.contains(m.name)) {
+                try self.errf("E0201", m.span, "duplicate method '{s}' on type '{s}'", .{ m.name, decl.target });
+                continue;
+            }
+            try agg.methods.put(m.name, m);
+            const key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ decl.target, m.name });
+            const sig = try self.buildFnSigFor(m, key, target_ty, null, &.{});
+            try self.prog.fn_sigs.put(key, sig);
+            try self.method_bodies.append(.{ .decl = m, .self_type = target_ty });
+            // Signature compatibility against the interface declaration.
+            const iface_sig = try self.buildFnSigFor(iface_method, key, target_ty, null, &.{});
+            try self.checkSigCompat(decl, iface_method, m, iface_sig, sig);
+        }
+        // Every interface method must be implemented.
+        var it = iface.methods.iterator();
+        while (it.next()) |entry| {
+            if (!agg.methods.contains(entry.key_ptr.*)) {
+                try self.errf("E0202", decl.span, "type '{s}' does not implement method '{s}' of interface '{s}'", .{ decl.target, entry.key_ptr.*, decl.interface });
+            }
+        }
+    }
+
+    fn checkSigCompat(self: *Checker, decl: *const ast.ImplDecl, iface_m: *const ast.FnDecl, impl_m: *const ast.FnDecl, iface_sig: types.FnSig, impl_sig: types.FnSig) !void {
+        _ = iface_m;
+        var ok = iface_sig.params.len == impl_sig.params.len and iface_sig.ret == impl_sig.ret;
+        if (ok) {
+            for (iface_sig.params, impl_sig.params) |a, b| {
+                if (a.ty != b.ty) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (!ok) {
+            try self.errf("E0202", impl_m.span, "method '{s}' of impl '{s}' for interface '{s}' does not match the interface signature (expected {d} parameter(s) returning '{s}', found {d} parameter(s) returning '{s}')", .{
+                impl_m.name,
+                decl.target,
+                decl.interface,
+                iface_sig.params.len,
+                self.describe(iface_sig.ret),
+                impl_sig.params.len,
+                self.describe(impl_sig.ret),
+            });
+        }
+    }
+
+    fn collectConsts(self: *Checker, file: *ast.File) !void {
+        for (file.items) |item| switch (item) {
+            .const_decl => |decl| {
+                if (self.const_decls.contains(decl.name) or self.fn_decls.contains(decl.name)) {
+                    try self.errf("E0201", decl.span, "duplicate definition '{s}'", .{decl.name});
+                    continue;
+                }
+                try self.visibility.put(decl.name, decl.visibility);
+                try self.const_decls.put(decl.name, decl);
+                try self.const_order.append(decl);
+                const ty = if (decl.ty) |t| try self.resolveType(t, decl.span) else types.unknown_type;
+                // Provisional entry so forward references to annotated consts work.
+                try self.prog.consts.put(decl.name, .{ .name = decl.name, .ty = ty });
+            },
+            else => {},
+        };
+    }
+
+    fn checkConsts(self: *Checker) !void {
+        for (self.const_order.items) |decl| {
+            // The declared type (if any) was resolved once during collection;
+            // reuse it to avoid duplicate diagnostics and keep error-code
+            // assignment deterministic (source order).
+            var ty: TypeId = if (self.prog.consts.get(decl.name)) |ci| ci.ty else types.unknown_type;
+            if (decl.ty == null) ty = types.unknown_type;
+            if (ty != types.unknown_type) {
+                const vt = try self.checkExprExpected(decl.value, ty);
+                _ = vt;
+                try self.consumeValue(decl.value, ty, decl.span);
+            } else {
+                var vt = try self.checkExpr(decl.value, null);
+                if (tagOf(self.ctx.get(vt)) == .error_union) {
+                    try self.errf("E0601", ast.exprSpan(decl.value), "unhandled error union in const '{s}'; consume it with `try`, `catch`, or `match`", .{decl.name});
+                }
+                if (tagOf(self.ctx.get(vt)) == .null_type) {
+                    try self.errf("E0202", decl.span, "cannot infer the type of const '{s}' from `null`; add a type annotation", .{decl.name});
+                    vt = types.unknown_type;
+                }
+                if (tagOf(self.ctx.get(vt)) == .comptime_int) vt = self.t_i32;
+                if (tagOf(self.ctx.get(vt)) == .comptime_float) vt = self.t_f64;
+                ty = vt;
+            }
+            if (self.prog.consts.getPtr(decl.name)) |ci| ci.ty = ty;
+        }
+    }
+
+    fn checkBodies(self: *Checker, file: *ast.File) !void {
+        for (file.items) |item| switch (item) {
+            .fn_decl => |decl| {
+                if (decl.body == null) continue;
+                if (decl.generics.len > 0) continue; // checked per instantiation
+                try self.checkFnBody(decl, null, null);
+            },
+            else => {},
+        };
+        for (self.method_bodies.items) |mb| {
+            try self.checkFnBody(mb.decl, mb.self_type, null);
+        }
+    }
+
+    // -- function signatures / bodies --------------------------------------
+
+    fn buildFnSigFor(self: *Checker, decl: *const ast.FnDecl, key_name: []const u8, self_type: ?TypeId, subst: ?*std.StringHashMap(TypeId), type_arg_names: []const []const u8) !types.FnSig {
+        const saved_self = self.cur_self_type;
+        const saved_subst = self.active_subst;
+        self.cur_self_type = self_type;
+        self.active_subst = subst;
+        defer {
+            self.cur_self_type = saved_self;
+            self.active_subst = saved_subst;
+        }
+        var params = try self.alloc.alloc(types.ParamInfo, decl.params.len);
+        for (decl.params, 0..) |p, i| {
+            const ty = try self.resolveType(p.ty, p.span);
+            params[i] = .{ .name = p.name, .ty = ty, .mutable = p.is_mut };
+        }
+        const ret = if (decl.ret) |r| try self.resolveType(r, decl.span) else self.t_void;
+        return .{ .name = key_name, .params = params, .ret = ret, .decl = decl, .type_arg_names = type_arg_names };
+    }
+
+    fn resolveParamsFor(self: *Checker, decl: *const ast.FnDecl, self_type: ?TypeId, subst: ?*std.StringHashMap(TypeId)) ![]types.ParamInfo {
+        const saved_self = self.cur_self_type;
+        const saved_subst = self.active_subst;
+        self.cur_self_type = self_type;
+        self.active_subst = subst;
+        defer {
+            self.cur_self_type = saved_self;
+            self.active_subst = saved_subst;
+        }
+        var params = try self.alloc.alloc(types.ParamInfo, decl.params.len);
+        for (decl.params, 0..) |p, i| {
+            const ty = try self.resolveType(p.ty, p.span);
+            params[i] = .{ .name = p.name, .ty = ty, .mutable = p.is_mut };
+        }
+        return params;
+    }
+
+    fn resolveRetFor(self: *Checker, decl: *const ast.FnDecl, self_type: ?TypeId, subst: ?*std.StringHashMap(TypeId)) !TypeId {
+        const saved_self = self.cur_self_type;
+        const saved_subst = self.active_subst;
+        self.cur_self_type = self_type;
+        self.active_subst = subst;
+        defer {
+            self.cur_self_type = saved_self;
+            self.active_subst = saved_subst;
+        }
+        return if (decl.ret) |r| try self.resolveType(r, decl.span) else self.t_void;
+    }
+
+    fn checkFnBody(self: *Checker, decl: *const ast.FnDecl, self_type: ?TypeId, subst: ?*std.StringHashMap(TypeId)) !void {
+        const body = decl.body orelse return;
+        // Reuse the signature already resolved during declaration collection so
+        // type diagnostics are emitted once. Generic instantiations (subst != null)
+        // must be resolved with the concrete substitution.
+        var existing: ?types.FnSig = null;
+        if (subst == null) {
+            const key = if (self_type) |stid| blk: {
+                const agg_name = switch (self.ctx.get(stid)) {
+                    .named => |n| n,
+                    else => decl.name,
+                };
+                break :blk try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ agg_name, decl.name });
+            } else decl.name;
+            existing = self.prog.fn_sigs.get(key);
+        }
+        const ret = if (existing) |sig| sig.ret else try self.resolveRetFor(decl, self_type, subst);
+        const params = if (existing) |sig| sig.params else try self.resolveParamsFor(decl, self_type, subst);
+        self.pushScope();
+        defer self.popScope();
+        for (decl.params, params) |p, pi| {
+            var mutable = p.is_mut;
+            if (p.is_self) mutable = false; // `self` itself is not rebindable; field writes use pointer mutability
+            const name = if (p.name.len == 0) (if (p.is_self) "self" else "arg") else p.name;
+            _ = try self.declareSymbol(name, pi.ty, mutable, if (p.is_self) .self_ else .param, p.span);
+        }
+        try self.fn_stack.append(.{
+            .name = decl.name,
+            .ret = ret,
+            .is_fallible = tagOf(self.ctx.get(ret)) == .error_union,
+            .self_type = self_type,
+            .subst = subst,
+        });
+        defer _ = self.fn_stack.pop();
+        self.stmt_serial += 1;
+        const res = try self.checkBlock(body, ret);
+        try self.checkFnResult(decl, ret, res);
+    }
+
+    fn checkFnResult(self: *Checker, decl: *const ast.FnDecl, ret: TypeId, res: BlockResult) !void {
+        const fallible = tagOf(self.ctx.get(ret)) == .error_union;
+        const inner = if (fallible) self.ctx.get(ret).error_union else ret;
+        if (res.has_tail) {
+            const tail = decl.body.?.tail.?;
+            const tail_ty = res.ty;
+            if (self.isErrorType(tail_ty)) return;
+            if (!fallible and self.isVoidLike(ret)) {
+                // The trailing expression's value is discarded in a void body;
+                // only an unconsumed error union is an error here.
+                if (tagOf(self.ctx.get(tail_ty)) == .error_union and !self.isErrorValueExpr(tail)) {
+                    try self.errf("E0601", ast.exprSpan(tail), "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(tail_ty)});
+                }
+                return;
+            }
+            if (fallible) {
+                if (tagOf(self.ctx.get(tail_ty)) == .error_union) {
+                    try self.consumeValue(tail, tail_ty, ast.exprSpan(tail));
+                    return;
+                }
+                _ = try self.expectValue(tail, tail_ty, inner, ast.exprSpan(tail));
+            } else {
+                _ = try self.expectValue(tail, tail_ty, ret, ast.exprSpan(tail));
+            }
+            try self.consumeValue(tail, tail_ty, ast.exprSpan(tail));
+            return;
+        }
+        if (res.diverges) return;
+        if (self.isVoidLike(ret)) return;
+        try self.errf("E0202", decl.span, "function '{s}' must return a value of type '{s}'", .{ decl.name, self.describe(ret) });
+    }
+
+    // =======================================================================
+    // Statements
+    // =======================================================================
+
+    fn checkBlock(self: *Checker, block: *ast.Block, expected: ?TypeId) anyerror!BlockResult {
+        self.pushScope();
+        defer self.popScope();
+        var diverges = false;
+        for (block.stmts) |s| {
+            const d = try self.checkStmt(s);
+            diverges = d;
+        }
+        if (block.tail) |tail| {
+            self.stmt_serial += 1;
+            const ty = try self.checkExpr(tail, expected);
+            return .{ .ty = ty, .has_tail = true, .diverges = false };
+        }
+        return .{ .ty = self.t_void, .has_tail = false, .diverges = diverges };
+    }
+
+    fn checkStmt(self: *Checker, s: *const ast.Stmt) !bool {
+        self.stmt_serial += 1;
+        switch (s.*) {
+            .let_decl => |x| {
+                try self.checkLet(s, x);
+                return false;
+            },
+            .expr_stmt => |x| {
+                const ty = try self.checkExpr(x.expr, null);
+                if (self.isErrorType(ty)) {
+                    try self.errf("E0601", x.span, "error value is not handled; return it from a fallible function or use `catch`", .{});
+                } else if (tagOf(self.ctx.get(ty)) == .error_union) {
+                    if (self.in_try_block > 0) {
+                        // Block-level try auto-propagates statement-position fallible calls.
+                    } else {
+                        try self.errf("E0601", x.span, "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(ty)});
+                    }
+                }
+                return self.exprDiverges(x.expr);
+            },
+            .assign => |x| {
+                try self.checkAssign(x);
+                return false;
+            },
+            .return_stmt => |x| {
+                try self.checkReturn(x);
+                return true;
+            },
+            .break_stmt => |x| {
+                if (self.loop_depth == 0) {
+                    try self.errf("E0202", x.span, "`break` outside of a loop", .{});
+                }
+                return true;
+            },
+            .continue_stmt => |x| {
+                if (self.loop_depth == 0) {
+                    try self.errf("E0202", x.span, "`continue` outside of a loop", .{});
+                }
+                return true;
+            },
+            .defer_stmt => |x| {
+                if (self.loop_depth > 0) {
+                    try self.errf("E0703", x.span, "`defer` inside a loop body is not supported in M1; hoist it outside the loop", .{});
+                }
+                // The deferred statement runs later; borrows it introduces are
+                // temporaries of that eventual execution, not of this point in
+                // the enclosing block.
+                const saved_escape = self.borrow_escape;
+                self.borrow_escape = false;
+                self.pushScope();
+                const body_diverges = self.checkStmt(x.body) catch |e| {
+                    self.popScope();
+                    self.borrow_escape = saved_escape;
+                    return e;
+                };
+                self.popScope();
+                self.borrow_escape = saved_escape;
+                self.stmt_serial += 1;
+                _ = body_diverges;
+                return false;
+            },
+            .while_stmt => |x| {
+                _ = try self.checkExprExpected(x.cond, self.t_bool);
+                self.loop_depth += 1;
+                defer self.loop_depth -= 1;
+                _ = try self.checkBlock(x.body, null);
+                return false;
+            },
+            .for_stmt => |x| {
+                var iter_ty = try self.checkExpr(x.iter, null);
+                if (self.autoPropagated(iter_ty)) |inner| {
+                    iter_ty = inner;
+                } else if (tagOf(self.ctx.get(iter_ty)) == .error_union) {
+                    try self.errf("E0601", ast.exprSpan(x.iter), "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(iter_ty)});
+                }
+                const elem = self.elementTypeOf(iter_ty) orelse blk: {
+                    try self.errf("E0202", ast.exprSpan(x.iter), "cannot iterate over a value of type '{s}'; expected `[]T`, `[N]T`, or `str`", .{self.describe(iter_ty)});
+                    break :blk types.unknown_type;
+                };
+                const binding_ty = if (tagOf(self.ctx.get(iter_ty)) == .str) self.t_char else elem;
+                self.pushScope();
+                defer self.popScope();
+                _ = try self.declareSymbol(x.binding, binding_ty, false, .local, x.span);
+                self.loop_depth += 1;
+                defer self.loop_depth -= 1;
+                _ = try self.checkBlock(x.body, null);
+                return false;
+            },
+            .block_stmt => |x| {
+                const res = try self.checkBlock(x.block, null);
+                return res.diverges;
+            },
+        }
+    }
+
+    fn checkLet(self: *Checker, s: *const ast.Stmt, x: anytype) !void {
+        _ = s;
+        const span = x.span;
+        var declared: ?TypeId = null;
+        if (x.ty) |tref| {
+            declared = try self.resolveType(tref, span);
+            if (tagOf(self.ctx.get(declared.?)) == .error_union) {
+                try self.errf("E0601", span, "cannot bind a fallible value; consume it with `try`, `catch`, or `match`", .{});
+            }
+        }
+        var binding_ty: TypeId = declared orelse types.unknown_type;
+        if (x.init) |init| {
+            const prev_escape = self.borrow_escape;
+            self.borrow_escape = true;
+            defer self.borrow_escape = prev_escape;
+            if (declared) |dt| {
+                const vt = try self.checkExpr(init, dt);
+                _ = try self.expectValue(init, vt, dt, ast.exprSpan(init));
+                try self.consumeValue(init, dt, ast.exprSpan(init));
+                binding_ty = dt;
+            } else {
+                var vt = try self.checkExpr(init, null);
+                if (self.isErrorValueExpr(init)) {
+                    try self.errf("E0601", ast.exprSpan(init), "error value is not handled; return it from a fallible function or use `catch`", .{});
+                } else if (tagOf(self.ctx.get(vt)) == .error_union) {
+                    if (self.autoPropagated(vt)) |inner| {
+                        // Block-level try: the call is implicitly `try`-ed.
+                        vt = inner;
+                    } else {
+                        try self.errf("E0601", ast.exprSpan(init), "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(vt)});
+                    }
+                }
+                if (tagOf(self.ctx.get(vt)) == .null_type) {
+                    try self.errf("E0202", span, "cannot infer the type of '{s}' from `null`; add a type annotation like `?T`", .{x.name});
+                    vt = types.unknown_type;
+                }
+                if (tagOf(self.ctx.get(vt)) == .comptime_int) vt = self.t_i32;
+                if (tagOf(self.ctx.get(vt)) == .comptime_float) vt = self.t_f64;
+                binding_ty = vt;
+                try self.consumeValue(init, vt, ast.exprSpan(init));
+            }
+        } else if (declared == null) {
+            try self.errf("E0202", span, "`{s}` requires a type annotation or an initializer", .{if (x.is_var) "var" else "let"});
+        }
+        _ = try self.declareSymbol(x.name, binding_ty, x.is_var, .local, x.span);
+    }
+
+    fn checkAssign(self: *Checker, x: anytype) !void {
+        const lv = try self.analyzeLValue(x.target);
+        if (!lv.valid) {
+            _ = try self.checkExpr(x.value, null);
+            return;
+        }
+        try self.prog.setTypeOf(x.target, lv.ty);
+        if (!lv.mutable) {
+            const root_name = if (lv.root) |r| r.name else "target";
+            const kind = if (lv.root) |r| r.kind else .local;
+            switch (kind) {
+                .param => try self.errf("E0301", x.span, "cannot assign to immutable parameter '{s}'; declare it as `mut {s}: {s}`", .{ root_name, root_name, self.describe(lv.ty) }),
+                .self_ => try self.errf("E0301", x.span, "cannot assign through a shared reference `self`; the method receiver must be `&mut`", .{}),
+                else => try self.errf("E0301", x.span, "cannot assign to immutable binding '{s}'; declare it with `var`", .{root_name}),
+            }
+        } else if (lv.root) |root| {
+            try self.checkNoBorrowForMutation(root, "assign to", x.span);
+        }
+        const vt = try self.checkExpr(x.value, lv.ty);
+        switch (x.op) {
+            .assign => {
+                _ = try self.expectValue(x.value, vt, lv.ty, ast.exprSpan(x.value));
+            },
+            else => {
+                if (!self.isNumericType(lv.ty)) {
+                    try self.errf("E0202", x.span, "compound assignment requires a numeric target, found '{s}'", .{self.describe(lv.ty)});
+                }
+                _ = try self.expectValue(x.value, vt, lv.ty, ast.exprSpan(x.value));
+            },
+        }
+        try self.consumeValue(x.value, lv.ty, ast.exprSpan(x.value));
+        if (lv.root) |root| root.moved = false;
+    }
+
+    fn checkReturn(self: *Checker, x: anytype) !void {
+        const fn_ctx = self.currentFn() orelse {
+            try self.errf("E0201", x.span, "`return` outside of a function", .{});
+            return;
+        };
+        const ret = fn_ctx.ret;
+        const fallible = fn_ctx.is_fallible;
+        if (x.value) |value| {
+            if (!fallible and self.isVoidLike(ret)) {
+                try self.errf("E0202", x.span, "function '{s}' returns void but a value is given", .{fn_ctx.name});
+                _ = try self.checkExpr(value, null);
+                return;
+            }
+            if (fallible) {
+                const inner = self.ctx.get(ret).error_union;
+                if (self.errorLitOf(value)) |name| {
+                    _ = try self.registerError(name);
+                    const ty = try self.checkExpr(value, ret);
+                    _ = ty;
+                    return;
+                }
+                const vt = try self.checkExpr(value, ret);
+                if (self.isErrorType(vt)) {
+                    try self.consumeValue(value, vt, ast.exprSpan(value));
+                    return;
+                }
+                if (tagOf(self.ctx.get(vt)) == .error_union) {
+                    try self.consumeValue(value, vt, ast.exprSpan(value));
+                    return;
+                }
+                _ = try self.expectValue(value, vt, inner, ast.exprSpan(value));
+                try self.consumeValue(value, vt, ast.exprSpan(value));
+            } else {
+                if (self.isErrorValueExpr(value)) {
+                    try self.errf("E0601", ast.exprSpan(value), "cannot return an error value from non-fallible function '{s}'; change its return type to `!T`", .{fn_ctx.name});
+                    _ = try self.checkExpr(value, null);
+                    return;
+                }
+                const vt = try self.checkExpr(value, ret);
+                _ = try self.expectValue(value, vt, ret, ast.exprSpan(value));
+                try self.consumeValue(value, vt, ast.exprSpan(value));
+            }
+        } else {
+            if (!self.isVoidLike(ret)) {
+                try self.errf("E0202", x.span, "function '{s}' must return a value of type '{s}'", .{ fn_ctx.name, self.describe(ret) });
+            }
+        }
+    }
+
+    // =======================================================================
+    // Expressions
+    // =======================================================================
+
+    fn checkExpr(self: *Checker, e: *ast.Expr, expected: ?TypeId) anyerror!TypeId {
+        const ty = try self.dispatchExpr(e, expected);
+        try self.prog.setTypeOf(e, ty);
+        return ty;
+    }
+
+    fn dispatchExpr(self: *Checker, e: *ast.Expr, expected: ?TypeId) anyerror!TypeId {
+        if (self.errorLitOf(e)) |name| return self.errorLitType(name, expected, ast.exprSpan(e));
+        return switch (e.*) {
+            .int_lit => |x| self.intLitType(x, expected),
+            .float_lit => |x| self.floatLitType(x, expected),
+            .string_lit => self.t_str,
+            .char_lit => self.t_char,
+            .bool_lit => self.t_bool,
+            .null_lit => self.t_null,
+            .ident => |x| self.exprIdent(x),
+            .self_ref => self.exprSelfRef(e),
+            .field => |x| self.exprField(e, x),
+            .index => |x| self.exprIndex(x),
+            .slice_expr => |x| self.exprSlice(x),
+            .call => |x| self.exprCall(x, expected),
+            .unary => |x| self.exprUnary(x),
+            .binary => |x| self.exprBinary(x),
+            .struct_init => |x| self.exprStructInit(x, expected),
+            .array_lit => |x| self.exprArrayLit(x),
+            .enum_lit => |x| self.exprEnumLit(x, expected),
+            .cast => |x| self.exprCast(x),
+            .try_expr => |x| self.exprTry(x),
+            .try_block => |x| self.exprTryBlock(x, expected),
+            .catch_expr => |x| self.exprCatch(x, expected),
+            .orelse_expr => |x| self.exprOrelse(x),
+            .unwrap => |x| self.exprUnwrap(x),
+            .builtin => |x| self.exprBuiltin(x),
+            .if_expr => |x| self.exprIf(x, expected),
+            .match_expr => |x| self.exprMatch(x, expected),
+            .block => |x| blk: {
+                const res = try self.checkBlock(x, expected);
+                if (res.diverges and !res.has_tail) break :blk types.unknown_type;
+                break :blk res.ty;
+            },
+            .unsafe_block => |x| blk: {
+                self.unsafe_depth += 1;
+                defer self.unsafe_depth -= 1;
+                const res = try self.checkBlock(x.block, expected);
+                if (res.diverges and !res.has_tail) break :blk types.unknown_type;
+                break :blk res.ty;
+            },
+        };
+    }
+
+    fn errorLitType(self: *Checker, name: []const u8, expected: ?TypeId, span: Span) !TypeId {
+        _ = try self.registerError(name);
+        if (expected) |exp| {
+            const t = self.ctx.get(exp);
+            const tag = tagOf(t);
+            if (tag == .error_union or self.isErrorType(exp)) return exp;
+            // An error value is only meaningful in a fallible context.
+            try self.errf("E0601", span, "error value 'error.{s}' cannot be used as '{s}'; return it from a fallible function or handle it with `catch`", .{ name, self.describe(exp) });
+            return exp;
+        }
+        return self.errorUnionUnknown();
+    }
+
+    fn intLitType(self: *Checker, lit: anytype, expected: ?TypeId) !TypeId {
+        _ = lit;
+        if (self.valueExpected(expected)) |exp| {
+            if (tagOf(self.ctx.get(exp)) == .int) return exp;
+        }
+        return self.t_comptime_int;
+    }
+
+    fn floatLitType(self: *Checker, lit: anytype, expected: ?TypeId) !TypeId {
+        _ = lit;
+        if (self.valueExpected(expected)) |exp| {
+            if (tagOf(self.ctx.get(exp)) == .float) return exp;
+        }
+        return self.t_comptime_float;
+    }
+
+    fn exprIdent(self: *Checker, x: anytype) !TypeId {
+        if (self.lookupSymbol(x.name)) |sym| {
+            try self.useSymbol(sym, x.span, false);
+            return sym.ty;
+        }
+        if (self.prog.consts.get(x.name)) |ci| return ci.ty;
+        if (self.generic_fns.get(x.name)) |decl| {
+            try self.errf("E0500", x.span, "generic function '{s}' cannot be used as a value in M1; call it with concrete argument types", .{decl.name});
+            return types.unknown_type;
+        }
+        if (self.fn_decls.get(x.name)) |decl| {
+            if (self.prog.fn_sigs.get(decl.name)) |sig| return self.funcTypeOfSig(sig);
+        }
+        if (self.imports.get(x.name)) |module| {
+            try self.errf("E0201", x.span, "module alias '{s}' (module '{s}') cannot be used as a value; access a symbol like `{s}.name`", .{ x.name, module, x.name });
+            return types.unknown_type;
+        }
+        try self.errf("E0201", x.span, "undefined symbol '{s}'", .{x.name});
+        return types.unknown_type;
+    }
+
+    fn exprSelfRef(self: *Checker, e: *ast.Expr) !TypeId {
+        const sym = self.lookupSymbol("self") orelse {
+            try self.errf("E0201", spanOfExpr(e), "'self' used outside a method", .{});
+            return types.unknown_type;
+        };
+        try self.useSymbol(sym, spanOfExpr(e), false);
+        return sym.ty;
+    }
+
+    fn exprField(self: *Checker, e: *ast.Expr, x: anytype) !TypeId {
+        // `io.symbol` module-qualified access (only when the qualifier is an import alias).
+        if (importAliasOfExpr(x.obj)) |alias| {
+            if (self.imports.get(alias)) |module| {
+                return self.moduleMemberType(alias, module, x.name, x.span);
+            }
+        }
+        var obj_ty = try self.checkExpr(x.obj, null);
+        if (self.autoPropagated(obj_ty)) |inner| obj_ty = inner;
+        const obj_tag = tagOf(self.ctx.get(obj_ty));
+        if (obj_tag == .error_union) {
+            try self.errf("E0601", x.span, "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(obj_ty)});
+            return types.unknown_type;
+        }
+        if (obj_tag == .optional) {
+            try self.errf("E0401", x.span, "cannot access field '{s}' on optional '{s}'; handle the optional first", .{ x.name, self.describe(obj_ty) });
+            return types.unknown_type;
+        }
+        if (self.fieldTypeOf(obj_ty, x.name)) |ft| {
+            try self.prog.setTypeOf(e, ft);
+            return ft;
+        }
+        if (self.findMethodDecl(obj_ty, x.name)) |mdecl| {
+            if (mdecl.generics.len > 0) {
+                try self.errf("E0500", x.span, "generic method '{s}' cannot be used as a value in M1", .{x.name});
+                return types.unknown_type;
+            }
+            const self_ty = try self.methodSelfTypeId(obj_ty);
+            const key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ self.aggregateNameOf(obj_ty).?, mdecl.name });
+            const sig = self.prog.fn_sigs.get(key) orelse try self.buildFnSigFor(mdecl, key, self_ty, null, &.{});
+            if (!self.prog.fn_sigs.contains(key)) try self.prog.fn_sigs.put(key, sig);
+            const ft = try self.funcTypeOfSig(sig);
+            try self.prog.setTypeOf(e, ft);
+            return ft;
+        }
+        if (self.aggregateNameOf(obj_ty) != null) {
+            try self.errf("E0203", x.span, "no field or method '{s}' on type '{s}'", .{ x.name, self.describe(obj_ty) });
+        } else {
+            try self.errf("E0203", x.span, "type '{s}' has no field '{s}'", .{ self.describe(obj_ty), x.name });
+        }
+        return types.unknown_type;
+    }
+
+    fn moduleMemberType(self: *Checker, alias: []const u8, module: []const u8, name: []const u8, span: Span) !TypeId {
+        if (self.prog.consts.get(name)) |ci| {
+            try self.checkExternalVisibility(name, span, module);
+            return ci.ty;
+        }
+        if (self.generic_fns.get(name)) |decl| {
+            try self.checkExternalVisibility(name, span, module);
+            try self.errf("E0500", span, "generic function '{s}' cannot be used as a value in M1; call it with concrete argument types", .{decl.name});
+            return types.unknown_type;
+        }
+        if (self.fn_decls.get(name)) |decl| {
+            try self.checkExternalVisibility(name, span, module);
+            if (self.prog.fn_sigs.get(decl.name)) |sig| return self.funcTypeOfSig(sig);
+        }
+        try self.errf("E0201", span, "unknown symbol '{s}.{s}' (module '{s}')", .{ alias, name, module });
+        return types.unknown_type;
+    }
+
+    fn exprIndex(self: *Checker, x: anytype) !TypeId {
+        var obj_ty = try self.checkExpr(x.obj, null);
+        if (self.autoPropagated(obj_ty)) |inner| obj_ty = inner;
+        if (tagOf(self.ctx.get(obj_ty)) == .error_union) {
+            try self.errf("E0601", x.span, "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(obj_ty)});
+            return types.unknown_type;
+        }
+        const tag = tagOf(self.ctx.get(obj_ty));
+        if (tag == .many_ptr) {
+            _ = try self.requireUnsafe(x.span, "indexing a many-item pointer");
+        }
+        if (tag == .optional) {
+            try self.errf("E0401", x.span, "cannot index optional '{s}'; handle the optional first", .{self.describe(obj_ty)});
+            return types.unknown_type;
+        }
+        const elem = self.elementTypeOf(obj_ty) orelse {
+            try self.errf("E0202", x.span, "cannot index a value of type '{s}'", .{self.describe(obj_ty)});
+            return types.unknown_type;
+        };
+        _ = try self.checkExprExpected(x.index, self.t_usize);
+        return elem;
+    }
+
+    fn exprSlice(self: *Checker, x: anytype) !TypeId {
+        var obj_ty = try self.checkExpr(x.obj, null);
+        if (self.autoPropagated(obj_ty)) |inner| obj_ty = inner;
+        if (tagOf(self.ctx.get(obj_ty)) == .error_union) {
+            try self.errf("E0601", x.span, "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(obj_ty)});
+            return types.unknown_type;
+        }
+        const tag = tagOf(self.ctx.get(obj_ty));
+        if (tag == .many_ptr) _ = try self.requireUnsafe(x.span, "slicing a many-item pointer");
+        if (tag == .str) {
+            if (x.start) |s| _ = try self.checkExprExpected(s, self.t_usize);
+            if (x.end) |en| _ = try self.checkExprExpected(en, self.t_usize);
+            return self.t_str;
+        }
+        if (tag == .slice) {
+            if (x.start) |s| _ = try self.checkExprExpected(s, self.t_usize);
+            if (x.end) |en| _ = try self.checkExprExpected(en, self.t_usize);
+            return obj_ty;
+        }
+        if (tag == .array) {
+            if (x.start) |s| _ = try self.checkExprExpected(s, self.t_usize);
+            if (x.end) |en| _ = try self.checkExprExpected(en, self.t_usize);
+            return self.ctx.add(.{ .slice = self.ctx.get(obj_ty).array.elem });
+        }
+        try self.errf("E0202", x.span, "cannot slice a value of type '{s}'", .{self.describe(obj_ty)});
+        return types.unknown_type;
+    }
+
+    // -- divergence analysis (structural; used for "never" expression typing) --
+
+    fn exprDiverges(self: *Checker, e: *ast.Expr) bool {
+        return switch (e.*) {
+            .block => |b| self.blockDiverges(b),
+            .unsafe_block => |x| self.blockDiverges(x.block),
+            .if_expr => |x| blk: {
+                const eb = x.else_block orelse break :blk false;
+                for (x.branches) |br| {
+                    if (!self.blockDiverges(br.then)) break :blk false;
+                }
+                break :blk self.blockDiverges(eb);
+            },
+            .match_expr => |x| blk: {
+                if (x.arms.len == 0) break :blk false;
+                for (x.arms) |arm| {
+                    if (!self.blockDiverges(arm.body)) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        };
+    }
+
+    fn blockDiverges(self: *Checker, b: *ast.Block) bool {
+        if (b.tail != null) return false;
+        if (b.stmts.len == 0) return false;
+        return self.stmtDiverges(b.stmts[b.stmts.len - 1]);
+    }
+
+    fn stmtDiverges(self: *Checker, st: *const ast.Stmt) bool {
+        return switch (st.*) {
+            .return_stmt, .break_stmt, .continue_stmt => true,
+            .block_stmt => |x| self.blockDiverges(x.block),
+            .expr_stmt => |x| self.exprDiverges(x.expr),
+            else => false,
+        };
+    }
+
+    // -- calls --------------------------------------------------------------
+
+    fn exprCall(self: *Checker, call: anytype, expected: ?TypeId) !TypeId {
+        _ = expected;
+        switch (call.callee.*) {
+            .ident => |id| {
+                if (self.lookupSymbol(id.name)) |sym| {
+                    return self.callViaValue(call, sym.ty);
+                }
+                return self.callGlobal(call, id.name, null);
+            },
+            .field => |fld| {
+                if (importAliasOfExpr(fld.obj)) |alias| {
+                    if (self.imports.get(alias)) |module| {
+                        return self.callGlobal(call, fld.name, module);
+                    }
+                }
+                return self.callFieldOrMethod(call, fld);
+            },
+            else => {
+                const callee_ty = try self.checkExpr(call.callee, null);
+                return self.callViaValue(call, callee_ty);
+            },
+        }
+    }
+
+    fn callGlobal(self: *Checker, call: anytype, name: []const u8, module: ?[]const u8) !TypeId {
+        if (module) |m| try self.checkExternalVisibility(name, ast.exprSpan(call.callee), m);
+        if (self.generic_fns.get(name)) |decl| {
+            return self.callGeneric(call, decl);
+        }
+        if (self.fn_decls.get(name)) |decl| {
+            const sig = self.prog.fn_sigs.get(decl.name) orelse blk: {
+                const s = try self.buildFnSigFor(decl, decl.name, null, null, &.{});
+                try self.prog.fn_sigs.put(decl.name, s);
+                break :blk s;
+            };
+            const ret = try self.checkArgsAgainstSig(call, sig, decl.name);
+            try self.setCalleeFuncType(call.callee, sig);
+            return ret;
+        }
+        try self.errf("E0201", ast.exprSpan(call.callee), "unknown function '{s}'", .{name});
+        if (module) |m| {
+            try self.diags.noteHere(ast.exprSpan(call.callee), "module '{s}' is imported but no matching symbol was found", .{m});
+        }
+        for (call.args) |a| _ = try self.checkExpr(a, null);
+        return types.unknown_type;
+    }
+
+    fn callViaValue(self: *Checker, call: anytype, callee_ty: TypeId) !TypeId {
+        if (tagOf(self.ctx.get(callee_ty)) == .func) {
+            const f = self.ctx.get(callee_ty).func;
+            if (call.args.len != f.params.len) {
+                try self.errf("E0202", call.span, "expected {d} argument(s), found {d}", .{ f.params.len, call.args.len });
+            }
+            const n = @min(call.args.len, f.params.len);
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                _ = try self.checkExprExpected(call.args[i], f.params[i]);
+                try self.consumeValue(call.args[i], f.params[i], ast.exprSpan(call.args[i]));
+            }
+            var j = n;
+            while (j < call.args.len) : (j += 1) _ = try self.checkExpr(call.args[j], null);
+            return f.ret;
+        }
+        try self.errf("E0202", call.span, "expression of type '{s}' is not callable", .{self.describe(callee_ty)});
+        for (call.args) |a| _ = try self.checkExpr(a, null);
+        return types.unknown_type;
+    }
+
+    fn setCalleeFuncType(self: *Checker, callee: *ast.Expr, sig: types.FnSig) !void {
+        const ft = try self.funcTypeOfSig(sig);
+        try self.prog.setTypeOf(callee, ft);
+    }
+
+    fn checkArgsAgainstSig(self: *Checker, call: anytype, sig: types.FnSig, fn_name: []const u8) !TypeId {
+        var first: usize = 0;
+        if (sig.params.len > 0) {
+            if (sig.decl.params.len > 0 and sig.decl.params[0].is_self) first = 1;
+        }
+        const want = sig.params.len - first;
+        if (call.args.len != want) {
+            try self.errf("E0202", call.span, "function '{s}' expects {d} argument(s) of type ({s}), found {d}", .{
+                fn_name,
+                want,
+                try self.paramListString(sig, first),
+                call.args.len,
+            });
+        }
+        const n = @min(call.args.len, want);
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const pi = sig.params[first + i];
+            const arg = call.args[i];
+            const at = try self.checkExpr(arg, pi.ty);
+            _ = try self.expectValue(arg, at, pi.ty, ast.exprSpan(arg));
+            if (pi.mutable) {
+                try self.requireMutableArg(arg, fn_name, i);
+            }
+            try self.consumeValue(arg, pi.ty, ast.exprSpan(arg));
+        }
+        var j = n;
+        while (j < call.args.len) : (j += 1) _ = try self.checkExpr(call.args[j], null);
+        return sig.ret;
+    }
+
+    fn paramListString(self: *Checker, sig: types.FnSig, first: usize) ![]const u8 {
+        var out = std.ArrayList(u8).init(self.alloc);
+        defer out.deinit();
+        var i = first;
+        while (i < sig.params.len) : (i += 1) {
+            if (i > first) try out.appendSlice(", ");
+            try out.appendSlice(self.describe(sig.params[i].ty));
+        }
+        return self.alloc.dupe(u8, out.items);
+    }
+
+    fn requireMutableArg(self: *Checker, arg: *ast.Expr, fn_name: []const u8, index: usize) !void {
+        const lv = try self.analyzeLValue(arg);
+        if (!lv.valid or !lv.mutable) {
+            try self.errf("E0303", ast.exprSpan(arg), "argument {d} of '{s}' is declared `mut` and requires a mutable lvalue", .{ index + 1, fn_name });
+            return;
+        }
+        if (lv.root) |root| {
+            try self.recordBorrow(root, true, ast.exprSpan(arg), false);
+        }
+    }
+
+    fn callFieldOrMethod(self: *Checker, call: anytype, fld: anytype) !TypeId {
+        var base_ty = try self.checkExpr(fld.obj, null);
+        if (self.autoPropagated(base_ty)) |inner| base_ty = inner;
+        if (self.findMethodDecl(base_ty, fld.name)) |mdecl| {
+            return self.callMethod(call, fld, base_ty, mdecl);
+        }
+        const field_ty = self.fieldTypeOf(base_ty, fld.name) orelse {
+            if (self.aggregateNameOf(base_ty) != null) {
+                try self.errf("E0203", fld.span, "no field or method '{s}' on type '{s}'", .{ fld.name, self.describe(base_ty) });
+            } else {
+                try self.errf("E0203", fld.span, "type '{s}' has no member '{s}'", .{ self.describe(base_ty), fld.name });
+            }
+            for (call.args) |a| _ = try self.checkExpr(a, null);
+            return types.unknown_type;
+        };
+        try self.prog.setTypeOf(call.callee, field_ty);
+        if (tagOf(self.ctx.get(field_ty)) == .func) {
+            const f = self.ctx.get(field_ty).func;
+            if (call.args.len != f.params.len) {
+                try self.errf("E0202", fld.span, "expected {d} argument(s), found {d}", .{ f.params.len, call.args.len });
+            }
+            const n = @min(call.args.len, f.params.len);
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                _ = try self.checkExprExpected(call.args[i], f.params[i]);
+                try self.consumeValue(call.args[i], f.params[i], ast.exprSpan(call.args[i]));
+            }
+            var j = n;
+            while (j < call.args.len) : (j += 1) _ = try self.checkExpr(call.args[j], null);
+            return f.ret;
+        }
+        try self.errf("E0202", fld.span, "field '{s}' of type '{s}' is not callable", .{ fld.name, self.describe(field_ty) });
+        for (call.args) |a| _ = try self.checkExpr(a, null);
+        return types.unknown_type;
+    }
+
+    fn callMethod(self: *Checker, call: anytype, fld: anytype, base_ty: TypeId, mdecl: *const ast.FnDecl) !TypeId {
+        if (mdecl.generics.len > 0) {
+            try self.errf("E0500", fld.span, "generic methods are not supported in M1; make '{s}' a free generic function", .{mdecl.name});
+            return types.unknown_type;
+        }
+        const agg_name = self.aggregateNameOf(base_ty) orelse {
+            try self.errf("E0202", fld.span, "type '{s}' has no methods", .{self.describe(base_ty)});
+            return types.unknown_type;
+        };
+        const self_ty = try self.ctx.add(.{ .named = agg_name });
+        const key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ agg_name, mdecl.name });
+        const sig = self.prog.fn_sigs.get(key) orelse try self.buildFnSigFor(mdecl, key, self_ty, null, &.{});
+        if (!self.prog.fn_sigs.contains(key)) try self.prog.fn_sigs.put(key, sig);
+        if (sig.params.len == 0) {
+            try self.errf("E0202", fld.span, "method '{s}' has no receiver parameter", .{mdecl.name});
+            return types.unknown_type;
+        }
+        const self_param_ty = sig.params[0].ty;
+        const ptr_mut = self.pointerMutability(self_param_ty);
+        if (ptr_mut) |want_mut| {
+            if (want_mut) {
+                const lv = try self.analyzeLValue(fld.obj);
+                if (!lv.valid or !lv.mutable) {
+                    try self.errf("E0303", fld.span, "cannot call method '{s}' on an immutable value; the receiver is `&mut {s}`", .{ mdecl.name, self.describe(self_ty) });
+                }
+            }
+            if (self.rootSymbolOf(fld.obj)) |root| {
+                try self.recordBorrow(root, want_mut, fld.span, false);
+            }
+        } else if (!self.isCopyType(base_ty)) {
+            try self.consumeValue(fld.obj, base_ty, fld.span);
+        }
+        const ret = try self.checkArgsAgainstSig(call, sig, mdecl.name);
+        try self.setCalleeFuncType(call.callee, sig);
+        return ret;
+    }
+
+    fn callGeneric(self: *Checker, call: anytype, decl: *const ast.FnDecl) !TypeId {
+        if (call.args.len != decl.params.len) {
+            try self.errf("E0202", call.span, "function '{s}' expects {d} argument(s), found {d}", .{ decl.name, decl.params.len, call.args.len });
+        }
+        var arg_tys = std.ArrayList(TypeId).init(self.alloc);
+        defer arg_tys.deinit();
+        for (call.args) |a| try arg_tys.append(try self.checkExpr(a, null));
+
+        var subst = std.StringHashMap(TypeId).init(self.alloc);
+        defer subst.deinit();
+        for (decl.generics) |g| {
+            var found: ?TypeId = null;
+            for (decl.params, 0..) |p, i| {
+                if (i >= arg_tys.items.len) break;
+                if (try self.inferSubst(p.ty, arg_tys.items[i], g.name, &subst)) |t| {
+                    found = t;
+                    break;
+                }
+            }
+            if (found == null) {
+                try self.errf("E0502", call.span, "cannot infer type parameter '{s}' of generic function '{s}' from the call arguments; add a concrete argument that mentions it", .{ g.name, decl.name });
+                try subst.put(g.name, types.unknown_type);
+            }
+        }
+        // Integer/float literals infer as concrete default types for monomorphization.
+        for (decl.generics) |g| {
+            if (subst.getPtr(g.name)) |tp| {
+                const tt = self.ctx.get(tp.*);
+                if (tagOf(tt) == .comptime_int) tp.* = self.t_i32;
+                if (tagOf(tt) == .comptime_float) tp.* = self.t_f64;
+            }
+        }
+        var type_args = try self.alloc.alloc(TypeId, decl.generics.len);
+        for (decl.generics, 0..) |g, i| type_args[i] = subst.get(g.name) orelse types.unknown_type;
+        const ret = try self.instantiateGenericFn(decl, type_args, call.span);
+        const mangled = try self.mangleName(decl.name, type_args);
+        // Coerce arguments against the substituted parameter types.
+        for (decl.params, 0..) |p, i| {
+            if (i >= call.args.len) break;
+            const saved = self.active_subst;
+            self.active_subst = &subst;
+            const want = try self.resolveType(p.ty, p.span);
+            self.active_subst = saved;
+            if (want != types.unknown_type) {
+                const at = arg_tys.items[i];
+                _ = try self.expectValue(call.args[i], at, want, ast.exprSpan(call.args[i]));
+                if (p.is_mut) try self.requireMutableArg(call.args[i], decl.name, i);
+                try self.consumeValue(call.args[i], want, ast.exprSpan(call.args[i]));
+            }
+        }
+        if (self.prog.fn_sigs.get(mangled)) |sig| {
+            try self.setCalleeFuncType(call.callee, sig);
+        }
+        return ret;
+    }
+
+    fn inferSubst(self: *Checker, ref: *const ast.TypeRef, actual: TypeId, gname: []const u8, map: *std.StringHashMap(TypeId)) !?TypeId {
+        switch (ref.*) {
+            .named => |n| {
+                if (n.args.len == 0 and std.mem.eql(u8, n.name, gname)) {
+                    try map.put(gname, actual);
+                    return actual;
+                }
+                return null;
+            },
+            .slice => |child| {
+                const t = self.ctx.get(actual);
+                switch (t) {
+                    .slice => |e| return self.inferSubst(child, e, gname, map),
+                    .str => return self.inferSubst(child, self.t_u8, gname, map),
+                    else => return null,
+                }
+            },
+            .array => |a| {
+                const t = self.ctx.get(actual);
+                if (tagOf(t) == .array and t.array.len == a.len) return self.inferSubst(a.elem, t.array.elem, gname, map);
+                return null;
+            },
+            .optional => |child| {
+                const t = self.ctx.get(actual);
+                if (tagOf(t) == .optional) return self.inferSubst(child, t.optional, gname, map);
+                return null;
+            },
+            .error_union => |child| {
+                const t = self.ctx.get(actual);
+                if (tagOf(t) == .error_union) return self.inferSubst(child, t.error_union, gname, map);
+                return null;
+            },
+            .ptr => |p| {
+                const t = self.ctx.get(actual);
+                if (tagOf(t) == .ptr) return self.inferSubst(p.child, t.ptr.child, gname, map);
+                return null;
+            },
+            .raw_ptr => |p| {
+                const t = self.ctx.get(actual);
+                if (tagOf(t) == .raw_ptr) return self.inferSubst(p.child, t.raw_ptr.child, gname, map);
+                return null;
+            },
+            .many_ptr => |child| {
+                const t = self.ctx.get(actual);
+                if (tagOf(t) == .many_ptr) return self.inferSubst(child, t.many_ptr, gname, map);
+                return null;
+            },
+            else => return null,
+        }
+    }
+
+    fn instantiateGenericFn(self: *Checker, decl: *const ast.FnDecl, type_args: []const TypeId, span: Span) !TypeId {
+        if (type_args.len != decl.generics.len) {
+            try self.errf("E0500", span, "generic function '{s}' expects {d} type argument(s), found {d}", .{ decl.name, decl.generics.len, type_args.len });
+            return types.unknown_type;
+        }
+        const mangled = try self.mangleName(decl.name, type_args);
+        if (self.prog.fn_sigs.get(mangled)) |sig| return sig.ret;
+        if (self.generic_inst_args.get(decl.name)) |prev| {
+            if (!typeIdListsEqual(prev, type_args)) {
+                var prev_desc = std.ArrayList(u8).init(self.alloc);
+                defer prev_desc.deinit();
+                for (prev, 0..) |t, i| {
+                    if (i > 0) try prev_desc.appendSlice(", ");
+                    try prev_desc.appendSlice(self.describe(t));
+                }
+                try self.errf("E0500", span, "M1 limitation: generic function '{s}' is already instantiated with ({s}); multiple instantiations per generic function are not supported (use a concrete wrapper)", .{ decl.name, prev_desc.items });
+                return types.unknown_type;
+            }
+        } else {
+            const dupe = try self.alloc.dupe(TypeId, type_args);
+            try self.generic_inst_args.put(decl.name, dupe);
+        }
+        try self.checkGenericConstraints(decl, type_args, span);
+        var subst = std.StringHashMap(TypeId).init(self.alloc);
+        defer subst.deinit();
+        for (decl.generics, type_args) |g, t| try subst.put(g.name, t);
+        const sig = try self.buildFnSigFor(decl, mangled, null, &subst, &.{});
+        try self.prog.fn_sigs.put(mangled, sig);
+        try self.prog.instantiations.append(.{
+            .base_name = decl.name,
+            .kind = .func,
+            .type_args = try self.alloc.dupe(TypeId, type_args),
+            .mangled = mangled,
+            .fn_decl = decl,
+        });
+        if (!self.in_progress.contains(mangled)) {
+            try self.in_progress.put(mangled, {});
+            self.generic_depth += 1;
+            try self.checkFnBody(decl, null, &subst);
+            self.generic_depth -= 1;
+            _ = self.in_progress.remove(mangled);
+        }
+        return sig.ret;
+    }
+
+    fn checkGenericConstraints(self: *Checker, decl: *const ast.FnDecl, type_args: []const TypeId, span: Span) !void {
+        for (decl.generics, type_args) |g, t| {
+            for (g.constraints) |c| {
+                if (!self.satisfiesConstraint(t, c)) {
+                    try self.errf("E0501", span, "type '{s}' does not satisfy constraint '{s}' on type parameter '{s}' of function '{s}'", .{ self.describe(t), c, g.name, decl.name });
+                }
+            }
+        }
+    }
+
+    fn satisfiesConstraint(self: *Checker, t: TypeId, constraint: []const u8) bool {
+        const ty = self.ctx.get(t);
+        const tag = tagOf(ty);
+        if (std.mem.eql(u8, constraint, "Copy")) return self.isCopyType(t);
+        if (std.mem.eql(u8, constraint, "Numeric")) return self.isNumericType(t);
+        if (std.mem.eql(u8, constraint, "Ordered")) {
+            return self.isNumericType(t) or tag == .char_ or tag == .bool_ or tag == .str;
+        }
+        if (std.mem.eql(u8, constraint, "Equatable")) {
+            return self.isCopyType(t) or tag == .str or self.isPointerLike(t);
+        }
+        // M1: unknown constraints (Send/Sync/user interfaces) are accepted.
+        return true;
+    }
+
+    fn isPointerLike(self: *Checker, t: TypeId) bool {
+        const ty = self.ctx.get(t);
+        return switch (ty) {
+            .ptr, .raw_ptr, .many_ptr, .slice, .str => true,
+            else => false,
+        };
+    }
+
+    // -- operators ----------------------------------------------------------
+
+    fn exprUnary(self: *Checker, x: anytype) !TypeId {
+        switch (x.op) {
+            .addr_of => {
+                const ty = try self.checkExpr(x.operand, null);
+                if (self.rootSymbolOf(x.operand)) |root| {
+                    try self.recordBorrow(root, false, x.span, self.borrow_escape);
+                }
+                return self.ctx.add(.{ .ptr = .{ .child = ty, .mutable = false } });
+            },
+            .addr_of_mut => {
+                const lv = try self.analyzeLValue(x.operand);
+                if (!lv.valid) return types.unknown_type;
+                if (!lv.mutable) {
+                    const root_name = if (lv.root) |r| r.name else "value";
+                    const kind = if (lv.root) |r| r.kind else .local;
+                    switch (kind) {
+                        .param => try self.errf("E0303", x.span, "cannot take `&mut` of immutable parameter '{s}'; declare it as `mut {s}`", .{ root_name, root_name }),
+                        .self_ => try self.errf("E0303", x.span, "cannot take `&mut` through a shared reference `self`; the receiver must be `&mut`", .{}),
+                        else => try self.errf("E0303", x.span, "cannot take `&mut` of immutable binding '{s}'; declare it with `var`", .{root_name}),
+                    }
+                } else if (lv.root) |root| {
+                    try self.recordBorrow(root, true, x.span, self.borrow_escape);
+                }
+                return self.ctx.add(.{ .ptr = .{ .child = lv.ty, .mutable = true } });
+            },
+            .deref => {
+                var ty = try self.checkExpr(x.operand, null);
+                if (self.autoPropagated(ty)) |inner| ty = inner;
+                const tv = self.ctx.get(ty);
+                const tag = tagOf(tv);
+                if (tag == .raw_ptr or tag == .many_ptr) {
+                    _ = try self.requireUnsafe(x.span, "dereferencing a raw pointer");
+                }
+                return switch (tv) {
+                    .ptr => |p| p.child,
+                    .raw_ptr => |p| p.child,
+                    .many_ptr => |c| c,
+                    else => blk: {
+                        try self.errf("E0202", x.span, "cannot dereference a value of type '{s}'", .{self.describe(ty)});
+                        break :blk types.unknown_type;
+                    },
+                };
+            },
+            .neg => {
+                var ty = try self.checkExpr(x.operand, null);
+                if (self.autoPropagated(ty)) |inner| ty = inner;
+                if (!self.isNumericType(ty)) {
+                    try self.errf("E0202", x.span, "unary `-` requires a numeric operand, found '{s}'", .{self.describe(ty)});
+                }
+                return ty;
+            },
+            .not => {
+                var ty = try self.checkExpr(x.operand, null);
+                if (self.autoPropagated(ty)) |inner| ty = inner;
+                _ = try self.expectValue(x.operand, ty, self.t_bool, x.span);
+                return self.t_bool;
+            },
+            .bit_not => {
+                var ty = try self.checkExpr(x.operand, null);
+                if (self.autoPropagated(ty)) |inner| ty = inner;
+                if (!self.isIntegerType(ty)) {
+                    try self.errf("E0202", x.span, "`~` requires an integer operand, found '{s}'", .{self.describe(ty)});
+                }
+                return ty;
+            },
+        }
+    }
+
+    fn exprBinary(self: *Checker, x: anytype) !TypeId {
+        var lt = try self.checkExpr(x.lhs, null);
+        var rt = try self.checkExpr(x.rhs, null);
+        if (self.autoPropagated(lt)) |inner| lt = inner;
+        if (self.autoPropagated(rt)) |inner| rt = inner;
+        const ltag = tagOf(self.ctx.get(lt));
+        const rtag = tagOf(self.ctx.get(rt));
+        // Consume nullable/fallible mismatches with actionable diagnostics first.
+        if (ltag == .error_union) {
+            try self.errf("E0601", ast.exprSpan(x.lhs), "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(lt)});
+            return self.t_bool;
+        }
+        if (rtag == .error_union) {
+            try self.errf("E0601", ast.exprSpan(x.rhs), "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(rt)});
+            return self.t_bool;
+        }
+        if (ltag == .optional) {
+            try self.errf("E0401", ast.exprSpan(x.lhs), "expected a value, found optional '{s}'; handle it with `if (x) |v|`, `orelse`, or `.?`", .{self.describe(lt)});
+            return self.t_bool;
+        }
+        if (rtag == .optional) {
+            try self.errf("E0401", ast.exprSpan(x.rhs), "expected a value, found optional '{s}'; handle it with `if (x) |v|`, `orelse`, or `.?`", .{self.describe(rt)});
+            return self.t_bool;
+        }
+        switch (x.op) {
+            .and_, .or_ => {
+                try self.errfOrExpectBool(x.lhs, lt);
+                try self.errfOrExpectBool(x.rhs, rt);
+                return self.t_bool;
+            },
+            .eq, .ne => {
+                if (ltag == .null_type or rtag == .null_type) {
+                    if (ltag == .null_type and rtag == .null_type) {
+                        try self.errf("E0202", x.span, "cannot compare `null` with `null`", .{});
+                    }
+                    return self.t_bool;
+                }
+                if (self.isNumericType(lt) and self.isNumericType(rt)) {
+                    _ = try self.unifyBinaryOperands(x.lhs, lt, x.rhs, rt, x.span);
+                    return self.t_bool;
+                }
+                if (ltag == .str and rtag == .str) return self.t_bool;
+                if (ltag == .bool_ and rtag == .bool_) return self.t_bool;
+                if (ltag == .char_ and rtag == .char_) return self.t_bool;
+                if (ltag == .named and rtag == .named and std.mem.eql(u8, self.ctx.get(lt).named, self.ctx.get(rt).named)) return self.t_bool;
+                if (self.isPointerLike(lt) and self.isPointerLike(rt)) return self.t_bool;
+                if (lt == rt) return self.t_bool;
+                try self.errf("E0202", x.span, "cannot compare '{s}' with '{s}'", .{ self.describe(lt), self.describe(rt) });
+                return self.t_bool;
+            },
+            .lt, .le, .gt, .ge => {
+                if (ltag == .str and rtag == .str) return self.t_bool;
+                if (!self.isNumericType(lt) or !self.isNumericType(rt)) {
+                    try self.errf("E0202", x.span, "comparison requires numeric operands, found '{s}' and '{s}'", .{ self.describe(lt), self.describe(rt) });
+                    return self.t_bool;
+                }
+                _ = try self.unifyBinaryOperands(x.lhs, lt, x.rhs, rt, x.span);
+                return self.t_bool;
+            },
+            .add, .sub => {
+                if (self.isRawPointerType(lt) or self.isRawPointerType(rt)) {
+                    _ = try self.requireUnsafe(x.span, "raw pointer arithmetic");
+                    return lt;
+                }
+                if (!self.isNumericType(lt) or !self.isNumericType(rt)) {
+                    try self.errf("E0202", x.span, "arithmetic requires numeric operands, found '{s}' and '{s}'", .{ self.describe(lt), self.describe(rt) });
+                    return types.unknown_type;
+                }
+                return self.unifyBinaryOperands(x.lhs, lt, x.rhs, rt, x.span);
+            },
+            .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shl, .shr => {
+                if (!self.isNumericType(lt) or !self.isNumericType(rt)) {
+                    try self.errf("E0202", x.span, "operator requires numeric operands, found '{s}' and '{s}'", .{ self.describe(lt), self.describe(rt) });
+                    return types.unknown_type;
+                }
+                if (x.op == .bit_and or x.op == .bit_or or x.op == .bit_xor or x.op == .shl or x.op == .shr) {
+                    if (!self.isIntegerType(lt) or !self.isIntegerType(rt)) {
+                        try self.errf("E0202", x.span, "bitwise/shift operators require integer operands, found '{s}' and '{s}'", .{ self.describe(lt), self.describe(rt) });
+                        return types.unknown_type;
+                    }
+                }
+                if (x.op == .shl or x.op == .shr) {
+                    if (tagOf(self.ctx.get(lt)) == .comptime_int) {
+                        // literal shiftee defaults to i32
+                        return self.t_i32;
+                    }
+                    return lt;
+                }
+                return self.unifyBinaryOperands(x.lhs, lt, x.rhs, rt, x.span);
+            },
+        }
+    }
+
+    fn isRawPointerType(self: *Checker, t: TypeId) bool {
+        const tag = tagOf(self.ctx.get(t));
+        return tag == .raw_ptr or tag == .many_ptr;
+    }
+
+    fn errfOrExpectBool(self: *Checker, e: *ast.Expr, ty: TypeId) !void {
+        _ = try self.expectValue(e, ty, self.t_bool, ast.exprSpan(e));
+    }
+
+    fn unifyBinaryOperands(self: *Checker, lhs: *ast.Expr, lt: TypeId, rhs: *ast.Expr, rt: TypeId, span: Span) !TypeId {
+        _ = lhs;
+        _ = rhs;
+        if (lt == rt) return lt;
+        if (tagOf(self.ctx.get(lt)) == .comptime_int) {
+            if (tagOf(self.ctx.get(rt)) == .int) return rt;
+        }
+        if (tagOf(self.ctx.get(rt)) == .comptime_int) {
+            if (tagOf(self.ctx.get(lt)) == .int) return lt;
+        }
+        if (tagOf(self.ctx.get(lt)) == .comptime_float) {
+            if (tagOf(self.ctx.get(rt)) == .float) return rt;
+        }
+        if (tagOf(self.ctx.get(rt)) == .comptime_float) {
+            if (tagOf(self.ctx.get(lt)) == .float) return lt;
+        }
+        if (tagOf(self.ctx.get(lt)) == .comptime_int and tagOf(self.ctx.get(rt)) == .comptime_int) return self.t_comptime_int;
+        try self.errf("E0202", span, "operands have different types '{s}' and '{s}'; use an explicit `as` cast", .{ self.describe(lt), self.describe(rt) });
+        return lt;
+    }
+
+    // -- aggregates ---------------------------------------------------------
+
+    fn exprStructInit(self: *Checker, x: anytype, expected: ?TypeId) !TypeId {
+        const ty = self.resolveStructInitType(x.type_name, expected, x.span) orelse return types.unknown_type;
+        const agg_name = self.aggregateNameOf(ty) orelse {
+            try self.errf("E0202", x.span, "type '{s}' is not a struct or class", .{self.describe(ty)});
+            return types.unknown_type;
+        };
+        const agg = self.prog.aggregates.get(agg_name) orelse return types.unknown_type;
+        var seen = std.ArrayList([]const u8).init(self.alloc);
+        defer seen.deinit();
+        for (x.fields) |fi| {
+            for (seen.items) |s| {
+                if (std.mem.eql(u8, s, fi.name)) {
+                    try self.errf("E0203", fi.span, "duplicate field '{s}' in '{s}' initializer", .{ fi.name, agg_name });
+                }
+            }
+            try seen.append(fi.name);
+            const idx = agg.fieldIndex(fi.name) orelse {
+                try self.errf("E0203", fi.span, "struct '{s}' has no field '{s}'", .{ agg_name, fi.name });
+                _ = try self.checkExpr(fi.value, null);
+                continue;
+            };
+            const ft = agg.fields[idx].ty;
+            const vt = try self.checkExpr(fi.value, ft);
+            _ = try self.expectValue(fi.value, vt, ft, fi.span);
+            try self.consumeValue(fi.value, ft, fi.span);
+        }
+        for (agg.fields) |fi| {
+            var present = false;
+            for (seen.items) |s| {
+                if (std.mem.eql(u8, s, fi.name)) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present) {
+                try self.errf("E0203", x.span, "missing field '{s}' in '{s}' initializer", .{ fi.name, agg_name });
+            }
+        }
+        return ty;
+    }
+
+    fn resolveStructInitType(self: *Checker, type_name: []const u8, expected: ?TypeId, span: Span) ?TypeId {
+        // `let box: Box<i32> = Box{...}` — infer the instantiation from context
+        // when the base aggregate is generic.
+        if (expected) |exp| {
+            if (valueExpectedId(self, exp)) |ve| {
+                const t = self.ctx.get(ve);
+                if (tagOf(t) == .named and t.named.len > type_name.len and std.mem.startsWith(u8, t.named, type_name) and t.named[type_name.len] == '$') {
+                    return ve;
+                }
+            }
+        }
+        if (self.prog.aggregates.contains(type_name)) {
+            const agg = self.prog.aggregates.get(type_name).?;
+            if (agg.generics.len > 0) {
+                self.errf("E0500", span, "generic aggregate '{s}' requires an explicit instantiation; annotate the binding with `{s}<T>` and initialize with `{s}{{...}}`", .{ type_name, type_name, type_name }) catch {};
+                return null;
+            }
+            return self.ctx.add(.{ .named = type_name }) catch null;
+        }
+        self.errf("E0201", span, "unknown type '{s}'", .{type_name}) catch {};
+        return null;
+    }
+
+    fn exprArrayLit(self: *Checker, x: anytype) !TypeId {
+        const ty_ref = x.ty orelse {
+            try self.errf("E0202", x.span, "array literal requires an explicit type, e.g. `[3]i32{{ ... }}`", .{});
+            for (x.elems) |el| _ = try self.checkExpr(el, null);
+            return types.unknown_type;
+        };
+        switch (ty_ref.*) {
+            .array => |a| {
+                const elem = try self.resolveType(a.elem, x.span);
+                if (x.elems.len != a.len) {
+                    try self.errf("E0202", x.span, "array literal has {d} element(s) but type '[{d}]{s}' expects {d}", .{ x.elems.len, a.len, self.describe(elem), a.len });
+                }
+                for (x.elems) |el| {
+                    const vt = try self.checkExpr(el, elem);
+                    _ = try self.expectValue(el, vt, elem, ast.exprSpan(el));
+                    try self.consumeValue(el, elem, ast.exprSpan(el));
+                }
+                return self.ctx.add(.{ .array = .{ .len = a.len, .elem = elem } });
+            },
+            .inferred_array => |elem_ref| {
+                const elem = try self.resolveType(elem_ref, x.span);
+                for (x.elems) |el| {
+                    const vt = try self.checkExpr(el, elem);
+                    _ = try self.expectValue(el, vt, elem, ast.exprSpan(el));
+                    try self.consumeValue(el, elem, ast.exprSpan(el));
+                }
+                return self.ctx.add(.{ .array = .{ .len = @intCast(x.elems.len), .elem = elem } });
+            },
+            else => {
+                try self.errf("E0202", x.span, "array literal type must be `[N]T` or `[_]T`", .{});
+                for (x.elems) |el| _ = try self.checkExpr(el, null);
+                return types.unknown_type;
+            },
+        }
+    }
+
+    // -- enums --------------------------------------------------------------
+
+    fn exprEnumLit(self: *Checker, x: anytype, expected: ?TypeId) !TypeId {
+        const full_expected = expected;
+        const exp = self.valueExpected(expected);
+        if (exp) |e| {
+            const t = self.ctx.get(e);
+            if (tagOf(t) == .named) {
+                if (self.prog.enums.get(t.named)) |en| {
+                    return self.buildEnumLit(x, en, t.named);
+                }
+                if (tagOf(t) != .unknown) {
+                    if (full_expected) |fe| {
+                        if (tagOf(self.ctx.get(fe)) == .error_union) {
+                            _ = try self.registerError(x.name);
+                            return fe;
+                        }
+                    }
+                    try self.errf("E0202", x.span, "type '{s}' is not an enum; cannot use '.{s}'", .{ self.describe(e), x.name });
+                    return types.unknown_type;
+                }
+            }
+        }
+        // No usable expected type: look for a unique enum declaring this variant.
+        var match_name: ?[]const u8 = null;
+        var matches: usize = 0;
+        var it = self.prog.enums.iterator();
+        while (it.next()) |entry| {
+            const en = entry.value_ptr.*;
+            for (en.variants) |v| {
+                if (std.mem.eql(u8, v.name, x.name)) {
+                    matches += 1;
+                    match_name = en.name;
+                    break;
+                }
+            }
+        }
+        if (matches == 1) {
+            const en = self.prog.enums.get(match_name.?).?;
+            return self.buildEnumLit(x, en, match_name.?);
+        }
+        if (matches > 1) {
+            try self.errf("E0202", x.span, "ambiguous enum variant '.{s}'; add an explicit type annotation", .{x.name});
+            return types.unknown_type;
+        }
+        if (full_expected) |fe| {
+            if (tagOf(self.ctx.get(fe)) == .error_union) {
+                _ = try self.registerError(x.name);
+                return fe;
+            }
+        }
+        try self.errf("E0202", x.span, "cannot infer the enum type of '.{s}'; add a type annotation", .{x.name});
+        return types.unknown_type;
+    }
+
+    fn buildEnumLit(self: *Checker, x: anytype, en: *types.EnumInfo, enum_name: []const u8) !TypeId {
+        for (en.variants) |v| {
+            if (!std.mem.eql(u8, v.name, x.name)) continue;
+            if (v.payload) |pt| {
+                if (x.payload) |p| {
+                    const vt = try self.checkExpr(p, pt);
+                    _ = try self.expectValue(p, vt, pt, ast.exprSpan(p));
+                    try self.consumeValue(p, pt, ast.exprSpan(p));
+                } else {
+                    try self.errf("E0202", x.span, "enum variant '.{s}' has a payload but none was provided; use '.{s}(value)'", .{ x.name, x.name });
+                }
+            } else if (x.payload) |p| {
+                try self.errf("E0202", x.span, "enum variant '.{s}' has no payload", .{x.name});
+                _ = try self.checkExpr(p, null);
+            }
+            return self.ctx.add(.{ .named = enum_name });
+        }
+        try self.errf("E0202", x.span, "enum '{s}' has no variant '.{s}'", .{ enum_name, x.name });
+        return types.unknown_type;
+    }
+
+    // -- casts / try / catch / optional ------------------------------------
+
+    fn exprCast(self: *Checker, x: anytype) !TypeId {
+        const target = try self.resolveType(x.ty, x.span);
+        var from = try self.checkExpr(x.operand, null);
+        if (self.autoPropagated(from)) |inner| from = inner;
+        if (self.castAllowed(from, target, x.span)) return target;
+        try self.errf("E0202", x.span, "cannot cast '{s}' to '{s}'", .{ self.describe(from), self.describe(target) });
+        return target;
+    }
+
+    fn castAllowed(self: *Checker, from: TypeId, to: TypeId, span: Span) bool {
+        if (from == to or from == types.unknown_type or to == types.unknown_type) return true;
+        const ft = self.ctx.get(from);
+        const tt = self.ctx.get(to);
+        const ftag = tagOf(ft);
+        const ttag = tagOf(tt);
+        if (self.isNumericType(from) and self.isNumericType(to)) return true;
+        if (ftag == .str and ttag == .slice) return true;
+        if (ftag == .slice and ttag == .str) return true;
+        if (self.isPointerLike(from) and self.isPointerLike(to)) return true;
+        if ((self.isPointerLike(from) and ttag == .int) or (ftag == .int and self.isPointerLike(to))) {
+            // enum/int → pointer or pointer → int is only legal in unsafe code.
+            _ = self.requireUnsafe(span, "pointer/integer casts") catch {};
+            return true;
+        }
+        return false;
+    }
+
+    fn exprTry(self: *Checker, x: anytype) !TypeId {
+        const op_ty = try self.checkExpr(x.operand, null);
+        const inner = self.errorInner(op_ty) orelse {
+            try self.errf("E0601", x.span, "`try` requires a fallible expression, found '{s}'", .{self.describe(op_ty)});
+            return types.unknown_type;
+        };
+        const fn_ctx = self.currentFn() orelse return inner;
+        if (!fn_ctx.is_fallible) {
+            try self.errf("E0601", x.span, "cannot use `try` in function '{s}' returning '{s}'; handle the error with `catch` or change the return type to a `!T`", .{ fn_ctx.name, self.describe(fn_ctx.ret) });
+        }
+        return inner;
+    }
+
+    fn exprTryBlock(self: *Checker, x: anytype, expected: ?TypeId) !TypeId {
+        if (x.error_set != null) {
+            try self.errf("E0605", x.span, "explicit error sets in block-level `try` are not supported in M1", .{});
+        }
+        const fn_ctx = self.currentFn() orelse {
+            try self.errf("E0601", x.span, "block-level `try` requires a function context", .{});
+            return types.unknown_type;
+        };
+        if (!fn_ctx.is_fallible) {
+            try self.errf("E0601", x.span, "block-level `try` propagates errors, but function '{s}' returns '{s}'; change the return type to a `!T`", .{ fn_ctx.name, self.describe(fn_ctx.ret) });
+        }
+        self.in_try_block += 1;
+        const res = try self.checkBlock(x.block, expected);
+        self.in_try_block -= 1;
+        return res.ty;
+    }
+
+    fn exprCatch(self: *Checker, x: anytype, expected: ?TypeId) !TypeId {
+        const op_ty = try self.checkExpr(x.operand, null);
+        const inner = self.errorInner(op_ty) orelse {
+            try self.errf("E0601", x.span, "`catch` requires a fallible expression, found '{s}'", .{self.describe(op_ty)});
+            const hty = try self.checkExpr(x.handler, expected);
+            _ = hty;
+            return types.unknown_type;
+        };
+        if (self.in_try_block > 0) {
+            try self.errf("E0602", x.span, "a local `catch` inside a block-level `try` block is not allowed; the error is propagated automatically (remove the `catch` or use line-level `try`)", .{});
+        }
+        // Empty handler swallows the error (docs/m1-language.md §8.3).
+        var empty_handler = false;
+        switch (x.handler.*) {
+            .block => |b| {
+                if (b.stmts.len == 0 and b.tail == null) {
+                    empty_handler = true;
+                    try self.errf("E0603", x.span, "`catch` handler is empty and silently swallows the error; log it, convert it, or rethrow with `return err`", .{});
+                }
+            },
+            else => {},
+        }
+        const handler_is_error = self.errorLitOf(x.handler) != null;
+        self.pushScope();
+        defer self.popScope();
+        if (x.binding) |b| {
+            _ = try self.declareSymbol(b, self.t_error, false, .local, x.span);
+        }
+        const hty = if (handler_is_error) try self.checkExpr(x.handler, null) else try self.checkExpr(x.handler, inner);
+        if (handler_is_error) {
+            const fn_ctx = self.currentFn() orelse return inner;
+            if (!fn_ctx.is_fallible) {
+                try self.errf("E0601", x.span, "cannot propagate an error from `catch` in non-fallible function '{s}'", .{fn_ctx.name});
+            }
+        } else if (self.isErrorType(hty)) {
+            const fn_ctx = self.currentFn() orelse return inner;
+            if (!fn_ctx.is_fallible) {
+                try self.errf("E0601", x.span, "cannot return an error from `catch` in non-fallible function '{s}'", .{fn_ctx.name});
+            }
+        } else if (!empty_handler) {
+            _ = try self.expectValue(x.handler, hty, inner, ast.exprSpan(x.handler));
+        }
+        return inner;
+    }
+
+    fn exprOrelse(self: *Checker, x: anytype) !TypeId {
+        var op_ty = try self.checkExpr(x.operand, null);
+        if (self.autoPropagated(op_ty)) |p| op_ty = p;
+        const inner = self.optionalInner(op_ty) orelse {
+            try self.errf("E0402", x.span, "`orelse` can only be applied to an optional value, found '{s}'; use `catch` for error unions", .{self.describe(op_ty)});
+            _ = try self.checkExpr(x.fallback, null);
+            return types.unknown_type;
+        };
+        _ = try self.checkExprExpected(x.fallback, inner);
+        return inner;
+    }
+
+    fn exprUnwrap(self: *Checker, x: anytype) !TypeId {
+        var op_ty = try self.checkExpr(x.operand, null);
+        if (self.autoPropagated(op_ty)) |p| op_ty = p;
+        if (self.optionalInner(op_ty)) |inner| return inner;
+        try self.errf("E0402", x.span, "cannot use `.?` on non-optional type '{s}'", .{self.describe(op_ty)});
+        return types.unknown_type;
+    }
+
+    // -- builtins -----------------------------------------------------------
+
+    fn exprBuiltin(self: *Checker, x: anytype) !TypeId {
+        const raw = x.name;
+        const name = if (raw.len > 0 and raw[0] == '@') raw[1..] else raw;
+        const args = x.args;
+        if (std.mem.eql(u8, name, "print") or std.mem.eql(u8, name, "println")) {
+            try self.expectNArgs(name, args, 1, x.span);
+            if (args.len > 0) _ = try self.checkExprExpected(args[0], self.t_str);
+            return self.t_void;
+        }
+        if (std.mem.eql(u8, name, "print_i")) {
+            if (args.len > 0) _ = try self.checkExprExpected(args[0], self.t_i64);
+            try self.expectNArgs(name, args, 1, x.span);
+            return self.t_void;
+        }
+        if (std.mem.eql(u8, name, "print_u")) {
+            if (args.len > 0) _ = try self.checkExprExpected(args[0], self.t_u64);
+            try self.expectNArgs(name, args, 1, x.span);
+            return self.t_void;
+        }
+        if (std.mem.eql(u8, name, "print_f")) {
+            if (args.len > 0) _ = try self.checkExprExpected(args[0], self.t_f64);
+            try self.expectNArgs(name, args, 1, x.span);
+            return self.t_void;
+        }
+        if (std.mem.eql(u8, name, "print_b")) {
+            if (args.len > 0) _ = try self.checkExprExpected(args[0], self.t_bool);
+            try self.expectNArgs(name, args, 1, x.span);
+            return self.t_void;
+        }
+        if (std.mem.eql(u8, name, "print_ch")) {
+            if (args.len > 0) _ = try self.checkExprExpected(args[0], self.t_char);
+            try self.expectNArgs(name, args, 1, x.span);
+            return self.t_void;
+        }
+        if (std.mem.eql(u8, name, "len")) {
+            try self.expectNArgs(name, args, 1, x.span);
+            if (args.len > 0) {
+                const at = try self.checkExpr(args[0], null);
+                if (self.elementTypeOf(at) == null and tagOf(self.ctx.get(at)) != .many_ptr) {
+                    try self.errf("E0202", ast.exprSpan(args[0]), "`@len` expects a slice, array, str, or many-item pointer, found '{s}'", .{self.describe(at)});
+                }
+            }
+            return self.t_usize;
+        }
+        if (std.mem.eql(u8, name, "sizeOf")) {
+            try self.expectNArgs(name, args, 1, x.span);
+            if (args.len > 0) {
+                switch (args[0].*) {
+                    .ident => |id| {
+                        if (self.prim_map.get(id.name)) |_| {
+                            // type name — already known
+                        } else if (self.isUserTypeName(id.name)) {
+                            // user type name
+                        } else {
+                            _ = try self.checkExpr(args[0], null);
+                        }
+                    },
+                    else => _ = try self.checkExpr(args[0], null),
+                }
+            }
+            return self.t_usize;
+        }
+        if (std.mem.eql(u8, name, "alloc")) {
+            try self.expectNArgs(name, args, 1, x.span);
+            if (args.len > 0) _ = try self.checkExprExpected(args[0], self.t_usize);
+            return self.ctx.add(.{ .error_union = try self.ctx.add(.{ .many_ptr = self.t_u8 }) });
+        }
+        if (std.mem.eql(u8, name, "free")) {
+            try self.expectNArgs(name, args, 2, x.span);
+            if (args.len > 0) {
+                const at = try self.checkExpr(args[0], null);
+                const t = self.ctx.get(at);
+                if (tagOf(t) != .many_ptr) {
+                    try self.errf("E0202", ast.exprSpan(args[0]), "`@free` expects a many-item pointer, found '{s}'", .{self.describe(at)});
+                }
+            }
+            if (args.len > 1) _ = try self.checkExprExpected(args[1], self.t_usize);
+            return self.t_void;
+        }
+        if (std.mem.eql(u8, name, "panic")) {
+            try self.expectNArgs(name, args, 1, x.span);
+            if (args.len > 0) _ = try self.checkExprExpected(args[0], self.t_str);
+            return self.t_void;
+        }
+        if (std.mem.eql(u8, name, "exit")) {
+            try self.expectNArgs(name, args, 1, x.span);
+            if (args.len > 0) _ = try self.checkExprExpected(args[0], self.t_i32);
+            return self.t_void;
+        }
+        try self.errf("E0201", x.span, "unknown builtin '@{s}' (M1 builtins: @print @println @print_i @print_u @print_f @print_b @print_ch @alloc @free @panic @len @sizeOf @exit)", .{name});
+        for (args) |a| _ = try self.checkExpr(a, null);
+        return types.unknown_type;
+    }
+
+    fn expectNArgs(self: *Checker, name: []const u8, args: []const *ast.Expr, n: usize, span: Span) !void {
+        if (args.len != n) {
+            try self.errf("E0202", span, "builtin '@{s}' expects {d} argument(s), found {d}", .{ name, n, args.len });
+        }
+    }
+
+    // -- control flow expressions ------------------------------------------
+
+    fn exprIf(self: *Checker, x: *ast.IfExpr, expected: ?TypeId) !TypeId {
+        var merged: TypeId = self.t_void;
+        var have: bool = false;
+        var any_nonvoid = false;
+        var saw_branch = false;
+        var all_diverge = true;
+        for (x.branches) |br| {
+            saw_branch = true;
+            if (br.capture) |cap| {
+                var cond_ty = try self.checkExpr(br.cond, null);
+                if (self.autoPropagated(cond_ty)) |p| cond_ty = p;
+                var inner: TypeId = types.unknown_type;
+                if (self.optionalInner(cond_ty)) |t| {
+                    inner = t;
+                } else {
+                    if (tagOf(self.ctx.get(cond_ty)) == .bool_) {
+                        try self.errf("E0402", ast.exprSpan(br.cond), "`if` capture `|{s}|` requires an optional condition, found 'bool'; use `if (cond)`", .{cap});
+                    } else {
+                        try self.errf("E0402", ast.exprSpan(br.cond), "`if` capture `|{s}|` requires an optional condition, found '{s}'", .{ cap, self.describe(cond_ty) });
+                    }
+                }
+                self.pushScope();
+                defer self.popScope();
+                _ = self.declareSymbol(cap, inner, false, .local, ast.exprSpan(br.cond)) catch null;
+                const res = try self.checkBlock(br.then, expected);
+                if (!res.diverges) all_diverge = false;
+                try self.mergeArm(&merged, &have, &any_nonvoid, res, expected);
+            } else {
+                var cond_ty = try self.checkExpr(br.cond, null);
+                if (self.autoPropagated(cond_ty)) |p| cond_ty = p;
+                if (tagOf(self.ctx.get(cond_ty)) == .error_union) {
+                    try self.errf("E0601", ast.exprSpan(br.cond), "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(cond_ty)});
+                } else if (tagOf(self.ctx.get(cond_ty)) == .optional) {
+                    try self.errf("E0202", ast.exprSpan(br.cond), "condition has type '{s}'; use `if (...) |v|` to handle the optional", .{self.describe(cond_ty)});
+                } else {
+                    _ = try self.expectValue(br.cond, cond_ty, self.t_bool, ast.exprSpan(br.cond));
+                }
+                const res = try self.checkBlock(br.then, expected);
+                if (!res.diverges) all_diverge = false;
+                try self.mergeArm(&merged, &have, &any_nonvoid, res, expected);
+            }
+        }
+        if (x.else_block) |eb| {
+            const res = try self.checkBlock(eb, expected);
+            if (!res.diverges) all_diverge = false;
+            try self.mergeArm(&merged, &have, &any_nonvoid, res, expected);
+        } else {
+            if (expected) |exp| {
+                if (!self.isVoidLike(exp) and !self.isOptionalOrErrorLike(exp)) {
+                    if (!any_nonvoid) {
+                        // Branches are void statements; `if` used as a value without else.
+                        try self.errf("E0202", x.span, "`if` expression without `else` has type 'void', but '{s}' was expected", .{self.describe(exp)});
+                    }
+                }
+            }
+            return self.t_void;
+        }
+        if (!have) {
+            if (saw_branch and all_diverge) return types.unknown_type;
+            return self.t_void;
+        }
+        return merged;
+    }
+
+    fn isOptionalOrErrorLike(self: *Checker, id: TypeId) bool {
+        const tag = tagOf(self.ctx.get(id));
+        return tag == .optional or tag == .error_union;
+    }
+
+    fn mergeArm(self: *Checker, merged: *TypeId, have: *bool, any_nonvoid: *bool, res: BlockResult, expected: ?TypeId) !void {
+        if (res.diverges) return;
+        var ty = res.ty;
+        if (tagOf(self.ctx.get(ty)) == .comptime_int) ty = self.t_i32;
+        if (tagOf(self.ctx.get(ty)) == .comptime_float) ty = self.t_f64;
+        if (tagOf(self.ctx.get(ty)) != .void) any_nonvoid.* = true;
+        if (!have.*) {
+            merged.* = ty;
+            have.* = true;
+            return;
+        }
+        if (merged.* == ty) return;
+        if (self.typesCompatible(merged.*, ty)) {
+            if (tagOf(self.ctx.get(merged.*)) == .comptime_int) merged.* = ty;
+            return;
+        }
+        // Allow one branch to be a plain value and another to be a propagated
+        // error union (the whole if-expression is then fallible).
+        if (expected) |exp| {
+            const exp_tag = tagOf(self.ctx.get(exp));
+            if (exp_tag == .error_union) {
+                const inner = self.ctx.get(exp).error_union;
+                if (self.typesCompatible(merged.*, inner) and tagOf(self.ctx.get(ty)) == .error_union) return;
+                if (self.typesCompatible(ty, inner) and tagOf(self.ctx.get(merged.*)) == .error_union) {
+                    merged.* = ty;
+                    return;
+                }
+            }
+        }
+        try self.errf("E0202", .{}, "`if` branches have incompatible types '{s}' and '{s}'", .{ self.describe(merged.*), self.describe(ty) });
+    }
+
+    fn exprMatch(self: *Checker, x: *ast.MatchExpr, expected: ?TypeId) !TypeId {
+        var subject_ty = try self.checkExpr(x.subject, null);
+        const subj_tag = tagOf(self.ctx.get(subject_ty));
+        if (subj_tag == .error_union) {
+            subject_ty = self.ctx.get(subject_ty).error_union;
+        } else if (subj_tag == .optional) {
+            subject_ty = self.ctx.get(subject_ty).optional;
+        }
+        const enum_info: ?*types.EnumInfo = blk: {
+            const t = self.ctx.get(subject_ty);
+            if (tagOf(t) == .named) break :blk self.prog.enums.get(t.named);
+            break :blk null;
+        };
+        var covered = std.ArrayList([]const u8).init(self.alloc);
+        defer covered.deinit();
+        var has_catch_all = false;
+        var merged: TypeId = self.t_void;
+        var have: bool = false;
+        var any_nonvoid = false;
+        var all_diverge = x.arms.len > 0;
+        for (x.arms) |arm| {
+            self.pushScope();
+            defer self.popScope();
+            switch (arm.pattern) {
+                .variant => |p| {
+                    if (enum_info) |en| {
+                        var found: ?types.VariantInfo = null;
+                        for (en.variants) |v| {
+                            if (std.mem.eql(u8, v.name, p.name)) {
+                                found = v;
+                                break;
+                            }
+                        }
+                        if (found) |v| {
+                            for (covered.items) |c| {
+                                if (std.mem.eql(u8, c, p.name)) {
+                                    try self.errf("E0202", p.span, "duplicate match arm for variant '.{s}'", .{p.name});
+                                }
+                            }
+                            try covered.append(p.name);
+                            if (v.payload) |pt| {
+                                if (p.binding) |b| {
+                                    _ = try self.declareSymbol(b, pt, false, .local, p.span);
+                                } else {
+                                    try self.errf("E0202", p.span, "variant '.{s}' has a payload; bind it with '.{s}(value)'", .{ p.name, p.name });
+                                }
+                            } else if (p.binding != null) {
+                                try self.errf("E0202", p.span, "variant '.{s}' has no payload; use '.{s}'", .{ p.name, p.name });
+                            }
+                        } else {
+                            try self.errf("E0202", p.span, "enum '{s}' has no variant '.{s}'", .{ en.name, p.name });
+                        }
+                    } else {
+                        try self.errf("E0202", p.span, "variant pattern '.{s}' requires an enum subject, found '{s}'", .{ p.name, self.describe(subject_ty) });
+                    }
+                },
+                .bind => |p| {
+                    has_catch_all = true;
+                    _ = try self.declareSymbol(p.name, subject_ty, false, .local, p.span);
+                },
+                .wildcard => has_catch_all = true,
+                .int_lit => |p| {
+                    if (!self.isIntegerType(subject_ty)) {
+                        try self.errf("E0202", p.span, "integer pattern requires an integer subject, found '{s}'", .{self.describe(subject_ty)});
+                    }
+                    _ = p.value;
+                },
+                .bool_lit => |p| {
+                    _ = p.value;
+                    if (tagOf(self.ctx.get(subject_ty)) != .bool_) {
+                        try self.errf("E0202", p.span, "bool pattern requires a bool subject, found '{s}'", .{self.describe(subject_ty)});
+                    }
+                },
+                .string_lit => |p| {
+                    _ = p.text;
+                    if (tagOf(self.ctx.get(subject_ty)) != .str) {
+                        try self.errf("E0202", p.span, "string pattern requires a str subject, found '{s}'", .{self.describe(subject_ty)});
+                    }
+                },
+            }
+            const res = try self.checkBlock(arm.body, expected);
+            if (!res.diverges) all_diverge = false;
+            try self.mergeArm(&merged, &have, &any_nonvoid, res, expected);
+        }
+        if (enum_info) |en| {
+            if (!has_catch_all) {
+                for (en.variants) |v| {
+                    var is_covered = false;
+                    for (covered.items) |c| {
+                        if (std.mem.eql(u8, c, v.name)) {
+                            is_covered = true;
+                            break;
+                        }
+                    }
+                    if (!is_covered) {
+                        try self.errf("E0202", x.span, "match on enum '{s}' is not exhaustive: missing variant '.{s}'; add an 'else' arm or list every variant", .{ en.name, v.name });
+                    }
+                }
+            }
+        } else if (subj_tag == .error_union) {
+            if (!has_catch_all) {
+                try self.errf("E0202", x.span, "match on a fallible value requires an 'else' arm in M1", .{});
+            }
+        } else if (x.arms.len == 0) {
+            try self.errf("E0202", x.span, "match expression requires at least one arm", .{});
+        }
+        if (!have) {
+            if (all_diverge) return types.unknown_type;
+            return self.t_void;
+        }
+        return merged;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Free helpers
+// ---------------------------------------------------------------------------
+
+fn spanOfExpr(e: *const ast.Expr) Span {
+    return ast.exprSpan(e);
+}
+
+fn lastSegment(path: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, path, '.')) |i| return path[i + 1 ..];
+    return path;
+}
+
+fn importAliasOfExpr(e: *ast.Expr) ?[]const u8 {
+    return switch (e.*) {
+        .ident => |id| blk: {
+            // `error` is not a module; `std` alone is not an alias in M1.
+            if (std.mem.eql(u8, id.name, "error")) break :blk null;
+            if (std.mem.eql(u8, id.name, "std")) break :blk null;
+            break :blk id.name;
+        },
+        else => null,
+    };
+}
+
+fn derefChild(t: types.Type) ?TypeId {
+    return switch (t) {
+        .ptr => |p| p.child,
+        .raw_ptr => |p| p.child,
+        .many_ptr => |c| c,
+        else => null,
+    };
+}
+
+fn typeIdListsEqual(a: []const TypeId, b: []const TypeId) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (x != y) return false;
+    }
+    return true;
+}
+
+fn valueExpectedId(self: *Checker, expected: TypeId) ?TypeId {
+    const t = self.ctx.get(expected);
+    return switch (std.meta.activeTag(t)) {
+        .error_union => t.error_union,
+        .optional => t.optional,
+        else => expected,
+    };
+}
+
+// ===========================================================================
+// Unit tests
+//
+// The parser is developed concurrently by the frontend teammate, so the tests
+// below construct `ast.File`s by hand. `runChecked` runs the checker and hands
+// back the diagnostic bag; positive tests run `check` inline so they can
+// inspect the produced `types.Program`.
+// ===========================================================================
+
+const testing = std.testing;
+
+fn tspan(line: u32) Span {
+    return .{ .line = line, .col = 1, .len = 1 };
+}
+
+// -- expression helpers -----------------------------------------------------
+
+fn makeExpr(alloc: std.mem.Allocator, node: ast.Expr) !*ast.Expr {
+    const p = try alloc.create(ast.Expr);
+    p.* = node;
+    return p;
+}
+
+fn makeType(alloc: std.mem.Allocator, node: ast.TypeRef) !*ast.TypeRef {
+    const p = try alloc.create(ast.TypeRef);
+    p.* = node;
+    return p;
+}
+
+fn makeStmt(alloc: std.mem.Allocator, node: ast.Stmt) !*ast.Stmt {
+    const p = try alloc.create(ast.Stmt);
+    p.* = node;
+    return p;
+}
+
+fn named(alloc: std.mem.Allocator, name: []const u8) !*ast.TypeRef {
+    return makeType(alloc, .{ .named = .{ .name = name } });
+}
+
+fn namedArgs(alloc: std.mem.Allocator, name: []const u8, args: []const *ast.TypeRef) !*ast.TypeRef {
+    return makeType(alloc, .{ .named = .{ .name = name, .args = args } });
+}
+
+fn refOf(alloc: std.mem.Allocator, child: *ast.TypeRef, mutable: bool) !*ast.TypeRef {
+    return makeType(alloc, .{ .ptr = .{ .child = child, .mutable = mutable } });
+}
+
+fn rawPtrOf(alloc: std.mem.Allocator, child: *ast.TypeRef, mutable: bool) !*ast.TypeRef {
+    return makeType(alloc, .{ .raw_ptr = .{ .child = child, .mutable = mutable } });
+}
+
+fn manyPtrOf(alloc: std.mem.Allocator, child: *ast.TypeRef) !*ast.TypeRef {
+    return makeType(alloc, .{ .many_ptr = child });
+}
+
+fn sliceOf(alloc: std.mem.Allocator, child: *ast.TypeRef) !*ast.TypeRef {
+    return makeType(alloc, .{ .slice = child });
+}
+
+fn arrayOf(alloc: std.mem.Allocator, len: u64, child: *ast.TypeRef) !*ast.TypeRef {
+    return makeType(alloc, .{ .array = .{ .len = len, .elem = child } });
+}
+
+fn inferredArrayOf(alloc: std.mem.Allocator, child: *ast.TypeRef) !*ast.TypeRef {
+    return makeType(alloc, .{ .inferred_array = child });
+}
+
+fn optOf(alloc: std.mem.Allocator, child: *ast.TypeRef) !*ast.TypeRef {
+    return makeType(alloc, .{ .optional = child });
+}
+
+fn errOf(alloc: std.mem.Allocator, child: *ast.TypeRef) !*ast.TypeRef {
+    return makeType(alloc, .{ .error_union = child });
+}
+
+fn intLit(alloc: std.mem.Allocator, n: i64) !*ast.Expr {
+    const text = try std.fmt.allocPrint(alloc, "{d}", .{n});
+    return makeExpr(alloc, .{ .int_lit = .{ .text = text, .span = tspan(1) } });
+}
+
+fn floatLit(alloc: std.mem.Allocator, text: []const u8) !*ast.Expr {
+    return makeExpr(alloc, .{ .float_lit = .{ .text = text, .span = tspan(1) } });
+}
+
+fn strLit(alloc: std.mem.Allocator, text: []const u8) !*ast.Expr {
+    return makeExpr(alloc, .{ .string_lit = .{ .text = text, .span = tspan(1) } });
+}
+
+fn boolLit(alloc: std.mem.Allocator, v: bool) !*ast.Expr {
+    return makeExpr(alloc, .{ .bool_lit = .{ .value = v, .span = tspan(1) } });
+}
+
+fn nullLit(alloc: std.mem.Allocator) !*ast.Expr {
+    return makeExpr(alloc, .{ .null_lit = .{ .span = tspan(1) } });
+}
+
+fn ident(alloc: std.mem.Allocator, name: []const u8) !*ast.Expr {
+    return makeExpr(alloc, .{ .ident = .{ .name = name, .span = tspan(1) } });
+}
+
+fn selfRef(alloc: std.mem.Allocator) !*ast.Expr {
+    return makeExpr(alloc, .{ .self_ref = .{ .span = tspan(1) } });
+}
+
+fn fieldExpr(alloc: std.mem.Allocator, obj: *ast.Expr, name: []const u8) !*ast.Expr {
+    return makeExpr(alloc, .{ .field = .{ .obj = obj, .name = name, .span = tspan(1) } });
+}
+
+fn indexExpr(alloc: std.mem.Allocator, obj: *ast.Expr, idx: *ast.Expr) !*ast.Expr {
+    return makeExpr(alloc, .{ .index = .{ .obj = obj, .index = idx, .span = tspan(1) } });
+}
+
+fn sliceExpr(alloc: std.mem.Allocator, obj: *ast.Expr, start: ?*ast.Expr, end: ?*ast.Expr) !*ast.Expr {
+    return makeExpr(alloc, .{ .slice_expr = .{ .obj = obj, .start = start, .end = end, .span = tspan(1) } });
+}
+
+fn callExpr(alloc: std.mem.Allocator, callee: *ast.Expr, args: []const *ast.Expr) !*ast.Expr {
+    return makeExpr(alloc, .{ .call = .{ .callee = callee, .args = args, .span = tspan(1) } });
+}
+
+fn unaryExpr(alloc: std.mem.Allocator, op: ast.UnaryOp, operand: *ast.Expr) !*ast.Expr {
+    return makeExpr(alloc, .{ .unary = .{ .op = op, .operand = operand, .span = tspan(1) } });
+}
+
+fn binaryExpr(alloc: std.mem.Allocator, op: ast.BinaryOp, lhs: *ast.Expr, rhs: *ast.Expr) !*ast.Expr {
+    return makeExpr(alloc, .{ .binary = .{ .op = op, .lhs = lhs, .rhs = rhs, .span = tspan(1) } });
+}
+
+fn fieldInit(alloc: std.mem.Allocator, name: []const u8, value: *ast.Expr) !ast.FieldInit {
+    _ = alloc;
+    return .{ .name = name, .value = value, .span = tspan(1) };
+}
+
+fn structInitExpr(alloc: std.mem.Allocator, type_name: []const u8, fields: []const ast.FieldInit) !*ast.Expr {
+    return makeExpr(alloc, .{ .struct_init = .{ .type_name = type_name, .fields = fields, .span = tspan(1) } });
+}
+
+fn arrayLitExpr(alloc: std.mem.Allocator, ty_ref: ?*ast.TypeRef, elems: []const *ast.Expr) !*ast.Expr {
+    return makeExpr(alloc, .{ .array_lit = .{ .ty = ty_ref, .elems = elems, .span = tspan(1) } });
+}
+
+fn enumLitExpr(alloc: std.mem.Allocator, name: []const u8, payload: ?*ast.Expr) !*ast.Expr {
+    return makeExpr(alloc, .{ .enum_lit = .{ .name = name, .payload = payload, .span = tspan(1) } });
+}
+
+fn castExpr(alloc: std.mem.Allocator, operand: *ast.Expr, ty_ref: *ast.TypeRef) !*ast.Expr {
+    return makeExpr(alloc, .{ .cast = .{ .operand = operand, .ty = ty_ref, .span = tspan(1) } });
+}
+
+fn tryExpr(alloc: std.mem.Allocator, operand: *ast.Expr) !*ast.Expr {
+    return makeExpr(alloc, .{ .try_expr = .{ .operand = operand, .span = tspan(1) } });
+}
+
+fn tryBlockExpr(alloc: std.mem.Allocator, block_ptr: *ast.Block, error_set: ?[]const u8) !*ast.Expr {
+    return makeExpr(alloc, .{ .try_block = .{ .block = block_ptr, .error_set = error_set, .span = tspan(1) } });
+}
+
+fn catchExpr(alloc: std.mem.Allocator, operand: *ast.Expr, binding: ?[]const u8, handler: *ast.Expr) !*ast.Expr {
+    return makeExpr(alloc, .{ .catch_expr = .{ .operand = operand, .binding = binding, .handler = handler, .span = tspan(1) } });
+}
+
+fn orelseExpr(alloc: std.mem.Allocator, operand: *ast.Expr, fallback: *ast.Expr) !*ast.Expr {
+    return makeExpr(alloc, .{ .orelse_expr = .{ .operand = operand, .fallback = fallback, .span = tspan(1) } });
+}
+
+fn unwrapExpr(alloc: std.mem.Allocator, operand: *ast.Expr) !*ast.Expr {
+    return makeExpr(alloc, .{ .unwrap = .{ .operand = operand, .span = tspan(1) } });
+}
+
+fn builtinExpr(alloc: std.mem.Allocator, name: []const u8, args: []const *ast.Expr) !*ast.Expr {
+    return makeExpr(alloc, .{ .builtin = .{ .name = name, .args = args, .span = tspan(1) } });
+}
+
+fn blockExpr(alloc: std.mem.Allocator, block_ptr: *ast.Block) !*ast.Expr {
+    return makeExpr(alloc, .{ .block = block_ptr });
+}
+
+fn unsafeBlockExpr(alloc: std.mem.Allocator, block_ptr: *ast.Block) !*ast.Expr {
+    return makeExpr(alloc, .{ .unsafe_block = .{ .block = block_ptr, .span = tspan(1) } });
+}
+
+fn ifExpr(alloc: std.mem.Allocator, branches: []const ast.IfExpr.Branch, else_block: ?*ast.Block) !*ast.Expr {
+    const p = try alloc.create(ast.IfExpr);
+    p.* = .{ .branches = branches, .else_block = else_block, .span = tspan(1) };
+    return makeExpr(alloc, .{ .if_expr = p });
+}
+
+fn ifBranch(cond: *ast.Expr, capture: ?[]const u8, then: *ast.Block) ast.IfExpr.Branch {
+    return .{ .cond = cond, .capture = capture, .then = then };
+}
+
+fn matchExpr(alloc: std.mem.Allocator, subject: *ast.Expr, arms: []const ast.MatchExpr.Arm) !*ast.Expr {
+    const p = try alloc.create(ast.MatchExpr);
+    p.* = .{ .subject = subject, .arms = arms, .span = tspan(1) };
+    return makeExpr(alloc, .{ .match_expr = p });
+}
+
+fn variantArm(name: []const u8, binding: ?[]const u8, body: *ast.Block) ast.MatchExpr.Arm {
+    return .{ .pattern = .{ .variant = .{ .name = name, .binding = binding, .span = tspan(1) } }, .body = body };
+}
+
+fn wildcardArm(body: *ast.Block) ast.MatchExpr.Arm {
+    return .{ .pattern = .{ .wildcard = .{ .span = tspan(1) } }, .body = body };
+}
+
+// -- statement / declaration helpers ---------------------------------------
+
+fn mkBlock(alloc: std.mem.Allocator, stmts: []const *ast.Stmt, tail: ?*ast.Expr) !*ast.Block {
+    const p = try alloc.create(ast.Block);
+    p.* = .{ .stmts = stmts, .tail = tail, .span = tspan(1) };
+    return p;
+}
+
+fn letStmt(alloc: std.mem.Allocator, name: []const u8, ty_ref: ?*ast.TypeRef, init: ?*ast.Expr, is_var: bool) !*ast.Stmt {
+    return makeStmt(alloc, .{ .let_decl = .{ .name = name, .ty = ty_ref, .init = init, .is_var = is_var, .span = tspan(1) } });
+}
+
+fn exprStmt(alloc: std.mem.Allocator, expr: *ast.Expr) !*ast.Stmt {
+    return makeStmt(alloc, .{ .expr_stmt = .{ .expr = expr, .span = tspan(1) } });
+}
+
+fn assignStmt(alloc: std.mem.Allocator, target: *ast.Expr, value: *ast.Expr) !*ast.Stmt {
+    return makeStmt(alloc, .{ .assign = .{ .target = target, .op = .assign, .value = value, .span = tspan(1) } });
+}
+
+fn returnStmt(alloc: std.mem.Allocator, value: ?*ast.Expr) !*ast.Stmt {
+    return makeStmt(alloc, .{ .return_stmt = .{ .value = value, .span = tspan(1) } });
+}
+
+fn breakStmt(alloc: std.mem.Allocator) !*ast.Stmt {
+    return makeStmt(alloc, .{ .break_stmt = .{ .span = tspan(1) } });
+}
+
+fn continueStmt(alloc: std.mem.Allocator) !*ast.Stmt {
+    return makeStmt(alloc, .{ .continue_stmt = .{ .span = tspan(1) } });
+}
+
+fn deferStmt(alloc: std.mem.Allocator, body: *ast.Stmt) !*ast.Stmt {
+    return makeStmt(alloc, .{ .defer_stmt = .{ .body = body, .span = tspan(1) } });
+}
+
+fn whileStmt(alloc: std.mem.Allocator, cond: *ast.Expr, body: *ast.Block) !*ast.Stmt {
+    return makeStmt(alloc, .{ .while_stmt = .{ .cond = cond, .body = body, .span = tspan(1) } });
+}
+
+fn forStmt(alloc: std.mem.Allocator, binding: []const u8, iter: *ast.Expr, body: *ast.Block) !*ast.Stmt {
+    return makeStmt(alloc, .{ .for_stmt = .{ .binding = binding, .iter = iter, .body = body, .span = tspan(1) } });
+}
+
+fn blockStmt(alloc: std.mem.Allocator, block_ptr: *ast.Block) !*ast.Stmt {
+    return makeStmt(alloc, .{ .block_stmt = .{ .block = block_ptr, .span = tspan(1) } });
+}
+
+fn paramDecl(name: []const u8, ty_ref: *ast.TypeRef) ast.Param {
+    return .{ .name = name, .ty = ty_ref, .is_mut = false, .is_self = false, .span = tspan(1) };
+}
+
+fn mutParamDecl(name: []const u8, ty_ref: *ast.TypeRef) ast.Param {
+    return .{ .name = name, .ty = ty_ref, .is_mut = true, .is_self = false, .span = tspan(1) };
+}
+
+fn selfParam(ty_ref: *ast.TypeRef) ast.Param {
+    return .{ .name = "self", .ty = ty_ref, .is_mut = false, .is_self = true, .span = tspan(1) };
+}
+
+fn fnDeclEx(alloc: std.mem.Allocator, name: []const u8, params: []const ast.Param, ret: ?*ast.TypeRef, body: ?*ast.Block, visibility: ast.Visibility, generics: []const ast.GenericParam, attrs: []const []const u8) !*ast.FnDecl {
+    const p = try alloc.create(ast.FnDecl);
+    p.* = .{
+        .name = name,
+        .params = params,
+        .ret = ret,
+        .body = body,
+        .visibility = visibility,
+        .generics = generics,
+        .attrs = attrs,
+        .span = tspan(1),
+    };
+    return p;
+}
+
+fn fnDecl(alloc: std.mem.Allocator, name: []const u8, params: []const ast.Param, ret: ?*ast.TypeRef, body: ?*ast.Block) !*ast.FnDecl {
+    return fnDeclEx(alloc, name, params, ret, body, .private, &.{}, &.{});
+}
+
+fn pubFnDecl(alloc: std.mem.Allocator, name: []const u8, params: []const ast.Param, ret: ?*ast.TypeRef, body: ?*ast.Block) !*ast.FnDecl {
+    return fnDeclEx(alloc, name, params, ret, body, .public, &.{}, &.{});
+}
+
+fn genericFnDecl(alloc: std.mem.Allocator, name: []const u8, generics: []const ast.GenericParam, params: []const ast.Param, ret: ?*ast.TypeRef, body: ?*ast.Block) !*ast.FnDecl {
+    return fnDeclEx(alloc, name, params, ret, body, .public, generics, &.{});
+}
+
+fn fieldDecl(alloc: std.mem.Allocator, name: []const u8, ty_ref: *ast.TypeRef) ast.FieldDecl {
+    _ = alloc;
+    return .{ .name = name, .ty = ty_ref, .span = tspan(1) };
+}
+
+fn structDeclEx(alloc: std.mem.Allocator, kind: ast.AggregateKind, name: []const u8, fields: []const ast.FieldDecl, methods: []const *ast.FnDecl) !*ast.StructDecl {
+    const p = try alloc.create(ast.StructDecl);
+    p.* = .{ .kind = kind, .name = name, .fields = fields, .methods = methods, .span = tspan(1) };
+    return p;
+}
+
+fn enumDecl(alloc: std.mem.Allocator, name: []const u8, variants: []const ast.EnumVariant) !*ast.EnumDecl {
+    const p = try alloc.create(ast.EnumDecl);
+    p.* = .{ .name = name, .variants = variants, .span = tspan(1) };
+    return p;
+}
+
+fn enumVariant(alloc: std.mem.Allocator, name: []const u8, payload: ?*ast.TypeRef) ast.EnumVariant {
+    _ = alloc;
+    return .{ .name = name, .payload = payload, .span = tspan(1) };
+}
+
+fn interfaceDecl(alloc: std.mem.Allocator, name: []const u8, methods: []const *ast.FnDecl) !*ast.InterfaceDecl {
+    const p = try alloc.create(ast.InterfaceDecl);
+    p.* = .{ .name = name, .methods = methods, .span = tspan(1) };
+    return p;
+}
+
+fn implDecl(alloc: std.mem.Allocator, interface: []const u8, target: []const u8, methods: []const *ast.FnDecl) !*ast.ImplDecl {
+    const p = try alloc.create(ast.ImplDecl);
+    p.* = .{ .interface = interface, .target = target, .methods = methods, .span = tspan(1) };
+    return p;
+}
+
+fn constDecl(alloc: std.mem.Allocator, name: []const u8, ty_ref: ?*ast.TypeRef, value: *ast.Expr) !*ast.ConstDecl {
+    const p = try alloc.create(ast.ConstDecl);
+    p.* = .{ .name = name, .ty = ty_ref, .value = value, .span = tspan(1) };
+    return p;
+}
+
+fn genericParam(name: []const u8, constraints: []const []const u8) ast.GenericParam {
+    return .{ .name = name, .constraints = constraints };
+}
+
+fn importDecl(module: []const u8, alias: ?[]const u8) ast.ImportDecl {
+    return .{ .module = module, .alias = alias, .span = tspan(1) };
+}
+
+fn mkFile(alloc: std.mem.Allocator, module: []const u8, imports: []const ast.ImportDecl, items: []const ast.Item) !ast.File {
+    _ = alloc;
+    return .{ .module = module, .imports = imports, .items = items, .span = tspan(1) };
+}
+
+// -- run helpers ------------------------------------------------------------
+
+fn runChecked(arena: *std.heap.ArenaAllocator, file: *ast.File) !diag.DiagBag {
+    const alloc = arena.allocator();
+    var ctx = try types.TypeCtx.init(alloc);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(alloc);
+    var prog = try check(alloc, &ctx, file, &diags);
+    defer prog.deinit();
+    return diags;
+}
+
+fn expectClean(diags: *const diag.DiagBag) !void {
+    if (diags.error_count != 0) {
+        for (diags.items.items) |d| {
+            std.debug.print("unexpected diagnostic {s}: {s}\n", .{ d.code, d.message });
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), diags.error_count);
+}
+
+fn countCode(diags: *const diag.DiagBag, code: []const u8) usize {
+    var n: usize = 0;
+    for (diags.items.items) |d| {
+        if (std.mem.eql(u8, d.code, code)) n += 1;
+    }
+    return n;
+}
+
+fn expectCodeCount(diags: *const diag.DiagBag, code: []const u8, want: usize) !void {
+    const got = countCode(diags, code);
+    if (got != want) {
+        std.debug.print("expected {d} x {s}, got {d}; diagnostics:\n", .{ want, code, got });
+        for (diags.items.items) |d| {
+            std.debug.print("  [{s}] {s} @ {d}:{d}\n", .{ d.code, d.message, d.span.line, d.span.col });
+        }
+    }
+    try testing.expectEqual(want, got);
+}
+
+fn expectDiagContains(diags: *const diag.DiagBag, code: []const u8, needle: []const u8) !void {
+    for (diags.items.items) |d| {
+        if (std.mem.eql(u8, d.code, code) and std.mem.indexOf(u8, d.message, needle) != null) return;
+    }
+    std.debug.print("no {s} diagnostic containing '{s}':\n", .{ code, needle });
+    for (diags.items.items) |d| std.debug.print("  [{s}] {s}\n", .{ d.code, d.message });
+    return error.TestExpectedEqual;
+}
+
+// -- smoke test: forces analysis of the full checker ------------------------
+
+test "smoke: minimal program is accepted" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const body = try mkBlock(a, &.{
+        try exprStmt(a, try builtinExpr(a, "@println", &.{try strLit(a, "hello")})),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+fn checkMain(arena: *std.heap.ArenaAllocator, body: *ast.Block) !diag.DiagBag {
+    const a = arena.allocator();
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    return runChecked(arena, &file);
+}
+
+fn i32T(alloc: std.mem.Allocator) !*ast.TypeRef {
+    return named(alloc, "i32");
+}
+
+test "positive: Program is fully populated" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const add_method = try fnDecl(a, "add", &.{
+        selfParam(try refOf(a, try named(a, "Counter"), true)),
+        paramDecl("n", try i32T(a)),
+    }, null, try mkBlock(a, &.{
+        try assignStmt(a, try fieldExpr(a, try selfRef(a), "value"), try binaryExpr(a, .add, try fieldExpr(a, try selfRef(a), "value"), try ident(a, "n"))),
+    }, null));
+
+    const counter = try structDeclEx(a, .struct_, "Counter", &.{
+        fieldDecl(a, "value", try i32T(a)),
+    }, &.{add_method});
+
+    const area_iface = try fnDeclEx(a, "area", &.{selfParam(try refOf(a, try named(a, "Self"), false))}, try named(a, "f64"), null, .private, &.{}, &.{});
+    const shape = try interfaceDecl(a, "Shape", &.{area_iface});
+
+    const area_impl = try fnDecl(a, "area", &.{selfParam(try refOf(a, try named(a, "Counter"), false))}, try named(a, "f64"), try mkBlock(a, &.{
+        try returnStmt(a, try floatLit(a, "0.0")),
+    }, null));
+    const impl = try implDecl(a, "Shape", "Counter", &.{area_impl});
+
+    const op = try enumDecl(a, "Op", &.{
+        enumVariant(a, "add", null),
+        enumVariant(a, "sub", null),
+        enumVariant(a, "number", try i32T(a)),
+    });
+
+    const max_const = try constDecl(a, "MAX", try named(a, "usize"), try intLit(a, 10));
+
+    const find_fn = try fnDecl(a, "find", &.{}, try optOf(a, try named(a, "usize")), try mkBlock(a, &.{
+        try returnStmt(a, try nullLit(a)),
+    }, null));
+
+    const safe_div = try fnDecl(a, "safe_div", &.{ paramDecl("a", try i32T(a)), paramDecl("b", try i32T(a)) }, try errOf(a, try i32T(a)), try mkBlock(a, &.{
+        try exprStmt(a, try ifExpr(a, &.{ifBranch(try binaryExpr(a, .eq, try ident(a, "b"), try intLit(a, 0)), null, try mkBlock(a, &.{
+            try returnStmt(a, try ident(a, "error.divide_by_zero")),
+        }, null))}, null)),
+        try returnStmt(a, try binaryExpr(a, .div, try ident(a, "a"), try ident(a, "b"))),
+    }, null));
+
+    const test_fn = try fnDeclEx(a, "test_add", &.{}, null, try mkBlock(a, &.{}, null), .private, &.{}, &.{"test"});
+
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "c", null, try structInitExpr(a, "Counter", &.{try fieldInit(a, "value", try intLit(a, 0))}), true),
+        try exprStmt(a, try callExpr(a, try fieldExpr(a, try ident(a, "c"), "add"), &.{try intLit(a, 1)})),
+        try letStmt(a, "r", null, try catchExpr(a, try callExpr(a, try ident(a, "safe_div"), &.{ try intLit(a, 10), try intLit(a, 2) }), "e", try blockExpr(a, try mkBlock(a, &.{
+            try returnStmt(a, null),
+        }, null))), false),
+        try letStmt(a, "maybe", null, try callExpr(a, try ident(a, "find"), &.{}), false),
+        try exprStmt(a, try ifExpr(a, &.{ifBranch(try ident(a, "maybe"), "idx", try mkBlock(a, &.{
+            try exprStmt(a, try callExpr(a, try fieldExpr(a, try ident(a, "c"), "add"), &.{try castExpr(a, try ident(a, "idx"), try i32T(a))})),
+        }, null))}, null)),
+    }, null);
+
+    const main_fn = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), main_body);
+
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = counter },
+        .{ .enum_decl = op },
+        .{ .interface_decl = shape },
+        .{ .impl_decl = impl },
+        .{ .const_decl = max_const },
+        .{ .fn_decl = find_fn },
+        .{ .fn_decl = safe_div },
+        .{ .fn_decl = main_fn },
+        .{ .fn_decl = test_fn },
+    });
+
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+
+    try testing.expect(prog.main_fn != null);
+    try testing.expectEqualStrings("main", prog.main_fn.?.name);
+    try testing.expect(prog.fn_sigs.contains("main"));
+    try testing.expect(prog.fn_sigs.contains("safe_div"));
+    try testing.expect(prog.fn_sigs.contains("find"));
+    try testing.expect(prog.fn_sigs.contains("Counter.add"));
+    try testing.expect(prog.fn_sigs.contains("Counter.area"));
+
+    const counter_info = prog.aggregates.get("Counter").?;
+    try testing.expectEqual(@as(usize, 1), counter_info.fields.len);
+    try testing.expectEqualStrings("value", counter_info.fields[0].name);
+    try testing.expect(counter_info.methods.contains("add"));
+    try testing.expect(counter_info.methods.contains("area"));
+
+    const enum_info = prog.enums.get("Op").?;
+    try testing.expectEqual(@as(usize, 3), enum_info.variants.len);
+    try testing.expectEqual(@as(u32, 0), enum_info.variants[0].tag);
+    try testing.expectEqual(@as(u32, 2), enum_info.variants[2].tag);
+    try testing.expect(enum_info.variants[2].payload != null);
+
+    const iface_info = prog.interfaces.get("Shape").?;
+    try testing.expect(iface_info.methods.contains("area"));
+
+    try testing.expect(prog.consts.contains("MAX"));
+    try testing.expectEqual(@as(usize, 1), prog.tests.items.len);
+    try testing.expect(prog.error_names.contains("divide_by_zero"));
+    try testing.expectEqual(@as(u32, 1), prog.error_names.get("divide_by_zero").?);
+    try testing.expect(prog.expr_types.count() > 0);
+    try testing.expectEqual(@as(usize, 0), prog.instantiations.items.len);
+}
+
+test "E0201 undefined symbol" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try mkBlock(a, &.{try exprStmt(a, try ident(a, "nope"))}, null);
+    const diags = try checkMain(&arena, body);
+    try expectCodeCount(&diags, "E0201", 1);
+}
+
+test "E0201 unknown type" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try mkBlock(a, &.{try letStmt(a, "x", try named(a, "Mystery"), try intLit(a, 1), false)}, null);
+    const diags = try checkMain(&arena, body);
+    try expectCodeCount(&diags, "E0201", 1);
+}
+
+test "E0202 string where i32 expected" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try mkBlock(a, &.{try letStmt(a, "x", try i32T(a), try strLit(a, "hi"), false)}, null);
+    const diags = try checkMain(&arena, body);
+    try expectCodeCount(&diags, "E0202", 1);
+}
+
+test "E0202 numeric types do not convert implicitly" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try mkBlock(a, &.{try letStmt(a, "s", null, try binaryExpr(a, .add, try ident(a, "a"), try ident(a, "b")), false)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = try fnDecl(a, "f", &.{ paramDecl("a", try i32T(a)), paramDecl("b", try named(a, "i64")) }, null, body) }});
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0202", 1);
+}
+
+test "E0202 missing return value" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = try fnDecl(a, "f", &.{}, try i32T(a), try mkBlock(a, &.{}, null)) }});
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0202", 1);
+}
+
+test "E0203 unknown field" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try structDeclEx(a, .struct_, "P", &.{fieldDecl(a, "x", try i32T(a))}, &.{});
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "p", null, try structInitExpr(a, "P", &.{try fieldInit(a, "x", try intLit(a, 1))}), false),
+        try letStmt(a, "y", null, try fieldExpr(a, try ident(a, "p"), "y"), false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = p },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0203", 1);
+}
+
+test "E0203 missing struct field" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try structDeclEx(a, .struct_, "P", &.{ fieldDecl(a, "x", try i32T(a)), fieldDecl(a, "y", try i32T(a)) }, &.{});
+    const body = try mkBlock(a, &.{try letStmt(a, "p", null, try structInitExpr(a, "P", &.{try fieldInit(a, "x", try intLit(a, 1))}), false)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = p },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0203", 1);
+}
+
+test "E0203 duplicate struct initializer field" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try structDeclEx(a, .struct_, "P", &.{fieldDecl(a, "x", try i32T(a))}, &.{});
+    const body = try mkBlock(a, &.{try letStmt(a, "p", null, try structInitExpr(a, "P", &.{
+        try fieldInit(a, "x", try intLit(a, 1)),
+        try fieldInit(a, "x", try intLit(a, 2)),
+    }), false)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = p },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0203", 1);
+}
+
+test "E0301 assign to immutable let" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "x", null, try intLit(a, 1), false),
+        try assignStmt(a, try ident(a, "x"), try intLit(a, 2)),
+    }, null);
+    const diags = try checkMain(&arena, body);
+    try expectCodeCount(&diags, "E0301", 1);
+}
+
+test "E0301 assign to immutable parameter" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = try fnDecl(a, "f", &.{paramDecl("a", try i32T(a))}, null, try mkBlock(a, &.{
+        try assignStmt(a, try ident(a, "a"), try intLit(a, 1)),
+    }, null)) }});
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0301", 1);
+    try expectDiagContains(&diags, "E0301", "mut");
+}
+
+test "E0302 use after move" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b_decl = try structDeclEx(a, .class, "B", &.{fieldDecl(a, "len", try named(a, "usize"))}, &.{});
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "b", null, try structInitExpr(a, "B", &.{try fieldInit(a, "len", try intLit(a, 1))}), true),
+        try letStmt(a, "c", null, try ident(a, "b"), false),
+        try letStmt(a, "d", null, try ident(a, "b"), false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = b_decl },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0302", 1);
+    try expectDiagContains(&diags, "E0302", "b");
+}
+
+test "E0302 use after move into function argument" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b_decl = try structDeclEx(a, .class, "B", &.{fieldDecl(a, "len", try named(a, "usize"))}, &.{});
+    const take = try fnDecl(a, "take", &.{paramDecl("b", try named(a, "B"))}, null, try mkBlock(a, &.{}, null));
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "b", null, try structInitExpr(a, "B", &.{try fieldInit(a, "len", try intLit(a, 1))}), true),
+        try exprStmt(a, try callExpr(a, try ident(a, "take"), &.{try ident(a, "b")})),
+        try letStmt(a, "n", null, try fieldExpr(a, try ident(a, "b"), "len"), false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = b_decl },
+        .{ .fn_decl = take },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0302", 1);
+}
+
+test "E0303 &mut of immutable let" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "x", null, try intLit(a, 1), false),
+        try letStmt(a, "p", null, try unaryExpr(a, .addr_of_mut, try ident(a, "x")), false),
+    }, null);
+    const diags = try checkMain(&arena, body);
+    try expectCodeCount(&diags, "E0303", 1);
+}
+
+test "E0303 assign while mutably borrowed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "x", null, try intLit(a, 1), true),
+        try letStmt(a, "p", null, try unaryExpr(a, .addr_of_mut, try ident(a, "x")), false),
+        try assignStmt(a, try ident(a, "x"), try intLit(a, 2)),
+    }, null);
+    const diags = try checkMain(&arena, body);
+    try expectCodeCount(&diags, "E0303", 1);
+}
+
+test "E0303 two &mut of the same value in one call" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try fnDecl(a, "f", &.{ paramDecl("a", try refOf(a, try i32T(a), true)), paramDecl("b", try refOf(a, try i32T(a), true)) }, null, try mkBlock(a, &.{}, null));
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "x", null, try intLit(a, 1), true),
+        try exprStmt(a, try callExpr(a, try ident(a, "f"), &.{
+            try unaryExpr(a, .addr_of_mut, try ident(a, "x")),
+            try unaryExpr(a, .addr_of_mut, try ident(a, "x")),
+        })),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = f },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0303", 1);
+}
+
+test "E0303 move while mutably borrowed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b_decl = try structDeclEx(a, .class, "B", &.{fieldDecl(a, "len", try named(a, "usize"))}, &.{});
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "b", null, try structInitExpr(a, "B", &.{try fieldInit(a, "len", try intLit(a, 1))}), true),
+        try letStmt(a, "p", null, try unaryExpr(a, .addr_of_mut, try ident(a, "b")), false),
+        try letStmt(a, "c", null, try ident(a, "b"), false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = b_decl },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0303", 1);
+}
+
+test "E0401 optional used where non-optional expected" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "m", try optOf(a, try i32T(a)), try intLit(a, 1), false),
+        try letStmt(a, "y", try i32T(a), try ident(a, "m"), false),
+    }, null);
+    const diags = try checkMain(&arena, body);
+    try expectCodeCount(&diags, "E0401", 1);
+    try expectDiagContains(&diags, "E0401", "?i32");
+}
+
+test "E0401 optional passed to non-optional parameter" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const g = try fnDecl(a, "g", &.{paramDecl("a", try i32T(a))}, null, try mkBlock(a, &.{}, null));
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "m", try optOf(a, try i32T(a)), try intLit(a, 1), false),
+        try exprStmt(a, try callExpr(a, try ident(a, "g"), &.{try ident(a, "m")})),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = g },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0401", 1);
+}
+
+test "E0402 if capture on non-optional" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try mkBlock(a, &.{try exprStmt(a, try ifExpr(a, &.{ifBranch(try intLit(a, 1), "v", try mkBlock(a, &.{}, null))}, null))}, null);
+    const diags = try checkMain(&arena, body);
+    try expectCodeCount(&diags, "E0402", 1);
+}
+
+test "E0402 unwrap on non-optional" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "x", null, try intLit(a, 1), false),
+        try exprStmt(a, try unwrapExpr(a, try ident(a, "x"))),
+    }, null);
+    const diags = try checkMain(&arena, body);
+    try expectCodeCount(&diags, "E0402", 1);
+}
+
+test "E0402 orelse on non-optional" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "x", null, try intLit(a, 1), false),
+        try exprStmt(a, try orelseExpr(a, try ident(a, "x"), try intLit(a, 2))),
+    }, null);
+    const diags = try checkMain(&arena, body);
+    try expectCodeCount(&diags, "E0402", 1);
+}
+
+test "E0601 unhandled fallible call in statement position" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try fnDecl(a, "f", &.{}, try errOf(a, try i32T(a)), try mkBlock(a, &.{try returnStmt(a, try intLit(a, 0))}, null));
+    const body = try mkBlock(a, &.{try exprStmt(a, try callExpr(a, try ident(a, "f"), &.{}))}, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = f },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0601", 1);
+    try expectDiagContains(&diags, "E0601", "try");
+}
+
+test "E0601 try in non-fallible function" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try fnDecl(a, "f", &.{}, try errOf(a, try i32T(a)), try mkBlock(a, &.{try returnStmt(a, try intLit(a, 0))}, null));
+    const g = try fnDecl(a, "g", &.{}, try i32T(a), try mkBlock(a, &.{try returnStmt(a, try tryExpr(a, try callExpr(a, try ident(a, "f"), &.{})))}, null));
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = f }, .{ .fn_decl = g } });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0601", 1);
+}
+
+test "E0601 return error from non-fallible function" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try mkBlock(a, &.{try returnStmt(a, try ident(a, "error.oops"))}, null);
+    var file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = try fnDecl(a, "f", &.{}, try i32T(a), body) }});
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0601", 1);
+}
+
+test "E0602 catch inside block-level try" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try fnDecl(a, "f", &.{}, try errOf(a, try i32T(a)), try mkBlock(a, &.{try returnStmt(a, try intLit(a, 0))}, null));
+    const inner = try mkBlock(a, &.{
+        try exprStmt(a, try catchExpr(a, try callExpr(a, try ident(a, "f"), &.{}), "e", try blockExpr(a, try mkBlock(a, &.{try returnStmt(a, null)}, null)))),
+    }, null);
+    const body = try mkBlock(a, &.{try exprStmt(a, try tryBlockExpr(a, inner, null))}, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = f },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0602", 1);
+}
+
+test "E0603 empty catch handler" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const g = try fnDecl(a, "g", &.{}, try errOf(a, try named(a, "void")), try mkBlock(a, &.{}, null));
+    const body = try mkBlock(a, &.{
+        try exprStmt(a, try catchExpr(a, try callExpr(a, try ident(a, "g"), &.{}), null, try blockExpr(a, try mkBlock(a, &.{}, null)))),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = g },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0603", 1);
+}
+
+test "E0500 generic function used as a value" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id_fn = try genericFnDecl(a, "id", &.{genericParam("T", &.{})}, &.{paramDecl("x", try named(a, "T"))}, try named(a, "T"), try mkBlock(a, &.{try returnStmt(a, try ident(a, "x"))}, null));
+    const body = try mkBlock(a, &.{try letStmt(a, "f", null, try ident(a, "id"), false)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = id_fn },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0500", 1);
+}
+
+test "positive: generic function instantiation is recorded" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id_fn = try genericFnDecl(a, "id", &.{genericParam("T", &.{})}, &.{paramDecl("x", try named(a, "T"))}, try named(a, "T"), try mkBlock(a, &.{try returnStmt(a, try ident(a, "x"))}, null));
+    const body = try mkBlock(a, &.{try letStmt(a, "v", null, try callExpr(a, try ident(a, "id"), &.{try intLit(a, 7)}), false)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = id_fn },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expectEqual(@as(usize, 1), prog.instantiations.items.len);
+    try testing.expectEqualStrings("id$i32", prog.instantiations.items[0].mangled);
+    try testing.expect(prog.fn_sigs.contains("id$i32"));
+}
+
+test "E0500 second instantiation of the same generic is rejected (M1 limitation)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id_fn = try genericFnDecl(a, "id2", &.{genericParam("T", &.{})}, &.{paramDecl("x", try named(a, "T"))}, try named(a, "T"), try mkBlock(a, &.{try returnStmt(a, try ident(a, "x"))}, null));
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "v", null, try callExpr(a, try ident(a, "id2"), &.{try intLit(a, 7)}), false),
+        try letStmt(a, "w", null, try callExpr(a, try ident(a, "id2"), &.{try boolLit(a, true)}), false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = id_fn },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0500", 1);
+}
+
+test "E0501 generic constraint not satisfied" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b_decl = try structDeclEx(a, .struct_, "B", &.{fieldDecl(a, "len", try named(a, "usize"))}, &.{});
+    const mx = try genericFnDecl(a, "mx", &.{genericParam("T", &.{"Ordered"})}, &.{ paramDecl("a", try named(a, "T")), paramDecl("b", try named(a, "T")) }, try named(a, "T"), try mkBlock(a, &.{try returnStmt(a, try ident(a, "a"))}, null));
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "v", null, try callExpr(a, try ident(a, "mx"), &.{
+            try structInitExpr(a, "B", &.{try fieldInit(a, "len", try intLit(a, 1))}),
+            try structInitExpr(a, "B", &.{try fieldInit(a, "len", try intLit(a, 2))}),
+        }), false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = b_decl },
+        .{ .fn_decl = mx },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0501", 1);
+    try expectDiagContains(&diags, "E0501", "Ordered");
+}
+
+test "E0502 cannot infer generic parameter" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const make_fn = try genericFnDecl(a, "make", &.{genericParam("T", &.{})}, &.{}, try optOf(a, try named(a, "T")), try mkBlock(a, &.{try returnStmt(a, try nullLit(a))}, null));
+    const body = try mkBlock(a, &.{try letStmt(a, "v", null, try callExpr(a, try ident(a, "make"), &.{}), false)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = make_fn },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0502", 1);
+}
+
+test "E0701 raw pointer dereference outside unsafe; allowed inside unsafe block" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p_ty = try rawPtrOf(a, try i32T(a), true);
+
+    const bad_body = try mkBlock(a, &.{try returnStmt(a, try unaryExpr(a, .deref, try ident(a, "p")))}, null);
+    const bad_fn = try fnDecl(a, "bad", &.{paramDecl("p", p_ty)}, try i32T(a), bad_body);
+    var bad_file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = bad_fn }});
+    const bad_diags = try runChecked(&arena, &bad_file);
+    try expectCodeCount(&bad_diags, "E0701", 1);
+
+    const good_body = try mkBlock(a, &.{try returnStmt(a, try unsafeBlockExpr(a, try mkBlock(a, &.{try returnStmt(a, try unaryExpr(a, .deref, try ident(a, "p")))}, null)))}, null);
+    const good_fn = try fnDecl(a, "good", &.{paramDecl("p", p_ty)}, try i32T(a), good_body);
+    var good_file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = good_fn }});
+    const good_diags = try runChecked(&arena, &good_file);
+    try expectClean(&good_diags);
+}
+
+test "E0701 allowed in #![unsafe] modules" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p_ty = try rawPtrOf(a, try i32T(a), true);
+    const body = try mkBlock(a, &.{try returnStmt(a, try unaryExpr(a, .deref, try ident(a, "p")))}, null);
+    var file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = try fnDecl(a, "f", &.{paramDecl("p", p_ty)}, try i32T(a), body) }});
+    file.is_unsafe = true;
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0205 private symbol accessed through import alias" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const print_fn = try fnDecl(a, "print", &.{}, null, try mkBlock(a, &.{}, null));
+    const body = try mkBlock(a, &.{
+        try exprStmt(a, try callExpr(a, try fieldExpr(a, try ident(a, "io"), "print"), &.{})),
+    }, null);
+    var file = try mkFile(a, "main", &.{importDecl("std.io", null)}, &.{
+        .{ .fn_decl = print_fn },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0205", 1);
+}
+
+test "E0604 dyn dispatch is rejected" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = try fnDecl(a, "f", &.{paramDecl("s", try named(a, "dyn Shape"))}, null, try mkBlock(a, &.{}, null)) }});
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0604", 1);
+}
+
+test "E0202 non-exhaustive enum match" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const op = try enumDecl(a, "Op", &.{ enumVariant(a, "add", null), enumVariant(a, "sub", null) });
+    const body = try mkBlock(a, &.{
+        try exprStmt(a, try matchExpr(a, try ident(a, "o"), &.{variantArm("add", null, try mkBlock(a, &.{}, null))})),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .enum_decl = op },
+        .{ .fn_decl = try fnDecl(a, "main", &.{paramDecl("o", try named(a, "Op"))}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0202", 1);
+    try expectDiagContains(&diags, "E0202", "missing variant '.sub'");
+}
+
+test "positive: exhaustive match with diverging arms" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const op = try enumDecl(a, "Op", &.{ enumVariant(a, "add", null), enumVariant(a, "sub", null) });
+    const body = try mkBlock(a, &.{
+        try returnStmt(a, try matchExpr(a, try ident(a, "o"), &.{
+            variantArm("add", null, try mkBlock(a, &.{try returnStmt(a, try intLit(a, 1))}, null)),
+            variantArm("sub", null, try mkBlock(a, &.{try returnStmt(a, try intLit(a, 2))}, null)),
+        })),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .enum_decl = op },
+        .{ .fn_decl = try fnDecl(a, "f", &.{paramDecl("o", try named(a, "Op"))}, try i32T(a), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "positive: array literals infer length and element type" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const arr_e = try arrayLitExpr(a, try arrayOf(a, 3, try i32T(a)), &.{ try intLit(a, 1), try intLit(a, 2), try intLit(a, 3) });
+    const inferred_e = try arrayLitExpr(a, try inferredArrayOf(a, try i32T(a)), &.{ try intLit(a, 4), try intLit(a, 5), try intLit(a, 6) });
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "a", null, arr_e, false),
+        try letStmt(a, "b", null, inferred_e, false),
+        try letStmt(a, "x", null, try indexExpr(a, try ident(a, "a"), try intLit(a, 1)), false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) }});
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    const a_ty = prog.typeOf(arr_e);
+    const b_ty = prog.typeOf(inferred_e);
+    try testing.expectEqual(@as(u64, 3), ctx.get(a_ty).array.len);
+    try testing.expectEqual(@as(u64, 3), ctx.get(b_ty).array.len);
+    try testing.expectEqualStrings("[3]i32", ctx.describe(a_ty));
+}
+
+test "E0202 array literal length mismatch" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "a", null, try arrayLitExpr(a, try arrayOf(a, 2, try i32T(a)), &.{ try intLit(a, 1), try intLit(a, 2), try intLit(a, 3) }), false),
+    }, null);
+    const diags = try checkMain(&arena, body);
+    try expectCodeCount(&diags, "E0202", 1);
+}
+
+test "E0202 builtin argument type mismatch" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try mkBlock(a, &.{
+        try exprStmt(a, try builtinExpr(a, "@print", &.{try intLit(a, 1)})),
+        try letStmt(a, "n", null, try builtinExpr(a, "@len", &.{try strLit(a, "abc")}), false),
+    }, null);
+    const diags = try checkMain(&arena, body);
+    try expectCodeCount(&diags, "E0202", 1);
+}
+
+test "positive: loops, if capture and optional handling" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sum_body = try mkBlock(a, &.{
+        try letStmt(a, "total", try i32T(a), try intLit(a, 0), true),
+        try forStmt(a, "it", try ident(a, "items"), try mkBlock(a, &.{
+            try assignStmt(a, try ident(a, "total"), try binaryExpr(a, .add, try ident(a, "total"), try ident(a, "it"))),
+        }, null)),
+        try whileStmt(a, try binaryExpr(a, .gt, try ident(a, "total"), try intLit(a, 10)), try mkBlock(a, &.{
+            try assignStmt(a, try ident(a, "total"), try binaryExpr(a, .sub, try ident(a, "total"), try intLit(a, 1))),
+            try exprStmt(a, try ifExpr(a, &.{ifBranch(try binaryExpr(a, .eq, try ident(a, "total"), try intLit(a, 19)), null, try mkBlock(a, &.{try breakStmt(a)}, null))}, null)),
+            try continueStmt(a),
+        }, null)),
+        try returnStmt(a, try ident(a, "total")),
+    }, null);
+    const sum_fn = try fnDecl(a, "sum", &.{paramDecl("items", try sliceOf(a, try i32T(a)))}, try i32T(a), sum_body);
+
+    const maybe_body = try mkBlock(a, &.{
+        try exprStmt(a, try ifExpr(a, &.{ifBranch(try ident(a, "maybe"), "v", try mkBlock(a, &.{
+            try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try ident(a, "v"), try named(a, "i64"))})),
+        }, null))}, try mkBlock(a, &.{}, null))),
+    }, null);
+    const maybe_fn = try fnDecl(a, "show", &.{paramDecl("maybe", try optOf(a, try i32T(a)))}, null, maybe_body);
+
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = sum_fn }, .{ .fn_decl = maybe_fn } });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "positive: error unions via try, catch and block-level try" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try fnDecl(a, "f", &.{}, try errOf(a, try i32T(a)), try mkBlock(a, &.{try returnStmt(a, try intLit(a, 1))}, null));
+    const g_body = try mkBlock(a, &.{
+        try letStmt(a, "x", null, try tryExpr(a, try callExpr(a, try ident(a, "f"), &.{})), false),
+        try exprStmt(a, try tryBlockExpr(a, try mkBlock(a, &.{
+            try exprStmt(a, try callExpr(a, try ident(a, "f"), &.{})),
+            try exprStmt(a, try builtinExpr(a, "@print", &.{try strLit(a, "ok")})),
+        }, null), null)),
+        try returnStmt(a, try ident(a, "x")),
+    }, null);
+    const g = try fnDecl(a, "g", &.{}, try errOf(a, try i32T(a)), g_body);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = f }, .{ .fn_decl = g } });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "positive: struct method call and interface impl static dispatch" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pt = try structDeclEx(a, .struct_, "Pt", &.{fieldDecl(a, "x", try named(a, "f64"))}, &.{});
+    const area_iface = try fnDeclEx(a, "area", &.{selfParam(try refOf(a, try named(a, "Self"), false))}, try named(a, "f64"), null, .private, &.{}, &.{});
+    const iface = try interfaceDecl(a, "Shape", &.{area_iface});
+    const area_impl = try fnDecl(a, "area", &.{selfParam(try refOf(a, try named(a, "Pt"), false))}, try named(a, "f64"), try mkBlock(a, &.{try returnStmt(a, try fieldExpr(a, try selfRef(a), "x"))}, null));
+    const impl = try implDecl(a, "Shape", "Pt", &.{area_impl});
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "p", null, try structInitExpr(a, "Pt", &.{try fieldInit(a, "x", try floatLit(a, "1.5"))}), false),
+        try letStmt(a, "v", null, try callExpr(a, try fieldExpr(a, try ident(a, "p"), "area"), &.{}), false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = pt },
+        .{ .interface_decl = iface },
+        .{ .impl_decl = impl },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "integration: parse + check an acceptance-style program" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main
+        \\
+        \\struct Counter {
+        \\    value: i32
+        \\
+        \\    fn add(self: &mut Counter, n: i32) -> void {
+        \\        self.value = self.value + n
+        \\    }
+        \\}
+        \\
+        \\enum Op { add, sub }
+        \\
+        \\fn id<T>(x: T) -> T {
+        \\    return x
+        \\}
+        \\
+        \\fn safe_div(a: i32, b: i32) -> !i32 {
+        \\    if (b == 0) {
+        \\        return error.divide_by_zero
+        \\    }
+        \\    return a / b
+        \\}
+        \\
+        \\fn find() -> ?usize {
+        \\    return null
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    var c = Counter { value: 0 }
+        \\    c.add(1)
+        \\    c.add(2)
+        \\    let r = safe_div(10, 2) catch |e| {
+        \\        return
+        \\    }
+        \\    @print_i(r as i64)
+        \\    let y = id(7)
+        \\    @print_i(y as i64)
+        \\    let maybe = find()
+        \\    if (maybe) |idx| {
+        \\        @print_u(idx as u64)
+        \\    } else {
+        \\        @println("none")
+        \\    }
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = parser.parseFile(a, source, &parse_diags) catch |e| {
+        for (parse_diags.items.items) |d| std.debug.print("parse diagnostic [{s}] {s}\n", .{ d.code, d.message });
+        return e;
+    };
+    try expectClean(&parse_diags);
+
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var check_diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &check_diags);
+    defer prog.deinit();
+    try expectClean(&check_diags);
+    try testing.expect(prog.main_fn != null);
+    try testing.expect(prog.aggregates.contains("Counter"));
+    try testing.expect(prog.aggregates.get("Counter").?.methods.contains("add"));
+    try testing.expect(prog.enums.contains("Op"));
+    try testing.expect(prog.error_names.contains("divide_by_zero"));
+    try testing.expectEqual(@as(usize, 1), prog.instantiations.items.len);
+    try testing.expectEqualStrings("id$i32", prog.instantiations.items[0].mangled);
+}
+
+test "integration: block-level try auto-propagates fallible bindings" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main
+        \\
+        \\fn safe_div(a: i32, b: i32) -> !i32 {
+        \\    if (b == 0) {
+        \\        return error.divide_by_zero
+        \\    }
+        \\    return a / b
+        \\}
+        \\
+        \\fn report_block(a: i32, b: i32) -> !void {
+        \\    try {
+        \\        let x = safe_div(a, b)
+        \\        let y = safe_div(x, 2)
+        \\        @print_i(y as i64)
+        \\    }
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var check_diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &check_diags);
+    defer prog.deinit();
+    try expectClean(&check_diags);
+}
+
+test "integration: merged module items resolve through import aliases" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Simulates the pipeline merging imported std modules into one ast.File:
+    // the `io.*` symbols live in the same file but are declared `pub`.
+    const source =
+        \\module main
+        \\
+        \\import std.io
+        \\
+        \\pub fn print_int(n: i64) -> void {
+        \\    @print_i(n)
+        \\}
+        \\
+        \\pub fn newline() -> void {
+        \\    @println("")
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    io.print_int(42)
+        \\    io.newline()
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var check_diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &check_diags);
+    defer prog.deinit();
+    try expectClean(&check_diags);
+}
+
+test "E0601 fallible let binding outside a try block" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try fnDecl(a, "f", &.{}, try errOf(a, try i32T(a)), try mkBlock(a, &.{try returnStmt(a, try intLit(a, 0))}, null));
+    const body = try mkBlock(a, &.{try letStmt(a, "x", null, try callExpr(a, try ident(a, "f"), &.{}), false)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = f },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0601", 1);
+}
+
+test "integration: parser + checker reports E0301" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main
+        \\
+        \\fn main() -> !void {
+        \\    let x = 1
+        \\    x = 2
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var check_diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &check_diags);
+    defer prog.deinit();
+    try expectCodeCount(&check_diags, "E0301", 1);
+}
+
+test "integration: #![unsafe] gates raw pointer access (E0701 otherwise)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const safe_src =
+        \\module main
+        \\
+        \\fn load(p: *mut i32) -> i32 {
+        \\    return *p
+        \\}
+    ;
+    var d1 = diag.DiagBag.init(a);
+    var f1 = try parser.parseFile(a, safe_src, &d1);
+    var ctx1 = try types.TypeCtx.init(a);
+    var c1 = diag.DiagBag.init(a);
+    var p1 = try check(a, &ctx1, &f1, &c1);
+    try expectCodeCount(&c1, "E0701", 1);
+
+    const unsafe_src =
+        \\#![unsafe]
+        \\module main
+        \\
+        \\fn load(p: *mut i32) -> i32 {
+        \\    return *p
+        \\}
+    ;
+    var d2 = diag.DiagBag.init(a);
+    var f2 = try parser.parseFile(a, unsafe_src, &d2);
+    try expectClean(&d2);
+    var ctx2 = try types.TypeCtx.init(a);
+    var c2 = diag.DiagBag.init(a);
+    var p2 = try check(a, &ctx2, &f2, &c2);
+    try expectClean(&c2);
+    _ = &p1;
+    _ = &p2;
+}
+
+test "positive: error names are interned deterministically" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f1 = try fnDecl(a, "f1", &.{}, try errOf(a, try named(a, "void")), try mkBlock(a, &.{try returnStmt(a, try ident(a, "error.alpha"))}, null));
+    const f2 = try fnDecl(a, "f2", &.{}, try errOf(a, try named(a, "void")), try mkBlock(a, &.{try returnStmt(a, try ident(a, "error.beta"))}, null));
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = f1 }, .{ .fn_decl = f2 } });
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expectEqual(@as(u32, 1), prog.error_names.get("alpha").?);
+    try testing.expectEqual(@as(u32, 2), prog.error_names.get("beta").?);
 }

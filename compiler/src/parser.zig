@@ -1,6 +1,52 @@
 //! Z parser — recursive descent with error recovery (§8.3(2)).
 //!
-//! Produces `ast.File`. OWNER: frontend teammate.
+//! Produces `ast.File` from the token stream of `lexer.zig`. Design:
+//!
+//!  * **Newlines are statement terminators.** Newlines are *trivia* (skipped
+//!    automatically) inside `()` `[]` and type-argument `<>` contexts; the
+//!    parser tracks this with the `nl_sig` flag, which is saved/restored
+//!    around bracketed regions. Blocks (`{}`) always restore significance, so
+//!    `f(if (c) { a \n b } else { ... })` works.
+//!  * **Comments are removed up front.** A block comment containing a newline
+//!    is replaced with a synthetic `newline` token, so multi-line block
+//!    comments still terminate statements.
+//!  * **Block tail expression.** A block's value is its last *expression
+//!    statement* when it is not terminated by an explicit `;` (docs §5).
+//!  * **Error recovery.** Every enclosure (`{}`, `struct/class/enum/interface/
+//!    impl` bodies, top level) recovers by syncing on newline / `}` / EOF.
+//!    At least one diagnostic is emitted per malformed construct and every
+//!    loop guarantees forward progress (no infinite loops).
+//!
+//! Representation decisions (agreed with Lead / broadcast to the team):
+//!  * `@print(...)`  → `ast.Expr.builtin{ .name = "@print" }` (name includes `@`).
+//!  * `error.NAME`   → `ast.Expr.ident{ .name = "error.NAME" }` (checker uses
+//!    the `"error."` prefix).
+//!  * `match` `else` and `_` patterns → `ast.Pattern.wildcard`.
+//!  * `Self` → `TypeRef.named{ .name = "Self" }`; `dyn Shape` →
+//!    `TypeRef.named{ .name = "dyn Shape" }`.
+//!  * `.variant(bind)` → `Pattern.variant{ .binding = "bind" }`.
+//!  * `unsafe { ... }` → `ast.Expr.unsafe_block`; top-level `#![unsafe]` sets
+//!    `ast.File.is_unsafe`. Other `#![...]` file attributes are ignored.
+//!  * Array literal `[3]i32{...}` / `[_]i32{...}` → `ast.Expr.array_lit`;
+//!    `[N]T` type → `TypeRef.array`, `[_]T` → `TypeRef.inferred_array`.
+//!
+//! Diagnostics: E0104 = expected token / malformed construct; E0105 = expected
+//! expression (and "M1 does not support X" for parsed-but-unsupported syntax).
+//! Lexical diagnostics (E0101–E0103) come from `lexer.zig`.
+//!
+//! Known gaps (documented, no silent acceptance):
+//!  * Generic *enum/interface* declarations (`enum Option<T>`) cannot be
+//!    represented by the M1 AST (`EnumDecl`/`InterfaceDecl` have no generics);
+//!    the parser reports E0104 and drops the parameter list.
+//!  * `#[attr(args)]` arguments are not representable in `FnDecl.attrs`
+//!    (`[]const []const u8` holds names only); the arguments are parsed and
+//!    dropped. Attributes on non-`fn` items are dropped likewise.
+//!  * `[N]T` requires a literal integer length (`ast.TypeRef.Array.len = u64`).
+//!  * Struct-literal syntax is not attempted where it is ambiguous with a block:
+//!    the iterable of `for x in <expr> {` and the subject of `match <expr> {`
+//!    (parenthesise to use a struct literal there).
+//!
+//! OWNER: frontend teammate.
 
 const std = @import("std");
 const token = @import("token.zig");
@@ -8,18 +54,3239 @@ const ast = @import("ast.zig");
 const diag = @import("diag.zig");
 const lexer = @import("lexer.zig");
 
-pub fn parseFile(alloc: std.mem.Allocator, source: []const u8, diags: *diag.DiagBag) !ast.File {
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
+
+/// Tokenize + parse `source`. On syntax errors the returned `ast.File` is a
+/// best-effort partial tree; callers must check `diags.hasErrors()`.
+pub const ParseError = error{ ParseError, OutOfMemory };
+
+pub fn parseFile(alloc: std.mem.Allocator, source: []const u8, diags: *diag.DiagBag) ParseError!ast.File {
     const toks = try lexer.tokenize(alloc, source, diags);
     return parseTokens(alloc, toks, diags);
 }
 
-pub fn parseTokens(alloc: std.mem.Allocator, toks: []const token.Token, diags: *diag.DiagBag) !ast.File {
-    _ = alloc;
-    _ = toks;
-    _ = diags;
-    return error.NotImplemented;
+/// Parse an existing token stream (contract used by the pipeline/tests).
+pub fn parseTokens(alloc: std.mem.Allocator, toks: []const token.Token, diags: *diag.DiagBag) ParseError!ast.File {
+    const filtered = try filterTokens(alloc, toks);
+    var p = Parser{ .alloc = alloc, .toks = filtered, .diags = diags };
+    return p.parseUnit();
 }
 
-test "parser stub compiles" {
-    try std.testing.expect(true);
+/// Drop comment tokens; turn a multi-line block comment into a synthetic
+/// newline token (comments are otherwise pure trivia). Ensures a trailing EOF.
+fn filterTokens(alloc: std.mem.Allocator, toks: []const token.Token) ParseError![]token.Token {
+    var list = std.ArrayList(token.Token).init(alloc);
+    var saw_eof = false;
+    for (toks) |t| {
+        switch (t.tag) {
+            .line_comment, .doc_comment => {},
+            .block_comment => {
+                if (std.mem.indexOfScalar(u8, t.text, '\n')) |idx| {
+                    var nl_line = t.line;
+                    var k: usize = 0;
+                    while (k < idx) : (k += 1) {
+                        if (t.text[k] == '\n') nl_line += 1;
+                    }
+                    try list.append(.{
+                        .tag = .newline,
+                        .text = t.text[idx .. idx + 1],
+                        .line = nl_line,
+                        .col = 1,
+                        .offset = t.offset +| @as(u32, @intCast(idx)),
+                    });
+                }
+            },
+            .eof => {
+                try list.append(t);
+                saw_eof = true;
+                break;
+            },
+            else => try list.append(t),
+        }
+    }
+    if (!saw_eof) {
+        const last = if (list.items.len > 0) list.items[list.items.len - 1] else token.Token{
+            .tag = .eof,
+            .text = "",
+            .line = 1,
+            .col = 1,
+            .offset = 0,
+        };
+        try list.append(.{ .tag = .eof, .text = "", .line = last.line, .col = last.col, .offset = last.offset });
+    }
+    return list.toOwnedSlice();
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn spanOf(t: token.Token) diag.Span {
+    return .{ .line = t.line, .col = t.col, .len = @intCast(@max(t.text.len, 1)) };
+}
+
+fn describe(t: token.Token) []const u8 {
+    return switch (t.tag) {
+        .eof => "end of file",
+        .newline => "newline",
+        .string_lit => "string literal",
+        .char_lit => "char literal",
+        .int_lit => "integer literal",
+        .float_lit => "float literal",
+        .ident => "identifier",
+        else => if (t.text.len > 0) t.text else @tagName(t.tag),
+    };
+}
+
+fn tagDesc(tag: token.Tag) []const u8 {
+    return switch (tag) {
+        .l_paren => "'('",
+        .r_paren => "')'",
+        .l_brace => "'{'",
+        .r_brace => "'}'",
+        .l_bracket => "'['",
+        .r_bracket => "']'",
+        .comma => "','",
+        .colon => "':'",
+        .semicolon => "';'",
+        .dot => "'.'",
+        .pipe => "'|'",
+        .eq => "'='",
+        .arrow => "'->'",
+        .fat_arrow => "'=>'",
+        .lt => "'<'",
+        .gt => "'>'",
+        .kw_in => "'in'",
+        .kw_for => "'for'",
+        .kw_fn => "'fn'",
+        .kw_as => "'as'",
+        else => @tagName(tag),
+    };
+}
+
+fn assignOpOf(t: token.Token) ?ast.AssignOp {
+    return switch (t.tag) {
+        .eq => .assign,
+        .plus_eq => .add,
+        .minus_eq => .sub,
+        .star_eq => .mul,
+        .slash_eq => .div,
+        .percent_eq => .mod,
+        .amp_eq => .bit_and,
+        .pipe_eq => .bit_or,
+        .caret_eq => .bit_xor,
+        .lt_lt_eq => .shl,
+        .gt_gt_eq => .shr,
+        else => null,
+    };
+}
+
+fn visOf(pub_: bool) ast.Visibility {
+    return if (pub_) .public else .private;
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+const Parser = struct {
+    alloc: std.mem.Allocator,
+    toks: []const token.Token,
+    i: usize = 0,
+    diags: *diag.DiagBag,
+    /// True when a newline terminates statements (inside blocks / top level).
+    nl_sig: bool = true,
+    /// Extra `>` logically available from a split `>>` type-argument closer.
+    pending_gt: u8 = 0,
+    /// One-token pushback used to split `>=` / `>>=` in type-argument lists.
+    pushback: ?token.Token = null,
+    /// False while parsing a `for` iterable / `match` subject, where `ident {`
+    /// must be a block, not a struct literal.
+    allow_struct_init: bool = true,
+
+    // ---- token access ------------------------------------------------------
+
+    fn cur(self: *const Parser) token.Token {
+        if (self.pushback) |t| return t;
+        return self.toks[self.i];
+    }
+
+    fn peekRaw(self: *const Parser, n: usize) token.Token {
+        if (self.pushback != null) {
+            if (n == 0) return self.pushback.?;
+            const j = @min(self.i + n - 1, self.toks.len - 1);
+            return self.toks[j];
+        }
+        const j = @min(self.i + n, self.toks.len - 1);
+        return self.toks[j];
+    }
+
+    fn at(self: *const Parser, tag: token.Tag) bool {
+        return self.cur().tag == tag;
+    }
+
+    fn bump(self: *Parser) void {
+        if (self.pushback != null) {
+            self.pushback = null;
+            return;
+        }
+        if (self.i < self.toks.len and self.toks[self.i].tag != .eof) self.i += 1;
+    }
+
+    fn advance(self: *Parser) token.Token {
+        const t = self.cur();
+        self.bump();
+        return t;
+    }
+
+    fn eat(self: *Parser, tag: token.Tag) bool {
+        if (!self.at(tag)) return false;
+        self.bump();
+        return true;
+    }
+
+    /// Skip newlines only when they are trivia (inside `()`/`[]`/`<>`).
+    fn skipNl(self: *Parser) void {
+        if (self.nl_sig) return;
+        while (self.at(.newline)) self.bump();
+    }
+
+    fn skipNewlines(self: *Parser) void {
+        while (self.at(.newline)) self.bump();
+    }
+
+    /// Skip statement separators: newlines and stray semicolons.
+    fn skipSeparators(self: *Parser) void {
+        while (true) {
+            switch (self.cur().tag) {
+                .newline, .semicolon => self.bump(),
+                else => return,
+            }
+        }
+    }
+
+    // ---- diagnostics / spans ----------------------------------------------
+
+    fn errf(self: *Parser, code: []const u8, span: diag.Span, comptime fmt: []const u8, args: anytype) ParseError!void {
+        try self.diags.errf(code, span, fmt, args);
+    }
+
+    /// Span from `start` to the last consumed token.
+    fn sp(self: *const Parser, start: token.Token) diag.Span {
+        const last = blk: {
+            if (self.pushback != null) {
+                break :blk if (self.i > 0) self.toks[self.i - 1] else start;
+            }
+            break :blk if (self.i > 0) self.toks[self.i - 1] else start;
+        };
+        return diag.Span.merge(spanOf(start), spanOf(last));
+    }
+
+    fn expect(self: *Parser, tag: token.Tag) ParseError!token.Token {
+        self.skipNl();
+        if (self.at(tag)) return self.advance();
+        try self.errf("E0104", spanOf(self.cur()), "expected {s}, found '{s}'", .{ tagDesc(tag), describe(self.cur()) });
+        return error.ParseError;
+    }
+
+    fn expectIdent(self: *Parser, what: []const u8) ParseError![]const u8 {
+        self.skipNl();
+        const t = self.cur();
+        if (t.tag == .ident) {
+            self.bump();
+            return t.text;
+        }
+        try self.errf("E0104", spanOf(t), "expected {s}, found '{s}'", .{ what, describe(t) });
+        return error.ParseError;
+    }
+
+    fn expectLt(self: *Parser) ParseError!void {
+        self.skipNl();
+        if (self.at(.lt)) {
+            self.bump();
+            return;
+        }
+        try self.errf("E0104", spanOf(self.cur()), "expected '<', found '{s}'", .{describe(self.cur())});
+        return error.ParseError;
+    }
+
+    /// Consume one `>` of a type-argument list, splitting `>>`, `>=`, `>>=` as
+    /// needed (nested generics such as `Map<str, List<i32>>`).
+    fn expectTypeGt(self: *Parser) ParseError!void {
+        self.skipNl();
+        if (self.pending_gt > 0) {
+            self.pending_gt -= 1;
+            return;
+        }
+        const t = self.cur();
+        switch (t.tag) {
+            .gt => self.bump(),
+            .gt_gt => {
+                self.bump();
+                self.pending_gt = 1;
+            },
+            .gt_eq => {
+                self.bump();
+                self.pushback = .{ .tag = .eq, .text = t.text[1..2], .line = t.line, .col = t.col + 1, .offset = t.offset + 1 };
+            },
+            .gt_gt_eq => {
+                self.bump();
+                self.pending_gt = 1;
+                self.pushback = .{ .tag = .eq, .text = t.text[2..3], .line = t.line, .col = t.col + 2, .offset = t.offset + 2 };
+            },
+            else => {
+                try self.errf("E0104", spanOf(t), "expected '>', found '{s}'", .{describe(t)});
+                return error.ParseError;
+            },
+        }
+    }
+
+    // ---- node constructors -------------------------------------------------
+
+    fn mkExpr(self: *Parser, node: ast.Expr) ParseError!*ast.Expr {
+        const p = try self.alloc.create(ast.Expr);
+        p.* = node;
+        return p;
+    }
+
+    fn mkStmt(self: *Parser, node: ast.Stmt) ParseError!*ast.Stmt {
+        const p = try self.alloc.create(ast.Stmt);
+        p.* = node;
+        return p;
+    }
+
+    fn mkType(self: *Parser, node: ast.TypeRef) ParseError!*ast.TypeRef {
+        const p = try self.alloc.create(ast.TypeRef);
+        p.* = node;
+        return p;
+    }
+
+    // -----------------------------------------------------------------------
+    // Compilation unit
+    // -----------------------------------------------------------------------
+
+    fn parseUnit(self: *Parser) ParseError!ast.File {
+        const start = self.cur();
+        var imports = std.ArrayList(ast.ImportDecl).init(self.alloc);
+        var items = std.ArrayList(ast.Item).init(self.alloc);
+        var module_name: []const u8 = "";
+        var is_unsafe = false;
+
+        // `#![attr]` file attributes (only at the top).
+        while (self.at(.hash)) {
+            const save = self.i;
+            self.bump(); // '#'
+            if (!self.at(.bang)) {
+                self.i = save;
+                break;
+            }
+            self.bump(); // '!'
+            if (!self.at(.l_bracket)) {
+                try self.errf("E0104", spanOf(self.cur()), "expected '[' after '#!' in file attribute", .{});
+                self.recoverToItemBoundary();
+                continue;
+            }
+            self.bump(); // '['
+            if (self.at(.kw_unsafe) or (self.at(.ident) and std.mem.eql(u8, self.cur().text, "unsafe"))) {
+                is_unsafe = true;
+            }
+            var depth: usize = 1;
+            while (!self.at(.eof)) {
+                if (self.at(.l_bracket)) depth += 1;
+                if (self.at(.r_bracket)) {
+                    depth -= 1;
+                    self.bump();
+                    if (depth == 0) break;
+                    continue;
+                }
+                self.bump();
+            }
+            self.skipNewlines();
+        }
+
+        // Preamble: `module` and `import` declarations.
+        while (!self.at(.eof)) {
+            self.skipNewlines();
+            if (self.at(.eof)) break;
+            if (self.at(.kw_module)) {
+                const save = self.i;
+                self.bump();
+                module_name = self.parseDottedName() catch {
+                    self.recoverToItemBoundary();
+                    if (self.i == save) self.bump();
+                    continue;
+                };
+                try self.endTopLevel();
+                continue;
+            }
+            if (self.at(.kw_import)) {
+                const save = self.i;
+                const imp = self.parseImport() catch {
+                    self.recoverToItemBoundary();
+                    if (self.i == save) self.bump();
+                    continue;
+                };
+                try imports.append(imp);
+                try self.endTopLevel();
+                continue;
+            }
+            break;
+        }
+
+        // Items.
+        while (!self.at(.eof)) {
+            self.skipNewlines();
+            if (self.at(.eof)) break;
+            if (self.at(.kw_import)) {
+                const save = self.i;
+                const imp = self.parseImport() catch {
+                    self.recoverToItemBoundary();
+                    if (self.i == save) self.bump();
+                    continue;
+                };
+                try imports.append(imp);
+                try self.endTopLevel();
+                continue;
+            }
+            const save = self.i;
+            const item = self.parseItem() catch {
+                self.recoverToItemBoundary();
+                if (self.i == save) self.bump();
+                continue;
+            };
+            try items.append(item);
+            try self.endTopLevel();
+        }
+
+        return ast.File{
+            .module = module_name,
+            .is_unsafe = is_unsafe,
+            .imports = try imports.toOwnedSlice(),
+            .items = try items.toOwnedSlice(),
+            .span = self.sp(start),
+        };
+    }
+
+    fn endTopLevel(self: *Parser) ParseError!void {
+        if (self.eat(.semicolon)) return;
+        if (self.at(.newline)) {
+            self.bump();
+            return;
+        }
+        if (self.at(.eof)) return;
+        try self.errf("E0104", spanOf(self.cur()), "expected newline after top-level declaration, found '{s}'", .{describe(self.cur())});
+        self.recoverToItemBoundary();
+    }
+
+    fn parseDottedName(self: *Parser) ParseError![]const u8 {
+        self.skipNl();
+        if (self.cur().tag != .ident) {
+            try self.errf("E0104", spanOf(self.cur()), "expected name, found '{s}'", .{describe(self.cur())});
+            return error.ParseError;
+        }
+        var buf = std.ArrayList(u8).init(self.alloc);
+        try buf.appendSlice(self.advance().text);
+        while (self.at(.dot) and self.peekRaw(1).tag == .ident) {
+            self.bump();
+            try buf.append('.');
+            try buf.appendSlice(self.advance().text);
+        }
+        return buf.toOwnedSlice();
+    }
+
+    fn parseImport(self: *Parser) ParseError!ast.ImportDecl {
+        const start = self.advance(); // `import`
+        const module = try self.parseDottedName();
+        var alias: ?[]const u8 = null;
+        if (self.eat(.kw_as)) alias = try self.expectIdent("import alias");
+        return .{ .module = module, .alias = alias, .span = self.sp(start) };
+    }
+
+    // -----------------------------------------------------------------------
+    // Items
+    // -----------------------------------------------------------------------
+
+    fn parseAttrs(self: *Parser) ParseError![]const []const u8 {
+        var list = std.ArrayList([]const u8).init(self.alloc);
+        while (self.at(.hash)) {
+            const save = self.i;
+            self.bump(); // '#'
+            if (!self.at(.l_bracket)) {
+                self.i = save;
+                break;
+            }
+            self.bump(); // '['
+            self.skipNl();
+            var name: []const u8 = "";
+            const t = self.cur();
+            if (t.tag == .ident or t.tag.isKeyword()) {
+                name = t.text;
+                self.bump();
+            } else {
+                try self.errf("E0104", spanOf(t), "expected attribute name, found '{s}'", .{describe(t)});
+            }
+            // Skip attribute arguments up to the matching `]`.
+            var depth: usize = 1;
+            while (depth > 0 and !self.at(.eof)) {
+                if (self.at(.l_bracket)) depth += 1;
+                if (self.at(.r_bracket)) {
+                    depth -= 1;
+                    self.bump();
+                    continue;
+                }
+                self.bump();
+            }
+            try list.append(name);
+            self.skipNewlines();
+        }
+        return list.toOwnedSlice();
+    }
+
+    fn parseItem(self: *Parser) ParseError!ast.Item {
+        const start = self.cur();
+        const attrs = try self.parseAttrs();
+        var pub_ = false;
+        if (self.eat(.kw_pub)) pub_ = true;
+        const visibility = visOf(pub_);
+        if (self.at(.kw_extern)) {
+            self.bump();
+            if (!self.at(.kw_fn)) {
+                try self.errf("E0104", spanOf(self.cur()), "expected 'fn' after 'extern', found '{s}'", .{describe(self.cur())});
+                return error.ParseError;
+            }
+            return .{ .fn_decl = try self.parseFnDecl(start, visibility, true, attrs, false) };
+        }
+        switch (self.cur().tag) {
+            .kw_fn => return .{ .fn_decl = try self.parseFnDecl(start, visibility, false, attrs, true) },
+            .kw_struct, .kw_class => return .{ .struct_decl = try self.parseStructDecl(start, visibility) },
+            .kw_enum => return .{ .enum_decl = try self.parseEnumDecl(start, visibility) },
+            .kw_interface => return .{ .interface_decl = try self.parseInterfaceDecl(start, visibility) },
+            .kw_impl => return .{ .impl_decl = try self.parseImplDecl(start) },
+            .kw_const => return .{ .const_decl = try self.parseConstDecl(start, visibility) },
+            else => {
+                try self.errf("E0104", spanOf(self.cur()), "expected top-level declaration (fn/struct/class/enum/interface/impl/const), found '{s}'", .{describe(self.cur())});
+                return error.ParseError;
+            },
+        }
+    }
+
+    fn parseFnDecl(
+        self: *Parser,
+        start: token.Token,
+        visibility: ast.Visibility,
+        is_extern: bool,
+        attrs: []const []const u8,
+        body_required: bool,
+    ) ParseError!*ast.FnDecl {
+        _ = try self.expect(.kw_fn);
+        const name = try self.expectIdent("function name");
+        var generics: []const ast.GenericParam = &.{};
+        if (self.at(.lt)) generics = try self.parseGenericParams();
+        const params = try self.parseParams();
+        var ret: ?*ast.TypeRef = null;
+        if (self.eat(.arrow)) ret = try self.parseType();
+        var body: ?*ast.Block = null;
+        if (self.at(.l_brace)) {
+            body = try self.parseBlock();
+        } else if (body_required) {
+            try self.errf("E0104", spanOf(self.cur()), "expected function body '{{', found '{s}'", .{describe(self.cur())});
+            return error.ParseError;
+        }
+        const decl = try self.alloc.create(ast.FnDecl);
+        decl.* = .{
+            .name = name,
+            .params = params,
+            .ret = ret,
+            .body = body,
+            .visibility = visibility,
+            .generics = generics,
+            .is_extern = is_extern,
+            .attrs = attrs,
+            .span = self.sp(start),
+        };
+        return decl;
+    }
+
+    fn parseGenericParams(self: *Parser) ParseError![]const ast.GenericParam {
+        const old = self.nl_sig;
+        self.nl_sig = false;
+        defer self.nl_sig = old;
+        try self.expectLt();
+        var list = std.ArrayList(ast.GenericParam).init(self.alloc);
+        while (true) {
+            self.skipNl();
+            const name = try self.expectIdent("generic parameter name");
+            var constraints = std.ArrayList([]const u8).init(self.alloc);
+            if (self.eat(.colon)) {
+                try constraints.append(try self.expectIdent("generic constraint name"));
+                while (self.eat(.plus)) try constraints.append(try self.expectIdent("generic constraint name"));
+            }
+            try list.append(.{ .name = name, .constraints = try constraints.toOwnedSlice() });
+            self.skipNl();
+            if (self.eat(.comma)) continue;
+            break;
+        }
+        try self.expectTypeGt();
+        return list.toOwnedSlice();
+    }
+
+    fn parseParams(self: *Parser) ParseError![]const ast.Param {
+        const old = self.nl_sig;
+        self.nl_sig = false;
+        defer self.nl_sig = old;
+        _ = try self.expect(.l_paren);
+        var list = std.ArrayList(ast.Param).init(self.alloc);
+        while (true) {
+            self.skipNl();
+            if (self.at(.r_paren)) break;
+            const start = self.cur();
+            const is_mut = self.eat(.kw_mut);
+            var name: []const u8 = "";
+            var is_self = false;
+            if (self.at(.kw_self)) {
+                is_self = true;
+                name = "self";
+                self.bump();
+            } else {
+                name = try self.expectIdent("parameter name");
+            }
+            _ = try self.expect(.colon);
+            const ty = try self.parseType();
+            try list.append(.{
+                .name = name,
+                .ty = ty,
+                .is_mut = is_mut,
+                .is_self = is_self,
+                .span = self.sp(start),
+            });
+            self.skipNl();
+            if (self.eat(.comma)) continue;
+            break;
+        }
+        _ = try self.expect(.r_paren);
+        return list.toOwnedSlice();
+    }
+
+    fn parseStructDecl(self: *Parser, start: token.Token, visibility: ast.Visibility) ParseError!*ast.StructDecl {
+        const kind_tok = self.advance(); // `struct` / `class`
+        const kind: ast.AggregateKind = if (kind_tok.tag == .kw_class) .class else .struct_;
+        const name = try self.expectIdent("struct/class name");
+        var generics: []const ast.GenericParam = &.{};
+        if (self.at(.lt)) generics = try self.parseGenericParams();
+        _ = try self.expect(.l_brace);
+        const old = self.nl_sig;
+        self.nl_sig = true;
+        defer self.nl_sig = old;
+        var fields = std.ArrayList(ast.FieldDecl).init(self.alloc);
+        var methods = std.ArrayList(*ast.FnDecl).init(self.alloc);
+        while (true) {
+            self.skipSeparators();
+            if (self.at(.r_brace) or self.at(.eof)) break;
+            const save = self.i;
+            const member_start = self.cur();
+            const member_vis = if (self.eat(.kw_pub)) ast.Visibility.public else ast.Visibility.private;
+            if (self.at(.kw_fn)) {
+                const f = self.parseFnDecl(member_start, member_vis, false, &.{}, true) catch {
+                    self.recoverToMemberBoundary();
+                    if (self.i == save) self.bump();
+                    continue;
+                };
+                try methods.append(f);
+            } else if (self.at(.ident)) {
+                const fname = self.advance().text;
+                if (!self.at(.colon)) {
+                    try self.errf("E0104", spanOf(self.cur()), "expected ':' after field name '{s}'", .{fname});
+                    self.recoverToMemberBoundary();
+                    if (self.i == save) self.bump();
+                    continue;
+                }
+                self.bump(); // ':'
+                const ty = self.parseType() catch {
+                    self.recoverToMemberBoundary();
+                    if (self.i == save) self.bump();
+                    continue;
+                };
+                try fields.append(.{ .name = fname, .ty = ty, .visibility = member_vis, .span = self.sp(member_start) });
+            } else {
+                try self.errf("E0104", spanOf(self.cur()), "expected field or method in struct body, found '{s}'", .{describe(self.cur())});
+                self.recoverToMemberBoundary();
+                if (self.i == save) self.bump();
+                continue;
+            }
+            self.finishMember();
+            if (self.i == save) self.bump();
+        }
+        _ = try self.expect(.r_brace);
+        const decl = try self.alloc.create(ast.StructDecl);
+        decl.* = .{
+            .kind = kind,
+            .name = name,
+            .visibility = visibility,
+            .generics = generics,
+            .fields = try fields.toOwnedSlice(),
+            .methods = try methods.toOwnedSlice(),
+            .span = self.sp(start),
+        };
+        return decl;
+    }
+
+    fn parseEnumDecl(self: *Parser, start: token.Token, visibility: ast.Visibility) ParseError!*ast.EnumDecl {
+        self.bump(); // `enum`
+        const name = try self.expectIdent("enum name");
+        if (self.at(.lt)) {
+            // AST gap: EnumDecl has no generics field (reported to Lead).
+            try self.errf("E0104", spanOf(self.cur()), "generic enum declarations are not representable in the M1 AST", .{});
+            _ = try self.parseGenericParams();
+        }
+        _ = try self.expect(.l_brace);
+        const old = self.nl_sig;
+        self.nl_sig = true;
+        defer self.nl_sig = old;
+        var variants = std.ArrayList(ast.EnumVariant).init(self.alloc);
+        while (true) {
+            self.skipSeparators();
+            if (self.at(.r_brace) or self.at(.eof)) break;
+            const save = self.i;
+            const vstart = self.cur();
+            const vname = self.expectIdent("enum variant name") catch {
+                self.recoverToMemberBoundary();
+                if (self.i == save) self.bump();
+                continue;
+            };
+            var payload: ?*ast.TypeRef = null;
+            if (self.at(.l_paren)) {
+                self.bump();
+                payload = self.parseType() catch {
+                    self.recoverToMemberBoundary();
+                    if (self.i == save) self.bump();
+                    continue;
+                };
+                _ = try self.expect(.r_paren);
+            }
+            try variants.append(.{ .name = vname, .payload = payload, .span = self.sp(vstart) });
+            self.finishMember();
+            if (self.i == save) self.bump();
+        }
+        _ = try self.expect(.r_brace);
+        const decl = try self.alloc.create(ast.EnumDecl);
+        decl.* = .{
+            .name = name,
+            .visibility = visibility,
+            .variants = try variants.toOwnedSlice(),
+            .span = self.sp(start),
+        };
+        return decl;
+    }
+
+    fn parseInterfaceDecl(self: *Parser, start: token.Token, visibility: ast.Visibility) ParseError!*ast.InterfaceDecl {
+        self.bump(); // `interface`
+        const name = try self.expectIdent("interface name");
+        if (self.at(.lt)) {
+            try self.errf("E0104", spanOf(self.cur()), "generic interface declarations are not representable in the M1 AST", .{});
+            _ = try self.parseGenericParams();
+        }
+        _ = try self.expect(.l_brace);
+        const old = self.nl_sig;
+        self.nl_sig = true;
+        defer self.nl_sig = old;
+        var methods = std.ArrayList(*ast.FnDecl).init(self.alloc);
+        while (true) {
+            self.skipSeparators();
+            if (self.at(.r_brace) or self.at(.eof)) break;
+            const save = self.i;
+            const member_start = self.cur();
+            _ = self.eat(.kw_pub);
+            if (self.at(.kw_fn)) {
+                const f = self.parseFnDecl(member_start, .public, false, &.{}, false) catch {
+                    self.recoverToMemberBoundary();
+                    if (self.i == save) self.bump();
+                    continue;
+                };
+                try methods.append(f);
+            } else {
+                try self.errf("E0104", spanOf(self.cur()), "expected 'fn' in interface body, found '{s}'", .{describe(self.cur())});
+                self.recoverToMemberBoundary();
+                if (self.i == save) self.bump();
+                continue;
+            }
+            self.finishMember();
+            if (self.i == save) self.bump();
+        }
+        _ = try self.expect(.r_brace);
+        const decl = try self.alloc.create(ast.InterfaceDecl);
+        decl.* = .{
+            .name = name,
+            .visibility = visibility,
+            .methods = try methods.toOwnedSlice(),
+            .span = self.sp(start),
+        };
+        return decl;
+    }
+
+    fn parseImplDecl(self: *Parser, start: token.Token) ParseError!*ast.ImplDecl {
+        self.bump(); // `impl`
+        const iface = try self.expectIdent("interface name");
+        _ = try self.expect(.kw_for);
+        const target = try self.expectIdent("target type name");
+        _ = try self.expect(.l_brace);
+        const old = self.nl_sig;
+        self.nl_sig = true;
+        defer self.nl_sig = old;
+        var methods = std.ArrayList(*ast.FnDecl).init(self.alloc);
+        while (true) {
+            self.skipSeparators();
+            if (self.at(.r_brace) or self.at(.eof)) break;
+            const save = self.i;
+            const member_start = self.cur();
+            _ = self.eat(.kw_pub);
+            if (self.at(.kw_fn)) {
+                const f = self.parseFnDecl(member_start, .public, false, &.{}, true) catch {
+                    self.recoverToMemberBoundary();
+                    if (self.i == save) self.bump();
+                    continue;
+                };
+                try methods.append(f);
+            } else {
+                try self.errf("E0104", spanOf(self.cur()), "expected 'fn' in impl body, found '{s}'", .{describe(self.cur())});
+                self.recoverToMemberBoundary();
+                if (self.i == save) self.bump();
+                continue;
+            }
+            self.finishMember();
+            if (self.i == save) self.bump();
+        }
+        _ = try self.expect(.r_brace);
+        const decl = try self.alloc.create(ast.ImplDecl);
+        decl.* = .{
+            .interface = iface,
+            .target = target,
+            .methods = try methods.toOwnedSlice(),
+            .span = self.sp(start),
+        };
+        return decl;
+    }
+
+    fn parseConstDecl(self: *Parser, start: token.Token, visibility: ast.Visibility) ParseError!*ast.ConstDecl {
+        self.bump(); // `const`
+        const name = try self.expectIdent("constant name");
+        var ty: ?*ast.TypeRef = null;
+        if (self.eat(.colon)) ty = try self.parseType();
+        _ = try self.expect(.eq);
+        const value = try self.parseExpr();
+        const decl = try self.alloc.create(ast.ConstDecl);
+        decl.* = .{
+            .name = name,
+            .ty = ty,
+            .value = value,
+            .visibility = visibility,
+            .span = self.sp(start),
+        };
+        return decl;
+    }
+
+    // -----------------------------------------------------------------------
+    // Types
+    // -----------------------------------------------------------------------
+
+    fn parseType(self: *Parser) ParseError!*ast.TypeRef {
+        self.skipNl();
+        const t = self.cur();
+        switch (t.tag) {
+            .l_bracket => {
+                const old = self.nl_sig;
+                self.nl_sig = false;
+                defer self.nl_sig = old;
+                self.bump(); // '['
+                self.skipNl();
+                if (self.at(.star)) {
+                    self.bump();
+                    _ = try self.expect(.r_bracket);
+                    const elem = try self.parseType();
+                    return self.mkType(.{ .many_ptr = elem });
+                }
+                if (self.at(.r_bracket)) {
+                    self.bump();
+                    const elem = try self.parseType();
+                    return self.mkType(.{ .slice = elem });
+                }
+                if (self.at(.ident) and std.mem.eql(u8, self.cur().text, "_")) {
+                    self.bump();
+                    _ = try self.expect(.r_bracket);
+                    const elem = try self.parseType();
+                    return self.mkType(.{ .inferred_array = elem });
+                }
+                if (self.at(.int_lit)) {
+                    const len_tok = self.advance();
+                    const len = try self.parseArrayLen(len_tok);
+                    _ = try self.expect(.r_bracket);
+                    const elem = try self.parseType();
+                    return self.mkType(.{ .array = .{ .len = len, .elem = elem } });
+                }
+                try self.errf("E0104", spanOf(self.cur()), "expected array length, '_', '*', or ']' in type, found '{s}'", .{describe(self.cur())});
+                return error.ParseError;
+            },
+            .question => {
+                self.bump();
+                const child = try self.parseType();
+                return self.mkType(.{ .optional = child });
+            },
+            .bang => {
+                self.bump();
+                const child = try self.parseType();
+                return self.mkType(.{ .error_union = child });
+            },
+            .amp => {
+                self.bump();
+                const mutable = self.eat(.kw_mut);
+                const child = try self.parseType();
+                return self.mkType(.{ .ptr = .{ .child = child, .mutable = mutable } });
+            },
+            .star => {
+                self.bump();
+                const mutable = self.eat(.kw_mut);
+                const child = try self.parseType();
+                return self.mkType(.{ .raw_ptr = .{ .child = child, .mutable = mutable } });
+            },
+            .kw_fn => {
+                self.bump();
+                const old = self.nl_sig;
+                self.nl_sig = false;
+                defer self.nl_sig = old;
+                _ = try self.expect(.l_paren);
+                var params = std.ArrayList(*ast.TypeRef).init(self.alloc);
+                while (true) {
+                    self.skipNl();
+                    if (self.at(.r_paren)) break;
+                    try params.append(try self.parseType());
+                    self.skipNl();
+                    if (self.eat(.comma)) continue;
+                    break;
+                }
+                _ = try self.expect(.r_paren);
+                var ret: ?*ast.TypeRef = null;
+                if (self.eat(.arrow)) ret = try self.parseType();
+                return self.mkType(.{ .func = .{ .params = try params.toOwnedSlice(), .ret = ret } });
+            },
+            .kw_self_type => {
+                self.bump();
+                return self.mkType(.{ .named = .{ .name = "Self" } });
+            },
+            .kw_dyn => {
+                self.bump();
+                const inner = try self.parseType();
+                const inner_name: []const u8 = switch (inner.*) {
+                    .named => |n| n.name,
+                    else => "<type>",
+                };
+                const full = try std.fmt.allocPrint(self.alloc, "dyn {s}", .{inner_name});
+                return self.mkType(.{ .named = .{ .name = full } });
+            },
+            .ident => {
+                var name = self.advance().text;
+                while (self.at(.dot) and self.peekRaw(1).tag == .ident) {
+                    self.bump();
+                    const part = self.advance().text;
+                    name = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ name, part });
+                }
+                var args: []const *ast.TypeRef = &.{};
+                if (self.at(.lt)) args = try self.parseTypeArgs();
+                return self.mkType(.{ .named = .{ .name = name, .args = args } });
+            },
+            else => {
+                try self.errf("E0104", spanOf(t), "expected type, found '{s}'", .{describe(t)});
+                return error.ParseError;
+            },
+        }
+    }
+
+    fn parseTypeArgs(self: *Parser) ParseError![]const *ast.TypeRef {
+        const old = self.nl_sig;
+        self.nl_sig = false;
+        defer self.nl_sig = old;
+        try self.expectLt();
+        var args = std.ArrayList(*ast.TypeRef).init(self.alloc);
+        while (true) {
+            self.skipNl();
+            if (self.pending_gt > 0 or self.at(.gt) or self.at(.gt_gt) or self.at(.gt_eq) or self.at(.gt_gt_eq)) break;
+            try args.append(try self.parseType());
+            self.skipNl();
+            if (self.eat(.comma)) continue;
+            break;
+        }
+        try self.expectTypeGt();
+        return args.toOwnedSlice();
+    }
+
+    fn parseArrayLen(self: *Parser, t: token.Token) ParseError!u64 {
+        var buf: [72]u8 = undefined;
+        const nt = try self.numericText(t, &buf);
+        return std.fmt.parseInt(u64, nt.digits, nt.base) catch {
+            try self.errf("E0103", spanOf(t), "array length literal is out of range or malformed", .{});
+            return error.ParseError;
+        };
+    }
+
+    const NumText = struct { digits: []const u8, base: u8 };
+
+    fn numericText(self: *Parser, t: token.Token, buf: *[72]u8) ParseError!NumText {
+        var n: usize = 0;
+        for (t.text) |c| {
+            if (c == '_') continue;
+            if (n >= buf.len) {
+                try self.errf("E0103", spanOf(t), "numeric literal is too long", .{});
+                return error.ParseError;
+            }
+            buf[n] = c;
+            n += 1;
+        }
+        var s: []const u8 = buf[0..n];
+        var base: u8 = 10;
+        if (s.len >= 2 and s[0] == '0') {
+            switch (s[1]) {
+                'x', 'X' => {
+                    base = 16;
+                    s = s[2..];
+                },
+                'b', 'B' => {
+                    base = 2;
+                    s = s[2..];
+                },
+                'o', 'O' => {
+                    base = 8;
+                    s = s[2..];
+                },
+                else => {},
+            }
+        }
+        return .{ .digits = s, .base = base };
+    }
+
+    // -----------------------------------------------------------------------
+    // Statements & blocks
+    // -----------------------------------------------------------------------
+
+    fn parseBlock(self: *Parser) ParseError!*ast.Block {
+        const start = self.cur();
+        const old = self.nl_sig;
+        self.nl_sig = true;
+        defer self.nl_sig = old;
+        _ = try self.expect(.l_brace);
+        var stmts = std.ArrayList(*ast.Stmt).init(self.alloc);
+        var tail: ?*ast.Expr = null;
+        var last_had_semicolon = true;
+        while (true) {
+            self.skipSeparators();
+            if (self.at(.r_brace) or self.at(.eof)) break;
+            const save = self.i;
+            const s = self.parseStatement() catch {
+                self.recoverToStmtBoundary();
+                last_had_semicolon = true;
+                if (self.i == save) self.bump();
+                continue;
+            };
+            last_had_semicolon = try self.finishStatement();
+            try stmts.append(s);
+            if (self.i == save) self.bump();
+        }
+        // Block tail: last expression statement not terminated by an explicit `;`.
+        if (!last_had_semicolon and stmts.items.len > 0) {
+            const last = stmts.items[stmts.items.len - 1];
+            if (last.* == .expr_stmt) {
+                tail = last.expr_stmt.expr;
+                _ = stmts.pop();
+            }
+        }
+        const block_span = self.sp(start);
+        _ = try self.expect(.r_brace);
+        const p = try self.alloc.create(ast.Block);
+        p.* = .{ .stmts = try stmts.toOwnedSlice(), .tail = tail, .span = block_span };
+        return p;
+    }
+
+    /// Ends a statement; returns true when terminated by an explicit `;`.
+    fn finishStatement(self: *Parser) ParseError!bool {
+        if (self.eat(.semicolon)) return true;
+        if (self.at(.newline)) {
+            self.bump();
+            return false;
+        }
+        if (self.at(.r_brace) or self.at(.eof)) return false;
+        try self.errf("E0104", spanOf(self.cur()), "expected newline or ';' after statement, found '{s}'", .{describe(self.cur())});
+        self.recoverToStmtBoundary();
+        return false;
+    }
+
+    fn finishMember(self: *Parser) void {
+        if (self.eat(.comma)) return;
+        if (self.eat(.semicolon)) return;
+        if (self.at(.newline)) {
+            self.bump();
+            return;
+        }
+        if (self.at(.r_brace) or self.at(.eof)) return;
+        self.errf("E0104", spanOf(self.cur()), "expected newline, ',' or '}}' after member, found '{s}'", .{describe(self.cur())}) catch {};
+        self.recoverToMemberBoundary();
+    }
+
+    fn parseStatement(self: *Parser) ParseError!*ast.Stmt {
+        self.skipNl();
+        const t = self.cur();
+        switch (t.tag) {
+            .kw_let, .kw_var => return self.parseLetStmt(),
+            .kw_return => {
+                self.bump();
+                var value: ?*ast.Expr = null;
+                if (!self.atStatementEnd()) value = try self.parseExpr();
+                return self.mkStmt(.{ .return_stmt = .{ .value = value, .span = self.sp(t) } });
+            },
+            .kw_break => {
+                self.bump();
+                return self.mkStmt(.{ .break_stmt = .{ .span = spanOf(t) } });
+            },
+            .kw_continue => {
+                self.bump();
+                return self.mkStmt(.{ .continue_stmt = .{ .span = spanOf(t) } });
+            },
+            .kw_defer => {
+                self.bump();
+                const inner = try self.parseStatement();
+                return self.mkStmt(.{ .defer_stmt = .{ .body = inner, .span = self.sp(t) } });
+            },
+            .kw_while => return self.parseWhileStmt(),
+            .kw_for => return self.parseForStmt(),
+            .l_brace => {
+                const blk = try self.parseBlock();
+                return self.mkStmt(.{ .block_stmt = .{ .block = blk, .span = blk.span } });
+            },
+            else => {
+                const expr = try self.parseExpr();
+                if (assignOpOf(self.cur())) |op| {
+                    self.bump();
+                    const value = try self.parseExpr();
+                    return self.mkStmt(.{
+                        .assign = .{
+                            .target = expr,
+                            .op = op,
+                            .value = value,
+                            .span = diag.Span.merge(ast.exprSpan(expr), ast.exprSpan(value)),
+                        },
+                    });
+                }
+                return self.mkStmt(.{ .expr_stmt = .{ .expr = expr, .span = ast.exprSpan(expr) } });
+            },
+        }
+    }
+
+    fn atStatementEnd(self: *const Parser) bool {
+        return switch (self.cur().tag) {
+            .newline, .semicolon, .r_brace, .eof => true,
+            else => false,
+        };
+    }
+
+    fn parseLetStmt(self: *Parser) ParseError!*ast.Stmt {
+        const start = self.advance(); // `let` / `var`
+        const is_var = start.tag == .kw_var;
+        const name = try self.expectIdent(if (is_var) "variable name" else "binding name");
+        var ty: ?*ast.TypeRef = null;
+        if (self.eat(.colon)) ty = try self.parseType();
+        var init: ?*ast.Expr = null;
+        if (self.eat(.eq)) {
+            self.skipNl();
+            init = try self.parseExpr();
+        }
+        return self.mkStmt(.{
+            .let_decl = .{
+                .name = name,
+                .ty = ty,
+                .init = init,
+                .is_var = is_var,
+                .span = self.sp(start),
+            },
+        });
+    }
+
+    fn parseWhileStmt(self: *Parser) ParseError!*ast.Stmt {
+        const start = self.advance(); // `while`
+        var cond: *ast.Expr = undefined;
+        {
+            const old = self.nl_sig;
+            self.nl_sig = false;
+            defer self.nl_sig = old;
+            const old_struct = self.allow_struct_init;
+            self.allow_struct_init = true;
+            defer self.allow_struct_init = old_struct;
+            _ = try self.expect(.l_paren);
+            cond = try self.parseExpr();
+            self.skipNl();
+            _ = try self.expect(.r_paren);
+        }
+        const body = try self.parseBlock();
+        return self.mkStmt(.{ .while_stmt = .{ .cond = cond, .body = body, .span = self.sp(start) } });
+    }
+
+    fn parseForStmt(self: *Parser) ParseError!*ast.Stmt {
+        const start = self.advance(); // `for`
+        const binding = try self.expectIdent("loop binding name");
+        _ = try self.expect(.kw_in);
+        const old_struct = self.allow_struct_init;
+        self.allow_struct_init = false;
+        const iter = self.parseExpr() catch |e| {
+            self.allow_struct_init = old_struct;
+            return e;
+        };
+        self.allow_struct_init = old_struct;
+        const body = try self.parseBlock();
+        return self.mkStmt(.{
+            .for_stmt = .{ .binding = binding, .iter = iter, .body = body, .span = self.sp(start) },
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Expressions (precedence climbing, lowest to highest per docs §6)
+    // -----------------------------------------------------------------------
+
+    fn parseExpr(self: *Parser) ParseError!*ast.Expr {
+        self.skipNl();
+        return self.parseCatch();
+    }
+
+    fn parseCatch(self: *Parser) ParseError!*ast.Expr {
+        var e = try self.parseOrelse();
+        while (true) {
+            self.skipNl();
+            if (!self.at(.kw_catch)) break;
+            self.bump();
+            var binding: ?[]const u8 = null;
+            if (self.eat(.pipe)) {
+                binding = try self.expectIdent("catch error binding");
+                _ = try self.expect(.pipe);
+            }
+            self.skipNl();
+            const handler = if (self.at(.l_brace)) blk: {
+                const b = try self.parseBlock();
+                break :blk try self.mkExpr(.{ .block = b });
+            } else try self.parseCatch();
+            e = try self.mkExpr(.{
+                .catch_expr = .{
+                    .operand = e,
+                    .binding = binding,
+                    .handler = handler,
+                    .span = diag.Span.merge(ast.exprSpan(e), ast.exprSpan(handler)),
+                },
+            });
+        }
+        return e;
+    }
+
+    fn parseOrelse(self: *Parser) ParseError!*ast.Expr {
+        var e = try self.parseOr();
+        while (true) {
+            self.skipNl();
+            if (!self.at(.kw_orelse)) break;
+            self.bump();
+            const rhs = try self.parseOr();
+            e = try self.mkExpr(.{
+                .orelse_expr = .{ .operand = e, .fallback = rhs, .span = diag.Span.merge(ast.exprSpan(e), ast.exprSpan(rhs)) },
+            });
+        }
+        return e;
+    }
+
+    fn parseOr(self: *Parser) ParseError!*ast.Expr {
+        var e = try self.parseAnd();
+        while (true) {
+            self.skipNl();
+            if (!self.at(.kw_or)) break;
+            self.bump();
+            const rhs = try self.parseAnd();
+            e = try self.mkExpr(.{
+                .binary = .{ .op = .or_, .lhs = e, .rhs = rhs, .span = diag.Span.merge(ast.exprSpan(e), ast.exprSpan(rhs)) },
+            });
+        }
+        return e;
+    }
+
+    fn parseAnd(self: *Parser) ParseError!*ast.Expr {
+        var e = try self.parseComparison();
+        while (true) {
+            self.skipNl();
+            if (!self.at(.kw_and)) break;
+            self.bump();
+            const rhs = try self.parseComparison();
+            e = try self.mkExpr(.{
+                .binary = .{ .op = .and_, .lhs = e, .rhs = rhs, .span = diag.Span.merge(ast.exprSpan(e), ast.exprSpan(rhs)) },
+            });
+        }
+        return e;
+    }
+
+    fn parseComparison(self: *Parser) ParseError!*ast.Expr {
+        var e = try self.parseBitOr();
+        while (true) {
+            self.skipNl();
+            const op: ast.BinaryOp = switch (self.cur().tag) {
+                .eq_eq => .eq,
+                .bang_eq => .ne,
+                .lt => .lt,
+                .lt_eq => .le,
+                .gt => .gt,
+                .gt_eq => .ge,
+                else => break,
+            };
+            self.bump();
+            const rhs = try self.parseBitOr();
+            e = try self.mkExpr(.{
+                .binary = .{ .op = op, .lhs = e, .rhs = rhs, .span = diag.Span.merge(ast.exprSpan(e), ast.exprSpan(rhs)) },
+            });
+        }
+        return e;
+    }
+
+    fn parseBitOr(self: *Parser) ParseError!*ast.Expr {
+        var e = try self.parseBitXor();
+        while (true) {
+            self.skipNl();
+            if (!self.at(.pipe)) break;
+            self.bump();
+            const rhs = try self.parseBitXor();
+            e = try self.mkExpr(.{
+                .binary = .{ .op = .bit_or, .lhs = e, .rhs = rhs, .span = diag.Span.merge(ast.exprSpan(e), ast.exprSpan(rhs)) },
+            });
+        }
+        return e;
+    }
+
+    fn parseBitXor(self: *Parser) ParseError!*ast.Expr {
+        var e = try self.parseBitAnd();
+        while (true) {
+            self.skipNl();
+            if (!self.at(.caret)) break;
+            self.bump();
+            const rhs = try self.parseBitAnd();
+            e = try self.mkExpr(.{
+                .binary = .{ .op = .bit_xor, .lhs = e, .rhs = rhs, .span = diag.Span.merge(ast.exprSpan(e), ast.exprSpan(rhs)) },
+            });
+        }
+        return e;
+    }
+
+    fn parseBitAnd(self: *Parser) ParseError!*ast.Expr {
+        var e = try self.parseShift();
+        while (true) {
+            self.skipNl();
+            if (!self.at(.amp)) break;
+            self.bump();
+            const rhs = try self.parseShift();
+            e = try self.mkExpr(.{
+                .binary = .{ .op = .bit_and, .lhs = e, .rhs = rhs, .span = diag.Span.merge(ast.exprSpan(e), ast.exprSpan(rhs)) },
+            });
+        }
+        return e;
+    }
+
+    fn parseShift(self: *Parser) ParseError!*ast.Expr {
+        var e = try self.parseAdd();
+        while (true) {
+            self.skipNl();
+            const op: ast.BinaryOp = switch (self.cur().tag) {
+                .lt_lt => .shl,
+                .gt_gt => .shr,
+                else => break,
+            };
+            self.bump();
+            const rhs = try self.parseAdd();
+            e = try self.mkExpr(.{
+                .binary = .{ .op = op, .lhs = e, .rhs = rhs, .span = diag.Span.merge(ast.exprSpan(e), ast.exprSpan(rhs)) },
+            });
+        }
+        return e;
+    }
+
+    fn parseAdd(self: *Parser) ParseError!*ast.Expr {
+        var e = try self.parseMul();
+        while (true) {
+            self.skipNl();
+            const op: ast.BinaryOp = switch (self.cur().tag) {
+                .plus => .add,
+                .minus => .sub,
+                else => break,
+            };
+            self.bump();
+            const rhs = try self.parseMul();
+            e = try self.mkExpr(.{
+                .binary = .{ .op = op, .lhs = e, .rhs = rhs, .span = diag.Span.merge(ast.exprSpan(e), ast.exprSpan(rhs)) },
+            });
+        }
+        return e;
+    }
+
+    fn parseMul(self: *Parser) ParseError!*ast.Expr {
+        var e = try self.parseUnary();
+        while (true) {
+            self.skipNl();
+            const op: ast.BinaryOp = switch (self.cur().tag) {
+                .star => .mul,
+                .slash => .div,
+                .percent => .mod,
+                else => break,
+            };
+            self.bump();
+            const rhs = try self.parseUnary();
+            e = try self.mkExpr(.{
+                .binary = .{ .op = op, .lhs = e, .rhs = rhs, .span = diag.Span.merge(ast.exprSpan(e), ast.exprSpan(rhs)) },
+            });
+        }
+        return e;
+    }
+
+    fn parseUnary(self: *Parser) ParseError!*ast.Expr {
+        self.skipNl();
+        const t = self.cur();
+        switch (t.tag) {
+            .minus => {
+                self.bump();
+                const operand = try self.parseUnary();
+                return self.mkExpr(.{ .unary = .{ .op = .neg, .operand = operand, .span = diag.Span.merge(spanOf(t), ast.exprSpan(operand)) } });
+            },
+            .kw_not => {
+                self.bump();
+                const operand = try self.parseUnary();
+                return self.mkExpr(.{ .unary = .{ .op = .not, .operand = operand, .span = diag.Span.merge(spanOf(t), ast.exprSpan(operand)) } });
+            },
+            .tilde => {
+                self.bump();
+                const operand = try self.parseUnary();
+                return self.mkExpr(.{ .unary = .{ .op = .bit_not, .operand = operand, .span = diag.Span.merge(spanOf(t), ast.exprSpan(operand)) } });
+            },
+            .amp => {
+                self.bump();
+                const op: ast.UnaryOp = if (self.eat(.kw_mut)) .addr_of_mut else .addr_of;
+                const operand = try self.parseUnary();
+                return self.mkExpr(.{ .unary = .{ .op = op, .operand = operand, .span = diag.Span.merge(spanOf(t), ast.exprSpan(operand)) } });
+            },
+            .star => {
+                self.bump();
+                const operand = try self.parseUnary();
+                return self.mkExpr(.{ .unary = .{ .op = .deref, .operand = operand, .span = diag.Span.merge(spanOf(t), ast.exprSpan(operand)) } });
+            },
+            .kw_try => return self.parseTryExpr(),
+            .kw_async, .kw_await, .kw_scope, .kw_detach, .kw_comptime => {
+                try self.errf("E0105", spanOf(t), "'{s}' is not supported in M1", .{t.text});
+                self.bump();
+                return self.parseUnary();
+            },
+            else => {},
+        }
+        return self.parsePostfix();
+    }
+
+    fn parseTryExpr(self: *Parser) ParseError!*ast.Expr {
+        const start = self.advance(); // `try`
+        self.skipNl();
+        if (self.at(.l_brace)) {
+            const blk = try self.parseBlock();
+            return self.mkExpr(.{ .try_block = .{ .block = blk, .error_set = null, .span = self.sp(start) } });
+        }
+        // `try ErrSet { ... }` (error-set form: parsed, semantics deferred to M2)
+        if (self.cur().tag == .ident and self.peekRaw(1).tag == .l_brace) {
+            const err_set = self.advance().text;
+            const blk = try self.parseBlock();
+            return self.mkExpr(.{ .try_block = .{ .block = blk, .error_set = err_set, .span = self.sp(start) } });
+        }
+        const operand = try self.parseUnary();
+        return self.mkExpr(.{
+            .try_expr = .{ .operand = operand, .span = diag.Span.merge(spanOf(start), ast.exprSpan(operand)) },
+        });
+    }
+
+    fn parsePostfix(self: *Parser) ParseError!*ast.Expr {
+        var e = try self.parsePrimary();
+        while (true) {
+            self.skipNl();
+            switch (self.cur().tag) {
+                .dot_question => {
+                    const q = self.cur();
+                    self.bump();
+                    e = try self.mkExpr(.{ .unwrap = .{ .operand = e, .span = diag.Span.merge(ast.exprSpan(e), spanOf(q)) } });
+                },
+                .dot => {
+                    self.bump();
+                    const name = try self.expectIdent("field name");
+                    e = try self.mkExpr(.{
+                        .field = .{ .obj = e, .name = name, .span = diag.Span.merge(ast.exprSpan(e), self.sp(self.toks[self.i - 1])) },
+                    });
+                },
+                .l_paren => {
+                    const args = try self.parseCallArgs();
+                    var span = ast.exprSpan(e);
+                    if (args.len > 0) span = diag.Span.merge(span, ast.exprSpan(args[args.len - 1]));
+                    e = try self.mkExpr(.{ .call = .{ .callee = e, .args = args, .span = span } });
+                },
+                .l_bracket => {
+                    e = try self.parseIndexOrSlice(e);
+                },
+                .kw_as => {
+                    self.bump();
+                    const ty = try self.parseType();
+                    e = try self.mkExpr(.{
+                        .cast = .{ .operand = e, .ty = ty, .span = diag.Span.merge(ast.exprSpan(e), self.sp(self.toks[self.i - 1])) },
+                    });
+                },
+                else => break,
+            }
+        }
+        return e;
+    }
+
+    fn parseCallArgs(self: *Parser) ParseError![]const *ast.Expr {
+        const old = self.nl_sig;
+        self.nl_sig = false;
+        defer self.nl_sig = old;
+        const old_struct = self.allow_struct_init;
+        self.allow_struct_init = true;
+        defer self.allow_struct_init = old_struct;
+        _ = try self.expect(.l_paren);
+        var args = std.ArrayList(*ast.Expr).init(self.alloc);
+        while (true) {
+            self.skipNl();
+            if (self.at(.r_paren) or self.at(.eof)) break;
+            try args.append(try self.parseExpr());
+            self.skipNl();
+            if (self.eat(.comma)) continue;
+            break;
+        }
+        _ = try self.expect(.r_paren);
+        return args.toOwnedSlice();
+    }
+
+    fn parseIndexOrSlice(self: *Parser, obj: *ast.Expr) ParseError!*ast.Expr {
+        const old = self.nl_sig;
+        self.nl_sig = false;
+        defer self.nl_sig = old;
+        const old_struct = self.allow_struct_init;
+        self.allow_struct_init = true;
+        defer self.allow_struct_init = old_struct;
+        _ = try self.expect(.l_bracket);
+        self.skipNl();
+        if (self.at(.dot_dot)) {
+            self.bump();
+            var end: ?*ast.Expr = null;
+            if (!self.at(.r_bracket)) end = try self.parseExpr();
+            _ = try self.expect(.r_bracket);
+            return self.mkExpr(.{
+                .slice_expr = .{
+                    .obj = obj,
+                    .start = null,
+                    .end = end,
+                    .span = diag.Span.merge(ast.exprSpan(obj), self.sp(self.toks[self.i - 1])),
+                },
+            });
+        }
+        const start = try self.parseExpr();
+        self.skipNl();
+        if (self.at(.dot_dot)) {
+            self.bump();
+            var end: ?*ast.Expr = null;
+            if (!self.at(.r_bracket)) end = try self.parseExpr();
+            _ = try self.expect(.r_bracket);
+            return self.mkExpr(.{
+                .slice_expr = .{
+                    .obj = obj,
+                    .start = start,
+                    .end = end,
+                    .span = diag.Span.merge(ast.exprSpan(obj), self.sp(self.toks[self.i - 1])),
+                },
+            });
+        }
+        _ = try self.expect(.r_bracket);
+        return self.mkExpr(.{
+            .index = .{
+                .obj = obj,
+                .index = start,
+                .span = diag.Span.merge(ast.exprSpan(obj), self.sp(self.toks[self.i - 1])),
+            },
+        });
+    }
+
+    fn parsePrimary(self: *Parser) ParseError!*ast.Expr {
+        self.skipNl();
+        const t = self.cur();
+        switch (t.tag) {
+            .int_lit => {
+                self.bump();
+                return self.mkExpr(.{ .int_lit = .{ .text = t.text, .span = spanOf(t) } });
+            },
+            .float_lit => {
+                self.bump();
+                return self.mkExpr(.{ .float_lit = .{ .text = t.text, .span = spanOf(t) } });
+            },
+            .string_lit => {
+                self.bump();
+                const decoded = try lexer.decodeStringLiteral(self.alloc, t.text);
+                return self.mkExpr(.{ .string_lit = .{ .text = decoded, .span = spanOf(t) } });
+            },
+            .char_lit => {
+                self.bump();
+                return self.mkExpr(.{ .char_lit = .{ .value = lexer.decodeCharLiteral(t.text), .span = spanOf(t) } });
+            },
+            .kw_true, .kw_false => {
+                self.bump();
+                return self.mkExpr(.{ .bool_lit = .{ .value = t.tag == .kw_true, .span = spanOf(t) } });
+            },
+            .kw_null => {
+                self.bump();
+                return self.mkExpr(.{ .null_lit = .{ .span = spanOf(t) } });
+            },
+            .kw_self => {
+                self.bump();
+                return self.mkExpr(.{ .self_ref = .{ .span = spanOf(t) } });
+            },
+            .ident => return self.parseIdentPrimary(),
+            .l_paren => return self.parseParenExpr(),
+            .l_brace => {
+                const blk = try self.parseBlock();
+                return self.mkExpr(.{ .block = blk });
+            },
+            .l_bracket => return self.parseArrayLiteral(),
+            .dot => return self.parseEnumLit(),
+            .at => return self.parseBuiltin(),
+            .kw_if => return self.parseIfExpr(),
+            .kw_match => return self.parseMatchExpr(),
+            .kw_unsafe => {
+                self.bump();
+                const blk = try self.parseBlock();
+                return self.mkExpr(.{ .unsafe_block = .{ .block = blk, .span = diag.Span.merge(spanOf(t), blk.span) } });
+            },
+            .kw_try => return self.parseTryExpr(),
+            else => {
+                try self.errf("E0105", spanOf(t), "expected expression, found '{s}'", .{describe(t)});
+                return error.ParseError;
+            },
+        }
+    }
+
+    fn parseParenExpr(self: *Parser) ParseError!*ast.Expr {
+        const old = self.nl_sig;
+        self.nl_sig = false;
+        defer self.nl_sig = old;
+        const old_struct = self.allow_struct_init;
+        self.allow_struct_init = true;
+        defer self.allow_struct_init = old_struct;
+        _ = try self.expect(.l_paren);
+        const inner = try self.parseExpr();
+        self.skipNl();
+        _ = try self.expect(.r_paren);
+        return inner;
+    }
+
+    fn parseIdentPrimary(self: *Parser) ParseError!*ast.Expr {
+        const t = self.advance();
+        const name = t.text;
+        // `error.NAME` — represented as ident "error.NAME" (team convention).
+        if (std.mem.eql(u8, name, "error") and self.at(.dot)) {
+            self.bump(); // '.'
+            const err_name = try self.expectIdent("error name");
+            const joined = try std.fmt.allocPrint(self.alloc, "error.{s}", .{err_name});
+            return self.mkExpr(.{
+                .ident = .{ .name = joined, .span = self.sp(t) },
+            });
+        }
+        if (self.allow_struct_init and self.at(.l_brace) and self.looksLikeStructInit()) {
+            return self.parseStructInit(t, name);
+        }
+        return self.mkExpr(.{ .ident = .{ .name = name, .span = spanOf(t) } });
+    }
+
+    /// `{` is already current. Distinguish `Type { field: ... }` from a block.
+    fn looksLikeStructInit(self: *const Parser) bool {
+        var k: usize = 1;
+        while (k < 16) : (k += 1) {
+            const p = self.peekRaw(k);
+            switch (p.tag) {
+                .newline => continue,
+                .r_brace => return true,
+                .ident => {
+                    var k2 = k + 1;
+                    while (k2 < k + 16) : (k2 += 1) {
+                        const q = self.peekRaw(k2);
+                        if (q.tag == .newline) continue;
+                        return q.tag == .colon;
+                    }
+                    return false;
+                },
+                .eof => return false,
+                else => return false,
+            }
+        }
+        return false;
+    }
+
+    fn parseStructInit(self: *Parser, start: token.Token, type_name: []const u8) ParseError!*ast.Expr {
+        const old = self.nl_sig;
+        self.nl_sig = true;
+        defer self.nl_sig = old;
+        _ = try self.expect(.l_brace);
+        var fields = std.ArrayList(ast.FieldInit).init(self.alloc);
+        while (true) {
+            self.skipSeparators();
+            if (self.at(.r_brace) or self.at(.eof)) break;
+            const fstart = self.cur();
+            const fname = self.expectIdent("field name") catch {
+                self.recoverToMemberBoundary();
+                continue;
+            };
+            _ = try self.expect(.colon);
+            const value = self.parseExpr() catch {
+                self.recoverToMemberBoundary();
+                continue;
+            };
+            try fields.append(.{ .name = fname, .value = value, .span = self.sp(fstart) });
+            if (self.eat(.comma)) continue;
+            if (self.at(.newline)) {
+                self.bump();
+                continue;
+            }
+            if (self.at(.r_brace) or self.at(.eof)) break;
+            try self.errf("E0104", spanOf(self.cur()), "expected ',' or newline between struct fields, found '{s}'", .{describe(self.cur())});
+            self.recoverToMemberBoundary();
+        }
+        const span_end = self.sp(start);
+        _ = try self.expect(.r_brace);
+        return self.mkExpr(.{ .struct_init = .{
+            .type_name = type_name,
+            .fields = try fields.toOwnedSlice(),
+            .span = span_end,
+        } });
+    }
+
+    fn parseEnumLit(self: *Parser) ParseError!*ast.Expr {
+        const dot = self.advance(); // '.'
+        const variant_name = try self.expectIdent("variant name");
+        var payload: ?*ast.Expr = null;
+        var span = self.sp(dot);
+        if (self.at(.l_paren)) {
+            const old = self.nl_sig;
+            self.nl_sig = false;
+            defer self.nl_sig = old;
+            self.bump(); // '('
+            payload = try self.parseExpr();
+            self.skipNl();
+            _ = try self.expect(.r_paren);
+            span = diag.Span.merge(span, ast.exprSpan(payload.?));
+        }
+        return self.mkExpr(.{ .enum_lit = .{ .name = variant_name, .payload = payload, .span = span } });
+    }
+
+    fn parseBuiltin(self: *Parser) ParseError!*ast.Expr {
+        const at_tok = self.advance(); // '@'
+        self.skipNl();
+        if (self.cur().tag != .ident) {
+            try self.errf("E0104", spanOf(self.cur()), "expected builtin name after '@', found '{s}'", .{describe(self.cur())});
+            return error.ParseError;
+        }
+        const name_tok = self.advance();
+        const name = try std.fmt.allocPrint(self.alloc, "@{s}", .{name_tok.text});
+        if (!self.at(.l_paren)) {
+            try self.errf("E0104", spanOf(self.cur()), "expected '(' after builtin name '{s}', found '{s}'", .{ name, describe(self.cur()) });
+            return error.ParseError;
+        }
+        const args = try self.parseCallArgs();
+        return self.mkExpr(.{
+            .builtin = .{
+                .name = name,
+                .args = args,
+                .span = diag.Span.merge(spanOf(at_tok), self.sp(self.toks[self.i - 1])),
+            },
+        });
+    }
+
+    fn parseIfExpr(self: *Parser) ParseError!*ast.Expr {
+        const start = self.advance(); // `if`
+        var branches = std.ArrayList(ast.IfExpr.Branch).init(self.alloc);
+        var else_block: ?*ast.Block = null;
+        var first = true;
+        while (true) {
+            if (!first) {
+                if (!self.eat(.kw_if)) {
+                    try self.errf("E0104", spanOf(self.cur()), "expected 'if' after 'else', found '{s}'", .{describe(self.cur())});
+                    return error.ParseError;
+                }
+            }
+            first = false;
+            var cond: *ast.Expr = undefined;
+            {
+                const old = self.nl_sig;
+                self.nl_sig = false;
+                defer self.nl_sig = old;
+                const old_struct = self.allow_struct_init;
+                self.allow_struct_init = true;
+                defer self.allow_struct_init = old_struct;
+                _ = try self.expect(.l_paren);
+                cond = try self.parseExpr();
+                self.skipNl();
+                _ = try self.expect(.r_paren);
+            }
+            var capture: ?[]const u8 = null;
+            if (self.eat(.pipe)) {
+                capture = try self.expectIdent("optional capture binding");
+                _ = try self.expect(.pipe);
+            }
+            const then_block = try self.parseBlock();
+            try branches.append(.{ .cond = cond, .capture = capture, .then = then_block });
+            // Look for `else` (newlines before `else` allowed).
+            var found_else = false;
+            if (self.nl_sig) {
+                const save = self.i;
+                const save_pb = self.pushback;
+                self.skipNewlines();
+                if (self.at(.kw_else)) {
+                    found_else = true;
+                } else {
+                    self.i = save;
+                    self.pushback = save_pb;
+                }
+            } else {
+                self.skipNl();
+                found_else = self.at(.kw_else);
+            }
+            if (!found_else) break;
+            self.bump(); // `else`
+            if (self.at(.kw_if)) continue;
+            else_block = try self.parseBlock();
+            break;
+        }
+        const if_expr = try self.alloc.create(ast.IfExpr);
+        if_expr.* = .{
+            .branches = try branches.toOwnedSlice(),
+            .else_block = else_block,
+            .span = self.sp(start),
+        };
+        return self.mkExpr(.{ .if_expr = if_expr });
+    }
+
+    fn parseMatchExpr(self: *Parser) ParseError!*ast.Expr {
+        const start = self.advance(); // `match`
+        const old_struct = self.allow_struct_init;
+        self.allow_struct_init = false;
+        const subject = self.parseExpr() catch |e| {
+            self.allow_struct_init = old_struct;
+            return e;
+        };
+        self.allow_struct_init = old_struct;
+        _ = try self.expect(.l_brace);
+        const old = self.nl_sig;
+        self.nl_sig = true;
+        defer self.nl_sig = old;
+        var arms = std.ArrayList(ast.MatchExpr.Arm).init(self.alloc);
+        while (true) {
+            self.skipSeparators();
+            if (self.at(.r_brace) or self.at(.eof)) break;
+            const save = self.i;
+            const pat = self.parsePattern() catch {
+                self.recoverToMemberBoundary();
+                if (self.i == save) self.bump();
+                continue;
+            };
+            _ = self.expect(.fat_arrow) catch {
+                self.recoverToMemberBoundary();
+                if (self.i == save) self.bump();
+                continue;
+            };
+            const body = self.parseBlock() catch {
+                self.recoverToMemberBoundary();
+                if (self.i == save) self.bump();
+                continue;
+            };
+            try arms.append(.{ .pattern = pat, .body = body });
+            _ = self.eat(.comma);
+            if (self.i == save) self.bump();
+        }
+        const match_span = self.sp(start);
+        _ = try self.expect(.r_brace);
+        const m = try self.alloc.create(ast.MatchExpr);
+        m.* = .{ .subject = subject, .arms = try arms.toOwnedSlice(), .span = match_span };
+        return self.mkExpr(.{ .match_expr = m });
+    }
+
+    fn parsePattern(self: *Parser) ParseError!ast.Pattern {
+        self.skipNl();
+        const t = self.cur();
+        switch (t.tag) {
+            .dot => {
+                self.bump();
+                const name = try self.expectIdent("variant pattern name");
+                var binding: ?[]const u8 = null;
+                if (self.at(.l_paren)) {
+                    const old = self.nl_sig;
+                    self.nl_sig = false;
+                    defer self.nl_sig = old;
+                    self.bump();
+                    self.skipNl();
+                    if (self.cur().tag == .ident) {
+                        binding = self.cur().text;
+                        self.bump();
+                    } else if (self.at(.kw_mut)) {
+                        self.bump();
+                        if (self.cur().tag == .ident) {
+                            binding = self.cur().text;
+                            self.bump();
+                        }
+                    }
+                    self.skipNl();
+                    _ = try self.expect(.r_paren);
+                }
+                return .{ .variant = .{ .name = name, .binding = binding, .span = self.sp(t) } };
+            },
+            .kw_else => {
+                self.bump();
+                return .{ .wildcard = .{ .span = spanOf(t) } };
+            },
+            .ident => {
+                if (std.mem.eql(u8, t.text, "_")) {
+                    self.bump();
+                    return .{ .wildcard = .{ .span = spanOf(t) } };
+                }
+                self.bump();
+                return .{ .bind = .{ .name = t.text, .span = spanOf(t) } };
+            },
+            .kw_true, .kw_false => {
+                self.bump();
+                return .{ .bool_lit = .{ .value = t.tag == .kw_true, .span = spanOf(t) } };
+            },
+            .int_lit => {
+                self.bump();
+                var buf: [72]u8 = undefined;
+                const nt = try self.numericText(t, &buf);
+                const v = std.fmt.parseInt(i64, nt.digits, nt.base) catch {
+                    try self.errf("E0103", spanOf(t), "integer pattern is out of range", .{});
+                    return error.ParseError;
+                };
+                return .{ .int_lit = .{ .value = v, .span = spanOf(t) } };
+            },
+            .minus => {
+                self.bump();
+                self.skipNl();
+                const nt_tok = self.cur();
+                if (nt_tok.tag != .int_lit) {
+                    try self.errf("E0105", spanOf(nt_tok), "expected integer literal after '-' in pattern, found '{s}'", .{describe(nt_tok)});
+                    return error.ParseError;
+                }
+                self.bump();
+                var buf: [72]u8 = undefined;
+                const nt = try self.numericText(nt_tok, &buf);
+                const v = std.fmt.parseInt(i64, nt.digits, nt.base) catch {
+                    try self.errf("E0103", spanOf(nt_tok), "integer pattern is out of range", .{});
+                    return error.ParseError;
+                };
+                return .{ .int_lit = .{ .value = -v, .span = diag.Span.merge(spanOf(t), spanOf(nt_tok)) } };
+            },
+            .string_lit => {
+                self.bump();
+                const decoded = try lexer.decodeStringLiteral(self.alloc, t.text);
+                return .{ .string_lit = .{ .text = decoded, .span = spanOf(t) } };
+            },
+            .l_brace => {
+                // Block-arm syntax `{ pattern }` is not part of M1.
+                try self.errf("E0105", spanOf(t), "expected match pattern, found '{{'", .{});
+                return error.ParseError;
+            },
+            else => {
+                try self.errf("E0105", spanOf(t), "expected match pattern, found '{s}'", .{describe(t)});
+                return error.ParseError;
+            },
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Array literals `[N]T{...}` / `[_]T{...}` (contract v1.2)
+    // -----------------------------------------------------------------------
+
+    fn parseArrayLiteral(self: *Parser) ParseError!*ast.Expr {
+        const start = self.cur(); // '['
+        const old = self.nl_sig;
+        self.nl_sig = false;
+        defer self.nl_sig = old;
+        self.bump(); // '['
+        self.skipNl();
+        var ty: ?*ast.TypeRef = null;
+        if (self.at(.ident) and std.mem.eql(u8, self.cur().text, "_")) {
+            self.bump();
+            _ = try self.expect(.r_bracket);
+            const elem = self.parseType() catch {
+                try self.errf("E0105", spanOf(self.cur()), "expected element type after '[_]' in array literal", .{});
+                return error.ParseError;
+            };
+            ty = try self.mkType(.{ .inferred_array = elem });
+        } else if (self.at(.int_lit)) {
+            const len_tok = self.advance();
+            const len = try self.parseArrayLen(len_tok);
+            _ = try self.expect(.r_bracket);
+            const elem = self.parseType() catch {
+                try self.errf("E0105", spanOf(self.cur()), "expected element type after '[{d}]' in array literal", .{len});
+                return error.ParseError;
+            };
+            ty = try self.mkType(.{ .array = .{ .len = len, .elem = elem } });
+        } else {
+            try self.errf("E0105", spanOf(self.cur()), "expected 'N' or '_' after '[' in array literal, found '{s}'", .{describe(self.cur())});
+            return error.ParseError;
+        }
+        _ = try self.expect(.l_brace);
+        var elems = std.ArrayList(*ast.Expr).init(self.alloc);
+        while (true) {
+            self.skipNl();
+            if (self.at(.r_brace) or self.at(.eof)) break;
+            const elem = self.parseExpr() catch {
+                self.recoverToMemberBoundary();
+                break;
+            };
+            try elems.append(elem);
+            self.skipNl();
+            if (self.eat(.comma)) continue;
+            break;
+        }
+        self.skipNl();
+        const lit_span = self.sp(start);
+        _ = try self.expect(.r_brace);
+        return self.mkExpr(.{
+            .array_lit = .{ .ty = ty, .elems = try elems.toOwnedSlice(), .span = lit_span },
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Recovery
+    // -----------------------------------------------------------------------
+
+    fn recoverToStmtBoundary(self: *Parser) void {
+        if (self.at(.newline)) {
+            self.bump();
+            return;
+        }
+        if (self.at(.r_brace) or self.at(.eof)) return;
+        while (!self.at(.newline) and !self.at(.r_brace) and !self.at(.eof)) self.bump();
+        if (self.at(.newline)) self.bump();
+    }
+
+    fn recoverToMemberBoundary(self: *Parser) void {
+        if (self.at(.newline) or self.at(.comma) or self.at(.semicolon)) {
+            self.bump();
+            return;
+        }
+        if (self.at(.r_brace) or self.at(.eof)) return;
+        while (!self.at(.newline) and !self.at(.comma) and !self.at(.r_brace) and !self.at(.eof)) self.bump();
+        if (self.at(.newline) or self.at(.comma)) self.bump();
+    }
+
+    fn recoverToItemBoundary(self: *Parser) void {
+        var depth: usize = 0;
+        while (!self.at(.eof)) {
+            switch (self.cur().tag) {
+                .l_brace => depth += 1,
+                .r_brace => {
+                    if (depth == 0) {
+                        self.bump();
+                        return;
+                    }
+                    depth -= 1;
+                },
+                .newline => {
+                    if (depth == 0) {
+                        self.bump();
+                        return;
+                    }
+                },
+                else => {},
+            }
+            self.bump();
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn expectCodes(src: []const u8, expected: []const []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    _ = try parseFile(arena.allocator(), src, &bag);
+    var got = std.ArrayList([]const u8).init(testing.allocator);
+    defer got.deinit();
+    for (bag.items.items) |d| try got.append(d.code);
+    try testing.expectEqualSlices([]const u8, expected, got.items);
+}
+
+fn exprKind(e: *ast.Expr) []const u8 {
+    return switch (e.*) {
+        .int_lit => "int_lit",
+        .float_lit => "float_lit",
+        .string_lit => "string_lit",
+        .char_lit => "char_lit",
+        .bool_lit => "bool_lit",
+        .null_lit => "null_lit",
+        .ident => "ident",
+        .self_ref => "self_ref",
+        .field => "field",
+        .index => "index",
+        .slice_expr => "slice_expr",
+        .call => "call",
+        .unary => "unary",
+        .binary => "binary",
+        .struct_init => "struct_init",
+        .array_lit => "array_lit",
+        .enum_lit => "enum_lit",
+        .cast => "cast",
+        .try_expr => "try_expr",
+        .try_block => "try_block",
+        .catch_expr => "catch_expr",
+        .orelse_expr => "orelse_expr",
+        .unwrap => "unwrap",
+        .builtin => "builtin",
+        .if_expr => "if_expr",
+        .match_expr => "match_expr",
+        .block => "block",
+        .unsafe_block => "unsafe_block",
+    };
+}
+
+fn firstFn(file: ast.File) *ast.FnDecl {
+    for (file.items) |it| {
+        if (it == .fn_decl) return it.fn_decl;
+    }
+    unreachable;
+}
+
+// ---- §12 acceptance example -------------------------------------------------
+
+const example_program =
+    \\module main
+    \\
+    \\import std.io
+    \\import std.text
+    \\
+    \\struct Counter {
+    \\    value: i32
+    \\    fn add(self: &mut Counter, n: i32) -> void { self.value = self.value + n }
+    \\}
+    \\
+    \\fn safe_div(a: i32, b: i32) -> !i32 {
+    \\    if (b == 0) {
+    \\        return error.divide_by_zero
+    \\    }
+    \\    return a / b
+    \\}
+    \\
+    \\fn main() -> !void {
+    \\    var c = Counter { value: 0 }
+    \\    c.add(1)
+    \\    c.add(2)
+    \\    io.print_int(c.value as i64)
+    \\    io.newline()
+    \\
+    \\    let r = safe_div(10, 2) catch |e| {
+    \\        io.println("division failed")
+    \\        return
+    \\    }
+    \\    io.print_int(r as i64)
+    \\    io.newline()
+    \\
+    \\    let maybe = text.find("hello world", "wor")
+    \\    if (maybe) |idx| {
+    \\        io.print("found at ")
+    \\        io.print_int(idx as i64)
+    \\        io.newline()
+    \\    } else {
+    \\        io.println("not found")
+    \\    }
+    \\}
+    \\
+;
+
+test "parser: §12 acceptance example parses cleanly" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), example_program, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqualStrings("main", file.module);
+    try testing.expectEqual(@as(usize, 2), file.imports.len);
+    try testing.expectEqualStrings("std.io", file.imports[0].module);
+    try testing.expectEqualStrings("std.text", file.imports[1].module);
+    try testing.expectEqual(@as(usize, 3), file.items.len);
+    try testing.expect(file.items[0] == .struct_decl);
+    const counter = file.items[0].struct_decl;
+    try testing.expectEqualStrings("Counter", counter.name);
+    try testing.expectEqual(@as(usize, 1), counter.fields.len);
+    try testing.expectEqual(@as(usize, 1), counter.methods.len);
+    try testing.expectEqualStrings("add", counter.methods[0].name);
+    try testing.expectEqual(@as(usize, 2), counter.methods[0].params.len);
+    try testing.expect(counter.methods[0].params[0].is_self);
+    try testing.expect(counter.methods[0].params[0].ty.* == .ptr);
+    try testing.expect(counter.methods[0].params[0].ty.ptr.mutable);
+    const safe_div = file.items[1].fn_decl;
+    try testing.expectEqualStrings("safe_div", safe_div.name);
+    try testing.expect(safe_div.ret != null and safe_div.ret.?.* == .error_union);
+    const main_fn = file.items[2].fn_decl;
+    try testing.expectEqualStrings("main", main_fn.name);
+    try testing.expectEqual(@as(usize, 9), main_fn.body.?.stmts.len);
+    // `let r = safe_div(...) catch |e| {...}`
+    const let_r = main_fn.body.?.stmts[5];
+    try testing.expect(let_r.* == .let_decl);
+    const init_expr = let_r.let_decl.init.?;
+    try testing.expect(init_expr.* == .catch_expr);
+    try testing.expectEqualStrings("e", init_expr.catch_expr.binding.?);
+    // last expression statement is the block tail: if-capture
+    try testing.expect(main_fn.body.?.tail != null);
+    try testing.expect(main_fn.body.?.tail.?.* == .if_expr);
+    const ife = main_fn.body.?.tail.?.if_expr;
+    try testing.expect(ife.branches.len == 1);
+    try testing.expectEqualStrings("idx", ife.branches[0].capture.?);
+    try testing.expect(ife.else_block != null);
+    // First statement: var c = Counter { value: 0 }
+    const var_c = main_fn.body.?.stmts[0];
+    try testing.expect(var_c.* == .let_decl and var_c.let_decl.is_var);
+    try testing.expect(var_c.let_decl.init.?.* == .struct_init);
+}
+
+test "parser: dump §12 example (10-line structural dump)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), example_program, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    var out = std.ArrayList(u8).init(arena.allocator());
+    const w = out.writer();
+    try w.print("File module={s} imports={d} items={d}\n", .{ file.module, file.imports.len, file.items.len });
+    for (file.items) |it| {
+        switch (it) {
+            .fn_decl => |f| {
+                try w.print("  fn {s} params={d} ret={s} stmts={d}\n", .{
+                    f.name,                                                                   f.params.len,
+                    if (f.ret) |r| @tagName(@as(std.meta.Tag(ast.TypeRef), r.*)) else "void", if (f.body) |b| b.stmts.len else 0,
+                });
+                if (f.body) |b| {
+                    for (b.stmts) |s| {
+                        try w.print("    stmt {s}\n", .{@tagName(s.*)});
+                    }
+                }
+            },
+            .struct_decl => |s| try w.print("  struct {s} fields={d} methods={d}\n", .{ s.name, s.fields.len, s.methods.len }),
+            else => {},
+        }
+    }
+    if (file.items.len > 0 and file.items[0] == .struct_decl) {
+        for (file.items[0].struct_decl.methods) |m| {
+            try w.print("    method {s} self={any}\n", .{ m.name, m.params.len > 0 and m.params[0].is_self });
+        }
+    }
+    std.debug.print("\n--- AST dump (§12 example) ---\n{s}--- end dump ---\n", .{out.items});
+    try testing.expect(out.items.len > 100);
+}
+
+test "parser: empty file" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), "", &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 0), file.items.len);
+    try testing.expectEqualStrings("", file.module);
+}
+
+test "parser: module and imports with alias" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(),
+        \\module my.app
+        \\
+        \\import std.io
+        \\import std.text as txt
+        \\
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqualStrings("my.app", file.module);
+    try testing.expectEqual(@as(usize, 2), file.imports.len);
+    try testing.expectEqualStrings("std.io", file.imports[0].module);
+    try testing.expect(file.imports[0].alias == null);
+    try testing.expectEqualStrings("txt", file.imports[1].alias.?);
+}
+
+test "parser: function declaration with return type" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), "fn add(a: i32, b: i32) -> i32 { return a + b }", &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const f = firstFn(file);
+    try testing.expectEqualStrings("add", f.name);
+    try testing.expectEqual(@as(usize, 2), f.params.len);
+    try testing.expectEqual(@as(usize, 1), f.body.?.stmts.len);
+    try testing.expect(f.body.?.stmts[0].* == .return_stmt);
+    try testing.expect(f.body.?.stmts[0].return_stmt.value.?.* == .binary);
+}
+
+test "parser: pub + generics + doc comment" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\/// 返回最大值
+        \\pub fn find_max<T: Ordered, U>(items: []T) -> ?T { return null }
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const f = firstFn(file);
+    try testing.expectEqualStrings("find_max", f.name);
+    try testing.expectEqual(ast.Visibility.public, f.visibility);
+    try testing.expectEqual(@as(usize, 2), f.generics.len);
+    try testing.expectEqualStrings("T", f.generics[0].name);
+    try testing.expectEqualStrings("Ordered", f.generics[0].constraints[0]);
+    try testing.expect(f.ret.?.* == .optional);
+}
+
+test "parser: attrs #[test] and extern fn" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\#[test]
+        \\fn t() -> void { }
+        \\
+        \\extern fn strlen(s: str) -> usize
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 2), file.items.len);
+    const t = file.items[0].fn_decl;
+    try testing.expect(t.isTest());
+    const strlen = file.items[1].fn_decl;
+    try testing.expect(strlen.is_extern);
+    try testing.expect(strlen.body == null);
+}
+
+test "parser: struct fields + methods + pub visibility" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\pub struct Point {
+        \\    x: f64
+        \\    pub y: f64,
+        \\    fn norm(self: &Point) -> f64 { return self.x * self.x + self.y * self.y }
+        \\    fn move_by(self: &mut Point, dx: f64, dy: f64) -> void { self.x = self.x + dx }
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const s = file.items[0].struct_decl;
+    try testing.expectEqual(ast.AggregateKind.struct_, s.kind);
+    try testing.expectEqual(ast.Visibility.public, s.visibility);
+    try testing.expectEqual(@as(usize, 2), s.fields.len);
+    try testing.expectEqual(ast.Visibility.private, s.fields[0].visibility);
+    try testing.expectEqual(ast.Visibility.public, s.fields[1].visibility);
+    try testing.expectEqual(@as(usize, 2), s.methods.len);
+    try testing.expectEqualStrings("norm", s.methods[0].name);
+    try testing.expectEqualStrings("move_by", s.methods[1].name);
+}
+
+test "parser: class with drop method" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\class Buffer {
+        \\    ptr: [*]u8
+        \\    len: usize
+        \\    fn drop(self: &mut Buffer) -> void { }
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const s = file.items[0].struct_decl;
+    try testing.expectEqual(ast.AggregateKind.class, s.kind);
+    try testing.expectEqual(@as(usize, 2), s.fields.len);
+    try testing.expect(s.fields[0].ty.* == .many_ptr);
+}
+
+test "parser: enum variants and payloads" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\pub enum Op {
+        \\    add,
+        \\    sub
+        \\    number(i32),
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const e = file.items[0].enum_decl;
+    try testing.expectEqualStrings("Op", e.name);
+    try testing.expectEqual(ast.Visibility.public, e.visibility);
+    try testing.expectEqual(@as(usize, 3), e.variants.len);
+    try testing.expect(e.variants[2].payload != null);
+    try testing.expect(e.variants[2].payload.?.* == .named);
+}
+
+test "parser: interface + impl" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\interface Shape {
+        \\    fn area(self: &Self) -> f64
+        \\}
+        \\
+        \\impl Shape for Point {
+        \\    fn area(self: &Point) -> f64 { return 0.0 }
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 2), file.items.len);
+    const iface = file.items[0].interface_decl;
+    try testing.expectEqual(@as(usize, 1), iface.methods.len);
+    try testing.expect(iface.methods[0].body == null);
+    const im = file.items[1].impl_decl;
+    try testing.expectEqualStrings("Shape", im.interface);
+    try testing.expectEqualStrings("Point", im.target);
+    try testing.expectEqual(@as(usize, 1), im.methods.len);
+    try testing.expect(im.methods[0].body != null);
+}
+
+test "parser: const declaration" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(),
+        \\const MAX: usize = 1024
+        \\pub const NAME = "z"
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 2), file.items.len);
+    try testing.expect(file.items[0].const_decl.ty != null);
+    try testing.expectEqual(ast.Visibility.public, file.items[1].const_decl.visibility);
+    try testing.expect(file.items[1].const_decl.value.* == .string_lit);
+}
+
+test "parser: all type forms" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn types(
+        \\    a: i32, b: []u8, c: [4]u8, d: [*]u8,
+        \\    e: &i32, f: &mut i32, g: *i32, h: *mut i32,
+        \\    i: ?i32, j: !i32, k: !void, l: List<i32>,
+        \\    m: fn (i32, bool) -> void, n: [_]u8
+        \\) -> void { }
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const f = firstFn(file);
+    try testing.expectEqual(@as(usize, 14), f.params.len);
+    const tys = f.params;
+    try testing.expectEqualStrings("i32", tys[0].ty.named.name);
+    try testing.expect(tys[1].ty.* == .slice);
+    try testing.expect(tys[2].ty.* == .array and tys[2].ty.array.len == 4);
+    try testing.expect(tys[3].ty.* == .many_ptr);
+    try testing.expect(tys[4].ty.* == .ptr and !tys[4].ty.ptr.mutable);
+    try testing.expect(tys[5].ty.* == .ptr and tys[5].ty.ptr.mutable);
+    try testing.expect(tys[6].ty.* == .raw_ptr and !tys[6].ty.raw_ptr.mutable);
+    try testing.expect(tys[7].ty.* == .raw_ptr and tys[7].ty.raw_ptr.mutable);
+    try testing.expect(tys[8].ty.* == .optional);
+    try testing.expect(tys[9].ty.* == .error_union);
+    try testing.expect(tys[10].ty.* == .error_union and tys[10].ty.error_union.* == .named);
+    try testing.expect(tys[11].ty.* == .named and tys[11].ty.named.args.len == 1);
+    try testing.expect(tys[12].ty.* == .func and tys[12].ty.func.params.len == 2);
+    try testing.expect(tys[13].ty.* == .inferred_array);
+}
+
+test "parser: nested generic type args with >> split" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src = "fn f(a: Map<str, List<i32>>) -> void { }";
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const ty = firstFn(file).params[0].ty;
+    try testing.expect(ty.* == .named);
+    try testing.expectEqualStrings("Map", ty.named.name);
+    try testing.expectEqual(@as(usize, 2), ty.named.args.len);
+    const inner = ty.named.args[1];
+    try testing.expect(inner.* == .named);
+    try testing.expectEqualStrings("List", inner.named.name);
+    try testing.expectEqual(@as(usize, 1), inner.named.args.len);
+}
+
+test "parser: statements let/var/assign/compound" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let x = 1
+        \\    var y: i32 = 2
+        \\    x = 3
+        \\    y += 1
+        \\    y -= 1
+        \\    y *= 2
+        \\    y /= 2
+        \\    y %= 2
+        \\    y &= 1
+        \\    y |= 1
+        \\    y ^= 1
+        \\    y <<= 1
+        \\    y >>= 1
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expectEqual(@as(usize, 13), b.stmts.len);
+    try testing.expect(b.stmts[0].* == .let_decl and !b.stmts[0].let_decl.is_var);
+    try testing.expect(b.stmts[1].* == .let_decl and b.stmts[1].let_decl.is_var);
+    try testing.expect(b.stmts[2].* == .assign and b.stmts[2].assign.op == .assign);
+    const ops = [_]ast.AssignOp{ .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shl, .shr };
+    for (ops, 0..) |op, k| {
+        try testing.expect(b.stmts[3 + k].* == .assign);
+        try testing.expectEqual(op, b.stmts[3 + k].assign.op);
+    }
+}
+
+test "parser: return/break/continue/defer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    defer cleanup()
+        \\    while (true) {
+        \\        break
+        \\        continue
+        \\    }
+        \\    return
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expect(b.stmts[0].* == .defer_stmt);
+    try testing.expect(b.stmts[0].defer_stmt.body.* == .expr_stmt);
+    try testing.expect(b.stmts[1].* == .while_stmt);
+    try testing.expect(b.stmts[1].while_stmt.body.stmts[0].* == .break_stmt);
+    try testing.expect(b.stmts[1].while_stmt.body.stmts[1].* == .continue_stmt);
+    try testing.expect(b.stmts[2].* == .return_stmt and b.stmts[2].return_stmt.value == null);
+}
+
+test "parser: while/for/if-else-if/capture/block statements" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f(x: ?i32, items: []i32) -> void {
+        \\    while (true) { }
+        \\    for item in items { }
+        \\    if (true) { } else if (false) { } else { }
+        \\    if (x) |v| { } else { }
+        \\    { }
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expect(b.stmts[0].* == .while_stmt);
+    try testing.expect(b.stmts[1].* == .for_stmt);
+    try testing.expectEqualStrings("item", b.stmts[1].for_stmt.binding);
+    try testing.expect(b.stmts[2].* == .expr_stmt and b.stmts[2].expr_stmt.expr.* == .if_expr);
+    const ife = b.stmts[2].expr_stmt.expr.if_expr;
+    try testing.expectEqual(@as(usize, 2), ife.branches.len);
+    try testing.expect(ife.else_block != null);
+    const cap_if = b.stmts[3].expr_stmt.expr.if_expr;
+    try testing.expectEqualStrings("v", cap_if.branches[0].capture.?);
+    try testing.expect(b.stmts[4].* == .block_stmt);
+}
+
+test "parser: precedence and associativity" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(),
+        \\fn f() -> i32 {
+        \\    let a = 1 + 2 * 3
+        \\    let b = (1 + 2) * 3
+        \\    let c = true or false and true
+        \\    let d = 1 | 2 ^ 3 & 4
+        \\    let e = 1 << 2 + 3
+        \\    let g = 1 == 2 or 3 != 4
+        \\    let h = not true and false
+        \\    return -a * 2
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    // 1 + (2 * 3)
+    const a = b.stmts[0].let_decl.init.?.binary;
+    try testing.expectEqual(ast.BinaryOp.add, a.op);
+    try testing.expect(a.rhs.* == .binary and a.rhs.binary.op == .mul);
+    // (1+2)*3
+    const bb = b.stmts[1].let_decl.init.?.binary;
+    try testing.expectEqual(ast.BinaryOp.mul, bb.op);
+    try testing.expect(bb.lhs.* == .binary and bb.lhs.binary.op == .add);
+    // or binds looser than and
+    const c = b.stmts[2].let_decl.init.?.binary;
+    try testing.expectEqual(ast.BinaryOp.or_, c.op);
+    try testing.expect(c.rhs.* == .binary and c.rhs.binary.op == .and_);
+    // | is outside ^ outside &
+    const d = b.stmts[3].let_decl.init.?.binary;
+    try testing.expectEqual(ast.BinaryOp.bit_or, d.op);
+    try testing.expect(d.rhs.* == .binary and d.rhs.binary.op == .bit_xor);
+    try testing.expect(d.rhs.binary.rhs.* == .binary and d.rhs.binary.rhs.binary.op == .bit_and);
+    // shift binds looser than +
+    const e = b.stmts[4].let_decl.init.?.binary;
+    try testing.expectEqual(ast.BinaryOp.shl, e.op);
+    try testing.expect(e.rhs.* == .binary and e.rhs.binary.op == .add);
+    // comparison binds tighter than or
+    const g = b.stmts[5].let_decl.init.?.binary;
+    try testing.expectEqual(ast.BinaryOp.or_, g.op);
+    try testing.expect(g.lhs.* == .binary and g.lhs.binary.op == .eq);
+    // not binds to `true`, then and
+    const h = b.stmts[6].let_decl.init.?.binary;
+    try testing.expectEqual(ast.BinaryOp.and_, h.op);
+    try testing.expect(h.lhs.* == .unary and h.lhs.unary.op == .not);
+    // unary binds tighter than *
+    const ret = b.stmts[7].return_stmt.value.?.binary;
+    try testing.expectEqual(ast.BinaryOp.mul, ret.op);
+    try testing.expect(ret.lhs.* == .unary and ret.lhs.unary.op == .neg);
+}
+
+test "parser: orelse and catch precedence" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> i32 {
+        \\    let a = x orelse y catch 0
+        \\    let b = f() catch |e| { return 0 }
+        \\    let c = f() catch 1
+        \\    let d = a or b
+        \\    let e = try f() + 1
+        \\    return a
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    // catch is lowest precedence: (x orelse y) catch 0
+    const a = b.stmts[0].let_decl.init.?;
+    try testing.expect(a.* == .catch_expr);
+    try testing.expect(a.catch_expr.operand.* == .orelse_expr);
+    try testing.expect(a.catch_expr.binding == null);
+    const bb = b.stmts[1].let_decl.init.?;
+    try testing.expect(bb.* == .catch_expr and bb.catch_expr.binding != null);
+    try testing.expectEqualStrings("e", bb.catch_expr.binding.?);
+    try testing.expect(bb.catch_expr.handler.* == .block);
+    // `try f() + 1` = (try f()) + 1
+    const e = b.stmts[4].let_decl.init.?;
+    try testing.expect(e.* == .binary and e.binary.op == .add);
+    try testing.expect(e.binary.lhs.* == .try_expr);
+    try testing.expectEqualStrings("f", e.binary.lhs.try_expr.operand.call.callee.ident.name);
+}
+
+test "parser: postfix chain call/index/slice/field/unwrap/cast" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f(a: []i32) -> i32 {
+        \\    let x = g(1, 2)[0].field.?
+        \\    let y = a[1..3]
+        \\    let z = a[..3]
+        \\    let w = a[1..]
+        \\    let v = a[..]
+        \\    return x as i32
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expect(b.stmts[0].let_decl.init.?.* == .unwrap);
+    const call = b.stmts[0].let_decl.init.?.unwrap.operand;
+    try testing.expect(call.* == .field);
+    try testing.expect(call.field.obj.* == .index);
+    try testing.expect(call.field.obj.index.obj.* == .call);
+    try testing.expectEqual(@as(usize, 2), call.field.obj.index.obj.call.args.len);
+    const y = b.stmts[1].let_decl.init.?;
+    try testing.expect(y.* == .slice_expr and y.slice_expr.start != null and y.slice_expr.end != null);
+    const z = b.stmts[2].let_decl.init.?;
+    try testing.expect(z.* == .slice_expr and z.slice_expr.start == null and z.slice_expr.end != null);
+    const w = b.stmts[3].let_decl.init.?;
+    try testing.expect(w.* == .slice_expr and w.slice_expr.start != null and w.slice_expr.end == null);
+    const v = b.stmts[4].let_decl.init.?;
+    try testing.expect(v.* == .slice_expr and v.slice_expr.start == null and v.slice_expr.end == null);
+    try testing.expect(b.stmts[5].return_stmt.value.?.* == .cast);
+}
+
+test "parser: try expression / try block / try ErrSet block" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> !i32 {
+        \\    let a = try g()
+        \\    let b = try { g() }
+        \\    let c = try FileError { g() }
+        \\    return try g()
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expect(b.stmts[0].let_decl.init.?.* == .try_expr);
+    try testing.expect(b.stmts[1].let_decl.init.?.* == .try_block);
+    try testing.expect(b.stmts[1].let_decl.init.?.try_block.error_set == null);
+    try testing.expect(b.stmts[2].let_decl.init.?.* == .try_block);
+    try testing.expectEqualStrings("FileError", b.stmts[2].let_decl.init.?.try_block.error_set.?);
+}
+
+test "parser: match patterns" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f(op: Op) -> i32 {
+        \\    match op {
+        \\        .add => { return 1 }
+        \\        .number(n) => { return n }
+        \\        else => { return 0 }
+        \\    }
+        \\    match 1 {
+        \\        x => { return 1 }
+        \\        _ => { return 2 }
+        \\        2 => { return 3 }
+        \\        true => { return 4 }
+        \\        "s" => { return 5 }
+        \\    }
+        \\    return 0
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    const m1 = b.stmts[0].expr_stmt.expr.match_expr;
+    try testing.expectEqual(@as(usize, 3), m1.arms.len);
+    try testing.expect(m1.arms[0].pattern == .variant);
+    try testing.expectEqualStrings("add", m1.arms[0].pattern.variant.name);
+    try testing.expect(m1.arms[0].pattern.variant.binding == null);
+    try testing.expectEqualStrings("n", m1.arms[1].pattern.variant.binding.?);
+    try testing.expect(m1.arms[2].pattern == .wildcard);
+    const m2 = b.stmts[1].expr_stmt.expr.match_expr;
+    try testing.expectEqual(@as(usize, 5), m2.arms.len);
+    try testing.expect(m2.arms[0].pattern == .bind);
+    try testing.expectEqualStrings("x", m2.arms[0].pattern.bind.name);
+    try testing.expect(m2.arms[1].pattern == .wildcard);
+    try testing.expect(m2.arms[2].pattern == .int_lit and m2.arms[2].pattern.int_lit.value == 2);
+    try testing.expect(m2.arms[3].pattern == .bool_lit);
+    try testing.expect(m2.arms[4].pattern == .string_lit);
+}
+
+test "parser: struct init single-line, multiline, empty" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let a = Point { x: 1.0, y: 2.0 }
+        \\    let b = Point {
+        \\        x: 1.0
+        \\        y: 2.0,
+        \\    }
+        \\    let c = Point {}
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    const a = b.stmts[0].let_decl.init.?;
+    try testing.expect(a.* == .struct_init);
+    try testing.expectEqualStrings("Point", a.struct_init.type_name);
+    try testing.expectEqual(@as(usize, 2), a.struct_init.fields.len);
+    const bb = b.stmts[1].let_decl.init.?;
+    try testing.expect(bb.* == .struct_init and bb.struct_init.fields.len == 2);
+    const c = b.stmts[2].let_decl.init.?;
+    try testing.expect(c.* == .struct_init and c.struct_init.fields.len == 0);
+}
+
+test "parser: builtins and enum literals and error values" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> !i32 {
+        \\    @print("hi")
+        \\    @println("x")
+        \\    let a = @len(xs)
+        \\    let b = .add
+        \\    let c = .number(3)
+        \\    return error.divide_by_zero
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expect(b.stmts[0].* == .expr_stmt and b.stmts[0].expr_stmt.expr.* == .builtin);
+    try testing.expectEqualStrings("@print", b.stmts[0].expr_stmt.expr.builtin.name);
+    try testing.expectEqualStrings("@println", b.stmts[1].expr_stmt.expr.builtin.name);
+    try testing.expectEqualStrings("@len", b.stmts[2].let_decl.init.?.builtin.name);
+    try testing.expect(b.stmts[3].let_decl.init.?.* == .enum_lit);
+    try testing.expect(b.stmts[4].let_decl.init.?.enum_lit.payload != null);
+    const ret = b.stmts[5].return_stmt.value.?;
+    try testing.expect(ret.* == .ident);
+    try testing.expectEqualStrings("error.divide_by_zero", ret.ident.name);
+}
+
+test "parser: unsafe block and #![unsafe] file attribute" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\#![unsafe]
+        \\
+        \\fn f(p: *u8) -> void {
+        \\    unsafe {
+        \\        let x = *p
+        \\    }
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expect(file.is_unsafe);
+    const b = firstFn(file).body.?;
+    // `unsafe { ... }` is the last expression statement, so it is the block tail.
+    try testing.expect(b.tail != null);
+    try testing.expect(b.tail.?.* == .unsafe_block);
+    try testing.expectEqual(@as(usize, 1), b.tail.?.unsafe_block.block.stmts.len);
+}
+
+test "parser: array literals" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let a = [3]i32{1, 2, 3}
+        \\    let b = [_]u8{
+        \\        1,
+        \\        2,
+        \\    }
+        \\    let c = [2]Point{Point { x: 1 }, Point { x: 2 }}
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    const a = b.stmts[0].let_decl.init.?;
+    try testing.expect(a.* == .array_lit);
+    try testing.expect(a.array_lit.ty.?.* == .array and a.array_lit.ty.?.array.len == 3);
+    try testing.expectEqual(@as(usize, 3), a.array_lit.elems.len);
+    const bb = b.stmts[1].let_decl.init.?;
+    try testing.expect(bb.* == .array_lit);
+    try testing.expect(bb.array_lit.ty.?.* == .inferred_array);
+    try testing.expectEqual(@as(usize, 2), bb.array_lit.elems.len);
+    const c = b.stmts[2].let_decl.init.?;
+    try testing.expect(c.* == .array_lit and c.array_lit.elems.len == 2);
+    try testing.expect(c.array_lit.elems[0].* == .struct_init);
+}
+
+test "parser: newlines are trivia inside parens/brackets/type args" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> i32 {
+        \\    let x = g(
+        \\        1,
+        \\        2,
+        \\    )
+        \\    let y = xs[
+        \\        0
+        \\    ]
+        \\    let z = g(1 +
+        \\        2)
+        \\    return f(
+        \\        x,
+        \\    )
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expectEqual(@as(usize, 2), b.stmts[0].let_decl.init.?.call.args.len);
+    try testing.expect(b.stmts[1].let_decl.init.?.* == .index);
+    const z_call = b.stmts[2].let_decl.init.?;
+    try testing.expect(z_call.* == .call);
+    try testing.expect(z_call.call.args[0].* == .binary);
+    try testing.expectEqual(@as(usize, 1), b.stmts[3].return_stmt.value.?.call.args.len);
+}
+
+test "parser: semicolons accepted as terminators" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), "fn f() -> void { let x = 1; let y = 2; }", &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expectEqual(@as(usize, 2), b.stmts.len);
+    try testing.expect(b.tail == null);
+}
+
+test "parser: block tail expression rule" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> i32 {
+        \\    let a = { 1 + 2 }
+        \\    let b = {
+        \\        1
+        \\    }
+        \\    let c = { let q = 1; q }
+        \\    let d = { 5; }
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    const a = b.stmts[0].let_decl.init.?.block;
+    try testing.expect(a.tail != null and a.stmts.len == 0);
+    const bb = b.stmts[1].let_decl.init.?.block;
+    try testing.expect(bb.tail != null and bb.stmts.len == 0);
+    const c = b.stmts[2].let_decl.init.?.block;
+    try testing.expect(c.tail != null and c.stmts.len == 1);
+    const d = b.stmts[3].let_decl.init.?.block;
+    try testing.expect(d.tail == null and d.stmts.len == 1);
+}
+
+test "parser: multiline block comment terminates a statement" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let x = 1 /* comment
+        \\    spanning lines */
+        \\    let y = 2
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expectEqual(@as(usize, 2), b.stmts.len);
+}
+
+test "parser: E0104 missing newline between statements" {
+    try expectCodes("fn f() -> void { let x = 1 let y = 2 }", &.{"E0104"});
+}
+
+test "parser: E0105 expected expression" {
+    try expectCodes("fn f() -> i32 { let x = 1 + }", &.{"E0105"});
+}
+
+test "parser: E0104 malformed declaration recovers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn ( { }
+        \\let x = 1
+        \\fn ok() -> void { }
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expect(bag.error_count >= 1);
+    // Recovery must still find the valid trailing declaration.
+    var found_ok = false;
+    for (file.items) |it| {
+        if (it == .fn_decl and std.mem.eql(u8, it.fn_decl.name, "ok")) found_ok = true;
+    }
+    try testing.expect(found_ok);
+}
+
+test "parser: recovery handles stray closing brace at top level" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), "}\nfn f() -> void { }\n", &bag);
+    try testing.expect(bag.error_count >= 1);
+    try testing.expectEqual(@as(usize, 1), file.items.len);
+}
+
+test "parser: garbage input cannot hang and reports diagnostics" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src = "fn fn fn { { { } } ) ] @ # $ let var = \n struct\n enum\n";
+    _ = try parseFile(arena.allocator(), src, &bag);
+    try testing.expect(bag.error_count >= 1);
+}
+
+test "parser: unsupported async reports E0105 (not silently ignored)" {
+    try expectCodes("fn f() -> void { async { } }", &.{"E0105"});
+}
+
+test "parser: interface method without body needs no semicolon" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\interface Shape {
+        \\    fn area(self: &Self) -> f64
+        \\    fn name(self: &Self) -> str
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 2), file.items[0].interface_decl.methods.len);
+}
+
+// ---- additional hardening tests -------------------------------------------
+
+test "parser: else on its own line" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f(c: bool) -> i32 {
+        \\    if (c) {
+        \\        return 1
+        \\    }
+        \\    else {
+        \\        return 2
+        \\    }
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    // The if/else is the last expression statement, so it becomes the tail.
+    try testing.expect(b.tail != null and b.tail.?.* == .if_expr);
+    try testing.expect(b.tail.?.if_expr.else_block != null);
+}
+
+test "parser: nested generic annotation followed by assignment (>>= split)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f(m: Map<str, List<i32>>) -> void {
+        \\    let x: Map<str, List<i32>>= m
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expect(b.stmts[0].* == .let_decl);
+    try testing.expect(b.stmts[0].let_decl.ty != null);
+}
+
+test "parser: generic struct declaration" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src = "struct List<T> {\n    items: []T\n}\n";
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const s = file.items[0].struct_decl;
+    try testing.expectEqual(@as(usize, 1), s.generics.len);
+    try testing.expectEqualStrings("T", s.generics[0].name);
+    try testing.expect(s.fields[0].ty.* == .slice);
+}
+
+test "parser: dyn type is represented as named \"dyn Shape\"" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), "fn f(s: dyn Shape) -> void { }", &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const ty = firstFn(file).params[0].ty;
+    try testing.expect(ty.* == .named);
+    try testing.expectEqualStrings("dyn Shape", ty.named.name);
+}
+
+test "parser: file attributes other than unsafe are ignored" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\#![allow(dead_code)]
+        \\#![unsafe]
+        \\
+        \\fn f() -> void { }
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expect(file.is_unsafe);
+}
+
+test "parser: allow(unsafe) does not mark the file unsafe" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), "#![allow(unsafe)]\nfn f() -> void { }\n", &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expect(!file.is_unsafe);
+}
+
+test "parser: defer block and for over a call" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    defer {
+        \\        cleanup()
+        \\    }
+        \\    for item in get_items() {
+        \\        use(item)
+        \\    }
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expect(b.stmts[0].* == .defer_stmt);
+    try testing.expect(b.stmts[0].defer_stmt.body.* == .block_stmt);
+    try testing.expect(b.stmts[1].* == .for_stmt);
+    try testing.expect(b.stmts[1].for_stmt.iter.* == .call);
+}
+
+test "parser: attribute before pub fn" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), "#[test] pub fn t() -> void { }", &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const f = firstFn(file);
+    try testing.expect(f.isTest());
+    try testing.expectEqual(ast.Visibility.public, f.visibility);
+}
+
+test "parser: block-level try containing an inner catch (parsed; E0602 is checker work)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> !void {
+        \\    try {
+        \\        let x = g() catch 0
+        \\        h(x)
+        \\    }
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expect(b.tail.?.* == .try_block);
+    const inner = b.tail.?.try_block.block;
+    try testing.expectEqual(@as(usize, 1), inner.stmts.len); // `let x = ...`
+    try testing.expect(inner.tail != null and inner.tail.?.* == .call); // `h(x)` is the tail
+}
+
+test "parser: struct literal as call argument" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), "fn f() -> void { g(Point { x: 1 }, 2) }", &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const call = firstFn(file).body.?.tail.?;
+    try testing.expect(call.* == .call);
+    try testing.expect(call.call.args[0].* == .struct_init);
+}
+
+test "parser: const with struct literal initializer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), "const ORIGIN: Point = Point { x: 0.0, y: 0.0 }\n", &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expect(file.items[0].const_decl.value.* == .struct_init);
+}
+
+test "parser: CRLF line endings" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src = "fn f() -> i32 {\r\n    let x = 1\r\n    return x\r\n}\r\n";
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 2), firstFn(file).body.?.stmts.len);
+}
+
+test "parser: comment-only file" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), "// only a comment\n/// doc\n/* block */\n", &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 0), file.items.len);
+}
+
+test "parser: nested block comment with newline keeps statements separated" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let a = 1 /* outer /* inner
+        \\    */ still outer */
+        \\    let b = 2
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 2), firstFn(file).body.?.stmts.len);
+}
+
+test "parser: match on call subject" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> i32 {
+        \\    match get_op() {
+        \\        .add => { return 1 }
+        \\        else => { return 0 }
+        \\    }
+        \\    return 0
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const m = firstFn(file).body.?.stmts[0].expr_stmt.expr.match_expr;
+    try testing.expect(m.subject.* == .call);
+}
+
+test "parser: struct literal inside for body (allow_struct_init restore)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f(items: []i32) -> void {
+        \\    for item in items {
+        \\        let p = Point { x: item }
+        \\        use(p)
+        \\    }
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const body = firstFn(file).body.?.stmts[0].for_stmt.body;
+    try testing.expect(body.stmts[0].* == .let_decl);
+    try testing.expect(body.stmts[0].let_decl.init.?.* == .struct_init);
 }

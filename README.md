@@ -29,17 +29,23 @@ zig build --prefix ./zig-out     # 产物 zig-out/bin/z
 zig build test                   # 编译器单元测试
 ```
 
-## 状态
+## M1 验收状态（实测，非声明）
 
-| 能力 | 状态 |
-|---|---|
-| 词法/语法/类型/所有权/错误/可空（M1 子集） | 实现中 |
-| C99 后端 + 自包含二进制 | 实现中 |
-| `z check/build/run/test/fmt/lint/new` | 实现中 |
-| `std.io` / `std.text` / `std.mem`（M1 子集） | 实现中 |
-| 并发、包管理、.zui 运行时、JIT/增量、LSP/DAP、泛型完整单态化 | 未实现（见 ROADMAP） |
+| 能力 | 状态 | 证据 |
+|---|---|---|
+| 词法/语法 | ✅ | `zig test lexer/parser`：24 + 77 项 |
+| 类型/所有权/错误/可空 检查 | ✅ | `zig test checker`：130 项；负向用例 12/12 |
+| C99 后端 + 自包含二进制 | ✅ | `z build` 产出静态二进制；`--emit-c` 可审查 |
+| 运行时（分配/panic/字符串/SIMD 搜索） | ✅ | `zig cc -Wall -Wextra -Werror` 零警告；三方差分一致 |
+| `z check/build/run/test/fmt/lint/new/ui/version` | ✅ | 端到端用例 18/18 |
+| 标准库 M1 子集（io/core/text/mem/sort） | ✅ | `tests/cases` 覆盖；算法注册表已建 |
+| 格式化（.z/.zui） | ✅ | 42 个文件两遍幂等；`tools/fmt_check.sh` |
+| 文本搜索基准 | ✅ | SIMD 对纯标量 4.6–11.5×，与 libc 同量级（见 `benchmarks/text_search/results.md`） |
+| 并发、包管理、.zui 运行时、JIT/增量、LSP/DAP、泛型完整单态化 | ⛔ M2+ | 见 [`ROADMAP.md`](ROADMAP.md)，遇到即显式报错 |
 
-逐节实现状态见 [`docs/spec-compliance.md`](docs/spec-compliance.md)。
+编译器单元测试合计 **460** 项（token 1 / types 1 / lexer 24 / parser 77 / checker 130 /
+codegen 6 / pipeline 138 / fmt 64 / zui 19）。M1 交付报告见 [`docs/m1-report.md`](docs/m1-report.md)；逐节实现状态见
+[`docs/spec-compliance.md`](docs/spec-compliance.md)，诊断码见 [`docs/diagnostics.md`](docs/diagnostics.md)。
 
 ## 仓库结构
 

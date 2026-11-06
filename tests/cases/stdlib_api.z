@@ -1,0 +1,93 @@
+module main
+
+// stdlib_api.z — verifies the std surface that the compiler can actually call:
+//   * std.sort over an array slice (array -> []i32 promotion)
+//   * std.mem.Arena cross-module class methods (alloc/reset/used_bytes/capacity/deinit)
+//   * std.text.find / starts_with / ends_with / index_of / count_byte
+//   * std.core min/max/clamp/abs
+// Deterministic output, no allocation outside the Arena.
+
+import std.io
+import std.core
+import std.mem
+import std.sort
+import std.text
+
+fn main() -> !void {
+    // -- std.sort: array slice as mutable lvalue --
+    var xs = [8]i32{ 5, 3, 9, 1, 7, 2, 8, 4 }
+    sort.sort_i32(xs[0..])
+    io.print("sorted=")
+    for x in xs {
+        io.print_int(x as i64)
+        io.print(" ")
+    }
+    io.newline()
+    io.print("is_sorted=")
+    io.print_bool(sort.is_sorted(xs[0..]))
+    io.newline()
+
+    // -- std.text: borrowed byte search --
+    let hay = "the quick brown fox jumps over the lazy dog"
+    let hit = text.find(hay, "brown")
+    if (hit) |idx| {
+        io.print("find=")
+        io.print_int(idx as i64)
+        io.newline()
+    } else {
+        io.println("find=missing")
+    }
+    io.print("starts=")
+    io.print_bool(text.starts_with(hay, "the "))
+    io.newline()
+    io.print("ends=")
+    io.print_bool(text.ends_with(hay, "dog"))
+    io.newline()
+    io.print("index_of=")
+    let fox = text.index_of(hay, "fox") orelse 0
+    io.print_int(fox as i64)
+    io.newline()
+    io.print("count_o=")
+    io.print_int(text.count_byte(hay, 111) as i64)
+    io.newline()
+
+    // -- std.core --
+    io.print("min=")
+    io.print_int(core.min_i32(3, 7) as i64)
+    io.print(" max=")
+    io.print_int(core.max_i32(3, 7) as i64)
+    io.print(" clamp=")
+    io.print_int(core.clamp_i32(42, 0, 10) as i64)
+    io.print(" abs=")
+    io.print_int(core.abs_i64(-9) as i64)
+    io.newline()
+
+    // -- std.mem.Arena: cross-module class methods --
+    var arena = mem.arena_init(64) catch |e| {
+        io.println("arena_init failed")
+        return
+    }
+    io.print("cap=")
+    io.print_int(arena.capacity() as i64)
+    io.newline()
+    let a = arena.alloc(8) catch |e| {
+        io.println("alloc1 failed")
+        return
+    }
+    io.print("used1=")
+    io.print_int(arena.used_bytes() as i64)
+    io.newline()
+    let b = arena.alloc(20) catch |e| {
+        io.println("alloc2 failed")
+        return
+    }
+    io.print("used2=")
+    io.print_int(arena.used_bytes() as i64)
+    io.newline()
+    arena.reset()
+    io.print("after_reset=")
+    io.print_int(arena.used_bytes() as i64)
+    io.newline()
+    arena.deinit()
+    io.println("done")
+}

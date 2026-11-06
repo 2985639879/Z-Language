@@ -1,0 +1,103 @@
+# M1 交付报告 — 可运行的 Z 工具链
+
+- 日期：2026-11-06
+- 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
+- 当前里程碑：**M1**（语言子集契约见 [`m1-language.md`](m1-language.md)）
+- 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
+
+## 1. 一句话
+
+从零实现了 **Z 语言 M1 工具链**：`.z` 源码经 lexer → parser(AST) → 语义检查（类型 /
+所有权 / 借用 / 错误联合 / 可空）→ C99 代码生成 → `zig cc` 静态链接，产出**自包含
+二进制**；配套 `z` CLI、标准库子集、`.zui` 编译期转换、测试与基准门禁。
+
+## 2. 验收结果（真实输出）
+
+| 门禁 | 命令 | 结果 |
+|---|---|---|
+| 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
+| 编译器单元测试 | `zig build test` | **460 项通过**（11 个 test binary，exit 0） |
+| 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
+| 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
+| 正向端到端 | `sh tests/run.sh` | **18/18**，stdout 与 `.expected` 逐字节一致 |
+| 负向（编译器必须拒绝） | `sh tests/run.sh` | **12/12**，退出码 1 + 预期诊断码 |
+| 标准库自测 | `./z test std` | 5 passed（`#[test]` 路径） |
+| 格式化门禁 | `tools/fmt_check.sh` | 43 个文件 canonical + 两遍逐字节幂等 |
+| 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 见 §4，三方 hits/checksum 一致 |
+| 产物自包含 | `file $(z build …)` | `ELF 64-bit … statically linked` |
+
+## 3. 交付物
+
+| 层 | 内容 | 规模 |
+|---|---|---|
+| 编译器 | `compiler/src/`：token/ast/diag/types（冻结契约）+ lexer/parser/checker/codegen_c/pipeline/fmt/zui + CLI | 18,165 行 Zig |
+| 运行时 | `runtime/zrt.{c,h}`：panic（零分配）、打印、分配器、UTF-8、全宽溢出检查算术、边界检查、SSE2/AVX2 子串搜索 + naive 参考 | 1,000 行 C |
+| 标准库 | `std/`：io/core/text/mem/sort（801 行 Z），算法注册表 16 条 | 801 行 Z |
+| 测试 | `tests/cases` 18 组 + `tests/negative` 12 组 + `tests/run.sh` | 963 行 Z + 217 行 sh |
+| 基准 | `benchmarks/text_search/`（确定性语料、三方对比、快速模式、结果表） | 730 行 |
+| `.zui` | 独立 lexer/parser、属性排序、深度/key 校验、`z ui dump`、`z ui emit-z` 编译期转换 | 见工具链 |
+| 文档 | 规范原文、M1 语言参考、架构、诊断码目录、规范对照矩阵、ADR 3 篇、ROADMAP、本报告 | 886 行 |
+
+## 4. 文本搜索基准（§8.2）
+
+固定语料 262,144 B（seed=20260101），8000 次全语料扫描/轮 × 5 轮中位数，扣除进程启动；
+三方 `(hits, checksum)` 完全一致（`agree` 列）。数字摘自
+[`benchmarks/text_search/results.md`](../benchmarks/text_search/results.md)。
+
+| 模式长度 | Z SIMD | GB/s | Z 纯标量 | libc `strstr` | vs 标量 | vs libc |
+|---|---|---|---|---|---|---|
+| 2 | 12.13 µs | 21.6 | 69.34 µs | 11.11 µs | 5.72× | 0.92× |
+| 3 | 11.85 µs | 22.1 | 73.91 µs | 10.97 µs | 6.24× | 0.93× |
+| 4 | 12.58 µs | 20.8 | 68.87 µs | 11.53 µs | 5.48× | 0.92× |
+| 8 | 12.16 µs | 21.6 | 88.85 µs | 11.02 µs | 7.31× | 0.91× |
+| 16 | 12.82 µs | 20.5 | 92.09 µs | 11.44 µs | 7.18× | 0.89× |
+| 64 | 12.28 µs | 21.4 | 140.26 µs | 11.02 µs | 11.42× | 0.90× |
+
+**如实说明**：短模式相对纯 Z 标量 5.5–6.2×（达到 §8.2.7 的 ≥5× 线），与高度优化的
+libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Horspool 属 M2。
+「相对 Zig `std.mem.indexOf` 5×」的规范验收目标需要 Zig FFI 桥，M1 未提供，**未宣称达成**；
+语料 needle 首字节为 `'Z'`（首字节扫描最有利场景），退化场景未测——均写入基准文档。
+
+## 5. 已实现 / 未实现（摘要）
+
+**已实现**（有测试/门禁）：显式错误 `!T`（逐行 `try`、块级 `try` 纯脱糖、`catch`、`match`）、
+可空 `?T`（`if |v|` / `orelse` / `.?`）、移动语义与 use-after-move、语句级借用检查、
+`&mut` 规则、struct/class/enum/interface/impl、静态方法分派（含跨模块）、数组字面量、
+数组→切片、`defer` LIFO（含 return/try 传播出口）、`#[test]`、`extern fn`、C ABI、
+`z fmt`、`.zui` 编译期转换、诊断码 30+、`z lint` L0001–L0003。
+
+**未实现**（遇到显式报错，M2+ 见 [ROADMAP](../ROADMAP.md)）：并发/通道/取消、`dyn`、
+具体错误集、`comptime`、完整泛型单态化（M1 每泛型函数单实例）、闭包、Drop 自动调用、
+包管理、LSP/DAP/REPL、增量编译/热重载、UI 运行时、HTTP/数据层。
+
+## 6. 关键限制（不掩饰）
+
+1. 错误集为全局 intern 的 `u32`（M1），无错误 payload；`try ErrSet { }` 仅解析。
+2. 检查器诊断统一按入口 `SourceFile` 渲染（import 模块内错误的路径显示为入口文件）。
+3. `merged.is_unsafe = OR(modules)`：导入 `#![unsafe]` 模块会放宽整个单元（M1 近似）。
+4. 生成 C 的 `#line` 内嵌构建机绝对路径（可复现构建 P2-9 待办）。
+5. 泛型 codegen 只生成声明一次，不支持多实例化（见 checker E0500）。
+6. 借用检查为语句级近似，无 NLL/CFG。
+
+## 7. 复现
+
+```bash
+cd /home/ZLanguage
+export PATH=/home/ZLanguage/.toolchain/bin:$PATH   # 锁定 Zig 0.14.1
+zig build --prefix ./zig-out && zig build test
+sh tests/run.sh
+bash tools/fmt_check.sh
+bash benchmarks/text_search/run.sh
+./z run examples/hello.z        # hello, Z!
+./z new demo && (cd demo && /home/ZLanguage/z run src/main.z)
+./z ui emit-z examples/todo.zui
+```
+
+## 8. 下一步（M2 建议顺序）
+
+1. 具体错误集 + 错误 payload；`dyn` vtable 与 ABI 版本化。
+2. 泛型完整单态化（去重 + 代码体积门禁）。
+3. `.zui` UI 运行时（headless 先行）+ `.ztheme` 解析。
+4. 包管理最小闭环（`z pkg add/update/audit` + 锁文件）。
+5. 安全检查消除 pass + ≤5% 开销基准（§8.4）；算法审查 CI 门禁。
+6. 结构化并发、HTTP 服务端、OTel 对齐可观测性（M3）。

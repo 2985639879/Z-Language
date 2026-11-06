@@ -1,0 +1,61 @@
+module demo
+
+import std.io
+import std.text as txt
+
+// 一个覆盖 fmt 主要规则的样例外壳。
+/// 返回两个数中的较大值。
+pub fn max_i32(a: i32, b: i32) -> i32 {
+    if (a > b) {
+        return a
+    } else {
+        return b
+    }
+}
+
+struct Point {
+    x: f64
+    y: f64
+
+    fn norm(self: &Point) -> f64 {
+        return self.x * self.x + self.y * self.y
+    }
+}
+
+enum Op {
+    add,
+    sub,
+    number(i32)
+}
+
+#[test]
+fn test_max() -> void {
+    assert(max_i32(1, 2) == 2)
+}
+
+fn main() -> !void {
+    var total: i64 = 0
+    for i in 0..10 {
+        total = total + i as i64
+    }
+    let p = Point { x: 1.0, y: 2.0 }
+    let arr = [5]i32{ 1, 2, 3, 4, 5 }
+    let maybe = txt.find("hello world", "wor")
+    if (maybe) |idx| {
+        io.println("found")
+    } else {
+        io.println("missing")
+    }
+    let r = safe_div(10, 2) catch |e| {
+        return e
+    }
+    match Op.add {
+        .add => {
+            total = total + 1
+        }
+        else => {
+            total = total
+        }
+    }
+    io.print_int(total)
+}

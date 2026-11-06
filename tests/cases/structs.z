@@ -1,0 +1,51 @@
+module main
+
+import std.io
+
+struct Counter {
+    value: i32
+
+    fn add(self: &mut Counter, n: i32) -> void {
+        self.value = self.value + n
+    }
+
+    fn get(self: &Counter) -> i32 {
+        return self.value
+    }
+}
+
+struct Point {
+    x: i32
+    y: i32
+
+    fn sum(self: &Point) -> i32 {
+        return self.x + self.y
+    }
+
+    fn scale(self: &mut Point, k: i32) -> void {
+        self.x = self.x * k
+        self.y = self.y * k
+    }
+}
+
+fn main() -> !void {
+    var c = Counter { value: 0 }
+    io.print_int(c.get() as i64)
+    io.newline()
+    c.add(1)
+    io.print_int(c.get() as i64)
+    io.newline()
+    c.add(2)
+    io.print_int(c.get() as i64)
+    io.newline()
+    c.add(3)
+    io.print_int(c.get() as i64)
+    io.newline()
+
+    var p = Point { x: 3, y: 4 }
+    io.print_int(p.sum() as i64)
+    io.newline()
+    p.scale(2)
+    io.print_int(p.sum() as i64)
+    io.newline()
+}

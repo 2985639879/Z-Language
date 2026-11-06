@@ -1,0 +1,28 @@
+module main
+
+import std.io
+
+/// 除零是可失败条件：必须返回 `!T`，不得用哨兵值（§8.1）。
+fn safe_div(a: i32, b: i32) -> !i32 {
+    if (b == 0) {
+        return error.divide_by_zero
+    }
+    return a / b
+}
+
+/// 逐行 `try`：把错误原样传播给调用方。
+fn report(a: i32, b: i32) -> !void {
+    let q = try safe_div(a, b)
+    io.print("q = ")
+    io.print_int(q as i64)
+    io.newline()
+}
+
+fn main() -> !void {
+    report(10, 2) catch |e| {
+        io.println("unexpected failure")
+    }
+    report(1, 0) catch |e| {
+        io.println("caught: divide_by_zero")
+    }
+}

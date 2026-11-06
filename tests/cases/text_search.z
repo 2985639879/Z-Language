@@ -1,0 +1,57 @@
+module main
+
+import std.io
+import std.text
+
+fn main() -> !void {
+    let hay = "the quick brown fox jumps over the lazy dog"
+
+    let a = text.find(hay, "fox")
+    if (a) |i| {
+        io.print("find_fox=")
+        io.print_int(i as i64)
+        io.newline()
+    }
+
+    let b = text.find(hay, "cat")
+    if (b) |i| {
+        io.println("find_cat=some")
+    } else {
+        io.println("find_cat=none")
+    }
+
+    let c = text.find_naive(hay, "the")
+    if (c) |i| {
+        io.print("naive_the=")
+        io.print_int(i as i64)
+        io.newline()
+    }
+
+    let d = text.find_scalar(hay, "dog")
+    if (d) |i| {
+        io.print("scalar_dog=")
+        io.print_int(i as i64)
+        io.newline()
+    }
+
+    io.print_bool(text.starts_with(hay, "the quick"))
+    io.newline()
+    io.print_bool(text.starts_with(hay, "quick"))
+    io.newline()
+    io.print_bool(text.ends_with(hay, "lazy dog"))
+    io.newline()
+    io.print_bool(text.ends_with(hay, "lazy cat"))
+    io.newline()
+    io.print_bool(text.eql("abc", "abc"))
+    io.newline()
+    io.print_bool(text.eql("abc", "abd"))
+    io.newline()
+
+    io.print("count_o=")
+    io.print_int(text.count_byte(hay, 111) as i64)
+    io.newline()
+
+    io.print("count_space=")
+    io.print_int(text.count_byte(hay, 32) as i64)
+    io.newline()
+}

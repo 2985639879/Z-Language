@@ -1,0 +1,8 @@
+module main
+
+import std.text
+
+fn main() -> void {
+    let idx = text.find("abc", "b")
+    let n = idx + 1
+}

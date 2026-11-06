@@ -1,0 +1,98 @@
+module main
+
+import std.io
+
+enum Op {
+    add
+    sub
+    mul
+    number(i32)
+}
+
+fn eval(op: Op, a: i32, b: i32) -> i32 {
+    match op {
+        .add => {
+            return a + b
+        }
+        .sub => {
+            return a - b
+        }
+        .mul => {
+            return a * b
+        }
+        .number(n) => {
+            return a + n
+        }
+    }
+}
+
+fn label(op: Op) -> str {
+    match op {
+        .add => {
+            return "add"
+        }
+        .sub => {
+            return "sub"
+        }
+        .mul => {
+            return "mul"
+        }
+        .number(n) => {
+            return "number"
+        }
+    }
+}
+
+fn classify(n: i32) -> str {
+    match n {
+        0 => {
+            return "zero"
+        }
+        1 => {
+            return "one"
+        }
+        else => {
+            return "many"
+        }
+    }
+}
+
+fn bool_label(b: bool) -> str {
+    match b {
+        true => {
+            return "yes"
+        }
+        false => {
+            return "no"
+        }
+    }
+}
+
+fn main() -> !void {
+    let add_op: Op = .add
+    let sub_op: Op = .sub
+    let mul_op: Op = .mul
+    let num_op: Op = .number(10)
+
+    io.println(label(add_op))
+    io.print_int(eval(add_op, 6, 7) as i64)
+    io.newline()
+
+    io.println(label(sub_op))
+    io.print_int(eval(sub_op, 6, 7) as i64)
+    io.newline()
+
+    io.println(label(mul_op))
+    io.print_int(eval(mul_op, 6, 7) as i64)
+    io.newline()
+
+    io.println(label(num_op))
+    io.print_int(eval(num_op, 1, 2) as i64)
+    io.newline()
+
+    io.println(classify(0))
+    io.println(classify(1))
+    io.println(classify(7))
+    io.println(bool_label(true))
+    io.println(bool_label(false))
+}

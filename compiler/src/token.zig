@@ -99,6 +99,10 @@ pub const Tag = enum {
     lt_eq,
     gt,
     gt_eq,
+    lt_lt, // `<<`
+    gt_gt, // `>>`
+    lt_lt_eq, // `<<=`
+    gt_gt_eq, // `>>=`
     arrow, // `->`
     fat_arrow, // `=>`
     at, // `@` builtin prefix

@@ -212,7 +212,15 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
             return 2;
         }
         var changed: usize = 0;
+        var fmt_files = std.ArrayList([]const u8).init(alloc);
         for (paths.items) |p| {
+            try collectSourceFiles(alloc, p, &fmt_files);
+        }
+        if (fmt_files.items.len == 0) {
+            try stderr.writeAll("z fmt: no .z/.zui files found\n");
+            return 2;
+        }
+        for (fmt_files.items) |p| {
             changed += cmdFmtFile(alloc, p, check_only, stdout, stderr) catch |e| {
                 try stderr.print("z fmt: {s}: {s}\n", .{ p, @errorName(e) });
                 return 2;
@@ -280,8 +288,30 @@ fn execBinary(
     };
 }
 
-fn cmdFmtFile(alloc: std.mem.Allocator, path: []const u8, check_only: bool, stdout: anytype, stderr: anytype) !usize {
-    const source = std.fs.cwd().readFileAlloc(alloc, path, 64 * 1024 * 1024) catch |e| {
+/// Recursively collect .z / .zui files under `path` (or just `path` itself).
+fn collectSourceFiles(alloc: std.mem.Allocator, path: []const u8, out: *std.ArrayList([]const u8)) !void {
+    const stat = std.fs.cwd().statFile(path) catch {
+        return;
+    };
+    if (stat.kind != .directory) {
+        try out.append(path);
+        return;
+    }
+    var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
+    defer dir.close();
+    var walker = try dir.walk(alloc);
+    defer walker.deinit();
+    while (try walker.next()) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.path, ".z") and !std.mem.endsWith(u8, entry.path, ".zui")) continue;
+        if (std.mem.startsWith(u8, entry.path, "zig-out") or
+            std.mem.startsWith(u8, entry.path, ".zig-cache") or
+            std.mem.startsWith(u8, entry.path, "build/")) continue;
+        try out.append(try std.fmt.allocPrint(alloc, "{s}/{s}", .{ path, entry.path }));
+    }
+}
+
+fn cmdFmtFile(alloc: std.mem.Allocator, path: []const u8, check_only: bool, stdout: anytype, stderr: anytype) !usize {    const source = std.fs.cwd().readFileAlloc(alloc, path, 64 * 1024 * 1024) catch |e| {
         try stderr.print("z fmt: cannot read {s}: {s}\n", .{ path, @errorName(e) });
         return 0;
     };

@@ -1,0 +1,5 @@
+module main
+
+fn main() -> void {
+    let x = no_such_function(1)
+}

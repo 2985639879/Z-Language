@@ -2,13 +2,14 @@
 
 详细规范-实现对照见 [`docs/spec-compliance.md`](docs/spec-compliance.md)。
 
-## M1（当前）— 可运行工具链
+## M1（已完成，2026-11-06）— 可运行工具链
 - [x] 规范入库、仓库骨架、工具链锁定、ADR
-- [ ] lexer / parser / AST
-- [ ] 语义检查：类型、可变性、所有权/移动、借用、错误联合覆盖、可空
-- [ ] C99 后端 + 运行时（分配、panic、字符串、SIMD 搜索）
-- [ ] CLI：check/build/run/test/fmt/lint/new/ui
-- [ ] 标准库 M1 子集、正/负向用例、文本搜索基准
+- [x] lexer / parser / AST
+- [x] 语义检查：类型、可变性、所有权/移动、借用、错误联合覆盖、可空
+- [x] C99 后端 + 运行时（分配、panic、字符串、SIMD 搜索）
+- [x] CLI：check/build/run/test/fmt/lint/new/ui
+- [x] 标准库 M1 子集、正/负向用例（18/18 + 12/12）、文本搜索基准
+- 交付报告：[`docs/m1-report.md`](docs/m1-report.md)
 
 ## M2 — 类型系统与工程完备
 - 具体错误集、`dyn` 动态分发、Drop 自动调用、接口一致性检查

@@ -1,0 +1,21 @@
+module main
+
+import std.io
+
+/// 经典 FizzBuzz：1..100，3 的倍数 Fizz、5 的倍数 Buzz、15 的倍数 FizzBuzz。
+fn main() -> !void {
+    var i: i32 = 1
+    while (i <= 100) {
+        if (i % 15 == 0) {
+            io.println("FizzBuzz")
+        } else if (i % 3 == 0) {
+            io.println("Fizz")
+        } else if (i % 5 == 0) {
+            io.println("Buzz")
+        } else {
+            io.print_int(i as i64)
+            io.newline()
+        }
+        i += 1
+    }
+}

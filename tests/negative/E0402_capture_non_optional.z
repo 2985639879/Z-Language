@@ -1,0 +1,8 @@
+module main
+
+fn main() -> void {
+    let n = 5
+    if (n) |v| {
+        let y = v
+    }
+}

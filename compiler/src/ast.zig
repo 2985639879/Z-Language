@@ -29,6 +29,8 @@ pub const TypeRef = union(enum) {
     many_ptr: *TypeRef,
     /// `[N]T`
     array: Array,
+    /// `[_]T` — length inferred from the initializer / literal (§19.1).
+    inferred_array: *TypeRef,
     /// `?T`
     optional: *TypeRef,
     /// `!T` — error union; `!void` uses `named` named "void".
@@ -77,6 +79,7 @@ pub const TypeRef = union(enum) {
             .optional => |x| eql(x.*, b.optional.*),
             .error_union => |x| eql(x.*, b.error_union.*),
             .array => |x| x.len == b.array.len and eql(x.elem.*, b.array.elem.*),
+            .inferred_array => |x| eql(x.*, b.inferred_array.*),
             .ptr => |x| x.mutable == b.ptr.mutable and eql(x.child.*, b.ptr.child.*),
             .raw_ptr => |x| x.mutable == b.raw_ptr.mutable and eql(x.child.*, b.raw_ptr.child.*),
             .func => |x| blk: {
@@ -162,6 +165,9 @@ pub const Expr = union(enum) {
     unary: struct { op: UnaryOp, operand: *Expr, span: Span },
     binary: struct { op: BinaryOp, lhs: *Expr, rhs: *Expr, span: Span },
     struct_init: struct { type_name: []const u8, fields: []const FieldInit, span: Span },
+    /// Array literal: `[3]i32{1,2,3}`, `[_]i32{...}` or `[3]i32{ a, b, c }`.
+    /// `ty` is null only for `[_]T{...}` with elided element type (not M1).
+    array_lit: struct { ty: ?*TypeRef, elems: []const *Expr, span: Span },
     /// `.variant` (payload == null) or `.variant(expr)`.
     enum_lit: struct { name: []const u8, payload: ?*Expr, span: Span },
     cast: struct { operand: *Expr, ty: *TypeRef, span: Span },
@@ -174,6 +180,8 @@ pub const Expr = union(enum) {
     if_expr: *IfExpr,
     match_expr: *MatchExpr,
     block: *Block,
+    /// `unsafe { ... }` — raw-pointer operations are only allowed inside (§4.1.4, §10.6).
+    unsafe_block: struct { block: *Block, span: Span },
 };
 
 pub const IfExpr = struct {
@@ -294,6 +302,7 @@ pub const AggregateKind = enum { struct_, class, union_ };
 pub const StructDecl = struct {
     kind: AggregateKind,
     name: []const u8,
+    visibility: Visibility = .private,
     generics: []const GenericParam = &.{},
     fields: []const FieldDecl,
     methods: []const *FnDecl,
@@ -308,12 +317,14 @@ pub const EnumVariant = struct {
 
 pub const EnumDecl = struct {
     name: []const u8,
+    visibility: Visibility = .private,
     variants: []const EnumVariant,
     span: Span,
 };
 
 pub const InterfaceDecl = struct {
     name: []const u8,
+    visibility: Visibility = .private,
     methods: []const *FnDecl,
     span: Span,
 };
@@ -350,6 +361,8 @@ pub const Item = union(enum) {
 
 pub const File = struct {
     module: []const u8 = "",
+    /// `#![unsafe]` — module opts into raw pointers (§4.1.4). M1: parsed by frontend.
+    is_unsafe: bool = false,
     imports: []const ImportDecl,
     items: []const Item,
     span: Span,
@@ -376,6 +389,7 @@ pub fn exprSpan(e: *const Expr) Span {
         .unary => |x| x.span,
         .binary => |x| x.span,
         .struct_init => |x| x.span,
+        .array_lit => |x| x.span,
         .enum_lit => |x| x.span,
         .cast => |x| x.span,
         .try_expr => |x| x.span,
@@ -387,6 +401,7 @@ pub fn exprSpan(e: *const Expr) Span {
         .if_expr => |x| x.span,
         .match_expr => |x| x.span,
         .block => |x| x.span,
+        .unsafe_block => |x| x.span,
     };
 }
 
