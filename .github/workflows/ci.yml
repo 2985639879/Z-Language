@@ -1,0 +1,40 @@
+# Z M1 CI — 对应规范 §19.2 门禁中 M1 已可执行的部分。
+# 尚未实现的门禁（FFI 审计、SBOM、漏洞扫描、并发压测、.zui 风格门禁的完整版）
+# 在 docs/spec-compliance.md 中标注为未实现，不在此伪造。
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install locked Zig toolchain (0.14.1)
+        run: |
+          curl -fsSL https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz -o /tmp/zig.tar.xz
+          tar -xJf /tmp/zig.tar.xz -C /opt
+          echo "/opt/zig-x86_64-linux-0.14.1" >> "$GITHUB_PATH"
+
+      - name: Build z CLI
+        run: zig build --prefix ./zig-out
+
+      - name: Compiler unit tests
+        run: zig build test
+
+      - name: End-to-end + negative tests (§19.2 gates 1-6)
+        run: bash tests/run.sh
+
+      - name: Formatting is stable
+        run: ./z fmt --check examples std 2>/dev/null || (echo "fmt check failed" && exit 1)
+
+      - name: Text search benchmark report (§8.2 gate)
+        run: bash benchmarks/text_search/run.sh
+
+      - name: Upload benchmark report
+        uses: actions/upload-artifact@v4
+        with:
+          name: text-search-bench
+          path: benchmarks/text_search/results.md

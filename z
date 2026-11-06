@@ -13,6 +13,6 @@ elif [ -n "$(find "$ROOT/compiler/src" "$ROOT/build.zig" -newer "$BIN" -type f 2
   need_build=1
 fi
 if [ "$need_build" = "1" ]; then
-  "$ZIG" build --prefix "$ROOT/zig-out" >&2
+  ( cd "$ROOT" && "$ZIG" build --prefix "$ROOT/zig-out" >&2 )
 fi
 exec "$BIN" "$@"
