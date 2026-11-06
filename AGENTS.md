@@ -1,0 +1,95 @@
+# AGENTS.md — Z 工具链仓库工作约定（团队执行版）
+
+> 所有 Agent（含 Lead）在本仓库工作前必须读完本文件。规范原文见
+> [`language-spec/Z-Language-Spec-v8.0.md`](language-spec/Z-Language-Spec-v8.0.md)。
+
+## 0. 当前里程碑
+
+**M1 = 可运行的最小 Z 工具链**（不是完整 v8.0 实现）。目标：
+
+```text
+.z 源码 -> lexer -> parser(AST) -> checker(类型/所有权/错误) -> C99 -> zig cc -> 自包含二进制
+```
+
+`z version/check/build/run/test/fmt/lint/new/ui` 全部可用，且通过：
+单元测试（`zig build test`）+ 端到端用例（`tests/cases`）+ 负向用例（`tests/negative`）
++ 文本搜索基准（`benchmarks/text_search`）。
+
+M1 语言子集、诊断码、内置函数见 [`docs/m1-language.md`](docs/m1-language.md)，**以该文件为准**。
+
+## 1. 工具链（已锁定）
+
+- Zig **0.14.1**：`/home/ZLanguage/.toolchain/zig-x86_64-linux-0.14.1/zig`
+- 包一层 wrapper，避免全局缓存目录不可写：`/home/ZLanguage/.toolchain/bin/zig`
+- 每次 shell 先执行（或直接用绝对路径）：
+
+```bash
+export PATH=/home/ZLanguage/.toolchain/bin:$PATH
+```
+
+- 构建 CLI：`zig build --prefix ./zig-out`（产物 `zig-out/bin/z`）
+- 跑全部单元测试：`zig build test`
+- 只跑某模块测试：`zig test compiler/src/parser.zig`
+- 端到端：`./z run examples/hello.z`、`./z check tests/negative/xxx.z`
+- C 编译器：直接用 Zig 自带的 clang（`zig cc`），**不要**依赖系统 gcc 差异。
+
+## 2. 仓库结构与归属（写权限边界）
+
+| 路径 | 所有者 | 说明 |
+|---|---|---|
+| `language-spec/` | Lead | 规范原文，只读 |
+| `compiler/src/token.zig` | **Lead（冻结）** | 词法 token 契约 |
+| `compiler/src/ast.zig` | **Lead（冻结）** | AST 契约 |
+| `compiler/src/diag.zig` | **Lead（冻结）** | 诊断/渲染契约 |
+| `compiler/src/types.zig` | **Lead（冻结）** | 类型表示 + Program 契约 |
+| `compiler/src/main.zig` | Lead | CLI 参数解析 |
+| `compiler/src/lexer.zig` | frontend | 词法分析 |
+| `compiler/src/parser.zig` | frontend | 语法分析 |
+| `compiler/src/checker.zig` | semantics | 语义检查 |
+| `compiler/src/codegen_c.zig` | backend | C99 代码生成 |
+| `compiler/src/pipeline.zig` | backend | 编排水位：文件、import、zig cc、诊断渲染 |
+| `compiler/src/fmt.zig` | tooling | `z fmt`（.z） |
+| `compiler/src/zui.zig` | tooling | `.zui` 解析/格式化/编译期转换 |
+| `runtime/` | backend | C 运行时（分配器、panic、字符串、SIMD 搜索、refcount） |
+| `std/` | stdlib | Z 标准库源码 + `std/algorithms/` 算法注册表 |
+| `examples/`, `tests/cases`, `tests/negative`, `tests/run.sh`, `benchmarks/` | stdlib | 示例、正/负向用例、基准 |
+| `README.md`, `docs/`, `ROADMAP.md` | docs | 文档；不得夸大实现状态 |
+| `adr/`, `rfcs/` | Lead | 架构决策/RFC |
+
+**硬规则**：
+1. 只写自己名下的文件。需要改冻结契约（token/ast/diag/types）时，发消息给 Lead 说明原因。
+2. 不要 `git commit`/`git push`（Lead 统一提交）。不要删除别人的文件。
+3. 不用 `cat` 读文件（用 read 工具）；不装新依赖；不访问网络（除 Lead 允许）。
+4. 构建冲突：别的模块正在被改时 `zig build` 可能暂时失败。**只对自己的模块跑
+   `zig test compiler/src/<你的文件>.zig`**；集成失败交给 Lead。
+5. 报告中必须给出：改了哪些文件、跑了哪些命令、真实输出、未完成/已知缺陷。
+
+## 3. 每步自检（提交给 Lead 前）
+
+```bash
+# 你的模块必须单独通过（这是你必须保证的）
+zig test compiler/src/<module>.zig
+
+# 端到端（backend/stdlib 负责；其他人尽力）
+./z build examples/hello.z -o /tmp/hello && /tmp/hello
+```
+
+## 4. 诊断码约定（`diag.DiagBag.errf("E0301", span, ...)`）
+
+| 段 | 领域 | 例 |
+|---|---|---|
+| E01xx | 词法/语法 | E0101 非法字符、E0104 期望 token |
+| E02xx | 名字/类型 | E0201 未定义符号、E0202 类型不匹配、E0203 未知字段 |
+| E03xx | 所有权/借用/可变性 | E0301 不可变赋值、E0302 移动后使用、E0303 借用冲突 |
+| E04xx | 可空 | E0401 可空未处理、E0402 对非可空用 `if |v|` |
+| E05xx | 泛型 | E0501 约束不满足、E0502 无法推断 |
+| E06xx | 错误处理 | E0601 未处理的 `!T` 调用、E0602 块级 try 内 catch、E0603 catch 吞错 |
+| E07xx | 并发/不安全 | E0701 unsafe 使用、E0702 非 Send 跨线程（M1 仅占位） |
+| E08xx | .zui | E0801 属性顺序、E0802 未解析绑定、E0803 嵌套超限 |
+| L0xxx | Lint 警告 | L0001 嵌套超 4 层、L0002 块级 try 超 5 行、L0003 未使用 |
+
+## 5. 沟通
+
+- 需要契约变更 / 发现别人模块阻塞你 → `send_message` 给 `lead`（Lead 名 `lead`）。
+- 不要等别人：先用 `error.NotImplemented` 占位，保证自己的文件可编译，再继续。
+- 完成时给 Lead 发一条**结构化完成报告**（完成项 / 未完成项 / 测试命令与真实输出 / 风险）。

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Z toolchain wrapper — builds the compiler on demand, then runs it.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export ZIG_GLOBAL_CACHE_DIR="$ROOT/.cache/zig"
+export ZIG_LOCAL_CACHE_DIR="$ROOT/.cache/zig-local"
+ZIG="$ROOT/.toolchain/zig-x86_64-linux-0.14.1/zig"
+BIN="$ROOT/zig-out/bin/z"
+need_build=0
+if [ ! -x "$BIN" ]; then
+  need_build=1
+elif [ -n "$(find "$ROOT/compiler/src" "$ROOT/build.zig" -newer "$BIN" -type f 2>/dev/null | head -1)" ]; then
+  need_build=1
+fi
+if [ "$need_build" = "1" ]; then
+  "$ZIG" build --prefix "$ROOT/zig-out" >&2
+fi
+exec "$BIN" "$@"

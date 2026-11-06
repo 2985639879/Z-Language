@@ -1,0 +1,30 @@
+# Z 语言路线图
+
+详细规范-实现对照见 [`docs/spec-compliance.md`](docs/spec-compliance.md)。
+
+## M1（当前）— 可运行工具链
+- [x] 规范入库、仓库骨架、工具链锁定、ADR
+- [ ] lexer / parser / AST
+- [ ] 语义检查：类型、可变性、所有权/移动、借用、错误联合覆盖、可空
+- [ ] C99 后端 + 运行时（分配、panic、字符串、SIMD 搜索）
+- [ ] CLI：check/build/run/test/fmt/lint/new/ui
+- [ ] 标准库 M1 子集、正/负向用例、文本搜索基准
+
+## M2 — 类型系统与工程完备
+- 具体错误集、`dyn` 动态分发、Drop 自动调用、接口一致性检查
+- 泛型完整单态化 + 去重 + 代码体积门禁
+- 项目内 import、`z pkg` 最小闭环、`z audit` 锁文件
+- `.zui` 编译期转换为 UI 构建代码 + headless 渲染
+- Lint 规则全集（嵌套深度、块级 try 大小、错误收敛分层）
+
+## M3 — 并发与后端
+- 结构化并发、有界通道、select、取消点、背压
+- HTTP 服务端（radix 路由、统一错误结构、分页/幂等/健康检查）
+- OTel 对齐可观测性 SDK
+
+## M4 — 生态与工具
+- LSP/DAP、REPL、增量编译、热重载、profiler、覆盖率
+- 包注册表、SBOM、签名、私有注册表
+- edition/z fix 迁移工具、LTS
+
+> P2 项（规范 §23）在补齐前保持「未提供/实验性」，见 `docs/spec-compliance.md`。

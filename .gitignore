@@ -1,0 +1,11 @@
+.zig-cache/
+zig-out/
+.cache/
+.toolchain/
+*.o
+*.a
+*.so
+*.exe
+tests/tmp/
+build/
+z-out/
