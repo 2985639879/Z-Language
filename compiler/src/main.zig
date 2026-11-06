@@ -19,6 +19,7 @@ const std = @import("std");
 const pipeline = @import("pipeline.zig");
 const fmt = @import("fmt.zig");
 const zui = @import("zui.zig");
+const pkg = @import("pkg.zig");
 
 pub const version = "0.1.0";
 pub const edition = "z2026";
@@ -38,6 +39,7 @@ const usage_text =
     \\    test [path]           run #[test] functions (file or directory)
     \\    fmt [--check] [path]  format .z/.zui sources
     \\    lint [path]           static analysis (nesting, error handling, ...)
+    \\    pkg <cmd>             package manager (add/remove/update/list/verify/audit/sbom)
     \\    ui <dump|emit-z> <file.zui>  inspect .zui compile-time transforms
     \\    version               print toolchain version info
     \\    help                  show this help
@@ -271,6 +273,13 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
         return 0;
     }
 
+    if (std.mem.eql(u8, cmd, "pkg")) {
+        return pkg.run(alloc, rest, stdout, stderr) catch |e| {
+            try stderr.print("z pkg: {s}\n", .{@errorName(e)});
+            return 2;
+        };
+    }
+
     if (std.mem.eql(u8, cmd, "ui")) {
         if (rest.len < 2) {
             try stderr.writeAll("z ui: usage: z ui <dump|emit-z> <file.zui>\n");
@@ -336,7 +345,8 @@ fn collectSourceFiles(alloc: std.mem.Allocator, path: []const u8, out: *std.Arra
     }
 }
 
-fn cmdFmtFile(alloc: std.mem.Allocator, path: []const u8, check_only: bool, stdout: anytype, stderr: anytype) !usize {    const source = std.fs.cwd().readFileAlloc(alloc, path, 64 * 1024 * 1024) catch |e| {
+fn cmdFmtFile(alloc: std.mem.Allocator, path: []const u8, check_only: bool, stdout: anytype, stderr: anytype) !usize {
+    const source = std.fs.cwd().readFileAlloc(alloc, path, 64 * 1024 * 1024) catch |e| {
         try stderr.print("z fmt: cannot read {s}: {s}\n", .{ path, @errorName(e) });
         return 0;
     };

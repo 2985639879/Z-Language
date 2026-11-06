@@ -1,0 +1,12 @@
+[package]
+name = "app"
+version = "0.1.0"
+edition = "z2026"
+description = "M2-8 package manager e2e fixture app"
+license = "MIT"
+
+[dependencies]
+mylib = { path = "../mylib", version = "^0.1.0" }
+
+[compiler]
+monomorph_budget = 64

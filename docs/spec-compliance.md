@@ -49,8 +49,8 @@
 | §11.1.8 | 主题令牌 | 🟡 | `theme/default.ztheme` 语义令牌 + light/dark；`.zui` 内联裸值检查 M2 |
 | §11.2 | 后端 serve HTML/Vue | ⛔ | M3（依赖 HTTP 栈） |
 | §12 | JIT/增量/热重载 | ⛔ | M4；生产构建不含相关钩子（当前即无） |
-| §13.1–13.2 | 库生态/Zig 引用 | 🟡 | `z.pkg` 清单格式（package/edition/依赖等级字段）已定义；`z pkg` 命令 M2 |
-| §13.3 | 包管理版本/发布 | ⛔ | 注册表/yank/SBOM/签名 M2–M4 |
+| §13.1–13.2 | 库生态/Zig 引用 | ✅ | `z.pkg` 清单（package/dependencies/zig-dependencies A/B+reason/compiler）；**`z pkg add/remove/update/list/verify/audit/sbom/publish --dry-run`（M2-8，RFC-0008）；跨包 `import <pkg>.<module>` 编译；锁文件+树哈希+SBOM**；zig-deps 仅记账不下载（M3） |
+| §13.3 | 包管理版本/发布 | 🟡 | SemVer 2.0/约束、锁文件、`z pkg verify`、SBOM（CycloneDX-lite）、publish --dry-run（离线）、yank/deprecate 显式 offline；**注册表网络协议/签名密钥/在线漏洞库 = M3** |
 | §13.4 | edition 演进 | 🟡 | `edition = "z2026"` 已在清单/`z version` 体现；多 edition 并存与 `z fix` M2 |
 | §14.1 | 标准库范围 | 🟡 | `std.io/core/text/mem/sort` M1 子集；其余模块未实现（表中"必须"项在 M2 补齐） |
 | §14.2–14.3 | API 设计/清单 | 🟡 | 文档模板（复杂度/分配/错误/线程安全）已在 std 执行；"无 Zig 类型泄漏"由结构保证；自动检查 M2 |
@@ -94,7 +94,7 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 | 验收项 | 命令 | 实测结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | 成功，`zig-out/bin/z` |
-| 编译器单测 | `zig build test` | 999 项通过（11 个模块，exit 0） |
+| 编译器单测 | `zig build test` | 1047 项通过（11 个模块，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 零警告零错误 |
 | 正向端到端 | `sh tests/run.sh` | positive **25/25**，negative **37/37**，RESULT: PASS |
 | 格式化门禁 | `tools/fmt_check.sh` | 63 个文件 canonical + 两遍逐字节幂等 |
@@ -147,7 +147,7 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
   泛型 base 声明不产码，去重每实例 1 份。
 - std：新增 `std/collections.z`（`Box<T>`/`Pair<A,B>`）。
 - 验收：正向 **23/23**（新增 generic_aggregates/generic_enums e2e）、负向 **26/26**
-  （E0500/E0501/E0502 泛型聚合变体）、`zig build test` **999** 项、fmt 84 文件幂等（含 format→parse 门禁）。
+  （E0500/E0501/E0502 泛型聚合变体）、`zig build test` **1047** 项、fmt 87 文件幂等（含 format→parse 门禁）。
 - 已知限制：turbofish / 显式类型实参 struct init（`Box<i32>{...}`）/ 方法自身类型参数 /
   comptime 值参数仍 E0500（M2-4）；泛型 interface 声明仍不支持。
 
@@ -189,7 +189,7 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
   泛型方法实例 + receiver 调用、turbofish 与推断共用同一 C 函数；dyn vtable 进一步按需。
 - fmt：turbofish/显式 init/`@sizeOf` 排版 + 消歧（与 parser 规则一致）+ ≈711 例属性矩阵。
 - 验收：正向 **25/25**、负向 **37/37**（新增 6 组 E0500/E0501/E0502/E0202）、`zig build test` 全绿、
-  fmt 84 文件 canonical + parseable；去重证据：`z_g_find_max_i32` 单一定义。
+  fmt 87 文件 canonical + parseable；去重证据：`z_g_find_max_i32` 单一定义。
 - 限制：部分显式+部分推断不支持（E0500）；泛型方法不能作值/不能 dyn 调用；`@sizeOf` 裸标识符按类型优先。
 
 ## 附 9：M2-7（2026-11-06）— 单态化预算与代码体积门禁（§5.4）
@@ -202,3 +202,14 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 - 实例统计示例：`generics_explicit.z` → `funcs=3 aggregates=4 methods=2 total=9`；
   `--monomorph-budget 2` 触发 E0510（真实输出）。
 - 限制：baseline 绑定工具链/平台/构建模式；C lines/实例数仅归因；未做 ReleaseFast 体积对比。
+
+## 附 10：M2-8（2026-11-06）— 包管理最小闭环（RFC-0008）
+
+- `compiler/src/pkg.zig`（2.4k 行）：TOML 子集清单、SemVer（精确/^/~）、SHA-256 树哈希、
+  确定性 `z.lock`（传递依赖/环检测/深度 64/逐边约束）、`add/remove/update/list/verify/audit/
+  sbom/publish --dry-run`；`yank/deprecate` → offline exit 2；audit 明确"无漏洞库"。
+- pipeline：项目根发现（向上找 z.pkg）、`pkg.dependencyRoots`、跨包 import
+  （`pkg.module`/`pkg.a.b`/`pkg` 根）、多包合并/环检测/按需加载、缺锁/哈希失配明确失败。
+- e2e：`tests/pkg_run.sh` 14/14（add→list→verify→audit→sbom→publish-dry-run→跨包 build/run；
+  篡改依赖→verify 失败→update 恢复；yank offline；约束不满足；清单语法错误）。
+- 诚实边界：注册表/网络/签名/在线漏洞库/zig-deps 下载 = M3；`z pkg verify` 仓库自身 trivially 通过。

@@ -3,7 +3,7 @@
     "block_pct": 10.0,
     "review_pct": 5.0
   },
-  "generated_at": "2026-11-06T16:56:20Z",
+  "generated_at": "2026-11-06T17:15:41Z",
   "optimize": "ReleaseSafe",
   "platform": "Linux 6.12.90+deb13-amd64 (x86_64)",
   "programs": {

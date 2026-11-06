@@ -40,17 +40,18 @@ zig build test                   # 编译器单元测试
 | 泛型函数完整单态化 + 去重（RFC-0004） | ✅ | `instantiate.zig` + `generics.z`；5 种 identity 实例、C 层去重 |
 | 显式类型实参 / 泛型方法 / `@sizeOf(T)`（RFC-0007） | ✅ | turbofish、`Box<i32>{...}`、`Box<T>.with<U>`、sizeof(4/16/64)；去重证据 |
 | 单态化预算 + 代码体积门禁（§5.4） | ✅ | `--stats monomorph`、E0510、`benchmarks/code_size` baseline（>5% REVIEW / >10% BLOCK） |
+| 包管理最小闭环（RFC-0008） | ✅ | `z pkg add/verify/audit/sbom/publish --dry-run`、确定性 `z.lock`+树哈希、跨包 import；`tests/pkg_run.sh` 14/14 |
 | `dyn Interface` 动态分发 + 接口一致性（RFC-0006） | ✅ | vtable/thunk/`?dyn` e2e；静态与动态输出一致；E0704–E0706 负向 |
 | 安全检查消除 pass（§8.4） | 🟡 | 消除率 66%（147→97），`--stats`/消融基准已建；**开销目标未达标**（avg +22.87%，见 `docs/safety-checks.md`） |
 | 运行时（分配/panic/字符串/SIMD 搜索） | ✅ | `zig cc -Wall -Wextra -Werror` 零警告；三方差分一致 |
 | `z check/build/run/test/fmt/lint/new/ui/version` | ✅ | 端到端用例 25/25、负向 37/37 |
 | 标准库 M1 子集（io/core/text/mem/sort） | ✅ | `tests/cases` 覆盖；算法注册表已建 |
-| 格式化（.z/.zui） | ✅ | 84 文件 canonical + 幂等 + format→parse 门禁；`tools/fmt_check.sh` |
+| 格式化（.z/.zui） | ✅ | 87 文件 canonical + 幂等 + format→parse 门禁；`tools/fmt_check.sh` |
 | 文本搜索基准 | ✅ | SIMD 对纯标量 4.6–11.5×，与 libc 同量级（见 `benchmarks/text_search/results.md`） |
 | 错误 payload、并发、包管理、.zui 运行时、JIT/增量、LSP/DAP、泛型聚合/方法 | ⛔ M2+ | 见 [`ROADMAP.md`](ROADMAP.md)，遇到即显式报错 |
 
-编译器单元测试合计 **999** 项（token 1 / types 2 / lexer 24 / parser 115 / instantiate 129 /
-checker 245 / codegen 18 / pipeline 269 / fmt 177 / zui 19）。M1 交付报告见 [`docs/m1-report.md`](docs/m1-report.md)；逐节实现状态见
+编译器单元测试合计 **1047** 项（token 1 / types 2 / lexer 24 / parser 115 / instantiate 129 /
+checker 245 / codegen 18 / pipeline 295 / pkg 22 / fmt 177 / zui 19）。M1 交付报告见 [`docs/m1-report.md`](docs/m1-report.md)；逐节实现状态见
 [`docs/spec-compliance.md`](docs/spec-compliance.md)，诊断码见 [`docs/diagnostics.md`](docs/diagnostics.md)。
 
 ## 仓库结构

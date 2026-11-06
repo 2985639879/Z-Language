@@ -1,0 +1,14 @@
+{
+  "lock_version": 1,
+  "generator": "z 0.1.0",
+  "packages": [
+    {
+      "name": "mylib",
+      "version": "0.1.0",
+      "source": "path+../mylib",
+      "sha256": "7265db0ef6b7e3b710cdd9c7212f73e1f96dbb2623119c63416315e35de83bd4",
+      "constraint": "^0.1.0",
+      "dependencies": []
+    }
+  ]
+}

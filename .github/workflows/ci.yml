@@ -41,6 +41,12 @@ jobs:
       - name: Code-size gate (§5.4, baseline compare)
         run: bash benchmarks/code_size/run.sh
 
+      - name: Package lock consistency (§13, offline)
+        run: ./z pkg verify
+
+      - name: Package manager end-to-end (§13)
+        run: bash tests/pkg_run.sh
+
       - name: Text search benchmark report (§8.2 gate)
         run: bash benchmarks/text_search/run.sh
 

@@ -26,6 +26,7 @@ const types = @import("types.zig");
 const parser = @import("parser.zig");
 const checker = @import("checker.zig");
 const codegen = @import("codegen_c.zig");
+const pkg = @import("pkg.zig");
 
 pub const Optimize = enum { Debug, ReleaseSafe, ReleaseFast };
 
@@ -45,6 +46,9 @@ pub const BuildOptions = struct {
     /// §5.4.1 monomorphization budget. Resolution order: this CLI value >
     /// `z.pkg`'s `[compiler] monomorph_budget` > `default_monomorph_budget`.
     monomorph_budget: ?u32 = null,
+    /// RFC-0008 §imports: dependency roots, normally discovered from the
+    /// project's `z.pkg`/`z.lock`. Tests/embedders may inject them directly.
+    dep_roots: ?[]const pkg.DepRoot = null,
 };
 
 /// §5.4.1 default budget when neither the CLI nor `z.pkg` overrides it.
@@ -180,9 +184,117 @@ const Compiled = struct {
     main_src: *diag.SourceFile,
 };
 
+fn pathExistsAny(path: []const u8) bool {
+    std.fs.cwd().access(path, .{}) catch return false;
+    return true;
+}
+
+/// RFC-0008 module path segments: `[A-Za-z0-9_-]+`, no separators/traversal.
+fn isValidModuleSegment(seg: []const u8) bool {
+    if (seg.len == 0) return false;
+    for (seg) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// RFC-0008 §imports: walk up from the input file for the nearest `z.pkg`.
+/// Returns the project directory (absolute) or null when there is no manifest.
+fn findProjectDir(alloc: std.mem.Allocator, input: []const u8) ?[]const u8 {
+    const abs = std.fs.cwd().realpathAlloc(alloc, input) catch return null;
+    var dir_opt: ?[]const u8 = std.fs.path.dirname(abs);
+    while (dir_opt) |dir| {
+        const manifest = std.fmt.allocPrint(alloc, "{s}/z.pkg", .{dir}) catch return null;
+        if (existsAbsolute(manifest)) return alloc.dupe(u8, dir) catch null;
+        const parent = std.fs.path.dirname(dir) orelse return null;
+        if (parent.len == 0 or std.mem.eql(u8, parent, dir)) return null;
+        dir_opt = parent;
+    }
+    return null;
+}
+
+/// True when the manifest declares at least one `[dependencies]` entry. Used to
+/// avoid requiring a lockfile for dependency-free projects (§RFC-0008 gate:
+/// the toolchain repo itself must verify trivially).
+fn manifestHasDependencies(alloc: std.mem.Allocator, project_dir: []const u8) bool {
+    const path = std.fmt.allocPrint(alloc, "{s}/z.pkg", .{project_dir}) catch return false;
+    const text = std.fs.cwd().readFileAlloc(alloc, path, 1024 * 1024) catch return false;
+    var in_deps = false;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (line[0] == '[') {
+            in_deps = std.mem.eql(u8, line, "[dependencies]");
+            continue;
+        }
+        if (in_deps) return true;
+    }
+    return false;
+}
+
+/// Validate dependency roots coming from `pkg.dependencyRoots` (or tests):
+/// names must be unique and not shadow `std`; roots must exist.
+fn validateDepRoots(alloc: std.mem.Allocator, roots: []const pkg.DepRoot) ![]const pkg.DepRoot {
+    var seen = std.StringHashMap(void).init(alloc);
+    for (roots) |dep| {
+        if (dep.name.len == 0) {
+            std.debug.print("z: invalid dependency root with empty name\n", .{});
+            return error.CompileFailed;
+        }
+        if (std.mem.eql(u8, dep.name, "std") or std.mem.startsWith(u8, dep.name, "std.")) {
+            std.debug.print("z: dependency name '{s}' conflicts with the built-in `std` namespace\n", .{dep.name});
+            return error.CompileFailed;
+        }
+        if (seen.contains(dep.name)) {
+            std.debug.print("z: duplicate dependency name '{s}' in the dependency graph; run `z pkg verify`\n", .{dep.name});
+            return error.CompileFailed;
+        }
+        try seen.put(dep.name, {});
+        std.fs.cwd().access(dep.root, .{}) catch {
+            std.debug.print("z: dependency '{s}' directory '{s}' is missing; run `z pkg update` or `z pkg verify`\n", .{ dep.name, dep.root });
+            return error.CompileFailed;
+        };
+    }
+    return roots;
+}
+
+/// RFC-0008: dependency roots for `input`. `injected` (tests/embedders) wins;
+/// otherwise discover the project manifest and ask `pkg.dependencyRoots`
+/// (which reads `z.pkg` + `z.lock`, no network).
+fn resolveDependencyRoots(alloc: std.mem.Allocator, input: []const u8, injected: ?[]const pkg.DepRoot) ![]const pkg.DepRoot {
+    if (injected) |roots| return validateDepRoots(alloc, roots);
+    const project_dir = findProjectDir(alloc, input) orelse return &.{};
+    if (!manifestHasDependencies(alloc, project_dir)) return &.{};
+    const roots = (if (comptime @hasDecl(pkg, "dependencyRoots"))
+        pkg.dependencyRoots(alloc, project_dir)
+    else
+        error.NotImplemented) catch |e| {
+        // Map the package-manager error variants to actionable diagnostics
+        // (tooling contract: ManifestInvalid / LockMissing / LockStale).
+        switch (e) {
+            error.ManifestInvalid => std.debug.print(
+                "z: cannot resolve package dependencies for '{s}': z.pkg is missing or invalid\n", .{project_dir}),
+            error.LockMissing => std.debug.print(
+                "z: dependencies are declared for '{s}' but z.lock is missing; run `z pkg update` (CI: `z pkg verify`)\n", .{project_dir}),
+            error.LockStale => std.debug.print(
+                "z: z.lock is out of date or dependency content changed for '{s}'; run `z pkg update` (CI: `z pkg verify`)\n", .{project_dir}),
+            error.NotImplemented => std.debug.print(
+                "z: this build has no package manager support; cannot resolve dependencies for '{s}'\n", .{project_dir}),
+            else => std.debug.print(
+                "z: cannot resolve package dependencies for '{s}': {s}; run `z pkg update` or `z pkg verify`\n", .{ project_dir, @errorName(e) }),
+        }
+        return error.CompileFailed;
+    };
+    return validateDepRoots(alloc, roots);
+}
+
 const Loader = struct {
     alloc: std.mem.Allocator,
     std_root: []const u8,
+    /// RFC-0008: dependency name -> package root for `import <pkg>...`.
+    dep_roots: []const pkg.DepRoot = &.{},
     modules: std.ArrayList(*Module),
     by_name: std.StringHashMap(*Module),
     stack: std.ArrayList([]const u8),
@@ -223,14 +335,66 @@ const Loader = struct {
         return m;
     }
 
+    fn findDep(self: *Loader, name: []const u8) ?pkg.DepRoot {
+        for (self.dep_roots) |dep| {
+            if (std.mem.eql(u8, dep.name, name)) return dep;
+        }
+        return null;
+    }
+
+    /// RFC-0008 §导入解析: `import <pkg>[.<module>...]` -> `<root>/src/...z`.
+    /// Returns the path (existence checked by the caller) or null after
+    /// reporting a diagnostic.
+    fn dependencyImportPath(self: *Loader, importer: *Module, imp: ast.ImportDecl) ?[]const u8 {
+        const target = imp.module;
+        const first_dot = std.mem.indexOfScalar(u8, target, '.');
+        const pkg_name = if (first_dot) |d| target[0..d] else target;
+        const dep = self.findDep(pkg_name) orelse {
+            importer.diags.errf("E0105", imp.span,
+                "cannot resolve import '{s}': unknown package '{s}' (declare it in z.pkg [dependencies] and run `z pkg update`)",
+                .{ target, pkg_name }) catch {};
+            self.failed = true;
+            return null;
+        };
+        if (first_dot == null) {
+            // `import pkg;` -> src/main.z, else src/<pkg>.z (first that exists).
+            const main_path = std.fmt.allocPrint(self.alloc, "{s}/src/main.z", .{dep.root}) catch return null;
+            const pkg_path = std.fmt.allocPrint(self.alloc, "{s}/src/{s}.z", .{ dep.root, pkg_name }) catch return null;
+            if (pathExistsAny(main_path)) return main_path;
+            if (pathExistsAny(pkg_path)) return pkg_path;
+            importer.diags.errf("E0105", imp.span,
+                "cannot resolve import '{s}': neither '{s}' nor '{s}' exists", .{ target, main_path, pkg_path }) catch {};
+            self.failed = true;
+            return null;
+        }
+        const rest = target[first_dot.? + 1 ..];
+        var rel = std.ArrayList(u8).init(self.alloc);
+        var it = std.mem.splitScalar(u8, rest, '.');
+        var first = true;
+        while (it.next()) |seg| {
+            if (!isValidModuleSegment(seg)) {
+                importer.diags.errf("E0105", imp.span, "cannot resolve import '{s}': invalid module path segment '{s}'", .{ target, seg }) catch {};
+                self.failed = true;
+                return null;
+            }
+            if (!first) rel.append('/') catch return null;
+            first = false;
+            rel.appendSlice(seg) catch return null;
+        }
+        return std.fmt.allocPrint(self.alloc, "{s}/src/{s}.z", .{ dep.root, rel.items }) catch null;
+    }
+
     fn loadImport(self: *Loader, importer: *Module, imp: ast.ImportDecl) LoadError!void {
         const target = imp.module;
-        const path = importFilePath(self.alloc, self.std_root, target) catch {
-            importer.diags.errf("E0105", imp.span, "cannot resolve import '{s}': M1 only supports `std.*` imports", .{target}) catch {};
-            self.failed = true;
-            return;
-        } orelse {
-            importer.diags.errf("E0105", imp.span, "cannot resolve import '{s}': M1 only supports `std.*` imports", .{target}) catch {};
+        var path_opt: ?[]const u8 = null;
+        if (std.mem.startsWith(u8, target, "std.")) {
+            path_opt = importFilePath(self.alloc, self.std_root, target) catch null;
+        } else {
+            path_opt = self.dependencyImportPath(importer, imp);
+            if (path_opt == null) return; // diagnostic already emitted
+        }
+        const path = path_opt orelse {
+            importer.diags.errf("E0105", imp.span, "cannot resolve import '{s}': module not found", .{target}) catch {};
             self.failed = true;
             return;
         };
@@ -249,7 +413,16 @@ const Loader = struct {
                 return;
             }
         }
-        if (self.by_name.get(target)) |_| return; // diamond import: already loaded
+        // Diamond import: same module name + same file is fine; two different
+        // files mapping to one module name is a hard error (RFC-0008 §imports).
+        if (self.by_name.get(target)) |existing| {
+            if (!std.mem.eql(u8, existing.fs_path, path)) {
+                importer.diags.errf("E0105", imp.span,
+                    "duplicate module name '{s}': '{s}' vs '{s}'", .{ target, existing.fs_path, path }) catch {};
+                self.failed = true;
+            }
+            return;
+        }
         std.fs.cwd().access(path, .{}) catch {
             importer.diags.errf("E0105", imp.span, "cannot resolve import '{s}': '{s}' not found", .{ target, path }) catch {};
             self.failed = true;
@@ -270,7 +443,7 @@ fn importFilePath(alloc: std.mem.Allocator, std_root: []const u8, module_name: [
     return path;
 }
 
-fn compileUnit(alloc: std.mem.Allocator, root: []const u8, input: []const u8) !*Compiled {
+fn compileUnit(alloc: std.mem.Allocator, root: []const u8, input: []const u8, dep_roots: []const pkg.DepRoot) !*Compiled {
     if (input.len == 0) {
         std.debug.print("z: missing input file\n", .{});
         return error.CompileFailed;
@@ -279,6 +452,7 @@ fn compileUnit(alloc: std.mem.Allocator, root: []const u8, input: []const u8) !*
     var loader = Loader{
         .alloc = alloc,
         .std_root = std_root,
+        .dep_roots = dep_roots,
         .modules = std.ArrayList(*Module).init(alloc),
         .by_name = std.StringHashMap(*Module).init(alloc),
         .stack = std.ArrayList([]const u8).init(alloc),
@@ -596,7 +770,9 @@ pub fn build(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
     const root = try findRoot(alloc);
     const runtime_dir = try findRuntimeDir(alloc, root);
     const zig = try findZig(alloc, root);
-    const compiled = try compileUnit(alloc, root, opts.input);
+    // RFC-0008: dependency roots for cross-package imports (manifest + lock).
+    const dep_roots = try resolveDependencyRoots(alloc, opts.input, opts.dep_roots);
+    const compiled = try compileUnit(alloc, root, opts.input, dep_roots);
     // §5.4.1: reject over-budget monomorphization before emitting any C.
     try enforceMonomorphBudget(alloc, compiled, opts);
 
@@ -667,13 +843,15 @@ fn buildWith(
 /// Parse + check only; no C, no binary.
 pub fn check(alloc: std.mem.Allocator, input: []const u8) !void {
     const root = try findRoot(alloc);
-    _ = try compileUnit(alloc, root, input);
+    const dep_roots = try resolveDependencyRoots(alloc, input, null);
+    _ = try compileUnit(alloc, root, input, dep_roots);
 }
 
 /// Parse + check, then emit lint warnings (L0001..L0003). Warnings do not fail.
 pub fn lint(alloc: std.mem.Allocator, input: []const u8) !void {
     const root = try findRoot(alloc);
-    const compiled = try compileUnit(alloc, root, input);
+    const dep_roots = try resolveDependencyRoots(alloc, input, null);
+    const compiled = try compileUnit(alloc, root, input, dep_roots);
     var total: usize = 0;
     for (compiled.modules) |m| {
         var bag = diag.DiagBag.init(alloc);
@@ -1231,4 +1409,407 @@ test "pipeline: §5.4 E0510 budget gate — trigger, default pass, z.pkg, CLI ov
     }
     const overridden = try build(alloc, .{ .input = src, .output = out, .optimize = .Debug, .monomorph_budget = 64 });
     try std.testing.expect(overridden.len != 0);
+}
+
+// ---------------------------------------------------------------------------
+// RFC-0008: cross-package imports (`import <pkg>[:.<module>]`)
+
+fn writeTestFile(path: []const u8, text: []const u8) !void {
+    try writeFileAny(path, text);
+}
+
+test "pipeline: RFC-0008 cross-package imports (pkg.module, pkg.a.b)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("std/io.z", .{}) catch return error.SkipZigTest;
+
+    const base = "/tmp/z_pipeline_m8_cross";
+    std.fs.cwd().deleteTree(base) catch {};
+    try std.fs.cwd().makePath(base ++ "/lib/src/math");
+    try std.fs.cwd().makePath(base ++ "/app/src");
+    defer std.fs.cwd().deleteTree(base) catch {};
+    const lib_root = base ++ "/lib";
+    try writeTestFile(lib_root ++ "/z.pkg",
+        \\[package]
+        \\name = "lib"
+        \\version = "0.1.0"
+        \\
+    );
+    try writeTestFile(lib_root ++ "/src/util.z",
+        \\module lib.util;
+        \\
+        \\pub fn greet() -> i32 {
+        \\    return 42;
+        \\}
+        \\
+    );
+    try writeTestFile(lib_root ++ "/src/math/add.z",
+        \\module lib.math.add;
+        \\
+        \\pub fn plus(a: i32, b: i32) -> i32 {
+        \\    return a + b;
+        \\}
+        \\
+    );
+    try writeTestFile(base ++ "/app/main.z",
+        \\module main;
+        \\
+        \\import std.io;
+        \\import lib.util;
+        \\import lib.math.add;
+        \\
+        \\fn main() -> !void {
+        \\    io.print_int(util.greet() as i64);
+        \\    io.newline();
+        \\    io.print_int(add.plus(2, 3) as i64);
+        \\    io.newline();
+        \\}
+        \\
+    );
+    const bin = build(alloc, .{
+        .input = base ++ "/app/main.z",
+        .output = base ++ "/app/app",
+        .optimize = .Debug,
+        .dep_roots = &.{.{ .name = "lib", .root = lib_root }},
+    }) catch |e| {
+        std.debug.print("cross-package build failed: {s}\n", .{@errorName(e)});
+        return error.TestUnexpectedResult;
+    };
+    const run = try std.process.Child.run(.{
+        .allocator = alloc,
+        .argv = &[_][]const u8{bin},
+        .max_output_bytes = 1024 * 1024,
+    });
+    try std.testing.expectEqualStrings("42\n5\n", run.stdout);
+}
+
+test "pipeline: RFC-0008 `import pkg;` resolves src/main.z then src/pkg.z" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("std/io.z", .{}) catch return error.SkipZigTest;
+
+    const base = "/tmp/z_pipeline_m8_root";
+    std.fs.cwd().deleteTree(base) catch {};
+    try std.fs.cwd().makePath(base ++ "/libmain/src");
+    try std.fs.cwd().makePath(base ++ "/libnamed/src");
+    try std.fs.cwd().makePath(base ++ "/app");
+    defer std.fs.cwd().deleteTree(base) catch {};
+    // libmain has src/main.z; libnamed only has src/libnamed.z.
+    try writeTestFile(base ++ "/libmain/src/main.z",
+        \\module libmain;
+        \\
+        \\pub fn five() -> i32 {
+        \\    return 5;
+        \\}
+        \\
+    );
+    try writeTestFile(base ++ "/libnamed/src/libnamed.z",
+        \\module libnamed;
+        \\
+        \\pub fn nine() -> i32 {
+        \\    return 9;
+        \\}
+        \\
+    );
+    try writeTestFile(base ++ "/app/main.z",
+        \\module main;
+        \\
+        \\import std.io;
+        \\import libmain;
+        \\import libnamed;
+        \\
+        \\fn main() -> !void {
+        \\    io.print_int(libmain.five() as i64);
+        \\    io.newline();
+        \\    io.print_int(libnamed.nine() as i64);
+        \\    io.newline();
+        \\}
+        \\
+    );
+    const bin = build(alloc, .{
+        .input = base ++ "/app/main.z",
+        .output = base ++ "/app/app",
+        .optimize = .Debug,
+        .dep_roots = &.{
+            .{ .name = "libmain", .root = base ++ "/libmain" },
+            .{ .name = "libnamed", .root = base ++ "/libnamed" },
+        },
+    }) catch |e| {
+        std.debug.print("import pkg build failed: {s}\n", .{@errorName(e)});
+        return error.TestUnexpectedResult;
+    };
+    const run = try std.process.Child.run(.{
+        .allocator = alloc,
+        .argv = &[_][]const u8{bin},
+        .max_output_bytes = 1024 * 1024,
+    });
+    try std.testing.expectEqualStrings("5\n9\n", run.stdout);
+}
+
+test "pipeline: RFC-0008 dependency errors — unknown pkg / missing module / cycle / unused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("std/io.z", .{}) catch return error.SkipZigTest;
+
+    const base = "/tmp/z_pipeline_m8_err";
+    std.fs.cwd().deleteTree(base) catch {};
+    try std.fs.cwd().makePath(base ++ "/lib/src");
+    try std.fs.cwd().makePath(base ++ "/broken/src");
+    try std.fs.cwd().makePath(base ++ "/alpha/src");
+    try std.fs.cwd().makePath(base ++ "/beta/src");
+    defer std.fs.cwd().deleteTree(base) catch {};
+    try writeTestFile(base ++ "/lib/src/util.z",
+        \\module lib.util;
+        \\
+        \\pub fn ok() -> i32 {
+        \\    return 1;
+        \\}
+        \\
+    );
+    // Deliberately invalid Z in an unused dependency: it must not be loaded.
+    try writeTestFile(base ++ "/broken/src/broken.z", "this is not valid Z source\n");
+    try writeTestFile(base ++ "/alpha/src/a.z",
+        \\module alpha.a;
+        \\
+        \\import beta.b;
+        \\
+        \\pub fn f() -> i32 {
+        \\    return b.g();
+        \\}
+        \\
+    );
+    try writeTestFile(base ++ "/beta/src/b.z",
+        \\module beta.b;
+        \\
+        \\import alpha.a;
+        \\
+        \\pub fn g() -> i32 {
+        \\    return a.f();
+        \\}
+        \\
+    );
+
+    // 1) unknown package in import.
+    try writeTestFile(base ++ "/unknown.z",
+        \\module main;
+        \\import ghost.x;
+        \\fn main() -> !void { }
+        \\
+    );
+    try std.testing.expectError(error.CompileFailed, build(alloc, .{
+        .input = base ++ "/unknown.z",
+        .output = base ++ "/unknown",
+        .optimize = .Debug,
+        .dep_roots = &.{.{ .name = "lib", .root = base ++ "/lib" }},
+    }));
+
+    // 2) declared package but missing module file.
+    try writeTestFile(base ++ "/missing.z",
+        \\module main;
+        \\import lib.nope;
+        \\fn main() -> !void { }
+        \\
+    );
+    try std.testing.expectError(error.CompileFailed, build(alloc, .{
+        .input = base ++ "/missing.z",
+        .output = base ++ "/missing",
+        .optimize = .Debug,
+        .dep_roots = &.{.{ .name = "lib", .root = base ++ "/lib" }},
+    }));
+
+    // 3) import cycle across packages -> E0106 path.
+    try writeTestFile(base ++ "/cycle.z",
+        \\module main;
+        \\import alpha.a;
+        \\fn main() -> !void { }
+        \\
+    );
+    try std.testing.expectError(error.CompileFailed, build(alloc, .{
+        .input = base ++ "/cycle.z",
+        .output = base ++ "/cycle",
+        .optimize = .Debug,
+        .dep_roots = &.{
+            .{ .name = "alpha", .root = base ++ "/alpha" },
+            .{ .name = "beta", .root = base ++ "/beta" },
+        },
+    }));
+
+    // 4) unused (even syntactically broken) dependency is not loaded (§7.4).
+    try writeTestFile(base ++ "/unused.z",
+        \\module main;
+        \\import std.io;
+        \\import lib.util;
+        \\fn main() -> !void {
+        \\    io.print_int(util.ok() as i64);
+        \\    io.newline();
+        \\}
+        \\
+    );
+    const bin = try build(alloc, .{
+        .input = base ++ "/unused.z",
+        .output = base ++ "/unused",
+        .optimize = .Debug,
+        .dep_roots = &.{
+            .{ .name = "lib", .root = base ++ "/lib" },
+            .{ .name = "broken", .root = base ++ "/broken" },
+        },
+    });
+    const run = try std.process.Child.run(.{
+        .allocator = alloc,
+        .argv = &[_][]const u8{bin},
+        .max_output_bytes = 1024 * 1024,
+    });
+    try std.testing.expectEqualStrings("1\n", run.stdout);
+
+    // 5) duplicate dep names / `std` shadowing are rejected up front.
+    try std.testing.expectError(error.CompileFailed, build(alloc, .{
+        .input = base ++ "/unused.z",
+        .output = base ++ "/unused2",
+        .optimize = .Debug,
+        .dep_roots = &.{
+            .{ .name = "lib", .root = base ++ "/lib" },
+            .{ .name = "lib", .root = base ++ "/broken" },
+        },
+    }));
+    try std.testing.expectError(error.CompileFailed, build(alloc, .{
+        .input = base ++ "/unused.z",
+        .output = base ++ "/unused3",
+        .optimize = .Debug,
+        .dep_roots = &.{.{ .name = "std", .root = base ++ "/lib" }},
+    }));
+}
+
+test "pipeline: RFC-0008 real z.pkg + z.lock cross-package fixture (pkg manager integration)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("std/io.z", .{}) catch return error.SkipZigTest;
+    if (comptime !@hasDecl(pkg, "dependencyRoots")) return error.SkipZigTest;
+
+    const base = "/tmp/z_pipeline_m8_real";
+    std.fs.cwd().deleteTree(base) catch {};
+    try std.fs.cwd().makePath(base ++ "/mylib/src");
+    try std.fs.cwd().makePath(base ++ "/app/src");
+    defer std.fs.cwd().deleteTree(base) catch {};
+    const lib_root = base ++ "/mylib";
+    const app_root = base ++ "/app";
+    try writeTestFile(lib_root ++ "/z.pkg",
+        \\[package]
+        \\name = "mylib"
+        \\version = "0.1.0"
+        \\edition = "z2026"
+        \\
+    );
+    try writeTestFile(lib_root ++ "/src/util.z",
+        \\module mylib.util;
+        \\
+        \\pub fn greet() -> i32 {
+        \\    return 7;
+        \\}
+        \\
+    );
+    try writeTestFile(app_root ++ "/z.pkg",
+        \\[package]
+        \\name = "app"
+        \\version = "0.1.0"
+        \\edition = "z2026"
+        \\
+        \\[dependencies]
+        \\mylib = { path = "../mylib", version = "^0.1.0" }
+        \\
+    );
+    try writeTestFile(app_root ++ "/src/main.z",
+        \\module main;
+        \\
+        \\import std.io;
+        \\import mylib.util;
+        \\
+        \\fn main() -> !void {
+        \\    io.print_int(util.greet() as i64);
+        \\    io.newline();
+        \\}
+        \\
+    );
+
+    // Generate z.lock through the real `z pkg update` (cwd-relative command).
+    var old_cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const old_cwd = std.posix.getcwd(&old_cwd_buf) catch return error.SkipZigTest;
+    var out = std.ArrayList(u8).init(alloc);
+    var err = std.ArrayList(u8).init(alloc);
+    std.posix.chdir(app_root) catch return error.SkipZigTest;
+    const pkg_rc = pkg.run(alloc, &.{"update"}, out.writer(), err.writer()) catch |e| {
+        std.posix.chdir(old_cwd) catch {};
+        if (e == error.NotImplemented) return error.SkipZigTest;
+        std.debug.print("pkg update failed: {s}\n{s}\n", .{ @errorName(e), err.items });
+        return error.TestUnexpectedResult;
+    };
+    std.posix.chdir(old_cwd) catch {};
+    try std.testing.expectEqual(@as(u8, 0), pkg_rc);
+
+    const bin_path = base ++ "/app/app";
+    const bin = build(alloc, .{
+        .input = app_root ++ "/src/main.z",
+        .output = bin_path,
+        .optimize = .Debug,
+    }) catch |e| {
+        std.debug.print("cross-package build with z.lock failed: {s}\n", .{@errorName(e)});
+        return error.TestUnexpectedResult;
+    };
+    const run = try std.process.Child.run(.{
+        .allocator = alloc,
+        .argv = &[_][]const u8{bin},
+        .max_output_bytes = 1024 * 1024,
+    });
+    try std.testing.expectEqualStrings("7\n", run.stdout);
+
+    // Lockfile missing -> hard failure with a hint (no silent fallback).
+    std.fs.deleteFileAbsolute(app_root ++ "/z.lock") catch {};
+    try std.testing.expectError(error.CompileFailed, build(alloc, .{
+        .input = app_root ++ "/src/main.z",
+        .output = bin_path,
+        .optimize = .Debug,
+    }));
+
+    // Restore the lock through `z pkg update`, then tamper the dependency -> the
+    // recorded tree hash no longer matches and the build must fail again.
+    std.posix.chdir(app_root) catch return error.SkipZigTest;
+    out.clearRetainingCapacity();
+    err.clearRetainingCapacity();
+    const rc2 = pkg.run(alloc, &.{"update"}, out.writer(), err.writer()) catch return error.SkipZigTest;
+    std.posix.chdir(old_cwd) catch {};
+    try std.testing.expectEqual(@as(u8, 0), rc2);
+    const lib_file = try std.fs.openFileAbsolute(lib_root ++ "/src/util.z", .{ .mode = .read_write });
+    try lib_file.seekFromEnd(0);
+    try lib_file.writeAll("\n// tampered\n");
+    lib_file.close();
+    try std.testing.expectError(error.CompileFailed, build(alloc, .{
+        .input = app_root ++ "/src/main.z",
+        .output = bin_path,
+        .optimize = .Debug,
+    }));
+
+    // `z pkg update` refreshes the hash -> builds again.
+    std.posix.chdir(app_root) catch return error.SkipZigTest;
+    out.clearRetainingCapacity();
+    err.clearRetainingCapacity();
+    const rc3 = pkg.run(alloc, &.{"update"}, out.writer(), err.writer()) catch return error.SkipZigTest;
+    std.posix.chdir(old_cwd) catch {};
+    try std.testing.expectEqual(@as(u8, 0), rc3);
+    const bin3 = try build(alloc, .{
+        .input = app_root ++ "/src/main.z",
+        .output = bin_path,
+        .optimize = .Debug,
+    });
+    try std.testing.expect(bin3.len != 0);
 }

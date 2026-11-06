@@ -40,6 +40,7 @@ pub fn build(b: *std.Build) void {
         "pipeline",
         "fmt",
         "zui",
+        "pkg",
     };
     // NOTE: run each module through `zig test` as a *system command* instead of
     // `addTest` + `addRunArtifact`. The latter runs the test binary with the

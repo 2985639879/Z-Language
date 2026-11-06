@@ -1,4 +1,4 @@
-# M1 → M2-6 交付报告 — 可运行的 Z 工具链
+# M1 → M2-8 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
@@ -10,6 +10,8 @@
 - M2-4 变更：安全检查消除 pass + §8.4 开销测量（[`docs/safety-checks.md`](safety-checks.md)，实测未达标）
 - M2-5 变更：`dyn` 动态分发 + 接口一致性（[RFC-0006](../rfcs/rfc-0006-dyn-dispatch.md)）；Drop 按规范保持显式
 - M2-6 变更：显式类型实参（turbofish）/ 显式 struct init / `@sizeOf(T)` / 泛型方法（[RFC-0007](../rfcs/rfc-0007-explicit-type-args.md)）
+- M2-7 变更：单态化预算 E0510 + 代码体积门禁 `benchmarks/code_size`（§5.4）
+- M2-8 变更：包管理最小闭环 `z pkg`（[RFC-0008](../rfcs/rfc-0008-package-manager.md)），离线路径依赖/锁文件/SBOM/跨包 import
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -23,13 +25,13 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **999 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1047 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 正向端到端 | `sh tests/run.sh` | **19/19**，stdout 与 `.expected` 逐字节一致 |
 | 负向（编译器必须拒绝） | `sh tests/run.sh` | **37/37**，退出码 1 + 预期诊断码 |
 | 标准库自测 | `./z test std` | 5 passed（`#[test]` 路径） |
-| 格式化门禁 | `tools/fmt_check.sh` | 84 文件 canonical + 幂等 + **format→parse** 门禁 |
+| 格式化门禁 | `tools/fmt_check.sh` | 87 文件 canonical + 幂等 + **format→parse** 门禁 |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 见 §4，三方 hits/checksum 一致 |
 | 产物自包含 | `file $(z build …)` | `ELF 64-bit … statically linked` |
 
@@ -111,6 +113,17 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   逐程序比较：≤5% OK、>5% REVIEW(exit 1)、>10% BLOCK(exit 1)；`--update-baseline` 需人工评审；
   首次真实基线已入库（如 `g_funcs` 1,031,584 B / 241 C 行 / 7 实例），回归 +0.00% PASS。
 - 限制：单项目级预算（per-module 后续）；`z check/lint` 不跑预算；未做 ReleaseFast 体积对比。
+
+## 4.9 M2-8 包管理最小闭环（§13）
+
+- `z pkg`：TOML 子集清单、SemVer（精确/`^`/`~`）、SHA-256 树哈希、确定性 `z.lock`
+  （传递依赖/环检测/深度 64/逐边约束）、`add/remove/update/list/verify/audit/sbom/publish --dry-run`；
+  `yank/deprecate` → offline exit 2；`audit` 明确"离线无漏洞库"。
+- pipeline 跨包 import：`import <pkg>.<module>` / `<pkg>.<a>.<b>` / `<pkg>`（根模块），
+  项目根向上发现 `z.pkg`，多包合并、按需加载、缺锁/哈希失配明确失败（提示 `z pkg update`）。
+- `tests/pkg_run.sh` **14/14**：add→list→verify→audit→sbom→publish-dry-run→跨包 build/run；
+  篡改依赖 → verify 失败 → update 恢复；版本约束不满足/清单语法错误/yank offline 全部负向覆盖。
+- 诚实边界：注册表网络协议/真实发布/signature/在线漏洞库/zig-deps 下载 = M3；锁文件无时间戳（可复现）。
 
 ## 5. 已实现 / 未实现（摘要）
 

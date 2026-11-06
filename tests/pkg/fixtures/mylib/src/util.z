@@ -1,0 +1,12 @@
+/// M2-8 包管理 fixture：mylib 根模块（util）。
+/// 模块名由 import 全名（mylib.util）决定，这里不写 module 行。
+
+/// 固定问候码，保证输出确定性。
+pub fn greet() -> i32 {
+    return 7;
+}
+
+/// 返回值两倍。
+pub fn twice(x: i32) -> i32 {
+    return x * 2;
+}

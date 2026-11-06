@@ -1,0 +1,6 @@
+/// M2-8 包管理 fixture：mylib 子目录模块（mylib.math.add）。
+
+/// 两数相加。
+pub fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}

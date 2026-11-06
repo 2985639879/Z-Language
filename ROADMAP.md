@@ -20,7 +20,8 @@
 - [x] 单态化预算（E0510）+ 代码体积门禁（benchmarks/code_size，baseline，§5.4）
 - [ ] `comptime N` 值参数、泛型 interface、函数值/闭包（M2-7 剩余）
 - turbofish/值参数 + 单态化代码体积门禁
-- 项目内 import、`z pkg` 最小闭环、`z audit` 锁文件
+- [x] 包管理最小闭环（RFC-0008，M2-8）：`z pkg` add/remove/update/list/verify/audit/sbom/publish-dry-run、确定性锁文件+树哈希、跨包 import
+- [ ] 注册表网络协议 / 真实 publish/yank/deprecate / 签名 / 在线漏洞库（M3）
 - `.zui` 编译期转换为 UI 构建代码 + headless 渲染
 - Lint 规则全集（嵌套深度、块级 try 大小、错误收敛分层）
 
