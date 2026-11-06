@@ -27,9 +27,9 @@
 | §3.2 | 面向对象 | 🟡 | 组合/接口/默认不可变/默认私有/可空显式/无隐式装箱已落地；相等与哈希契约、OOP 契约测试 M2 |
 | §3.3 | 模块与工程 | 🟡 | 单文件 800 行、公开 API 文档模板已在 std 注释中执行；循环依赖检查器 M2 |
 | §4.1 | 值/引用语义 | 🟡 | 值类型按值、`class` 移动、`&T`/`&mut T`、`*T` 仅 unsafe 已落地；引用计数 `shared` M2 |
-| §4.2 | 移动与拷贝 | ✅ | 默认移动 + 移动后使用 E0302；`Copy` 分类；显式 `.copy(alloc)` M2（M1 用显式构造拷贝） |
+| §4.2 | 移动与拷贝 | ✅ | 默认移动 + 移动后使用 E0302；`Copy` 分类；显式拷贝用构造；**析构为显式 `defer x.drop();`（规范 §4.2.5 禁止隐式析构，符合）** |
 | §4.3 | 生命周期 | 🟡 | 借用/不可逃逸/移动失效由 checker 检查（语句级近似）；跨线程 Send/Sync M2 |
-| §4.4 | 接口分发 | 🟡 | 默认静态分发已落地；`dyn` 解析后报未实现（M2 才有 vtable） |
+| §4.4 | 接口分发 | ✅ | 默认静态分发；**`dyn Interface` 动态分发（M2-5，RFC-0006）：2 字胖指针、版本化 vtable（槽位=声明序）、thunk、`?dyn`、按需生成**；no downcast/`Box<dyn>`（M3）；无隐式 vtable |
 | §4.5 | 可空类型 | ✅ | `?T`、`if |v|`、`orelse`、`.?`；隐式解包 E0401/E0402 |
 | §5.1–5.2 | 泛型单态化/语法 | ✅ | **泛型函数（M2-2）与泛型 struct/class/enum + 方法（M2-3）完整单态化：多实例、去重、约束、E0509 深度、嵌套/互递归**；未支持：turbofish/方法自身类型参数/值参数（M2-4） |
 | §5.3 | comptime | ⛔ | M1 不支持 `comptime` 块/反射（`@sizeOf` 内建除外），遇到报未实现 |
@@ -94,9 +94,9 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 | 验收项 | 命令 | 实测结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | 成功，`zig-out/bin/z` |
-| 编译器单测 | `zig build test` | 817 项通过（11 个模块，exit 0） |
+| 编译器单测 | `zig build test` | 928 项通过（11 个模块，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 零警告零错误 |
-| 正向端到端 | `sh tests/run.sh` | positive **23/23**，negative **26/26**，RESULT: PASS |
+| 正向端到端 | `sh tests/run.sh` | positive **24/24**，negative **31/31**，RESULT: PASS |
 | 格式化门禁 | `tools/fmt_check.sh` | 63 个文件 canonical + 两遍逐字节幂等 |
 | `.zui` 编译期转换 | `z ui dump` / `z ui emit-z examples/todo.zui` | 树形 dump 36 行、emit-z 67 行 Z builder，无运行时解析器 |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 2–64B 模式：SIMD vs 纯标量 **4.6–11.5×**；vs libc `strstr` 0.7–1.5×；三方 hits/checksum 一致 |
@@ -147,7 +147,7 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
   泛型 base 声明不产码，去重每实例 1 份。
 - std：新增 `std/collections.z`（`Box<T>`/`Pair<A,B>`）。
 - 验收：正向 **23/23**（新增 generic_aggregates/generic_enums e2e）、负向 **26/26**
-  （E0500/E0501/E0502 泛型聚合变体）、`zig build test` **817** 项、fmt 63 文件幂等。
+  （E0500/E0501/E0502 泛型聚合变体）、`zig build test` **928** 项、fmt 70 文件幂等（含 format→parse 门禁）。
 - 已知限制：turbofish / 显式类型实参 struct init（`Box<i32>{...}`）/ 方法自身类型参数 /
   comptime 值参数仍 E0500（M2-4）；泛型 interface 声明仍不支持。
 
@@ -163,3 +163,18 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 - **实测未达标**：avg +22.87%（≤5% ✗）、worst +33.71%（≤8% ✗）、热点 +33.71%（≤3% ✗）；
   剩余优化：通用区间分析、LICM、CheckedSlice、冷热提示、跨块 CSE（M3）。
 - 未覆盖 kernel：哈希表 / 序列化 / 并发队列（对应 std 能力未实现，明确不声称）。
+
+## 附 7：M2-5（2026-11-06）— `dyn` 动态分发与接口一致性（RFC-0006）
+
+- 契约 v1.7：`ImplInfo/ImplMethod`、`InterfaceInfo.method_names`（声明顺序 = vtable 槽序）、
+  `Program.impls/dyn_interfaces/implements/findImpl`。
+- checker：`dyn I` 类型、`&T/&mut T → dyn I` coercion（具体值/未 impl → E0705）、dyn 方法调用、
+  接口一致性（缺失 E0202、重复 impl E0704、`Self` 非接收者/泛型方法 E0706）；删除 E0604。
+- codegen：`z_dyn_I` 胖指针、`z_vt_I`（版本化）+ `z_vt_I_T` + thunk、间接调用、`?dyn`、按需产码；
+  `Z_VT_VERSION=1`（[`language-abi.md`](language-abi.md)）。
+- Drop：规范 §4.2.5 禁止隐式析构，M2 仅显式 `defer x.drop();`；e2e 验证正常/错误传播路径均执行。
+- **fmt 可靠性修复**（M2-5 期间发现）：struct init 换行分隔符在格式化时丢失（修复前 2592 例矩阵
+  1232 broken），修后 format→parse 0 broken；`tools/fmt_check.sh` 新增 "format→parse" 门禁
+  （70 文件 canonical + idempotent + parseable）。
+- 验收：正向 **24/24**、负向 **31/31**、`zig build test` 全绿、fmt 门禁升级、dyn e2e 静态/动态一致。
+- 限制：无 downcast/`Box<dyn>`（M3）；`@sizeOf(dyn Shape)` 源码写法暂不支持；dyn 借用无 NLL。

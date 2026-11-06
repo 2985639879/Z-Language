@@ -38,16 +38,17 @@ zig build test                   # 编译器单元测试
 | C99 后端 + 自包含二进制 | ✅ | `z build` 产出静态二进制；`--emit-c` 可审查 |
 | 具体错误集 + 穷尽性检查（RFC-0002） | ✅ | E0606/E0607/E0608 负向用例；`errorsets.z` 端到端 |
 | 泛型函数完整单态化 + 去重（RFC-0004） | ✅ | `instantiate.zig` + `generics.z`；5 种 identity 实例、C 层去重 |
+| `dyn Interface` 动态分发 + 接口一致性（RFC-0006） | ✅ | vtable/thunk/`?dyn` e2e；静态与动态输出一致；E0704–E0706 负向 |
 | 安全检查消除 pass（§8.4） | 🟡 | 消除率 66%（147→97），`--stats`/消融基准已建；**开销目标未达标**（avg +22.87%，见 `docs/safety-checks.md`） |
 | 运行时（分配/panic/字符串/SIMD 搜索） | ✅ | `zig cc -Wall -Wextra -Werror` 零警告；三方差分一致 |
-| `z check/build/run/test/fmt/lint/new/ui/version` | ✅ | 端到端用例 21/21 |
+| `z check/build/run/test/fmt/lint/new/ui/version` | ✅ | 端到端用例 24/24、负向 31/31 |
 | 标准库 M1 子集（io/core/text/mem/sort） | ✅ | `tests/cases` 覆盖；算法注册表已建 |
-| 格式化（.z/.zui） | ✅ | 42 个文件两遍幂等；`tools/fmt_check.sh` |
+| 格式化（.z/.zui） | ✅ | 70 文件 canonical + 幂等 + format→parse 门禁；`tools/fmt_check.sh` |
 | 文本搜索基准 | ✅ | SIMD 对纯标量 4.6–11.5×，与 libc 同量级（见 `benchmarks/text_search/results.md`） |
 | 错误 payload、并发、包管理、.zui 运行时、JIT/增量、LSP/DAP、泛型聚合/方法 | ⛔ M2+ | 见 [`ROADMAP.md`](ROADMAP.md)，遇到即显式报错 |
 
-编译器单元测试合计 **817** 项（token 1 / types 2 / lexer 24 / parser 109 / instantiate 122 /
-checker 215 / codegen 16 / pipeline 234 / fmt 75 / zui 19）。M1 交付报告见 [`docs/m1-report.md`](docs/m1-report.md)；逐节实现状态见
+编译器单元测试合计 **928** 项（token 1 / types 2 / lexer 24 / parser 109 / instantiate 122 /
+checker 225 / codegen 17 / pipeline 245 / fmt 164 / zui 19）。M1 交付报告见 [`docs/m1-report.md`](docs/m1-report.md)；逐节实现状态见
 [`docs/spec-compliance.md`](docs/spec-compliance.md)，诊断码见 [`docs/diagnostics.md`](docs/diagnostics.md)。
 
 ## 仓库结构

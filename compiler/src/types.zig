@@ -301,6 +301,25 @@ pub const EnumInfo = struct {
 pub const InterfaceInfo = struct {
     name: []const u8,
     methods: std.StringHashMap(*const ast.FnDecl),
+    /// Method names in **declaration order** — this is the vtable layout order
+    /// (§4.4.4: layout is project-defined and versioned). Never reorder.
+    method_names: []const []const u8 = &.{},
+};
+
+/// One interface method implemented for a concrete type (RFC-0006).
+pub const ImplMethod = struct {
+    /// Interface method name (also the vtable slot's semantic name).
+    name: []const u8,
+    /// `Program.fn_sigs` key of the implementing method, e.g. "Point.area".
+    fn_key: []const u8,
+};
+
+/// An `impl Interface for Type { ... }` block (RFC-0006). Used by codegen to
+/// emit one vtable per (interface, target) pair.
+pub const ImplInfo = struct {
+    interface: []const u8,
+    target: []const u8,
+    methods: []const ImplMethod,
 };
 
 /// Concrete error set (RFC-0002). Variant codes are the same global codes stored
@@ -364,6 +383,11 @@ pub const Program = struct {
     /// Call-site expression -> mangled function key. The checker fills this for
     /// calls to generic functions so codegen can resolve the instantiation.
     call_mangled: std.AutoHashMap(*const ast.Expr, []const u8),
+    /// All interface implementations, in declaration order (RFC-0006).
+    impls: std.ArrayList(ImplInfo),
+    /// Interfaces that are used behind `dyn` (codegen emits vtables for them;
+    /// unused interfaces stay out of the binary, §7.4).
+    dyn_interfaces: std.StringHashMap(void),
     /// `#[test]` functions in the compilation unit, in declaration order.
     tests: std.ArrayList(*const ast.FnDecl),
     instantiations: std.ArrayList(Instantiation),
@@ -383,6 +407,8 @@ pub const Program = struct {
             .error_sets = std.StringHashMap(*ErrorSetInfo).init(alloc),
             .fn_error_sets = std.StringHashMap([]const u8).init(alloc),
             .call_mangled = std.AutoHashMap(*const ast.Expr, []const u8).init(alloc),
+            .impls = std.ArrayList(ImplInfo).init(alloc),
+            .dyn_interfaces = std.StringHashMap(void).init(alloc),
             .tests = std.ArrayList(*const ast.FnDecl).init(alloc),
             .instantiations = std.ArrayList(Instantiation).init(alloc),
         };
@@ -401,6 +427,8 @@ pub const Program = struct {
         self.error_sets.deinit();
         self.fn_error_sets.deinit();
         self.call_mangled.deinit();
+        self.impls.deinit();
+        self.dyn_interfaces.deinit();
         self.tests.deinit();
         self.instantiations.deinit();
     }
@@ -444,6 +472,24 @@ pub const Program = struct {
         const named = self.fn_error_sets.get(fn_name) orelse return null;
         if (named.len == 0) return null;
         return named;
+    }
+
+    /// True when `type_name` implements `interface_name`.
+    pub fn implements(self: *const Program, interface_name: []const u8, type_name: []const u8) bool {
+        for (self.impls.items) |impl| {
+            if (std.mem.eql(u8, impl.interface, interface_name) and
+                std.mem.eql(u8, impl.target, type_name)) return true;
+        }
+        return false;
+    }
+
+    /// Find the impl block for (interface, target).
+    pub fn findImpl(self: *const Program, interface_name: []const u8, type_name: []const u8) ?*const ImplInfo {
+        for (self.impls.items) |*impl| {
+            if (std.mem.eql(u8, impl.interface, interface_name) and
+                std.mem.eql(u8, impl.target, type_name)) return impl;
+        }
+        return null;
     }
 
     pub fn lookupFn(self: *const Program, name: []const u8) ?*const FnSig {

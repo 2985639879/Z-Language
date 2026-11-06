@@ -1,4 +1,4 @@
-# M1 → M2-4 交付报告 — 可运行的 Z 工具链
+# M1 → M2-5 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
@@ -8,6 +8,7 @@
 - M2-2 变更：泛型函数完整单态化 + 去重（[RFC-0004](../rfcs/rfc-0004-generic-monomorphization.md)）
 - M2-3 变更：泛型聚合（struct/class/enum）与泛型方法（[RFC-0005](../rfcs/rfc-0005-generic-aggregates.md)）
 - M2-4 变更：安全检查消除 pass + §8.4 开销测量（[`docs/safety-checks.md`](safety-checks.md)，实测未达标）
+- M2-5 变更：`dyn` 动态分发 + 接口一致性（[RFC-0006](../rfcs/rfc-0006-dyn-dispatch.md)）；Drop 按规范保持显式
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -21,13 +22,13 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **817 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **928 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 正向端到端 | `sh tests/run.sh` | **19/19**，stdout 与 `.expected` 逐字节一致 |
-| 负向（编译器必须拒绝） | `sh tests/run.sh` | **26/26**，退出码 1 + 预期诊断码 |
+| 负向（编译器必须拒绝） | `sh tests/run.sh` | **31/31**，退出码 1 + 预期诊断码 |
 | 标准库自测 | `./z test std` | 5 passed（`#[test]` 路径） |
-| 格式化门禁 | `tools/fmt_check.sh` | 63 个文件 canonical + 两遍逐字节幂等 |
+| 格式化门禁 | `tools/fmt_check.sh` | 70 文件 canonical + 幂等 + **format→parse** 门禁 |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 见 §4，三方 hits/checksum 一致 |
 | 产物自包含 | `file $(z build …)` | `ELF 64-bit … statically linked` |
 
@@ -75,6 +76,19 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - 工程修复：`zig build test` 由 `addTest+addRunArtifact` 改为系统命令 `zig test`，
   避免测试代码向 stdout 输出（如 `--stats` 路径）破坏 Zig 测试协议导致的挂死。
 - 下一步（M3）：通用区间分析、LICM、CheckedSlice、冷热提示、跨块 CSE；覆盖哈希/序列化/并发 kernel。
+
+## 4.6 M2-5 动态分发（§4.4）
+
+- `dyn Interface`：2 字胖指针 `{void* ptr; const z_vt_I* vt;}`，仅由 `&T`/`&mut T` 构造
+  （具体值 → E0705）；vtable 槽位 = 接口方法声明顺序，布局版本 `Z_VT_VERSION=1`
+  （[`language-abi.md`](language-abi.md)）；每 impl 生成一个 vtable + thunk；未用 `dyn` 的接口
+  不产 vtable（§7.4）。静态分发（具体类型接收者）零变化。
+- 接口一致性：缺失方法 E0202、重复 impl E0704、`Self` 非接收者/泛型方法 E0706、dyn 不存在方法 E0203。
+- Drop：规范 §4.2.5 **禁止隐式析构**，M2 只提供显式 `defer x.drop();`；e2e 验证正常路径与
+  错误传播路径均执行（`drop_normal`/`drop_error` 计数输出）。
+- 同时修复 **fmt 破坏性 bug**：struct init 换行分隔符在格式化时丢失（2592 例矩阵修复前 1232 broken，
+  修复后 0 broken）；`tools/fmt_check.sh` 新增 "format→parse" 门禁。
+- 限制：无 downcast / `Box<dyn>`（M3）；`@sizeOf(dyn Shape)` 源码写法暂不支持；dyn 借用无 NLL。
 
 ## 5. 已实现 / 未实现（摘要）
 

@@ -33,6 +33,14 @@
 //!    through Program.enums only (`Instantiation.struct_decl = null`, frozen
 //!    contract has no enum decl slot). Methods with their own type parameters,
 //!    value params and turbofish remain E0500 (M2-4).
+//!  * `dyn Interface` (RFC-0006): parsed as `Type.named{"dyn I"}`; resolveType
+//!    records Program.dyn_interfaces (on-demand vtable), validates the interface
+//!    is dyn-usable (E0706: no `Self` outside the receiver, no generic methods)
+//!    and coercion (`&T`/`&mut T` where T implements I, or same dyn) is checked
+//!    centrally in `expectValue` (E0705 for missing impl / concrete value).
+//!    `fillImpl` fills Program.impls (E0704 duplicate impls) with methods in
+//!    interface declaration order (`fn_key` = "Type.method"); interface method
+//!    calls on a dyn receiver resolve against the interface declaration.
 //!  * Cross-module visibility (E0205) is checked when a symbol is accessed
 //!    through an `import` alias; the AST carries no per-item module tag, so
 //!    bare-name accesses inside one merged compilation unit are not checked.
@@ -79,6 +87,7 @@ pub fn check(
         .error_set_decls = std.StringHashMap(*const ast.ErrorSetDecl).init(alloc),
         .variant_sets = std.StringHashMap([]const u8).init(alloc),
         .call_decls = std.AutoHashMap(*const ast.Expr, *const ast.FnDecl).init(alloc),
+        .dyn_checked = std.StringHashMap(void).init(alloc),
         .prim_map = std.StringHashMap(types.TypeId).init(alloc),
         .in_progress = std.StringHashMap(void).init(alloc),
         .inst_stack = std.ArrayList([]const u8).init(alloc),
@@ -200,6 +209,8 @@ const Checker = struct {
     variant_sets: std.StringHashMap([]const u8),
     /// Call expression -> resolved function declaration, for error-set provenance.
     call_decls: std.AutoHashMap(*const ast.Expr, *const ast.FnDecl),
+    /// Interfaces whose dyn-usability was already validated (one E0706 set each).
+    dyn_checked: std.StringHashMap(void),
     prim_map: std.StringHashMap(TypeId),
     in_progress: std.StringHashMap(void),
     /// Stack of mangled names currently being checked (E0509 chain diagnostics).
@@ -250,6 +261,7 @@ const Checker = struct {
         self.error_set_decls.deinit();
         self.variant_sets.deinit();
         self.call_decls.deinit();
+        self.dyn_checked.deinit();
         self.prim_map.deinit();
         self.in_progress.deinit();
         self.inst_stack.deinit();
@@ -560,6 +572,8 @@ const Checker = struct {
             .optional => |inner| self.isCopyDepth(inner, depth + 1),
             .error_union => |inner| self.isCopyDepth(inner, depth + 1),
             .named => |n| blk: {
+                // RFC-0006: `dyn Interface` is a non-owning fat pointer (Copy).
+                if (std.mem.startsWith(u8, n, "dyn ")) break :blk true;
                 if (self.prog.aggregates.get(n)) |agg| {
                     if (agg.kind == .class) break :blk false;
                     for (agg.fields) |f| {
@@ -674,8 +688,18 @@ const Checker = struct {
                     return self.t_unknown;
                 }
                 if (std.mem.startsWith(u8, n.name, "dyn ")) {
-                    try self.errf("E0604", span, "dynamic dispatch is not supported in M1 ('{s}'); use a concrete type or an interface with static dispatch", .{n.name});
-                    return self.t_unknown;
+                    const iface_name = n.name["dyn ".len..];
+                    if (!self.prog.interfaces.contains(iface_name)) {
+                        try self.errf("E0201", span, "unknown interface '{s}' in `{s}`", .{ iface_name, n.name });
+                        return self.t_unknown;
+                    }
+                    // RFC-0006: record for on-demand vtable generation (§7.4).
+                    try self.prog.dyn_interfaces.put(iface_name, {});
+                    if (!self.dyn_checked.contains(iface_name)) {
+                        try self.dyn_checked.put(iface_name, {});
+                        try self.checkInterfaceDynUsable(iface_name, span);
+                    }
+                    return self.ctx.add(.{ .named = n.name });
                 }
                 if (self.prim_map.get(n.name)) |id| {
                     if (n.args.len != 0) {
@@ -1066,6 +1090,10 @@ const Checker = struct {
                 return actual;
             }
             if (self.expectValueInner(actual, et.optional)) return expected;
+            if (self.dynInterfaceOf(et.optional) != null) {
+                _ = try self.expectValue(e, actual, et.optional, span);
+                return expected;
+            }
             try self.errf("E0202", span, "expected '{s}', found '{s}'", .{ self.describe(expected), self.describe(actual) });
             return actual;
         }
@@ -1075,6 +1103,14 @@ const Checker = struct {
         }
         if (tagOf(at) == .optional) {
             try self.errf("E0401", span, "expected '{s}', found '{s}'; handle the optional with `if (x) |v|`, `x orelse default`, or `x.?`", .{ self.describe(expected), self.describe(actual) });
+            return actual;
+        }
+        // RFC-0006 coercion into `dyn Interface`.
+        if (self.dynInterfaceOf(expected)) |iface| {
+            return self.coerceToDyn(actual, expected, iface, span);
+        }
+        if (self.dynInterfaceOf(actual)) |_| {
+            try self.errf("E0202", span, "cannot convert '{s}' to '{s}'; `dyn` values cannot be downcast in M2-5 (no implicit unwrapping/downcast)", .{ self.describe(actual), self.describe(expected) });
             return actual;
         }
         if (self.typesCompatible(actual, expected)) return expected;
@@ -1526,6 +1562,10 @@ const Checker = struct {
 
     fn fillInterface(self: *Checker, decl: *const ast.InterfaceDecl) !void {
         const info = self.prog.interfaces.get(decl.name) orelse return;
+        var names = std.ArrayList([]const u8).init(self.alloc);
+        defer names.deinit();
+        // Generic interface methods are still E0500 (M2-4) and cannot be vtable
+        // slots, so they are not added to method_names.
         for (decl.methods) |m| {
             if (info.methods.contains(m.name)) {
                 try self.errf("E0201", m.span, "duplicate interface method '{s}' in '{s}'", .{ m.name, decl.name });
@@ -1536,7 +1576,9 @@ const Checker = struct {
                 continue;
             }
             try info.methods.put(m.name, m);
+            try names.append(m.name);
         }
+        info.method_names = try names.toOwnedSlice();
     }
 
     fn fillImpl(self: *Checker, decl: *const ast.ImplDecl) !void {
@@ -1548,7 +1590,14 @@ const Checker = struct {
             try self.errf("E0201", decl.span, "unknown target type '{s}' for impl", .{decl.target});
             return;
         };
+        // RFC-0006: at most one impl per (interface, target).
+        if (self.prog.findImpl(decl.interface, decl.target) != null) {
+            try self.errf("E0704", decl.span, "duplicate impl of interface '{s}' for type '{s}'; M2-5 allows only one impl per (interface, type)", .{ decl.interface, decl.target });
+            return;
+        }
         const target_ty = try self.ctx.add(.{ .named = decl.target });
+        var impl_methods = std.ArrayList(types.ImplMethod).init(self.alloc);
+        defer impl_methods.deinit();
         for (decl.methods) |m| {
             if (m.generics.len > 0) {
                 try self.errf("E0500", m.span, "generic impl methods are not supported yet (M2-3)", .{});
@@ -1581,6 +1630,18 @@ const Checker = struct {
                 try self.errf("E0202", decl.span, "type '{s}' does not implement method '{s}' of interface '{s}'", .{ decl.target, entry.key_ptr.*, decl.interface });
             }
         }
+        // RFC-0006: record the impl with vtable slot order = interface declaration
+        // order; fn_key matches Program.fn_sigs ("Target.method").
+        for (iface.method_names) |mname| {
+            if (!agg.methods.contains(mname)) continue; // missing -> E0202 above
+            const key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ decl.target, mname });
+            try impl_methods.append(.{ .name = mname, .fn_key = key });
+        }
+        try self.prog.impls.append(.{
+            .interface = decl.interface,
+            .target = decl.target,
+            .methods = try impl_methods.toOwnedSlice(),
+        });
     }
 
     fn checkSigCompat(self: *Checker, decl: *const ast.ImplDecl, iface_m: *const ast.FnDecl, impl_m: *const ast.FnDecl, iface_sig: types.FnSig, impl_sig: types.FnSig) !void {
@@ -1668,6 +1729,120 @@ const Checker = struct {
         for (self.method_bodies.items) |mb| {
             try self.checkFnBody(mb.decl, mb.self_type, null);
         }
+    }
+
+    // -- dyn dispatch (RFC-0006) --------------------------------------------
+
+    fn isDynLike(self: *Checker, ty: TypeId) bool {
+        if (self.dynInterfaceOf(ty) != null) return true;
+        const t = self.ctx.get(ty);
+        if (tagOf(t) == .optional) return self.dynInterfaceOf(t.optional) != null;
+        return false;
+    }
+
+    fn dynInterfaceOf(self: *Checker, ty: TypeId) ?[]const u8 {
+        const t = self.ctx.get(ty);
+        if (tagOf(t) != .named) return null;
+        if (!std.mem.startsWith(u8, t.named, "dyn ")) return null;
+        return t.named["dyn ".len..];
+    }
+
+    /// Validate that `interface` can be used behind `dyn` (E0706): only the
+    /// `self: &Self`/`&mut Self` receiver may mention `Self`; methods must not
+    /// have their own type parameters (vtable slots cannot be generic).
+    fn checkInterfaceDynUsable(self: *Checker, iface_name: []const u8, span: Span) !void {
+        const decl = self.iface_decls.get(iface_name) orelse return;
+        for (decl.methods) |m| {
+            if (m.generics.len > 0) {
+                try self.errf("E0706", span, "interface '{s}' cannot be used behind `dyn`: method '{s}' has its own type parameters (vtable slots cannot be generic); use static dispatch", .{ iface_name, m.name });
+                continue;
+            }
+            var bad = false;
+            for (m.params, 0..) |p, i| {
+                if (p.is_self and i == 0) continue; // receiver `&Self` is allowed
+                if (typeRefContainsSelf(p.ty)) {
+                    bad = true;
+                    break;
+                }
+            }
+            if (!bad) {
+                if (m.ret) |r| {
+                    if (typeRefContainsSelf(r)) bad = true;
+                }
+            }
+            if (bad) {
+                try self.errf("E0706", span, "interface '{s}' cannot be used behind `dyn`: method '{s}' uses `Self` outside the receiver; vtable methods may only take `&Self`/`&mut Self` as the receiver", .{ iface_name, m.name });
+            }
+        }
+    }
+
+    /// `&T`/`&mut T` (where T implements iface) or `dyn iface` -> `dyn iface`.
+    fn coerceToDyn(self: *Checker, actual: TypeId, expected: TypeId, iface: []const u8, span: Span) !TypeId {
+        if (self.dynInterfaceOf(actual)) |actual_iface| {
+            if (std.mem.eql(u8, actual_iface, iface)) return expected;
+            try self.errf("E0202", span, "cannot convert '{s}' to '{s}'; only the same `dyn` interface is assignable", .{ self.describe(actual), self.describe(expected) });
+            return actual;
+        }
+        const at = self.ctx.get(actual);
+        switch (at) {
+            .ptr => |p| return self.coerceBorrowToDyn(p.child, expected, iface, span),
+            .named => |n| {
+                if (self.prog.implements(iface, n)) {
+                    try self.errf("E0705", span, "cannot construct '{s}' from a concrete value of type '{s}' (would copy/own it); borrow it: `&value`", .{ self.describe(expected), n });
+                } else {
+                    try self.errf("E0705", span, "type '{s}' does not implement interface '{s}'; add `impl {s} for {s}` before constructing '{s}'", .{ n, iface, iface, n, self.describe(expected) });
+                }
+                return actual;
+            },
+            else => {
+                try self.errf("E0202", span, "expected '{s}', found '{s}'; `dyn` can only be constructed from `&T`/`&mut T` (and other `dyn` values)", .{ self.describe(expected), self.describe(actual) });
+                return actual;
+            },
+        }
+    }
+
+    fn coerceBorrowToDyn(self: *Checker, child: TypeId, expected: TypeId, iface: []const u8, span: Span) !TypeId {
+        const ct = self.ctx.get(child);
+        if (tagOf(ct) == .named) {
+            if (self.prog.implements(iface, ct.named)) return expected;
+            try self.errf("E0705", span, "type '{s}' does not implement interface '{s}'; add `impl {s} for {s}` before constructing '{s}'", .{ ct.named, iface, iface, ct.named, self.describe(expected) });
+            return child;
+        }
+        try self.errf("E0202", span, "cannot construct '{s}' from a reference to '{s}'; `dyn` requires a reference to a concrete type that implements the interface", .{ self.describe(expected), self.describe(child) });
+        return child;
+    }
+
+    /// Resolve an interface method declaration (static signature source).
+    fn interfaceMethodDecl(self: *Checker, iface_name: []const u8, method: []const u8) ?*const ast.FnDecl {
+        const decl = self.iface_decls.get(iface_name) orelse return null;
+        for (decl.methods) |m| {
+            if (std.mem.eql(u8, m.name, method)) return m;
+        }
+        return null;
+    }
+
+    fn buildDynMethodSig(self: *Checker, iface_name: []const u8, base_ty: TypeId, mdecl: *const ast.FnDecl) !types.FnSig {
+        const key = try std.fmt.allocPrint(self.alloc, "dyn {s}.{s}", .{ iface_name, mdecl.name });
+        return self.buildFnSigFor(mdecl, key, base_ty, null, &.{});
+    }
+
+    /// Indirect call through `dyn Interface`: parameters/return follow the
+    /// interface declaration; the receiver is the implicit first argument.
+    fn callDynMethod(self: *Checker, call: anytype, fld: anytype, base_ty: TypeId, iface_name: []const u8) !TypeId {
+        const mdecl = self.interfaceMethodDecl(iface_name, fld.name) orelse {
+            try self.errf("E0203", fld.span, "interface '{s}' has no method '{s}'", .{ iface_name, fld.name });
+            for (call.args) |arg| _ = try self.checkExpr(arg, null);
+            return types.unknown_type;
+        };
+        if (mdecl.generics.len > 0) {
+            try self.errf("E0706", fld.span, "interface method '{s}' has its own type parameters and cannot be called through `dyn` (vtable slots cannot be generic)", .{fld.name});
+            for (call.args) |arg| _ = try self.checkExpr(arg, null);
+            return types.unknown_type;
+        }
+        const sig = try self.buildDynMethodSig(iface_name, base_ty, mdecl);
+        const ret = try self.checkArgsAgainstSig(call, sig, mdecl.name);
+        try self.setCalleeFuncType(call.callee, sig);
+        return ret;
     }
 
     // -- function signatures / bodies --------------------------------------
@@ -1948,6 +2123,19 @@ const Checker = struct {
             const prev_escape = self.borrow_escape;
             self.borrow_escape = true;
             defer self.borrow_escape = prev_escape;
+            // `let d: dyn I = &mut q;` — the dyn value is a non-owning borrow;
+            // M1 tracks borrow liveness per statement, so a dyn coercion from an
+            // explicit borrow must not lock the source for the whole block.
+            if (declared) |dt| {
+                if (self.isDynLike(dt)) {
+                    switch (init.*) {
+                        .unary => |u| {
+                            if (u.op == .addr_of or u.op == .addr_of_mut) self.borrow_escape = false;
+                        },
+                        else => {},
+                    }
+                }
+            }
             if (declared) |dt| {
                 const vt = try self.checkExpr(init, dt);
                 _ = try self.expectValue(init, vt, dt, ast.exprSpan(init));
@@ -2196,6 +2384,20 @@ const Checker = struct {
         if (obj_tag == .optional) {
             try self.errf("E0401", x.span, "cannot access field '{s}' on optional '{s}'; handle the optional first", .{ x.name, self.describe(obj_ty) });
             return types.unknown_type;
+        }
+        if (self.dynInterfaceOf(obj_ty)) |iface_name| {
+            const mdecl = self.interfaceMethodDecl(iface_name, x.name) orelse {
+                try self.errf("E0203", x.span, "interface '{s}' has no method '{s}'; a `dyn` value only exposes interface methods", .{ iface_name, x.name });
+                return types.unknown_type;
+            };
+            if (mdecl.generics.len > 0) {
+                try self.errf("E0706", x.span, "interface method '{s}' has its own type parameters and cannot be used through `dyn`", .{x.name});
+                return types.unknown_type;
+            }
+            const sig = try self.buildDynMethodSig(iface_name, obj_ty, mdecl);
+            const ft = try self.funcTypeOfSig(sig);
+            try self.prog.setTypeOf(e, ft);
+            return ft;
         }
         if (self.fieldTypeOf(obj_ty, x.name)) |ft| {
             try self.prog.setTypeOf(e, ft);
@@ -2483,6 +2685,10 @@ const Checker = struct {
     fn callFieldOrMethod(self: *Checker, call: anytype, fld: anytype) !TypeId {
         var base_ty = try self.checkExpr(fld.obj, null);
         if (try self.autoPropagated(fld.obj, base_ty)) |inner| base_ty = inner;
+        // RFC-0006: receiver statically typed `dyn Interface` -> vtable call.
+        if (self.dynInterfaceOf(base_ty)) |iface_name| {
+            return self.callDynMethod(call, fld, base_ty, iface_name);
+        }
         if (self.findMethodDecl(base_ty, fld.name)) |mdecl| {
             return self.callMethod(call, fld, base_ty, mdecl);
         }
@@ -3749,6 +3955,37 @@ const Checker = struct {
 // Free helpers
 // ---------------------------------------------------------------------------
 
+/// True when a source type mentions `Self` anywhere (RFC-0006 E0706 checks).
+fn typeRefContainsSelf(ref: *const ast.TypeRef) bool {
+    return switch (ref.*) {
+        .named => |n| blk: {
+            if (std.mem.eql(u8, n.name, "Self")) break :blk true;
+            for (n.args) |a| {
+                if (typeRefContainsSelf(a)) break :blk true;
+            }
+            break :blk false;
+        },
+        .slice => |c| typeRefContainsSelf(c),
+        .many_ptr => |c| typeRefContainsSelf(c),
+        .inferred_array => |c| typeRefContainsSelf(c),
+        .optional => |c| typeRefContainsSelf(c),
+        .error_union => |c| typeRefContainsSelf(c),
+        .array => |a| typeRefContainsSelf(a.elem),
+        .error_set_union => |x| typeRefContainsSelf(x.payload),
+        .ptr => |p| typeRefContainsSelf(p.child),
+        .raw_ptr => |p| typeRefContainsSelf(p.child),
+        .func => |f| blk: {
+            for (f.params) |p| {
+                if (typeRefContainsSelf(p)) break :blk true;
+            }
+            if (f.ret) |r| {
+                if (typeRefContainsSelf(r)) break :blk true;
+            }
+            break :blk false;
+        },
+    };
+}
+
 fn spanOfExpr(e: *const ast.Expr) Span {
     return ast.exprSpan(e);
 }
@@ -4837,15 +5074,6 @@ test "E0205 private symbol accessed through import alias" {
     });
     const diags = try runChecked(&arena, &file);
     try expectCodeCount(&diags, "E0205", 1);
-}
-
-test "E0604 dyn dispatch is rejected" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = try fnDecl(a, "f", &.{paramDecl("s", try named(a, "dyn Shape"))}, null, try mkBlock(a, &.{}, null)) }});
-    const diags = try runChecked(&arena, &file);
-    try expectCodeCount(&diags, "E0604", 1);
 }
 
 test "E0202 non-exhaustive enum match" {
@@ -6320,4 +6548,491 @@ test "E0500 generic method on generic aggregate (own type params, M2-4)" {
     var prog = try check(a, &ctx, &file, &diags);
     defer prog.deinit();
     try expectCodeCount(&diags, "E0500", 1);
+}
+
+
+// ===========================================================================
+// RFC-0006 dyn dispatch & interface consistency
+// ===========================================================================
+
+test "positive: dyn coercion, dyn method calls, ?dyn and Program maps" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Shape {
+        \\    fn area(self: &Self) -> f64;
+        \\    fn scale(self: &mut Self, k: f64) -> void;
+        \\}
+        \\
+        \\struct Point {
+        \\    x: f64
+        \\}
+        \\
+        \\impl Shape for Point {
+        \\    fn area(self: &Point) -> f64 {
+        \\        return self.x;
+        \\    }
+        \\    fn scale(self: &mut Point, k: f64) -> void {
+        \\        self.x = self.x * k;
+        \\    }
+        \\}
+        \\
+        \\fn area_of(s: dyn Shape) -> f64 {
+        \\    return s.area();
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    var p = Point { x: 2.0 };
+        \\    let d: dyn Shape = &p;
+        \\    @print_f(d.area());
+        \\    @print_f(area_of(&p));
+        \\    let e: dyn Shape = d;
+        \\    @print_f(e.area());
+        \\    let od: ?dyn Shape = &p;
+        \\    if (od) |dd| {
+        \\        @print_f(dd.area());
+        \\    }
+        \\    var p2 = Point { x: 3.0 };
+        \\    var dm: dyn Shape = &mut p2;
+        \\    dm.scale(2.0);
+        \\    @print_f(dm.area());
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+
+    try testing.expect(prog.dyn_interfaces.contains("Shape"));
+    try testing.expectEqual(@as(usize, 1), prog.impls.items.len);
+    const impl = prog.impls.items[0];
+    try testing.expectEqualStrings("Shape", impl.interface);
+    try testing.expectEqualStrings("Point", impl.target);
+    try testing.expectEqual(@as(usize, 2), impl.methods.len);
+    try testing.expectEqualStrings("area", impl.methods[0].name);
+    try testing.expectEqualStrings("Point.area", impl.methods[0].fn_key);
+    try testing.expectEqualStrings("scale", impl.methods[1].name);
+    try testing.expectEqualStrings("Point.scale", impl.methods[1].fn_key);
+    const iface = prog.interfaces.get("Shape").?;
+    try testing.expectEqual(@as(usize, 2), iface.method_names.len);
+    try testing.expectEqualStrings("area", iface.method_names[0]);
+    try testing.expectEqualStrings("scale", iface.method_names[1]);
+}
+
+test "positive: ImplInfo order follows interface declaration order" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface I {
+        \\    fn first(self: &Self) -> i32;
+        \\    fn second(self: &Self) -> i32;
+        \\}
+        \\
+        \\struct T {
+        \\    v: i32
+        \\}
+        \\
+        \\impl I for T {
+        \\    fn second(self: &T) -> i32 {
+        \\        return self.v;
+        \\    }
+        \\    fn first(self: &T) -> i32 {
+        \\        return self.v;
+        \\    }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let t = T { v: 1 };
+        \\    let d: dyn I = &t;
+        \\    @print_i(d.first() as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    const impl = prog.impls.items[0];
+    try testing.expectEqual(@as(usize, 2), impl.methods.len);
+    try testing.expectEqualStrings("first", impl.methods[0].name);
+    try testing.expectEqualStrings("T.first", impl.methods[0].fn_key);
+    try testing.expectEqualStrings("second", impl.methods[1].name);
+    try testing.expectEqualStrings("T.second", impl.methods[1].fn_key);
+}
+
+test "E0705 dyn construction from a type without impl" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Shape {
+        \\    fn area(self: &Self) -> f64;
+        \\}
+        \\
+        \\struct Circle {
+        \\    r: f64
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let c = Circle { r: 1.0 };
+        \\    let d: dyn Shape = &c;
+        \\    @print_f(d.area());
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectCodeCount(&diags, "E0705", 1);
+    try expectDiagContains(&diags, "E0705", "does not implement");
+}
+
+test "E0705 dyn construction from a concrete value" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Shape {
+        \\    fn area(self: &Self) -> f64;
+        \\}
+        \\
+        \\struct Point {
+        \\    x: f64
+        \\}
+        \\
+        \\impl Shape for Point {
+        \\    fn area(self: &Point) -> f64 {
+        \\        return self.x;
+        \\    }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let p = Point { x: 1.0 };
+        \\    let d: dyn Shape = p;
+        \\    @print_f(d.area());
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectCodeCount(&diags, "E0705", 1);
+    try expectDiagContains(&diags, "E0705", "borrow");
+}
+
+test "E0202 dyn downcast is rejected" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Shape {
+        \\    fn area(self: &Self) -> f64;
+        \\}
+        \\
+        \\struct Point {
+        \\    x: f64
+        \\}
+        \\
+        \\impl Shape for Point {
+        \\    fn area(self: &Point) -> f64 {
+        \\        return self.x;
+        \\    }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let p = Point { x: 1.0 };
+        \\    let d: dyn Shape = &p;
+        \\    let back: Point = d;
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectCodeCount(&diags, "E0202", 1);
+    try expectDiagContains(&diags, "E0202", "downcast");
+}
+
+test "E0202 impl missing an interface method" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface I {
+        \\    fn first(self: &Self) -> i32;
+        \\    fn second(self: &Self) -> i32;
+        \\}
+        \\
+        \\struct T {
+        \\    v: i32
+        \\}
+        \\
+        \\impl I for T {
+        \\    fn first(self: &T) -> i32 {
+        \\        return self.v;
+        \\    }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    @println("x");
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectCodeCount(&diags, "E0202", 1);
+    try expectDiagContains(&diags, "E0202", "does not implement method");
+}
+
+test "E0704 duplicate impl" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Shape {
+        \\    fn area(self: &Self) -> f64;
+        \\}
+        \\
+        \\struct Point {
+        \\    x: f64
+        \\}
+        \\
+        \\impl Shape for Point {
+        \\    fn area(self: &Point) -> f64 {
+        \\        return self.x;
+        \\    }
+        \\}
+        \\
+        \\impl Shape for Point {
+        \\    fn area(self: &Point) -> f64 {
+        \\        return self.x;
+        \\    }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    @println("x");
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectCodeCount(&diags, "E0704", 1);
+    try testing.expectEqual(@as(usize, 1), prog.impls.items.len);
+}
+
+test "E0706 interface with Self outside the receiver cannot be dyn" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Orderable {
+        \\    fn less(self: &Self, other: &Self) -> bool;
+        \\}
+        \\
+        \\struct N {
+        \\    v: i32
+        \\}
+        \\
+        \\impl Orderable for N {
+        \\    fn less(self: &N, other: &N) -> bool {
+        \\        return self.v < other.v;
+        \\    }
+        \\}
+        \\
+        \\fn use_it(o: dyn Orderable) -> void {
+        \\    @print_b(o.less(o));
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let n = N { v: 1 };
+        \\    use_it(&n);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectCodeCount(&diags, "E0706", 1);
+    try expectDiagContains(&diags, "E0706", "Self");
+}
+
+test "E0706 interface with a generic method cannot be dyn" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Mapper {
+        \\    fn map<U>(self: &Self, u: U) -> U;
+        \\}
+        \\
+        \\struct M {
+        \\    v: i32
+        \\}
+        \\
+        \\impl Mapper for M {
+        \\    fn map<U>(self: &M, u: U) -> U {
+        \\        return u;
+        \\    }
+        \\}
+        \\
+        \\fn use_it(m: dyn Mapper) -> void {
+        \\    @println("m");
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let m = M { v: 1 };
+        \\    use_it(&m);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectCodeCount(&diags, "E0706", 1);
+}
+
+test "E0203 dyn method does not exist" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Shape {
+        \\    fn area(self: &Self) -> f64;
+        \\}
+        \\
+        \\struct Point {
+        \\    x: f64
+        \\}
+        \\
+        \\impl Shape for Point {
+        \\    fn area(self: &Point) -> f64 {
+        \\        return self.x;
+        \\    }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let p = Point { x: 1.0 };
+        \\    let d: dyn Shape = &p;
+        \\    @print_f(d.perimeter());
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectCodeCount(&diags, "E0203", 1);
+}
+
+test "E0202 dyn method argument type mismatch" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Shape {
+        \\    fn scale(self: &Self, k: f64) -> void;
+        \\}
+        \\
+        \\struct Point {
+        \\    x: f64
+        \\}
+        \\
+        \\impl Shape for Point {
+        \\    fn scale(self: &Point, k: f64) -> void {
+        \\        @print_f(k);
+        \\    }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let p = Point { x: 1.0 };
+        \\    let d: dyn Shape = &p;
+        \\    d.scale(1);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectCodeCount(&diags, "E0202", 1);
 }

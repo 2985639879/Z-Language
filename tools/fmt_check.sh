@@ -4,6 +4,10 @@
 #   1. `z fmt --check` over every .z / .zui source in the repo tree,
 #   2. two-pass idempotency proof on temporary copies:
 #        format(format(x)) == format(x)   (byte identical)
+#   3. format -> parse gate (task-29): a temporary copy is formatted and then
+#        checked with `z check`; valid sources must stay valid.  Negative
+#      fixtures (tests/negative) must stay invalid.  This catches layout bugs
+#      that would corrupt code (e.g. dropped struct-init separators/`;`).
 #
 # Usage:  tools/fmt_check.sh [dir...]      (default: examples std gui tools)
 # Env:    Z=/path/to/z   override the CLI (default: <repo>/z)
@@ -53,22 +57,23 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/zfmt.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT INT TERM
 bad=0
 for f in $FILES; do
-    cp "$f" "$tmp/once"
-    if ! "$Z" fmt "$tmp/once" >/dev/null 2>"$tmp/err"; then
+    tmpfile="$tmp/$(basename "$f")"
+    cp "$f" "$tmpfile"
+    if ! "$Z" fmt "$tmpfile" >/dev/null 2>"$tmp/err"; then
         echo "fmt_check: format failed: $f" >&2
         sed 's/^/    /' "$tmp/err" >&2
         bad=$((bad + 1))
         continue
     fi
-    cp "$tmp/once" "$tmp/first"
-    if ! "$Z" fmt "$tmp/once" >/dev/null 2>"$tmp/err"; then
+    cp "$tmpfile" "$tmp/first"
+    if ! "$Z" fmt "$tmpfile" >/dev/null 2>"$tmp/err"; then
         echo "fmt_check: second format failed: $f" >&2
         bad=$((bad + 1))
         continue
     fi
-    if ! cmp -s "$tmp/first" "$tmp/once"; then
+    if ! cmp -s "$tmp/first" "$tmpfile"; then
         echo "fmt_check: NOT IDEMPOTENT: $f" >&2
-        diff -u "$tmp/first" "$tmp/once" | head -40 >&2 || true
+        diff -u "$tmp/first" "$tmpfile" | head -40 >&2 || true
         bad=$((bad + 1))
     fi
 done
@@ -77,7 +82,44 @@ if [ "$bad" -ne 0 ]; then
     status=1
 fi
 
+echo "== format -> parse gate (z check) =="
+bad_parse=0
+parse_count=0
+for f in $FILES; do
+    case "$f" in
+        *.zui) continue ;;  # .zui is not a compilation unit for `z check`
+    esac
+    parse_count=$((parse_count + 1))
+    tmpfile="$tmp/p_$(echo "$f" | tr '/ ' '__')"
+    cp "$f" "$tmpfile"
+    if ! "$Z" fmt "$tmpfile" >/dev/null 2>&1; then
+        echo "fmt_check: could not format for parse gate: $f" >&2
+        bad_parse=$((bad_parse + 1))
+        continue
+    fi
+    case "$f" in
+        tests/negative/*)
+            # Negative fixtures must stay invalid after formatting.
+            if "$Z" check "$tmpfile" >/dev/null 2>"$tmp/err"; then
+                echo "fmt_check: negative fixture became VALID after format: $f" >&2
+                bad_parse=$((bad_parse + 1))
+            fi
+            ;;
+        *)
+            if ! "$Z" check "$tmpfile" >/dev/null 2>"$tmp/err"; then
+                echo "fmt_check: formatted output FAILS z check: $f" >&2
+                head -12 "$tmp/err" | sed 's/^/    /' >&2
+                bad_parse=$((bad_parse + 1))
+            fi
+            ;;
+    esac
+done
+if [ "$bad_parse" -ne 0 ]; then
+    echo "fmt_check: $bad_parse/$parse_count .z file(s) failed the format->parse gate" >&2
+    status=1
+fi
+
 if [ "$status" -eq 0 ]; then
-    echo "fmt_check: OK ($count files, format canonical + idempotent)"
+    echo "fmt_check: OK ($count files, canonical + idempotent + parseable)"
 fi
 exit "$status"

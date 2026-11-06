@@ -175,6 +175,14 @@ ptrdiff_t zrt_find(zstr hay, zstr needle);
 ptrdiff_t zrt_find_from(zstr hay, zstr needle, size_t start);
 
 /* ------------------------------------------------------------------------- */
+/* dyn / vtable ABI (RFC-0006 §C)                                            */
+/* ------------------------------------------------------------------------- */
+
+/* Version of the `dyn Interface` vtable layout. Bump whenever slot order or
+ * slot signatures change (RFC-0006: layout is versioned, never reordered). */
+#define Z_VT_VERSION 1u
+
+/* ------------------------------------------------------------------------- */
 /* Error-code registry (generated code registers Program.error_names)        */
 /* ------------------------------------------------------------------------- */
 

@@ -1,0 +1,56 @@
+module main;
+
+import std.io;
+
+// dyn 动态分发示例（RFC-0006 / M2-5）。
+//
+// 接口方法默认**静态分发**（编译期按静态类型解析，零 vtable 开销）；
+// 只有显式声明 `dyn Interface` 才产生胖指针 + vtable + 间接调用。
+// 本示例对同一组对象分别走静态与动态路径，输出应一致。
+
+interface Shape {
+    fn area(self: &Self) -> f64;
+}
+
+struct Circle {
+    r: f64
+}
+
+impl Shape for Circle {
+    fn area(self: &Circle) -> f64 {
+        return 3.0 * self.r * self.r;
+    }
+}
+
+struct Square {
+    side: f64
+}
+
+impl Shape for Square {
+    fn area(self: &Square) -> f64 {
+        return self.side * self.side;
+    }
+}
+
+/// 静态分发：直接调用具体类型的 area，无 vtable。
+fn static_total(c: &Circle, s: &Square) -> f64 {
+    return c.area() + s.area();
+}
+
+/// 动态分发：两个 `dyn Shape` 参数经 vtable 间接调用（有额外间接开销）。
+fn dyn_total(a: dyn Shape, b: dyn Shape) -> f64 {
+    return a.area() + b.area();
+}
+
+fn main() -> !void {
+    let c = Circle { r: 2.0 };
+    let s = Square { side: 3.0 };
+
+    io.print("static=");
+    io.print_int(static_total(&c, &s) as i64);
+    io.newline();
+
+    io.print("dyn=");
+    io.print_int(dyn_total(&c, &s) as i64);
+    io.newline();
+}

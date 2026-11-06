@@ -131,8 +131,43 @@ impl Shape for Point {
 const MAX: usize = 1024;
 ```
 
-- 方法**静态分发**：`p.area()` 在编译期按 `p` 的静态类型解析；`dyn Shape`
-  解析后报 `E0604`（M2 实现）。
+- 方法**静态分发**：`p.area()` 在编译期按 `p` 的静态类型解析（零 vtable，§4.4.1）。
+- **动态分发（M2-5，RFC-0006）**：需要运行时多态时显式使用 `dyn Interface`：
+
+```z
+interface Shape {
+    fn area(self: &Self) -> f64;
+    fn scale(self: &mut Self, k: f64) -> void;
+}
+
+impl Shape for Point {
+    fn area(self: &Point) -> f64 { return self.x * self.y; }
+    fn scale(self: &mut Point, k: f64) -> void { self.x = self.x * k; }
+}
+
+fn total(s: dyn Shape) -> f64 {
+    return s.area();
+}
+
+fn main() -> !void {
+    var p = Point { x: 3.0, y: 4.0 };
+    let d: dyn Shape = &p;       // dyn 只能由借用构造（&p / &mut p）
+    io.print_float(d.area());    // 经 vtable 间接调用
+    let sum = total(&p);         // dyn 作参数
+    let mut q = Point { x: 1.0, y: 2.0 };
+    let dm: dyn Shape = &mut q;  // &mut 构造（借用区间按绑定级近似）
+    dm.scale(2.0);
+}
+```
+
+  - `dyn Shape` 是 **2 字胖指针** `{void* ptr; const z_vt_Shape* vt;}`，不拥有对象、
+    不引入隐藏分配；只能由 `&T`/`&mut T`（`T: impl Shape`）构造，具体值直接赋 dyn 报 `E0705`。
+  - vtable 槽位 = 接口方法**声明顺序**，布局版本 `Z_VT_VERSION = 1`（[`language-abi.md`](language-abi.md)）；
+    未使用 `dyn` 的接口不生成 vtable（§7.4）。
+  - 限制：无 downcast / `Box<dyn T>`（M3）；`Self` 出现在接收者以外的参数/返回或泛型方法 →
+    `E0706`；`@sizeOf(dyn Shape)` 的真实源码写法暂未支持（可写成 `@sizeOf(d)`，M3 补）。
+  - 借用近似：`dyn` 借用按**绑定级/语句级**（无 NLL），`&mut` 借用存活到作用域结束，
+    同一作用域内再借用同一对象会报 `E0303`。
 - `Self` 在 `interface`/`impl` 中表示实现类型。
 
 ## 4.5 泛型（M2-2 / M2-3，RFC-0004 / RFC-0005）
@@ -481,7 +516,6 @@ fn main() -> !void {
 ## 14. M1 明确不支持（必须报“未实现”，禁止静默忽略/降级）
 
 - `async`/`await`/`scope`/`detach`、通道、并发原语（§10）
-- `dyn` 动态分发（解析后报 E0604）
 - `comptime` 块、编译期反射
 - 错误 payload（`error.not_found(path)`，RFC-0003）
 - 闭包、lambda、表达式体 `on_*`

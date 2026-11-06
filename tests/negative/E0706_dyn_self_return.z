@@ -1,0 +1,26 @@
+module main;
+
+import std.io;
+
+// 接口方法在参数位置使用 Self（非接收者）→ 该接口不能用于 dyn（E0706）。
+interface Comparable {
+    fn same_as(self: &Self, other: Self) -> bool;
+}
+
+struct Point {
+    x: f64
+}
+
+impl Comparable for Point {
+    fn same_as(self: &Point, other: Point) -> bool {
+        return self.x == other.x;
+    }
+}
+
+fn try_dyn(p: &Point) -> void {
+    let c: dyn Comparable = p;
+}
+
+fn main() -> !void {
+    io.println("unreachable");
+}

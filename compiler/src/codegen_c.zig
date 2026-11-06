@@ -326,6 +326,32 @@ const CURRENT_MODULE_SEP = "\x00";
 const Range = [2]i128;
 const RangeMap = std.StringHashMap(Range);
 
+// -- RFC-0006: dyn / vtable codegen ----------------------------------------
+
+const SlotInfo = struct {
+    name: []const u8,
+    ret_c: []const u8,
+    params_c: []const []const u8,
+};
+
+const ThunkInfo = struct {
+    name: []const u8,
+    method: []const u8,
+    callee: []const u8,
+    ret_c: []const u8,
+    params_c: []const []const u8,
+};
+
+const DynVt = struct {
+    iface: []const u8,
+    target: []const u8,
+    target_c: []const u8,
+    vt_c: []const u8,
+    vt_type_c: []const u8,
+    dyn_c: []const u8,
+    thunks: []const ThunkInfo,
+};
+
 // ---------------------------------------------------------------------------
 // Codegen driver
 // ---------------------------------------------------------------------------
@@ -378,6 +404,14 @@ const Self = struct {
     /// Ranges of locals declared inside a loop body, visible only while running
     /// the loop-invariant fixed point (before body emission).
     virtual_ranges: std.StringHashMap(Range),
+    /// RFC-0006: dyn interface C typedefs already emitted.
+    dyn_done: std.StringHashMap(void),
+    /// Interface name -> vtable slot layout (declaration order).
+    dyn_slots: std.StringHashMap([]SlotInfo),
+    /// "Iface\x00Target" -> vtable instance C name.
+    dyn_vt_names: std.StringHashMap([]const u8),
+    /// Emitted vtable instances + their thunks, in deterministic order.
+    dyn_vts: std.ArrayList(*DynVt),
     next_error_code: u32 = 1,
 
     // emitted artefacts (assembled at the end, dependency ordered)
@@ -434,6 +468,10 @@ const Self = struct {
             .inst_enum_done = std.StringHashMap(void).init(alloc),
             .stats = opts.stats,
             .virtual_ranges = std.StringHashMap(Range).init(alloc),
+            .dyn_done = std.StringHashMap(void).init(alloc),
+            .dyn_slots = std.StringHashMap([]SlotInfo).init(alloc),
+            .dyn_vt_names = std.StringHashMap([]const u8).init(alloc),
+            .dyn_vts = std.ArrayList(*DynVt).init(alloc),
             .check_cache = std.StringHashMap([]const u8).init(alloc),
             .loop_indices = std.ArrayList(LoopIndexCtx).init(alloc),
             .units = std.ArrayList([]const u8).init(alloc),
@@ -673,6 +711,7 @@ const Self = struct {
     }
 
     fn ensureNamed(self: *Self, raw_name: []const u8) ![]const u8 {
+        if (dynIfaceOfName(raw_name)) |iface| return self.ensureDyn(iface);
         const last = try self.lastPathComponent(raw_name);
         if (self.inst_aggs.contains(last)) return self.ensureInstAgg(last);
         if (self.inst_enums.contains(last)) return self.ensureInstEnum(last);
@@ -2477,6 +2516,201 @@ const Self = struct {
         return en.c_name;
     }
 
+    // -- RFC-0006: dyn dispatch ---------------------------------------------
+
+    fn dynIfaceOfTy(self: *Self, ty: Ty) ?[]const u8 {
+        _ = self;
+        return switch (ty) {
+            .named => |n| dynIfaceOfName(n),
+            else => null,
+        };
+    }
+
+    fn dynCName(self: *Self, iface: []const u8) ![]const u8 {
+        return self.fmt("z_dyn_{s}", .{try self.sanitize(iface)});
+    }
+
+    fn vtTypeCName(self: *Self, iface: []const u8) ![]const u8 {
+        return self.fmt("z_vt_{s}", .{try self.sanitize(iface)});
+    }
+
+    fn ifaceInfoOf(self: *Self, iface: []const u8) ?*const types.InterfaceInfo {
+        const p = self.program orelse return null;
+        return p.interfaces.get(iface);
+    }
+
+    /// Vtable slot layout: interface declaration order, receiver as `void*`,
+    /// remaining params/return mapped to C types (Self beyond the receiver is
+    /// not dyn-compatible: E0706 from the checker, E0901 as a backend guard).
+    fn interfaceSlots(self: *Self, iface: []const u8) ![]SlotInfo {
+        if (self.dyn_slots.get(iface)) |slots| return slots;
+        const info = self.ifaceInfoOf(iface) orelse
+            return self.cgErr("E0901", .{}, "codegen: dyn interface '{s}' was not recorded by the checker", .{iface});
+        var slots = std.ArrayList(SlotInfo).init(self.alloc);
+        for (info.method_names) |mname| {
+            const mdecl = info.methods.get(mname) orelse
+                return self.cgErr("E0901", .{}, "codegen: interface '{s}' method '{s}' has no declaration", .{ iface, mname });
+            // Self may only appear as the receiver for dyn-compatible interfaces.
+            for (mdecl.params, 0..) |prm, i| {
+                if (i == 0 and prm.is_self) continue;
+                if (typeRefHasSelf(prm.ty)) {
+                    return self.cgErr("E0901", mdecl.span, "codegen: interface '{s}' is not dyn-compatible: 'Self' in parameter of '{s}' (E0706)", .{ iface, mname });
+                }
+            }
+            if (mdecl.ret) |r| {
+                if (typeRefHasSelf(r)) {
+                    return self.cgErr("E0901", mdecl.span, "codegen: interface '{s}' is not dyn-compatible: 'Self' in return of '{s}' (E0706)", .{ iface, mname });
+                }
+            }
+            const ret_ty: Ty = if (mdecl.ret) |r| try self.tyFromRef(r) else Ty.void;
+            const ret_c = try self.cType(ret_ty);
+            var params = std.ArrayList([]const u8).init(self.alloc);
+            for (mdecl.params, 0..) |prm, i| {
+                if (i == 0 and prm.is_self) continue;
+                const pty = try self.tyFromRef(prm.ty);
+                try params.append(try self.cType(pty));
+            }
+            try slots.append(.{ .name = mname, .ret_c = ret_c, .params_c = params.items });
+        }
+        const result = slots.items;
+        try self.dyn_slots.put(try self.alloc.dupe(u8, iface), result);
+        return result;
+    }
+
+    fn ensureDyn(self: *Self, iface: []const u8) ![]const u8 {
+        const dyn_c = try self.dynCName(iface);
+        if (self.dyn_done.contains(iface)) return dyn_c;
+        try self.dyn_done.put(try self.alloc.dupe(u8, iface), {});
+        const vt_c = try self.vtTypeCName(iface);
+        const slots = try self.interfaceSlots(iface);
+        var code = Buf.init(self.alloc);
+        try code.writer().print("typedef struct {s} {{\n", .{vt_c});
+        for (slots, 0..) |slot, i| {
+            try code.writer().print("  {s} (*slot{d})(void*", .{ slot.ret_c, i });
+            for (slot.params_c) |pc| try code.writer().print(", {s}", .{pc});
+            try code.writer().print(");\n", .{});
+        }
+        try code.writer().print("  uint32_t vt_version;\n}} {s};", .{vt_c});
+        try self.addUnit(vt_c, code.items);
+        const dyn_code = try self.fmt("typedef struct {s} {{ void* ptr; const {s}* vt; }} {s};", .{ dyn_c, vt_c, dyn_c });
+        try self.addUnit(dyn_c, dyn_code);
+        return dyn_c;
+    }
+
+    fn prepareDyn(self: *Self) !void {
+        const p = self.program orelse return;
+        var ifaces = std.ArrayList([]const u8).init(self.alloc);
+        var it = p.dyn_interfaces.iterator();
+        while (it.next()) |entry| try ifaces.append(entry.key_ptr.*);
+        std.mem.sort([]const u8, ifaces.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+        for (ifaces.items) |iface| {
+            _ = try self.ensureDyn(iface);
+            const slots = try self.interfaceSlots(iface);
+            const vt_type = try self.vtTypeCName(iface);
+            const dyn_c = try self.dynCName(iface);
+            for (p.impls.items) |*impl| {
+                if (!std.mem.eql(u8, impl.interface, iface)) continue;
+                const key = try self.fmt("{s}\x00{s}", .{ iface, impl.target });
+                if (self.dyn_vt_names.contains(key)) continue;
+                const target_last = try self.lastPathComponent(impl.target);
+                var target_c: []const u8 = undefined;
+                if (self.aggs.get(target_last)) |agg| {
+                    target_c = agg.c_name;
+                } else {
+                    target_c = try self.ensureNamed(impl.target);
+                }
+                const vt = try self.alloc.create(DynVt);
+                const vt_c = try self.uniqueCName(try self.fmt("z_vt_{s}_{s}", .{
+                    try self.sanitize(iface), try self.sanitize(target_last),
+                }));
+                try self.dyn_vt_names.put(key, vt_c);
+                var thunks = std.ArrayList(ThunkInfo).init(self.alloc);
+                for (slots) |slot| {
+                    // Locate the implementing method by interface method name.
+                    var impl_method: ?types.ImplMethod = null;
+                    for (impl.methods) |m| {
+                        if (std.mem.eql(u8, m.name, slot.name)) impl_method = m;
+                    }
+                    const im = impl_method orelse
+                        return self.cgErr("E0901", .{}, "codegen: impl '{s} for {s}' is missing method '{s}' (checker should report)", .{ iface, target_last, slot.name });
+                    var callee: []const u8 = "";
+                    var concrete_params: usize = 0;
+                    if (self.aggs.get(target_last)) |agg| {
+                        if (agg.methods.get(slot.name)) |f| {
+                            callee = f.c_name;
+                            concrete_params = if (f.params.len > 0 and f.params[0].is_self) f.params.len - 1 else f.params.len;
+                        }
+                    }
+                    if (callee.len == 0) {
+                        if (p.fn_sigs.get(im.fn_key)) |sig| {
+                            callee = try self.fmt("z_{s}_{s}", .{ try self.sanitize(target_last), try self.sanitize(slot.name) });
+                            concrete_params = if (sig.params.len > 0) sig.params.len - 1 else sig.params.len;
+                        } else {
+                            return self.cgErr("E0901", .{}, "codegen: no concrete method for '{s}.{s}' (fn_sigs['{s}'] missing)", .{ target_last, slot.name, im.fn_key });
+                        }
+                    }
+                    if (concrete_params != slot.params_c.len) {
+                        return self.cgErr("E0901", .{}, "codegen: impl '{s} for {s}' method '{s}' arity mismatch (checker should report)", .{ iface, target_last, slot.name });
+                    }
+                    const thunk_c = try self.uniqueCName(try self.fmt("z_vt_{s}_{s}_{s}", .{
+                        try self.sanitize(iface), try self.sanitize(target_last), try self.sanitize(slot.name),
+                    }));
+                    try thunks.append(.{
+                        .name = thunk_c,
+                        .method = slot.name,
+                        .callee = callee,
+                        .ret_c = slot.ret_c,
+                        .params_c = slot.params_c,
+                    });
+                }
+                vt.* = .{
+                    .iface = iface,
+                    .target = target_last,
+                    .target_c = target_c,
+                    .vt_c = vt_c,
+                    .vt_type_c = vt_type,
+                    .dyn_c = dyn_c,
+                    .thunks = thunks.items,
+                };
+                try self.dyn_vts.append(vt);
+                // Forward-declare the vtable object so earlier function bodies can
+                // reference it during dyn coercion (completed by emitDynArtifacts).
+                try self.protos.append(try self.fmt("static const {s} {s};", .{ vt_type, vt_c }));
+            }
+        }
+    }
+
+    fn emitDynArtifacts(self: *Self) !void {
+        for (self.dyn_vts.items) |vt| {
+            for (vt.thunks) |th| {
+                var out = Buf.init(self.alloc);
+                try out.writer().print("static {s} {s}(void* self", .{ th.ret_c, th.name });
+                for (th.params_c, 0..) |pc, i| {
+                    try out.writer().print(", {s} a{d}", .{ pc, i });
+                }
+                try out.writer().print(") {{\n", .{});
+                const is_void = std.mem.eql(u8, th.ret_c, "void");
+                if (!is_void) try out.writer().print("  return ", .{});
+                if (is_void) try out.writer().print("  ", .{});
+                try out.writer().print("{s}(({s}*)self", .{ th.callee, vt.target_c });
+                for (th.params_c, 0..) |_, i| try out.writer().print(", a{d}", .{i});
+                try out.writer().print(");\n}}\n", .{});
+                try self.bodies.append(try self.alloc.dupe(u8, out.items));
+            }
+            var vt_buf = Buf.init(self.alloc);
+            try vt_buf.writer().print("static const {s} {s} = {{\n", .{ vt.vt_type_c, vt.vt_c });
+            for (vt.thunks, 0..) |th, i| {
+                try vt_buf.writer().print("  .slot{d} = {s},\n", .{ i, th.name });
+            }
+            try vt_buf.writer().print("  .vt_version = Z_VT_VERSION,\n}};\n", .{});
+            try self.bodies.append(try self.alloc.dupe(u8, vt_buf.items));
+        }
+    }
+
     // -- RFC-0004: generic monomorphization ---------------------------------
 
     /// Record every C symbol name that is already assigned, so monomorphized
@@ -2590,6 +2824,8 @@ const Self = struct {
             };
         }
         try self.emitInstUnits();
+        // RFC-0006: dyn typedefs/vtable types/instances, only for dyn_interfaces.
+        try self.prepareDyn();
         for (self.opts.modules) |m| {
             self.cur_module = m.name;
             self.cur_module_path = m.path;
@@ -2676,6 +2912,7 @@ const Self = struct {
                 if (info.decl.body != null) try self.genFnBody(info);
             }
         }
+        try self.emitDynArtifacts();
     }
 
     fn genProto(self: *Self, f: *FnInfo) !void {
@@ -2797,22 +3034,55 @@ const Self = struct {
     /// Apply the implicit `T` -> `?T` promotion (§9.2) where a typed
     /// destination expects an optional. Never wraps unknown/optional values.
     fn coerce(self: *Self, v: Val, target: Ty) !Val {
+        // RFC-0006: `&T`/`&mut T` -> `dyn Interface` fat pointer coercion.
+        if (self.dynIfaceOfTy(target)) |iface| return self.coerceToDyn(v, iface);
         switch (target) {
             .optional => |inner| {
                 switch (v.ty) {
                     .optional, .null_ty, .unknown => return v,
                     else => {},
                 }
+                // The payload may itself need coercion (e.g. `?dyn Shape = &p`).
+                const cv = try self.coerce(v, inner.*);
                 const rc = try self.cType(target);
-                const ic = try self.cType(inner.*);
-                _ = ic;
                 return .{
-                    .text = try self.fmt("({s}){{ .has = true, .val = {s} }}", .{ rc, v.text }),
+                    .text = try self.fmt("({s}){{ .has = true, .val = {s} }}", .{ rc, cv.text }),
                     .ty = target,
                 };
             },
             else => return v,
         }
+    }
+
+    fn coerceToDyn(self: *Self, v: Val, iface: []const u8) !Val {
+        if (self.dynIfaceOfTy(v.ty)) |existing| {
+            if (std.mem.eql(u8, existing, iface)) return v;
+            return self.cgErr("E0901", .{}, "codegen: cannot convert `dyn {s}` to `dyn {s}`", .{ existing, iface });
+        }
+        const child: ?Ty = switch (v.ty) {
+            .ptr => |p| p.child.*,
+            .raw_ptr => |p| p.child.*,
+            else => null,
+        };
+        const ct = child orelse
+            return self.cgErr("E0901", .{}, "codegen: `dyn {s}` requires a borrow (`&value`, E0705 from the checker)", .{iface});
+        const tname = switch (ct) {
+            .named => |n| try self.lastPathComponent(n),
+            else => return self.cgErr("E0901", .{}, "codegen: `dyn {s}` source must be a borrowed concrete type", .{iface}),
+        };
+        const p = self.program orelse
+            return self.cgErr("E0901", .{}, "codegen: `dyn` lowering needs checker metadata (impls)", .{});
+        if (!p.implements(iface, tname)) {
+            return self.cgErr("E0901", .{}, "codegen: type '{s}' does not implement '{s}' (E0705 from the checker)", .{ tname, iface });
+        }
+        const key = try self.fmt("{s}\x00{s}", .{ iface, tname });
+        const vt = self.dyn_vt_names.get(key) orelse
+            return self.cgErr("E0901", .{}, "codegen: no vtable was generated for `impl {s} for {s}`", .{ iface, tname });
+        const dyn_c = try self.ensureDyn(iface);
+        return .{
+            .text = try self.fmt("({s}){{ .ptr = (void*)({s}), .vt = &{s} }}", .{ dyn_c, v.text, vt }),
+            .ty = Ty{ .named = try self.fmt("dyn {s}", .{iface}) },
+        };
     }
 
     // -- §8.4.3.2: compile-time folding -------------------------------------
@@ -4308,6 +4578,48 @@ const Self = struct {
 
     // -- calls --------------------------------------------------------------
 
+    /// RFC-0006: `d.vt->slotN(d.ptr, args...)` with slot index from the
+    /// interface's declaration-ordered `method_names`.
+    fn emitDynCall(self: *Self, buf: *Buf, iface: []const u8, recv: Val, mname: []const u8, args: []const *ast.Expr, callee_expr: *const ast.Expr) !Val {
+        const info = self.ifaceInfoOf(iface) orelse
+            return self.cgErr("E0901", ast.exprSpan(callee_expr), "codegen: dyn interface '{s}' is not registered", .{iface});
+        var slot: ?usize = null;
+        for (info.method_names, 0..) |n, i| {
+            if (std.mem.eql(u8, n, mname)) {
+                slot = i;
+                break;
+            }
+        }
+        const slot_i = slot orelse
+            return self.cgErr("E0901", ast.exprSpan(callee_expr), "codegen: dyn interface '{s}' has no method '{s}' (E0203 from the checker)", .{ iface, mname });
+        const mdecl = info.methods.get(mname) orelse
+            return self.cgErr("E0901", ast.exprSpan(callee_expr), "codegen: interface method '{s}.{s}' has no declaration", .{ iface, mname });
+        const dyn_c = try self.ensureDyn(iface);
+        const tmp_name = try self.tmp("z_dynv");
+        const recv_text = if (isPtrLike(recv.ty)) try self.fmt("(*({s}))", .{recv.text}) else recv.text;
+        try self.line(buf, "{s} {s} = {s};", .{ dyn_c, tmp_name, recv_text });
+        var out = Buf.init(self.alloc);
+        try out.writer().print("({s}).vt->slot{d}(({s}).ptr", .{ tmp_name, slot_i, tmp_name });
+        var arg_idx: usize = 0;
+        for (mdecl.params, 0..) |prm, i| {
+            if (i == 0 and prm.is_self) continue;
+            if (arg_idx >= args.len) {
+                return self.cgErr("E0901", ast.exprSpan(callee_expr), "codegen: too few arguments for dyn call '{s}'", .{mname});
+            }
+            const expect_ty = try self.tyFromRef(prm.ty);
+            const raw_arg = try self.expr(buf, args[arg_idx], expect_ty);
+            const av = try self.coerce(raw_arg, expect_ty);
+            try out.writer().print(", {s}", .{av.text});
+            arg_idx += 1;
+        }
+        if (arg_idx != args.len) {
+            return self.cgErr("E0901", ast.exprSpan(callee_expr), "codegen: too many arguments for dyn call '{s}'", .{mname});
+        }
+        try out.append(')');
+        const ret_ty: Ty = if (mdecl.ret) |r| try self.tyFromRef(r) else Ty.void;
+        return .{ .text = out.items, .ty = ret_ty };
+    }
+
     fn callExpr(self: *Self, buf: *Buf, call_expr: *const ast.Expr, callee: *const ast.Expr, args: []const *ast.Expr) !Val {
         // RFC-0004: monomorphized call sites are keyed by the call expression;
         // resolve them through `fn_sigs` by mangled name instead of source name.
@@ -4370,6 +4682,10 @@ const Self = struct {
                         via_ptr = true;
                     },
                     else => {},
+                }
+                // RFC-0006 §method call: dyn receiver -> vtable indirect call.
+                if (self.dynIfaceOfTy(recv_ty)) |iface| {
+                    return self.emitDynCall(buf, iface, recv, x.name, args, callee);
                 }
                 const method = self.resolveMethod(recv_ty, x.name) orelse
                     return self.cgErr("E0901", ast.exprSpan(callee), "codegen: no method '{s}' for receiver (checker should have caught this)", .{x.name});
@@ -4506,6 +4822,20 @@ const Self = struct {
         }
         if (std.mem.eql(u8, name, "@sizeOf")) {
             if (args.len != 1) return self.cgErr("E0901", span, "codegen: @sizeOf takes 1 argument", .{});
+            // Type-name form: `@sizeOf(i32)`, `@sizeOf(Box<i32>)`, `@sizeOf(dyn Shape)`.
+            if (args[0].* == .ident) {
+                const tname = args[0].ident.name;
+                if (dynIfaceOfName(tname)) |iface| {
+                    const dn = try self.ensureDyn(iface);
+                    return .{ .text = try self.fmt("((size_t)sizeof({s}))", .{dn}), .ty = usizeTy() };
+                }
+                if (isPrimitiveName(tname) or self.aggs.contains(tname) or self.enums.contains(tname) or
+                    self.inst_aggs.contains(tname) or self.inst_enums.contains(tname))
+                {
+                    const c = try self.ensureNamed(tname);
+                    return .{ .text = try self.fmt("((size_t)sizeof({s}))", .{c}), .ty = usizeTy() };
+                }
+            }
             const v = try self.expr(buf, args[0], null);
             return .{ .text = try self.fmt("((size_t)sizeof({s}))", .{v.text}), .ty = usizeTy() };
         }
@@ -4926,8 +5256,9 @@ const Self = struct {
                     return;
                 }
                 const ic = try self.cType(inner.*);
+                const cv = try self.coerce(v, inner.*);
                 const t = try self.tmp("z_rv");
-                try self.line(buf, "{s} {s} = {s};", .{ ic, t, v.text });
+                try self.line(buf, "{s} {s} = {s};", .{ ic, t, cv.text });
                 try self.emitDefersAll(buf);
                 const rc = try self.cType(self.fn_ret);
                 try self.line(buf, "return ({s}){{ .err = 0, .val = {s} }};", .{ rc, t });
@@ -4942,16 +5273,18 @@ const Self = struct {
                     return;
                 }
                 const inner = optInner(self.fn_ret).?;
+                const cv = try self.coerce(v, inner);
                 const ic = try self.cType(inner);
                 const ti = try self.tmp("z_rvi");
-                try self.line(buf, "{s} {s} = {s};", .{ ic, ti, v.text });
+                try self.line(buf, "{s} {s} = {s};", .{ ic, ti, cv.text });
                 try self.emitDefersAll(buf);
                 try self.line(buf, "return ({s}){{ .has = true, .val = {s} }};", .{ rc, ti });
             },
             else => {
+                const cv = try self.coerce(v, self.fn_ret);
                 const rc = try self.cType(self.fn_ret);
                 const t = try self.tmp("z_rv");
-                try self.line(buf, "{s} {s} = {s};", .{ rc, t, v.text });
+                try self.line(buf, "{s} {s} = {s};", .{ rc, t, cv.text });
                 try self.emitDefersAll(buf);
                 try self.line(buf, "return {s};", .{t});
             },
@@ -5170,6 +5503,37 @@ fn isUnknown(t: Ty) bool {
     };
 }
 
+/// `"dyn Shape"` -> `"Shape"`; null when the name is not a dyn type.
+fn dynIfaceOfName(name: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, name, "dyn ")) return null;
+    const rest = std.mem.trim(u8, name["dyn ".len..], " ");
+    if (rest.len == 0) return null;
+    return rest;
+}
+
+fn typeRefHasSelf(r: *const ast.TypeRef) bool {
+    return switch (r.*) {
+        .named => |n| std.mem.eql(u8, n.name, "Self") or blk: {
+            for (n.args) |a| if (typeRefHasSelf(a)) break :blk true;
+            break :blk false;
+        },
+        .slice => |e| typeRefHasSelf(e),
+        .many_ptr => |e| typeRefHasSelf(e),
+        .array => |a| typeRefHasSelf(a.elem),
+        .inferred_array => |e| typeRefHasSelf(e),
+        .optional => |e| typeRefHasSelf(e),
+        .error_union => |e| typeRefHasSelf(e),
+        .error_set_union => |x| typeRefHasSelf(x.payload),
+        .ptr => |x| typeRefHasSelf(x.child),
+        .raw_ptr => |x| typeRefHasSelf(x.child),
+        .func => |f| blk: {
+            for (f.params) |x| if (typeRefHasSelf(x)) break :blk true;
+            if (f.ret) |x| break :blk typeRefHasSelf(x);
+            break :blk false;
+        },
+    };
+}
+
 fn byteMin(bytes: []const u8) i128 {
     if (bytes.len == 0) return 0;
     var m: u8 = 255;
@@ -5345,6 +5709,12 @@ const TestBuilder = struct {
         return p;
     }
 
+    fn optionalTy(self: *TestBuilder, child: *ast.TypeRef) *ast.TypeRef {
+        const p = self.alloc.create(ast.TypeRef) catch unreachable;
+        p.* = .{ .optional = child };
+        return p;
+    }
+
     fn errUnionTy(self: *TestBuilder, child: *ast.TypeRef) *ast.TypeRef {
         const p = self.alloc.create(ast.TypeRef) catch unreachable;
         p.* = .{ .error_union = child };
@@ -5419,6 +5789,18 @@ const TestBuilder = struct {
         const vs = self.alloc.alloc(ast.ErrorVariant, variants.len) catch unreachable;
         for (variants, 0..) |v, i| vs[i] = .{ .name = v, .span = .{} };
         p.* = .{ .name = name, .variants = vs, .span = .{} };
+        return p;
+    }
+
+    fn ifaceDecl(self: *TestBuilder, name: []const u8, methods: []const *ast.FnDecl) *ast.InterfaceDecl {
+        const p = self.alloc.create(ast.InterfaceDecl) catch unreachable;
+        p.* = .{ .name = name, .methods = methods, .span = .{} };
+        return p;
+    }
+
+    fn implDecl(self: *TestBuilder, iface: []const u8, target: []const u8, methods: []const *ast.FnDecl) *ast.ImplDecl {
+        const p = self.alloc.create(ast.ImplDecl) catch unreachable;
+        p.* = .{ .interface = iface, .target = target, .methods = methods, .span = .{} };
         return p;
     }
 
@@ -6543,4 +6925,230 @@ test "codegen: §8.4.3.4 while-induction bounds elimination + emitted/C consiste
         actual += @intCast(std.mem.count(u8, c, needle));
     }
     try testing.expectEqual(stats.emitted, actual);
+}
+
+
+test "codegen: dyn dispatch (RFC-0006) — fat pointer, vtables, ?dyn, @sizeOf" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+
+    var ctx = try types.TypeCtx.init(t.alloc);
+    _ = try ctx.add(.{ .float = .{ .bits = 64 } });
+    _ = try ctx.add(.void);
+    var prog = types.Program.init(t.alloc, &ctx);
+
+    const f64t = t.namedTy("f64");
+    // interface Shape { fn area(self: &Self) -> f64; fn scale(self: &mut Self, k: f64) -> void; }
+    const if_area = t.fnDeclPtr(
+        "area",
+        &[_]ast.Param{.{ .name = "self", .ty = t.ptrTy(t.namedTy("Self"), false), .is_self = true, .span = .{} }},
+        f64t,
+        t.block(&[_]*ast.Stmt{}, null),
+        &[_][]const u8{},
+    );
+    if_area.body = null;
+    const if_scale = t.fnDeclPtr(
+        "scale",
+        &[_]ast.Param{
+            .{ .name = "self", .ty = t.ptrTy(t.namedTy("Self"), true), .is_self = true, .span = .{} },
+            .{ .name = "k", .ty = f64t, .span = .{} },
+        },
+        null,
+        t.block(&[_]*ast.Stmt{}, null),
+        &[_][]const u8{},
+    );
+    if_scale.body = null;
+    const shape_iface = t.ifaceDecl("Shape", &[_]*ast.FnDecl{ if_area, if_scale });
+    const if_ping = t.fnDeclPtr(
+        "ping",
+        &[_]ast.Param{.{ .name = "self", .ty = t.ptrTy(t.namedTy("Self"), false), .is_self = true, .span = .{} }},
+        null,
+        t.block(&[_]*ast.Stmt{}, null),
+        &[_][]const u8{},
+    );
+    if_ping.body = null;
+    const other_iface = t.ifaceDecl("Other", &[_]*ast.FnDecl{if_ping});
+
+    // struct Point { x, y; fn area; fn scale }
+    const p_area = t.fnDeclPtr(
+        "area",
+        &[_]ast.Param{.{ .name = "self", .ty = t.ptrTy(t.namedTy("Point"), false), .is_self = true, .span = .{} }},
+        f64t,
+        t.block(&[_]*ast.Stmt{
+            t.retStmt(t.binary(.add,
+                t.binary(.mul, t.field(t.selfRef(), "x"), t.field(t.selfRef(), "x")),
+                t.binary(.mul, t.field(t.selfRef(), "y"), t.field(t.selfRef(), "y")),
+            )),
+        }, null),
+        &[_][]const u8{},
+    );
+    const p_scale = t.fnDeclPtr(
+        "scale",
+        &[_]ast.Param{
+            .{ .name = "self", .ty = t.ptrTy(t.namedTy("Point"), true), .is_self = true, .span = .{} },
+            .{ .name = "k", .ty = f64t, .span = .{} },
+        },
+        null,
+        t.block(&[_]*ast.Stmt{
+            t.assignStmt(t.field(t.selfRef(), "x"), .assign, t.binary(.mul, t.field(t.selfRef(), "x"), t.ident("k"))),
+            t.assignStmt(t.field(t.selfRef(), "y"), .assign, t.binary(.mul, t.field(t.selfRef(), "y"), t.ident("k"))),
+        }, null),
+        &[_][]const u8{},
+    );
+    const point_decl = t.structDecl("Point", &[_]ast.FieldDecl{
+        .{ .name = "x", .ty = f64t, .span = .{} },
+        .{ .name = "y", .ty = f64t, .span = .{} },
+    }, &[_]*ast.FnDecl{});
+
+    // struct Circle { r; fn area = r*r; fn scale }
+    const c_area = t.fnDeclPtr(
+        "area",
+        &[_]ast.Param{.{ .name = "self", .ty = t.ptrTy(t.namedTy("Circle"), false), .is_self = true, .span = .{} }},
+        f64t,
+        t.block(&[_]*ast.Stmt{
+            t.retStmt(t.binary(.mul, t.field(t.selfRef(), "r"), t.field(t.selfRef(), "r"))),
+        }, null),
+        &[_][]const u8{},
+    );
+    const c_scale = t.fnDeclPtr(
+        "scale",
+        &[_]ast.Param{
+            .{ .name = "self", .ty = t.ptrTy(t.namedTy("Circle"), true), .is_self = true, .span = .{} },
+            .{ .name = "k", .ty = f64t, .span = .{} },
+        },
+        null,
+        t.block(&[_]*ast.Stmt{
+            t.assignStmt(t.field(t.selfRef(), "r"), .assign, t.binary(.mul, t.field(t.selfRef(), "r"), t.ident("k"))),
+        }, null),
+        &[_][]const u8{},
+    );
+    const circle_decl = t.structDecl("Circle", &[_]ast.FieldDecl{
+        .{ .name = "r", .ty = f64t, .span = .{} },
+    }, &[_]*ast.FnDecl{});
+
+    // fn idyn(d: dyn Shape) -> dyn Shape { return d; }
+    const idyn = t.fnDeclPtr(
+        "idyn",
+        &[_]ast.Param{.{ .name = "d", .ty = t.namedTy("dyn Shape"), .span = .{} }},
+        t.namedTy("dyn Shape"),
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("d"))}, null),
+        &[_][]const u8{},
+    );
+    // struct Holder { d: dyn Shape }
+    const holder_decl = t.structDecl("Holder", &[_]ast.FieldDecl{
+        .{ .name = "d", .ty = t.namedTy("dyn Shape"), .span = .{} },
+    }, &[_]*ast.FnDecl{});
+
+    const impl_point = t.implDecl("Shape", "Point", &[_]*ast.FnDecl{ p_area, p_scale });
+    const impl_circle = t.implDecl("Shape", "Circle", &[_]*ast.FnDecl{ c_area, c_scale });
+
+    // interface metadata (declaration-order slots) + impls + dyn usage
+    const shape_info = try t.alloc.create(types.InterfaceInfo);
+    var shape_methods = std.StringHashMap(*const ast.FnDecl).init(t.alloc);
+    try shape_methods.put("area", if_area);
+    try shape_methods.put("scale", if_scale);
+    shape_info.* = .{ .name = "Shape", .methods = shape_methods, .method_names = &[_][]const u8{ "area", "scale" } };
+    try prog.interfaces.put("Shape", shape_info);
+    const other_info = try t.alloc.create(types.InterfaceInfo);
+    var other_methods = std.StringHashMap(*const ast.FnDecl).init(t.alloc);
+    try other_methods.put("ping", if_ping);
+    other_info.* = .{ .name = "Other", .methods = other_methods, .method_names = &[_][]const u8{"ping"} };
+    try prog.interfaces.put("Other", other_info);
+    try prog.impls.append(.{ .interface = "Shape", .target = "Point", .methods = &[_]types.ImplMethod{
+        .{ .name = "area", .fn_key = "Point.area" },
+        .{ .name = "scale", .fn_key = "Point.scale" },
+    } });
+    try prog.impls.append(.{ .interface = "Shape", .target = "Circle", .methods = &[_]types.ImplMethod{
+        .{ .name = "area", .fn_key = "Circle.area" },
+        .{ .name = "scale", .fn_key = "Circle.scale" },
+    } });
+    try prog.dyn_interfaces.put("Shape", {});
+
+    // main: dyn coercion, indirect calls, ?dyn, @sizeOf(dyn Shape)
+    const p_ident = t.ident("p");
+    const c_ident = t.ident("c");
+    const d_ident = t.ident("d");
+    const od_ident = t.ident("od");
+    const main_body = t.block(&[_]*ast.Stmt{
+        t.letStmt("p", null, t.structInit("Point", &[_]ast.FieldInit{
+            .{ .name = "x", .value = t.e(.{ .float_lit = .{ .text = "3.0", .span = .{} } }), .span = .{} },
+            .{ .name = "y", .value = t.e(.{ .float_lit = .{ .text = "4.0", .span = .{} } }), .span = .{} },
+        }), true),
+        t.letStmt("d", t.namedTy("dyn Shape"), t.e(.{ .unary = .{ .op = .addr_of, .operand = p_ident, .span = .{} } }), false),
+        t.exprStmt(t.builtin("@print_f", &[_]*ast.Expr{t.call(t.field(d_ident, "area"), &[_]*ast.Expr{})})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.call(t.field(d_ident, "scale"), &[_]*ast.Expr{t.e(.{ .float_lit = .{ .text = "2.0", .span = .{} } })})),
+        t.exprStmt(t.builtin("@print_f", &[_]*ast.Expr{t.call(t.field(d_ident, "area"), &[_]*ast.Expr{})})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.letStmt("c", null, t.structInit("Circle", &[_]ast.FieldInit{
+            .{ .name = "r", .value = t.e(.{ .float_lit = .{ .text = "2.0", .span = .{} } }), .span = .{} },
+        }), true),
+        t.letStmt("d2", t.namedTy("dyn Shape"), t.e(.{ .unary = .{ .op = .addr_of, .operand = c_ident, .span = .{} } }), false),
+        t.exprStmt(t.builtin("@print_f", &[_]*ast.Expr{t.call(t.field(t.ident("d2"), "area"), &[_]*ast.Expr{})})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.letStmt("od", t.optionalTy(t.namedTy("dyn Shape")), t.e(.{ .unary = .{ .op = .addr_of, .operand = p_ident, .span = .{} } }), false),
+        t.exprStmt(t.e(.{ .if_expr = @constCast(&ast.IfExpr{
+            .branches = &[_]ast.IfExpr.Branch{.{
+                .cond = od_ident,
+                .capture = "dd",
+                .then = t.block(&[_]*ast.Stmt{
+                    t.exprStmt(t.builtin("@print_f", &[_]*ast.Expr{t.call(t.field(t.ident("dd"), "area"), &[_]*ast.Expr{})})),
+                }, null),
+            }},
+            .else_block = null,
+            .span = .{},
+        }) })),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        // dyn as parameter/return + as a struct field initializer.
+        t.letStmt("d3", t.namedTy("dyn Shape"), t.call(t.ident("idyn"), &[_]*ast.Expr{d_ident}), false),
+        t.exprStmt(t.builtin("@print_f", &[_]*ast.Expr{t.call(t.field(t.ident("d3"), "area"), &[_]*ast.Expr{})})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.letStmt("h", null, t.structInit("Holder", &[_]ast.FieldInit{
+            .{ .name = "d", .value = t.e(.{ .unary = .{ .op = .addr_of, .operand = p_ident, .span = .{} } }), .span = .{} },
+        }), false),
+        t.exprStmt(t.builtin("@print_f", &[_]*ast.Expr{t.call(t.field(t.field(t.ident("h"), "d"), "area"), &[_]*ast.Expr{})})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@print_u", &[_]*ast.Expr{t.cast(
+            t.builtin("@sizeOf", &[_]*ast.Expr{t.ident("dyn Shape")}), t.namedTy("u64"),
+        )})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+    }, null);
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, main_body, &[_][]const u8{});
+    const f = t.file(&[_]ast.Item{
+        .{ .interface_decl = shape_iface },
+        .{ .interface_decl = other_iface },
+        .{ .struct_decl = point_decl },
+        .{ .struct_decl = circle_decl },
+        .{ .struct_decl = holder_decl },
+        .{ .impl_decl = impl_point },
+        .{ .impl_decl = impl_circle },
+        .{ .fn_decl = idyn },
+        .{ .fn_decl = main },
+    });
+
+    const c = try t.emitProgramWithProgram(f, &prog);
+    // dyn ABI: fat pointer + versioned vtable type, slots in declaration order.
+    try testing.expect(std.mem.indexOf(u8, c, "typedef struct z_dyn_Shape { void* ptr; const z_vt_Shape* vt; } z_dyn_Shape;") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "double (*slot0)(void*);") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "void (*slot1)(void*, double);") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "uint32_t vt_version;") != null);
+    // One vtable + thunks per impl; both impls present exactly once.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "static const z_vt_Shape z_vt_Shape_Point = {"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "static const z_vt_Shape z_vt_Shape_Circle = {"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "static double z_vt_Shape_Point_area(void* self) {"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "static void z_vt_Shape_Circle_scale(void* self, double a0) {"));
+    // Indirect calls through the vtable with slot indices from method_names.
+    try testing.expect(std.mem.indexOf(u8, c, "vt->slot0") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "vt->slot1") != null);
+    // Coercion produces a fat pointer.
+    try testing.expect(std.mem.indexOf(u8, c, "&z_vt_Shape_Point }") != null);
+    // §7.4: interface "Other" not used behind dyn -> no dyn/vtable code.
+    try testing.expect(std.mem.indexOf(u8, c, "z_dyn_Other") == null);
+    try testing.expect(std.mem.indexOf(u8, c, "z_vt_Other") == null);
+
+    // dyn parameters/returns and dyn struct fields lower to the same fat pointer.
+    try testing.expect(std.mem.indexOf(u8, c, "z_dyn_Shape z_idyn(z_dyn_Shape d)") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "z_dyn_Shape d;") != null); // Holder field
+    try t.compileRun(c, "25\n100\n4\n100\n100\n100\n16\n");
 }

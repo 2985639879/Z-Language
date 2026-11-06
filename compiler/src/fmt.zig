@@ -53,6 +53,9 @@ const Allocator = std.mem.Allocator;
 const token = @import("token.zig");
 const lexer = @import("lexer.zig");
 const diag = @import("diag.zig");
+/// Only used by the property test at the bottom: fmt output must always be
+/// accepted by the real parser.  (No runtime/formatting dependency.)
+const parser = @import("parser.zig");
 const zui = @import("zui.zig");
 
 /// §11.1.2 / §3.1: forced wrap threshold (UTF-8 code points).
@@ -141,8 +144,11 @@ const BraceKind = enum {
     decl_body,
     /// `match { ... }` arm list: one arm per line, comma-separated.
     match_body,
-    /// Multi-line struct initializer / typed array literal: comma separated.
-    literal,
+    /// Multi-line struct initializer: comma separated fields (a *newline* in
+    /// the source is also a field separator, so fmt materialises the comma).
+    struct_init,
+    /// Multi-line typed array literal: comma separated elements.
+    array_literal,
 };
 
 const BraceFrame = struct {
@@ -152,6 +158,11 @@ const BraceFrame = struct {
     is_stmt: bool,
     /// `pending` stack length to truncate back to when a statement ends.
     pending_floor: usize,
+    /// Bracket depths at the opening `{`: a newline is only a field separator
+    /// when no `()`/`[]`/`<>` was opened since (otherwise it is trivia).
+    paren_at_open: u32 = 0,
+    bracket_at_open: u32 = 0,
+    angle_at_open: u32 = 0,
 };
 
 const CtorKind = enum {
@@ -194,6 +205,12 @@ const Formatter = struct {
 
     inline_depth: u32 = 0,
     inline_pad: [max_inline_stack]bool = [_]bool{false} ** max_inline_stack,
+    /// `true` when the inline brace group is a struct initializer (newlines
+    /// between fields must become `, `), `false` for array literals.
+    inline_is_struct: [max_inline_stack]bool = [_]bool{false} ** max_inline_stack,
+    inline_paren: [max_inline_stack]u32 = [_]u32{0} ** max_inline_stack,
+    inline_bracket: [max_inline_stack]u32 = [_]u32{0} ** max_inline_stack,
+    inline_angle: [max_inline_stack]u32 = [_]u32{0} ** max_inline_stack,
     pending_inline_pad: bool = false,
 
     pending_newlines: u32 = 0,
@@ -245,7 +262,7 @@ const Formatter = struct {
             switch (t.tag) {
                 .eof => break,
                 .newline => {
-                    try self.handleNewline();
+                    try self.handleNewline(i);
                     i += 1;
                 },
                 .line_comment, .doc_comment => {
@@ -288,6 +305,18 @@ const Formatter = struct {
     fn topKind(self: *Formatter) ?BraceKind {
         if (self.brace_stack.items.len == 0) return null;
         return self.brace_stack.items[self.brace_stack.items.len - 1].kind;
+    }
+
+    fn topFrame(self: *Formatter) ?BraceFrame {
+        if (self.brace_stack.items.len == 0) return null;
+        return self.brace_stack.items[self.brace_stack.items.len - 1];
+    }
+
+    /// Is the cursor directly inside `frame` (no `()`/`[]`/`<>` opened since)?
+    fn directlyInside(self: *Formatter, frame: BraceFrame) bool {
+        return self.paren_depth == frame.paren_at_open and
+            self.bracket_depth == frame.bracket_at_open and
+            self.angle_depth == frame.angle_at_open;
     }
 
     fn writeSpaces(self: *Formatter, n: u32) !void {
@@ -475,8 +504,13 @@ const Formatter = struct {
     }
 
     fn emitToken(self: *Formatter, t: token.Token, unary: bool) !void {
+        const direct_struct_field = if (self.topFrame()) |f|
+            f.kind == .struct_init and self.directlyInside(f)
+        else
+            false;
         if (self.line.items.len != 0 and
             self.inline_depth == 0 and
+            !direct_struct_field and
             self.paren_depth + self.bracket_depth + self.angle_depth > 0 and
             !isCloser(t.tag))
         {
@@ -671,14 +705,35 @@ const Formatter = struct {
 
     // ---- newlines / comments ----------------------------------------------
 
-    fn handleNewline(self: *Formatter) !void {
-        // Newlines are pure layout trivia inside `()`, `[]`, `<>`.
-        if (self.paren_depth + self.bracket_depth + self.angle_depth > 0) return;
-        const top = self.topKind();
+    fn handleNewline(self: *Formatter, i: usize) !void {
         if (self.line.items.len == 0) {
             self.pending_newlines += 1;
             return;
         }
+        if (self.topFrame()) |frame| {
+            // Parser rule (parseStructInit): inside a struct initializer a
+            // newline at field level separates fields, exactly like a comma.
+            // fmt is comma-separated, so materialise the `,` instead of
+            // dropping the separator (otherwise the next field would be glued
+            // onto the previous one -> E0104).
+            if (frame.kind == .struct_init and self.directlyInside(frame)) {
+                if (self.prev != null and self.prev.? != .l_brace and self.prev.? != .comma) {
+                    if (self.nextSigIndex(i + 1, true)) |ni| {
+                        if (self.toks[ni].tag == .ident) {
+                            if (self.nextSigIndex(ni + 1, true)) |ci| {
+                                if (self.toks[ci].tag == .colon) try self.appendPunct(',');
+                            }
+                        }
+                    }
+                }
+                try self.endLine();
+                self.pending_newlines = 1;
+                return;
+            }
+        }
+        // Newlines are pure layout trivia inside `()`, `[]`, `<>`.
+        if (self.paren_depth + self.bracket_depth + self.angle_depth > 0) return;
+        const top = self.topKind();
         // Declaration members and match arms are separated by newlines.
         if (top != null and (top.? == .decl_body or top.? == .match_body)) {
             try self.endLine();
@@ -792,6 +847,18 @@ const Formatter = struct {
     }
 
     fn handleComma(self: *Formatter, t: token.Token, i: usize) !void {
+        // Inside a struct initializer / array literal a comma always ends the
+        // current field/element line, even when the literal is nested in call
+        // arguments. (`parseStructInit` also accepts newline separators, but
+        // fmt emits the comma form.)
+        if (self.topFrame()) |frame| {
+            if ((frame.kind == .struct_init or frame.kind == .array_literal) and self.directlyInside(frame)) {
+                const trailing = self.hasTrailingComment(i + 1);
+                try self.appendPunct(',');
+                if (!trailing) try self.endLine();
+                return;
+            }
+        }
         const simple = self.paren_depth + self.bracket_depth + self.angle_depth == 0;
         if (simple) {
             const top = self.topKind();
@@ -820,12 +887,7 @@ const Formatter = struct {
                         }
                         return;
                     },
-                    .literal => {
-                        try self.appendPunct(',');
-                        if (!trailing) try self.endLine();
-                        return;
-                    },
-                    .stmt_block => {},
+                    .stmt_block, .struct_init, .array_literal => {},
                 }
             }
         }
@@ -881,8 +943,11 @@ const Formatter = struct {
         return self.startsFieldList(open_i);
     }
 
-    fn scanInlineFit(self: *Formatter, open_i: usize) ?usize {
+    fn scanInlineFit(self: *Formatter, open_i: usize, is_struct: bool) ?usize {
         var nest: i32 = 0;
+        var paren: i32 = 0;
+        var bracket: i32 = 0;
+        var angle: i32 = 0;
         var width: usize = self.continuationLevel() * 4 + self.line_width;
         var j = open_i;
         while (j < self.toks.len) : (j += 1) {
@@ -890,7 +955,11 @@ const Formatter = struct {
             switch (t.tag) {
                 .eof => return null,
                 .line_comment, .doc_comment, .block_comment => return null,
-                .newline => continue,
+                .newline => {
+                    // A field separator becomes `, ` when expanded inline.
+                    if (is_struct and nest == 1 and paren == 0 and bracket == 0 and angle == 0) width += 2;
+                    continue;
+                },
                 .l_brace => {
                     nest += 1;
                     width += 2;
@@ -899,6 +968,34 @@ const Formatter = struct {
                     nest -= 1;
                     width += 2;
                     if (nest == 0) return if (width <= max_line_width) j else null;
+                },
+                .l_paren => {
+                    paren += 1;
+                    width += 1;
+                },
+                .r_paren => {
+                    paren -= 1;
+                    width += 1;
+                },
+                .l_bracket => {
+                    bracket += 1;
+                    width += 1;
+                },
+                .r_bracket => {
+                    bracket -= 1;
+                    width += 1;
+                },
+                .lt => {
+                    angle += 1;
+                    width += 1;
+                },
+                .gt => {
+                    angle -= 1;
+                    width += 1;
+                },
+                .gt_gt => {
+                    angle -= 2;
+                    width += 2;
                 },
                 .comma => width += 2,
                 else => width += widthOf(t.text) + 1,
@@ -919,7 +1016,14 @@ const Formatter = struct {
                 else => .stmt_block,
             };
         }
-        return .{ .kind = kind, .is_stmt = is_stmt, .pending_floor = self.pending.items.len };
+        return .{
+            .kind = kind,
+            .is_stmt = is_stmt,
+            .pending_floor = self.pending.items.len,
+            .paren_at_open = self.paren_depth,
+            .bracket_at_open = self.bracket_depth,
+            .angle_at_open = self.angle_depth,
+        };
     }
 
     fn handleOpenBrace(self: *Formatter, i: usize) !usize {
@@ -957,11 +1061,15 @@ const Formatter = struct {
         }
 
         if (is_array) {
-            if (self.scanInlineFit(i) != null) {
+            if (self.scanInlineFit(i, false) != null) {
                 try self.appendText("{");
                 self.line_first_tag = self.line_first_tag orelse .l_brace;
                 self.inline_depth = 1;
                 self.inline_pad[0] = true;
+                self.inline_is_struct[0] = false;
+                self.inline_paren[0] = self.paren_depth;
+                self.inline_bracket[0] = self.bracket_depth;
+                self.inline_angle[0] = self.angle_depth;
                 self.pending_inline_pad = true;
                 self.setPrev(.l_brace, false);
                 return i + 1;
@@ -969,23 +1077,41 @@ const Formatter = struct {
             self.brace_no_space = true;
             try self.emitToken(self.toks[i], false);
             try self.endLine();
-            try self.brace_stack.append(.{ .kind = .literal, .is_stmt = false, .pending_floor = self.pending.items.len });
+            try self.brace_stack.append(.{
+                .kind = .array_literal,
+                .is_stmt = false,
+                .pending_floor = self.pending.items.len,
+                .paren_at_open = self.paren_depth,
+                .bracket_at_open = self.bracket_depth,
+                .angle_at_open = self.angle_depth,
+            });
             return i + 1;
         }
 
         if (is_struct_init) {
-            if (self.scanInlineFit(i) != null) {
+            if (self.scanInlineFit(i, true) != null) {
                 self.brace_no_space = false;
                 try self.emitToken(self.toks[i], false);
                 self.inline_depth = 1;
                 self.inline_pad[0] = true;
+                self.inline_is_struct[0] = true;
+                self.inline_paren[0] = self.paren_depth;
+                self.inline_bracket[0] = self.bracket_depth;
+                self.inline_angle[0] = self.angle_depth;
                 self.pending_inline_pad = true;
                 return i + 1;
             }
             self.brace_no_space = false;
             try self.emitToken(self.toks[i], false);
             try self.endLine();
-            try self.brace_stack.append(.{ .kind = .literal, .is_stmt = false, .pending_floor = self.pending.items.len });
+            try self.brace_stack.append(.{
+                .kind = .struct_init,
+                .is_stmt = false,
+                .pending_floor = self.pending.items.len,
+                .paren_at_open = self.paren_depth,
+                .bracket_at_open = self.bracket_depth,
+                .angle_at_open = self.angle_depth,
+            });
             return i + 1;
         }
 
@@ -1047,7 +1173,7 @@ const Formatter = struct {
                 try self.endLine();
                 return next_i;
             },
-            .literal => {
+            .struct_init, .array_literal => {
                 if (parent_match) {
                     if (self.peekTagSkippingNewlines(next_i) == .comma) return next_i;
                     try self.endLine();
@@ -1092,13 +1218,39 @@ const Formatter = struct {
 
     fn stepInline(self: *Formatter, t: token.Token, i: *usize) !void {
         switch (t.tag) {
-            .newline => i.* += 1,
+            .newline => {
+                // A newline at field level of an inline struct initializer is
+                // a field separator in the source grammar; materialise `, `.
+                if (self.inline_depth > 0) {
+                    const d = self.inline_depth - 1;
+                    if (self.inline_is_struct[d] and
+                        self.paren_depth == self.inline_paren[d] and
+                        self.bracket_depth == self.inline_bracket[d] and
+                        self.angle_depth == self.inline_angle[d])
+                    {
+                        if (self.prev != null and self.prev.? != .l_brace and self.prev.? != .comma) {
+                            if (self.nextSigIndex(i.* + 1, true)) |ni| {
+                                if (self.toks[ni].tag == .ident) {
+                                    if (self.nextSigIndex(ni + 1, true)) |ci| {
+                                        if (self.toks[ci].tag == .colon) {
+                                            try self.appendPunct(',');
+                                            self.setPrev(.comma, false);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                i.* += 1;
+            },
             .line_comment, .doc_comment, .block_comment => {
                 try self.handleLineComment(t);
                 i.* += 1;
             },
             .l_brace => {
-                self.brace_no_space = self.isTypedArrayLiteralBrace(i.*);
+                const nested_is_array = self.isTypedArrayLiteralBrace(i.*);
+                self.brace_no_space = nested_is_array;
                 try self.emitToken(t, false);
                 self.brace_no_space = false;
                 if (self.inline_depth >= max_inline_stack - 1) {
@@ -1108,6 +1260,10 @@ const Formatter = struct {
                 }
                 self.inline_depth += 1;
                 self.inline_pad[self.inline_depth - 1] = true;
+                self.inline_is_struct[self.inline_depth - 1] = !nested_is_array;
+                self.inline_paren[self.inline_depth - 1] = self.paren_depth;
+                self.inline_bracket[self.inline_depth - 1] = self.bracket_depth;
+                self.inline_angle[self.inline_depth - 1] = self.angle_depth;
                 self.pending_inline_pad = true;
                 i.* += 1;
             },
@@ -1786,4 +1942,246 @@ test "fmt: error sets mix with M1.1 semicolon rules" {
     try testing.expect(std.mem.indexOf(u8, out, "return error.not_found;") != null);
     try testing.expect(std.mem.indexOf(u8, out, "let v = 1;\n    return v;") != null);
     try testing.expect(std.mem.indexOf(u8, out, ".not_found => error.not_found,\n        };") != null);
+}
+
+// ---------------------------------------------------------------------------
+// Property tests: `fmt` output must always be accepted by the real parser.
+//
+// Regression for task-29: `parseStructInit` also accepts a *newline* between
+// struct-initializer fields, but layout rules inside `{}` treat newlines as
+// trivia.  Before the fix, expanding such an initializer dropped the field
+// separator (and long in-parentheses initializers could be broken mid-field),
+// so `formatSource` produced code the parser rejected (E0104 / E0105).
+// ---------------------------------------------------------------------------
+
+fn parseErrorCount(alloc: Allocator, src: []const u8) !usize {
+    var bag = diag.DiagBag.init(alloc);
+    if (parser.parseFile(alloc, src, &bag)) |_| {} else |_| {}
+    return bag.error_count;
+}
+
+const ShapeCtx = enum {
+    let_plain,
+    let_typed,
+    ret,
+    call_arg,
+    if_branch,
+    match_arm,
+    nested_block,
+    tail_expr,
+    trailing_comment,
+    nested_init,
+};
+
+const FieldSep = enum { commas, newlines, mixed, trailing_comma };
+
+fn buildStructInit(alloc: Allocator, fields: usize, target: usize, sep: FieldSep, nested: bool) ![]const u8 {
+    var buf = std.ArrayList(u8).init(alloc);
+    try buf.appendSlice("Rec { ");
+    var idx: usize = 0;
+    while (idx < fields) : (idx += 1) {
+        if (idx != 0) {
+            switch (sep) {
+                .commas, .trailing_comma => try buf.appendSlice(", "),
+                .newlines => try buf.append('\n'),
+                .mixed => {
+                    if (idx % 2 == 0) try buf.appendSlice(", ") else try buf.append('\n');
+                },
+            }
+        }
+        if (idx == fields - 1 and nested) {
+            try buf.appendSlice("inner: Inner { a: 1.0, b: 2.0 } ");
+        } else {
+            try buf.appendSlice("f0: 1");
+            const cur = buf.items.len;
+            var pad: usize = if (target > cur + 8) target - (cur + 8) else 0;
+            if (pad > 40) pad = 40;
+            var k: usize = 0;
+            while (k < pad) : (k += 1) try buf.append('0');
+            try buf.appendSlice(".0 ");
+        }
+    }
+    if (sep == .trailing_comma) try buf.appendSlice(",");
+    try buf.appendSlice("}");
+    return buf.toOwnedSlice();
+}
+
+fn wrapShapeContext(alloc: Allocator, ctx: ShapeCtx, init: []const u8) ![]const u8 {
+    const header =
+        \\struct Inner { a: f64, b: f64 }
+        \\struct Rec { f0: f64, inner: Inner }
+        \\fn id(r: Rec) -> Rec { return r; }
+        \\
+    ;
+    var buf = std.ArrayList(u8).init(alloc);
+    try buf.appendSlice(header);
+    switch (ctx) {
+        .let_plain => {
+            try buf.appendSlice("fn make() -> void {\n    let p = ");
+            try buf.appendSlice(init);
+            try buf.appendSlice(";\n    let q = 1;\n}\n");
+        },
+        .let_typed => {
+            try buf.appendSlice("fn make() -> void {\n    let p: Rec = ");
+            try buf.appendSlice(init);
+            try buf.appendSlice(";\n    let q = 1;\n}\n");
+        },
+        .ret => {
+            try buf.appendSlice("fn make() -> Rec {\n    return ");
+            try buf.appendSlice(init);
+            try buf.appendSlice(";\n}\n");
+        },
+        .call_arg => {
+            try buf.appendSlice("fn make() -> Rec {\n    return id(");
+            try buf.appendSlice(init);
+            try buf.appendSlice(");\n}\n");
+        },
+        .if_branch => {
+            try buf.appendSlice("fn make(c: bool) -> void {\n    if (c) {\n        let p = ");
+            try buf.appendSlice(init);
+            try buf.appendSlice(";\n    } else {\n        let q = 2;\n    }\n}\n");
+        },
+        .match_arm => {
+            try buf.appendSlice("enum Op { add, sub }\nfn make(op: Op) -> Rec {\n    return match op {\n        .add => ");
+            try buf.appendSlice(init);
+            try buf.appendSlice(",\n        .sub => Rec { f0: 0.0, inner: Inner { a: 0.0, b: 0.0 } },\n    };\n}\n");
+        },
+        .nested_block => {
+            try buf.appendSlice("fn make() -> void {\n    {\n        let p = ");
+            try buf.appendSlice(init);
+            try buf.appendSlice(";\n    }\n}\n");
+        },
+        .tail_expr => {
+            try buf.appendSlice("fn make() -> Rec {\n    ");
+            try buf.appendSlice(init);
+            try buf.appendSlice("\n}\n");
+        },
+        .trailing_comment => {
+            try buf.appendSlice("fn make() -> void {\n    let p = ");
+            try buf.appendSlice(init);
+            try buf.appendSlice("; // trailing comment\n    let q = 1;\n}\n");
+        },
+        .nested_init => {
+            try buf.appendSlice("fn make() -> void {\n    let p = ");
+            try buf.appendSlice(init);
+            try buf.appendSlice(";\n    let q = 1;\n}\n");
+        },
+    }
+    return buf.toOwnedSlice();
+}
+
+test "fmt: struct-init layout never breaks parsing (property matrix)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const contexts = [_]ShapeCtx{
+        .let_plain, .let_typed, .ret,      .call_arg,   .if_branch,
+        .match_arm, .nested_block, .tail_expr, .trailing_comment, .nested_init,
+    };
+    const seps = [_]FieldSep{ .commas, .newlines, .mixed, .trailing_comma };
+    const targets = [_]usize{ 60, 100, 140 };
+    var cases: usize = 0;
+    var fields: usize = 1;
+    while (fields <= 8) : (fields += 1) {
+        for (contexts) |ctx| {
+            for (seps) |sep| {
+                for (targets) |target| {
+                    const init = try buildStructInit(a, fields, target, sep, ctx == .nested_init);
+                    const src = try wrapShapeContext(a, ctx, init);
+                    if (try parseErrorCount(a, src) != 0) continue; // generator made invalid input
+                    cases += 1;
+                    const formatted = try fmtForTest(a, src);
+                    const diags = try parseErrorCount(a, formatted);
+                    if (diags != 0) {
+                        std.debug.print(
+                            "fmt produced unparseable output (ctx={s} sep={s} fields={d} target={d})\n--- source ---\n{s}\n--- formatted ---\n{s}\n",
+                            .{ @tagName(ctx), @tagName(sep), fields, target, src, formatted },
+                        );
+                    }
+                    try testing.expectEqual(@as(usize, 0), diags);
+                    const twice = try fmtForTest(a, formatted);
+                    try testing.expectEqualStrings(formatted, twice);
+                }
+            }
+        }
+    }
+    try testing.expect(cases >= 700);
+}
+
+test "fmt: newline-separated struct init fields become commas (regression)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Minimal repro: `parseStructInit` accepts newline separators; expanding
+    // the initializer must materialise `,` and keep the trailing `;`.
+    const src =
+        \\struct Point {
+        \\    x: f64
+        \\    y: f64
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let p = Point {
+        \\        x: 3.0
+        \\        y: 4.0
+        \\    };
+        \\    let q = 1;
+        \\}
+        \\
+    ;
+    const out = try expectStable(a, src);
+    try testing.expect(std.mem.indexOf(u8, out, "let p = Point { x: 3.0, y: 4.0 };") != null);
+    try testing.expectEqual(@as(usize, 0), try parseErrorCount(a, out));
+}
+
+test "fmt: expanded struct init keeps commas, ';' and nesting (regression)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const long_num = "10000000000000000000000000000000000000000.0";
+    const src =
+        \\struct Inner {
+        \\    a: f64
+        \\    b: f64
+        \\}
+        \\struct Rec {
+        \\    f0: f64
+        \\    inner: Inner
+        \\}
+        \\fn make() -> void {
+        \\    let p = Rec {
+        \\        f0: 10000000000000000000000000000000000000000.0
+        \\        inner: Inner {
+        \\            a: 1.0
+        \\            b: 2.0
+        \\        }
+        \\    };
+        \\    let q = 1;
+        \\}
+        \\
+    ;
+    const out = try expectStable(a, src);
+    try testing.expect(std.mem.indexOf(u8, out, long_num) != null);
+    try testing.expect(std.mem.indexOf(u8, out, "    };\n    let q = 1;") != null);
+    try testing.expectEqual(@as(usize, 0), try parseErrorCount(a, out));
+}
+
+test "fmt: struct init in call arguments does not wrap mid-field" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\struct Rec {
+        \\    f0: f64
+        \\    f1: f64
+        \\}
+        \\fn id(r: Rec) -> Rec { return r; }
+        \\fn make() -> Rec {
+        \\    return id(Rec { f0: 10000000000000000000000000000000000000000.0, f1: 20000000000000000000000000000000000000000.0 });
+        \\}
+        \\
+    ;
+    const out = try expectStable(a, src);
+    try testing.expectEqual(@as(usize, 0), try parseErrorCount(a, out));
+    try testing.expect(std.mem.indexOf(u8, out, "});") != null);
 }

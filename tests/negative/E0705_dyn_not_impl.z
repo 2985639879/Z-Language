@@ -1,0 +1,30 @@
+module main;
+
+import std.io;
+
+interface Shape {
+    fn area(self: &Self) -> f64;
+}
+
+struct Point {
+    x: f64
+    y: f64
+}
+
+impl Shape for Point {
+    fn area(self: &Point) -> f64 {
+        return self.x * self.y;
+    }
+}
+
+struct NotImpl {
+    v: i32
+}
+
+// NotImpl 没有 impl Shape → 不能构造 dyn Shape（E0705）。
+fn main() -> !void {
+    let n = NotImpl { v: 1 };
+    let d: dyn Shape = &n;
+    io.print_int(d.area() as i64);
+    io.newline();
+}

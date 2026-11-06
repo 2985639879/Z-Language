@@ -1,0 +1,14 @@
+static_point=12
+static_rect=10
+dyn_point=12
+total=12
+total_rect=10
+returned=12
+optdyn=none
+optdyn=some:12
+scaled=18
+mixed_total=22
+drop_normal:body
+drop:1
+drop:2
+caught:boom

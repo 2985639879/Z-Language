@@ -1,0 +1,166 @@
+module main;
+
+import std.io;
+
+// dyn 动态分发（RFC-0006 / M2-5）端到端：
+//   * interface Shape { area, scale } + Point / Rect 两个 impl；
+//   * 静态分发（p.area()）与动态分发（let d: dyn Shape = &p; d.area()）结果一致；
+//   * dyn 作函数参数、返回借用自参数的 dyn（构造后立即使用，不逃逸）；
+//   * ?dyn Shape 的 none / some 两路；
+//   * 多个 impl 依次通过 dyn 调用并累加（验证 vtable 按实现不同）；
+//   * 显式 defer x.drop(); 在正常路径与错误传播路径都执行（§4.2.5：不做隐式析构）。
+
+interface Shape {
+    fn area(self: &Self) -> f64;
+    fn scale(self: &mut Self, k: f64) -> void;
+}
+
+struct Point {
+    x: f64
+    y: f64
+}
+
+impl Shape for Point {
+    fn area(self: &Point) -> f64 {
+        return self.x * self.y;
+    }
+
+    fn scale(self: &mut Point, k: f64) -> void {
+        self.x = self.x * k;
+        self.y = self.y * k;
+    }
+}
+
+struct Rect {
+    w: f64
+    h: f64
+}
+
+impl Shape for Rect {
+    fn area(self: &Rect) -> f64 {
+        return self.w * self.h;
+    }
+
+    fn scale(self: &mut Rect, k: f64) -> void {
+        self.w = self.w * k;
+        self.h = self.h * k;
+    }
+}
+
+/// dyn 作为函数参数：通过 vtable 间接调用 area。
+fn total(s: dyn Shape) -> f64 {
+    return s.area();
+}
+
+/// 返回借用自参数的 dyn（引用不逃逸调用方对象）。
+fn as_shape(p: &Point) -> dyn Shape {
+    return p;
+}
+
+/// 通过 dyn 调用 `&mut Self` 方法（vtable thunk 传 void*，按用户契约保证别名安全）。
+fn scale_any(s: dyn Shape, k: f64) -> void {
+    s.scale(k);
+}
+
+/// 把 `&mut Point` 借成 dyn、通过 vtable 缩放；借用限制在函数作用域内。
+fn scale_point_mut(p: &mut Point, k: f64) -> void {
+    let d: dyn Shape = p;
+    scale_any(d, k);
+}
+
+/// 显式析构验证用的资源类型（§4.2.5：只测显式 `defer drop`，不做隐式析构）。
+struct Resource {
+    id: i32
+
+    fn drop(self: &mut Resource) -> void {
+        io.print("drop:");
+        io.print_int(self.id as i64);
+        io.newline();
+    }
+}
+
+/// 正常路径：defer 在函数返回时执行。
+fn drop_normal() -> void {
+    var r = Resource { id: 1 };
+    defer r.drop();
+    io.println("drop_normal:body");
+}
+
+/// 错误传播路径：defer 在 `return error` 传播前执行。
+fn drop_error() -> !void {
+    var r = Resource { id: 2 };
+    defer r.drop();
+    return error.boom;
+}
+
+fn main() -> !void {
+    var p = Point { x: 3.0, y: 4.0 };
+    let r = Rect { w: 2.0, h: 5.0 };
+
+    // 静态分发：编译期按静态类型直接调用。
+    io.print("static_point=");
+    io.print_int(p.area() as i64);
+    io.newline();
+    io.print("static_rect=");
+    io.print_int(r.area() as i64);
+    io.newline();
+
+    // 动态分发：`&p` 构造 dyn Shape（胖指针 + vtable）。
+    let d: dyn Shape = &p;
+    io.print("dyn_point=");
+    io.print_int(d.area() as i64);
+    io.newline();
+
+    // dyn 作参数；&p 与 &r 使用不同 vtable。
+    io.print("total=");
+    io.print_int(total(&p) as i64);
+    io.newline();
+    io.print("total_rect=");
+    io.print_int(total(&r) as i64);
+    io.newline();
+
+    // 返回 dyn（借用自参数，调用后立即使用）。
+    let d2 = as_shape(&p);
+    io.print("returned=");
+    io.print_int(d2.area() as i64);
+    io.newline();
+
+    // ?dyn Shape：none 与 some。
+    let none: ?dyn Shape = null;
+    if (none) |s| {
+        io.println("optdyn=none-unexpected");
+    } else {
+        io.println("optdyn=none");
+    }
+    let ds: dyn Shape = &p;
+    let some: ?dyn Shape = ds;
+    if (some) |s| {
+        io.print("optdyn=some:");
+        io.print_int(s.area() as i64);
+        io.newline();
+    } else {
+        io.println("optdyn=some-unexpected");
+    }
+
+    // dyn 调用 &mut 方法：缩放后再读 area。
+    // dyn 借用按绑定级活跃；把 &mut 借用限制在 helper 函数作用域内，返回后可再次读取。
+    var q = Point { x: 1.0, y: 2.0 };
+    scale_point_mut(&mut q, 3.0);
+    io.print("scaled=");
+    io.print_int(total(&q) as i64);
+    io.newline();
+
+    // 多个 impl 依次通过 dyn 调用并累加。
+    var acc: i64 = 0;
+    acc += total(&p) as i64;
+    acc += total(&r) as i64;
+    io.print("mixed_total=");
+    io.print_int(acc);
+    io.newline();
+
+    // 显式析构：正常路径 + 错误传播路径。
+    drop_normal();
+    drop_error() catch |e| {
+        io.println("caught:boom");
+    };
+}

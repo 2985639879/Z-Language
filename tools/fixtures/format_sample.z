@@ -33,6 +33,22 @@ fn test_max() -> void {
     assert(max_i32(1, 2) == 2);
 }
 
+/// 演示用最小断言（让 fmt 样例本身可通过 `z check`）。
+fn assert(cond: bool) -> void {
+    if (cond) {
+        return;
+    }
+    @panic("assertion failed");
+}
+
+/// 演示用除法（fmt 样例）。
+fn safe_div(a: i32, b: i32) -> !i32 {
+    if (b == 0) {
+        return error.divide_by_zero;
+    }
+    return a / b;
+}
+
 /// 具体错误集（RFC-0002）：变体一行一个，无逗号。
 error FileError {
     not_found
@@ -52,17 +68,20 @@ fn read_config(path: str) -> FileError!i32 {
 }
 
 fn try_read(path: str) -> FileError!?[]u8 {
-    let v: FileError![3]i32 = [3]i32{ 1, 2, 3 };
     return null;
+}
+
+fn grid(a: FileError![3]i32) -> FileError![3]i32 {
+    return a;
 }
 
 fn main() -> !void {
     var total: i64 = 0;
-    for i in 0..10 {
-        total = total + i as i64;
+    let arr = [5]i32{ 1, 2, 3, 4, 5 };
+    for x in arr {
+        total = total + x as i64;
     }
     let p = Point { x: 1.0, y: 2.0 };
-    let arr = [5]i32{ 1, 2, 3, 4, 5 };
     let maybe = txt.find("hello world", "wor");
     if (maybe) |idx| {
         io.println("found");
@@ -72,7 +91,8 @@ fn main() -> !void {
     let r = safe_div(10, 2) catch |e| {
         return e;
     };
-    match Op.add {
+    let op: Op = .sub;
+    match op {
         .add => {
             total = total + 1;
         }
