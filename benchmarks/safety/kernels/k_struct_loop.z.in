@@ -1,0 +1,68 @@
+module main;
+
+import std.io;
+import std.text;
+
+// §8.4 安全检查开销基准 kernel。
+// 反折叠锚点（抗 constant-folding）：`z` 来自 extern 运行时调用 `text.find_naive`，
+// 运行时恒为 0 但对 C 编译器不透明；热循环内 `if (z == <elem>) { @print(""); }`
+// 的冷路径永不执行、却带外部副作用，阻止 C 编译器把 kernel 常量折叠/闭式化。
+// 该锚点在 safe 与 ablated 两种构建中完全一致，故 A/B 对比公平（见 results.md）。
+const ITERS: usize = @ITERS@;
+
+fn runtime_zero() -> i32 {
+    let r = text.find_naive("abc", "zzz");
+    if (r) |v| {
+        return v as i32;
+    }
+    return 0;
+}
+
+// kernel：struct 数组字段更新（tile 循环：索引 + 字段读改写）。
+struct Cell {
+    v: i32
+    w: i32
+}
+
+fn main() -> !void {
+    var cells = [16]Cell{
+        Cell { v: 1, w: 2 },
+        Cell { v: 2, w: 3 },
+        Cell { v: 3, w: 4 },
+        Cell { v: 4, w: 5 },
+        Cell { v: 5, w: 6 },
+        Cell { v: 6, w: 7 },
+        Cell { v: 7, w: 8 },
+        Cell { v: 8, w: 9 },
+        Cell { v: 9, w: 10 },
+        Cell { v: 10, w: 11 },
+        Cell { v: 11, w: 12 },
+        Cell { v: 12, w: 13 },
+        Cell { v: 13, w: 14 },
+        Cell { v: 14, w: 15 },
+        Cell { v: 15, w: 16 },
+        Cell { v: 16, w: 17 },
+    };
+    let z = runtime_zero();
+    var checksum: i64 = 0;
+    var k: usize = 0;
+    while (k < ITERS) {
+        var i: usize = 0;
+        while (i < @len(cells)) {
+            cells[i].v = (cells[i].v + cells[i].w + (i as i32)) % 1000;
+            cells[i].w = cells[i].v + 1;
+            if (z == cells[i].v) {
+                @print("");
+            }
+            i += 1;
+        }
+        var j: usize = 0;
+        while (j < @len(cells)) {
+            checksum += cells[j].v as i64;
+            j += 1;
+        }
+        k += 1;
+    }
+    io.print_int(checksum);
+    io.newline();
+}

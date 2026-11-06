@@ -42,7 +42,7 @@
 | §7.4 | 按需引用 | 🟡 | `pipeline` 只生成可达函数/类型（惰性代码生成）；平台专属 `z check` 矩阵与二进制体积基准 M2 |
 | §8.1–8.2 | 性能规范/文本搜索 | 🟡 | 无基准不优化规则已执行；SIMD 2–4 字节路径 + naive 参考 + 差分/基准；验收目标 5×/10–20× 待基准实测填表 |
 | §8.3 | 编译器自身算法 | 🟡 | lexer 线性扫描（SIMD 快路径 M2）、parser 错误恢复、安全检查保留；SSA/寄存器分配/增量编译 M2+ |
-| §8.4 | 安全模式与开销 | 🟡 | ReleaseSafe 等价默认、检查不关闭、panic 冷路径零分配已落地；**消除 pass 与 ≤5% 开销数据 M2**（M1 不声称达标） |
+| §8.4 | 安全模式与开销 | 🟡 | 检查默认不关闭、panic 冷路径零分配；**消除 pass 已实现**（BCE/溢出证明/去重/常量折叠，check 消除率 66%）+ `--stats`/`--ablate-checks`；**实测开销 avg +22.87%、最差 +33.71%、热点 +33.71%，未达 §8.4.2 目标**（见 [`safety-checks.md`](safety-checks.md)）；LICM/CheckedSlice/区间分析待 M3 |
 | §9 | 内存优化 | 🟡 | 显式分配器、Arena（Z 实现）、无隐藏全局分配器；分配速率门禁 M2 |
 | §10 | 并发与后端 | ⛔ | 结构化并发/通道/取消/背压/HTTP/可观测性全部 M2–M3；M1 解析 `async` 等关键字即报未实现 |
 | §11.1 | `.zui` | 🟡 | 解析/`z fmt` 大括号块式/属性顺序/`z ui dump`/`emit-z` 编译期转换；UI 运行时与 Win32 后端 M2 |
@@ -73,7 +73,8 @@
 
 以下规范要求**尚未**被本项目满足，任何文档/汇报不得声称已满足：
 
-1. §8.4.2 综合开销 ≤5% / 消融 ≤8% / 热点 ≤3% —— 未做消除 pass，未测量。
+1. §8.4.2 综合开销 ≤5% / 消融 ≤8% / 热点 ≤3% —— 消除 pass 已实现并实测，但**未达标**
+   （avg +22.87% / 最差 +33.71% / 热点 +33.71%，见 `docs/safety-checks.md`）。
 2. §8.2 文本搜索"不低于 Zig std 5 倍" —— M1 只提供 SIMD/naive/libc 三方基准，
    对比对象是 libc `strstr` 与本站 naive，**不是** Zig `std.mem.indexOf`。
 3. §10 高并发门禁、§15.2 HTTP 语义、§17 LSP/DAP —— 未实现。
@@ -93,7 +94,7 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 | 验收项 | 命令 | 实测结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | 成功，`zig-out/bin/z` |
-| 编译器单测 | `zig build test` | 809 项通过（11 个模块 test binary，exit 0） |
+| 编译器单测 | `zig build test` | 817 项通过（11 个模块，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 零警告零错误 |
 | 正向端到端 | `sh tests/run.sh` | positive **23/23**，negative **26/26**，RESULT: PASS |
 | 格式化门禁 | `tools/fmt_check.sh` | 63 个文件 canonical + 两遍逐字节幂等 |
@@ -146,6 +147,19 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
   泛型 base 声明不产码，去重每实例 1 份。
 - std：新增 `std/collections.z`（`Box<T>`/`Pair<A,B>`）。
 - 验收：正向 **23/23**（新增 generic_aggregates/generic_enums e2e）、负向 **26/26**
-  （E0500/E0501/E0502 泛型聚合变体）、`zig build test` **809** 项、fmt 63 文件幂等。
+  （E0500/E0501/E0502 泛型聚合变体）、`zig build test` **817** 项、fmt 63 文件幂等。
 - 已知限制：turbofish / 显式类型实参 struct init（`Box<i32>{...}`）/ 方法自身类型参数 /
   comptime 值参数仍 E0500（M2-4）；泛型 interface 声明仍不支持。
+
+## 附 6：§8.4 安全检查消除（2026-11-06）
+
+- 消除 pass（§8.4.3 的 1/2/3/6/8 条）：for-in/while 归纳变量 BCE、`[N]T` 常量索引编译期消除、
+  切片常量范围合并、重复检查去重、字面量折叠、值域溢出证明、循环不变式字段范围不动点、
+  cold panic；范围在 mutation/未知循环/`&mut` 后失效（安全优先）。
+- 工具：`z build --stats`（emitted/eliminated 分类 + C 行数）；`z build --ablate-checks`
+  （**仅研究用**消融基线，默认永不关闭检查）。
+- 基准：`benchmarks/safety/` 6 kernel（数组/嵌套/字符串/排序/结构体/筛法），
+  emitted 147 / eliminated 97（66%），三模式 checksum 一致，`emitted` 与生成 C 交叉校验。
+- **实测未达标**：avg +22.87%（≤5% ✗）、worst +33.71%（≤8% ✗）、热点 +33.71%（≤3% ✗）；
+  剩余优化：通用区间分析、LICM、CheckedSlice、冷热提示、跨块 CSE（M3）。
+- 未覆盖 kernel：哈希表 / 序列化 / 并发队列（对应 std 能力未实现，明确不声称）。

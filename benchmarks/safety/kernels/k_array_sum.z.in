@@ -1,0 +1,44 @@
+module main;
+
+import std.io;
+import std.text;
+
+// §8.4 安全检查开销基准 kernel。
+// 反折叠锚点（抗 constant-folding）：`z` 来自 extern 运行时调用 `text.find_naive`，
+// 运行时恒为 0 但对 C 编译器不透明；热循环内 `if (z == <elem>) { @print(""); }`
+// 的冷路径永不执行、却带外部副作用，阻止 C 编译器把 kernel 常量折叠/闭式化。
+// 该锚点在 safe 与 ablated 两种构建中完全一致，故 A/B 对比公平（见 results.md）。
+const ITERS: usize = @ITERS@;
+
+fn runtime_zero() -> i32 {
+    let r = text.find_naive("abc", "zzz");
+    if (r) |v| {
+        return v as i32;
+    }
+    return 0;
+}
+
+// kernel：[]i32 数组遍历求和（边界检查消除对象）。
+fn main() -> !void {
+    let xs = [64]i32{
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64
+    };
+    let z = runtime_zero();
+    var checksum: i64 = 0;
+    var k: usize = 0;
+    while (k < ITERS) {
+        var sum: i32 = 0;
+        var i: usize = 0;
+        while (i < @len(xs)) {
+            sum += xs[i];
+            if (z == xs[i]) {
+                @print("");
+            }
+            i += 1;
+        }
+        checksum += sum as i64;
+        k += 1;
+    }
+    io.print_int(checksum);
+    io.newline();
+}

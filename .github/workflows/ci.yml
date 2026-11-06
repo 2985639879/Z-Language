@@ -30,11 +30,21 @@ jobs:
       - name: Formatting is stable
         run: ./z fmt --check examples std 2>/dev/null || (echo "fmt check failed" && exit 1)
 
+      - name: Safety-check elimination stats smoke (§8.4)
+        run: |
+          ./z build examples/hello.z --stats -o /tmp/h_stats | tee /tmp/stats.txt
+          grep -q "checks: emitted=" /tmp/stats.txt
+
+      - name: Safety overhead benchmark (quick, §8.4)
+        run: BENCH_QUICK=1 bash benchmarks/safety/run.sh
+
       - name: Text search benchmark report (§8.2 gate)
         run: bash benchmarks/text_search/run.sh
 
-      - name: Upload benchmark report
+      - name: Upload benchmark reports
         uses: actions/upload-artifact@v4
         with:
-          name: text-search-bench
-          path: benchmarks/text_search/results.md
+          name: bench-reports
+          path: |
+            benchmarks/text_search/results.md
+            benchmarks/safety/results.md

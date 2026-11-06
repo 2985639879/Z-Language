@@ -141,6 +141,18 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                 opts.emit_c = true;
             } else if (std.mem.eql(u8, a, "--keep-c")) {
                 opts.keep_c = true;
+            } else if (std.mem.eql(u8, a, "--stats")) {
+                opts.stats = true;
+            } else if (std.mem.eql(u8, a, "--ablate-checks")) {
+                // §8.4.2 ablation study ONLY: disables runtime safety checks to
+                // measure overhead. Never use for release builds (§8.4.4).
+                opts.ablate_checks = true;
+                try stderr.writeAll("z build: WARNING: --ablate-checks is a benchmark-only ablation mode; " ++
+                    "never ship binaries built with it (spec §8.4.4).\n");
+            } else if (std.mem.eql(u8, a, "--release-safe")) {
+                opts.optimize = .ReleaseSafe;
+            } else if (std.mem.eql(u8, a, "--release-fast")) {
+                opts.optimize = .ReleaseFast;
             } else if (a.len > 0 and a[0] != '-') {
                 opts.input = a;
                 have_input = true;

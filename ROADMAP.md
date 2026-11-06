@@ -22,6 +22,11 @@
 - `.zui` 编译期转换为 UI 构建代码 + headless 渲染
 - Lint 规则全集（嵌套深度、块级 try 大小、错误收敛分层）
 
+## M2-4 — 安全检查消除与开销测量（§8.4）
+- [x] 消除 pass：BCE（for-in/while 归纳变量/常量索引/切片合并）、溢出值域证明、重复检查去重、常量折叠
+- [x] `--stats` 统计 + `--ablate-checks` 消融（仅研究用）+ `benchmarks/safety` 6 kernel
+- [ ] 达到 §8.4.2 目标（avg ≤5% / worst ≤8% / hotspot ≤3%）：需通用区间分析、LICM、CheckedSlice、冷热提示、跨块 CSE（M3）
+
 ## M3 — 并发与后端
 - 结构化并发、有界通道、select、取消点、背压
 - HTTP 服务端（radix 路由、统一错误结构、分页/幂等/健康检查）

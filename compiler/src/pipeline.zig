@@ -37,6 +37,11 @@ pub const BuildOptions = struct {
     emit_c: bool = false,
     test_mode: bool = false,
     run_args: []const []const u8 = &.{},
+    /// §8.4.5: print safety-check elimination counters + generated C size.
+    stats: bool = false,
+    /// §8.4.2 ablation (benchmark-only): compile with `-DZRT_ABLATE_CHECKS`.
+    /// NEVER use for production builds (spec §8.4.4).
+    ablate_checks: bool = false,
 };
 
 const max_source_bytes = 64 * 1024 * 1024;
@@ -352,7 +357,7 @@ fn moduleInputs(alloc: std.mem.Allocator, compiled: *Compiled) ![]codegen.Module
     return inputs;
 }
 
-fn emitC(alloc: std.mem.Allocator, compiled: *Compiled, test_mode: bool) ![]const u8 {
+fn emitC(alloc: std.mem.Allocator, compiled: *Compiled, test_mode: bool, stats: ?*codegen.CheckStats) ![]const u8 {
     var out = std.ArrayList(u8).init(alloc);
     const inputs = try moduleInputs(alloc, compiled);
     var cg_diags = diag.DiagBag.init(alloc);
@@ -363,6 +368,7 @@ fn emitC(alloc: std.mem.Allocator, compiled: *Compiled, test_mode: bool) ![]cons
         .modules = inputs,
         .test_mode = test_mode,
         .diags = &cg_diags,
+        .stats = stats,
     }, out.writer()) catch |e| {
         if (cg_diags.items.items.len != 0) {
             cg_diags.render(compiled.main_src, std.io.getStdErr().writer()) catch {};
@@ -406,6 +412,7 @@ fn ccArgs(
     c_path: []const u8,
     out_path: []const u8,
     link_mode: LinkMode,
+    ablate_checks: bool,
 ) ![][]const u8 {
     var args = std.ArrayList([]const u8).init(alloc);
     try args.append(zig);
@@ -418,6 +425,10 @@ fn ccArgs(
         try args.append("-static");
     }
     try args.append("-std=c11");
+    if (ablate_checks) {
+        // §8.4.2 ablation study only; zrt.h turns checks into identity ops.
+        try args.append("-DZRT_ABLATE_CHECKS");
+    }
     switch (optimize) {
         .Debug => {
             try args.append("-O0");
@@ -484,13 +495,15 @@ pub fn build(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
     std.fs.cwd().makePath("build") catch {};
     const c_path = try std.fmt.allocPrint(alloc, "build/{s}.c", .{stem});
     const out_path = if (opts.output) |o| o else try std.fmt.allocPrint(alloc, "build/{s}", .{stem});
+    var stats = codegen.CheckStats{};
+    const stats_ptr: ?*codegen.CheckStats = if (opts.stats) &stats else null;
     if (opts.test_mode) {
         // Test binaries get their own name so `z test` can run many files
         // without clobbering a user build.
         const test_out = if (opts.output) |o| o else try std.fmt.allocPrint(alloc, "build/{s}_test", .{stem});
-        return buildWith(alloc, opts, compiled, zig, runtime_dir, c_path, test_out, stem);
+        return buildWith(alloc, opts, compiled, zig, runtime_dir, c_path, test_out, stem, stats_ptr, &stats);
     }
-    return buildWith(alloc, opts, compiled, zig, runtime_dir, c_path, out_path, stem);
+    return buildWith(alloc, opts, compiled, zig, runtime_dir, c_path, out_path, stem, stats_ptr, &stats);
 }
 
 fn buildWith(
@@ -502,20 +515,30 @@ fn buildWith(
     c_path: []const u8,
     out_path: []const u8,
     stem: []const u8,
+    stats_ptr: ?*codegen.CheckStats,
+    stats: *codegen.CheckStats,
 ) ![]const u8 {
-    const c_source = try emitC(alloc, compiled, opts.test_mode);
+    const c_source = try emitC(alloc, compiled, opts.test_mode, stats_ptr);
+    const c_lines = std.mem.count(u8, c_source, "\n");
     writeFileAny(c_path, c_source) catch |e| {
         std.debug.print("z: cannot write generated C to '{s}': {s}\n", .{ c_path, @errorName(e) });
         return error.CompileFailed;
     };
-    var built = try runZigCc(alloc, try ccArgs(alloc, zig, opts.optimize, runtime_dir, c_path, out_path, .static), true);
+    var built = try runZigCc(alloc, try ccArgs(alloc, zig, opts.optimize, runtime_dir, c_path, out_path, .static, opts.ablate_checks), true);
     if (!built) {
         std.debug.print("z: note: static link unavailable, falling back to a dynamically linked binary\n", .{});
-        built = try runZigCc(alloc, try ccArgs(alloc, zig, opts.optimize, runtime_dir, c_path, out_path, .dynamic), false);
+        built = try runZigCc(alloc, try ccArgs(alloc, zig, opts.optimize, runtime_dir, c_path, out_path, .dynamic, opts.ablate_checks), false);
     }
     if (!built) {
         std.debug.print("z: C compilation failed; generated C kept at '{s}' for inspection\n", .{c_path});
         return error.CompileFailed;
+    }
+    if (opts.stats) {
+        std.io.getStdOut().writer().print(
+            "checks: emitted={d} eliminated={d} (iter={d},const={d},merge={d},dup={d})\n",
+            .{ stats.emitted, stats.eliminated, stats.iter, stats.const_, stats.merge, stats.dup },
+        ) catch {};
+        std.io.getStdOut().writer().print("C lines: {d}\n", .{c_lines}) catch {};
     }
     if (opts.emit_c or opts.keep_c) {
         std.io.getStdOut().writer().print("C: {s}\n", .{c_path}) catch {};
@@ -845,7 +868,7 @@ test "pipeline: root/toolchain discovery and cc args" {
     _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
     const zig = try findZig(alloc, root);
     try std.testing.expect(zig.len > 0);
-    const args = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/a", .static);
+    const args = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/a", .static, false);
     var saw_std = false;
     var saw_runtime = false;
     var saw_static = false;
@@ -857,6 +880,13 @@ test "pipeline: root/toolchain discovery and cc args" {
     try std.testing.expect(saw_std);
     try std.testing.expect(saw_runtime);
     try std.testing.expect(saw_static);
+    // §8.4.2 ablation: `--ablate-checks` must reach zig cc as a -D flag.
+    const ablated = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/a", .static, true);
+    var saw_ablate = false;
+    for (ablated) |a| {
+        if (std.mem.eql(u8, a, "-DZRT_ABLATE_CHECKS")) saw_ablate = true;
+    }
+    try std.testing.expect(saw_ablate);
 }
 
 test "pipeline: end-to-end hello (parse -> check -> C -> zig cc -> run)" {
@@ -894,4 +924,77 @@ test "pipeline: end-to-end hello (parse -> check -> C -> zig cc -> run)" {
         .max_output_bytes = 1024 * 1024,
     });
     try std.testing.expectEqualStrings("hello from pipeline\n", run.stdout);
+}
+
+
+test "pipeline: zrt.h ZRT_ABLATE_CHECKS degrades checks to identity (research mode)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    const runtime_dir = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    const zig = findZig(alloc, root) catch return error.SkipZigTest;
+
+    const probe_path = "/tmp/z_ablate_probe.c";
+    try writeFileAny(probe_path,
+        \\#include "zrt.h"
+        \\int main(void) {
+        \\    /* With ZRT_ABLATE_CHECKS these are identities: 5 and 4 are returned
+        \\     * even though they are out of bounds. Without ablation they abort. */
+        \\    size_t a = zrt_check_index(5, 3);
+        \\    size_t b = zrt_check_slice(4, 2, 3);
+        \\    int32_t c = zrt_add_i32(1, 2);
+        \\    return (int)(a + b + (size_t)c);
+        \\}
+        \\
+    );
+    const exe_path = "/tmp/z_ablate_probe";
+    const argv = [_][]const u8{
+        zig,     "cc", "-std=c11", "-O1", "-DZRT_ABLATE_CHECKS",
+        "-I",    runtime_dir, probe_path, try std.fmt.allocPrint(alloc, "{s}/zrt.c", .{runtime_dir}),
+        "-o",    exe_path,
+    };
+    const comp = try std.process.Child.run(.{ .allocator = alloc, .argv = &argv, .max_output_bytes = 4 * 1024 * 1024 });
+    const comp_code: i32 = switch (comp.term) {
+        .Exited => |code| @intCast(code),
+        else => -1,
+    };
+    if (comp_code != 0) {
+        std.debug.print("ablate probe compile failed ({d}): {s}\n", .{ comp_code, comp.stderr });
+        return error.TestUnexpectedResult;
+    }
+    const run = try std.process.Child.run(.{ .allocator = alloc, .argv = &[_][]const u8{exe_path}, .max_output_bytes = 1024 });
+    const run_code: i32 = switch (run.term) {
+        .Exited => |code| @intCast(code),
+        else => -1,
+    };
+    try std.testing.expectEqual(@as(i32, 5 + 4 + 3), run_code);
+}
+
+test "pipeline: --ablate-checks build runs with identical output (§8.4.5 equivalence)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("std/io.z", .{}) catch return error.SkipZigTest;
+
+    const src = "/tmp/z_ablate_hello.z";
+    try writeFileAny(src,
+        \\module main;
+        \\
+        \\import std.io;
+        \\
+        \\fn main() -> !void {
+        \\    io.println("ablate ok");
+        \\}
+        \\
+    );
+    const out = "/tmp/z_ablate_hello";
+    _ = build(alloc, .{ .input = src, .output = out, .optimize = .Debug, .ablate_checks = true, .stats = true }) catch |e| {
+        std.debug.print("ablate build failed: {s}\n", .{@errorName(e)});
+        return error.TestUnexpectedResult;
+    };
+    const run = try std.process.Child.run(.{ .allocator = alloc, .argv = &[_][]const u8{out}, .max_output_bytes = 1024 });
+    try std.testing.expectEqualStrings("ablate ok\n", run.stdout);
 }

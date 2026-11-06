@@ -51,12 +51,19 @@ static inline zstr zstr_make(const uint8_t *ptr, size_t len) {
 /* Panic (zero allocation, zero formatting, §13.5)                           */
 /* ------------------------------------------------------------------------- */
 
-/* Print `z panic: <msg>` to stderr and abort. Never returns. */
-void zrt_panic(zstr msg) __attribute__((noreturn));
+/* Print `z panic: <msg>` to stderr and abort. Never returns.
+ * §8.4.3.6/.7: failure paths are cold and noreturn, so the check branch is
+ * laid out out-of-line by the C compiler and never pollutes the hot path. */
+#if defined(__clang__) || defined(__GNUC__)
+#define ZRT_COLD __attribute__((cold))
+#else
+#define ZRT_COLD
+#endif
+void zrt_panic(zstr msg) __attribute__((noreturn)) ZRT_COLD;
 
-void zrt_panic_bounds(void) __attribute__((noreturn));
-void zrt_panic_overflow(void) __attribute__((noreturn));
-void zrt_panic_arithmetic(const char *what) __attribute__((noreturn));
+void zrt_panic_bounds(void) __attribute__((noreturn)) ZRT_COLD;
+void zrt_panic_overflow(void) __attribute__((noreturn)) ZRT_COLD;
+void zrt_panic_arithmetic(const char *what) __attribute__((noreturn)) ZRT_COLD;
 
 /* ------------------------------------------------------------------------- */
 /* Printing builtins (§7)                                                    */
@@ -108,7 +115,22 @@ bool zrt_str_contains(zstr hay, zstr needle);
 
 /* Bounds-checking helpers used by generated code (§13.4: checks always on).
  * zrt_check_index returns the index unchanged after validating i < len.
- * zrt_check_slice validates start <= end <= len and returns start. */
+ * zrt_check_slice validates start <= end <= len and returns start.
+ *
+ * ZRT_ABLATE_CHECKS is a RESEARCH-ONLY switch for the §8.4.2 ablation study
+ * (measuring the cost of safety checks). It MUST NOT be used for production
+ * builds: §8.4.4 forbids shipping builds without bounds/overflow checks. */
+#if defined(ZRT_ABLATE_CHECKS)
+static inline size_t zrt_check_index(size_t i, size_t len) {
+    (void)len; /* ablation baseline: no bounds check */
+    return i;
+}
+static inline size_t zrt_check_slice(size_t start, size_t end, size_t len) {
+    (void)end;
+    (void)len;
+    return start; /* ablation baseline: no range check */
+}
+#else
 static inline size_t zrt_check_index(size_t i, size_t len) {
     if (i >= len) zrt_panic_bounds();
     return i;
@@ -117,6 +139,7 @@ static inline size_t zrt_check_slice(size_t start, size_t end, size_t len) {
     if (start > end || end > len) zrt_panic_bounds();
     return start;
 }
+#endif
 
 /* Bounds-checked substring `hay[start..end]`; panics on OOB/end<start. */
 zstr zrt_str_sub(zstr hay, size_t start, size_t end);
@@ -173,7 +196,42 @@ uint32_t zrt_error_code(const char *name); /* 0 (ok) if absent             */
 /* Checked arithmetic (§13.4 checks stay enabled in every build mode)        */
 /* ------------------------------------------------------------------------- */
 
-#if defined(__clang__) || defined(__GNUC__)
+#if defined(ZRT_ABLATE_CHECKS)
+/* -------------------------------------------------------------------------
+ * RESEARCH-ONLY ablation mode (§8.4.2): checked arithmetic degrades to plain
+ * C arithmetic so benchmarks can measure the "no checks" baseline.
+ * DO NOT ship this: §8.4.4 requires overflow/bounds checks in every product
+ * build. Signatures are identical to the checked helpers so generated C is
+ * byte-identical between safe and ablated builds.
+ * ------------------------------------------------------------------------- */
+#define ZRT_DEF_ABLATED(SFX, T)                                                \
+    static inline T zrt_add_##SFX(T a, T b) { return (T)(a + b); }             \
+    static inline T zrt_sub_##SFX(T a, T b) { return (T)(a - b); }             \
+    static inline T zrt_mul_##SFX(T a, T b) { return (T)(a * b); }             \
+    static inline T zrt_div_##SFX(T a, T b) { return (T)(a / b); }             \
+    static inline T zrt_rem_##SFX(T a, T b) { return (T)(a % b); }             \
+    static inline T zrt_neg_##SFX(T a) { return (T)(-a); }                     \
+    static inline T zrt_shl_##SFX(T a, uint32_t s) { return (T)(a << s); }     \
+    static inline T zrt_shr_##SFX(T a, uint32_t s) { return (T)(a >> s); }
+
+/* Unsigned subtype used only by the checked (non-ablated) signed shl helper. */
+typedef uint8_t typename_u_i8;
+typedef uint16_t typename_u_i16;
+typedef uint32_t typename_u_i32;
+typedef uint64_t typename_u_i64;
+
+ZRT_DEF_ABLATED(i8, int8_t)
+ZRT_DEF_ABLATED(i16, int16_t)
+ZRT_DEF_ABLATED(i32, int32_t)
+ZRT_DEF_ABLATED(i64, int64_t)
+ZRT_DEF_ABLATED(u8, uint8_t)
+ZRT_DEF_ABLATED(u16, uint16_t)
+ZRT_DEF_ABLATED(u32, uint32_t)
+ZRT_DEF_ABLATED(u64, uint64_t)
+
+#undef ZRT_DEF_ABLATED
+
+#elif defined(__clang__) || defined(__GNUC__)
 
 #define ZRT_DEF_CHECKED_SUB_MUL(SFX, T)                                       \
     static inline T zrt_sub_##SFX(T a, T b) {                                 \

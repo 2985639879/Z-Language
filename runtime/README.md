@@ -77,6 +77,39 @@ The generated C is expected to build warning-free under `-Wall -Wextra`
 `-Wimplicit-function-declaration` is deliberately left enabled — it caught a
 real bug during M1 (misspelled `zrt_make`).
 
+## §8.4 safety-check elimination (`--stats`) and ablation (`--ablate-checks`)
+
+`z build --stats` prints per-compilation-unit elimination counters:
+
+```
+checks: emitted=N eliminated=M (iter=..,const=..,merge=..,dup=..)
+C lines: N
+```
+
+* `emitted` = real check-call sites left in the generated C; it is verified against
+  the same regex used by `benchmarks/safety` (`zrt_check_index|zrt_check_slice|
+  zrt_add_*|zrt_sub_*|zrt_mul_*|zrt_div_*|zrt_shl_*|zrt_shr_*`).
+* Implemented eliminations (spec §8.4.3):
+  - (1) BCE: `for x in coll` / `while i < @len(base)` induction accesses are
+    emitted unchecked; constant indices into fixed arrays are folded (with a
+    compile-time E0202 on out-of-range); statically valid slice ranges skip
+    `zrt_check_slice` (range merge).
+  - (2) overflow: literal constant folding; operand value ranges derived from
+    literals/constants and loop induction bounds prove `+ - *` (and some
+    `% /`) cannot overflow; loop-invariant aggregate field ranges are refined
+    to a fixed point for loops whose body values converge.
+  - (3) duplicate `(base,index)` checks are cached per straight-line statement.
+  - (6/7) panic paths are `cold`+`noreturn` so the failure branch is laid out
+    out-of-line (runtime/zrt.h).
+* `--ablate-checks` compiles with `-DZRT_ABLATE_CHECKS`, which degrades bounds
+  and checked-arithmetic helpers to plain operations **for the §8.4.2 ablation
+  study only**. Spec §8.4.4 forbids shipping such builds: the CLI prints a
+  warning, and this mode is never used by default.
+
+Safety-first rule: a check is only removed when the compiler can prove it
+redundant. Local value ranges are invalidated on mutation, unknown-bounded
+loops keep their checks, and the proof does not cross `&mut` borrows.
+
 ## Known limits (M1)
 
 - `@print_f` formats with `%g` (6 significant digits) — M1 has no format spec.

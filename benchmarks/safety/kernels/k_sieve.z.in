@@ -1,0 +1,69 @@
+module main;
+
+import std.io;
+import std.text;
+
+// §8.4 安全检查开销基准 kernel。
+// 反折叠锚点（抗 constant-folding）：`z` 来自 extern 运行时调用 `text.find_naive`，
+// 运行时恒为 0 但对 C 编译器不透明；热循环内 `if (z == <elem>) { @print(""); }`
+// 的冷路径永不执行、却带外部副作用，阻止 C 编译器把 kernel 常量折叠/闭式化。
+// 该锚点在 safe 与 ablated 两种构建中完全一致，故 A/B 对比公平（见 results.md）。
+const ITERS: usize = @ITERS@;
+
+fn runtime_zero() -> i32 {
+    let r = text.find_naive("abc", "zzz");
+    if (r) |v| {
+        return v as i32;
+    }
+    return 0;
+}
+
+// kernel：[512]bool 埃氏筛（嵌套循环 + 索引读写）。
+const N: usize = 512;
+
+fn main() -> !void {
+    var sieve = [512]bool{
+        true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true
+    };
+    let z = runtime_zero();
+    var checksum: i64 = 0;
+    var k: usize = 0;
+    while (k < ITERS) {
+        var i: usize = 0;
+        while (i < N) {
+            sieve[i] = true;
+            i += 1;
+        }
+        sieve[0] = false;
+        sieve[1] = false;
+        var p: usize = 2;
+        while (p * p < N) {
+            if (sieve[p]) {
+                var m: usize = p * p;
+                while (m < N) {
+                    sieve[m] = false;
+                    if (z == (m as i32)) {
+                        @print("");
+                    }
+                    m += p;
+                }
+            }
+            p += 1;
+        }
+        var count: i64 = 0;
+        var q: usize = 0;
+        while (q < N) {
+            if (sieve[q]) {
+                count += 1;
+                if (z == (q as i32)) {
+                    @print("");
+                }
+            }
+            q += 1;
+        }
+        checksum += count;
+        k += 1;
+    }
+    io.print_int(checksum);
+    io.newline();
+}

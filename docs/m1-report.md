@@ -1,4 +1,4 @@
-# M1 → M2-3 交付报告 — 可运行的 Z 工具链
+# M1 → M2-4 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
@@ -7,6 +7,7 @@
 - M2-1 变更：具体错误集 `error Set { ... }` / `Set!T` / 穷尽性检查（[RFC-0002](../rfcs/rfc-0002-concrete-error-sets.md)）
 - M2-2 变更：泛型函数完整单态化 + 去重（[RFC-0004](../rfcs/rfc-0004-generic-monomorphization.md)）
 - M2-3 变更：泛型聚合（struct/class/enum）与泛型方法（[RFC-0005](../rfcs/rfc-0005-generic-aggregates.md)）
+- M2-4 变更：安全检查消除 pass + §8.4 开销测量（[`docs/safety-checks.md`](safety-checks.md)，实测未达标）
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -20,7 +21,7 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **809 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **817 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 正向端到端 | `sh tests/run.sh` | **19/19**，stdout 与 `.expected` 逐字节一致 |
@@ -61,6 +62,19 @@
 libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Horspool 属 M2。
 「相对 Zig `std.mem.indexOf` 5×」的规范验收目标需要 Zig FFI 桥，M1 未提供，**未宣称达成**；
 语料 needle 首字节为 `'Z'`（首字节扫描最有利场景），退化场景未测——均写入基准文档。
+
+## 4.5 M2-4 安全检查消除（§8.4）— 实测未达标
+
+- 消除 pass 已实现（§8.4.3 的 1/2/3/6/8 条）：BCE（for-in/while 归纳变量/常量索引/切片合并）、
+  值域溢出证明、重复检查去重、常量折叠、cold panic；范围在 mutation/未知循环/`&mut` 后失效。
+- 工具：`z build --stats`（emitted/eliminated 分类）、`z build --ablate-checks`（仅研究用）、
+  `benchmarks/safety/`（6 kernel；emitted 147 / eliminated 97，消除率 66%）。
+- **§8.4.2 实测（安静环境 11 轮交错中位数）**：综合 **+22.87%**（目标 ≤5%）、消融最差
+  **+33.71%**（≤8%）、热点 k_string_scan **+33.71%**（≤3%）→ **全部未达标**；
+  即使按噪声区间下界判定也未达标。详情见 [`safety-checks.md`](safety-checks.md)。
+- 工程修复：`zig build test` 由 `addTest+addRunArtifact` 改为系统命令 `zig test`，
+  避免测试代码向 stdout 输出（如 `--stats` 路径）破坏 Zig 测试协议导致的挂死。
+- 下一步（M3）：通用区间分析、LICM、CheckedSlice、冷热提示、跨块 CSE；覆盖哈希/序列化/并发 kernel。
 
 ## 5. 已实现 / 未实现（摘要）
 

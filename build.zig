@@ -41,14 +41,16 @@ pub fn build(b: *std.Build) void {
         "fmt",
         "zui",
     };
+    // NOTE: run each module through `zig test` as a *system command* instead of
+    // `addTest` + `addRunArtifact`. The latter runs the test binary with the
+    // `--listen=-` build-protocol on stdout/stdin; compiler tests that spawn
+    // children or print to stdout (e.g. `z build --stats` paths) corrupt that
+    // protocol and deadlock `zig build test`. A plain `zig test` invocation is
+    // robust for both CI and local gates.
     for (test_modules) |name| {
         const path = b.fmt("compiler/src/{s}.zig", .{name});
-        const t = b.addTest(.{
-            .root_source_file = b.path(path),
-            .target = target,
-            .optimize = optimize,
-        });
-        const run_t = b.addRunArtifact(t);
-        test_step.dependOn(&run_t.step);
+        const t = b.addSystemCommand(&.{ b.graph.zig_exe, "test", path });
+        t.setCwd(b.path("."));
+        test_step.dependOn(&t.step);
     }
 }
