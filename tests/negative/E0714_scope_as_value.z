@@ -1,0 +1,12 @@
+module main;
+
+import std.io;
+
+// scope 在 M2-9a 只能作语句/void，不能作值使用 → E0714。
+fn main() -> !void {
+    let s = scope {
+        io.println("inside");
+    };
+    io.print_int(s as i64);
+    io.newline();
+}

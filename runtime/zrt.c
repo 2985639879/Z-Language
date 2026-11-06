@@ -1,6 +1,8 @@
-/* zrt.c — Z language M1 C runtime implementation.
+/* zrt.c — Z language C runtime implementation.
  *
- * OWNER: backend teammate. Build:  zig cc -std=c11 -O2 -Wall -Wextra -Werror
+ * OWNER: backend teammate (M1 core) / runtime teammate (M2-9a structured
+ * concurrency section at the end of this file). Build:
+ * zig cc -std=c11 -O2 -Wall -Wextra -Werror [-pthread]
  * Design rules (docs/m1-language.md §13):
  *   - panic path: no heap allocation, no printf formatting, static messages.
  *   - safety checks are never compiled out (§8.4), so checked arithmetic lives
@@ -11,6 +13,7 @@
  */
 #include "zrt.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -517,6 +520,9 @@ void zrt_register_errors(const zrt_error_entry *entries, size_t n) {
 const char *zrt_error_name(uint32_t code) {
     size_t i;
     if (code == ZRT_ERR_OUT_OF_MEMORY) return "OutOfMemory";
+    if (code == ZRT_ERR_CANCELLED) return "cancelled";
+    if (code == ZRT_ERR_THREAD_LIMIT) return "ThreadLimit";
+    if (code == ZRT_ERR_SPAWN_FAILED) return "SpawnFailed";
     if (code == 0u) return "ok";
     for (i = 0; i < g_error_count; i++) {
         if (g_errors[i].code == code) return g_errors[i].name;
@@ -527,9 +533,584 @@ const char *zrt_error_name(uint32_t code) {
 uint32_t zrt_error_code(const char *name) {
     size_t i;
     if (name == NULL) return 0u;
-    if (strcmp(name, "OutOfMemory") == 0) return ZRT_ERR_OUT_OF_MEMORY;
+    /* The generated program's own interning table wins: a program that names
+     * an error `cancelled` gets its own (small) code back, which is what the
+     * cancellation helpers must return and recognise. */
     for (i = 0; i < g_error_count; i++) {
         if (strcmp(g_errors[i].name, name) == 0) return g_errors[i].code;
     }
+    if (strcmp(name, "OutOfMemory") == 0) return ZRT_ERR_OUT_OF_MEMORY;
+    if (strcmp(name, "cancelled") == 0) return ZRT_ERR_CANCELLED;
+    if (strcmp(name, "ThreadLimit") == 0) return ZRT_ERR_THREAD_LIMIT;
+    if (strcmp(name, "SpawnFailed") == 0) return ZRT_ERR_SPAWN_FAILED;
     return 0u;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Structured concurrency (RFC-0009, M2-9a)                                  */
+/*                                                                           */
+/* Carrier: one POSIX thread per spawn/detach (transitional v1; the §10.2    */
+/* async runtime replaces the carrier in M3 without changing these APIs).    */
+/* Cancellation is cooperative: flags only, never pthread_cancel.            */
+/* All error-path failures are reported through reserved small codes and use */
+/* no formatting; only zrt_scope_enter() can abort (allocation of the scope   */
+/* itself, reported with a static zero-allocation panic).                    */
+/* ------------------------------------------------------------------------- */
+
+typedef struct zrt_task_ctx {
+    zrt_scope *scope;          /* owning scope; NULL for detached tasks      */
+    void *(*fn)(void *);       /* generated thunk: returns error in low bits */
+    void *args;                /* runtime-owned copy of the caller's block   */
+    pthread_t thread;          /* joinable handle (attached tasks only)      */
+    uint64_t tid;              /* runtime thread id assigned at spawn time   */
+} zrt_task_ctx;
+
+struct zrt_scope {
+    zrt_scope *parent;         /* TLS scope stack parent (NULL at outermost)  */
+    pthread_mutex_t mu;        /* protects tasks[]/first_err and left checks  */
+    zrt_task_ctx **tasks;      /* joinable child tasks, in spawn order        */
+    size_t task_count;
+    size_t task_cap;
+    uint32_t first_err;        /* first non-cancelled child error (0 = none)  */
+    int cancel;                /* __atomic: cooperative cancel flag           */
+    int left;                  /* __atomic: leave() already ran (idempotency) */
+    zrt_scope *retired_next;   /* per-thread retired list, see leave()        */
+};
+
+static _Thread_local zrt_scope *zrt_tls_scope;   /* current scope stack */
+static _Thread_local zrt_scope *zrt_tls_retired; /* left scopes, freed on next enter */
+static _Thread_local uint64_t zrt_tls_tid;       /* this thread's runtime id */
+
+static int zrt_live_threads;         /* __atomic: live runtime-managed threads */
+static uint64_t zrt_next_tid = 1u;   /* __atomic: next runtime thread id       */
+
+/* Cancellation code resolution: the generated program may register its own
+ * `cancelled` error name; if it did, that code is the one to return/recognise.
+ * Otherwise the reserved ZRT_ERR_CANCELLED is used. Only reached on the cold
+ * cancellation path, so the registry scan is fine. */
+static uint32_t zrt_cancelled_error_code(void) {
+    uint32_t code = zrt_error_code("cancelled");
+    return code != 0u ? code : ZRT_ERR_CANCELLED;
+}
+
+static int zrt_is_cancelled_code(uint32_t code) {
+    if (code == 0u) return 0;
+    if (code == ZRT_ERR_CANCELLED) return 1;
+    return code == zrt_error_code("cancelled");
+}
+
+/* ------------------------------------------------------------------------- */
+/* Live-thread accounting (ZRT_MAX_THREADS, 256 by default)                  */
+/* ------------------------------------------------------------------------- */
+
+static int zrt_thread_reserve(void) {
+    int live = __atomic_fetch_add(&zrt_live_threads, 1, __ATOMIC_SEQ_CST);
+    if (live >= (int)ZRT_MAX_THREADS) {
+        __atomic_fetch_sub(&zrt_live_threads, 1, __ATOMIC_SEQ_CST);
+        return 0;
+    }
+    return 1;
+}
+
+static void zrt_thread_release(void) {
+    __atomic_fetch_sub(&zrt_live_threads, 1, __ATOMIC_SEQ_CST);
+}
+
+size_t zrt_thread_limit(void) {
+    return (size_t)ZRT_MAX_THREADS;
+}
+
+int zrt_thread_count(void) {
+    return __atomic_load_n(&zrt_live_threads, __ATOMIC_SEQ_CST);
+}
+
+uint64_t zrt_thread_id(void) {
+    if (zrt_tls_tid == 0u) {
+        zrt_tls_tid = __atomic_fetch_add(&zrt_next_tid, 1u, __ATOMIC_SEQ_CST);
+    }
+    return zrt_tls_tid;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Task entry + thread creation                                              */
+/* ------------------------------------------------------------------------- */
+
+static void zrt_scope_cancel_impl(zrt_scope *scope);
+
+static void *zrt_task_main(void *arg) {
+    zrt_task_ctx *ctx = (zrt_task_ctx *)arg;
+    zrt_scope *scope = ctx->scope;
+    zrt_scope *saved_scope = zrt_tls_scope;
+    uint64_t saved_tid = zrt_tls_tid;
+    void *(*fn)(void *) = ctx->fn;
+    void *args = ctx->args;
+    uint32_t err;
+
+    /* The child observes cancellation through the scope that spawned it (and
+     * through any nested scopes it enters itself). */
+    zrt_tls_scope = scope;
+    zrt_tls_tid = ctx->tid;
+
+    err = (uint32_t)(uintptr_t)fn(args);
+
+    zrt_tls_scope = saved_scope;
+    zrt_tls_tid = saved_tid;
+    free(args);
+    ctx->args = NULL;
+
+    if (scope != NULL && err != 0u && !zrt_is_cancelled_code(err)) {
+        /* First non-cancelled child error is recorded and cancels siblings. */
+        pthread_mutex_lock(&scope->mu);
+        if (scope->first_err == 0u) scope->first_err = err;
+        pthread_mutex_unlock(&scope->mu);
+        zrt_scope_cancel_impl(scope);
+    }
+
+    zrt_thread_release();
+    if (scope == NULL) {
+        free(ctx); /* detached task owns its context */
+    }
+    return NULL;
+}
+
+/* Start zrt_task_main on a fresh thread. On success the caller owns ctx for
+ * attached tasks (and must not touch it for detached ones). */
+static int zrt_thread_start(zrt_task_ctx *ctx, int detached) {
+    pthread_attr_t attr;
+    pthread_t thread;
+    int rc;
+
+    rc = pthread_attr_init(&attr);
+    if (rc != 0) return -1;
+    (void)pthread_attr_setstacksize(&attr, (size_t)ZRT_THREAD_STACK);
+    rc = pthread_create(&thread, &attr, zrt_task_main, ctx);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) return -1;
+    if (detached) {
+        (void)pthread_detach(thread);
+    } else {
+        ctx->thread = thread;
+    }
+    return 0;
+}
+
+/* Copy the caller's args block. Returns NULL for a zero-sized block, and sets
+ * *ok to 0 on failure (args_size != 0 but args == NULL or malloc failure). */
+static void *zrt_copy_args(void *args, size_t args_size, int *ok) {
+    void *copy;
+    *ok = 0;
+    if (args_size == 0u) return NULL;
+    if (args == NULL) return NULL;
+    copy = malloc(args_size);
+    if (copy == NULL) return NULL;
+    memcpy(copy, args, args_size);
+    *ok = 1;
+    return copy;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Scope stack + spawn/detach                                                */
+/* ------------------------------------------------------------------------- */
+
+static void zrt_scope_free_retired(void) {
+    zrt_scope *s = zrt_tls_retired;
+    while (s != NULL) {
+        zrt_scope *next = s->retired_next;
+        /* The mutex is destroyed here (not in leave) so that a defensive
+         * `spawn` attempted after leave hits a valid, already-left scope and
+         * returns ZRT_ERR_SPAWN_FAILED instead of touching freed memory. */
+        pthread_mutex_destroy(&s->mu);
+        free(s);
+        s = next;
+    }
+    zrt_tls_retired = NULL;
+}
+
+static void zrt_scope_pop(zrt_scope *scope) {
+    zrt_scope *s;
+    if (zrt_tls_scope == scope) {
+        zrt_tls_scope = scope->parent;
+        return;
+    }
+    /* Defensive: tolerate out-of-order leave by re-linking the stack. */
+    for (s = zrt_tls_scope; s != NULL; s = s->parent) {
+        if (s->parent == scope) {
+            s->parent = scope->parent;
+            return;
+        }
+    }
+}
+
+zrt_scope *zrt_scope_enter(void) {
+    zrt_scope *scope;
+    zrt_scope_free_retired();
+    scope = (zrt_scope *)malloc(sizeof *scope);
+    if (scope == NULL) zrt_panic(zrt_cstr("out of memory allocating scope"));
+    memset(scope, 0, sizeof *scope);
+    if (pthread_mutex_init(&scope->mu, NULL) != 0) {
+        free(scope);
+        zrt_panic(zrt_cstr("failed to initialize scope mutex"));
+    }
+    scope->parent = zrt_tls_scope;
+    zrt_tls_scope = scope;
+    return scope;
+}
+
+static void zrt_scope_cancel_impl(zrt_scope *scope) {
+    if (scope == NULL) return;
+    __atomic_store_n(&scope->cancel, 1, __ATOMIC_SEQ_CST);
+}
+
+void zrt_scope_cancel(zrt_scope *scope) {
+    zrt_scope_cancel_impl(scope);
+}
+
+int zrt_check_cancelled(void) {
+    zrt_scope *s = zrt_tls_scope;
+    while (s != NULL) {
+        if (__atomic_load_n(&s->cancel, __ATOMIC_SEQ_CST) != 0) {
+            return (int)zrt_cancelled_error_code();
+        }
+        s = s->parent;
+    }
+    return 0;
+}
+
+int zrt_scope_leave(zrt_scope *scope) {
+    zrt_task_ctx **tasks;
+    size_t count;
+    size_t i;
+    int expected = 0;
+    uint32_t err;
+
+    if (scope == NULL) return 0;
+
+    /* Idempotent: repeated leave() before the next scope_enter() on this
+     * thread returns the same error code without touching freed resources. */
+    if (!__atomic_compare_exchange_n(&scope->left, &expected, 1, 0,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        return (int)scope->first_err;
+    }
+
+    zrt_scope_pop(scope);
+
+    /* Snapshot the task list; spawn() checks `left` under the same mutex, so
+     * no new task can be appended after this point. */
+    pthread_mutex_lock(&scope->mu);
+    tasks = scope->tasks;
+    count = scope->task_count;
+    scope->tasks = NULL;
+    scope->task_count = 0;
+    scope->task_cap = 0;
+    pthread_mutex_unlock(&scope->mu);
+
+    for (i = 0; i < count; i++) {
+        if (pthread_join(tasks[i]->thread, NULL) != 0) {
+            zrt_panic(zrt_cstr("failed to join scope task"));
+        }
+        free(tasks[i]);
+    }
+    free(tasks);
+
+    err = scope->first_err;
+    scope->retired_next = zrt_tls_retired;
+    zrt_tls_retired = scope;
+    return (int)err;
+}
+
+int zrt_spawn(zrt_scope *scope, void *(*fn)(void *), void *args, size_t args_size) {
+    zrt_task_ctx *ctx;
+    void *args_copy;
+    int args_ok;
+    size_t new_cap;
+
+    if (scope == NULL || fn == NULL) return (int)ZRT_ERR_SPAWN_FAILED;
+    /* Fast-path check before touching the (possibly already left) scope. */
+    if (__atomic_load_n(&scope->left, __ATOMIC_SEQ_CST) != 0) {
+        return (int)ZRT_ERR_SPAWN_FAILED;
+    }
+    if (!zrt_thread_reserve()) return (int)ZRT_ERR_THREAD_LIMIT;
+
+    args_copy = zrt_copy_args(args, args_size, &args_ok);
+    if (!args_ok && args_size != 0u) {
+        zrt_thread_release();
+        return (int)ZRT_ERR_SPAWN_FAILED;
+    }
+
+    ctx = (zrt_task_ctx *)malloc(sizeof *ctx);
+    if (ctx == NULL) {
+        free(args_copy);
+        zrt_thread_release();
+        return (int)ZRT_ERR_SPAWN_FAILED;
+    }
+    ctx->scope = scope;
+    ctx->fn = fn;
+    ctx->args = args_copy;
+    ctx->tid = __atomic_fetch_add(&zrt_next_tid, 1u, __ATOMIC_SEQ_CST);
+
+    /* Create + append under the scope mutex so leave() can never miss a task. */
+    pthread_mutex_lock(&scope->mu);
+    if (__atomic_load_n(&scope->left, __ATOMIC_SEQ_CST) != 0) {
+        pthread_mutex_unlock(&scope->mu);
+        free(args_copy);
+        free(ctx);
+        zrt_thread_release();
+        return (int)ZRT_ERR_SPAWN_FAILED;
+    }
+    if (scope->task_count == scope->task_cap) {
+        new_cap = scope->task_cap == 0u ? 16u : scope->task_cap * 2u;
+        {
+            zrt_task_ctx **grown = (zrt_task_ctx **)realloc(scope->tasks,
+                                                            new_cap * sizeof *grown);
+            if (grown == NULL) {
+                pthread_mutex_unlock(&scope->mu);
+                free(args_copy);
+                free(ctx);
+                zrt_thread_release();
+                return (int)ZRT_ERR_SPAWN_FAILED;
+            }
+            scope->tasks = grown;
+            scope->task_cap = new_cap;
+        }
+    }
+    if (zrt_thread_start(ctx, 0) != 0) {
+        pthread_mutex_unlock(&scope->mu);
+        free(args_copy);
+        free(ctx);
+        zrt_thread_release();
+        return (int)ZRT_ERR_SPAWN_FAILED;
+    }
+    scope->tasks[scope->task_count] = ctx;
+    scope->task_count += 1u;
+    pthread_mutex_unlock(&scope->mu);
+    return 0;
+}
+
+int zrt_detach_spawn(void *(*fn)(void *), void *args, size_t args_size) {
+    zrt_task_ctx *ctx;
+    void *args_copy;
+    int args_ok;
+
+    if (fn == NULL) return (int)ZRT_ERR_SPAWN_FAILED;
+    if (!zrt_thread_reserve()) return (int)ZRT_ERR_THREAD_LIMIT;
+
+    args_copy = zrt_copy_args(args, args_size, &args_ok);
+    if (!args_ok && args_size != 0u) {
+        zrt_thread_release();
+        return (int)ZRT_ERR_SPAWN_FAILED;
+    }
+
+    ctx = (zrt_task_ctx *)malloc(sizeof *ctx);
+    if (ctx == NULL) {
+        free(args_copy);
+        zrt_thread_release();
+        return (int)ZRT_ERR_SPAWN_FAILED;
+    }
+    ctx->scope = NULL;
+    ctx->fn = fn;
+    ctx->args = args_copy;
+    ctx->tid = __atomic_fetch_add(&zrt_next_tid, 1u, __ATOMIC_SEQ_CST);
+
+    if (zrt_thread_start(ctx, 1) != 0) {
+        free(args_copy);
+        free(ctx);
+        zrt_thread_release();
+        return (int)ZRT_ERR_SPAWN_FAILED;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Atomics (RFC-0009) — SeqCst                                               */
+/* ------------------------------------------------------------------------- */
+
+zrt_atomic_i32 zrt_atomic_i32_new(int32_t value) {
+    return value;
+}
+
+int32_t zrt_atomic_i32_add(zrt_atomic_i32 *a, int32_t value) {
+    return __atomic_fetch_add(a, value, __ATOMIC_SEQ_CST);
+}
+
+int32_t zrt_atomic_i32_sub(zrt_atomic_i32 *a, int32_t value) {
+    return __atomic_fetch_sub(a, value, __ATOMIC_SEQ_CST);
+}
+
+int32_t zrt_atomic_i32_load(zrt_atomic_i32 *a) {
+    return __atomic_load_n(a, __ATOMIC_SEQ_CST);
+}
+
+void zrt_atomic_i32_store(zrt_atomic_i32 *a, int32_t value) {
+    __atomic_store_n(a, value, __ATOMIC_SEQ_CST);
+}
+
+int32_t zrt_atomic_i32_xchg(zrt_atomic_i32 *a, int32_t value) {
+    return __atomic_exchange_n(a, value, __ATOMIC_SEQ_CST);
+}
+
+bool zrt_atomic_i32_cas(zrt_atomic_i32 *a, int32_t expected, int32_t desired) {
+    return __atomic_compare_exchange_n(a, &expected, desired, false,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+zrt_atomic_i64 zrt_atomic_i64_new(int64_t value) {
+    return value;
+}
+
+int64_t zrt_atomic_i64_add(zrt_atomic_i64 *a, int64_t value) {
+    return __atomic_fetch_add(a, value, __ATOMIC_SEQ_CST);
+}
+
+int64_t zrt_atomic_i64_sub(zrt_atomic_i64 *a, int64_t value) {
+    return __atomic_fetch_sub(a, value, __ATOMIC_SEQ_CST);
+}
+
+int64_t zrt_atomic_i64_load(zrt_atomic_i64 *a) {
+    return __atomic_load_n(a, __ATOMIC_SEQ_CST);
+}
+
+void zrt_atomic_i64_store(zrt_atomic_i64 *a, int64_t value) {
+    __atomic_store_n(a, value, __ATOMIC_SEQ_CST);
+}
+
+int64_t zrt_atomic_i64_xchg(zrt_atomic_i64 *a, int64_t value) {
+    return __atomic_exchange_n(a, value, __ATOMIC_SEQ_CST);
+}
+
+bool zrt_atomic_i64_cas(zrt_atomic_i64 *a, int64_t expected, int64_t desired) {
+    return __atomic_compare_exchange_n(a, &expected, desired, false,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+zrt_atomic_bool zrt_atomic_bool_new(bool value) {
+    return value;
+}
+
+zrt_atomic_bool zrt_atomic_bool_add(zrt_atomic_bool *a, bool value) {
+    bool prev = __atomic_load_n(a, __ATOMIC_SEQ_CST);
+    bool want;
+    do {
+        want = (bool)(prev || value);
+    } while (!__atomic_compare_exchange_n(a, &prev, want, false,
+                                          __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+    return prev;
+}
+
+zrt_atomic_bool zrt_atomic_bool_sub(zrt_atomic_bool *a, bool value) {
+    bool prev = __atomic_load_n(a, __ATOMIC_SEQ_CST);
+    bool want;
+    do {
+        want = (bool)(prev && !value);
+    } while (!__atomic_compare_exchange_n(a, &prev, want, false,
+                                          __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+    return prev;
+}
+
+bool zrt_atomic_bool_load(zrt_atomic_bool *a) {
+    return __atomic_load_n(a, __ATOMIC_SEQ_CST);
+}
+
+void zrt_atomic_bool_store(zrt_atomic_bool *a, bool value) {
+    __atomic_store_n(a, value, __ATOMIC_SEQ_CST);
+}
+
+bool zrt_atomic_bool_xchg(zrt_atomic_bool *a, bool value) {
+    return __atomic_exchange_n(a, value, __ATOMIC_SEQ_CST);
+}
+
+bool zrt_atomic_bool_cas(zrt_atomic_bool *a, bool expected, bool desired) {
+    return __atomic_compare_exchange_n(a, &expected, desired, false,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Mutex / Condvar (RFC-0009) — integer opaque handles                       */
+/* ------------------------------------------------------------------------- */
+
+struct zrt_mutex {
+    pthread_mutex_t h;
+};
+
+struct zrt_condvar {
+    pthread_cond_t h;
+};
+
+static struct zrt_mutex *zrt_mutex_ptr(zrt_mutex_handle handle) {
+    struct zrt_mutex *m = (struct zrt_mutex *)(uintptr_t)handle;
+    if (m == NULL) zrt_panic(zrt_cstr("invalid mutex handle"));
+    return m;
+}
+
+static struct zrt_condvar *zrt_condvar_ptr(zrt_condvar_handle handle) {
+    struct zrt_condvar *c = (struct zrt_condvar *)(uintptr_t)handle;
+    if (c == NULL) zrt_panic(zrt_cstr("invalid condvar handle"));
+    return c;
+}
+
+zrt_mutex_handle zrt_mutex_new(void) {
+    struct zrt_mutex *m = (struct zrt_mutex *)malloc(sizeof *m);
+    if (m == NULL) return 0u;
+    if (pthread_mutex_init(&m->h, NULL) != 0) {
+        free(m);
+        return 0u;
+    }
+    return (zrt_mutex_handle)(uintptr_t)m;
+}
+
+zrt_mutex_handle zrt_mutex_init(void) {
+    return zrt_mutex_new();
+}
+
+void zrt_mutex_destroy(zrt_mutex_handle handle) {
+    struct zrt_mutex *m = (struct zrt_mutex *)(uintptr_t)handle;
+    if (m == NULL) return;
+    (void)pthread_mutex_destroy(&m->h);
+    free(m);
+}
+
+void zrt_mutex_lock(zrt_mutex_handle handle) {
+    (void)pthread_mutex_lock(&zrt_mutex_ptr(handle)->h);
+}
+
+bool zrt_mutex_try_lock(zrt_mutex_handle handle) {
+    return pthread_mutex_trylock(&zrt_mutex_ptr(handle)->h) == 0;
+}
+
+void zrt_mutex_unlock(zrt_mutex_handle handle) {
+    (void)pthread_mutex_unlock(&zrt_mutex_ptr(handle)->h);
+}
+
+zrt_condvar_handle zrt_condvar_new(void) {
+    struct zrt_condvar *c = (struct zrt_condvar *)malloc(sizeof *c);
+    if (c == NULL) return 0u;
+    if (pthread_cond_init(&c->h, NULL) != 0) {
+        free(c);
+        return 0u;
+    }
+    return (zrt_condvar_handle)(uintptr_t)c;
+}
+
+zrt_condvar_handle zrt_condvar_init(void) {
+    return zrt_condvar_new();
+}
+
+void zrt_condvar_destroy(zrt_condvar_handle handle) {
+    struct zrt_condvar *c = (struct zrt_condvar *)(uintptr_t)handle;
+    if (c == NULL) return;
+    (void)pthread_cond_destroy(&c->h);
+    free(c);
+}
+
+void zrt_condvar_wait(zrt_condvar_handle cond, zrt_mutex_handle mutex) {
+    struct zrt_condvar *c = zrt_condvar_ptr(cond);
+    struct zrt_mutex *m = zrt_mutex_ptr(mutex);
+    (void)pthread_cond_wait(&c->h, &m->h);
+}
+
+void zrt_condvar_signal(zrt_condvar_handle handle) {
+    (void)pthread_cond_signal(&zrt_condvar_ptr(handle)->h);
+}
+
+void zrt_condvar_broadcast(zrt_condvar_handle handle) {
+    (void)pthread_cond_broadcast(&zrt_condvar_ptr(handle)->h);
 }

@@ -46,6 +46,16 @@
 //!    a paren-balanced scan across `<`/`>` must close at depth 0, and the `>`
 //!    must be followed by `(` (call) or `{` (struct init); otherwise the `<`
 //!    stays a comparison operator (so `a<b`, `x < y and z > w` are unaffected).
+//!  * Structured concurrency (RFC-0009, M2-9a): `scope { ... }` is parsed as the
+//!    block-like expression `Expr.scope_block` (nested scopes allowed; no `;`
+//!    required after `}`; usable in expression position, checker reports E0714
+//!    when used as a value). `spawn call;` / `detach call;` are statement-level
+//!    constructs (`Stmt.spawn_stmt{ .detach = false/true }`); the callee is
+//!    stored as the full call expression (`callee.call` holds args/type_args).
+//!    Per contract v1.9 a non-call target is not a parse error — the checker
+//!    reports E0713. Both are ordinary statements and require a terminating
+//!    `;` (block-like rules do not apply); ownership / scope rules
+//!    (E0710–E0712) are checker-side.
 //!  * `@sizeOf(T)` fills `Expr.builtin.type_arg`: the parenthesised token
 //!    sequence is first tried as a `TypeRef`; if that fails (or does not end at
 //!    `)`) the parser silently backtracks and parses a normal expression
@@ -254,7 +264,7 @@ fn isBlockLikeStmt(s: *const ast.Stmt) bool {
         .while_stmt, .for_stmt, .block_stmt => true,
         .defer_stmt => |d| d.body.* == .block_stmt,
         .expr_stmt => |e| switch (e.expr.*) {
-            .if_expr, .match_expr, .block, .unsafe_block, .try_block => true,
+            .if_expr, .match_expr, .block, .unsafe_block, .try_block, .scope_block => true,
             else => false,
         },
         else => false,
@@ -1441,6 +1451,7 @@ const Parser = struct {
                 const inner = try self.parseStatement();
                 return self.mkStmt(.{ .defer_stmt = .{ .body = inner, .span = self.sp(t) } });
             },
+            .kw_spawn, .kw_detach => return self.parseSpawnStmt(),
             .kw_while => return self.parseWhileStmt(),
             .kw_for => return self.parseForStmt(),
             .l_brace => {
@@ -1493,6 +1504,22 @@ const Parser = struct {
                 .span = self.sp(start),
             },
         });
+    }
+
+    /// `spawn f(args);` / `detach f(args);` — structured concurrency v1
+    /// (RFC-0009, M2-9a). The callee is the full call expression; a non-call
+    /// target is *not* a parse error (checker reports E0713, contract v1.9).
+    /// Both forms are ordinary statements and therefore require a `;`.
+    fn parseSpawnStmt(self: *Parser) ParseError!*ast.Stmt {
+        const start = self.advance(); // `spawn` / `detach`
+        const detach = start.tag == .kw_detach;
+        self.skipNl();
+        if (self.atStatementEnd()) {
+            try self.errf("E0104", spanOf(self.cur()), "expected a call expression after '{s}', found '{s}'", .{ start.text, describe(self.cur()) });
+            return error.ParseError;
+        }
+        const callee = try self.parseExpr();
+        return self.mkStmt(.{ .spawn_stmt = .{ .callee = callee, .detach = detach, .span = self.sp(start) } });
     }
 
     fn parseWhileStmt(self: *Parser) ParseError!*ast.Stmt {
@@ -1760,7 +1787,7 @@ const Parser = struct {
                 return self.mkExpr(.{ .unary = .{ .op = .deref, .operand = operand, .span = diag.Span.merge(spanOf(t), ast.exprSpan(operand)) } });
             },
             .kw_try => return self.parseTryExpr(),
-            .kw_async, .kw_await, .kw_scope, .kw_detach, .kw_comptime => {
+            .kw_async, .kw_await, .kw_detach, .kw_comptime => {
                 try self.errf("E0105", spanOf(t), "'{s}' is not supported in M1", .{t.text});
                 self.bump();
                 return self.parseUnary();
@@ -1977,6 +2004,12 @@ const Parser = struct {
                 self.bump();
                 const blk = try self.parseBlock();
                 return self.mkExpr(.{ .unsafe_block = .{ .block = blk, .span = diag.Span.merge(spanOf(t), blk.span) } });
+            },
+            .kw_scope => {
+                // `scope { ... }` — structured concurrency block (RFC-0009).
+                self.bump();
+                const blk = try self.parseBlock();
+                return self.mkExpr(.{ .scope_block = .{ .body = blk, .span = diag.Span.merge(spanOf(t), blk.span) } });
             },
             .kw_try => return self.parseTryExpr(),
             else => {
@@ -2499,6 +2532,7 @@ fn exprKind(e: *ast.Expr) []const u8 {
         .match_expr => "match_expr",
         .block => "block",
         .unsafe_block => "unsafe_block",
+        .scope_block => "scope_block",
     };
 }
 
@@ -4454,4 +4488,176 @@ test "parser: M2.6 malformed turbofish reports E0104 and recovers" {
         if (std.mem.eql(u8, d.code, "E0104")) saw_e0104 = true;
     }
     try testing.expect(saw_e0104);
+}
+
+// ---------------------------------------------------------------------------
+// M2-9a structured concurrency (RFC-0009): scope / spawn / detach
+// ---------------------------------------------------------------------------
+
+test "parser: M2.9a scope block empty/nested/expression position" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    scope {
+        \\    }
+        \\    scope {
+        \\        scope {
+        \\            helper();
+        \\        }
+        \\        spawn worker(&counter, 100);
+        \\    }
+        \\    let s = scope { helper(); };
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expectEqual(@as(usize, 4), b.stmts.len);
+
+    // Empty scope as a statement (block-like: no `;` required).
+    const outer = b.stmts[0].expr_stmt.expr;
+    try testing.expect(outer.* == .scope_block);
+    try testing.expectEqual(@as(usize, 0), outer.scope_block.body.stmts.len);
+
+    // Nested scope + spawn inside.
+    const second = b.stmts[1].expr_stmt.expr;
+    try testing.expect(second.* == .scope_block);
+    try testing.expectEqual(@as(usize, 2), second.scope_block.body.stmts.len);
+    const nested = second.scope_block.body.stmts[0].expr_stmt.expr;
+    try testing.expect(nested.* == .scope_block);
+    try testing.expect(second.scope_block.body.stmts[1].* == .spawn_stmt);
+
+    // Scope in expression position (let initializer); checker reports E0714.
+    const s_init = b.stmts[2].let_decl.init.?;
+    try testing.expect(s_init.* == .scope_block);
+    try testing.expectEqual(@as(usize, 1), s_init.scope_block.body.stmts.len);
+}
+
+test "parser: M2.9a scope as block tail and optional ';'" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    // Block-like scope as the block tail (no ';').
+    const src_tail =
+        \\fn g() -> void {
+        \\    scope {
+        \\        helper();
+        \\    }
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src_tail, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const g = firstFn(file).body.?;
+    try testing.expectEqual(@as(usize, 0), g.stmts.len);
+    try testing.expect(g.tail != null and g.tail.?.* == .scope_block);
+
+    // Optional ';' after a block-like scope is swallowed (no empty stmt node).
+    var bag2 = diag.DiagBag.init(arena.allocator());
+    const src_semi =
+        \\fn h() -> void {
+        \\    scope { };
+        \\    ;
+        \\    return;
+        \\}
+    ;
+    const file2 = try parseFile(arena.allocator(), src_semi, &bag2);
+    try testing.expectEqual(@as(usize, 0), bag2.error_count);
+    const h = firstFn(file2).body.?;
+    try testing.expectEqual(@as(usize, 2), h.stmts.len); // scope stmt + return
+    try testing.expect(h.stmts[0].* == .expr_stmt);
+    try testing.expect(h.stmts[0].expr_stmt.expr.* == .scope_block);
+}
+
+test "parser: M2.9a spawn/detach statements (top-level/method/generic)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    scope {
+        \\        spawn worker(&counter, 100);
+        \\        spawn obj.run();
+        \\        spawn make<i32>();
+        \\        detach background(&cfg);
+        \\        detach spawn_like();
+        \\    }
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const body = firstFn(file).body.?.stmts[0].expr_stmt.expr.scope_block.body;
+    try testing.expectEqual(@as(usize, 5), body.stmts.len);
+
+    const s0 = body.stmts[0];
+    try testing.expect(s0.* == .spawn_stmt);
+    try testing.expect(!s0.spawn_stmt.detach);
+    try testing.expect(s0.spawn_stmt.callee.* == .call);
+    try testing.expectEqual(@as(usize, 2), s0.spawn_stmt.callee.call.args.len);
+
+    // Method call: callee is a field access inside the call expression.
+    const s1 = body.stmts[1];
+    try testing.expect(s1.* == .spawn_stmt);
+    try testing.expect(s1.spawn_stmt.callee.* == .call);
+    try testing.expect(s1.spawn_stmt.callee.call.callee.* == .field);
+    try testing.expectEqualStrings("run", s1.spawn_stmt.callee.call.callee.field.name);
+
+    // Generic instance call (turbofish) inside spawn.
+    const s2 = body.stmts[2];
+    try testing.expect(s2.* == .spawn_stmt);
+    try testing.expectEqual(@as(usize, 1), s2.spawn_stmt.callee.call.type_args.len);
+    try testing.expectEqualStrings("i32", s2.spawn_stmt.callee.call.type_args[0].named.name);
+
+    const s3 = body.stmts[3];
+    try testing.expect(s3.* == .spawn_stmt and s3.spawn_stmt.detach);
+    try testing.expect(s3.spawn_stmt.callee.* == .call);
+    try testing.expectEqual(@as(usize, 1), s3.spawn_stmt.callee.call.args.len);
+
+    const s4 = body.stmts[4];
+    try testing.expect(s4.* == .spawn_stmt and s4.spawn_stmt.detach);
+    try testing.expect(s4.spawn_stmt.callee.* == .call);
+
+    // spawn/detach outside a scope parse fine (checker reports E0710).
+    var bag2 = diag.DiagBag.init(arena.allocator());
+    const file2 = try parseFile(arena.allocator(),
+        \\fn outside() -> void {
+        \\    spawn worker();
+        \\    detach background();
+        \\    return;
+        \\}
+    , &bag2);
+    try testing.expectEqual(@as(usize, 0), bag2.error_count);
+    try testing.expectEqual(@as(usize, 3), firstFn(file2).body.?.stmts.len);
+}
+
+test "parser: M2.9a spawn/detach require ';'" {
+    try expectCodes("fn f() -> void {\n    scope {\n        spawn worker()\n    }\n}", &.{"E0104"});
+    try expectCodes("fn f() -> void {\n    detach background()\n}", &.{"E0104"});
+}
+
+test "parser: M2.9a non-call spawn target is accepted (checker E0713)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(),
+        \\fn f() -> void {
+        \\    spawn 1;
+        \\    detach not_a_call;
+        \\    return;
+        \\}
+    , &bag);
+    // Contract v1.9: the parser stores the expression; checker diagnoses E0713.
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const b = firstFn(file).body.?;
+    try testing.expect(b.stmts[0].* == .spawn_stmt);
+    try testing.expect(b.stmts[0].spawn_stmt.callee.* == .int_lit);
+    try testing.expect(b.stmts[1].* == .spawn_stmt);
+    try testing.expect(b.stmts[1].spawn_stmt.callee.* == .ident);
+}
+
+test "parser: M2.9a empty spawn reports E0104" {
+    try expectCodes("fn f() -> void {\n    spawn;\n    return;\n}", &.{"E0104"});
 }

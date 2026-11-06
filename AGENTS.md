@@ -88,7 +88,7 @@ zig test compiler/src/<module>.zig
 | E04xx | 可空 | E0401 可空未处理、E0402 对非可空用 `if |v|` |
 | E05xx | 泛型 | E0500 形态不支持、E0501 约束不满足、E0502 无法推断、E0509 单态化深度超限、E0510 单态化预算超限 |
 | E06xx | 错误处理 | E0601 未处理的 `!T` 调用、E0602 块级 try 内 catch、E0603 catch 吞错、E0606 错误集不匹配、E0607 错误集命名错误、E0608 match 未穷尽错误集 |
-| E07xx | 并发/不安全/动态分发 | E0701 unsafe 使用、E0702 非 Send 跨线程（占位）、E0704 重复 impl、E0705 dyn 构造失败、E0706 接口不可 dyn |
+| E07xx | 并发/不安全/动态分发 | E0701 unsafe 使用、E0702 非 Send 跨线程（占位）、E0704 重复 impl、E0705 dyn 构造失败、E0706 接口不可 dyn、E0710 spawn 不在 scope、E0711 不可失败函数失败 spawn、E0712 detach 可失败、E0713 非命名目标、E0714 scope 作值 |
 | E08xx | .zui | E0801 属性顺序、E0802 未解析绑定、E0803 嵌套超限 |
 | L0xxx | Lint 警告 | L0001 嵌套超 4 层、L0002 块级 try 超 5 行、L0003 未使用 |
 

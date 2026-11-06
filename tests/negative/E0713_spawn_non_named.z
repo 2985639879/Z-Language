@@ -1,0 +1,14 @@
+module main;
+
+import std.io;
+
+fn worker() -> void {
+    io.println("worker");
+}
+
+// spawn 的目标必须是可静态解析的命名函数调用（闭包/函数值 M3）→ E0713。
+fn main() -> !void {
+    scope {
+        spawn worker;
+    }
+}

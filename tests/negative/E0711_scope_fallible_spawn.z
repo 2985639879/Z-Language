@@ -1,0 +1,14 @@
+module main;
+
+import std.io;
+
+fn fallible_worker() -> !void {
+    return error.boom;
+}
+
+// 非失败函数里的 scope 含失败 spawn：错误无处传播 → E0711。
+fn main() -> void {
+    scope {
+        spawn fallible_worker();
+    }
+}

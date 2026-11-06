@@ -1,0 +1,6 @@
+counter=200
+nested=400
+caught=boom
+cancelled=true
+detached=true
+thread_ok=true

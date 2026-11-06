@@ -48,6 +48,14 @@
 //!    are monomorphized per call using a combined env (aggregate generics ++
 //!    method generics); keys look like `Box$i32.with$str` and are recorded in
 //!    Program.fn_sigs / instantiations / call_mangled.
+//!  * Structured concurrency (RFC-0009 M2-9a): `scope { ... }` is a void
+//!    block-like expression (E0714 when used as a value); `spawn f(args);` is
+//!    legal only inside a scope (E0710), its callee must be a statically
+//!    resolvable named function/method (E0713), and a fallible target requires
+//!    the enclosing function to be fallible (E0711). `detach f(args);` works
+//!    anywhere but the target must be non-fallible and return void (E0712).
+//!    Arguments are checked/moved exactly like a normal call (generic calls
+//!    fill Program.call_mangled).
 //!  * Cross-module visibility (E0205) is checked when a symbol is accessed
 //!    through an `import` alias; the AST carries no per-item module tag, so
 //!    bare-name accesses inside one merged compilation unit are not checked.
@@ -259,6 +267,8 @@ const Checker = struct {
     stmt_serial: u64 = 0,
     in_try_block: u32 = 0,
     loop_depth: u32 = 0,
+    /// RFC-0009: nesting depth of `scope { ... }` blocks (spawn legality).
+    scope_depth: u32 = 0,
     unsafe_depth: u32 = 0,
     borrow_escape: bool = false,
     active_subst: ?*std.StringHashMap(TypeId) = null,
@@ -1096,6 +1106,13 @@ const Checker = struct {
     fn expectValue(self: *Checker, e: ?*const ast.Expr, actual: TypeId, expected: TypeId, span: Span) !TypeId {
         if (expected == types.unknown_type or actual == types.unknown_type) return actual;
         if (actual == expected) return actual;
+        // RFC-0009 E0714: `scope { ... }` has type void and cannot be used as a value.
+        if (e) |ex| {
+            if (isScopeExpr(ex) and !self.isVoidLike(expected)) {
+                try self.errf("E0714", span, "`scope {{ ... }}` has type 'void' in M2-9a and cannot be used as a value; use it as a statement", .{});
+                return actual;
+            }
+        }
         if (self.isErrorType(actual)) {
             const et = self.ctx.get(expected);
             if (tagOf(et) == .error_union) return actual;
@@ -2054,6 +2071,54 @@ const Checker = struct {
         return .{ .ty = self.t_void, .has_tail = false, .diverges = diverges };
     }
 
+    /// RFC-0009: `spawn f(args);` / `detach f(args);`.
+    /// `stmt.callee` is the *call expression* (Lead-confirmed contract v1.9).
+    fn checkSpawnStmt(self: *Checker, x: anytype) !void {
+        const spawn_word: []const u8 = if (x.detach) "detach" else "spawn";
+        const call_expr: *ast.Expr = x.callee;
+        var is_call = false;
+        var is_named_fn = false;
+        var ret_ty: TypeId = types.unknown_type;
+        switch (call_expr.*) {
+            .call => |call| {
+                is_call = true;
+                // Reuse the normal call checker: signature checking, argument
+                // moves, generic instantiation and Program.call_mangled all
+                // behave exactly like a regular call.
+                ret_ty = try self.checkExpr(call_expr, null);
+                is_named_fn = self.calleeDeclOf(call.callee) != null;
+                if (!is_named_fn) {
+                    try self.errf("E0713", x.span, "{s} target must be a statically-resolvable named function or method; function values/closures are M3", .{spawn_word});
+                }
+            },
+            else => {
+                try self.errf("E0713", x.span, "{s} target must be a named function call, e.g. `{s} f(args);`", .{ spawn_word, spawn_word });
+                _ = try self.checkExpr(call_expr, null);
+            },
+        }
+        if (x.detach) {
+            if (is_call and is_named_fn) {
+                if (tagOf(self.ctx.get(ret_ty)) != .void) {
+                    try self.errf("E0712", x.span, "`detach` target must be non-fallible and return 'void', found '{s}'; use `spawn` inside `scope` for fallible tasks", .{self.describe(ret_ty)});
+                }
+            }
+            return;
+        }
+        if (self.scope_depth == 0) {
+            try self.errf("E0710", x.span, "`spawn` is only allowed inside a `scope {{ ... }}` block", .{});
+        }
+        if (is_call and is_named_fn) {
+            const fallible = tagOf(self.ctx.get(ret_ty)) == .error_union;
+            if (fallible) {
+                if (self.currentFn()) |f| {
+                    if (!f.is_fallible) {
+                        try self.errf("E0711", x.span, "cannot `spawn` fallible task from non-fallible function '{s}'; its error cannot propagate (make the function return !T or use `detach`)", .{f.name});
+                    }
+                }
+            }
+        }
+    }
+
     fn checkStmt(self: *Checker, s: *const ast.Stmt) !bool {
         self.stmt_serial += 1;
         switch (s.*) {
@@ -2114,6 +2179,10 @@ const Checker = struct {
                 self.borrow_escape = saved_escape;
                 self.stmt_serial += 1;
                 _ = body_diverges;
+                return false;
+            },
+            .spawn_stmt => |x| {
+                try self.checkSpawnStmt(x);
                 return false;
             },
             .while_stmt => |x| {
@@ -2185,7 +2254,10 @@ const Checker = struct {
                 binding_ty = dt;
             } else {
                 var vt = try self.checkExpr(init, null);
-                if (self.isErrorValueExpr(init)) {
+                if (isScopeExpr(init)) {
+                    try self.errf("E0714", ast.exprSpan(init), "`scope {{ ... }}` has type 'void' in M2-9a and cannot be bound to a variable; use it as a statement", .{});
+                    vt = types.unknown_type;
+                } else if (self.isErrorValueExpr(init)) {
                     try self.errf("E0601", ast.exprSpan(init), "error value is not handled; return it from a fallible function or use `catch`", .{});
                 } else if (tagOf(self.ctx.get(vt)) == .error_union) {
                     if (try self.autoPropagated(init, vt)) |inner| {
@@ -2346,6 +2418,15 @@ const Checker = struct {
                 const res = try self.checkBlock(x.block, expected);
                 if (res.diverges and !res.has_tail) break :blk types.unknown_type;
                 break :blk res.ty;
+            },
+            .scope_block => |x| blk: {
+                // RFC-0009: scope body is checked as a normal block; `spawn`
+                // inside it is legal. M2-9a scope has type void.
+                self.scope_depth += 1;
+                defer self.scope_depth -= 1;
+                const res = try self.checkBlock(x.body, null);
+                _ = res;
+                break :blk self.t_void;
             },
         };
     }
@@ -2541,6 +2622,7 @@ const Checker = struct {
         return switch (e.*) {
             .block => |b| self.blockDiverges(b),
             .unsafe_block => |x| self.blockDiverges(x.block),
+            .scope_block => |x| self.blockDiverges(x.body),
             .if_expr => |x| blk: {
                 const eb = x.else_block orelse break :blk false;
                 for (x.branches) |br| {
@@ -3668,12 +3750,12 @@ const Checker = struct {
         const target = try self.resolveType(x.ty, x.span);
         var from = try self.checkExpr(x.operand, null);
         if (try self.autoPropagated(x.operand, from)) |inner| from = inner;
-        if (self.castAllowed(from, target, x.span)) return target;
+        if (try self.castAllowed(from, target, x.span)) return target;
         try self.errf("E0202", x.span, "cannot cast '{s}' to '{s}'", .{ self.describe(from), self.describe(target) });
         return target;
     }
 
-    fn castAllowed(self: *Checker, from: TypeId, to: TypeId, span: Span) bool {
+    fn castAllowed(self: *Checker, from: TypeId, to: TypeId, span: Span) !bool {
         if (from == to or from == types.unknown_type or to == types.unknown_type) return true;
         const ft = self.ctx.get(from);
         const tt = self.ctx.get(to);
@@ -3682,7 +3764,14 @@ const Checker = struct {
         if (self.isNumericType(from) and self.isNumericType(to)) return true;
         if (ftag == .str and ttag == .slice) return true;
         if (ftag == .slice and ttag == .str) return true;
-        if (self.isPointerLike(from) and self.isPointerLike(to)) return true;
+        if (self.isPointerLike(from) and self.isPointerLike(to)) {
+            // Creating a raw pointer from a reference (`&x as *mut T`) is an
+            // unsafe operation; the cast itself is otherwise allowed.
+            if (ttag == .raw_ptr and (ftag == .ptr or ftag == .many_ptr)) {
+                _ = try self.requireUnsafe(span, "reference-to-raw-pointer casts");
+            }
+            return true;
+        }
         if ((self.isPointerLike(from) and ttag == .int) or (ftag == .int and self.isPointerLike(to))) {
             // enum/int → pointer or pointer → int is only legal in unsafe code.
             _ = self.requireUnsafe(span, "pointer/integer casts") catch {};
@@ -4242,6 +4331,14 @@ const Checker = struct {
 // Free helpers
 // ---------------------------------------------------------------------------
 
+/// True when the expression is a structured-concurrency `scope { ... }` block.
+fn isScopeExpr(e: *const ast.Expr) bool {
+    return switch (e.*) {
+        .scope_block => true,
+        else => false,
+    };
+}
+
 /// `<TypeRef>.mutable` when the ref is `&T`/`&mut T`/`*T`/`*mut T`.
 fn typeRefPtrMutable(ref: *const ast.TypeRef) ?bool {
     return switch (ref.*) {
@@ -4516,6 +4613,14 @@ fn blockExpr(alloc: std.mem.Allocator, block_ptr: *ast.Block) !*ast.Expr {
 
 fn unsafeBlockExpr(alloc: std.mem.Allocator, block_ptr: *ast.Block) !*ast.Expr {
     return makeExpr(alloc, .{ .unsafe_block = .{ .block = block_ptr, .span = tspan(1) } });
+}
+
+fn scopeBlockExpr(alloc: std.mem.Allocator, body: *ast.Block) !*ast.Expr {
+    return makeExpr(alloc, .{ .scope_block = .{ .body = body, .span = tspan(1) } });
+}
+
+fn spawnStmt(alloc: std.mem.Allocator, callee: *ast.Expr, detach: bool) !*ast.Stmt {
+    return makeStmt(alloc, .{ .spawn_stmt = .{ .callee = callee, .detach = detach, .span = tspan(1) } });
 }
 
 fn ifExpr(alloc: std.mem.Allocator, branches: []const ast.IfExpr.Branch, else_block: ?*ast.Block) !*ast.Expr {
@@ -7742,4 +7847,325 @@ test "integration: parser->checker turbofish, explicit init, @sizeOf, generic me
     try testing.expectEqualStrings(prog.mangledCall(p1_init).?, prog.mangledCall(p2_init).?);
     const usize_ty = try ctx.add(.{ .int = .{ .bits = 64, .signed = false } });
     try testing.expectEqual(usize_ty, prog.typeOf(n_init));
+}
+
+
+// ===========================================================================
+// RFC-0009 structured concurrency v1 (scope / spawn / detach)
+// ===========================================================================
+
+test "positive: scope, nested scope, spawn and detach" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const worker_body = try mkBlock(a, &.{
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try ident(a, "n"), try named(a, "i64"))})),
+    }, null);
+    const worker = try fnDecl(a, "worker", &.{paramDecl("n", try i32T(a))}, null, worker_body);
+
+    const inner_scope = try scopeBlockExpr(a, try mkBlock(a, &.{
+        try spawnStmt(a, try callExpr(a, try ident(a, "worker"), &.{try intLit(a, 3)}), false),
+    }, null));
+    const outer_scope = try scopeBlockExpr(a, try mkBlock(a, &.{
+        try spawnStmt(a, try callExpr(a, try ident(a, "worker"), &.{try intLit(a, 1)}), false),
+        try spawnStmt(a, try callExpr(a, try ident(a, "worker"), &.{try intLit(a, 2)}), false),
+        try exprStmt(a, inner_scope),
+    }, null));
+    const main_body = try mkBlock(a, &.{
+        try exprStmt(a, outer_scope),
+        try spawnStmt(a, try callExpr(a, try ident(a, "worker"), &.{try intLit(a, 4)}), true),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = worker }, .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), main_body) } });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0710 spawn outside a scope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const worker = try fnDecl(a, "worker", &.{paramDecl("n", try i32T(a))}, null, try mkBlock(a, &.{}, null));
+    const main_body = try mkBlock(a, &.{
+        try spawnStmt(a, try callExpr(a, try ident(a, "worker"), &.{try intLit(a, 1)}), false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = worker }, .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), main_body) } });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0710", 1);
+}
+
+test "E0711 fallible spawn in a non-fallible function" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const failing = try fnDecl(a, "failing", &.{paramDecl("n", try i32T(a))}, try errOf(a, try named(a, "void")), try mkBlock(a, &.{try returnStmt(a, null)}, null));
+    const scope_expr = try scopeBlockExpr(a, try mkBlock(a, &.{
+        try spawnStmt(a, try callExpr(a, try ident(a, "failing"), &.{try intLit(a, 1)}), false),
+    }, null));
+    const outer_body = try mkBlock(a, &.{try exprStmt(a, scope_expr)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = failing }, .{ .fn_decl = try fnDecl(a, "outer", &.{}, null, outer_body) } });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0711", 1);
+}
+
+test "positive: fallible spawn in a fallible function" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const failing = try fnDecl(a, "failing", &.{paramDecl("n", try i32T(a))}, try errOf(a, try named(a, "void")), try mkBlock(a, &.{try returnStmt(a, null)}, null));
+    const scope_expr = try scopeBlockExpr(a, try mkBlock(a, &.{
+        try spawnStmt(a, try callExpr(a, try ident(a, "failing"), &.{try intLit(a, 1)}), false),
+    }, null));
+    const main_body = try mkBlock(a, &.{try exprStmt(a, scope_expr)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = failing }, .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), main_body) } });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0712 detach target must be non-fallible and return void" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const failing = try fnDecl(a, "failing", &.{}, try errOf(a, try named(a, "void")), try mkBlock(a, &.{try returnStmt(a, null)}, null));
+    const nonvoid = try fnDecl(a, "nonvoid", &.{paramDecl("n", try i32T(a))}, try i32T(a), try mkBlock(a, &.{try returnStmt(a, try ident(a, "n"))}, null));
+    const main_body = try mkBlock(a, &.{
+        try spawnStmt(a, try callExpr(a, try ident(a, "failing"), &.{}), true),
+        try spawnStmt(a, try callExpr(a, try ident(a, "nonvoid"), &.{try intLit(a, 1)}), true),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = failing }, .{ .fn_decl = nonvoid }, .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) } });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0712", 2);
+}
+
+test "E0713 spawn target is a function value" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const worker = try fnDecl(a, "worker", &.{paramDecl("n", try i32T(a))}, null, try mkBlock(a, &.{}, null));
+    const scope_expr = try scopeBlockExpr(a, try mkBlock(a, &.{
+        try letStmt(a, "f", null, try ident(a, "worker"), false),
+        try spawnStmt(a, try callExpr(a, try ident(a, "f"), &.{try intLit(a, 1)}), false),
+    }, null));
+    const main_body = try mkBlock(a, &.{try exprStmt(a, scope_expr)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = worker }, .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), main_body) } });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0713", 1);
+}
+
+test "E0713 spawn target is not a call expression" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const worker = try fnDecl(a, "worker", &.{paramDecl("n", try i32T(a))}, null, try mkBlock(a, &.{}, null));
+    const scope_expr = try scopeBlockExpr(a, try mkBlock(a, &.{
+        try spawnStmt(a, try ident(a, "worker"), true),
+    }, null));
+    const main_body = try mkBlock(a, &.{try exprStmt(a, scope_expr)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = worker }, .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), main_body) } });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0713", 1);
+}
+
+test "E0714 scope used as a value" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const scope_expr = try scopeBlockExpr(a, try mkBlock(a, &.{}, null));
+    const main_body = try mkBlock(a, &.{try letStmt(a, "x", null, scope_expr, false)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) }});
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0714", 1);
+}
+
+test "spawn/detach argument moves are tracked in the parent" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b_decl = try structDeclEx(a, .class, "B", &.{fieldDecl(a, "len", try named(a, "usize"))}, &.{});
+    const consume = try fnDecl(a, "consume", &.{paramDecl("b", try named(a, "B"))}, null, try mkBlock(a, &.{}, null));
+    const scope_expr = try scopeBlockExpr(a, try mkBlock(a, &.{
+        try spawnStmt(a, try callExpr(a, try ident(a, "consume"), &.{try ident(a, "b")}), false),
+    }, null));
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "b", null, try structInitExpr(a, "B", &.{try fieldInit(a, "len", try intLit(a, 1))}), false),
+        try exprStmt(a, scope_expr),
+        try letStmt(a, "n", null, try fieldExpr(a, try ident(a, "b"), "len"), false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = b_decl },
+        .{ .fn_decl = consume },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), main_body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0302", 1);
+}
+
+test "detach argument moves are tracked in the parent" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b_decl = try structDeclEx(a, .class, "B", &.{fieldDecl(a, "len", try named(a, "usize"))}, &.{});
+    const consume = try fnDecl(a, "consume", &.{paramDecl("b", try named(a, "B"))}, null, try mkBlock(a, &.{}, null));
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "b", null, try structInitExpr(a, "B", &.{try fieldInit(a, "len", try intLit(a, 1))}), false),
+        try spawnStmt(a, try callExpr(a, try ident(a, "consume"), &.{try ident(a, "b")}), true),
+        try letStmt(a, "n", null, try fieldExpr(a, try ident(a, "b"), "len"), false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = b_decl },
+        .{ .fn_decl = consume },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), main_body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0302", 1);
+}
+
+test "positive: generic spawn records call_mangled" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const work = try genericFnDecl(a, "work", &.{genericParam("T", &.{})}, &.{paramDecl("x", try named(a, "T"))}, null, try mkBlock(a, &.{
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try intLit(a, 1)})),
+    }, null));
+    const spawn_call = try callExpr(a, try ident(a, "work"), &.{try intLit(a, 7)});
+    const scope_expr = try scopeBlockExpr(a, try mkBlock(a, &.{
+        try spawnStmt(a, spawn_call, false),
+    }, null));
+    const main_body = try mkBlock(a, &.{try exprStmt(a, scope_expr)}, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .fn_decl = work }, .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), main_body) } });
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expectEqualStrings("work$i32", prog.mangledCall(spawn_call).?);
+}
+
+test "positive: spawn a static method inside a scope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bump = try fnDecl(a, "bump", &.{selfParam(try refOf(a, try named(a, "Counter"), true))}, null, try mkBlock(a, &.{
+        try assignStmt(a, try fieldExpr(a, try selfRef(a), "value"), try binaryExpr(a, .add, try fieldExpr(a, try selfRef(a), "value"), try intLit(a, 1))),
+    }, null));
+    const counter = try structDeclEx(a, .struct_, "Counter", &.{fieldDecl(a, "value", try i32T(a))}, &.{bump});
+    const scope_expr = try scopeBlockExpr(a, try mkBlock(a, &.{
+        try spawnStmt(a, try callExpr(a, try fieldExpr(a, try ident(a, "c"), "bump"), &.{}), false),
+    }, null));
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "c", null, try structInitExpr(a, "Counter", &.{try fieldInit(a, "value", try intLit(a, 0))}), true),
+        try exprStmt(a, scope_expr),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .struct_decl = counter }, .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), main_body) } });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+
+test "integration: parser->checker scope/spawn/detach (RFC-0009)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn worker(n: i32) -> void {
+        \\    @print_i(n as i64);
+        \\}
+        \\
+        \\fn work_gen<T>(x: T) -> void {
+        \\    @print_i(1);
+        \\}
+        \\
+        \\fn failing(n: i32) -> !void {
+        \\    return;
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    scope {
+        \\        spawn worker(1);
+        \\        spawn work_gen(2);
+        \\        spawn failing(3);
+        \\        scope {
+        \\            spawn worker(4);
+        \\        }
+        \\    }
+        \\    detach worker(5);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+
+    var main_decl: ?*const ast.FnDecl = null;
+    for (file.items) |item| switch (item) {
+        .fn_decl => |fd| if (std.mem.eql(u8, fd.name, "main")) {
+            main_decl = fd;
+        },
+        else => {},
+    };
+    const body = main_decl.?.body.?;
+    const outer_scope = body.stmts[0].expr_stmt.expr.scope_block.body;
+    const generic_spawn = outer_scope.stmts[1].spawn_stmt;
+    const generic_call = generic_spawn.callee;
+    try testing.expectEqualStrings("work_gen$i32", prog.mangledCall(generic_call).?);
+    // The nested `scope { ... }` is the last item of the outer scope body, so
+    // the parser represents it as the block tail expression.
+    const nested_scope = outer_scope.tail.?.scope_block;
+    try testing.expectEqual(@as(usize, 1), nested_scope.body.stmts.len);
+    // detach at the end of main
+    try testing.expect(body.stmts[1].spawn_stmt.detach);
+}
+
+
+test "positive: &field as *mut T cast inside unsafe (std.sync bridge)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const atomic = try structDeclEx(a, .class, "AtomicI32", &.{fieldDecl(a, "value", try i32T(a))}, &.{});
+    const cast = try castExpr(a, try unaryExpr(a, .addr_of, try fieldExpr(a, try ident(a, "a"), "value")), try rawPtrOf(a, try i32T(a), true));
+    const mut_ref = try unaryExpr(a, .addr_of_mut, try ident(a, "x"));
+    const cast_mut = try castExpr(a, mut_ref, try rawPtrOf(a, try i32T(a), true));
+    const unsafe_body = try mkBlock(a, &.{
+        try letStmt(a, "p", try rawPtrOf(a, try i32T(a), true), cast, false),
+        try letStmt(a, "q", try rawPtrOf(a, try i32T(a), true), cast_mut, false),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try ident(a, "p"), try named(a, "i64"))})),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try ident(a, "q"), try named(a, "i64"))})),
+    }, null);
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "a", null, try structInitExpr(a, "AtomicI32", &.{try fieldInit(a, "value", try intLit(a, 1))}), false),
+        try letStmt(a, "x", try i32T(a), try intLit(a, 2), true),
+        try exprStmt(a, try unsafeBlockExpr(a, unsafe_body)),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = atomic },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0701 reference-to-raw-pointer cast outside unsafe" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const atomic = try structDeclEx(a, .class, "AtomicI32", &.{fieldDecl(a, "value", try i32T(a))}, &.{});
+    const cast = try castExpr(a, try unaryExpr(a, .addr_of, try fieldExpr(a, try ident(a, "a"), "value")), try rawPtrOf(a, try i32T(a), true));
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "a", null, try structInitExpr(a, "AtomicI32", &.{try fieldInit(a, "value", try intLit(a, 1))}), false),
+        try letStmt(a, "p", try rawPtrOf(a, try i32T(a), true), cast, false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = atomic },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0701", 1);
 }

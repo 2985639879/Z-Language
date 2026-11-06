@@ -284,7 +284,11 @@ const LoopIndexCtx = struct {
 
 const DeferEntry = struct {
     scope: u32,
-    code: []const u8,
+    code: []const u8 = "",
+    /// RFC-0009: a scope is modelled as a cleanup entry so every exit path
+    /// (return / error propagation / break / continue / fallthrough) unwinds it.
+    kind: enum { code, scope } = .code,
+    scope_var: []const u8 = "",
 };
 
 const ErrEntry = struct {
@@ -435,6 +439,8 @@ const Self = struct {
     scopes: std.ArrayList(std.StringHashMap(Local)),
     defer_stack: std.ArrayList(DeferEntry),
     loop_bases: std.ArrayList(usize),
+    /// RFC-0009: active `scope { }` C handles (innermost last) for `spawn`.
+    scope_vars: std.ArrayList([]const u8),
     scope_seq: u32 = 0,
     tmp_seq: u32 = 0,
     indent: u32 = 0,
@@ -488,6 +494,7 @@ const Self = struct {
             .scopes = std.ArrayList(std.StringHashMap(Local)).init(alloc),
             .defer_stack = std.ArrayList(DeferEntry).init(alloc),
             .loop_bases = std.ArrayList(usize).init(alloc),
+            .scope_vars = std.ArrayList([]const u8).init(alloc),
         };
         return self;
     }
@@ -1272,6 +1279,7 @@ const Self = struct {
                 try self.scanBlockErrors(x.body);
             },
             .block_stmt => |x| try self.scanBlockErrors(x.block),
+            .spawn_stmt => |x| try self.scanExprErrors(x.callee),
         }
     }
 
@@ -1331,6 +1339,7 @@ const Self = struct {
             },
             .block => |x| try self.scanBlockErrors(x),
             .unsafe_block => |x| try self.scanBlockErrors(x.block),
+            .scope_block => |x| try self.scanBlockErrors(x.body),
         }
     }
 
@@ -1636,6 +1645,7 @@ const Self = struct {
                 return false;
             },
             .defer_stmt => |x| return self.containsAssignTo(x.body, name),
+            .spawn_stmt => |x| return self.containsAssignToInExpr(x.callee, name),
             else => return false,
         }
     }
@@ -1901,6 +1911,7 @@ const Self = struct {
             },
             .block => |b| try self.refineBlock(b, changed, touched, nested_loop),
             .unsafe_block => |b| try self.refineBlock(b.block, changed, touched, nested_loop),
+            .scope_block => |b| try self.refineBlock(b.body, changed, touched, nested_loop),
             .try_block => |b| try self.refineBlock(b.block, changed, touched, nested_loop),
             else => {},
         }
@@ -2289,6 +2300,8 @@ const Self = struct {
             .match_expr => |x| if (x.arms.len > 0) self.inferBlockTy(x.arms[0].body) else Ty.void,
             .block => |x| self.inferBlockTy(x),
             .unsafe_block => |x| self.inferBlockTy(x.block),
+            // RFC-0009: scope yields void in M2-9a.
+            .scope_block => Ty.void,
         };
     }
 
@@ -3383,6 +3396,11 @@ const Self = struct {
             .match_expr => |x| return self.matchExpr(buf, x, expect),
             .block => |x| return self.blockValue(buf, x, expect, false),
             .unsafe_block => |x| return self.blockValue(buf, x.block, expect, false),
+            .scope_block => |x| {
+                // RFC-0009: scope is a void statement-expression.
+                try self.scopeBlock(buf, x);
+                return .{ .text = "((void)0)", .ty = Ty.void };
+            },
         }
     }
 
@@ -4248,6 +4266,84 @@ const Self = struct {
         self.popScope();
     }
 
+    /// Conservative "this block cannot fall through" check; used to avoid
+    /// emitting unreachable normal-cleanup code after a `return`/`break` inside
+    /// a scope body (the early-exit path already emitted cancel+leave).
+    fn stmtDiverges(self: *Self, st: *const ast.Stmt) bool {
+        switch (st.*) {
+            .return_stmt, .break_stmt, .continue_stmt => return true,
+            .block_stmt => |x| return self.blockDivergesCodegen(x.block),
+            .expr_stmt => |x| return self.exprDiverges(x.expr),
+            else => return false,
+        }
+    }
+
+    fn exprDiverges(self: *Self, e: *const ast.Expr) bool {
+        switch (e.*) {
+            .if_expr => |x| {
+                if (x.else_block == null) return false;
+                for (x.branches) |br| {
+                    if (!self.blockDivergesCodegen(br.then)) return false;
+                }
+                return self.blockDivergesCodegen(x.else_block.?);
+            },
+            .block => |b| return self.blockDivergesCodegen(b),
+            .unsafe_block => |x| return self.blockDivergesCodegen(x.block),
+            .scope_block => |x| return self.blockDivergesCodegen(x.body),
+            else => return false,
+        }
+    }
+
+    fn blockDivergesCodegen(self: *Self, b: *const ast.Block) bool {
+        if (b.stmts.len == 0) return false;
+        return self.stmtDiverges(b.stmts[b.stmts.len - 1]);
+    }
+
+    /// RFC-0009: `scope { ... }` — enter a runtime scope, model its cleanup as a
+    /// defer entry (so every exit path unwinds it), then leave + join with first
+    /// child error propagation.
+    fn scopeBlock(self: *Self, buf: *Buf, x: anytype) !void {
+        self.scope_seq += 1;
+        const sv = try self.fmt("z_sc_{d}", .{self.scope_seq});
+        try self.line(buf, "zrt_scope* {s} = zrt_scope_enter();", .{sv});
+        const entry_idx = self.defer_stack.items.len;
+        try self.defer_stack.append(.{ .scope = self.scope_seq, .kind = .scope, .scope_var = sv });
+        try self.scope_vars.append(sv);
+        try self.pushScope();
+        try self.line(buf, "{{", .{});
+        self.indent += 1;
+        for (x.body.stmts) |st| try self.stmt(buf, st, false);
+        if (x.body.tail) |tail| {
+            const v = try self.expr(buf, tail, null);
+            try self.line(buf, "(void)({s});", .{v.text});
+        }
+        // Normal path: body defers first, then leave/join; a child error
+        // propagates out (RFC-0009 §错误传播) after unwinding outer scopes.
+        // If the body cannot fall through, the early-exit path already emitted
+        // cancel+leave, so do not emit unreachable normal cleanup.
+        if (!self.blockDivergesCodegen(x.body)) {
+            try self.emitDefersTo(buf, entry_idx + 1);
+            try self.emitScopeNormalLeave(buf, entry_idx);
+        }
+        self.indent -= 1;
+        try self.line(buf, "}}", .{});
+        while (self.defer_stack.items.len > entry_idx) _ = self.defer_stack.pop();
+        _ = self.scope_vars.pop();
+        self.popScope();
+    }
+
+    fn emitScopeNormalLeave(self: *Self, buf: *Buf, entry_idx: usize) !void {
+        const scope_var = self.defer_stack.items[entry_idx].scope_var;
+        const t = try self.tmp("z_serr");
+        try self.line(buf, "uint32_t {s} = (uint32_t)zrt_scope_leave({s});", .{ t, scope_var });
+        try self.line(buf, "if ({s} != 0u) {{", .{t});
+        self.indent += 1;
+        try self.emitCleanupBelow(buf, 0, entry_idx, true);
+        try self.rawReturnErr(buf, t);
+        self.indent -= 1;
+        try self.line(buf, "}}", .{});
+    }
+
     fn propagate(self: *Self, buf: *Buf, v: Val) anyerror!void {
         const inner = errInner(v.ty) orelse
             return self.cgErr("E0901", .{}, "codegen: internal: propagate() on a non-error-union value", .{});
@@ -4893,6 +4989,202 @@ const Self = struct {
         return self.cgErr("E0901", span, "codegen: unknown builtin '{s}' (M1 §7)", .{name});
     }
 
+    /// RFC-0009: `spawn f(args);` / `detach f(args);`.
+    /// One args struct + one static thunk per site; arguments are evaluated in
+    /// the parent and copied into the args block; the thunk returns the callee's
+    /// error code in the low 32 bits (0 = ok).
+    const SpawnField = struct { name: []const u8, ty: Ty, text: []const u8 };
+
+    fn spawnStmt(self: *Self, buf: *Buf, x: anytype) !void {
+        const call = switch (x.callee.*) {
+            .call => |c| c,
+            else => return self.cgErr("E0901", x.span, "codegen: spawn/detach requires a call expression", .{}),
+        };
+        const target = call.callee;
+        var info: ?*FnInfo = null;
+        var recv: ?Val = null;
+        // Generic spawn: checker records the monomorphized call on the call node.
+        if (self.program) |p| {
+            if (p.mangledCall(x.callee)) |mangled| {
+                info = self.ensureInstFn(mangled) orelse
+                    return self.cgErr("E0901", ast.exprSpan(x.callee), "codegen: no instantiation for spawn target '{s}'", .{mangled});
+                if (info.?.is_method) {
+                    const fx = switch (target.*) {
+                        .field => |f| f,
+                        else => return self.cgErr("E0901", ast.exprSpan(target), "codegen: method spawn target needs a receiver", .{}),
+                    };
+                    recv = try self.expr(buf, fx.obj, null);
+                }
+            }
+        }
+        if (info == null) switch (target.*) {
+            .ident => |id| {
+                const f = self.resolveFn(self.cur_module, id.name) orelse
+                    return self.cgErr("E0901", id.span, "codegen: spawn target '{s}' is not a resolved function (checker E0713)", .{id.name});
+                if (f.decl.generics.len != 0) {
+                    return self.cgErr("E0901", id.span, "codegen: generic spawn target '{s}' was not monomorphized (checker should fill call_mangled)", .{id.name});
+                }
+                info = f;
+            },
+            .field => |fx| {
+                var handled = false;
+                if (fx.obj.* == .ident and self.lookupLocal(fx.obj.ident.name) == null) {
+                    if (self.resolveAlias(self.cur_module, fx.obj.ident.name)) |mod| {
+                        if (self.resolveModuleFn(mod, fx.name)) |f| {
+                            if (f.decl.generics.len != 0) {
+                                return self.cgErr("E0901", ast.exprSpan(target), "codegen: generic spawn target '{s}' was not monomorphized", .{fx.name});
+                            }
+                            info = f;
+                            handled = true;
+                        }
+                    }
+                }
+                if (!handled) {
+                    const r = try self.expr(buf, fx.obj, null);
+                    var rty = r.ty;
+                    switch (rty) {
+                        .ptr => |p2| rty = p2.child.*,
+                        .raw_ptr => |p2| rty = p2.child.*,
+                        else => {},
+                    }
+                    const m = self.resolveMethod(rty, fx.name) orelse
+                        return self.cgErr("E0901", ast.exprSpan(target), "codegen: no method '{s}' for spawn receiver", .{fx.name});
+                    info = m;
+                    recv = r;
+                }
+            },
+            else => return self.cgErr("E0901", ast.exprSpan(target), "codegen: spawn target must be a named function or method (E0713)", .{}),
+        };
+        const f = info.?;
+        var fields = std.ArrayList(SpawnField).init(self.alloc);
+        // Receiver first (methods): borrow if the method takes `&Self`, copy otherwise.
+        if (f.is_method) {
+            const r = recv orelse
+                return self.cgErr("E0901", ast.exprSpan(target), "codegen: spawn method '{s}' needs a receiver", .{f.decl.name});
+            var self_param: ?ParamC = null;
+            for (f.params) |p2| {
+                if (p2.is_self) {
+                    self_param = p2;
+                    break;
+                }
+            }
+            const sp = self_param orelse
+                return self.cgErr("E0901", ast.exprSpan(target), "codegen: spawn method '{s}' has no self parameter", .{f.decl.name});
+            if (isPtrLike(sp.ty)) {
+                const ptr_text = if (isPtrLike(r.ty)) r.text else if (r.lvalue) try self.fmt("&({s})", .{r.text}) else
+                    return self.cgErr("E0901", x.span, "codegen: spawn method receiver must be an lvalue borrow (M2-9a limitation)", .{});
+                try fields.append(.{ .name = "self", .ty = sp.ty, .text = ptr_text });
+            } else {
+                const cv = try self.coerce(r, sp.ty);
+                try fields.append(.{ .name = "self", .ty = sp.ty, .text = cv.text });
+            }
+        }
+        var arg_idx: usize = 0;
+        for (f.params) |p2| {
+            if (p2.is_self) continue;
+            if (arg_idx >= call.args.len) {
+                return self.cgErr("E0901", ast.exprSpan(target), "codegen: too few arguments for spawn target '{s}'", .{f.decl.name});
+            }
+            const raw_arg = try self.expr(buf, call.args[arg_idx], p2.ty);
+            const cv = try self.coerce(raw_arg, p2.ty);
+            try fields.append(.{ .name = try self.fmt("a{d}", .{arg_idx}), .ty = p2.ty, .text = cv.text });
+            arg_idx += 1;
+        }
+        if (arg_idx != call.args.len) {
+            return self.cgErr("E0901", ast.exprSpan(target), "codegen: too many arguments for spawn target '{s}'", .{f.decl.name});
+        }
+        // Args struct typedef (a unit, so it precedes the function body).
+        self.scope_seq += 1;
+        const id = self.scope_seq;
+        const args_ty = try self.fmt("z_spawn_args_{d}", .{id});
+        var struct_code = Buf.init(self.alloc);
+        try struct_code.writer().print("typedef struct {s} {{\n", .{args_ty});
+        if (fields.items.len == 0) try struct_code.writer().print("  char _z_pad;\n", .{});
+        for (fields.items) |fld| {
+            const fc = try self.cType(fld.ty);
+            try struct_code.writer().print("  {s} {s};\n", .{ fc, fld.name });
+        }
+        try struct_code.writer().print("}} {s};", .{args_ty});
+        try self.addUnit(args_ty, try self.alloc.dupe(u8, struct_code.items));
+        const thunk = try self.uniqueCName(try self.fmt("z_spawnthunk_{d}", .{id}));
+        try self.protos.append(try self.fmt("static void* {s}(void*);", .{thunk}));
+        // Thunk body: unwrap args, call the resolved C function, return error code.
+        var call_text = Buf.init(self.alloc);
+        try call_text.writer().print("{s}(", .{f.c_name});
+        var first = true;
+        if (f.is_method) {
+            try call_text.writer().print("z_a->self", .{});
+            first = false;
+        }
+        var ai: usize = 0;
+        while (ai < arg_idx) : (ai += 1) {
+            if (!first) try call_text.writer().print(", ", .{});
+            try call_text.writer().print("z_a->a{d}", .{ai});
+            first = false;
+        }
+        try call_text.writer().print(")", .{});
+        var body = Buf.init(self.alloc);
+        try body.writer().print("static void* {s}(void* z_p) {{\n", .{thunk});
+        try body.writer().print("  {s}* z_a = ({s}*)z_p;\n", .{ args_ty, args_ty });
+        if (isErrorUnion(f.ret)) {
+            const inner = errInner(f.ret).?;
+            if (isVoid(inner)) {
+                try body.writer().print("  uint32_t z_e = (uint32_t)({s});\n", .{call_text.items});
+                try body.writer().print("  return (void*)(uintptr_t)z_e;\n", .{});
+            } else {
+                const rc = try self.cType(f.ret);
+                try body.writer().print("  {s} z_r = {s};\n", .{ rc, call_text.items });
+                try body.writer().print("  return (void*)(uintptr_t)z_r.err;\n", .{});
+            }
+        } else if (isVoid(f.ret)) {
+            try body.writer().print("  {s};\n  return (void*)0;\n", .{call_text.items});
+        } else {
+            try body.writer().print("  (void)({s});\n  return (void*)0;\n", .{call_text.items});
+        }
+        try body.writer().print("}}\n", .{});
+        try self.bodies.append(try self.alloc.dupe(u8, body.items));
+        // Parent side: evaluate arguments once, copy into the args block.
+        const args_var = try self.tmp("z_spawnargs");
+        if (fields.items.len == 0) {
+            try self.line(buf, "{s} {s} = {{0}};", .{ args_ty, args_var });
+        } else {
+            var args_init = Buf.init(self.alloc);
+            try args_init.writer().print("{s} {s} = {{", .{ args_ty, args_var });
+            for (fields.items, 0..) |fld, i| {
+                if (i != 0) try args_init.writer().print(", ", .{});
+                try args_init.writer().print(".{s} = {s}", .{ fld.name, fld.text });
+            }
+            try args_init.writer().print("}};", .{});
+            try self.line(buf, "{s}", .{args_init.items});
+        }
+        const sr = try self.tmp("z_sr");
+        const is_detach = x.detach;
+        if (is_detach) {
+            try self.line(buf, "int {s} = zrt_detach_spawn({s}, &{s}, sizeof({s}));", .{ sr, thunk, args_var, args_ty });
+        } else {
+            if (self.scope_vars.items.len == 0) {
+                return self.cgErr("E0710", x.span, "codegen: `spawn` outside `scope` (checker should report E0710)", .{});
+            }
+            const sc = self.scope_vars.items[self.scope_vars.items.len - 1];
+            // Runtime reserved codes (THREAD_LIMIT/SPAWN_FAILED) are 32-bit
+            // bit patterns; keep them as uint32_t for error propagation.
+            try self.line(buf, "uint32_t {s} = (uint32_t)zrt_spawn({s}, {s}, &{s}, sizeof({s}));", .{ sr, sc, thunk, args_var, args_ty });
+        }
+        try self.line(buf, "if ({s} != 0) {{", .{sr});
+        self.indent += 1;
+        if (is_detach) {
+            // detach has no scope to join and checker E0712 keeps it infallible;
+            // a runtime spawn failure can only be reported by panicking.
+            try self.line(buf, "zrt_panic(zstr_make((const uint8_t*)\"z: concurrency detach failed\", 29));", .{});
+        } else {
+            // RFC-0009: propagate the runtime error code (thread limit / spawn
+            // failure) after cancelling + joining every active scope.
+            try self.emitCleanupAndReturnCode(buf, sr);
+        }
+        self.indent -= 1;
+        try self.line(buf, "}}", .{});
+    }
+
     // =========================================================================
     // Statements
     // =========================================================================
@@ -4902,6 +5194,7 @@ const Self = struct {
         self.check_cache.clearRetainingCapacity();
         try self.emitLineDirective(buf, ast.stmtSpan(s).line);
         switch (s.*) {
+            .spawn_stmt => |x| try self.spawnStmt(buf, x),
             .let_decl => |x| {
                 const declared_ty: ?Ty = if (x.ty) |tr| try self.tyFromRef(tr) else null;
                 var ty: Ty = declared_ty orelse Ty.unknown;
@@ -5347,14 +5640,122 @@ const Self = struct {
         while (i > base) {
             i -= 1;
             const entry = self.defer_stack.items[i];
+            if (entry.kind == .scope) continue; // normal scope end handled explicitly
             try self.line(buf, "{{", .{});
             try self.raw(buf, entry.code);
             try self.line(buf, "}}", .{});
         }
     }
 
+    /// Raw `return <err>` without emitting defers (cleanup already emitted).
+    fn rawReturnErr(self: *Self, buf: *Buf, code_text: []const u8) !void {
+        switch (self.fn_ret) {
+            .error_union => |inner| {
+                if (isVoid(inner.*)) {
+                    try self.line(buf, "return {s};", .{code_text});
+                } else {
+                    const rc = try self.cType(self.fn_ret);
+                    const zi = self.zeroInitText(inner.*);
+                    try self.line(buf, "return ({s}){{ .err = {s}, .val = {s} }};", .{ rc, code_text, zi });
+                }
+            },
+            else => {
+                // Checker E0711 rejects fallible spawns in non-fallible functions;
+                // reaching this path is a runtime limitation (e.g. thread limit).
+                try self.line(buf, "zrt_panic(zstr_make((const uint8_t*)\"z: unhandled scope error\", 25));", .{});
+            },
+        }
+    }
+
+    /// Emit cleanup for entries strictly below `from_excl` (down to `stop`),
+    /// used while propagating an error out of a scope: cancel outer scopes when
+    /// requested, then run their defers and join them (secondary errors ignored;
+    /// the first error already wins).
+    fn emitCleanupBelow(self: *Self, buf: *Buf, stop: usize, from_excl: usize, cancel: bool) !void {
+        if (cancel) {
+            var c = from_excl;
+            while (c > stop) {
+                c -= 1;
+                const e = self.defer_stack.items[c];
+                if (e.kind == .scope) try self.line(buf, "zrt_scope_cancel({s});", .{e.scope_var});
+            }
+        }
+        var i = from_excl;
+        while (i > stop) {
+            i -= 1;
+            const entry = self.defer_stack.items[i];
+            if (entry.kind == .scope) {
+                if (!cancel) {
+                    try self.line(buf, "(void)zrt_scope_leave({s});", .{entry.scope_var});
+                } else {
+                    try self.line(buf, "(void)zrt_scope_leave({s});", .{entry.scope_var});
+                }
+            } else {
+                try self.line(buf, "{{", .{});
+                try self.raw(buf, entry.code);
+                try self.line(buf, "}}", .{});
+            }
+        }
+    }
+
+    /// Early exit: cancel every scope being left *before* running any defer
+    /// (RFC-0009 §10.1.2.4), then unwind defers/joins. A child error overrides
+    /// the pending return (first error wins).
+    fn emitEarlyDefersTo(self: *Self, buf: *Buf, base: usize) !void {
+        var c = self.defer_stack.items.len;
+        while (c > base) {
+            c -= 1;
+            const e = self.defer_stack.items[c];
+            if (e.kind == .scope) try self.line(buf, "zrt_scope_cancel({s});", .{e.scope_var});
+        }
+        var i = self.defer_stack.items.len;
+        while (i > base) {
+            i -= 1;
+            const entry = self.defer_stack.items[i];
+            if (entry.kind == .scope) {
+                const t = try self.tmp("z_serr");
+                try self.line(buf, "uint32_t {s} = (uint32_t)zrt_scope_leave({s});", .{ t, entry.scope_var });
+                try self.line(buf, "if ({s} != 0u) {{", .{t});
+                self.indent += 1;
+                try self.emitCleanupBelow(buf, base, i, false);
+                try self.rawReturnErr(buf, t);
+                self.indent -= 1;
+                try self.line(buf, "}}", .{});
+            } else {
+                try self.line(buf, "{{", .{});
+                try self.raw(buf, entry.code);
+                try self.line(buf, "}}", .{});
+            }
+        }
+    }
+
     fn emitDefersAll(self: *Self, buf: *Buf) !void {
-        try self.emitDefersTo(buf, 0);
+        try self.emitEarlyDefersTo(buf, 0);
+    }
+
+    /// RFC-0009: unwinding for an immediate runtime error code (e.g. spawn
+    /// failure): cancel every active scope, run defers/joins, then return the
+    /// code (panic for non-fallible functions; checker E0711 keeps this rare).
+    fn emitCleanupAndReturnCode(self: *Self, buf: *Buf, code_text: []const u8) !void {
+        var i = self.defer_stack.items.len;
+        while (i > 0) {
+            i -= 1;
+            const e = self.defer_stack.items[i];
+            if (e.kind == .scope) try self.line(buf, "zrt_scope_cancel({s});", .{e.scope_var});
+        }
+        i = self.defer_stack.items.len;
+        while (i > 0) {
+            i -= 1;
+            const e = self.defer_stack.items[i];
+            if (e.kind == .scope) {
+                try self.line(buf, "(void)zrt_scope_leave({s});", .{e.scope_var});
+            } else {
+                try self.line(buf, "{{", .{});
+                try self.raw(buf, e.code);
+                try self.line(buf, "}}", .{});
+            }
+        }
+        try self.rawReturnErr(buf, code_text);
     }
 
     fn emitDefersLoop(self: *Self, buf: *Buf) !void {
@@ -5362,7 +5763,7 @@ const Self = struct {
             self.loop_bases.items[self.loop_bases.items.len - 1]
         else
             0;
-        try self.emitDefersTo(buf, base);
+        try self.emitEarlyDefersTo(buf, base);
     }
 
     // =========================================================================
@@ -5722,6 +6123,14 @@ const TestBuilder = struct {
         return self.e(.{ .builtin = .{ .name = name, .args = args, .type_arg = tr, .span = .{} } });
     }
 
+    fn scopeExpr(self: *TestBuilder, body: *ast.Block) *ast.Expr {
+        return self.e(.{ .scope_block = .{ .body = body, .span = .{} } });
+    }
+
+    fn spawnStmt(self: *TestBuilder, callee: *ast.Expr, detach: bool) *ast.Stmt {
+        return self.s(.{ .spawn_stmt = .{ .callee = callee, .detach = detach, .span = .{} } });
+    }
+
     fn arrayTy(self: *TestBuilder, len: u64, elem: *ast.TypeRef) *ast.TypeRef {
         const p = self.alloc.create(ast.TypeRef) catch unreachable;
         p.* = .{ .array = .{ .len = len, .elem = elem } };
@@ -5943,8 +6352,8 @@ const TestBuilder = struct {
         }
         const exe_path = try std.fmt.allocPrint(self.alloc, "{s}/program", .{dir});
         const compile_argv = [_][]const u8{
-            zig,   "cc",     "-std=c11", "-O1",       "-I", "runtime",
-            c_path, "runtime/zrt.c", "-o",           exe_path,
+            zig,     "cc",     "-std=c11", "-O1", "-pthread", "-Wall", "-Wextra", "-Werror",
+            "-I",    "runtime", c_path,  "runtime/zrt.c", "-o", exe_path,
         };
         const comp = try std.process.Child.run(.{
             .allocator = self.alloc,
@@ -7412,4 +7821,327 @@ test "codegen: RFC-0007 explicit type args — @sizeOf(Type), explicit init, tur
     try testing.expect(std.mem.indexOf(u8, c, "struct z_Box {") == null);
 
     try t.compileRun(c, "7\nx\n4\n64\n16\n5\n6\n");
+}
+
+
+test "codegen: RFC-0009 scope/spawn/detach emit — enter/leave pairing, cancel-before-defer, thunks" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const i32t = t.namedTy("i32");
+    const err_void = t.errUnionTy(t.namedTy("void"));
+
+    const worker = t.fnDeclPtr(
+        "worker",
+        &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }},
+        err_void,
+        t.block(&[_]*ast.Stmt{}, null),
+        &[_][]const u8{},
+    );
+    const spawn_worker = t.call(t.ident("worker"), &[_]*ast.Expr{t.intLit("1")});
+    const spawn_worker2 = t.call(t.ident("worker"), &[_]*ast.Expr{t.intLit("2")});
+    const detach_worker = t.call(t.ident("worker"), &[_]*ast.Expr{t.intLit("3")});
+
+    // fn early() -> !void { scope { spawn worker(1); return; } }
+    const early = t.fnDeclPtr(
+        "early",
+        &[_]ast.Param{},
+        err_void,
+        t.block(&[_]*ast.Stmt{
+            t.exprStmt(t.scopeExpr(t.block(&[_]*ast.Stmt{
+                t.spawnStmt(spawn_worker, false),
+                t.retStmt(null),
+            }, null))),
+        }, null),
+        &[_][]const u8{},
+    );
+    // fn nested() -> !void { scope { spawn worker(1); scope { spawn worker(2); } } }
+    const nested = t.fnDeclPtr(
+        "nested",
+        &[_]ast.Param{},
+        err_void,
+        t.block(&[_]*ast.Stmt{
+            t.exprStmt(t.scopeExpr(t.block(&[_]*ast.Stmt{
+                t.spawnStmt(spawn_worker, false),
+                t.exprStmt(t.scopeExpr(t.block(&[_]*ast.Stmt{
+                    t.spawnStmt(spawn_worker2, false),
+                }, null))),
+            }, null))),
+        }, null),
+        &[_][]const u8{},
+    );
+    // fn main() -> !void { scope { spawn worker(1); spawn worker(2); } detach worker(3); }
+    const main = t.fnDeclPtr(
+        "main",
+        &[_]ast.Param{},
+        err_void,
+        t.block(&[_]*ast.Stmt{
+            t.exprStmt(t.scopeExpr(t.block(&[_]*ast.Stmt{
+                t.spawnStmt(spawn_worker, false),
+                t.spawnStmt(spawn_worker2, false),
+            }, null))),
+            t.spawnStmt(detach_worker, true),
+        }, null),
+        &[_][]const u8{},
+    );
+    const f = t.file(&[_]ast.Item{
+        .{ .fn_decl = worker },
+        .{ .fn_decl = early },
+        .{ .fn_decl = nested },
+        .{ .fn_decl = main },
+    });
+    const c = try t.emitProgram(f);
+    // Scope lifecycle: one enter per scope (4 total); every enter has at least
+    // one leave on both the normal and the error-propagation paths.
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, c, "zrt_scope_enter()"));
+    try testing.expect(std.mem.count(u8, c, "zrt_scope_leave(") >= 4);
+    try testing.expect(std.mem.indexOf(u8, c, "zrt_spawn(z_sc_") != null);
+    // Early exit: cancel must be emitted before the leave and before the return.
+    const cancel_i = std.mem.indexOf(u8, c, "zrt_scope_cancel(z_sc_") orelse return error.TestUnexpectedResult;
+    const after = c[cancel_i..];
+    const leave_rel = std.mem.indexOf(u8, after, "zrt_scope_leave(") orelse return error.TestUnexpectedResult;
+    const ret_rel = std.mem.indexOf(u8, after, "return") orelse return error.TestUnexpectedResult;
+    try testing.expect(leave_rel < ret_rel);
+    // Detach path and per-site args struct + thunk.
+    try testing.expect(std.mem.indexOf(u8, c, "zrt_detach_spawn(") != null);
+    try testing.expect(std.mem.count(u8, c, "typedef struct z_spawn_args_") == 6);
+    try testing.expect(std.mem.count(u8, c, "static void* z_spawnthunk_") == 12); // proto + def per site
+    // Fallible callee: thunk returns the low-32 error code.
+    try testing.expect(std.mem.indexOf(u8, c, "return (void*)(uintptr_t)z_e;") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "char _z_pad;") == null); // all sites carry args
+}
+
+test "codegen: RFC-0009 concurrency e2e — spawn join sum, nested scope, detach, cancellation" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    // Skip until the concurrency runtime API is present.
+    {
+        const hdr = std.fs.cwd().readFileAlloc(t.alloc, "runtime/zrt.h", 4 * 1024 * 1024) catch return error.SkipZigTest;
+        if (std.mem.indexOf(u8, hdr, "zrt_scope_enter") == null) return error.SkipZigTest;
+    }
+    const i32t = t.namedTy("i32");
+    const err_void = t.errUnionTy(t.namedTy("void"));
+    const ptr_i32 = t.ptrTy(i32t, true);
+
+    const atomic_add = t.fnDeclPtr(
+        "zrt_atomic_i32_add",
+        &[_]ast.Param{
+            .{ .name = "p", .ty = ptr_i32, .span = .{} },
+            .{ .name = "d", .ty = i32t, .span = .{} },
+        },
+        i32t,
+        t.block(&[_]*ast.Stmt{}, null),
+        &[_][]const u8{},
+    );
+    atomic_add.is_extern = true;
+    atomic_add.body = null;
+    const atomic_load = t.fnDeclPtr(
+        "zrt_atomic_i32_load",
+        &[_]ast.Param{.{ .name = "p", .ty = ptr_i32, .span = .{} }},
+        i32t,
+        t.block(&[_]*ast.Stmt{}, null),
+        &[_][]const u8{},
+    );
+    atomic_load.is_extern = true;
+    atomic_load.body = null;
+    const check_cancelled = t.fnDeclPtr(
+        "zrt_check_cancelled",
+        &[_]ast.Param{},
+        i32t,
+        t.block(&[_]*ast.Stmt{}, null),
+        &[_][]const u8{},
+    );
+    check_cancelled.is_extern = true;
+    check_cancelled.body = null;
+
+    const addr = struct {
+        fn of(tb: *TestBuilder, name: []const u8) *ast.Expr {
+            return tb.e(.{ .unary = .{ .op = .addr_of, .operand = tb.ident(name), .span = .{} } });
+        }
+    };
+    const worker = t.fnDeclPtr(
+        "worker",
+        &[_]ast.Param{
+            .{ .name = "counter", .ty = ptr_i32, .span = .{} },
+            .{ .name = "n", .ty = i32t, .span = .{} },
+        },
+        err_void,
+        t.block(&[_]*ast.Stmt{
+            t.letStmt("i", i32t, t.intLit("0"), true),
+            t.whileStmt(
+                t.binary(.lt, t.ident("i"), t.ident("n")),
+                t.block(&[_]*ast.Stmt{
+                    t.exprStmt(t.call(t.ident("zrt_atomic_i32_add"), &[_]*ast.Expr{ t.ident("counter"), t.intLit("1") })),
+                    t.assignStmt(t.ident("i"), .add, t.intLit("1")),
+                }, null),
+            ),
+            t.retStmt(null),
+        }, null),
+        &[_][]const u8{},
+    );
+    const chk = t.fnDeclPtr(
+        "chk_cancel",
+        &[_]ast.Param{.{ .name = "flag", .ty = ptr_i32, .span = .{} }},
+        err_void,
+        t.block(&[_]*ast.Stmt{
+            t.whileStmt(t.boolLit(true), t.block(&[_]*ast.Stmt{
+                t.exprStmt(t.e(.{ .if_expr = @constCast(&ast.IfExpr{
+                    .branches = &[_]ast.IfExpr.Branch{.{
+                        .cond = t.binary(.ne, t.call(t.ident("zrt_check_cancelled"), &[_]*ast.Expr{}), t.intLit("0")),
+                        .capture = null,
+                        .then = t.block(&[_]*ast.Stmt{
+                            t.exprStmt(t.call(t.ident("zrt_atomic_i32_add"), &[_]*ast.Expr{ t.ident("flag"), t.intLit("1") })),
+                            t.retStmt(null),
+                        }, null),
+                    }},
+                    .else_block = null,
+                    .span = .{},
+                }) })),
+            }, null)),
+            t.retStmt(null),
+        }, null),
+        &[_][]const u8{},
+    );
+    // fn cancellable(flag: &i32) -> !void { scope { spawn chk_cancel(flag); return error.boom; } }
+    const cancellable = t.fnDeclPtr(
+        "cancellable",
+        &[_]ast.Param{.{ .name = "flag", .ty = ptr_i32, .span = .{} }},
+        err_void,
+        t.block(&[_]*ast.Stmt{
+            t.exprStmt(t.scopeExpr(t.block(&[_]*ast.Stmt{
+                t.spawnStmt(t.call(t.ident("chk_cancel"), &[_]*ast.Expr{t.ident("flag")}), false),
+                t.retStmt(t.ident("error.boom")),
+            }, null))),
+        }, null),
+        &[_][]const u8{},
+    );
+    const detach_job = t.fnDeclPtr(
+        "detach_job",
+        &[_]ast.Param{.{ .name = "flag", .ty = ptr_i32, .span = .{} }},
+        null,
+        t.block(&[_]*ast.Stmt{
+            t.exprStmt(t.call(t.ident("zrt_atomic_i32_add"), &[_]*ast.Expr{ t.ident("flag"), t.intLit("1") })),
+        }, null),
+        &[_][]const u8{},
+    );
+    const main = t.fnDeclPtr(
+        "main",
+        &[_]ast.Param{},
+        err_void,
+        t.block(&[_]*ast.Stmt{
+            // 1) 2 workers x 100 atomic adds -> join before scope ends.
+            t.letStmt("counter", i32t, t.intLit("0"), true),
+            t.exprStmt(t.scopeExpr(t.block(&[_]*ast.Stmt{
+                t.spawnStmt(t.call(t.ident("worker"), &[_]*ast.Expr{ addr.of(&t, "counter"), t.intLit("100") }), false),
+                t.spawnStmt(t.call(t.ident("worker"), &[_]*ast.Expr{ addr.of(&t, "counter"), t.intLit("100") }), false),
+            }, null))),
+            t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.ident("counter"), t.namedTy("i64"))})),
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+            // 2) nested scopes add 5 + 7.
+            t.letStmt("c2", i32t, t.intLit("0"), true),
+            t.exprStmt(t.scopeExpr(t.block(&[_]*ast.Stmt{
+                t.exprStmt(t.scopeExpr(t.block(&[_]*ast.Stmt{
+                    t.spawnStmt(t.call(t.ident("worker"), &[_]*ast.Expr{ addr.of(&t, "c2"), t.intLit("5") }), false),
+                }, null))),
+                t.spawnStmt(t.call(t.ident("worker"), &[_]*ast.Expr{ addr.of(&t, "c2"), t.intLit("7") }), false),
+            }, null))),
+            t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.ident("c2"), t.namedTy("i64"))})),
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+            // 3) detach sets a flag; parent spins (bounded) until observed.
+            t.letStmt("flag", i32t, t.intLit("0"), true),
+            t.spawnStmt(t.call(t.ident("detach_job"), &[_]*ast.Expr{addr.of(&t, "flag")}), true),
+            t.letStmt("spins", i32t, t.intLit("0"), true),
+            t.whileStmt(
+                t.binary(.and_,
+                    t.binary(.eq, t.call(t.ident("zrt_atomic_i32_load"), &[_]*ast.Expr{addr.of(&t, "flag")}), t.intLit("0")),
+                    t.binary(.lt, t.ident("spins"), t.intLit("50000000")),
+                ),
+                t.block(&[_]*ast.Stmt{t.assignStmt(t.ident("spins"), .add, t.intLit("1"))}, null),
+            ),
+            t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.ident("zrt_atomic_i32_load"), &[_]*ast.Expr{addr.of(&t, "flag")}), t.namedTy("i64"))})),
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+            // 4) cancellation: scope body returns error; child observes cancelled.
+            t.letStmt("cflag", i32t, t.intLit("0"), true),
+            t.exprStmt(t.e(.{ .catch_expr = .{
+                .operand = t.call(t.ident("cancellable"), &[_]*ast.Expr{addr.of(&t, "cflag")}),
+                .binding = null,
+                .handler = t.e(.{ .block = t.block(&[_]*ast.Stmt{}, null) }),
+                .span = .{},
+            } })),
+            t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.ident("zrt_atomic_i32_load"), &[_]*ast.Expr{addr.of(&t, "cflag")}), t.namedTy("i64"))})),
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        }, null),
+        &[_][]const u8{},
+    );
+    const f = t.file(&[_]ast.Item{
+        .{ .fn_decl = atomic_add },
+        .{ .fn_decl = atomic_load },
+        .{ .fn_decl = check_cancelled },
+        .{ .fn_decl = worker },
+        .{ .fn_decl = chk },
+        .{ .fn_decl = cancellable },
+        .{ .fn_decl = detach_job },
+        .{ .fn_decl = main },
+    });
+    const c = try t.emitProgram(f);
+    try t.compileRun(c, "200\n12\n1\n1\n");
+}
+
+test "codegen: RFC-0009 break/continue crossing a scope cancel+join first" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const i32t = t.namedTy("i32");
+    const err_void = t.errUnionTy(t.namedTy("void"));
+    const worker = t.fnDeclPtr(
+        "worker",
+        &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }},
+        err_void,
+        t.block(&[_]*ast.Stmt{}, null),
+        &[_][]const u8{},
+    );
+    const spawn1 = t.call(t.ident("worker"), &[_]*ast.Expr{t.intLit("1")});
+    // fn loop_exit() -> !void { var i = 0; while (i<3) { scope { spawn worker(1); break; } i+=1; }
+    //                         while (i<6) { scope { spawn worker(1); continue; } i+=1; } }
+    const fn_ = t.fnDeclPtr(
+        "loop_exit",
+        &[_]ast.Param{},
+        err_void,
+        t.block(&[_]*ast.Stmt{
+            t.letStmt("i", i32t, t.intLit("0"), true),
+            t.whileStmt(t.binary(.lt, t.ident("i"), t.intLit("3")), t.block(&[_]*ast.Stmt{
+                t.exprStmt(t.scopeExpr(t.block(&[_]*ast.Stmt{
+                    t.spawnStmt(spawn1, false),
+                    t.s(ast.Stmt{ .break_stmt = .{ .span = .{} } }),
+                }, null))),
+                t.assignStmt(t.ident("i"), .add, t.intLit("1")),
+            }, null)),
+            t.whileStmt(t.binary(.lt, t.ident("i"), t.intLit("6")), t.block(&[_]*ast.Stmt{
+                t.exprStmt(t.scopeExpr(t.block(&[_]*ast.Stmt{
+                    t.spawnStmt(spawn1, false),
+                    t.s(ast.Stmt{ .continue_stmt = .{ .span = .{} } }),
+                }, null))),
+                t.assignStmt(t.ident("i"), .add, t.intLit("1")),
+            }, null)),
+        }, null),
+        &[_][]const u8{},
+    );
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, err_void, t.block(&[_]*ast.Stmt{
+        t.exprStmt(t.call(t.ident("loop_exit"), &[_]*ast.Expr{})),
+    }, null), &[_][]const u8{});
+    const c = try t.emitProgram(t.file(&[_]ast.Item{
+        .{ .fn_decl = worker },
+        .{ .fn_decl = fn_ },
+        .{ .fn_decl = main },
+    }));
+    // Every break/continue that jumps out of a scope must be preceded by cancel
+    // and join (the runtime scope handle is visible in the generated text).
+    inline for ([_][]const u8{ "break;", "continue;" }) |exit_kw| {
+        const exit_i = std.mem.indexOf(u8, c, exit_kw) orelse return error.TestUnexpectedResult;
+        const before = c[0..exit_i];
+        const cancel_i = std.mem.lastIndexOf(u8, before, "zrt_scope_cancel(") orelse return error.TestUnexpectedResult;
+        const leave_i = std.mem.lastIndexOf(u8, before, "zrt_scope_leave(") orelse return error.TestUnexpectedResult;
+        try testing.expect(cancel_i < leave_i);
+    }
 }

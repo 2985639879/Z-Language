@@ -19,6 +19,9 @@
 //!    bodies is substituted too), `generics` is cleared, `kind`/`visibility`/
 //!    `span` are preserved and the declaration is renamed. Generic enum
 //!    declarations (`enum Maybe<T>`) are supported since contract v1.6.
+//!  * RFC-0009 nodes (M2-9a) are cloned as well: `Expr.scope_block` (body
+//!    deep-cloned) and `Stmt.spawn_stmt` (callee expression cloned, `detach`
+//!    flag preserved).
 //!  * RFC-0007 AST fields are cloned too: `Expr.call.type_args` and
 //!    `Expr.struct_init.type_args` (fresh `*ast.TypeRef` per element, with
 //!    substitutions) and `Expr.builtin.type_arg` (`@sizeOf(T)`).
@@ -346,6 +349,7 @@ pub const Env = struct {
             .match_expr => |x| .{ .match_expr = try self.matchExpr(x) },
             .block => |x| .{ .block = try self.block(x) },
             .unsafe_block => |x| .{ .unsafe_block = .{ .block = try self.block(x.block), .span = x.span } },
+            .scope_block => |x| .{ .scope_block = .{ .body = try self.block(x.body), .span = x.span } },
         };
         return out;
     }
@@ -431,6 +435,11 @@ pub const Env = struct {
                 .span = x.span,
             } },
             .block_stmt => |x| .{ .block_stmt = .{ .block = try self.block(x.block), .span = x.span } },
+            .spawn_stmt => |x| .{ .spawn_stmt = .{
+                .callee = try self.expr(x.callee),
+                .detach = x.detach,
+                .span = x.span,
+            } },
         };
         return out;
     }
@@ -1202,4 +1211,64 @@ test "instantiate: RFC-0007 call/struct-init/builtin type args are cloned & subs
     try testing.expectEqualStrings("T", namedName(orig_a.call.type_args[0]));
     try testing.expectEqualStrings("T", namedName(orig_b.struct_init.type_args[0]));
     try testing.expectEqualStrings("T", namedName(orig_c.builtin.type_arg.?));
+}
+
+test "instantiate: RFC-0009 scope_block and spawn_stmt are deep-cloned" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const f = try parseFirstFn(alloc,
+        \\fn f<T>(x: T) -> void {
+        \\    scope {
+        \\        spawn work<T>(x);
+        \\        detach cleanup();
+        \\    }
+        \\    let s = scope { helper(); };
+        \\    return;
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+
+    const i32_ref = try namedType(alloc, "i32");
+    var params = [_][]const u8{"T"};
+    var args = [_]*ast.TypeRef{i32_ref};
+    var env = Env.init(alloc, &params, &args);
+    const clone = try env.fnDecl(f, "f$i32");
+    const orig_body = f.body.?;
+    const body = clone.body.?;
+
+    // Scope block (as a statement expression) is freshly cloned.
+    const orig_scope = orig_body.stmts[0].expr_stmt.expr.scope_block;
+    const new_scope = body.stmts[0].expr_stmt.expr.scope_block;
+    try testing.expect(ptrDiff(new_scope.body, orig_scope.body));
+    try testing.expect(ptrDiff(new_scope.body.stmts.ptr, orig_scope.body.stmts.ptr));
+    try testing.expectEqual(@as(usize, 2), new_scope.body.stmts.len);
+
+    // spawn work<T>(x); -> callee call cloned and its type_args substituted.
+    const orig_spawn = orig_scope.body.stmts[0].spawn_stmt;
+    const new_spawn = new_scope.body.stmts[0].spawn_stmt;
+    try testing.expect(!new_spawn.detach);
+    try testing.expect(ptrDiff(new_spawn.callee, orig_spawn.callee));
+    try testing.expect(new_spawn.callee.* == .call and orig_spawn.callee.* == .call);
+    try testing.expectEqual(@as(usize, 1), new_spawn.callee.call.type_args.len);
+    try testing.expectEqualStrings("i32", namedName(new_spawn.callee.call.type_args[0]));
+    try testing.expect(ptrDiff(new_spawn.callee.call.type_args[0], orig_spawn.callee.call.type_args[0]));
+    try testing.expect(ptrDiff(new_spawn.callee.call.args[0], orig_spawn.callee.call.args[0]));
+
+    // detach cleanup(); -> detach flag preserved, callee cloned.
+    const orig_detach = orig_scope.body.stmts[1].spawn_stmt;
+    const new_detach = new_scope.body.stmts[1].spawn_stmt;
+    try testing.expect(new_detach.detach);
+    try testing.expect(ptrDiff(new_detach.callee, orig_detach.callee));
+
+    // Scope block in expression position (let initializer) cloned too.
+    const orig_let = findLet(orig_body, "s").let_decl.init.?;
+    const new_let = findLet(body, "s").let_decl.init.?;
+    try testing.expect(new_let.* == .scope_block);
+    try testing.expect(ptrDiff(new_let.scope_block.body, orig_let.scope_block.body));
+
+    // Input AST untouched.
+    try testing.expectEqualStrings("T", namedName(orig_spawn.callee.call.type_args[0]));
+    try testing.expect(!orig_spawn.detach);
 }

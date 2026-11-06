@@ -85,6 +85,11 @@ z build file.z          # 编译；诊断 + 生成 C 编译错误一起返回
 | E0704 | 同一 (interface, type) 重复 `impl`（RFC-0006） |
 | E0705 | 无法构造 `dyn`：类型未实现接口 / 需要借用（`&p`）（RFC-0006） |
 | E0706 | 接口方法不能用于 `dyn`：`Self` 出现在参数/返回、泛型方法（RFC-0006） |
+| E0710 | `spawn` 不在 `scope` 内（RFC-0009） |
+| E0711 | 不可失败函数内的 `scope` 含失败 `spawn`（错误无法传播） |
+| E0712 | `detach` 目标可失败或返回非 void |
+| E0713 | `spawn`/`detach` 目标不是可静态解析的命名函数 |
+| E0714 | `scope` 作值使用（M2-9a 仅 void） |
 
 ## `.zui`（E08xx，`zui.zig`）
 

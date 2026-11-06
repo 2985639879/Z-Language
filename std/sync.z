@@ -1,0 +1,321 @@
+#![unsafe]
+
+//! Z M2-9a 标准库：同步原语（RFC-0009 / 规范 §10.3）。
+//!
+//! 全部为 runtime C ABI 的薄包装：原子操作默认 **SeqCst**（顺序一致性，最保守的
+//! 内存序；带显式内存序的变体留待 M3）。Mutex/Condvar 为不透明 runtime 整数句柄，
+//! **不做隐式析构/解锁**：必须显式 `defer m.unlock();` / `defer m.destroy();`
+//! （规范 §4.2.5：无隐式析构；Mutex 无 Drop）。
+//!
+//! Z 侧类型与 C ABI 对齐：`AtomicI32` 内含 `i32`（runtime 的 `zrt_atomic_i32`
+//! 是 `int32_t` 标量 typedef），原子操作以非 const 指针传入 runtime。
+//! 共享访问使用 `&AtomicI32`：原子性由 runtime 的 `__atomic` 内建保证，
+//! 与 Z 借用检查的 `&mut` 语义相互独立（并发共享状态属 §10.3 用户契约；
+//! M2 无 Send/Sync 静态检查，RFC-0009 已标注 M3 补齐）。
+//!
+//! **绑定要求（M2 实现细节）**：原子变量请用 `var` 绑定，或在并发函数间通过
+//! `&AtomicI32` 参数/借用共享。M2 的 codegen 对 `let` 值接收者的共享借用会复制
+//! 临时值（`var` 或已有指针接收者才直接取地址），因此对 `let` 绑定的原子变量调用
+//! `add`/`store` 不会回写原变量——不是内存序问题，是 M2 取值语义限制，M3 修正。
+
+// ---------------------------------------------------------------------------
+// AtomicI32（SeqCst；runtime 标量 typedef int32_t）
+// ---------------------------------------------------------------------------
+
+extern fn zrt_atomic_i32_new(v: i32) -> i32;
+extern fn zrt_atomic_i32_add(p: *mut i32, d: i32) -> i32;
+extern fn zrt_atomic_i32_sub(p: *mut i32, d: i32) -> i32;
+extern fn zrt_atomic_i32_load(p: *mut i32) -> i32;
+extern fn zrt_atomic_i32_store(p: *mut i32, v: i32) -> void;
+extern fn zrt_atomic_i32_xchg(p: *mut i32, v: i32) -> i32;
+extern fn zrt_atomic_i32_cas(p: *mut i32, expected: i32, desired: i32) -> bool;
+
+/// SeqCst 原子 i32（内联值；C ABI = `int32_t`）。
+pub class AtomicI32 {
+    value: i32
+
+    /// 原子加 `d`，返回**旧值**。SeqCst。
+    /// 复杂度 O(1)；分配：无；线程安全：是。
+    pub fn add(self: &AtomicI32, d: i32) -> i32 {
+        let p: *mut i32 = (&self.value) as *mut i32;
+        return zrt_atomic_i32_add(p, d);
+    }
+
+    /// 原子减 `d`，返回**旧值**。SeqCst。
+    pub fn sub(self: &AtomicI32, d: i32) -> i32 {
+        let p: *mut i32 = (&self.value) as *mut i32;
+        return zrt_atomic_i32_sub(p, d);
+    }
+
+    /// 原子读。SeqCst。
+    pub fn load(self: &AtomicI32) -> i32 {
+        let p: *mut i32 = (&self.value) as *mut i32;
+        return zrt_atomic_i32_load(p);
+    }
+
+    /// 原子写。SeqCst。
+    pub fn store(self: &AtomicI32, v: i32) -> void {
+        let p: *mut i32 = (&self.value) as *mut i32;
+        zrt_atomic_i32_store(p, v);
+    }
+
+    /// 原子交换，返回**旧值**。SeqCst。
+    pub fn xchg(self: &AtomicI32, v: i32) -> i32 {
+        let p: *mut i32 = (&self.value) as *mut i32;
+        return zrt_atomic_i32_xchg(p, v);
+    }
+
+    /// 比较并交换：当前值 == expected 时写入 desired。
+    /// 返回 true 表示成功。SeqCst。
+    pub fn cas(self: &AtomicI32, expected: i32, desired: i32) -> bool {
+        let p: *mut i32 = (&self.value) as *mut i32;
+        return zrt_atomic_i32_cas(p, expected, desired);
+    }
+}
+
+/// 构造 `AtomicI32`（初值 `v`，经 runtime 初始化）。
+/// 复杂度 O(1)；分配：无。
+pub fn new_atomic_i32(v: i32) -> AtomicI32 {
+    return AtomicI32 { value: zrt_atomic_i32_new(v) };
+}
+
+// ---------------------------------------------------------------------------
+// AtomicI64（SeqCst；runtime 标量 typedef int64_t）
+// ---------------------------------------------------------------------------
+
+extern fn zrt_atomic_i64_new(v: i64) -> i64;
+extern fn zrt_atomic_i64_add(p: *mut i64, d: i64) -> i64;
+extern fn zrt_atomic_i64_sub(p: *mut i64, d: i64) -> i64;
+extern fn zrt_atomic_i64_load(p: *mut i64) -> i64;
+extern fn zrt_atomic_i64_store(p: *mut i64, v: i64) -> void;
+extern fn zrt_atomic_i64_xchg(p: *mut i64, v: i64) -> i64;
+extern fn zrt_atomic_i64_cas(p: *mut i64, expected: i64, desired: i64) -> bool;
+
+/// SeqCst 原子 i64（内联值；C ABI = `int64_t`）。
+pub class AtomicI64 {
+    value: i64
+
+    /// 原子加 `d`，返回**旧值**。SeqCst。
+    pub fn add(self: &AtomicI64, d: i64) -> i64 {
+        let p: *mut i64 = (&self.value) as *mut i64;
+        return zrt_atomic_i64_add(p, d);
+    }
+
+    /// 原子减 `d`，返回**旧值**。SeqCst。
+    pub fn sub(self: &AtomicI64, d: i64) -> i64 {
+        let p: *mut i64 = (&self.value) as *mut i64;
+        return zrt_atomic_i64_sub(p, d);
+    }
+
+    /// 原子读。SeqCst。
+    pub fn load(self: &AtomicI64) -> i64 {
+        let p: *mut i64 = (&self.value) as *mut i64;
+        return zrt_atomic_i64_load(p);
+    }
+
+    /// 原子写。SeqCst。
+    pub fn store(self: &AtomicI64, v: i64) -> void {
+        let p: *mut i64 = (&self.value) as *mut i64;
+        zrt_atomic_i64_store(p, v);
+    }
+
+    /// 原子交换，返回**旧值**。SeqCst。
+    pub fn xchg(self: &AtomicI64, v: i64) -> i64 {
+        let p: *mut i64 = (&self.value) as *mut i64;
+        return zrt_atomic_i64_xchg(p, v);
+    }
+
+    /// 比较并交换：返回 true 成功。SeqCst。
+    pub fn cas(self: &AtomicI64, expected: i64, desired: i64) -> bool {
+        let p: *mut i64 = (&self.value) as *mut i64;
+        return zrt_atomic_i64_cas(p, expected, desired);
+    }
+}
+
+/// 构造 `AtomicI64`（初值 `v`，经 runtime 初始化）。
+/// 复杂度 O(1)；分配：无。
+pub fn new_atomic_i64(v: i64) -> AtomicI64 {
+    return AtomicI64 { value: zrt_atomic_i64_new(v) };
+}
+
+// ---------------------------------------------------------------------------
+// Mutex（不透明 uint64 句柄；显式 defer 解锁/销毁）
+// ---------------------------------------------------------------------------
+
+extern fn zrt_mutex_new() -> u64;
+extern fn zrt_mutex_destroy(h: u64) -> void;
+extern fn zrt_mutex_lock(h: u64) -> void;
+extern fn zrt_mutex_try_lock(h: u64) -> bool;
+extern fn zrt_mutex_unlock(h: u64) -> void;
+
+/// 互斥锁：`zrt_mutex` 的不透明句柄包装（0 表示 runtime 分配失败）。
+///
+/// **不自动解锁/析构**：用 `defer m.unlock();` / `defer m.destroy();` 显式释放；
+/// 句柄销毁后不得再使用（use-after-destroy 由用户契约保证）。
+pub class Mutex {
+    handle: u64
+
+    /// 是否成功创建（handle != 0）。
+    pub fn is_valid(self: &Mutex) -> bool {
+        return self.handle != 0;
+    }
+
+    /// 阻塞加锁。
+    pub fn lock(self: &Mutex) -> void {
+        zrt_mutex_lock(self.handle);
+    }
+
+    /// 尝试加锁；true = 拿到锁。
+    pub fn try_lock(self: &Mutex) -> bool {
+        return zrt_mutex_try_lock(self.handle);
+    }
+
+    /// 解锁（必须由同一线程在持有锁时调用）。
+    pub fn unlock(self: &Mutex) -> void {
+        zrt_mutex_unlock(self.handle);
+    }
+
+    /// 销毁 runtime 互斥锁（调用方保证无人持有/等待）。
+    pub fn destroy(self: &Mutex) -> void {
+        zrt_mutex_destroy(self.handle);
+    }
+}
+
+/// 创建互斥锁（runtime 分配；handle=0 表示失败，可用 `Mutex.is_valid` 检查）。
+/// 复杂度 O(1)；分配：runtime 内部一次。
+pub fn new_mutex() -> Mutex {
+    return Mutex { handle: zrt_mutex_new() };
+}
+
+// ---------------------------------------------------------------------------
+// Condvar（不透明 uint64 句柄；必须与 Mutex 配对使用）
+// ---------------------------------------------------------------------------
+
+extern fn zrt_condvar_new() -> u64;
+extern fn zrt_condvar_destroy(h: u64) -> void;
+extern fn zrt_condvar_wait(cond: u64, mutex: u64) -> void;
+extern fn zrt_condvar_signal(h: u64) -> void;
+extern fn zrt_condvar_broadcast(h: u64) -> void;
+
+/// 条件变量（不透明 runtime 句柄）。
+///
+/// `wait` 调用前必须持有配对的 Mutex；有虚假唤醒，调用点需用 `while` 循环
+/// 重新检查条件（规范 §10.3）。
+pub class Condvar {
+    handle: u64
+
+    /// 是否成功创建。
+    pub fn is_valid(self: &Condvar) -> bool {
+        return self.handle != 0;
+    }
+
+    /// 等待通知；调用前必须持有 `m`（runtime 负责原子地释放/重获锁）。
+    pub fn wait(self: &Condvar, m: &Mutex) -> void {
+        zrt_condvar_wait(self.handle, m.handle);
+    }
+
+    /// 唤醒一个等待者。
+    pub fn signal(self: &Condvar) -> void {
+        zrt_condvar_signal(self.handle);
+    }
+
+    /// 唤醒全部等待者。
+    pub fn broadcast(self: &Condvar) -> void {
+        zrt_condvar_broadcast(self.handle);
+    }
+
+    /// 销毁条件变量（调用方保证无人等待）。
+    pub fn destroy(self: &Condvar) -> void {
+        zrt_condvar_destroy(self.handle);
+    }
+}
+
+/// 创建条件变量（handle=0 表示失败）。
+pub fn new_condvar() -> Condvar {
+    return Condvar { handle: zrt_condvar_new() };
+}
+
+// ---------------------------------------------------------------------------
+// stdlib 自测（`z test std`；不进入用户 API）
+// ---------------------------------------------------------------------------
+
+/// AtomicI32 基本操作（单线程确定性；SeqCst）。
+#[test]
+fn test_atomic_i32_basic() -> !void {
+    // 注意：必须是 `var` 绑定（M2 对 `let` 值接收者的共享借用会复制临时值，
+    // 写操作不会回写原变量；见本文件顶部说明）。
+    var a = new_atomic_i32(1);
+    if (a.load() != 1) {
+        return error.atomic_test_failed;
+    }
+    if (a.add(2) != 1) {
+        return error.atomic_test_failed;
+    }
+    if (a.load() != 3) {
+        return error.atomic_test_failed;
+    }
+    if (a.xchg(9) != 3) {
+        return error.atomic_test_failed;
+    }
+    if (a.cas(9, 10)) {
+    } else {
+        return error.atomic_test_failed;
+    }
+    if (a.load() != 10) {
+        return error.atomic_test_failed;
+    }
+    if (a.cas(999, 0)) {
+        return error.atomic_test_failed;
+    }
+    a.store(42);
+    if (a.load() != 42) {
+        return error.atomic_test_failed;
+    }
+    return;
+}
+
+/// AtomicI64 基本操作（单线程确定性）。
+#[test]
+fn test_atomic_i64_basic() -> !void {
+    var a = new_atomic_i64(5);
+    if (a.add(3) != 5) {
+        return error.atomic_test_failed;
+    }
+    if (a.load() != 8) {
+        return error.atomic_test_failed;
+    }
+    if (a.cas(8, 9)) {
+    } else {
+        return error.atomic_test_failed;
+    }
+    if (a.load() != 9) {
+        return error.atomic_test_failed;
+    }
+    return;
+}
+
+/// Mutex 单线程 lock/unlock/destroy（并发正确性由 runtime C 自测覆盖）。
+#[test]
+fn test_mutex_single_thread() -> !void {
+    let m = new_mutex();
+    if (m.is_valid()) {
+    } else {
+        return error.mutex_test_failed;
+    }
+    m.lock();
+    m.unlock();
+    m.destroy();
+    return;
+}
+
+/// Condvar 的创建/销毁（wait 语义需要线程，由 runtime C 自测覆盖）。
+#[test]
+fn test_condvar_create_destroy() -> !void {
+    let cv = new_condvar();
+    if (cv.is_valid()) {
+    } else {
+        return error.condvar_test_failed;
+    }
+    cv.destroy();
+    return;
+}

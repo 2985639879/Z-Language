@@ -1,4 +1,4 @@
-# M1 → M2-8 交付报告 — 可运行的 Z 工具链
+# M1 → M2-9a 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
@@ -12,6 +12,7 @@
 - M2-6 变更：显式类型实参（turbofish）/ 显式 struct init / `@sizeOf(T)` / 泛型方法（[RFC-0007](../rfcs/rfc-0007-explicit-type-args.md)）
 - M2-7 变更：单态化预算 E0510 + 代码体积门禁 `benchmarks/code_size`（§5.4）
 - M2-8 变更：包管理最小闭环 `z pkg`（[RFC-0008](../rfcs/rfc-0008-package-manager.md)），离线路径依赖/锁文件/SBOM/跨包 import
+- M2-9a 变更：结构化并发 v1（[RFC-0009](../rfcs/rfc-0009-structured-concurrency.md)）：scope/spawn/detach/取消/原子与锁运行时
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -25,13 +26,13 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1047 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1122 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 正向端到端 | `sh tests/run.sh` | **19/19**，stdout 与 `.expected` 逐字节一致 |
-| 负向（编译器必须拒绝） | `sh tests/run.sh` | **37/37**，退出码 1 + 预期诊断码 |
+| 负向（编译器必须拒绝） | `sh tests/run.sh` | **42/42**，退出码 1 + 预期诊断码 |
 | 标准库自测 | `./z test std` | 5 passed（`#[test]` 路径） |
-| 格式化门禁 | `tools/fmt_check.sh` | 87 文件 canonical + 幂等 + **format→parse** 门禁 |
+| 格式化门禁 | `tools/fmt_check.sh` | 95 文件 canonical + 幂等 + **format→parse** 门禁 |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 见 §4，三方 hits/checksum 一致 |
 | 产物自包含 | `file $(z build …)` | `ELF 64-bit … statically linked` |
 
@@ -124,6 +125,20 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - `tests/pkg_run.sh` **14/14**：add→list→verify→audit→sbom→publish-dry-run→跨包 build/run；
   篡改依赖 → verify 失败 → update 恢复；版本约束不满足/清单语法错误/yank offline 全部负向覆盖。
 - 诚实边界：注册表网络协议/真实发布/signature/在线漏洞库/zig-deps 下载 = M3；锁文件无时间戳（可复现）。
+
+## 4.10 M2-9a 结构化并发 v1（§10）
+
+- 运行时（C11+pthread）：scope 栈/取消/spawn/detach、SeqCst 原子、Mutex/Condvar、线程上限 256；
+  C 自测 **123 checks / 0 failures**。
+- 语言：`scope {}`、`spawn f(args);`（仅 scope 内，E0710）、`detach f(args);`（E0712）、
+  取消点 `std.concurrency.check_cancelled()`；E0710–E0714；spawn 参数移动；泛型 spawn call_mangled。
+- codegen：scope 统一 unwind（提前退出先 cancel 再 join，defer 仍执行）、spawn/detach args+thunk、
+  `-pthread` 静态链接；e2e `concurrency.z` 输出确定性（3 次 sha256 一致）。
+- std：`std/concurrency.z`、`std/sync.z`（AtomicI32/64、Mutex、Condvar）。
+- code_size 门禁升级为双指标（C lines 主指标 + 二进制 + monomorph 信息性）；M2-9a 运行时固定
+  体积 +13.9%（C lines 不变）已评审重基线。
+- 限制（诚实）：每 spawn 一 OS 线程（非 §10.2 目标模型）、无 Send/Sync 静态检查、无
+  Channel/select/背压/async（下一轮/ M3）。
 
 ## 5. 已实现 / 未实现（摘要）
 

@@ -204,6 +204,8 @@ pub const Expr = union(enum) {
     block: *Block,
     /// `unsafe { ... }` — raw-pointer operations are only allowed inside (§4.1.4, §10.6).
     unsafe_block: struct { block: *Block, span: Span },
+    /// `scope { ... }` — structured concurrency scope (§10.1.1, RFC-0009).
+    scope_block: struct { body: *Block, span: Span },
 };
 
 pub const IfExpr = struct {
@@ -270,6 +272,11 @@ pub const Stmt = union(enum) {
         span: Span,
     },
     block_stmt: struct { block: *Block, span: Span },
+    /// `spawn f(args);` (child of the enclosing `scope`) or `detach f(args);`
+    /// (explicit detached task, §10.1.1, RFC-0009). `callee` is always the full
+    /// **call expression** `f(args)` so args/type_args are available via
+    /// `callee.call`; a non-call callee is rejected by the checker (E0713).
+    spawn_stmt: struct { callee: *Expr, detach: bool, span: Span },
 };
 
 // ---------------------------------------------------------------------------
@@ -440,6 +447,7 @@ pub fn exprSpan(e: *const Expr) Span {
         .match_expr => |x| x.span,
         .block => |x| x.span,
         .unsafe_block => |x| x.span,
+        .scope_block => |x| x.span,
     };
 }
 
@@ -455,6 +463,7 @@ pub fn stmtSpan(s: *const Stmt) Span {
         .while_stmt => |x| x.span,
         .for_stmt => |x| x.span,
         .block_stmt => |x| x.span,
+        .spawn_stmt => |x| x.span,
     };
 }
 

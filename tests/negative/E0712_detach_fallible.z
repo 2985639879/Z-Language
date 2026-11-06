@@ -1,0 +1,12 @@
+module main;
+
+import std.io;
+
+fn fallible_worker() -> !void {
+    return error.boom;
+}
+
+// detach 目标可失败 → E0712（detach 必须非失败且返回 void）。
+fn main() -> void {
+    detach fallible_worker();
+}

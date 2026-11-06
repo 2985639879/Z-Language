@@ -502,6 +502,44 @@ fn main() -> !void {
 6. 裸指针 `*T`/`[*]T` 仅在 `unsafe` 上下文（文件顶部 `#![unsafe]` 或
    `unsafe { ... }` 块）可用，否则 `E0701`。
 
+## 10.5 结构化并发（M2-9a，RFC-0009）
+
+```z
+scope {
+    spawn worker(&counter, 100);   // 子任务；scope 结束前 join
+    spawn worker(&counter, 100);
+}
+// 此处所有子任务已完成（或已取消退出）
+
+detach background_job(&flag);      // 显式游离任务（唯一允许"发射后不管"的写法）
+
+scope {
+    spawn long_job(&flag);
+    if (fail) {
+        return error.boom;         // 取消其余任务 → join → 向外传播错误
+    }
+}
+```
+
+规则（M2-9a）：
+
+1. `scope { ... }` 是 block-like 表达式，类型为 `void`（作值使用 → `E0714`）；支持嵌套。
+2. `spawn f(args);` 只能出现在 `scope` 内（否则 `E0710`）；`f` 必须是可静态解析的命名函数
+   （顶层函数/静态方法/泛型实例；函数值/闭包 → `E0713`）。参数在父任务求值并移动/复制进取，
+   父侧随后再用非 Copy 值 → `E0302`。
+3. 子任务失败（`!T` 返回）→ 记录首个错误并触发取消；scope 正常结束时向外传播该错误。
+   外层函数不可失败时含失败 `spawn` 的 `scope` → `E0711`。
+4. `detach f(args);` 任意位置；`f` 必须非失败且 `-> void`（否则 `E0712`），生命周期/错误处理
+   由调用方负责。
+5. **取消是协作式**：子任务在取消点 `std.concurrency.check_cancelled()` 观察 `.cancelled`
+   并自行退出；scope 提前退出（return/错误传播）会先取消再 join；`defer` 清理在取消后仍执行。
+6. 同步原语：`std.sync.AtomicI32/AtomicI64`（SeqCst）、`Mutex`/`Condvar`（显式
+   `defer m.unlock();`，无隐式析构）；`std.concurrency.thread_id()`。
+7. **v1 过渡实现**：每个 `spawn` = 一个 OS 线程（上限 256，超限返回错误码），非 §10.2 目标的
+   异步 I/O + 线程池模型（M3 替换）；无 `Send/Sync` 静态检查；无 Channel/select/背压（M2-9b）。
+8. 已知注意：`let a = new_atomic_i32(0); a.add(1);` 不会回写（`let` 局部共享借用会复制；
+   原子变量请用 `var` 或通过 `&AtomicI32` 传递）；本语言无一元 `!` 运算符（用 `if (b) {} else {}`）。
+
 ## 11. 模块与可见性
 
 - `import std.text as txt;` 后可用 `txt.find(...)`。
@@ -569,7 +607,7 @@ fn main() -> !void {
 
 ## 14. M1 明确不支持（必须报“未实现”，禁止静默忽略/降级）
 
-- `async`/`await`/`scope`/`detach`、通道、并发原语（§10）
+- `async`/`await`、Channel/select/背压、线程池/异步 I/O 运行时（M2-9b/M3；见 §10.5 的 v1 过渡实现）
 - `comptime` 块、编译期反射
 - 错误 payload（`error.not_found(path)`，RFC-0003）
 - 闭包、lambda、表达式体 `on_*`

@@ -706,6 +706,9 @@ fn ccArgs(
         try args.append("-static");
     }
     try args.append("-std=c11");
+    // RFC-0009: the v1 structured-concurrency runtime uses POSIX pthreads.
+    // musl supports `-static -pthread`, so binaries stay self-contained.
+    try args.append("-pthread");
     if (ablate_checks) {
         // §8.4.2 ablation study only; zrt.h turns checks into identity ops.
         try args.append("-DZRT_ABLATE_CHECKS");
@@ -931,6 +934,7 @@ fn checkTryBlocks(alloc: std.mem.Allocator, bag: *diag.DiagBag, b: *const ast.Bl
             .while_stmt => |x| checkTryBlocks(alloc, bag, x.body),
             .for_stmt => |x| checkTryBlocks(alloc, bag, x.body),
             .block_stmt => |x| checkTryBlocks(alloc, bag, x.block),
+            .spawn_stmt => |x| checkTryExpr(bag, x.callee),
             else => {},
         }
     }
@@ -986,6 +990,7 @@ fn checkTryExpr(bag: *diag.DiagBag, e: *const ast.Expr) void {
         },
         .block => |x| checkTryBlocks(bag.alloc, bag, x),
         .unsafe_block => |x| checkTryBlocks(bag.alloc, bag, x.block),
+        .scope_block => |x| checkTryBlocks(bag.alloc, bag, x.body),
         .catch_expr => |x| {
             checkTryExpr(bag, x.operand);
             checkTryExpr(bag, x.handler);
@@ -1047,6 +1052,7 @@ fn scanUnusedLocals(alloc: std.mem.Allocator, bag: *diag.DiagBag, m: *Module, b:
             .defer_stmt => |x| {
                 _ = x;
             },
+            .spawn_stmt => |x| scanUnusedExpr(alloc, bag, m, x.callee),
             .break_stmt, .continue_stmt => {},
         }
     }
@@ -1069,6 +1075,7 @@ fn scanUnusedExpr(alloc: std.mem.Allocator, bag: *diag.DiagBag, m: *Module, e: *
         .block => |x| scanUnusedLocals(alloc, bag, m, x),
         .unsafe_block => |x| scanUnusedLocals(alloc, bag, m, x.block),
         .try_block => |x| scanUnusedLocals(alloc, bag, m, x.block),
+        .scope_block => |x| scanUnusedLocals(alloc, bag, m, x.body),
         .binary => |x| {
             scanUnusedExpr(alloc, bag, m, x.lhs);
             scanUnusedExpr(alloc, bag, m, x.rhs);
@@ -1165,14 +1172,18 @@ test "pipeline: root/toolchain discovery and cc args" {
     var saw_std = false;
     var saw_runtime = false;
     var saw_static = false;
+    var saw_pthread = false;
     for (args) |a| {
         if (std.mem.eql(u8, a, "-std=c11")) saw_std = true;
         if (std.mem.endsWith(u8, a, "zrt.c")) saw_runtime = true;
         if (std.mem.eql(u8, a, "-static")) saw_static = true;
+        if (std.mem.eql(u8, a, "-pthread")) saw_pthread = true;
     }
     try std.testing.expect(saw_std);
     try std.testing.expect(saw_runtime);
     try std.testing.expect(saw_static);
+    // RFC-0009: pthread linkage is required even for static musl builds.
+    try std.testing.expect(saw_pthread);
     // §8.4.2 ablation: `--ablate-checks` must reach zig cc as a -D flag.
     const ablated = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/a", .static, true);
     var saw_ablate = false;

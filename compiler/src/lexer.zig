@@ -862,6 +862,12 @@ test "lexer: keywords and identifiers" {
     });
 }
 
+test "lexer: concurrency keywords" {
+    try expectTags("scope spawn detach async await", &.{
+        .kw_scope, .kw_spawn, .kw_detach, .kw_async, .kw_await, .eof,
+    });
+}
+
 test "lexer: punctuation" {
     try expectTags("(){}[],:;", &.{
         .l_paren, .r_paren, .l_brace,   .r_brace, .l_bracket, .r_bracket,

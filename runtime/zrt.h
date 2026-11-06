@@ -1,6 +1,7 @@
-/* zrt.h — Z language M1 C runtime.
+/* zrt.h — Z language C runtime.
  *
- * OWNER: backend teammate. Generated C code includes this header; `zig cc`
+ * OWNER: backend teammate (M1 core) / runtime teammate (M2-9a structured
+ * concurrency section). Generated C code includes this header; `zig cc`
  * compiles runtime/zrt.c next to the generated translation unit and links the
  * self-contained binary.
  *
@@ -199,6 +200,189 @@ uint32_t zrt_error_code(const char *name); /* 0 (ok) if absent             */
 /* Reserved error code for allocation failure, distinct from user errors so
  * the checker's 1..N interning can never collide with it. */
 #define ZRT_ERR_OUT_OF_MEMORY ((uint32_t)0xFFFF0001u)
+
+/* Reserved runtime error codes for structured concurrency (RFC-0009). They sit
+ * in the same high range as ZRT_ERR_OUT_OF_MEMORY so the checker's small
+ * interned user codes (1..N) can never collide with them. zrt_error_name()
+ * renders them as "cancelled" / "ThreadLimit" / "SpawnFailed". */
+#define ZRT_ERR_CANCELLED ((uint32_t)0xFFFF0002u)
+#define ZRT_ERR_THREAD_LIMIT ((uint32_t)0xFFFF0003u)
+#define ZRT_ERR_SPAWN_FAILED ((uint32_t)0xFFFF0004u)
+
+/* ------------------------------------------------------------------------- */
+/* Structured concurrency (RFC-0009, M2-9a) — POSIX threads carrier          */
+/*                                                                           */
+/* OWNER: runtime teammate (M2-9a). v1 semantics; the §10.2 async runtime    */
+/* replaces the thread-per-task carrier in M3, without changing these APIs.  */
+/*                                                                           */
+/*   scope { ... }                                                           */
+/*     - zrt_scope_enter() pushes a scope onto the calling thread's TLS       */
+/*       stack (nesting supported; one stack per thread).                     */
+/*     - zrt_scope_leave() joins every non-detached task spawned into that    */
+/*       scope, pops it from the TLS stack, and returns the first child      */
+/*       error code (0 = ok). It is idempotent: repeating the call before     */
+/*       the next zrt_scope_enter() on the same thread returns the same      */
+/*       error code.                                                         */
+/*     - zrt_scope_cancel() sets the cancel flag. Cancellation is            */
+/*       COOPERATIVE (no pthread_cancel): tasks must poll                     */
+/*       zrt_check_cancelled().                                              */
+/*                                                                           */
+/*   spawn / detach                                                          */
+/*     - One OS thread per spawn/detach. A fixed 1 MiB stack per task.       */
+/*     - args are copied into a runtime-owned heap block (spawn does not     */
+/*       promise zero allocation; error paths allocate nothing). The block   */
+/*       is released by the runtime after the task returns.                  */
+/*     - The task entry point returns void*; its low 32 bits are the Z error  */
+/*       code of a fallible fn (0 = ok).                                     */
+/*     - A non-cancelled child error cancels the scope and is recorded as the */
+/*       scope's first error (only the first is kept). A task returning the   */
+/*       cancellation code is considered cancelled, not failed: it neither    */
+/*       cancels the scope nor is propagated by zrt_scope_leave().           */
+/*     - zrt_detach_spawn() creates a detached thread: it belongs to no scope,*/
+/*       is never joined, and its error code is ignored (checker E0712       */
+/*       guarantees the target is non-fallible and returns void).            */
+/*                                                                           */
+/*   thread limit                                                            */
+/*     - At most ZRT_MAX_THREADS (256 by default) live runtime-managed        */
+/*       threads (spawn + detach). Exceeding the limit makes the spawn call   */
+/*       return ZRT_ERR_THREAD_LIMIT without creating a thread (no panic, no  */
+/*       silent fallback). pthread_create()/allocation failures return        */
+/*       ZRT_ERR_SPAWN_FAILED.                                               */
+/*                                                                           */
+/*   cancellation code                                                       */
+/*     - zrt_check_cancelled() returns 0 when no enclosing scope (walking the */
+/*       whole TLS stack) is cancelled, otherwise the cancellation error code:*/
+/*       the program's registered "cancelled" code when generated code        */
+/*       registered one, else ZRT_ERR_CANCELLED.                             */
+/*                                                                           */
+/* Z `extern fn` mapping: the scalar typedefs below and the non-const pointer */
+/* parameters exist so a Z declaration such as                             */
+/*   extern fn zrt_atomic_i32_add(p: &mut i32, d: i32) -> i32;               */
+/* produces a C prototype identical to this header. Do not add const here.    */
+/* ------------------------------------------------------------------------- */
+
+typedef struct zrt_scope zrt_scope; /* opaque; created by zrt_scope_enter() */
+
+/* Push a new scope onto the current thread's TLS scope stack. Aborts via a
+ * zero-allocation panic if the runtime cannot allocate the scope. */
+zrt_scope *zrt_scope_enter(void);
+
+/* Join all spawned tasks of `scope`, pop it from the TLS stack, release the
+ * runtime resources and return the first recorded child error code (0 = ok).
+ * NULL is accepted and returns 0. Idempotent while the struct is still valid
+ * (i.e. until the next zrt_scope_enter() on the same thread). */
+int zrt_scope_leave(zrt_scope *scope);
+
+/* Set the cooperative cancel flag (children observe it at cancellation
+ * points). NULL is a no-op. */
+void zrt_scope_cancel(zrt_scope *scope);
+
+/* Cancellation point: 0 if no enclosing scope is cancelled, otherwise the
+ * cancellation error code (see ZRT_ERR_CANCELLED above). */
+int zrt_check_cancelled(void);
+
+/* Copy `args_size` bytes of `args` into a runtime heap block and start `fn`
+ * on a new OS thread as a child of `scope`. Returns 0 on success,
+ * ZRT_ERR_THREAD_LIMIT when the live-thread limit would be exceeded, or
+ * ZRT_ERR_SPAWN_FAILED on allocation/thread-creation failure.
+ *
+ * The non-zero returns are the reserved 32-bit error-code bit patterns above
+ * (clang/GCC preserve them through `int`); compare them as uint32_t. Generated
+ * C propagates them through the surrounding error union (`!void` = uint32_t). */
+int zrt_spawn(zrt_scope *scope, void *(*fn)(void *), void *args, size_t args_size);
+
+/* Same as zrt_spawn() but detached: the task is not owned by any scope, is
+ * never joined, and its return value (error code) is discarded. */
+int zrt_detach_spawn(void *(*fn)(void *), void *args, size_t args_size);
+
+/* Maximum live runtime-managed threads (compile-time override). */
+#ifndef ZRT_MAX_THREADS
+#define ZRT_MAX_THREADS 256
+#endif
+
+/* Stack size reserved per spawned/detached task (compile-time override). */
+#ifndef ZRT_THREAD_STACK
+#define ZRT_THREAD_STACK (1024u * 1024u)
+#endif
+
+/* Current limit (== ZRT_MAX_THREADS) and live runtime-managed thread count. */
+size_t zrt_thread_limit(void);
+int zrt_thread_count(void);
+
+/* Runtime-assigned thread id: unique among live threads. The main thread gets
+ * one lazily on its first call; spawned threads get theirs at spawn time.
+ * Opaque numeric value; only equality is meaningful. */
+uint64_t zrt_thread_id(void);
+
+/* ------------------------------------------------------------------------- */
+/* Atomics (RFC-0009 §运行时 API) — all operations are SeqCst                */
+/* ------------------------------------------------------------------------- */
+/* Implemented with the compiler __atomic builtins (GCC/Clang). The scalar
+ * typedefs (instead of structs) keep the C prototypes identical to the ones
+ * generated for Z `extern fn` declarations. SeqCst is the M2-9a default;
+ * explicitly-ordered variants are M3 work (§10.3). */
+
+typedef int32_t zrt_atomic_i32;
+typedef int64_t zrt_atomic_i64;
+typedef bool zrt_atomic_bool;
+
+/* new() returns the initial value; load/store/xchg/cas follow C11 atomics.
+ * add()/sub() return the OLD value (RFC-0009). */
+zrt_atomic_i32 zrt_atomic_i32_new(int32_t value);
+int32_t zrt_atomic_i32_add(zrt_atomic_i32 *a, int32_t value); /* returns old */
+int32_t zrt_atomic_i32_sub(zrt_atomic_i32 *a, int32_t value); /* returns old */
+int32_t zrt_atomic_i32_load(zrt_atomic_i32 *a);
+void zrt_atomic_i32_store(zrt_atomic_i32 *a, int32_t value);
+int32_t zrt_atomic_i32_xchg(zrt_atomic_i32 *a, int32_t value); /* returns old */
+bool zrt_atomic_i32_cas(zrt_atomic_i32 *a, int32_t expected, int32_t desired);
+
+zrt_atomic_i64 zrt_atomic_i64_new(int64_t value);
+int64_t zrt_atomic_i64_add(zrt_atomic_i64 *a, int64_t value); /* returns old */
+int64_t zrt_atomic_i64_sub(zrt_atomic_i64 *a, int64_t value); /* returns old */
+int64_t zrt_atomic_i64_load(zrt_atomic_i64 *a);
+void zrt_atomic_i64_store(zrt_atomic_i64 *a, int64_t value);
+int64_t zrt_atomic_i64_xchg(zrt_atomic_i64 *a, int64_t value); /* returns old */
+bool zrt_atomic_i64_cas(zrt_atomic_i64 *a, int64_t expected, int64_t desired);
+
+/* Bool atomics: load/store/xchg/cas are the primary operations. add() is
+ * logical set-if-value (fetch-or) and sub() logical clear-if-value
+ * (fetch-and-not); both return the old value. Integer counters belong in
+ * zrt_atomic_i32/i64. */
+zrt_atomic_bool zrt_atomic_bool_new(bool value);
+zrt_atomic_bool zrt_atomic_bool_add(zrt_atomic_bool *a, bool value); /* old */
+zrt_atomic_bool zrt_atomic_bool_sub(zrt_atomic_bool *a, bool value); /* old */
+bool zrt_atomic_bool_load(zrt_atomic_bool *a);
+void zrt_atomic_bool_store(zrt_atomic_bool *a, bool value);
+bool zrt_atomic_bool_xchg(zrt_atomic_bool *a, bool value); /* returns old */
+bool zrt_atomic_bool_cas(zrt_atomic_bool *a, bool expected, bool desired);
+
+/* ------------------------------------------------------------------------- */
+/* Mutex / Condvar (RFC-0009) — integer opaque handles                       */
+/* ------------------------------------------------------------------------- */
+/* 0 is never a valid handle: zrt_mutex_new()/zrt_condvar_new() return 0 on
+ * allocation failure and passing 0 to the other functions panics with a
+ * static (zero-allocation) message. destroy() must not race with use.
+ * Mutexes are non-recursive; condvar waits may wake spuriously, so callers
+ * re-check their predicate in a loop. type: zrt_mutex_handle maps to Z u64. */
+
+typedef uint64_t zrt_mutex_handle;
+typedef uint64_t zrt_condvar_handle;
+
+zrt_mutex_handle zrt_mutex_new(void);   /* create + init; 0 on failure */
+zrt_mutex_handle zrt_mutex_init(void);  /* alias of zrt_mutex_new() */
+void zrt_mutex_destroy(zrt_mutex_handle handle);
+void zrt_mutex_lock(zrt_mutex_handle handle);
+bool zrt_mutex_try_lock(zrt_mutex_handle handle); /* true when acquired */
+void zrt_mutex_unlock(zrt_mutex_handle handle);
+
+zrt_condvar_handle zrt_condvar_new(void);  /* create + init; 0 on failure */
+zrt_condvar_handle zrt_condvar_init(void); /* alias of zrt_condvar_new() */
+void zrt_condvar_destroy(zrt_condvar_handle handle);
+/* Must be called while holding the associated mutex; returns with it held. */
+void zrt_condvar_wait(zrt_condvar_handle cond, zrt_mutex_handle mutex);
+void zrt_condvar_signal(zrt_condvar_handle handle);
+void zrt_condvar_broadcast(zrt_condvar_handle handle);
+
 
 /* ------------------------------------------------------------------------- */
 /* Checked arithmetic (§13.4 checks stay enabled in every build mode)        */

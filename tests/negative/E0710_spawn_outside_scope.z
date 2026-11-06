@@ -1,0 +1,12 @@
+module main;
+
+import std.io;
+
+fn worker() -> void {
+    io.println("worker");
+}
+
+// spawn 不在 scope 内 → E0710。
+fn main() -> !void {
+    spawn worker();
+}

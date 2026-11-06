@@ -1,0 +1,103 @@
+module main;
+
+import std.io;
+import std.sync;
+import std.concurrency;
+
+// M2-9a 结构化并发端到端（RFC-0009）：
+//   * scope + 2 spawn → AtomicI32 原子累加（确定性 200）；
+//   * 嵌套 scope + 4 spawn → 400；
+//   * 协作式取消：scope body 返回错误 → 取消子任务 → join 后向外传播；
+//     子任务在 check_cancelled() 观察到 .cancelled 并置标志；
+//   * detach：游离任务置原子标志，父任务有界自旋等待（确定性）；
+//   * thread_id() 非零。
+//
+// 线程模型说明：M2-9a 每个 spawn = 一个新 OS 线程（非 §10.2 目标模型，M3 替换）。
+
+/// 对共享原子计数器累加 100 次。
+fn worker(counter: &AtomicI32) -> void {
+    var i: i32 = 0;
+    while (i < 100) {
+        counter.add(1);
+        i += 1;
+    }
+}
+
+/// 取消观察任务：每轮检查取消点；被取消时置 flag 并退出。
+fn cancellable_worker(flag: &AtomicI32) -> void {
+    var spins: i32 = 0;
+    while (true) {
+        check_cancelled() catch |err| {
+            flag.store(1);
+            return;
+        };
+        spins += 1;
+        if (spins < 0) {
+            return;
+        }
+    }
+}
+
+/// scope body 返回错误：scope 必须 cancel 子任务并 join 后再向外传播。
+fn cancel_body(flag: &AtomicI32) -> !void {
+    scope {
+        spawn cancellable_worker(flag);
+        return error.boom;
+    }
+}
+
+/// detach 任务：置原子标志后结束。
+fn detach_worker(flag: &AtomicI32) -> void {
+    flag.store(1);
+}
+
+fn main() -> !void {
+    // 1) scope + 2 worker → 200
+    let counter = new_atomic_i32(0);
+    scope {
+        spawn worker(&counter);
+        spawn worker(&counter);
+    }
+    io.print("counter=");
+    io.print_int(counter.load() as i64);
+    io.newline();
+
+    // 2) 嵌套 scope + 4 worker → 400
+    let nested = new_atomic_i32(0);
+    scope {
+        scope {
+            spawn worker(&nested);
+            spawn worker(&nested);
+        }
+        spawn worker(&nested);
+        spawn worker(&nested);
+    }
+    io.print("nested=");
+    io.print_int(nested.load() as i64);
+    io.newline();
+
+    // 3) 取消：body 返回错误 → 取消并 join → 外部 catch
+    let flag = new_atomic_i32(0);
+    cancel_body(&flag) catch |err| {
+        io.println("caught=boom");
+    };
+    io.print("cancelled=");
+    io.print_bool(flag.load() != 0);
+    io.newline();
+
+    // 4) detach：父任务有界自旋等待
+    let done = new_atomic_i32(0);
+    detach detach_worker(&done);
+    var spins: i64 = 0;
+    while (done.load() == 0 and spins < 10000000) {
+        spins += 1;
+    }
+    io.print("detached=");
+    io.print_bool(done.load() != 0);
+    io.newline();
+
+    // 5) thread_id 非零
+    io.print("thread_ok=");
+    io.print_bool(thread_id() != 0);
+    io.newline();
+}
