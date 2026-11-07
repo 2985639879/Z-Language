@@ -286,7 +286,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   `sh tests/run.sh` **28/28 + 47/47**；fmt 122 文件；corpus 0 warning。
 - 限制：值实参不可推断、方法自身 comptime 参数、泛型 interface/impl 仍 M3。
 
-## 4.21 M2-18 方法学 v3（§8.4 最终数据）
+## 4.21 M2-18 方法学 v3（中间数据；最终判定见 4.24 方法学 v4）
 
 - 手写 C 锚点由 `volatile z_sink = z` 改为与 Z 生成 C 同形的 `zrt_print("")` 外部调用后重测：
   safe vs hand：array −21.74%、matrix +5.62%、string **+0.63%（达标）**、sort −2.31%、

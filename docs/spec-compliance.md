@@ -337,7 +337,7 @@
   （`--legacy` 保留旧驱动）；三变体 safe/ablated/handwritten，同旗标
   （`-O2 -pthread -static -falign-functions=32 -falign-loops=32`）+ 同 runtime 对象，交错 11 轮中位数，
   三模式 checksum 硬校验。
-- **最终数据**（safe vs 手写 C）：k_array_sum +59.98%、k_matrix +59.16%、k_string_scan +8.49%、
+- **当轮数据（M2-15 方法学 v2，safe vs 手写 C；最终判定见附 23 v4）**：k_array_sum +59.98%、k_matrix +59.16%、k_string_scan +8.49%、
   k_sort +1.89%、k_struct_loop −1.66%、k_sieve +5.60% → avg **+22.24%**、worst **+59.98%**、
   hotspot **+8.49%**；目标 5%/8%/3% **未达标**（3 次重跑区间 22.24–23.56% / 59.98–64.16% / 4.35–9.04%）。
 - **归因**：生成 C 的 `zrt_check_index` 5–6 处 + 热循环 checked 算术 helper（14×`zrt_add_u`/3×`zrt_sub_u`）；

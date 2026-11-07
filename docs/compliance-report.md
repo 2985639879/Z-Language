@@ -82,7 +82,7 @@
   - **M2-16**：索引元素类型值域进入累加器证明（`sum += xs[i]`/归纳计数器在已证明范围内免 checked）。
   - **M2-17**：常量界守卫事实（`i < C` 对 `[C]T` 维度）、trip-count/归纳范围（含 `while (p*p < N)`）、
     `% C` 值域与字段不动点（`cells[i].v=(v+w+i)%1000` → v∈[0,999]）、`m[i][j]` 直接下标消除临时量。
-  最终数据（M2-17，`benchmarks/safety/results.md`）：
+  M2-17 当轮数据（后被 M2-22 v4 取代，`benchmarks/safety/results.md`）：
   | kernel | safe vs 手写 C | ablated vs 手写 C |
   |---|---|---|
   | k_array_sum | −0.72% | −2.33% |
@@ -98,7 +98,7 @@
   **M2-20 检查消除完成**：范围事实→下标边界消除、`const NAME` 常量传播、trip-count→checked 加
   消除；`--stats` 124/121；array/matrix/string/struct/sieve 主函数区域 **0 检查/0 checked 算术**
   （仅冷分支 `zrt_print`）。
-  **M2-22 方法学 v4（循环形态对齐 while+18？taskset+21 轮+3 次独立）最终数据**（3 次独立测量）：
+  **M2-22 方法学 v4（循环形态对齐 + taskset + 21 轮 × 3 次独立测量）最终数据**：
   avg **+8.24%–+8.86%**（≤5% ✗）、worst k_sieve **+37.17%–+40.67%**（≤8% ✗）、
   hotspot k_string_scan **−0.77%–+0.65%**（≤3% ✓ **3 次全部达标**）；5/6 kernel 已对齐（±7% 内）。
   **诚实归因**：k_sieve 生成 C 主函数已无任何检查/checked 算术，且同一次测量中 safe（813.6ns）

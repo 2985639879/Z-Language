@@ -164,7 +164,7 @@ runtime 对象、交错 11 轮中位数、三模式 checksum 硬校验（详见 
 - emitted/eliminated 与生成 C 实际 check 调用已交叉记录（见 results.md）；强制 32B 对齐的
   布局证据见 results.md（safe/ablated 的 z_main 偏移仍在，但 v2 的 A/B 是两套独立源码，
   不再有 M2-14 的“同源 C 宏布局偏移”伪差异）。
-- 旧章节 §4/§5（safe-vs-ablated 历史数据与结论）保留不变；v2 数据是 §8.4.2 的最终判定依据。
+- 旧章节 §4/§5（safe-vs-ablated 历史数据与结论）保留不变；v2 数据为历史阶段结论，**§8.4.2 最终判定以 §12（方法学 v4）与 §13 汇总为准**。
 
 
 ## 9. M2-17：常量界守卫 / trip-count / 字段值域（task-68，2026-11-07 08:52:54 UTC）
