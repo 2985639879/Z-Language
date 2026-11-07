@@ -301,6 +301,12 @@ static void test_error_codes(void) {
           "error name: ThreadLimit");
     check(strcmp(zrt_error_name(ZRT_ERR_SPAWN_FAILED), "SpawnFailed") == 0,
           "error name: SpawnFailed");
+    check(strcmp(zrt_error_name(ZRT_ERR_CHAN_CLOSED), "ChannelClosed") == 0,
+          "error name: ChannelClosed");
+    check(strcmp(zrt_error_name(ZRT_ERR_WOULD_BLOCK), "WouldBlock") == 0,
+          "error name: WouldBlock");
+    check(strcmp(zrt_error_name(ZRT_ERR_CHAN_INVALID), "ChannelInvalid") == 0,
+          "error name: ChannelInvalid");
     check(zrt_error_code("cancelled") == ZRT_ERR_CANCELLED,
           "cancel code: reserved fallback");
 
@@ -782,6 +788,431 @@ static void test_leave_idempotent(void) {
     check(zrt_scope_leave(s) == 0, "closed scope: cleanup enter/leave");
 }
 
+
+/* ------------------------------------------------------------------------- */
+/* RFC-0010 bounded channels, select2 and monotonic time                     */
+/* ------------------------------------------------------------------------- */
+
+typedef struct chan_recv_arg {
+    uint64_t chan;
+} chan_recv_arg;
+
+typedef struct chan_send_arg {
+    uint64_t chan;
+    int32_t value;
+} chan_send_arg;
+
+typedef struct chan_prod_arg {
+    uint64_t chan;
+    int32_t id;
+    int32_t count;
+} chan_prod_arg;
+
+typedef struct chan_select_arg {
+    uint64_t a;
+    uint64_t b;
+} chan_select_arg;
+
+typedef struct chan_pair {
+    int32_t id;
+    int32_t seq;
+} chan_pair;
+
+static zrt_atomic_i32 g_chan_rc;
+static zrt_atomic_i32 g_chan_val;
+static zrt_atomic_i32 g_chan_flag;
+
+static void *task_chan_recv_one(void *arg) {
+    chan_recv_arg *p = (chan_recv_arg *)arg;
+    int32_t v = -1;
+    int rc = zrt_chan_recv(p->chan, (uint8_t *)&v);
+    zrt_atomic_i32_store(&g_chan_rc, rc);
+    zrt_atomic_i32_store(&g_chan_val, v);
+    return NULL;
+}
+
+static void *task_chan_send_one(void *arg) {
+    chan_send_arg *p = (chan_send_arg *)arg;
+    int32_t v = p->value;
+    int rc = zrt_chan_send(p->chan, (uint8_t *)&v);
+    zrt_atomic_i32_store(&g_chan_rc, rc);
+    return NULL;
+}
+
+/* Sends id, id+1, ... count values on a small channel (blocks on backpressure). */
+static void *task_chan_send_sequence(void *arg) {
+    chan_prod_arg *p = (chan_prod_arg *)arg;
+    int32_t i;
+    for (i = 0; i < p->count; i++) {
+        int32_t v = p->id + i;
+        if (zrt_chan_send(p->chan, (uint8_t *)&v) != 0) {
+            return (void *)(uintptr_t)1u;
+        }
+    }
+    zrt_atomic_i32_store(&g_chan_flag, 1);
+    return NULL;
+}
+
+/* Sends (id, seq) pairs; FIFO order per producer must be preserved. */
+static void *task_chan_producer(void *arg) {
+    chan_prod_arg *p = (chan_prod_arg *)arg;
+    int32_t seq;
+    for (seq = 0; seq < p->count; seq++) {
+        chan_pair pair;
+        pair.id = p->id;
+        pair.seq = seq;
+        if (zrt_chan_send(p->chan, (uint8_t *)&pair) != 0) {
+            return (void *)(uintptr_t)1u;
+        }
+    }
+    return NULL;
+}
+
+static void *task_chan_select2(void *arg) {
+    chan_select_arg *p = (chan_select_arg *)arg;
+    int rc = zrt_chan_select2(p->a, p->b);
+    zrt_atomic_i32_store(&g_chan_rc, rc);
+    return NULL;
+}
+
+static void test_chan_fifo_try(void) {
+    uint64_t ch = zrt_chan_new(sizeof(int32_t), 4);
+    int32_t i;
+    int32_t out = -1;
+
+    check(ch != 0u, "chan: new");
+    check(zrt_chan_capacity(ch) == 4u, "chan: capacity");
+    check(zrt_chan_len(ch) == 0u, "chan: len starts at 0");
+    for (i = 0; i < 4; i++) {
+        int32_t v = i;
+        check(zrt_chan_try_send(ch, (uint8_t *)&v) == 0, "chan: try_send has space");
+    }
+    check(zrt_chan_len(ch) == 4u, "chan: len after 4 sends");
+    {
+        int32_t v = 99;
+        check(zrt_chan_try_send(ch, (uint8_t *)&v) == (int)ZRT_ERR_WOULD_BLOCK,
+              "chan: try_send when full -> WOULD_BLOCK");
+    }
+    for (i = 0; i < 4; i++) {
+        check(zrt_chan_try_recv(ch, (uint8_t *)&out) == 0 && out == i,
+              "chan: try_recv FIFO order");
+    }
+    check(zrt_chan_try_recv(ch, (uint8_t *)&out) == (int)ZRT_ERR_WOULD_BLOCK,
+          "chan: try_recv when empty -> WOULD_BLOCK");
+    check(zrt_chan_len(ch) == 0u, "chan: len after drains");
+    zrt_chan_free(ch);
+}
+
+static void test_chan_backpressure(void) {
+    uint64_t ch = zrt_chan_new(sizeof(int32_t), 2);
+    zrt_scope *s;
+    chan_prod_arg p;
+    int32_t out = -1;
+    int32_t i;
+
+    check(ch != 0u, "chan backpressure: new cap 2");
+    zrt_atomic_i32_store(&g_chan_flag, 0);
+    p.chan = ch;
+    p.id = 0;
+    p.count = 3;
+    s = zrt_scope_enter();
+    check(zrt_spawn(s, task_chan_send_sequence, &p, sizeof p) == 0,
+          "chan backpressure: spawn producer");
+    sleep_ms(20); /* producer fills the 2 slots, then blocks on the 3rd */
+    check(zrt_chan_len(ch) == 2u, "chan backpressure: ring full at cap");
+    check(zrt_atomic_i32_load(&g_chan_flag) == 0,
+          "chan backpressure: producer is blocked while full");
+    for (i = 0; i < 3; i++) {
+        check(zrt_chan_recv(ch, (uint8_t *)&out) == 0 && out == i,
+              "chan backpressure: blocking recv order");
+    }
+    check(zrt_scope_leave(s) == 0, "chan backpressure: producer joined");
+    check(zrt_atomic_i32_load(&g_chan_flag) == 1,
+          "chan backpressure: producer finished after drains");
+    zrt_chan_free(ch);
+}
+
+static void test_chan_close(void) {
+    uint64_t ch = zrt_chan_new(sizeof(int32_t), 3);
+    int32_t v;
+    int32_t out = 0;
+
+    check(ch != 0u, "chan close: new");
+    v = 10;
+    check(zrt_chan_try_send(ch, (uint8_t *)&v) == 0, "chan close: seed 10");
+    v = 20;
+    check(zrt_chan_try_send(ch, (uint8_t *)&v) == 0, "chan close: seed 20");
+    zrt_chan_close(ch);
+    zrt_chan_close(ch); /* idempotent */
+    v = 30;
+    check(zrt_chan_send(ch, (uint8_t *)&v) == (int)ZRT_ERR_CHAN_CLOSED,
+          "chan close: send -> CLOSED");
+    check(zrt_chan_try_send(ch, (uint8_t *)&v) == (int)ZRT_ERR_CHAN_CLOSED,
+          "chan close: try_send -> CLOSED");
+    check(zrt_chan_recv(ch, (uint8_t *)&out) == 0 && out == 10,
+          "chan close: recv drains 10");
+    check(zrt_chan_recv(ch, (uint8_t *)&out) == 0 && out == 20,
+          "chan close: recv drains 20");
+    check(zrt_chan_recv(ch, (uint8_t *)&out) == (int)ZRT_ERR_CHAN_CLOSED,
+          "chan close: recv -> CLOSED after drain");
+    check(zrt_chan_try_recv(ch, (uint8_t *)&out) == (int)ZRT_ERR_CHAN_CLOSED,
+          "chan close: try_recv -> CLOSED after drain");
+    check(zrt_chan_len(ch) == 0u, "chan close: drained len == 0");
+    zrt_chan_free(ch);
+}
+
+static void test_chan_blocked_waiters_close(void) {
+    zrt_scope *s;
+    uint64_t ch_recv = zrt_chan_new(sizeof(int32_t), 1);
+    uint64_t ch_send = zrt_chan_new(sizeof(int32_t), 1);
+    chan_recv_arg ra;
+    chan_send_arg sa;
+    int32_t v = 7;
+
+    check(ch_recv != 0u && ch_send != 0u, "chan close waiter: new");
+    zrt_atomic_i32_store(&g_chan_rc, -12345);
+    zrt_atomic_i32_store(&g_chan_val, -1);
+    ra.chan = ch_recv;
+    s = zrt_scope_enter();
+    check(zrt_spawn(s, task_chan_recv_one, &ra, sizeof ra) == 0,
+          "chan close waiter: spawn blocked recv");
+    sleep_ms(10);
+    zrt_chan_close(ch_recv);
+    check(zrt_scope_leave(s) == 0, "chan close waiter: recv task joined");
+    check(zrt_atomic_i32_load(&g_chan_rc) == (int)ZRT_ERR_CHAN_CLOSED,
+          "chan close waiter: blocked recv -> CLOSED");
+
+    check(zrt_chan_try_send(ch_send, (uint8_t *)&v) == 0,
+          "chan close waiter: fill the send channel");
+    zrt_atomic_i32_store(&g_chan_rc, -12345);
+    sa.chan = ch_send;
+    sa.value = 42;
+    s = zrt_scope_enter();
+    check(zrt_spawn(s, task_chan_send_one, &sa, sizeof sa) == 0,
+          "chan close waiter: spawn blocked send");
+    sleep_ms(10);
+    zrt_chan_close(ch_send);
+    check(zrt_scope_leave(s) == 0, "chan close waiter: send task joined");
+    check(zrt_atomic_i32_load(&g_chan_rc) == (int)ZRT_ERR_CHAN_CLOSED,
+          "chan close waiter: blocked send -> CLOSED");
+    zrt_chan_free(ch_recv);
+    zrt_chan_free(ch_send);
+}
+
+static void test_chan_select2(void) {
+    uint64_t a = zrt_chan_new(sizeof(int32_t), 4);
+    uint64_t b = zrt_chan_new(sizeof(int32_t), 4);
+    int32_t v;
+    int32_t out = 0;
+    chan_select_arg sel;
+    zrt_scope *s;
+
+    check(a != 0u && b != 0u, "select2: new");
+    v = 1;
+    check(zrt_chan_try_send(a, (uint8_t *)&v) == 0, "select2: seed a");
+    v = 2;
+    check(zrt_chan_try_send(b, (uint8_t *)&v) == 0, "select2: seed b");
+    check(zrt_chan_select2(a, b) == 0,
+          "select2: both ready -> 0 (a priority)");
+    check(zrt_chan_recv(a, (uint8_t *)&out) == 0 && out == 1,
+          "select2: a holds 1 (not consumed by select2)");
+    check(zrt_chan_select2(a, b) == 1, "select2: a empty, b ready -> 1");
+    check(zrt_chan_recv(b, (uint8_t *)&out) == 0 && out == 2,
+          "select2: b holds 2");
+
+    /* Both empty: blocks; a send to b must wake the waiter. */
+    zrt_atomic_i32_store(&g_chan_rc, -12345);
+    sel.a = a;
+    sel.b = b;
+    s = zrt_scope_enter();
+    check(zrt_spawn(s, task_chan_select2, &sel, sizeof sel) == 0,
+          "select2: spawn blocked waiter");
+    sleep_ms(10);
+    v = 5;
+    check(zrt_chan_try_send(b, (uint8_t *)&v) == 0, "select2: send to b");
+    check(zrt_scope_leave(s) == 0, "select2: waiter joined");
+    check(zrt_atomic_i32_load(&g_chan_rc) == 1,
+          "select2: blocked waiter selected b");
+    check(zrt_chan_recv(b, (uint8_t *)&out) == 0 && out == 5,
+          "select2: b value received");
+
+    /* Data wins over closed: a closed+drained, b has data -> 1. */
+    v = 9;
+    check(zrt_chan_try_send(b, (uint8_t *)&v) == 0, "select2: seed b again");
+    zrt_chan_close(a);
+    check(zrt_chan_select2(a, b) == 1,
+          "select2: closed a + data in b -> 1 (data wins)");
+    check(zrt_chan_try_recv(b, (uint8_t *)&out) == 0 && out == 9,
+          "select2: b data drained");
+    zrt_chan_close(b);
+    check(zrt_chan_select2(a, b) == (int)ZRT_ERR_CHAN_CLOSED,
+          "select2: both closed+drained -> CLOSED");
+    check(zrt_chan_select2(a, a) == (int)ZRT_ERR_CHAN_CLOSED,
+          "select2: same closed channel -> CLOSED");
+    zrt_chan_free(a);
+    zrt_chan_free(b);
+}
+
+static void test_chan_cancel_response(void) {
+    uint64_t ch = zrt_chan_new(sizeof(int32_t), 1);
+    chan_recv_arg ra;
+    zrt_scope *s;
+    uint64_t t0;
+    uint64_t t1;
+    int expect = (int)zrt_error_code("cancelled");
+
+    check(ch != 0u, "chan cancel: new");
+    zrt_atomic_i32_store(&g_chan_rc, -12345);
+    ra.chan = ch;
+    s = zrt_scope_enter();
+    check(zrt_spawn(s, task_chan_recv_one, &ra, sizeof ra) == 0,
+          "chan cancel: spawn blocked recv");
+    sleep_ms(20); /* let the receiver block inside the channel wait */
+    t0 = zrt_now_ns();
+    zrt_scope_cancel(s);
+    check(zrt_scope_leave(s) == 0,
+          "chan cancel: leave ok (cancelled child is not a scope error)");
+    t1 = zrt_now_ns();
+    check(zrt_atomic_i32_load(&g_chan_rc) == expect,
+          "chan cancel: blocked recv returned the cancellation code");
+    check(t1 >= t0 && (t1 - t0) <= 50000000ull,
+          "chan cancel: response <= 50 ms (10 ms slice + scheduling)");
+    printf("chan cancel latency: %llu ns\n", (unsigned long long)(t1 - t0));
+    zrt_chan_free(ch);
+}
+
+static void test_chan_cancel_select2(void) {
+    uint64_t a = zrt_chan_new(sizeof(int32_t), 1);
+    uint64_t b = zrt_chan_new(sizeof(int32_t), 1);
+    chan_select_arg sel;
+    zrt_scope *s;
+    uint64_t t0;
+    uint64_t t1;
+    int expect = (int)zrt_error_code("cancelled");
+
+    check(a != 0u && b != 0u, "select2 cancel: new");
+    zrt_atomic_i32_store(&g_chan_rc, -12345);
+    sel.a = a;
+    sel.b = b;
+    s = zrt_scope_enter();
+    check(zrt_spawn(s, task_chan_select2, &sel, sizeof sel) == 0,
+          "select2 cancel: spawn blocked wait");
+    sleep_ms(20);
+    t0 = zrt_now_ns();
+    zrt_scope_cancel(s);
+    check(zrt_scope_leave(s) == 0, "select2 cancel: leave ok");
+    t1 = zrt_now_ns();
+    check(zrt_atomic_i32_load(&g_chan_rc) == expect,
+          "select2 cancel: blocked select2 returned the cancellation code");
+    check(t1 >= t0 && (t1 - t0) <= 50000000ull,
+          "select2 cancel: response <= 50 ms");
+    zrt_chan_free(a);
+    zrt_chan_free(b);
+}
+
+static void test_chan_multi_producer_fifo(void) {
+    enum { PRODUCERS = 2, PER = 50 };
+    uint64_t ch = zrt_chan_new(sizeof(chan_pair), 4);
+    chan_prod_arg p;
+    zrt_scope *s;
+    int32_t last_seq[PRODUCERS];
+    int32_t seen[PRODUCERS];
+    chan_pair pair;
+    int i;
+    int ok = 1;
+
+    check(ch != 0u, "chan mp: new cap 4");
+    for (i = 0; i < PRODUCERS; i++) {
+        last_seq[i] = -1;
+        seen[i] = 0;
+    }
+    s = zrt_scope_enter();
+    for (i = 0; i < PRODUCERS; i++) {
+        p.chan = ch;
+        p.id = i;
+        p.count = PER;
+        check(zrt_spawn(s, task_chan_producer, &p, sizeof p) == 0,
+              "chan mp: spawn producer");
+    }
+    for (i = 0; i < PRODUCERS * PER; i++) {
+        int rc = zrt_chan_recv(ch, (uint8_t *)&pair);
+        if (rc != 0 || pair.id < 0 || pair.id >= PRODUCERS) {
+            ok = 0;
+            break;
+        }
+        if (pair.seq != last_seq[pair.id] + 1) ok = 0;
+        last_seq[pair.id] = pair.seq;
+        seen[pair.id] += 1;
+    }
+    check(ok, "chan mp: per-producer FIFO preserved");
+    check(zrt_scope_leave(s) == 0, "chan mp: producers joined");
+    check(seen[0] == PER && seen[1] == PER,
+          "chan mp: every element delivered exactly once");
+    zrt_chan_free(ch);
+}
+
+static void test_chan_now_ns(void) {
+    uint64_t t0 = zrt_now_ns();
+    uint64_t prev = t0;
+    int i;
+    int ok = 1;
+
+    check(t0 != 0u, "now_ns: non-zero");
+    for (i = 0; i < 1000; i++) {
+        uint64_t t = zrt_now_ns();
+        if (t < prev) ok = 0;
+        prev = t;
+    }
+    check(ok, "now_ns: monotonic over 1000 calls");
+    zrt_sleep_ns(2000000ull); /* 2 ms */
+    {
+        uint64_t t1 = zrt_now_ns();
+        uint64_t delta = t1 - prev;
+        check(delta >= 1000000ull, "now_ns: sleep_ns advanced >= 1 ms");
+        check(delta < 500000000ull, "now_ns: sleep_ns advanced < 500 ms");
+        check(t1 >= t0, "now_ns: monotonic across sleep_ns");
+    }
+    zrt_sleep_ns(0u); /* no-op must return immediately */
+}
+
+static void test_chan_invalid(void) {
+    int32_t v = 1;
+    int32_t out = 0;
+
+    check(zrt_chan_new(4u, 0u) == 0u, "chan invalid: cap 0 rejected");
+    check(zrt_chan_new(0u, 4u) == 0u, "chan invalid: elem_size 0 rejected");
+    check(zrt_chan_new(4u, ZRT_CHAN_MAX_CAP + 1u) == 0u,
+          "chan invalid: cap above ZRT_CHAN_MAX_CAP rejected");
+    check(zrt_chan_new((size_t)-1, 2u) == 0u,
+          "chan invalid: elem_size*cap overflow rejected");
+    check(zrt_chan_send(0u, (uint8_t *)&v) == (int)ZRT_ERR_CHAN_INVALID,
+          "chan invalid: send");
+    check(zrt_chan_recv(0u, (uint8_t *)&out) == (int)ZRT_ERR_CHAN_INVALID,
+          "chan invalid: recv");
+    check(zrt_chan_try_send(0u, (uint8_t *)&v) == (int)ZRT_ERR_CHAN_INVALID,
+          "chan invalid: try_send");
+    check(zrt_chan_try_recv(0u, (uint8_t *)&out) == (int)ZRT_ERR_CHAN_INVALID,
+          "chan invalid: try_recv");
+    check(zrt_chan_select2(0u, 0u) == (int)ZRT_ERR_CHAN_INVALID,
+          "chan invalid: select2");
+    check(zrt_chan_len(0u) == 0u && zrt_chan_capacity(0u) == 0u,
+          "chan invalid: len/capacity return 0");
+    zrt_chan_free(0u);
+    zrt_chan_close(0u);
+    {
+        uint64_t ch = zrt_chan_new(4u, 2u);
+        check(zrt_chan_send(ch, NULL) == (int)ZRT_ERR_CHAN_INVALID,
+              "chan invalid: send NULL elem");
+        check(zrt_chan_recv(ch, NULL) == (int)ZRT_ERR_CHAN_INVALID,
+              "chan invalid: recv NULL out");
+        check(zrt_chan_try_send(ch, NULL) == (int)ZRT_ERR_CHAN_INVALID,
+              "chan invalid: try_send NULL elem");
+        check(zrt_chan_try_recv(ch, NULL) == (int)ZRT_ERR_CHAN_INVALID,
+              "chan invalid: try_recv NULL out");
+        zrt_chan_free(ch);
+    }
+}
+
 int main(void) {
     test_error_codes();
     test_spawn_join_1000();
@@ -798,6 +1229,16 @@ int main(void) {
     test_thread_ids();
     test_thread_limit();
     test_leave_idempotent();
+    test_chan_fifo_try();
+    test_chan_backpressure();
+    test_chan_close();
+    test_chan_blocked_waiters_close();
+    test_chan_select2();
+    test_chan_cancel_response();
+    test_chan_cancel_select2();
+    test_chan_multi_producer_fifo();
+    test_chan_now_ns();
+    test_chan_invalid();
     check(wait_threads_done(2000) == 1, "final: no live runtime threads");
 
     printf("zrt concurrency tests: %d checks, %d failures\n", g_checks, g_failures);

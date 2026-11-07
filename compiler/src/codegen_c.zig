@@ -8145,3 +8145,123 @@ test "codegen: RFC-0009 break/continue crossing a scope cancel+join first" {
         try testing.expect(cancel_i < leave_i);
     }
 }
+
+test "codegen: RFC-0010 channels e2e — scope+spawn producer/consumer via zrt_chan_*" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    {
+        const hdr = std.fs.cwd().readFileAlloc(t.alloc, "runtime/zrt.h", 4 * 1024 * 1024) catch return error.SkipZigTest;
+        if (std.mem.indexOf(u8, hdr, "zrt_chan_new") == null) return error.SkipZigTest;
+    }
+    const i32t = t.namedTy("i32");
+    const u64t = t.namedTy("u64");
+    const uszt = t.namedTy("usize");
+    const u8t = t.namedTy("u8");
+    const u8p = t.ptrTy(u8t, true);
+    const ptr_i32 = t.ptrTy(i32t, true);
+    const voidt = t.namedTy("void");
+
+    const externFn = struct {
+        fn decl(tb: *TestBuilder, name: []const u8, params: []const ast.Param, ret: ?*ast.TypeRef) *ast.FnDecl {
+            const f = tb.fnDeclPtr(name, params, ret, tb.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+            f.is_extern = true;
+            f.body = null;
+            return f;
+        }
+    };
+    const chan_new = externFn.decl(&t, "zrt_chan_new", &[_]ast.Param{
+        .{ .name = "elem_size", .ty = uszt, .span = .{} },
+        .{ .name = "cap", .ty = uszt, .span = .{} },
+    }, u64t);
+    const chan_send = externFn.decl(&t, "zrt_chan_send", &[_]ast.Param{
+        .{ .name = "ch", .ty = u64t, .span = .{} },
+        .{ .name = "elem", .ty = u8p, .span = .{} },
+    }, i32t);
+    const chan_recv = externFn.decl(&t, "zrt_chan_recv", &[_]ast.Param{
+        .{ .name = "ch", .ty = u64t, .span = .{} },
+        .{ .name = "out", .ty = u8p, .span = .{} },
+    }, i32t);
+    const chan_close = externFn.decl(&t, "zrt_chan_close", &[_]ast.Param{.{ .name = "ch", .ty = u64t, .span = .{} }}, voidt);
+    const chan_free = externFn.decl(&t, "zrt_chan_free", &[_]ast.Param{.{ .name = "ch", .ty = u64t, .span = .{} }}, voidt);
+    const atomic_add = externFn.decl(&t, "zrt_atomic_i32_add", &[_]ast.Param{
+        .{ .name = "p", .ty = ptr_i32, .span = .{} },
+        .{ .name = "d", .ty = i32t, .span = .{} },
+    }, i32t);
+
+    const addr = struct {
+        fn of(tb: *TestBuilder, e: *ast.Expr) *ast.Expr {
+            return tb.e(.{ .unary = .{ .op = .addr_of, .operand = e, .span = .{} } });
+        }
+    };
+    // fn producer(ch: u64) -> void { var i=0; while (i<3) { var v: i32 = i; _=send(ch, &v as *mut u8); i+=1; } }
+    const producer = t.fnDeclPtr(
+        "producer",
+        &[_]ast.Param{.{ .name = "ch", .ty = u64t, .span = .{} }},
+        null,
+        t.block(&[_]*ast.Stmt{
+            t.letStmt("i", i32t, t.intLit("0"), true),
+            t.whileStmt(t.binary(.lt, t.ident("i"), t.intLit("3")), t.block(&[_]*ast.Stmt{
+                t.letStmt("v", i32t, t.ident("i"), true),
+                t.exprStmt(t.call(t.ident("zrt_chan_send"), &[_]*ast.Expr{
+                    t.ident("ch"),
+                    t.cast(addr.of(&t, t.ident("v")), u8p),
+                })),
+                t.assignStmt(t.ident("i"), .add, t.intLit("1")),
+            }, null)),
+        }, null),
+        &[_][]const u8{},
+    );
+    // fn consumer(ch: u64, sum: &i32) -> void { var i=0; while (i<3) { var out: i32 = 0; _=recv(ch, &out as *mut u8); _=atomic_add(sum, out); i+=1; } }
+    const consumer = t.fnDeclPtr(
+        "consumer",
+        &[_]ast.Param{
+            .{ .name = "ch", .ty = u64t, .span = .{} },
+            .{ .name = "sum", .ty = ptr_i32, .span = .{} },
+        },
+        null,
+        t.block(&[_]*ast.Stmt{
+            t.letStmt("i", i32t, t.intLit("0"), true),
+            t.whileStmt(t.binary(.lt, t.ident("i"), t.intLit("3")), t.block(&[_]*ast.Stmt{
+                t.letStmt("out", i32t, t.intLit("0"), true),
+                t.exprStmt(t.call(t.ident("zrt_chan_recv"), &[_]*ast.Expr{
+                    t.ident("ch"),
+                    t.cast(addr.of(&t, t.ident("out")), u8p),
+                })),
+                t.exprStmt(t.call(t.ident("zrt_atomic_i32_add"), &[_]*ast.Expr{ t.ident("sum"), t.ident("out") })),
+                t.assignStmt(t.ident("i"), .add, t.intLit("1")),
+            }, null)),
+        }, null),
+        &[_][]const u8{},
+    );
+    const main = t.fnDeclPtr(
+        "main",
+        &[_]ast.Param{},
+        t.errUnionTy(voidt),
+        t.block(&[_]*ast.Stmt{
+            t.letStmt("ch", u64t, t.call(t.ident("zrt_chan_new"), &[_]*ast.Expr{ t.intLit("4"), t.intLit("2") }), true),
+            t.letStmt("sum", i32t, t.intLit("0"), true),
+            t.exprStmt(t.scopeExpr(t.block(&[_]*ast.Stmt{
+                t.spawnStmt(t.call(t.ident("producer"), &[_]*ast.Expr{t.ident("ch")}), false),
+                t.spawnStmt(t.call(t.ident("consumer"), &[_]*ast.Expr{ t.ident("ch"), addr.of(&t, t.ident("sum")) }), false),
+            }, null))),
+            t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.ident("sum"), t.namedTy("i64"))})),
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+            t.exprStmt(t.call(t.ident("zrt_chan_close"), &[_]*ast.Expr{t.ident("ch")})),
+            t.exprStmt(t.call(t.ident("zrt_chan_free"), &[_]*ast.Expr{t.ident("ch")})),
+        }, null),
+        &[_][]const u8{},
+    );
+    const c = try t.emitProgram(t.file(&[_]ast.Item{
+        .{ .fn_decl = chan_new },
+        .{ .fn_decl = chan_send },
+        .{ .fn_decl = chan_recv },
+        .{ .fn_decl = chan_close },
+        .{ .fn_decl = chan_free },
+        .{ .fn_decl = atomic_add },
+        .{ .fn_decl = producer },
+        .{ .fn_decl = consumer },
+        .{ .fn_decl = main },
+    }));
+    try t.compileRun(c, "3\n");
+}

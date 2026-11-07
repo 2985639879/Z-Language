@@ -44,7 +44,7 @@
 | §8.3 | 编译器自身算法 | 🟡 | lexer 线性扫描（SIMD 快路径 M2）、parser 错误恢复、安全检查保留；SSA/寄存器分配/增量编译 M2+ |
 | §8.4 | 安全模式与开销 | 🟡 | 检查默认不关闭、panic 冷路径零分配；**消除 pass 已实现**（BCE/溢出证明/去重/常量折叠，check 消除率 66%）+ `--stats`/`--ablate-checks`；**实测开销 avg +22.87%、最差 +33.71%、热点 +33.71%，未达 §8.4.2 目标**（见 [`safety-checks.md`](safety-checks.md)）；LICM/CheckedSlice/区间分析待 M3 |
 | §9 | 内存优化 | 🟡 | 显式分配器、Arena（Z 实现）、无隐藏全局分配器；分配速率门禁 M2 |
-| §10 | 并发与后端 | 🟡 | **M2-9a 结构化并发 v1（RFC-0009）：`scope`/`spawn`/`detach`、协作式取消 `check_cancelled`、E0710–E0714、`std.sync` 原子/Mutex/Condvar、OS 线程载体（每 spawn 一线程，上限 256）**；Channel/select/背压/async I/O/线程池/高并发门禁 = M2-9b/M3；HTTP + 可观测性 M3 |
+| §10 | 并发与后端 | 🟡 | **M2-9a 结构化并发 v1：`scope`/`spawn`/`detach`、协作式取消、E0710–E0714、`std.sync` 原子/Mutex/Condvar、OS 线程载体（上限 256）；M2-9b 有界通道 `Channel<T>`/`select2`/关闭语义/背压/取消响应（RFC-0010）**；`select` 语法/异步 I/O/线程池/高并发门禁 = M3；HTTP/可观测性见 §15.2/§10.7（下一轮） |
 | §11.1 | `.zui` | 🟡 | 解析/`z fmt` 大括号块式/属性顺序/`z ui dump`/`emit-z` 编译期转换；UI 运行时与 Win32 后端 M2 |
 | §11.1.8 | 主题令牌 | 🟡 | `theme/default.ztheme` 语义令牌 + light/dark；`.zui` 内联裸值检查 M2 |
 | §11.2 | 后端 serve HTML/Vue | ⛔ | M3（依赖 HTTP 栈） |
@@ -94,9 +94,9 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 | 验收项 | 命令 | 实测结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | 成功，`zig-out/bin/z` |
-| 编译器单测 | `zig build test` | 1122 项通过（11 个模块，exit 0） |
+| 编译器单测 | `zig build test` | 1143 项通过（11 个模块，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 零警告零错误 |
-| 正向端到端 | `sh tests/run.sh` | positive **26/26**，negative **42/42**，RESULT: PASS |
+| 正向端到端 | `sh tests/run.sh` | positive **27/27**，negative **42/42**，RESULT: PASS |
 | 格式化门禁 | `tools/fmt_check.sh` | 63 个文件 canonical + 两遍逐字节幂等 |
 | `.zui` 编译期转换 | `z ui dump` / `z ui emit-z examples/todo.zui` | 树形 dump 36 行、emit-z 67 行 Z builder，无运行时解析器 |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 2–64B 模式：SIMD vs 纯标量 **4.6–11.5×**；vs libc `strstr` 0.7–1.5×；三方 hits/checksum 一致 |
@@ -146,7 +146,7 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 - codegen：实例 typedef `z_g_<mangled>`、实例方法、struct init/字段/方法、泛型 enum 标签；
   泛型 base 声明不产码，去重每实例 1 份。
 - std：新增 `std/collections.z`（`Box<T>`/`Pair<A,B>`）。
-- 验收：正向 **23/23**（新增 generic_aggregates/generic_enums e2e）、负向 **26/26**
+- 验收：正向 **23/23**（新增 generic_aggregates/generic_enums e2e）、负向 **27/27**
   （E0500/E0501/E0502 泛型聚合变体）、`zig build test` 当轮 809 项、fmt 63 文件幂等。
 - 已知限制：turbofish / 显式类型实参 struct init（`Box<i32>{...}`）/ 方法自身类型参数 /
   comptime 值参数仍 E0500（M2-4）；泛型 interface 声明仍不支持。
@@ -246,7 +246,21 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
   新增 ref→raw cast `&expr as *mut T`（**仅 unsafe**，E0701 门禁）支撑原子字段指针。
 - code_size 门禁升级为**双指标**（A=C lines 主指标 / B=二进制 / C=monomorph 信息性）；
   M2-9a 运行时固定体积 +13.9%（C lines/monomorph 不变）已评审重基线（reason/reviewed_by 入库）。
-- 验收：正向 **26/26**、负向 **42/42**（新增 E0710–E0714 5 组）、`zig build test` 全绿、fmt 95 文件
+- 验收：当轮正向 **26/26**、负向 **42/42**（新增 E0710–E0714 5 组）、`zig build test` 当轮 1122 项、fmt 当轮 95 文件
   canonical+parseable、文本/安全/代码体积基准通过。
 - 诚实限制：每 spawn 一 OS 线程（非 §10.2 目标模型，M3 替换）、无 Send/Sync 静态检查、
   无 Channel/select/背压/async fn（M2-9b/M3）、`let` 原子变量写不回写、无一元 `!`。
+
+## 附 12：M2-9b（2026-11-06）— 有界通道与背压（RFC-0010）
+
+- runtime：环形缓冲 + condvar 通道（send/recv/try_*/close/len/capacity/select2）、MONOTONIC
+  时钟；关闭排空语义、close 幂等、select2 显式优先级（a 优先）且数据优先于关闭；阻塞等待
+  10ms 片轮询取消；C 自测 **220 checks / 0 failures**（取消延迟 0.17–0.28ms）。
+- std/channel.z：泛型 `Channel<T>` + `channel_new<T>` + `select2_recv<T>` + `ChannelError`；
+  @alloc/@sizeOf + unsafe 指针在 Z↔runtime 间传递元素（通道不做元素 Drop，文档标注）。
+- checker：deref lvalue 写穿、pointer→raw cast 统一 E0701 门禁、跨模块泛型聚合方法体延迟检查
+  （修真实 bug）、`let _`、let 初始化器嵌套借用语句级、`&Channel<T>` 泛型推断。
+- e2e `channels.z`：背压/try 满空/close 语义/select2 优先级/取消/E0607 共存；16 行确定性输出，
+  3 次 sha256 一致（`09b63cce…`）。
+- E0607 裁决：保持错误变体名全局唯一（不改 C ABI）；std.concurrency 用推断错误集复用 `.cancelled`。
+- 限制：无 select 语法/动态通道集合/无界通道（M3）、无元素 Drop、free 单所有者、取消 ≤10ms。

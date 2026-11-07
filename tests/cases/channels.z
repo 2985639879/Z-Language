@@ -1,0 +1,216 @@
+module main;
+
+import std.io;
+import std.sync;
+import std.concurrency;
+import std.channel;
+
+// M2-9b 有界通道端到端（RFC-0010）：
+//   * cap=2 的生产者/消费者背压（sum=3，隐式验证 send 满阻塞被下游消费解锁）；
+//   * try_send 满 → .would_block；recv 腾出槽位后 try_send 成功；
+//   * close 后 send → .closed；recv 排空缓冲后再 recv → .closed；
+//   * select2_recv 显式优先级：双通道可读 → 0（a 优先）；a 空 b 有数据 → 1；
+//   * 取消：消费者阻塞在空通道，scope body 返回 error.boom → 消费者观察到
+//     .cancelled 并置标志 → join 后外部 catch 打印确定结果。
+//
+// 说明：M2 借用近似为绑定级，e2e 中不释放被 spawn 借用的通道（进程退出回收；
+// free 的用法在无 spawn 的通道上验证）。
+
+/// 生产者：发送 0..2；通道满时 send 阻塞（背压）。
+fn producer(ch: Channel<i32>) -> void {
+    var i: i32 = 0;
+    while (i < 3) {
+        ch.send(i) catch |err| {
+            return;
+        };
+        i += 1;
+    }
+}
+
+/// 消费者：接收 3 个值并累加到共享原子计数器（总和 = 0+1+2 = 3）。
+fn consumer(ch: Channel<i32>, sum: &AtomicI32) -> void {
+    var i: i32 = 0;
+    while (i < 3) {
+        let v = ch.recv() catch |err| {
+            return;
+        };
+        sum.add(v);
+        i += 1;
+    }
+}
+
+/// 阻塞消费者：空通道上 recv 会阻塞，只有取消能使其返回。
+fn blocking_consumer(ch: Channel<i32>, flag: &AtomicI32) -> void {
+    let v = ch.recv() catch |err| {
+        flag.store(1);
+        return;
+    };
+    // 未取消时才会到达（正常路径不应发生）。
+    flag.store(2);
+}
+
+/// scope body 返回错误：scope 必须取消阻塞中的消费者并 join 后再传播。
+fn cancel_body(ch: Channel<i32>, flag: &AtomicI32) -> !void {
+    scope {
+        spawn blocking_consumer(ch.dup(), flag);
+        return error.boom;
+    }
+}
+
+fn try_send_ok(ch: &Channel<i32>, v: i32) -> bool {
+    ch.try_send(v) catch |err| {
+        return false;
+    };
+    return true;
+}
+
+fn try_send_full(ch: &Channel<i32>, v: i32) -> bool {
+    ch.try_send(v) catch |err| {
+        return true;
+    };
+    return false;
+}
+
+fn recv_i32(ch: &Channel<i32>) -> i32 {
+    let v = ch.recv() catch |err| {
+        return -1;
+    };
+    return v;
+}
+
+fn recv_closed(ch: &Channel<i32>) -> bool {
+    ch.recv() catch |err| {
+        return true;
+    };
+    return false;
+}
+
+fn send_closed(ch: &Channel<i32>, v: i32) -> bool {
+    ch.send(v) catch |err| {
+        return true;
+    };
+    return false;
+}
+
+fn main() -> !void {
+    // 1) cap=2 背压：生产者 3 个值、消费者 3 个值 → sum=3
+    var ch = channel_new<i32>(2) catch |err| {
+        io.println("setup_failed");
+        return;
+    };
+    let sum = new_atomic_i32(0);
+    scope {
+        spawn producer(ch.dup());
+        spawn consumer(ch.dup(), &sum);
+    }
+    io.print("sum=");
+    io.print_int(sum.load() as i64);
+    io.newline();
+
+    // 2) try_send 满 → would_block；recv 腾位后成功
+    var c2 = channel_new<i32>(2) catch |err| {
+        io.println("setup_failed");
+        return;
+    };
+    let ok1 = try_send_ok(&c2, 10);
+    let ok2 = try_send_ok(&c2, 20);
+    let full = try_send_full(&c2, 30);
+    io.print("try_ok=");
+    io.print_bool(ok1 and ok2);
+    io.newline();
+    io.print("would_block=");
+    io.print_bool(full);
+    io.newline();
+    io.print("len_after_fill=");
+    io.print_int(c2.len() as i64);
+    io.newline();
+    io.print("capacity=");
+    io.print_int(c2.capacity() as i64);
+    io.newline();
+    let first = recv_i32(&c2);
+    let after = try_send_ok(&c2, 30);
+    io.print("recv_first=");
+    io.print_int(first as i64);
+    io.newline();
+    io.print("try_after_recv=");
+    io.print_bool(after);
+    io.newline();
+    c2.free();
+
+    // 3) close 语义：send → closed；recv 先排空再 closed
+    var c3 = channel_new<i32>(2) catch |err| {
+        io.println("setup_failed");
+        return;
+    };
+    try_send_ok(&c3, 10);
+    try_send_ok(&c3, 20);
+    c3.close();
+    let closed_send = send_closed(&c3, 30);
+    io.print("closed_send=");
+    io.print_bool(closed_send);
+    io.newline();
+    let r1 = recv_i32(&c3);
+    let r2 = recv_i32(&c3);
+    let drained = recv_closed(&c3);
+    io.print("recv_values=");
+    io.print_int(r1 as i64);
+    io.print(",");
+    io.print_int(r2 as i64);
+    io.newline();
+    io.print("closed_recv=");
+    io.print_bool(drained);
+    io.newline();
+    c3.free();
+
+    // 4) select2_recv 显式优先级
+    var sa = channel_new<i32>(2) catch |err| {
+        io.println("setup_failed");
+        return;
+    };
+    var sb = channel_new<i32>(2) catch |err| {
+        io.println("setup_failed");
+        return;
+    };
+    try_send_ok(&sa, 1);
+    try_send_ok(&sb, 2);
+    let s1 = select2_recv<i32>(&sa, &sb) catch |err| {
+        99 as u32
+    };
+    let va = recv_i32(&sa);
+    let s2 = select2_recv<i32>(&sa, &sb) catch |err| {
+        99 as u32
+    };
+    let vb = recv_i32(&sb);
+    io.print("select_both=");
+    io.print_int(s1 as i64);
+    io.newline();
+    io.print("select_b=");
+    io.print_int(s2 as i64);
+    io.newline();
+    io.print("select_values=");
+    io.print_int(va as i64);
+    io.print(",");
+    io.print_int(vb as i64);
+    io.newline();
+    sa.free();
+    sb.free();
+
+    // 5) 取消：空通道上阻塞的消费者被 scope 取消
+    let flag = new_atomic_i32(0);
+    var empty = channel_new<i32>(1) catch |err| {
+        io.println("setup_failed");
+        return;
+    };
+    cancel_body(empty.dup(), &flag) catch |err| {
+        io.println("caught=boom");
+    };
+    io.print("cancelled=");
+    io.print_bool(flag.load() != 0);
+    io.newline();
+
+    // E0607 共存验证：std.concurrency 与 std.channel 的 cancelled 变体全局唯一，
+    // 同一程序可同时导入并调用 thread_id()。
+    io.print("thread_ok=");
+    io.print_bool(thread_id() != 0);
+    io.newline();
+}

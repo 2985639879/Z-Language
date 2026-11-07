@@ -1,0 +1,16 @@
+sum=3
+try_ok=true
+would_block=true
+len_after_fill=2
+capacity=2
+recv_first=10
+try_after_recv=true
+closed_send=true
+recv_values=10,20
+closed_recv=true
+select_both=0
+select_b=1
+select_values=1,2
+caught=boom
+cancelled=true
+thread_ok=true

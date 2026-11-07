@@ -1,7 +1,7 @@
 /* zrt.c — Z language C runtime implementation.
  *
  * OWNER: backend teammate (M1 core) / runtime teammate (M2-9a structured
- * concurrency section at the end of this file). Build:
+ * concurrency, M2-9b channels — at the end of this file). Build:
  * zig cc -std=c11 -O2 -Wall -Wextra -Werror [-pthread]
  * Design rules (docs/m1-language.md §13):
  *   - panic path: no heap allocation, no printf formatting, static messages.
@@ -11,12 +11,20 @@
  *     translation unit is built for it) plus a scalar reference used for
  *     differential tests and benchmarking.
  */
+/* POSIX feature-test selection: clock_gettime/nanosleep/pthread_condattr_setclock
+ * must be visible under the strict -std=c11 used by the build gate. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "zrt.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(__SSE2__) || defined(_M_X64) || defined(__x86_64__)
 #define ZRT_HAVE_SSE2 1
@@ -523,6 +531,9 @@ const char *zrt_error_name(uint32_t code) {
     if (code == ZRT_ERR_CANCELLED) return "cancelled";
     if (code == ZRT_ERR_THREAD_LIMIT) return "ThreadLimit";
     if (code == ZRT_ERR_SPAWN_FAILED) return "SpawnFailed";
+    if (code == ZRT_ERR_CHAN_CLOSED) return "ChannelClosed";
+    if (code == ZRT_ERR_WOULD_BLOCK) return "WouldBlock";
+    if (code == ZRT_ERR_CHAN_INVALID) return "ChannelInvalid";
     if (code == 0u) return "ok";
     for (i = 0; i < g_error_count; i++) {
         if (g_errors[i].code == code) return g_errors[i].name;
@@ -543,6 +554,9 @@ uint32_t zrt_error_code(const char *name) {
     if (strcmp(name, "cancelled") == 0) return ZRT_ERR_CANCELLED;
     if (strcmp(name, "ThreadLimit") == 0) return ZRT_ERR_THREAD_LIMIT;
     if (strcmp(name, "SpawnFailed") == 0) return ZRT_ERR_SPAWN_FAILED;
+    if (strcmp(name, "ChannelClosed") == 0) return ZRT_ERR_CHAN_CLOSED;
+    if (strcmp(name, "WouldBlock") == 0) return ZRT_ERR_WOULD_BLOCK;
+    if (strcmp(name, "ChannelInvalid") == 0) return ZRT_ERR_CHAN_INVALID;
     return 0u;
 }
 
@@ -1113,4 +1127,301 @@ void zrt_condvar_signal(zrt_condvar_handle handle) {
 
 void zrt_condvar_broadcast(zrt_condvar_handle handle) {
     (void)pthread_cond_broadcast(&zrt_condvar_ptr(handle)->h);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Bounded channels + monotonic time (RFC-0010, M2-9b)                       */
+/*                                                                           */
+/* Carrier: bounded ring buffer + one mutex + not_empty/not_full condvars.   */
+/* Blocking operations wait in 10 ms timed slices and poll the TLS scope      */
+/* cancellation flag, so cancellation is observed within ~10 ms without any   */
+/* extra wakeup plumbing. The runtime never drops an element due to cancel-   */
+/* lation: an operation that can complete immediately completes first.        */
+/* ------------------------------------------------------------------------- */
+
+struct zrt_chan {
+    pthread_mutex_t mu;      /* protects everything below */
+    pthread_cond_t not_empty; /* signalled on push, broadcast on close */
+    pthread_cond_t not_full;  /* signalled on pop,  broadcast on close */
+    uint8_t *buf;             /* cap * elem_size ring buffer */
+    size_t elem_size;
+    size_t cap;
+    size_t head;              /* index of the oldest element */
+    size_t len;               /* number of buffered elements */
+    int closed;               /* guarded by mu */
+    int monotonic_cond;       /* condvars use CLOCK_MONOTONIC when 1 */
+};
+
+static struct zrt_chan *zrt_chan_ptr(uint64_t handle) {
+    return (struct zrt_chan *)(uintptr_t)handle;
+}
+
+static void zrt_chan_push_locked(struct zrt_chan *c, const uint8_t *elem) {
+    size_t tail = c->head + c->len;
+    if (tail >= c->cap) tail -= c->cap;
+    memcpy(c->buf + tail * c->elem_size, elem, c->elem_size);
+    c->len += 1u;
+}
+
+static void zrt_chan_pop_locked(struct zrt_chan *c, uint8_t *out) {
+    memcpy(out, c->buf + c->head * c->elem_size, c->elem_size);
+    c->head += 1u;
+    if (c->head == c->cap) c->head = 0u;
+    c->len -= 1u;
+}
+
+/* Absolute deadline for one blocking slice; caller holds c->mu. */
+static void zrt_chan_deadline(struct zrt_chan *c, struct timespec *ts) {
+    clockid_t clock_id = c->monotonic_cond ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+    if (clock_gettime(clock_id, ts) != 0) {
+        ts->tv_sec = 0;
+        ts->tv_nsec = 0;
+    }
+    ts->tv_nsec += (long)ZRT_CHAN_CANCEL_SLICE_NS;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_nsec -= 1000000000L;
+        ts->tv_sec += 1;
+    }
+}
+
+/* Wait one 10 ms slice on `cv` (caller holds c->mu) and report cancellation:
+ * returns the cancellation error code, or 0 when the scope is still live. */
+static int zrt_chan_wait_slice_locked(struct zrt_chan *c, pthread_cond_t *cv) {
+    struct timespec ts;
+    zrt_chan_deadline(c, &ts);
+    (void)pthread_cond_timedwait(cv, &c->mu, &ts);
+    return zrt_check_cancelled();
+}
+
+uint64_t zrt_chan_new(size_t elem_size, size_t cap) {
+    struct zrt_chan *c;
+    uint8_t *buf;
+    pthread_condattr_t ca;
+    int ca_ok = 0;
+    int mu_ok = 0;
+    int ne_ok = 0;
+
+    if (elem_size == 0u || cap == 0u || cap > ZRT_CHAN_MAX_CAP) return 0u;
+    if (cap > (size_t)-1 / elem_size) return 0u; /* cap * elem_size overflow */
+    buf = (uint8_t *)malloc(cap * elem_size);
+    if (buf == NULL) return 0u;
+    c = (struct zrt_chan *)calloc(1u, sizeof *c);
+    if (c == NULL) {
+        free(buf);
+        return 0u;
+    }
+    if (pthread_mutex_init(&c->mu, NULL) != 0) {
+        free(buf);
+        free(c);
+        return 0u;
+    }
+    mu_ok = 1;
+    if (pthread_condattr_init(&ca) == 0) {
+        ca_ok = 1;
+        if (pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) == 0) {
+            c->monotonic_cond = 1;
+        }
+    }
+    if (pthread_cond_init(&c->not_empty, ca_ok ? &ca : NULL) != 0) goto fail;
+    ne_ok = 1;
+    if (pthread_cond_init(&c->not_full, ca_ok ? &ca : NULL) != 0) goto fail;
+    if (ca_ok) {
+        (void)pthread_condattr_destroy(&ca);
+        ca_ok = 0;
+    }
+    c->buf = buf;
+    c->elem_size = elem_size;
+    c->cap = cap;
+    return (uint64_t)(uintptr_t)c;
+
+fail:
+    if (ca_ok) (void)pthread_condattr_destroy(&ca);
+    if (ne_ok) (void)pthread_cond_destroy(&c->not_empty);
+    if (mu_ok) (void)pthread_mutex_destroy(&c->mu);
+    free(buf);
+    free(c);
+    return 0u;
+}
+
+void zrt_chan_free(uint64_t chan) {
+    struct zrt_chan *c = zrt_chan_ptr(chan);
+    if (c == NULL) return;
+    /* Caller contract: no thread may be using or blocked on this channel. */
+    (void)pthread_mutex_destroy(&c->mu);
+    (void)pthread_cond_destroy(&c->not_empty);
+    (void)pthread_cond_destroy(&c->not_full);
+    free(c->buf);
+    free(c);
+}
+
+void zrt_chan_close(uint64_t chan) {
+    struct zrt_chan *c = zrt_chan_ptr(chan);
+    if (c == NULL) return;
+    pthread_mutex_lock(&c->mu);
+    if (!c->closed) {
+        c->closed = 1;
+        (void)pthread_cond_broadcast(&c->not_empty);
+        (void)pthread_cond_broadcast(&c->not_full);
+    }
+    pthread_mutex_unlock(&c->mu);
+}
+
+int zrt_chan_send(uint64_t chan, uint8_t *elem) {
+    struct zrt_chan *c = zrt_chan_ptr(chan);
+    int cancel;
+    if (c == NULL || elem == NULL) return (int)ZRT_ERR_CHAN_INVALID;
+    pthread_mutex_lock(&c->mu);
+    for (;;) {
+        if (c->closed) {
+            pthread_mutex_unlock(&c->mu);
+            return (int)ZRT_ERR_CHAN_CLOSED;
+        }
+        if (c->len < c->cap) { /* space available: complete before checking cancel */
+            zrt_chan_push_locked(c, elem);
+            (void)pthread_cond_signal(&c->not_empty);
+            pthread_mutex_unlock(&c->mu);
+            return 0;
+        }
+        cancel = zrt_chan_wait_slice_locked(c, &c->not_full);
+        if (cancel != 0) {
+            pthread_mutex_unlock(&c->mu);
+            return cancel;
+        }
+    }
+}
+
+int zrt_chan_recv(uint64_t chan, uint8_t *out) {
+    struct zrt_chan *c = zrt_chan_ptr(chan);
+    int cancel;
+    if (c == NULL || out == NULL) return (int)ZRT_ERR_CHAN_INVALID;
+    pthread_mutex_lock(&c->mu);
+    for (;;) {
+        if (c->len > 0u) { /* drain buffered elements before reporting CLOSED */
+            zrt_chan_pop_locked(c, out);
+            (void)pthread_cond_signal(&c->not_full);
+            pthread_mutex_unlock(&c->mu);
+            return 0;
+        }
+        if (c->closed) {
+            pthread_mutex_unlock(&c->mu);
+            return (int)ZRT_ERR_CHAN_CLOSED;
+        }
+        cancel = zrt_chan_wait_slice_locked(c, &c->not_empty);
+        if (cancel != 0) {
+            pthread_mutex_unlock(&c->mu);
+            return cancel;
+        }
+    }
+}
+
+int zrt_chan_try_send(uint64_t chan, uint8_t *elem) {
+    struct zrt_chan *c = zrt_chan_ptr(chan);
+    if (c == NULL || elem == NULL) return (int)ZRT_ERR_CHAN_INVALID;
+    pthread_mutex_lock(&c->mu);
+    if (c->closed) {
+        pthread_mutex_unlock(&c->mu);
+        return (int)ZRT_ERR_CHAN_CLOSED;
+    }
+    if (c->len >= c->cap) {
+        pthread_mutex_unlock(&c->mu);
+        return (int)ZRT_ERR_WOULD_BLOCK;
+    }
+    zrt_chan_push_locked(c, elem);
+    (void)pthread_cond_signal(&c->not_empty);
+    pthread_mutex_unlock(&c->mu);
+    return 0;
+}
+
+int zrt_chan_try_recv(uint64_t chan, uint8_t *out) {
+    struct zrt_chan *c = zrt_chan_ptr(chan);
+    if (c == NULL || out == NULL) return (int)ZRT_ERR_CHAN_INVALID;
+    pthread_mutex_lock(&c->mu);
+    if (c->len > 0u) {
+        zrt_chan_pop_locked(c, out);
+        (void)pthread_cond_signal(&c->not_full);
+        pthread_mutex_unlock(&c->mu);
+        return 0;
+    }
+    if (c->closed) {
+        pthread_mutex_unlock(&c->mu);
+        return (int)ZRT_ERR_CHAN_CLOSED;
+    }
+    pthread_mutex_unlock(&c->mu);
+    return (int)ZRT_ERR_WOULD_BLOCK;
+}
+
+size_t zrt_chan_len(uint64_t chan) {
+    struct zrt_chan *c = zrt_chan_ptr(chan);
+    size_t n;
+    if (c == NULL) return 0u;
+    pthread_mutex_lock(&c->mu);
+    n = c->len;
+    pthread_mutex_unlock(&c->mu);
+    return n;
+}
+
+size_t zrt_chan_capacity(uint64_t chan) {
+    struct zrt_chan *c = zrt_chan_ptr(chan);
+    if (c == NULL) return 0u;
+    return c->cap; /* immutable after creation */
+}
+
+/* Channel state for select2, without holding two channel locks at once:
+ *   0 = buffered data available, 1 = closed and drained, -1 = open and empty. */
+static int zrt_chan_state(uint64_t chan) {
+    struct zrt_chan *c = zrt_chan_ptr(chan);
+    int state;
+    if (c == NULL) return -1;
+    pthread_mutex_lock(&c->mu);
+    if (c->len > 0u) {
+        state = 0;
+    } else if (c->closed) {
+        state = 1;
+    } else {
+        state = -1;
+    }
+    pthread_mutex_unlock(&c->mu);
+    return state;
+}
+
+int zrt_chan_select2(uint64_t a, uint64_t b) {
+    struct zrt_chan *ca = zrt_chan_ptr(a);
+    struct zrt_chan *cb = zrt_chan_ptr(b);
+    int cancel;
+    if (ca == NULL || cb == NULL) return (int)ZRT_ERR_CHAN_INVALID;
+    for (;;) {
+        if (zrt_chan_state(a) == 0) return 0; /* a priority */
+        if (zrt_chan_state(b) == 0) return 1;
+        if (zrt_chan_state(a) == 1) return (int)ZRT_ERR_CHAN_CLOSED;
+        if (zrt_chan_state(b) == 1) return (int)ZRT_ERR_CHAN_CLOSED;
+        cancel = zrt_check_cancelled();
+        if (cancel != 0) return cancel;
+        /* 10 ms slice on a's not_empty: a send/close wakes us immediately,
+         * b is re-checked at least once per slice. */
+        pthread_mutex_lock(&ca->mu);
+        if (ca->len == 0u && !ca->closed) {
+            (void)zrt_chan_wait_slice_locked(ca, &ca->not_empty);
+        }
+        pthread_mutex_unlock(&ca->mu);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Monotonic clock helpers (RFC-0010)                                        */
+/* ------------------------------------------------------------------------- */
+
+uint64_t zrt_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+void zrt_sleep_ns(uint64_t ns) {
+    struct timespec req;
+    if (ns == 0u) return;
+    req.tv_sec = (time_t)(ns / 1000000000ull);
+    req.tv_nsec = (long)(ns % 1000000000ull);
+    while (nanosleep(&req, &req) != 0) {
+        if (errno != EINTR) return;
+    }
 }

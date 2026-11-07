@@ -209,6 +209,13 @@ uint32_t zrt_error_code(const char *name); /* 0 (ok) if absent             */
 #define ZRT_ERR_THREAD_LIMIT ((uint32_t)0xFFFF0003u)
 #define ZRT_ERR_SPAWN_FAILED ((uint32_t)0xFFFF0004u)
 
+/* Reserved error codes for bounded channels (RFC-0010, M2-9b), same high range
+ * as the other runtime codes. zrt_error_name() renders them as
+ * "ChannelClosed" / "WouldBlock" / "ChannelInvalid". */
+#define ZRT_ERR_CHAN_CLOSED ((uint32_t)0xFFFF0005u)
+#define ZRT_ERR_WOULD_BLOCK ((uint32_t)0xFFFF0006u)
+#define ZRT_ERR_CHAN_INVALID ((uint32_t)0xFFFF0007u)
+
 /* ------------------------------------------------------------------------- */
 /* Structured concurrency (RFC-0009, M2-9a) — POSIX threads carrier          */
 /*                                                                           */
@@ -382,6 +389,71 @@ void zrt_condvar_destroy(zrt_condvar_handle handle);
 void zrt_condvar_wait(zrt_condvar_handle cond, zrt_mutex_handle mutex);
 void zrt_condvar_signal(zrt_condvar_handle handle);
 void zrt_condvar_broadcast(zrt_condvar_handle handle);
+
+/* ------------------------------------------------------------------------- */
+/* Bounded channels + monotonic time (RFC-0010, M2-9b)                       */
+/* ------------------------------------------------------------------------- */
+/* A channel is a bounded FIFO ring of raw byte elements:
+ *   - zrt_chan_new(elem_size, cap) returns an integer handle (0 = failure or
+ *     invalid arguments: elem_size >= 1 and cap in 1..ZRT_CHAN_MAX_CAP).
+ *   - send() copies elem_size bytes into the ring and blocks while the ring is
+ *     full (backpressure: a fast producer is slowed down by the consumer);
+ *     recv() copies the oldest element out and blocks while the ring is empty.
+ *   - try_send()/try_recv() never block: full/empty returns
+ *     ZRT_ERR_WOULD_BLOCK (so overloads can be counted, §10.4).
+ *   - close() is idempotent and wakes every waiter (broadcast on not_empty and
+ *     not_full). After close: send()/try_send() return ZRT_ERR_CHAN_CLOSED;
+ *     recv()/try_recv() keep draining the buffered elements first and return
+ *     ZRT_ERR_CHAN_CLOSED only once the ring is empty (§10.1.3.2).
+ *   - Handles are integer opaque values so std.channel can keep them in a Z
+ *     u64 field. Handle 0 is invalid: the element operations return
+ *     ZRT_ERR_CHAN_INVALID; free()/close() are no-ops. A non-zero handle must
+ *     come from zrt_chan_new().
+ *   - The element buffers are typed `uint8_t *` (not `void *`, not const) so
+ *     the C prototypes are byte-identical to the ones codegen emits for a Z
+ *     `extern fn ... (p: *mut u8)`; Z callers cast their `*mut T` buffer.
+ *
+ * Blocking waits use 10 ms timed slices (ZRT_CHAN_CANCEL_SLICE_NS) and poll
+ * zrt_check_cancelled(): a blocked send/recv/select2 inside a cancelled scope
+ * returns the cancellation error code within ~10 ms (plus scheduler latency).
+ * The runtime never drops an element because of cancellation: an operation
+ * that can complete immediately completes first, and cancellation is only
+ * observed when the operation would block.
+ *
+ * zrt_chan_free() destroys the channel; the caller must guarantee that no
+ * other thread is using or blocked on the handle (single-owner teardown).
+ * The runtime never runs element destructors: heap-owning elements are the
+ * caller's responsibility (M3 adds an owned message type, §10.1.3).
+ */
+#ifndef ZRT_CHAN_MAX_CAP
+#define ZRT_CHAN_MAX_CAP ((size_t)1u << 20) /* 1,048,576 elements */
+#endif
+#ifndef ZRT_CHAN_CANCEL_SLICE_NS
+#define ZRT_CHAN_CANCEL_SLICE_NS 10000000ull /* 10 ms */
+#endif
+
+uint64_t zrt_chan_new(size_t elem_size, size_t cap); /* 0 = failure/invalid */
+void zrt_chan_free(uint64_t chan);
+int zrt_chan_send(uint64_t chan, uint8_t *elem);     /* 0; CLOSED/CANCELLED  */
+int zrt_chan_recv(uint64_t chan, uint8_t *out);      /* 0; CLOSED when drained */
+int zrt_chan_try_send(uint64_t chan, uint8_t *elem); /* 0; WOULD_BLOCK/CLOSED */
+int zrt_chan_try_recv(uint64_t chan, uint8_t *out);  /* 0; WOULD_BLOCK/CLOSED */
+void zrt_chan_close(uint64_t chan);
+size_t zrt_chan_len(uint64_t chan);      /* buffered elements; 0 if invalid */
+size_t zrt_chan_capacity(uint64_t chan); /* configured cap; 0 if invalid */
+/* Wait until a or b is readable, a has priority. Returns 0 for a, 1 for b, or
+ * an error code (ZRT_ERR_CHAN_INVALID / ZRT_ERR_CHAN_CLOSED / cancellation).
+ * Readiness order: a has buffered data -> 0; else b has data -> 1; else a is
+ * closed+drained -> CLOSED; else b is closed+drained -> CLOSED; else wait in
+ * 10 ms slices (a send/close on a wakes immediately, b is re-checked each
+ * slice). Data wins over closed: a closed+drained with data in b returns 1.
+ * select2 never consumes an element: the caller recv()s the selected channel. */
+int zrt_chan_select2(uint64_t a, uint64_t b);
+
+/* Monotonic time helpers (timeouts, rate limiting, diagnostics). */
+uint64_t zrt_now_ns(void);      /* CLOCK_MONOTONIC ns; never goes backwards */
+void zrt_sleep_ns(uint64_t ns); /* relative sleep, EINTR-safe */
+
 
 
 /* ------------------------------------------------------------------------- */

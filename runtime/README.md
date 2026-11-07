@@ -19,10 +19,10 @@ zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c runtime/test_zr
     -I runtime -o /tmp/zrt_test && /tmp/zrt_test
 # -> zrt tests: 533 checks, 0 failures
 
-# Structured-concurrency self-test (RFC-0009, M2-9a; POSIX threads):
+# Structured concurrency (RFC-0009) + bounded channels (RFC-0010) self-test:
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_concurrency.c -I runtime -o /tmp/zrt_conc_test && /tmp/zrt_conc_test
-# -> zrt concurrency tests: 123 checks, 0 failures
+# -> zrt concurrency tests: 220 checks, 0 failures
 ```
 
 `-pthread` is required when linking a program that uses the concurrency
@@ -61,6 +61,9 @@ portable baseline). Both `zrt_str_find_at` paths are exercised differentially.
 | `zrt_atomic_i32/i64/bool_{new,add,sub,load,store,xchg,cas}` | SeqCst atomics (scalar typedefs) |
 | `zrt_mutex_*/zrt_condvar_*` | mutex/condvar built on pthread, integer opaque handles |
 | `zrt_thread_id/thread_limit/thread_count` | runtime thread identity and live-thread accounting |
+| `zrt_chan_*` | bounded channel (RFC-0010): new/free/send/recv/try_send/try_recv/close/len/capacity/select2 |
+| `zrt_now_ns/zrt_sleep_ns` | monotonic clock (ns) and EINTR-safe relative sleep |
+| `ZRT_ERR_CHAN_CLOSED/WOULD_BLOCK/CHAN_INVALID` | reserved channel codes `0xFFFF0005/6/7` |
 
 ## Structured concurrency runtime (RFC-0009, M2-9a)
 
@@ -147,6 +150,72 @@ thread-per-task executor for an async runtime + bounded worker pool behind the
 same functions (`zrt_spawn` queues a task, `zrt_scope_leave` drives the join,
 cancellation propagates into blocking operations). `zrt_atomic_*` and
 `zrt_mutex_*` stay as-is.
+
+## Bounded channels + monotonic time (RFC-0010, M2-9b)
+
+Bounded FIFO channels with backpressure, deterministic `select2` and the
+monotonic clock helpers used by timeouts/rate limiting. Elements are raw
+`elem_size`-byte values copied in/out by the runtime.
+
+### Semantics
+
+- `zrt_chan_new(elem_size, cap)` returns a `uint64_t` opaque handle (`0` =
+  failure/invalid). `elem_size >= 1`, `cap` in `1..ZRT_CHAN_MAX_CAP`
+  (1,048,576) and `elem_size * cap` must not overflow.
+- `zrt_chan_send()` copies one element into the ring and blocks while full
+  (backpressure: the producer is slowed down by the consumer);
+  `zrt_chan_recv()` copies the oldest element out and blocks while empty (FIFO).
+- `zrt_chan_try_send()`/`zrt_chan_try_recv()` never block: full/empty returns
+  `ZRT_ERR_WOULD_BLOCK` so overload can be counted (§10.4).
+- `zrt_chan_close()` is idempotent and broadcasts both condvars. After close:
+  `send`/`try_send` return `ZRT_ERR_CHAN_CLOSED`; `recv`/`try_recv` keep
+  draining buffered elements first and return `ZRT_ERR_CHAN_CLOSED` only once
+  the ring is empty (§10.1.3.2).
+- `zrt_chan_select2(a, b)` waits until a or b is readable, with **a priority**:
+  a has data -> `0`; else b has data -> `1`; else a closed+drained -> `CLOSED`;
+  else b closed+drained -> `CLOSED`; otherwise wait in 10 ms slices (a-data
+  wakes immediately, b is re-checked each slice). Data wins over closed, so a
+  closed+drained a with data in b returns `1`. `select2` never consumes an
+  element; the caller `recv()`s the selected channel.
+- Blocking `send`/`recv`/`select2` wait in 10 ms timed slices and poll
+  `zrt_check_cancelled()`: inside a cancelled scope they return the
+  cancellation error code within ~10 ms (plus scheduler latency; no extra
+  wakeup plumbing). The runtime never drops an element because of
+  cancellation — an operation that can complete immediately completes first.
+- `zrt_now_ns()` = `CLOCK_MONOTONIC` nanoseconds (never decreases);
+  `zrt_sleep_ns()` is an EINTR-safe relative sleep.
+
+### Error codes
+
+| Code | Value | `zrt_error_name` |
+|---|---|---|
+| `ZRT_ERR_CHAN_CLOSED` | `0xFFFF0005` | `ChannelClosed` |
+| `ZRT_ERR_WOULD_BLOCK` | `0xFFFF0006` | `WouldBlock` |
+| `ZRT_ERR_CHAN_INVALID` | `0xFFFF0007` | `ChannelInvalid` |
+
+Handle `0` is invalid: element operations return `ZRT_ERR_CHAN_INVALID`;
+`free(0)`/`close(0)` are no-ops and `len/capacity` return `0`.
+
+### Z extern mapping
+
+The element buffers are `uint8_t *` (not `void *`, not `const`) so the C
+prototypes are byte-identical to the ones codegen emits for Z declarations such
+as `extern fn zrt_chan_send(ch: u64, elem: *mut u8) -> i32;` — `std.channel`
+casts its `*mut T` temporary buffers to `*mut u8`. Handles are Z `u64`.
+
+### Limits
+
+1. **No element destructors**: the runtime `memcpy`s elements only; heap-owning
+   element types are the caller's responsibility (M3 adds an owned message
+   type, §10.1.3).
+2. **Single-owner teardown**: `zrt_chan_free()` must not run concurrently with
+   any use of the handle or with blocked waiters.
+3. Fixed two-channel `select2` with explicit priority; there is no `select`
+   syntax / dynamic channel set (M3, §10.1.3.3).
+4. Cancellation is cooperative and observed at 10 ms slices; no async I/O
+   cancellation points (M3).
+5. No unbounded channels (spec §10.4 forbids them by default); `cap` is capped
+   at `ZRT_CHAN_MAX_CAP` to reject abusive sizes.
 
 ## Text search implementation (§8.2)
 

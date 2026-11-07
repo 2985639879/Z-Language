@@ -108,6 +108,7 @@ pub fn check(
         .in_progress = std.StringHashMap(void).init(alloc),
         .inst_stack = std.ArrayList([]const u8).init(alloc),
         .method_bodies = std.ArrayList(MethodBody).init(alloc),
+        .pending_agg_bodies = std.ArrayList(PendingAggBody).init(alloc),
         .next_error_code = 1,
         .file_is_unsafe = file.is_unsafe,
     };
@@ -160,6 +161,16 @@ const FnCtx = struct {
 };
 
 const MethodBody = struct {
+    decl: *const ast.FnDecl,
+    self_type: TypeId,
+};
+
+/// A cloned generic-aggregate method whose body is checked after *all* top-level
+/// declarations are collected. Instantiation can be triggered while building an
+/// earlier function's signature (collectFns); checking the clone body eagerly
+/// would resolve module-level externs/fns/consts declared later and fail with
+/// spurious E0201 (cross-module generic aggregate methods, RFC-0010).
+const PendingAggBody = struct {
     decl: *const ast.FnDecl,
     self_type: TypeId,
 };
@@ -245,6 +256,7 @@ const Checker = struct {
     /// Stack of mangled names currently being checked (E0509 chain diagnostics).
     inst_stack: std.ArrayList([]const u8),
     method_bodies: std.ArrayList(MethodBody),
+    pending_agg_bodies: std.ArrayList(PendingAggBody),
 
     // Cached primitive type ids.
     t_unknown: TypeId = 0,
@@ -298,6 +310,7 @@ const Checker = struct {
         self.in_progress.deinit();
         self.inst_stack.deinit();
         self.method_bodies.deinit();
+        self.pending_agg_bodies.deinit();
     }
 
     fn initPrims(self: *Checker) !void {
@@ -850,6 +863,13 @@ const Checker = struct {
         return null;
     }
 
+    fn findInstantiationByMangled(self: *Checker, mangled: []const u8) ?*const types.Instantiation {
+        for (self.prog.instantiations.items) |*inst| {
+            if (inst.kind == .aggregate and std.mem.eql(u8, inst.mangled, mangled)) return inst;
+        }
+        return null;
+    }
+
     fn genericTypeParams(self: *Checker, name: []const u8) ?[]const ast.GenericParam {
         if (self.agg_decls.get(name)) |d| return d.generics;
         if (self.enum_decls.get(name)) |d| return d.generics;
@@ -1019,9 +1039,10 @@ const Checker = struct {
                 const sig = try self.buildFnSigFor(mclone, mclone.name, inst_ty, null, &.{});
                 try self.prog.fn_sigs.put(mclone.name, sig);
             }
-            // Pass 3: bodies.
+            // Pass 3: bodies are deferred to checkBodies so every top-level
+            // declaration of every merged module is collected first.
             for (clones.items) |mclone| {
-                try self.checkFnBody(mclone, inst_ty, null);
+                try self.pending_agg_bodies.append(.{ .decl = mclone, .self_type = inst_ty });
             }
             return inst_ty;
         }
@@ -1367,6 +1388,32 @@ const Checker = struct {
                     return .{ .ty = types.unknown_type, .mutable = false, .root = base.root, .valid = false, .checked = true };
                 };
                 return .{ .ty = inner, .mutable = base.mutable, .root = base.root, .valid = base.valid, .checked = true };
+            },
+            .unary => |u| {
+                // `*p = v` write-through (Expr.unary{.deref}). Raw/many-item
+                // pointer dereference is only legal in an unsafe context.
+                if (u.op == .deref) {
+                    const ptr_ty = try self.checkExpr(u.operand, null);
+                    const t = self.ctx.get(ptr_ty);
+                    return switch (t) {
+                        .ptr => |p| .{ .ty = p.child, .mutable = p.mutable, .root = self.rootSymbolOf(u.operand), .valid = true, .checked = true },
+                        .raw_ptr => |p| blk: {
+                            _ = try self.requireUnsafe(u.span, "dereferencing a raw pointer");
+                            break :blk .{ .ty = p.child, .mutable = p.mutable, .root = null, .valid = true, .checked = true };
+                        },
+                        .many_ptr => |c| blk: {
+                            _ = try self.requireUnsafe(u.span, "dereferencing a many-item pointer");
+                            break :blk .{ .ty = c, .mutable = true, .root = null, .valid = true, .checked = true };
+                        },
+                        else => blk: {
+                            try self.errf("E0202", u.span, "cannot dereference a value of type '{s}'", .{self.describe(ptr_ty)});
+                            break :blk .{ .ty = types.unknown_type, .mutable = false, .root = null, .valid = false, .checked = true };
+                        },
+                    };
+                }
+                const ty = try self.checkExpr(e, null);
+                try self.errf("E0301", spanOfExpr(e), "invalid assignment target; expected a variable, field, or index expression", .{});
+                return .{ .ty = ty, .mutable = false, .root = null, .valid = false, .checked = true };
             },
             else => {
                 const ty = try self.checkExpr(e, null);
@@ -1786,6 +1833,11 @@ const Checker = struct {
             else => {},
         };
         for (self.method_bodies.items) |mb| {
+            try self.checkFnBody(mb.decl, mb.self_type, null);
+        }
+        var i: usize = 0;
+        while (i < self.pending_agg_bodies.items.len) : (i += 1) {
+            const mb = self.pending_agg_bodies.items[i];
             try self.checkFnBody(mb.decl, mb.self_type, null);
         }
     }
@@ -2232,7 +2284,14 @@ const Checker = struct {
         var binding_ty: TypeId = declared orelse types.unknown_type;
         if (x.init) |init| {
             const prev_escape = self.borrow_escape;
-            self.borrow_escape = true;
+            // Only a borrow that *is* the initializer (`let r = &x;`) extends to
+            // the block; borrows nested inside a call (`let ok = f(&x);`) are
+            // call temporaries and keep statement liveness (RFC-0010 e2e uses
+            // `let ok = try_send_ok(&c, v);` followed by `c.free()`).
+            self.borrow_escape = switch (init.*) {
+                .unary => |u| u.op == .addr_of or u.op == .addr_of_mut,
+                else => false,
+            };
             defer self.borrow_escape = prev_escape;
             // `let d: dyn I = &mut q;` — the dyn value is a non-owning borrow;
             // M1 tracks borrow liveness per statement, so a dyn coercion from an
@@ -2279,7 +2338,9 @@ const Checker = struct {
         } else if (declared == null) {
             try self.errf("E0202", span, "`{s}` requires a type annotation or an initializer", .{if (x.is_var) "var" else "let"});
         }
-        _ = try self.declareSymbol(x.name, binding_ty, x.is_var, .local, x.span);
+        if (!std.mem.eql(u8, x.name, "_")) {
+            _ = try self.declareSymbol(x.name, binding_ty, x.is_var, .local, x.span);
+        }
     }
 
     fn checkAssign(self: *Checker, x: anytype) !void {
@@ -3163,9 +3224,22 @@ const Checker = struct {
     fn inferSubst(self: *Checker, ref: *const ast.TypeRef, actual: TypeId, gname: []const u8, map: *std.StringHashMap(TypeId)) !?TypeId {
         switch (ref.*) {
             .named => |n| {
-                if (n.args.len == 0 and std.mem.eql(u8, n.name, gname)) {
-                    try map.put(gname, actual);
-                    return actual;
+                if (n.args.len == 0) {
+                    if (std.mem.eql(u8, n.name, gname)) {
+                        try map.put(gname, actual);
+                        return actual;
+                    }
+                    return null;
+                }
+                // Generic aggregate pattern `Channel<T>` against an instance
+                // `Channel$i32`: recover arg types from Program.instantiations
+                // and infer recursively (RFC-0007/0010: `&Channel<T>` args).
+                const t = self.ctx.get(actual);
+                if (tagOf(t) != .named) return null;
+                const inst = self.findInstantiationByMangled(t.named) orelse return null;
+                if (!std.mem.eql(u8, inst.base_name, n.name) or inst.type_args.len != n.args.len) return null;
+                for (n.args, inst.type_args) |arg_ref, arg_ty| {
+                    if (try self.inferSubst(arg_ref, arg_ty, gname, map)) |found| return found;
                 }
                 return null;
             },
@@ -3765,10 +3839,11 @@ const Checker = struct {
         if (ftag == .str and ttag == .slice) return true;
         if (ftag == .slice and ttag == .str) return true;
         if (self.isPointerLike(from) and self.isPointerLike(to)) {
-            // Creating a raw pointer from a reference (`&x as *mut T`) is an
-            // unsafe operation; the cast itself is otherwise allowed.
-            if (ttag == .raw_ptr and (ftag == .ptr or ftag == .many_ptr)) {
-                _ = try self.requireUnsafe(span, "reference-to-raw-pointer casts");
+            // Creating a raw pointer (`&x as *mut T`, `[*]u8 as *mut T`,
+            // `*mut u8 as *mut T`) is an unsafe operation; the cast itself is
+            // otherwise allowed for any pointer-like pair.
+            if (ttag == .raw_ptr) {
+                _ = try self.requireUnsafe(span, "pointer-to-raw-pointer casts");
             }
             return true;
         }
@@ -8168,4 +8243,258 @@ test "E0701 reference-to-raw-pointer cast outside unsafe" {
     });
     const diags = try runChecked(&arena, &file);
     try expectCodeCount(&diags, "E0701", 1);
+}
+
+
+// ===========================================================================
+// RFC-0010 channel std support: raw-pointer casts/read/write,
+// @sizeOf(T) in generic functions, generic functions returning !Channel<T>
+// ===========================================================================
+
+test "positive: raw pointer read/write and pointer casts inside unsafe" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mut_ref = try unaryExpr(a, .addr_of_mut, try ident(a, "x"));
+    const p_cast = try castExpr(a, mut_ref, try rawPtrOf(a, try i32T(a), true));
+    const write_stmt = try assignStmt(a, try unaryExpr(a, .deref, try ident(a, "p")), try intLit(a, 2));
+    const q_cast = try castExpr(a, try ident(a, "p"), try rawPtrOf(a, try named(a, "u8"), true));
+    const p2_cast = try castExpr(a, try ident(a, "q"), try rawPtrOf(a, try i32T(a), true));
+    const read_print = try exprStmt(a, try builtinExpr(a, "@print_i", &.{
+        try castExpr(a, try unaryExpr(a, .deref, try ident(a, "p2")), try named(a, "i64")),
+    }));
+    const unsafe_body = try mkBlock(a, &.{
+        try letStmt(a, "p", try rawPtrOf(a, try i32T(a), true), p_cast, false),
+        write_stmt,
+        try letStmt(a, "q", try rawPtrOf(a, try named(a, "u8"), true), q_cast, false),
+        try letStmt(a, "p2", try rawPtrOf(a, try i32T(a), true), p2_cast, false),
+        read_print,
+    }, null);
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "x", try i32T(a), try intLit(a, 1), true),
+        try exprStmt(a, try unsafeBlockExpr(a, unsafe_body)),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) }});
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0701 raw pointer write outside unsafe" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const write_fn = try fnDecl(a, "write", &.{paramDecl("p", try rawPtrOf(a, try i32T(a), true))}, null, try mkBlock(a, &.{
+        try assignStmt(a, try unaryExpr(a, .deref, try ident(a, "p")), try intLit(a, 1)),
+    }, null));
+    var file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = write_fn }});
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0701", 1);
+}
+
+test "positive: [*]u8 as *mut T + write/read inside unsafe (channel temp buffer)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const alloc_call = try builtinExpr(a, "@alloc", &.{try ident(a, "n")});
+    const catch_alloc = try catchExpr(a, alloc_call, "e", try blockExpr(a, try mkBlock(a, &.{try returnStmt(a, null)}, null)));
+    const cast = try castExpr(a, try ident(a, "buf"), try rawPtrOf(a, try i32T(a), true));
+    const unsafe_body = try mkBlock(a, &.{
+        try letStmt(a, "p", try rawPtrOf(a, try i32T(a), true), cast, false),
+        try assignStmt(a, try unaryExpr(a, .deref, try ident(a, "p")), try intLit(a, 7)),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{
+            try castExpr(a, try unaryExpr(a, .deref, try ident(a, "p")), try named(a, "i64")),
+        })),
+    }, null);
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "n", null, try builtinExprT(a, "@sizeOf", try i32T(a), &.{}), false),
+        try letStmt(a, "buf", null, catch_alloc, false),
+        try exprStmt(a, try unsafeBlockExpr(a, unsafe_body)),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), main_body) }});
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0701 [*]u8 as *mut T cast outside unsafe" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const alloc_call = try builtinExpr(a, "@alloc", &.{try ident(a, "n")});
+    const catch_alloc = try catchExpr(a, alloc_call, "e", try blockExpr(a, try mkBlock(a, &.{try returnStmt(a, null)}, null)));
+    const cast = try castExpr(a, try ident(a, "buf"), try rawPtrOf(a, try i32T(a), true));
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "n", null, try builtinExprT(a, "@sizeOf", try i32T(a), &.{}), false),
+        try letStmt(a, "buf", null, catch_alloc, false),
+        try letStmt(a, "p", try rawPtrOf(a, try i32T(a), true), cast, false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), main_body) }});
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0701", 1);
+}
+
+test "positive: @sizeOf(T) in generic fn and generic fn returns !Channel<T>" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const channel = try structDeclEx(a, .class, "Channel", &.{
+        fieldDecl(a, "handle", try named(a, "u64")),
+        fieldDecl(a, "cap", try named(a, "usize")),
+    }, &.{});
+    channel.generics = try a.dupe(ast.GenericParam, &.{genericParam("T", &.{})});
+    const body = try mkBlock(a, &.{
+        try letStmt(a, "n", null, try builtinExprT(a, "@sizeOf", try named(a, "T"), &.{}), false),
+        try returnStmt(a, try structInitExpr(a, "Channel", &.{
+            try fieldInit(a, "handle", try intLit(a, 0)),
+            try fieldInit(a, "cap", try ident(a, "cap")),
+        })),
+    }, null);
+    const channel_new = try genericFnDecl(a, "channel_new", &.{genericParam("T", &.{})}, &.{paramDecl("cap", try named(a, "usize"))}, try errOf(a, try namedArgs(a, "Channel", &.{try named(a, "T")})), body);
+    const call = try callExprT(a, try ident(a, "channel_new"), &.{try i32T(a)}, &.{try intLit(a, 2)});
+    const catch_call = try catchExpr(a, call, "e", try blockExpr(a, try mkBlock(a, &.{try returnStmt(a, null)}, null)));
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "ch", null, catch_call, false),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{
+            try castExpr(a, try fieldExpr(a, try ident(a, "ch"), "handle"), try named(a, "i64")),
+        })),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = channel },
+        .{ .fn_decl = channel_new },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, try errOf(a, try named(a, "void")), main_body) },
+    });
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expect(prog.aggregates.contains("Channel$i32"));
+    try testing.expect(prog.fn_sigs.contains("channel_new$i32"));
+    try testing.expectEqualStrings("channel_new$i32", prog.mangledCall(call).?);
+    try testing.expectEqualStrings("Channel$i32", ctx.describe(prog.typeOf(catch_call)));
+}
+
+
+test "positive: generic aggregate method bodies see later-declared top-level symbols" {
+    // Reproduces the cross-module ordering bug (RFC-0010 std/channel.z): the
+    // first function's *signature* mentions Channel<i32>, which eager-cloned the
+    // generic methods; their bodies reference externs/helpers/consts declared
+    // later in the merged file. Body checking must be deferred until all
+    // top-level declarations are collected.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const zrt_send = try fnDeclEx(a, "zrt_chan_send", &.{paramDecl("handle", try named(a, "u64"))}, try i32T(a), null, .public, &.{}, &.{});
+    zrt_send.is_extern = true;
+    const class_decl = try structDeclEx(a, .class, "Channel", &.{fieldDecl(a, "handle", try named(a, "u64"))}, &.{
+        try fnDeclEx(a, "send", &.{
+            selfParam(try refOf(a, try namedArgs(a, "Channel", &.{try named(a, "T")}), false)),
+            paramDecl("v", try i32T(a)),
+        }, null, try mkBlock(a, &.{
+            try letStmt(a, "code", null, try callExpr(a, try ident(a, "zrt_chan_send"), &.{try fieldExpr(a, try selfRef(a), "handle")}), false),
+            try letStmt(a, "ok", null, try callExpr(a, try ident(a, "code_is"), &.{ try ident(a, "code"), try ident(a, "FLAG") }), false),
+        }, null), .public, &.{}, &.{}),
+    });
+    class_decl.generics = try a.dupe(ast.GenericParam, &.{genericParam("T", &.{})});
+    const const_decl = try constDecl(a, "FLAG", try named(a, "u32"), try intLit(a, 5));
+    const code_is = try fnDeclEx(a, "code_is", &.{
+        paramDecl("code", try i32T(a)),
+        paramDecl("want", try named(a, "u32")),
+    }, try named(a, "bool"), try mkBlock(a, &.{
+        try returnStmt(a, try binaryExpr(a, .eq, try castExpr(a, try ident(a, "code"), try named(a, "u32")), try ident(a, "want"))),
+    }, null), .public, &.{}, &.{});
+    const use_fn = try fnDeclEx(a, "use_channel", &.{paramDecl("ch", try refOf(a, try namedArgs(a, "Channel", &.{try i32T(a)}), false))}, null, try mkBlock(a, &.{
+        try exprStmt(a, try callExpr(a, try fieldExpr(a, try ident(a, "ch"), "send"), &.{try intLit(a, 1)})),
+    }, null), .private, &.{}, &.{});
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = use_fn },
+        .{ .struct_decl = class_decl },
+        .{ .fn_decl = zrt_send },
+        .{ .const_decl = const_decl },
+        .{ .fn_decl = code_is },
+    });
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expect(prog.fn_sigs.contains("Channel$i32.send"));
+}
+
+test "positive: `let _ = ...` discards and may repeat" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const side = try fnDecl(a, "side", &.{paramDecl("x", try i32T(a))}, try i32T(a), try mkBlock(a, &.{try returnStmt(a, try ident(a, "x"))}, null));
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "_", null, try callExpr(a, try ident(a, "side"), &.{try intLit(a, 1)}), false),
+        try letStmt(a, "_", null, try callExpr(a, try ident(a, "side"), &.{try intLit(a, 2)}), false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = side },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "borrow liveness: nested borrow in a let initializer stays statement-scoped" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b_decl = try structDeclEx(a, .class, "B", &.{fieldDecl(a, "value", try i32T(a))}, &.{});
+    const take = try fnDecl(a, "take", &.{paramDecl("b", try refOf(a, try named(a, "B"), false))}, try i32T(a), try mkBlock(a, &.{
+        try returnStmt(a, try fieldExpr(a, try ident(a, "b"), "value")),
+    }, null));
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "b", null, try structInitExpr(a, "B", &.{try fieldInit(a, "value", try intLit(a, 1))}), true),
+        try letStmt(a, "ok", null, try callExpr(a, try ident(a, "take"), &.{try unaryExpr(a, .addr_of, try ident(a, "b"))}), false),
+        try assignStmt(a, try fieldExpr(a, try ident(a, "b"), "value"), try intLit(a, 2)),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try ident(a, "ok"), try named(a, "i64"))})),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = b_decl },
+        .{ .fn_decl = take },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "infer generic aggregate args through &Channel<T> parameters" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const channel = try structDeclEx(a, .class, "Channel", &.{fieldDecl(a, "handle", try named(a, "u64"))}, &.{});
+    channel.generics = try a.dupe(ast.GenericParam, &.{genericParam("T", &.{})});
+    const sum2 = try genericFnDecl(a, "sum2", &.{genericParam("T", &.{})}, &.{
+        paramDecl("x", try refOf(a, try namedArgs(a, "Channel", &.{try named(a, "T")}), false)),
+        paramDecl("y", try refOf(a, try namedArgs(a, "Channel", &.{try named(a, "T")}), false)),
+    }, try i32T(a), try mkBlock(a, &.{try returnStmt(a, try intLit(a, 0))}, null));
+    const init_a = try structInitExpr(a, "Channel", &.{try fieldInit(a, "handle", try intLit(a, 1))});
+    const init_b = try structInitExpr(a, "Channel", &.{try fieldInit(a, "handle", try intLit(a, 2))});
+    const call = try callExpr(a, try ident(a, "sum2"), &.{
+        try unaryExpr(a, .addr_of, try ident(a, "a")),
+        try unaryExpr(a, .addr_of, try ident(a, "b")),
+    });
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "a", try namedArgs(a, "Channel", &.{try i32T(a)}), init_a, false),
+        try letStmt(a, "b", try namedArgs(a, "Channel", &.{try i32T(a)}), init_b, false),
+        try letStmt(a, "s", null, call, false),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try ident(a, "s"), try named(a, "i64"))})),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .struct_decl = channel },
+        .{ .fn_decl = sum2 },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) },
+    });
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expect(prog.fn_sigs.contains("sum2$i32"));
+    try testing.expectEqualStrings("sum2$i32", prog.mangledCall(call).?);
 }

@@ -536,9 +536,35 @@ scope {
 6. 同步原语：`std.sync.AtomicI32/AtomicI64`（SeqCst）、`Mutex`/`Condvar`（显式
    `defer m.unlock();`，无隐式析构）；`std.concurrency.thread_id()`。
 7. **v1 过渡实现**：每个 `spawn` = 一个 OS 线程（上限 256，超限返回错误码），非 §10.2 目标的
-   异步 I/O + 线程池模型（M3 替换）；无 `Send/Sync` 静态检查；无 Channel/select/背压（M2-9b）。
+   异步 I/O + 线程池模型（M3 替换）；无 `Send/Sync` 静态检查。
 8. 已知注意：`let a = new_atomic_i32(0); a.add(1);` 不会回写（`let` 局部共享借用会复制；
    原子变量请用 `var` 或通过 `&AtomicI32` 传递）；本语言无一元 `!` 运算符（用 `if (b) {} else {}`）。
+
+### 10.5.1 有界通道与背压（M2-9b，RFC-0010）
+
+```z
+import std.channel;
+
+var ch = channel_new<i32>(2) catch { return; };   // cap=2，有界
+defer ch.free();
+
+scope {
+    spawn producer(ch, 0);      // 满时 send 阻塞（背压）
+    spawn consumer(ch);         // 空时 recv 阻塞；cancel 后返回 .cancelled
+}
+```
+
+- `Channel<T>`：`send/recv`（阻塞）、`try_send/try_recv`（`.would_block`）、`close`、
+  `len/capacity`、`free`；容量 ≥1，**不提供无界通道**（§10.4.2）。
+- **关闭语义**：`close` 后 `send` → `.closed`；`recv` 先排空缓冲再 `.closed`。
+- **取消响应**：阻塞中的 `send/recv/select2` 在 scope 取消后返回 `.cancelled`
+  （运行时 10ms 定时片轮询取消标志，延迟 ≤10ms）。
+- **select2**：`select2_recv(a, b)` 显式优先级（先 a 后 b），返回 0/1；数据优先于关闭（RFC-0010）。
+- **所有权**：`send` 按字节复制入通道（非 Copy 值在调用点移动）；`recv` 把所有权交给接收方；
+  通道**不做元素 Drop**（§4.2.5），含堆所有权的消息类型需显式 `defer` 释放（M3 提供 Owned 消息类型）。
+- `free` 为单所有者语义：必须所有生产者/消费者 join 之后调用。
+- 错误集 `ChannelError { closed, cancelled, would_block, invalid }`；M2 错误变体名**全局唯一**，
+  `std.concurrency.check_cancelled()` 使用推断错误集复用同一 `.cancelled` 变体（不重复声明）。
 
 ## 11. 模块与可见性
 

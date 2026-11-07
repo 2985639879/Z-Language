@@ -1,4 +1,4 @@
-# M1 → M2-9a 交付报告 — 可运行的 Z 工具链
+# M1 → M2-9b 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
@@ -13,6 +13,7 @@
 - M2-7 变更：单态化预算 E0510 + 代码体积门禁 `benchmarks/code_size`（§5.4）
 - M2-8 变更：包管理最小闭环 `z pkg`（[RFC-0008](../rfcs/rfc-0008-package-manager.md)），离线路径依赖/锁文件/SBOM/跨包 import
 - M2-9a 变更：结构化并发 v1（[RFC-0009](../rfcs/rfc-0009-structured-concurrency.md)）：scope/spawn/detach/取消/原子与锁运行时
+- M2-9b 变更：有界通道/select2/背压/关闭语义（[RFC-0010](../rfcs/rfc-0010-channels-backpressure.md)）
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -26,7 +27,7 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1122 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1143 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 正向端到端 | `sh tests/run.sh` | **19/19**，stdout 与 `.expected` 逐字节一致 |
@@ -139,6 +140,19 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   体积 +13.9%（C lines 不变）已评审重基线。
 - 限制（诚实）：每 spawn 一 OS 线程（非 §10.2 目标模型）、无 Send/Sync 静态检查、无
   Channel/select/背压/async（下一轮/ M3）。
+
+## 4.11 M2-9b 有界通道与背压（§10.1.3 / §10.4）
+
+- runtime：环形缓冲 + mutex/condvar 通道；`send/recv` 阻塞（10ms 片轮询取消）、`try_*`、
+  `close`（先排空再 `.closed`）、`select2`（a 优先，数据优先于关闭）、`now_ns/sleep_ns`；
+  错误码 CHAN_CLOSED/WOULD_BLOCK/CHAN_INVALID；C 自测 **220 checks / 0 failures**。
+- std/channel.z（`#![unsafe]`）：泛型 `Channel<T>`、`channel_new<T>`、`select2_recv<T>`、
+  `ChannelError`；@alloc/@sizeOf + unsafe 指针零拷贝传递元素。
+- checker 支撑：deref lvalue 写穿、pointer→raw cast E0701 门禁统一、跨模块泛型聚合方法体延迟检查、
+  `let _`、let 初始化器嵌套借用语句级、`&Channel<T>` 推断。
+- e2e `channels.z`：背压/try/close/select2/取消/E0607 共存；16 行确定性输出，3 次 sha256 一致。
+- E0607 裁决：错误变体名全局唯一（不改 ABI）；std.concurrency 用推断集复用 `.cancelled`。
+- 限制：无 select 语法/动态通道集合/无界通道、通道不做元素 Drop、free 单所有者、取消 ≤10ms。
 
 ## 5. 已实现 / 未实现（摘要）
 

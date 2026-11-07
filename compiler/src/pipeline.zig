@@ -1824,3 +1824,33 @@ test "pipeline: RFC-0008 real z.pkg + z.lock cross-package fixture (pkg manager 
     });
     try std.testing.expect(bin3.len != 0);
 }
+
+test "pipeline: RFC-0010 channels e2e — stdlib Channel<T> producer/consumer deterministic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("std/channel.z", .{}) catch return error.SkipZigTest;
+    std.fs.cwd().access("tests/cases/channels.z", .{}) catch return error.SkipZigTest;
+    std.fs.cwd().access("tests/cases/channels.expected", .{}) catch return error.SkipZigTest;
+    const hdr = std.fs.cwd().readFileAlloc(alloc, "runtime/zrt.h", 4 * 1024 * 1024) catch return error.SkipZigTest;
+    if (std.mem.indexOf(u8, hdr, "zrt_chan_new") == null) return error.SkipZigTest;
+
+    const expected = try std.fs.cwd().readFileAlloc(alloc, "tests/cases/channels.expected", 1024 * 1024);
+    const bin = try build(alloc, .{
+        .input = "tests/cases/channels.z",
+        .output = "/tmp/z_pipeline_channels",
+        .optimize = .Debug,
+    });
+    // Deterministic: 3 identical runs (channels + scope cancellation are joined).
+    var run_no: u32 = 0;
+    while (run_no < 3) : (run_no += 1) {
+        const run = try std.process.Child.run(.{
+            .allocator = alloc,
+            .argv = &[_][]const u8{bin},
+            .max_output_bytes = 1024 * 1024,
+        });
+        try std.testing.expectEqualStrings(expected, run.stdout);
+    }
+}
