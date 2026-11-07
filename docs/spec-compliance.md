@@ -42,7 +42,7 @@
 | §7.4 | 按需引用 | 🟡 | `pipeline` 只生成可达函数/类型（惰性代码生成）；平台专属 `z check` 矩阵与二进制体积基准 M2 |
 | §8.1–8.2 | 性能规范/文本搜索 | 🟡 | 无基准不优化规则已执行；SIMD 2–4 字节路径 + naive 参考 + 差分/基准；验收目标 5×/10–20× 待基准实测填表 |
 | §8.3 | 编译器自身算法 | 🟡 | lexer 线性扫描（SIMD 快路径 M2）、parser 错误恢复、安全检查保留；SSA/寄存器分配/增量编译 M2+ |
-| §8.4 | 安全检查消除 | 🟡 | for-in/while 归纳 BCE、常量索引、切片合并、重复去重、字面量折叠、值域溢出证明、循环不变式、cold panic、**M2-14 守卫感知 BCE + LICM-lite（`if/while` 条件事实、偏移、`@len` 提升）**；消融 `--ablate-checks` 仅研究；**开销目标未达标（M2-15 方法学 v2，手写 C 基线）**：avg +22.24%（≤5% ✗）、worst +59.98%（≤8% ✗）、hotspot k_string_scan +8.49%（≤3% ✗）；差距归因为**真实检查开销**（内联边界/checked 算术 helper；ablated 相对手写 C 仅 +3.64% 底噪），3 次重跑结论一致；剩余优化见 safety-checks §8 |
+| §8.4 | 安全检查消除 | 🟡 | for-in/while 归纳 BCE、常量索引、切片合并、重复去重、字面量折叠、值域溢出证明、循环不变式、cold panic、**M2-14 守卫感知 BCE + LICM-lite（`if/while` 条件事实、偏移、`@len` 提升）**；消融 `--ablate-checks` 仅研究；**开销目标仍未达标（M2-16，手写 C 基线）**：M2-15 avg +22.24% → **M2-16 avg +10.88%**（≤5% ✗）、worst +30.05%（≤8% ✗）、hotspot k_string_scan +12.67%（≤3% ✗）；M2-16 索引元素值域进入累加器证明，平均开销降约 51%（k_array_sum +59.98%→−3.00%）；剩余差距为真实检查开销（ablated 底噪 +2.99%）；剩余优化见 safety-checks §8 |
 | §9 | 内存优化 | 🟡 | 显式分配器、Arena（Z 实现）、无隐藏全局分配器；分配速率门禁 M2 |
 | §10 | 并发与后端 | 🟡 | M2-9a 结构化并发（`scope`/`spawn`/`detach`/取消/E0710–E0714/std.sync）、M2-9b 有界通道 `Channel<T>`/`select2`/关闭/背压/取消、M2-10 HTTP 服务端（有界池+背压+超时+优雅停止）、M2-11 可观测性（结构化日志/指标 Prometheus/请求追踪，RFC-0012）；`select` 语法/异步 I/O/线程池/C10K 门禁/OTLP = M3 |
 | §11.1 | `.zui` | 🟡 | 解析/`z fmt` 大括号块式/属性顺序/`z ui dump`/`emit-z` 编译期转换；UI 运行时与 Win32 后端 M2 |
@@ -327,3 +327,15 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
   强制 32B 对齐后三变体函数起点 %32=0（证据见 safety-checks §8）。
 - 剩余优化（M3）：数据相关累加器/通用区间分析、完整 LICM、CheckedSlice、跨块 CSE；
   quick 模式仅 smoke、不作达标结论。
+
+## 附 18：M2-16（2026-11-06）— §8.4 checked 算术消除（最终优化）
+
+- codegen：索引结果的元素类型值域（`TEXT[i]` 恒 `u8` 0..255 等）进入值域分析，使已证明范围内的
+  `sum += xs[i]` / 归纳计数器算术生成**未检查** C 算术；无法证明处仍 checked（负向测试确认语义不变）。
+- 最终 v2（手写 C 基线，同旗标/同 runtime/交错 11 轮/checksum 硬校验）：
+  safe vs 手写 C = k_array_sum −3.00%、k_matrix +19.92%、k_string_scan +12.67%、k_sort −1.08%、
+  k_struct_loop +30.05%、k_sieve +6.75% → **avg +10.88% / worst +30.05% / hotspot +12.67%**；
+  目标 5%/8%/3% **仍未达标**，但较 M2-15（+22.24%/+59.98%/+8.49%）平均开销降约 51%。
+- ablated vs 手写 C avg +2.99%（底噪）→ 剩余为真实检查开销（inline check + checked 算术）。
+- 回归：`zig build test` rc=0（1180 项）、`tests/run.sh` 27/27+42/42、code_size PASS、
+  HTTP/obs/testing/stdlib_extra/pkg 门禁不变；safety v2 exit 0。

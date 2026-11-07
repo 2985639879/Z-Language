@@ -4075,8 +4075,13 @@ const Self = struct {
         if (objv.rmin) |lo| {
             v.rmin = lo;
             v.rmax = objv.rmax;
+            v.range_stable = objv.range_stable;
+        } else if (intTyRange(v.ty)) |tr| {
+            // Element type bounds are invariant: `TEXT[i]` (u8) is always 0..255.
+            v.rmin = tr.min;
+            v.rmax = tr.max;
+            v.range_stable = true;
         }
-        v.range_stable = objv.range_stable;
         v.field_ranges = objv.field_ranges;
         return v;
     }
@@ -6850,6 +6855,10 @@ const TestBuilder = struct {
         return p;
     }
 
+    fn arrayLitExpr(self: *TestBuilder, elem_ty: *ast.TypeRef, elems: []const *ast.Expr) *ast.Expr {
+        return self.e(.{ .array_lit = .{ .ty = self.arrayTy(@intCast(elems.len), elem_ty), .elems = elems, .span = .{} } });
+    }
+
     fn sliceTy(self: *TestBuilder, elem: *ast.TypeRef) *ast.TypeRef {
         const p = self.alloc.create(ast.TypeRef) catch unreachable;
         p.* = .{ .slice = elem };
@@ -9568,4 +9577,60 @@ test "codegen: §8.4 LICM-lite — invariant @len hoisted out of loops (and not 
         try testing.expect(std.mem.indexOf(u8, r, "while ((i) < (((size_t)(xs).len)))") != null);
     }
     try t.compileRunFiles(c, "", &[_][]const u8{"void probe(void) {}"});
+}
+
+
+test "codegen: §8.4 M2-16 checked-arithmetic elimination — in-range loops vs unknown ranges" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const i32t = t.namedTy("i32");
+    const uszt = t.namedTy("usize");
+    const probe = t.fnDeclPtr("probe_i32", &[_]ast.Param{}, i32t, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    probe.is_extern = true;
+    probe.body = null;
+    // fn sum4() -> i32 { let xs = [4]i32{1,2,3,4}; var sum: i32 = 0; var i: usize = 0;
+    //                     while (i < 4) { sum += xs[i]; i += 1; } return sum; }
+    const arr = t.arrayLitExpr(i32t, &[_]*ast.Expr{ t.intLit("1"), t.intLit("2"), t.intLit("3"), t.intLit("4") });
+    const inner = t.block(&[_]*ast.Stmt{
+        t.assignStmt(t.ident("sum"), .add, t.index(t.ident("xs"), t.ident("i"))),
+        t.assignStmt(t.ident("i"), .add, t.intLit("1")),
+    }, null);
+    const sum4 = t.fnDeclPtr("sum4", &[_]ast.Param{}, i32t, t.block(&[_]*ast.Stmt{
+        t.letStmt("xs", t.arrayTy(4, i32t), arr, false),
+        t.letStmt("sum", i32t, t.intLit("0"), true),
+        t.letStmt("i", uszt, t.intLit("0"), true),
+        t.whileStmt(t.binary(.lt, t.ident("i"), t.intLit("4")), inner),
+        t.retStmt(t.ident("sum")),
+    }, null), &[_][]const u8{});
+    // Negative: unknown loop bound + unknown value range -> checked adds must stay.
+    // fn unknown(n: usize) -> i32 { var acc: i32 = 0; var i: usize = 0;
+    //     while (i < n) { acc += probe_i32(); i += 1; } return acc; }
+    const unk_inner = t.block(&[_]*ast.Stmt{
+        t.assignStmt(t.ident("acc"), .add, t.call(t.ident("probe_i32"), &[_]*ast.Expr{})),
+        t.assignStmt(t.ident("i"), .add, t.intLit("1")),
+    }, null);
+    const unknown = t.fnDeclPtr("unknown", &[_]ast.Param{.{ .name = "n", .ty = uszt, .span = .{} }}, i32t,
+        t.block(&[_]*ast.Stmt{
+            t.letStmt("acc", i32t, t.intLit("0"), true),
+            t.letStmt("i", uszt, t.intLit("0"), true),
+            t.whileStmt(t.binary(.lt, t.ident("i"), t.ident("n")), unk_inner),
+            t.retStmt(t.ident("acc")),
+        }, null), &[_][]const u8{});
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")), t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    const c = try t.emitProgram(t.file(&[_]ast.Item{
+        .{ .fn_decl = probe },
+        .{ .fn_decl = sum4 },
+        .{ .fn_decl = unknown },
+        .{ .fn_decl = main },
+    }));
+    const sum_r = testRegion(c, "int32_t z_sum4(void) {") orelse return error.TestUnexpectedResult;
+    // In-range accumulator and induction counter: plain C arithmetic.
+    try testing.expect(std.mem.indexOf(u8, sum_r, "sum += ") != null);
+    try testing.expect(std.mem.indexOf(u8, sum_r, "zrt_add_i32") == null);
+    try testing.expect(std.mem.indexOf(u8, sum_r, "zrt_add_u64") == null);
+    const unk_r = testRegion(c, "int32_t z_unknown(size_t n) {") orelse return error.TestUnexpectedResult;
+    // Unknown bound/unknown value range: keep checked arithmetic (no semantic loss).
+    try testing.expect(std.mem.indexOf(u8, unk_r, "zrt_add_i32") != null);
+    try t.compileRunFiles(c, "", &[_][]const u8{"int probe_i32(void) { return 1; }"});
 }

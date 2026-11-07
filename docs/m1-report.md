@@ -19,7 +19,8 @@
 - M2-12 变更：测试框架扩展（[RFC-0013](../rfcs/rfc-0013-testing-framework.md)）属性/基准/过滤/断言库
 - M2-13 变更：标准库扩展（[RFC-0014](../rfcs/rfc-0014-stdlib-expansion.md)）集合/JSON/时间/编码/随机/进程/文件
 - M2-14 变更：§8.4 守卫感知边界消除 + LICM-lite + 基准独立复核（开销目标仍未达标，已定位 A/B 方法学缺陷）
-- M2-15 变更：§8.4 测量方法学 v2（手写 C 基线 + 同旗标），最终实测 avg +22.24%/worst +59.98%/hotspot +8.49%，**仍未达标**（真实检查开销，非布局噪声）
+- M2-15 变更：§8.4 测量方法学 v2（手写 C 基线 + 同旗标），实测 avg +22.24%/worst +59.98%/hotspot +8.49%，**仍未达标**（真实检查开销，非布局噪声）
+- M2-16 变更：§8.4 checked 算术消除（索引元素值域→累加器证明），avg 降至 **+10.88%**/worst +30.05%/hotspot +12.67%，仍达标但平均开销较 M2-15 降约 51%
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -33,7 +34,7 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1178 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1180 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 运行时并发/通道/OS | `runtime/test_zrt_concurrency.c` | 274 checks, 0 failures |
@@ -232,6 +233,19 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   三变体函数起点 %32=0。
 - 剩余优化（M3）：数据相关累加器/通用区间分析、完整 LICM、CheckedSlice、跨块 CSE。
 - 文档：[`compliance-report.md`](compliance-report.md) §4 为最终结论与剩余清单。
+
+## 4.18 M2-16 §8.4 checked 算术消除（最终优化，§8.4）
+
+- codegen：索引元素类型值域（`TEXT[i]` 恒 u8 0..255 等）进入累加器/归纳变量值域证明，
+  已证明范围内 `sum += xs[i]`/`i += 1` 生成未检查 C 算术；无法证明处保留 checked（负向语义不变）。
+- v2 最终（手写 C 基线）safe vs hand：k_array_sum **−3.00%**、k_matrix +19.92%、
+  k_string_scan +12.67%、k_sort −1.08%、k_struct_loop +30.05%、k_sieve +6.75% →
+  **avg +10.88% / worst +30.05% / hotspot +12.67%**；目标 5%/8%/3% 仍未达标，
+  但平均开销较 M2-15（+22.24%）**降约 51%**（k_array_sum +59.98%→−3.00%）。
+- ablated vs hand avg +2.99%（底噪）→ 剩余为真实检查开销；剩余优化（M3）：通用区间分析/
+  完整 LICM/CheckedSlice/跨块 CSE、手写 C 基线入 CI 门禁。
+- 回归：`zig build test` rc=0（1180）、run.sh 27/27+42/42、code_size PASS、HTTP/obs/testing/
+  stdlib_extra/pkg 不变；safety v2 exit 0。
 
 ## 5. 已实现 / 未实现（摘要）
 
