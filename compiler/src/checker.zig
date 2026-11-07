@@ -766,18 +766,31 @@ const Checker = struct {
                     return self.t_unknown;
                 }
                 if (std.mem.startsWith(u8, n.name, "dyn ")) {
-                    const iface_name = n.name["dyn ".len..];
-                    if (!self.prog.interfaces.contains(iface_name)) {
-                        try self.errf("E0201", span, "unknown interface '{s}' in `{s}`", .{ iface_name, n.name });
-                        return self.t_unknown;
+                    const base = n.name["dyn ".len..];
+                    var iface_name: []const u8 = base;
+                    if (n.args.len > 0) {
+                        // RFC-0019: `dyn Container<i32>` -> dyn Container$i32.
+                        iface_name = (try self.instantiateGenericInterface(base, n.args, span)) orelse return self.t_unknown;
+                    } else {
+                        if (self.iface_decls.get(base)) |d| {
+                            if (d.generics.len > 0) {
+                                try self.errf("E0500", span, "generic interface '{s}' requires type arguments in `dyn {s}<...>`", .{ base, base });
+                                return self.t_unknown;
+                            }
+                        }
+                        if (!self.prog.interfaces.contains(iface_name)) {
+                            try self.errf("E0201", span, "unknown interface '{s}' in `{s}`", .{ base, n.name });
+                            return self.t_unknown;
+                        }
                     }
-                    // RFC-0006: record for on-demand vtable generation (§7.4).
+                    // RFC-0006/0019: record for on-demand vtable generation (§7.4).
                     try self.prog.dyn_interfaces.put(iface_name, {});
                     if (!self.dyn_checked.contains(iface_name)) {
                         try self.dyn_checked.put(iface_name, {});
                         try self.checkInterfaceDynUsable(iface_name, span);
                     }
-                    return self.ctx.add(.{ .named = n.name });
+                    const dirty = try std.fmt.allocPrint(self.alloc, "dyn {s}", .{iface_name});
+                    return self.ctx.add(.{ .named = dirty });
                 }
                 if (self.prim_map.get(n.name)) |id| {
                     if (n.args.len != 0) {
@@ -788,7 +801,13 @@ const Checker = struct {
                 if (std.mem.indexOfScalar(u8, n.name, '.')) |dot| {
                     return self.resolveQualifiedType(n.name[0..dot], n.name[dot + 1 ..], n.args, span);
                 }
-                if (n.args.len > 0) return self.instantiateGenericAggregate(n.name, n.args, span);
+                if (n.args.len > 0) {
+                    if (self.iface_decls.contains(n.name)) {
+                        const inst = (try self.instantiateGenericInterface(n.name, n.args, span)) orelse return self.t_unknown;
+                        return self.ctx.add(.{ .named = inst });
+                    }
+                    return self.instantiateGenericAggregate(n.name, n.args, span);
+                }
                 if (self.isUserTypeName(n.name)) {
                     if (self.isGenericTypeName(n.name)) {
                         try self.errf("E0500", span, "generic type '{s}' requires type arguments; write '{s}<T>'", .{ n.name, n.name });
@@ -868,7 +887,8 @@ const Checker = struct {
     fn isUserTypeName(self: *Checker, name: []const u8) bool {
         return self.prog.aggregates.contains(name) or
             self.prog.enums.contains(name) or
-            self.prog.interfaces.contains(name);
+            self.prog.interfaces.contains(name) or
+            self.iface_decls.contains(name);
     }
 
     fn errorSetInfo(self: *Checker, name: []const u8) ?*types.ErrorSetInfo {
@@ -881,7 +901,13 @@ const Checker = struct {
             return self.t_unknown;
         };
         try self.checkExternalVisibility(name, span, module);
-        if (args.len > 0) return self.instantiateGenericAggregate(name, args, span);
+        if (args.len > 0) {
+            if (self.iface_decls.contains(name)) {
+                const inst = (try self.instantiateGenericInterface(name, args, span)) orelse return types.unknown_type;
+                return self.ctx.add(.{ .named = inst });
+            }
+            return self.instantiateGenericAggregate(name, args, span);
+        }
         if (self.isUserTypeName(name)) {
             if (self.isGenericTypeName(name)) {
                 try self.errf("E0500", span, "generic type '{s}' requires type arguments; write '{s}<T>'", .{ name, name });
@@ -981,6 +1007,7 @@ const Checker = struct {
     fn genericTypeParams(self: *Checker, name: []const u8) ?[]const ast.GenericParam {
         if (self.agg_decls.get(name)) |d| return d.generics;
         if (self.enum_decls.get(name)) |d| return d.generics;
+        if (self.iface_decls.get(name)) |d| return d.generics;
         return null;
     }
 
@@ -1142,6 +1169,65 @@ const Checker = struct {
     fn recordComptimeValues(self: *Checker, mangled: []const u8, values: []const u64) !void {
         if (values.len == 0) return;
         try self.comptime_inst_values.put(mangled, try self.alloc.dupe(u64, values));
+    }
+
+    /// Instantiate a generic interface (RFC-0019): clone its method signatures
+    /// with the type parameters substituted (Self preserved), register the
+    /// instance in Program.interfaces and return its mangled name.
+    fn instantiateGenericInterface(self: *Checker, base_name: []const u8, arg_refs: []const *ast.TypeRef, span: Span) !?[]const u8 {
+        const decl = self.iface_decls.get(base_name) orelse {
+            if (self.prog.interfaces.contains(base_name)) {
+                try self.errf("E0500", span, "interface '{s}' is not generic and does not take type arguments", .{base_name});
+            } else {
+                try self.errf("E0201", span, "unknown interface '{s}'", .{base_name});
+            }
+            return null;
+        };
+        if (decl.generics.len == 0) {
+            if (arg_refs.len > 0) {
+                try self.errf("E0500", span, "interface '{s}' is not generic and does not take type arguments", .{base_name});
+                return null;
+            }
+            return base_name;
+        }
+        const args = (try self.resolveGenericArgs(base_name, decl.generics, arg_refs, span)) orelse return null;
+        const mangled = args.mangled;
+        if (self.prog.interfaces.contains(mangled)) return mangled; // dedupe
+        try self.checkGenericArgConstraints(decl.generics, args, span, base_name);
+        const arg_refs2 = self.genericArgRefs(args.order, span, base_name) catch return null;
+        var param_names = std.ArrayList([]const u8).init(self.alloc);
+        defer param_names.deinit();
+        for (decl.generics) |g| try param_names.append(g.name);
+        var env = instantiate.Env.init(self.alloc, param_names.items, arg_refs2);
+        var value_env = try self.comptimeEnvFor(decl.generics, args.values);
+        defer value_env.deinit();
+        const saved_ct = self.active_comptime;
+        self.active_comptime = &value_env;
+        defer self.active_comptime = saved_ct;
+
+        const info = try self.alloc.create(types.InterfaceInfo);
+        info.* = .{ .name = mangled, .methods = std.StringHashMap(*const ast.FnDecl).init(self.alloc), .method_names = &.{} };
+        var names = std.ArrayList([]const u8).init(self.alloc);
+        defer names.deinit();
+        for (decl.methods) |m| {
+            if (info.methods.contains(m.name)) {
+                try self.errf("E0201", m.span, "duplicate interface method '{s}' in '{s}'", .{ m.name, mangled });
+                continue;
+            }
+            if (m.generics.len > 0) {
+                try self.errf("E0500", m.span, "generic interface methods are not supported yet (M2-7)", .{});
+                continue;
+            }
+            // Keep the source method name on the clone: it is used for impl
+            // conformance matching and dyn lookup; signatures are built with a
+            // per-callsite key separately.
+            const mclone = try env.fnDecl(m, m.name);
+            try info.methods.put(m.name, mclone);
+            try names.append(m.name);
+        }
+        info.method_names = try names.toOwnedSlice();
+        try self.prog.interfaces.put(mangled, info);
+        return mangled;
     }
 
     /// Instantiate a generic struct/class/enum (RFC-0005): clone via
@@ -1803,9 +1889,13 @@ const Checker = struct {
                     continue;
                 }
                 try self.visibility.put(decl.name, decl.visibility);
-                const info = try self.alloc.create(types.InterfaceInfo);
-                info.* = .{ .name = decl.name, .methods = std.StringHashMap(*const ast.FnDecl).init(self.alloc) };
-                try self.prog.interfaces.put(decl.name, info);
+                // RFC-0019: generic interfaces are instantiated on demand; only
+                // concrete instances are registered in Program.interfaces.
+                if (decl.generics.len == 0) {
+                    const info = try self.alloc.create(types.InterfaceInfo);
+                    info.* = .{ .name = decl.name, .methods = std.StringHashMap(*const ast.FnDecl).init(self.alloc) };
+                    try self.prog.interfaces.put(decl.name, info);
+                }
                 try self.iface_decls.put(decl.name, decl);
             },
             else => {},
@@ -1932,6 +2022,9 @@ const Checker = struct {
     }
 
     fn fillInterface(self: *Checker, decl: *const ast.InterfaceDecl) !void {
+        // RFC-0019: generic interface declarations are templates; instances are
+        // cloned on demand by instantiateGenericInterface.
+        if (decl.generics.len > 0) return;
         const info = self.prog.interfaces.get(decl.name) orelse return;
         var names = std.ArrayList([]const u8).init(self.alloc);
         defer names.deinit();
@@ -1953,20 +2046,75 @@ const Checker = struct {
     }
 
     fn fillImpl(self: *Checker, decl: *const ast.ImplDecl) !void {
-        const iface = self.prog.interfaces.get(decl.interface) orelse {
-            try self.errf("E0201", decl.span, "unknown interface '{s}'", .{decl.interface});
-            return;
-        };
-        const agg = self.prog.aggregates.get(decl.target) orelse {
-            try self.errf("E0201", decl.span, "unknown target type '{s}' for impl", .{decl.target});
-            return;
-        };
-        // RFC-0006: at most one impl per (interface, target).
-        if (self.prog.findImpl(decl.interface, decl.target) != null) {
-            try self.errf("E0704", decl.span, "duplicate impl of interface '{s}' for type '{s}'; M2-5 allows only one impl per (interface, type)", .{ decl.interface, decl.target });
+        // RFC-0019: resolve the interface instance (`Container<i32>` -> Container$i32).
+        var iface_name: []const u8 = decl.interface;
+        var iface_info: ?*types.InterfaceInfo = null;
+        if (decl.interface_args.len > 0) {
+            iface_name = (try self.instantiateGenericInterface(decl.interface, decl.interface_args, decl.span)) orelse return;
+            iface_info = self.prog.interfaces.get(iface_name);
+            if (iface_info == null) return;
+        } else {
+            if (self.iface_decls.get(decl.interface)) |d| {
+                if (d.generics.len > 0) {
+                    try self.errf("E0500", decl.span, "generic interface '{s}' requires type arguments in `impl {s}<...> for ...`", .{ decl.interface, decl.interface });
+                    return;
+                }
+            }
+            iface_info = self.prog.interfaces.get(decl.interface) orelse {
+                try self.errf("E0201", decl.span, "unknown interface '{s}'", .{decl.interface});
+                return;
+            };
+        }
+        const iface = iface_info.?;
+
+        // Resolve the target aggregate instance (`for Box<i32>` -> Box$i32).
+        var target_name: []const u8 = decl.target;
+        var target_ty: TypeId = types.unknown_type;
+        var agg: ?*types.AggregateInfo = null;
+        if (decl.target_args.len > 0) {
+            target_ty = try self.instantiateGenericAggregate(decl.target, decl.target_args, decl.span);
+            if (target_ty == types.unknown_type) return;
+            target_name = self.aggregateNameOf(target_ty) orelse {
+                try self.errf("E0500", decl.span, "impl target '{s}' must be a struct/class aggregate", .{decl.target});
+                return;
+            };
+            agg = self.prog.aggregates.get(target_name);
+        } else {
+            if (self.agg_decls.get(decl.target)) |d| {
+                if (d.generics.len > 0) {
+                    try self.errf("E0500", decl.span, "generic target type '{s}' requires type arguments in `impl ... for {s}<...>`", .{ decl.target, decl.target });
+                    return;
+                }
+            }
+            agg = self.prog.aggregates.get(decl.target) orelse {
+                try self.errf("E0201", decl.span, "unknown target type '{s}' for impl", .{decl.target});
+                return;
+            };
+            target_ty = try self.ctx.add(.{ .named = decl.target });
+        }
+        const target_agg = agg orelse return;
+
+        // RFC-0006/0019: at most one impl per (interface instance, target instance).
+        if (self.prog.findImpl(iface_name, target_name) != null) {
+            try self.errf("E0704", decl.span, "duplicate impl of interface '{s}' for type '{s}'; only one impl per (interface, type) is allowed", .{ iface_name, target_name });
             return;
         }
-        const target_ty = try self.ctx.add(.{ .named = decl.target });
+
+        // Interface methods in declaration order. Generic instances carry cloned
+        // signatures (T substituted); non-generic templates come from the decl.
+        var iface_methods = std.ArrayList(*const ast.FnDecl).init(self.alloc);
+        defer iface_methods.deinit();
+        if (self.iface_decls.get(iface_name)) |d| {
+            for (d.methods) |m| {
+                if (m.generics.len > 0) continue; // reported by fillInterface
+                try iface_methods.append(m);
+            }
+        } else {
+            for (iface.method_names) |mname| {
+                if (iface.methods.get(mname)) |m| try iface_methods.append(m);
+            }
+        }
+
         var impl_methods = std.ArrayList(types.ImplMethod).init(self.alloc);
         defer impl_methods.deinit();
         for (decl.methods) |m| {
@@ -1974,48 +2122,54 @@ const Checker = struct {
                 try self.errf("E0500", m.span, "generic impl methods are not supported yet (M2-7; they need generic interface methods)", .{});
                 continue;
             }
-            const iface_method = iface.methods.get(m.name) orelse {
-                try self.errf("E0203", m.span, "interface '{s}' has no method '{s}'", .{ decl.interface, m.name });
-                if (agg.methods.contains(m.name)) {
-                    try self.errf("E0201", m.span, "duplicate method '{s}' on type '{s}'", .{ m.name, decl.target });
+            var iface_method: ?*const ast.FnDecl = null;
+            for (iface_methods.items) |im| {
+                if (std.mem.eql(u8, im.name, m.name)) {
+                    iface_method = im;
+                    break;
+                }
+            }
+            const im = iface_method orelse {
+                try self.errf("E0203", m.span, "interface '{s}' has no method '{s}'", .{ iface_name, m.name });
+                if (target_agg.methods.contains(m.name)) {
+                    try self.errf("E0201", m.span, "duplicate method '{s}' on type '{s}'", .{ m.name, target_name });
                 }
                 continue;
             };
-            if (agg.methods.contains(m.name)) {
-                try self.errf("E0201", m.span, "duplicate method '{s}' on type '{s}'", .{ m.name, decl.target });
+            if (target_agg.methods.contains(m.name)) {
+                try self.errf("E0201", m.span, "duplicate method '{s}' on type '{s}'", .{ m.name, target_name });
                 continue;
             }
-            try agg.methods.put(m.name, m);
-            const key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ decl.target, m.name });
+            try target_agg.methods.put(m.name, m);
+            const key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ target_name, m.name });
             const sig = try self.buildFnSigFor(m, key, target_ty, null, &.{});
             try self.prog.fn_sigs.put(key, sig);
             try self.method_bodies.append(.{ .decl = m, .self_type = target_ty });
-            // Signature compatibility against the interface declaration.
-            const iface_sig = try self.buildFnSigFor(iface_method, key, target_ty, null, &.{});
-            try self.checkSigCompat(decl, iface_method, m, iface_sig, sig);
+            // Signature compatibility: Self -> target instance, interface T already
+            // substituted in the instance method clone.
+            const iface_sig = try self.buildFnSigFor(im, key, target_ty, null, &.{});
+            try self.checkSigCompatName(iface_name, target_name, im, m, iface_sig, sig);
         }
         // Every interface method must be implemented.
-        var it = iface.methods.iterator();
-        while (it.next()) |entry| {
-            if (!agg.methods.contains(entry.key_ptr.*)) {
-                try self.errf("E0202", decl.span, "type '{s}' does not implement method '{s}' of interface '{s}'", .{ decl.target, entry.key_ptr.*, decl.interface });
+        for (iface_methods.items) |im| {
+            if (!target_agg.methods.contains(im.name)) {
+                try self.errf("E0202", decl.span, "type '{s}' does not implement method '{s}' of interface '{s}'", .{ target_name, im.name, iface_name });
             }
         }
-        // RFC-0006: record the impl with vtable slot order = interface declaration
-        // order; fn_key matches Program.fn_sigs ("Target.method").
-        for (iface.method_names) |mname| {
-            if (!agg.methods.contains(mname)) continue; // missing -> E0202 above
-            const key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ decl.target, mname });
-            try impl_methods.append(.{ .name = mname, .fn_key = key });
+        // Record the impl with vtable slot order = interface declaration order.
+        for (iface_methods.items) |im| {
+            if (!target_agg.methods.contains(im.name)) continue; // missing -> E0202 above
+            const key = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ target_name, im.name });
+            try impl_methods.append(.{ .name = im.name, .fn_key = key });
         }
         try self.prog.impls.append(.{
-            .interface = decl.interface,
-            .target = decl.target,
+            .interface = iface_name,
+            .target = target_name,
             .methods = try impl_methods.toOwnedSlice(),
         });
     }
 
-    fn checkSigCompat(self: *Checker, decl: *const ast.ImplDecl, iface_m: *const ast.FnDecl, impl_m: *const ast.FnDecl, iface_sig: types.FnSig, impl_sig: types.FnSig) !void {
+    fn checkSigCompatName(self: *Checker, iface_name: []const u8, target_name: []const u8, iface_m: *const ast.FnDecl, impl_m: *const ast.FnDecl, iface_sig: types.FnSig, impl_sig: types.FnSig) !void {
         _ = iface_m;
         var ok = iface_sig.params.len == impl_sig.params.len and iface_sig.ret == impl_sig.ret;
         if (ok) {
@@ -2029,8 +2183,8 @@ const Checker = struct {
         if (!ok) {
             try self.errf("E0202", impl_m.span, "method '{s}' of impl '{s}' for interface '{s}' does not match the interface signature (expected {d} parameter(s) returning '{s}', found {d} parameter(s) returning '{s}')", .{
                 impl_m.name,
-                decl.target,
-                decl.interface,
+                target_name,
+                iface_name,
                 iface_sig.params.len,
                 self.describe(iface_sig.ret),
                 impl_sig.params.len,
@@ -2132,8 +2286,19 @@ const Checker = struct {
     /// `self: &Self`/`&mut Self` receiver may mention `Self`; methods must not
     /// have their own type parameters (vtable slots cannot be generic).
     fn checkInterfaceDynUsable(self: *Checker, iface_name: []const u8, span: Span) !void {
-        const decl = self.iface_decls.get(iface_name) orelse return;
-        for (decl.methods) |m| {
+        // Non-generic interfaces: inspect the declaration template (available
+        // during collectFns, before fillInterface runs). Generic instances: use
+        // the cloned methods (T already substituted, Self preserved).
+        var methods = std.ArrayList(*const ast.FnDecl).init(self.alloc);
+        defer methods.deinit();
+        if (self.iface_decls.get(iface_name)) |decl| {
+            for (decl.methods) |m| try methods.append(m);
+        } else if (self.prog.interfaces.get(iface_name)) |info| {
+            for (info.method_names) |mname| {
+                if (info.methods.get(mname)) |m| try methods.append(m);
+            }
+        } else return;
+        for (methods.items) |m| {
             if (m.generics.len > 0) {
                 try self.errf("E0706", span, "interface '{s}' cannot be used behind `dyn`: method '{s}' has its own type parameters (vtable slots cannot be generic); use static dispatch", .{ iface_name, m.name });
                 continue;
@@ -2195,11 +2360,14 @@ const Checker = struct {
 
     /// Resolve an interface method declaration (static signature source).
     fn interfaceMethodDecl(self: *Checker, iface_name: []const u8, method: []const u8) ?*const ast.FnDecl {
-        const decl = self.iface_decls.get(iface_name) orelse return null;
-        for (decl.methods) |m| {
-            if (std.mem.eql(u8, m.name, method)) return m;
+        if (self.iface_decls.get(iface_name)) |decl| {
+            for (decl.methods) |m| {
+                if (std.mem.eql(u8, m.name, method)) return m;
+            }
+            return null;
         }
-        return null;
+        const info = self.prog.interfaces.get(iface_name) orelse return null;
+        return info.methods.get(method);
     }
 
     fn buildDynMethodSig(self: *Checker, iface_name: []const u8, base_ty: TypeId, mdecl: *const ast.FnDecl) !types.FnSig {
@@ -9329,4 +9497,241 @@ test "E0202 integer literal in a type position" {
     var file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = f }});
     const diags = try runChecked(&arena, &file);
     try expectCodeCount(&diags, "E0202", 1);
+}
+
+
+// ===========================================================================
+// RFC-0019 generic interfaces / impls / dyn instances (M2-25)
+// ===========================================================================
+
+test "positive: generic interface with two impls and dyn instances" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Container<T> {
+        \\    fn get(self: &Self) -> T;
+        \\    fn put(self: &mut Self, v: T) -> void;
+        \\}
+        \\
+        \\struct Box<T> {
+        \\    value: T
+        \\}
+        \\
+        \\impl Container<i32> for Box<i32> {
+        \\    fn get(self: &Box<i32>) -> i32 {
+        \\        return self.value;
+        \\    }
+        \\    fn put(self: &mut Box<i32>, v: i32) -> void {
+        \\        self.value = v;
+        \\    }
+        \\}
+        \\
+        \\impl Container<str> for Box<str> {
+        \\    fn get(self: &Box<str>) -> str {
+        \\        return self.value;
+        \\    }
+        \\    fn put(self: &mut Box<str>, v: str) -> void {
+        \\        self.value = v;
+        \\    }
+        \\}
+        \\
+        \\fn use_i32(c: dyn Container<i32>) -> i32 {
+        \\    return c.get();
+        \\}
+        \\
+        \\fn use_str(c: dyn Container<str>) -> str {
+        \\    return c.get();
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    var b = Box<i32> { value: 7 };
+        \\    let d: dyn Container<i32> = &b;
+        \\    @print_i(use_i32(d) as i64);
+        \\    @print_i(use_i32(&b) as i64);
+        \\    var s = Box<str> { value: "hi" };
+        \\    let ds: dyn Container<str> = &s;
+        \\    @println(use_str(ds));
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expect(prog.interfaces.contains("Container$i32"));
+    try testing.expect(prog.interfaces.contains("Container$str"));
+    try testing.expect(prog.dyn_interfaces.contains("Container$i32"));
+    try testing.expect(prog.dyn_interfaces.contains("Container$str"));
+    // Method order is interface declaration order, T substituted, Self preserved.
+    const ci = prog.interfaces.get("Container$i32").?;
+    try testing.expectEqual(@as(usize, 2), ci.method_names.len);
+    try testing.expectEqualStrings("get", ci.method_names[0]);
+    try testing.expectEqualStrings("put", ci.method_names[1]);
+    const get_m = ci.methods.get("get").?;
+    try testing.expectEqualStrings("i32", get_m.ret.?.named.name);
+    // Two impls registered under instance names.
+    try testing.expect(prog.implements("Container$i32", "Box$i32"));
+    try testing.expect(prog.implements("Container$str", "Box$str"));
+    try testing.expectEqual(@as(usize, 2), prog.impls.items.len);
+    try testing.expect(prog.fn_sigs.contains("Box$i32.get"));
+    try testing.expect(prog.fn_sigs.contains("Box$str.put"));
+}
+
+test "E0500/E0202 generic interface and impl argument errors" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Container<T> {
+        \\    fn get(self: &Self) -> T;
+        \\}
+        \\
+        \\struct Box<T> {
+        \\    value: T
+        \\}
+        \\
+        \\fn arity(c: dyn Container<i32, str>) -> void {
+        \\}
+        \\
+        \\fn kind(c: dyn Container<4>) -> void {
+        \\}
+        \\
+        \\impl Container<i32> for Box<i32, i32> {
+        \\    fn get(self: &Box<i32>) -> i32 {
+        \\        return 1;
+        \\    }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0500", 2); // interface arity + target arity
+    try expectCodeCount(&diags, "E0202", 1); // value arg for type parameter
+}
+
+test "E0202 generic impl missing method and signature mismatch" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Container<T> {
+        \\    fn get(self: &Self) -> T;
+        \\    fn put(self: &mut Self, v: T) -> void;
+        \\}
+        \\
+        \\struct Box<T> {
+        \\    value: T
+        \\}
+        \\
+        \\impl Container<i32> for Box<i32> {
+        \\    fn get(self: &Box<i32>) -> i32 {
+        \\        return self.value;
+        \\    }
+        \\}
+        \\
+        \\impl Container<str> for Box<str> {
+        \\    fn get(self: &Box<str>) -> str {
+        \\        return self.value;
+        \\    }
+        \\    fn put(self: &mut Box<str>, v: str) -> i32 {
+        \\        return 1;
+        \\    }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0202", 2); // missing put + signature mismatch
+}
+
+test "E0704 duplicate generic impl and E0705 dyn without impl" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Container<T> {
+        \\    fn get(self: &Self) -> T;
+        \\}
+        \\
+        \\struct Box<T> {
+        \\    value: T
+        \\}
+        \\
+        \\struct Other {
+        \\    v: i32
+        \\}
+        \\
+        \\impl Container<i32> for Box<i32> {
+        \\    fn get(self: &Box<i32>) -> i32 {
+        \\        return self.value;
+        \\    }
+        \\}
+        \\
+        \\impl Container<i32> for Box<i32> {
+        \\    fn get(self: &Box<i32>) -> i32 {
+        \\        return self.value;
+        \\    }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let o = Other { v: 1 };
+        \\    let d: dyn Container<i32> = &o;
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0704", 1);
+    try expectCodeCount(&diags, "E0705", 1);
+}
+
+test "E0706 generic interface with Self outside receiver cannot be dyn" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Bad<T> {
+        \\    fn merge(self: &Self, other: &Self) -> T;
+        \\}
+        \\
+        \\fn use_bad(b: dyn Bad<i32>) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0706", 1);
 }

@@ -62,6 +62,12 @@ jobs:
       - name: Network client + OTLP end-to-end (§10.7, loopback)
         run: bash tests/net/run.sh
 
+      - name: Registry protocol + signing end-to-end (§13.3, loopback)
+        run: bash tests/registry/run.sh
+
+      - name: WebSocket server end-to-end (§15.2, loopback)
+        run: bash tests/ws/run.sh
+
       - name: Text search benchmark report (§8.2 gate)
         run: bash benchmarks/text_search/run.sh
 

@@ -248,6 +248,12 @@ uint32_t zrt_error_code(const char *name); /* 0 (ok) if absent             */
 #define ZRT_ERR_NET_IO ((int32_t)-4008)      /* send/recv/close/socket I/O error */
 #define ZRT_ERR_NET_INVALID ((int32_t)-4009) /* bad fd/argument                  */
 
+/* WebSocket server result codes (RFC 6455, §15.2, M2-24). */
+#define ZRT_ERR_WS_PROTOCOL ((int32_t)-4010) /* bad frame/handshake               */
+#define ZRT_ERR_WS_TOOBIG ((int32_t)-4011)   /* payload > 1 MiB or > buffer       */
+#define ZRT_ERR_WS_IO ((int32_t)-4012)       /* socket I/O error / timeout        */
+#define ZRT_ERR_WS_CLOSED ((int32_t)-4013)   /* close frame or peer EOF           */
+
 /* ------------------------------------------------------------------------- */
 /* Structured concurrency (RFC-0009, M2-9a) — POSIX threads carrier          */
 /*                                                                           */
@@ -695,6 +701,50 @@ int64_t zrt_net_send(int64_t fd, uint8_t *buf, size_t len);
 int64_t zrt_net_recv(int64_t fd, uint8_t *buf, size_t cap);
 int32_t zrt_net_close(int64_t fd);
 int32_t zrt_net_set_timeout(int64_t fd, int32_t ms);
+
+/* ------------------------------------------------------------------------- */
+/* WebSocket server handshake + frames (RFC 6455, §15.2, M2-24)              */
+/* ------------------------------------------------------------------------- */
+/* Runtime side of a server WebSocket upgrade. Inside an HTTP handler:
+ *
+ *   zrt_http_res_upgrade_ws(res);       // mark upgrade (HTTP/1.1 + Sec-WebSocket-Key)
+ *   fd = zrt_http_req_take_conn(req);   // writes the 101 + headers, returns fd
+ *   ... zrt_ws_recv / zrt_ws_send loop ...
+ *   zrt_ws_close(fd, 1000);             // close frame + close(fd)
+ *
+ * `take_conn` writes the 101 handshake response (status line + automatic
+ * Upgrade/Connection/Sec-WebSocket-Accept headers unless the handler set them,
+ * plus all handler response headers) and transfers fd ownership to the
+ * handler: after the handler returns the HTTP worker will not write a normal
+ * response, will not keep-alive and will not close the fd.
+ *
+ * zrt_ws_accept_key(key): base64(SHA-1(key + RFC 6455 GUID)), a self-contained
+ * SHA-1 + base64 (no external deps). Returns a thread-local buffer (28 chars)
+ * valid until the next call on the same thread; invalid key -> {NULL, 0}.
+ *
+ * Frame API (blocking; an upgraded fd keeps the HTTP connection timeouts:
+ * SO_RCVTIMEO/SO_SNDTIMEO = 5 s and TCP_NODELAY):
+ *   zrt_ws_send: server frames are unmasked with FIN set; opcodes 0/1/2/8/9/10;
+ *     len <= ZRT_WS_MAX_PAYLOAD (1 MiB); returns len or a negative WS code.
+ *   zrt_ws_recv: reads exactly one frame into buf. The client MUST mask (else
+ *     PROTOCOL); RSV != 0, fragmented frames (FIN=0), continuation frames and
+ *     unknown opcodes -> PROTOCOL; payload > 1 MiB or > cap -> TOOBIG (the
+ *     frame is not consumed: the caller should close the connection). A close
+ *     frame is echoed (best effort) and returns CLOSED; TCP EOF returns
+ *     CLOSED; ping/pong are returned to the caller with opcode 9/10 and their
+ *     payload (std answers pongs). Returns the payload length (>= 0) and
+ *     stores the opcode in *opcode; negative values are WS error codes.
+ *   zrt_ws_close: sends a 2-byte close frame with `code` and closes the fd
+ *     (single-close; no further use of the handle). Returns 0 or WS_IO.
+ */
+#define ZRT_WS_MAX_PAYLOAD (1024u * 1024u)
+
+zstr zrt_ws_accept_key(zstr key);
+int32_t zrt_http_res_upgrade_ws(uint64_t res);
+int64_t zrt_http_req_take_conn(uint64_t req);
+int64_t zrt_ws_send(int64_t fd, int32_t opcode, uint8_t *payload, size_t len);
+int64_t zrt_ws_recv(int64_t fd, uint8_t *buf, size_t cap, int32_t *opcode);
+int32_t zrt_ws_close(int64_t fd, int32_t code);
 
 /* ------------------------------------------------------------------------- */
 /* Checked arithmetic (§13.4 checks stay enabled in every build mode)        */

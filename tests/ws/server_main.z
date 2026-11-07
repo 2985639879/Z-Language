@@ -1,0 +1,100 @@
+#![unsafe]
+
+module main;
+
+import std.io;
+import std.text;
+import std.http;
+import std.ws;
+import std.obs_rt;
+
+// M2-24 WebSocket e2e 服务端（RFC 6455 最小子集 / 规范 §15.2）：
+//   * GET /ws 升级；echo 文本帧与二进制帧；
+//   * ping 由 std.ws.Conn.recv 自动回 pong；close 帧回 close(1000)；
+//   * 端口 0 → stdout 打印 PORT=<n>（供 tests/ws/run.sh 读取）。
+
+/// 升级后的 echo 循环（文本/二进制 echo；close/错误时关闭连接）。
+fn ws_loop(conn: Conn) -> void {
+    let raw = @alloc(1048576 + 16) catch |e| {
+        conn.close(1011);
+        return;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    while (true) {
+        let msg = conn.recv(buf, 1048576) catch |e| {
+            conn.close(1009);
+            break;
+        };
+        if (msg.opcode == WS_OP_CLOSE) {
+            conn.close(1000);
+            break;
+        }
+        if (msg.opcode == WS_OP_TEXT) {
+            let s = obs_rt.zrt_str_make(buf, msg.len);
+            conn.send_text(s) catch |e| {
+                break;
+            };
+        } else if (msg.opcode == WS_OP_BINARY) {
+            let s = obs_rt.zrt_str_make(buf, msg.len);
+            conn.send_binary(s) catch |e| {
+                break;
+            };
+        }
+    }
+    @free(raw, 1048576 + 16);
+}
+
+/// GET /ws：不显式设升级头，由 runtime 自动生成（默认路径）。
+fn ws_echo(req: &Request, res: &mut Response) -> void {
+    var conn = ws_upgrade(req, res) catch |e| {
+        res.status(400);
+        res.text("ws upgrade failed");
+        return;
+    };
+    ws_loop(conn);
+}
+
+/// GET /ws-explicit：handler 显式设置 Upgrade/Connection/Sec-WebSocket-Accept
+/// （验证 runtime 对用户头的原样输出与自动副本抑制）。
+fn ws_echo_explicit(req: &Request, res: &mut Response) -> void {
+    ws_set_upgrade_headers(req, res) catch |e| {
+        res.status(400);
+        res.text("ws bad key");
+        return;
+    };
+    var conn = ws_upgrade(req, res) catch |e| {
+        res.status(400);
+        res.text("ws upgrade failed");
+        return;
+    };
+    ws_loop(conn);
+}
+
+fn handle(req: &Request, res: &mut Response) -> void {
+    if (text.eql(req.path(), "/ws")) {
+        ws_echo(req, res);
+    } else if (text.eql(req.path(), "/ws-explicit")) {
+        ws_echo_explicit(req, res);
+    } else if (text.eql(req.path(), "/health")) {
+        res.status(200);
+        res.text("ok");
+    } else {
+        res.status(404);
+        res.text("not found");
+    }
+}
+
+fn main() -> !void {
+    var srv = new_server("127.0.0.1:0", 4, 64) catch |e| {
+        io.println("server_start_failed");
+        return;
+    };
+    io.print("PORT=");
+    io.print_int(srv.port() as i64);
+    io.newline();
+    io.flush();
+    srv.run(handle) catch |e| {
+        io.eprintln("server_run_failed");
+    };
+    srv.free();
+}

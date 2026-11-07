@@ -1,0 +1,91 @@
+module main;
+
+import std.io;
+import std.text;
+
+// M2-25 泛型 interface / impl / dyn（RFC-0019）端到端：
+//   * `interface Container<T>`（get 返回 T，label 返回 i64）；
+//   * Box<i32> / Box<str> 两个不同 T 的 impl；
+//   * 静态调用与 `dyn Container<i32>` / `dyn Container<str>` 的 vtable 结果一致；
+//   * dyn 作为函数参数；@sizeOf(dyn Container<i32>)（若支持）；
+//   * 输出确定性（供 tests/cases/*.expected 比对）。
+
+interface Container<T> {
+    fn get(self: &Self) -> T;
+    fn label(self: &Self) -> i64;
+}
+
+struct Box<T> {
+    value: T
+}
+
+impl Container < i32 > for Box<i32> {
+    fn get(self: &Box<i32>) -> i32 {
+        return self.value;
+    }
+
+    fn label(self: &Box<i32>) -> i64 {
+        return 1;
+    }
+}
+
+impl Container < str > for Box<str> {
+    fn get(self: &Box<str>) -> str {
+        return self.value;
+    }
+
+    fn label(self: &Box<str>) -> i64 {
+        return 2;
+    }
+}
+
+/// 泛型接口 dyn 作为函数参数（vtable 按 Container<i32> 实例化）。
+fn dyn_get_i32(c: dyn Container<i32>) -> i32 {
+    return c.get();
+}
+
+fn main() -> !void {
+    var bi: Box<i32> = Box { value: 7 };
+    var bs: Box<str> = Box { value: "hi" };
+
+    io.print("static_i32=");
+    io.print_int(bi.get() as i64);
+    io.newline();
+
+    let c: dyn Container<i32> = &bi;
+    io.print("dyn_i32=");
+    io.print_int(c.get() as i64);
+    io.newline();
+    io.print("dyn_label_i32=");
+    io.print_int(c.label());
+    io.newline();
+    io.print("dyn_fn_i32=");
+    io.print_int(dyn_get_i32(c) as i64);
+    io.newline();
+
+    io.print("static_str=");
+    io.print(bs.get());
+    io.newline();
+
+    let s: dyn Container<str> = &bs;
+    io.print("dyn_str=");
+    io.print(s.get());
+    io.newline();
+    io.print("dyn_label_str=");
+    io.print_int(s.label());
+    io.newline();
+
+    io.print("sizeof_dyn_i32=");
+    io.print_int(@sizeOf(dyn Container<i32>) as i64);
+    io.newline();
+    io.print("sizeof_dyn_str=");
+    io.print_int(@sizeOf(dyn Container<str>) as i64);
+    io.newline();
+
+    io.print("static_dyn_consistent=");
+    io.print_bool(bi.get() == c.get());
+    io.newline();
+    io.print("str_static_dyn_consistent=");
+    io.print_bool(text.eql(bs.get(), s.get()));
+    io.newline();
+}

@@ -34,7 +34,9 @@
 //!    the `"error."` prefix).
 //!  * `match` `else` and `_` patterns → `ast.Pattern.wildcard`.
 //!  * `Self` → `TypeRef.named{ .name = "Self" }`; `dyn Shape` →
-//!    `TypeRef.named{ .name = "dyn Shape" }`.
+//!    `TypeRef.named{ .name = "dyn Shape" }`; `dyn Container<i32>` keeps the
+//!    `"dyn "` prefix in the name and stores the arguments in `named.args`:
+//!    `TypeRef.named{ .name = "dyn Container", .args = [i32] }` (RFC-0019).
 //!  * `.variant(bind)` → `Pattern.variant{ .binding = "bind" }`.
 //!  * `unsafe { ... }` → `ast.Expr.unsafe_block`; top-level `#![unsafe]` sets
 //!    `ast.File.is_unsafe`. Other `#![...]` file attributes are ignored.
@@ -87,9 +89,11 @@
 //!  * Generic **enums** (`enum Maybe<T> { none, some(T) }`) are parsed into
 //!    `EnumDecl.generics` (contract v1.6 / RFC-0005); variant payloads may use
 //!    the type parameters. Generic *methods* remain a checker-level E0500.
-//!  * Generic **interface** declarations are still not representable (no
-//!    `generics` field on `InterfaceDecl`, and M2-3 only covers structs/classes/
-//!    enums): the parser reports E0104 and drops the parameter list.
+//!  * Generic **interfaces** are supported since RFC-0019 / contract v2.1:
+//!    `interface Container<T> { ... }` populates `InterfaceDecl.generics`
+//!    (reusing `parseGenericParams`: type and `comptime` value parameters), and
+//!    `impl Container<i32> for Box<i32>` populates `ImplDecl.interface_args` /
+//!    `target_args` (old argument-less `impl Shape for Point` is unchanged).
 //!  * `#[attr(args)]` arguments are not representable in `FnDecl.attrs`
 //!    (`[]const []const u8` holds names only); the arguments are parsed and
 //!    dropped. Attributes on non-`fn` items are dropped likewise.
@@ -994,10 +998,9 @@ const Parser = struct {
     fn parseInterfaceDecl(self: *Parser, start: token.Token, visibility: ast.Visibility) ParseError!*ast.InterfaceDecl {
         self.bump(); // `interface`
         const name = try self.expectIdent("interface name");
-        if (self.at(.lt)) {
-            try self.errf("E0104", spanOf(self.cur()), "generic interface declarations are not representable in the M1 AST", .{});
-            _ = try self.parseGenericParams();
-        }
+        // RFC-0019 / contract v2.1: `interface Container<T, comptime N: usize>`.
+        var generics: []const ast.GenericParam = &.{};
+        if (self.at(.lt)) generics = try self.parseGenericParams();
         _ = try self.expect(.l_brace);
         const old = self.nl_trivia;
         self.nl_trivia = false;
@@ -1041,6 +1044,7 @@ const Parser = struct {
         decl.* = .{
             .name = name,
             .visibility = visibility,
+            .generics = generics,
             .methods = try methods.toOwnedSlice(),
             .span = self.sp(start),
         };
@@ -1050,8 +1054,15 @@ const Parser = struct {
     fn parseImplDecl(self: *Parser, start: token.Token) ParseError!*ast.ImplDecl {
         self.bump(); // `impl`
         const iface = try self.expectIdent("interface name");
+        // RFC-0019: optional type arguments on both the interface and target
+        // (`impl Container<i32> for Box<i32>`); the old argument-less form stays
+        // valid (`impl Shape for Point`).
+        var interface_args: []const *ast.TypeRef = &.{};
+        if (self.at(.lt)) interface_args = try self.parseTypeArgs();
         _ = try self.expect(.kw_for);
         const target = try self.expectIdent("target type name");
+        var target_args: []const *ast.TypeRef = &.{};
+        if (self.at(.lt)) target_args = try self.parseTypeArgs();
         _ = try self.expect(.l_brace);
         const old = self.nl_trivia;
         self.nl_trivia = false;
@@ -1083,7 +1094,9 @@ const Parser = struct {
         const decl = try self.alloc.create(ast.ImplDecl);
         decl.* = .{
             .interface = iface,
+            .interface_args = interface_args,
             .target = target,
+            .target_args = target_args,
             .methods = try methods.toOwnedSlice(),
             .span = self.sp(start),
         };
@@ -1252,14 +1265,21 @@ const Parser = struct {
                 return self.mkType(.{ .named = .{ .name = "Self" } });
             },
             .kw_dyn => {
+                // `dyn Shape` / `dyn Container<i32>` (RFC-0019): keep the
+                // `"dyn "` prefix in the name, carry any type arguments in
+                // `named.args` so instantiation substitutes them normally.
                 self.bump();
                 const inner = try self.parseType();
                 const inner_name: []const u8 = switch (inner.*) {
                     .named => |n| n.name,
                     else => "<type>",
                 };
+                const inner_args: []const *ast.TypeRef = switch (inner.*) {
+                    .named => |n| n.args,
+                    else => &.{},
+                };
                 const full = try std.fmt.allocPrint(self.alloc, "dyn {s}", .{inner_name});
-                return self.mkType(.{ .named = .{ .name = full } });
+                return self.mkType(.{ .named = .{ .name = full, .args = inner_args } });
             },
             .ident => {
                 var name = self.advance().text;
@@ -4269,8 +4289,15 @@ test "parser: M2.3 generic enum payload with composite type and nesting" {
     try testing.expectEqualStrings("T", inner.named.args[0].named.name);
 }
 
-test "parser: M2.3 generic interface declaration is still rejected (E0104)" {
-    try expectCodes("interface Foo<T> { fn f(self: &Self) -> T; }\n", &.{"E0104"});
+test "parser: M2.3 generic interface declaration parses (RFC-0019)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), "interface Foo<T> { fn f(self: &Self) -> T; }\n", &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const iface = file.items[0].interface_decl;
+    try testing.expectEqual(@as(usize, 1), iface.generics.len);
+    try testing.expectEqualStrings("T", iface.generics[0].name);
 }
 
 // ---------------------------------------------------------------------------
@@ -4856,4 +4883,159 @@ test "parser: M2.19 non-usize comptime type is accepted syntactically (checker E
     const f = firstFn(file);
     try testing.expect(f.generics[0].is_comptime);
     try testing.expectEqualStrings("i32", f.generics[0].constraints[0]);
+}
+
+// ---------------------------------------------------------------------------
+// M2-25 generic interfaces / impl arguments / dyn arguments (RFC-0019)
+// ---------------------------------------------------------------------------
+
+test "parser: M2.25 generic interface declaration" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\interface Container<T> {
+        \\    fn get(self: &Self) -> T;
+        \\    fn put(self: &Self, v: T) -> void;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const iface = file.items[0].interface_decl;
+    try testing.expectEqualStrings("Container", iface.name);
+    try testing.expectEqual(@as(usize, 1), iface.generics.len);
+    try testing.expectEqualStrings("T", iface.generics[0].name);
+    try testing.expect(!iface.generics[0].is_comptime);
+    try testing.expectEqual(@as(usize, 2), iface.methods.len);
+    try testing.expectEqualStrings("get", iface.methods[0].name);
+    try testing.expect(iface.methods[0].body == null);
+}
+
+test "parser: M2.25 generic interface with multiple + comptime params" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\pub interface Fixed<T, comptime N: usize> {
+        \\    fn len(self: &Self) -> usize;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const iface = file.items[0].interface_decl;
+    try testing.expectEqual(ast.Visibility.public, iface.visibility);
+    try testing.expectEqual(@as(usize, 2), iface.generics.len);
+    try testing.expectEqualStrings("T", iface.generics[0].name);
+    try testing.expect(iface.generics[1].is_comptime);
+    try testing.expectEqualStrings("N", iface.generics[1].name);
+    try testing.expectEqualStrings("usize", iface.generics[1].constraints[0]);
+}
+
+test "parser: M2.25 impl with interface/target type arguments" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\impl Container<i32> for Box<i32> {
+        \\    fn get(self: &Box<i32>) -> i32 {
+        \\        return 0;
+        \\    }
+        \\}
+        \\
+        \\impl Fixed<i32, 4> for Buf<i32, 4> {
+        \\    fn len(self: &Buf<i32, 4>) -> usize {
+        \\        return 4;
+        \\    }
+        \\}
+        \\
+        \\impl Shape for Point {
+        \\    fn area(self: &Point) -> f64 {
+        \\        return 0.0;
+        \\    }
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 3), file.items.len);
+
+    const im = file.items[0].impl_decl;
+    try testing.expectEqualStrings("Container", im.interface);
+    try testing.expectEqual(@as(usize, 1), im.interface_args.len);
+    try testing.expectEqualStrings("i32", im.interface_args[0].named.name);
+    try testing.expectEqualStrings("Box", im.target);
+    try testing.expectEqual(@as(usize, 1), im.target_args.len);
+    try testing.expectEqualStrings("i32", im.target_args[0].named.name);
+    try testing.expectEqual(@as(usize, 1), im.methods.len);
+
+    // Mixed type + comptime value arguments on both sides.
+    const im2 = file.items[1].impl_decl;
+    try testing.expectEqual(@as(usize, 2), im2.interface_args.len);
+    try testing.expectEqualStrings("i32", im2.interface_args[0].named.name);
+    try testing.expect(im2.interface_args[1].* == .int_lit);
+    try testing.expectEqual(@as(u64, 4), im2.interface_args[1].int_lit);
+    try testing.expectEqual(@as(usize, 2), im2.target_args.len);
+    try testing.expectEqual(@as(u64, 4), im2.target_args[1].int_lit);
+
+    // Old argument-less syntax keeps empty args.
+    const im3 = file.items[2].impl_decl;
+    try testing.expectEqualStrings("Shape", im3.interface);
+    try testing.expectEqual(@as(usize, 0), im3.interface_args.len);
+    try testing.expectEqualStrings("Point", im3.target);
+    try testing.expectEqual(@as(usize, 0), im3.target_args.len);
+}
+
+test "parser: M2.25 dyn with type arguments" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f(a: dyn Shape, b: dyn Container<i32>, c: ?dyn Container<T>) -> void {
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const params = firstFn(file).params;
+
+    // `dyn Shape` unchanged: "dyn " prefix, no args.
+    try testing.expect(params[0].ty.* == .named);
+    try testing.expectEqualStrings("dyn Shape", params[0].ty.named.name);
+    try testing.expectEqual(@as(usize, 0), params[0].ty.named.args.len);
+
+    // `dyn Container<i32>`: prefix kept, args carried in named.args.
+    const b = params[1].ty;
+    try testing.expect(b.* == .named);
+    try testing.expectEqualStrings("dyn Container", b.named.name);
+    try testing.expectEqual(@as(usize, 1), b.named.args.len);
+    try testing.expectEqualStrings("i32", b.named.args[0].named.name);
+
+    // Nested inside other type forms.
+    const c = params[2].ty;
+    try testing.expect(c.* == .optional);
+    try testing.expect(c.optional.* == .named);
+    try testing.expectEqualStrings("dyn Container", c.optional.named.name);
+    try testing.expectEqualStrings("T", c.optional.named.args[0].named.name);
+}
+
+test "parser: M2.25 generic interface/impl error forms (E0104)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const bad_sources = [_][]const u8{
+        // missing `>` after interface generic params
+        "interface Foo<T { fn f(self: &Self) -> T; }\n",
+        // missing `>` in impl interface args
+        "impl Foo<i32 for Bar {\n    fn f(self: &Bar) -> i32 { return 0; }\n}\n",
+        // missing target name
+        "impl Foo for {\n}\n",
+    };
+    for (bad_sources) |src| {
+        var bag = diag.DiagBag.init(arena.allocator());
+        _ = try parseFile(arena.allocator(), src, &bag);
+        try testing.expect(bag.error_count >= 1);
+        var saw_e0104 = false;
+        for (bag.items.items) |d| {
+            if (std.mem.eql(u8, d.code, "E0104")) saw_e0104 = true;
+        }
+        try testing.expect(saw_e0104);
+    }
 }

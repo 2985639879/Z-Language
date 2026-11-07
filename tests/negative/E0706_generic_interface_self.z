@@ -1,0 +1,23 @@
+module main;
+
+// 接口方法的 Self 出现在非接收者位置（第二参数）→ E0706。
+interface Bad<T> {
+    fn take(self: &Self, other: &Self) -> T;
+}
+
+struct S {
+    x: i32
+}
+
+impl Bad < i32 > for S {
+    fn take(self: &S, other: &S) -> i32 {
+        return self.x + other.x;
+    }
+}
+
+fn main() -> !void {
+    var s: S = S {
+        x: 1
+    }
+    let d: dyn Bad<i32> = &s;
+}

@@ -1,0 +1,8 @@
+/// M2-23 registry fixture：mylib 根模块（util）；输出确定性。
+pub fn greet() -> i32 {
+    return 7;
+}
+
+pub fn twice(x: i32) -> i32 {
+    return x * 2;
+}

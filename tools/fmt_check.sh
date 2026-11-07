@@ -88,11 +88,12 @@ parse_count=0
 for f in $FILES; do
     case "$f" in
         *.zui) continue ;;  # .zui is not a compilation unit for `z check`
-        tests/pkg/fixtures/*)
-            # Package fixtures are only valid inside their project context
-            # (z.pkg/z.lock + dependency roots); `tests/pkg_run.sh` builds them
-            # end-to-end, so skip the standalone parse gate for these files.
-            # They still go through canonical + idempotency checks above.
+        tests/pkg/fixtures/* | tests/registry/fixtures/*)
+            # Package/registry fixtures are only valid inside their project
+            # context (z.pkg/z.lock + dependency roots); tests/pkg_run.sh and
+            # tests/registry/run.sh build them end-to-end, so skip the standalone
+            # parse gate for these files. They still go through canonical +
+            # idempotency checks above.
             continue ;;
     esac
     parse_count=$((parse_count + 1))

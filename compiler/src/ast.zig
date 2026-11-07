@@ -365,13 +365,19 @@ pub const EnumDecl = struct {
 pub const InterfaceDecl = struct {
     name: []const u8,
     visibility: Visibility = .private,
+    /// RFC-0019: generic interface parameters (`interface Container<T>`).
+    generics: []const GenericParam = &.{},
     methods: []const *FnDecl,
     span: Span,
 };
 
 pub const ImplDecl = struct {
     interface: []const u8,
+    /// RFC-0019: type arguments on the interface (`impl Container<i32> for ...`).
+    interface_args: []const *TypeRef = &.{},
     target: []const u8,
+    /// RFC-0019: type arguments on the target (`for Box<i32>`).
+    target_args: []const *TypeRef = &.{},
     methods: []const *FnDecl,
     span: Span,
 };

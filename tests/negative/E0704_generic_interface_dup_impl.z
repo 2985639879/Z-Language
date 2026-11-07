@@ -1,0 +1,25 @@
+module main;
+
+interface Container<T> {
+    fn get(self: &Self) -> T;
+}
+
+struct Box<T> {
+    value: T
+}
+
+impl Container < i32 > for Box<i32> {
+    fn get(self: &Box<i32>) -> i32 {
+        return self.value;
+    }
+}
+
+// 同一 (interface 实例, type) 的重复 impl → E0704。
+impl Container < i32 > for Box<i32> {
+    fn get(self: &Box<i32>) -> i32 {
+        return self.value + 1;
+    }
+}
+
+fn main() -> !void {
+}

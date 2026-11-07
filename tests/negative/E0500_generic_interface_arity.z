@@ -1,0 +1,23 @@
+module main;
+
+interface Container<T> {
+    fn get(self: &Self) -> T;
+}
+
+struct Box<T> {
+    value: T
+}
+
+impl Container < i32 > for Box<i32> {
+    fn get(self: &Box<i32>) -> i32 {
+        return self.value;
+    }
+}
+
+// dyn 目标缺类型实参（Container 需要 1 个）→ E0500。
+fn main() -> !void {
+    var b: Box<i32> = Box {
+        value: 1
+    }
+    let c: dyn Container = &b;
+}

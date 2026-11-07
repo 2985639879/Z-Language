@@ -1,4 +1,4 @@
-# M1 → M2-21 交付报告 — 可运行的 Z 工具链
+# M1 → M2-25 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
@@ -27,6 +27,9 @@
 - M2-20 变更：§8.4 范围下标/const 传播/trip-count checked 加消除（主函数 0 检查）
 - M2-21 变更：网络客户端（TCP/HTTP client）+ OTLP 指标导出（RFC-0016）
 - M2-22 变更：§8.4 方法学 v4（循环形态对齐+taskset+3×21 轮）：hotspot 达标；k_sieve 剩余差异归因为生成 C 结构而非检查开销
+- M2-23 变更：注册表 HTTP/JSON 协议 + ed25519 签名（RFC-0017），publish/add/update/keygen、cache、锁/SBOM 签名状态
+- M2-24 变更：WebSocket 服务端（RFC 6455 子集，RFC-0018），SHA-1 Accept/101/masked 帧/e2e 13/13
+- M2-25 变更：泛型 interface/impl/dyn（RFC-0019），`Container<T>`/`impl ... for Box<i32>`/`dyn Container<i32>` 实例 vtable
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -40,7 +43,7 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1236 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1284 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 运行时并发/通道/OS | `runtime/test_zrt_concurrency.c` | 274 checks, 0 failures |
@@ -48,7 +51,7 @@
 | 正向端到端 | `sh tests/run.sh` | **27/27**，stdout 与 `.expected` 逐字节一致 |
 | 负向（编译器必须拒绝） | `sh tests/run.sh` | **42/42**，退出码 1 + 预期诊断码 |
 | 标准库自测 | `./z test std` | 21 passed（`#[test]` 路径） |
-| 格式化门禁 | `tools/fmt_check.sh` | 127 文件 canonical + 幂等 + **format→parse** 门禁 |
+| 格式化门禁 | `tools/fmt_check.sh` | 136 文件 canonical + 幂等 + **format→parse** 门禁 |
 | 标准库扩展示例 | `bash tests/stdlib_extra/run.sh` | 22 passed, 0 failed |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 见 §4，三方 hits/checksum 一致 |
 | 产物自包含 | `file $(z build …)` | `ELF 64-bit … statically linked` |
@@ -311,6 +314,43 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - 归因：M2-20 后 sieve 主函数 0 检查，safe（813.6ns）反快于 ablated（1235.1ns）、IQR 窄 →
   剩余是生成 C 结构/布局差异，非检查开销；avg/worst 受单一 kernel 拖累。建议 M3 指令级分析。
 - 回归：safety v4 exit 0；tests/run.sh 28/28+47/47；zig build test rc=0；code_size PASS。
+
+## 4.25 M2-23 注册表协议 + ed25519 签名（§13.3）
+
+- 协议（明文 HTTP）：PUT/GET 包文档、GET index、Bearer token；包文档 files[path,sha256,content_b64]；
+  命令 `publish --registry/--token/--key`、`add --registry`、`update`、`keygen`；
+  list/verify/sbom/audit/dependencyRoots 覆盖 registry 项（signature_status/pubkey）。
+- 签名：ed25519（规范化摘要 SHA-256(“z-pkg-v1”+name+version+edition+排序文件 path/sha256)）；
+  信任 `[trust] keys`/`--trust-key`；unsigned/坏签名/不受信 key 拒绝；缓存 `$Z_PKG_CACHE` 原子安装。
+- 安全：10s 超时、16MiB 上限、4096 文件、路径穿越拒绝、http only（https 明确 TLS 未实现）。
+- 测试：pkg.zig **26**、e2e `tests/registry/run.sh` **16/16**（signed publish→add verified→跨包
+  build/run 7/42 ×3；错 token/tamper content/404/tamper signature 拒绝）。
+- 限制：仅扁平 registry 包；TLS/yank/deprecate/重试/代理/私有认证/在线漏洞库 = M3；token 经 argv 可见。
+
+## 4.26 M2-24 WebSocket 服务端（§15.2，RFC-0018）
+
+- runtime：自包含 SHA-1/base64（RFC 6455 两组向量）、`zrt_http_res_upgrade_ws`/`zrt_http_req_take_conn`
+  （立即写 101+headers、转移 fd）、`zrt_ws_send/recv/close`（服务端帧；客户端 mask/RSV/FIN/opcode/
+  1MiB 校验；close echo、协议错误 1002、超长 1009）；自测 **54/0**（host+musl）。
+- std/ws.z：`ws_accept`、`ws_upgrade -> Conn`、send_text/send_binary/send_ping/recv/close、
+  `WsMsg{opcode,len}`、`WsError`；std/http.z 增加 Request/Response 只读 handle 访问器。
+- e2e `tests/ws/run.sh` **13/13**（3 次一致）：python raw-socket 握手+Accept 校验、masked
+  文本/二进制 echo、ping→pong、close 1000、>1MiB 拒绝、SIGTERM rc=0。
+- 限制：仅服务端；无分片重组/deflate/subprotocol/TLS(wss)；每连接 handler 内阻塞 echo（v1）；
+  单消息 ≤1MiB；close code 不透出。
+
+## 4.27 M2-25 泛型 interface/impl/dyn（§5.2，RFC-0019）
+
+- 契约 v2.1：`InterfaceDecl.generics`、`ImplDecl.interface_args/target_args`；dyn 表示
+  `named{"dyn Container", args}`。
+- checker：`instantiateGenericInterface`（`Container$i32`、T 替换、Self 保留、method_names 声明序、
+  去重）、impl conformance（Self→目标、缺方法/签名 E0202、未知 E0203、重复 impl E0704）、
+  `dyn Container<i32>` 实例名 + dyn_interfaces。
+- codegen：`z_dyn_Container_i32`/`z_vt_Container_i32`/thunk 每实例独立；emit→zig cc→run；`-Werror`；
+  旧 M2-5 dyn 零回归。
+- e2e：`tests/cases/generic_interfaces.z`（两 T 实例、static/dyn 一致、sizeof 16、dyn 参数）→
+  **29/29 正向 + 51/51 负向**（负向 E0500/E0202/E0704/E0706）。
+- 限制：interface 方法自身类型参数/关联类型 = M3；泛型 base interface 无参不可用；impl 两侧裸标识符。
 
 ## 5. 已实现 / 未实现（摘要）
 

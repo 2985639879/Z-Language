@@ -34,6 +34,12 @@ zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_net.c -I runtime -o /tmp/zrt_net_test && /tmp/zrt_net_test
 # -> zrt net tests: 47 checks, 0 failures (~5.3 s; includes the 5 s default timeout)
+
+# WebSocket server self-test (RFC 6455, M2-24; SHA-1/accept-key, handshake,
+# echo, ping/pong, mask/TOOBIG/close):
+zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
+    runtime/test_zrt_ws.c -I runtime -o /tmp/zrt_ws_test && /tmp/zrt_ws_test
+# -> zrt ws tests: 54 checks, 0 failures
 ```
 
 `-pthread` is required when linking a program that uses the concurrency
@@ -84,6 +90,10 @@ portable baseline). Both `zrt_str_find_at` paths are exercised differentially.
 | `zrt_file_read/write/size/exists` | small whole-file I/O with `ZRT_ERR_FILE_*` (RFC-0014) |
 | `zrt_net_connect/send/recv/close/set_timeout` | blocking TCP client with `getaddrinfo` DNS (M2-21) |
 | `ZRT_ERR_NET_RESOLVE/CONNECT/IO/INVALID` | reserved TCP client codes `-4006/-4007/-4008/-4009` |
+| `zrt_ws_accept_key` | `base64(SHA-1(key + RFC 6455 GUID))` for the 101 handshake |
+| `zrt_http_res_upgrade_ws/zrt_http_req_take_conn` | mark the upgrade + write the 101 and hand over the connection fd |
+| `zrt_ws_send/recv/close` | RFC 6455 server frames (unmasked out, masked in) |
+| `ZRT_ERR_WS_PROTOCOL/TOOBIG/IO/CLOSED` | reserved WebSocket codes `-4010/-4011/-4012/-4013` |
 | `ZRT_ERR_CHAN_CLOSED/WOULD_BLOCK/CHAN_INVALID` | reserved channel codes `0xFFFF0005/6/7` |
 | `zrt_http_server_*` | bounded-worker-pool HTTP/1.1 server (RFC-0011): new/run/stop/bound_addr/bound_port/free/requests/errors |
 | `zrt_http_req_*/zrt_http_res_*` | opaque request accessors / response setters for the handler callback |
@@ -477,6 +487,77 @@ exporter. No TLS, no DNS cache, no non-blocking API (M3).
    foreign handle is undefined.
 4. No socket options beyond `TCP_NODELAY`/timeouts (no keepalive tuning,
    bind/local address, proxy support).
+
+## WebSocket server (RFC 6455, §15.2, M2-24)
+
+Runtime side of the server `Upgrade: websocket` handshake plus raw frame I/O.
+A `std.ws` handler works like this:
+
+```c
+zrt_http_res_upgrade_ws(res);      /* mark upgrade (needs HTTP/1.1 + Sec-WebSocket-Key) */
+fd = zrt_http_req_take_conn(req);  /* writes 101 + headers, returns the socket fd   */
+... zrt_ws_recv / zrt_ws_send loop ...
+zrt_ws_close(fd, 1000);            /* close frame + close(fd)                        */
+```
+
+### Handshake / upgrade
+
+- `zrt_ws_accept_key(key)` — `base64(SHA-1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))`
+  with a self-contained SHA-1 + base64 (no external dependencies). It returns a
+  thread-local buffer (28 chars) valid until the next call on the same thread;
+  invalid/empty keys return `{NULL, 0}`. RFC 6455 vectors are covered by the
+  self-test.
+- `zrt_http_res_upgrade_ws(res)` — marks the response as an upgrade; returns
+  `ZRT_ERR_WS_PROTOCOL` unless the request is HTTP/1.1 and carries
+  `Sec-WebSocket-Key`.
+- `zrt_http_req_take_conn(req)` — only valid after `upgrade_ws`. It writes the
+  `HTTP/1.1 101 Switching Protocols` response (automatic
+  `Upgrade: websocket` / `Connection: Upgrade` /
+  `Sec-WebSocket-Accept: ...` unless the handler set those headers, plus every
+  handler response header) and **transfers fd ownership to the handler**: the
+  HTTP worker then writes no normal response, does not keep-alive and does not
+  close the fd. The handler must close it once (typically `zrt_ws_close`).
+  Returns the fd (`>= 0`) or a negative `ZRT_ERR_WS_*`/`ZRT_ERR_HTTP_*` code.
+
+### Frame API (raw fd, blocking)
+
+- `zrt_ws_send(fd, opcode, payload, len)` — server frames are unmasked with FIN
+  set; opcodes 0/1/2/8/9/10; `len <= ZRT_WS_MAX_PAYLOAD` (1 MiB); control frames
+  <= 125 bytes. Returns the payload length or a negative code.
+- `zrt_ws_recv(fd, buf, cap, &opcode)` — reads exactly one frame. The client
+  MUST mask (else PROTOCOL); RSV != 0, fragmented frames (FIN=0), continuation
+  frames and unknown opcodes are rejected with PROTOCOL; a payload > 1 MiB or
+  > cap returns TOOBIG *without consuming the frame* (close the connection). A
+  close frame is echoed (best effort) and returns CLOSED; TCP EOF returns
+  CLOSED; ping/pong are returned to the caller as opcode 9/10 with their
+  payload (std answers pongs). Returns the payload length and stores the
+  opcode; negative values are error codes.
+- `zrt_ws_close(fd, code)` — sends a 2-byte close frame with `code` and closes
+  the fd (single close; do not reuse the handle). Returns 0 or `WS_IO`.
+- An upgraded fd keeps the HTTP connection settings: `SO_RCVTIMEO`/
+  `SO_SNDTIMEO` = 5 s and `TCP_NODELAY`.
+
+### Error codes
+
+| Code | Value | `zrt_error_name` |
+|---|---|---|
+| `ZRT_ERR_WS_PROTOCOL` | `-4010` | `WsProtocol` |
+| `ZRT_ERR_WS_TOOBIG` | `-4011` | `WsTooBig` |
+| `ZRT_ERR_WS_IO` | `-4012` | `WsIo` |
+| `ZRT_ERR_WS_CLOSED` | `-4013` | `WsClosed` |
+
+### Limits
+
+1. Server side only (no WebSocket client); no `permessage-deflate`/extensions
+   (RSV bits rejected), no subprotocol negotiation beyond handler-set headers.
+2. **No fragmentation/reassembly**: fragmented messages (FIN=0) and
+   continuation frames are rejected with PROTOCOL (M3). Messages must fit the
+   1 MiB payload limit.
+3. `zrt_ws_recv` reports a received close as CLOSED (its payload/code is not
+   exposed); the runtime echoes the close frame. ping/pong payloads are
+   surfaced to the caller.
+4. Raw fd API: after `take_conn` the handler owns the fd and must close it
+   exactly once; using it afterwards is undefined.
 
 ## Text search implementation (§8.2)
 

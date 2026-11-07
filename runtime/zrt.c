@@ -559,6 +559,10 @@ const char *zrt_error_name(uint32_t code) {
     if (code == (uint32_t)ZRT_ERR_NET_CONNECT) return "NetConnect";
     if (code == (uint32_t)ZRT_ERR_NET_IO) return "NetIo";
     if (code == (uint32_t)ZRT_ERR_NET_INVALID) return "NetInvalid";
+    if (code == (uint32_t)ZRT_ERR_WS_PROTOCOL) return "WsProtocol";
+    if (code == (uint32_t)ZRT_ERR_WS_TOOBIG) return "WsTooBig";
+    if (code == (uint32_t)ZRT_ERR_WS_IO) return "WsIo";
+    if (code == (uint32_t)ZRT_ERR_WS_CLOSED) return "WsClosed";
     if (code == 0u) return "ok";
     for (i = 0; i < g_error_count; i++) {
         if (g_errors[i].code == code) return g_errors[i].name;
@@ -595,6 +599,10 @@ uint32_t zrt_error_code(const char *name) {
     if (strcmp(name, "NetConnect") == 0) return (uint32_t)ZRT_ERR_NET_CONNECT;
     if (strcmp(name, "NetIo") == 0) return (uint32_t)ZRT_ERR_NET_IO;
     if (strcmp(name, "NetInvalid") == 0) return (uint32_t)ZRT_ERR_NET_INVALID;
+    if (strcmp(name, "WsProtocol") == 0) return (uint32_t)ZRT_ERR_WS_PROTOCOL;
+    if (strcmp(name, "WsTooBig") == 0) return (uint32_t)ZRT_ERR_WS_TOOBIG;
+    if (strcmp(name, "WsIo") == 0) return (uint32_t)ZRT_ERR_WS_IO;
+    if (strcmp(name, "WsClosed") == 0) return (uint32_t)ZRT_ERR_WS_CLOSED;
     return 0u;
 }
 
@@ -1524,6 +1532,9 @@ typedef struct zrt_http_res_header {
     size_t value_len;
 } zrt_http_res_hdr;
 
+struct zrt_http_request;
+struct zrt_http_response;
+
 typedef struct zrt_http_request {
     const uint8_t *method;
     size_t method_len;
@@ -1539,6 +1550,9 @@ typedef struct zrt_http_request {
     size_t header_count;
     const uint8_t *body;
     size_t body_len;
+    struct zrt_http_response *response; /* set by the connection loop */
+    int64_t fd;                          /* raw connection fd (WS upgrade) */
+    int conn_taken;                      /* fd ownership moved to the handler */
 } zrt_http_request;
 
 typedef struct zrt_http_response {
@@ -1551,6 +1565,8 @@ typedef struct zrt_http_response {
     uint8_t *body;
     size_t body_len;
     size_t body_cap;
+    struct zrt_http_request *request; /* set by the connection loop */
+    int upgrade_ws;                    /* zrt_http_res_upgrade_ws() was called */
 } zrt_http_response;
 
 typedef struct zrt_http_conn {
@@ -2469,9 +2485,16 @@ static void zrt_http_drain(int fd) {
 /* Worker / connection loop                                                  */
 /* ------------------------------------------------------------------------- */
 
-static void zrt_http_handle_connection(struct zrt_http_server *srv, int fd) {
+/* Defined with the WebSocket section below (writes the 101 handshake). */
+static int zrt_http_write_ws_101(int fd, struct zrt_http_request *req,
+                                 struct zrt_http_response *res);
+
+/* Returns 1 when the worker should close the connection fd, 0 when the fd
+ * ownership was transferred to a WebSocket handler (zrt_http_req_take_conn). */
+static int zrt_http_handle_connection(struct zrt_http_server *srv, int fd) {
     zrt_http_conn cn;
     unsigned served = 0;
+    int close_fd = 1;
 
     memset(&cn, 0, sizeof cn);
     cn.fd = fd;
@@ -2483,7 +2506,7 @@ static void zrt_http_handle_connection(struct zrt_http_server *srv, int fd) {
         free(cn.rbuf);
         free(cn.hdr_buf);
         zrt_http_send_error(fd, 500);
-        return;
+        return 1;
     }
     while (served < ZRT_HTTP_MAX_KEEPALIVE_REQUESTS) {
         zrt_http_request req;
@@ -2510,6 +2533,10 @@ static void zrt_http_handle_connection(struct zrt_http_server *srv, int fd) {
         __atomic_fetch_add(&srv->requests, 1u, __ATOMIC_SEQ_CST);
         memset(&res, 0, sizeof res);
         res.status = 200;
+        res.request = &req;
+        req.response = &res;
+        req.fd = (int64_t)fd;
+        req.conn_taken = 0;
         if (srv->handler != NULL) {
             uint64_t req_h = (uint64_t)(uintptr_t)&req;
             uint64_t res_h = (uint64_t)(uintptr_t)&res;
@@ -2522,6 +2549,21 @@ static void zrt_http_handle_connection(struct zrt_http_server *srv, int fd) {
                 res.body_len = 0;
             }
         }
+        if (req.conn_taken) {
+            /* WebSocket upgrade: take_conn already wrote 101; the handler owns
+             * (and must close) the fd. No normal response, no keep-alive. */
+            free(res.body);
+            close_fd = 0;
+            break;
+        }
+        if (res.upgrade_ws) {
+            /* Handler asked for an upgrade but never took the connection:
+             * finish the 101 (best effort), then close (no WS loop can run). */
+            __atomic_fetch_add(&srv->errors, 1u, __ATOMIC_SEQ_CST);
+            (void)zrt_http_write_ws_101(fd, &req, &res);
+            free(res.body);
+            break;
+        }
         if (!zrt_http_write_response(&cn, &req, &res, &keep)) {
             __atomic_fetch_add(&srv->errors, 1u, __ATOMIC_SEQ_CST);
             free(res.body);
@@ -2533,6 +2575,7 @@ static void zrt_http_handle_connection(struct zrt_http_server *srv, int fd) {
     free(cn.rbuf);
     free(cn.hdr_buf);
     free(cn.body_buf);
+    return close_fd;
 }
 
 static void *zrt_http_worker_main(void *arg) {
@@ -2560,8 +2603,7 @@ static void *zrt_http_worker_main(void *arg) {
         }
         pthread_mutex_unlock(&srv->mu);
         if (fd < 0) return NULL; /* stop && queue drained */
-        zrt_http_handle_connection(srv, fd);
-        close(fd);
+        if (zrt_http_handle_connection(srv, fd)) close(fd);
     }
 }
 
@@ -3308,5 +3350,394 @@ int32_t zrt_net_set_timeout(int64_t fd, int32_t ms) {
     if (setsockopt((int)fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) != 0) {
         return ZRT_ERR_NET_IO;
     }
+    return 0;
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* WebSocket server handshake + frames (RFC 6455, M2-24)                     */
+/* ------------------------------------------------------------------------- */
+
+/* --- self-contained SHA-1 (no deps) ------------------------------------- */
+
+typedef struct zrt_sha1_ctx {
+    uint32_t h[5];
+    uint64_t total;
+    uint8_t buf[64];
+    size_t used;
+} zrt_sha1_ctx;
+
+static uint32_t zrt_sha1_rotl(uint32_t v, int bits) {
+    return (v << bits) | (v >> (32 - bits));
+}
+
+static void zrt_sha1_init(zrt_sha1_ctx *c) {
+    c->h[0] = 0x67452301u;
+    c->h[1] = 0xEFCDAB89u;
+    c->h[2] = 0x98BADCFEu;
+    c->h[3] = 0x10325476u;
+    c->h[4] = 0xC3D2E1F0u;
+    c->total = 0u;
+    c->used = 0u;
+}
+
+static void zrt_sha1_block(zrt_sha1_ctx *c, const uint8_t *p) {
+    uint32_t w[80];
+    uint32_t a;
+    uint32_t b;
+    uint32_t cc;
+    uint32_t d;
+    uint32_t e;
+    uint32_t f;
+    uint32_t k;
+    uint32_t temp;
+    int i;
+    for (i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)p[4 * i] << 24) | ((uint32_t)p[4 * i + 1] << 16) |
+               ((uint32_t)p[4 * i + 2] << 8) | (uint32_t)p[4 * i + 3];
+    }
+    for (i = 16; i < 80; i++) {
+        w[i] = zrt_sha1_rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+    a = c->h[0];
+    b = c->h[1];
+    cc = c->h[2];
+    d = c->h[3];
+    e = c->h[4];
+    for (i = 0; i < 80; i++) {
+        if (i < 20) {
+            f = (b & cc) | ((~b) & d);
+            k = 0x5A827999u;
+        } else if (i < 40) {
+            f = b ^ cc ^ d;
+            k = 0x6ED9EBA1u;
+        } else if (i < 60) {
+            f = (b & cc) | (b & d) | (cc & d);
+            k = 0x8F1BBCDCu;
+        } else {
+            f = b ^ cc ^ d;
+            k = 0xCA62C1D6u;
+        }
+        temp = zrt_sha1_rotl(a, 5) + f + e + k + w[i];
+        e = d;
+        d = cc;
+        cc = zrt_sha1_rotl(b, 30);
+        b = a;
+        a = temp;
+    }
+    c->h[0] += a;
+    c->h[1] += b;
+    c->h[2] += cc;
+    c->h[3] += d;
+    c->h[4] += e;
+}
+
+static void zrt_sha1_update(zrt_sha1_ctx *c, const uint8_t *data, size_t len) {
+    c->total += (uint64_t)len;
+    while (len > 0u) {
+        size_t take;
+        if (c->used == 0u && len >= 64u) {
+            zrt_sha1_block(c, data);
+            data += 64u;
+            len -= 64u;
+            continue;
+        }
+        take = 64u - c->used;
+        if (take > len) take = len;
+        memcpy(c->buf + c->used, data, take);
+        c->used += take;
+        data += take;
+        len -= take;
+        if (c->used == 64u) {
+            zrt_sha1_block(c, c->buf);
+            c->used = 0u;
+        }
+    }
+}
+
+static void zrt_sha1_final(zrt_sha1_ctx *c, uint8_t out[20]) {
+    uint64_t bits = c->total * 8u;
+    uint8_t pad[64];
+    uint8_t lenbuf[8];
+    size_t padlen;
+    int i;
+    memset(pad, 0, sizeof pad);
+    pad[0] = 0x80u;
+    padlen = c->used < 56u ? 56u - c->used : 120u - c->used;
+    zrt_sha1_update(c, pad, padlen);
+    for (i = 0; i < 8; i++) lenbuf[i] = (uint8_t)(bits >> (56 - 8 * i));
+    zrt_sha1_update(c, lenbuf, 8u);
+    for (i = 0; i < 5; i++) {
+        out[4 * i] = (uint8_t)(c->h[i] >> 24);
+        out[4 * i + 1] = (uint8_t)(c->h[i] >> 16);
+        out[4 * i + 2] = (uint8_t)(c->h[i] >> 8);
+        out[4 * i + 3] = (uint8_t)c->h[i];
+    }
+}
+
+/* --- base64 (standard alphabet + '=' padding) --------------------------- */
+
+static void zrt_base64_encode(const uint8_t *in, size_t n, char *out) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t i = 0u;
+    size_t o = 0u;
+    while (i + 3u <= n) {
+        out[o++] = tbl[in[i] >> 2];
+        out[o++] = tbl[((in[i] & 0x03u) << 4) | (in[i + 1u] >> 4)];
+        out[o++] = tbl[((in[i + 1u] & 0x0Fu) << 2) | (in[i + 2u] >> 6)];
+        out[o++] = tbl[in[i + 2u] & 0x3Fu];
+        i += 3u;
+    }
+    if (n - i == 1u) {
+        out[o++] = tbl[in[i] >> 2];
+        out[o++] = tbl[(in[i] & 0x03u) << 4];
+        out[o++] = '=';
+        out[o++] = '=';
+    } else if (n - i == 2u) {
+        out[o++] = tbl[in[i] >> 2];
+        out[o++] = tbl[((in[i] & 0x03u) << 4) | (in[i + 1u] >> 4)];
+        out[o++] = tbl[(in[i + 1u] & 0x0Fu) << 2];
+        out[o++] = '=';
+    }
+    out[o] = 0;
+}
+
+static int zrt_ws_compute_accept(const uint8_t *key, size_t key_len, char *out) {
+    static const char guid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    zrt_sha1_ctx ctx;
+    uint8_t digest[20];
+    if (key == NULL || out == NULL) return 0;
+    zrt_sha1_init(&ctx);
+    zrt_sha1_update(&ctx, key, key_len);
+    zrt_sha1_update(&ctx, (const uint8_t *)guid, sizeof guid - 1u);
+    zrt_sha1_final(&ctx, digest);
+    zrt_base64_encode(digest, sizeof digest, out);
+    return 1;
+}
+
+zstr zrt_ws_accept_key(zstr key) {
+    static _Thread_local char accept_buf[32];
+    zstr out;
+    out.ptr = NULL;
+    out.len = 0u;
+    if (key.ptr == NULL || key.len == 0u || key.len > 1024u) return out;
+    if (!zrt_ws_compute_accept(key.ptr, key.len, accept_buf)) return out;
+    out.ptr = (const uint8_t *)accept_buf;
+    out.len = strlen(accept_buf);
+    return out;
+}
+
+/* --- upgrade handshake -------------------------------------------------- */
+
+static int zrt_http_write_ws_101(int fd, struct zrt_http_request *req,
+                                 struct zrt_http_response *res) {
+    const zrt_http_header *key;
+    char accept[64];
+    char hdr[2048];
+    size_t hlen = 0u;
+    size_t i;
+    int user_upgrade = 0;
+    int user_conn = 0;
+    int user_accept = 0;
+
+    if (req == NULL || res == NULL) return 0;
+    key = zrt_http_req_find_header(req, "sec-websocket-key");
+    if (key == NULL) return 0;
+    if (!zrt_ws_compute_accept(key->value, key->value_len, accept)) return 0;
+    for (i = 0; i < res->header_count; i++) {
+        const zrt_http_res_hdr *h = &res->headers[i];
+        if (zrt_http_ieq(h->name, h->name_len, "upgrade")) user_upgrade = 1;
+        else if (zrt_http_ieq(h->name, h->name_len, "connection")) user_conn = 1;
+        else if (zrt_http_ieq(h->name, h->name_len, "sec-websocket-accept")) user_accept = 1;
+    }
+
+#define ZRT_WS_PUT(...)                                                             \
+    do {                                                                            \
+        int _n = snprintf(hdr + hlen, sizeof(hdr) - hlen, __VA_ARGS__);             \
+        if (_n < 0 || (size_t)_n >= sizeof(hdr) - hlen) return 0;                   \
+        hlen += (size_t)_n;                                                         \
+    } while (0)
+
+    ZRT_WS_PUT("HTTP/1.1 101 Switching Protocols\r\n");
+    if (!user_upgrade) ZRT_WS_PUT("Upgrade: websocket\r\n");
+    if (!user_conn) ZRT_WS_PUT("Connection: Upgrade\r\n");
+    if (!user_accept) ZRT_WS_PUT("Sec-WebSocket-Accept: %s\r\n", accept);
+    for (i = 0; i < res->header_count; i++) {
+        const zrt_http_res_hdr *h = &res->headers[i];
+        /* M2-24 fix: user-provided Upgrade/Connection/Sec-WebSocket-Accept must
+         * be emitted. They are emitted exactly once: the automatic headers
+         * above are suppressed when the same name is present (user_* flags),
+         * so the caller controls those three values without duplication. */
+        ZRT_WS_PUT("%.*s: %.*s\r\n", (int)h->name_len, (const char *)h->name,
+                   (int)h->value_len, (const char *)h->value);
+    }
+    ZRT_WS_PUT("\r\n");
+#undef ZRT_WS_PUT
+    return zrt_http_send_all(fd, hdr, hlen);
+}
+
+int32_t zrt_http_res_upgrade_ws(uint64_t res_h) {
+    zrt_http_response *res = zrt_http_res_ptr(res_h);
+    if (res == NULL || res->request == NULL) return ZRT_ERR_WS_PROTOCOL;
+    if (res->request->version != 11) return ZRT_ERR_WS_PROTOCOL;
+    if (zrt_http_req_find_header(res->request, "sec-websocket-key") == NULL) {
+        return ZRT_ERR_WS_PROTOCOL;
+    }
+    res->upgrade_ws = 1;
+    return 0;
+}
+
+int64_t zrt_http_req_take_conn(uint64_t req_h) {
+    zrt_http_request *req = zrt_http_req_ptr(req_h);
+    if (req == NULL) return (int64_t)ZRT_ERR_HTTP_INVALID;
+    if (req->response == NULL || !req->response->upgrade_ws) {
+        return (int64_t)ZRT_ERR_WS_PROTOCOL;
+    }
+    if (req->fd < 0) return (int64_t)ZRT_ERR_WS_IO;
+    if (req->conn_taken) return req->fd;
+    if (!zrt_http_write_ws_101((int)req->fd, req, req->response)) {
+        return (int64_t)ZRT_ERR_WS_IO;
+    }
+    req->conn_taken = 1;
+    return req->fd;
+}
+
+/* --- frames ------------------------------------------------------------- */
+
+/* 1 = ok, 0 = EOF (*eof set) or I/O error. */
+static int zrt_ws_recv_exact(int fd, uint8_t *dst, size_t n, int *eof) {
+    size_t got = 0u;
+    *eof = 0;
+    while (got < n) {
+        ssize_t r = recv(fd, dst + got, n - got, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (r == 0) {
+            *eof = 1;
+            return 0;
+        }
+        got += (size_t)r;
+    }
+    return 1;
+}
+
+int64_t zrt_ws_send(int64_t fd, int32_t opcode, uint8_t *payload, size_t len) {
+    uint8_t hdr[10];
+    size_t hn = 2u;
+    struct iovec iov[2];
+    int iovcnt = 1;
+
+    if (fd < 0 || fd > (int64_t)INT32_MAX || (payload == NULL && len != 0u)) {
+        return (int64_t)ZRT_ERR_WS_IO;
+    }
+    if (!(opcode == 0 || opcode == 1 || opcode == 2 || opcode == 8 || opcode == 9 ||
+          opcode == 10)) {
+        return (int64_t)ZRT_ERR_WS_PROTOCOL;
+    }
+    if (len > (size_t)ZRT_WS_MAX_PAYLOAD) return (int64_t)ZRT_ERR_WS_TOOBIG;
+    if (opcode >= 8 && len > 125u) return (int64_t)ZRT_ERR_WS_PROTOCOL;
+    hdr[0] = (uint8_t)(0x80u | (uint8_t)opcode);
+    if (len <= 125u) {
+        hdr[1] = (uint8_t)len;
+    } else if (len <= 65535u) {
+        hdr[1] = (uint8_t)126u;
+        hdr[2] = (uint8_t)((len >> 8) & 0xFFu);
+        hdr[3] = (uint8_t)(len & 0xFFu);
+        hn = 4u;
+    } else {
+        unsigned i;
+        hdr[1] = (uint8_t)127u;
+        for (i = 0; i < 8u; i++) {
+            hdr[2u + i] = (uint8_t)(((uint64_t)len >> (56u - 8u * i)) & 0xFFu);
+        }
+        hn = 10u;
+    }
+    iov[0].iov_base = hdr;
+    iov[0].iov_len = hn;
+    if (len > 0u) {
+        iov[1].iov_base = payload;
+        iov[1].iov_len = len;
+        iovcnt = 2;
+    }
+    if (!zrt_http_sendv_all((int)fd, iov, iovcnt)) return (int64_t)ZRT_ERR_WS_IO;
+    return (int64_t)len;
+}
+
+int64_t zrt_ws_recv(int64_t fd, uint8_t *buf, size_t cap, int32_t *opcode) {
+    uint8_t hdr[2];
+    uint8_t ext[8];
+    uint8_t mask[4];
+    uint64_t len;
+    int eof = 0;
+    int fin;
+    int opc;
+    int masked;
+    size_t i;
+
+    if (opcode != NULL) *opcode = 0;
+    if (fd < 0 || fd > (int64_t)INT32_MAX || opcode == NULL ||
+        (buf == NULL && cap != 0u)) {
+        return (int64_t)ZRT_ERR_WS_IO;
+    }
+    if (!zrt_ws_recv_exact((int)fd, hdr, 2u, &eof)) {
+        return eof ? (int64_t)ZRT_ERR_WS_CLOSED : (int64_t)ZRT_ERR_WS_IO;
+    }
+    fin = (hdr[0] & 0x80u) != 0u;
+    if ((hdr[0] & 0x70u) != 0u) return (int64_t)ZRT_ERR_WS_PROTOCOL; /* RSV bits */
+    opc = (int)hdr[0] & 0x0F;
+    masked = (hdr[1] & 0x80u) != 0u;
+    len = (uint64_t)(hdr[1] & 0x7Fu);
+    if (!masked) return (int64_t)ZRT_ERR_WS_PROTOCOL; /* client MUST mask */
+    if (len == 126u) {
+        if (!zrt_ws_recv_exact((int)fd, ext, 2u, &eof)) {
+            return eof ? (int64_t)ZRT_ERR_WS_CLOSED : (int64_t)ZRT_ERR_WS_IO;
+        }
+        len = ((uint64_t)ext[0] << 8) | (uint64_t)ext[1];
+        if (len < 126u) return (int64_t)ZRT_ERR_WS_PROTOCOL; /* non-minimal */
+    } else if (len == 127u) {
+        if (!zrt_ws_recv_exact((int)fd, ext, 8u, &eof)) {
+            return eof ? (int64_t)ZRT_ERR_WS_CLOSED : (int64_t)ZRT_ERR_WS_IO;
+        }
+        if ((ext[0] & 0x80u) != 0u) return (int64_t)ZRT_ERR_WS_PROTOCOL;
+        len = 0u;
+        for (i = 0; i < 8u; i++) len = (len << 8) | (uint64_t)ext[i];
+    }
+    if (!(opc == 0 || opc == 1 || opc == 2 || opc == 8 || opc == 9 || opc == 10)) {
+        return (int64_t)ZRT_ERR_WS_PROTOCOL;
+    }
+    if (!fin || opc == 0) return (int64_t)ZRT_ERR_WS_PROTOCOL; /* no fragmentation */
+    if (opc >= 8 && len > 125u) return (int64_t)ZRT_ERR_WS_PROTOCOL;
+    if (len > (uint64_t)ZRT_WS_MAX_PAYLOAD) return (int64_t)ZRT_ERR_WS_TOOBIG;
+    if (len > (uint64_t)cap) return (int64_t)ZRT_ERR_WS_TOOBIG;
+    if (!zrt_ws_recv_exact((int)fd, mask, 4u, &eof)) {
+        return eof ? (int64_t)ZRT_ERR_WS_CLOSED : (int64_t)ZRT_ERR_WS_IO;
+    }
+    if (len > 0u) {
+        if (!zrt_ws_recv_exact((int)fd, buf, (size_t)len, &eof)) {
+            return eof ? (int64_t)ZRT_ERR_WS_CLOSED : (int64_t)ZRT_ERR_WS_IO;
+        }
+        for (i = 0; i < (size_t)len; i++) buf[i] = (uint8_t)(buf[i] ^ mask[i & 3u]);
+    }
+    *opcode = (int32_t)opc;
+    if (opc == 8) {
+        /* Echo the close frame (RFC 6455 §5.5.1), then report CLOSED; the
+         * caller still owns the fd and must close it once. */
+        (void)zrt_ws_send(fd, 8, buf, (size_t)len);
+        return (int64_t)ZRT_ERR_WS_CLOSED;
+    }
+    return (int64_t)len;
+}
+
+int32_t zrt_ws_close(int64_t fd, int32_t code) {
+    uint8_t payload[2];
+    if (fd < 0 || fd > (int64_t)INT32_MAX || code < 0 || code > 65535) {
+        return ZRT_ERR_WS_IO;
+    }
+    payload[0] = (uint8_t)((code >> 8) & 0xFF);
+    payload[1] = (uint8_t)(code & 0xFF);
+    (void)zrt_ws_send(fd, 8, payload, 2u);
+    if (close((int)fd) != 0) return ZRT_ERR_WS_IO;
     return 0;
 }

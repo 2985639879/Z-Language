@@ -1440,3 +1440,40 @@ test "instantiate: array literal with comptime length parameter" {
     try testing.expect(orig_a.array_lit.ty.?.* == .array_param);
     try testing.expectEqualStrings("N", orig_a.array_lit.ty.?.array_param.name);
 }
+
+test "instantiate: RFC-0019 dyn generic arguments are substituted" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    // Generic interface/impl declarations are not monomorphized here, but the
+    // `dyn Container<T>` type form carries args in `named.args`, so ordinary
+    // type substitution covers it.
+    const f = try parseFirstFn(alloc,
+        \\fn f<T>(x: dyn Container<T>, y: Box<T>) -> void {
+        \\    return;
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+
+    const i32_ref = try namedType(alloc, "i32");
+    var params = [_][]const u8{"T"};
+    var args = [_]*ast.TypeRef{i32_ref};
+    var env = Env.init(alloc, &params, &args);
+    const clone = try env.fnDecl(f, "f$i32");
+
+    const dyn_ty = clone.params[0].ty;
+    try testing.expect(dyn_ty.* == .named);
+    try testing.expectEqualStrings("dyn Container", dyn_ty.named.name);
+    try testing.expectEqual(@as(usize, 1), dyn_ty.named.args.len);
+    try testing.expectEqualStrings("i32", namedName(dyn_ty.named.args[0]));
+    try testing.expect(ptrDiff(dyn_ty.named.args[0], f.params[0].ty.named.args[0]));
+
+    // Sibling `Box<T>` param substituted as usual.
+    try testing.expectEqualStrings("Box", namedName(clone.params[1].ty));
+    try testing.expectEqualStrings("i32", namedName(clone.params[1].ty.named.args[0]));
+
+    // Input AST untouched.
+    try testing.expectEqualStrings("dyn Container", f.params[0].ty.named.name);
+    try testing.expectEqualStrings("T", namedName(f.params[0].ty.named.args[0]));
+}

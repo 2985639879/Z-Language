@@ -1,0 +1,278 @@
+#![unsafe]
+
+//! Z M2-24 标准库：WebSocket 服务端（RFC 6455 最小子集；规范 §15.2）。
+//!
+//! 与 `std.http` handler 配合：`ws_upgrade(req, res)` 校验 `Sec-WebSocket-Key`、
+//! 设置 101/Upgrade/Connection/Sec-WebSocket-Accept 并由 runtime 完成升级；返回
+//! `Conn{fd}` 后在 handler 内收发帧（runtime 在 handler 返回后关闭连接）。
+//!
+//! 帧语义（M2）：
+//! * `send_text` opcode=1、`send_binary` opcode=2（未分片、服务端不 mask、≤1MiB）；
+//! * `send_ping` opcode=9；`recv` 自动回 pong（opcode=9→回 10 并继续读下一帧），
+//!   自动忽略 pong（opcode=10）；收到 close（8）→ 回 close 帧，返回 opcode=8 消息；
+//! * 只支持 FIN=1 单帧；分片重组 / permessage-deflate / TLS 未实现（M3）。
+//! 错误码映射 runtime `ZRT_ERR_WS_*`：-4010 protocol / -4011 too_large /
+//! -4012 io / -4013 closed / -4014 invalid。
+
+import std.http;
+import std.obs_rt;
+
+error WsError {
+    protocol
+    too_large
+    io
+    closed
+    invalid
+}
+
+pub const WS_ERR_PROTOCOL: i64 = -4010;
+pub const WS_ERR_TOO_LARGE: i64 = -4011;
+pub const WS_ERR_IO: i64 = -4012;
+pub const WS_ERR_CLOSED: i64 = -4013;
+pub const WS_ERR_INVALID: i64 = -4014;
+
+pub const WS_OP_TEXT: i32 = 1;
+pub const WS_OP_BINARY: i32 = 2;
+pub const WS_OP_CLOSE: i32 = 8;
+pub const WS_OP_PING: i32 = 9;
+pub const WS_OP_PONG: i32 = 10;
+
+/// 控制帧（close/ping/pong）。
+pub fn ws_is_control(opcode: i32) -> bool {
+    return opcode >= 8;
+}
+
+/// 收到的一帧：opcode（1=text,2=binary,8=close）+ payload 字节数（写入 recv 的 buf）。
+pub struct WsMsg {
+    opcode: i32
+    len: usize
+}
+
+extern fn zrt_ws_accept_key(key: str) -> str;
+extern fn zrt_http_res_upgrade_ws(res: u64) -> i32;
+extern fn zrt_http_req_take_conn(req: u64) -> i64;
+extern fn zrt_ws_send(fd: i64, opcode: i32, payload: *mut u8, len: usize) -> i64;
+extern fn zrt_ws_recv(fd: i64, buf: *mut u8, cap: usize, opcode: *mut i32) -> i64;
+extern fn zrt_ws_close(fd: i64, code: i32) -> i32;
+
+/// `Sec-WebSocket-Accept` = base64(SHA1(key + GUID))（runtime 静态缓冲视图）。
+pub fn ws_accept(key: str) -> str {
+    return zrt_ws_accept_key(key);
+}
+
+fn ws_write_u64_dec(out: *mut u8, pos: usize, v: u64) -> usize {
+    var digits: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var n: usize = 0;
+    var x = v;
+    if (x == 0) {
+        digits[0] = 48;
+        n = 1;
+    }
+    while (x > 0 and n < 20) {
+        digits[n] = (48 + (x % 10)) as u8;
+        x = x / 10;
+        n += 1;
+    }
+    var p = pos;
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        * (out + p) = digits[i];
+        p += 1;
+    }
+    return p;
+}
+
+/// 已升级的 WebSocket 连接（fd 句柄；handler 返回后由 runtime 关闭）。
+pub class Conn {
+    fd: i64
+
+    fn send(self: &Conn, opcode: i32, s: str) -> WsError!void {
+        let n = @len(s);
+        if (n > 1048576) {
+            return error.too_large;
+        }
+        let raw = @alloc(n + 1) catch |e| {
+            return error.io;
+        };
+        var buf: *mut u8 = raw as *mut u8;
+        var i: usize = 0;
+        while (i < n) {
+            *(buf + i) = s[i];
+            i += 1;
+        }
+        let rc = zrt_ws_send(self.fd, opcode, buf, n);
+        @free(raw, n + 1);
+        if (rc >= 0) {
+            return;
+        }
+        if (rc == WS_ERR_PROTOCOL) {
+            return error.protocol;
+        }
+        if (rc == WS_ERR_TOO_LARGE) {
+            return error.too_large;
+        }
+        if (rc == WS_ERR_CLOSED) {
+            return error.closed;
+        }
+        if (rc == WS_ERR_INVALID) {
+            return error.invalid;
+        }
+        if (rc == WS_ERR_IO) {
+            return error.io;
+        }
+        return error.io;
+    }
+
+    /// 发送文本帧（opcode=1）。
+    pub fn send_text(self: &Conn, s: str) -> WsError!void {
+        return self.send(WS_OP_TEXT, s);
+    }
+
+    /// 发送二进制帧（opcode=2；`bytes` 为原始字节视图）。
+    pub fn send_binary(self: &Conn, bytes: str) -> WsError!void {
+        return self.send(WS_OP_BINARY, bytes);
+    }
+
+    /// 发送 ping（opcode=9）。
+    pub fn send_ping(self: &Conn, payload: str) -> WsError!void {
+        return self.send(WS_OP_PING, payload);
+    }
+
+    /// 接收一帧（阻塞）：
+    /// * ping 自动回 pong 并继续等待下一帧；pong 自动忽略；
+    /// * close 自动回 close 帧，返回 `WsMsg{opcode=8}`；
+    /// * 返回 `WsMsg{opcode,len}`，payload 写入 `buf`（cap 不足 → too_large）。
+    pub fn recv(self: &Conn, buf: *mut u8, cap: usize) -> WsError!WsMsg {
+        var guard: usize = 0;
+        while (guard < 64) {
+            guard += 1;
+            var op: i32 = 0;
+            let n = zrt_ws_recv(self.fd, buf, cap, (&mut op) as *mut i32);
+            if (n < 0) {
+                if (n == WS_ERR_PROTOCOL) {
+                    return error.protocol;
+                }
+                if (n == WS_ERR_TOO_LARGE) {
+                    return error.too_large;
+                }
+                if (n == WS_ERR_CLOSED) {
+                    return WsMsg { opcode: WS_OP_CLOSE, len: 0 };
+                }
+                if (n == WS_ERR_INVALID) {
+                    return error.invalid;
+                }
+                if (n == WS_ERR_IO) {
+                    return error.io;
+                }
+                return error.io;
+            }
+            if (op == WS_OP_PING) {
+                let _ = zrt_ws_send(self.fd, WS_OP_PONG, buf, n as usize);
+                continue;
+            }
+            if (op == WS_OP_PONG) {
+                continue;
+            }
+            if (op == WS_OP_CLOSE) {
+                let _ = zrt_ws_close(self.fd, 1000);
+            }
+            return WsMsg { opcode: op, len: n as usize };
+        }
+        return error.protocol;
+    }
+
+    /// 发送 close 帧并关闭连接（幂等；错误忽略）。
+    pub fn close(self: &Conn, code: i32) -> void {
+        let rc = zrt_ws_close(self.fd, code);
+    }
+}
+
+/// 显式设置升级响应头（Upgrade/Connection/Sec-WebSocket-Accept）。
+/// runtime 在 take_conn 时对用户提供的这三个头抑制自动副本、原样输出 handler 值
+/// （M2-24 回归修复后）；不调用时由 runtime 自动生成等价头。
+pub fn ws_set_upgrade_headers(req: &Request, res: &mut Response) -> WsError!void {
+    let key_opt = req.header("Sec-WebSocket-Key");
+    if (key_opt) |key| {
+    } else {
+        return error.protocol;
+    }
+    let key = key_opt orelse {
+        return error.protocol;
+    };
+    res.header("Upgrade", "websocket");
+    res.header("Connection", "Upgrade");
+    res.header("Sec-WebSocket-Accept", ws_accept(key));
+    return;
+}
+
+/// 握手升级：读 `Sec-WebSocket-Key`、设置 101/Upgrade/Connection/
+/// `Sec-WebSocket-Accept`，由 runtime 完成升级并返回连接 fd。
+pub fn ws_upgrade(req: &Request, res: &mut Response) -> WsError!Conn {
+    let key_opt = req.header("Sec-WebSocket-Key");
+    if (key_opt) |key| {
+    } else {
+        return error.protocol;
+    }
+    let key = key_opt orelse {
+        return error.protocol;
+    };
+    // 只设 101；Upgrade/Connection/Sec-WebSocket-Accept 由 runtime 在
+    // take_conn 时按 Sec-WebSocket-Key 自动写出（runtime 当前从 res headers 里
+    // 过滤用户预设的这三个名字但不回写，见 M2-24 联调记录；M3 可改回显式设置）。
+    res.status(101);
+    let rc = zrt_http_res_upgrade_ws(res.handle());
+    if (rc != 0) {
+        return error.protocol;
+    }
+    let fd = zrt_http_req_take_conn(req.handle());
+    if (fd < 0) {
+        return error.protocol;
+    }
+    return Conn { fd: fd };
+}
+
+#[test]
+fn test_ws_pure_constants() -> !void {
+    if (ws_is_control(WS_OP_CLOSE)) {
+    } else {
+        return error.ws_test_failed;
+    }
+    if (ws_is_control(WS_OP_PING)) {
+    } else {
+        return error.ws_test_failed;
+    }
+    if (ws_is_control(WS_OP_TEXT)) {
+        return error.ws_test_failed;
+    }
+    if (WS_ERR_PROTOCOL == WS_ERR_TOO_LARGE) {
+        return error.ws_test_failed;
+    }
+    var b: [8]u8 = [8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    let p = ws_write_u64_dec((&mut b[0]) as *mut u8, 0, 12345);
+    if (p != 5) {
+        return error.ws_test_failed;
+    }
+    return;
+}

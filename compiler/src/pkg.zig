@@ -7,13 +7,38 @@
 //!   pub fn run(alloc, args_after_pkg, stdout, stderr) !u8
 //!   pub fn dependencyRoots(alloc, project_dir) ![]DepRoot
 //!
-//! M2-8 is strictly **offline**: registry operations (publish/yank/deprecate,
-//! vulnerability databases) are explicit "offline: not supported" errors with
-//! exit code 2. Nothing here pretends to reach a network.
+//! M2-8 offline mode remains the default: path dependencies, deterministic
+//! lockfile, verify/audit/sbom, `publish --dry-run`. Registry operations that
+//! need a network without the new flags (yank/deprecate, vulnerability DB,
+//! publish without `--registry`) are explicit "offline: ..." errors (exit 2).
+//!
+//! M2-23 adds an **explicitly opt-in** plain-HTTP registry (TLS is M3):
+//!   registry protocol
+//!     GET  <registry>/index/<name>              -> {"name","versions":[...]}
+//!     GET  <registry>/packages/<name>/<version> -> package document
+//!     PUT  <registry>/packages/<name>/<version> <- package document (Bearer token)
+//!   commands
+//!     z pkg publish --registry URL --token TOKEN [--key FILE]
+//!     z pkg add --registry URL <name>[@ver] [--version req] [--token T] [--trust-key HEX]
+//!     z pkg update [--token T] [--trust-key HEX]   (re-resolves registry deps)
+//!     z pkg keygen [--out DIR]                     (ed25519 seed 0600 + hex pubkey)
+//!   package document
+//!     { "name", "version", "edition", "manifest",
+//!       "files": [ {"path","sha256","content_b64"} ],
+//!       "dependencies": [...], "signature"?: hex, "pubkey"?: hex }
+//!   signature
+//!     ed25519 over SHA-256("z-pkg-v1\0" name "\0" version "\0" edition "\0"
+//!     + sorted path "\0" sha256_hex "\n" per file). Trusted keys come from
+//!     `z.pkg [trust] keys = ["<hex>", ...]`; `--trust-key` is persisted there.
+//!   cache
+//!     $Z_PKG_CACHE (default $HOME/.cache/z/pkg)/<sha256(registry)[0..12]>/
+//!     <name>-<version>/  (extracted z.pkg+src/** plus `.z-registry.json`)
+//!   bounds: 10s HTTP timeout, 16 MiB response/file/package payload,
+//!     4096 files, path traversal rejected; http:// only (https => M3 error).
 //!
 //! Manifest format: TOML subset — table headers, `key = value`, basic strings,
-//! integers, inline tables `{ k = v }` and `#` comments. Arrays/multi-line
-//! strings are rejected (M3). Unknown sections/keys are ignored when reading
+//! integers, inline tables `{ k = v }` and `#` comments; arrays of strings are
+//! accepted for `[trust] keys` (multi-line strings are still M3). Unknown sections/keys are ignored when reading
 //! and preserved by `add`/`remove` (those commands edit only dependency lines).
 //!
 //! Lockfile `z.lock`: deterministic JSON (sorted packages, no timestamps, no
@@ -28,9 +53,13 @@
 //!   ]
 //! }
 //! ```
+//! Registry packages additionally carry
+//! `"source": "registry+http://host:port"`, `"signature_status"` and `"pubkey"`.
+//!
 //! Tree hash: SHA-256 over sorted relative file paths + contents
 //! (`path\0content\0` per file); excludes `.git`, `zig-out`, `.zig-cache`,
-//! `build` and `z.lock`.
+//! `build`, `z.lock` and registry cache `.z-registry.json`. `publish --dry-run`
+//! hashes only the publishable set (`z.pkg` + `src/**`).
 
 const std = @import("std");
 
@@ -217,11 +246,15 @@ pub const PackageInfo = struct {
 
 pub const Dependency = struct {
     name: []const u8,
-    /// Path exactly as written in the manifest (relative, `../x` allowed).
-    path: []const u8,
+    /// Path dependency: relative path exactly as written (`../x` allowed).
+    path: ?[]const u8 = null,
+    /// Registry dependency: base URL (`http://host:port`, TLS is M3).
+    registry: ?[]const u8 = null,
+    /// Pinned version for a registry dependency (written by `z pkg add/update`).
+    resolved: ?[]const u8 = null,
     /// Raw constraint text (`^0.1.0`, `1.2.3`, `~1.2.3`, or "" for any).
-    version_req: []const u8,
-    req: VersionReq,
+    version_req: []const u8 = "",
+    req: VersionReq = .any,
 };
 
 pub const ZigLevel = enum { A, B };
@@ -243,6 +276,8 @@ pub const Manifest = struct {
     dependencies: []const Dependency = &.{},
     zig_dependencies: []const ZigDependency = &.{},
     compiler: CompilerOptions = .{},
+    /// Trusted ed25519 public keys (hex) for registry signature verification.
+    trust_keys: []const []const u8 = &.{},
 };
 
 /// Validate `[a-z][a-z0-9-]*` package names (§13.3.2).
@@ -418,6 +453,31 @@ fn parseInlineTable(alloc: std.mem.Allocator, raw: []const u8) ![]InlineField {
     return fields.toOwnedSlice();
 }
 
+/// Parse a TOML array of strings (`["a", "b"]`); other element types are
+/// rejected (the M2-8 TOML subset only needs string arrays for trust keys).
+fn parseTomlStringArray(alloc: std.mem.Allocator, raw: []const u8) ![][]const u8 {
+    const text = std.mem.trim(u8, raw, " \t\r");
+    if (text.len < 2 or text[0] != '[' or text[text.len - 1] != ']') return error.Invalid;
+    const body = text[1 .. text.len - 1];
+    const parts = try splitTopLevel(alloc, body, ',');
+    var out = std.ArrayList([]const u8).init(alloc);
+    for (parts) |part| {
+        if (part.len == 0) continue;
+        try out.append(try parseTomlString(alloc, part));
+    }
+    return out.toOwnedSlice();
+}
+
+fn validateRegistryUrl(self: *Ctx, url: []const u8, line_no: u32, dep: []const u8) !void {
+    if (std.mem.startsWith(u8, url, "https://")) {
+        return self.fail("z.pkg:{d}: dependency `{s}` uses https but TLS is not implemented (M3); use plain http:// for M2-23", .{ line_no, dep });
+    }
+    if (!std.mem.startsWith(u8, url, "http://")) {
+        return self.fail("z.pkg:{d}: dependency `{s}` registry URL must start with http://", .{ line_no, dep });
+    }
+    if (url.len == 7) return self.fail("z.pkg:{d}: dependency `{s}` registry URL has no host", .{ line_no, dep });
+}
+
 fn findField(fields: []const InlineField, key: []const u8) ?[]const u8 {
     for (fields) |f| if (std.mem.eql(u8, f.key, key)) return f.raw;
     return null;
@@ -427,13 +487,14 @@ fn findField(fields: []const InlineField, key: []const u8) ?[]const u8 {
 // Manifest parsing / validation
 // ===========================================================================
 
-const Section = enum { none, package, dependencies, zig_dependencies, compiler, unknown };
+const Section = enum { none, package, dependencies, zig_dependencies, compiler, trust, unknown };
 
 fn parseSection(name: []const u8) Section {
     if (std.mem.eql(u8, name, "package")) return .package;
     if (std.mem.eql(u8, name, "dependencies")) return .dependencies;
     if (std.mem.eql(u8, name, "zig-dependencies")) return .zig_dependencies;
     if (std.mem.eql(u8, name, "compiler")) return .compiler;
+    if (std.mem.eql(u8, name, "trust")) return .trust;
     return .unknown;
 }
 
@@ -442,6 +503,7 @@ fn parseManifest(self: *Ctx, text: []const u8) !Manifest {
     var deps = std.ArrayList(Dependency).init(self.alloc);
     var zig_deps = std.ArrayList(ZigDependency).init(self.alloc);
     var compiler = CompilerOptions{};
+    var trust_keys = std.ArrayList([]const u8).init(self.alloc);
     var section: Section = .none;
     var line_no: u32 = 0;
     var it = std.mem.splitScalar(u8, text, '\n');
@@ -486,24 +548,42 @@ fn parseManifest(self: *Ctx, text: []const u8) !Manifest {
                 }
                 const fields = parseInlineTable(self.alloc, val) catch
                     return self.fail("z.pkg:{d}: malformed inline table for dependency `{s}`", .{ line_no, key });
-                const dep_path = findField(fields, "path") orelse
-                    return self.fail("z.pkg:{d}: dependency `{s}` is missing `path`", .{ line_no, key });
-                const path = parseTomlString(self.alloc, dep_path) catch
-                    return self.fail("z.pkg:{d}: dependency `{s}` path must be a string", .{ line_no, key });
-                if (path.len == 0) return self.fail("z.pkg:{d}: dependency `{s}` path is empty", .{ line_no, key });
-                if (std.fs.path.isAbsolute(path)) return self.fail("z.pkg:{d}: dependency `{s}` path must be relative (lock must be reproducible)", .{ line_no, key });
-                var raw_req: []const u8 = "";
-                var req: VersionReq = .any;
+                var dep = Dependency{ .name = key };
+                if (findField(fields, "path")) |dep_path| {
+                    const path = parseTomlString(self.alloc, dep_path) catch
+                        return self.fail("z.pkg:{d}: dependency `{s}` path must be a string", .{ line_no, key });
+                    if (path.len == 0) return self.fail("z.pkg:{d}: dependency `{s}` path is empty", .{ line_no, key });
+                    if (std.fs.path.isAbsolute(path)) return self.fail("z.pkg:{d}: dependency `{s}` path must be relative (lock must be reproducible)", .{ line_no, key });
+                    dep.path = path;
+                }
+                if (findField(fields, "registry")) |reg_raw| {
+                    const url = parseTomlString(self.alloc, reg_raw) catch
+                        return self.fail("z.pkg:{d}: dependency `{s}` registry must be a string", .{ line_no, key });
+                    if (dep.path != null) return self.fail("z.pkg:{d}: dependency `{s}` cannot have both `path` and `registry`", .{ line_no, key });
+                    try validateRegistryUrl(self, url, line_no, key);
+                    dep.registry = url;
+                }
+                if (dep.path == null and dep.registry == null) {
+                    return self.fail("z.pkg:{d}: dependency `{s}` needs `path` (local) or `registry` (network)", .{ line_no, key });
+                }
                 if (findField(fields, "version")) |ver_raw| {
-                    raw_req = parseTomlString(self.alloc, ver_raw) catch
+                    dep.version_req = parseTomlString(self.alloc, ver_raw) catch
                         return self.fail("z.pkg:{d}: dependency `{s}` version must be a string", .{ line_no, key });
-                    req = parseVersionReq(self.alloc, raw_req) catch
-                        return self.fail("z.pkg:{d}: dependency `{s}` has an invalid version constraint `{s}` (exact/^/~ only)", .{ line_no, key, raw_req });
+                    dep.req = parseVersionReq(self.alloc, dep.version_req) catch
+                        return self.fail("z.pkg:{d}: dependency `{s}` has an invalid version constraint `{s}` (exact/^/~ only)", .{ line_no, key, dep.version_req });
+                }
+                if (findField(fields, "resolved")) |res_raw| {
+                    if (dep.registry == null) return self.fail("z.pkg:{d}: `resolved` is only valid for registry dependencies", .{line_no});
+                    const resolved = parseTomlString(self.alloc, res_raw) catch
+                        return self.fail("z.pkg:{d}: dependency `{s}` resolved version must be a string", .{ line_no, key });
+                    _ = parseSemver(self.alloc, resolved) catch
+                        return self.fail("z.pkg:{d}: dependency `{s}` resolved version `{s}` is not SemVer", .{ line_no, key, resolved });
+                    dep.resolved = resolved;
                 }
                 for (deps.items) |existing| {
                     if (std.mem.eql(u8, existing.name, key)) return self.fail("z.pkg:{d}: duplicate dependency `{s}`", .{ line_no, key });
                 }
-                try deps.append(.{ .name = key, .path = path, .version_req = raw_req, .req = req });
+                try deps.append(dep);
             },
             .zig_dependencies => {
                 if (val.len == 0 or val[0] != '{') {
@@ -535,6 +615,16 @@ fn parseManifest(self: *Ctx, text: []const u8) !Manifest {
                 }
                 try zig_deps.append(.{ .name = key, .url = url, .hash = hash, .level = level, .reason = reason });
             },
+            .trust => {
+                if (std.mem.eql(u8, key, "keys")) {
+                    const arr = parseTomlStringArray(self.alloc, val) catch
+                        return self.fail("z.pkg:{d}: `trust.keys` must be an array of strings", .{line_no});
+                    for (arr) |k| {
+                        if (!validHex64(k)) return self.fail("z.pkg:{d}: trusted key must be 64 hex chars (ed25519 public key)", .{line_no});
+                        try trust_keys.append(k);
+                    }
+                }
+            },
             .compiler => {
                 if (std.mem.eql(u8, key, "monomorph_budget")) {
                     compiler.monomorph_budget = parseTomlInt(val) catch
@@ -560,6 +650,7 @@ fn parseManifest(self: *Ctx, text: []const u8) !Manifest {
         .dependencies = try deps.toOwnedSlice(),
         .zig_dependencies = try zig_deps.toOwnedSlice(),
         .compiler = compiler,
+        .trust_keys = try trust_keys.toOwnedSlice(),
     };
 }
 
@@ -642,9 +733,24 @@ fn findSection(lines: []const []const u8, name: []const u8) ?SectionRange {
     return null;
 }
 
-fn editManifestAdd(self: *Ctx, text: []const u8, name: []const u8, path: []const u8, constraint: []const u8) ![]const u8 {
+fn registryDependencyLine(self: *Ctx, name: []const u8, registry: []const u8, constraint: []const u8, resolved: []const u8) ![]const u8 {
+    var out = std.ArrayList(u8).init(self.alloc);
+    try out.appendSlice(name);
+    try out.appendSlice(" = { registry = ");
+    try appendQuoted(&out, registry);
+    if (constraint.len != 0) {
+        try out.appendSlice(", version = ");
+        try appendQuoted(&out, constraint);
+    }
+    try out.appendSlice(", resolved = ");
+    try appendQuoted(&out, resolved);
+    try out.appendSlice(" }");
+    return out.toOwnedSlice();
+}
+
+/// Upsert `name = ...` inside `[dependencies]`, preserving every other line.
+fn editManifestUpsert(self: *Ctx, text: []const u8, name: []const u8, new_line: []const u8) ![]const u8 {
     const lines = try splitLines(self.alloc, text);
-    const new_line = try dependencyLine(self.alloc, name, path, constraint);
     var out = std.ArrayList([]const u8).init(self.alloc);
     if (findSection(lines, "dependencies")) |range| {
         var replaced = false;
@@ -682,6 +788,66 @@ fn editManifestAdd(self: *Ctx, text: []const u8, name: []const u8, path: []const
     return renderLines(self.alloc, out.items, trailing);
 }
 
+fn editManifestAdd(self: *Ctx, text: []const u8, name: []const u8, path: []const u8, constraint: []const u8) ![]const u8 {
+    const new_line = try dependencyLine(self.alloc, name, path, constraint);
+    return editManifestUpsert(self, text, name, new_line);
+}
+
+fn editManifestTrustKeys(self: *Ctx, text: []const u8, keys: []const []const u8) ![]const u8 {
+    if (keys.len == 0) return text;
+    // Render the merged key list as a TOML string array.
+    var list = std.ArrayList(u8).init(self.alloc);
+    try list.append('[');
+    var seen = std.ArrayList([]const u8).init(self.alloc);
+    for (keys) |k| {
+        var dup = false;
+        for (seen.items) |e| if (std.mem.eql(u8, e, k)) {
+            dup = true;
+        };
+        if (dup) continue;
+        try seen.append(k);
+        if (seen.items.len > 1) try list.appendSlice(", ");
+        try appendQuoted(&list, k);
+    }
+    try list.append(']');
+    const new_line = try std.fmt.allocPrint(self.alloc, "keys = {s}", .{list.items});
+
+    const lines = try splitLines(self.alloc, text);
+    var out = std.ArrayList([]const u8).init(self.alloc);
+    if (findSection(lines, "trust")) |range| {
+        var replaced = false;
+        var i: usize = 0;
+        while (i < lines.len) : (i += 1) {
+            if (i >= range.start and i < range.end) {
+                if (lineKey(lines[i])) |key| {
+                    if (std.mem.eql(u8, key, "keys")) {
+                        try out.append(new_line);
+                        replaced = true;
+                        continue;
+                    }
+                }
+            }
+            try out.append(lines[i]);
+        }
+        if (!replaced) {
+            var insert_at: usize = range.end;
+            while (insert_at > range.start) : (insert_at -= 1) {
+                if (std.mem.trim(u8, lines[insert_at - 1], " \t\r").len != 0) break;
+            }
+            try out.insert(insert_at, new_line);
+        }
+    } else {
+        try out.appendSlice(lines);
+        if (out.items.len > 0 and std.mem.trim(u8, out.items[out.items.len - 1], " \t\r").len != 0) {
+            try out.append("");
+        }
+        try out.append("[trust]");
+        try out.append(new_line);
+    }
+    const trailing = text.len > 0 and text[text.len - 1] == '\n';
+    return renderLines(self.alloc, out.items, trailing);
+}
+
 fn editManifestRemove(self: *Ctx, text: []const u8, name: []const u8) ![]const u8 {
     const lines = try splitLines(self.alloc, text);
     if (findSection(lines, "dependencies")) |range| {
@@ -712,6 +878,8 @@ fn editManifestRemove(self: *Ctx, text: []const u8, name: []const u8) ![]const u
 
 fn isExcludedPath(rel: []const u8) bool {
     if (std.mem.eql(u8, rel, "z.lock")) return true;
+    // Registry cache metadata is bookkeeping, not package content.
+    if (std.mem.eql(u8, rel, cache_meta_file)) return true;
     var it = std.mem.splitScalar(u8, rel, '/');
     while (it.next()) |part| {
         if (std.mem.eql(u8, part, ".git") or
@@ -780,12 +948,16 @@ fn treeHash(self: *Ctx, abs_dir: []const u8) ![]const u8 {
 pub const LockPackage = struct {
     name: []const u8,
     version: []const u8,
-    /// `path+<relative path exactly as written in the manifest>`.
+    /// `path+<relative path>` or `registry+<base url>`.
     source: []const u8,
     sha256: []const u8,
     constraint: []const u8,
     /// Names of direct dependencies (sorted).
     dependencies: []const []const u8 = &.{},
+    /// Registry packages only: `verified` | `signed` | `unsigned`.
+    signature_status: ?[]const u8 = null,
+    /// Registry packages only: signing public key (hex) when signed.
+    pubkey: ?[]const u8 = null,
 };
 
 /// `[zig-dependencies]` bookkeeping in the lock/SBOM (M2-8 does not download
@@ -815,6 +987,8 @@ const ResolvedDep = struct {
     /// is still validated against the resolved version).
     constraint: []const u8,
     dependencies: []const []const u8,
+    signature_status: ?[]const u8 = null,
+    pubkey: ?[]const u8 = null,
 };
 
 const BuildState = struct {
@@ -822,6 +996,7 @@ const BuildState = struct {
     resolved: std.ArrayList(ResolvedDep),
     visiting: std.ArrayList([]const u8),
     zig_packages: std.ArrayList(ZigLockPackage),
+    trust_keys: []const []const u8 = &.{},
 };
 
 fn addZigPackage(self: *Ctx, state: *BuildState, zd: ZigDependency) !void {
@@ -869,6 +1044,7 @@ fn buildLock(self: *Ctx, root: []const u8) !Lock {
         .resolved = std.ArrayList(ResolvedDep).init(self.alloc),
         .visiting = std.ArrayList([]const u8).init(self.alloc),
         .zig_packages = std.ArrayList(ZigLockPackage).init(self.alloc),
+        .trust_keys = root_manifest.trust_keys,
     };
     for (root_manifest.zig_dependencies) |zd| try addZigPackage(self, &state, zd);
     for (root_manifest.dependencies) |dep| {
@@ -896,6 +1072,8 @@ fn buildLock(self: *Ctx, root: []const u8) !Lock {
             .sha256 = r.sha256,
             .constraint = r.constraint,
             .dependencies = r.dependencies,
+            .signature_status = r.signature_status,
+            .pubkey = r.pubkey,
         });
     }
     var p: usize = 1;
@@ -932,11 +1110,19 @@ fn resolveDep(self: *Ctx, state: *BuildState, parent_root: []const u8, dep: Depe
     }
     // Already resolved (diamond dependency): must be the same package.
     if (findResolved(state, dep.name)) |existing| {
-        const abs = std.fs.path.join(self.alloc, &.{ parent_root, dep.path }) catch return error.OutOfMemory;
-        const real = std.fs.cwd().realpathAlloc(self.alloc, abs) catch
-            return self.fail("dependency `{s}` directory not found: `{s}` (run `z pkg verify`)", .{ dep.name, abs });
-        if (!std.mem.eql(u8, real, existing.abs_root)) {
-            return self.fail("dependency name `{s}` resolves to two different directories (`{s}` and `{s}`)", .{ dep.name, existing.abs_root, real });
+        if (dep.registry) |reg| {
+            const expected_source = try std.fmt.allocPrint(self.alloc, "registry+{s}", .{reg});
+            if (!std.mem.eql(u8, existing.source, expected_source)) {
+                return self.fail("dependency `{s}` resolves to two different sources (`{s}` and `{s}`)", .{ dep.name, existing.source, expected_source });
+            }
+        } else {
+            const dep_path = dep.path orelse return self.fail("dependency `{s}` has neither path nor registry", .{dep.name});
+            const abs = std.fs.path.join(self.alloc, &.{ parent_root, dep_path }) catch return error.OutOfMemory;
+            const real = std.fs.cwd().realpathAlloc(self.alloc, abs) catch
+                return self.fail("dependency `{s}` directory not found: `{s}` (run `z pkg verify`)", .{ dep.name, abs });
+            if (!std.mem.eql(u8, real, existing.abs_root)) {
+                return self.fail("dependency name `{s}` resolves to two different directories (`{s}` and `{s}`)", .{ dep.name, existing.abs_root, real });
+            }
         }
         const v = parseSemver(self.alloc, existing.version) catch unreachable;
         if (!reqSatisfied(dep.req, v)) {
@@ -944,7 +1130,11 @@ fn resolveDep(self: *Ctx, state: *BuildState, parent_root: []const u8, dep: Depe
         }
         return;
     }
-    const abs = std.fs.path.join(self.alloc, &.{ parent_root, dep.path }) catch return error.OutOfMemory;
+    if (dep.registry) |registry| {
+        return resolveRegistryDep(self, state, dep, registry);
+    }
+    const dep_path = dep.path orelse return self.fail("dependency `{s}` has neither path nor registry", .{dep.name});
+    const abs = std.fs.path.join(self.alloc, &.{ parent_root, dep_path }) catch return error.OutOfMemory;
     const real = std.fs.cwd().realpathAlloc(self.alloc, abs) catch
         return self.fail("dependency `{s}` directory not found: `{s}`", .{ dep.name, abs });
     const manifest = readManifestDir(self, real) catch
@@ -956,7 +1146,7 @@ fn resolveDep(self: *Ctx, state: *BuildState, parent_root: []const u8, dep: Depe
     }
     for (manifest.zig_dependencies) |zd| try addZigPackage(self, state, zd);
     const hash = try treeHash(self, real);
-    const source = try std.fmt.allocPrint(self.alloc, "path+{s}", .{dep.path});
+    const source = try std.fmt.allocPrint(self.alloc, "path+{s}", .{dep_path});
 
     // Transitive dependencies (sorted for determinism).
     var child_names = std.ArrayList([]const u8).init(self.alloc);
@@ -987,6 +1177,46 @@ fn resolveDep(self: *Ctx, state: *BuildState, parent_root: []const u8, dep: Depe
         .sha256 = hash,
         .constraint = dep.version_req,
         .dependencies = try child_names.toOwnedSlice(),
+    });
+}
+
+/// Resolve a registry dependency from the local cache (offline for verify/build).
+fn resolveRegistryDep(self: *Ctx, state: *BuildState, dep: Dependency, registry: []const u8) anyerror!void {
+    const resolved = dep.resolved orelse
+        return self.fail("registry dependency `{s}` has no pinned version; run `z pkg update`", .{dep.name});
+    const v = parseSemver(self.alloc, resolved) catch
+        return self.fail("registry dependency `{s}` has invalid resolved version `{s}`", .{ dep.name, resolved });
+    if (!reqSatisfied(dep.req, v)) {
+        return self.fail("registry dependency `{s}` resolved {s} does not satisfy constraint `{s}`; run `z pkg update`", .{ dep.name, resolved, dep.version_req });
+    }
+    const dir = try cacheDirFor(self, registry, dep.name, resolved);
+    std.fs.accessAbsolute(dir, .{}) catch
+        return self.fail("registry cache for `{s}@{s}` is missing (`{s}`); run `z pkg update`", .{ dep.name, resolved, dir });
+    const meta = try readCacheMeta(self, dir);
+    if (!std.mem.eql(u8, meta.registry, registry) or !std.mem.eql(u8, meta.name, dep.name) or !std.mem.eql(u8, meta.version, resolved)) {
+        return self.fail("registry cache metadata mismatch for `{s}@{s}`; run `z pkg update`", .{ dep.name, resolved });
+    }
+    const cached_manifest = try readManifestDir(self, dir);
+    if (!std.mem.eql(u8, cached_manifest.package.name, dep.name) or !std.mem.eql(u8, cached_manifest.package.version, resolved)) {
+        return self.fail("registry cache for `{s}@{s}` has an inconsistent manifest; run `z pkg update`", .{ dep.name, resolved });
+    }
+    if (cached_manifest.dependencies.len != 0) {
+        return self.fail("registry package `{s}@{s}` declares dependencies, which M2-23 does not support (flat registry packages only)", .{ dep.name, resolved });
+    }
+    for (cached_manifest.zig_dependencies) |zd| try addZigPackage(self, state, zd);
+    const status = try verifyCachedSignature(self, dir, meta, state.trust_keys);
+    const hash = try treeHash(self, dir);
+    const source = try std.fmt.allocPrint(self.alloc, "registry+{s}", .{registry});
+    try state.resolved.append(.{
+        .name = dep.name,
+        .abs_root = dir,
+        .version = resolved,
+        .source = source,
+        .sha256 = hash,
+        .constraint = dep.version_req,
+        .dependencies = &.{},
+        .signature_status = status.text(),
+        .pubkey = meta.pubkey,
     });
 }
 
@@ -1032,7 +1262,16 @@ fn lockToJson(self: *Ctx, lock: Lock) ![]u8 {
             if (di != 0) try w.writeAll(", ");
             try jsonString(w, dep);
         }
-        try w.writeAll("]\n    }");
+        try w.writeAll("]");
+        if (pkg.signature_status) |st| {
+            try w.writeAll(",\n      \"signature_status\": ");
+            try jsonString(w, st);
+        }
+        if (pkg.pubkey) |pk| {
+            try w.writeAll(",\n      \"pubkey\": ");
+            try jsonString(w, pk);
+        }
+        try w.writeAll("\n    }");
     }
     if (lock.packages.len != 0) try w.writeAll("\n  ");
     try w.writeAll("]");
@@ -1067,6 +1306,8 @@ const LockJsonPackage = struct {
     sha256: []const u8,
     constraint: []const u8 = "",
     dependencies: []const []const u8 = &.{},
+    signature_status: ?[]const u8 = null,
+    pubkey: ?[]const u8 = null,
 };
 
 const LockJsonZigPackage = struct {
@@ -1104,8 +1345,16 @@ fn parseLock(self: *Ctx, text: []const u8) !Lock {
     for (src.packages) |p| {
         if (!validPackageName(p.name)) return self.fail("invalid z.lock: bad package name `{s}`", .{p.name});
         if (!validHex64(p.sha256)) return self.fail("invalid z.lock: `{s}` has a malformed sha256", .{p.name});
-        if (!std.mem.startsWith(u8, p.source, "path+")) {
-            return self.fail("invalid z.lock: `{s}` source must be `path+...` (M2-8 is offline)", .{p.name});
+        if (std.mem.startsWith(u8, p.source, "path+")) {
+            if (p.source.len == "path+".len) return self.fail("invalid z.lock: `{s}` has an empty path source", .{p.name});
+        } else if (std.mem.startsWith(u8, p.source, "registry+")) {
+            const base = p.source["registry+".len..];
+            if (!std.mem.startsWith(u8, base, "http://") and !std.mem.startsWith(u8, base, "https://")) {
+                return self.fail("invalid z.lock: `{s}` registry source must be `registry+http(s)://...`", .{p.name});
+            }
+            if (base.len <= "https://".len) return self.fail("invalid z.lock: `{s}` registry source has no host", .{p.name});
+        } else {
+            return self.fail("invalid z.lock: `{s}` source must be `path+...` or `registry+http(s)://...`", .{p.name});
         }
         var deps = std.ArrayList([]const u8).init(self.alloc);
         for (p.dependencies) |d| {
@@ -1119,6 +1368,8 @@ fn parseLock(self: *Ctx, text: []const u8) !Lock {
             .sha256 = try self.alloc.dupe(u8, p.sha256),
             .constraint = try self.alloc.dupe(u8, p.constraint),
             .dependencies = try deps.toOwnedSlice(),
+            .signature_status = if (p.signature_status) |sst| try self.alloc.dupe(u8, sst) else null,
+            .pubkey = if (p.pubkey) |pk| try self.alloc.dupe(u8, pk) else null,
         });
     }
     var p: usize = 1;
@@ -1195,7 +1446,8 @@ fn optStrEq(a: ?[]const u8, b: ?[]const u8) bool {
 fn lockPackagesEqual(a: LockPackage, b: LockPackage) bool {
     return strEq(a.name, b.name) and strEq(a.version, b.version) and strEq(a.source, b.source) and
         strEq(a.sha256, b.sha256) and strEq(a.constraint, b.constraint) and
-        sameStringLists(a.dependencies, b.dependencies);
+        sameStringLists(a.dependencies, b.dependencies) and
+        optStrEq(a.signature_status, b.signature_status) and optStrEq(a.pubkey, b.pubkey);
 }
 
 /// Human-readable description of the first differences between the expected
@@ -1309,6 +1561,769 @@ fn writeLock(self: *Ctx, root: []const u8, lock: Lock) !void {
 }
 
 // ===========================================================================
+// M2-23: registry protocol (plain HTTP/JSON), ed25519 signing, local cache
+// ===========================================================================
+//
+// Protocol (plain HTTP; TLS is explicitly M3):
+//   GET  <registry>/index/<name>              -> {"name","versions":[...]}
+//   GET  <registry>/packages/<name>/<version> -> package document
+//   PUT  <registry>/packages/<name>/<version> <- package document (Bearer token)
+//
+// Package document:
+//   { "name", "version", "edition", "manifest",
+//     "files": [ {"path","sha256","content_b64"} ],
+//     "dependencies": [ {"name","version"} ],
+//     "signature"?: "<hex>", "pubkey"?: "<hex>" }
+//
+// Signature: ed25519 over SHA-256 of the canonical package digest:
+//   "z-pkg-v1\0" name "\0" version "\0" edition "\0"
+//   for each file sorted by path: path "\0" sha256_hex "\n"
+//
+// Cache: `$Z_PKG_CACHE` (default `$HOME/.cache/z/pkg`), layout
+//   <cache>/<sha256(registry)[0..12]>/<name>-<version>/   (extracted files +
+//   `.z-registry.json` metadata). The directory tree hash excludes the metadata
+//   file, so lock hashes only cover published content.
+
+const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const registry_timeout_ms_default: u64 = 10_000;
+pub const max_response_bytes: usize = 16 * 1024 * 1024;
+pub const max_file_bytes: usize = 16 * 1024 * 1024;
+pub const max_files: usize = 4096;
+const cache_meta_file = ".z-registry.json";
+
+/// Test hooks (set by the unit tests below; unset in production).
+var test_cache_override: ?[]const u8 = null;
+var test_timeout_override: ?u64 = null;
+
+const SignatureStatus = enum {
+    verified,
+    signed,
+    unsigned,
+
+    fn text(self: SignatureStatus) []const u8 {
+        return switch (self) {
+            .verified => "verified",
+            .signed => "signed",
+            .unsigned => "unsigned",
+        };
+    }
+};
+
+fn registryTimeoutMs() u64 {
+    if (test_timeout_override) |t| return t;
+    const gpa = std.heap.page_allocator;
+    const env = std.process.getEnvVarOwned(gpa, "Z_PKG_HTTP_TIMEOUT_MS") catch return registry_timeout_ms_default;
+    defer gpa.free(env);
+    return std.fmt.parseInt(u64, std.mem.trim(u8, env, " \t\r\n"), 10) catch registry_timeout_ms_default;
+}
+
+fn hexEncode(alloc: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    const hex = "0123456789abcdef";
+    const buf = try alloc.alloc(u8, bytes.len * 2);
+    for (bytes, 0..) |b, i| {
+        buf[i * 2] = hex[b >> 4];
+        buf[i * 2 + 1] = hex[b & 0xf];
+    }
+    return buf;
+}
+
+fn hexDecode(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    const t = std.mem.trim(u8, text, " \t\r\n");
+    if (t.len % 2 != 0) return error.Invalid;
+    const buf = try alloc.alloc(u8, t.len / 2);
+    var i: usize = 0;
+    while (i < buf.len) : (i += 1) {
+        const hi = std.fmt.charToDigit(t[i * 2], 16) catch return error.Invalid;
+        const lo = std.fmt.charToDigit(t[i * 2 + 1], 16) catch return error.Invalid;
+        buf[i] = (hi << 4) | lo;
+    }
+    return buf;
+}
+
+fn sha256(alloc: std.mem.Allocator, data: []const u8) ![32]u8 {
+    _ = alloc;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    return digest;
+}
+
+fn base64Encode(alloc: std.mem.Allocator, data: []const u8) ![]const u8 {
+    const enc = std.base64.standard.Encoder;
+    const buf = try alloc.alloc(u8, enc.calcSize(data.len));
+    return enc.encode(buf, data);
+}
+
+fn base64Decode(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    const dec = std.base64.standard.Decoder;
+    const n = dec.calcSizeForSlice(text) catch return error.Invalid;
+    const buf = try alloc.alloc(u8, n);
+    dec.decode(buf, text) catch return error.Invalid;
+    return buf;
+}
+
+fn validHex64String(s: []const u8) bool {
+    return s.len == 64 and validHex64(s);
+}
+
+fn validHexLen(s: []const u8, len: usize) bool {
+    if (s.len != len) return false;
+    for (s) |c| {
+        if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
+// ---- ed25519 keys / signatures -------------------------------------------
+
+fn loadEd25519KeyPair(self: *Ctx, keyfile: []const u8) !Ed25519.KeyPair {
+    const text = std.fs.cwd().readFileAlloc(self.alloc, keyfile, 1024 * 1024) catch
+        return self.fail("cannot read key file `{s}`", .{keyfile});
+    const seed_bytes = hexDecode(self.alloc, text) catch
+        return self.fail("key file `{s}` must contain a hex ed25519 seed (64 hex chars)", .{keyfile});
+    if (seed_bytes.len != Ed25519.KeyPair.seed_length) {
+        return self.fail("key file `{s}` must contain a 32-byte ed25519 seed (64 hex chars)", .{keyfile});
+    }
+    return Ed25519.KeyPair.generateDeterministic(seed_bytes[0..Ed25519.KeyPair.seed_length].*) catch
+        return self.fail("key file `{s}` is not a usable ed25519 seed", .{keyfile});
+}
+
+/// Canonical package digest over the sorted file list (see header comment).
+fn canonicalDigest(self: *Ctx, name: []const u8, ver: []const u8, edition: []const u8, files: []const DocFile) ![32]u8 {
+    var sorted = try self.alloc.dupe(DocFile, files);
+    var i: usize = 1;
+    while (i < sorted.len) : (i += 1) {
+        const cur = sorted[i];
+        var j = i;
+        while (j > 0 and std.mem.lessThan(u8, cur.path, sorted[j - 1].path)) : (j -= 1) {
+            sorted[j] = sorted[j - 1];
+        }
+        sorted[j] = cur;
+    }
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("z-pkg-v1\x00");
+    h.update(name);
+    h.update("\x00");
+    h.update(ver);
+    h.update("\x00");
+    h.update(edition);
+    h.update("\x00");
+    for (sorted) |f| {
+        h.update(f.path);
+        h.update("\x00");
+        h.update(f.sha256);
+        h.update("\n");
+    }
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return digest;
+}
+
+/// Files that make up a published package: `z.pkg` + everything under `src/`.
+fn collectPackageFiles(self: *Ctx, root: []const u8) ![]DocFile {
+    var dir = std.fs.openDirAbsolute(root, .{ .iterate = true }) catch
+        return self.fail("cannot open package directory `{s}`", .{root});
+    defer dir.close();
+    var walker = dir.walk(self.alloc) catch return self.fail("cannot walk package directory `{s}`", .{root});
+    defer walker.deinit();
+    var files = std.ArrayList(DocFile).init(self.alloc);
+    var total: usize = 0;
+    while (walker.next() catch return self.fail("cannot walk package directory `{s}`", .{root})) |entry| {
+        if (entry.kind != .file) continue;
+        const rel = entry.path;
+        if (!std.mem.eql(u8, rel, "z.pkg") and !std.mem.startsWith(u8, rel, "src/")) continue;
+        if (!isSafeRelativePath(rel)) return self.fail("package contains unsafe path `{s}`", .{rel});
+        if (files.items.len >= max_files) return self.fail("package has more than {d} files", .{max_files});
+        const abs = try std.fs.path.join(self.alloc, &.{ root, rel });
+        const content = std.fs.cwd().readFileAlloc(self.alloc, abs, max_file_bytes + 1) catch
+            return self.fail("cannot read package file `{s}`", .{rel});
+        if (content.len > max_file_bytes) return self.fail("package file `{s}` exceeds {d} bytes", .{ rel, max_file_bytes });
+        total += content.len;
+        if (total > max_file_bytes) return self.fail("package payload exceeds {d} bytes", .{max_file_bytes});
+        const digest = try sha256(self.alloc, content);
+        try files.append(.{
+            .path = try self.alloc.dupe(u8, rel),
+            .sha256 = try sha256Hex(self.alloc, digest),
+            .content_b64 = try base64Encode(self.alloc, content),
+        });
+    }
+    // Deterministic order.
+    var i: usize = 1;
+    while (i < files.items.len) : (i += 1) {
+        const cur = files.items[i];
+        var j = i;
+        while (j > 0 and std.mem.lessThan(u8, cur.path, files.items[j - 1].path)) : (j -= 1) {
+            files.items[j] = files.items[j - 1];
+        }
+        files.items[j] = cur;
+    }
+    if (files.items.len == 0) return self.fail("package `{s}` has no z.pkg/src files to publish", .{root});
+    return files.toOwnedSlice();
+}
+
+fn packageTreeHash(self: *Ctx, root: []const u8) ![]const u8 {
+    const files = try collectPackageFiles(self, root);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    for (files) |f| {
+        const content = base64Decode(self.alloc, f.content_b64) catch
+            return self.fail("cannot decode package file `{s}`", .{f.path});
+        hasher.update(f.path);
+        hasher.update(&[_]u8{0});
+        hasher.update(content);
+        hasher.update(&[_]u8{0});
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return sha256Hex(self.alloc, digest);
+}
+
+fn isSafeRelativePath(path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (std.fs.path.isAbsolute(path)) return false;
+    if (std.mem.indexOfScalar(u8, path, '\\') != null) return false;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+    }
+    return true;
+}
+
+// ---- HTTP client (plain HTTP only; 10s timeout; 16MiB cap) ----------------
+
+const HttpResponse = struct {
+    status: u16,
+    body: []u8,
+};
+
+fn httpDeadlineMs() i64 {
+    return std.time.milliTimestamp() + @as(i64, @intCast(registryTimeoutMs()));
+}
+
+fn pollUntil(self: *Ctx, stream: std.net.Stream, events: i16, deadline: i64) !void {
+    while (true) {
+        const now = std.time.milliTimestamp();
+        if (now >= deadline) return self.fail("registry request timed out after {d} ms", .{registryTimeoutMs()});
+        const remaining: i64 = deadline - now;
+        const timeout_i32: i32 = @intCast(@min(remaining, std.math.maxInt(i32)));
+        var fds = [_]std.posix.pollfd{.{ .fd = stream.handle, .events = events, .revents = 0 }};
+        const n = std.posix.poll(&fds, timeout_i32) catch
+            return self.fail("registry connection failed while waiting for I/O", .{});
+        if (n == 0) return self.fail("registry request timed out after {d} ms", .{registryTimeoutMs()});
+        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) return;
+        if ((fds[0].revents & events) != 0) return;
+    }
+}
+
+fn parseHttpUrl(self: *Ctx, url: []const u8) !struct { host: []const u8, port: u16, path: []const u8 } {
+    const trimmed = std.mem.trimRight(u8, url, "/");
+    if (std.mem.startsWith(u8, trimmed, "https://")) {
+        return self.fail("registry `{s}` uses https but TLS is not implemented in M2-23 (M3)", .{url});
+    }
+    if (!std.mem.startsWith(u8, trimmed, "http://")) {
+        return self.fail("registry URL must start with http:// (got `{s}`)", .{url});
+    }
+    const rest = trimmed["http://".len..];
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+    const authority = rest[0..slash];
+    const base_path = if (slash < rest.len) rest[slash..] else "";
+    if (authority.len == 0) return self.fail("registry URL has no host: `{s}`", .{url});
+    var host = authority;
+    var port: u16 = 80;
+    if (std.mem.lastIndexOfScalar(u8, authority, ':')) |colon| {
+        if (colon + 1 < authority.len) {
+            port = std.fmt.parseInt(u16, authority[colon + 1 ..], 10) catch
+                return self.fail("registry URL has an invalid port: `{s}`", .{url});
+            host = authority[0..colon];
+        }
+    }
+    if (host.len == 0) return self.fail("registry URL has no host: `{s}`", .{url});
+    return .{ .host = host, .port = port, .path = if (base_path.len == 0) "/" else base_path };
+}
+
+fn httpRequest(self: *Ctx, method: []const u8, url: []const u8, token: ?[]const u8, body: ?[]const u8) anyerror!HttpResponse {
+    const parsed = try parseHttpUrl(self, url);
+    var stream = std.net.tcpConnectToHost(self.alloc, parsed.host, parsed.port) catch
+        return self.fail("cannot connect to registry `{s}:{d}`", .{ parsed.host, parsed.port });
+    defer stream.close();
+    const deadline = httpDeadlineMs();
+
+    var req = std.ArrayList(u8).init(self.alloc);
+    try req.writer().print("{s} {s} HTTP/1.1\r\nHost: {s}", .{ method, parsed.path, parsed.host });
+    if (parsed.port != 80) try req.writer().print(":{d}", .{parsed.port});
+    try req.writer().print("\r\nAccept: application/json\r\n", .{});
+    if (token) |t| {
+        if (t.len != 0) try req.writer().print("Authorization: Bearer {s}\r\n", .{t});
+    }
+    if (body) |b| {
+        try req.writer().print("Content-Type: application/json\r\nContent-Length: {d}\r\n", .{b.len});
+    }
+    try req.writer().print("Connection: close\r\n\r\n", .{});
+    if (body) |b| try req.appendSlice(b);
+
+    var written: usize = 0;
+    while (written < req.items.len) {
+        try pollUntil(self, stream, std.posix.POLL.OUT, deadline);
+        const n = std.posix.write(stream.handle, req.items[written..]) catch |e| switch (e) {
+            error.WouldBlock => continue,
+            else => return self.fail("registry connection write failed: {s}", .{@errorName(e)}),
+        };
+        written += n;
+    }
+
+    // Read the whole response (Connection: close), bounded.
+    var resp = std.ArrayList(u8).init(self.alloc);
+    var chunk: [16 * 1024]u8 = undefined;
+    while (true) {
+        try pollUntil(self, stream, std.posix.POLL.IN, deadline);
+        const n = std.posix.read(stream.handle, &chunk) catch |e| switch (e) {
+            error.WouldBlock => continue,
+            else => return self.fail("registry connection read failed: {s}", .{@errorName(e)}),
+        };
+        if (n == 0) break;
+        if (resp.items.len + n > max_response_bytes) {
+            return self.fail("registry response exceeds {d} bytes", .{max_response_bytes});
+        }
+        try resp.appendSlice(chunk[0..n]);
+    }
+    if (resp.items.len == 0) return self.fail("registry returned an empty response", .{});
+
+    // Split headers/body.
+    const head_end = std.mem.indexOf(u8, resp.items, "\r\n\r\n") orelse
+        return self.fail("registry response has no HTTP headers", .{});
+    const head = resp.items[0..head_end];
+    var raw_body = resp.items[head_end + 4 ..];
+    var status: u16 = 0;
+    var content_length: ?usize = null;
+    var chunked = false;
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    var first = true;
+    while (lines.next()) |line| {
+        if (first) {
+            first = false;
+            var it = std.mem.splitScalar(u8, line, ' ');
+            _ = it.next(); // HTTP/1.1
+            const code = it.next() orelse return self.fail("malformed registry status line", .{});
+            status = std.fmt.parseInt(u16, code, 10) catch return self.fail("malformed registry status code `{s}`", .{code});
+            continue;
+        }
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            content_length = std.fmt.parseInt(usize, value, 10) catch null;
+        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding") and
+            std.ascii.indexOfIgnoreCase(value, "chunked") != null)
+        {
+            chunked = true;
+        }
+    }
+    if (chunked) {
+        raw_body = try decodeChunkedBody(self, raw_body);
+    } else if (content_length) |len| {
+        if (len > raw_body.len) return self.fail("registry response truncated (content-length {d}, got {d})", .{ len, raw_body.len });
+        raw_body = raw_body[0..len];
+    } else {
+        // No framing: body runs to EOF (Connection: close already consumed).
+    }
+    return .{ .status = status, .body = try self.alloc.dupe(u8, raw_body) };
+}
+
+fn decodeChunkedBody(self: *Ctx, body: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).init(self.alloc);
+    var pos: usize = 0;
+    while (true) {
+        const line_end = std.mem.indexOf(u8, body[pos..], "\r\n") orelse
+            return self.fail("malformed chunked registry response", .{});
+        const size_text = std.mem.trim(u8, body[pos .. pos + line_end], " \t");
+        const semi = std.mem.indexOfScalar(u8, size_text, ';') orelse size_text.len;
+        const size = std.fmt.parseInt(usize, size_text[0..semi], 16) catch
+            return self.fail("malformed chunk size in registry response", .{});
+        pos += line_end + 2;
+        if (size == 0) break; // trailers ignored
+        if (pos + size + 2 > body.len) return self.fail("truncated chunked registry response", .{});
+        if (out.items.len + size > max_response_bytes) return self.fail("registry response exceeds {d} bytes", .{max_response_bytes});
+        try out.appendSlice(body[pos .. pos + size]);
+        pos += size + 2;
+    }
+    return out.toOwnedSlice();
+}
+
+// ---- Package documents / index -------------------------------------------
+
+pub const DocFile = struct {
+    path: []const u8,
+    sha256: []const u8,
+    content_b64: []const u8,
+};
+
+pub const DocDependency = struct {
+    name: []const u8,
+    version: []const u8 = "",
+    registry: ?[]const u8 = null,
+};
+
+pub const PkgDocument = struct {
+    name: []const u8,
+    version: []const u8,
+    edition: []const u8,
+    manifest: []const u8,
+    files: []const DocFile,
+    dependencies: []const DocDependency = &.{},
+    signature: ?[]const u8 = null,
+    pubkey: ?[]const u8 = null,
+};
+
+const RegistryIndex = struct {
+    name: []const u8,
+    versions: []const []const u8,
+};
+
+const DecodedDoc = struct {
+    files: []DecodedFile,
+    status: SignatureStatus,
+    pubkey: ?[]const u8,
+};
+
+const DecodedFile = struct {
+    path: []const u8,
+    content: []u8,
+};
+
+fn registryGet(self: *Ctx, url: []const u8, token: ?[]const u8) ![]const u8 {
+    const resp = try httpRequest(self, "GET", url, token, null);
+    if (resp.status == 404) return self.fail("registry returned 404 for `{s}`", .{url});
+    if (resp.status < 200 or resp.status >= 300) {
+        return self.fail("registry returned HTTP {d} for `{s}`: {s}", .{ resp.status, url, truncateForMessage(resp.body) });
+    }
+    return resp.body;
+}
+
+fn truncateForMessage(body: []const u8) []const u8 {
+    return if (body.len <= 200) body else body[0..200];
+}
+
+fn fetchRegistryIndex(self: *Ctx, registry: []const u8, name: []const u8, token: ?[]const u8) !RegistryIndex {
+    const url = try std.fmt.allocPrint(self.alloc, "{s}/index/{s}", .{ std.mem.trimRight(u8, registry, "/"), name });
+    const body = try registryGet(self, url, token);
+    const parsed = std.json.parseFromSlice(RegistryIndex, self.alloc, body, .{ .ignore_unknown_fields = true }) catch
+        return self.fail("registry index for `{s}` is not valid JSON", .{name});
+    defer parsed.deinit();
+    if (!std.mem.eql(u8, parsed.value.name, name)) {
+        return self.fail("registry index name mismatch (asked `{s}`, got `{s}`)", .{ name, parsed.value.name });
+    }
+    if (parsed.value.versions.len == 0) return self.fail("registry has no versions for `{s}`", .{name});
+    var versions = std.ArrayList([]const u8).init(self.alloc);
+    for (parsed.value.versions) |v| {
+        _ = parseSemver(self.alloc, v) catch
+            return self.fail("registry index for `{s}` contains invalid version `{s}`", .{ name, v });
+        try versions.append(try self.alloc.dupe(u8, v));
+    }
+    return .{ .name = try self.alloc.dupe(u8, parsed.value.name), .versions = try versions.toOwnedSlice() };
+}
+
+fn fetchRegistryDocument(self: *Ctx, registry: []const u8, name: []const u8, ver: []const u8, token: ?[]const u8) !PkgDocument {
+    const url = try std.fmt.allocPrint(self.alloc, "{s}/packages/{s}/{s}", .{ std.mem.trimRight(u8, registry, "/"), name, ver });
+    const body = try registryGet(self, url, token);
+    const parsed = std.json.parseFromSlice(PkgDocument, self.alloc, body, .{ .ignore_unknown_fields = true }) catch
+        return self.fail("registry package document for `{s}@{s}` is not valid JSON", .{ name, ver });
+    // Keep slices valid after `parsed` is deinitialized by duplicating the doc.
+    defer parsed.deinit();
+    const p = parsed.value;
+    if (!validPackageName(p.name)) return self.fail("registry document has invalid package name `{s}`", .{p.name});
+    var files = std.ArrayList(DocFile).init(self.alloc);
+    for (p.files) |f| {
+        try files.append(.{
+            .path = try self.alloc.dupe(u8, f.path),
+            .sha256 = try self.alloc.dupe(u8, f.sha256),
+            .content_b64 = try self.alloc.dupe(u8, f.content_b64),
+        });
+    }
+    var deps = std.ArrayList(DocDependency).init(self.alloc);
+    for (p.dependencies) |d| {
+        try deps.append(.{
+            .name = try self.alloc.dupe(u8, d.name),
+            .version = try self.alloc.dupe(u8, d.version),
+            .registry = if (d.registry) |r| try self.alloc.dupe(u8, r) else null,
+        });
+    }
+    return .{
+        .name = try self.alloc.dupe(u8, p.name),
+        .version = try self.alloc.dupe(u8, p.version),
+        .edition = try self.alloc.dupe(u8, p.edition),
+        .manifest = try self.alloc.dupe(u8, p.manifest),
+        .files = try files.toOwnedSlice(),
+        .dependencies = try deps.toOwnedSlice(),
+        .signature = if (p.signature) |s| try self.alloc.dupe(u8, s) else null,
+        .pubkey = if (p.pubkey) |k| try self.alloc.dupe(u8, k) else null,
+    };
+}
+
+fn selectRegistryVersion(self: *Ctx, index: RegistryIndex, req: VersionReq, req_raw: []const u8) !Semver {
+    var best: ?Semver = null;
+    for (index.versions) |v_text| {
+        const v = parseSemver(self.alloc, v_text) catch continue;
+        if (!reqSatisfied(req, v)) continue;
+        if (best == null or compareSemver(v, best.?) == .gt) best = v;
+    }
+    const chosen = best orelse
+        return self.fail("no registry version of `{s}` satisfies constraint `{s}`", .{ index.name, if (req_raw.len == 0) "*" else req_raw });
+    return chosen;
+}
+
+/// Validate + decode a package document: file hashes, sizes, path safety,
+/// signature (when present / trusted). Returns decoded files + signature status.
+fn validateDocument(self: *Ctx, doc: PkgDocument, expected_name: []const u8, expected_version: []const u8, trust_keys: []const []const u8) !DecodedDoc {
+    if (!std.mem.eql(u8, doc.name, expected_name)) {
+        return self.fail("registry document name mismatch (`{s}` != `{s}`)", .{ doc.name, expected_name });
+    }
+    if (!std.mem.eql(u8, doc.version, expected_version)) {
+        return self.fail("registry document version mismatch (`{s}` != `{s}`)", .{ doc.version, expected_version });
+    }
+    if (doc.files.len == 0) return self.fail("registry package `{s}` has no files", .{doc.name});
+    if (doc.files.len > max_files) return self.fail("registry package `{s}` has more than {d} files", .{ doc.name, max_files });
+    var decoded = std.ArrayList(DecodedFile).init(self.alloc);
+    var total: usize = 0;
+    for (doc.files) |f| {
+        if (!isSafeRelativePath(f.path)) {
+            return self.fail("registry package `{s}` contains unsafe path `{s}` (path traversal rejected)", .{ doc.name, f.path });
+        }
+        if (!std.mem.eql(u8, f.path, "z.pkg") and !std.mem.startsWith(u8, f.path, "src/")) {
+            return self.fail("registry package `{s}` contains unexpected file `{s}` (only z.pkg and src/** are publishable)", .{ doc.name, f.path });
+        }
+        if (decoded.items.len != 0 and std.mem.eql(u8, decoded.items[decoded.items.len - 1].path, f.path)) {
+            return self.fail("registry package `{s}` contains duplicate path `{s}`", .{ doc.name, f.path });
+        }
+        if (!validHex64String(f.sha256)) return self.fail("registry file `{s}` has malformed sha256", .{f.path});
+        const content = base64Decode(self.alloc, f.content_b64) catch
+            return self.fail("registry file `{s}` has invalid base64 content", .{f.path});
+        if (content.len > max_file_bytes) return self.fail("registry file `{s}` exceeds {d} bytes", .{ f.path, max_file_bytes });
+        total += content.len;
+        if (total > max_file_bytes) return self.fail("registry package `{s}` payload exceeds {d} bytes", .{ doc.name, max_file_bytes });
+        const digest = try sha256(self.alloc, content);
+        const actual = try hexEncode(self.alloc, &digest);
+        if (!std.mem.eql(u8, actual, f.sha256)) {
+            return self.fail("registry file `{s}` sha256 mismatch (tampered content rejected)", .{f.path});
+        }
+        try decoded.append(.{ .path = try self.alloc.dupe(u8, f.path), .content = content });
+    }
+    // Canonical digest must cover the *declared* file set (which we verified).
+    const digest = try canonicalDigest(self, doc.name, doc.version, doc.edition, doc.files);
+    var status: SignatureStatus = .unsigned;
+    var used_pubkey: ?[]const u8 = null;
+    if (doc.signature) |sig_hex| {
+        if (doc.pubkey == null) return self.fail("registry package `{s}` has a signature but no pubkey", .{doc.name});
+        if (!validHexLen(sig_hex, 128)) return self.fail("registry package `{s}` has a malformed signature (expected 128 hex chars)", .{doc.name});
+        if (!validHex64String(doc.pubkey.?)) return self.fail("registry package `{s}` has a malformed pubkey", .{doc.name});
+        const sig_bytes = hexDecode(self.alloc, sig_hex) catch return self.fail("malformed signature", .{});
+        const pub_bytes = hexDecode(self.alloc, doc.pubkey.?) catch return self.fail("malformed pubkey", .{});
+        const sig = Ed25519.Signature.fromBytes(sig_bytes[0..64].*);
+        const pubkey = Ed25519.PublicKey.fromBytes(pub_bytes[0..32].*) catch
+            return self.fail("registry package `{s}` has an invalid pubkey", .{doc.name});
+        sig.verify(&digest, pubkey) catch
+            return self.fail("registry package `{s}` signature verification failed (rejected)", .{doc.name});
+        used_pubkey = doc.pubkey;
+        status = .signed;
+    }
+    if (trust_keys.len != 0) {
+        if (doc.signature == null) {
+            return self.fail("registry package `{s}` is unsigned but trusted keys are configured (rejected)", .{doc.name});
+        }
+        var trusted = false;
+        for (trust_keys) |k| {
+            if (std.mem.eql(u8, k, doc.pubkey.?)) trusted = true;
+        }
+        if (!trusted) return self.fail("registry package `{s}` is signed by an untrusted key `{s}` (rejected)", .{ doc.name, doc.pubkey.? });
+        status = .verified;
+    }
+    const files_out = try self.alloc.alloc(DecodedFile, decoded.items.len);
+    @memcpy(files_out, decoded.items);
+    return .{ .files = files_out, .status = status, .pubkey = used_pubkey };
+}
+
+// ---- local cache ----------------------------------------------------------
+
+fn ensureDirAbsolute(self: *Ctx, path: []const u8) !void {
+    if (path.len == 0) return;
+    var buf: [4096]u8 = undefined;
+    if (path.len >= buf.len) return self.fail("path too long: `{s}`", .{path});
+    @memcpy(buf[0..path.len], path);
+    var i: usize = 1;
+    while (i <= path.len) : (i += 1) {
+        if (i != path.len and buf[i] != '/') continue;
+        const slice = buf[0..i];
+        std.fs.makeDirAbsolute(slice) catch |e| switch (e) {
+            error.PathAlreadyExists => {},
+            else => return self.fail("cannot create cache directory `{s}`: {s}", .{ slice, @errorName(e) }),
+        };
+    }
+}
+
+fn cacheRoot(self: *Ctx) ![]const u8 {
+    if (test_cache_override) |dir| return self.alloc.dupe(u8, dir);
+    const gpa = std.heap.page_allocator;
+    if (std.process.getEnvVarOwned(gpa, "Z_PKG_CACHE")) |env| {
+        defer gpa.free(env);
+        return std.fs.cwd().realpathAlloc(self.alloc, env) catch self.alloc.dupe(u8, env);
+    } else |_| {}
+    if (std.process.getEnvVarOwned(gpa, "HOME")) |home| {
+        defer gpa.free(home);
+        return std.fs.path.join(self.alloc, &.{ home, ".cache", "z", "pkg" });
+    } else |_| {}
+    return self.fail("cannot determine package cache directory (set Z_PKG_CACHE or HOME)", .{});
+}
+
+fn cacheDirFor(self: *Ctx, registry: []const u8, name: []const u8, ver: []const u8) ![]const u8 {
+    const root = try cacheRoot(self);
+    const digest = try sha256(self.alloc, registry);
+    const hex = try hexEncode(self.alloc, &digest);
+    return std.fs.path.join(self.alloc, &.{ root, hex[0..12], try std.fmt.allocPrint(self.alloc, "{s}-{s}", .{ name, ver }) });
+}
+
+fn cacheMetaJson(self: *Ctx, meta: CacheMeta) ![]u8 {
+    var out = std.ArrayList(u8).init(self.alloc);
+    const w = out.writer();
+    try w.writeAll("{\n  \"registry\": ");
+    try jsonString(w, meta.registry);
+    try w.writeAll(",\n  \"name\": ");
+    try jsonString(w, meta.name);
+    try w.writeAll(",\n  \"version\": ");
+    try jsonString(w, meta.version);
+    try w.writeAll(",\n  \"signature_status\": ");
+    try jsonString(w, meta.signature_status);
+    if (meta.signature) |s| {
+        try w.writeAll(",\n  \"signature\": ");
+        try jsonString(w, s);
+    }
+    if (meta.pubkey) |k| {
+        try w.writeAll(",\n  \"pubkey\": ");
+        try jsonString(w, k);
+    }
+    try w.writeAll("\n}\n");
+    return out.toOwnedSlice();
+}
+
+const CacheMeta = struct {
+    registry: []const u8,
+    name: []const u8,
+    version: []const u8,
+    signature_status: []const u8,
+    signature: ?[]const u8 = null,
+    pubkey: ?[]const u8 = null,
+};
+
+const CacheMetaJson = struct {
+    registry: []const u8,
+    name: []const u8,
+    version: []const u8,
+    signature_status: []const u8,
+    signature: ?[]const u8 = null,
+    pubkey: ?[]const u8 = null,
+};
+
+fn readCacheMeta(self: *Ctx, dir: []const u8) !CacheMeta {
+    const path = try std.fs.path.join(self.alloc, &.{ dir, cache_meta_file });
+    const text = std.fs.cwd().readFileAlloc(self.alloc, path, 1024 * 1024) catch
+        return self.fail("registry cache is missing `{s}` (run `z pkg update`)", .{path});
+    const parsed = std.json.parseFromSlice(CacheMetaJson, self.alloc, text, .{ .ignore_unknown_fields = true }) catch
+        return self.fail("registry cache metadata is corrupt: `{s}`", .{path});
+    defer parsed.deinit();
+    const p = parsed.value;
+    return .{
+        .registry = try self.alloc.dupe(u8, p.registry),
+        .name = try self.alloc.dupe(u8, p.name),
+        .version = try self.alloc.dupe(u8, p.version),
+        .signature_status = try self.alloc.dupe(u8, p.signature_status),
+        .signature = if (p.signature) |s| try self.alloc.dupe(u8, s) else null,
+        .pubkey = if (p.pubkey) |k| try self.alloc.dupe(u8, k) else null,
+    };
+}
+
+/// Write a validated package document into the cache. Files are written to a
+/// temporary sibling directory and renamed into place for atomicity.
+fn installCachePackage(self: *Ctx, registry: []const u8, doc: PkgDocument, decoded: DecodedDoc) ![]const u8 {
+    const final_dir = try cacheDirFor(self, registry, doc.name, doc.version);
+    const tmp_dir = try std.fmt.allocPrint(self.alloc, "{s}.tmp-{d}", .{ final_dir, std.time.milliTimestamp() });
+    std.fs.deleteTreeAbsolute(tmp_dir) catch {};
+    try ensureDirAbsolute(self, tmp_dir);
+    for (decoded.files) |f| {
+        const abs = try std.fs.path.join(self.alloc, &.{ tmp_dir, f.path });
+        if (std.fs.path.dirname(abs)) |parent| try ensureDirAbsolute(self, parent);
+        const file = std.fs.createFileAbsolute(abs, .{ .truncate = true, .mode = 0o644 }) catch
+            return self.fail("cannot write cache file `{s}`", .{abs});
+        defer file.close();
+        file.writeAll(f.content) catch return self.fail("cannot write cache file `{s}`", .{abs});
+    }
+    const meta = CacheMeta{
+        .registry = registry,
+        .name = doc.name,
+        .version = doc.version,
+        .signature_status = decoded.status.text(),
+        .signature = doc.signature,
+        .pubkey = decoded.pubkey,
+    };
+    const meta_json = try cacheMetaJson(self, meta);
+    {
+        const meta_abs = try std.fs.path.join(self.alloc, &.{ tmp_dir, cache_meta_file });
+        const file = std.fs.createFileAbsolute(meta_abs, .{ .truncate = true, .mode = 0o644 }) catch
+            return self.fail("cannot write cache metadata `{s}`", .{meta_abs});
+        defer file.close();
+        file.writeAll(meta_json) catch return self.fail("cannot write cache metadata `{s}`", .{meta_abs});
+    }
+    std.fs.deleteTreeAbsolute(final_dir) catch {};
+    std.fs.renameAbsolute(tmp_dir, final_dir) catch
+        return self.fail("cannot install registry cache at `{s}`", .{final_dir});
+    return final_dir;
+}
+
+/// Recompute a cached package's canonical digest and verify its stored
+/// signature (used by offline `verify`/build). Enforces trust keys.
+fn verifyCachedSignature(self: *Ctx, dir: []const u8, meta: CacheMeta, trust_keys: []const []const u8) !SignatureStatus {
+    // Build the canonical file list from the cache (z.pkg + src/** only).
+    var files = std.ArrayList(DocFile).init(self.alloc);
+    var root = std.fs.openDirAbsolute(dir, .{ .iterate = true }) catch
+        return self.fail("registry cache missing: `{s}` (run `z pkg update`)", .{dir});
+    defer root.close();
+    var walker = root.walk(self.alloc) catch return self.fail("cannot walk registry cache `{s}`", .{dir});
+    defer walker.deinit();
+    while (walker.next() catch return self.fail("cannot walk registry cache `{s}`", .{dir})) |entry| {
+        if (entry.kind != .file) continue;
+        const rel = entry.path;
+        if (!std.mem.eql(u8, rel, "z.pkg") and !std.mem.startsWith(u8, rel, "src/")) continue;
+        const abs = try std.fs.path.join(self.alloc, &.{ dir, rel });
+        const content = std.fs.cwd().readFileAlloc(self.alloc, abs, max_file_bytes + 1) catch
+            return self.fail("cannot read registry cache file `{s}`", .{rel});
+        const d = try sha256(self.alloc, content);
+        try files.append(.{ .path = try self.alloc.dupe(u8, rel), .sha256 = try sha256Hex(self.alloc, d), .content_b64 = "" });
+    }
+    // Edition comes from the cached manifest.
+    const cached_manifest = try readManifestDir(self, dir);
+    const file_list = try files.toOwnedSlice();
+    const digest = try canonicalDigest(self, meta.name, meta.version, cached_manifest.package.edition, file_list);
+    if (meta.signature == null) {
+        if (trust_keys.len != 0) return self.fail("registry package `{s}@{s}` is unsigned but trusted keys are configured", .{ meta.name, meta.version });
+        return .unsigned;
+    }
+    const sig_hex = meta.signature.?;
+    const pub_hex = meta.pubkey orelse return self.fail("registry cache `{s}` has signature without pubkey", .{dir});
+    if (!validHexLen(sig_hex, 128) or !validHex64String(pub_hex)) return self.fail("registry cache `{s}` has malformed signature material", .{dir});
+    const sig_bytes = hexDecode(self.alloc, sig_hex) catch return self.fail("malformed signature", .{});
+    const pub_bytes = hexDecode(self.alloc, pub_hex) catch return self.fail("malformed pubkey", .{});
+    const sig = Ed25519.Signature.fromBytes(sig_bytes[0..64].*);
+    const pubkey = Ed25519.PublicKey.fromBytes(pub_bytes[0..32].*) catch return self.fail("invalid pubkey", .{});
+    sig.verify(&digest, pubkey) catch
+        return self.fail("registry package `{s}@{s}` signature verification failed", .{ meta.name, meta.version });
+    if (trust_keys.len != 0) {
+        var trusted = false;
+        for (trust_keys) |k| if (std.mem.eql(u8, k, pub_hex)) {
+            trusted = true;
+        };
+        if (!trusted) return self.fail("registry package `{s}@{s}` is signed by an untrusted key", .{ meta.name, meta.version });
+        return .verified;
+    }
+    return .signed;
+}
+
+// ===========================================================================
 // Commands
 // ===========================================================================
 
@@ -1321,13 +2336,18 @@ fn printUsage(self: *Ctx) !void {
         \\
         \\COMMANDS:
         \\    add <path> [--name N] [--version V]  add/update a path dependency
+        \\    add --registry URL <name>[@ver] [--version req] [--token T] [--trust-key HEX]
+        \\                                         fetch a registry dependency into the local cache
         \\    remove <name>                        remove a dependency
-        \\    update                               re-resolve dependencies, rewrite z.lock
+        \\    update [--token T] [--trust-key HEX]  re-resolve dependencies, rewrite z.lock
         \\    list                                 print the dependency tree
         \\    verify                               check manifest <-> z.lock <-> content hashes
         \\    audit                                verify + offline supply-chain report
         \\    sbom [-o <file>]                     CycloneDX-lite JSON (components + hashes)
         \\    publish --dry-run                    validate publishable content + print tree hash
+        \\    publish --registry URL --token T [--key FILE]
+        \\                                         publish to a plain-HTTP registry (TLS: M3)
+        \\    keygen [--out DIR]                   generate an ed25519 signing key pair
         \\    help                                 show this help
         \\
         \\Offline (M2-8): registry operations (publish/yank/deprecate, vulnerability
@@ -1384,6 +2404,9 @@ fn resolveDepPathArg(self: *Ctx, root: []const u8, cwd: []const u8, arg: []const
 }
 
 fn cmdAdd(self: *Ctx, root: []const u8, cwd: []const u8, args: []const []const u8) anyerror!u8 {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--registry")) return cmdAddRegistry(self, root, args);
+    }
     var path_arg: ?[]const u8 = null;
     var name_flag: ?[]const u8 = null;
     var version_flag: ?[]const u8 = null;
@@ -1439,6 +2462,181 @@ fn cmdAdd(self: *Ctx, root: []const u8, cwd: []const u8, args: []const []const u
     return 0;
 }
 
+fn mergeTrustKeys(self: *Ctx, manifest_keys: []const []const u8, cli_keys: []const []const u8) ![]const []const u8 {
+    var out = std.ArrayList([]const u8).init(self.alloc);
+    for (manifest_keys) |k| try out.append(k);
+    for (cli_keys) |k| try out.append(k);
+    return out.toOwnedSlice();
+}
+
+fn checkTrustKeyArg(self: *Ctx, key: []const u8) !void {
+    if (!validHex64String(key)) {
+        return self.usageFail("`--trust-key` must be a 64-hex ed25519 public key", .{});
+    }
+}
+
+fn selectRegistryVersionText(self: *Ctx, index: RegistryIndex, req: VersionReq, req_raw: []const u8) ![]const u8 {
+    var best: ?[]const u8 = null;
+    var best_v: ?Semver = null;
+    for (index.versions) |v_text| {
+        const v = parseSemver(self.alloc, v_text) catch continue;
+        if (!reqSatisfied(req, v)) continue;
+        if (best_v == null or compareSemver(v, best_v.?) == .gt) {
+            best_v = v;
+            best = v_text;
+        }
+    }
+    return best orelse self.fail("no registry version of `{s}` satisfies constraint `{s}`", .{ index.name, if (req_raw.len == 0) "*" else req_raw });
+}
+
+const FetchedPackage = struct {
+    version: []const u8,
+    dir: []const u8,
+    doc: PkgDocument,
+    status: SignatureStatus,
+};
+
+/// Fetch a registry package (index -> document -> validate -> cache).
+fn fetchPackage(self: *Ctx, registry: []const u8, name: []const u8, req_raw: []const u8, req: VersionReq, token: ?[]const u8, trust_keys: []const []const u8) anyerror!FetchedPackage {
+    const index = try fetchRegistryIndex(self, registry, name, token);
+    const chosen_version = try selectRegistryVersionText(self, index, req, req_raw);
+    const doc = try fetchRegistryDocument(self, registry, name, chosen_version, token);
+    if (!std.mem.eql(u8, doc.edition, KnownEdition)) {
+        return self.fail("registry package `{s}@{s}` has unknown edition `{s}`", .{ name, chosen_version, doc.edition });
+    }
+    const doc_manifest = parseManifest(self, doc.manifest) catch
+        return self.fail("registry package `{s}@{s}` contains an invalid manifest", .{ name, chosen_version });
+    if (!std.mem.eql(u8, doc_manifest.package.name, name) or !std.mem.eql(u8, doc_manifest.package.version, chosen_version)) {
+        return self.fail("registry package `{s}@{s}` manifest does not match the document name/version", .{ name, chosen_version });
+    }
+    if (doc_manifest.dependencies.len != 0) {
+        return self.fail("registry package `{s}@{s}` declares dependencies; M2-23 supports flat registry packages only", .{ name, chosen_version });
+    }
+    if (doc.dependencies.len != 0) {
+        return self.fail("registry document `{s}@{s}` declares dependencies; M2-23 supports flat registry packages only", .{ name, chosen_version });
+    }
+    var has_manifest = false;
+    for (doc.files) |f| if (std.mem.eql(u8, f.path, "z.pkg")) {
+        has_manifest = true;
+    };
+    if (!has_manifest) return self.fail("registry package `{s}@{s}` has no z.pkg file", .{ name, chosen_version });
+    const decoded = try validateDocument(self, doc, name, chosen_version, trust_keys);
+    const dir = try installCachePackage(self, registry, doc, decoded);
+    return .{ .version = chosen_version, .dir = dir, .doc = doc, .status = decoded.status };
+}
+
+fn findDependency(manifest: Manifest, name: []const u8) ?Dependency {
+    for (manifest.dependencies) |d| if (std.mem.eql(u8, d.name, name)) return d;
+    return null;
+}
+
+fn cmdAddRegistry(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8 {
+    var registry: ?[]const u8 = null;
+    var token: ?[]const u8 = null;
+    var req_raw_flag: ?[]const u8 = null;
+    var name_arg: ?[]const u8 = null;
+    var cli_trust = std.ArrayList([]const u8).init(self.alloc);
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--registry")) {
+            i += 1;
+            if (i >= args.len) return self.usageFail("`--registry` requires a URL", .{});
+            registry = args[i];
+        } else if (std.mem.eql(u8, arg, "--token")) {
+            i += 1;
+            if (i >= args.len) return self.usageFail("`--token` requires a value", .{});
+            token = args[i];
+        } else if (std.mem.eql(u8, arg, "--version")) {
+            i += 1;
+            if (i >= args.len) return self.usageFail("`--version` requires a value", .{});
+            req_raw_flag = args[i];
+        } else if (std.mem.eql(u8, arg, "--trust-key")) {
+            i += 1;
+            if (i >= args.len) return self.usageFail("`--trust-key` requires a hex public key", .{});
+            try checkTrustKeyArg(self, args[i]);
+            try cli_trust.append(args[i]);
+        } else if (arg.len > 0 and arg[0] == '-') {
+            return self.usageFail("unknown option `{s}` for `z pkg add --registry`", .{arg});
+        } else if (name_arg == null) {
+            name_arg = arg;
+        } else {
+            return self.usageFail("unexpected argument `{s}` for `z pkg add`", .{arg});
+        }
+    }
+    const registry_v = registry orelse return self.usageFail("`z pkg add --registry` requires a registry URL", .{});
+    const raw_name = name_arg orelse return self.usageFail("`z pkg add --registry` requires a package name", .{});
+    var name: []const u8 = raw_name;
+    var req_raw: []const u8 = "";
+    if (std.mem.indexOfScalar(u8, raw_name, '@')) |at| {
+        name = raw_name[0..at];
+        req_raw = raw_name[at + 1 ..];
+    }
+    if (req_raw_flag) |r| req_raw = r;
+    if (!validPackageName(name)) return self.fail("invalid package name `{s}`", .{name});
+    const req = parseVersionReq(self.alloc, req_raw) catch
+        return self.fail("invalid version constraint `{s}` (exact/^/~ only)", .{req_raw});
+    const manifest = try readManifestDir(self, root);
+    const trust = try mergeTrustKeys(self, manifest.trust_keys, cli_trust.items);
+    const fetched = try fetchPackage(self, registry_v, name, req_raw, req, token, trust);
+
+    const manifest_path = try std.fs.path.join(self.alloc, &.{ root, "z.pkg" });
+    const old_text = std.fs.cwd().readFileAlloc(self.alloc, manifest_path, 16 * 1024 * 1024) catch
+        return self.fail("cannot read `{s}`", .{manifest_path});
+    const new_line = try registryDependencyLine(self, name, registry_v, req_raw, fetched.version);
+    var new_text = try editManifestUpsert(self, old_text, name, new_line);
+    if (cli_trust.items.len != 0) new_text = try editManifestTrustKeys(self, new_text, trust);
+    try writeFileAt(self, manifest_path, new_text);
+    const lock = buildLock(self, root) catch |e| {
+        writeFileAt(self, manifest_path, old_text) catch {};
+        return e;
+    };
+    try writeLock(self, root, lock);
+    try self.printOut("added {s} {s} (registry+{s}, signature: {s})\n", .{ name, fetched.version, registry_v, fetched.status.text() });
+    return 0;
+}
+
+fn cmdKeygen(self: *Ctx, args: []const []const u8) anyerror!u8 {
+    var out_dir: []const u8 = ".";
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--out")) {
+            i += 1;
+            if (i >= args.len) return self.usageFail("`--out` requires a directory", .{});
+            out_dir = args[i];
+        } else {
+            return self.usageFail("unknown argument `{s}` for `z pkg keygen`", .{args[i]});
+        }
+    }
+    const dir_abs = std.fs.cwd().realpathAlloc(self.alloc, out_dir) catch
+        return self.fail("key output directory `{s}` does not exist (create it first)", .{out_dir});
+    const secret_path = try std.fs.path.join(self.alloc, &.{ dir_abs, "id_ed25519" });
+    const pub_path = try std.fs.path.join(self.alloc, &.{ dir_abs, "id_ed25519.pub" });
+    if (std.fs.accessAbsolute(secret_path, .{})) |_| {
+        return self.fail("refusing to overwrite existing key `{s}`", .{secret_path});
+    } else |_| {}
+    const kp = Ed25519.KeyPair.generate();
+    const seed_hex = try hexEncode(self.alloc, &kp.secret_key.seed());
+    const pub_hex = try hexEncode(self.alloc, &kp.public_key.toBytes());
+    {
+        const f = std.fs.createFileAbsolute(secret_path, .{ .truncate = true, .mode = 0o600 }) catch
+            return self.fail("cannot write private key `{s}`", .{secret_path});
+        defer f.close();
+        try f.writeAll(seed_hex);
+        try f.writeAll("\n");
+    }
+    {
+        const f = std.fs.createFileAbsolute(pub_path, .{ .truncate = true, .mode = 0o644 }) catch
+            return self.fail("cannot write public key `{s}`", .{pub_path});
+        defer f.close();
+        try f.writeAll(pub_hex);
+        try f.writeAll("\n");
+    }
+    try self.printOut("keygen: wrote {s} (0600) and {s}\n", .{ secret_path, pub_path });
+    try self.printOut("pubkey: {s}\n", .{pub_hex});
+    return 0;
+}
+
 fn cmdRemove(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8 {
     if (args.len != 1 or (args[0].len > 0 and args[0][0] == '-')) {
         return self.usageFail("usage: z pkg remove <name>", .{});
@@ -1459,10 +2657,51 @@ fn cmdRemove(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8
 }
 
 fn cmdUpdate(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8 {
-    if (args.len != 0) return self.usageFail("usage: z pkg update", .{});
+    var cli_trust = std.ArrayList([]const u8).init(self.alloc);
+    var token: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--token")) {
+            i += 1;
+            if (i >= args.len) return self.usageFail("`--token` requires a value", .{});
+            token = args[i];
+        } else if (std.mem.eql(u8, args[i], "--trust-key")) {
+            i += 1;
+            if (i >= args.len) return self.usageFail("`--trust-key` requires a hex public key", .{});
+            try checkTrustKeyArg(self, args[i]);
+            try cli_trust.append(args[i]);
+        } else {
+            return self.usageFail("unknown argument `{s}` for `z pkg update`", .{args[i]});
+        }
+    }
+    const manifest = try readManifestDir(self, root);
+    const trust = try mergeTrustKeys(self, manifest.trust_keys, cli_trust.items);
+    var manifest_path: ?[]const u8 = null;
+    var text: []const u8 = "";
+    var registry_updates: usize = 0;
+    for (manifest.dependencies) |dep| {
+        const registry = dep.registry orelse continue;
+        const fetched = try fetchPackage(self, registry, dep.name, dep.version_req, dep.req, token, trust);
+        registry_updates += 1;
+        if (manifest_path == null) {
+            manifest_path = try std.fs.path.join(self.alloc, &.{ root, "z.pkg" });
+            text = std.fs.cwd().readFileAlloc(self.alloc, manifest_path.?, 16 * 1024 * 1024) catch
+                return self.fail("cannot read `{s}`", .{manifest_path.?});
+        }
+        const new_line = try registryDependencyLine(self, dep.name, registry, dep.version_req, fetched.version);
+        text = try editManifestUpsert(self, text, dep.name, new_line);
+    }
+    if (cli_trust.items.len != 0 and manifest_path != null) {
+        text = try editManifestTrustKeys(self, text, trust);
+    }
+    if (manifest_path) |mp| try writeFileAt(self, mp, text);
     const lock = try buildLock(self, root);
     try writeLock(self, root, lock);
-    try self.printOut("updated z.lock ({d} package(s))\n", .{lock.packages.len});
+    if (registry_updates != 0) {
+        try self.printOut("updated z.lock ({d} package(s), {d} registry dependency(ies) re-resolved)\n", .{ lock.packages.len, registry_updates });
+    } else {
+        try self.printOut("updated z.lock ({d} package(s))\n", .{lock.packages.len});
+    }
     return 0;
 }
 
@@ -1475,9 +2714,11 @@ fn printDepTree(self: *Ctx, lock: Lock, manifest_deps: []const Dependency) !void
         };
         const prefix = if (last) "  \\- " else "  |- ";
         if (pkg) |p| {
-            try self.printOut("{s}{s} {s} {s} sha256:{s} {s}\n", .{
+            try self.printOut("{s}{s} {s} {s} sha256:{s} {s}", .{
                 prefix, p.name, p.version, p.source, p.sha256[0..12], if (p.constraint.len == 0) "*" else p.constraint,
             });
+            if (p.signature_status) |st| try self.printOut(" signature:{s}", .{st});
+            try self.printOut("\n", .{});
             try printDepsOf(self, lock, p.dependencies, 2);
         } else {
             try self.printOut("{s}{s} (missing from z.lock)\n", .{ prefix, dep.name });
@@ -1496,7 +2737,9 @@ fn printDepsOf(self: *Ctx, lock: Lock, deps: []const []const u8, depth: usize) !
         for (lock.packages) |p| {
             if (std.mem.eql(u8, p.name, name)) {
                 found = true;
-                try self.printOut("{s}{s}{s} {s} {s} sha256:{s}\n", .{ pad.items, prefix, p.name, p.version, p.source, p.sha256[0..12] });
+                try self.printOut("{s}{s}{s} {s} {s} sha256:{s}", .{ pad.items, prefix, p.name, p.version, p.source, p.sha256[0..12] });
+                if (p.signature_status) |st| try self.printOut(" signature:{s}", .{st});
+                try self.printOut("\n", .{});
                 try printDepsOf(self, lock, p.dependencies, depth + 1);
                 break;
             }
@@ -1547,7 +2790,10 @@ fn cmdAudit(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8 
     const lock = try verifyOrReport(self, root) orelse return 1;
     try self.printOut("audit: supply-chain report ({d} package(s))\n", .{lock.packages.len});
     for (lock.packages) |p| {
-        try self.printOut("  - {s} {s} {s} sha256:{s}\n", .{ p.name, p.version, p.source, p.sha256 });
+        try self.printOut("  - {s} {s} {s} sha256:{s}", .{ p.name, p.version, p.source, p.sha256 });
+        if (p.signature_status) |st| try self.printOut(" signature:{s}", .{st});
+        if (p.pubkey) |pk| try self.printOut(" pubkey:{s}", .{pk[0..@min(pk.len, 12)]});
+        try self.printOut("\n", .{});
     }
     for (lock.zig_packages) |zp| {
         try self.printOut("  - {s} (zig dependency, level {s}) {s} hash:{s}\n", .{ zp.name, if (zp.level == .A) "A" else "B", zp.url, zp.hash });
@@ -1576,7 +2822,18 @@ fn sbomToJson(self: *Ctx, manifest: Manifest, lock: Lock) ![]u8 {
         try jsonString(w, p.source);
         try w.writeAll(" },\n        { \"name\": \"z:constraint\", \"value\": ");
         try jsonString(w, p.constraint);
-        try w.writeAll(" }\n      ]\n    }");
+        try w.writeAll(" }");
+        if (p.signature_status) |st| {
+            try w.writeAll(",\n        { \"name\": \"z:signature_status\", \"value\": ");
+            try jsonString(w, st);
+            try w.writeAll(" }");
+        }
+        if (p.pubkey) |pk| {
+            try w.writeAll(",\n        { \"name\": \"z:pubkey\", \"value\": ");
+            try jsonString(w, pk);
+            try w.writeAll(" }");
+        }
+        try w.writeAll("\n      ]\n    }");
     }
     for (lock.zig_packages, 0..) |zp, idx| {
         if (lock.packages.len != 0 or idx != 0) try w.writeAll(",");
@@ -1629,19 +2886,98 @@ fn cmdSbom(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8 {
 
 fn cmdPublish(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8 {
     var dry_run = false;
-    for (args) |arg| {
+    var registry: ?[]const u8 = null;
+    var token: ?[]const u8 = null;
+    var keyfile: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
         if (std.mem.eql(u8, arg, "--dry-run")) {
             dry_run = true;
+        } else if (std.mem.eql(u8, arg, "--registry")) {
+            i += 1;
+            if (i >= args.len) return self.usageFail("`--registry` requires a URL", .{});
+            registry = args[i];
+        } else if (std.mem.eql(u8, arg, "--token")) {
+            i += 1;
+            if (i >= args.len) return self.usageFail("`--token` requires a value", .{});
+            token = args[i];
+        } else if (std.mem.eql(u8, arg, "--key")) {
+            i += 1;
+            if (i >= args.len) return self.usageFail("`--key` requires a key file", .{});
+            keyfile = args[i];
         } else {
-            return self.usageFail("unknown argument `{s}` for `z pkg publish` (only --dry-run is supported offline)", .{arg});
+            return self.usageFail("unknown argument `{s}` for `z pkg publish`", .{arg});
         }
     }
+    if (registry) |reg| {
+        if (dry_run) return self.usageFail("`publish --dry-run` and `--registry` cannot be combined", .{});
+        const tok = token orelse return self.usageFail("`publish --registry` requires `--token`", .{});
+        const manifest = try readManifestDir(self, root);
+        const manifest_text = std.fs.cwd().readFileAlloc(self.alloc, try std.fs.path.join(self.alloc, &.{ root, "z.pkg" }), 16 * 1024 * 1024) catch
+            return self.fail("cannot read z.pkg", .{});
+        const files = try collectPackageFiles(self, root);
+        var doc_json = std.ArrayList(u8).init(self.alloc);
+        const w = doc_json.writer();
+        try w.writeAll("{\n  \"name\": ");
+        try jsonString(w, manifest.package.name);
+        try w.writeAll(",\n  \"version\": ");
+        try jsonString(w, manifest.package.version);
+        try w.writeAll(",\n  \"edition\": ");
+        try jsonString(w, manifest.package.edition);
+        try w.writeAll(",\n  \"manifest\": ");
+        try jsonString(w, manifest_text);
+        try w.writeAll(",\n  \"files\": [");
+        for (files, 0..) |f, fi| {
+            if (fi != 0) try w.writeAll(",");
+            try w.writeAll("\n    { \"path\": ");
+            try jsonString(w, f.path);
+            try w.writeAll(", \"sha256\": ");
+            try jsonString(w, f.sha256);
+            try w.writeAll(", \"content_b64\": ");
+            try jsonString(w, f.content_b64);
+            try w.writeAll(" }");
+        }
+        try w.writeAll(if (files.len != 0) "\n  ]" else "]");
+        try w.writeAll(",\n  \"dependencies\": [");
+        for (manifest.dependencies, 0..) |d, di| {
+            if (di != 0) try w.writeAll(", ");
+            try w.writeAll("{ \"name\": ");
+            try jsonString(w, d.name);
+            try w.writeAll(", \"version\": ");
+            try jsonString(w, d.version_req);
+            try w.writeAll(" }");
+        }
+        try w.writeAll("]");
+        if (keyfile) |kf| {
+            const kp = try loadEd25519KeyPair(self, kf);
+            const digest = try canonicalDigest(self, manifest.package.name, manifest.package.version, manifest.package.edition, files);
+            const sig = kp.sign(&digest, null) catch
+                return self.fail("ed25519 signing failed", .{});
+            const sig_bytes = sig.toBytes();
+            const pub_bytes = kp.public_key.toBytes();
+            try w.writeAll(",\n  \"signature\": ");
+            try jsonString(w, try hexEncode(self.alloc, &sig_bytes));
+            try w.writeAll(",\n  \"pubkey\": ");
+            try jsonString(w, try hexEncode(self.alloc, &pub_bytes));
+        }
+        try w.writeAll("\n}\n");
+        const base = std.mem.trimRight(u8, reg, "/");
+        const url = try std.fmt.allocPrint(self.alloc, "{s}/packages/{s}/{s}", .{ base, manifest.package.name, manifest.package.version });
+        const resp = try httpRequest(self, "PUT", url, tok, doc_json.items);
+        if (resp.status != 200 and resp.status != 201) {
+            return self.fail("registry returned HTTP {d} when publishing `{s}@{s}`: {s}", .{ resp.status, manifest.package.name, manifest.package.version, truncateForMessage(resp.body) });
+        }
+        const signed = if (keyfile == null) "unsigned" else "signed";
+        try self.printOut("published {s} {s} -> {s} ({s})\n", .{ manifest.package.name, manifest.package.version, url, signed });
+        return 0;
+    }
     if (!dry_run) {
-        try self.printErr("offline: publishing to a registry is not supported in M2-8; use `z pkg publish --dry-run` (RFC-0008; M3)\n", .{});
+        try self.printErr("offline: publishing to a registry requires `--registry URL --token TOKEN` (plain HTTP; TLS is M3); use `--dry-run` for an offline check\n", .{});
         return 2;
     }
     const manifest = try readManifestDir(self, root);
-    const hash = try treeHash(self, root);
+    const hash = try packageTreeHash(self, root);
     try self.printOut("publish --dry-run: {s} {s}\n", .{ manifest.package.name, manifest.package.version });
     try self.printOut("  edition: {s}\n", .{manifest.package.edition});
     try self.printOut("  sha256:  {s}\n", .{hash});
@@ -1667,6 +3003,7 @@ fn dispatch(self: *Ctx, args: []const []const u8) anyerror!u8 {
         try printUsage(self);
         return 0;
     }
+    if (std.mem.eql(u8, cmd, "keygen")) return cmdKeygen(self, rest);
     if (std.mem.eql(u8, cmd, "yank")) return cmdOffline(self, "yank");
     if (std.mem.eql(u8, cmd, "deprecate") or std.mem.eql(u8, cmd, "un-yank") or std.mem.eql(u8, cmd, "undeprecate")) {
         return cmdOffline(self, cmd);
@@ -1737,9 +3074,16 @@ pub fn dependencyRoots(alloc: std.mem.Allocator, project_dir: []const u8) ![]Dep
     }
     var deps = std.ArrayList(DepRoot).init(alloc);
     for (manifest.dependencies) |dep| {
-        const abs = try std.fs.path.join(alloc, &.{ root, dep.path });
-        const real = std.fs.cwd().realpathAlloc(alloc, abs) catch return error.LockStale;
-        try deps.append(.{ .name = try alloc.dupe(u8, dep.name), .root = real });
+        if (dep.registry) |registry| {
+            const resolved = dep.resolved orelse return error.LockStale;
+            const dir = cacheDirFor(&ctx, registry, dep.name, resolved) catch return error.LockStale;
+            try deps.append(.{ .name = try alloc.dupe(u8, dep.name), .root = dir });
+        } else {
+            const dep_path = dep.path orelse return error.ManifestInvalid;
+            const abs = try std.fs.path.join(alloc, &.{ root, dep_path });
+            const real = std.fs.cwd().realpathAlloc(alloc, abs) catch return error.LockStale;
+            try deps.append(.{ .name = try alloc.dupe(u8, dep.name), .root = real });
+        }
     }
     // Deterministic order by name.
     var i: usize = 1;
@@ -1937,7 +3281,7 @@ test "pkg: manifest parses full TOML subset" {
     try testing.expectEqualStrings("MIT", m.package.license.?);
     try testing.expectEqual(@as(usize, 2), m.dependencies.len);
     try testing.expectEqualStrings("mylib", m.dependencies[0].name);
-    try testing.expectEqualStrings("../mylib", m.dependencies[0].path);
+    try testing.expectEqualStrings("../mylib", m.dependencies[0].path.?);
     try testing.expectEqualStrings("^0.1.0", m.dependencies[0].version_req);
     try testing.expectEqualStrings("", m.dependencies[1].version_req);
     try testing.expectEqual(@as(usize, 2), m.zig_dependencies.len);
@@ -2471,4 +3815,449 @@ test "pkg: zig-dependencies are recorded in lock/SBOM but never downloaded" {
     cap.reset();
     try expectExit(cmdUpdate(&cap.ctx, app, &.{}), 0);
     try expectExit(cmdVerify(&cap.ctx, app, &.{}), 0);
+}
+
+// ---------------------------------------------------------------------------
+// M2-23 registry tests: in-process HTTP registry stub + publish/fetch/sign.
+// ---------------------------------------------------------------------------
+
+const TestRegistry = struct {
+    alloc: std.mem.Allocator,
+    listener: std.net.Server,
+    thread: ?std.Thread = null,
+    mutex: std.Thread.Mutex = .{},
+    packages: std.StringHashMap([]const u8),
+    token: ?[]const u8 = null,
+    force_status: ?u16 = null,
+    delay_ms: u64 = 0,
+    requests: usize = 0,
+    stopping: bool = false,
+
+    fn start() !*TestRegistry {
+        const alloc = std.heap.page_allocator;
+        const self = try alloc.create(TestRegistry);
+        const addr = try std.net.Address.parseIp("127.0.0.1", 0);
+        const listener = try addr.listen(.{ .reuse_address = true });
+        self.* = .{
+            .alloc = alloc,
+            .listener = listener,
+            .packages = std.StringHashMap([]const u8).init(alloc),
+        };
+        self.thread = try std.Thread.spawn(.{}, serveLoop, .{self});
+        return self;
+    }
+
+    fn stop(self: *TestRegistry) void {
+        // Unblock `accept()` with a dummy connection, then let the loop exit.
+        self.mutex.lock();
+        self.stopping = true;
+        self.mutex.unlock();
+        if (std.net.tcpConnectToAddress(self.listener.listen_address)) |conn| {
+            conn.close();
+        } else |_| {}
+        if (self.thread) |t| t.join();
+        self.thread = null;
+        self.listener.deinit();
+    }
+
+    fn baseUrl(self: *TestRegistry, alloc: std.mem.Allocator) ![]u8 {
+        return std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{self.listener.listen_address.getPort()});
+    }
+
+    fn seed(self: *TestRegistry, name: []const u8, ver: []const u8, body: []const u8) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const key = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ name, ver });
+        try self.packages.put(key, try self.alloc.dupe(u8, body));
+    }
+
+    fn getStored(self: *TestRegistry, alloc: std.mem.Allocator, name: []const u8, ver: []const u8) ?[]const u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const key = std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ name, ver }) catch return null;
+        const value = self.packages.get(key) orelse return null;
+        return alloc.dupe(u8, value) catch null;
+    }
+
+    fn serveLoop(self: *TestRegistry) void {
+        while (true) {
+            const conn = self.listener.accept() catch return;
+            defer conn.stream.close();
+            self.handle(conn.stream) catch {};
+            self.mutex.lock();
+            const stopping = self.stopping;
+            self.mutex.unlock();
+            if (stopping) return;
+        }
+    }
+
+    fn handle(self: *TestRegistry, stream: std.net.Stream) !void {
+        var buf = std.ArrayList(u8).init(self.alloc);
+        var tmp: [8192]u8 = undefined;
+        var head_end: ?usize = null;
+        while (head_end == null) {
+            const n = try stream.read(&tmp);
+            if (n == 0) return;
+            try buf.appendSlice(tmp[0..n]);
+            head_end = std.mem.indexOf(u8, buf.items, "\r\n\r\n");
+            if (buf.items.len > 64 * 1024) return;
+        }
+        const split = head_end.?;
+        var content_length: usize = 0;
+        var method: []const u8 = "";
+        var path: []const u8 = "";
+        var auth: []const u8 = "";
+        var it = std.mem.splitSequence(u8, buf.items[0..split], "\r\n");
+        var first = true;
+        while (it.next()) |line| {
+            if (first) {
+                first = false;
+                var parts = std.mem.splitScalar(u8, line, ' ');
+                method = parts.next() orelse "";
+                path = parts.next() orelse "";
+                continue;
+            }
+            const c = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const nm = std.mem.trim(u8, line[0..c], " \t");
+            const val = std.mem.trim(u8, line[c + 1 ..], " \t");
+            if (std.ascii.eqlIgnoreCase(nm, "content-length")) content_length = std.fmt.parseInt(usize, val, 10) catch 0;
+            if (std.ascii.eqlIgnoreCase(nm, "authorization")) auth = val;
+        }
+        var body = std.ArrayList(u8).init(self.alloc);
+        try body.appendSlice(buf.items[split + 4 ..]);
+        while (body.items.len < content_length) {
+            const n = try stream.read(&tmp);
+            if (n == 0) break;
+            try body.appendSlice(tmp[0..n]);
+        }
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.requests += 1;
+        if (self.delay_ms != 0) std.time.sleep(self.delay_ms * std.time.ns_per_ms);
+        if (self.force_status) |st| {
+            try respond(stream, st, "forced");
+            return;
+        }
+        try self.route(stream, method, path, auth, body.items);
+    }
+
+    fn route(self: *TestRegistry, stream: std.net.Stream, method: []const u8, path: []const u8, auth: []const u8, body: []const u8) !void {
+        if (std.mem.eql(u8, path, "/health")) {
+            try respond(stream, 200, "{\"status\":\"ok\"}");
+            return;
+        }
+        if (std.mem.startsWith(u8, path, "/packages/")) {
+            const rest = path["/packages/".len..];
+            if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+                const name = rest[0..slash];
+                const ver = rest[slash + 1 ..];
+                if (std.mem.eql(u8, method, "PUT")) {
+                    if (self.token) |tok| {
+                        var expected_buf: [160]u8 = undefined;
+                        const expected = std.fmt.bufPrint(&expected_buf, "Bearer {s}", .{tok}) catch "";
+                        if (!std.mem.eql(u8, auth, expected)) {
+                            try respond(stream, 401, "{\"error\":\"unauthorized\"}");
+                            return;
+                        }
+                    }
+                    const key = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ name, ver });
+                    try self.packages.put(key, try self.alloc.dupe(u8, body));
+                    try respond(stream, 201, "{\"ok\":true}");
+                    return;
+                }
+                if (std.mem.eql(u8, method, "GET")) {
+                    const key = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ name, ver });
+                    if (self.packages.get(key)) |doc| {
+                        try respond(stream, 200, doc);
+                    } else {
+                        try respond(stream, 404, "{\"error\":\"not found\"}");
+                    }
+                    return;
+                }
+            }
+        }
+        if (std.mem.startsWith(u8, path, "/index/")) {
+            const name = path["/index/".len..];
+            var versions = std.ArrayList([]const u8).init(self.alloc);
+            var kit = self.packages.keyIterator();
+            while (kit.next()) |k| {
+                const key = k.*;
+                if (std.mem.startsWith(u8, key, name) and key.len > name.len and key[name.len] == '/') {
+                    try versions.append(key[name.len + 1 ..]);
+                }
+            }
+            sortStrings(versions.items);
+            var out = std.ArrayList(u8).init(self.alloc);
+            const w = out.writer();
+            try w.writeAll("{\"name\": ");
+            try jsonString(w, name);
+            try w.writeAll(", \"versions\": [");
+            for (versions.items, 0..) |v, idx| {
+                if (idx != 0) try w.writeAll(", ");
+                try jsonString(w, v);
+            }
+            try w.writeAll("]}");
+            try respond(stream, 200, out.items);
+            return;
+        }
+        try respond(stream, 404, "{\"error\":\"not found\"}");
+    }
+
+    fn respond(stream: std.net.Stream, status: u16, body: []const u8) !void {
+        var head: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&head, "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n", .{
+            status, reasonText(status), body.len,
+        });
+        try stream.writeAll(text);
+        try stream.writeAll(body);
+    }
+
+    fn reasonText(status: u16) []const u8 {
+        return switch (status) {
+            200 => "OK",
+            201 => "Created",
+            401 => "Unauthorized",
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            else => "Status",
+        };
+    }
+};
+
+fn mutateAfter(alloc: std.mem.Allocator, doc: []const u8, marker: []const u8, hex_mode: bool) ![]u8 {
+    const idx = std.mem.indexOf(u8, doc, marker) orelse return alloc.dupe(u8, doc);
+    var out = try alloc.dupe(u8, doc);
+    const pos = idx + marker.len;
+    if (pos < out.len) {
+        if (hex_mode) {
+            out[pos] = if (out[pos] == 'a') 'b' else 'a';
+        } else {
+            out[pos] = if (out[pos] == 'A') 'B' else 'A';
+        }
+    }
+    return out;
+}
+
+fn extractPubkey(out: []const u8) []const u8 {
+    const marker = "pubkey: ";
+    const idx = std.mem.indexOf(u8, out, marker) orelse return "";
+    return std.mem.trim(u8, out[idx + marker.len ..], " \t\r\n");
+}
+
+fn makeSignedKey(tmp: *std.testing.TmpDir, alloc: std.mem.Allocator, cap: *Captured) !struct { keyfile: []const u8, pubkey: []const u8 } {
+    try tmp.dir.makePath("keys");
+    const keys_dir = try absOf(tmp, alloc, "keys");
+    cap.reset();
+    try expectExit(cmdKeygen(&cap.ctx, &.{ "--out", keys_dir }), 0);
+    const pubkey = try alloc.dupe(u8, extractPubkey(cap.out_buf.items));
+    const keyfile = try std.fs.path.join(alloc, &.{ keys_dir, "id_ed25519" });
+    return .{ .keyfile = keyfile, .pubkey = pubkey };
+}
+
+fn publishRegistry(cap: *Captured, root: []const u8, base: []const u8, token: []const u8, keyfile: ?[]const u8) !void {
+    var args = std.ArrayList([]const u8).init(cap.alloc);
+    try args.appendSlice(&.{ "--registry", base, "--token", token });
+    if (keyfile) |k| try args.appendSlice(&.{ "--key", k });
+    cap.reset();
+    try expectExit(cmdPublish(&cap.ctx, root, args.items), 0);
+}
+
+fn rewriteSrc(tmp: *std.testing.TmpDir, alloc: std.mem.Allocator, dir: []const u8, ver: []const u8, body: []const u8) !void {
+    try writePackage(tmp, alloc, dir, "mylib", ver, "");
+    try writeRel(tmp, alloc, try std.fs.path.join(alloc, &.{ dir, "src/mod.z" }), body);
+}
+
+test "pkg: registry publish/add/verify/update with ed25519 signatures" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cap = try Captured.init(a);
+    const keys = try makeSignedKey(&tmp, a, cap);
+    try testing.expectEqual(@as(usize, 64), keys.pubkey.len);
+
+    const lib = try absOf(&tmp, a, "lib");
+    try rewriteSrc(&tmp, a, "lib", "0.1.0", "pub fn value() -> i32 {\n    return 1;\n}\n");
+    try writePackage(&tmp, a, "app", "app", "0.1.0", "");
+    const app = try absOf(&tmp, a, "app");
+
+    const srv = try TestRegistry.start();
+    defer srv.stop();
+    const base = try srv.baseUrl(a);
+    test_cache_override = try absOf(&tmp, a, "cache");
+    defer test_cache_override = null;
+
+    // publish signed 0.1.0
+    try publishRegistry(cap, lib, base, "test-token", keys.keyfile);
+    try testing.expect(std.mem.indexOf(u8, cap.out_buf.items, "published mylib 0.1.0") != null);
+    try testing.expect(std.mem.indexOf(u8, cap.out_buf.items, "(signed)") != null);
+    try testing.expectEqual(@as(usize, 1), srv.requests);
+
+    // add from registry with trust
+    cap.reset();
+    try expectExit(cmdAdd(&cap.ctx, app, app, &.{ "--registry", base, "mylib", "--version", "^0.1.0", "--trust-key", keys.pubkey }), 0);
+    const manifest_text = try readRel(&tmp, a, "app/z.pkg");
+    try testing.expect(std.mem.indexOf(u8, manifest_text, "registry = ") != null);
+    try testing.expect(std.mem.indexOf(u8, manifest_text, "resolved = \"0.1.0\"") != null);
+    try testing.expect(std.mem.indexOf(u8, manifest_text, "[trust]") != null);
+    try testing.expect(std.mem.indexOf(u8, manifest_text, keys.pubkey) != null);
+    const lock_text = try readRel(&tmp, a, "app/z.lock");
+    try testing.expect(std.mem.indexOf(u8, lock_text, "registry+") != null);
+    try testing.expect(std.mem.indexOf(u8, lock_text, "\"signature_status\": \"verified\"") != null);
+    cap.reset();
+    try expectExit(cmdVerify(&cap.ctx, app, &.{}), 0);
+    // dependencyRoots points at the cache
+    const roots = try dependencyRoots(a, app);
+    try testing.expectEqual(@as(usize, 1), roots.len);
+    try testing.expect(std.mem.indexOf(u8, roots[0].root, "cache") != null);
+    // list / sbom expose signature status
+    cap.reset();
+    try expectExit(cmdList(&cap.ctx, app, &.{}), 0);
+    try testing.expect(std.mem.indexOf(u8, cap.out_buf.items, "signature:verified") != null);
+    cap.reset();
+    try expectExit(cmdSbom(&cap.ctx, app, &.{ "-o", "sbom.json" }), 0);
+    const sbom = try readRel(&tmp, a, "app/sbom.json");
+    try testing.expect(std.mem.indexOf(u8, sbom, "z:signature_status") != null);
+
+    // update re-resolves registry dependency to 0.1.1
+    try rewriteSrc(&tmp, a, "lib", "0.1.1", "pub fn value() -> i32 {\n    return 2;\n}\n");
+    try publishRegistry(cap, lib, base, "test-token", keys.keyfile);
+    cap.reset();
+    try expectExit(cmdUpdate(&cap.ctx, app, &.{ "--trust-key", keys.pubkey }), 0);
+    const manifest2 = try readRel(&tmp, a, "app/z.pkg");
+    try testing.expect(std.mem.indexOf(u8, manifest2, "resolved = \"0.1.1\"") != null);
+    cap.reset();
+    try expectExit(cmdVerify(&cap.ctx, app, &.{}), 0);
+}
+
+test "pkg: registry rejects tampered content, bad signatures, 404, traversal, timeout" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cap = try Captured.init(a);
+    const keys = try makeSignedKey(&tmp, a, cap);
+    const lib = try absOf(&tmp, a, "lib");
+    try rewriteSrc(&tmp, a, "lib", "0.1.0", "pub fn value() -> i32 {\n    return 1;\n}\n");
+    try writePackage(&tmp, a, "app", "app", "0.1.0", "");
+    const app = try absOf(&tmp, a, "app");
+
+    const srv = try TestRegistry.start();
+    defer srv.stop();
+    const base = try srv.baseUrl(a);
+    test_cache_override = try absOf(&tmp, a, "cache");
+    defer test_cache_override = null;
+
+    try publishRegistry(cap, lib, base, "tok", keys.keyfile);
+    const stored = srv.getStored(a, "mylib", "0.1.0").?;
+
+    // Tampered content -> sha256 mismatch (same base64 length, one char differs).
+    var tampered = try mutateAfter(a, stored, "\"content_b64\": \"", false);
+    try srv.seed("mylib", "0.1.0", tampered);
+    cap.reset();
+    try expectExit(cmdAdd(&cap.ctx, app, app, &.{ "--registry", base, "mylib", "--trust-key", keys.pubkey }), 1);
+    try testing.expect(std.mem.indexOf(u8, cap.ctx.err_msg.?, "sha256 mismatch") != null);
+
+    // Bad signature -> rejected.
+    tampered = try mutateAfter(a, stored, "\"signature\": \"", true);
+    try srv.seed("mylib", "0.1.0", tampered);
+    cap.reset();
+    try expectExit(cmdAdd(&cap.ctx, app, app, &.{ "--registry", base, "mylib", "--trust-key", keys.pubkey }), 1);
+    try testing.expect(std.mem.indexOf(u8, cap.ctx.err_msg.?, "signature verification failed") != null);
+
+    // Unsigned package + trusted keys -> rejected.
+    try srv.seed("mylib", "0.1.0", stored);
+    try publishRegistry(cap, lib, base, "tok", null);
+    cap.reset();
+    try expectExit(cmdAdd(&cap.ctx, app, app, &.{ "--registry", base, "mylib", "--trust-key", keys.pubkey }), 1);
+    try testing.expect(std.mem.indexOf(u8, cap.ctx.err_msg.?, "unsigned but trusted") != null);
+
+    // Path traversal rejected before hashing.
+    const traversal = try std.mem.replaceOwned(u8, a, stored, "src/mod.z", "../evil.z");
+    try srv.seed("mylib", "0.1.0", traversal);
+    cap.reset();
+    try expectExit(cmdAdd(&cap.ctx, app, app, &.{ "--registry", base, "mylib", "--trust-key", keys.pubkey }), 1);
+    try testing.expect(std.mem.indexOf(u8, cap.ctx.err_msg.?, "path traversal") != null);
+
+    // 404 for a package that does not exist.
+    try srv.seed("mylib", "0.1.0", stored);
+    cap.reset();
+    try expectExit(cmdAdd(&cap.ctx, app, app, &.{ "--registry", base, "nosuchpkg" }), 1);
+    try testing.expect(std.mem.indexOf(u8, cap.ctx.err_msg.?, "no versions") != null);
+
+    // Non-2xx publish response is an error.
+    try writePackage(&tmp, a, "badlib", "badlib", "0.1.0", "");
+    const badlib = try absOf(&tmp, a, "badlib");
+    srv.force_status = 500;
+    cap.reset();
+    try expectExit(cmdPublish(&cap.ctx, badlib, &.{ "--registry", base, "--token", "tok" }), 1);
+    try testing.expect(std.mem.indexOf(u8, cap.ctx.err_msg.?, "HTTP 500") != null);
+    srv.force_status = null;
+
+    // Bounded timeout (test override 150ms, server delays 500ms).
+    srv.delay_ms = 500;
+    test_timeout_override = 150;
+    defer test_timeout_override = null;
+    cap.reset();
+    try expectExit(cmdAdd(&cap.ctx, app, app, &.{ "--registry", base, "mylib" }), 1);
+    try testing.expect(std.mem.indexOf(u8, cap.ctx.err_msg.?, "timed out") != null);
+    srv.delay_ms = 0;
+
+    // https is rejected (TLS is M3).
+    cap.reset();
+    try expectExit(cmdPublish(&cap.ctx, badlib, &.{ "--registry", "https://127.0.0.1:1", "--token", "t" }), 1);
+    try testing.expect(std.mem.indexOf(u8, cap.ctx.err_msg.?, "TLS") != null);
+}
+
+test "pkg: keygen writes a 0600 ed25519 seed and hex pubkey" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("keys");
+    const keys_dir = try absOf(&tmp, a, "keys");
+    var cap = try Captured.init(a);
+    cap.reset();
+    try expectExit(cmdKeygen(&cap.ctx, &.{ "--out", keys_dir }), 0);
+    const pubkey = extractPubkey(cap.out_buf.items);
+    try testing.expectEqual(@as(usize, 64), pubkey.len);
+    const seed_text = try readRel(&tmp, a, "keys/id_ed25519");
+    try testing.expectEqual(@as(usize, 64), std.mem.trim(u8, seed_text, " \t\r\n").len);
+    const pub_text = try readRel(&tmp, a, "keys/id_ed25519.pub");
+    try testing.expectEqualStrings(pubkey, std.mem.trim(u8, pub_text, " \t\r\n"));
+    const stat = try std.fs.cwd().statFile(try std.fs.path.join(a, &.{ keys_dir, "id_ed25519" }));
+    try testing.expectEqual(@as(std.fs.File.Mode, 0o600), stat.mode & 0o777);
+    // Refuse to overwrite existing keys.
+    cap.reset();
+    try expectExit(cmdKeygen(&cap.ctx, &.{ "--out", keys_dir }), 1);
+    try testing.expect(std.mem.indexOf(u8, cap.ctx.err_msg.?, "refusing to overwrite") != null);
+}
+
+test "pkg: manifest [trust] keys parse + registry dependency shape" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cap = try Captured.init(a);
+    const text =
+        \\[package]
+        \\name = "app"
+        \\version = "0.1.0"
+        \\edition = "z2026"
+        \\
+        \\[dependencies]
+        \\mylib = { registry = "http://127.0.0.1:8080", version = "^0.1.0", resolved = "0.1.2" }
+        \\
+        \\[trust]
+        \\keys = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+        \\
+    ;
+    const m = try parseManifest(&cap.ctx, text);
+    try testing.expectEqual(@as(usize, 1), m.dependencies.len);
+    try testing.expectEqualStrings("http://127.0.0.1:8080", m.dependencies[0].registry.?);
+    try testing.expectEqualStrings("0.1.2", m.dependencies[0].resolved.?);
+    try testing.expectEqual(@as(usize, 1), m.trust_keys.len);
+    try testing.expectEqualStrings("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", m.trust_keys[0]);
 }

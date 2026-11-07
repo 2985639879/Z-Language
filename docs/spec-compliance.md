@@ -29,9 +29,9 @@
 | §4.1 | 值/引用语义 | 🟡 | 值类型按值、`class` 移动、`&T`/`&mut T`、`*T` 仅 unsafe 已落地；引用计数 `shared` M2 |
 | §4.2 | 移动与拷贝 | ✅ | 默认移动 + 移动后使用 E0302；`Copy` 分类；显式拷贝用构造；**析构为显式 `defer x.drop();`（规范 §4.2.5 禁止隐式析构，符合）** |
 | §4.3 | 生命周期 | 🟡 | 借用/不可逃逸/移动失效由 checker 检查（语句级近似）；跨线程 Send/Sync M2 |
-| §4.4 | 接口分发 | ✅ | 默认静态分发；**`dyn Interface` 动态分发（M2-5，RFC-0006）：2 字胖指针、版本化 vtable（槽位=声明序）、thunk、`?dyn`、按需生成**；no downcast/`Box<dyn>`（M3）；无隐式 vtable |
+| §4.4 | 接口分发 | ✅ | 默认静态分发；`dyn Interface`（M2-5）与**泛型 `dyn Container<T>` 实例 vtable（M2-25，RFC-0019）**：2 字胖指针、版本化 vtable（槽位=声明序）、thunk、`?dyn`、按需生成；no downcast/`Box<dyn>`（M3）；无隐式 vtable |
 | §4.5 | 可空类型 | ✅ | `?T`、`if |v|`、`orelse`、`.?`；隐式解包 E0401/E0402 |
-| §5.1–5.2 | 泛型单态化/语法 | ✅ | 泛型函数（M2-2）、泛型 struct/class/enum + 方法（M2-3）、显式类型实参/`@sizeOf(T)`/方法自身类型参数（M2-6）、**`comptime N: usize` 值参数与 `[N]T`（M2-19，RFC-0015）**：多实例/去重/约束/E0509/E0510；未支持：泛型 interface/泛型 impl（M3） |
+| §5.1–5.2 | 泛型单态化/语法 | ✅ | 泛型函数（M2-2）、泛型 struct/class/enum + 方法（M2-3）、显式类型实参/`@sizeOf(T)`/方法自身类型参数（M2-6）、`comptime N` 值参数与 `[N]T`（M2-19）、**泛型 interface/impl + `dyn Container<T>` 实例 vtable（M2-25，RFC-0019）**；多实例/去重/约束/E0509/E0510；未支持：interface 方法自身类型参数/关联类型（M3） |
 | §5.3 | comptime | ⛔ | M1 不支持 `comptime` 块/反射（`@sizeOf` 内建除外），遇到报未实现 |
 | §5.4 | 单态化预算/代码体积门禁 | ✅ | 等价实例化去重（C 层 1 份）；**预算 `monomorph_budget`（CLI/`z.pkg`/默认 256）超限 E0510（M2-7）**；**代码体积门禁 `benchmarks/code_size`（baseline；>5% REVIEW、>10% BLOCK）**；ReleaseFast 体积对比未做（M3） |
 | §6.1–6.4 | 错误处理 | 🟡 | `!T`/`!void`、逐行 try、catch、match；E0601/E0602/E0603；**具体错误集 `Set!T` + E0606/E0607/E0608（M2-1，RFC-0002）**；错误 payload 未实现（RFC-0003） |
@@ -50,12 +50,12 @@
 | §11.2 | 后端 serve HTML/Vue | 🟡 | **M2-10：`std.http` 提供 HTTP/1.1 静态/动态响应（`Response.text/bytes`，Router 路由/中间件）**；HTML 模板渲染（§11.1）、Vue/SFC（`.zui`）、XSS 自动转义辅助 = M3 |
 | §12 | JIT/增量/热重载 | ⛔ | M4；生产构建不含相关钩子（当前即无） |
 | §13.1–13.2 | 库生态/Zig 引用 | ✅ | `z.pkg` 清单（package/dependencies/zig-dependencies A/B+reason/compiler）；**`z pkg add/remove/update/list/verify/audit/sbom/publish --dry-run`（M2-8，RFC-0008）；跨包 `import <pkg>.<module>` 编译；锁文件+树哈希+SBOM**；zig-deps 仅记账不下载（M3） |
-| §13.3 | 包管理版本/发布 | 🟡 | SemVer 2.0/约束、锁文件、`z pkg verify`、SBOM（CycloneDX-lite）、publish --dry-run（离线）、yank/deprecate 显式 offline；**注册表网络协议/签名密钥/在线漏洞库 = M3** |
+| §13.3 | 包管理版本/发布 | 🟡 | SemVer/约束、锁文件、verify、SBOM、publish --dry-run（离线）+ **M2-23 注册表 HTTP/JSON 协议（publish/add --registry、index/doc/PUT）、ed25519 keygen/签名/信任验证、registry source 锁与 SBOM 签名状态、缓存**；TLS/https、yank/deprecate、重试/代理/私有认证、在线漏洞库 = M3 |
 | §13.4 | edition 演进 | 🟡 | `edition = "z2026"` 已在清单/`z version` 体现；多 edition 并存与 `z fix` M2 |
 | §14.1 | 标准库范围 | 🟡 | `std.io/core/text/mem/sort` M1 子集；其余模块未实现（表中"必须"项在 M2 补齐） |
 | §14.2–14.3 | API 设计/清单 | 🟡 | 文档模板（复杂度/分配/错误/线程安全）已在 std 执行；"无 Zig 类型泄漏"由结构保证；自动检查 M2 |
 | §15.1 | Windows GUI | ⛔ | M2（`.zui` 已可编译期转换，渲染后端未实现） |
-| §15.2 | HTTP 语义 | ✅ | M2-10 服务端（HTTP/1.1 解析/keep-alive/chunked/HEAD/4xx/路由+中间件/有界池/超时/优雅停止）+ **M2-21 HTTP 客户端（GET/POST、原始响应、状态码/body 解析、`Connection: close`）**；WebSocket/TLS/HTTP2/FastCGI = M3；吞吐门禁待异步运行时 |
+| §15.2 | HTTP 语义 | ✅ | M2-10 服务端、M2-21 HTTP 客户端、**M2-24 WebSocket 服务端（RFC 6455 基本子集：SHA-1 Accept/101 升级/masked 帧 text·binary·ping·pong·close/协议错误关闭，e2e 11/11）**；WebSocket 客户端/分片重组/deflate/TLS/HTTP2/FastCGI = M3；吞吐门禁待异步运行时 |
 | §15.3 | 数据层 | ⛔ | M3（官方库，非标准库） |
 | §16 | CLI 规范 | 🟡 | `z` CLI 已有 `--help/--version`/退出码 0/1/2 约定；**被 `z new` 生成的项目模板**尚未验证 `--help` 本地化等 M2 项 |
 | §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/new/ui/version` 可用；pkg/fix/lsp/dap/profile/coverage/repl/self M2–M4 |
@@ -406,3 +406,47 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
   **生成 C 的结构/可优化性差异**（数组包装/作用域分块/布局），非检查开销；建议 M3 用
   `-fopt-info-vec`/objdump 对比 + 指令级测量（容器无 perf）。
 - 回归：safety v4 exit 0；`tests/run.sh` 28/28+47/47；`zig build test` rc=0；code_size PASS。
+
+## 附 24：M2-23（2026-11-06）— 注册表最小协议 + ed25519 签名（RFC-0017）
+
+- 协议（明文 HTTP）：`PUT /packages/<name>/<version>`（Bearer token）、`GET` 包文档、`GET /index/<name>`；
+  包文档 {name,version,edition,manifest,files[path,sha256,content_b64],dependencies,signature?,pubkey?}。
+- 命令：`publish --registry/--token/--key`、`add --registry [--version/--token/--trust-key]`、
+  `update --token/--trust-key`、`keygen [--out]`；`list/verify/sbom/audit/dependencyRoots` 覆盖 registry 项
+  （signature_status/pubkey）；锁 `source=registry+http://...`、树哈希、确定性。
+- 签名：ed25519；规范化摘要 SHA-256("z-pkg-v1\0" name version edition + 排序文件 path/sha256)；
+  信任 `z.pkg [trust] keys` 或 `--trust-key`；unsigned/坏签名/不受信 key 拒绝。
+- 缓存：`$Z_PKG_CACHE/<sha256(registry)[0..12]>/<name>-<version>/`（原子 rename）。
+- 安全：10s 超时、16MiB 上限、4096 文件、路径穿越拒绝、http only（https 明确 TLS 未实现）。
+- 测试：`pkg.zig` **26** 项；e2e `tests/registry/run.sh` **16/16**（python stub：signed publish→add
+  verified→跨包 build/run 7/42 ×3；错 token/tamper content/404/tamper signature 拒绝；SIGTERM）。
+- 限制：仅扁平 registry 包；TLS/yank/deprecate/重试/代理/私有认证/在线漏洞库 = M3；token 经 argv 可见。
+
+## 附 25：M2-24（2026-11-06）— WebSocket 服务端（RFC 6455 子集，RFC-0018）
+
+- runtime：自包含 SHA-1/base64（RFC 6455 两组向量）、`zrt_http_res_upgrade_ws` +
+  `zrt_http_req_take_conn`（立即写 101+headers、转移 fd）、`zrt_ws_send/recv/close`
+  （服务端 unmasked 帧；客户端 mask/RSV/FIN/opcode/1MiB 校验；close 1000 echo、协议错误 1002、
+  超长 1009）；错误码 WS_PROTOCOL/TOOBIG/IO/CLOSED=-4010..-4013；自测 **54/0**（host+musl，含显式 101 头回归）。
+- std/ws.z：`ws_accept`、`ws_upgrade -> Conn`、`Conn.send_text/send_binary/send_ping/recv/close`、
+  `WsMsg{opcode,len}`、`WsError`；recv 自动回 pong、close echo 语义；std/http.z 增加
+  Request/Response 只读 handle 访问器。
+- e2e `tests/ws/run.sh` **13/13**（含显式头路径）（3 次一致）：python raw-socket 客户端握手+Accept 校验、
+  masked 文本/二进制 echo、ping→pong、close 1000、>1MiB 拒绝、SIGTERM rc=0。
+- 限制：仅服务端；无分片重组/deflate/subprotocol/TLS(wss)；每连接 handler 内阻塞 echo（v1）；
+  单消息 ≤1MiB；close code 不透出。
+
+## 附 26：M2-25（2026-11-06）— 泛型 interface/impl/dyn（RFC-0019）
+
+- 契约 v2.1：`InterfaceDecl.generics`、`ImplDecl.interface_args/target_args`；dyn 表示
+  `named{"dyn Container", args}`。
+- parser（131）：`interface Container<T>`（含 comptime 参数）、`impl Container<i32> for Box<i32>`、
+  `dyn Container<i32>`/`?dyn Container<T>`、E0104 形态；instantiate（150）dyn args 替换。
+- checker（311）：`instantiateGenericInterface`（mangled `Container$i32`、T 替换、Self 保留、
+  method_names 声明序、去重）；impl conformance（Self→目标实例、缺方法/签名 E0202、未知 E0203、
+  重复 impl E0704）；dyn 实例名 + dyn_interfaces + E0705/E0706。
+- codegen（36）：`z_dyn_Container_i32`/`z_vt_Container_i32`/thunk 每实例独立；emit→zig cc→run；
+  `-Werror`；旧 M2-5 dyn 零回归。
+- e2e：`tests/cases/generic_interfaces.z`（两不同 T 实例、static/dyn 一致、sizeof 16、dyn 参数）
+  → **29/29 正向 + 51/51 负向**；负向 E0500/E0202/E0704/E0706 4 组。
+- 限制：interface 方法自身类型参数/关联类型 M3；泛型 base interface 无参不可用；impl 两侧裸标识符。

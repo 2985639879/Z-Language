@@ -981,7 +981,19 @@ const Self = struct {
 
     fn tyFromRef(self: *Self, r: *const ast.TypeRef) anyerror!Ty {
         return switch (r.*) {
-            .named => |n| self.tyFromNamed(n.name, n.args),
+            .named => |n| blk: {
+                // RFC-0019: the parser keeps `dyn Container<i32>` as
+                // `named{name="dyn Container", args=[i32]}`; codegen must
+                // canonicalize it to the checker's instance name
+                // `dyn Container$i32` before resolving Program.interfaces.
+                if (dynIfaceOfName(n.name)) |iface_base| {
+                    if (n.args.len == 0) break :blk Ty{ .named = try self.alloc.dupe(u8, n.name) };
+                    var iface: []const u8 = try self.alloc.dupe(u8, iface_base);
+                    for (n.args) |a| iface = try self.fmt("{s}${s}", .{ iface, try self.mangleRef(a) });
+                    break :blk Ty{ .named = try self.fmt("dyn {s}", .{iface}) };
+                }
+                break :blk self.tyFromNamed(n.name, n.args);
+            },
             .slice => |e| Ty{ .slice = try self.mk(try self.tyFromRef(e)) },
             .many_ptr => |e| Ty{ .many_ptr = try self.mk(try self.tyFromRef(e)) },
             .array => |a| Ty{ .array = .{ .len = a.len, .elem = try self.mk(try self.tyFromRef(a.elem)) } },
@@ -1266,6 +1278,10 @@ const Self = struct {
     }
 
     fn attachImpl(self: *Self, impl: *const ast.ImplDecl) !void {
+        // RFC-0019: `impl Container<i32> for Box<i32>` targets a generic
+        // aggregate *instance*; its methods are provided per instance by the
+        // checker (Program.aggregates/z_g_*), never attached to the generic base.
+        if (impl.target_args.len != 0) return;
         const target = try self.lastPathComponent(impl.target);
         const agg = self.aggs.get(target) orelse return;
         for (impl.methods) |md| {
@@ -3337,8 +3353,13 @@ const Self = struct {
                 const key = try self.fmt("{s}\x00{s}", .{ iface, impl.target });
                 if (self.dyn_vt_names.contains(key)) continue;
                 const target_last = try self.lastPathComponent(impl.target);
+                // RFC-0019: the target may be a generic aggregate *instance*
+                // (`Box$i32`), whose typedef/methods live in inst_aggs (while
+                // plain structs live in aggs).
+                const target_agg = self.aggs.get(target_last) orelse self.inst_aggs.get(target_last);
                 var target_c: []const u8 = undefined;
-                if (self.aggs.get(target_last)) |agg| {
+                if (target_agg) |agg| {
+                    if (self.inst_aggs.get(target_last) != null) _ = try self.ensureInstAgg(target_last);
                     target_c = agg.c_name;
                 } else {
                     target_c = try self.ensureNamed(impl.target);
@@ -3359,7 +3380,7 @@ const Self = struct {
                         return self.cgErr("E0901", .{}, "codegen: impl '{s} for {s}' is missing method '{s}' (checker should report)", .{ iface, target_last, slot.name });
                     var callee: []const u8 = "";
                     var concrete_params: usize = 0;
-                    if (self.aggs.get(target_last)) |agg| {
+                    if (target_agg) |agg| {
                         if (agg.methods.get(slot.name)) |f| {
                             callee = f.c_name;
                             concrete_params = if (f.params.len > 0 and f.params[0].is_self) f.params.len - 1 else f.params.len;
@@ -3367,7 +3388,12 @@ const Self = struct {
                     }
                     if (callee.len == 0) {
                         if (p.fn_sigs.get(im.fn_key)) |sig| {
-                            callee = try self.fmt("z_{s}_{s}", .{ try self.sanitize(target_last), try self.sanitize(slot.name) });
+                            // Generic aggregate instances use the z_g_ scheme.
+                            if (std.mem.indexOfScalar(u8, target_last, '$') != null) {
+                                callee = try self.fmt("z_g_{s}_{s}", .{ try self.sanitize(target_last), try self.sanitize(slot.name) });
+                            } else {
+                                callee = try self.fmt("z_{s}_{s}", .{ try self.sanitize(target_last), try self.sanitize(slot.name) });
+                            }
                             concrete_params = if (sig.params.len > 0) sig.params.len - 1 else sig.params.len;
                         } else {
                             return self.cgErr("E0901", .{}, "codegen: no concrete method for '{s}.{s}' (fn_sigs['{s}'] missing)", .{ target_last, slot.name, im.fn_key });
@@ -3574,6 +3600,7 @@ const Self = struct {
                     }
                 },
                 .impl_decl => |impl| {
+                    if (impl.target_args.len != 0) continue; // generic instance impls: via Program
                     const agg = self.aggs.get(try self.lastPathComponent(impl.target)) orelse continue;
                     for (impl.methods) |md| {
                         if (md.generics.len != 0) continue;
@@ -3620,6 +3647,7 @@ const Self = struct {
                     }
                 },
                 .impl_decl => |impl| {
+                    if (impl.target_args.len != 0) continue; // generic instance impls: via Program
                     const agg = self.aggs.get(try self.lastPathComponent(impl.target)) orelse continue;
                     for (impl.methods) |md| {
                         if (md.generics.len != 0) continue;
@@ -10340,4 +10368,175 @@ test "codegen: M2-20 range-index elimination + trip-count unchecked add (positiv
     try testing.expect(std.mem.indexOf(u8, br, "zrt_check_index") != null);
     // counted = 4*8 = 32; pidx = 1+2+3+4 = 10.
     try t.compileRun(c, "32\n10\n");
+}
+
+
+test "codegen: RFC-0019 generic interface dyn — Container<i32>/Container<str> two instances" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    var ctx = try types.TypeCtx.init(t.alloc);
+    const i32_id = try ctx.add(.{ .int = .{ .bits = 32, .signed = true } });
+    const i64_id = try ctx.add(.{ .int = .{ .bits = 64, .signed = true } });
+    const str_id = try ctx.add(.str);
+    const box_i32_id = try ctx.add(.{ .named = "Box$i32" });
+    const box_str_id = try ctx.add(.{ .named = "Box$str" });
+    var prog = types.Program.init(t.alloc, &ctx);
+
+    const i32t = t.namedTy("i32");
+    const i64t = t.namedTy("i64");
+    const strt = t.namedTy("str");
+    const box_i32_ty = t.namedTy("Box$i32");
+    const box_str_ty = t.namedTy("Box$str");
+
+    // ---- generic Box<T> base declaration (never emitted as base)
+    const box_decl = t.structDecl("Box", &[_]ast.FieldDecl{
+        .{ .name = "value", .ty = t.namedTy("T"), .span = .{} },
+    }, &[_]*ast.FnDecl{});
+    box_decl.generics = &[_]ast.GenericParam{.{ .name = "T" }};
+
+    // ---- Box<i32> concrete methods
+    const bi_get = t.fnDeclPtr("get", &[_]ast.Param{
+        .{ .name = "self", .ty = t.ptrTy(box_i32_ty, false), .is_self = true, .span = .{} },
+    }, i32t, t.block(&[_]*ast.Stmt{t.retStmt(t.field(t.selfRef(), "value"))}, null), &[_][]const u8{});
+    const bi_label = t.fnDeclPtr("label", &[_]ast.Param{
+        .{ .name = "self", .ty = t.ptrTy(box_i32_ty, false), .is_self = true, .span = .{} },
+    }, i64t, t.block(&[_]*ast.Stmt{t.retStmt(t.intLit("11"))}, null), &[_][]const u8{});
+    // ---- Box<str> concrete methods
+    const bs_get = t.fnDeclPtr("get", &[_]ast.Param{
+        .{ .name = "self", .ty = t.ptrTy(box_str_ty, false), .is_self = true, .span = .{} },
+    }, strt, t.block(&[_]*ast.Stmt{t.retStmt(t.field(t.selfRef(), "value"))}, null), &[_][]const u8{});
+    const bs_label = t.fnDeclPtr("label", &[_]ast.Param{
+        .{ .name = "self", .ty = t.ptrTy(box_str_ty, false), .is_self = true, .span = .{} },
+    }, i64t, t.block(&[_]*ast.Stmt{t.retStmt(t.intLit("22"))}, null), &[_][]const u8{});
+
+    // ---- interface instances Container<i32>/Container<str> (checker-mangled)
+    const ci_get = t.fnDeclPtr("get", &[_]ast.Param{
+        .{ .name = "self", .ty = t.ptrTy(t.namedTy("Self"), false), .is_self = true, .span = .{} },
+    }, i32t, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    ci_get.body = null;
+    const ci_label = t.fnDeclPtr("label", &[_]ast.Param{
+        .{ .name = "self", .ty = t.ptrTy(t.namedTy("Self"), false), .is_self = true, .span = .{} },
+    }, i64t, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    ci_label.body = null;
+    const cs_get = t.fnDeclPtr("get", &[_]ast.Param{
+        .{ .name = "self", .ty = t.ptrTy(t.namedTy("Self"), false), .is_self = true, .span = .{} },
+    }, strt, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    cs_get.body = null;
+    const cs_label = t.fnDeclPtr("label", &[_]ast.Param{
+        .{ .name = "self", .ty = t.ptrTy(t.namedTy("Self"), false), .is_self = true, .span = .{} },
+    }, i64t, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    cs_label.body = null;
+
+    // ---- Program aggregate metadata for the two target instances
+    try prog.aggregates.put("Box$i32", try t.aggInfo("Box$i32", &[_]types.FieldInfo{
+        .{ .name = "value", .ty = i32_id, .public = true },
+    }, &[_]TestMethod{
+        .{ .name = "get", .decl = bi_get },
+        .{ .name = "label", .decl = bi_label },
+    }));
+    try prog.aggregates.put("Box$str", try t.aggInfo("Box$str", &[_]types.FieldInfo{
+        .{ .name = "value", .ty = str_id, .public = true },
+    }, &[_]TestMethod{
+        .{ .name = "get", .decl = bs_get },
+        .{ .name = "label", .decl = bs_label },
+    }));
+    try prog.fn_sigs.put("Box$i32.get", .{
+        .name = "Box$i32.get",
+        .params = &[_]types.ParamInfo{.{ .name = "self", .ty = try ctx.add(.{ .ptr = .{ .child = box_i32_id, .mutable = false } }), .mutable = false }},
+        .ret = i32_id, .decl = bi_get,
+    });
+    try prog.fn_sigs.put("Box$i32.label", .{
+        .name = "Box$i32.label",
+        .params = &[_]types.ParamInfo{.{ .name = "self", .ty = try ctx.add(.{ .ptr = .{ .child = box_i32_id, .mutable = false } }), .mutable = false }},
+        .ret = i64_id, .decl = bi_label,
+    });
+    try prog.fn_sigs.put("Box$str.get", .{
+        .name = "Box$str.get",
+        .params = &[_]types.ParamInfo{.{ .name = "self", .ty = try ctx.add(.{ .ptr = .{ .child = box_str_id, .mutable = false } }), .mutable = false }},
+        .ret = str_id, .decl = bs_get,
+    });
+    try prog.fn_sigs.put("Box$str.label", .{
+        .name = "Box$str.label",
+        .params = &[_]types.ParamInfo{.{ .name = "self", .ty = try ctx.add(.{ .ptr = .{ .child = box_str_id, .mutable = false } }), .mutable = false }},
+        .ret = i64_id, .decl = bs_label,
+    });
+    try prog.instantiations.append(.{
+        .base_name = "Box", .kind = .aggregate,
+        .type_args = &[_]types.TypeId{i32_id}, .type_names = &[_][]const u8{"i32"},
+        .mangled = "Box$i32", .struct_decl = box_decl,
+    });
+    try prog.instantiations.append(.{
+        .base_name = "Box", .kind = .aggregate,
+        .type_args = &[_]types.TypeId{str_id}, .type_names = &[_][]const u8{"str"},
+        .mangled = "Box$str", .struct_decl = box_decl,
+    });
+
+    // ---- Program interface metadata (mangled instance keys)
+    const ci_info = try t.alloc.create(types.InterfaceInfo);
+    var ci_methods = std.StringHashMap(*const ast.FnDecl).init(t.alloc);
+    try ci_methods.put("get", ci_get);
+    try ci_methods.put("label", ci_label);
+    ci_info.* = .{ .name = "Container$i32", .methods = ci_methods, .method_names = &[_][]const u8{ "get", "label" } };
+    try prog.interfaces.put("Container$i32", ci_info);
+    const cs_info = try t.alloc.create(types.InterfaceInfo);
+    var cs_methods = std.StringHashMap(*const ast.FnDecl).init(t.alloc);
+    try cs_methods.put("get", cs_get);
+    try cs_methods.put("label", cs_label);
+    cs_info.* = .{ .name = "Container$str", .methods = cs_methods, .method_names = &[_][]const u8{ "get", "label" } };
+    try prog.interfaces.put("Container$str", cs_info);
+    try prog.impls.append(.{ .interface = "Container$i32", .target = "Box$i32", .methods = &[_]types.ImplMethod{
+        .{ .name = "get", .fn_key = "Box$i32.get" },
+        .{ .name = "label", .fn_key = "Box$i32.label" },
+    } });
+    try prog.impls.append(.{ .interface = "Container$str", .target = "Box$str", .methods = &[_]types.ImplMethod{
+        .{ .name = "get", .fn_key = "Box$str.get" },
+        .{ .name = "label", .fn_key = "Box$str.label" },
+    } });
+    try prog.dyn_interfaces.put("Container$i32", {});
+    try prog.dyn_interfaces.put("Container$str", {});
+
+    // ---- main: two dyn instances through their own vtables
+    const bi = t.ident("bi");
+    const bs = t.ident("bs");
+    const ci = t.ident("ci");
+    const cs = t.ident("cs");
+    const main_body = t.block(&[_]*ast.Stmt{
+        t.letStmt("bi", box_i32_ty, t.structInitExplicit("Box", &[_]*ast.TypeRef{t.namedTy("i32")}, &[_]ast.FieldInit{
+            .{ .name = "value", .value = t.intLit("7"), .span = .{} },
+        }), true),
+        t.letStmt("bs", box_str_ty, t.structInitExplicit("Box", &[_]*ast.TypeRef{t.namedTy("str")}, &[_]ast.FieldInit{
+            .{ .name = "value", .value = t.strLit("hi"), .span = .{} },
+        }), true),
+        t.letStmt("ci", t.namedTy("dyn Container$i32"), t.e(.{ .unary = .{ .op = .addr_of, .operand = bi, .span = .{} } }), false),
+        t.letStmt("cs", t.namedTy("dyn Container$str"), t.e(.{ .unary = .{ .op = .addr_of, .operand = bs, .span = .{} } }), false),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.field(ci, "get"), &[_]*ast.Expr{}), i64t)})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.call(t.field(ci, "label"), &[_]*ast.Expr{})})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@print", &[_]*ast.Expr{t.call(t.field(cs, "get"), &[_]*ast.Expr{})})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.call(t.field(cs, "label"), &[_]*ast.Expr{})})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@print_u", &[_]*ast.Expr{t.cast(t.builtin("@sizeOf", &[_]*ast.Expr{t.ident("dyn Container$i32")}), t.namedTy("u64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+    }, null);
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, main_body, &[_][]const u8{});
+    const f = t.file(&[_]ast.Item{
+        .{ .struct_decl = box_decl },
+        .{ .fn_decl = main },
+    });
+    const c = try t.emitProgramWithProgram(f, &prog);
+    // Per-instance dyn/vtable typedefs and impl thunks (no collisions).
+    try testing.expect(std.mem.indexOf(u8, c, "typedef struct z_dyn_Container_i32 { void* ptr; const z_vt_Container_i32* vt; } z_dyn_Container_i32;") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "typedef struct z_dyn_Container_str { void* ptr; const z_vt_Container_str* vt; } z_dyn_Container_str;") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "static const z_vt_Container_i32 z_vt_Container_i32_Box_i32 = {") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "static const z_vt_Container_str z_vt_Container_str_Box_str = {") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "static int32_t z_vt_Container_i32_Box_i32_get(void* self)") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "static zstr z_vt_Container_str_Box_str_get(void* self)") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "z_g_Box_i32_get((z_g_Box_i32*)self)") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "z_g_Box_str_get((z_g_Box_str*)self)") != null);
+    // Unused generic base interface must not emit C.
+    try testing.expect(std.mem.indexOf(u8, c, "z_dyn_Container {") == null);
+    try t.compileRun(c, "7\n11\nhi\n22\n16\n");
 }

@@ -1,0 +1,11 @@
+static_i32=7
+dyn_i32=7
+dyn_label_i32=1
+dyn_fn_i32=7
+static_str=hi
+dyn_str=hi
+dyn_label_str=2
+sizeof_dyn_i32=16
+sizeof_dyn_str=16
+static_dyn_consistent=true
+str_static_dyn_consistent=true

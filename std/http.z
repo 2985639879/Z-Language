@@ -114,6 +114,11 @@ pub class Request {
         return zrt_http_req_body(self.h);
     }
 
+    /// 不透明 runtime 句柄（M2-24：std.ws 升级/取连接 fd 用；非通用 API）。
+    pub fn handle(self: &Request) -> u64 {
+        return self.h;
+    }
+
     /// Router 匹配到的路径参数（不存在 → null）。
     pub fn param(self: &Request, name: str) -> ?str {
         let raw = zrt_http_req_ctx(self.h);
@@ -150,6 +155,11 @@ pub class Response {
     /// 设置字节 body（与 text 同一底层；str 可承载任意字节）。
     pub fn bytes(self: &Response, body: str) -> void {
         zrt_http_res_body(self.h, body);
+    }
+
+    /// 不透明 runtime 句柄（M2-24：std.ws 升级用；非通用 API）。
+    pub fn handle(self: &Response) -> u64 {
+        return self.h;
     }
 }
 

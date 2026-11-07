@@ -57,7 +57,10 @@
 | M2-18 | §8.4 方法学 v3（手写 C 锚点等价修复；hotspot +0.63% 达标，k_sieve 暴露真实开销） | §4 + `safety-checks.md` §10 |
 | M2-19 | `comptime N: usize` 值参数 + `[N]T`（RFC-0015；两实例/@sizeOf/负向 5 组） | `m1-report.md` 4.20 |
 | M2-20 | §8.4 范围下标/const 传播/trip-count checked 加消除（主函数 0 检查；st 124/121） | safety-checks §11 |
-| M2-21 | 网络客户端（TCP/HTTP client）+ OTLP 指标导出（RFC-0016） | safety-checks 之外：`tests/net` 19/19 |
+| M2-21 | 网络客户端（TCP/HTTP client）+ OTLP 指标导出（RFC-0016） | `tests/net` 19/19 |
+| M2-23 | 注册表 HTTP/JSON 协议 + ed25519 签名（RFC-0017） | `tests/registry` 16/16 |
+| M2-24 | WebSocket 服务端（RFC 6455 子集，RFC-0018） | `tests/ws` 13/13 |
+| M2-25 | 泛型 interface/impl/dyn（RFC-0019） | `tests/cases/generic_interfaces.z`；29/29 + 51/51 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 诚实结论
 
@@ -118,7 +121,7 @@
 |---|---|---|
 | §4.2 Drop 自动调用 | ⛔ M3 | 规范 §4.2.5 禁止隐式析构，只提供显式 `defer x.drop();`（符合规范） |
 | §5.2 `comptime N: usize` 值参数 | ✅ | **M2-19（RFC-0015）**：`Buf<T, comptime N: usize>`、`[N]T`、显式值实参、两实例/@sizeOf、负向 5 组；值实参仅 usize 字面量且不可推断（M3 可扩展） |
-| §5.2 泛型 interface / 泛型 impl | ⛔ M3 | 未实现（E0500） |
+| §5.2 泛型 interface / 泛型 impl | ✅ | **M2-25（RFC-0019）**：`interface Container<T>`、`impl Container<i32> for Box<i32>`、`dyn Container<i32>` 实例 vtable（两 T 实例独立、e2e 29/29+51/51）；interface 方法自身类型参数/关联类型 = M3 |
 | §4.1 `*const T`、slice 可变写穿、类字段指针算术 | ⛔ M3 | 影响部分 std API 形态（`*mut u8` 缓冲等） |
 | §7 函数值/闭包 | 🟡 | 函数指针（命名自由函数）与间接调用已支持；闭包/捕获/方法值 ⛔ M3 |
 | §10.7 OTLP/OTel 导出 | 🟡 | **M2-21：OTLP/HTTP JSON 指标导出（counter sum + histogram，POST /v1/metrics）**；protobuf/gRPC、trace span 导出、labels、重试/批量/压缩 = M3 |
@@ -134,15 +137,16 @@
 | §10.1.3 `select` 专用语法/动态通道集合 | ⛔ M3 | 提供 `select2_recv`（显式优先级） |
 | §10.1.3 无界通道 | ⛔ 规范禁止默认 | 仅提供有界通道 |
 | §10.4.2 高并发 QPS/P99 门禁 | ⛔ M3 | 待异步运行时 |
-| §15.2 WebSocket / TLS / HTTP/2 / FastCGI | ⛔ M3 | 仅 HTTP/1.1（阻塞池，见 RFC-0011） |
+| §15.2 WebSocket | 🟡 服务端已实现 | **M2-24（RFC-0018）：RFC 6455 基本子集（握手/masked 帧/text·binary·ping·pong·close/协议错误关闭）**；客户端 WS、分片重组、deflate、TLS(wss) = M3 |
+| §15.2 TLS / HTTP/2 / FastCGI | ⛔ M3 | 仅 HTTP/1.1（阻塞池，见 RFC-0011） |
 | §15.2 流式请求/响应 | ⛔ M3 | 请求 ≤1MiB、响应 ≤8MiB 拷贝缓冲 |
 
 ### 5.3 包管理/生态
 
 | 规范项 | 状态 | 说明 |
 |---|---|---|
-| §13.3 注册表网络协议、真实 publish/yank/deprecate | ⛔ M3 | 离线最小闭环（RFC-0008）；相关命令显式 offline 错误 |
-| 签名密钥托管、在线漏洞库扫描 | ⛔ M3 | `audit` 明确提示无漏洞库 |
+| §13.3 注册表网络协议、真实 publish | 🟡 | **M2-23（RFC-0017）：HTTP/JSON registry（publish/add/update）、ed25519 keygen/签名/信任验证、cache、锁/SBOM 签名状态；e2e 16/16**；TLS/https、yank/deprecate、重试/代理/私有认证 = M3 |
+| 签名密钥托管、在线漏洞库扫描 | 🟡 签名已实现 | **M2-23：ed25519 keygen + 包签名 + 信任验证**；密钥托管/在线漏洞库仍 M3（`audit` 明确提示无漏洞库） |
 | `[zig-dependencies]` URL 下载 | ⛔ M3 | 仅清单/lock/SBOM 记账 + A/B 级别 |
 | 完整 TOML、per-module 预算 | ⛔ M3 | 子集实现 |
 

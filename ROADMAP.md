@@ -19,10 +19,12 @@
 - [x] turbofish/显式类型实参、显式 struct init、`@sizeOf(T)`、方法自身类型参数（RFC-0007，M2-6）
 - [x] 单态化预算（E0510）+ 代码体积门禁（benchmarks/code_size，baseline，§5.4）
 - [x] `comptime N` 值参数（RFC-0015，M2-19）：`Buf<T, comptime N: usize>`/`[N]T`/两实例/@sizeOf
-- [ ] 泛型 interface/impl、函数值/闭包（M3）
+- [x] 泛型 interface/impl + `dyn Container<T>`（RFC-0019，M2-25）
+- [ ] interface 方法自身类型参数/关联类型、函数值/闭包（M3）
 - turbofish/值参数 + 单态化代码体积门禁
 - [x] 包管理最小闭环（RFC-0008，M2-8）：`z pkg` add/remove/update/list/verify/audit/sbom/publish-dry-run、确定性锁文件+树哈希、跨包 import
-- [ ] 注册表网络协议 / 真实 publish/yank/deprecate / 签名 / 在线漏洞库（M3）
+- [x] 注册表 HTTP/JSON 协议 + ed25519 签名/信任校验（RFC-0017，M2-23）
+- [ ] TLS/https registry、yank/deprecate、重试/代理/私有认证、在线漏洞库（M3）
 - `.zui` 编译期转换为 UI 构建代码 + headless 渲染
 - Lint 规则全集（嵌套深度、块级 try 大小、错误收敛分层）
 

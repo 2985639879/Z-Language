@@ -1,0 +1,11 @@
+module main;
+
+import std.io;
+import mylib.util;
+
+fn main() -> !void {
+    io.print_int(util.greet() as i64);
+    io.newline();
+    io.print_int(util.twice(21) as i64);
+    io.newline();
+}
