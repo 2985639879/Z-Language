@@ -1,0 +1,10 @@
+module main;
+
+struct Buf<T, comptime N: usize> {
+    data: [N]T
+}
+
+// 缺 N 值实参：泛型目标实参个数不足 → E0500。
+fn main() -> !void {
+    let b: Buf<i32> = Buf { data: [4]i32{ 1, 2, 3, 4 } };
+}

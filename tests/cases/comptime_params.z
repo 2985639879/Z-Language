@@ -1,0 +1,51 @@
+module main;
+
+import std.io;
+
+// RFC-0015 / M2-19：comptime 值参数（usize）端到端。
+//   * `Buf<T, comptime N: usize>`：字段 `[N]T` 在实例化后成为固定数组；
+//   * `Buf<i32, 4>` 与 `Buf<i32, 8>` 两个不同 N 的实例共存；
+//   * 泛型函数 `first<T, comptime N: usize>(b: Buf<T, N>)`（值参数，显式实参调用）；
+//   * `@sizeOf` 区分实例布局（[4]i32+usize=24；[8]i32+usize=40）。
+
+struct Buf<T, comptime N: usize> {
+    data: [N]T
+    len: usize
+}
+
+fn first<T, comptime N: usize>(b: Buf<T, N>) -> T {
+    return b.data[0];
+}
+
+fn main() -> !void {
+    let b4: Buf<i32, 4> = Buf { data: [4]i32{ 1, 2, 3, 4 }, len: 4 };
+    let b8: Buf<i32, 8> = Buf { data: [8]i32{ 10, 20, 30, 40, 50, 60, 70, 80 }, len: 8 };
+
+    io.print("first4=");
+    io.print_int(first<i32, 4>(b4) as i64);
+    io.newline();
+    io.print("first8=");
+    io.print_int(first<i32, 8>(b8) as i64);
+    io.newline();
+    io.print("len4=");
+    io.print_int(b4.len as i64);
+    io.print(" len8=");
+    io.print_int(b8.len as i64);
+    io.newline();
+    io.print("sum4=");
+    io.print_int((b4.data[0] + b4.data[1] + b4.data[2] + b4.data[3]) as i64);
+    io.print(" sum8=");
+    io.print_int((b8.data[0] + b8.data[1] + b8.data[2] + b8.data[3] + b8.data[4] + b8.data[5] +
+        b8.data[6] + b8.data[7]) as i64);
+    io.newline();
+    io.print("sizeof4=");
+    io.print_int(@sizeOf(Buf<i32, 4>) as i64);
+    io.print(" sizeof8=");
+    io.print_int(@sizeOf(Buf<i32, 8>) as i64);
+    io.newline();
+    io.print("sizeof_arr4=");
+    io.print_int(@sizeOf([4]i32) as i64);
+    io.print(" sizeof_arr8=");
+    io.print_int(@sizeOf([8]i32) as i64);
+    io.newline();
+}

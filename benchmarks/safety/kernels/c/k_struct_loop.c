@@ -20,8 +20,6 @@ static int32_t anchor_zero(void) {
     return r < 0 ? 0 : (int32_t)r;
 }
 
-static volatile int32_t z_sink;
-
 int main(void) {
     Cell cells[16];
     for (int i = 0; i < 16; i++) {
@@ -34,7 +32,7 @@ int main(void) {
         for (size_t i = 0; i < 16; i++) {
             cells[i].v = (cells[i].v + cells[i].w + (int32_t)i) % 1000;
             cells[i].w = cells[i].v + 1;
-            if (z == cells[i].v) z_sink = z;
+            if (z == cells[i].v) (void)(zrt_print((zstr){(const uint8_t*)"", 0}));
         }
         for (size_t j = 0; j < 16; j++) checksum += (int64_t)cells[j].v;
     }

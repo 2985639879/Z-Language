@@ -30,7 +30,7 @@
 | 运行时自测 | `runtime/test_zrt*.c` | ✅ 并发/通道/HTTP/OS 等 **274 + 91 + 533** checks / 0 failures |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | ✅ PASS（C lines Δ≤0.45%，二进制 +2.6~2.8%，阈值 5%/10%） |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | ✅ EXIT 0（SIMD ~22 GB/s，vs libc ~0.9×，三方 agree=8000） |
-| 安全检查开销 | `bash benchmarks/safety/run.sh` | 🟡 EXIT 0（v2 手写 C 基线）；**§8.4.2 仍差 0.85pp 未达标**：M2-17 avg +5.85%、worst +20.33%、hotspot +8.03%（M2-16 → M2-17 平均开销再降约 46%；struct 已达标 −1.26%，见 §4） |
+| 安全检查开销 | `bash benchmarks/safety/run.sh` | 🟡 EXIT 0（方法学 v3）；**hotspot 达标 +0.63%**；avg +8.28%（≤5% ✗）、worst k_sieve +40.56%（≤8% ✗，真实检查开销）；见 §4 |
 | HTTP 基准 | `bash benchmarks/http/run.sh` | ✅ EXIT 0（keep-alive 单连接 ~6k req/s，p50 ~153µs；信息性） |
 | 产物自包含 | `file $(./z build …)` | ✅ `ELF 64-bit … statically linked` |
 
@@ -54,6 +54,8 @@
 | M2-15 | §8.4 测量方法学 v2（手写 C 基线，历史 A/B 噪声修正） | §4 + `safety-checks.md` §8 |
 | M2-16 | §8.4 checked 算术消除（索引元素值域→累加器证明；avg +22.24%→+10.88%） | §4 + `safety-checks.md` §8 |
 | M2-17 | 常量界守卫/trip-count/% 值域/字段不动点（avg +10.88%→+5.85%；struct 达标 −1.26%） | §4 + `safety-checks.md` §9 |
+| M2-18 | §8.4 方法学 v3（手写 C 锚点等价修复；hotspot +0.63% 达标，k_sieve 暴露真实开销） | §4 + `safety-checks.md` §10 |
+| M2-19 | `comptime N: usize` 值参数 + `[N]T`（RFC-0015；两实例/@sizeOf/负向 5 组） | `m1-report.md` 4.20 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 诚实结论
 
@@ -82,9 +84,13 @@
   | k_struct_loop | **−1.26%** | +14.23% |
   | k_sieve | +7.96% | −20.84% |
 
-  **avg +5.85%（≤5% ✗，仅差 0.85pp）、worst +20.33%（≤8% ✗）、hotspot +8.03%（≤3% ✗）→ 仍未达标**。
-  逐轮改善：avg +22.87%（M2-4）→ +22.24%（M2-15）→ +10.88%（M2-16）→ **+5.85%（M2-17）**；
-  struct 已达标（−1.26%），真实检查开销类差距基本清零（struct 30% → −1.26%）。
+  **M2-18 方法学 v3（手写 C 锚点等价修复）最终数据**（safe vs hand）：k_array_sum −21.74%、
+  k_matrix **+5.62%**、k_string_scan **+0.63%**、k_sort −2.31%、k_struct_loop −3.11%、
+  k_sieve **+40.56%** → **avg +8.28%（≤5% ✗）、worst +40.56%（≤8% ✗）、hotspot +0.63%（≤3% ✓ 达标）**。
+  **hotspot 已达标**；k_sieve 暴露为真实剩余检查开销（safe 1317 vs ablated 945 vs hand 937 ns；
+  ablated≈hand），matrix/string 在锚点等价后分别降至 +5.62%/+0.63%（此前差异主要来自锚点不等价）。
+  逐轮 avg：+22.87%（M2-4）→ +22.24%（M2-15）→ +10.88%（M2-16）→ +5.85%（M2-17，锚点不等价）→
+  **+8.28%（M2-18 v3 诚实口径）**；hotspot 由 +33.71% 降至 **+0.63%（达标）**。
   **归因更新**：matrix/string 的剩余 gap 中 safe↔ablated 仅差 +2.5pp / +0.6pp，即**不是检查开销**，
   而是 clang 对 Z 生成 C 的内层循环未展开（手写 C 展开 2×；冷路径 `@print("")` 调用影响），
   属代码生成结构/编译器行为差异，无法靠继续消除检查解决；需 M3 调整生成 C 的循环形态/冷路径布局
@@ -99,7 +105,7 @@
 | 规范项 | 状态 | 说明 |
 |---|---|---|
 | §4.2 Drop 自动调用 | ⛔ M3 | 规范 §4.2.5 禁止隐式析构，只提供显式 `defer x.drop();`（符合规范） |
-| §5.2 `comptime N: usize` 值参数 | ⛔ M3 | 需泛型实参值表示/`[N]T` 类型解析，未实现（诊断 E0500） |
+| §5.2 `comptime N: usize` 值参数 | ✅ | **M2-19（RFC-0015）**：`Buf<T, comptime N: usize>`、`[N]T`、显式值实参、两实例/@sizeOf、负向 5 组；值实参仅 usize 字面量且不可推断（M3 可扩展） |
 | §5.2 泛型 interface / 泛型 impl | ⛔ M3 | 未实现（E0500） |
 | §4.1 `*const T`、slice 可变写穿、类字段指针算术 | ⛔ M3 | 影响部分 std API 形态（`*mut u8` 缓冲等） |
 | §7 函数值/闭包 | 🟡 | 函数指针（命名自由函数）与间接调用已支持；闭包/捕获/方法值 ⛔ M3 |

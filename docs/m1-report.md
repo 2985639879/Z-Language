@@ -21,7 +21,9 @@
 - M2-14 变更：§8.4 守卫感知边界消除 + LICM-lite + 基准独立复核（开销目标仍未达标，已定位 A/B 方法学缺陷）
 - M2-15 变更：§8.4 测量方法学 v2（手写 C 基线 + 同旗标），实测 avg +22.24%/worst +59.98%/hotspot +8.49%，**仍未达标**（真实检查开销，非布局噪声）
 - M2-16 变更：§8.4 checked 算术消除（索引元素值域→累加器证明），avg 降至 +10.88%/worst +30.05%/hotspot +12.67%
-- M2-17 变更：§8.4 常量界守卫/trip-count/% 值域/字段不动点，avg 再降至 **+5.85%**（差目标 0.85pp）、worst +20.33%、hotspot +8.03%；struct 达标 −1.26%
+- M2-17 变更：§8.4 常量界守卫/trip-count/% 值域/字段不动点，avg 降至 +5.85%、worst +20.33%、hotspot +8.03%；struct 达标 −1.26%
+- M2-18 变更：§8.4 方法学 v3（手写 C 锚点等价修复）：hotspot **+0.63%（达标）**、avg +8.28%、worst k_sieve +40.56%（真实检查开销）
+- M2-19 变更：`comptime N: usize` 值参数 + `[N]T`（RFC-0015），两实例/@sizeOf/负向 5 组
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -35,7 +37,7 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1182 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1234 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 运行时并发/通道/OS | `runtime/test_zrt_concurrency.c` | 274 checks, 0 failures |
@@ -43,7 +45,7 @@
 | 正向端到端 | `sh tests/run.sh` | **27/27**，stdout 与 `.expected` 逐字节一致 |
 | 负向（编译器必须拒绝） | `sh tests/run.sh` | **42/42**，退出码 1 + 预期诊断码 |
 | 标准库自测 | `./z test std` | 21 passed（`#[test]` 路径） |
-| 格式化门禁 | `tools/fmt_check.sh` | 116 文件 canonical + 幂等 + **format→parse** 门禁 |
+| 格式化门禁 | `tools/fmt_check.sh` | 122 文件 canonical + 幂等 + **format→parse** 门禁 |
 | 标准库扩展示例 | `bash tests/stdlib_extra/run.sh` | 22 passed, 0 failed |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 见 §4，三方 hits/checksum 一致 |
 | 产物自包含 | `file $(z build …)` | `ELF 64-bit … statically linked` |
@@ -260,6 +262,25 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - 归因：struct 真实检查开销清零；matrix/string 剩余 gap 的 safe↔ablated 仅 +2.5pp/+0.6pp，
   属 clang 生成 C 循环形态差异（非检查开销），需 M3 调整循环形态或基准方法学。
 - 回归：`zig build test` rc=0（1182）、run.sh 27/27+42/42、code_size PASS、其余门禁不变。
+
+## 4.20 M2-19 `comptime N: usize` 值参数（RFC-0015）
+
+- 语法：`struct Buf<T, comptime N: usize> { data: [N]T }`、`Buf<i32, 4>`、`[N]T` → `[4]i32`；
+  值实参仅 `usize` 整数字面量、须显式给出（不可推断）。
+- checker：值/类型实参分类（E0202）、个数/非 usize（E0500）、未知 N（E0201）、`Buf$i32$4` 去重；
+  codegen：两实例 `z_g_Buf_i32_4`/`z_g_Buf_i32_8`、`@sizeOf(Buf<i32,4>)=24`/`<8>=40`；
+  M2-19b 修复 LICM len 对 `&generic-aggregate` 的 `(b).len` 错误（统一 `->`）。
+- e2e：`tests/cases/comptime_params.z`（first4/first8/len/sum/@sizeOf）+ 负向 5 组；
+  `sh tests/run.sh` **28/28 + 47/47**；fmt 122 文件；corpus 0 warning。
+- 限制：值实参不可推断、方法自身 comptime 参数、泛型 interface/impl 仍 M3。
+
+## 4.21 M2-18 方法学 v3（§8.4 最终数据）
+
+- 手写 C 锚点由 `volatile z_sink = z` 改为与 Z 生成 C 同形的 `zrt_print("")` 外部调用后重测：
+  safe vs hand：array −21.74%、matrix +5.62%、string **+0.63%（达标）**、sort −2.31%、
+  struct −3.11%、sieve +40.56% → **avg +8.28%、worst +40.56%、hotspot +0.63%**。
+- 结论：hotspot 达标；matrix/string 差异在锚点等价后大幅缩小（此前混入展开差异）；k_sieve 为
+  真实剩余检查开销（safe↔ablated 差距，ablated≈hand），后续可做 sieve 类模式值域优化（M3）。
 
 ## 5. 已实现 / 未实现（摘要）
 

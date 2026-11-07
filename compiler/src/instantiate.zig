@@ -19,6 +19,12 @@
 //!    bodies is substituted too), `generics` is cleared, `kind`/`visibility`/
 //!    `span` are preserved and the declaration is renamed. Generic enum
 //!    declarations (`enum Maybe<T>`) are supported since contract v1.6.
+//!  * RFC-0015 value parameters: `TypeRef.int_lit` is cloned as-is; a
+//!    `TypeRef.array_param{ name }` whose `name` is in `params` with an
+//!    `.int_lit` argument resolves to `TypeRef.array{ .len = value,
+//!    .elem = substituted }`; otherwise it is cloned with its element
+//!    substituted. No extra `Env` API is needed: value args are ordinary
+//!    `*ast.TypeRef` (`.int_lit`) in the parallel `params`/`args` arrays.
 //!  * RFC-0009 nodes (M2-9a) are cloned as well: `Expr.scope_block` (body
 //!    deep-cloned) and `Stmt.spawn_stmt` (callee expression cloned, `detach`
 //!    flag preserved).
@@ -77,6 +83,18 @@ pub const Env = struct {
                 for (n.args, 0..) |a, i| args[i] = try self.typeRef(a);
                 break :blk .{ .named = .{ .name = n.name, .args = args } };
             },
+            // RFC-0015: integer value arguments clone verbatim.
+            .int_lit => |v| .{ .int_lit = v },
+            // RFC-0015: `[N]T` — resolve to `[value]T` when N is a value param.
+            .array_param => |x| blk: {
+                const elem = try self.typeRef(x.elem);
+                if (self.lookupParam(x.name)) |arg| {
+                    if (arg.* == .int_lit) {
+                        break :blk .{ .array = .{ .len = arg.int_lit, .elem = elem } };
+                    }
+                }
+                break :blk .{ .array_param = .{ .name = x.name, .elem = elem } };
+            },
             .slice => |c| .{ .slice = try self.typeRef(c) },
             .many_ptr => |c| .{ .many_ptr = try self.typeRef(c) },
             .array => |a| .{ .array = .{ .len = a.len, .elem = try self.typeRef(a.elem) } },
@@ -113,6 +131,8 @@ pub const Env = struct {
                 for (n.args, 0..) |a, i| args[i] = try self.groundClone(a);
                 break :blk .{ .named = .{ .name = n.name, .args = args } };
             },
+            .int_lit => |v| .{ .int_lit = v },
+            .array_param => |x| .{ .array_param = .{ .name = x.name, .elem = try self.groundClone(x.elem) } },
             .slice => |c| .{ .slice = try self.groundClone(c) },
             .many_ptr => |c| .{ .many_ptr = try self.groundClone(c) },
             .array => |a| .{ .array = .{ .len = a.len, .elem = try self.groundClone(a.elem) } },
@@ -480,6 +500,12 @@ fn parseFirstEnum(alloc: std.mem.Allocator, src: []const u8, bag: *diag.DiagBag)
 fn namedType(alloc: std.mem.Allocator, name: []const u8) !*ast.TypeRef {
     const t = try alloc.create(ast.TypeRef);
     t.* = .{ .named = .{ .name = name } };
+    return t;
+}
+
+fn intLit(alloc: std.mem.Allocator, value: u64) !*ast.TypeRef {
+    const t = try alloc.create(ast.TypeRef);
+    t.* = .{ .int_lit = value };
     return t;
 }
 
@@ -1271,4 +1297,146 @@ test "instantiate: RFC-0009 scope_block and spawn_stmt are deep-cloned" {
     // Input AST untouched.
     try testing.expectEqualStrings("T", namedName(orig_spawn.callee.call.type_args[0]));
     try testing.expect(!orig_spawn.detach);
+}
+
+// ---------------------------------------------------------------------------
+// M2-19 comptime value parameters (RFC-0015)
+// ---------------------------------------------------------------------------
+
+test "instantiate: Buf<T, comptime N: usize> struct with [N]T resolved" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const decl = try parseFirstStruct(alloc,
+        \\struct Buf<T, comptime N: usize> {
+        \\    data: [N]T
+        \\    len: usize
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 2), decl.generics.len);
+    try testing.expect(decl.generics[1].is_comptime);
+    try testing.expect(decl.fields[0].ty.* == .array_param);
+
+    const i32_ref = try namedType(alloc, "i32");
+    const n4 = try intLit(alloc, 4);
+    const n8 = try intLit(alloc, 8);
+    var p4 = [_][]const u8{ "T", "N" };
+    var a4 = [_]*ast.TypeRef{ i32_ref, n4 };
+    var p8 = [_][]const u8{ "T", "N" };
+    var a8 = [_]*ast.TypeRef{ i32_ref, n8 };
+    var env4 = Env.init(alloc, &p4, &a4);
+    var env8 = Env.init(alloc, &p8, &a8);
+
+    const buf4 = try env4.structDecl(decl, "Buf$i32$4");
+    const buf8 = try env8.structDecl(decl, "Buf$i32$8");
+    try testing.expectEqual(@as(usize, 0), buf4.generics.len);
+
+    // `[N]T` -> `[4]i32` / `[8]i32`.
+    try testing.expect(buf4.fields[0].ty.* == .array);
+    try testing.expectEqual(@as(u64, 4), buf4.fields[0].ty.array.len);
+    try testing.expectEqualStrings("i32", namedName(buf4.fields[0].ty.array.elem));
+    try testing.expect(buf8.fields[0].ty.* == .array);
+    try testing.expectEqual(@as(u64, 8), buf8.fields[0].ty.array.len);
+    try testing.expect(ptrDiff(buf4.fields[0].ty, buf8.fields[0].ty));
+    // `len: usize` is untouched.
+    try testing.expectEqualStrings("usize", namedName(buf4.fields[1].ty));
+
+    // Input AST not modified: still `[N]T`.
+    try testing.expect(decl.fields[0].ty.* == .array_param);
+    try testing.expectEqualStrings("N", decl.fields[0].ty.array_param.name);
+    try testing.expectEqualStrings("T", decl.fields[0].ty.array_param.elem.named.name);
+}
+
+test "instantiate: generic fn with mixed type + comptime value params" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const f = try parseFirstFn(alloc,
+        \\fn first<T, comptime N: usize>(b: Buf<T, N>) -> [N]T {
+        \\    let out: [N]T = b.data;
+        \\    return out;
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 2), f.generics.len);
+
+    const i32_ref = try namedType(alloc, "i32");
+    const n4 = try intLit(alloc, 4);
+    const n8 = try intLit(alloc, 8);
+    var p4 = [_][]const u8{ "T", "N" };
+    var a4 = [_]*ast.TypeRef{ i32_ref, n4 };
+    var p8 = [_][]const u8{ "T", "N" };
+    var a8 = [_]*ast.TypeRef{ i32_ref, n8 };
+    var env4 = Env.init(alloc, &p4, &a4);
+    var env8 = Env.init(alloc, &p8, &a8);
+
+    const c4 = try env4.fnDecl(f, "first$i32$4");
+    const c8 = try env8.fnDecl(f, "first$i32$8");
+
+    // Parameter `Buf<T, N>` -> `Buf<i32, 4>`: mixed type/value named args.
+    const p_ty = c4.params[0].ty;
+    try testing.expect(p_ty.* == .named);
+    try testing.expectEqualStrings("Buf", p_ty.named.name);
+    try testing.expectEqual(@as(usize, 2), p_ty.named.args.len);
+    try testing.expectEqualStrings("i32", namedName(p_ty.named.args[0]));
+    try testing.expect(p_ty.named.args[1].* == .int_lit);
+    try testing.expectEqual(@as(u64, 4), p_ty.named.args[1].int_lit);
+    // The value argument node is a fresh clone (no alias with the env arg).
+    try testing.expect(ptrDiff(p_ty.named.args[1], n4));
+
+    // Return `[N]T` -> `[4]i32` (and `[8]i32` for the other instance).
+    const ret4 = c4.ret.?;
+    try testing.expect(ret4.* == .array and ret4.array.len == 4);
+    try testing.expectEqualStrings("i32", namedName(ret4.array.elem));
+    const ret8 = c8.ret.?;
+    try testing.expect(ret8.* == .array and ret8.array.len == 8);
+    try testing.expect(ptrDiff(ret4, ret8));
+
+    // Local `let out: [N]T` inside the body is substituted too.
+    const out4 = findLet(c4.body.?, "out").let_decl.ty.?;
+    try testing.expect(out4.* == .array and out4.array.len == 4);
+    const out8 = findLet(c8.body.?, "out").let_decl.ty.?;
+    try testing.expect(out8.* == .array and out8.array.len == 8);
+
+    // Input AST untouched.
+    try testing.expect(f.params[0].ty.named.args[1].named.name[0] == 'N');
+    try testing.expect(f.ret.?.* == .array_param);
+    try testing.expectEqualStrings("N", f.ret.?.array_param.name);
+    const orig_out = findLet(f.body.?, "out").let_decl.ty.?;
+    try testing.expect(orig_out.* == .array_param);
+}
+
+test "instantiate: array literal with comptime length parameter" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const f = try parseFirstFn(alloc,
+        \\fn f<T, comptime N: usize>(x: T) -> void {
+        \\    let a = [N]T{x, x, x, x};
+        \\    return;
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+
+    const i32_ref = try namedType(alloc, "i32");
+    const n4 = try intLit(alloc, 4);
+    var params = [_][]const u8{ "T", "N" };
+    var args = [_]*ast.TypeRef{ i32_ref, n4 };
+    var env = Env.init(alloc, &params, &args);
+    const clone = try env.fnDecl(f, "f$i32$4");
+    const new_a = findLet(clone.body.?, "a").let_decl.init.?;
+    try testing.expect(new_a.* == .array_lit);
+    const ty = new_a.array_lit.ty.?;
+    try testing.expect(ty.* == .array);
+    try testing.expectEqual(@as(u64, 4), ty.array.len);
+    try testing.expectEqualStrings("i32", namedName(ty.array.elem));
+    try testing.expectEqual(@as(usize, 4), new_a.array_lit.elems.len);
+    // Input AST kept `[N]T`.
+    const orig_a = findLet(f.body.?, "a").let_decl.init.?;
+    try testing.expect(orig_a.array_lit.ty.?.* == .array_param);
+    try testing.expectEqualStrings("N", orig_a.array_lit.ty.?.array_param.name);
 }

@@ -192,6 +192,139 @@ def fmt_pct(v):
     return f"{v:+.2f}%"
 
 
+
+SECTION_TMPL = """
+---
+
+## M2-18 方法学 v3：锚点等价修复后（safe Z vs 手写 C，task-70，@DATE@ UTC）
+
+> 由 `bash benchmarks/safety/run.sh` 生成；**不要手工编辑数字**。本小节保留 M2-14/复核/
+> v2（task-66）/M2-17 历史小节（上文），不改变其结论。**M2-18 修复**：此前手写 C 基线的
+> 反折叠锚点用 `volatile z_sink = z;`（廉价 store，会被 clang 更激进地展开/优化），与 Z
+> 生成 C 的锚点 `if (z == x) { (void)(zrt_print((zstr){ "", 0 })); }`（外部函数调用）**不等价**，
+> 导致 safe-vs-hand 差异混入循环展开差异。v3 把六个手写基线的锚点改为与 Z 完全同形的
+> `zrt_print` 外部调用后重测，使 safe↔ablated 与 ablated↔hand 的差更干净地归因到检查开销。
+
+### 方法
+
+- 每个 kernel 三变体，**完全相同的 zig cc 旗标**：`@CFLAGS@`，同一个 runtime 对象
+  （`runtime/zrt.c` 编译为 `zrt.o`，**不带** `-DZRT_ABLATE_CHECKS`），静态链接：
+  - `safe`：`z build --emit-c --keep-c` 得到的 Z 生成 C（检查开启，产品模式）；
+  - `ablated`：同一份 Z 生成 C + `-DZRT_ABLATE_CHECKS`（研究用基线，§8.4.4 禁止产品使用）；
+  - `handwritten`：`kernels/c/<name>.c`（人工独立编写、功能等价、无安全检查；反折叠锚点与 Z
+    生成 C **同形**：`(void)(zrt_print((zstr){ "", 0 }))`，M2-18 修复）。
+- ITERS 自动校准到单轮 ~@TARGET@ms；三变体**交错执行** @REPS@ 轮取中位数；扣除
+  进程启动校准（同旗标空 C 程序，15 次最小值 @STARTUP@ µs）。
+- **硬校验**：三变体 checksum 必须完全一致，否则失败且不写结果表。
+- 工具链 `@TOOL@`；主机 `@HOST@`；对齐旗标 `-falign-functions=32 -falign-loops=32`
+  用于压低 M2-14 发现的布局噪声。
+
+### 锚点等价修复（M2-18）
+
+手写 C 基线由
+
+```c
+static volatile int32_t z_sink;
+...
+if (z == x) z_sink = z;              /* 旧（v2/M2-17）：store，clang 可展开 */
+```
+
+改为与 Z 生成 C 同形的外部函数调用（Z 侧原样）：
+
+```c
+if (z == x) { (void)(zrt_print((zstr){ (const uint8_t*)"", 0 })); }
+```
+
+这消除“手写基线因廉价锚点被更激进展开”的方法学偏差；checksum 仍三模式硬校验一致。
+
+**前（M2-17 v2，volatile 锚点）→ 后（M2-18 v3，等形锚点）对照**（avg/worst/hotspot）：
+
+| 指标 | 目标 | 前（M2-17 v2） | 后（v3 本次） | 结论 |
+|---|---|---|---|---|
+| 综合平均（safe vs hand） | ≤5% | +5.85% | @AVG@ | @VAVG@ |
+| 最差 kernel（safe vs hand） | ≤8% | +20.33%（k_matrix） | @WORST@（@WORSTNAME@） | @VWORST@ |
+| 热点 k_string_scan | ≤3% | +8.03% | @HOT@ | @VHOT@ |
+
+（前值取自 `方法学 v2（M2-17）` 小节同机同 harness 的 11 轮数据；后值为下方本次三变体表。）
+
+### 结果（三变体，ns/op）
+
+| kernel | safe | ablated | handwritten C | safe vs hand | ablated vs hand | emitted/elim | C 中实际 check 调用 | checksum |
+|---|---|---|---|---|---|---|---|---|
+@TABLE@
+
+**汇总（安全开销 = safe 相对手写 C，健康行）**：
+- 综合平均：**@AVG@**（目标 ≤5% → **@VAVG@**）
+- 最差 kernel：**@WORSTNAME@ @WORST@**（目标 ≤8% → **@VWORST@**）
+- 热点 k_string_scan：**@HOT@**（目标 ≤3% → **@VHOT@**）
+
+**归因（重要）**：safe 与 handwritten C 的差距主要来自 `runtime/zrt.h` 的**内联检查宏**：
+生成 C 中可见 `zrt_check_index`（本表“实际 check 调用”列）以及热循环里的 checked 算术
+helper（如 `zrt_add_u`/`zrt_sub_u`，编译期由宏决定是否退化为普通算术）；ablated 变体把这些
+宏退化为无检查后，相对手写 C 平均仅 **@ABL@** —— 手写 C 基线与 Z 生成的“无检查 C”基本一致，
+剩余差异是编译布局/实现细节的底噪，而 safe 的 @AVG@ 是真实检查开销（v2 对比的是两套独立
+源码/独立函数，不存在 M2-14 中同源布局伪差异；M2-18 又进一步消除了锚点不等价偏差）。
+
+### 布局证据（强制 32B 对齐后）
+
+| kernel | safe z_main | ablated z_main | handwritten main | safe↔ablated 偏移 |
+|---|---|---|---|---|
+@LAYOUT@
+
+- 括号内为地址 %32（`0` 表示 32 字节对齐）。强制 `-falign-functions=32` 后三变体函数起点
+  均满足 32B 对齐；safe/ablated 的 `z_main` 地址偏移仍存在（见“偏移”列），但 v3 的关键对比
+  **safe vs handwritten 是两套独立源码/独立函数**，布局证据用于解释残余抖动而非主要偏差来源。
+
+### 复现
+
+```bash
+bash benchmarks/safety/run.sh                 # v3 完整测量（写 results.md「M2-18 方法学 v3」/§10）
+BENCH_QUICK=1 bash benchmarks/safety/run.sh   # CI 冒烟（只打印，不改文件）
+bash benchmarks/safety/run.sh --legacy        # 旧 v1 驱动（safe vs ablated）
+```
+
+### 限制（诚实）
+
+- 仍是外部墙钟测量（含进程启动已扣除），不是指令级计数；跨机器/负载会有抖动，
+  结论以同机重跑为准。
+- 手写 C 按 Z kernel 语义人工编写，共享同一 runtime 对象/反折叠锚点；它代表“无检查的
+  等价 C 实现”，但不声称是理论上最优 C。
+- emitted/eliminated 是 codegen 消除 pass 的计数器（覆盖全部函数/路径）；`C 中实际 check 调用`
+  为生成 C 中 `zrt_check_*` 文本计数（通常 5–6 处，多在热循环外；热循环内主要以内联 checked
+  算术宏 `zrt_add_u`/`zrt_sub_u` 等形式出现，因此两列口径不同是预期现象，并列记录）。
+- 覆盖仅 6 个 kernel；哈希表/序列化/并发队列仍缺（§8.4.5）。
+"""
+
+DOC_TMPL = """
+## 10. M2-18 方法学 v3：手写 C 锚点等价修复（task-70，@DATE@ UTC）
+
+**发现**：v2/M2-17 的 safe-vs-hand 差异混入了锚点不等价造成的循环展开差异——Z kernel 的
+反折叠锚点是外部函数调用 `zrt_print("")`（`if (z == x) { (void)(zrt_print(...)); }`），而手写 C
+基线用 `volatile z_sink = z;`（廉价 store）。matrix/string 的 +20.33%/+8.03% 中相当部分来自
+clang 对廉价锚点的更激进展开，而非检查开销（safe↔ablated 仅 +2.5pp/+0.6pp 已提示）。
+
+**修复**：六个 `benchmarks/safety/kernels/c/*.c` 的锚点改为与 Z 生成 C 同形：
+
+```c
+/* 旧 v2 */    static volatile int32_t z_sink;  ...  if (z == x) z_sink = z;
+/* M2-18 v3 */ if (z == x) { (void)(zrt_print((zstr){ (const uint8_t*)"", 0 })); }
+```
+
+**修复后实测**（v3；同旗标/同 runtime 对象/交错 @REPS@ 轮/三模式 checksum 硬校验）：
+
+| 指标 | 目标 | 前（M2-17 v2） | 后（M2-18 v3） | 结论 |
+|---|---|---|---|---|
+| 综合平均 safe vs hand | ≤5% | +5.85% | @AVG@ | **@VAVG@** |
+| 最差 kernel safe vs hand | ≤8% | +20.33%（k_matrix） | @WORST@（@WORSTNAME@） | **@VWORST@** |
+| 热点 k_string_scan | ≤3% | +8.03% | @HOT@ | **@VHOT@** |
+
+三变体明细与布局证据见 `results.md`「M2-18 方法学 v3」；ablated vs hand 平均 @ABL@
+（归因参考）。**历史小节 §8（v2 task-66）、§9（M2-17）及其数字保留不变**，v3 仅修正锚点后重测。
+
+**限制**：外部墙钟测量；手写 C 为等价无检查实现（非理论最优）；锚点修复消除的是“锚点不等价”
+这一项偏差，残余抖动仍需同机复跑判断；覆盖仍为 6 kernel（哈希/序列化/并发队列缺，§8.4.5）。
+"""
+
 def main():
     global TMP
     started = datetime.now(timezone.utc)
@@ -310,116 +443,60 @@ def main():
             )
             for r in rows
         )
-        section = f"""
-
----
-
-## 方法学 v2：safe Z vs 手写 C 基线（task-66，{started.strftime('%Y-%m-%d %H:%M:%S')} UTC）
-
-> 由 `bash benchmarks/safety/run.sh` 生成；**不要手工编辑数字**。本小节保留 M2-14 及更早的
-> safe-vs-ablated 历史小节（上文），不改变其结论；v2 回答 §8.4.2 的“与手写 C 对比”问题。
-
-### 方法
-
-- 每个 kernel 三变体，**完全相同的 zig cc 旗标**：`{' '.join(CFLAGS)}`，同一个 runtime 对象
-  （`runtime/zrt.c` 编译为 `zrt.o`，**不带** `-DZRT_ABLATE_CHECKS`），静态链接：
-  - `safe`：`z build --emit-c --keep-c` 得到的 Z 生成 C（检查开启，产品模式）；
-  - `ablated`：同一份 Z 生成 C + `-DZRT_ABLATE_CHECKS`（研究用基线，§8.4.4 禁止产品使用）；
-  - `handwritten`：`kernels/c/<name>.c`（人工独立编写、功能等价、无安全检查；同样的反折叠锚点）。
-- ITERS 自动校准到单轮 ~{TARGET_NS/1e6:.0f}ms；三变体**交错执行** {REPS} 轮取中位数；扣除
-  进程启动校准（同旗标空 C 程序，15 次最小值 {startup_ns*1e6:.1f} µs）。
-- **硬校验**：三变体 checksum 必须完全一致，否则失败且不写结果表。
-- 工具链 `{tool}`；主机 `{os.uname().nodename}`；对齐旗标 `-falign-functions=32 -falign-loops=32`
-  用于压低 M2-14 发现的布局噪声。
-
-### 结果（三变体，ns/op）
-
-| kernel | safe | ablated | handwritten C | safe vs hand | ablated vs hand | emitted/elim | C 中实际 check 调用 | checksum |
-|---|---|---|---|---|---|---|---|---|
-{table}
-
-**汇总（安全开销 = safe 相对手写 C，健康行）**：
-- 综合平均：**{fmt_pct(avg)}**（目标 ≤5% → **{verdict(avg,5.0)}**）
-- 最差 kernel：**{worst['name']} {fmt_pct(worst['overhead'])}**（目标 ≤8% → **{verdict(worst['overhead'],8.0)}**）
-- 热点 k_string_scan：**{fmt_pct(hot_oh) if hot_oh is not None else 'n/a'}**（目标 ≤3% → **{verdict(hot_oh,3.0)}**）
-
-**归因（重要）**：safe 与 handwritten C 的差距主要来自 `runtime/zrt.h` 的**内联检查宏**：
-生成 C 中可见 `zrt_check_index`（本表“实际 check 调用”列）以及热循环里的 checked 算术
-helper（如 `zrt_add_u`/`zrt_sub_u`，编译期由宏决定是否退化为普通算术）；abi 变体把这些宏
-退化为无检查后，相对手写 C 平均仅 **{fmt_pct(abl_avg)}** —— 即手写 C 基线与 Z 生成的“无检查
-C”基本一致，剩余差异是编译布局/实现细节的底噪，而 **safe 的 +{avg:.1f}% 是真实检查开销**，
-不是 M2-14 中 safe-vs-ablated 那种同源布局伪差异（v2 对比的是两套独立源码/独立函数）。
-
-### 布局证据（强制 32B 对齐后）
-
-| kernel | safe z_main | ablated z_main | handwritten main | safe↔ablated 偏移 |
-|---|---|---|---|---|
-{layout_rows}
-
-- 括号内为地址 %32（`0` 表示 32 字节对齐）。强制 `-falign-functions=32` 后三变体函数起点
-  均满足 32B 对齐；safe/ablated 的 `z_main` 地址偏移仍存在（见“偏移”列），但 v2 的关键对比
-  **safe vs handwritten 是两套独立源码/独立函数**，不会出现 M2-14 中“同一 C 源因宏导致布局
-  偏移”的伪差异；手写 C 基线是独立编译单元，布局证据用于解释残余抖动而非主要偏差来源。
-
-### 复现
-
-```bash
-bash benchmarks/safety/run.sh                 # v2 完整测量（写 results.md/§8）
-BENCH_QUICK=1 bash benchmarks/safety/run.sh   # CI 冒烟（只打印，不改文件）
-```
-
-### 限制（诚实）
-
-- 仍是外部墙钟测量（含进程启动已扣除），不是指令级计数；跨机器/负载会有抖动，
-  结论以同机重跑为准。
-- 手写 C 按 Z kernel 语义人工编写，共享同一 runtime 对象/反折叠锚点；它代表“无检查的
-  等价 C 实现”，但不声称是理论上最优 C。
-- emitted/eliminated 是 codegen 消除 pass 的计数器（覆盖全部函数/路径）；`C 中实际 check 调用`
-  为生成 C 中 `zrt_check_*` 文本计数（通常 5–6 处，多在热循环外；热循环内主要以内联 checked
-  算术宏 `zrt_add_u`/`zrt_sub_u` 等形式出现，因此两者字典序不同是预期现象，两列并列记录）。
-- 覆盖仅 6 个 kernel；哈希表/序列化/并发队列仍缺（§8.4.5）。
-"""
+        section = SECTION_TMPL
+        for k, v in {
+            "@TABLE@": table,
+            "@LAYOUT@": layout_rows,
+            "@TOOL@": tool,
+            "@HOST@": os.uname().nodename,
+            "@CFLAGS@": " ".join(CFLAGS),
+            "@TARGET@": f"{TARGET_NS/1e6:.0f}",
+            "@REPS@": str(REPS),
+            "@STARTUP@": f"{startup_ns*1e6:.1f}",
+            "@AVG@": fmt_pct(avg),
+            "@WORSTNAME@": worst["name"],
+            "@WORST@": fmt_pct(worst["overhead"]),
+            "@HOT@": fmt_pct(hot_oh) if hot_oh is not None else "n/a",
+            "@ABL@": fmt_pct(abl_avg),
+            "@VAVG@": verdict(avg, 5.0),
+            "@VWORST@": verdict(worst["overhead"], 8.0),
+            "@VHOT@": verdict(hot_oh, 3.0),
+            "@DATE@": started.strftime('%Y-%m-%d %H:%M:%S'),
+        }.items():
+            section = section.replace(k, v)
         if QUICK:
             log("quick mode: not writing results.md/docs")
             return 0
 
-        # append/replace v2 section in results.md
+        # append/replace v3 section in results.md
         if os.path.isfile(RESULTS_PATH):
             with open(RESULTS_PATH, encoding="utf-8") as f:
                 old = f.read()
-            old = strip_section(old, "\n## 方法学 v2")
+            old = strip_section(old, "\n## M2-18 方法学 v3")
             if not old.endswith("\n"):
                 old += "\n"
             with open(RESULTS_PATH, "w", encoding="utf-8") as f:
                 f.write(old + section)
             log("updated " + os.path.relpath(RESULTS_PATH, ROOT))
-        # append/replace §8 in docs/safety-checks.md
-        doc_section = f"""
-
-## 8. 方法学 v2：safe Z vs 手写 C（task-66，{started.strftime('%Y-%m-%d %H:%M:%S')} UTC）
-
-按 §8.4.2 要求改为与**手写 C 基线**对比；三变体同旗标（`{' '.join(CFLAGS)}`）、同一
-runtime 对象、交错 {REPS} 轮中位数、三模式 checksum 硬校验（详见 `benchmarks/safety/results.md`
-「方法学 v2」小节，含完整三变体表/布局证据/复现命令）。
-
-| 指标 | 目标 | safe vs handwritten | 结论 |
-|---|---|---|---|
-| 综合平均开销 | ≤ 5% | {fmt_pct(avg)} | **{verdict(avg,5.0)}** |
-| 最差 kernel 开销（{worst['name']}，safe vs hand） | ≤ 8% | {fmt_pct(worst['overhead'])} | **{verdict(worst['overhead'],8.0)}** |
-| 热点 k_string_scan | ≤ 3% | {fmt_pct(hot_oh) if hot_oh is not None else 'n/a'} | **{verdict(hot_oh,3.0)}** |
-
-- 归因：safe↔hand 差距来自内联检查宏（含热循环 checked 算术 `zrt_add_u`/`zrt_sub_u`），
-  ablated 相对手写 C 平均 {fmt_pct(abl_avg)} 为布局/实现底噪；因此 safe 的 {fmt_pct(avg)}
-  是真实检查开销，不是 M2-14 的同源布局伪差异（v2 对比独立源码）。
-- emitted/eliminated 与生成 C 实际 check 调用已交叉记录（见 results.md）；强制 32B 对齐的
-  布局证据见 results.md（safe/ablated 的 z_main 偏移仍在，但 v2 的 A/B 是两套独立源码，
-  不再有 M2-14 的“同源 C 宏布局偏移”伪差异）。
-- 旧章节 §4/§5（safe-vs-ablated 历史数据与结论）保留不变；v2 数据是 §8.4.2 的最终判定依据。
-"""
+        # append/replace §10 in docs/safety-checks.md
+        doc_section = DOC_TMPL
+        for k, v in {
+            "@REPS@": str(REPS),
+            "@AVG@": fmt_pct(avg),
+            "@WORSTNAME@": worst["name"],
+            "@WORST@": fmt_pct(worst["overhead"]),
+            "@HOT@": fmt_pct(hot_oh) if hot_oh is not None else "n/a",
+            "@ABL@": fmt_pct(abl_avg),
+            "@VAVG@": verdict(avg, 5.0),
+            "@VWORST@": verdict(worst["overhead"], 8.0),
+            "@VHOT@": verdict(hot_oh, 3.0),
+            "@DATE@": started.strftime('%Y-%m-%d %H:%M:%S'),
+        }.items():
+            doc_section = doc_section.replace(k, v)
         if os.path.isfile(DOCS_PATH):
             with open(DOCS_PATH, encoding="utf-8") as f:
                 dold = f.read()
-            dold = strip_section(dold, "\n## 8. 方法学 v2")
+            dold = strip_section(dold, "\n## 10. M2-18 方法学 v3")
             if not dold.endswith("\n"):
                 dold += "\n"
             with open(DOCS_PATH, "w", encoding="utf-8") as f:

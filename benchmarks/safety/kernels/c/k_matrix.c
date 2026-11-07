@@ -15,8 +15,6 @@ static int32_t anchor_zero(void) {
     return r < 0 ? 0 : (int32_t)r;
 }
 
-static volatile int32_t z_sink;
-
 int main(void) {
     int32_t m[16][16];
     int32_t v = 1;
@@ -29,7 +27,7 @@ int main(void) {
         for (size_t i = 0; i < 16; i++) {
             for (size_t j = 0; j < 16; j++) {
                 acc += m[i][j] + m[j][i];
-                if (z == m[i][j]) z_sink = z;
+                if (z == m[i][j]) (void)(zrt_print((zstr){(const uint8_t*)"", 0}));
             }
         }
         checksum += (int64_t)acc;

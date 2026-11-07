@@ -1,0 +1,6 @@
+first4=1
+first8=10
+len4=4 len8=8
+sum4=10 sum8=360
+sizeof4=24 sizeof8=40
+sizeof_arr4=16 sizeof_arr8=32

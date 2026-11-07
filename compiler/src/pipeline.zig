@@ -2210,3 +2210,47 @@ test "pipeline: RFC-0014 argv capture e2e — zrt_argc sees process args" {
     });
     try std.testing.expectEqualStrings("3\n", run.stdout);
 }
+
+test "pipeline: RFC-0015 comptime value params — Buf<i32,4>/Buf<i32,8> e2e" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    const dir = "/tmp/z_pipeline_comptime";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makePath(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    const src = dir ++ "/main.z";
+    try writeFileAny(src,
+        \\module main;
+        \\
+        \\import std.io;
+        \\
+        \\struct Buf<T, comptime N: usize> {
+        \\    data: [N]T
+        \\    len: usize
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let a = Buf<i32, 4> { data: [4]i32{ 1, 2, 3, 4 }, len: 4 };
+        \\    let b = Buf<i32, 8> { data: [8]i32{ 1, 2, 3, 4, 5, 6, 7, 8 }, len: 8 };
+        \\    io.print_int((a.len + b.len) as i64);
+        \\    io.newline();
+        \\    io.print_int(@sizeOf(Buf<i32, 4>) as i64);
+        \\    io.newline();
+        \\    io.print_int(@sizeOf(Buf<i32, 8>) as i64);
+        \\    io.newline();
+        \\    io.print_int((a.data[0] + b.data[7]) as i64);
+        \\    io.newline();
+        \\}
+        \\
+    );
+    const bin = try build(alloc, .{ .input = src, .output = dir ++ "/main", .optimize = .Debug });
+    const run = try std.process.Child.run(.{
+        .allocator = alloc,
+        .argv = &[_][]const u8{bin},
+        .max_output_bytes = 1024 * 1024,
+    });
+    try std.testing.expectEqualStrings("12\n24\n40\n9\n", run.stdout);
+}

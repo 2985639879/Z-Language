@@ -1,0 +1,10 @@
+module main;
+
+struct S<comptime N: i32> {
+    x: i32
+}
+
+// M2-19 只支持 `comptime N: usize` 值参数 → E0500。
+fn main() -> !void {
+    let s: S<4> = S { x: 1 };
+}

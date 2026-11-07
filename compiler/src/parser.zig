@@ -56,6 +56,13 @@
 //!    reports E0713. Both are ordinary statements and require a terminating
 //!    `;` (block-like rules do not apply); ownership / scope rules
 //!    (E0710–E0712) are checker-side.
+//!  * RFC-0015 `comptime` value parameters: `fn f<T, comptime N: usize>` sets
+//!    `GenericParam.is_comptime = true` (the `: usize` spelling is kept in
+//!    `constraints[0]`; non-`usize` types are accepted syntactically and
+//!    rejected by the checker). Integer literals in *type-argument lists*
+//!    (`Buf<i32, 4>`, turbofish `make<4>()`, explicit init) become
+//!    `TypeRef.int_lit`; `[N]T` with an identifier length becomes
+//!    `TypeRef.array_param{ name, elem }` (numeric `[4]T` stays `TypeRef.array`).
 //!  * `@sizeOf(T)` fills `Expr.builtin.type_arg`: the parenthesised token
 //!    sequence is first tried as a `TypeRef`; if that fails (or does not end at
 //!    `)`) the parser silently backtracks and parses a normal expression
@@ -813,13 +820,21 @@ const Parser = struct {
         var list = std.ArrayList(ast.GenericParam).init(self.alloc);
         while (true) {
             self.skipNl();
-            const name = try self.expectIdent("generic parameter name");
+            // RFC-0015: `comptime N: usize` marks a value parameter.
+            const is_comptime = self.eat(.kw_comptime);
+            const name = try self.expectIdent(if (is_comptime) "comptime parameter name" else "generic parameter name");
             var constraints = std.ArrayList([]const u8).init(self.alloc);
             if (self.eat(.colon)) {
+                // For `comptime N: usize` the value type (`usize`) is stored in
+                // `constraints[0]`; the checker validates it is `usize`.
                 try constraints.append(try self.expectIdent("generic constraint name"));
                 while (self.eat(.plus)) try constraints.append(try self.expectIdent("generic constraint name"));
             }
-            try list.append(.{ .name = name, .constraints = try constraints.toOwnedSlice() });
+            try list.append(.{
+                .name = name,
+                .constraints = try constraints.toOwnedSlice(),
+                .is_comptime = is_comptime,
+            });
             self.skipNl();
             if (self.eat(.comma)) continue;
             break;
@@ -1175,10 +1190,17 @@ const Parser = struct {
                 }
                 if (self.at(.int_lit)) {
                     const len_tok = self.advance();
-                    const len = try self.parseArrayLen(len_tok);
+                    const len = try self.parseUIntLiteral(len_tok, "array length");
                     _ = try self.expect(.r_bracket);
                     const elem = try self.parseType();
                     return self.mkType(.{ .array = .{ .len = len, .elem = elem } });
+                }
+                if (self.at(.ident)) {
+                    // RFC-0015: `[N]T` where N is a `comptime` value parameter.
+                    const name = self.advance().text;
+                    _ = try self.expect(.r_bracket);
+                    const elem = try self.parseType();
+                    return self.mkType(.{ .array_param = .{ .name = name, .elem = elem } });
                 }
                 try self.errf("E0104", spanOf(self.cur()), "expected array length, '_', '*', or ']' in type, found '{s}'", .{describe(self.cur())});
                 return error.ParseError;
@@ -1286,7 +1308,14 @@ const Parser = struct {
         while (true) {
             self.skipNl();
             if (self.pending_gt > 0 or self.at(.gt) or self.at(.gt_gt) or self.at(.gt_eq) or self.at(.gt_gt_eq)) break;
-            try args.append(try self.parseType());
+            if (self.at(.int_lit)) {
+                // RFC-0015: integer literal value argument (`Buf<i32, 4>`).
+                const lit_tok = self.advance();
+                const value = try self.parseUIntLiteral(lit_tok, "type argument");
+                try args.append(try self.mkType(.{ .int_lit = value }));
+            } else {
+                try args.append(try self.parseType());
+            }
             self.skipNl();
             if (self.eat(.comma)) continue;
             break;
@@ -1295,11 +1324,11 @@ const Parser = struct {
         return args.toOwnedSlice();
     }
 
-    fn parseArrayLen(self: *Parser, t: token.Token) ParseError!u64 {
+    fn parseUIntLiteral(self: *Parser, t: token.Token, comptime what: []const u8) ParseError!u64 {
         var buf: [72]u8 = undefined;
         const nt = try self.numericText(t, &buf);
         return std.fmt.parseInt(u64, nt.digits, nt.base) catch {
-            try self.errf("E0103", spanOf(t), "array length literal is out of range or malformed", .{});
+            try self.errf("E0103", spanOf(t), "{s} literal is out of range or malformed", .{what});
             return error.ParseError;
         };
     }
@@ -2396,13 +2425,22 @@ const Parser = struct {
             ty = try self.mkType(.{ .inferred_array = elem });
         } else if (self.at(.int_lit)) {
             const len_tok = self.advance();
-            const len = try self.parseArrayLen(len_tok);
+            const len = try self.parseUIntLiteral(len_tok, "array length");
             _ = try self.expect(.r_bracket);
             const elem = self.parseType() catch {
                 try self.errf("E0105", spanOf(self.cur()), "expected element type after '[{d}]' in array literal", .{len});
                 return error.ParseError;
             };
             ty = try self.mkType(.{ .array = .{ .len = len, .elem = elem } });
+        } else if (self.at(.ident)) {
+            // RFC-0015: `[N]T{...}` where N is a `comptime` value parameter.
+            const name = self.advance().text;
+            _ = try self.expect(.r_bracket);
+            const elem = self.parseType() catch {
+                try self.errf("E0105", spanOf(self.cur()), "expected element type after '[{s}]' in array literal", .{name});
+                return error.ParseError;
+            };
+            ty = try self.mkType(.{ .array_param = .{ .name = name, .elem = elem } });
         } else {
             try self.errf("E0105", spanOf(self.cur()), "expected 'N' or '_' after '[' in array literal, found '{s}'", .{describe(self.cur())});
             return error.ParseError;
@@ -4660,4 +4698,162 @@ test "parser: M2.9a non-call spawn target is accepted (checker E0713)" {
 
 test "parser: M2.9a empty spawn reports E0104" {
     try expectCodes("fn f() -> void {\n    spawn;\n    return;\n}", &.{"E0104"});
+}
+
+// ---------------------------------------------------------------------------
+// M2-19 comptime value parameters (RFC-0015)
+// ---------------------------------------------------------------------------
+
+test "parser: M2.19 comptime params on fn/struct/class/enum" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn make<T, comptime N: usize>(n: i32) -> void {
+        \\    return;
+        \\}
+        \\
+        \\struct Buf<T, comptime N: usize> {
+        \\    data: [N]T
+        \\}
+        \\
+        \\class C<comptime N: usize> {
+        \\    n: usize
+        \\}
+        \\
+        \\enum E<T, comptime N: usize> {
+        \\    none,
+        \\    some([N]T),
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 4), file.items.len);
+
+    const fn_decl = file.items[0].fn_decl;
+    try testing.expectEqual(@as(usize, 2), fn_decl.generics.len);
+    try testing.expect(!fn_decl.generics[0].is_comptime);
+    try testing.expectEqualStrings("T", fn_decl.generics[0].name);
+    try testing.expect(fn_decl.generics[1].is_comptime);
+    try testing.expectEqualStrings("N", fn_decl.generics[1].name);
+    try testing.expectEqualStrings("usize", fn_decl.generics[1].constraints[0]);
+
+    const buf = file.items[1].struct_decl;
+    try testing.expectEqual(@as(usize, 2), buf.generics.len);
+    try testing.expect(buf.generics[1].is_comptime);
+    try testing.expect(buf.fields[0].ty.* == .array_param);
+    try testing.expectEqualStrings("N", buf.fields[0].ty.array_param.name);
+    try testing.expectEqualStrings("T", buf.fields[0].ty.array_param.elem.named.name);
+
+    const cls = file.items[2].struct_decl;
+    try testing.expectEqual(ast.AggregateKind.class, cls.kind);
+    try testing.expectEqual(@as(usize, 1), cls.generics.len);
+    try testing.expect(cls.generics[0].is_comptime);
+
+    const en = file.items[3].enum_decl;
+    try testing.expectEqual(@as(usize, 2), en.generics.len);
+    try testing.expect(en.generics[1].is_comptime);
+    try testing.expect(en.variants[1].payload.?.* == .array_param);
+    try testing.expectEqualStrings("N", en.variants[1].payload.?.array_param.name);
+}
+
+test "parser: M2.19 integer value type args + [N]T in all positions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn make<comptime N: usize>() -> void {
+        \\    return;
+        \\}
+        \\
+        \\fn f() -> void {
+        \\    let a: Buf<i32, 4>;
+        \\    let b = make<4>();
+        \\    let c = Buf<i32, 4> { data: [4]i32{1, 2, 3, 4} };
+        \\    let d: [N]i32 = arr;
+        \\    let e: [4]i32 = arr;
+        \\    let g: [N][M]i32 = arr;
+        \\    let h = [N]i32{1, 2};
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const f = file.items[1].fn_decl;
+    const b = f.body.?;
+
+    // Type position: `Buf<i32, 4>` -> named args [i32, int_lit 4].
+    const a_ty = b.stmts[0].let_decl.ty.?;
+    try testing.expect(a_ty.* == .named);
+    try testing.expectEqualStrings("Buf", a_ty.named.name);
+    try testing.expectEqual(@as(usize, 2), a_ty.named.args.len);
+    try testing.expectEqualStrings("i32", a_ty.named.args[0].named.name);
+    try testing.expect(a_ty.named.args[1].* == .int_lit);
+    try testing.expectEqual(@as(u64, 4), a_ty.named.args[1].int_lit);
+
+    // Turbofish value arg: `make<4>()`.
+    const b_call = b.stmts[1].let_decl.init.?;
+    try testing.expect(b_call.* == .call);
+    try testing.expectEqual(@as(usize, 1), b_call.call.type_args.len);
+    try testing.expect(b_call.call.type_args[0].* == .int_lit);
+    try testing.expectEqual(@as(u64, 4), b_call.call.type_args[0].int_lit);
+
+    // Explicit struct init with mixed type + value args.
+    const c_init = b.stmts[2].let_decl.init.?;
+    try testing.expect(c_init.* == .struct_init);
+    try testing.expectEqual(@as(usize, 2), c_init.struct_init.type_args.len);
+    try testing.expectEqualStrings("i32", c_init.struct_init.type_args[0].named.name);
+    try testing.expectEqual(@as(u64, 4), c_init.struct_init.type_args[1].int_lit);
+
+    // `[N]T` (identifier) -> array_param; numeric stays array.
+    const d_ty = b.stmts[3].let_decl.ty.?;
+    try testing.expect(d_ty.* == .array_param);
+    try testing.expectEqualStrings("N", d_ty.array_param.name);
+    try testing.expectEqualStrings("i32", d_ty.array_param.elem.named.name);
+    const e_ty = b.stmts[4].let_decl.ty.?;
+    try testing.expect(e_ty.* == .array and e_ty.array.len == 4);
+    const g_ty = b.stmts[5].let_decl.ty.?;
+    try testing.expect(g_ty.* == .array_param);
+    try testing.expect(g_ty.array_param.elem.* == .array_param);
+    try testing.expectEqualStrings("M", g_ty.array_param.elem.array_param.name);
+
+    // Array literal with a comptime length parameter.
+    const h_init = b.stmts[6].let_decl.init.?;
+    try testing.expect(h_init.* == .array_lit);
+    try testing.expect(h_init.array_lit.ty.?.* == .array_param);
+    try testing.expectEqualStrings("N", h_init.array_lit.ty.?.array_param.name);
+}
+
+test "parser: M2.19 comptime syntax error forms" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    // `comptime` must be followed by an identifier.
+    _ = try parseFile(arena.allocator(), "fn f<comptime 4: usize>() -> void {\n    return;\n}\n", &bag);
+    try testing.expect(bag.error_count >= 1);
+    var saw_e0104 = false;
+    for (bag.items.items) |d| {
+        if (std.mem.eql(u8, d.code, "E0104")) saw_e0104 = true;
+    }
+    try testing.expect(saw_e0104);
+
+    // Negative / expression value arguments are not valid type arguments.
+    var bag2 = diag.DiagBag.init(arena.allocator());
+    _ = try parseFile(arena.allocator(), "fn f() -> void {\n    let x: Buf<i32, -1>;\n    return;\n}\n", &bag2);
+    var saw2 = false;
+    for (bag2.items.items) |d| {
+        if (std.mem.eql(u8, d.code, "E0104")) saw2 = true;
+    }
+    try testing.expect(saw2);
+}
+
+test "parser: M2.19 non-usize comptime type is accepted syntactically (checker E0500)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const file = try parseFile(arena.allocator(), "fn f<comptime N: i32>() -> void {\n    return;\n}\n", &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const f = firstFn(file);
+    try testing.expect(f.generics[0].is_comptime);
+    try testing.expectEqualStrings("i32", f.generics[0].constraints[0]);
 }

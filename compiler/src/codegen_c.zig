@@ -507,6 +507,10 @@ const Self = struct {
     loop_bases: std.ArrayList(usize),
     /// RFC-0009: active `scope { }` C handles (innermost last) for `spawn`.
     scope_vars: std.ArrayList([]const u8),
+    /// RFC-0015: while collecting *generic base declarations* (never emitted),
+    /// unresolved `[N]T` refs are placeholder-typed instead of E0901; concrete
+    /// instances always carry resolved `array` refs and use strict typing.
+    lenient_decl_types: bool = false,
     /// §8.4.3.1 guard-aware bounds facts (path-sensitive; see GuardFact).
     guard_facts: std.ArrayList(GuardFact),
     /// §8.4.3.4 LICM-lite: hoisted invariant collection lengths.
@@ -907,6 +911,12 @@ const Self = struct {
             .inferred_array => |e| self.fmt("arr_{s}", .{try self.mangleRef(e)}),
             .optional => |e| self.fmt("opt_{s}", .{try self.mangleRef(e)}),
             .error_union => |e| self.fmt("err_{s}", .{try self.mangleRef(e)}),
+            // RFC-0015: `Buf<i32, 4>` — value args become `$4` in the instance
+            // key so distinct Ns have distinct C typedefs/functions.
+            .int_lit => |v| self.fmt("{d}", .{v}),
+            // Checker must resolve `[N]T` to `array` before codegen (generic
+            // declaration refs only reach here if that resolution was skipped).
+            .array_param => |a| self.cgErr("E0901", .{}, "codegen: unresolved comptime array parameter '[{s}]T' (checker must instantiate value params before codegen)", .{a.name}),
             // Error-set unions are not part of checker mangling yet; approximate.
             .error_set_union => |x| self.fmt("err_{s}", .{try self.mangleRef(x.payload)}),
             .ptr => |x| if (x.mutable)
@@ -980,6 +990,17 @@ const Self = struct {
             .error_union => |e| Ty{ .error_union = try self.mk(try self.tyFromRef(e)) },
             // RFC-0002 §C: `Set!T` and `!T` share the same C ABI (zerr_T / uint32_t).
             .error_set_union => |e| Ty{ .error_union = try self.mk(try self.tyFromRef(e.payload)) },
+            // RFC-0015: value/array params are resolved by the checker into
+            // concrete `array` refs for each instantiation; if they leak here
+            // the program is malformed for codegen.
+            .int_lit => |v| blk: {
+                if (self.lenient_decl_types) break :blk Ty{ .named = try self.fmt("__comptime_value_{d}", .{v}) };
+                break :blk self.cgErr("E0901", .{}, "codegen: comptime integer value '{d}' used as a type (checker must substitute it into the instance)", .{v});
+            },
+            .array_param => |a| blk: {
+                if (self.lenient_decl_types) break :blk Ty{ .named = try self.fmt("__array_param_{s}", .{a.name}) };
+                break :blk self.cgErr("E0901", .{}, "codegen: unresolved comptime array parameter '[{s}]T' as a type (checker must instantiate value params)", .{a.name});
+            },
             .ptr => |p| Ty{ .ptr = .{ .child = try self.mk(try self.tyFromRef(p.child)), .mutable = p.mutable } },
             .raw_ptr => |p| Ty{ .raw_ptr = .{ .child = try self.mk(try self.tyFromRef(p.child)), .mutable = p.mutable } },
             .func => |f| blk: {
@@ -1087,17 +1108,29 @@ const Self = struct {
         for (m.file.items) |item| {
             switch (item) {
                 .fn_decl => |fd| {
+                    const saved = self.lenient_decl_types;
+                    self.lenient_decl_types = fd.generics.len != 0;
+                    defer self.lenient_decl_types = saved;
                     const info = try self.makeFn(m, fd, false, null);
                     try self.addTopFn(info);
                 },
                 .struct_decl => |sd| {
+                    const saved = self.lenient_decl_types;
+                    self.lenient_decl_types = sd.generics.len != 0;
                     const agg = try self.makeAgg(m, sd);
+                    self.lenient_decl_types = saved;
                     for (sd.methods) |md| {
+                        const saved2 = self.lenient_decl_types;
+                        self.lenient_decl_types = sd.generics.len != 0 or md.generics.len != 0;
                         const info = try self.makeFn(m, md, true, agg.name);
+                        self.lenient_decl_types = saved2;
                         try agg.methods.put(try self.alloc.dupe(u8, md.name), info);
                     }
                 },
                 .enum_decl => |ed| {
+                    const saved = self.lenient_decl_types;
+                    self.lenient_decl_types = ed.generics.len != 0;
+                    defer self.lenient_decl_types = saved;
                     _ = try self.makeEnum(m, ed);
                 },
                 .interface_decl => |_| {},
@@ -2492,6 +2525,9 @@ const Self = struct {
             .ident => |x| if (self.lookupLocal(x.name)) |l| l.ty else if (self.resolveConst(self.cur_module, x.name)) |c| (c.ty orelse Ty.unknown) else Ty.unknown,
             else => Ty.unknown,
         };
+        // RFC-0015/M2-19b: `b: &Buf<i32,4>` — C access through a pointer must
+        // use `->`; applies to both plain structs and generic instances.
+        if (isPtrLike(bv_ty)) return self.fmt("({s})->len", .{base});
         return switch (bv_ty) {
             .array => |a| try self.fmt("{d}", .{a.len}),
             .str, .slice => try self.fmt("({s}).len", .{base}),
@@ -4041,6 +4077,14 @@ const Self = struct {
             }
         }
         const objv = try self.expr(buf, obj, null);
+        // RFC-0015 LICM-lite: when `@len/base.len` was hoisted for this base,
+        // use the cached temp for the `.len` field too — including `&T` bases,
+        // whose C access is `base->len` (pointer member access).
+        if (std.mem.eql(u8, name, "len")) {
+            if (self.lenHoistFor(objv.text)) |temp| {
+                return .{ .text = temp, .ty = usizeTy(), .known_len = objv.known_len };
+            }
+        }
         const obj_ty = objv.ty;
         switch (obj_ty) {
             .str, .slice => {
@@ -6764,6 +6808,8 @@ fn typeRefHasSelf(r: *const ast.TypeRef) bool {
         .optional => |e| typeRefHasSelf(e),
         .error_union => |e| typeRefHasSelf(e),
         .error_set_union => |x| typeRefHasSelf(x.payload),
+        .int_lit => false,
+        .array_param => |x| typeRefHasSelf(x.elem),
         .ptr => |x| typeRefHasSelf(x.child),
         .raw_ptr => |x| typeRefHasSelf(x.child),
         .func => |f| blk: {
@@ -6986,6 +7032,20 @@ const TestBuilder = struct {
     fn namedTy(self: *TestBuilder, name: []const u8) *ast.TypeRef {
         const p = self.alloc.create(ast.TypeRef) catch unreachable;
         p.* = .{ .named = .{ .name = name } };
+        return p;
+    }
+
+    /// RFC-0015: unresolved `[N]T` generic declaration ref (defensive tests).
+    fn arrayParamRef(self: *TestBuilder, name: []const u8, elem: *ast.TypeRef) *ast.TypeRef {
+        const p = self.alloc.create(ast.TypeRef) catch unreachable;
+        p.* = .{ .array_param = .{ .name = name, .elem = elem } };
+        return p;
+    }
+
+    /// RFC-0015: integer value argument in a type-ref list (`Buf<i32, 4>`).
+    fn intLitRef(self: *TestBuilder, v: u64) *ast.TypeRef {
+        const p = self.alloc.create(ast.TypeRef) catch unreachable;
+        p.* = .{ .int_lit = v };
         return p;
     }
 
@@ -9807,4 +9867,226 @@ test "codegen: §8.4 M2-17 constant-bound guard facts + p*p induction" {
     try testing.expect(std.mem.indexOf(u8, sqr, "zrt_mul_u64") == null);
     try testing.expect(std.mem.indexOf(u8, sqr, "zrt_add_u64") == null);
     try t.compileRun(c, "");
+}
+
+
+test "codegen: RFC-0015 comptime value params — Buf<i32,4>/Buf<i32,8> instances (array fields/@sizeOf)" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const i32t = t.namedTy("i32");
+    const uszt = t.namedTy("usize");
+    var ctx = try types.TypeCtx.init(t.alloc);
+    const i32_id = try ctx.add(.{ .int = .{ .bits = 32, .signed = true } });
+    const usize_id = try ctx.add(.{ .int = .{ .bits = 64, .signed = false } });
+    const arr4_id = try ctx.add(.{ .array = .{ .len = 4, .elem = i32_id } });
+    const arr8_id = try ctx.add(.{ .array = .{ .len = 8, .elem = i32_id } });
+    const buf4_id = try ctx.add(.{ .named = "Buf$i32$4" });
+    const buf8_id = try ctx.add(.{ .named = "Buf$i32$8" });
+    var prog = types.Program.init(t.alloc, &ctx);
+
+    // Cloned instance declarations (checker output): [N]T already substituted.
+    const buf4_decl = t.structDecl("Buf", &[_]ast.FieldDecl{
+        .{ .name = "data", .ty = t.arrayTy(4, i32t), .span = .{} },
+        .{ .name = "len", .ty = uszt, .span = .{} },
+    }, &[_]*ast.FnDecl{});
+    buf4_decl.generics = &[_]ast.GenericParam{};
+    const buf8_decl = t.structDecl("Buf", &[_]ast.FieldDecl{
+        .{ .name = "data", .ty = t.arrayTy(8, i32t), .span = .{} },
+        .{ .name = "len", .ty = uszt, .span = .{} },
+    }, &[_]*ast.FnDecl{});
+    buf8_decl.generics = &[_]ast.GenericParam{};
+
+    try prog.aggregates.put("Buf$i32$4", try t.aggInfo("Buf$i32$4", &[_]types.FieldInfo{
+        .{ .name = "data", .ty = arr4_id, .public = true },
+        .{ .name = "len", .ty = usize_id, .public = true },
+    }, &[_]TestMethod{}));
+    try prog.aggregates.put("Buf$i32$8", try t.aggInfo("Buf$i32$8", &[_]types.FieldInfo{
+        .{ .name = "data", .ty = arr8_id, .public = true },
+        .{ .name = "len", .ty = usize_id, .public = true },
+    }, &[_]TestMethod{}));
+    try prog.instantiations.append(.{
+        .base_name = "Buf", .kind = .aggregate,
+        .type_args = &[_]types.TypeId{i32_id}, .type_names = &[_][]const u8{ "i32", "4" },
+        .mangled = "Buf$i32$4", .struct_decl = buf4_decl,
+    });
+    try prog.instantiations.append(.{
+        .base_name = "Buf", .kind = .aggregate,
+        .type_args = &[_]types.TypeId{i32_id}, .type_names = &[_][]const u8{ "i32", "8" },
+        .mangled = "Buf$i32$8", .struct_decl = buf8_decl,
+    });
+    _ = buf4_id;
+    _ = buf8_id;
+
+    const ta4 = &[_]*ast.TypeRef{ t.namedTy("i32"), t.intLitRef(4) };
+    const ta8 = &[_]*ast.TypeRef{ t.namedTy("i32"), t.intLitRef(8) };
+    const arr4 = t.arrayLitExpr(i32t, &[_]*ast.Expr{ t.intLit("1"), t.intLit("2"), t.intLit("3"), t.intLit("4") });
+    const arr8 = t.arrayLitExpr(i32t, &[_]*ast.Expr{ t.intLit("1"), t.intLit("2"), t.intLit("3"), t.intLit("4"), t.intLit("5"), t.intLit("6"), t.intLit("7"), t.intLit("8") });
+    const a_ident = t.ident("a");
+    const b_ident = t.ident("b");
+    const main_body = t.block(&[_]*ast.Stmt{
+        t.letStmt("a", t.namedTyArgs("Buf", ta4), t.structInitExplicit("Buf", ta4, &[_]ast.FieldInit{
+            .{ .name = "data", .value = arr4, .span = .{} },
+            .{ .name = "len", .value = t.cast(t.intLit("4"), uszt), .span = .{} },
+        }), false),
+        t.letStmt("b", t.namedTyArgs("Buf", ta8), t.structInitExplicit("Buf", ta8, &[_]ast.FieldInit{
+            .{ .name = "data", .value = arr8, .span = .{} },
+            .{ .name = "len", .value = t.cast(t.intLit("8"), uszt), .span = .{} },
+        }), false),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.index(t.field(a_ident, "data"), t.intLit("0")), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.index(t.field(b_ident, "data"), t.intLit("7")), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.binary(.add, t.field(a_ident, "len"), t.field(b_ident, "len")), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.builtinTypeArg("@sizeOf", t.namedTyArgs("Buf", ta4), &[_]*ast.Expr{}), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.builtinTypeArg("@sizeOf", t.namedTyArgs("Buf", ta8), &[_]*ast.Expr{}), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+    }, null);
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, main_body, &[_][]const u8{});
+    const f = t.file(&[_]ast.Item{.{ .fn_decl = main }});
+    const c = try t.emitProgramWithProgram(f, &prog);
+    // Two distinct C instances; sanitize turns `$` into `_`.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "struct z_g_Buf_i32_4 {"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, c, "struct z_g_Buf_i32_8 {"));
+    try testing.expect(std.mem.indexOf(u8, c, "struct z_g_Buf_i32 {") == null);
+    // Array fields are concrete [4]/[8] arrays in each instance.
+    try testing.expect(std.mem.indexOf(u8, c, "typedef struct { int32_t d[4]; } za4_int32_t;") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "typedef struct { int32_t d[8]; } za8_int32_t;") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "za4_int32_t data;") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "za8_int32_t data;") != null);
+    // Value args are part of @sizeOf resolution: 16+8=24, 32+8=40.
+    try t.compileRun(c, "1\n8\n12\n24\n40\n");
+}
+
+
+test "codegen: RFC-0015 unresolved int_lit/array_param TypeRefs are defensive E0901" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const i32t = t.namedTy("i32");
+    // Param typed as an unresolved `[N]T` array param (checker must resolve it).
+    const bad_param = t.fnDeclPtr("bad_param", &[_]ast.Param{
+        .{ .name = "x", .ty = t.arrayParamRef("N", i32t), .span = .{} },
+    }, null, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    // Param typed as a comptime integer value (never a valid runtime type).
+    const bad_val = t.fnDeclPtr("bad_val", &[_]ast.Param{
+        .{ .name = "x", .ty = t.intLitRef(4), .span = .{} },
+    }, null, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+
+    const mk = struct {
+        fn go(tb: *TestBuilder, decl: *ast.FnDecl) !void {
+            const f = tb.file(&[_]ast.Item{ .{ .fn_decl = decl }, .{ .fn_decl = tb.fnDeclPtr("main_unused", &[_]ast.Param{}, null, tb.block(&[_]*ast.Stmt{}, null), &[_][]const u8{}) } });
+            var out = std.ArrayList(u8).init(tb.alloc);
+            var diags = diag.DiagBag.init(tb.alloc);
+            const res = emit(tb.alloc, .{
+                .modules = &[_]ModuleInput{.{ .name = "main", .path = "test.z", .file = f }},
+                .diags = &diags,
+            }, out.writer());
+            try testing.expect(res == error.CodegenFailed);
+            var found = false;
+            for (diags.items.items) |d| {
+                if (std.mem.eql(u8, d.code, "E0901") and std.mem.indexOf(u8, d.message, "comptime") != null) found = true;
+            }
+            try testing.expect(found);
+        }
+    };
+    _ = main;
+    try mk.go(&t, bad_param);
+    try mk.go(&t, bad_val);
+}
+
+
+test "codegen: M2-19b &T aggregate field/index access uses -> (generic + plain struct)" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const i32t = t.namedTy("i32");
+    const uszt = t.namedTy("usize");
+    var ctx = try types.TypeCtx.init(t.alloc);
+    const i32_id = try ctx.add(.{ .int = .{ .bits = 32, .signed = true } });
+    const usize_id = try ctx.add(.{ .int = .{ .bits = 64, .signed = false } });
+    const arr4_id = try ctx.add(.{ .array = .{ .len = 4, .elem = i32_id } });
+    var prog = types.Program.init(t.alloc, &ctx);
+    const buf_decl = t.structDecl("Buf", &[_]ast.FieldDecl{
+        .{ .name = "data", .ty = t.arrayTy(4, i32t), .span = .{} },
+        .{ .name = "len", .ty = uszt, .span = .{} },
+    }, &[_]*ast.FnDecl{});
+    buf_decl.generics = &[_]ast.GenericParam{};
+    try prog.aggregates.put("Buf$i32$4", try t.aggInfo("Buf$i32$4", &[_]types.FieldInfo{
+        .{ .name = "data", .ty = arr4_id, .public = true },
+        .{ .name = "len", .ty = usize_id, .public = true },
+    }, &[_]TestMethod{}));
+    try prog.instantiations.append(.{
+        .base_name = "Buf", .kind = .aggregate,
+        .type_args = &[_]types.TypeId{i32_id}, .type_names = &[_][]const u8{ "i32", "4" },
+        .mangled = "Buf$i32$4", .struct_decl = buf_decl,
+    });
+    const ta4 = &[_]*ast.TypeRef{ t.namedTy("i32"), t.intLitRef(4) };
+    const buf_ty = t.namedTyArgs("Buf", ta4);
+    const b_ident = t.ident("b");
+    const i_ident = t.ident("i");
+    const s_ident = t.ident("s");
+    // fn total(b: &Buf<i32,4>) -> i32 { var s=0; var i=0; while (i < b.len) { s += b.data[i]; i += 1; } return s; }
+    const total = t.fnDeclPtr("total", &[_]ast.Param{
+        .{ .name = "b", .ty = t.ptrTy(buf_ty, false), .span = .{} },
+    }, i32t, t.block(&[_]*ast.Stmt{
+        t.letStmt("s", i32t, t.intLit("0"), true),
+        t.letStmt("i", uszt, t.intLit("0"), true),
+        t.whileStmt(t.binary(.lt, i_ident, t.field(b_ident, "len")), t.block(&[_]*ast.Stmt{
+            t.assignStmt(s_ident, .add, t.index(t.field(b_ident, "data"), i_ident)),
+            t.assignStmt(i_ident, .add, t.intLit("1")),
+        }, null)),
+        t.retStmt(s_ident),
+    }, null), &[_][]const u8{});
+
+    // Plain-struct regression: fn getx(p: &Point) -> i32 { return p.x; }
+    const point = t.structDecl("Point", &[_]ast.FieldDecl{
+        .{ .name = "x", .ty = i32t, .span = .{} },
+    }, &[_]*ast.FnDecl{});
+    const p_ident = t.ident("p");
+    const getx = t.fnDeclPtr("getx", &[_]ast.Param{
+        .{ .name = "p", .ty = t.ptrTy(t.namedTy("Point"), false), .span = .{} },
+    }, i32t, t.block(&[_]*ast.Stmt{t.retStmt(t.field(p_ident, "x"))}, null), &[_][]const u8{});
+
+    const arr4 = t.arrayLitExpr(i32t, &[_]*ast.Expr{ t.intLit("1"), t.intLit("2"), t.intLit("3"), t.intLit("4") });
+    const main_body = t.block(&[_]*ast.Stmt{
+        t.letStmt("b", buf_ty, t.structInitExplicit("Buf", ta4, &[_]ast.FieldInit{
+            .{ .name = "data", .value = arr4, .span = .{} },
+            .{ .name = "len", .value = t.cast(t.intLit("4"), uszt), .span = .{} },
+        }), false),
+        t.letStmt("p", t.namedTy("Point"), t.structInit("Point", &[_]ast.FieldInit{
+            .{ .name = "x", .value = t.intLit("7"), .span = .{} },
+        }), false),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(
+            t.call(t.ident("total"), &[_]*ast.Expr{t.e(.{ .unary = .{ .op = .addr_of, .operand = b_ident, .span = .{} } })}),
+            t.namedTy("i64"),
+        )})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(
+            t.call(t.ident("getx"), &[_]*ast.Expr{t.e(.{ .unary = .{ .op = .addr_of, .operand = t.ident("p"), .span = .{} } })}),
+            t.namedTy("i64"),
+        )})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+    }, null);
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, main_body, &[_][]const u8{});
+    const f = t.file(&[_]ast.Item{
+        .{ .struct_decl = point },
+        .{ .fn_decl = getx },
+        .{ .fn_decl = total },
+        .{ .fn_decl = main },
+    });
+    const c = try t.emitProgramWithProgram(f, &prog);
+    const tr = testRegion(c, "int32_t z_total(z_g_Buf_i32_4* b) {") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, tr, "(b)->len") != null);
+    try testing.expect(std.mem.indexOf(u8, tr, "(b)->data") != null);
+    try testing.expect(std.mem.indexOf(u8, tr, "(b).len") == null);
+    try testing.expect(std.mem.indexOf(u8, tr, "(b).data") == null);
+    const gr = testRegion(c, "int32_t z_getx(z_Point* p) {") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, gr, "(p)->x") != null);
+    try testing.expect(std.mem.indexOf(u8, gr, "(p).x") == null);
+    // -Werror compile + run: total = 1+2+3+4 = 10, getx = 7.
+    try t.compileRun(c, "10\n7\n");
 }

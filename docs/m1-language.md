@@ -300,6 +300,30 @@ let p2 = b.with<i64>(5);             // 显式 U = i64
    泛型方法作值 → E0500。
 5. 仍不支持（M2-7）：泛型 interface、`comptime N` 值参数、函数值/闭包作类型实参。
 
+### 4.5.4 `comptime` 值参数（M2-19，RFC-0015）
+
+```z
+struct Buf<T, comptime N: usize> {
+    data: [N]T
+    len: usize
+}
+
+fn first<T, comptime N: usize>(b: Buf<T, N>) -> T {
+    return b.data[0];
+}
+
+let a = Buf<i32, 4> { data: [4]i32{1, 2, 3, 4}, len: 4 };
+let b = Buf<i32, 8> { data: [8]i32{...}, len: 8 };
+let x = first<i32, 4>(a);     // 值实参必须显式给出
+```
+
+- 声明：`comptime NAME: usize`（fn/struct/class/enum 泛型参数表）；`usize` 之外 → E0500。
+- 实参：整数字面量（`Buf<i32, 4>`、`f<i32, 4>()`）；**不可推断**，省略 → E0500。
+- `[N]T` 中 N 为 comptime 参数 → 实例化替换为 `[4]i32`；未知名字 → E0201；
+  值实参给类型参数 / 类型实参给值参数 / int_lit 用作类型 → E0202。
+- 实例键含值（`Buf$i32$4` ≠ `Buf$i32$8`），两实例独立 C 类型与 `@sizeOf`（24 vs 40 on x86_64）。
+- 限制：仅 usize 字面量；方法自身 comptime 参数、泛型 interface/impl = M3。
+
 ### 4.5.3 单态化预算与代码体积门禁（M2-7，§5.4）
 
 - **实例统计**：`z build --stats` 输出 `monomorph: funcs=N aggregates=M methods=K total=T`

@@ -17,8 +17,6 @@ static int32_t anchor_zero(void) {
     return r < 0 ? 0 : (int32_t)r;
 }
 
-static volatile int32_t z_sink;
-
 int main(void) {
     uint8_t sieve[N];
     int32_t z = anchor_zero();
@@ -31,7 +29,7 @@ int main(void) {
             if (sieve[p]) {
                 for (size_t m = p * p; m < N; m += p) {
                     sieve[m] = 0;
-                    if (z == (int32_t)m) z_sink = z;
+                    if (z == (int32_t)m) (void)(zrt_print((zstr){(const uint8_t*)"", 0}));
                 }
             }
         }
@@ -39,7 +37,7 @@ int main(void) {
         for (size_t q = 0; q < N; q++) {
             if (sieve[q]) {
                 count += 1;
-                if (z == (int32_t)q) z_sink = z;
+                if (z == (int32_t)q) (void)(zrt_print((zstr){(const uint8_t*)"", 0}));
             }
         }
         checksum += count;

@@ -23,6 +23,12 @@ pub const Span = diag.Span;
 pub const TypeRef = union(enum) {
     /// Named type: primitives (`i32`, `bool`, ...) and user types (`List<T>`).
     named: Named,
+    /// Integer literal used as a **value generic argument**: `Buf<i32, 4>` (RFC-0015).
+    /// Never a value type: checker/instantiate must resolve it to a comptime value.
+    int_lit: u64,
+    /// `[N]T` where `N` is a comptime value parameter (RFC-0015); resolved to
+    /// `array` during instantiation.
+    array_param: struct { name: []const u8, elem: *TypeRef },
     /// `[]T`
     slice: *TypeRef,
     /// `[*]T` — many-item pointer, only legal in `unsafe` modules (§4.1.4).
@@ -288,6 +294,9 @@ pub const Visibility = enum { private, public };
 pub const GenericParam = struct {
     name: []const u8,
     constraints: []const []const u8 = &.{},
+    /// `comptime N: usize` — value parameter (RFC-0015). Only `usize` values are
+    /// supported in M2; value args appear as `TypeRef.int_lit`.
+    is_comptime: bool = false,
 };
 
 pub const Param = struct {

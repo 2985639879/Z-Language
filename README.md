@@ -47,8 +47,9 @@ zig build test                   # 编译器单元测试
 | 可观测性 v1（RFC-0012） | ✅ | 结构化日志（级别/logfmt/audit）、指标（Prometheus 文本）、请求 ID/追踪；e2e 18/18 ×3 |
 | 测试框架扩展（RFC-0013） | ✅ | `#[should_panic]/#[ignore]/#[bench]`、`z test --bench/--filter/--iters`、`std.test` 断言/属性测试；e2e 7/7 |
 | 标准库扩展（RFC-0014） | ✅ | Vec/StringBuilder/StrMap/I64Map、JSON、time/ISO8601、hex/base64、rand、process(args/env/exit)、fs；stdlib_extra 22/22 |
+| `comptime N` 值参数（RFC-0015） | ✅ | `Buf<T, comptime N: usize>`/`[N]T`/`Buf<i32,4>` 两实例、@sizeOf；e2e 28/28 + 负向 5 组 |
 | `dyn Interface` 动态分发 + 接口一致性（RFC-0006） | ✅ | vtable/thunk/`?dyn` e2e；静态与动态输出一致；E0704–E0706 负向 |
-| 安全检查消除 pass（§8.4） | 🟡 | 手写 C 基线逐轮：M2-15 +22.24% → M2-16 +10.88% → **M2-17 avg +5.85%**/worst +20.33%/hotspot +8.03%（目标 5%/8%/3%，仅差 0.85pp；struct 已达标 −1.26%）| 消除率 66%（147→97），`--stats`/消融基准已建；**开销目标未达标**（avg +22.87%，见 `docs/safety-checks.md`） |
+| 安全检查消除 pass（§8.4） | 🟡 | 方法学 v3 最终：**hotspot +0.63%（达标）**；avg +8.28%、worst k_sieve +40.56%（真实检查开销，M3）；见 compliance-report §4 | 消除率 66%（147→97），`--stats`/消融基准已建；**开销目标未达标**（avg +22.87%，见 `docs/safety-checks.md`） |
 | 运行时（分配/panic/字符串/SIMD 搜索） | ✅ | `zig cc -Wall -Wextra -Werror` 零警告；三方差分一致 |
 | `z check/build/run/test/fmt/lint/new/ui/version` | ✅ | 端到端用例 27/27、负向 42/42 |
 | 标准库 M1 子集（io/core/text/mem/sort） | ✅ | `tests/cases` 覆盖；算法注册表已建 |
@@ -56,8 +57,8 @@ zig build test                   # 编译器单元测试
 | 文本搜索基准 | ✅ | SIMD 对纯标量 4.6–11.5×，与 libc 同量级（见 `benchmarks/text_search/results.md`） |
 | 错误 payload、并发、包管理、.zui 运行时、JIT/增量、LSP/DAP、泛型聚合/方法 | ⛔ M2+ | 见 [`ROADMAP.md`](ROADMAP.md)，遇到即显式报错 |
 
-编译器单元测试合计 **1182** 项（token 1 / types 2 / lexer 25 / parser 122 / instantiate 137 /
-checker 285 / codegen 31 / pipeline 354 / pkg 22 / fmt 184 / zui 19）。M1 交付报告见 [`docs/m1-report.md`](docs/m1-report.md)；逐节实现状态见
+编译器单元测试合计 **1234** 项（token 1 / types 2 / lexer 25 / parser 126 / instantiate 144 /
+checker 300 / codegen 34 / pipeline 373 / pkg 22 / fmt 188 / zui 19）。M1 交付报告见 [`docs/m1-report.md`](docs/m1-report.md)；逐节实现状态见
 [`docs/spec-compliance.md`](docs/spec-compliance.md)，诊断码见 [`docs/diagnostics.md`](docs/diagnostics.md)。
 
 ## 仓库结构

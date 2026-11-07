@@ -41,6 +41,14 @@
 //!    `fillImpl` fills Program.impls (E0704 duplicate impls) with methods in
 //!    interface declaration order (`fn_key` = "Type.method"); interface method
 //!    calls on a dyn receiver resolve against the interface declaration.
+//!  * Comptime value parameters (RFC-0015): `comptime N: usize` parameters are
+//!    classified per kind at instantiation (type args vs `.int_lit` values,
+//!    E0202 on mismatch, E0500 on count/non-usize/missing-explicit); `[N]T`
+//!    (`TypeRef.array_param`) resolves through the active value environment
+//!    (E0201 when unknown). Value args participate in mangling/dedup
+//!    (`Buf$i32$4` vs `Buf$i32$8`); `Instantiation.type_args` keeps TypeIds and
+//!    the full generic order lives in `type_names` + the checker-side
+//!    `comptime_inst_values` map (types.zig contract unchanged).
 //!  * Explicit type arguments (RFC-0007): turbofish `f<T>(args)` resolves the
 //!    full type-argument list (all-explicit or all-inferred; partial is E0500),
 //!    `Type<T> { ... }` wins over the context type (E0202 on conflict), and
@@ -103,6 +111,7 @@ pub fn check(
         .call_decls = std.AutoHashMap(*const ast.Expr, *const ast.FnDecl).init(alloc),
         .dyn_checked = std.StringHashMap(void).init(alloc),
         .generic_methods = std.StringHashMap(GenericMethodCtx).init(alloc),
+        .comptime_inst_values = std.StringHashMap([]const u64).init(alloc),
         .prim_map = std.StringHashMap(types.TypeId).init(alloc),
         .in_progress = std.StringHashMap(void).init(alloc),
         .inst_stack = std.ArrayList([]const u8).init(alloc),
@@ -183,6 +192,27 @@ const GenericMethodCtx = struct {
     agg_mangled: []const u8,
     agg_generics: []const ast.GenericParam,
     agg_args: []const TypeId,
+    /// Comptime value arguments of the aggregate instance (RFC-0015).
+    agg_values: []const u64 = &.{},
+};
+
+/// One checked generic argument (RFC-0015): a type or a comptime value.
+const GenericArg = union(enum) {
+    type: TypeId,
+    value: u64,
+};
+
+/// A checked generic-argument list with the mangled instance key.
+const GenericArgList = struct {
+    /// All arguments in generic-declaration order (types and values mixed).
+    order: []const GenericArg,
+    /// Type arguments only, in declaration order (Program.instantiations).
+    type_ids: []const TypeId,
+    /// Comptime value arguments only, in declaration order.
+    values: []const u64,
+    /// Display names for all parameters, in declaration order.
+    names: []const []const u8,
+    mangled: []const u8,
 };
 
 const BlockResult = struct {
@@ -249,6 +279,9 @@ const Checker = struct {
     dyn_checked: std.StringHashMap(void),
     /// "<agg-mangled>.<method>" -> instantiation context for generic methods.
     generic_methods: std.StringHashMap(GenericMethodCtx),
+    /// RFC-0015: mangled instance name -> comptime value arguments (checker-side;
+    /// types.zig Instantiation.type_args only carries TypeIds).
+    comptime_inst_values: std.StringHashMap([]const u64),
     prim_map: std.StringHashMap(TypeId),
     in_progress: std.StringHashMap(void),
     /// Stack of mangled names currently being checked (E0509 chain diagnostics).
@@ -281,6 +314,8 @@ const Checker = struct {
     scope_depth: u32 = 0,
     unsafe_depth: u32 = 0,
     borrow_escape: bool = false,
+    /// Active comptime value-parameter bindings (RFC-0015): name -> usize value.
+    active_comptime: ?*std.StringHashMap(u64) = null,
     active_subst: ?*std.StringHashMap(TypeId) = null,
     cur_self_type: ?TypeId = null,
     generic_depth: u32 = 0,
@@ -303,6 +338,7 @@ const Checker = struct {
         self.call_decls.deinit();
         self.dyn_checked.deinit();
         self.generic_methods.deinit();
+        self.comptime_inst_values.deinit();
         self.prim_map.deinit();
         self.in_progress.deinit();
         self.inst_stack.deinit();
@@ -767,6 +803,18 @@ const Checker = struct {
                 try self.errf("E0201", span, "unknown type '{s}'", .{n.name});
                 return self.t_unknown;
             },
+            .int_lit => |v| {
+                try self.errf("E0202", span, "integer literal {d} is a comptime value generic argument, not a type; it is only valid inside a generic argument list such as `Buf<i32, {d}>`", .{ v, v });
+                return self.t_unknown;
+            },
+            .array_param => |ap| {
+                const len = self.lookupComptime(ap.name) orelse {
+                    try self.errf("E0201", span, "unknown comptime parameter '{s}' in array length; declare it as `comptime {s}: usize` on the generic function/type", .{ ap.name, ap.name });
+                    return self.t_unknown;
+                };
+                const elem = try self.resolveType(ap.elem, span);
+                return self.ctx.add(.{ .array = .{ .len = len, .elem = elem } });
+            },
             .slice => |child| return self.ctx.add(.{ .slice = try self.resolveType(child, span) }),
             .many_ptr => |child| return self.ctx.add(.{ .many_ptr = try self.resolveType(child, span) }),
             .array => |a| return self.ctx.add(.{ .array = .{ .len = a.len, .elem = try self.resolveType(a.elem, span) } }),
@@ -796,6 +844,13 @@ const Checker = struct {
                 return self.ctx.add(.{ .func = .{ .params = params, .ret = ret } });
             },
         }
+    }
+
+    fn lookupComptime(self: *Checker, name: []const u8) ?u64 {
+        if (self.active_comptime) |m| {
+            if (m.get(name)) |v| return v;
+        }
+        return null;
     }
 
     fn lookupSubst(self: *Checker, name: []const u8) ?TypeId {
@@ -867,6 +922,62 @@ const Checker = struct {
         return null;
     }
 
+    fn findFuncInstantiationByMangled(self: *Checker, mangled: []const u8) ?*const types.Instantiation {
+        for (self.prog.instantiations.items) |*inst| {
+            if (inst.kind == .func and std.mem.eql(u8, inst.mangled, mangled)) return inst;
+        }
+        return null;
+    }
+
+    fn genericArgsFromTypeIds(self: *Checker, base_name: []const u8, type_ids: []const TypeId) !GenericArgList {
+        const order = try self.alloc.alloc(GenericArg, type_ids.len);
+        const names = try self.alloc.alloc([]const u8, type_ids.len);
+        for (type_ids, 0..) |t, i| {
+            order[i] = .{ .type = t };
+            names[i] = self.describe(t);
+        }
+        return .{
+            .order = order,
+            .type_ids = type_ids,
+            .values = &.{},
+            .names = names,
+            .mangled = try self.mangleGenericArgs(base_name, order),
+        };
+    }
+
+    fn comptimeEnvFor(self: *Checker, generics: []const ast.GenericParam, values: []const u64) !std.StringHashMap(u64) {
+        var env = std.StringHashMap(u64).init(self.alloc);
+        var vi: usize = 0;
+        for (generics) |g| {
+            if (!g.is_comptime) continue;
+            try env.put(g.name, values[vi]);
+            vi += 1;
+        }
+        return env;
+    }
+
+    fn genericArgRefs(self: *Checker, order: []const GenericArg, span: Span, owner: []const u8) ![]const *ast.TypeRef {
+        var refs = std.ArrayList(*ast.TypeRef).init(self.alloc);
+        defer refs.deinit();
+        for (order) |a| {
+            switch (a) {
+                .type => |t| {
+                    const r = (try types.typeToRef(self.ctx, self.alloc, t)) orelse {
+                        try self.errf("E0500", span, "cannot monomorphize '{s}': type argument '{s}' has no source-level representation", .{ owner, self.describe(t) });
+                        return error.ConcreteTypeRefUnavailable;
+                    };
+                    try refs.append(r);
+                },
+                .value => |v| {
+                    const r = try self.alloc.create(ast.TypeRef);
+                    r.* = .{ .int_lit = v };
+                    try refs.append(r);
+                },
+            }
+        }
+        return try refs.toOwnedSlice();
+    }
+
     fn genericTypeParams(self: *Checker, name: []const u8) ?[]const ast.GenericParam {
         if (self.agg_decls.get(name)) |d| return d.generics;
         if (self.enum_decls.get(name)) |d| return d.generics;
@@ -903,6 +1014,136 @@ const Checker = struct {
         }
     }
 
+    fn comptimeTypeIsUsize(g: ast.GenericParam) bool {
+        return g.is_comptime and g.constraints.len == 1 and std.mem.eql(u8, g.constraints[0], "usize");
+    }
+
+    fn mangleGenericArgs(self: *Checker, base: []const u8, order: []const GenericArg) ![]const u8 {
+        var out = try self.alloc.dupe(u8, base);
+        for (order) |a| {
+            out = switch (a) {
+                .type => |t| try std.fmt.allocPrint(self.alloc, "{s}${s}", .{ out, try self.mangleType(t) }),
+                .value => |v| try std.fmt.allocPrint(self.alloc, "{s}${d}", .{ out, v }),
+            };
+        }
+        return out;
+    }
+
+    /// Validate generic arguments against the declaration's parameter kinds
+    /// (RFC-0015): type parameters take types, `comptime N: usize` parameters
+    /// take integer literals. Returns null after reporting an error.
+    fn resolveGenericArgs(self: *Checker, base_name: []const u8, generics: []const ast.GenericParam, arg_refs: []const *ast.TypeRef, span: Span) !?GenericArgList {
+        if (arg_refs.len != generics.len) {
+            try self.errf("E0500", span, "generic target '{s}' expects {d} generic argument(s), found {d}", .{ base_name, generics.len, arg_refs.len });
+            return null;
+        }
+        var order = std.ArrayList(GenericArg).init(self.alloc);
+        defer order.deinit();
+        var type_ids = std.ArrayList(TypeId).init(self.alloc);
+        defer type_ids.deinit();
+        var values = std.ArrayList(u64).init(self.alloc);
+        defer values.deinit();
+        var names = std.ArrayList([]const u8).init(self.alloc);
+        defer names.deinit();
+        var bad = false;
+        for (generics, arg_refs) |g, ref| {
+            if (g.is_comptime) {
+                if (!comptimeTypeIsUsize(g)) {
+                    try self.errf("E0500", span, "comptime parameter '{s}' of '{s}' must be declared as `comptime {s}: usize` (M2 only supports usize value parameters)", .{ g.name, base_name, g.name });
+                    bad = true;
+                }
+                switch (ref.*) {
+                    .int_lit => |v| {
+                        try order.append(.{ .value = v });
+                        try values.append(v);
+                        try names.append(try std.fmt.allocPrint(self.alloc, "{d}", .{v}));
+                    },
+                    .named => |n| {
+                        if (n.args.len == 0) {
+                            if (self.lookupComptime(n.name)) |v| {
+                                // Inside a generic body the value parameter is
+                                // already bound (`Buf<T, N>` with N from env).
+                                try order.append(.{ .value = v });
+                                try values.append(v);
+                                try names.append(try std.fmt.allocPrint(self.alloc, "{d}", .{v}));
+                            } else if (self.lookupSubst(n.name) != null) {
+                                // Generic declaration base signature: the value is
+                                // not known yet; defer instantiation silently.
+                                return null;
+                            } else {
+                                try self.errf("E0202", span, "comptime value parameter '{s}' of '{s}' requires an integer literal argument, found a type", .{ g.name, base_name });
+                                bad = true;
+                                try order.append(.{ .value = 0 });
+                                try values.append(0);
+                                try names.append("");
+                            }
+                        } else {
+                            try self.errf("E0202", span, "comptime value parameter '{s}' of '{s}' requires an integer literal argument, found a type", .{ g.name, base_name });
+                            bad = true;
+                            try order.append(.{ .value = 0 });
+                            try values.append(0);
+                            try names.append("");
+                        }
+                    },
+                    else => {
+                        try self.errf("E0202", span, "comptime value parameter '{s}' of '{s}' requires an integer literal argument, found a type", .{ g.name, base_name });
+                        bad = true;
+                        try order.append(.{ .value = 0 });
+                        try values.append(0);
+                        try names.append("");
+                    },
+                }
+            } else {
+                switch (ref.*) {
+                    .int_lit => |v| {
+                        try self.errf("E0202", span, "integer literal {d} is a value argument, but generic parameter '{s}' of '{s}' is a type parameter", .{ v, g.name, base_name });
+                        bad = true;
+                        try order.append(.{ .type = types.unknown_type });
+                        try type_ids.append(types.unknown_type);
+                        try names.append("");
+                    },
+                    else => {
+                        const id = try self.resolveType(ref, span);
+                        try order.append(.{ .type = id });
+                        try type_ids.append(id);
+                        try names.append(self.describe(id));
+                        if (id == types.unknown_type) bad = true;
+                    },
+                }
+            }
+        }
+        if (bad) return null;
+        const mangled = try self.mangleGenericArgs(base_name, order.items);
+        return .{
+            .order = try order.toOwnedSlice(),
+            .type_ids = try type_ids.toOwnedSlice(),
+            .values = try values.toOwnedSlice(),
+            .names = try names.toOwnedSlice(),
+            .mangled = mangled,
+        };
+    }
+
+    /// Constraints only apply to type parameters; value parameters were already
+    /// validated as `usize` during classification.
+    fn checkGenericArgConstraints(self: *Checker, generics: []const ast.GenericParam, args: GenericArgList, span: Span, owner: []const u8) !void {
+        var ti: usize = 0;
+        for (generics) |g| {
+            if (g.is_comptime) continue;
+            const t = args.type_ids[ti];
+            ti += 1;
+            for (g.constraints) |c| {
+                if (!self.satisfiesConstraint(t, c)) {
+                    try self.errf("E0501", span, "type '{s}' does not satisfy constraint '{s}' on type parameter '{s}' of '{s}'", .{ self.describe(t), c, g.name, owner });
+                }
+            }
+        }
+    }
+
+    fn recordComptimeValues(self: *Checker, mangled: []const u8, values: []const u64) !void {
+        if (values.len == 0) return;
+        try self.comptime_inst_values.put(mangled, try self.alloc.dupe(u64, values));
+    }
+
     /// Instantiate a generic struct/class/enum (RFC-0005): clone via
     /// `instantiate.zig`, register Program maps/instantiations, resolve concrete
     /// field/payload types and clone + check methods.
@@ -918,26 +1159,17 @@ const Checker = struct {
             return types.unknown_type;
         }
         const generics: []const ast.GenericParam = if (struct_decl) |d| d.generics else enum_decl_.?.generics;
-        if (generics.len != arg_refs.len) {
-            try self.errf("E0500", span, "generic type '{s}' expects {d} type argument(s), found {d}", .{ base_name, generics.len, arg_refs.len });
-            return types.unknown_type;
-        }
-        var type_args = try self.alloc.alloc(TypeId, arg_refs.len);
-        for (arg_refs, 0..) |a, i| {
-            type_args[i] = try self.resolveType(a, span);
-            if (type_args[i] == types.unknown_type) return types.unknown_type;
-        }
-        const mangled = try self.mangleName(base_name, type_args);
-        if (self.findAggregateInstantiation(base_name, type_args)) |inst| {
+        const args = (try self.resolveGenericArgs(base_name, generics, arg_refs, span)) orelse return types.unknown_type;
+        if (self.findInstantiationByMangled(args.mangled)) |inst| {
             return self.ctx.add(.{ .named = inst.mangled });
         }
-        try self.checkTypeParamConstraints(generics, type_args, span, base_name);
+        try self.checkGenericArgConstraints(generics, args, span, base_name);
         if (self.generic_depth >= max_mono_depth) {
-            try self.monoDepthExceeded(span, base_name, mangled);
+            try self.monoDepthExceeded(span, base_name, args.mangled);
             return types.unknown_type;
         }
         if (comptime has_aggregate_clone) {
-            return self.instantiateAggregateClone(struct_decl, enum_decl_, base_name, generics, type_args, mangled, span);
+            return self.instantiateAggregateClone(struct_decl, enum_decl_, base_name, generics, args, span);
         } else {
             try self.errf("E0500", span, "generic aggregate '{s}' instantiation is not supported yet (instantiate.Env aggregate cloning pending)", .{base_name});
             return types.unknown_type;
@@ -950,23 +1182,48 @@ const Checker = struct {
         enum_decl_: ?*const ast.EnumDecl,
         base_name: []const u8,
         generics: []const ast.GenericParam,
-        type_args: []const TypeId,
-        mangled: []const u8,
+        args: GenericArgList,
         span: Span,
     ) !TypeId {
-        const type_names = try self.concreteTypeNames(type_args);
-        const arg_refs = try self.alloc.alloc(*ast.TypeRef, type_args.len);
-        for (type_args, 0..) |t, i| {
-            arg_refs[i] = (try types.typeToRef(self.ctx, self.alloc, t)) orelse {
-                try self.errf("E0500", span, "cannot monomorphize generic type '{s}': type argument '{s}' has no source-level representation", .{ base_name, self.describe(t) });
-                return types.unknown_type;
-            };
+        const mangled = args.mangled;
+        const type_names = args.names;
+        // Env arguments in generic-declaration order (types + `.int_lit` values).
+        var arg_refs = std.ArrayList(*ast.TypeRef).init(self.alloc);
+        defer arg_refs.deinit();
+        for (args.order) |a| {
+            switch (a) {
+                .type => |t| {
+                    const r = (try types.typeToRef(self.ctx, self.alloc, t)) orelse {
+                        try self.errf("E0500", span, "cannot monomorphize generic type '{s}': type argument '{s}' has no source-level representation", .{ base_name, self.describe(t) });
+                        return types.unknown_type;
+                    };
+                    try arg_refs.append(r);
+                },
+                .value => |v| {
+                    const r = try self.alloc.create(ast.TypeRef);
+                    r.* = .{ .int_lit = v };
+                    try arg_refs.append(r);
+                },
+            }
         }
         var param_names = std.ArrayList([]const u8).init(self.alloc);
         defer param_names.deinit();
         for (generics) |g| try param_names.append(g.name);
-        var env = instantiate.Env.init(self.alloc, param_names.items, arg_refs);
+        var env = instantiate.Env.init(self.alloc, param_names.items, arg_refs.items);
         const inst_ty = try self.ctx.add(.{ .named = mangled });
+        // RFC-0015 fallback environment: resolve any `[N]T` left in declarations
+        // that were not reached through Env substitution.
+        var value_env = std.StringHashMap(u64).init(self.alloc);
+        defer value_env.deinit();
+        var vi: usize = 0;
+        for (generics) |g| {
+            if (!g.is_comptime) continue;
+            try value_env.put(g.name, args.values[vi]);
+            vi += 1;
+        }
+        const saved_comptime = self.active_comptime;
+        self.active_comptime = &value_env;
+        defer self.active_comptime = saved_comptime;
 
         self.generic_depth += 1;
         try self.inst_stack.append(mangled);
@@ -991,11 +1248,12 @@ const Checker = struct {
             try self.prog.instantiations.append(.{
                 .base_name = base_name,
                 .kind = .aggregate,
-                .type_args = try self.alloc.dupe(TypeId, type_args),
+                .type_args = try self.alloc.dupe(TypeId, args.type_ids),
                 .type_names = type_names,
                 .mangled = mangled,
                 .struct_decl = clone,
             });
+            try self.recordComptimeValues(mangled, args.values);
             var fields = try self.alloc.alloc(types.FieldInfo, clone.fields.len);
             for (clone.fields, 0..) |fd, i| {
                 const fty = try self.resolveType(fd.ty, fd.span);
@@ -1021,7 +1279,8 @@ const Checker = struct {
                         .agg_ty = inst_ty,
                         .agg_mangled = mangled,
                         .agg_generics = sd.generics,
-                        .agg_args = type_args,
+                        .agg_args = args.type_ids,
+                        .agg_values = args.values,
                     });
                     try info.methods.put(md.name, md);
                     continue;
@@ -1054,11 +1313,12 @@ const Checker = struct {
         try self.prog.instantiations.append(.{
             .base_name = base_name,
             .kind = .aggregate,
-            .type_args = try self.alloc.dupe(TypeId, type_args),
+            .type_args = try self.alloc.dupe(TypeId, args.type_ids),
             .type_names = type_names,
             .mangled = mangled,
             .struct_decl = null,
         });
+        try self.recordComptimeValues(mangled, args.values);
         var variants = try self.alloc.alloc(types.VariantInfo, eclone.variants.len);
         for (eclone.variants, 0..) |v, i| {
             const payload = if (v.payload) |p| try self.resolveType(p, v.span) else null;
@@ -1567,14 +1827,23 @@ const Checker = struct {
                 if (decl.generics.len > 0) {
                     try self.generic_fns.put(decl.name, decl);
                     // Base signature uses <unknown> for generic parameters; real
-                    // signatures are registered per instantiation under mangled names.
-                    var subst = std.StringHashMap(TypeId).init(self.alloc);
-                    defer subst.deinit();
-                    for (decl.generics) |g| try subst.put(g.name, types.unknown_type);
-                    var names = try self.alloc.alloc([]const u8, decl.generics.len);
-                    for (decl.generics, 0..) |g, i| names[i] = g.name;
-                    const sig = try self.buildFnSigFor(decl, decl.name, null, &subst, names);
-                    try self.prog.fn_sigs.put(decl.name, sig);
+                    // signatures are registered per instantiation under mangled
+                    // names. Functions with comptime value parameters cannot form a
+                    // base signature (`Buf<T, N>` needs a concrete N), so they only
+                    // get signatures per explicit instantiation.
+                    var has_comptime = false;
+                    for (decl.generics) |g| {
+                        if (g.is_comptime) has_comptime = true;
+                    }
+                    if (!has_comptime) {
+                        var subst = std.StringHashMap(TypeId).init(self.alloc);
+                        defer subst.deinit();
+                        for (decl.generics) |g| try subst.put(g.name, types.unknown_type);
+                        var names = try self.alloc.alloc([]const u8, decl.generics.len);
+                        for (decl.generics, 0..) |g, i| names[i] = g.name;
+                        const sig = try self.buildFnSigFor(decl, decl.name, null, &subst, names);
+                        try self.prog.fn_sigs.put(decl.name, sig);
+                    }
                 } else {
                     const sig = try self.buildFnSigFor(decl, decl.name, null, null, &.{});
                     try self.prog.fn_sigs.put(decl.name, sig);
@@ -2964,60 +3233,80 @@ const Checker = struct {
         defer arg_tys.deinit();
         for (call.args) |a| try arg_tys.append(try self.checkExpr(a, null));
 
-        var subst = std.StringHashMap(TypeId).init(self.alloc);
-        defer subst.deinit();
+        var type_subst = std.StringHashMap(TypeId).init(self.alloc);
+        defer type_subst.deinit();
+        var value_env = std.StringHashMap(u64).init(self.alloc);
+        defer value_env.deinit();
+
+        var args: GenericArgList = undefined;
         if (call.type_args.len > 0) {
-            // RFC-0007: explicit type arguments win; M2-6 only supports
-            // all-explicit or all-inferred (partial explicit args are E0500).
-            if (call.type_args.len != decl.generics.len) {
-                try self.errf("E0500", call.span, "generic function '{s}' expects {d} explicit type argument(s), found {d} (M2-6 supports all-explicit or all-inferred, not partial)", .{ decl.name, decl.generics.len, call.type_args.len });
-                return types.unknown_type;
-            }
-            for (decl.generics, call.type_args) |g, tref| {
-                const id = try self.resolveType(tref, call.span);
-                if (id == types.unknown_type) return types.unknown_type;
-                try subst.put(g.name, id);
+            // RFC-0007 + RFC-0015: explicit generic arguments win; each argument
+            // is matched against the declared parameter kind (type vs comptime).
+            args = (try self.resolveGenericArgs(decl.name, decl.generics, call.type_args, call.span)) orelse return types.unknown_type;
+            var ti: usize = 0;
+            var vi: usize = 0;
+            for (decl.generics) |g| {
+                if (g.is_comptime) {
+                    try value_env.put(g.name, args.values[vi]);
+                    vi += 1;
+                } else {
+                    try type_subst.put(g.name, args.type_ids[ti]);
+                    ti += 1;
+                }
             }
         } else {
+            // Inference cannot produce comptime values; require explicit args.
+            for (decl.generics) |g| {
+                if (g.is_comptime) {
+                    try self.errf("E0500", call.span, "generic function '{s}' has comptime value parameter '{s}'; call it with explicit arguments, e.g. `{s}<T, {s}>`", .{ decl.name, g.name, decl.name, g.name });
+                    return types.unknown_type;
+                }
+            }
             for (decl.generics) |g| {
                 var found: ?TypeId = null;
                 for (decl.params, 0..) |p, i| {
                     if (i >= arg_tys.items.len) break;
-                    if (try self.inferSubst(p.ty, arg_tys.items[i], g.name, &subst)) |t| {
+                    if (try self.inferSubst(p.ty, arg_tys.items[i], g.name, &type_subst)) |t| {
                         found = t;
                         break;
                     }
                 }
                 if (found == null) {
                     try self.errf("E0502", call.span, "cannot infer type parameter '{s}' of generic function '{s}' from the call arguments; add a concrete argument that mentions it or use explicit type arguments", .{ g.name, decl.name });
-                    try subst.put(g.name, types.unknown_type);
+                    try type_subst.put(g.name, types.unknown_type);
                 }
             }
             // Integer/float literals infer as concrete default types.
             for (decl.generics) |g| {
-                if (subst.getPtr(g.name)) |tp| {
+                if (type_subst.getPtr(g.name)) |tp| {
                     const tt = self.ctx.get(tp.*);
                     if (tagOf(tt) == .comptime_int) tp.* = self.t_i32;
                     if (tagOf(tt) == .comptime_float) tp.* = self.t_f64;
                 }
             }
+            var type_ids = try self.alloc.alloc(TypeId, decl.generics.len);
+            for (decl.generics, 0..) |g, i| {
+                type_ids[i] = type_subst.get(g.name) orelse types.unknown_type;
+                if (type_ids[i] == types.unknown_type) return types.unknown_type;
+                try type_subst.put(g.name, type_ids[i]);
+            }
+            args = try self.genericArgsFromTypeIds(decl.name, type_ids);
         }
-        var type_args = try self.alloc.alloc(TypeId, decl.generics.len);
-        for (decl.generics, 0..) |g, i| {
-            type_args[i] = subst.get(g.name) orelse types.unknown_type;
-            if (type_args[i] == types.unknown_type) return types.unknown_type;
-        }
-        const ret = try self.instantiateGenericFn(decl, type_args, call.span);
-        const mangled = try self.mangleName(decl.name, type_args);
+        const ret = try self.instantiateGenericFn(decl, args, call.span);
+        const mangled = args.mangled;
         // RFC-0004: codegen resolves the C symbol via Program.call_mangled.
         if (self.prog.fn_sigs.contains(mangled)) {
             try self.prog.call_mangled.put(call_expr, mangled);
         }
-        // Coerce arguments against the substituted parameter types.
+        // Coerce arguments against the substituted parameter types; `[N]T`
+        // parameters resolve through the comptime value environment.
+        const saved_ct = self.active_comptime;
+        self.active_comptime = &value_env;
+        defer self.active_comptime = saved_ct;
         for (decl.params, 0..) |p, i| {
             if (i >= call.args.len) break;
             const saved = self.active_subst;
-            self.active_subst = &subst;
+            self.active_subst = &type_subst;
             const want = try self.resolveType(p.ty, p.span);
             self.active_subst = saved;
             if (want != types.unknown_type) {
@@ -3081,6 +3370,20 @@ const Checker = struct {
             for (call.args) |a| _ = try self.checkExpr(a, null);
             return types.unknown_type;
         };
+        // RFC-0015 minimal method form: comptime values come from the aggregate
+        // parameter list; value params on the method itself are M3-ish.
+        for (mdecl.generics) |g| {
+            if (g.is_comptime) {
+                try self.errf("E0500", fld.span, "comptime value parameters on methods themselves are not supported in M2-19 (minimal form); declare the value on the aggregate type instead", .{});
+                for (call.args) |a| _ = try self.checkExpr(a, null);
+                return types.unknown_type;
+            }
+        }
+        var agg_value_env = try self.comptimeEnvFor(ctx.agg_generics, ctx.agg_values);
+        defer agg_value_env.deinit();
+        const saved_agg_ct = self.active_comptime;
+        self.active_comptime = &agg_value_env;
+        defer self.active_comptime = saved_agg_ct;
         const agg_ty = try self.ctx.add(.{ .named = agg_name });
         const first_param: usize = if (mdecl.params.len > 0 and mdecl.params[0].is_self) 1 else 0;
         // Receiver checks (mirror static method calls).
@@ -3191,9 +3494,19 @@ const Checker = struct {
         for (mdecl.generics) |g| try param_names.append(g.name);
         var arg_refs = std.ArrayList(*ast.TypeRef).init(self.alloc);
         defer arg_refs.deinit();
-        for (ctx.agg_args) |t| {
-            const r = (try types.typeToRef(self.ctx, self.alloc, t)) orelse return types.unknown_type;
-            try arg_refs.append(r);
+        var ati: usize = 0;
+        var avi: usize = 0;
+        for (ctx.agg_generics) |g| {
+            if (g.is_comptime) {
+                const r = try self.alloc.create(ast.TypeRef);
+                r.* = .{ .int_lit = ctx.agg_values[avi] };
+                avi += 1;
+                try arg_refs.append(r);
+            } else {
+                const r = (try types.typeToRef(self.ctx, self.alloc, ctx.agg_args[ati])) orelse return types.unknown_type;
+                ati += 1;
+                try arg_refs.append(r);
+            }
         }
         for (method_args) |t| {
             const r = (try types.typeToRef(self.ctx, self.alloc, t)) orelse return types.unknown_type;
@@ -3203,14 +3516,29 @@ const Checker = struct {
         const clone = try env.fnDecl(ctx.decl, mangled);
         const sig = try self.buildFnSigFor(clone, mangled, ctx.agg_ty, null, &.{});
         try self.prog.fn_sigs.put(mangled, sig);
+        var combined_names = std.ArrayList([]const u8).init(self.alloc);
+        defer combined_names.deinit();
+        var nti: usize = 0;
+        var nvi: usize = 0;
+        for (ctx.agg_generics) |g| {
+            if (g.is_comptime) {
+                try combined_names.append(try std.fmt.allocPrint(self.alloc, "{d}", .{ctx.agg_values[nvi]}));
+                nvi += 1;
+            } else {
+                try combined_names.append(self.describe(ctx.agg_args[nti]));
+                nti += 1;
+            }
+        }
+        for (method_args) |t| try combined_names.append(self.describe(t));
         try self.prog.instantiations.append(.{
             .base_name = base_name,
             .kind = .func,
             .type_args = try self.alloc.dupe(TypeId, combined),
-            .type_names = try self.concreteTypeNames(combined),
+            .type_names = try combined_names.toOwnedSlice(),
             .mangled = mangled,
             .fn_decl = clone,
         });
+        try self.recordComptimeValues(mangled, ctx.agg_values);
         try self.prog.call_mangled.put(call_expr, mangled);
         try self.coerceArgsWithTypes(call, sig, arg_tys.items, mdecl.name, first_param);
         if (!self.in_progress.contains(mangled)) {
@@ -3250,6 +3578,7 @@ const Checker = struct {
                 }
                 return null;
             },
+            .int_lit, .array_param => return null,
             .slice => |child| {
                 const t = self.ctx.get(actual);
                 switch (t) {
@@ -3314,20 +3643,16 @@ const Checker = struct {
         return names;
     }
 
-    fn instantiateGenericFn(self: *Checker, decl: *const ast.FnDecl, type_args: []const TypeId, span: Span) !TypeId {
-        if (type_args.len != decl.generics.len) {
-            try self.errf("E0500", span, "generic function '{s}' expects {d} type argument(s), found {d}", .{ decl.name, decl.generics.len, type_args.len });
-            return types.unknown_type;
-        }
+    fn instantiateGenericFn(self: *Checker, decl: *const ast.FnDecl, args: GenericArgList, span: Span) !TypeId {
         // E0502 was already reported for unknown inference results; do not
         // attempt to monomorphize with `<unknown>`.
-        for (type_args) |t| {
+        for (args.type_ids) |t| {
             if (t == types.unknown_type) return types.unknown_type;
         }
-        const mangled = try self.mangleName(decl.name, type_args);
+        const mangled = args.mangled;
 
         // §5.4.3 dedup: an equivalent instantiation is reused, never re-cloned.
-        if (self.prog.findInstantiation(decl.name, type_args)) |existing| {
+        if (self.findFuncInstantiationByMangled(mangled)) |existing| {
             if (self.prog.fn_sigs.get(existing.mangled)) |sig| return sig.ret;
             return types.unknown_type;
         }
@@ -3349,38 +3674,41 @@ const Checker = struct {
             return types.unknown_type;
         }
 
-        // Convert the inferred TypeIds into AST type refs before cloning.
-        const arg_refs = self.concreteTypeRefs(type_args, span, decl) catch |e| {
+        try self.checkGenericArgConstraints(decl.generics, args, span, decl.name);
+
+        // Deep-clone the declaration with all generic params substituted; value
+        // parameters use synthetic `.int_lit` type refs for instantiate.Env.
+        const arg_refs = self.genericArgRefs(args.order, span, decl.name) catch |e| {
             if (e == error.ConcreteTypeRefUnavailable) return types.unknown_type;
             return e;
         };
-        const type_names = try self.concreteTypeNames(type_args);
-
-        // Constraints are checked against the concrete arguments (E0501).
-        try self.checkGenericConstraints(decl, type_args, span);
-
-        // Deep-clone the declaration with all generic params substituted.
         var param_names = std.ArrayList([]const u8).init(self.alloc);
         defer param_names.deinit();
         for (decl.generics) |g| try param_names.append(g.name);
         var env = instantiate.Env.init(self.alloc, param_names.items, arg_refs);
         const clone = try env.fnDecl(decl, mangled);
 
-        // Register the instantiated signature (decl = clone, concrete type names).
-        const sig = try self.buildFnSigFor(clone, mangled, null, null, type_names);
+        // Value environment for any `[N]T` still present during signature build.
+        var value_env = try self.comptimeEnvFor(decl.generics, args.values);
+        defer value_env.deinit();
+        const saved_comptime = self.active_comptime;
+        self.active_comptime = &value_env;
+        defer self.active_comptime = saved_comptime;
+
+        // Register the instantiated signature (decl = clone, concrete names).
+        const sig = try self.buildFnSigFor(clone, mangled, null, null, args.names);
         try self.prog.fn_sigs.put(mangled, sig);
         try self.prog.instantiations.append(.{
             .base_name = decl.name,
             .kind = .func,
-            .type_args = try self.alloc.dupe(TypeId, type_args),
-            .type_names = type_names,
+            .type_args = try self.alloc.dupe(TypeId, args.type_ids),
+            .type_names = args.names,
             .mangled = mangled,
             .fn_decl = clone,
         });
+        try self.recordComptimeValues(mangled, args.values);
 
-        // Check the clone as an ordinary concrete function (no substitution
-        // context): every instantiation gets its own AST nodes thus its own
-        // Program.expr_types entries.
+        // Check the clone as an ordinary concrete function.
         if (!self.in_progress.contains(mangled)) {
             try self.in_progress.put(mangled, {});
             self.generic_depth += 1;
@@ -4451,6 +4779,8 @@ fn typeRefContainsSelf(ref: *const ast.TypeRef) bool {
             }
             break :blk false;
         },
+        .int_lit => false,
+        .array_param => |ap| typeRefContainsSelf(ap.elem),
         .slice => |c| typeRefContainsSelf(c),
         .many_ptr => |c| typeRefContainsSelf(c),
         .inferred_array => |c| typeRefContainsSelf(c),
@@ -8741,6 +9071,262 @@ test "E0202 cannot bind a void value" {
         .{ .fn_decl = v },
         .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) },
     });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0202", 1);
+}
+
+
+// ===========================================================================
+// RFC-0015 comptime value parameters (M2-19)
+// ===========================================================================
+
+test "positive: comptime value params on aggregate, method and generic fn" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Buf<T, comptime N: usize> {
+        \\    data: [N]T
+        \\    len: usize
+        \\
+        \\    fn first(self: &Buf<T, N>) -> T {
+        \\        return self.data[0];
+        \\    }
+        \\}
+        \\
+        \\fn keep<T, comptime N: usize>(b: Buf<T, N>) -> Buf<T, N> {
+        \\    return b;
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    var b4 = Buf<i32, 4> { data: [4]i32{ 1, 2, 3, 4 }, len: 4 };
+        \\    var b8 = Buf<i32, 8> { data: [8]i32{ 0, 0, 0, 0, 0, 0, 0, 0 }, len: 0 };
+        \\    let k = keep<i32, 4>(b4);
+        \\    let k2 = keep<i32, 4>(b4);
+        \\    @print_i(k.first() as i64);
+        \\    @print_i(k2.data[1] as i64);
+        \\    @print_i(b8.len as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    if (diags.error_count != 0) {
+        for (diags.items.items) |d| {
+            std.debug.print("DBG {s} @ {d}:{d}\n", .{ d.code, d.span.line, d.span.col });
+        }
+    }
+    try expectClean(&diags);
+    try testing.expect(prog.aggregates.contains("Buf$i32$4"));
+    try testing.expect(prog.aggregates.contains("Buf$i32$8"));
+    try testing.expectEqualStrings("[4]i32", ctx.describe(prog.aggregates.get("Buf$i32$4").?.fields[0].ty));
+    try testing.expectEqualStrings("[8]i32", ctx.describe(prog.aggregates.get("Buf$i32$8").?.fields[0].ty));
+    try testing.expect(prog.fn_sigs.contains("keep$i32$4"));
+    try testing.expect(prog.fn_sigs.contains("Buf$i32$4.first"));
+    // Value args participate in dedupe: keep<i32,4> instantiated once.
+    var keep4: usize = 0;
+    var buf4: usize = 0;
+    for (prog.instantiations.items) |inst| {
+        if (std.mem.eql(u8, inst.mangled, "keep$i32$4")) keep4 += 1;
+        if (std.mem.eql(u8, inst.mangled, "Buf$i32$4")) buf4 += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), keep4);
+    try testing.expectEqual(@as(usize, 1), buf4);
+    // Representation: type_args carries TypeIds only; type_names keeps the full
+    // generic order (type + value) so mangling/diagnostics stay aligned.
+    for (prog.instantiations.items) |inst| {
+        if (std.mem.eql(u8, inst.mangled, "Buf$i32$4")) {
+            try testing.expectEqual(@as(usize, 1), inst.type_args.len);
+            try testing.expectEqual(@as(usize, 2), inst.type_names.len);
+            try testing.expectEqualStrings("4", inst.type_names[1]);
+        }
+    }
+}
+
+test "E0202 value/type generic argument kind mismatch (aggregate)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Buf<T, comptime N: usize> {
+        \\    data: [N]T
+        \\}
+        \\
+        \\fn f(x: Buf<4, i32>) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const d1 = try runChecked(&arena, &file);
+    try expectCodeCount(&d1, "E0202", 2);
+}
+
+test "E0202 type argument given to a comptime parameter" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Buf<T, comptime N: usize> {
+        \\    data: [N]T
+        \\}
+        \\
+        \\fn f(x: Buf<i32, str>) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const d2 = try runChecked(&arena, &file);
+    try expectCodeCount(&d2, "E0202", 1);
+}
+
+test "E0500 comptime generic argument count mismatch and non-usize declaration" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Buf<T, comptime N: usize> {
+        \\    data: [N]T
+        \\}
+        \\
+        \\struct Bad<comptime N: i32> {
+        \\    v: [N]i32
+        \\}
+        \\
+        \\fn f(x: Buf<i32>) -> void {
+        \\}
+        \\
+        \\fn g(x: Bad<4>) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const d3 = try runChecked(&arena, &file);
+    try expectCodeCount(&d3, "E0500", 2);
+}
+
+test "E0201 unknown comptime parameter in array length" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn f(x: [M]i32) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const d4 = try runChecked(&arena, &file);
+    try expectCodeCount(&d4, "E0201", 1);
+}
+
+test "E0500 comptime value parameter requires explicit generic args" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Buf<T, comptime N: usize> {
+        \\    data: [N]T
+        \\}
+        \\
+        \\fn keep<T, comptime N: usize>(b: Buf<T, N>) -> Buf<T, N> {
+        \\    return b;
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    var b4 = Buf<i32, 4> { data: [4]i32{ 1, 2, 3, 4 } };
+        \\    let k = keep(b4);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const d5 = try runChecked(&arena, &file);
+    try expectCodeCount(&d5, "E0500", 1);
+}
+
+
+test "positive: comptime value params on a generic enum" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\enum Flags<comptime N: usize> {
+        \\    none
+        \\    some
+        \\}
+        \\
+        \\fn use_flags<comptime N: usize>(f: Flags<N>) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let a: Flags<4> = .none;
+        \\    let b: Flags<8> = .some;
+        \\    use_flags<4>(a);
+        \\    use_flags<8>(b);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expect(prog.enums.contains("Flags$4"));
+    try testing.expect(prog.enums.contains("Flags$8"));
+}
+
+
+test "E0202 integer literal in a type position" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lit_ty = try makeType(a, .{ .int_lit = 4 });
+    const f = try fnDecl(a, "f", &.{paramDecl("x", lit_ty)}, null, try mkBlock(a, &.{}, null));
+    var file = try mkFile(a, "main", &.{}, &.{.{ .fn_decl = f }});
     const diags = try runChecked(&arena, &file);
     try expectCodeCount(&diags, "E0202", 1);
 }

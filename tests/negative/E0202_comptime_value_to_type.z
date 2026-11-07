@@ -1,0 +1,10 @@
+module main;
+
+struct Buf<T, comptime N: usize> {
+    data: [N]T
+}
+
+// 把整数字面量给类型参数 T → E0202（值/类型实参错配）。
+fn main() -> !void {
+    let b: Buf<4, 4> = Buf { data: [4]i32{ 1, 2, 3, 4 } };
+}

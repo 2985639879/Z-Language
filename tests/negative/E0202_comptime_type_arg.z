@@ -1,0 +1,10 @@
+module main;
+
+struct Buf<T, comptime N: usize> {
+    data: [N]T
+}
+
+// 把类型实参给 comptime 值参数（N 需要整数）→ E0202。
+fn main() -> !void {
+    let b: Buf<i32, i32> = Buf { data: [4]i32{ 1, 2, 3, 4 } };
+}

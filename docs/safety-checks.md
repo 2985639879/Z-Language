@@ -218,3 +218,31 @@ runtime 对象、交错 11 轮中位数、三模式 checksum 硬校验（详见 
   在现有 v2 方法论下继续只做 check 消除无法把 matrix/string 拉进阈值。
 
 > 历史小节 §4/§5（safe-vs-ablated）与 §8（M2-16 v2 数据）保留不变；§9 是 M2-17 判定依据。
+
+## 10. M2-18 方法学 v3：手写 C 锚点等价修复（task-70，2026-11-07 09:09:50 UTC）
+
+**发现**：v2/M2-17 的 safe-vs-hand 差异混入了锚点不等价造成的循环展开差异——Z kernel 的
+反折叠锚点是外部函数调用 `zrt_print("")`（`if (z == x) { (void)(zrt_print(...)); }`），而手写 C
+基线用 `volatile z_sink = z;`（廉价 store）。matrix/string 的 +20.33%/+8.03% 中相当部分来自
+clang 对廉价锚点的更激进展开，而非检查开销（safe↔ablated 仅 +2.5pp/+0.6pp 已提示）。
+
+**修复**：六个 `benchmarks/safety/kernels/c/*.c` 的锚点改为与 Z 生成 C 同形：
+
+```c
+/* 旧 v2 */    static volatile int32_t z_sink;  ...  if (z == x) z_sink = z;
+/* M2-18 v3 */ if (z == x) { (void)(zrt_print((zstr){ (const uint8_t*)"", 0 })); }
+```
+
+**修复后实测**（v3；同旗标/同 runtime 对象/交错 11 轮/三模式 checksum 硬校验）：
+
+| 指标 | 目标 | 前（M2-17 v2） | 后（M2-18 v3） | 结论 |
+|---|---|---|---|---|
+| 综合平均 safe vs hand | ≤5% | +5.85% | +8.28% | **未达标** |
+| 最差 kernel safe vs hand | ≤8% | +20.33%（k_matrix） | +40.56%（k_sieve） | **未达标** |
+| 热点 k_string_scan | ≤3% | +8.03% | +0.63% | **达标** |
+
+三变体明细与布局证据见 `results.md`「M2-18 方法学 v3」；ablated vs hand 平均 +0.83%
+（归因参考）。**历史小节 §8（v2 task-66）、§9（M2-17）及其数字保留不变**，v3 仅修正锚点后重测。
+
+**限制**：外部墙钟测量；手写 C 为等价无检查实现（非理论最优）；锚点修复消除的是“锚点不等价”
+这一项偏差，残余抖动仍需同机复跑判断；覆盖仍为 6 kernel（哈希/序列化/并发队列缺，§8.4.5）。

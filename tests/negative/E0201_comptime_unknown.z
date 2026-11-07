@@ -1,0 +1,9 @@
+module main;
+
+struct Bad {
+    data: [M]i32
+}
+
+// 数组长度引用未声明的 comptime 参数 → E0201。
+fn main() -> !void {
+}

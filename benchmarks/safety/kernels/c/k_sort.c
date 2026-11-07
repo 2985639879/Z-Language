@@ -15,8 +15,6 @@ static int32_t anchor_zero(void) {
     return r < 0 ? 0 : (int32_t)r;
 }
 
-static volatile int32_t z_sink;
-
 int main(void) {
     int32_t z = anchor_zero();
     int64_t checksum = 0;
@@ -28,7 +26,7 @@ int main(void) {
             size_t j = i;
             while (j > 0 && a[j - 1] > key) {
                 a[j] = a[j - 1];
-                if (z == a[j]) z_sink = z;
+                if (z == a[j]) (void)(zrt_print((zstr){(const uint8_t*)"", 0}));
                 j--;
             }
             a[j] = key;

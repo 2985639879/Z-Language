@@ -19,8 +19,6 @@ static int32_t anchor_zero(void) {
 static const char TEXT[] =
     "the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog";
 
-static volatile int32_t z_sink;
-
 int main(void) {
     int32_t z = anchor_zero();
     size_t n = sizeof(TEXT) - 1;
@@ -29,7 +27,7 @@ int main(void) {
         int64_t total = 0;
         for (size_t i = 0; i < n; i++) {
             total += (int64_t)(uint8_t)TEXT[i];
-            if (z == (int32_t)(uint8_t)TEXT[i]) z_sink = z;
+            if (z == (int32_t)(uint8_t)TEXT[i]) (void)(zrt_print((zstr){(const uint8_t*)"", 0}));
         }
         checksum += total;
     }

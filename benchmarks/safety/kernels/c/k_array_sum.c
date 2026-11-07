@@ -18,8 +18,6 @@ static int32_t anchor_zero(void) {
     return r < 0 ? 0 : (int32_t)r;
 }
 
-static volatile int32_t z_sink;
-
 int main(void) {
     int32_t xs[64];
     for (int i = 0; i < 64; i++) xs[i] = i + 1;
@@ -29,7 +27,7 @@ int main(void) {
         int32_t sum = 0;
         for (size_t i = 0; i < 64; i++) {
             sum += xs[i];
-            if (z == xs[i]) z_sink = z;
+            if (z == xs[i]) (void)(zrt_print((zstr){(const uint8_t*)"", 0}));
         }
         checksum += (int64_t)sum;
     }

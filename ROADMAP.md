@@ -18,7 +18,8 @@
 - [x] 泛型聚合（struct/class/enum）+ 泛型方法单态化（RFC-0005，M2-3，2026-11-06）
 - [x] turbofish/显式类型实参、显式 struct init、`@sizeOf(T)`、方法自身类型参数（RFC-0007，M2-6）
 - [x] 单态化预算（E0510）+ 代码体积门禁（benchmarks/code_size，baseline，§5.4）
-- [ ] `comptime N` 值参数、泛型 interface、函数值/闭包（M2-7 剩余）
+- [x] `comptime N` 值参数（RFC-0015，M2-19）：`Buf<T, comptime N: usize>`/`[N]T`/两实例/@sizeOf
+- [ ] 泛型 interface/impl、函数值/闭包（M3）
 - turbofish/值参数 + 单态化代码体积门禁
 - [x] 包管理最小闭环（RFC-0008，M2-8）：`z pkg` add/remove/update/list/verify/audit/sbom/publish-dry-run、确定性锁文件+树哈希、跨包 import
 - [ ] 注册表网络协议 / 真实 publish/yank/deprecate / 签名 / 在线漏洞库（M3）

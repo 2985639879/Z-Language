@@ -31,7 +31,7 @@
 | §4.3 | 生命周期 | 🟡 | 借用/不可逃逸/移动失效由 checker 检查（语句级近似）；跨线程 Send/Sync M2 |
 | §4.4 | 接口分发 | ✅ | 默认静态分发；**`dyn Interface` 动态分发（M2-5，RFC-0006）：2 字胖指针、版本化 vtable（槽位=声明序）、thunk、`?dyn`、按需生成**；no downcast/`Box<dyn>`（M3）；无隐式 vtable |
 | §4.5 | 可空类型 | ✅ | `?T`、`if |v|`、`orelse`、`.?`；隐式解包 E0401/E0402 |
-| §5.1–5.2 | 泛型单态化/语法 | ✅ | 泛型函数（M2-2）、泛型 struct/class/enum + 方法（M2-3）、**显式类型实参 turbofish / `Type<T>{...}` / `@sizeOf(T)` / 方法自身类型参数（M2-6，RFC-0007）**：多实例、去重、约束、E0509；未支持：`comptime N` 值参数、泛型 interface（M2-7） |
+| §5.1–5.2 | 泛型单态化/语法 | ✅ | 泛型函数（M2-2）、泛型 struct/class/enum + 方法（M2-3）、显式类型实参/`@sizeOf(T)`/方法自身类型参数（M2-6）、**`comptime N: usize` 值参数与 `[N]T`（M2-19，RFC-0015）**：多实例/去重/约束/E0509/E0510；未支持：泛型 interface/泛型 impl（M3） |
 | §5.3 | comptime | ⛔ | M1 不支持 `comptime` 块/反射（`@sizeOf` 内建除外），遇到报未实现 |
 | §5.4 | 单态化预算/代码体积门禁 | ✅ | 等价实例化去重（C 层 1 份）；**预算 `monomorph_budget`（CLI/`z.pkg`/默认 256）超限 E0510（M2-7）**；**代码体积门禁 `benchmarks/code_size`（baseline；>5% REVIEW、>10% BLOCK）**；ReleaseFast 体积对比未做（M3） |
 | §6.1–6.4 | 错误处理 | 🟡 | `!T`/`!void`、逐行 try、catch、match；E0601/E0602/E0603；**具体错误集 `Set!T` + E0606/E0607/E0608（M2-1，RFC-0002）**；错误 payload 未实现（RFC-0003） |
@@ -42,7 +42,7 @@
 | §7.4 | 按需引用 | 🟡 | `pipeline` 只生成可达函数/类型（惰性代码生成）；平台专属 `z check` 矩阵与二进制体积基准 M2 |
 | §8.1–8.2 | 性能规范/文本搜索 | 🟡 | 无基准不优化规则已执行；SIMD 2–4 字节路径 + naive 参考 + 差分/基准；验收目标 5×/10–20× 待基准实测填表 |
 | §8.3 | 编译器自身算法 | 🟡 | lexer 线性扫描（SIMD 快路径 M2）、parser 错误恢复、安全检查保留；SSA/寄存器分配/增量编译 M2+ |
-| §8.4 | 安全检查消除 | 🟡 | for-in/while 归纳 BCE、常量索引、切片合并、重复去重、字面量折叠、值域溢出证明、循环不变式、cold panic、**M2-14 守卫感知 BCE + LICM-lite（`if/while` 条件事实、偏移、`@len` 提升）**；消融 `--ablate-checks` 仅研究；**开销目标仍差 0.85pp 未达标（M2-17，手写 C 基线）**：M2-15 avg +22.24% → M2-16 +10.88% → **M2-17 avg +5.85%**（≤5% ✗）、worst +20.33%（≤8% ✗）、hotspot k_string_scan +8.03%（≤3% ✗）；struct 已达标（−1.26%）；matrix/string 剩余 gap 经 safe↔ablated 对照（+2.5pp/+0.6pp）归因为 clang 对生成 C 的循环形态差异而非检查开销（见 safety-checks §9）；剩余优化 M3 |
+| §8.4 | 安全检查消除 | 🟡 | for-in/while 归纳 BCE、常量索引、切片合并、重复去重、字面量折叠、值域溢出证明、循环不变式、cold panic、**M2-14 守卫感知 BCE + LICM-lite（`if/while` 条件事实、偏移、`@len` 提升）**；消融 `--ablate-checks` 仅研究；**M2-18 方法学 v3（锚点等价修复）后**：avg **+8.28%**（≤5% ✗）、worst **k_sieve +40.56%**（≤8% ✗）、hotspot k_string_scan **+0.63%**（≤3% ✓ 达标）；k_sieve 暴露为真实剩余检查开销（safe↔ablated 差距，ablated≈hand）。M2-17 旧数据：avg +5.85%/worst +20.33%/hotspot +8.03%（当时手写 C 锚点不等价，matrix/string 差异含锚点/展开偏差）：M2-15 avg +22.24% → M2-16 +10.88% → **M2-17 avg +5.85%**（≤5% ✗）、worst +20.33%（≤8% ✗）、hotspot k_string_scan +8.03%（≤3% ✗）；struct 已达标（−1.26%）；matrix/string 剩余 gap 经 safe↔ablated 对照（+2.5pp/+0.6pp）归因为 clang 对生成 C 的循环形态差异而非检查开销（见 safety-checks §9）；剩余优化 M3 |
 | §9 | 内存优化 | 🟡 | 显式分配器、Arena（Z 实现）、无隐藏全局分配器；分配速率门禁 M2 |
 | §10 | 并发与后端 | 🟡 | M2-9a 结构化并发（`scope`/`spawn`/`detach`/取消/E0710–E0714/std.sync）、M2-9b 有界通道 `Channel<T>`/`select2`/关闭/背压/取消、M2-10 HTTP 服务端（有界池+背压+超时+优雅停止）、M2-11 可观测性（结构化日志/指标 Prometheus/请求追踪，RFC-0012）；`select` 语法/异步 I/O/线程池/C10K 门禁/OTLP = M3 |
 | §11.1 | `.zui` | 🟡 | 解析/`z fmt` 大括号块式/属性顺序/`z ui dump`/`emit-z` 编译期转换；UI 运行时与 Win32 后端 M2 |
@@ -355,3 +355,16 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
   非检查开销；M3 需调整生成 C 循环形态或基准方法学（safety-checks §9）。
 - 回归：`zig build test` rc=0（1182）、run.sh 27/27+42/42、code_size PASS、HTTP/obs/testing/
   stdlib_extra/pkg 不变；safety v2 exit 0。
+
+## 附 20：M2-19（2026-11-06）— `comptime N: usize` 值泛型参数（RFC-0015）
+
+- 契约 v2.0：`TypeRef.int_lit`、`TypeRef.array_param`、`GenericParam.is_comptime`。
+- parser/instantiate：`comptime NAME: usize`；整数字面量值实参（`Buf<i32, 4>`/turbofish/显式 init）；
+  `[N]T`→array_param；值替换（`[N]T`→`[4]i32`，混合参数按位置）。
+- checker（300 tests）：值/类型实参分类校验（E0202）、个数/非 usize（E0500）、未知 N（E0201）；
+  mangled 含值（`Buf$i32$4` ≠ `Buf$i32$8`）；泛型函数须显式值实参；方法最小形态。
+- codegen（34 tests）：两实例 `z_g_Buf_i32_4`/`z_g_Buf_i32_8`；`[N]T` 字段/`@sizeOf` 正确；
+  **M2-19b** 修复 LICM len 提升对 `&generic-aggregate` 的 `(b).len` 错误（统一 `->`）与 hoist temp 复用。
+- e2e：`tests/cases/comptime_params.z`（两实例/len/sum/@sizeOf 24 vs 40）+ 负向 5 组；
+  `sh tests/run.sh` **28/28 + 47/47 PASS**；fmt 122 文件 canonical；corpus 0 warning。
+- 限制：值实参仅 usize 字面量、不可推断、方法自身 comptime 参数、泛型 interface/impl 仍 M3。
