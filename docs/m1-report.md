@@ -31,6 +31,7 @@
 - M2-24 变更：WebSocket 服务端（RFC 6455 子集，RFC-0018），SHA-1 Accept/101/masked 帧/e2e 13/13
 - M2-25 变更：泛型 interface/impl/dyn（RFC-0019），`Container<T>`/`impl ... for Box<i32>`/`dyn Container<i32>` 实例 vtable
 - M2-26 变更：TCP/FastCGI 响应端、快照测试、注册表 yank/deprecate、OTLP trace 导出（RFC-0020）
+- M2-27 变更：UTF-8 最小支持（RFC-0021）+ C10K 并发探针（诚实测量，§10.2 未达成）
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -367,6 +368,17 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   spanId 16hex/status/request_id，POST /v1/traces）；e2e **13/13**。
 - 限制：TLS/HTTP2/FastCGI multiplex、WebSocket 客户端/分片/deflate、OTLP protobuf/父子 span/批量、
   快照 diff、undeprecate/allow-yanked = M3。
+
+## 4.29 M2-27 UTF-8 最小支持 + C10K 探针（§14.2 / §10.2）
+
+- std.text：`text_utf8_validate`（RFC 3629 严格）、`text_utf8_len`（非法→0）、`text_utf8_decode_at`、
+  `text_utf8_encode`、`text_utf8_next/prev_boundary`、`text_is_ascii`、`text_count_codepoint`；
+  std/text.z 7 tests；stdlib_extra 新增 7 项 UTF-8 断言（**29/29**，3 次稳定）。
+- C10K 探针（`benchmarks/http/client_many.py`，诚实）：close 1000 并发 1000/1000 成功
+  （p50 1.52ms/p99 5.08ms）、10000 总连接全成功；keepalive 500 并发 workers=4 失败 2310/5000、
+  workers=32 0 失败；1000 连接批次 workers=32 仍失败 810/10000 → **§10.2 C10K 未达成**，
+  阻塞工作池/每连接绑定 worker/无 epoll 的结构限制已记录（M3 路径：epoll 事件循环/状态机/背压）。
+- 限制：无 normalization/大小写/Unicode 属性/分词/BOM；C10K 需异步运行时（M3）。
 
 ## 5. 已实现 / 未实现（摘要）
 

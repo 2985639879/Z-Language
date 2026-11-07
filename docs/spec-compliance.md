@@ -465,3 +465,14 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
   （traceId 32hex/spanId 16hex/status/request_id，POST /v1/traces）；e2e **13/13**。
 - 限制：TLS/HTTP2/FastCGI multiplex、WebSocket 客户端/分片/deflate、OTLP protobuf/父子 span/批量、
   快照 diff/自动接受、undeprecate/allow-yanked = M3。
+
+## 附 28：M2-27（2026-11-06）— UTF-8 最小支持 + C10K 探针（RFC-0021）
+
+- std.text：`text_utf8_validate`（RFC 3629 严格）、`text_utf8_len`（非法→0）、`text_utf8_decode_at`、
+  `text_utf8_encode`、`text_utf8_next/prev_boundary`、`text_is_ascii`、`text_count_codepoint`；
+  std/text.z 7 tests；stdlib_extra 新增 7 项 UTF-8 断言（**29/29**，3 次稳定）。
+- C10K 探针 `benchmarks/http/client_many.py`（诚实）：close 模式 1000 并发 1000/1000 成功
+  （p50 1.52ms/p99 5.08ms）、10000 总连接 10000/10000；keepalive 500 并发 workers=4 失败
+  2310/5000、workers=32 0 失败；1000 连接批次 workers=32 仍失败 810/10000 → **§10.2 C10K 未达成**
+  （阻塞工作池/每连接绑定 worker/无 epoll；M3 改进路径见 results.md）。
+- 回归：`./z test std` 26、run.sh 29/29+51/51、fmt canonical、http 基准 rc=0。

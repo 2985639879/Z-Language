@@ -241,6 +241,16 @@ def main() -> int:
 - 服务端每连接阻塞 I/O（读超时 5s、keep-alive 空闲 30s），高并发/C10K 不达标属预期。
 """
     os.makedirs(BENCH_DIR, exist_ok=True)
+    # Preserve independently maintained sections (e.g. M2-27 C10K probe) that
+    # are not produced by this auto-generated throughput benchmark.
+    keep = ""
+    if os.path.isfile(RESULTS):
+        with open(RESULTS, encoding="utf-8") as f:
+            old = f.read()
+        idx = old.find("\n---\n\n## M2-27 ")
+        if idx >= 0:
+            keep = old[idx:]
+    body = body.rstrip() + "\n" + keep
     with open(RESULTS, "w", encoding="utf-8") as f:
         f.write(body)
     print(f"wrote {os.path.relpath(RESULTS, ROOT)}")

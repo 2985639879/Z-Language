@@ -1,7 +1,7 @@
 # M2-10 HTTP/1.1 服务端吞吐基准（RFC-0011，诚实数据，不设门禁）
 
 > 由 `bash benchmarks/http/run.sh` 自动生成；**不要手工编辑数字**。
-> 生成时间（UTC）：2026-11-07 04:17:34
+> 生成时间（UTC）：2026-11-07 11:16:14
 
 ## 环境与命令
 
@@ -17,19 +17,19 @@
 
 | 并发连接 | 修复前 req/s | 修复前 p50 | 修复前 p99 | 修复后 req/s | 修复后 p50 | 修复后 p99 |
 |---|---|---|---|---|---|---|
-| 1 | 23.0 | 44,000 µs | 48,077 µs | 5,601.5 | 164 µs | 404 µs |
-| 8 | 48.8 | 44,000 µs | 2,159,000 µs | 184.1 | 681 µs | 39,645 µs |
+| 1 | 23.0 | 44,000 µs | 48,077 µs | 5,378.1 | 162 µs | 516 µs |
+| 8 | 48.8 | 44,000 µs | 2,159,000 µs | 185.9 | 739 µs | 40,830 µs |
 
 - 修复前为 M2-10 v1 早期实测（响应头/body 分写 + 未设 TCP_NODELAY，40ms delayed-ACK 主导）；
   修复后为本次 `run.sh` 实测，同一 host、同一 python 客户端脚本，诚实对比、不设门禁。
-- 单连接 req/s 提升约 244×，p50 从 ~44ms 降到亚毫秒级。
+- 单连接 req/s 提升约 234×，p50 从 ~44ms 降到亚毫秒级。
 
 ## 结果（客户端观测；req/s 与 p50/p99）
 
 | 并发连接 | req/s | p50 | p99 | 连接重连次数（服务端每连接上限/超时导致） |
 |---|---|---|---|---|
-| 1 | 5,601.5 | 163.6 µs | 403.5 µs | 10 |
-| 8 | 184.1 | 681.0 µs | 39,644.9 µs | 12 |
+| 1 | 5,378.1 | 161.8 µs | 516.3 µs | 10 |
+| 8 | 185.9 | 739.2 µs | 40,829.9 µs | 12 |
 
 - 总请求数约 2000（含两次场景各 warmup 少量请求未计入）。
 - 服务端为 M2-10 阻塞 pthread 工作池（非 §10.2 目标异步运行时），本表仅用于正确性/规模
@@ -49,3 +49,76 @@
   req/s 上限；测量目的是相同时刻场景对比，不是服务端极限。
 - 仅 loopback；未测 TLS/HTTP2/WebSocket（M3）。
 - 服务端每连接阻塞 I/O（读超时 5s、keep-alive 空闲 30s），高并发/C10K 不达标属预期。
+
+---
+
+## M2-27 C10K 探针（诚实，未达标）
+
+> 由 `python3 benchmarks/http/client_many.py` 生成（独立脚本；不改 `run.sh` 既有基准，不设门禁）。
+> 服务端：`tests/http/server_main.z`（默认 `new_server(..., 4, 64)`；`--workers 32` 时脚本把
+> 源码复制到临时目录并仅替换 worker 数，仓库 server 文件不变）。客户端：python3 标准库
+> threads+sockets，5s socket 超时；每连接 1 GET（close 模式）或 10 个顺序 GET（keepalive 模式）。
+> 数据为 loopback 单机实测；`threads` 是客户端同时打开的 socket 上限（1000 connections/100 threads
+> 表示最多 100 并发，1000 threads 表示 1000 并发）。
+
+### 结果（客户端观测）
+
+| # | 模式 | 连接数 | threads | workers | 请求数 | ok | fail | timeout | p50 | p95 | p99 | wall | server alive |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | close | 1000 | 100 | 4 | 1000 | 1000 | 0 | 0 | 10.33 ms | 21.23 ms | 28.56 ms | 0.294 s | yes |
+| 2 | close | 1000 | 100 | 32 | 1000 | 1000 | 0 | 0 | 8.62 ms | 18.36 ms | 23.63 ms | 0.229 s | yes |
+| 3 | close | 1000 | 1000 | 4 | 1000 | 1000 | 0 | 0 | 1.52 ms | 3.56 ms | 5.08 ms | 0.458 s | yes |
+| 4 | close | 1000 | 1000 | 32 | 1000 | 1000 | 0 | 0 | 2.05 ms | 4.63 ms | 5.97 ms | 0.441 s | yes |
+| 5 | close | 10000 | 1000 | 4 | 10000 | 10000 | 0 | 0 | 13.54 ms | 24.81 ms | 32.25 ms | 2.745 s | yes |
+| 6 | keep-alive | 100 | 100 | 4 | 1000 | 1000 | 0 | 0 | 0.28 ms | 35.17 ms | 42.89 ms | 0.102 s | yes |
+| 7 | keep-alive | 100 | 100 | 32 | 1000 | 1000 | 0 | 0 | 0.96 ms | 2.61 ms | 3.98 ms | 0.096 s | yes |
+| 8 | keep-alive | 500 | 500 | 4 | 5000 | 2690 | 2310 | 0 | 0.43 ms | 85.82 ms | 138.78 ms | 0.415 s | yes |
+| 9 | keep-alive | 500 | 500 | 32 | 5000 | 5000 | 0 | 0 | 1.30 ms | 4.58 ms | 7.00 ms | 0.605 s | yes |
+| 10 | keep-alive | 1000 | 100 | 4 | 10000 | 5820 | 4180 | 0 | 0.21 ms | 36.96 ms | 112.28 ms | 0.532 s | yes |
+| 11 | keep-alive | 1000 | 100 | 32 | 10000 | 9190 | 810 | 0 | 2.63 ms | 49.11 ms | 67.19 ms | 0.853 s | yes |
+
+补充观测：
+- 1000/10000 条 **Connection: close** 连接（最多 1000 客户端线程并发）全部成功，0 timeout；
+  服务端未崩溃/未挂起，SIGTERM 可正常退出；1000 并发是**客户端线程上限**，不是服务端 C10K 结论。
+- keep-alive 100 并发 ×10 请求两档 workers 全部成功；500 并发时 workers=4 出现 2310/5000
+  请求失败（timeout=0，即连接被拒/提前关闭而非 5s 超时），workers=32 全部成功；
+  1000 连接（100 threads 分批）×10 请求时 workers=4 失败 4180/10000、workers=32 失败 810/10000。
+- 服务端 errors 计数：**n/a** — server 未提供 `/metrics`（该路径 404），脚本未伪造计数。
+- 未测真正 10,000 个同时存活 socket（需 10k 客户端线程/更高 ulimit）；本表是 1000 并发探针
+  与 keep-alive 队列边界，§10.2 C10K 目标**未达成**。
+
+### 归因（§10.2 未实现）
+
+1. **阻塞 pthread 工作池**：`std.http.new_server(..., 4, 64)` 是固定 4 worker + 队列 64；
+   worker 执行 handler 期间阻塞在 socket I/O，不能处理其他连接。
+2. **每连接绑定 worker（keep-alive）**：长连接被一个 worker 独占直到客户端关闭/服务端
+   `ZRT_HTTP_MAX_KEEPALIVE_REQUESTS=100`；并发 keep-alive 连接数超过 worker×队列时，
+   accept/queue 侧出现拒绝/提前关闭（表中 timeout=0 的 fail）。
+3. **无 epoll/异步事件循环**：M2 运行时是 accept + 阻塞 worker，没有非阻塞 socket /
+   readiness 通知 / 单线程事件循环，无法以少量线程承载 C10K；close 模式因每个请求短、
+   内核 accept backlog 吸收后顺序处理而“看起来”成功，但不是并发处理能力。
+4. **无背压/连接上限可配置**：队列满时行为由运行时固定实现；worker 数只能改源码
+   （本探针用 --workers 32 临时变体验证：32 worker 将 500 并发 keep-alive 的失败降为 0，
+   但 1000 连接批次仍有 810/10000 失败，说明增加线程不是 C10K 方案）。
+5. 客户端自身线程/内核限制也会影响数据；本表只作同机同脚本的相对观察，不是服务端极限。
+
+### M3 改进路径
+
+- async I/O 运行时（Linux epoll / kqueue）+ 非阻塞 socket + 事件循环（单线程/多 reactor）；
+- 每连接状态机（读/写 buffer、partial read/write、keep-alive 超时），避免连接绑定 worker；
+- 结构化并发/背压（有界 accept、连接上限、过载 503）、可配置 worker/连接参数；
+- 真实 C10K 客户端（10k 同时存活连接、ulimit 调优）与全程 p99/错误率测量；
+- 对比异步运行时与当前阻塞模型（同一机器/同一客户端）后再评估 §10.2 目标。
+
+### 复现
+
+```bash
+# close 1000（100 threads 分批 / 1000 threads 真并发）
+python3 benchmarks/http/client_many.py --connections 1000 --threads 100 --workers 4 --mode close
+python3 benchmarks/http/client_many.py --connections 1000 --threads 1000 --workers 4 --mode close
+# keep-alive 500 并发、workers 4 vs 32
+python3 benchmarks/http/client_many.py --connections 500 --threads 500 --workers 4 --mode keepalive --requests-per-conn 10
+python3 benchmarks/http/client_many.py --connections 500 --threads 500 --workers 32 --mode keepalive --requests-per-conn 10
+# 1000 连接批次（100 threads×10 请求）
+python3 benchmarks/http/client_many.py --connections 1000 --threads 100 --workers 4 --mode keepalive
+```

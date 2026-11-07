@@ -21,13 +21,13 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build --prefix ./zig-out` | ✅ `zig-out/bin/z` |
-| 编译器单测 | `zig build test` | ✅ **1178 项**，exit 0 |
-| 端到端（正向） | `sh tests/run.sh` | ✅ **27/27**，stdout 与 `.expected` 逐字节一致 |
-| 端到端（负向） | `sh tests/run.sh` | ✅ **42/42**，exit 1 + 预期诊断码 |
-| 标准库/HTTP/可观测/测试框架/包管理 e2e | `tests/{http,observability,testing,stdlib_extra}/run.sh`、`tests/pkg_run.sh` | ✅ HTTP 40×3、obs 18×3、testing 7/7、stdlib_extra 22/22、pkg 14/14 |
-| 格式化门禁 | `bash tools/fmt_check.sh` | ✅ 116 文件 canonical + 幂等 + **format→parse** |
+| 编译器单测 | `zig build test` | ✅ **1288 项**，exit 0 |
+| 端到端（正向） | `sh tests/run.sh` | ✅ **29/29**，stdout 与 `.expected` 逐字节一致 |
+| 端到端（负向） | `sh tests/run.sh` | ✅ **51/51**，exit 1 + 预期诊断码 |
+| 标准库/HTTP/可观测/测试框架/包管理 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh`、`tests/pkg_run.sh` | ✅ HTTP 40×3、obs 18×3、testing 11/11、stdlib_extra 29/29、fastcgi 10/10、otlp 13/13、registry 26/26、ws 13/13、net 19/19、pkg 14/14 |
+| 格式化门禁 | `bash tools/fmt_check.sh` | ✅ 140 文件 canonical + 幂等 + **format→parse** |
 | 运行时 C（-Werror） | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | ✅ 0 warning |
-| 运行时自测 | `runtime/test_zrt*.c` | ✅ 并发/通道/HTTP/OS 等 **274 + 91 + 533** checks / 0 failures |
+| 运行时自测 | `runtime/test_zrt*.c` | ✅ 并发 274、HTTP 91、net 47、ws 54、tcp 43、legacy 533 checks / 0 failures |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | ✅ PASS（C lines Δ≤0.45%，二进制 +2.6~2.8%，阈值 5%/10%） |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | ✅ EXIT 0（SIMD ~22 GB/s，vs libc ~0.9×，三方 agree=8000） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | 🟡 EXIT 0（方法学 v3）；**hotspot 达标 +0.63%**；avg +8.28%（≤5% ✗）、worst k_sieve +40.56%（≤8% ✗，真实检查开销）；见 §4 |
@@ -62,6 +62,7 @@
 | M2-24 | WebSocket 服务端（RFC 6455 子集，RFC-0018） | `tests/ws` 13/13 |
 | M2-25 | 泛型 interface/impl/dyn（RFC-0019） | `tests/cases/generic_interfaces.z`；29/29 + 51/51 |
 | M2-26 | TCP/FastCGI、快照测试、yank/deprecate、OTLP traces（RFC-0020） | fastcgi 10/10、otlp 13/13、testing 11/11、registry 26/26 |
+| M2-27 | UTF-8 最小支持 + C10K 探针（RFC-0021） | stdlib_extra 29/29；C10K 探针诚实未达标 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 诚实结论
 
@@ -134,7 +135,7 @@
 
 | 规范项 | 状态 | 说明 |
 |---|---|---|
-| §10.2 异步 I/O 运行时 + 有界工作线程池 | ⛔ M3 | 当前 `spawn`=OS 线程（上限 256）为 v1 过渡；C10K 门禁未做 |
+| §10.2 异步 I/O 运行时 + 有界工作线程池 | ⛔ M3（已量化） | 当前 `spawn`=OS 线程；**M2-27 C10K 探针**：close 1000 并发全成功、keepalive 500 并发 4-worker 失败 2310/5000（32-worker 0 失败）、1000 连接批次仍失败 → C10K 未达成，阻塞工作池/无 epoll 的结构限制已诚实记录 |
 | §10.1.3 `select` 专用语法/动态通道集合 | ⛔ M3 | 提供 `select2_recv`（显式优先级） |
 | §10.1.3 无界通道 | ⛔ 规范禁止默认 | 仅提供有界通道 |
 | §10.4.2 高并发 QPS/P99 门禁 | ⛔ M3 | 待异步运行时 |
@@ -176,14 +177,15 @@
 
 ## 6. 风险与后续（M2→M3 路线）
 
-1. **§8.4 开销方法学**：以手写 C 为基线、固定对齐、同二进制运行时开关重做 A/B，并把手写 C
-   基线纳入 CI；在方法学稳定前不作达标声明。
-2. **异步运行时**：替换 OS 线程载体为有界线程池 + epoll 异步 I/O，保留 `scope/spawn` 语义；
-   之后接入 C10K/P99 门禁与 HTTP 流式。
-3. **语言补全**：`comptime N` 值参数、泛型 interface/impl、闭包、`*const T`/slice 写穿、
-   Drop 自动调用（若规范修订）。
-4. **生态**：注册表协议/签名/漏洞库、完整 TOML、`z lsp`。
-5. **可观测**：OTLP/OTel 导出、labels、日志文件 sink、动态采样、审计存储。
+1. **§8.4 开销**：M2-27 已完成检查消除（主函数 0 检查）与 v4 稳定测量（hotspot 达标）；剩余
+   k_sieve 差异经三方对照为生成 C 结构/布局而非检查开销，avg/worst 目标未达标；M3 做生成 C
+   循环形态优化/指令级测量并把 v4 基线纳入 CI。
+2. **异步运行时**：epoll/kqueue 事件循环 + 每连接状态机 + 背压，保留 `scope/spawn` 语义；
+   M2-27 C10K 探针给出容量边界，之后接入 C10K/P99 门禁与 HTTP 流式。
+3. **语言补全**：闭包/函数值、`*const T`/slice 写穿、interface 方法自身类型参数/关联类型、
+   Drop 自动调用（若规范修订）；`comptime N` 与泛型 interface 已实现（M2-19/M2-25）。
+4. **生态**：注册表 TLS/私有认证/漏洞库、完整 TOML、`z lsp`。
+5. **可观测**：OTLP protobuf/gRPC、父子 span、labels、日志文件 sink、动态采样、审计存储。
 
 ## 7. 复现
 
@@ -207,9 +209,12 @@ bash benchmarks/http/run.sh           # HTTP 基准
 ## 8. 结论
 
 - **P0 语言/工具链能力（Linux 可实现的子集）已落地并验证**：编译管线、所有权/借用/错误集/
-  可空/泛型/dyn、包管理、结构化并发+通道、HTTP 服务端、可观测性、测试框架、标准库扩展，
-  1178 项单测 + 119 项 e2e/门禁全绿，每轮有独立提交。
-- **未达标项已如实披露**：§8.4.2 开销目标（方法学缺陷已定位，v2 结论见 §4）、
-  §10.2 异步运行时/C10K、§13.3 注册表、§15.2 WebSocket/TLS/HTTP2、§17 LSP、§19.1 快照/
-  覆盖率、§11 UI 运行时、跨平台 GUI/注册表/JIT 等（§5）。
+  可空/泛型/dyn/comptime 值参数/泛型 interface、包管理（离线+注册表+签名+yank）、结构化并发+通道、
+  HTTP 服务端/客户端/WebSocket/FastCGI、网络客户端+OTLP 指标/trace、可观测性、测试框架（属性/
+  bench/快照）、标准库扩展（JSON/时间/编码/随机/进程/文件/UTF-8/集合），**1288 项单测 +
+  29/29 正向、51/51 负向 e2e + 10 个专项 e2e 脚本全绿**，每轮有独立提交。
+- **未达标项已如实披露/量化**：§8.4.2 开销目标（M2-27 检查消除完成，hotspot 达标；avg/worst 受
+  k_sieve 结构/布局差异拖累未达标，见 §4）、§10.2 异步 C10K（M2-27 探针量化：keepalive 500 并发
+  4-worker 失败 2310/5000）、§15.2 TLS/HTTP2/WebSocket 客户端、§13.3 注册表 TLS/私有认证/漏洞库、
+  §19.1 覆盖率/mock/并行、§11 UI 运行时、跨平台 GUI/注册表/JIT/LSP 等（§5）。
 - 所有"未实现"均以**显式诊断/offline 错误/文档标注**呈现，不静默降级（§23.1 诚实原则）。

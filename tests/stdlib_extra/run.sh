@@ -78,6 +78,13 @@ need "ISO8601 epoch" "epoch=1970-01-01T00:00:00Z"
 need "ISO8601 known" "known_date=2023-11-14T22:13:20Z"
 need "rand_below bounds" "rand_below_ok=true"
 need "rand_i64 bounds" "rand_range_ok=true"
+need "UTF-8 validate" "utf8_valid=true"
+need "UTF-8 codepoint len" "utf8_len=3"
+need "UTF-8 ascii" "utf8_ascii=true"
+need "UTF-8 invalid rejected" "utf8_invalid_ok=false"
+need "UTF-8 encode/decode roundtrip" "utf8_roundtrip=true"
+need "UTF-8 boundaries" "utf8_boundary=true"
+need "UTF-8 codepoint count" "utf8_count=2"
 need "final marker" "stdlib_extra_ok"
 
 echo
