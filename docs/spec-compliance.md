@@ -167,7 +167,7 @@
 - 验收：正向 **23/23**（新增 generic_aggregates/generic_enums e2e）、负向 **27/27**
   （E0500/E0501/E0502 泛型聚合变体）、`zig build test` 当轮 809 项、fmt 63 文件幂等。
 - 已知限制：turbofish / 显式类型实参 struct init（`Box<i32>{...}`）/ 方法自身类型参数 /
-  comptime 值参数仍 E0500（M2-4）；泛型 interface 声明仍不支持。
+  comptime 值参数仍 E0500、泛型 interface 声明仍不支持（**当轮 M2-4 历史状态**；M2-19/M2-25 已实现）。
 
 ## 附 6：§8.4 安全检查消除（2026-11-06）
 

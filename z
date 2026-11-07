@@ -5,6 +5,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export ZIG_GLOBAL_CACHE_DIR="$ROOT/.cache/zig"
 export ZIG_LOCAL_CACHE_DIR="$ROOT/.cache/zig-local"
 ZIG="$ROOT/.toolchain/zig-x86_64-linux-0.14.1/zig"
+if [ ! -x "$ZIG" ]; then
+  # CI/其他环境：使用 PATH 上的 zig（版本由 CI 锁定为 0.14.1）
+  ZIG="$(command -v zig || true)"
+  if [ -z "$ZIG" ] || [ ! -x "$ZIG" ]; then
+    echo "error: zig not found (expected .toolchain/zig-x86_64-linux-0.14.1/zig or zig on PATH)" >&2
+    exit 2
+  fi
+fi
 BIN="$ROOT/zig-out/bin/z"
 need_build=0
 if [ ! -x "$BIN" ]; then

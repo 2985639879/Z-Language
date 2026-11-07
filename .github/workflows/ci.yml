@@ -1,6 +1,7 @@
-# Z M1 CI — 对应规范 §19.2 门禁中 M1 已可执行的部分。
-# 尚未实现的门禁（FFI 审计、SBOM、漏洞扫描、并发压测、.zui 风格门禁的完整版）
+# Z CI（M2-27）— 对应规范 §19.2 门禁中当前可执行的部分。
+# 尚未实现的门禁（FFI 审计、覆盖率、C10K/P99、TLS/HTTP2、.zui 完整风格门禁等）
 # 在 docs/spec-compliance.md 中标注为未实现，不在此伪造。
+# 文档一致性门禁：tools/docs_check.sh（链接/数字/RFC/章节/诊断码）。
 name: ci
 on:
   push:
@@ -27,8 +28,19 @@ jobs:
       - name: End-to-end + negative tests (§19.2 gates 1-6)
         run: bash tests/run.sh
 
-      - name: Formatting is stable
-        run: ./z fmt --check examples std 2>/dev/null || (echo "fmt check failed" && exit 1)
+      - name: Formatting gate (canonical + idempotent + parseable)
+        run: bash tools/fmt_check.sh
+
+      - name: Docs consistency (links/numbers/RFC/coverage/diagnostics)
+        run: bash tools/docs_check.sh
+
+      - name: Runtime C self-tests (pthread, loopback)
+        run: |
+          set -e
+          for t in http concurrency net ws tcp; do
+            zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c "runtime/test_zrt_${t}.c" -I runtime -o "/tmp/zrt_${t}"
+            "/tmp/zrt_${t}"
+          done
 
       - name: Safety-check elimination stats smoke (§8.4)
         run: |
