@@ -15,9 +15,10 @@
 | §8.4.3 | 手段 | 状态 |
 |---|---|---|
 | 1 | 边界检查消除（BCE）：for-in 同 base 零检查、`[N]T` 常量索引编译期消除（越界编译错误）、`while i < @len(x)/N` 归纳变量消除（含 `and` 上下界与 `a[j-1]` 偏移）、切片常量范围合并 | ✅ |
+| 1b | **守卫感知 BCE（M2-14）**：`if (i < @len(x))` then 分支 / `while (i < @len(x))` 体的 `x[i]` 免检查；支持 `i>=c and i<len` 的偏移（`x[i-1]`）；mutation/任意函数调用/分支汇合后事实失效；else 分支、`<=`、`i+1` 等反面保持检查 | ✅ |
 | 2 | 溢出检查消除：字面量常量折叠、值域证明、`%`/`/` 身份简化、归纳变量自增、循环不变式字段范围不动点 | ✅（保守） |
 | 3 | 检查合并与去重：同一 statement 内同 (base, index) 只检查一次 | ✅ |
-| 4 | 检查外提：仅归纳变量范围证明；通用 LICM | ⛔ M3 |
+| 4 | 检查外提：归纳变量范围证明 + **LICM-lite（M2-14）**：循环条件中不可变集合的 `@len`/`base.len` 提升为循环外 `size_t z_len_N`（体内有 mutation/任意调用则不提升）；通用 LICM | ✅（lite；通用仍 M3） |
 | 5 | CheckedSlice(T) | ⛔ M3 |
 | 6 | 失败路径冷布局 + 分支预测友好 | ✅ cold panic（`__builtin_expect` 未做） |
 | 7 | 检查与业务逻辑分离（批量 API） | ⛔ M3 |
@@ -27,41 +28,96 @@
 统计：`z build --stats` 输出 `checks: emitted=N eliminated=M (iter=const=merge=dup=)` 与 C 行数；
 6 个 kernel 合计 emitted 147 / eliminated 97（66%）。
 
+### 2.1 M2-14 新增：守卫感知 BCE + LICM-lite
+
+- **守卫事实（path-sensitive）**：`if (i < @len(xs)) { xs[i] }` / `while (i < @len(xs)) { ... }`
+  只在 then/循环体内登记 `(idx, base, i<len[, i>=c])` 事实；`and` 合取逐项登记。
+  事实在**对 idx/base 的赋值、任意函数调用（可能 &mut/方法改集合）、分支块结束**后失效
+  （保守：调用清空全部事实；块尾恢复外层事实）。生成 C 片段：
+  ```c
+  if ((i) < (((size_t)(xs).len))) {
+    int32_t z_rv1 = (xs).ptr[i];     /* 无 zrt_check_index */
+  }
+  ```
+  反面保持检查（实测 `else` 分支、`i <= len`、`xs[i+1]`、调用后 `xs[i]`、块外 `xs[i]` 均仍生成
+  `zrt_check_index`）；codegen 单测覆盖正/负例，并 `-Wall -Wextra -Werror` 编译。
+- **LICM-lite**：`while` 条件中的 `@len(base)` / `base.len`（base 为 const/不可变局部且循环体
+  无调用、无对 base 根赋值）提升到循环前：
+  ```c
+  size_t z_len_2 = (size_t)((xs).len);
+  while ((i) < (z_len_2)) { ... }
+  ```
+  定长数组（编译期长度）不提升；体内 `xs[i] = v`（根赋值）/调用 `probe()` 的循环不提升
+  （codegen 单测断言）。与归纳变量 BCE 组合后，示例 `/tmp/licm.z` 的 `sum` 循环热路径
+  check 为 0。
+
+`--stats` 示例（守卫/LICM 小样，非 kernel）：`guard.z` → `emitted=5 eliminated=5
+(iter=1,const=3,merge=1)`；`licm.z` → `emitted=2 eliminated=2 (iter=1,merge=1)`。
+**注意**：6 个 §8.4 kernel 本身已无热路径边界检查（历史 BCE 已覆盖），故本轮的
+emitted/eliminated 计数与上一轮相同（147/97），见 §4.1 的测量分析。
+
 ## 3. 消融模式（仅研究用）
 
-`z build --ablate-checks` 给 `zig cc` 加 `-DZRT_ABLATE_CHECKS`，把边界/溢出检查退化为
-无检查（用于 §8.4.2 的"无安全基线"对比）。CLI 与 runtime 注释均明确：
-**仅用于测量，禁止发布**（§8.4.4）。默认构建没有关闭检查的开关。
+`z build --ablate-checks` 给生成 C 的 `zig cc` 加 `-DZRT_ABLATE_CHECKS`，把边界/溢出检查
+退化为无检查（用于 §8.4.2 的"无安全基线"对比）。**M2-14 起 A/B 公平性修正**：runtime
+`zrt.c` 先单独编译为对象文件（不含该宏），safe/ablated 链接复用同一 runtime 对象，消融宏
+只作用于生成程序 TU，确保 A/B 语义差异仅来自程序检查调用（见 §4.1 的测量分析）。
+CLI 与 runtime 注释均明确：**仅用于测量，禁止发布**（§8.4.4）。默认构建没有关闭检查的开关。
 
-## 4. 实测结果（`bash benchmarks/safety/run.sh`，安静环境 11 轮交错中位数）
+## 4. 实测结果（`bash benchmarks/safety/run.sh`，2026-11-07，FULL，11 轮交错中位数）
 
-| kernel | safe ns/op | ablated ns/op | overhead | emitted/eliminated |
-|---|---|---|---|---|
-| k_array_sum† | 52.1 | 32.5 | +63.54% | 24 / 11 |
-| k_matrix | 255.7 | 223.0 | +12.03% | 24 / 17 |
-| k_string_scan（热点） | 79.3 | 58.5 | +33.71% | 23 / 12 |
-| k_sort† | 1726.8 | 1793.7 | −4.32% | 27 / 19 |
-| k_struct_loop† | 32.0 | 31.9 | −1.62% | 22 / 21 |
-| k_sieve† | 1275.6 | 1288.3 | +0.57% | 27 / 17 |
+本轮在 M2-14 后重测（`benchmarks/safety/results.md` 自动生成，机器 `ecsEBPLW`）：
 
-† 噪声/负 overhead 异常行（同一 C 源在消融宏下 clang 优化差异），不用于达标判定；
-`results.md` 保留多轮范围与成因说明。
+| kernel | safe ns/op | ablated ns/op | overhead | emitted/eliminated | C lines | main 区域 check 数 |
+|---|---|---|---|---|---|---|
+| k_array_sum | 50.9 | 33.1 | +54.52% | 24 / 11 | 957 | 1 |
+| k_matrix | 250.7 | 217.9 | +13.84% | 24 / 17 | 971 | 1 |
+| k_string_scan（热点） | 65.4 | 57.1 | +15.85% | 23 / 12 | 955 | 1 |
+| k_sort | 1768.8 | 1688.6 | +4.91% | 27 / 19 | 970 | 5 |
+| k_struct_loop† | 31.9 | 33.9 | −3.91% | 22 / 21 | 971 | 0 |
+| k_sieve† | 622.2 | 836.6 | −25.75% | 27 / 17 | 1016 | 5 |
 
-## 5. 与 §8.4.2 目标对比（**未达标，如实记录**）
+**与 M2-4 上报数字对照（同一套件/命令，机器负载不同）**：
 
-| 指标 | 目标 | 实测（健康行） | 结论 |
+| 指标 | M2-4（上次记录） | M2-14（本轮） | 目标 |
 |---|---|---|---|
-| 综合运行时开销 | ≤ 5% | **+22.87%** | ✗ 未达标（全行区间下界 +6.30% 仍超） |
-| 消融最差场景 | ≤ 8% | **+33.71%** | ✗ 未达标（最不利区间下界 +32.01% 仍超） |
-| 热点路径（k_string_scan） | ≤ 3% | **+33.71%**（范围 +27.31%–+44.93%） | ✗ 未达标（下界已超） |
+| 综合开销 | +22.87% | **+22.28%** | ≤5% |
+| 消融最差 | +33.71% | **+54.52%**（k_array_sum） | ≤8% |
+| 热点 k_string_scan | +33.71% | **+15.85%** | ≤3% |
+| checks emitted/eliminated（6 kernel 合计） | 147 / 97 | **147 / 97**（同） | — |
 
-结论对测量噪声稳健：即使按最有利区间下界判定，三项仍全部未达标。消除 pass 把 check 数
-从 35–46/kernel 降到 22–27/kernel（消除率 66%），但剩余检查（数据相关累加器的溢出检查、
-数组循环剩余边界检查、字符串扫描逐字节检查）仍带来 12–34% 开销。
+### 4.1 关键诚实结论：本轮数字仍**未达标**，且已定位为基准 A/B 方法学缺陷
 
-## 6. 下一步（已列入 ROADMAP M3）
+本轮实现 guard-aware BCE 与 LICM-lite 后：
+1. **6 个 kernel 的 `z_main()` 热路径本身几乎无安全检查**：用 `--emit-c` 提取 `z_main` 函数体
+   统计 check 调用（`zrt_check_index/slice/arith`），结果为 **1/1/1/5/0/5** 次，且其中多数在
+   外层 `checksum +=`（每个 kernel 迭代 1 次），**内层热循环为 0**。也就是说这些 kernel
+   早已被历史 BCE 消除干净，本轮 guard/LICM 对它们的 emitted 计数**不可能变化**。
+2. 对同一 kernel，**safe 与 ablated 的生成 C 完全相同**（`k_string_scan`/`k_matrix` 用
+   `--emit-c` 逐字节 diff = 0）；差异只在 `zrt.h` 宏导致的**冷函数（std.text/io）代码**与
+   运行时对象布局。二进制中 `z_main` 地址/对齐因此偏移（实测 0x20 字节），内层循环对齐变化
+   足以产生 ±20%~±50% 的墙钟差，且方向不稳定（`k_sieve`/`k_struct_loop` 反而变慢）。
+3. 因此 **+22%~+54% 不是检查指令开销**，而是 A/B 编译布局噪声；在现有套件上继续“消灭检查”
+   无法把数字拉回阈值。`benchmarks/safety/run.sh` 的自动异常标记也把多轮范围/负 overhead
+   行标为不可用于达标判定。
 
-1. 通用区间分析（数据相关累加器、非收敛循环）与循环外提（LICM）；
+**本轮同时做了 A/B 公平性基础设施修复**（`pipeline.zig`）：runtime `zrt.c` 现在单独编译为
+对象文件（**不带 `-DZRT_ABLATE_CHECKS`**），safe/ablated 两种链接复用同一 runtime 对象；
+消融宏只作用于生成程序 TU。这样“检查调用”是 A/B 唯一语义差异，但上述冷代码布局仍会扰动
+对齐，故数字未改善——这是测量方法学而非 codegen 消除能力的问题。
+
+### 4.2 要真正验证 §8.4.2，基准需要的方法学修复（下一轮建议）
+
+1. **同二进制运行时开关**：safe 二进制内 `zrt_check_*` 读一个全局/参数开关，同一二进制测
+   on/off 两遍（彻底消除布局差异；仅研究用，不改变默认检查语义）；
+2. 或对 safe/ablated 生成 C 强制函数/循环对齐（`-falign-functions=64 -falign-loops=32`）
+   并重复多轮中位数，降低对齐偏差；
+3. 或直接以 **--stats emitted 检查数 + 微基准**（同一循环函数单独编译）证明消除率，而不是
+   全程序墙钟 A/B。
+
+## 5. 下一步（已列入 ROADMAP M3）
+
+1. 基准方法学修复（同二进制运行时开关/对齐强制），使 §8.4.2 数字可归因于检查；通用区间分析（数据相关累加器、非收敛循环）与完整 LICM；
 2. `CheckedSlice(T)` 已校验类型；
 3. 显式 `__builtin_expect` 冷热提示、跨基本块检查 CSE；
 4. 覆盖哈希表/序列化/并发队列 kernel（依赖 std 扩展）；
@@ -69,3 +125,23 @@
 
 > 本文件与 `benchmarks/safety/results.md` 是 §8.4 的唯一数据来源；任何"已达标"声明必须
 > 引用其复现命令与数字，禁止口头宣称。
+
+## 7. 独立复核（M2-14 / task-65，复核人 stdlib，2026-11-07 14:43:44 ）
+
+- 命令与结果：`bash benchmarks/safety/run.sh` → **退出码 0**；复核运行 6/6 kernel 的
+  stats/safe/ablated 三模式 checksum 一致（脚本硬校验），`--stats` emitted 与实际 C 检查调用数
+  逐 kernel 一致；checks 合计 **147 emitted / 97 eliminated**，与 backend 表相同。
+- 复核数字（FULL，11 轮交错中位数）：avg **+19.23%**、worst **k_array_sum +59.03%**、
+  hotspot **k_string_scan +13.72%**；对照 backend 的 +22.28% / +54.52% / +15.85%，属运行间
+  抖动，结论一致：**§8.4.2 三项仍未达标**（目标 5%/8%/3%）。k_sieve 两轮均为负 overhead
+  （异常行，不用于判定）；上方 §4/§5 的 backend 表格与结论保留不变。
+- 同轮其它基准独立复核（均只读运行，结果文件未改）：
+  - `benchmarks/text_search/run.sh` → EXIT 0；SIMD 11.6–12.1 µs/op（21.7–22.5 GB/s），
+    vs scalar 7.2–14.4×，vs libc 0.89–0.93×，三方 agree=8000（信息性，不设门禁）。
+  - `benchmarks/code_size/run.sh` → EXIT 0 PASS；§5.4 双指标：A(C lines) 全部 ≤0.00%
+    （g_stdlib −0.45%），B(二进制) +2.64%–+2.78%（≤5% OK，≤10% 无 BLOCK）。
+  - `benchmarks/http/run.sh` → EXIT 0；keep-alive 单连接 5968.2 req/s，p50 153.2 µs /
+    p99 425.5 µs；并发 8：188.1 req/s（信息性，不设门禁；阻塞池归因同前）。
+- 复核结论：backend M2-14 的 §8.4 数据可复现（within run-to-run noise），安全检查开销仍
+  未达标；剩余差距归因/方法学修复见 §4.2，禁止引用为“达标”。
+

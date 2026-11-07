@@ -1,4 +1,4 @@
-# M1 → M2-13 交付报告 — 可运行的 Z 工具链
+# M1 → M2-14 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
@@ -18,6 +18,7 @@
 - M2-11 变更：可观测性 v1（[RFC-0012](../rfcs/rfc-0012-observability.md)）日志/指标/追踪
 - M2-12 变更：测试框架扩展（[RFC-0013](../rfcs/rfc-0013-testing-framework.md)）属性/基准/过滤/断言库
 - M2-13 变更：标准库扩展（[RFC-0014](../rfcs/rfc-0014-stdlib-expansion.md)）集合/JSON/时间/编码/随机/进程/文件
+- M2-14 变更：§8.4 守卫感知边界消除 + LICM-lite + 基准独立复核（开销目标仍未达标，已定位 A/B 方法学缺陷）
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -31,7 +32,7 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1174 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1178 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 运行时并发/通道/OS | `runtime/test_zrt_concurrency.c` | 274 checks, 0 failures |
@@ -209,6 +210,14 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   import 无 E0201。
 - 限制：fs_read 返回 str 视图、encoding/write 用 `*mut u8` 缓冲（M2 语言限制）；StrMap 线性查找；
   JSON 缓冲不深释放；无时区库/目录遍历/权限/子进程（M3）。
+
+## 4.16 M2-14 §8.4 消除增强与复核（§8.4）
+
+- codegen：守卫感知 BCE（if then/while body 的 `i < @len(x)` 事实、and 合取、偏移访问；赋值/调用/分支汇合后失效）+ LICM-lite（不可变集合 `@len` 提升）。
+- pipeline：A/B 公平性（runtime 单独编译对象，消融宏只作用于程序 TU）。
+- 实测（FULL 11 轮 + 独立复核）：avg **+19.23%**、worst **+59.03%**、hotspot **+13.72%**，目标 5%/8%/3% **均未达标**；checks 147/97（66%）。
+- **诚实归因**：kernel 热循环 check 调用为 0，safe/ablated 生成 C 逐字节相同；墙钟差异来自冷代码布局/对齐（±20%~50%、方向不稳定），非检查指令开销；方法学修复（同二进制运行时开关/强制对齐/手写 C 基线）列 M3。
+- 回归：`zig build test` rc=0（1178）、run.sh 27/27+42/42、code_size PASS、HTTP/obs/testing/stdlib_extra 不变。
 
 ## 5. 已实现 / 未实现（摘要）
 

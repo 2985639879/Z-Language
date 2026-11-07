@@ -42,7 +42,7 @@
 | §7.4 | 按需引用 | 🟡 | `pipeline` 只生成可达函数/类型（惰性代码生成）；平台专属 `z check` 矩阵与二进制体积基准 M2 |
 | §8.1–8.2 | 性能规范/文本搜索 | 🟡 | 无基准不优化规则已执行；SIMD 2–4 字节路径 + naive 参考 + 差分/基准；验收目标 5×/10–20× 待基准实测填表 |
 | §8.3 | 编译器自身算法 | 🟡 | lexer 线性扫描（SIMD 快路径 M2）、parser 错误恢复、安全检查保留；SSA/寄存器分配/增量编译 M2+ |
-| §8.4 | 安全模式与开销 | 🟡 | 检查默认不关闭、panic 冷路径零分配；**消除 pass 已实现**（BCE/溢出证明/去重/常量折叠，check 消除率 66%）+ `--stats`/`--ablate-checks`；**实测开销 avg +22.87%、最差 +33.71%、热点 +33.71%，未达 §8.4.2 目标**（见 [`safety-checks.md`](safety-checks.md)）；LICM/CheckedSlice/区间分析待 M3 |
+| §8.4 | 安全检查消除 | 🟡 | for-in/while 归纳 BCE、常量索引、切片合并、重复去重、字面量折叠、值域溢出证明、循环不变式、cold panic、**M2-14 守卫感知 BCE + LICM-lite（`if/while` 条件事实、偏移、`@len` 提升）**；消融 `--ablate-checks` 仅研究；**开销目标未达标**：实测 avg +19.2%（≤5% ✗）、worst +59.0%（≤8% ✗）、hotspot +13.7%（≤3% ✗），且 A/B 差异经复核归因为布局噪声而非检查指令开销（方法学修复见 safety-checks §4.2） |
 | §9 | 内存优化 | 🟡 | 显式分配器、Arena（Z 实现）、无隐藏全局分配器；分配速率门禁 M2 |
 | §10 | 并发与后端 | 🟡 | M2-9a 结构化并发（`scope`/`spawn`/`detach`/取消/E0710–E0714/std.sync）、M2-9b 有界通道 `Channel<T>`/`select2`/关闭/背压/取消、M2-10 HTTP 服务端（有界池+背压+超时+优雅停止）、M2-11 可观测性（结构化日志/指标 Prometheus/请求追踪，RFC-0012）；`select` 语法/异步 I/O/线程池/C10K 门禁/OTLP = M3 |
 | §11.1 | `.zui` | 🟡 | 解析/`z fmt` 大括号块式/属性顺序/`z ui dump`/`emit-z` 编译期转换；UI 运行时与 Win32 后端 M2 |
@@ -304,3 +304,11 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 - 验收：`zig build test` 全绿、`tests/run.sh` 27/27+42/42、fmt canonical、HTTP/obs/testing 门禁不变。
 - 限制：M2 语言限制导致 API 形态（fs_read 返回 str 视图、write/encoding 用 `*mut u8`）；
   StrMap 线性查找；JSON 缓冲不深释放；无时区库/目录遍历/权限/子进程（M3）。
+
+## 附 16：M2-14（2026-11-06）— §8.4 守卫感知 BCE + LICM-lite + 复核
+
+- codegen：**守卫感知边界消除**（`if (i < @len(xs))` then 分支、`while` 循环体、and 合取、`i>=c` 偏移；赋值/任意调用/分支汇合后事实失效；else/`<=`/`i+1`/调用后保持检查）；**LICM-lite**（不可变集合的 `@len` 提升到循环外，体内 mutation/调用不提升）。
+- pipeline：A/B 公平性——runtime `zrt.c` 单独编译对象（不带消融宏），safe/ablated 复用同一 runtime 对象。
+- 测量（FULL 11 轮 + stdlib 独立复核）：avg **+19.23%**、worst **k_array_sum +59.03%**、hotspot **k_string_scan +13.72%**（目标 5%/8%/3%，**均未达标**）；checks 147 emitted / 97 eliminated（66%）；三模式 checksum 一致。
+- **诚实归因**：6 个 kernel 内层热循环 check 调用为 0（历史 BCE 已消完），safe 与 ablated 的 kernel 生成 C 逐字节相同；差异来自冷代码布局/`z_main` 对齐偏移（±20%~50%、方向不稳定，k_sieve 甚至负开销），**非检查指令开销**。方法学修复（同二进制运行时开关/强制对齐/手写 C 基线）列入 M3。
+- 回归：`zig build test` rc=0（1178 项）、`tests/run.sh` 27/27+42/42、code_size PASS（C lines ≤0.45%、二进制 +2.6~2.8% <5%）、HTTP/obs/testing/stdlib_extra 门禁不变。

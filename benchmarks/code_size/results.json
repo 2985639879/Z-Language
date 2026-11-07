@@ -6,12 +6,12 @@
     "review_pct": 5.0,
     "secondary_metric": "binary_bytes"
   },
-  "generated_at": "2026-11-07T06:15:37Z",
+  "generated_at": "2026-11-07T06:43:38Z",
   "optimize": "ReleaseSafe",
   "platform": "Linux 6.12.90+deb13-amd64 (x86_64)",
   "programs": {
     "g_aggregates": {
-      "binary_bytes": 1570320,
+      "binary_bytes": 1570336,
       "c_bytes": 6327,
       "c_lines": 207,
       "monomorph": {
@@ -22,7 +22,7 @@
       }
     },
     "g_baseline": {
-      "binary_bytes": 1569112,
+      "binary_bytes": 1569128,
       "c_bytes": 3947,
       "c_lines": 150,
       "monomorph": {
@@ -44,7 +44,7 @@
       }
     },
     "g_errors": {
-      "binary_bytes": 1571208,
+      "binary_bytes": 1571224,
       "c_bytes": 8128,
       "c_lines": 289,
       "monomorph": {
@@ -66,9 +66,9 @@
       }
     },
     "g_stdlib": {
-      "binary_bytes": 1612832,
-      "c_bytes": 52789,
-      "c_lines": 1985,
+      "binary_bytes": 1611744,
+      "c_bytes": 52505,
+      "c_lines": 1976,
       "monomorph": {
         "aggregates": 0,
         "funcs": 3,

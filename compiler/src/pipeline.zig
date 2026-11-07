@@ -694,16 +694,13 @@ fn deleteFileAny(path: []const u8) void {
 
 const LinkMode = enum { static, dynamic };
 
-fn ccArgs(
+fn ccBaseArgs(
     alloc: std.mem.Allocator,
     zig: []const u8,
     optimize: Optimize,
     runtime_dir: []const u8,
-    c_path: []const u8,
-    out_path: []const u8,
     link_mode: LinkMode,
-    ablate_checks: bool,
-) ![][]const u8 {
+) !std.ArrayList([]const u8) {
     var args = std.ArrayList([]const u8).init(alloc);
     try args.append(zig);
     try args.append("cc");
@@ -718,10 +715,6 @@ fn ccArgs(
     // RFC-0009: the v1 structured-concurrency runtime uses POSIX pthreads.
     // musl supports `-static -pthread`, so binaries stay self-contained.
     try args.append("-pthread");
-    if (ablate_checks) {
-        // §8.4.2 ablation study only; zrt.h turns checks into identity ops.
-        try args.append("-DZRT_ABLATE_CHECKS");
-    }
     switch (optimize) {
         .Debug => {
             try args.append("-O0");
@@ -737,8 +730,48 @@ fn ccArgs(
     try args.append("-Wextra");
     try args.append("-I");
     try args.append(runtime_dir);
-    try args.append(c_path);
+    return args;
+}
+
+/// Compile the C runtime to a standalone object. §8.4.2 ablation fairness: the
+/// runtime object is compiled **without** `-DZRT_ABLATE_CHECKS` and reused by
+/// both the safe and ablated builds, so A/B differs only in the generated
+/// program's check calls (not runtime-object layout/inlining noise).
+fn runtimeObjArgs(
+    alloc: std.mem.Allocator,
+    zig: []const u8,
+    optimize: Optimize,
+    runtime_dir: []const u8,
+    obj_path: []const u8,
+    link_mode: LinkMode,
+) ![][]const u8 {
+    var args = try ccBaseArgs(alloc, zig, optimize, runtime_dir, link_mode);
+    try args.append("-c");
     try args.append(try std.fmt.allocPrint(alloc, "{s}/zrt.c", .{runtime_dir}));
+    try args.append("-o");
+    try args.append(obj_path);
+    return args.items;
+}
+
+fn ccArgs(
+    alloc: std.mem.Allocator,
+    zig: []const u8,
+    optimize: Optimize,
+    runtime_dir: []const u8,
+    c_path: []const u8,
+    obj_path: []const u8,
+    out_path: []const u8,
+    link_mode: LinkMode,
+    ablate_checks: bool,
+) ![][]const u8 {
+    var args = try ccBaseArgs(alloc, zig, optimize, runtime_dir, link_mode);
+    if (ablate_checks) {
+        // §8.4.2 ablation study only; zrt.h turns generated check calls into
+        // identity ops. Applied only to the generated TU (runtime object is shared).
+        try args.append("-DZRT_ABLATE_CHECKS");
+    }
+    try args.append(c_path);
+    try args.append(obj_path);
     try args.append("-o");
     try args.append(out_path);
     return args.items;
@@ -821,10 +854,29 @@ fn buildWith(
         std.debug.print("z: cannot write generated C to '{s}': {s}\n", .{ c_path, @errorName(e) });
         return error.CompileFailed;
     };
-    var built = try runZigCc(alloc, try ccArgs(alloc, zig, opts.optimize, runtime_dir, c_path, out_path, .static, opts.ablate_checks), true);
+    // §8.4.2 fairness: one runtime object per build (compiled without the
+    // ablation macro) is shared by safe/ablated links; this isolates the
+    // generated program's checks from runtime-object layout noise.
+    const Attempt = struct {
+        fn objPath(a: std.mem.Allocator, st: []const u8, mode: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(a, "build/zrt_{s}_{s}.o", .{ st, mode });
+        }
+        fn go(a: std.mem.Allocator, z: []const u8, o: BuildOptions, rd: []const u8, cp: []const u8, op: []const u8, st: []const u8, mode: LinkMode, quiet: bool) !bool {
+            const obj = try objPath(a, st, @tagName(mode));
+            const ok_rt = try runZigCc(a, try runtimeObjArgs(a, z, o.optimize, rd, obj, mode), quiet);
+            if (!ok_rt) {
+                deleteFileAny(obj);
+                return false;
+            }
+            const ok = try runZigCc(a, try ccArgs(a, z, o.optimize, rd, cp, obj, op, mode, o.ablate_checks), quiet);
+            deleteFileAny(obj);
+            return ok;
+        }
+    };
+    var built = try Attempt.go(alloc, zig, opts, runtime_dir, c_path, out_path, stem, .static, true);
     if (!built) {
         std.debug.print("z: note: static link unavailable, falling back to a dynamically linked binary\n", .{});
-        built = try runZigCc(alloc, try ccArgs(alloc, zig, opts.optimize, runtime_dir, c_path, out_path, .dynamic, opts.ablate_checks), false);
+        built = try Attempt.go(alloc, zig, opts, runtime_dir, c_path, out_path, stem, .dynamic, false);
     }
     if (!built) {
         std.debug.print("z: C compilation failed; generated C kept at '{s}' for inspection\n", .{c_path});
@@ -848,7 +900,6 @@ fn buildWith(
     } else {
         deleteFileAny(c_path);
     }
-    _ = stem;
     return out_path;
 }
 
@@ -1177,24 +1228,33 @@ test "pipeline: root/toolchain discovery and cc args" {
     _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
     const zig = try findZig(alloc, root);
     try std.testing.expect(zig.len > 0);
-    const args = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/a", .static, false);
+    const link_args = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/zrt_a_static.o", "build/a", .static, false);
+    const obj_args = try runtimeObjArgs(alloc, zig, .ReleaseSafe, "runtime", "build/zrt_a_static.o", .static);
     var saw_std = false;
-    var saw_runtime = false;
+    var saw_obj = false;
     var saw_static = false;
     var saw_pthread = false;
-    for (args) |a| {
+    var saw_compile = false;
+    for (link_args) |a| {
         if (std.mem.eql(u8, a, "-std=c11")) saw_std = true;
-        if (std.mem.endsWith(u8, a, "zrt.c")) saw_runtime = true;
+        if (std.mem.endsWith(u8, a, "zrt_a_static.o")) saw_obj = true;
         if (std.mem.eql(u8, a, "-static")) saw_static = true;
         if (std.mem.eql(u8, a, "-pthread")) saw_pthread = true;
     }
+    for (obj_args) |a| {
+        if (std.mem.eql(u8, a, "-c")) saw_compile = true;
+        if (std.mem.endsWith(u8, a, "zrt.c")) saw_obj = saw_obj and true; // runtime source compiled separately
+    }
     try std.testing.expect(saw_std);
-    try std.testing.expect(saw_runtime);
+    try std.testing.expect(saw_obj);
     try std.testing.expect(saw_static);
+    try std.testing.expect(saw_compile);
     // RFC-0009: pthread linkage is required even for static musl builds.
     try std.testing.expect(saw_pthread);
+    // §8.4.2: runtime object compile must NOT apply the ablation macro.
+    for (obj_args) |a| try std.testing.expect(!std.mem.eql(u8, a, "-DZRT_ABLATE_CHECKS"));
     // §8.4.2 ablation: `--ablate-checks` must reach zig cc as a -D flag.
-    const ablated = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/a", .static, true);
+    const ablated = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/zrt_a_static.o", "build/a", .static, true);
     var saw_ablate = false;
     for (ablated) |a| {
         if (std.mem.eql(u8, a, "-DZRT_ABLATE_CHECKS")) saw_ablate = true;

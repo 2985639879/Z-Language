@@ -328,6 +328,20 @@ const LoopIndexCtx = struct {
     bound_count: ?u64 = null,
 };
 
+/// §8.4.3.1 guard-aware BCE: path-sensitive facts valid only inside a branch
+/// (`if (i < @len(xs))` then-block / loop body when the condition holds).
+const GuardFact = struct {
+    kind: enum { below_len, lower },
+    idx_name: []const u8,
+    base_text: []const u8 = "",
+    known_len: ?usize = null,
+    lower: i128 = 0,
+    valid: bool = true,
+};
+
+/// LICM-lite: hoisted loop-invariant lengths (`@len(base)` / `base.len`).
+const LenHoist = struct { base_text: []const u8, temp: []const u8 };
+
 const DeferEntry = struct {
     scope: u32,
     code: []const u8 = "",
@@ -487,6 +501,10 @@ const Self = struct {
     loop_bases: std.ArrayList(usize),
     /// RFC-0009: active `scope { }` C handles (innermost last) for `spawn`.
     scope_vars: std.ArrayList([]const u8),
+    /// §8.4.3.1 guard-aware bounds facts (path-sensitive; see GuardFact).
+    guard_facts: std.ArrayList(GuardFact),
+    /// §8.4.3.4 LICM-lite: hoisted invariant collection lengths.
+    len_hoists: std.ArrayList(LenHoist),
     scope_seq: u32 = 0,
     tmp_seq: u32 = 0,
     indent: u32 = 0,
@@ -541,6 +559,8 @@ const Self = struct {
             .defer_stack = std.ArrayList(DeferEntry).init(alloc),
             .loop_bases = std.ArrayList(usize).init(alloc),
             .scope_vars = std.ArrayList([]const u8).init(alloc),
+            .guard_facts = std.ArrayList(GuardFact).init(alloc),
+            .len_hoists = std.ArrayList(LenHoist).init(alloc),
         };
         return self;
     }
@@ -2224,6 +2244,350 @@ const Self = struct {
         return false;
     }
 
+    // -- §8.4.3.1 guard-aware BCE + §8.4.3.4 LICM-lite ---------------------
+
+    const LenSrc = struct { base_text: []const u8, known_len: ?usize = null };
+
+    fn lenSourceOf(self: *Self, e: *const ast.Expr) ?LenSrc {
+        switch (e.*) {
+            .builtin => |b| {
+                if (!std.mem.eql(u8, b.name, "@len") or b.args.len != 1) return null;
+                const base_text = self.simpleExprCText(b.args[0]) orelse return null;
+                return .{ .base_text = base_text, .known_len = self.collectionLenOf(b.args[0]) };
+            },
+            .field => |f| {
+                if (!std.mem.eql(u8, f.name, "len")) return null;
+                const base_text = self.simpleExprCText(f.obj) orelse return null;
+                return .{ .base_text = base_text, .known_len = self.collectionLenOf(f.obj) };
+            },
+            .ident => |x| {
+                const loc = self.lookupLocal(x.name) orelse return null;
+                const bt = loc.len_base orelse return null;
+                return .{ .base_text = bt, .known_len = loc.len_count };
+            },
+            else => return null,
+        }
+    }
+
+    /// Record bounds facts from a branch/loop condition (`and` conjunction only:
+    /// every conjunct must hold for the then-branch).
+    fn addGuardFacts(self: *Self, cond: *const ast.Expr) !void {
+        switch (cond.*) {
+            .binary => |b| switch (b.op) {
+                .and_ => {
+                    try self.addGuardFacts(b.lhs);
+                    try self.addGuardFacts(b.rhs);
+                },
+                .lt => {
+                    const id = switch (b.lhs.*) {
+                        .ident => |x| x,
+                        else => return,
+                    };
+                    const loc = self.lookupLocal(id.name) orelse return;
+                    if (!isIntLike(loc.ty)) return;
+                    if (self.lenSourceOf(b.rhs)) |src| {
+                        try self.guard_facts.append(.{ .kind = .below_len, .idx_name = id.name, .base_text = src.base_text, .known_len = src.known_len });
+                    }
+                    if (loc.rmin) |lo| {
+                        if (lo > 0) try self.guard_facts.append(.{ .kind = .lower, .idx_name = id.name, .lower = lo });
+                    }
+                },
+                .gt, .ge => {
+                    // `@len(base) > i` / `@len(base) >= i+?` — only strict `>` gives i < len.
+                    if (b.op == .gt) {
+                        if (self.lenSourceOf(b.lhs)) |src| {
+                            const id = switch (b.rhs.*) {
+                                .ident => |x| x,
+                                else => null,
+                            };
+                            if (id) |x| {
+                                const loc = self.lookupLocal(x.name) orelse return;
+                                if (isIntLike(loc.ty)) {
+                                    try self.guard_facts.append(.{ .kind = .below_len, .idx_name = x.name, .base_text = src.base_text, .known_len = src.known_len });
+                                }
+                            }
+                        }
+                    }
+                    // `i >= c` / `i > c`: explicit lower bound for offset indexing.
+                    const id2 = switch (b.lhs.*) {
+                        .ident => |x| x,
+                        else => return,
+                    };
+                    const loc2 = self.lookupLocal(id2.name) orelse return;
+                    if (!isIntLike(loc2.ty)) return;
+                    if (self.constIntValue(b.rhs)) |v| {
+                        const lower = if (b.op == .ge) v else v + 1;
+                        if (lower > 0) try self.guard_facts.append(.{ .kind = .lower, .idx_name = id2.name, .lower = lower });
+                    }
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    fn truncateGuardFacts(self: *Self, save: usize) void {
+        while (self.guard_facts.items.len > save) _ = self.guard_facts.pop();
+    }
+
+    fn invalidateGuardFacts(self: *Self, root: []const u8) void {
+        for (self.guard_facts.items) |*f| {
+            if (std.mem.eql(u8, f.idx_name, root) or (f.base_text.len != 0 and std.mem.eql(u8, f.base_text, root))) {
+                f.valid = false;
+            }
+        }
+    }
+
+    fn invalidateAllGuardFacts(self: *Self) void {
+        for (self.guard_facts.items) |*f| f.valid = false;
+    }
+
+    /// `base[idx]` is provably in bounds under an active guard fact.
+    fn guardIndexSafe(self: *Self, base_text: []const u8, idx_expr: *const ast.Expr) bool {
+        const key = self.indexOffset(idx_expr) orelse return false;
+        var below = false;
+        var lower: ?i128 = null;
+        for (self.guard_facts.items) |f| {
+            if (!f.valid) continue;
+            if (!std.mem.eql(u8, f.idx_name, key.name)) continue;
+            switch (f.kind) {
+                .below_len => if (std.mem.eql(u8, f.base_text, base_text)) {
+                    below = true;
+                },
+                .lower => lower = if (lower) |l| @max(l, f.lower) else f.lower,
+            }
+        }
+        if (!below) return false;
+        if (key.off > 0) return false;
+        if (key.off < 0) {
+            const need = -key.off;
+            const lo = lower orelse return false;
+            if (lo < need) return false;
+        }
+        return true;
+    }
+
+    fn lenHoistFor(self: *Self, base_text: []const u8) ?[]const u8 {
+        var i = self.len_hoists.items.len;
+        while (i > 0) {
+            i -= 1;
+            const h = self.len_hoists.items[i];
+            if (std.mem.eql(u8, h.base_text, base_text)) return h.temp;
+        }
+        return null;
+    }
+
+    /// Is `base` a loop-invariant length source safe to hoist? Only immutable
+    /// locals / consts, with no assignment to the root inside the loop body.
+    fn hoistableLenBase(self: *Self, base_ast: *const ast.Expr, body: *const ast.Block) ?[]const u8 {
+        const name = switch (base_ast.*) {
+            .ident => |x| x.name,
+            else => return null,
+        };
+        if (self.resolveConst(self.cur_module, name) != null) {
+            return self.simpleExprCText(base_ast);
+        }
+        const loc = self.lookupLocal(name) orelse return null;
+        if (loc.mutable) return null;
+        // Conservative: no call (may mutate through &mut/methods) and no
+        // assignment whose root is the base inside the loop body.
+        if (self.blockHasCallOrRootAssign(body, name)) return null;
+        return self.simpleExprCText(base_ast);
+    }
+
+    fn lenTextOfBase(self: *Self, base_ast: *const ast.Expr) ![]const u8 {
+        const base = self.simpleExprCText(base_ast) orelse return error.Skip;
+        // Resolve the length from the base expression's static type.
+        const bv_ty: Ty = switch (base_ast.*) {
+            .ident => |x| if (self.lookupLocal(x.name)) |l| l.ty else if (self.resolveConst(self.cur_module, x.name)) |c| (c.ty orelse Ty.unknown) else Ty.unknown,
+            else => Ty.unknown,
+        };
+        return switch (bv_ty) {
+            .array => |a| try self.fmt("{d}", .{a.len}),
+            .str, .slice => try self.fmt("({s}).len", .{base}),
+            else => try self.fmt("({s}).len", .{base}),
+        };
+    }
+
+    /// Emit loop-invariant `@len(base)` / `base.len` temporaries for a while
+    /// condition when the base is immutable and not mutated in the body.
+    fn hoistLoopLengths(self: *Self, buf: *Buf, cond: *const ast.Expr, body: *const ast.Block) !void {
+        var bases = std.ArrayList(*const ast.Expr).init(self.alloc);
+        try self.collectLenBases(cond, &bases);
+        for (bases.items) |base_ast| {
+            const base_text = self.hoistableLenBase(base_ast, body) orelse continue;
+            if (self.lenHoistFor(base_text) != null) continue;
+            // Static arrays already have compile-time constant lengths.
+            const bty: Ty = switch (base_ast.*) {
+                .ident => |x| if (self.lookupLocal(x.name)) |l| l.ty else if (self.resolveConst(self.cur_module, x.name)) |c| (c.ty orelse Ty.unknown) else Ty.unknown,
+                else => Ty.unknown,
+            };
+            if (bty == .array) continue;
+            self.scope_seq += 1;
+            const temp = try self.fmt("z_len_{d}", .{self.scope_seq});
+            const len_text = self.lenTextOfBase(base_ast) catch continue;
+            try self.line(buf, "size_t {s} = (size_t)({s});", .{ temp, len_text });
+            try self.len_hoists.append(.{ .base_text = base_text, .temp = temp });
+        }
+    }
+
+    fn exprHasCall(self: *Self, e: *const ast.Expr) bool {
+        return switch (e.*) {
+            .call => true,
+            .binary => |b| self.exprHasCall(b.lhs) or self.exprHasCall(b.rhs),
+            .unary => |u| self.exprHasCall(u.operand),
+            .cast => |c| self.exprHasCall(c.operand),
+            .field => |f| self.exprHasCall(f.obj),
+            .index => |x| self.exprHasCall(x.obj) or self.exprHasCall(x.index),
+            .slice_expr => |x| self.exprHasCall(x.obj) or (if (x.start) |s| self.exprHasCall(s) else false) or (if (x.end) |en| self.exprHasCall(en) else false),
+            .try_expr => |x| self.exprHasCall(x.operand),
+            .try_block => |x| self.blockHasAnyCall(x.block),
+            .catch_expr => |x| self.exprHasCall(x.operand) or self.exprHasCall(x.handler),
+            .orelse_expr => |x| self.exprHasCall(x.operand) or self.exprHasCall(x.fallback),
+            .unwrap => |x| self.exprHasCall(x.operand),
+            .enum_lit => |x| if (x.payload) |pl| self.exprHasCall(pl) else false,
+            .struct_init => |x| blk: {
+                for (x.fields) |f| if (self.exprHasCall(f.value)) break :blk true;
+                break :blk false;
+            },
+            .array_lit => |x| blk: {
+                for (x.elems) |el| if (self.exprHasCall(el)) break :blk true;
+                break :blk false;
+            },
+            .builtin => |x| blk: {
+                for (x.args) |a| if (self.exprHasCall(a)) break :blk true;
+                break :blk false;
+            },
+            .if_expr => |x| blk: {
+                for (x.branches) |br| {
+                    if (self.exprHasCall(br.cond) or self.blockHasAnyCall(br.then)) break :blk true;
+                }
+                if (x.else_block) |eb| break :blk self.blockHasAnyCall(eb);
+                break :blk false;
+            },
+            .match_expr => |x| blk: {
+                if (self.exprHasCall(x.subject)) break :blk true;
+                for (x.arms) |arm| if (self.blockHasAnyCall(arm.body)) break :blk true;
+                break :blk false;
+            },
+            .block => |b| self.blockHasAnyCall(b),
+            .unsafe_block => |x| self.blockHasAnyCall(x.block),
+            .scope_block => |x| self.blockHasAnyCall(x.body),
+            else => false,
+        };
+    }
+
+    fn blockHasAnyCall(self: *Self, b: *const ast.Block) bool {
+        for (b.stmts) |st| if (self.stmtHasAnyCall(st)) return true;
+        if (b.tail) |t| return self.exprHasCall(t);
+        return false;
+    }
+
+    fn stmtHasAnyCall(self: *Self, st: *const ast.Stmt) bool {
+        switch (st.*) {
+            .let_decl => |x| if (x.init) |i| return self.exprHasCall(i),
+            .expr_stmt => |x| return self.exprHasCall(x.expr),
+            .assign => |x| return self.exprHasCall(x.target) or self.exprHasCall(x.value),
+            .return_stmt => |x| if (x.value) |v| return self.exprHasCall(v),
+            .while_stmt => |x| return self.exprHasCall(x.cond) or self.blockHasAnyCall(x.body),
+            .for_stmt => |x| return self.exprHasCall(x.iter) or self.blockHasAnyCall(x.body),
+            .block_stmt => |x| return self.blockHasAnyCall(x.block),
+            .defer_stmt => |x| return self.stmtHasAnyCall(x.body),
+            .spawn_stmt => |x| return self.exprHasCall(x.callee),
+            .break_stmt, .continue_stmt => {},
+        }
+        return false;
+    }
+
+    fn exprAssignsRoot(self: *Self, e: *const ast.Expr, name: []const u8) bool {
+        switch (e.*) {
+            .if_expr => |x| {
+                for (x.branches) |br| {
+                    if (self.exprAssignsRoot(br.cond, name) or self.blockAssignsRoot(br.then, name)) return true;
+                }
+                if (x.else_block) |eb| return self.blockAssignsRoot(eb, name);
+            },
+            .match_expr => |x| {
+                if (self.exprAssignsRoot(x.subject, name)) return true;
+                for (x.arms) |arm| if (self.blockAssignsRoot(arm.body, name)) return true;
+            },
+            .block => |b| return self.blockAssignsRoot(b, name),
+            .unsafe_block => |x| return self.blockAssignsRoot(x.block, name),
+            .scope_block => |x| return self.blockAssignsRoot(x.body, name),
+            .call => |c| {
+                for (c.args) |a| if (self.exprAssignsRoot(a, name)) return true;
+            },
+            .builtin => |x| {
+                for (x.args) |a| if (self.exprAssignsRoot(a, name)) return true;
+            },
+            .binary => |b| return self.exprAssignsRoot(b.lhs, name) or self.exprAssignsRoot(b.rhs, name),
+            .unary => |u| return self.exprAssignsRoot(u.operand, name),
+            .cast => |c| return self.exprAssignsRoot(c.operand, name),
+            .field => |f| return self.exprAssignsRoot(f.obj, name),
+            .index => |x| return self.exprAssignsRoot(x.obj, name) or self.exprAssignsRoot(x.index, name),
+            else => return false,
+        }
+        return false;
+    }
+
+    fn blockAssignsRoot(self: *Self, b: *const ast.Block, name: []const u8) bool {
+        for (b.stmts) |st| if (self.stmtAssignsRoot(st, name)) return true;
+        if (b.tail) |t| return self.exprAssignsRoot(t, name);
+        return false;
+    }
+
+    fn stmtAssignsRoot(self: *Self, st: *const ast.Stmt, name: []const u8) bool {
+        switch (st.*) {
+            .assign => |x| {
+                if (self.rootLocalName(x.target)) |r| if (std.mem.eql(u8, r, name)) return true;
+                return self.exprAssignsRoot(x.target, name) or self.exprAssignsRoot(x.value, name);
+            },
+            .let_decl => |x| if (x.init) |i| return self.exprAssignsRoot(i, name),
+            .expr_stmt => |x| return self.exprAssignsRoot(x.expr, name),
+            .return_stmt => |x| if (x.value) |v| return self.exprAssignsRoot(v, name),
+            .while_stmt => |x| return self.exprAssignsRoot(x.cond, name) or self.blockAssignsRoot(x.body, name),
+            .for_stmt => |x| return self.exprAssignsRoot(x.iter, name) or self.blockAssignsRoot(x.body, name),
+            .block_stmt => |x| return self.blockAssignsRoot(x.block, name),
+            .defer_stmt => |x| return self.stmtAssignsRoot(x.body, name),
+            .spawn_stmt => |x| return self.exprAssignsRoot(x.callee, name),
+            .break_stmt, .continue_stmt => {},
+        }
+        return false;
+    }
+
+    fn blockHasCallOrRootAssign(self: *Self, b: *const ast.Block, name: []const u8) bool {
+        return self.blockHasAnyCall(b) or self.blockAssignsRoot(b, name);
+    }
+
+    fn collectLenBases(self: *Self, e: *const ast.Expr, out: *std.ArrayList(*const ast.Expr)) !void {
+        switch (e.*) {
+            .builtin => |b| {
+                if (std.mem.eql(u8, b.name, "@len") and b.args.len == 1) try out.append(b.args[0]);
+                for (b.args) |a| try self.collectLenBases(a, out);
+            },
+            .field => |f| {
+                if (std.mem.eql(u8, f.name, "len")) try out.append(f.obj);
+                try self.collectLenBases(f.obj, out);
+            },
+            .binary => |b| {
+                try self.collectLenBases(b.lhs, out);
+                try self.collectLenBases(b.rhs, out);
+            },
+            .unary => |u| try self.collectLenBases(u.operand, out),
+            .cast => |c| try self.collectLenBases(c.operand, out),
+            .call => |c| {
+                try self.collectLenBases(c.callee, out);
+                for (c.args) |a| try self.collectLenBases(a, out);
+            },
+            .index => |x| {
+                try self.collectLenBases(x.obj, out);
+                try self.collectLenBases(x.index, out);
+            },
+            .if_expr => |x| for (x.branches) |br| try self.collectLenBases(br.cond, out),
+            else => {},
+        }
+    }
+
     fn fieldOf(self: *Self, agg: *AggInfo, name: []const u8) ?FieldC {
         _ = self;
         for (agg.fields) |f| {
@@ -3591,6 +3955,9 @@ const Self = struct {
         switch (obj_ty) {
             .str, .slice => {
                 if (std.mem.eql(u8, name, "len")) {
+                    if (self.lenHoistFor(objv.text)) |temp| {
+                        return .{ .text = temp, .ty = usizeTy(), .known_len = objv.known_len };
+                    }
                     return .{ .text = try self.fmt("(({s}).len)", .{objv.text}), .ty = usizeTy() };
                 }
                 if (std.mem.eql(u8, name, "ptr")) {
@@ -3689,9 +4056,14 @@ const Self = struct {
     fn indexRaw(self: *Self, buf: *Buf, e: *const ast.Expr, objv: Val, idv: Val, idx: *const ast.Expr) !Val {
         switch (objv.ty) {
             .str => {
+                const elem_ty = Ty{ .int = .{ .bits = 8, .signed = false } };
+                // §8.4.3.1 guard-aware BCE: `if (i < @len(s)) s[i]`.
+                if (objv.stable and self.guardIndexSafe(objv.text, idx)) {
+                    self.countElimIter();
+                    return .{ .text = try self.fmt("({s}).ptr[{s}]", .{ objv.text, idv.text }), .ty = elem_ty, .lvalue = true };
+                }
                 const tmpv = try self.tmp("z_s");
                 try self.line(buf, "zstr {s} = {s};", .{ tmpv, objv.text });
-                const elem_ty = Ty{ .int = .{ .bits = 8, .signed = false } };
                 // §8.4.3.4: induction variable bounded by this base's length.
                 if (self.loopIndexSafe(objv.text, idx, objv.ty, objv.known_len)) {
                     self.countElimIter();
@@ -3724,6 +4096,10 @@ const Self = struct {
                 };
             },
             .slice => |elem| {
+                if (objv.stable and self.guardIndexSafe(objv.text, idx)) {
+                    self.countElimIter();
+                    return .{ .text = try self.fmt("({s}).ptr[{s}]", .{ objv.text, idv.text }), .ty = elem.*, .lvalue = true };
+                }
                 const stc = try self.cType(objv.ty);
                 const tmpv = try self.tmp("z_sl");
                 try self.line(buf, "{s} {s} = {s};", .{ stc, tmpv, objv.text });
@@ -3757,6 +4133,10 @@ const Self = struct {
                 };
             },
             .array => |a| {
+                if (objv.stable and self.guardIndexSafe(objv.text, idx)) {
+                    self.countElimIter();
+                    return .{ .text = try self.fmt("({s}).d[{s}]", .{ objv.text, idv.text }), .ty = a.elem.*, .lvalue = true };
+                }
                 const atc = try self.cType(objv.ty);
                 var base: []const u8 = undefined;
                 if (objv.stable) {
@@ -4726,7 +5106,11 @@ const Self = struct {
             try self.raw(buf, cb.items);
             try self.line(buf, "if ({s}) {{", .{cv.text});
             self.indent += 1;
+            // §8.4.3.1: bounds facts from the condition hold in the then-branch.
+            const gsave = self.guard_facts.items.len;
+            try self.addGuardFacts(br.cond);
             try self.blockScoped(buf, br.then, rty, false, slot);
+            self.truncateGuardFacts(gsave);
             self.indent -= 1;
             try self.line(buf, "}}", .{});
         }
@@ -4931,6 +5315,8 @@ const Self = struct {
     }
 
     fn callExpr(self: *Self, buf: *Buf, call_expr: *const ast.Expr, callee: *const ast.Expr, args: []const *ast.Expr) !Val {
+        // §8.4.3.1 safety: an unknown call may mutate any base; drop guard facts.
+        self.invalidateAllGuardFacts();
         // RFC-0004: monomorphized call sites are keyed by the call expression;
         // resolve them through `fn_sigs` by mangled name instead of source name.
         if (self.program) |p| {
@@ -5151,6 +5537,11 @@ const Self = struct {
         if (std.mem.eql(u8, name, "@len")) {
             if (args.len != 1) return self.cgErr("E0901", span, "codegen: @len takes 1 argument", .{});
             const v = try self.expr(buf, args[0], null);
+            if (self.lenHoistFor(v.text)) |temp| {
+                var hv = Val{ .text = temp, .ty = usizeTy(), .known_len = v.known_len };
+                if (v.known_len) |n| hv.known = @intCast(n);
+                return hv;
+            }
             switch (v.ty) {
                 .array => |a| return .{ .text = try self.fmt("((size_t){d})", .{a.len}), .ty = usizeTy() },
                 .many_ptr => return self.cgErr("E0901", span, "codegen: @len on a many-pointer is not supported in M1", .{}),
@@ -5463,6 +5854,7 @@ const Self = struct {
                 const raw_val = try self.expr(buf, x.value, if (isUnknown(target.ty)) null else target.ty);
                 const val = try self.coerce(raw_val, target.ty);
                 const root = self.rootLocalName(x.target);
+                if (root) |nm| self.invalidateGuardFacts(nm);
                 if (x.op == .assign) {
                     try self.line(buf, "{s} = {s};", .{ target.text, val.text });
                     if (root) |nm| {
@@ -5545,6 +5937,13 @@ const Self = struct {
                 // §8.4.3.2/4: widen field ranges for values mutated in the loop
                 // to a fixed point that covers all iterations.
                 if (induction != null) try self.refineLoopInvariants(x.body);
+                // §8.4.3.4 LICM-lite: hoist invariant collection lengths.
+                const hoist_save = self.len_hoists.items.len;
+                try self.hoistLoopLengths(buf, x.cond, x.body);
+                // §8.4.3.1: condition facts hold in the loop body (and for the
+                // right-hand conjuncts of an `and` condition).
+                const gsave = self.guard_facts.items.len;
+                try self.addGuardFacts(x.cond);
                 var cb = Buf.init(self.alloc);
                 const cv = try self.expr(&cb, x.cond, Ty.bool_);
                 if (cb.items.len == 0) {
@@ -5563,6 +5962,8 @@ const Self = struct {
                 _ = self.loop_bases.pop();
                 self.loop_depth -= 1;
                 self.indent -= 1;
+                self.truncateGuardFacts(gsave);
+                while (self.len_hoists.items.len > hoist_save) _ = self.len_hoists.pop();
                 if (induction != null) _ = self.loop_indices.pop();
                 try self.line(buf, "}}", .{});
             },
@@ -6411,6 +6812,12 @@ const TestBuilder = struct {
     fn funcTyRef(self: *TestBuilder, params: []const *ast.TypeRef, ret: ?*ast.TypeRef) *ast.TypeRef {
         const p = self.alloc.create(ast.TypeRef) catch unreachable;
         p.* = .{ .func = .{ .params = params, .ret = ret } };
+        return p;
+    }
+
+    fn sliceTy(self: *TestBuilder, elem: *ast.TypeRef) *ast.TypeRef {
+        const p = self.alloc.create(ast.TypeRef) catch unreachable;
+        p.* = .{ .slice = elem };
         return p;
     }
 
@@ -8917,5 +9324,213 @@ test "codegen: E!T error returns zero-initialize aggregate payloads (.val = {0})
     try testing.expect(std.mem.indexOf(u8, c, "(ze_str){ .err = z_rv") != null);
     try testing.expect(std.mem.indexOf(u8, c, ".val = 0 };") == null);
     try testing.expectEqual(@as(usize, 4), std.mem.count(u8, c, ".val = {0} };"));
-    try t.compileRun(c, "");
+    try t.compileRunFiles(c, "", &[_][]const u8{"void probe(void) {}"});
+}
+
+
+fn testRegion(c: []const u8, marker: []const u8) ?[]const u8 {
+    const start = std.mem.indexOf(u8, c, marker) orelse return null;
+    const rest = c[start..];
+    const end = std.mem.indexOf(u8, rest, "\n}\n") orelse return null;
+    return rest[0 .. end + 2];
+}
+
+test "codegen: §8.4 guard-aware BCE — then-branch facts, negatives, invalidation" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const i32t = t.namedTy("i32");
+    const uszt = t.namedTy("usize");
+    const sl = t.sliceTy(i32t);
+    const xs = t.ident("xs");
+    const i_var = t.ident("i");
+    const len_xs = t.builtin("@len", &[_]*ast.Expr{t.ident("xs")});
+    const probe = t.fnDeclPtr("probe", &[_]ast.Param{}, null, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    probe.is_extern = true;
+    probe.body = null;
+
+    // fn guarded(xs: []i32, i: usize) -> i32 { if (i < @len(xs)) { return xs[i]; } return -1; }
+    const guarded = t.fnDeclPtr("guarded", &[_]ast.Param{
+        .{ .name = "xs", .ty = sl, .span = .{} },
+        .{ .name = "i", .ty = uszt, .span = .{} },
+    }, i32t, t.block(&[_]*ast.Stmt{
+        t.exprStmt(t.e(.{ .if_expr = @constCast(&ast.IfExpr{
+            .branches = &[_]ast.IfExpr.Branch{.{
+                .cond = t.binary(.lt, i_var, len_xs),
+                .capture = null,
+                .then = t.block(&[_]*ast.Stmt{t.retStmt(t.index(xs, i_var))}, null),
+            }},
+            .else_block = null,
+            .span = .{},
+        }) })),
+        t.retStmt(t.e(.{ .unary = .{ .op = .neg, .operand = t.intLit("1"), .span = .{} } })),
+    }, null), &[_][]const u8{});
+
+    // fn outside(xs: []i32, i: usize) -> i32 { return xs[i]; }
+    const outside = t.fnDeclPtr("outside", &[_]ast.Param{
+        .{ .name = "xs", .ty = sl, .span = .{} },
+        .{ .name = "i", .ty = uszt, .span = .{} },
+    }, i32t, t.block(&[_]*ast.Stmt{t.retStmt(t.index(xs, i_var))}, null), &[_][]const u8{});
+
+    // fn else_side: else branch must keep the check.
+    const else_side = t.fnDeclPtr("else_side", &[_]ast.Param{
+        .{ .name = "xs", .ty = sl, .span = .{} },
+        .{ .name = "i", .ty = uszt, .span = .{} },
+    }, i32t, t.block(&[_]*ast.Stmt{
+        t.exprStmt(t.e(.{ .if_expr = @constCast(&ast.IfExpr{
+            .branches = &[_]ast.IfExpr.Branch{.{
+                .cond = t.binary(.lt, i_var, len_xs),
+                .capture = null,
+                .then = t.block(&[_]*ast.Stmt{t.retStmt(t.intLit("0"))}, null),
+            }},
+            .else_block = t.block(&[_]*ast.Stmt{t.retStmt(t.index(xs, i_var))}, null),
+            .span = .{},
+        }) })),
+        t.retStmt(t.e(.{ .unary = .{ .op = .neg, .operand = t.intLit("1"), .span = .{} } })),
+    }, null), &[_][]const u8{});
+
+    // fn le_side: `i <= len` does not prove i < len -> keep check.
+    const le_side = t.fnDeclPtr("le_side", &[_]ast.Param{
+        .{ .name = "xs", .ty = sl, .span = .{} },
+        .{ .name = "i", .ty = uszt, .span = .{} },
+    }, i32t, t.block(&[_]*ast.Stmt{
+        t.exprStmt(t.e(.{ .if_expr = @constCast(&ast.IfExpr{
+            .branches = &[_]ast.IfExpr.Branch{.{
+                .cond = t.binary(.le, i_var, len_xs),
+                .capture = null,
+                .then = t.block(&[_]*ast.Stmt{t.retStmt(t.index(xs, i_var))}, null),
+            }},
+            .else_block = null,
+            .span = .{},
+        }) })),
+        t.retStmt(t.e(.{ .unary = .{ .op = .neg, .operand = t.intLit("1"), .span = .{} } })),
+    }, null), &[_][]const u8{});
+
+    // fn offset_after_guard: `xs[i+1]` is NOT covered by `i < len`.
+    const offset_after_guard = t.fnDeclPtr("offset_after_guard", &[_]ast.Param{
+        .{ .name = "xs", .ty = sl, .span = .{} },
+        .{ .name = "i", .ty = uszt, .span = .{} },
+    }, i32t, t.block(&[_]*ast.Stmt{
+        t.exprStmt(t.e(.{ .if_expr = @constCast(&ast.IfExpr{
+            .branches = &[_]ast.IfExpr.Branch{.{
+                .cond = t.binary(.lt, i_var, len_xs),
+                .capture = null,
+                .then = t.block(&[_]*ast.Stmt{t.retStmt(t.index(xs, t.binary(.add, i_var, t.intLit("1"))))}, null),
+            }},
+            .else_block = null,
+            .span = .{},
+        }) })),
+        t.retStmt(t.e(.{ .unary = .{ .op = .neg, .operand = t.intLit("1"), .span = .{} } })),
+    }, null), &[_][]const u8{});
+
+    // fn after_call: an unknown call may mutate xs -> fact invalidated.
+    const after_call = t.fnDeclPtr("after_call", &[_]ast.Param{
+        .{ .name = "xs", .ty = sl, .span = .{} },
+        .{ .name = "i", .ty = uszt, .span = .{} },
+    }, i32t, t.block(&[_]*ast.Stmt{
+        t.exprStmt(t.e(.{ .if_expr = @constCast(&ast.IfExpr{
+            .branches = &[_]ast.IfExpr.Branch{.{
+                .cond = t.binary(.lt, i_var, len_xs),
+                .capture = null,
+                .then = t.block(&[_]*ast.Stmt{
+                    t.exprStmt(t.call(t.ident("probe"), &[_]*ast.Expr{})),
+                    t.retStmt(t.index(xs, i_var)),
+                }, null),
+            }},
+            .else_block = null,
+            .span = .{},
+        }) })),
+        t.retStmt(t.e(.{ .unary = .{ .op = .neg, .operand = t.intLit("1"), .span = .{} } })),
+    }, null), &[_][]const u8{});
+
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")),
+        t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    const c = try t.emitProgram(t.file(&[_]ast.Item{
+        .{ .fn_decl = probe },
+        .{ .fn_decl = guarded },
+        .{ .fn_decl = outside },
+        .{ .fn_decl = else_side },
+        .{ .fn_decl = le_side },
+        .{ .fn_decl = offset_after_guard },
+        .{ .fn_decl = after_call },
+        .{ .fn_decl = main },
+    }));
+    const guarded_r = testRegion(c, "int32_t z_guarded(zs_int32_t xs, size_t i) {") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, guarded_r, "zrt_check_index") == null);
+    try testing.expect(std.mem.indexOf(u8, guarded_r, "(xs).ptr[i]") != null);
+    for ([_][]const u8{
+        "int32_t z_outside(zs_int32_t xs, size_t i) {",
+        "int32_t z_else_side(zs_int32_t xs, size_t i) {",
+        "int32_t z_le_side(zs_int32_t xs, size_t i) {",
+        "int32_t z_offset_after_guard(zs_int32_t xs, size_t i) {",
+        "int32_t z_after_call(zs_int32_t xs, size_t i) {",
+    }) |marker| {
+        const r = testRegion(c, marker) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.indexOf(u8, r, "zrt_check_index") != null);
+    }
+    // Generated C must still compile cleanly (-Werror).
+    try t.compileRunFiles(c, "", &[_][]const u8{"void probe(void) {}"});
+}
+
+test "codegen: §8.4 LICM-lite — invariant @len hoisted out of loops (and not when mutated/called)" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const i32t = t.namedTy("i32");
+    const uszt = t.namedTy("usize");
+    const sl = t.sliceTy(i32t);
+    const xs = t.ident("xs");
+    const i_var = t.ident("i");
+    const len_xs = t.builtin("@len", &[_]*ast.Expr{t.ident("xs")});
+    const probe = t.fnDeclPtr("probe", &[_]ast.Param{}, null, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    probe.is_extern = true;
+    probe.body = null;
+
+    // fn sum(xs: []i32) -> i32 { var i=0; var s=0; while (i<@len(xs)) { s += xs[i]; i += 1; } return s; }
+    const sum = t.fnDeclPtr("sum", &[_]ast.Param{.{ .name = "xs", .ty = sl, .span = .{} }}, i32t,
+        t.block(&[_]*ast.Stmt{
+            t.letStmt("i", uszt, t.intLit("0"), true),
+            t.letStmt("s", i32t, t.intLit("0"), true),
+            t.whileStmt(t.binary(.lt, i_var, len_xs), t.block(&[_]*ast.Stmt{
+                t.assignStmt(t.ident("s"), .add, t.index(xs, i_var)),
+                t.assignStmt(i_var, .add, t.intLit("1")),
+            }, null)),
+            t.retStmt(t.ident("s")),
+        }, null), &[_][]const u8{});
+    // fn mutable_loop(mut xs: []i32): element write in body -> do not hoist.
+    const mut_loop = t.fnDeclPtr("mut_loop", &[_]ast.Param{.{ .name = "xs", .ty = sl, .span = .{} }}, null,
+        t.block(&[_]*ast.Stmt{
+            t.letStmt("i", uszt, t.intLit("0"), true),
+            t.whileStmt(t.binary(.lt, i_var, len_xs), t.block(&[_]*ast.Stmt{
+                t.assignStmt(t.index(xs, i_var), .assign, t.intLit("0")),
+                t.assignStmt(i_var, .add, t.intLit("1")),
+            }, null)),
+        }, null), &[_][]const u8{});
+    // fn called_loop: unknown call in body -> do not hoist.
+    const called_loop = t.fnDeclPtr("called_loop", &[_]ast.Param{.{ .name = "xs", .ty = sl, .span = .{} }}, null,
+        t.block(&[_]*ast.Stmt{
+            t.letStmt("i", uszt, t.intLit("0"), true),
+            t.whileStmt(t.binary(.lt, i_var, len_xs), t.block(&[_]*ast.Stmt{
+                t.exprStmt(t.call(t.ident("probe"), &[_]*ast.Expr{})),
+                t.assignStmt(i_var, .add, t.intLit("1")),
+            }, null)),
+        }, null), &[_][]const u8{});
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")), t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    const c = try t.emitProgram(t.file(&[_]ast.Item{
+        .{ .fn_decl = probe },
+        .{ .fn_decl = sum },
+        .{ .fn_decl = mut_loop },
+        .{ .fn_decl = called_loop },
+        .{ .fn_decl = main },
+    }));
+    const sum_r = testRegion(c, "int32_t z_sum(zs_int32_t xs) {") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, sum_r, "size_t z_len_") != null);
+    try testing.expect(std.mem.indexOf(u8, sum_r, "while ((i) < (z_len_") != null);
+    // Mutating/calling loops keep length reads in the condition (no hoist).
+    for ([_][]const u8{ "void z_mut_loop(zs_int32_t xs) {", "void z_called_loop(zs_int32_t xs) {" }) |marker| {
+        const r = testRegion(c, marker) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.indexOf(u8, r, "size_t z_len_") == null);
+        try testing.expect(std.mem.indexOf(u8, r, "while ((i) < (((size_t)(xs).len)))") != null);
+    }
+    try t.compileRunFiles(c, "", &[_][]const u8{"void probe(void) {}"});
 }
