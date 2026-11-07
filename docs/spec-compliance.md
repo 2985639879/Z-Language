@@ -42,7 +42,7 @@
 | §7.4 | 按需引用 | 🟡 | `pipeline` 只生成可达函数/类型（惰性代码生成）；平台专属 `z check` 矩阵与二进制体积基准 M2 |
 | §8.1–8.2 | 性能规范/文本搜索 | 🟡 | 无基准不优化规则已执行；SIMD 2–4 字节路径 + naive 参考 + 差分/基准；验收目标 5×/10–20× 待基准实测填表 |
 | §8.3 | 编译器自身算法 | 🟡 | lexer 线性扫描（SIMD 快路径 M2）、parser 错误恢复、安全检查保留；SSA/寄存器分配/增量编译 M2+ |
-| §8.4 | 安全检查消除 | 🟡 | for-in/while 归纳 BCE、常量索引、切片合并、重复去重、字面量折叠、值域溢出证明、循环不变式、cold panic、**M2-14 守卫感知 BCE + LICM-lite（`if/while` 条件事实、偏移、`@len` 提升）**；消融 `--ablate-checks` 仅研究；**M2-18 方法学 v3（锚点等价修复）后**：avg **+8.28%**（≤5% ✗）、worst **k_sieve +40.56%**（≤8% ✗）、hotspot k_string_scan **+0.63%**（≤3% ✓ 达标）；k_sieve 暴露为真实剩余检查开销（safe↔ablated 差距，ablated≈hand）。M2-17 旧数据：avg +5.85%/worst +20.33%/hotspot +8.03%（当时手写 C 锚点不等价，matrix/string 差异含锚点/展开偏差）：M2-15 avg +22.24% → M2-16 +10.88% → **M2-17 avg +5.85%**（≤5% ✗）、worst +20.33%（≤8% ✗）、hotspot k_string_scan +8.03%（≤3% ✗）；struct 已达标（−1.26%）；matrix/string 剩余 gap 经 safe↔ablated 对照（+2.5pp/+0.6pp）归因为 clang 对生成 C 的循环形态差异而非检查开销（见 safety-checks §9）；剩余优化 M3 |
+| §8.4 | 安全检查消除 | 🟡 | for-in/while 归纳 BCE、常量索引、切片合并、重复去重、字面量折叠、值域溢出证明、循环不变式、cold panic、**M2-14 守卫感知 BCE + LICM-lite（`if/while` 条件事实、偏移、`@len` 提升）**；消融 `--ablate-checks` 仅研究；**M2-20 检查消除完成 + M2-22 方法学 v4 最终判定**：avg **+8.24%–+8.86%**（≤5% ✗）、worst k_sieve **+37.17%–+40.67%**（≤8% ✗）、hotspot k_string_scan **−0.77%–+0.65%**（≤3% ✓ 3 次全部达标）；`--stats` 124/121，array/matrix/string/struct/sieve 主函数区域 0 检查/0 checked 算术；k_sieve 剩余差异经三方对照归因为**生成 C 结构/布局差异而非检查开销**（safe 813.6ns 快于 ablated 1235.1ns）；5/6 kernel ±7% 内。历史：M2-17 +5.85%（锚点不等价口径）、M2-18 v3 +8.28%/hotspot +0.63%：M2-15 avg +22.24% → M2-16 +10.88% → **M2-17 avg +5.85%**（≤5% ✗）、worst +20.33%（≤8% ✗）、hotspot k_string_scan +8.03%（≤3% ✗）；struct 已达标（−1.26%）；matrix/string 剩余 gap 经 safe↔ablated 对照（+2.5pp/+0.6pp）归因为 clang 对生成 C 的循环形态差异而非检查开销（见 safety-checks §9）；剩余优化 M3 |
 | §9 | 内存优化 | 🟡 | 显式分配器、Arena（Z 实现）、无隐藏全局分配器；分配速率门禁 M2 |
 | §10 | 并发与后端 | 🟡 | M2-9a 结构化并发（`scope`/`spawn`/`detach`/取消/E0710–E0714/std.sync）、M2-9b 有界通道 `Channel<T>`/`select2`/关闭/背压/取消、M2-10 HTTP 服务端（有界池+背压+超时+优雅停止）、M2-11 可观测性（结构化日志/指标 Prometheus/请求追踪，RFC-0012）；`select` 语法/异步 I/O/线程池/C10K 门禁/OTLP = M3 |
 | §11.1 | `.zui` | 🟡 | 解析/`z fmt` 大括号块式/属性顺序/`z ui dump`/`emit-z` 编译期转换；UI 运行时与 Win32 后端 M2 |
@@ -55,7 +55,7 @@
 | §14.1 | 标准库范围 | 🟡 | `std.io/core/text/mem/sort` M1 子集；其余模块未实现（表中"必须"项在 M2 补齐） |
 | §14.2–14.3 | API 设计/清单 | 🟡 | 文档模板（复杂度/分配/错误/线程安全）已在 std 执行；"无 Zig 类型泄漏"由结构保证；自动检查 M2 |
 | §15.1 | Windows GUI | ⛔ | M2（`.zui` 已可编译期转换，渲染后端未实现） |
-| §15.2 | HTTP 语义 | ✅ | **M2-10（RFC-0011）：HTTP/1.1 解析（请求行/头/Content-Length/chunked）、keep-alive、HEAD、400/408/413/431/503、自动 Date/Server、路由（静态+`:param`）与中间件、有界工作池+背压、5s 读超时、SIGINT/SIGTERM 与 scope 取消优雅停止**；WebSocket/TLS/HTTP2/FastCGI 框架层 = M3；吞吐门禁待异步运行时 |
+| §15.2 | HTTP 语义 | ✅ | M2-10 服务端（HTTP/1.1 解析/keep-alive/chunked/HEAD/4xx/路由+中间件/有界池/超时/优雅停止）+ **M2-21 HTTP 客户端（GET/POST、原始响应、状态码/body 解析、`Connection: close`）**；WebSocket/TLS/HTTP2/FastCGI = M3；吞吐门禁待异步运行时 |
 | §15.3 | 数据层 | ⛔ | M3（官方库，非标准库） |
 | §16 | CLI 规范 | 🟡 | `z` CLI 已有 `--help/--version`/退出码 0/1/2 约定；**被 `z new` 生成的项目模板**尚未验证 `--help` 本地化等 M2 项 |
 | §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/new/ui/version` 可用；pkg/fix/lsp/dap/profile/coverage/repl/self M2–M4 |
@@ -368,3 +368,41 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 - e2e：`tests/cases/comptime_params.z`（两实例/len/sum/@sizeOf 24 vs 40）+ 负向 5 组；
   `sh tests/run.sh` **28/28 + 47/47 PASS**；fmt 122 文件 canonical；corpus 0 warning。
 - 限制：值实参仅 usize 字面量、不可推断、方法自身 comptime 参数、泛型 interface/impl 仍 M3。
+
+## 附 21：M2-20（2026-11-06）— §8.4 范围下标/trip-count checked 加消除（检查消除完成）
+
+- codegen：范围事实→下标边界消除（索引 `[lo,hi]` 且 `0≤lo,hi<len` → 免 `zrt_check_index`；
+  覆盖 sieve 全部访问）、`const NAME = <literal>` 常量传播、trip-count→checked 加消除
+  （sieve `count += 1`/`checksum += count` 变普通 C 加）；负向（未知 trip/长度不足）保留检查。
+- `--stats`：129/116 → **124/121**；array/matrix/string/struct/sieve 主函数区域**0 检查/0 checked
+  算术**（仅冷分支 `zrt_print`）；sort 余少量非热点 checked 算术。
+- v3 实测（最新完整 11 轮）：array −4.68%、matrix +0.51%、string −3.60%、sort +3.34%、
+  struct −0.24%、sieve +41.84%（safe 821.8 vs ablated 1225.6 vs hand 579.4 —— sieve 生成 C 已无
+  检查，三变体波动 ±40%+，归因为测量/布局噪声与 `while`/`for` 编译差异，非检查开销）；
+  avg +6.19%、hotspot −3.60%（达标）、worst 不稳定。方法学 v4（M2-22）进一步稳定测量。
+
+## 附 22：M2-21（2026-11-06）— 网络客户端与 OTLP 指标导出（RFC-0016）
+
+- runtime（+47 checks）：`zrt_net_connect/send/recv/close/set_timeout`（getaddrinfo、非阻塞
+  connect+poll 5s、TCP_NODELAY、send-all、错误码 -4006..-4009）；host+musl 静态 47/0，
+  loopback echo/拒绝/无效 host/EOF/超时。
+- std：`net.z`（TcpStream+NetError）、`http_client.z`（HTTP/1.1 GET/POST、原始响应、状态码/body
+  解析、`Connection: close`）、`otlp.z`（OTLP/HTTP JSON：counter sum + histogram → POST
+  `/v1/metrics`，返回状态码、`otlp_export_ok` 判 2xx）；`metrics.z` 增 3 行文本访问器。
+- e2e `tests/net/run.sh` **19/19**（3 次逐字节一致）：client GET 200/body、POST echo、404；
+  OTLP 假端口明确错误、真实 server 404 状态判定；server SIGTERM rc=0。
+- 限制：无 TLS/DNS 缓存/连接池/代理；HTTP 客户端无 chunked 请求/重定向，响应 chunked 不解码；
+  OTLP 无 protobuf/gRPC/重试/批量/压缩，gauge 不导出；阻塞 I/O（异步 M3）。
+
+## 附 23：M2-22（2026-11-06）— §8.4 方法学 v4（循环形态对齐 + 稳定性）最终判定
+
+- harness：6 个手写 C 基线循环改为与 Z 生成 C 同形 `while`（功能/checksum 不变）；`bench_v4.py`
+  （`taskset -c 0`、warmup 丢弃、21 轮交错中位数+IQR、3 次独立完整测量、checksum 硬校验）。
+- 3 次独立测量：avg **+8.24%–+8.86%**、worst k_sieve **+37.17%–+40.67%**、hotspot
+  **−0.77%–+0.65%** → **avg/worst 未达标；hotspot 3 次全部达标**（未宣称整体达标）。
+- 三变体（63 轮中位数±IQR）：array −6.82%、matrix −0.27%、string −0.29%、sort +3.53%、
+  struct +1.24%、sieve **+39.05%**（safe 813.6 vs ablated 1235.1 vs hand 585.1）；5/6 kernel ±7%。
+- 归因：sieve 生成 C 主函数已无检查（M2-20），safe 反快于 ablated、IQR 窄 → 剩余差异是
+  **生成 C 的结构/可优化性差异**（数组包装/作用域分块/布局），非检查开销；建议 M3 用
+  `-fopt-info-vec`/objdump 对比 + 指令级测量（容器无 perf）。
+- 回归：safety v4 exit 0；`tests/run.sh` 28/28+47/47；`zig build test` rc=0；code_size PASS。

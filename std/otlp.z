@@ -1,0 +1,398 @@
+#![unsafe]
+
+//! Z M2-21 标准库：OTLP/HTTP JSON 指标导出（RFC-0012 §10.7.2 扩展）。
+//!
+//! `otlp_export_metrics` 把 `std.metrics` 的渲染视图（Prometheus 文本）转换为 OTLP/HTTP
+//! JSON（resourceMetrics → scopeMetrics → metrics：counter sum + histogram），POST
+//! `/v1/metrics`，返回 HTTP 状态码；`otlp_export_ok` 判定 2xx。
+//!
+//! 实现说明（M2）：OTLP JSON 从 Prometheus 文本视图构造（避免跨模块访问 metrics 内部
+//! 字段；`metrics_text_str` 是唯一新增访问器）；gauge 不导出（任务只要求 counter+histogram）。
+//! 限制：无 TLS（http://）、无重试/批量/压缩、无 OTLP protobuf、histogram 桶固定 8 个指数桶；
+//! 网络错误统一映射为 `error.net`（不静默）。
+
+import std.http_client;
+import std.metrics;
+import std.obs_rt;
+import std.text;
+
+error OtlpError {
+    encode
+    too_large
+    net
+    invalid_status
+}
+
+/// 2xx 视为导出成功。
+pub fn otlp_export_ok(status: i32) -> bool {
+    return status >= 200 and status < 300;
+}
+
+fn otlp_put_byte(out: *mut u8, cap: usize, pos: usize, b: u8) -> usize {
+    if (pos < cap) {
+        *(out + pos) = b;
+    }
+    return pos + 1;
+}
+
+fn otlp_put_str(out: *mut u8, cap: usize, pos: usize, s: str) -> usize {
+    let n = @len(s);
+    var i: usize = 0;
+    var p = pos;
+    while (i < n) {
+        p = otlp_put_byte(out, cap, p, s[i]);
+        i += 1;
+    }
+    return p;
+}
+
+fn otlp_put_u64(out: *mut u8, cap: usize, pos: usize, v: u64) -> usize {
+    var digits: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var n: usize = 0;
+    var x = v;
+    if (x == 0) {
+        digits[0] = 48;
+        n = 1;
+    }
+    while (x > 0 and n < 20) {
+        digits[n] = (48 + (x % 10)) as u8;
+        x = x / 10;
+        n += 1;
+    }
+    var p = pos;
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        p = otlp_put_byte(out, cap, p, digits[i]);
+    }
+    return p;
+}
+
+fn otlp_put_i64(out: *mut u8, cap: usize, pos: usize, v: i64) -> usize {
+    if (v < 0) {
+        var p = otlp_put_byte(out, cap, pos, 45);
+        return otlp_put_u64(out, cap, p, (0 - v) as u64);
+    }
+    return otlp_put_u64(out, cap, pos, v as u64);
+}
+
+/// JSON 字符串转义（仅 "、\ 与控制字符最小处理；service 名通常为简单标识符）。
+fn otlp_put_escaped(out: *mut u8, cap: usize, pos: usize, s: str) -> usize {
+    let n = @len(s);
+    var i: usize = 0;
+    var p = pos;
+    while (i < n) {
+        let c = s[i];
+        if (c == 34 or c == 92) {
+            p = otlp_put_byte(out, cap, p, 92);
+            p = otlp_put_byte(out, cap, p, c);
+        } else if (c < 32) {
+            p = otlp_put_str(out, cap, p, "?");
+        } else {
+            p = otlp_put_byte(out, cap, p, c);
+        }
+        i += 1;
+    }
+    return p;
+}
+
+fn otlp_find(s: str, needle: str, from: usize) -> usize {
+    if (text.find_from(s, needle, from)) |i| {
+        return i;
+    }
+    return @len(s);
+}
+
+fn otlp_line_end(s: str, from: usize) -> usize {
+    let n = @len(s);
+    var i = from;
+    while (i < n) {
+        if (s[i] == 10) {
+            return i;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+/// 从 at 起跳过空白后解析十进制整数（非法 → 0）。
+fn otlp_parse_i64(s: str, at: usize) -> i64 {
+    let n = @len(s);
+    var i = at;
+    var neg = false;
+    var started = false;
+    var v: i64 = 0;
+    while (i < n) {
+        let c = s[i];
+        if (c == 45 and started == false) {
+            neg = true;
+            started = true;
+        } else if (c >= 48 and c <= 57) {
+            v = v * 10 + ((c - 48) as i64);
+            started = true;
+        } else if (started) {
+            break;
+        } else {
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    if (neg) {
+        return 0 - v;
+    }
+    return v;
+}
+
+fn otlp_parse_u64(s: str, at: usize) -> u64 {
+    let v = otlp_parse_i64(s, at);
+    if (v < 0) {
+        return 0;
+    }
+    return v as u64;
+}
+
+/// 构造 Prometheus 文本到 name 前缀的拼接 needle（用堆缓冲，生命周期本次调用）。
+fn otlp_make_needle(name: str, suffix: str) -> str {
+    let raw = @alloc(160) catch |e| {
+        return "";
+    };
+    var p: *mut u8 = raw as *mut u8;
+    var pos: usize = 0;
+    let n = @len(name);
+    var i: usize = 0;
+    while (i < n and pos < 159) {
+        *(p + pos) = name[i];
+        pos += 1;
+        i += 1;
+    }
+    let m = @len(suffix);
+    i = 0;
+    while (i < m and pos < 159) {
+        *(p + pos) = suffix[i];
+        pos += 1;
+        i += 1;
+    }
+    return obs_rt.zrt_str_make(p, pos);
+}
+
+/// 把 metrics 渲染视图转换为 OTLP JSON；返回写入 `out` 的逻辑字节数（> cap 返回 too_large）。
+pub fn otlp_build_json(service: str, met: &mut Metrics, out: *mut u8, cap: usize) -> OtlpError!usize {
+    var txt = met.render();
+    let s = metrics_text_str(&mut txt);
+    var p: usize = 0;
+    p = otlp_put_str(out, cap, p,
+        "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"");
+    p = otlp_put_escaped(out, cap, p, service);
+    p = otlp_put_str(out, cap, p,
+        "\"}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"z.std.metrics\",\"version\":\"0.1.0\"},\"metrics\":[");
+    var first = true;
+    var pos: usize = 0;
+    while (true) {
+        let ti = otlp_find(s, "# TYPE ", pos);
+        if (ti >= @len(s)) {
+            break;
+        }
+        let name_start = ti + 7;
+        let sp = otlp_find(s, " ", name_start);
+        if (sp >= @len(s)) {
+            break;
+        }
+        let name = s[name_start..sp];
+        let kind_start = sp + 1;
+        let le = otlp_line_end(s, kind_start);
+        let kind = s[kind_start..le];
+        let cur = le + 1;
+        if (text.eql(kind, "counter")) {
+            var base = name;
+            if (text.ends_with(name, "_total")) {
+                base = name[0..(@len(name) - 6)];
+            }
+            let needle = otlp_make_needle(name, " ");
+            let at = otlp_find(s, needle, cur);
+            if (at < @len(s)) {
+                let val = otlp_parse_i64(s, at + @len(needle));
+                if (first == false) {
+                    p = otlp_put_byte(out, cap, p, 44);
+                }
+                first = false;
+                p = otlp_put_str(out, cap, p, "{\"name\":\"");
+                p = otlp_put_escaped(out, cap, p, base);
+                p = otlp_put_str(out, cap, p,
+                    "\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[{\"asInt\":\"");
+                p = otlp_put_i64(out, cap, p, val);
+                p = otlp_put_str(out, cap, p, "\",\"timeUnixNano\":\"0\"}]}}");
+            }
+            pos = cur;
+        } else if (text.eql(kind, "histogram")) {
+            var counts: [9]i64 = [9]i64{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            var hpos = cur;
+            var b: usize = 0;
+            while (b < 8) {
+                let bneedle = otlp_make_needle(name, "_bucket{le=\"");
+                let at = otlp_find(s, bneedle, hpos);
+                if (at >= @len(s)) {
+                    break;
+                }
+                let q = otlp_find(s, "\"} ", at + @len(bneedle));
+                if (q >= @len(s)) {
+                    break;
+                }
+                var cum = otlp_parse_i64(s, q + 3);
+                var prev: i64 = 0;
+                var t: usize = 0;
+                while (t < b) {
+                    prev += counts[t];
+                    t += 1;
+                }
+                counts[b] = cum - prev;
+                hpos = q + 3;
+                b += 1;
+            }
+            let infneedle = otlp_make_needle(name, "_bucket{le=\"+Inf\"} ");
+            let iat = otlp_find(s, infneedle, hpos);
+            var total: i64 = 0;
+            if (iat < @len(s)) {
+                total = otlp_parse_i64(s, iat + @len(infneedle));
+            }
+            let cneedle = otlp_make_needle(name, "_count ");
+            let cat = otlp_find(s, cneedle, hpos);
+            if (cat < @len(s)) {
+                let cv = otlp_parse_i64(s, cat + @len(cneedle));
+                if (cv > total) {
+                    total = cv;
+                }
+            }
+            let sneedle = otlp_make_needle(name, "_sum ");
+            let sat = otlp_find(s, sneedle, hpos);
+            var sum: i64 = 0;
+            if (sat < @len(s)) {
+                sum = otlp_parse_i64(s, sat + @len(sneedle));
+            }
+            var cum7: i64 = 0;
+            var t7: usize = 0;
+            while (t7 < 8) {
+                cum7 += counts[t7];
+                t7 += 1;
+            }
+            counts[8] = total - cum7;
+            if (first == false) {
+                p = otlp_put_byte(out, cap, p, 44);
+            }
+            first = false;
+            p = otlp_put_str(out, cap, p, "{\"name\":\"");
+            p = otlp_put_escaped(out, cap, p, name);
+            p = otlp_put_str(out, cap, p,
+                "\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[{\"count\":\"");
+            p = otlp_put_i64(out, cap, p, total);
+            p = otlp_put_str(out, cap, p, "\",\"sum\":\"");
+            p = otlp_put_i64(out, cap, p, sum);
+            p = otlp_put_str(out, cap, p, "\",\"bucketCounts\":[");
+            var bi: usize = 0;
+            while (bi < 9) {
+                if (bi > 0) {
+                    p = otlp_put_byte(out, cap, p, 44);
+                }
+                p = otlp_put_str(out, cap, p, "\"");
+                p = otlp_put_i64(out, cap, p, counts[bi]);
+                p = otlp_put_str(out, cap, p, "\"");
+                bi += 1;
+            }
+            p = otlp_put_str(out, cap, p,
+                "],\"explicitBounds\":[\"1000\",\"5000\",\"10000\",\"50000\",\"100000\",\"500000\",\"1000000\",\"5000000\"],\"timeUnixNano\":\"0\"}]}}");
+            pos = hpos;
+        } else {
+            pos = cur;
+        }
+    }
+    p = otlp_put_str(out, cap, p, "]}]}]}");
+    if (p > cap) {
+        return error.too_large;
+    }
+    return p;
+}
+
+/// 导出指标到 OTLP/HTTP endpoint，返回 HTTP 状态码（网络/编码错误返回明确 error）。
+pub fn otlp_export_metrics(host: str, port: u16, service: str, metrics: &mut Metrics, json_buf:
+    *mut u8, cap: usize) -> OtlpError!i32 {
+    let jlen = otlp_build_json(service, metrics, json_buf, cap) catch |e| {
+        return error.encode;
+    };
+    let body = obs_rt.zrt_str_make(json_buf, jlen);
+    let raw = @alloc(16384) catch |e| {
+        return error.encode;
+    };
+    var resp: *mut u8 = raw as *mut u8;
+    let n = http_post_json(host, port, "/v1/metrics", body, resp, 16384) catch |e| {
+        return error.net;
+    };
+    let status = http_parse_status(resp, n);
+    if (status == 0) {
+        return error.invalid_status;
+    }
+    return status;
+}
+
+#[test]
+fn test_otlp_json() -> !void {
+    if (otlp_export_ok(200)) {
+    } else {
+        return error.otlp_test_failed;
+    }
+    if (otlp_export_ok(299)) {
+    } else {
+        return error.otlp_test_failed;
+    }
+    if (otlp_export_ok(404)) {
+        return error.otlp_test_failed;
+    }
+    var m = metrics_new();
+    m.counter_add("req", 5);
+    m.histogram_observe("dur", 1500);
+    let raw = @alloc(8192) catch |e| {
+        return error.otlp_test_failed;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    let n = otlp_build_json("z-svc", &mut m, buf, 8192) catch |e| {
+        return error.otlp_test_failed;
+    };
+    let s = obs_rt.zrt_str_make(buf, n);
+    if (text.find(s, "\"service.name\"")) |_| {
+    } else {
+        return error.otlp_test_failed;
+    }
+    if (text.find(s, "\"asInt\":\"5\"")) |_| {
+    } else {
+        return error.otlp_test_failed;
+    }
+    if (text.find(s, "\"histogram\"")) |_| {
+    } else {
+        return error.otlp_test_failed;
+    }
+    if (text.find(s, "\"explicitBounds\"")) |_| {
+    } else {
+        return error.otlp_test_failed;
+    }
+    return;
+}

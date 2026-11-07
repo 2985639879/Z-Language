@@ -1,4 +1,4 @@
-# M1 → M2-14 交付报告 — 可运行的 Z 工具链
+# M1 → M2-21 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
@@ -24,6 +24,9 @@
 - M2-17 变更：§8.4 常量界守卫/trip-count/% 值域/字段不动点，avg 降至 +5.85%、worst +20.33%、hotspot +8.03%；struct 达标 −1.26%
 - M2-18 变更：§8.4 方法学 v3（手写 C 锚点等价修复）：hotspot **+0.63%（达标）**、avg +8.28%、worst k_sieve +40.56%（真实检查开销）
 - M2-19 变更：`comptime N: usize` 值参数 + `[N]T`（RFC-0015），两实例/@sizeOf/负向 5 组
+- M2-20 变更：§8.4 范围下标/const 传播/trip-count checked 加消除（主函数 0 检查）
+- M2-21 变更：网络客户端（TCP/HTTP client）+ OTLP 指标导出（RFC-0016）
+- M2-22 变更：§8.4 方法学 v4（循环形态对齐+taskset+3×21 轮）：hotspot 达标；k_sieve 剩余差异归因为生成 C 结构而非检查开销
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -37,7 +40,7 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1234 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1236 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 运行时并发/通道/OS | `runtime/test_zrt_concurrency.c` | 274 checks, 0 failures |
@@ -45,7 +48,7 @@
 | 正向端到端 | `sh tests/run.sh` | **27/27**，stdout 与 `.expected` 逐字节一致 |
 | 负向（编译器必须拒绝） | `sh tests/run.sh` | **42/42**，退出码 1 + 预期诊断码 |
 | 标准库自测 | `./z test std` | 21 passed（`#[test]` 路径） |
-| 格式化门禁 | `tools/fmt_check.sh` | 122 文件 canonical + 幂等 + **format→parse** 门禁 |
+| 格式化门禁 | `tools/fmt_check.sh` | 127 文件 canonical + 幂等 + **format→parse** 门禁 |
 | 标准库扩展示例 | `bash tests/stdlib_extra/run.sh` | 22 passed, 0 failed |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 见 §4，三方 hits/checksum 一致 |
 | 产物自包含 | `file $(z build …)` | `ELF 64-bit … statically linked` |
@@ -281,6 +284,33 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   struct −3.11%、sieve +40.56% → **avg +8.28%、worst +40.56%、hotspot +0.63%**。
 - 结论：hotspot 达标；matrix/string 差异在锚点等价后大幅缩小（此前混入展开差异）；k_sieve 为
   真实剩余检查开销（safe↔ablated 差距，ablated≈hand），后续可做 sieve 类模式值域优化（M3）。
+
+## 4.22 M2-20 §8.4 范围下标/trip-count checked 加消除（§8.4）
+
+- codegen：索引范围 → 免边界检查、`const NAME` 传播、trip-count → checked 加消除；`--stats`
+  129/116 → **124/121**；array/matrix/string/struct/sieve 主函数 0 检查（仅冷分支 `zrt_print`）。
+- v3 实测：5/6 kernel ≤5%（array −4.68%、matrix +0.51%、string −3.60%、sort +3.34%、struct −0.24%），
+  hotspot −3.60% 达标；sieve 生成 C 无检查但三变体波动 ±40%+（测量噪声），worst 不稳定；
+  avg +6.19%。方法学 v4（M2-22）继续稳定测量。
+
+## 4.23 M2-21 网络客户端与 OTLP 导出（§10.7 / §14.1 / §15.2）
+
+- runtime：TCP 客户端（getaddrinfo + poll 5s connect、send-all/recv/close/set_timeout、
+  TCP_NODELAY、错误码 -4006..-4009）；自测 47/0 host+musl。
+- std：`net.z`（TcpStream）、`http_client.z`（GET/POST/原始响应/状态码解析）、`otlp.z`
+  （OTLP/HTTP JSON：counter sum + histogram → `/v1/metrics`，状态码判定）；`metrics.z` 文本访问器。
+- e2e `tests/net/run.sh` 19/19（loopback，3 次逐字节一致）；限制：无 TLS/DNS 缓存/连接池，
+  HTTP 客户端无 chunked 请求/重定向，OTLP 无 protobuf/gRPC/重试/批量，阻塞 I/O（M3）。
+
+## 4.24 M2-22 §8.4 方法学 v4（最终判定）
+
+- 手写 C 基线循环改为与 Z 生成 C 同形 `while`；`bench_v4.py`：taskset 固定 CPU、21 轮交错
+  中位数+IQR、3 次独立完整测量、checksum 硬校验。
+- 3 次：avg **+8.24–8.86%**、worst k_sieve **+37.17–40.67%**、hotspot **−0.77–+0.65%**
+  → avg/worst 未达标；**hotspot 3 次全部达标**。5/6 kernel ±7% 内。
+- 归因：M2-20 后 sieve 主函数 0 检查，safe（813.6ns）反快于 ablated（1235.1ns）、IQR 窄 →
+  剩余是生成 C 结构/布局差异，非检查开销；avg/worst 受单一 kernel 拖累。建议 M3 指令级分析。
+- 回归：safety v4 exit 0；tests/run.sh 28/28+47/47；zig build test rc=0；code_size PASS。
 
 ## 5. 已实现 / 未实现（摘要）
 

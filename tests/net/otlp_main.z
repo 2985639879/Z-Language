@@ -1,0 +1,100 @@
+#![unsafe]
+
+module main;
+
+import std.io;
+import std.process;
+import std.metrics;
+import std.otlp;
+import std.obs_rt;
+import std.text;
+
+// M2-21 e2e：OTLP 导出。argv[1]=真实 tests/http 服务器端口：
+//   * 200/404 状态码判定（otlp_export_ok）；
+//   * 假端口（9）→ 明确网络错误；
+//   * JSON 构造片段（counter sum + histogram + service.name）可断言。
+
+fn parse_port(s: str) -> u16 {
+    let n = @len(s);
+    var v: i64 = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let c = s[i];
+        if (c >= 48 and c <= 57) {
+            v = v * 10 + ((c - 48) as i64);
+        }
+        i += 1;
+    }
+    return v as u16;
+}
+
+fn has(hay: str, needle: str) -> bool {
+    if (text.find(hay, needle)) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn main() -> !void {
+    let port = parse_port(proc_arg(1));
+    if (otlp_export_ok(200)) {
+        io.println("otlp_ok_200=true");
+    } else {
+        io.println("otlp_ok_200=false");
+    }
+    if (otlp_export_ok(404)) {
+        io.println("otlp_ok_404=true");
+    } else {
+        io.println("otlp_ok_404=false");
+    }
+
+    var m = metrics_new();
+    m.counter_add("req", 2);
+    m.histogram_observe("dur", 1500);
+    let jraw = @alloc(8192) catch |e| {
+        io.println("json_alloc_failed");
+        return;
+    };
+    var jbuf: *mut u8 = jraw as *mut u8;
+    let jlen = otlp_build_json("z-m2-21", &mut m, jbuf, 8192) catch |e| {
+        io.println("json_build_failed");
+        return;
+    };
+    let js = obs_rt.zrt_str_make(jbuf, jlen);
+    io.print("json_len_positive=");
+    io.print_bool(jlen > 0);
+    io.newline();
+    io.print("json_has_service=");
+    io.print_bool(has(js, "\"service.name\""));
+    io.newline();
+    io.print("json_has_counter=");
+    io.print_bool(has(js, "\"sum\""));
+    io.newline();
+    io.print("json_has_histogram=");
+    io.print_bool(has(js, "\"histogram\""));
+    io.newline();
+
+    // 真实 server 未实现 /v1/metrics → 404（客户端工作正常，OTLP 状态判定正确）。
+    let r1 = otlp_export_metrics("127.0.0.1", port, "z-m2-21", &mut m, jbuf, 8192) catch |e| {
+        io.println("otlp_real_error");
+        io.println("otlp_main_ok");
+        return;
+    };
+    io.print("otlp_real_status=");
+    io.print_int(r1 as i64);
+    io.newline();
+    io.print("otlp_real_ok=");
+    io.print_bool(otlp_export_ok(r1));
+    io.newline();
+
+    // 假端口 → 明确网络错误（不静默）。
+    let r2 = otlp_export_metrics("127.0.0.1", 9, "z-m2-21", &mut m, jbuf, 8192) catch |e| {
+        io.println("otlp_fake_error=true");
+        io.println("otlp_main_ok");
+        return;
+    };
+    io.print("otlp_fake_status=");
+    io.print_int(r2 as i64);
+    io.newline();
+    io.println("otlp_main_ok");
+}

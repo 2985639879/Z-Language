@@ -1,0 +1,99 @@
+#![unsafe]
+
+module main;
+
+import std.io;
+import std.http_client;
+import std.obs_rt;
+import std.text;
+import std.process;
+import std.metrics;
+import std.otlp;
+
+// M2-21 e2e：std.http_client 对 tests/http/server_main.z 的 GET/POST，OTLP 假端口错误路径。
+// 输出确定性（run.sh 3 次对比）；端口由 argv[1] 传入。
+
+fn parse_port(s: str) -> u16 {
+    let n = @len(s);
+    var v: i64 = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let c = s[i];
+        if (c >= 48 and c <= 57) {
+            v = v * 10 + ((c - 48) as i64);
+        }
+        i += 1;
+    }
+    return v as u16;
+}
+
+fn has(hay: str, needle: str) -> bool {
+    if (text.find(hay, needle)) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn main() -> !void {
+    let port = parse_port(proc_arg(1));
+    let raw = @alloc(16384) catch |e| {
+        io.println("alloc_failed");
+        return;
+    };
+    var resp: *mut u8 = raw as *mut u8;
+
+    let n1 = http_get("127.0.0.1", port, "/", resp, 16384) catch |e| {
+        io.println("get_error");
+        return;
+    };
+    let st1 = http_parse_status(resp, n1);
+    io.print("get_status=");
+    io.print_int(st1 as i64);
+    io.newline();
+    let off1 = http_find_body(resp, n1);
+    let body1 = obs_rt.zrt_str_make(resp + off1, n1 - off1);
+    io.print("get_body_has_hello=");
+    io.print_bool(has(body1, "hello from z"));
+    io.newline();
+
+    let n2 = http_post_json("127.0.0.1", port, "/echo", "{\"k\":\"v\"}", resp, 16384) catch |e| {
+        io.println("post_error");
+        return;
+    };
+    let st2 = http_parse_status(resp, n2);
+    io.print("post_status=");
+    io.print_int(st2 as i64);
+    io.newline();
+    let off2 = http_find_body(resp, n2);
+    let body2 = obs_rt.zrt_str_make(resp + off2, n2 - off2);
+    io.print("post_echo_ok=");
+    io.print_bool(has(body2, "\"k\":\"v\""));
+    io.newline();
+
+    let n3 = http_get("127.0.0.1", port, "/metrics", resp, 16384) catch |e| {
+        io.println("metrics_error");
+        return;
+    };
+    io.print("metrics_status=");
+    io.print_int(http_parse_status(resp, n3) as i64);
+    io.newline();
+
+    // OTLP 假端口（discard 9，本机无监听）→ 明确错误，不静默。
+    var m = metrics_new();
+    m.counter_add("req", 1);
+    m.histogram_observe("dur", 1500);
+    let jraw = @alloc(8192) catch |e| {
+        io.println("otlp_alloc_failed");
+        return;
+    };
+    var jbuf: *mut u8 = jraw as *mut u8;
+    let r = otlp_export_metrics("127.0.0.1", 9, "z-m2-21", &mut m, jbuf, 8192) catch |e| {
+        io.println("otlp_fake=err");
+        io.println("client_ok");
+        return;
+    };
+    io.print("otlp_fake_status=");
+    io.print_int(r as i64);
+    io.newline();
+    io.println("client_ok");
+}

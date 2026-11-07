@@ -241,6 +241,13 @@ uint32_t zrt_error_code(const char *name); /* 0 (ok) if absent             */
 /* Whole-file API limit (defensive: prevents OOM by a huge/untrusted file). */
 #define ZRT_FILE_MAX_BYTES ((int64_t)(16 * 1024 * 1024))
 
+/* TCP client result codes (M2-21). Like the file codes they are plain negative
+ * int32_t values carried in int64_t so std.net comparisons are direct. */
+#define ZRT_ERR_NET_RESOLVE ((int32_t)-4006) /* getaddrinfo / invalid host name  */
+#define ZRT_ERR_NET_CONNECT ((int32_t)-4007) /* refused / unreachable / timeout  */
+#define ZRT_ERR_NET_IO ((int32_t)-4008)      /* send/recv/close/socket I/O error */
+#define ZRT_ERR_NET_INVALID ((int32_t)-4009) /* bad fd/argument                  */
+
 /* ------------------------------------------------------------------------- */
 /* Structured concurrency (RFC-0009, M2-9a) — POSIX threads carrier          */
 /*                                                                           */
@@ -649,6 +656,45 @@ int64_t zrt_file_read(zstr path, uint8_t *buf, size_t cap);
 int64_t zrt_file_write(zstr path, uint8_t *buf, size_t len);
 int64_t zrt_file_size(zstr path);
 int32_t zrt_file_exists(zstr path);
+
+/* ------------------------------------------------------------------------- */
+/* TCP client (M2-21) — minimal blocking TCP for std.net / HTTP client / OTLP */
+/* ------------------------------------------------------------------------- */
+/* Blocking client TCP with DNS via getaddrinfo() (AF_UNSPEC, SOCK_STREAM; no
+ * DNS cache, no TLS). Handles are raw int64 fds (>= 0); negative values are
+ * ZRT_ERR_NET_* codes.
+ *
+ * zrt_net_connect(host, port):
+ *   - host is a zstr: an IPv4/IPv6 literal or a hostname resolved by
+ *     getaddrinfo() (musl-static compatible). Empty/oversized/NUL-containing
+ *     names and getaddrinfo failures -> ZRT_ERR_NET_RESOLVE.
+ *   - port 0 -> ZRT_ERR_NET_INVALID; connection refused/unreachable or the
+ *     5 s connect deadline (non-blocking connect + poll, ZRT_NET_CONNECT_MS)
+ *     -> ZRT_ERR_NET_CONNECT; socket creation failures -> ZRT_ERR_NET_IO.
+ *   - On success the fd is in blocking mode with SO_RCVTIMEO/SO_SNDTIMEO =
+ *     ZRT_NET_DEFAULT_MS (5 s) and TCP_NODELAY set (small HTTP/OTLP requests).
+ *   - DNS resolution itself is bounded by the system resolver, not by this
+ *     timeout (documented limitation).
+ *
+ * zrt_net_send(fd, buf, len): blocking send-all; returns len or a negative
+ *   ZRT_ERR_NET_* code (EINTR retried, MSG_NOSIGNAL: no SIGPIPE).
+ * zrt_net_recv(fd, buf, cap): one blocking recv; returns bytes (0 = EOF) or a
+ *   negative error code (SO_RCVTIMEO expiry -> ZRT_ERR_NET_IO). Callers loop
+ *   until 0/error for a whole message.
+ * zrt_net_close(fd): close(2); 0 or ZRT_ERR_NET_INVALID/_IO. The caller must
+ *   not use the handle afterwards (raw fd, single close; no registry).
+ * zrt_net_set_timeout(fd, ms): set SO_RCVTIMEO + SO_SNDTIMEO; ms > 0 is the
+ *   timeout in milliseconds, ms == 0 disables it (blocking), negative ->
+ *   ZRT_ERR_NET_INVALID.
+ */
+#define ZRT_NET_CONNECT_MS 5000
+#define ZRT_NET_DEFAULT_MS 5000
+
+int64_t zrt_net_connect(zstr host, uint16_t port);
+int64_t zrt_net_send(int64_t fd, uint8_t *buf, size_t len);
+int64_t zrt_net_recv(int64_t fd, uint8_t *buf, size_t cap);
+int32_t zrt_net_close(int64_t fd);
+int32_t zrt_net_set_timeout(int64_t fd, int32_t ms);
 
 /* ------------------------------------------------------------------------- */
 /* Checked arithmetic (§13.4 checks stay enabled in every build mode)        */

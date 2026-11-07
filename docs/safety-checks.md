@@ -246,3 +246,95 @@ clang 对廉价锚点的更激进展开，而非检查开销（safe↔ablated �
 
 **限制**：外部墙钟测量；手写 C 为等价无检查实现（非理论最优）；锚点修复消除的是“锚点不等价”
 这一项偏差，残余抖动仍需同机复跑判断；覆盖仍为 6 kernel（哈希/序列化/并发队列缺，§8.4.5）。
+
+
+## 11. M2-20：范围下标 / 常量传播 / trip-count checked 加（task-75，2026-11-07 17:42 UTC）
+
+本轮目标：消除 k_sieve 的剩余检查（M2-18 v3 中 safe 1317 vs ablated 945≈hand 937，
+worst +40.56%）。
+
+### 11.1 规则（codegen）
+
+| # | 规则 | 证据 |
+|---|---|---|
+| 1 | 范围事实→下标消除：`[lo,hi]` 已知且 `0<=lo, hi<len`（定长/`[N]T`/`@len` 常量）直接下标，免 `zrt_check_index` | `sieve[p]/sieve[m]/sieve[q]`、init 循环主函数无 check；负向 `[2]T` 但证明 `p<=3` 仍保留 check |
+| 2 | `const NAME: usize = <literal>`/const ITERS 传播进 guard/range/trip（`zconst_...` 常量） | sieve C 条件/长度均为 `zconst_..._N`；@sizeOf/数组维度正常 |
+| 3 | trip-count→checked 加消除：标量累加器用 `g=内层 trip×外层 trip` 的 `init±g*value_range`；嵌套 `while` 语法 trip（含 `p*p<N` 的 sqrt 上界）；未知 trip/溢出保留 checked | `count += 1`/`checksum += count` 生成普通 C；负向 `while(i<n)` 仍 `zrt_add_i64` |
+| 4 | 保守性/负向 | 未知 trip、长度不足、范围失效均保留检查；检查语义未降低 |
+
+`--stats`：M2-18 129/116 → **M2-20 124/121**；主函数区域 runtime 调用：array/matrix/
+string/struct/sieve 仅冷分支 `zrt_print`，**0 个 `zrt_check_*`/checked 算术**；sort 尚有少量
+非热点 checked 算术（+3.34%，≤5%）。
+
+### 11.2 v3 实测（最新一次完整 11 轮，`benchmarks/safety/results.md` M2-20 小节）
+
+| kernel | safe | ablated | hand | safe vs hand | emitted/elim |
+|---|---|---|---|---|---|
+| k_array_sum | 32.4 | 33.8 | 33.9 | −4.68% | 20/15 |
+| k_matrix | 211.7 | 212.2 | 210.6 | +0.51% | 20/21 |
+| k_string_scan（热点） | 75.4 | 75.6 | 78.2 | **−3.60%** | 20/15 |
+| k_sort | 1783.6 | 1738.2 | 1725.9 | +3.34% | 24/22 |
+| k_struct_loop | 34.2 | 35.0 | 34.2 | −0.24% | 20/24 |
+| k_sieve | 821.8 | 1225.6 | 579.4 | **+41.84%** | 20/24 |
+
+| 指标 | 目标 | M2-18 v3 | M2-20 | 结论 |
+|---|---|---|---|---|
+| 综合平均 | ≤5% | +8.28% | **+6.19%** | ✗ 未达标 |
+| 最差 kernel | ≤8% | +40.56%（sieve） | **+41.84%（sieve）** | ✗ 未达标 |
+| 热点 k_string_scan | ≤3% | +0.63% | **−3.60%** | ✅ 达标 |
+| check 计数（6 kernel） | — | 129/116 | **124/121** | 改善 |
+
+### 11.3 诚实归因与剩余差距
+
+- sieve 生成 C 主函数**已无任何检查**（仅冷分支 `zrt_print`），`count/checksum` 均为普通加；
+  但同一次测量中 **safe 821.8 vs ablated 1225.6**（同一份生成 C，仅消融宏不同）——ablated
+  反而慢 49%，而 hand=579.4。两次完整测量（run1/run2）avg +11.33%/+6.19%，sieve safe
+  811/822、ablated 1211/1226、hand 589/579：**同源无检查热循环波动 ±40%+**。
+- 结论：M2-20 完成了任务要求的检查消除（除 sort 少量非热点算术），但 v3 harness 下的
+  avg/worst 仍不能稳定达标；sieve 剩余差距**不可归因于检查指令**，而是测量/布局噪声
+  （以及 Z 生成 `while` vs 手写 C `for` 的编译优化差异）。建议下一轮先修测量方法学
+  （同二进制运行时开关/固定对齐/指令计数），再判定是否需结构级 codegen 变更。
+- 历史 §4/§5/§8/§9/§10 保留不变；§11 为 M2-20 判定依据。
+
+## 12. M2-22 方法学 v4：循环形态对齐 + taskset + 3×21 轮最终判定（task-78，2026-11-07 09:49:06 UTC）
+
+**背景**：v3 中 k_sieve 三变体 ±40% 波动（safe 811–822 vs ablated 1211–1226 vs hand 579–589），
+M2-20 后 sieve 生成 C 主函数已无检查/checked 算术。v4 修正两处方法学偏差并做 3 次独立测量。
+
+**修复**：6 个手写 C 基线的循环由 `for` 改为与 Z 生成 C 同形的 `while`（`size_t i = 0;
+while (i < N) { ...; i += 1; }`），功能/checksum 不变；测量加 `taskset -c 0`（若可用）、
+丢弃 warmup、每批 21 轮交错中位数 + IQR、3 次独立完整测量。
+
+**3 次独立测量结果**（每批 21 轮；avg 为健康行平均 overhead，safe vs 手写 C）：
+
+| 批次 | avg | worst kernel | worst | hotspot k_string_scan | 该批结论 |
+|---|---|---|---|---|---|
+| #1 | +8.86% | k_sieve | +40.67% | -0.77% | 未达标 |
+| #2 | +8.24% | k_sieve | +37.17% | +0.11% | 未达标 |
+| #3 | +8.26% | k_sieve | +39.93% | +0.65% | 未达标 |
+
+区间：avg **+8.24% – +8.86%**、worst **+37.17% – +40.67%**、hotspot **-0.77% – +0.65%**。
+
+**最终判定：未达标（3 次独立测量未全部满足 5%/8%/3%）**（规则：3 次全部满足 5%/8%/3% 才记达标）。
+
+- 组合（全部 63 轮样本中位数）：avg +8.65%、worst k_sieve +39.05%、hotspot -0.29%、
+  ablated vs hand 平均 +17.01%。
+- 三变体明细/布局证据/循环形态 diff 见 `benchmarks/safety/results.md`「M2-22 方法学 v4」。
+- 历史小节 §8（v2）、§9（M2-17）、§10（M2-18 v3）保留不变；v4 是最新方法学数据。
+- 残余噪声归因：墙钟测量/调度/布局，不是检查开销（M2-20 后 sieve 主函数 0 检查）；建议
+  指令级测量（perf 不可用则说明）或同二进制运行时开关消除布局差异。
+- 限制：6 kernel 覆盖（哈希/序列化/并发队列缺）；手写 C 等价无检查实现、非理论最优；
+  跨机器需同机复跑。
+
+
+**结构性归因（人工复核补充）**：3 次独立测量已把测量噪声压到很小（avg 8.24%–8.86%、
+worst 37.17%–40.67%、hotspot −0.77%–+0.65%）。其中 5/6 kernel 已基本对齐（array −6.82%、
+matrix −0.27%、string −0.29%、sort +3.53%、struct +1.24%），**hotspot k_string_scan 3 次
+均 ≤3% → 达标**；未达标完全来自 **k_sieve**（safe 813.6 vs ablated 1235.1 vs hand 585.1
+ns/op；safe vs hand +39.05%、ablated vs hand +111.09%）。判断：不是检查开销（M2-20 后 sieve
+主函数 0 检查/0 checked 算术，且 safe 反而快于 ablated），也不是测量噪声（IQR/区间很窄），
+而是 **Z 生成 C 相对手写 C 的结构/可优化性差异**（数组访问包装/作用域分块/宏布局等）。
+建议 backend 对生成 C vs 手写 C 做 `-fopt-info-vec-optimized`/`objdump` 对比；容器内 perf
+不可用，指令级测量需另找环境。结论：**§8.4.2 未达标（avg/worst 超阈值，hotspot 达标）**，
+不得声称达标。
+

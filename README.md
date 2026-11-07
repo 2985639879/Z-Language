@@ -48,6 +48,7 @@ zig build test                   # 编译器单元测试
 | 测试框架扩展（RFC-0013） | ✅ | `#[should_panic]/#[ignore]/#[bench]`、`z test --bench/--filter/--iters`、`std.test` 断言/属性测试；e2e 7/7 |
 | 标准库扩展（RFC-0014） | ✅ | Vec/StringBuilder/StrMap/I64Map、JSON、time/ISO8601、hex/base64、rand、process(args/env/exit)、fs；stdlib_extra 22/22 |
 | `comptime N` 值参数（RFC-0015） | ✅ | `Buf<T, comptime N: usize>`/`[N]T`/`Buf<i32,4>` 两实例、@sizeOf；e2e 28/28 + 负向 5 组 |
+| 网络客户端 + OTLP 导出（RFC-0016） | ✅ | TCP/HTTP client（GET/POST）、OTLP/HTTP JSON 指标导出；`tests/net` 19/19 |
 | `dyn Interface` 动态分发 + 接口一致性（RFC-0006） | ✅ | vtable/thunk/`?dyn` e2e；静态与动态输出一致；E0704–E0706 负向 |
 | 安全检查消除 pass（§8.4） | 🟡 | 方法学 v3 最终：**hotspot +0.63%（达标）**；avg +8.28%、worst k_sieve +40.56%（真实检查开销，M3）；见 compliance-report §4 | 消除率 66%（147→97），`--stats`/消融基准已建；**开销目标未达标**（avg +22.87%，见 `docs/safety-checks.md`） |
 | 运行时（分配/panic/字符串/SIMD 搜索） | ✅ | `zig cc -Wall -Wextra -Werror` 零警告；三方差分一致 |

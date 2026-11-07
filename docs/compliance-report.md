@@ -56,6 +56,8 @@
 | M2-17 | 常量界守卫/trip-count/% 值域/字段不动点（avg +10.88%→+5.85%；struct 达标 −1.26%） | §4 + `safety-checks.md` §9 |
 | M2-18 | §8.4 方法学 v3（手写 C 锚点等价修复；hotspot +0.63% 达标，k_sieve 暴露真实开销） | §4 + `safety-checks.md` §10 |
 | M2-19 | `comptime N: usize` 值参数 + `[N]T`（RFC-0015；两实例/@sizeOf/负向 5 组） | `m1-report.md` 4.20 |
+| M2-20 | §8.4 范围下标/const 传播/trip-count checked 加消除（主函数 0 检查；st 124/121） | safety-checks §11 |
+| M2-21 | 网络客户端（TCP/HTTP client）+ OTLP 指标导出（RFC-0016） | safety-checks 之外：`tests/net` 19/19 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 诚实结论
 
@@ -84,9 +86,19 @@
   | k_struct_loop | **−1.26%** | +14.23% |
   | k_sieve | +7.96% | −20.84% |
 
-  **M2-18 方法学 v3（手写 C 锚点等价修复）最终数据**（safe vs hand）：k_array_sum −21.74%、
+  **M2-18 方法学 v3（手写 C 锚点等价修复）**（safe vs hand）：k_array_sum −21.74%、
   k_matrix **+5.62%**、k_string_scan **+0.63%**、k_sort −2.31%、k_struct_loop −3.11%、
-  k_sieve **+40.56%** → **avg +8.28%（≤5% ✗）、worst +40.56%（≤8% ✗）、hotspot +0.63%（≤3% ✓ 达标）**。
+  k_sieve **+40.56%** → avg +8.28%、worst +40.56%、hotspot +0.63%（达标）。
+  **M2-20 检查消除完成**：范围事实→下标边界消除、`const NAME` 常量传播、trip-count→checked 加
+  消除；`--stats` 124/121；array/matrix/string/struct/sieve 主函数区域 **0 检查/0 checked 算术**
+  （仅冷分支 `zrt_print`）。
+  **M2-22 方法学 v4（循环形态对齐 while+18？taskset+21 轮+3 次独立）最终数据**（3 次独立测量）：
+  avg **+8.24%–+8.86%**（≤5% ✗）、worst k_sieve **+37.17%–+40.67%**（≤8% ✗）、
+  hotspot k_string_scan **−0.77%–+0.65%**（≤3% ✓ **3 次全部达标**）；5/6 kernel 已对齐（±7% 内）。
+  **诚实归因**：k_sieve 生成 C 主函数已无任何检查/checked 算术，且同一次测量中 safe（813.6ns）
+  **快于** ablated（1235.1ns）、IQR 很窄 → 剩余 +37~41% 是 **Z 生成 C 相对手写 C 的结构/可优化性
+  差异**（数组包装结构/作用域分块/链接布局等），**不是检查开销**；avg/worst 数值目标受此单一
+  kernel 拖累仍未达标。hotspot 达标 ✓。
   **hotspot 已达标**；k_sieve 暴露为真实剩余检查开销（safe 1317 vs ablated 945 vs hand 937 ns；
   ablated≈hand），matrix/string 在锚点等价后分别降至 +5.62%/+0.63%（此前差异主要来自锚点不等价）。
   逐轮 avg：+22.87%（M2-4）→ +22.24%（M2-15）→ +10.88%（M2-16）→ +5.85%（M2-17，锚点不等价）→
@@ -109,7 +121,8 @@
 | §5.2 泛型 interface / 泛型 impl | ⛔ M3 | 未实现（E0500） |
 | §4.1 `*const T`、slice 可变写穿、类字段指针算术 | ⛔ M3 | 影响部分 std API 形态（`*mut u8` 缓冲等） |
 | §7 函数值/闭包 | 🟡 | 函数指针（命名自由函数）与间接调用已支持；闭包/捕获/方法值 ⛔ M3 |
-| §10.7 OTLP/OTel、labels、日志文件 sink、动态采样 | ⛔ M3 | 仅 v1（stderr logfmt/固定槽指标/单 span） |
+| §10.7 OTLP/OTel 导出 | 🟡 | **M2-21：OTLP/HTTP JSON 指标导出（counter sum + histogram，POST /v1/metrics）**；protobuf/gRPC、trace span 导出、labels、重试/批量/压缩 = M3 |
+| §10.7 labels/日志文件 sink/动态采样 | ⛔ M3 | 仅 v1（stderr logfmt/固定槽指标/单 span） |
 | §8.4.2 开销目标 | 🟡 未达标 | 见 §4；机制完成、方法学修正中 |
 | 内联汇编 / `asm` | ⛔ M3 | 未实现 |
 

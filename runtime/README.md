@@ -29,6 +29,11 @@ zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_http.c -I runtime -o /tmp/zrt_http_test && /tmp/zrt_http_test
 # -> zrt http tests: 91 checks, 0 failures
+
+# TCP client self-test (M2-21; loopback listener/echo, refused/EOF/timeout):
+zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
+    runtime/test_zrt_net.c -I runtime -o /tmp/zrt_net_test && /tmp/zrt_net_test
+# -> zrt net tests: 47 checks, 0 failures (~5.3 s; includes the 5 s default timeout)
 ```
 
 `-pthread` is required when linking a program that uses the concurrency
@@ -77,6 +82,8 @@ portable baseline). Both `zrt_str_find_at` paths are exercised differentially.
 | `zrt_env` | `getenv` view (`{NULL,0}` when absent; non-owning) (RFC-0014) |
 | `zrt_exit` | noreturn `exit(code)` (flushes stdio, no Z cleanup) (RFC-0014) |
 | `zrt_file_read/write/size/exists` | small whole-file I/O with `ZRT_ERR_FILE_*` (RFC-0014) |
+| `zrt_net_connect/send/recv/close/set_timeout` | blocking TCP client with `getaddrinfo` DNS (M2-21) |
+| `ZRT_ERR_NET_RESOLVE/CONNECT/IO/INVALID` | reserved TCP client codes `-4006/-4007/-4008/-4009` |
 | `ZRT_ERR_CHAN_CLOSED/WOULD_BLOCK/CHAN_INVALID` | reserved channel codes `0xFFFF0005/6/7` |
 | `zrt_http_server_*` | bounded-worker-pool HTTP/1.1 server (RFC-0011): new/run/stop/bound_addr/bound_port/free/requests/errors |
 | `zrt_http_req_*/zrt_http_res_*` | opaque request accessors / response setters for the handler callback |
@@ -419,6 +426,57 @@ directly.
 3. `argv` is captured by pointer (no copy) and set once before threads; `env`
    is read-only; `exit` skips Z cleanup but flushes stdio.
 4. No subprocess/signal APIs (M3).
+
+## TCP client (M2-21)
+
+Minimal blocking TCP client used by `std.net`, the HTTP client and the OTLP
+exporter. No TLS, no DNS cache, no non-blocking API (M3).
+
+- `zrt_net_connect(host, port)` — `getaddrinfo(AF_UNSPEC, SOCK_STREAM)` +
+  connect; returns an `int64_t` fd (`>= 0`) or a negative `ZRT_ERR_NET_*`
+  code. `host` is a `zstr` (IPv4/IPv6 literal or hostname; musl-static DNS
+  works). Connect uses a **non-blocking connect + poll with a 5 s deadline**
+  (`ZRT_NET_CONNECT_MS`), then switches the fd back to blocking mode and sets
+  `SO_RCVTIMEO`/`SO_SNDTIMEO` = 5 s (`ZRT_NET_DEFAULT_MS`) plus `TCP_NODELAY`
+  (small request/response protocols).
+  Invalid/empty/oversized/NUL-containing host names and `getaddrinfo` failures
+  → `ZRT_ERR_NET_RESOLVE`; port 0 → `ZRT_ERR_NET_INVALID`; refused /
+  unreachable / connect-timeout → `ZRT_ERR_NET_CONNECT`; socket creation
+  failures → `ZRT_ERR_NET_IO`.
+- `zrt_net_send(fd, buf, len)` — blocking send-all (EINTR retried,
+  `MSG_NOSIGNAL`: no SIGPIPE); returns `len` on success, negative code
+  otherwise.
+- `zrt_net_recv(fd, buf, cap)` — one blocking recv; returns bytes read,
+  `0` = EOF, or a negative code (`SO_RCVTIMEO` expiry → `ZRT_ERR_NET_IO`).
+  Callers loop until 0/error to read a whole message.
+- `zrt_net_close(fd)` — `close(2)`; returns 0 or a negative code. The handle is
+  a raw fd with single-close semantics: do not use it after close (no fd
+  registry).
+- `zrt_net_set_timeout(fd, ms)` — sets `SO_RCVTIMEO`/`SO_SNDTIMEO`; `ms > 0`
+  is the timeout in milliseconds, `ms == 0` disables it (blocking), negative →
+  `ZRT_ERR_NET_INVALID`.
+
+### Error codes
+
+| Code | Value | `zrt_error_name` |
+|---|---|---|
+| `ZRT_ERR_NET_RESOLVE` | `-4006` | `NetResolve` |
+| `ZRT_ERR_NET_CONNECT` | `-4007` | `NetConnect` |
+| `ZRT_ERR_NET_IO` | `-4008` | `NetIo` |
+| `ZRT_ERR_NET_INVALID` | `-4009` | `NetInvalid` |
+
+### Limits
+
+1. No TLS, no HTTP/2, no DNS cache, no connection pool (M3); each connect does
+   a fresh `getaddrinfo` (DNS resolution time is bounded by the system
+   resolver, **not** by the 5 s connect deadline).
+2. Blocking I/O only; no async/event-loop integration (M3). Timeouts come from
+   `SO_RCVTIMEO`/`SO_SNDTIMEO`; a timeout in `send`/`recv` surfaces as
+   `ZRT_ERR_NET_IO`.
+3. Raw fd handles: single close, no lifetime registry — using a closed or
+   foreign handle is undefined.
+4. No socket options beyond `TCP_NODELAY`/timeouts (no keepalive tuning,
+   bind/local address, proxy support).
 
 ## Text search implementation (§8.2)
 

@@ -1956,8 +1956,8 @@ const Self = struct {
         return null;
     }
 
-    fn refineBlock(self: *Self, b: *const ast.Block, changed: *bool, touched: *std.StringHashMap(void), nested_loop: *bool) std.mem.Allocator.Error!void {
-        for (b.stmts) |st| try self.refineStmt(st, changed, touched, nested_loop);
+    fn refineBlock(self: *Self, b: *const ast.Block, changed: *bool, touched: *std.StringHashMap(void), nested_loop: *bool, mult: ?i128, done: *std.StringHashMap(void)) std.mem.Allocator.Error!void {
+        for (b.stmts) |st| try self.refineStmt(st, changed, touched, nested_loop, mult, done);
         if (b.tail) |t| try self.refineExpr(t, changed, touched);
     }
 
@@ -1968,64 +1968,143 @@ const Self = struct {
         _ = touched;
     }
 
-    fn refineStmt(self: *Self, st: *const ast.Stmt, changed: *bool, touched: *std.StringHashMap(void), nested_loop: *bool) std.mem.Allocator.Error!void {
+    fn refineStmt(self: *Self, st: *const ast.Stmt, changed: *bool, touched: *std.StringHashMap(void), nested_loop: *bool, mult: ?i128, done: *std.StringHashMap(void)) std.mem.Allocator.Error!void {
         switch (st.*) {
             .assign => |a| {
-                const ft = self.fieldTarget(a.target) orelse return;
-                const loc = self.localPtr(ft.root) orelse return;
-                try touched.put(try self.alloc.dupe(u8, ft.root), {});
-                if (a.op != .assign) {
-                    if (loc.invariant_ranges) return;
-                    // Compound writes into aggregate fields cannot be bounded here.
-                    if (loc.field_ranges) |fm| {
-                        if (fm.get(ft.name) != null) {
-                            // Widen to "unknown" once; caller must not mark invariant.
+                if (self.fieldTarget(a.target)) |ft| {
+                    const loc = self.localPtr(ft.root) orelse return;
+                    try touched.put(try self.alloc.dupe(u8, ft.root), {});
+                    if (a.op != .assign) {
+                        if (loc.invariant_ranges) return;
+                        // Compound writes into aggregate fields cannot be bounded here.
+                        if (loc.field_ranges) |fm| {
+                            if (fm.get(ft.name) != null) {
+                                // Widen to "unknown" once; caller must not mark invariant.
+                                loc.field_ranges = null;
+                                changed.* = true;
+                            }
+                        }
+                        return;
+                    }
+                    const r = self.staticRange(a.value) orelse {
+                        if (loc.invariant_ranges) return; // outer fixed point already covers this
+                        if (loc.field_ranges != null) {
                             loc.field_ranges = null;
                             changed.* = true;
                         }
+                        return;
+                    };
+                    if (loc.field_ranges == null) {
+                        const m = try self.alloc.create(RangeMap);
+                        m.* = RangeMap.init(self.alloc);
+                        loc.field_ranges = m;
+                    }
+                    const fm = loc.field_ranges.?;
+                    if (fm.getPtr(ft.name)) |existing| {
+                        const lo = @min(existing[0], r[0]);
+                        const hi = @max(existing[1], r[1]);
+                        if (lo != existing[0] or hi != existing[1]) {
+                            existing.* = .{ lo, hi };
+                            changed.* = true;
+                        }
+                    } else {
+                        try fm.put(try self.alloc.dupe(u8, ft.name), r);
+                        changed.* = true;
                     }
                     return;
                 }
-                const r = self.staticRange(a.value) orelse {
-                    if (loc.invariant_ranges) return; // outer fixed point already covers this
-                    if (loc.field_ranges != null) {
-                        loc.field_ranges = null;
+                // M2-20: scalar accumulators / counters. With a provable trip
+                // count since the declaration (`k<ITERS` × inner `i<C`), the
+                // value after the loop lies in init ± g*value_range, enabling
+                // unchecked `count += 1` / `checksum += count`.
+                const id = switch (a.target.*) {
+                    .ident => |x| x,
+                    else => return,
+                };
+                const loc = self.localPtr(id.name) orelse return;
+                if (!isIntLike(loc.ty)) return;
+                try touched.put(try self.alloc.dupe(u8, id.name), {});
+                if (loc.invariant_ranges) return;
+                if (mult == null) {
+                    if (loc.rmin != null or loc.rmax != null) {
+                        loc.rmin = null;
+                        loc.rmax = null;
+                        changed.* = true;
+                    }
+                    return;
+                }
+                const since = self.loopIterationsSince(loc.decl_loop_depth) orelse {
+                    if (loc.rmin != null or loc.rmax != null) {
+                        loc.rmin = null;
+                        loc.rmax = null;
                         changed.* = true;
                     }
                     return;
                 };
-                if (loc.field_ranges == null) {
-                    const m = try self.alloc.create(RangeMap);
-                    m.* = RangeMap.init(self.alloc);
-                    loc.field_ranges = m;
-                }
-                const fm = loc.field_ranges.?;
-                if (fm.getPtr(ft.name)) |existing| {
-                    const lo = @min(existing[0], r[0]);
-                    const hi = @max(existing[1], r[1]);
-                    if (lo != existing[0] or hi != existing[1]) {
-                        existing.* = .{ lo, hi };
+                const gmul = @mulWithOverflow(mult.?, since);
+                if (gmul[1] != 0) return;
+                const g = gmul[0];
+                if (a.op == .add or a.op == .sub) {
+                    if (done.contains(id.name)) return;
+                    try done.put(try self.alloc.dupe(u8, id.name), {});
+                    if (loc.rmin == null or loc.rmax == null) return;
+                    const vr = self.staticRange(a.value) orelse return;
+                    const lo_delta_mul = @mulWithOverflow(g, if (a.op == .add) vr[0] else -vr[1]);
+                    const hi_delta_mul = @mulWithOverflow(g, if (a.op == .add) vr[1] else -vr[0]);
+                    if (lo_delta_mul[1] != 0 or hi_delta_mul[1] != 0) return;
+                    // Loop body may execute 0..g times.
+                    const dlo = @min(@as(i128, 0), lo_delta_mul[0]);
+                    const dhi = @max(@as(i128, 0), hi_delta_mul[0]);
+                    const lo = @addWithOverflow(loc.rmin.?, dlo);
+                    const hi = @addWithOverflow(loc.rmax.?, dhi);
+                    if (lo[1] != 0 or hi[1] != 0) return;
+                    if (!rangeFits(loc.ty, lo[0], hi[0])) return;
+                    if (lo[0] != loc.rmin.? or hi[0] != loc.rmax.?) {
+                        loc.rmin = lo[0];
+                        loc.rmax = hi[0];
                         changed.* = true;
                     }
-                } else {
-                    try fm.put(try self.alloc.dupe(u8, ft.name), r);
-                    changed.* = true;
+                } else if (a.op == .assign) {
+                    const r = self.staticRange(a.value) orelse return;
+                    if (loc.rmin == null or loc.rmax == null) {
+                        loc.rmin = r[0];
+                        loc.rmax = r[1];
+                        changed.* = true;
+                    } else {
+                        const lo = @min(loc.rmin.?, r[0]);
+                        const hi = @max(loc.rmax.?, r[1]);
+                        if (lo != loc.rmin.? or hi != loc.rmax.?) {
+                            loc.rmin = lo;
+                            loc.rmax = hi;
+                            changed.* = true;
+                        }
+                    }
                 }
             },
-            .block_stmt => |b| try self.refineBlock(b.block, changed, touched, nested_loop),
+            .block_stmt => |b| try self.refineBlock(b.block, changed, touched, nested_loop, mult, done),
             .expr_stmt => |x| {
-                try self.refineExprStmt(x.expr, changed, touched, nested_loop);
+                try self.refineExprStmt(x.expr, changed, touched, nested_loop, mult, done);
                 try self.invalidateBorrowedLocals(x.expr, changed);
             },
             .while_stmt => |w| {
                 nested_loop.* = true;
-                try self.refineBlock(w.body, changed, touched, nested_loop);
+                // Trip count of this nested loop (if provable) multiplies the
+                // per-execution multiplier for scalar accumulator ranges.
+                var nested_mult: ?i128 = null;
+                if (mult) |m| {
+                    if (self.condTripCount(w.cond)) |c| {
+                        const mm = @mulWithOverflow(m, @as(i128, @intCast(c)));
+                        if (mm[1] == 0) nested_mult = mm[0];
+                    }
+                }
+                try self.refineBlock(w.body, changed, touched, nested_loop, nested_mult, done);
             },
             .for_stmt => |f| {
                 nested_loop.* = true;
-                try self.refineBlock(f.body, changed, touched, nested_loop);
+                // Range not resolved here: treat executions as unknown for scalars.
+                try self.refineBlock(f.body, changed, touched, nested_loop, null, done);
             },
-            .defer_stmt => |d| try self.refineStmt(d.body, changed, touched, nested_loop),
+            .defer_stmt => |d| try self.refineStmt(d.body, changed, touched, nested_loop, mult, done),
             else => {},
         }
     }
@@ -2070,19 +2149,19 @@ const Self = struct {
         }
     }
 
-    fn refineExprStmt(self: *Self, e: *const ast.Expr, changed: *bool, touched: *std.StringHashMap(void), nested_loop: *bool) std.mem.Allocator.Error!void {
+    fn refineExprStmt(self: *Self, e: *const ast.Expr, changed: *bool, touched: *std.StringHashMap(void), nested_loop: *bool, mult: ?i128, done: *std.StringHashMap(void)) std.mem.Allocator.Error!void {
         switch (e.*) {
             .if_expr => |x| {
-                for (x.branches) |br| try self.refineBlock(br.then, changed, touched, nested_loop);
-                if (x.else_block) |eb| try self.refineBlock(eb, changed, touched, nested_loop);
+                for (x.branches) |br| try self.refineBlock(br.then, changed, touched, nested_loop, mult, done);
+                if (x.else_block) |eb| try self.refineBlock(eb, changed, touched, nested_loop, mult, done);
             },
             .match_expr => |x| {
-                for (x.arms) |arm| try self.refineBlock(arm.body, changed, touched, nested_loop);
+                for (x.arms) |arm| try self.refineBlock(arm.body, changed, touched, nested_loop, mult, done);
             },
-            .block => |b| try self.refineBlock(b, changed, touched, nested_loop),
-            .unsafe_block => |b| try self.refineBlock(b.block, changed, touched, nested_loop),
-            .scope_block => |b| try self.refineBlock(b.body, changed, touched, nested_loop),
-            .try_block => |b| try self.refineBlock(b.block, changed, touched, nested_loop),
+            .block => |b| try self.refineBlock(b, changed, touched, nested_loop, mult, done),
+            .unsafe_block => |b| try self.refineBlock(b.block, changed, touched, nested_loop, mult, done),
+            .scope_block => |b| try self.refineBlock(b.body, changed, touched, nested_loop, mult, done),
+            .try_block => |b| try self.refineBlock(b.block, changed, touched, nested_loop, mult, done),
             else => {},
         }
     }
@@ -2111,18 +2190,65 @@ const Self = struct {
         };
     }
 
+    /// Syntactic trip count for a nested `while` condition, usable during
+    /// refinement (before inner loop variables are registered as locals).
+    fn condTripCount(self: *Self, cond: *const ast.Expr) ?u64 {
+        const bin = switch (cond.*) {
+            .binary => |b| b,
+            else => return null,
+        };
+        switch (bin.op) {
+            .and_ => {
+                const a = self.condTripCount(bin.lhs);
+                const b = self.condTripCount(bin.rhs);
+                if (a != null and b != null) return @min(a.?, b.?);
+                return a orelse b;
+            },
+            .lt, .le => {
+                if (bin.lhs.* == .binary) {
+                    const sq = bin.lhs.binary;
+                    if (sq.op == .mul and sq.lhs.* == .ident and sq.rhs.* == .ident and
+                        std.mem.eql(u8, sq.lhs.ident.name, sq.rhs.ident.name))
+                    {
+                        const n = self.constIntValue(bin.rhs) orelse return null;
+                        if (n <= 0) return null;
+                        const lim: u128 = if (bin.op == .lt) @intCast(n - 1) else @intCast(n);
+                        var root: u128 = 0;
+                        while ((root + 1) * (root + 1) <= lim) root += 1;
+                        return @intCast(root + 1);
+                    }
+                }
+                if (bin.lhs.* != .ident) return null;
+                if (self.constIntValue(bin.rhs)) |v| {
+                    if (v < 0) return null;
+                    return @intCast(if (bin.op == .lt) v else v + 1);
+                }
+                if (self.lenSourceOf(bin.rhs)) |src| {
+                    return src.known_len orelse self.collectionLenOf(switch (bin.rhs.*) {
+                        .builtin => |b| b.args[0],
+                        .field => |f| f.obj,
+                        else => return null,
+                    });
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+
     fn refineLoopInvariants(self: *Self, body: *const ast.Block) std.mem.Allocator.Error!void {
         if (self.loop_indices.items.len == 0) return;
         self.virtual_ranges.clearRetainingCapacity();
         self.collectBodyRanges(body);
         defer self.virtual_ranges.clearRetainingCapacity();
         var touched = std.StringHashMap(void).init(self.alloc);
+        var scalar_done = std.StringHashMap(void).init(self.alloc);
         var stable = false;
         var nested_loop = false;
         var iter: u32 = 0;
         while (iter < 64) : (iter += 1) {
             var changed = false;
-            try self.refineBlock(body, &changed, &touched, &nested_loop);
+            try self.refineBlock(body, &changed, &touched, &nested_loop, 1, &scalar_done);
             if (!changed) {
                 stable = true;
                 break;
@@ -2131,9 +2257,11 @@ const Self = struct {
         var it = touched.iterator();
         while (it.next()) |entry| {
             const loc = self.localPtr(entry.key_ptr.*) orelse continue;
-            if (stable and loc.field_ranges != null) {
+            const has_fields = loc.field_ranges != null;
+            const has_scalar = loc.rmin != null or loc.rmax != null;
+            if (stable and (has_fields or has_scalar)) {
                 loc.invariant_ranges = true;
-            } else {
+            } else if (has_fields or has_scalar) {
                 loc.rmin = null;
                 loc.rmax = null;
                 loc.field_ranges = null;
@@ -4209,6 +4337,15 @@ const Self = struct {
                 }
                 const tmpv = try self.tmp("z_s");
                 try self.line(buf, "zstr {s} = {s};", .{ tmpv, objv.text });
+                // M2-20: proven index range [0, len) removes the check.
+                if (objv.known_len) |ln| {
+                    if (idv.known == null and idv.rmin != null and idv.rmax != null and idv.range_stable and
+                        idv.rmin.? >= 0 and idv.rmax.? < @as(i128, @intCast(ln)))
+                    {
+                        self.countElimIter();
+                        return .{ .text = try self.fmt("({s}).ptr[{s}]", .{ tmpv, idv.text }), .ty = elem_ty, .lvalue = true };
+                    }
+                }
                 // §8.4.3.4: induction variable bounded by this base's length.
                 if (self.loopIndexSafe(objv.text, idx, objv.ty, objv.known_len)) {
                     self.countElimIter();
@@ -4248,6 +4385,15 @@ const Self = struct {
                 const stc = try self.cType(objv.ty);
                 const tmpv = try self.tmp("z_sl");
                 try self.line(buf, "{s} {s} = {s};", .{ stc, tmpv, objv.text });
+                // M2-20: proven index range [0, len) removes the check.
+                if (objv.known_len) |ln| {
+                    if (idv.known == null and idv.rmin != null and idv.rmax != null and idv.range_stable and
+                        idv.rmin.? >= 0 and idv.rmax.? < @as(i128, @intCast(ln)))
+                    {
+                        self.countElimIter();
+                        return .{ .text = try self.fmt("({s}).ptr[{s}]", .{ tmpv, idv.text }), .ty = elem.*, .lvalue = true };
+                    }
+                }
                 if (self.loopIndexSafe(objv.text, idx, objv.ty, objv.known_len)) {
                     self.countElimIter();
                     return .{
@@ -4294,6 +4440,17 @@ const Self = struct {
                     const tmpv = try self.tmp("z_ar");
                     try self.line(buf, "{s} {s} = {s};", .{ atc, tmpv, objv.text });
                     base = try self.fmt("({s}).d", .{tmpv});
+                }
+                // M2-20: proven index range [0, len) removes the check directly.
+                if (idv.known == null and idv.rmin != null and idv.rmax != null and idv.range_stable and
+                    idv.rmin.? >= 0 and idv.rmax.? < @as(i128, @intCast(a.len)))
+                {
+                    self.countElimIter();
+                    return .{
+                        .text = try self.fmt("{s}[{s}]", .{ base, idv.text }),
+                        .ty = a.elem.*,
+                        .lvalue = true,
+                    };
                 }
                 // §8.4.3.4: induction variable bounded by this base's length.
                 if (self.loopIndexSafe(objv.text, idx, objv.ty, objv.known_len)) {
@@ -10089,4 +10246,98 @@ test "codegen: M2-19b &T aggregate field/index access uses -> (generic + plain s
     try testing.expect(std.mem.indexOf(u8, gr, "(p).x") == null);
     // -Werror compile + run: total = 1+2+3+4 = 10, getx = 7.
     try t.compileRun(c, "10\n7\n");
+}
+
+
+test "codegen: M2-20 range-index elimination + trip-count unchecked add (positive/negative)" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const i32t = t.namedTy("i32");
+    const i64t = t.namedTy("i64");
+    const uszt = t.namedTy("usize");
+
+    // fn counted() -> i64 { var total=0; var i=0; while(i<4){ var j=0; while(j<8){ total += 1; j += 1; } i += 1; } return total; }
+    const counted = t.fnDeclPtr("counted", &[_]ast.Param{}, i64t, t.block(&[_]*ast.Stmt{
+        t.letStmt("total", i64t, t.intLit("0"), true),
+        t.letStmt("i", uszt, t.intLit("0"), true),
+        t.whileStmt(t.binary(.lt, t.ident("i"), t.intLit("4")), t.block(&[_]*ast.Stmt{
+            t.letStmt("j", uszt, t.intLit("0"), true),
+            t.whileStmt(t.binary(.lt, t.ident("j"), t.intLit("8")), t.block(&[_]*ast.Stmt{
+                t.assignStmt(t.ident("total"), .add, t.intLit("1")),
+                t.assignStmt(t.ident("j"), .add, t.intLit("1")),
+            }, null)),
+            t.assignStmt(t.ident("i"), .add, t.intLit("1")),
+        }, null)),
+        t.retStmt(t.ident("total")),
+    }, null), &[_][]const u8{});
+
+    // Negative: unknown trip count (parameter n) -> checked i64 add stays.
+    const unknown = t.fnDeclPtr("unknown_n", &[_]ast.Param{.{ .name = "n", .ty = uszt, .span = .{} }}, i64t, t.block(&[_]*ast.Stmt{
+        t.letStmt("acc", i64t, t.intLit("0"), true),
+        t.letStmt("i", uszt, t.intLit("0"), true),
+        t.whileStmt(t.binary(.lt, t.ident("i"), t.ident("n")), t.block(&[_]*ast.Stmt{
+            t.assignStmt(t.ident("acc"), .add, t.intLit("1")),
+            t.assignStmt(t.ident("i"), .add, t.intLit("1")),
+        }, null)),
+        t.retStmt(t.ident("acc")),
+    }, null), &[_][]const u8{});
+
+    // fn pidx() -> i32 { let a=[16]i32{1..16}; var p=0; var s=0; while (p*p < 16) { s += a[p]; p += 1; } return s; }
+    const arr16 = t.arrayLitExpr(i32t, &[_]*ast.Expr{
+        t.intLit("1"), t.intLit("2"), t.intLit("3"), t.intLit("4"),
+        t.intLit("5"), t.intLit("6"), t.intLit("7"), t.intLit("8"),
+        t.intLit("9"), t.intLit("10"), t.intLit("11"), t.intLit("12"),
+        t.intLit("13"), t.intLit("14"), t.intLit("15"), t.intLit("16"),
+    });
+    const p_sq_cond = t.binary(.lt, t.binary(.mul, t.ident("p"), t.ident("p")), t.intLit("16"));
+    const pidx = t.fnDeclPtr("pidx", &[_]ast.Param{}, i32t, t.block(&[_]*ast.Stmt{
+        t.letStmt("a", t.arrayTy(16, i32t), arr16, false),
+        t.letStmt("p", uszt, t.intLit("0"), true),
+        t.letStmt("s", i32t, t.intLit("0"), true),
+        t.whileStmt(p_sq_cond, t.block(&[_]*ast.Stmt{
+            t.assignStmt(t.ident("s"), .add, t.index(t.ident("a"), t.ident("p"))),
+            t.assignStmt(t.ident("p"), .add, t.intLit("1")),
+        }, null)),
+        t.retStmt(t.ident("s")),
+    }, null), &[_][]const u8{});
+    // Negative: [2]T but proven range p<=3 -> must keep the bounds check.
+    const arr2 = t.arrayLitExpr(i32t, &[_]*ast.Expr{ t.intLit("1"), t.intLit("2") });
+    const bad = t.fnDeclPtr("bad_range", &[_]ast.Param{}, i32t, t.block(&[_]*ast.Stmt{
+        t.letStmt("a", t.arrayTy(2, i32t), arr2, false),
+        t.letStmt("p", uszt, t.intLit("0"), true),
+        t.letStmt("s", i32t, t.intLit("0"), true),
+        t.whileStmt(p_sq_cond, t.block(&[_]*ast.Stmt{
+            t.assignStmt(t.ident("s"), .add, t.index(t.ident("a"), t.ident("p"))),
+            t.assignStmt(t.ident("p"), .add, t.intLit("1")),
+        }, null)),
+        t.retStmt(t.ident("s")),
+    }, null), &[_][]const u8{});
+
+    const main_body = t.block(&[_]*ast.Stmt{
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.ident("counted"), &[_]*ast.Expr{}), i64t)})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.ident("pidx"), &[_]*ast.Expr{}), i64t)})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+    }, null);
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, main_body, &[_][]const u8{});
+    const c = try t.emitProgram(t.file(&[_]ast.Item{
+        .{ .fn_decl = counted },
+        .{ .fn_decl = unknown },
+        .{ .fn_decl = pidx },
+        .{ .fn_decl = bad },
+        .{ .fn_decl = main },
+    }));
+    const cr = testRegion(c, "int64_t z_counted(void) {") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, cr, "zrt_add_i64") == null);
+    try testing.expect(std.mem.indexOf(u8, cr, "total += ") != null);
+    const ur = testRegion(c, "int64_t z_unknown_n(size_t n) {") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, ur, "zrt_add_i64") != null);
+    const pr = testRegion(c, "int32_t z_pidx(void) {") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, pr, "zrt_check_index") == null);
+    try testing.expect(std.mem.indexOf(u8, pr, "zrt_mul_u64") == null);
+    const br = testRegion(c, "int32_t z_bad_range(void) {") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, br, "zrt_check_index") != null);
+    // counted = 4*8 = 32; pidx = 1+2+3+4 = 10.
+    try t.compileRun(c, "32\n10\n");
 }

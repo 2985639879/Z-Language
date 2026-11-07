@@ -1,0 +1,240 @@
+#![unsafe]
+
+//! Z M2-21 标准库：最小 HTTP/1.1 客户端（阻塞；RFC-0012 §10.7.2 前置）。
+//!
+//! `http_request` 组装请求（GET/POST 等）、发送、把**原始响应字节**读入调用方缓冲并
+//! 返回字节数；状态码/头部/body 由上层解析（`http_parse_status`/`http_find_body`）。
+//! 请求固定 `Connection: close`（读到 EOF 为止，避免 keep-alive 阻塞）。
+//!
+//! 限制（M2）：无 TLS、无 chunked **请求**（响应 chunked 以原始字节返回，不做解码）、
+//! 请求缓冲上限 `HC_MAX_REQUEST`=8192 字节（超出 → error.too_large）、无重定向/代理；
+//! 网络错误在本层统一映射为 `error.io`（细分错误见 std.net.TcpStream）。
+
+import std.net;
+import std.obs_rt;
+import std.text;
+
+error HttpClientError {
+    resolve
+    connect
+    io
+    timeout
+    too_large
+}
+
+/// 请求缓冲上限（含请求行/头/body）。
+pub const HC_MAX_REQUEST: usize = 8192;
+
+fn hc_put_byte(out: *mut u8, cap: usize, pos: usize, b: u8) -> usize {
+    if (pos < cap) {
+        *(out + pos) = b;
+    }
+    return pos + 1;
+}
+
+fn hc_put_str(out: *mut u8, cap: usize, pos: usize, s: str) -> usize {
+    let n = @len(s);
+    var i: usize = 0;
+    var p = pos;
+    while (i < n) {
+        p = hc_put_byte(out, cap, p, s[i]);
+        i += 1;
+    }
+    return p;
+}
+
+fn hc_put_u64(out: *mut u8, cap: usize, pos: usize, v: u64) -> usize {
+    var digits: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var n: usize = 0;
+    var x = v;
+    if (x == 0) {
+        digits[0] = 48;
+        n = 1;
+    }
+    while (x > 0 and n < 20) {
+        digits[n] = (48 + (x % 10)) as u8;
+        x = x / 10;
+        n += 1;
+    }
+    var p = pos;
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        p = hc_put_byte(out, cap, p, digits[i]);
+    }
+    return p;
+}
+
+/// 组装 HTTP/1.1 请求到 out（返回逻辑长度；超 cap 时截断但返回真实所需长度以判 too_large）。
+pub fn http_build_request(method: str, host: str, port: u16, path: str, headers: str, body: str,
+    out: *mut u8, cap: usize) -> usize {
+    var p: usize = 0;
+    p = hc_put_str(out, cap, p, method);
+    p = hc_put_byte(out, cap, p, 32);
+    p = hc_put_str(out, cap, p, path);
+    p = hc_put_str(out, cap, p, " HTTP/1.1\r\nHost: ");
+    p = hc_put_str(out, cap, p, host);
+    p = hc_put_byte(out, cap, p, 58);
+    p = hc_put_u64(out, cap, p, port as u64);
+    p = hc_put_str(out, cap, p, "\r\nConnection: close\r\n");
+    p = hc_put_str(out, cap, p, headers);
+    let blen = @len(body);
+    if (blen > 0) {
+        p = hc_put_str(out, cap, p, "Content-Length: ");
+        p = hc_put_u64(out, cap, p, blen as u64);
+        p = hc_put_str(out, cap, p, "\r\n");
+    }
+    p = hc_put_str(out, cap, p, "\r\n");
+    var i: usize = 0;
+    while (i < blen) {
+        p = hc_put_byte(out, cap, p, body[i]);
+        i += 1;
+    }
+    return p;
+}
+
+/// 解析 HTTP 响应状态码（非法 → 0）。
+pub fn http_parse_status(buf: *mut u8, len: usize) -> i32 {
+    let s = obs_rt.zrt_str_make(buf, len);
+    let n = @len(s);
+    if (n < 12) {
+        return 0;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        if (s[i] == 32) {
+            if (i + 3 < n) {
+                let a = s[i + 1];
+                let b = s[i + 2];
+                let c = s[i + 3];
+                if (a >= 48 and a <= 57 and b >= 48 and b <= 57 and c >= 48 and c <= 57) {
+                    return ((a - 48) as i32) * 100 + ((b - 48) as i32) * 10 + ((c - 48) as i32);
+                }
+            }
+            return 0;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+/// 响应头/body 分界（`\r\n\r\n` 之后的下标；未找到 → 0）。
+pub fn http_find_body(buf: *mut u8, len: usize) -> usize {
+    if (len < 4) {
+        return 0;
+    }
+    var i: usize = 0;
+    while (i + 3 < len) {
+        let a = *(buf + i);
+        let b = *(buf + i + 1);
+        let c = *(buf + i + 2);
+        let d = *(buf + i + 3);
+        if (a == 13 and b == 10 and c == 13 and d == 10) {
+            return i + 4;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+/// 发送请求并读取原始响应到 `resp_buf`，返回写入字节数。
+pub fn http_request(method: str, host: str, port: u16, path: str, headers: str, body: str,
+    resp_buf: *mut u8, cap: usize) -> HttpClientError!usize {
+    var stream = net_connect(host, port) catch |e| {
+        return error.io;
+    };
+    let raw = @alloc(HC_MAX_REQUEST) catch |e| {
+        stream.close();
+        return error.too_large;
+    };
+    var req: *mut u8 = raw as *mut u8;
+    let need = http_build_request(method, host, port, path, headers, body, req, HC_MAX_REQUEST);
+    if (need > HC_MAX_REQUEST) {
+        stream.close();
+        return error.too_large;
+    }
+    let sent = stream.send(req, need) catch |e| {
+        stream.close();
+        return error.io;
+    };
+    if (sent != need) {
+        stream.close();
+        return error.io;
+    }
+    var off: usize = 0;
+    while (true) {
+        let n = stream.recv(resp_buf + off, cap - off) catch |e| {
+            stream.close();
+            return error.io;
+        };
+        if (n == 0) {
+            break;
+        }
+        off += n;
+        if (off >= cap) {
+            break;
+        }
+    }
+    stream.close();
+    return off;
+}
+
+/// GET 请求（headers 传空串）。
+pub fn http_get(host: str, port: u16, path: str, buf: *mut u8, cap: usize) -> HttpClientError!usize {
+    return http_request("GET", host, port, path, "", "", buf, cap);
+}
+
+/// POST JSON（自动 Content-Type: application/json）。
+pub fn http_post_json(host: str, port: u16, path: str, json: str, buf: *mut u8, cap: usize) -> HttpClientError!usize {
+    return http_request("POST", host, port, path, "Content-Type: application/json\r\n", json,
+        buf, cap);
+}
+
+#[test]
+fn test_http_client_pure() -> !void {
+    let raw = @alloc(512) catch |e| {
+        return error.http_client_test_failed;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    let n = http_build_request("GET", "127.0.0.1", 8080, "/x", "", "", buf, 512);
+    if (n == 0) {
+        return error.http_client_test_failed;
+    }
+    let req = obs_rt.zrt_str_make(buf, n);
+    if (text.starts_with(req, "GET /x HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n")) {
+    } else {
+        return error.http_client_test_failed;
+    }
+    let raw2 = @alloc(512) catch |e| {
+        return error.http_client_test_failed;
+    };
+    var resp: *mut u8 = raw2 as *mut u8;
+    let rn = http_build_request("POST", "h", 1, "/echo", "", "hi", resp, 512);
+    let rstr = obs_rt.zrt_str_make(resp, rn);
+    if (text.find(rstr, "Content-Length: 2\r\n\r\nhi")) |_| {
+    } else {
+        return error.http_client_test_failed;
+    }
+    return;
+}

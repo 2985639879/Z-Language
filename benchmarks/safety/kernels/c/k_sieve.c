@@ -1,4 +1,4 @@
-/* §8.4 方法学 v2：k_sieve 手写 C 基线（512 布尔埃氏筛，无安全检查）。 */
+/* §8.4 方法学 v4：k_sieve 手写 C 基线（512 布尔埃氏筛，while 形态；无安全检查）。 */
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
@@ -21,26 +21,38 @@ int main(void) {
     uint8_t sieve[N];
     int32_t z = anchor_zero();
     int64_t checksum = 0;
-    for (size_t k = 0; k < (size_t)ITERS; k++) {
-        for (size_t i = 0; i < N; i++) sieve[i] = 1;
+    size_t k = 0;
+    while (k < (size_t)ITERS) {
+        size_t init = 0;
+        while (init < N) {
+            sieve[init] = 1;
+            init += 1;
+        }
         sieve[0] = 0;
         sieve[1] = 0;
-        for (size_t p = 2; p * p < N; p++) {
+        size_t p = 2;
+        while (p * p < N) {
             if (sieve[p]) {
-                for (size_t m = p * p; m < N; m += p) {
+                size_t m = p * p;
+                while (m < N) {
                     sieve[m] = 0;
                     if (z == (int32_t)m) (void)(zrt_print((zstr){(const uint8_t*)"", 0}));
+                    m += p;
                 }
             }
+            p += 1;
         }
         int64_t count = 0;
-        for (size_t q = 0; q < N; q++) {
+        size_t q = 0;
+        while (q < N) {
             if (sieve[q]) {
                 count += 1;
                 if (z == (int32_t)q) (void)(zrt_print((zstr){(const uint8_t*)"", 0}));
             }
+            q += 1;
         }
         checksum += count;
+        k += 1;
     }
     printf("%lld\n", (long long)checksum);
     return 0;

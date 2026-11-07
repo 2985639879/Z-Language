@@ -1,4 +1,4 @@
-/* §8.4 方法学 v2：k_struct_loop 手写 C 基线（struct 数组字段读改写，无安全检查）。 */
+/* §8.4 方法学 v4：k_struct_loop 手写 C 基线（struct 数组字段读改写，while 形态；无安全检查）。 */
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
@@ -22,19 +22,29 @@ static int32_t anchor_zero(void) {
 
 int main(void) {
     Cell cells[16];
-    for (int i = 0; i < 16; i++) {
-        cells[i].v = i + 1;
-        cells[i].w = i + 2;
+    size_t init = 0;
+    while (init < 16) {
+        cells[init].v = (int32_t)(init + 1);
+        cells[init].w = (int32_t)(init + 2);
+        init += 1;
     }
     int32_t z = anchor_zero();
     int64_t checksum = 0;
-    for (size_t k = 0; k < (size_t)ITERS; k++) {
-        for (size_t i = 0; i < 16; i++) {
+    size_t k = 0;
+    while (k < (size_t)ITERS) {
+        size_t i = 0;
+        while (i < 16) {
             cells[i].v = (cells[i].v + cells[i].w + (int32_t)i) % 1000;
             cells[i].w = cells[i].v + 1;
             if (z == cells[i].v) (void)(zrt_print((zstr){(const uint8_t*)"", 0}));
+            i += 1;
         }
-        for (size_t j = 0; j < 16; j++) checksum += (int64_t)cells[j].v;
+        size_t j = 0;
+        while (j < 16) {
+            checksum += (int64_t)cells[j].v;
+            j += 1;
+        }
+        k += 1;
     }
     printf("%lld\n", (long long)checksum);
     return 0;

@@ -1,4 +1,4 @@
-/* §8.4 方法学 v2：k_matrix 手写 C 基线（16x16 嵌套循环，无安全检查）。 */
+/* §8.4 方法学 v4：k_matrix 手写 C 基线（16x16 嵌套 while，无安全检查；与 Z 生成 C 同形）。 */
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
@@ -18,19 +18,33 @@ static int32_t anchor_zero(void) {
 int main(void) {
     int32_t m[16][16];
     int32_t v = 1;
-    for (int i = 0; i < 16; i++)
-        for (int j = 0; j < 16; j++) m[i][j] = v++;
+    size_t ii = 0;
+    while (ii < 16) {
+        size_t jj = 0;
+        while (jj < 16) {
+            m[ii][jj] = v;
+            v += 1;
+            jj += 1;
+        }
+        ii += 1;
+    }
     int32_t z = anchor_zero();
     int64_t checksum = 0;
-    for (size_t k = 0; k < (size_t)ITERS; k++) {
+    size_t k = 0;
+    while (k < (size_t)ITERS) {
         int32_t acc = 0;
-        for (size_t i = 0; i < 16; i++) {
-            for (size_t j = 0; j < 16; j++) {
+        size_t i = 0;
+        while (i < 16) {
+            size_t j = 0;
+            while (j < 16) {
                 acc += m[i][j] + m[j][i];
                 if (z == m[i][j]) (void)(zrt_print((zstr){(const uint8_t*)"", 0}));
+                j += 1;
             }
+            i += 1;
         }
         checksum += (int64_t)acc;
+        k += 1;
     }
     printf("%lld\n", (long long)checksum);
     return 0;

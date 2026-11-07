@@ -21,6 +21,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -554,6 +555,10 @@ const char *zrt_error_name(uint32_t code) {
     if (code == (uint32_t)ZRT_ERR_FILE_IO) return "FileIo";
     if (code == (uint32_t)ZRT_ERR_FILE_TOOBIG) return "FileTooBig";
     if (code == (uint32_t)ZRT_ERR_FILE_INVALID) return "FileInvalid";
+    if (code == (uint32_t)ZRT_ERR_NET_RESOLVE) return "NetResolve";
+    if (code == (uint32_t)ZRT_ERR_NET_CONNECT) return "NetConnect";
+    if (code == (uint32_t)ZRT_ERR_NET_IO) return "NetIo";
+    if (code == (uint32_t)ZRT_ERR_NET_INVALID) return "NetInvalid";
     if (code == 0u) return "ok";
     for (i = 0; i < g_error_count; i++) {
         if (g_errors[i].code == code) return g_errors[i].name;
@@ -586,6 +591,10 @@ uint32_t zrt_error_code(const char *name) {
     if (strcmp(name, "FileIo") == 0) return (uint32_t)ZRT_ERR_FILE_IO;
     if (strcmp(name, "FileTooBig") == 0) return (uint32_t)ZRT_ERR_FILE_TOOBIG;
     if (strcmp(name, "FileInvalid") == 0) return (uint32_t)ZRT_ERR_FILE_INVALID;
+    if (strcmp(name, "NetResolve") == 0) return (uint32_t)ZRT_ERR_NET_RESOLVE;
+    if (strcmp(name, "NetConnect") == 0) return (uint32_t)ZRT_ERR_NET_CONNECT;
+    if (strcmp(name, "NetIo") == 0) return (uint32_t)ZRT_ERR_NET_IO;
+    if (strcmp(name, "NetInvalid") == 0) return (uint32_t)ZRT_ERR_NET_INVALID;
     return 0u;
 }
 
@@ -3106,4 +3115,198 @@ int32_t zrt_file_exists(zstr path) {
     struct stat st;
     if (!zrt_file_path(path, cpath, sizeof cpath)) return 0;
     return stat(cpath, &st) == 0 ? 1 : 0;
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* TCP client (M2-21)                                                        */
+/* ------------------------------------------------------------------------- */
+
+#define ZRT_NET_HOST_MAX 256u
+
+static int zrt_net_fd_ok(int64_t fd) {
+    return fd >= 0 && fd <= (int64_t)INT32_MAX;
+}
+
+static int zrt_net_configure(int fd, int timeout_ms) {
+    struct timeval tv;
+    int one = 1;
+    int rc = 0;
+    if (timeout_ms > 0) {
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (long)(timeout_ms % 1000) * 1000L;
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0) rc = -1;
+        if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) != 0) rc = -1;
+    }
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    return rc;
+}
+
+/* Non-blocking connect with a 5 s deadline, then back to blocking mode. */
+static int zrt_net_connect_addr(int fd, const struct addrinfo *ai, int timeout_ms, int *err_out) {
+    int flags;
+    int rc;
+    int err = 0;
+    socklen_t elen = sizeof err;
+    uint64_t deadline;
+
+    *err_out = 0;
+    flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        *err_out = errno;
+        return 0;
+    }
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+        *err_out = errno;
+        return 0;
+    }
+    rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+    if (rc != 0) {
+        if (errno != EINPROGRESS && errno != EINTR) {
+            *err_out = errno;
+            return 0;
+        }
+        deadline = zrt_now_ns() + (uint64_t)timeout_ms * 1000000ull;
+        for (;;) {
+            struct pollfd pfd;
+            uint64_t now = zrt_now_ns();
+            int remaining;
+            int pr;
+            if (now >= deadline) {
+                *err_out = ETIMEDOUT;
+                return 0;
+            }
+            remaining = (int)((deadline - now) / 1000000ull);
+            if (remaining <= 0) remaining = 1;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            pr = poll(&pfd, 1, remaining);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                *err_out = errno;
+                return 0;
+            }
+            if (pr == 0) {
+                *err_out = ETIMEDOUT;
+                return 0;
+            }
+            break;
+        }
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0) {
+            *err_out = errno;
+            return 0;
+        }
+        if (err != 0) {
+            *err_out = err;
+            return 0;
+        }
+    }
+    if (fcntl(fd, F_SETFL, flags) != 0) {
+        *err_out = errno;
+        return 0;
+    }
+    return 1;
+}
+
+int64_t zrt_net_connect(zstr host, uint16_t port) {
+    char host_c[ZRT_NET_HOST_MAX];
+    char service[16];
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    struct addrinfo *ai;
+    int64_t result = (int64_t)ZRT_ERR_NET_CONNECT;
+    size_t i;
+
+    if (host.ptr == NULL || host.len == 0u || host.len >= sizeof host_c) {
+        return (int64_t)ZRT_ERR_NET_RESOLVE;
+    }
+    for (i = 0; i < host.len; i++) {
+        if (host.ptr[i] == 0u) return (int64_t)ZRT_ERR_NET_RESOLVE;
+    }
+    memcpy(host_c, host.ptr, host.len);
+    host_c[host.len] = 0;
+    if (port == 0u) return (int64_t)ZRT_ERR_NET_INVALID;
+    (void)snprintf(service, sizeof service, "%u", (unsigned)port);
+
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    if (getaddrinfo(host_c, service, &hints, &res) != 0) {
+        return (int64_t)ZRT_ERR_NET_RESOLVE;
+    }
+    for (ai = res; ai != NULL; ai = ai->ai_next) {
+        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        int err = 0;
+        if (fd < 0) {
+            result = (int64_t)ZRT_ERR_NET_IO;
+            continue;
+        }
+        if (zrt_net_connect_addr(fd, ai, ZRT_NET_CONNECT_MS, &err)) {
+            (void)zrt_net_configure(fd, ZRT_NET_DEFAULT_MS);
+            freeaddrinfo(res);
+            return (int64_t)fd;
+        }
+        (void)close(fd);
+        if (err == ECONNREFUSED || err == ETIMEDOUT || err == EHOSTUNREACH ||
+            err == ENETUNREACH || err == ECONNRESET) {
+            result = (int64_t)ZRT_ERR_NET_CONNECT;
+        } else {
+            result = (int64_t)ZRT_ERR_NET_IO;
+        }
+    }
+    freeaddrinfo(res);
+    return result;
+}
+
+int64_t zrt_net_send(int64_t fd, uint8_t *buf, size_t len) {
+    size_t sent = 0;
+    if (!zrt_net_fd_ok(fd) || (buf == NULL && len != 0u)) {
+        return (int64_t)ZRT_ERR_NET_INVALID;
+    }
+    while (sent < len) {
+        ssize_t n = send((int)fd, buf + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return (int64_t)ZRT_ERR_NET_IO;
+        }
+        if (n == 0) return (int64_t)ZRT_ERR_NET_IO;
+        sent += (size_t)n;
+    }
+    return (int64_t)sent;
+}
+
+int64_t zrt_net_recv(int64_t fd, uint8_t *buf, size_t cap) {
+    if (!zrt_net_fd_ok(fd) || (buf == NULL && cap != 0u)) {
+        return (int64_t)ZRT_ERR_NET_INVALID;
+    }
+    for (;;) {
+        ssize_t n = recv((int)fd, buf, cap, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return (int64_t)ZRT_ERR_NET_IO; /* includes SO_RCVTIMEO expiry */
+        }
+        return (int64_t)n; /* 0 = EOF */
+    }
+}
+
+int32_t zrt_net_close(int64_t fd) {
+    if (!zrt_net_fd_ok(fd)) return ZRT_ERR_NET_INVALID;
+    if (close((int)fd) != 0) return ZRT_ERR_NET_IO;
+    return 0;
+}
+
+int32_t zrt_net_set_timeout(int64_t fd, int32_t ms) {
+    struct timeval tv;
+    if (!zrt_net_fd_ok(fd) || ms < 0) return ZRT_ERR_NET_INVALID;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (long)(ms % 1000) * 1000L;
+    if (setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0) {
+        return ZRT_ERR_NET_IO;
+    }
+    if (setsockopt((int)fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) != 0) {
+        return ZRT_ERR_NET_IO;
+    }
+    return 0;
 }

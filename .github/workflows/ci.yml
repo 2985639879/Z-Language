@@ -59,6 +59,9 @@ jobs:
       - name: Standard library extension end-to-end (§14.1)
         run: bash tests/stdlib_extra/run.sh
 
+      - name: Network client + OTLP end-to-end (§10.7, loopback)
+        run: bash tests/net/run.sh
+
       - name: Text search benchmark report (§8.2 gate)
         run: bash benchmarks/text_search/run.sh
 

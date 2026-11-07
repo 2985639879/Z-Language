@@ -1,8 +1,7 @@
-/* §8.4 方法学 v2：k_string_scan 手写 C 基线（str 逐字节扫描，无安全检查）。 */
+/* §8.4 方法学 v4：k_string_scan 手写 C 基线（str 逐字节 while，无安全检查；与 Z 生成 C 同形）。 */
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
-#include <string.h>
 #include "zrt.h"
 
 #ifndef ITERS
@@ -23,13 +22,17 @@ int main(void) {
     int32_t z = anchor_zero();
     size_t n = sizeof(TEXT) - 1;
     int64_t checksum = 0;
-    for (size_t k = 0; k < (size_t)ITERS; k++) {
+    size_t k = 0;
+    while (k < (size_t)ITERS) {
         int64_t total = 0;
-        for (size_t i = 0; i < n; i++) {
+        size_t i = 0;
+        while (i < n) {
             total += (int64_t)(uint8_t)TEXT[i];
             if (z == (int32_t)(uint8_t)TEXT[i]) (void)(zrt_print((zstr){(const uint8_t*)"", 0}));
+            i += 1;
         }
         checksum += total;
+        k += 1;
     }
     printf("%lld\n", (long long)checksum);
     return 0;

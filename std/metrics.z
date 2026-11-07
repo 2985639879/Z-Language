@@ -34,6 +34,13 @@ pub struct MetricsText {
     len: usize
 }
 
+/// 渲染结果的 str 视图（M2-21：供 OTLP/其他模块消费；缓冲由调用方拥有）。
+/// 复杂度 O(1)；分配：无；线程安全：是（视图只读）。
+pub fn metrics_text_str(txt: &mut MetricsText) -> str {
+    let n = txt.len;
+    return obs_rt.zrt_str_make((&mut txt.buf[0]) as *mut u8, n);
+}
+
 /// 文本缓冲辅助（逐字节写自身数组字段）。
 class MetricsTextBuf {
     data: [8192]u8
