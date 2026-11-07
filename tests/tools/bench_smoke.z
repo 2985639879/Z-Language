@@ -1,0 +1,23 @@
+module main;
+
+fn work(n: i64) -> i64 {
+    var s: i64 = 0;
+    var i: i64 = 0;
+    while (i < n) {
+        s += i;
+        i += 1;
+    }
+    return s;
+}
+
+#[bench]
+fn bench_work() -> void {
+    let r = work(100);
+    if (r != 4950) {
+        return;
+    }
+}
+
+fn main() -> i32 {
+    return 0;
+}

@@ -21,11 +21,11 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build --prefix ./zig-out` | ✅ `zig-out/bin/z` |
-| 编译器单测 | `zig build test` | ✅ **1288 项**，exit 0 |
+| 编译器单测 | `zig build test` | ✅ **1296 项**，exit 0 |
 | 端到端（正向） | `sh tests/run.sh` | ✅ **29/29**，stdout 与 `.expected` 逐字节一致 |
 | 端到端（负向） | `sh tests/run.sh` | ✅ **51/51**，exit 1 + 预期诊断码 |
 | 标准库/HTTP/可观测/测试框架/包管理 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh`、`tests/pkg_run.sh` | ✅ HTTP 40×3、obs 18×3、testing 11/11、stdlib_extra 29/29、fastcgi 10/10、otlp 13/13、registry 26/26、ws 13/13、net 19/19、pkg 14/14 |
-| 格式化门禁 | `bash tools/fmt_check.sh` | ✅ 140 文件 canonical + 幂等 + **format→parse** |
+| 格式化门禁 | `bash tools/fmt_check.sh` | ✅ 145 文件 canonical + 幂等 + **format→parse** |
 | 运行时 C（-Werror） | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | ✅ 0 warning |
 | 运行时自测 | `runtime/test_zrt*.c` | ✅ 并发 274、HTTP 91、net 47、ws 54、tcp 43、legacy 533 checks / 0 failures |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | ✅ PASS（A 生成 C 行/B 二进制双指标；M2-24 runtime 与 M2-27 std.text 增长经评审更新基线，阈值 5%/10%） |
@@ -64,6 +64,7 @@
 | M2-25 | 泛型 interface/impl/dyn（RFC-0019） | `tests/cases/generic_interfaces.z`；29/29 + 51/51 |
 | M2-26 | TCP/FastCGI、快照测试、yank/deprecate、OTLP traces（RFC-0020） | fastcgi 10/10、otlp 13/13、testing 11/11、registry 26/26 |
 | M2-27 | UTF-8 最小支持 + C10K 探针（RFC-0021） | stdlib_extra 29/29；C10K 探针诚实未达标 |
+| M3-1 | std.crypto/cli/mem-collections + http_ext 语义层 + `z bench/doc/fix`/`z build -g`（RFC-0022） | stdlib_extra 41/41、http_ext 3/3(42 断言)、tools 11/11 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 诚实结论
 

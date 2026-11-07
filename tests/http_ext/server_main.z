@@ -1,0 +1,229 @@
+#![unsafe]
+
+module main;
+
+import std.io;
+import std.text;
+import std.http;
+import std.http_ext;
+import std.obs_rt;
+
+// M3-1 HTTP 语义层 e2e 服务端：挂载 std.http_ext 的 helper。
+//   * /err            统一错误 JSON（404 + trace/details）
+//   * /items          offset 分页（limit 默认 5，>100 → 400）
+//   * /cursor, /cursor-end  cursor 分页（next_cursor / null）
+//   * POST /idem      Idempotency-Key 缓存（同 key 重放）
+//   * POST /idem-reset 清空幂等缓存（仅测试）
+//   * /healthz /readyz（?deps=0 → 503）
+//   * /cors-ok /cors-preject /cors-preflight（OPTIONS）
+// 端口 0 → stdout 打印 PORT=<n>。
+
+fn has(hay: str, needle: str) -> bool {
+    if (text.find(hay, needle)) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn query_value(req: &Request, name: str) -> ?str {
+    let q = req.query();
+    if (@len(q) == 0) {
+        return null;
+    }
+    let needle = name;
+    if (text.find(q, needle)) |at| {
+        var start = at + @len(needle);
+        if (start < @len(q) and q[start] == 61) {
+            start += 1;
+        } else {
+            return null;
+        }
+        var end = start;
+        while (end < @len(q) and q[end] != 38) {
+            end += 1;
+        }
+        return q[start..end];
+    }
+    return null;
+}
+
+fn parse_u64(s: str) -> u64 {
+    var v: u64 = 0;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        let c = s[i];
+        if (c >= 48 and c <= 57) {
+            v = v * 10 + ((c - 48) as u64);
+        }
+        i += 1;
+    }
+    return v;
+}
+
+fn handle_err(req: &Request, res: &mut Response) -> void {
+    err_response(res, 404, "resource_not_found", "Order 123 not found", "trace-abc",
+        "{\"field\":\"id\"}");
+}
+
+fn handle_items(req: &Request, res: &mut Response) -> void {
+    var limit: u64 = 5;
+    if (query_value(req, "limit")) |ls| {
+        limit = parse_u64(ls);
+    }
+    let _ = page_offset(res, "[{\"id\":1},{\"id\":2}]", 57, 20, limit);
+}
+
+fn handle_cursor(req: &Request, res: &mut Response) -> void {
+    if (query_value(req, "end")) |_| {
+        let _ = page_cursor(res, "[]", null);
+    } else {
+        let _ = page_cursor(res, "[{\"id\":3},{\"id\":4}]", "cursor-2");
+    }
+}
+
+fn make_created_body(key: str) -> str {
+    let cap: usize = 256;
+    let raw = @alloc(cap) catch |e| {
+        return "{\"created\":false}";
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    var p: usize = 0;
+    let pre = "{\"created\":true,\"key\":\"";
+    var i: usize = 0;
+    while (i < @len(pre)) {
+        *(buf + p) = pre[i];
+        p += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < @len(key) and p + 2 < cap) {
+        *(buf + p) = key[i];
+        p += 1;
+        i += 1;
+    }
+    let post = "\"}";
+    i = 0;
+    while (i < @len(post)) {
+        *(buf + p) = post[i];
+        p += 1;
+        i += 1;
+    }
+    return obs_rt.zrt_str_make(buf, p);
+}
+
+fn handle_idem(req: &Request, res: &mut Response) -> void {
+    if (query_value(req, "reset")) |_| {
+        idempotency_clear();
+        res.status(200);
+        res.header("Content-Type", "application/json");
+        res.bytes("{\"reset\":true}");
+        return;
+    }
+    let key_opt = idempotency_key(req);
+    if (key_opt) |key| {
+        let cap: usize = 4096;
+        let raw = @alloc(cap) catch |e| {
+            err_internal(res, "idempotency buffer allocation failed");
+            return;
+        };
+        var buf: *mut u8 = raw as *mut u8;
+        if (idempotency_get(key, buf, cap)) |cached| {
+            res.status(200);
+            res.header("Content-Type", "application/json");
+            res.header("X-Idempotent-Replay", "true");
+            res.bytes(cached);
+            @free(raw, cap);
+            return;
+        }
+        let body = make_created_body(key);
+        let _ = idempotency_put(key, body);
+        res.status(200);
+        res.header("Content-Type", "application/json");
+        res.header("X-Idempotent-Replay", "false");
+        res.bytes(body);
+        @free(raw, cap);
+    } else {
+        err_bad_request(res, "missing Idempotency-Key");
+    }
+}
+
+fn handle_healthz(req: &Request, res: &mut Response) -> void {
+    healthz(res);
+}
+
+fn handle_readyz(req: &Request, res: &mut Response) -> void {
+    var deps_ok = true;
+    if (query_value(req, "deps")) |d| {
+        if (text.eql(d, "0")) {
+            deps_ok = false;
+        }
+    }
+    readyz(res, deps_ok);
+}
+
+fn origin_of(req: &Request) -> str {
+    if (req.header("Origin")) |o| {
+        return o;
+    }
+    return "*";
+}
+
+fn handle_cors(req: &Request, res: &mut Response) -> void {
+    let origin = origin_of(req);
+    if (query_value(req, "reject")) |_| {
+        if (not cors_apply_credentials(res, origin, "*", "GET", "Content-Type", true)) {
+            err_response(res, 400, "cors_credentials_wildcard",
+                "wildcard origin cannot be used with credentials", null, null);
+            return;
+        }
+        res.status(200);
+        res.text("should not happen");
+        return;
+    }
+    if (not cors_apply(res, origin, "*", "GET, POST", "Content-Type, Idempotency-Key")) {
+        err_bad_request(res, "cors origin not allowed");
+        return;
+    }
+    res.status(200);
+    res.text("cors ok");
+}
+
+fn handle_preflight(req: &Request, res: &mut Response) -> void {
+    let origin = origin_of(req);
+    if (not cors_preflight(res, origin, "*", "GET, POST", "Content-Type, Idempotency-Key")) {
+        err_bad_request(res, "cors preflight rejected");
+    }
+}
+
+fn make_router() -> Router {
+    var r = new_router();
+    r.add("GET", "/err", handle_err);
+    r.add("GET", "/items", handle_items);
+    r.add("GET", "/cursor", handle_cursor);
+    r.add("POST", "/idem", handle_idem);
+    r.add("GET", "/healthz", handle_healthz);
+    r.add("GET", "/readyz", handle_readyz);
+    r.add("GET", "/cors", handle_cors);
+    r.add("OPTIONS", "/cors-preflight", handle_preflight);
+    return r;
+}
+
+fn handle(req: &Request, res: &mut Response) -> void {
+    var r = make_router();
+    let _ = r.dispatch(req, res);
+}
+
+fn main() -> !void {
+    var srv = new_server("127.0.0.1:0", 4, 64) catch |e| {
+        io.println("server_start_failed");
+        return;
+    };
+    io.print("PORT=");
+    io.print_int(srv.port() as i64);
+    io.newline();
+    io.flush();
+    srv.run(handle) catch |e| {
+        io.eprintln("server_stopped_with_error");
+    };
+    srv.free();
+}

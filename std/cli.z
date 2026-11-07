@@ -1,0 +1,731 @@
+#![unsafe]
+
+import std.obs_rt;
+import std.text;
+
+//! Z M3-1 标准库：命令行解析 / 退出码 / 配置优先级（规范 §16、§14.1）。
+//!
+//! 定长、无分配：`CliSpec` 最多 16 个选项，`CliArgs` 最多 16 个选项/位置参数。
+//! 支持：位置参数、`--long`、`--long=value`、`--long value`、短选项 `-x`、
+//! `-x=value`、`-x value`、`--` 终止；未知选项/缺值/缺少 required/多余位置参数 → 错误。
+//!
+//! 退出码：`CLI_EXIT_OK=0` / `ERROR=1` / `USAGE=2` / `CONFIG=3` / `DEPENDENCY=4`；
+//! 配置优先级：CLI > env > 项目文件 > 用户文件 > 默认。限制（M4）：无嵌套子命令树/本地化。
+
+error CliError {
+    usage
+    missing_value
+    unknown_option
+    missing_required
+    too_many_positionals
+}
+
+pub const CLI_EXIT_OK: i32 = 0;
+pub const CLI_EXIT_ERROR: i32 = 1;
+pub const CLI_EXIT_USAGE: i32 = 2;
+pub const CLI_EXIT_CONFIG: i32 = 3;
+pub const CLI_EXIT_DEPENDENCY: i32 = 4;
+
+/// 退出码映射（kind：0=ok/1=error/2=usage/3=config/4=dependency；越界→ERROR）。
+pub fn cli_exit_code(kind: i32) -> i32 {
+    if (kind == CLI_EXIT_OK) {
+        return CLI_EXIT_OK;
+    }
+    if (kind == CLI_EXIT_ERROR) {
+        return CLI_EXIT_ERROR;
+    }
+    if (kind == CLI_EXIT_USAGE) {
+        return CLI_EXIT_USAGE;
+    }
+    if (kind == CLI_EXIT_CONFIG) {
+        return CLI_EXIT_CONFIG;
+    }
+    if (kind == CLI_EXIT_DEPENDENCY) {
+        return CLI_EXIT_DEPENDENCY;
+    }
+    return CLI_EXIT_ERROR;
+}
+
+pub struct OptionSpec {
+    long: str
+    short: u8
+    takes_value: bool
+    required: bool
+    default_value: str
+    help: str
+}
+
+pub struct CliSpec {
+    name: str
+    usage: str
+    opts: [16]OptionSpec
+    n_opts: usize
+    max_positionals: usize
+}
+
+pub class CliArgs {
+    names: [16]str
+    values: [16]str
+    set: [16]bool
+    positionals: [16]str
+    n_opts: usize
+    n_pos: usize
+}
+
+fn cli_empty_opt() -> OptionSpec {
+    return OptionSpec {
+        long: "",
+        short: 0,
+        takes_value: false,
+        required: false,
+        default_value: "",
+        help: ""
+    };
+}
+
+fn cli_empty_args() -> CliArgs {
+    return CliArgs {
+        names: [16]str{
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            ""
+        },
+        values: [16]str{
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            ""
+        },
+        set: [16]bool{
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+        },
+        positionals: [16]str{
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            ""
+        },
+        n_opts: 0,
+        n_pos: 0,
+    };
+}
+
+/// 空解析结果（供调用方构造 out 参数）。
+pub fn cli_args_new() -> CliArgs {
+    return cli_empty_args();
+}
+
+pub fn cli_spec(name: str, usage: str) -> CliSpec {
+    return CliSpec {
+        name: name,
+        usage: usage,
+        opts: [16]OptionSpec{
+            cli_empty_opt(),
+            cli_empty_opt(),
+            cli_empty_opt(),
+            cli_empty_opt(),
+            cli_empty_opt(),
+            cli_empty_opt(),
+            cli_empty_opt(),
+            cli_empty_opt(),
+            cli_empty_opt(),
+            cli_empty_opt(),
+            cli_empty_opt(),
+            cli_empty_opt(),
+            cli_empty_opt(),
+            cli_empty_opt(),
+            cli_empty_opt(),
+            cli_empty_opt()
+        },
+        n_opts: 0,
+        max_positionals: 8,
+    };
+}
+
+/// 追加布尔 flag（如 `--verbose` / `-v`）；超 16 个选项时忽略。
+pub fn cli_flag(spec: &mut CliSpec, long: str, short: u8, help: str) -> void {
+    if (spec.n_opts < 16) {
+        spec.opts[spec.n_opts] = OptionSpec {
+            long: long,
+            short: short,
+            takes_value: false,
+            required: false,
+            default_value: "",
+            help: help
+        };
+        spec.n_opts += 1;
+    }
+}
+
+/// 追加取值选项（如 `--out FILE`）。
+pub fn cli_option(spec: &mut CliSpec, long: str, short: u8, default_value: str, required: bool,
+    help: str) -> void {
+    if (spec.n_opts < 16) {
+        spec.opts[spec.n_opts] = OptionSpec {
+            long: long,
+            short: short,
+            takes_value: true,
+            required: required,
+            default_value: default_value,
+            help: help
+        };
+        spec.n_opts += 1;
+    }
+}
+
+pub fn cli_set_max_positionals(spec: &mut CliSpec, max: usize) -> void {
+    spec.max_positionals = max;
+}
+
+fn cli_eql(a: str, b: str) -> bool {
+    if (@len(a) != @len(b)) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < @len(a)) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn cli_find_long(spec: &CliSpec, name: str) -> isize {
+    var i: usize = 0;
+    while (i < spec.n_opts) {
+        if (cli_eql(spec.opts[i].long, name)) {
+            return i as isize;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn cli_find_short(spec: &CliSpec, short: u8) -> isize {
+    var i: usize = 0;
+    while (i < spec.n_opts) {
+        if (spec.opts[i].short == short and short != 0) {
+            return i as isize;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn cli_record(out: &mut CliArgs, name: str, value: str) -> void {
+    if (out.n_opts < 16) {
+        out.names[out.n_opts] = name;
+        out.values[out.n_opts] = value;
+        out.set[out.n_opts] = true;
+        out.n_opts += 1;
+    }
+}
+
+/// 解析命令行字符串（空格分隔 token；不支持引号）到 out。
+/// `args` 不应包含 argv[0]（程序名）。
+pub fn cli_parse(args: str, spec: &CliSpec, out: &mut CliArgs) -> CliError!void {
+    var toks: [64]str = [64]str{
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        ""
+    };
+    var nt: usize = 0;
+    var start: usize = 0;
+    var k: usize = 0;
+    while (k <= @len(args) and nt < 64) {
+        if (k == @len(args) or args[k] == 32) {
+            if (k > start) {
+                toks[nt] = args[start..k];
+                nt += 1;
+            }
+            start = k + 1;
+        }
+        k += 1;
+    }
+    var ended = false;
+    var i: usize = 0;
+    while (i < nt) {
+        let tok = toks[i];
+        if (ended) {
+            if (out.n_pos >= 16) {
+                return error.too_many_positionals;
+            }
+            out.positionals[out.n_pos] = tok;
+            out.n_pos += 1;
+        } else if (cli_eql(tok, "--")) {
+            ended = true;
+        } else if (@len(tok) > 2 and tok[0] == 45 and tok[1] == 45) {
+            var eq: usize = 0;
+            var has_eq = false;
+            var j: usize = 2;
+            while (j < @len(tok)) {
+                if (tok[j] == 61) {
+                    has_eq = true;
+                    eq = j;
+                    break;
+                }
+                j += 1;
+            }
+            var name = tok;
+            if (has_eq) {
+                name = tok[0..eq];
+            }
+            let idx = cli_find_long(spec, name);
+            if (idx < 0) {
+                return error.unknown_option;
+            }
+            let opt = spec.opts[idx as usize];
+            var value = "";
+            if (opt.takes_value) {
+                if (has_eq) {
+                    value = tok[eq + 1..@len(tok)];
+                } else if (i + 1 < nt) {
+                    i += 1;
+                    value = toks[i];
+                } else {
+                    return error.missing_value;
+                }
+            } else if (has_eq) {
+                return error.usage;
+            }
+            cli_record(out, opt.long, value);
+        } else if (@len(tok) >= 2 and tok[0] == 45) {
+            let short = tok[1];
+            let idx = cli_find_short(spec, short);
+            if (idx < 0) {
+                return error.unknown_option;
+            }
+            let opt = spec.opts[idx as usize];
+            var value = "";
+            var has_eq = false;
+            if (@len(tok) > 2 and tok[2] == 61) {
+                has_eq = true;
+                value = tok[3..@len(tok)];
+            }
+            if (opt.takes_value) {
+                if (has_eq) {
+                } else if (i + 1 < nt) {
+                    i += 1;
+                    value = toks[i];
+                } else {
+                    return error.missing_value;
+                }
+            } else if (has_eq or @len(tok) > 2) {
+                return error.usage;
+            }
+            cli_record(out, opt.long, value);
+        } else {
+            if (out.n_pos >= 16) {
+                return error.too_many_positionals;
+            }
+            out.positionals[out.n_pos] = tok;
+            out.n_pos += 1;
+        }
+        i += 1;
+    }
+    if (out.n_pos > spec.max_positionals) {
+        return error.too_many_positionals;
+    }
+    var oi: usize = 0;
+    while (oi < spec.n_opts) {
+        let opt = spec.opts[oi];
+        if (opt.required) {
+            var found = false;
+            var q: usize = 0;
+            while (q < out.n_opts) {
+                if (out.set[q] and cli_eql(out.names[q], opt.long)) {
+                    found = true;
+                }
+                q += 1;
+            }
+            if (found) {
+            } else {
+                return error.missing_required;
+            }
+        }
+        if (opt.takes_value and @len(opt.default_value) > 0) {
+            var found2 = false;
+            var q2: usize = 0;
+            while (q2 < out.n_opts) {
+                if (out.set[q2] and cli_eql(out.names[q2], opt.long)) {
+                    found2 = true;
+                }
+                q2 += 1;
+            }
+            if (found2) {
+            } else {
+                cli_record(out, opt.long, opt.default_value);
+            }
+        }
+        oi += 1;
+    }
+    return;
+}
+
+/// 帮助文本写入 buf（usage + 选项列表）；返回逻辑长度（>cap 表示被截断）。
+pub fn cli_help(spec: &CliSpec, buf: *mut u8, cap: usize) -> usize {
+    var out: *mut u8 = buf;
+    var p: usize = 0;
+    p = cli_put(out, cap, p, "Usage: ");
+    p = cli_put(out, cap, p, spec.name);
+    p = cli_put(out, cap, p, " ");
+    p = cli_put(out, cap, p, spec.usage);
+    p = cli_put(out, cap, p, "\n\nOptions:\n");
+    var i: usize = 0;
+    while (i < spec.n_opts) {
+        let opt = spec.opts[i];
+        p = cli_put(out, cap, p, "  ");
+        p = cli_put(out, cap, p, opt.long);
+        if (opt.takes_value) {
+            p = cli_put(out, cap, p, " <value>");
+        }
+        if (opt.required) {
+            p = cli_put(out, cap, p, " (required)");
+        }
+        if (@len(opt.help) > 0) {
+            p = cli_put(out, cap, p, "  ");
+            p = cli_put(out, cap, p, opt.help);
+        }
+        p = cli_put(out, cap, p, "\n");
+        i += 1;
+    }
+    return p;
+}
+
+fn cli_put(out: *mut u8, cap: usize, pos: usize, s: str) -> usize {
+    var p = pos;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        if (p < cap) {
+            *(out + p) = s[i];
+        }
+        p += 1;
+        i += 1;
+    }
+    return p;
+}
+
+/// 配置优先级：CLI > env > 项目文件 > 用户文件 > 默认（返回首个非 null）。
+pub fn cli_resolve_value(cli: ?str, env: ?str, file: ?str, user_file: ?str, def: ?str) -> ?str {
+    if (cli) |v| {
+        return v;
+    }
+    if (env) |v| {
+        return v;
+    }
+    if (file) |v| {
+        return v;
+    }
+    if (user_file) |v| {
+        return v;
+    }
+    return def;
+}
+
+/// 环境变量名：`<PREFIX>_<KEY>`（大写；非字母数字→下划线）。
+pub fn cli_env_name(prefix: str, key: str, buf: *mut u8, cap: usize) -> usize {
+    var out: *mut u8 = buf;
+    var p: usize = 0;
+    var i: usize = 0;
+    while (i < @len(prefix)) {
+        var c = prefix[i];
+        if (c >= 97 and c <= 122) {
+            c = c - 32;
+        }
+        if ((c >= 65 and c <= 90) or (c >= 48 and c <= 57)) {
+        } else {
+            c = 95;
+        }
+        if (p < cap) {
+            *(out + p) = c;
+        }
+        p += 1;
+        i += 1;
+    }
+    if (p < cap) {
+        *(out + p) = 95;
+    }
+    p += 1;
+    i = 0;
+    while (i < @len(key)) {
+        var c = key[i];
+        if (c >= 97 and c <= 122) {
+            c = c - 32;
+        }
+        if ((c >= 65 and c <= 90) or (c >= 48 and c <= 57)) {
+        } else {
+            c = 95;
+        }
+        if (p < cap) {
+            *(out + p) = c;
+        }
+        p += 1;
+        i += 1;
+    }
+    return p;
+}
+
+#[test]
+fn test_cli_long_equals_and_short() -> !void {
+    var spec = cli_spec("prog", "[options] <file>");
+    cli_flag(&mut spec, "--verbose", 118, "verbose");
+    cli_option(&mut spec, "--out", 111, "", true, "output");
+    var a = cli_empty_args();
+    cli_parse("--verbose --out=x.txt in.z", &spec, &mut a) catch |e| {
+        return error.cli_test_failed;
+    };
+    if (a.set[0] and a.n_pos == 1) {
+    } else {
+        return error.cli_test_failed;
+    }
+    if (a.n_opts == 2 and cli_eql(a.names[0], "--verbose") and cli_eql(a.values[1], "x.txt") and
+        cli_eql(a.positionals[0], "in.z")) {
+    } else {
+        return error.cli_test_failed;
+    }
+    var b = cli_empty_args();
+    cli_parse("-v -o y.txt z", &spec, &mut b) catch |e| {
+        return error.cli_test_failed;
+    };
+    if (b.n_opts == 2 and cli_eql(b.values[1], "y.txt") and b.n_pos == 1) {
+    } else {
+        return error.cli_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_cli_terminator_and_defaults() -> !void {
+    var spec = cli_spec("prog", "[options]");
+    cli_flag(&mut spec, "--verbose", 0, "verbose");
+    cli_option(&mut spec, "--mode", 0, "fast", false, "mode");
+    var a = cli_empty_args();
+    cli_parse("-- --not-a-flag", &spec, &mut a) catch |e| {
+        return error.cli_test_failed;
+    };
+    if (a.n_pos == 1 and cli_eql(a.positionals[0], "--not-a-flag")) {
+    } else {
+        return error.cli_test_failed;
+    }
+    var b = cli_empty_args();
+    cli_parse("", &spec, &mut b) catch |e| {
+        return error.cli_test_failed;
+    };
+    if (b.n_opts == 1 and cli_eql(b.values[0], "fast")) {
+    } else {
+        return error.cli_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_cli_errors() -> !void {
+    var spec = cli_spec("prog", "[options]");
+    cli_option(&mut spec, "--out", 0, "", true, "output");
+    var a = cli_empty_args();
+    cli_parse("--nope", &spec, &mut a) catch |e| {
+        return;
+    };
+    return error.cli_test_failed;
+}
+
+#[test]
+fn test_cli_errors_missing_value() -> !void {
+    var spec = cli_spec("prog", "[options]");
+    cli_option(&mut spec, "--out", 0, "", false, "output");
+    var a = cli_empty_args();
+    cli_parse("--out", &spec, &mut a) catch |e| {
+        return;
+    };
+    return error.cli_test_failed;
+}
+
+#[test]
+fn test_cli_errors_required_and_positionals() -> !void {
+    var spec = cli_spec("prog", "[options]");
+    cli_option(&mut spec, "--out", 0, "", true, "output");
+    var a = cli_empty_args();
+    cli_parse("", &spec, &mut a) catch |e| {
+        return;
+    };
+    var spec2 = cli_spec("prog", "[options]");
+    cli_set_max_positionals(&mut spec2, 0);
+    var b = cli_empty_args();
+    cli_parse("extra", &spec2, &mut b) catch |e| {
+        return;
+    };
+    return error.cli_test_failed;
+}
+
+#[test]
+fn test_cli_help_exit_config() -> !void {
+    var spec = cli_spec("prog", "[options] <file>");
+    cli_flag(&mut spec, "--verbose", 118, "verbose");
+    cli_option(&mut spec, "--out", 111, "d.txt", false, "output");
+    let raw = @alloc(512) catch |e| {
+        return error.cli_test_failed;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    let hn = cli_help(&spec, buf, 512);
+    let h = obs_rt.zrt_str_make(buf, hn);
+    if (text.eql(h[0..7], "Usage: ")) {
+    } else {
+        return error.cli_test_failed;
+    }
+    if (cli_exit_code(0) == 0 and cli_exit_code(1) == 1 and cli_exit_code(2) == 2 and
+        cli_exit_code(3) == 3 and cli_exit_code(4) == 4 and cli_exit_code(9) == 1) {
+    } else {
+        return error.cli_test_failed;
+    }
+    let r1 = cli_resolve_value("cli", "env", "file", "user", "def");
+    if (r1) |v| {
+        if (text.eql(v, "cli")) {
+        } else {
+            return error.cli_test_failed;
+        }
+    } else {
+        return error.cli_test_failed;
+    }
+    let r2 = cli_resolve_value(null, "env", "file", "user", "def");
+    if (r2) |v| {
+        if (text.eql(v, "env")) {
+        } else {
+            return error.cli_test_failed;
+        }
+    } else {
+        return error.cli_test_failed;
+    }
+    let r3 = cli_resolve_value(null, null, null, null, "def");
+    if (r3) |v| {
+        if (text.eql(v, "def")) {
+        } else {
+            return error.cli_test_failed;
+        }
+    } else {
+        return error.cli_test_failed;
+    }
+    let nraw = @alloc(64) catch |e| {
+        return error.cli_test_failed;
+    };
+    var nb: *mut u8 = nraw as *mut u8;
+    let en = cli_env_name("z", "log-level", nb, 64);
+    if (text.eql(obs_rt.zrt_str_make(nb, en), "Z_LOG_LEVEL")) {
+    } else {
+        return error.cli_test_failed;
+    }
+    return;
+}

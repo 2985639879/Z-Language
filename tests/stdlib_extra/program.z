@@ -10,6 +10,9 @@ import std.encoding;
 import std.rand;
 import std.obs_rt;
 import std.text;
+import std.crypto;
+import std.cli;
+import std.mem;
 
 // M2-13 标准库扩展 e2e（RFC-0014）：args/env、文件读写、JSON、编码、集合、时间、随机。
 // 输出确定性（run.sh 3 次对比）；临时路径由 argv 传入。
@@ -285,6 +288,342 @@ fn main() -> !void {
     io.print("utf8_count=");
     io.print_int(text.text_count_codepoint("\xC3\xA9\xC3\xA9", 0xE9) as i64);
     io.newline();
+
+    // 密码学（M3-1）：SHA-256 / HMAC-SHA256 公开向量 + CSPRNG。
+    var hbuf: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let hn = crypto.crypto_sha256_hex("abc", (&mut hbuf[0]) as *mut u8, 64);
+    io.print("sha256_abc=");
+    io.println(obs_rt.zrt_str_make((&mut hbuf[0]) as *mut u8, hn));
+    let hmn = crypto.crypto_hmac_sha256_hex("Jefe", "what do ya want for nothing?", (&mut hbuf[0])
+        as *mut u8, 64);
+    io.print("hmac_ok=");
+    io.print_bool(text.eql(obs_rt.zrt_str_make((&mut hbuf[0]) as *mut u8, hmn),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+    io.newline();
+    var rb1: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var rb2: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    crypto.crypto_secure_random((&mut rb1[0]) as *mut u8, 16) catch |e| {
+        io.println("secure_random_failed");
+        return;
+    };
+    crypto.crypto_secure_random((&mut rb2[0]) as *mut u8, 16) catch |e| {
+        io.println("secure_random_failed");
+        return;
+    };
+    io.print("secure_random_ok=");
+    if (crypto.crypto_constant_time_eq(obs_rt.zrt_str_make((&mut rb1[0]) as *mut u8, 16), obs_rt
+        .zrt_str_make((&mut rb2[0]) as *mut u8, 16))) {
+        io.print_bool(false);
+    } else {
+        io.print_bool(true);
+    }
+    io.newline();
+
+    // CLI（M3-1）：参数解析/帮助/退出码/配置优先级。
+    var cli_spec0 = cli.cli_spec("prog", "[options] <file>");
+    cli.cli_flag(&mut cli_spec0, "--verbose", 118, "verbose");
+    cli.cli_option(&mut cli_spec0, "--out", 111, "", true, "output");
+    var cargs = cli.cli_args_new();
+    cli.cli_parse("--verbose --out=x.txt file.z", &cli_spec0, &mut cargs) catch |e| {
+        io.println("cli_parse_failed");
+        return;
+    };
+    io.print("cli_verbose=");
+    io.print_bool(cargs.set[0]);
+    io.newline();
+    io.print("cli_out=");
+    io.println(cargs.values[1]);
+    io.newline();
+    io.print("cli_pos=");
+    io.println(cargs.positionals[0]);
+    io.newline();
+    io.print("cli_exit_code=");
+    io.print_int(cli.cli_exit_code(2) as i64);
+    io.newline();
+    var cb: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let cenv = cli.cli_env_name("z", "log-level", (&mut cb[0]) as *mut u8, 64);
+    io.print("cli_env=");
+    io.println(obs_rt.zrt_str_make((&mut cb[0]) as *mut u8, cenv));
+
+    // 内存/容器（M3-1）：FixedBuffer / CheckedSlice / DequeI64 / PriorityQueueI64。
+    var fbbuf: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var fb = mem.fb_init((&mut fbbuf[0]) as *mut u8, 32);
+    let fba = fb.fb_alloc(8) orelse {
+        io.println("fb_failed");
+        return;
+    };
+    let fbb = fb.fb_alloc(8) orelse {
+        io.println("fb_failed");
+        return;
+    };
+    let _ = fba;
+    let _ = fbb;
+    if (fb.fb_used() == 16) {
+    } else {
+        io.println("fb_failed");
+        return;
+    }
+    fb.fb_reset();
+    io.print("fb_ok=");
+    io.print_bool(fb.fb_used() == 0);
+    io.newline();
+
+    var csraw: [4]u8 = [4]u8{ 0, 0, 0, 0 };
+    var cs = mem.checked_slice_init((&mut csraw[0]) as *mut u8, 2);
+    cs.checked_set(0, 42) catch |e| {
+        io.println("cs_failed");
+        return;
+    };
+    let cv = cs.checked_get(0) catch |e| {
+        io.println("cs_failed");
+        return;
+    };
+    var oob = false;
+    let probe = cs.checked_get(2) catch |e| {
+        oob = true;
+        0 as u8
+    };
+    let _ = probe;
+    io.print("checked_slice_ok=");
+    io.print_bool(cv == 42 and oob);
+    io.newline();
+
+    var dq = collections.deque_new(2) catch |e| {
+        io.println("deque_failed");
+        return;
+    };
+    dq.push_back(2) catch |e| {
+        io.println("deque_failed");
+        return;
+    };
+    dq.push_back(3) catch |e| {
+        io.println("deque_failed");
+        return;
+    };
+    dq.push_front(1) catch |e| {
+        io.println("deque_failed");
+        return;
+    };
+    let d0 = dq.pop_front() catch |e| {
+        io.println("deque_failed");
+        return;
+    };
+    let d1 = dq.pop_front() catch |e| {
+        io.println("deque_failed");
+        return;
+    };
+    let d2 = dq.pop_back() catch |e| {
+        io.println("deque_failed");
+        return;
+    };
+    io.print("deque_ok=");
+    io.print_bool(d0 == 1 and d1 == 2 and d2 == 3 and dq.is_empty());
+    io.newline();
+    dq.free();
+
+    var pq = collections.priority_queue_i64_new(2) catch |e| {
+        io.println("pq_failed");
+        return;
+    };
+    pq.push(5) catch |e| {
+        io.println("pq_failed");
+        return;
+    };
+    pq.push(1) catch |e| {
+        io.println("pq_failed");
+        return;
+    };
+    pq.push(3) catch |e| {
+        io.println("pq_failed");
+        return;
+    };
+    pq.push(2) catch |e| {
+        io.println("pq_failed");
+        return;
+    };
+    pq.push(4) catch |e| {
+        io.println("pq_failed");
+        return;
+    };
+    var pqok = true;
+    var expect: i64 = 1;
+    while (expect <= 5) {
+        let v = pq.pop() catch |e| {
+            pqok = false;
+            break;
+        };
+        if (v != expect) {
+            pqok = false;
+        }
+        expect += 1;
+    }
+    io.print("pq_ok=");
+    io.print_bool(pqok);
+    io.newline();
+    pq.free();
 
     io.println("stdlib_extra_ok");
 }

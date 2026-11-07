@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M2-27）
+# 规范 ↔ 实现对照矩阵（M3-1）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M2-27**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-1**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -19,12 +19,12 @@
 
 | 验收项 | 命令 | 结果 |
 |---|---|---|
-| 编译器单测 | `zig build test` | **1288 项**，exit 0（11 个 test binary） |
+| 编译器单测 | `zig build test` | **1296 项**，exit 0（13 个 test binary） |
 | 正向端到端 | `sh tests/run.sh` | **29/29**，stdout 与 `.expected` 逐字节一致 |
 | 负向端到端 | `sh tests/run.sh` | **51/51**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
 | 包管理 e2e | `tests/pkg_run.sh`（离线）、`tests/registry/run.sh`（注册表） | 14/14、26/26 |
-| 格式化 | `bash tools/fmt_check.sh` | **140 文件** canonical + 幂等 + format→parse |
+| 格式化 | `bash tools/fmt_check.sh` | **145 文件** canonical + 幂等 + format→parse |
 | 运行时自测 | `runtime/test_zrt*.c` | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533 checks，0 failures（host+musl） |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | PASS（A 行/B 二进制双指标；基线经评审更新） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0；v4 数据见 §8.4 行与 `safety-checks.md` §11–12 |
@@ -70,15 +70,15 @@
 | §13.1–13.2 | 库生态/Zig 引用 | ✅ | `z.pkg` 清单（package/dependencies/zig-dependencies A/B+reason/compiler）；`z pkg add/remove/update/list/verify/audit/sbom/publish --dry-run`（M2-8）；跨包 `import <pkg>.<module>`；锁文件+树哈希+SBOM；zig-deps 仅记账不下载（M3） |
 | §13.3 | 包管理版本/发布 | 🟡 | SemVer/约束、锁文件、verify、SBOM、离线 publish；M2-23 注册表 HTTP/JSON（publish/add/update）+ ed25519 keygen/签名/信任验证 + cache；M2-26 yank/deprecate 协议与命令（add/update 永不选 yanked、deprecated 警告；registry e2e 26/26）；TLS/https、重试/代理/私有认证、在线漏洞库、undeprecate/allow-yanked 未实现（M3） |
 | §13.4 | edition 演进 | 🟡 | `edition = "z2026"` 已在清单/`z version` 体现；多 edition 并存与 `z fix` 未实现 |
-| §14.1 | 标准库范围 | ✅ | io/core/text（含 UTF-8）/mem/sort/collections（Vec/StringBuilder/StrMap/I64Map/Box/Pair）/json/time/encoding/rand/process/fs/sync/concurrency/channel/http/http_client/net/ws/fastcgi/log/metrics/trace/otlp/test/obs_rt/algorithms；TLS/压缩/Unicode 全文/目录遍历/子进程未实现（M3） |
+| §14.1 | 标准库范围 | ✅ | io/core/text（含 UTF-8）/mem（Arena/FixedBuffer/CheckedSlice）/sort/collections（Vec/StringBuilder/StrMap/I64Map/Box/Pair/**DequeI64/PriorityQueueI64**）/json/time/encoding/rand/process/fs/sync/concurrency/channel/http/http_client/net/ws/fastcgi/log/metrics/trace/otlp/test/crypto/cli/http_ext/obs_rt/algorithms；TLS/压缩/Unicode 全文/目录遍历/子进程/i18n/serialize/compress 未实现（M3） |
 | §14.2–14.3 | API 设计/清单 | 🟡 | 文档模板（复杂度/分配/错误/线程安全）在 std 注释中执行；UTF-8 边界/编解码已实现（RFC-0015/RFC-0021）；"无 Zig 类型泄漏"由结构保证；自动检查未实现 |
 | §15.1 | Windows GUI | ⛔ | M4（`.zui` 已可编译期转换，渲染后端未实现；本仓库开发环境为 Linux） |
-| §15.2 | HTTP 语义 | ✅ | M2-10 HTTP/1.1 服务端（解析/keep-alive/chunked/HEAD/4xx/路由+中间件/有界池/超时/优雅停止）、M2-21 HTTP 客户端（GET/POST/状态码解析）、M2-24 WebSocket 服务端（RFC 6455 子集，e2e 13/13）、M2-26 通用 TCP 服务端 + FastCGI 响应端（FCGI 1.0，e2e 10/10）；WebSocket 客户端/分片/deflate/TLS/HTTP2/FastCGI multiplex 未实现（M3）；吞吐门禁待异步运行时 |
+| §15.2 | HTTP 语义 | ✅ | M2-10 HTTP/1.1 服务端、M2-21 HTTP 客户端、M2-24 WebSocket 服务端、M2-26 TCP/FastCGI；**M3-1 §15.2.1–15.2.6 语义层（std.http_ext）：统一错误 JSON/分页（limit≤100）/幂等键（进程内 8 条）/healthz·readyz/CORS（*+credentials 拒绝），e2e 42 断言**；HTTP/2/TLS/流式背压/radix 路由/分布式幂等未实现（M3） |
 | §15.3 | 数据层 | ⛔ | M3（官方库，非标准库） |
 | §16 | CLI 程序规范 | 🟡 | `z` CLI：`--help/--version`、退出码 0/1/2、统一诊断渲染；`check/build/run/test/fmt/lint/new/ui/version/pkg` 全覆盖；`fix/lsp/dap/profile/coverage/repl/self` 未实现；`--help` 本地化等细节未系统验证 |
-| §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/new/ui/version/pkg` 可用；`fix/lsp/dap/profile/coverage/repl/self/doc` 未实现（M3–M4） |
-| §17.2 | 调试信息/LSP/DAP | ⛔ | M4（明确超范围） |
-| §18 | 安全编码指南 | 🟡 | 无 SQL/HTTP 注入面故相关项不适用；密钥硬编码 Lint 未实现；Secrets 脱敏/TLS 未实现（M3）；安全消除 pass 支撑越界/溢出安全 |
+| §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/bench/doc/fix/new/ui/version/pkg` 可用（M3-1 新增 bench/doc/fix）；`lsp/dap/profile/coverage/repl/self/preview` 未实现（M3–M4） |
+| §17.2 | 调试信息/LSP/DAP | 🟡 调试信息已实现 | **M3-1 `z build -g` 输出 DWARF v5**（readelf 校验）；LSP/DAP/profiler/覆盖率/DWARF 值映射 = M4 |
+| §18 | 安全编码指南 | 🟡 | **M3-1 std.crypto（SHA-256/HMAC/constant-time/CSPRNG）+ runtime getrandom，禁止自造算法（标准向量验证）**；无 SQL/注入面；密钥硬编码 Lint/Secrets 脱敏/TLS 未实现（M3）；安全消除 pass 支撑越界/溢出安全 |
 | §19.1 | 测试框架 | ✅ | M2-12（RFC-0013）`#[test]`/`#[should_panic]`/`#[ignore]`/`#[bench]`、`z test --bench/--filter/--iters`、断言与属性测试；M2-26 快照测试 `test_snapshot`（tests/snapshots+Z_UPDATE_SNAPSHOTS，testing e2e 11/11）；mock/覆盖率/并行/fuzz/diff_test 未实现（M3） |
 | §19.2 | CI 门禁 | 🟡 | 已接入：build、单测、run.sh、fmt、code_size、safety、pkg 离线/注册表、http/obs/testing/stdlib_extra/ws/net/fastcgi/otlp、runtime 自测；依赖未实现能力的门禁（覆盖率/C10K 等）M3 |
 | §20 | 评审流程 | ✅ | ADR-0001..0004、RFC 模板、PR 检查清单在 `docs/`/`adr/`/`rfcs/`；每轮 Lead 统一验证并提交 |
@@ -494,3 +494,20 @@
   2310/5000、workers=32 0 失败；1000 连接批次 workers=32 仍失败 810/10000 → **§10.2 C10K 未达成**
   （阻塞工作池/每连接绑定 worker/无 epoll；M3 改进路径见 results.md）。
 - 回归：`./z test std` 26、run.sh 29/29+51/51、fmt canonical、http 基准 rc=0。
+
+## 附 29：M3-1（2026-11-07）— 标准库补齐 + 工具链 + HTTP 语义层（RFC-0022）
+
+- std.crypto：SHA-256（FIPS 180-4，NIST 向量）/HMAC-SHA256（RFC 4231）/hex/constant-time/
+  `crypto_secure_random`（runtime `zrt_random_bytes`：getrandom(2)→/dev/urandom，错误码 -4016/-4017）。
+- std.cli：定长无分配参数解析（长/短/`=`/`--`/位置/缺值/未知）、退出码 0..4、配置优先级 helper。
+- std.mem/collections：FixedBuffer（零堆分配）、CheckedSlice（越界 error）、DequeI64（环形+倍增）、
+  PriorityQueueI64（最小堆）。
+- std.http_ext：统一错误 JSON、offset/cursor 分页（limit≤100）、幂等键（进程内 8 条）、
+  healthz/readyz、CORS（`*`+credentials 拒绝）。
+- 工具链：`z bench`、`z doc`（Markdown API）、`z fix --edition`（最小安全迁移，幂等/--dry-run/--check）、
+  `z build -g` DWARF v5。
+- 证据：runtime rand 97/0（host+musl）；`./z test std` 29 passed；stdlib_extra **41/41**；
+  http_ext **3/3（42 断言）**；tools **11/11**；单测合计 **1296**；fmt **145 文件**；
+  code_size 经评审重新基线；CI 新增 rand/http_ext/tools 步骤。
+- 限制：crypto 无 SHA-1/MD5/AES/签名；CLI 无子命令树/本地化；Deque/PQ 仅 i64；CheckedSlice 每次检查；
+  HTTP 语义层无 TLS/分布式幂等/radix；doc 行级扫描；fix 迁移集最小；DWARF v5 仅用户/运行时对象。

@@ -1,5 +1,5 @@
 {
-  "baseline_reason": "M2-27: std.text 新增 UTF-8 支持（validate/len/decode/encode/boundary/count + 3 tests），g_stdlib 的生成 C 行数随之增加 +54.8%（导入 std.text 的程序包含新 API），其它程序 A=0.00%，monomorph 不变；属 std API 增长而非单态化膨胀，已由 Lead 评审。",
+  "baseline_reason": "M3-1: std.mem/std.collections 新增 FixedBuffer/CheckedSlice/DequeI64/PriorityQueueI64，std.crypto/http_ext/cli 新增模块；g_stdlib 生成 C 行数随导入的 std API 增长（+15.95%），其它程序 A=0.00%，属标准库 API 增长而非单态化膨胀，已由 Lead 评审。",
   "gate": {
     "block_pct": 10.0,
     "informational_metric": "monomorph",
@@ -7,7 +7,7 @@
     "review_pct": 5.0,
     "secondary_metric": "binary_bytes"
   },
-  "generated_at": "2026-11-07T11:17:31Z",
+  "generated_at": "2026-11-07T14:33:46Z",
   "optimize": "ReleaseSafe",
   "platform": "Linux 6.12.90+deb13-amd64 (x86_64)",
   "previous_baseline_comparison": {
@@ -24,10 +24,10 @@
     ],
     "monomorph_changed": []
   },
-  "previous_generated_at": "2026-11-07T10:41:29Z",
+  "previous_generated_at": "2026-11-07T11:17:31Z",
   "programs": {
     "g_aggregates": {
-      "binary_bytes": 1624920,
+      "binary_bytes": 1632224,
       "c_bytes": 6327,
       "c_lines": 207,
       "monomorph": {
@@ -38,7 +38,7 @@
       }
     },
     "g_baseline": {
-      "binary_bytes": 1623720,
+      "binary_bytes": 1631024,
       "c_bytes": 3947,
       "c_lines": 150,
       "monomorph": {
@@ -49,7 +49,7 @@
       }
     },
     "g_dyn": {
-      "binary_bytes": 1623736,
+      "binary_bytes": 1631040,
       "c_bytes": 5302,
       "c_lines": 197,
       "monomorph": {
@@ -60,7 +60,7 @@
       }
     },
     "g_errors": {
-      "binary_bytes": 1625816,
+      "binary_bytes": 1633120,
       "c_bytes": 8128,
       "c_lines": 289,
       "monomorph": {
@@ -71,7 +71,7 @@
       }
     },
     "g_funcs": {
-      "binary_bytes": 1626368,
+      "binary_bytes": 1633672,
       "c_bytes": 7626,
       "c_lines": 258,
       "monomorph": {
@@ -82,9 +82,9 @@
       }
     },
     "g_stdlib": {
-      "binary_bytes": 1690440,
-      "c_bytes": 84364,
-      "c_lines": 3060,
+      "binary_bytes": 1705656,
+      "c_bytes": 97241,
+      "c_lines": 3548,
       "monomorph": {
         "aggregates": 0,
         "funcs": 3,

@@ -719,3 +719,358 @@ fn test_i64map_basic() -> !void {
     m.free();
     return;
 }
+
+// ---------------------------------------------------------------------------
+// M3-1：DequeI64（环形缓冲）与 PriorityQueueI64（二叉最小堆）
+// ---------------------------------------------------------------------------
+
+error DequeError {
+    deque_oom
+    deque_empty
+}
+
+error HeapError {
+    heap_oom
+    heap_empty
+}
+
+/// i64 双端队列（环形缓冲，满时倍增；空 pop → error.deque_empty）。
+pub class DequeI64 {
+    data: *mut i64
+    cap: usize
+    head: usize
+    len: usize
+
+    fn ensure(self: &mut DequeI64) -> DequeError!void {
+        if (self.len < self.cap) {
+            return;
+        }
+        var newcap = self.cap * 2;
+        if (newcap < 2) {
+            newcap = 2;
+        }
+        let raw = @alloc(newcap * 8) catch |e| {
+            return error.deque_oom;
+        };
+        let np: *mut i64 = raw as *mut i64;
+        let op = self.data;
+        var i: usize = 0;
+        while (i < self.len) {
+            *(np + i) = *(op + ((self.head + i) % self.cap));
+            i += 1;
+        }
+        @free(self.data as [*]u8, self.cap * 8);
+        self.data = np;
+        self.cap = newcap;
+        self.head = 0;
+        return;
+    }
+
+    pub fn push_back(self: &mut DequeI64, v: i64) -> DequeError!void {
+        try self.ensure();
+        let idx = (self.head + self.len) % self.cap;
+        let p = self.data;
+        * (p + idx) = v;
+        self.len += 1;
+        return;
+    }
+
+    pub fn push_front(self: &mut DequeI64, v: i64) -> DequeError!void {
+        try self.ensure();
+        let newhead = (self.head + self.cap - 1) % self.cap;
+        let p = self.data;
+        * (p + newhead) = v;
+        self.head = newhead;
+        self.len += 1;
+        return;
+    }
+
+    pub fn pop_back(self: &mut DequeI64) -> DequeError!i64 {
+        if (self.len == 0) {
+            return error.deque_empty;
+        }
+        self.len -= 1;
+        let idx = (self.head + self.len) % self.cap;
+        let p = self.data;
+        return *(p + idx);
+    }
+
+    pub fn pop_front(self: &mut DequeI64) -> DequeError!i64 {
+        if (self.len == 0) {
+            return error.deque_empty;
+        }
+        let p = self.data;
+        let v = *(p + self.head);
+        self.head = (self.head + 1) % self.cap;
+        self.len -= 1;
+        return v;
+    }
+
+    pub fn len(self: &DequeI64) -> usize {
+        return self.len;
+    }
+
+    pub fn is_empty(self: &DequeI64) -> bool {
+        return self.len == 0;
+    }
+
+    pub fn cap(self: &DequeI64) -> usize {
+        return self.cap;
+    }
+
+    pub fn clear(self: &mut DequeI64) -> void {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    pub fn free(self: &mut DequeI64) -> void {
+        if (self.cap > 0) {
+            @free(self.data as [*]u8, self.cap * 8);
+            self.cap = 0;
+            self.len = 0;
+            self.head = 0;
+        }
+    }
+}
+
+pub fn deque_new(cap: usize) -> DequeError!DequeI64 {
+    var c = cap;
+    if (c < 1) {
+        c = 1;
+    }
+    let raw = @alloc(c * 8) catch |e| {
+        return error.deque_oom;
+    };
+    let p: *mut i64 = raw as *mut i64;
+    return DequeI64 { data: p, cap: c, head: 0, len: 0 };
+}
+
+fn heap_sift_up(p: *mut i64, i0: usize) -> void {
+    var i = i0;
+    while (i > 0) {
+        let parent = (i - 1) / 2;
+        let a = *(p + i);
+        let b = *(p + parent);
+        if (a < b) {
+            *(p + i) = b;
+            * (p + parent) = a;
+            i = parent;
+        } else {
+            return;
+        }
+    }
+}
+
+fn heap_sift_down(p: *mut i64, len: usize, i0: usize) -> void {
+    var i = i0;
+    while (true) {
+        var best = i;
+        let l = i * 2 + 1;
+        let r = i * 2 + 2;
+        if (l < len and *(p + l) < *(p + best)) {
+            best = l;
+        }
+        if (r < len and *(p + r) < *(p + best)) {
+            best = r;
+        }
+        if (best == i) {
+            return;
+        }
+        let t = *(p + i);
+        * (p + i) = *(p + best);
+        * (p + best) = t;
+        i = best;
+    }
+}
+
+/// i64 最小堆（push/pop/peek；空 pop/peek → error.heap_empty）。
+pub class PriorityQueueI64 {
+    data: *mut i64
+    cap: usize
+    len: usize
+
+    fn ensure(self: &mut PriorityQueueI64) -> HeapError!void {
+        if (self.len < self.cap) {
+            return;
+        }
+        var newcap = self.cap * 2;
+        if (newcap < 4) {
+            newcap = 4;
+        }
+        let raw = @alloc(newcap * 8) catch |e| {
+            return error.heap_oom;
+        };
+        let np: *mut i64 = raw as *mut i64;
+        let op = self.data;
+        var i: usize = 0;
+        while (i < self.len) {
+            *(np + i) = *(op + i);
+            i += 1;
+        }
+        @free(self.data as [*]u8, self.cap * 8);
+        self.data = np;
+        self.cap = newcap;
+        return;
+    }
+
+    pub fn push(self: &mut PriorityQueueI64, v: i64) -> HeapError!void {
+        try self.ensure();
+        let p = self.data;
+        * (p + self.len) = v;
+        self.len += 1;
+        heap_sift_up(p, self.len - 1);
+        return;
+    }
+
+    pub fn pop(self: &mut PriorityQueueI64) -> HeapError!i64 {
+        if (self.len == 0) {
+            return error.heap_empty;
+        }
+        let p = self.data;
+        let top = *(p);
+        self.len -= 1;
+        if (self.len > 0) {
+            *(p) = *(p + self.len);
+            heap_sift_down(p, self.len, 0);
+        }
+        return top;
+    }
+
+    pub fn peek(self: &PriorityQueueI64) -> HeapError!i64 {
+        if (self.len == 0) {
+            return error.heap_empty;
+        }
+        let p = self.data;
+        return *(p);
+    }
+
+    pub fn len(self: &PriorityQueueI64) -> usize {
+        return self.len;
+    }
+
+    pub fn is_empty(self: &PriorityQueueI64) -> bool {
+        return self.len == 0;
+    }
+
+    pub fn free(self: &mut PriorityQueueI64) -> void {
+        if (self.cap > 0) {
+            @free(self.data as [*]u8, self.cap * 8);
+            self.cap = 0;
+            self.len = 0;
+        }
+    }
+}
+
+pub fn priority_queue_i64_new(cap: usize) -> HeapError!PriorityQueueI64 {
+    var c = cap;
+    if (c < 4) {
+        c = 4;
+    }
+    let raw = @alloc(c * 8) catch |e| {
+        return error.heap_oom;
+    };
+    let p: *mut i64 = raw as *mut i64;
+    return PriorityQueueI64 { data: p, cap: c, len: 0 };
+}
+
+#[test]
+fn test_deque_i64() -> !void {
+    var d = deque_new(2) catch |e| {
+        return error.deque_test_failed;
+    };
+    d.push_back(2) catch |e| {
+        return error.deque_test_failed;
+    };
+    d.push_back(3) catch |e| {
+        return error.deque_test_failed;
+    };
+    d.push_front(1) catch |e| {
+        return error.deque_test_failed;
+    };
+    d.push_front(0) catch |e| {
+        return error.deque_test_failed;
+    };
+    let dl = d.len();
+    if (dl == 4) {
+    } else {
+        return error.deque_test_failed;
+    }
+    if (d.is_empty() == false) {
+    } else {
+        return error.deque_test_failed;
+    }
+    let a = d.pop_front() catch |e| {
+        return error.deque_test_failed;
+    };
+    let b = d.pop_back() catch |e| {
+        return error.deque_test_failed;
+    };
+    if (a == 0 and b == 3 and d.len() == 2) {
+    } else {
+        return error.deque_test_failed;
+    }
+    d.clear();
+    let dl2 = d.len();
+    if (dl2 == 0) {
+    } else {
+        return error.deque_test_failed;
+    }
+    if (d.is_empty()) {
+    } else {
+        return error.deque_test_failed;
+    }
+    d.pop_back() catch |e| {
+        d.free();
+        return;
+    };
+    d.free();
+    return error.deque_test_failed;
+}
+
+#[test]
+fn test_priority_queue_i64() -> !void {
+    var q = priority_queue_i64_new(2) catch |e| {
+        return error.heap_test_failed;
+    };
+    q.push(5) catch |e| {
+        return error.heap_test_failed;
+    };
+    q.push(1) catch |e| {
+        return error.heap_test_failed;
+    };
+    q.push(3) catch |e| {
+        return error.heap_test_failed;
+    };
+    q.push(2) catch |e| {
+        return error.heap_test_failed;
+    };
+    q.push(4) catch |e| {
+        return error.heap_test_failed;
+    };
+    let p = q.peek() catch |e| {
+        return error.heap_test_failed;
+    };
+    if (p != 1) {
+        return error.heap_test_failed;
+    }
+    var expect: i64 = 1;
+    while (expect <= 5) {
+        let v = q.pop() catch |e| {
+            return error.heap_test_failed;
+        };
+        if (v != expect) {
+            return error.heap_test_failed;
+        }
+        expect += 1;
+    }
+    if (q.is_empty()) {
+    } else {
+        return error.heap_test_failed;
+    }
+    q.pop() catch |e| {
+        q.free();
+        return;
+    };
+    q.free();
+    return error.heap_test_failed;
+}

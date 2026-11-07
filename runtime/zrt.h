@@ -250,6 +250,10 @@ uint32_t zrt_error_code(const char *name); /* 0 (ok) if absent             */
 #define ZRT_ERR_NET_LISTEN ((int32_t)-4014)  /* bind/listen failed               */
 #define ZRT_ERR_NET_TIMEOUT ((int32_t)-4015) /* accept deadline expired          */
 
+/* Cryptographic randomness result codes (M3-1, §18.2/§14.1). */
+#define ZRT_ERR_RAND_IO ((int32_t)-4016)      /* no OS entropy source available   */
+#define ZRT_ERR_RAND_INVALID ((int32_t)-4017) /* NULL buffer with len > 0         */
+
 /* WebSocket server result codes (RFC 6455, §15.2, M2-24). */
 #define ZRT_ERR_WS_PROTOCOL ((int32_t)-4010) /* bad frame/handshake               */
 #define ZRT_ERR_WS_TOOBIG ((int32_t)-4011)   /* payload > 1 MiB or > buffer       */
@@ -501,13 +505,28 @@ void zrt_sleep_ns(uint64_t ns); /* relative sleep, EINTR-safe */
  * CLOCK_REALTIME is unavailable; returns 0 when both clocks fail. */
 uint64_t zrt_wall_clock_ns(void);
 
-/* Non-cryptographic process-level PRNG (xorshift64*; RFC-0012) for sampling,
- * request ids and tests. Thread-safe without locks: each thread owns a TLS
- * xorshift64* state seeded lazily from a process seed mixed from wall clock,
- * pid, a global call counter and the TLS address. NOT suitable for tokens or
- * any cryptographic use. Not fork-safe: a child process inherits the parent's
- * seed (reseed in the child if independent streams matter). */
+/* NON-CRYPTOGRAPHIC process-level PRNG (xorshift64*; RFC-0012) for sampling,
+ * request jitter, shuffling and tests (std.rand). Thread-safe without locks:
+ * each thread owns a TLS xorshift64* state seeded lazily from a process seed
+ * mixed from wall clock, pid, a global call counter and the TLS address.
+ * **NOT suitable for tokens, keys, nonces, salts or anything security
+ * related** — use zrt_random_bytes() for those. Not fork-safe: a child
+ * process inherits the parent's seed (reseed in the child if independent
+ * streams matter). */
 uint64_t zrt_random_u64(void);
+
+/* CRYPTOGRAPHICALLY SECURE random bytes (M3-1, §18.2/§14.1) for tokens, keys,
+ * nonces, salts and session ids (std.crypto). Source: the Linux `getrandom(2)`
+ * syscall (raw syscall; works in static musl builds), with a fallback to
+ * reading a non-blocking /dev/urandom loop when getrandom is unavailable or
+ * fails (e.g. ENOSYS). EINTR is retried and short reads are looped.
+ *   - returns 0 on success;
+ *   - ZRT_ERR_RAND_INVALID (-4017) when buf == NULL and len > 0;
+ *   - ZRT_ERR_RAND_IO (-4016) when no OS entropy source is usable.
+ * len == 0 is a successful no-op (buf may be NULL). There is no user-space
+ * DRBG layer (the OS CSPRNG is used directly); Windows BCrypt is M3 work.
+ * Blocks until the OS has entropy (getrandom without GRND_NONBLOCK). */
+int32_t zrt_random_bytes(uint8_t *buf, size_t len);
 
 /* Process-wide static pointer slots (RFC-0012, M2-11) — std.log/std.metrics use
  * them for process singletons because Z has no top-level mutable globals.

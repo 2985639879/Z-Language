@@ -1,4 +1,4 @@
-# M1 → M2-27 交付报告 — 可运行的 Z 工具链
+# M1 → M3-1 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
@@ -32,6 +32,7 @@
 - M2-25 变更：泛型 interface/impl/dyn（RFC-0019），`Container<T>`/`impl ... for Box<i32>`/`dyn Container<i32>` 实例 vtable
 - M2-26 变更：TCP/FastCGI 响应端、快照测试、注册表 yank/deprecate、OTLP trace 导出（RFC-0020）
 - M2-27 变更：UTF-8 最小支持（RFC-0021）+ C10K 并发探针（诚实测量，§10.2 未达成）
+- M3-1 变更：std.crypto/cli/mem-collections 补齐 + std.http_ext 语义层 + `z bench/doc/fix`、`z build -g` DWARF v5（RFC-0022）
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -45,7 +46,7 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1288 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1296 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 运行时并发/通道/OS | `runtime/test_zrt_concurrency.c` | 274 checks, 0 failures |
@@ -383,6 +384,21 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   workers=32 0 失败；1000 连接批次 workers=32 仍失败 810/10000 → **§10.2 C10K 未达成**，
   阻塞工作池/每连接绑定 worker/无 epoll 的结构限制已记录（M3 路径：epoll 事件循环/状态机/背压）。
 - 限制：无 normalization/大小写/Unicode 属性/分词/BOM；C10K 需异步运行时（M3）。
+
+## 4.30 M3-1 标准库补齐 + 工具链 + HTTP 语义层（RFC-0022）
+
+- std.crypto：SHA-256（NIST 向量）/HMAC-SHA256（RFC 4231）/hex/constant-time/CSPRNG（runtime
+  getrandom→urandom，错误码 -4016/-4017）；stdlib_extra 断言 SHA/HMAC/随机。
+- std.cli：定长无分配解析（长/短/`=`/`--`/位置/缺值/未知）、退出码 0..4、配置优先级 helper。
+- std.mem/collections：FixedBuffer、CheckedSlice、DequeI64（环形+倍增）、PriorityQueueI64（最小堆）。
+- std.http_ext：统一错误 JSON、offset/cursor 分页（limit≤100）、幂等键（8 条环）、healthz/readyz、
+  CORS（`*`+credentials 拒绝）；e2e 42 断言。
+- 工具链：`z bench`、`z doc`（Markdown API）、`z fix --edition`（最小迁移，幂等/--check/--dry-run）、
+  `z build -g` DWARF v5（readelf 校验）；`tests/tools/run.sh` 11/11。
+- 证据：`./z test std` 29、stdlib_extra 41/41、http_ext 3/3、tools 11/11、单测 1296、fmt 145 文件、
+  code_size 重新基线（std API 增长）。
+- 限制：crypto 无 SHA-1/MD5/AES/签名；CLI 无子命令树/本地化；Deque/PQ 仅 i64；CheckedSlice 每次检查；
+  HTTP 语义层无 TLS/分布式幂等/radix；doc 行级扫描；fix 迁移集最小。
 
 ## 5. 已实现 / 未实现（摘要）
 

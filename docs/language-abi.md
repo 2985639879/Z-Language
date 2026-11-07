@@ -1,4 +1,4 @@
-# Z 语言 ABI 与 vtable 布局（v1，M2-27）
+# Z 语言 ABI 与 vtable 布局（v1，M3-1）
 
 > 规范依据：§4.4.4（vtable 布局由项目定义并版本化；跨 ABI 边界的 `dyn` 必须显式声明兼容性）、
 > §13.4.6（v1 不承诺稳定 ABI；跨版本 ABI 兼容需显式声明 `extern "z-abi-v1"`）。
@@ -68,6 +68,7 @@ static const z_vt_Shape z_vt_Shape_Point = { z_vt_Shape_Point_area, ..., 1u };
 | -4006..-4009 | 网络客户端 | NET_RESOLVE / NET_CONNECT / NET_IO / NET_INVALID |
 | -4010..-4013 | WebSocket | WS_PROTOCOL / WS_TOOBIG / WS_IO / WS_CLOSED |
 | -4014..-4015 | TCP 服务端 | NET_LISTEN / NET_TIMEOUT |
+| -4016..-4017 | 安全随机 | RAND_IO / RAND_INVALID |
 
 - 错误名双向映射：`zrt_error_name(code)->zstr` / `zrt_error_code(str)->int64_t`；
   `zrt_panic` 只接受静态字符串（不分配、不格式化）。

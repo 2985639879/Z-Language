@@ -37,7 +37,7 @@ jobs:
       - name: Runtime C self-tests (pthread, loopback)
         run: |
           set -e
-          for t in http concurrency net ws tcp; do
+          for t in http concurrency net ws tcp rand; do
             zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c "runtime/test_zrt_${t}.c" -I runtime -o "/tmp/zrt_${t}"
             "/tmp/zrt_${t}"
           done
@@ -85,6 +85,12 @@ jobs:
 
       - name: OTLP trace export end-to-end (§10.7, loopback)
         run: bash tests/otlp/run.sh
+
+      - name: HTTP semantics end-to-end (§15.2, loopback)
+        run: bash tests/http_ext/run.sh
+
+      - name: Toolchain bench/doc/fix/-g end-to-end (§17)
+        run: bash tests/tools/run.sh
 
       - name: Text search benchmark report (§8.2 gate)
         run: bash benchmarks/text_search/run.sh

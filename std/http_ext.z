@@ -1,0 +1,584 @@
+#![unsafe]
+
+//! Z M3-1 标准库：HTTP 语义层（规范 §15.2.1–15.2.6）。
+//!
+//! * 统一错误 JSON：`err_response` + `err_not_found/err_bad_request/err_unauthorized/err_internal`
+//! * 分页：offset/limit（limit ≤ 100，超限 400）与 cursor 二选一
+//! * 幂等键：`Idempotency-Key` 读取 + 进程内固定 8 条缓存（单线程假设，见下）
+//! * 健康检查：`healthz` / `readyz`
+//! * CORS：显式 origin/method/header；`*` + credentials 拒绝
+//!
+//! 限制（M3-1）：无 TLS、无分布式幂等存储（进程重启丢失）、无 radix 路由（M4）、
+//! 幂等缓存无锁（多 worker 并发写需调用方串行化）、错误 JSON 的 details 必须由调用方
+//! 传入合法 JSON 片段。
+
+import std.http;
+import std.obs_rt;
+import std.text;
+
+// ---------------------------------------------------------------------------
+// 小工具：JSON 输出到堆缓冲，Response 会复制 body（runtime zrt_http_res_body）。
+// ---------------------------------------------------------------------------
+
+fn ext_put_byte(out: *mut u8, cap: usize, pos: usize, b: u8) -> usize {
+    if (pos < cap) {
+        *(out + pos) = b;
+    }
+    return pos + 1;
+}
+
+fn ext_put_str(out: *mut u8, cap: usize, pos: usize, s: str) -> usize {
+    let n = @len(s);
+    var i: usize = 0;
+    var p = pos;
+    while (i < n) {
+        p = ext_put_byte(out, cap, p, s[i]);
+        i += 1;
+    }
+    return p;
+}
+
+fn ext_put_u64(out: *mut u8, cap: usize, pos: usize, v: u64) -> usize {
+    var digits: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var n: usize = 0;
+    var x = v;
+    if (x == 0) {
+        digits[0] = 48;
+        n = 1;
+    }
+    while (x > 0 and n < 20) {
+        digits[n] = (48 + (x % 10)) as u8;
+        x = x / 10;
+        n += 1;
+    }
+    var p = pos;
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        p = ext_put_byte(out, cap, p, digits[i]);
+    }
+    return p;
+}
+
+fn ext_put_escaped(out: *mut u8, cap: usize, pos: usize, s: str) -> usize {
+    let n = @len(s);
+    var i: usize = 0;
+    var p = pos;
+    while (i < n) {
+        let c = s[i];
+        if (c == 34 or c == 92) {
+            p = ext_put_byte(out, cap, p, 92);
+            p = ext_put_byte(out, cap, p, c);
+        } else if (c < 32) {
+            p = ext_put_str(out, cap, p, "?");
+        } else {
+            p = ext_put_byte(out, cap, p, c);
+        }
+        i += 1;
+    }
+    return p;
+}
+
+fn ext_view(buf: *mut u8, len: usize) -> str {
+    return obs_rt.zrt_str_make(buf, len);
+}
+
+fn ext_json_type(res: &mut Response) -> void {
+    res.header("Content-Type", "application/json");
+}
+
+// ---------------------------------------------------------------------------
+// 15.2.1 统一错误 JSON
+// ---------------------------------------------------------------------------
+
+/// 统一错误响应：`{"error":{"code","message"[,"trace_id"][,"details"]}}`
+/// - `trace_id` 为 null/空时省略；
+/// - `details_json` 为 null 时省略，否则必须是合法 JSON 值（调用方负责）。
+pub fn err_response(res: &mut Response, status: i64, code: str, message: str, trace_id: ?str,
+    details_json: ?str) -> void {
+    let cap: usize = 8192;
+    let raw = @alloc(cap) catch |e| {
+        res.status(500);
+        res.text("internal error");
+        return;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    var p: usize = 0;
+    p = ext_put_str(buf, cap, p, "{\"error\":{\"code\":\"");
+    p = ext_put_escaped(buf, cap, p, code);
+    p = ext_put_str(buf, cap, p, "\",\"message\":\"");
+    p = ext_put_escaped(buf, cap, p, message);
+    p = ext_put_str(buf, cap, p, "\"");
+    if (trace_id) |tid| {
+        if (@len(tid) > 0) {
+            p = ext_put_str(buf, cap, p, ",\"trace_id\":\"");
+            p = ext_put_escaped(buf, cap, p, tid);
+            p = ext_put_str(buf, cap, p, "\"");
+        }
+    }
+    if (details_json) |det| {
+        p = ext_put_str(buf, cap, p, ",\"details\":");
+        p = ext_put_str(buf, cap, p, det);
+    }
+    p = ext_put_str(buf, cap, p, "}}");
+    res.status(status as i32);
+    ext_json_type(res);
+    res.bytes(ext_view(buf, p));
+    @free(raw, cap);
+}
+
+pub fn err_not_found(res: &mut Response, message: str) -> void {
+    err_response(res, 404, "resource_not_found", message, null, null);
+}
+
+pub fn err_bad_request(res: &mut Response, message: str) -> void {
+    err_response(res, 400, "invalid_request", message, null, null);
+}
+
+pub fn err_unauthorized(res: &mut Response, message: str) -> void {
+    err_response(res, 401, "unauthorized", message, null, null);
+}
+
+pub fn err_internal(res: &mut Response, message: str) -> void {
+    err_response(res, 500, "internal_error", message, null, null);
+}
+
+// ---------------------------------------------------------------------------
+// 15.2.2 分页（offset/limit 与 cursor 二选一）
+// ---------------------------------------------------------------------------
+
+pub const HTTP_EXT_MAX_LIMIT: u64 = 100;
+
+/// offset/limit 分页；`limit > 100` → 400 错误 JSON，返回 false。
+pub fn page_offset(res: &mut Response, items_json: str, total: u64, offset: u64, limit: u64) -> bool {
+    if (limit > HTTP_EXT_MAX_LIMIT) {
+        err_response(res, 400, "invalid_pagination", "limit must be <= 100", null, null);
+        return false;
+    }
+    let cap = @len(items_json) + 512;
+    let raw = @alloc(cap) catch |e| {
+        err_internal(res, "pagination buffer allocation failed");
+        return false;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    var p: usize = 0;
+    p = ext_put_str(buf, cap, p, "{\"items\":");
+    p = ext_put_str(buf, cap, p, items_json);
+    p = ext_put_str(buf, cap, p, ",\"pagination\":{\"total\":");
+    p = ext_put_u64(buf, cap, p, total);
+    p = ext_put_str(buf, cap, p, ",\"offset\":");
+    p = ext_put_u64(buf, cap, p, offset);
+    p = ext_put_str(buf, cap, p, ",\"limit\":");
+    p = ext_put_u64(buf, cap, p, limit);
+    p = ext_put_str(buf, cap, p, "}}");
+    res.status(200);
+    ext_json_type(res);
+    res.bytes(ext_view(buf, p));
+    @free(raw, cap);
+    return true;
+}
+
+/// cursor 分页；`next_cursor` 为 null 时输出 JSON null。
+pub fn page_cursor(res: &mut Response, items_json: str, next_cursor: ?str) -> bool {
+    let cap = @len(items_json) + 512;
+    let raw = @alloc(cap) catch |e| {
+        err_internal(res, "cursor buffer allocation failed");
+        return false;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    var p: usize = 0;
+    p = ext_put_str(buf, cap, p, "{\"items\":");
+    p = ext_put_str(buf, cap, p, items_json);
+    p = ext_put_str(buf, cap, p, ",\"pagination\":{\"next_cursor\":");
+    if (next_cursor) |c| {
+        p = ext_put_str(buf, cap, p, "\"");
+        p = ext_put_escaped(buf, cap, p, c);
+        p = ext_put_str(buf, cap, p, "\"");
+    } else {
+        p = ext_put_str(buf, cap, p, "null");
+    }
+    p = ext_put_str(buf, cap, p, "}}");
+    res.status(200);
+    ext_json_type(res);
+    res.bytes(ext_view(buf, p));
+    @free(raw, cap);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// 15.2.3 幂等键（进程内 8 条缓存；单线程假设）
+// ---------------------------------------------------------------------------
+
+pub const HTTP_EXT_IDEM_CAP: usize = 8;
+const HTTP_EXT_IDEM_SLOT: i32 = 4;
+
+class IdemRecord {
+    used: bool
+    key_ptr: *mut u8
+    key_len: usize
+    resp_ptr: *mut u8
+    resp_len: usize
+}
+
+class IdemCache {
+    recs: *mut u8
+    count: usize
+    next: usize
+}
+
+fn idem_cache() -> ?*mut IdemCache {
+    let h = obs_rt.zrt_static_slot_get(HTTP_EXT_IDEM_SLOT);
+    if (h != 0) {
+        let ex: ?*mut IdemCache = h as *mut IdemCache;
+        return ex;
+    }
+    let raw = @alloc(@sizeOf(IdemCache)) catch |e| {
+        return null;
+    };
+    let rraw = @alloc(HTTP_EXT_IDEM_CAP * @sizeOf(IdemRecord)) catch |e| {
+        @free(raw, @sizeOf(IdemCache));
+        return null;
+    };
+    let p: *mut IdemCache = raw as *mut IdemCache;
+    (*p) = IdemCache { recs: rraw as *mut u8, count: 0, next: 0 };
+    // 初始化 8 个槽的 used 标记（其他指针字段在 used=true 前不读取）。
+    var init_i: usize = 0;
+    while (init_i < HTTP_EXT_IDEM_CAP) {
+        let init_rec = idem_rec_ptr(p, init_i);
+        (*init_rec).used = false;
+        init_i += 1;
+    }
+    let prev = obs_rt.zrt_static_slot_set(HTTP_EXT_IDEM_SLOT, raw as u64);
+    if (prev != 0) {
+        @free(rraw, HTTP_EXT_IDEM_CAP * @sizeOf(IdemRecord));
+        @free(raw, @sizeOf(IdemCache));
+        let ex: ?*mut IdemCache = prev as *mut IdemCache;
+        return ex;
+    }
+    let out: ?*mut IdemCache = p;
+    return out;
+}
+
+fn idem_rec_ptr(c: *mut IdemCache, i: usize) -> *mut IdemRecord {
+    return (c.recs + i * @sizeOf(IdemRecord)) as *mut IdemRecord;
+}
+
+fn idem_copy(s: str) -> ?*mut u8 {
+    let n = @len(s);
+    let raw = @alloc(n + 1) catch |e| {
+        return null;
+    };
+    let p: *mut u8 = raw as *mut u8;
+    var i: usize = 0;
+    while (i < n) {
+        *(p + i) = s[i];
+        i += 1;
+    }
+    return p;
+}
+
+fn idem_clear_rec(rec: *mut IdemRecord) -> void {
+    if ((*rec).used) {
+        @free((*rec).key_ptr as [*]u8, (*rec).key_len + 1);
+        @free((*rec).resp_ptr as [*]u8, (*rec).resp_len + 1);
+        (*rec).used = false;
+    }
+}
+
+/// 清空幂等缓存（测试/工具用；释放缓存的 key/response 副本）。
+pub fn idempotency_clear() -> void {
+    if (idem_cache()) |c| {
+        var i: usize = 0;
+        while (i < HTTP_EXT_IDEM_CAP) {
+            idem_clear_rec(idem_rec_ptr(c, i));
+            i += 1;
+        }
+        c.count = 0;
+        c.next = 0;
+    }
+}
+
+/// 读 `Idempotency-Key` 头（缺失返回 null）。
+pub fn idempotency_key(req: &Request) -> ?str {
+    return req.header("Idempotency-Key");
+}
+
+fn idem_find(c: *mut IdemCache, key: str) -> ?*mut IdemRecord {
+    var i: usize = 0;
+    while (i < HTTP_EXT_IDEM_CAP) {
+        let rec = idem_rec_ptr(c, i);
+        if ((*rec).used and (*rec).key_len == @len(key)) {
+            let ks = ext_view((*rec).key_ptr, (*rec).key_len);
+            if (text.eql(ks, key)) {
+                return rec;
+            }
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// 查缓存并把响应复制到 `buf`（cap 足够），返回视图；未命中/容量不足返回 null。
+pub fn idempotency_get(key: str, buf: *mut u8, cap: usize) -> ?str {
+    if (idem_cache()) |c| {
+        if (idem_find(c, key)) |rec| {
+            let n = (*rec).resp_len;
+            if (n > cap) {
+                return null;
+            }
+            var i: usize = 0;
+            while (i < n) {
+                *(buf + i) = *((*rec).resp_ptr + i);
+                i += 1;
+            }
+            return ext_view(buf, n);
+        }
+    }
+    return null;
+}
+
+/// 写入/覆盖幂等缓存（key + response 均复制；满则覆盖最旧）。成功返回 true。
+pub fn idempotency_put(key: str, response_bytes: str) -> bool {
+    if (idem_cache()) |c| {
+        if (@len(key) == 0) {
+            return false;
+        }
+        var rec = idem_rec_ptr(c, 0);
+        if (idem_find(c, key)) |found| {
+            rec = found;
+            @free((*rec).resp_ptr as [*]u8, (*rec).resp_len + 1);
+        } else {
+            if (c.count < HTTP_EXT_IDEM_CAP) {
+                rec = idem_rec_ptr(c, c.count);
+                (*rec).used = false;
+                c.count += 1;
+            } else {
+                rec = idem_rec_ptr(c, c.next);
+                idem_clear_rec(rec);
+                c.next = (c.next + 1) % HTTP_EXT_IDEM_CAP;
+            }
+        }
+        if (idem_copy(key)) |kp| {
+            if (idem_copy(response_bytes)) |rp| {
+                (*rec).used = true;
+                (*rec).key_ptr = kp;
+                (*rec).key_len = @len(key);
+                (*rec).resp_ptr = rp;
+                (*rec).resp_len = @len(response_bytes);
+                return true;
+            } else {
+                @free(kp as [*]u8, @len(key) + 1);
+                (*rec).used = false;
+                return false;
+            }
+        } else {
+            (*rec).used = false;
+            return false;
+        }
+    } else {
+        return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15.2.6 健康检查（轻量、无分配、无外部副作用）
+// ---------------------------------------------------------------------------
+
+pub fn healthz(res: &mut Response) -> void {
+    res.status(200);
+    ext_json_type(res);
+    res.bytes("{\"status\":\"ok\"}");
+}
+
+pub fn readyz(res: &mut Response, deps_ok: bool) -> void {
+    ext_json_type(res);
+    if (deps_ok) {
+        res.status(200);
+        res.bytes("{\"status\":\"ready\"}");
+    } else {
+        res.status(503);
+        res.bytes("{\"status\":\"not_ready\"}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15.2.5 CORS（显式 origin/method/header；`*` 与 credentials 禁止）
+// ---------------------------------------------------------------------------
+
+fn cors_apply_opts(res: &mut Response, origin: str, allow_origin: str, methods: str, headers:
+    str, credentials: bool) -> bool {
+    if (credentials and text.eql(allow_origin, "*")) {
+        return false;
+    }
+    if (not text.eql(allow_origin, "*") and not text.eql(origin, allow_origin)) {
+        return false;
+    }
+    res.header("Access-Control-Allow-Origin", allow_origin);
+    if (credentials) {
+        res.header("Access-Control-Allow-Credentials", "true");
+    }
+    res.header("Access-Control-Allow-Methods", methods);
+    res.header("Access-Control-Allow-Headers", headers);
+    res.header("Vary", "Origin");
+    return true;
+}
+
+/// 无 credentials 的 CORS 应用（显式 origin/method/header）。
+pub fn cors_apply(res: &mut Response, origin: str, allow_origin: str, methods: str, headers: str) -> bool {
+    return cors_apply_opts(res, origin, allow_origin, methods, headers, false);
+}
+
+/// 带 credentials 的 CORS 应用；`allow_origin == "*"` 时返回 false（规范禁止）。
+pub fn cors_apply_credentials(res: &mut Response, origin: str, allow_origin: str, methods: str,
+    headers: str, credentials: bool) -> bool {
+    return cors_apply_opts(res, origin, allow_origin, methods, headers, credentials);
+}
+
+/// CORS 预检：成功时 204 + CORS 头；失败不写状态（调用方决定 4xx）。
+pub fn cors_preflight(res: &mut Response, origin: str, allow_origin: str, methods: str, headers:
+    str) -> bool {
+    if (not cors_apply(res, origin, allow_origin, methods, headers)) {
+        return false;
+    }
+    res.status(204);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// 自测（`z test std`）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_http_ext_idempotency_cache() -> !void {
+    idempotency_clear();
+    let key = "k1";
+    if (idempotency_put(key, "resp-1")) {
+    } else {
+        return error.http_ext_test_failed;
+    }
+    var storage: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let buf: *mut u8 = (&mut storage[0]) as *mut u8;
+    if (idempotency_get("missing", buf, 64)) |_| {
+        return error.http_ext_test_failed;
+    } else {
+    }
+    if (idempotency_get(key, buf, 64)) |v| {
+        if (not text.eql(v, "resp-1")) {
+            return error.http_ext_test_failed;
+        }
+    } else {
+        return error.http_ext_test_failed;
+    }
+    // 覆盖同 key
+    if (idempotency_put(key, "resp-2")) {
+    } else {
+        return error.http_ext_test_failed;
+    }
+    if (idempotency_get(key, buf, 64)) |v| {
+        if (not text.eql(v, "resp-2")) {
+            return error.http_ext_test_failed;
+        }
+    } else {
+        return error.http_ext_test_failed;
+    }
+    // 填满 8 条后继续写入（覆盖最旧）不应崩溃
+    var keys: [8]str = [8]str{ "a", "b", "c", "d", "e", "f", "g", "h" };
+    var i: usize = 0;
+    while (i < 8) {
+        if (idempotency_put(keys[i], "v")) {
+        } else {
+            return error.http_ext_test_failed;
+        }
+        i += 1;
+    }
+    if (not idempotency_put("i", "v2")) {
+        return error.http_ext_test_failed;
+    }
+    idempotency_clear();
+}

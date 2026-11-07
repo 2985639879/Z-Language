@@ -45,6 +45,11 @@ zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_tcp.c -I runtime -o /tmp/zrt_tcp_test && /tmp/zrt_tcp_test
 # -> zrt tcp tests: 43 checks, 0 failures (~6 s; includes the 5 s accept timeout)
+
+# Cryptographic random bytes self-test (M3-1; getrandom path, lengths, errors):
+zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
+    runtime/test_zrt_rand.c -I runtime -o /tmp/zrt_rand_test && /tmp/zrt_rand_test
+# -> zrt rand tests: 97 checks, 0 failures
 ```
 
 `-pthread` is required when linking a program that uses the concurrency
@@ -86,7 +91,9 @@ portable baseline). Both `zrt_str_find_at` paths are exercised differentially.
 | `zrt_chan_*` | bounded channel (RFC-0010): new/free/send/recv/try_send/try_recv/close/len/capacity/select2 |
 | `zrt_now_ns/zrt_sleep_ns` | monotonic clock (ns) and EINTR-safe relative sleep |
 | `zrt_wall_clock_ns` | UNIX-epoch wall clock ns (CLOCK_REALTIME, non-strict monotonic; RFC-0012) |
-| `zrt_random_u64` | non-cryptographic process PRNG (per-thread xorshift64*; RFC-0012) |
+| `zrt_random_u64` | **non-cryptographic** process PRNG (per-thread xorshift64*; RFC-0012; std.rand only) |
+| `zrt_random_bytes` | **cryptographically secure** OS random bytes (getrandom/urandom; M3-1; std.crypto) |
+| `ZRT_ERR_RAND_IO/RAND_INVALID` | reserved random codes `-4016` (no entropy) / `-4017` (bad args) |
 | `zrt_static_slot_get/set` | atomic process-wide pointer slots for std singletons (RFC-0012) |
 | `zrt_str_make` | non-inline `zstr` view constructor for local buffers (RFC-0012 bindings) |
 | `zrt_set_args/zrt_argc/zrt_arg` | process argv capture for `std.process.args()` (RFC-0014) |
@@ -601,6 +608,37 @@ the same `zrt_net_send/recv/close`.
    option knobs beyond `SO_REUSEADDR`/`TCP_NODELAY`/timeouts.
 3. `accept` has a fixed 5 s deadline (no per-call timeout parameter); call it
    in a loop for a long-running server.
+
+## Cryptographic random bytes (M3-1, §18.2/§14.1)
+
+The only runtime random source that is safe for security-sensitive uses
+(tokens, keys, nonces, salts, session ids — `std.crypto`).
+
+- `zrt_random_bytes(buf, len)` fills `buf` with OS entropy:
+  - Linux: the **`getrandom(2)`** syscall (`<sys/random.h>`, works for static
+    musl builds; `flags = 0` blocks until the kernel CSPRNG is seeded);
+  - fallback: a **non-blocking `/dev/urandom` read loop** when `getrandom` is
+    unavailable or fails (e.g. `ENOSYS`);
+  - `EINTR` is retried and short reads are looped until the buffer is full.
+- Returns `0` on success; `ZRT_ERR_RAND_INVALID` (`-4017`) when `buf == NULL`
+  and `len > 0`; `ZRT_ERR_RAND_IO` (`-4016`) when no OS entropy source is
+  usable. `len == 0` is a successful no-op (buf may be `NULL`). Errors are
+  rendered by `zrt_error_name` as `RandIo` / `RandInvalid`.
+- **`zrt_random_u64` stays non-cryptographic** (per-thread xorshift64*,
+  RFC-0012) and must only be used by `std.rand` for sampling/jitter/shuffling
+  — never for secrets. Security code uses `zrt_random_bytes`.
+
+### Limits
+
+1. No user-space DRBG layer: the OS CSPRNG is used directly (no per-thread
+   buffering/CTR-DRBG rewriting); no `RDRAND` path.
+2. Linux-only implementation: `getrandom` + `/dev/urandom` fallback. Windows
+   `BCryptGenRandom` (and any non-Linux OS source) is M3 work.
+3. `getrandom(flags = 0)` may block during early boot until the kernel pool is
+   initialized (documented behaviour; no `GRND_NONBLOCK` opted out).
+4. The `/dev/urandom` fallback path is not reachable on normal Linux hosts
+   (getrandom always exists), so it is code-reviewed but not exercised by the
+   self-test.
 
 ## Text search implementation (§8.2)
 

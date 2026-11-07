@@ -202,3 +202,243 @@ fn test_alloc_error_set_exhaustive() -> !void {
     arena.deinit();
     return;
 }
+
+// ---------------------------------------------------------------------------
+// M3-1：FixedBuffer（调用方缓冲上的 bump 分配器，零堆分配）与 CheckedSlice
+// ---------------------------------------------------------------------------
+
+/// 固定缓冲分配器：在调用方提供的 buf 上顺序分配；不支持 free/realloc。
+/// 复杂度：alloc O(1)（8 字节对齐）；分配：无；线程安全：否（单线程缓冲）。
+pub class FixedBuffer {
+    data: *mut u8
+    cap: usize
+    used: usize
+
+    /// 当前已用字节数。
+    pub fn fb_used(self: &FixedBuffer) -> usize {
+        return self.used;
+    }
+
+    /// 缓冲总容量。
+    pub fn fb_capacity(self: &FixedBuffer) -> usize {
+        return self.cap;
+    }
+
+    /// 剩余可分配字节数。
+    pub fn fb_remaining(self: &FixedBuffer) -> usize {
+        return self.cap - self.used;
+    }
+
+    /// 分配 n 字节（8 字节对齐）；容量不足返回 null（不移动已有分配）。
+    pub fn fb_alloc(self: &mut FixedBuffer, n: usize) -> ?[*]u8 {
+        let base = self.data;
+        let start = fb_align_up(self.used, 8);
+        if (start > self.cap) {
+            return null;
+        }
+        if (n > self.cap - start) {
+            return null;
+        }
+        self.used = start + n;
+        return (base + start) as [*]u8;
+    }
+
+    /// 重置（保留缓冲内容；新分配从 0 开始）。
+    pub fn fb_reset(self: &mut FixedBuffer) -> void {
+        self.used = 0;
+    }
+}
+
+fn fb_align_up(n: usize, a: usize) -> usize {
+    return (n + a - 1) / a * a;
+}
+
+/// 初始化调用方缓冲为 FixedBuffer（buf 生命周期须覆盖使用期）。
+pub fn fb_init(buf: *mut u8, cap: usize) -> FixedBuffer {
+    return FixedBuffer { data: buf, cap: cap, used: 0 };
+}
+
+error CheckedError {
+    out_of_bounds
+}
+
+/// 带显式边界检查错误的切片视图（与 §8.4.3(5) CheckedSlice 目标仍有差距：
+/// 每次访问都检查、返回错误而非 panic；未来可做一次校验后免检）。
+pub class CheckedSlice {
+    data: *mut u8
+    len: usize
+
+    pub fn checked_len(self: &CheckedSlice) -> usize {
+        return self.len;
+    }
+
+    /// 读取下标 i（越界 → error.out_of_bounds）。
+    pub fn checked_get(self: &CheckedSlice, i: usize) -> CheckedError!u8 {
+        if (i >= self.len) {
+            return error.out_of_bounds;
+        }
+        let p = self.data;
+        return *(p + i);
+    }
+
+    /// 写下标 i（越界 → error.out_of_bounds）。
+    pub fn checked_set(self: &mut CheckedSlice, i: usize, v: u8) -> CheckedError!void {
+        if (i >= self.len) {
+            return error.out_of_bounds;
+        }
+        let p = self.data;
+        * (p + i) = v;
+        return;
+    }
+}
+
+/// 构造 CheckedSlice（ptr+len；调用方保证内存可写/有效）。
+pub fn checked_slice_init(ptr: *mut u8, len: usize) -> CheckedSlice {
+    return CheckedSlice { data: ptr, len: len };
+}
+
+#[test]
+fn test_fixed_buffer() -> !void {
+    var raw: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var fb = fb_init((&mut raw[0]) as *mut u8, 64);
+    if (fb.fb_used() == 0) {
+    } else {
+        return error.mem_initial_used_failed;
+    }
+    if (fb.fb_capacity() == 64) {
+    } else {
+        return error.mem_capacity_failed;
+    }
+    let p1 = fb.fb_alloc(10) orelse {
+        return error.mem_p1_failed;
+    };
+    var q1: *mut u8 = p1 as *mut u8;
+    * (q1) = 7;
+    * (q1 + 1) = 9;
+    let p2 = fb.fb_alloc(8) orelse {
+        return error.mem_p2_failed;
+    };
+    let base_u: usize = ((&mut raw[0]) as *mut u8) as usize;
+    let off1 = (p1 as usize) - base_u;
+    let off2 = (p2 as usize) - base_u;
+    if (off1 == 0) {
+    } else {
+        return error.mem_off1_failed;
+    }
+    if (off2 == 16) {
+    } else {
+        return error.mem_off2_failed;
+    }
+    if (fb.fb_used() == 24) {
+    } else {
+        return error.mem_used_failed;
+    }
+    let p3 = fb.fb_alloc(100);
+    if (p3) |_| {
+        return error.mem_p3_failed;
+    }
+    fb.fb_reset();
+    if (fb.fb_used() == 0) {
+    } else {
+        return error.mem_reset_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_checked_slice() -> !void {
+    var raw: [8]u8 = [8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    var cs = checked_slice_init((&mut raw[0]) as *mut u8, 4);
+    if (cs.checked_len() == 4) {
+    } else {
+        return error.mem_test_failed;
+    }
+    cs.checked_set(0, 65) catch |e| {
+        return error.mem_test_failed;
+    };
+    cs.checked_set(3, 90) catch |e| {
+        return error.mem_test_failed;
+    };
+    let v0 = cs.checked_get(0) catch |e| {
+        return error.mem_test_failed;
+    };
+    let v3 = cs.checked_get(3) catch |e| {
+        return error.mem_test_failed;
+    };
+    if (v0 == 65 and v3 == 90) {
+    } else {
+        return error.mem_test_failed;
+    }
+    cs.checked_get(4) catch |e| {
+        cs.checked_set(4, 1) catch |e2| {
+            return;
+        };
+        return error.mem_test_failed;
+    };
+    return error.mem_test_failed;
+}

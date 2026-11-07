@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -561,6 +562,8 @@ const char *zrt_error_name(uint32_t code) {
     if (code == (uint32_t)ZRT_ERR_NET_INVALID) return "NetInvalid";
     if (code == (uint32_t)ZRT_ERR_NET_LISTEN) return "NetListen";
     if (code == (uint32_t)ZRT_ERR_NET_TIMEOUT) return "NetTimeout";
+    if (code == (uint32_t)ZRT_ERR_RAND_IO) return "RandIo";
+    if (code == (uint32_t)ZRT_ERR_RAND_INVALID) return "RandInvalid";
     if (code == (uint32_t)ZRT_ERR_WS_PROTOCOL) return "WsProtocol";
     if (code == (uint32_t)ZRT_ERR_WS_TOOBIG) return "WsTooBig";
     if (code == (uint32_t)ZRT_ERR_WS_IO) return "WsIo";
@@ -603,6 +606,8 @@ uint32_t zrt_error_code(const char *name) {
     if (strcmp(name, "NetInvalid") == 0) return (uint32_t)ZRT_ERR_NET_INVALID;
     if (strcmp(name, "NetListen") == 0) return (uint32_t)ZRT_ERR_NET_LISTEN;
     if (strcmp(name, "NetTimeout") == 0) return (uint32_t)ZRT_ERR_NET_TIMEOUT;
+    if (strcmp(name, "RandIo") == 0) return (uint32_t)ZRT_ERR_RAND_IO;
+    if (strcmp(name, "RandInvalid") == 0) return (uint32_t)ZRT_ERR_RAND_INVALID;
     if (strcmp(name, "WsProtocol") == 0) return (uint32_t)ZRT_ERR_WS_PROTOCOL;
     if (strcmp(name, "WsTooBig") == 0) return (uint32_t)ZRT_ERR_WS_TOOBIG;
     if (strcmp(name, "WsIo") == 0) return (uint32_t)ZRT_ERR_WS_IO;
@@ -3865,4 +3870,68 @@ int32_t zrt_tcp_listen_port(int64_t listen_fd) {
         return (int32_t)ntohs(sin6->sin6_port);
     }
     return -1;
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* Cryptographic random bytes (M3-1, §18.2/§14.1)                            */
+/* ------------------------------------------------------------------------- */
+
+/* Fill up to `len` bytes with OS entropy via getrandom(2). Returns 1 when the
+ * whole buffer was filled; *filled reports the progress either way. EINTR is
+ * retried, short reads are looped. On ENOSYS/EAGAIN/EPERM the caller falls
+ * back to /dev/urandom. */
+static int zrt_rand_fill_getrandom(uint8_t *buf, size_t len, size_t *filled) {
+    size_t got = 0u;
+    while (got < len) {
+        /* getrandom(2) wrapper (glibc >= 2.25, musl >= 1.1.20; Zig bundles both
+         * headers, so it also works for static musl builds). flags = 0 blocks
+         * until the kernel CSPRNG is initialized. */
+        ssize_t rc = getrandom((void *)(buf + got), len - got, 0u);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break; /* ENOSYS etc: fall back to /dev/urandom */
+        }
+        if (rc == 0) break;
+        got += (size_t)rc;
+    }
+    *filled = got;
+    return got == len;
+}
+
+/* Fallback: non-blocking /dev/urandom read loop with EINTR retry. */
+static int zrt_rand_fill_urandom(uint8_t *buf, size_t len) {
+    int fd;
+    size_t got = 0u;
+    if (len == 0u) return 1;
+    fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return 0;
+    while (got < len) {
+        ssize_t r = read(fd, buf + got, len - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                (void)zrt_sleep_ns(1000000ull); /* 1 ms, then retry */
+                continue;
+            }
+            (void)close(fd);
+            return 0;
+        }
+        if (r == 0) {
+            (void)close(fd);
+            return 0;
+        }
+        got += (size_t)r;
+    }
+    (void)close(fd);
+    return 1;
+}
+
+int32_t zrt_random_bytes(uint8_t *buf, size_t len) {
+    size_t filled = 0u;
+    if (buf == NULL) return len == 0u ? 0 : ZRT_ERR_RAND_INVALID;
+    if (len == 0u) return 0;
+    if (zrt_rand_fill_getrandom(buf, len, &filled)) return 0;
+    if (!zrt_rand_fill_urandom(buf + filled, len - filled)) return ZRT_ERR_RAND_IO;
+    return 0;
 }

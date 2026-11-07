@@ -20,6 +20,8 @@ const pipeline = @import("pipeline.zig");
 const fmt = @import("fmt.zig");
 const zui = @import("zui.zig");
 const pkg = @import("pkg.zig");
+const doc = @import("doc.zig");
+const fix = @import("fix.zig");
 
 pub const version = "0.1.0";
 pub const edition = "z2026";
@@ -40,8 +42,12 @@ const usage_text =
     \\      --bench             run #[bench] functions (timed)
     \\      --filter <substr>   only run functions whose name contains substr
     \\      --iters <N>         bench iterations (default 1000)
+    \\    z bench [opts] [path] run #[bench] functions (same opts as z test)
     \\    fmt [--check] [path]  format .z/.zui sources
     \\    lint [path]           static analysis (nesting, error handling, ...)
+    \\    bench [opts] [path]   run #[bench] functions (M3-1)
+    \\    doc [--out DIR] [P]   generate Markdown API docs (M3-1)
+    \\    fix --edition <e>     migrate project to an edition (M3-1)
     \\    pkg <cmd>             package manager (add/remove/update/list/verify/audit/sbom)
     \\    ui <dump|emit-z> <file.zui>  inspect .zui compile-time transforms
     \\    version               print toolchain version info
@@ -55,6 +61,7 @@ const usage_text =
     \\    --ablate-checks       benchmark-only ablation (never ship)
     \\    --emit-c              keep and print the generated C file
     \\    --keep-c              keep the generated C file next to the binary
+    \\    -g, --debug-info      emit DWARF v5 debug info (release builds)
     \\
 ;
 
@@ -151,6 +158,9 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                 opts.keep_c = true;
             } else if (std.mem.eql(u8, a, "--stats")) {
                 opts.stats = true;
+            } else if (std.mem.eql(u8, a, "-g") or std.mem.eql(u8, a, "--debug-info")) {
+                // §17.2(1): emit DWARF v5 debug info in release builds.
+                opts.debug_info = true;
             } else if (std.mem.eql(u8, a, "--monomorph-budget")) {
                 i += 1;
                 if (i >= rest.len) {
@@ -256,6 +266,41 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
         return cmdTest(alloc, target, .{ .filter = filter, .bench = bench, .iters = iters }, stdout, stderr);
     }
 
+    if (std.mem.eql(u8, cmd, "bench")) {
+        // M3-1 (§17.1): `z bench` = bench-mode test runner (same options).
+        var target: []const u8 = "tests";
+        var filter: ?[]const u8 = null;
+        var iters: u32 = 1000;
+        var bi: usize = 0;
+        while (bi < rest.len) : (bi += 1) {
+            const a = rest[bi];
+            if (std.mem.eql(u8, a, "--filter")) {
+                bi += 1;
+                if (bi >= rest.len) {
+                    try stderr.writeAll("z bench: --filter requires a substring\n");
+                    return 2;
+                }
+                filter = rest[bi];
+            } else if (std.mem.eql(u8, a, "--iters")) {
+                bi += 1;
+                if (bi >= rest.len) {
+                    try stderr.writeAll("z bench: --iters requires a number\n");
+                    return 2;
+                }
+                iters = std.fmt.parseInt(u32, rest[bi], 10) catch {
+                    try stderr.print("z bench: invalid --iters value '{s}'\n", .{rest[bi]});
+                    return 2;
+                };
+            } else if (a.len > 0 and a[0] == '-') {
+                try stderr.print("z bench: unknown option '{s}'\n", .{a});
+                return 2;
+            } else {
+                target = a;
+            }
+        }
+        return cmdTest(alloc, target, .{ .filter = filter, .bench = true, .iters = iters }, stdout, stderr);
+    }
+
     if (std.mem.eql(u8, cmd, "fmt")) {
         var check_only = false;
         var paths = std.ArrayList([]const u8).init(alloc);
@@ -306,6 +351,20 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
             return 2;
         };
         return 0;
+    }
+
+    if (std.mem.eql(u8, cmd, "doc")) {
+        return doc.run(alloc, rest, stdout, stderr) catch |e| {
+            try stderr.print("z doc: {s}\n", .{@errorName(e)});
+            return 1;
+        };
+    }
+
+    if (std.mem.eql(u8, cmd, "fix")) {
+        return fix.run(alloc, rest, stdout, stderr) catch |e| {
+            try stderr.print("z fix: {s}\n", .{@errorName(e)});
+            return 1;
+        };
     }
 
     if (std.mem.eql(u8, cmd, "pkg")) {

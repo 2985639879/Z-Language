@@ -44,6 +44,8 @@ pub const BuildOptions = struct {
     /// RFC-0013: measured benchmark iterations (warmup is always 100).
     test_iters: u32 = 1000,
     run_args: []const []const u8 = &.{},
+    /// §17.2(1): emit DWARF v5 debug info even in release modes (`z build -g`).
+    debug_info: bool = false,
     /// §8.4.5: print safety-check elimination counters + generated C size.
     stats: bool = false,
     /// §8.4.2 ablation (benchmark-only): compile with `-DZRT_ABLATE_CHECKS`.
@@ -700,6 +702,7 @@ fn ccBaseArgs(
     optimize: Optimize,
     runtime_dir: []const u8,
     link_mode: LinkMode,
+    debug_info: bool,
 ) !std.ArrayList([]const u8) {
     var args = std.ArrayList([]const u8).init(alloc);
     try args.append(zig);
@@ -719,12 +722,18 @@ fn ccBaseArgs(
         .Debug => {
             try args.append("-O0");
             try args.append("-g");
+            try args.append("-gdwarf-5");
         },
         .ReleaseSafe => try args.append("-O2"),
         .ReleaseFast => {
             try args.append("-O2");
             try args.append("-DNDEBUG");
         },
+    }
+    if (debug_info and optimize != .Debug) {
+        // §17.2(1): explicit DWARF v5 for release builds (`z build -g`).
+        try args.append("-g");
+        try args.append("-gdwarf-5");
     }
     try args.append("-Wall");
     try args.append("-Wextra");
@@ -744,8 +753,9 @@ fn runtimeObjArgs(
     runtime_dir: []const u8,
     obj_path: []const u8,
     link_mode: LinkMode,
+    debug_info: bool,
 ) ![][]const u8 {
-    var args = try ccBaseArgs(alloc, zig, optimize, runtime_dir, link_mode);
+    var args = try ccBaseArgs(alloc, zig, optimize, runtime_dir, link_mode, debug_info);
     try args.append("-c");
     try args.append(try std.fmt.allocPrint(alloc, "{s}/zrt.c", .{runtime_dir}));
     try args.append("-o");
@@ -763,8 +773,9 @@ fn ccArgs(
     out_path: []const u8,
     link_mode: LinkMode,
     ablate_checks: bool,
+    debug_info: bool,
 ) ![][]const u8 {
-    var args = try ccBaseArgs(alloc, zig, optimize, runtime_dir, link_mode);
+    var args = try ccBaseArgs(alloc, zig, optimize, runtime_dir, link_mode, debug_info);
     if (ablate_checks) {
         // §8.4.2 ablation study only; zrt.h turns generated check calls into
         // identity ops. Applied only to the generated TU (runtime object is shared).
@@ -863,12 +874,12 @@ fn buildWith(
         }
         fn go(a: std.mem.Allocator, z: []const u8, o: BuildOptions, rd: []const u8, cp: []const u8, op: []const u8, st: []const u8, mode: LinkMode, quiet: bool) !bool {
             const obj = try objPath(a, st, @tagName(mode));
-            const ok_rt = try runZigCc(a, try runtimeObjArgs(a, z, o.optimize, rd, obj, mode), quiet);
+            const ok_rt = try runZigCc(a, try runtimeObjArgs(a, z, o.optimize, rd, obj, mode, o.debug_info), quiet);
             if (!ok_rt) {
                 deleteFileAny(obj);
                 return false;
             }
-            const ok = try runZigCc(a, try ccArgs(a, z, o.optimize, rd, cp, obj, op, mode, o.ablate_checks), quiet);
+            const ok = try runZigCc(a, try ccArgs(a, z, o.optimize, rd, cp, obj, op, mode, o.ablate_checks, o.debug_info), quiet);
             deleteFileAny(obj);
             return ok;
         }
@@ -1228,8 +1239,8 @@ test "pipeline: root/toolchain discovery and cc args" {
     _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
     const zig = try findZig(alloc, root);
     try std.testing.expect(zig.len > 0);
-    const link_args = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/zrt_a_static.o", "build/a", .static, false);
-    const obj_args = try runtimeObjArgs(alloc, zig, .ReleaseSafe, "runtime", "build/zrt_a_static.o", .static);
+    const link_args = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/zrt_a_static.o", "build/a", .static, false, false);
+    const obj_args = try runtimeObjArgs(alloc, zig, .ReleaseSafe, "runtime", "build/zrt_a_static.o", .static, false);
     var saw_std = false;
     var saw_obj = false;
     var saw_static = false;
@@ -1254,7 +1265,7 @@ test "pipeline: root/toolchain discovery and cc args" {
     // §8.4.2: runtime object compile must NOT apply the ablation macro.
     for (obj_args) |a| try std.testing.expect(!std.mem.eql(u8, a, "-DZRT_ABLATE_CHECKS"));
     // §8.4.2 ablation: `--ablate-checks` must reach zig cc as a -D flag.
-    const ablated = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/zrt_a_static.o", "build/a", .static, true);
+    const ablated = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/zrt_a_static.o", "build/a", .static, true, false);
     var saw_ablate = false;
     for (ablated) |a| {
         if (std.mem.eql(u8, a, "-DZRT_ABLATE_CHECKS")) saw_ablate = true;

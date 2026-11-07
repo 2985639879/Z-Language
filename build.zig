@@ -41,6 +41,8 @@ pub fn build(b: *std.Build) void {
         "fmt",
         "zui",
         "pkg",
+        "doc",
+        "fix",
     };
     // NOTE: run each module through `zig test` as a *system command* instead of
     // `addTest` + `addRunArtifact`. The latter runs the test binary with the
