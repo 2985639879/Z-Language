@@ -44,7 +44,7 @@
 | §8.3 | 编译器自身算法 | 🟡 | lexer 线性扫描（SIMD 快路径 M2）、parser 错误恢复、安全检查保留；SSA/寄存器分配/增量编译 M2+ |
 | §8.4 | 安全模式与开销 | 🟡 | 检查默认不关闭、panic 冷路径零分配；**消除 pass 已实现**（BCE/溢出证明/去重/常量折叠，check 消除率 66%）+ `--stats`/`--ablate-checks`；**实测开销 avg +22.87%、最差 +33.71%、热点 +33.71%，未达 §8.4.2 目标**（见 [`safety-checks.md`](safety-checks.md)）；LICM/CheckedSlice/区间分析待 M3 |
 | §9 | 内存优化 | 🟡 | 显式分配器、Arena（Z 实现）、无隐藏全局分配器；分配速率门禁 M2 |
-| §10 | 并发与后端 | 🟡 | M2-9a 结构化并发 v1（`scope`/`spawn`/`detach`/取消/E0710–E0714/std.sync 原子/Mutex）、M2-9b 有界通道 `Channel<T>`/`select2`/关闭/背压/取消、M2-10 HTTP 服务端（有界工作池+背压+超时+优雅停止）；`select` 语法/异步 I/O/线程池/C10K 门禁 = M3；观测性见 §10.7（M3） |
+| §10 | 并发与后端 | 🟡 | M2-9a 结构化并发（`scope`/`spawn`/`detach`/取消/E0710–E0714/std.sync）、M2-9b 有界通道 `Channel<T>`/`select2`/关闭/背压/取消、M2-10 HTTP 服务端（有界池+背压+超时+优雅停止）、M2-11 可观测性（结构化日志/指标 Prometheus/请求追踪，RFC-0012）；`select` 语法/异步 I/O/线程池/C10K 门禁/OTLP = M3 |
 | §11.1 | `.zui` | 🟡 | 解析/`z fmt` 大括号块式/属性顺序/`z ui dump`/`emit-z` 编译期转换；UI 运行时与 Win32 后端 M2 |
 | §11.1.8 | 主题令牌 | 🟡 | `theme/default.ztheme` 语义令牌 + light/dark；`.zui` 内联裸值检查 M2 |
 | §11.2 | 后端 serve HTML/Vue | 🟡 | **M2-10：`std.http` 提供 HTTP/1.1 静态/动态响应（`Response.text/bytes`，Router 路由/中间件）**；HTML 模板渲染（§11.1）、Vue/SFC（`.zui`）、XSS 自动转义辅助 = M3 |
@@ -61,7 +61,7 @@
 | §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/new/ui/version` 可用；pkg/fix/lsp/dap/profile/coverage/repl/self M2–M4 |
 | §17.2 | 调试信息/LSP/DAP | ⛔ | M4 |
 | §18 | 安全编码指南 | 🟡 | 无 SQL/HTTP 面故注入项不适用；密钥硬编码 Lint、Secrets 脱敏、TLS M2–M3 |
-| §19.1 | 测试框架 | 🟡 | `#[test]`（`z test`）可用；expect_* 断言宏、fixture、快照、`#[bench]`/`#[fuzz]`/`#[diff_test]` M2 |
+| §19.1 | 测试框架 | ✅ | **M2-12（RFC-0013）：`#[test]`/`#[should_panic]`/`#[ignore]`/`#[bench]`、`z test --bench/--filter/--iters`、`std.test` 断言与属性测试（确定性 PRNG）、期望诊断用 `tests/negative/*.err`**；快照/mock/覆盖率/并行/`#[fuzz]`/`#[diff_test]` = M3 |
 | §19.2 | CI 门禁 | 🟡 | 门禁 1–6、25 已接入 `.github/workflows/ci.yml`；9–24 中依赖未实现能力的条目 M2–M3 |
 | §20 | 评审流程 | ✅ | ADR-0001..0003、RFC 模板、PR 检查清单在 `docs/`/`adr/`/`rfcs/` |
 | §21 | 仓库结构 | ✅ | 与规范 §21 对齐（compiler/runtime/std/gui/theme/tests/benchmarks/examples/docs/adr/rfcs） |
@@ -77,7 +77,7 @@
    （avg +22.87% / 最差 +33.71% / 热点 +33.71%，见 `docs/safety-checks.md`）。
 2. §8.2 文本搜索"不低于 Zig std 5 倍" —— M1 只提供 SIMD/naive/libc 三方基准，
    对比对象是 libc `strstr` 与本站 naive，**不是** Zig `std.mem.indexOf`。
-3. §10 高并发门禁（C10K）、§10.7 可观测性、§17 LSP/DAP —— 未实现/部分。
+3. §10 高并发门禁（C10K）、OTLP/OTel 导出、§17 LSP/DAP —— 未实现/部分。
 4. §19.2 第 9–24 条门禁 —— 依赖的能力未实现，只接入可执行的 1–6 与 25。
 5. §13.3 供应链安全（签名/SBOM/漏洞扫描）—— 未实现。
 6. v1 不承诺稳定 ABI（§13.4.6），M1 的 C ABI 为内部实现细节。
@@ -94,7 +94,7 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 | 验收项 | 命令 | 实测结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | 成功，`zig-out/bin/z` |
-| 编译器单测 | `zig build test` | 1166 项通过（11 个模块，exit 0） |
+| 编译器单测 | `zig build test` | 1169 项通过（11 个模块，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 零警告零错误 |
 | 正向端到端 | `sh tests/run.sh` | positive **27/27**，negative **42/42**，RESULT: PASS |
 | 格式化门禁 | `tools/fmt_check.sh` | 63 个文件 canonical + 两遍逐字节幂等 |
@@ -271,3 +271,21 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
   已归因 M3 异步运行时；不设门禁）。
 - 限制：阻塞 pthread 池（非 §10.2 异步/C10K）、无 TLS/HTTP2/WS/FastCGI、无流式 body、
   keep-alive 空闲 5s（严于 RFC 30s）、Router 固定容量、无 HTML 模板/XSS 自动转义。
+
+## 附 14：M2-11 可观测性 + M2-12 测试框架（2026-11-06）
+
+- runtime：`zrt_wall_clock_ns`（UNIX ns，非严格单调）、`zrt_random_u64`（非密码学 xorshift64*，
+  TLS 播种无锁）、`zrt_static_slot_get/set`（16 个进程级原子槽）、`zrt_str_make`（非 owning
+  zstr 视图）；C 自测 **246 checks / 0 failures**。
+- std：`log.z`（级别过滤/logfmt/audit）、`metrics.z`（64 槽 counter/gauge/histogram + 8 指数桶 +
+  Prometheus 渲染 + 单例 Mutex）、`trace.z`（request-id/x-request-id/Span→histogram）、`obs_rt.z`
+  （extern 集中声明）、`test.z`（断言 + 确定性属性测试）。
+- e2e：`tests/observability/run.sh` **18/18 × 3 轮**（日志格式、x-request-id 唯一/传播、
+  `/metrics` TYPE/counter/histogram、SIGTERM 优雅退出）；`tests/testing/run.sh` **7/7**（默认/
+  filter/should_panic/ignore/bench/all_pass/重复稳定）。
+- 测试框架：`#[test]/#[should_panic]/#[ignore]/#[bench]`、`z test --bench/--filter/--iters`、
+  逐行 ok/FAIL/skip/bench + 汇总行、失败 exit 1；codegen/pipeline 单测覆盖生成结构。
+- 验收：`zig build test` 1169 项、`tests/run.sh` 27/27 + 42/42、fmt 109 文件 canonical+parseable、
+  runtime 246+91 checks、HTTP e2e 40/40 ×3、code_size PASS、文本/安全基准通过。
+- 限制：无 OTLP/Jaeger/labels/日志文件 sink/动态采样；无快照/mock/覆盖率/并行测试；
+  属性测试无 shrinking；bench 单端计时不设阈值；全局状态用 runtime static slot 单例。

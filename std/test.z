@@ -1,0 +1,119 @@
+#![unsafe]
+
+//! Z M2-12 标准库：测试断言与属性测试（RFC-0013 / 规范 §19.1）。
+//!
+//! * 断言失败时打印 `assertion failed: <msg>` 到 stderr 并返回
+//!   `error.assertion_failed`（具体错误集 `TestError`）；
+//! * `test_for_all_i64(seed, iters, pred)`：确定性 PRNG（xorshift64*，由 seed 初始化）
+//!   生成 i64 输入，谓词失败时打印首个反例并返回 false（**无 shrinking**，M3）；
+//! * 顶层符号统一 `test_` 前缀，避免与其他 std 模块 E0201。
+//!
+//! 限制（M2）：无捕获/快照、无参数化测试、无并发测试框架、无输出格式化（整数先只打印
+//! 固定文案）；`z test` 的 `--filter/--bench/--iters` 与 `#[should_panic]/#[ignore]/#[bench]`
+//! 由编译器测试模式提供（见 RFC-0013）。
+
+import std.io;
+import std.text;
+
+/// 断言错误集（具体错误集）。
+error TestError {
+    assertion_failed
+}
+
+/// 断言条件为真；失败打印 msg 并返回 error.assertion_failed。
+pub fn test_expect_true(cond: bool, msg: str) -> TestError!void {
+    if (cond) {
+        return;
+    }
+    io.eprintln(msg);
+    return error.assertion_failed;
+}
+
+/// 断言两个 i64 相等。
+pub fn test_expect_eq_i64(a: i64, b: i64, msg: str) -> TestError!void {
+    if (a == b) {
+        return;
+    }
+    io.eprintln(msg);
+    return error.assertion_failed;
+}
+
+/// 断言两个 str 相等。
+pub fn test_expect_eq_str(a: str, b: str, msg: str) -> TestError!void {
+    if (text.eql(a, b)) {
+        return;
+    }
+    io.eprintln(msg);
+    return error.assertion_failed;
+}
+
+/// 断言错误码非 0（测试内部用；0 视为“未收到预期错误”）。
+pub fn test_expect_err(code: i32, msg: str) -> TestError!void {
+    if (code != 0) {
+        return;
+    }
+    io.eprintln(msg);
+    return error.assertion_failed;
+}
+
+/// 确定性 xorshift64 步进（仅测试用；非密码学；仅移位/XOR，避免乘法溢出检查）。
+fn test_next_u64(state: u64) -> u64 {
+    var x = state;
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    return x;
+}
+
+/// 属性测试：跑 iters 次 pred(prng(seed))；首次失败打印固定文案并返回 false。
+/// PRNG 由 seed 确定（同 seed 可复现）；无 shrinking（M3）。
+pub fn test_for_all_i64(seed: u64, iters: usize, pred: fn (i64) -> bool) -> bool {
+    var state = seed;
+    if (state == 0) {
+        state = 0x9E3779B97F4A7C15;
+    }
+    var i: usize = 0;
+    while (i < iters) {
+        state = test_next_u64(state);
+        let value = state as i64;
+        if (pred(value)) {
+        } else {
+            io.eprintln("for_all_i64: counterexample found (see docs: no shrinking in M2)");
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// stdlib 自测（`z test std`；M2-12 测试模式属性）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_expect_pass() -> TestError!void {
+    try test_expect_true(true, "expect_true(true)");
+    try test_expect_eq_i64(42, 42, "expect_eq_i64");
+    try test_expect_eq_str("abc", "abc", "expect_eq_str");
+    try test_expect_err(7, "expect_err(nonzero)");
+    return;
+}
+
+#[should_panic]
+fn test_expect_fail_should_panic() -> TestError!void {
+    try test_expect_true(false, "intentional failure (expected by #[should_panic])");
+    return;
+}
+
+#[test]
+fn test_for_all_sample() -> !void {
+    let ok = test_for_all_i64(7, 16, test_pred_always_true);
+    if (ok) {
+        return;
+    }
+    return error.for_all_test_failed;
+}
+
+fn test_pred_always_true(x: i64) -> bool {
+    return x == x;
+}

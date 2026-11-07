@@ -37,6 +37,12 @@ pub const BuildOptions = struct {
     keep_c: bool = false,
     emit_c: bool = false,
     test_mode: bool = false,
+    /// RFC-0013: `z test --filter <substr>` (test/bench source-name substring).
+    test_filter: ?[]const u8 = null,
+    /// RFC-0013: `z test --bench` (run `#[bench]` functions).
+    test_bench: bool = false,
+    /// RFC-0013: measured benchmark iterations (warmup is always 100).
+    test_iters: u32 = 1000,
     run_args: []const []const u8 = &.{},
     /// §8.4.5: print safety-check elimination counters + generated C size.
     stats: bool = false,
@@ -638,7 +644,7 @@ fn moduleInputs(alloc: std.mem.Allocator, compiled: *Compiled) ![]codegen.Module
     return inputs;
 }
 
-fn emitC(alloc: std.mem.Allocator, compiled: *Compiled, test_mode: bool, stats: ?*codegen.CheckStats) ![]const u8 {
+fn emitC(alloc: std.mem.Allocator, compiled: *Compiled, opts: BuildOptions, stats: ?*codegen.CheckStats) ![]const u8 {
     var out = std.ArrayList(u8).init(alloc);
     const inputs = try moduleInputs(alloc, compiled);
     var cg_diags = diag.DiagBag.init(alloc);
@@ -647,7 +653,10 @@ fn emitC(alloc: std.mem.Allocator, compiled: *Compiled, test_mode: bool, stats: 
     codegen.emit(alloc, .{
         .program = prog_ptr,
         .modules = inputs,
-        .test_mode = test_mode,
+        .test_mode = opts.test_mode,
+        .test_filter = opts.test_filter,
+        .test_bench = opts.test_bench,
+        .test_iters = opts.test_iters,
         .diags = &cg_diags,
         .stats = stats,
     }, out.writer()) catch |e| {
@@ -806,7 +815,7 @@ fn buildWith(
     stats_ptr: ?*codegen.CheckStats,
     stats: *codegen.CheckStats,
 ) ![]const u8 {
-    const c_source = try emitC(alloc, compiled, opts.test_mode, stats_ptr);
+    const c_source = try emitC(alloc, compiled, opts, stats_ptr);
     const c_lines = std.mem.count(u8, c_source, "\n");
     writeFileAny(c_path, c_source) catch |e| {
         std.debug.print("z: cannot write generated C to '{s}': {s}\n", .{ c_path, @errorName(e) });
@@ -2014,4 +2023,95 @@ test "pipeline: method call on &T receiver parameter (no E0901)" {
         .max_output_bytes = 1024 * 1024,
     });
     try std.testing.expectEqualStrings("x\n2\n", run.stdout);
+}
+
+test "pipeline: RFC-0013 test-mode — attributes, filter, bench, summary/exit codes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("std/io.z", .{}) catch return error.SkipZigTest;
+    const dir = "/tmp/z_pipeline_testattrs";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makePath(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    const src = dir ++ "/attrs.z";
+    try writeFileAny(src,
+        \\module main;
+        \\
+        \\#[test]
+        \\fn pass_one() -> void {
+        \\}
+        \\
+        \\#[test]
+        \\#[should_panic]
+        \\fn panic_ok() -> !void {
+        \\    return error.boom;
+        \\}
+        \\
+        \\#[test]
+        \\#[ignore]
+        \\fn ignored_test() -> void {
+        \\}
+        \\
+        \\#[bench]
+        \\fn bench_fn() -> void {
+        \\}
+        \\
+        \\#[test]
+        \\fn fail_one() -> !void {
+        \\    return error.boom;
+        \\}
+        \\
+    );
+    const out = dir ++ "/attrs";
+
+    const RunRes = struct { stdout: []const u8, code: u8 };
+    const runBuild = struct {
+        fn go(a: std.mem.Allocator, opts: BuildOptions) !RunRes {
+            const b = try build(a, opts);
+            const run = try std.process.Child.run(.{ .allocator = a, .argv = &[_][]const u8{b}, .max_output_bytes = 1024 * 1024 });
+            return switch (run.term) {
+                .Exited => |code| .{ .stdout = try a.dupe(u8, run.stdout), .code = @intCast(code) },
+                else => error.TestUnexpectedResult,
+            };
+        }
+    };
+
+    // Default test mode: failing test -> exit 1, ignore/bench skip lines and counts.
+    const all = try runBuild.go(alloc, .{ .input = src, .output = out, .optimize = .Debug, .test_mode = true });
+    try std.testing.expectEqual(@as(u8, 1), all.code);
+    try std.testing.expect(std.mem.indexOf(u8, all.stdout, "ok   pass_one\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all.stdout, "ok   panic_ok (expected error)\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all.stdout, "skip ignored_test\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all.stdout, "skip bench_fn\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all.stdout, "FAIL fail_one (error boom)\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all.stdout, "test: 2 passed, 1 failed, 2 skipped\n") != null);
+
+    // --filter: unmatched functions are neither run nor counted.
+    const filtered = try runBuild.go(alloc, .{ .input = src, .output = out, .optimize = .Debug, .test_mode = true, .test_filter = "pass" });
+    try std.testing.expectEqual(@as(u8, 0), filtered.code);
+    try std.testing.expect(std.mem.indexOf(u8, filtered.stdout, "ok   pass_one\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filtered.stdout, "test: 1 passed, 0 failed, 0 skipped\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filtered.stdout, "fail_one") == null);
+
+    // should_panic passes and exits 0.
+    const panic_only = try runBuild.go(alloc, .{ .input = src, .output = out, .optimize = .Debug, .test_mode = true, .test_filter = "panic" });
+    try std.testing.expectEqual(@as(u8, 0), panic_only.code);
+    try std.testing.expect(std.mem.indexOf(u8, panic_only.stdout, "ok   panic_ok (expected error)\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, panic_only.stdout, "test: 1 passed, 0 failed, 0 skipped\n") != null);
+
+    // --filter skip: ignored test is reported as skipped.
+    const skip_only = try runBuild.go(alloc, .{ .input = src, .output = out, .optimize = .Debug, .test_mode = true, .test_filter = "ignored" });
+    try std.testing.expectEqual(@as(u8, 0), skip_only.code);
+    try std.testing.expect(std.mem.indexOf(u8, skip_only.stdout, "skip ignored_test\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, skip_only.stdout, "test: 0 passed, 0 failed, 1 skipped\n") != null);
+
+    // --bench: warmup + timed loop output `bench <name> <ns>/op` and bench summary.
+    const bench = try runBuild.go(alloc, .{ .input = src, .output = out, .optimize = .Debug, .test_mode = true, .test_bench = true, .test_iters = 10, .test_filter = "bench" });
+    try std.testing.expectEqual(@as(u8, 0), bench.code);
+    try std.testing.expect(std.mem.indexOf(u8, bench.stdout, "bench bench_fn ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bench.stdout, "ns/op\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bench.stdout, "bench: 1 benches, 0 failed\n") != null);
 }

@@ -36,7 +36,10 @@ const usage_text =
     \\    check <file.z>        type-check without producing a binary
     \\    build <file.z>        compile to a self-contained binary
     \\    run <file.z> [-- args]  build and run
-    \\    test [path]           run #[test] functions (file or directory)
+    \\    test [opts] [path]    run #[test] functions (file or directory)
+    \\      --bench             run #[bench] functions (timed)
+    \\      --filter <substr>   only run functions whose name contains substr
+    \\      --iters <N>         bench iterations (default 1000)
     \\    fmt [--check] [path]  format .z/.zui sources
     \\    lint [path]           static analysis (nesting, error handling, ...)
     \\    pkg <cmd>             package manager (add/remove/update/list/verify/audit/sbom)
@@ -217,8 +220,40 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
     }
 
     if (std.mem.eql(u8, cmd, "test")) {
-        const target = if (rest.len > 0) rest[0] else "tests";
-        return cmdTest(alloc, target, stdout, stderr);
+        var target: []const u8 = "tests";
+        var filter: ?[]const u8 = null;
+        var bench = false;
+        var iters: u32 = 1000;
+        var ai: usize = 0;
+        while (ai < rest.len) : (ai += 1) {
+            const a = rest[ai];
+            if (std.mem.eql(u8, a, "--bench")) {
+                bench = true;
+            } else if (std.mem.eql(u8, a, "--filter")) {
+                ai += 1;
+                if (ai >= rest.len) {
+                    try stderr.writeAll("z test: --filter requires a substring\n");
+                    return 2;
+                }
+                filter = rest[ai];
+            } else if (std.mem.eql(u8, a, "--iters")) {
+                ai += 1;
+                if (ai >= rest.len) {
+                    try stderr.writeAll("z test: --iters requires a number\n");
+                    return 2;
+                }
+                iters = std.fmt.parseInt(u32, rest[ai], 10) catch {
+                    try stderr.print("z test: invalid --iters value '{s}'\n", .{rest[ai]});
+                    return 2;
+                };
+            } else if (a.len > 0 and a[0] == '-') {
+                try stderr.print("z test: unknown option '{s}'\n", .{a});
+                return 2;
+            } else {
+                target = a;
+            }
+        }
+        return cmdTest(alloc, target, .{ .filter = filter, .bench = bench, .iters = iters }, stdout, stderr);
     }
 
     if (std.mem.eql(u8, cmd, "fmt")) {
@@ -366,7 +401,13 @@ fn cmdFmtFile(alloc: std.mem.Allocator, path: []const u8, check_only: bool, stdo
     return 1;
 }
 
-fn cmdTest(alloc: std.mem.Allocator, target: []const u8, stdout: anytype, stderr: anytype) !u8 {
+const TestOpts = struct {
+    filter: ?[]const u8 = null,
+    bench: bool = false,
+    iters: u32 = 1000,
+};
+
+fn cmdTest(alloc: std.mem.Allocator, target: []const u8, opts: TestOpts, stdout: anytype, stderr: anytype) !u8 {
     var files = std.ArrayList([]const u8).init(alloc);
     const stat = std.fs.cwd().statFile(target) catch {
         try stderr.print("z test: no such path '{s}'\n", .{target});
@@ -398,7 +439,14 @@ fn cmdTest(alloc: std.mem.Allocator, target: []const u8, stdout: anytype, stderr
     var failed: usize = 0;
     var passed: usize = 0;
     for (files.items) |f| {
-        const bin = pipeline.build(alloc, .{ .input = f, .optimize = .Debug, .test_mode = true }) catch |e| {
+        const bin = pipeline.build(alloc, .{
+            .input = f,
+            .optimize = .Debug,
+            .test_mode = true,
+            .test_filter = opts.filter,
+            .test_bench = opts.bench,
+            .test_iters = opts.iters,
+        }) catch |e| {
             if (e != error.CompileFailed) {
                 try stderr.print("z test: {s}: {s}\n", .{ f, @errorName(e) });
             }
@@ -408,17 +456,21 @@ fn cmdTest(alloc: std.mem.Allocator, target: []const u8, stdout: anytype, stderr
         const rc = try execBinary(alloc, bin, &.{}, stdout, stderr);
         if (rc == 0) {
             passed += 1;
-            try stdout.print("ok   {s}\n", .{f});
+            if (!opts.bench) try stdout.print("ok   {s}\n", .{f});
         } else {
             failed += 1;
             try stdout.print("FAIL {s} (exit {d})\n", .{ f, rc });
         }
     }
     if (failed == 0) {
-        try stdout.print("test: {d} passed\n", .{passed});
+        if (opts.bench) {
+            try stdout.print("bench: {d} passed\n", .{passed});
+        } else {
+            try stdout.print("test: {d} passed\n", .{passed});
+        }
         return 0;
     }
-    try stderr.print("test: {d} passed, {d} failed\n", .{ passed, failed });
+    try stderr.print("{s}: {d} passed, {d} failed\n", .{ if (opts.bench) "bench" else "test", passed, failed });
     return 1;
 }
 

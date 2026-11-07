@@ -48,6 +48,13 @@ static inline zstr zstr_make(const uint8_t *ptr, size_t len) {
     return s;
 }
 
+/* Non-inline `str` constructor for language bindings (RFC-0012, M2-11): Z can
+ * hold a local buffer ([N]u8 / []u8) but cannot cast it to a `str` in the
+ * generated C, so std.log/metrics/trace build a `str` view with this helper.
+ * Returns {ptr, len} without copying; the caller owns the buffer lifetime.
+ * The pointer parameter is non-const on purpose (Z has no `*const T`). */
+zstr zrt_str_make(uint8_t *ptr, size_t len);
+
 /* ------------------------------------------------------------------------- */
 /* Panic (zero allocation, zero formatting, §13.5)                           */
 /* ------------------------------------------------------------------------- */
@@ -456,9 +463,39 @@ size_t zrt_chan_capacity(uint64_t chan); /* configured cap; 0 if invalid */
  * select2 never consumes an element: the caller recv()s the selected channel. */
 int zrt_chan_select2(uint64_t a, uint64_t b);
 
-/* Monotonic time helpers (timeouts, rate limiting, diagnostics). */
+/* Time + randomness helpers (timeouts, rate limiting, diagnostics, M2-11). */
 uint64_t zrt_now_ns(void);      /* CLOCK_MONOTONIC ns; never goes backwards */
 void zrt_sleep_ns(uint64_t ns); /* relative sleep, EINTR-safe */
+
+/* Wall-clock (UNIX epoch) nanoseconds from CLOCK_REALTIME (RFC-0012).
+ * NOT strictly monotonic: NTP/manual clock steps can move it backwards, so use
+ * zrt_now_ns() for durations and this only for calendar timestamps/log lines.
+ * Falls back to CLOCK_MONOTONIC + a one-time (wall - monotonic) offset when
+ * CLOCK_REALTIME is unavailable; returns 0 when both clocks fail. */
+uint64_t zrt_wall_clock_ns(void);
+
+/* Non-cryptographic process-level PRNG (xorshift64*; RFC-0012) for sampling,
+ * request ids and tests. Thread-safe without locks: each thread owns a TLS
+ * xorshift64* state seeded lazily from a process seed mixed from wall clock,
+ * pid, a global call counter and the TLS address. NOT suitable for tokens or
+ * any cryptographic use. Not fork-safe: a child process inherits the parent's
+ * seed (reseed in the child if independent streams matter). */
+uint64_t zrt_random_u64(void);
+
+/* Process-wide static pointer slots (RFC-0012, M2-11) — std.log/std.metrics use
+ * them for process singletons because Z has no top-level mutable globals.
+ * Slots 0..15 are reserved for std; ids outside 0..ZRT_STATIC_SLOT_COUNT-1 are
+ * ignored (get returns 0, set returns 0). Values are opaque uintptr_t bit
+ * patterns (Z u64), typically @alloc'd structs: the runtime never dereferences
+ * or frees them, and they live for the process lifetime (the caller owns the
+ * pointee; a singleton's allocation is intentionally never freed).
+ * Access is atomic (SeqCst), so a lock-free singleton init pattern works:
+ *   prev = zrt_static_slot_set(slot, new_ptr);
+ *   if (prev != 0) { free(new_ptr); use(prev); } else { use(new_ptr); }
+ * set() returns the previous value (0 when the slot was empty). */
+#define ZRT_STATIC_SLOT_COUNT 16
+uint64_t zrt_static_slot_get(int32_t slot);
+uint64_t zrt_static_slot_set(int32_t slot, uint64_t value);
 
 /* ------------------------------------------------------------------------- */
 /* HTTP/1.1 server (RFC-0011, M2-10)                                         */

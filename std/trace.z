@@ -1,0 +1,123 @@
+#![unsafe]
+
+//! Z M2-11 标准库：追踪（RFC-0012 / 规范 §10.7.3，v1 单 span）。
+//!
+//! * `trace_next_request_id()`：wall clock 高位 + random 低位（16 进制可读）
+//! * `trace_hex(id)`：返回 16 字节 hex 数组（语言限制：Z 不能写外部缓冲，故返回值类型；
+//!   调用方 `buf[0..16] as str` 使用，HTTP 头/日志会立即复制）
+//! * `trace_incoming_id(req)`：读 `x-request-id`（hex）否则生成
+//! * `trace_span_begin(name)` / `Span.end()`：span 时延计入 std.metrics 单例 histogram
+//!
+//! 限制（M2）：单 span（无父子/嵌套）、无 OTLP/Jaeger 导出、无采样服务端控制（M3）。
+
+import std.http;
+import std.metrics;
+import std.obs_rt;
+import std.text;
+
+/// 生成请求 ID（非密码学；仅用于日志/追踪关联）。
+pub fn trace_next_request_id() -> u64 {
+    let t = obs_rt.zrt_wall_clock_ns();
+    let r = obs_rt.zrt_random_u64();
+    return (t & 0xFFFFFFFFFFFF0000) |(r & 0xFFFF);
+}
+
+fn trace_hex_digit(v: u8) -> u8 {
+    let x = v & 15;
+    if (x < 10) {
+        return 48 + x;
+    }
+    return 97 + (x - 10);
+}
+
+/// u64 → 16 字节小写 hex（值类型；调用方切片取 str）。
+pub fn trace_hex(id: u64) -> [16]u8 {
+    var out: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var i: usize = 0;
+    while (i < 16) {
+        let shift = (15 - i) * 4;
+        let nib = ((id >> shift) & 15) as u8;
+        out[i] = trace_hex_digit(nib);
+        i += 1;
+    }
+    return out;
+}
+
+/// 读取 `x-request-id`（hex），无效/缺失则生成新 ID。
+pub fn trace_incoming_id(req: &Request) -> u64 {
+    if (req.header("x-request-id"))| h | {
+        let p = trace_parse_hex_hexstring(h);
+        if (p != 0) {
+            return p;
+        }
+    }
+    return trace_next_request_id();
+}
+
+fn trace_nibble(c: u8) -> i32 {
+    if (c >= 48 and c <= 57) {
+        return (c - 48) as i32;
+    }
+    if (c >= 97 and c <= 102) {
+        return (c - 97 + 10) as i32;
+    }
+    if (c >= 65 and c <= 70) {
+        return (c - 65 + 10) as i32;
+    }
+    return -1;
+}
+
+fn trace_parse_hex_hexstring(s: str) -> u64 {
+    let n = @len(s);
+    if (n == 0 or n > 16) {
+        return 0;
+    }
+    var v: u64 = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let d = trace_nibble(s[i]);
+        if (d < 0) {
+            return 0;
+        }
+        v = (v << 4) |(d as u64);
+        i += 1;
+    }
+    return v;
+}
+
+/// 追踪 span（v1：单 span，结束时把时延计入 metrics histogram）。
+pub class Span {
+    name: str
+    start_ns: u64
+
+    /// 结束 span 并记录 `metrics_histogram_observe(name, elapsed_ns)`。
+    pub fn end(self: &Span) -> void {
+        let elapsed = obs_rt.zrt_now_ns() - self.start_ns;
+        metrics_histogram_observe(self.name, elapsed as i64);
+    }
+}
+
+/// 开始 span（记录 MONOTONIC ns 起点）。
+pub fn trace_span_begin(name: str) -> Span {
+    return Span { name: name, start_ns: obs_rt.zrt_now_ns() };
+}
+
+// ---------------------------------------------------------------------------
+// stdlib 自测（`z test std`；不进入用户 API）
+// ---------------------------------------------------------------------------
+
+/// 请求 ID 非零；hex 格式化 16 位且大小写/值正确。
+#[test]
+fn test_trace_id_and_hex() -> !void {
+    let id = trace_next_request_id();
+    if (id == 0) {
+        return error.trace_test_failed;
+    }
+    var hx = trace_hex(0x1234);
+    let s = obs_rt.zrt_str_make((&mut hx[0]) as *mut u8, 16);
+    if (text.eql(s, "0000000000001234")) {
+    } else {
+        return error.trace_test_failed;
+    }
+    return;
+}

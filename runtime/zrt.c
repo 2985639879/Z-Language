@@ -2845,3 +2845,99 @@ int zrt_http_res_body_ptr(uint64_t h, uint8_t *body, size_t len) {
     if (body == NULL && len != 0u) return -1;
     return zrt_http_res_set_body(r, body, len);
 }
+
+/* ------------------------------------------------------------------------- */
+/* Observability runtime helpers (RFC-0012, M2-11)                           */
+/* ------------------------------------------------------------------------- */
+
+static uint64_t zrt_timespec_ns(const struct timespec *ts) {
+    return (uint64_t)ts->tv_sec * 1000000000ull + (uint64_t)ts->tv_nsec;
+}
+
+/* One-time (wall - monotonic) offset used only when CLOCK_REALTIME fails. */
+static uint64_t zrt_wall_offset_ns;
+static pthread_once_t zrt_wall_offset_once = PTHREAD_ONCE_INIT;
+
+static void zrt_wall_offset_init(void) {
+    struct timespec wall;
+    struct timespec mono;
+    if (clock_gettime(CLOCK_REALTIME, &wall) != 0) return;
+    if (clock_gettime(CLOCK_MONOTONIC, &mono) != 0) return;
+    zrt_wall_offset_ns = zrt_timespec_ns(&wall) - zrt_timespec_ns(&mono);
+}
+
+uint64_t zrt_wall_clock_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0) return zrt_timespec_ns(&ts);
+    (void)pthread_once(&zrt_wall_offset_once, zrt_wall_offset_init);
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) return zrt_timespec_ns(&ts) + zrt_wall_offset_ns;
+    return 0u;
+}
+
+/* --- Non-cryptographic PRNG (RFC-0012) ---------------------------------- */
+
+static uint64_t zrt_random_seed;   /* __atomic: process seed, lazily set   */
+static uint64_t zrt_random_calls;  /* __atomic: per-thread seed counter    */
+static _Thread_local uint64_t zrt_random_tls_state;
+
+static uint64_t zrt_splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+static uint64_t zrt_random_process_seed(void) {
+    uint64_t seed = __atomic_load_n(&zrt_random_seed, __ATOMIC_SEQ_CST);
+    uint64_t candidate;
+    uint64_t zero = 0u;
+    if (seed != 0u) return seed;
+    candidate = zrt_splitmix64(zrt_wall_clock_ns() ^
+                               ((uint64_t)(uintptr_t)getpid() << 32) ^
+                               (uint64_t)(uintptr_t)&zrt_random_seed);
+    if (candidate == 0u) candidate = 0x9E3779B97F4A7C15ull;
+    if (__atomic_compare_exchange_n(&zrt_random_seed, &zero, candidate, 0,
+                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        return candidate;
+    }
+    return zero; /* lost the race: `zero` now holds the winner's seed */
+}
+
+uint64_t zrt_random_u64(void) {
+    uint64_t state = zrt_random_tls_state;
+    if (state == 0u) {
+        uint64_t counter = __atomic_fetch_add(&zrt_random_calls, 1u, __ATOMIC_SEQ_CST);
+        state = zrt_splitmix64(zrt_random_process_seed() ^
+                               (counter * 0xD1B54A32D192ED03ull) ^
+                               (uint64_t)(uintptr_t)&zrt_random_tls_state);
+        if (state == 0u) state = 0x9E3779B97F4A7C15ull;
+        zrt_random_tls_state = state;
+    }
+    /* xorshift64* (period 2^64-1, multiplier by Marsaglia). */
+    state ^= state >> 12;
+    state ^= state << 25;
+    state ^= state >> 27;
+    zrt_random_tls_state = state;
+    return state * 2685821657736338717ull;
+}
+
+
+/* --- Process-wide static pointer slots (RFC-0012) ------------------------ */
+
+static uint64_t zrt_static_slots[ZRT_STATIC_SLOT_COUNT];
+
+uint64_t zrt_static_slot_get(int32_t slot) {
+    if (slot < 0 || slot >= (int32_t)ZRT_STATIC_SLOT_COUNT) return 0u;
+    return __atomic_load_n(&zrt_static_slots[(size_t)slot], __ATOMIC_SEQ_CST);
+}
+
+uint64_t zrt_static_slot_set(int32_t slot, uint64_t value) {
+    if (slot < 0 || slot >= (int32_t)ZRT_STATIC_SLOT_COUNT) return 0u;
+    return __atomic_exchange_n(&zrt_static_slots[(size_t)slot], value, __ATOMIC_SEQ_CST);
+}
+
+
+/* Non-inline `str` constructor for bindings (RFC-0012): see zrt.h. */
+zstr zrt_str_make(uint8_t *ptr, size_t len) {
+    return zstr_make(ptr, len);
+}

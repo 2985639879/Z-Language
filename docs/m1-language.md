@@ -598,6 +598,69 @@ fn main() -> !void {
 - 限制：阻塞 pthread 池（非 §10.2 异步/C10K，M3）；无 TLS/HTTP2/WebSocket/FastCGI；
   无流式 body；keep-alive 空闲 5s；Router 固定容量；无 HTML 模板/XSS 自动转义（M3）。
 
+## 10.7 可观测性（M2-11，RFC-0012）
+
+```z
+import std.log;
+import std.metrics;
+import std.trace;
+
+log_set_level(LOG_LEVEL_INFO);
+log_info("server started");                 // logfmt 到 stderr：ts=... level=info msg="..."
+log_info_str("listen", "addr", "127.0.0.1:8080");
+
+metrics_init();
+metrics_counter_add(&mut m, "http_requests_total", 1);
+metrics_histogram_observe(&mut m, "http_request_duration_ns", elapsed);
+let text = metrics_render_prometheus(&mut m, buf);   // # TYPE / _bucket{le=...} / _count
+```
+
+- `std.log`：级别 trace/debug/info/warn/error（`log_set_level` 过滤）、logfmt 单行、
+  `log_info_kv/log_info_str/log_info_req_path`、`log_audit`（强制、不可过滤）。
+- `std.metrics`：固定 64 槽（counter/gauge/histogram + 8 指数 ns 桶）、Prometheus 文本渲染；
+  进程级单例（runtime static slot + Mutex，M2 无顶层 `var` 全局）。
+- `std.trace`：`trace_next_request_id()`（wall clock + random）、`trace_hex`、`trace_incoming_id(req)`
+  （读 `x-request-id`）、`trace_span_begin/end`（时延入 histogram）。
+- HTTP 集成见 `tests/observability/server_main.z`（每请求日志 + x-request-id + `/metrics`）；
+  e2e `tests/observability/run.sh` 18 项 × 3 轮。
+- 限制：无 labels/OTLP/文件 sink/日志轮转/动态采样；全局状态经 runtime static slot 单例。
+
+## 10.8 测试框架（M2-12，RFC-0013）
+
+```z
+import std.test;
+
+#[test]
+fn adds() -> !void {
+    test_expect_eq_i64(1 + 1, 2, "1+1");
+}
+
+#[should_panic]
+fn errors() -> !void {
+    test_expect_true(false, "boom");   // 断言失败 → error.assertion_failed → should_panic 通过
+}
+
+#[ignore]
+fn not_yet() -> void {}
+
+#[bench]
+fn bench_work() -> void { /* 1000 次累加 */ }
+```
+
+```bash
+z test tests/testing/sample.z              # #[test]；skip/FAIL/汇总
+z test --filter pass tests/testing/sample.z
+z test --bench --iters 100 tests/testing/sample.z   # bench <name> <ns/op>
+```
+
+- 属性：`#[test]`、`#[should_panic]`（fallible 返回错误才算通过）、`#[ignore]`、`#[bench]`；
+  `#[test]`+`#[bench]` 同函数按 test 处理。
+- `z test` CLI：`--bench`、`--filter <substr>`、`--iters N`；汇总行
+  `test: N passed, M failed, K skipped` / `bench: N benches, M failed`；失败 exit 1。
+- 断言库 `std.test`：`test_expect_true/eq_i64/eq_str/expect_err`、`test_for_all_i64(seed,iters,pred)`
+  （确定性 PRNG，无 shrinking，M3）。
+- 限制：无快照/mock/覆盖率/并行；bench 单端计时不设阈值；imported 模块测试不执行。
+
 ## 11. 模块与可见性
 
 - `import std.text as txt;` 后可用 `txt.find(...)`。

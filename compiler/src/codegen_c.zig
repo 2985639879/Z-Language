@@ -61,6 +61,12 @@ pub const Options = struct {
     /// Emit a C `main` that runs every `#[test]` function instead of the
     /// program entry point.
     test_mode: bool = false,
+    /// RFC-0013: substring filter on test/bench function names (source name).
+    test_filter: ?[]const u8 = null,
+    /// RFC-0013: `z test --bench` mode (run `#[bench]` functions instead of tests).
+    test_bench: bool = false,
+    /// RFC-0013: measured iterations for `#[bench]` (warmup is always 100).
+    test_iters: u32 = 1000,
     /// Where codegen-level diagnostics (unsupported constructs) are reported.
     diags: ?*diag.DiagBag = null,
     /// Optional §8.4 elimination-pass counters (`--stats`).
@@ -6065,38 +6071,100 @@ const Self = struct {
         if (self.opts.test_mode) {
             try w.writeAll("int main(void) {\n");
             if (reg) try w.writeAll("  zrt_register_errors(z_error_table, sizeof(z_error_table) / sizeof(z_error_table[0]));\n");
-            try w.writeAll("  int z_failed = 0;\n");
-            // Only the entry module's `#[test]` functions run: imported modules
-            // may ship their own tests, but `z test <file>` must not execute them.
+            if (self.opts.test_bench) {
+                try w.writeAll("  int z_failed = 0;\n  int z_benches = 0;\n");
+            } else {
+                try w.writeAll("  int z_passed = 0;\n  int z_failed = 0;\n  int z_skipped = 0;\n");
+            }
+            const filter = self.opts.test_filter;
             for (self.opts.modules[0..1]) |m| {
                 for (m.file.items) |item| {
                     const fd = switch (item) {
                         .fn_decl => |x| x,
                         else => continue,
                     };
-                    if (!fd.hasAttr("test")) continue;
+                    const is_test = fd.hasAttr("test") or fd.hasAttr("should_panic");
+                    const is_bench = fd.hasAttr("bench");
+                    if (filter) |needle| {
+                        if (std.mem.indexOf(u8, fd.name, needle) == null) continue;
+                    }
                     const info = self.resolveModuleFn(m.name, fd.name) orelse continue;
                     const nm = try self.cStringLiteral(fd.name);
-                    const cc = try self.cType(info.ret);
+                    if (self.opts.test_bench) {
+                        // `z test --bench`: only #[bench] functions (functions that
+                        // also carry #[test] keep test priority per RFC-0013).
+                        if (!is_bench or is_test) continue;
+                        const cc = try self.cType(info.ret);
+                        // Bench functions must take no parameters.
+                        const bench_ok = info.params.len == 0;
+                        if (!bench_ok) {
+                            try w.print("  printf(\"FAIL %s (bench function must take no parameters)\\n\", {s}); z_failed++;\n", .{nm});
+                            continue;
+                        }
+                        _ = cc;
+                        try w.writeAll("  {\n");
+                        try w.writeAll("    for (int z_w = 0; z_w < 100; z_w++) { (void)");
+                        try w.print("{s}(); }}\n", .{info.c_name});
+                        try w.writeAll("    uint64_t z_bstart = zrt_now_ns();\n");
+                        try w.print("    for (uint32_t z_i = 0; z_i < {d}u; z_i++) {{ (void){s}(); }}\n", .{ self.opts.test_iters, info.c_name });
+                        try w.writeAll("    uint64_t z_bend = zrt_now_ns();\n");
+                        try w.writeAll("    double z_ns = (double)(z_bend - z_bstart) / (double)");
+                        try w.print("{d}u;\n", .{self.opts.test_iters});
+                        try w.print("    printf(\"bench %s %.3f ns/op\\n\", {s}, z_ns); z_benches++;\n", .{nm});
+                        try w.writeAll("  }\n");
+                        continue;
+                    }
+                    if (!is_test) {
+                        if (is_bench) {
+                            // Default `z test` does not execute benches (RFC-0013).
+                            try w.print("  printf(\"skip %s\\n\", {s}); z_skipped++;\n", .{nm});
+                        }
+                        continue;
+                    }
+                    if (fd.hasAttr("ignore")) {
+                        try w.print("  printf(\"skip %s\\n\", {s}); z_skipped++;\n", .{nm});
+                        continue;
+                    }
+                    if (fd.hasAttr("should_panic")) {
+                        switch (info.ret) {
+                            .error_union => |inner| {
+                                const cc2 = try self.cType(info.ret);
+                                if (isVoid(inner.*)) {
+                                    try w.print("  {{ uint32_t z_r = {s}(); if (z_r != 0u) {{ printf(\"ok   %s (expected error)\\n\", {s}); z_passed++; }} else {{ printf(\"FAIL %s (expected error, returned normally)\\n\", {s}); z_failed++; }} }}\n", .{ info.c_name, nm, nm });
+                                } else {
+                                    try w.print("  {{ {s} z_r = {s}(); if (z_r.err != 0u) {{ printf(\"ok   %s (expected error)\\n\", {s}); z_passed++; }} else {{ printf(\"FAIL %s (expected error, returned normally)\\n\", {s}); z_failed++; }} }}\n", .{ cc2, info.c_name, nm, nm });
+                                }
+                            },
+                            else => {
+                                try w.print("  printf(\"FAIL %s (should_panic requires a fallible return type)\\n\", {s}); z_failed++;\n", .{nm});
+                            },
+                        }
+                        continue;
+                    }
                     switch (info.ret) {
                         .void => {
-                            try w.print("  {s}();\n  printf(\"ok   %s\\n\", {s});\n", .{ info.c_name, nm });
+                            try w.print("  {s}(); printf(\"ok   %s\\n\", {s}); z_passed++;\n", .{ info.c_name, nm });
                         },
                         .error_union => |inner| {
-                            try w.print("  {{ {s} z_r = {s}();\n", .{ cc, info.c_name });
+                            const cc2 = try self.cType(info.ret);
                             if (isVoid(inner.*)) {
-                                try w.print("    if (z_r != 0u) {{ printf(\"FAIL %s (error %s)\\n\", {s}, zrt_error_name(z_r)); z_failed++; }} else printf(\"ok   %s\\n\", {s}); }}\n", .{ nm, nm });
+                                try w.print("  {{ uint32_t z_r = {s}(); if (z_r != 0u) {{ printf(\"FAIL %s (error %s)\\n\", {s}, zrt_error_name(z_r)); z_failed++; }} else {{ printf(\"ok   %s\\n\", {s}); z_passed++; }} }}\n", .{ info.c_name, nm, nm });
                             } else {
-                                try w.print("    if (z_r.err != 0u) {{ printf(\"FAIL %s (error %s)\\n\", {s}, zrt_error_name(z_r.err)); z_failed++; }} else printf(\"ok   %s\\n\", {s}); }}\n", .{ nm, nm });
+                                try w.print("  {{ {s} z_r = {s}(); if (z_r.err != 0u) {{ printf(\"FAIL %s (error %s)\\n\", {s}, zrt_error_name(z_r.err)); z_failed++; }} else {{ printf(\"ok   %s\\n\", {s}); z_passed++; }} }}\n", .{ cc2, info.c_name, nm, nm });
                             }
                         },
                         else => {
-                            try w.print("  {{ {s} z_r = {s}(); (void)z_r; printf(\"ok   %s\\n\", {s}); }}\n", .{ cc, info.c_name, nm });
+                            const rcc = try self.cType(info.ret);
+                            try w.print("  {{ {s} z_r = {s}(); (void)z_r; printf(\"ok   %s\\n\", {s}); z_passed++; }}\n", .{ rcc, info.c_name, nm });
                         },
                     }
                 }
             }
-            try w.writeAll("  zrt_flush();\n  return z_failed == 0 ? 0 : 1;\n}\n");
+            if (self.opts.test_bench) {
+                try w.writeAll("  zrt_flush();\n  printf(\"bench: %d benches, %d failed\\n\", z_benches, z_failed);\n  return z_failed == 0 ? 0 : 1;\n}\n");
+            } else {
+                try w.writeAll("  zrt_flush();\n  printf(\"test: %d passed, %d failed, %d skipped\\n\", z_passed, z_failed, z_skipped);\n  return z_failed == 0 ? 0 : 1;\n}\n");
+            }
             return;
         }
         const main_fn = self.findMainFn() orelse {
@@ -6530,6 +6598,18 @@ const TestBuilder = struct {
     }
 
     /// Emit with a checked `types.Program` (type oracle + instantiations).
+    fn emitTestProgram(self: *TestBuilder, f: *const ast.File, filter: ?[]const u8, bench: bool, iters: u32) ![]const u8 {
+        var out = std.ArrayList(u8).init(self.alloc);
+        try emit(self.alloc, .{
+            .modules = &[_]ModuleInput{.{ .name = "main", .path = "test.z", .file = f }},
+            .test_mode = true,
+            .test_filter = filter,
+            .test_bench = bench,
+            .test_iters = iters,
+        }, out.writer());
+        return out.items;
+    }
+
     fn emitProgramWithProgram(self: *TestBuilder, f: *const ast.File, prog: *const types.Program) ![]const u8 {
         var out = std.ArrayList(u8).init(self.alloc);
         try emit(self.alloc, .{
@@ -6558,6 +6638,14 @@ const TestBuilder = struct {
     /// Compile+run the generated C together with extra C translation units
     /// (used for extern-callback ABI tests, RFC-0011).
     fn compileRunFiles(self: *TestBuilder, c_source: []const u8, expected_stdout: []const u8, extra_sources: []const []const u8) !void {
+        try self.compileRunFilesExpect(c_source, expected_stdout, extra_sources, 0);
+    }
+
+    fn compileRunExpect(self: *TestBuilder, c_source: []const u8, expected_stdout: []const u8, expected_exit: u8) !void {
+        try self.compileRunFilesExpect(c_source, expected_stdout, &.{}, expected_exit);
+    }
+
+    fn compileRunFilesExpect(self: *TestBuilder, c_source: []const u8, expected_stdout: []const u8, extra_sources: []const []const u8, expected_exit: u8) !void {
         std.fs.cwd().access("runtime/zrt.c", .{}) catch return error.SkipZigTest;
         const zig = self.findZig() orelse return error.SkipZigTest;
         const stamp = std.time.nanoTimestamp();
@@ -6604,8 +6692,8 @@ const TestBuilder = struct {
         });
         switch (run.term) {
             .Exited => |code| {
-                if (code != 0) {
-                    std.debug.print("\n=== program failed (exit {d}) ===\nstdout:\n{s}\nstderr:\n{s}\n=== C ===\n{s}\n", .{ code, run.stdout, run.stderr, c_source });
+                if (code != expected_exit) {
+                    std.debug.print("\n=== program failed (exit {d}, expected {d}) ===\nstdout:\n{s}\nstderr:\n{s}\n=== C ===\n{s}\n", .{ code, expected_exit, run.stdout, run.stderr, c_source });
                     return error.TestUnexpectedResult;
                 }
             },
@@ -8659,4 +8747,88 @@ test "codegen: wildcard `let _ = expr;` never declares a C variable" {
     try testing.expect(std.mem.indexOf(u8, c, "(void)(z_side(1));") != null);
     try testing.expect(std.mem.indexOf(u8, c, "(void)(z_side(2));") != null);
     try t.compileRun(c, "0");
+}
+
+test "codegen: RFC-0013 test-mode — should_panic/ignore/bench/filter/summary structure" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const voidt = t.namedTy("void");
+    const err_void = t.errUnionTy(voidt);
+
+    // fn pass_one() -> !void {}  // #[test]
+    const pass_one = t.fnDeclPtr("pass_one", &[_]ast.Param{}, err_void,
+        t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{"test"});
+    // fn panic_ok() -> !void { return error.boom; }  // #[test] #[should_panic]
+    const panic_ok = t.fnDeclPtr("panic_ok", &[_]ast.Param{}, err_void,
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.boom"))}, null),
+        &[_][]const u8{ "test", "should_panic" });
+    // fn panic_bad() -> void {}  // #[test] #[should_panic] (not fallible)
+    const panic_bad = t.fnDeclPtr("panic_bad", &[_]ast.Param{}, voidt,
+        t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{ "test", "should_panic" });
+    // #test #ignore
+    const ignored = t.fnDeclPtr("ignored_test", &[_]ast.Param{}, voidt,
+        t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{ "test", "ignore" });
+    // #[bench] only
+    const bench_fn = t.fnDeclPtr("bench_fn", &[_]ast.Param{}, voidt,
+        t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{"bench"});
+    // #[test] #[bench] -> test priority
+    const dual = t.fnDeclPtr("dual_fn", &[_]ast.Param{}, voidt,
+        t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{ "test", "bench" });
+    // #[test] returning an error -> FAIL
+    const fail_test = t.fnDeclPtr("fail_test", &[_]ast.Param{}, err_void,
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.boom"))}, null),
+        &[_][]const u8{"test"});
+    const f = t.file(&[_]ast.Item{
+        .{ .fn_decl = pass_one },
+        .{ .fn_decl = panic_ok },
+        .{ .fn_decl = panic_bad },
+        .{ .fn_decl = ignored },
+        .{ .fn_decl = bench_fn },
+        .{ .fn_decl = dual },
+        .{ .fn_decl = fail_test },
+    });
+
+    const c_test = try t.emitTestProgram(f, null, false, 1000);
+    try testing.expect(std.mem.indexOf(u8, c_test, "int z_passed = 0;") != null);
+    try testing.expect(std.mem.indexOf(u8, c_test, "expected error") != null);
+    try testing.expect(std.mem.indexOf(u8, c_test, "should_panic requires a fallible return type") != null);
+    try testing.expect(std.mem.indexOf(u8, c_test, "skip %s") != null);
+    try testing.expect(std.mem.indexOf(u8, c_test, "test: %d passed, %d failed, %d skipped") != null);
+    try testing.expect(std.mem.indexOf(u8, c_test, "zrt_now_ns") == null);
+    try testing.expect(std.mem.indexOf(u8, c_test, "  (void)z_bench_fn();") == null);
+    try testing.expect(std.mem.indexOf(u8, c_test, "  z_dual_fn();") != null);
+
+    const c_bench = try t.emitTestProgram(f, null, true, 7);
+    try testing.expect(std.mem.indexOf(u8, c_bench, "z_w < 100") != null);
+    try testing.expect(std.mem.indexOf(u8, c_bench, "z_i < 7u") != null);
+    try testing.expect(std.mem.indexOf(u8, c_bench, "zrt_now_ns()") != null);
+    try testing.expect(std.mem.indexOf(u8, c_bench, "bench %s %.3f ns/op") != null);
+    try testing.expect(std.mem.indexOf(u8, c_bench, "bench: %d benches, %d failed") != null);
+    try testing.expect(std.mem.indexOf(u8, c_bench, "z_panic_ok();") == null);
+
+    const c_filter = try t.emitTestProgram(f, "panic", false, 1000);
+    try testing.expect(std.mem.indexOf(u8, c_filter, "z_panic_ok()") != null);
+    try testing.expect(std.mem.indexOf(u8, c_filter, "\"panic_bad\"") != null);
+    try testing.expect(std.mem.indexOf(u8, c_filter, "z_pass_one();") == null);
+    try testing.expect(std.mem.indexOf(u8, c_filter, "z_bench_fn();") == null);
+
+    const pass_file = t.file(&[_]ast.Item{
+        .{ .fn_decl = pass_one },
+        .{ .fn_decl = panic_ok },
+        .{ .fn_decl = ignored },
+        .{ .fn_decl = bench_fn },
+        .{ .fn_decl = dual },
+    });
+    const c_pass = try t.emitTestProgram(pass_file, null, false, 1000);
+    try t.compileRunExpect(c_pass, "ok   pass_one\nok   panic_ok (expected error)\nskip ignored_test\nskip bench_fn\nok   dual_fn\ntest: 3 passed, 0 failed, 2 skipped\n", 0);
+
+    const fail_file = t.file(&[_]ast.Item{
+        .{ .fn_decl = pass_one },
+        .{ .fn_decl = panic_bad },
+        .{ .fn_decl = fail_test },
+    });
+    const c_fail = try t.emitTestProgram(fail_file, null, false, 1000);
+    try t.compileRunExpect(c_fail,
+        "ok   pass_one\nFAIL panic_bad (should_panic requires a fallible return type)\nFAIL fail_test (error boom)\ntest: 1 passed, 2 failed, 0 skipped\n", 1);
 }

@@ -1,0 +1,40 @@
+module main;
+
+import std.test;
+
+// M2-12 测试框架 e2e 样例（RFC-0013）：
+//   1 个通过测试 + 1 个故意失败 + 1 个 #[should_panic] + 1 个 #[ignore] + 1 个 #[bench]。
+//   tests/testing/run.sh 用它验证 --filter / --bench / 汇总行。
+
+#[test]
+fn test_pass_asserts() -> !void {
+    try test_expect_true(true, "pass test");
+    try test_expect_eq_i64(3, 3, "pass i64");
+}
+
+#[test]
+fn test_fail_asserts() -> !void {
+    try test_expect_true(false, "intentional failure");
+}
+
+#[should_panic]
+fn test_panic_assert() -> TestError!void {
+    try test_expect_true(false, "should panic: assertion failure expected");
+    return;
+}
+
+#[ignore]
+#[test]
+fn test_skip_ignored() -> !void {
+    return error.should_not_run;
+}
+
+#[bench]
+fn bench_work() -> void {
+    var acc: i64 = 0;
+    var i: i64 = 0;
+    while (i < 1000) {
+        acc += i;
+        i += 1;
+    }
+}

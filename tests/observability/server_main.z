@@ -1,0 +1,61 @@
+module main;
+
+import std.io;
+import std.http;
+import std.log;
+import std.obs_rt;
+import std.metrics;
+import std.text;
+import std.trace;
+
+// M2-11 可观测性 e2e 服务端（RFC-0012）：
+//   * 每请求 logfmt 一行到 stderr（level/msg/request_id/path）
+//   * x-request-id：传入则回显，否则生成并回显（两次请求不同）
+//   * /metrics 返回 Prometheus 文本（counter + histogram count/sum/buckets）
+//   * 每请求 counter + 处理时延 histogram（span）
+
+fn handle(req: &Request, res: &mut Response) -> void {
+    let span = trace_span_begin("http_request_duration_ns");
+    let path = req.path();
+    var idbuf: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var id_str: str = "";
+    if (req.header("x-request-id")) |h| {
+        id_str = h;
+    } else {
+        let id = trace_next_request_id();
+        idbuf = trace_hex(id);
+        id_str = obs_rt.zrt_str_make((&mut idbuf[0]) as *mut u8, 16);
+    }
+    res.header("x-request-id", id_str);
+    log_info_req_path("req", id_str, path);
+    metrics_counter_add("http_requests", 1);
+    if (text.eql(path, "/metrics")) {
+        var mt = metrics_render_singleton();
+        var n = mt.len;
+        if (n > 8192) {
+            n = 8192;
+        }
+        res.header("Content-Type", "text/plain; version=0.0.4");
+        res.text(obs_rt.zrt_str_make((&mut mt.buf[0]) as *mut u8, n));
+    } else {
+        res.status(200);
+        res.header("Content-Type", "text/plain");
+        res.text("ok");
+    }
+    span.end();
+}
+
+fn main() -> !void {
+    var srv = new_server("127.0.0.1:0", 4, 64) catch |e| {
+        io.println("server_start_failed");
+        return;
+    };
+    io.print("PORT=");
+    io.print_int(srv.port() as i64);
+    io.newline();
+    io.flush();
+    srv.run(handle) catch |e| {
+        io.eprintln("server_stopped_with_error");
+    };
+    srv.free();
+}

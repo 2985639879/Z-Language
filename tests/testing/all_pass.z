@@ -1,0 +1,34 @@
+module main;
+
+import std.test;
+import std.text;
+
+// M2-12 e2e：全部通过的测试文件（`z test` exit 0）。
+
+#[test]
+fn test_assertions() -> !void {
+    try test_expect_true(true, "all_pass");
+    try test_expect_eq_i64(2, 2, "all_pass i64");
+    try test_expect_eq_str("x", "x", "all_pass str");
+}
+
+#[test]
+fn test_for_all_ok() -> !void {
+    let ok = test_for_all_i64(12345, 32, pred_true);
+    if (ok) {
+        return;
+    }
+    return error.for_all_failed;
+}
+
+#[test]
+fn test_plain() -> void {
+    let v = 1 + 2;
+    if (v == 3) {
+        return;
+    }
+}
+
+fn pred_true(x: i64) -> bool {
+    return x == x;
+}

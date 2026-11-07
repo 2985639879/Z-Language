@@ -19,10 +19,10 @@ zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c runtime/test_zr
     -I runtime -o /tmp/zrt_test && /tmp/zrt_test
 # -> zrt tests: 533 checks, 0 failures
 
-# Structured concurrency (RFC-0009) + bounded channels (RFC-0010) self-test:
+# Concurrency (RFC-0009) + channels (RFC-0010) + observability (RFC-0012) test:
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_concurrency.c -I runtime -o /tmp/zrt_conc_test && /tmp/zrt_conc_test
-# -> zrt concurrency tests: 220 checks, 0 failures
+# -> zrt concurrency tests: 246 checks, 0 failures
 
 # HTTP/1.1 server self-test (RFC-0011, M2-10; loopback raw socket client):
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
@@ -68,6 +68,10 @@ portable baseline). Both `zrt_str_find_at` paths are exercised differentially.
 | `zrt_thread_id/thread_limit/thread_count` | runtime thread identity and live-thread accounting |
 | `zrt_chan_*` | bounded channel (RFC-0010): new/free/send/recv/try_send/try_recv/close/len/capacity/select2 |
 | `zrt_now_ns/zrt_sleep_ns` | monotonic clock (ns) and EINTR-safe relative sleep |
+| `zrt_wall_clock_ns` | UNIX-epoch wall clock ns (CLOCK_REALTIME, non-strict monotonic; RFC-0012) |
+| `zrt_random_u64` | non-cryptographic process PRNG (per-thread xorshift64*; RFC-0012) |
+| `zrt_static_slot_get/set` | atomic process-wide pointer slots for std singletons (RFC-0012) |
+| `zrt_str_make` | non-inline `zstr` view constructor for local buffers (RFC-0012 bindings) |
 | `ZRT_ERR_CHAN_CLOSED/WOULD_BLOCK/CHAN_INVALID` | reserved channel codes `0xFFFF0005/6/7` |
 | `zrt_http_server_*` | bounded-worker-pool HTTP/1.1 server (RFC-0011): new/run/stop/bound_addr/bound_port/free/requests/errors |
 | `zrt_http_req_*/zrt_http_res_*` | opaque request accessors / response setters for the handler callback |
@@ -311,6 +315,45 @@ a plain C function pointer (`Z` `fn (u64, u64, *mut u8) -> i32`).
 6. `408` (mid-request receive timeout) is implemented but not exercised by the
    self-test (it would cost a 5 s wait); the queue-full `503` path is likewise
    implemented and documented rather than timing-tested.
+
+## Observability runtime helpers (RFC-0012, M2-11)
+
+Small time/randomness/storage primitives used by `std.log`, `std.metrics`,
+`std.trace` (and by tests). They do not change any existing API.
+
+- `zrt_wall_clock_ns()` — UNIX-epoch nanoseconds from `CLOCK_REALTIME` for
+  calendar/log timestamps. **Not strictly monotonic**: NTP/manual clock steps
+  can move it backwards, so durations must keep using `zrt_now_ns()`
+  (`CLOCK_MONOTONIC`). If `CLOCK_REALTIME` is unavailable it falls back to
+  `MONOTONIC +` a one-time `(wall - monotonic)` offset (computed via
+  `pthread_once`), and returns `0` only when both clocks fail.
+- `zrt_random_u64()` — non-cryptographic process PRNG for sampling, request
+  ids and tests: **xorshift64\*** (period 2^64-1), lock-free and thread-safe.
+  Each thread keeps a TLS state, lazily seeded on first use from a process seed
+  (splitmix64-mixed wall clock, `getpid()`, a global call counter and the TLS
+  address); the process seed itself is published with an atomic CAS.
+  Not for tokens/crypto; **not fork-safe** (a child inherits the parent seed;
+  reseed in the child if independent streams matter).
+- `zrt_str_make(ptr, len)` — non-inline `zstr` (non-owning `{ptr,len}` view)
+  constructor for language bindings: Z can hold local `[N]u8` / `[]u8` buffers
+  (log lines, Prometheus text, request ids) but cannot cast them to `str` in
+  the generated C, so std wraps them with this helper (no copy; the caller owns
+  the buffer lifetime; the pointer parameter is non-const because Z has no
+  `*const T`).
+- `zrt_static_slot_get/set(slot, value)` — 16 process-wide atomic pointer slots
+  (`ZRT_STATIC_SLOT_COUNT`; ids `0..15` reserved for std) so `std.log` global
+  level and the `std.metrics` singleton can live outside Z (Z has no top-level
+  `mutable` globals). Values are opaque `uintptr_t` bit patterns (Z `u64`);
+  the runtime never dereferences or frees them and they live for the process
+  lifetime. `set()` returns the previous value, enabling a lock-free singleton
+  init: `prev = set(slot, new); if (prev != 0) { free(new); }`.
+  Out-of-range slots are ignored (`get`/`set` return `0`).
+
+Self-test coverage (in `test_zrt_concurrency.c`): wall clock non-zero/epoch/
+non-decreasing/advance across sleep; 1e5 single-thread PRNG draws with no
+abnormal repeats + top-bit balance; 4 threads × 1e4 concurrent draws with no
+repeats and distinct per-thread streams; static-slot roundtrip/clear/range
+handling + a concurrent lock-free claimant test.
 
 ## Text search implementation (§8.2)
 

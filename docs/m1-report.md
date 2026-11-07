@@ -1,4 +1,4 @@
-# M1 → M2-10 交付报告 — 可运行的 Z 工具链
+# M1 → M2-12 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
@@ -15,6 +15,8 @@
 - M2-9a 变更：结构化并发 v1（[RFC-0009](../rfcs/rfc-0009-structured-concurrency.md)）：scope/spawn/detach/取消/原子与锁运行时
 - M2-9b 变更：有界通道/select2/背压/关闭语义（[RFC-0010](../rfcs/rfc-0010-channels-backpressure.md)）
 - M2-10 变更：HTTP/1.1 服务端（[RFC-0011](../rfcs/rfc-0011-http-server.md)）+ 函数指针间接调用/回调
+- M2-11 变更：可观测性 v1（[RFC-0012](../rfcs/rfc-0012-observability.md)）日志/指标/追踪
+- M2-12 变更：测试框架扩展（[RFC-0013](../rfcs/rfc-0013-testing-framework.md)）属性/基准/过滤/断言库
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -28,15 +30,15 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1166 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1169 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
-| 运行时并发/通道 | `runtime/test_zrt_concurrency.c` | 220 checks, 0 failures |
+| 运行时并发/通道 | `runtime/test_zrt_concurrency.c` | 246 checks, 0 failures |
 | 运行时 HTTP | `runtime/test_zrt_http.c` | 91 checks, 0 failures |
 | 正向端到端 | `sh tests/run.sh` | **27/27**，stdout 与 `.expected` 逐字节一致 |
 | 负向（编译器必须拒绝） | `sh tests/run.sh` | **42/42**，退出码 1 + 预期诊断码 |
 | 标准库自测 | `./z test std` | 10 passed（`#[test]` 路径） |
-| 格式化门禁 | `tools/fmt_check.sh` | 101 文件 canonical + 幂等 + **format→parse** 门禁 |
+| 格式化门禁 | `tools/fmt_check.sh` | 109 文件 canonical + 幂等 + **format→parse** 门禁 |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 见 §4，三方 hits/checksum 一致 |
 | 产物自包含 | `file $(z build …)` | `ELF 64-bit … statically linked` |
 
@@ -174,6 +176,24 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   keep-alive 空闲 5s、Router 固定容量、无 HTML 模板/XSS 自动转义。
 - code_size：std.io 新函数使每程序 C lines +17（非单态化，monomorph 不变）、HTTP 运行时使
   二进制 +30%（固定体积），已由 Lead 评审重基线（reason/reviewed_by 入库）。
+
+## 4.13 M2-11 可观测性（§10.7）
+
+- runtime：`zrt_wall_clock_ns`、`zrt_random_u64`（xorshift64*，TLS 播种）、`zrt_static_slot_*`
+  （16 个进程级原子槽）、`zrt_str_make`；C 自测 **246 checks / 0 failures**。
+- std：`log.z`（级别过滤、logfmt、audit）、`metrics.z`（64 槽 counter/gauge/histogram + 8 指数桶 +
+  Prometheus 文本 + 单例 Mutex）、`trace.z`（request-id、x-request-id 解析、Span→histogram）。
+- e2e：`tests/observability/run.sh` **18/18 × 3 轮**（日志格式、x-request-id 唯一/传播、
+  /metrics TYPE/counter/histogram、SIGTERM 优雅退出）。
+- 限制：无 labels/OTLP/文件 sink/动态采样；全局状态经 runtime static slot。
+
+## 4.14 M2-12 测试框架扩展（§19.1）
+
+- 属性：`#[test]`/`#[should_panic]`/`#[ignore]`/`#[bench]`；`#[test]`+`#[bench]` 按 test。
+- CLI：`z test --bench/--filter/--iters`；逐行 ok/FAIL/skip/bench + 汇总；失败 exit 1。
+- `std.test`：`test_expect_true/eq_i64/eq_str/expect_err`、`test_for_all_i64`（确定性 PRNG，无 shrinking）。
+- e2e `tests/testing/run.sh` **7/7**；codegen/pipeline 单测覆盖生成结构。
+- 限制：无快照/mock/覆盖率/并行；bench 单端计时不设阈值；imported 模块测试不执行。
 
 ## 5. 已实现 / 未实现（摘要）
 

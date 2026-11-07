@@ -1,4 +1,5 @@
-/* test_zrt_concurrency.c — RFC-0009 (M2-9a) structured-concurrency runtime test.
+/* test_zrt_concurrency.c — concurrency (RFC-0009), channel (RFC-0010) and
+ * observability (RFC-0012) runtime test.
  *
  * Build & run (the gate required by the task):
  *   zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
@@ -15,6 +16,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -1213,6 +1215,169 @@ static void test_chan_invalid(void) {
     }
 }
 
+
+/* ------------------------------------------------------------------------- */
+/* RFC-0012 observability helpers: wall clock + PRNG                         */
+/* ------------------------------------------------------------------------- */
+
+static int cmp_u64_asc(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a;
+    uint64_t y = *(const uint64_t *)b;
+    if (x < y) return -1;
+    if (x > y) return 1;
+    return 0;
+}
+
+static void test_wall_clock(void) {
+    uint64_t t1 = zrt_wall_clock_ns();
+    uint64_t t2;
+    check(t1 > 1000000000000000000ull,
+          "wall clock: UNIX epoch ns (> 2001-09-09)");
+    zrt_sleep_ns(2000000ull);
+    t2 = zrt_wall_clock_ns();
+    check(t2 >= t1, "wall clock: non-decreasing across sleep (non-strict)");
+    check(t2 - t1 >= 1000000ull, "wall clock: advanced >= 1 ms during 2 ms sleep");
+}
+
+static void test_random_basic(void) {
+    enum { N = 100000 };
+    uint64_t *samples = (uint64_t *)malloc((size_t)N * sizeof(uint64_t));
+    size_t i;
+    size_t dups = 0;
+    size_t high_bits = 0;
+    check(samples != NULL, "random: 1e5 sample buffer allocated");
+    if (samples == NULL) return;
+    for (i = 0; i < (size_t)N; i++) {
+        samples[i] = zrt_random_u64();
+        if ((samples[i] >> 63) != 0u) high_bits += 1u;
+    }
+    qsort(samples, (size_t)N, sizeof(uint64_t), cmp_u64_asc);
+    for (i = 1; i < (size_t)N; i++) {
+        if (samples[i] == samples[i - 1u]) dups += 1u;
+    }
+    check(dups <= 1u, "random: 1e5 draws have no abnormal repeats");
+    check(high_bits > 45000u && high_bits < 55000u,
+          "random: top-bit balance within 45-55%");
+    check(samples[0] != samples[(size_t)N - 1u], "random: not constant");
+    free(samples);
+}
+
+enum { RANDOM_THREADS = 4, RANDOM_PER_THREAD = 10000 };
+static uint64_t g_random_samples[RANDOM_THREADS * RANDOM_PER_THREAD];
+
+typedef struct random_thread_arg {
+    uint64_t *out;
+    int count;
+} random_thread_arg;
+
+static void *task_random_fill(void *arg) {
+    random_thread_arg *a = (random_thread_arg *)arg;
+    int i;
+    for (i = 0; i < a->count; i++) {
+        a->out[i] = zrt_random_u64();
+    }
+    return NULL;
+}
+
+static void test_random_concurrent(void) {
+    zrt_scope *s = zrt_scope_enter();
+    int t;
+    size_t dups = 0;
+    int all_spawned = 1;
+    for (t = 0; t < RANDOM_THREADS; t++) {
+        random_thread_arg a;
+        a.out = g_random_samples + (size_t)t * RANDOM_PER_THREAD;
+        a.count = RANDOM_PER_THREAD;
+        if (zrt_spawn(s, task_random_fill, &a, sizeof a) != 0) all_spawned = 0;
+    }
+    check(all_spawned, "random: 4 threads spawned");
+    check(zrt_scope_leave(s) == 0, "random: 4 threads joined");
+    for (t = 0; t < RANDOM_THREADS; t++) {
+        uint64_t *slice = g_random_samples + (size_t)t * RANDOM_PER_THREAD;
+        int i;
+        qsort(slice, (size_t)RANDOM_PER_THREAD, sizeof(uint64_t), cmp_u64_asc);
+        for (i = 1; i < RANDOM_PER_THREAD; i++) {
+            if (slice[i] == slice[i - 1]) dups += 1u;
+        }
+    }
+    check(dups <= 2u, "random: 4x1e4 concurrent draws, no abnormal repeats");
+    check(g_random_samples[0] != g_random_samples[RANDOM_PER_THREAD],
+          "random: per-thread streams differ");
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* RFC-0012 static pointer slots (std singleton storage)                     */
+/* ------------------------------------------------------------------------- */
+
+static void test_static_slots(void) {
+    uint64_t prev;
+    prev = zrt_static_slot_set(0, 0x1234u);
+    check(prev == 0u, "static slot: set on empty slot returns previous 0");
+    check(zrt_static_slot_get(0) == 0x1234u, "static slot: set/get roundtrip");
+    prev = zrt_static_slot_set(0, 0u);
+    check(prev == 0x1234u && zrt_static_slot_get(0) == 0u,
+          "static slot: clear returns previous and empties the slot");
+    check(zrt_static_slot_set((int32_t)ZRT_STATIC_SLOT_COUNT + 3, 1u) == 0u &&
+              zrt_static_slot_get((int32_t)ZRT_STATIC_SLOT_COUNT + 3) == 0u,
+          "static slot: out-of-range slot ignored");
+    check(zrt_static_slot_set(-1, 1u) == 0u && zrt_static_slot_get(-1) == 0u,
+          "static slot: negative slot ignored");
+}
+
+typedef struct slot_claim_arg {
+    int32_t slot;
+    uint64_t value;
+} slot_claim_arg;
+
+static zrt_atomic_i32 g_slot_wins;
+
+static void *task_slot_claim(void *arg) {
+    slot_claim_arg *a = (slot_claim_arg *)arg;
+    if (zrt_static_slot_set(a->slot, a->value) == 0u) {
+        (void)zrt_atomic_i32_add(&g_slot_wins, 1);
+    }
+    return NULL;
+}
+
+static void test_static_slots_concurrent(void) {
+    zrt_scope *s = zrt_scope_enter();
+    slot_claim_arg a1;
+    slot_claim_arg a2;
+    uint64_t stored;
+    zrt_atomic_i32_store(&g_slot_wins, 0);
+    (void)zrt_static_slot_set(2, 0u);
+    a1.slot = 2;
+    a1.value = 0xAAAAu;
+    a2.slot = 2;
+    a2.value = 0xBBBBu;
+    check(zrt_spawn(s, task_slot_claim, &a1, sizeof a1) == 0, "static slot: spawn claimant 1");
+    check(zrt_spawn(s, task_slot_claim, &a2, sizeof a2) == 0, "static slot: spawn claimant 2");
+    check(zrt_scope_leave(s) == 0, "static slot: claimants joined");
+    stored = zrt_static_slot_get(2);
+    check(zrt_atomic_i32_load(&g_slot_wins) == 1,
+          "static slot: exactly one lock-free singleton claimant wins");
+    check(stored == 0xAAAAu || stored == 0xBBBBu,
+          "static slot: winner's value is stored");
+}
+
+
+/* RFC-0012: non-inline zstr constructor used by std.log/metrics/trace to turn
+ * local byte buffers into `str` values. */
+static void test_str_make(void) {
+    uint8_t buf[8] = {'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'};
+    zstr s;
+    s = zrt_str_make(buf, 5u);
+    check(s.ptr == buf && s.len == 5u, "str_make: view over a local buffer");
+    check(memcmp(s.ptr, "abcde", 5u) == 0, "str_make: view bytes");
+    buf[0] = (uint8_t)'X';
+    check(s.ptr[0] == (uint8_t)'X', "str_make: no copy (buffer mutation visible)");
+    s = zrt_str_make(buf, sizeof buf);
+    check(s.len == sizeof buf && s.ptr == buf, "str_make: full buffer length");
+    s = zrt_str_make(NULL, 0u);
+    check(s.ptr == NULL && s.len == 0u, "str_make: empty view");
+}
+
 int main(void) {
     test_error_codes();
     test_spawn_join_1000();
@@ -1239,6 +1404,12 @@ int main(void) {
     test_chan_multi_producer_fifo();
     test_chan_now_ns();
     test_chan_invalid();
+    test_wall_clock();
+    test_random_basic();
+    test_random_concurrent();
+    test_static_slots();
+    test_static_slots_concurrent();
+    test_str_make();
     check(wait_threads_done(2000) == 1, "final: no live runtime threads");
 
     printf("zrt concurrency tests: %d checks, %d failures\n", g_checks, g_failures);
