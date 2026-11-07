@@ -52,6 +52,7 @@ zig build test                   # 编译器单元测试
 | 注册表协议 + 签名（RFC-0017） | ✅ | HTTP/JSON registry publish/add/update、ed25519 keygen/签名/信任验证、cache；`tests/registry` 16/16（https/yank M3） |
 | WebSocket 服务端（RFC-0018） | ✅ | SHA-1 Accept/101 升级/masked 帧 text·binary·ping·pong·close；`tests/ws` 13/13（分片/TLS/客户端 M3） |
 | 泛型 interface/impl/dyn（RFC-0019） | ✅ | `interface Container<T>` / `impl Container<i32> for Box<i32>` / `dyn Container<i32>` 实例 vtable；e2e 29/29 + 51/51 |
+| TCP/FastCGI + 快照 + yank + OTLP traces（RFC-0020） | ✅ | TCP listen/accept、FastCGI 响应端、`test_snapshot`、`z pkg yank/deprecate`、OTLP `/v1/traces` |
 | `dyn Interface` 动态分发 + 接口一致性（RFC-0006） | ✅ | vtable/thunk/`?dyn` e2e；静态与动态输出一致；E0704–E0706 负向 |
 | 安全检查消除 pass（§8.4） | 🟡 | 方法学 v3 最终：**hotspot +0.63%（达标）**；avg +8.28%、worst k_sieve +40.56%（真实检查开销，M3）；见 compliance-report §4 | 消除率 66%（147→97），`--stats`/消融基准已建；**开销目标未达标**（avg +22.87%，见 `docs/safety-checks.md`） |
 | 运行时（分配/panic/字符串/SIMD 搜索） | ✅ | `zig cc -Wall -Wextra -Werror` 零警告；三方差分一致 |

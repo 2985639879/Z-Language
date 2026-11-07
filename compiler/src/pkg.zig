@@ -8,9 +8,9 @@
 //!   pub fn dependencyRoots(alloc, project_dir) ![]DepRoot
 //!
 //! M2-8 offline mode remains the default: path dependencies, deterministic
-//! lockfile, verify/audit/sbom, `publish --dry-run`. Registry operations that
-//! need a network without the new flags (yank/deprecate, vulnerability DB,
-//! publish without `--registry`) are explicit "offline: ..." errors (exit 2).
+//! lockfile, verify/audit/sbom, `publish --dry-run`. Network operations are
+//! explicit opt-ins (`--registry`); publish without it and the vulnerability DB
+//! stay explicit "offline: ..." errors (exit 2).
 //!
 //! M2-23 adds an **explicitly opt-in** plain-HTTP registry (TLS is M3):
 //!   registry protocol
@@ -22,6 +22,8 @@
 //!     z pkg add --registry URL <name>[@ver] [--version req] [--token T] [--trust-key HEX]
 //!     z pkg update [--token T] [--trust-key HEX]   (re-resolves registry deps)
 //!     z pkg keygen [--out DIR]                     (ed25519 seed 0600 + hex pubkey)
+//!     z pkg yank --registry URL --token T <name>[@ver] [--undo]
+//!     z pkg deprecate --registry URL --token T <name>[@ver] --message TEXT
 //!   package document
 //!     { "name", "version", "edition", "manifest",
 //!       "files": [ {"path","sha256","content_b64"} ],
@@ -33,6 +35,17 @@
 //!   cache
 //!     $Z_PKG_CACHE (default $HOME/.cache/z/pkg)/<sha256(registry)[0..12]>/
 //!     <name>-<version>/  (extracted z.pkg+src/** plus `.z-registry.json`)
+//!   M2-26 yank/deprecate metadata
+//!     POST /packages/<n>/<v>/yank       {"yanked": true|false}   (Bearer token)
+//!     POST /packages/<n>/<v>/deprecate  {"message": "..."}       (Bearer token)
+//!     GET /index/<n> versions are objects `{version, yanked?, deprecated?}`;
+//!     legacy plain-string version arrays are still accepted (=> not yanked).
+//!     Policy: yanked versions are never selected by add/update; an exact
+//!     `name@1.2.3` hit on a yanked version fails with an explicit error; a
+//!     range whose matches are all yanked fails and says so. Deprecated
+//!     versions are usable; their message + yanked state are cached in
+//!     `.z-registry.json` and shown as warnings by `list`/`audit` (never a
+//!     verify failure).
 //!   bounds: 10s HTTP timeout, 16 MiB response/file/package payload,
 //!     4096 files, path traversal rejected; http:// only (https => M3 error).
 //!
@@ -1973,9 +1986,17 @@ pub const PkgDocument = struct {
     pubkey: ?[]const u8 = null,
 };
 
-const RegistryIndex = struct {
+pub const IndexVersion = struct {
+    version: []const u8,
+    /// Yanked versions are never selected by `add`/`update`.
+    yanked: bool = false,
+    /// Optional deprecation message (`deprecated: true` => empty message).
+    deprecated: ?[]const u8 = null,
+};
+
+pub const RegistryIndex = struct {
     name: []const u8,
-    versions: []const []const u8,
+    versions: []IndexVersion,
 };
 
 const DecodedDoc = struct {
@@ -2002,23 +2023,69 @@ fn truncateForMessage(body: []const u8) []const u8 {
     return if (body.len <= 200) body else body[0..200];
 }
 
+/// Parse a registry index. Backward compatible: entries may be plain version
+/// strings (old format, treated as not yanked) or objects
+/// `{version, yanked?, deprecated?}`.
+fn parseRegistryIndexJson(self: *Ctx, body: []const u8, expected_name: []const u8) !RegistryIndex {
+    const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, body, .{}) catch
+        return self.fail("registry index for `{s}` is not valid JSON", .{expected_name});
+    defer parsed.deinit();
+    const root = parsed.value;
+    if (root != .object) return self.fail("registry index for `{s}` must be a JSON object", .{expected_name});
+    const name_val = root.object.get("name") orelse
+        return self.fail("registry index for `{s}` has no `name` field", .{expected_name});
+    if (name_val != .string) return self.fail("registry index `name` must be a string", .{});
+    const name = name_val.string;
+    if (!std.mem.eql(u8, name, expected_name)) {
+        return self.fail("registry index name mismatch (asked `{s}`, got `{s}`)", .{ expected_name, name });
+    }
+    const versions_val = root.object.get("versions") orelse
+        return self.fail("registry index for `{s}` has no `versions` field", .{name});
+    if (versions_val != .array) return self.fail("registry index `versions` must be an array", .{});
+    var out = std.ArrayList(IndexVersion).init(self.alloc);
+    for (versions_val.array.items) |item| {
+        switch (item) {
+            .string => |v| {
+                _ = parseSemver(self.alloc, v) catch
+                    return self.fail("registry index for `{s}` contains invalid version `{s}`", .{ name, v });
+                try out.append(.{ .version = try self.alloc.dupe(u8, v) });
+            },
+            .object => |obj| {
+                const ver_val = obj.get("version") orelse
+                    return self.fail("registry index entry for `{s}` is missing `version`", .{name});
+                if (ver_val != .string) return self.fail("registry index `version` must be a string", .{});
+                const v = ver_val.string;
+                _ = parseSemver(self.alloc, v) catch
+                    return self.fail("registry index for `{s}` contains invalid version `{s}`", .{ name, v });
+                var entry = IndexVersion{ .version = try self.alloc.dupe(u8, v) };
+                if (obj.get("yanked")) |y| {
+                    switch (y) {
+                        .bool => |b| entry.yanked = b,
+                        else => return self.fail("registry index `yanked` for `{s}@{s}` must be a boolean", .{ name, v }),
+                    }
+                }
+                if (obj.get("deprecated")) |d| {
+                    switch (d) {
+                        .string => |msg| entry.deprecated = try self.alloc.dupe(u8, msg),
+                        .bool => |b| {
+                            if (b) entry.deprecated = "";
+                        },
+                        else => return self.fail("registry index `deprecated` for `{s}@{s}` must be a string or boolean", .{ name, v }),
+                    }
+                }
+                try out.append(entry);
+            },
+            else => return self.fail("registry index `versions` entries must be strings or objects", .{}),
+        }
+    }
+    if (out.items.len == 0) return self.fail("registry has no versions for `{s}`", .{name});
+    return .{ .name = try self.alloc.dupe(u8, name), .versions = try out.toOwnedSlice() };
+}
+
 fn fetchRegistryIndex(self: *Ctx, registry: []const u8, name: []const u8, token: ?[]const u8) !RegistryIndex {
     const url = try std.fmt.allocPrint(self.alloc, "{s}/index/{s}", .{ std.mem.trimRight(u8, registry, "/"), name });
     const body = try registryGet(self, url, token);
-    const parsed = std.json.parseFromSlice(RegistryIndex, self.alloc, body, .{ .ignore_unknown_fields = true }) catch
-        return self.fail("registry index for `{s}` is not valid JSON", .{name});
-    defer parsed.deinit();
-    if (!std.mem.eql(u8, parsed.value.name, name)) {
-        return self.fail("registry index name mismatch (asked `{s}`, got `{s}`)", .{ name, parsed.value.name });
-    }
-    if (parsed.value.versions.len == 0) return self.fail("registry has no versions for `{s}`", .{name});
-    var versions = std.ArrayList([]const u8).init(self.alloc);
-    for (parsed.value.versions) |v| {
-        _ = parseSemver(self.alloc, v) catch
-            return self.fail("registry index for `{s}` contains invalid version `{s}`", .{ name, v });
-        try versions.append(try self.alloc.dupe(u8, v));
-    }
-    return .{ .name = try self.alloc.dupe(u8, parsed.value.name), .versions = try versions.toOwnedSlice() };
+    return parseRegistryIndexJson(self, body, name);
 }
 
 fn fetchRegistryDocument(self: *Ctx, registry: []const u8, name: []const u8, ver: []const u8, token: ?[]const u8) !PkgDocument {
@@ -2056,18 +2123,6 @@ fn fetchRegistryDocument(self: *Ctx, registry: []const u8, name: []const u8, ver
         .signature = if (p.signature) |s| try self.alloc.dupe(u8, s) else null,
         .pubkey = if (p.pubkey) |k| try self.alloc.dupe(u8, k) else null,
     };
-}
-
-fn selectRegistryVersion(self: *Ctx, index: RegistryIndex, req: VersionReq, req_raw: []const u8) !Semver {
-    var best: ?Semver = null;
-    for (index.versions) |v_text| {
-        const v = parseSemver(self.alloc, v_text) catch continue;
-        if (!reqSatisfied(req, v)) continue;
-        if (best == null or compareSemver(v, best.?) == .gt) best = v;
-    }
-    const chosen = best orelse
-        return self.fail("no registry version of `{s}` satisfies constraint `{s}`", .{ index.name, if (req_raw.len == 0) "*" else req_raw });
-    return chosen;
 }
 
 /// Validate + decode a package document: file hashes, sizes, path safety,
@@ -2198,6 +2253,11 @@ fn cacheMetaJson(self: *Ctx, meta: CacheMeta) ![]u8 {
         try w.writeAll(",\n  \"pubkey\": ");
         try jsonString(w, k);
     }
+    if (meta.deprecated) |msg| {
+        try w.writeAll(",\n  \"deprecated\": ");
+        try jsonString(w, msg);
+    }
+    if (meta.yanked) try w.writeAll(",\n  \"yanked\": true");
     try w.writeAll("\n}\n");
     return out.toOwnedSlice();
 }
@@ -2209,6 +2269,8 @@ const CacheMeta = struct {
     signature_status: []const u8,
     signature: ?[]const u8 = null,
     pubkey: ?[]const u8 = null,
+    deprecated: ?[]const u8 = null,
+    yanked: bool = false,
 };
 
 const CacheMetaJson = struct {
@@ -2218,6 +2280,8 @@ const CacheMetaJson = struct {
     signature_status: []const u8,
     signature: ?[]const u8 = null,
     pubkey: ?[]const u8 = null,
+    deprecated: ?[]const u8 = null,
+    yanked: bool = false,
 };
 
 fn readCacheMeta(self: *Ctx, dir: []const u8) !CacheMeta {
@@ -2235,12 +2299,14 @@ fn readCacheMeta(self: *Ctx, dir: []const u8) !CacheMeta {
         .signature_status = try self.alloc.dupe(u8, p.signature_status),
         .signature = if (p.signature) |s| try self.alloc.dupe(u8, s) else null,
         .pubkey = if (p.pubkey) |k| try self.alloc.dupe(u8, k) else null,
+        .deprecated = if (p.deprecated) |msg| try self.alloc.dupe(u8, msg) else null,
+        .yanked = p.yanked,
     };
 }
 
 /// Write a validated package document into the cache. Files are written to a
 /// temporary sibling directory and renamed into place for atomicity.
-fn installCachePackage(self: *Ctx, registry: []const u8, doc: PkgDocument, decoded: DecodedDoc) ![]const u8 {
+fn installCachePackage(self: *Ctx, registry: []const u8, doc: PkgDocument, decoded: DecodedDoc, index_entry: IndexVersion) ![]const u8 {
     const final_dir = try cacheDirFor(self, registry, doc.name, doc.version);
     const tmp_dir = try std.fmt.allocPrint(self.alloc, "{s}.tmp-{d}", .{ final_dir, std.time.milliTimestamp() });
     std.fs.deleteTreeAbsolute(tmp_dir) catch {};
@@ -2260,6 +2326,8 @@ fn installCachePackage(self: *Ctx, registry: []const u8, doc: PkgDocument, decod
         .signature_status = decoded.status.text(),
         .signature = doc.signature,
         .pubkey = decoded.pubkey,
+        .deprecated = index_entry.deprecated,
+        .yanked = index_entry.yanked,
     };
     const meta_json = try cacheMetaJson(self, meta);
     {
@@ -2348,10 +2416,15 @@ fn printUsage(self: *Ctx) !void {
         \\    publish --registry URL --token T [--key FILE]
         \\                                         publish to a plain-HTTP registry (TLS: M3)
         \\    keygen [--out DIR]                   generate an ed25519 signing key pair
+        \\    yank --registry URL --token T <name>[@ver] [--undo]
+        \\                                         mark a version unusable for new resolution
+        \\    deprecate --registry URL --token T <name>[@ver] --message TEXT
+        \\                                         attach a deprecation warning to a version
         \\    help                                 show this help
         \\
-        \\Offline (M2-8): registry operations (publish/yank/deprecate, vulnerability
-        \\databases) exit 2 with an explicit "offline" error; see RFC-0008.
+        \\Registry commands use plain HTTP (TLS: M3). `add`/`update` never select
+        \\yanked versions; deprecated versions are usable but shown as warnings in
+        \\`list`/`audit`. Without --registry, publish stays offline (exit 2).
         \\
     , .{});
 }
@@ -2475,18 +2548,34 @@ fn checkTrustKeyArg(self: *Ctx, key: []const u8) !void {
     }
 }
 
-fn selectRegistryVersionText(self: *Ctx, index: RegistryIndex, req: VersionReq, req_raw: []const u8) ![]const u8 {
-    var best: ?[]const u8 = null;
+/// Select the highest non-yanked version satisfying `req`.
+/// Policy: yanked versions are NEVER selected. If the request pins that exact
+/// version (`name@1.2.3` / exact constraint), the error says so explicitly; if
+/// a range only matches yanked versions, it reports that all are yanked.
+fn selectRegistryVersion(self: *Ctx, index: RegistryIndex, req: VersionReq, req_raw: []const u8) !IndexVersion {
+    var best: ?IndexVersion = null;
     var best_v: ?Semver = null;
-    for (index.versions) |v_text| {
-        const v = parseSemver(self.alloc, v_text) catch continue;
+    var yanked_matches: usize = 0;
+    for (index.versions) |entry| {
+        const v = parseSemver(self.alloc, entry.version) catch continue;
         if (!reqSatisfied(req, v)) continue;
+        if (entry.yanked) {
+            if (req == .exact and compareSemver(v, req.exact) == .eq) {
+                return self.fail("requested version `{s}@{s}` is yanked; yanked versions are never selected by add/update", .{ index.name, entry.version });
+            }
+            yanked_matches += 1;
+            continue;
+        }
         if (best_v == null or compareSemver(v, best_v.?) == .gt) {
             best_v = v;
-            best = v_text;
+            best = entry;
         }
     }
-    return best orelse self.fail("no registry version of `{s}` satisfies constraint `{s}`", .{ index.name, if (req_raw.len == 0) "*" else req_raw });
+    if (best) |b| return b;
+    if (yanked_matches != 0) {
+        return self.fail("all registry versions of `{s}` satisfying `{s}` are yanked; choose another version", .{ index.name, if (req_raw.len == 0) "*" else req_raw });
+    }
+    return self.fail("no registry version of `{s}` satisfies constraint `{s}`", .{ index.name, if (req_raw.len == 0) "*" else req_raw });
 }
 
 const FetchedPackage = struct {
@@ -2499,7 +2588,8 @@ const FetchedPackage = struct {
 /// Fetch a registry package (index -> document -> validate -> cache).
 fn fetchPackage(self: *Ctx, registry: []const u8, name: []const u8, req_raw: []const u8, req: VersionReq, token: ?[]const u8, trust_keys: []const []const u8) anyerror!FetchedPackage {
     const index = try fetchRegistryIndex(self, registry, name, token);
-    const chosen_version = try selectRegistryVersionText(self, index, req, req_raw);
+    const selected = try selectRegistryVersion(self, index, req, req_raw);
+    const chosen_version = selected.version;
     const doc = try fetchRegistryDocument(self, registry, name, chosen_version, token);
     if (!std.mem.eql(u8, doc.edition, KnownEdition)) {
         return self.fail("registry package `{s}@{s}` has unknown edition `{s}`", .{ name, chosen_version, doc.edition });
@@ -2521,7 +2611,7 @@ fn fetchPackage(self: *Ctx, registry: []const u8, name: []const u8, req_raw: []c
     };
     if (!has_manifest) return self.fail("registry package `{s}@{s}` has no z.pkg file", .{ name, chosen_version });
     const decoded = try validateDocument(self, doc, name, chosen_version, trust_keys);
-    const dir = try installCachePackage(self, registry, doc, decoded);
+    const dir = try installCachePackage(self, registry, doc, decoded, selected);
     return .{ .version = chosen_version, .dir = dir, .doc = doc, .status = decoded.status };
 }
 
@@ -2754,6 +2844,7 @@ fn cmdList(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8 {
     const lock = if (try readLockFile(self, root)) |l| l else try buildLock(self, root);
     try self.printOut("{s} {s} (project)\n", .{ manifest.package.name, manifest.package.version });
     try printDepTree(self, lock, manifest.dependencies);
+    try printRegistryAdvisories(self, lock);
     if (lock.zig_packages.len != 0) {
         try self.printOut("  zig-dependencies (bookkeeping only, not downloaded):\n", .{});
         for (lock.zig_packages) |zp| {
@@ -2798,6 +2889,7 @@ fn cmdAudit(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8 
     for (lock.zig_packages) |zp| {
         try self.printOut("  - {s} (zig dependency, level {s}) {s} hash:{s}\n", .{ zp.name, if (zp.level == .A) "A" else "B", zp.url, zp.hash });
     }
+    try printRegistryAdvisories(self, lock);
     try self.printOut("offline: vulnerability database unavailable; no network scan performed (RFC-0008; M3)\n", .{});
     return 0;
 }
@@ -2882,6 +2974,165 @@ fn cmdSbom(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8 {
         try self.printOut("{s}", .{json});
     }
     return 0;
+}
+
+const RegistryCli = struct {
+    registry: ?[]const u8 = null,
+    token: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    version: ?[]const u8 = null,
+    undo: bool = false,
+    message: ?[]const u8 = null,
+};
+
+fn parseRegistryCli(self: *Ctx, args: []const []const u8, allow_undo: bool, allow_message: bool) !RegistryCli {
+    var cli = RegistryCli{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--registry")) {
+            i += 1;
+            if (i >= args.len) return self.usageFail("`--registry` requires a URL", .{});
+            cli.registry = args[i];
+        } else if (std.mem.eql(u8, arg, "--token")) {
+            i += 1;
+            if (i >= args.len) return self.usageFail("`--token` requires a value", .{});
+            cli.token = args[i];
+        } else if (allow_undo and std.mem.eql(u8, arg, "--undo")) {
+            cli.undo = true;
+        } else if (allow_message and std.mem.eql(u8, arg, "--message")) {
+            i += 1;
+            if (i >= args.len) return self.usageFail("`--message` requires a value", .{});
+            cli.message = args[i];
+        } else if (arg.len > 0 and arg[0] == '-') {
+            return self.usageFail("unknown option `{s}`", .{arg});
+        } else if (cli.name == null) {
+            if (std.mem.indexOfScalar(u8, arg, '@')) |at| {
+                cli.name = arg[0..at];
+                cli.version = arg[at + 1 ..];
+            } else {
+                cli.name = arg;
+            }
+        } else {
+            return self.usageFail("unexpected argument `{s}`", .{arg});
+        }
+    }
+    return cli;
+}
+
+/// Resolve the version a yank/deprecate action applies to: explicit `@ver`, or
+/// the highest non-yanked version (M2-26 policy: yanked versions are never
+/// selected; deprecating/yanking an already-yanked version needs `@ver`).
+fn registryActionVersion(self: *Ctx, cli: RegistryCli) ![]const u8 {
+    if (cli.version) |v| {
+        _ = parseSemver(self.alloc, v) catch return self.fail("invalid version `{s}`", .{v});
+        return v;
+    }
+    const registry = cli.registry orelse unreachable;
+    const name = cli.name orelse unreachable;
+    const index = try fetchRegistryIndex(self, registry, name, cli.token);
+    const chosen = try selectRegistryVersion(self, index, .any, "");
+    return chosen.version;
+}
+
+/// After a successful yank/deprecate, refresh the local cache metadata when
+/// that exact package@version is cached (so `list`/`audit` show warnings
+/// without waiting for a network re-resolve via `update`).
+fn updateCachedAdvisory(self: *Ctx, registry: []const u8, name: []const u8, ver: []const u8, deprecated: ?[]const u8, yanked: ?bool) !void {
+    const dir = cacheDirFor(self, registry, name, ver) catch return;
+    std.fs.accessAbsolute(dir, .{}) catch return;
+    var meta = readCacheMeta(self, dir) catch return;
+    var changed = false;
+    if (deprecated) |msg| {
+        meta.deprecated = msg;
+        changed = true;
+    }
+    if (yanked) |y| {
+        meta.yanked = y;
+        changed = true;
+    }
+    if (!changed) return;
+    const meta_json = try cacheMetaJson(self, meta);
+    const path = try std.fs.path.join(self.alloc, &.{ dir, cache_meta_file });
+    try writeFileAt(self, path, meta_json);
+}
+
+fn checkRegistryActionResponse(self: *Ctx, resp: HttpResponse, action: []const u8) !void {
+    if (resp.status >= 200 and resp.status < 300) return;
+    if (resp.status == 401 or resp.status == 403) {
+        return self.fail("registry rejected the token (HTTP {d}) while trying to {s}; check `--token`", .{ resp.status, action });
+    }
+    if (resp.status == 404) return self.fail("registry returned 404 while trying to {s} (package or version not found)", .{action});
+    return self.fail("registry returned HTTP {d} while trying to {s}: {s}", .{ resp.status, action, truncateForMessage(resp.body) });
+}
+
+fn cmdYank(self: *Ctx, args: []const []const u8, default_undo: bool) anyerror!u8 {
+    var cli = try parseRegistryCli(self, args, true, false);
+    cli.undo = cli.undo or default_undo;
+    const registry = cli.registry orelse return self.usageFail("`z pkg yank` requires `--registry URL`", .{});
+    _ = cli.token orelse return self.usageFail("`z pkg yank` requires `--token TOKEN`", .{});
+    const name = cli.name orelse return self.usageFail("`z pkg yank` requires `<name>[@version]`", .{});
+    if (!validPackageName(name)) return self.fail("invalid package name `{s}`", .{name});
+    const target_version = try registryActionVersion(self, cli);
+    const base = std.mem.trimRight(u8, registry, "/");
+    const url = try std.fmt.allocPrint(self.alloc, "{s}/packages/{s}/{s}/yank", .{ base, name, target_version });
+    const body = if (cli.undo) "{\"yanked\":false}" else "{\"yanked\":true}";
+    const action = if (cli.undo) "unyank" else "yank";
+    const resp = try httpRequest(self, "POST", url, cli.token, body);
+    try checkRegistryActionResponse(self, resp, action);
+    try updateCachedAdvisory(self, registry, name, target_version, null, !cli.undo);
+    if (cli.undo) {
+        try self.printOut("unyanked {s}@{s}\n", .{ name, target_version });
+    } else {
+        try self.printOut("yanked {s}@{s}\n", .{ name, target_version });
+    }
+    return 0;
+}
+
+fn cmdDeprecate(self: *Ctx, args: []const []const u8) anyerror!u8 {
+    const cli = try parseRegistryCli(self, args, false, true);
+    const registry = cli.registry orelse return self.usageFail("`z pkg deprecate` requires `--registry URL`", .{});
+    _ = cli.token orelse return self.usageFail("`z pkg deprecate` requires `--token TOKEN`", .{});
+    const name = cli.name orelse return self.usageFail("`z pkg deprecate` requires `<name>[@version]`", .{});
+    const message = cli.message orelse return self.usageFail("`z pkg deprecate` requires `--message TEXT`", .{});
+    if (!validPackageName(name)) return self.fail("invalid package name `{s}`", .{name});
+    const target_version = try registryActionVersion(self, cli);
+    const base = std.mem.trimRight(u8, registry, "/");
+    const url = try std.fmt.allocPrint(self.alloc, "{s}/packages/{s}/{s}/deprecate", .{ base, name, target_version });
+    var body = std.ArrayList(u8).init(self.alloc);
+    try body.appendSlice("{\"message\": ");
+    try jsonString(body.writer(), message);
+    try body.appendSlice("}");
+    const resp = try httpRequest(self, "POST", url, cli.token, body.items);
+    try checkRegistryActionResponse(self, resp, "deprecate");
+    try updateCachedAdvisory(self, registry, name, target_version, message, null);
+    try self.printOut("deprecated {s}@{s}: {s}\n", .{ name, target_version, message });
+    return 0;
+}
+
+fn registryMetaForPackage(self: *Ctx, p: LockPackage) ?CacheMeta {
+    if (!std.mem.startsWith(u8, p.source, "registry+")) return null;
+    const base = p.source["registry+".len..];
+    const dir = cacheDirFor(self, base, p.name, p.version) catch return null;
+    return readCacheMeta(self, dir) catch null;
+}
+
+/// M2-26 advisory output: deprecated/yanked registry packages are usable but
+/// must be visible in `list`/`audit` (never a `verify` failure).
+fn printRegistryAdvisories(self: *Ctx, lock: Lock) !void {
+    for (lock.packages) |p| {
+        const meta = registryMetaForPackage(self, p) orelse continue;
+        if (meta.deprecated) |msg| {
+            if (msg.len == 0) {
+                try self.printOut("  warning: {s}@{s} is deprecated\n", .{ p.name, p.version });
+            } else {
+                try self.printOut("  warning: {s}@{s} is deprecated: {s}\n", .{ p.name, p.version, msg });
+            }
+        }
+        if (meta.yanked) {
+            try self.printOut("  warning: {s}@{s} is yanked (installed copy still usable; run `z pkg update` to move)\n", .{ p.name, p.version });
+        }
+    }
 }
 
 fn cmdPublish(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8 {
@@ -3004,9 +3255,11 @@ fn dispatch(self: *Ctx, args: []const []const u8) anyerror!u8 {
         return 0;
     }
     if (std.mem.eql(u8, cmd, "keygen")) return cmdKeygen(self, rest);
-    if (std.mem.eql(u8, cmd, "yank")) return cmdOffline(self, "yank");
-    if (std.mem.eql(u8, cmd, "deprecate") or std.mem.eql(u8, cmd, "un-yank") or std.mem.eql(u8, cmd, "undeprecate")) {
-        return cmdOffline(self, cmd);
+    if (std.mem.eql(u8, cmd, "yank")) return cmdYank(self, rest, false);
+    if (std.mem.eql(u8, cmd, "un-yank")) return cmdYank(self, rest, true);
+    if (std.mem.eql(u8, cmd, "deprecate")) return cmdDeprecate(self, rest);
+    if (std.mem.eql(u8, cmd, "undeprecate")) {
+        return self.usageFail("`undeprecate` is not supported in M2-26 (deprecation messages are advisory registry metadata)", .{});
     }
     const root = try requireProjectRoot(self);
     const cwd = std.fs.cwd().realpathAlloc(self.alloc, ".") catch return self.usageFail("cannot resolve current directory", .{});
@@ -3654,7 +3907,7 @@ test "pkg: publish --dry-run prints tree hash; real publish is offline" {
     try testing.expect(std.mem.indexOf(u8, cap.err_buf.items, "offline: publishing") != null);
 }
 
-test "pkg: yank/deprecate are explicit offline errors (exit 2)" {
+test "pkg: yank/deprecate require a registry (usage exit 2)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -3663,13 +3916,15 @@ test "pkg: yank/deprecate are explicit offline errors (exit 2)" {
     const out_w = out_buf.writer();
     const err_w = err_buf.writer();
     var ctx = Ctx{ .alloc = a, .out = out_w.any(), .err = err_w.any() };
-    const code = try dispatch(&ctx, &.{ "yank", "mylib", "0.1.0" });
-    try testing.expectEqual(@as(u8, 2), code);
-    try testing.expect(std.mem.indexOf(u8, err_buf.items, "offline: yank") != null);
-    err_buf.clearRetainingCapacity();
-    const code2 = try dispatch(&ctx, &.{ "deprecate", "mylib", "0.1.0" });
-    try testing.expectEqual(@as(u8, 2), code2);
-    try testing.expect(std.mem.indexOf(u8, err_buf.items, "offline: deprecate") != null);
+    try expectExit(dispatch(&ctx, &.{ "yank", "mylib@0.1.0" }), 2);
+    try testing.expect(std.mem.indexOf(u8, ctx.err_msg.?, "requires `--registry") != null);
+    ctx.err_msg = null;
+    try expectExit(dispatch(&ctx, &.{ "deprecate", "mylib@0.1.0", "--message", "x" }), 2);
+    try testing.expect(std.mem.indexOf(u8, ctx.err_msg.?, "requires `--registry") != null);
+    ctx.err_msg = null;
+    // `undeprecate` is explicitly unsupported (usage, not silent offline).
+    try expectExit(dispatch(&ctx, &.{"undeprecate"}), 2);
+    try testing.expect(std.mem.indexOf(u8, ctx.err_msg.?, "not supported") != null);
 }
 
 // ---- dependencyRoots / run() ----------------------------------------------
@@ -3722,7 +3977,7 @@ test "pkg: run() resolves the project from cwd and maps exit codes" {
     try testing.expect(std.mem.indexOf(u8, out_buf.items, "verify: ok") != null);
     err_buf.clearRetainingCapacity();
     try testing.expectEqual(@as(u8, 2), try run(a, &.{ "yank", "mylib" }, out_w, err_w));
-    try testing.expect(std.mem.indexOf(u8, err_buf.items, "offline: yank") != null);
+    try testing.expect(std.mem.indexOf(u8, err_buf.items, "requires `--registry") != null);
     err_buf.clearRetainingCapacity();
     try testing.expectEqual(@as(u8, 1), try run(a, &.{ "remove", "does-not-exist" }, out_w, err_w));
     try testing.expect(std.mem.indexOf(u8, err_buf.items, "not found") != null);
@@ -3827,6 +4082,9 @@ const TestRegistry = struct {
     thread: ?std.Thread = null,
     mutex: std.Thread.Mutex = .{},
     packages: std.StringHashMap([]const u8),
+    yanked: std.StringHashMap(bool),
+    deprecated: std.StringHashMap([]const u8),
+    old_index_format: bool = false,
     token: ?[]const u8 = null,
     force_status: ?u16 = null,
     delay_ms: u64 = 0,
@@ -3842,6 +4100,8 @@ const TestRegistry = struct {
             .alloc = alloc,
             .listener = listener,
             .packages = std.StringHashMap([]const u8).init(alloc),
+            .yanked = std.StringHashMap(bool).init(alloc),
+            .deprecated = std.StringHashMap([]const u8).init(alloc),
         };
         self.thread = try std.Thread.spawn(.{}, serveLoop, .{self});
         return self;
@@ -3941,6 +4201,13 @@ const TestRegistry = struct {
         try self.route(stream, method, path, auth, body.items);
     }
 
+    fn checkToken(self: *TestRegistry, auth: []const u8) bool {
+        const tok = self.token orelse return true;
+        var expected_buf: [160]u8 = undefined;
+        const expected = std.fmt.bufPrint(&expected_buf, "Bearer {s}", .{tok}) catch return false;
+        return std.mem.eql(u8, auth, expected);
+    }
+
     fn route(self: *TestRegistry, stream: std.net.Stream, method: []const u8, path: []const u8, auth: []const u8, body: []const u8) !void {
         if (std.mem.eql(u8, path, "/health")) {
             try respond(stream, 200, "{\"status\":\"ok\"}");
@@ -3952,17 +4219,64 @@ const TestRegistry = struct {
                 const name = rest[0..slash];
                 const ver = rest[slash + 1 ..];
                 if (std.mem.eql(u8, method, "PUT")) {
-                    if (self.token) |tok| {
-                        var expected_buf: [160]u8 = undefined;
-                        const expected = std.fmt.bufPrint(&expected_buf, "Bearer {s}", .{tok}) catch "";
-                        if (!std.mem.eql(u8, auth, expected)) {
-                            try respond(stream, 401, "{\"error\":\"unauthorized\"}");
-                            return;
-                        }
+                    if (!self.checkToken(auth)) {
+                        try respond(stream, 401, "{\"error\":\"unauthorized\"}");
+                        return;
                     }
                     const key = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ name, ver });
                     try self.packages.put(key, try self.alloc.dupe(u8, body));
                     try respond(stream, 201, "{\"ok\":true}");
+                    return;
+                }
+                if (std.mem.eql(u8, method, "POST")) {
+                    // /packages/<name>/<version>/{yank,deprecate}
+                    var segs = std.mem.splitScalar(u8, path, '/');
+                    _ = segs.next(); // ""
+                    _ = segs.next(); // "packages"
+                    const n = segs.next() orelse "";
+                    const v = segs.next() orelse "";
+                    const action = segs.next() orelse "";
+                    if (!self.checkToken(auth)) {
+                        try respond(stream, 401, "{\"error\":\"unauthorized\"}");
+                        return;
+                    }
+                    const key = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ n, v });
+                    if (!self.packages.contains(key)) {
+                        try respond(stream, 404, "{\"error\":\"not found\"}");
+                        return;
+                    }
+                    const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, body, .{}) catch {
+                        try respond(stream, 400, "{\"error\":\"bad json\"}");
+                        return;
+                    };
+                    defer parsed.deinit();
+                    if (std.mem.eql(u8, action, "yank")) {
+                        const y = parsed.value.object.get("yanked") orelse {
+                            try respond(stream, 400, "{\"error\":\"missing yanked\"}");
+                            return;
+                        };
+                        if (y != .bool) {
+                            try respond(stream, 400, "{\"error\":\"yanked must be bool\"}");
+                            return;
+                        }
+                        try self.yanked.put(key, y.bool);
+                        try respond(stream, 200, "{\"ok\":true}");
+                        return;
+                    }
+                    if (std.mem.eql(u8, action, "deprecate")) {
+                        const m = parsed.value.object.get("message") orelse {
+                            try respond(stream, 400, "{\"error\":\"missing message\"}");
+                            return;
+                        };
+                        if (m != .string) {
+                            try respond(stream, 400, "{\"error\":\"message must be string\"}");
+                            return;
+                        }
+                        try self.deprecated.put(key, try self.alloc.dupe(u8, m.string));
+                        try respond(stream, 200, "{\"ok\":true}");
+                        return;
+                    }
+                    try respond(stream, 404, "{\"error\":\"unknown action\"}");
                     return;
                 }
                 if (std.mem.eql(u8, method, "GET")) {
@@ -3978,23 +4292,35 @@ const TestRegistry = struct {
         }
         if (std.mem.startsWith(u8, path, "/index/")) {
             const name = path["/index/".len..];
-            var versions = std.ArrayList([]const u8).init(self.alloc);
+            var version_keys = std.ArrayList([]const u8).init(self.alloc);
             var kit = self.packages.keyIterator();
             while (kit.next()) |k| {
                 const key = k.*;
                 if (std.mem.startsWith(u8, key, name) and key.len > name.len and key[name.len] == '/') {
-                    try versions.append(key[name.len + 1 ..]);
+                    try version_keys.append(key);
                 }
             }
-            sortStrings(versions.items);
+            sortStrings(version_keys.items);
             var out = std.ArrayList(u8).init(self.alloc);
             const w = out.writer();
             try w.writeAll("{\"name\": ");
             try jsonString(w, name);
             try w.writeAll(", \"versions\": [");
-            for (versions.items, 0..) |v, idx| {
+            for (version_keys.items, 0..) |key, idx| {
                 if (idx != 0) try w.writeAll(", ");
-                try jsonString(w, v);
+                const v = key[name.len + 1 ..];
+                if (self.old_index_format) {
+                    try jsonString(w, v);
+                } else {
+                    try w.writeAll("{\"version\": ");
+                    try jsonString(w, v);
+                    if (self.yanked.get(key) orelse false) try w.writeAll(", \"yanked\": true");
+                    if (self.deprecated.get(key)) |msg| {
+                        try w.writeAll(", \"deprecated\": ");
+                        try jsonString(w, msg);
+                    }
+                    try w.writeAll("}");
+                }
             }
             try w.writeAll("]}");
             try respond(stream, 200, out.items);
@@ -4260,4 +4586,119 @@ test "pkg: manifest [trust] keys parse + registry dependency shape" {
     try testing.expectEqualStrings("0.1.2", m.dependencies[0].resolved.?);
     try testing.expectEqual(@as(usize, 1), m.trust_keys.len);
     try testing.expectEqualStrings("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", m.trust_keys[0]);
+}
+
+test "pkg: registry yank/deprecate skip yanked, warn deprecated, auth/404" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cap = try Captured.init(a);
+    const lib = try absOf(&tmp, a, "lib");
+    try rewriteSrc(&tmp, a, "lib", "0.1.0", "pub fn value() -> i32 {\n    return 1;\n}\n");
+    try writePackage(&tmp, a, "app", "app", "0.1.0", "");
+    const app = try absOf(&tmp, a, "app");
+    try writePackage(&tmp, a, "app2", "app2", "0.1.0", "");
+    const app2 = try absOf(&tmp, a, "app2");
+
+    const srv = try TestRegistry.start();
+    defer srv.stop();
+    srv.token = "tok";
+    const base = try srv.baseUrl(a);
+    test_cache_override = try absOf(&tmp, a, "cache");
+    defer test_cache_override = null;
+
+    try publishRegistry(cap, lib, base, "tok", null); // unsigned 0.1.0
+    try rewriteSrc(&tmp, a, "lib", "0.1.1", "pub fn value() -> i32 {\n    return 2;\n}\n");
+    try publishRegistry(cap, lib, base, "tok", null); // unsigned 0.1.1
+
+    // yank 0.1.1
+    cap.reset();
+    try expectExit(cmdYank(&cap.ctx, &.{ "--registry", base, "--token", "tok", "mylib@0.1.1" }, false), 0);
+    try testing.expect(std.mem.indexOf(u8, cap.out_buf.items, "yanked mylib@0.1.1") != null);
+
+    // add must skip the yanked 0.1.1 and resolve 0.1.0
+    cap.reset();
+    try expectExit(cmdAdd(&cap.ctx, app, app, &.{ "--registry", base, "mylib", "--version", "^0.1.0" }), 0);
+    const manifest = try readRel(&tmp, a, "app/z.pkg");
+    try testing.expect(std.mem.indexOf(u8, manifest, "resolved = \"0.1.0\"") != null);
+
+    // deprecate the installed 0.1.0 -> warnings in list/audit (advisory only)
+    cap.reset();
+    try expectExit(cmdDeprecate(&cap.ctx, &.{ "--registry", base, "--token", "tok", "mylib@0.1.0", "--message", "use 0.2" }), 0);
+    try testing.expect(std.mem.indexOf(u8, cap.out_buf.items, "deprecated mylib@0.1.0: use 0.2") != null);
+    cap.reset();
+    try expectExit(cmdList(&cap.ctx, app, &.{}), 0);
+    try testing.expect(std.mem.indexOf(u8, cap.out_buf.items, "warning: mylib@0.1.0 is deprecated: use 0.2") != null);
+    cap.reset();
+    try expectExit(cmdAudit(&cap.ctx, app, &.{}), 0);
+    try testing.expect(std.mem.indexOf(u8, cap.out_buf.items, "warning: mylib@0.1.0 is deprecated: use 0.2") != null);
+    // verify stays green (advisory metadata does not fail verification)
+    cap.reset();
+    try expectExit(cmdVerify(&cap.ctx, app, &.{}), 0);
+
+    // exact hit on a yanked version -> explicit rejection
+    cap.reset();
+    try expectExit(cmdAdd(&cap.ctx, app2, app2, &.{ "--registry", base, "mylib@0.1.1" }), 1);
+    try testing.expect(std.mem.indexOf(u8, cap.ctx.err_msg.?, "is yanked") != null);
+
+    // wrong token -> 401; unknown version -> 404; missing --message -> usage
+    cap.reset();
+    try expectExit(cmdYank(&cap.ctx, &.{ "--registry", base, "--token", "bad", "mylib@0.1.1" }, false), 1);
+    try testing.expect(std.mem.indexOf(u8, cap.ctx.err_msg.?, "rejected the token") != null);
+    cap.reset();
+    try expectExit(cmdYank(&cap.ctx, &.{ "--registry", base, "--token", "tok", "mylib@9.9.9" }, false), 1);
+    try testing.expect(std.mem.indexOf(u8, cap.ctx.err_msg.?, "not found") != null);
+    cap.reset();
+    try expectExit(cmdDeprecate(&cap.ctx, &.{ "--registry", base, "--token", "tok", "mylib@0.1.0" }), 2);
+    try testing.expect(std.mem.indexOf(u8, cap.ctx.err_msg.?, "requires `--message") != null);
+
+    // unyank 0.1.1 -> update moves to the newest non-yanked version
+    cap.reset();
+    try expectExit(cmdYank(&cap.ctx, &.{ "--registry", base, "--token", "tok", "mylib@0.1.1", "--undo" }, false), 0);
+    try testing.expect(std.mem.indexOf(u8, cap.out_buf.items, "unyanked mylib@0.1.1") != null);
+    cap.reset();
+    try expectExit(cmdUpdate(&cap.ctx, app, &.{}), 0);
+    const manifest2 = try readRel(&tmp, a, "app/z.pkg");
+    try testing.expect(std.mem.indexOf(u8, manifest2, "resolved = \"0.1.1\"") != null);
+    cap.reset();
+    try expectExit(cmdVerify(&cap.ctx, app, &.{}), 0);
+    cap.reset();
+    try expectExit(cmdList(&cap.ctx, app, &.{}), 0);
+    try testing.expect(std.mem.indexOf(u8, cap.out_buf.items, "is deprecated") == null);
+
+    // no-version yank targets the highest non-yanked version (0.1.1 now)
+    cap.reset();
+    try expectExit(cmdYank(&cap.ctx, &.{ "--registry", base, "--token", "tok", "mylib" }, false), 0);
+    try testing.expect(std.mem.indexOf(u8, cap.out_buf.items, "yanked mylib@0.1.1") != null);
+
+    // index parsing: old string format + new object fields
+    const old_idx = try parseRegistryIndexJson(&cap.ctx, "{\"name\":\"mylib\",\"versions\":[\"0.1.0\"]}", "mylib");
+    try testing.expectEqual(@as(usize, 1), old_idx.versions.len);
+    try testing.expect(!old_idx.versions[0].yanked);
+    try testing.expect(old_idx.versions[0].deprecated == null);
+    const new_idx = try parseRegistryIndexJson(
+        &cap.ctx,
+        "{\"name\":\"mylib\",\"versions\":[{\"version\":\"0.2.0\",\"yanked\":true},{\"version\":\"0.3.0\",\"deprecated\":\"old api\"}]}",
+        "mylib",
+    );
+    try testing.expectEqual(@as(usize, 2), new_idx.versions.len);
+    try testing.expect(new_idx.versions[0].yanked);
+    try testing.expectEqualStrings("old api", new_idx.versions[1].deprecated.?);
+}
+
+test "pkg: registry index older format is accepted (no yank metadata)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cap = try Captured.init(a);
+    // Old format used by a pre-M2-26 stub: plain string versions.
+    const idx = try parseRegistryIndexJson(&cap.ctx, "{\"name\":\"legacy\",\"versions\":[\"0.1.0\",\"0.1.1\"]}", "legacy");
+    try testing.expectEqual(@as(usize, 2), idx.versions.len);
+    try testing.expect(!idx.versions[0].yanked);
+    try testing.expect(!idx.versions[1].yanked);
+    try testing.expectEqualStrings("0.1.1", idx.versions[1].version);
+    // Name mismatch is still rejected.
+    try testing.expectError(error.PkgFailed, parseRegistryIndexJson(&cap.ctx, "{\"name\":\"other\",\"versions\":[\"0.1.0\"]}", "legacy"));
 }

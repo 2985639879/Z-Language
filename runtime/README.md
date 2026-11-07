@@ -40,6 +40,11 @@ zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_ws.c -I runtime -o /tmp/zrt_ws_test && /tmp/zrt_ws_test
 # -> zrt ws tests: 54 checks, 0 failures
+
+# Generic TCP server self-test (M2-26; listen/accept, timeout, port conflict):
+zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
+    runtime/test_zrt_tcp.c -I runtime -o /tmp/zrt_tcp_test && /tmp/zrt_tcp_test
+# -> zrt tcp tests: 43 checks, 0 failures (~6 s; includes the 5 s accept timeout)
 ```
 
 `-pthread` is required when linking a program that uses the concurrency
@@ -94,6 +99,8 @@ portable baseline). Both `zrt_str_find_at` paths are exercised differentially.
 | `zrt_http_res_upgrade_ws/zrt_http_req_take_conn` | mark the upgrade + write the 101 and hand over the connection fd |
 | `zrt_ws_send/recv/close` | RFC 6455 server frames (unmasked out, masked in) |
 | `ZRT_ERR_WS_PROTOCOL/TOOBIG/IO/CLOSED` | reserved WebSocket codes `-4010/-4011/-4012/-4013` |
+| `zrt_tcp_listen/accept/listen_close/listen_port` | generic blocking TCP listener (M2-26, FastCGI base) |
+| `ZRT_ERR_NET_LISTEN/TIMEOUT` | reserved TCP server codes `-4014` (bind/listen failed) / `-4015` (accept deadline) |
 | `ZRT_ERR_CHAN_CLOSED/WOULD_BLOCK/CHAN_INVALID` | reserved channel codes `0xFFFF0005/6/7` |
 | `zrt_http_server_*` | bounded-worker-pool HTTP/1.1 server (RFC-0011): new/run/stop/bound_addr/bound_port/free/requests/errors |
 | `zrt_http_req_*/zrt_http_res_*` | opaque request accessors / response setters for the handler callback |
@@ -558,6 +565,42 @@ zrt_ws_close(fd, 1000);            /* close frame + close(fd)                   
    surfaced to the caller.
 4. Raw fd API: after `take_conn` the handler owns the fd and must close it
    exactly once; using it afterwards is undefined.
+
+## Generic TCP server (M2-26, FastCGI / custom-protocol base)
+
+Blocking listener API for protocols that are not HTTP (`std.fastcgi` and
+friends). It complements the `zrt_net_*` client API; accepted connections use
+the same `zrt_net_send/recv/close`.
+
+- `zrt_tcp_listen(host, port)` — `getaddrinfo(AF_UNSPEC, SOCK_STREAM,
+  AI_PASSIVE)` + `SO_REUSEADDR` + `bind` + `listen(128)`. `host` is a `zstr`
+  (IPv4/IPv6 literal or hostname); an **empty host means all interfaces**
+  (wildcard, like `":port"`). `port == 0` asks the kernel for an ephemeral
+  port (query it with `zrt_tcp_listen_port`). Returns the listen fd (`>= 0`)
+  or: `ZRT_ERR_NET_INVALID` (oversized host / embedded NUL),
+  `ZRT_ERR_NET_RESOLVE` (getaddrinfo failure), `ZRT_ERR_NET_LISTEN` (bind or
+  listen failure, e.g. address already in use), `ZRT_ERR_NET_IO` (socket
+  creation failure).
+- `zrt_tcp_accept(listen_fd)` — blocking accept with a **5 s deadline**
+  (`poll` in 100 ms slices). Returns a connection fd (`>= 0`, configured with
+  `SO_RCVTIMEO`/`SO_SNDTIMEO` = 5 s and `TCP_NODELAY`), or
+  `ZRT_ERR_NET_TIMEOUT` after the deadline, or `ZRT_ERR_NET_INVALID`/_IO.
+  The slices also poll the calling thread's TLS scope cancellation flag: an
+  `accept`-loop task inside a cancelled scope returns the cancellation code
+  (the listener stays open; close it with `zrt_tcp_listen_close`).
+- `zrt_tcp_listen_close(listen_fd)` — close the listener (0 / INVALID / IO).
+- `zrt_tcp_listen_port(listen_fd)` — actual bound port (1..65535) or `-1`.
+- Accepted connections are closed with `zrt_net_close(conn_fd)`.
+
+### Limits
+
+1. Blocking, one `accept` per call: threading/worker-pool/event-loop policy is
+   left to `std` (this is the FastCGI/custom-protocol foundation, not a full
+   server framework). No TLS.
+2. No `SO_REUSEPORT`, IPv6 dual-stack tuning, Unix-domain sockets or socket
+   option knobs beyond `SO_REUSEADDR`/`TCP_NODELAY`/timeouts.
+3. `accept` has a fixed 5 s deadline (no per-call timeout parameter); call it
+   in a loop for a long-running server.
 
 ## Text search implementation (§8.2)
 

@@ -24,7 +24,13 @@ ok() { pass=$((pass + 1)); echo "ok   $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL $1"; [ $# -ge 2 ] && [ -n "$2" ] && printf '%s\n' "$2" | sed 's/^/     /' | tail -8; }
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/z-testing.XXXXXX") || exit 2
-trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+restore_snapshots() {
+    if [ -d "$TMP/snap-backup" ]; then
+        rm -rf "$ROOT/tests/snapshots"
+        cp -R "$TMP/snap-backup" "$ROOT/tests/snapshots" 2>/dev/null || true
+    fi
+}
+trap 'restore_snapshots; rm -rf "$TMP"' EXIT HUP INT TERM
 
 # 0. BLOCKED 检测：--filter 与汇总行必须存在
 "$Z" test --filter zzz tests/testing/all_pass.z >"$TMP/probe.out" 2>&1
@@ -116,6 +122,66 @@ if [ "$stable" -eq 1 ]; then
     ok "g: 3x repeated runs stable"
 else
     bad "g: repeated runs" "unstable results"
+fi
+
+# ---------------------------------------------------------------------------
+# h-k. 快照测试（M2-26 §19.1.2）
+# ---------------------------------------------------------------------------
+SNAPDIR="$ROOT/tests/snapshots"
+if [ ! -d "$SNAPDIR" ]; then
+    bad "h: snapshots dir missing" "$SNAPDIR"
+else
+    cp -R "$SNAPDIR" "$TMP/snap-backup"
+
+    # h. 正常匹配（3 个测试通过）
+    "$Z" test tests/testing/snapshot_test.z >"$TMP/h.out" 2>&1
+    h_rc=$?
+    if [ "$h_rc" -eq 0 ] && grep -q "test: 3 passed, 0 failed" "$TMP/h.out"; then
+        ok "h: snapshot match (text/i64) passes"
+    else
+        bad "h: snapshot match" "rc=$h_rc
+$(tail -8 "$TMP/h.out")"
+    fi
+
+    # i. 篡改快照 → 失败 + mismatch 诊断
+    printf 'tampered-value' >"$SNAPDIR/m2_text.snap"
+    "$Z" test tests/testing/snapshot_test.z >"$TMP/i.out" 2>&1
+    i_rc=$?
+    if [ "$i_rc" -ne 0 ] && grep -q "snapshot mismatch" "$TMP/i.out"; then
+        ok "i: tampered snapshot -> fail + mismatch message"
+    else
+        bad "i: tampered snapshot" "rc=$i_rc
+$(tail -8 "$TMP/i.out")"
+    fi
+    restore_snapshots
+
+    # j. 删除快照 → 失败 + missing 诊断（含 Z_UPDATE_SNAPSHOTS 提示）
+    rm -f "$SNAPDIR/m2_num.snap"
+    "$Z" test tests/testing/snapshot_test.z >"$TMP/j.out" 2>&1
+    j_rc=$?
+    if [ "$j_rc" -ne 0 ] && grep -q "snapshot missing" "$TMP/j.out" &&
+        grep -q "Z_UPDATE_SNAPSHOTS=1" "$TMP/j.out"; then
+        ok "j: deleted snapshot -> fail + missing message"
+    else
+        bad "j: deleted snapshot" "rc=$j_rc
+$(tail -8 "$TMP/j.out")"
+    fi
+    restore_snapshots
+
+    # k. Z_UPDATE_SNAPSHOTS=1 写入 → 再次普通运行通过
+    printf 'stale-value' >"$SNAPDIR/m2_text.snap"
+    Z_UPDATE_SNAPSHOTS=1 "$Z" test tests/testing/snapshot_test.z >"$TMP/k1.out" 2>&1
+    k1_rc=$?
+    k_val=$(cat "$SNAPDIR/m2_text.snap" 2>/dev/null || true)
+    "$Z" test tests/testing/snapshot_test.z >"$TMP/k2.out" 2>&1
+    k2_rc=$?
+    if [ "$k1_rc" -eq 0 ] && [ "$k2_rc" -eq 0 ] && [ "$k_val" = "hello-snapshot" ]; then
+        ok "k: Z_UPDATE_SNAPSHOTS=1 writes then normal run passes"
+    else
+        bad "k: snapshot update mode" "k1_rc=$k1_rc k2_rc=$k2_rc content='$k_val'
+$(tail -8 "$TMP/k1.out")"
+    fi
+    restore_snapshots
 fi
 
 echo

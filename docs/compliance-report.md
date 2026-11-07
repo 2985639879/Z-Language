@@ -61,6 +61,7 @@
 | M2-23 | 注册表 HTTP/JSON 协议 + ed25519 签名（RFC-0017） | `tests/registry` 16/16 |
 | M2-24 | WebSocket 服务端（RFC 6455 子集，RFC-0018） | `tests/ws` 13/13 |
 | M2-25 | 泛型 interface/impl/dyn（RFC-0019） | `tests/cases/generic_interfaces.z`；29/29 + 51/51 |
+| M2-26 | TCP/FastCGI、快照测试、yank/deprecate、OTLP traces（RFC-0020） | fastcgi 10/10、otlp 13/13、testing 11/11、registry 26/26 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 诚实结论
 
@@ -138,14 +139,15 @@
 | §10.1.3 无界通道 | ⛔ 规范禁止默认 | 仅提供有界通道 |
 | §10.4.2 高并发 QPS/P99 门禁 | ⛔ M3 | 待异步运行时 |
 | §15.2 WebSocket | 🟡 服务端已实现 | **M2-24（RFC-0018）：RFC 6455 基本子集（握手/masked 帧/text·binary·ping·pong·close/协议错误关闭）**；客户端 WS、分片重组、deflate、TLS(wss) = M3 |
-| §15.2 TLS / HTTP/2 / FastCGI | ⛔ M3 | 仅 HTTP/1.1（阻塞池，见 RFC-0011） |
+| §15.2 FastCGI | 🟡 响应端已实现 | **M2-26（RFC-0020）：FCGI 1.0 记录响应端（BEGIN/PARAMS/STDIN→STDOUT/END，e2e 10/10）**；multiplex/长连接池/异步 = M3 |
+| §15.2 TLS / HTTP/2 | ⛔ M3 | 仅 HTTP/1.1（阻塞池，见 RFC-0011） |
 | §15.2 流式请求/响应 | ⛔ M3 | 请求 ≤1MiB、响应 ≤8MiB 拷贝缓冲 |
 
 ### 5.3 包管理/生态
 
 | 规范项 | 状态 | 说明 |
 |---|---|---|
-| §13.3 注册表网络协议、真实 publish | 🟡 | **M2-23（RFC-0017）：HTTP/JSON registry（publish/add/update）、ed25519 keygen/签名/信任验证、cache、锁/SBOM 签名状态；e2e 16/16**；TLS/https、yank/deprecate、重试/代理/私有认证 = M3 |
+| §13.3 注册表网络协议、真实 publish | 🟡 | M2-23 HTTP/JSON registry + ed25519 签名/信任 + cache（e2e 16/16）+ **M2-26 yank/deprecate（协议/命令、add 跳过 yanked、deprecated 警告；registry e2e 26/26）**；TLS/https、重试/代理/私有认证、undeprecate = M3 |
 | 签名密钥托管、在线漏洞库扫描 | 🟡 签名已实现 | **M2-23：ed25519 keygen + 包签名 + 信任验证**；密钥托管/在线漏洞库仍 M3（`audit` 明确提示无漏洞库） |
 | `[zig-dependencies]` URL 下载 | ⛔ M3 | 仅清单/lock/SBOM 记账 + A/B 级别 |
 | 完整 TOML、per-module 预算 | ⛔ M3 | 子集实现 |
@@ -154,7 +156,7 @@
 
 | 规范项 | 状态 | 说明 |
 |---|---|---|
-| §19.1 快照/mock/覆盖率/并行测试/`#[fuzz]`/`#[diff_test]` | ⛔ M3 | 已实现断言/属性测试/bench/过滤 |
+| §19.1 快照/mock/覆盖率/并行测试/`#[fuzz]`/`#[diff_test]` | 🟡 快照已实现 | **M2-26 `test_snapshot`（tests/snapshots + Z_UPDATE_SNAPSHOTS，e2e 11/11）**；mock/覆盖率/并行/fuzz/diff_test = M3 |
 | §19.2 门禁 9–24 | 🟡 部分 | 依赖能力的门禁未接入（如 C10K、OTLP、覆盖率） |
 | §17 LSP/DAP/doc 生成/覆盖率工具 | ⛔ 超范围（M4） | 未实现 |
 | §11.1 UI 运行时 / §11.2 Vue-SFC/HTML 模板/XSS 自动转义 | 🟡/⛔ | `.zui` 编译期转换已实现；无头 UI 运行时/模板引擎/XSS 自动转义 ⛔ M3 |

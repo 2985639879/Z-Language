@@ -170,11 +170,51 @@ class Handler(BaseHTTPRequestHandler):
         m = INDEX_RE.match(self.path)
         if m:
             name = m.group(1)
-            self._send(200, {"name": name, "versions": self.registry.versions(name)})
+            with self.registry.lock:
+                names = sorted(v for (n, v) in self.registry.packages if n == name)
+                entries = []
+                for v in names:
+                    doc = self.registry.packages[(name, v)]
+                    entry = {"version": v}
+                    if doc.get("yanked"):
+                        entry["yanked"] = True
+                    if "deprecated" in doc:
+                        entry["deprecated"] = doc["deprecated"]
+                    entries.append(entry)
+            self._send(200, {"name": name, "versions": entries})
             return
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
+        m = re.match(r"^/packages/([A-Za-z0-9_.-]+)/([0-9A-Za-z.+-]+)/(yank|deprecate)$", self.path)
+        if m:
+            name, version, action = m.group(1), m.group(2), m.group(3)
+            if not self._authorized():
+                self._send(401, {"error": "unauthorized"})
+                return
+            try:
+                body = json.loads(self._read_body() or b"{}")
+            except Exception:
+                body = {}
+            with self.registry.lock:
+                doc = self.registry.packages.get((name, version))
+                if doc is None:
+                    self._send(404, {"error": "package or version not found"})
+                    return
+                if action == "yank":
+                    yanked = bool(body.get("yanked", True))
+                    doc["yanked"] = yanked
+                    msg = "yanked" if yanked else "unyanked"
+                else:
+                    message = body.get("message", "")
+                    if message:
+                        doc["deprecated"] = str(message)
+                    else:
+                        doc["deprecated"] = True
+                    msg = "deprecated"
+            sys.stderr.write("registry: %s %s@%s\n" % (msg, name, version))
+            self._send(200, {"ok": True, "action": action, "name": name, "version": version})
+            return
         if self.path == "/_reset":
             self._read_body()
             self.registry.reset()

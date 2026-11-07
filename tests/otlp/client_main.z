@@ -1,0 +1,103 @@
+#![unsafe]
+
+module main;
+
+import std.io;
+import std.process;
+import std.trace;
+import std.otlp;
+import std.obs_rt;
+import std.text;
+
+// M2-26 OTLP trace e2e 客户端：argv[1]=python stub 端口，argv[2]=真实 Z HTTP server 端口。
+//   * 记录 2 条 span（ok/error），构造 /v1/traces JSON；
+//   * 导出到 python stub → 200 + ok=true（stub 侧校验 JSON 结构/id/时间/status/路径）；
+//   * 导出到真实 Z server（未实现 /v1/traces）→ 404 + ok=false；
+//   * 输出确定性，供 tests/otlp/run.sh 3 次逐字节比较。
+
+fn parse_port(s: str) -> u16 {
+    let n = @len(s);
+    var v: i64 = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let c = s[i];
+        if (c >= 48 and c <= 57) {
+            v = v * 10 + ((c - 48) as i64);
+        }
+        i += 1;
+    }
+    return v as u16;
+}
+
+fn has(s: str, needle: str) -> bool {
+    if (text.find(s, needle)) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn main() -> !void {
+    let stub_port = parse_port(proc_arg(1));
+    let real_port = parse_port(proc_arg(2));
+
+    trace_clear();
+    trace_record_span("GET /ok", 1000, 2000, 0x1122334455667788, true);
+    trace_record_span("POST /bad", 3000, 4000, 0x99aabbccddeeff00, false);
+    io.print("trace_count=");
+    io.print_int(trace_span_count() as i64);
+    io.newline();
+    io.print("trace_dropped=");
+    io.print_int(trace_span_dropped() as i64);
+    io.newline();
+
+    let raw = @alloc(16384) catch |e| {
+        io.println("json_alloc_failed");
+        return;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    let jlen = otlp_build_traces("z-m2-26", buf, 16384) catch |e| {
+        io.println("json_build_failed");
+        @free(raw, 16384);
+        return;
+    };
+    let js = obs_rt.zrt_str_make(buf, jlen);
+    io.print("json_len_positive=");
+    io.print_bool(jlen > 0);
+    io.newline();
+    io.print("json_has_trace_id=");
+    io.print_bool(has(js, "\"traceId\":\""));
+    io.newline();
+    io.print("json_has_resource_spans=");
+    io.print_bool(has(js, "\"resourceSpans\""));
+    io.newline();
+
+    let st = otlp_export_traces("127.0.0.1", stub_port, "z-m2-26", buf, 16384) catch |e| {
+        io.println("stub_export_error");
+        io.println("otlp_main_ok");
+        @free(raw, 16384);
+        return;
+    };
+    io.print("otlp_stub_status=");
+    io.print_int(st as i64);
+    io.newline();
+    io.print("otlp_stub_ok=");
+    io.print_bool(otlp_export_traces_ok(st));
+    io.newline();
+
+    let st2 = otlp_export_traces("127.0.0.1", real_port, "z-m2-26", buf, 16384) catch |e| {
+        io.println("real_export_error");
+        io.println("otlp_main_ok");
+        @free(raw, 16384);
+        return;
+    };
+    io.print("otlp_real_status=");
+    io.print_int(st2 as i64);
+    io.newline();
+    io.print("otlp_real_ok=");
+    io.print_bool(otlp_export_traces_ok(st2));
+    io.newline();
+
+    @free(raw, 16384);
+    trace_clear();
+    io.println("otlp_main_ok");
+}

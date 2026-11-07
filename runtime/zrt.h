@@ -247,6 +247,8 @@ uint32_t zrt_error_code(const char *name); /* 0 (ok) if absent             */
 #define ZRT_ERR_NET_CONNECT ((int32_t)-4007) /* refused / unreachable / timeout  */
 #define ZRT_ERR_NET_IO ((int32_t)-4008)      /* send/recv/close/socket I/O error */
 #define ZRT_ERR_NET_INVALID ((int32_t)-4009) /* bad fd/argument                  */
+#define ZRT_ERR_NET_LISTEN ((int32_t)-4014)  /* bind/listen failed               */
+#define ZRT_ERR_NET_TIMEOUT ((int32_t)-4015) /* accept deadline expired          */
 
 /* WebSocket server result codes (RFC 6455, §15.2, M2-24). */
 #define ZRT_ERR_WS_PROTOCOL ((int32_t)-4010) /* bad frame/handshake               */
@@ -701,6 +703,43 @@ int64_t zrt_net_send(int64_t fd, uint8_t *buf, size_t len);
 int64_t zrt_net_recv(int64_t fd, uint8_t *buf, size_t cap);
 int32_t zrt_net_close(int64_t fd);
 int32_t zrt_net_set_timeout(int64_t fd, int32_t ms);
+
+/* ------------------------------------------------------------------------- */
+/* Generic TCP server (listen/accept, M2-26; FastCGI/custom protocols)        */
+/* ------------------------------------------------------------------------- */
+/* Blocking TCP listener for protocols that are not HTTP (std.fastcgi etc.).
+ * Mirrors the zrt_net_* client API:
+ *
+ *   zrt_tcp_listen(host, port):
+ *     getaddrinfo(AF_UNSPEC, SOCK_STREAM, AI_PASSIVE) + SO_REUSEADDR + bind +
+ *     listen(128). host is a zstr: an IPv4/IPv6 literal or hostname; an EMPTY
+ *     host means "all interfaces" (wildcard, like ":port"). port 0 asks the
+ *     kernel for an ephemeral port (query it with zrt_tcp_listen_port).
+ *     Returns the listen fd (>= 0) or a negative code:
+ *       ZRT_ERR_NET_INVALID (-4009) empty/oversized/NUL host? (empty means
+ *         wildcard, so invalid means oversized or embedded NUL),
+ *       ZRT_ERR_NET_RESOLVE (-4006) getaddrinfo failure,
+ *       ZRT_ERR_NET_LISTEN  (-4014) bind/listen failure (e.g. address in use),
+ *       ZRT_ERR_NET_IO      (-4008) socket creation failure.
+ *   zrt_tcp_accept(listen_fd):
+ *     blocking accept with a 5 s deadline (poll in 100 ms slices). Returns a
+ *     connection fd (>= 0) or ZRT_ERR_NET_TIMEOUT (-4015) after 5 s, or an
+ *     error code (ZRT_ERR_NET_INVALID/_IO). The accepted fd has
+ *     SO_RCVTIMEO/SO_SNDTIMEO = 5 s and TCP_NODELAY set. The accept loop also
+ *     polls the calling thread's TLS scope cancellation flag and returns the
+ *     cancellation code when cancelled (so an accept loop can be a `spawn`ed
+ *     task in a scope); close the listener with zrt_tcp_listen_close.
+ *   zrt_tcp_listen_close(listen_fd): close the listener (0 / INVALID / IO).
+ *   zrt_tcp_listen_port(listen_fd): actual bound port (1..65535) or -1.
+ *   zrt_net_close(conn_fd): close accepted connections (already available).
+ */
+#define ZRT_TCP_BACKLOG 128
+#define ZRT_NET_ACCEPT_MS 5000
+
+int64_t zrt_tcp_listen(zstr host, uint16_t port);
+int64_t zrt_tcp_accept(int64_t listen_fd);
+int32_t zrt_tcp_listen_close(int64_t listen_fd);
+int32_t zrt_tcp_listen_port(int64_t listen_fd);
 
 /* ------------------------------------------------------------------------- */
 /* WebSocket server handshake + frames (RFC 6455, §15.2, M2-24)              */

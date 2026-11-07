@@ -1,0 +1,25 @@
+module main;
+
+import std.io;
+import std.test;
+
+// M2-26 快照测试（§19.1.2）：预置 tests/snapshots/{m2_text,m2_num}.snap。
+// 正常运行时三个测试应全通过（匹配 / i64 匹配 / 非法 name 拒绝且给出明确错误）。
+
+#[test]
+fn test_snapshot_text_match() -> !void {
+    try test_snapshot("m2_text", "hello-snapshot");
+}
+
+#[test]
+fn test_snapshot_i64_match() -> !void {
+    try test_snapshot_i64("m2_num", 42);
+}
+
+#[test]
+fn test_snapshot_invalid_name() -> !void {
+    test_snapshot("../escape", "x") catch |e| {
+        return;
+    };
+    return error.snapshot_test_failed;
+}

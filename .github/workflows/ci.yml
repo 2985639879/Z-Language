@@ -68,6 +68,12 @@ jobs:
       - name: WebSocket server end-to-end (§15.2, loopback)
         run: bash tests/ws/run.sh
 
+      - name: FastCGI responder end-to-end (§15.2, loopback)
+        run: bash tests/fastcgi/run.sh
+
+      - name: OTLP trace export end-to-end (§10.7, loopback)
+        run: bash tests/otlp/run.sh
+
       - name: Text search benchmark report (§8.2 gate)
         run: bash benchmarks/text_search/run.sh
 

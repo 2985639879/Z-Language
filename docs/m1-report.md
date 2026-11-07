@@ -30,6 +30,7 @@
 - M2-23 变更：注册表 HTTP/JSON 协议 + ed25519 签名（RFC-0017），publish/add/update/keygen、cache、锁/SBOM 签名状态
 - M2-24 变更：WebSocket 服务端（RFC 6455 子集，RFC-0018），SHA-1 Accept/101/masked 帧/e2e 13/13
 - M2-25 变更：泛型 interface/impl/dyn（RFC-0019），`Container<T>`/`impl ... for Box<i32>`/`dyn Container<i32>` 实例 vtable
+- M2-26 变更：TCP/FastCGI 响应端、快照测试、注册表 yank/deprecate、OTLP trace 导出（RFC-0020）
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -43,7 +44,7 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1284 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1288 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 运行时并发/通道/OS | `runtime/test_zrt_concurrency.c` | 274 checks, 0 failures |
@@ -51,7 +52,7 @@
 | 正向端到端 | `sh tests/run.sh` | **27/27**，stdout 与 `.expected` 逐字节一致 |
 | 负向（编译器必须拒绝） | `sh tests/run.sh` | **42/42**，退出码 1 + 预期诊断码 |
 | 标准库自测 | `./z test std` | 21 passed（`#[test]` 路径） |
-| 格式化门禁 | `tools/fmt_check.sh` | 136 文件 canonical + 幂等 + **format→parse** 门禁 |
+| 格式化门禁 | `tools/fmt_check.sh` | 140 文件 canonical + 幂等 + **format→parse** 门禁 |
 | 标准库扩展示例 | `bash tests/stdlib_extra/run.sh` | 22 passed, 0 failed |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 见 §4，三方 hits/checksum 一致 |
 | 产物自包含 | `file $(z build …)` | `ELF 64-bit … statically linked` |
@@ -351,6 +352,21 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - e2e：`tests/cases/generic_interfaces.z`（两 T 实例、static/dyn 一致、sizeof 16、dyn 参数）→
   **29/29 正向 + 51/51 负向**（负向 E0500/E0202/E0704/E0706）。
 - 限制：interface 方法自身类型参数/关联类型 = M3；泛型 base interface 无参不可用；impl 两侧裸标识符。
+
+## 4.28 M2-26 TCP/FastCGI + 快照 + yank + OTLP traces（RFC-0020）
+
+- runtime：`zrt_tcp_listen/accept/listen_close/listen_port`（port 0、5s deadline/NetTimeout、scope
+  cancel；NET_LISTEN/NET_TIMEOUT -4014/-4015）；自测 **43/0**。
+- std/fastcgi.z：FCGI 1.0 响应端（Listener/Conn/read_request/param/body/method/write_stdout/stderr/
+  write_end、keep_conn、1MiB 上限）；e2e `tests/fastcgi/run.sh` **10/10**。
+- std/test.z：`test_snapshot/test_snapshot_i64`（tests/snapshots、Z_UPDATE_SNAPSHOTS、name 安全）；
+  testing e2e **11/11**。
+- pkg.zig：`z pkg yank/deprecate --registry --token`（index 新字段、add/update 永不选 yanked、
+  deprecated 警告、cache meta 刷新）；pkg 单测 **28**、registry e2e **26/26**。
+- std/trace.z + otlp.z：64 span 环形缓冲、`otlp_build_traces/otlp_export_traces`（traceId 32hex/
+  spanId 16hex/status/request_id，POST /v1/traces）；e2e **13/13**。
+- 限制：TLS/HTTP2/FastCGI multiplex、WebSocket 客户端/分片/deflate、OTLP protobuf/父子 span/批量、
+  快照 diff、undeprecate/allow-yanked = M3。
 
 ## 5. 已实现 / 未实现（摘要）
 

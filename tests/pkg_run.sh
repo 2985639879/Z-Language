@@ -220,15 +220,15 @@ $(tail_of "$out2")"
 fi
 
 # ---------------------------------------------------------------------------
-# 4. Negative: registry commands are explicitly offline (exit 2).
+# 4. Negative: registry-only command without --registry is a usage error (exit 2).
 # ---------------------------------------------------------------------------
 out="$WORK/10_yank.out"
 (cd "$APP" && "$Z" pkg yank mylib) >"$out" 2>&1
 rc=$?
-if [ "$rc" -eq 2 ] && grep -qi "offline" "$out"; then
-    ok "yank -> exit 2 with offline notice"
+if [ "$rc" -eq 2 ] && grep -qiE "offline|requires .*--registry|usage" "$out"; then
+    ok "yank -> exit 2 (needs --registry; offline/usage notice)"
 else
-    bad "yank (expected exit 2 + offline)" "rc=$rc
+    bad "yank (expected exit 2 + registry/usage notice)" "rc=$rc
 $(tail_of "$out")"
 fi
 

@@ -15,6 +15,7 @@ import std.http_client;
 import std.metrics;
 import std.obs_rt;
 import std.text;
+import std.trace;
 
 error OtlpError {
     encode
@@ -395,4 +396,167 @@ fn test_otlp_json() -> !void {
         return error.otlp_test_failed;
     }
     return;
+}
+
+// ---------------------------------------------------------------------------
+// M2-26：OTLP/HTTP JSON trace span 导出（RFC-0012 §10.7.3 扩展）
+// ---------------------------------------------------------------------------
+//
+// traceId = 32 hex（request_id 16 hex + service FNV 风格 hash 16 hex）；
+// spanId = 16 hex（trace.trace_span_id(seq,start_ns,request_id)）。
+// 只导出 std.trace 环形缓冲中保留的最近 64 条 span；无父子/批量/重试。
+
+fn otlp_put_hex_u64(out: *mut u8, cap: usize, pos: usize, v: u64) -> usize {
+    var p = pos;
+    var i: usize = 16;
+    while (i > 0) {
+        i -= 1;
+        let shift = i * 4;
+        let nib = ((v >> shift) & 15) as u8;
+        var c: u8 = 48 + nib;
+        if (nib >= 10) {
+            c = 97 + (nib - 10);
+        }
+        p = otlp_put_byte(out, cap, p, c);
+    }
+    return p;
+}
+
+/// 构造 OTLP trace JSON（resourceSpans → scopeSpans → spans）。
+pub fn otlp_build_traces(service: str, out: *mut u8, cap: usize) -> OtlpError!usize {
+    var p: usize = 0;
+    p = otlp_put_str(out, cap, p,
+        "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"");
+    p = otlp_put_escaped(out, cap, p, service);
+    p = otlp_put_str(out, cap, p,
+        "\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"z.std.trace\",\"version\":\"0.1.0\"},\"spans\":[");
+    let nspans = trace_span_count();
+    let svc_hash = trace_service_hash(service);
+    var i: usize = 0;
+    while (i < nspans) {
+        if (trace_span_at(i)) |sp| {
+            if (i > 0) {
+                p = otlp_put_byte(out, cap, p, 44);
+            }
+            p = otlp_put_str(out, cap, p, "{\"traceId\":\"");
+            p = otlp_put_hex_u64(out, cap, p, sp.request_id);
+            p = otlp_put_hex_u64(out, cap, p, svc_hash);
+            p = otlp_put_str(out, cap, p, "\",\"spanId\":\"");
+            p = otlp_put_hex_u64(out, cap, p, trace_span_id(sp.seq, sp.start_ns, sp.request_id));
+            p = otlp_put_str(out, cap, p, "\",\"name\":\"");
+            p = otlp_put_escaped(out, cap, p, sp.name);
+            p = otlp_put_str(out, cap, p, "\",\"kind\":1,\"startTimeUnixNano\":\"");
+            p = otlp_put_u64(out, cap, p, sp.start_ns);
+            p = otlp_put_str(out, cap, p, "\",\"endTimeUnixNano\":\"");
+            p = otlp_put_u64(out, cap, p, sp.end_ns);
+            p = otlp_put_str(out, cap, p, "\",\"status\":{\"code\":");
+            if (sp.status_ok) {
+                p = otlp_put_str(out, cap, p, "1");
+            } else {
+                p = otlp_put_str(out, cap, p, "2");
+            }
+            p = otlp_put_str(out, cap, p,
+                "},\"attributes\":[{\"key\":\"request_id\",\"value\":{\"stringValue\":\"");
+            p = otlp_put_hex_u64(out, cap, p, sp.request_id);
+            p = otlp_put_str(out, cap, p, "\"}}]}");
+        }
+        i += 1;
+    }
+    p = otlp_put_str(out, cap, p, "]}]}]}");
+    if (p > cap) {
+        return error.too_large;
+    }
+    return p;
+}
+
+/// 导出 trace span 到 OTLP/HTTP `/v1/traces`（返回 HTTP 状态码）。
+pub fn otlp_export_traces(host: str, port: u16, service: str, json_buf: *mut u8, cap: usize) -> OtlpError!i32 {
+    let jlen = otlp_build_traces(service, json_buf, cap) catch |e| {
+        return error.encode;
+    };
+    let body = obs_rt.zrt_str_make(json_buf, jlen);
+    let raw = @alloc(16384) catch |e| {
+        return error.encode;
+    };
+    var resp: *mut u8 = raw as *mut u8;
+    let n = http_post_json(host, port, "/v1/traces", body, resp, 16384) catch |e| {
+        @free(raw, 16384);
+        return error.net;
+    };
+    let status = http_parse_status(resp, n);
+    @free(raw, 16384);
+    if (status == 0) {
+        return error.invalid_status;
+    }
+    return status;
+}
+
+/// 2xx 视为 trace 导出成功。
+pub fn otlp_export_traces_ok(status: i32) -> bool {
+    return otlp_export_ok(status);
+}
+
+fn otlp_hex_len_at(s: str, needle: str) -> usize {
+    if (text.find(s, needle)) |i| {
+        var p = i + @len(needle);
+        var n: usize = 0;
+        while (p < @len(s)) {
+            let c = s[p];
+            let hex = (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70);
+            if (hex == false) {
+                return n;
+            }
+            n += 1;
+            p += 1;
+        }
+        return n;
+    }
+    return 0;
+}
+
+fn otlp_has(s: str, needle: str) -> bool {
+    if (text.find(s, needle)) |_| {
+        return true;
+    }
+    return false;
+}
+
+#[test]
+fn test_otlp_traces_json() -> !void {
+    if (otlp_export_traces_ok(200) and otlp_export_traces_ok(299) and not otlp_export_traces_ok(
+        404)) {
+    } else {
+        return error.otlp_test_failed;
+    }
+    trace_clear();
+    trace_record_span("GET /ok", 1000, 2000, 0x1122334455667788, true);
+    trace_record_span("POST /bad", 3000, 4000, 0x99aabbccddeeff00, false);
+    let raw = @alloc(16384) catch |e| {
+        return error.otlp_test_failed;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    let n = otlp_build_traces("z-m2-26", buf, 16384) catch |e| {
+        @free(raw, 16384);
+        return error.otlp_test_failed;
+    };
+    let s = obs_rt.zrt_str_make(buf, n);
+    let ok = otlp_has(s, "\"resourceSpans\"") and otlp_has(s, "\"service.name\"") and otlp_has(s,
+        "\"z-m2-26\"") and otlp_has(s, "\"scope\":{\"name\":\"z.std.trace\"") and otlp_has(s,
+        "\"name\":\"GET /ok\"") and otlp_has(s, "\"kind\":1") and otlp_has(s,
+        "\"startTimeUnixNano\":\"1000\"") and otlp_has(s, "\"code\":1") and otlp_has(s, "\"code\":2") and otlp_has(
+        s, "\"key\":\"request_id\"");
+    if (ok == false) {
+        @free(raw, 16384);
+        return error.otlp_test_failed;
+    }
+    if (otlp_hex_len_at(s, "\"traceId\":\"") != 32) {
+        @free(raw, 16384);
+        return error.otlp_test_failed;
+    }
+    if (otlp_hex_len_at(s, "\"spanId\":\"") != 16) {
+        @free(raw, 16384);
+        return error.otlp_test_failed;
+    }
+    @free(raw, 16384);
+    trace_clear();
 }

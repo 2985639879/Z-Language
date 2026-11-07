@@ -559,6 +559,8 @@ const char *zrt_error_name(uint32_t code) {
     if (code == (uint32_t)ZRT_ERR_NET_CONNECT) return "NetConnect";
     if (code == (uint32_t)ZRT_ERR_NET_IO) return "NetIo";
     if (code == (uint32_t)ZRT_ERR_NET_INVALID) return "NetInvalid";
+    if (code == (uint32_t)ZRT_ERR_NET_LISTEN) return "NetListen";
+    if (code == (uint32_t)ZRT_ERR_NET_TIMEOUT) return "NetTimeout";
     if (code == (uint32_t)ZRT_ERR_WS_PROTOCOL) return "WsProtocol";
     if (code == (uint32_t)ZRT_ERR_WS_TOOBIG) return "WsTooBig";
     if (code == (uint32_t)ZRT_ERR_WS_IO) return "WsIo";
@@ -599,6 +601,8 @@ uint32_t zrt_error_code(const char *name) {
     if (strcmp(name, "NetConnect") == 0) return (uint32_t)ZRT_ERR_NET_CONNECT;
     if (strcmp(name, "NetIo") == 0) return (uint32_t)ZRT_ERR_NET_IO;
     if (strcmp(name, "NetInvalid") == 0) return (uint32_t)ZRT_ERR_NET_INVALID;
+    if (strcmp(name, "NetListen") == 0) return (uint32_t)ZRT_ERR_NET_LISTEN;
+    if (strcmp(name, "NetTimeout") == 0) return (uint32_t)ZRT_ERR_NET_TIMEOUT;
     if (strcmp(name, "WsProtocol") == 0) return (uint32_t)ZRT_ERR_WS_PROTOCOL;
     if (strcmp(name, "WsTooBig") == 0) return (uint32_t)ZRT_ERR_WS_TOOBIG;
     if (strcmp(name, "WsIo") == 0) return (uint32_t)ZRT_ERR_WS_IO;
@@ -3740,4 +3744,125 @@ int32_t zrt_ws_close(int64_t fd, int32_t code) {
     (void)zrt_ws_send(fd, 8, payload, 2u);
     if (close((int)fd) != 0) return ZRT_ERR_WS_IO;
     return 0;
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* Generic TCP server: listen/accept (M2-26, FastCGI/custom protocols)       */
+/* ------------------------------------------------------------------------- */
+
+int64_t zrt_tcp_listen(zstr host, uint16_t port) {
+    char host_c[ZRT_NET_HOST_MAX];
+    char service[16];
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    struct addrinfo *ai;
+    int64_t result = (int64_t)ZRT_ERR_NET_LISTEN;
+    int have_host = host.ptr != NULL && host.len > 0u;
+    size_t i;
+
+    if (host.len >= sizeof host_c) return (int64_t)ZRT_ERR_NET_INVALID;
+    if (host.len > 0u && host.ptr == NULL) return (int64_t)ZRT_ERR_NET_INVALID;
+    if (have_host) {
+        for (i = 0; i < host.len; i++) {
+            if (host.ptr[i] == 0u) return (int64_t)ZRT_ERR_NET_INVALID;
+        }
+        memcpy(host_c, host.ptr, host.len);
+        host_c[host.len] = 0;
+    }
+    (void)snprintf(service, sizeof service, "%u", (unsigned)port);
+
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    hints.ai_flags = AI_PASSIVE;
+    if (getaddrinfo(have_host ? host_c : NULL, service, &hints, &res) != 0) {
+        return (int64_t)ZRT_ERR_NET_RESOLVE;
+    }
+    for (ai = res; ai != NULL; ai = ai->ai_next) {
+        int one = 1;
+        int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s < 0) {
+            result = (int64_t)ZRT_ERR_NET_IO;
+            continue;
+        }
+        (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        if (bind(s, ai->ai_addr, ai->ai_addrlen) != 0) {
+            result = (int64_t)ZRT_ERR_NET_LISTEN;
+            (void)close(s);
+            continue;
+        }
+        if (listen(s, ZRT_TCP_BACKLOG) != 0) {
+            result = (int64_t)ZRT_ERR_NET_LISTEN;
+            (void)close(s);
+            continue;
+        }
+        freeaddrinfo(res);
+        return (int64_t)s;
+    }
+    freeaddrinfo(res);
+    return result;
+}
+
+int64_t zrt_tcp_accept(int64_t listen_fd) {
+    uint64_t deadline;
+    if (!zrt_net_fd_ok(listen_fd)) return (int64_t)ZRT_ERR_NET_INVALID;
+    deadline = zrt_now_ns() + (uint64_t)ZRT_NET_ACCEPT_MS * 1000000ull;
+    for (;;) {
+        struct pollfd pfd;
+        uint64_t now = zrt_now_ns();
+        int remaining;
+        int pr;
+        int cancel;
+        if (now >= deadline) return (int64_t)ZRT_ERR_NET_TIMEOUT;
+        remaining = (int)((deadline - now) / 1000000ull);
+        if (remaining <= 0) remaining = 1;
+        if (remaining > 100) remaining = 100; /* 100 ms slices: cancellation */
+        pfd.fd = (int)listen_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        pr = poll(&pfd, 1, remaining);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return (int64_t)ZRT_ERR_NET_IO;
+        }
+        if (pr == 0) {
+            cancel = zrt_check_cancelled();
+            if (cancel != 0) return (int64_t)cancel;
+            continue;
+        }
+        {
+            int fd = accept((int)listen_fd, NULL, NULL);
+            if (fd < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                return (int64_t)ZRT_ERR_NET_IO;
+            }
+            (void)zrt_net_configure(fd, ZRT_NET_DEFAULT_MS);
+            return (int64_t)fd;
+        }
+    }
+}
+
+int32_t zrt_tcp_listen_close(int64_t listen_fd) {
+    if (!zrt_net_fd_ok(listen_fd)) return ZRT_ERR_NET_INVALID;
+    if (close((int)listen_fd) != 0) return ZRT_ERR_NET_IO;
+    return 0;
+}
+
+int32_t zrt_tcp_listen_port(int64_t listen_fd) {
+    struct sockaddr_storage ss;
+    socklen_t slen = (socklen_t)sizeof ss;
+    if (!zrt_net_fd_ok(listen_fd)) return -1;
+    memset(&ss, 0, sizeof ss);
+    if (getsockname((int)listen_fd, (struct sockaddr *)&ss, &slen) != 0) return -1;
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)(const void *)&ss;
+        return (int32_t)ntohs(sin->sin_port);
+    }
+    if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)(const void *)&ss;
+        return (int32_t)ntohs(sin6->sin6_port);
+    }
+    return -1;
 }

@@ -100,6 +100,11 @@ pub class TcpStream {
     }
 }
 
+/// 从已连接的 raw fd 构造 TcpStream（M2-26 FastCGI accepted conn 等场景用）。
+pub fn net_stream_from_fd(fd: i64) -> TcpStream {
+    return TcpStream { fd: fd };
+}
+
 /// 连接 host:port（getaddrinfo + connect；阻塞，默认 5s 超时）。
 pub fn net_connect(host: str, port: u16) -> NetError!TcpStream {
     let fd = zrt_net_connect(host, port);

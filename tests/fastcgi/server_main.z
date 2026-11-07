@@ -1,0 +1,77 @@
+#![unsafe]
+
+module main;
+
+import std.io;
+import std.fastcgi;
+
+// M2-26 FastCGI e2e 服务端（FCGI 1.0 最小响应端）：
+//   * fcgi_listen("127.0.0.1", 0) → 打印 PORT=<n>；
+//   * respond：Content-Type + method/query/body 回显；END_REQUEST(0,0)；
+//   * 支持 FCGI_KEEP_CONN 顺序复用（fcgi_serve 内循环）。
+
+fn w(conn: &mut Conn, s: str) -> bool {
+    conn.write_stdout(s) catch |e| {
+        return false;
+    };
+    return true;
+}
+
+fn handle(req: &Request, conn: &mut Conn) -> void {
+    if (w(conn, "Content-Type: text/plain\r\n\r\n")) {} else {
+        conn.write_end(1, 1) catch |e| {
+            io.eprintln("fastcgi write_end failed");
+        };
+        return;
+    }
+    if (w(conn, "method=")) {} else {
+        return;
+    }
+    if (w(conn, req.method())) {} else {
+        return;
+    }
+    if (w(conn, "\n")) {} else {
+        return;
+    }
+    if (w(conn, "query=")) {} else {
+        return;
+    }
+    if (req.param("QUERY_STRING")) |q| {
+        if (w(conn, q)) {} else {
+            return;
+        }
+    }
+    if (w(conn, "\n")) {} else {
+        return;
+    }
+    if (w(conn, "body=")) {} else {
+        return;
+    }
+    let body = req.body();
+    if (@len(body) > 0) {
+        if (w(conn, body)) {} else {
+            return;
+        }
+    }
+    if (w(conn, "\n")) {} else {
+        return;
+    }
+    conn.write_end(0, 0) catch |e| {
+        io.eprintln("fastcgi write_end failed");
+    };
+}
+
+fn main() -> !void {
+    var listener = fcgi_listen("127.0.0.1", 0) catch |e| {
+        io.println("fastcgi_listen_failed");
+        return;
+    };
+    io.print("PORT=");
+    io.print_int(listener.port() as i64);
+    io.newline();
+    io.flush();
+    fcgi_serve(&listener, handle) catch |e| {
+        io.eprintln("fastcgi_serve_failed");
+    };
+    listener.close();
+}

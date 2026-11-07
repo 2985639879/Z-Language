@@ -50,18 +50,18 @@
 | §11.2 | 后端 serve HTML/Vue | 🟡 | **M2-10：`std.http` 提供 HTTP/1.1 静态/动态响应（`Response.text/bytes`，Router 路由/中间件）**；HTML 模板渲染（§11.1）、Vue/SFC（`.zui`）、XSS 自动转义辅助 = M3 |
 | §12 | JIT/增量/热重载 | ⛔ | M4；生产构建不含相关钩子（当前即无） |
 | §13.1–13.2 | 库生态/Zig 引用 | ✅ | `z.pkg` 清单（package/dependencies/zig-dependencies A/B+reason/compiler）；**`z pkg add/remove/update/list/verify/audit/sbom/publish --dry-run`（M2-8，RFC-0008）；跨包 `import <pkg>.<module>` 编译；锁文件+树哈希+SBOM**；zig-deps 仅记账不下载（M3） |
-| §13.3 | 包管理版本/发布 | 🟡 | SemVer/约束、锁文件、verify、SBOM、publish --dry-run（离线）+ **M2-23 注册表 HTTP/JSON 协议（publish/add --registry、index/doc/PUT）、ed25519 keygen/签名/信任验证、registry source 锁与 SBOM 签名状态、缓存**；TLS/https、yank/deprecate、重试/代理/私有认证、在线漏洞库 = M3 |
+| §13.3 | 包管理版本/发布 | 🟡 | SemVer/约束、锁文件、verify、SBOM、离线 publish、M2-23 注册表 HTTP/JSON + ed25519 签名/信任 + cache、**M2-26 yank/deprecate 协议与命令（add/update 跳过 yanked、deprecated 警告，registry e2e 26/26）**；TLS/https、重试/代理/私有认证、在线漏洞库、undeprecate/allow-yanked = M3 |
 | §13.4 | edition 演进 | 🟡 | `edition = "z2026"` 已在清单/`z version` 体现；多 edition 并存与 `z fix` M2 |
 | §14.1 | 标准库范围 | 🟡 | `std.io/core/text/mem/sort` M1 子集；其余模块未实现（表中"必须"项在 M2 补齐） |
 | §14.2–14.3 | API 设计/清单 | 🟡 | 文档模板（复杂度/分配/错误/线程安全）已在 std 执行；"无 Zig 类型泄漏"由结构保证；自动检查 M2 |
 | §15.1 | Windows GUI | ⛔ | M2（`.zui` 已可编译期转换，渲染后端未实现） |
-| §15.2 | HTTP 语义 | ✅ | M2-10 服务端、M2-21 HTTP 客户端、**M2-24 WebSocket 服务端（RFC 6455 基本子集：SHA-1 Accept/101 升级/masked 帧 text·binary·ping·pong·close/协议错误关闭，e2e 11/11）**；WebSocket 客户端/分片重组/deflate/TLS/HTTP2/FastCGI = M3；吞吐门禁待异步运行时 |
+| §15.2 | HTTP 语义 | ✅ | M2-10 服务端、M2-21 HTTP 客户端、M2-24 WebSocket 服务端、**M2-26 通用 TCP 服务端 + FastCGI 响应端（FCGI 1.0 记录：BEGIN/PARAMS/STDIN→STDOUT/END，e2e 10/10）**；WebSocket 客户端/分片/deflate/TLS/HTTP2/FastCGI multiplex = M3；吞吐门禁待异步运行时 |
 | §15.3 | 数据层 | ⛔ | M3（官方库，非标准库） |
 | §16 | CLI 规范 | 🟡 | `z` CLI 已有 `--help/--version`/退出码 0/1/2 约定；**被 `z new` 生成的项目模板**尚未验证 `--help` 本地化等 M2 项 |
 | §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/new/ui/version` 可用；pkg/fix/lsp/dap/profile/coverage/repl/self M2–M4 |
 | §17.2 | 调试信息/LSP/DAP | ⛔ | M4 |
 | §18 | 安全编码指南 | 🟡 | 无 SQL/HTTP 面故注入项不适用；密钥硬编码 Lint、Secrets 脱敏、TLS M2–M3 |
-| §19.1 | 测试框架 | ✅ | **M2-12（RFC-0013）：`#[test]`/`#[should_panic]`/`#[ignore]`/`#[bench]`、`z test --bench/--filter/--iters`、`std.test` 断言与属性测试（确定性 PRNG）、期望诊断用 `tests/negative/*.err`**；快照/mock/覆盖率/并行/`#[fuzz]`/`#[diff_test]` = M3 |
+| §19.1 | 测试框架 | ✅ | M2-12（RFC-0013）属性/bench/filter/断言/属性测试；**M2-26 快照测试 `test_snapshot`（tests/snapshots + Z_UPDATE_SNAPSHOTS，e2e testing 11/11）**；mock/覆盖率/并行/`#[fuzz]`/`#[diff_test]` = M3 |
 | §19.2 | CI 门禁 | 🟡 | 门禁 1–6、25 已接入 `.github/workflows/ci.yml`；9–24 中依赖未实现能力的条目 M2–M3 |
 | §20 | 评审流程 | ✅ | ADR-0001..0003、RFC 模板、PR 检查清单在 `docs/`/`adr/`/`rfcs/` |
 | §21 | 仓库结构 | ✅ | 与规范 §21 对齐（compiler/runtime/std/gui/theme/tests/benchmarks/examples/docs/adr/rfcs） |
@@ -450,3 +450,18 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 - e2e：`tests/cases/generic_interfaces.z`（两不同 T 实例、static/dyn 一致、sizeof 16、dyn 参数）
   → **29/29 正向 + 51/51 负向**；负向 E0500/E0202/E0704/E0706 4 组。
 - 限制：interface 方法自身类型参数/关联类型 M3；泛型 base interface 无参不可用；impl 两侧裸标识符。
+
+## 附 27：M2-26（2026-11-06）— TCP/FastCGI/快照/yank/OTLP traces（RFC-0020）
+
+- runtime：`zrt_tcp_listen/accept/listen_close/listen_port`（port 0、5s deadline/NetTimeout、scope
+  cancel、accepted fd 5s+TCP_NODELAY；NET_LISTEN=-4014/NET_TIMEOUT=-4015）；自测 **43/0**。
+- std/fastcgi.z：FCGI 1.0 响应端（Listener/Conn/read_request/param/body/method/write_stdout/stderr/
+  write_end、keep_conn、1MiB 上限）；e2e **10/10**（GET/POST/keep_conn/大 body/坏 version/SIGTERM）。
+- std/test.z：`test_snapshot/test_snapshot_i64`（tests/snapshots + Z_UPDATE_SNAPSHOTS、name 安全）；
+  tests/testing **11/11**（匹配/篡改/删除/update/非法 name）。
+- pkg.zig：`z pkg yank/deprecate --registry --token`（协议 POST yank/deprecate、index 新字段、
+  add/update 永不选 yanked、deprecated 警告、cache meta 刷新）；pkg 单测 **28**、registry e2e **26/26**。
+- std/trace.z + otlp.z：64 span 环形缓冲（dropped）、`otlp_build_traces/otlp_export_traces`
+  （traceId 32hex/spanId 16hex/status/request_id，POST /v1/traces）；e2e **13/13**。
+- 限制：TLS/HTTP2/FastCGI multiplex、WebSocket 客户端/分片/deflate、OTLP protobuf/父子 span/批量、
+  快照 diff/自动接受、undeprecate/allow-yanked = M3。

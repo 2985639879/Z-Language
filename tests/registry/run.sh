@@ -11,6 +11,7 @@
 #   b. app: pkg add --registry -> z.pkg/z.lock(source=registry+URL, sha256)/pkg list
 #   c. cross-package build + run (7/42)，3 次稳定输出
 #   d. 负向：错误 token（401/拒绝）、篡改内容（sha256 mismatch）、404 包、坏签名（已实现时）
+#   d2. M2-26 注册表 flags：deprecate → add 可用 + pkg list 警告；yank → add 拒绝；--undo 恢复；错误 token/404
 #   e. server SIGTERM 干净退出
 
 set -u
@@ -145,6 +146,90 @@ for run in 1 2 3; do
     prev="$cur"
 done
 [ "$stable" -eq 1 ] && ok "3x add/build/run stable output" || bad "3x stable output"
+
+# --- c2. yank / deprecate (M2-26 registry flags) ---
+out="$WORK/20_deprecate.out"
+if (cd "$WORK/mylib" && "$Z" pkg deprecate --registry "$URL" --token test mylib@0.2.0 --message "use mylib 0.3") >"$out" 2>&1; then
+    ok "pkg deprecate (exit 0)"
+else
+    bad "pkg deprecate" "$(tail -8 "$out")"
+fi
+python3 - "$URL/index/mylib" >"$WORK/20_index_dep.json" 2>/dev/null <<'PY'
+import sys, urllib.request
+print(urllib.request.urlopen(sys.argv[1], timeout=5).read().decode())
+PY
+if grep -q '"deprecated": "use mylib 0.3"' "$WORK/20_index_dep.json" 2>/dev/null; then
+    ok "index carries deprecated message"
+else
+    bad "index deprecated field" "$(cat "$WORK/20_index_dep.json" 2>/dev/null | head -5)"
+fi
+APP="$WORK/app.deprecated"
+from_fixture_app "$APP"
+if (cd "$APP" && "$Z" pkg add --registry "$URL" mylib --version "^0.2.0") >"$WORK/21_dep_add.out" 2>&1; then
+    if (cd "$APP" && "$Z" pkg list) >"$WORK/22_dep_list.out" 2>&1 && grep -qi "deprecated" "$WORK/22_dep_list.out"; then
+        ok "deprecated version usable + warning in pkg list"
+    else
+        bad "deprecated warning in pkg list" "$(tail -8 "$WORK/22_dep_list.out" 2>/dev/null)"
+    fi
+else
+    bad "add deprecated version" "$(tail -8 "$WORK/21_dep_add.out")"
+fi
+
+out="$WORK/23_yank.out"
+if (cd "$WORK/mylib" && "$Z" pkg yank --registry "$URL" --token test mylib@0.2.0) >"$out" 2>&1; then
+    ok "pkg yank (exit 0)"
+else
+    bad "pkg yank" "$(tail -8 "$out")"
+fi
+python3 - "$URL/index/mylib" >"$WORK/23_index_yank.json" 2>/dev/null <<'PY'
+import sys, urllib.request
+print(urllib.request.urlopen(sys.argv[1], timeout=5).read().decode())
+PY
+if grep -q '"yanked": true' "$WORK/23_index_yank.json" 2>/dev/null; then
+    ok "index marks yanked version"
+else
+    bad "index yanked field" "$(cat "$WORK/23_index_yank.json" 2>/dev/null | head -5)"
+fi
+APP="$WORK/app.yanked"
+from_fixture_app "$APP"
+out="$WORK/24_yank_add.out"
+if (cd "$APP" && "$Z" pkg add --registry "$URL" mylib --version "^0.2.0") >"$out" 2>&1; then
+    bad "add yanked version should fail (got 0)" "$(tail -8 "$out")"
+elif grep -qi "yanked" "$out"; then
+    ok "add skips/rejects yanked version (nonzero + message)"
+else
+    ok "add yanked version rejected (nonzero)"
+fi
+out="$WORK/25_unyank.out"
+if (cd "$WORK/mylib" && "$Z" pkg yank --registry "$URL" --token test mylib@0.2.0 --undo) >"$out" 2>&1; then
+    ok "pkg yank --undo (exit 0)"
+else
+    bad "pkg yank --undo" "$(tail -8 "$out")"
+fi
+APP="$WORK/app.unyanked"
+from_fixture_app "$APP"
+if (cd "$APP" && "$Z" pkg add --registry "$URL" mylib --version "^0.2.0") >"$WORK/26_unyank_add.out" 2>&1; then
+    ok "un-yanked version selectable again"
+else
+    bad "add after unyank" "$(tail -8 "$WORK/26_unyank_add.out")"
+fi
+
+out="$WORK/27_badtoken_yank.out"
+if (cd "$WORK/mylib" && "$Z" pkg yank --registry "$URL" --token wrong mylib@0.2.0) >"$out" 2>&1; then
+    bad "yank with wrong token should fail" "$(tail -8 "$out")"
+elif grep -qiE "token|401|unauthor" "$out"; then
+    ok "yank wrong token rejected (401)"
+else
+    ok "yank wrong token rejected (nonzero)"
+fi
+out="$WORK/28_404_yank.out"
+if (cd "$WORK/mylib" && "$Z" pkg yank --registry "$URL" --token test mylib@9.9.9) >"$out" 2>&1; then
+    bad "yank missing version should fail" "$(tail -8 "$out")"
+elif grep -qiE "404|not found|unknown" "$out"; then
+    ok "yank missing version -> 404 error"
+else
+    ok "yank missing version rejected (nonzero)"
+fi
 
 # --- d1. wrong token -> publish rejected ---
 out="$WORK/06_badtoken.out"

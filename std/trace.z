@@ -121,3 +121,272 @@ fn test_trace_id_and_hex() -> !void {
     }
     return;
 }
+
+// ---------------------------------------------------------------------------
+// M2-26：可导出的 span 记录（固定 64 条环形缓冲）
+// ---------------------------------------------------------------------------
+//
+// 记录只保留最近 64 条 span（满则覆盖最旧并累计 dropped）；名字复制进固定
+// 64B 槽位，因此调用方字符串无需长期存活。单例存于 runtime static slot 3。
+// 线程安全限制：本 M2 实现不加快照锁（记录/读取需调用方自行串行化）。
+
+pub const TRACE_CAP: usize = 64;
+const TRACE_SLOT: i32 = 3;
+
+/// 一次 span 的只读快照（name 指向环形缓冲内部，下一次覆盖该槽前有效）。
+pub struct TraceSpan {
+    name: str
+    start_ns: u64
+    end_ns: u64
+    request_id: u64
+    status_ok: bool
+    seq: u64
+}
+
+class TraceRecord {
+    name_ptr: *mut u8
+    name_len: usize
+    start_ns: u64
+    end_ns: u64
+    request_id: u64
+    status_ok: bool
+    seq: u64
+}
+
+class TraceRing {
+    recs: *mut u8
+    count: usize
+    total: u64
+    dropped: u64
+    next: usize
+    seq: u64
+}
+
+fn trace_ring() -> ?*mut TraceRing {
+    let h = obs_rt.zrt_static_slot_get(TRACE_SLOT);
+    if (h != 0) {
+        let ex: ?*mut TraceRing = h as *mut TraceRing;
+        return ex;
+    }
+    let raw = @alloc(@sizeOf(TraceRing)) catch| e | {
+        return null;
+    };
+    let rraw = @alloc(TRACE_CAP * @sizeOf(TraceRecord)) catch |e| {
+        @free(raw, @sizeOf(TraceRing));
+        return null;
+    };
+    let p: *mut TraceRing = raw as *mut TraceRing;
+    (*p) = TraceRing {
+        recs: rraw as *mut u8,
+        count: 0,
+        total: 0,
+        dropped: 0,
+        next: 0,
+        seq: 0
+    };
+    let prev = obs_rt.zrt_static_slot_set(TRACE_SLOT, raw as u64);
+    if (prev != 0) {
+        @free(rraw, TRACE_CAP * @sizeOf(TraceRecord));
+        @free(raw, @sizeOf(TraceRing));
+        let ex: ?*mut TraceRing = prev as *mut TraceRing;
+        return ex;
+    }
+    let out: ?*mut TraceRing = p;
+    return out;
+}
+fn trace_record_ptr(r: *mut TraceRing, idx: usize) -> *mut TraceRecord {
+    let off = idx * @sizeOf(TraceRecord);
+    return (r.recs + off) as *mut TraceRecord;
+}
+
+/// 记录一条 span（name 截断到 63B；环形缓冲满则覆盖最旧并 dropped++）。
+pub fn trace_record_span(name: str, start_ns: u64, end_ns: u64, request_id: u64, status_ok: bool) -> void {
+    if (trace_ring()) |r| {
+        let rec = trace_record_ptr(r, r.next);
+        let n = @len(name);
+        var cap_name = n;
+        if (cap_name > 63) {
+            cap_name = 63;
+        }
+        // 槽位复用前释放旧 name 副本。
+        if (r.total >= TRACE_CAP) {
+            @free((*rec).name_ptr as [*]u8, (*rec).name_len + 1);
+        }
+        let nraw = @alloc(cap_name + 1) catch |e| {
+            return;
+        };
+        let nb: *mut u8 = nraw as *mut u8;
+        var i: usize = 0;
+        while (i < cap_name) {
+            *(nb + i) = name[i];
+            i += 1;
+        }
+        (*rec).name_ptr = nb;
+        (*rec).name_len = cap_name;
+        (*rec).start_ns = start_ns;
+        (*rec).end_ns = end_ns;
+        (*rec).request_id = request_id;
+        (*rec).status_ok = status_ok;
+        (*rec).seq = r.seq;
+        r.seq += 1;
+        r.next = (r.next + 1) % TRACE_CAP;
+        r.total += 1;
+        if (r.total > TRACE_CAP) {
+            r.dropped += 1;
+            r.count = TRACE_CAP;
+        } else {
+            r.count = r.total as usize;
+        }
+    }
+}
+
+/// 当前保留的 span 数（0..=64）。
+pub fn trace_span_count() -> usize {
+    if (trace_ring()) |r| {
+        return r.count;
+    }
+    return 0;
+}
+
+/// 因环形缓冲满被覆盖的 span 数。
+pub fn trace_span_dropped() -> u64 {
+    if (trace_ring()) |r| {
+        return r.dropped;
+    }
+    return 0;
+}
+
+/// 清空环形缓冲（测试/工具用）。
+pub fn trace_clear() -> void {
+    if (trace_ring()) |r| {
+        var oldest: usize = 0;
+        if (r.total > TRACE_CAP) {
+            oldest = r.next;
+        }
+        var i: usize = 0;
+        while (i < r.count) {
+            let idx = (oldest + i) % TRACE_CAP;
+            let rec = trace_record_ptr(r, idx);
+            @free((*rec).name_ptr as [*]u8, (*rec).name_len + 1);
+            i += 1;
+        }
+        r.count = 0;
+        r.total = 0;
+        r.dropped = 0;
+        r.next = 0;
+        r.seq = 0;
+    }
+}
+
+/// 第 i 条保留 span（按记录顺序，0 = 最旧）。越界返回 null。
+pub fn trace_span_at(i: usize) -> ?TraceSpan {
+    if (trace_ring()) |r| {
+        if (i >= r.count) {
+            return null;
+        }
+        var oldest: usize = 0;
+        if (r.total > TRACE_CAP) {
+            oldest = r.next;
+        }
+        let idx = (oldest + i) % TRACE_CAP;
+        let rec = trace_record_ptr(r, idx);
+        let nlen = (*rec).name_len;
+        return TraceSpan {
+            name: obs_rt.zrt_str_make((*rec).name_ptr, nlen),
+            start_ns: (*rec).start_ns,
+            end_ns: (*rec).end_ns,
+            request_id: (*rec).request_id,
+            status_ok: (*rec).status_ok,
+            seq: (*rec).seq
+        };
+    }
+    return null;
+}
+
+/// 服务名 hash（FNV-1a 风格，确定性；用于 traceId 的 16 hex 后缀）。
+pub fn trace_service_hash(service: str) -> u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    let n = @len(service);
+    var i: usize = 0;
+    while (i < n) {
+        h = h ^ (service[i] as u64);
+        h = (h << 5) |(h >> 59);
+        i += 1;
+    }
+    return h;
+}
+
+/// 确定性 spanId（16 hex）：seq 高 16 位 + start/request 混合低 48 位。
+/// seq < 65536 时 spanId 唯一；同一 seq/时间/请求 ID 永远得到同一值。
+pub fn trace_span_id(seq: u64, start_ns: u64, request_id: u64) -> u64 {
+    let hi = (seq & 0xFFFF) << 48;
+    let lo = (start_ns ^ request_id ^ (seq >> 16)) & 0xFFFFFFFFFFFF;
+    return hi| lo;
+}
+
+// ---------------------------------------------------------------------------
+// M2-26 自测：环形缓冲 / id 生成
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_trace_ring_buffer() -> !void {
+    trace_clear();
+    trace_record_span("alpha", 100, 200, 7, true);
+    trace_record_span("beta", 300, 400, 8, false);
+    trace_record_span("gamma", 500, 600, 9, true);
+    if (trace_span_count() == 3) {
+    } else {
+        return error.trace_test_failed;
+    }
+    if (trace_span_dropped() == 0) {
+    } else {
+        return error.trace_test_failed;
+    }
+    if (trace_span_at(0)) |sp| {
+        if (not text.eql(sp.name, "alpha")) {
+            return error.trace_test_failed;
+        }
+        if (sp.start_ns != 100 or sp.end_ns != 200 or sp.request_id != 7 or sp.status_ok != true) {
+            return error.trace_test_failed;
+        }
+        if (sp.seq != 0) {
+            return error.trace_test_failed;
+        }
+    } else {
+        return error.trace_test_failed;
+    }
+    // 溢出：写满 64 后覆盖最旧，dropped 计丢弃数。
+    var i: usize = 0;
+    while (i < TRACE_CAP) {
+        trace_record_span("fill", i as u64, i as u64 + 1, i as u64, true);
+        i += 1;
+    }
+    if (trace_span_count() == TRACE_CAP) {
+    } else {
+        return error.trace_test_failed;
+    }
+    if (trace_span_dropped() == 3) {
+    } else {
+        return error.trace_test_failed;
+    }
+    trace_clear();
+    if (trace_span_count() != 0 or trace_span_dropped() != 0) {
+        return error.trace_test_failed;
+    }
+}
+
+#[test]
+fn test_trace_ids_deterministic() -> !void {
+    let h1 = trace_service_hash("z-svc");
+    let h2 = trace_service_hash("z-svc");
+    let h3 = trace_service_hash("other");
+    if (h1 != h2 or h1 == h3 or h1 == 0) {
+        return error.trace_test_failed;
+    }
+    let a = trace_span_id(1, 1000, 42);
+    let b = trace_span_id(2, 1000, 42);
+    let c = trace_span_id(1, 1000, 42);
+    if (a == b or a != c or a == 0) {
+        return error.trace_test_failed;
+    }
+}
