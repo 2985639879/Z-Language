@@ -18,7 +18,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 static int g_checks;
 static int g_failures;
@@ -1378,7 +1380,112 @@ static void test_str_make(void) {
     check(s.ptr == NULL && s.len == 0u, "str_make: empty view");
 }
 
-int main(void) {
+
+/* ------------------------------------------------------------------------- */
+/* RFC-0014: process args/env/exit + small file I/O                          */
+/* ------------------------------------------------------------------------- */
+
+static zstr zs(const char *text) {
+    return zstr_make((const uint8_t *)text, strlen(text));
+}
+
+static void test_process_args(int argc, char **argv) {
+    static char *fake[] = {(char *)"prog", (char *)"alpha", (char *)"bc"};
+    zstr a;
+    check(zrt_argc() == (size_t)(argc > 0 ? argc : 0),
+          "args: argc captured from main");
+    a = zrt_arg(0);
+    check(a.ptr != NULL && a.len > 0u, "args: arg(0) is non-empty (program path)");
+    if (argc > 0) {
+        check(a.len == strlen(argv[0]) && memcmp(a.ptr, argv[0], a.len) == 0,
+              "args: arg(0) matches argv[0]");
+    }
+    a = zrt_arg(zrt_argc());
+    check(a.ptr == NULL && a.len == 0u, "args: out-of-range index -> empty view");
+    zrt_set_args(3, fake);
+    check(zrt_argc() == 3u, "args: manual zrt_set_args argc");
+    a = zrt_arg(1);
+    check(a.len == 5u && memcmp(a.ptr, "alpha", 5u) == 0, "args: manual arg(1)");
+    a = zrt_arg(3);
+    check(a.ptr == NULL && a.len == 0u, "args: manual out-of-range -> empty");
+    zrt_set_args(argc, argv);
+    check(zrt_argc() == (size_t)(argc > 0 ? argc : 0), "args: real argv restored");
+}
+
+static void test_process_env(void) {
+    zstr path = zrt_env(zs("PATH"));
+    zstr missing = zrt_env(zs("__ZRT_NO_SUCH_ENV_VAR_12345"));
+    zstr empty = zrt_env(zs(""));
+    check(path.ptr != NULL && path.len > 0u, "env: PATH found and non-empty");
+    check(missing.ptr == NULL && missing.len == 0u, "env: missing variable -> empty");
+    check(empty.ptr == NULL && empty.len == 0u, "env: empty name -> empty");
+}
+
+static void test_file_io(void) {
+    char path[128];
+    char missing[128];
+    char wbuf[16];
+    uint8_t rbuf[64];
+    int64_t rc;
+
+    snprintf(path, sizeof path, "/tmp/zrt_os_test_%ld.bin", (long)getpid());
+    snprintf(missing, sizeof missing, "/tmp/zrt_os_missing_%ld.bin", (long)getpid());
+    memcpy(wbuf, "hello file", 10u);
+
+    rc = zrt_file_write(zs(path), (uint8_t *)wbuf, 10u);
+    check(rc == 10, "file: write returns bytes written");
+    check(zrt_file_exists(zs(path)) == 1, "file: exists after write");
+    check(zrt_file_size(zs(path)) == 10, "file: size == 10");
+    memset(rbuf, 0, sizeof rbuf);
+    rc = zrt_file_read(zs(path), rbuf, sizeof rbuf);
+    check(rc == 10 && memcmp(rbuf, "hello file", 10u) == 0, "file: read roundtrip");
+    rc = zrt_file_read(zs(path), rbuf, 4u);
+    check(rc == (int64_t)ZRT_ERR_FILE_TOOBIG, "file: read TOOBIG when cap too small");
+    rc = zrt_file_read(zs(path), NULL, 0u);
+    check(rc == (int64_t)ZRT_ERR_FILE_TOOBIG, "file: read TOOBIG with cap 0");
+    rc = zrt_file_read(zs(missing), rbuf, sizeof rbuf);
+    check(rc == (int64_t)ZRT_ERR_FILE_NOTFOUND, "file: read missing -> NOTFOUND");
+    check(zrt_file_size(zs(missing)) == (int64_t)ZRT_ERR_FILE_NOTFOUND,
+          "file: size missing -> NOTFOUND");
+    check(zrt_file_exists(zs(missing)) == 0, "file: exists missing -> 0");
+    rc = zrt_file_write(zs(path), (uint8_t *)wbuf, (size_t)ZRT_FILE_MAX_BYTES + 1u);
+    check(rc == (int64_t)ZRT_ERR_FILE_TOOBIG, "file: write > 16 MiB -> TOOBIG");
+    rc = zrt_file_write(zs(path), NULL, 0u);
+    check(rc == 0 && zrt_file_size(zs(path)) == 0, "file: empty write truncates the file");
+    check(zrt_file_read(zstr_make(NULL, 0u), rbuf, sizeof rbuf) ==
+              (int64_t)ZRT_ERR_FILE_INVALID,
+          "file: empty path -> INVALID");
+    remove(path);
+    check(zrt_file_exists(zs(path)) == 0, "file: file removed -> not exists");
+}
+
+static void test_exit_code(void) {
+    int status = 0;
+    pid_t pid;
+    fflush(NULL); /* avoid duplicating buffered test output into the child */
+    pid = fork();
+    check(pid >= 0, "exit: fork succeeded");
+    if (pid == 0) {
+        zrt_exit(7); /* never returns */
+    }
+    if (pid > 0) {
+        check(waitpid(pid, &status, 0) == pid, "exit: waitpid returned the child");
+        check(WIFEXITED(status) && WEXITSTATUS(status) == 7,
+              "exit: child exit code == 7");
+    }
+    pid = fork();
+    if (pid == 0) {
+        zrt_exit(0);
+    }
+    if (pid > 0) {
+        status = 0;
+        check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "exit: child exit code == 0");
+    }
+}
+
+int main(int argc, char **argv) {
+    zrt_set_args(argc, argv);
     test_error_codes();
     test_spawn_join_1000();
     test_concurrent_scope();
@@ -1410,6 +1517,10 @@ int main(void) {
     test_static_slots();
     test_static_slots_concurrent();
     test_str_make();
+    test_process_args(argc, argv);
+    test_process_env();
+    test_file_io();
+    test_exit_code();
     check(wait_threads_done(2000) == 1, "final: no live runtime threads");
 
     printf("zrt concurrency tests: %d checks, %d failures\n", g_checks, g_failures);

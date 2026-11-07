@@ -2115,3 +2115,38 @@ test "pipeline: RFC-0013 test-mode — attributes, filter, bench, summary/exit c
     try std.testing.expect(std.mem.indexOf(u8, bench.stdout, "ns/op\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, bench.stdout, "bench: 1 benches, 0 failed\n") != null);
 }
+
+test "pipeline: RFC-0014 argv capture e2e — zrt_argc sees process args" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    const hdr = std.fs.cwd().readFileAlloc(alloc, "runtime/zrt.h", 4 * 1024 * 1024) catch return error.SkipZigTest;
+    if (std.mem.indexOf(u8, hdr, "zrt_set_args") == null) return error.SkipZigTest;
+    const dir = "/tmp/z_pipeline_args";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makePath(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    const src = dir ++ "/main.z";
+    try writeFileAny(src,
+        \\module main;
+        \\
+        \\import std.io;
+        \\
+        \\extern fn zrt_argc() -> usize;
+        \\
+        \\fn main() -> !void {
+        \\    io.print_int(zrt_argc() as i64);
+        \\    io.newline();
+        \\}
+        \\
+    );
+    const bin = try build(alloc, .{ .input = src, .output = dir ++ "/main", .optimize = .Debug });
+    const run = try std.process.Child.run(.{
+        .allocator = alloc,
+        .argv = &[_][]const u8{ bin, "one", "two" },
+        .max_output_bytes = 1024 * 1024,
+    });
+    try std.testing.expectEqualStrings("3\n", run.stdout);
+}

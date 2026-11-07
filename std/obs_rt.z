@@ -11,4 +11,5 @@ pub extern fn zrt_static_slot_set(slot: i32, value: u64) -> u64;
 pub extern fn zrt_wall_clock_ns() -> u64;
 pub extern fn zrt_random_u64() -> u64;
 pub extern fn zrt_now_ns() -> u64;
+pub extern fn zrt_sleep_ns(ns: u64) -> void;
 pub extern fn zrt_str_make(p: *mut u8, n: usize) -> str;

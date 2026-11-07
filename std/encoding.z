@@ -1,0 +1,234 @@
+#![unsafe]
+
+//! Z M2-13 标准库：编码（RFC-0014：hex / base64）。
+//!
+//! 返回值均为 `@alloc` 缓冲的 str 视图（M2 不深释放；短生命周期/演示足够）。
+//! 错误集 `EncError{invalid,len}`；base64 用 RFC 4648 标准字母表 + `=` padding。
+//! 限制（M2）：无 URL-safe/base32（M3）。
+
+import std.obs_rt;
+
+error EncError {
+    enc_invalid
+    enc_len
+    enc_oom
+}
+
+fn enc_hex_val(c: u8) -> i32 {
+    if (c >= 48 and c <= 57) {
+        return (c - 48) as i32;
+    }
+    if (c >= 97 and c <= 102) {
+        return (c - 97 + 10) as i32;
+    }
+    if (c >= 65 and c <= 70) {
+        return (c - 65 + 10) as i32;
+    }
+    return -1;
+}
+
+fn enc_hex_digit(v: u8) -> u8 {
+    let x = v & 15;
+    if (x < 10) {
+        return 48 + x;
+    }
+    return 97 + (x - 10);
+}
+
+/// hex 编码（小写）。
+pub fn enc_hex_encode(bytes: str) -> EncError!str {
+    let n = @len(bytes);
+    let raw = @alloc(n * 2 + 1) catch |e| {
+        return error.enc_oom;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    var i: usize = 0;
+    while (i < n) {
+        let b = bytes[i];
+        * (out + i * 2) = enc_hex_digit(b >> 4);
+        * (out + i * 2 + 1) = enc_hex_digit(b);
+        i += 1;
+    }
+    return obs_rt.zrt_str_make(out, n * 2);
+}
+
+/// hex 解码（非法字符/奇数长度报错）。
+pub fn enc_hex_decode(text: str) -> EncError!str {
+    let n = @len(text);
+    if (n % 2 != 0) {
+        return error.enc_len;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        if (enc_hex_val(text[i]) < 0) {
+            return error.enc_invalid;
+        }
+        i += 1;
+    }
+    let raw = @alloc(n / 2 + 1) catch |e| {
+        return error.enc_oom;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    i = 0;
+    while (i < n) {
+        let a = enc_hex_val(text[i]);
+        let b = enc_hex_val(text[i + 1]);
+        * (out + i / 2) = (a * 16 + b) as u8;
+        i += 2;
+    }
+    return obs_rt.zrt_str_make(out, n / 2);
+}
+
+fn enc_b64_char(v: u8) -> u8 {
+    if (v < 26) {
+        return 65 + v;
+    }
+    if (v < 52) {
+        return 97 + (v - 26);
+    }
+    if (v < 62) {
+        return 48 + (v - 52);
+    }
+    if (v == 62) {
+        return 43;
+    }
+    return 47;
+}
+
+fn enc_b64_val(c: u8) -> i32 {
+    if (c >= 65 and c <= 90) {
+        return (c - 65) as i32;
+    }
+    if (c >= 97 and c <= 122) {
+        return (c - 97 + 26) as i32;
+    }
+    if (c >= 48 and c <= 57) {
+        return (c - 48 + 52) as i32;
+    }
+    if (c == 43) {
+        return 62;
+    }
+    if (c == 47) {
+        return 63;
+    }
+    return -1;
+}
+
+/// base64 编码（RFC 4648 标准字母表 + '=' padding）。
+pub fn enc_base64_encode(bytes: str) -> EncError!str {
+    let n = @len(bytes);
+    let outlen = (n + 2) / 3 * 4;
+    let raw = @alloc(outlen + 1) catch |e| {
+        return error.enc_oom;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    var i: usize = 0;
+    var o: usize = 0;
+    while (i + 2 < n) {
+        let b0 = bytes[i];
+        let b1 = bytes[i + 1];
+        let b2 = bytes[i + 2];
+        * (out + o) = enc_b64_char(b0 >> 2);
+        * (out + o + 1) = enc_b64_char(((b0 & 3) << 4) |(b1 >> 4));
+        * (out + o + 2) = enc_b64_char(((b1 & 15) << 2)| (b2 >> 6));
+        * (out + o + 3) = enc_b64_char(b2 & 63);
+        i += 3;
+        o += 4;
+    }
+    let rem = n - i;
+    if (rem == 1) {
+        let b0 = bytes[i];
+        * (out + o) = enc_b64_char(b0 >> 2);
+        * (out + o + 1) = enc_b64_char((b0 & 3) << 4);
+        * (out + o + 2) = 61;
+        * (out + o + 3) = 61;
+        o += 4;
+    } else if (rem == 2) {
+        let b0 = bytes[i];
+        let b1 = bytes[i + 1];
+        * (out + o) = enc_b64_char(b0 >> 2);
+        * (out + o + 1) = enc_b64_char(((b0 & 3) << 4) |(b1 >> 4));
+        * (out + o + 2) = enc_b64_char((b1 & 15) << 2);
+        * (out + o + 3) = 61;
+        o += 4;
+    }
+    return obs_rt.zrt_str_make(out, o);
+}
+
+/// base64 解码（非法字符/长度报错；忽略末尾 '='）。
+pub fn enc_base64_decode(text: str) -> EncError!str {
+    let n = @len(text);
+    if (n == 0) {
+        return error.enc_len;
+    }
+    if (n % 4 != 0) {
+        return error.enc_len;
+    }
+    var pad: usize = 0;
+    if (text[n - 1] == 61) {
+        pad += 1;
+    }
+    if (pad > 0 and text[n - 2] == 61) {
+        pad += 1;
+    }
+    var chk: usize = 0;
+    while (chk < n - pad) {
+        if (enc_b64_val(text[chk]) < 0) {
+            return error.enc_invalid;
+        }
+        chk += 1;
+    }
+    let raw = @alloc(n / 4 * 3 + 1) catch| e | {
+        return error.enc_oom;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    var i: usize = 0;
+    var o: usize = 0;
+    while (i < n) {
+        let q0 = enc_b64_val(text[i]);
+        let q1 = enc_b64_val(text[i + 1]);
+        * (out + o) = ((q0 << 2) |(q1 >> 4)) as u8;
+        o += 1;
+        if (text[i + 2] != 61) {
+            let q2 = enc_b64_val(text[i + 2]);
+            * (out + o) = (((q1 & 15) << 4)| (q2 >> 2)) as u8;
+            o += 1;
+            if (text[i + 3] != 61) {
+                let q3 = enc_b64_val(text[i + 3]);
+                * (out + o) = (((q2 & 3) << 6) |q3) as u8;
+                o += 1;
+            }
+        }
+        i += 4;
+    }
+    return obs_rt.zrt_str_make(out, o);
+}
+
+#[test]
+fn test_encoding_roundtrip() -> !void {
+    let h = enc_hex_encode("hi") catch| e | {
+        return e;
+    };
+    if (@len(h) != 4) {
+        return error.encoding_test_failed;
+    }
+    let d = enc_hex_decode(h) catch |e| {
+        return e;
+    };
+    if (@len(d) != 2) {
+        return error.encoding_test_failed;
+    }
+    let b = enc_base64_encode("hi") catch |e| {
+        return e;
+    };
+    if (@len(b) != 4) {
+        return error.encoding_test_failed;
+    }
+    let bd = enc_base64_decode(b) catch |e| {
+        return e;
+    };
+    if (@len(bd) != 2) {
+        return error.encoding_test_failed;
+    }
+    return;
+}

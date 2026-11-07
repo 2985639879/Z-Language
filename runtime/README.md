@@ -19,10 +19,11 @@ zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c runtime/test_zr
     -I runtime -o /tmp/zrt_test && /tmp/zrt_test
 # -> zrt tests: 533 checks, 0 failures
 
-# Concurrency (RFC-0009) + channels (RFC-0010) + observability (RFC-0012) test:
+# Concurrency (RFC-0009) + channels (RFC-0010) + observability (RFC-0012)
+# + process/file I/O (RFC-0014) runtime test:
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_concurrency.c -I runtime -o /tmp/zrt_conc_test && /tmp/zrt_conc_test
-# -> zrt concurrency tests: 246 checks, 0 failures
+# -> zrt concurrency tests: 274 checks, 0 failures
 
 # HTTP/1.1 server self-test (RFC-0011, M2-10; loopback raw socket client):
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
@@ -72,6 +73,10 @@ portable baseline). Both `zrt_str_find_at` paths are exercised differentially.
 | `zrt_random_u64` | non-cryptographic process PRNG (per-thread xorshift64*; RFC-0012) |
 | `zrt_static_slot_get/set` | atomic process-wide pointer slots for std singletons (RFC-0012) |
 | `zrt_str_make` | non-inline `zstr` view constructor for local buffers (RFC-0012 bindings) |
+| `zrt_set_args/zrt_argc/zrt_arg` | process argv capture for `std.process.args()` (RFC-0014) |
+| `zrt_env` | `getenv` view (`{NULL,0}` when absent; non-owning) (RFC-0014) |
+| `zrt_exit` | noreturn `exit(code)` (flushes stdio, no Z cleanup) (RFC-0014) |
+| `zrt_file_read/write/size/exists` | small whole-file I/O with `ZRT_ERR_FILE_*` (RFC-0014) |
 | `ZRT_ERR_CHAN_CLOSED/WOULD_BLOCK/CHAN_INVALID` | reserved channel codes `0xFFFF0005/6/7` |
 | `zrt_http_server_*` | bounded-worker-pool HTTP/1.1 server (RFC-0011): new/run/stop/bound_addr/bound_port/free/requests/errors |
 | `zrt_http_req_*/zrt_http_res_*` | opaque request accessors / response setters for the handler callback |
@@ -354,6 +359,66 @@ non-decreasing/advance across sleep; 1e5 single-thread PRNG draws with no
 abnormal repeats + top-bit balance; 4 threads × 1e4 concurrent draws with no
 repeats and distinct per-thread streams; static-slot roundtrip/clear/range
 handling + a concurrent lock-free claimant test.
+
+## Process args/env/exit + file I/O (RFC-0014, M2-13)
+
+Small OS-facing primitives used by `std.process` and `std.fs` (no third-party
+dependencies, no directory traversal/streaming).
+
+- `zrt_set_args(argc, argv)` — codegen calls it once at the start of `main`
+  (before any Z code). The argv pointer array is **not copied**; it points at
+  the real process argv and must stay valid for the process lifetime, so call
+  it before any threads exist. `zrt_argc()` returns the captured count (0 if
+  never set) and `zrt_arg(i)` returns a non-owning `zstr` view of `argv[i]`
+  (`{NULL,0}` for out-of-range indices or NULL entries).
+- `zrt_env(name)` — `getenv` lookup; returns a non-owning view into the
+  environment (process lifetime, never copied/freed) or `{NULL,0}` when the
+  variable is absent. The name is copied into a 256-byte stack buffer; empty or
+  longer names and embedded NULs yield `{NULL,0}`. Environment is read-only in
+  M2 (no `setenv`), so the returned pointer is stable.
+- `zrt_exit(code)` — noreturn; calls C `exit()`, which flushes stdio. **No Z
+  cleanup runs**: M2 has no implicit Drop/global destructors (§4.2.5), and
+  `atexit`-style Z hooks do not exist.
+- File I/O (whole-file, `fopen/fread/fwrite/stat`, musl-static friendly):
+  paths are `zstr` views (copied into a 4096-byte stack buffer internally;
+  empty/oversized/embedded-NUL paths → `ZRT_ERR_FILE_INVALID`). Single-file
+  limit `ZRT_FILE_MAX_BYTES` = 16 MiB (defensive, prevents OOM from untrusted
+  files).
+  - `zrt_file_read(path, buf, cap)` → bytes read (>=0) or negative
+    `ZRT_ERR_FILE_*`. It reads the whole file only when `size <= cap`;
+    otherwise (and when the file exceeds 16 MiB) it returns
+    `ZRT_ERR_FILE_TOOBIG` without writing a partial buffer. Files are read
+    through `fseek/ftell`/`fread` (regular files).
+  - `zrt_file_write(path, buf, len)` → bytes written (== len) or negative
+    error; creates/truncates the file; `len > 16 MiB` → TOOBIG.
+  - `zrt_file_size(path)` → size (>=0) or negative error (non-regular files →
+    IO); `zrt_file_exists(path)` → `1` exists / `0` not found or error.
+
+### File error codes
+
+| Code | Value | `zrt_error_name` |
+|---|---|---|
+| `ZRT_ERR_FILE_NOTFOUND` | `-4001` | `FileNotFound` |
+| `ZRT_ERR_FILE_DENIED` | `-4002` | `FileDenied` |
+| `ZRT_ERR_FILE_IO` | `-4003` | `FileIo` |
+| `ZRT_ERR_FILE_TOOBIG` | `-4004` | `FileTooBig` |
+| `ZRT_ERR_FILE_INVALID` | `-4005` | `FileInvalid` |
+
+`zrt_file_*` returns `int64_t`: `>= 0` is a byte count/size, a negative value is
+one of the codes above (`zrt_error_name((uint32_t)code)` renders the name for
+logs). The codes are plain negative `int32_t` values (not the reserved
+`0xFFFFxxxx` range) because they travel in `int64_t` and `std.fs` compares them
+directly.
+
+### Limits
+
+1. Whole-file API only: no streaming, append, seek, directory listing,
+   permissions or symlink semantics (M3).
+2. 16 MiB per file (read/write/size enforcement is via the read/write calls;
+   `size` reports the real size, reads then reject >16 MiB).
+3. `argv` is captured by pointer (no copy) and set once before threads; `env`
+   is read-only; `exit` skips Z cleanup but flushes stdio.
+4. No subprocess/signal APIs (M3).
 
 ## Text search implementation (§8.2)
 

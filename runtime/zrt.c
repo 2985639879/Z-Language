@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -548,6 +549,11 @@ const char *zrt_error_name(uint32_t code) {
     if (code == ZRT_ERR_HTTP_ADDR) return "HttpAddr";
     if (code == ZRT_ERR_HTTP_START) return "HttpStart";
     if (code == ZRT_ERR_HTTP_STOPPED) return "HttpStopped";
+    if (code == (uint32_t)ZRT_ERR_FILE_NOTFOUND) return "FileNotFound";
+    if (code == (uint32_t)ZRT_ERR_FILE_DENIED) return "FileDenied";
+    if (code == (uint32_t)ZRT_ERR_FILE_IO) return "FileIo";
+    if (code == (uint32_t)ZRT_ERR_FILE_TOOBIG) return "FileTooBig";
+    if (code == (uint32_t)ZRT_ERR_FILE_INVALID) return "FileInvalid";
     if (code == 0u) return "ok";
     for (i = 0; i < g_error_count; i++) {
         if (g_errors[i].code == code) return g_errors[i].name;
@@ -575,6 +581,11 @@ uint32_t zrt_error_code(const char *name) {
     if (strcmp(name, "HttpAddr") == 0) return ZRT_ERR_HTTP_ADDR;
     if (strcmp(name, "HttpStart") == 0) return ZRT_ERR_HTTP_START;
     if (strcmp(name, "HttpStopped") == 0) return ZRT_ERR_HTTP_STOPPED;
+    if (strcmp(name, "FileNotFound") == 0) return (uint32_t)ZRT_ERR_FILE_NOTFOUND;
+    if (strcmp(name, "FileDenied") == 0) return (uint32_t)ZRT_ERR_FILE_DENIED;
+    if (strcmp(name, "FileIo") == 0) return (uint32_t)ZRT_ERR_FILE_IO;
+    if (strcmp(name, "FileTooBig") == 0) return (uint32_t)ZRT_ERR_FILE_TOOBIG;
+    if (strcmp(name, "FileInvalid") == 0) return (uint32_t)ZRT_ERR_FILE_INVALID;
     return 0u;
 }
 
@@ -2940,4 +2951,159 @@ uint64_t zrt_static_slot_set(int32_t slot, uint64_t value) {
 /* Non-inline `str` constructor for bindings (RFC-0012): see zrt.h. */
 zstr zrt_str_make(uint8_t *ptr, size_t len) {
     return zstr_make(ptr, len);
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* Process args/env/exit + small file I/O (RFC-0014, M2-13)                  */
+/* ------------------------------------------------------------------------- */
+
+#define ZRT_FILE_PATH_MAX 4096u
+
+static int zrt_os_argc;
+static char **zrt_os_argv;
+
+void zrt_set_args(int argc, char **argv) {
+    zrt_os_argc = argc > 0 ? argc : 0;
+    zrt_os_argv = argv;
+}
+
+size_t zrt_argc(void) {
+    if (zrt_os_argc <= 0) return 0u;
+    return (size_t)zrt_os_argc;
+}
+
+zstr zrt_arg(size_t i) {
+    zstr out;
+    out.ptr = NULL;
+    out.len = 0u;
+    if (zrt_os_argv == NULL || i >= zrt_argc()) return out;
+    if (zrt_os_argv[i] == NULL) return out;
+    out.ptr = (const uint8_t *)zrt_os_argv[i];
+    out.len = strlen(zrt_os_argv[i]);
+    return out;
+}
+
+zstr zrt_env(zstr name) {
+    char key[256];
+    const char *value;
+    zstr out;
+    size_t i;
+    out.ptr = NULL;
+    out.len = 0u;
+    if (name.ptr == NULL || name.len == 0u || name.len >= sizeof key) return out;
+    for (i = 0; i < name.len; i++) {
+        if (name.ptr[i] == 0u) return out; /* embedded NUL: invalid name */
+    }
+    memcpy(key, name.ptr, name.len);
+    key[name.len] = 0;
+    value = getenv(key);
+    if (value == NULL) return out;
+    out.ptr = (const uint8_t *)value;
+    out.len = strlen(value);
+    return out;
+}
+
+void zrt_exit(int32_t code) {
+    exit((int)code); /* flushes stdio; no Z cleanup (M2 has no global Drop) */
+}
+
+static int zrt_file_path(zstr path, char *out, size_t cap) {
+    size_t i;
+    if (path.ptr == NULL || path.len == 0u || path.len >= cap) return 0;
+    for (i = 0; i < path.len; i++) {
+        if (path.ptr[i] == 0u) return 0; /* embedded NUL has no filesystem meaning */
+    }
+    memcpy(out, path.ptr, path.len);
+    out[path.len] = 0;
+    return 1;
+}
+
+static int64_t zrt_file_errno(int err) {
+    if (err == ENOENT || err == ENOTDIR) return (int64_t)ZRT_ERR_FILE_NOTFOUND;
+    if (err == EACCES || err == EPERM) return (int64_t)ZRT_ERR_FILE_DENIED;
+    return (int64_t)ZRT_ERR_FILE_IO;
+}
+
+int64_t zrt_file_read(zstr path, uint8_t *buf, size_t cap) {
+    char cpath[ZRT_FILE_PATH_MAX];
+    FILE *f;
+    long size;
+    size_t got = 0u;
+
+    if (!zrt_file_path(path, cpath, sizeof cpath)) return (int64_t)ZRT_ERR_FILE_INVALID;
+    if (buf == NULL && cap != 0u) return (int64_t)ZRT_ERR_FILE_INVALID;
+    errno = 0;
+    f = fopen(cpath, "rb");
+    if (f == NULL) return zrt_file_errno(errno);
+    if (fseek(f, 0, SEEK_END) != 0) {
+        int err = errno;
+        (void)fclose(f);
+        return zrt_file_errno(err);
+    }
+    size = ftell(f);
+    if (size < 0) {
+        int err = errno;
+        (void)fclose(f);
+        return zrt_file_errno(err);
+    }
+    if ((int64_t)size > ZRT_FILE_MAX_BYTES || (uint64_t)size > (uint64_t)cap) {
+        (void)fclose(f);
+        return (int64_t)ZRT_ERR_FILE_TOOBIG;
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        int err = errno;
+        (void)fclose(f);
+        return zrt_file_errno(err);
+    }
+    if (size > 0) {
+        got = fread(buf, 1u, (size_t)size, f);
+        if (got != (size_t)size) {
+            int err = ferror(f) ? errno : 0;
+            (void)fclose(f);
+            return zrt_file_errno(err != 0 ? err : EIO);
+        }
+    }
+    if (fclose(f) != 0) return zrt_file_errno(errno);
+    return (int64_t)size;
+}
+
+int64_t zrt_file_write(zstr path, uint8_t *buf, size_t len) {
+    char cpath[ZRT_FILE_PATH_MAX];
+    FILE *f;
+    size_t put = 0u;
+
+    if (!zrt_file_path(path, cpath, sizeof cpath)) return (int64_t)ZRT_ERR_FILE_INVALID;
+    if (buf == NULL && len != 0u) return (int64_t)ZRT_ERR_FILE_INVALID;
+    if (len > (size_t)ZRT_FILE_MAX_BYTES) return (int64_t)ZRT_ERR_FILE_TOOBIG;
+    errno = 0;
+    f = fopen(cpath, "wb");
+    if (f == NULL) return zrt_file_errno(errno);
+    if (len > 0u) {
+        put = fwrite(buf, 1u, len, f);
+        if (put != len) {
+            int err = ferror(f) ? errno : 0;
+            (void)fclose(f);
+            return zrt_file_errno(err != 0 ? err : EIO);
+        }
+    }
+    if (fclose(f) != 0) return zrt_file_errno(errno);
+    return (int64_t)len;
+}
+
+int64_t zrt_file_size(zstr path) {
+    char cpath[ZRT_FILE_PATH_MAX];
+    struct stat st;
+    if (!zrt_file_path(path, cpath, sizeof cpath)) return (int64_t)ZRT_ERR_FILE_INVALID;
+    errno = 0;
+    if (stat(cpath, &st) != 0) return zrt_file_errno(errno);
+    if (!S_ISREG(st.st_mode)) return (int64_t)ZRT_ERR_FILE_IO;
+    return (int64_t)st.st_size;
+}
+
+int32_t zrt_file_exists(zstr path) {
+    char cpath[ZRT_FILE_PATH_MAX];
+    struct stat st;
+    if (!zrt_file_path(path, cpath, sizeof cpath)) return 0;
+    return stat(cpath, &st) == 0 ? 1 : 0;
 }

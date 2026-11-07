@@ -1,0 +1,253 @@
+#![unsafe]
+
+//! Z M2-13 标准库：时间（RFC-0014 / 规范 §14.1）。
+//!
+//! * 时钟：`time_now_ns`（MONOTONIC，时长用）、`time_wall_clock_ns`（UNIX epoch，
+//!   非严格单调）、`time_sleep_ns`；
+//! * `Instant`：单调时间起点 + `elapsed_ns()`；
+//! * 日期：Hinnant `civil_from_days` 算法（UTC）；`time_format_iso8601(ns, buf, cap)`
+//!   输出 `YYYY-MM-DDTHH:MM:SSZ` 到调用方缓冲（返回字节数）。
+//!
+//! 限制（M2）：无时区数据库（仅 UTC）、无格式化/locale（M3）。
+
+import std.obs_rt;
+
+/// 时长常量。
+pub const TIME_NS_PER_MS: u64 = 1000000;
+pub const TIME_NS_PER_SEC: u64 = 1000000000;
+
+/// 单调时钟 ns（时长/超时用；不受 wall clock 回拨影响）。
+pub fn time_now_ns() -> u64 {
+    return obs_rt.zrt_now_ns();
+}
+
+/// UNIX epoch wall clock ns（日历用；非严格单调）。
+pub fn time_wall_clock_ns() -> u64 {
+    return obs_rt.zrt_wall_clock_ns();
+}
+
+/// 相对睡眠 ns（EINTR 安全）。
+pub fn time_sleep_ns(ns: u64) -> void {
+    obs_rt.zrt_sleep_ns(ns);
+}
+
+/// 单调时间起点：用 `elapsed_ns()` 度量耗时。
+pub class Instant {
+    start_ns: u64
+
+    pub fn elapsed_ns(self: &Instant) -> u64 {
+        return time_now_ns() - self.start_ns;
+    }
+}
+
+/// 开始计时。
+pub fn time_instant_now() -> Instant {
+    return Instant { start_ns: time_now_ns() };
+}
+
+/// 公历日期（UTC）。
+pub struct CivilDate {
+    year: i32
+    month: u32
+    day: u32
+}
+
+/// Howard Hinnant 算法：days since 1970-01-01 → 公历 (y, m, d)。
+pub fn time_civil_from_days(days: i64) -> CivilDate {
+    var z = days;
+    z += 719468;
+    var era = z / 146097;
+    if (z < 0 and z % 146097 != 0) {
+        era -= 1;
+    }
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    var y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + (if_val(mp));
+    if (m <= 2) {
+        y += 1;
+    }
+    return CivilDate { year: y as i32, month: m as u32, day: d as u32 };
+}
+
+fn if_val(mp: i64) -> i64 {
+    // mp < 10 ? 3 : -9
+    if (mp < 10) {
+        return 3;
+    }
+    return 0 - 9;
+}
+
+fn time_put_byte(buf: *mut u8, cap: usize, pos: usize, b: u8) -> usize {
+    if (pos < cap) {
+        *(buf + pos) = b;
+    }
+    return pos + 1;
+}
+
+fn time_put_u64(buf: *mut u8, cap: usize, pos: usize, v: u64, width0: usize) -> usize {
+    var width = width0;
+    var digits: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var n: usize = 0;
+    var x = v;
+    if (x == 0) {
+        digits[0] = 48;
+        n = 1;
+    }
+    while (x > 0 and n < 20) {
+        digits[n] = (48 + (x % 10)) as u8;
+        x = x / 10;
+        n += 1;
+    }
+    var p = pos;
+    while (n < width) {
+        p = time_put_byte(buf, cap, p, 48);
+        width -= 1;
+    }
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        p = time_put_byte(buf, cap, p, digits[i]);
+    }
+    return p;
+}
+
+/// 把 UNIX ns 格式化为 UTC ISO8601（`YYYY-MM-DDTHH:MM:SSZ`）写入 buf；返回长度。
+/// 复杂度 O(1)；分配：无；线程安全：是（纯函数）。
+pub fn time_format_iso8601(ns: u64, buf: *mut u8, cap: usize) -> usize {
+    let secs = ns / TIME_NS_PER_SEC;
+    let days = (secs / 86400) as i64;
+    let sod = secs % 86400;
+    let d = time_civil_from_days(days);
+    var p: usize = 0;
+    p = time_put_u64(buf, cap, p, d.year as u64, 4);
+    p = time_put_byte(buf, cap, p, 45);
+    p = time_put_u64(buf, cap, p, d.month as u64, 2);
+    p = time_put_byte(buf, cap, p, 45);
+    p = time_put_u64(buf, cap, p, d.day as u64, 2);
+    p = time_put_byte(buf, cap, p, 84);
+    p = time_put_u64(buf, cap, p, sod / 3600, 2);
+    p = time_put_byte(buf, cap, p, 58);
+    p = time_put_u64(buf, cap, p, (sod % 3600) / 60, 2);
+    p = time_put_byte(buf, cap, p, 58);
+    p = time_put_u64(buf, cap, p, sod % 60, 2);
+    p = time_put_byte(buf, cap, p, 90);
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// 自测
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_time_iso8601() -> !void {
+    var b0: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let n0 = time_format_iso8601(0, (&mut b0[0]) as *mut u8, 32);
+    let s0 = obs_rt.zrt_str_make((&mut b0[0]) as *mut u8, n0);
+    if (@len(s0) != 20) {
+        return error.time_test_failed;
+    }
+    var b1: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let n1 = time_format_iso8601(1700000000000000000, (&mut b1[0]) as *mut u8, 32);
+    let s1 = obs_rt.zrt_str_make((&mut b1[0]) as *mut u8, n1);
+    if (@len(s1) != 20) {
+        return error.time_test_failed;
+    }
+    let start = time_instant_now();
+    time_sleep_ns(TIME_NS_PER_MS);
+    let e = start.elapsed_ns();
+    if (e < TIME_NS_PER_MS / 2) {
+        return error.time_test_failed;
+    }
+    return;
+}

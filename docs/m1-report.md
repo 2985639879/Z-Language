@@ -1,4 +1,4 @@
-# M1 → M2-12 交付报告 — 可运行的 Z 工具链
+# M1 → M2-13 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
@@ -17,6 +17,7 @@
 - M2-10 变更：HTTP/1.1 服务端（[RFC-0011](../rfcs/rfc-0011-http-server.md)）+ 函数指针间接调用/回调
 - M2-11 变更：可观测性 v1（[RFC-0012](../rfcs/rfc-0012-observability.md)）日志/指标/追踪
 - M2-12 变更：测试框架扩展（[RFC-0013](../rfcs/rfc-0013-testing-framework.md)）属性/基准/过滤/断言库
+- M2-13 变更：标准库扩展（[RFC-0014](../rfcs/rfc-0014-stdlib-expansion.md)）集合/JSON/时间/编码/随机/进程/文件
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -30,15 +31,16 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1169 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1174 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
-| 运行时并发/通道 | `runtime/test_zrt_concurrency.c` | 246 checks, 0 failures |
+| 运行时并发/通道/OS | `runtime/test_zrt_concurrency.c` | 274 checks, 0 failures |
 | 运行时 HTTP | `runtime/test_zrt_http.c` | 91 checks, 0 failures |
 | 正向端到端 | `sh tests/run.sh` | **27/27**，stdout 与 `.expected` 逐字节一致 |
 | 负向（编译器必须拒绝） | `sh tests/run.sh` | **42/42**，退出码 1 + 预期诊断码 |
-| 标准库自测 | `./z test std` | 10 passed（`#[test]` 路径） |
-| 格式化门禁 | `tools/fmt_check.sh` | 109 文件 canonical + 幂等 + **format→parse** 门禁 |
+| 标准库自测 | `./z test std` | 21 passed（`#[test]` 路径） |
+| 格式化门禁 | `tools/fmt_check.sh` | 116 文件 canonical + 幂等 + **format→parse** 门禁 |
+| 标准库扩展示例 | `bash tests/stdlib_extra/run.sh` | 22 passed, 0 failed |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 见 §4，三方 hits/checksum 一致 |
 | 产物自包含 | `file $(z build …)` | `ELF 64-bit … statically linked` |
 
@@ -194,6 +196,19 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - `std.test`：`test_expect_true/eq_i64/eq_str/expect_err`、`test_for_all_i64`（确定性 PRNG，无 shrinking）。
 - e2e `tests/testing/run.sh` **7/7**；codegen/pipeline 单测覆盖生成结构。
 - 限制：无快照/mock/覆盖率/并行；bench 单端计时不设阈值；imported 模块测试不执行。
+
+## 4.15 M2-13 标准库扩展（§14.1）
+
+- runtime：`zrt_set_args/argc/arg`（main 捕获）、`zrt_env`、`zrt_exit`、`zrt_file_read/write/
+  size/exists`（whole-file ≤16MiB，-4001..-4005）；C 自测 **274 checks / 0 failures**。
+- codegen：普通/test-mode main 均 `int main(int argc, char** argv)` + `zrt_set_args`。
+- std：`Vec<T>`/`StringBuilder`/`StrMap`/`I64Map`（线性查找，M3 换开放寻址）、JSON（RFC8259 子集/
+  转义/代理对/深度 128）、time（Instant/ISO8601 UTC/Hinnant）、encoding（hex/base64）、
+  rand（拒绝采样/洗牌）、process（argc/arg/env/exit）、fs（read/write/exists/size + FsError）。
+- e2e `tests/stdlib_extra/run.sh` **22/22**（3 次一致）；`./z test std` 21 passed；全 std 合并
+  import 无 E0201。
+- 限制：fs_read 返回 str 视图、encoding/write 用 `*mut u8` 缓冲（M2 语言限制）；StrMap 线性查找；
+  JSON 缓冲不深释放；无时区库/目录遍历/权限/子进程（M3）。
 
 ## 5. 已实现 / 未实现（摘要）
 

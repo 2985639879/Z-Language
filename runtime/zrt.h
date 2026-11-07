@@ -229,6 +229,18 @@ uint32_t zrt_error_code(const char *name); /* 0 (ok) if absent             */
 #define ZRT_ERR_HTTP_START ((uint32_t)0xFFFF000Au)   /* run() already running     */
 #define ZRT_ERR_HTTP_STOPPED ((uint32_t)0xFFFF000Bu) /* server already stopped    */
 
+/* File-I/O result codes (RFC-0014, M2-13). The zrt_file_* functions return
+ * `int64_t`: >= 0 is a byte count/size, a negative value is one of these codes.
+ * They are int32_t (not the reserved 0xFFFFxxxx range) because they travel in
+ * int64_t and are compared directly by std.fs. */
+#define ZRT_ERR_FILE_NOTFOUND ((int32_t)-4001)
+#define ZRT_ERR_FILE_DENIED ((int32_t)-4002)
+#define ZRT_ERR_FILE_IO ((int32_t)-4003)
+#define ZRT_ERR_FILE_TOOBIG ((int32_t)-4004)
+#define ZRT_ERR_FILE_INVALID ((int32_t)-4005)
+/* Whole-file API limit (defensive: prevents OOM by a huge/untrusted file). */
+#define ZRT_FILE_MAX_BYTES ((int64_t)(16 * 1024 * 1024))
+
 /* ------------------------------------------------------------------------- */
 /* Structured concurrency (RFC-0009, M2-9a) — POSIX threads carrier          */
 /*                                                                           */
@@ -598,6 +610,45 @@ int zrt_http_res_body(uint64_t res, zstr body);
 int zrt_http_res_body_ptr(uint64_t res, uint8_t *body, size_t len);
 
 
+
+/* ------------------------------------------------------------------------- */
+/* Process arguments, environment, exit + small file I/O (RFC-0014, M2-13)   */
+/* ------------------------------------------------------------------------- */
+/* argv capture for std.process.args(): codegen calls zrt_set_args(argc, argv)
+ * once at the start of `main`, before any Z code. The argv pointer array is
+ * NOT copied and must stay valid for the process lifetime (it points at the
+ * real process argv), so this function is not thread-safe: call it before any
+ * threads exist. Afterwards all accessors are read-only and thread-safe. */
+void zrt_set_args(int argc, char **argv);
+size_t zrt_argc(void);        /* captured argc (0 if zrt_set_args not called) */
+zstr zrt_arg(size_t i);       /* i >= argc (or NULL entry) -> {NULL, 0}        */
+
+/* getenv(name): non-owning view into the process environment (valid for the
+ * process lifetime; the runtime never copies or frees it). Name is copied into
+ * a 256-byte stack buffer internally (longer/invalid names -> empty result).
+ * Returns {NULL, 0} when the variable is absent. Environment is treated as
+ * read-only (no setenv in M2). */
+zstr zrt_env(zstr name);
+
+/* Exit with `code` (noreturn). Uses C exit(): stdio is flushed, but no Z
+ * cleanup runs (M2 has no implicit Drop/global destructors; §4.2.5). */
+void zrt_exit(int32_t code) __attribute__((noreturn));
+
+/* Small whole-file I/O API (no directory traversal/streaming; §14 M2 limits).
+ * Paths are zstr views; the runtime copies them into a stack buffer. Single
+ * file limit: ZRT_FILE_MAX_BYTES (16 MiB, defensive).
+ *   zrt_file_read(path, buf, cap): returns bytes read (>= 0). The file is
+ *     completely readable only when its size is <= cap; otherwise (and when
+ *     the file exceeds ZRT_FILE_MAX_BYTES) returns ZRT_ERR_FILE_TOOBIG without
+ *     writing a partial buffer.
+ *   zrt_file_write(path, buf, len): truncates/creates the file, writes exactly
+ *     len bytes, returns len (or a negative error code; len > 16 MiB -> TOOBIG).
+ *   zrt_file_size(path): file size in bytes (>= 0) or a negative error code.
+ *   zrt_file_exists(path): 1 = exists, 0 = not found/any error. */
+int64_t zrt_file_read(zstr path, uint8_t *buf, size_t cap);
+int64_t zrt_file_write(zstr path, uint8_t *buf, size_t len);
+int64_t zrt_file_size(zstr path);
+int32_t zrt_file_exists(zstr path);
 
 /* ------------------------------------------------------------------------- */
 /* Checked arithmetic (§13.4 checks stay enabled in every build mode)        */

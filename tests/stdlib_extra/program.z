@@ -1,0 +1,254 @@
+module main;
+
+import std.io;
+import std.process;
+import std.fs;
+import std.json;
+import std.collections;
+import std.time;
+import std.encoding;
+import std.rand;
+import std.obs_rt;
+import std.text;
+
+// M2-13 标准库扩展 e2e（RFC-0014）：args/env、文件读写、JSON、编码、集合、时间、随机。
+// 输出确定性（run.sh 3 次对比）；临时路径由 argv 传入。
+
+/// 触发并确认 fs 不存在错误路径（返回 true 表示拿到 FsError）。
+fn fs_probe_missing(path: str) -> bool {
+    fs_read_file(path) catch |e| {
+        return true;
+    };
+    return false;
+}
+
+fn main() -> !void {
+    io.print("argc_ge1=");
+    io.print_bool(proc_argc() >= 1);
+    io.newline();
+    if (proc_argc() > 1) {
+        io.print("arg1=");
+        io.println(proc_arg(1));
+    } else {
+        io.println("arg1=<none>");
+    }
+    if (proc_env("Z_EXTRA")) |v| {
+        io.print("env=");
+        io.println(v);
+    } else {
+        io.println("env=<none>");
+    }
+
+    if (proc_argc() > 2) {
+        let path = proc_arg(2);
+        var buf: [8]u8 = [8]u8{ 122, 45, 109, 50, 45, 49, 51, 10 };
+        fs_write_file(path, (&mut buf[0]) as *mut u8, 8) catch |e| {
+            io.println("fs_write_failed");
+            return;
+        };
+        io.print("fs_exists=");
+        io.print_bool(fs_exists(path));
+        io.newline();
+        let got = fs_read_file(path) catch |e| {
+            io.println("fs_read_failed");
+            return;
+        };
+        io.print("fs_read=");
+        io.print(got);
+        io.print("fs_size=");
+        let sz = fs_size(path) catch |e| {
+            0 as u64
+        };
+        io.print_int(sz as i64);
+        io.newline();
+    }
+
+    if (proc_argc() > 3) {
+        let missing = proc_arg(3);
+        io.print("fs_missing=");
+        if (fs_probe_missing(missing)) {
+            io.println("not_found");
+        } else {
+            io.println("unexpected");
+        }
+    }
+
+    let j = json_parse("{\"a\":1,\"b\":[\"x\",true],\"c\":-2.5}") catch |e| {
+        io.println("json_parse_failed");
+        return;
+    };
+    let a_opt = json_get(&j, "a");
+    if (a_opt) |a| {
+        let av = json_as_i64(&a) orelse {
+            io.println("json_a_failed");
+            return;
+        };
+        io.print("json_a=");
+        io.print_int(av);
+        io.newline();
+    } else {
+        io.println("json_get_failed");
+        return;
+    }
+    let rendered = json_render(&j) catch |e| {
+        io.println("json_render_failed");
+        return;
+    };
+    io.print("json_render=");
+    io.println(rendered);
+
+    let hexs = enc_hex_encode("hi") catch |e| {
+        io.println("hex_encode_failed");
+        return;
+    };
+    io.print("hex=");
+    io.println(hexs);
+    let hexd = enc_hex_decode("6869") catch |e| {
+        io.println("hex_decode_failed");
+        return;
+    };
+    io.print("hexd=");
+    io.println(hexd);
+    let b64 = enc_base64_encode("hi") catch |e| {
+        io.println("b64_encode_failed");
+        return;
+    };
+    io.print("b64=");
+    io.println(b64);
+    let b64d = enc_base64_decode("aGk=") catch |e| {
+        io.println("b64_decode_failed");
+        return;
+    };
+    io.print("b64d=");
+    io.println(b64d);
+
+    var v = vec_new<i32>(2) catch |e| {
+        io.println("vec_failed");
+        return;
+    };
+    var i: i32 = 1;
+    while (i <= 5) {
+        v.push(i) catch |e| {
+            io.println("vec_push_failed");
+            return;
+        };
+        i += 1;
+    }
+    io.print("vec_len=");
+    io.print_int(v.size() as i64);
+    io.newline();
+
+    var m = strmap_new<i32>(4) catch |e| {
+        io.println("map_failed");
+        return;
+    };
+    m.put("k", 9) catch |e| {
+        io.println("map_put_failed");
+        return;
+    };
+    let mv = m.get("k") orelse {
+        io.println("map_get_failed");
+        return;
+    };
+    io.print("map_k=");
+    io.print_int(mv as i64);
+    io.newline();
+
+    var sb = sb_new(4) catch |e| {
+        io.println("sb_failed");
+        return;
+    };
+    sb.append_str("m2-13") catch |e| {
+        io.println("sb_append_failed");
+        return;
+    };
+    io.print("sb=");
+    io.println(sb.build());
+
+    var tb: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let n0 = time_format_iso8601(0, (&mut tb[0]) as *mut u8, 32);
+    let s0 = obs_rt.zrt_str_make((&mut tb[0]) as *mut u8, n0);
+    io.print("epoch=");
+    io.println(s0);
+    var tb2: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let n1 = time_format_iso8601(1700000000000000000, (&mut tb2[0]) as *mut u8, 32);
+    let s1 = obs_rt.zrt_str_make((&mut tb2[0]) as *mut u8, n1);
+    io.print("known_date=");
+    io.println(s1);
+
+    io.print("rand_below_ok=");
+    io.print_bool(rand_below(10) < 10);
+    io.newline();
+    let rr = rand_i64(-5, 5);
+    io.print("rand_range_ok=");
+    io.print_bool(rr >= -5 and rr < 5);
+    io.newline();
+
+    io.println("stdlib_extra_ok");
+}

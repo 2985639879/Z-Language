@@ -661,6 +661,48 @@ z test --bench --iters 100 tests/testing/sample.z   # bench <name> <ns/op>
   （确定性 PRNG，无 shrinking，M3）。
 - 限制：无快照/mock/覆盖率/并行；bench 单端计时不设阈值；imported 模块测试不执行。
 
+## 10.9 标准库扩展（M2-13，RFC-0014）
+
+```z
+import std.json;
+import std.encoding;
+import std.time;
+import std.collections;
+import std.fs;
+import std.process;
+
+var v = vec_new<i32>(4) catch { return; };      // Vec<T>（倍增，显式 free）
+try v.push(42);
+
+let doc = json_parse(&arena, "{\"k\":[1,2,3]}") catch { return; };
+let buf: [256]u8 = undefined;
+let n = json_render(doc, buf) catch { return; };
+let iso = time_format_iso8601(0, buf) catch { return; };   // 1970-01-01T00:00:00Z
+
+let encoded: [64]u8 = undefined;
+let m = enc_hex_encode("hi", encoded);
+let mut bytes: [64]u8 = undefined;
+let k = enc_base64_decode("aGk=", bytes) catch { return; };
+
+let r = rand_below(100);                         // 拒绝采样无偏
+let i = proc_argc();                             // argv（main 捕获）
+let home = proc_env("HOME");                     // ?str
+let files = fs_read_file("data.txt") catch { return; };
+```
+
+- `std.collections`：`Vec<T>`（push/pop/get/set/size/capacity/as_ptr/free）、`StringBuilder`
+  （append_str/i64/f64/bool/…/build）、`StrMap<V>`/`I64Map<V>`（线性查找，M3 换开放寻址）。
+- `std.json`：RFC 8259 子集（`json_parse`/`json_render` + `json_get/at/as_*`，深度 128，
+  `\uXXXX` 与代理对转 UTF-8，尾随内容报错）。
+- `std.time`：`time_now_ns/time_wall_clock_ns/time_sleep_ns`、`Instant.elapsed_ns`、
+  `time_civil_from_days`/`time_format_iso8601`（UTC，Hinnant 算法）。
+- `std.encoding`：hex/base64（RFC 4648 + padding，解码非法报错 `EncError`）。
+- `std.rand`：`rand_u64/rand_below/rand_i64/rand_shuffle_i64`（拒绝采样避免偏置）。
+- `std.process`：`proc_argc/proc_arg/proc_env/proc_exit`（argv 在 main 入口捕获）。
+- `std.fs`：`fs_exists/fs_size/fs_read_file/fs_write_file`（whole-file ≤16MiB，`FsError`）；
+  无目录遍历/权限/符号链接/追加（M3）。
+- 限制：JSON 数字 i64/f64（无任意精度）；f64 渲染 6 位小数；StrMap 线性查找；日志/指标见 §10.7。
+
 ## 11. 模块与可见性
 
 - `import std.text as txt;` 后可用 `txt.find(...)`。

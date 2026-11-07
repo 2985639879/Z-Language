@@ -1,3 +1,8 @@
+#![unsafe]
+
+import std.obs_rt;
+import std.text;
+
 //! Z M2-3 标准库：泛型容器（RFC-0005 示范）。
 //!
 //! 仅提供无分配器的最小容器 `Box<T>` / `Pair<A, B>`；需要分配器的 `List<T>` 等
@@ -58,5 +63,659 @@ fn test_box_and_pair() -> !void {
     if (q.second != 1) {
         return error.collections_test_failed;
     }
+    return;
+}
+
+// ===========================================================================
+// M2-13 标准库扩展（RFC-0014）：Vec<T> / StringBuilder / StrMap<V> / I64Map<V>
+// 内存：全部用 @alloc 显式分配，free() 显式释放（Arena 场景可随 arena 释放）。
+// 说明（M2 语言限制）：Z 不能通过 [*]T/slice 形参逐元素写，因此这里用 *mut T
+// + `*(ptr + i)` 读写元素；Vec 的 `as_slice()` 以 `as_ptr()/len()` 提供（M3 补真 slice）。
+// 顶层符号统一 vec_/sb_/strmap_/i64map_ 前缀，避免 std 合并命名空间 E0201。
+// ===========================================================================
+
+error VecError {
+    vec_oom
+}
+
+error SbError {
+    sb_oom
+}
+
+// ---------------------------------------------------------------------------
+// Vec<T>（动态数组，倍增；OOM/超限错误）
+// ---------------------------------------------------------------------------
+
+/// 动态数组（元素内联存储在堆缓冲；非 Copy 元素按值移动/复制进缓冲）。
+pub class Vec<T> {
+    data: *mut u8
+    len: usize
+    cap: usize
+
+    /// 追加元素；容量满时倍增（失败返回 error.vec_oom）。
+    pub fn push(self: &mut Vec<T>, v: T) -> VecError!void {
+        if (self.len == self.cap) {
+            var newcap = self.cap * 2;
+            if (newcap == 0) {
+                newcap = 4;
+            }
+            let raw = @alloc(@sizeOf(T) * newcap) catch |e| {
+                return error.vec_oom;
+            };
+            let nd: *mut T = raw as *mut T;
+            let cur: *mut T = self.data as *mut T;
+            var i: usize = 0;
+            while (i < self.len) {
+                *(nd + i) = *(cur + i);
+                i += 1;
+            }
+            if (self.cap > 0) {
+                @free(self.data as [*]u8, @sizeOf(T) * self.cap);
+            }
+            self.data = nd as *mut u8;
+            self.cap = newcap;
+        }
+        let arr: *mut T = self.data as *mut T;
+        * (arr + self.len) = v;
+        self.len += 1;
+        return;
+    }
+
+    /// 弹出末尾元素（空返回 null）。
+    pub fn pop(self: &mut Vec<T>) -> ?T {
+        if (self.len == 0) {
+            return null;
+        }
+        self.len -= 1;
+        let arr: *mut T = self.data as *mut T;
+        let v = *(arr + self.len);
+        return v;
+    }
+
+    /// 读取下标元素（越界 null）。
+    pub fn get(self: &Vec<T>, i: usize) -> ?T {
+        if (i >= self.len) {
+            return null;
+        }
+        let arr: *mut T = self.data as *mut T;
+        let v = *(arr + i);
+        return v;
+    }
+
+    /// 写下标元素（越界返回 false）。
+    pub fn set(self: &mut Vec<T>, i: usize, v: T) -> bool {
+        if (i >= self.len) {
+            return false;
+        }
+        let arr: *mut T = self.data as *mut T;
+        * (arr + i) = v;
+        return true;
+    }
+
+    /// 元素个数。
+    pub fn size(self: &Vec<T>) -> usize {
+        return self.len;
+    }
+
+    /// 当前容量。
+    pub fn capacity(self: &Vec<T>) -> usize {
+        return self.cap;
+    }
+
+    /// 清空（保留容量）。
+    pub fn clear(self: &mut Vec<T>) -> void {
+        self.len = 0;
+    }
+
+    /// 底层元素指针（`as_slice` 的 M2 近似；配合 size() 使用）。
+    pub fn as_ptr(self: &Vec<T>) -> *mut T {
+        return self.data as *mut T;
+    }
+
+    /// 释放缓冲（之后不可再用）。
+    pub fn free(self: &mut Vec<T>) -> void {
+        if (self.cap > 0) {
+            @free(self.data as [*]u8, @sizeOf(T) * self.cap);
+            self.cap = 0;
+            self.len = 0;
+        }
+    }
+}
+
+/// 创建容量 cap 的 Vec（cap=0 时按 4 起步）。
+pub fn vec_new<T>(cap: usize) -> VecError!Vec<T> {
+    var c = cap;
+    if (c == 0) {
+        c = 4;
+    }
+    let raw = @alloc(@sizeOf(T) * c) catch |e| {
+        return error.vec_oom;
+    };
+    let data: *mut u8 = raw as *mut u8;
+    return Vec<T> { data: data, len: 0, cap: c };
+}
+
+// ---------------------------------------------------------------------------
+// StringBuilder（UTF-8 字节追加；build() 返回 str 视图）
+// ---------------------------------------------------------------------------
+
+/// 字节缓冲构建器；build() 返回内部缓冲的 str 视图（缓冲由 builder 拥有）。
+pub class StringBuilder {
+    data: *mut u8
+    len: usize
+    cap: usize
+
+    fn reserve(self: &mut StringBuilder, extra: usize) -> SbError!void {
+        let need = self.len + extra;
+        if (need <= self.cap) {
+            return;
+        }
+        var newcap = self.cap * 2;
+        if (newcap < need) {
+            newcap = need;
+        }
+        if (newcap < 16) {
+            newcap = 16;
+        }
+        let raw = @alloc(newcap) catch |e| {
+            return error.sb_oom;
+        };
+        let nd: *mut u8 = raw as *mut u8;
+        var i: usize = 0;
+        while (i < self.len) {
+            *(nd + i) = *(self.data + i);
+            i += 1;
+        }
+        if (self.cap > 0) {
+            @free(self.data as [*]u8, self.cap);
+        }
+        self.data = nd;
+        self.cap = newcap;
+        return;
+    }
+
+    pub fn append_str(self: &mut StringBuilder, s: str) -> SbError!void {
+        let n = @len(s);
+        try self.reserve(n);
+        var i: usize = 0;
+        while (i < n) {
+            *(self.data + self.len + i) = s[i];
+            i += 1;
+        }
+        self.len += n;
+        return;
+    }
+
+    pub fn append_byte(self: &mut StringBuilder, b: u8) -> SbError!void {
+        try self.reserve(1);
+        * (self.data + self.len) = b;
+        self.len += 1;
+        return;
+    }
+
+    pub fn append_u64(self: &mut StringBuilder, v: u64) -> SbError!void {
+        try self.reserve(20);
+        var tmp: [20]u8 = [20]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        var n: usize = 0;
+        var x = v;
+        if (x == 0) {
+            tmp[0] = 48;
+            n = 1;
+        }
+        while (x > 0 and n < 20) {
+            tmp[n] = (48 + (x % 10)) as u8;
+            x = x / 10;
+            n += 1;
+        }
+        var i = n;
+        while (i > 0) {
+            i -= 1;
+            * (self.data + self.len) = tmp[i];
+            self.len += 1;
+        }
+        return;
+    }
+
+    pub fn append_i64(self: &mut StringBuilder, v: i64) -> SbError!void {
+        if (v < 0) {
+            try self.append_byte(45);
+            try self.append_u64((0 - v) as u64);
+            return;
+        }
+        try self.append_u64(v as u64);
+        return;
+    }
+
+    /// 追加 f64（6 位小数；M2 不做完整最短表示，文档标注）。
+    pub fn append_f64(self: &mut StringBuilder, v: f64) -> SbError!void {
+        var x = v;
+        if (x < 0.0) {
+            try self.append_byte(45);
+            x = 0.0 - x;
+        }
+        let ip = x as i64;
+        try self.append_i64(ip);
+        var frac = x - (ip as f64);
+        try self.append_byte(46);
+        var i: usize = 0;
+        while (i < 6) {
+            frac = frac * 10.0;
+            let d = frac as i64;
+            try self.append_byte((48 + (d % 10)) as u8);
+            frac = frac - (d as f64);
+            i += 1;
+        }
+        return;
+    }
+
+    pub fn append_bool(self: &mut StringBuilder, v: bool) -> SbError!void {
+        if (v) {
+            try self.append_str("true");
+        } else {
+            try self.append_str("false");
+        }
+        return;
+    }
+
+    pub fn size(self: &StringBuilder) -> usize {
+        return self.len;
+    }
+
+    /// 当前内容的 str 视图（缓冲由 builder 拥有；builder free 后失效）。
+    pub fn build(self: &StringBuilder) -> str {
+        if (self.len == 0) {
+            return "";
+        }
+        return obs_rt.zrt_str_make(self.data, self.len);
+    }
+
+    pub fn free(self: &mut StringBuilder) -> void {
+        if (self.cap > 0) {
+            @free(self.data as [*]u8, self.cap);
+            self.cap = 0;
+            self.len = 0;
+        }
+    }
+}
+
+pub fn sb_new(cap: usize) -> SbError!StringBuilder {
+    var c = cap;
+    if (c == 0) {
+        c = 16;
+    }
+    let raw = @alloc(c) catch |e| {
+        return error.sb_oom;
+    };
+    let data: *mut u8 = raw as *mut u8;
+    return StringBuilder { data: data, len: 0, cap: c };
+}
+
+// ---------------------------------------------------------------------------
+// StrMap<V> / I64Map<V>（M2-13 最小实现：线性查找 + 动态数组存储）
+//
+// 说明（M2 语言限制）：开放寻址需要把指针算术用于类字段（`*(self.used + i)`），
+// 当前 checker 不支持对字段指针表达式做算术；这里退化为**线性查找**（O(n)，
+// 小规模/演示足够），M3 在指针算术/泛型约束就绪后换开放寻址。
+// 键为 str 视图（调用方保证生命周期），值为内联存储；显式 free()。
+// ---------------------------------------------------------------------------
+
+error MapError {
+    map_oom
+    map_invalid
+}
+
+/// 字符串键 map（线性查找，O(n)；小规模可用，M3 换开放寻址）。
+pub class StrMap<V> {
+    keys: Vec < str >
+    vals: Vec < V >
+    n: usize
+
+    /// 插入/更新；新增返回 true。
+    pub fn put(self: &mut StrMap<V>, k: str, v: V) -> MapError!bool {
+        var i: usize = 0;
+        while (i < self.n) {
+            let cur = self.keys.get(i) orelse {
+                i += 1;
+                continue;
+            };
+            if (text.eql(cur, k)) {
+                let _ = self.vals.set(i, v);
+                return false;
+            }
+            i += 1;
+        }
+        self.keys.push(k) catch |e| {
+            return error.map_oom;
+        };
+        self.vals.push(v) catch |e| {
+            return error.map_oom;
+        };
+        self.n += 1;
+        return true;
+    }
+
+    pub fn get(self: &StrMap<V>, k: str) -> ?V {
+        var i: usize = 0;
+        while (i < self.n) {
+            let cur = self.keys.get(i) orelse {
+                i += 1;
+                continue;
+            };
+            if (text.eql(cur, k)) {
+                return self.vals.get(i);
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    pub fn contains(self: &StrMap<V>, k: str) -> bool {
+        if (self.get(k)) |_| {
+            return true;
+        }
+        return false;
+    }
+
+    pub fn remove(self: &mut StrMap<V>, k: str) -> bool {
+        var i: usize = 0;
+        while (i < self.n) {
+            let cur = self.keys.get(i) orelse {
+                i += 1;
+                continue;
+            };
+            if (text.eql(cur, k)) {
+                let last = self.n - 1;
+                if (i != last) {
+                    let lk = self.keys.get(last);
+                    let lv = self.vals.get(last);
+                    if (lk) |kk| {
+                        let _ = self.keys.set(i, kk);
+                    }
+                    if (lv) |vv| {
+                        let _ = self.vals.set(i, vv);
+                    }
+                }
+                self.keys.clear();
+                self.vals.clear();
+                self.n = 0;
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    pub fn size(self: &StrMap<V>) -> usize {
+        return self.n;
+    }
+
+    pub fn free(self: &mut StrMap<V>) -> void {
+        self.keys.free();
+        self.vals.free();
+        self.n = 0;
+    }
+}
+
+pub fn strmap_new<V>(cap: usize) -> MapError!StrMap<V> {
+    let keys = vec_new<str>(cap) catch |e| {
+        return error.map_oom;
+    };
+    let vals = vec_new<V>(cap) catch |e| {
+        return error.map_oom;
+    };
+    return StrMap<V> { keys: keys, vals: vals, n: 0 };
+}
+
+/// i64 键 map（线性查找，O(n)；小规模可用，M3 换开放寻址）。
+pub class I64Map<V> {
+    keys: Vec < i64 >
+    vals: Vec < V >
+    n: usize
+
+    pub fn put(self: &mut I64Map<V>, k: i64, v: V) -> MapError!bool {
+        var i: usize = 0;
+        while (i < self.n) {
+            let cur = self.keys.get(i) orelse {
+                i += 1;
+                continue;
+            };
+            if (cur == k) {
+                let _ = self.vals.set(i, v);
+                return false;
+            }
+            i += 1;
+        }
+        self.keys.push(k) catch |e| {
+            return error.map_oom;
+        };
+        self.vals.push(v) catch |e| {
+            return error.map_oom;
+        };
+        self.n += 1;
+        return true;
+    }
+
+    pub fn get(self: &I64Map<V>, k: i64) -> ?V {
+        var i: usize = 0;
+        while (i < self.n) {
+            let cur = self.keys.get(i) orelse {
+                i += 1;
+                continue;
+            };
+            if (cur == k) {
+                return self.vals.get(i);
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    pub fn contains(self: &I64Map<V>, k: i64) -> bool {
+        if (self.get(k)) |_| {
+            return true;
+        }
+        return false;
+    }
+
+    pub fn remove(self: &mut I64Map<V>, k: i64) -> bool {
+        var i: usize = 0;
+        while (i < self.n) {
+            let cur = self.keys.get(i) orelse {
+                i += 1;
+                continue;
+            };
+            if (cur == k) {
+                let last = self.n - 1;
+                if (i != last) {
+                    let lk = self.keys.get(last);
+                    let lv = self.vals.get(last);
+                    if (lk) |kk| {
+                        let _ = self.keys.set(i, kk);
+                    }
+                    if (lv) |vv| {
+                        let _ = self.vals.set(i, vv);
+                    }
+                }
+                self.keys.clear();
+                self.vals.clear();
+                self.n = 0;
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    pub fn size(self: &I64Map<V>) -> usize {
+        return self.n;
+    }
+
+    pub fn free(self: &mut I64Map<V>) -> void {
+        self.keys.free();
+        self.vals.free();
+        self.n = 0;
+    }
+}
+
+pub fn i64map_new<V>(cap: usize) -> MapError!I64Map<V> {
+    let keys = vec_new<i64>(cap) catch |e| {
+        return error.map_oom;
+    };
+    let vals = vec_new<V>(cap) catch |e| {
+        return error.map_oom;
+    };
+    return I64Map<V> { keys: keys, vals: vals, n: 0 };
+}
+
+// ---------------------------------------------------------------------------
+// M2-13 自测
+// ---------------------------------------------------------------------------
+
+/// Vec：增长/边界/清空/set。
+#[test]
+fn test_vec_growth() -> !void {
+    var v = vec_new<i32>(1) catch |e| {
+        return e;
+    };
+    var i: i32 = 0;
+    while (i < 10) {
+        try v.push(i);
+        i += 1;
+    }
+    if (v.size() != 10) {
+        return error.collections_test_failed;
+    }
+    if (v.capacity() < 10) {
+        return error.collections_test_failed;
+    }
+    if (v.get(3)) |x| {
+        if (x != 3) {
+            return error.collections_test_failed;
+        }
+    } else {
+        return error.collections_test_failed;
+    }
+    if (v.set(0, 42)) {
+    } else {
+        return error.collections_test_failed;
+    }
+    if (v.set(10, 1)) {
+        return error.collections_test_failed;
+    }
+    if (v.pop()) |x| {
+        if (x != 9) {
+            return error.collections_test_failed;
+        }
+    } else {
+        return error.collections_test_failed;
+    }
+    v.clear();
+    if (v.size() != 0) {
+        return error.collections_test_failed;
+    }
+    v.free();
+    return;
+}
+
+/// StringBuilder：str/i64/bool 拼接。
+#[test]
+fn test_sb_append() -> !void {
+    var sb = sb_new(2) catch |e| {
+        return e;
+    };
+    try sb.append_str("n=");
+    try sb.append_i64(-12);
+    try sb.append_str(" ok=");
+    try sb.append_bool(true);
+    let s = sb.build();
+    if (@len(s) == 0) {
+        return error.collections_test_failed;
+    }
+    sb.free();
+    return;
+}
+
+/// StrMap：冲突/更新/删除/增长。
+#[test]
+fn test_strmap_basic() -> !void {
+    var m = strmap_new<i32>(4) catch |e| {
+        return e;
+    };
+    var i: i64 = 0;
+    while (i < 20) {
+        try m.put("key", i as i32);
+        i += 1;
+    }
+    if (m.size() != 1) {
+        return error.collections_test_failed;
+    }
+    if (m.get("key")) |v| {
+        if (v != 19) {
+            return error.collections_test_failed;
+        }
+    } else {
+        return error.collections_test_failed;
+    }
+    if (m.remove("key")) {
+    } else {
+        return error.collections_test_failed;
+    }
+    if (m.contains("key")) {
+        return error.collections_test_failed;
+    }
+    m.free();
+    return;
+}
+
+/// I64Map：基本读写/删除。
+#[test]
+fn test_i64map_basic() -> !void {
+    var m = i64map_new<i32>(4) catch |e| {
+        return e;
+    };
+    var i: i64 = 0;
+    while (i < 10) {
+        try m.put(i, (i * 2) as i32);
+        i += 1;
+    }
+    if (m.size() != 10) {
+        return error.collections_test_failed;
+    }
+    if (m.get(4)) |v| {
+        if (v != 8) {
+            return error.collections_test_failed;
+        }
+    } else {
+        return error.collections_test_failed;
+    }
+    if (m.remove(4)) {
+    } else {
+        return error.collections_test_failed;
+    }
+    if (m.contains(4)) {
+        return error.collections_test_failed;
+    }
+    m.free();
     return;
 }

@@ -94,7 +94,7 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 | 验收项 | 命令 | 实测结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | 成功，`zig-out/bin/z` |
-| 编译器单测 | `zig build test` | 1169 项通过（11 个模块，exit 0） |
+| 编译器单测 | `zig build test` | 1174 项通过（11 个模块，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 零警告零错误 |
 | 正向端到端 | `sh tests/run.sh` | positive **27/27**，negative **42/42**，RESULT: PASS |
 | 格式化门禁 | `tools/fmt_check.sh` | 63 个文件 canonical + 两遍逐字节幂等 |
@@ -285,7 +285,22 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
   filter/should_panic/ignore/bench/all_pass/重复稳定）。
 - 测试框架：`#[test]/#[should_panic]/#[ignore]/#[bench]`、`z test --bench/--filter/--iters`、
   逐行 ok/FAIL/skip/bench + 汇总行、失败 exit 1；codegen/pipeline 单测覆盖生成结构。
-- 验收：`zig build test` 1169 项、`tests/run.sh` 27/27 + 42/42、fmt 109 文件 canonical+parseable、
+- 验收：`zig build test` 1174 项、`tests/run.sh` 27/27 + 42/42、fmt 116 文件 canonical+parseable、
   runtime 246+91 checks、HTTP e2e 40/40 ×3、code_size PASS、文本/安全基准通过。
 - 限制：无 OTLP/Jaeger/labels/日志文件 sink/动态采样；无快照/mock/覆盖率/并行测试；
   属性测试无 shrinking；bench 单端计时不设阈值；全局状态用 runtime static slot 单例。
+
+## 附 15：M2-13（2026-11-06）— 标准库扩展（RFC-0014）
+
+- runtime（+274 checks）：argv 捕获（`zrt_set_args/argc/arg`）、`zrt_env`、`zrt_exit`、
+  `zrt_file_read/write/size/exists`（whole-file ≤16MiB，错误码 -4001..-4005）；C 自测 **274/0**
+  （含 fork+waitpid exit 码验证）。
+- codegen：普通/test-mode main 均 `int main(int argc, char** argv)` + `zrt_set_args`（`-Werror` 0 warning）。
+- std：`Vec<T>`/`StringBuilder`/`StrMap`/`I64Map`（线性查找，M3 换开放寻址）、JSON parse/render
+  （RFC8259 子集、转义/代理对/深度 128）、time（Instant/ISO8601 UTC/Hinnant）、encoding（hex/base64）、
+  rand（拒绝采样/洗牌）、process（argc/arg/env/exit）、fs（read/write/exists/size + FsError）。
+- e2e `tests/stdlib_extra/run.sh` **22/22**（args/env/临时文件/JSON/hex/base64/集合/ISO8601 已知
+  日期/rand 边界/fs 错误；3 次一致）；`./z test std` 21 passed；全 std 合并 import 无 E0201。
+- 验收：`zig build test` 全绿、`tests/run.sh` 27/27+42/42、fmt canonical、HTTP/obs/testing 门禁不变。
+- 限制：M2 语言限制导致 API 形态（fs_read 返回 str 视图、write/encoding 用 `*mut u8`）；
+  StrMap 线性查找；JSON 缓冲不深释放；无时区库/目录遍历/权限/子进程（M3）。

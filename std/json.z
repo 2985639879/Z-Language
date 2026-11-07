@@ -1,0 +1,766 @@
+#![unsafe]
+
+//! Z M2-13 标准库：JSON（RFC-0014 / RFC 8259 子集）。
+//!
+//! * `Json` 为 tag 结构体（null/bool/i64/f64/str/array/object）；数组/对象用
+//!   `std.collections.Vec` 存储（堆缓冲、显式拥有）；
+//! * `json_parse(text) -> JsonError!Json`：RFC 8259 基本子集——字符串转义（含
+//!   `\uXXXX` → UTF-8）、数字（整数 i64 / 小数 f64）、true/false/null、数组/对象、
+//!   深度限制 128、尾随内容报错；
+//! * `json_render(j) -> JsonError!str`：紧凑输出（字符串转义；返回 builder 缓冲视图）；
+//! * 访问器：`json_get/json_at/json_as_i64/json_as_f64/json_as_str/json_as_bool`。
+//!
+//! 限制（M2）：内部 @alloc/Vec 暂不深释放（M3 配 arena/显式 Drop）、无任意精度数字、
+//! 无注释/NaN、不校验重复键、f64 渲染为 6 位小数（M3 换最短表示）。
+
+import std.collections;
+import std.obs_rt;
+
+/// JSON 值 tag 常量。
+pub const JSON_NULL: i32 = 0;
+pub const JSON_BOOL: i32 = 1;
+pub const JSON_INT: i32 = 2;
+pub const JSON_FLOAT: i32 = 3;
+pub const JSON_STR: i32 = 4;
+pub const JSON_ARRAY: i32 = 5;
+pub const JSON_OBJECT: i32 = 6;
+
+/// 解析深度上限（RFC-0014）。
+pub const JSON_MAX_DEPTH: usize = 128;
+
+error JsonError {
+    json_syntax
+    json_depth
+    json_oom
+    json_trailing
+}
+
+/// JSON 值（tag 结构体；array/object 由 Vec 拥有）。
+pub struct Json {
+    tag: i32
+    b: bool
+    i: i64
+    f: f64
+    s: str
+    arr: Vec < Json >
+    okeys: Vec < str >
+    ovals: Vec<Json>
+}
+
+fn json_empty_vec<T>() -> Vec<T> {
+    return Vec<T> { data: (0 as usize) as *mut u8, len: 0, cap: 0 };
+}
+
+fn json_null() -> Json {
+    return Json {
+        tag: JSON_NULL,
+        b: false,
+        i: 0,
+        f: 0.0,
+        s: "",
+        arr: json_empty_vec<Json>(),
+        okeys: json_empty_vec<str>(),
+        ovals: json_empty_vec<Json>(),
+    };
+}
+
+fn json_parse_i64(s: str) -> i64 {
+    let n = @len(s);
+    var i: usize = 0;
+    var neg = false;
+    if (i < n and s[i] == 45) {
+        neg = true;
+        i += 1;
+    }
+    var v: i64 = 0;
+    while (i < n) {
+        let c = s[i];
+        if (c >= 48 and c <= 57) {
+            v = v * 10 + ((c - 48) as i64);
+        }
+        i += 1;
+    }
+    if (neg) {
+        return 0 - v;
+    }
+    return v;
+}
+
+fn json_parse_f64(s: str) -> f64 {
+    let n = @len(s);
+    var i: usize = 0;
+    var neg = false;
+    if (i < n and s[i] == 45) {
+        neg = true;
+        i += 1;
+    }
+    var v: f64 = 0.0;
+    while (i < n) {
+        let c = s[i];
+        if (c >= 48 and c <= 57) {
+            v = v * 10.0 + ((c - 48) as f64);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if (i < n and s[i] == 46) {
+        i += 1;
+        var scale = 0.1;
+        while (i < n) {
+            let c = s[i];
+            if (c >= 48 and c <= 57) {
+                v = v + ((c - 48) as f64) * scale;
+                scale = scale * 0.1;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    var exp: i64 = 0;
+    if (i < n and (s[i] == 101 or s[i] == 69)) {
+        i += 1;
+        var eneg = false;
+        if (i < n and (s[i] == 43 or s[i] == 45)) {
+            eneg = s[i] == 45;
+            i += 1;
+        }
+        while (i < n) {
+            let c = s[i];
+            if (c >= 48 and c <= 57) {
+                exp = exp * 10 + ((c - 48) as i64);
+            }
+            i += 1;
+        }
+        if (eneg) {
+            exp = 0 - exp;
+        }
+    }
+    while (exp > 0) {
+        v = v * 10.0;
+        exp -= 1;
+    }
+    while (exp < 0) {
+        v = v / 10.0;
+        exp += 1;
+    }
+    if (neg) {
+        return 0.0 - v;
+    }
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// 解析器（递归下降；Vec 存储数组/对象）
+// ---------------------------------------------------------------------------
+
+class JsonParser {
+    text: str
+    pos: usize
+    depth: usize
+
+    fn peek(self: &JsonParser) -> u8 {
+        if (self.pos >= @len(self.text)) {
+            return 0;
+        }
+        return self.text[self.pos];
+    }
+
+    fn skip_ws(self: &mut JsonParser) -> void {
+        while (self.pos < @len(self.text)) {
+            let c = self.text[self.pos];
+            if (c == 32 or c == 9 or c == 10 or c == 13) {
+                self.pos += 1;
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn expect_byte(self: &mut JsonParser, c: u8) -> JsonError!void {
+        if (self.peek() != c) {
+            return error.json_syntax;
+        }
+        self.pos += 1;
+        return;
+    }
+
+    fn expect_word(self: &mut JsonParser, w: str) -> JsonError!void {
+        let n = @len(w);
+        var i: usize = 0;
+        while (i < n) {
+            if (self.pos + i >= @len(self.text)) {
+                return error.json_syntax;
+            }
+            if (self.text[self.pos + i] != w[i]) {
+                return error.json_syntax;
+            }
+            i += 1;
+        }
+        self.pos += n;
+        return;
+    }
+
+    fn parse_value(self: &mut JsonParser) -> JsonError!Json {
+        self.skip_ws();
+        if (self.pos >= @len(self.text)) {
+            return error.json_syntax;
+        }
+        let c = self.text[self.pos];
+        if (c == 123) {
+            return self.parse_object();
+        }
+        if (c == 91) {
+            return self.parse_array();
+        }
+        if (c == 34) {
+            let s = try self.parse_string();
+            var j = json_null();
+            j.tag = JSON_STR;
+            j.s = s;
+            return j;
+        }
+        if (c == 116) {
+            try self.expect_word("true");
+            var j = json_null();
+            j.tag = JSON_BOOL;
+            j.b = true;
+            return j;
+        }
+        if (c == 102) {
+            try self.expect_word("false");
+            var j = json_null();
+            j.tag = JSON_BOOL;
+            j.b = false;
+            return j;
+        }
+        if (c == 110) {
+            try self.expect_word("null");
+            return json_null();
+        }
+        if (c == 45 or (c >= 48 and c <= 57)) {
+            return self.parse_number();
+        }
+        return error.json_syntax;
+    }
+
+    fn parse_number(self: &mut JsonParser) -> JsonError!Json {
+        let start = self.pos;
+        var is_float = false;
+        if (self.text[self.pos] == 45) {
+            self.pos += 1;
+        }
+        while (self.pos < @len(self.text)) {
+            let c = self.text[self.pos];
+            if (c >= 48 and c <= 57) {
+                self.pos += 1;
+            } else if (c == 46 or c == 101 or c == 69 or c == 43 or c == 45) {
+                if (c == 46 or c == 101 or c == 69) {
+                    is_float = true;
+                }
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let tok = self.text[start..self.pos];
+        var j = json_null();
+        if (is_float) {
+            j.tag = JSON_FLOAT;
+            j.f = json_parse_f64(tok);
+        } else {
+            j.tag = JSON_INT;
+            j.i = json_parse_i64(tok);
+        }
+        return j;
+    }
+
+    fn parse_hex4(self: &mut JsonParser) -> JsonError!u32 {
+        if (self.pos + 4 > @len(self.text)) {
+            return error.json_syntax;
+        }
+        var v: u32 = 0;
+        var i: usize = 0;
+        while (i < 4) {
+            let c = self.text[self.pos + i];
+            var d: i32 = -1;
+            if (c >= 48 and c <= 57) {
+                d = (c - 48) as i32;
+            } else if (c >= 97 and c <= 102) {
+                d = (c - 97 + 10) as i32;
+            } else if (c >= 65 and c <= 70) {
+                d = (c - 65 + 10) as i32;
+            }
+            if (d < 0) {
+                return error.json_syntax;
+            }
+            v = (v << 4) |(d as u32);
+            i += 1;
+        }
+        self.pos += 4;
+        return v;
+    }
+
+    fn parse_string(self: &mut JsonParser) -> JsonError!str {
+        try self.expect_byte(34);
+        let max = @len(self.text) - self.pos + 1;
+        let raw = @alloc(max) catch| e | {
+            return error.json_oom;
+        };
+        var buf: *mut u8 = raw as *mut u8;
+        var n: usize = 0;
+        while (self.pos < @len(self.text)) {
+            let c = self.text[self.pos];
+            if (c == 34) {
+                self.pos += 1;
+                return obs_rt.zrt_str_make(buf, n);
+            }
+            if (c == 92) {
+                self.pos += 1;
+                if (self.pos >= @len(self.text)) {
+                    return error.json_syntax;
+                }
+                let e = self.text[self.pos];
+                self.pos += 1;
+                if (e == 110) {
+                    *(buf + n) = 10;
+                    n += 1;
+                } else if (e == 116) {
+                    *(buf + n) = 9;
+                    n += 1;
+                } else if (e == 114) {
+                    *(buf + n) = 13;
+                    n += 1;
+                } else if (e == 34) {
+                    *(buf + n) = 34;
+                    n += 1;
+                } else if (e == 92) {
+                    *(buf + n) = 92;
+                    n += 1;
+                } else if (e == 47) {
+                    *(buf + n) = 47;
+                    n += 1;
+                } else if (e == 98) {
+                    *(buf + n) = 8;
+                    n += 1;
+                } else if (e == 102) {
+                    *(buf + n) = 12;
+                    n += 1;
+                } else if (e == 117) {
+                    let cp = try self.parse_hex4();
+                    var hi = cp;
+                    if (cp >= 0xD800 and cp <= 0xDBFF) {
+                        if (self.pos + 2 <= @len(self.text) and self.text[self.pos] == 92 and
+                            self.text[self.pos + 1] == 117) {
+                            self.pos += 2;
+                            let lo = try self.parse_hex4();
+                            hi = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        }
+                    }
+                    if (hi >= 0x10000) {
+                        *(buf + n) = (0xF0 + ((hi >> 18) & 7)) as u8;
+                        * (buf + n + 1) = (0x80 + ((hi >> 12) & 63)) as u8;
+                        * (buf + n + 2) = (0x80 + ((hi >> 6) & 63)) as u8;
+                        * (buf + n + 3) = (0x80 + (hi & 63)) as u8;
+                        n += 4;
+                    } else if (hi >= 0x800) {
+                        *(buf + n) = (0xE0 + ((hi >> 12) & 15)) as u8;
+                        * (buf + n + 1) = (0x80 + ((hi >> 6) & 63)) as u8;
+                        * (buf + n + 2) = (0x80 + (hi & 63)) as u8;
+                        n += 3;
+                    } else if (hi >= 0x80) {
+                        *(buf + n) = (0xC0 + ((hi >> 6) & 31)) as u8;
+                        * (buf + n + 1) = (0x80 + (hi & 63)) as u8;
+                        n += 2;
+                    } else {
+                        *(buf + n) = hi as u8;
+                        n += 1;
+                    }
+                } else {
+                    return error.json_syntax;
+                }
+            } else if (c < 32) {
+                return error.json_syntax;
+            } else {
+                *(buf + n) = c;
+                n += 1;
+                self.pos += 1;
+            }
+        }
+        return error.json_syntax;
+    }
+
+    fn parse_array(self: &mut JsonParser) -> JsonError!Json {
+        try self.expect_byte(91);
+        self.depth += 1;
+        if (self.depth > JSON_MAX_DEPTH) {
+            return error.json_depth;
+        }
+        var arr = vec_new<Json>(4) catch |e| {
+            return error.json_oom;
+        };
+        var first = true;
+        while (true) {
+            self.skip_ws();
+            if (self.peek() == 93) {
+                self.pos += 1;
+                break;
+            } else {
+                if (first) {
+                    first = false;
+                }
+                let v = try self.parse_value();
+                arr.push(v) catch |e| {
+                    return error.json_oom;
+                };
+                self.skip_ws();
+                let c = self.peek();
+                if (c == 44) {
+                    self.pos += 1;
+                } else if (c == 93) {
+                    self.pos += 1;
+                    break;
+                } else {
+                    return error.json_syntax;
+                }
+            }
+        }
+        self.depth -= 1;
+        var j = json_null();
+        j.tag = JSON_ARRAY;
+        j.arr = arr;
+        return j;
+    }
+
+    fn parse_object(self: &mut JsonParser) -> JsonError!Json {
+        try self.expect_byte(123);
+        self.depth += 1;
+        if (self.depth > JSON_MAX_DEPTH) {
+            return error.json_depth;
+        }
+        var keys = vec_new<str>(4) catch |e| {
+            return error.json_oom;
+        };
+        var vals = vec_new<Json>(4) catch |e| {
+            return error.json_oom;
+        };
+        while (true) {
+            self.skip_ws();
+            if (self.peek() == 125) {
+                self.pos += 1;
+                break;
+            } else {
+                let k = try self.parse_string();
+                self.skip_ws();
+                try self.expect_byte(58);
+                let v = try self.parse_value();
+                keys.push(k) catch |e| {
+                    return error.json_oom;
+                };
+                vals.push(v) catch |e| {
+                    return error.json_oom;
+                };
+                self.skip_ws();
+                let c = self.peek();
+                if (c == 44) {
+                    self.pos += 1;
+                } else if (c == 125) {
+                    self.pos += 1;
+                    break;
+                } else {
+                    return error.json_syntax;
+                }
+            }
+        }
+        self.depth -= 1;
+        var j = json_null();
+        j.tag = JSON_OBJECT;
+        j.okeys = keys;
+        j.ovals = vals;
+        return j;
+    }
+}
+
+/// 解析 JSON 文本（RFC 8259 子集；深度 ≤128；尾随非空白内容报错）。
+pub fn json_parse(text: str) -> JsonError!Json {
+    var p = JsonParser { text: text, pos: 0, depth: 0 };
+    let v = try p.parse_value();
+    p.skip_ws();
+    if (p.pos != @len(text)) {
+        return error.json_trailing;
+    }
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// 渲染
+// ---------------------------------------------------------------------------
+
+class JsonRenderer {
+    sb: StringBuilder
+
+    fn render(self: &mut JsonRenderer, j: &Json) -> JsonError!void {
+        if (j.tag == JSON_NULL) {
+            self.sb.append_str("null") catch |e| {
+                return error.json_oom;
+            };
+            return;
+        }
+        if (j.tag == JSON_BOOL) {
+            self.sb.append_bool(j.b) catch |e| {
+                return error.json_oom;
+            };
+            return;
+        }
+        if (j.tag == JSON_INT) {
+            self.sb.append_i64(j.i) catch |e| {
+                return error.json_oom;
+            };
+            return;
+        }
+        if (j.tag == JSON_FLOAT) {
+            self.sb.append_f64(j.f) catch |e| {
+                return error.json_oom;
+            };
+            return;
+        }
+        if (j.tag == JSON_STR) {
+            self.sb.append_byte(34) catch |e| {
+                return error.json_oom;
+            };
+            let strv = j.s;
+            let sn = @len(strv);
+            var si: usize = 0;
+            while (si < sn) {
+                let c = strv[si];
+                if (c == 34 or c == 92) {
+                    self.sb.append_byte(92) catch |e| {
+                        return error.json_oom;
+                    };
+                    self.sb.append_byte(c) catch |e| {
+                        return error.json_oom;
+                    };
+                } else if (c == 10) {
+                    self.sb.append_str("\\n") catch |e| {
+                        return error.json_oom;
+                    };
+                } else if (c == 9) {
+                    self.sb.append_str("\\t") catch |e| {
+                        return error.json_oom;
+                    };
+                } else {
+                    self.sb.append_byte(c) catch |e| {
+                        return error.json_oom;
+                    };
+                }
+                si += 1;
+            }
+            self.sb.append_byte(34) catch |e| {
+                return error.json_oom;
+            };
+            return;
+        }
+        if (j.tag == JSON_ARRAY) {
+            self.sb.append_byte(91) catch |e| {
+                return error.json_oom;
+            };
+            let an = j.arr.size();
+            var ai: usize = 0;
+            while (ai < an) {
+                if (ai > 0) {
+                    self.sb.append_byte(44) catch |e| {
+                        return error.json_oom;
+                    };
+                }
+                let item = j.arr.get(ai) orelse {
+                    return error.json_syntax;
+                };
+                try self.render(&item);
+                ai += 1;
+            }
+            self.sb.append_byte(93) catch |e| {
+                return error.json_oom;
+            };
+            return;
+        }
+        if (j.tag == JSON_OBJECT) {
+            self.sb.append_byte(123) catch |e| {
+                return error.json_oom;
+            };
+            let on = j.okeys.size();
+            var oi: usize = 0;
+            while (oi < on) {
+                if (oi > 0) {
+                    self.sb.append_byte(44) catch |e| {
+                        return error.json_oom;
+                    };
+                }
+                let k = j.okeys.get(oi) orelse {
+                    return error.json_syntax;
+                };
+                var kj = json_null();
+                kj.tag = JSON_STR;
+                kj.s = k;
+                try self.render(&kj);
+                self.sb.append_byte(58) catch |e| {
+                    return error.json_oom;
+                };
+                let v = j.ovals.get(oi) orelse {
+                    return error.json_syntax;
+                };
+                try self.render(&v);
+                oi += 1;
+            }
+            self.sb.append_byte(125) catch |e| {
+                return error.json_oom;
+            };
+            return;
+        }
+        return error.json_syntax;
+    }
+}
+
+/// 紧凑渲染（返回内部 builder 缓冲视图；M2 不释放）。
+pub fn json_render(j: &Json) -> JsonError!str {
+    var sb = sb_new(64) catch |e| {
+        return error.json_oom;
+    };
+    var r = JsonRenderer { sb: sb };
+    try r.render(j);
+    let out = r.sb.build();
+    return out;
+}
+
+/// 对象取键（非对象/缺失 null）。
+pub fn json_get(j: &Json, key: str) -> ?Json {
+    if (j.tag != JSON_OBJECT) {
+        return null;
+    }
+    let n = j.okeys.size();
+    var i: usize = 0;
+    while (i < n) {
+        let k = j.okeys.get(i) orelse {
+            return null;
+        };
+        if (@len(k) == @len(key)) {
+            var same = true;
+            let kn = @len(k);
+            var t: usize = 0;
+            while (t < kn) {
+                if (k[t] != key[t]) {
+                    same = false;
+                }
+                t += 1;
+            }
+            if (same) {
+                return j.ovals.get(i);
+            }
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// 数组取下标（非数组/越界 null）。
+pub fn json_at(j: &Json, i: usize) -> ?Json {
+    if (j.tag != JSON_ARRAY) {
+        return null;
+    }
+    return j.arr.get(i);
+}
+
+pub fn json_as_i64(j: &Json) -> ?i64 {
+    if (j.tag == JSON_INT) {
+        return j.i;
+    }
+    return null;
+}
+
+pub fn json_as_f64(j: &Json) -> ?f64 {
+    if (j.tag == JSON_FLOAT) {
+        return j.f;
+    }
+    if (j.tag == JSON_INT) {
+        return j.i as f64;
+    }
+    return null;
+}
+
+pub fn json_as_str(j: &Json) -> ?str {
+    if (j.tag == JSON_STR) {
+        return j.s;
+    }
+    return null;
+}
+
+pub fn json_as_bool(j: &Json) -> ?bool {
+    if (j.tag == JSON_BOOL) {
+        return j.b;
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// 自测
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_json_parse_render() -> !void {
+    let text = "{\"a\":1,\"b\":[true,null,\"x\"],\"c\":-2.5}";
+    let j = json_parse(text) catch |e| {
+        return e;
+    };
+    if (j.tag != JSON_OBJECT) {
+        return error.json_test_parse_failed;
+    }
+    let a = json_get(&j, "a") orelse {
+        return error.json_test_parse_failed;
+    };
+    if (json_as_i64(&a)) |v| {
+        if (v != 1) {
+            return error.json_test_parse_failed;
+        }
+    } else {
+        return error.json_test_parse_failed;
+    }
+    let b = json_get(&j, "b") orelse {
+        return error.json_test_parse_failed;
+    };
+    let b0 = json_at(&b, 0) orelse {
+        return error.json_test_parse_failed;
+    };
+    if (json_as_bool(&b0)) |bb| {
+        if (bb) {
+        } else {
+            return error.json_test_parse_failed;
+        }
+    } else {
+        return error.json_test_parse_failed;
+    }
+    let rendered = json_render(&j) catch |e| {
+        return e;
+    };
+    if (@len(rendered) == 0) {
+        return error.json_test_parse_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_json_escape_and_errors() -> !void {
+    let j = json_parse("\"a\\u00e9b\"") catch |e| {
+        return e;
+    };
+    if (json_as_str(&j)) |s| {
+        if (@len(s) != 4) {
+            return error.json_test_escape_failed;
+        }
+    } else {
+        return error.json_test_escape_failed;
+    }
+    let _t = json_parse("{\"a\":1} trailing") catch |e| {
+        return;
+    };
+    return error.json_test_trailing_failed;
+}

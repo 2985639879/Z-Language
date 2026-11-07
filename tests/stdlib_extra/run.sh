@@ -1,0 +1,86 @@
+#!/bin/sh
+# M2-13 stdlib 扩展 e2e（RFC-0014）：args/env/文件/JSON/编码/集合/时间/随机。
+#
+#   bash tests/stdlib_extra/run.sh
+#
+# 构建 program.z，传 args + 设置 env，运行 3 次对比输出一致，并断言关键输出行；
+# 覆盖 fs 不存在错误路径。仅本地文件操作；失败/bocked 不伪造结果。
+
+set -u
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd) || exit 2
+cd "$ROOT" || exit 2
+export PATH="$ROOT/.toolchain/bin:$PATH"
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/z-stdlib-extra.XXXXXX") || exit 2
+trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+BIN="$TMP/program"
+DATA="$TMP/data.txt"
+MISSING="$TMP/missing.txt"
+
+echo "== Z stdlib extra e2e (RFC-0014) =="
+
+if ! ./z build tests/stdlib_extra/program.z -o "$BIN" >"$TMP/build.log" 2>&1; then
+    echo "stdlib_extra tests: BLOCKED (build failed; see below)"
+    tail -20 "$TMP/build.log"
+    exit 2
+fi
+
+pass=0
+fail=0
+ok() { pass=$((pass + 1)); echo "ok   $1"; }
+bad() { fail=$((fail + 1)); echo "FAIL $1"; [ $# -ge 2 ] && [ -n "$2" ] && printf '%s\n' "$2" | sed 's/^/     /' | tail -10; }
+
+prev=""
+stable=1
+for i in 1 2 3; do
+    out="$TMP/out.$i"
+    if ! Z_EXTRA=envvalue "$BIN" hello "$DATA" "$MISSING" >"$out" 2>"$TMP/err.$i"; then
+        bad "run #$i" "nonzero exit
+$(tail -10 "$TMP/err.$i")"
+        continue
+    fi
+    if [ -n "$prev" ] && ! cmp -s "$prev" "$out"; then
+        stable=0
+        bad "run #$i output differs from previous"
+    fi
+    prev="$out"
+done
+[ "$stable" -eq 1 ] && ok "3x runs produce identical output" || true
+
+out="$TMP/out.1"
+need() {
+    name=$1
+    pat=$2
+    if grep -qF -- "$pat" "$out" 2>/dev/null; then
+        ok "$name"
+    else
+        bad "$name" "missing '$pat' in output:
+$(cat "$out" 2>/dev/null | head -30)"
+    fi
+}
+need "argc >= 1" "argc_ge1=true"
+need "argv[1] passed" "arg1=hello"
+need "env passed" "env=envvalue"
+need "fs exists" "fs_exists=true"
+need "fs read back" "fs_read=z-m2-13"
+need "fs size" "fs_size=8"
+need "fs missing -> not_found" "fs_missing=not_found"
+need "JSON parse field" "json_a=1"
+need "JSON render" 'json_render={"a":1,"b":["x",true],"c":-2.500000}'
+need "hex encode" "hex=6869"
+need "hex decode" "hexd=hi"
+need "base64 encode" "b64=aGk="
+need "base64 decode" "b64d=hi"
+need "Vec len" "vec_len=5"
+need "StrMap get" "map_k=9"
+need "StringBuilder" "sb=m2-13"
+need "ISO8601 epoch" "epoch=1970-01-01T00:00:00Z"
+need "ISO8601 known" "known_date=2023-11-14T22:13:20Z"
+need "rand_below bounds" "rand_below_ok=true"
+need "rand_i64 bounds" "rand_range_ok=true"
+need "final marker" "stdlib_extra_ok"
+
+echo
+echo "stdlib_extra tests: $pass passed, $fail failed"
+[ "$fail" -eq 0 ] || exit 1
+exit 0

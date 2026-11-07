@@ -56,6 +56,9 @@ jobs:
       - name: Testing framework end-to-end (§19.1)
         run: bash tests/testing/run.sh
 
+      - name: Standard library extension end-to-end (§14.1)
+        run: bash tests/stdlib_extra/run.sh
+
       - name: Text search benchmark report (§8.2 gate)
         run: bash benchmarks/text_search/run.sh
 

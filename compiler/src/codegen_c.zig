@@ -4509,8 +4509,11 @@ const Self = struct {
     fn zeroInitText(self: *Self, ty: Ty) []const u8 {
         _ = self;
         return switch (ty) {
-            .void, .bool_, .char_, .int, .float, .str, .many_ptr, .ptr, .raw_ptr, .func, .error_code, .null_ty, .unknown => "0",
-            .slice, .array, .optional, .error_union, .named => "{0}",
+            // Aggregates (str/slice/array/optional/error-union/named) need brace
+            // initialization for their payload field: `.val = 0` on a zstr would
+            // trigger -Wmissing-field-initializers / -Wmissing-braces.
+            .slice, .array, .str, .optional, .error_union, .named => "{0}",
+            .void, .bool_, .char_, .int, .float, .many_ptr, .ptr, .raw_ptr, .func, .error_code, .null_ty, .unknown => "0",
         };
     }
 
@@ -6069,7 +6072,10 @@ const Self = struct {
         try self.emitErrorRegistration(w);
         const reg = self.error_list.items.len != 0;
         if (self.opts.test_mode) {
-            try w.writeAll("int main(void) {\n");
+            // RFC-0014: capture process args for std.process (`zrt_set_args`).
+            try w.writeAll("void zrt_set_args(int argc, char **argv);\n");
+            try w.writeAll("int main(int argc, char **argv) {\n");
+            try w.writeAll("  zrt_set_args(argc, argv);\n");
             if (reg) try w.writeAll("  zrt_register_errors(z_error_table, sizeof(z_error_table) / sizeof(z_error_table[0]));\n");
             if (self.opts.test_bench) {
                 try w.writeAll("  int z_failed = 0;\n  int z_benches = 0;\n");
@@ -6170,7 +6176,9 @@ const Self = struct {
         const main_fn = self.findMainFn() orelse {
             return self.cgErr("E0901", .{}, "codegen: no entry point `fn main` in the compilation unit", .{});
         };
-        try w.writeAll("int main(int argc, char **argv) {\n  (void)argc;\n  (void)argv;\n");
+        // RFC-0014: capture process args for std.process (`zrt_set_args`).
+        try w.writeAll("void zrt_set_args(int argc, char **argv);\n");
+        try w.writeAll("int main(int argc, char **argv) {\n  zrt_set_args(argc, argv);\n");
         if (reg) try w.writeAll("  zrt_register_errors(z_error_table, sizeof(z_error_table) / sizeof(z_error_table[0]));\n");
         switch (main_fn.ret) {
             .void => try w.print("  {s}();\n", .{main_fn.c_name}),
@@ -6638,14 +6646,20 @@ const TestBuilder = struct {
     /// Compile+run the generated C together with extra C translation units
     /// (used for extern-callback ABI tests, RFC-0011).
     fn compileRunFiles(self: *TestBuilder, c_source: []const u8, expected_stdout: []const u8, extra_sources: []const []const u8) !void {
-        try self.compileRunFilesExpect(c_source, expected_stdout, extra_sources, 0);
+        try self.compileRunFilesExpect(c_source, expected_stdout, extra_sources, 0, &.{});
     }
 
     fn compileRunExpect(self: *TestBuilder, c_source: []const u8, expected_stdout: []const u8, expected_exit: u8) !void {
-        try self.compileRunFilesExpect(c_source, expected_stdout, &.{}, expected_exit);
+        try self.compileRunFilesExpect(c_source, expected_stdout, &.{}, expected_exit, &.{});
     }
 
-    fn compileRunFilesExpect(self: *TestBuilder, c_source: []const u8, expected_stdout: []const u8, extra_sources: []const []const u8, expected_exit: u8) !void {
+    /// Compile+run the generated C and execute it with extra process argv
+    /// (RFC-0014 argv capture tests).
+    fn compileRunWithArgs(self: *TestBuilder, c_source: []const u8, expected_stdout: []const u8, run_args: []const []const u8) !void {
+        try self.compileRunFilesExpect(c_source, expected_stdout, &.{}, 0, run_args);
+    }
+
+    fn compileRunFilesExpect(self: *TestBuilder, c_source: []const u8, expected_stdout: []const u8, extra_sources: []const []const u8, expected_exit: u8, run_args: []const []const u8) !void {
         std.fs.cwd().access("runtime/zrt.c", .{}) catch return error.SkipZigTest;
         const zig = self.findZig() orelse return error.SkipZigTest;
         const stamp = std.time.nanoTimestamp();
@@ -6685,9 +6699,12 @@ const TestBuilder = struct {
             },
             else => return error.TestUnexpectedResult,
         }
+        var run_argv = std.ArrayList([]const u8).init(self.alloc);
+        try run_argv.append(exe_path);
+        try run_argv.appendSlice(run_args);
         const run = try std.process.Child.run(.{
             .allocator = self.alloc,
-            .argv = &[_][]const u8{exe_path},
+            .argv = run_argv.items,
             .max_output_bytes = 16 * 1024 * 1024,
         });
         switch (run.term) {
@@ -8790,6 +8807,9 @@ test "codegen: RFC-0013 test-mode — should_panic/ignore/bench/filter/summary s
     });
 
     const c_test = try t.emitTestProgram(f, null, false, 1000);
+    // RFC-0014: test-mode main also captures argv.
+    try testing.expect(std.mem.indexOf(u8, c_test, "int main(int argc, char **argv)") != null);
+    try testing.expect(std.mem.indexOf(u8, c_test, "zrt_set_args(argc, argv);") != null);
     try testing.expect(std.mem.indexOf(u8, c_test, "int z_passed = 0;") != null);
     try testing.expect(std.mem.indexOf(u8, c_test, "expected error") != null);
     try testing.expect(std.mem.indexOf(u8, c_test, "should_panic requires a fallible return type") != null);
@@ -8831,4 +8851,71 @@ test "codegen: RFC-0013 test-mode — should_panic/ignore/bench/filter/summary s
     const c_fail = try t.emitTestProgram(fail_file, null, false, 1000);
     try t.compileRunExpect(c_fail,
         "ok   pass_one\nFAIL panic_bad (should_panic requires a fallible return type)\nFAIL fail_test (error boom)\ntest: 1 passed, 2 failed, 0 skipped\n", 1);
+}
+
+
+test "codegen: RFC-0014 main captures argv via zrt_set_args (ordinary + test mode)" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    {
+        const hdr = std.fs.cwd().readFileAlloc(t.alloc, "runtime/zrt.h", 4 * 1024 * 1024) catch return error.SkipZigTest;
+        if (std.mem.indexOf(u8, hdr, "zrt_set_args") == null) return error.SkipZigTest;
+    }
+    const argc_fn = t.fnDeclPtr("zrt_argc", &[_]ast.Param{}, t.namedTy("usize"),
+        t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    argc_fn.is_extern = true;
+    argc_fn.body = null;
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")), t.block(&[_]*ast.Stmt{
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.ident("zrt_argc"), &[_]*ast.Expr{}), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+    }, null), &[_][]const u8{});
+    const f = t.file(&[_]ast.Item{
+        .{ .fn_decl = argc_fn },
+        .{ .fn_decl = main },
+    });
+    const c = try t.emitProgram(f);
+    try testing.expect(std.mem.indexOf(u8, c, "void zrt_set_args(int argc, char **argv);") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "int main(int argc, char **argv)") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "  zrt_set_args(argc, argv);") != null);
+    // argv[0] is the program path; three explicit args -> argc == 4.
+    try t.compileRunWithArgs(c, "4\n", &[_][]const u8{ "alpha", "beta", "gamma" });
+}
+
+
+test "codegen: E!T error returns zero-initialize aggregate payloads (.val = {0}) without C warnings" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const i32t = t.namedTy("i32");
+    const str_err = t.errUnionTy(t.namedTy("str"));
+    const opt_err = t.errUnionTy(t.optionalTy(i32t));
+    const arr_err = t.errUnionTy(t.arrayTy(4, i32t));
+    const p_err = t.errUnionTy(t.namedTy("P"));
+    const point = t.structDecl("P", &[_]ast.FieldDecl{
+        .{ .name = "x", .ty = i32t, .span = .{} },
+        .{ .name = "y", .ty = i32t, .span = .{} },
+    }, &[_]*ast.FnDecl{});
+    const f_str = t.fnDeclPtr("f_str", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, str_err,
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.e_bad"))}, null), &[_][]const u8{});
+    const f_opt = t.fnDeclPtr("f_opt", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, opt_err,
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.e_bad"))}, null), &[_][]const u8{});
+    const f_arr = t.fnDeclPtr("f_arr", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, arr_err,
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.e_bad"))}, null), &[_][]const u8{});
+    const f_p = t.fnDeclPtr("f_p", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, p_err,
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.e_bad"))}, null), &[_][]const u8{});
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")),
+        t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    const c = try t.emitProgram(t.file(&[_]ast.Item{
+        .{ .fn_decl = f_str },
+        .{ .fn_decl = f_opt },
+        .{ .fn_decl = f_arr },
+        .{ .fn_decl = f_p },
+        .{ .struct_decl = point },
+        .{ .fn_decl = main },
+    }));
+    try testing.expect(std.mem.indexOf(u8, c, "(ze_str){ .err = z_rv") != null);
+    try testing.expect(std.mem.indexOf(u8, c, ".val = 0 };") == null);
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, c, ".val = {0} };"));
+    try t.compileRun(c, "");
 }
