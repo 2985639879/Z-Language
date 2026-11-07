@@ -145,3 +145,23 @@ CLI 与 runtime 注释均明确：**仅用于测量，禁止发布**（§8.4.4�
 - 复核结论：backend M2-14 的 §8.4 数据可复现（within run-to-run noise），安全检查开销仍
   未达标；剩余差距归因/方法学修复见 §4.2，禁止引用为“达标”。
 
+
+## 8. 方法学 v2：safe Z vs 手写 C（task-66，2026-11-07 06:58:13 UTC）
+
+按 §8.4.2 要求改为与**手写 C 基线**对比；三变体同旗标（`-std=c11 -O2 -pthread -falign-functions=32 -falign-loops=32`）、同一
+runtime 对象、交错 11 轮中位数、三模式 checksum 硬校验（详见 `benchmarks/safety/results.md`
+「方法学 v2」小节，含完整三变体表/布局证据/复现命令）。
+
+| 指标 | 目标 | safe vs handwritten | 结论 |
+|---|---|---|---|
+| 综合平均开销 | ≤ 5% | +22.59% | **未达标** |
+| 最差 kernel 开销（k_matrix，safe vs hand） | ≤ 8% | +66.05% | **未达标** |
+| 热点 k_string_scan | ≤ 3% | +6.00% | **未达标** |
+
+- 归因：safe↔hand 差距来自内联检查宏（含热循环 checked 算术 `zrt_add_u`/`zrt_sub_u`），
+  ablated 相对手写 C 平均 +2.41% 为布局/实现底噪；因此 safe 的 +22.59%
+  是真实检查开销，不是 M2-14 的同源布局伪差异（v2 对比独立源码）。
+- emitted/eliminated 与生成 C 实际 check 调用已交叉记录（见 results.md）；强制 32B 对齐的
+  布局证据见 results.md（safe/ablated 的 z_main 偏移仍在，但 v2 的 A/B 是两套独立源码，
+  不再有 M2-14 的“同源 C 宏布局偏移”伪差异）。
+- 旧章节 §4/§5（safe-vs-ablated 历史数据与结论）保留不变；v2 数据是 §8.4.2 的最终判定依据。

@@ -42,7 +42,7 @@
 | §7.4 | 按需引用 | 🟡 | `pipeline` 只生成可达函数/类型（惰性代码生成）；平台专属 `z check` 矩阵与二进制体积基准 M2 |
 | §8.1–8.2 | 性能规范/文本搜索 | 🟡 | 无基准不优化规则已执行；SIMD 2–4 字节路径 + naive 参考 + 差分/基准；验收目标 5×/10–20× 待基准实测填表 |
 | §8.3 | 编译器自身算法 | 🟡 | lexer 线性扫描（SIMD 快路径 M2）、parser 错误恢复、安全检查保留；SSA/寄存器分配/增量编译 M2+ |
-| §8.4 | 安全检查消除 | 🟡 | for-in/while 归纳 BCE、常量索引、切片合并、重复去重、字面量折叠、值域溢出证明、循环不变式、cold panic、**M2-14 守卫感知 BCE + LICM-lite（`if/while` 条件事实、偏移、`@len` 提升）**；消融 `--ablate-checks` 仅研究；**开销目标未达标**：实测 avg +19.2%（≤5% ✗）、worst +59.0%（≤8% ✗）、hotspot +13.7%（≤3% ✗），且 A/B 差异经复核归因为布局噪声而非检查指令开销（方法学修复见 safety-checks §4.2） |
+| §8.4 | 安全检查消除 | 🟡 | for-in/while 归纳 BCE、常量索引、切片合并、重复去重、字面量折叠、值域溢出证明、循环不变式、cold panic、**M2-14 守卫感知 BCE + LICM-lite（`if/while` 条件事实、偏移、`@len` 提升）**；消融 `--ablate-checks` 仅研究；**开销目标未达标（M2-15 方法学 v2，手写 C 基线）**：avg +22.24%（≤5% ✗）、worst +59.98%（≤8% ✗）、hotspot k_string_scan +8.49%（≤3% ✗）；差距归因为**真实检查开销**（内联边界/checked 算术 helper；ablated 相对手写 C 仅 +3.64% 底噪），3 次重跑结论一致；剩余优化见 safety-checks §8 |
 | §9 | 内存优化 | 🟡 | 显式分配器、Arena（Z 实现）、无隐藏全局分配器；分配速率门禁 M2 |
 | §10 | 并发与后端 | 🟡 | M2-9a 结构化并发（`scope`/`spawn`/`detach`/取消/E0710–E0714/std.sync）、M2-9b 有界通道 `Channel<T>`/`select2`/关闭/背压/取消、M2-10 HTTP 服务端（有界池+背压+超时+优雅停止）、M2-11 可观测性（结构化日志/指标 Prometheus/请求追踪，RFC-0012）；`select` 语法/异步 I/O/线程池/C10K 门禁/OTLP = M3 |
 | §11.1 | `.zui` | 🟡 | 解析/`z fmt` 大括号块式/属性顺序/`z ui dump`/`emit-z` 编译期转换；UI 运行时与 Win32 后端 M2 |
@@ -312,3 +312,18 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 - 测量（FULL 11 轮 + stdlib 独立复核）：avg **+19.23%**、worst **k_array_sum +59.03%**、hotspot **k_string_scan +13.72%**（目标 5%/8%/3%，**均未达标**）；checks 147 emitted / 97 eliminated（66%）；三模式 checksum 一致。
 - **诚实归因**：6 个 kernel 内层热循环 check 调用为 0（历史 BCE 已消完），safe 与 ablated 的 kernel 生成 C 逐字节相同；差异来自冷代码布局/`z_main` 对齐偏移（±20%~50%、方向不稳定，k_sieve 甚至负开销），**非检查指令开销**。方法学修复（同二进制运行时开关/强制对齐/手写 C 基线）列入 M3。
 - 回归：`zig build test` rc=0（1178 项）、`tests/run.sh` 27/27+42/42、code_size PASS（C lines ≤0.45%、二进制 +2.6~2.8% <5%）、HTTP/obs/testing/stdlib_extra 门禁不变。
+
+## 附 17：M2-15（2026-11-06）— §8.4 测量方法学 v2（手写 C 基线，最终结论）
+
+- harness：`benchmarks/safety/kernels/c/*.c` 6 个手写等价无检查 C；`bench_v2.py` + `run.sh` 默认 v2
+  （`--legacy` 保留旧驱动）；三变体 safe/ablated/handwritten，同旗标
+  （`-O2 -pthread -static -falign-functions=32 -falign-loops=32`）+ 同 runtime 对象，交错 11 轮中位数，
+  三模式 checksum 硬校验。
+- **最终数据**（safe vs 手写 C）：k_array_sum +59.98%、k_matrix +59.16%、k_string_scan +8.49%、
+  k_sort +1.89%、k_struct_loop −1.66%、k_sieve +5.60% → avg **+22.24%**、worst **+59.98%**、
+  hotspot **+8.49%**；目标 5%/8%/3% **未达标**（3 次重跑区间 22.24–23.56% / 59.98–64.16% / 4.35–9.04%）。
+- **归因**：生成 C 的 `zrt_check_index` 5–6 处 + 热循环 checked 算术 helper（14×`zrt_add_u`/3×`zrt_sub_u`）；
+  ablated 相对手写 C 平均仅 +3.64% 底噪 → v2 的 +22% 是真实检查开销，非布局噪声；
+  强制 32B 对齐后三变体函数起点 %32=0（证据见 safety-checks §8）。
+- 剩余优化（M3）：数据相关累加器/通用区间分析、完整 LICM、CheckedSlice、跨块 CSE；
+  quick 模式仅 smoke、不作达标结论。

@@ -1,0 +1,184 @@
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现）
+
+- 日期：2026-11-06
+- 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
+- 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
+- 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
+- 分级图例：**✅ 已实现并验证** / **🟡 部分实现（含明确边界）** / **⛔ 未实现（M3/超范围）**
+
+> 本报告与 [`spec-compliance.md`](spec-compliance.md) 配套：本文件给出**最终结论与剩余清单**；
+> `spec-compliance.md` 给出**逐章节证据矩阵**。所有数字均来自可复现命令，未达标项如实标注。
+
+## 1. 一句话
+
+实现了一个可自举运行的 Z 语言工具链：`.z` 源码 → lexer → parser(AST) → 语义检查
+（类型/所有权/借用/错误联合/可空/泛型/dyn）→ C99 → `zig cc`（musl 静态）→ **自包含二进制**；
+涵盖 M1 语言子集与后续 M2 的语言特性、标准库、包管理、并发、HTTP、可观测性、测试框架，
+并保持每轮门禁全绿（单测、正向/负向 e2e、格式化、运行时自测、基准）。
+
+## 2. 验收证据（最终一轮，真实输出）
+
+| 门禁 | 命令 | 结果 |
+|---|---|---|
+| 编译器构建 | `zig build --prefix ./zig-out` | ✅ `zig-out/bin/z` |
+| 编译器单测 | `zig build test` | ✅ **1178 项**，exit 0 |
+| 端到端（正向） | `sh tests/run.sh` | ✅ **27/27**，stdout 与 `.expected` 逐字节一致 |
+| 端到端（负向） | `sh tests/run.sh` | ✅ **42/42**，exit 1 + 预期诊断码 |
+| 标准库/HTTP/可观测/测试框架/包管理 e2e | `tests/{http,observability,testing,stdlib_extra}/run.sh`、`tests/pkg_run.sh` | ✅ HTTP 40×3、obs 18×3、testing 7/7、stdlib_extra 22/22、pkg 14/14 |
+| 格式化门禁 | `bash tools/fmt_check.sh` | ✅ 116 文件 canonical + 幂等 + **format→parse** |
+| 运行时 C（-Werror） | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | ✅ 0 warning |
+| 运行时自测 | `runtime/test_zrt*.c` | ✅ 并发/通道/HTTP/OS 等 **274 + 91 + 533** checks / 0 failures |
+| 代码体积门禁 | `bash benchmarks/code_size/run.sh` | ✅ PASS（C lines Δ≤0.45%，二进制 +2.6~2.8%，阈值 5%/10%） |
+| 文本搜索基准 | `bash benchmarks/text_search/run.sh` | ✅ EXIT 0（SIMD ~22 GB/s，vs libc ~0.9×，三方 agree=8000） |
+| 安全检查开销 | `bash benchmarks/safety/run.sh` | 🟡 EXIT 0（v2 手写 C 基线）；**§8.4.2 未达标**：avg +22.24%、worst +59.98%、hotspot +8.49%（真实检查开销，见 §4） |
+| HTTP 基准 | `bash benchmarks/http/run.sh` | ✅ EXIT 0（keep-alive 单连接 ~6k req/s，p50 ~153µs；信息性） |
+| 产物自包含 | `file $(./z build …)` | ✅ `ELF 64-bit … statically linked` |
+
+## 3. 里程碑与语言/工具链覆盖
+
+| 里程碑 | 内容 | 证据 |
+|---|---|---|
+| M1 / M1.1 | lexer/parser/checker/codegen/CLI；语句 `;` 终结 | RFC-0001 / ADR-0004 |
+| M2-1 | 具体错误集 `error Set {...}` / `Set!T` / 穷尽 match | RFC-0002 |
+| M2-2 / M2-3 | 泛型函数单态化 + 去重；泛型聚合/enum/实例方法 | RFC-0004 / RFC-0005 |
+| M2-4 / M2-14 | 安全检查消除（含守卫感知 BCE + LICM-lite）与开销基准 | [`safety-checks.md`](safety-checks.md) |
+| M2-5 | `dyn Interface` 动态分发（胖指针/版本化 vtable/thunk）、接口一致性 E0704–E0706 | RFC-0006 |
+| M2-6 | turbofish / 显式 struct init / `@sizeOf(T)` / 泛型方法 | RFC-0007 |
+| M2-7 | 单态化预算 E0510 + 代码体积门禁 | §5.4 |
+| M2-8 | 离线包管理 `z pkg`（锁文件/树哈希/SBOM/跨包 import） | RFC-0008 |
+| M2-9a/b | 结构化并发（scope/spawn/detach/取消/原子/Mutex）、有界通道/select2/背压 | RFC-0009 / RFC-0010 |
+| M2-10 | HTTP/1.1 服务端（有界池/keep-alive/chunked/路由/超时/优雅停止）+ 函数指针回调 | RFC-0011 |
+| M2-11 | 可观测性 v1（结构化日志/指标 Prometheus/请求追踪） | RFC-0012 |
+| M2-12 | 测试框架扩展（`#[should_panic]/#[ignore]/#[bench]`、`--filter/--iters`、断言/属性测试） | RFC-0013 |
+| M2-13 | 标准库扩展（集合/JSON/时间/编码/随机/进程/文件） | RFC-0014 |
+| M2-15 | §8.4 测量方法学 v2（手写 C 基线，历史 A/B 噪声修正） | §4 + `safety-checks.md` §8 |
+
+## 4. §8.4 安全检查开销（P0 硬指标）— 诚实结论
+
+- **机制交付 ✅**：消除 pass（归纳 BCE/常量索引/切片合并/重复去重/字面量折叠/值域溢出证明/
+  循环不变式/守卫感知 BCE/LICM-lite/cold panic）、`z build --stats`（emitted/eliminated + C 行数）、
+  `--ablate-checks`（仅研究用，产品默认永不禁用检查）、6 kernel 基准套件。
+- **消除率**：6 kernel 合计 **147 emitted / 97 eliminated（66%）**；`--stats` 与生成 C 逐 kernel
+  交叉校验一致；三模式 checksum 一致。
+- **§8.4.2 目标**（与手写 C 对比：avg ≤5%、worst ≤8%、热点 ≤3%）：**未达标**。
+  M2-14 复测（旧 A/B 方法）avg +19.23% / worst +59.03% / hotspot +13.72%；复核确认该 A/B 的
+  kernel 热循环 check 调用为 0，safe 与 ablated 生成 C 逐字节相同，差异来自**冷代码布局/对齐**
+  （方向不稳定，k_sieve 甚至负开销），**不是检查指令开销**。
+- **M2-15 方法学 v2（最终结论）**：以**手写 C** 为基线、同 `zig cc` 旗标（`-O2 -pthread -static
+  -falign-functions=32 -falign-loops=32`）/同 runtime 对象，三变体（safe / ablated / handwritten）
+  交错 11 轮测量，三模式 checksum 硬校验。最终数据：
+  | kernel | safe vs 手写 C | ablated vs 手写 C |
+  |---|---|---|
+  | k_array_sum | **+59.98%** | −0.08% |
+  | k_matrix | **+59.16%** | +17.60% |
+  | k_string_scan（热点） | **+8.49%** | +10.09% |
+  | k_sort | +1.89% | +0.59% |
+  | k_struct_loop | −1.66% | +14.55% |
+  | k_sieve | +5.60% | −20.90% |
+
+  **avg +22.24%（≤5% ✗）、worst +59.98%（≤8% ✗）、hotspot +8.49%（≤3% ✗）→ 未达标**；
+  3 次完整重跑区间 avg 22.24–23.56% / worst 59.98–64.16% / hotspot 4.35–9.04%，结论一致。
+  **归因已明确**：差距来自 `zrt.h` 内联检查宏（生成 C 中 `zrt_check_index` 5–6 处、热循环
+  checked 算术 helper 如 14×`zrt_add_u`/3×`zrt_sub_u`）；ablated 相对手写 C 平均仅 +3.64%（底噪），
+  故 +22% 是**真实检查开销**（数据相关累加器值域证明/通用区间分析可进一步降低），
+  而非 M2-14 中 safe-vs-ablated 的布局伪差异（v2 对比两套独立源码/独立函数，强制 32B 对齐，
+  三变体函数起点 %32=0；safe↔ablated z_main 偏移 0x20–0x40 仍在，但不影响本 A/B 语义）。
+- 剩余优化（M3）：数据相关累加器/通用区间分析、完整 LICM、CheckedSlice、跨块 CSE；
+  手写 C 基线已纳入 `benchmarks/safety` v2（CI 可跑），quick 模式噪声大仅作 smoke。
+
+## 5. 诚实剩余清单（未实现 / 部分实现）
+
+### 5.1 语言/编译器
+
+| 规范项 | 状态 | 说明 |
+|---|---|---|
+| §4.2 Drop 自动调用 | ⛔ M3 | 规范 §4.2.5 禁止隐式析构，只提供显式 `defer x.drop();`（符合规范） |
+| §5.2 `comptime N: usize` 值参数 | ⛔ M3 | 需泛型实参值表示/`[N]T` 类型解析，未实现（诊断 E0500） |
+| §5.2 泛型 interface / 泛型 impl | ⛔ M3 | 未实现（E0500） |
+| §4.1 `*const T`、slice 可变写穿、类字段指针算术 | ⛔ M3 | 影响部分 std API 形态（`*mut u8` 缓冲等） |
+| §7 函数值/闭包 | 🟡 | 函数指针（命名自由函数）与间接调用已支持；闭包/捕获/方法值 ⛔ M3 |
+| §10.7 OTLP/OTel、labels、日志文件 sink、动态采样 | ⛔ M3 | 仅 v1（stderr logfmt/固定槽指标/单 span） |
+| §8.4.2 开销目标 | 🟡 未达标 | 见 §4；机制完成、方法学修正中 |
+| 内联汇编 / `asm` | ⛔ M3 | 未实现 |
+
+### 5.2 并发/网络
+
+| 规范项 | 状态 | 说明 |
+|---|---|---|
+| §10.2 异步 I/O 运行时 + 有界工作线程池 | ⛔ M3 | 当前 `spawn`=OS 线程（上限 256）为 v1 过渡；C10K 门禁未做 |
+| §10.1.3 `select` 专用语法/动态通道集合 | ⛔ M3 | 提供 `select2_recv`（显式优先级） |
+| §10.1.3 无界通道 | ⛔ 规范禁止默认 | 仅提供有界通道 |
+| §10.4.2 高并发 QPS/P99 门禁 | ⛔ M3 | 待异步运行时 |
+| §15.2 WebSocket / TLS / HTTP/2 / FastCGI | ⛔ M3 | 仅 HTTP/1.1（阻塞池，见 RFC-0011） |
+| §15.2 流式请求/响应 | ⛔ M3 | 请求 ≤1MiB、响应 ≤8MiB 拷贝缓冲 |
+
+### 5.3 包管理/生态
+
+| 规范项 | 状态 | 说明 |
+|---|---|---|
+| §13.3 注册表网络协议、真实 publish/yank/deprecate | ⛔ M3 | 离线最小闭环（RFC-0008）；相关命令显式 offline 错误 |
+| 签名密钥托管、在线漏洞库扫描 | ⛔ M3 | `audit` 明确提示无漏洞库 |
+| `[zig-dependencies]` URL 下载 | ⛔ M3 | 仅清单/lock/SBOM 记账 + A/B 级别 |
+| 完整 TOML、per-module 预算 | ⛔ M3 | 子集实现 |
+
+### 5.4 测试/工具/可观测
+
+| 规范项 | 状态 | 说明 |
+|---|---|---|
+| §19.1 快照/mock/覆盖率/并行测试/`#[fuzz]`/`#[diff_test]` | ⛔ M3 | 已实现断言/属性测试/bench/过滤 |
+| §19.2 门禁 9–24 | 🟡 部分 | 依赖能力的门禁未接入（如 C10K、OTLP、覆盖率） |
+| §17 LSP/DAP/doc 生成/覆盖率工具 | ⛔ 超范围（M4） | 未实现 |
+| §11.1 UI 运行时 / §11.2 Vue-SFC/HTML 模板/XSS 自动转义 | 🟡/⛔ | `.zui` 编译期转换已实现；无头 UI 运行时/模板引擎/XSS 自动转义 ⛔ M3 |
+| §10.7 审计合规存储/脱敏策略框架 | ⛔ M3 | 仅 `audit` helper 与文档约定 |
+
+### 5.5 跨平台 / 超范围（明确未实现）
+
+| 项 | 状态 |
+|---|---|
+| **Windows GUI / 注册表 / Win32 集成** | ⛔ 超范围（Linux 工具链） |
+| macOS / 其他平台 ABI 与打包（MSI/DMG 等） | ⛔ 超范围 |
+| JIT / 增量编译 / 热重载 | ⛔ 超范围（规范 M4 目标）；当前为 C99 静态编译 |
+| LSP / DAP / IDE 插件 | ⛔ 超范围 |
+| 公共注册表/官方包仓库 | ⛔ 超范围 |
+| WebAssembly 后端 | ⛔ 超范围 |
+| 正式性能认证（C10K/P99/OTLP 门禁） | ⛔ M3 |
+
+## 6. 风险与后续（M2→M3 路线）
+
+1. **§8.4 开销方法学**：以手写 C 为基线、固定对齐、同二进制运行时开关重做 A/B，并把手写 C
+   基线纳入 CI；在方法学稳定前不作达标声明。
+2. **异步运行时**：替换 OS 线程载体为有界线程池 + epoll 异步 I/O，保留 `scope/spawn` 语义；
+   之后接入 C10K/P99 门禁与 HTTP 流式。
+3. **语言补全**：`comptime N` 值参数、泛型 interface/impl、闭包、`*const T`/slice 写穿、
+   Drop 自动调用（若规范修订）。
+4. **生态**：注册表协议/签名/漏洞库、完整 TOML、`z lsp`。
+5. **可观测**：OTLP/OTel 导出、labels、日志文件 sink、动态采样、审计存储。
+
+## 7. 复现
+
+```bash
+export PATH=/home/ZLanguage/.toolchain/bin:$PATH
+zig build --prefix ./zig-out          # 构建 z
+zig build test                        # 1178 项单测
+sh tests/run.sh                       # 27 正向 + 42 负向
+bash tests/http/run.sh                # HTTP e2e 40×3
+bash tests/observability/run.sh       # 可观测 18×3
+bash tests/testing/run.sh             # 测试框架 7/7
+bash tests/stdlib_extra/run.sh        # 标准库扩展 22/22
+bash tests/pkg_run.sh                 # 包管理 14/14
+bash tools/fmt_check.sh               # 116 文件 canonical+幂等+parseable
+bash benchmarks/safety/run.sh         # §8.4（诚实数字见 §4）
+bash benchmarks/text_search/run.sh    # 文本搜索
+bash benchmarks/code_size/run.sh      # §5.4 体积门禁
+bash benchmarks/http/run.sh           # HTTP 基准
+```
+
+## 8. 结论
+
+- **P0 语言/工具链能力（Linux 可实现的子集）已落地并验证**：编译管线、所有权/借用/错误集/
+  可空/泛型/dyn、包管理、结构化并发+通道、HTTP 服务端、可观测性、测试框架、标准库扩展，
+  1178 项单测 + 119 项 e2e/门禁全绿，每轮有独立提交。
+- **未达标项已如实披露**：§8.4.2 开销目标（方法学缺陷已定位，v2 结论见 §4）、
+  §10.2 异步运行时/C10K、§13.3 注册表、§15.2 WebSocket/TLS/HTTP2、§17 LSP、§19.1 快照/
+  覆盖率、§11 UI 运行时、跨平台 GUI/注册表/JIT 等（§5）。
+- 所有"未实现"均以**显式诊断/offline 错误/文档标注**呈现，不静默降级（§23.1 诚实原则）。

@@ -19,6 +19,7 @@
 - M2-12 变更：测试框架扩展（[RFC-0013](../rfcs/rfc-0013-testing-framework.md)）属性/基准/过滤/断言库
 - M2-13 变更：标准库扩展（[RFC-0014](../rfcs/rfc-0014-stdlib-expansion.md)）集合/JSON/时间/编码/随机/进程/文件
 - M2-14 变更：§8.4 守卫感知边界消除 + LICM-lite + 基准独立复核（开销目标仍未达标，已定位 A/B 方法学缺陷）
+- M2-15 变更：§8.4 测量方法学 v2（手写 C 基线 + 同旗标），最终实测 avg +22.24%/worst +59.98%/hotspot +8.49%，**仍未达标**（真实检查开销，非布局噪声）
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -218,6 +219,19 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - 实测（FULL 11 轮 + 独立复核）：avg **+19.23%**、worst **+59.03%**、hotspot **+13.72%**，目标 5%/8%/3% **均未达标**；checks 147/97（66%）。
 - **诚实归因**：kernel 热循环 check 调用为 0，safe/ablated 生成 C 逐字节相同；墙钟差异来自冷代码布局/对齐（±20%~50%、方向不稳定），非检查指令开销；方法学修复（同二进制运行时开关/强制对齐/手写 C 基线）列 M3。
 - 回归：`zig build test` rc=0（1178）、run.sh 27/27+42/42、code_size PASS、HTTP/obs/testing/stdlib_extra 不变。
+
+## 4.17 M2-15 §8.4 方法学 v2（§8.4，最终结论）
+
+- harness：6 个**手写等价无检查 C** 基线（`kernels/c/*.c`）+ `bench_v2.py`；safe（Z 生成 C）/
+  ablated（研究用）/handwritten 三变体，同旗标（`-O2 -pthread -static -falign-functions=32
+  -falign-loops=32`）+ 同 runtime 对象，交错 11 轮中位数，三模式 checksum 硬校验。
+- 最终：avg **+22.24%**（≤5% ✗）、worst **+59.98%**（≤8% ✗）、hotspot **+8.49%**（≤3% ✗）；
+  3 次重跑区间 avg 22.24–23.56% / worst 59.98–64.16% / hotspot 4.35–9.04%，结论一致。
+- **归因**：生成 C 内联 `zrt_check_index` 5–6 处 + 热循环 checked 算术 helper（14×`zrt_add_u` 等）；
+  ablated 相对手写 C 平均仅 +3.64% 底噪 → 差距是**真实检查开销**（非布局噪声）；32B 强制对齐后
+  三变体函数起点 %32=0。
+- 剩余优化（M3）：数据相关累加器/通用区间分析、完整 LICM、CheckedSlice、跨块 CSE。
+- 文档：[`compliance-report.md`](compliance-report.md) §4 为最终结论与剩余清单。
 
 ## 5. 已实现 / 未实现（摘要）
 

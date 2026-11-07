@@ -310,6 +310,10 @@ const Local = struct {
     /// Ranges were refined to a fixed point covering every loop iteration, so
     /// they stay valid even though assignments inside the loop mutate the value.
     invariant_ranges: bool = false,
+    /// Loop-nesting depth at declaration time. Accumulator growth is bounded by
+    /// only the loops entered *after* the declaration (the value is
+    /// re-initialized each time the declaring enclosing loop iterates).
+    decl_loop_depth: u32 = 0,
 };
 
 /// §8.4.3.4: a proven while-loop induction variable.
@@ -1456,7 +1460,12 @@ const Self = struct {
     fn registerLocal(self: *Self, name: []const u8, cname: []const u8, ty: Ty, mutable: bool) !void {
         if (self.scopes.items.len == 0) try self.pushScope();
         const top = &self.scopes.items[self.scopes.items.len - 1];
-        try top.put(try self.alloc.dupe(u8, name), .{ .cname = cname, .ty = ty, .mutable = mutable });
+        try top.put(try self.alloc.dupe(u8, name), .{
+            .cname = cname,
+            .ty = ty,
+            .mutable = mutable,
+            .decl_loop_depth = self.loop_depth,
+        });
     }
 
     fn setLocalLenBase(self: *Self, name: []const u8, base: ?[]const u8) void {
@@ -1655,6 +1664,25 @@ const Self = struct {
             any = true;
         }
         return if (any) prod else 1;
+    }
+
+    /// Product of iteration counts for loops entered after a local's
+    /// declaration (bounded accumulator growth per declaration lifetime).
+    fn loopIterationsSince(self: *Self, decl_depth: u32) ?i128 {
+        const from = @min(@as(usize, decl_depth), self.loop_indices.items.len);
+        var prod: i128 = 1;
+        for (self.loop_indices.items[from..]) |ctx| {
+            const n = ctx.bound_count orelse return null;
+            const m = @mulWithOverflow(prod, @as(i128, @intCast(n)));
+            if (m[1] != 0) return null;
+            prod = m[0];
+        }
+        return prod;
+    }
+
+    fn localDeclDepth(self: *Self, name: []const u8) ?u32 {
+        const loc = self.lookupLocal(name) orelse return null;
+        return loc.decl_loop_depth;
     }
 
     /// Innermost enclosing loop with a provable iteration count.
@@ -6037,6 +6065,13 @@ const Self = struct {
                 if (target_name) |nm| {
                     if (self.inductionRange(nm) != null) {
                         if (self.enclosingLoopBound()) |n| iterations = @intCast(n);
+                    } else if (self.localDeclDepth(nm)) |dd| {
+                        // §8.4.3.2 M2-16: an accumulator declared inside an
+                        // outer loop is re-initialized per outer iteration, so
+                        // only loops entered after its declaration multiply
+                        // the growth bound (`sum` inside `k` loop + inner `i`
+                        // loop: use i-count, not k*i).
+                        iterations = self.loopIterationsSince(dd);
                     } else {
                         iterations = self.allLoopsIterations();
                     }
