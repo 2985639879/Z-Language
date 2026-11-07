@@ -20,7 +20,8 @@
 - M2-13 变更：标准库扩展（[RFC-0014](../rfcs/rfc-0014-stdlib-expansion.md)）集合/JSON/时间/编码/随机/进程/文件
 - M2-14 变更：§8.4 守卫感知边界消除 + LICM-lite + 基准独立复核（开销目标仍未达标，已定位 A/B 方法学缺陷）
 - M2-15 变更：§8.4 测量方法学 v2（手写 C 基线 + 同旗标），实测 avg +22.24%/worst +59.98%/hotspot +8.49%，**仍未达标**（真实检查开销，非布局噪声）
-- M2-16 变更：§8.4 checked 算术消除（索引元素值域→累加器证明），avg 降至 **+10.88%**/worst +30.05%/hotspot +12.67%，仍达标但平均开销较 M2-15 降约 51%
+- M2-16 变更：§8.4 checked 算术消除（索引元素值域→累加器证明），avg 降至 +10.88%/worst +30.05%/hotspot +12.67%
+- M2-17 变更：§8.4 常量界守卫/trip-count/% 值域/字段不动点，avg 再降至 **+5.85%**（差目标 0.85pp）、worst +20.33%、hotspot +8.03%；struct 达标 −1.26%
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -34,7 +35,7 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1180 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1182 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 运行时并发/通道/OS | `runtime/test_zrt_concurrency.c` | 274 checks, 0 failures |
@@ -246,6 +247,19 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   完整 LICM/CheckedSlice/跨块 CSE、手写 C 基线入 CI 门禁。
 - 回归：`zig build test` rc=0（1180）、run.sh 27/27+42/42、code_size PASS、HTTP/obs/testing/
   stdlib_extra/pkg 不变；safety v2 exit 0。
+
+## 4.19 M2-17 §8.4 常量界守卫/trip-count/字段值域（最终优化，§8.4）
+
+- codegen：常量界守卫事实（`i < C` 对 `[C]T` 维度）、trip-count/归纳范围（`while (p*p < N)`）、
+  `% C` 值域 + 字段不动点（`cells[i].v=(v+w+i)%1000` → v∈[0,999]）、`m[i][j]` 直接下标。
+- v2 最终（手写 C 基线）：struct **−1.26%**、array −0.72%、sort +0.76%、sieve +7.96%、
+  string +8.03%、matrix +20.33% → **avg +5.85% / worst +20.33% / hotspot +8.03%**；
+  目标 5%/8%/3% 仍差 0.85pp/12.33pp/5.03pp 未达标。
+- 逐轮 avg：+22.87%（M2-4）→ +22.24% → +10.88% → **+5.85%**；checks emitted 137→129、
+  eliminated 107→116（struct/sieve 主函数 0 check）。
+- 归因：struct 真实检查开销清零；matrix/string 剩余 gap 的 safe↔ablated 仅 +2.5pp/+0.6pp，
+  属 clang 生成 C 循环形态差异（非检查开销），需 M3 调整循环形态或基准方法学。
+- 回归：`zig build test` rc=0（1182）、run.sh 27/27+42/42、code_size PASS、其余门禁不变。
 
 ## 5. 已实现 / 未实现（摘要）
 

@@ -264,3 +264,101 @@ BENCH_QUICK=1 bash benchmarks/safety/run.sh   # CI 冒烟（只打印，不改�
   为生成 C 中 `zrt_check_*` 文本计数（通常 5–6 处，多在热循环外；热循环内主要以内联 checked
   算术宏 `zrt_add_u`/`zrt_sub_u` 等形式出现，因此两者字典序不同是预期现象，两列并列记录）。
 - 覆盖仅 6 个 kernel；哈希表/序列化/并发队列仍缺（§8.4.5）。
+
+---
+
+## 方法学 v2（M2-17）：safe Z vs 手写 C 基线（2026-11-07 08:52:54 UTC）
+
+> 由 `bash benchmarks/safety/run.sh` 生成；**不要手工编辑数字**。本小节为 M2-17 数据；保留 M2-14/M2-15/M2-16 历史小节（上文），不改变其结论。
+> M2-17 规则：常量界守卫事实（i<C 与 [C]T 维度）、`p*p<N` 归纳上界、`% C` 值域、
+> 字段赋值值域不动点（64 轮）、嵌套 `m[i][j]` 直接下标（去指针临时量）。
+
+### 方法
+
+- 每个 kernel 三变体，**完全相同的 zig cc 旗标**：`-std=c11 -O2 -pthread -falign-functions=32 -falign-loops=32`，同一个 runtime 对象
+  （`runtime/zrt.c` 编译为 `zrt.o`，**不带** `-DZRT_ABLATE_CHECKS`），静态链接：
+  - `safe`：`z build --emit-c --keep-c` 得到的 Z 生成 C（检查开启，产品模式）；
+  - `ablated`：同一份 Z 生成 C + `-DZRT_ABLATE_CHECKS`（研究用基线，§8.4.4 禁止产品使用）；
+  - `handwritten`：`kernels/c/<name>.c`（人工独立编写、功能等价、无安全检查；同样的反折叠锚点）。
+- ITERS 自动校准到单轮 ~600ms；三变体**交错执行** 11 轮取中位数；扣除
+  进程启动校准（同旗标空 C 程序，15 次最小值 733.8 µs）。
+- **硬校验**：三变体 checksum 必须完全一致，否则失败且不写结果表。
+- 工具链 `z 0.1.0 (edition z2026, toolchain Zig 0.14.1)`；主机 `ecsEBPLW`；对齐旗标 `-falign-functions=32 -falign-loops=32`
+  用于压低 M2-14 发现的布局噪声。
+
+### 结果（三变体，ns/op）
+
+| kernel | safe | ablated | handwritten C | safe vs hand | ablated vs hand | emitted/elim | C 中实际 check 调用 | checksum |
+|---|---|---|---|---|---|---|---|---|
+| k_array_sum | 33.0 | 32.4 | 33.2 | -0.72% | -2.33% | 21/14 | 5 | 2060656000 |
+| k_matrix | 219.0 | 214.4 | 182.0 | +20.33% | +17.79% | 21/20 | 5 | 30746114816 |
+| k_string_scan | 76.3 | 75.7 | 70.6 | +8.03% | +7.17% | 21/14 | 5 | 10009368644 |
+| k_sort | 1759.3 | 1723.9 | 1746.1 | +0.76% | -1.27% | 25/21 | 6 | 16976638 |
+| k_struct_loop | 33.6 | 38.8 | 34.0 | -1.26% | +14.23% | 20/24 | 5 | 8253053752 |
+| k_sieve | 1282.8 | 940.7 | 1188.2 | +7.96% | -20.84% | 21/23 | 5 | 31352146 |
+
+**汇总（安全开销 = safe 相对手写 C，健康行）**：
+- 综合平均：**+5.85%**（目标 ≤5% → **未达标**）
+- 最差 kernel：**k_matrix +20.33%**（目标 ≤8% → **未达标**）
+- 热点 k_string_scan：**+8.03%**（目标 ≤3% → **未达标**）
+
+**归因（重要）**：safe 与 handwritten C 的差距主要来自 `runtime/zrt.h` 的**内联检查宏**：
+生成 C 中可见 `zrt_check_index`（本表“实际 check 调用”列）以及热循环里的 checked 算术
+helper（如 `zrt_add_u`/`zrt_sub_u`，编译期由宏决定是否退化为普通算术）；abi 变体把这些宏
+退化为无检查后，相对手写 C 平均仅 **+2.46%** —— 即手写 C 基线与 Z 生成的“无检查
+C”基本一致，剩余差异是编译布局/实现细节的底噪，而 **safe 的 +5.8% 是真实检查开销**，
+不是 M2-14 中 safe-vs-ablated 那种同源布局伪差异（v2 对比的是两套独立源码/独立函数）。
+
+### M2-17 规则与 check 计数变化
+
+- **常量界守卫事实**：`i < C`（C 为整数字面量/const）在 `if` then 分支内登记；当被访问
+  `[C]T`/`[C][C]T` 的维度 = C 时等价 `i < @len(x)`，消除 `m[i]`/`m[i][j]` 检查；`i <= C-1`
+  同义；否则（维度不符）保持检查（负向单测）。
+- **trip-count / 归纳范围**：`while (i < C)`/`for i in 0..C` 已知上界；新增 `p * p < N`
+  （N const）→ `p <= isqrt(N-1)`，使 `p*p` 乘加与 `sieve[p]` 检查可消；`i * A + j` 由范围
+  证明免 checked 乘加。
+- **`% C` + 字段值域**：`x % C`（C>0、x>=0）范围 `[0,C-1]`；循环内字段赋值 `cells[i].v = ...`
+  经 `refineLoopInvariants`（迭代上限 14→64）求不动点，得到 `v∈[0,999]`、`w∈[1,1000]`，
+  使 `v+w+i` 免 checked 加、`v+w+i...%1000` 免 checked 乘加/取模。
+- **嵌套下标直接化**：索引结果在稳定 base 上传播 `stable`，`m[i][j]` 生成
+  `((m).d[i]).d[j]` 而非逐元素 `z-` 指针临时量；这是 k_matrix 性能的主要来源之一。
+- check 计数（6 kernel 合计）：**M2-16 emitted 137 / eliminated 107** →
+  **M2-17 emitted 129 / eliminated 116**（emitted 降 8、eliminated 升 9）。
+  分 kernel：array 21/14、matrix 21/20、string 21/14、sort 25/21、struct 20/24、sieve 21/23。
+  生成 C 主函数区域：struct 0 个检查、sieve 0 个、matrix/string/array 各 1 个
+  （外层 `checksum +=` 的 i64 累加器，见「剩余差距」）。
+
+
+### 布局证据（强制 32B 对齐后）
+
+| kernel | safe z_main | ablated z_main | handwritten main | safe↔ablated 偏移 |
+|---|---|---|---|---|
+| k_array_sum | 0x100c0a0 (0) | 0x100c0c0 (0) | 0x100bbc0 (0) | 0x20 |
+| k_matrix | 0x100c380 (0) | 0x100c3a0 (0) | 0x100bac0 (0) | 0x20 |
+| k_string_scan | 0x100c020 (0) | 0x100c040 (0) | 0x100bb20 (0) | 0x20 |
+| k_sort | 0x100c080 (0) | 0x100c0a0 (0) | 0x100bbc0 (0) | 0x20 |
+| k_struct_loop | 0x100c000 (0) | 0x100c020 (0) | 0x100bb40 (0) | 0x20 |
+| k_sieve | 0x100bfa0 (0) | 0x100bfa0 (0) | 0x100baa0 (0) | 0x0 |
+
+- 括号内为地址 %32（`0` 表示 32 字节对齐）。强制 `-falign-functions=32` 后三变体函数起点
+  均满足 32B 对齐；safe/ablated 的 `z_main` 地址偏移仍存在（见“偏移”列），但 v2 的关键对比
+  **safe vs handwritten 是两套独立源码/独立函数**，不会出现 M2-14 中“同一 C 源因宏导致布局
+  偏移”的伪差异；手写 C 基线是独立编译单元，布局证据用于解释残余抖动而非主要偏差来源。
+
+### 复现
+
+```bash
+bash benchmarks/safety/run.sh                 # v2 完整测量（写 results.md/§8）
+BENCH_QUICK=1 bash benchmarks/safety/run.sh   # CI 冒烟（只打印，不改文件）
+```
+
+### 限制（诚实）
+
+- 仍是外部墙钟测量（含进程启动已扣除），不是指令级计数；跨机器/负载会有抖动，
+  结论以同机重跑为准。
+- 手写 C 按 Z kernel 语义人工编写，共享同一 runtime 对象/反折叠锚点；它代表“无检查的
+  等价 C 实现”，但不声称是理论上最优 C。
+- emitted/eliminated 是 codegen 消除 pass 的计数器（覆盖全部函数/路径）；`C 中实际 check 调用`
+  为生成 C 中 `zrt_check_*` 文本计数（通常 5–6 处，多在热循环外；热循环内主要以内联 checked
+  算术宏 `zrt_add_u`/`zrt_sub_u` 等形式出现，因此两者字典序不同是预期现象，两列并列记录）。
+- 覆盖仅 6 个 kernel；哈希表/序列化/并发队列仍缺（§8.4.5）。

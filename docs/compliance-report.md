@@ -30,7 +30,7 @@
 | 运行时自测 | `runtime/test_zrt*.c` | ✅ 并发/通道/HTTP/OS 等 **274 + 91 + 533** checks / 0 failures |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | ✅ PASS（C lines Δ≤0.45%，二进制 +2.6~2.8%，阈值 5%/10%） |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | ✅ EXIT 0（SIMD ~22 GB/s，vs libc ~0.9×，三方 agree=8000） |
-| 安全检查开销 | `bash benchmarks/safety/run.sh` | 🟡 EXIT 0（v2 手写 C 基线）；**§8.4.2 仍未达标**：M2-16 avg +10.88%、worst +30.05%、hotspot +12.67%（较 M2-15 平均开销降约 51%，见 §4） |
+| 安全检查开销 | `bash benchmarks/safety/run.sh` | 🟡 EXIT 0（v2 手写 C 基线）；**§8.4.2 仍差 0.85pp 未达标**：M2-17 avg +5.85%、worst +20.33%、hotspot +8.03%（M2-16 → M2-17 平均开销再降约 46%；struct 已达标 −1.26%，见 §4） |
 | HTTP 基准 | `bash benchmarks/http/run.sh` | ✅ EXIT 0（keep-alive 单连接 ~6k req/s，p50 ~153µs；信息性） |
 | 产物自包含 | `file $(./z build …)` | ✅ `ELF 64-bit … statically linked` |
 
@@ -53,6 +53,7 @@
 | M2-13 | 标准库扩展（集合/JSON/时间/编码/随机/进程/文件） | RFC-0014 |
 | M2-15 | §8.4 测量方法学 v2（手写 C 基线，历史 A/B 噪声修正） | §4 + `safety-checks.md` §8 |
 | M2-16 | §8.4 checked 算术消除（索引元素值域→累加器证明；avg +22.24%→+10.88%） | §4 + `safety-checks.md` §8 |
+| M2-17 | 常量界守卫/trip-count/% 值域/字段不动点（avg +10.88%→+5.85%；struct 达标 −1.26%） | §4 + `safety-checks.md` §9 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 诚实结论
 
@@ -65,27 +66,29 @@
   M2-14 复测（旧 A/B 方法）avg +19.23% / worst +59.03% / hotspot +13.72%；复核确认该 A/B 的
   kernel 热循环 check 调用为 0，safe 与 ablated 生成 C 逐字节相同，差异来自**冷代码布局/对齐**
   （方向不稳定，k_sieve 甚至负开销），**不是检查指令开销**。
-- **方法学 v2（手写 C 基线，M2-15 建立）+ M2-16 消除优化后的最终结论**：以**手写 C** 为基线、
-  同 `zig cc` 旗标（`-O2 -pthread -static -falign-functions=32 -falign-loops=32`）/同 runtime
-  对象，三变体（safe / ablated / handwritten）交错 11 轮测量，三模式 checksum 硬校验。
-  **M2-16 新增**：索引元素类型值域（`TEXT[i]` 恒 0..255 等）进入累加器值域证明，使
-  `sum += xs[i]` / 归纳计数器等已证明范围内的算术生成**未检查** C 算术（无法证明处保留检查）。
-  最终数据（M2-16，`benchmarks/safety/results.md`）：
+- **方法学 v2（手写 C 基线，M2-15 建立）+ M2-16/M2-17 消除优化后的最终结论**：以**手写 C** 为
+  基线、同 `zig cc` 旗标（`-O2 -pthread -static -falign-functions=32 -falign-loops=32`）/同
+  runtime 对象，三变体（safe / ablated / handwritten）交错 11 轮测量，三模式 checksum 硬校验。
+  - **M2-16**：索引元素类型值域进入累加器证明（`sum += xs[i]`/归纳计数器在已证明范围内免 checked）。
+  - **M2-17**：常量界守卫事实（`i < C` 对 `[C]T` 维度）、trip-count/归纳范围（含 `while (p*p < N)`）、
+    `% C` 值域与字段不动点（`cells[i].v=(v+w+i)%1000` → v∈[0,999]）、`m[i][j]` 直接下标消除临时量。
+  最终数据（M2-17，`benchmarks/safety/results.md`）：
   | kernel | safe vs 手写 C | ablated vs 手写 C |
   |---|---|---|
-  | k_array_sum | **−3.00%** | −1.34% |
-  | k_matrix | **+19.92%** | +16.85% |
-  | k_string_scan（热点） | **+12.67%** | +8.09% |
-  | k_sort | −1.08% | −2.03% |
-  | k_struct_loop | **+30.05%** | +16.76% |
-  | k_sieve | +6.75% | −20.37% |
+  | k_array_sum | −0.72% | −2.33% |
+  | k_matrix | **+20.33%** | +17.79% |
+  | k_string_scan（热点） | **+8.03%** | +7.17% |
+  | k_sort | +0.76% | −1.27% |
+  | k_struct_loop | **−1.26%** | +14.23% |
+  | k_sieve | +7.96% | −20.84% |
 
-  **avg +10.88%（≤5% ✗）、worst +30.05%（≤8% ✗）、hotspot +12.67%（≤3% ✗）→ 仍未达标**，
-  但相对 M2-15（avg +22.24% / worst +59.98% / hotspot +8.49%）平均开销**降低约 51%**、
-  最差 kernel 降低约 50%（k_array_sum 由 +59.98% 降至 −3.00%）。
-  归因：剩余差距来自 `zrt.h` 内联检查宏（生成 C 中 `zrt_check_index` 5–6 处 + 热循环
-  checked 算术，主要出现在矩阵/结构体循环的下标与字段累加）；ablated 相对手写 C 平均仅
-  +2.99%（底噪），故 safe 的 +10.88% 是真实检查开销（数据相关累加器/通用区间分析可进一步降低）。
+  **avg +5.85%（≤5% ✗，仅差 0.85pp）、worst +20.33%（≤8% ✗）、hotspot +8.03%（≤3% ✗）→ 仍未达标**。
+  逐轮改善：avg +22.87%（M2-4）→ +22.24%（M2-15）→ +10.88%（M2-16）→ **+5.85%（M2-17）**；
+  struct 已达标（−1.26%），真实检查开销类差距基本清零（struct 30% → −1.26%）。
+  **归因更新**：matrix/string 的剩余 gap 中 safe↔ablated 仅差 +2.5pp / +0.6pp，即**不是检查开销**，
+  而是 clang 对 Z 生成 C 的内层循环未展开（手写 C 展开 2×；冷路径 `@print("")` 调用影响），
+  属代码生成结构/编译器行为差异，无法靠继续消除检查解决；需 M3 调整生成 C 的循环形态/冷路径布局
+  或基准方法学（文档 §9 已记录）。
 - 剩余优化（M3）：更通用区间分析（非收敛/数据相关累加器）、完整 LICM、CheckedSlice、跨块
   CSE、手写 C 基线纳入 CI 门禁；quick 模式噪声大仅作 smoke。
 

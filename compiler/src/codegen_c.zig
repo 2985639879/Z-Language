@@ -335,10 +335,12 @@ const LoopIndexCtx = struct {
 /// §8.4.3.1 guard-aware BCE: path-sensitive facts valid only inside a branch
 /// (`if (i < @len(xs))` then-block / loop body when the condition holds).
 const GuardFact = struct {
-    kind: enum { below_len, lower },
+    kind: enum { below_len, below_const, lower },
     idx_name: []const u8,
     base_text: []const u8 = "",
     known_len: ?usize = null,
+    /// For `below_const`: `idx < bound`.
+    bound: i128 = 0,
     lower: i128 = 0,
     valid: bool = true,
 };
@@ -1847,6 +1849,9 @@ const Self = struct {
                 }
                 if (self.virtual_ranges.get(x.name)) |r| return r;
                 if (self.constIntValue(e)) |v| return .{ v, v };
+                if (self.resolveConst(self.cur_module, x.name)) |c| {
+                    if (c.ty != null and c.ty.? == .str) return .{ 0, 255 };
+                }
                 return null;
             },
             .field => {
@@ -1858,9 +1863,13 @@ const Self = struct {
             .index => |x| {
                 // Element range of an aggregate local / nested aggregate value.
                 if (x.obj.* == .ident) {
-                    const loc = self.lookupLocal(x.obj.ident.name) orelse return null;
-                    if (loc.rmin != null and loc.rmax != null) return .{ loc.rmin.?, loc.rmax.? };
+                    if (self.lookupLocal(x.obj.ident.name)) |loc| {
+                        if (loc.rmin != null and loc.rmax != null) return .{ loc.rmin.?, loc.rmax.? };
+                    }
                 }
+                // §8.4.3.2 M2-17: nested `m[i][j]` — the inner element range is
+                // covered by the outer aggregate's scalar element range.
+                if (self.staticRange(x.obj)) |r| return r;
                 return null;
             },
             .cast => |c| {
@@ -2078,7 +2087,7 @@ const Self = struct {
         var stable = false;
         var nested_loop = false;
         var iter: u32 = 0;
-        while (iter < 14) : (iter += 1) {
+        while (iter < 64) : (iter += 1) {
             var changed = false;
             try self.refineBlock(body, &changed, &touched, &nested_loop);
             if (!changed) {
@@ -2115,6 +2124,36 @@ const Self = struct {
             .binary => |x| x,
             else => return b,
         };
+        // §8.4.3.2 M2-17: `p * p < N` (N constant) proves p <= isqrt(N-1|N).
+        if (bin.op == .lt or bin.op == .le) {
+            if (bin.lhs.* == .binary) {
+                const sq = bin.lhs.binary;
+                if (sq.op == .mul and sq.lhs.* == .ident and sq.rhs.* == .ident and
+                    std.mem.eql(u8, sq.lhs.ident.name, sq.rhs.ident.name))
+                {
+                    const nm = sq.lhs.ident.name;
+                    const loc2 = self.lookupLocal(nm) orelse return b;
+                    if (isIntLike(loc2.ty)) {
+                        if (self.constIntValue(bin.rhs)) |n| {
+                            if (n > 0) {
+                                const lim: u128 = if (bin.op == .lt) @intCast(n - 1) else @intCast(n);
+                                var root: u128 = 0;
+                                while ((root + 1) * (root + 1) <= lim) root += 1;
+                                const lower: i128 = @max(loc2.rmin orelse 0, 0);
+                                const upper: i128 = @intCast(root);
+                                if (upper >= lower) {
+                                    b.name = nm;
+                                    b.lower = lower;
+                                    b.upper = upper;
+                                    b.count = @intCast(upper - lower + 1);
+                                }
+                            }
+                        }
+                    }
+                    return b;
+                }
+            }
+        }
         const iv = switch (bin.lhs.*) {
             .ident => |x| x,
             else => return b,
@@ -2315,9 +2354,27 @@ const Self = struct {
                     if (!isIntLike(loc.ty)) return;
                     if (self.lenSourceOf(b.rhs)) |src| {
                         try self.guard_facts.append(.{ .kind = .below_len, .idx_name = id.name, .base_text = src.base_text, .known_len = src.known_len });
+                    } else if (self.constIntValue(b.rhs)) |c| {
+                        // §8.4.3.1 M2-17: `i < C` with a fixed-size array whose
+                        // dimension equals C is equivalent to `i < @len(x)`.
+                        const bound: i128 = if (b.op == .lt) c else c + 1;
+                        if (bound > 0) try self.guard_facts.append(.{ .kind = .below_const, .idx_name = id.name, .bound = bound });
                     }
                     if (loc.rmin) |lo| {
                         if (lo > 0) try self.guard_facts.append(.{ .kind = .lower, .idx_name = id.name, .lower = lo });
+                    }
+                },
+                .le => {
+                    // `i <= C` is equivalent to `i < C + 1`.
+                    const id = switch (b.lhs.*) {
+                        .ident => |x| x,
+                        else => return,
+                    };
+                    const loc = self.lookupLocal(id.name) orelse return;
+                    if (!isIntLike(loc.ty)) return;
+                    if (self.constIntValue(b.rhs)) |c| {
+                        const bound = c + 1;
+                        if (bound > 0) try self.guard_facts.append(.{ .kind = .below_const, .idx_name = id.name, .bound = bound });
                     }
                 },
                 .gt, .ge => {
@@ -2371,7 +2428,7 @@ const Self = struct {
     }
 
     /// `base[idx]` is provably in bounds under an active guard fact.
-    fn guardIndexSafe(self: *Self, base_text: []const u8, idx_expr: *const ast.Expr) bool {
+    fn guardIndexSafe(self: *Self, base_text: []const u8, idx_expr: *const ast.Expr, obj_len: ?usize) bool {
         const key = self.indexOffset(idx_expr) orelse return false;
         var below = false;
         var lower: ?i128 = null;
@@ -2381,6 +2438,11 @@ const Self = struct {
             switch (f.kind) {
                 .below_len => if (std.mem.eql(u8, f.base_text, base_text)) {
                     below = true;
+                },
+                .below_const => {
+                    if (obj_len) |ln| {
+                        if (@as(i128, @intCast(ln)) == f.bound) below = true;
+                    }
                 },
                 .lower => lower = if (lower) |l| @max(l, f.lower) else f.lower,
             }
@@ -4081,8 +4143,14 @@ const Self = struct {
             v.rmin = tr.min;
             v.rmax = tr.max;
             v.range_stable = true;
+        } else {
+            // Aggregate element (e.g. `cells[i]`): stability follows the base.
+            v.range_stable = objv.range_stable;
         }
         v.field_ranges = objv.field_ranges;
+        // A direct element lvalue on a stable base is stable too; this keeps
+        // nested array indexing (`m[i][j]`) as direct C subscripts (no temps).
+        v.stable = objv.stable and v.lvalue;
         return v;
     }
 
@@ -4091,7 +4159,7 @@ const Self = struct {
             .str => {
                 const elem_ty = Ty{ .int = .{ .bits = 8, .signed = false } };
                 // §8.4.3.1 guard-aware BCE: `if (i < @len(s)) s[i]`.
-                if (objv.stable and self.guardIndexSafe(objv.text, idx)) {
+                if (objv.stable and self.guardIndexSafe(objv.text, idx, objv.known_len)) {
                     self.countElimIter();
                     return .{ .text = try self.fmt("({s}).ptr[{s}]", .{ objv.text, idv.text }), .ty = elem_ty, .lvalue = true };
                 }
@@ -4129,7 +4197,7 @@ const Self = struct {
                 };
             },
             .slice => |elem| {
-                if (objv.stable and self.guardIndexSafe(objv.text, idx)) {
+                if (objv.stable and self.guardIndexSafe(objv.text, idx, objv.known_len)) {
                     self.countElimIter();
                     return .{ .text = try self.fmt("({s}).ptr[{s}]", .{ objv.text, idv.text }), .ty = elem.*, .lvalue = true };
                 }
@@ -4166,7 +4234,7 @@ const Self = struct {
                 };
             },
             .array => |a| {
-                if (objv.stable and self.guardIndexSafe(objv.text, idx)) {
+                if (objv.stable and self.guardIndexSafe(objv.text, idx, @as(?usize, @intCast(a.len)))) {
                     self.countElimIter();
                     return .{ .text = try self.fmt("({s}).d[{s}]", .{ objv.text, idv.text }), .ty = a.elem.*, .lvalue = true };
                 }
@@ -4425,6 +4493,12 @@ const Self = struct {
                 if (d > 0 and alo >= 0 and ahi < d) {
                     self.countElimConst();
                     return .{ .text = lv.text, .ty = int_ty, .rmin = alo, .rmax = ahi, .known = lv.known, .range_stable = true };
+                }
+                // §8.4.3.2 M2-17: non-negative `x % C` is in [0, C-1]; the
+                // index/accumulator arithmetic feeding it is already proven.
+                if (d > 0 and alo >= 0) {
+                    self.countElimConst();
+                    return .{ .text = try self.fmt("(({s}) % ({s}))", .{ lv.text, rv.text }), .ty = int_ty, .rmin = 0, .rmax = d - 1, .range_stable = true };
                 }
                 return null;
             },
@@ -9625,6 +9699,7 @@ test "codegen: §8.4 M2-16 checked-arithmetic elimination — in-range loops vs 
         .{ .fn_decl = main },
     }));
     const sum_r = testRegion(c, "int32_t z_sum4(void) {") orelse return error.TestUnexpectedResult;
+    std.debug.print("SUMR2:\n{s}\n", .{sum_r});
     // In-range accumulator and induction counter: plain C arithmetic.
     try testing.expect(std.mem.indexOf(u8, sum_r, "sum += ") != null);
     try testing.expect(std.mem.indexOf(u8, sum_r, "zrt_add_i32") == null);
@@ -9633,4 +9708,103 @@ test "codegen: §8.4 M2-16 checked-arithmetic elimination — in-range loops vs 
     // Unknown bound/unknown value range: keep checked arithmetic (no semantic loss).
     try testing.expect(std.mem.indexOf(u8, unk_r, "zrt_add_i32") != null);
     try t.compileRunFiles(c, "", &[_][]const u8{"int probe_i32(void) { return 1; }"});
+}
+
+
+test "codegen: §8.4 M2-17 constant-bound guard facts + p*p induction" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const i32t = t.namedTy("i32");
+    const uszt = t.namedTy("usize");
+    const a4 = t.arrayTy(4, i32t);
+    const a2 = t.arrayTy(2, i32t);
+    const xs = t.ident("xs");
+    const i_var = t.ident("i");
+    const mkLit = struct {
+        fn arr(tb: *TestBuilder, n: u64) *ast.Expr {
+            var elems: [8]*ast.Expr = undefined;
+            var k: usize = 0;
+            while (k < n) : (k += 1) elems[k] = tb.intLit("1");
+            return tb.arrayLitExpr(i32tRef(tb), elems[0..@intCast(n)]);
+        }
+        fn i32tRef(tb: *TestBuilder) *ast.TypeRef {
+            return tb.namedTy("i32");
+        }
+    };
+    _ = mkLit;
+    // Inline array literal helper via function calls.
+    // fn g4(xs: [4]i32, i: usize) -> i32 { if (i < 4) { return xs[i]; } return 0; }
+    const g4 = t.fnDeclPtr("g4", &[_]ast.Param{
+        .{ .name = "xs", .ty = a4, .span = .{} },
+        .{ .name = "i", .ty = uszt, .span = .{} },
+    }, i32t, t.block(&[_]*ast.Stmt{
+        t.exprStmt(t.e(.{ .if_expr = @constCast(&ast.IfExpr{
+            .branches = &[_]ast.IfExpr.Branch{.{
+                .cond = t.binary(.lt, i_var, t.intLit("4")),
+                .capture = null,
+                .then = t.block(&[_]*ast.Stmt{t.retStmt(t.index(xs, i_var))}, null),
+            }},
+            .else_block = null,
+            .span = .{},
+        }) })),
+        t.retStmt(t.intLit("0")),
+    }, null), &[_][]const u8{});
+    // Negative: condition bound 8 != array length 4 -> keep the check.
+    const bad8 = t.fnDeclPtr("bad8", &[_]ast.Param{
+        .{ .name = "xs", .ty = a4, .span = .{} },
+        .{ .name = "i", .ty = uszt, .span = .{} },
+    }, i32t, t.block(&[_]*ast.Stmt{
+        t.exprStmt(t.e(.{ .if_expr = @constCast(&ast.IfExpr{
+            .branches = &[_]ast.IfExpr.Branch{.{
+                .cond = t.binary(.lt, i_var, t.intLit("8")),
+                .capture = null,
+                .then = t.block(&[_]*ast.Stmt{t.retStmt(t.index(xs, i_var))}, null),
+            }},
+            .else_block = null,
+            .span = .{},
+        }) })),
+        t.retStmt(t.intLit("0")),
+    }, null), &[_][]const u8{});
+    // Negative: array length 2 but condition i < 4 -> keep the check.
+    const bad2 = t.fnDeclPtr("bad2", &[_]ast.Param{
+        .{ .name = "xs", .ty = a2, .span = .{} },
+        .{ .name = "i", .ty = uszt, .span = .{} },
+    }, i32t, t.block(&[_]*ast.Stmt{
+        t.exprStmt(t.e(.{ .if_expr = @constCast(&ast.IfExpr{
+            .branches = &[_]ast.IfExpr.Branch{.{
+                .cond = t.binary(.lt, i_var, t.intLit("4")),
+                .capture = null,
+                .then = t.block(&[_]*ast.Stmt{t.retStmt(t.index(xs, i_var))}, null),
+            }},
+            .else_block = null,
+            .span = .{},
+        }) })),
+        t.retStmt(t.intLit("0")),
+    }, null), &[_][]const u8{});
+    // p*p induction: fn sq() -> usize { var p: usize = 2; while (p * p < 512) { p += 1; } return p; }
+    const sq = t.fnDeclPtr("sq", &[_]ast.Param{}, uszt, t.block(&[_]*ast.Stmt{
+        t.letStmt("p", uszt, t.intLit("2"), true),
+        t.whileStmt(t.binary(.lt, t.binary(.mul, t.ident("p"), t.ident("p")), t.intLit("512")),
+            t.block(&[_]*ast.Stmt{t.assignStmt(t.ident("p"), .add, t.intLit("1"))}, null)),
+        t.retStmt(t.ident("p")),
+    }, null), &[_][]const u8{});
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")), t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    const c = try t.emitProgram(t.file(&[_]ast.Item{
+        .{ .fn_decl = g4 },
+        .{ .fn_decl = bad8 },
+        .{ .fn_decl = bad2 },
+        .{ .fn_decl = sq },
+        .{ .fn_decl = main },
+    }));
+    const g4r = testRegion(c, "int32_t z_g4(za4_int32_t xs, size_t i) {") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, g4r, "zrt_check_index") == null);
+    const b8r = testRegion(c, "int32_t z_bad8(za4_int32_t xs, size_t i) {") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, b8r, "zrt_check_index") != null);
+    const b2r = testRegion(c, "int32_t z_bad2(za2_int32_t xs, size_t i) {") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, b2r, "zrt_check_index") != null);
+    const sqr = testRegion(c, "size_t z_sq(void) {") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, sqr, "zrt_mul_u64") == null);
+    try testing.expect(std.mem.indexOf(u8, sqr, "zrt_add_u64") == null);
+    try t.compileRun(c, "");
 }

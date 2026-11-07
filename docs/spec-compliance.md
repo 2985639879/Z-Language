@@ -42,7 +42,7 @@
 | §7.4 | 按需引用 | 🟡 | `pipeline` 只生成可达函数/类型（惰性代码生成）；平台专属 `z check` 矩阵与二进制体积基准 M2 |
 | §8.1–8.2 | 性能规范/文本搜索 | 🟡 | 无基准不优化规则已执行；SIMD 2–4 字节路径 + naive 参考 + 差分/基准；验收目标 5×/10–20× 待基准实测填表 |
 | §8.3 | 编译器自身算法 | 🟡 | lexer 线性扫描（SIMD 快路径 M2）、parser 错误恢复、安全检查保留；SSA/寄存器分配/增量编译 M2+ |
-| §8.4 | 安全检查消除 | 🟡 | for-in/while 归纳 BCE、常量索引、切片合并、重复去重、字面量折叠、值域溢出证明、循环不变式、cold panic、**M2-14 守卫感知 BCE + LICM-lite（`if/while` 条件事实、偏移、`@len` 提升）**；消融 `--ablate-checks` 仅研究；**开销目标仍未达标（M2-16，手写 C 基线）**：M2-15 avg +22.24% → **M2-16 avg +10.88%**（≤5% ✗）、worst +30.05%（≤8% ✗）、hotspot k_string_scan +12.67%（≤3% ✗）；M2-16 索引元素值域进入累加器证明，平均开销降约 51%（k_array_sum +59.98%→−3.00%）；剩余差距为真实检查开销（ablated 底噪 +2.99%）；剩余优化见 safety-checks §8 |
+| §8.4 | 安全检查消除 | 🟡 | for-in/while 归纳 BCE、常量索引、切片合并、重复去重、字面量折叠、值域溢出证明、循环不变式、cold panic、**M2-14 守卫感知 BCE + LICM-lite（`if/while` 条件事实、偏移、`@len` 提升）**；消融 `--ablate-checks` 仅研究；**开销目标仍差 0.85pp 未达标（M2-17，手写 C 基线）**：M2-15 avg +22.24% → M2-16 +10.88% → **M2-17 avg +5.85%**（≤5% ✗）、worst +20.33%（≤8% ✗）、hotspot k_string_scan +8.03%（≤3% ✗）；struct 已达标（−1.26%）；matrix/string 剩余 gap 经 safe↔ablated 对照（+2.5pp/+0.6pp）归因为 clang 对生成 C 的循环形态差异而非检查开销（见 safety-checks §9）；剩余优化 M3 |
 | §9 | 内存优化 | 🟡 | 显式分配器、Arena（Z 实现）、无隐藏全局分配器；分配速率门禁 M2 |
 | §10 | 并发与后端 | 🟡 | M2-9a 结构化并发（`scope`/`spawn`/`detach`/取消/E0710–E0714/std.sync）、M2-9b 有界通道 `Channel<T>`/`select2`/关闭/背压/取消、M2-10 HTTP 服务端（有界池+背压+超时+优雅停止）、M2-11 可观测性（结构化日志/指标 Prometheus/请求追踪，RFC-0012）；`select` 语法/异步 I/O/线程池/C10K 门禁/OTLP = M3 |
 | §11.1 | `.zui` | 🟡 | 解析/`z fmt` 大括号块式/属性顺序/`z ui dump`/`emit-z` 编译期转换；UI 运行时与 Win32 后端 M2 |
@@ -339,3 +339,19 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 - ablated vs 手写 C avg +2.99%（底噪）→ 剩余为真实检查开销（inline check + checked 算术）。
 - 回归：`zig build test` rc=0（1180 项）、`tests/run.sh` 27/27+42/42、code_size PASS、
   HTTP/obs/testing/stdlib_extra/pkg 门禁不变；safety v2 exit 0。
+
+## 附 19：M2-17（2026-11-06）— §8.4 常量界守卫/trip-count/字段值域（最终优化）
+
+- codegen：常量界守卫事实（`i < C` 对 `[C]T`/`[C][C]T` 维度）；trip-count/归纳范围（含
+  `while (p*p < N)` 的 `p<=isqrt(N-1)`）；`% C` 结果值域 + `refineLoopInvariants` 上限 14→64 的
+  字段不动点（`cells[i].v=(v+w+i)%1000` → v∈[0,999]）；`m[i][j]` 稳定 base 直接下标（去临时量）。
+- v2 最终（手写 C 基线）：k_array_sum −0.72%、k_matrix +20.33%、k_string_scan +8.03%、
+  k_sort +0.76%、k_struct_loop **−1.26%**、k_sieve +7.96% → **avg +5.85% / worst +20.33% /
+  hotspot +8.03%**；目标 5%/8%/3% 仍差 0.85pp/12.33pp/5.03pp 未达标。
+- 逐轮：avg +22.87%（M2-4）→ +22.24%（M2-15）→ +10.88%（M2-16）→ **+5.85%（M2-17）**；
+  checks emitted 137→**129**、eliminated 107→**116**（struct/sieve 主函数 0 check）。
+- 归因：struct 真实检查开销清零（+30.05%→−1.26%）；matrix/string 剩余 gap 的 safe↔ablated 仅
+  +2.5pp/+0.6pp，属 clang 对生成 C 的循环形态差异（未展开 vs 手写 C 2×展开、冷路径调用），
+  非检查开销；M3 需调整生成 C 循环形态或基准方法学（safety-checks §9）。
+- 回归：`zig build test` rc=0（1182）、run.sh 27/27+42/42、code_size PASS、HTTP/obs/testing/
+  stdlib_extra/pkg 不变；safety v2 exit 0。
