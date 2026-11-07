@@ -43,6 +43,7 @@ zig build test                   # 编译器单元测试
 | 包管理最小闭环（RFC-0008） | ✅ | `z pkg add/verify/audit/sbom/publish --dry-run`、确定性 `z.lock`+树哈希、跨包 import；`tests/pkg_run.sh` 14/14 |
 | 结构化并发 v1（RFC-0009） | 🟡 | `scope`/`spawn`/`detach`、协作式取消、`std.sync` 原子/Mutex；OS 线程载体 |
 | 有界通道与背压（RFC-0010） | ✅ | `Channel<T>`/`channel_new`/`select2_recv`、关闭语义、背压、取消响应；e2e 3 次 sha256 一致 |
+| HTTP/1.1 服务端（RFC-0011） | ✅ | 有界工作池、keep-alive/chunked/413/431、Router+中间件、优雅停止；e2e 40/40 ×3；keep-alive p50 164µs |
 | `dyn Interface` 动态分发 + 接口一致性（RFC-0006） | ✅ | vtable/thunk/`?dyn` e2e；静态与动态输出一致；E0704–E0706 负向 |
 | 安全检查消除 pass（§8.4） | 🟡 | 消除率 66%（147→97），`--stats`/消融基准已建；**开销目标未达标**（avg +22.87%，见 `docs/safety-checks.md`） |
 | 运行时（分配/panic/字符串/SIMD 搜索） | ✅ | `zig cc -Wall -Wextra -Werror` 零警告；三方差分一致 |
@@ -52,8 +53,8 @@ zig build test                   # 编译器单元测试
 | 文本搜索基准 | ✅ | SIMD 对纯标量 4.6–11.5×，与 libc 同量级（见 `benchmarks/text_search/results.md`） |
 | 错误 payload、并发、包管理、.zui 运行时、JIT/增量、LSP/DAP、泛型聚合/方法 | ⛔ M2+ | 见 [`ROADMAP.md`](ROADMAP.md)，遇到即显式报错 |
 
-编译器单元测试合计 **1143** 项（token 1 / types 2 / lexer 25 / parser 122 / instantiate 137 /
-checker 277 / codegen 22 / pipeline 332 / pkg 22 / fmt 184 / zui 19）。M1 交付报告见 [`docs/m1-report.md`](docs/m1-report.md)；逐节实现状态见
+编译器单元测试合计 **1166** 项（token 1 / types 2 / lexer 25 / parser 122 / instantiate 137 /
+checker 285 / codegen 24 / pipeline 344 / pkg 22 / fmt 184 / zui 19）。M1 交付报告见 [`docs/m1-report.md`](docs/m1-report.md)；逐节实现状态见
 [`docs/spec-compliance.md`](docs/spec-compliance.md)，诊断码见 [`docs/diagnostics.md`](docs/diagnostics.md)。
 
 ## 仓库结构

@@ -216,6 +216,12 @@ uint32_t zrt_error_code(const char *name); /* 0 (ok) if absent             */
 #define ZRT_ERR_WOULD_BLOCK ((uint32_t)0xFFFF0006u)
 #define ZRT_ERR_CHAN_INVALID ((uint32_t)0xFFFF0007u)
 
+/* Reserved error codes for the HTTP/1.1 server (RFC-0011, M2-10). */
+#define ZRT_ERR_HTTP_INVALID ((uint32_t)0xFFFF0008u) /* bad handle/argument      */
+#define ZRT_ERR_HTTP_ADDR ((uint32_t)0xFFFF0009u)    /* bad host:port / bind      */
+#define ZRT_ERR_HTTP_START ((uint32_t)0xFFFF000Au)   /* run() already running     */
+#define ZRT_ERR_HTTP_STOPPED ((uint32_t)0xFFFF000Bu) /* server already stopped    */
+
 /* ------------------------------------------------------------------------- */
 /* Structured concurrency (RFC-0009, M2-9a) — POSIX threads carrier          */
 /*                                                                           */
@@ -453,6 +459,106 @@ int zrt_chan_select2(uint64_t a, uint64_t b);
 /* Monotonic time helpers (timeouts, rate limiting, diagnostics). */
 uint64_t zrt_now_ns(void);      /* CLOCK_MONOTONIC ns; never goes backwards */
 void zrt_sleep_ns(uint64_t ns); /* relative sleep, EINTR-safe */
+
+/* ------------------------------------------------------------------------- */
+/* HTTP/1.1 server (RFC-0011, M2-10)                                         */
+/* ------------------------------------------------------------------------- */
+/* OWNER: runtime teammate (M2-10). Bounded worker-pool server (NOT one thread
+ * per connection, §10.2):
+ *   - one accept loop (the thread calling zrt_http_server_run) polls the
+ *     listening socket with a 100 ms timeout and checks the stop flag, the
+ *     SIGINT/SIGTERM flag (installed once, before the first run) and the TLS
+ *     scope cancellation flag;
+ *   - `workers` worker threads (clamped to 1..64, 0 = default 4) take accepted
+ *     connections from a bounded queue (queue_cap clamped to 1..4096,
+ *     0 = default 64). A connection arriving while the queue is full gets a
+ *     minimal `503 Service Unavailable` and is closed (backpressure, §10.4);
+ *   - each connection is served synchronously with a 5 s receive timeout
+ *     (SO_RCVTIMEO): HTTP/1.1 request line/header parsing, Content-Length or
+ *     chunked request bodies, keep-alive (HTTP/1.1 default unless
+ *     Connection: close; HTTP/1.0 only with Connection: keep-alive), at most
+ *     100 requests per connection.
+ *
+ * Limits: request line 8 KiB, single header 8 KiB, headers 32 KiB total and at
+ * most 100, body 1 MiB. Violations answer 431 (line/headers), 413 (body), 400
+ * (malformed) or 408 (receive timeout mid-request) and close the connection;
+ * every such error bumps the error counter.
+ *
+ * Responses: status line + headers + body with automatic `Date` and `Server`
+ * headers. The runtime always knows the body length and emits
+ * `Content-Length` by default; if the handler sets
+ * `Transfer-Encoding: chunked`, HTTP/1.1 responses use chunked framing and
+ * HTTP/1.0 falls back to close-delimited framing. HEAD responses keep the
+ * headers (including Content-Length) but never send a body.
+ *
+ * Handler contract: `handler(req, res, user)`, where req/res are opaque
+ * handles for the accessors/setters below. Return 0 after setting the
+ * response; a non-zero return makes the runtime discard the response and send
+ * `500` (and bumps the error counter).
+ *
+ * zrt_http_server_run() blocks. It returns 0 after a graceful stop
+ * (zrt_http_server_stop(), SIGINT/SIGTERM) or ZRT_ERR_CANCELLED when the
+ * calling thread's scope is cancelled (after the same graceful stop).
+ * ZRT_ERR_HTTP_INVALID / _START / _STOPPED report bad handles or lifecycle
+ * misuse.
+ *
+ * Z `extern fn` interoperability (see std/http.z): strings cross the ABI as
+ * `zstr` by value (Z `str`), pointers are never const (Z has no `*const T`),
+ * and out-parameters are primitives or `zstr *` (Z `*mut str`).
+ * zrt_http_server_bound_addr() returns a runtime-owned zstr valid until
+ * zrt_http_server_free(); zrt_http_server_bound_port() returns the actual
+ * port (needed when the address asked for port 0).
+ */
+
+typedef int (*zrt_http_handler)(uint64_t req, uint64_t res, uint8_t *user);
+
+/* Create + bind + listen. `addr` is "host:port" (port may be 0). Returns 0
+ * when the address is invalid or bind/listen fails. */
+uint64_t zrt_http_server_new(zstr addr, size_t workers, size_t queue_cap);
+/* Blocking serve loop; see the handler contract above. */
+int zrt_http_server_run(uint64_t srv, zrt_http_handler handler, uint8_t *user);
+/* Idempotent graceful stop: stop accepting, let workers finish the queued
+ * connections, then unblock run(). Safe from another thread or a signal
+ * handler (only sets atomics and broadcasts). */
+int zrt_http_server_stop(uint64_t srv);
+/* Actual "host:port" (runtime-owned buffer, valid until server_free) or
+ * {NULL, 0}; actual port number or -1. */
+zstr zrt_http_server_bound_addr(uint64_t srv);
+int zrt_http_server_bound_port(uint64_t srv);
+/* Must be called after run() returned; no other thread may use the server. */
+void zrt_http_server_free(uint64_t srv);
+/* Minimal observability counters (atomic, monotonic). */
+uint64_t zrt_http_server_requests(uint64_t srv);
+uint64_t zrt_http_server_errors(uint64_t srv);
+
+/* Request accessors: returned zstr points into per-request storage valid until
+ * the handler returns. Invalid handles yield {NULL, 0}. */
+zstr zrt_http_req_method(uint64_t req);
+zstr zrt_http_req_path(uint64_t req);  /* path only, without "?query" */
+zstr zrt_http_req_query(uint64_t req); /* bytes after '?', no %-decoding */
+/* 11 = HTTP/1.1, 10 = HTTP/1.0, 0 = invalid handle. */
+int zrt_http_req_version(uint64_t req);
+/* Case-insensitive header lookup: 0 = found (*out written), 1 = not found,
+ * -1 = invalid handle/out. First matching header wins. */
+int zrt_http_req_header(uint64_t req, zstr name, zstr *out);
+/* Decoded request body bytes (may contain NUL); valid until handler returns. */
+zstr zrt_http_req_body(uint64_t req);
+/* Extra []u8 accessor: body pointer (NULL when empty) + length. */
+uint8_t *zrt_http_req_body_ptr(uint64_t req, size_t *len);
+/* Per-request user-context slot (uintptr_t, 0 = none). std.Router uses it to
+ * carry match parameters; the runtime never interprets or frees it, and it is
+ * reset to 0 for every request. */
+uint64_t zrt_http_req_ctx(uint64_t req);
+void zrt_http_req_set_ctx(uint64_t req, uint64_t ctx);
+
+/* Response setters (0 = ok). Names/values and body are copied into
+ * runtime-owned storage; repeated calls replace status/body and append
+ * headers. */
+int zrt_http_res_status(uint64_t res, int32_t code);
+int zrt_http_res_header(uint64_t res, zstr key, zstr value);
+int zrt_http_res_body(uint64_t res, zstr body);
+/* Extra []u8 accessor: copy `len` raw bytes into the response body. */
+int zrt_http_res_body_ptr(uint64_t res, uint8_t *body, size_t len);
 
 
 

@@ -92,6 +92,9 @@ const Ty = union(enum) {
     error_union: *Ty,
     ptr: PtrTy,
     raw_ptr: PtrTy,
+    /// Function pointer type: `fn (A, B) -> C` (RFC-0011 / M1 subset §4.5).
+    /// `ret` is a pointer to keep the union's size finite (recursive types).
+    func: FuncTy,
     named: []const u8,
     /// A bare `uint32_t` error code (`error.NAME`, catch binding).
     error_code,
@@ -101,7 +104,44 @@ const Ty = union(enum) {
     const IntTy = struct { bits: u16, signed: bool, alias: ?[]const u8 = null };
     const ArrayTy = struct { len: u64, elem: *Ty };
     const PtrTy = struct { child: *Ty, mutable: bool };
+    const FuncTy = struct { params: []const Ty, ret: *Ty };
 };
+
+fn isFuncTy(t: Ty) bool {
+    return t == .func;
+}
+
+fn tyEql(a: Ty, b: Ty) bool {
+    if (@as(std.meta.Tag(Ty), a) != @as(std.meta.Tag(Ty), b)) return false;
+    return switch (a) {
+        .void, .bool_, .char_, .str, .error_code, .null_ty, .unknown => true,
+        .int => |x| x.bits == b.int.bits and x.signed == b.int.signed,
+        .float => |x| x == b.float,
+        .slice, .many_ptr, .optional, .error_union => |x| tyEql(x.*, switch (b) {
+            .slice => |y| y.*,
+            .many_ptr => |y| y.*,
+            .optional => |y| y.*,
+            .error_union => |y| y.*,
+            else => unreachable,
+        }),
+        .array => |x| x.len == b.array.len and tyEql(x.elem.*, b.array.elem.*),
+        .ptr, .raw_ptr => |x| x.mutable == (switch (b) {
+            .ptr => |y| y.mutable,
+            .raw_ptr => |y| y.mutable,
+            else => unreachable,
+        }) and tyEql(x.child.*, switch (b) {
+            .ptr => |y| y.child.*,
+            .raw_ptr => |y| y.child.*,
+            else => unreachable,
+        }),
+        .func => |x| blk: {
+            if (x.params.len != b.func.params.len) break :blk false;
+            for (x.params, b.func.params) |pa, pb| if (!tyEql(pa, pb)) break :blk false;
+            break :blk tyEql(x.ret.*, b.func.ret.*);
+        },
+        .named => |x| std.mem.eql(u8, x, b.named),
+    };
+}
 
 fn isVoid(t: Ty) bool {
     return switch (t) {
@@ -648,6 +688,7 @@ const Self = struct {
             .error_union => |e| try self.fmt("e_{s}", .{try self.mangle(e.*)}),
             .ptr => |p| try self.fmt("r_{s}", .{try self.mangle(p.child.*)}),
             .raw_ptr => |p| try self.fmt("rp_{s}", .{try self.mangle(p.child.*)}),
+            .func => |f| try self.fmt("fn_{s}", .{try self.mangle(f.ret.*)}),
             .named => |n| try self.fmt("n_{s}", .{try self.sanitizeTypeName(n)}),
             .error_code => "errcode",
             .null_ty => "null",
@@ -673,10 +714,30 @@ const Self = struct {
             },
             .ptr => |p| self.fmt("{s}*", .{try self.cType(p.child.*)}),
             .raw_ptr => |p| self.fmt("{s}*", .{try self.cType(p.child.*)}),
+            .func => |f| self.fmt("{s} (*)({s})", .{ try self.cType(f.ret.*), try self.cParamTypes(f.params) }),
             .named => |n| self.ensureNamed(n),
             .error_code => "uint32_t",
             .null_ty => "void*",
             .unknown => "int32_t",
+        };
+    }
+
+    fn cParamTypes(self: *Self, params: []const Ty) anyerror![]const u8 {
+        if (params.len == 0) return "void";
+        var out = Buf.init(self.alloc);
+        for (params, 0..) |p, i| {
+            if (i != 0) try out.appendSlice(", ");
+            try out.appendSlice(try self.cType(p));
+        }
+        return out.items;
+    }
+
+    /// C declaration with the name placed correctly (`Ret (*name)(args)` for
+    /// function-pointer types, `Type name` otherwise).
+    fn cDeclarator(self: *Self, ty: Ty, name: []const u8) anyerror![]const u8 {
+        return switch (ty) {
+            .func => |f| self.fmt("{s} (*{s})({s})", .{ try self.cType(f.ret.*), name, try self.cParamTypes(f.params) }),
+            else => self.fmt("{s} {s}", .{ try self.cType(ty), name }),
         };
     }
 
@@ -688,8 +749,11 @@ const Self = struct {
     fn ensureSlice(self: *Self, elem: *Ty) ![]const u8 {
         const name = try self.fmt("zs_{s}", .{try self.mangle(elem.*)});
         if (self.unit_names.contains(name)) return name;
-        const elem_c = try self.cType(elem.*);
-        const code = try self.fmt("typedef struct {{ {s}* ptr; size_t len; }} {s};", .{ elem_c, name });
+        const member = switch (elem.*) {
+            .func => |f| try self.fmt("{s} (*ptr)({s})", .{ try self.cType(f.ret.*), try self.cParamTypes(f.params) }),
+            else => try self.fmt("{s}* ptr", .{try self.cType(elem.*)}),
+        };
+        const code = try self.fmt("typedef struct {{ {s}; size_t len; }} {s};", .{ member, name });
         try self.addUnit(name, code);
         return name;
     }
@@ -697,8 +761,12 @@ const Self = struct {
     fn ensureArray(self: *Self, len: u64, elem: *Ty) ![]const u8 {
         const name = try self.fmt("za{d}_{s}", .{ len, try self.mangle(elem.*) });
         if (self.unit_names.contains(name)) return name;
-        const elem_c = try self.cType(elem.*);
-        const code = try self.fmt("typedef struct {{ {s} d[{d}]; }} {s};", .{ elem_c, len, name });
+        // RFC-0011: arrays of function pointers need declarator syntax.
+        const member = switch (elem.*) {
+            .func => |f| try self.fmt("{s} (*d[{d}])({s})", .{ try self.cType(f.ret.*), len, try self.cParamTypes(f.params) }),
+            else => try self.fmt("{s} d[{d}]", .{ try self.cType(elem.*), len }),
+        };
+        const code = try self.fmt("typedef struct {{ {s}; }} {s};", .{ member, name });
         try self.addUnit(name, code);
         return name;
     }
@@ -745,8 +813,7 @@ const Self = struct {
                 try code.writer().print("  char _z_pad;\n", .{});
             }
             for (agg.fields) |fld| {
-                const fc = try self.cType(fld.ty);
-                try code.writer().print("  {s} {s};\n", .{ fc, try self.cIdent(fld.name) });
+                try code.writer().print("  {s};\n", .{try self.cDeclarator(fld.ty, try self.cIdent(fld.name))});
             }
             try code.writer().print("}};", .{});
             try self.addUnit(c_name, code.items);
@@ -884,8 +951,10 @@ const Self = struct {
             .ptr => |p| Ty{ .ptr = .{ .child = try self.mk(try self.tyFromRef(p.child)), .mutable = p.mutable } },
             .raw_ptr => |p| Ty{ .raw_ptr = .{ .child = try self.mk(try self.tyFromRef(p.child)), .mutable = p.mutable } },
             .func => |f| blk: {
-                _ = f;
-                break :blk Ty.unknown;
+                var params = std.ArrayList(Ty).init(self.alloc);
+                for (f.params) |p| try params.append(try self.tyFromRef(p));
+                const ret: Ty = if (f.ret) |ret_ref| try self.tyFromRef(ret_ref) else Ty.void;
+                break :blk Ty{ .func = .{ .params = params.items, .ret = try self.mk(ret) } };
             },
         };
     }
@@ -910,7 +979,12 @@ const Self = struct {
             .ptr => |pp| Ty{ .ptr = .{ .child = try self.mk(try self.tyFromTypeId(pp.child)), .mutable = pp.mutable } },
             .raw_ptr => |pp| Ty{ .raw_ptr = .{ .child = try self.mk(try self.tyFromTypeId(pp.child)), .mutable = pp.mutable } },
             .named => |n| self.tyFromNamed(n, &.{}),
-            .func => Ty.unknown,
+            .func => |f| blk: {
+                var params = std.ArrayList(Ty).init(self.alloc);
+                for (f.params) |pid| try params.append(try self.tyFromTypeId(pid));
+                const ret = try self.tyFromTypeId(f.ret);
+                break :blk Ty{ .func = .{ .params = params.items, .ret = try self.mk(ret) } };
+            },
             .comptime_int => i32Ty(),
             .comptime_float => Ty{ .float = 64 },
             .null_type => Ty.null_ty,
@@ -2210,6 +2284,9 @@ const Self = struct {
                     if (c.ty) |t| break :blk t;
                     break :blk self.inferExprTy(c.decl.value, null) catch Ty.unknown;
                 }
+                if (self.resolveFn(self.cur_module, x.name)) |f| {
+                    if (!f.is_method and f.decl.generics.len == 0) break :blk self.fnValueTy(f) catch Ty.unknown;
+                }
                 break :blk Ty.unknown;
             },
             .field => |x| blk: {
@@ -2492,8 +2569,7 @@ const Self = struct {
         try code.writer().print("struct {s} {{\n", .{agg.c_name});
         if (agg.fields.len == 0) try code.writer().print("  char _z_pad;\n", .{});
         for (agg.fields) |fld| {
-            const fc = try self.cType(fld.ty);
-            try code.writer().print("  {s} {s};\n", .{ fc, try self.cIdent(fld.name) });
+            try code.writer().print("  {s};\n", .{try self.cDeclarator(fld.ty, try self.cIdent(fld.name))});
         }
         try code.writer().print("}};", .{});
         try self.addUnit(agg.c_name, code.items);
@@ -2958,8 +3034,7 @@ const Self = struct {
         var out = Buf.init(self.alloc);
         for (f.params, 0..) |p, i| {
             if (i != 0) try out.appendSlice(", ");
-            const pc = try self.cType(p.ty);
-            try out.writer().print("{s} {s}", .{ pc, p.cname });
+            try out.writer().print("{s}", .{try self.cDeclarator(p.ty, p.cname)});
         }
         return out.items;
     }
@@ -3053,14 +3128,35 @@ const Self = struct {
 
     fn declareTemp(self: *Self, buf: *Buf, ty: Ty, prefix: []const u8) ![]const u8 {
         const name = try self.tmp(prefix);
-        const tc = try self.cType(ty);
-        try self.line(buf, "{s} {s} = {{0}};", .{ tc, name });
+        try self.line(buf, "{s} = {{0}};", .{try self.cDeclarator(ty, name)});
         return name;
     }
 
     /// Apply the implicit `T` -> `?T` promotion (§9.2) where a typed
     /// destination expects an optional. Never wraps unknown/optional values.
+    /// Ty for a named function value (raw C function as `fn (...)`). Methods are
+    /// not first-class in M2 (E0901 at use sites).
+    fn fnValueTy(self: *Self, f: *FnInfo) !Ty {
+        var params = std.ArrayList(Ty).init(self.alloc);
+        for (f.params) |p| {
+            if (p.is_self) continue;
+            try params.append(p.ty);
+        }
+        return Ty{ .func = .{ .params = params.items, .ret = try self.mk(f.ret) } };
+    }
+
     fn coerce(self: *Self, v: Val, target: Ty) !Val {
+        // RFC-0011: function pointers are values; require an identical signature
+        // (C ABI must match exactly, e.g. extern callbacks).
+        if (isFuncTy(target)) {
+            if (!isFuncTy(v.ty)) {
+                return self.cgErr("E0901", .{}, "codegen: expected a function pointer value, found a non-function value", .{});
+            }
+            if (!tyEql(v.ty, target)) {
+                return self.cgErr("E0901", .{}, "codegen: function pointer signature is not C-ABI compatible (RFC-0011 §extern callbacks)", .{});
+            }
+            return v;
+        }
         // RFC-0006: `&T`/`&mut T` -> `dyn Interface` fat pointer coercion.
         if (self.dynIfaceOfTy(target)) |iface| return self.coerceToDyn(v, iface);
         switch (target) {
@@ -3344,6 +3440,17 @@ const Self = struct {
                     }
                     return v;
                 }
+                // RFC-0011: a named function used as a value decays to a C
+                // function pointer (`&z_named` / function name).
+                if (self.resolveFn(self.cur_module, x.name)) |f| {
+                    if (f.is_method) {
+                        return self.cgErr("E0901", x.span, "codegen: methods are not first-class values in M2 (`{s}`)", .{x.name});
+                    }
+                    if (f.decl.generics.len != 0) {
+                        return self.cgErr("E0901", x.span, "codegen: generic function '{s}' needs a monomorphized instance before use as a value", .{x.name});
+                    }
+                    return .{ .text = f.c_name, .ty = try self.fnValueTy(f) };
+                }
                 return self.cgErr("E0901", x.span, "codegen: unresolved identifier '{s}'", .{x.name});
             },
             .self_ref => |x| {
@@ -3368,6 +3475,17 @@ const Self = struct {
                             return .{ .text = try self.foldedIntText(ty, kv), .ty = ty, .known = kv };
                         }
                     }
+                }
+                // RFC-0011 +協作裁決: fn value <-> raw pointer casts (unsafe gated
+                // by the checker). Use an explicit uintptr_t intermediate so clang
+                // -Wall -Wextra -Werror stays clean.
+                const fn_to_ptr = isFuncTy(v.ty) and (isPtrLike(ty) or isIntLike(ty));
+                const ptr_to_fn = isFuncTy(ty) and (isPtrLike(v.ty) or isIntLike(v.ty));
+                if (fn_to_ptr or ptr_to_fn) {
+                    return .{
+                        .text = try self.fmt("(({s})(uintptr_t)({s}))", .{ try self.cType(ty), v.text }),
+                        .ty = ty,
+                    };
                 }
                 const tc = try self.cType(ty);
                 var cv = Val{ .text = try self.fmt("(({s})({s}))", .{ tc, v.text }), .ty = ty };
@@ -3489,11 +3607,22 @@ const Self = struct {
             if (child) |ct| {
                 if (self.aggForTy(ct)) |agg2| {
                     if (self.fieldOf(agg2, name)) |f| {
-                        return .{ .text = try self.fmt("(({s})->{s})", .{ objv.text, try self.cIdent(name) }), .ty = f.ty };
+                        // `(*ptr).field` through a pointer receiver is an lvalue and
+                        // must stay direct (no copy), notably for array fields:
+                        // `self.items[i] = v` must write through the pointer.
+                        var fv = Val{
+                            .text = try self.fmt("(({s})->{s})", .{ objv.text, try self.cIdent(name) }),
+                            .ty = f.ty,
+                            .lvalue = true,
+                            .stable = objv.stable,
+                        };
+                        fv.range_stable = objv.range_stable;
+                        return fv;
                     }
                 }
             }
-            return .{ .text = try self.fmt("(({s}).{s})", .{ objv.text, try self.cIdent(name) }), .ty = Ty.unknown };
+            const sep2: []const u8 = if (isPtrLike(obj_ty)) "->" else ".";
+            return .{ .text = try self.fmt("(({s}){s}{s})", .{ objv.text, sep2, try self.cIdent(name) }), .ty = Ty.unknown, .lvalue = isPtrLike(obj_ty) };
         };
         const fld = self.fieldOf(agg, name) orelse
             return self.cgErr("E0901", .{}, "codegen: unknown field '{s}' on '{s}'", .{ name, agg.name });
@@ -4374,7 +4503,7 @@ const Self = struct {
     fn zeroInitText(self: *Self, ty: Ty) []const u8 {
         _ = self;
         return switch (ty) {
-            .void, .bool_, .char_, .int, .float, .str, .many_ptr, .ptr, .raw_ptr, .error_code, .null_ty, .unknown => "0",
+            .void, .bool_, .char_, .int, .float, .str, .many_ptr, .ptr, .raw_ptr, .func, .error_code, .null_ty, .unknown => "0",
             .slice, .array, .optional, .error_union, .named => "{0}",
         };
     }
@@ -4761,6 +4890,37 @@ const Self = struct {
         return .{ .text = out.items, .ty = ret_ty };
     }
 
+    /// RFC-0011: C function-pointer indirect call `f(args...)` where `callee` is
+    /// a value of `fn (...)` type (parameter/local/field/cast/unsafe deref).
+    fn emitIndirectCall(self: *Self, buf: *Buf, callee: *const ast.Expr, args: []const *ast.Expr, at: *const ast.Expr) !Val {
+        const cv = try self.expr(buf, callee, null);
+        return self.emitIndirectCallVal(buf, cv, args, at);
+    }
+
+    fn emitIndirectCallVal(self: *Self, buf: *Buf, cv: Val, args: []const *ast.Expr, at: *const ast.Expr) !Val {
+        const f = switch (cv.ty) {
+            .func => |ft| ft,
+            else => return self.cgErr("E0901", ast.exprSpan(at), "codegen: callee is not a function value (missing checker type?)", .{}),
+        };
+        var out = Buf.init(self.alloc);
+        try out.writer().print("({s})(", .{cv.text});
+        var i: usize = 0;
+        for (f.params) |p| {
+            if (i >= args.len) {
+                return self.cgErr("E0901", ast.exprSpan(at), "codegen: too few arguments for indirect call", .{});
+            }
+            const av = try self.coerce(try self.expr(buf, args[i], p), p);
+            if (i != 0) try out.appendSlice(", ");
+            try out.appendSlice(av.text);
+            i += 1;
+        }
+        if (i != args.len) {
+            return self.cgErr("E0901", ast.exprSpan(at), "codegen: too many arguments for indirect call", .{});
+        }
+        try out.append(')');
+        return .{ .text = out.items, .ty = f.ret.* };
+    }
+
     fn callExpr(self: *Self, buf: *Buf, call_expr: *const ast.Expr, callee: *const ast.Expr, args: []const *ast.Expr) !Val {
         // RFC-0004: monomorphized call sites are keyed by the call expression;
         // resolve them through `fn_sigs` by mangled name instead of source name.
@@ -4793,6 +4953,10 @@ const Self = struct {
                         return self.cgErr("E0901", x.span, "codegen: generic function '{s}' called without a monomorphization mapping (checker bug)", .{x.name});
                     }
                     return self.maybeAutoTry(buf, try self.emitCall(buf, f, null, args, callee));
+                }
+                // RFC-0011: `f(x)` where `f` is a local/parameter of `fn` type.
+                if (self.exprTy(callee, null) catch Ty.unknown == .func) {
+                    return self.maybeAutoTry(buf, try self.emitIndirectCall(buf, callee, args, callee));
                 }
                 return self.cgErr("E0901", x.span, "codegen: call to unresolved function '{s}'", .{x.name});
             },
@@ -4828,11 +4992,34 @@ const Self = struct {
                 if (self.dynIfaceOfTy(recv_ty)) |iface| {
                     return self.emitDynCall(buf, iface, recv, x.name, args, callee);
                 }
-                const method = self.resolveMethod(recv_ty, x.name) orelse
-                    return self.cgErr("E0901", ast.exprSpan(callee), "codegen: no method '{s}' for receiver (checker should have caught this)", .{x.name});
-                return self.maybeAutoTry(buf, try self.emitCall(buf, method, .{ .recv = recv, .via_ptr = via_ptr }, args, callee));
+                if (self.resolveMethod(recv_ty, x.name)) |method| {
+                    return self.maybeAutoTry(buf, try self.emitCall(buf, method, .{ .recv = recv, .via_ptr = via_ptr }, args, callee));
+                }
+                // RFC-0011: not a method — `obj.field(args)` where the field is a
+                // function pointer (HTTP handler fields, function-pointer tables).
+                if (self.aggForTy(recv_ty)) |agg| {
+                    if (self.fieldOf(agg, x.name)) |fld| {
+                        const sep: []const u8 = if (isPtrLike(recv.ty)) "->" else ".";
+                        const fv = Val{
+                            .text = try self.fmt("(({s}){s}{s})", .{ recv.text, sep, try self.cIdent(x.name) }),
+                            .ty = fld.ty,
+                            .lvalue = true,
+                        };
+                        if (isFuncTy(fv.ty)) {
+                            return self.maybeAutoTry(buf, try self.emitIndirectCallVal(buf, fv, args, callee));
+                        }
+                    }
+                }
+                return self.cgErr("E0901", ast.exprSpan(callee), "codegen: no method or function-pointer field '{s}' for receiver (checker should have caught this)", .{x.name});
             },
-            else => return self.cgErr("E0901", ast.exprSpan(callee), "codegen: unsupported call target in M1", .{}),
+            else => {
+                // RFC-0011: `((fn_type)(uintptr_t)user)(...)` and other computed
+                // function-pointer values (cast/deref/unwrap in unsafe bridges).
+                if (self.exprTy(callee, null) catch Ty.unknown == .func) {
+                    return self.maybeAutoTry(buf, try self.emitIndirectCall(buf, callee, args, callee));
+                }
+                return self.cgErr("E0901", ast.exprSpan(callee), "codegen: unsupported call target in M1", .{});
+            },
         }
     }
 
@@ -5101,8 +5288,7 @@ const Self = struct {
         try struct_code.writer().print("typedef struct {s} {{\n", .{args_ty});
         if (fields.items.len == 0) try struct_code.writer().print("  char _z_pad;\n", .{});
         for (fields.items) |fld| {
-            const fc = try self.cType(fld.ty);
-            try struct_code.writer().print("  {s} {s};\n", .{ fc, fld.name });
+            try struct_code.writer().print("  {s};\n", .{try self.cDeclarator(fld.ty, fld.name)});
         }
         try struct_code.writer().print("}} {s};", .{args_ty});
         try self.addUnit(args_ty, try self.alloc.dupe(u8, struct_code.items));
@@ -5203,41 +5389,52 @@ const Self = struct {
                     initv = try self.expr(buf, init_e, declared_ty);
                     if (isUnknown(ty)) ty = initv.?.ty;
                 }
-                const cty = try self.cType(ty);
-                const cname = try self.cIdent(x.name);
-                if (initv) |v| {
-                    const cv = try self.coerce(v, ty);
-                    try self.line(buf, "{s} {s} = {s};", .{ cty, cname, cv.text });
+                if (std.mem.eql(u8, x.name, "_") or isVoid(ty)) {
+                    // `let _ = expr;` (wildcard, any type) and void-typed
+                    // temporaries (`catch`/`try` on !void) have no C variable:
+                    // evaluate for side effects only (no `void x`/redefinition).
+                    if (initv) |v| {
+                        try self.line(buf, "(void)({s});", .{v.text});
+                    } else {
+                        try self.line(buf, "(void)0;", .{});
+                    }
                 } else {
-                    try self.line(buf, "{s} {s} = {{0}};", .{ cty, cname });
-                }
-                // Unused locals are reported by `z lint` (L0003); do not leak
-                // that into the generated C's warning stream.
-                try self.line(buf, "(void){s};", .{cname});
-                try self.registerLocal(x.name, cname, ty, x.is_var);
-                if (initv) |v| {
-                    if (v.rmin) |lo| if (v.rmax) |hi| self.setLocalRange(x.name, lo, hi);
-                    if (v.field_ranges) |fm| {
-                        if (self.scopes.items.len != 0) {
-                            const top = &self.scopes.items[self.scopes.items.len - 1];
-                            if (top.getPtr(x.name)) |loc| loc.field_ranges = fm;
+                    const cname = try self.cIdent(x.name);
+                    const cdecl = try self.cDeclarator(ty, cname);
+                    if (initv) |v| {
+                        const cv = try self.coerce(v, ty);
+                        try self.line(buf, "{s} = {s};", .{ cdecl, cv.text });
+                    } else {
+                        try self.line(buf, "{s} = {{0}};", .{cdecl});
+                    }
+                    // Unused locals are reported by `z lint` (L0003); do not leak
+                    // that into the generated C's warning stream.
+                    try self.line(buf, "(void){s};", .{cname});
+                    try self.registerLocal(x.name, cname, ty, x.is_var);
+                    if (initv) |v| {
+                        if (v.rmin) |lo| if (v.rmax) |hi| self.setLocalRange(x.name, lo, hi);
+                        if (v.field_ranges) |fm| {
+                            if (self.scopes.items.len != 0) {
+                                const top = &self.scopes.items[self.scopes.items.len - 1];
+                                if (top.getPtr(x.name)) |loc| loc.field_ranges = fm;
+                            }
                         }
                     }
-                }
-                if (x.init) |init_e| {
-                    const base = self.lenBaseOf(init_e);
-                    self.setLocalLenBase(x.name, base);
-                    if (base) |_| {
-                        if (self.scopes.items.len != 0) {
-                            const top = &self.scopes.items[self.scopes.items.len - 1];
-                            if (top.getPtr(x.name)) |loc| {
-                                // Resolve the length count if the base AST is available.
-                                switch (init_e.*) {
-                                    .builtin => |b| if (b.args.len == 1) {
-                                        loc.len_count = self.collectionLenOf(b.args[0]);
-                                    },
-                                    .field => |f| loc.len_count = self.collectionLenOf(f.obj),
-                                    else => {},
+                    if (x.init) |init_e| {
+                        const base = self.lenBaseOf(init_e);
+                        self.setLocalLenBase(x.name, base);
+                        if (base) |_| {
+                            if (self.scopes.items.len != 0) {
+                                const top = &self.scopes.items[self.scopes.items.len - 1];
+                                if (top.getPtr(x.name)) |loc| {
+                                    // Resolve the length count if the base AST is available.
+                                    switch (init_e.*) {
+                                        .builtin => |b| if (b.args.len == 1) {
+                                            loc.len_count = self.collectionLenOf(b.args[0]);
+                                        },
+                                        .field => |f| loc.len_count = self.collectionLenOf(f.obj),
+                                        else => {},
+                                    }
                                 }
                             }
                         }
@@ -6083,6 +6280,10 @@ const TestBuilder = struct {
         return self.e(.{ .self_ref = .{ .span = .{} } });
     }
 
+    fn index(self: *TestBuilder, obj: *ast.Expr, idx: *ast.Expr) *ast.Expr {
+        return self.e(.{ .index = .{ .obj = obj, .index = idx, .span = .{} } });
+    }
+
     fn field(self: *TestBuilder, obj: *ast.Expr, name: []const u8) *ast.Expr {
         return self.e(.{ .field = .{ .obj = obj, .name = name, .span = .{} } });
     }
@@ -6129,6 +6330,18 @@ const TestBuilder = struct {
 
     fn spawnStmt(self: *TestBuilder, callee: *ast.Expr, detach: bool) *ast.Stmt {
         return self.s(.{ .spawn_stmt = .{ .callee = callee, .detach = detach, .span = .{} } });
+    }
+
+    fn funcTyRef(self: *TestBuilder, params: []const *ast.TypeRef, ret: ?*ast.TypeRef) *ast.TypeRef {
+        const p = self.alloc.create(ast.TypeRef) catch unreachable;
+        p.* = .{ .func = .{ .params = params, .ret = ret } };
+        return p;
+    }
+
+    fn rawPtrTy(self: *TestBuilder, child: *ast.TypeRef, mutable: bool) *ast.TypeRef {
+        const p = self.alloc.create(ast.TypeRef) catch unreachable;
+        p.* = .{ .raw_ptr = .{ .child = child, .mutable = mutable } };
+        return p;
     }
 
     fn arrayTy(self: *TestBuilder, len: u64, elem: *ast.TypeRef) *ast.TypeRef {
@@ -6339,6 +6552,12 @@ const TestBuilder = struct {
     }
 
     fn compileRun(self: *TestBuilder, c_source: []const u8, expected_stdout: []const u8) !void {
+        try self.compileRunFiles(c_source, expected_stdout, &.{});
+    }
+
+    /// Compile+run the generated C together with extra C translation units
+    /// (used for extern-callback ABI tests, RFC-0011).
+    fn compileRunFiles(self: *TestBuilder, c_source: []const u8, expected_stdout: []const u8, extra_sources: []const []const u8) !void {
         std.fs.cwd().access("runtime/zrt.c", .{}) catch return error.SkipZigTest;
         const zig = self.findZig() orelse return error.SkipZigTest;
         const stamp = std.time.nanoTimestamp();
@@ -6350,14 +6569,23 @@ const TestBuilder = struct {
             defer f.close();
             try f.writeAll(c_source);
         }
+        var args = std.ArrayList([]const u8).init(self.alloc);
+        try args.appendSlice(&[_][]const u8{
+            zig, "cc", "-std=c11", "-O1", "-pthread", "-Wall", "-Wextra", "-Werror", "-I", "runtime", c_path,
+        });
+        for (extra_sources, 0..) |src, i| {
+            const ep = try std.fmt.allocPrint(self.alloc, "{s}/extra_{d}.c", .{ dir, i });
+            var f = try std.fs.createFileAbsolute(ep, .{});
+            try f.writeAll(src);
+            f.close();
+            try args.append(ep);
+        }
+        try args.append("runtime/zrt.c");
         const exe_path = try std.fmt.allocPrint(self.alloc, "{s}/program", .{dir});
-        const compile_argv = [_][]const u8{
-            zig,     "cc",     "-std=c11", "-O1", "-pthread", "-Wall", "-Wextra", "-Werror",
-            "-I",    "runtime", c_path,  "runtime/zrt.c", "-o", exe_path,
-        };
+        try args.appendSlice(&[_][]const u8{ "-o", exe_path });
         const comp = try std.process.Child.run(.{
             .allocator = self.alloc,
-            .argv = &compile_argv,
+            .argv = args.items,
             .max_output_bytes = 16 * 1024 * 1024,
         });
         switch (comp.term) {
@@ -8264,4 +8492,171 @@ test "codegen: RFC-0010 channels e2e — scope+spawn producer/consumer via zrt_c
         .{ .fn_decl = main },
     }));
     try t.compileRun(c, "3\n");
+}
+
+test "codegen: RFC-0011 function pointers — let/param/field/array, extern callbacks, fn<->ptr casts" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const i32t = t.namedTy("i32");
+    const u64t = t.namedTy("u64");
+    const u8t = t.namedTy("u8");
+    const voidt = t.namedTy("void");
+    const raw_u8 = t.rawPtrTy(u8t, true);
+    const fn_ii = t.funcTyRef(&[_]*ast.TypeRef{i32t}, i32t);
+    const fn_http = t.funcTyRef(&[_]*ast.TypeRef{ u64t, u64t, raw_u8 }, i32t);
+
+    const externFn = struct {
+        fn decl(tb: *TestBuilder, name: []const u8, params: []const ast.Param, ret: ?*ast.TypeRef) *ast.FnDecl {
+            const f = tb.fnDeclPtr(name, params, ret, tb.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+            f.is_extern = true;
+            f.body = null;
+            return f;
+        }
+    };
+    const test_apply = externFn.decl(&t, "test_apply", &[_]ast.Param{
+        .{ .name = "f", .ty = fn_ii, .span = .{} },
+        .{ .name = "x", .ty = i32t, .span = .{} },
+    }, i32t);
+    const test_store = externFn.decl(&t, "test_store", &[_]ast.Param{.{ .name = "p", .ty = raw_u8, .span = .{} }}, voidt);
+    const test_stored = externFn.decl(&t, "test_stored", &[_]ast.Param{}, raw_u8);
+    const test_apply_stored = externFn.decl(&t, "test_apply_stored", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, i32t);
+    const test_run = externFn.decl(&t, "test_run", &[_]ast.Param{
+        .{ .name = "srv", .ty = u64t, .span = .{} },
+        .{ .name = "handler", .ty = fn_http, .span = .{} },
+        .{ .name = "user", .ty = raw_u8, .span = .{} },
+    }, i32t);
+
+    const add1 = t.fnDeclPtr("add1", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, i32t,
+        t.block(&[_]*ast.Stmt{t.retStmt(t.binary(.add, t.ident("x"), t.intLit("1")))}, null), &[_][]const u8{});
+    const triple = t.fnDeclPtr("triple", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, i32t,
+        t.block(&[_]*ast.Stmt{t.retStmt(t.binary(.mul, t.ident("x"), t.intLit("3")))}, null), &[_][]const u8{});
+    const http_handler = t.fnDeclPtr("http_handler", &[_]ast.Param{
+        .{ .name = "req", .ty = u64t, .span = .{} },
+        .{ .name = "res", .ty = u64t, .span = .{} },
+        .{ .name = "user", .ty = raw_u8, .span = .{} },
+    }, i32t, t.block(&[_]*ast.Stmt{t.retStmt(t.intLit("44"))}, null), &[_][]const u8{});
+    const handler_decl = t.structDecl("Handler", &[_]ast.FieldDecl{
+        .{ .name = "cb", .ty = fn_ii, .span = .{} },
+    }, &[_]*ast.FnDecl{});
+
+    const unsafe = struct {
+        fn block(tb: *TestBuilder, stmts: []const *ast.Stmt) *ast.Expr {
+            return tb.e(.{ .unsafe_block = .{ .block = tb.block(stmts, null), .span = .{} } });
+        }
+    };
+    const h_ident = t.ident("h");
+    const main = t.fnDeclPtr(
+        "main",
+        &[_]ast.Param{},
+        t.errUnionTy(voidt),
+        t.block(&[_]*ast.Stmt{
+            // let g: fn(i32)->i32 = add1; g(5)
+            t.letStmt("g", fn_ii, t.ident("add1"), false),
+            t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.ident("g"), &[_]*ast.Expr{t.intLit("5")}), t.namedTy("i64"))})),
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+            // array of fn pointers: [2]fn(i32)->i32 { add1, triple }
+            t.letStmt("fns", t.arrayTy(2, fn_ii), t.e(.{ .array_lit = .{
+                .ty = t.arrayTy(2, fn_ii),
+                .elems = &[_]*ast.Expr{ t.ident("add1"), t.ident("triple") },
+                .span = .{},
+            } }), false),
+            t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.index(t.ident("fns"), t.intLit("0")), &[_]*ast.Expr{t.intLit("5")}), t.namedTy("i64"))})),
+            t.exprStmt(t.builtin("@print", &[_]*ast.Expr{t.strLit(",")})),
+            t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.index(t.ident("fns"), t.intLit("1")), &[_]*ast.Expr{t.intLit("5")}), t.namedTy("i64"))})),
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+            // struct field handler: init / call / reassign
+            t.letStmt("h", null, t.structInit("Handler", &[_]ast.FieldInit{
+                .{ .name = "cb", .value = t.ident("triple"), .span = .{} },
+            }), true),
+            t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.field(h_ident, "cb"), &[_]*ast.Expr{t.intLit("6")}), t.namedTy("i64"))})),
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+            t.assignStmt(t.field(h_ident, "cb"), .assign, t.ident("add1")),
+            t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.field(h_ident, "cb"), &[_]*ast.Expr{t.intLit("6")}), t.namedTy("i64"))})),
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+            // named function passed to extern callback (real C invocation)
+            t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.ident("test_apply"), &[_]*ast.Expr{ t.ident("add1"), t.intLit("9") }), t.namedTy("i64"))})),
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+            // fn -> *mut u8 -> store in C -> call from C
+            t.exprStmt(unsafe.block(&t, &[_]*ast.Stmt{
+                t.exprStmt(t.call(t.ident("test_store"), &[_]*ast.Expr{t.cast(t.ident("add1"), raw_u8)})),
+            })),
+            t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.ident("test_apply_stored"), &[_]*ast.Expr{t.intLit("5")}), t.namedTy("i64"))})),
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+            // *mut u8 -> fn pointer (C returns the saved user pointer) -> indirect call
+            t.letStmt("rr", fn_ii, t.cast(t.call(t.ident("test_stored"), &[_]*ast.Expr{}), fn_ii), false),
+            t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.ident("rr"), &[_]*ast.Expr{t.intLit("7")}), t.namedTy("i64"))})),
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+            // HTTP-style extern callback: pass named handler + user context pointer.
+            t.letStmt("u", i32t, t.intLit("0"), true),
+            t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.ident("test_run"), &[_]*ast.Expr{
+                t.intLit("1"),
+                t.ident("http_handler"),
+                t.cast(t.e(.{ .unary = .{
+                    .op = .addr_of_mut,
+                    .operand = t.ident("u"),
+                    .span = .{},
+                } }), raw_u8),
+            }), t.namedTy("i64"))})),
+            t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        }, null),
+        &[_][]const u8{},
+    );
+    const f = t.file(&[_]ast.Item{
+        .{ .fn_decl = test_apply },
+        .{ .fn_decl = test_store },
+        .{ .fn_decl = test_stored },
+        .{ .fn_decl = test_apply_stored },
+        .{ .fn_decl = test_run },
+        .{ .fn_decl = add1 },
+        .{ .fn_decl = triple },
+        .{ .fn_decl = http_handler },
+        .{ .struct_decl = handler_decl },
+        .{ .fn_decl = main },
+    });
+    const c = try t.emitProgram(f);
+    // Function values are plain C function names / function-pointer fields.
+    try testing.expect(std.mem.indexOf(u8, c, "int32_t (*g)(int32_t) = z_add1;") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "int32_t (*cb)(int32_t);") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "int32_t (*handler)(uint64_t, uint64_t, uint8_t*)") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "(uintptr_t)(z_add1)") != null);
+    const extra_c =
+        \\#include <stdint.h>
+        \\typedef int (*zrt_http_handler_t)(uint64_t, uint64_t, uint8_t*);
+        \\int32_t test_apply(int32_t (*f)(int32_t), int32_t x) { return f(x); }
+        \\static uint8_t* g_user;
+        \\void test_store(uint8_t* p) { g_user = p; }
+        \\uint8_t* test_stored(void) { return g_user; }
+        \\int32_t test_apply_stored(int32_t x) {
+        \\    int32_t (*f)(int32_t) = (int32_t (*)(int32_t))(uintptr_t)g_user;
+        \\    return f(x);
+        \\}
+        \\int32_t test_run(uint64_t srv, zrt_http_handler_t h, uint8_t* user) {
+        \\    (void)srv; (void)user;
+        \\    return h(srv, 0, user);
+        \\}
+    ;
+    try t.compileRunFiles(c, "6\n6,15\n18\n7\n10\n6\n8\n44\n", &[_][]const u8{extra_c});
+}
+
+test "codegen: wildcard `let _ = expr;` never declares a C variable" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const i32t = t.namedTy("i32");
+    const side = t.fnDeclPtr("side", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, i32t,
+        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("x"))}, null), &[_][]const u8{});
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")), t.block(&[_]*ast.Stmt{
+        t.letStmt("_", null, t.call(t.ident("side"), &[_]*ast.Expr{t.intLit("1")}), false),
+        t.letStmt("_", null, t.call(t.ident("side"), &[_]*ast.Expr{t.intLit("2")}), false),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.intLit("0")})),
+    }, null), &[_][]const u8{});
+    const c = try t.emitProgram(t.file(&[_]ast.Item{
+        .{ .fn_decl = side },
+        .{ .fn_decl = main },
+    }));
+    try testing.expect(std.mem.indexOf(u8, c, "int32_t _") == null);
+    try testing.expect(std.mem.indexOf(u8, c, "(void)(z_side(1));") != null);
+    try testing.expect(std.mem.indexOf(u8, c, "(void)(z_side(2));") != null);
+    try t.compileRun(c, "0");
 }

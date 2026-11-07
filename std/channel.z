@@ -18,9 +18,9 @@
 
 /// 通道运行时错误（具体错误集，调用方可用 match 穷尽）。
 ///
-/// 注意（M2-1 / E0607）：错误变体名**全局唯一**。`cancelled` 变体只在本集合声明一次；
-/// `std.concurrency.check_cancelled()` 使用同一个全局变体（其错误集为推断集），
-/// 因此两个模块可在同一程序中共存。
+/// 注意（M2-10 / E0607 放宽）：错误变体名**按错误集唯一**，不同错误集的同名变体
+/// 共享全局错误码（`error Cancelled` 已在 std.concurrency 移除，`check_cancelled`
+/// 使用推断集）。本模块与 `std.http` 可在同一程序同时 import（顶层符号已加模块前缀）。
 error ChannelError {
     closed
     cancelled
@@ -34,11 +34,11 @@ error ChannelError {
 
 // runtime 返回 C `int`（高位置 1 的错误码），Z 侧按 u32 位型比较。
 pub const ZRT_ERR_CLOSED: u32 = 0xFFFF0005;
-pub const ZRT_ERR_CANCELLED: u32 = 0xFFFF0002;
+pub const ZRT_ERR_CHAN_CANCELLED: u32 = 0xFFFF0002;
 pub const ZRT_ERR_WOULD_BLOCK: u32 = 0xFFFF0006;
 
 /// runtime 错误码匹配（把 i32 返回值按位型转 u32 比较，避免负数常量溢出）。
-pub fn code_is(code: i32, want: u32) -> bool {
+pub fn chan_code_is(code: i32, want: u32) -> bool {
     return (code as u32) == want;
 }
 
@@ -75,10 +75,10 @@ pub class Channel<T> {
         if (code == 0) {
             return;
         }
-        if (code_is(code, ZRT_ERR_CLOSED)) {
+        if (chan_code_is(code, ZRT_ERR_CLOSED)) {
             return error.closed;
         }
-        if (code_is(code, ZRT_ERR_CANCELLED)) {
+        if (chan_code_is(code, ZRT_ERR_CHAN_CANCELLED)) {
             return error.cancelled;
         }
         return error.invalid;
@@ -97,10 +97,10 @@ pub class Channel<T> {
             let v: T = *p;
             return v;
         }
-        if (code_is(code, ZRT_ERR_CLOSED)) {
+        if (chan_code_is(code, ZRT_ERR_CLOSED)) {
             return error.closed;
         }
-        if (code_is(code, ZRT_ERR_CANCELLED)) {
+        if (chan_code_is(code, ZRT_ERR_CHAN_CANCELLED)) {
             return error.cancelled;
         }
         return error.invalid;
@@ -118,13 +118,13 @@ pub class Channel<T> {
         if (code == 0) {
             return;
         }
-        if (code_is(code, ZRT_ERR_WOULD_BLOCK)) {
+        if (chan_code_is(code, ZRT_ERR_WOULD_BLOCK)) {
             return error.would_block;
         }
-        if (code_is(code, ZRT_ERR_CLOSED)) {
+        if (chan_code_is(code, ZRT_ERR_CLOSED)) {
             return error.closed;
         }
-        if (code_is(code, ZRT_ERR_CANCELLED)) {
+        if (chan_code_is(code, ZRT_ERR_CHAN_CANCELLED)) {
             return error.cancelled;
         }
         return error.invalid;
@@ -142,13 +142,13 @@ pub class Channel<T> {
             let v: T = *p;
             return v;
         }
-        if (code_is(code, ZRT_ERR_WOULD_BLOCK)) {
+        if (chan_code_is(code, ZRT_ERR_WOULD_BLOCK)) {
             return error.would_block;
         }
-        if (code_is(code, ZRT_ERR_CLOSED)) {
+        if (chan_code_is(code, ZRT_ERR_CLOSED)) {
             return error.closed;
         }
-        if (code_is(code, ZRT_ERR_CANCELLED)) {
+        if (chan_code_is(code, ZRT_ERR_CHAN_CANCELLED)) {
             return error.cancelled;
         }
         return error.invalid;
@@ -207,10 +207,10 @@ pub fn select2_recv<T>(a: &Channel<T>, b: &Channel<T>) -> ChannelError!u32 {
     if (code == 1) {
         return 1;
     }
-    if (code_is(code, ZRT_ERR_CLOSED)) {
+    if (chan_code_is(code, ZRT_ERR_CLOSED)) {
         return error.closed;
     }
-    if (code_is(code, ZRT_ERR_CANCELLED)) {
+    if (chan_code_is(code, ZRT_ERR_CHAN_CANCELLED)) {
         return error.cancelled;
     }
     return error.invalid;

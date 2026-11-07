@@ -47,6 +47,9 @@ jobs:
       - name: Package manager end-to-end (§13)
         run: bash tests/pkg_run.sh
 
+      - name: HTTP server end-to-end (§15.2, loopback)
+        run: bash tests/http/run.sh
+
       - name: Text search benchmark report (§8.2 gate)
         run: bash benchmarks/text_search/run.sh
 

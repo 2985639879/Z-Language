@@ -100,7 +100,6 @@ pub fn check(
         .const_decls = std.StringHashMap(*const ast.ConstDecl).init(alloc),
         .const_order = std.ArrayList(*const ast.ConstDecl).init(alloc),
         .error_set_decls = std.StringHashMap(*const ast.ErrorSetDecl).init(alloc),
-        .variant_sets = std.StringHashMap([]const u8).init(alloc),
         .call_decls = std.AutoHashMap(*const ast.Expr, *const ast.FnDecl).init(alloc),
         .dyn_checked = std.StringHashMap(void).init(alloc),
         .generic_methods = std.StringHashMap(GenericMethodCtx).init(alloc),
@@ -244,7 +243,6 @@ const Checker = struct {
     const_order: std.ArrayList(*const ast.ConstDecl),
     error_set_decls: std.StringHashMap(*const ast.ErrorSetDecl),
     /// Error variant name -> declaring error set (M2-1 forbids cross-set duplicates).
-    variant_sets: std.StringHashMap([]const u8),
     /// Call expression -> resolved function declaration, for error-set provenance.
     call_decls: std.AutoHashMap(*const ast.Expr, *const ast.FnDecl),
     /// Interfaces whose dyn-usability was already validated (one E0706 set each).
@@ -302,7 +300,6 @@ const Checker = struct {
         self.const_decls.deinit();
         self.const_order.deinit();
         self.error_set_decls.deinit();
-        self.variant_sets.deinit();
         self.call_decls.deinit();
         self.dyn_checked.deinit();
         self.generic_methods.deinit();
@@ -554,7 +551,7 @@ const Checker = struct {
             return .{ .variant = .{ .set = null, .name = name } };
         }
         if (second != null) {
-            try self.errf("E0607", span, "error '{s}' is declared in multiple error sets ('{s}', '{s}'); M2-1 requires globally unique error variants", .{ name, found.?, second.? });
+            try self.errf("E0607", span, "cannot determine the error set of 'error.{s}': it is declared in multiple error sets ('{s}', '{s}'); match the error value through a binding (`match err`) instead", .{ name, found.?, second.? });
             return .{ .variant = .{ .set = null, .name = name } };
         }
         return .{ .variant = .{ .set = found, .name = name } };
@@ -1495,12 +1492,11 @@ const Checker = struct {
                         }
                     }
                     if (duplicate) continue;
-                    if (self.variant_sets.get(v.name)) |other_set| {
-                        try self.errf("E0607", v.span, "error variant '{s}' is already declared in error set '{s}'; variants must be globally unique in M2-1", .{ v.name, other_set });
-                        continue;
-                    }
+                    // M2 simplification: variant names are globally registered to
+                    // one error code, so different error sets MAY declare the same
+                    // variant (synonymous errors share the code). E0607 is now only
+                    // reported for duplicates inside a single set.
                     const code = try self.registerError(v.name);
-                    try self.variant_sets.put(v.name, decl.name);
                     try variants.append(.{ .name = v.name, .code = code });
                 }
                 const info = try self.alloc.create(types.ErrorSetInfo);
@@ -1810,6 +1806,11 @@ const Checker = struct {
                 var vt = try self.checkExpr(decl.value, null);
                 if (tagOf(self.ctx.get(vt)) == .error_union) {
                     try self.errf("E0601", ast.exprSpan(decl.value), "unhandled error union in const '{s}'; consume it with `try`, `catch`, or `match`", .{decl.name});
+                }
+                if (tagOf(self.ctx.get(vt)) == .void) {
+                    // `void` has no value; a C `void const = ...;` cannot exist.
+                    try self.errf("E0202", decl.span, "cannot bind a value of type 'void' to const '{s}'; use the expression as a statement", .{decl.name});
+                    vt = types.unknown_type;
                 }
                 if (tagOf(self.ctx.get(vt)) == .null_type) {
                     try self.errf("E0202", decl.span, "cannot infer the type of const '{s}' from `null`; add a type annotation", .{decl.name});
@@ -2325,6 +2326,12 @@ const Checker = struct {
                     } else {
                         try self.errf("E0601", ast.exprSpan(init), "unhandled error union value of type '{s}'; consume it with `try`, `catch`, or `match`", .{self.describe(vt)});
                     }
+                }
+                if (tagOf(self.ctx.get(vt)) == .void) {
+                    // `void` has no value; a C `void x = ...;` cannot exist.
+                    // Force statement usage (e.g. `f() catch ...;`).
+                    try self.errf("E0202", span, "cannot bind a value of type 'void' to '{s}'; use the expression as a statement", .{x.name});
+                    vt = types.unknown_type;
                 }
                 if (tagOf(self.ctx.get(vt)) == .null_type) {
                     try self.errf("E0202", span, "cannot infer the type of '{s}' from `null`; add a type annotation like `?T`", .{x.name});
@@ -3838,6 +3845,17 @@ const Checker = struct {
         if (self.isNumericType(from) and self.isNumericType(to)) return true;
         if (ftag == .str and ttag == .slice) return true;
         if (ftag == .slice and ttag == .str) return true;
+        // RFC-0011 (M2-10 HTTP callbacks): `fn(...)` values can be smuggled
+        // through `*mut u8` (C `user` pointer) inside an unsafe context.
+        // func->func is only an identity cast (same signature).
+        if (ftag == .func or ttag == .func) {
+            if (ftag == .func and ttag == .func) return from == to;
+            if ((ftag == .func and ttag == .raw_ptr) or (ftag == .raw_ptr and ttag == .func)) {
+                _ = try self.requireUnsafe(span, "function-pointer/number-pointer casts");
+                return true;
+            }
+            return false;
+        }
         if (self.isPointerLike(from) and self.isPointerLike(to)) {
             // Creating a raw pointer (`&x as *mut T`, `[*]u8 as *mut T`,
             // `*mut u8 as *mut T`) is an unsafe operation; the cast itself is
@@ -4538,6 +4556,10 @@ fn namedArgs(alloc: std.mem.Allocator, name: []const u8, args: []const *ast.Type
 
 fn refOf(alloc: std.mem.Allocator, child: *ast.TypeRef, mutable: bool) !*ast.TypeRef {
     return makeType(alloc, .{ .ptr = .{ .child = child, .mutable = mutable } });
+}
+
+fn funcTyRef(alloc: std.mem.Allocator, params: []const *ast.TypeRef, ret: ?*ast.TypeRef) !*ast.TypeRef {
+    return makeType(alloc, .{ .func = .{ .params = params, .ret = ret } });
 }
 
 fn rawPtrOf(alloc: std.mem.Allocator, child: *ast.TypeRef, mutable: bool) !*ast.TypeRef {
@@ -6090,7 +6112,7 @@ test "integration: E0608 non-exhaustive error match (parser -> checker)" {
     try expectDiagContains(&check_diags, "E0608", "b");
 }
 
-test "integration: E0607 duplicate error variant across sets (parser -> checker)" {
+test "integration: same error variant may be declared in different error sets (parser -> checker)" {
     const parser = @import("parser.zig");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -6109,7 +6131,11 @@ test "integration: E0607 duplicate error variant across sets (parser -> checker)
     var check_diags = diag.DiagBag.init(a);
     var prog = try check(a, &ctx, &file, &check_diags);
     defer prog.deinit();
-    try expectCodeCount(&check_diags, "E0607", 1);
+    try expectClean(&check_diags);
+    const e = prog.error_sets.get("E").?;
+    const f = prog.error_sets.get("F").?;
+    try testing.expectEqual(@as(u32, 1), e.variants[0].code);
+    try testing.expectEqual(e.variants[0].code, f.variants[0].code); // shared code
 }
 
 
@@ -6181,9 +6207,9 @@ test "E0606 try propagates a non-subset error set" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // M2-1 requires globally unique variants, so distinct sets have disjoint
-    // variants; a non-empty subset relation is therefore only possible between
-    // the *same* set (or from an empty set). "try" into the same set is allowed.
+    // Error-set subtyping is checked by variant *name* (M2 simplification:
+    // synonymous variants share one global error code); distinct sets may share
+    // names. "try" into the same set is allowed.
     const src_set = try errorSetDecl(a, "SrcSet", &.{errVariant("s_err")});
     const narrow_set = try errorSetDecl(a, "NarrowSet", &.{errVariant("n_err")});
 
@@ -6252,16 +6278,30 @@ test "E0607 duplicate variant inside one set" {
     try expectCodeCount(&diags, "E0607", 1);
 }
 
-test "E0607 duplicate variant across sets" {
+test "positive: same variant in different error sets is allowed" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const e = try errorSetDecl(a, "E", &.{errVariant("same")});
-    const f = try errorSetDecl(a, "F", &.{errVariant("same")});
-    var file = try errSetFile(a, &.{ e, f }, &.{});
+    const e = try errorSetDecl(a, "E", &.{errVariant("invalid"), errVariant("closed")});
+    const f = try errorSetDecl(a, "F", &.{errVariant("invalid"), errVariant("timeout")});
+    const ret_e = try fnDecl(a, "ret_e", &.{}, try errSetUnionOf(a, "E", try named(a, "void")), try mkBlock(a, &.{try returnStmt(a, try ident(a, "error.invalid"))}, null));
+    const ret_f = try fnDecl(a, "ret_f", &.{}, try errSetUnionOf(a, "F", try named(a, "void")), try mkBlock(a, &.{try returnStmt(a, try ident(a, "error.invalid"))}, null));
+    var file = try errSetFile(a, &.{ e, f }, &.{ ret_e, ret_f });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0607 match error.NAME ambiguous across error sets (existing rule)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = try errorSetDecl(a, "E", &.{errVariant("invalid")});
+    const f = try errorSetDecl(a, "F", &.{errVariant("invalid")});
+    const m = try matchExpr(a, try ident(a, "error.invalid"), &.{ variantArm("invalid", null, try mkBlock(a, &.{try returnStmt(a, null)}, null)) });
+    const main_body = try mkBlock(a, &.{ try exprStmt(a, m) }, null);
+    var file = try errSetFile(a, &.{ e, f }, &.{try fnDecl(a, "main", &.{}, try errSetUnionOf(a, "E", try named(a, "void")), main_body)});
     const diags = try runChecked(&arena, &file);
     try expectCodeCount(&diags, "E0607", 1);
-    try expectDiagContains(&diags, "E0607", "same");
 }
 
 test "E0607 unknown error set in return type" {
@@ -8497,4 +8537,210 @@ test "infer generic aggregate args through &Channel<T> parameters" {
     try expectClean(&diags);
     try testing.expect(prog.fn_sigs.contains("sum2$i32"));
     try testing.expectEqualStrings("sum2$i32", prog.mangledCall(call).?);
+}
+
+
+test "positive: fn value <-> *mut u8 bridge casts inside unsafe (RFC-0011)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = try fnDecl(a, "h", &.{paramDecl("x", try i32T(a))}, try i32T(a), try mkBlock(a, &.{
+        try returnStmt(a, try binaryExpr(a, .mul, try ident(a, "x"), try intLit(a, 2))),
+    }, null));
+    const ft = try funcTyRef(a, &.{try i32T(a)}, try i32T(a));
+    const to_raw = try castExpr(a, try ident(a, "h"), try rawPtrOf(a, try named(a, "u8"), true));
+    const back_to_fn = try castExpr(a, try ident(a, "p"), ft);
+    const same_fn = try castExpr(a, try ident(a, "h"), ft);
+    const unsafe_body = try mkBlock(a, &.{
+        try letStmt(a, "p", try rawPtrOf(a, try named(a, "u8"), true), to_raw, false),
+        try letStmt(a, "back", ft, back_to_fn, false),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{
+            try castExpr(a, try callExpr(a, try ident(a, "back"), &.{try intLit(a, 21)}), try named(a, "i64")),
+        })),
+    }, null);
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "g", ft, same_fn, false),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{
+            try castExpr(a, try callExpr(a, try ident(a, "g"), &.{try intLit(a, 7)}), try named(a, "i64")),
+        })),
+        try exprStmt(a, try unsafeBlockExpr(a, unsafe_body)),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = h },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0701 fn value <-> *mut u8 cast outside unsafe" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = try fnDecl(a, "h", &.{paramDecl("x", try i32T(a))}, try i32T(a), try mkBlock(a, &.{
+        try returnStmt(a, try ident(a, "x")),
+    }, null));
+    const to_raw = try castExpr(a, try ident(a, "h"), try rawPtrOf(a, try named(a, "u8"), true));
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "p", try rawPtrOf(a, try named(a, "u8"), true), to_raw, false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = h },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0701", 1);
+}
+
+test "E0202 fn cast with a different signature" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = try fnDecl(a, "h", &.{paramDecl("x", try i32T(a))}, try i32T(a), try mkBlock(a, &.{
+        try returnStmt(a, try ident(a, "x")),
+    }, null));
+    const other_ft = try funcTyRef(a, &.{ try i32T(a), try i32T(a) }, try i32T(a));
+    const bad = try castExpr(a, try ident(a, "h"), other_ft);
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "g", other_ft, bad, false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = h },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0202", 1);
+}
+
+
+// ===========================================================================
+// RFC-0011 function pointers / callbacks (HTTP handler foundations)
+// ===========================================================================
+
+test "positive: fn values as params, locals, class fields and extern callbacks" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ft_i32 = try funcTyRef(a, &.{try i32T(a)}, try i32T(a));
+    const double = try fnDecl(a, "double", &.{paramDecl("x", try i32T(a))}, try i32T(a), try mkBlock(a, &.{
+        try returnStmt(a, try binaryExpr(a, .mul, try ident(a, "x"), try intLit(a, 2))),
+    }, null));
+    const apply = try fnDecl(a, "apply", &.{ paramDecl("f", ft_i32), paramDecl("x", try i32T(a)) }, try i32T(a), try mkBlock(a, &.{
+        try returnStmt(a, try callExpr(a, try ident(a, "f"), &.{try ident(a, "x")})),
+    }, null));
+
+    const req_cls = try structDeclEx(a, .class, "Request", &.{fieldDecl(a, "id", try i32T(a))}, &.{});
+    const res_cls = try structDeclEx(a, .class, "Response", &.{fieldDecl(a, "code", try i32T(a))}, &.{});
+    const handler_ft = try funcTyRef(a, &.{
+        try refOf(a, try named(a, "Request"), false),
+        try refOf(a, try named(a, "Response"), true),
+    }, null);
+    const handle = try fnDecl(a, "handle", &.{
+        paramDecl("req", try refOf(a, try named(a, "Request"), false)),
+        paramDecl("res", try refOf(a, try named(a, "Response"), true)),
+    }, null, try mkBlock(a, &.{
+        try assignStmt(a, try fieldExpr(a, try ident(a, "res"), "code"), try intLit(a, 200)),
+    }, null));
+    const dispatch = try fnDecl(a, "dispatch", &.{
+        selfParam(try refOf(a, try named(a, "Server"), false)),
+        paramDecl("req", try refOf(a, try named(a, "Request"), false)),
+        paramDecl("res", try refOf(a, try named(a, "Response"), true)),
+    }, null, try mkBlock(a, &.{
+        try exprStmt(a, try callExpr(a, try fieldExpr(a, try selfRef(a), "handler"), &.{ try ident(a, "req"), try ident(a, "res") })),
+    }, null));
+    const server_cls = try structDeclEx(a, .class, "Server", &.{fieldDecl(a, "handler", handler_ft)}, &.{dispatch});
+
+    const cb_ft = try funcTyRef(a, &.{
+        try named(a, "u64"),
+        try named(a, "u64"),
+        try rawPtrOf(a, try named(a, "u8"), true),
+    }, try i32T(a));
+    const register = try fnDeclEx(a, "register", &.{paramDecl("f", cb_ft)}, null, null, .public, &.{}, &.{});
+    register.is_extern = true;
+    const cb = try fnDecl(a, "cb", &.{
+        paramDecl("a", try named(a, "u64")),
+        paramDecl("b", try named(a, "u64")),
+        paramDecl("p", try rawPtrOf(a, try named(a, "u8"), true)),
+    }, try i32T(a), try mkBlock(a, &.{
+        try returnStmt(a, try castExpr(a, try binaryExpr(a, .add, try ident(a, "a"), try ident(a, "b")), try i32T(a))),
+    }, null));
+
+    const main_body = try mkBlock(a, &.{
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try callExpr(a, try ident(a, "apply"), &.{ try ident(a, "double"), try intLit(a, 21) }), try named(a, "i64"))})),
+        try letStmt(a, "g", null, try ident(a, "double"), false),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try callExpr(a, try ident(a, "g"), &.{try intLit(a, 5)}), try named(a, "i64"))})),
+        try letStmt(a, "srv", null, try structInitExpr(a, "Server", &.{try fieldInit(a, "handler", try ident(a, "handle"))}), true),
+        try letStmt(a, "req", null, try structInitExpr(a, "Request", &.{try fieldInit(a, "id", try intLit(a, 1))}), false),
+        try letStmt(a, "res", null, try structInitExpr(a, "Response", &.{try fieldInit(a, "code", try intLit(a, 0))}), true),
+        try exprStmt(a, try callExpr(a, try fieldExpr(a, try ident(a, "srv"), "handler"), &.{ try unaryExpr(a, .addr_of, try ident(a, "req")), try unaryExpr(a, .addr_of_mut, try ident(a, "res")) })),
+        try exprStmt(a, try callExpr(a, try ident(a, "register"), &.{try ident(a, "cb")})),
+        try exprStmt(a, try builtinExpr(a, "@print_i", &.{try castExpr(a, try fieldExpr(a, try ident(a, "res"), "code"), try named(a, "i64"))})),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = double },
+        .{ .fn_decl = apply },
+        .{ .struct_decl = req_cls },
+        .{ .struct_decl = res_cls },
+        .{ .fn_decl = handle },
+        .{ .struct_decl = server_cls },
+        .{ .fn_decl = register },
+        .{ .fn_decl = cb },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0500 generic function used as a callback value" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id_fn = try genericFnDecl(a, "id", &.{genericParam("T", &.{})}, &.{paramDecl("x", try named(a, "T"))}, try named(a, "T"), try mkBlock(a, &.{
+        try returnStmt(a, try ident(a, "x")),
+    }, null));
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "g", null, try ident(a, "id"), false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = id_fn },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0500", 1);
+}
+
+test "E0202 function value with a mismatched signature" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const other = try fnDecl(a, "other", &.{ paramDecl("x", try i32T(a)), paramDecl("y", try i32T(a)) }, try i32T(a), try mkBlock(a, &.{
+        try returnStmt(a, try binaryExpr(a, .add, try ident(a, "x"), try ident(a, "y"))),
+    }, null));
+    const ft_i32 = try funcTyRef(a, &.{try i32T(a)}, try i32T(a));
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "g", ft_i32, try ident(a, "other"), false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = other },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0202", 1);
+}
+
+
+test "E0202 cannot bind a void value" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const v = try fnDecl(a, "v", &.{}, null, try mkBlock(a, &.{}, null));
+    const main_body = try mkBlock(a, &.{
+        try letStmt(a, "x", null, try callExpr(a, try ident(a, "v"), &.{}), false),
+    }, null);
+    var file = try mkFile(a, "main", &.{}, &.{
+        .{ .fn_decl = v },
+        .{ .fn_decl = try fnDecl(a, "main", &.{}, null, main_body) },
+    });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0202", 1);
 }

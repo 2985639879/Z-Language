@@ -1,0 +1,51 @@
+module main;
+
+import std.io;
+import std.http;
+
+// M2-10 scope 取消退出路径（RFC-0011：serve 在 scope 取消时优雅停止）：
+//   主线程在 scope 内 spawn 一个运行服务器任务的子任务，短暂 sleep 后返回错误，
+//   scope 取消子任务（runtime 在 run 循环中检查取消标志并优雅停止）并 join，
+//   随后 main 捕获错误并 exit 0。测试脚本按 PORT 连接一次后等待进程退出。
+
+extern fn zrt_sleep_ns(ns: u64) -> void;
+
+fn server_task(srv: u64, workers: usize) -> void {
+    // 直接用低层 Server wrapper 运行（等价于 serve 的阻塞部分）。
+    let s = Server { h: srv };
+    // handler 固定为 404（本测试只关心取消/停止路径）。
+    s.run(not_found_handler) catch |e| {
+        return;
+    };
+}
+
+fn not_found_handler(req: &Request, res: &mut Response) -> void {
+    res.status(404);
+    res.text("not found");
+}
+
+/// scope 内 spawn 服务器任务，短暂等待后返回错误触发取消 + join。
+fn run_scope_cancel(srv: u64) -> !void {
+    scope {
+        spawn server_task(srv, 2);
+        zrt_sleep_ns(300_000_000); // 300ms：给测试脚本留出连接窗口
+        return error.shutdown;
+    }
+}
+
+fn main() -> !void {
+    var srv = new_server("127.0.0.1:0", 2, 8) catch |e| {
+        io.println("server_start_failed");
+        return;
+    };
+    io.print("PORT=");
+    io.print_int(srv.port() as i64);
+    io.newline();
+    io.flush();
+
+    run_scope_cancel(srv.h) catch |e| {
+        io.eprintln("scope_cancel_shutdown");
+    };
+    srv.free();
+    io.println("cancelled_exit=0");
+}

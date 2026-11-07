@@ -1,0 +1,569 @@
+#![unsafe]
+
+//! Z M2-10 标准库：HTTP/1.1 服务端（RFC-0011 / 规范 §15.2、§10.2、§10.4.4）。
+//!
+//! 模型：runtime 内部有界工作池（默认 worker 数由调用方给）+ 有界连接队列，
+//! `serve` 阻塞直到 SIGINT/SIGTERM 或 scope 取消，然后优雅停止（排空+join）。
+//!
+//! M2-10 限制（诚实标注）：
+//! * 无闭包/全局可变状态 → `serve` 的高层 handler 经固定 bridge 用 request 的
+//!   user 指针把 Z 函数指针传入 runtime（fn↔`*mut u8` cast 为 unsafe）；
+//! * Router 固定容量（8 路由 + 4 中间件），只支持静态路径与**末尾单段** `:name` 参数；
+//! * 错误变体：M2-10 起 E0607 放宽为“错误集内唯一”（不同 error set 的同名变体共享
+//!   全局错误码），因此 `std.http` 与 `std.channel` 可在**同一程序**同时 import；
+//!   模块级公开符号已加前缀（`http_*` / `chan_*`）避免 E0201 重名，
+//!   并存验证见 `tests/http/coexist_main.z`；
+//! * TLS/HTTP2/WebSocket/FastCGI/异步运行时 = M3；本层仅演示正确性/背压/超时/优雅关闭。
+
+import std.text;
+
+/// HTTP 服务端错误集（具体错误集；M2-1 要求变体名全局唯一）。
+error HttpError {
+    invalid
+    addr
+    start
+    stopped
+    too_large
+    timeout
+}
+
+// runtime 错误码（与 runtime/zrt.h 的 ZRT_ERR_HTTP_* 对齐；按 u32 位型比较）
+pub const ZRT_ERR_HTTP_CANCELLED: u32 = 0xFFFF0002;
+pub const ZRT_ERR_HTTP_ADDR: u32 = 0xFFFF0009;
+pub const ZRT_ERR_HTTP_START: u32 = 0xFFFF000A;
+pub const ZRT_ERR_HTTP_STOPPED: u32 = 0xFFFF000B;
+
+/// runtime 错误码匹配（i32 返回值按位型转 u32 比较）。
+pub fn http_code_is(code: i32, want: u32) -> bool {
+    return (code as u32) == want;
+}
+
+// ---------------------------------------------------------------------------
+// runtime C ABI（zstr 形态；与 zrt.h 逐类型一致）
+// ---------------------------------------------------------------------------
+
+pub extern fn zrt_http_server_new(addr: str, workers: usize, queue_cap: usize) -> u64;
+pub extern fn zrt_http_server_run(srv: u64, handler: fn (u64, u64, *mut u8) -> i32, user: *mut
+    u8) -> i32;
+pub extern fn zrt_http_server_stop(srv: u64) -> i32;
+pub extern fn zrt_http_server_bound_addr(srv: u64) -> str;
+pub extern fn zrt_http_server_bound_port(srv: u64) -> i32;
+pub extern fn zrt_http_server_free(srv: u64) -> void;
+pub extern fn zrt_http_server_requests(srv: u64) -> u64;
+pub extern fn zrt_http_server_errors(srv: u64) -> u64;
+
+pub extern fn zrt_http_req_method(req: u64) -> str;
+pub extern fn zrt_http_req_path(req: u64) -> str;
+pub extern fn zrt_http_req_query(req: u64) -> str;
+pub extern fn zrt_http_req_version(req: u64) -> i32;
+pub extern fn zrt_http_req_header(req: u64, name: str, out: *mut str) -> i32;
+pub extern fn zrt_http_req_body(req: u64) -> str;
+pub extern fn zrt_http_req_ctx(req: u64) -> u64;
+pub extern fn zrt_http_req_set_ctx(req: u64, ctx: u64) -> void;
+
+pub extern fn zrt_http_res_status(res: u64, code: i32) -> i32;
+pub extern fn zrt_http_res_header(res: u64, k: str, v: str) -> i32;
+pub extern fn zrt_http_res_body(res: u64, body: str) -> i32;
+
+// ---------------------------------------------------------------------------
+// Request / Response
+// ---------------------------------------------------------------------------
+
+/// 请求参数上下文（std.Router 每次 dispatch 时分配，handler 结束后释放）。
+struct ParamCtx {
+    name: str
+    value: str
+}
+
+/// 请求视图（不透明 runtime 句柄；由 bridge 按请求构造）。
+pub class Request {
+    h: u64
+
+    /// HTTP 方法（"GET"/"POST"/...）。
+    pub fn method(self: &Request) -> str {
+        return zrt_http_req_method(self.h);
+    }
+
+    /// URL path（不含 query；M2 v1 不解析 query）。
+    pub fn path(self: &Request) -> str {
+        return zrt_http_req_path(self.h);
+    }
+
+    /// query string（不含 '?'；无 query → 空串；M2 v1 不做百分号解码）。
+    pub fn query(self: &Request) -> str {
+        return zrt_http_req_query(self.h);
+    }
+
+    /// HTTP 版本：11 => HTTP/1.1，10 => HTTP/1.0。
+    pub fn version_minor(self: &Request) -> i32 {
+        return zrt_http_req_version(self.h);
+    }
+
+    /// 大小写不敏感的请求头查询；不存在 → null。
+    pub fn header(self: &Request, name: str) -> ?str {
+        var out: str = "";
+        let rc = zrt_http_req_header(self.h, name, (&mut out) as *mut str);
+        if (rc == 0) {
+            return out;
+        }
+        return null;
+    }
+
+    /// 请求体字节（以 str 视图返回，可含任意字节；长度用 @len）。
+    pub fn body(self: &Request) -> str {
+        return zrt_http_req_body(self.h);
+    }
+
+    /// Router 匹配到的路径参数（不存在 → null）。
+    pub fn param(self: &Request, name: str) -> ?str {
+        let raw = zrt_http_req_ctx(self.h);
+        if (raw == 0) {
+            return null;
+        }
+        let ctx: *mut ParamCtx = raw as *mut ParamCtx;
+        if (text.eql((*ctx).name, name)) {
+            return (*ctx).value;
+        }
+        return null;
+    }
+}
+
+/// 响应设置（runtime 在 handler 返回后统一写响应行/头/body）。
+pub class Response {
+    h: u64
+
+    /// 设置状态码（默认 200；400/404/405/413/431 等由 handler 或 runtime 决定）。
+    pub fn status(self: &Response, code: i32) -> void {
+        zrt_http_res_status(self.h, code);
+    }
+
+    /// 追加响应头（同名可多次；M2 不合并）。
+    pub fn header(self: &Response, k: str, v: str) -> void {
+        zrt_http_res_header(self.h, k, v);
+    }
+
+    /// 设置文本 body（Content-Type 由调用方通过 header 设置）。
+    pub fn text(self: &Response, body: str) -> void {
+        zrt_http_res_body(self.h, body);
+    }
+
+    /// 设置字节 body（与 text 同一底层；str 可承载任意字节）。
+    pub fn bytes(self: &Response, body: str) -> void {
+        zrt_http_res_body(self.h, body);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server / serve
+// ---------------------------------------------------------------------------
+
+/// runtime C 回调适配：从 `user` 还原 Z 高层 handler 并调用。
+/// （bridge 是固定函数；handler 指针经 request user 槽传递，不依赖闭包。）
+fn http_bridge(req_h: u64, res_h: u64, user: *mut u8) -> i32 {
+    let handler: fn (&Request, &mut Response) -> void = user as fn (&Request, &mut Response) -> void;
+    let req = Request { h: req_h };
+    var res = Response { h: res_h };
+    handler(&req, &mut res);
+    return 0;
+}
+
+/// 服务器对象（先 new/bound_addr 再 run；`serve` 是便捷封装）。
+pub class Server {
+    h: u64
+
+    /// 是否成功创建。
+    pub fn is_valid(self: &Server) -> bool {
+        return self.h != 0;
+    }
+
+    /// 实际绑定端口（port=0 时由内核分配；失败 -1）。
+    pub fn port(self: &Server) -> i32 {
+        return zrt_http_server_bound_port(self.h);
+    }
+
+    /// 实际绑定地址（"host:port"；port=0 时由内核分配，可通过此查询）。
+    pub fn bound_addr(self: &Server) -> str {
+        return zrt_http_server_bound_addr(self.h);
+    }
+
+    /// 已处理请求数（最小可观测）。
+    pub fn requests(self: &Server) -> u64 {
+        return zrt_http_server_requests(self.h);
+    }
+
+    /// 错误计数（4xx/5xx/超时等）。
+    pub fn errors(self: &Server) -> u64 {
+        return zrt_http_server_errors(self.h);
+    }
+
+    /// 请求优雅停止（幂等；可从任意线程调用）。
+    pub fn stop(self: &Server) -> void {
+        zrt_http_server_stop(self.h);
+    }
+
+    /// 阻塞运行直到 stop / SIGINT / SIGTERM（scope 取消由上层 stop 触发）。
+    pub fn run(self: &Server, handler: fn (&Request, &mut Response) -> void) -> HttpError!void {
+        let rc = zrt_http_server_run(self.h, http_bridge, handler as *mut u8);
+        if (rc == 0) {
+            return;
+        }
+        if (http_code_is(rc, ZRT_ERR_HTTP_CANCELLED) or http_code_is(rc, ZRT_ERR_HTTP_STOPPED)) {
+            return error.stopped;
+        }
+        if (http_code_is(rc, ZRT_ERR_HTTP_ADDR)) {
+            return error.addr;
+        }
+        if (http_code_is(rc, ZRT_ERR_HTTP_START)) {
+            return error.start;
+        }
+        return error.invalid;
+    }
+
+    /// 释放 runtime server（调用方保证 run 已返回且无并发使用）。
+    pub fn free(self: &mut Server) -> void {
+        if (self.h != 0) {
+            zrt_http_server_free(self.h);
+            self.h = 0;
+        }
+    }
+}
+
+/// 创建服务器（`addr` = "host:port"；`workers` 1..=64；`queue_cap` 连接队列容量）。
+/// 复杂度 O(1)；分配：runtime 内部（socket/线程/队列）。
+pub fn new_server(addr: str, workers: usize, queue_cap: usize) -> HttpError!Server {
+    let h = zrt_http_server_new(addr, workers, queue_cap);
+    if (h == 0) {
+        return error.start;
+    }
+    return Server { h: h };
+}
+
+/// 便捷入口：创建服务器并阻塞运行；SIGINT/SIGTERM/`Server.stop` 后优雅返回。
+pub fn serve(addr: str, workers: usize, handler: fn (&Request, &mut Response) -> void) -> HttpError!void {
+    var srv = new_server(addr, workers, 256) catch |e| {
+        return e;
+    };
+    srv.run(handler) catch |e| {
+        srv.free();
+        return e;
+    };
+    srv.free();
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Router（固定容量：8 路由 + 4 中间件；静态路径 + 末尾单段 :name）
+// ---------------------------------------------------------------------------
+
+/// 路由条目。
+pub struct Route {
+    method: str
+    pattern: str
+    handler: fn (&Request, &mut Response) -> void
+}
+
+/// 路径匹配结果（静态命中 ok=true 且 name/value 为空；带参数命中时填充 name/value）。
+struct RouteMatch {
+    ok: bool
+    name: str
+    value: str
+}
+
+fn route_placeholder(req: &Request, res: &mut Response) -> void {
+    res.status(404);
+    res.text("not found");
+}
+
+fn mw_placeholder(req: &Request, res: &mut Response) -> bool {
+    return true;
+}
+
+/// 匹配单个路由模式：静态路径或**末尾单段** `:name`（M2 限制）。
+fn match_route(pattern: str, path: str) -> RouteMatch {
+    let colon = text.find(pattern, ":");
+    if (colon) |pos| {
+        let pn = @len(pattern);
+        let pathn = @len(path);
+        if (pos + 1 >= pn or pathn < pos) {
+            return RouteMatch { ok: false, name: "", value: "" };
+        }
+        let prefix = pattern[0..pos];
+        let pname = pattern[pos + 1..pn];
+        if (text.find(pname, "/")) |_| {
+            // M2 只支持末尾参数段；中间/多段参数不支持。
+            return RouteMatch { ok: false, name: "", value: "" };
+        }
+        if (text.starts_with(path, prefix)) {
+        } else {
+            return RouteMatch { ok: false, name: "", value: "" };
+        }
+        let value = path[pos..pathn];
+        if (@len(value) == 0) {
+            return RouteMatch { ok: false, name: "", value: "" };
+        }
+        if (text.find(value, "/")) |_| {
+            return RouteMatch { ok: false, name: "", value: "" };
+        }
+        return RouteMatch { ok: true, name: pname, value: value };
+    } else {
+        return RouteMatch { ok: text.eql(pattern, path), name: "", value: "" };
+    }
+}
+
+/// 固定容量路由器（M2：8 静态/单参数路由 + 4 中间件）。
+///
+/// 注：M2 codegen 对“类数组字段的索引赋值”有缺口（写入副本），因此这里用
+/// 并列标量字段 + if 链保存路由/中间件（语义相同，固定容量 8 + 4）。
+pub class Router {
+    n: usize
+    m0: str
+    m1: str
+    m2: str
+    m3: str
+    m4: str
+    m5: str
+    m6: str
+    m7: str
+    p0: str
+    p1: str
+    p2: str
+    p3: str
+    p4: str
+    p5: str
+    p6: str
+    p7: str
+    h0: fn (&Request, &mut Response) -> void
+    h1: fn (&Request, &mut Response) -> void
+    h2: fn (&Request, &mut Response) -> void
+    h3: fn (&Request, &mut Response) -> void
+    h4: fn (&Request, &mut Response) -> void
+    h5: fn (&Request, &mut Response) -> void
+    h6: fn (&Request, &mut Response) -> void
+    h7: fn (&Request, &mut Response) -> void
+    w0: fn (&Request, &mut Response) -> bool
+    w1: fn (&Request, &mut Response) -> bool
+    w2: fn (&Request, &mut Response) -> bool
+    w3: fn (&Request, &mut Response) -> bool
+    mw_n: usize
+    param_name: str
+    param_value: str
+
+    /// 注册路由（method 为 "GET"/"POST"/...；"*" 匹配任意方法）。
+    /// 返回 false 表示容量已满。
+    pub fn add(self: &mut Router, method: str, pattern: str, handler: fn (&Request, &mut
+        Response) -> void) -> bool {
+        if (self.n == 0) {
+            self.m0 = method;
+            self.p0 = pattern;
+            self.h0 = handler;
+        } else if (self.n == 1) {
+            self.m1 = method;
+            self.p1 = pattern;
+            self.h1 = handler;
+        } else if (self.n == 2) {
+            self.m2 = method;
+            self.p2 = pattern;
+            self.h2 = handler;
+        } else if (self.n == 3) {
+            self.m3 = method;
+            self.p3 = pattern;
+            self.h3 = handler;
+        } else if (self.n == 4) {
+            self.m4 = method;
+            self.p4 = pattern;
+            self.h4 = handler;
+        } else if (self.n == 5) {
+            self.m5 = method;
+            self.p5 = pattern;
+            self.h5 = handler;
+        } else if (self.n == 6) {
+            self.m6 = method;
+            self.p6 = pattern;
+            self.h6 = handler;
+        } else if (self.n == 7) {
+            self.m7 = method;
+            self.p7 = pattern;
+            self.h7 = handler;
+        } else {
+            return false;
+        }
+        self.n += 1;
+        return true;
+    }
+
+    /// 注册中间件（返回 true 继续、false 短路）；容量满返回 false。
+    pub fn use(self: &mut Router, handler: fn (&Request, &mut Response) -> bool) -> bool {
+        if (self.mw_n == 0) {
+            self.w0 = handler;
+        } else if (self.mw_n == 1) {
+            self.w1 = handler;
+        } else if (self.mw_n == 2) {
+            self.w2 = handler;
+        } else if (self.mw_n == 3) {
+            self.w3 = handler;
+        } else {
+            return false;
+        }
+        self.mw_n += 1;
+        return true;
+    }
+
+    /// 路由数量（可观测）。
+    pub fn route_count(self: &Router) -> usize {
+        return self.n;
+    }
+
+    /// 读取 dispatch 匹配到的命名参数。
+    pub fn param(self: &Router, name: str) -> ?str {
+        if (text.eql(self.param_name, name)) {
+            return self.param_value;
+        }
+        return null;
+    }
+
+    /// 分发请求：方法+路径匹配 → 中间件链 → handler；无路由 404，路径有但方法不符 405。
+    /// 返回 true 表示已匹配并调用 handler（或中间件短路）。
+    pub fn dispatch(self: &mut Router, req: &Request, res: &mut Response) -> bool {
+        let method = req.method();
+        let path = req.path();
+        var path_matched = false;
+        var i: usize = 0;
+        while (i < self.n) {
+            var rm: str = "";
+            var rp: str = "";
+            var rh: fn (&Request, &mut Response) -> void = route_placeholder;
+            if (i == 0) {
+                rm = self.m0;
+                rp = self.p0;
+                rh = self.h0;
+            } else if (i == 1) {
+                rm = self.m1;
+                rp = self.p1;
+                rh = self.h1;
+            } else if (i == 2) {
+                rm = self.m2;
+                rp = self.p2;
+                rh = self.h2;
+            } else if (i == 3) {
+                rm = self.m3;
+                rp = self.p3;
+                rh = self.h3;
+            } else if (i == 4) {
+                rm = self.m4;
+                rp = self.p4;
+                rh = self.h4;
+            } else if (i == 5) {
+                rm = self.m5;
+                rp = self.p5;
+                rh = self.h5;
+            } else if (i == 6) {
+                rm = self.m6;
+                rp = self.p6;
+                rh = self.h6;
+            } else if (i == 7) {
+                rm = self.m7;
+                rp = self.p7;
+                rh = self.h7;
+            }
+            let m = match_route(rp, path);
+            if (m.ok) {
+                path_matched = true;
+                if (text.eql(rm, method) or text.eql(rm, "*")) {
+                    self.param_name = m.name;
+                    self.param_value = m.value;
+                    if (self.mw_n > 0) {
+                        self.set_ctx(req, m.name, m.value);
+                    }
+                    var j: usize = 0;
+                    while (j < self.mw_n) {
+                        var wh: fn (&Request, &mut Response) -> bool = mw_placeholder;
+                        if (j == 0) {
+                            wh = self.w0;
+                        } else if (j == 1) {
+                            wh = self.w1;
+                        } else if (j == 2) {
+                            wh = self.w2;
+                        } else if (j == 3) {
+                            wh = self.w3;
+                        }
+                        let proceed = wh(req, res);
+                        if (proceed) {
+                        } else {
+                            self.clear_ctx(req);
+                            return true;
+                        }
+                        j += 1;
+                    }
+                    rh(req, res);
+                    self.clear_ctx(req);
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        if (path_matched) {
+            res.status(405);
+            res.text("method not allowed");
+        } else {
+            res.status(404);
+            res.text("not found");
+        }
+        return false;
+    }
+
+    fn set_ctx(self: &Router, req: &Request, name: str, value: str) -> void {
+        let raw = @alloc(@sizeOf(ParamCtx)) catch |e| {
+            return;
+        };
+        let ctx: *mut ParamCtx = raw as *mut ParamCtx;
+        (*ctx).name = name;
+        (*ctx).value = value;
+        zrt_http_req_set_ctx(req.h, raw as u64);
+    }
+
+    fn clear_ctx(self: &Router, req: &Request) -> void {
+        let raw = zrt_http_req_ctx(req.h);
+        if (raw != 0) {
+            zrt_http_req_set_ctx(req.h, 0);
+            @free(raw as [*]u8, @sizeOf(ParamCtx));
+        }
+    }
+}
+
+/// 创建空路由器（8 路由 + 4 中间件的固定容量）。
+pub fn new_router() -> Router {
+    return Router {
+        n: 0,
+        m0: "",
+        m1: "",
+        m2: "",
+        m3: "",
+        m4: "",
+        m5: "",
+        m6: "",
+        m7: "",
+        p0: "",
+        p1: "",
+        p2: "",
+        p3: "",
+        p4: "",
+        p5: "",
+        p6: "",
+        p7: "",
+        h0: route_placeholder,
+        h1: route_placeholder,
+        h2: route_placeholder,
+        h3: route_placeholder,
+        h4: route_placeholder,
+        h5: route_placeholder,
+        h6: route_placeholder,
+        h7: route_placeholder,
+        w0: mw_placeholder,
+        w1: mw_placeholder,
+        w2: mw_placeholder,
+        w3: mw_placeholder,
+        mw_n: 0,
+        param_name: "",
+        param_value: "",
+    };
+}

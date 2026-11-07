@@ -1,10 +1,10 @@
 # runtime/ — Z M1 C runtime (`zrt`)
 
-OWNER: backend (M1 core); the M2-9a structured-concurrency part of `zrt.h` /
-`zrt.c` and `test_zrt_concurrency.c` are owned by the runtime teammate. The C
-backend emits one self-contained `.c` translation unit; `pipeline.zig`
-compiles it together with `runtime/zrt.c` using `zig cc` and links a single
-binary. Generated code `#include "zrt.h"` (`-I runtime`).
+OWNER: backend (M1 core); the M2-9a concurrency, M2-9b channel and M2-10
+HTTP-server parts of `zrt.h` / `zrt.c` plus their self-tests are owned by the
+runtime teammate. The C backend emits one self-contained `.c` translation
+unit; `pipeline.zig` compiles it together with `runtime/zrt.c` using `zig cc`
+and links a single binary. Generated code `#include "zrt.h"` (`-I runtime`).
 
 ## Build & self-check
 
@@ -23,6 +23,11 @@ zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c runtime/test_zr
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_concurrency.c -I runtime -o /tmp/zrt_conc_test && /tmp/zrt_conc_test
 # -> zrt concurrency tests: 220 checks, 0 failures
+
+# HTTP/1.1 server self-test (RFC-0011, M2-10; loopback raw socket client):
+zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
+    runtime/test_zrt_http.c -I runtime -o /tmp/zrt_http_test && /tmp/zrt_http_test
+# -> zrt http tests: 91 checks, 0 failures
 ```
 
 `-pthread` is required when linking a program that uses the concurrency
@@ -64,6 +69,9 @@ portable baseline). Both `zrt_str_find_at` paths are exercised differentially.
 | `zrt_chan_*` | bounded channel (RFC-0010): new/free/send/recv/try_send/try_recv/close/len/capacity/select2 |
 | `zrt_now_ns/zrt_sleep_ns` | monotonic clock (ns) and EINTR-safe relative sleep |
 | `ZRT_ERR_CHAN_CLOSED/WOULD_BLOCK/CHAN_INVALID` | reserved channel codes `0xFFFF0005/6/7` |
+| `zrt_http_server_*` | bounded-worker-pool HTTP/1.1 server (RFC-0011): new/run/stop/bound_addr/bound_port/free/requests/errors |
+| `zrt_http_req_*/zrt_http_res_*` | opaque request accessors / response setters for the handler callback |
+| `ZRT_ERR_HTTP_INVALID/ADDR/START/STOPPED` | reserved HTTP codes `0xFFFF0008/9/A/B` |
 
 ## Structured concurrency runtime (RFC-0009, M2-9a)
 
@@ -216,6 +224,93 @@ casts its `*mut T` temporary buffers to `*mut u8`. Handles are Z `u64`.
    cancellation points (M3).
 5. No unbounded channels (spec §10.4 forbids them by default); `cap` is capped
    at `ZRT_CHAN_MAX_CAP` to reject abusive sizes.
+
+## HTTP/1.1 server (RFC-0011, M2-10)
+
+Bounded-worker-pool HTTP server used by `std.http` (`serve`/`Router`). No
+thread per connection (§10.2): the thread calling `zrt_http_server_run()` runs
+the accept loop, and `1..64` worker threads (default 4) take accepted
+connections from a bounded queue (default 64).
+
+### Semantics
+
+- `zrt_http_server_new(addr, workers, queue_cap)`: `addr` is a `zstr`
+  `"host:port"` (port `0` = kernel-assigned, query the port with
+  `zrt_http_server_bound_port`). Returns a `u64` handle (`0` = invalid
+  address/bind failure). Uses `SO_REUSEADDR`, so the port can be rebound after
+  a graceful stop.
+- `zrt_http_server_run(srv, handler, user)` blocks: accept loop with a 100 ms
+  `poll` timeout, checking the stop flag, `SIGINT`/`SIGTERM` (installed once)
+  and the calling thread's TLS scope cancellation. It returns `0` after a
+  graceful stop, or `ZRT_ERR_CANCELLED` when the scope was cancelled (both
+  paths close the listening socket, so the port can be rebound).
+  `ZRT_ERR_HTTP_START` for a concurrent second run, `ZRT_ERR_HTTP_INVALID` for a
+  bad handle, `ZRT_ERR_HTTP_STOPPED` for a server that was already stopped.
+- `zrt_http_server_stop()` is idempotent and safe from another thread: it stops
+  accepting, lets workers drain the queued connections, then unblocks `run()`.
+  `zrt_http_server_free()` must be called after `run()` returned.
+- Connections are served synchronously with `SO_RCVTIMEO`/`SO_SNDTIMEO` = 5 s:
+  request line, headers (`Content-Length` or `Transfer-Encoding: chunked`
+  bodies), keep-alive (HTTP/1.1 default unless `Connection: close`; HTTP/1.0
+  only with an explicit `Connection: keep-alive`), at most 100 requests per
+  connection. Queue-full connections receive a minimal `503` and are closed
+  (backpressure).
+- Request limits → status: request line 8 KiB / single header 8 KiB / 32 KiB
+  total headers / 100 headers → `431`; body > 1 MiB → `413`; malformed
+  request/header or missing/duplicate HTTP/1.1 `Host` → `400`; receive timeout
+  mid-request → `408`. Every such error bumps `zrt_http_server_errors`; each
+  handled request bumps `zrt_http_server_requests`.
+- Responses: status line + headers + body with automatic `Date` and `Server`.
+  The runtime always knows the body length and emits `Content-Length`; if the
+  handler sets `Transfer-Encoding: chunked`, HTTP/1.1 responses use chunked
+  framing and HTTP/1.0 responses become close-delimited. HEAD responses keep
+  the headers (including `Content-Length`) but never send a body.
+  Accepted sockets get `TCP_NODELAY`, and the whole response (headers + body,
+  or a complete chunked frame) is written with one `sendmsg` scatter/gather
+  call: otherwise Nagle + the client's delayed ACK adds ~40 ms to every
+  keep-alive response (measured p50 ≈ 44 ms before, ~0.04 ms/request after;
+  the self-test asserts 10 keep-alive round trips < 200 ms).
+- Handler: `typedef int (*zrt_http_handler)(uint64_t req, uint64_t res,
+  uint8_t *user)`. The `req`/`res` arguments are opaque handles for the
+  accessors below. A handler returns `0` after setting the response; a
+  non-zero return discards the response, sends `500` and bumps the error
+  counter.
+- Request accessors (`zrt_http_req_*`) return `zstr` views into per-request
+  storage valid until the handler returns: method, path (without query),
+  query, version (`11`/`10`/`0`), case-insensitive header lookup
+  (`0` found / `1` missing), decoded body (`zstr` + `body_ptr`),
+  and a per-request user-context slot (`req_ctx`/`req_set_ctx`, reset to `0`
+  for every request; std.Router stores `:param` match pointers there).
+- Response setters (`zrt_http_res_status/header/body/body_ptr`) copy the
+  values into runtime-owned response storage (repeated calls replace
+  status/body and append headers). `Content-Length`, `Transfer-Encoding` and
+  `Connection` are runtime-managed; user copies of those are ignored.
+
+### Z extern mapping / ABI
+
+`zstr` by value is used for every string in/out parameter (Z `str` ↔ `zstr`);
+pointers are never `const` (Z has no `*const T`) and no `**` parameters are
+required: out-parameters are `zstr *` (Z `*mut str`) or primitives. This keeps
+the C prototypes generated for Z `extern fn` declarations byte-identical to
+`zrt.h` (verified by an ABI probe in the task report). The handler callback is
+a plain C function pointer (`Z` `fn (u64, u64, *mut u8) -> i32`).
+
+### Limits
+
+1. Blocking I/O + a small fixed worker pool: correct, bounded and
+   backpressure-aware, but not a C10K/async runtime (§10.2/§10.6 targets are
+   M3). No TLS/HTTP2/WebSocket/FastCGI (M3).
+2. Keep-alive idle connections close after the 5 s receive timeout (stricter
+   than the 30 s RFC suggestion; documented simplification) and a graceful
+   stop can wait for the current request/read timeout.
+3. `zrt_http_server_free()` must not race with `run()`; stop first.
+4. No request/response streaming APIs yet: bodies are copied into bounded
+   per-connection buffers (request ≤ 1 MiB, response ≤ 8 MiB).
+5. `Host` validation is basic (exactly one Host header for HTTP/1.1); no
+   absolute-URI/authority checks yet.
+6. `408` (mid-request receive timeout) is implemented but not exercised by the
+   self-test (it would cost a 5 s wait); the queue-full `503` path is likewise
+   implemented and documented rather than timing-tested.
 
 ## Text search implementation (§8.2)
 

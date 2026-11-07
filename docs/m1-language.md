@@ -566,6 +566,38 @@ scope {
 - 错误集 `ChannelError { closed, cancelled, would_block, invalid }`；M2 错误变体名**全局唯一**，
   `std.concurrency.check_cancelled()` 使用推断错误集复用同一 `.cancelled` 变体（不重复声明）。
 
+## 10.6 HTTP/1.1 服务端（M2-10，RFC-0011）
+
+```z
+import std.http;
+
+fn handler(req: &http.Request, res: &mut http.Response) -> void {
+    if (req.method() == "GET" and req.path() == "/") {
+        res.text("hello, Z!");
+        return;
+    }
+    res.status(404);
+    res.text("not found");
+}
+
+fn main() -> !void {
+    http.serve("127.0.0.1:8080", 4, handler) catch |e| { ... };
+}
+```
+
+- `http.serve(addr, workers, handler)`：有界工作池（1..=64 worker，默认 4）+ 有界连接队列，
+  阻塞直到 scope 取消或 SIGINT/SIGTERM 优雅停止；`spawn http.serve(...)` 可配合 scope。
+- `Request`：`method/path/query/version_minor/header(name)->?str/body()->[]u8/param(name)->?str`；
+  `Response`：`status(code)/header(k,v)/text(s)/bytes(b)`。
+- `http.Router`：固定容量（8 路由/4 中间件），静态路径 + **末尾单段** `:name` 参数，method 匹配，
+  404/405，中间件 `fn (&Request, &mut Response) -> bool` 返回 false 短路。
+- HTTP/1.1：keep-alive（1.1 默认；每连接 ≤100 请求）、chunked 请求/响应、HEAD、自动
+  Date/Server、请求限制（行 8K/头 32K/头数 100/body 1MiB → 400/431/413）、5s 读超时。
+- 函数指针：`fn (A,B) -> C` 类型可作参数/字段/local/数组元素并间接调用；命名函数可作值传递
+  （无闭包/无捕获，M3）。fn↔`*mut u8` 转换仅 `unsafe`（E0701 门禁），用于 C 回调 ctx。
+- 限制：阻塞 pthread 池（非 §10.2 异步/C10K，M3）；无 TLS/HTTP2/WebSocket/FastCGI；
+  无流式 body；keep-alive 空闲 5s；Router 固定容量；无 HTML 模板/XSS 自动转义（M3）。
+
 ## 11. 模块与可见性
 
 - `import std.text as txt;` 后可用 `txt.find(...)`。
@@ -633,7 +665,7 @@ fn main() -> !void {
 
 ## 14. M1 明确不支持（必须报“未实现”，禁止静默忽略/降级）
 
-- `async`/`await`、Channel/select/背压、线程池/异步 I/O 运行时（M2-9b/M3；见 §10.5 的 v1 过渡实现）
+- `async`/`await`、`select` 语法、异步 I/O/线程池运行时（M3；见 §10.5 的 v1 过渡实现）；HTTP 已提供 v1（§10.6，阻塞池模型）
 - `comptime` 块、编译期反射
 - 错误 payload（`error.not_found(path)`，RFC-0003）
 - 闭包、lambda、表达式体 `on_*`

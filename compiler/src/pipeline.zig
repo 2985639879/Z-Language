@@ -1854,3 +1854,164 @@ test "pipeline: RFC-0010 channels e2e — stdlib Channel<T> producer/consumer de
         try std.testing.expectEqualStrings(expected, run.stdout);
     }
 }
+
+test "pipeline: RFC-0011 function values e2e — let binding, parameter call, struct field" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("std/io.z", .{}) catch return error.SkipZigTest;
+    const dir = "/tmp/z_pipeline_fnval";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makePath(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    const src = dir ++ "/main.z";
+    try writeFileAny(src,
+        \\module main;
+        \\
+        \\import std.io;
+        \\
+        \\class Handler {
+        \\    cb: fn (i32) -> i32
+        \\}
+        \\
+        \\fn add1(x: i32) -> i32 {
+        \\    return x + 1;
+        \\}
+        \\
+        \\fn triple(x: i32) -> i32 {
+        \\    return x * 3;
+        \\}
+        \\
+        \\fn apply(f: fn (i32) -> i32, x: i32) -> i32 {
+        \\    return f(x);
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let g: fn (i32) -> i32 = triple;
+        \\    io.print_int(g(5) as i64);
+        \\    io.newline();
+        \\    io.print_int(apply(add1, 7) as i64);
+        \\    io.newline();
+        \\    let h = Handler { cb: add1 };
+        \\    io.print_int(h.cb(5) as i64);
+        \\    io.newline();
+        \\}
+        \\
+    );
+    const bin = try build(alloc, .{ .input = src, .output = dir ++ "/main", .optimize = .Debug });
+    const run = try std.process.Child.run(.{
+        .allocator = alloc,
+        .argv = &[_][]const u8{bin},
+        .max_output_bytes = 1024 * 1024,
+    });
+    try std.testing.expectEqualStrings("15\n8\n6\n", run.stdout);
+}
+
+test "pipeline: array field element write/read through &mut self (no copy on field array)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("std/io.z", .{}) catch return error.SkipZigTest;
+    const dir = "/tmp/z_pipeline_arrfield";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makePath(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    const src = dir ++ "/main.z";
+    try writeFileAny(src,
+        \\module main;
+        \\
+        \\import std.io;
+        \\
+        \\struct Item {
+        \\    name: str
+        \\}
+        \\
+        \\class Table {
+        \\    n: usize
+        \\    items: [2]Item
+        \\
+        \\    fn add(self: &mut Table, name: str) -> bool {
+        \\        self.items[self.n] = Item { name: name };
+        \\        self.n += 1;
+        \\        return true;
+        \\    }
+        \\
+        \\    fn dump(self: &Table) -> void {
+        \\        io.println(self.items[0].name);
+        \\    }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    var t = Table { n: 0, items: [2]Item{ Item { name: "a" }, Item { name: "b" } } };
+        \\    let ok = t.add("hello");
+        \\    io.print_bool(ok);
+        \\    io.newline();
+        \\    t.dump();
+        \\    let _ = t.add("world");
+        \\    let _ = t.add("again");
+        \\}
+        \\
+    );
+    const bin = try build(alloc, .{ .input = src, .output = dir ++ "/main", .optimize = .Debug });
+    const run = try std.process.Child.run(.{
+        .allocator = alloc,
+        .argv = &[_][]const u8{bin},
+        .max_output_bytes = 1024 * 1024,
+    });
+    try std.testing.expectEqualStrings("true\nhello\n", run.stdout);
+}
+
+test "pipeline: method call on &T receiver parameter (no E0901)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("std/io.z", .{}) catch return error.SkipZigTest;
+    const dir = "/tmp/z_pipeline_methodref";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makePath(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    const src = dir ++ "/main.z";
+    try writeFileAny(src,
+        \\module main;
+        \\
+        \\import std.io;
+        \\
+        \\class R {
+        \\    h: u64
+        \\
+        \\    fn m(self: &R) -> str {
+        \\        return "x";
+        \\    }
+        \\}
+        \\
+        \\fn f(r: &R) -> void {
+        \\    io.println(r.m());
+        \\}
+        \\
+        \\fn g(r: &mut R) -> void {
+        \\    r.h = r.h + 1;
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    var r = R { h: 1 };
+        \\    f(&r);
+        \\    g(&mut r);
+        \\    io.print_int(r.h as i64);
+        \\    io.newline();
+        \\}
+        \\
+    );
+    const bin = try build(alloc, .{ .input = src, .output = dir ++ "/main", .optimize = .Debug });
+    const run = try std.process.Child.run(.{
+        .allocator = alloc,
+        .argv = &[_][]const u8{bin},
+        .max_output_bytes = 1024 * 1024,
+    });
+    try std.testing.expectEqualStrings("x\n2\n", run.stdout);
+}

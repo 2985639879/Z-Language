@@ -1,0 +1,85 @@
+module main;
+
+import std.io;
+import std.text;
+import std.http;
+
+// M2-10 HTTP 端到端服务端（RFC-0011）：
+//   * 有界工作池 + keep-alive；HTTP/1.1 请求行/头/体解析（runtime 负责）；
+//   * Router：静态路径 + 末尾单段 `:name` 参数、method 匹配、404/405；
+//   * 中间件链（函数指针数组）；POST echo（Content-Length / chunked）；
+//   * Runtime 处理 HEAD 不写 body、413/431/400/408/503 错误响应；
+//   * SIGTERM/SIGINT 由 runtime 捕获并优雅停止（run 返回 0 → 进程 exit 0）。
+//
+// 端口 0 = 内核分配，stdout 打印 `PORT=<n>` 并 flush，供测试脚本读取。
+
+fn log_request(req: &Request) -> void {
+    let m = req.method();
+    io.eprintln(m);
+}
+
+/// 中间件：标记已经过中间件链（测试用响应头验证）。
+fn mark_middleware(req: &Request, res: &mut Response) -> bool {
+    res.header("X-MW", "1");
+    return true;
+}
+
+/// GET / → 固定文本。
+fn index(req: &Request, res: &mut Response) -> void {
+    res.status(200);
+    res.header("Content-Type", "text/plain");
+    res.text("hello from z");
+}
+
+/// GET /hello/:name → body 为参数值（验证 Router 参数 + Request.param）。
+fn hello(req: &Request, res: &mut Response) -> void {
+    res.status(200);
+    res.header("Content-Type", "text/plain");
+    if (req.param("name")) |name| {
+        res.text(name);
+    } else {
+        res.text("anonymous");
+    }
+}
+
+/// POST /echo → 原样回显请求体。
+fn echo(req: &Request, res: &mut Response) -> void {
+    res.status(200);
+    res.header("Content-Type", "text/plain");
+    res.text(req.body());
+}
+
+/// 每请求构建路由表（Router 是值类型、可复制；M2 无全局可变状态）。
+fn make_router() -> Router {
+    var r = new_router();
+    r.add("GET", "/", index);
+    r.add("HEAD", "/", index); // HEAD 复用 GET 处理（runtime 不写 body）
+    r.add("GET", "/hello/:name", hello);
+    r.add("POST", "/echo", echo);
+    r.use(mark_middleware);
+    return r;
+}
+
+/// 顶层命名 handler（bridge 通过 user 指针调用；必须是命名函数）。
+fn handle(req: &Request, res: &mut Response) -> void {
+    log_request(req);
+    var r = make_router();
+    r.dispatch(req, res);
+}
+
+fn main() -> !void {
+    var srv = new_server("127.0.0.1:0", 4, 64) catch |e| {
+        io.println("server_start_failed");
+        return;
+    };
+    io.print("PORT=");
+    io.print_int(srv.port() as i64);
+    io.newline();
+    io.flush();
+
+    srv.run(handle) catch |e| {
+        // SIGTERM/SIGINT 优雅停止时 runtime 返回 0（成功）；错误路径记录后退出。
+        io.eprintln("server_stopped_with_error");
+    };
+    srv.free();
+}

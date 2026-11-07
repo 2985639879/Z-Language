@@ -1,5 +1,5 @@
 {
-  "baseline_reason": "M2-9a 并发运行时固定开销（pthread/scope/spawn + -pthread 静态链接）；C lines 与 monomorph 相对旧基线无变化；已由 Lead 评审",
+  "baseline_reason": "M2-10: std.io 新增 eprintln/flush 使每程序 C lines 固定 +17（非单态化膨胀，monomorph 计数不变）；二进制 +30% 来自 HTTP/并发运行时（pthread/socket/HTTP 服务端）固定体积。已由 Lead 评审。",
   "gate": {
     "block_pct": 10.0,
     "informational_metric": "monomorph",
@@ -7,7 +7,7 @@
     "review_pct": 5.0,
     "secondary_metric": "binary_bytes"
   },
-  "generated_at": "2026-11-06T17:34:15Z",
+  "generated_at": "2026-11-07T04:21:22Z",
   "optimize": "ReleaseSafe",
   "platform": "Linux 6.12.90+deb13-amd64 (x86_64)",
   "previous_baseline_comparison": {
@@ -19,15 +19,22 @@
       "g_funcs",
       "g_stdlib"
     ],
-    "c_lines_changed": [],
+    "c_lines_changed": [
+      "g_aggregates",
+      "g_baseline",
+      "g_dyn",
+      "g_errors",
+      "g_funcs",
+      "g_stdlib"
+    ],
     "monomorph_changed": []
   },
-  "previous_generated_at": "2026-11-06T16:54:02Z",
+  "previous_generated_at": "2026-11-06T17:34:15Z",
   "programs": {
     "g_aggregates": {
-      "binary_bytes": 1173520,
-      "c_bytes": 5906,
-      "c_lines": 190,
+      "binary_bytes": 1527840,
+      "c_bytes": 6285,
+      "c_lines": 207,
       "monomorph": {
         "aggregates": 4,
         "funcs": 0,
@@ -36,9 +43,9 @@
       }
     },
     "g_baseline": {
-      "binary_bytes": 1172296,
-      "c_bytes": 3526,
-      "c_lines": 133,
+      "binary_bytes": 1526624,
+      "c_bytes": 3905,
+      "c_lines": 150,
       "monomorph": {
         "aggregates": 0,
         "funcs": 0,
@@ -47,9 +54,9 @@
       }
     },
     "g_dyn": {
-      "binary_bytes": 1172352,
-      "c_bytes": 4881,
-      "c_lines": 180,
+      "binary_bytes": 1526648,
+      "c_bytes": 5260,
+      "c_lines": 197,
       "monomorph": {
         "aggregates": 0,
         "funcs": 0,
@@ -58,9 +65,9 @@
       }
     },
     "g_errors": {
-      "binary_bytes": 1174432,
-      "c_bytes": 7707,
-      "c_lines": 272,
+      "binary_bytes": 1528736,
+      "c_bytes": 8086,
+      "c_lines": 289,
       "monomorph": {
         "aggregates": 0,
         "funcs": 0,
@@ -69,9 +76,9 @@
       }
     },
     "g_funcs": {
-      "binary_bytes": 1174976,
-      "c_bytes": 7205,
-      "c_lines": 241,
+      "binary_bytes": 1529296,
+      "c_bytes": 7584,
+      "c_lines": 258,
       "monomorph": {
         "aggregates": 0,
         "funcs": 7,
@@ -80,9 +87,9 @@
       }
     },
     "g_stdlib": {
-      "binary_bytes": 1216056,
-      "c_bytes": 52368,
-      "c_lines": 1968,
+      "binary_bytes": 1570360,
+      "c_bytes": 52747,
+      "c_lines": 1985,
       "monomorph": {
         "aggregates": 0,
         "funcs": 3,

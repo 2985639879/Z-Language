@@ -6,6 +6,19 @@
 
 /// 将字符串原样写入 stdout（无分配、无格式化）。
 /// 复杂度 O(@len(s))；分配：无；线程安全：是。
+extern fn zrt_eprintln(s: str) -> void;
+extern fn zrt_flush() -> void;
+
+/// 写一行到 stderr（无换行由调用方决定；日志/调试用）。
+pub fn eprintln(s: str) -> void {
+    zrt_eprintln(s);
+}
+
+/// 刷新 stdout（管道/文件缓冲时确保测试能立即读到输出）。
+pub fn flush() -> void {
+    zrt_flush();
+}
+
 pub fn print(s: str) -> void {
     @print(s);
 }

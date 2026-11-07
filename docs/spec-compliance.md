@@ -44,10 +44,10 @@
 | §8.3 | 编译器自身算法 | 🟡 | lexer 线性扫描（SIMD 快路径 M2）、parser 错误恢复、安全检查保留；SSA/寄存器分配/增量编译 M2+ |
 | §8.4 | 安全模式与开销 | 🟡 | 检查默认不关闭、panic 冷路径零分配；**消除 pass 已实现**（BCE/溢出证明/去重/常量折叠，check 消除率 66%）+ `--stats`/`--ablate-checks`；**实测开销 avg +22.87%、最差 +33.71%、热点 +33.71%，未达 §8.4.2 目标**（见 [`safety-checks.md`](safety-checks.md)）；LICM/CheckedSlice/区间分析待 M3 |
 | §9 | 内存优化 | 🟡 | 显式分配器、Arena（Z 实现）、无隐藏全局分配器；分配速率门禁 M2 |
-| §10 | 并发与后端 | 🟡 | **M2-9a 结构化并发 v1：`scope`/`spawn`/`detach`、协作式取消、E0710–E0714、`std.sync` 原子/Mutex/Condvar、OS 线程载体（上限 256）；M2-9b 有界通道 `Channel<T>`/`select2`/关闭语义/背压/取消响应（RFC-0010）**；`select` 语法/异步 I/O/线程池/高并发门禁 = M3；HTTP/可观测性见 §15.2/§10.7（下一轮） |
+| §10 | 并发与后端 | 🟡 | M2-9a 结构化并发 v1（`scope`/`spawn`/`detach`/取消/E0710–E0714/std.sync 原子/Mutex）、M2-9b 有界通道 `Channel<T>`/`select2`/关闭/背压/取消、M2-10 HTTP 服务端（有界工作池+背压+超时+优雅停止）；`select` 语法/异步 I/O/线程池/C10K 门禁 = M3；观测性见 §10.7（M3） |
 | §11.1 | `.zui` | 🟡 | 解析/`z fmt` 大括号块式/属性顺序/`z ui dump`/`emit-z` 编译期转换；UI 运行时与 Win32 后端 M2 |
 | §11.1.8 | 主题令牌 | 🟡 | `theme/default.ztheme` 语义令牌 + light/dark；`.zui` 内联裸值检查 M2 |
-| §11.2 | 后端 serve HTML/Vue | ⛔ | M3（依赖 HTTP 栈） |
+| §11.2 | 后端 serve HTML/Vue | 🟡 | **M2-10：`std.http` 提供 HTTP/1.1 静态/动态响应（`Response.text/bytes`，Router 路由/中间件）**；HTML 模板渲染（§11.1）、Vue/SFC（`.zui`）、XSS 自动转义辅助 = M3 |
 | §12 | JIT/增量/热重载 | ⛔ | M4；生产构建不含相关钩子（当前即无） |
 | §13.1–13.2 | 库生态/Zig 引用 | ✅ | `z.pkg` 清单（package/dependencies/zig-dependencies A/B+reason/compiler）；**`z pkg add/remove/update/list/verify/audit/sbom/publish --dry-run`（M2-8，RFC-0008）；跨包 `import <pkg>.<module>` 编译；锁文件+树哈希+SBOM**；zig-deps 仅记账不下载（M3） |
 | §13.3 | 包管理版本/发布 | 🟡 | SemVer 2.0/约束、锁文件、`z pkg verify`、SBOM（CycloneDX-lite）、publish --dry-run（离线）、yank/deprecate 显式 offline；**注册表网络协议/签名密钥/在线漏洞库 = M3** |
@@ -55,7 +55,7 @@
 | §14.1 | 标准库范围 | 🟡 | `std.io/core/text/mem/sort` M1 子集；其余模块未实现（表中"必须"项在 M2 补齐） |
 | §14.2–14.3 | API 设计/清单 | 🟡 | 文档模板（复杂度/分配/错误/线程安全）已在 std 执行；"无 Zig 类型泄漏"由结构保证；自动检查 M2 |
 | §15.1 | Windows GUI | ⛔ | M2（`.zui` 已可编译期转换，渲染后端未实现） |
-| §15.2 | HTTP 语义 | ⛔ | M3 |
+| §15.2 | HTTP 语义 | ✅ | **M2-10（RFC-0011）：HTTP/1.1 解析（请求行/头/Content-Length/chunked）、keep-alive、HEAD、400/408/413/431/503、自动 Date/Server、路由（静态+`:param`）与中间件、有界工作池+背压、5s 读超时、SIGINT/SIGTERM 与 scope 取消优雅停止**；WebSocket/TLS/HTTP2/FastCGI 框架层 = M3；吞吐门禁待异步运行时 |
 | §15.3 | 数据层 | ⛔ | M3（官方库，非标准库） |
 | §16 | CLI 规范 | 🟡 | `z` CLI 已有 `--help/--version`/退出码 0/1/2 约定；**被 `z new` 生成的项目模板**尚未验证 `--help` 本地化等 M2 项 |
 | §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/new/ui/version` 可用；pkg/fix/lsp/dap/profile/coverage/repl/self M2–M4 |
@@ -77,7 +77,7 @@
    （avg +22.87% / 最差 +33.71% / 热点 +33.71%，见 `docs/safety-checks.md`）。
 2. §8.2 文本搜索"不低于 Zig std 5 倍" —— M1 只提供 SIMD/naive/libc 三方基准，
    对比对象是 libc `strstr` 与本站 naive，**不是** Zig `std.mem.indexOf`。
-3. §10 高并发门禁、§15.2 HTTP 语义、§17 LSP/DAP —— 未实现。
+3. §10 高并发门禁（C10K）、§10.7 可观测性、§17 LSP/DAP —— 未实现/部分。
 4. §19.2 第 9–24 条门禁 —— 依赖的能力未实现，只接入可执行的 1–6 与 25。
 5. §13.3 供应链安全（签名/SBOM/漏洞扫描）—— 未实现。
 6. v1 不承诺稳定 ABI（§13.4.6），M1 的 C ABI 为内部实现细节。
@@ -94,7 +94,7 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 | 验收项 | 命令 | 实测结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | 成功，`zig-out/bin/z` |
-| 编译器单测 | `zig build test` | 1143 项通过（11 个模块，exit 0） |
+| 编译器单测 | `zig build test` | 1166 项通过（11 个模块，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 零警告零错误 |
 | 正向端到端 | `sh tests/run.sh` | positive **27/27**，negative **42/42**，RESULT: PASS |
 | 格式化门禁 | `tools/fmt_check.sh` | 63 个文件 canonical + 两遍逐字节幂等 |
@@ -216,22 +216,6 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 
 ## 附 11：M2-9a（2026-11-06）— 结构化并发 v1（RFC-0009）
 
-- 运行时（C11+pthread）：`zrt_scope_enter/leave/cancel`、`zrt_spawn`/`zrt_detach_spawn`、
-  `zrt_check_cancelled`、SeqCst 原子、Mutex/Condvar、线程上限 256（超限返回错误码不 panic）；
-  C 自测 **123 checks / 0 failures**（1000 spawn/join、64 并发累加、嵌套 scope、取消传播、
-  子错误取消兄弟、detach、leave 幂等、上限行为）。
-- 语言/checker：`scope`/`spawn`/`detach` 语法与 E0710–E0714；spawn 参数移动；泛型 spawn
-  call_mangled；取消点 `std.concurrency.check_cancelled()`。
-- codegen：scope enter/leave、提前退出先 cancel 再 join、spawn/detach args+thunk、`-pthread`
-  静态链接；e2e `concurrency.z` 输出 `counter=200 nested=400 caught=boom cancelled=true
-  detached=true thread_ok=true`（连续 3 次 sha256 一致）。
-- std：`std/concurrency.z`、`std/sync.z`（AtomicI32/64、Mutex、Condvar）。
-- 限制（诚实）：每 spawn 一 OS 线程（非 §10.2 目标模型）、无 Send/Sync 静态检查、无
-  Channel/select/背压（下一轮）、无 async fn；`let` 原子变量写不回写（用 `var`/引用）；
-  code_size 基线因运行时固定体积 +13.9%（C lines 不变）已评审重基线。
-
-## 附 11：M2-9a（2026-11-06）— 结构化并发 v1（RFC-0009）
-
 - 运行时（C11+pthread）：TLS scope 栈、enter/leave/cancel、spawn/detach（args 堆拷贝 + thunk 错误码）、
   `zrt_check_cancelled`、SeqCst 原子 i32/i64/bool、Mutex/Condvar、线程上限 256（超限返回错误码）；
   C 自测 **123 checks / 0 failures**（1000 spawn/join、64 并发累加、嵌套 scope、取消传播、detach、
@@ -264,3 +248,26 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
   3 次 sha256 一致（`09b63cce…`）。
 - E0607 裁决：保持错误变体名全局唯一（不改 C ABI）；std.concurrency 用推断错误集复用 `.cancelled`。
 - 限制：无 select 语法/动态通道集合/无界通道（M3）、无元素 Drop、free 单所有者、取消 ≤10ms。
+
+## 附 13：M2-10（2026-11-06）— HTTP/1.1 服务端（RFC-0011）
+
+- 语言：函数指针间接调用/函数作值（backend）、fn↔`*mut u8` unsafe cast（E0701 门禁）、
+  `let _` 丢弃、void 绑定 E0202；使 handler/中间件/桥接可用。
+- E0607 放宽为**错误集内唯一**（跨集同名变体共享全局错误码，无 ABI 变化），
+  `std.http` 与 `std.channel` 可同程序 import；模块顶层符号加前缀（M2 合并命名空间现状）。
+- runtime（zrt.c/h，+1.4k）：有界工作池 HTTP/1.1（accept + 1..64 worker + 有界队列 503）、
+  解析限制（行 8K/头 32K/头数 100/body 1MiB → 400/431/413）、chunked 请求与响应、
+  keep-alive（1.1 默认/1.0 显式/每连接 100 请求）、HEAD、自动 Date/Server、5s 读超时、
+  SIGINT/SIGTERM + scope 取消优雅停止、TCP_NODELAY + 单次 sendmsg；
+  C 自测 **91 checks / 0 failures**（含 keep-alive 延迟断言）。
+- std/http.z（`#![unsafe]`）：Request/Response/Server、`serve(addr, workers, handler)`（handler
+  fn 指针经 `user` ctx 桥接）、`Router`（8 路由 + 4 中间件、静态路径 + 末尾 `:name`、404/405）、
+  `std/io.z` 增加 `eprintln/flush`。
+- e2e `tests/http/run.sh`：**40 passed / 0 failed × 3 iterations + coexist（HTTP+Channel）**，
+  13 项/轮：GET/参数/404/405/POST/keep-alive/chunked/并发 8/413/400/HEAD/SIGTERM/scope 取消；
+  3 轮 wall 1.3–3.9s。
+- 基准 `benchmarks/http/`（N=1000 keep-alive，honest）：并发1 **5,601.5 req/s，p50 164µs，
+  p99 404µs**（修复前 23.0 req/s / 44ms / 48ms）；并发8 184.1 req/s（阻塞池+连接绑定 worker，
+  已归因 M3 异步运行时；不设门禁）。
+- 限制：阻塞 pthread 池（非 §10.2 异步/C10K）、无 TLS/HTTP2/WS/FastCGI、无流式 body、
+  keep-alive 空闲 5s（严于 RFC 30s）、Router 固定容量、无 HTML 模板/XSS 自动转义。

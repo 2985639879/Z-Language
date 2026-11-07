@@ -1,4 +1,4 @@
-# M1 → M2-9b 交付报告 — 可运行的 Z 工具链
+# M1 → M2-10 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
@@ -14,6 +14,7 @@
 - M2-8 变更：包管理最小闭环 `z pkg`（[RFC-0008](../rfcs/rfc-0008-package-manager.md)），离线路径依赖/锁文件/SBOM/跨包 import
 - M2-9a 变更：结构化并发 v1（[RFC-0009](../rfcs/rfc-0009-structured-concurrency.md)）：scope/spawn/detach/取消/原子与锁运行时
 - M2-9b 变更：有界通道/select2/背压/关闭语义（[RFC-0010](../rfcs/rfc-0010-channels-backpressure.md)）
+- M2-10 变更：HTTP/1.1 服务端（[RFC-0011](../rfcs/rfc-0011-http-server.md)）+ 函数指针间接调用/回调
 - 状态：**M1 验收通过**（下列数字均为本机实测，命令可复现）
 
 ## 1. 一句话
@@ -27,13 +28,15 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1143 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1166 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
-| 正向端到端 | `sh tests/run.sh` | **19/19**，stdout 与 `.expected` 逐字节一致 |
+| 运行时并发/通道 | `runtime/test_zrt_concurrency.c` | 220 checks, 0 failures |
+| 运行时 HTTP | `runtime/test_zrt_http.c` | 91 checks, 0 failures |
+| 正向端到端 | `sh tests/run.sh` | **27/27**，stdout 与 `.expected` 逐字节一致 |
 | 负向（编译器必须拒绝） | `sh tests/run.sh` | **42/42**，退出码 1 + 预期诊断码 |
-| 标准库自测 | `./z test std` | 5 passed（`#[test]` 路径） |
-| 格式化门禁 | `tools/fmt_check.sh` | 95 文件 canonical + 幂等 + **format→parse** 门禁 |
+| 标准库自测 | `./z test std` | 10 passed（`#[test]` 路径） |
+| 格式化门禁 | `tools/fmt_check.sh` | 101 文件 canonical + 幂等 + **format→parse** 门禁 |
 | 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 见 §4，三方 hits/checksum 一致 |
 | 产物自包含 | `file $(z build …)` | `ELF 64-bit … statically linked` |
 
@@ -153,6 +156,24 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - e2e `channels.z`：背压/try/close/select2/取消/E0607 共存；16 行确定性输出，3 次 sha256 一致。
 - E0607 裁决：错误变体名全局唯一（不改 ABI）；std.concurrency 用推断集复用 `.cancelled`。
 - 限制：无 select 语法/动态通道集合/无界通道、通道不做元素 Drop、free 单所有者、取消 ≤10ms。
+
+## 4.12 M2-10 HTTP/1.1 服务端（§15.2）
+
+- 语言：函数指针间接调用/函数作值（`fn (A)->B` 类型可作局部/参数/字段/extern 回调，间接调用 C
+  函数指针）、fn↔`*mut u8` unsafe cast（E0701 门禁）、`let _` 丢弃、void 绑定 E0202。
+- E0607 放宽为错误集内唯一（跨集同名变体共享全局码，无 ABI 变化）；std.http/std.channel 可共存。
+- runtime：有界工作池 HTTP/1.1（accept + 1..64 worker + 有界队列 503）、解析限制与
+  400/408/413/431、chunked 请求/响应、keep-alive、HEAD、自动 Date/Server、5s 读超时、
+  SIGINT/SIGTERM + scope 取消优雅停止、TCP_NODELAY + 单次 sendmsg（44ms→~160µs p50）；
+  C 自测 **91 checks / 0 failures**。
+- std/http.z：Request/Response/Server、`serve(addr, workers, handler)`（fn 指针经 ctx 桥接）、
+  Router（静态+`:param`、404/405、中间件）、std/io 增加 eprintln/flush。
+- e2e `tests/http/run.sh`：40 passed / 3 iterations + coexist；基准 keep-alive 并发1
+  **5,601 req/s，p50 164µs**（修复前 23 req/s/44ms）。
+- 限制：阻塞 pthread 池（非 §10.2 异步/C10K，M3）、无 TLS/HTTP2/WS/FastCGI、无流式 body、
+  keep-alive 空闲 5s、Router 固定容量、无 HTML 模板/XSS 自动转义。
+- code_size：std.io 新函数使每程序 C lines +17（非单态化，monomorph 不变）、HTTP 运行时使
+  二进制 +30%（固定体积），已由 Lead 评审重基线（reason/reviewed_by 入库）。
 
 ## 5. 已实现 / 未实现（摘要）
 

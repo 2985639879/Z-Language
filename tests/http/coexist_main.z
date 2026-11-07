@@ -1,0 +1,36 @@
+module main;
+
+import std.io;
+import std.http;
+import std.channel;
+
+// M2-10 并存验证（E0607 放宽为“错误集内唯一”后）：
+//   同一程序同时 import std.http 与 std.channel，使用通道 + 路由，输出确定性结果。
+//   （两个模块的顶层符号已加模块前缀：http_* / chan_*，避免 E0201 重名。）
+
+fn noop_handler(req: &Request, res: &mut Response) -> void {
+    res.status(200);
+}
+
+fn main() -> !void {
+    var ch = channel_new<i32>(1) catch |e| {
+        io.println("channel_new_failed");
+        return;
+    };
+    ch.send(7) catch |e| {
+        io.println("send_failed");
+        return;
+    };
+    let v = ch.recv() catch |e| {
+        io.println("recv_failed");
+        return;
+    };
+    var r = new_router();
+    r.add("GET", "/x", noop_handler);
+    r.add("POST", "/x", noop_handler);
+    io.print("coexist_ok channel=");
+    io.print_int(v as i64);
+    io.print(" routes=");
+    io.print_int(r.route_count() as i64);
+    io.newline();
+}
