@@ -1,8 +1,8 @@
-# M1 → M2-25 交付报告 — 可运行的 Z 工具链
+# M1 → M2-27 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-- 当前里程碑：**M1.1**（语言子集契约见 [`m1-language.md`](m1-language.md)）
+- 当前里程碑：**M2-27**（M1 可运行工具链已交付；语言子集/实现状态见 [`m1-language.md`](m1-language.md) 与 [`spec-compliance.md`](spec-compliance.md)）
 - M1.1 变更：语句分隔符改为必须的 `;`（[RFC-0001](../rfcs/rfc-0001-semicolon-statements.md)、[ADR-0004](../adr/0004-semicolon-statements.md)）
 - M2-1 变更：具体错误集 `error Set { ... }` / `Set!T` / 穷尽性检查（[RFC-0002](../rfcs/rfc-0002-concrete-error-sets.md)）
 - M2-2 变更：泛型函数完整单态化 + 去重（[RFC-0004](../rfcs/rfc-0004-generic-monomorphization.md)）
@@ -50,12 +50,16 @@
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 运行时并发/通道/OS | `runtime/test_zrt_concurrency.c` | 274 checks, 0 failures |
 | 运行时 HTTP | `runtime/test_zrt_http.c` | 91 checks, 0 failures |
-| 正向端到端 | `sh tests/run.sh` | **27/27**，stdout 与 `.expected` 逐字节一致 |
-| 负向（编译器必须拒绝） | `sh tests/run.sh` | **42/42**，退出码 1 + 预期诊断码 |
-| 标准库自测 | `./z test std` | 21 passed（`#[test]` 路径） |
-| 格式化门禁 | `tools/fmt_check.sh` | 140 文件 canonical + 幂等 + **format→parse** 门禁 |
-| 标准库扩展示例 | `bash tests/stdlib_extra/run.sh` | 22 passed, 0 failed |
-| 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 见 §4，三方 hits/checksum 一致 |
+| 运行时 TCP/WS/FastCGI/净客户端 | `runtime/test_zrt_{tcp,ws,net}.c` | 43 / 54 / 47 checks, 0 failures（host+musl） |
+| 正向端到端 | `sh tests/run.sh` | **29/29**，stdout 与 `.expected` 逐字节一致 |
+| 负向（编译器必须拒绝） | `sh tests/run.sh` | **51/51**，退出码 1 + 预期诊断码 |
+| 标准库自测 | `./z test std` | 26 passed（`#[test]` 路径） |
+| HTTP/可观测/测试/标准库专项 | `tests/{http,observability,testing,stdlib_extra}/run.sh` | 40×3 / 18×3 / 11 / 29 全绿 |
+| 网络/WS/FastCGI/OTLP | `tests/{net,ws,fastcgi,otlp}/run.sh` | 19 / 13 / 10 / 13 全绿 |
+| 包管理 | `tests/pkg_run.sh`、`tests/registry/run.sh` | 14/14（离线）、26/26（注册表+签名+yank） |
+| 格式化门禁 | `tools/fmt_check.sh` | **140 文件** canonical + 幂等 + **format→parse** 门禁 |
+| 文档一致性 | `tools/docs_check.sh` | 链接/数字/RFC/章节/诊断码一致 |
+| 代码体积/安全/文本基准 | `benchmarks/{code_size,safety,text_search}/run.sh` | PASS / exit 0 / exit 0（数据见 §4 与 safety-checks） |
 | 产物自包含 | `file $(z build …)` | `ELF 64-bit … statically linked` |
 
 ## 3. 交付物
@@ -230,7 +234,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - pipeline：A/B 公平性（runtime 单独编译对象，消融宏只作用于程序 TU）。
 - 实测（FULL 11 轮 + 独立复核）：avg **+19.23%**、worst **+59.03%**、hotspot **+13.72%**，目标 5%/8%/3% **均未达标**；checks 147/97（66%）。
 - **诚实归因**：kernel 热循环 check 调用为 0，safe/ablated 生成 C 逐字节相同；墙钟差异来自冷代码布局/对齐（±20%~50%、方向不稳定），非检查指令开销；方法学修复（同二进制运行时开关/强制对齐/手写 C 基线）列 M3。
-- 回归：`zig build test` rc=0（1178）、run.sh 27/27+42/42、code_size PASS、HTTP/obs/testing/stdlib_extra 不变。
+- 回归：`zig build test` rc=0（当轮历史 1178）、run.sh 27/27+42/42、code_size PASS、HTTP/obs/testing/stdlib_extra 不变。
 
 ## 4.17 M2-15 §8.4 方法学 v2（§8.4，最终结论）
 
@@ -382,44 +386,60 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 
 ## 5. 已实现 / 未实现（摘要）
 
-**已实现**（有测试/门禁）：显式错误 `!T` 与**具体错误集 `Set!T`**（`error Set {...}` 声明、成员/传播检查 E0606、命名 E0607、穷尽 `match` E0608，RFC-0002/M2-1）、显式错误传播（逐行 `try`、块级 `try` 纯脱糖、`catch`、`match`）、**泛型完整单态化**（函数 M2-2 + 泛型 struct/class/enum + 方法 M2-3：多实例/去重/约束/E0509）、
-可空 `?T`（`if |v|` / `orelse` / `.?`）、移动语义与 use-after-move、语句级借用检查、
-`&mut` 规则、struct/class/enum/interface/impl、静态方法分派（含跨模块）、数组字面量、
-数组→切片、`defer` LIFO（含 return/try 传播出口）、`#[test]`、`extern fn`、C ABI、
-`z fmt`、`.zui` 编译期转换、诊断码 30+、`z lint` L0001–L0003。
+**已实现**（有测试/门禁）：完整表达式/语句/声明语法（`;` 语句、block-like、`defer`、`unsafe`、
+`try` 块）；类型系统（可空 `?T`、错误联合 `!T`/具体错误集 `Set!T`、指针/切片/数组、struct/class/enum/
+interface/impl、`dyn` 与泛型 interface 实例 vtable）；所有权/移动/语句级借用；泛型完整单态化
+（函数/聚合/方法/comptime 值参数/interface、去重、E0509/E0510、代码体积门禁）；结构化并发
+（`scope`/`spawn`/`detach`/取消/`std.sync`）、有界通道/背压/关闭/`select2_recv`；HTTP/1.1 服务端与
+客户端、WebSocket 服务端、TCP 服务端、FastCGI 响应端、网络客户端；可观测性（日志/指标/追踪 +
+OTLP metrics/traces）；测试框架（断言/属性测试/bench/过滤/快照）；标准库（集合/JSON/时间/编码/
+随机/进程/文件/UTF-8/排序/SIMD 搜索）；包管理（离线 + 注册表 HTTP/JSON + ed25519 签名/信任 +
+yank/deprecate + cache）；`z fmt`/`z lint`/`.zui` 转换/诊断渲染；CI 与文档门禁。
 
-**未实现**（遇到显式报错，M2+ 见 [ROADMAP](../ROADMAP.md)）：错误 payload、并发/通道/取消、`dyn`、
-`comptime`、泛型 interface、方法自身类型参数、turbofish、闭包、Drop 自动调用、
-包管理、LSP/DAP/REPL、增量编译/热重载、UI 运行时、HTTP/数据层。
+**未实现/未达标**（遇到显式报错或诚实标注，M3+）：错误 payload（RFC-0003）、comptime 块/反射、
+interface 方法自身类型参数/关联类型、闭包/函数值捕获、`*const T`/slice 写穿、Drop 自动调用、
+`select` 专用语法、异步 I/O/epoll/C10K、TLS/HTTP2/WS 客户端/分片/deflate/FastCGI multiplex、
+registry TLS/私有认证/漏洞库、覆盖率/mock/并行测试/fuzz、UI 运行时、JIT/增量/热重载、
+LSP/DAP、Windows GUI/注册表、WASM；§8.4.2 avg/worst 数值目标（hotspot 已达标）。
 
 ## 6. 关键限制（不掩饰）
 
-1. 错误集为全局 intern 的 `u32`（M1），无错误 payload；`try ErrSet { }` 仅解析。
-2. 检查器诊断统一按入口 `SourceFile` 渲染（import 模块内错误的路径显示为入口文件）。
-3. `merged.is_unsafe = OR(modules)`：导入 `#![unsafe]` 模块会放宽整个单元（M1 近似）。
+1. 错误集码为全局 intern `u32`，无错误 payload；`try ErrSet { }` 仅解析（M3）。
+2. 检查器诊断统一按入口 `SourceFile` 渲染（import 模块内错误路径显示为入口文件）。
+3. `merged.is_unsafe = OR(modules)`：导入 `#![unsafe]` 模块会放宽整个编译单元（M1 近似）。
 4. 生成 C 的 `#line` 内嵌构建机绝对路径（可复现构建 P2-9 待办）。
-5. 泛型 codegen 只生成声明一次，不支持多实例化（见 checker E0500）。
-6. 借用检查为语句级近似，无 NLL/CFG。
+5. 借用检查为语句级近似，无 NLL/CFG；跨线程 Send/Sync 未实现（E0702 占位）。
+6. 并发载体为 OS 线程（上限 256）；HTTP 为阻塞工作池（4 worker/队列 64），**C10K 未达成**
+   （M2-27 探针：keepalive 500 并发 4-worker 失败 2310/5000，32-worker 0 失败）。
+7. §8.4 检查消除机制完整、主函数 0 检查、hotspot 达标；avg/worst 受 k_sieve 生成 C 结构/布局
+   差异拖累未达标（不是检查开销，见 safety-checks §11–13）。
+8. 网络栈为明文 HTTP/阻塞 I/O；无 TLS/DNS 缓存/连接池/代理；OTLP 仅 HTTP/JSON 子集。
 
 ## 7. 复现
 
 ```bash
 cd /home/ZLanguage
 export PATH=/home/ZLanguage/.toolchain/bin:$PATH   # 锁定 Zig 0.14.1
-zig build --prefix ./zig-out && zig build test
-sh tests/run.sh
-bash tools/fmt_check.sh
-bash benchmarks/text_search/run.sh
+zig build --prefix ./zig-out && zig build test      # 1288 单测
+sh tests/run.sh                                    # 29/29 + 51/51
+bash tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh
+bash tests/pkg_run.sh
+bash tools/fmt_check.sh && bash tools/docs_check.sh
+bash benchmarks/{code_size,safety,text_search}/run.sh
+zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c runtime/test_zrt_ws.c -I runtime -o /tmp/zws && /tmp/zws
 ./z run examples/hello.z        # hello, Z!
 ./z new demo && (cd demo && /home/ZLanguage/z run src/main.z)
 ./z ui emit-z examples/todo.zui
 ```
 
-## 8. 下一步（M2 建议顺序）
+## 8. 下一步（M3/M4，与 ROADMAP 一致）
 
-1. 具体错误集 + 错误 payload；`dyn` vtable 与 ABI 版本化。
-2. 泛型完整单态化（去重 + 代码体积门禁）。
-3. `.zui` UI 运行时（headless 先行）+ `.ztheme` 解析。
-4. 包管理最小闭环（`z pkg add/update/audit` + 锁文件）。
-5. 安全检查消除 pass + ≤5% 开销基准（§8.4）；算法审查 CI 门禁。
-6. 结构化并发、HTTP 服务端、OTel 对齐可观测性（M3）。
+1. **异步运行时**：epoll/kqueue 事件循环 + 每连接状态机 + 背压；C10K/P99 门禁（现状已量化）。
+2. **§8.4 剩余**：k_sieve 类生成 C 结构/布局优化、指令级测量；avg/worst 目标复测。
+3. **网络栈**：TLS、HTTP/2、WebSocket 客户端/分片/deflate、FastCGI multiplex、HTTP 流式。
+4. **语言补全**：闭包/函数值、`*const T`/slice 写穿、interface 方法类型参数/关联类型、
+   错误 payload、Drop；comptime 块/反射/预算。
+5. **工具链**：`z fix/lsp/dap/profile/coverage/repl/self/doc`、覆盖率/mock/并行测试/fuzz、
+   增量编译/热重载。
+6. **生态/可观测**：registry TLS/私有认证/漏洞库、OTLP protobuf/gRPC/父子 span/labels。
+7. **UI/跨平台**（超范围）：UI 运行时、Windows GUI/注册表、macOS 打包、WASM 后端。

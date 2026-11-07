@@ -5,7 +5,12 @@
 
 ## 0. 当前里程碑
 
-**M1 = 可运行的最小 Z 工具链**（不是完整 v8.0 实现）。目标：
+**当前：M2-27**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+最终状态与未实现项以 [`docs/spec-compliance.md`](docs/spec-compliance.md)、
+[`docs/compliance-report.md`](docs/compliance-report.md) 为准；验收门禁见
+[`docs/m1-report.md`](docs/m1-report.md) §2，运行 `bash tools/docs_check.sh` 校验文档一致性。
+
+M1 目标（已完成，历史）：
 
 ```text
 .z 源码 -> lexer -> parser(AST) -> checker(类型/所有权/错误) -> C99 -> zig cc -> 自包含二进制
@@ -15,7 +20,8 @@
 单元测试（`zig build test`）+ 端到端用例（`tests/cases`）+ 负向用例（`tests/negative`）
 + 文本搜索基准（`benchmarks/text_search`）。
 
-M1 语言子集、诊断码、内置函数见 [`docs/m1-language.md`](docs/m1-language.md)，**以该文件为准**。
+语言子集、当前不支持项、诊断码与内置函数见 [`docs/m1-language.md`](docs/m1-language.md) 与
+[`docs/diagnostics.md`](docs/diagnostics.md)，**以这两个文件为准**。
 
 > **M1.1 语法**：语句以 `;` 终止（RFC-0001 / ADR-0004）；block-like 语句（`if`/`while`/`for`/`match`/
 > 裸块/`unsafe{}`/`try{}`/`defer{}`）不需要 `;`；换行是纯排版 trivia，无自动分号插入。
@@ -89,8 +95,12 @@ zig test compiler/src/<module>.zig
 | E05xx | 泛型 | E0500 形态不支持、E0501 约束不满足、E0502 无法推断、E0509 单态化深度超限、E0510 单态化预算超限 |
 | E06xx | 错误处理 | E0601 未处理的 `!T` 调用、E0602 块级 try 内 catch、E0603 catch 吞错、E0606 错误集不匹配、E0607 错误集命名错误、E0608 match 未穷尽错误集 |
 | E07xx | 并发/不安全/动态分发 | E0701 unsafe 使用、E0702 非 Send 跨线程（占位）、E0704 重复 impl、E0705 dyn 构造失败、E0706 接口不可 dyn、E0710 spawn 不在 scope、E0711 不可失败函数失败 spawn、E0712 detach 可失败、E0713 非命名目标、E0714 scope 作值 |
-| E08xx | .zui | E0801 属性顺序、E0802 未解析绑定、E0803 嵌套超限 |
+| E08xx | .zui | E0801 属性顺序、E0802 未解析绑定、E0803 嵌套超限、E0804–E0807 语义/语法 |
+| E09xx | 后端 | E0901 代码生成不支持/内部不一致（前端漏检时出现） |
 | L0xxx | Lint 警告 | L0001 嵌套超 4 层、L0002 块级 try 超 5 行、L0003 未使用 |
+
+完整码表（含 E0710–E0714、E0510、E0901 与 L0006 等）以 [`docs/diagnostics.md`](docs/diagnostics.md) 为准；
+运行时 C 错误码段 -4001..-4015 见 [`docs/language-abi.md`](docs/language-abi.md) §3.1。
 
 ## 5. 沟通
 

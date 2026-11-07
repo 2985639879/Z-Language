@@ -1,111 +1,129 @@
-# 规范 ↔ 实现对照矩阵（M1）
+# 规范 ↔ 实现对照矩阵（M2-27）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 里程碑：**M1 — 可运行的最小工具链**。本表按规范章节逐节给出**真实**实现状态，
-> 遵循 §23 路线图规则：未实现的能力必须显式标注，禁止默认假装可用。
+> 当前里程碑：**M2-27**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
+> 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
+> [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
 
 ## 图例
 
 | 标记 | 含义 |
 |---|---|
-| ✅ | M1 已实现并有测试/门禁覆盖 |
+| ✅ | 已实现并有测试/门禁覆盖（M2-27 时的状态） |
 | 🟡 | 部分实现：子集可用，缺口在「缺口」列列明 |
-| ⛔ | 未实现：M2+ 计划；M1 遇到时必须报错/拒绝，不得静默降级 |
+| ⛔ | 未实现：M3+ 计划；遇到时必须报错/拒绝，不得静默降级 |
 | 🅿️ | P2 路线图项（规范 §23），明确未提供 |
+
+## 当前验收基线（M2-27，全部为真实输出）
+
+| 验收项 | 命令 | 结果 |
+|---|---|---|
+| 编译器单测 | `zig build test` | **1288 项**，exit 0（11 个 test binary） |
+| 正向端到端 | `sh tests/run.sh` | **29/29**，stdout 与 `.expected` 逐字节一致 |
+| 负向端到端 | `sh tests/run.sh` | **51/51**，exit 1 + 预期诊断码 |
+| 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
+| 包管理 e2e | `tests/pkg_run.sh`（离线）、`tests/registry/run.sh`（注册表） | 14/14、26/26 |
+| 格式化 | `bash tools/fmt_check.sh` | **140 文件** canonical + 幂等 + format→parse |
+| 运行时自测 | `runtime/test_zrt*.c` | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533 checks，0 failures（host+musl） |
+| 代码体积门禁 | `bash benchmarks/code_size/run.sh` | PASS（A 行/B 二进制双指标；基线经评审更新） |
+| 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0；v4 数据见 §8.4 行与 `safety-checks.md` §11–12 |
+| 文本搜索基准 | `bash benchmarks/text_search/run.sh` | exit 0（SIMD/naive/libc 三方一致） |
+| HTTP 基准/探针 | `bash benchmarks/http/run.sh`、`client_many.py` | keep-alive ~5.6k req/s；C10K 探针见 §10 行 |
 
 ## 逐章对照
 
-| § | 主题 | 状态 | M1 落地位置 / 缺口 |
+| § | 主题 | 状态 | 落地位置 / 缺口 |
 |---|---|---|---|
-| §0 | 一句话总览 | 🟡 | 算法优先/显式错误/显式类型与所有权已落地；并发、UI 运行时、安全消除 pass 未落地 |
-| §1.1 | 产品目标 1–14 | 🟡 | 1–10 部分落地（编译/错误/所有权/打包）；11–14 中 `.zui` 仅解析+emit-z，包管理/版本演进未落地 |
+| §0 | 一句话总览 | 🟡 | 算法优先/显式错误/显式类型与所有权/单态化/dyn/并发 v1/HTTP 已落地；UI 运行时未实现，C10K/异步运行时未达标（已量化，§10） |
+| §1.1 | 产品目标 1–14 | 🟡 | 1–10 已落地（编译/错误/所有权/泛型/dyn/打包/测试/可观测）；11–14 中 `.zui` 仅解析+emit-z、UI 运行时与版本演进未实现 |
 | §1.2 | 非目标 | ✅ | 构建不携带 JIT/热重载；无 trace GC；无隐式异常 |
-| §2 | 算法优先 | 🟡 | `/std/algorithms` 注册表 + SIMD 文本搜索 + 排序算法已注册；算法审查清单未形成 CI 必填项（M2） |
-| §2.2–2.4 | 必须算法化的路径 / 审查清单 / 禁止项 | 🟡 | 文本搜索、哈希/集合（M1 未提供 map）、排序已算法化；其余路径 M2 |
+| §2 | 算法优先 | 🟡 | `std/algorithms/registry.md` + SIMD 文本搜索 + 排序（插入/归并/快排）+ 哈希/集合（StrMap/I64Map 线性查找）已注册；算法审查必填项未进 CI |
+| §2.2–2.4 | 必须算法化的路径 / 审查清单 / 禁止项 | 🟡 | 文本搜索/SIMD、排序、集合已算法化；map 为线性查找（复杂度已登记，M3 换哈希）；审查清单未形成 CI 门禁 |
 | §2.5 | 算法注册表 | ✅ | `std/algorithms/registry.md`（名称/复杂度/最坏情况/基准链接/负责人） |
-| §3.1 | 语法舒适性 | 🟡 | 一致性/可预测性/显式性/格式化器唯一权威已落地；嵌套深度与命名由 `z lint` 部分覆盖（L0001），完整规则 M2 |
-| §3.2 | 面向对象 | 🟡 | 组合/接口/默认不可变/默认私有/可空显式/无隐式装箱已落地；相等与哈希契约、OOP 契约测试 M2 |
-| §3.3 | 模块与工程 | 🟡 | 单文件 800 行、公开 API 文档模板已在 std 注释中执行；循环依赖检查器 M2 |
-| §4.1 | 值/引用语义 | 🟡 | 值类型按值、`class` 移动、`&T`/`&mut T`、`*T` 仅 unsafe 已落地；引用计数 `shared` M2 |
-| §4.2 | 移动与拷贝 | ✅ | 默认移动 + 移动后使用 E0302；`Copy` 分类；显式拷贝用构造；**析构为显式 `defer x.drop();`（规范 §4.2.5 禁止隐式析构，符合）** |
-| §4.3 | 生命周期 | 🟡 | 借用/不可逃逸/移动失效由 checker 检查（语句级近似）；跨线程 Send/Sync M2 |
-| §4.4 | 接口分发 | ✅ | 默认静态分发；`dyn Interface`（M2-5）与**泛型 `dyn Container<T>` 实例 vtable（M2-25，RFC-0019）**：2 字胖指针、版本化 vtable（槽位=声明序）、thunk、`?dyn`、按需生成；no downcast/`Box<dyn>`（M3）；无隐式 vtable |
+| §3.1 | 语法舒适性 | 🟡 | 一致性/可预测性/显式性/`z fmt` 唯一权威已落地；嵌套深度与命名由 `z lint`（L0001）覆盖；完整规则清单未固化 |
+| §3.2 | 面向对象 | 🟡 | 组合/接口/默认不可变/默认私有/可空显式/无隐式装箱已落地；相等与哈希契约、OOP 契约测试未实现 |
+| §3.3 | 模块与工程 | 🟡 | 单文件 800 行、公开 API 文档模板在 std 注释中执行；循环依赖检查器未实现 |
+| §4.1 | 值/引用语义 | 🟡 | 值类型按值、`class` 移动、`&T`/`&mut T`、`*mut T` 仅 unsafe 已落地；`*const T` 与引用计数 `shared` 未实现 |
+| §4.2 | 移动与拷贝 | ✅ | 默认移动 + 移动后使用 E0302；`Copy` 分类；显式拷贝用构造；析构为显式 `defer x.drop();`（符合 §4.2.5 禁止隐式析构） |
+| §4.3 | 生命周期 | 🟡 | 借用/不可逃逸/移动失效由 checker 语句级检查；跨线程 Send/Sync 未实现（E0702 为占位） |
+| §4.4 | 接口分发 | ✅ | 静态分发；`dyn Interface`（M2-5）与泛型 `dyn Container<T>` 实例 vtable（M2-25，RFC-0019）：2 字胖指针、版本化 vtable（槽位=声明序）、thunk、`?dyn`、按需生成；no downcast/`Box<dyn>`（M3）；无隐式 vtable |
 | §4.5 | 可空类型 | ✅ | `?T`、`if |v|`、`orelse`、`.?`；隐式解包 E0401/E0402 |
-| §5.1–5.2 | 泛型单态化/语法 | ✅ | 泛型函数（M2-2）、泛型 struct/class/enum + 方法（M2-3）、显式类型实参/`@sizeOf(T)`/方法自身类型参数（M2-6）、`comptime N` 值参数与 `[N]T`（M2-19）、**泛型 interface/impl + `dyn Container<T>` 实例 vtable（M2-25，RFC-0019）**；多实例/去重/约束/E0509/E0510；未支持：interface 方法自身类型参数/关联类型（M3） |
-| §5.3 | comptime | ⛔ | M1 不支持 `comptime` 块/反射（`@sizeOf` 内建除外），遇到报未实现 |
-| §5.4 | 单态化预算/代码体积门禁 | ✅ | 等价实例化去重（C 层 1 份）；**预算 `monomorph_budget`（CLI/`z.pkg`/默认 256）超限 E0510（M2-7）**；**代码体积门禁 `benchmarks/code_size`（baseline；>5% REVIEW、>10% BLOCK）**；ReleaseFast 体积对比未做（M3） |
-| §6.1–6.4 | 错误处理 | 🟡 | `!T`/`!void`、逐行 try、catch、match；E0601/E0602/E0603；**具体错误集 `Set!T` + E0606/E0607/E0608（M2-1，RFC-0002）**；错误 payload 未实现（RFC-0003） |
+| §5.1–5.2 | 泛型单态化/语法 | ✅ | 泛型函数（M2-2）、泛型 struct/class/enum + 方法（M2-3）、显式类型实参/`@sizeOf(T)`/方法自身类型参数（M2-6）、`comptime N` 值参数与 `[N]T`（M2-19）、泛型 interface/impl + `dyn Container<T>` 实例 vtable（M2-25）；多实例/去重/约束/E0509/E0510；未支持：interface 方法自身类型参数/关联类型（M3） |
+| §5.3 | comptime 求值 | 🟡 | `comptime N: usize` 值参数与 `[N]T` 已实现（RFC-0015）；comptime 块/反射/编译期预算（步数）未实现（值实参仅 usize 字面量、不可推断） |
+| §5.4 | 单态化预算/代码体积门禁 | ✅ | 等价实例化去重（C 层 1 份）；预算 `monomorph_budget`（CLI/`z.pkg`/默认 256）超限 E0510（M2-7）；代码体积门禁 `benchmarks/code_size`（A 行/B 二进制，>5% REVIEW、>10% BLOCK，基线经评审）；ReleaseFast 体积对比未做（M3） |
+| §6.1–6.4 | 错误处理 | 🟡 | `!T`/`!void`、逐行 try、catch、match；E0601/E0602/E0603；具体错误集 `Set!T` + E0606/E0607/E0608（M2-1，RFC-0002）；错误 payload 未实现（RFC-0003） |
 | §6.5 | 块级 try | ✅ | 纯脱糖；块内就地 catch E0602；与逐行 try 产物等价性用例在 `tests/` |
-| §6.6 | 错误收敛分层 | 🟡 | 边界层模式在 examples/std 中示范；自动化检查（L0004 `!T` 泛滥）M2 |
-| §7.1–7.2 | 两级引用/FFI 禁令 | 🟡 | 运行时 C 静态链接（等价 A 级）；B 级 FFI 审计门禁 M2（M1 无 B 级调用） |
-| §7.3 | Zig 库二等公民 | ✅ | Z 公共 API 无 Zig 类型泄漏（`runtime/zrt.h` 为编译期内部契约） |
-| §7.4 | 按需引用 | 🟡 | `pipeline` 只生成可达函数/类型（惰性代码生成）；平台专属 `z check` 矩阵与二进制体积基准 M2 |
-| §8.1–8.2 | 性能规范/文本搜索 | 🟡 | 无基准不优化规则已执行；SIMD 2–4 字节路径 + naive 参考 + 差分/基准；验收目标 5×/10–20× 待基准实测填表 |
-| §8.3 | 编译器自身算法 | 🟡 | lexer 线性扫描（SIMD 快路径 M2）、parser 错误恢复、安全检查保留；SSA/寄存器分配/增量编译 M2+ |
-| §8.4 | 安全检查消除 | 🟡 | for-in/while 归纳 BCE、常量索引、切片合并、重复去重、字面量折叠、值域溢出证明、循环不变式、cold panic、**M2-14 守卫感知 BCE + LICM-lite（`if/while` 条件事实、偏移、`@len` 提升）**；消融 `--ablate-checks` 仅研究；**M2-20 检查消除完成 + M2-22 方法学 v4 最终判定**：avg **+8.24%–+8.86%**（≤5% ✗）、worst k_sieve **+37.17%–+40.67%**（≤8% ✗）、hotspot k_string_scan **−0.77%–+0.65%**（≤3% ✓ 3 次全部达标）；`--stats` 124/121，array/matrix/string/struct/sieve 主函数区域 0 检查/0 checked 算术；k_sieve 剩余差异经三方对照归因为**生成 C 结构/布局差异而非检查开销**（safe 813.6ns 快于 ablated 1235.1ns）；5/6 kernel ±7% 内。历史：M2-17 +5.85%（锚点不等价口径）、M2-18 v3 +8.28%/hotspot +0.63%：M2-15 avg +22.24% → M2-16 +10.88% → **M2-17 avg +5.85%**（≤5% ✗）、worst +20.33%（≤8% ✗）、hotspot k_string_scan +8.03%（≤3% ✗）；struct 已达标（−1.26%）；matrix/string 剩余 gap 经 safe↔ablated 对照（+2.5pp/+0.6pp）归因为 clang 对生成 C 的循环形态差异而非检查开销（见 safety-checks §9）；剩余优化 M3 |
-| §9 | 内存优化 | 🟡 | 显式分配器、Arena（Z 实现）、无隐藏全局分配器；分配速率门禁 M2 |
-| §10 | 并发与后端 | 🟡 | M2-9a 结构化并发（`scope`/`spawn`/`detach`/取消/E0710–E0714/std.sync）、M2-9b 有界通道 `Channel<T>`/`select2`/关闭/背压/取消、M2-10 HTTP 服务端（有界池+背压+超时+优雅停止）、M2-11 可观测性（结构化日志/指标 Prometheus/请求追踪，RFC-0012）；`select` 语法/异步 I/O/线程池/C10K 门禁/OTLP = M3 |
-| §11.1 | `.zui` | 🟡 | 解析/`z fmt` 大括号块式/属性顺序/`z ui dump`/`emit-z` 编译期转换；UI 运行时与 Win32 后端 M2 |
-| §11.1.8 | 主题令牌 | 🟡 | `theme/default.ztheme` 语义令牌 + light/dark；`.zui` 内联裸值检查 M2 |
-| §11.2 | 后端 serve HTML/Vue | 🟡 | **M2-10：`std.http` 提供 HTTP/1.1 静态/动态响应（`Response.text/bytes`，Router 路由/中间件）**；HTML 模板渲染（§11.1）、Vue/SFC（`.zui`）、XSS 自动转义辅助 = M3 |
-| §12 | JIT/增量/热重载 | ⛔ | M4；生产构建不含相关钩子（当前即无） |
-| §13.1–13.2 | 库生态/Zig 引用 | ✅ | `z.pkg` 清单（package/dependencies/zig-dependencies A/B+reason/compiler）；**`z pkg add/remove/update/list/verify/audit/sbom/publish --dry-run`（M2-8，RFC-0008）；跨包 `import <pkg>.<module>` 编译；锁文件+树哈希+SBOM**；zig-deps 仅记账不下载（M3） |
-| §13.3 | 包管理版本/发布 | 🟡 | SemVer/约束、锁文件、verify、SBOM、离线 publish、M2-23 注册表 HTTP/JSON + ed25519 签名/信任 + cache、**M2-26 yank/deprecate 协议与命令（add/update 跳过 yanked、deprecated 警告，registry e2e 26/26）**；TLS/https、重试/代理/私有认证、在线漏洞库、undeprecate/allow-yanked = M3 |
-| §13.4 | edition 演进 | 🟡 | `edition = "z2026"` 已在清单/`z version` 体现；多 edition 并存与 `z fix` M2 |
-| §14.1 | 标准库范围 | 🟡 | `std.io/core/text/mem/sort` M1 子集；其余模块未实现（表中"必须"项在 M2 补齐） |
-| §14.2–14.3 | API 设计/清单 | 🟡 | 文档模板（复杂度/分配/错误/线程安全）已在 std 执行；"无 Zig 类型泄漏"由结构保证；自动检查 M2 |
-| §15.1 | Windows GUI | ⛔ | M2（`.zui` 已可编译期转换，渲染后端未实现） |
-| §15.2 | HTTP 语义 | ✅ | M2-10 服务端、M2-21 HTTP 客户端、M2-24 WebSocket 服务端、**M2-26 通用 TCP 服务端 + FastCGI 响应端（FCGI 1.0 记录：BEGIN/PARAMS/STDIN→STDOUT/END，e2e 10/10）**；WebSocket 客户端/分片/deflate/TLS/HTTP2/FastCGI multiplex = M3；吞吐门禁待异步运行时 |
+| §6.6 | 错误收敛分层 | 🟡 | 边界层模式在 examples/std 中示范；自动化检查（L0004 类）未实现 |
+| §7.1–7.2 | 两级引用/FFI 禁令 | 🟡 | 运行时 C 静态链接（等价 A 级）；B 级 FFI 审计门禁未实现（当前无 B 级调用） |
+| §7.3 | Zig 库二等公民 | ✅ | Z 公共 API 无 Zig 类型泄漏（`runtime/zrt.h` 为编译期内部契约；`std` 无 Zig 类型） |
+| §7.4 | 按需引用 | 🟡 | `pipeline` 只生成可达函数/类型（惰性代码生成）；平台专属 `z check` 矩阵未实现 |
+| §8.1–8.2 | 性能规范/文本搜索 | 🟡 | 无基准不优化规则已执行；SIMD 2–4 字节路径 + naive 参考 + 差分/基准；相对 libc `strstr` 0.7–1.5×、相对纯标量 4.6–11.5×；"不低于 Zig std 5×"验收（§8.2）无 Zig FFI 对比项，未声称 |
+| §8.3 | 编译器自身算法 | 🟡 | lexer 线性扫描（SIMD 快路径未做）、parser 错误恢复、安全检查保留；SSA/寄存器分配/增量编译未实现 |
+| §8.4 | 安全检查消除 | 🟡 | 机制完整：for-in/while 归纳 BCE、常量索引、切片合并、重复去重、字面量折叠、值域溢出证明、循环不变式、cold panic、守卫感知 BCE + LICM-lite（M2-14）、常量界/trip-count/%/字段值域（M2-17）、范围下标 + checked 加消除（M2-20）；`--stats` 124/121，array/matrix/string/struct/sieve 主函数 0 检查；消融 `--ablate-checks` 仅研究。**M2-22 方法学 v4 最终数据**：avg **+8.24%–+8.86%**（≤5% ✗）、worst k_sieve **+37.17%–+40.67%**（≤8% ✗）、hotspot k_string_scan **−0.77%–+0.65%**（≤3% ✓ 3 次全部达标）；k_sieve 剩余差异经 safe↔ablated↔hand 三方对照归因为生成 C 结构/布局差异而非检查开销（safe 813.6ns 快于 ablated 1235.1ns）；5/6 kernel ±7% 内。详见 `safety-checks.md` §9–§12 |
+| §9 | 内存优化 | 🟡 | 显式分配器、Arena（Z 实现）、无隐藏全局分配器；分配速率门禁未实现 |
+| §10 | 并发与高并发后端 | 🟡 | M2-9a 结构化并发（`scope`/`spawn`/`detach`/取消/E0710–E0714/std.sync）、M2-9b 有界通道 `Channel<T>`/`select2`/关闭/背压/取消、M2-10 HTTP 服务端（有界池+背压+超时+优雅停止）、M2-11 可观测性（日志/指标/追踪）、M2-21 网络客户端、M2-24 WebSocket、M2-26 TCP/FastCGI；`select` 语法/异步 I/O/epoll/C10K 未实现（M2-27 探针：keepalive 500 并发 4-worker 失败 2310/5000、32-worker 0 失败；真实 10k 并存 socket 未验证 → **C10K 未达标**，阻塞工作池/无事件循环归因见 `benchmarks/http/results.md`） |
+| §11.1 | `.zui` | 🟡 | 解析/`z fmt` 大括号块式/属性顺序/`z ui dump`/`emit-z` 编译期转换；UI 运行时与 Win32 后端未实现 |
+| §11.1.8 | 主题令牌 | 🟡 | `theme/default.ztheme` 语义令牌 + light/dark；`.zui` 内联裸值检查未实现 |
+| §11.2 | 后端 serve HTML/Vue | 🟡 | `std.http` 提供 HTTP/1.1 静态/动态响应（Response.text/bytes、Router 路由/中间件）；HTML 模板渲染、Vue/SFC、XSS 自动转义辅助未实现 |
+| §12 | JIT/增量/热重载 | ⛔ | M4；生产构建不含相关钩子 |
+| §13.1–13.2 | 库生态/Zig 引用 | ✅ | `z.pkg` 清单（package/dependencies/zig-dependencies A/B+reason/compiler）；`z pkg add/remove/update/list/verify/audit/sbom/publish --dry-run`（M2-8）；跨包 `import <pkg>.<module>`；锁文件+树哈希+SBOM；zig-deps 仅记账不下载（M3） |
+| §13.3 | 包管理版本/发布 | 🟡 | SemVer/约束、锁文件、verify、SBOM、离线 publish；M2-23 注册表 HTTP/JSON（publish/add/update）+ ed25519 keygen/签名/信任验证 + cache；M2-26 yank/deprecate 协议与命令（add/update 永不选 yanked、deprecated 警告；registry e2e 26/26）；TLS/https、重试/代理/私有认证、在线漏洞库、undeprecate/allow-yanked 未实现（M3） |
+| §13.4 | edition 演进 | 🟡 | `edition = "z2026"` 已在清单/`z version` 体现；多 edition 并存与 `z fix` 未实现 |
+| §14.1 | 标准库范围 | ✅ | io/core/text（含 UTF-8）/mem/sort/collections（Vec/StringBuilder/StrMap/I64Map/Box/Pair）/json/time/encoding/rand/process/fs/sync/concurrency/channel/http/http_client/net/ws/fastcgi/log/metrics/trace/otlp/test/obs_rt/algorithms；TLS/压缩/Unicode 全文/目录遍历/子进程未实现（M3） |
+| §14.2–14.3 | API 设计/清单 | 🟡 | 文档模板（复杂度/分配/错误/线程安全）在 std 注释中执行；UTF-8 边界/编解码已实现（RFC-0015/RFC-0021）；"无 Zig 类型泄漏"由结构保证；自动检查未实现 |
+| §15.1 | Windows GUI | ⛔ | M4（`.zui` 已可编译期转换，渲染后端未实现；本仓库开发环境为 Linux） |
+| §15.2 | HTTP 语义 | ✅ | M2-10 HTTP/1.1 服务端（解析/keep-alive/chunked/HEAD/4xx/路由+中间件/有界池/超时/优雅停止）、M2-21 HTTP 客户端（GET/POST/状态码解析）、M2-24 WebSocket 服务端（RFC 6455 子集，e2e 13/13）、M2-26 通用 TCP 服务端 + FastCGI 响应端（FCGI 1.0，e2e 10/10）；WebSocket 客户端/分片/deflate/TLS/HTTP2/FastCGI multiplex 未实现（M3）；吞吐门禁待异步运行时 |
 | §15.3 | 数据层 | ⛔ | M3（官方库，非标准库） |
-| §16 | CLI 规范 | 🟡 | `z` CLI 已有 `--help/--version`/退出码 0/1/2 约定；**被 `z new` 生成的项目模板**尚未验证 `--help` 本地化等 M2 项 |
-| §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/new/ui/version` 可用；pkg/fix/lsp/dap/profile/coverage/repl/self M2–M4 |
-| §17.2 | 调试信息/LSP/DAP | ⛔ | M4 |
-| §18 | 安全编码指南 | 🟡 | 无 SQL/HTTP 面故注入项不适用；密钥硬编码 Lint、Secrets 脱敏、TLS M2–M3 |
-| §19.1 | 测试框架 | ✅ | M2-12（RFC-0013）属性/bench/filter/断言/属性测试；**M2-26 快照测试 `test_snapshot`（tests/snapshots + Z_UPDATE_SNAPSHOTS，e2e testing 11/11）**；mock/覆盖率/并行/`#[fuzz]`/`#[diff_test]` = M3 |
-| §19.2 | CI 门禁 | 🟡 | 门禁 1–6、25 已接入 `.github/workflows/ci.yml`；9–24 中依赖未实现能力的条目 M2–M3 |
-| §20 | 评审流程 | ✅ | ADR-0001..0003、RFC 模板、PR 检查清单在 `docs/`/`adr/`/`rfcs/` |
+| §16 | CLI 程序规范 | 🟡 | `z` CLI：`--help/--version`、退出码 0/1/2、统一诊断渲染；`check/build/run/test/fmt/lint/new/ui/version/pkg` 全覆盖；`fix/lsp/dap/profile/coverage/repl/self` 未实现；`--help` 本地化等细节未系统验证 |
+| §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/new/ui/version/pkg` 可用；`fix/lsp/dap/profile/coverage/repl/self/doc` 未实现（M3–M4） |
+| §17.2 | 调试信息/LSP/DAP | ⛔ | M4（明确超范围） |
+| §18 | 安全编码指南 | 🟡 | 无 SQL/HTTP 注入面故相关项不适用；密钥硬编码 Lint 未实现；Secrets 脱敏/TLS 未实现（M3）；安全消除 pass 支撑越界/溢出安全 |
+| §19.1 | 测试框架 | ✅ | M2-12（RFC-0013）`#[test]`/`#[should_panic]`/`#[ignore]`/`#[bench]`、`z test --bench/--filter/--iters`、断言与属性测试；M2-26 快照测试 `test_snapshot`（tests/snapshots+Z_UPDATE_SNAPSHOTS，testing e2e 11/11）；mock/覆盖率/并行/fuzz/diff_test 未实现（M3） |
+| §19.2 | CI 门禁 | 🟡 | 已接入：build、单测、run.sh、fmt、code_size、safety、pkg 离线/注册表、http/obs/testing/stdlib_extra/ws/net/fastcgi/otlp、runtime 自测；依赖未实现能力的门禁（覆盖率/C10K 等）M3 |
+| §20 | 评审流程 | ✅ | ADR-0001..0004、RFC 模板、PR 检查清单在 `docs/`/`adr/`/`rfcs/`；每轮 Lead 统一验证并提交 |
 | §21 | 仓库结构 | ✅ | 与规范 §21 对齐（compiler/runtime/std/gui/theme/tests/benchmarks/examples/docs/adr/rfcs） |
-| §22 | PR 检查清单 | 🟡 | M1 适用条目已可执行；类型/泛型/并发/UI/HTTP/包管理相关条目随能力落地 |
-| §23 | P2 路线图 | 🅿️ | 全部未提供；`ROADMAP.md` 与本文档标注，禁止默认可用 |
-| §24 | 风险与应对 | 🟡 | 已识别并写入 ADR/AGENTS；审计型应对（体积/开销/漏洞扫描）随能力落地 |
+| §22 | PR 检查清单 | 🟡 | 适用条目已可执行（单测/负向/基准/fmt/文档不夸大）；覆盖率/C10K 等条目待能力落地 |
+| §23 | P2 路线图 | 🅿️ | P2 项未提供；`ROADMAP.md` 与本文档显式标注，禁止默认可用 |
+| §24 | 风险与应对 | 🟡 | 已识别并写入 ADR/AGENTS；审计型应对（体积/开销/漏洞扫描）随能力落地（code_size/safety/audit 已部分） |
 
-## M1 明确的"不能声称"
+## 当前阶段明确的"不能声称"
 
-以下规范要求**尚未**被本项目满足，任何文档/汇报不得声称已满足：
+以下内容**尚未**被本项目满足，任何文档/汇报不得声称已满足：
 
-1. §8.4.2 综合开销 ≤5% / 消融 ≤8% / 热点 ≤3% —— 消除 pass 已实现并实测，但**未达标**
-   （avg +22.87% / 最差 +33.71% / 热点 +33.71%，见 `docs/safety-checks.md`）。
-2. §8.2 文本搜索"不低于 Zig std 5 倍" —— M1 只提供 SIMD/naive/libc 三方基准，
-   对比对象是 libc `strstr` 与本站 naive，**不是** Zig `std.mem.indexOf`。
-3. §10 高并发门禁（C10K）、OTLP/OTel 导出、§17 LSP/DAP —— 未实现/部分。
-4. §19.2 第 9–24 条门禁 —— 依赖的能力未实现，只接入可执行的 1–6 与 25。
-5. §13.3 供应链安全（签名/SBOM/漏洞扫描）—— 未实现。
-6. v1 不承诺稳定 ABI（§13.4.6），M1 的 C ABI 为内部实现细节。
+1. **§8.4.2 综合开销目标**：检查消除机制完整、主函数 0 检查、hotspot 达标（+0.63%），但
+   **avg +8.24%–8.86%（≤5% ✗）、worst k_sieve +37%–41%（≤8% ✗）**；k_sieve 归因为生成 C
+   结构/布局而非检查开销（见 §8.4 行与 `safety-checks.md` §11–§12）。
+2. **§10.2 异步 I/O/C10K 门禁**：当前为阻塞 pthread 工作池 + 结构化并发 v1；C10K 未达成
+   （M2-27 探针量化：keepalive 500 并发 4-worker 失败 2310/5000；真实 10k 并存 socket 未验证）。
+3. **§15.2 TLS/HTTP2/WebSocket 客户端/FastCGI multiplex**：未实现（仅 HTTP/1.1 + WS 服务端 + FCGI 响应端）。
+4. **§13.3 供应链**：签名/哈希/锁已实现；TLS registry、私有认证、在线漏洞库、undeprecate 未实现。
+5. **§19.1 覆盖率/mock/并行测试/fuzz/diff_test**：未实现（快照已实现）。
+6. **v1 不承诺稳定 ABI**（§13.4.6）；C ABI 为内部实现细节（见 `language-abi.md`）。
+7. **§11 UI 运行时、§12 JIT/热重载、§15.1 Windows GUI、§17.2 LSP/DAP、Windows 注册表**：未实现
+   /超范围（本仓库只在 Linux 环境交付）。
 
-## M1 之后的优先级（与 ROADMAP 一致）
+## 后续优先级（M3，与 ROADMAP 一致）
 
-M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时、包管理最小闭环、
-完整 Lint、安全消除 pass + 开销基准、算法审查 CI 门禁。
+1. **异步运行时**：epoll/kqueue 事件循环 + 每连接状态机 + 背压；接入 C10K/P99 门禁与 HTTP 流式。
+2. **§8.4 生成 C 结构/布局**：sieve 类循环形态与数组包装优化、指令级测量（容器内无 perf）。
+3. **网络栈**：TLS、HTTP/2、WebSocket 客户端、FastCGI multiplex。
+4. **语言补全**：闭包/函数值、`*const T`、interface 方法自身类型参数/关联类型、错误 payload、Drop。
+5. **工具链**：`z fix/lsp/dap/profile/coverage`、增量编译、覆盖率/mock/并行测试。
+6. **生态/可观测**：registry TLS/私有认证/漏洞库、OTLP protobuf/gRPC/父子 span。
 
 ---
 
-## 附：M1 验收实测（2026-11-06，本机 4 vCPU / Debian 13 / Zig 0.14.1）
+## 附 1：M1/M1.1（2026-11-06）— 最小工具链启动
 
-| 验收项 | 命令 | 实测结果 |
-|---|---|---|
-| 编译器构建 | `zig build` | 成功，`zig-out/bin/z` |
-| 编译器单测 | `zig build test` | 1174 项通过（11 个模块，exit 0） |
-| 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 零警告零错误 |
-| 正向端到端 | `sh tests/run.sh` | positive **27/27**，negative **42/42**，RESULT: PASS |
-| 格式化门禁 | `tools/fmt_check.sh` | 63 个文件 canonical + 两遍逐字节幂等 |
-| `.zui` 编译期转换 | `z ui dump` / `z ui emit-z examples/todo.zui` | 树形 dump 36 行、emit-z 67 行 Z builder，无运行时解析器 |
-| 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 2–64B 模式：SIMD vs 纯标量 **4.6–11.5×**；vs libc `strstr` 0.7–1.5×；三方 hits/checksum 一致 |
-| 脚手架 | `z new demo && z run demo/src/main.z` | 输出 `hello from Z` |
-| 标准库 API 可调用性 | `tests/cases/stdlib_api.z` | `std.sort`（数组→切片）、`mem.Arena` 跨模块方法、`std.text` 搜索、`std.core` 全部经端到端验证 |
-| 诊断 | `z check` 负向集 | 13 类诊断码（E0104、E0201/2/3、E0301/2/3、E0401/2、E0601/2/3）均按预期触发 |
-
-**仍然不声称**（与上文一致）：安全消除 pass 与 ≤5% 开销目标（M2）、相对 Zig 标准库
-≥5× 文本搜索目标（需 Zig FFI 桥，M1 未提供）、并发/HTTP/LSP/DAP/包管理（M2+）。
+- 交付：`.z → lexer → parser → checker → C99 → zig cc` 全链路、自包含静态二进制；CLI
+  `z version/check/build/run/test/fmt/lint/new/ui`；冻结契约 token/ast/diag/types；
+  运行时（分配器/panic/字符串/SIMD 搜索）；标准库 M1 子集（io/core/text/mem/sort）；正向/负向
+  e2e、文本搜索基准、`.zui` 解析/`emit-z`、离线包管理清单。
+- 证据：[`m1-report.md`](m1-report.md) 第 1–5 节、[`m1-language.md`](m1-language.md)、
+  [`architecture.md`](architecture.md)、ADR-0001..0004；当轮 `zig build test` 1174 项、
+  `tests/run.sh` 27/27+42/42（历史数字，后续里程碑持续增加）。
+- M1.1：语句分隔符改为 `;`（RFC-0001/ADR-0004），见附 2。
 
 ## 附 2：M1.1（2026-11-06）— 语句分隔符改为 `;`
 
@@ -311,7 +329,7 @@ M2：具体错误集、dyn、Drop、泛型完整单态化、`.zui` UI 运行时�
 - pipeline：A/B 公平性——runtime `zrt.c` 单独编译对象（不带消融宏），safe/ablated 复用同一 runtime 对象。
 - 测量（FULL 11 轮 + stdlib 独立复核）：avg **+19.23%**、worst **k_array_sum +59.03%**、hotspot **k_string_scan +13.72%**（目标 5%/8%/3%，**均未达标**）；checks 147 emitted / 97 eliminated（66%）；三模式 checksum 一致。
 - **诚实归因**：6 个 kernel 内层热循环 check 调用为 0（历史 BCE 已消完），safe 与 ablated 的 kernel 生成 C 逐字节相同；差异来自冷代码布局/`z_main` 对齐偏移（±20%~50%、方向不稳定，k_sieve 甚至负开销），**非检查指令开销**。方法学修复（同二进制运行时开关/强制对齐/手写 C 基线）列入 M3。
-- 回归：`zig build test` rc=0（1178 项）、`tests/run.sh` 27/27+42/42、code_size PASS（C lines ≤0.45%、二进制 +2.6~2.8% <5%）、HTTP/obs/testing/stdlib_extra 门禁不变。
+- 回归：`zig build test` rc=0（当轮历史 1178 项）、`tests/run.sh` 27/27+42/42、code_size PASS（C lines ≤0.45%、二进制 +2.6~2.8% <5%）、HTTP/obs/testing/stdlib_extra 门禁不变。
 
 ## 附 17：M2-15（2026-11-06）— §8.4 测量方法学 v2（手写 C 基线，最终结论）
 

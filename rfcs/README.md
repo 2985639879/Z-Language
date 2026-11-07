@@ -6,3 +6,31 @@
 
 模板：`rfc-XXXX-<slug>.md`，含背景、动机、语法/语义、兼容性、替代方案、
 未决问题、实施计划、基准与回退。决议记录在 `rfcs/decisions/`。
+
+## RFC 索引（截至 M2-27）
+
+| RFC | 主题 | 状态 | 里程碑 |
+|---|---|---|---|
+| [0001](rfc-0001-semicolon-statements.md) | 语句以 `;` 终止 | 已接受（规范所有者要求） | M1.1 |
+| [0002](rfc-0002-concrete-error-sets.md) | 具体错误集 | 已实现 | M2-1 |
+| [0004](rfc-0004-generic-monomorphization.md) | 泛型完整单态化 | 已实现 | M2-2 |
+| [0005](rfc-0005-generic-aggregates.md) | 泛型聚合与泛型方法 | 已实现 | M2-3 |
+| [0006](rfc-0006-dyn-dispatch.md) | `dyn` 动态分发 | 已实现 | M2-5 |
+| [0007](rfc-0007-explicit-type-args.md) | 显式类型实参 + 泛型方法 | 已实现 | M2-6 |
+| [0008](rfc-0008-package-manager.md) | 包管理最小闭环（离线） | 已实现 | M2-8 |
+| [0009](rfc-0009-structured-concurrency.md) | 结构化并发 v1 | 已实现 | M2-9a |
+| [0010](rfc-0010-channels-backpressure.md) | 有界通道与背压 | 已实现 | M2-9b |
+| [0011](rfc-0011-http-server.md) | HTTP/1.1 服务端 | 已实现 | M2-10 |
+| [0012](rfc-0012-observability.md) | 可观测性（日志/指标/追踪） | 已实现 | M2-11（M2-21/26 增 OTLP） |
+| [0013](rfc-0013-testing-framework.md) | 测试框架 | 已实现 | M2-12（M2-26 增快照） |
+| [0014](rfc-0014-stdlib-expansion.md) | 标准库扩展 | 已实现 | M2-13（M2-27 增 UTF-8） |
+| [0015](rfc-0015-comptime-value-params.md) | `comptime N: usize` 值参数 | 已实现 | M2-19 |
+| [0016](rfc-0016-network-client.md) | 网络客户端 + OTLP 指标导出 | 已实现 | M2-21 |
+| [0017](rfc-0017-registry-protocol.md) | 注册表协议 + ed25519 签名 | 已实现 | M2-23 |
+| [0018](rfc-0018-websocket.md) | WebSocket 服务端（RFC 6455 子集） | 已实现 | M2-24 |
+| [0019](rfc-0019-generic-interfaces.md) | 泛型 interface/impl/dyn | 已实现 | M2-25 |
+| [0020](rfc-0020-protocol-tooling-polish.md) | TCP/FastCGI/快照/yank/OTLP traces | 已实现 | M2-26 |
+| [0021](rfc-0021-utf8-c10k.md) | UTF-8 最小支持 + C10K 探针 | 已实现 | M2-27 |
+| 0003 | 错误 payload | 提案（未实现，M3） | — |
+
+> 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。

@@ -1,6 +1,6 @@
-# ADR-0003: M1 范围与"未实现即报错"原则
+# ADR-0003: M1 范围与"未实现即报错"原则（历史决策）
 
-- 状态：已接受
+- 状态：已接受（M1 范围；后续里程碑见 [`../ROADMAP.md`](../ROADMAP.md) 与 [`../docs/spec-compliance.md`](../docs/spec-compliance.md)）
 - 日期：2026-11-06
 
 ## 决策

@@ -254,8 +254,8 @@ fn main() -> !void {
 4. 嵌套实例化（`Box<Box<i32>>`）与泛型函数/聚合混用（`fn make_box<T>(v: T) -> Box<T>`）支持；
    等价实例去重。
 5. C 符号：实例类型 `z_g_<mangled>`（`z_g_Box_i32`）；实例方法 `z_g_Box_i32_get`。
-6. 显式类型实参与泛型方法见 §4.5.2；仍不支持（`E0500`，M2-7）：泛型 interface 声明、
-   `comptime N` 值参数。
+6. 显式类型实参与泛型方法见 §4.5.2；`comptime N` 值参数见 §4.5.4；泛型 interface/impl 与
+   `dyn Container<T>` 见 §4.5.5。
 
 ### 4.5.2 显式类型实参与泛型方法（M2-6，RFC-0007）
 
@@ -298,7 +298,19 @@ let p2 = b.with<i64>(5);             // 显式 U = i64
 4. **泛型方法**：键 `<agg-mangled>.<method>$<typeargs>`（如 `Box$i32.with$str`）；实例化/去重/
    E0509 深度与泛型函数一致；方法体内部的类型参数全部替换；`dyn` 调用泛型方法 → E0706；
    泛型方法作值 → E0500。
-5. 仍不支持（M2-7）：泛型 interface、`comptime N` 值参数、函数值/闭包作类型实参。
+5. 仍不支持：函数值/闭包作类型实参（M3）；泛型 interface 与 `comptime N` 已支持（§4.5.4/§4.5.5）。
+
+### 4.5.3 单态化预算与代码体积门禁（M2-7，§5.4）
+
+- **实例统计**：`z build --stats` 输出 `monomorph: funcs=N aggregates=M methods=K total=T`
+  （去重后的实例数，含 `C lines`/`C bytes`）。
+- **预算**：每个编译单元的单态化实例总数受 `monomorph_budget` 限制，优先级
+  CLI `--monomorph-budget N` > 项目清单 `z.pkg` 的 `[compiler] monomorph_budget = N` > 默认 **256**；
+  超限 → 编译失败 `E0510`（提示提高预算、使用 `dyn` 或拆分泛型代码）。
+- **代码体积门禁**：`benchmarks/code_size/` 对固定程序集比较二进制体积与已提交 baseline：
+  ≤5% OK；>5% 触发评审（CI exit 1，REVIEW）；>10% 阻断（BLOCK）；基线更新必须
+  `--update-baseline` + 人工评审（工具链升级时重新基线化）。
+- 等价实例去重（§5.4.3）由 mangled 键保证：`f<i32>(x)` 与推断调用共享同一实例。
 
 ### 4.5.4 `comptime` 值参数（M2-19，RFC-0015）
 
@@ -322,19 +334,37 @@ let x = first<i32, 4>(a);     // 值实参必须显式给出
 - `[N]T` 中 N 为 comptime 参数 → 实例化替换为 `[4]i32`；未知名字 → E0201；
   值实参给类型参数 / 类型实参给值参数 / int_lit 用作类型 → E0202。
 - 实例键含值（`Buf$i32$4` ≠ `Buf$i32$8`），两实例独立 C 类型与 `@sizeOf`（24 vs 40 on x86_64）。
-- 限制：仅 usize 字面量；方法自身 comptime 参数、泛型 interface/impl = M3。
+- 限制：值实参仅 usize 字面量且不可推断；方法自身 comptime 参数 = M3（泛型 interface 已支持，§4.5.5）。
 
-### 4.5.3 单态化预算与代码体积门禁（M2-7，§5.4）
+### 4.5.5 泛型 interface / impl / dyn（M2-25，RFC-0019）
 
-- **实例统计**：`z build --stats` 输出 `monomorph: funcs=N aggregates=M methods=K total=T`
-  （去重后的实例数，含 `C lines`/`C bytes`）。
-- **预算**：每个编译单元的单态化实例总数受 `monomorph_budget` 限制，优先级
-  CLI `--monomorph-budget N` > 项目清单 `z.pkg` 的 `[compiler] monomorph_budget = N` > 默认 **256**；
-  超限 → 编译失败 `E0510`（提示提高预算、使用 `dyn` 或拆分泛型代码）。
-- **代码体积门禁**：`benchmarks/code_size/` 对固定程序集比较二进制体积与已提交 baseline：
-  ≤5% OK；>5% 触发评审（CI exit 1，REVIEW）；>10% 阻断（BLOCK）；基线更新必须
-  `--update-baseline` + 人工评审（工具链升级时重新基线化）。
-- 等价实例去重（§5.4.3）由 mangled 键保证：`f<i32>(x)` 与推断调用共享同一实例。
+```z
+interface Container<T> {
+    fn get(self: &Self) -> T;
+    fn label(self: &Self) -> i64;
+}
+
+struct Box<T> { value: T }
+
+impl Container<i32> for Box<i32> {
+    fn get(self: &Box<i32>) -> i32 { return self.value; }
+    fn label(self: &Box<i32>) -> i64 { return 1; }
+}
+impl Container<str> for Box<str> { ... }
+
+let c: dyn Container<i32> = &bi;    // 实例化 vtable
+let n = c.get();                    // 7
+```
+
+- 声明：`interface Name<T, ...>`（类型 + comptime 值参数，复用 §4.5.4 分类规则）；无参 interface 不变。
+- impl 头：`impl Container<i32> for Box<i32>`（两侧类型实参都支持；目标可为泛型聚合实例）。
+- `dyn Container<i32>`：每个实例独立 vtable（槽位=该实例方法声明序），C 符号
+  `z_dyn_Container_i32`/`z_vt_Container_i32`/thunk `z_vt_Container_i32_<Target>`；两实例互不冲突。
+- 诊断：实例参数个数/种类 E0500/E0202；impl 缺方法/签名不匹配 E0202、未知方法 E0203；
+  重复 impl E0704；未 impl 的 dyn 构造 E0705；Self 非接收者/泛型方法不可 dyn E0706。
+- 限制：interface 方法自身类型参数/关联类型 = M3；泛型 base interface 直接无参使用 → E0500；
+  impl 的 interface/target 目前限裸标识符；e2e 见 `tests/cases/generic_interfaces.z`（两 T 实例、
+  static/dyn 一致、`@sizeOf(dyn ...)`=16、负向 4 组）。
 
 ## 5. 语句（全部以 `;` 结尾，block-like 除外）
 
@@ -619,8 +649,85 @@ fn main() -> !void {
   Date/Server、请求限制（行 8K/头 32K/头数 100/body 1MiB → 400/431/413）、5s 读超时。
 - 函数指针：`fn (A,B) -> C` 类型可作参数/字段/local/数组元素并间接调用；命名函数可作值传递
   （无闭包/无捕获，M3）。fn↔`*mut u8` 转换仅 `unsafe`（E0701 门禁），用于 C 回调 ctx。
-- 限制：阻塞 pthread 池（非 §10.2 异步/C10K，M3）；无 TLS/HTTP2/WebSocket/FastCGI；
-  无流式 body；keep-alive 空闲 5s；Router 固定容量；无 HTML 模板/XSS 自动转义（M3）。
+- 限制：阻塞 pthread 池（非 §10.2 异步/C10K，M3）；无 TLS/HTTP2/流式 body；keep-alive 空闲 5s；
+  Router 固定容量；无 HTML 模板/XSS 自动转义（M3）。
+- WebSocket 服务端见 §10.10；FastCGI 见 §10.11；HTTP 客户端/网络见 §10.10。
+
+## 10.10 网络客户端 / WebSocket / TCP（M2-21 / M2-24 / M2-26，RFC-0016 / RFC-0018 / RFC-0020）
+
+```z
+import std.net;
+import std.http_client;
+import std.ws;
+import std.fastcgi;
+
+// TCP 客户端（阻塞，5s 超时；错误码 -4006..-4009）
+var s = net_connect("127.0.0.1", 8080) catch { ... };
+_ = s.send(bytes) catch { ... };
+let n = s.recv(buf, 4096) catch { ... };   // 0 = EOF
+s.close();
+
+// HTTP/1.1 客户端（原始响应字节写入调用方缓冲；`Connection: close`）
+let n2 = http_get("127.0.0.1", 8080, "/", &resp[0], 8192) catch { ... };
+let st = http_post_json("127.0.0.1", 8080, "/echo", "{\"k\":\"v\"}", &resp[0], 8192) catch { ... };
+
+// WebSocket 服务端（handler 内升级 + 帧循环；std.http serve 回调）
+fn ws_handler(req: &Request, res: &mut Response) -> bool {
+    var conn = ws_upgrade(req, res) catch { return false; };
+    var buf: [4096]u8 = undefined;
+    let msg = conn.recv(&buf[0], 4096) catch { conn.close(1000); return true; };
+    if (msg.opcode == 1) { conn.send_text(ws_view(&buf[0], msg.len)) catch { }; }
+    conn.close(1000);
+    return true;
+}
+
+// FastCGI 响应端（通用 TCP listen/accept；每连接在调用线程处理）
+var l = fcgi_listen("127.0.0.1", 0) catch { ... };   // port 0 → l.port()
+fcgi_serve(&l, fcgi_handler);                        // handler: fn (&Request, &mut Conn)
+```
+
+- 帧/记录语义：WS 服务端 unmasked 帧；客户端帧强制 mask、RSV/FIN/opcode/1MiB 校验，ping→pong、
+  close echo、协议错误 1002/超长 1009；FCGI 1.0 记录 BEGIN_REQUEST+PARAMS+STDIN→STDOUT/END，
+  body ≤1MiB，FCGI_KEEP_CONN 顺序复用。
+- 错误码：NET_RESOLVE/CONNECT/IO/INVALID/LISTEN/TIMEOUT = -4006..-4009/-4014/-4015；
+  WS_PROTOCOL/TOOBIG/IO/CLOSED = -4010..-4013。
+- 限制：无 TLS/DNS 缓存/连接池/代理；WS 无客户端、分片重组、deflate、subprotocol；
+  FCGI 无 multiplex/并发池（可用 scope/spawn 扩展）、params 仅 1 字节长度；全部阻塞 I/O（M3）。
+
+## 10.11 OTLP 指标/trace 导出（M2-21 / M2-26，RFC-0016 / RFC-0020）
+
+```z
+import std.otlp;
+import std.trace;
+
+// 指标：counter sum + histogram → POST /v1/metrics
+let st = otlp_export_metrics("127.0.0.1", 4318, "z-svc", &mut m, &json[0], 8192) catch { ... };
+if (otlp_export_ok(st)) { ... }
+
+// trace：64 条环形缓冲 span → POST /v1/traces（traceId 32hex、spanId 16hex、status 1/2）
+trace_record_span("GET /ok", start_ns, end_ns, request_id, true);
+let st2 = otlp_export_traces("127.0.0.1", 4318, "z-svc", &json[0], 8192) catch { ... };
+if (otlp_export_traces_ok(st2)) { ... }
+```
+
+- 限制：仅 OTLP/HTTP JSON（无 protobuf/gRPC/TLS）；无父子 span/批量/重试/压缩/采样；
+  span 环形缓冲未加锁（并发记录需调用方串行化）；只导出最近 64 条。
+
+## 10.12 快照测试（M2-26，RFC-0020 §19.1.2）
+
+```z
+import std.test;
+
+#[test]
+fn renders_banner() {
+    test_snapshot("banner", render_banner()) catch |e| { test_fail("snapshot", e); };
+    test_snapshot_i64("count", 3) catch |e| { test_fail("snapshot", e); };
+}
+```
+
+- 快照目录固定 `tests/snapshots/<name>.snap`（name 仅 `[A-Za-z0-9_.-]`，防穿越）；
+  `Z_UPDATE_SNAPSHOTS=1` 写入；缺失/不匹配有明确错误与更新提示。
+- 限制：纯文件比较（无 diff 渲染/自动接受策略）；快照文件需提交（M3 可加 diff/批量更新）。
 
 ## 10.7 可观测性（M2-11，RFC-0012）
 
@@ -792,28 +899,37 @@ fn main() -> !void {
 5. panic 路径零分配、零格式化：`zrt_panic(static_msg)`。
 6. 生成代码必须可读（保留函数名/行注释），便于 `--emit-c` 审查与差分。
 
-## 14. M1 明确不支持（必须报“未实现”，禁止静默忽略/降级）
+## 14. 当前明确不支持（必须报“未实现/不支持”，禁止静默忽略/降级）
 
-- `async`/`await`、`select` 语法、异步 I/O/线程池运行时（M3；见 §10.5 的 v1 过渡实现）；HTTP 已提供 v1（§10.6，阻塞池模型）
-- `comptime` 块、编译期反射
-- 错误 payload（`error.not_found(path)`，RFC-0003）
-- 闭包、lambda、表达式体 `on_*`
-- 运算符重载、`Drop` 自动调用（M1 用显式 `defer x.drop();`）
-- 泛型 interface、`comptime N` 值参数、函数值/闭包作类型实参（`E0500`，M2-7）
-- `.zui` 只做解析/格式化/`emit-z`（UI 运行时不在 M1）
-- 包管理 `z pkg`、`z fix`、LSP/DAP、REPL、增量编译、JIT（roadmap）
-- 标准库范围仅 `std.io` / `std.text` / `std.mem` / `std.core` 的 M1 子集
+| 能力 | 现状 |
+|---|---|
+| `comptime` 块/反射/编译期预算 | 未实现（`comptime N` 值参数已支持，§4.5.4） |
+| interface 方法自身类型参数、关联类型、泛型 impl 约束求解 | 未实现（E0500，M3） |
+| 闭包/函数值捕获、函数值作类型实参 | 未实现（命名函数指针已支持） |
+| 错误 payload（`E!T` 的具名 payload） | 未实现（RFC-0003） |
+| `*const T`、slice 写穿、Drop 自动调用 | 未实现（显式 `defer x.drop()`） |
+| `select` 语法、异步 I/O/epoll、C10K | 未实现（`select2_recv` 与阻塞池可用） |
+| TLS、HTTP/2、WebSocket 客户端/分片/deflate、FastCGI multiplex | 未实现（M3） |
+| `z fix/lsp/dap/profile/coverage/repl/self/doc`、覆盖率/mock/并行测试/fuzz | 未实现（M3–M4） |
+| UI 运行时（Win32/macOS 渲染）、JIT/增量/热重载 | 未实现/超范围（M4） |
+| Windows 注册表、WASM 后端、官方公共注册表 | 超范围 |
 
-## 15. 验收门禁（M1）
+历史 M1 子集见 [`m1-report.md`](m1-report.md)；逐章节矩阵见 [`spec-compliance.md`](spec-compliance.md)。
 
-| 门禁 | 命令 | 判据 |
-|---|---|---|
-| 编译器单测 | `zig build test` | 全绿 |
-| 正向用例 | `./z test tests/cases` | 全部 stdout 与 `.expected` 一致 |
-| 负向用例 | `./z check tests/negative/*.z` | 退出码 1 且输出含预期诊断码 |
-| 分号门禁 | `tests/negative/E0104_missing_semicolon.z` | 缺 `;` 必须报 E0104 |
-| 格式化 | `./z fmt --check examples std tests` | 幂等、退出码 0、输出含 `;` |
-| 文本搜索基准 | `bash benchmarks/text_search/run.sh` | 输出 Z SIMD / 朴素 / libc 对比表 |
+## 15. 验收门禁（M2-27）
+
+```bash
+export PATH=/home/ZLanguage/.toolchain/bin:$PATH
+zig build test                      # 1288 项单测，exit 0
+sh tests/run.sh                     # 正向 29/29 + 负向 51/51
+bash tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh
+bash tests/pkg_run.sh               # 离线包管理 14/14
+bash tools/fmt_check.sh             # 140 文件 canonical + 幂等 + parse 门禁
+bash benchmarks/code_size/run.sh    # 体积门禁 PASS（A 行/B 二进制）
+bash benchmarks/safety/run.sh       # 安全检查开销（exit 0；数据见 safety-checks）
+bash benchmarks/text_search/run.sh  # 文本搜索基准
+zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c runtime/test_zrt_*.c  # 运行时自测
+```
 
 ## 16. 工作分配提示（给各 teammate）
 

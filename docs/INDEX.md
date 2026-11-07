@@ -1,0 +1,39 @@
+# 文档总索引（M2-27）
+
+> 所有文档以**真实实现状态**为准；未实现/未达标项在对应文档显式标注，不夸大。
+
+## 入门与总览
+
+| 文档 | 内容 |
+|---|---|
+| [`../README.md`](../README.md) | 项目简介、快速开始、能力状态表、质量门禁 |
+| [`../language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md) | 规范原文（v8.0，只读） |
+| [`m1-language.md`](m1-language.md) | 语言子集、语法/类型/语句/表达式、标准库使用、当前不支持项、验收门禁 |
+| [`architecture.md`](architecture.md) | 工具链架构、模块契约、错误/所有权模型、标准库与运行时布局、阶段状态 |
+| [`compliance-report.md`](compliance-report.md) | 最终合规结论、逐节证据、明确不能声称项、后续优先级 |
+| [`spec-compliance.md`](spec-compliance.md) | 规范章节 ↔ 实现矩阵（含附录 1–28 每里程碑验收） |
+
+## 实现细节
+
+| 文档 | 内容 |
+|---|---|
+| [`m1-report.md`](m1-report.md) | 交付报告：每轮验证命令与真实输出（M1→M2-27） |
+| [`diagnostics.md`](diagnostics.md) | 诊断码目录（E01–E09、L0xxx）+ 约定 + 负向覆盖说明 |
+| [`language-abi.md`](language-abi.md) | 值表示、vtable 布局（含泛型 interface 实例）、运行时 extern API/错误码段 |
+| [`packages.md`](packages.md) | `z pkg`：清单/锁文件/离线命令/注册表协议/ed25519 签名/yank/cache |
+| [`safety-checks.md`](safety-checks.md) | §8.4 安全检查消除模型、消融、测量方法学 v2/v3/v4 与数据（§1–§12） |
+| [`../adr/`](../adr/) | ADR-0001 工具链锁定、0002 C99 后端、0003 M1 范围、0004 `;` 语句 |
+| [`../rfcs/`](../rfcs/) | RFC 目录与索引（RFC-0001..0021，均含实现记录/状态） |
+| [`../runtime/README.md`](../runtime/README.md) | C 运行时 API/错误码/自测命令（并发/通道/HTTP/net/WS/TCP/FastCGI/可观测） |
+| [`../AGENTS.md`](../AGENTS.md) | 团队协作规则、写权限边界、诊断码分段、自检命令 |
+
+## 基准与结果
+
+| 文档 | 内容 |
+|---|---|
+| [`../benchmarks/text_search/results.md`](../benchmarks/text_search/results.md) | SIMD/naive/libc 文本搜索三方对比 |
+| [`../benchmarks/code_size/results.md`](../benchmarks/code_size/results.md) | 代码体积门禁 A 行/B 二进制双指标与历史基线 |
+| [`../benchmarks/safety/results.md`](../benchmarks/safety/results.md) | §8.4 安全检查开销 6 kernel（v2/v3/v4 与 M2-20 检查消除） |
+| [`../benchmarks/http/results.md`](../benchmarks/http/results.md) | HTTP 吞吐、keep-alive、M2-27 C10K 诚实探针 |
+| [`../ROADMAP.md`](../ROADMAP.md) | 已完成里程碑与 M3/M4 剩余计划 |
+| [`../tools/fmt_check.sh`](../tools/fmt_check.sh)、[`../tools/docs_check.sh`](../tools/docs_check.sh) | 格式化门禁、文档一致性门禁 |

@@ -28,10 +28,10 @@
 | 格式化门禁 | `bash tools/fmt_check.sh` | ✅ 140 文件 canonical + 幂等 + **format→parse** |
 | 运行时 C（-Werror） | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | ✅ 0 warning |
 | 运行时自测 | `runtime/test_zrt*.c` | ✅ 并发 274、HTTP 91、net 47、ws 54、tcp 43、legacy 533 checks / 0 failures |
-| 代码体积门禁 | `bash benchmarks/code_size/run.sh` | ✅ PASS（C lines Δ≤0.45%，二进制 +2.6~2.8%，阈值 5%/10%） |
-| 文本搜索基准 | `bash benchmarks/text_search/run.sh` | ✅ EXIT 0（SIMD ~22 GB/s，vs libc ~0.9×，三方 agree=8000） |
-| 安全检查开销 | `bash benchmarks/safety/run.sh` | 🟡 EXIT 0（方法学 v3）；**hotspot 达标 +0.63%**；avg +8.28%（≤5% ✗）、worst k_sieve +40.56%（≤8% ✗，真实检查开销）；见 §4 |
-| HTTP 基准 | `bash benchmarks/http/run.sh` | ✅ EXIT 0（keep-alive 单连接 ~6k req/s，p50 ~153µs；信息性） |
+| 代码体积门禁 | `bash benchmarks/code_size/run.sh` | ✅ PASS（A 生成 C 行/B 二进制双指标；M2-24 runtime 与 M2-27 std.text 增长经评审更新基线，阈值 5%/10%） |
+| 文本搜索基准 | `bash benchmarks/text_search/run.sh` | ✅ EXIT 0（SIMD 20.9–22.4 GB/s，vs 纯标量 10.8–20.7×、vs libc 0.89–0.95×，6 模式三方一致） |
+| 安全检查开销 | `bash benchmarks/safety/run.sh` | 🟡 EXIT 0（方法学 v4，3 次独立）；**hotspot −0.77%–+0.65%（3 次全达标）**；avg +8.24%–8.86%（≤5% ✗）、worst k_sieve +37.17%–40.67%（≤8% ✗，生成 C 结构差异）；见 §4 与 safety-checks §12–13 |
+| HTTP 基准 | `bash benchmarks/http/run.sh` | ✅ EXIT 0（keep-alive 单连接 5,378 req/s、p50 161.8µs；并发 8 → 185.9 req/s，阻塞池限制；信息性，非门禁） |
 | 产物自包含 | `file $(./z build …)` | ✅ `ELF 64-bit … statically linked` |
 
 ## 3. 里程碑与语言/工具链覆盖
@@ -54,11 +54,12 @@
 | M2-15 | §8.4 测量方法学 v2（手写 C 基线，历史 A/B 噪声修正） | §4 + `safety-checks.md` §8 |
 | M2-16 | §8.4 checked 算术消除（索引元素值域→累加器证明；avg +22.24%→+10.88%） | §4 + `safety-checks.md` §8 |
 | M2-17 | 常量界守卫/trip-count/% 值域/字段不动点（avg +10.88%→+5.85%；struct 达标 −1.26%） | §4 + `safety-checks.md` §9 |
-| M2-18 | §8.4 方法学 v3（手写 C 锚点等价修复；hotspot +0.63% 达标，k_sieve 暴露真实开销） | §4 + `safety-checks.md` §10 |
+| M2-18 | §8.4 方法学 v3（手写 C 锚点等价修复；hotspot +0.63% 达标，k_sieve 暴露结构差异） | §4 + `safety-checks.md` §10 |
 | M2-19 | `comptime N: usize` 值参数 + `[N]T`（RFC-0015；两实例/@sizeOf/负向 5 组） | `m1-report.md` 4.20 |
 | M2-20 | §8.4 范围下标/const 传播/trip-count checked 加消除（主函数 0 检查；st 124/121） | safety-checks §11 |
 | M2-21 | 网络客户端（TCP/HTTP client）+ OTLP 指标导出（RFC-0016） | `tests/net` 19/19 |
-| M2-23 | 注册表 HTTP/JSON 协议 + ed25519 签名（RFC-0017） | `tests/registry` 16/16 |
+| M2-22 | §8.4 方法学 v4（循环形态对齐+taskset+3×21 轮）：hotspot 达标；k_sieve 归因生成 C 结构 | safety-checks §12–13 |
+| M2-23 | 注册表 HTTP/JSON 协议 + ed25519 签名（RFC-0017） | `tests/registry` 26/26（M2-26 后含 yank） |
 | M2-24 | WebSocket 服务端（RFC 6455 子集，RFC-0018） | `tests/ws` 13/13 |
 | M2-25 | 泛型 interface/impl/dyn（RFC-0019） | `tests/cases/generic_interfaces.z`；29/29 + 51/51 |
 | M2-26 | TCP/FastCGI、快照测试、yank/deprecate、OTLP traces（RFC-0020） | fastcgi 10/10、otlp 13/13、testing 11/11、registry 26/26 |
@@ -126,9 +127,9 @@
 | §5.2 泛型 interface / 泛型 impl | ✅ | **M2-25（RFC-0019）**：`interface Container<T>`、`impl Container<i32> for Box<i32>`、`dyn Container<i32>` 实例 vtable（两 T 实例独立、e2e 29/29+51/51）；interface 方法自身类型参数/关联类型 = M3 |
 | §4.1 `*const T`、slice 可变写穿、类字段指针算术 | ⛔ M3 | 影响部分 std API 形态（`*mut u8` 缓冲等） |
 | §7 函数值/闭包 | 🟡 | 函数指针（命名自由函数）与间接调用已支持；闭包/捕获/方法值 ⛔ M3 |
-| §10.7 OTLP/OTel 导出 | 🟡 | **M2-21：OTLP/HTTP JSON 指标导出（counter sum + histogram，POST /v1/metrics）**；protobuf/gRPC、trace span 导出、labels、重试/批量/压缩 = M3 |
+| §10.7 OTLP/OTel 导出 | 🟡 | M2-21 OTLP/HTTP JSON 指标导出（counter sum + histogram，`/v1/metrics`）+ M2-26 trace 导出（64 span 环形缓冲，`/v1/traces`，traceId/spanId/status，e2e 13/13）；protobuf/gRPC/TLS、父子 span、labels、重试/批量/压缩 = M3 |
 | §10.7 labels/日志文件 sink/动态采样 | ⛔ M3 | 仅 v1（stderr logfmt/固定槽指标/单 span） |
-| §8.4.2 开销目标 | 🟡 未达标 | 见 §4；机制完成、方法学修正中 |
+| §8.4.2 开销目标 | 🟡 未达标 | 机制完整、主函数 0 检查、hotspot 达标；avg +8.24–8.86%/worst k_sieve +37–41%（生成 C 结构归因），见 §4 与 safety-checks §12–13 |
 | 内联汇编 / `asm` | ⛔ M3 | 未实现 |
 
 ### 5.2 并发/网络
@@ -158,7 +159,7 @@
 | 规范项 | 状态 | 说明 |
 |---|---|---|
 | §19.1 快照/mock/覆盖率/并行测试/`#[fuzz]`/`#[diff_test]` | 🟡 快照已实现 | **M2-26 `test_snapshot`（tests/snapshots + Z_UPDATE_SNAPSHOTS，e2e 11/11）**；mock/覆盖率/并行/fuzz/diff_test = M3 |
-| §19.2 门禁 9–24 | 🟡 部分 | 依赖能力的门禁未接入（如 C10K、OTLP、覆盖率） |
+| §19.2 门禁 9–24 | 🟡 部分 | 已接入 e2e/专项/包管理/格式化/代码体积/安全/运行时/文档一致性门禁；C10K、覆盖率等依赖 M3 能力的门禁未接入 |
 | §17 LSP/DAP/doc 生成/覆盖率工具 | ⛔ 超范围（M4） | 未实现 |
 | §11.1 UI 运行时 / §11.2 Vue-SFC/HTML 模板/XSS 自动转义 | 🟡/⛔ | `.zui` 编译期转换已实现；无头 UI 运行时/模板引擎/XSS 自动转义 ⛔ M3 |
 | §10.7 审计合规存储/脱敏策略框架 | ⛔ M3 | 仅 `audit` helper 与文档约定 |
@@ -173,7 +174,7 @@
 | LSP / DAP / IDE 插件 | ⛔ 超范围 |
 | 公共注册表/官方包仓库 | ⛔ 超范围 |
 | WebAssembly 后端 | ⛔ 超范围 |
-| 正式性能认证（C10K/P99/OTLP 门禁） | ⛔ M3 |
+| 正式性能认证（C10K/P99 门禁、OTLP 指标认证） | ⛔ M3 |
 
 ## 6. 风险与后续（M2→M3 路线）
 
@@ -192,7 +193,7 @@
 ```bash
 export PATH=/home/ZLanguage/.toolchain/bin:$PATH
 zig build --prefix ./zig-out          # 构建 z
-zig build test                        # 1178 项单测
+zig build test                        # 1288 项单测
 sh tests/run.sh                       # 27 正向 + 42 负向
 bash tests/http/run.sh                # HTTP e2e 40×3
 bash tests/observability/run.sh       # 可观测 18×3
