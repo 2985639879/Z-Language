@@ -367,6 +367,13 @@ pub const Instantiation = struct {
     struct_decl: ?*const ast.StructDecl = null,
 };
 
+/// RFC-0004 M3-15: compile-time evaluated scalar value for `comptime { ... }`.
+pub const ComptimeValue = struct {
+    is_bool: bool = false,
+    int_value: i128 = 0,
+    bool_value: bool = false,
+};
+
 pub const Program = struct {
     alloc: std.mem.Allocator,
     types: *TypeCtx,
@@ -398,6 +405,8 @@ pub const Program = struct {
     tests: std.ArrayList(*const ast.FnDecl),
     instantiations: std.ArrayList(Instantiation),
     main_fn: ?*const ast.FnDecl = null,
+    /// `comptime` block expression -> evaluated scalar value (RFC-0004 M3-15).
+    comptime_values: std.AutoHashMap(*const ast.Expr, ComptimeValue),
 
     pub fn init(alloc: std.mem.Allocator, types: *TypeCtx) Program {
         return .{
@@ -417,6 +426,7 @@ pub const Program = struct {
             .dyn_interfaces = std.StringHashMap(void).init(alloc),
             .tests = std.ArrayList(*const ast.FnDecl).init(alloc),
             .instantiations = std.ArrayList(Instantiation).init(alloc),
+            .comptime_values = std.AutoHashMap(*const ast.Expr, ComptimeValue).init(alloc),
         };
     }
 
@@ -437,6 +447,7 @@ pub const Program = struct {
         self.dyn_interfaces.deinit();
         self.tests.deinit();
         self.instantiations.deinit();
+        self.comptime_values.deinit();
     }
 
     pub fn typeOf(self: *const Program, e: *const ast.Expr) TypeId {

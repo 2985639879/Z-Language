@@ -207,6 +207,9 @@ pub const Expr = union(enum) {
     },
     if_expr: *IfExpr,
     match_expr: *MatchExpr,
+    /// `comptime { ... }` — compile-time evaluated block expression (§5.3, RFC-0004).
+    /// Value is the block's tail expression; only scalar int/bool results allowed.
+    comptime_block: struct { block: *Block, span: Span },
     block: *Block,
     /// `unsafe { ... }` — raw-pointer operations are only allowed inside (§4.1.4, §10.6).
     unsafe_block: struct { block: *Block, span: Span },
@@ -463,6 +466,7 @@ pub fn exprSpan(e: *const Expr) Span {
         .builtin => |x| x.span,
         .if_expr => |x| x.span,
         .match_expr => |x| x.span,
+        .comptime_block => |x| x.span,
         .block => |x| x.span,
         .unsafe_block => |x| x.span,
         .scope_block => |x| x.span,
