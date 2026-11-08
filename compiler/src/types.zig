@@ -327,6 +327,8 @@ pub const ImplInfo = struct {
 pub const ErrorVariantInfo = struct {
     name: []const u8,
     code: u32,
+    /// RFC-0003 M3-11: optional payload type id (null = no payload).
+    payload: ?TypeId = null,
 };
 
 pub const ErrorSetInfo = struct {

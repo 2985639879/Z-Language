@@ -392,6 +392,9 @@ pub const ConstDecl = struct {
 
 pub const ErrorVariant = struct {
     name: []const u8,
+    /// RFC-0003 M3-11: optional payload type (`Variant: i32`). Restricted to
+    /// scalar/string payloads (checker enforced) in the current ABI.
+    payload: ?*TypeRef = null,
     span: Span,
 };
 
