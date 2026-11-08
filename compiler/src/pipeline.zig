@@ -913,6 +913,10 @@ fn buildWith(
         ) catch {};
         std.io.getStdOut().writer().print("C lines: {d}\n", .{c_lines}) catch {};
         std.io.getStdOut().writer().print("C bytes: {d}\n", .{c_source.len}) catch {};
+        std.io.getStdOut().writer().print(
+            "reachability: modules kept={d} pruned={d} conservative={s}\n",
+            .{ stats.reach_kept, stats.reach_pruned, if (stats.reach_conservative) "yes" else "no" },
+        ) catch {};
         if (compiled.program) |*program| {
             const counts = monomorphCounts(program);
             const line = formatMonomorphStats(alloc, counts) catch "";
@@ -2301,6 +2305,56 @@ test "pipeline: M3-3 fuzz/diff_test/fixture hooks" {
     try std.testing.expectEqual(@as(u8, 1), diff.code);
     try std.testing.expect(std.mem.indexOf(u8, diff.stdout, "FAIL bad (diff input: x=") != null);
     try std.testing.expect(std.mem.indexOf(u8, diff.stdout, "expected=") != null);
+}
+
+test "pipeline: M3-9 unused-import reachability pruning + used/conservative keep" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("std/json.z", .{}) catch return error.SkipZigTest;
+    const dir = "/tmp/z_pipeline_test_reach";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makePath(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    const countLines = struct {
+        fn f(text: []const u8) usize {
+            return std.mem.count(u8, text, "\n");
+        }
+    }.f;
+    const hello_bin = try build(alloc, .{ .input = "examples/hello.z", .build_dir = dir ++ "/hello", .keep_c = true, .optimize = .Debug });
+    _ = hello_bin;
+    const hello_c = try std.fs.cwd().readFileAlloc(alloc, dir ++ "/hello/hello.c", 8 * 1024 * 1024);
+    const unused_bin = try build(alloc, .{ .input = "tests/platform/unused_import.z", .build_dir = dir ++ "/unused", .keep_c = true, .optimize = .Debug });
+    const unused_c = try std.fs.cwd().readFileAlloc(alloc, dir ++ "/unused/unused_import.c", 8 * 1024 * 1024);
+    try std.testing.expect(std.mem.indexOf(u8, unused_c, "z_json_parse") == null);
+    try std.testing.expect(countLines(unused_c) * 10 <= countLines(hello_c) * 11);
+    _ = try std.process.Child.run(.{ .allocator = alloc, .argv = &[_][]const u8{unused_bin} });
+
+    const used_bin = try build(alloc, .{ .input = "tests/platform/used_import.z", .build_dir = dir ++ "/used", .keep_c = true, .optimize = .Debug });
+    const used_c = try std.fs.cwd().readFileAlloc(alloc, dir ++ "/used/used_import.c", 8 * 1024 * 1024);
+    try std.testing.expect(std.mem.indexOf(u8, used_c, "z_json_parse") != null);
+    _ = try std.process.Child.run(.{ .allocator = alloc, .argv = &[_][]const u8{used_bin} });
+
+    // Function value/indirect call => conservative: all modules including unused json kept.
+    const fp_src = dir ++ "/fp.z";
+    try writeFileAny(fp_src,
+        \\module main;
+        \\import std.json;
+        \\fn inc(x: i32) -> i32 { return x + 1; }
+        \\fn apply(f: fn (i32) -> i32, x: i32) -> i32 { return f(x); }
+        \\fn main() -> !void {
+        \\    let f: fn (i32) -> i32 = inc;
+        \\    let y = apply(f, 1);
+        \\    if (y == 2) { return; }
+        \\    return error.unexpected;
+        \\}
+        \\
+    );
+    _ = try build(alloc, .{ .input = fp_src, .build_dir = dir ++ "/fp", .keep_c = true, .optimize = .Debug });
+    const fp_c = try std.fs.cwd().readFileAlloc(alloc, dir ++ "/fp/fp.c", 8 * 1024 * 1024);
+    try std.testing.expect(std.mem.indexOf(u8, fp_c, "z_json_parse") != null);
 }
 
 test "pipeline: M3-8 isolated build_dir allows same-stem parallel tests" {

@@ -117,6 +117,10 @@ need "URL encode" "url_encode=a%20b%26c"
 need "URL roundtrip" "url_ok=true"
 need "RFC3339 format" "rfc3339=2023-11-14T22:13:20Z"
 need "RFC3339 offset parse" "rfc3339_ok=true"
+need "config section lookup" "config_port=9000"
+need "config load ok" "config_ok=true"
+need "config resolve priority" "config_resolve=cli-value"
+need "config layers override" "config_layers_ok=true"
 need "final marker" "stdlib_extra_ok"
 
 echo

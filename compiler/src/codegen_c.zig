@@ -51,6 +51,10 @@ pub const CheckStats = struct {
     merge: u64 = 0,
     /// Duplicate check on the same (base, index) in one basic block.
     dup: u64 = 0,
+    /// §7.4.2.4 module reachability pruning (M3-9).
+    reach_kept: u64 = 0,
+    reach_pruned: u64 = 0,
+    reach_conservative: bool = false,
 };
 
 pub const Options = struct {
@@ -492,6 +496,8 @@ const Self = struct {
     cov_brs: std.ArrayList(CovBranch),
     cov_br_index: std.StringHashMap(u32),
     cov_emitted: bool = false,
+    /// §7.4.2.4: module reachability from main/test/bench/fuzz roots.
+    reachable_modules: []bool = &.{},
     /// §8.4.3.3: duplicate-check dedupe cache, cleared per statement/basic
     /// block. Key: "<base-text>|<index-text>" -> C temp holding the checked index.
     check_cache: std.StringHashMap([]const u8),
@@ -587,6 +593,7 @@ const Self = struct {
             .cov_line_index = std.StringHashMap(u32).init(alloc),
             .cov_brs = std.ArrayList(CovBranch).init(alloc),
             .cov_br_index = std.StringHashMap(u32).init(alloc),
+            .reachable_modules = &.{},
             .virtual_ranges = std.StringHashMap(Range).init(alloc),
             .dyn_done = std.StringHashMap(void).init(alloc),
             .dyn_slots = std.StringHashMap([]SlotInfo).init(alloc),
@@ -3592,8 +3599,12 @@ const Self = struct {
     // -- generation: declarations, prototypes, globals ----------------------
 
     fn emitInstUnits(self: *Self) !void {
-        for (self.inst_enum_order.items) |en| _ = try self.ensureInstEnum(en.name);
-        for (self.inst_agg_order.items) |agg| _ = try self.ensureInstAgg(agg.name);
+        for (self.inst_enum_order.items) |en| {
+            if (self.instBaseKept(en.name)) _ = try self.ensureInstEnum(en.name);
+        }
+        for (self.inst_agg_order.items) |agg| {
+            if (self.instBaseKept(agg.name)) _ = try self.ensureInstAgg(agg.name);
+        }
     }
 
     // -- M3-4 §19.1/§19.2: per-function coverage instrumentation ----------------
@@ -3815,10 +3826,311 @@ const Self = struct {
         self.cov_emitted = true;
     }
 
+    // -- M3-9 §7.4.2.4: module-level reachability pruning -----------------------
+
+    fn reachAddName(self: *Self, names: *std.StringHashMap(void), name: []const u8) !void {
+        _ = self;
+        if (name.len == 0) return;
+        try names.put(name, {});
+    }
+
+    fn reachType(self: *Self, tr: *const ast.TypeRef, names: *std.StringHashMap(void), indirect: *bool) anyerror!void {
+        switch (tr.*) {
+            .named => |n| {
+                try self.reachAddName(names, n.name);
+                for (n.args) |a| try self.reachType(a, names, indirect);
+            },
+            .slice, .many_ptr, .optional, .error_union, .inferred_array => |c| try self.reachType(c, names, indirect),
+            .ptr, .raw_ptr => |x| try self.reachType(x.child, names, indirect),
+            .array => |a| try self.reachType(a.elem, names, indirect),
+            .error_set_union => |x| try self.reachType(x.payload, names, indirect),
+            .array_param => |x| try self.reachType(x.elem, names, indirect),
+            .func => |f| {
+                indirect.* = true;
+                for (f.params) |a| try self.reachType(a, names, indirect);
+                if (f.ret) |r| try self.reachType(r, names, indirect);
+            },
+            .int_lit => {},
+        }
+    }
+
+    fn reachExpr(self: *Self, e: *const ast.Expr, names: *std.StringHashMap(void), indirect: *bool, known: *const std.StringHashMap(void)) anyerror!void {
+        switch (e.*) {
+            .ident => |x| try self.reachAddName(names, x.name),
+            .int_lit, .float_lit, .string_lit, .char_lit, .bool_lit, .null_lit, .self_ref => {},
+            .field => |x| try self.reachExpr(x.obj, names, indirect, known),
+            .index => |x| {
+                try self.reachExpr(x.obj, names, indirect, known);
+                try self.reachExpr(x.index, names, indirect, known);
+            },
+            .slice_expr => |x| {
+                try self.reachExpr(x.obj, names, indirect, known);
+                if (x.start) |v| try self.reachExpr(v, names, indirect, known);
+                if (x.end) |v| try self.reachExpr(v, names, indirect, known);
+            },
+            .call => |x| {
+                if (x.callee.* == .ident and !known.contains(x.callee.ident.name)) indirect.* = true;
+                try self.reachExpr(x.callee, names, indirect, known);
+                for (x.args) |a| try self.reachExpr(a, names, indirect, known);
+            },
+            .unary => |x| try self.reachExpr(x.operand, names, indirect, known),
+            .binary => |x| {
+                try self.reachExpr(x.lhs, names, indirect, known);
+                try self.reachExpr(x.rhs, names, indirect, known);
+            },
+            .struct_init => |x| {
+                for (x.type_args) |ta| try self.reachType(ta, names, indirect);
+                for (x.fields) |f| try self.reachExpr(f.value, names, indirect, known);
+            },
+            .array_lit => |x| {
+                if (x.ty) |t| try self.reachType(t, names, indirect);
+                for (x.elems) |el| try self.reachExpr(el, names, indirect, known);
+            },
+            .enum_lit => |x| if (x.payload) |pl| try self.reachExpr(pl, names, indirect, known),
+            .cast => |x| {
+                try self.reachType(x.ty, names, indirect);
+                try self.reachExpr(x.operand, names, indirect, known);
+            },
+            .try_expr => |x| try self.reachExpr(x.operand, names, indirect, known),
+            .try_block => |x| try self.reachBlock(x.block, names, indirect, known),
+            .catch_expr => |x| {
+                try self.reachExpr(x.operand, names, indirect, known);
+                try self.reachExpr(x.handler, names, indirect, known);
+            },
+            .orelse_expr => |x| {
+                try self.reachExpr(x.operand, names, indirect, known);
+                try self.reachExpr(x.fallback, names, indirect, known);
+            },
+            .unwrap => |x| try self.reachExpr(x.operand, names, indirect, known),
+            .builtin => |x| {
+                if (x.type_arg) |t| try self.reachType(t, names, indirect);
+                for (x.args) |a| try self.reachExpr(a, names, indirect, known);
+            },
+            .if_expr => |x| {
+                for (x.branches) |br| {
+                    try self.reachExpr(br.cond, names, indirect, known);
+                    try self.reachBlock(br.then, names, indirect, known);
+                }
+                if (x.else_block) |eb| try self.reachBlock(eb, names, indirect, known);
+            },
+            .match_expr => |x| {
+                try self.reachExpr(x.subject, names, indirect, known);
+                for (x.arms) |arm| try self.reachBlock(arm.body, names, indirect, known);
+            },
+            .block => |b| try self.reachBlock(b, names, indirect, known),
+            .unsafe_block => |x| try self.reachBlock(x.block, names, indirect, known),
+            .scope_block => |x| try self.reachBlock(x.body, names, indirect, known),
+        }
+    }
+
+    fn reachStmt(self: *Self, st: *const ast.Stmt, names: *std.StringHashMap(void), indirect: *bool, known: *const std.StringHashMap(void)) anyerror!void {
+        switch (st.*) {
+            .let_decl => |x| {
+                if (x.ty) |t| try self.reachType(t, names, indirect);
+                if (x.init) |i| try self.reachExpr(i, names, indirect, known);
+            },
+            .expr_stmt => |x| try self.reachExpr(x.expr, names, indirect, known),
+            .assign => |x| {
+                try self.reachExpr(x.target, names, indirect, known);
+                try self.reachExpr(x.value, names, indirect, known);
+            },
+            .return_stmt => |x| if (x.value) |v| try self.reachExpr(v, names, indirect, known),
+            .break_stmt, .continue_stmt => {},
+            .defer_stmt => |x| try self.reachStmt(x.body, names, indirect, known),
+            .while_stmt => |x| {
+                try self.reachExpr(x.cond, names, indirect, known);
+                try self.reachBlock(x.body, names, indirect, known);
+            },
+            .for_stmt => |x| {
+                try self.reachExpr(x.iter, names, indirect, known);
+                try self.reachBlock(x.body, names, indirect, known);
+            },
+            .block_stmt => |x| try self.reachBlock(x.block, names, indirect, known),
+            .spawn_stmt => |x| try self.reachExpr(x.callee, names, indirect, known),
+        }
+    }
+
+    fn reachBlock(self: *Self, b: *const ast.Block, names: *std.StringHashMap(void), indirect: *bool, known: *const std.StringHashMap(void)) anyerror!void {
+        for (b.stmts) |st| try self.reachStmt(st, names, indirect, known);
+        if (b.tail) |t| try self.reachExpr(t, names, indirect, known);
+    }
+
+    fn reachFnDecl(self: *Self, fd: *const ast.FnDecl, names: *std.StringHashMap(void), indirect: *bool, known: *const std.StringHashMap(void)) anyerror!void {
+        for (fd.params) |p| try self.reachType(p.ty, names, indirect);
+        if (fd.ret) |t| try self.reachType(t, names, indirect);
+        if (fd.body) |b| try self.reachBlock(b, names, indirect, known);
+    }
+
+    fn reachItem(self: *Self, item: ast.Item, names: *std.StringHashMap(void), indirect: *bool, known: *const std.StringHashMap(void)) anyerror!void {
+        switch (item) {
+            .fn_decl => |fd| try self.reachFnDecl(fd, names, indirect, known),
+            .struct_decl => |sd| {
+                for (sd.fields) |f| try self.reachType(f.ty, names, indirect);
+                for (sd.methods) |md| try self.reachFnDecl(md, names, indirect, known);
+            },
+            .enum_decl => |ed| for (ed.variants) |v| if (v.payload) |p| try self.reachType(p, names, indirect),
+            .interface_decl => |id| for (id.methods) |md| try self.reachFnDecl(md, names, indirect, known),
+            .impl_decl => |impl| {
+                for (impl.interface_args) |t| try self.reachType(t, names, indirect);
+                for (impl.target_args) |t| try self.reachType(t, names, indirect);
+                for (impl.methods) |md| try self.reachFnDecl(md, names, indirect, known);
+            },
+            .const_decl => |cd| {
+                if (cd.ty) |t| try self.reachType(t, names, indirect);
+                try self.reachExpr(cd.value, names, indirect, known);
+            },
+            .error_set_decl => {},
+        }
+    }
+
+    fn moduleDeclHasName(self: *Self, mi: usize, name: []const u8) bool {
+        for (self.opts.modules[mi].file.items) |item| switch (item) {
+            .fn_decl => |fd| if (std.mem.eql(u8, fd.name, name)) return true,
+            .struct_decl => |sd| if (std.mem.eql(u8, sd.name, name)) return true,
+            .enum_decl => |ed| if (std.mem.eql(u8, ed.name, name)) return true,
+            .interface_decl => |id| if (std.mem.eql(u8, id.name, name)) return true,
+            .const_decl => |cd| if (std.mem.eql(u8, cd.name, name)) return true,
+            .error_set_decl => |ed| if (std.mem.eql(u8, ed.name, name)) return true,
+            else => {},
+        };
+        return false;
+    }
+
+    fn moduleIndexOfName(self: *Self, name: []const u8) ?usize {
+        for (self.opts.modules, 0..) |_, mi| if (self.moduleDeclHasName(mi, name)) return mi;
+        return null;
+    }
+
+    fn computeReachability(self: *Self) !void {
+        const n = self.opts.modules.len;
+        const reach = try self.alloc.alloc(bool, n);
+        @memset(reach, false);
+        reach[0] = true;
+        var known = std.StringHashMap(void).init(self.alloc);
+        // Known declaration names (for indirect-call conservatism).
+        for (self.opts.modules, 0..) |m, mi| {
+            _ = mi;
+            for (m.file.items) |item| switch (item) {
+                .fn_decl => |fd| known.put(fd.name, {}) catch {},
+                .struct_decl => |sd| known.put(sd.name, {}) catch {},
+                .enum_decl => |ed| known.put(ed.name, {}) catch {},
+                .interface_decl => |id| known.put(id.name, {}) catch {},
+                .const_decl => |cd| known.put(cd.name, {}) catch {},
+                .error_set_decl => |ed| known.put(ed.name, {}) catch {},
+                else => {},
+            };
+        }
+        var indirect = false;
+        var queue = std.ArrayList(usize).init(self.alloc);
+        try queue.append(0);
+        var qi: usize = 0;
+        while (qi < queue.items.len) : (qi += 1) {
+            const mi = queue.items[qi];
+            var names = std.StringHashMap(void).init(self.alloc);
+            for (self.opts.modules[mi].file.items) |item| try self.reachItem(item, &names, &indirect, &known);
+            var it = names.iterator();
+            while (it.next()) |entry| {
+                const name = entry.key_ptr.*;
+                // Import alias -> target module.
+                for (self.opts.modules[mi].file.imports) |imp| {
+                    const last = if (std.mem.lastIndexOfScalar(u8, imp.module, '.')) |dot| imp.module[dot + 1 ..] else imp.module;
+                    const alias = imp.alias orelse last;
+                    if (std.mem.eql(u8, alias, name) or std.mem.eql(u8, imp.module, name) or std.mem.eql(u8, last, name)) {
+                        const target = self.moduleIndexByName(imp.module);
+                        if (target) |ti| if (!reach[ti]) {
+                            reach[ti] = true;
+                            try queue.append(ti);
+                        };
+                    }
+                }
+                // Declaration name -> declaring module(s), conservative on dup.
+                for (self.opts.modules, 0..) |_, di| {
+                    if (reach[di]) continue;
+                    if (self.moduleDeclHasName(di, name)) {
+                        reach[di] = true;
+                        try queue.append(di);
+                    }
+                }
+            }
+        }
+        if (indirect) {
+            // Cannot prove targets of function values / unknown callees.
+            @memset(reach, true);
+            if (self.stats) |st| st.reach_conservative = true;
+        }
+        self.reachable_modules = reach;
+        var kept: u64 = 0;
+        var pruned: u64 = 0;
+        for (reach) |r| {
+            if (r) kept += 1 else pruned += 1;
+        }
+        if (self.stats) |st| {
+            st.reach_kept = kept;
+            st.reach_pruned = pruned;
+        }
+    }
+
+    fn moduleIndexByName(self: *Self, name: []const u8) ?usize {
+        for (self.opts.modules, 0..) |m, mi| if (std.mem.eql(u8, m.name, name)) return mi;
+        return null;
+    }
+
+    fn moduleKept(self: *Self, mi: usize) bool {
+        if (self.reachable_modules.len == 0) return true;
+        return self.reachable_modules[mi];
+    }
+
+    fn nameBeforeTypeArgs(name: []const u8) []const u8 {
+        var end: usize = 0;
+        while (end < name.len and name[end] != '$') end += 1;
+        return name[0..end];
+    }
+
+    fn instBaseKept(self: *Self, name: []const u8) bool {
+        var base = name;
+        if (std.mem.indexOfScalar(u8, base, '.')) |dot| base = base[0..dot];
+        base = nameBeforeTypeArgs(base);
+        if (base.len == 0) return true;
+        var found = false;
+        for (self.opts.modules, 0..) |m, mi| {
+            for (m.file.items) |item| switch (item) {
+                .struct_decl => |sd| if (std.mem.eql(u8, sd.name, base)) {
+                    found = true;
+                    if (self.moduleKept(mi)) return true;
+                },
+                .enum_decl => |ed| if (std.mem.eql(u8, ed.name, base)) {
+                    found = true;
+                    if (self.moduleKept(mi)) return true;
+                },
+                else => {},
+            };
+        }
+        return !found;
+    }
+
+    fn instKept(self: *Self, inst: *const types.Instantiation) bool {
+        var base = inst.base_name;
+        if (std.mem.indexOfScalar(u8, base, '.')) |dot| base = base[0..dot];
+        const simple = nameBeforeTypeArgs(base);
+        if (simple.len == 0) return true;
+        for (self.opts.modules, 0..) |m, mi| {
+            for (m.file.items) |item| switch (item) {
+                .fn_decl => |fd| if (std.mem.eql(u8, fd.name, simple) and inst.kind == .func) return self.moduleKept(mi),
+                .struct_decl => |sd| if (std.mem.eql(u8, sd.name, simple)) return self.moduleKept(mi),
+                else => {},
+            };
+        }
+        // Generic method/instance whose base declaration could not be resolved:
+        // keep it (cannot prove unreachable).
+        return true;
+    }
+
     fn genAll(self: *Self) !void {
+        try self.computeReachability();
         // Enums/aggregates first so #line directives and type units are ordered.
         // RFC-0005: generic base declarations never emit C; instances do.
-        for (self.opts.modules) |m| {
+        for (self.opts.modules, 0..) |m, mi| {
+            if (!self.moduleKept(mi)) continue;
             for (m.file.items) |item| switch (item) {
                 .struct_decl => |sd| {
                     if (sd.generics.len != 0) continue;
@@ -3834,7 +4146,8 @@ const Self = struct {
         try self.emitInstUnits();
         // RFC-0006: dyn typedefs/vtable types/instances, only for dyn_interfaces.
         try self.prepareDyn();
-        for (self.opts.modules) |m| {
+        for (self.opts.modules, 0..) |m, mi| {
+            if (!self.moduleKept(mi)) continue;
             self.cur_module = m.name;
             self.cur_module_path = m.path;
             for (m.file.items) |item| switch (item) {
@@ -3871,6 +4184,7 @@ const Self = struct {
         if (self.program) |p| {
             for (p.instantiations.items) |*inst| {
                 if (inst.kind != .func) continue; // generic aggregates: E0500 (M2-3)
+                if (!self.instKept(inst)) continue;
                 if (self.inst_emitted.contains(inst.mangled)) continue;
                 const info = try self.makeInstFn(inst);
                 try self.inst_emitted.put(try self.alloc.dupe(u8, inst.mangled), {});
@@ -3879,11 +4193,13 @@ const Self = struct {
             }
         }
         for (self.inst_agg_order.items) |agg| {
+            if (!self.instBaseKept(agg.name)) continue;
             for (agg.method_order) |info| try self.genProto(info);
         }
         if (self.opts.coverage) try self.emitCoverageDecls();
         // Bodies, in declaration order.
-        for (self.opts.modules) |m| {
+        for (self.opts.modules, 0..) |m, mi| {
+            if (!self.moduleKept(mi)) continue;
             self.cur_module = m.name;
             self.cur_module_path = m.path;
             for (m.file.items) |item| switch (item) {
@@ -3919,6 +4235,7 @@ const Self = struct {
             try self.genFnBody(info);
         }
         for (self.inst_agg_order.items) |agg| {
+            if (!self.instBaseKept(agg.name)) continue;
             for (agg.method_order) |info| {
                 if (info.decl.body != null) try self.genFnBody(info);
             }

@@ -26,13 +26,8 @@ Each cell runs `z check` for that target/file; `tests/negative` is excluded.
 | binary | source | size (bytes) | C lines | C bytes | monomorph total | nm json symbols |
 |---|---|---|---|---|---|---|
 | hello | `examples/hello.z` (no std.json) | 1705544 | 119 | 2763 | 0 | 0 |
-| import-unused | `tests/platform/unused_import.z` (imports std.json, never uses) | 1937712 | 7978 | 235073 | 18 | 36 |
+| import-unused | `tests/platform/unused_import.z` (imports std.json, never uses) | 1704320 | 102 | 3184 | 18 | 0 |
 | import-used | `tests/platform/used_import.z` (imports + calls json_parse) | 1939104 | 8012 | 235845 | 18 | 37 |
 
-Verdict: **NOT EXCLUDED (+232168 bytes, +13.6%)**.
-
-> Finding (M3-8): importing a module currently pulls its code/types into the
-> generated C/binary even when no symbol is used. `--stats`/`nm` show std.json
-> code in the unused-import binary. On-demand import pruning is therefore **not
-> implemented**; this is a spec §7.4.2.4 gap to fix or accept by review.
+Verdict: **EXCLUDED (unused import adds no bytes)**.
 

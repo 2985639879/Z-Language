@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-8）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-9）
 
-- 日期：2026-11-08（M3-8）
+- 日期：2026-11-08（M3-9）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -21,11 +21,11 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build --prefix ./zig-out` | ✅ `zig-out/bin/z` |
-| 编译器单测 | `zig build test` | ✅ **1385 项**，exit 0 |
+| 编译器单测 | `zig build test` | ✅ **1386 项**，exit 0 |
 | 端到端（正向） | `sh tests/run.sh` | ✅ **29/29**，stdout 与 `.expected` 逐字节一致 |
 | 端到端（负向） | `sh tests/run.sh` | ✅ **51/51**，exit 1 + 预期诊断码 |
 | 标准库/HTTP/可观测/测试框架/包管理 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh`、`tests/pkg_run.sh` | ✅ HTTP 40×3、obs 18×3、testing 11/11、stdlib_extra 29/29、fastcgi 10/10、otlp 13/13、registry 26/26、ws 13/13、net 19/19、pkg 14/14 |
-| 格式化门禁 | `bash tools/fmt_check.sh` | ✅ 188 文件 canonical + 幂等 + **format→parse** |
+| 格式化门禁 | `bash tools/fmt_check.sh` | ✅ 189 文件 canonical + 幂等 + **format→parse** |
 | 运行时 C（-Werror） | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | ✅ 0 warning |
 | 运行时自测 | `runtime/test_zrt*.c` | ✅ 并发 274、HTTP 91、net 47、ws 54、tcp 43、legacy 533 checks / 0 failures |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | ✅ PASS（A 生成 C 行/B 二进制双指标；M2-24 runtime 与 M2-27 std.text 增长经评审更新基线，阈值 5%/10%） |
@@ -72,6 +72,7 @@
 | M3-6 | 行级覆盖率 + §6.6 错误 Lint + SHA-1/Base64/URL/RFC3339（RFC-0027） | coverage 10/10、lint 13 测试、stdlib_extra 61/61 |
 | M3-7 | 分支覆盖率 + OTLP 日志/文件 sink + L0006；§8.4.2 达标 | coverage 13/13、otlp_logs 10/10、safety avg +0.61% |
 | M3-8 | 并行测试执行 + 哈希/前缀树路由 + 平台检查矩阵（RFC-0029） | testing 15/15、router 8/8、platform 105/105 |
+| M3-9 | 模块级按需引用裁剪 + std.config（RFC-0030） | unused import 0 bytes、strict-size 105/105、stdlib_extra 65/65 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 最终结论：达标
 
@@ -197,7 +198,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   通道+epoll HTTP（多 reactor/非阻塞响应/流式最小版）、WebSocket/FastCGI/TCP、网络客户端+OTLP
   指标/trace、可观测性（日志文件 sink 与 OTLP logs 见 §5 状态）、测试框架（属性/bench/快照/fuzz/
   diff/fixture）、覆盖率（函数/行级）、分配门禁、标准库（crypto/cli/serialize/i18n/frontend/UTF-8/
-  URL/RFC3339/集合等）、CI 门禁（等价/双模式/注册表/lint/高并发），**1385 项单测 + 29/29 正向、
+  URL/RFC3339/集合等）、CI 门禁（等价/双模式/注册表/lint/高并发），**1386 项单测 + 29/29 正向、
   52/52 负向 e2e + 16 个专项 e2e 脚本全绿**，每轮独立提交。
 - **§8.4.2 开销目标已达标**：方法学 v4 空闲机器复测 avg +0.61% / worst k_sort +3.20% /
   hotspot +0.18%（3 次独立测量均满足 5%/8%/3%），见 §4。
