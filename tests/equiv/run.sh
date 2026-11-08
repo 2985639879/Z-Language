@@ -8,7 +8,8 @@
 #   * 临时名 `z_teNN`/`z_atNN`/`z_ceNN`/`z_rvNN`/`z_tmpNN` → `z_tmp`；
 #   * 删除纯作用域括号行 `{`/`}`（只含括号的行）；
 #   * 删除 no-op `(void)(((void)0));` 行；
-#   * 压缩连续空行/重复 trailing `return 0;`。
+#   * 压缩连续空行/重复 trailing `return 0;`；合并重复的 `return (ze_void){0};`（M3-12 void
+#     错误联合 ABI 后块级 try 可能多一次成功返回，语义等价）。
 # 不修改源码；两端点差异必须真实存在才通过。
 set -u
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd) || exit 2
@@ -30,7 +31,7 @@ normalize() {
         -e 's/[[:space:]]+$//' \
         -e 's/^[[:space:]]+//' |
         awk 'NF' |
-        awk '($0 == "return 0;") && prev == $0 { next } { print; prev = $0 }'
+        awk '($0 == "return 0;" || $0 == "return (ze_void){0};") && prev == $0 { next } { print; prev = $0 }'
 }
 
 pass=0

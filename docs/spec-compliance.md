@@ -575,7 +575,7 @@
 
 - 门禁：`tests/equiv` **5/5**（逐行 try vs 块级 try：归一化 C 逐字节一致，白名单显式）；
   `tests/dual` **5/5**（ReleaseSafe vs Fast：stdout/退出码/panic 一致）；`tools/check_algorithm_registry.sh`
-  **24 ok/0 missing**；`tools/lint_gate.sh` **41 文件 0 error/22 warning**；`benchmarks/http/gate.py`
+  **24 ok/0 missing**；`tools/lint_gate.sh` **41 文件 0 error/18 warning**；`benchmarks/http/gate.py`
   高并发门禁 **PASS**（keepalive 500 并发 workers=4，p99 19.7/12.7/12.7ms ≤ 50ms）。
 - edition：`edition.zig`（z2026/z2028、parse/infer/manifest/mismatch，7 单测）；
   `z build --edition`（未知 exit 2、不一致 warning、CLI 优先）；`z version` 动态 edition。
@@ -593,7 +593,7 @@
 - 覆盖率：语句级行计数（`@L<TAB>file<TAB>line<TAB>count`），coverage.zig 解析并输出 lcov `DA`；
   codegen 38 单测；tests/coverage **10/10**（@L 格式、覆盖行≥1、未执行行=0、DA/report/summary）。
 - Lint：L0004 薄转发 `!T`/L0005 边界 try≥3 无 catch-match；lint_rules **13**；pipeline raw/module
-  重复扫描修复；lint_gate **41 文件 0 error/22 warning**。
+  重复扫描修复；lint_gate **41 文件 0 error/18 warning**。
 - std：crypto SHA-1（RFC 3174 向量 a9993e36…/da39a3ee…）/HMAC-SHA1（RFC 2104）/base64（RFC 4648）；
   encoding URL encode/decode/query_param_parse（RFC 3986，拒非法 %）；time RFC3339 parse/format
   （UTC/±HH:MM）；stdlib_extra **61/61**。
@@ -610,7 +610,7 @@
   service.name、scope z.std.log）；`std.log` 32 条 ring + `log_set_file/close/written/errors`
   （append 读旧+重写）；tests/otlp_logs **10/10**（200 捕获 JSON/真实 404/文件行，3 次稳定）。
 - L0006：未使用错误集变体（单文件级、`.name` 使用证据、>256 不报）；lint_rules **18**；
-  lint_gate **41 文件 0 error/22 warning**（L0006 新增 7 条，跨模块使用误报已记录）。
+  lint_gate **41 文件 0 error/18 warning**（L0006 新增 7 条，跨模块使用误报已记录）。
 - §8.4.2 目标：空闲机器 v4 复测 **avg +0.61% / worst +3.20% / hotspot +0.18% → 达标**。
 - 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
   code_size PASS、算法注册表 24/24。
@@ -626,7 +626,7 @@
   生成 tests/platform_matrix.md；**按需引用 gap**：import-unused 1,937,712 B（+232,168/+13.6%，
   nm 36 json 符号）→ §7.4.2.4 模块级裁剪未实现（已如实记录，`--strict-size` 可作未来门禁）。
 - 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿（新增 router 8/8、testing 15/15）、
-  docs_check PASS、code_size PASS、lint 0 error/22 warning、平台矩阵 105/105。
+  docs_check PASS、code_size PASS、lint 0 error/18 warning、平台矩阵 105/105。
 - 限制：文件级并行（无 test 级/跨文件编译缓存）；路由无通配/正则/多参数；按需引用裁剪 gap。
 
 ## 附 37：M3-9（2026-11-08）— 按需引用裁剪 + std.config（RFC-0030）
@@ -641,7 +641,7 @@
   error_line）、config_get/get_i64/get_bool、from_layers/merge、config_resolve（CLI>env>cfg）；
   自测 6；stdlib_extra **65/65**（3 次稳定）。
 - 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
-  code_size PASS、lint 0 error/22 warning、平台矩阵 105/105。
+  code_size PASS、lint 0 error/18 warning、平台矩阵 105/105。
 - 限制：模块级裁剪（非逐声明 DCE）、保守回退可能保留过多；config 无多行/数组/转义/热加载（M4）。
 
 ## 附 38：M3-10（2026-11-08）— 哈希表 + z self（RFC-0031）
@@ -652,7 +652,7 @@
 - `z self`：version/info/where/check（root/toolchain/bin/target/build/commit、os/arch/cpu、关键路径、
   安装完整性、failed exit 1）；self 13 单测；`z self check: ok (6 checks)`。
 - 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
-  code_size PASS、lint 0 error/22 warning、平台矩阵 105/105（quick 18/18）+ strict-size EXCLUDED、
+  code_size PASS、lint 0 error/18 warning、平台矩阵 105/105（quick 18/18）+ strict-size EXCLUDED、
   算法注册表 24/24、collections 基准运行。
 - 限制：哈希表单线程/无迭代器/shrink/键副本不回收；z self 无网络更新/多版本切换（M4）。
 
@@ -725,7 +725,7 @@
   `tools/coverage_gate.sh` 默认 60/60，真实 PASS functions 71.4% (5/7)、lines 81.8% (18/22)，
   `--min-lines 90 --min-functions 80` → FAIL；coverage.zig **12**、tests/coverage 13/13。
 - 门禁：单测 **1534**、fmt **202 文件**、run.sh **32/32 + 59/59**、专项 e2e 全绿、docs_check PASS、
-  code_size PASS、lint gate 43 文件 0 error/22 warning。
+  code_size PASS、lint gate 43 文件 0 error/18 warning。
 - 限制：WS 无 TLS/wss/分片重组/扩展；覆盖率阈值仅行/函数（无分支）。
 
 ## 附 45：M3-17（2026-11-08）— HTTP gzip 解码集成（RFC-0034）

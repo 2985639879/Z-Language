@@ -199,33 +199,35 @@ bash benchmarks/code_size/run.sh      # §5.4 体积门禁
 bash benchmarks/http/run.sh           # HTTP 基准
 ```
 
-## 8. 最终结论（M3-10）
+## 8. 最终结论（M3-17）
 
-- **矩阵现状**（[`spec-compliance.md`](spec-compliance.md)，52 行）：**✅ 已实现/达标 18 行、
-  🟡 部分实现 29 行、⛔ 未实现 3 行（§12 JIT/增量、§15.1 Windows GUI、§15.3 数据层）、
-  🅿️ P2 1 行**。
+- **矩阵现状**（[`spec-compliance.md`](spec-compliance.md)，51 行）：**✅ 19 行、🟡 28 行、
+  ⛔ 3 行（§12 JIT/增量、§15.1 Windows GUI、§15.3 数据层）、🅿️ P2 1 行**。
 - **已达成（有测试/门禁）**：完整编译管线（lexer→parser→checker→C99→静态二进制）；类型/所有权/
-  可空/具体错误集/泛型单态化/comptime 值参数/泛型 interface/约束 E0501；`dyn` 与泛型 dyn 实例；
-  **§8.4.2 安全检查开销目标达标**（方法学 v4 空闲机器 avg +0.61%/worst +3.20%/hotspot +0.18%）；
-  结构化并发/有界通道/epoll HTTP（多 reactor/非阻塞响应/限流/路由哈希+分段 trie）；WebSocket/
-  FastCGI/TCP/网络客户端；OTLP metrics/traces/logs + 日志文件 sink；包管理（离线+注册表+签名+
-  yank/deprecate）；标准库（crypto SHA-256/SHA-1/HMAC/base64/CSPRNG、CLI、config、frontend 静态资源/
-  SPA、serialize/i18n、UTF-8/URL/RFC3339、哈希表、限流/池/审计、测试/覆盖率）；测试框架（test/
-  bench/fuzz/diff/fixture/快照）+ 行/分支覆盖率；并行测试；**按需引用裁剪 + 平台矩阵**；
-  CI 门禁（等价/双模式/算法注册表/lint/高并发/平台/文档）与 1399 单测 + 29/29+52/52 e2e。
+  可空/具体错误集 + **错误 payload（标量+str、void 联合带 16B 槽，RFC-0003）**；泛型单态化/comptime
+  值参数/泛型 interface/约束 E0501/**comptime 块表达式 + 100k 步预算 E0511（RFC-0004 标量子集）**；
+  `dyn` 与泛型 dyn 实例；**§8.4.2 安全检查开销达标**（空闲机器 v4：avg +0.61%/worst +3.20%/
+  hotspot +0.18%）；结构化并发/有界通道/epoll HTTP（多 reactor/非阻塞响应/限流/哈希+分段 trie 路由）/
+  **真实 C10K（10k 活连接、40k 请求 0 fail）**；WebSocket 服务端+**客户端**；FastCGI 响应端/TCP/
+  网络客户端/OTLP metrics+traces+logs/日志文件 sink；**HTTP gzip 请求/响应解码**；包管理（离线+
+  注册表+签名+yank/deprecate）；标准库（crypto SHA-256/SHA-1/HMAC/base64/CSPRNG、CLI/config、frontend、
+  serialize/i18n、UTF-8/URL/RFC3339、哈希表、限流/池/审计、测试/覆盖率、**compress 解码**）；测试框架
+  （test/bench/fuzz/diff/fixture/快照）+ 行/分支覆盖率 + 并行测试 + 覆盖率阈值门禁；**按需引用裁剪 +
+  平台矩阵 + edition + z self**；CI 门禁（等价/双模式/算法注册表/lint/高并发/平台/覆盖率/文档）与
+  **1534 单测 + 32/32 正向、59/59 负向 e2e + 18 个专项 e2e 脚本**。
 - **仍未实现/未达标（如实）**：
-  1. **§5.3 comptime 扩展**（M3-15 已实现标量 comptime 块 + 100k 步预算 E0511；函数调用/反射/数组/代码生成/引用外层常量 M4）；
-  2. **§6 错误 payload 的 float/char/聚合类型与所有权/drop 语义**（RFC-0003 已实现标量+str payload、void 联合带槽；上述限制 M4）；
-  3. **§4.1 `shared` 引用计数**（Send/Sync 为保守近似）；
-  4. **§10.2 完整异步 I/O**：10k 活连接 C10K 已验证（M3-13），但 io_uring/TLS/HTTP2/完整异步文件网络 I/O 未实现；
-  5. **§15.2 TLS/HTTP2/WebSocket 客户端/分片/deflate/FastCGI multiplex**；
-  6. **§11 UI 运行时**（仅 `.zui` 解析/fmt/dump/emit-z 与主题令牌）；
-  7. **§12 JIT/增量/热重载**（规范 M4 目标）；
-  8. **§13.3 registry TLS/私有认证/在线漏洞库；§13.4 多 edition 语义差异/LTS**；
-  9. **§15.3 数据层**（官方库范围）；**§17 LSP/DAP/profile/repl/preview**；
-  10. **§19.1 mock/test 级并行/fuzz 覆盖率引导**；**§19.2 C10K 门禁**；
-  11. **超范围**：Windows GUI/注册表、macOS 打包、WASM 后端、官方公共注册表。
-- 门禁现状：单测 **1534**、e2e **32/32 + 59/59**、fmt **204 文件**、docs_check/code_size/lint/平台矩阵等全绿。
+  1. **§4.1 `shared` 引用计数语义**（Send/Sync 为保守近似，裸指针/借用检查子集）；
+  2. **§5.3 comptime 扩展**（函数调用/反射/数组/代码生成/引用外层常量/break-continue-return M4）；
+  3. **§6 错误 payload 聚合类型/所有权/drop 语义**（仅标量+str、16B 槽、借用视图）；
+  4. **§9/§10 完整异步 I/O**（io_uring/TLS/HTTP2/流式文件与网络 I/O；C10K 已达成）；
+  5. **§12 JIT/增量/热重载**（明确 M4 目标，未实现）；
+  6. **§13.3 registry TLS/私有认证/在线漏洞库；§13.4 多 edition 语义差异/LTS**；
+  7. **§15.1 Windows GUI/注册表**（超范围）；**§15.3 数据层**（官方库范围）；
+  8. **§17 LSP/DAP/profile/repl/preview**；**§19.1 mock/test 级并行/fuzz 覆盖率引导**；
+  9. **§11 UI 运行时**（仅 `.zui` 解析/fmt/dump/emit-z 与主题令牌）；**§10.7 labels/动态采样**；
+  10. **超范围**：macOS 打包、WASM 后端、官方公共注册表。
+- **门禁现状**：单测 **1534**、e2e **32/32 + 59/59**、fmt **204 文件**、docs_check/code_size/
+  coverage gate/lint/平台矩阵/算法注册表/高并发/C10K quick/ws_client/http_gzip 等全绿。
 - 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。
-- 复现：`bash tools/docs_check.sh` 校验文档一致性；`zig build test` / `sh tests/run.sh` /
-  `tools/fmt_check.sh` / `benchmarks/*/run.sh` / `tools/*_gate.sh` 为完整门禁集合。
+- 复现：`bash tools/docs_check.sh`；`zig build test` / `sh tests/run.sh` / `tools/fmt_check.sh` /
+  `benchmarks/*/run.sh` / `tools/*_gate.sh`。
