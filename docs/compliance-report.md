@@ -192,19 +192,32 @@ bash benchmarks/code_size/run.sh      # §5.4 体积门禁
 bash benchmarks/http/run.sh           # HTTP 基准
 ```
 
-## 8. 结论
+## 8. 最终结论（M3-10）
 
-- **P0/P1 语言/工具链能力（Linux 可实现的子集）已落地并验证**：编译管线、所有权/借用/错误集/
-  可空/泛型/dyn/comptime 值参数/泛型 interface/约束强制、包管理（离线+注册表+签名+yank）、结构化并发+
-  通道+epoll HTTP（多 reactor/非阻塞响应/流式最小版）、WebSocket/FastCGI/TCP、网络客户端+OTLP
-  指标/trace、可观测性（日志文件 sink 与 OTLP logs 见 §5 状态）、测试框架（属性/bench/快照/fuzz/
-  diff/fixture）、覆盖率（函数/行级）、分配门禁、标准库（crypto/cli/serialize/i18n/frontend/UTF-8/
-  URL/RFC3339/集合等）、CI 门禁（等价/双模式/注册表/lint/高并发），**1399 项单测 + 29/29 正向、
-  52/52 负向 e2e + 16 个专项 e2e 脚本全绿**，每轮独立提交。
-- **§8.4.2 开销目标已达标**：方法学 v4 空闲机器复测 avg +0.61% / worst k_sort +3.20% /
-  hotspot +0.18%（3 次独立测量均满足 5%/8%/3%），见 §4。
-- **仍未实现/未达标（如实披露）**：§10.2 真实 10k 活连接 C10K 未验证（1000 并发 keep-alive
-  0 fail；客户端/资源限制）、§15.2 TLS/HTTP2/WebSocket 客户端/FastCGI multiplex、§13.3 注册表
-  TLS/私有认证/在线漏洞库、§19.1 mock/并行执行/分支完整覆盖、§11 UI 运行时、§12 JIT/热重载、
-  §17 LSP/DAP/REPL、跨平台 GUI/注册表/WASM 等（§5）。
-- 所有"未实现"均以**显式诊断/offline 错误/文档标注**呈现，不静默降级（§23.1 诚实原则）。
+- **矩阵现状**（[`spec-compliance.md`](spec-compliance.md)，52 行）：**✅ 已实现/达标 18 行、
+  🟡 部分实现 29 行、⛔ 未实现 3 行（§12 JIT/增量、§15.1 Windows GUI、§15.3 数据层）、
+  🅿️ P2 1 行**。
+- **已达成（有测试/门禁）**：完整编译管线（lexer→parser→checker→C99→静态二进制）；类型/所有权/
+  可空/具体错误集/泛型单态化/comptime 值参数/泛型 interface/约束 E0501；`dyn` 与泛型 dyn 实例；
+  **§8.4.2 安全检查开销目标达标**（方法学 v4 空闲机器 avg +0.61%/worst +3.20%/hotspot +0.18%）；
+  结构化并发/有界通道/epoll HTTP（多 reactor/非阻塞响应/限流/路由哈希+分段 trie）；WebSocket/
+  FastCGI/TCP/网络客户端；OTLP metrics/traces/logs + 日志文件 sink；包管理（离线+注册表+签名+
+  yank/deprecate）；标准库（crypto SHA-256/SHA-1/HMAC/base64/CSPRNG、CLI、config、frontend 静态资源/
+  SPA、serialize/i18n、UTF-8/URL/RFC3339、哈希表、限流/池/审计、测试/覆盖率）；测试框架（test/
+  bench/fuzz/diff/fixture/快照）+ 行/分支覆盖率；并行测试；**按需引用裁剪 + 平台矩阵**；
+  CI 门禁（等价/双模式/算法注册表/lint/高并发/平台/文档）与 1399 单测 + 29/29+52/52 e2e。
+- **仍未实现/未达标（如实）**：
+  1. **§5.3 comptime 块/反射/求值预算**（仅 `comptime` 值参数）；
+  2. **§6 错误 payload（RFC-0003 提案）**；
+  3. **§4.1 `shared` 引用计数**（Send/Sync 为保守近似）；
+  4. **§10.2 真实 10k 活连接 C10K 未验证**（1000 并发 keep-alive 0 fail；客户端/资源限制）；
+  5. **§15.2 TLS/HTTP2/WebSocket 客户端/分片/deflate/FastCGI multiplex**；
+  6. **§11 UI 运行时**（仅 `.zui` 解析/fmt/dump/emit-z 与主题令牌）；
+  7. **§12 JIT/增量/热重载**（规范 M4 目标）；
+  8. **§13.3 registry TLS/私有认证/在线漏洞库；§13.4 多 edition 语义差异/LTS**；
+  9. **§15.3 数据层**（官方库范围）；**§17 LSP/DAP/profile/repl/preview**；
+  10. **§19.1 mock/test 级并行/fuzz 覆盖率引导**；**§19.2 C10K 门禁**；
+  11. **超范围**：Windows GUI/注册表、macOS 打包、WASM 后端、官方公共注册表。
+- 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。
+- 复现：`bash tools/docs_check.sh` 校验文档一致性；`zig build test` / `sh tests/run.sh` /
+  `tools/fmt_check.sh` / `benchmarks/*/run.sh` / `tools/*_gate.sh` 为完整门禁集合。
