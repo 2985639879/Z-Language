@@ -54,6 +54,20 @@ else
     bad "coverage line format" "$(head -5 "$COV")"
 fi
 
+# M3-6 line records: @L<TAB>file<TAB>line<TAB>count; covered line>=1, unexecuted=0.
+if grep -q '^@L	' "$COV" &&
+    awk -F'\t' '$1=="@L" && $4>=1 { found=1 } END { exit found ? 0 : 1 }' "$COV" &&
+    awk -F'\t' '$1=="@L" && $4==0 { found=1 } END { exit found ? 0 : 1 }' "$COV"; then
+    ok "line records @L: covered>=1 and unexecuted=0 present"
+else
+    bad "line coverage records" "$(grep '^@L' "$COV" | head -15)"
+fi
+if awk -F'\t' '$1=="@L" && NF != 4 { exit 1 }' "$COV"; then
+    ok "line format @L<TAB>file<TAB>line<TAB>count"
+else
+    bad "line record format" "$(grep '^@L' "$COV" | head -5)"
+fi
+
 # 2. 两次运行追加 + runner 合并（按 name/file/line 求和）
 Z_COVERAGE_FILE="$COV" "$TMP/prog" >/dev/null 2>&1
 if awk -F'\t' '$1=="z_used" { s += $2 } END { exit s == 2 ? 0 : 1 }' "$COV"; then

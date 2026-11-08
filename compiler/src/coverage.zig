@@ -62,6 +62,9 @@ pub const ParseStats = struct {
 
 pub const ParseResult = struct {
     records: []Record,
+    /// M3-6 line-level counters (`@L<TAB>file<TAB>line<TAB>count`); when present
+    /// they take precedence over function-declaration lines for `DA:` records.
+    line_records: []Record = &.{},
     stats: ParseStats,
 };
 
@@ -195,7 +198,7 @@ pub fn report(alloc: Allocator, args: []const []const u8, stdout: anytype, stder
         try stderr.writeAll("z coverage report: no valid coverage records\n");
         return 2;
     }
-    const coverage = try buildCoverage(alloc, parsed.records);
+    const coverage = try buildCoverage(alloc, parsed.records, parsed.line_records);
     const lcov = try buildLcov(alloc, coverage);
     const file = std.fs.cwd().createFile(out_path, .{ .truncate = true }) catch |e| {
         try stderr.print("z coverage report: cannot write '{s}': {s}\n", .{ out_path, @errorName(e) });
@@ -228,9 +231,10 @@ pub fn cleanDir(alloc: Allocator, dir: []const u8) !usize {
 
 pub fn parseDataFiles(alloc: Allocator, paths: []const []const u8) !ParseResult {
     var records = std.ArrayList(Record).init(alloc);
+    var line_records = std.ArrayList(Record).init(alloc);
     var stats = ParseStats{};
     for (paths) |path| {
-        parseDataFile(alloc, path, &records, &stats) catch |e| switch (e) {
+        parseDataFile(alloc, path, &records, &line_records, &stats) catch |e| switch (e) {
             error.OutOfMemory => return e,
             else => {
                 // Unreadable file: count the whole file as invalid rather than
@@ -241,10 +245,10 @@ pub fn parseDataFiles(alloc: Allocator, paths: []const []const u8) !ParseResult 
         stats.files += 1;
     }
     stats.records = records.items.len;
-    return .{ .records = try records.toOwnedSlice(), .stats = stats };
+    return .{ .records = try records.toOwnedSlice(), .line_records = try line_records.toOwnedSlice(), .stats = stats };
 }
 
-fn parseDataFile(alloc: Allocator, path: []const u8, records: *std.ArrayList(Record), stats: *ParseStats) !void {
+fn parseDataFile(alloc: Allocator, path: []const u8, records: *std.ArrayList(Record), line_records: *std.ArrayList(Record), stats: *ParseStats) !void {
     const data = try std.fs.cwd().readFileAlloc(alloc, path, 64 * 1024 * 1024);
     var it = std.mem.splitScalar(u8, data, '\n');
     while (it.next()) |raw| {
@@ -267,6 +271,35 @@ fn parseDataFile(alloc: Allocator, path: []const u8, records: *std.ArrayList(Rec
         const count_text = fields[1];
         const file = fields[2];
         const line_text = fields[3];
+        if (std.mem.eql(u8, name, "@L")) {
+            // M3-6 line record: @L <file> <line> <count>
+            const l_file = count_text;
+            const l_line_text = file;
+            const l_count_text = line_text;
+            if (l_file.len == 0) {
+                stats.invalid_lines += 1;
+                continue;
+            }
+            const l_count = std.fmt.parseInt(u64, l_count_text, 10) catch {
+                stats.invalid_lines += 1;
+                continue;
+            };
+            const l_line_u64 = std.fmt.parseInt(u64, l_line_text, 10) catch {
+                stats.invalid_lines += 1;
+                continue;
+            };
+            if (l_line_u64 == 0 or l_line_u64 > std.math.maxInt(u32)) {
+                stats.invalid_lines += 1;
+                continue;
+            }
+            try line_records.append(.{
+                .name = "@L",
+                .count = l_count,
+                .file = l_file,
+                .line = @intCast(l_line_u64),
+            });
+            continue;
+        }
         if (name.len == 0 or file.len == 0) {
             stats.invalid_lines += 1;
             continue;
@@ -335,7 +368,7 @@ const FileBuilder = struct {
     }
 };
 
-pub fn buildCoverage(alloc: Allocator, records: []const Record) ![]FileCoverage {
+pub fn buildCoverage(alloc: Allocator, records: []const Record, line_records: []const Record) ![]FileCoverage {
     var builders = std.ArrayList(FileBuilder).init(alloc);
     var file_index = std.StringHashMap(usize).init(alloc);
     for (records) |rec| {
@@ -354,11 +387,31 @@ pub fn buildCoverage(alloc: Allocator, records: []const Record) ![]FileCoverage 
             try fb.fn_index.put(rec.name, fb.functions.items.len);
             try fb.functions.append(.{ .name = rec.name, .line = rec.line, .hits = rec.count });
         }
-        if (fb.line_index.get(rec.line)) |li| {
-            fb.lines.items[li].hits +|= rec.count;
+        // Function-declaration lines are only used as a fallback when the build
+        // emitted explicit `@L` line counters (M3-6); otherwise they provide the
+        // historical function-level "line" approximation.
+        if (line_records.len == 0) {
+            if (fb.line_index.get(rec.line)) |li| {
+                fb.lines.items[li].hits +|= rec.count;
+            } else {
+                try fb.line_index.put(rec.line, fb.lines.items.len);
+                try fb.lines.append(.{ .line = rec.line, .hits = rec.count });
+            }
+        }
+    }
+    for (line_records) |lr| {
+        const idx = file_index.get(lr.file) orelse blk: {
+            const new_idx = builders.items.len;
+            try builders.append(FileBuilder.init(alloc, lr.file));
+            try file_index.put(lr.file, new_idx);
+            break :blk new_idx;
+        };
+        var fb = &builders.items[idx];
+        if (fb.line_index.get(lr.line)) |li| {
+            fb.lines.items[li].hits +|= lr.count;
         } else {
-            try fb.line_index.put(rec.line, fb.lines.items.len);
-            try fb.lines.append(.{ .line = rec.line, .hits = rec.count });
+            try fb.line_index.put(lr.line, fb.lines.items.len);
+            try fb.lines.append(.{ .line = lr.line, .hits = lr.count });
         }
     }
 
@@ -586,7 +639,7 @@ test "coverage: lcov output groups functions/lines and aggregates duplicates" {
     );
     const path = try absOf(&tmp, a, "z-cov.txt");
     const parsed = try parseDataFiles(a, &.{path});
-    const files = try buildCoverage(a, parsed.records);
+    const files = try buildCoverage(a, parsed.records, parsed.line_records);
     try testing.expectEqual(@as(usize, 2), files.len);
     try testing.expectEqualStrings("a.z", files[0].file);
     try testing.expectEqual(@as(usize, 2), files[0].fn_found);
@@ -639,7 +692,7 @@ test "coverage: summary percentages (functions) and empty coverage" {
     );
     const path = try absOf(&tmp, a, "z-cov.txt");
     const parsed = try parseDataFiles(a, &.{path});
-    const files = try buildCoverage(a, parsed.records);
+    const files = try buildCoverage(a, parsed.records, parsed.line_records);
     const summary = try buildSummary(a, files);
     const expected =
         \\coverage summary (functions):
@@ -650,7 +703,7 @@ test "coverage: summary percentages (functions) and empty coverage" {
     ;
     try testing.expectEqualStrings(expected, summary);
     // Empty coverage still renders a zero total (report() exits 2 earlier).
-    const empty_files = try buildCoverage(a, &.{});
+    const empty_files = try buildCoverage(a, &.{}, &.{});
     try testing.expectEqual(@as(usize, 0), empty_files.len);
     try testing.expectEqualStrings("TN:\n", try buildLcov(a, empty_files));
     const empty_summary = try buildSummary(a, empty_files);

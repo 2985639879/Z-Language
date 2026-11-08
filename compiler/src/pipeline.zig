@@ -977,10 +977,9 @@ fn lintRulesEmit(ctx_op: ?*anyopaque, d: lint_rules.Diagnostic) void {
 }
 
 fn lintModule(alloc: std.mem.Allocator, bag: *diag.DiagBag, m: *Module) void {
-    // §18 security lint (L0007/L0008/L0009): pure line-based rules.
-    var ctx = LintSinkCtx{ .bag = bag, .src = &m.src };
-    var sink = lint_rules.Sink{ .ctx = @ptrCast(&ctx), .emit_fn = lintRulesEmit };
-    lint_rules.check_source(m.src.text, &sink);
+    // NOTE: line-based security/error rules are run once over the raw input in
+    // `lint()` (so work-in-progress files are linted too); do not scan module
+    // sources again here or diagnostics would be duplicated (M3-6).
     for (m.file.items) |item| {
         switch (item) {
             .fn_decl => |fd| lintFn(alloc, bag, m, fd),

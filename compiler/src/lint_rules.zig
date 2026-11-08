@@ -14,6 +14,12 @@
 //!   pub const Sink = struct { ctx, emit_fn; emit(diag) }
 //!
 //! Rules:
+//!   L0004 error-forwarding: a fallible function (`-> !T` / `-> !void`) whose
+//!         body has <= 2 statements and only forwards errors (`try`, no
+//!         catch/match/error construction) is flagged. Boundary functions are
+//!         excluded (L0005 covers them). Line/statement counts are token based.
+//!   L0005 boundary try: a boundary function (`main`, `*_handler`, `handle_*`)
+//!         containing >= 3 `try` calls without any catch/match is flagged.
 //!   L0007 hardcoded secret: secret-looking identifier assigned/passed a string
 //!         literal of length >= 8. Secret names: password/passwd/secret/token/
 //!         api_key/apikey/access_key/private_key/auth_key/credential (ignoring
@@ -28,6 +34,11 @@
 //! Limitations (false positives are possible, by design "conservative"):
 //!   * line based: no AST/type/dataflow, no interprocedural analysis, no
 //!     unsafe-block tracking (L0009 fires inside or outside `unsafe`);
+//!   * L0004/L0005 use a small token scanner (strings/comments skipped) but no
+//!     real AST: statement count is `;` count, "error construction" is an
+//!     `error` identifier, nested closures/blocks are counted as body tokens;
+//!     the current pipeline calls `check_source` twice (raw + per module), so
+//!     these warnings can currently appear twice until the backend dedupes;
 //!   * comment-only and trailing `//` comments are ignored; a `//` inside a
 //!     string literal is not treated as a comment;
 //!   * single-quoted char literals are skipped, multi-line strings unsupported;
@@ -42,6 +53,18 @@ pub const Rule = struct {
     code: []const u8,
     name: []const u8,
     message: []const u8,
+};
+
+pub const L0004 = Rule{
+    .code = "L0004",
+    .name = "error-forwarding",
+    .message = "function returns !T but only forwards errors; consider handling at the boundary or making it infallible",
+};
+
+pub const L0005 = Rule{
+    .code = "L0005",
+    .name = "boundary-try-without-handling",
+    .message = "boundary function propagates multiple errors without catch/match; consider explicit error conversion",
 };
 
 pub const L0007 = Rule{
@@ -62,7 +85,7 @@ pub const L0009 = Rule{
     .message = "SQL statement built by string concatenation; use parameterized queries",
 };
 
-pub const RULES = [_]Rule{ L0007, L0008, L0009 };
+pub const RULES = [_]Rule{ L0004, L0005, L0007, L0008, L0009 };
 
 pub const Diagnostic = struct {
     code: []const u8,
@@ -100,12 +123,221 @@ pub fn check_line(line: []const u8, line_no: usize, sink: *Sink) void {
     }
 }
 
-/// Check every line of `source`; reports 1-based line numbers.
+/// Check every line of `source` (L0007-L0009) and then run the function-level
+/// error-handling rules (L0004/L0005); reports 1-based line/column numbers.
 pub fn check_source(source: []const u8, sink: *Sink) void {
     var it = std.mem.splitScalar(u8, source, '\n');
     var line_no: usize = 1;
     while (it.next()) |line| : (line_no += 1) {
         check_line(line, line_no, sink);
+    }
+    checkFunctions(source, sink);
+}
+
+// ---------------------------------------------------------------------------
+// Function-level rules (L0004/L0005) — tiny token scanner, no allocation
+// ---------------------------------------------------------------------------
+
+const LintToken = struct {
+    text: []const u8,
+    line: usize,
+    column: usize,
+};
+
+const TokenScanner = struct {
+    src: []const u8,
+    pos: usize = 0,
+    line: usize = 1,
+    column: usize = 1,
+
+    fn next(self: *TokenScanner) ?LintToken {
+        const src = self.src;
+        while (self.pos < src.len) {
+            const c = src[self.pos];
+            if (c == '\n') {
+                self.pos += 1;
+                self.line += 1;
+                self.column = 1;
+                continue;
+            }
+            if (c == ' ' or c == '\t' or c == '\r') {
+                self.pos += 1;
+                self.column += 1;
+                continue;
+            }
+            if (c == '/' and self.pos + 1 < src.len and src[self.pos + 1] == '/') {
+                while (self.pos < src.len and src[self.pos] != '\n') {
+                    self.pos += 1;
+                    self.column += 1;
+                }
+                continue;
+            }
+            if (c == '/' and self.pos + 1 < src.len and src[self.pos + 1] == '*') {
+                self.pos += 2;
+                self.column += 2;
+                while (self.pos + 1 < src.len) {
+                    if (src[self.pos] == '*' and src[self.pos + 1] == '/') {
+                        self.pos += 2;
+                        self.column += 2;
+                        break;
+                    }
+                    if (src[self.pos] == '\n') {
+                        self.pos += 1;
+                        self.line += 1;
+                        self.column = 1;
+                    } else {
+                        self.pos += 1;
+                        self.column += 1;
+                    }
+                }
+                continue;
+            }
+            if (c == '"' or c == '\'') {
+                const quote = c;
+                self.pos += 1;
+                self.column += 1;
+                while (self.pos < src.len) {
+                    const ch = src[self.pos];
+                    if (ch == '\\') {
+                        self.pos += 2;
+                        self.column += 2;
+                        continue;
+                    }
+                    if (ch == '\n') {
+                        self.pos += 1;
+                        self.line += 1;
+                        self.column = 1;
+                        continue;
+                    }
+                    self.pos += 1;
+                    self.column += 1;
+                    if (ch == quote) break;
+                }
+                continue;
+            }
+            const start_line = self.line;
+            const start_col = self.column;
+            const start = self.pos;
+            if (std.ascii.isAlphabetic(c) or c == '_') {
+                self.pos += 1;
+                self.column += 1;
+                while (self.pos < src.len and isIdentChar(src[self.pos])) {
+                    self.pos += 1;
+                    self.column += 1;
+                }
+                return .{ .text = src[start..self.pos], .line = start_line, .column = start_col };
+            }
+            if (c == '-' and self.pos + 1 < src.len and src[self.pos + 1] == '>') {
+                self.pos += 2;
+                self.column += 2;
+                return .{ .text = "->", .line = start_line, .column = start_col };
+            }
+            self.pos += 1;
+            self.column += 1;
+            return .{ .text = src[start..self.pos], .line = start_line, .column = start_col };
+        }
+        return null;
+    }
+};
+
+fn isIdentToken(t: LintToken) bool {
+    return t.text.len != 0 and (std.ascii.isAlphabetic(t.text[0]) or t.text[0] == '_');
+}
+
+fn isBoundaryFunction(name: []const u8) bool {
+    if (std.mem.eql(u8, name, "main")) return true;
+    if (std.mem.endsWith(u8, name, "_handler")) return true;
+    if (std.mem.startsWith(u8, name, "handle_")) return true;
+    return false;
+}
+
+fn checkFunctions(source: []const u8, sink: *Sink) void {
+    var sc = TokenScanner{ .src = source };
+    while (sc.next()) |tok| {
+        if (!isIdentToken(tok) or !std.mem.eql(u8, tok.text, "fn")) continue;
+        const after_fn = sc;
+        const name_tok = sc.next() orelse break;
+        if (!isIdentToken(name_tok)) {
+            // Not a declaration (e.g. `fn (...)` function-pointer type); let the
+            // outer loop continue scanning from this token.
+            sc = after_fn;
+            continue;
+        }
+        const fn_name = name_tok.text;
+
+        // Header: find the arrow/`!` fallible marker and the body opening brace.
+        var arrow = false;
+        var fallible = false;
+        var has_body = false;
+        while (sc.next()) |t| {
+            if (std.mem.eql(u8, t.text, "->")) {
+                arrow = true;
+                continue;
+            }
+            if (arrow and std.mem.eql(u8, t.text, "!")) fallible = true;
+            if (std.mem.eql(u8, t.text, "{")) {
+                has_body = true;
+                break;
+            }
+            if (std.mem.eql(u8, t.text, ";") or std.mem.eql(u8, t.text, "}")) break;
+        }
+        if (!has_body) continue;
+
+        // Body: count tokens until the matching closing brace.
+        var depth: usize = 1;
+        var try_count: usize = 0;
+        var catch_count: usize = 0;
+        var match_count: usize = 0;
+        var semicolons: usize = 0;
+        var error_uses: usize = 0;
+        var prev_was_error = false;
+        while (sc.next()) |t| {
+            if (std.mem.eql(u8, t.text, "{")) {
+                depth += 1;
+                prev_was_error = false;
+                continue;
+            }
+            if (std.mem.eql(u8, t.text, "}")) {
+                depth -= 1;
+                prev_was_error = false;
+                if (depth == 0) break;
+                continue;
+            }
+            if (std.mem.eql(u8, t.text, "try")) {
+                try_count += 1;
+            } else if (std.mem.eql(u8, t.text, "catch")) {
+                catch_count += 1;
+            } else if (std.mem.eql(u8, t.text, "match")) {
+                match_count += 1;
+            } else if (std.mem.eql(u8, t.text, ";")) {
+                semicolons += 1;
+            }
+            if (prev_was_error and std.mem.eql(u8, t.text, ".")) error_uses += 1;
+            prev_was_error = isIdentToken(t) and std.mem.eql(u8, t.text, "error");
+        }
+
+        const boundary = isBoundaryFunction(fn_name);
+        if (boundary) {
+            // L0005: boundary functions must not rely on >=3 bare `try`s.
+            if (try_count >= 3 and catch_count == 0 and match_count == 0) {
+                sink.emit(.{
+                    .code = L0005.code,
+                    .line = name_tok.line,
+                    .column = name_tok.column,
+                    .message = L0005.message,
+                });
+            }
+        } else if (fallible and try_count >= 1 and semicolons <= 2 and
+            catch_count == 0 and match_count == 0 and error_uses == 0)
+        {
+            // L0004: fallible wrapper that only forwards errors.
+            sink.emit(.{
+                .code = L0004.code,
+                .line = name_tok.line,
+                .column = name_tok.column,
+                .message = L0004.message,
+            });
+        }
     }
 }
 
@@ -598,12 +830,115 @@ test "lint: check_source line numbers and sink no-op" {
 }
 
 test "lint: rules metadata is stable" {
-    try testing.expectEqual(@as(usize, 3), RULES.len);
-    try testing.expectEqualStrings("L0007", RULES[0].code);
-    try testing.expectEqualStrings("L0008", RULES[1].code);
-    try testing.expectEqualStrings("L0009", RULES[2].code);
+    try testing.expectEqual(@as(usize, 5), RULES.len);
+    try testing.expectEqualStrings("L0004", RULES[0].code);
+    try testing.expectEqualStrings("L0005", RULES[1].code);
+    try testing.expectEqualStrings("L0007", RULES[2].code);
+    try testing.expectEqualStrings("L0008", RULES[3].code);
+    try testing.expectEqualStrings("L0009", RULES[4].code);
     for (RULES) |rule| {
         try testing.expect(rule.name.len != 0);
         try testing.expect(rule.message.len != 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// L0004 / L0005 tests (function-level error handling, spec §6.6)
+// ---------------------------------------------------------------------------
+
+fn collectSourceCodes(source: []const u8) Collector {
+    var c = Collector{};
+    var s = c.sink();
+    check_source(source, &s);
+    return c;
+}
+
+fn countCode(c: *const Collector, code: []const u8) usize {
+    var n: usize = 0;
+    for (c.items[0..c.len]) |d| {
+        if (std.mem.eql(u8, d.code, code)) n += 1;
+    }
+    return n;
+}
+
+test "lint L0004: fallible forwarding functions are flagged (4 positives)" {
+    const cases = [_][]const u8{
+        "fn forward() -> !void {\n    try work();\n}\n",
+        "pub fn load(x: i32) -> !i32 {\n    try check(x);\n    return try fetch(x);\n}\n",
+        "fn multi(\n    x: i32,\n) -> !void {\n    try do_it(x);\n}\n",
+        "fn two_tries() -> !void {\n    try a();\n    try b();\n}\n",
+    };
+    for (cases) |src| {
+        const c = collectSourceCodes(src);
+        try testing.expectEqual(@as(usize, 1), countCode(&c, "L0004"));
+    }
+    // Boundary functions are covered by L0005 instead (no L0004 duplicate).
+    const main_case = collectSourceCodes("fn main() -> !void {\n    try a();\n}\n");
+    try testing.expectEqual(@as(usize, 0), countCode(&main_case, "L0004"));
+}
+
+test "lint L0004: handling/too-many-statements/non-fallible are not flagged" {
+    const cases = [_][]const u8{
+        // catch handles the error
+        "fn handled() -> !void {\n    let x = try a() catch 0;\n}\n",
+        // match handles the error
+        "fn matched() -> !void {\n    match try a() {\n        0 => {},\n        _ => {},\n    }\n}\n",
+        // error construction is not a bare forward
+        "fn constructs() -> !void {\n    if false { return error.Failed; }\n}\n",
+        // 3 statements: beyond the <=2 wrapper threshold (no warning)
+        "fn three() -> !void {\n    try a();\n    try b();\n    try c();\n}\n",
+        // more than 3 statements: not a trivial wrapper
+        "fn busy() -> !void {\n    try a();\n    try b();\n    try c();\n    try d();\n}\n",
+        // non-fallible return type
+        "fn plain() -> void {\n    try a();\n}\n",
+        // catch in a nested block still counts as handling
+        "fn nested() -> !void {\n    if true {\n        _ = try a() catch 1;\n    }\n}\n",
+    };
+    for (cases) |src| {
+        const c = collectSourceCodes(src);
+        try testing.expectEqual(@as(usize, 0), countCode(&c, "L0004"));
+    }
+}
+
+test "lint L0005: boundary functions with >=3 unhandled try are flagged (4 positives)" {
+    const cases = [_][]const u8{
+        "fn main() -> !void {\n    try a();\n    try b();\n    try c();\n}\n",
+        "fn request_handler() -> !void {\n    try a();\n    try b();\n    try c();\n}\n",
+        "fn handle_event() -> void {\n    try a();\n    try b();\n    try c();\n    try d();\n}\n",
+        "pub fn handle_x<T>(x: T) -> !void {\n    try a(x);\n    try b(x);\n    try c(x);\n}\n",
+    };
+    for (cases) |src| {
+        const c = collectSourceCodes(src);
+        try testing.expectEqual(@as(usize, 1), countCode(&c, "L0005"));
+    }
+}
+
+test "lint L0005: fewer tries, handled errors and non-boundary functions are not flagged" {
+    const cases = [_][]const u8{
+        // only 2 tries
+        "fn main() -> !void {\n    try a();\n    try b();\n}\n",
+        // catch present
+        "fn request_handler() -> !void {\n    try a();\n    try b();\n    try c();\n    catch {}\n}\n",
+        // match present
+        "fn handle_event() -> !void {\n    try a();\n    try b();\n    try c();\n    match err { _ => {} }\n}\n",
+        // non-boundary function name
+        "fn helper() -> !void {\n    try a();\n    try b();\n    try c();\n}\n",
+        // boundary name inside a comment/string must not trigger
+        "// fn main() -> !void { try a(); try b(); try c(); }\nfn helper() -> void {}\n",
+    };
+    for (cases) |src| {
+        const c = collectSourceCodes(src);
+        try testing.expectEqual(@as(usize, 0), countCode(&c, "L0005"));
+    }
+}
+
+test "lint L0004/L0005: line/column points at the function name" {
+    const c = collectSourceCodes("\nfn main() -> !void {\n    try a();\n    try b();\n    try c();\n}\n");
+    try testing.expectEqual(@as(usize, 1), countCode(&c, "L0005"));
+    for (c.items[0..c.len]) |d| {
+        if (std.mem.eql(u8, d.code, "L0005")) {
+            try testing.expectEqual(@as(usize, 2), d.line);
+            try testing.expectEqual(@as(usize, 4), d.column);
+        }
     }
 }

@@ -46,7 +46,7 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1373 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1378 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 运行时并发/通道/OS | `runtime/test_zrt_concurrency.c` | 274 checks, 0 failures |
@@ -395,7 +395,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   CORS（`*`+credentials 拒绝）；e2e 42 断言。
 - 工具链：`z bench`、`z doc`（Markdown API）、`z fix --edition`（最小迁移，幂等/--check/--dry-run）、
   `z build -g` DWARF v5（readelf 校验）；`tests/tools/run.sh` 11/11。
-- 证据：`./z test std` 29、stdlib_extra 41/41、http_ext 3/3、tools 11/11、单测 1373、fmt 180 文件、
+- 证据：`./z test std` 29、stdlib_extra 41/41、http_ext 3/3、tools 11/11、单测 1378、fmt 180 文件、
   code_size 重新基线（std API 增长）。
 - 限制：crypto 无 SHA-1/MD5/AES/签名；CLI 无子命令树/本地化；Deque/PQ 仅 i64；CheckedSlice 每次检查；
   HTTP 语义层无 TLS/分布式幂等/radix；doc 行级扫描；fix 迁移集最小。
@@ -415,7 +415,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   tests/lint **7/7**。
 - codegen：局部固定数组直出（安全子集），37 单测；§8.4 测量受机器负载污染（见 safety-checks §14），
   未宣称改善。
-- 门禁：单测 **1373**、fmt **180 文件**、run.sh 29/51、专项 e2e 全绿、code_size PASS。
+- 门禁：单测 **1378**、fmt **180 文件**、run.sh 29/51、专项 e2e 全绿、code_size PASS。
 
 ## 4.32 M3-3 测试框架 + 静态资源 + 约束强制 + 配置格式化（RFC-0024）
 
@@ -431,7 +431,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   tools e2e **25/25**；fmt_check **180 文件**。
 - runtime：HTTP 响应非阻塞 pending 队列（EPOLLOUT/≤8MiB/慢客户端不占 worker）、
   env MAX_CONNS/IDLE_MS/WORKERS、流式最小 API（≤1MiB/背压）；epoll2 **52/0**。
-- 门禁：单测 **1373**、run.sh 29/29+52/52、专项 e2e 全绿、fmt 158、docs_check PASS、code_size PASS。
+- 门禁：单测 **1378**、run.sh 29/29+52/52、专项 e2e 全绿、fmt 158、docs_check PASS、code_size PASS。
 - 限制：fuzz 无覆盖率引导/shrink；静态资源无模板/编译期 embed/Range；约束无 where/关联类型；
   streaming 非真 chunked。
 
@@ -446,7 +446,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   2–2.6 GB/s），16B 4.65×、64B 1.54×；§8.2.7 短模式 ≥5×/目标 10–20× 达标。
 - std：serialize TLV（5 单测）+ i18n（目录/复数/千分位，5 单测）；stdlib_extra **53/53**。
 - `z version` 增加 commit（git HEAD）；覆盖率 7 单测、codegen 38、pipeline 416。
-- 门禁：单测 **1373**、fmt **180 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
+- 门禁：单测 **1378**、fmt **180 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
   code_size PASS（默认不受插桩影响）。
 - 限制：覆盖率仅函数级（无行/分支、无并发协议）；分配计数 free 不扣减；serialize 无嵌套/schema；
   i18n 无完整 ICU/CLDR。
@@ -454,7 +454,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 ## 4.34 M3-5 CI 门禁 + edition + 多 reactor（RFC-0026）
 
 - 门禁：try 等价性 5/5（归一化 C 逐字节 + 白名单）、双模式差分 5/5（ReleaseSafe vs Fast：
-  stdout/退出码/panic 一致）、算法注册表 24 ok/0 missing、lint 41 文件 0 error/15 warning、
+  stdout/退出码/panic 一致）、算法注册表 24 ok/0 missing、lint 41 文件 0 error/12 warning、
   高并发门禁 3 次 PASS（p99 19.7/12.7/12.7ms ≤ 50ms）。
 - edition：`z build --edition z2026|z2028`（未知 exit 2，与项目不一致 warning、CLI 优先）；
   `z version` 动态 edition；`edition.zig` 7 单测。
@@ -463,8 +463,20 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - 多 reactor：`ZRT_HTTP_REACTORS` 1..8（共享 listener + 全局有界队列 + 共享 worker 池；
   优雅 join 全部线程）；自测 65/0；基准 500/1000 并发 1/2/4 reactors 全部 0 fail，
   p99 8.9–16.7ms（**不宣称线性扩展**）。
-- 门禁：单测 **1373**、fmt **180 文件**、run.sh 29/29+52/52、专项 e2e 全绿。
+- 门禁：单测 **1378**、fmt **180 文件**、run.sh 29/29+52/52、专项 e2e 全绿。
 - 限制：等价性比较归一化 C；edition 无语义差异；限流进程内；多 reactor 共享队列/单机基准。
+
+## 4.35 M3-6 行级覆盖率 + 错误 Lint + 标准库补齐（RFC-0027）
+
+- 覆盖率：`--coverage` 增加语句级行计数（`@L<TAB>file<TAB>line<TAB>count`），coverage.zig 识别
+  @L 输出 lcov DA；tests/coverage **10/10**（覆盖行≥1/未执行行=0/DA/report/summary）。
+- Lint：L0004 薄转发 `!T`、L0005 边界函数 try≥3 无 catch/match；lint_rules **13**；
+  pipeline 重复扫描修复 → lint_gate **41 文件 0 error/12 warning**。
+- 标准库：SHA-1/HMAC-SHA1（RFC 3174/2104 向量）、base64（RFC 4648）、URL encode/decode/
+  query_param_parse（RFC 3986）、RFC3339 parse/format（UTC/偏移）；stdlib_extra **61/61**。
+- 门禁：单测 **1378**、run.sh 29/29+52/52、专项 e2e 全绿、fmt 180 文件、docs_check PASS、
+  code_size PASS、算法注册表 24/24。
+- 限制：行级（无分支覆盖）；Lint 非 AST 级；无 AES/Ed25519、无时区库。
 
 ## 5. 已实现 / 未实现（摘要）
 

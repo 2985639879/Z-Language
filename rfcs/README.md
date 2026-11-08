@@ -36,6 +36,7 @@
 | [0024](rfc-0024-testing-frontend-constraints.md) | fuzz/diff/fixture + std.frontend + 约束强制 + 配置格式化 + 非阻塞响应 | 已实现 | M3-3 |
 | [0025](rfc-0025-coverage-alloc-baseline.md) | 覆盖率 + 分配门禁 + Zig 基线 + serialize/i18n + version commit | 已实现 | M3-4 |
 | [0026](rfc-0026-ci-gates-edition-multireactor.md) | CI 门禁补齐（等价/双模式/注册表/Lint/高并发）+ edition + 多 reactor | 已实现 | M3-5 |
+| [0027](rfc-0027-line-coverage-error-lint-stdlib.md) | 行级覆盖率 + §6.6 错误 Lint + SHA-1/Base64/URL/RFC3339 | 已实现 | M3-6 |
 | 0003 | 错误 payload | 提案（未实现，M3） | — |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。

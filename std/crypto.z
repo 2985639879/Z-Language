@@ -917,3 +917,786 @@ fn test_crypto_secure_random() -> !void {
     };
     return error.crypto_test_failed;
 }
+
+// ---------------------------------------------------------------------------
+// M3-6：SHA-1（RFC 3174）/ HMAC-SHA1（RFC 2104）/ base64（RFC 4648）
+// ---------------------------------------------------------------------------
+
+pub const CRYPTO_SHA1_LEN: usize = 20;
+pub const CRYPTO_SHA1_HEX_LEN: usize = 40;
+
+fn crypto_rotl(x: u32, n: u32) -> u32 {
+    let v = (((x as u64) << n) |((x as u64) >>(32 - n))) & 0xFFFFFFFF;
+    return v as u32;
+}
+
+fn crypto_add5(a: u32, b: u32, c: u32, d: u32, e: u32) -> u32 {
+    let v = ((a as u64) + (b as u64) + (c as u64) + (d as u64) + (e as u64)) & 0xFFFFFFFF;
+    return v as u32;
+}
+
+fn crypto_sha1_compress(state: *mut u32, block: *mut u8) -> void {
+    var st: *mut u32 = state;
+    let blk: *mut u8 = block;
+    var w: [80]u32 = [80]u32{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var i: usize = 0;
+    while (i < 16) {
+        let b0 = crypto_u8_at(blk, i * 4) as u32;
+        let b1 = crypto_u8_at(blk, i * 4 + 1) as u32;
+        let b2 = crypto_u8_at(blk, i * 4 + 2) as u32;
+        let b3 = crypto_u8_at(blk, i * 4 + 3) as u32;
+        w[i] = (b0 << 24)| (b1 << 16) |(b2 << 8)| b3;
+        i += 1;
+    }
+    while (i < 80) {
+        w[i] = crypto_rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        i += 1;
+    }
+    var a = *(st);
+    var b = *(st + 1);
+    var c = *(st + 2);
+    var d = *(st + 3);
+    var e = *(st + 4);
+    i = 0;
+    while (i < 80) {
+        var f: u32 = 0;
+        var k: u32 = 0;
+        if (i < 20) {
+            f = (b & c) |((b ^ 0xFFFFFFFF) & d);
+            k = 0x5A827999;
+        } else if (i < 40) {
+            f = b ^ c ^ d;
+            k = 0x6ED9EBA1;
+        } else if (i < 60) {
+            f = (b & c)| (b & d) |(c & d);
+            k = 0x8F1BBCDC;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xCA62C1D6;
+        }
+        let tmp = crypto_add5(crypto_rotl(a, 5), f, e, k, w[i]);
+        e = d;
+        d = c;
+        c = crypto_rotl(b, 30);
+        b = a;
+        a = tmp;
+        i += 1;
+    }
+    * (st) = crypto_add2(*(st), a);
+    * (st + 1) = crypto_add2(*(st + 1), b);
+    * (st + 2) = crypto_add2(*(st + 2), c);
+    * (st + 3) = crypto_add2(*(st + 3), d);
+    * (st + 4) = crypto_add2(*(st + 4), e);
+}
+
+fn crypto_sha1_raw(bytes: str, out: *mut u8) -> void {
+    let n = @len(bytes);
+    let block_total = (n + 9 + 63) / 64;
+    let total = block_total * 64;
+    let raw = @alloc(total) catch| e | {
+        crypto_oom()
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    var i: usize = 0;
+    while (i < n) {
+        *(buf + i) = bytes[i];
+        i += 1;
+    }
+    * (buf + n) = 0x80;
+    i = n + 1;
+    while (i < total) {
+        *(buf + i) = 0;
+        i += 1;
+    }
+    let bit_len = (n as u64) * 8;
+    var j: usize = 0;
+    while (j < 8) {
+        *(buf + total - 1 - j) = ((bit_len >>(j * 8)) & 0xFF) as u8;
+        j += 1;
+    }
+    var state: [5]u32 = [5]u32{ 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0 };
+    var b: usize = 0;
+    while (b < block_total) {
+        crypto_sha1_compress((&mut state[0]) as *mut u32, buf + b * 64);
+        b += 1;
+    }
+    var o: *mut u8 = out;
+    var si: usize = 0;
+    while (si < 5) {
+        let v = state[si];
+        * (o + si * 4) = ((v >> 24) & 0xFF) as u8;
+        * (o + si * 4 + 1) = ((v >> 16) & 0xFF) as u8;
+        * (o + si * 4 + 2) = ((v >> 8) & 0xFF) as u8;
+        * (o + si * 4 + 3) = (v & 0xFF) as u8;
+        si += 1;
+    }
+    @free(raw, total);
+}
+
+/// SHA-1（RFC 3174）：写 20 字节摘要到 out。
+pub fn crypto_sha1(bytes: str, out: *mut u8) -> void {
+    crypto_sha1_raw(bytes, out);
+}
+
+/// SHA-1 hex 形式写入 buf（cap ≥ 40；不足返回 0）。
+pub fn crypto_sha1_hex(bytes: str, buf: *mut u8, cap: usize) -> usize {
+    if (cap < CRYPTO_SHA1_HEX_LEN) {
+        return 0;
+    }
+    var digest: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    crypto_sha1_raw(bytes, (&mut digest[0]) as *mut u8);
+    return crypto_hex_encode((&mut digest[0]) as *mut u8, 20, buf, cap);
+}
+
+/// HMAC-SHA1（RFC 2104，块大小 64）：写 20 字节到 out。
+pub fn crypto_hmac_sha1(key: str, msg: str, out: *mut u8) -> void {
+    var kbuf: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let klen = @len(key);
+    if (klen > 64) {
+        crypto_sha1_raw(key, (&mut kbuf[0]) as *mut u8);
+    } else {
+        var i: usize = 0;
+        while (i < klen) {
+            kbuf[i] = key[i];
+            i += 1;
+        }
+    }
+    let mlen = @len(msg);
+    let iraw = @alloc(64 + mlen + 1) catch |e| {
+        crypto_oom()
+    };
+    var ibuf: *mut u8 = iraw as *mut u8;
+    var i: usize = 0;
+    while (i < 64) {
+        *(ibuf + i) = kbuf[i] ^ 0x36;
+        i += 1;
+    }
+    i = 0;
+    while (i < mlen) {
+        *(ibuf + 64 + i) = msg[i];
+        i += 1;
+    }
+    var inner: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    crypto_sha1_raw(obs_rt.zrt_str_make(ibuf, 64 + mlen), (&mut inner[0]) as *mut u8);
+    @free(iraw, 64 + mlen + 1);
+    let oraw = @alloc(84) catch |e| {
+        crypto_oom()
+    };
+    var obuf: *mut u8 = oraw as *mut u8;
+    i = 0;
+    while (i < 64) {
+        *(obuf + i) = kbuf[i] ^ 0x5C;
+        i += 1;
+    }
+    i = 0;
+    while (i < 20) {
+        *(obuf + 64 + i) = inner[i];
+        i += 1;
+    }
+    crypto_sha1_raw(obs_rt.zrt_str_make(obuf, 84), out);
+    @free(oraw, 84);
+}
+
+/// HMAC-SHA1 hex（cap ≥ 40；不足返回 0）。
+pub fn crypto_hmac_sha1_hex(key: str, msg: str, buf: *mut u8, cap: usize) -> usize {
+    if (cap < 40) {
+        return 0;
+    }
+    var digest: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    crypto_hmac_sha1(key, msg, (&mut digest[0]) as *mut u8);
+    return crypto_hex_encode((&mut digest[0]) as *mut u8, 20, buf, cap);
+}
+
+fn crypto_b64_char(v: u8) -> u8 {
+    if (v < 26) {
+        return 65 + v;
+    }
+    if (v < 52) {
+        return 97 + (v - 26);
+    }
+    if (v < 62) {
+        return 48 + (v - 52);
+    }
+    if (v == 62) {
+        return 43;
+    }
+    return 47;
+}
+
+fn crypto_b64_val(c: u8) -> i32 {
+    if (c >= 65 and c <= 90) {
+        return (c - 65) as i32;
+    }
+    if (c >= 97 and c <= 122) {
+        return (c - 97 + 26) as i32;
+    }
+    if (c >= 48 and c <= 57) {
+        return (c - 48 + 52) as i32;
+    }
+    if (c == 43) {
+        return 62;
+    }
+    if (c == 47) {
+        return 63;
+    }
+    return -1;
+}
+
+/// base64 编码（RFC 4648 标准字母表 + '=' padding）写入 buf；返回长度
+/// （cap 不足 → 0，不写部分输出）。
+pub fn crypto_base64_encode(data: str, buf: *mut u8, cap: usize) -> usize {
+    let n = @len(data);
+    let need = (n + 2) / 3 * 4;
+    if (cap < need) {
+        return 0;
+    }
+    var out: *mut u8 = buf;
+    var i: usize = 0;
+    var o: usize = 0;
+    while (i + 2 < n) {
+        let b0 = data[i];
+        let b1 = data[i + 1];
+        let b2 = data[i + 2];
+        * (out + o) = crypto_b64_char(b0 >> 2);
+        * (out + o + 1) = crypto_b64_char(((b0 & 3) << 4) |(b1 >> 4));
+        * (out + o + 2) = crypto_b64_char(((b1 & 15) << 2)| (b2 >> 6));
+        * (out + o + 3) = crypto_b64_char(b2 & 63);
+        i += 3;
+        o += 4;
+    }
+    let rem = n - i;
+    if (rem == 1) {
+        let b0 = data[i];
+        * (out + o) = crypto_b64_char(b0 >> 2);
+        * (out + o + 1) = crypto_b64_char((b0 & 3) << 4);
+        * (out + o + 2) = 61;
+        * (out + o + 3) = 61;
+        o += 4;
+    } else if (rem == 2) {
+        let b0 = data[i];
+        let b1 = data[i + 1];
+        * (out + o) = crypto_b64_char(b0 >> 2);
+        * (out + o + 1) = crypto_b64_char(((b0 & 3) << 4) |(b1 >> 4));
+        * (out + o + 2) = crypto_b64_char((b1 & 15) << 2);
+        * (out + o + 3) = 61;
+        o += 4;
+    }
+    return o;
+}
+
+/// base64 解码（严格 RFC 4648：长度 %4、padding 位置、非法字符 → error.invalid；
+/// cap 不足 → error.invalid）。返回写入字节数。
+pub fn crypto_base64_decode(text: str, buf: *mut u8, cap: usize) -> CryptoError!usize {
+    let n = @len(text);
+    if (n == 0 or n % 4 != 0) {
+        return error.invalid;
+    }
+    var pad: usize = 0;
+    if (text[n - 1] == 61) {
+        pad += 1;
+    }
+    if (pad > 0 and text[n - 2] == 61) {
+        pad += 1;
+    }
+    var chk: usize = 0;
+    while (chk < n - pad) {
+        if (crypto_b64_val(text[chk]) < 0) {
+            return error.invalid;
+        }
+        chk += 1;
+    }
+    var outn = n / 4 * 3 - pad;
+    if (outn > cap) {
+        return error.invalid;
+    }
+    var out: *mut u8 = buf;
+    var i: usize = 0;
+    var o: usize = 0;
+    while (i < n) {
+        let q0 = crypto_b64_val(text[i]);
+        let q1 = crypto_b64_val(text[i + 1]);
+        * (out + o) = ((q0 << 2)| (q1 >> 4)) as u8;
+        o += 1;
+        if (text[i + 2] != 61) {
+            let q2 = crypto_b64_val(text[i + 2]);
+            * (out + o) = (((q1 & 15) << 4) |(q2 >> 2)) as u8;
+            o += 1;
+            if (text[i + 3] != 61) {
+                let q3 = crypto_b64_val(text[i + 3]);
+                * (out + o) = (((q2 & 3) << 6)| q3) as u8;
+                o += 1;
+            }
+        }
+        i += 4;
+    }
+    return o;
+}
+
+#[test]
+fn test_crypto_sha1_vectors() -> !void {
+    var buf: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let n0 = crypto_sha1_hex("", (&mut buf[0]) as *mut u8, 64);
+    if (text.eql(obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, n0),
+        "da39a3ee5e6b4b0d3255bfef95601890afd80709")) {
+    } else {
+        return error.crypto_test_failed;
+    }
+    let n1 = crypto_sha1_hex("abc", (&mut buf[0]) as *mut u8, 64);
+    if (text.eql(obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, n1),
+        "a9993e364706816aba3e25717850c26c9cd0d89d")) {
+    } else {
+        return error.crypto_test_failed;
+    }
+    let n2 = crypto_sha1_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", (&mut buf
+        [0]) as *mut u8, 64);
+    if (text.eql(obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, n2),
+        "84983e441c3bd26ebaae4aa1f95129e5e54670f1")) {
+    } else {
+        return error.crypto_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_crypto_hmac_sha1_vectors() -> !void {
+    var buf: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let key1 = "\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b";
+    let n1 = crypto_hmac_sha1_hex(key1, "Hi There", (&mut buf[0]) as *mut u8, 64);
+    if (text.eql(obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, n1),
+        "b617318655057264e28bc0b6fb378c8ef146be00")) {
+    } else {
+        return error.crypto_test_failed;
+    }
+    let n2 = crypto_hmac_sha1_hex("Jefe", "what do ya want for nothing?", (&mut buf[0]) as *mut u8,
+        64);
+    if (text.eql(obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, n2),
+        "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79")) {
+    } else {
+        return error.crypto_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_crypto_base64() -> !void {
+    var buf: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let n = crypto_base64_encode("hi", (&mut buf[0]) as *mut u8, 64);
+    if (n != 4 or text.eql(obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, n), "aGk=") == false) {
+        return error.crypto_test_failed;
+    }
+    var raw: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    let rn = crypto_base64_decode("aGk=", (&mut raw[0]) as *mut u8, 16) catch |e| {
+        return error.crypto_test_failed;
+    };
+    if (rn != 2 or raw[0] != 104 or raw[1] != 105) {
+        return error.crypto_test_failed;
+    }
+    crypto_base64_decode("aGk", (&mut raw[0]) as *mut u8, 16) catch |e| {
+        return;
+    };
+    return error.crypto_test_failed;
+}

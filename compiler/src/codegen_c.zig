@@ -230,6 +230,11 @@ fn isizeTy() Ty {
 
 const Buf = std.ArrayList(u8);
 
+const CovLine = struct {
+    path: []const u8,
+    line: u32,
+};
+
 const ParamC = struct {
     name: []const u8,
     cname: []const u8,
@@ -477,6 +482,8 @@ const Self = struct {
     /// M3-4: coverage-instrumented functions (sorted by C name) and index map.
     cov_fns: std.ArrayList(*FnInfo),
     cov_index: std.StringHashMap(u32),
+    cov_lines: std.ArrayList(CovLine),
+    cov_line_index: std.StringHashMap(u32),
     cov_emitted: bool = false,
     /// §8.4.3.3: duplicate-check dedupe cache, cleared per statement/basic
     /// block. Key: "<base-text>|<index-text>" -> C temp holding the checked index.
@@ -569,6 +576,8 @@ const Self = struct {
             .stats = opts.stats,
             .cov_fns = std.ArrayList(*FnInfo).init(alloc),
             .cov_index = std.StringHashMap(u32).init(alloc),
+            .cov_lines = std.ArrayList(CovLine).init(alloc),
+            .cov_line_index = std.StringHashMap(u32).init(alloc),
             .virtual_ranges = std.StringHashMap(Range).init(alloc),
             .dyn_done = std.StringHashMap(void).init(alloc),
             .dyn_slots = std.StringHashMap([]SlotInfo).init(alloc),
@@ -3580,6 +3589,124 @@ const Self = struct {
 
     // -- M3-4 §19.1/§19.2: per-function coverage instrumentation ----------------
 
+    // M3-6: collect executable statement spans per (file,line), stable sorted.
+    fn addCovLine(self: *Self, path: []const u8, ln: u32) !void {
+        if (ln == 0) return;
+        const key = try self.fmt("{s}\x00{d}", .{ path, ln });
+        if (self.cov_line_index.contains(key)) return;
+        try self.cov_line_index.put(key, 0);
+        try self.cov_lines.append(.{ .path = path, .line = ln });
+    }
+
+    fn collectCovBlock(self: *Self, b: *const ast.Block, path: []const u8) anyerror!void {
+        for (b.stmts) |st| try self.collectCovStmt(st, path);
+        if (b.tail) |t| try self.collectCovExpr(t, path);
+    }
+
+    fn collectCovStmt(self: *Self, st: *const ast.Stmt, path: []const u8) anyerror!void {
+        switch (st.*) {
+            .let_decl => |x| if (x.init) |i| try self.collectCovExpr(i, path),
+            .expr_stmt => |x| {
+                try self.addCovLine(path, ast.stmtSpan(st).line);
+                try self.collectCovExpr(x.expr, path);
+            },
+            .assign => |x| {
+                try self.addCovLine(path, ast.stmtSpan(st).line);
+                try self.collectCovExpr(x.target, path);
+                try self.collectCovExpr(x.value, path);
+            },
+            .return_stmt => |x| {
+                try self.addCovLine(path, ast.stmtSpan(st).line);
+                if (x.value) |v| try self.collectCovExpr(v, path);
+            },
+            .break_stmt, .continue_stmt => try self.addCovLine(path, ast.stmtSpan(st).line),
+            .defer_stmt => |x| {
+                try self.addCovLine(path, ast.stmtSpan(st).line);
+                try self.collectCovStmt(x.body, path);
+            },
+            .while_stmt => |x| {
+                try self.addCovLine(path, ast.stmtSpan(st).line);
+                try self.collectCovExpr(x.cond, path);
+                try self.collectCovBlock(x.body, path);
+            },
+            .for_stmt => |x| {
+                try self.addCovLine(path, ast.stmtSpan(st).line);
+                try self.collectCovExpr(x.iter, path);
+                try self.collectCovBlock(x.body, path);
+            },
+            .block_stmt => |x| try self.collectCovBlock(x.block, path),
+            .spawn_stmt => |x| {
+                try self.addCovLine(path, ast.stmtSpan(st).line);
+                try self.collectCovExpr(x.callee, path);
+            },
+        }
+    }
+
+    fn collectCovExpr(self: *Self, e: *const ast.Expr, path: []const u8) anyerror!void {
+        switch (e.*) {
+            .ident, .self_ref, .int_lit, .float_lit, .string_lit, .char_lit, .bool_lit, .null_lit => {},
+            .call => |x| {
+                try self.collectCovExpr(x.callee, path);
+                for (x.args) |a| try self.collectCovExpr(a, path);
+            },
+            .binary => |x| {
+                try self.collectCovExpr(x.lhs, path);
+                try self.collectCovExpr(x.rhs, path);
+            },
+            .unary => |x| try self.collectCovExpr(x.operand, path),
+            .cast => |x| try self.collectCovExpr(x.operand, path),
+            .field => |x| try self.collectCovExpr(x.obj, path),
+            .index => |x| {
+                try self.collectCovExpr(x.obj, path);
+                try self.collectCovExpr(x.index, path);
+            },
+            .slice_expr => |x| {
+                try self.collectCovExpr(x.obj, path);
+                if (x.start) |v| try self.collectCovExpr(v, path);
+                if (x.end) |v| try self.collectCovExpr(v, path);
+            },
+            .try_expr => |x| try self.collectCovExpr(x.operand, path),
+            .try_block => |x| try self.collectCovBlock(x.block, path),
+            .catch_expr => |x| {
+                try self.collectCovExpr(x.operand, path);
+                try self.collectCovExpr(x.handler, path);
+            },
+            .orelse_expr => |x| {
+                try self.collectCovExpr(x.operand, path);
+                try self.collectCovExpr(x.fallback, path);
+            },
+            .unwrap => |x| try self.collectCovExpr(x.operand, path),
+            .enum_lit => |x| if (x.payload) |p| try self.collectCovExpr(p, path),
+            .struct_init => |x| for (x.fields) |f| try self.collectCovExpr(f.value, path),
+            .array_lit => |x| for (x.elems) |el| try self.collectCovExpr(el, path),
+            .builtin => |x| for (x.args) |a| try self.collectCovExpr(a, path),
+            .if_expr => |x| {
+                for (x.branches) |br| {
+                    try self.collectCovExpr(br.cond, path);
+                    try self.collectCovBlock(br.then, path);
+                }
+                if (x.else_block) |eb| try self.collectCovBlock(eb, path);
+            },
+            .match_expr => |x| {
+                try self.collectCovExpr(x.subject, path);
+                for (x.arms) |arm| try self.collectCovBlock(arm.body, path);
+            },
+            .block => |b| try self.collectCovBlock(b, path),
+            .unsafe_block => |x| try self.collectCovBlock(x.block, path),
+            .scope_block => |x| try self.collectCovBlock(x.body, path),
+        }
+    }
+
+    fn collectCovLinesForFn(self: *Self, f: *FnInfo) anyerror!void {
+        const body = f.decl.body orelse return;
+        try self.collectCovBlock(body, f.module_path);
+    }
+
+    fn covLineOf(self: *Self, path: []const u8, ln: u32) ?u32 {
+        const key = self.fmt("{s}\x00{d}", .{ path, ln }) catch return null;
+        return self.cov_line_index.get(key);
+    }
+
     fn emitCoverageDecls(self: *Self) !void {
         if (self.cov_fns.items.len == 0) return;
         std.mem.sort(*FnInfo, self.cov_fns.items, {}, struct {
@@ -3592,6 +3719,19 @@ const Self = struct {
         const n = self.cov_fns.items.len;
         // Assign indices after stable sort (c_name is unique).
         for (self.cov_fns.items, 0..) |f, i| try self.cov_index.put(f.c_name, @intCast(i));
+        // M3-6: collect executable statement lines (file,line), dedup+stable sort.
+        for (self.cov_fns.items) |f| try self.collectCovLinesForFn(f);
+        std.mem.sort(CovLine, self.cov_lines.items, {}, struct {
+            fn lt(_: void, a: CovLine, b: CovLine) bool {
+                if (!std.mem.eql(u8, a.path, b.path)) return std.mem.lessThan(u8, a.path, b.path);
+                return a.line < b.line;
+            }
+        }.lt);
+        const nl = self.cov_lines.items.len;
+        for (self.cov_lines.items, 0..) |cl, i| {
+            const key = try self.fmt("{s}\x00{d}", .{ cl.path, cl.line });
+            try self.cov_line_index.put(key, @intCast(i));
+        }
         try w.print("/* ---- coverage (M3-4): {d} Z functions ---- */\n", .{n});
         try w.print("static uint32_t z_cov_counts[{d}];\n", .{n});
         try w.writeAll("static const struct { const char *name; const char *file; int line; } z_cov_functions[] = {\n");
@@ -3601,6 +3741,14 @@ const Self = struct {
             try w.print("  {{ {s}, {s}, {d} }},\n", .{ cname_lit, path_lit, f.decl.span.line });
         }
         try w.writeAll("};\n");
+        // M3-6 line counters/table (file,line), stable sorted.
+        try w.print("static uint32_t z_cov_lines[{d}];\n", .{nl});
+        try w.writeAll("static const struct { const char *file; int line; } z_cov_lines_table[] = {\n");
+        for (self.cov_lines.items) |cl| {
+            const path_lit = try self.cStringLiteral(cl.path);
+            try w.print("  {{ {s}, {d} }},\n", .{ path_lit, cl.line });
+        }
+        try w.writeAll("};\n");
         try w.writeAll("static void z_cov_dump(void) {\n");
         try w.writeAll("  const char *z_cp = getenv(\"Z_COVERAGE_FILE\");\n");
         try w.writeAll("  if (z_cp == 0 || *z_cp == 0) z_cp = \"z-cov.txt\";\n");
@@ -3608,6 +3756,9 @@ const Self = struct {
         try w.writeAll("  if (z_cf == 0) return;\n");
         try w.print("  for (size_t z_i = 0; z_i < {d}; z_i++) {{\n", .{n});
         try w.writeAll("    fprintf(z_cf, \"%s\\t%u\\t%s\\t%d\\n\", z_cov_functions[z_i].name, z_cov_counts[z_i], z_cov_functions[z_i].file, z_cov_functions[z_i].line);\n");
+        try w.writeAll("  }\n");
+        try w.print("  for (size_t z_i = 0; z_i < {d}; z_i++) {{\n", .{nl});
+        try w.writeAll("    fprintf(z_cf, \"@L\\t%s\\t%d\\t%u\\n\", z_cov_lines_table[z_i].file, z_cov_lines_table[z_i].line, z_cov_lines[z_i]);\n");
         try w.writeAll("  }\n");
         try w.writeAll("  fclose(z_cf);\n}\n");
         try self.globals.append(try self.alloc.dupe(u8, g.items));
@@ -6313,7 +6464,13 @@ const Self = struct {
     fn stmt(self: *Self, buf: *Buf, s: *const ast.Stmt, auto_try: bool) anyerror!void {
         // §8.4.3.3: duplicate-check dedupe is scoped to one straight-line block.
         self.check_cache.clearRetainingCapacity();
-        try self.emitLineDirective(buf, ast.stmtSpan(s).line);
+        const z_ln = ast.stmtSpan(s).line;
+        try self.emitLineDirective(buf, z_ln);
+        if (self.opts.coverage) {
+            if (self.covLineOf(self.cur_module_path, z_ln)) |cov_li| {
+                try self.line(buf, "z_cov_lines[{d}]++;", .{cov_li});
+            }
+        }
         switch (s.*) {
             .spawn_stmt => |x| try self.spawnStmt(buf, x),
             .let_decl => |x| {
@@ -11030,6 +11187,10 @@ test "codegen: M3-4 coverage — instrumented counters/table sorted, default off
     try std.testing.expect(std.mem.indexOf(u8, c, "z_cov_functions[]") != null);
     try std.testing.expect(std.mem.indexOf(u8, c, "Z_COVERAGE_FILE") != null);
     try std.testing.expect(std.mem.indexOf(u8, c, "z_cov_counts[") != null);
+    // M3-6: line counters + stable (file,line) table + @L dump record.
+    try std.testing.expect(std.mem.indexOf(u8, c, "z_cov_lines[") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "z_cov_lines_table[]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "@L\\t%s\\t%d\\t%u") != null);
     // stable sorted table by c_name: z_main, z_never, z_unused? only these 3.
     const main_pos = std.mem.indexOf(u8, c, "\"z_main\"").?;
     const never_pos = std.mem.indexOf(u8, c, "\"z_never\"").?;
@@ -11041,5 +11202,6 @@ test "codegen: M3-4 coverage — instrumented counters/table sorted, default off
     // default path stays untouched
     const plain = try t.emitProgram(file);
     try std.testing.expect(std.mem.indexOf(u8, plain, "z_cov_counts") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "z_cov_lines") == null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "Z_COVERAGE_FILE") == null);
 }

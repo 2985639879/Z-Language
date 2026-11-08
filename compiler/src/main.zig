@@ -279,6 +279,16 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                 bench = true;
             } else if (std.mem.eql(u8, a, "--coverage")) {
                 coverage_on = true;
+            } else if (std.mem.eql(u8, a, "--edition")) {
+                ai += 1;
+                if (ai >= rest.len) {
+                    try stderr.writeAll("z test: --edition requires a name (z2026|z2028)\n");
+                    return 2;
+                }
+                _ = edition_mod.parse(rest[ai]) catch {
+                    try stderr.print("z test: unknown edition '{s}'; known: {s}\n", .{ rest[ai], try edition_mod.knownEditionsText(alloc) });
+                    return 2;
+                };
             } else if (std.mem.eql(u8, a, "--fuzz")) {
                 fuzz = true;
             } else if (std.mem.eql(u8, a, "--diff")) {

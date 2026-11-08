@@ -962,5 +962,359 @@ fn main() -> !void {
         "missing.key") and i18n_pen == 8 and i18n_pen2 == 10 and i18n_pzh == 6 and i18n_th2 == 9);
     io.newline();
 
+    // M3-6：SHA-1/HMAC/base64、URL 编解码、RFC3339。
+    var m36_sha: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let m36_sn = crypto.crypto_sha1_hex("abc", (&mut m36_sha[0]) as *mut u8, 64);
+    io.print("sha1_abc=");
+    io.println(obs_rt.zrt_str_make((&mut m36_sha[0]) as *mut u8, m36_sn));
+    var m36_hm: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let m36_hn = crypto.crypto_hmac_sha1_hex("Jefe", "what do ya want for nothing?", (&mut m36_hm
+        [0]) as *mut u8, 64);
+    io.print("hmac_sha1_ok=");
+    io.print_bool(text.eql(obs_rt.zrt_str_make((&mut m36_hm[0]) as *mut u8, m36_hn),
+        "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"));
+    io.newline();
+    var m36_b64b: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    let m36_b64n = crypto.crypto_base64_encode("hi", (&mut m36_b64b[0]) as *mut u8, 16);
+    io.print("b64_crypto=");
+    io.println(obs_rt.zrt_str_make((&mut m36_b64b[0]) as *mut u8, m36_b64n));
+    var m36_raw: [8]u8 = [8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    let m36_rn = crypto.crypto_base64_decode("aGk=", (&mut m36_raw[0]) as *mut u8, 8) catch |e| {
+        io.println("base64_decode_failed");
+        return;
+    };
+    io.print("sha1_hmac_b64_ok=");
+    io.print_bool(text.eql(obs_rt.zrt_str_make((&mut m36_sha[0]) as *mut u8, m36_sn),
+        "a9993e364706816aba3e25717850c26c9cd0d89d") and text.eql(obs_rt.zrt_str_make((&mut m36_b64b[
+        0]) as *mut u8, m36_b64n), "aGk=") and m36_rn == 2);
+    io.newline();
+
+    var m36_ue: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let m36_en = encoding.url_encode("a b&c", (&mut m36_ue[0]) as *mut u8, 64);
+    io.print("url_encode=");
+    io.println(obs_rt.zrt_str_make((&mut m36_ue[0]) as *mut u8, m36_en));
+    var m36_ud: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let m36_dn = encoding.url_decode(obs_rt.zrt_str_make((&mut m36_ue[0]) as *mut u8, m36_en), (
+        &mut m36_ud[0]) as *mut u8, 64) catch |e| {
+        io.println("url_decode_failed");
+        return;
+    };
+    let m36_qv = encoding.query_param_parse("a=1&b=2", "b", (&mut m36_ud[0]) as *mut u8, 64);
+    var m36_qok = false;
+    if (m36_qv) |_| {
+        m36_qok = true;
+    }
+    io.print("url_ok=");
+    io.print_bool(text.eql(obs_rt.zrt_str_make((&mut m36_ue[0]) as *mut u8, m36_en), "a%20b%26c")
+        and m36_dn == 5 and m36_qok);
+    io.newline();
+
+    let m36_epoch = time.time_parse_rfc3339("2023-11-15T06:13:20+08:00");
+    var m36_tbuf: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let m36_tn = time.time_format_rfc3339(1700000000, (&mut m36_tbuf[0]) as *mut u8, 32);
+    io.print("rfc3339=");
+    io.println(obs_rt.zrt_str_make((&mut m36_tbuf[0]) as *mut u8, m36_tn));
+    io.print("rfc3339_ok=");
+    if (m36_epoch) |m36_ev| {
+        io.print_bool(m36_ev == 1700000000 and text.eql(obs_rt.zrt_str_make((&mut m36_tbuf[0])
+            as *mut u8, m36_tn), "2023-11-14T22:13:20Z"));
+    } else {
+        io.print_bool(false);
+    }
+    io.newline();
+
     io.println("stdlib_extra_ok");
 }

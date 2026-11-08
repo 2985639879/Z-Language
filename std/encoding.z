@@ -232,3 +232,479 @@ fn test_encoding_roundtrip() -> !void {
     }
     return;
 }
+
+// ---------------------------------------------------------------------------
+// M3-6：URL 编码/解码 / query 解析（RFC 3986 最小版）
+// ---------------------------------------------------------------------------
+
+fn enc_is_unreserved(c: u8) -> bool {
+    if (c >= 65 and c <= 90) {
+        return true;
+    }
+    if (c >= 97 and c <= 122) {
+        return true;
+    }
+    if (c >= 48 and c <= 57) {
+        return true;
+    }
+    if (c == 45 or c == 95 or c == 46 or c == 126) {
+        return true;
+    }
+    return false;
+}
+
+fn enc_hex_upper(c: u8) -> u8 {
+    if (c >= 97 and c <= 102) {
+        return c - 32;
+    }
+    return c;
+}
+
+fn enc_hex_val_any(c: u8) -> i32 {
+    if (c >= 48 and c <= 57) {
+        return (c - 48) as i32;
+    }
+    if (c >= 97 and c <= 102) {
+        return (c - 97 + 10) as i32;
+    }
+    if (c >= 65 and c <= 70) {
+        return (c - 65 + 10) as i32;
+    }
+    return -1;
+}
+
+/// RFC 3986 percent-encode：unreserved（ALPHA/DIGIT/-._~）保留，其余 %XX（大写）。
+/// 返回逻辑长度；`cap` 不足 → 0（不写部分输出）。
+pub fn url_encode(s: str, buf: *mut u8, cap: usize) -> usize {
+    let n = @len(s);
+    var need: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        if (enc_is_unreserved(s[i])) {
+            need += 1;
+        } else {
+            need += 3;
+        }
+        i += 1;
+    }
+    if (cap < need) {
+        return 0;
+    }
+    var out: *mut u8 = buf;
+    var o: usize = 0;
+    i = 0;
+    while (i < n) {
+        let c = s[i];
+        if (enc_is_unreserved(c)) {
+            *(out + o) = c;
+            o += 1;
+        } else {
+            *(out + o) = 37;
+            * (out + o + 1) = enc_hex_upper(enc_hex_digit(c >> 4));
+            * (out + o + 2) = enc_hex_upper(enc_hex_digit(c));
+            o += 3;
+        }
+        i += 1;
+    }
+    return o;
+}
+
+/// percent-decode：非法 `%`/截断 → error.enc_invalid；cap 不足 → error.enc_len。
+/// （`+` 不转空格，RFC 3986；query_param_parse 对表单值单独处理 '+'。）
+pub fn url_decode(s: str, buf: *mut u8, cap: usize) -> EncError!usize {
+    let n = @len(s);
+    var need: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        if (s[i] == 37) {
+            if (i + 2 >= n) {
+                return error.enc_invalid;
+            }
+            if (enc_hex_val_any(s[i + 1]) < 0) {
+                return error.enc_invalid;
+            }
+            if (enc_hex_val_any(s[i + 2]) < 0) {
+                return error.enc_invalid;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+        need += 1;
+    }
+    if (cap < need) {
+        return error.enc_len;
+    }
+    var out: *mut u8 = buf;
+    var o: usize = 0;
+    i = 0;
+    while (i < n) {
+        if (s[i] == 37) {
+            let hi = enc_hex_val_any(s[i + 1]);
+            let lo = enc_hex_val_any(s[i + 2]);
+            * (out + o) = ((hi * 16 + lo) & 255) as u8;
+            i += 3;
+        } else {
+            *(out + o) = s[i];
+            i += 1;
+        }
+        o += 1;
+    }
+    return o;
+}
+
+/// 解析 query 字符串中首个 `key` 的值（支持 `+`→空格、%XX 解码）；
+/// 未找到/解码失败/cap 不足 → null。返回值写入 buf 的视图。
+pub fn query_param_parse(qs: str, key: str, buf: *mut u8, cap: usize) -> ?str {
+    let n = @len(qs);
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= n) {
+        if (i == n or qs[i] == 38) {
+            let pair = qs[start..i];
+            let pn = @len(pair);
+            var eq: usize = pn;
+            var k: usize = 0;
+            while (k < pn) {
+                if (pair[k] == 61) {
+                    eq = k;
+                    break;
+                }
+                k += 1;
+            }
+            if (eq < pn) {
+                let pkey = pair[0..eq];
+                if (enc_eql(pkey, key)) {
+                    let val = pair[eq + 1..pn];
+                    return enc_query_decode(val, buf, cap);
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn enc_eql(a: str, b: str) -> bool {
+    if (@len(a) != @len(b)) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < @len(a)) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn enc_query_decode(v: str, buf: *mut u8, cap: usize) -> ?str {
+    let n = @len(v);
+    var need: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        if (v[i] == 37) {
+            if (i + 2 >= n) {
+                return null;
+            }
+            if (enc_hex_val_any(v[i + 1]) < 0 or enc_hex_val_any(v[i + 2]) < 0) {
+                return null;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+        need += 1;
+    }
+    if (cap < need) {
+        return null;
+    }
+    var out: *mut u8 = buf;
+    var o: usize = 0;
+    i = 0;
+    while (i < n) {
+        let c = v[i];
+        if (c == 37) {
+            let hi = enc_hex_val_any(v[i + 1]);
+            let lo = enc_hex_val_any(v[i + 2]);
+            * (out + o) = ((hi * 16 + lo) & 255) as u8;
+            i += 3;
+        } else if (c == 43) {
+            *(out + o) = 32;
+            i += 1;
+        } else {
+            *(out + o) = c;
+            i += 1;
+        }
+        o += 1;
+    }
+    let out_view = obs_rt.zrt_str_make(out, o);
+    return out_view;
+}
+
+#[test]
+fn test_url_encode() -> !void {
+    var buf: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let n = url_encode("a b&c=d", (&mut buf[0]) as *mut u8, 64);
+    if (n == 13 and enc_eql(obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, n), "a%20b%26c%3Dd")) {
+    } else {
+        return error.enc_test_failed;
+    }
+    let n2 = url_encode("AZaz09-._~", (&mut buf[0]) as *mut u8, 64);
+    if (n2 == 10 and enc_eql(obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, n2), "AZaz09-._~")) {
+    } else {
+        return error.enc_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_url_decode() -> !void {
+    var buf: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let n = url_decode("a%20b%26c", (&mut buf[0]) as *mut u8, 64) catch |e| {
+        return error.enc_test_failed;
+    };
+    if (n == 5 and enc_eql(obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, n), "a b&c")) {
+    } else {
+        return error.enc_test_failed;
+    }
+    url_decode("bad%2", (&mut buf[0]) as *mut u8, 64) catch |e| {
+        match e {
+            .enc_invalid => {
+                return;
+            },
+            .enc_len => {
+                return error.enc_test_failed;
+            },
+            .enc_oom => {
+                return error.enc_test_failed;
+            },
+        }
+    };
+    return error.enc_test_failed;
+}
+
+#[test]
+fn test_query_param_parse() -> !void {
+    var buf: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let v = query_param_parse("a=1&b=2", "b", (&mut buf[0]) as *mut u8, 64);
+    if (v) |val| {
+        if (enc_eql(val, "2")) {
+        } else {
+            return error.enc_test_failed;
+        }
+    } else {
+        return error.enc_test_failed;
+    }
+    let v2 = query_param_parse("name=hello%20world&x=y", "name", (&mut buf[0]) as *mut u8, 64);
+    if (v2) |val| {
+        if (enc_eql(val, "hello world")) {
+        } else {
+            return error.enc_test_failed;
+        }
+    } else {
+        return error.enc_test_failed;
+    }
+    let v3 = query_param_parse("a=1", "missing", (&mut buf[0]) as *mut u8, 64);
+    if (v3) |_| {
+        return error.enc_test_failed;
+    }
+    return;
+}
