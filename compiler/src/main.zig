@@ -78,6 +78,7 @@ const usage_text =
     \\    --target <triple>     build/check target (x86_64-linux-musl|x86_64-linux-gnu|aarch64-linux-musl)
     \\    --timing [--json]     print per-phase build timings (stderr; JSON one line)
     \\  z profile <file>        build with phase timings (alias of --timing)
+\\  z repl                  minimal definition/statement REPL (accumulates and replays)
     \\
 ;
 
@@ -454,6 +455,10 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
             }
         }
         return cmdTest(alloc, target, .{ .filter = filter, .bench = true, .iters = iters }, stdout, stderr);
+    }
+
+    if (std.mem.eql(u8, cmd, "repl")) {
+        return cmdRepl(alloc, stdout, stderr);
     }
 
     if (std.mem.eql(u8, cmd, "profile")) {
@@ -874,6 +879,89 @@ fn cmdTestParallel(
     try stdout.print("{s}: {d} passed, {d} failed\n", .{ if (opts.bench) "bench" else "test", passed, failed });
     try stdout.print("parallel: jobs={d} files={d}\n", .{ n_jobs, files.len });
     return 1;
+}
+
+fn replIsDefinition(line: []const u8) bool {
+    const trimmed = std.mem.trim(u8, line, " \t\r");
+    const prefixes = [_][]const u8{
+        "fn ",        "pub fn ",    "struct ", "pub struct ", "enum ",
+        "pub enum ",  "error ",     "const ",  "pub const ",  "import ",
+        "interface ", "pub interface ", "impl ", "pub impl ", "trait ",
+        "pub trait ", "class ",     "pub class ", "type ",      "pub type ",
+    };
+    for (prefixes) |p| {
+        if (std.mem.startsWith(u8, trimmed, p)) return true;
+    }
+    return false;
+}
+
+fn cmdRepl(alloc: std.mem.Allocator, stdout: anytype, stderr: anytype) !u8 {
+    _ = alloc;
+    const pa = std.heap.page_allocator;
+    var defs = std.ArrayList(u8).init(pa);
+    var stmts = std.ArrayList(u8).init(pa);
+    defer defs.deinit();
+    defer stmts.deinit();
+    const stdin = std.io.getStdIn();
+    var reader = stdin.reader();
+    try stdout.writeAll("z repl (M3-26): definitions persist; statements accumulate and replay each evaluation.\n");
+    try stdout.writeAll(":help for commands, :quit to exit.\n");
+    while (true) {
+        try stdout.writeAll("z> ");
+        const maybe_line = try reader.readUntilDelimiterOrEofAlloc(pa, '\n', 1 << 20);
+        const line_raw = maybe_line orelse break;
+        const line = std.mem.trimRight(u8, line_raw, "\r");
+        const trimmed = std.mem.trim(u8, line, " \t");
+        if (trimmed.len == 0) continue;
+        if (std.mem.eql(u8, trimmed, ":quit") or std.mem.eql(u8, trimmed, ":q")) break;
+        if (std.mem.eql(u8, trimmed, ":help")) {
+            try stdout.writeAll(":help  show this help\n:clear clear definitions/statements\n:show  print accumulated program\n:quit  exit\n");
+            continue;
+        }
+        if (std.mem.eql(u8, trimmed, ":clear")) {
+            defs.clearRetainingCapacity();
+            stmts.clearRetainingCapacity();
+            try stdout.writeAll("cleared\n");
+            continue;
+        }
+        if (replIsDefinition(line)) {
+            try defs.appendSlice(line);
+            try defs.append('\n');
+        } else {
+            try stmts.appendSlice(line);
+            try stmts.append('\n');
+        }
+        if (std.mem.eql(u8, trimmed, ":show")) {
+            try stdout.writeAll("-- definitions --\n");
+            try stdout.writeAll(defs.items);
+            try stdout.writeAll("-- statements --\n");
+            try stdout.writeAll(stmts.items);
+            continue;
+        }
+        // Definitions go before main; statements accumulate inside it.
+        var full = std.ArrayList(u8).init(pa);
+        defer full.deinit();
+        try full.appendSlice("module main;\n\nimport std.io;\n");
+        try full.appendSlice(defs.items);
+        try full.appendSlice("\nfn main() -> i32 {\n");
+        try full.appendSlice(stmts.items);
+        try full.appendSlice("\nreturn 0;\n}\n");
+        const path = "/tmp/z_repl_session.z";
+        std.fs.cwd().writeFile(.{ .sub_path = path, .data = full.items }) catch |e| {
+            try stderr.print("z repl: cannot write session: {s}\n", .{@errorName(e)});
+            continue;
+        };
+        _ = pipeline.build(pa, .{ .input = path, .output = "/tmp/z_repl_session", .optimize = .Debug }) catch |e| {
+            if (e != error.CompileFailed) try stderr.print("z repl: {s}\n", .{@errorName(e)});
+            continue;
+        };
+        const rc = execBinary(pa, "/tmp/z_repl_session", &.{}, stdout, stderr) catch |e| {
+            try stderr.print("z repl: run failed: {s}\n", .{@errorName(e)});
+            continue;
+        };
+        if (rc != 0) try stderr.print("z repl: program exited {d}\n", .{rc});
+    }
+    return 0;
 }
 
 fn cmdTest(alloc: std.mem.Allocator, target: []const u8, opts: TestOpts, stdout: anytype, stderr: anytype) !u8 {

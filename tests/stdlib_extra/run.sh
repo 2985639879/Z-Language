@@ -140,6 +140,9 @@ need "csrf hmac verify" "csrf_ok=true"
 need "template context filters" "template_filters_ok=true"
 need "template unknown filter error" "template_filter_error_ok=true"
 need "secure_zero" "secure_zero_ok=true"
+need "metrics multi-label render" "metrics_multi_render_ok=true"
+need "metrics no-label compat" "metrics_plain_compat_ok=true"
+need "metrics OTLP multi attributes" "metrics_otlp_multi_ok=true"
 need "final marker" "stdlib_extra_ok"
 
 if python3 -c 'import gzip,sys

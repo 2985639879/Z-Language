@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-25）
+# 规范 ↔ 实现对照矩阵（M3-26）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-25**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-26**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -76,7 +76,7 @@
 | §15.2 | HTTP 语义 | ✅ | M2-10 HTTP/1.1 服务端、M2-21 HTTP 客户端、M2-24 WebSocket 服务端、**M3-16 WebSocket 客户端**（RFC-0033：Upgrade 握手 + Accept 校验 + 掩码帧/收发/ping-pong/close，e2e 8/8）、M2-26 TCP/FastCGI；M3-1 §15.2.1–15.2.6 语义层（std.http_ext）；**M3-17 HTTP gzip 请求/响应解码集成（RFC-0034）**；**M3-18 FastCGI 单连接多路复用（≤16 并发 request_id 交错，RFC-0035）**；HTTP/2/TLS/流式背压/分布式幂等未实现（M4） |
 | §15.3 | 数据层 | ⛔ | M3（官方库，非标准库） |
 | §16 | CLI 程序规范 | 🟡 | `z` CLI：`--help/--version`、退出码 0/1/2/3/4 常量、统一诊断渲染；`check/build/run/test/fmt/lint/new/ui/version/pkg/doc/fix/bench/coverage` 可用；`z version` 含 version/edition/toolchain/target/build/commit；**M3-9 `std.config`（TOML 子集/分层/CLI>env>cfg）**；`lsp/dap/profile/repl/self` 未实现；`--help` 本地化未做 |
-| §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/bench/doc/fix/coverage/self/new/ui/version/pkg` 可用；`z fmt` 覆盖 `.ztheme`/`z.pkg`；**M3-10 `z self`；M3-18 `z doc --format html`；M3-23 `z build --timing [--json]` / `z profile`（阶段计时，RFC-0040）**；`lsp/dap/repl/preview` 未实现（M4） |
+| §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/bench/doc/fix/coverage/self/new/ui/version/pkg` 可用；`z fmt` 覆盖 `.ztheme`/`z.pkg`；**M3-10 `z self`；M3-18 `z doc --format html`；M3-23 `z profile`/`--timing`；M3-26 `z repl` 最小 REPL（定义持久+语句重放，RFC-0043）**；`lsp/dap/preview` 未实现（M4） |
 | §17.2 | 调试信息/LSP/DAP | 🟡 调试信息已实现 | **M3-1 `z build -g` 输出 DWARF v5**（readelf 校验）；LSP/DAP/profiler/覆盖率/DWARF 值映射 = M4 |
 | §18 | 安全编码指南 | 🟡 | M3-1 std.crypto（SHA-256/HMAC/CSPRNG，标准向量）；**M3-2 §18 Lint L0007 硬编码密钥/L0008 路径遍历/L0009 SQL 拼接（`z lint` 源级、WIP 也可用）+ Secrets 脱敏（std.audit）+ 限流/连接池**；**M3-6 lint L0004/L0005；M3-24 CSRF + 默认自动转义模板；M3-25 上下文感知转义（url/js/css/attr 过滤器，防 `</script>`/U+2028）、secure_zero（best-effort）、L0011 raw 模板 Lint**；TLS/自动上下文推断/语言级 volatile 未实现（M4） |
 | §19.1 | 测试框架 | ✅ | M2-12 `#[test]/#[should_panic]/#[ignore]/#[bench]`、过滤/迭代、断言与属性测试；M2-26 快照；**M3-3 `#[fuzz]`/`#[diff_test]`/fixture hooks（before_each/after_each/before_all/after_all）+ `z test --fuzz/--diff/--seed`，testing e2e 14/14**；**M3-8 并行执行（`z test --parallel/--jobs/--fail-fast`，隔离构建目录，文件级并行、输出有序）**；M3-6 行级覆盖（@L/DA）、M3-7 分支覆盖（@B/@N→BRDA）；mock/test 级并行未实现（M4） |
@@ -837,3 +837,11 @@
 - 门禁：run.sh **36/36 + 61/61**、fmt **213 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS。
 - 限制：过滤器显式指定/无自动上下文推断/raw 调用方自担安全；secure_zero 无语言 volatile 为 best-effort。
+
+## 附 54：M3-26（2026-11-08）— metrics 多 label + z repl（RFC-0043）
+
+- metrics：`MetricLabel{key,value}` + `*_add_labels` 系列（label ≤8、64 序列共享、顺序敏感聚合键）；
+  文本 `name{k1="v1",k2="v2"}`、OTLP 多 attributes、无 label 兼容；metrics 8（+4）、otlp 8（+2）。
+- z repl：定义持久 + 语句累积重放、自动 `import std.io`、`:help/:clear/:show/:quit`；tests/repl 4/4。
+- e2e：stdlib_extra **91/91**、observability 18×3、otlp **22/22 ×3**、run.sh **36/36 + 61/61**。
+- 限制：label 值不转义/无 exemplars；REPL 语句重放非增量状态、无自动表达式打印。

@@ -30,6 +30,12 @@ fn handle(req: &Request, res: &mut Response) -> void {
     log_info_req_path("req", id_str, path);
     metrics_counter_add("http_requests", 1);
     metrics_counter_add_labeled("http_requests_by_method", "method", "GET", 1);
+    var m326_lbl = [2]MetricLabel{
+        metric_label("method", "GET"),
+        metric_label("route", "/"),
+    };
+    metrics_counter_add_labels("http_requests_multi", (&mut m326_lbl[0]) as *mut MetricLabel, 2,
+        1);
     metrics_histogram_observe_labeled("http_request_duration_by_route", "route", "/", 1000);
     if (text.eql(path, "/metrics")) {
         var mt = metrics_render_singleton();

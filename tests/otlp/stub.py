@@ -83,6 +83,17 @@ def validate_metrics(body):
             errors.append(f"counter attrs={attrs}")
         if dp.get("asInt") != "3":
             errors.append(f"counter value={dp.get('asInt')}")
+    # multi-label counter attributes（2 个 label 全部输出）
+    mm = by_name.get("http_requests_labels_multi")
+    if not mm:
+        errors.append("http_requests_labels_multi")
+    else:
+        dp = mm.get("sum", {}).get("dataPoints", [{}])[0]
+        attrs = {a.get("key"): a.get("value", {}).get("stringValue") for a in dp.get("attributes", [])}
+        if attrs.get("method") != "GET" or attrs.get("path") != "/x":
+            errors.append(f"multi attrs={attrs}")
+        if len(attrs) != 2:
+            errors.append(f"multi attr count={len(attrs)}")
     # labeled gauge attributes
     g = by_name.get("queue_depth_labels")
     if not g:

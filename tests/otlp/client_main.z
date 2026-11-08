@@ -102,6 +102,11 @@ fn main() -> !void {
     var lm = metrics_new();
     lm.counter_add_labeled("http_requests_labels", "method", "GET", 3);
     lm.gauge_set_labeled("queue_depth_labels", "worker", "w1", 7);
+    var mlbl = [2]MetricLabel{
+        MetricLabel { key: "method", value: "GET" },
+        MetricLabel { key: "path", value: "/x" },
+    };
+    lm.counter_add_labels("http_requests_labels_multi", (&mut mlbl[0]) as *mut MetricLabel, 2, 4);
     let mjn = otlp_build_json("z-m2-26", (&mut lm), buf, 16384) catch |e| {
         io.println("metrics_json_failed");
         @free(raw, 16384);
@@ -111,6 +116,9 @@ fn main() -> !void {
     io.print("metrics_labels_json=");
     io.print_bool(has(mjs, "\"key\":\"method\",\"value\":{\"stringValue\":\"GET\"}") and has(mjs,
         "\"key\":\"worker\",\"value\":{\"stringValue\":\"w1\"}"));
+    io.newline();
+    io.print("metrics_labels_multi=");
+    io.print_bool(has(mjs, "\"key\":\"path\",\"value\":{\"stringValue\":\"/x\"}"));
     io.newline();
     let mst = otlp_export_metrics("127.0.0.1", stub_port, "z-m2-26", (&mut lm), buf, 16384) catch |e| {
         io.println("metrics_export_error");

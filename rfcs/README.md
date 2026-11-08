@@ -53,6 +53,7 @@
 | [0040](rfc-0040-build-timing-profile.md) | 构建阶段计时（--timing / z profile） | 已实现 | M3-23 |
 | [0041](rfc-0041-csrf-template.md) | CSRF 防护 + 自动转义 HTML 模板 | 已实现（无控制流模板） | M3-24 |
 | [0042](rfc-0042-context-escaping-secure-zero.md) | 上下文感知转义 + secure_zero + L0011 | 已实现（显式过滤器） | M3-25 |
+| [0043](rfc-0043-metrics-multilabel-repl.md) | metrics 多 label 集合 + z repl | 已实现 | M3-26 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。

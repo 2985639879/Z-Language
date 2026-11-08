@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-25）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-26）
 
-- 日期：2026-11-08（M3-25）
+- 日期：2026-11-08（M3-26）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -89,6 +89,7 @@
 | M3-23 | 构建阶段计时（RFC-0040） | profile 4/4、6 phases+total、--json |
 | M3-24 | CSRF + 自动转义模板（RFC-0041） | template 8、csrf 3、security 8/8、stdlib_extra 85 |
 | M3-25 | 上下文转义 + secure_zero + L0011（RFC-0042） | template 14、mem 8、security 10/10、lint 22 |
+| M3-26 | metrics 多 label + z repl（RFC-0043） | metrics 8、otlp 22×3、repl 4/4、stdlib_extra 91 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 最终结论：达标
 
@@ -235,9 +236,9 @@ bash benchmarks/http/run.sh           # HTTP 基准
   6. **§13.3 registry TLS/私有认证/在线漏洞库；§13.4 多 edition 语义差异/LTS**；
   7. **§15.1 Windows GUI/注册表**（超范围）；**§15.3 数据层**（规范明确标准库不内置 DB 驱动，
      z-db/z-cache/z-mq 属官方独立库，非本仓库范围）；
-  8. **§17 LSP/DAP/repl/preview**（profile 已实现）；**§19.1 mock/test 级并行/fuzz 覆盖率引导**；
-  9. **§10.7 多 label/label set/exemplars/远程动态采样/审计存储**；**§18 自动上下文推断/语言级
-     volatile/完整 CSRF nonce 过期轮换/TLS**；
+  8. **§17 LSP/DAP/preview**（profile、repl 已实现）；**§19.1 mock/test 级并行/fuzz 覆盖率引导**；
+  9. **§10.7 exemplars/远程动态采样/审计存储**（多 label 集合 M3-26 已实现）；**§18 自动上下文推断/
+     语言级 volatile/完整 CSRF nonce 过期轮换/TLS**；
   10. **超范围**：macOS 打包、WASM 后端、官方公共注册表。
 - **门禁现状**：单测 **1617**、e2e **36/36 + 61/61**、fmt **213 文件**、docs_check/code_size（评审基线）/
   coverage gate/lint（45 文件 0 error/21 warning）/平台矩阵/跨构建 6/6/算法注册表/高并发/C10K quick/

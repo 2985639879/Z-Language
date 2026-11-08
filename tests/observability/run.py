@@ -121,6 +121,8 @@ def iteration(index):
         text = body.decode("utf-8", "replace")
         count = parse_counter(text, "http_requests_total")
         lcount = parse_counter(text, 'http_requests_by_method_total{method="GET"}')
+        m = re.search(r'^http_requests_multi_total\{method="GET",route="/"\} (\d+)$', text, re.M)
+        mcount = int(m.group(1)) if m else -1
         checks = [
             ("# TYPE" in text, "TYPE line"),
             ("http_requests_total" in text and count >= 6, f"counter >=6 (got {count})"),
@@ -128,6 +130,7 @@ def iteration(index):
             ("_bucket{le=" in text, "histogram buckets"),
             (lcount >= 1, f"labeled counter http_requests_by_method_total{{method=GET}} >=1 (got {lcount})"),
             ('http_request_duration_by_route_count{route="/"}' in text, "labeled histogram count line"),
+            (mcount >= 6, f"multi-label counter http_requests_multi_total{{method=GET,route=/}} >=6 (got {mcount})"),
         ]
         if st == 200 and all(c[0] for c in checks):
             ok("/metrics Prometheus text (TYPE/counter>=6/histogram)")

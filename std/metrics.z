@@ -8319,17 +8319,189 @@ fn metrics_new_buf() -> MetricsTextBuf {
     return b;
 }
 
-fn metrics_render_label(b: &mut MetricsTextBuf, key: str, val: str) -> void {
-    var bb: &mut MetricsTextBuf = b;
-    bb.put_str("{");
-    bb.put_str(key);
-    bb.put_str("=\"");
-    bb.put_str(val);
-    bb.put_str("\"}");
+/// 单个 label（有序 label 集合的元素）。label 值不转义（文档限制）。
+pub struct MetricLabel {
+    key: str
+    value: str
 }
 
-fn metrics_render_bucket(b: &mut MetricsTextBuf, name: str, le: str, val: i64, key: str, lval:
-    str, labeled: bool) -> void {
+pub fn metric_label(key: str, value: str) -> MetricLabel {
+    return MetricLabel { key: key, value: value };
+}
+
+/// 多 label 序列的 label 存储（堆分配；key 最多 32B、value 最多 63B，最多 8 对）。
+class LabelStore {
+    n: usize
+    kdata: *mut u8
+    vdata: *mut u8
+    klen: *mut usize
+    vlen: *mut usize
+}
+
+fn ls_null() -> *mut LabelStore {
+    return (0 as usize) as *mut LabelStore;
+}
+
+fn ls_alloc() -> ?*mut LabelStore {
+    let raw = @alloc(@sizeOf(LabelStore)) catch |e| {
+        return null;
+    };
+    let st: *mut LabelStore = raw as *mut LabelStore;
+    let kraw = @alloc(256) catch |e| {
+        @free(raw, @sizeOf(LabelStore));
+        return null;
+    };
+    let vraw = @alloc(512) catch |e| {
+        @free(raw, @sizeOf(LabelStore));
+        @free(kraw, 256);
+        return null;
+    };
+    let lraw = @alloc(8 * @sizeOf(usize) * 2) catch |e| {
+        @free(raw, @sizeOf(LabelStore));
+        @free(kraw, 256);
+        @free(vraw, 512);
+        return null;
+    };
+    (*st).n = 0;
+    (*st).kdata = kraw as *mut u8;
+    (*st).vdata = vraw as *mut u8;
+    (*st).klen = lraw as *mut usize;
+    (*st).vlen = (*st).klen + 8;
+    var i: usize = 0;
+    while (i < 256) {
+        *((*st).kdata + i) = 0;
+        i += 1;
+    }
+    i = 0;
+    while (i < 512) {
+        *((*st).vdata + i) = 0;
+        i += 1;
+    }
+    i = 0;
+    while (i < 8) {
+        *((*st).klen + i) = 0;
+        * ((*st).vlen + i) = 0;
+        i += 1;
+    }
+    return st;
+}
+
+fn ls_kptr(st: *mut LabelStore, i: usize) -> *mut u8 {
+    return (*st).kdata + i * 32;
+}
+
+fn ls_vptr(st: *mut LabelStore, i: usize) -> *mut u8 {
+    return (*st).vdata + i * 64;
+}
+
+fn ls_key(st: *mut LabelStore, i: usize) -> str {
+    return obs_rt.zrt_str_make(ls_kptr(st, i), *((*st).klen + i));
+}
+
+fn ls_val(st: *mut LabelStore, i: usize) -> str {
+    return obs_rt.zrt_str_make(ls_vptr(st, i), *((*st).vlen + i));
+}
+
+fn ls_set(st: *mut LabelStore, i: usize, key: str, val: str) -> void {
+    let kp = ls_kptr(st, i);
+    var j: usize = 0;
+    while (j < @len(key)) {
+        *(kp + j) = key[j];
+        j += 1;
+    }
+    * ((*st).klen + i) = @len(key);
+    let vp = ls_vptr(st, i);
+    j = 0;
+    while (j < @len(val)) {
+        *(vp + j) = val[j];
+        j += 1;
+    }
+    * ((*st).vlen + i) = @len(val);
+}
+
+fn ls_copy_from(st: *mut LabelStore, labels: *mut MetricLabel, n: usize) -> void {
+    var i: usize = 0;
+    while (i < n) {
+        let l = *(labels + i);
+        ls_set(st, i, l.key, l.value);
+        i += 1;
+    }
+    (*st).n = n;
+}
+
+fn ls_equal(st: *mut LabelStore, labels: *mut MetricLabel, n: usize) -> bool {
+    if ((*st).n != n) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        let l = *(labels + i);
+        let klen = *((*st).klen + i);
+        let vlen = *((*st).vlen + i);
+        if (klen != @len(l.key) or vlen != @len(l.value)) {
+            return false;
+        }
+        let kp = ls_kptr(st, i);
+        var j: usize = 0;
+        while (j < klen) {
+            if ((*(kp + j)) != l.key[j]) {
+                return false;
+            }
+            j += 1;
+        }
+        let vp = ls_vptr(st, i);
+        j = 0;
+        while (j < vlen) {
+            if ((*(vp + j)) != l.value[j]) {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn metrics_labels_valid(labels: *mut MetricLabel, n: usize) -> bool {
+    if (n > 8) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        let l = *(labels + i);
+        if (@len(l.key) == 0 or @len(l.key) > 32 or @len(l.value) > 63) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn metrics_render_pairs(b: &mut MetricsTextBuf, st: *mut LabelStore) -> void {
+    var bb: &mut MetricsTextBuf = b;
+    let n = (*st).n;
+    var i: usize = 0;
+    while (i < n) {
+        if (i > 0) {
+            bb.put_str(",");
+        }
+        bb.put_str(ls_key(st, i));
+        bb.put_str("=\"");
+        bb.put_str(ls_val(st, i));
+        bb.put_str("\"");
+        i += 1;
+    }
+}
+
+fn metrics_render_labels(b: &mut MetricsTextBuf, st: *mut LabelStore) -> void {
+    var bb: &mut MetricsTextBuf = b;
+    bb.put_str("{");
+    metrics_render_pairs(bb, st);
+    bb.put_str("}");
+}
+
+fn metrics_render_bucket(b: &mut MetricsTextBuf, name: str, le: str, val: i64, st: *mut LabelStore,
+    labeled: bool) -> void {
     var bb: &mut MetricsTextBuf = b;
     bb.put_str(name);
     bb.put_str("_bucket{le=\"");
@@ -8337,10 +8509,7 @@ fn metrics_render_bucket(b: &mut MetricsTextBuf, name: str, le: str, val: i64, k
     bb.put_str("\"");
     if (labeled) {
         bb.put_str(",");
-        bb.put_str(key);
-        bb.put_str("=\"");
-        bb.put_str(lval);
-        bb.put_str("\"");
+        metrics_render_pairs(bb, st);
     }
     bb.put_str("} ");
     bb.put_i64(val);
@@ -8364,9 +8533,7 @@ pub class Metrics {
     b5: [64]i64
     b6: [64]i64
     b7: [64]i64
-    lbase: [64]str
-    lkey: [64]str
-    lval: [64]str
+    lstore: [64] * mut LabelStore
 
     /// 名字 → 槽位（不存在则注册；满返回 null）。
     fn register(self: &mut Metrics, name: str) -> ?usize {
@@ -8377,7 +8544,7 @@ pub class Metrics {
         }
         var i: usize = 0;
         while (i < self.n) {
-            if (@len(self.lbase[i]) == 0 and text.eql(self.names[i], name)) {
+            if (self.lstore[i] == ls_null() and text.eql(self.names[i], name)) {
                 return i;
             }
             i += 1;
@@ -8392,9 +8559,7 @@ pub class Metrics {
         self.values[slot] = 0;
         self.counts[slot] = 0;
         self.sums[slot] = 0;
-        self.lbase[slot] = "";
-        self.lkey[slot] = "";
-        self.lval[slot] = "";
+        self.lstore[slot] = ls_null();
         self.n += 1;
         return slot;
     }
@@ -8444,16 +8609,18 @@ pub class Metrics {
         }
     }
 
-    fn register_labeled(self: &mut Metrics, name: str, lkey: str, lval: str) -> ?usize {
-        if (@len(name) == 0 or @len(name) > 32 or @len(lkey) == 0 or @len(lkey) > 32 or @len(
-            lval) > 64) {
+    fn register_labels(self: &mut Metrics, name: str, labels: *mut MetricLabel, n: usize) -> ?usize {
+        if (n == 0) {
+            return self.register(name);
+        }
+        if (@len(name) == 0 or @len(name) > 32 or metrics_labels_valid(labels, n) == false) {
             self.overflow += 1;
             return null;
         }
         var i: usize = 0;
         while (i < self.n) {
-            if (@len(self.lbase[i]) > 0 and text.eql(self.lbase[i], name) and text.eql(self.lkey
-                [i], lkey) and text.eql(self.lval[i], lval)) {
+            let st = self.lstore[i];
+            if (st != ls_null() and text.eql(self.names[i], name) and ls_equal(st, labels, n)) {
                 return i;
             }
             i += 1;
@@ -8462,11 +8629,14 @@ pub class Metrics {
             self.overflow += 1;
             return null;
         }
+        let st = ls_alloc() orelse {
+            self.overflow += 1;
+            return null;
+        };
+        ls_copy_from(st, labels, n);
         let slot = self.n;
         self.names[slot] = name;
-        self.lbase[slot] = name;
-        self.lkey[slot] = lkey;
-        self.lval[slot] = lval;
+        self.lstore[slot] = st;
         self.kinds[slot] = 0;
         self.values[slot] = 0;
         self.counts[slot] = 0;
@@ -8475,28 +8645,30 @@ pub class Metrics {
         return slot;
     }
 
-    /// labeled counter 累加（按 name+label_key+label_value 聚合）。
-    pub fn counter_add_labeled(self: &mut Metrics, name: str, lkey: str, lval: str, v: i64) -> void {
-        let slot = self.register_labeled(name, lkey, lval) orelse {
+    /// 多 label counter 累加（聚合键 = name + 有序 label 集合）。
+    pub fn counter_add_labels(self: &mut Metrics, name: str, labels: *mut MetricLabel, n: usize,
+        v: i64) -> void {
+        let slot = self.register_labels(name, labels, n) orelse {
             return;
         };
         self.kinds[slot] = 1;
         self.values[slot] += v;
     }
 
-    /// labeled gauge 置值。
-    pub fn gauge_set_labeled(self: &mut Metrics, name: str, lkey: str, lval: str, v: i64) -> void {
-        let slot = self.register_labeled(name, lkey, lval) orelse {
+    /// 多 label gauge 置值。
+    pub fn gauge_set_labels(self: &mut Metrics, name: str, labels: *mut MetricLabel, n: usize, v
+        : i64) -> void {
+        let slot = self.register_labels(name, labels, n) orelse {
             return;
         };
         self.kinds[slot] = 2;
         self.values[slot] = v;
     }
 
-    /// labeled histogram 观测（ns）。
-    pub fn histogram_observe_labeled(self: &mut Metrics, name: str, lkey: str, lval: str, ns:
-        i64) -> void {
-        let slot = self.register_labeled(name, lkey, lval) orelse {
+    /// 多 label histogram 观测（ns）。
+    pub fn histogram_observe_labels(self: &mut Metrics, name: str, labels: *mut MetricLabel, n:
+        usize, ns: i64) -> void {
+        let slot = self.register_labels(name, labels, n) orelse {
             return;
         };
         self.kinds[slot] = 3;
@@ -8521,6 +8693,23 @@ pub class Metrics {
         }
     }
 
+    /// 单 label 便捷版（等价 1 元素 label set）。
+    pub fn counter_add_labeled(self: &mut Metrics, name: str, lkey: str, lval: str, v: i64) -> void {
+        var one: [1]MetricLabel = [1]MetricLabel{ MetricLabel { key: lkey, value: lval } };
+        self.counter_add_labels(name, (&mut one[0]) as *mut MetricLabel, 1, v);
+    }
+
+    pub fn gauge_set_labeled(self: &mut Metrics, name: str, lkey: str, lval: str, v: i64) -> void {
+        var one: [1]MetricLabel = [1]MetricLabel{ MetricLabel { key: lkey, value: lval } };
+        self.gauge_set_labels(name, (&mut one[0]) as *mut MetricLabel, 1, v);
+    }
+
+    pub fn histogram_observe_labeled(self: &mut Metrics, name: str, lkey: str, lval: str, ns:
+        i64) -> void {
+        var one: [1]MetricLabel = [1]MetricLabel{ MetricLabel { key: lkey, value: lval } };
+        self.histogram_observe_labels(name, (&mut one[0]) as *mut MetricLabel, 1, ns);
+    }
+
     /// 渲染 Prometheus 文本（固定 8KiB；超限截断）。
     pub fn render(self: &Metrics) -> MetricsText {
         var b = metrics_new_buf();
@@ -8528,9 +8717,8 @@ pub class Metrics {
         while (i < self.n) {
             let kind = self.kinds[i];
             let name = self.names[i];
-            let labeled = @len(self.lbase[i]) > 0;
-            let lk = self.lkey[i];
-            let lv = self.lval[i];
+            let st = self.lstore[i];
+            let labeled = st != ls_null();
             if (kind == 1) {
                 b.put_str("# TYPE ");
                 b.put_str(name);
@@ -8542,7 +8730,7 @@ pub class Metrics {
                 b.put_str(name);
                 b.put_str("_total");
                 if (labeled) {
-                    metrics_render_label((&mut b), lk, lv);
+                    metrics_render_labels((&mut b), st);
                 }
                 b.put_str(" ");
                 b.put_u64(self.values[i] as u64);
@@ -8553,7 +8741,7 @@ pub class Metrics {
                 b.put_str(" gauge\n");
                 b.put_str(name);
                 if (labeled) {
-                    metrics_render_label((&mut b), lk, lv);
+                    metrics_render_labels((&mut b), st);
                 }
                 b.put_str(" ");
                 b.put_i64(self.values[i]);
@@ -8570,19 +8758,19 @@ pub class Metrics {
                 let c5 = c4 + self.b5[i];
                 let c6 = c5 + self.b6[i];
                 let c7 = c6 + self.b7[i];
-                metrics_render_bucket((&mut b), name, "1000", c0, lk, lv, labeled);
-                metrics_render_bucket((&mut b), name, "5000", c1, lk, lv, labeled);
-                metrics_render_bucket((&mut b), name, "10000", c2, lk, lv, labeled);
-                metrics_render_bucket((&mut b), name, "50000", c3, lk, lv, labeled);
-                metrics_render_bucket((&mut b), name, "100000", c4, lk, lv, labeled);
-                metrics_render_bucket((&mut b), name, "500000", c5, lk, lv, labeled);
-                metrics_render_bucket((&mut b), name, "1000000", c6, lk, lv, labeled);
-                metrics_render_bucket((&mut b), name, "5000000", c7, lk, lv, labeled);
-                metrics_render_bucket((&mut b), name, "+Inf", self.counts[i], lk, lv, labeled);
+                metrics_render_bucket((&mut b), name, "1000", c0, st, labeled);
+                metrics_render_bucket((&mut b), name, "5000", c1, st, labeled);
+                metrics_render_bucket((&mut b), name, "10000", c2, st, labeled);
+                metrics_render_bucket((&mut b), name, "50000", c3, st, labeled);
+                metrics_render_bucket((&mut b), name, "100000", c4, st, labeled);
+                metrics_render_bucket((&mut b), name, "500000", c5, st, labeled);
+                metrics_render_bucket((&mut b), name, "1000000", c6, st, labeled);
+                metrics_render_bucket((&mut b), name, "5000000", c7, st, labeled);
+                metrics_render_bucket((&mut b), name, "+Inf", self.counts[i], st, labeled);
                 b.put_str(name);
                 b.put_str("_count");
                 if (labeled) {
-                    metrics_render_label((&mut b), lk, lv);
+                    metrics_render_labels((&mut b), st);
                 }
                 b.put_str(" ");
                 b.put_u64(self.counts[i] as u64);
@@ -8590,7 +8778,7 @@ pub class Metrics {
                 b.put_str(name);
                 b.put_str("_sum");
                 if (labeled) {
-                    metrics_render_label((&mut b), lk, lv);
+                    metrics_render_labels((&mut b), st);
                 }
                 b.put_str(" ");
                 b.put_i64(self.sums[i]);
@@ -9465,203 +9653,29 @@ pub fn metrics_new() -> Metrics {
             0,
             0
         },
-        lbase: [64]str{
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            ""
-        },
-        lkey: [64]str{
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            ""
-        },
-        lval: [64]str{
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            ""
+        lstore: [64] * mut LabelStore {
+            (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (0 as usize) as *mut LabelStore, (
+                0 as usize) as *mut LabelStore,
         },
     };
 }
@@ -9741,37 +9755,59 @@ pub fn metrics_histogram_observe(name: str, ns: i64) -> void {
     (*lp).unlock();
 }
 
-/// 单例 labeled counter 累加（Mutex 保护）。
+/// 单例多 label counter（Mutex 保护）。
+pub fn metrics_counter_add_labels(name: str, labels: *mut MetricLabel, n: usize, v: i64) -> void {
+    let lp = metrics_lock();
+    (*lp).lock();
+    let p = metrics_singleton();
+    var m = *p;
+    m.counter_add_labels(name, labels, n, v);
+    * p = m;
+    (*lp).unlock();
+}
+
+/// 单例多 label gauge。
+pub fn metrics_gauge_set_labels(name: str, labels: *mut MetricLabel, n: usize, v: i64) -> void {
+    let lp = metrics_lock();
+    (*lp).lock();
+    let p = metrics_singleton();
+    var m = *p;
+    m.gauge_set_labels(name, labels, n, v);
+    * p = m;
+    (*lp).unlock();
+}
+
+/// 单例多 label histogram。
+pub fn metrics_histogram_observe_labels(name: str, labels: *mut MetricLabel, n: usize, ns: i64) -> void {
+    let lp = metrics_lock();
+    (*lp).lock();
+    let p = metrics_singleton();
+    var m = *p;
+    m.histogram_observe_labels(name, labels, n, ns);
+    * p = m;
+    (*lp).unlock();
+}
+
+fn metrics_single_labels(lkey: str, lval: str) -> [1]MetricLabel {
+    return [1]MetricLabel{ MetricLabel { key: lkey, value: lval } };
+}
+
+/// 单例 labeled counter 累加（1 元素 label set）。
 pub fn metrics_counter_add_labeled(name: str, lkey: str, lval: str, v: i64) -> void {
-    let lp = metrics_lock();
-    (*lp).lock();
-    let p = metrics_singleton();
-    var m = *p;
-    m.counter_add_labeled(name, lkey, lval, v);
-    * p = m;
-    (*lp).unlock();
+    var one = metrics_single_labels(lkey, lval);
+    metrics_counter_add_labels(name, (&mut one[0]) as *mut MetricLabel, 1, v);
 }
 
-/// 单例 labeled gauge。
+/// 单例 labeled gauge（1 元素 label set）。
 pub fn metrics_gauge_set_labeled(name: str, lkey: str, lval: str, v: i64) -> void {
-    let lp = metrics_lock();
-    (*lp).lock();
-    let p = metrics_singleton();
-    var m = *p;
-    m.gauge_set_labeled(name, lkey, lval, v);
-    * p = m;
-    (*lp).unlock();
+    var one = metrics_single_labels(lkey, lval);
+    metrics_gauge_set_labels(name, (&mut one[0]) as *mut MetricLabel, 1, v);
 }
 
-/// 单例 labeled histogram。
+/// 单例 labeled histogram（1 元素 label set）。
 pub fn metrics_histogram_observe_labeled(name: str, lkey: str, lval: str, ns: i64) -> void {
-    let lp = metrics_lock();
-    (*lp).lock();
-    let p = metrics_singleton();
-    var m = *p;
-    m.histogram_observe_labeled(name, lkey, lval, ns);
-    * p = m;
-    (*lp).unlock();
+    var one = metrics_single_labels(lkey, lval);
+    metrics_histogram_observe_labels(name, (&mut one[0]) as *mut MetricLabel, 1, ns);
 }
 
 /// 单例注册/溢出计数（容量满或名字/label 非法时递增）。
@@ -9952,6 +9988,129 @@ fn test_metrics_labeled_capacity_overflow() -> !void {
         return error.metrics_test_failed;
     }
     if (m.overflow != before + 1) {
+        return error.metrics_test_failed;
+    }
+    return;
+}
+
+fn metrics_multi_labels(keys: [2]str, vals: [2]str) -> [2]MetricLabel {
+    return [2]MetricLabel{
+        MetricLabel { key: keys[0], value: vals[0] },
+        MetricLabel { key: keys[1], value: vals[1] },
+    };
+}
+
+/// 多 label 渲染：name{k1="v1",k2="v2"}（counter 保留 _total）。
+#[test]
+fn test_metrics_multi_labels_render() -> !void {
+    var m = metrics_new();
+    var c1 = metrics_multi_labels([2]str{ "method", "path" }, [2]str{ "GET", "/x" });
+    var lp1 = (&mut c1[0]) as *mut MetricLabel;
+    m.counter_add_labels("http_requests", lp1, 2, 2);
+    m.counter_add_labels("http_requests", lp1, 2, 3);
+    var g1 = metrics_multi_labels([2]str{ "worker", "queue" }, [2]str{ "w1", "main" });
+    m.gauge_set_labels("queue_depth", (&mut g1[0]) as *mut MetricLabel, 2, 7);
+    var h1 = metrics_multi_labels([2]str{ "route", "method" }, [2]str{ "/", "GET" });
+    m.histogram_observe_labels("req_duration", (&mut h1[0]) as *mut MetricLabel, 2, 1500);
+    if (m.n != 3) {
+        return error.metrics_test_failed;
+    }
+    var txt = m.render();
+    let tn = txt.len;
+    let s = obs_rt.zrt_str_make((&mut txt.buf[0]) as *mut u8, tn);
+    if (metrics_test_has(s, "# TYPE http_requests counter")) {
+    } else {
+        return error.metrics_test_failed;
+    }
+    if (metrics_test_has(s, "http_requests_total{method=\"GET\",path=\"/x\"} 5")) {
+    } else {
+        return error.metrics_test_failed;
+    }
+    if (metrics_test_has(s, "queue_depth{worker=\"w1\",queue=\"main\"} 7")) {
+    } else {
+        return error.metrics_test_failed;
+    }
+    if (metrics_test_has(s, "req_duration_bucket{le=\"5000\",route=\"/\",method=\"GET\"} 1")) {
+    } else {
+        return error.metrics_test_failed;
+    }
+    if (metrics_test_has(s, "req_duration_count{route=\"/\",method=\"GET\"} 1")) {
+    } else {
+        return error.metrics_test_failed;
+    }
+    return;
+}
+
+/// 聚合键保留 label 顺序：同序聚合、异序为不同序列（有序 label 集合语义）。
+#[test]
+fn test_metrics_multi_labels_order() -> !void {
+    var m = metrics_new();
+    var a = metrics_multi_labels([2]str{ "a", "b" }, [2]str{ "1", "2" });
+    var b = metrics_multi_labels([2]str{ "b", "a" }, [2]str{ "2", "1" });
+    m.counter_add_labels("x", (&mut a[0]) as *mut MetricLabel, 2, 1);
+    m.counter_add_labels("x", (&mut a[0]) as *mut MetricLabel, 2, 1);
+    m.counter_add_labels("x", (&mut b[0]) as *mut MetricLabel, 2, 5);
+    if (m.n != 2) {
+        return error.metrics_test_failed;
+    }
+    var txt = m.render();
+    let tn = txt.len;
+    let s = obs_rt.zrt_str_make((&mut txt.buf[0]) as *mut u8, tn);
+    if (metrics_test_has(s, "x_total{a=\"1\",b=\"2\"} 2")) {
+    } else {
+        return error.metrics_test_failed;
+    }
+    if (metrics_test_has(s, "x_total{b=\"2\",a=\"1\"} 5")) {
+    } else {
+        return error.metrics_test_failed;
+    }
+    return;
+}
+
+/// label 数上限 8：9 个 label 拒绝并 overflow++；8 个接受。
+#[test]
+fn test_metrics_multi_labels_count_limit() -> !void {
+    var m = metrics_new();
+    var eight = [8]MetricLabel{
+        MetricLabel { key: "k0", value: "v" },
+        MetricLabel { key: "k1", value: "v" },
+        MetricLabel { key: "k2", value: "v" },
+        MetricLabel { key: "k3", value: "v" },
+        MetricLabel { key: "k4", value: "v" },
+        MetricLabel { key: "k5", value: "v" },
+        MetricLabel { key: "k6", value: "v" },
+        MetricLabel { key: "k7", value: "v" },
+    };
+    let p8 = (&mut eight[0]) as *mut MetricLabel;
+    m.counter_add_labels("ok8", p8, 8, 1);
+    if (m.n != 1) {
+        return error.metrics_test_failed;
+    }
+    let before = m.overflow;
+    m.counter_add_labels("bad9", p8, 9, 1);
+    if (m.n != 1 or m.overflow != before + 1) {
+        return error.metrics_test_failed;
+    }
+    return;
+}
+
+/// 64 序列容量：多 label 序列同样受 64 上限，第 65 个 overflow++。
+#[test]
+fn test_metrics_multi_labels_capacity() -> !void {
+    var m = metrics_new();
+    var i: usize = 0;
+    while (i < 64) {
+        var lbl = [1]MetricLabel{ MetricLabel { key: "i", value: metrics_test_label(i) } };
+        m.counter_add_labels("cap", (&mut lbl[0]) as *mut MetricLabel, 1, 1);
+        i += 1;
+    }
+    if (m.n != 64) {
+        return error.metrics_test_failed;
+    }
+    let before = m.overflow;
+    var lbl = [1]MetricLabel{ MetricLabel { key: "i", value: metrics_test_label(64) } };
+    m.counter_add_labels("cap", (&mut lbl[0]) as *mut MetricLabel, 1, 1);
+    if (m.n != 64 or m.overflow != before + 1) {
         return error.metrics_test_failed;
     }
     return;

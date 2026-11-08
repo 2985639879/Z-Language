@@ -204,9 +204,20 @@ fn otlp_make_needle(name: str, suffix: str) -> str {
 
 struct OtlpPoint {
     found: bool
-    key: str
-    val: str
+    n: usize
+    keys: [8]str
+    vals: [8]str
     value: i64
+}
+
+fn otlp_empty_point() -> OtlpPoint {
+    return OtlpPoint {
+        found: false,
+        n: 0,
+        keys: [8]str{ "", "", "", "", "", "", "", "" },
+        vals: [8]str{ "", "", "", "", "", "", "", "" },
+        value: 0,
+    };
 }
 
 fn otlp_find_ch(s: str, ch: u8, from: usize) -> usize {
@@ -221,8 +232,8 @@ fn otlp_find_ch(s: str, ch: u8, from: usize) -> usize {
 }
 
 fn otlp_parse_attrs(s: str, brace: usize) -> OtlpPoint {
-    var key: str = "";
-    var val: str = "";
+    var pt = otlp_empty_point();
+    pt.found = true;
     var i = brace + 1;
     while (i < @len(s) and s[i] != 125) {
         let eq = otlp_find_ch(s, 61, i);
@@ -238,9 +249,10 @@ fn otlp_parse_attrs(s: str, brace: usize) -> OtlpPoint {
         let value = s[vs..ve];
         let next = otlp_find_ch(s, 44, ve);
         let close = otlp_find_ch(s, 125, ve);
-        if (text.eql(name, "le") == false and @len(name) > 0) {
-            key = name;
-            val = value;
+        if (text.eql(name, "le") == false and @len(name) > 0 and pt.n < 8) {
+            pt.keys[pt.n] = name;
+            pt.vals[pt.n] = value;
+            pt.n += 1;
         }
         if (next < close) {
             i = next + 1;
@@ -248,44 +260,52 @@ fn otlp_parse_attrs(s: str, brace: usize) -> OtlpPoint {
             break;
         }
     }
-    return OtlpPoint { found: true, key: key, val: val, value: 0 };
+    return pt;
 }
 
 fn otlp_metric_point(s: str, prefix: str, from: usize) -> OtlpPoint {
-    let none = OtlpPoint { found: false, key: "", val: "", value: 0 };
     var at = otlp_find(s, prefix, from);
     if (at >= @len(s)) {
-        return none;
+        return otlp_empty_point();
     }
     let n = @len(prefix);
     var pos = at + n;
-    var key: str = "";
-    var val: str = "";
+    var pt = otlp_empty_point();
     if (pos < @len(s) and s[pos] == 123) {
-        let pair = otlp_parse_attrs(s, pos);
-        key = pair.key;
-        val = pair.val;
+        let attrs = otlp_parse_attrs(s, pos);
+        pt = attrs;
         pos = otlp_find_ch(s, 125, pos) + 1;
     }
     if (pos < @len(s) and s[pos] == 32) {
         pos += 1;
     } else {
-        return none;
+        return otlp_empty_point();
     }
-    let value = otlp_parse_i64(s, pos);
-    return OtlpPoint { found: true, key: key, val: val, value: value };
+    pt.found = true;
+    pt.value = otlp_parse_i64(s, pos);
+    return pt;
 }
 
-fn otlp_put_attrs(out: *mut u8, cap: usize, p0: usize, key: str, val: str) -> usize {
+fn otlp_put_attrs(out: *mut u8, cap: usize, p0: usize, pt: *mut OtlpPoint) -> usize {
     var p = p0;
-    if (@len(key) == 0) {
+    let n = (*pt).n;
+    if (n == 0) {
         return p;
     }
-    p = otlp_put_str(out, cap, p, ",\"attributes\":[{\"key\":\"");
-    p = otlp_put_escaped(out, cap, p, key);
-    p = otlp_put_str(out, cap, p, "\",\"value\":{\"stringValue\":\"");
-    p = otlp_put_escaped(out, cap, p, val);
-    p = otlp_put_str(out, cap, p, "\"}}]");
+    p = otlp_put_str(out, cap, p, ",\"attributes\":[");
+    var i: usize = 0;
+    while (i < n) {
+        if (i > 0) {
+            p = otlp_put_byte(out, cap, p, 44);
+        }
+        p = otlp_put_str(out, cap, p, "{\"key\":\"");
+        p = otlp_put_escaped(out, cap, p, (*pt).keys[i]);
+        p = otlp_put_str(out, cap, p, "\",\"value\":{\"stringValue\":\"");
+        p = otlp_put_escaped(out, cap, p, (*pt).vals[i]);
+        p = otlp_put_str(out, cap, p, "\"}}");
+        i += 1;
+    }
+    p = otlp_put_str(out, cap, p, "]");
     return p;
 }
 
@@ -326,7 +346,7 @@ pub fn otlp_build_json(service: str, met: &mut Metrics, out: *mut u8, cap: usize
             if (text.ends_with(name, "_total") == false) {
                 prefix = otlp_make_needle(name, "_total");
             }
-            let pt = otlp_metric_point(s, prefix, cur);
+            var pt = otlp_metric_point(s, prefix, cur);
             if (pt.found) {
                 if (first == false) {
                     p = otlp_put_byte(out, cap, p, 44);
@@ -338,14 +358,13 @@ pub fn otlp_build_json(service: str, met: &mut Metrics, out: *mut u8, cap: usize
                     "\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[{\"asInt\":\"");
                 p = otlp_put_i64(out, cap, p, pt.value);
                 p = otlp_put_str(out, cap, p, "\"");
-                p = otlp_put_attrs(out, cap, p, pt.key, pt.val);
+                p = otlp_put_attrs(out, cap, p, ((&mut pt) as *mut OtlpPoint));
                 p = otlp_put_str(out, cap, p, ",\"timeUnixNano\":\"0\"}]}}");
             }
             pos = cur;
         } else if (text.eql(kind, "histogram")) {
             var counts: [9]i64 = [9]i64{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-            var hkey: str = "";
-            var hval: str = "";
+            var hpt = otlp_empty_point();
             var hpos = cur;
             var b: usize = 0;
             while (b < 8) {
@@ -356,9 +375,7 @@ pub fn otlp_build_json(service: str, met: &mut Metrics, out: *mut u8, cap: usize
                 }
                 if (b == 0) {
                     let bp = at + @len(name) + 7;
-                    let pair = otlp_parse_attrs(s, bp);
-                    hkey = pair.key;
-                    hval = pair.val;
+                    hpt = otlp_parse_attrs(s, bp);
                 }
                 let q = otlp_find(s, "\"} ", at + @len(bneedle));
                 if (q >= @len(s)) {
@@ -375,25 +392,23 @@ pub fn otlp_build_json(service: str, met: &mut Metrics, out: *mut u8, cap: usize
                 hpos = q + 3;
                 b += 1;
             }
-            let infneedle = otlp_make_needle(name, "_bucket{le=\"+Inf\"} ");
+            let infneedle = otlp_make_needle(name, "_bucket{le=\"+Inf\"");
             let iat = otlp_find(s, infneedle, hpos);
             var total: i64 = 0;
             if (iat < @len(s)) {
-                total = otlp_parse_i64(s, iat + @len(infneedle));
-            }
-            let cneedle = otlp_make_needle(name, "_count ");
-            let cat = otlp_find(s, cneedle, hpos);
-            if (cat < @len(s)) {
-                let cv = otlp_parse_i64(s, cat + @len(cneedle));
-                if (cv > total) {
-                    total = cv;
+                let q = otlp_find(s, "\"} ", iat + @len(infneedle));
+                if (q < @len(s)) {
+                    total = otlp_parse_i64(s, q + 3);
                 }
             }
-            let sneedle = otlp_make_needle(name, "_sum ");
-            let sat = otlp_find(s, sneedle, hpos);
+            let cpt = otlp_metric_point(s, otlp_make_needle(name, "_count"), hpos);
+            if (cpt.found and cpt.value > total) {
+                total = cpt.value;
+            }
+            let spt = otlp_metric_point(s, otlp_make_needle(name, "_sum"), hpos);
             var sum: i64 = 0;
-            if (sat < @len(s)) {
-                sum = otlp_parse_i64(s, sat + @len(sneedle));
+            if (spt.found) {
+                sum = spt.value;
             }
             var cum7: i64 = 0;
             var t7: usize = 0;
@@ -426,11 +441,11 @@ pub fn otlp_build_json(service: str, met: &mut Metrics, out: *mut u8, cap: usize
             }
             p = otlp_put_str(out, cap, p,
                 "],\"explicitBounds\":[\"1000\",\"5000\",\"10000\",\"50000\",\"100000\",\"500000\",\"1000000\",\"5000000\"]");
-            p = otlp_put_attrs(out, cap, p, hkey, hval);
+            p = otlp_put_attrs(out, cap, p, ((&mut hpt) as *mut OtlpPoint));
             p = otlp_put_str(out, cap, p, ",\"timeUnixNano\":\"0\"}]}}");
             pos = hpos;
         } else if (text.eql(kind, "gauge")) {
-            let pt = otlp_metric_point(s, name, cur);
+            var pt = otlp_metric_point(s, name, cur);
             if (pt.found) {
                 if (first == false) {
                     p = otlp_put_byte(out, cap, p, 44);
@@ -441,7 +456,7 @@ pub fn otlp_build_json(service: str, met: &mut Metrics, out: *mut u8, cap: usize
                 p = otlp_put_str(out, cap, p, "\",\"gauge\":{\"dataPoints\":[{\"asInt\":\"");
                 p = otlp_put_i64(out, cap, p, pt.value);
                 p = otlp_put_str(out, cap, p, "\"");
-                p = otlp_put_attrs(out, cap, p, pt.key, pt.val);
+                p = otlp_put_attrs(out, cap, p, ((&mut pt) as *mut OtlpPoint));
                 p = otlp_put_str(out, cap, p, ",\"timeUnixNano\":\"0\"}]}}");
             }
             pos = cur;
@@ -3457,5 +3472,94 @@ fn test_otlp_traces_sampling_export() -> !void {
     @free(raw, 16384);
     trace_clear();
     let _ = trace_set_sampling_ratio(1, 1);
+    return;
+}
+
+#[test]
+fn test_otlp_metrics_multi_labels_attributes() -> !void {
+    var m = metrics_new();
+    var c1 = [2]MetricLabel{
+        MetricLabel { key: "method", value: "GET" },
+        MetricLabel { key: "path", value: "/x" },
+    };
+    m.counter_add_labels("req_multi", (&mut c1[0]) as *mut MetricLabel, 2, 3);
+    var g1 = [2]MetricLabel{
+        MetricLabel { key: "worker", value: "w1" },
+        MetricLabel { key: "queue", value: "main" },
+    };
+    m.gauge_set_labels("queue_multi", (&mut g1[0]) as *mut MetricLabel, 2, 7);
+    var h1 = [2]MetricLabel{
+        MetricLabel { key: "route", value: "/" },
+        MetricLabel { key: "method", value: "GET" },
+    };
+    m.histogram_observe_labels("dur_multi", (&mut h1[0]) as *mut MetricLabel, 2, 1500);
+    let raw = @alloc(8192) catch |e| {
+        return error.otlp_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = otlp_build_json("svc-multi", (&mut m), out, 8192) catch |e| {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    };
+    let body = obs_rt.zrt_str_make(out, n);
+    if (text.find(body, "\"key\":\"method\",\"value\":{\"stringValue\":\"GET\"}")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"key\":\"path\",\"value\":{\"stringValue\":\"/x\"}")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"key\":\"worker\",\"value\":{\"stringValue\":\"w1\"}")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"key\":\"queue\",\"value\":{\"stringValue\":\"main\"}")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"key\":\"route\",\"value\":{\"stringValue\":\"/\"}")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    @free(raw, 8192);
+    return;
+}
+
+#[test]
+fn test_otlp_metrics_no_label_compat() -> !void {
+    var m = metrics_new();
+    m.counter_add("plain_req", 5);
+    m.histogram_observe("plain_dur", 1500);
+    let raw = @alloc(8192) catch |e| {
+        return error.otlp_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = otlp_build_json("svc-plain", (&mut m), out, 8192) catch |e| {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    };
+    let body = obs_rt.zrt_str_make(out, n);
+    if (text.find(body, "\"name\":\"plain_req\"")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"asInt\":\"5\",\"timeUnixNano\"")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    // 无 label 的 dataPoint 不应带 attributes（resource.attributes 除外）。
+    if (text.find(body, "\"asInt\":\"5\",\"attributes\"")) |_| {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    @free(raw, 8192);
     return;
 }

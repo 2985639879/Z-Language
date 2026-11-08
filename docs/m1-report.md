@@ -700,6 +700,15 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   fmt 213 文件。
 - 限制：过滤器显式/无自动上下文推断；raw 自担安全；secure_zero 无语言 volatile 为 best-effort。
 
+## 4.55 M3-26 metrics 多 label + z repl（RFC-0043）
+
+- metrics：`MetricLabel` 多 label 集合（label ≤8、64 序列共享、顺序敏感聚合键）；文本
+  `name{k1="v1",k2="v2"}`、OTLP 多 attributes、无 label 兼容；metrics 8（+4）、otlp 8（+2）；
+  stdlib_extra 91（+2）、observability 18×3、otlp 22×3。
+- `z repl`（main.zig）：定义持久 + 语句累积重放、自动 `import std.io`、`:help/:clear/:show/:quit`；
+  tests/repl 4/4。
+- 限制：label 值不转义/无 exemplars；REPL 语句重放（非增量状态）、无自动表达式打印。
+
 ## 5. 已实现 / 未实现（摘要）
 
 **已实现**（有测试/门禁）：完整表达式/语句/声明语法（`;` 语句、block-like、`defer`、`unsafe`、

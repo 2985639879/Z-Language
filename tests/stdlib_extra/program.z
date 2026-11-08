@@ -22,6 +22,8 @@ import std.config;
 import std.compress;
 import std.template;
 import std.http_ext;
+import std.metrics;
+import std.otlp;
 import std.refcount;
 import std.sync;
 
@@ -92,6 +94,13 @@ fn rc_worker() -> void {
         i += 1;
     }
     let _ = a.release();
+}
+
+fn m326_has(s: str, needle: str) -> bool {
+    if (text.find(s, needle)) |_| {
+        return true;
+    }
+    return false;
 }
 
 fn main() -> !void {
@@ -1829,6 +1838,47 @@ fn main() -> !void {
     @free(t325_raw, 256);
     @free(t325_bad, 64);
     @free(t325_zraw, 16);
+
+    // M3-26 metrics 多 label 集合（渲染/聚合 + 无 label 兼容）
+    var m326 = metrics.metrics_new();
+    var m326_lbl = [2]metrics.MetricLabel {
+        metrics.metric_label("method", "GET"), metrics.metric_label("path", "/x"),
+    };
+    let m326_lp = (&mut m326_lbl[0]) as *mut metrics.MetricLabel;
+    m326.counter_add_labels("extra_requests", m326_lp, 2, 2);
+    m326.counter_add_labels("extra_requests", m326_lp, 2, 1);
+    var m326_g = [2]metrics.MetricLabel {
+        metrics.metric_label("worker", "w1"), metrics.metric_label("queue", "main"),
+    };
+    m326.gauge_set_labels("extra_queue", (&mut m326_g[0]) as *mut metrics.MetricLabel, 2, 7);
+    m326.counter_add("plain_req", 5);
+    var m326_txt = m326.render();
+    let m326_tn = m326_txt.len;
+    let m326_s = obs_rt.zrt_str_make((&mut m326_txt.buf[0]) as *mut u8, m326_tn);
+    io.print("metrics_multi_render_ok=");
+    io.print_bool(m326_has(m326_s, "extra_requests_total{method=\"GET\",path=\"/x\"} 3") and
+        m326_has(m326_s, "extra_queue{worker=\"w1\",queue=\"main\"} 7"));
+    io.newline();
+    io.print("metrics_plain_compat_ok=");
+    io.print_bool(m326_has(m326_s, "plain_req_total 5"));
+    io.newline();
+
+    let m326_jraw = @alloc(4096) catch |e| {
+        io.println("metrics_json_alloc_failed");
+        return;
+    };
+    var m326_j: *mut u8 = m326_jraw as *mut u8;
+    let m326_jn = otlp.otlp_build_json("stdlib-extra", (&mut m326), m326_j, 4096) catch |e| {
+        io.println("metrics_json_failed");
+        @free(m326_jraw, 4096);
+        return;
+    };
+    let m326_js = obs_rt.zrt_str_make(m326_j, m326_jn);
+    io.print("metrics_otlp_multi_ok=");
+    io.print_bool(m326_has(m326_js, "\"key\":\"method\",\"value\":{\"stringValue\":\"GET\"}")
+        and m326_has(m326_js, "\"key\":\"path\",\"value\":{\"stringValue\":\"/x\"}"));
+    io.newline();
+    @free(m326_jraw, 4096);
 
     io.println("stdlib_extra_ok");
 }
