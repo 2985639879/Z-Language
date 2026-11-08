@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-20）
+# 规范 ↔ 实现对照矩阵（M3-21）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-20**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-21**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -19,7 +19,7 @@
 
 | 验收项 | 命令 | 结果 |
 |---|---|---|
-| 编译器单测 | `zig build test` | **1566 项**，exit 0（19 个 test binary） |
+| 编译器单测 | `zig build test` | **1567 项**，exit 0（19 个 test binary） |
 | 正向端到端 | `sh tests/run.sh` | **35/35**，stdout 与 `.expected` 逐字节一致 |
 | 负向端到端 | `sh tests/run.sh` | **59/59**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
@@ -57,7 +57,7 @@
 | §6.6 | 错误收敛分层 | 🟡 | 边界层模式在 examples/std 中示范；自动化检查（L0004 类）未实现 |
 | §7.1–7.2 | 两级引用/FFI 禁令 | 🟡 | 运行时 C 静态链接（等价 A 级）；B 级 FFI 审计门禁未实现（当前无 B 级调用） |
 | §7.3 | Zig 库二等公民 | ✅ | Z 公共 API 无 Zig 类型泄漏（`runtime/zrt.h` 为编译期内部契约；`std` 无 Zig 类型） |
-| §7.4 | 按需引用 | ✅ | **M3-8 平台矩阵 105/105** + **M3-9 模块级可达性裁剪**（未使用 import 不进生成 C/二进制，nm json=0，strict-size EXCLUDED；函数指针保守保留）；逐声明 DCE 未做（M4） |
+| §7.4 | 按需引用 | ✅ | **M3-8 平台矩阵 105/105** + **M3-9 模块级可达性裁剪**（未使用 import 不进生成 C/二进制，nm json=0，strict-size EXCLUDED；函数指针保守保留）+ **M3-21 跨目标构建**（`z build --target` x86_64-linux-musl/gnu、aarch64-linux-musl，6/6 ELF 校验；无交叉运行）；逐声明 DCE 未做（M4） |
 | §8.1–8.2 | 性能规范/文本搜索 | ✅ 短模式达标 | 无基准不优化；SIMD 2–4 字节路径 + naive/libc 三方基准；**M3-4 Zig std 基线实测：短模式（2/3/4/8B）Z SIMD 9.3×–12.1× Zig ReleaseFast（Z ~22 GB/s vs Zig 2–2.6 GB/s），16B 4.65×、64B 1.54×，hits/checksum 三方一致**；§8.2.7 ≥5×/目标 10–20× 短模式达标；长模式按基准不承诺倍数 |
 | §8.3 | 编译器自身算法 | 🟡 | lexer 线性扫描（SIMD 快路径未做）、parser 错误恢复、安全检查保留；SSA/寄存器分配/增量编译未实现 |
 | §8.4 | 安全检查消除 | ✅ | 机制完整：BCE/常量索引/切片合并/去重/字面量折叠/值域证明/循环不变式/cold panic/守卫感知 BCE+LICM-lite（M2-14）/常量界·trip-count·%·字段值域（M2-17）/范围下标+checked 加消除（M2-20）/局部固定数组直出（M3-2）；`--stats` 124/121，array/matrix/string/struct/sieve 主函数 0 检查。**方法学 v4 空闲机器复测（M3-7）**：safe vs 手写 C avg **+0.61%**（3 批 +0.79–1.03%）、worst **k_sort +3.20%**（3 批 +2.70–3.54%）、hotspot **+0.18%**（3 批 −0.19–+0.16%）→ **§8.4.2 目标（≤5%/≤8%/≤3%）达标**；早期 +8.24–8.86% 数据为共享机器 CPU 竞争污染（已作废）。消融 `--ablate-checks` 仅研究；详见 safety-checks §12–14 |
@@ -70,7 +70,7 @@
 | §13.1–13.2 | 库生态/Zig 引用 | ✅ | `z.pkg` 清单（package/dependencies/zig-dependencies A/B+reason/compiler）；`z pkg add/remove/update/list/verify/audit/sbom/publish --dry-run`（M2-8）；跨包 `import <pkg>.<module>`；锁文件+树哈希+SBOM；zig-deps 仅记账不下载（M3） |
 | §13.3 | 包管理版本/发布 | 🟡 | SemVer/约束、锁文件、verify、SBOM、离线 publish；M2-23 注册表 HTTP/JSON（publish/add/update）+ ed25519 keygen/签名/信任验证 + cache；M2-26 yank/deprecate 协议与命令（add/update 永不选 yanked、deprecated 警告；registry e2e 26/26）；TLS/https、重试/代理/私有认证、在线漏洞库、undeprecate/allow-yanked 未实现（M3） |
 | §13.4 | edition 演进 | 🟡 | `edition = "z2026"` 清单/动态 `z version`；**M3-5 edition.zig（z2026/z2028）+ `z build --edition`（未知 exit 2、不一致 warning、CLI 优先）+ `z fix --edition` 最小迁移**；z2026/z2028 语义相同、多 edition 差异与 LTS 未实现（M4） |
-| §14.1 | 标准库范围 | ✅ | io/core/text（含 UTF-8）/mem（Arena/FixedBuffer/CheckedSlice）/sort/collections（Vec/StringBuilder/StrMap/I64Map/Box/Pair/**DequeI64/PriorityQueueI64**）/json/time/encoding/rand/process/fs/sync/concurrency/channel/http/http_client/net/ws/fastcgi/log/metrics/trace/otlp/test/crypto/cli/http_ext/obs_rt/algorithms；TLS/压缩/Unicode 全文/目录遍历/子进程/**M3-14 std.compress（RFC1950/1951/1952 解码 + CRC32/Adler32）；M3-20 gzip/zlib 编码（stored block，level 0）**（Huffman 编码/压缩级别/流式/多 member M4）；M3-4 serialize/i18n；**M3-6 crypto SHA-1/HMAC/base64、URL 编解码/query 参数、RFC3339 parse/format** |
+| §14.1 | 标准库范围 | ✅ | io/core/text（含 UTF-8）/mem（Arena/FixedBuffer/CheckedSlice）/sort/collections（Vec/StringBuilder/StrMap/I64Map/Box/Pair/**DequeI64/PriorityQueueI64**）/json/time/encoding/rand/process/fs/sync/concurrency/channel/http/http_client/net/ws/fastcgi/log/metrics/trace/otlp/test/crypto/cli/http_ext/obs_rt/algorithms；TLS/压缩/Unicode 全文/目录遍历/子进程/**M3-14 std.compress 解码（RFC1950/1951/1952 + CRC32/Adler32）；M3-20 stored 编码；M3-21 fixed-Huffman 编码（LZ77，重复数据 1.8% ratio）**（dynamic Huffman/压缩级别/流式/多 member M4）；M3-4 serialize/i18n；**M3-6 crypto SHA-1/HMAC/base64、URL 编解码/query 参数、RFC3339 parse/format** |
 | §14.2–14.3 | API 设计/清单 | 🟡 | 文档模板（复杂度/分配/错误/线程安全）在 std 注释中执行；UTF-8 边界/编解码已实现（RFC-0015/RFC-0021）；"无 Zig 类型泄漏"由结构保证；自动检查未实现 |
 | §15.1 | Windows GUI | ⛔ | M4（`.zui` 已可编译期转换，渲染后端未实现；本仓库开发环境为 Linux） |
 | §15.2 | HTTP 语义 | ✅ | M2-10 HTTP/1.1 服务端、M2-21 HTTP 客户端、M2-24 WebSocket 服务端、**M3-16 WebSocket 客户端**（RFC-0033：Upgrade 握手 + Accept 校验 + 掩码帧/收发/ping-pong/close，e2e 8/8）、M2-26 TCP/FastCGI；M3-1 §15.2.1–15.2.6 语义层（std.http_ext）；**M3-17 HTTP gzip 请求/响应解码集成（RFC-0034）**；**M3-18 FastCGI 单连接多路复用（≤16 并发 request_id 交错，RFC-0035）**；HTTP/2/TLS/流式背压/分布式幂等未实现（M4） |
@@ -774,5 +774,17 @@
 - compress encode：`compress_gzip_encode`（RFC1952 头+stored BTYPE=00 blocks+CRC32/ISIZE）与
   `compress_zlib_encode`（RFC1950+adler32）；自测 14（+5）；stdlib_extra **78/78**（+4：往返 +
   python gzip/zlib 独立解压校验，3 次稳定）；仅 stored（无压缩率），Huffman/级别 M4。
-- 门禁：单测 **1566**、fmt **208 文件**、run.sh **35/35 + 59/59**、专项 e2e 全绿、docs_check PASS、
+- 门禁：单测 **1567**、fmt **208 文件**、run.sh **35/35 + 59/59**、专项 e2e 全绿、docs_check PASS、
   coverage gate PASS、code_size PASS、lint 43 文件 0 error/18 warning。
+
+## 附 49：M3-21（2026-11-08）— 跨目标构建 + fixed-Huffman 编码（RFC-0038）
+
+- 跨构建：`pipeline.BuildOptions.target` + `zig cc -target`（musl static、gnu dynamic）；CLI
+  `z build --target`；`tools/check_cross_build.sh` → `tests/cross_build.md`：6/6 组合 OK
+  （x86_64 musl static、x86_64 gnu dynamic、aarch64 musl static；ELF e_machine 62/62/183）；pipeline 479。
+- compress：LZ77（3B/32KB/链长 32）+ fixed Huffman 编码；`compress_*_encode_level`（0=stored 兼容、
+  1=fixed）；自测 20（+6）；stdlib_extra **82/82**（+4：fixed 往返/ratio<0.5/python gzip+zlib 校验）；
+  真实 ratio 2048B 重复文本 → 37B（1.8%）。
+- 门禁：单测 **1567**、fmt **208 文件**、run.sh **35/35 + 59/59**、专项 e2e 全绿、docs_check PASS、
+  coverage gate PASS、code_size PASS、lint 44 文件 0 error/18 warning、跨构建 6/6。
+- 限制：无交叉运行（需 qemu）；gnu 动态依赖 glibc；compress 无 dynamic Huffman/level 2-9。

@@ -75,7 +75,7 @@ const usage_text =
     \\    --coverage            function-level coverage instrumentation (build/test)
     \\    --edition <e>         language edition override (z2026|z2028)
     \\    -g, --debug-info      emit DWARF v5 debug info (release builds)
-    \\    --target <triple>     platform-check target (x86_64-linux-musl|x86_64-linux-gnu|aarch64-linux-musl)
+    \\    --target <triple>     build/check target (x86_64-linux-musl|x86_64-linux-gnu|aarch64-linux-musl)
     \\
 ;
 
@@ -223,6 +223,17 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                     return 2;
                 };
                 cli_edition = rest[i];
+            } else if (std.mem.eql(u8, a, "--target")) {
+                i += 1;
+                if (i >= rest.len) {
+                    try stderr.writeAll("z build: --target requires a triple (x86_64-linux-musl|x86_64-linux-gnu|aarch64-linux-musl)\n");
+                    return 2;
+                }
+                if (!isKnownTarget(rest[i])) {
+                    try stderr.print("z build: unknown target '{s}' (known: x86_64-linux-musl, x86_64-linux-gnu, aarch64-linux-musl)\n", .{rest[i]});
+                    return 2;
+                }
+                opts.target = rest[i];
             } else if (std.mem.eql(u8, a, "-g") or std.mem.eql(u8, a, "--debug-info")) {
                 // §17.2(1): emit DWARF v5 debug info in release builds.
                 opts.debug_info = true;

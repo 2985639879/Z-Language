@@ -145,6 +145,9 @@ jobs:
       - name: Platform check matrix (§7.4.2)
         run: bash tools/check_platform_matrix.sh --quick
 
+      - name: Cross-target build matrix (§7.4.2)
+        run: bash tools/check_cross_build.sh --quick
+
       - name: Toolchain self-check (§17.1)
         run: ./z self check
 

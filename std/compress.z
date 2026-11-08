@@ -16,7 +16,12 @@ import std.obs_rt;
 //! （RFC1950 + adler32 尾）。仅 **stored（level 0）**，无压缩率；Huffman 编码/
 //! 压缩级别留 M4。cap 不足 → `error.output_too_small`。
 //!
-//! 解码支持三类 block；**无堆分配**（全部定长栈数组、输出写调用方缓冲）、
+//! M3-21 增加 **fixed Huffman 编码（level=1）**：LZ77（3B 最小匹配、32KB 窗口、
+//! 链长上限 32）+ RFC1951 fixed 码表；`compress_*_encode_level(src,dst,cap,level)`
+//! （0=stored 保持兼容，1=fixed；缺省 `compress_*_encode` = level 0 兼容）。
+//! dynamic Huffman 编码/压缩级别选择仍为 M4。
+//!
+//! 解码支持三类 block；编码 LZ77 使用临时堆缓冲（head 16KB + prev 128KB，调用结束释放）、
 //! 不依赖 std.io/运行时；复杂度 O(输入+输出)；线程安全：纯函数。
 //! 限制（M4）：无多 member、无 preset dictionary、无 gzip 尾部多余字节容忍（严格报错）；
 //! 无 Huffman 编码/压缩级别。
@@ -2315,6 +2320,407 @@ pub fn compress_zlib_encode(src: str, dst: *mut u8, cap: usize) -> CompressError
     return p;
 }
 
+// ---------------------------------------------------------------------------
+// M3-21：fixed Huffman 编码（LZ77 + RFC1951 fixed 码表）
+// ---------------------------------------------------------------------------
+
+const FIXED_HASH_SIZE: usize = 4096;
+const FIXED_WINDOW: usize = 32768;
+const FIXED_MIN_MATCH: usize = 3;
+const FIXED_MAX_MATCH: usize = 258;
+const FIXED_CHAIN_LIMIT: usize = 32;
+
+const FIXED_LEN_BASE: [29]usize = [29]usize{
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    13,
+    15,
+    17,
+    19,
+    23,
+    27,
+    31,
+    35,
+    43,
+    51,
+    59,
+    67,
+    83,
+    99,
+    115,
+    131,
+    163,
+    195,
+    227,
+    258
+};
+const FIXED_LEN_EXTRA: [29]u32 = [29]u32{
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    1,
+    1,
+    2,
+    2,
+    2,
+    2,
+    3,
+    3,
+    3,
+    3,
+    4,
+    4,
+    4,
+    4,
+    5,
+    5,
+    5,
+    5,
+    0
+};
+const FIXED_DIST_BASE: [30]usize = [30]usize{
+    1,
+    2,
+    3,
+    4,
+    5,
+    7,
+    9,
+    13,
+    17,
+    25,
+    33,
+    49,
+    65,
+    97,
+    129,
+    193,
+    257,
+    385,
+    513,
+    769,
+    1025,
+    1537,
+    2049,
+    3073,
+    4097,
+    6145,
+    8193,
+    12289,
+    16385,
+    24577
+};
+const FIXED_DIST_EXTRA: [30]u32 = [30]u32{
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    2,
+    2,
+    3,
+    3,
+    4,
+    4,
+    5,
+    5,
+    6,
+    6,
+    7,
+    7,
+    8,
+    8,
+    9,
+    9,
+    10,
+    10,
+    11,
+    11,
+    12,
+    12,
+    13,
+    13
+};
+
+class HufWriter {
+    dst: *mut u8
+    cap: usize
+    pos: usize
+    buf: u64
+    cnt: u32
+    bad: bool
+
+    fn flush_byte(self: &mut HufWriter) -> void {
+        if (self.pos < self.cap) {
+            *(self.dst + self.pos) = (self.buf & 0xFF) as u8;
+        } else {
+            self.bad = true;
+        }
+        self.pos += 1;
+        self.buf = self.buf >> 8;
+        self.cnt = 0;
+    }
+
+    fn put_bit(self: &mut HufWriter, b: u32) -> void {
+        let bit = b & 1;
+        self.buf = self.buf | ((bit as u64) << self.cnt);
+        self.cnt += 1;
+        if (self.cnt == 8) {
+            self.flush_byte();
+        }
+    }
+
+    fn put_bits(self: &mut HufWriter, v: u32, n: u32) -> void {
+        var i: u32 = 0;
+        while (i < n) {
+            self.put_bit((v >> i) & 1);
+            i += 1;
+        }
+    }
+
+    /// Huffman 码按 MSB-first 写入。
+    fn put_huff(self: &mut HufWriter, code: u32, len: u32) -> void {
+        var i: u32 = 0;
+        while (i < len) {
+            self.put_bit((code >>(len - 1 - i)) & 1);
+            i += 1;
+        }
+    }
+
+    fn finish(self: &mut HufWriter) -> void {
+        if (self.cnt > 0) {
+            self.flush_byte();
+        }
+    }
+}
+
+fn fixed_lit_code(sym: u32) -> u32 {
+    if (sym <= 143) {
+        return 0x30 + sym;
+    }
+    if (sym <= 255) {
+        return 0x190 + (sym - 144);
+    }
+    if (sym <= 279) {
+        return sym - 256;
+    }
+    return 0xC0 + (sym - 280);
+}
+
+fn fixed_lit_len(sym: u32) -> u32 {
+    if (sym <= 143) {
+        return 8;
+    }
+    if (sym <= 255) {
+        return 9;
+    }
+    if (sym <= 279) {
+        return 7;
+    }
+    return 8;
+}
+
+fn put_fixed_lit(w: &mut HufWriter, sym: u32) -> void {
+    var ww: &mut HufWriter = w;
+    ww.put_huff(fixed_lit_code(sym), fixed_lit_len(sym));
+}
+
+fn lz_hash3(src: str, pos: usize) -> usize {
+    let a = src[pos] as usize;
+    let b = src[pos + 1] as usize;
+    let c = src[pos + 2] as usize;
+    return (((a * 251) + b) * 251 + c) & (FIXED_HASH_SIZE - 1);
+}
+
+fn lz_insert(head: *mut i32, prev: *mut i32, src: str, pos: usize, n: usize) -> void {
+    if (pos + 2 >= n) {
+        return;
+    }
+    let h = lz_hash3(src, pos);
+    * (prev + (pos & (FIXED_WINDOW - 1))) = *(head + h);
+    * (head + h) = pos as i32;
+}
+
+fn put_len_dist(w: &mut HufWriter, len: usize, dist: usize) -> void {
+    var ww: &mut HufWriter = w;
+    var idx: usize = 28;
+    while (idx > 0) {
+        if (len >= FIXED_LEN_BASE[idx]) {
+            break;
+        }
+        idx -= 1;
+    }
+    let code: u32 = (257 + idx) as u32;
+    ww.put_huff(fixed_lit_code(code), fixed_lit_len(code));
+    let extra = (len - FIXED_LEN_BASE[idx]) as u32;
+    ww.put_bits(extra, FIXED_LEN_EXTRA[idx]);
+    var didx: usize = 29;
+    while (didx > 0) {
+        if (dist >= FIXED_DIST_BASE[didx]) {
+            break;
+        }
+        didx -= 1;
+    }
+    ww.put_huff(didx as u32, 5);
+    let dextra = (dist - FIXED_DIST_BASE[didx]) as u32;
+    ww.put_bits(dextra, FIXED_DIST_EXTRA[didx]);
+}
+
+fn deflate_fixed_stream(src: str, dst: *mut u8, start: usize, cap: usize) -> i64 {
+    let n = @len(src);
+    let hraw = @alloc(FIXED_HASH_SIZE * 4) catch |e| {
+        return -1;
+    };
+    var head: *mut i32 = hraw as *mut i32;
+    var i: usize = 0;
+    while (i < FIXED_HASH_SIZE) {
+        *(head + i) = -1;
+        i += 1;
+    }
+    let praw = @alloc(FIXED_WINDOW * 4) catch |e| {
+        @free(hraw, FIXED_HASH_SIZE * 4);
+        return -1;
+    };
+    var prev: *mut i32 = praw as *mut i32;
+    i = 0;
+    while (i < FIXED_WINDOW) {
+        *(prev + i) = -1;
+        i += 1;
+    }
+    var w = HufWriter { dst: dst, cap: cap, pos: start, buf: 0, cnt: 0, bad: false };
+    // BFINAL=1, BTYPE=01（fixed Huffman）
+    w.put_bits(1, 1);
+    w.put_bits(1, 2);
+    var pos: usize = 0;
+    while (pos < n) {
+        var best_len: usize = 0;
+        var best_dist: usize = 0;
+        if (pos + 2 < n) {
+            let h = lz_hash3(src, pos);
+            var cand: i32 = *(head + h);
+            var chain: usize = 0;
+            while (cand >= 0 and chain < FIXED_CHAIN_LIMIT) {
+                let cp = cand as usize;
+                if (pos - cp > FIXED_WINDOW) {
+                    break;
+                }
+                if (src[cp] == src[pos] and src[cp + 1] == src[pos + 1] and src[cp + 2] == src[
+                    pos + 2]) {
+                    let maxl = n - pos;
+                    var ml: usize = FIXED_MIN_MATCH;
+                    var lim: usize = FIXED_MAX_MATCH;
+                    if (maxl < lim) {
+                        lim = maxl;
+                    }
+                    while (ml < lim and src[cp + ml] == src[pos + ml]) {
+                        ml += 1;
+                    }
+                    if (ml > best_len) {
+                        best_len = ml;
+                        best_dist = pos - cp;
+                    }
+                }
+                chain += 1;
+                cand = *(prev + (cp & (FIXED_WINDOW - 1)));
+            }
+        }
+        if (best_len >= FIXED_MIN_MATCH) {
+            put_len_dist((&mut w), best_len, best_dist);
+            var k: usize = 0;
+            while (k < best_len) {
+                lz_insert(head, prev, src, pos + k, n);
+                k += 1;
+            }
+            pos += best_len;
+        } else {
+            put_fixed_lit((&mut w), src[pos] as u32);
+            lz_insert(head, prev, src, pos, n);
+            pos += 1;
+        }
+    }
+    // 固定 Huffman 结束码 256（7 bits, code 0）
+    w.put_huff(0, 7);
+    w.finish();
+    @free(hraw, FIXED_HASH_SIZE * 4);
+    @free(praw, FIXED_WINDOW * 4);
+    if (w.bad) {
+        return -1;
+    }
+    return w.pos as i64;
+}
+
+fn compress_put_gzip_header(dst: *mut u8, cap: usize) -> usize {
+    var p: usize = 0;
+    p = compress_put_u8(dst, cap, p, 0x1F);
+    p = compress_put_u8(dst, cap, p, 0x8B);
+    p = compress_put_u8(dst, cap, p, 8);
+    p = compress_put_u8(dst, cap, p, 0);
+    p = compress_put_u32le(dst, cap, p, 0);
+    p = compress_put_u8(dst, cap, p, 0);
+    p = compress_put_u8(dst, cap, p, 3);
+    return p;
+}
+
+/// gzip 编码（level：0=stored 兼容、1=fixed Huffman；其它 → bad_block）。
+pub fn compress_gzip_encode_level(src: str, dst: *mut u8, cap: usize, level: i32) -> CompressError!usize {
+    if (level == 0) {
+        return compress_gzip_encode(src, dst, cap);
+    }
+    if (level != 1) {
+        return error.bad_block;
+    }
+    let p = compress_put_gzip_header(dst, cap);
+    let end = deflate_fixed_stream(src, dst, p, cap);
+    if (end < 0) {
+        return error.output_too_small;
+    }
+    var q: usize = end as usize;
+    if (q + 8 > cap) {
+        return error.output_too_small;
+    }
+    q = compress_put_u32le(dst, cap, q, compress_crc32(src, 0));
+    q = compress_put_u32le(dst, cap, q, (@len(src) & 0xFFFFFFFF) as u32);
+    return q;
+}
+
+/// zlib 编码（level：0=stored、1=fixed Huffman；其它 → bad_block）。
+pub fn compress_zlib_encode_level(src: str, dst: *mut u8, cap: usize, level: i32) -> CompressError!usize {
+    if (level == 0) {
+        return compress_zlib_encode(src, dst, cap);
+    }
+    if (level != 1) {
+        return error.bad_block;
+    }
+    var p: usize = 0;
+    p = compress_put_u8(dst, cap, p, 0x78);
+    p = compress_put_u8(dst, cap, p, 0x01);
+    let end = deflate_fixed_stream(src, dst, p, cap);
+    if (end < 0) {
+        return error.output_too_small;
+    }
+    var q: usize = end as usize;
+    if (q + 4 > cap) {
+        return error.output_too_small;
+    }
+    q = compress_put_u32be(dst, cap, q, compress_adler32(src, 1));
+    return q;
+}
+
 fn read_u32_le(s: str, at: usize) -> u32 {
     return ((s[at] as u32) |((s[at + 1] as u32) << 8)| ((s[at + 2] as u32) << 16) |((s[at + 3]
         as u32) << 24));
@@ -3058,4 +3464,248 @@ fn test_compress_zlib_encode_roundtrip() -> !void {
     @free(eraw, 128);
     @free(draw, 128);
     return;
+}
+
+fn compress_test_fill_pattern(dst: *mut u8, n: usize) -> void {
+    var i: usize = 0;
+    while (i < n) {
+        *(dst + i) = (97 + ((i % 4) as u8)) as u8;
+        i += 1;
+    }
+}
+
+#[test]
+fn test_compress_gzip_encode_fixed_roundtrip() -> !void {
+    let src = "hello fixed huffman encoding";
+    let eraw = @alloc(256) catch |e| {
+        return error.compress_test_failed;
+    };
+    var enc: *mut u8 = eraw as *mut u8;
+    let en = compress_gzip_encode_level(src, enc, 256, 1) catch |e| {
+        @free(eraw, 256);
+        return error.compress_test_failed;
+    };
+    if (en <= 18 or compress_peek_u8(enc, 0) != 0x1F) {
+        @free(eraw, 256);
+        return error.compress_test_failed;
+    }
+    let draw = @alloc(256) catch |e| {
+        @free(eraw, 256);
+        return error.compress_test_failed;
+    };
+    var dec: *mut u8 = draw as *mut u8;
+    let dn = compress_gzip_decode(obs_rt.zrt_str_make(enc, en), dec, 256) catch |e| {
+        @free(eraw, 256);
+        @free(draw, 256);
+        return error.compress_test_failed;
+    };
+    if (dn != @len(src)) {
+        @free(eraw, 256);
+        @free(draw, 256);
+        return error.compress_test_failed;
+    }
+    var i: usize = 0;
+    while (i < dn) {
+        if ((*(dec + i)) != src[i]) {
+            @free(eraw, 256);
+            @free(draw, 256);
+            return error.compress_test_failed;
+        }
+        i += 1;
+    }
+    @free(eraw, 256);
+    @free(draw, 256);
+    return;
+}
+
+#[test]
+fn test_compress_gzip_fixed_repetitive_ratio() -> !void {
+    let n: usize = 4096;
+    let sraw = @alloc(n) catch |e| {
+        return error.compress_test_failed;
+    };
+    var src: *mut u8 = sraw as *mut u8;
+    compress_test_fill_pattern(src, n);
+    let eraw = @alloc(n * 2) catch |e| {
+        @free(sraw, n);
+        return error.compress_test_failed;
+    };
+    var enc: *mut u8 = eraw as *mut u8;
+    let en = compress_gzip_encode_level(obs_rt.zrt_str_make(src, n), enc, n * 2, 1) catch |e| {
+        @free(sraw, n);
+        @free(eraw, n * 2);
+        return error.compress_test_failed;
+    };
+    // 重复文本 ratio 应 < 0.5（fixed Huffman + LZ77 长匹配）。
+    if (en * 10 >= n * 5) {
+        @free(sraw, n);
+        @free(eraw, n * 2);
+        return error.compress_test_failed;
+    }
+    let draw = @alloc(n) catch |e| {
+        @free(sraw, n);
+        @free(eraw, n * 2);
+        return error.compress_test_failed;
+    };
+    var dec: *mut u8 = draw as *mut u8;
+    let dn = compress_gzip_decode(obs_rt.zrt_str_make(enc, en), dec, n) catch |e| {
+        @free(sraw, n);
+        @free(eraw, n * 2);
+        @free(draw, n);
+        return error.compress_test_failed;
+    };
+    if (dn != n) {
+        @free(sraw, n);
+        @free(eraw, n * 2);
+        @free(draw, n);
+        return error.compress_test_failed;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        if ((*(dec + i)) != (*(src + i))) {
+            @free(sraw, n);
+            @free(eraw, n * 2);
+            @free(draw, n);
+            return error.compress_test_failed;
+        }
+        i += 1;
+    }
+    @free(sraw, n);
+    @free(eraw, n * 2);
+    @free(draw, n);
+    return;
+}
+
+#[test]
+fn test_compress_gzip_encode_fixed_empty() -> !void {
+    let eraw = @alloc(64) catch |e| {
+        return error.compress_test_failed;
+    };
+    var enc: *mut u8 = eraw as *mut u8;
+    let en = compress_gzip_encode_level("", enc, 64, 1) catch |e| {
+        @free(eraw, 64);
+        return error.compress_test_failed;
+    };
+    let draw = @alloc(16) catch |e| {
+        @free(eraw, 64);
+        return error.compress_test_failed;
+    };
+    var dec: *mut u8 = draw as *mut u8;
+    let dn = compress_gzip_decode(obs_rt.zrt_str_make(enc, en), dec, 16) catch |e| {
+        @free(eraw, 64);
+        @free(draw, 16);
+        return error.compress_test_failed;
+    };
+    if (dn != 0) {
+        @free(eraw, 64);
+        @free(draw, 16);
+        return error.compress_test_failed;
+    }
+    @free(eraw, 64);
+    @free(draw, 16);
+    return;
+}
+
+#[test]
+fn test_compress_gzip_encode_fixed_cap_error() -> !void {
+    let eraw = @alloc(8) catch |e| {
+        return error.compress_test_failed;
+    };
+    var enc: *mut u8 = eraw as *mut u8;
+    compress_gzip_encode_level("too small fixed", enc, 8, 1) catch |e| {
+        match e {
+            .output_too_small => {
+                @free(eraw, 8);
+                return;
+            },
+            .truncated => {
+                return error.compress_test_failed;
+            },
+            .bad_header => {
+                return error.compress_test_failed;
+            },
+            .bad_block => {
+                return error.compress_test_failed;
+            },
+            .bad_huffman => {
+                return error.compress_test_failed;
+            },
+        }
+    };
+    @free(eraw, 8);
+    return error.compress_test_failed;
+}
+
+#[test]
+fn test_compress_zlib_encode_fixed_roundtrip() -> !void {
+    let src = "zlib fixed huffman data fixed";
+    let eraw = @alloc(256) catch |e| {
+        return error.compress_test_failed;
+    };
+    var enc: *mut u8 = eraw as *mut u8;
+    let en = compress_zlib_encode_level(src, enc, 256, 1) catch |e| {
+        @free(eraw, 256);
+        return error.compress_test_failed;
+    };
+    if (compress_peek_u8(enc, 0) != 0x78) {
+        @free(eraw, 256);
+        return error.compress_test_failed;
+    }
+    let draw = @alloc(256) catch |e| {
+        @free(eraw, 256);
+        return error.compress_test_failed;
+    };
+    var dec: *mut u8 = draw as *mut u8;
+    let dn = compress_zlib_decode(obs_rt.zrt_str_make(enc, en), dec, 256) catch |e| {
+        @free(eraw, 256);
+        @free(draw, 256);
+        return error.compress_test_failed;
+    };
+    if (dn != @len(src)) {
+        @free(eraw, 256);
+        @free(draw, 256);
+        return error.compress_test_failed;
+    }
+    var i: usize = 0;
+    while (i < dn) {
+        if ((*(dec + i)) != src[i]) {
+            @free(eraw, 256);
+            @free(draw, 256);
+            return error.compress_test_failed;
+        }
+        i += 1;
+    }
+    @free(eraw, 256);
+    @free(draw, 256);
+    return;
+}
+
+#[test]
+fn test_compress_encode_bad_level() -> !void {
+    let eraw = @alloc(64) catch |e| {
+        return error.compress_test_failed;
+    };
+    var enc: *mut u8 = eraw as *mut u8;
+    compress_gzip_encode_level("x", enc, 64, 2) catch |e| {
+        match e {
+            .bad_block => {
+                @free(eraw, 64);
+                return;
+            },
+            .output_too_small => {
+                return error.compress_test_failed;
+            },
+            .truncated => {
+                return error.compress_test_failed;
+            },
+            .bad_header => {
+                return error.compress_test_failed;
+            },
+            .bad_huffman => {
+                return error.compress_test_failed;
+            },
+        }
+    };
+    @free(eraw, 64);
+    return error.compress_test_failed;
 }

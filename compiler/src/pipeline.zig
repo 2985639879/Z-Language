@@ -55,6 +55,9 @@ pub const BuildOptions = struct {
     test_fuzz_iters: u32 = 256,
     /// M3-4 §19.1/§19.2: per-function coverage instrumentation.
     coverage: bool = false,
+    /// M3-21 §7.4.2: target triple forwarded to `zig cc -target` (C + runtime
+    /// object share it). Null = host behavior (x86_64-linux-musl/static).
+    target: ?[]const u8 = null,
     /// M3-8 §19.1.1: isolated build directory for generated C/binary/runtime
     /// objects (parallel `z test` uses one directory per test file). Null keeps
     /// the historical single-file path `build/<stem>{.c,_test}` unchanged.
@@ -713,12 +716,22 @@ fn ccBaseArgs(
     optimize: Optimize,
     runtime_dir: []const u8,
     link_mode: LinkMode,
+    target: ?[]const u8,
     debug_info: bool,
 ) !std.ArrayList([]const u8) {
     var args = std.ArrayList([]const u8).init(alloc);
     try args.append(zig);
     try args.append("cc");
-    if (link_mode == .static) {
+    if (target) |t| {
+        // §7.4.2 cross-target: C TU and runtime object are compiled for the
+        // requested triple. musl targets keep the self-contained static link;
+        // gnu targets use the dynamic libc link (static glibc unsupported).
+        try args.append("-target");
+        try args.append(t);
+        if (link_mode == .static and std.mem.endsWith(u8, t, "-musl")) {
+            try args.append("-static");
+        }
+    } else if (link_mode == .static) {
         // §1.1(7): self-contained static binaries. musl + -static gives a
         // fully static ELF; on failure we fall back to host dynamic linking.
         try args.append("-target");
@@ -764,9 +777,10 @@ fn runtimeObjArgs(
     runtime_dir: []const u8,
     obj_path: []const u8,
     link_mode: LinkMode,
+    target: ?[]const u8,
     debug_info: bool,
 ) ![][]const u8 {
-    var args = try ccBaseArgs(alloc, zig, optimize, runtime_dir, link_mode, debug_info);
+    var args = try ccBaseArgs(alloc, zig, optimize, runtime_dir, link_mode, target, debug_info);
     try args.append("-c");
     try args.append(try std.fmt.allocPrint(alloc, "{s}/zrt.c", .{runtime_dir}));
     try args.append("-o");
@@ -784,9 +798,10 @@ fn ccArgs(
     out_path: []const u8,
     link_mode: LinkMode,
     ablate_checks: bool,
+    target: ?[]const u8,
     debug_info: bool,
 ) ![][]const u8 {
-    var args = try ccBaseArgs(alloc, zig, optimize, runtime_dir, link_mode, debug_info);
+    var args = try ccBaseArgs(alloc, zig, optimize, runtime_dir, link_mode, target, debug_info);
     if (ablate_checks) {
         // §8.4.2 ablation study only; zrt.h turns generated check calls into
         // identity ops. Applied only to the generated TU (runtime object is shared).
@@ -887,12 +902,12 @@ fn buildWith(
         }
         fn go(a: std.mem.Allocator, z: []const u8, o: BuildOptions, rd: []const u8, cp: []const u8, op: []const u8, st: []const u8, bd: []const u8, mode: LinkMode, quiet: bool) !bool {
             const obj = try objPath(a, bd, st, @tagName(mode));
-            const ok_rt = try runZigCc(a, try runtimeObjArgs(a, z, o.optimize, rd, obj, mode, o.debug_info), quiet);
+            const ok_rt = try runZigCc(a, try runtimeObjArgs(a, z, o.optimize, rd, obj, mode, o.target, o.debug_info), quiet);
             if (!ok_rt) {
                 deleteFileAny(obj);
                 return false;
             }
-            const ok = try runZigCc(a, try ccArgs(a, z, o.optimize, rd, cp, obj, op, mode, o.ablate_checks, o.debug_info), quiet);
+            const ok = try runZigCc(a, try ccArgs(a, z, o.optimize, rd, cp, obj, op, mode, o.ablate_checks, o.target, o.debug_info), quiet);
             deleteFileAny(obj);
             return ok;
         }
@@ -1288,8 +1303,8 @@ test "pipeline: root/toolchain discovery and cc args" {
     _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
     const zig = try findZig(alloc, root);
     try std.testing.expect(zig.len > 0);
-    const link_args = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/zrt_a_static.o", "build/a", .static, false, false);
-    const obj_args = try runtimeObjArgs(alloc, zig, .ReleaseSafe, "runtime", "build/zrt_a_static.o", .static, false);
+    const link_args = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/zrt_a_static.o", "build/a", .static, false, null, false);
+    const obj_args = try runtimeObjArgs(alloc, zig, .ReleaseSafe, "runtime", "build/zrt_a_static.o", .static, null, false);
     var saw_std = false;
     var saw_obj = false;
     var saw_static = false;
@@ -1314,7 +1329,7 @@ test "pipeline: root/toolchain discovery and cc args" {
     // §8.4.2: runtime object compile must NOT apply the ablation macro.
     for (obj_args) |a| try std.testing.expect(!std.mem.eql(u8, a, "-DZRT_ABLATE_CHECKS"));
     // §8.4.2 ablation: `--ablate-checks` must reach zig cc as a -D flag.
-    const ablated = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/zrt_a_static.o", "build/a", .static, true, false);
+    const ablated = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/zrt_a_static.o", "build/a", .static, true, null, false);
     var saw_ablate = false;
     for (ablated) |a| {
         if (std.mem.eql(u8, a, "-DZRT_ABLATE_CHECKS")) saw_ablate = true;
@@ -2357,6 +2372,48 @@ test "pipeline: M3-9 unused-import reachability pruning + used/conservative keep
     _ = try build(alloc, .{ .input = fp_src, .build_dir = dir ++ "/fp", .keep_c = true, .optimize = .Debug });
     const fp_c = try std.fs.cwd().readFileAlloc(alloc, dir ++ "/fp/fp.c", 8 * 1024 * 1024);
     try std.testing.expect(std.mem.indexOf(u8, fp_c, "z_json_parse") != null);
+}
+
+test "pipeline: M3-21 BuildOptions.target cross builds (ELF machine)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("examples/hello.z", .{}) catch return error.SkipZigTest;
+    const dir = "/tmp/z_pipeline_test_cross";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makePath(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    // Default (target=null) keeps the historical host build behavior.
+    const host_out = try std.fmt.allocPrint(alloc, "{s}/hello_host", .{dir});
+    const host_bin = try build(alloc, .{ .input = "examples/hello.z", .output = host_out, .optimize = .ReleaseSafe });
+    const host_data = try std.fs.cwd().readFileAlloc(alloc, host_bin, 8 * 1024 * 1024);
+    try std.testing.expectEqual(@as(u16, 62), std.mem.readInt(u16, host_data[18..20], .little));
+    const Case = struct { triple: []const u8, machine: u16 };
+    const cases = [_]Case{
+        .{ .triple = "x86_64-linux-musl", .machine = 62 },
+        .{ .triple = "x86_64-linux-gnu", .machine = 62 },
+        .{ .triple = "aarch64-linux-musl", .machine = 183 },
+    };
+    for (cases) |c| {
+        const out = try std.fmt.allocPrint(alloc, "{s}/hello_{s}", .{ dir, c.triple });
+        const bin = try build(alloc, .{
+            .input = "examples/hello.z",
+            .output = out,
+            .build_dir = try std.fmt.allocPrint(alloc, "{s}/b_{s}", .{ dir, c.triple }),
+            .target = c.triple,
+            .optimize = .ReleaseSafe,
+        });
+        const data = try std.fs.cwd().readFileAlloc(alloc, bin, 8 * 1024 * 1024);
+        try std.testing.expect(data.len > 20);
+        try std.testing.expectEqual(@as(u8, 0x7f), data[0]);
+        try std.testing.expectEqual(@as(u8, 'E'), data[1]);
+        try std.testing.expectEqual(@as(u8, 'L'), data[2]);
+        try std.testing.expectEqual(@as(u8, 'F'), data[3]);
+        const machine = std.mem.readInt(u16, data[18..20], .little);
+        try std.testing.expectEqual(c.machine, machine);
+    }
 }
 
 test "pipeline: M3-8 isolated build_dir allows same-stem parallel tests" {

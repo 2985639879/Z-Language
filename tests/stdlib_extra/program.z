@@ -1615,5 +1615,96 @@ fn main() -> !void {
     @free(e320_draw, 256);
     @free(e320_zraw, 256);
 
+    // M3-21 fixed Huffman 编码（level=1）：重复文本往返 + ratio < 0.5 + 写文件供 python 解压
+    let f320_n: usize = 2048;
+    let f320_sraw = @alloc(f320_n) catch |e| {
+        io.println("enc_alloc_failed");
+        return;
+    };
+    var f320_src: *mut u8 = f320_sraw as *mut u8;
+    var f320_i: usize = 0;
+    while (f320_i < f320_n) {
+        *(f320_src + f320_i) = (97 + ((f320_i % 4) as u8)) as u8;
+        f320_i += 1;
+    }
+    let f320_sstr = obs_rt.zrt_str_make(f320_src, f320_n);
+    let f320_eraw = @alloc(f320_n * 2) catch |e| {
+        io.println("enc_alloc_failed");
+        @free(f320_sraw, f320_n);
+        return;
+    };
+    var f320_enc: *mut u8 = f320_eraw as *mut u8;
+    let f320_en = compress.compress_gzip_encode_level(f320_sstr, f320_enc, f320_n * 2, 1) catch |e| {
+        io.println("enc_fixed_failed");
+        @free(f320_sraw, f320_n);
+        @free(f320_eraw, f320_n * 2);
+        return;
+    };
+    let f320_draw = @alloc(f320_n) catch |e| {
+        io.println("enc_alloc_failed");
+        @free(f320_sraw, f320_n);
+        @free(f320_eraw, f320_n * 2);
+        return;
+    };
+    var f320_dec: *mut u8 = f320_draw as *mut u8;
+    let f320_dn = compress.compress_gzip_decode(obs_rt.zrt_str_make(f320_enc, f320_en), f320_dec,
+        f320_n) catch |e| {
+        io.println("enc_fixed_decode_failed");
+        @free(f320_sraw, f320_n);
+        @free(f320_eraw, f320_n * 2);
+        @free(f320_draw, f320_n);
+        return;
+    };
+    var f320_ok = f320_dn == f320_n;
+    if (f320_ok) {
+        var f320_j: usize = 0;
+        while (f320_j < f320_n) {
+            if ((*(f320_dec + f320_j)) != (*(f320_src + f320_j))) {
+                f320_ok = false;
+            }
+            f320_j += 1;
+        }
+    }
+    io.print("gzip_fixed_ok=");
+    io.print_bool(f320_ok);
+    io.newline();
+    io.print("gzip_fixed_ratio_ok=");
+    io.print_bool(f320_en * 10 < f320_n * 5);
+    io.newline();
+    io.print("gzip_fixed_ratio_permille=");
+    io.print_int(((f320_en * 1000) / f320_n) as i64);
+    io.newline();
+
+    let f320_zraw = @alloc(f320_n * 2) catch |e| {
+        io.println("enc_alloc_failed");
+        @free(f320_sraw, f320_n);
+        @free(f320_eraw, f320_n * 2);
+        @free(f320_draw, f320_n);
+        return;
+    };
+    var f320_zenc: *mut u8 = f320_zraw as *mut u8;
+    let f320_zen = compress.compress_zlib_encode_level(f320_sstr, f320_zenc, f320_n * 2, 1) catch |e| {
+        io.println("enc_fixed_zlib_failed");
+        @free(f320_sraw, f320_n);
+        @free(f320_eraw, f320_n * 2);
+        @free(f320_draw, f320_n);
+        @free(f320_zraw, f320_n * 2);
+        return;
+    };
+    if (proc_argc() > 6) {
+        fs_write_file(proc_arg(6), f320_enc, f320_en) catch |e| {
+            io.println("enc_write_failed");
+        };
+    }
+    if (proc_argc() > 7) {
+        fs_write_file(proc_arg(7), f320_zenc, f320_zen) catch |e| {
+            io.println("enc_write_failed");
+        };
+    }
+    @free(f320_sraw, f320_n);
+    @free(f320_eraw, f320_n * 2);
+    @free(f320_draw, f320_n);
+    @free(f320_zraw, f320_n * 2);
+
     io.println("stdlib_extra_ok");
 }
