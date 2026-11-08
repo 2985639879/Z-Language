@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-11）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-12）
 
-- 日期：2026-11-08（M3-11）
+- 日期：2026-11-08（M3-12）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -75,6 +75,7 @@
 | M3-9 | 模块级按需引用裁剪 + std.config（RFC-0030） | unused import 0 bytes、strict-size 105/105、stdlib_extra 65/65 |
 | M3-10 | 哈希表（StrMap/I64Map）+ z self（RFC-0031） | collections 15、z self 13、benchmark 29–117ns/op |
 | M3-11 | 错误 payload（RFC-0003） | parser 136、checker 343、codegen 44、e2e 30/57、payload 42/7/-2/-5/-3 |
+| M3-12 | 错误 payload ABI 收尾（void 联合 + str payload，RFC-0003） | checker 348、codegen 50、e2e 31/57、v1=5/v2=boom/v3=-1/v4=0 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 最终结论：达标
 
@@ -209,7 +210,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   CI 门禁（等价/双模式/算法注册表/lint/高并发/平台/文档）与 1399 单测 + 29/29+52/52 e2e。
 - **仍未实现/未达标（如实）**：
   1. **§5.3 comptime 块/反射/求值预算**（仅 `comptime` 值参数）；
-  2. **§6 错误 payload 的 str/聚合类型与 `!void` 联合统一 ABI**（RFC-0003 已实现标量 payload；上述限制 M4）；
+  2. **§6 错误 payload 的 float/char/聚合类型与所有权/drop 语义**（RFC-0003 已实现标量+str payload、void 联合带槽；上述限制 M4）；
   3. **§4.1 `shared` 引用计数**（Send/Sync 为保守近似）；
   4. **§10.2 真实 10k 活连接 C10K 未验证**（1000 并发 keep-alive 0 fail；客户端/资源限制）；
   5. **§15.2 TLS/HTTP2/WebSocket 客户端/分片/deflate/FastCGI multiplex**；
@@ -219,7 +220,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   9. **§15.3 数据层**（官方库范围）；**§17 LSP/DAP/profile/repl/preview**；
   10. **§19.1 mock/test 级并行/fuzz 覆盖率引导**；**§19.2 C10K 门禁**；
   11. **超范围**：Windows GUI/注册表、macOS 打包、WASM 后端、官方公共注册表。
-- 门禁现状：单测 **1454**、e2e **30/30 + 57/57**、fmt **196 文件**、docs_check/code_size/lint/平台矩阵等全绿。
+- 门禁现状：单测 **1476**、e2e **31/31 + 57/57**、fmt **197 文件**、docs_check/code_size/lint/平台矩阵等全绿。
 - 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。
 - 复现：`bash tools/docs_check.sh` 校验文档一致性；`zig build test` / `sh tests/run.sh` /
   `tools/fmt_check.sh` / `benchmarks/*/run.sh` / `tools/*_gate.sh` 为完整门禁集合。

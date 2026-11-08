@@ -1,11 +1,11 @@
 module main;
 
 error CodeError {
-    text: str
+    big: f64
 }
 
 fn f() -> CodeError!i32 {
-    return error.text("x");
+    return error.big(1.0);
 }
 
 fn main() -> !void {

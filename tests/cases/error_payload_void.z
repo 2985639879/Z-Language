@@ -1,0 +1,64 @@
+module main;
+
+import std.io;
+
+// RFC-0003 / M3-12：void 错误联合也携带 payload，经 void 返回函数 try 传播不丢失；
+// str payload 为非拥有的 16B 视图。
+error FileError {
+    not_found: i32
+    text: str
+    denied
+}
+
+fn fail_void(which: i32) -> FileError!void {
+    if (which == 1) {
+        return error.not_found(5);
+    }
+    if (which == 2) {
+        return error.text("boom");
+    }
+    if (which == 3) {
+        return error.denied;
+    }
+    return;
+}
+
+/// void 返回函数中的 try 传播仍保留 payload。
+fn relay_void(which: i32) -> FileError!void {
+    try fail_void(which);
+    return;
+}
+
+fn run(which: i32) -> i32 {
+    relay_void(which) catch |err| {
+        return match err {
+            .not_found(code) => {
+                code
+            }
+            .text(msg) => {
+                io.println(msg);
+                9
+            }
+            .denied => {
+                -1
+            }
+        };
+    };
+    return 0;
+}
+
+fn main() -> i32 {
+    io.print("v1=");
+    io.print_int(run(1) as i64);
+    io.println("");
+    io.print("v2=");
+    io.print_int(run(2) as i64);
+    io.println("");
+    io.print("v3=");
+    io.print_int(run(3) as i64);
+    io.println("");
+    io.print("v4=");
+    io.print_int(run(4) as i64);
+    io.println("");
+    return 0;
+}

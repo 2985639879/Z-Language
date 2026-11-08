@@ -1,6 +1,6 @@
 # RFC-0003: 带 payload 的具体错误集（实现中，M3-11）
 
-- 状态：**已实现（M3-11，2026-11-08；标量 payload；str/聚合与 void 联合统一留 M4）**
+- 状态：**已实现（M3-11 标量 payload；M3-12 扩展 str payload + void 联合 payload 槽）**
 - 关联规范：§6.1.5（错误 payload）、§6.6（错误收敛）、§10.7（错误上下文）
 - 前置：RFC-0002（具体错误集 E0606/E0607/E0608）
 
@@ -75,6 +75,17 @@ fn main() -> i32 {
 - 证据：parser 136（+5）、checker 343（+7）、codegen 44（+6）、fmt 211（+4）；e2e
   `tests/cases/error_payload.z`（42/7/-2/-5/-3）、负向 5 条 E0606（类型不匹配/缺实参/多实参/
   不支持类型/无 payload 带 binding）；run.sh **30/30 + 57/57**。
-- 限制（如实）：**`!void`/`Set!void` 错误联合仍为 `uint32_t` 无 payload 槽**，payload 经 void 返回
-  函数 `try` 传播会丢失（M4 统一 ABI）；payload 仅标量、16B 槽、不可 str/聚合；跨错误集同名变体
-  payload 类型冲突 E0606；槽为非稳定内部 ABI、无所有权语义。
+- 限制（如实，M3-12 后）：payload 类型 = i32/i64/u32/u64/usize/bool/**str**（float/char/聚合 M4 E0606）；
+  16B 槽；**str 为借用视图（无所有权/生命周期跟踪，用户保证）**；无 drop 语义；跨错误集同名变体
+  payload 类型冲突 E0606；槽为非稳定内部 ABI；payload 跨 `zrt` 边界（scope leave 等）只保留 `.err`。
+
+## 6. M3-12 扩展（void 联合 + str payload）
+
+- ABI：`!void`/`Set!void` 联合也改为 `{ uint32_t err; _Alignas(8) uint8_t z_payload[16]; }`（`ze_void`），
+  因此 payload 经 void 返回函数 `try` 传播不再丢失；`error.text("...")` 的 str 视图（16B）写入槽，
+  match `.text(msg)` 读回。
+- 适配：函数签名/原型、return error（统一 temp + err + 槽 memcpy）、try/块级 try 复制槽、
+  catch `z_ep[16]`、match 读取、`.err` 判定、spawn thunk、无值 return fallback。
+- 证据：checker **348**（+5）、codegen **50**（+6）、pipeline **447**（+11）；e2e
+  `tests/cases/error_payload_void.z`（v1=5 / v2=boom→9 / v3=-1 / v4=0，str payload 打印）；
+  run.sh **31/31 + 57/57**；e2e 负向 float payload E0606。

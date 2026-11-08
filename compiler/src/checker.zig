@@ -550,7 +550,7 @@ const Checker = struct {
     fn isErrorPayloadType(self: *Checker, t: TypeId) bool {
         const ty = self.ctx.get(t);
         return switch (ty) {
-            .bool_ => true,
+            .bool_, .str => true,
             .int => |i| i.bits == 32 or i.bits == 64,
             else => false,
         };
@@ -2136,7 +2136,7 @@ const Checker = struct {
                         const pt = try self.resolveType(pref, v.span);
                         if (pt != types.unknown_type) {
                             if (!self.isErrorPayloadType(pt)) {
-                                try self.errf("E0606", v.span, "error payload type '{s}' is not supported in M3-11; use i32/i64/u32/u64/usize/bool (str/aggregate payloads are M4)", .{self.describe(pt)});
+                                try self.errf("E0606", v.span, "error payload type '{s}' is not supported in M3-12; use i32/i64/u32/u64/usize/bool/str (float/char/aggregate payloads are M4)", .{self.describe(pt)});
                             } else {
                                 payload_ty = pt;
                             }
@@ -11048,7 +11048,7 @@ test "E0606 no-payload variant cannot bind a payload in match" {
     try expectDiagContains(&diags, "E0606", "no payload");
 }
 
-test "E0606 unsupported error payload type" {
+test "E0606 unsupported error payload type (float)" {
     const parser = @import("parser.zig");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -11057,7 +11057,7 @@ test "E0606 unsupported error payload type" {
         \\module main;
         \\
         \\error Bad {
-        \\    msg: str
+        \\    ratio: f64
         \\}
         \\
         \\fn main() -> !void {
@@ -11069,4 +11069,201 @@ test "E0606 unsupported error payload type" {
     const diags = try runChecked(&arena, &file);
     try expectCodeCount(&diags, "E0606", 1);
     try expectDiagContains(&diags, "E0606", "not supported");
+}
+
+
+test "positive: str error payload construct and match binding (M3-12)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error FileError {
+        \\    text: str
+        \\    other
+        \\}
+        \\
+        \\fn fail() -> FileError!void {
+        \\    return error.text("hello");
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    fail() catch |err| {
+        \\        match err {
+        \\            .text(s) => {
+        \\                @println(s);
+        \\                return;
+        \\            }
+        \\            .other => {
+        \\                return;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "positive: void payload return in Set!void and inferred !void functions" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error FileError {
+        \\    text: str
+        \\    other
+        \\}
+        \\
+        \\fn concrete() -> FileError!void {
+        \\    return error.text("concrete");
+        \\}
+        \\
+        \\fn inferred() -> !void {
+        \\    return error.text("inferred");
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    concrete() catch |err| {
+        \\        match err {
+        \\            .text(s) => {
+        \\                @println(s);
+        \\                return;
+        \\            }
+        \\            .other => {
+        \\                return;
+        \\            }
+        \\        }
+        \\    };
+        \\    inferred() catch |err| {
+        \\        match err {
+        \\            .text(s) => {
+        \\                @println(s);
+        \\                return;
+        \\            }
+        \\            else => {
+        \\                return;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "positive: void try propagation keeps payload types" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error E {
+        \\    text: str
+        \\    code: i32
+        \\}
+        \\
+        \\fn inner() -> E!void {
+        \\    return error.text("x");
+        \\}
+        \\
+        \\fn outer() -> E!void {
+        \\    try inner();
+        \\    return error.code(5);
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    outer() catch |err| {
+        \\        match err {
+        \\            .text(s) => {
+        \\                @println(s);
+        \\                return;
+        \\            }
+        \\            .code(c) => {
+        \\                @print_i(c as i64);
+        \\                return;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0606 void fallible try subset mismatch still reported" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error A {
+        \\    a_err: i32
+        \\}
+        \\
+        \\error B {
+        \\    b_err: i32
+        \\}
+        \\
+        \\fn fa() -> A!void {
+        \\    return error.a_err(1);
+        \\}
+        \\
+        \\fn fb() -> B!void {
+        \\    try fa();
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0606", 1);
+}
+
+test "E0606 str payload type mismatch" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error E {
+        \\    text: str
+        \\}
+        \\
+        \\fn f() -> E!void {
+        \\    return error.text(1);
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0606", 1);
+    try expectDiagContains(&diags, "E0606", "expects type 'str'");
 }

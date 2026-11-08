@@ -31,8 +31,9 @@ fn main() -> i32 {
 }
 ```
 
-- payload 由 16B 内部槽携带；`try` 传播保留 payload；**`!void`/`Set!void` 联合无槽，payload 经
-  void 返回函数传播会丢失（M4）**；str/聚合 payload 未支持（E0606）。
+- payload 由 16B 内部槽携带；`try` 传播保留 payload；**`!void`/`Set!void` 联合同样带槽（M3-12），
+  void 返回函数 try 传播不丢失**；payload 类型 i32/i64/u32/u64/usize/bool/str（str 为借用视图，
+  无所有权）；float/char/聚合 payload E0606（M4）。
 
 ## 1. 编译单元
 
