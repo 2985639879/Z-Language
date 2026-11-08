@@ -26,6 +26,25 @@ pub const GenStats = struct {
     declarations: usize = 0,
 };
 
+/// Output format for `z doc` (default Markdown for backward compatibility).
+pub const Format = enum {
+    md,
+    html,
+
+    pub fn extension(self: Format) []const u8 {
+        return switch (self) {
+            .md => "md",
+            .html => "html",
+        };
+    }
+};
+
+pub fn parseFormat(text: []const u8) !Format {
+    if (std.mem.eql(u8, text, "md") or std.mem.eql(u8, text, "markdown")) return .md;
+    if (std.mem.eql(u8, text, "html")) return .html;
+    return error.InvalidFormat;
+}
+
 const DeclKind = enum {
     fn_,
     struct_,
@@ -71,6 +90,7 @@ const FileDoc = struct {
 
 pub fn run(alloc: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !u8 {
     var out_dir: []const u8 = "docs/api";
+    var format: Format = .md;
     var paths = std.ArrayList([]const u8).init(alloc);
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -82,6 +102,22 @@ pub fn run(alloc: std.mem.Allocator, args: []const []const u8, stdout: anytype, 
                 return 2;
             }
             out_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--format")) {
+            i += 1;
+            if (i >= args.len) {
+                try stderr.writeAll("z doc: missing value for --format (expected md|html)\n");
+                return 2;
+            }
+            format = parseFormat(args[i]) catch {
+                try stderr.print("z doc: unknown format '{s}' (expected md|html)\n", .{args[i]});
+                return 2;
+            };
+        } else if (std.mem.startsWith(u8, arg, "--format=")) {
+            const value = arg["--format=".len..];
+            format = parseFormat(value) catch {
+                try stderr.print("z doc: unknown format '{s}' (expected md|html)\n", .{value});
+                return 2;
+            };
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             try stdout.writeAll(usage_text);
             return 0;
@@ -93,7 +129,7 @@ pub fn run(alloc: std.mem.Allocator, args: []const []const u8, stdout: anytype, 
         }
     }
     if (paths.items.len == 0) try paths.append(".");
-    const stats = generate(alloc, paths.items, out_dir) catch |e| {
+    const stats = generateFormat(alloc, paths.items, out_dir, format) catch |e| {
         try stderr.print("z doc: {s}\n", .{@errorName(e)});
         return 1;
     };
@@ -102,11 +138,13 @@ pub fn run(alloc: std.mem.Allocator, args: []const []const u8, stdout: anytype, 
 }
 
 const usage_text =
-    \\usage: z doc [--out DIR] [PATH...]
+    \\usage: z doc [--out DIR] [--format md|html] [PATH...]
     \\
-    \\Generate Markdown API docs from `.z` module/declaration comments.
+    \\Generate API docs from `.z` module/declaration comments.
     \\PATH may be a .z file or a directory (recursively scanned); default: "."
-    \\Default output directory: docs/api (index.md + one page per module).
+    \\Default output directory: docs/api (index + one page per module).
+    \\--format md (default) writes index.md/<module>.md; html writes
+    \\index.html/<module>.html with escaped text and inline styles.
     \\
 ;
 
@@ -115,6 +153,10 @@ const usage_text =
 // ---------------------------------------------------------------------------
 
 pub fn generate(alloc: std.mem.Allocator, source_paths: []const []const u8, out_dir: []const u8) !GenStats {
+    return generateFormat(alloc, source_paths, out_dir, .md);
+}
+
+pub fn generateFormat(alloc: std.mem.Allocator, source_paths: []const []const u8, out_dir: []const u8, format: Format) !GenStats {
     var files = std.ArrayList([]const u8).init(alloc);
     for (source_paths) |p| try collectZFiles(alloc, p, &files);
     sortStrings(files.items);
@@ -149,16 +191,24 @@ pub fn generate(alloc: std.mem.Allocator, source_paths: []const []const u8, out_
         } else {
             try used_names.put(safe, 1);
         }
-        const page = try renderModulePage(alloc, name, path, doc);
-        try writeOutFile(alloc, out_dir, try std.fmt.allocPrint(alloc, "{s}.md", .{name}), page);
+        const page = switch (format) {
+            .md => try renderModulePage(alloc, name, path, doc),
+            .html => try renderModuleHtml(alloc, name, path, doc),
+        };
+        const page_file = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ name, format.extension() });
+        try writeOutFile(alloc, out_dir, page_file, page);
         try entries.append(.{
             .name = name,
-            .file = try std.fmt.allocPrint(alloc, "{s}.md", .{name}),
+            .file = page_file,
             .summary = firstDocLine(doc.module_docs),
         });
     }
 
-    try writeOutFile(alloc, out_dir, "index.md", try renderIndex(alloc, entries.items, stats.modules));
+    const index = switch (format) {
+        .md => try renderIndex(alloc, entries.items, stats.modules),
+        .html => try renderIndexHtml(alloc, entries.items, stats.modules),
+    };
+    try writeOutFile(alloc, out_dir, try std.fmt.allocPrint(alloc, "index.{s}", .{format.extension()}), index);
     return stats;
 }
 
@@ -183,6 +233,118 @@ fn renderIndex(alloc: std.mem.Allocator, entries: []const IndexEntry, module_cou
         if (e.summary.len != 0) try w.print(" — {s}", .{e.summary});
         try w.writeAll("\n");
     }
+    return out.toOwnedSlice();
+}
+
+const html_style =
+    "<style>body{font-family:system-ui,sans-serif;max-width:52rem;margin:2rem auto;padding:0 1rem;line-height:1.5}" ++
+    "h1,h2{line-height:1.2}code{font-family:ui-monospace,monospace;background:#f4f4f4;padding:0 .2em;border-radius:3px}" ++
+    "pre{background:#f4f4f4;padding:.8rem;overflow:auto;border-radius:4px}pre code{background:none;padding:0}" ++
+    ".source{color:#555}</style>";
+
+fn htmlEscape(alloc: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out = std.ArrayList(u8).init(alloc);
+    try appendHtmlEscaped(&out, text);
+    return out.toOwnedSlice();
+}
+
+fn appendHtmlEscaped(out: *std.ArrayList(u8), text: []const u8) !void {
+    for (text) |c| {
+        switch (c) {
+            '&' => try out.appendSlice("&amp;"),
+            '<' => try out.appendSlice("&lt;"),
+            '>' => try out.appendSlice("&gt;"),
+            '"' => try out.appendSlice("&quot;"),
+            '\'' => try out.appendSlice("&#39;"),
+            else => try out.append(c),
+        }
+    }
+}
+
+fn writeHtmlHead(w: anytype, title: []const u8) !void {
+    try w.writeAll("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
+    try w.print("<title>{s}</title>\n", .{title});
+    try w.writeAll(html_style);
+    try w.writeAll("\n</head>\n<body>\n");
+}
+
+fn renderModuleHtml(alloc: std.mem.Allocator, name: []const u8, path: []const u8, doc: FileDoc) ![]const u8 {
+    var out = std.ArrayList(u8).init(alloc);
+    const w = out.writer();
+    const safe_name = try htmlEscape(alloc, name);
+    try writeHtmlHead(w, try std.fmt.allocPrint(alloc, "{s} — Z API", .{safe_name}));
+    try w.print("<h1>{s}</h1>\n", .{safe_name});
+    try w.writeAll("<p class=\"source\">Source: <code>");
+    try appendHtmlEscaped(&out, path);
+    try w.writeAll("</code></p>\n");
+    try w.writeAll("<h2>Module documentation</h2>\n");
+    if (doc.module_docs.len == 0) {
+        try w.writeAll("<p>(no docs)</p>\n");
+    } else {
+        for (doc.module_docs) |line| {
+            if (line.len == 0) {
+                try w.writeAll("<p></p>\n");
+            } else {
+                try w.writeAll("<p>");
+                try appendHtmlEscaped(&out, line);
+                try w.writeAll("</p>\n");
+            }
+        }
+    }
+    try w.writeAll("<h2>Public API</h2>\n");
+    if (doc.decls.len == 0) {
+        try w.writeAll("<p>No public declarations found.</p>\n");
+    } else {
+        for (doc.decls) |decl| {
+            try w.writeAll("<h2><code>");
+            try appendHtmlEscaped(&out, decl.name);
+            try w.writeAll("</code></h2>\n<pre><code>");
+            try appendHtmlEscaped(&out, decl.signature);
+            try w.writeAll("</code></pre>\n");
+            if (decl.docs.len == 0) {
+                try w.writeAll("<p>(no docs)</p>\n");
+            } else {
+                for (decl.docs) |line| {
+                    if (line.len == 0) {
+                        try w.writeAll("<p></p>\n");
+                    } else {
+                        try w.writeAll("<p>");
+                        try appendHtmlEscaped(&out, line);
+                        try w.writeAll("</p>\n");
+                    }
+                }
+            }
+        }
+    }
+    try w.writeAll("</body>\n</html>\n");
+    return out.toOwnedSlice();
+}
+
+fn renderIndexHtml(alloc: std.mem.Allocator, entries: []const IndexEntry, module_count: usize) ![]const u8 {
+    var out = std.ArrayList(u8).init(alloc);
+    const w = out.writer();
+    try writeHtmlHead(w, "Z API Documentation");
+    try w.writeAll("<h1>Z API Documentation</h1>\n");
+    try w.print("<p>Generated by <code>z doc</code> from {d} module(s).</p>\n", .{module_count});
+    if (entries.len == 0) {
+        try w.writeAll("<p>No <code>.z</code> modules found.</p>\n");
+        try w.writeAll("</body>\n</html>\n");
+        return out.toOwnedSlice();
+    }
+    try w.writeAll("<h2>Modules</h2>\n<ul>\n");
+    for (entries) |e| {
+        try w.writeAll("<li><a href=\"");
+        try appendHtmlEscaped(&out, e.file);
+        try w.writeAll("\">");
+        try appendHtmlEscaped(&out, e.name);
+        try w.writeAll("</a>");
+        if (e.summary.len != 0) {
+            try w.writeAll(" — ");
+            try appendHtmlEscaped(&out, e.summary);
+        }
+        try w.writeAll("</li>\n");
+    }
+    try w.writeAll("</ul>\n</body>\n</html>\n");
     return out.toOwnedSlice();
 }
 
@@ -436,6 +598,11 @@ fn sortStrings(items: [][]const u8) void {
 
 const testing = std.testing;
 
+const Capture = struct {
+    out_buf: std.ArrayList(u8),
+    err_buf: std.ArrayList(u8),
+};
+
 fn writeRel(tmp: *std.testing.TmpDir, rel: []const u8, data: []const u8) !void {
     if (std.fs.path.dirname(rel)) |parent| try tmp.dir.makePath(parent);
     try tmp.dir.writeFile(.{ .sub_path = rel, .data = data });
@@ -561,4 +728,106 @@ test "doc: CLI run parses --out and paths" {
     // Unknown option -> usage exit 2.
     const code2 = try run(a, &.{"--bogus"}, out_buf.writer(), err_buf.writer());
     try testing.expectEqual(@as(u8, 2), code2);
+}
+
+test "doc: html escapes & < > \" and '" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const escaped = try htmlEscape(a, "a & b < c > d \"q\" 's'");
+    try testing.expectEqualStrings("a &amp; b &lt; c &gt; d &quot;q&quot; &#39;s&#39;", escaped);
+}
+
+test "doc: html module page uses semantic tags and escaped docs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeRel(&tmp, "src/mod.z",
+        \\//! Module <A> & "quoted" docs.
+        \\
+        \\/// Returns x < y & "safe".
+        \\pub fn compare(x: i32, y: i32) -> bool {
+        \\    return x < y;
+        \\}
+        \\
+        \\pub const LIMIT: i32 = 10;
+        \\
+    );
+    const src = try tmp.dir.realpathAlloc(a, "src");
+    const out = try std.fs.path.join(a, &.{ try tmp.dir.realpathAlloc(a, "."), "html-api" });
+    const stats = try generateFormat(a, &.{src}, out, .html);
+    try testing.expectEqual(@as(usize, 1), stats.modules);
+    try testing.expectEqual(@as(usize, 2), stats.declarations);
+    const page = try readRel(&tmp, a, "html-api/mod.html");
+    try testing.expect(std.mem.startsWith(u8, page, "<!DOCTYPE html>"));
+    try testing.expect(std.mem.indexOf(u8, page, "<h1>mod</h1>") != null);
+    try testing.expect(std.mem.indexOf(u8, page, "<h2>Module documentation</h2>") != null);
+    try testing.expect(std.mem.indexOf(u8, page, "<h2>Public API</h2>") != null);
+    try testing.expect(std.mem.indexOf(u8, page, "<pre><code>pub fn compare(x: i32, y: i32) -&gt; bool</code></pre>") != null);
+    try testing.expect(std.mem.indexOf(u8, page, "<p>Returns x &lt; y &amp; &quot;safe&quot;.</p>") != null);
+    try testing.expect(std.mem.indexOf(u8, page, "<h2>Module documentation</h2>\n<p>Module &lt;A&gt; &amp; &quot;quoted&quot; docs.</p>") != null);
+    try testing.expect(std.mem.indexOf(u8, page, "<p>(no docs)</p>") != null); // LIMIT
+    try testing.expect(std.mem.indexOf(u8, page, "<style>") != null);
+    try testing.expect(std.mem.indexOf(u8, page, "http://") == null);
+    try testing.expect(std.mem.indexOf(u8, page, "https://") == null);
+}
+
+test "doc: html index links modules with relative .html hrefs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeRel(&tmp, "src/alpha.z",
+        \\//! Alpha <module>.
+        \\pub fn one() -> i32 {
+        \\    return 1;
+        \\}
+        \\
+    );
+    try writeRel(&tmp, "src/beta.z",
+        \\pub fn two() -> i32 {
+        \\    return 2;
+        \\}
+        \\
+    );
+    const src = try tmp.dir.realpathAlloc(a, "src");
+    const out = try std.fs.path.join(a, &.{ try tmp.dir.realpathAlloc(a, "."), "html-index" });
+    _ = try generateFormat(a, &.{src}, out, .html);
+    const index = try readRel(&tmp, a, "html-index/index.html");
+    try testing.expect(std.mem.indexOf(u8, index, "<a href=\"alpha.html\">alpha</a>") != null);
+    try testing.expect(std.mem.indexOf(u8, index, "<a href=\"beta.html\">beta</a>") != null);
+    try testing.expect(std.mem.indexOf(u8, index, "Alpha &lt;module&gt;.") != null);
+    try testing.expect(std.mem.indexOf(u8, index, ".md") == null);
+    try testing.expect(std.mem.indexOf(u8, index, "http://") == null);
+    try testing.expect(std.mem.indexOf(u8, index, "<style>") != null);
+}
+
+test "doc: format option parsing rejects unknown/missing values and md default is compatible" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqual(Format.md, try parseFormat("md"));
+    try testing.expectEqual(Format.html, try parseFormat("html"));
+    try testing.expectEqual(Format.md, try parseFormat("markdown"));
+    try testing.expectError(error.InvalidFormat, parseFormat("pdf"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeRel(&tmp, "m.z", "//! M.\npub fn f() -> i32 {\n    return 1;\n}\n");
+    const src = try tmp.dir.realpathAlloc(a, ".");
+    const out = try std.fs.path.join(a, &.{ src, "api-default" });
+    var cap = Capture{ .out_buf = std.ArrayList(u8).init(a), .err_buf = std.ArrayList(u8).init(a) };
+    try testing.expectEqual(@as(u8, 2), try run(a, &.{ "--format", "pdf", "--out", out, src }, cap.out_buf.writer(), cap.err_buf.writer()));
+    try testing.expect(std.mem.indexOf(u8, cap.err_buf.items, "unknown format") != null);
+    var cap2 = Capture{ .out_buf = std.ArrayList(u8).init(a), .err_buf = std.ArrayList(u8).init(a) };
+    try testing.expectEqual(@as(u8, 2), try run(a, &.{"--format"}, cap2.out_buf.writer(), cap2.err_buf.writer()));
+    try testing.expect(std.mem.indexOf(u8, cap2.err_buf.items, "missing value for --format") != null);
+
+    var cap3 = Capture{ .out_buf = std.ArrayList(u8).init(a), .err_buf = std.ArrayList(u8).init(a) };
+    try testing.expectEqual(@as(u8, 0), try run(a, &.{ "--out", out, src }, cap3.out_buf.writer(), cap3.err_buf.writer()));
+    _ = try tmp.dir.access("api-default/index.md", .{});
+    _ = try tmp.dir.access("api-default/m.md", .{});
 }

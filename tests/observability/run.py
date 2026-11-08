@@ -120,11 +120,14 @@ def iteration(index):
         st, hdrs, body = get(port, "/metrics")
         text = body.decode("utf-8", "replace")
         count = parse_counter(text, "http_requests_total")
+        lcount = parse_counter(text, 'http_requests_by_method_total{method="GET"}')
         checks = [
             ("# TYPE" in text, "TYPE line"),
             ("http_requests_total" in text and count >= 6, f"counter >=6 (got {count})"),
             ("http_request_duration_ns_count" in text, "histogram _count"),
             ("_bucket{le=" in text, "histogram buckets"),
+            (lcount >= 1, f"labeled counter http_requests_by_method_total{{method=GET}} >=1 (got {lcount})"),
+            ('http_request_duration_by_route_count{route="/"}' in text, "labeled histogram count line"),
         ]
         if st == 200 and all(c[0] for c in checks):
             ok("/metrics Prometheus text (TYPE/counter>=6/histogram)")

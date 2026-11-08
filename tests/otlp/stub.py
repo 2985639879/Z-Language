@@ -59,12 +59,59 @@ def validate(path, body):
         if not found: errors.append(f"attr{i}")
     return errors
 
+def validate_metrics(body):
+    errors = []
+    try:
+        o = json.loads(body)
+    except Exception as e:
+        return [f"json: {e}"]
+    rm = o.get("resourceMetrics")
+    if not isinstance(rm, list) or len(rm) != 1:
+        return ["resourceMetrics"]
+    metrics = rm[0].get("scopeMetrics", [{}])[0].get("metrics", [])
+    by_name = {}
+    for m in metrics:
+        by_name[m.get("name")] = m
+    # labeled counter attributes
+    c = by_name.get("http_requests_labels")
+    if not c:
+        errors.append("http_requests_labels")
+    else:
+        dp = c.get("sum", {}).get("dataPoints", [{}])[0]
+        attrs = {a.get("key"): a.get("value", {}).get("stringValue") for a in dp.get("attributes", [])}
+        if attrs.get("method") != "GET":
+            errors.append(f"counter attrs={attrs}")
+        if dp.get("asInt") != "3":
+            errors.append(f"counter value={dp.get('asInt')}")
+    # labeled gauge attributes
+    g = by_name.get("queue_depth_labels")
+    if not g:
+        errors.append("queue_depth_labels")
+    else:
+        dp = g.get("gauge", {}).get("dataPoints", [{}])[0]
+        attrs = {a.get("key"): a.get("value", {}).get("stringValue") for a in dp.get("attributes", [])}
+        if attrs.get("worker") != "w1":
+            errors.append(f"gauge attrs={attrs}")
+    return errors
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n).decode("utf-8", "replace")
+        if self.path == "/v1/metrics":
+            errors = validate_metrics(body)
+            ok = len(errors) == 0
+            print(f"stub_metrics_ok={'true' if ok else 'false'}", flush=True)
+            for e in errors:
+                print(f"stub_metrics_error={e}", flush=True)
+            code = 200 if ok else 400
+            self.send_response(code)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         errors = validate(self.path, body)
         ok = len(errors) == 0
         print(f"stub_ok={'true' if ok else 'false'}", flush=True)

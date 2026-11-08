@@ -74,7 +74,7 @@ done
 [ "$stable" -eq 1 ] && ok "3x client output identical" || bad "3x client output stable"
 
 c="$TMP/client.1.out"
-for pat in "get_ok" "post_ok" "keep_conn_ok" "large_body_rejected" "bad_version_rejected" "stdin_without_begin_rejected" "fastcgi_client_ok"; do
+for pat in "get_ok" "post_ok" "keep_conn_ok" "large_body_rejected" "bad_version_rejected" "stdin_without_begin_rejected" "interleave_ok" "keep_after_mpx_ok" "fastcgi_client_ok"; do
     if grep -qx -- "$pat" "$c" 2>/dev/null; then
         ok "$pat"
     else

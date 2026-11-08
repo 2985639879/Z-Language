@@ -7,7 +7,11 @@
 //! Prometheus 文本导出：`# TYPE`、`name_total`、`name_bucket{le="..."}`、`_count`、`_sum`。
 //!
 //! 单例：`metrics_singleton()` 进程级（runtime static slot 1，堆分配一次）。
-//! 限制（M2）：无 labels、无 OTLP、histogram 桶固定、文本导出省略 HELP。
+//! M3-18 增加 **labels**：`*_labeled(name, label_key, label_value, v)` 按
+//! (name+label) 聚合（共享 64 槽上限，满则 `overflow` 计数），文本导出
+//! `name{label="v"}`（counter 为 `name_total{...}`）。
+//! 限制（M2）：histogram 桶固定、文本导出省略 HELP；labels 仅单 key/value
+//! （无多 label set/exemplars，M4）。
 
 import std.obs_rt;
 import std.sync;
@@ -8315,6 +8319,34 @@ fn metrics_new_buf() -> MetricsTextBuf {
     return b;
 }
 
+fn metrics_render_label(b: &mut MetricsTextBuf, key: str, val: str) -> void {
+    var bb: &mut MetricsTextBuf = b;
+    bb.put_str("{");
+    bb.put_str(key);
+    bb.put_str("=\"");
+    bb.put_str(val);
+    bb.put_str("\"}");
+}
+
+fn metrics_render_bucket(b: &mut MetricsTextBuf, name: str, le: str, val: i64, key: str, lval:
+    str, labeled: bool) -> void {
+    var bb: &mut MetricsTextBuf = b;
+    bb.put_str(name);
+    bb.put_str("_bucket{le=\"");
+    bb.put_str(le);
+    bb.put_str("\"");
+    if (labeled) {
+        bb.put_str(",");
+        bb.put_str(key);
+        bb.put_str("=\"");
+        bb.put_str(lval);
+        bb.put_str("\"");
+    }
+    bb.put_str("} ");
+    bb.put_i64(val);
+    bb.put_str("\n");
+}
+
 /// 指标注册表（固定 64 槽；由 `metrics_new()` 构造，或使用进程级单例）。
 pub class Metrics {
     n: usize
@@ -8332,6 +8364,9 @@ pub class Metrics {
     b5: [64]i64
     b6: [64]i64
     b7: [64]i64
+    lbase: [64]str
+    lkey: [64]str
+    lval: [64]str
 
     /// 名字 → 槽位（不存在则注册；满返回 null）。
     fn register(self: &mut Metrics, name: str) -> ?usize {
@@ -8342,7 +8377,7 @@ pub class Metrics {
         }
         var i: usize = 0;
         while (i < self.n) {
-            if (text.eql(self.names[i], name)) {
+            if (@len(self.lbase[i]) == 0 and text.eql(self.names[i], name)) {
                 return i;
             }
             i += 1;
@@ -8357,6 +8392,9 @@ pub class Metrics {
         self.values[slot] = 0;
         self.counts[slot] = 0;
         self.sums[slot] = 0;
+        self.lbase[slot] = "";
+        self.lkey[slot] = "";
+        self.lval[slot] = "";
         self.n += 1;
         return slot;
     }
@@ -8406,6 +8444,83 @@ pub class Metrics {
         }
     }
 
+    fn register_labeled(self: &mut Metrics, name: str, lkey: str, lval: str) -> ?usize {
+        if (@len(name) == 0 or @len(name) > 32 or @len(lkey) == 0 or @len(lkey) > 32 or @len(
+            lval) > 64) {
+            self.overflow += 1;
+            return null;
+        }
+        var i: usize = 0;
+        while (i < self.n) {
+            if (@len(self.lbase[i]) > 0 and text.eql(self.lbase[i], name) and text.eql(self.lkey
+                [i], lkey) and text.eql(self.lval[i], lval)) {
+                return i;
+            }
+            i += 1;
+        }
+        if (self.n >= METRICS_CAP) {
+            self.overflow += 1;
+            return null;
+        }
+        let slot = self.n;
+        self.names[slot] = name;
+        self.lbase[slot] = name;
+        self.lkey[slot] = lkey;
+        self.lval[slot] = lval;
+        self.kinds[slot] = 0;
+        self.values[slot] = 0;
+        self.counts[slot] = 0;
+        self.sums[slot] = 0;
+        self.n += 1;
+        return slot;
+    }
+
+    /// labeled counter 累加（按 name+label_key+label_value 聚合）。
+    pub fn counter_add_labeled(self: &mut Metrics, name: str, lkey: str, lval: str, v: i64) -> void {
+        let slot = self.register_labeled(name, lkey, lval) orelse {
+            return;
+        };
+        self.kinds[slot] = 1;
+        self.values[slot] += v;
+    }
+
+    /// labeled gauge 置值。
+    pub fn gauge_set_labeled(self: &mut Metrics, name: str, lkey: str, lval: str, v: i64) -> void {
+        let slot = self.register_labeled(name, lkey, lval) orelse {
+            return;
+        };
+        self.kinds[slot] = 2;
+        self.values[slot] = v;
+    }
+
+    /// labeled histogram 观测（ns）。
+    pub fn histogram_observe_labeled(self: &mut Metrics, name: str, lkey: str, lval: str, ns:
+        i64) -> void {
+        let slot = self.register_labeled(name, lkey, lval) orelse {
+            return;
+        };
+        self.kinds[slot] = 3;
+        self.counts[slot] += 1;
+        self.sums[slot] += ns;
+        if (ns <= METRICS_BOUND_0) {
+            self.b0[slot] += 1;
+        } else if (ns <= METRICS_BOUND_1) {
+            self.b1[slot] += 1;
+        } else if (ns <= METRICS_BOUND_2) {
+            self.b2[slot] += 1;
+        } else if (ns <= METRICS_BOUND_3) {
+            self.b3[slot] += 1;
+        } else if (ns <= METRICS_BOUND_4) {
+            self.b4[slot] += 1;
+        } else if (ns <= METRICS_BOUND_5) {
+            self.b5[slot] += 1;
+        } else if (ns <= METRICS_BOUND_6) {
+            self.b6[slot] += 1;
+        } else if (ns <= METRICS_BOUND_7) {
+            self.b7[slot] += 1;
+        }
+    }
+
     /// 渲染 Prometheus 文本（固定 8KiB；超限截断）。
     pub fn render(self: &Metrics) -> MetricsText {
         var b = metrics_new_buf();
@@ -8413,12 +8528,23 @@ pub class Metrics {
         while (i < self.n) {
             let kind = self.kinds[i];
             let name = self.names[i];
+            let labeled = @len(self.lbase[i]) > 0;
+            let lk = self.lkey[i];
+            let lv = self.lval[i];
             if (kind == 1) {
                 b.put_str("# TYPE ");
                 b.put_str(name);
-                b.put_str("_total counter\n");
+                if (labeled) {
+                } else {
+                    b.put_str("_total");
+                }
+                b.put_str(" counter\n");
                 b.put_str(name);
-                b.put_str("_total ");
+                b.put_str("_total");
+                if (labeled) {
+                    metrics_render_label((&mut b), lk, lv);
+                }
+                b.put_str(" ");
                 b.put_u64(self.values[i] as u64);
                 b.put_str("\n");
             } else if (kind == 2) {
@@ -8426,6 +8552,9 @@ pub class Metrics {
                 b.put_str(name);
                 b.put_str(" gauge\n");
                 b.put_str(name);
+                if (labeled) {
+                    metrics_render_label((&mut b), lk, lv);
+                }
                 b.put_str(" ");
                 b.put_i64(self.values[i]);
                 b.put_str("\n");
@@ -8441,48 +8570,29 @@ pub class Metrics {
                 let c5 = c4 + self.b5[i];
                 let c6 = c5 + self.b6[i];
                 let c7 = c6 + self.b7[i];
+                metrics_render_bucket((&mut b), name, "1000", c0, lk, lv, labeled);
+                metrics_render_bucket((&mut b), name, "5000", c1, lk, lv, labeled);
+                metrics_render_bucket((&mut b), name, "10000", c2, lk, lv, labeled);
+                metrics_render_bucket((&mut b), name, "50000", c3, lk, lv, labeled);
+                metrics_render_bucket((&mut b), name, "100000", c4, lk, lv, labeled);
+                metrics_render_bucket((&mut b), name, "500000", c5, lk, lv, labeled);
+                metrics_render_bucket((&mut b), name, "1000000", c6, lk, lv, labeled);
+                metrics_render_bucket((&mut b), name, "5000000", c7, lk, lv, labeled);
+                metrics_render_bucket((&mut b), name, "+Inf", self.counts[i], lk, lv, labeled);
                 b.put_str(name);
-                b.put_str("_bucket{le=\"1000\"} ");
-                b.put_i64(c0);
-                b.put_str("\n");
-                b.put_str(name);
-                b.put_str("_bucket{le=\"5000\"} ");
-                b.put_i64(c1);
-                b.put_str("\n");
-                b.put_str(name);
-                b.put_str("_bucket{le=\"10000\"} ");
-                b.put_i64(c2);
-                b.put_str("\n");
-                b.put_str(name);
-                b.put_str("_bucket{le=\"50000\"} ");
-                b.put_i64(c3);
-                b.put_str("\n");
-                b.put_str(name);
-                b.put_str("_bucket{le=\"100000\"} ");
-                b.put_i64(c4);
-                b.put_str("\n");
-                b.put_str(name);
-                b.put_str("_bucket{le=\"500000\"} ");
-                b.put_i64(c5);
-                b.put_str("\n");
-                b.put_str(name);
-                b.put_str("_bucket{le=\"1000000\"} ");
-                b.put_i64(c6);
-                b.put_str("\n");
-                b.put_str(name);
-                b.put_str("_bucket{le=\"5000000\"} ");
-                b.put_i64(c7);
-                b.put_str("\n");
-                b.put_str(name);
-                b.put_str("_bucket{le=\"+Inf\"} ");
+                b.put_str("_count");
+                if (labeled) {
+                    metrics_render_label((&mut b), lk, lv);
+                }
+                b.put_str(" ");
                 b.put_u64(self.counts[i] as u64);
                 b.put_str("\n");
                 b.put_str(name);
-                b.put_str("_count ");
-                b.put_u64(self.counts[i] as u64);
-                b.put_str("\n");
-                b.put_str(name);
-                b.put_str("_sum ");
+                b.put_str("_sum");
+                if (labeled) {
+                    metrics_render_label((&mut b), lk, lv);
+                }
+                b.put_str(" ");
                 b.put_i64(self.sums[i]);
                 b.put_str("\n");
             }
@@ -9355,6 +9465,204 @@ pub fn metrics_new() -> Metrics {
             0,
             0
         },
+        lbase: [64]str{
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            ""
+        },
+        lkey: [64]str{
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            ""
+        },
+        lval: [64]str{
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            ""
+        },
     };
 }
 
@@ -9433,6 +9741,45 @@ pub fn metrics_histogram_observe(name: str, ns: i64) -> void {
     (*lp).unlock();
 }
 
+/// 单例 labeled counter 累加（Mutex 保护）。
+pub fn metrics_counter_add_labeled(name: str, lkey: str, lval: str, v: i64) -> void {
+    let lp = metrics_lock();
+    (*lp).lock();
+    let p = metrics_singleton();
+    var m = *p;
+    m.counter_add_labeled(name, lkey, lval, v);
+    * p = m;
+    (*lp).unlock();
+}
+
+/// 单例 labeled gauge。
+pub fn metrics_gauge_set_labeled(name: str, lkey: str, lval: str, v: i64) -> void {
+    let lp = metrics_lock();
+    (*lp).lock();
+    let p = metrics_singleton();
+    var m = *p;
+    m.gauge_set_labeled(name, lkey, lval, v);
+    * p = m;
+    (*lp).unlock();
+}
+
+/// 单例 labeled histogram。
+pub fn metrics_histogram_observe_labeled(name: str, lkey: str, lval: str, ns: i64) -> void {
+    let lp = metrics_lock();
+    (*lp).lock();
+    let p = metrics_singleton();
+    var m = *p;
+    m.histogram_observe_labeled(name, lkey, lval, ns);
+    * p = m;
+    (*lp).unlock();
+}
+
+/// 单例注册/溢出计数（容量满或名字/label 非法时递增）。
+pub fn metrics_overflow() -> i64 {
+    let p = metrics_singleton();
+    return (*p).overflow;
+}
+
 /// 渲染单例 Prometheus 文本（锁内取一致快照）。
 pub fn metrics_render_singleton() -> MetricsText {
     let lp = metrics_lock();
@@ -9483,6 +9830,128 @@ fn test_metrics_render() -> !void {
     }
     if (metrics_test_has(s, "dur_bucket{le=\"5000\"} 1")) {
     } else {
+        return error.metrics_test_failed;
+    }
+    return;
+}
+
+fn metrics_test_label(i: usize) -> str {
+    var buf: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var p: usize = 0;
+    buf[p] = 118;
+    p += 1;
+    if (i >= 100) {
+        buf[p] = 48 + ((i / 100) % 10) as u8;
+        p += 1;
+    }
+    if (i >= 10) {
+        buf[p] = 48 + ((i / 10) % 10) as u8;
+        p += 1;
+    }
+    buf[p] = 48 + (i % 10) as u8;
+    p += 1;
+    let raw = @alloc(p + 1) catch |e| {
+        return "";
+    };
+    var dst: *mut u8 = raw as *mut u8;
+    var j: usize = 0;
+    while (j < p) {
+        *(dst + j) = buf[j];
+        j += 1;
+    }
+    return obs_rt.zrt_str_make(dst, p);
+}
+
+/// labeled counter/gauge/histogram 聚合与 Prometheus 文本导出。
+#[test]
+fn test_metrics_labeled_render() -> !void {
+    var m = metrics_new();
+    m.counter_add_labeled("http_requests", "method", "GET", 2);
+    m.counter_add_labeled("http_requests", "method", "GET", 3);
+    m.counter_add_labeled("http_requests", "method", "POST", 1);
+    m.gauge_set_labeled("queue_depth", "worker", "w1", 7);
+    m.histogram_observe_labeled("req_duration", "route", "/x", 1500);
+    if (m.n != 4) {
+        return error.metrics_test_failed;
+    }
+    var txt = m.render();
+    let tn = txt.len;
+    let s = obs_rt.zrt_str_make((&mut txt.buf[0]) as *mut u8, tn);
+    if (metrics_test_has(s, "# TYPE http_requests counter")) {
+    } else {
+        return error.metrics_test_failed;
+    }
+    if (metrics_test_has(s, "http_requests_total{method=\"GET\"} 5")) {
+    } else {
+        return error.metrics_test_failed;
+    }
+    if (metrics_test_has(s, "http_requests_total{method=\"POST\"} 1")) {
+    } else {
+        return error.metrics_test_failed;
+    }
+    if (metrics_test_has(s, "queue_depth{worker=\"w1\"} 7")) {
+    } else {
+        return error.metrics_test_failed;
+    }
+    if (metrics_test_has(s, "req_duration_bucket{le=\"5000\",route=\"/x\"} 1")) {
+    } else {
+        return error.metrics_test_failed;
+    }
+    if (metrics_test_has(s, "req_duration_count{route=\"/x\"} 1")) {
+    } else {
+        return error.metrics_test_failed;
+    }
+    return;
+}
+
+/// labeled 与 unlabeled 同名互不干扰；label 组合不同 → 独立序列。
+#[test]
+fn test_metrics_labeled_aggregation() -> !void {
+    var m = metrics_new();
+    m.counter_add("req", 10);
+    m.counter_add_labeled("req", "k", "a", 1);
+    m.counter_add_labeled("req", "k", "b", 2);
+    if (m.n != 3) {
+        return error.metrics_test_failed;
+    }
+    var txt = m.render();
+    let tn = txt.len;
+    let s = obs_rt.zrt_str_make((&mut txt.buf[0]) as *mut u8, tn);
+    if (metrics_test_has(s, "req_total 10")) {
+    } else {
+        return error.metrics_test_failed;
+    }
+    if (metrics_test_has(s, "req_total{k=\"a\"} 1")) {
+    } else {
+        return error.metrics_test_failed;
+    }
+    if (metrics_test_has(s, "req_total{k=\"b\"} 2")) {
+    } else {
+        return error.metrics_test_failed;
+    }
+    return;
+}
+
+/// 容量 64 满后溢出计数递增（共享槽位上限）。
+#[test]
+fn test_metrics_labeled_capacity_overflow() -> !void {
+    var m = metrics_new();
+    var i: usize = 0;
+    while (i < 64) {
+        let lv = metrics_test_label(i);
+        m.counter_add_labeled("cap", "i", lv, 1);
+        i += 1;
+    }
+    if (m.n != 64) {
+        return error.metrics_test_failed;
+    }
+    let before = m.overflow;
+    let lv2 = metrics_test_label(64);
+    m.counter_add_labeled("cap", "i", lv2, 1);
+    if (m.n != 64) {
+        return error.metrics_test_failed;
+    }
+    if (m.overflow != before + 1) {
         return error.metrics_test_failed;
     }
     return;

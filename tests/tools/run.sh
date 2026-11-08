@@ -20,6 +20,55 @@ if [ $? -eq 0 ] && [ -f "$WORK/api/index.md" ] && ls "$WORK/api"/*.md >/dev/null
     ok "z doc generates Markdown API"
 else bad "z doc ($(tail -1 "$WORK/doc.out"))"; fi
 
+# 2b) z doc --format html: module + index pages, escaped text, relative links
+mkdir -p "$WORK/htmldoc"
+cat > "$WORK/htmldoc/mod.z" <<'ZEOF'
+//! HTML docs with <tags> & "quotes" and 'apostrophes'.
+//!
+/// Compare x < y & "safe".
+pub fn compare(x: i32, y: i32) -> bool {
+    return x < y;
+}
+
+pub const LIMIT: i32 = 10;
+ZEOF
+rm -rf "$WORK/htmlapi"
+if $Z doc --out "$WORK/htmlapi" --format html "$WORK/htmldoc" >"$WORK/doch.out" 2>&1 &&
+    [ -f "$WORK/htmlapi/index.html" ] && [ -f "$WORK/htmlapi/mod.html" ] &&
+    grep -q "<h1>mod</h1>" "$WORK/htmlapi/mod.html" &&
+    grep -q "<h2>Module documentation</h2>" "$WORK/htmlapi/mod.html" &&
+    grep -q "<pre><code>pub fn compare(x: i32, y: i32) -&gt; bool</code></pre>" "$WORK/htmlapi/mod.html" &&
+    grep -q "<p>Compare x &lt; y &amp; &quot;safe&quot;.</p>" "$WORK/htmlapi/mod.html" &&
+    grep -q "<p>(no docs)</p>" "$WORK/htmlapi/mod.html" &&
+    grep -q '<a href="mod.html">mod</a>' "$WORK/htmlapi/index.html" &&
+    grep -q "<style>" "$WORK/htmlapi/index.html" &&
+    ! grep -q "http://" "$WORK/htmlapi/index.html" &&
+    ! ls "$WORK/htmlapi"/*.md >/dev/null 2>&1; then
+    ok "z doc --format html generates escaped module + index pages"
+else
+    bad "z doc --format html ($(tail -3 "$WORK/doch.out"))"
+fi
+
+# 2c) HTML output is stable across 3 generations
+rm -rf "$WORK/htmlapi2" "$WORK/htmlapi3"
+$Z doc --out "$WORK/htmlapi2" --format html "$WORK/htmldoc" >/dev/null 2>&1
+$Z doc --out "$WORK/htmlapi3" --format html "$WORK/htmldoc" >/dev/null 2>&1
+if cmp -s "$WORK/htmlapi/mod.html" "$WORK/htmlapi2/mod.html" &&
+    cmp -s "$WORK/htmlapi2/mod.html" "$WORK/htmlapi3/mod.html" &&
+    cmp -s "$WORK/htmlapi/index.html" "$WORK/htmlapi2/index.html"; then
+    ok "z doc --format html is stable (3 generations byte-identical)"
+else
+    bad "z doc --format html stability"
+fi
+
+# 2d) invalid format is a usage error (exit 2)
+$Z doc --out "$WORK/htmlbad" --format pdf "$WORK/htmldoc" >"$WORK/docbad.out" 2>&1
+if [ $? -eq 2 ] && grep -q "unknown format" "$WORK/docbad.out"; then
+    ok "z doc rejects unknown --format (exit 2)"
+else
+    bad "z doc unknown format"
+fi
+
 # 3) z fix --check on project with old edition + whitespace migration
 mkdir -p "$WORK/proj/src"
 printf '[package]\nname = "fixdemo"\nversion = "0.1.0"\nedition = "z2026"\n' > "$WORK/proj/z.pkg"

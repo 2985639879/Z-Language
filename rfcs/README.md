@@ -45,6 +45,7 @@
 | [0004](rfc-0004-comptime-blocks.md) | comptime 块表达式（标量求值 + 步数预算） | 已实现（标量子集） | M3-15 |
 | [0033](rfc-0033-ws-client-coverage-gate.md) | WebSocket 客户端 + 覆盖率阈值门禁 | 已实现 | M3-16 |
 | [0034](rfc-0034-http-gzip.md) | HTTP gzip 请求/响应解码集成 | 已实现（仅解码） | M3-17 |
+| [0035](rfc-0035-fastcgi-mpx-doc-html-otel-labels.md) | FastCGI 多路复用 + z doc HTML + OTLP labels/采样 | 已实现 | M3-18 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。

@@ -202,6 +202,93 @@ fn otlp_make_needle(name: str, suffix: str) -> str {
     return obs_rt.zrt_str_make(p, pos);
 }
 
+struct OtlpPoint {
+    found: bool
+    key: str
+    val: str
+    value: i64
+}
+
+fn otlp_find_ch(s: str, ch: u8, from: usize) -> usize {
+    var i = from;
+    while (i < @len(s)) {
+        if (s[i] == ch) {
+            return i;
+        }
+        i += 1;
+    }
+    return @len(s);
+}
+
+fn otlp_parse_attrs(s: str, brace: usize) -> OtlpPoint {
+    var key: str = "";
+    var val: str = "";
+    var i = brace + 1;
+    while (i < @len(s) and s[i] != 125) {
+        let eq = otlp_find_ch(s, 61, i);
+        if (eq >= @len(s) or eq > otlp_find_ch(s, 125, i)) {
+            break;
+        }
+        let name = s[i..eq];
+        var vs = eq + 1;
+        while (vs < @len(s) and (s[vs] == 34 or s[vs] == 32)) {
+            vs += 1;
+        }
+        let ve = otlp_find_ch(s, 34, vs);
+        let value = s[vs..ve];
+        let next = otlp_find_ch(s, 44, ve);
+        let close = otlp_find_ch(s, 125, ve);
+        if (text.eql(name, "le") == false and @len(name) > 0) {
+            key = name;
+            val = value;
+        }
+        if (next < close) {
+            i = next + 1;
+        } else {
+            break;
+        }
+    }
+    return OtlpPoint { found: true, key: key, val: val, value: 0 };
+}
+
+fn otlp_metric_point(s: str, prefix: str, from: usize) -> OtlpPoint {
+    let none = OtlpPoint { found: false, key: "", val: "", value: 0 };
+    var at = otlp_find(s, prefix, from);
+    if (at >= @len(s)) {
+        return none;
+    }
+    let n = @len(prefix);
+    var pos = at + n;
+    var key: str = "";
+    var val: str = "";
+    if (pos < @len(s) and s[pos] == 123) {
+        let pair = otlp_parse_attrs(s, pos);
+        key = pair.key;
+        val = pair.val;
+        pos = otlp_find_ch(s, 125, pos) + 1;
+    }
+    if (pos < @len(s) and s[pos] == 32) {
+        pos += 1;
+    } else {
+        return none;
+    }
+    let value = otlp_parse_i64(s, pos);
+    return OtlpPoint { found: true, key: key, val: val, value: value };
+}
+
+fn otlp_put_attrs(out: *mut u8, cap: usize, p0: usize, key: str, val: str) -> usize {
+    var p = p0;
+    if (@len(key) == 0) {
+        return p;
+    }
+    p = otlp_put_str(out, cap, p, ",\"attributes\":[{\"key\":\"");
+    p = otlp_put_escaped(out, cap, p, key);
+    p = otlp_put_str(out, cap, p, "\",\"value\":{\"stringValue\":\"");
+    p = otlp_put_escaped(out, cap, p, val);
+    p = otlp_put_str(out, cap, p, "\"}}]");
+    return p;
+}
+
 /// 把 metrics 渲染视图转换为 OTLP JSON；返回写入 `out` 的逻辑字节数（> cap 返回 too_large）。
 pub fn otlp_build_json(service: str, met: &mut Metrics, out: *mut u8, cap: usize) -> OtlpError!usize {
     var txt = met.render();
@@ -234,10 +321,13 @@ pub fn otlp_build_json(service: str, met: &mut Metrics, out: *mut u8, cap: usize
             if (text.ends_with(name, "_total")) {
                 base = name[0..(@len(name) - 6)];
             }
-            let needle = otlp_make_needle(name, " ");
-            let at = otlp_find(s, needle, cur);
-            if (at < @len(s)) {
-                let val = otlp_parse_i64(s, at + @len(needle));
+            // labeled counter 的 TYPE 行为 base（不含 _total），数据行为 base_total。
+            var prefix = name;
+            if (text.ends_with(name, "_total") == false) {
+                prefix = otlp_make_needle(name, "_total");
+            }
+            let pt = otlp_metric_point(s, prefix, cur);
+            if (pt.found) {
                 if (first == false) {
                     p = otlp_put_byte(out, cap, p, 44);
                 }
@@ -246,12 +336,16 @@ pub fn otlp_build_json(service: str, met: &mut Metrics, out: *mut u8, cap: usize
                 p = otlp_put_escaped(out, cap, p, base);
                 p = otlp_put_str(out, cap, p,
                     "\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[{\"asInt\":\"");
-                p = otlp_put_i64(out, cap, p, val);
-                p = otlp_put_str(out, cap, p, "\",\"timeUnixNano\":\"0\"}]}}");
+                p = otlp_put_i64(out, cap, p, pt.value);
+                p = otlp_put_str(out, cap, p, "\"");
+                p = otlp_put_attrs(out, cap, p, pt.key, pt.val);
+                p = otlp_put_str(out, cap, p, ",\"timeUnixNano\":\"0\"}]}}");
             }
             pos = cur;
         } else if (text.eql(kind, "histogram")) {
             var counts: [9]i64 = [9]i64{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            var hkey: str = "";
+            var hval: str = "";
             var hpos = cur;
             var b: usize = 0;
             while (b < 8) {
@@ -259,6 +353,12 @@ pub fn otlp_build_json(service: str, met: &mut Metrics, out: *mut u8, cap: usize
                 let at = otlp_find(s, bneedle, hpos);
                 if (at >= @len(s)) {
                     break;
+                }
+                if (b == 0) {
+                    let bp = at + @len(name) + 7;
+                    let pair = otlp_parse_attrs(s, bp);
+                    hkey = pair.key;
+                    hval = pair.val;
                 }
                 let q = otlp_find(s, "\"} ", at + @len(bneedle));
                 if (q >= @len(s)) {
@@ -325,8 +425,26 @@ pub fn otlp_build_json(service: str, met: &mut Metrics, out: *mut u8, cap: usize
                 bi += 1;
             }
             p = otlp_put_str(out, cap, p,
-                "],\"explicitBounds\":[\"1000\",\"5000\",\"10000\",\"50000\",\"100000\",\"500000\",\"1000000\",\"5000000\"],\"timeUnixNano\":\"0\"}]}}");
+                "],\"explicitBounds\":[\"1000\",\"5000\",\"10000\",\"50000\",\"100000\",\"500000\",\"1000000\",\"5000000\"]");
+            p = otlp_put_attrs(out, cap, p, hkey, hval);
+            p = otlp_put_str(out, cap, p, ",\"timeUnixNano\":\"0\"}]}}");
             pos = hpos;
+        } else if (text.eql(kind, "gauge")) {
+            let pt = otlp_metric_point(s, name, cur);
+            if (pt.found) {
+                if (first == false) {
+                    p = otlp_put_byte(out, cap, p, 44);
+                }
+                first = false;
+                p = otlp_put_str(out, cap, p, "{\"name\":\"");
+                p = otlp_put_escaped(out, cap, p, name);
+                p = otlp_put_str(out, cap, p, "\",\"gauge\":{\"dataPoints\":[{\"asInt\":\"");
+                p = otlp_put_i64(out, cap, p, pt.value);
+                p = otlp_put_str(out, cap, p, "\"");
+                p = otlp_put_attrs(out, cap, p, pt.key, pt.val);
+                p = otlp_put_str(out, cap, p, ",\"timeUnixNano\":\"0\"}]}}");
+            }
+            pos = cur;
         } else {
             pos = cur;
         }
@@ -3258,5 +3376,86 @@ fn test_otlp_logs_content_and_ok() -> !void {
     } else {
         return error.otlp_test_failed;
     }
+    return;
+}
+
+#[test]
+fn test_otlp_metrics_labels_attributes() -> !void {
+    var m = metrics_new();
+    m.counter_add_labeled("http_requests", "method", "GET", 3);
+    m.gauge_set_labeled("queue_depth", "worker", "w1", 7);
+    m.histogram_observe_labeled("req_duration", "route", "/x", 1500);
+    let raw = @alloc(8192) catch |e| {
+        return error.otlp_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = otlp_build_json("svc-labels", (&mut m), out, 8192) catch |e| {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    };
+    let body = obs_rt.zrt_str_make(out, n);
+    if (text.find(body, "\"name\":\"http_requests\"")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"key\":\"method\",\"value\":{\"stringValue\":\"GET\"}")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"name\":\"queue_depth\"")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"key\":\"worker\",\"value\":{\"stringValue\":\"w1\"}")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"key\":\"route\",\"value\":{\"stringValue\":\"/x\"}")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    @free(raw, 8192);
+    return;
+}
+
+#[test]
+fn test_otlp_traces_sampling_export() -> !void {
+    trace_clear();
+    let _ = trace_set_sampling_ratio(0, 1);
+    trace_record_span("sampled-out", 100, 200, 42, true);
+    let raw = @alloc(16384) catch |e| {
+        return error.otlp_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = otlp_build_traces("svc-trace", out, 16384) catch |e| {
+        @free(raw, 16384);
+        return error.otlp_test_failed;
+    };
+    let body = obs_rt.zrt_str_make(out, n);
+    if (text.find(body, "\"spans\":[]")) |_| {
+    } else {
+        @free(raw, 16384);
+        return error.otlp_test_failed;
+    }
+    let _ = trace_set_sampling_ratio(1, 1);
+    trace_record_span("in-span", 300, 400, 7, true);
+    let n2 = otlp_build_traces("svc-trace", out, 16384) catch |e| {
+        @free(raw, 16384);
+        return error.otlp_test_failed;
+    };
+    let body2 = obs_rt.zrt_str_make(out, n2);
+    if (text.find(body2, "in-span")) |_| {
+    } else {
+        @free(raw, 16384);
+        return error.otlp_test_failed;
+    }
+    @free(raw, 16384);
+    trace_clear();
+    let _ = trace_set_sampling_ratio(1, 1);
     return;
 }

@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-17）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-18）
 
-- 日期：2026-11-08（M3-17）
+- 日期：2026-11-08（M3-18）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -81,6 +81,7 @@
 | M3-15 | comptime 块表达式（RFC-0004） | parser 141、checker 361、codegen 54、e2e 32/59、E0511/E0512 |
 | M3-16 | WebSocket 客户端 + 覆盖率门禁（RFC-0033） | ws_client 8/8、coverage gate PASS 81.8%/71.4% |
 | M3-17 | HTTP gzip 解码集成（RFC-0034） | http_gzip 15/15、400/413 语义、gate PASS |
+| M3-18 | FastCGI mpx + doc HTML + OTLP labels/采样（RFC-0035） | fastcgi 12/12、tools 28/28、otlp 21/21 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 最终结论：达标
 
@@ -224,9 +225,9 @@ bash benchmarks/http/run.sh           # HTTP 基准
   6. **§13.3 registry TLS/私有认证/在线漏洞库；§13.4 多 edition 语义差异/LTS**；
   7. **§15.1 Windows GUI/注册表**（超范围）；**§15.3 数据层**（官方库范围）；
   8. **§17 LSP/DAP/profile/repl/preview**；**§19.1 mock/test 级并行/fuzz 覆盖率引导**；
-  9. **§11 UI 运行时**（仅 `.zui` 解析/fmt/dump/emit-z 与主题令牌）；**§10.7 labels/动态采样**；
+  9. **§11 UI 运行时**（仅 `.zui` 解析/fmt/dump/emit-z 与主题令牌）；**§10.7 多 label/exemplars/远程动态采样**（单 label key-value 与启动时采样已实现）；
   10. **超范围**：macOS 打包、WASM 后端、官方公共注册表。
-- **门禁现状**：单测 **1534**、e2e **32/32 + 59/59**、fmt **204 文件**、docs_check/code_size/
+- **门禁现状**：单测 **1538**、e2e **32/32 + 59/59**、fmt **204 文件**、docs_check/code_size/
   coverage gate/lint/平台矩阵/算法注册表/高并发/C10K quick/ws_client/http_gzip 等全绿。
 - 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。
 - 复现：`bash tools/docs_check.sh`；`zig build test` / `sh tests/run.sh` / `tools/fmt_check.sh` /

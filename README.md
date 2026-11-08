@@ -1,7 +1,7 @@
-# Z 语言与工具链（M3-17）
+# Z 语言与工具链（M3-18）
 
 > 设计规范：[`language-spec/Z-Language-Spec-v8.0.md`](language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-17**（M1 = 可运行最小工具链，M2 = 语言/运行时/工具链/生态补齐）
+> 当前里程碑：**M3-18**（M1 = 可运行最小工具链，M2 = 语言/运行时/工具链/生态补齐）
 > 诚实状态矩阵：[`docs/spec-compliance.md`](docs/spec-compliance.md) · 交付报告：[`docs/m1-report.md`](docs/m1-report.md) ·
 > 最终合规结论：[`docs/compliance-report.md`](docs/compliance-report.md) · 文档总索引：[`docs/INDEX.md`](docs/INDEX.md)
 
@@ -67,7 +67,7 @@ zig build test                   # 编译器单元测试（1288 项）
 
 | 门禁 | 命令 | 当前结果 |
 |---|---|---|
-| 编译器单测 | `zig build test` | **1534 项**，exit 0 |
+| 编译器单测 | `zig build test` | **1538 项**，exit 0 |
 | 正向 e2e | `sh tests/run.sh` | **32/32**（stdout 逐字节比对） |
 | 负向 e2e | `sh tests/run.sh` | **59/59**（exit 1 + 预期诊断码） |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net,http_ext,tools}/run.sh` | 40×3 / 18×3 / 11 / 41 / 10 / 13 / 26 / 13 / 19 / 3(42 断言) / 11 |

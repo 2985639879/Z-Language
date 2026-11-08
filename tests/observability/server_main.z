@@ -29,6 +29,8 @@ fn handle(req: &Request, res: &mut Response) -> void {
     res.header("x-request-id", id_str);
     log_info_req_path("req", id_str, path);
     metrics_counter_add("http_requests", 1);
+    metrics_counter_add_labeled("http_requests_by_method", "method", "GET", 1);
+    metrics_histogram_observe_labeled("http_request_duration_by_route", "route", "/", 1000);
     if (text.eql(path, "/metrics")) {
         var mt = metrics_render_singleton();
         var n = mt.len;

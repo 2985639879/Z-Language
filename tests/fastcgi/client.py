@@ -106,6 +106,69 @@ def do_request(sock, reqid, method="GET", query="name=z", body=b"", keep=False):
     sock.sendall(record(FCGI_STDIN, reqid, b""))
     return read_records(sock)
 
+def begin_record(reqid, keep=True):
+    flags = 1 if keep else 0
+    return record(FCGI_BEGIN, reqid, struct.pack("!HB5x", 1, flags))
+
+
+def send_params(sock, reqid, method, query):
+    pairs = [
+        ("REQUEST_METHOD", method),
+        ("QUERY_STRING", query),
+        ("REQUEST_URI", "/hello"),
+        ("SERVER_PROTOCOL", "HTTP/1.1"),
+    ]
+    sock.sendall(params_record(reqid, pairs))
+    sock.sendall(record(FCGI_PARAMS, reqid, b""))
+
+
+def read_mpx_ends(sock, ids):
+    outs = {}
+    ends = {}
+    for i in ids:
+        outs[i] = b""
+    while len(ends) < len(ids):
+        hdr = read_exact(sock, 8)
+        version, rtype, reqid, clen, pad, _ = struct.unpack("!BBHHBB", hdr)
+        content = read_exact(sock, clen)
+        if pad:
+            read_exact(sock, pad)
+        if rtype == FCGI_STDOUT:
+            outs[reqid] = outs.get(reqid, b"") + content
+        elif rtype == FCGI_END:
+            app = struct.unpack("!I", content[:4])[0]
+            proto = content[4]
+            ends[reqid] = (app, proto)
+    return outs, ends
+
+
+def interleave_test(port):
+    """同连接交错发送 2 个请求（BEGIN1,BEGIN2,PARAMS1,PARAMS2,STDIN1,STDIN2），
+    再在同一连接发第 3 个请求验证 keep_conn。返回 (interleave_ok, keep_ok, detail)。"""
+    s = open_conn(port)
+    try:
+        s.sendall(begin_record(1))
+        s.sendall(begin_record(2))
+        send_params(s, 1, "GET", "a=1")
+        send_params(s, 2, "POST", "b=2")
+        s.sendall(record(FCGI_STDIN, 1, b"one"))
+        s.sendall(record(FCGI_STDIN, 2, b"two"))
+        s.sendall(record(FCGI_STDIN, 1, b""))
+        s.sendall(record(FCGI_STDIN, 2, b""))
+        outs, ends = read_mpx_ends(s, (1, 2))
+        o1 = b"query=a=1" in outs[1] and b"body=one" in outs[1] and ends[1][0] == 0
+        o2 = b"query=b=2" in outs[2] and b"body=two" in outs[2] and ends[2][0] == 0
+        # keep_conn：同一 socket 上再发第 3 个请求
+        s.sendall(begin_record(3))
+        send_params(s, 3, "GET", "c=3")
+        s.sendall(record(FCGI_STDIN, 3, b""))
+        out3, _, app3, _ = read_records(s)
+        keep = b"query=c=3" in out3 and app3 == 0
+        return o1 and o2, keep, f"outs1={outs[1][:40]!r} outs2={outs[2][:40]!r} out3={out3[:40]!r}"
+    finally:
+        s.close()
+
+
 
 def main():
     if len(sys.argv) != 2:
@@ -205,6 +268,20 @@ def main():
             ok = fail("stdin without begin") and ok
     except Exception as e:  # noqa: BLE001
         ok = fail("stdin without begin", str(e)) and ok
+
+    # 7. 单连接多路复用：交错 2 请求 + keep_conn 第 3 请求
+    try:
+        mpx_ok, keep_ok, detail = interleave_test(port)
+        if mpx_ok:
+            print("interleave_ok")
+        else:
+            ok = fail("interleave", detail) and ok
+        if keep_ok:
+            print("keep_after_mpx_ok")
+        else:
+            ok = fail("keep_after_mpx", detail) and ok
+    except Exception as e:  # noqa: BLE001
+        ok = fail("interleave", str(e)) and ok
 
     if ok:
         print("fastcgi_client_ok")

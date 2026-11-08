@@ -100,12 +100,27 @@ need "$c" "stub status 200" "otlp_stub_status=200"
 need "$c" "stub export ok" "otlp_stub_ok=true"
 need "$c" "real server 404" "otlp_real_status=404"
 need "$c" "real server not ok" "otlp_real_ok=false"
+need "$c" "metrics JSON labels" "metrics_labels_json=true"
+need "$c" "metrics export status" "otlp_metrics_status=200"
+need "$c" "metrics export ok" "otlp_metrics_ok=true"
+need "$c" "sampling 0% count" "sampling_0_count=0"
+need "$c" "sampling 0% dropped" "sampling_0_dropped=1"
+need "$c" "sampling 0% empty spans" "sampling_0_empty=true"
+need "$c" "sampling 100% has span" "sampling_1_has_span=true"
 need "$c" "client final marker" "otlp_main_ok"
 
 if grep -q 'stub_ok=true' "$TMP/stub.out"; then
     ok "python stub validated JSON (path/ids/name/time/status/request_id)"
 else
     bad "python stub JSON validation" "$(tail -20 "$TMP/stub.out")"
+fi
+if grep -q 'stub_metrics_ok=true' "$TMP/stub.out"; then
+    ok "python stub validated /v1/metrics labels attributes"
+else
+    bad "python stub /v1/metrics validation" "$(grep 'stub_metrics' "$TMP/stub.out" | tail -10)"
+fi
+if grep -q 'stub_metrics_ok=false' "$TMP/stub.out"; then
+    bad "python stub /v1/metrics invalid" "$(grep 'stub_metrics_error=' "$TMP/stub.out" | head -5)"
 fi
 if grep -q 'stub_ok=false' "$TMP/stub.out"; then
     bad "python stub reported invalid JSON" "$(grep 'stub_error=' "$TMP/stub.out" | head -5)"

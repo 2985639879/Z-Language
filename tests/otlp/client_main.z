@@ -4,6 +4,7 @@ module main;
 
 import std.io;
 import std.process;
+import std.metrics;
 import std.trace;
 import std.otlp;
 import std.obs_rt;
@@ -95,6 +96,62 @@ fn main() -> !void {
     io.newline();
     io.print("otlp_real_ok=");
     io.print_bool(otlp_export_traces_ok(st2));
+    io.newline();
+
+    // M3-18：labeled metrics JSON/导出 + trace 动态采样。
+    var lm = metrics_new();
+    lm.counter_add_labeled("http_requests_labels", "method", "GET", 3);
+    lm.gauge_set_labeled("queue_depth_labels", "worker", "w1", 7);
+    let mjn = otlp_build_json("z-m2-26", (&mut lm), buf, 16384) catch |e| {
+        io.println("metrics_json_failed");
+        @free(raw, 16384);
+        return;
+    };
+    let mjs = obs_rt.zrt_str_make(buf, mjn);
+    io.print("metrics_labels_json=");
+    io.print_bool(has(mjs, "\"key\":\"method\",\"value\":{\"stringValue\":\"GET\"}") and has(mjs,
+        "\"key\":\"worker\",\"value\":{\"stringValue\":\"w1\"}"));
+    io.newline();
+    let mst = otlp_export_metrics("127.0.0.1", stub_port, "z-m2-26", (&mut lm), buf, 16384) catch |e| {
+        io.println("metrics_export_error");
+        @free(raw, 16384);
+        return;
+    };
+    io.print("otlp_metrics_status=");
+    io.print_int(mst as i64);
+    io.newline();
+    io.print("otlp_metrics_ok=");
+    io.print_bool(otlp_export_ok(mst));
+    io.newline();
+
+    let _ = trace_set_sampling_ratio(0, 1);
+    trace_clear();
+    trace_record_span("sampled-out", 10, 20, 123, true);
+    io.print("sampling_0_count=");
+    io.print_int(trace_span_count() as i64);
+    io.newline();
+    io.print("sampling_0_dropped=");
+    io.print_int(trace_dropped() as i64);
+    io.newline();
+    let s0n = otlp_build_traces("z-m2-26", buf, 16384) catch |e| {
+        io.println("sampling_json_failed");
+        @free(raw, 16384);
+        return;
+    };
+    let s0js = obs_rt.zrt_str_make(buf, s0n);
+    io.print("sampling_0_empty=");
+    io.print_bool(has(s0js, "\"spans\":[]"));
+    io.newline();
+    let _ = trace_set_sampling_ratio(1, 1);
+    trace_record_span("sampled-in", 30, 40, 7, true);
+    let s1n = otlp_build_traces("z-m2-26", buf, 16384) catch |e| {
+        io.println("sampling_json_failed");
+        @free(raw, 16384);
+        return;
+    };
+    let s1js = obs_rt.zrt_str_make(buf, s1n);
+    io.print("sampling_1_has_span=");
+    io.print_bool(has(s1js, "sampled-in"));
     io.newline();
 
     @free(raw, 16384);

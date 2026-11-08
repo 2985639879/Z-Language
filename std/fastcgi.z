@@ -5,8 +5,14 @@
 //! 记录格式：8 字节头（version=1,type,requestId(2),contentLength(2),paddingLength,reserved）
 //! + content + padding；支持 BEGIN_REQUEST(1)/ABORT(2)/PARAMS(4)/STDIN(5) 解析与
 //! STDOUT(6)/STDERR(7)/END_REQUEST(3) 写出。
-//! 限制（M2）：单连接请求串行（无 multiplex/并发）、body/params ≤1MiB/64KiB、
-//! keep_conn 仅顺序复用（FCGI_KEEP_CONN 标志最小语义）；无 TLS/异步。
+//! M3-18 增加**单连接多路复用**（FCGI_MPXS_CONN）：最多 16 个并发 request_id，
+//! BEGIN/PARAMS/STDIN 按 ID 分发到 per-request 状态表，STDIN 空时按完成顺序调用
+//! handler；STDOUT/STDERR/END_REQUEST 用对应 request_id；KEEP_CONN 保持；
+//! 空闲满时对新 BEGIN 回 `END_REQUEST(app=0, protocol=2 OVERLOADED)` 并忽略该 ID
+//! 后续记录（文档化）。
+//!
+//! 限制（M2）：body/params ≤1MiB/64KiB；M3-18 多路复用单请求限
+//! params 1MiB / body 1MiB；无 TLS/异步、无 ABORT 语义扩展、无流式 handler。
 //!
 //! 调试：服务端用 `fcgi_serve(listener, handler)`，handler 内 write_stdout/err/end。
 
@@ -34,6 +40,12 @@ pub const FCGI_RESPONDER: u16 = 1;
 pub const FCGI_MAX_BODY: usize = 1048576;
 pub const FCGI_MAX_PARAMS: usize = 4194304;
 pub const FCGI_MAX_CHUNK: usize = 65535;
+
+/// 单连接并发 request_id 上限（多路复用状态表槽位数）。
+pub const FCGI_MAX_CONCURRENT: usize = 16;
+/// 多路复用下每请求 params/body 上限（防 16×4MiB 峰值）。
+pub const FCGI_MPX_MAX_PARAMS: usize = 1048576;
+pub const FCGI_MPX_MAX_BODY: usize = 1048576;
 
 fn fcgi_oom() -> [*]u8 {
     @panic("std.fastcgi: allocation failed");
@@ -447,7 +459,246 @@ pub class Conn {
     }
 }
 
-/// 最小 serve 循环：accept → read_request → handler → keep_conn 时继续读同连接。
+// ---------------------------------------------------------------------------
+// M3-18：单连接多路复用（FCGI_MPXS_CONN，per-request 状态表 ≤16）
+// ---------------------------------------------------------------------------
+
+struct MpxSlot {
+    used: bool
+    reqid: u16
+    keep: bool
+    params: *mut u8
+    params_len: usize
+    body: *mut u8
+    body_len: usize
+}
+
+fn mpx_slot_at(base: *mut MpxSlot, i: usize) -> *mut MpxSlot {
+    return base + i;
+}
+
+fn mpx_slot_init(slot: *mut MpxSlot) -> void {
+    (*slot).used = false;
+    (*slot).reqid = 0;
+    (*slot).keep = false;
+    (*slot).params = (0 as usize) as *mut u8;
+    (*slot).params_len = 0;
+    (*slot).body = (0 as usize) as *mut u8;
+    (*slot).body_len = 0;
+}
+
+fn mpx_slot_clear(slot: *mut MpxSlot) -> void {
+    if ((*slot).params != ((0 as usize) as *mut u8)) {
+        @free((*slot).params as [*]u8, FCGI_MPX_MAX_PARAMS);
+    }
+    if ((*slot).body != ((0 as usize) as *mut u8)) {
+        @free((*slot).body as [*]u8, FCGI_MPX_MAX_BODY + 16);
+    }
+    mpx_slot_init(slot);
+}
+
+fn mpx_count(slots: *mut MpxSlot) -> usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < FCGI_MAX_CONCURRENT) {
+        if ((*mpx_slot_at(slots, i)).used) {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+fn mpx_find(slots: *mut MpxSlot, reqid: u16) -> i64 {
+    var i: usize = 0;
+    while (i < FCGI_MAX_CONCURRENT) {
+        let s = mpx_slot_at(slots, i);
+        if ((*s).used and (*s).reqid == reqid) {
+            return i as i64;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn mpx_alloc(slots: *mut MpxSlot, reqid: u16) -> i64 {
+    var i: usize = 0;
+    while (i < FCGI_MAX_CONCURRENT) {
+        let s = mpx_slot_at(slots, i);
+        if ((*s).used == false) {
+            mpx_slot_init(s);
+            (*s).used = true;
+            (*s).reqid = reqid;
+            return i as i64;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn mpx_ensure_params(slot: *mut MpxSlot) -> bool {
+    if ((*slot).params != ((0 as usize) as *mut u8)) {
+        return true;
+    }
+    let raw = @alloc(FCGI_MPX_MAX_PARAMS) catch |e| {
+        return false;
+    };
+    (*slot).params = raw as *mut u8;
+    (*slot).params_len = 0;
+    return true;
+}
+
+fn mpx_ensure_body(slot: *mut MpxSlot) -> bool {
+    if ((*slot).body != ((0 as usize) as *mut u8)) {
+        return true;
+    }
+    let raw = @alloc(FCGI_MPX_MAX_BODY + 16) catch |e| {
+        return false;
+    };
+    (*slot).body = raw as *mut u8;
+    (*slot).body_len = 0;
+    return true;
+}
+
+fn mpx_append_body(slot: *mut MpxSlot, content: *mut u8, clen: usize) -> bool {
+    let bl = (*slot).body_len;
+    if (bl + clen > FCGI_MPX_MAX_BODY) {
+        return false;
+    }
+    if (mpx_ensure_body(slot) == false) {
+        return false;
+    }
+    let bp = (*slot).body;
+    var k: usize = 0;
+    while (k < clen) {
+        *(bp + bl + k) = *(content + k);
+        k += 1;
+    }
+    (*slot).body_len = bl + clen;
+    return true;
+}
+
+fn mpx_handle_begin(conn: *mut Conn, slot: *mut MpxSlot, content: *mut u8, clen: usize) -> FcgiError!void {
+    if (clen < 8) {
+        return error.protocol;
+    }
+    let r1 = (fcgi_byte(content, 0)) as u16;
+    let r2 = (fcgi_byte(content, 1)) as u16;
+    let role = (r1 << 8) |r2;
+    if (role != FCGI_RESPONDER) {
+        return error.protocol;
+    }
+    let flags = fcgi_byte(content, 2);
+    (*slot).keep = (flags & 1) == 1;
+    return;
+}
+
+/// 连接内多路复用循环：按记录到达顺序分发，请求完成（空 STDIN）时调用 handler；
+/// 空闲槽满时对新 BEGIN 回 END_REQUEST(protocol=2 OVERLOADED) 并忽略其后续记录。
+fn mpx_run(conn: &mut Conn, slots: *mut MpxSlot, handler: fn (&Request, &mut Conn) -> void) -> FcgiError!void {
+    var conn_keep = true;
+    while (true) {
+        let rec = conn.read_record() catch| e | {
+            return error.closed;
+        };
+        if (rec.clen > FCGI_MAX_BODY + 16) {
+            return error.too_large;
+        }
+        let content_raw = @alloc(rec.clen + 1) catch |e| {
+            return error.io;
+        };
+        var content: *mut u8 = content_raw as *mut u8;
+        fcgi_read_exact(conn.fd, content, rec.clen) catch |e| {
+            @free(content_raw, rec.clen + 1);
+            return error.closed;
+        };
+        conn.read_padding(rec.pad) catch |e| {
+            @free(content_raw, rec.clen + 1);
+            return error.closed;
+        };
+        let rid = rec.reqid;
+        var idx = mpx_find(slots, rid);
+        if (idx < 0) {
+            if (rec.rtype == FCGI_BEGIN_REQUEST) {
+                if (mpx_count(slots) >= FCGI_MAX_CONCURRENT) {
+                    let old = conn.reqid;
+                    conn.reqid = rid;
+                    conn.write_end(0, 2) catch |e| {
+                        conn.reqid = old;
+                    };
+                    conn.reqid = old;
+                    @free(content_raw, rec.clen + 1);
+                    continue;
+                }
+                idx = mpx_alloc(slots, rid);
+            } else {
+                // 未知 ID 的记录：按规范忽略（多为容量满被拒绝请求的后续记录）。
+                @free(content_raw, rec.clen + 1);
+                continue;
+            }
+        }
+        let slot = mpx_slot_at(slots, idx as usize);
+        if (rec.rtype == FCGI_BEGIN_REQUEST) {
+            mpx_handle_begin(conn, slot, content, rec.clen) catch |e| {
+                @free(content_raw, rec.clen + 1);
+                mpx_slot_clear(slot);
+                return e;
+            };
+            if ((*slot).keep == false) {
+                conn_keep = false;
+            }
+        } else if (rec.rtype == FCGI_ABORT_REQUEST) {
+            mpx_slot_clear(slot);
+        } else if (rec.rtype == FCGI_PARAMS) {
+            if (mpx_ensure_params(slot) == false) {
+                @free(content_raw, rec.clen + 1);
+                mpx_slot_clear(slot);
+                return error.io;
+            }
+            let plen = fcgi_parse_params(content, rec.clen, (*slot).params, (*slot).params_len) catch |e| {
+                @free(content_raw, rec.clen + 1);
+                mpx_slot_clear(slot);
+                return e;
+            };
+            (*slot).params_len = plen;
+        } else if (rec.rtype == FCGI_STDIN) {
+            if (rec.clen == 0) {
+                let req = Request {
+                    params: (*slot).params,
+                    params_len: (*slot).params_len,
+                    body_ptr: (*slot).body,
+                    body_len: (*slot).body_len,
+                    keep_conn: (*slot).keep,
+                };
+                let old = conn.reqid;
+                conn.reqid = rid;
+                handler(&req, conn);
+                conn.reqid = old;
+                mpx_slot_clear(slot);
+                if (mpx_count(slots) == 0 and conn_keep == false) {
+                    @free(content_raw, rec.clen + 1);
+                    return;
+                }
+            } else {
+                if (mpx_append_body(slot, content, rec.clen) == false) {
+                    let old = conn.reqid;
+                    conn.reqid = rid;
+                    conn.write_end(0, 2) catch |e| {
+                        conn.reqid = old;
+                    };
+                    conn.reqid = old;
+                    mpx_slot_clear(slot);
+                }
+            }
+        } else {
+            // 未知/其它记录类型：忽略。
+        }
+        @free(content_raw, rec.clen + 1);
+    }
+    return;
+}
+
+/// serve 循环：accept → 单连接多路复用（≤16 并发 request_id）→ keep_conn 控制复用；
 /// accept 超时（5s）继续循环；协议/IO 错误关闭该连接；监听器由调用方 close。
 pub fn fcgi_serve(listener: &Listener, handler: fn (&Request, &mut Conn) -> void) -> FcgiError!void {
     while (true) {
@@ -458,16 +709,45 @@ pub fn fcgi_serve(listener: &Listener, handler: fn (&Request, &mut Conn) -> void
         if (fd < 0) {
             return error.io;
         }
-        var conn = Conn { fd: fd, reqid: 1 };
-        var keep = true;
-        while (keep) {
-            var req = conn.read_request() catch |e| {
-                break;
-            };
-            handler(&req, &mut conn);
-            keep = req.keep_conn;
+        let raw = @alloc(FCGI_MAX_CONCURRENT * @sizeOf(MpxSlot)) catch |e| {
+            let c = Conn { fd: fd, reqid: 0 };
+            c.close();
+            return error.io;
+        };
+        var slots: *mut MpxSlot = raw as *mut MpxSlot;
+        var i: usize = 0;
+        while (i < FCGI_MAX_CONCURRENT) {
+            mpx_slot_init(mpx_slot_at(slots, i));
+            i += 1;
         }
+        var conn = Conn { fd: fd, reqid: 0 };
+        mpx_run_ignored(&mut conn, slots, handler);
+        i = 0;
+        while (i < FCGI_MAX_CONCURRENT) {
+            mpx_slot_clear(mpx_slot_at(slots, i));
+            i += 1;
+        }
+        @free(raw, FCGI_MAX_CONCURRENT * @sizeOf(MpxSlot));
         conn.close();
+    }
+    return;
+}
+
+fn mpx_run_ignored(conn: &mut Conn, slots: *mut MpxSlot, handler: fn (&Request, &mut Conn) -> void) -> void {
+    mpx_run(conn, slots, handler) catch |e| {
+        return;
+    };
+}
+
+#[test]
+fn test_fastcgi_mpx_constants() -> !void {
+    if (FCGI_MAX_CONCURRENT == 16) {
+    } else {
+        return error.fastcgi_test_failed;
+    }
+    if (FCGI_MPX_MAX_PARAMS >= 65536 and FCGI_MPX_MAX_BODY >= 65536) {
+    } else {
+        return error.fastcgi_test_failed;
     }
     return;
 }
