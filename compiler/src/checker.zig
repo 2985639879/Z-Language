@@ -194,6 +194,8 @@ const PendingAggBody = struct {
 const CtValue = union(enum) {
     int: i128,
     boolean: bool,
+    /// RFC-0004 M3-22: compile-time integer array (arena-owned).
+    array: []const i128,
     void_,
 };
 
@@ -3423,6 +3425,33 @@ const Checker = struct {
                 try self.prog.comptime_values.put(e, .{ .is_bool = true, .bool_value = b });
                 return if (context_mismatch) types.unknown_type else self.t_bool;
             },
+            .array => |items| {
+                const exp_t = exp orelse {
+                    try self.errf("E0512", x.span, "comptime array result requires an expected array type annotation such as `[N]T`", .{});
+                    return types.unknown_type;
+                };
+                const et = self.ctx.get(exp_t);
+                if (tagOf(et) != .array) {
+                    try self.errf("E0512", x.span, "comptime array result requires an expected array type `[N]T`, found '{s}'", .{self.describe(exp_t)});
+                    return types.unknown_type;
+                }
+                if (!self.isIntegerType(et.array.elem)) {
+                    try self.errf("E0512", x.span, "comptime array element type must be an integer type, found '{s}'", .{self.describe(et.array.elem)});
+                    return types.unknown_type;
+                }
+                if (et.array.len != items.len) {
+                    try self.errf("E0202", x.span, "comptime array length {d} does not match the expected type '{s}'", .{ items.len, self.describe(exp_t) });
+                    return types.unknown_type;
+                }
+                for (items) |item| {
+                    if (!self.ctIntFits(et.array.elem, item)) {
+                        try self.errf("E0202", x.span, "comptime array element {d} does not fit in element type '{s}'", .{ item, self.describe(et.array.elem) });
+                        return types.unknown_type;
+                    }
+                }
+                try self.prog.comptime_values.put(e, .{ .array_items = try self.alloc.dupe(i128, items) });
+                return exp_t;
+            },
             .int => |v| {
                 var result: TypeId = self.t_i64;
                 if (exp) |t| {
@@ -3927,6 +3956,47 @@ const Checker = struct {
                 return .{ .void_ = {} };
             },
             .block => |b| return self.ctEvalBlock(env, b),
+            .array_lit => |x| {
+                if (x.elems.len == 0 or x.elems.len > 64) {
+                    try self.ctUnsupported(ast.exprSpan(e), "comptime array literal length must be 1..64");
+                    return error.CtAbort;
+                }
+                var items = try self.alloc.alloc(i128, x.elems.len);
+                for (x.elems, 0..) |elem, i| {
+                    const v = try self.ctEvalExpr(env, elem);
+                    items[i] = switch (v) {
+                        .int => |n| n,
+                        else => {
+                            try self.ctUnsupported(ast.exprSpan(elem), "comptime array elements must be integer scalars");
+                            return error.CtAbort;
+                        },
+                    };
+                }
+                return .{ .array = items };
+            },
+            .index => |x| {
+                const obj = try self.ctEvalExpr(env, x.obj);
+                const items = switch (obj) {
+                    .array => |items| items,
+                    else => {
+                        try self.ctUnsupported(x.span, "comptime index requires an integer array value");
+                        return error.CtAbort;
+                    },
+                };
+                const idx_v = try self.ctEvalExpr(env, x.index);
+                const idx = switch (idx_v) {
+                    .int => |n| n,
+                    else => {
+                        try self.ctUnsupported(x.span, "comptime array index must be an integer");
+                        return error.CtAbort;
+                    },
+                };
+                if (idx < 0 or idx >= @as(i128, @intCast(items.len))) {
+                    try self.ctUnsupported(x.span, "comptime array index out of bounds");
+                    return error.CtAbort;
+                }
+                return .{ .int = items[@intCast(idx)] };
+            },
             .call => |x| return self.ctEvalCall(env, e, x),
             .comptime_block => |cb| {
                 _ = cb;
@@ -12686,4 +12756,203 @@ test "E0511 comptime budget shared across function calls" {
     try expectClean(&parse_diags);
     const diags = try runChecked(&arena, &file);
     try expectCodeCount(&diags, "E0511", 1);
+}
+
+
+// ===========================================================================
+// M3-22: comptime integer arrays / lookup tables
+// ===========================================================================
+
+test "positive: const comptime array lookup table" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const TBL: [4]i32 = comptime {
+        \\    [4]i32{1, 2, 3, 4}
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(TBL[0] as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    var value_expr: ?*const ast.Expr = null;
+    for (file.items) |item| switch (item) {
+        .const_decl => |cd| if (std.mem.eql(u8, cd.name, "TBL")) {
+            value_expr = cd.value;
+        },
+        else => {},
+    };
+    const cv = prog.comptime_values.get(value_expr.?).?;
+    const items = cv.array_items.?;
+    try testing.expectEqual(@as(usize, 4), items.len);
+    try testing.expectEqual(@as(i128, 1), items[0]);
+    try testing.expectEqual(@as(i128, 4), items[3]);
+    try testing.expectEqualStrings("[4]i32", ctx.describe(prog.typeOf(value_expr.?)));
+}
+
+test "positive: local comptime array let and index" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn main() -> !void {
+        \\    let a: [3]i32 = comptime {
+        \\        [3]i32{10, 20, 30}
+        \\    };
+        \\    @print_i(a[1] as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "positive: comptime index into array local and literal" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const V: i32 = comptime {
+        \\    [2]i32{7, 8}[1]
+        \\};
+        \\
+        \\const W: i32 = comptime {
+        \\    let a = [3]i32{10, 20, 30};
+        \\    a[2]
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(V as i64);
+        \\    @print_i(W as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    for (file.items) |item| {
+        switch (item) {
+            .const_decl => |cd| {
+                const cv = prog.comptime_values.get(cd.value).?;
+                if (std.mem.eql(u8, cd.name, "V")) try testing.expectEqual(@as(i128, 8), cv.int_value);
+                if (std.mem.eql(u8, cd.name, "W")) try testing.expectEqual(@as(i128, 30), cv.int_value);
+            },
+            else => {},
+        }
+    }
+}
+
+test "E0202 comptime array length mismatch" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const BAD: [2]i32 = comptime {
+        \\    [3]i32{1, 2, 3}
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0202", 1);
+}
+
+test "E0512 comptime array non-integer element" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const BAD: [2]i32 = comptime {
+        \\    [2]i32{1, true}
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0512", 1);
+}
+
+test "E0512 comptime array index out of bounds" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const V: i32 = comptime {
+        \\    [2]i32{7, 8}[5]
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(V as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0512", 1);
+}
+
+test "E0512 comptime array result requires expected array type" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn main() -> !void {
+        \\    let a = comptime {
+        \\        [2]i32{1, 2}
+        \\    };
+        \\    @print_i(a[0] as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0512", 1);
 }

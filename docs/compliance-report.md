@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-21）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-22）
 
-- 日期：2026-11-08（M3-21）
+- 日期：2026-11-08（M3-22）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -85,6 +85,7 @@
 | M3-19 | comptime 外层 const + payload f64/char + std.refcount（RFC-0036） | checker 368、e2e 34/59、stdlib_extra 74/74 |
 | M3-20 | comptime 函数调用 + gzip 编码（RFC-0037） | checker 375、e2e 35/59、stdlib_extra 78/78 |
 | M3-21 | 跨目标构建 + fixed-Huffman 编码（RFC-0038） | cross 6/6、stdlib_extra 82/82、ratio 1.8% |
+| M3-22 | comptime 整数数组/查找表（RFC-0039） | parser 145、checker 382、codegen 58、e2e 36/61 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 最终结论：达标
 
@@ -219,7 +220,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   serialize/i18n、UTF-8/URL/RFC3339、哈希表、**compress 解码+stored 编码**、限流/池/审计/
   **refcount Arc**、测试/覆盖率）；测试框架（test/bench/fuzz/diff/fixture/快照）+ 行/分支覆盖率 +
   并行测试 + 覆盖率阈值门禁；**按需引用裁剪 + 平台矩阵 + edition + z self + z doc HTML**；CI 门禁
-  （等价/双模式/算法注册表/lint/高并发/平台/覆盖率/文档）与 **1567 单测 + 35/35 正向、59/59 负向
+  （等价/双模式/算法注册表/lint/高并发/平台/覆盖率/文档）与 **1609 单测 + 36/36 正向、61/61 负向
   e2e + 18+ 专项 e2e 脚本**。
 - **仍未实现/未达标（如实）**：
   1. **§4.1 语言级 `shared` 语义**（std.refcount Arc 原语已有：SeqCst retain/release/drop 回调；
@@ -235,7 +236,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   8. **§17 LSP/DAP/profile/repl/preview**；**§19.1 mock/test 级并行/fuzz 覆盖率引导**；
   9. **§10.7 多 label/label set/exemplars/远程动态采样/审计存储**；
   10. **超范围**：macOS 打包、WASM 后端、官方公共注册表。
-- **门禁现状**：单测 **1567**、e2e **35/35 + 59/59**、fmt **208 文件**、docs_check/code_size/
+- **门禁现状**：单测 **1609**、e2e **36/36 + 61/61**、fmt **211 文件**、docs_check/code_size/
   coverage gate/lint（0 error/18 warning）/平台矩阵/算法注册表/高并发/C10K quick/ws_client/
   http_gzip/fastcgi mpx/otlp labels 等全绿。
 - 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。

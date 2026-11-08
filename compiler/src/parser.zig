@@ -40,7 +40,12 @@
 //!  * `.variant(bind)` → `Pattern.variant{ .binding = "bind" }`.
 //!  * `unsafe { ... }` → `ast.Expr.unsafe_block`; top-level `#![unsafe]` sets
 //!    `ast.File.is_unsafe`. Other `#![...]` file attributes are ignored.
-//!  * Array literal `[3]i32{...}` / `[_]i32{...}` → `ast.Expr.array_lit`;
+//!  * Array literals (M3-22): typed `[3]i32{...}` / `[_]i32{...}` /
+//!    `[N]i32{...}` and untyped `[e1, e2, ...]` all become
+//!    `ast.Expr.array_lit`; the untyped form has `ty = null`. An empty `[]` is
+//!    E0104 (empty arrays need a typed form). Indexing/slicing (`a[i]`,
+//!    `a[l..r]`) is unaffected: `[` at *primary* position is an array literal,
+//!    `[` after an expression is postfix index/slice.
 //!    `[N]T` type → `TypeRef.array`, `[_]T` → `TypeRef.inferred_array`.
 //!  * Turbofish `f<T1, T2>(...)` fills `Expr.call.type_args`; explicit struct
 //!    init `Type<T> { ... }` fills `Expr.struct_init.type_args` (RFC-0007).
@@ -2463,8 +2468,25 @@ const Parser = struct {
     // Array literals `[N]T{...}` / `[_]T{...}` (contract v1.2)
     // -----------------------------------------------------------------------
 
+    /// Array literal at primary position: typed `[N]T{...}` / `[_]T{...}` /
+    /// `[N_param]T{...}`, or untyped `[e1, e2, ...]` (M3-22, `ty = null`).
+    ///
+    /// The typed form is tried first with a silent checkpoint: it either parses
+    /// a complete typed literal or we roll back (dropping trial diagnostics) and
+    /// parse the untyped form. This keeps `a[i]` (postfix) and typed forms
+    /// unchanged while making `[1, 2, 3]` work.
     fn parseArrayLiteral(self: *Parser) ParseError!*ast.Expr {
         const start = self.cur(); // '['
+        const cp = self.checkpoint();
+        if (self.parseTypedArrayLiteral(start)) |typed| {
+            return typed;
+        } else |_| {
+            self.restore(cp, true); // silent trial: drop diagnostics, rewind
+        }
+        return self.parseUntypedArrayLiteral(start);
+    }
+
+    fn parseTypedArrayLiteral(self: *Parser, start: token.Token) ParseError!*ast.Expr {
         const old = self.nl_trivia;
         self.nl_trivia = true;
         defer self.nl_trivia = old;
@@ -2498,7 +2520,7 @@ const Parser = struct {
             };
             ty = try self.mkType(.{ .array_param = .{ .name = name, .elem = elem } });
         } else {
-            try self.errf("E0105", spanOf(self.cur()), "expected 'N' or '_' after '[' in array literal, found '{s}'", .{describe(self.cur())});
+            // Not the typed shape; the caller falls back to the untyped form.
             return error.ParseError;
         }
         _ = try self.expect(.l_brace);
@@ -2520,6 +2542,38 @@ const Parser = struct {
         _ = try self.expect(.r_brace);
         return self.mkExpr(.{
             .array_lit = .{ .ty = ty, .elems = try elems.toOwnedSlice(), .span = lit_span },
+        });
+    }
+
+    fn parseUntypedArrayLiteral(self: *Parser, start: token.Token) ParseError!*ast.Expr {
+        const old = self.nl_trivia;
+        self.nl_trivia = true;
+        defer self.nl_trivia = old;
+        self.bump(); // '['
+        self.skipNl();
+        if (self.at(.r_bracket)) {
+            try self.errf("E0104", spanOf(start), "empty array literal '[]' needs an explicit type (use a typed array literal or annotate the binding)", .{});
+            self.bump(); // consume ']' for recovery
+            return error.ParseError;
+        }
+        var elems = std.ArrayList(*ast.Expr).init(self.alloc);
+        while (true) {
+            self.skipNl();
+            if (self.at(.r_bracket) or self.at(.eof)) break;
+            if (self.at(.semicolon) or self.at(.r_brace)) {
+                try self.errf("E0104", spanOf(self.cur()), "expected array element or ']' in array literal, found '{s}'", .{describe(self.cur())});
+                return error.ParseError;
+            }
+            try elems.append(try self.parseExpr());
+            self.skipNl();
+            if (self.eat(.comma)) continue;
+            break;
+        }
+        self.skipNl();
+        const lit_span = self.sp(start);
+        _ = try self.expect(.r_bracket);
+        return self.mkExpr(.{
+            .array_lit = .{ .ty = null, .elems = try elems.toOwnedSlice(), .span = lit_span },
         });
     }
 
@@ -5370,4 +5424,135 @@ test "parser: M3.15 comptime block coexists with generic comptime params; bad fo
         if (std.mem.eql(u8, d.code, "E0104")) saw_e0104 = true;
     }
     try testing.expect(saw_e0104);
+}
+
+// ---------------------------------------------------------------------------
+// M3-22 untyped array literals (`[1, 2, 3]`)
+// ---------------------------------------------------------------------------
+
+test "parser: M3.22 untyped array literal [1, 2, 3]" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let a = [1, 2, 3];
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const init = firstFn(file).body.?.stmts[0].let_decl.init.?;
+    try testing.expect(init.* == .array_lit);
+    try testing.expect(init.array_lit.ty == null);
+    try testing.expectEqual(@as(usize, 3), init.array_lit.elems.len);
+    for (init.array_lit.elems) |e| {
+        try testing.expect(e.* == .int_lit);
+    }
+}
+
+test "parser: M3.22 untyped array literal with trailing comma, newlines, nesting, expressions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let a = [
+        \\        1,
+        \\        2,
+        \\    ];
+        \\    let b = [[1, 2], [3, 4]];
+        \\    let c = [x, g(1), Point { px: 1 }];
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const body = firstFn(file).body.?;
+
+    const a = body.stmts[0].let_decl.init.?;
+    try testing.expect(a.* == .array_lit and a.array_lit.ty == null);
+    try testing.expectEqual(@as(usize, 2), a.array_lit.elems.len);
+
+    const b = body.stmts[1].let_decl.init.?;
+    try testing.expect(b.* == .array_lit and b.array_lit.ty == null);
+    try testing.expectEqual(@as(usize, 2), b.array_lit.elems.len);
+    for (b.array_lit.elems) |inner| {
+        try testing.expect(inner.* == .array_lit);
+        try testing.expect(inner.array_lit.ty == null);
+        try testing.expectEqual(@as(usize, 2), inner.array_lit.elems.len);
+    }
+
+    const c = body.stmts[2].let_decl.init.?;
+    try testing.expect(c.* == .array_lit and c.array_lit.ty == null);
+    try testing.expectEqual(@as(usize, 3), c.array_lit.elems.len);
+    try testing.expect(c.array_lit.elems[0].* == .ident);
+    try testing.expect(c.array_lit.elems[1].* == .call);
+    try testing.expect(c.array_lit.elems[2].* == .struct_init);
+}
+
+test "parser: M3.22 typed array literals and index/slice unchanged" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f(xs: []i32) -> void {
+        \\    let a = [4]i32{1, 2, 3, 4};
+        \\    let b = [_]u8{1, 2};
+        \\    let c = [N]i32{1, 2};
+        \\    let d = [3];
+        \\    let e = xs[0];
+        \\    let g = xs[0..1];
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const body = firstFn(file).body.?;
+
+    const a = body.stmts[0].let_decl.init.?;
+    try testing.expect(a.* == .array_lit);
+    try testing.expect(a.array_lit.ty.?.* == .array);
+    try testing.expectEqual(@as(u64, 4), a.array_lit.ty.?.array.len);
+    try testing.expectEqual(@as(usize, 4), a.array_lit.elems.len);
+
+    const b = body.stmts[1].let_decl.init.?;
+    try testing.expect(b.array_lit.ty.?.* == .inferred_array);
+
+    const c = body.stmts[2].let_decl.init.?;
+    try testing.expect(c.array_lit.ty.?.* == .array_param);
+    try testing.expectEqualStrings("N", c.array_lit.ty.?.array_param.name);
+
+    // `[3]` (no element type / braces) is an untyped one-element literal, not
+    // the typed `[3]T{...}` form.
+    const d = body.stmts[3].let_decl.init.?;
+    try testing.expect(d.* == .array_lit and d.array_lit.ty == null);
+    try testing.expectEqual(@as(usize, 1), d.array_lit.elems.len);
+
+    // Indexing/slicing is postfix, untouched by the untyped literal change.
+    try testing.expect(body.stmts[4].let_decl.init.?.* == .index);
+    try testing.expect(body.stmts[5].let_decl.init.?.* == .slice_expr);
+}
+
+test "parser: M3.22 bad untyped array literals recover with E0104" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const bad_sources = [_][]const u8{
+        // empty untyped literal
+        "fn f() -> void {\n    let x = [];\n    return;\n}\n",
+        // missing closing bracket before ';'
+        "fn f() -> void {\n    let y = [1,;\n    return;\n}\n",
+        // missing comma between elements
+        "fn f() -> void {\n    let z = [1 2];\n    return;\n}\n",
+    };
+    for (bad_sources) |src| {
+        var bag = diag.DiagBag.init(arena.allocator());
+        _ = try parseFile(arena.allocator(), src, &bag);
+        try testing.expect(bag.error_count >= 1);
+        var saw_e0104 = false;
+        for (bag.items.items) |d| {
+            if (std.mem.eql(u8, d.code, "E0104")) saw_e0104 = true;
+        }
+        try testing.expect(saw_e0104);
+    }
 }

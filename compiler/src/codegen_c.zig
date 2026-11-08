@@ -503,6 +503,8 @@ const Self = struct {
     cov_emitted: bool = false,
     /// §7.4.2.4: module reachability from main/test/bench/fuzz roots.
     reachable_modules: []bool = &.{},
+    /// M3-22: names of raw C arrays emitted for comptime-array globals.
+    raw_const: std.StringHashMap(void),
     /// §8.4.3.3: duplicate-check dedupe cache, cleared per statement/basic
     /// block. Key: "<base-text>|<index-text>" -> C temp holding the checked index.
     check_cache: std.StringHashMap([]const u8),
@@ -599,6 +601,7 @@ const Self = struct {
             .cov_brs = std.ArrayList(CovBranch).init(alloc),
             .cov_br_index = std.StringHashMap(u32).init(alloc),
             .reachable_modules = &.{},
+            .raw_const = std.StringHashMap(void).init(alloc),
             .virtual_ranges = std.StringHashMap(Range).init(alloc),
             .dyn_done = std.StringHashMap(void).init(alloc),
             .dyn_slots = std.StringHashMap([]SlotInfo).init(alloc),
@@ -4332,6 +4335,26 @@ const Self = struct {
             return self.cgErr("E0901", cd.span, "codegen: `const` initializer must be a compile-time expression", .{});
         }
         const ty = info.ty orelse val.ty;
+        // M3-22: comptime array const -> raw C array with brace initializer.
+        if (cd.value.* == .comptime_block and self.program != null) {
+            if (self.program.?.comptime_values.get(cd.value)) |cv| {
+                if (cv.array_items) |items| {
+                    if (ty != .array) {
+                        return self.cgErr("E0901", cd.span, "codegen: comptime const array requires array type", .{});
+                    }
+                    const arr = ty.array;
+                    if (items.len != arr.len) {
+                        return self.cgErr("E0901", cd.span, "codegen: comptime array length mismatch (type {d}, items {d})", .{ arr.len, items.len });
+                    }
+                    const elem_c = try self.cType(arr.elem.*);
+                    const braces = try self.comptimeArrayBraces(items);
+                    const line_text = try self.fmt("static const {s} {s}[{d}] = {s};", .{ elem_c, info.c_name, arr.len, braces });
+                    try self.globals.append(line_text);
+                    try self.raw_const.put(info.c_name, {});
+                    return;
+                }
+            }
+        }
         const tc = try self.cType(ty);
         const line_text = try self.fmt("static const {s} {s} = {s};", .{ tc, info.c_name, val.text });
         try self.globals.append(line_text);
@@ -4657,6 +4680,22 @@ const Self = struct {
         };
     }
 
+    fn comptimeArrayBraces(self: *Self, items: []const i128) ![]const u8 {
+        var b = Buf.init(self.alloc);
+        const w = b.writer();
+        try w.writeAll("{");
+        for (items, 0..) |it, i| {
+            if (i != 0) try w.writeAll(", ");
+            if (it < 0) {
+                try w.print("({d})", .{it});
+            } else {
+                try w.print("{d}", .{it});
+            }
+        }
+        try w.writeAll("}");
+        return b.items;
+    }
+
     fn comptimeExpr(self: *Self, e: *const ast.Expr, expect: ?Ty) !Val {
         const p = self.program orelse
             return self.cgErr("E0901", ast.exprSpan(e), "codegen: comptime value missing (checker must evaluate before codegen)", .{});
@@ -4664,6 +4703,24 @@ const Self = struct {
             return self.cgErr("E0901", ast.exprSpan(e), "codegen: comptime value missing (checker must evaluate before codegen)", .{});
         var ty: Ty = expect orelse Ty{ .int = .{ .bits = 64, .signed = true } };
         if (p.expr_types.get(e)) |tid| ty = try self.tyFromTypeId(tid);
+        if (cv.array_items) |items| {
+            if (ty != .array) {
+                return self.cgErr("E0901", ast.exprSpan(e), "codegen: comptime array requires an array type", .{});
+            }
+            const arr = ty.array;
+            if (items.len != arr.len) {
+                return self.cgErr("E0901", ast.exprSpan(e), "codegen: comptime array length mismatch (type {d}, items {d})", .{ arr.len, items.len });
+            }
+            const braces = try self.comptimeArrayBraces(items);
+            const raw_init = self.raw_array_init;
+            self.raw_array_init = false;
+            if (raw_init) {
+                const elem_c = try self.cType(arr.elem.*);
+                return .{ .text = try self.fmt("({s}[{d}]){s}", .{ elem_c, arr.len, braces }), .ty = ty };
+            }
+            const tc = try self.cType(ty);
+            return .{ .text = try self.fmt("({s}){{ .d = {s} }}", .{ tc, braces }), .ty = ty };
+        }
         if (ty == .bool_ or cv.is_bool) {
             return .{ .text = if (cv.bool_value) "true" else "false", .ty = Ty.bool_, .known = if (cv.bool_value) @as(i128, 1) else 0 };
         }
@@ -4722,7 +4779,7 @@ const Self = struct {
                 }
                 if (self.resolveConst(self.cur_module, x.name)) |c| {
                     const ty = c.ty orelse try self.inferExprTy(c.decl.value, null);
-                    var v = Val{ .text = c.c_name, .ty = ty, .stable = true };
+                    var v = Val{ .text = c.c_name, .ty = ty, .stable = true, .raw_array = self.raw_const.contains(c.c_name) };
                     switch (c.decl.value.*) {
                         .int_lit => if (self.constIntValue(c.decl.value)) |iv| {
                             v.rmin = iv;
@@ -5751,7 +5808,7 @@ const Self = struct {
         if (aty != .array) return false;
         if (x.let_decl.init == null) return false;
         const init_e = x.let_decl.init.?;
-        if (init_e.* != .array_lit) return false;
+        if (init_e.* != .array_lit and init_e.* != .comptime_block) return false;
         const f = self.cur_fn orelse return false;
         const body = f.decl.body orelse return false;
         if (self.blockUsesArrayValue(body, name)) return false;
@@ -6990,6 +7047,13 @@ const Self = struct {
                                 const it = try self.tyFromRef(tr);
                                 if (it == .array) raw_ty = it;
                             }
+                        } else if (init_e.* == .comptime_block) {
+                            if (self.program) |prog| {
+                                if (prog.expr_types.get(init_e)) |tid| {
+                                    const it = try self.tyFromTypeId(tid);
+                                    if (it == .array) raw_ty = it;
+                                }
+                            }
                         }
                     }
                 }
@@ -6997,7 +7061,7 @@ const Self = struct {
                 if (raw_local) ty = raw_ty.?;
                 var initv: ?Val = null;
                 if (x.init) |init_e| {
-                    if (raw_local and init_e.* == .array_lit) self.raw_array_init = true;
+                    if (raw_local and (init_e.* == .array_lit or init_e.* == .comptime_block)) self.raw_array_init = true;
                     initv = try self.expr(buf, init_e, declared_ty orelse raw_ty);
                     self.raw_array_init = false;
                     if (isUnknown(ty)) ty = initv.?.ty;
@@ -8566,6 +8630,38 @@ const TestBuilder = struct {
             .{ .fn_decl = relay_v },
             .{ .fn_decl = main },
         }));
+    }
+
+    fn comptimeArrayProgram(self: *TestBuilder, items: []const i128, map_values: bool, type_len: u64) !struct { file: *ast.File, prog: *types.Program } {
+        const i32t = self.namedTy("i32");
+        const i64t = self.namedTy("i64");
+        const arr_ty = self.arrayTy(type_len, i32t);
+        const ctx = self.alloc.create(types.TypeCtx) catch unreachable;
+        ctx.* = try types.TypeCtx.init(self.alloc);
+        const prog = self.alloc.create(types.Program) catch unreachable;
+        prog.* = types.Program.init(self.alloc, ctx);
+        const i32id = try ctx.add(.{ .int = .{ .bits = 32, .signed = true } });
+        const arr_id = try ctx.add(.{ .array = .{ .len = type_len, .elem = i32id } });
+        const c1 = self.comptimeBlockExpr();
+        const c2 = self.comptimeBlockExpr();
+        if (map_values) {
+            try prog.expr_types.put(c1, arr_id);
+            try prog.expr_types.put(c2, arr_id);
+            try prog.comptime_values.put(c1, .{ .array_items = items });
+            try prog.comptime_values.put(c2, .{ .array_items = items });
+        }
+        const cd = self.alloc.create(ast.ConstDecl) catch unreachable;
+        cd.* = .{ .name = "TBL", .ty = arr_ty, .value = c1, .span = .{} };
+        const xs = self.ident("xs");
+        const main = self.fnDeclPtr("main", &[_]ast.Param{}, null, self.block(self.arenaStmts(&[_]*ast.Stmt{
+            self.letStmt("xs", arr_ty, c2, false),
+            self.exprStmt(self.builtin("@print_i", self.exprs(&[_]*ast.Expr{self.cast(self.index(xs, self.intLit("0")), i64t)}))),
+            self.exprStmt(self.builtin("@println", self.exprs(&[_]*ast.Expr{self.strLit("")}))),
+        }), null), &[_][]const u8{});
+        return .{ .file = self.file(self.arenaItems(&[_]ast.Item{
+            .{ .const_decl = cd },
+            .{ .fn_decl = main },
+        })), .prog = prog };
     }
     fn comptimeBlockExpr(self: *TestBuilder) *ast.Expr {
         const b = self.block(self.arenaStmts(&[_]*ast.Stmt{}), null);
@@ -12033,4 +12129,42 @@ test "codegen: M3-15 comptime block missing value -> E0901" {
     }), null), &[_][]const u8{});
     const file = t.file(t.arenaItems(&[_]ast.Item{.{ .fn_decl = main }}));
     try testing.expectError(error.CodegenFailed, t.emitProgramWithProgram(file, &prog));
+}
+
+test "codegen: M3-22 comptime array global const -> static const array" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const f = try t.comptimeArrayProgram(&[_]i128{ 1, 2, 3, 4 }, true, 4);
+    const c = try t.emitProgramWithProgram(f.file, f.prog);
+    try std.testing.expect(std.mem.indexOf(u8, c, "static const int32_t zconst_main_TBL[4] = {1, 2, 3, 4};") != null);
+}
+
+test "codegen: M3-22 comptime array local -> compound literal raw array" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const f = try t.comptimeArrayProgram(&[_]i128{ 5, 6, 7, 8 }, true, 4);
+    const c = try t.emitProgramWithProgram(f.file, f.prog);
+    try std.testing.expect(std.mem.indexOf(u8, c, "int32_t xs[4] = (int32_t[4]){5, 6, 7, 8};") != null);
+}
+
+test "codegen: M3-22 comptime array negative elements" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const f = try t.comptimeArrayProgram(&[_]i128{ -7, 0, 9, -12 }, true, 4);
+    const c = try t.emitProgramWithProgram(f.file, f.prog);
+    try std.testing.expect(std.mem.indexOf(u8, c, "(-7)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "(-12)") != null);
+}
+
+test "codegen: M3-22 comptime array missing/length mismatch -> E0901" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const missing = try t.comptimeArrayProgram(&[_]i128{ 1, 2, 3, 4 }, false, 4);
+    try testing.expectError(error.CodegenFailed, t.emitProgramWithProgram(missing.file, missing.prog));
+    const wrong_len = try t.comptimeArrayProgram(&[_]i128{ 1, 2, 3 }, true, 4);
+    try testing.expectError(error.CodegenFailed, t.emitProgramWithProgram(wrong_len.file, wrong_len.prog));
 }

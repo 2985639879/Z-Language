@@ -1,0 +1,9 @@
+module main;
+
+const T: [4]i32 = comptime {
+    [1, 2, 3]
+};
+
+fn main() -> i32 {
+    return 0;
+}

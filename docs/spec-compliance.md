@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-21）
+# 规范 ↔ 实现对照矩阵（M3-22）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-21**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-22**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -19,12 +19,12 @@
 
 | 验收项 | 命令 | 结果 |
 |---|---|---|
-| 编译器单测 | `zig build test` | **1567 项**，exit 0（19 个 test binary） |
-| 正向端到端 | `sh tests/run.sh` | **35/35**，stdout 与 `.expected` 逐字节一致 |
-| 负向端到端 | `sh tests/run.sh` | **59/59**，exit 1 + 预期诊断码 |
+| 编译器单测 | `zig build test` | **1609 项**，exit 0（19 个 test binary） |
+| 正向端到端 | `sh tests/run.sh` | **36/36**，stdout 与 `.expected` 逐字节一致 |
+| 负向端到端 | `sh tests/run.sh` | **61/61**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
 | 包管理 e2e | `tests/pkg_run.sh`（离线）、`tests/registry/run.sh`（注册表） | 14/14、26/26 |
-| 格式化 | `bash tools/fmt_check.sh` | **208 文件** canonical + 幂等 + format→parse |
+| 格式化 | `bash tools/fmt_check.sh` | **211 文件** canonical + 幂等 + format→parse |
 | 运行时自测 | `runtime/test_zrt*.c` | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533 checks，0 failures（host+musl） |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | PASS（A 行/B 二进制双指标；基线经评审更新） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0；v4 数据见 §8.4 行与 `safety-checks.md` §11–12 |
@@ -788,3 +788,16 @@
 - 门禁：单测 **1567**、fmt **208 文件**、run.sh **35/35 + 59/59**、专项 e2e 全绿、docs_check PASS、
   coverage gate PASS、code_size PASS、lint 44 文件 0 error/18 warning、跨构建 6/6。
 - 限制：无交叉运行（需 qemu）；gnu 动态依赖 glibc；compress 无 dynamic Huffman/level 2-9。
+
+## 附 50：M3-22（2026-11-08）— comptime 整数数组/查找表（RFC-0039）
+
+- 语法：无类型数组字面量 `[1,2,3]`（typed `[N]T{...}` 优先试解析，失败静默回退；`[]` E0104）。
+- 求值：comptime 数组值（元素 comptime 整数、1..64）；常量下标（越界 E0512）；数组局部 let；
+  结果须显式 `[N]T`（长度不符 E0202、非整数 E0512、无期望 E0512）；写
+  `Program.comptime_values.array_items`。
+- codegen：const → `static const <T> zconst_x[N] = {...};`（raw 数组，下标 `name[i]`）；局部 let →
+  `(T[N]){...}` compound literal；缺失/长度不符 E0901。
+- 证据：parser **145**、checker **382**、codegen **58**、pipeline **490**；e2e
+  `tests/cases/comptime_arrays.z`（tbl2=3/sq4=16/picked=8/local1=20）+ 负向 E0512/E0202；
+  run.sh **36/36 + 61/61**；fmt **211 文件**。
+- 限制：仅整数数组（1..64）、无嵌套/字符串/指针/元素赋值/切片/非常量下标（M4）。
