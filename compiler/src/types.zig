@@ -367,11 +367,14 @@ pub const Instantiation = struct {
     struct_decl: ?*const ast.StructDecl = null,
 };
 
-/// RFC-0004 M3-15: compile-time evaluated scalar value for `comptime { ... }`.
+/// RFC-0004 M3-15: compile-time evaluated value for `comptime { ... }`.
+/// M3-22 adds scalar arrays (compile-time lookup tables, §5.3).
 pub const ComptimeValue = struct {
     is_bool: bool = false,
     int_value: i128 = 0,
     bool_value: bool = false,
+    /// When non-null the value is an array of compile-time integers (arena-owned).
+    array_items: ?[]const i128 = null,
 };
 
 pub const Program = struct {
