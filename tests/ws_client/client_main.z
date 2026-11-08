@@ -1,0 +1,376 @@
+#![unsafe]
+
+module main;
+
+import std.io;
+import std.obs_rt;
+import std.process;
+import std.text;
+import std.ws;
+
+// M3-16 WebSocket 客户端 e2e：连接 python echo 服务端 →
+//   hello(text echo) / binary echo / ping(服务端回 pong，客户端自动忽略) /
+//   close(1000) 往返。输出确定性行供 run.sh 三次比对。
+
+fn parse_u16(s: str) -> u16 {
+    var v: u16 = 0;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        let c = s[i];
+        if (c >= 48 and c <= 57) {
+            v = v * 10 + ((c - 48) as u16);
+        }
+        i += 1;
+    }
+    return v;
+}
+
+fn bytes_eq(p: *mut u8, n: usize, e: str) -> bool {
+    if (n != @len(e)) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        if ((*(p + i)) != e[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn main() -> !void {
+    let argc = process.proc_argc();
+    if (argc < 3) {
+        io.eprintln("usage: client_main HOST PORT PATH");
+        return;
+    }
+    let host = process.proc_arg(1);
+    let port = parse_u16(process.proc_arg(2));
+    var path = "/ws";
+    if (argc >= 4) {
+        path = process.proc_arg(3);
+    }
+    var c = ws_connect(host, port, path) catch |e| {
+        io.println("handshake_failed");
+        return;
+    };
+    io.println("connected=1");
+
+    var buf: [256]u8 = [256]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let bptr = (&mut buf[0]) as *mut u8;
+
+    c.send_text("hello") catch |e| {
+        io.println("send_text_failed");
+        return;
+    };
+    let f1 = c.ws_recv(bptr, 256) catch |e| {
+        io.println("recv_text_failed");
+        return;
+    };
+    io.print("text_echo=");
+    if (f1.opcode == WS_OP_TEXT and bytes_eq(bptr, f1.len, "hello")) {
+        io.println("hello");
+    } else {
+        io.println("bad");
+    }
+
+    c.send_binary("\x01\x02\x03") catch |e| {
+        io.println("send_binary_failed");
+        return;
+    };
+    let f2 = c.ws_recv(bptr, 256) catch |e| {
+        io.println("recv_binary_failed");
+        return;
+    };
+    io.print("binary_echo_ok=");
+    io.print_bool(f2.opcode == WS_OP_BINARY and bytes_eq(bptr, f2.len, "\x01\x02\x03"));
+    io.newline();
+
+    c.send_ping("p") catch |e| {
+        io.println("send_ping_failed");
+        return;
+    };
+    c.send_text("after-ping") catch |e| {
+        io.println("send_after_ping_failed");
+        return;
+    };
+    let f3 = c.ws_recv(bptr, 256) catch |e| {
+        io.println("recv_ping_failed");
+        return;
+    };
+    io.print("ping_ok=");
+    io.print_bool(f3.opcode == WS_OP_TEXT and bytes_eq(bptr, f3.len, "after-ping"));
+    io.newline();
+
+    c.send_close(1000, "bye") catch |e| {
+        io.println("send_close_failed");
+        return;
+    };
+    let f4 = c.ws_recv(bptr, 256) catch |e| {
+        io.println("recv_close_failed");
+        return;
+    };
+    io.print("close_ok=");
+    io.print_bool(f4.opcode == WS_OP_CLOSE);
+    io.newline();
+    c.close();
+    io.println("ws_client_ok");
+}

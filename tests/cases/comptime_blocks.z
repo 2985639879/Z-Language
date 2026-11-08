@@ -21,11 +21,15 @@ fn calc(which: i32) -> i32 {
             acc
         };
     }
-    return comptime { 1 + 2 * 3 };
+    return comptime {
+        1 + 2 * 3
+    };
 }
 
 fn main() -> i32 {
-    let x: i32 = comptime { 1 + 2 * 3 };
+    let x: i32 = comptime {
+        1 + 2 * 3
+    };
     let y: i32 = comptime {
         var i = 0;
         var acc = 0;
@@ -35,7 +39,9 @@ fn main() -> i32 {
         }
         acc
     };
-    let flag: bool = comptime { (5 == 5) and (2 > 0) };
+    let flag: bool = comptime {
+        (5 == 5) and (2 > 0)
+    };
     let pick: i32 = comptime {
         if (5 == 5) {
             20

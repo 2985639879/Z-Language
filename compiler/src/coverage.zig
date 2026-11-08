@@ -116,6 +116,20 @@ pub const default_pattern_prefix = "z-cov";
 pub const default_pattern_suffix = ".txt";
 pub const default_out = "coverage.info";
 
+/// Optional coverage gates for `z coverage report` (§19.1 M3-16). Percentages
+/// are 0..100 inclusive; `null` means the metric is not gated.
+pub const Thresholds = struct {
+    min_lines: ?f64 = null,
+    min_functions: ?f64 = null,
+};
+
+/// Parse a 0..100 percentage for --min-lines/--min-functions.
+pub fn parsePercent(text: []const u8) !f64 {
+    const v = std.fmt.parseFloat(f64, text) catch return error.InvalidPercent;
+    if (!std.math.isFinite(v) or v < 0.0 or v > 100.0) return error.InvalidPercent;
+    return v;
+}
+
 // ===========================================================================
 // CLI entry points
 // ===========================================================================
@@ -145,10 +159,12 @@ fn usage(w: anytype) !void {
     try w.writeAll(
         \\usage: z coverage <report|clean> [options]
         \\
-        \\  z coverage report [--out FILE] [--summary] [PATH...]
+        \\  z coverage report [--out FILE] [--summary]
+        \\                      [--min-lines PCT] [--min-functions PCT] [PATH...]
         \\      Read coverage data (z-cov*.txt by default; a PATH may be a
-        \\      data file or a directory), write lcov to FILE (default: coverage.info)
-        \\      and optionally print a per-file function-coverage summary.
+        \\      data file or a directory), write lcov to FILE (default: coverage.info),
+        \\      optionally print a function-coverage summary, and enforce minimum
+        \\      line/function coverage percentages (exit 1 when below).
         \\
         \\  z coverage clean
         \\      Remove z-cov*.txt coverage data files in the current directory.
@@ -159,6 +175,7 @@ fn usage(w: anytype) !void {
 pub fn report(alloc: Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !u8 {
     var out_path: []const u8 = default_out;
     var want_summary = false;
+    var thresholds = Thresholds{};
     var paths = std.ArrayList([]const u8).init(alloc);
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -174,6 +191,38 @@ pub fn report(alloc: Allocator, args: []const []const u8, stdout: anytype, stder
             out_path = arg["--out=".len..];
         } else if (std.mem.eql(u8, arg, "--summary")) {
             want_summary = true;
+        } else if (std.mem.eql(u8, arg, "--min-lines")) {
+            i += 1;
+            if (i >= args.len) {
+                try stderr.writeAll("z coverage report: missing value for --min-lines\n");
+                return 2;
+            }
+            thresholds.min_lines = parsePercent(args[i]) catch {
+                try stderr.print("z coverage report: invalid --min-lines '{s}' (expected 0..100)\n", .{args[i]});
+                return 2;
+            };
+        } else if (std.mem.startsWith(u8, arg, "--min-lines=")) {
+            const v = arg["--min-lines=".len..];
+            thresholds.min_lines = parsePercent(v) catch {
+                try stderr.print("z coverage report: invalid --min-lines '{s}' (expected 0..100)\n", .{v});
+                return 2;
+            };
+        } else if (std.mem.eql(u8, arg, "--min-functions")) {
+            i += 1;
+            if (i >= args.len) {
+                try stderr.writeAll("z coverage report: missing value for --min-functions\n");
+                return 2;
+            }
+            thresholds.min_functions = parsePercent(args[i]) catch {
+                try stderr.print("z coverage report: invalid --min-functions '{s}' (expected 0..100)\n", .{args[i]});
+                return 2;
+            };
+        } else if (std.mem.startsWith(u8, arg, "--min-functions=")) {
+            const v = arg["--min-functions=".len..];
+            thresholds.min_functions = parsePercent(v) catch {
+                try stderr.print("z coverage report: invalid --min-functions '{s}' (expected 0..100)\n", .{v});
+                return 2;
+            };
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             try usage(stdout);
             return 0;
@@ -232,7 +281,47 @@ pub fn report(alloc: Allocator, args: []const []const u8, stdout: anytype, stder
     };
     try stdout.print("coverage: wrote {s} ({d} file(s), {d} record(s))\n", .{ out_path, coverage.len, parsed.records.len });
     if (want_summary) try stdout.writeAll(try buildSummary(alloc, coverage));
+
+    // M3-16 coverage threshold gate: aggregate function/line coverage across
+    // all files and compare with the requested minimum percentages. The lcov
+    // output is still written before failing, so CI can upload it.
+    var total_fn_found: usize = 0;
+    var total_fn_hit: usize = 0;
+    var total_line_found: usize = 0;
+    var total_line_hit: usize = 0;
+    for (coverage) |fc| {
+        total_fn_found += fc.fn_found;
+        total_fn_hit += fc.fn_hit;
+        total_line_found += fc.line_found;
+        total_line_hit += fc.line_hit;
+    }
+    var gate_failed = false;
+    if (thresholds.min_functions) |min| {
+        const pct = percentOf(total_fn_hit, total_fn_found);
+        const pass = pct >= min;
+        gate_failed = gate_failed or !pass;
+        try stdout.print("coverage gate: functions {d:.1}% ({d}/{d}) min {d:.1}% {s}\n", .{
+            pct, total_fn_hit, total_fn_found, min, if (pass) "PASS" else "FAIL (below threshold)",
+        });
+    }
+    if (thresholds.min_lines) |min| {
+        const pct = percentOf(total_line_hit, total_line_found);
+        const pass = pct >= min;
+        gate_failed = gate_failed or !pass;
+        try stdout.print("coverage gate: lines {d:.1}% ({d}/{d}) min {d:.1}% {s}\n", .{
+            pct, total_line_hit, total_line_found, min, if (pass) "PASS" else "FAIL (below threshold)",
+        });
+    }
+    if (gate_failed) {
+        try stderr.writeAll("z coverage report: coverage below threshold\n");
+        return 1;
+    }
     return 0;
+}
+
+fn percentOf(hit: usize, found: usize) f64 {
+    if (found == 0) return 0.0;
+    return 100.0 * @as(f64, @floatFromInt(hit)) / @as(f64, @floatFromInt(found));
 }
 
 /// Delete `z-cov*.txt` files directly inside `dir`; returns the number removed.
@@ -986,4 +1075,69 @@ test "coverage: run dispatch (report/clean/unknown) and options" {
     try testing.expectEqual(@as(u8, 0), rc5);
     try testing.expect(std.mem.indexOf(u8, cap5.out_buf.items, "removed 1 coverage data file(s)") != null);
     try testing.expectError(error.FileNotFound, tmp.dir.access("z-cov1.txt", .{}));
+}
+
+test "coverage: parsePercent accepts 0..100 and rejects invalid values" {
+    try testing.expectEqual(@as(f64, 60.0), try parsePercent("60"));
+    try testing.expectEqual(@as(f64, 60.5), try parsePercent("60.5"));
+    try testing.expectEqual(@as(f64, 0.0), try parsePercent("0"));
+    try testing.expectEqual(@as(f64, 100.0), try parsePercent("100"));
+    try testing.expectError(error.InvalidPercent, parsePercent("abc"));
+    try testing.expectError(error.InvalidPercent, parsePercent("-1"));
+    try testing.expectError(error.InvalidPercent, parsePercent("100.1"));
+    try testing.expectError(error.InvalidPercent, parsePercent("nan"));
+    try testing.expectError(error.InvalidPercent, parsePercent("inf"));
+}
+
+test "coverage: report fails below --min-lines/--min-functions with measured values" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeRel(&tmp, "data/z-cov1.txt", "used\t1\tsrc/a.z\t1\nnever\t0\tsrc/a.z\t2\n" ++
+        "@L\tsrc/a.z\t1\t1\n@L\tsrc/a.z\t2\t0\n");
+    const data_dir = try absOf(&tmp, a, "data");
+    var cap = Capture.init(a);
+    const rc = try report(a, &.{ "--min-lines", "60", "--min-functions", "60", data_dir }, cap.out_buf.writer(), cap.err_buf.writer());
+    try testing.expectEqual(@as(u8, 1), rc);
+    try testing.expect(std.mem.indexOf(u8, cap.out_buf.items, "coverage gate: functions 50.0% (1/2) min 60.0% FAIL") != null);
+    try testing.expect(std.mem.indexOf(u8, cap.out_buf.items, "coverage gate: lines 50.0% (1/2) min 60.0% FAIL") != null);
+    try testing.expect(std.mem.indexOf(u8, cap.err_buf.items, "coverage below threshold") != null);
+}
+
+test "coverage: report passes when thresholds are met (inclusive)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeRel(&tmp, "data/z-cov1.txt", "used\t2\tsrc/a.z\t1\n@L\tsrc/a.z\t1\t2\n");
+    const data_dir = try absOf(&tmp, a, "data");
+    var cap = Capture.init(a);
+    const rc = try report(a, &.{ "--min-lines", "100", "--min-functions=100", data_dir }, cap.out_buf.writer(), cap.err_buf.writer());
+    try testing.expectEqual(@as(u8, 0), rc);
+    try testing.expect(std.mem.indexOf(u8, cap.out_buf.items, "coverage gate: functions 100.0% (1/1) min 100.0% PASS") != null);
+    try testing.expect(std.mem.indexOf(u8, cap.out_buf.items, "coverage gate: lines 100.0% (1/1) min 100.0% PASS") != null);
+    try testing.expect(cap.err_buf.items.len == 0);
+}
+
+test "coverage: threshold options keep no-data exit code 2 and invalid values exit 2" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var empty_dir = std.testing.tmpDir(.{});
+    defer empty_dir.cleanup();
+    const empty_path = try empty_dir.dir.realpathAlloc(a, ".");
+    var cap = Capture.init(a);
+    try testing.expectEqual(@as(u8, 2), try report(a, &.{ "--min-lines", "60", empty_path }, cap.out_buf.writer(), cap.err_buf.writer()));
+    try testing.expect(std.mem.indexOf(u8, cap.err_buf.items, "no coverage data files") != null);
+
+    var cap2 = Capture.init(a);
+    try testing.expectEqual(@as(u8, 2), try report(a, &.{ "--min-lines", "101", empty_path }, cap2.out_buf.writer(), cap2.err_buf.writer()));
+    try testing.expect(std.mem.indexOf(u8, cap2.err_buf.items, "invalid --min-lines") != null);
+
+    var cap3 = Capture.init(a);
+    try testing.expectEqual(@as(u8, 2), try report(a, &.{"--min-functions"}, cap3.out_buf.writer(), cap3.err_buf.writer()));
+    try testing.expect(std.mem.indexOf(u8, cap3.err_buf.items, "missing value for --min-functions") != null);
 }

@@ -133,6 +133,12 @@ jobs:
       - name: Router algorithm end-to-end (§10.5.3, loopback)
         run: bash tests/router/run.sh
 
+      - name: WebSocket client end-to-end (§15.2, loopback)
+        run: bash tests/ws_client/run.sh
+
+      - name: Coverage threshold gate (§19.2)
+        run: bash tools/coverage_gate.sh
+
       - name: Platform check matrix (§7.4.2)
         run: bash tools/check_platform_matrix.sh --quick
 
