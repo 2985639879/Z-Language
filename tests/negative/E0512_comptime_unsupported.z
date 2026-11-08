@@ -1,12 +1,8 @@
 module main;
 
-fn helper() -> i32 {
-    return 1;
-}
-
 fn main() -> i32 {
     let x: i32 = comptime {
-        helper()
+        "unsupported string literal"
     };
     return x;
 }

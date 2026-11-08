@@ -1,0 +1,41 @@
+module main;
+
+import std.io;
+
+// M3-20：comptime 块可调用纯标量函数（含递归；步数预算与调用深度上限）。
+const FACT5: i32 = comptime {
+    factorial(5)
+};
+const FIB10: i32 = comptime {
+    fib(10)
+};
+const NESTED: i32 = comptime {
+    fib(3) + factorial(3)
+};
+
+fn factorial(n: i32) -> i32 {
+    if (n <= 1) {
+        return 1;
+    }
+    return n * factorial(n - 1);
+}
+
+fn fib(n: i32) -> i32 {
+    if (n < 2) {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() -> i32 {
+    io.print("fact5=");
+    io.print_int(FACT5 as i64);
+    io.println("");
+    io.print("fib10=");
+    io.print_int(FIB10 as i64);
+    io.println("");
+    io.print("nested=");
+    io.print_int(NESTED as i64);
+    io.println("");
+    return 0;
+}

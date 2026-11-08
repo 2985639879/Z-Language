@@ -34,7 +34,7 @@ prev=""
 stable=1
 for i in 1 2 3; do
     out="$TMP/out.$i"
-    if ! Z_EXTRA=envvalue "$BIN" hello "$DATA" "$MISSING" >"$out" 2>"$TMP/err.$i"; then
+    if ! Z_EXTRA=envvalue "$BIN" hello "$DATA" "$MISSING" "$TMP/enc.gz" "$TMP/enc.z" >"$out" 2>"$TMP/err.$i"; then
         bad "run #$i" "nonzero exit
 $(tail -10 "$TMP/err.$i")"
         continue
@@ -130,7 +130,24 @@ need "Arc retain count" "arc_retain_count=2"
 need "Arc drop callback" "arc_drop_count=1"
 need "Arc basic ok" "arc_ok=true"
 need "Arc concurrent" "arc_concurrent_ok=true"
+need "gzip encode roundtrip" "gzip_encode_ok=true"
+need "zlib encode roundtrip" "zlib_encode_ok=true"
 need "final marker" "stdlib_extra_ok"
+
+if python3 -c 'import gzip,sys
+data=gzip.decompress(open(sys.argv[1],"rb").read())
+sys.exit(0 if data==b"hello gzip encode stored" else 1)' "$TMP/enc.gz" 2>/dev/null; then
+    ok "python gzip.decompress of stored stream"
+else
+    bad "python gzip.decompress of stored stream"
+fi
+if python3 -c 'import sys,zlib
+data=zlib.decompress(open(sys.argv[1],"rb").read())
+sys.exit(0 if data==b"hello gzip encode stored" else 1)' "$TMP/enc.z" 2>/dev/null; then
+    ok "python zlib.decompress of stored stream"
+else
+    bad "python zlib.decompress of stored stream"
+fi
 
 echo
 echo "stdlib_extra tests: $pass passed, $fail failed"

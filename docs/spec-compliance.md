@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-19）
+# 规范 ↔ 实现对照矩阵（M3-20）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-19**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-20**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -19,12 +19,12 @@
 
 | 验收项 | 命令 | 结果 |
 |---|---|---|
-| 编译器单测 | `zig build test` | **1552 项**，exit 0（19 个 test binary） |
+| 编译器单测 | `zig build test` | **1566 项**，exit 0（19 个 test binary） |
 | 正向端到端 | `sh tests/run.sh` | **32/32**，stdout 与 `.expected` 逐字节一致 |
 | 负向端到端 | `sh tests/run.sh` | **59/59**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
 | 包管理 e2e | `tests/pkg_run.sh`（离线）、`tests/registry/run.sh`（注册表） | 14/14、26/26 |
-| 格式化 | `bash tools/fmt_check.sh` | **207 文件** canonical + 幂等 + format→parse |
+| 格式化 | `bash tools/fmt_check.sh` | **208 文件** canonical + 幂等 + format→parse |
 | 运行时自测 | `runtime/test_zrt*.c` | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533 checks，0 failures（host+musl） |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | PASS（A 行/B 二进制双指标；基线经评审更新） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0；v4 数据见 §8.4 行与 `safety-checks.md` §11–12 |
@@ -70,7 +70,7 @@
 | §13.1–13.2 | 库生态/Zig 引用 | ✅ | `z.pkg` 清单（package/dependencies/zig-dependencies A/B+reason/compiler）；`z pkg add/remove/update/list/verify/audit/sbom/publish --dry-run`（M2-8）；跨包 `import <pkg>.<module>`；锁文件+树哈希+SBOM；zig-deps 仅记账不下载（M3） |
 | §13.3 | 包管理版本/发布 | 🟡 | SemVer/约束、锁文件、verify、SBOM、离线 publish；M2-23 注册表 HTTP/JSON（publish/add/update）+ ed25519 keygen/签名/信任验证 + cache；M2-26 yank/deprecate 协议与命令（add/update 永不选 yanked、deprecated 警告；registry e2e 26/26）；TLS/https、重试/代理/私有认证、在线漏洞库、undeprecate/allow-yanked 未实现（M3） |
 | §13.4 | edition 演进 | 🟡 | `edition = "z2026"` 清单/动态 `z version`；**M3-5 edition.zig（z2026/z2028）+ `z build --edition`（未知 exit 2、不一致 warning、CLI 优先）+ `z fix --edition` 最小迁移**；z2026/z2028 语义相同、多 edition 差异与 LTS 未实现（M4） |
-| §14.1 | 标准库范围 | ✅ | io/core/text（含 UTF-8）/mem（Arena/FixedBuffer/CheckedSlice）/sort/collections（Vec/StringBuilder/StrMap/I64Map/Box/Pair/**DequeI64/PriorityQueueI64**）/json/time/encoding/rand/process/fs/sync/concurrency/channel/http/http_client/net/ws/fastcgi/log/metrics/trace/otlp/test/crypto/cli/http_ext/obs_rt/algorithms；TLS/压缩/Unicode 全文/目录遍历/子进程/**M3-14 std.compress（RFC1950/1951/1952 解码 + CRC32/Adler32）**（encode/流式/多 member M4）；M3-4 serialize/i18n；**M3-6 crypto SHA-1/HMAC/base64、URL 编解码/query 参数、RFC3339 parse/format** |
+| §14.1 | 标准库范围 | ✅ | io/core/text（含 UTF-8）/mem（Arena/FixedBuffer/CheckedSlice）/sort/collections（Vec/StringBuilder/StrMap/I64Map/Box/Pair/**DequeI64/PriorityQueueI64**）/json/time/encoding/rand/process/fs/sync/concurrency/channel/http/http_client/net/ws/fastcgi/log/metrics/trace/otlp/test/crypto/cli/http_ext/obs_rt/algorithms；TLS/压缩/Unicode 全文/目录遍历/子进程/**M3-14 std.compress（RFC1950/1951/1952 解码 + CRC32/Adler32）；M3-20 gzip/zlib 编码（stored block，level 0）**（Huffman 编码/压缩级别/流式/多 member M4）；M3-4 serialize/i18n；**M3-6 crypto SHA-1/HMAC/base64、URL 编解码/query 参数、RFC3339 parse/format** |
 | §14.2–14.3 | API 设计/清单 | 🟡 | 文档模板（复杂度/分配/错误/线程安全）在 std 注释中执行；UTF-8 边界/编解码已实现（RFC-0015/RFC-0021）；"无 Zig 类型泄漏"由结构保证；自动检查未实现 |
 | §15.1 | Windows GUI | ⛔ | M4（`.zui` 已可编译期转换，渲染后端未实现；本仓库开发环境为 Linux） |
 | §15.2 | HTTP 语义 | ✅ | M2-10 HTTP/1.1 服务端、M2-21 HTTP 客户端、M2-24 WebSocket 服务端、**M3-16 WebSocket 客户端**（RFC-0033：Upgrade 握手 + Accept 校验 + 掩码帧/收发/ping-pong/close，e2e 8/8）、M2-26 TCP/FastCGI；M3-1 §15.2.1–15.2.6 语义层（std.http_ext）；**M3-17 HTTP gzip 请求/响应解码集成（RFC-0034）**；**M3-18 FastCGI 单连接多路复用（≤16 并发 request_id 交错，RFC-0035）**；HTTP/2/TLS/流式背压/分布式幂等未实现（M4） |
@@ -764,4 +764,15 @@
   并发 spawn 测试、double-release 最佳努力防护）；自测 6、stdlib_extra **74/74**；文档明确 std 层
   原语，语言级 `shared` 未实现（M4）。
 - 门禁：单测 **1552**、fmt **207 文件**、run.sh **34/34 + 59/59**、专项 e2e 全绿、docs_check PASS、
+  coverage gate PASS、code_size PASS、lint 43 文件 0 error/18 warning。
+
+## 附 48：M3-20（2026-11-08）— comptime 函数调用 + gzip 编码（RFC-0037）
+
+- comptime：块内可调用非泛型纯标量用户函数（参数/返回 int/bool/char；函数体求值器子集；递归允许）；
+  递归深度 64 → E0512，共享 100k 步预算 → E0511；checker **375**（+7）；e2e
+  `tests/cases/comptime_calls.z`（fact5=120/fib10=55/nested=8）。
+- compress encode：`compress_gzip_encode`（RFC1952 头+stored BTYPE=00 blocks+CRC32/ISIZE）与
+  `compress_zlib_encode`（RFC1950+adler32）；自测 14（+5）；stdlib_extra **78/78**（+4：往返 +
+  python gzip/zlib 独立解压校验，3 次稳定）；仅 stored（无压缩率），Huffman/级别 M4。
+- 门禁：单测 **1566**、fmt **208 文件**、run.sh **35/35 + 59/59**、专项 e2e 全绿、docs_check PASS、
   coverage gate PASS、code_size PASS、lint 43 文件 0 error/18 warning。

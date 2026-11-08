@@ -1527,5 +1527,93 @@ fn main() -> !void {
     io.print_bool(rc_after == 1 and rc_freed and rc2_dropn == 1);
     io.newline();
 
+    // M3-20 gzip/zlib encode（stored 块）→ decode 往返 + 写文件供 python 解压
+    let e320_src = "hello gzip encode stored";
+    let e320_raw = @alloc(256) catch |e| {
+        io.println("enc_alloc_failed");
+        return;
+    };
+    var e320_enc: *mut u8 = e320_raw as *mut u8;
+    let e320_en = compress.compress_gzip_encode(e320_src, e320_enc, 256) catch |e| {
+        io.println("enc_gzip_failed");
+        @free(e320_raw, 256);
+        return;
+    };
+    let e320_draw = @alloc(256) catch |e| {
+        io.println("enc_alloc_failed");
+        @free(e320_raw, 256);
+        return;
+    };
+    var e320_dec: *mut u8 = e320_draw as *mut u8;
+    let e320_dn = compress.compress_gzip_decode(obs_rt.zrt_str_make(e320_enc, e320_en), e320_dec,
+        256) catch |e| {
+        io.println("enc_gzip_decode_failed");
+        @free(e320_raw, 256);
+        @free(e320_draw, 256);
+        return;
+    };
+    var e320_gok = e320_dn == @len(e320_src);
+    if (e320_gok) {
+        var e320_i: usize = 0;
+        while (e320_i < e320_dn) {
+            if ((*(e320_dec + e320_i)) != e320_src[e320_i]) {
+                e320_gok = false;
+            }
+            e320_i += 1;
+        }
+    }
+    io.print("gzip_encode_ok=");
+    io.print_bool(e320_gok);
+    io.newline();
+
+    let e320_zraw = @alloc(256) catch |e| {
+        io.println("enc_alloc_failed");
+        @free(e320_raw, 256);
+        @free(e320_draw, 256);
+        return;
+    };
+    var e320_zenc: *mut u8 = e320_zraw as *mut u8;
+    let e320_zen = compress.compress_zlib_encode(e320_src, e320_zenc, 256) catch |e| {
+        io.println("enc_zlib_failed");
+        @free(e320_raw, 256);
+        @free(e320_draw, 256);
+        @free(e320_zraw, 256);
+        return;
+    };
+    let e320_zdn = compress.compress_zlib_decode(obs_rt.zrt_str_make(e320_zenc, e320_zen),
+        e320_dec, 256) catch |e| {
+        io.println("enc_zlib_decode_failed");
+        @free(e320_raw, 256);
+        @free(e320_draw, 256);
+        @free(e320_zraw, 256);
+        return;
+    };
+    var e320_zok = e320_zdn == @len(e320_src);
+    if (e320_zok) {
+        var e320_j: usize = 0;
+        while (e320_j < e320_zdn) {
+            if ((*(e320_dec + e320_j)) != e320_src[e320_j]) {
+                e320_zok = false;
+            }
+            e320_j += 1;
+        }
+    }
+    io.print("zlib_encode_ok=");
+    io.print_bool(e320_zok);
+    io.newline();
+    if (proc_argc() > 4) {
+        fs_write_file(proc_arg(4), e320_enc, e320_en) catch |e| {
+            io.println("enc_write_failed");
+        };
+    }
+    if (proc_argc() > 5) {
+        fs_write_file(proc_arg(5), e320_zenc, e320_zen) catch |e| {
+            io.println("enc_write_failed");
+        };
+    }
+    @free(e320_raw, 256);
+    @free(e320_draw, 256);
+    @free(e320_zraw, 256);
+
     io.println("stdlib_extra_ok");
 }

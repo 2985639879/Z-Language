@@ -207,7 +207,14 @@ const CtEnv = struct {
     steps: u32 = 0,
     budget_hit: bool = false,
     block_span: Span = .{},
+    /// Function-call return propagation (RFC-0004 M3-20).
+    returned: bool = false,
+    ret_value: CtValue = .void_,
+    call_depth: u32 = 0,
 };
+
+/// RFC-0004 M3-20: maximum nested comptime function calls.
+const comptime_call_depth_limit: u32 = 64;
 
 const GenericMethodCtx = struct {
     decl: *const ast.FnDecl,
@@ -3523,7 +3530,11 @@ const Checker = struct {
     fn ctEvalBlock(self: *Checker, env: *CtEnv, b: *ast.Block) anyerror!CtValue {
         try self.ctPushScope(env);
         defer self.ctPopScope(env);
-        for (b.stmts) |st| try self.ctEvalStmt(env, st);
+        for (b.stmts) |st| {
+            try self.ctEvalStmt(env, st);
+            if (env.returned) break;
+        }
+        if (env.returned) return env.ret_value;
         if (b.tail) |t| return self.ctEvalExpr(env, t);
         return .{ .void_ = {} };
     }
@@ -3554,7 +3565,17 @@ const Checker = struct {
                     const c = try self.ctAsBool(cond, ast.exprSpan(x.cond));
                     if (!c) break;
                     _ = try self.ctEvalBlock(env, x.body);
+                    if (env.returned) break;
                 }
+            },
+            .return_stmt => |x| {
+                if (env.call_depth == 0) {
+                    try self.ctUnsupported(x.span, "return is only supported inside comptime-called functions");
+                    return error.CtAbort;
+                }
+                const v: CtValue = if (x.value) |val| try self.ctEvalExpr(env, val) else .void_;
+                env.returned = true;
+                env.ret_value = v;
             },
             .block_stmt => |x| {
                 _ = try self.ctEvalBlock(env, x.block);
@@ -3590,6 +3611,123 @@ const Checker = struct {
             new_val = .{ .int = try self.ctArith(x.op, old_i, rhs_i, x.span) };
         }
         vp.value = new_val;
+    }
+
+    fn ctIsScalarType(self: *Checker, t: TypeId) bool {
+        return switch (self.ctx.get(t)) {
+            .int, .bool_, .char_ => true,
+            else => false,
+        };
+    }
+
+    fn ctCoerceScalar(self: *Checker, v: CtValue, t: TypeId, span: Span, what: []const u8) anyerror!CtValue {
+        switch (self.ctx.get(t)) {
+            .bool_ => {
+                if (v == .boolean) return v;
+                try self.ctUnsupported(span, what);
+                return error.CtAbort;
+            },
+            .char_ => {
+                if (v == .int and v.int >= 0 and v.int <= 255) return v;
+                try self.ctUnsupported(span, what);
+                return error.CtAbort;
+            },
+            .int => {
+                if (v == .int and self.ctIntFits(t, v.int)) return v;
+                try self.ctUnsupported(span, what);
+                return error.CtAbort;
+            },
+            else => {
+                try self.ctUnsupported(span, what);
+                return error.CtAbort;
+            },
+        }
+    }
+
+    /// RFC-0004 M3-20: evaluate a call to a non-generic user function inside a
+    /// comptime block (pure scalar subset: params/return int/bool/char and a
+    /// body using only the supported statements/expressions, recursion allowed).
+    fn ctEvalCall(self: *Checker, env: *CtEnv, call_expr: *const ast.Expr, x: anytype) anyerror!CtValue {
+        const name = switch (x.callee.*) {
+            .ident => |id| id.name,
+            else => {
+                try self.ctUnsupported(ast.exprSpan(call_expr), "only direct calls to non-generic user functions are supported at comptime");
+                return error.CtAbort;
+            },
+        };
+        if (self.generic_fns.get(name) != null) {
+            try self.ctUnsupported(ast.exprSpan(call_expr), "generic functions cannot be called at comptime (M4)");
+            return error.CtAbort;
+        }
+        const decl = self.fn_decls.get(name) orelse {
+            if (self.lookupSymbol(name) != null) {
+                try self.ctUnsupported(ast.exprSpan(call_expr), "calling function values is not supported at comptime");
+            } else {
+                try self.ctUnsupported(ast.exprSpan(call_expr), "undefined function called at comptime");
+            }
+            return error.CtAbort;
+        };
+        if (decl.is_extern or decl.body == null) {
+            try self.ctUnsupported(decl.span, "extern/body-less functions are not comptime-evaluable");
+            return error.CtAbort;
+        }
+        if (decl.generics.len > 0) {
+            try self.ctUnsupported(decl.span, "generic functions cannot be called at comptime (M4)");
+            return error.CtAbort;
+        }
+        if (env.call_depth >= comptime_call_depth_limit) {
+            try self.ctUnsupported(ast.exprSpan(call_expr), "comptime call depth exceeded (limit 64)");
+            return error.CtAbort;
+        }
+        if (x.args.len != decl.params.len) {
+            try self.ctUnsupported(ast.exprSpan(call_expr), "comptime function argument count mismatch");
+            return error.CtAbort;
+        }
+        // Validate parameter/return types are comptime scalars.
+        const param_tys = try self.alloc.alloc(TypeId, decl.params.len);
+        for (decl.params, 0..) |p, i| {
+            if (p.is_self) {
+                try self.ctUnsupported(p.span, "methods are not comptime-callable");
+                return error.CtAbort;
+            }
+            const pt = try self.resolveType(p.ty, p.span);
+            if (!self.ctIsScalarType(pt)) {
+                try self.ctUnsupported(p.span, "parameter type is not a comptime scalar (int/bool/char)");
+                return error.CtAbort;
+            }
+            param_tys[i] = pt;
+        }
+        const ret_ty: TypeId = if (decl.ret) |r| try self.resolveType(r, decl.span) else self.t_void;
+        if (tagOf(self.ctx.get(ret_ty)) != .void and !self.ctIsScalarType(ret_ty)) {
+            try self.ctUnsupported(decl.span, "return type is not a comptime scalar (int/bool/char) or void");
+            return error.CtAbort;
+        }
+        var arg_vals = try self.alloc.alloc(CtValue, x.args.len);
+        for (x.args, 0..) |arg, i| {
+            const v = try self.ctEvalExpr(env, arg);
+            arg_vals[i] = try self.ctCoerceScalar(v, param_tys[i], ast.exprSpan(arg), "comptime call argument type mismatch");
+        }
+
+        env.call_depth += 1;
+        defer env.call_depth -= 1;
+        const saved_returned = env.returned;
+        const saved_ret = env.ret_value;
+        env.returned = false;
+        env.ret_value = .void_;
+        defer {
+            env.returned = saved_returned;
+            env.ret_value = saved_ret;
+        }
+        try self.ctPushScope(env);
+        defer self.ctPopScope(env);
+        for (decl.params, 0..) |p, i| {
+            const pname = if (p.name.len == 0) "arg" else p.name;
+            try self.ctDeclare(env, pname, .{ .value = arg_vals[i], .mutable = p.is_mut });
+        }
+        const body_val = try self.ctEvalBlock(env, decl.body.?);
+        const result = if (env.returned) env.ret_value else body_val;
+        if (tagOf(self.ctx.get(ret_ty)) == .void) return .{ .void_ = {} };
+        return try self.ctCoerceScalar(result, ret_ty, ast.exprSpan(call_expr), "comptime function return type mismatch");
     }
 
     fn ctArith(self: *Checker, op: ast.AssignOp, a: i128, b: i128, span: Span) anyerror!i128 {
@@ -3789,6 +3927,7 @@ const Checker = struct {
                 return .{ .void_ = {} };
             },
             .block => |b| return self.ctEvalBlock(env, b),
+            .call => |x| return self.ctEvalCall(env, e, x),
             .comptime_block => |cb| {
                 _ = cb;
                 try self.ctUnsupported(ast.exprSpan(e), "nested comptime block");
@@ -12037,13 +12176,9 @@ test "E0512 unsupported comptime expression" {
         \\
         \\fn main() -> !void {
         \\    let n: i32 = comptime {
-        \\        print_hello()
+        \\        "text"
         \\    };
         \\    @print_i(n as i64);
-        \\}
-        \\
-        \\fn print_hello() -> i32 {
-        \\    return 1;
         \\}
     ;
     var parse_diags = diag.DiagBag.init(a);
@@ -12306,4 +12441,249 @@ test "positive: char error payload construct and match binding" {
     try expectClean(&parse_diags);
     const diags = try runChecked(&arena, &file);
     try expectClean(&diags);
+}
+
+
+// ===========================================================================
+// M3-20: comptime pure scalar function calls
+// ===========================================================================
+
+test "positive: comptime recursive factorial" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn fact(n: i32) -> i32 {
+        \\    if (n <= 1) {
+        \\        return 1;
+        \\    }
+        \\    return n * fact(n - 1);
+        \\}
+        \\
+        \\const F: i32 = comptime {
+        \\    fact(5)
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(F as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    var value_expr: ?*const ast.Expr = null;
+    for (file.items) |item| switch (item) {
+        .const_decl => |cd| if (std.mem.eql(u8, cd.name, "F")) {
+            value_expr = cd.value;
+        },
+        else => {},
+    };
+    try testing.expectEqual(@as(i128, 120), prog.comptime_values.get(value_expr.?).?.int_value);
+}
+
+test "positive: comptime recursive fibonacci" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn fib(n: i32) -> i32 {
+        \\    if (n < 2) {
+        \\        return n;
+        \\    }
+        \\    return fib(n - 1) + fib(n - 2);
+        \\}
+        \\
+        \\const V: i32 = comptime {
+        \\    fib(10)
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(V as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    var value_expr: ?*const ast.Expr = null;
+    for (file.items) |item| switch (item) {
+        .const_decl => |cd| if (std.mem.eql(u8, cd.name, "V")) {
+            value_expr = cd.value;
+        },
+        else => {},
+    };
+    try testing.expectEqual(@as(i128, 55), prog.comptime_values.get(value_expr.?).?.int_value);
+}
+
+test "positive: comptime nested function calls" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn add(a: i32, b: i32) -> i32 {
+        \\    return a + b;
+        \\}
+        \\
+        \\fn twice(x: i32) -> i32 {
+        \\    return add(x, x);
+        \\}
+        \\
+        \\const T: i32 = comptime {
+        \\    twice(add(1, 2))
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(T as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    var value_expr: ?*const ast.Expr = null;
+    for (file.items) |item| switch (item) {
+        .const_decl => |cd| if (std.mem.eql(u8, cd.name, "T")) {
+            value_expr = cd.value;
+        },
+        else => {},
+    };
+    try testing.expectEqual(@as(i128, 6), prog.comptime_values.get(value_expr.?).?.int_value);
+}
+
+test "E0512 comptime function argument type mismatch" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn add(a: i32, b: i32) -> i32 {
+        \\    return a + b;
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let x: i32 = comptime {
+        \\        add(1, true)
+        \\    };
+        \\    @print_i(x as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0512", 1);
+}
+
+test "E0512 comptime call to non-pure function" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn impure() -> i32 {
+        \\    @print_i(1);
+        \\    return 1;
+        \\}
+        \\
+        \\const X: i32 = comptime {
+        \\    impure()
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(X as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0512", 1);
+}
+
+test "E0512 comptime call depth exceeded" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn deep(n: i32) -> i32 {
+        \\    return deep(n + 1);
+        \\}
+        \\
+        \\const D: i32 = comptime {
+        \\    deep(0)
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(D as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0512", 1);
+    try expectDiagContains(&diags, "E0512", "depth");
+}
+
+test "E0511 comptime budget shared across function calls" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn spin() -> i32 {
+        \\    var i: i32 = 0;
+        \\    while (i < 200000) {
+        \\        i = i + 1;
+        \\    }
+        \\    return i;
+        \\}
+        \\
+        \\const S: i32 = comptime {
+        \\    spin()
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(S as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0511", 1);
 }

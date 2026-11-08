@@ -1,5 +1,7 @@
 #![unsafe]
 
+import std.obs_rt;
+
 //! Z M3-14 标准库：压缩解码（RFC 1950 zlib / RFC 1951 deflate / RFC 1952 gzip）。
 //!
 //! * `compress_crc32(data, init)` / `compress_adler32(data, init)`；
@@ -9,10 +11,15 @@
 //! * `compress_gzip_decode`：gzip 头（FEXTRA/FNAME/FCOMMENT/FHCRC）+ CRC32/ISIZE 校验；
 //!   多 member 明确返回 `error.bad_header`（M4 再支持）。
 //!
-//! 只解码（encode 留 M4）；**无堆分配**（全部定长栈数组、输出写调用方缓冲）、
+//! M3-20 增加**编码**：`compress_gzip_encode`（RFC1952：10B 头 + stored deflate
+//! block（BTYPE=00，≤65535/块）+ CRC32/ISIZE 尾）、`compress_zlib_encode`
+//! （RFC1950 + adler32 尾）。仅 **stored（level 0）**，无压缩率；Huffman 编码/
+//! 压缩级别留 M4。cap 不足 → `error.output_too_small`。
+//!
+//! 解码支持三类 block；**无堆分配**（全部定长栈数组、输出写调用方缓冲）、
 //! 不依赖 std.io/运行时；复杂度 O(输入+输出)；线程安全：纯函数。
-//! 限制（M4）：无 compress/encode、无多 member、无 preset dictionary、无 gzip 尾部
-//! 多余字节容忍（严格报错）。
+//! 限制（M4）：无多 member、无 preset dictionary、无 gzip 尾部多余字节容忍（严格报错）；
+//! 无 Huffman 编码/压缩级别。
 
 error CompressError {
     truncated
@@ -2197,6 +2204,117 @@ fn read_u32_be(s: str, at: usize) -> u32 {
         + 3] as u32));
 }
 
+fn compress_put_u8(dst: *mut u8, cap: usize, pos: usize, v: u8) -> usize {
+    if (pos < cap) {
+        *(dst + pos) = v;
+    }
+    return pos + 1;
+}
+
+fn compress_put_u16le(dst: *mut u8, cap: usize, pos: usize, v: u16) -> usize {
+    var p = compress_put_u8(dst, cap, pos, (v & 0xFF) as u8);
+    p = compress_put_u8(dst, cap, p, ((v >> 8) & 0xFF) as u8);
+    return p;
+}
+
+fn compress_put_u32le(dst: *mut u8, cap: usize, pos: usize, v: u32) -> usize {
+    var p = compress_put_u8(dst, cap, pos, (v & 0xFF) as u8);
+    p = compress_put_u8(dst, cap, p, ((v >> 8) & 0xFF) as u8);
+    p = compress_put_u8(dst, cap, p, ((v >> 16) & 0xFF) as u8);
+    p = compress_put_u8(dst, cap, p, ((v >> 24) & 0xFF) as u8);
+    return p;
+}
+
+fn compress_put_u32be(dst: *mut u8, cap: usize, pos: usize, v: u32) -> usize {
+    var p = compress_put_u8(dst, cap, pos, ((v >> 24) & 0xFF) as u8);
+    p = compress_put_u8(dst, cap, p, ((v >> 16) & 0xFF) as u8);
+    p = compress_put_u8(dst, cap, p, ((v >> 8) & 0xFF) as u8);
+    p = compress_put_u8(dst, cap, p, (v & 0xFF) as u8);
+    return p;
+}
+
+fn compress_stored_len(n: usize) -> usize {
+    var blocks: usize = 0;
+    if (n == 0) {
+        blocks = 1;
+    } else {
+        blocks = (n + 65534) / 65535;
+    }
+    return n + blocks * 5;
+}
+
+fn compress_put_stored_blocks(dst: *mut u8, cap: usize, pos0: usize, src: str) -> usize {
+    let n = @len(src);
+    var p = pos0;
+    if (n == 0) {
+        p = compress_put_u8(dst, cap, p, 1);
+        p = compress_put_u16le(dst, cap, p, 0);
+        p = compress_put_u16le(dst, cap, p, 0xFFFF);
+        return p;
+    }
+    var off: usize = 0;
+    while (off < n) {
+        var chunk = n - off;
+        if (chunk > 65535) {
+            chunk = 65535;
+        }
+        let final = off + chunk == n;
+        var b0: u8 = 0;
+        if (final) {
+            b0 = 1;
+        }
+        p = compress_put_u8(dst, cap, p, b0);
+        p = compress_put_u16le(dst, cap, p, chunk as u16);
+        p = compress_put_u16le(dst, cap, p, (0xFFFF - (chunk as u16)) as u16);
+        var i: usize = 0;
+        while (i < chunk) {
+            if (p < cap) {
+                *(dst + p) = src[off + i];
+            }
+            p += 1;
+            i += 1;
+        }
+        off += chunk;
+    }
+    return p;
+}
+
+/// gzip 编码（RFC1952，stored 块，无压缩率）：返回写入字节数；cap 不足 → output_too_small。
+pub fn compress_gzip_encode(src: str, dst: *mut u8, cap: usize) -> CompressError!usize {
+    let n = @len(src);
+    let total = 10 + compress_stored_len(n) + 8;
+    if (total > cap) {
+        return error.output_too_small;
+    }
+    var p: usize = 0;
+    p = compress_put_u8(dst, cap, p, 0x1F);
+    p = compress_put_u8(dst, cap, p, 0x8B);
+    p = compress_put_u8(dst, cap, p, 8);
+    p = compress_put_u8(dst, cap, p, 0);
+    p = compress_put_u32le(dst, cap, p, 0);
+    p = compress_put_u8(dst, cap, p, 0);
+    p = compress_put_u8(dst, cap, p, 3);
+    p = compress_put_stored_blocks(dst, cap, p, src);
+    p = compress_put_u32le(dst, cap, p, compress_crc32(src, 0));
+    p = compress_put_u32le(dst, cap, p, (n & 0xFFFFFFFF) as u32);
+    return p;
+}
+
+/// zlib 编码（RFC1950，stored 块 + adler32 尾）：返回写入字节数。
+pub fn compress_zlib_encode(src: str, dst: *mut u8, cap: usize) -> CompressError!usize {
+    let n = @len(src);
+    let total = 2 + compress_stored_len(n) + 4;
+    if (total > cap) {
+        return error.output_too_small;
+    }
+    var p: usize = 0;
+    p = compress_put_u8(dst, cap, p, 0x78);
+    p = compress_put_u8(dst, cap, p, 0x01);
+    p = compress_put_stored_blocks(dst, cap, p, src);
+    p = compress_put_u32be(dst, cap, p, compress_adler32(src, 1));
+    return p;
+}
+
 fn read_u32_le(s: str, at: usize) -> u32 {
     return ((s[at] as u32) |((s[at + 1] as u32) << 8)| ((s[at + 2] as u32) << 16) |((s[at + 3]
         as u32) << 24));
@@ -2716,5 +2834,228 @@ fn test_gzip_multi_member_rejected() -> !void {
     if (ct_expect_multi_member() == false) {
         return error.compress_test_failed;
     }
+    return;
+}
+
+fn compress_peek_u8(p: *mut u8, off: usize) -> u8 {
+    return *(p + off);
+}
+
+fn compress_test_fill(dst: *mut u8, n: usize) -> void {
+    var i: usize = 0;
+    while (i < n) {
+        *(dst + i) = ((i % 251) + 1) as u8;
+        i += 1;
+    }
+}
+
+#[test]
+fn test_compress_gzip_encode_roundtrip() -> !void {
+    let src = "hello gzip encode stored";
+    let eraw = @alloc(256) catch |e| {
+        return error.compress_test_failed;
+    };
+    var enc: *mut u8 = eraw as *mut u8;
+    let en = compress_gzip_encode(src, enc, 256) catch |e| {
+        @free(eraw, 256);
+        return error.compress_test_failed;
+    };
+    if (compress_peek_u8(enc, 0) != 0x1F or compress_peek_u8(enc, 1) != 0x8B or compress_peek_u8(
+        enc, 2) != 8) {
+        @free(eraw, 256);
+        return error.compress_test_failed;
+    }
+    let draw = @alloc(256) catch |e| {
+        @free(eraw, 256);
+        return error.compress_test_failed;
+    };
+    var dec: *mut u8 = draw as *mut u8;
+    let dn = compress_gzip_decode(obs_rt.zrt_str_make(enc, en), dec, 256) catch |e| {
+        @free(eraw, 256);
+        @free(draw, 256);
+        return error.compress_test_failed;
+    };
+    if (dn != @len(src)) {
+        @free(eraw, 256);
+        @free(draw, 256);
+        return error.compress_test_failed;
+    }
+    var i: usize = 0;
+    while (i < dn) {
+        if ((*(dec + i)) != src[i]) {
+            @free(eraw, 256);
+            @free(draw, 256);
+            return error.compress_test_failed;
+        }
+        i += 1;
+    }
+    @free(eraw, 256);
+    @free(draw, 256);
+    return;
+}
+
+#[test]
+fn test_compress_gzip_encode_empty() -> !void {
+    let eraw = @alloc(64) catch |e| {
+        return error.compress_test_failed;
+    };
+    var enc: *mut u8 = eraw as *mut u8;
+    let en = compress_gzip_encode("", enc, 64) catch |e| {
+        @free(eraw, 64);
+        return error.compress_test_failed;
+    };
+    if (en != 23) {
+        @free(eraw, 64);
+        return error.compress_test_failed;
+    }
+    let draw = @alloc(16) catch |e| {
+        @free(eraw, 64);
+        return error.compress_test_failed;
+    };
+    var dec: *mut u8 = draw as *mut u8;
+    let dn = compress_gzip_decode(obs_rt.zrt_str_make(enc, en), dec, 16) catch |e| {
+        @free(eraw, 64);
+        @free(draw, 16);
+        return error.compress_test_failed;
+    };
+    if (dn != 0) {
+        @free(eraw, 64);
+        @free(draw, 16);
+        return error.compress_test_failed;
+    }
+    @free(eraw, 64);
+    @free(draw, 16);
+    return;
+}
+
+#[test]
+fn test_compress_gzip_encode_large_multiblock() -> !void {
+    let n: usize = 70000;
+    let sraw = @alloc(n) catch |e| {
+        return error.compress_test_failed;
+    };
+    var src: *mut u8 = sraw as *mut u8;
+    compress_test_fill(src, n);
+    let eraw = @alloc(n + 64) catch |e| {
+        @free(sraw, n);
+        return error.compress_test_failed;
+    };
+    var enc: *mut u8 = eraw as *mut u8;
+    let en = compress_gzip_encode(obs_rt.zrt_str_make(src, n), enc, n + 64) catch |e| {
+        @free(sraw, n);
+        @free(eraw, n + 64);
+        return error.compress_test_failed;
+    };
+    // 70000 = 65535 + 4465 → 2 个 stored block
+    if (en != 10 + n + 2 * 5 + 8) {
+        @free(sraw, n);
+        @free(eraw, n + 64);
+        return error.compress_test_failed;
+    }
+    let draw = @alloc(n) catch |e| {
+        @free(sraw, n);
+        @free(eraw, n + 64);
+        return error.compress_test_failed;
+    };
+    var dec: *mut u8 = draw as *mut u8;
+    let dn = compress_gzip_decode(obs_rt.zrt_str_make(enc, en), dec, n) catch |e| {
+        @free(sraw, n);
+        @free(eraw, n + 64);
+        @free(draw, n);
+        return error.compress_test_failed;
+    };
+    if (dn != n) {
+        @free(sraw, n);
+        @free(eraw, n + 64);
+        @free(draw, n);
+        return error.compress_test_failed;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        if ((*(dec + i)) != (*(src + i))) {
+            @free(sraw, n);
+            @free(eraw, n + 64);
+            @free(draw, n);
+            return error.compress_test_failed;
+        }
+        i += 1;
+    }
+    @free(sraw, n);
+    @free(eraw, n + 64);
+    @free(draw, n);
+    return;
+}
+
+#[test]
+fn test_compress_encode_cap_error() -> !void {
+    let eraw = @alloc(8) catch |e| {
+        return error.compress_test_failed;
+    };
+    var enc: *mut u8 = eraw as *mut u8;
+    compress_gzip_encode("too small", enc, 8) catch |e| {
+        match e {
+            .output_too_small => {
+                @free(eraw, 8);
+                return;
+            },
+            .truncated => {
+                return error.compress_test_failed;
+            },
+            .bad_header => {
+                return error.compress_test_failed;
+            },
+            .bad_block => {
+                return error.compress_test_failed;
+            },
+            .bad_huffman => {
+                return error.compress_test_failed;
+            },
+        }
+    };
+    @free(eraw, 8);
+    return error.compress_test_failed;
+}
+
+#[test]
+fn test_compress_zlib_encode_roundtrip() -> !void {
+    let src = "zlib encode stored data";
+    let eraw = @alloc(128) catch |e| {
+        return error.compress_test_failed;
+    };
+    var enc: *mut u8 = eraw as *mut u8;
+    let en = compress_zlib_encode(src, enc, 128) catch |e| {
+        @free(eraw, 128);
+        return error.compress_test_failed;
+    };
+    if (compress_peek_u8(enc, 0) != 0x78) {
+        @free(eraw, 128);
+        return error.compress_test_failed;
+    }
+    let draw = @alloc(128) catch |e| {
+        @free(eraw, 128);
+        return error.compress_test_failed;
+    };
+    var dec: *mut u8 = draw as *mut u8;
+    let dn = compress_zlib_decode(obs_rt.zrt_str_make(enc, en), dec, 128) catch |e| {
+        @free(eraw, 128);
+        @free(draw, 128);
+        return error.compress_test_failed;
+    };
+    if (dn != @len(src)) {
+        @free(eraw, 128);
+        @free(draw, 128);
+        return error.compress_test_failed;
+    }
+    var i: usize = 0;
+    while (i < dn) {
+        if ((*(dec + i)) != src[i]) {
+            @free(eraw, 128);
+            @free(draw, 128);
+            return error.compress_test_failed;
+        }
+        i += 1;
+    }
+    @free(eraw, 128);
+    @free(draw, 128);
     return;
 }
