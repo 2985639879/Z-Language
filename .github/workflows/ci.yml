@@ -151,6 +151,9 @@ jobs:
       - name: Toolchain self-check (§17.1)
         run: ./z self check
 
+      - name: Build timing / z profile (§17.1)
+        run: bash tests/profile/run.sh
+
       - name: Collections hash-map benchmark (§2.2/§14.1)
         run: bash benchmarks/collections/run.sh
 

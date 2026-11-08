@@ -76,6 +76,8 @@ const usage_text =
     \\    --edition <e>         language edition override (z2026|z2028)
     \\    -g, --debug-info      emit DWARF v5 debug info (release builds)
     \\    --target <triple>     build/check target (x86_64-linux-musl|x86_64-linux-gnu|aarch64-linux-musl)
+    \\    --timing [--json]     print per-phase build timings (stderr; JSON one line)
+    \\  z profile <file>        build with phase timings (alias of --timing)
     \\
 ;
 
@@ -223,6 +225,10 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                     return 2;
                 };
                 cli_edition = rest[i];
+            } else if (std.mem.eql(u8, a, "--timing")) {
+                opts.timing = true;
+            } else if (std.mem.eql(u8, a, "--json")) {
+                opts.timing_json = true;
             } else if (std.mem.eql(u8, a, "--target")) {
                 i += 1;
                 if (i >= rest.len) {
@@ -448,6 +454,48 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
             }
         }
         return cmdTest(alloc, target, .{ .filter = filter, .bench = true, .iters = iters }, stdout, stderr);
+    }
+
+    if (std.mem.eql(u8, cmd, "profile")) {
+        if (rest.len == 0) {
+            try stderr.writeAll("z profile: missing input file\n");
+            return 2;
+        }
+        var popts = pipeline.BuildOptions{ .input = rest[0], .timing = true };
+        var pi: usize = 1;
+        while (pi < rest.len) : (pi += 1) {
+            const a = rest[pi];
+            if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--output")) {
+                pi += 1;
+                if (pi >= rest.len) {
+                    try stderr.writeAll("z profile: -o requires a path\n");
+                    return 2;
+                }
+                popts.output = rest[pi];
+            } else if (std.mem.eql(u8, a, "-O")) {
+                pi += 1;
+                if (pi >= rest.len) {
+                    try stderr.writeAll("z profile: -O requires a mode\n");
+                    return 2;
+                }
+                popts.optimize = std.meta.stringToEnum(pipeline.Optimize, rest[pi]) orelse {
+                    try stderr.print("z profile: unknown optimize mode '{s}'\n", .{rest[pi]});
+                    return 2;
+                };
+            } else if (std.mem.eql(u8, a, "--json")) {
+                popts.timing_json = true;
+            } else {
+                try stderr.print("z profile: unknown option '{s}'\n", .{a});
+                return 2;
+            }
+        }
+        const pres = pipeline.buildTimed(alloc, popts) catch |e| {
+            if (e == error.CompileFailed) return 1;
+            try stderr.print("z profile: {s}\n", .{@errorName(e)});
+            return 2;
+        };
+        try stdout.print("profile: {s}\n", .{pres.path});
+        return 0;
     }
 
     if (std.mem.eql(u8, cmd, "self")) {

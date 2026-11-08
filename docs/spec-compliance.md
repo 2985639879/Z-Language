@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-22）
+# 规范 ↔ 实现对照矩阵（M3-23）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-22**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-23**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -19,7 +19,7 @@
 
 | 验收项 | 命令 | 结果 |
 |---|---|---|
-| 编译器单测 | `zig build test` | **1609 项**，exit 0（19 个 test binary） |
+| 编译器单测 | `zig build test` | **1613 项**，exit 0（19 个 test binary） |
 | 正向端到端 | `sh tests/run.sh` | **36/36**，stdout 与 `.expected` 逐字节一致 |
 | 负向端到端 | `sh tests/run.sh` | **61/61**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
@@ -76,7 +76,7 @@
 | §15.2 | HTTP 语义 | ✅ | M2-10 HTTP/1.1 服务端、M2-21 HTTP 客户端、M2-24 WebSocket 服务端、**M3-16 WebSocket 客户端**（RFC-0033：Upgrade 握手 + Accept 校验 + 掩码帧/收发/ping-pong/close，e2e 8/8）、M2-26 TCP/FastCGI；M3-1 §15.2.1–15.2.6 语义层（std.http_ext）；**M3-17 HTTP gzip 请求/响应解码集成（RFC-0034）**；**M3-18 FastCGI 单连接多路复用（≤16 并发 request_id 交错，RFC-0035）**；HTTP/2/TLS/流式背压/分布式幂等未实现（M4） |
 | §15.3 | 数据层 | ⛔ | M3（官方库，非标准库） |
 | §16 | CLI 程序规范 | 🟡 | `z` CLI：`--help/--version`、退出码 0/1/2/3/4 常量、统一诊断渲染；`check/build/run/test/fmt/lint/new/ui/version/pkg/doc/fix/bench/coverage` 可用；`z version` 含 version/edition/toolchain/target/build/commit；**M3-9 `std.config`（TOML 子集/分层/CLI>env>cfg）**；`lsp/dap/profile/repl/self` 未实现；`--help` 本地化未做 |
-| §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/bench/doc/fix/coverage/self/new/ui/version/pkg` 可用；`z fmt` 覆盖 `.ztheme`/`z.pkg`；**M3-10 `z self`；M3-18 `z doc --format html`（转义/语义标签/相对链接，RFC-0035）**；`lsp/dap/profile/repl/preview` 未实现（M4） |
+| §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/bench/doc/fix/coverage/self/new/ui/version/pkg` 可用；`z fmt` 覆盖 `.ztheme`/`z.pkg`；**M3-10 `z self`；M3-18 `z doc --format html`；M3-23 `z build --timing [--json]` / `z profile`（阶段计时，RFC-0040）**；`lsp/dap/repl/preview` 未实现（M4） |
 | §17.2 | 调试信息/LSP/DAP | 🟡 调试信息已实现 | **M3-1 `z build -g` 输出 DWARF v5**（readelf 校验）；LSP/DAP/profiler/覆盖率/DWARF 值映射 = M4 |
 | §18 | 安全编码指南 | 🟡 | M3-1 std.crypto（SHA-256/HMAC/CSPRNG，标准向量）；**M3-2 §18 Lint L0007 硬编码密钥/L0008 路径遍历/L0009 SQL 拼接（`z lint` 源级、WIP 也可用）+ Secrets 脱敏（std.audit）+ 限流/连接池**；**M3-6 lint L0004/L0005 错误收敛 + crypto SHA-1/HMAC/base64（标准向量）**；TLS/CSRF/完整注入防护未实现（M3） |
 | §19.1 | 测试框架 | ✅ | M2-12 `#[test]/#[should_panic]/#[ignore]/#[bench]`、过滤/迭代、断言与属性测试；M2-26 快照；**M3-3 `#[fuzz]`/`#[diff_test]`/fixture hooks（before_each/after_each/before_all/after_all）+ `z test --fuzz/--diff/--seed`，testing e2e 14/14**；**M3-8 并行执行（`z test --parallel/--jobs/--fail-fast`，隔离构建目录，文件级并行、输出有序）**；M3-6 行级覆盖（@L/DA）、M3-7 分支覆盖（@B/@N→BRDA）；mock/test 级并行未实现（M4） |
@@ -801,3 +801,13 @@
   `tests/cases/comptime_arrays.z`（tbl2=3/sq4=16/picked=8/local1=20）+ 负向 E0512/E0202；
   run.sh **36/36 + 61/61**；fmt **211 文件**。
 - 限制：仅整数数组（1..64）、无嵌套/字符串/指针/元素赋值/切片/非常量下标（M4）。
+
+## 附 51：M3-23（2026-11-08）— 构建阶段计时（RFC-0040）
+
+- `pipeline.BuildOptions.timing/timing_json` + `buildTimed`/`BuildResult.timings`（Phase:
+  frontend_parse/check/instantiate/codegen/runtime_cc/program_cc，ns）；`--timing` stderr 表格 + total，
+  `--json` 单行 JSON；CLI `z build --timing [--json]`、`z profile <file>`（Lead 接线）。
+- 真实输出（hello Debug）：parse 0.441ms / check 0.284 / instantiate 0.000 / codegen 0.510 /
+  runtime_cc 24.142 / program_cc 129.601 / total 154.978；`z profile` → `profile: <path>`。
+- tests/profile **4/4**（6 phase+total、3 次结构稳定、--json 可解析、host 二进制运行）；pipeline +4 单测。
+- 限制：单次采样/系统噪声；instantiate 暂并 check（0）；无 zig cc 内部细分/火焰图（M4）。

@@ -58,6 +58,10 @@ pub const BuildOptions = struct {
     /// M3-21 §7.4.2: target triple forwarded to `zig cc -target` (C + runtime
     /// object share it). Null = host behavior (x86_64-linux-musl/static).
     target: ?[]const u8 = null,
+    /// M3-23 §17.1: record phase timings and print them to stderr.
+    timing: bool = false,
+    /// M3-23: with `timing`, print one JSON object instead of the table.
+    timing_json: bool = false,
     /// M3-8 §19.1.1: isolated build directory for generated C/binary/runtime
     /// objects (parallel `z test` uses one directory per test file). Null keeps
     /// the historical single-file path `build/<stem>{.c,_test}` unchanged.
@@ -77,6 +81,28 @@ pub const BuildOptions = struct {
     /// project's `z.pkg`/`z.lock`. Tests/embedders may inject them directly.
     dep_roots: ?[]const pkg.DepRoot = null,
 };
+
+/// M3-23 §17.1: build phase timing (single-shot wall-clock, nanoseconds).
+pub const Phase = enum { frontend_parse, check, instantiate, codegen, runtime_cc, program_cc };
+pub const PhaseTiming = struct { phase: Phase, ns: u64 };
+pub const BuildResult = struct { path: []const u8, timings: ?[]PhaseTiming };
+
+const Timing = struct {
+    phases: [6]u64 = .{ 0, 0, 0, 0, 0, 0 },
+    fn add(self: *Timing, ph: Phase, start_ns: i128) void {
+        const now = std.time.nanoTimestamp();
+        const d = now - start_ns;
+        if (d > 0) self.phases[@intFromEnum(ph)] += @intCast(d);
+    }
+};
+
+fn timingNow() i128 {
+    return std.time.nanoTimestamp();
+}
+
+fn timingMark(timing: ?*Timing, ph: Phase, start_ns: i128) void {
+    if (timing) |t| t.add(ph, start_ns);
+}
 
 /// §5.4.1 default budget when neither the CLI nor `z.pkg` overrides it.
 pub const default_monomorph_budget: u32 = 256;
@@ -460,7 +486,8 @@ fn importFilePath(alloc: std.mem.Allocator, std_root: []const u8, module_name: [
     return path;
 }
 
-fn compileUnit(alloc: std.mem.Allocator, root: []const u8, input: []const u8, dep_roots: []const pkg.DepRoot) !*Compiled {
+fn compileUnit(alloc: std.mem.Allocator, root: []const u8, input: []const u8, dep_roots: []const pkg.DepRoot, timing: ?*Timing) !*Compiled {
+    const parse_start = timingNow();
     if (input.len == 0) {
         std.debug.print("z: missing input file\n", .{});
         return error.CompileFailed;
@@ -490,6 +517,7 @@ fn compileUnit(alloc: std.mem.Allocator, root: []const u8, input: []const u8, de
     if (any_errors or loader.failed) return error.CompileFailed;
     _ = main_mod;
 
+    timingMark(timing, .frontend_parse, parse_start);
     // Merge all modules into one ast.File for the checker.
     var item_count: usize = 0;
     for (loader.modules.items) |m| item_count += m.file.items.len;
@@ -532,6 +560,7 @@ fn compileUnit(alloc: std.mem.Allocator, root: []const u8, input: []const u8, de
     compiled.ctx.* = try types.TypeCtx.init(alloc);
 
     var check_diags = diag.DiagBag.init(alloc);
+    const check_start = timingNow();
     compiled.program = checker.check(alloc, compiled.ctx, &compiled.merged, &check_diags) catch |e| {
         if (e != error.OutOfMemory) {
             std.debug.print("z: checker internal error: {s}\n", .{@errorName(e)});
@@ -539,6 +568,7 @@ fn compileUnit(alloc: std.mem.Allocator, root: []const u8, input: []const u8, de
         }
         return e;
     };
+    timingMark(timing, .check, check_start);
     if (check_diags.items.items.len != 0) {
         check_diags.render(compiled.main_src, std.io.getStdErr().writer()) catch {};
     }
@@ -845,16 +875,17 @@ fn runZigCc(alloc: std.mem.Allocator, args: [][]const u8, quiet_failure: bool) !
     }
 }
 
-/// Build `opts.input`, return the path of the produced binary.
-/// Diagnostics are rendered to stderr; returns error.CompileFailed on failure.
-pub fn build(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
+/// Build `opts.input` and return path + optional phase timings (M3-23).
+pub fn buildTimed(alloc: std.mem.Allocator, opts: BuildOptions) !BuildResult {
     _ = opts.run_args;
+    var timing_obj = Timing{};
+    const timing: ?*Timing = if (opts.timing) &timing_obj else null;
     const root = try findRoot(alloc);
     const runtime_dir = try findRuntimeDir(alloc, root);
     const zig = try findZig(alloc, root);
     // RFC-0008: dependency roots for cross-package imports (manifest + lock).
     const dep_roots = try resolveDependencyRoots(alloc, opts.input, opts.dep_roots);
-    const compiled = try compileUnit(alloc, root, opts.input, dep_roots);
+    const compiled = try compileUnit(alloc, root, opts.input, dep_roots, timing);
     // §5.4.1: reject over-budget monomorphization before emitting any C.
     try enforceMonomorphBudget(alloc, compiled, opts);
 
@@ -869,9 +900,11 @@ pub fn build(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
         // Test binaries get their own name so `z test` can run many files
         // without clobbering a user build.
         const test_out = if (opts.output) |o| o else try std.fmt.allocPrint(alloc, "{s}/{s}_test", .{ build_dir, stem });
-        return buildWith(alloc, opts, compiled, zig, runtime_dir, c_path, test_out, stem, build_dir, stats_ptr, &stats);
+        const path = try buildWith(alloc, opts, compiled, zig, runtime_dir, c_path, test_out, stem, build_dir, stats_ptr, &stats, timing);
+        return finishTimed(alloc, opts, path, &timing_obj, timing);
     }
-    return buildWith(alloc, opts, compiled, zig, runtime_dir, c_path, out_path, stem, build_dir, stats_ptr, &stats);
+    const path = try buildWith(alloc, opts, compiled, zig, runtime_dir, c_path, out_path, stem, build_dir, stats_ptr, &stats, timing);
+    return finishTimed(alloc, opts, path, &timing_obj, timing);
 }
 
 fn buildWith(
@@ -886,8 +919,11 @@ fn buildWith(
     build_dir: []const u8,
     stats_ptr: ?*codegen.CheckStats,
     stats: *codegen.CheckStats,
+    timing: ?*Timing,
 ) ![]const u8 {
+    const cg_start = timingNow();
     const c_source = try emitC(alloc, compiled, opts, stats_ptr);
+    timingMark(timing, .codegen, cg_start);
     const c_lines = std.mem.count(u8, c_source, "\n");
     writeFileAny(c_path, c_source) catch |e| {
         std.debug.print("z: cannot write generated C to '{s}': {s}\n", .{ c_path, @errorName(e) });
@@ -900,22 +936,26 @@ fn buildWith(
         fn objPath(a: std.mem.Allocator, bd: []const u8, st: []const u8, mode: []const u8) ![]const u8 {
             return std.fmt.allocPrint(a, "{s}/zrt_{s}_{s}.o", .{ bd, st, mode });
         }
-        fn go(a: std.mem.Allocator, z: []const u8, o: BuildOptions, rd: []const u8, cp: []const u8, op: []const u8, st: []const u8, bd: []const u8, mode: LinkMode, quiet: bool) !bool {
+        fn go(a: std.mem.Allocator, z: []const u8, o: BuildOptions, rd: []const u8, cp: []const u8, op: []const u8, st: []const u8, bd: []const u8, mode: LinkMode, quiet: bool, tm: ?*Timing) !bool {
             const obj = try objPath(a, bd, st, @tagName(mode));
+            const rt_start = timingNow();
             const ok_rt = try runZigCc(a, try runtimeObjArgs(a, z, o.optimize, rd, obj, mode, o.target, o.debug_info), quiet);
+            timingMark(tm, .runtime_cc, rt_start);
             if (!ok_rt) {
                 deleteFileAny(obj);
                 return false;
             }
+            const pc_start = timingNow();
             const ok = try runZigCc(a, try ccArgs(a, z, o.optimize, rd, cp, obj, op, mode, o.ablate_checks, o.target, o.debug_info), quiet);
+            timingMark(tm, .program_cc, pc_start);
             deleteFileAny(obj);
             return ok;
         }
     };
-    var built = try Attempt.go(alloc, zig, opts, runtime_dir, c_path, out_path, stem, build_dir, .static, true);
+    var built = try Attempt.go(alloc, zig, opts, runtime_dir, c_path, out_path, stem, build_dir, .static, true, timing);
     if (!built) {
         std.debug.print("z: note: static link unavailable, falling back to a dynamically linked binary\n", .{});
-        built = try Attempt.go(alloc, zig, opts, runtime_dir, c_path, out_path, stem, build_dir, .dynamic, false);
+        built = try Attempt.go(alloc, zig, opts, runtime_dir, c_path, out_path, stem, build_dir, .dynamic, false, timing);
     }
     if (!built) {
         std.debug.print("z: C compilation failed; generated C kept at '{s}' for inspection\n", .{c_path});
@@ -946,11 +986,66 @@ fn buildWith(
     return out_path;
 }
 
+fn finishTimed(alloc: std.mem.Allocator, opts: BuildOptions, path: []const u8, t: *Timing, timing: ?*Timing) !BuildResult {
+    if (!opts.timing or timing == null) return .{ .path = path, .timings = null };
+    const items = try alloc.alloc(PhaseTiming, 6);
+    inline for ([_]Phase{ .frontend_parse, .check, .instantiate, .codegen, .runtime_cc, .program_cc }) |ph| {
+        items[@intFromEnum(ph)] = .{ .phase = ph, .ns = t.phases[@intFromEnum(ph)] };
+    }
+    const errw = std.io.getStdErr().writer();
+    if (opts.timing_json) {
+        const js = try formatTimingJson(alloc, items);
+        errw.print("{s}\n", .{js}) catch {};
+    } else {
+        errw.writeAll("timing: phase ms\n") catch {};
+        for (items) |it| errw.print("timing: {s} {d:.3}\n", .{ @tagName(it.phase), @as(f64, @floatFromInt(it.ns)) / 1_000_000.0 }) catch {};
+        var total: u64 = 0;
+        for (items) |it| total += it.ns;
+        errw.print("timing: total {d:.3}\n", .{@as(f64, @floatFromInt(total)) / 1_000_000.0}) catch {};
+    }
+    return .{ .path = path, .timings = items };
+}
+
+/// M3-23: deterministic human timing table (stderr format is the same shape).
+pub fn formatTimingTable(alloc: std.mem.Allocator, timings: []const PhaseTiming) ![]const u8 {
+    var b = std.ArrayList(u8).init(alloc);
+    const w = b.writer();
+    try w.writeAll("timing: phase ms\n");
+    var total: u64 = 0;
+    for (timings) |it| {
+        total += it.ns;
+        try w.print("timing: {s} {d:.3}\n", .{ @tagName(it.phase), @as(f64, @floatFromInt(it.ns)) / 1_000_000.0 });
+    }
+    try w.print("timing: total {d:.3}\n", .{@as(f64, @floatFromInt(total)) / 1_000_000.0});
+    return b.items;
+}
+
+/// M3-23: JSON array `{"phases":[{"name","ms"}...],"total_ms":N}`.
+pub fn formatTimingJson(alloc: std.mem.Allocator, timings: []const PhaseTiming) ![]const u8 {
+    var b = std.ArrayList(u8).init(alloc);
+    const w = b.writer();
+    try w.writeAll("{\"phases\":[");
+    var total: u64 = 0;
+    for (timings, 0..) |it, i| {
+        if (i != 0) try w.writeAll(",");
+        total += it.ns;
+        try w.print("{{\"name\":\"{s}\",\"ms\":{d:.3}}}", .{ @tagName(it.phase), @as(f64, @floatFromInt(it.ns)) / 1_000_000.0 });
+    }
+    try w.print("],\"total_ms\":{d:.3}}}", .{@as(f64, @floatFromInt(total)) / 1_000_000.0});
+    return b.items;
+}
+
+/// Backward-compatible build API: path only; timing data via buildTimed.
+pub fn build(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
+    const r = try buildTimed(alloc, opts);
+    return r.path;
+}
+
 /// Parse + check only; no C, no binary.
 pub fn check(alloc: std.mem.Allocator, input: []const u8) !void {
     const root = try findRoot(alloc);
     const dep_roots = try resolveDependencyRoots(alloc, input, null);
-    _ = try compileUnit(alloc, root, input, dep_roots);
+    _ = try compileUnit(alloc, root, input, dep_roots, null);
 }
 
 /// Parse + check, then emit lint warnings (L0001..L0003). Warnings do not fail.
@@ -971,7 +1066,7 @@ pub fn lint(alloc: std.mem.Allocator, input: []const u8) !void {
         }
     } else |_| {}
     const dep_roots = try resolveDependencyRoots(alloc, input, null);
-    const compiled = compileUnit(alloc, root, input, dep_roots) catch |e| {
+    const compiled = compileUnit(alloc, root, input, dep_roots, null) catch |e| {
         if (e == error.CompileFailed) {
             std.io.getStdOut().writer().print("lint: {d} warning(s) (source rules only; type check failed — run `z check`)\n", .{total}) catch {};
             return;
@@ -2568,4 +2663,74 @@ test "pipeline: RFC-0015 comptime value params — Buf<i32,4>/Buf<i32,8> e2e" {
         .max_output_bytes = 1024 * 1024,
     });
     try std.testing.expectEqualStrings("12\n24\n40\n9\n", run.stdout);
+}
+
+test "pipeline: M3-23 timing default disabled (timings null)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("examples/hello.z", .{}) catch return error.SkipZigTest;
+    const bin = try buildTimed(alloc, .{ .input = "examples/hello.z", .output = "/tmp/z_timing_default" });
+    try std.testing.expect(bin.timings == null);
+    try std.testing.expectEqualStrings("/tmp/z_timing_default", bin.path);
+}
+
+test "pipeline: M3-23 timing phases non-empty, stable order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("examples/hello.z", .{}) catch return error.SkipZigTest;
+    const r = try buildTimed(alloc, .{ .input = "examples/hello.z", .output = "/tmp/z_timing_phases", .timing = true });
+    const ts = r.timings orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 6), ts.len);
+    const want = [_]Phase{ .frontend_parse, .check, .instantiate, .codegen, .runtime_cc, .program_cc };
+    var sum: u64 = 0;
+    for (ts, 0..) |it, i| {
+        try std.testing.expectEqual(want[i], it.phase);
+        sum += it.ns;
+    }
+    try std.testing.expect(sum > 0);
+    // Stable order for a second sample.
+    const r2 = try buildTimed(alloc, .{ .input = "examples/hello.z", .output = "/tmp/z_timing_phases2", .timing = true });
+    for (r2.timings.?, 0..) |it, i| try std.testing.expectEqual(want[i], it.phase);
+}
+
+test "pipeline: M3-23 timing JSON formatter" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const ts = [_]PhaseTiming{
+        .{ .phase = .frontend_parse, .ns = 1_500_000 },
+        .{ .phase = .check, .ns = 2_000_000 },
+        .{ .phase = .instantiate, .ns = 0 },
+        .{ .phase = .codegen, .ns = 3_000_000 },
+        .{ .phase = .runtime_cc, .ns = 4_000_000 },
+        .{ .phase = .program_cc, .ns = 5_000_000 },
+    };
+    const js = try formatTimingJson(alloc, &ts);
+    try std.testing.expect(std.mem.startsWith(u8, js, "{\"phases\":[{\"name\":\"frontend_parse\",\"ms\":1.500}"));
+    try std.testing.expect(std.mem.endsWith(u8, js, "],\"total_ms\":15.500}"));
+    try std.testing.expect(std.mem.indexOf(u8, js, "\"name\":\"check\"") != null);
+}
+
+test "pipeline: M3-23 timing table formatter total = sum" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const ts = [_]PhaseTiming{
+        .{ .phase = .frontend_parse, .ns = 1_000_000 },
+        .{ .phase = .check, .ns = 2_000_000 },
+        .{ .phase = .instantiate, .ns = 0 },
+        .{ .phase = .codegen, .ns = 3_000_000 },
+        .{ .phase = .runtime_cc, .ns = 4_000_000 },
+        .{ .phase = .program_cc, .ns = 5_000_000 },
+    };
+    const table = try formatTimingTable(alloc, &ts);
+    try std.testing.expect(std.mem.startsWith(u8, table, "timing: phase ms\n"));
+    try std.testing.expect(std.mem.indexOf(u8, table, "timing: frontend_parse 1.000") != null);
+    try std.testing.expect(std.mem.endsWith(u8, table, "timing: total 15.000\n"));
 }
