@@ -40,6 +40,12 @@ zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_http_epoll2.c -I runtime -o /tmp/zrt_http_epoll2_test && /tmp/zrt_http_epoll2_test
 # -> zrt http epoll2 tests: 52 checks, 0 failures
 
+# M3-5 self-test (multi-reactor: 1000 keep-alive over 2/4 reactors, no fd leaks,
+# single-reactor default, ZRT_HTTP_REACTORS clamping):
+zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
+    runtime/test_zrt_http_multi.c -I runtime -o /tmp/zrt_http_multi_test && /tmp/zrt_http_multi_test
+# -> zrt http multi tests: 65 checks, 0 failures
+
 # TCP client self-test (M2-21; loopback listener/echo, refused/EOF/timeout):
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_net.c -I runtime -o /tmp/zrt_net_test && /tmp/zrt_net_test
@@ -125,7 +131,8 @@ portable baseline). Both `zrt_str_find_at` paths are exercised differentially.
 | `zrt_tcp_listen/accept/listen_close/listen_port` | generic blocking TCP listener (M2-26, FastCGI base) |
 | `ZRT_ERR_NET_LISTEN/TIMEOUT` | reserved TCP server codes `-4014` (bind/listen failed) / `-4015` (accept deadline) |
 | `ZRT_ERR_CHAN_CLOSED/WOULD_BLOCK/CHAN_INVALID` | reserved channel codes `0xFFFF0005/6/7` |
-| `zrt_http_server_*` | bounded-worker-pool HTTP/1.1 server (RFC-0011): new/run/stop/bound_addr/bound_port/free/requests/errors |
+| `zrt_http_server_*` | HTTP/1.1 server (RFC-0011; epoll reactor since M3-2): new/run/stop/bound_addr/bound_port/free/requests/errors |
+| `zrt_http_server_accepted/closed/live_conns/reactor_count/queue_rejects` | M3-5 stats extension (multi-reactor aware, additive ABI) |
 | `zrt_http_req_*/zrt_http_res_*` | opaque request accessors / response setters for the handler callback |
 | `ZRT_ERR_HTTP_INVALID/ADDR/START/STOPPED` | reserved HTTP codes `0xFFFF0008/9/A/B` |
 
@@ -427,6 +434,46 @@ a plain C function pointer (`Z` `fn (u64, u64, *mut u8) -> i32`).
   `ZRT_HTTP_WORKERS=1` still serves all requests; stream basic path
   (`abcdefghi`) and overflow path (507 + `X-Stream-Error: backpressure`).
   Host + musl-static: 52 checks, 0 failures.
+
+### M3-5: multi-reactor (`ZRT_HTTP_REACTORS`)
+
+Env `ZRT_HTTP_REACTORS` (1..8, default 1, clamped) selects the number of epoll
+reactor threads:
+
+- **Reactor 0 runs on the `zrt_http_server_run()` caller thread**; reactors
+  1..N-1 get their own threads, epoll set, eventfd wakeup and connection list.
+- **Shared listener** (chosen over `SO_REUSEPORT`): all reactors register the
+  same non-blocking listening socket with level-triggered `EPOLLIN` and accept
+  concurrently; the kernel distributes connections. Thundering-herd wake-ups
+  are possible but harmless on loopback; `SO_REUSEPORT` was rejected because
+  port 0/address reporting and deterministic tests would get harder.
+- **Shared worker pool + bounded request queue**: every reactor enqueues parsed
+  requests into the same global queue; any worker may process them, and the
+  worker wakes the *owning* reactor through its eventfd for the response
+  (EPOLLOUT pending queue). Workers are not pinned to reactors; a connection is
+  never bound to a worker. Suggested `reactors <= workers` (default 4 workers);
+  the benchmark shows the worker pool + synchronous handler remain the
+  bottleneck, so this is IO parallelism, not linear scaling.
+- **Graceful stop**: stop flag + broadcast + wake all eventfds; every reactor
+  thread and worker thread is joined, in-flight requests drain, all
+  connections are closed; single-reactor mode is byte-for-byte the previous
+  behaviour (reactor array size 1, no extra threads).
+- **Stats** (additive ABI, relaxed atomics): `zrt_http_server_accepted()`,
+  `zrt_http_server_closed()`, `zrt_http_server_live_conns()`,
+  `zrt_http_server_reactor_count()`, `zrt_http_server_queue_rejects()` (503s
+  from a full request queue); existing requests/errors counters unchanged.
+- **Validated**: `runtime/test_zrt_http_multi.c` — `ZRT_HTTP_REACTORS=2` and
+  `=4`: 1000 concurrent keep-alive connections, burst of 1000 requests + a
+  second keep-alive round, all 200 (`live_conns`/`accepted`/`closed`/`requests`
+  counters checked), 0 queue rejects; 3 start/stop cycles with 2 reactors leak
+  no fds; default single-reactor unchanged; clamping (`99->8`, `0->1`,
+  `abc->1`). Host+musl: 65 checks, 0 failures. e2e (`tests/http`, 40×3) and all
+  earlier reactor tests stay green.
+- **Benchmark** (`benchmarks/http/results.md` "M3-5 multi-reactor"): keep-alive
+  500/1000 connections × reactors 1/2/4 (workers=4) all 0 fail; 2 reactors
+  improved p99 at 500 (11.1→10.1 ms) and 1000 (9.2→5.8 ms) connections with
+  4 reactors noisy at 1000 — reported honestly as client/worker-bound, not
+  linear scaling.
 
 ### Limits
 

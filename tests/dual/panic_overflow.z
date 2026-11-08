@@ -1,0 +1,14 @@
+module main;
+
+import std.io;
+
+fn bump(x: i32) -> i32 {
+    return x + 1;
+}
+
+fn main() -> void {
+    let x: i32 = 2147483647;
+    let y = bump(x);
+    io.print_int(y as i64);
+    io.newline();
+}

@@ -42,12 +42,14 @@ jobs:
             "/tmp/zrt_${t}"
           done
 
-      - name: Runtime epoll HTTP reactor self-tests (loopback)
+      - name: Runtime HTTP reactor self-tests (loopback)
         run: |
           zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c runtime/test_zrt_http_epoll.c -I runtime -o /tmp/zrt_http_epoll
           /tmp/zrt_http_epoll
           zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c runtime/test_zrt_http_epoll2.c -I runtime -o /tmp/zrt_http_epoll2
           /tmp/zrt_http_epoll2
+          zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c runtime/test_zrt_http_multi.c -I runtime -o /tmp/zrt_http_multi
+          /tmp/zrt_http_multi
 
       - name: Safety-check elimination stats smoke (§8.4)
         run: |
@@ -110,6 +112,24 @@ jobs:
 
       - name: Allocation-rate gate (§9.4)
         run: bash benchmarks/alloc/run.sh
+
+      - name: Try-equivalence gate (§19.2.6)
+        run: bash tests/equiv/run.sh
+
+      - name: Dual-mode differential gate (§19.2.9)
+        run: bash tests/dual/run.sh
+
+      - name: Rate-limit / overload middleware end-to-end (§10.4, loopback)
+        run: bash tests/ratelimit/run.sh
+
+      - name: High-concurrency latency gate (§10.6, loopback)
+        run: python3 benchmarks/http/gate.py
+
+      - name: Algorithm registry gate (§19.2.4)
+        run: bash tools/check_algorithm_registry.sh
+
+      - name: Lint zero-error gate (§19.2.1)
+        run: bash tools/lint_gate.sh
 
       - name: Text search benchmark report (§8.2 gate)
         run: bash benchmarks/text_search/run.sh

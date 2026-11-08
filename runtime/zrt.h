@@ -621,7 +621,14 @@ typedef int (*zrt_http_handler)(uint64_t req, uint64_t res, uint8_t *user);
  *   - ZRT_HTTP_MAX_CONNS  live-connection limit of the epoll reactor
  *                         (default 4096; extra accepted connections get 503);
  *   - ZRT_HTTP_IDLE_MS    idle keep-alive timeout in milliseconds (default
- *                         5000, clamped to 100..600000).
+ *                         5000, clamped to 100..600000);
+ *   - ZRT_HTTP_REACTORS   number of epoll reactor threads (1..8, default 1,
+ *                         clamped). All reactors share one non-blocking
+ *                         listener (level-triggered accept, thundering-herd
+ *                         wake-ups are harmless on loopback), one bounded
+ *                         request queue and one worker pool; each reactor owns
+ *                         its epoll set and connections. N>1 requires the
+ *                         epoll path (ignored by ZRT_HTTP_LEGACY).
  * Invalid/empty values are ignored. The reactor also bounds per-connection
  * pending response bytes to 8 MiB (ZRT_HTTP_PENDING_MAX); waiting responses
  * are drained with EPOLLOUT so slow clients no longer occupy a worker. */
@@ -638,9 +645,15 @@ zstr zrt_http_server_bound_addr(uint64_t srv);
 int zrt_http_server_bound_port(uint64_t srv);
 /* Must be called after run() returned; no other thread may use the server. */
 void zrt_http_server_free(uint64_t srv);
-/* Minimal observability counters (atomic, monotonic). */
-uint64_t zrt_http_server_requests(uint64_t srv);
-uint64_t zrt_http_server_errors(uint64_t srv);
+/* Observability counters (atomic; monotonic except live_conns). */
+uint64_t zrt_http_server_requests(uint64_t srv); /* parsed+queued requests      */
+uint64_t zrt_http_server_errors(uint64_t srv);   /* error responses / overflows */
+/* M3-5 stats extension (multi-reactor aware; all advisory snapshots). */
+uint64_t zrt_http_server_accepted(uint64_t srv);      /* accepted connections    */
+uint64_t zrt_http_server_closed(uint64_t srv);        /* closed connections      */
+uint64_t zrt_http_server_live_conns(uint64_t srv);    /* currently live conns    */
+uint64_t zrt_http_server_reactor_count(uint64_t srv); /* effective reactors     */
+uint64_t zrt_http_server_queue_rejects(uint64_t srv); /* 503: request queue full */
 
 /* Request accessors: returned zstr points into per-request storage valid until
  * the handler returns. Invalid handles yield {NULL, 0}. */

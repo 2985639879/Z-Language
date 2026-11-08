@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-4）
+# 规范 ↔ 实现对照矩阵（M3-5）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-4**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-5**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -19,12 +19,12 @@
 
 | 验收项 | 命令 | 结果 |
 |---|---|---|
-| 编译器单测 | `zig build test` | **1366 项**，exit 0（13 个 test binary） |
+| 编译器单测 | `zig build test` | **1373 项**，exit 0（13 个 test binary） |
 | 正向端到端 | `sh tests/run.sh` | **29/29**，stdout 与 `.expected` 逐字节一致 |
 | 负向端到端 | `sh tests/run.sh` | **51/51**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
 | 包管理 e2e | `tests/pkg_run.sh`（离线）、`tests/registry/run.sh`（注册表） | 14/14、26/26 |
-| 格式化 | `bash tools/fmt_check.sh` | **164 文件** canonical + 幂等 + format→parse |
+| 格式化 | `bash tools/fmt_check.sh` | **180 文件** canonical + 幂等 + format→parse |
 | 运行时自测 | `runtime/test_zrt*.c` | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533 checks，0 failures（host+musl） |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | PASS（A 行/B 二进制双指标；基线经评审更新） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0；v4 数据见 §8.4 行与 `safety-checks.md` §11–12 |
@@ -62,14 +62,14 @@
 | §8.3 | 编译器自身算法 | 🟡 | lexer 线性扫描（SIMD 快路径未做）、parser 错误恢复、安全检查保留；SSA/寄存器分配/增量编译未实现 |
 | §8.4 | 安全检查消除 | 🟡 | 机制完整：for-in/while 归纳 BCE、常量索引、切片合并、重复去重、字面量折叠、值域溢出证明、循环不变式、cold panic、守卫感知 BCE + LICM-lite（M2-14）、常量界/trip-count/%/字段值域（M2-17）、范围下标 + checked 加消除（M2-20）；`--stats` 124/121，array/matrix/string/struct/sieve 主函数 0 检查；消融 `--ablate-checks` 仅研究。**M2-22 方法学 v4 最终数据**：avg **+8.24%–+8.86%**（≤5% ✗）、worst k_sieve **+37.17%–+40.67%**（≤8% ✗）、hotspot k_string_scan **−0.77%–+0.65%**（≤3% ✓ 3 次全部达标）；k_sieve 剩余差异经 safe↔ablated↔hand 三方对照归因为生成 C 结构/布局差异而非检查开销（safe 813.6ns 快于 ablated 1235.1ns）；5/6 kernel ±7% 内。详见 `safety-checks.md` §9–§12 |
 | §9 | 内存优化 | 🟡 | 显式分配器、Arena/FixedBuffer、无隐藏全局分配器；**M3-4 分配计数 API + `benchmarks/alloc` 分配速率门禁（对照基线 +10% 即失败）**；分配速率按 phase 判定（无 per-allocator/无 free 扣减） |
-| §10 | 并发与高并发后端 | 🟡 | M2-9a 结构化并发、M2-9b 有界通道/背压、M2-10 HTTP、M2-11 可观测、M2-21 客户端、M2-24 WS、M2-26 TCP/FastCGI；**M3-2 epoll reactor（HTTP）：1000 并发 keep-alive × workers=4 全部成功、p99 8.6–24.9ms，M2-27 结构性失败（2310/4180/810）清零；10k 同时存活 socket 仍未验证（不宣称 C10K）；无 io_uring/TLS/HTTP2** |
+| §10 | 并发与高并发后端 | 🟡 | 结构化并发/通道/背压/HTTP/可观测/客户端/WS/TCP/FastCGI；M3-2 epoll reactor（1000 并发 keep-alive 全成功、p99 8.6–24.9ms）；**M3-3 非阻塞响应队列/流式最小版；M3-5 多 reactor（ZRT_HTTP_REACTORS 1..8，共享 listener+全局队列+worker 池）与限流过载中间件（429/503）、高并发 p99 门禁**；10k 活 socket 仍未验证（不宣称 C10K）；无 io_uring/TLS/HTTP2 |
 | §11.1 | `.zui` | 🟡 | 解析/`z fmt` 大括号块式/属性顺序/`z ui dump`/`emit-z` 编译期转换；UI 运行时与 Win32 后端未实现 |
 | §11.1.8 | 主题令牌 | 🟡 | `theme/default.ztheme` 语义令牌 + light/dark；`.zui` 内联裸值检查未实现 |
 | §11.2 | 后端 serve HTML/Vue | 🟡 | `std.http` HTTP/1.1 + **M3-3 `std.frontend`：html_file（安全头）/static_dir（安全路径、Content-Type、Cache-Control）/SPA fallback/html_escape/构建期嵌入资源生成器（e2e 17/17）**；模板引擎/Vue-SFC/编译期 embed/Range/ETag/gzip 未实现（M4） |
 | §12 | JIT/增量/热重载 | ⛔ | M4；生产构建不含相关钩子 |
 | §13.1–13.2 | 库生态/Zig 引用 | ✅ | `z.pkg` 清单（package/dependencies/zig-dependencies A/B+reason/compiler）；`z pkg add/remove/update/list/verify/audit/sbom/publish --dry-run`（M2-8）；跨包 `import <pkg>.<module>`；锁文件+树哈希+SBOM；zig-deps 仅记账不下载（M3） |
 | §13.3 | 包管理版本/发布 | 🟡 | SemVer/约束、锁文件、verify、SBOM、离线 publish；M2-23 注册表 HTTP/JSON（publish/add/update）+ ed25519 keygen/签名/信任验证 + cache；M2-26 yank/deprecate 协议与命令（add/update 永不选 yanked、deprecated 警告；registry e2e 26/26）；TLS/https、重试/代理/私有认证、在线漏洞库、undeprecate/allow-yanked 未实现（M3） |
-| §13.4 | edition 演进 | 🟡 | `edition = "z2026"` 已在清单/`z version` 体现；多 edition 并存与 `z fix` 未实现 |
+| §13.4 | edition 演进 | 🟡 | `edition = "z2026"` 清单/动态 `z version`；**M3-5 edition.zig（z2026/z2028）+ `z build --edition`（未知 exit 2、不一致 warning、CLI 优先）+ `z fix --edition` 最小迁移**；z2026/z2028 语义相同、多 edition 差异与 LTS 未实现（M4） |
 | §14.1 | 标准库范围 | ✅ | io/core/text（含 UTF-8）/mem（Arena/FixedBuffer/CheckedSlice）/sort/collections（Vec/StringBuilder/StrMap/I64Map/Box/Pair/**DequeI64/PriorityQueueI64**）/json/time/encoding/rand/process/fs/sync/concurrency/channel/http/http_client/net/ws/fastcgi/log/metrics/trace/otlp/test/crypto/cli/http_ext/obs_rt/algorithms；TLS/压缩/Unicode 全文/目录遍历/子进程/compress 未实现（M3）；**M3-4 新增 serialize（TLV）与 i18n（消息目录/复数/千分位）** |
 | §14.2–14.3 | API 设计/清单 | 🟡 | 文档模板（复杂度/分配/错误/线程安全）在 std 注释中执行；UTF-8 边界/编解码已实现（RFC-0015/RFC-0021）；"无 Zig 类型泄漏"由结构保证；自动检查未实现 |
 | §15.1 | Windows GUI | ⛔ | M4（`.zui` 已可编译期转换，渲染后端未实现；本仓库开发环境为 Linux） |
@@ -80,7 +80,7 @@
 | §17.2 | 调试信息/LSP/DAP | 🟡 调试信息已实现 | **M3-1 `z build -g` 输出 DWARF v5**（readelf 校验）；LSP/DAP/profiler/覆盖率/DWARF 值映射 = M4 |
 | §18 | 安全编码指南 | 🟡 | M3-1 std.crypto（SHA-256/HMAC/CSPRNG，标准向量）；**M3-2 §18 Lint L0007 硬编码密钥/L0008 路径遍历/L0009 SQL 拼接（`z lint` 源级、WIP 也可用）+ Secrets 脱敏（std.audit）+ 限流/连接池**；TLS/CSRF/完整注入防护未实现（M3） |
 | §19.1 | 测试框架 | ✅ | M2-12 `#[test]/#[should_panic]/#[ignore]/#[bench]`、过滤/迭代、断言与属性测试；M2-26 快照；**M3-3 `#[fuzz]`/`#[diff_test]`/fixture hooks（before_each/after_each/before_all/after_all）+ `z test --fuzz/--diff/--seed`，testing e2e 14/14**；mock/覆盖率/并行执行未实现（M4） |
-| §19.2 | CI 门禁 | 🟡 | 已接入：build、单测、run.sh、fmt、docs、code_size、safety、pkg、http/obs/testing/stdlib_extra/ws/net/fastcgi/otlp/http_ext/tools/lint/frontend/coverage、runtime 自测（含 epoll）；**M3-4 函数级覆盖率（`--coverage`/`z coverage report` lcov+summary）**；C10K 门禁仍未接入（M3） |
+| §19.2 | CI 门禁 | 🟡 | 已接入：build、单测、run.sh、fmt、docs、code_size、safety、pkg、http/obs/testing/stdlib_extra/ws/net/fastcgi/otlp/http_ext/tools/lint/frontend/coverage/ratelimit/equiv/dual、runtime 自测（epoll/epoll2/multi/alloc）、算法注册表、lint 零错误、高并发 p99 门禁；**M3-5 try 等价性（§19.2.6）、双模式差分（§19.2.9）、算法注册表（§19.2.4）、高并发门禁（§10.6）接入**；C10K（10k 活连接）门禁仍未接入 |
 | §20 | 评审流程 | ✅ | ADR-0001..0004、RFC 模板、PR 检查清单在 `docs/`/`adr/`/`rfcs/`；每轮 Lead 统一验证并提交 |
 | §21 | 仓库结构 | ✅ | 与规范 §21 对齐（compiler/runtime/std/gui/theme/tests/benchmarks/examples/docs/adr/rfcs） |
 | §22 | PR 检查清单 | 🟡 | 适用条目已可执行（单测/负向/基准/fmt/文档不夸大）；覆盖率/C10K 等条目待能力落地 |
@@ -507,7 +507,7 @@
 - 工具链：`z bench`、`z doc`（Markdown API）、`z fix --edition`（最小安全迁移，幂等/--dry-run/--check）、
   `z build -g` DWARF v5。
 - 证据：runtime rand 97/0（host+musl）；`./z test std` 29 passed；stdlib_extra **41/41**；
-  http_ext **3/3（42 断言）**；tools **11/11**；单测合计 **1366**；fmt **164 文件**；
+  http_ext **3/3（42 断言）**；tools **11/11**；单测合计 **1373**；fmt **180 文件**；
   code_size 经评审重新基线；CI 新增 rand/http_ext/tools 步骤。
 - 限制：crypto 无 SHA-1/MD5/AES/签名；CLI 无子命令树/本地化；Deque/PQ 仅 i64；CheckedSlice 每次检查；
   HTTP 语义层无 TLS/分布式幂等/radix；doc 行级扫描；fix 迁移集最小；DWARF v5 仅用户/运行时对象。
@@ -528,7 +528,7 @@
   WIP 可 lint）+ fmt 折行修复（196 单测）；`tests/lint/run.sh` **7/7**。
 - codegen：局部固定数组直出（安全子集：无逃逸时 `T name[N]`，逃逸即包装），codegen 37 单测；
   §8.4 重测见 safety-checks §14（需静默机器）。
-- 门禁：单测 **1366**、fmt **164 文件**、run.sh 29/29+51/51、专项 e2e 全绿、code_size PASS、
+- 门禁：单测 **1373**、fmt **180 文件**、run.sh 29/29+51/51、专项 e2e 全绿、code_size PASS、
   runtime epoll 36/0、http 91/0。
 - 限制：单 reactor/同步 handler/阻塞 send 写；无 io_uring/TLS/HTTP2/10k 验证；Send/Sync 保守近似；
   rate limit 单线程；代码直出仅安全子集；Lint 非 AST 级。
@@ -544,12 +544,12 @@
 - checker：泛型接口约束强制（E0501，实例化点、缺失方法/签名摘要、多约束逐个）；checker **331**
   （+10）；负向 corpus **52**（+E0501）。
 - tooling：`z fmt` 支持 `.ztheme`/`z.pkg` canonical（语义自检、幂等、目录递归收集）；fmt **202**；
-  tools e2e **25/25**；fmt_check 扫描配置（164 文件）。
+  tools e2e **25/25**；fmt_check 扫描配置（180 文件）。
 - runtime：HTTP 响应非阻塞 pending 队列（EPOLLOUT，≤8MiB/连接，慢客户端不占 worker）、
   env `ZRT_HTTP_MAX_CONNS/IDLE_MS/WORKERS`、流式最小 API（≤1MiB 有界累积/背压错误码）；
   epoll2 自测 **52/0**；回归 epoll 36/0、http 91/0、ws 54/0、legacy 533/0。
 - 门禁：单测/总数见 §逐章与 README（checker 331、fmt 202、codegen 37、pipeline 见报告）；
-  fmt 164 文件；docs_check PASS；code_size PASS。
+  fmt 180 文件；docs_check PASS；code_size PASS。
 - 限制：fuzz 无覆盖率引导；静态资源无模板/编译期 embed/Range；约束无 where/关联类型；
   streaming 非真 chunked；单 reactor 同步 handler。
 
@@ -570,3 +570,20 @@
   code_size 默认不受影响；coverage 8/8；alloc PASS；zig baseline 生成。
 - 限制：函数级覆盖率（无行/分支）、计数无并发协议；分配计数 free 不扣减；
   serialize 无嵌套/schema；i18n 无完整 ICU/CLDR。
+
+## 附 33：M3-5（2026-11-08）— CI 门禁补齐 + edition + 多 reactor（RFC-0026）
+
+- 门禁：`tests/equiv` **5/5**（逐行 try vs 块级 try：归一化 C 逐字节一致，白名单显式）；
+  `tests/dual` **5/5**（ReleaseSafe vs Fast：stdout/退出码/panic 一致）；`tools/check_algorithm_registry.sh`
+  **24 ok/0 missing**；`tools/lint_gate.sh` **41 文件 0 error/15 warning**；`benchmarks/http/gate.py`
+  高并发门禁 **PASS**（keepalive 500 并发 workers=4，p99 19.7/12.7/12.7ms ≤ 50ms）。
+- edition：`edition.zig`（z2026/z2028、parse/infer/manifest/mismatch，7 单测）；
+  `z build --edition`（未知 exit 2、不一致 warning、CLI 优先）；`z version` 动态 edition。
+- 限流/过载：`http_ext.ratelimit_apply`（429+Retry-After）/`concurrency_guard`（503）；
+  `tests/ratelimit` **10/10**（突发 10 → 5×200+5×429、过载 503/200）。
+- 多 reactor：`ZRT_HTTP_REACTORS` 1..8（共享 listener、全局有界队列、共享 worker 池、优雅 join）；
+  additive stats accepted/closed/live_conns/reactor_count/queue_rejects；`test_zrt_http_multi`
+  **65/0**；基准 500/1000 并发 1/2/4 reactors 全 0 fail（p99 8.9–16.7ms，不宣称线性扩展）。
+- 门禁汇总：单测 **1373**、fmt **180 文件**、run.sh 29/29+52/52、专项 e2e 全绿（新增 ratelimit/
+  equiv/dual）、docs_check PASS、code_size PASS、runtime multi 65/0、算法注册表/lint/高并发门禁 PASS。
+- 限制：等价性仅归一化 C 比较；edition 无语义差异；限流进程内；多 reactor 共享队列/单机非统计显著。

@@ -23,6 +23,7 @@ const pkg = @import("pkg.zig");
 const doc = @import("doc.zig");
 const fix = @import("fix.zig");
 const coverage = @import("coverage.zig");
+const edition_mod = @import("edition.zig");
 
 pub const version = "0.1.0";
 pub const edition = "z2026";
@@ -67,6 +68,7 @@ const usage_text =
     \\    --emit-c              keep and print the generated C file
     \\    --keep-c              keep the generated C file next to the binary
     \\    --coverage            function-level coverage instrumentation (build/test)
+    \\    --edition <e>         language edition override (z2026|z2028)
     \\    -g, --debug-info      emit DWARF v5 debug info (release builds)
     \\
 ;
@@ -104,7 +106,8 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
     }
     if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
         // §16.3.2: version, build mode, target triple and source commit.
-        try stdout.print("z {s} (edition {s}, toolchain Zig {s})\n", .{ version, edition, toolchain_zig });
+        const ed = edition_mod.infer(alloc, ".") catch edition_mod.default_edition;
+        try stdout.print("z {s} (edition {s}, toolchain Zig {s})\n", .{ version, edition_mod.name(ed), toolchain_zig });
         try stdout.print("target: {s}-{s}\n", .{ @tagName(@import("builtin").cpu.arch), @tagName(@import("builtin").os.tag) });
         try stdout.print("build: {s}\n", .{@tagName(@import("builtin").mode)});
         // §16.3.2: source commit hash (best effort; "unknown" outside a git checkout).
@@ -141,6 +144,7 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
     if (std.mem.eql(u8, cmd, "build")) {
         var opts = pipeline.BuildOptions{ .input = "" };
         var have_input = false;
+        var cli_edition: ?[]const u8 = null;
         var i: usize = 0;
         while (i < rest.len) : (i += 1) {
             const a = rest[i];
@@ -170,6 +174,17 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
             } else if (std.mem.eql(u8, a, "--coverage")) {
                 // §19.1/§19.2: function-level coverage instrumentation.
                 opts.coverage = true;
+            } else if (std.mem.eql(u8, a, "--edition")) {
+                i += 1;
+                if (i >= rest.len) {
+                    try stderr.writeAll("z build: --edition requires a name (z2026|z2028)\n");
+                    return 2;
+                }
+                _ = edition_mod.parse(rest[i]) catch {
+                    try stderr.print("z build: unknown edition '{s}'; known: {s}\n", .{ rest[i], try edition_mod.knownEditionsText(alloc) });
+                    return 2;
+                };
+                cli_edition = rest[i];
             } else if (std.mem.eql(u8, a, "-g") or std.mem.eql(u8, a, "--debug-info")) {
                 // §17.2(1): emit DWARF v5 debug info in release builds.
                 opts.debug_info = true;
@@ -204,6 +219,13 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
         if (!have_input) {
             try stderr.writeAll("z build: missing input file\n");
             return 2;
+        }
+        if (cli_edition) |cli_ed| {
+            const cli_val = edition_mod.parse(cli_ed) catch edition_mod.default_edition;
+            const manifest_ed = edition_mod.infer(alloc, opts.input) catch edition_mod.default_edition;
+            if (try edition_mod.mismatchMessage(alloc, cli_val, manifest_ed)) |w| {
+                try stderr.print("{s}\n", .{w});
+            }
         }
         const out = pipeline.build(alloc, opts) catch |e| {
             if (e == error.CompileFailed) return 1;

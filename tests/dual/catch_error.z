@@ -1,0 +1,25 @@
+module main;
+
+import std.io;
+
+fn parse(x: i32) -> !i32 {
+    if (x < 0) {
+        return error.negative;
+    }
+    return x * 2;
+}
+
+fn main() -> void {
+    let a = parse(7) catch |e| {
+        io.println("caught");
+        return;
+    };
+    io.print_int(a as i64);
+    io.newline();
+    let b = parse(-1) catch |e| {
+        io.println("caught-negative");
+        return;
+    };
+    io.print_int(b as i64);
+    io.newline();
+}

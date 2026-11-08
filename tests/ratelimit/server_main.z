@@ -1,0 +1,138 @@
+#![unsafe]
+
+module main;
+
+import std.http;
+import std.http_ext;
+import std.io;
+import std.obs_rt;
+import std.ratelimit;
+import std.sync;
+import std.text;
+import std.time;
+
+// M3-5 限流/过载 e2e 服务端：
+//   GET /api      → TokenBucket(5/秒) + http_ext.ratelimit_apply；成功 200 {"ok":true}
+//   GET /limited  → 模拟 in-flight 计数（Atomic）+ concurrency_guard(limit=1)；
+//                   超限 503 {"code":"overloaded"}；成功 sleep 20ms 后 200
+// port 0，stdout 打印 PORT=<n>。状态经 obs_rt 静态槽存放（4 worker 共享，
+// 桶用 Mutex 保护、in-flight 用 AtomicI32）。
+
+const RATE_SLOT: i32 = 10;
+const OVER_SLOT: i32 = 11;
+
+class RateState {
+    bucket: ratelimit.TokenBucket
+    lock: Mutex
+}
+
+class OverState {
+    inflight: AtomicI32
+}
+
+fn rate_state() -> ?*mut RateState {
+    let h = obs_rt.zrt_static_slot_get(RATE_SLOT);
+    if (h != 0) {
+        let ex: ?*mut RateState = h as *mut RateState;
+        return ex;
+    }
+    let raw = @alloc(@sizeOf(RateState)) catch |e| {
+        return null;
+    };
+    let p: *mut RateState = raw as *mut RateState;
+    let b = ratelimit.token_bucket_new(5, 5, time.time_now_ns()) catch |e| {
+        @free(raw, @sizeOf(RateState));
+        return null;
+    };
+    (*p) = RateState { bucket: b, lock: new_mutex() };
+    let prev = obs_rt.zrt_static_slot_set(RATE_SLOT, raw as u64);
+    if (prev != 0) {
+        @free(raw, @sizeOf(RateState));
+        let ex: ?*mut RateState = prev as *mut RateState;
+        return ex;
+    }
+    let out: ?*mut RateState = p;
+    return out;
+}
+
+fn over_state() -> ?*mut OverState {
+    let h = obs_rt.zrt_static_slot_get(OVER_SLOT);
+    if (h == 0) {
+    } else {
+        let ex: ?*mut OverState = h as *mut OverState;
+        return ex;
+    }
+    let raw = @alloc(@sizeOf(OverState)) catch |e| {
+        return null;
+    };
+    let p: *mut OverState = raw as *mut OverState;
+    (*p) = OverState { inflight: new_atomic_i32(0) };
+    let prev = obs_rt.zrt_static_slot_set(OVER_SLOT, raw as u64);
+    if (prev != 0) {
+        @free(raw, @sizeOf(OverState));
+        let ex: ?*mut OverState = prev as *mut OverState;
+        return ex;
+    }
+    let out: ?*mut OverState = p;
+    return out;
+}
+
+fn json_ok(res: &mut Response) -> void {
+    res.status(200);
+    res.header("Content-Type", "application/json");
+    res.text("{\"ok\":true}");
+}
+
+fn handle(req: &Request, res: &mut Response) -> void {
+    let path = req.path();
+    if (text.eql(path, "/api")) {
+        let st = rate_state() orelse {
+            res.status(500);
+            res.text("state error");
+            return;
+        };
+        let lk: *mut Mutex = (&mut (*(st)).lock) as *mut Mutex;
+        (*(lk)).lock();
+        let bp: *mut ratelimit.TokenBucket = (&mut (*(st)).bucket) as *mut ratelimit.TokenBucket;
+        let ok = http_ext.ratelimit_apply(req, res, bp, time.time_now_ns());
+        (*(lk)).unlock();
+        if (ok) {
+            json_ok(res);
+        }
+        return;
+    }
+    if (text.eql(path, "/limited")) {
+        let os = over_state() orelse {
+            res.status(500);
+            res.text("state error");
+            return;
+        };
+        var atom: &mut AtomicI32 = (&mut (*(os)).inflight) as &mut AtomicI32;
+        let cur = atom.load();
+        if (http_ext.concurrency_guard(res, cur as usize, 1) == false) {
+            return;
+        }
+        let _ = atom.add(1);
+        time.time_sleep_ns(20000000);
+        let _ = atom.sub(1);
+        json_ok(res);
+        return;
+    }
+    res.status(404);
+    res.text("not found");
+}
+
+fn main() -> !void {
+    var srv = new_server("127.0.0.1:0", 4, 64) catch |e| {
+        io.eprintln("ratelimit server failed");
+        return;
+    };
+    io.print("PORT=");
+    io.print_int(srv.port() as i64);
+    io.newline();
+    io.flush();
+    srv.run(handle) catch |e| {
+        io.eprintln("ratelimit server run failed");
+    };
+    srv.free();
+}

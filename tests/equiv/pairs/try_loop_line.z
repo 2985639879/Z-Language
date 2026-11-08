@@ -1,0 +1,26 @@
+module main;
+
+import std.io;
+
+fn f(x: i32) -> !i32 {
+    if (x < 0) {
+        return error.neg;
+    }
+    return x + 1;
+}
+
+fn run(x: i32) -> !void {
+    var i: i32 = 0;
+    while (i < 3) {
+        let a = try f(x + i);
+        io.print_int(a as i64);
+        io.newline();
+        i += 1;
+    }
+}
+
+fn main() -> !void {
+    run(10) catch |e| {
+        io.println("err");
+    };
+}

@@ -1,0 +1,14 @@
+module main;
+
+import std.io;
+
+fn zero() -> i32 {
+    return 0;
+}
+
+fn main() -> void {
+    let z = zero();
+    let q = 10 / z;
+    io.print_int(q as i64);
+    io.newline();
+}

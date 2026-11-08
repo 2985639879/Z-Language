@@ -6,6 +6,8 @@ measures many concurrent HTTP clients:
 
   * close mode:     one GET / per connection, `Connection: close`
   * keepalive mode: one connection with `--requests-per-conn` sequential GETs
+  * reactor dimension (M3-5): --reactors N sets ZRT_HTTP_REACTORS for the
+    server process (runtime clamps 1..8; default 1 = previous behaviour)
 
 Reports success/fail/timeout counts, p50/p95/p99 latency, wall time, and server
 liveness. No pass/fail threshold is applied: the blocking worker-pool server is
@@ -61,10 +63,12 @@ def build_server(tmp, workers):
     return binpath
 
 
-def start_server(tmp, workers):
+def start_server(tmp, workers, reactors=1):
     binpath = build_server(tmp, workers)
+    env = dict(os.environ)
+    env["ZRT_HTTP_REACTORS"] = str(reactors)
     p = subprocess.Popen([binpath], cwd=ROOT, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, text=True)
+                         stderr=subprocess.DEVNULL, text=True, env=env)
     port = None
     deadline = time.time() + 10
     while time.time() < deadline:
@@ -210,6 +214,8 @@ def main():
     ap.add_argument("--connections", type=int, default=1000)
     ap.add_argument("--threads", type=int, default=100)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--reactors", type=int, default=1,
+                    help="ZRT_HTTP_REACTORS for the server (runtime clamps 1..8)")
     ap.add_argument("--mode", choices=["close", "keepalive"], default="close")
     ap.add_argument("--requests-per-conn", type=int, default=10)
     ap.add_argument("--timeout", type=float, default=5.0)
@@ -219,7 +225,7 @@ def main():
     tmp = tempfile.mkdtemp(prefix="z-c10k-")
     srv = None
     try:
-        srv, port = start_server(tmp, args.workers)
+        srv, port = start_server(tmp, args.workers, args.reactors)
         if args.mode == "close":
             r = run_close("127.0.0.1", port, args.connections, args.threads, args.timeout)
         else:
@@ -229,6 +235,7 @@ def main():
         time.sleep(0.1)
         alive = srv.poll() is None
         r["workers"] = args.workers
+        r["reactors"] = args.reactors
         r["server_alive"] = alive
         r["p50"] = percentile(r["lat"], 0.50)
         r["p95"] = percentile(r["lat"], 0.95)
@@ -238,8 +245,9 @@ def main():
         if args.json:
             print(json.dumps(r))
         else:
-            print(f"mode={r['mode']} workers={r['workers']} connections={r['connections']} "
-                  f"requests={r['requests']} threads={r['threads']} wall={r['wall']:.3f}s")
+            print(f"mode={r['mode']} workers={r['workers']} reactors={r['reactors']} "
+                  f"connections={r['connections']} requests={r['requests']} "
+                  f"threads={r['threads']} wall={r['wall']:.3f}s")
             print(f"ok={r['ok']} fail={r['fail']} timeout={r['timeout']} "
                   f"p50={r['p50']*1000:.1f}ms p95={r['p95']*1000:.1f}ms p99={r['p99']*1000:.1f}ms "
                   f"server_alive={r['server_alive']} server_errors={r['server_errors']}")

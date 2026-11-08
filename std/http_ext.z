@@ -8,11 +8,16 @@
 //! * 健康检查：`healthz` / `readyz`
 //! * CORS：显式 origin/method/header；`*` + credentials 拒绝
 //!
+//! * 限流/过载（M3-5 §10.4）：`ratelimit_apply`（TokenBucket → 429 JSON +
+//!   `Retry-After: 1`）与 `concurrency_guard`（in-flight 超限 → 503 overloaded）；
+//!   桶/计数由调用方持有（可 null = 不限流）。
+//!
 //! 限制（M3-1）：无 TLS、无分布式幂等存储（进程重启丢失）、无 radix 路由（M4）、
 //! 幂等缓存无锁（多 worker 并发写需调用方串行化）、错误 JSON 的 details 必须由调用方
 //! 传入合法 JSON 片段。
 
 import std.http;
+import std.ratelimit;
 import std.obs_rt;
 import std.text;
 
@@ -581,4 +586,107 @@ fn test_http_ext_idempotency_cache() -> !void {
         return error.http_ext_test_failed;
     }
     idempotency_clear();
+}
+
+// ---------------------------------------------------------------------------
+// 10.4 限流 / 过载保护（M3-5）
+// ---------------------------------------------------------------------------
+
+pub const HTTP_EXT_RATE_LIMITED: i32 = 429;
+pub const HTTP_EXT_OVERLOADED: i32 = 503;
+pub const HTTP_EXT_RETRY_AFTER: str = "1";
+
+fn ext_overloaded(in_flight: usize, limit: usize) -> bool {
+    if (limit == 0) {
+        return false;
+    }
+    return in_flight >= limit;
+}
+
+fn ext_rate_acquire(tb: *mut ratelimit.TokenBucket, now_ns: u64) -> bool {
+    var bucket: &mut ratelimit.TokenBucket = tb as &mut ratelimit.TokenBucket;
+    return bucket.try_acquire(1, now_ns);
+}
+
+/// 限流中间件：消费 1 个令牌；失败设置 429 JSON `{"code":"rate_limited"}`
+/// + `Retry-After: 1` 并返回 false；`tb` 为 null 时直接放行（不限流）。
+/// 计数/时钟由调用方提供（单线程/外部加锁由调用方保证）。
+pub fn ratelimit_apply(req: &Request, res: &mut Response, tb: *mut ratelimit.TokenBucket, now_ns
+    : u64) -> bool {
+    let _ = req;
+    if (tb == ((0 as usize) as *mut ratelimit.TokenBucket)) {
+        return true;
+    }
+    if (ext_rate_acquire(tb, now_ns)) {
+        return true;
+    }
+    res.status(HTTP_EXT_RATE_LIMITED);
+    ext_json_type(res);
+    res.header("Retry-After", HTTP_EXT_RETRY_AFTER);
+    res.bytes("{\"code\":\"rate_limited\"}");
+    return false;
+}
+
+/// 过载保护：`in_flight >= limit` → 503 JSON `{"code":"overloaded"}` 并返回 false；
+/// limit==0 表示不限制；计数由调用方维护（建议 AtomicI32）。
+pub fn concurrency_guard(res: &mut Response, in_flight: usize, limit: usize) -> bool {
+    if (ext_overloaded(in_flight, limit) == false) {
+        return true;
+    }
+    res.status(HTTP_EXT_OVERLOADED);
+    ext_json_type(res);
+    res.bytes("{\"code\":\"overloaded\"}");
+    return false;
+}
+
+#[test]
+fn test_ext_overload_predicate() -> !void {
+    if (ext_overloaded(0, 1) == false) {
+    } else {
+        return error.http_ext_test_failed;
+    }
+    if (ext_overloaded(1, 1)) {
+    } else {
+        return error.http_ext_test_failed;
+    }
+    if (ext_overloaded(9, 8)) {
+    } else {
+        return error.http_ext_test_failed;
+    }
+    if (ext_overloaded(0, 0) == false) {
+    } else {
+        return error.http_ext_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_ext_rate_limit_metadata() -> !void {
+    if (HTTP_EXT_RATE_LIMITED == 429 and HTTP_EXT_OVERLOADED == 503) {
+    } else {
+        return error.http_ext_test_failed;
+    }
+    if (text.eql(HTTP_EXT_RETRY_AFTER, "1")) {
+    } else {
+        return error.http_ext_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_ext_token_bucket_decision() -> !void {
+    var tb = ratelimit.token_bucket_new(2, 1, 0) catch |e| {
+        return error.http_ext_test_failed;
+    };
+    let b: *mut ratelimit.TokenBucket = (&mut tb) as *mut ratelimit.TokenBucket;
+    if (ext_rate_acquire(b, 0) == false) {
+        return error.http_ext_test_failed;
+    }
+    if (ext_rate_acquire(b, 0) == false) {
+        return error.http_ext_test_failed;
+    }
+    if (ext_rate_acquire(b, 0)) {
+        return error.http_ext_test_failed;
+    }
+    return;
 }
