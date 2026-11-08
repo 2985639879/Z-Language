@@ -1,0 +1,22 @@
+module main;
+
+import std.io;
+
+// M3-19：comptime 块引用外层标量 const（RFC-0004 扩展）。
+const N: usize = 3;
+const M: usize = comptime {
+    N * 2
+};
+const FLAG: bool = comptime {
+    N > 0
+};
+
+fn main() -> i32 {
+    io.print("M=");
+    io.print_int(M as i64);
+    io.println("");
+    io.print("flag=");
+    io.print_bool(FLAG);
+    io.println("");
+    return 0;
+}

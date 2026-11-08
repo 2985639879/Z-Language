@@ -125,6 +125,11 @@ need "CRC32 vector" "crc32=3421780262"
 need "gzip decode" "gzip_ok=true"
 need "zlib decode" "zlib_ok=true"
 need "compress + truncated error" "compress_ok=true"
+need "Arc count" "arc_count=1"
+need "Arc retain count" "arc_retain_count=2"
+need "Arc drop callback" "arc_drop_count=1"
+need "Arc basic ok" "arc_ok=true"
+need "Arc concurrent" "arc_concurrent_ok=true"
 need "final marker" "stdlib_extra_ok"
 
 echo

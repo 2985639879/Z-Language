@@ -110,6 +110,7 @@ pub fn check(
         .impl_decls = std.ArrayList(*const ast.ImplDecl).init(alloc),
         .const_decls = std.StringHashMap(*const ast.ConstDecl).init(alloc),
         .const_order = std.ArrayList(*const ast.ConstDecl).init(alloc),
+        .const_scalars = std.StringHashMap(CtValue).init(alloc),
         .error_set_decls = std.StringHashMap(*const ast.ErrorSetDecl).init(alloc),
         .call_decls = std.AutoHashMap(*const ast.Expr, *const ast.FnDecl).init(alloc),
         .dyn_checked = std.StringHashMap(void).init(alloc),
@@ -296,6 +297,10 @@ const Checker = struct {
     impl_decls: std.ArrayList(*const ast.ImplDecl),
     const_decls: std.StringHashMap(*const ast.ConstDecl),
     const_order: std.ArrayList(*const ast.ConstDecl),
+    /// RFC-0004 M3-19: scalar values of module-level `const`s (int/bool) for
+    /// comptime-block lookup. Only previously checked consts are present
+    /// (source-order / "already defined" policy).
+    const_scalars: std.StringHashMap(CtValue),
     error_set_decls: std.StringHashMap(*const ast.ErrorSetDecl),
     /// Error variant name -> declaring error set (M2-1 forbids cross-set duplicates).
     /// Call expression -> resolved function declaration, for error-set provenance.
@@ -360,6 +365,7 @@ const Checker = struct {
         self.impl_decls.deinit();
         self.const_decls.deinit();
         self.const_order.deinit();
+        self.const_scalars.deinit();
         self.error_set_decls.deinit();
         self.call_decls.deinit();
         self.dyn_checked.deinit();
@@ -571,8 +577,9 @@ const Checker = struct {
     fn isErrorPayloadType(self: *Checker, t: TypeId) bool {
         const ty = self.ctx.get(t);
         return switch (ty) {
-            .bool_, .str => true,
+            .bool_, .str, .char_ => true,
             .int => |i| i.bits == 32 or i.bits == 64,
+            .float => |f| f.bits == 64,
             else => false,
         };
     }
@@ -2157,7 +2164,7 @@ const Checker = struct {
                         const pt = try self.resolveType(pref, v.span);
                         if (pt != types.unknown_type) {
                             if (!self.isErrorPayloadType(pt)) {
-                                try self.errf("E0606", v.span, "error payload type '{s}' is not supported in M3-12; use i32/i64/u32/u64/usize/bool/str (float/char/aggregate payloads are M4)", .{self.describe(pt)});
+                                try self.errf("E0606", v.span, "error payload type '{s}' is not supported in M3-19; use i32/i64/u32/u64/usize/bool/str/f64/char (aggregate payloads are M4)", .{self.describe(pt)});
                             } else {
                                 payload_ty = pt;
                             }
@@ -2565,6 +2572,121 @@ const Checker = struct {
                 ty = vt;
             }
             if (self.prog.consts.getPtr(decl.name)) |ci| ci.ty = ty;
+            // RFC-0004 M3-19: remember scalar module consts for comptime blocks.
+            if (ty != types.unknown_type) {
+                switch (tagOf(self.ctx.get(ty))) {
+                    .bool_, .int, .char_, .float => {
+                        if (self.ctTryConstValue(decl.value)) |cv| try self.const_scalars.put(decl.name, cv);
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+
+    /// Non-diagnostic constant-fold for module-level const initializers: returns
+    /// null when the value is not a compile-time scalar (functions, strings,
+    /// aggregates, forward references, ...).
+    fn ctTryConstValue(self: *Checker, e: *const ast.Expr) ?CtValue {
+        switch (e.*) {
+            .int_lit => |x| {
+                var buf: [128]u8 = undefined;
+                if (x.text.len > buf.len) return null;
+                var n: usize = 0;
+                for (x.text) |ch| {
+                    if (ch == '_') continue;
+                    buf[n] = ch;
+                    n += 1;
+                }
+                const v = std.fmt.parseInt(i128, buf[0..n], 0) catch return null;
+                return .{ .int = v };
+            },
+            .bool_lit => |x| return .{ .boolean = x.value },
+            .char_lit => |x| return .{ .int = @intCast(x.value) },
+            .ident => |x| return self.const_scalars.get(x.name),
+            .unary => |x| {
+                const v = self.ctTryConstValue(x.operand) orelse return null;
+                return switch (x.op) {
+                    .neg => switch (v) {
+                        .int => |n| .{ .int = -n },
+                        else => null,
+                    },
+                    .not => switch (v) {
+                        .boolean => |b| .{ .boolean = !b },
+                        else => null,
+                    },
+                    else => null,
+                };
+            },
+            .binary => |x| {
+                const l = self.ctTryConstValue(x.lhs) orelse return null;
+                if (x.op == .and_ or x.op == .or_) {
+                    if (l != .boolean) return null;
+                    if (x.op == .and_ and !l.boolean) return .{ .boolean = false };
+                    if (x.op == .or_ and l.boolean) return .{ .boolean = true };
+                    const r = self.ctTryConstValue(x.rhs) orelse return null;
+                    if (r != .boolean) return null;
+                    return .{ .boolean = r.boolean };
+                }
+                const r = self.ctTryConstValue(x.rhs) orelse return null;
+                switch (x.op) {
+                    .add, .sub, .mul, .div, .mod => {
+                        if (l != .int or r != .int) return null;
+                        const a = l.int;
+                        const b = r.int;
+                        return switch (x.op) {
+                            .add => blk: {
+                                const o = @addWithOverflow(a, b);
+                                if (o[1] != 0) break :blk null;
+                                break :blk .{ .int = o[0] };
+                            },
+                            .sub => blk: {
+                                const o = @subWithOverflow(a, b);
+                                if (o[1] != 0) break :blk null;
+                                break :blk .{ .int = o[0] };
+                            },
+                            .mul => blk: {
+                                const o = @mulWithOverflow(a, b);
+                                if (o[1] != 0) break :blk null;
+                                break :blk .{ .int = o[0] };
+                            },
+                            .div => blk: {
+                                if (b == 0) break :blk null;
+                                break :blk .{ .int = @divTrunc(a, b) };
+                            },
+                            .mod => blk: {
+                                if (b == 0) break :blk null;
+                                break :blk .{ .int = @rem(a, b) };
+                            },
+                            else => null,
+                        };
+                    },
+                    .eq, .ne => {
+                        if (l != .int or r != .int) return null;
+                        const eq = l.int == r.int;
+                        return .{ .boolean = if (x.op == .eq) eq else !eq };
+                    },
+                    .lt, .le, .gt, .ge => {
+                        if (l != .int or r != .int) return null;
+                        const a = l.int;
+                        const b = r.int;
+                        return .{ .boolean = switch (x.op) {
+                            .lt => a < b,
+                            .le => a <= b,
+                            .gt => a > b,
+                            .ge => a >= b,
+                            else => false,
+                        } };
+                    },
+                    else => return null,
+                }
+            },
+            .comptime_block => {
+                const cv = self.prog.comptime_values.get(e) orelse return null;
+                if (cv.is_bool) return .{ .boolean = cv.bool_value };
+                return .{ .int = cv.int_value };
+            },
+            else => return null,
         }
     }
 
@@ -3548,11 +3670,20 @@ const Checker = struct {
             .bool_lit => |x| return .{ .boolean = x.value },
             .char_lit => |x| return .{ .int = @intCast(x.value) },
             .ident => |x| {
-                const vp = self.ctLookup(env, x.name) orelse {
-                    try self.ctUnsupported(x.span, "identifier is not a compile-time local (comptime function calls are M4)");
+                if (self.ctLookup(env, x.name)) |vp| return vp.value;
+                // RFC-0004 M3-19: fall back to module-level scalar `const`s that
+                // were already checked (source-order "already defined" policy).
+                if (self.const_scalars.get(x.name)) |cv| return cv;
+                if (self.lookupSymbol(x.name) != null) {
+                    try self.ctUnsupported(x.span, "comptime cannot reference runtime locals or function parameters");
                     return error.CtAbort;
-                };
-                return vp.value;
+                }
+                if (self.const_decls.contains(x.name)) {
+                    try self.ctUnsupported(x.span, "outer const is not a compile-time scalar, or is declared later (only previously defined consts are visible)");
+                    return error.CtAbort;
+                }
+                try self.ctUnsupported(x.span, "undefined comptime identifier");
+                return error.CtAbort;
             },
             .unary => |x| {
                 const v = try self.ctEvalExpr(env, x.operand);
@@ -11478,7 +11609,7 @@ test "E0606 no-payload variant cannot bind a payload in match" {
     try expectDiagContains(&diags, "E0606", "no payload");
 }
 
-test "E0606 unsupported error payload type (float)" {
+test "E0606 unsupported error payload type (aggregate)" {
     const parser = @import("parser.zig");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -11486,8 +11617,12 @@ test "E0606 unsupported error payload type (float)" {
     const source =
         \\module main;
         \\
+        \\struct Meta {
+        \\    kind: i32
+        \\}
+        \\
         \\error Bad {
-        \\    ratio: f64
+        \\    detail: Meta
         \\}
         \\
         \\fn main() -> !void {
@@ -11938,4 +12073,237 @@ test "E0202 comptime integer in float context" {
     try expectClean(&parse_diags);
     const diags = try runChecked(&arena, &file);
     try expectCodeCount(&diags, "E0202", 1);
+}
+
+
+// ===========================================================================
+// M3-19: comptime outer consts + f64/char error payloads
+// ===========================================================================
+
+test "positive: comptime block references outer int const" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const BASE: i32 = 10;
+        \\
+        \\const N: usize = comptime {
+        \\    BASE + 5
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(N as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    var value_expr: ?*const ast.Expr = null;
+    for (file.items) |item| switch (item) {
+        .const_decl => |cd| if (std.mem.eql(u8, cd.name, "N")) {
+            value_expr = cd.value;
+        },
+        else => {},
+    };
+    try testing.expectEqual(@as(i128, 15), prog.comptime_values.get(value_expr.?).?.int_value);
+}
+
+test "positive: comptime block references outer bool const" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const FLAG: bool = true;
+        \\
+        \\const OK: bool = comptime {
+        \\    FLAG and (1 < 2)
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_b(OK);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    var value_expr: ?*const ast.Expr = null;
+    for (file.items) |item| switch (item) {
+        .const_decl => |cd| if (std.mem.eql(u8, cd.name, "OK")) {
+            value_expr = cd.value;
+        },
+        else => {},
+    };
+    try testing.expect(prog.comptime_values.get(value_expr.?).?.bool_value);
+}
+
+test "E0512 comptime block cannot reference a function parameter" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn f(param: i32) -> i32 {
+        \\    let x: i32 = comptime {
+        \\        param + 1
+        \\    };
+        \\    return x;
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(f(1) as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0512", 1);
+    try expectDiagContains(&diags, "E0512", "parameter");
+}
+
+test "E0512 comptime block cannot reference a runtime let" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn main() -> !void {
+        \\    let a = 3;
+        \\    let b: i32 = comptime {
+        \\        a + 1
+        \\    };
+        \\    @print_i(b as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0512", 1);
+}
+
+test "E0512 comptime block undefined identifier and forward const" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const A: usize = comptime {
+        \\    B + 1
+        \\};
+        \\
+        \\const B: usize = 2;
+        \\
+        \\fn main() -> !void {
+        \\    let x: i32 = comptime {
+        \\        missing + 1
+        \\    };
+        \\    @print_i(x as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0512", 2);
+}
+
+test "positive: f64 error payload construct and match binding" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error MathError {
+        \\    ratio: f64
+        \\    other
+        \\}
+        \\
+        \\fn fail() -> MathError!void {
+        \\    return error.ratio(1.5);
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    fail() catch |err| {
+        \\        match err {
+        \\            .ratio(r) => {
+        \\                @print_f(r);
+        \\                return;
+        \\            }
+        \\            .other => {
+        \\                return;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "positive: char error payload construct and match binding" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error ParseError {
+        \\    bad: char
+        \\    other
+        \\}
+        \\
+        \\fn fail() -> ParseError!void {
+        \\    return error.bad('x');
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    fail() catch |err| {
+        \\        match err {
+        \\            .bad(c) => {
+        \\                @print_ch(c);
+        \\                return;
+        \\            }
+        \\            .other => {
+        \\                return;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
 }

@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-18）
+# 规范 ↔ 实现对照矩阵（M3-19）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-18**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-19**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -19,12 +19,12 @@
 
 | 验收项 | 命令 | 结果 |
 |---|---|---|
-| 编译器单测 | `zig build test` | **1538 项**，exit 0（19 个 test binary） |
+| 编译器单测 | `zig build test` | **1552 项**，exit 0（19 个 test binary） |
 | 正向端到端 | `sh tests/run.sh` | **32/32**，stdout 与 `.expected` 逐字节一致 |
 | 负向端到端 | `sh tests/run.sh` | **59/59**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
 | 包管理 e2e | `tests/pkg_run.sh`（离线）、`tests/registry/run.sh`（注册表） | 14/14、26/26 |
-| 格式化 | `bash tools/fmt_check.sh` | **204 文件** canonical + 幂等 + format→parse |
+| 格式化 | `bash tools/fmt_check.sh` | **207 文件** canonical + 幂等 + format→parse |
 | 运行时自测 | `runtime/test_zrt*.c` | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533 checks，0 failures（host+musl） |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | PASS（A 行/B 二进制双指标；基线经评审更新） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0；v4 数据见 §8.4 行与 `safety-checks.md` §11–12 |
@@ -52,7 +52,7 @@
 | §5.1–5.2 | 泛型单态化/语法 | ✅ | 泛型函数（M2-2）、泛型 struct/class/enum + 方法（M2-3）、显式类型实参/`@sizeOf(T)`/方法自身类型参数（M2-6）、`comptime N` 值参数与 `[N]T`（M2-19）、泛型 interface/impl + `dyn Container<T>` 实例 vtable（M2-25）；多实例/去重/E0509/E0510；**M3-3 泛型接口约束强制（E0501）：未实现接口/缺失方法/签名不匹配在实例化点报错，多约束逐个检查，checker 331**；未支持：where/关联类型/带参泛型接口约束（M4）、interface 方法自身类型参数 |
 | §5.3 | comptime 求值 | 🟡 | `comptime N: usize` 值参数与 `[N]T` 已实现（RFC-0015）；comptime 块/反射/编译期预算（步数）未实现（值实参仅 usize 字面量、不可推断） |
 | §5.4 | 单态化预算/代码体积门禁 | ✅ | 等价实例化去重（C 层 1 份）；预算 `monomorph_budget`（CLI/`z.pkg`/默认 256）超限 E0510（M2-7）；代码体积门禁 `benchmarks/code_size`（A 行/B 二进制，>5% REVIEW、>10% BLOCK，基线经评审）；ReleaseFast 体积对比未做（M3） |
-| §6.1–6.4 | 错误处理 | ✅ | `!T`/`!void`、逐行 try、catch、match；E0601–E0603；具体错误集 `Set!T` + E0606/E0607/E0608；**M3-11/12 错误 payload（RFC-0003）**：变体 `Name: Type`（i32/i64/u32/u64/usize/bool/str）、`error.Name(v)`、`!void`/`Set!void` 联合携带 16B payload 槽、try/catch 传播保留、match `.variant(binding)`；float/char/聚合 payload M4 E0606；str 为借用视图无所有权 |
+| §6.1–6.4 | 错误处理 | ✅ | `!T`/`!void`、逐行 try、catch、match；E0601–E0603；具体错误集 `Set!T` + E0606/E0607/E0608；**M3-11/12 错误 payload（RFC-0003）**：变体 `Name: Type`（i32/i64/u32/u64/usize/bool/str）、`error.Name(v)`、`!void`/`Set!void` 联合携带 16B payload 槽、try/catch 传播保留、match `.variant(binding)`；**M3-19 payload 扩展 f64/char**；聚合 payload/所有权 M4 E0606；str 为借用视图无所有权 |
 | §6.5 | 块级 try | ✅ | 纯脱糖；块内就地 catch E0602；与逐行 try 产物等价性用例在 `tests/` |
 | §6.6 | 错误收敛分层 | 🟡 | 边界层模式在 examples/std 中示范；自动化检查（L0004 类）未实现 |
 | §7.1–7.2 | 两级引用/FFI 禁令 | 🟡 | 运行时 C 静态链接（等价 A 级）；B 级 FFI 审计门禁未实现（当前无 B 级调用） |
@@ -753,3 +753,15 @@
   coverage gate PASS、code_size PASS、lint 43 文件 0 error/18 warning。
 - 限制：FastCGI 并发 ≤16/无 abort/无流式；doc 行级无搜索/JSON；labels 单 label key-value/无 exemplars；
   采样为启动时设置（无远程动态）。
+
+## 附 47：M3-19（2026-11-08）— comptime 外层 const + payload f64/char + std.refcount（RFC-0036）
+
+- comptime：块内标识符回退外层标量 `const`（int/bool）；引用 let/参数 → E0512；e2e
+  `tests/cases/comptime_outer_const.z`（M=6/flag=true）。
+- payload：允许 f64/char（16B 槽，codegen sizeof memcpy 不变）；e2e `tests/cases/error_payload_ext.z`
+  （f64 ratio→1、char letter=x→2）；聚合 payload 负向 E0606。
+- std.refcount：`Arc<T>` + `arc_new/retain/release/count/data/clone_handle`（SeqCst、drop 回调、
+  并发 spawn 测试、double-release 最佳努力防护）；自测 6、stdlib_extra **74/74**；文档明确 std 层
+  原语，语言级 `shared` 未实现（M4）。
+- 门禁：单测 **1552**、fmt **207 文件**、run.sh **34/34 + 59/59**、专项 e2e 全绿、docs_check PASS、
+  coverage gate PASS、code_size PASS、lint 43 文件 0 error/18 warning。

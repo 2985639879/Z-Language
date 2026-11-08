@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-18）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-19）
 
-- 日期：2026-11-08（M3-18）
+- 日期：2026-11-08（M3-19）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -82,6 +82,7 @@
 | M3-16 | WebSocket 客户端 + 覆盖率门禁（RFC-0033） | ws_client 8/8、coverage gate PASS 81.8%/71.4% |
 | M3-17 | HTTP gzip 解码集成（RFC-0034） | http_gzip 15/15、400/413 语义、gate PASS |
 | M3-18 | FastCGI mpx + doc HTML + OTLP labels/采样（RFC-0035） | fastcgi 12/12、tools 28/28、otlp 21/21 |
+| M3-19 | comptime 外层 const + payload f64/char + std.refcount（RFC-0036） | checker 368、e2e 34/59、stdlib_extra 74/74 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 最终结论：达标
 
@@ -217,7 +218,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   平台矩阵 + edition + z self**；CI 门禁（等价/双模式/算法注册表/lint/高并发/平台/覆盖率/文档）与
   **1534 单测 + 32/32 正向、59/59 负向 e2e + 18 个专项 e2e 脚本**。
 - **仍未实现/未达标（如实）**：
-  1. **§4.1 `shared` 引用计数语义**（Send/Sync 为保守近似，裸指针/借用检查子集）；
+  1. **§4.1 语言级 `shared` 语义**（M3-19 已提供 `std.refcount` Arc 原语：SeqCst retain/release/drop 回调；但 Send/Sync 自动推导、语言级 shared 关键字/所有权转移仍未实现）；
   2. **§5.3 comptime 扩展**（函数调用/反射/数组/代码生成/引用外层常量/break-continue-return M4）；
   3. **§6 错误 payload 聚合类型/所有权/drop 语义**（仅标量+str、16B 槽、借用视图）；
   4. **§9/§10 完整异步 I/O**（io_uring/TLS/HTTP2/流式文件与网络 I/O；C10K 已达成）；
@@ -227,7 +228,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   8. **§17 LSP/DAP/profile/repl/preview**；**§19.1 mock/test 级并行/fuzz 覆盖率引导**；
   9. **§11 UI 运行时**（仅 `.zui` 解析/fmt/dump/emit-z 与主题令牌）；**§10.7 多 label/exemplars/远程动态采样**（单 label key-value 与启动时采样已实现）；
   10. **超范围**：macOS 打包、WASM 后端、官方公共注册表。
-- **门禁现状**：单测 **1538**、e2e **32/32 + 59/59**、fmt **204 文件**、docs_check/code_size/
+- **门禁现状**：单测 **1552**、e2e **32/32 + 59/59**、fmt **207 文件**、docs_check/code_size/
   coverage gate/lint/平台矩阵/算法注册表/高并发/C10K quick/ws_client/http_gzip 等全绿。
 - 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。
 - 复现：`bash tools/docs_check.sh`；`zig build test` / `sh tests/run.sh` / `tools/fmt_check.sh` /

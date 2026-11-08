@@ -20,6 +20,8 @@ import std.serialize;
 import std.i18n;
 import std.config;
 import std.compress;
+import std.refcount;
+import std.sync;
 
 // M2-13 标准库扩展 e2e（RFC-0014）：args/env、文件读写、JSON、编码、集合、时间、随机。
 // 输出确定性（run.sh 3 次对比）；临时路径由 argv 传入。
@@ -66,6 +68,28 @@ fn m314_truncated_gzip_ok() -> bool {
     let _ = r;
     @free(buf as [*]u8, 32);
     return false;
+}
+
+fn rc_drop(p: *mut i64, ctx: *mut u8) -> void {
+    let _ = p;
+    let ap: *mut sync.AtomicI32 = ctx as *mut sync.AtomicI32;
+    let aref: &sync.AtomicI32 = ap as &sync.AtomicI32;
+    let _ = aref.add(1);
+}
+
+fn rc_worker() -> void {
+    let addr = obs_rt.zrt_static_slot_get(15);
+    if (addr == 0) {
+        return;
+    }
+    var a = refcount.arc_from_raw<i64>(addr as *mut u8);
+    var i: usize = 0;
+    while (i < 1000) {
+        a.retain();
+        let _ = a.release();
+        i += 1;
+    }
+    let _ = a.release();
 }
 
 fn main() -> !void {
@@ -1454,6 +1478,53 @@ fn main() -> !void {
     let m314_tr = m314_truncated_gzip_ok();
     io.print("compress_ok=");
     io.print_bool(m314_crc == 0xCBF43926 and m314_gok and m314_zok and m314_tr);
+    io.newline();
+
+    // M3-19 rc e2e：Arc 计数/归零回调/并发 retain-release
+    var rc_dropcnt = sync.new_atomic_i32(0);
+    let rc_ctx: *mut u8 = ((&mut rc_dropcnt) as *mut sync.AtomicI32) as *mut u8;
+    var rc_a = refcount.arc_new<i64>(123, rc_ctx, rc_drop, true) catch |e| {
+        io.println("rc_new_failed");
+        return;
+    };
+    io.print("arc_count=");
+    io.print_int(rc_a.count() as i64);
+    io.newline();
+    rc_a.retain();
+    io.print("arc_retain_count=");
+    io.print_int(rc_a.count() as i64);
+    io.newline();
+    let rc_rel1 = rc_a.release();
+    let rc_rel2 = rc_a.release();
+    let rc_dropn = rc_dropcnt.load();
+    io.print("arc_drop_count=");
+    io.print_int(rc_dropn as i64);
+    io.newline();
+    io.print("arc_ok=");
+    io.print_bool(rc_rel1 == false and rc_rel2 and rc_dropn == 1);
+    io.newline();
+
+    var rc2_dropcnt = sync.new_atomic_i32(0);
+    let rc2_ctx: *mut u8 = ((&mut rc2_dropcnt) as *mut sync.AtomicI32) as *mut u8;
+    var rc_b = refcount.arc_new<i64>(7, rc2_ctx, rc_drop, true) catch |e| {
+        io.println("rc_new_failed");
+        return;
+    };
+    rc_b.retain();
+    rc_b.retain();
+    let rc_addr: u64 = refcount.arc_raw(&rc_b) as u64;
+    let rc_prev = obs_rt.zrt_static_slot_set(15, rc_addr);
+    let _ = rc_prev;
+    scope {
+        spawn rc_worker();
+        spawn rc_worker();
+    }
+    let _ = obs_rt.zrt_static_slot_set(15, 0);
+    let rc_after = rc_b.count();
+    let rc_freed = rc_b.release();
+    let rc2_dropn = rc2_dropcnt.load();
+    io.print("arc_concurrent_ok=");
+    io.print_bool(rc_after == 1 and rc_freed and rc2_dropn == 1);
     io.newline();
 
     io.println("stdlib_extra_ok");

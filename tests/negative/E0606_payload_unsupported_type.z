@@ -1,11 +1,15 @@
 module main;
 
+struct Meta {
+    kind: i32
+}
+
 error CodeError {
-    big: f64
+    detail: Meta
 }
 
 fn f() -> CodeError!i32 {
-    return error.big(1.0);
+    return error.detail;
 }
 
 fn main() -> !void {

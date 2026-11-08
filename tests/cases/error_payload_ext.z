@@ -1,0 +1,61 @@
+module main;
+
+import std.io;
+
+// M3-19：错误 payload 扩展 f64/char（16B 槽内，codegen 按 sizeof memcpy）。
+error Payloads {
+    ratio: f64
+    letter: char
+}
+
+fn fail_ratio() -> Payloads!i32 {
+    return error.ratio(1.5);
+}
+
+fn fail_letter() -> Payloads!i32 {
+    return error.letter('x');
+}
+
+fn ratio_code() -> i32 {
+    let v = fail_ratio() catch |err| {
+        return match err {
+            .ratio(r) => {
+                if (r > 1.0) {
+                    1
+                } else {
+                    -1
+                }
+            }
+            .letter(_c) => {
+                -9
+            }
+        };
+    };
+    return v;
+}
+
+fn letter_code() -> i32 {
+    let v = fail_letter() catch |err| {
+        return match err {
+            .ratio(_r) => {
+                -8
+            }
+            .letter(c) => {
+                io.print_char(c);
+                io.println("");
+                2
+            }
+        };
+    };
+    return v;
+}
+
+fn main() -> i32 {
+    io.print("ratio=");
+    io.print_int(ratio_code() as i64);
+    io.println("");
+    io.print("letter=");
+    io.print_int(letter_code() as i64);
+    io.println("");
+    return 0;
+}
