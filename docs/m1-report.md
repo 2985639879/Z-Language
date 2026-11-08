@@ -678,6 +678,16 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   total 154.978 ms；tests/profile **4/4**（结构稳定、--json、host 运行）。
 - 限制：单次采样/系统噪声；instantiate 暂并 check；无 zig cc 内部细分/火焰图（M4）。
 
+## 4.53 M3-24 CSRF + 自动转义模板（RFC-0041）
+
+- `std/template.z`（新）：`{{name}}` 默认 HTML 转义、`{{{name}}}` 显式 raw、`{{!comment}}`；
+  `template_render/render_vars/escape_html`；未定义变量/cap/64KiB 上限错误；自测 8。
+- `std.http_ext`：CSRF `csrf_token_generate`（HMAC-SHA256(secret, session_id) → 64 hex）+
+  `csrf_token_verify`（常量时间比较）；double-submit cookie/SameSite/secret env 文档。
+- e2e tests/security **8/8**（模板转义 `<script>`、隐藏 _csrf、正确 token 200、错误/缺失 403，
+  3 次稳定）；stdlib_extra 85（+3）；std 39。
+- 限制：模板无控制流/上下文感知转义；CSRF token 确定性、无 nonce/过期/轮换；无 TLS。
+
 ## 5. 已实现 / 未实现（摘要）
 
 **已实现**（有测试/门禁）：完整表达式/语句/声明语法（`;` 语句、block-like、`defer`、`unsafe`、

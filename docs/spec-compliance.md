@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-23）
+# 规范 ↔ 实现对照矩阵（M3-24）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-23**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-24**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -78,7 +78,7 @@
 | §16 | CLI 程序规范 | 🟡 | `z` CLI：`--help/--version`、退出码 0/1/2/3/4 常量、统一诊断渲染；`check/build/run/test/fmt/lint/new/ui/version/pkg/doc/fix/bench/coverage` 可用；`z version` 含 version/edition/toolchain/target/build/commit；**M3-9 `std.config`（TOML 子集/分层/CLI>env>cfg）**；`lsp/dap/profile/repl/self` 未实现；`--help` 本地化未做 |
 | §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/bench/doc/fix/coverage/self/new/ui/version/pkg` 可用；`z fmt` 覆盖 `.ztheme`/`z.pkg`；**M3-10 `z self`；M3-18 `z doc --format html`；M3-23 `z build --timing [--json]` / `z profile`（阶段计时，RFC-0040）**；`lsp/dap/repl/preview` 未实现（M4） |
 | §17.2 | 调试信息/LSP/DAP | 🟡 调试信息已实现 | **M3-1 `z build -g` 输出 DWARF v5**（readelf 校验）；LSP/DAP/profiler/覆盖率/DWARF 值映射 = M4 |
-| §18 | 安全编码指南 | 🟡 | M3-1 std.crypto（SHA-256/HMAC/CSPRNG，标准向量）；**M3-2 §18 Lint L0007 硬编码密钥/L0008 路径遍历/L0009 SQL 拼接（`z lint` 源级、WIP 也可用）+ Secrets 脱敏（std.audit）+ 限流/连接池**；**M3-6 lint L0004/L0005 错误收敛 + crypto SHA-1/HMAC/base64（标准向量）**；TLS/CSRF/完整注入防护未实现（M3） |
+| §18 | 安全编码指南 | 🟡 | M3-1 std.crypto（SHA-256/HMAC/CSPRNG，标准向量）；**M3-2 §18 Lint L0007 硬编码密钥/L0008 路径遍历/L0009 SQL 拼接（`z lint` 源级、WIP 也可用）+ Secrets 脱敏（std.audit）+ 限流/连接池**；**M3-6 lint L0004/L0005；M3-24 CSRF（HMAC-SHA256 token/常量时间校验/double-submit 文档）+ 默认自动转义 HTML 模板（template，显式 raw）**；TLS/完整上下文感知转义/URL-JS-CSS 上下文未实现（M4） |
 | §19.1 | 测试框架 | ✅ | M2-12 `#[test]/#[should_panic]/#[ignore]/#[bench]`、过滤/迭代、断言与属性测试；M2-26 快照；**M3-3 `#[fuzz]`/`#[diff_test]`/fixture hooks（before_each/after_each/before_all/after_all）+ `z test --fuzz/--diff/--seed`，testing e2e 14/14**；**M3-8 并行执行（`z test --parallel/--jobs/--fail-fast`，隔离构建目录，文件级并行、输出有序）**；M3-6 行级覆盖（@L/DA）、M3-7 分支覆盖（@B/@N→BRDA）；mock/test 级并行未实现（M4） |
 | §19.2 | CI 门禁 | 🟡 | 已接入：build、单测、run.sh、fmt、docs、code_size、safety、pkg、http/obs/testing/stdlib_extra/ws/net/fastcgi/otlp/http_ext/tools/lint/frontend/coverage/ratelimit/equiv/dual、runtime 自测（epoll/epoll2/multi/alloc）、算法注册表、lint 零错误、高并发 p99 门禁；**M3-5 try 等价性/双模式/算法注册表/高并发门禁；M3-13 C10K（10k 活连接）runtime quick 自测（2000 并发）接入 CI，10000 全量手动**；mock 门禁未接入 |
 | §20 | 评审流程 | ✅ | ADR-0001..0004、RFC 模板、PR 检查清单在 `docs/`/`adr/`/`rfcs/`；每轮 Lead 统一验证并提交 |
@@ -811,3 +811,15 @@
   runtime_cc 24.142 / program_cc 129.601 / total 154.978；`z profile` → `profile: <path>`。
 - tests/profile **4/4**（6 phase+total、3 次结构稳定、--json 可解析、host 二进制运行）；pipeline +4 单测。
 - 限制：单次采样/系统噪声；instantiate 暂并 check（0）；无 zig cc 内部细分/火焰图（M4）。
+
+## 附 52：M3-24（2026-11-08）— CSRF + 自动转义模板（RFC-0041）
+
+- `std/template.z`：`{{name}}` 默认 HTML 转义（`& < > " '`）、`{{{name}}}` raw、`{{!comment}}`；
+  `template_render/render_vars/escape_html`；未定义变量/cap/64KiB 上限错误；无堆分配；自测 8。
+- `std.http_ext`：`csrf_token_generate`（HMAC-SHA256(secret, session_id) → 64 hex）、
+  `csrf_token_verify`（常量时间比较）；double-submit cookie/SameSite/secret 从 env 文档。
+- e2e tests/security **8/8**（模板转义 `<script>`、隐藏 _csrf、正确 token 200、错误/缺失 403，3 次稳定）；
+  stdlib_extra 85（+3）。
+- 门禁：std 39、run.sh **36/36 + 61/61**、fmt **213 文件**、docs_check PASS、coverage gate PASS、
+  code_size PASS、lint 44 文件 0 error/18 warning。
+- 限制：模板无控制流/上下文感知转义；CSRF token 确定性、无 nonce/过期/轮换；无 TLS。

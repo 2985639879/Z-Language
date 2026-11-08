@@ -1,0 +1,407 @@
+#![unsafe]
+
+//! Z M3-24 标准库：运行时 HTML 模板（规范 §18 安全补齐）。
+//!
+//! * `{{name}}`：查变量并 **HTML 转义**（`& < > " '`）；
+//! * `{{{name}}}`：显式 raw（调用方自行保证安全）；
+//! * `{{!comment}}`：注释（不输出）；
+//! * `template_render(tpl, name, value, out, cap)` / `template_render_vars(tpl, vars, n, ...)`；
+//! * 未定义变量 → `error.undefined_var`；输出超 cap → `error.too_large`；
+//!   模板 > `TEMPLATE_MAX` → `error.too_large`；语法不完整（未闭合 `{{`）→ `error.bad_syntax`。
+//! * `template_escape_html(s, out, cap)` 独立可测（返回逻辑长度，超出 cap 时截断写入）。
+//!
+//! 限制（M4）：无控制流/循环/继承/过滤器/嵌套模板；变量仅单层 name；模板与输出均定长
+//! 缓冲（无堆分配）；不做 URL/JS/CSS 上下文转义（仅 HTML 文本/属性值）。
+
+import std.obs_rt;
+import std.text;
+
+error TemplateError {
+    undefined_var
+    too_large
+    bad_syntax
+}
+
+/// 模板长度上限（防病态模板）。
+pub const TEMPLATE_MAX: usize = 65536;
+
+/// 模板变量（name/value 均为调用方持有的 str 视图）。
+pub struct TemplateVar {
+    name: str
+    value: str
+}
+
+pub fn template_var(name: str, value: str) -> TemplateVar {
+    return TemplateVar { name: name, value: value };
+}
+
+fn tmpl_put(out: *mut u8, cap: usize, pos: usize, b: u8) -> usize {
+    if (pos < cap) {
+        *(out + pos) = b;
+    }
+    return pos + 1;
+}
+
+fn tmpl_put_str(out: *mut u8, cap: usize, pos0: usize, s: str) -> usize {
+    var pos = pos0;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        pos = tmpl_put(out, cap, pos, s[i]);
+        i += 1;
+    }
+    return pos;
+}
+
+fn tmpl_escape_len(s: str) -> usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        let c = s[i];
+        if (c == 38) {
+            n += 5;
+        } else if (c == 60 or c == 62) {
+            n += 4;
+        } else if (c == 34) {
+            n += 6;
+        } else if (c == 39) {
+            n += 6;
+        } else {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+fn tmpl_put_escape(out: *mut u8, cap: usize, pos0: usize, s: str) -> usize {
+    var pos = pos0;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        let c = s[i];
+        if (c == 38) {
+            pos = tmpl_put_str(out, cap, pos, "&amp;");
+        } else if (c == 60) {
+            pos = tmpl_put_str(out, cap, pos, "&lt;");
+        } else if (c == 62) {
+            pos = tmpl_put_str(out, cap, pos, "&gt;");
+        } else if (c == 34) {
+            pos = tmpl_put_str(out, cap, pos, "&quot;");
+        } else if (c == 39) {
+            pos = tmpl_put_str(out, cap, pos, "&#x27;");
+        } else {
+            pos = tmpl_put(out, cap, pos, c);
+        }
+        i += 1;
+    }
+    return pos;
+}
+
+/// HTML 转义写入 out（返回逻辑长度；cap 不足则截断写入但返回完整长度）。
+pub fn template_escape_html(s: str, out: *mut u8, cap: usize) -> usize {
+    return tmpl_put_escape(out, cap, 0, s);
+}
+
+fn tmpl_find_from(hay: str, needle: str, from: usize) -> usize {
+    if (from > @len(hay)) {
+        return @len(hay);
+    }
+    if (text.find(hay[from..], needle)) |rel| {
+        return from + rel;
+    }
+    return @len(hay);
+}
+
+fn tmpl_lookup(vars: *mut TemplateVar, n: usize, name: str) -> ?str {
+    var i: usize = 0;
+    while (i < n) {
+        let v = *(vars + i);
+        if (text.eql(v.name, name)) {
+            return v.value;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn tmpl_emit_var(out: *mut u8, cap: usize, pos: usize, name: str, vars: *mut TemplateVar, n:
+    usize, raw: bool) -> TemplateError!usize {
+    let val = tmpl_lookup(vars, n, name) orelse {
+        return error.undefined_var;
+    };
+    if (raw) {
+        return tmpl_put_str(out, cap, pos, val);
+    }
+    return tmpl_put_escape(out, cap, pos, val);
+}
+
+/// 渲染模板；返回逻辑输出长度（> cap → error.too_large）。
+pub fn template_render_vars(tpl: str, vars: *mut TemplateVar, n: usize, out: *mut u8, cap: usize) -> TemplateError!usize {
+    if (@len(tpl) > TEMPLATE_MAX) {
+        return error.too_large;
+    }
+    var pos: usize = 0;
+    var i: usize = 0;
+    while (i < @len(tpl)) {
+        if (i + 1 < @len(tpl) and tpl[i] == 123 and tpl[i + 1] == 123) {
+            if (i + 2 < @len(tpl) and tpl[i + 2] == 123) {
+                // raw: {{{name}}}
+                let close = tmpl_find_from(tpl, "}}}", i + 3);
+                if (close >= @len(tpl)) {
+                    return error.bad_syntax;
+                }
+                let name = tpl[i + 3..close];
+                pos = tmpl_emit_var(out, cap, pos, name, vars, n, true) catch |e| {
+                    return e;
+                };
+                i = close + 3;
+            } else if (i + 2 < @len(tpl) and tpl[i + 2] == 33) {
+                // comment: {{!comment}}
+                let close = tmpl_find_from(tpl, "}}", i + 3);
+                if (close >= @len(tpl)) {
+                    return error.bad_syntax;
+                }
+                i = close + 2;
+            } else {
+                let close = tmpl_find_from(tpl, "}}", i + 2);
+                if (close >= @len(tpl)) {
+                    return error.bad_syntax;
+                }
+                let name = tpl[i + 2..close];
+                pos = tmpl_emit_var(out, cap, pos, name, vars, n, false) catch |e| {
+                    return e;
+                };
+                i = close + 2;
+            }
+        } else {
+            pos = tmpl_put(out, cap, pos, tpl[i]);
+            i += 1;
+        }
+    }
+    if (pos > cap) {
+        return error.too_large;
+    }
+    return pos;
+}
+
+/// 单变量便捷渲染：`{{name}}` → value（转义）。
+pub fn template_render(tpl: str, name: str, value: str, out: *mut u8, cap: usize) -> TemplateError!usize {
+    var v = TemplateVar { name: name, value: value };
+    return template_render_vars(tpl, (&mut v) as *mut TemplateVar, 1, out, cap);
+}
+
+// ---------------------------------------------------------------------------
+// 自测
+// ---------------------------------------------------------------------------
+
+fn tmpl_view(p: *mut u8, n: usize) -> str {
+    return obs_rt.zrt_str_make(p, n);
+}
+
+fn tmpl_escape_ok(s: str, expect: str) -> bool {
+    let raw = @alloc(256) catch |e| {
+        return false;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = template_escape_html(s, out, 256);
+    let got = tmpl_view(out, n);
+    let ok = text.eql(got, expect) and n == @len(expect);
+    @free(raw, 256);
+    return ok;
+}
+
+#[test]
+fn test_template_escape_html() -> !void {
+    if (tmpl_escape_ok("<script>alert(\"x\") & 'y'",
+        "&lt;script&gt;alert(&quot;x&quot;) &amp; &#x27;y&#x27;")) {
+    } else {
+        return error.template_test_failed;
+    }
+    if (tmpl_escape_ok("plain text", "plain text")) {
+    } else {
+        return error.template_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_template_escaped_var() -> !void {
+    let raw = @alloc(256) catch |e| {
+        return error.template_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = template_render("Hello, {{name}}!", "name", "<b>Z</b>", out, 256) catch |e| {
+        @free(raw, 256);
+        return error.template_test_failed;
+    };
+    if (text.eql(tmpl_view(out, n), "Hello, &lt;b&gt;Z&lt;/b&gt;!")) {
+    } else {
+        @free(raw, 256);
+        return error.template_test_failed;
+    }
+    @free(raw, 256);
+    return;
+}
+
+#[test]
+fn test_template_raw_var() -> !void {
+    let raw = @alloc(256) catch |e| {
+        return error.template_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = template_render("<p>{{{html}}}</p>", "html", "<i>x</i>", out, 256) catch |e| {
+        @free(raw, 256);
+        return error.template_test_failed;
+    };
+    if (text.eql(tmpl_view(out, n), "<p><i>x</i></p>")) {
+    } else {
+        @free(raw, 256);
+        return error.template_test_failed;
+    }
+    @free(raw, 256);
+    return;
+}
+
+#[test]
+fn test_template_comment() -> !void {
+    let raw = @alloc(256) catch |e| {
+        return error.template_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = template_render("a{{!hidden}}b", "unused", "", out, 256) catch |e| {
+        @free(raw, 256);
+        return error.template_test_failed;
+    };
+    if (text.eql(tmpl_view(out, n), "ab")) {
+    } else {
+        @free(raw, 256);
+        return error.template_test_failed;
+    }
+    @free(raw, 256);
+    return;
+}
+
+#[test]
+fn test_template_multiple_vars() -> !void {
+    var vars = [2]TemplateVar{
+        TemplateVar { name: "a", value: "<1>" },
+        TemplateVar { name: "b", value: "two" },
+    };
+    let raw = @alloc(256) catch |e| {
+        return error.template_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = template_render_vars("{{a}}|{{b}}|{{{b}}}", (&mut vars[0]) as *mut TemplateVar, 2,
+        out, 256) catch |e| {
+        @free(raw, 256);
+        return error.template_test_failed;
+    };
+    if (text.eql(tmpl_view(out, n), "&lt;1&gt;|two|two")) {
+    } else {
+        @free(raw, 256);
+        return error.template_test_failed;
+    }
+    @free(raw, 256);
+    return;
+}
+
+#[test]
+fn test_template_undefined_var_error() -> !void {
+    let raw = @alloc(64) catch |e| {
+        return error.template_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    template_render("hi {{missing}}", "name", "x", out, 64) catch |e| {
+        match e {
+            .undefined_var => {
+                @free(raw, 64);
+                return;
+            },
+            .too_large => {
+                return error.template_test_failed;
+            },
+            .bad_syntax => {
+                return error.template_test_failed;
+            },
+        }
+    };
+    @free(raw, 64);
+    return error.template_test_failed;
+}
+
+#[test]
+fn test_template_output_cap_error() -> !void {
+    let raw = @alloc(8) catch |e| {
+        return error.template_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    template_render("{{name}}", "name", "0123456789", out, 8) catch |e| {
+        match e {
+            .too_large => {
+                @free(raw, 8);
+                return;
+            },
+            .undefined_var => {
+                return error.template_test_failed;
+            },
+            .bad_syntax => {
+                return error.template_test_failed;
+            },
+        }
+    };
+    @free(raw, 8);
+    return error.template_test_failed;
+}
+
+#[test]
+fn test_template_bad_syntax_and_limit() -> !void {
+    let raw = @alloc(64) catch |e| {
+        return error.template_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    template_render("open {{name", "name", "x", out, 64) catch |e| {
+        match e {
+            .bad_syntax => {
+            },
+            .undefined_var => {
+                @free(raw, 64);
+                return error.template_test_failed;
+            },
+            .too_large => {
+                @free(raw, 64);
+                return error.template_test_failed;
+            },
+        }
+        0 as usize
+    };
+    // 超长模板
+    let big_raw = @alloc(TEMPLATE_MAX + 1) catch |e| {
+        @free(raw, 64);
+        return error.template_test_failed;
+    };
+    var big: *mut u8 = big_raw as *mut u8;
+    var i: usize = 0;
+    while (i < TEMPLATE_MAX + 1) {
+        *(big + i) = 120;
+        i += 1;
+    }
+    template_render_vars(tmpl_view(big, TEMPLATE_MAX + 1), (0 as usize) as *mut TemplateVar, 0,
+        out, 64) catch |e| {
+        match e {
+            .too_large => {
+                @free(raw, 64);
+                @free(big_raw, TEMPLATE_MAX + 1);
+                return;
+            },
+            .undefined_var => {
+                return error.template_test_failed;
+            },
+            .bad_syntax => {
+                return error.template_test_failed;
+            },
+        }
+        0 as usize
+    };
+    @free(raw, 64);
+    @free(big_raw, TEMPLATE_MAX + 1);
+    return error.template_test_failed;
+}

@@ -1,0 +1,127 @@
+#![unsafe]
+
+module main;
+
+import std.encoding;
+import std.http;
+import std.http_ext;
+import std.io;
+import std.obs_rt;
+import std.template;
+import std.text;
+
+// M3-24 安全 e2e 服务端：
+//   GET  /page?name=...  → 模板转义 {{name}}（<script> 不原样输出）+ 隐藏 CSRF token
+//   POST /submit          → 校验 `_csrf`/`X-CSRF-Token`（HMAC token）；错误 → 403
+// port 0，stdout 打印 PORT=<n>。
+
+const CSRF_SECRET: str = "z-csrf-e2e-secret";
+const SESSION_ID: str = "sess-e2e-1";
+
+fn find_token(body: str) -> ?str {
+    if (text.find(body, "_csrf=")) |at| {
+        let start = at + 6;
+        var end = start;
+        while (end < @len(body) and body[end] != 38) {
+            end += 1;
+        }
+        return body[start..end];
+    }
+    return null;
+}
+
+fn handle(req: &Request, res: &mut Response) -> void {
+    let path = req.path();
+    if (text.eql(req.method(), "GET") and text.eql(path, "/page")) {
+        let qraw = @alloc(256) catch |e| {
+            res.status(500);
+            res.text("oom");
+            return;
+        };
+        var qbuf: *mut u8 = qraw as *mut u8;
+        var name: str = "<none>";
+        if (encoding.query_param_parse(req.query(), "name", qbuf, 256)) |v| {
+            name = v;
+        }
+        let tpl = "<html><body><p>{{name}}</p><form action=\"/submit\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{{token}}}\"><button>go</button></form></body></html>";
+        var vars = [2]template.TemplateVar {
+            template.template_var("name", name), template.template_var("token", ""),
+        };
+        let tokraw = @alloc(128) catch |e| {
+            @free(qraw, 256);
+            res.status(500);
+            res.text("oom");
+            return;
+        };
+        var tokbuf: *mut u8 = tokraw as *mut u8;
+        let tn = http_ext.csrf_token_generate(CSRF_SECRET, SESSION_ID, tokbuf, 128) catch |e| {
+            @free(qraw, 256);
+            @free(tokraw, 128);
+            res.status(500);
+            res.text("csrf_failed");
+            return;
+        };
+        let tok = obs_rt.zrt_str_make(tokbuf, tn);
+        vars[1] = template.template_var("token", tok);
+        let outraw = @alloc(4096) catch |e| {
+            @free(qraw, 256);
+            @free(tokraw, 128);
+            res.status(500);
+            res.text("oom");
+            return;
+        };
+        var out: *mut u8 = outraw as *mut u8;
+        let on = template.template_render_vars(tpl, (&mut vars[0]) as *mut template.TemplateVar,
+            2, out, 4096) catch |e| {
+            @free(qraw, 256);
+            @free(tokraw, 128);
+            @free(outraw, 4096);
+            res.status(500);
+            res.text("render_failed");
+            return;
+        };
+        res.status(200);
+        res.header("Content-Type", "text/html; charset=utf-8");
+        res.header("Set-Cookie", "session=sess-e2e-1; HttpOnly; SameSite=Lax");
+        res.text(obs_rt.zrt_str_make(out, on));
+        @free(qraw, 256);
+        @free(tokraw, 128);
+        @free(outraw, 4096);
+        return;
+    }
+    if (text.eql(req.method(), "POST") and text.eql(path, "/submit")) {
+        var token: str = "";
+        if (req.header("X-CSRF-Token")) |h| {
+            token = h;
+        } else if (find_token(req.body())) |t| {
+            token = t;
+        }
+        if (http_ext.csrf_token_verify(CSRF_SECRET, SESSION_ID, token) == false) {
+            res.status(403);
+            res.header("Content-Type", "application/json");
+            res.text("{\"error\":{\"code\":\"csrf_invalid\"}}");
+            return;
+        }
+        res.status(200);
+        res.header("Content-Type", "application/json");
+        res.text("{\"ok\":true}");
+        return;
+    }
+    res.status(404);
+    res.text("not found");
+}
+
+fn main() -> !void {
+    var srv = new_server("127.0.0.1:0", 4, 64) catch |e| {
+        io.eprintln("security server failed");
+        return;
+    };
+    io.print("PORT=");
+    io.print_int(srv.port() as i64);
+    io.newline();
+    io.flush();
+    srv.run(handle) catch |e| {
+        io.eprintln("security server run failed");
+    };
+    srv.free();
+}

@@ -12,10 +12,17 @@
 //!   `Retry-After: 1`）与 `concurrency_guard`（in-flight 超限 → 503 overloaded）；
 //!   桶/计数由调用方持有（可 null = 不限流）。
 //!
+//! * CSRF（M3-24 §18）：`csrf_token_generate(secret, session_id, out, cap)` 生成
+//!   `HMAC-SHA256(secret, session_id)` 的 64 位 hex token；`csrf_token_verify(...)`
+//!   常量时间比较。推荐 double-submit cookie：cookie 与表单/`X-CSRF-Token` 均携带
+//!   token，服务端校验二者（以及与会话绑定）一致；session cookie 建议
+//!   `HttpOnly; Secure; SameSite=Lax|Strict`，secret 从环境变量读取并定期轮换。
+//!
 //! 限制（M3-1）：无 TLS、无分布式幂等存储（进程重启丢失）、无 radix 路由（M4）、
 //! 幂等缓存无锁（多 worker 并发写需调用方串行化）、错误 JSON 的 details 必须由调用方
 //! 传入合法 JSON 片段。
 
+import std.crypto;
 import std.http;
 import std.ratelimit;
 import std.obs_rt;
@@ -474,6 +481,123 @@ pub fn cors_preflight(res: &mut Response, origin: str, allow_origin: str, method
 // 自测（`z test std`）
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// M3-24：CSRF token（HMAC-SHA256 → hex，常量时间校验）
+// ---------------------------------------------------------------------------
+
+error CsrfError {
+    too_small
+}
+
+/// CSRF token 长度（HMAC-SHA256 的 hex = 32B*2）。
+pub const CSRF_TOKEN_LEN: usize = 64;
+
+/// 生成 CSRF token：`HMAC-SHA256(secret, session_id)` 的 64 位小写 hex 写入 out。
+/// 同一 (secret, session_id) 结果确定 → 可与会话绑定并做 double-submit 校验。
+pub fn csrf_token_generate(secret: str, session_id: str, out: *mut u8, cap: usize) -> CsrfError!usize {
+    if (cap < CSRF_TOKEN_LEN) {
+        return error.too_small;
+    }
+    let n = crypto_hmac_sha256_hex(secret, session_id, out, cap);
+    if (n != CSRF_TOKEN_LEN) {
+        return error.too_small;
+    }
+    return n;
+}
+
+/// 常量时间字节比较（长度不等直接 false，不泄露内容差异）。
+pub fn csrf_constant_time_eq(a: str, b: str) -> bool {
+    if (@len(a) != @len(b)) {
+        return false;
+    }
+    var diff: u32 = 0;
+    var i: usize = 0;
+    while (i < @len(a)) {
+        diff = diff | ((a[i] as u32) ^ (b[i] as u32));
+        i += 1;
+    }
+    return diff == 0;
+}
+
+/// 校验 CSRF token（长度 64 + 常量时间比较；secret/session 不符 → false）。
+pub fn csrf_token_verify(secret: str, session_id: str, token: str) -> bool {
+    if (@len(token) != CSRF_TOKEN_LEN) {
+        return false;
+    }
+    var expected: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let n = crypto_hmac_sha256_hex(secret, session_id, (&mut expected[0]) as *mut u8, 64);
+    if (n != CSRF_TOKEN_LEN) {
+        return false;
+    }
+    let exp = obs_rt.zrt_str_make((&mut expected[0]) as *mut u8, n);
+    return csrf_constant_time_eq(exp, token);
+}
+
 #[test]
 fn test_http_ext_idempotency_cache() -> !void {
     idempotency_clear();
@@ -689,4 +813,102 @@ fn test_ext_token_bucket_decision() -> !void {
         return error.http_ext_test_failed;
     }
     return;
+}
+
+#[test]
+fn test_csrf_token_generate() -> !void {
+    let raw = @alloc(128) catch |e| {
+        return error.http_ext_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = csrf_token_generate("secret-key", "session-1", out, 128) catch |e| {
+        @free(raw, 128);
+        return error.http_ext_test_failed;
+    };
+    if (n != CSRF_TOKEN_LEN) {
+        @free(raw, 128);
+        return error.http_ext_test_failed;
+    }
+    let raw2 = @alloc(128) catch |e| {
+        @free(raw, 128);
+        return error.http_ext_test_failed;
+    };
+    var out2: *mut u8 = raw2 as *mut u8;
+    let t1 = obs_rt.zrt_str_make(out, n);
+    // 确定性：同 secret/session 同 token（另一缓冲避免视图互相覆盖）。
+    let n2 = csrf_token_generate("secret-key", "session-1", out2, 128) catch |e| {
+        @free(raw, 128);
+        @free(raw2, 128);
+        return error.http_ext_test_failed;
+    };
+    let t2 = obs_rt.zrt_str_make(out2, n2);
+    if (csrf_constant_time_eq(t1, t2) == false) {
+        @free(raw, 128);
+        @free(raw2, 128);
+        return error.http_ext_test_failed;
+    }
+    // 不同 session → 不同 token（复用 out2）。
+    let n3 = csrf_token_generate("secret-key", "session-2", out2, 128) catch |e| {
+        @free(raw, 128);
+        @free(raw2, 128);
+        return error.http_ext_test_failed;
+    };
+    let t3 = obs_rt.zrt_str_make(out2, n3);
+    if (csrf_constant_time_eq(t1, t3)) {
+        @free(raw, 128);
+        @free(raw2, 128);
+        return error.http_ext_test_failed;
+    }
+    @free(raw, 128);
+    @free(raw2, 128);
+    return;
+}
+
+#[test]
+fn test_csrf_token_verify() -> !void {
+    let raw = @alloc(128) catch |e| {
+        return error.http_ext_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = csrf_token_generate("s3cr3t", "sess-42", out, 128) catch |e| {
+        @free(raw, 128);
+        return error.http_ext_test_failed;
+    };
+    let tok = obs_rt.zrt_str_make(out, n);
+    if (csrf_token_verify("s3cr3t", "sess-42", tok) == false) {
+        @free(raw, 128);
+        return error.http_ext_test_failed;
+    }
+    if (csrf_token_verify("s3cr3t", "sess-43", tok)) {
+        @free(raw, 128);
+        return error.http_ext_test_failed;
+    }
+    if (csrf_token_verify("other-secret", "sess-42", tok)) {
+        @free(raw, 128);
+        return error.http_ext_test_failed;
+    }
+    if (csrf_token_verify("s3cr3t", "sess-42", "short")) {
+        @free(raw, 128);
+        return error.http_ext_test_failed;
+    }
+    @free(raw, 128);
+    return;
+}
+
+#[test]
+fn test_csrf_cap_and_constant_time_eq() -> !void {
+    let raw = @alloc(8) catch |e| {
+        return error.http_ext_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    csrf_token_generate("k", "s", out, 8) catch |e| {
+        match e {
+            .too_small => {
+                @free(raw, 8);
+                return;
+            },
+        }
+    };
+    @free(raw, 8);
+    return error.http_ext_test_failed;
 }

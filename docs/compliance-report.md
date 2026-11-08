@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-23）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-24）
 
-- 日期：2026-11-08（M3-23）
+- 日期：2026-11-08（M3-24）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -87,6 +87,7 @@
 | M3-21 | 跨目标构建 + fixed-Huffman 编码（RFC-0038） | cross 6/6、stdlib_extra 82/82、ratio 1.8% |
 | M3-22 | comptime 整数数组/查找表（RFC-0039） | parser 145、checker 382、codegen 58、e2e 36/61 |
 | M3-23 | 构建阶段计时（RFC-0040） | profile 4/4、6 phases+total、--json |
+| M3-24 | CSRF + 自动转义模板（RFC-0041） | template 8、csrf 3、security 8/8、stdlib_extra 85 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 最终结论：达标
 

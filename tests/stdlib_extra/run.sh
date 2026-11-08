@@ -134,6 +134,9 @@ need "gzip encode roundtrip" "gzip_encode_ok=true"
 need "zlib encode roundtrip" "zlib_encode_ok=true"
 need "gzip fixed roundtrip" "gzip_fixed_ok=true"
 need "gzip fixed ratio<0.5" "gzip_fixed_ratio_ok=true"
+need "template escape" "template_escape_ok=true"
+need "template render escaped+raw" "template_render_ok=true"
+need "csrf hmac verify" "csrf_ok=true"
 need "final marker" "stdlib_extra_ok"
 
 if python3 -c 'import gzip,sys

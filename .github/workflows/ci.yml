@@ -154,6 +154,9 @@ jobs:
       - name: Build timing / z profile (§17.1)
         run: bash tests/profile/run.sh
 
+      - name: Security: CSRF + auto-escaping template (§18.1.4/18.1.5, loopback)
+        run: bash tests/security/run.sh
+
       - name: Collections hash-map benchmark (§2.2/§14.1)
         run: bash benchmarks/collections/run.sh
 

@@ -20,6 +20,8 @@ import std.serialize;
 import std.i18n;
 import std.config;
 import std.compress;
+import std.template;
+import std.http_ext;
 import std.refcount;
 import std.sync;
 
@@ -1705,6 +1707,59 @@ fn main() -> !void {
     @free(f320_eraw, f320_n * 2);
     @free(f320_draw, f320_n);
     @free(f320_zraw, f320_n * 2);
+
+    // M3-24 安全：模板 HTML 转义/raw + CSRF HMAC 校验
+    let t324_eraw = @alloc(256) catch |e| {
+        io.println("template_alloc_failed");
+        return;
+    };
+    var t324_esc: *mut u8 = t324_eraw as *mut u8;
+    let t324_en = template.template_escape_html("<x> & 'q'", t324_esc, 256);
+    io.print("template_escape_ok=");
+    io.print_bool(text.eql(obs_rt.zrt_str_make(t324_esc, t324_en),
+        "&lt;x&gt; &amp; &#x27;q&#x27;"));
+    io.newline();
+    var t324_vars = [2]template.TemplateVar {
+        template.template_var("name", "<Z>"), template.template_var("raw", "<b>"),
+    };
+    let t324_rraw = @alloc(256) catch |e| {
+        io.println("template_alloc_failed");
+        @free(t324_eraw, 256);
+        return;
+    };
+    var t324_out: *mut u8 = t324_rraw as *mut u8;
+    let t324_rn = template.template_render_vars("Hi {{name}} {{{raw}}}", (&mut t324_vars[0]) as
+        *mut template.TemplateVar, 2, t324_out, 256) catch |e| {
+        io.println("template_render_failed");
+        @free(t324_eraw, 256);
+        @free(t324_rraw, 256);
+        return;
+    };
+    io.print("template_render_ok=");
+    io.print_bool(text.eql(obs_rt.zrt_str_make(t324_out, t324_rn), "Hi &lt;Z&gt; <b>"));
+    io.newline();
+    let t324_traw = @alloc(128) catch |e| {
+        io.println("csrf_alloc_failed");
+        @free(t324_eraw, 256);
+        @free(t324_rraw, 256);
+        return;
+    };
+    var t324_tok: *mut u8 = t324_traw as *mut u8;
+    let t324_tn = http_ext.csrf_token_generate("z-secret", "sess-1", t324_tok, 128) catch |e| {
+        io.println("csrf_generate_failed");
+        @free(t324_eraw, 256);
+        @free(t324_rraw, 256);
+        @free(t324_traw, 128);
+        return;
+    };
+    let t324_t = obs_rt.zrt_str_make(t324_tok, t324_tn);
+    io.print("csrf_ok=");
+    io.print_bool(t324_tn == 64 and http_ext.csrf_token_verify("z-secret", "sess-1", t324_t) and
+        http_ext.csrf_token_verify("z-secret", "sess-2", t324_t) == false);
+    io.newline();
+    @free(t324_eraw, 256);
+    @free(t324_rraw, 256);
+    @free(t324_traw, 128);
 
     io.println("stdlib_extra_ok");
 }
