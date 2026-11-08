@@ -1,7 +1,7 @@
-# Z 语言与工具链（M3-12）
+# Z 语言与工具链（M3-13）
 
 > 设计规范：[`language-spec/Z-Language-Spec-v8.0.md`](language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-12**（M1 = 可运行最小工具链，M2 = 语言/运行时/工具链/生态补齐）
+> 当前里程碑：**M3-13**（M1 = 可运行最小工具链，M2 = 语言/运行时/工具链/生态补齐）
 > 诚实状态矩阵：[`docs/spec-compliance.md`](docs/spec-compliance.md) · 交付报告：[`docs/m1-report.md`](docs/m1-report.md) ·
 > 最终合规结论：[`docs/compliance-report.md`](docs/compliance-report.md) · 文档总索引：[`docs/INDEX.md`](docs/INDEX.md)
 
@@ -60,7 +60,7 @@ zig build test                   # 编译器单元测试（1288 项）
 
 **明确未实现/未达标**（见 [`docs/spec-compliance.md`](docs/spec-compliance.md) 与
 [`docs/compliance-report.md`](docs/compliance-report.md) §5）：§8.4.2 avg/worst 数值目标、
-§10.2 异步 I/O/C10K、TLS/HTTP2/WebSocket 客户端/FastCGI multiplex、registry TLS/漏洞库、
+§10.2 完整异步 I/O（io_uring/TLS/HTTP2）、WebSocket 客户端/FastCGI multiplex、registry TLS/漏洞库、
 覆盖率/mock/并行测试、UI 运行时、JIT/增量、LSP/DAP、Windows GUI/注册表、WASM 后端。
 
 ## 质量门禁（每次提交前全绿）
@@ -77,7 +77,7 @@ zig build test                   # 编译器单元测试（1288 项）
 | 代码体积 | `bash benchmarks/code_size/run.sh` | PASS（>5% REVIEW / >10% BLOCK，基线经评审） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0（方法学 v4；数据见 `docs/safety-checks.md` §12） |
 | 文本搜索 | `bash benchmarks/text_search/run.sh` | exit 0（SIMD/naive/libc 三方一致） |
-| HTTP 基准/探针 | `bash benchmarks/http/run.sh`、`client_many.py` | keep-alive ~5.6k req/s；C10K 探针诚实数据 |
+| HTTP 基准/探针 | `bash benchmarks/http/run.sh`、`client_many.py`、`run_c10k.sh` | keep-alive ~5.6k req/s；**C10K：10k 连接 ×4 req=40000 ok/0 fail，p99 39–46ms** |
 | 文档一致性 | `bash tools/docs_check.sh` | 链接/数字/状态一致（CI 运行） |
 
 ## 仓库结构

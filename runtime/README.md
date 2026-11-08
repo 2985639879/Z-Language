@@ -46,6 +46,15 @@ zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_http_multi.c -I runtime -o /tmp/zrt_http_multi_test && /tmp/zrt_http_multi_test
 # -> zrt http multi tests: 65 checks, 0 failures
 
+# M3-13 capacity self-test (non-blocking client, default quick 2000 connections;
+# ZRT_TEST_C10K=1 runs 10000):
+zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
+    runtime/test_zrt_http_c10k.c -I runtime -o /tmp/zrt_http_c10k_test && /tmp/zrt_http_c10k_test
+# -> c10k: n=2000 connected=2000 ok=2000 ... peak_fd=4007 ... total_ms=298
+# -> zrt http c10k tests: 19 checks, 0 failures
+# ZRT_TEST_C10K=1 /tmp/zrt_http_c10k_test
+# -> c10k: n=10000 connected=10000 ok=10000 ... peak_fd=20007 rss_peak_kb=42248 total_ms=903
+
 # TCP client self-test (M2-21; loopback listener/echo, refused/EOF/timeout):
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_net.c -I runtime -o /tmp/zrt_net_test && /tmp/zrt_net_test
@@ -412,8 +421,9 @@ a plain C function pointer (`Z` `fn (u64, u64, *mut u8) -> i32`).
 - **Parameters** (read in `zrt_http_server_new`, invalid/empty values ignored,
   precedence env > argument > default):
   - `ZRT_HTTP_WORKERS` (1..64) overrides the `workers` argument (default 4);
-  - `ZRT_HTTP_MAX_CONNS` (default 4096) — live-connection limit; extra accepted
-    connections receive a minimal `503` and are closed;
+  - `ZRT_HTTP_MAX_CONNS` (default 65536 since M3-13, clamped 1..1048576) —
+    live-connection limit; extra accepted connections receive a minimal `503`
+    and are closed;
   - `ZRT_HTTP_IDLE_MS` (default 5000, clamped 100..600000) — idle keep-alive
     timeout; mid-request stalls keep the fixed 5 s `ZRT_EP_READ_DEADLINE_NS`.
 - **Streaming API (minimal, §15.2.5)**: `zrt_http_res_stream_begin(res, status,
@@ -474,6 +484,48 @@ reactor threads:
   improved p99 at 500 (11.1→10.1 ms) and 1000 (9.2→5.8 ms) connections with
   4 reactors noisy at 1000 — reported honestly as client/worker-bound, not
   linear scaling.
+
+### M3-13: 10k connection capacity (`ZRT_HTTP_MAX_CONNS`)
+
+M3-13 validates and fixes the runtime for **10,000 simultaneously-live keep-alive
+connections**:
+
+- **Defaults raised (backward compatible)**: `ZRT_HTTP_MAX_CONNS` default
+  `4096 -> 65536`; env clamp now `1..1048576` (was `1..65535`), so 10k works
+  without setting the env. The listen backlog is `8192` (the kernel caps it at
+  `net.core.somaxconn`, 4096 on this host; the non-blocking accept loop keeps
+  up regardless). The bounded request queue maps `queue_cap*8` clamped
+  `512..16384` (was `..4096`), so a 10k-request burst can be queued without
+  honest 503 backpressure.
+- **Resources**: one epoll registration per connection (same fd count: listener
+  + reactor3 + eventfd + N sockets); per-connection state is lazily allocated
+  (`zrt_http_ep_conn` with the parsed-request storage; request/body buffers are
+  freed again when the connection returns idle). The `test_zrt_http_c10k.c`
+  in-process test needs ~2N fds (client + server) and raises
+  `RLIMIT_NOFILE` itself; a real server process needs ~N + small constant.
+- **Idle**: the default keep-alive idle timeout is 5 s. For 10k *idle* live
+  connections set `ZRT_HTTP_IDLE_MS` high (the capacity test uses 60000 ms);
+  this is documented rather than changing the default.
+- **Validated (host + musl static, 19 checks)**: quick default 2000 and manual
+  `ZRT_TEST_C10K=1` 10000 — all non-blocking connects complete, one `GET
+  /hello` per connection returns `200 hello`, `live_conns`/`accepted`/`closed`/
+  `requests` counters line up, 0 queue rejects, 0 server errors, `live_conns`
+  returns to 0 after clients close, no fd leak after graceful stop, single
+  reactor (default). Real full run on this host:
+  `n=10000 connected=10000 ok=10000 failed=0 sent=10000 peak_fd=20007
+  rss_peak_kb=42248 connect_ms=533 send_ms=134 read_ms=232 total_ms=901`
+  (Quick 2000: peak_fd=4007, rss_peak_kb=10308, total_ms=298.)
+- **Tooling cross-check** (`bash benchmarks/http/run_c10k.sh`, tooling's asyncio
+  probe, server `ZRT_HTTP_MAX_CONNS=12000`, workers=4, reactors=1):
+  `ok=10000 fail=0 timeout=0 server_alive=true`; request latency
+  p50 13.25 ms / p95 31.53 ms / p99 45.88 ms; results in
+  `benchmarks/http/c10k.md`. No refused connections, no crash.
+- **Limits**: fd cap (`RLIMIT_NOFILE`) and `net.core.somaxconn` are the outer
+  limits; per-connection memory is ~4 KiB of state at 10k idle connections
+  (measured ~42 MB total RSS for the in-process client+server test);
+  `reactors > 1` is supported (M3-5) but the capacity test uses the default
+  single reactor; no io_uring/TLS/HTTP2. The request queue is still bounded, so
+  more than 16k simultaneous in-flight requests still get honest 503s.
 
 ### Limits
 

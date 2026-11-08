@@ -552,6 +552,19 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   （v1=5 / v2=boom→9 / v3=-1 / v4=0）；run.sh **31/31 + 57/57**；负向 float payload E0606。
 - 限制：16B 槽、无所有权/drop（str 借用视图）、跨 zrt 边界只保留 err、非稳定内部 ABI。
 
+## 4.42 M3-13 真实 C10K（§10.2/§10.6）
+
+- runtime：`ZRT_HTTP_MAX_CONNS` 默认 4096→**65536**、clamp 1..1048576；listen backlog 8192；
+  请求队列上限 16384；新增 `runtime/test_zrt_http_c10k.c`（quick 2000 / `ZRT_TEST_C10K=1` 10000，
+  19 checks：非阻塞建连/GET 200/计数/fd 无泄漏/live_conns 归 0/优雅停止/peak fd/RSS）。
+- 真实数据：runtime 自测 full **10000 connected / 10000 ok / 0 failed**，peak_fd 20007、RSS 42MB、
+  connect 533ms/total 901ms（host+musl，3 次稳定）；asyncio 探针 `benchmarks/http/c10k.py`
+  **10000 连接 ×4 req = 40000 ok / 0 fail / 0 timeout**，connect 2.75s、request 4.56s，
+  p50 18.35ms / p95 25.80ms / **p99 39.42ms**（ReleaseSafe，workers=4/reactors=1/max_conns=12000）；
+  `--quick 2000` 3 次稳定。
+- 限制：loopback；外层上限 RLIMIT_NOFILE/somaxconn；请求队列有限（>16k 同时 in-flight 诚实 503）；
+  CI 只跑 quick（2000），10k 手动；无 io_uring/TLS/HTTP2。
+
 ## 5. 已实现 / 未实现（摘要）
 
 **已实现**（有测试/门禁）：完整表达式/语句/声明语法（`;` 语句、block-like、`defer`、`unsafe`、

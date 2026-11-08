@@ -1533,7 +1533,9 @@ void zrt_sleep_ns(uint64_t ns) {
 #define ZRT_HTTP_QUEUE_MAX 4096u
 #define ZRT_HTTP_ACCEPT_POLL_MS 100
 /* M3-3 parameters (env overrides are read in zrt_http_server_new). */
-#define ZRT_HTTP_MAX_CONNS_DEFAULT 4096
+#define ZRT_HTTP_MAX_CONNS_DEFAULT 65536  /* M3-13: supports 10k live conns */
+#define ZRT_HTTP_MAX_CONNS_MAX 1048576      /* ZRT_HTTP_MAX_CONNS clamp upper */
+#define ZRT_HTTP_BACKLOG 8192u              /* listen(2) backlog (kernel caps at somaxconn) */
 #define ZRT_HTTP_IDLE_MS_DEFAULT 5000
 #define ZRT_HTTP_PENDING_MAX ((size_t)8u * 1024u * 1024u) /* per-conn out queue */
 #define ZRT_HTTP_ENV_IDLE_MIN_MS 100
@@ -1973,7 +1975,7 @@ uint64_t zrt_http_server_new(zstr addr, size_t workers, size_t queue_cap) {
             close(sock);
             continue;
         }
-        if (listen(sock, ZRT_HTTP_QUEUE_MAX) != 0) {
+        if (listen(sock, (int)ZRT_HTTP_BACKLOG) != 0) {
             close(sock);
             continue;
         }
@@ -2081,7 +2083,8 @@ uint64_t zrt_http_server_new(zstr addr, size_t workers, size_t queue_cap) {
     srv->bound_port = listen_port;
     srv->queue_cap = want_queue;
     srv->workers = want_workers;
-    srv->max_conns = zrt_http_env_int("ZRT_HTTP_MAX_CONNS", ZRT_HTTP_MAX_CONNS_DEFAULT, 1, 65535);
+    srv->max_conns = zrt_http_env_int("ZRT_HTTP_MAX_CONNS", ZRT_HTTP_MAX_CONNS_DEFAULT, 1,
+                                      ZRT_HTTP_MAX_CONNS_MAX);
     srv->idle_ms = zrt_http_env_int("ZRT_HTTP_IDLE_MS", ZRT_HTTP_IDLE_MS_DEFAULT,
                                     ZRT_HTTP_ENV_IDLE_MIN_MS, ZRT_HTTP_ENV_IDLE_MAX_MS);
     srv->nreactors = (size_t)zrt_http_env_int("ZRT_HTTP_REACTORS", 1, 1,
@@ -4306,7 +4309,8 @@ int32_t zrt_random_bytes(uint8_t *buf, size_t len) {
 #define ZRT_EPOLL_FALLBACK (-2147483647)
 #define ZRT_EP_MAX_CONNS 4096
 #define ZRT_EP_QUEUE_FLOOR 512
-#define ZRT_EP_QUEUE_MAX 4096
+#define ZRT_EP_QUEUE_MAX 16384 /* M3-13: allows a 10k-request burst */
+                            /* (internal metric = queue_cap*8, clamped here) */
 #define ZRT_EP_EVENTS 256
 #define ZRT_EP_IDLE_NS (5ull * 1000000000ull) /* legacy default, env overrides */
 #define ZRT_EP_WRITE_DEADLINE_NS (5ull * 1000000000ull)

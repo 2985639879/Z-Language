@@ -619,7 +619,13 @@ typedef int (*zrt_http_handler)(uint64_t req, uint64_t res, uint8_t *user);
  *   - ZRT_HTTP_WORKERS    handler worker threads (argument `workers`, default 4,
  *                         clamped to 1..64);
  *   - ZRT_HTTP_MAX_CONNS  live-connection limit of the epoll reactor
- *                         (default 4096; extra accepted connections get 503);
+ *                         (default 65536, clamped 1..1048576; extra accepted
+ *                         connections get 503). M3-13 raised the default from
+ *                         4096 so 10k simultaneously-live connections work out
+ *                         of the box; the listen backlog is 8192 (kernel caps
+ *                         it at net.core.somaxconn) and the bounded request
+ *                         queue maps to queue_cap*8 clamped 512..16384 so a 10k
+ *                         request burst can be queued without 503;
  *   - ZRT_HTTP_IDLE_MS    idle keep-alive timeout in milliseconds (default
  *                         5000, clamped to 100..600000);
  *   - ZRT_HTTP_REACTORS   number of epoll reactor threads (1..8, default 1,

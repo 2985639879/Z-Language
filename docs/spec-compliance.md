@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-12）
+# 规范 ↔ 实现对照矩阵（M3-13）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-12**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-13**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -35,7 +35,7 @@
 
 | § | 主题 | 状态 | 落地位置 / 缺口 |
 |---|---|---|---|
-| §0 | 一句话总览 | 🟡 | 算法优先/显式错误/显式类型与所有权/单态化/dyn/并发 v1/HTTP 已落地；UI 运行时未实现，C10K/异步运行时未达标（已量化，§10） |
+| §0 | 一句话总览 | 🟡 | 算法优先/显式错误/显式类型与所有权/单态化/dyn/并发 v1/HTTP/C10K（10k 活连接已验证）已落地；UI 运行时未实现，TLS/HTTP2/异步 I/O 完整语义仍缺（§10） |
 | §1.1 | 产品目标 1–14 | 🟡 | 1–10 已落地（编译/错误/所有权/泛型/dyn/打包/测试/可观测）；11–14 中 `.zui` 仅解析+emit-z、UI 运行时与版本演进未实现 |
 | §1.2 | 非目标 | ✅ | 构建不携带 JIT/热重载；无 trace GC；无隐式异常 |
 | §2 | 算法优先 | 🟡 | `std/algorithms/registry.md` + SIMD 文本搜索 + 排序（插入/归并/快排）+ 哈希/集合（StrMap/I64Map 线性查找）已注册；算法审查必填项未进 CI |
@@ -62,7 +62,7 @@
 | §8.3 | 编译器自身算法 | 🟡 | lexer 线性扫描（SIMD 快路径未做）、parser 错误恢复、安全检查保留；SSA/寄存器分配/增量编译未实现 |
 | §8.4 | 安全检查消除 | ✅ | 机制完整：BCE/常量索引/切片合并/去重/字面量折叠/值域证明/循环不变式/cold panic/守卫感知 BCE+LICM-lite（M2-14）/常量界·trip-count·%·字段值域（M2-17）/范围下标+checked 加消除（M2-20）/局部固定数组直出（M3-2）；`--stats` 124/121，array/matrix/string/struct/sieve 主函数 0 检查。**方法学 v4 空闲机器复测（M3-7）**：safe vs 手写 C avg **+0.61%**（3 批 +0.79–1.03%）、worst **k_sort +3.20%**（3 批 +2.70–3.54%）、hotspot **+0.18%**（3 批 −0.19–+0.16%）→ **§8.4.2 目标（≤5%/≤8%/≤3%）达标**；早期 +8.24–8.86% 数据为共享机器 CPU 竞争污染（已作废）。消融 `--ablate-checks` 仅研究；详见 safety-checks §12–14 |
 | §9 | 内存优化 | 🟡 | 显式分配器、Arena/FixedBuffer、无隐藏全局分配器；**M3-4 分配计数 API + `benchmarks/alloc` 分配速率门禁（对照基线 +10% 即失败）**；分配速率按 phase 判定（无 per-allocator/无 free 扣减） |
-| §10 | 并发与高并发后端 | 🟡 | 结构化并发/通道/背压/HTTP/可观测/客户端/WS/TCP/FastCGI；M3-2 epoll reactor（1000 并发 keep-alive 全成功、p99 8.6–24.9ms）；**M3-3 非阻塞响应队列/流式最小版；M3-5 多 reactor（ZRT_HTTP_REACTORS 1..8，共享 listener+全局队列+worker 池）与限流过载中间件（429/503）、高并发 p99 门禁**；M3-8 路由算法（哈希 O(1)+分段 O(≤8)，64 路由，无线性遍历）；10k 活 socket 仍未验证（不宣称 C10K）；无 io_uring/TLS/HTTP2 |
+| §10 | 并发与高并发后端 | 🟡 | 结构化并发/通道/背压/HTTP/可观测/客户端/WS/TCP/FastCGI；M3-2 epoll reactor（1000 并发 keep-alive 全成功、p99 8.6–24.9ms）；**M3-3 非阻塞响应队列/流式最小版；M3-5 多 reactor（ZRT_HTTP_REACTORS 1..8，共享 listener+全局队列+worker 池）与限流过载中间件（429/503）、高并发 p99 门禁**；M3-8 路由算法（哈希 O(1)+分段 O(≤8)）；**M3-13 真实 C10K 已验证**：10k 同时存活 keep-alive 连接（runtime 自测 10000/0、asyncio 探针 10000 连接 ×4 req = 40000 ok/0 fail，p99 39–46ms，单 reactor/4 worker，fd=20007、RSS≈42MB）；容量上限=RLIMIT_NOFILE/somaxconn，>16k 同时 in-flight 诚实 503；无 io_uring/TLS/HTTP2 |
 | §11.1 | `.zui` | 🟡 | 解析/`z fmt` 大括号块式/属性顺序/`z ui dump`/`emit-z` 编译期转换；UI 运行时与 Win32 后端未实现 |
 | §11.1.8 | 主题令牌 | 🟡 | `theme/default.ztheme` 语义令牌 + light/dark；`.zui` 内联裸值检查未实现 |
 | §11.2 | 后端 serve HTML/Vue | 🟡 | `std.http` HTTP/1.1 + **M3-3 `std.frontend`：html_file（安全头）/static_dir（安全路径、Content-Type、Cache-Control）/SPA fallback/html_escape/构建期嵌入资源生成器（e2e 17/17）**；模板引擎/Vue-SFC/编译期 embed/Range/ETag/gzip 未实现（M4） |
@@ -80,7 +80,7 @@
 | §17.2 | 调试信息/LSP/DAP | 🟡 调试信息已实现 | **M3-1 `z build -g` 输出 DWARF v5**（readelf 校验）；LSP/DAP/profiler/覆盖率/DWARF 值映射 = M4 |
 | §18 | 安全编码指南 | 🟡 | M3-1 std.crypto（SHA-256/HMAC/CSPRNG，标准向量）；**M3-2 §18 Lint L0007 硬编码密钥/L0008 路径遍历/L0009 SQL 拼接（`z lint` 源级、WIP 也可用）+ Secrets 脱敏（std.audit）+ 限流/连接池**；**M3-6 lint L0004/L0005 错误收敛 + crypto SHA-1/HMAC/base64（标准向量）**；TLS/CSRF/完整注入防护未实现（M3） |
 | §19.1 | 测试框架 | ✅ | M2-12 `#[test]/#[should_panic]/#[ignore]/#[bench]`、过滤/迭代、断言与属性测试；M2-26 快照；**M3-3 `#[fuzz]`/`#[diff_test]`/fixture hooks（before_each/after_each/before_all/after_all）+ `z test --fuzz/--diff/--seed`，testing e2e 14/14**；**M3-8 并行执行（`z test --parallel/--jobs/--fail-fast`，隔离构建目录，文件级并行、输出有序）**；M3-6 行级覆盖（@L/DA）、M3-7 分支覆盖（@B/@N→BRDA）；mock/test 级并行未实现（M4） |
-| §19.2 | CI 门禁 | 🟡 | 已接入：build、单测、run.sh、fmt、docs、code_size、safety、pkg、http/obs/testing/stdlib_extra/ws/net/fastcgi/otlp/http_ext/tools/lint/frontend/coverage/ratelimit/equiv/dual、runtime 自测（epoll/epoll2/multi/alloc）、算法注册表、lint 零错误、高并发 p99 门禁；**M3-5 try 等价性（§19.2.6）、双模式差分（§19.2.9）、算法注册表（§19.2.4）、高并发门禁（§10.6）接入**；C10K（10k 活连接）门禁仍未接入 |
+| §19.2 | CI 门禁 | 🟡 | 已接入：build、单测、run.sh、fmt、docs、code_size、safety、pkg、http/obs/testing/stdlib_extra/ws/net/fastcgi/otlp/http_ext/tools/lint/frontend/coverage/ratelimit/equiv/dual、runtime 自测（epoll/epoll2/multi/alloc）、算法注册表、lint 零错误、高并发 p99 门禁；**M3-5 try 等价性/双模式/算法注册表/高并发门禁；M3-13 C10K（10k 活连接）runtime quick 自测（2000 并发）接入 CI，10000 全量手动**；mock 门禁未接入 |
 | §20 | 评审流程 | ✅ | ADR-0001..0004、RFC 模板、PR 检查清单在 `docs/`/`adr/`/`rfcs/`；每轮 Lead 统一验证并提交 |
 | §21 | 仓库结构 | ✅ | 与规范 §21 对齐（compiler/runtime/std/gui/theme/tests/benchmarks/examples/docs/adr/rfcs） |
 | §22 | PR 检查清单 | 🟡 | 适用条目已可执行（单测/负向/基准/fmt/文档不夸大）；覆盖率/C10K 等条目待能力落地 |
@@ -94,8 +94,8 @@
 1. **§8.4.2 综合开销目标**：检查消除机制完整、主函数 0 检查、hotspot 达标（+0.63%），但
    **avg +8.24%–8.86%（≤5% ✗）、worst k_sieve +37%–41%（≤8% ✗）**；k_sieve 归因为生成 C
    结构/布局而非检查开销（见 §8.4 行与 `safety-checks.md` §11–§12）。
-2. **§10.2 异步 I/O/C10K 门禁**：当前为阻塞 pthread 工作池 + 结构化并发 v1；C10K 未达成
-   （M2-27 探针量化：keepalive 500 并发 4-worker 失败 2310/5000；真实 10k 并存 socket 未验证）。
+2. **§10.2 异步 I/O**：epoll reactor + 多 reactor + 有界队列/worker 池已落地，10k 活连接已验证（M3-13）；
+   仍无 io_uring/TLS/HTTP2，完整异步文件/网络 I/O 未覆盖（M4）。
 3. **§15.2 TLS/HTTP2/WebSocket 客户端/FastCGI multiplex**：未实现（仅 HTTP/1.1 + WS 服务端 + FCGI 响应端）。
 4. **§13.3 供应链**：签名/哈希/锁已实现；TLS registry、私有认证、在线漏洞库、undeprecate 未实现。
 5. **§19.1 覆盖率/mock/并行测试/fuzz/diff_test**：未实现（快照已实现）。
@@ -680,3 +680,14 @@
   （v1=5 / v2=boom→9 / v3=-1 / v4=0）；run.sh **31/31 + 57/57**；全部专项 e2e/门禁不回归。
 - 限制：payload 槽 16B、无所有权/drop、str 生命周期由用户保证；跨 zrt 边界只保留 err；
   多个 fallible 分支共享一个错误槽；非稳定内部 ABI。
+
+## 附 41：M3-13（2026-11-08）— 真实 C10K 验证
+
+- runtime 容量：`ZRT_HTTP_MAX_CONNS` 默认 4096→65536、clamp 1..1048576、listen backlog 8192、
+  请求队列上限 16384；`runtime/test_zrt_http_c10k.c`（19 checks，quick 2000 / full 10000）。
+- 真实数据：runtime full **10000 connected/10000 ok/0 failed**，peak_fd 20007、RSS 42MB、
+  total 901ms（host+musl 3 次稳定）；asyncio 探针 **10000 连接 ×4 req = 40000 ok/0 fail/0 timeout**，
+  connect 2.75s、request 4.56s，p50 18.35ms / p95 25.80ms / **p99 39.42ms**（ReleaseSafe，
+  workers=4/reactors=1/max_conns=12000）；`--quick 2000` 3 次稳定。
+- 限制：loopback；RLIMIT_NOFILE/somaxconn 为外层上限；请求队列有限（>16k 同时 in-flight 诚实 503）；
+  CI 只跑 quick（2000），10k 手动；无 io_uring/TLS/HTTP2。

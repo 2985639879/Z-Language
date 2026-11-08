@@ -50,6 +50,8 @@ jobs:
           /tmp/zrt_http_epoll2
           zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c runtime/test_zrt_http_multi.c -I runtime -o /tmp/zrt_http_multi
           /tmp/zrt_http_multi
+          zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c runtime/test_zrt_http_c10k.c -I runtime -o /tmp/zrt_http_c10k
+          /tmp/zrt_http_c10k
 
       - name: Safety-check elimination stats smoke (§8.4)
         run: |

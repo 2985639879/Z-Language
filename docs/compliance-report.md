@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-12）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-13）
 
-- 日期：2026-11-08（M3-12）
+- 日期：2026-11-08（M3-13）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -76,6 +76,7 @@
 | M3-10 | 哈希表（StrMap/I64Map）+ z self（RFC-0031） | collections 15、z self 13、benchmark 29–117ns/op |
 | M3-11 | 错误 payload（RFC-0003） | parser 136、checker 343、codegen 44、e2e 30/57、payload 42/7/-2/-5/-3 |
 | M3-12 | 错误 payload ABI 收尾（void 联合 + str payload，RFC-0003） | checker 348、codegen 50、e2e 31/57、v1=5/v2=boom/v3=-1/v4=0 |
+| M3-13 | 真实 C10K 验证（M3-13） | runtime 10000/0、探针 40000 ok/0 fail、p99 39.4ms、peak_fd 20007 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 最终结论：达标
 
@@ -123,7 +124,7 @@
 
 | 规范项 | 状态 | 说明 |
 |---|---|---|
-| §10.2 异步 I/O 运行时 + 有界工作线程池 | ⛔ M3（已量化） | 当前 `spawn`=OS 线程；**M2-27 C10K 探针**：close 1000 并发全成功、keepalive 500 并发 4-worker 失败 2310/5000（32-worker 0 失败）、1000 连接批次仍失败 → C10K 未达成，阻塞工作池/无 epoll 的结构限制已诚实记录 |
+| §10.2 异步 I/O 运行时 + 有界工作线程池 | 🟡 | **M3-2 epoll reactor + M3-5 多 reactor + M3-13 真实 C10K**：10k 同时存活 keep-alive 连接已验证（runtime 10000/0、asyncio 探针 10000 连接×4 req=40000 ok/0 fail、p99 39.4ms、peak_fd 20007、RSS≈42MB；quick 2000 进 CI、10k 手动）；仍无 io_uring/TLS/HTTP2，完整异步文件/网络 I/O 为 M4 |
 | §10.1.3 `select` 专用语法/动态通道集合 | ⛔ M3 | 提供 `select2_recv`（显式优先级） |
 | §10.1.3 无界通道 | ⛔ 规范禁止默认 | 仅提供有界通道 |
 | §10.4.2 高并发 QPS/P99 门禁 | ⛔ M3 | 待异步运行时 |
@@ -146,7 +147,7 @@
 | 规范项 | 状态 | 说明 |
 |---|---|---|
 | §19.1 快照/mock/覆盖率/并行测试/`#[fuzz]`/`#[diff_test]` | 🟡 快照已实现 | **M2-26 `test_snapshot`（tests/snapshots + Z_UPDATE_SNAPSHOTS，e2e 11/11）**；mock/覆盖率/并行/fuzz/diff_test = M3 |
-| §19.2 门禁 9–24 | 🟡 部分 | 已接入 e2e/专项/包管理/格式化/代码体积/安全/运行时/文档一致性门禁；C10K、覆盖率等依赖 M3 能力的门禁未接入 |
+| §19.2 门禁 9–24 | 🟡 部分 | 已接入 e2e/专项/包管理/格式化/代码体积/安全/运行时/文档一致性/等价/双模式/注册表/lint/高并发/平台矩阵/C10K(runtime quick)门禁；mock、覆盖率阈值等未接入 |
 | §17 LSP/DAP/doc 生成/覆盖率工具 | ⛔ 超范围（M4） | 未实现 |
 | §11.1 UI 运行时 / §11.2 Vue-SFC/HTML 模板/XSS 自动转义 | 🟡/⛔ | `.zui` 编译期转换已实现；无头 UI 运行时/模板引擎/XSS 自动转义 ⛔ M3 |
 | §10.7 审计合规存储/脱敏策略框架 | ⛔ M3 | 仅 `audit` helper 与文档约定 |
@@ -161,7 +162,7 @@
 | LSP / DAP / IDE 插件 | ⛔ 超范围 |
 | 公共注册表/官方包仓库 | ⛔ 超范围 |
 | WebAssembly 后端 | ⛔ 超范围 |
-| 正式性能认证（C10K/P99 门禁、OTLP 指标认证） | ⛔ M3 |
+| 正式性能认证（P99 门禁、OTLP 指标认证） | 🟡 | C10K quick 自测进 CI，10k 全量手动；OTLP 指标认证未做 |
 
 ## 6. 风险与后续（M2→M3 路线）
 
@@ -212,7 +213,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   1. **§5.3 comptime 块/反射/求值预算**（仅 `comptime` 值参数）；
   2. **§6 错误 payload 的 float/char/聚合类型与所有权/drop 语义**（RFC-0003 已实现标量+str payload、void 联合带槽；上述限制 M4）；
   3. **§4.1 `shared` 引用计数**（Send/Sync 为保守近似）；
-  4. **§10.2 真实 10k 活连接 C10K 未验证**（1000 并发 keep-alive 0 fail；客户端/资源限制）；
+  4. **§10.2 完整异步 I/O**：10k 活连接 C10K 已验证（M3-13），但 io_uring/TLS/HTTP2/完整异步文件网络 I/O 未实现；
   5. **§15.2 TLS/HTTP2/WebSocket 客户端/分片/deflate/FastCGI multiplex**；
   6. **§11 UI 运行时**（仅 `.zui` 解析/fmt/dump/emit-z 与主题令牌）；
   7. **§12 JIT/增量/热重载**（规范 M4 目标）；

@@ -6,7 +6,7 @@
     "review_pct": 5.0,
     "secondary_metric": "binary_bytes"
   },
-  "generated_at": "2026-11-08T13:19:18Z",
+  "generated_at": "2026-11-08T13:32:15Z",
   "optimize": "ReleaseSafe",
   "platform": "Linux 6.12.90+deb13-amd64 (x86_64)",
   "programs": {
@@ -22,7 +22,7 @@
       }
     },
     "g_baseline": {
-      "binary_bytes": 1707336,
+      "binary_bytes": 1707344,
       "c_bytes": 4060,
       "c_lines": 152,
       "monomorph": {
