@@ -1,0 +1,12 @@
+module main;
+
+error CodeError {
+    bad: i32
+}
+
+fn f() -> CodeError!i32 {
+    return error.bad;
+}
+
+fn main() -> !void {
+}

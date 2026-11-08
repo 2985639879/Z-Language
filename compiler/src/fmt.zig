@@ -168,6 +168,9 @@ const BraceKind = enum {
 
 const BraceFrame = struct {
     kind: BraceKind,
+    /// True for the body of an `error Set { ... }` declaration: payload
+    /// variants (`variant: Type`) are type annotations, not expressions.
+    error_set: bool = false,
     /// Closing this frame ends a statement/declaration (block-like statements
     /// and declarations) instead of continuing an expression.
     is_stmt: bool,
@@ -234,6 +237,9 @@ const Formatter = struct {
 
     prev: ?token.Tag = null,
     prev_prev: ?token.Tag = null,
+    /// Inside an error-set variant payload (`variant: Type ...`): `<` is a
+    /// type argument opener and a newline right after `:` is trivia.
+    in_member_type: bool = false,
     prev_unary: bool = false,
     /// The previous token was a *type prefix* sigil (`?T`, `!T`) rather than an
     /// expression unary operator: those hug whatever follows (`?*T`, `![]u8`).
@@ -424,6 +430,7 @@ const Formatter = struct {
         self.at_stmt_start = true;
         self.pending_else_stmt = false;
         self.pending_catch_stmt = false;
+        self.in_member_type = false;
     }
 
     fn resetForNextMatchArm(self: *Formatter) void {
@@ -592,6 +599,14 @@ const Formatter = struct {
     fn emitExprToken(self: *Formatter, t: token.Token, i: usize) !void {
         const stmt_start = self.at_stmt_start;
         switch (t.tag) {
+            .colon => {
+                try self.emitToken(t, false);
+                if (self.topKind() == .decl_body) {
+                    if (self.topFrame()) |frame| {
+                        if (frame.error_set) self.in_member_type = true;
+                    }
+                }
+            },
             .l_paren => {
                 try self.emitToken(t, false);
                 self.paren_depth += 1;
@@ -610,7 +625,7 @@ const Formatter = struct {
                 if (self.line_first_tag == .hash and self.bracket_depth == 0) try self.endLine();
             },
             .lt => {
-                const generic = self.angle_depth > 0 or angleRole(self.toks, i) == .generic;
+                const generic = self.angle_depth > 0 or angleRole(self.toks, i) == .generic or self.in_member_type;
                 if (generic) self.angle_depth += 1;
                 try self.emitToken(t, false);
             },
@@ -782,6 +797,13 @@ const Formatter = struct {
         // Newlines are pure layout trivia inside `()`, `[]`, `<>`.
         if (self.paren_depth + self.bracket_depth + self.angle_depth > 0) return;
         const top = self.topKind();
+        // `variant:\n    Type` in an error-set payload: the newline is trivia
+        // between the colon and its payload type, not a member separator.
+        if (top != null and top.? == .decl_body and self.in_member_type and
+            self.prev != null and self.prev.? == .colon)
+        {
+            return;
+        }
         // Declaration members and match arms are separated by newlines.
         if (top != null and (top.? == .decl_body or top.? == .match_body)) {
             try self.endLine();
@@ -1074,6 +1096,27 @@ const Formatter = struct {
         };
     }
 
+    /// Previous non-trivia token index before `from` (newlines/comments skipped).
+    fn prevSigIndexBack(toks: []const token.Token, from: usize) ?usize {
+        var j = from;
+        while (j > 0) {
+            j -= 1;
+            switch (toks[j].tag) {
+                .newline, .line_comment, .doc_comment, .block_comment => continue,
+                else => return j,
+            }
+        }
+        return null;
+    }
+
+    /// True when the `{` at token `i` opens an `error Set { ... }` body.
+    fn isErrorSetBrace(self: *Formatter, i: usize) bool {
+        const set_idx = prevSigIndexBack(self.toks, i) orelse return false;
+        if (self.toks[set_idx].tag != .ident or set_idx == 0) return false;
+        const err_idx = prevSigIndexBack(self.toks, set_idx) orelse return false;
+        return self.toks[err_idx].tag == .ident and std.mem.eql(u8, self.toks[err_idx].text, "error");
+    }
+
     fn handleOpenBrace(self: *Formatter, i: usize) !usize {
         const top_ctor: ?CtorKind = if (self.pending.items.len > 0)
             self.pending.items[self.pending.items.len - 1].kind
@@ -1164,7 +1207,8 @@ const Formatter = struct {
         }
 
         // Ordinary block / declaration body / match body.
-        const frame = self.takeConstructFrame();
+        var frame = self.takeConstructFrame();
+        if (frame.kind == .decl_body and self.isErrorSetBrace(i)) frame.error_set = true;
         self.brace_no_space = false;
         try self.emitToken(self.toks[i], false);
         try self.endLine();
@@ -2872,4 +2916,113 @@ test "fmt: repository theme/default.ztheme and z.pkg are canonical" {
     const pkg_src = try std.fs.cwd().readFileAlloc(a, "z.pkg", 4 * 1024 * 1024);
     const pkg_out = try formatSource(a, "z.pkg", pkg_src);
     try testing.expectEqualStrings(pkg_src, pkg_out);
+}
+
+// ---------------------------------------------------------------------------
+// RFC-0003 error payload formatting (M3-11)
+// ---------------------------------------------------------------------------
+
+test "fmt: error-set payload colon gets one space and joins multi-line payloads" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\error FileError {
+        \\    not_found:i32
+        \\    invalid_path :
+        \\        str
+        \\    huge:   u64
+        \\}
+        \\
+    ;
+    const out = try formatSource(a, "payload.z", src);
+    const expected =
+        \\error FileError {
+        \\    not_found: i32
+        \\    invalid_path: str
+        \\    huge: u64
+        \\}
+        \\
+    ;
+    try testing.expectEqualStrings(expected, out);
+    try testing.expectEqualStrings(out, try formatSource(a, "payload.z", out));
+}
+
+test "fmt: error-set payload pointer/array/optional/function types" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\error E {
+        \\    a:*mut u8
+        \\    b:  [4]i32
+        \\    c :?i32
+        \\    d:fn (i32)->i32
+        \\}
+        \\
+    ;
+    const out = try formatSource(a, "payload2.z", src);
+    const expected =
+        \\error E {
+        \\    a: *mut u8
+        \\    b: [4]i32
+        \\    c: ?i32
+        \\    d: fn (i32) -> i32
+        \\}
+        \\
+    ;
+    try testing.expectEqualStrings(expected, out);
+    try testing.expectEqualStrings(out, try formatSource(a, "payload2.z", out));
+}
+
+test "fmt: error-set generic payload keeps type-argument adjacency" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\error E {
+        \\    values: Vec < Json >
+        \\    pair: Pair<i32,   i64>
+        \\    last: Box<Json>
+        \\}
+        \\
+    ;
+    const out = try formatSource(a, "payload3.z", src);
+    const expected =
+        \\error E {
+        \\    values: Vec<Json>
+        \\    pair: Pair<i32, i64>
+        \\    last: Box<Json>
+        \\}
+        \\
+    ;
+    try testing.expectEqualStrings(expected, out);
+    try testing.expectEqualStrings(out, try formatSource(a, "payload3.z", out));
+}
+
+test "fmt: error-set payload comments and mixed variants are preserved" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\pub error ConfigError {
+        \\    missing_key
+        \\    bad_value: i32 // payload comment
+        \\    // standalone comment
+        \\    other: bool
+        \\}
+        \\
+    ;
+    const out = try formatSource(a, "payload4.z", src);
+    const expected =
+        \\pub error ConfigError {
+        \\    missing_key
+        \\    bad_value: i32 // payload comment
+        \\    // standalone comment
+        \\    other: bool
+        \\}
+        \\
+    ;
+    try testing.expectEqualStrings(expected, out);
+    try testing.expectEqualStrings(out, try formatSource(a, "payload4.z", out));
 }

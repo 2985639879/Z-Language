@@ -343,6 +343,10 @@ pub const ErrorSetInfo = struct {
         for (self.variants) |v| if (std.mem.eql(u8, v.name, variant)) return v.code;
         return null;
     }
+    pub fn variantOf(self: *const ErrorSetInfo, variant: []const u8) ?*const ErrorVariantInfo {
+        for (self.variants) |*v| if (std.mem.eql(u8, v.name, variant)) return v;
+        return null;
+    }
 };
 
 pub const ConstInfo = struct {

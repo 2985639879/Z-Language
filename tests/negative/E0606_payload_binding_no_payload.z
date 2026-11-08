@@ -1,0 +1,23 @@
+module main;
+
+error CodeError {
+    plain
+}
+
+fn f(which: i32) -> CodeError!i32 {
+    if (which == 1) {
+        return error.plain;
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    let v = f(1) catch |err| {
+        return match err {
+            .plain(code) => {
+                code
+            }
+        };
+    };
+    return v;
+}

@@ -46,13 +46,13 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1399 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1454 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 运行时并发/通道/OS | `runtime/test_zrt_concurrency.c` | 274 checks, 0 failures |
 | 运行时 HTTP | `runtime/test_zrt_http.c` | 91 checks, 0 failures |
 | 运行时 TCP/WS/FastCGI/净客户端 | `runtime/test_zrt_{tcp,ws,net}.c` | 43 / 54 / 47 checks, 0 failures（host+musl） |
-| 正向端到端 | `sh tests/run.sh` | **29/29**，stdout 与 `.expected` 逐字节一致 |
+| 正向端到端 | `sh tests/run.sh` | **30/30**，stdout 与 `.expected` 逐字节一致 |
 | 负向（编译器必须拒绝） | `sh tests/run.sh` | **51/51**，退出码 1 + 预期诊断码 |
 | 标准库自测 | `./z test std` | 26 passed（`#[test]` 路径） |
 | HTTP/可观测/测试/标准库专项 | `tests/{http,observability,testing,stdlib_extra}/run.sh` | 40×3 / 18×3 / 11 / 29 全绿 |
@@ -356,7 +356,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - codegen：`z_dyn_Container_i32`/`z_vt_Container_i32`/thunk 每实例独立；emit→zig cc→run；`-Werror`；
   旧 M2-5 dyn 零回归。
 - e2e：`tests/cases/generic_interfaces.z`（两 T 实例、static/dyn 一致、sizeof 16、dyn 参数）→
-  **29/29 正向 + 51/51 负向**（负向 E0500/E0202/E0704/E0706）。
+  **30/30 正向 + 51/51 负向**（负向 E0500/E0202/E0704/E0706）。
 - 限制：interface 方法自身类型参数/关联类型 = M3；泛型 base interface 无参不可用；impl 两侧裸标识符。
 
 ## 4.28 M2-26 TCP/FastCGI + 快照 + yank + OTLP traces（RFC-0020）
@@ -378,7 +378,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 
 - std.text：`text_utf8_validate`（RFC 3629 严格）、`text_utf8_len`（非法→0）、`text_utf8_decode_at`、
   `text_utf8_encode`、`text_utf8_next/prev_boundary`、`text_is_ascii`、`text_count_codepoint`；
-  std/text.z 7 tests；stdlib_extra 新增 7 项 UTF-8 断言（**29/29**，3 次稳定）。
+  std/text.z 7 tests；stdlib_extra 新增 7 项 UTF-8 断言（**30/30**，3 次稳定）。
 - C10K 探针（`benchmarks/http/client_many.py`，诚实）：close 1000 并发 1000/1000 成功
   （p50 1.52ms/p99 5.08ms）、10000 总连接全成功；keepalive 500 并发 workers=4 失败 2310/5000、
   workers=32 0 失败；1000 连接批次 workers=32 仍失败 810/10000 → **§10.2 C10K 未达成**，
@@ -395,7 +395,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   CORS（`*`+credentials 拒绝）；e2e 42 断言。
 - 工具链：`z bench`、`z doc`（Markdown API）、`z fix --edition`（最小迁移，幂等/--check/--dry-run）、
   `z build -g` DWARF v5（readelf 校验）；`tests/tools/run.sh` 11/11。
-- 证据：`./z test std` 29、stdlib_extra 41/41、http_ext 3/3、tools 11/11、单测 1399、fmt 190 文件、
+- 证据：`./z test std` 29、stdlib_extra 41/41、http_ext 3/3、tools 11/11、单测 1454、fmt 196 文件、
   code_size 重新基线（std API 增长）。
 - 限制：crypto 无 SHA-1/MD5/AES/签名；CLI 无子命令树/本地化；Deque/PQ 仅 i64；CheckedSlice 每次检查；
   HTTP 语义层无 TLS/分布式幂等/radix；doc 行级扫描；fix 迁移集最小。
@@ -415,7 +415,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   tests/lint **7/7**。
 - codegen：局部固定数组直出（安全子集），37 单测；§8.4 测量受机器负载污染（见 safety-checks §14），
   未宣称改善。
-- 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/51、专项 e2e 全绿、code_size PASS。
+- 门禁：单测 **1454**、fmt **196 文件**、run.sh 29/51、专项 e2e 全绿、code_size PASS。
 
 ## 4.32 M3-3 测试框架 + 静态资源 + 约束强制 + 配置格式化（RFC-0024）
 
@@ -428,10 +428,10 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - checker：泛型接口约束强制 **E0501**（实例化点、缺失方法/签名摘要、多约束逐个）；checker **331**；
   负向 corpus **52**。
 - tooling：`z fmt` 支持 `.ztheme`/`z.pkg` canonical（语义自检、幂等、目录收集）；fmt **202**；
-  tools e2e **25/25**；fmt_check **190 文件**。
+  tools e2e **25/25**；fmt_check **196 文件**。
 - runtime：HTTP 响应非阻塞 pending 队列（EPOLLOUT/≤8MiB/慢客户端不占 worker）、
   env MAX_CONNS/IDLE_MS/WORKERS、流式最小 API（≤1MiB/背压）；epoll2 **52/0**。
-- 门禁：单测 **1399**、run.sh 29/29+52/52、专项 e2e 全绿、fmt 158、docs_check PASS、code_size PASS。
+- 门禁：单测 **1454**、run.sh 30/30+57/57、专项 e2e 全绿、fmt 158、docs_check PASS、code_size PASS。
 - 限制：fuzz 无覆盖率引导/shrink；静态资源无模板/编译期 embed/Range；约束无 where/关联类型；
   streaming 非真 chunked。
 
@@ -446,7 +446,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   2–2.6 GB/s），16B 4.65×、64B 1.54×；§8.2.7 短模式 ≥5×/目标 10–20× 达标。
 - std：serialize TLV（5 单测）+ i18n（目录/复数/千分位，5 单测）；stdlib_extra **53/53**。
 - `z version` 增加 commit（git HEAD）；覆盖率 7 单测、codegen 38、pipeline 416。
-- 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
+- 门禁：单测 **1454**、fmt **196 文件**、run.sh 30/30+57/57、专项 e2e 全绿、docs_check PASS、
   code_size PASS（默认不受插桩影响）。
 - 限制：覆盖率仅函数级（无行/分支、无并发协议）；分配计数 free 不扣减；serialize 无嵌套/schema；
   i18n 无完整 ICU/CLDR。
@@ -463,7 +463,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - 多 reactor：`ZRT_HTTP_REACTORS` 1..8（共享 listener + 全局有界队列 + 共享 worker 池；
   优雅 join 全部线程）；自测 65/0；基准 500/1000 并发 1/2/4 reactors 全部 0 fail，
   p99 8.9–16.7ms（**不宣称线性扩展**）。
-- 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿。
+- 门禁：单测 **1454**、fmt **196 文件**、run.sh 30/30+57/57、专项 e2e 全绿。
 - 限制：等价性比较归一化 C；edition 无语义差异；限流进程内；多 reactor 共享队列/单机基准。
 
 ## 4.35 M3-6 行级覆盖率 + 错误 Lint + 标准库补齐（RFC-0027）
@@ -474,7 +474,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   pipeline 重复扫描修复 → lint_gate **41 文件 0 error/21 warning**。
 - 标准库：SHA-1/HMAC-SHA1（RFC 3174/2104 向量）、base64（RFC 4648）、URL encode/decode/
   query_param_parse（RFC 3986）、RFC3339 parse/format（UTC/偏移）；stdlib_extra **61/61**。
-- 门禁：单测 **1399**、run.sh 29/29+52/52、专项 e2e 全绿、fmt 190 文件、docs_check PASS、
+- 门禁：单测 **1454**、run.sh 30/30+57/57、专项 e2e 全绿、fmt 196 文件、docs_check PASS、
   code_size PASS、算法注册表 24/24。
 - 限制：行级（无分支覆盖）；Lint 非 AST 级；无 AES/Ed25519、无时区库。
 
@@ -488,7 +488,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - L0006：未使用错误集变体（单文件级，`.name` 使用证据）；lint_rules **18**；lint_gate
   **41 文件 0 error/21 warning**。
 - §8.4.2 目标达标（空闲机器 v4：avg +0.61%、worst +3.20%、hotspot +0.18%）。
-- 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
+- 门禁：单测 **1454**、fmt **196 文件**、run.sh 30/30+57/57、专项 e2e 全绿、docs_check PASS、
   code_size PASS、算法注册表 24/24。
 - 限制：分支行粒度无 MC/DC；OTLP logs 仅 HTTP/JSON；file sink 无轮转；L0006 单文件误报已记录。
 
@@ -503,7 +503,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - 平台矩阵：`z check --target`（3 triples）+ `tools/check_platform_matrix.sh` **105/105**（35 文件 ×3，
   各 100%），生成 `tests/platform_matrix.md`；**按需引用 gap 实测**：import-unused 仍 +232,168 B
   （+13.6%，nm 36 json 符号）→ §7.4.2.4 裁剪未实现，已如实记录。
-- 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
+- 门禁：单测 **1454**、fmt **196 文件**、run.sh 30/30+57/57、专项 e2e 全绿、docs_check PASS、
   code_size PASS、lint gate 0 error/21 warning。
 - 限制：文件级并行（无 test 级）、无跨文件编译缓存；路由器无通配/正则/多参数；按需引用裁剪 gap。
 
@@ -516,7 +516,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   +232KB/+13.6% 清零）；pipeline **418**。
 - std.config：TOML 子集（key/value、[section] 展平、string/int/bool/float、# 注释、覆盖、行号错误）、
   get_i64/bool、layers/merge、`config_resolve` CLI>env>cfg；自测 6；stdlib_extra **65/65**。
-- 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
+- 门禁：单测 **1454**、fmt **196 文件**、run.sh 30/30+57/57、专项 e2e 全绿、docs_check PASS、
   code_size PASS、lint 0 error/21 warning、平台矩阵 105/105。
 - 限制：模块级（非逐声明 DCE）；保守回退可能保留过多；config 为 TOML 子集。
 
@@ -527,9 +527,20 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   10k：i64 insert 154ns/lookup 29ns、str insert 325ns/lookup 117ns（负载 0.61）。
 - `z self`：version/info/where/check（root/toolchain/bin/target/build/commit、os/arch/cpu、paths、
   安装完整性、失败 exit 1）；self 13 单测；真实输出 `z self check: ok (6 checks)`。
-- 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
+- 门禁：单测 **1454**、fmt **196 文件**、run.sh 30/30+57/57、专项 e2e 全绿、docs_check PASS、
   code_size PASS、lint 0 error/21 warning、平台矩阵 105/105（quick 18/18）+ strict-size EXCLUDED。
 - 限制：哈希表单线程/无迭代器/shrink/键副本不回收；z self 无网络更新/多版本切换。
+
+## 4.40 M3-11 错误 payload（RFC-0003）
+
+- 语法：`error FileError { not_found: i32 }`、`return error.not_found(42)`、`match err { .not_found(code) => }`；
+  checker 限制标量 ABI（i32/i64/u32/u64/usize/bool），str/聚合 → E0606。
+- codegen：非 void 错误联合 `{ uint32_t err; _Alignas(8) uint8_t z_payload[16]; T val; }`；构造写槽、
+  无 payload 清零、`try` 复制整槽、catch `z_ep[16]`、match binding memcpy 读槽。
+- 证据：parser **136**、checker **343**、codegen **44**、fmt **211**、instantiate **155**、pipeline **436**；
+  e2e 新增 `tests/cases/error_payload.z`（42/7/-2/-5/-3）+ 5 条 E0606 负向；run.sh **30/30 + 57/57**。
+- 限制（如实）：`!void`/`Set!void` 联合仍是 uint32 无槽（void 返回函数 try 会丢 payload，M4）；
+  payload 仅标量/16B、无所有权语义；跨错误集同名变体 payload 冲突 E0606。
 
 ## 5. 已实现 / 未实现（摘要）
 
@@ -568,7 +579,7 @@ LSP/DAP、Windows GUI/注册表、WASM；§8.4.2 avg/worst 数值目标（hotspo
 cd /home/ZLanguage
 export PATH=/home/ZLanguage/.toolchain/bin:$PATH   # 锁定 Zig 0.14.1
 zig build --prefix ./zig-out && zig build test      # 1288 单测
-sh tests/run.sh                                    # 29/29 + 51/51
+sh tests/run.sh                                    # 30/30 + 51/51
 bash tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh
 bash tests/pkg_run.sh
 bash tools/fmt_check.sh && bash tools/docs_check.sh

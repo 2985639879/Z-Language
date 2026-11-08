@@ -1,0 +1,12 @@
+module main;
+
+error CodeError {
+    text: str
+}
+
+fn f() -> CodeError!i32 {
+    return error.text("x");
+}
+
+fn main() -> !void {
+}

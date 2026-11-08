@@ -519,6 +519,158 @@ const Checker = struct {
         return self.errorLitOf(e) != null;
     }
 
+    const ErrorVariantLookup = struct {
+        known: bool = false,
+        ambiguous: bool = false,
+        payload: ?TypeId = null,
+        set: ?[]const u8 = null,
+    };
+
+    /// Find an error variant across declared error sets. M2 allows the same
+    /// variant name in different sets; differing payload types are ambiguous.
+    fn lookupErrorVariantPayload(self: *Checker, name: []const u8) ErrorVariantLookup {
+        var out = ErrorVariantLookup{};
+        var it = self.prog.error_sets.iterator();
+        while (it.next()) |entry| {
+            const info = entry.value_ptr.*;
+            for (info.variants) |v| {
+                if (!std.mem.eql(u8, v.name, name)) continue;
+                if (!out.known) {
+                    out.known = true;
+                    out.payload = v.payload;
+                    out.set = info.name;
+                } else if (out.payload != v.payload) {
+                    out.ambiguous = true;
+                }
+            }
+        }
+        return out;
+    }
+
+    fn isErrorPayloadType(self: *Checker, t: TypeId) bool {
+        const ty = self.ctx.get(t);
+        return switch (ty) {
+            .bool_ => true,
+            .int => |i| i.bits == 32 or i.bits == 64,
+            else => false,
+        };
+    }
+
+    /// Bare `error.X` (no call) for a payload variant is a missing-payload error.
+    fn checkBareErrorPayload(self: *Checker, name: []const u8, span: Span) !void {
+        const lk = self.lookupErrorVariantPayload(name);
+        if (lk.known and !lk.ambiguous and lk.payload != null) {
+            try self.errf("E0606", span, "error variant '{s}' has a payload of type '{s}'; construct it as `error.{s}(value)`", .{ name, self.describe(lk.payload.?), name });
+        }
+    }
+
+    /// `error.X(expr)` construction (parser represents it as a call whose callee
+    /// is the `error.X` identifier).
+    fn errorPayloadCallType(self: *Checker, call: anytype, name: []const u8, expected: ?TypeId, span: Span) !TypeId {
+        _ = try self.registerError(name);
+        const args = call.args;
+        // Variant must belong to the current function's concrete error set
+        // (existing E0606 rule).
+        try self.checkErrorLiteralMembership(name, span);
+        const fn_ctx = self.currentFn();
+        const declared_set: ?[]const u8 = if (fn_ctx) |f| f.declared_set else null;
+        var known = false;
+        var payload_ty: ?TypeId = null;
+        if (declared_set) |sname| {
+            if (self.prog.error_sets.get(sname)) |info| {
+                for (info.variants) |v| {
+                    if (std.mem.eql(u8, v.name, name)) {
+                        known = true;
+                        payload_ty = v.payload;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!known) {
+            const lk = self.lookupErrorVariantPayload(name);
+            if (lk.ambiguous) {
+                try self.errf("E0606", span, "error variant '{s}' is declared with different payload types across error sets; match/construct it through a value whose error set is known", .{name});
+                for (args) |arg| _ = try self.checkExpr(arg, null);
+                return self.errorLitType(name, expected, span);
+            }
+            if (lk.known) {
+                known = true;
+                payload_ty = lk.payload;
+            }
+        }
+        if (!known) {
+            if (args.len > 0) {
+                try self.errf("E0606", span, "cannot attach a payload to unknown error variant '{s}'; declare it as `error Set {{ {s}: T }}`", .{ name, name });
+                for (args) |arg| _ = try self.checkExpr(arg, null);
+            }
+            return self.errorLitType(name, expected, span);
+        }
+        if (payload_ty == null) {
+            if (args.len > 0) {
+                try self.errf("E0606", span, "error variant '{s}' has no payload but {d} argument(s) were given", .{ name, args.len });
+                for (args) |arg| _ = try self.checkExpr(arg, null);
+            }
+            return self.errorLitType(name, expected, span);
+        }
+        const pt = payload_ty.?;
+        if (args.len != 1) {
+            try self.errf("E0606", span, "error variant '{s}' has payload of type '{s}' and requires exactly 1 argument, found {d}", .{ name, self.describe(pt), args.len });
+            for (args) |arg| _ = try self.checkExpr(arg, null);
+            return self.errorLitType(name, expected, span);
+        }
+        const vt = try self.checkExpr(args[0], pt);
+        if (vt != types.unknown_type and !self.typesCompatible(vt, pt)) {
+            try self.errf("E0606", ast.exprSpan(args[0]), "payload for error variant '{s}' expects type '{s}', found '{s}'", .{ name, self.describe(pt), self.describe(vt) });
+        } else {
+            try self.consumeValue(args[0], vt, ast.exprSpan(args[0]));
+        }
+        return self.errorLitType(name, expected, span);
+    }
+
+    /// Resolve a `match` arm's payload binding type for an error variant.
+    fn checkErrorMatchBinding(self: *Checker, p: anytype, ref: ErrRef) !void {
+        const bname = p.binding orelse return;
+        var set_name: ?[]const u8 = null;
+        switch (ref) {
+            .set => |s| set_name = s,
+            .variant => |v| set_name = v.set,
+            else => {},
+        }
+        var known = false;
+        var payload: ?TypeId = null;
+        if (set_name) |sname| {
+            if (self.prog.error_sets.get(sname)) |info| {
+                for (info.variants) |v| {
+                    if (std.mem.eql(u8, v.name, p.name)) {
+                        known = true;
+                        payload = v.payload;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!known) {
+            const lk = self.lookupErrorVariantPayload(p.name);
+            if (lk.known) {
+                known = true;
+                payload = lk.payload;
+            } else if (lk.ambiguous) {
+                try self.errf("E0606", p.span, "cannot determine the payload type of error variant '{s}' (declared with different payload types across error sets); match through a value of a concrete error set", .{p.name});
+                return;
+            }
+        }
+        if (!known) {
+            try self.errf("E0606", p.span, "cannot determine the payload type of error variant '{s}'; no error set declares it", .{p.name});
+            return;
+        }
+        if (payload) |pt| {
+            _ = try self.declareSymbol(bname, pt, false, .local, p.span);
+        } else {
+            try self.errf("E0606", p.span, "error variant '{s}' has no payload; remove the binding '({s})'", .{ p.name, bname });
+        }
+    }
+
     fn registerError(self: *Checker, name: []const u8) !u32 {
         if (self.prog.error_names.get(name)) |code| return code;
         const code = self.next_error_code;
@@ -1978,7 +2130,19 @@ const Checker = struct {
                     // variant (synonymous errors share the code). E0607 is now only
                     // reported for duplicates inside a single set.
                     const code = try self.registerError(v.name);
-                    try variants.append(.{ .name = v.name, .code = code });
+                    // RFC-0003 M3-11: resolve the optional variant payload type.
+                    var payload_ty: ?TypeId = null;
+                    if (v.payload) |pref| {
+                        const pt = try self.resolveType(pref, v.span);
+                        if (pt != types.unknown_type) {
+                            if (!self.isErrorPayloadType(pt)) {
+                                try self.errf("E0606", v.span, "error payload type '{s}' is not supported in M3-11; use i32/i64/u32/u64/usize/bool (str/aggregate payloads are M4)", .{self.describe(pt)});
+                            } else {
+                                payload_ty = pt;
+                            }
+                        }
+                    }
+                    try variants.append(.{ .name = v.name, .code = code, .payload = payload_ty });
                 }
                 const info = try self.alloc.create(types.ErrorSetInfo);
                 info.* = .{ .name = decl.name, .variants = try variants.toOwnedSlice() };
@@ -3021,7 +3185,10 @@ const Checker = struct {
     }
 
     fn dispatchExpr(self: *Checker, e: *ast.Expr, expected: ?TypeId) anyerror!TypeId {
-        if (self.errorLitOf(e)) |name| return self.errorLitType(name, expected, ast.exprSpan(e));
+        if (self.errorLitOf(e)) |name| {
+            try self.checkBareErrorPayload(name, ast.exprSpan(e));
+            return self.errorLitType(name, expected, ast.exprSpan(e));
+        }
         return switch (e.*) {
             .int_lit => |x| self.intLitType(x, expected),
             .float_lit => |x| self.floatLitType(x, expected),
@@ -3301,7 +3468,11 @@ const Checker = struct {
     // -- calls --------------------------------------------------------------
 
     fn exprCall(self: *Checker, e: *ast.Expr, call: anytype, expected: ?TypeId) !TypeId {
-        _ = expected;
+        // RFC-0003 M3-11: `error.X(expr)` is represented as a call with the
+        // `error.X` identifier as callee.
+        if (self.errorLitOf(call.callee)) |name| {
+            return self.errorPayloadCallType(call, name, expected, ast.exprSpan(e));
+        }
         const ret = switch (call.callee.*) {
             .ident => |id| blk: {
                 if (self.lookupSymbol(id.name)) |sym| break :blk try self.callViaValue(call, sym.ty);
@@ -4985,9 +5156,7 @@ const Checker = struct {
             defer self.popScope();
             switch (arm.pattern) {
                 .variant => |p| {
-                    if (p.binding != null) {
-                        try self.errf("E0202", p.span, "error variants have no payload in M2-1; use '.{s}'", .{p.name});
-                    }
+                    try self.checkErrorMatchBinding(p, ref);
                     switch (ref) {
                         .set => |sname| {
                             if (self.prog.error_sets.get(sname)) |info| {
@@ -10671,4 +10840,233 @@ test "E0501 generic method constraint" {
     const diags = try runChecked(&arena, &file);
     try expectCodeCount(&diags, "E0501", 1);
     try expectDiagContains(&diags, "E0501", "Shape");
+}
+
+
+// ===========================================================================
+// M3-11 / RFC-0003: concrete error set payloads
+// ===========================================================================
+
+test "positive: construct/match/propagate error payload" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error FileError {
+        \\    not_found: i32
+        \\    denied
+        \\}
+        \\
+        \\fn inner() -> FileError!i32 {
+        \\    return error.not_found(7);
+        \\}
+        \\
+        \\fn outer() -> FileError!i32 {
+        \\    return try inner();
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let v = outer() catch |err| {
+        \\        match err {
+        \\            .not_found(code) => {
+        \\                @print_i((code + 1) as i64);
+        \\                return;
+        \\            }
+        \\            .denied => {
+        \\                return;
+        \\            }
+        \\        }
+        \\    };
+        \\    @print_i(v as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "positive: payload can be discarded in match" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error E {
+        \\    has: i32
+        \\    none
+        \\}
+        \\
+        \\fn f() -> E!void {
+        \\    return error.has(1);
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    f() catch |err| {
+        \\        match err {
+        \\            .has => {
+        \\                return;
+        \\            }
+        \\            .none => {
+        \\                return;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0606 payload variant requires an argument" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error E {
+        \\    has: i32
+        \\}
+        \\
+        \\fn f() -> E!void {
+        \\    return error.has;
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0606", 1);
+}
+
+test "E0606 no-payload variant rejects an argument" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error E {
+        \\    plain
+        \\}
+        \\
+        \\fn f() -> E!void {
+        \\    return error.plain(1);
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0606", 1);
+}
+
+test "E0606 payload type mismatch and wrong argument count" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error E {
+        \\    has: i32
+        \\}
+        \\
+        \\fn bad_type() -> E!void {
+        \\    return error.has("wrong");
+        \\}
+        \\
+        \\fn bad_count() -> E!void {
+        \\    return error.has(1, 2);
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0606", 2);
+    try expectDiagContains(&diags, "E0606", "expects type");
+}
+
+test "E0606 no-payload variant cannot bind a payload in match" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error E {
+        \\    has: i32
+        \\    plain
+        \\}
+        \\
+        \\fn f() -> E!void {
+        \\    return error.plain;
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    f() catch |err| {
+        \\        match err {
+        \\            .has(v) => {
+        \\                return;
+        \\            }
+        \\            .plain(v) => {
+        \\                return;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0606", 1);
+    try expectDiagContains(&diags, "E0606", "no payload");
+}
+
+test "E0606 unsupported error payload type" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error Bad {
+        \\    msg: str
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0606", 1);
+    try expectDiagContains(&diags, "E0606", "not supported");
 }

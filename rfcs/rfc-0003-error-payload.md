@@ -1,6 +1,6 @@
 # RFC-0003: 带 payload 的具体错误集（实现中，M3-11）
 
-- 状态：**实现中（M3-11，2026-11-08）**
+- 状态：**已实现（M3-11，2026-11-08；标量 payload；str/聚合与 void 联合统一留 M4）**
 - 关联规范：§6.1.5（错误 payload）、§6.6（错误收敛）、§10.7（错误上下文）
 - 前置：RFC-0002（具体错误集 E0606/E0607/E0608）
 
@@ -63,3 +63,18 @@ fn main() -> i32 {
   （多层调用）、具体集子集传播、无 payload 变体、payload 丢弃。
 - 负向：E0606（类型不匹配/缺实参/多实参/str payload/无 payload 变体带 binding）≥5。
 - fmt canonical；单测 parser/checker/codegen 各 ≥3；全部既有门禁不回归。
+
+## 5. 实现记录（M3-11）
+
+- parser：变体 `Name: Type`（任意 TypeRef 解析，checker 限制 ABI 标量）；`error.Name(v)` 复用普通 call；
+  `.variant(binding)` 复用既有 pattern。
+- checker：payload TypeId 注册（i32/i64/u32/u64/usize/bool；其它 E0606「not supported … M4」）；
+  构造实参个数/类型校验（E0606）；match/catch 绑定类型；无 payload 变体带 binding → E0606。
+- codegen：非 void 错误联合 `{ uint32_t err; _Alignas(8) uint8_t z_payload[16]; T val; }`；
+  `error.X(v)` 写槽、无 payload 清零、`try` 复制整槽、catch 局部 `z_ep[16]`、match binding memcpy 读槽。
+- 证据：parser 136（+5）、checker 343（+7）、codegen 44（+6）、fmt 211（+4）；e2e
+  `tests/cases/error_payload.z`（42/7/-2/-5/-3）、负向 5 条 E0606（类型不匹配/缺实参/多实参/
+  不支持类型/无 payload 带 binding）；run.sh **30/30 + 57/57**。
+- 限制（如实）：**`!void`/`Set!void` 错误联合仍为 `uint32_t` 无 payload 槽**，payload 经 void 返回
+  函数 `try` 传播会丢失（M4 统一 ABI）；payload 仅标量、16B 槽、不可 str/聚合；跨错误集同名变体
+  payload 类型冲突 E0606；槽为非稳定内部 ABI、无所有权语义。

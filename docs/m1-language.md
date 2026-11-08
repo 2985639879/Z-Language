@@ -8,6 +8,32 @@
 > **M1.1 语法修订**：语句以 `;` 终止（RFC-0001 / ADR-0004）。换行是纯排版 trivia，
 > 不做自动分号插入（ASI）。所有示例与迁移后的源码均使用 `;`。
 
+### 错误 payload（M3-11，RFC-0003）
+
+```z
+error FileError {
+    not_found: i32      // payload 变体（ABI 标量：i32/i64/u32/u64/usize/bool）
+    denied              // 无 payload
+}
+
+fn open() -> FileError!i32 {
+    return error.not_found(42);
+}
+
+fn main() -> i32 {
+    let v = open() catch |err| {
+        return match err {
+            .not_found(code) => { code },   // code: i32
+            .denied => { -1 },
+        }
+    };
+    return v;
+}
+```
+
+- payload 由 16B 内部槽携带；`try` 传播保留 payload；**`!void`/`Set!void` 联合无槽，payload 经
+  void 返回函数传播会丢失（M4）**；str/聚合 payload 未支持（E0606）。
+
 ## 1. 编译单元
 
 ```z

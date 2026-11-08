@@ -71,6 +71,12 @@
 //!    argument, keeping `@sizeOf(expr)` working (RFC-0007 compat fallback).
 //!  * `Set!T` → `ast.TypeRef.error_set_union{ .set = "Set", .payload = T }`
 //!    (RFC-0002). The prefix `!T` form stays `TypeRef.error_union`.
+//!  * RFC-0003 (M3-11) error payloads: `error E { variant: Type }` parses the
+//!    variant payload with the ordinary type parser and stores it in
+//!    `ErrorVariant.payload` (the checker restricts payload types to the ABI
+//!    scalar set). Construction `error.variant(expr)` is an ordinary call on
+//!    the `error.variant` ident and matching `match err { .variant(b) => ... }`
+//!    reuses the existing call/pattern parsers — no special cases are needed.
 //!  * Top-level `error Name { variant, ... }` → `ast.Item.error_set_decl`.
 //!    `error` is a **contextual keyword**: `token.zig` has no `error` keyword,
 //!    so it is recognized only as top-level `ident("error") ident "{"`. It
@@ -1155,7 +1161,17 @@ const Parser = struct {
                 if (self.i == save) self.bump();
                 continue;
             };
-            try variants.append(.{ .name = vname, .span = self.sp(vstart) });
+            // RFC-0003: optional payload type (`not_found: i32`).
+            var payload: ?*ast.TypeRef = null;
+            if (self.eat(.colon)) {
+                payload = self.parseType() catch {
+                    try self.errf("E0104", spanOf(self.cur()), "expected payload type after ':' for error variant '{s}'", .{vname});
+                    self.recoverToMemberBoundary();
+                    if (self.i == save) self.bump();
+                    continue;
+                };
+            }
+            try variants.append(.{ .name = vname, .payload = payload, .span = self.sp(vstart) });
             self.finishMember();
             if (self.i == save) self.bump();
         }
@@ -5027,6 +5043,168 @@ test "parser: M2.25 generic interface/impl error forms (E0104)" {
         "impl Foo<i32 for Bar {\n    fn f(self: &Bar) -> i32 { return 0; }\n}\n",
         // missing target name
         "impl Foo for {\n}\n",
+    };
+    for (bad_sources) |src| {
+        var bag = diag.DiagBag.init(arena.allocator());
+        _ = try parseFile(arena.allocator(), src, &bag);
+        try testing.expect(bag.error_count >= 1);
+        var saw_e0104 = false;
+        for (bag.items.items) |d| {
+            if (std.mem.eql(u8, d.code, "E0104")) saw_e0104 = true;
+        }
+        try testing.expect(saw_e0104);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M3-11 error payloads (RFC-0003)
+// ---------------------------------------------------------------------------
+
+test "parser: M3.11 error set variants with optional payload types" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\error FileError {
+        \\    not_found: i32
+        \\    permission_denied
+        \\    invalid_path: str
+        \\}
+        \\
+        \\error Legacy {
+        \\    a,
+        \\    b,
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    try testing.expectEqual(@as(usize, 2), file.items.len);
+
+    const es = file.items[0].error_set_decl;
+    try testing.expectEqual(@as(usize, 3), es.variants.len);
+    try testing.expect(es.variants[0].payload != null);
+    try testing.expectEqualStrings("i32", es.variants[0].payload.?.named.name);
+    try testing.expect(es.variants[1].payload == null);
+    try testing.expect(es.variants[2].payload != null);
+    try testing.expectEqualStrings("str", es.variants[2].payload.?.named.name);
+
+    // Variants without payloads keep the M2 shape (no regression).
+    const legacy = file.items[1].error_set_decl;
+    try testing.expectEqual(@as(usize, 2), legacy.variants.len);
+    try testing.expect(legacy.variants[0].payload == null);
+    try testing.expect(legacy.variants[1].payload == null);
+}
+
+test "parser: M3.11 pub error payload across composite type forms" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\pub error ParseError {
+        \\    code: [4]u8
+        \\    id: u64
+        \\    flag: bool
+        \\    buf: []u8
+        \\    boxed: Box<i32>
+        \\    maybe: ?i32
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const es = file.items[0].error_set_decl;
+    try testing.expectEqual(ast.Visibility.public, es.visibility);
+    try testing.expectEqual(@as(usize, 6), es.variants.len);
+    try testing.expect(es.variants[0].payload.?.* == .array);
+    try testing.expectEqual(@as(u64, 4), es.variants[0].payload.?.array.len);
+    try testing.expectEqualStrings("u8", es.variants[0].payload.?.array.elem.named.name);
+    try testing.expectEqualStrings("u64", es.variants[1].payload.?.named.name);
+    try testing.expectEqualStrings("bool", es.variants[2].payload.?.named.name);
+    try testing.expect(es.variants[3].payload.?.* == .slice);
+    try testing.expectEqualStrings("Box", es.variants[4].payload.?.named.name);
+    try testing.expectEqual(@as(usize, 1), es.variants[4].payload.?.named.args.len);
+    try testing.expect(es.variants[5].payload.?.* == .optional);
+}
+
+test "parser: M3.11 error.variant(expr) construction is an ordinary call" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\error FileError {
+        \\    not_found: i32
+        \\    permission_denied
+        \\}
+        \\
+        \\fn open(which: i32) -> FileError!i32 {
+        \\    if (which == 1) {
+        \\        return error.not_found(42);
+        \\    }
+        \\    return error.permission_denied;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const f = file.items[1].fn_decl;
+    const body = f.body.?;
+    // `return error.not_found(42);` is a return of a call expression whose
+    // callee is the `error.not_found` ident (no special parser support needed).
+    const if_stmt = body.stmts[0];
+    try testing.expect(if_stmt.* == .expr_stmt);
+    const then_block = if_stmt.expr_stmt.expr.if_expr.branches[0].then;
+    const ret_call = then_block.stmts[0].return_stmt.value.?;
+    try testing.expect(ret_call.* == .call);
+    try testing.expect(ret_call.call.callee.* == .ident);
+    try testing.expectEqualStrings("error.not_found", ret_call.call.callee.ident.name);
+    try testing.expectEqual(@as(usize, 1), ret_call.call.args.len);
+    try testing.expect(ret_call.call.args[0].* == .int_lit);
+    // Payload-less construction stays a bare ident.
+    const ret_plain = body.stmts[1].return_stmt.value.?;
+    try testing.expect(ret_plain.* == .ident);
+    try testing.expectEqualStrings("error.permission_denied", ret_plain.ident.name);
+}
+
+test "parser: M3.11 payload match binding .variant(code) and enum payload literal" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn h(err: FileError) -> i32 {
+        \\    match err {
+        \\        .not_found(code) => { return code; }
+        \\        .permission_denied => { return -2; }
+        \\    }
+        \\    let e = .number(3);
+        \\    return 0;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const body = firstFn(file).body.?;
+
+    const m = body.stmts[0].expr_stmt.expr.match_expr;
+    try testing.expectEqual(@as(usize, 2), m.arms.len);
+    try testing.expect(m.arms[0].pattern == .variant);
+    try testing.expectEqualStrings("not_found", m.arms[0].pattern.variant.name);
+    try testing.expectEqualStrings("code", m.arms[0].pattern.variant.binding.?);
+    try testing.expectEqualStrings("permission_denied", m.arms[1].pattern.variant.name);
+    try testing.expect(m.arms[1].pattern.variant.binding == null);
+
+    // Enum literal payload (`.number(3)`) still parses as before.
+    const e_lit = body.stmts[1].let_decl.init.?;
+    try testing.expect(e_lit.* == .enum_lit);
+    try testing.expectEqualStrings("number", e_lit.enum_lit.name);
+    try testing.expect(e_lit.enum_lit.payload != null);
+    try testing.expect(e_lit.enum_lit.payload.?.* == .int_lit);
+}
+
+test "parser: M3.11 bad payload types recover with E0104" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const bad_sources = [_][]const u8{
+        // missing payload type after ':'
+        "error E {\n    a:\n}\n",
+        // payload type then another variant without a separator
+        "error E {\n    a: i32 i32\n}\n",
     };
     for (bad_sources) |src| {
         var bag = diag.DiagBag.init(arena.allocator());

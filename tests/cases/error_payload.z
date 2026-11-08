@@ -1,0 +1,88 @@
+module main;
+
+import std.io;
+
+// RFC-0003 / M3-11：带 payload 的具体错误集端到端。
+error FileError {
+    not_found: i32
+    denied
+    retry_after: u64
+}
+
+fn open(which: i32) -> FileError!i32 {
+    if (which == 1) {
+        return error.not_found(42);
+    }
+    if (which == 2) {
+        return error.denied;
+    }
+    if (which == 3) {
+        return error.retry_after(5);
+    }
+    return 7;
+}
+
+/// try 传播必须保留 payload（一层中转）。
+fn relay(which: i32) -> FileError!i32 {
+    return try open(which);
+}
+
+/// 绑定 payload 参与普通计算。
+fn read(which: i32) -> i32 {
+    let v = relay(which) catch |err| {
+        return match err {
+            .not_found(code) => {
+                code
+            }
+            .denied => {
+                -2
+            }
+            .retry_after(ms) => {
+                let delay = ms;
+                if (delay > 0) {
+                    -5
+                } else {
+                    -6
+                }
+            }
+        };
+    };
+    return v;
+}
+
+/// 丢弃 payload（不带 binding 的变体模式）。
+fn discard(which: i32) -> i32 {
+    let v = open(which) catch |err| {
+        return match err {
+            .not_found => {
+                -3
+            }
+            .denied => {
+                -4
+            }
+            .retry_after => {
+                -6
+            }
+        };
+    };
+    return v;
+}
+
+fn main() -> i32 {
+    io.print("p1=");
+    io.print_int(read(1) as i64);
+    io.println("");
+    io.print("p2=");
+    io.print_int(read(4) as i64);
+    io.println("");
+    io.print("p3=");
+    io.print_int(read(2) as i64);
+    io.println("");
+    io.print("p4=");
+    io.print_int(read(3) as i64);
+    io.println("");
+    io.print("p5=");
+    io.print_int(discard(1) as i64);
+    io.println("");
+    return 0;
+}

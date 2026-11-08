@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-10）
+# 规范 ↔ 实现对照矩阵（M3-11）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-10**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-11**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -19,12 +19,12 @@
 
 | 验收项 | 命令 | 结果 |
 |---|---|---|
-| 编译器单测 | `zig build test` | **1399 项**，exit 0（13 个 test binary） |
-| 正向端到端 | `sh tests/run.sh` | **29/29**，stdout 与 `.expected` 逐字节一致 |
-| 负向端到端 | `sh tests/run.sh` | **51/51**，exit 1 + 预期诊断码 |
+| 编译器单测 | `zig build test` | **1454 项**，exit 0（17 个 test binary） |
+| 正向端到端 | `sh tests/run.sh` | **30/30**，stdout 与 `.expected` 逐字节一致 |
+| 负向端到端 | `sh tests/run.sh` | **57/57**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
 | 包管理 e2e | `tests/pkg_run.sh`（离线）、`tests/registry/run.sh`（注册表） | 14/14、26/26 |
-| 格式化 | `bash tools/fmt_check.sh` | **190 文件** canonical + 幂等 + format→parse |
+| 格式化 | `bash tools/fmt_check.sh` | **196 文件** canonical + 幂等 + format→parse |
 | 运行时自测 | `runtime/test_zrt*.c` | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533 checks，0 failures（host+musl） |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | PASS（A 行/B 二进制双指标；基线经评审更新） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0；v4 数据见 §8.4 行与 `safety-checks.md` §11–12 |
@@ -52,7 +52,7 @@
 | §5.1–5.2 | 泛型单态化/语法 | ✅ | 泛型函数（M2-2）、泛型 struct/class/enum + 方法（M2-3）、显式类型实参/`@sizeOf(T)`/方法自身类型参数（M2-6）、`comptime N` 值参数与 `[N]T`（M2-19）、泛型 interface/impl + `dyn Container<T>` 实例 vtable（M2-25）；多实例/去重/E0509/E0510；**M3-3 泛型接口约束强制（E0501）：未实现接口/缺失方法/签名不匹配在实例化点报错，多约束逐个检查，checker 331**；未支持：where/关联类型/带参泛型接口约束（M4）、interface 方法自身类型参数 |
 | §5.3 | comptime 求值 | 🟡 | `comptime N: usize` 值参数与 `[N]T` 已实现（RFC-0015）；comptime 块/反射/编译期预算（步数）未实现（值实参仅 usize 字面量、不可推断） |
 | §5.4 | 单态化预算/代码体积门禁 | ✅ | 等价实例化去重（C 层 1 份）；预算 `monomorph_budget`（CLI/`z.pkg`/默认 256）超限 E0510（M2-7）；代码体积门禁 `benchmarks/code_size`（A 行/B 二进制，>5% REVIEW、>10% BLOCK，基线经评审）；ReleaseFast 体积对比未做（M3） |
-| §6.1–6.4 | 错误处理 | 🟡 | `!T`/`!void`、逐行 try、catch、match；E0601/E0602/E0603；具体错误集 `Set!T` + E0606/E0607/E0608（M2-1）；**M3-7 L0006 未使用错误集变体 Lint**；错误 payload 未实现（RFC-0003） |
+| §6.1–6.4 | 错误处理 | ✅ | `!T`/`!void`、逐行 try、catch、match；E0601/E0602/E0603；具体错误集 `Set!T` + E0606/E0607/E0608；**M3-11 错误 payload（RFC-0003）**：变体 `Name: Type`（i32/i64/u32/u64/usize/bool）、`error.Name(v)` 构造、`try` 传播保留、match `.variant(binding)` 绑定；payload 类型不支持/实参不匹配/无 payload 带 binding → E0606；**限制：`!void` 联合无槽（void 返回 try 会丢 payload）、str/聚合 payload M4** |
 | §6.5 | 块级 try | ✅ | 纯脱糖；块内就地 catch E0602；与逐行 try 产物等价性用例在 `tests/` |
 | §6.6 | 错误收敛分层 | 🟡 | 边界层模式在 examples/std 中示范；自动化检查（L0004 类）未实现 |
 | §7.1–7.2 | 两级引用/FFI 禁令 | 🟡 | 运行时 C 静态链接（等价 A 级）；B 级 FFI 审计门禁未实现（当前无 B 级调用） |
@@ -655,3 +655,18 @@
   code_size PASS、lint 0 error/21 warning、平台矩阵 105/105（quick 18/18）+ strict-size EXCLUDED、
   算法注册表 24/24、collections 基准运行。
 - 限制：哈希表单线程/无迭代器/shrink/键副本不回收；z self 无网络更新/多版本切换（M4）。
+
+## 附 39：M3-11（2026-11-08）— 错误 payload（RFC-0003）
+
+- 语法：`error Set { variant: Type }`（ABI 标量 i32/i64/u32/u64/usize/bool）、`error.variant(value)`、
+  `match err { .variant(binding) => }`（binding 类型=payload；无 payload 变体带 binding E0606）。
+- 语义/诊断：无 payload 变体带实参 E0606；带 payload 缺/多实参 E0606；类型不匹配 E0606
+  （expects 'i32', found 'str'）；str/聚合 payload E0606「not supported … M4」。
+- codegen：非 void 错误联合 `{ uint32_t err; _Alignas(8) uint8_t z_payload[16]; T val; }`；
+  构造写槽/无 payload 清零/try 复制整槽/catch `z_ep[16]`/match binding memcpy；槽为非稳定内部 ABI。
+- 证据：parser **136**、checker **343**、codegen **44**、fmt **211**、instantiate **155**、
+  pipeline **436**；e2e `tests/cases/error_payload.z`（42/7/-2/-5/-3）+ 5 负向 E0606；
+  run.sh **30/30 + 57/57**；全部专项 e2e/门禁不回归。
+- 限制：`!void`/`Set!void` 联合仍是 `uint32_t`（无槽），payload 经 void 返回函数 try 传播会丢失
+  （M4 统一 ABI）；payload 仅标量/16B、不可 str/聚合；跨错误集同名变体 payload 类型冲突 E0606；
+  无 payload 所有权/析构语义。

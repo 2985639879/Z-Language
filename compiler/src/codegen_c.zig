@@ -332,6 +332,8 @@ const Local = struct {
     invariant_ranges: bool = false,
     /// M3-2: C declaration is a raw fixed array `T name[N]` (not `zaN_T`).
     raw_array: bool = false,
+    /// RFC-0003 M3-11: catch binding's 16-byte error payload slot text.
+    err_payload: ?[]const u8 = null,
     /// Loop-nesting depth at declaration time. Accumulator growth is bounded by
     /// only the loops entered *after* the declaration (the value is
     /// re-initialized each time the declaring enclosing loop iterates).
@@ -408,6 +410,9 @@ const Val = struct {
     stable: bool = false,
     /// M3-2: value text denotes a raw C array lvalue (`T name[N]`).
     raw_array: bool = false,
+    /// RFC-0003 M3-11: error value payload C expression + its type.
+    err_payload: ?[]const u8 = null,
+    err_payload_ty: ?Ty = null,
     /// The value range stays valid across loop iterations (derived only from
     /// literals, immutable locals/consts, or the current induction range).
     /// Mutable aggregates invalidate it; this keeps §8.4.3.2 proofs sound.
@@ -864,7 +869,7 @@ const Self = struct {
         const name = try self.fmt("ze_{s}", .{try self.mangle(inner.*)});
         if (self.unit_names.contains(name)) return name;
         const inner_c = try self.cType(inner.*);
-        const code = try self.fmt("typedef struct {{ uint32_t err; {s} val; }} {s};", .{ inner_c, name });
+        const code = try self.fmt("typedef struct {{ uint32_t err; _Alignas(8) uint8_t z_payload[16]; {s} val; }} {s};", .{ inner_c, name });
         try self.addUnit(name, code);
         return name;
     }
@@ -1419,6 +1424,42 @@ const Self = struct {
         try self.error_codes.put(try self.alloc.dupe(u8, name), code);
         try self.error_list.append(.{ .code = code, .name = try self.alloc.dupe(u8, name) });
         return code;
+    }
+
+    fn errorPayloadTy(self: *Self, variant: []const u8) ?Ty {
+        if (self.program) |p| {
+            var it = p.error_sets.valueIterator();
+            while (it.next()) |set| {
+                if (set.*.variantOf(variant)) |v| {
+                    if (v.payload) |pid| return self.tyFromTypeId(pid) catch null;
+                }
+            }
+        }
+        // Parser-only test path / ahead of checker: read the AST error-set decl.
+        for (self.opts.modules) |m| {
+            for (m.file.items) |item| switch (item) {
+                .error_set_decl => |es| for (es.variants) |v| {
+                    if (std.mem.eql(u8, v.name, variant)) {
+                        if (v.payload) |tr| return self.tyFromRef(tr) catch null;
+                    }
+                },
+                else => {},
+            };
+        }
+        return null;
+    }
+
+    fn errorPayloadLit(self: *Self, buf: *Buf, variant: []const u8, arg: *const ast.Expr) !Val {
+        const code = try self.errorCodeOf(variant);
+        const pty = self.errorPayloadTy(variant) orelse {
+            return self.cgErr("E0901", ast.exprSpan(arg), "codegen: error variant '{s}' has no payload type (checker E0606)", .{variant});
+        };
+        const av = try self.expr(buf, arg, pty);
+        const cv = try self.coerce(av, pty);
+        const pc = try self.cType(pty);
+        const pt = try self.tmp("z_epv");
+        try self.line(buf, "{s} {s} = {s};", .{ pc, pt, cv.text });
+        return .{ .text = try self.fmt("{d}u", .{code}), .ty = Ty.error_code, .err_payload = pt, .err_payload_ty = pty };
     }
 
     fn errorCodeOf(self: *Self, name: []const u8) !u32 {
@@ -4296,7 +4337,7 @@ const Self = struct {
         try self.output.appendSlice(" * Error model: struct { uint32_t err; T val; } by value, 0 == ok (§13.1).\n");
         try self.output.appendSlice(" */\n\n");
         try self.output.appendSlice("#include \"zrt.h\"\n");
-        try self.output.appendSlice("#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n#include <stdlib.h>\n#include <stdio.h>\n\n");
+        try self.output.appendSlice("#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n#include <stdlib.h>\n#include <stdio.h>\n#include <string.h>\n\n");
         // Forward typedefs for every aggregate (enables mutual pointer fields).
         for (self.agg_forward.items) |name| {
             try w.print("typedef struct {s} {s};\n", .{ name, name });
@@ -4633,7 +4674,7 @@ const Self = struct {
             },
             .ident => |x| {
                 if (self.lookupLocal(x.name)) |loc| {
-                    var v = Val{ .text = loc.cname, .ty = loc.ty, .lvalue = loc.mutable, .field_ranges = loc.field_ranges, .stable = true, .raw_array = loc.raw_array };
+                    var v = Val{ .text = loc.cname, .ty = loc.ty, .lvalue = loc.mutable, .field_ranges = loc.field_ranges, .stable = true, .raw_array = loc.raw_array, .err_payload = loc.err_payload };
                     v.rmin = loc.rmin;
                     v.rmax = loc.rmax;
                     v.range_stable = loc.invariant_ranges or (!loc.mutable and loc.field_ranges == null);
@@ -4689,7 +4730,12 @@ const Self = struct {
             .field => |x| return self.fieldExpr(buf, e, x.obj, x.name),
             .index => |x| return self.indexExpr(buf, e, x.obj, x.index),
             .slice_expr => |x| return self.sliceExpr(buf, e, x.obj, x.start, x.end),
-            .call => |x| return self.callExpr(buf, e, x.callee, x.args),
+            .call => |x| {
+                if (x.callee.* == .ident and std.mem.startsWith(u8, x.callee.ident.name, "error.") and x.args.len == 1) {
+                    return self.errorPayloadLit(buf, x.callee.ident.name["error.".len..], x.args[0]);
+                }
+                return self.callExpr(buf, e, x.callee, x.args);
+            },
             .unary => |x| return self.unaryExpr(buf, x.op, x.operand, expect),
             .binary => |x| return self.binaryExpr(buf, x.op, x.lhs, x.rhs),
             .struct_init => |x| return self.structInit(buf, e, expect, x.type_name, x.fields),
@@ -5913,6 +5959,25 @@ const Self = struct {
         try self.line(buf, "}}", .{});
     }
 
+    fn emitPropagateUnion(self: *Self, buf: *Buf, t: []const u8) !void {
+        try self.emitDefersAll(buf);
+        switch (self.fn_ret) {
+            .error_union => |inner| {
+                if (isVoid(inner.*)) {
+                    try self.line(buf, "return {s}.err;", .{t});
+                } else {
+                    const rc = try self.cType(self.fn_ret);
+                    const tgt = try self.tmp("z_pe_ret");
+                    try self.line(buf, "{s} {s} = {{0}};", .{ rc, tgt });
+                    try self.line(buf, "{s}.err = {s}.err;", .{ tgt, t });
+                    try self.line(buf, "memcpy({s}.z_payload, {s}.z_payload, 16);", .{ tgt, t });
+                    try self.line(buf, "return {s};", .{tgt});
+                }
+            },
+            else => return self.cgErr("E0901", .{}, "codegen: error propagation inside a non-fallible function", .{}),
+        }
+    }
+
     fn propagate(self: *Self, buf: *Buf, v: Val) anyerror!void {
         const inner = errInner(v.ty) orelse
             return self.cgErr("E0901", .{}, "codegen: internal: propagate() on a non-error-union value", .{});
@@ -5930,7 +5995,7 @@ const Self = struct {
             try self.line(buf, "{s} {s} = {s};", .{ etc, t, v.text });
             try self.line(buf, "if ({s}.err != 0u) {{", .{t});
             self.indent += 1;
-            try self.emitReturnErr(buf, try self.fmt("{s}.err", .{t}));
+            try self.emitPropagateUnion(buf, t);
             self.indent -= 1;
             try self.line(buf, "}}", .{});
         }
@@ -5970,7 +6035,7 @@ const Self = struct {
         try self.line(buf, "{s} {s} = {s};", .{ etc, t, v.text });
         try self.line(buf, "if ({s}.err != 0u) {{", .{t});
         self.indent += 1;
-        try self.emitReturnErr(buf, try self.fmt("{s}.err", .{t}));
+        try self.emitPropagateUnion(buf, t);
         self.indent -= 1;
         try self.line(buf, "}}", .{});
         return .{ .text = try self.fmt("{s}.val", .{t}), .ty = inner };
@@ -5985,7 +6050,7 @@ const Self = struct {
                 } else {
                     const rc = try self.cType(self.fn_ret);
                     const zi = self.zeroInitText(inner.*);
-                    try self.line(buf, "return ({s}){{ .err = {s}, .val = {s} }};", .{ rc, code_text, zi });
+                    try self.line(buf, "return ({s}){{ .err = {s}, .z_payload = {{0}}, .val = {s} }};", .{ rc, code_text, zi });
                 }
             },
             else => return self.cgErr("E0901", .{}, "codegen: fallible operation inside a function that does not return `!T`", .{}),
@@ -6011,7 +6076,7 @@ const Self = struct {
         try self.line(buf, "{s} {s} = {s};", .{ etc, t, v.text });
         try self.line(buf, "if ({s}.err != 0u) {{", .{t});
         self.indent += 1;
-        try self.emitReturnErr(buf, try self.fmt("{s}.err", .{t}));
+        try self.emitPropagateUnion(buf, t);
         self.indent -= 1;
         try self.line(buf, "}}", .{});
         return .{ .text = try self.fmt("{s}.val", .{t}), .ty = inner };
@@ -6062,11 +6127,18 @@ const Self = struct {
         try self.line(buf, "}} else {{", .{});
         self.indent += 1;
         try self.pushScope();
+        const ep_payload = try self.tmp("z_ep");
+        try self.line(buf, "uint8_t {s}[16];", .{ep_payload});
+        try self.line(buf, "memcpy({s}, {s}.z_payload, 16);", .{ ep_payload, t });
         if (binding) |bn| {
             const bc = try self.cIdent(bn);
             try self.line(buf, "uint32_t {s} = {s}.err;", .{ bc, t });
             try self.line(buf, "(void){s};", .{bc});
             try self.registerLocal(bn, bc, Ty.error_code, false);
+            if (self.scopes.items.len != 0) {
+                const top = &self.scopes.items[self.scopes.items.len - 1];
+                if (top.getPtr(bn)) |loc| loc.err_payload = ep_payload;
+            }
         }
         const hv = try self.expr(buf, handler, rty);
         if (!isVoid(rty)) try self.line(buf, "{s} = {s};", .{ slot, hv.text });
@@ -6218,12 +6290,12 @@ const Self = struct {
             "error-set match: unreachable error code"
         else
             null;
-        try self.emitMatchChain(buf, m, 0, stmp, subj_ty, en, slot, rty, err_guard);
+        try self.emitMatchChain(buf, m, 0, stmp, subj_ty, en, slot, rty, err_guard, subj.err_payload);
         if (slot) |s| return .{ .text = s, .ty = rty };
         return .{ .text = "((void)0)", .ty = Ty.void };
     }
 
-    fn emitMatchChain(self: *Self, buf: *Buf, m: *const ast.MatchExpr, idx: usize, stmp: []const u8, subj_ty: Ty, en: ?*EnumInfoC, slot: ?[]const u8, rty: Ty, err_guard: ?[]const u8) !void {
+    fn emitMatchChain(self: *Self, buf: *Buf, m: *const ast.MatchExpr, idx: usize, stmp: []const u8, subj_ty: Ty, en: ?*EnumInfoC, slot: ?[]const u8, rty: Ty, err_guard: ?[]const u8, err_payload: ?[]const u8) !void {
         if (idx >= m.arms.len) {
             if (err_guard) |msg| {
                 try self.line(buf, "zrt_panic(zstr_make((const uint8_t*)\"{s}\", {d}));", .{ msg, msg.len });
@@ -6235,9 +6307,6 @@ const Self = struct {
         switch (arm.pattern) {
             .variant => |p| {
                 if (isErrCodeTy(subj_ty)) {
-                    if (p.binding != null) {
-                        return self.cgErr("E0901", p.span, "codegen: error-set variants have no payload binding in M2-1", .{});
-                    }
                     _ = try self.errorCodeOf(p.name); // ensure Z_ERR_<name> is defined
                     cond = try self.fmt("({s}) == Z_ERR_{s}", .{ stmp, try self.sanitize(p.name) });
                 } else {
@@ -6271,26 +6340,39 @@ const Self = struct {
             },
         }
         if (cond == null) {
-            try self.emitMatchArmBody(buf, arm, en, stmp, slot, rty);
+            try self.emitMatchArmBody(buf, arm, en, stmp, slot, rty, isErrCodeTy(subj_ty), err_payload);
             return;
         }
         try self.line(buf, "if ({s}) {{", .{cond.?});
         self.indent += 1;
-        try self.emitMatchArmBody(buf, arm, en, stmp, slot, rty);
+        try self.emitMatchArmBody(buf, arm, en, stmp, slot, rty, isErrCodeTy(subj_ty), err_payload);
         self.indent -= 1;
         try self.line(buf, "}} else {{", .{});
         self.indent += 1;
-        try self.emitMatchChain(buf, m, idx + 1, stmp, subj_ty, en, slot, rty, err_guard);
+        try self.emitMatchChain(buf, m, idx + 1, stmp, subj_ty, en, slot, rty, err_guard, err_payload);
         self.indent -= 1;
         try self.line(buf, "}}", .{});
     }
 
-    fn emitMatchArmBody(self: *Self, buf: *Buf, arm: ast.MatchExpr.Arm, en: ?*EnumInfoC, stmp: []const u8, slot: ?[]const u8, rty: Ty) !void {
+    fn emitMatchArmBody(self: *Self, buf: *Buf, arm: ast.MatchExpr.Arm, en: ?*EnumInfoC, stmp: []const u8, slot: ?[]const u8, rty: Ty, is_err_subj: bool, err_payload: ?[]const u8) !void {
         try self.pushScope();
         switch (arm.pattern) {
             .variant => |p| {
                 if (p.binding) |bn| {
-                    if (en) |ei| {
+                    if (is_err_subj) {
+                        const pty = self.errorPayloadTy(p.name) orelse {
+                            return self.cgErr("E0901", p.span, "codegen: error variant '{s}' has no payload type (checker E0606)", .{p.name});
+                        };
+                        const payload = err_payload orelse {
+                            return self.cgErr("E0901", p.span, "codegen: error payload slot is not available for binding '{s}'", .{bn});
+                        };
+                        const pc = try self.cType(pty);
+                        const bc = try self.cIdent(bn);
+                        try self.line(buf, "{s} {s};", .{ pc, bc });
+                        try self.line(buf, "memcpy(&{s}, {s}, sizeof({s}));", .{ bc, payload, pc });
+                        try self.line(buf, "(void){s};", .{bc});
+                        try self.registerLocal(bn, bc, pty, false);
+                    } else if (en) |ei| {
                         if (ei.variantIndex(p.name)) |vidx| {
                             if (ei.variants[vidx].payload) |pty| {
                                 const pc = try self.cType(pty);
@@ -7328,15 +7410,31 @@ const Self = struct {
                     return;
                 }
                 if (v.ty == .error_code) {
-                    const t = try self.tmp("z_rv");
-                    try self.line(buf, "uint32_t {s} = {s};", .{ t, v.text });
-                    try self.emitDefersAll(buf);
+                    const rc = try self.cType(self.fn_ret);
                     if (isVoid(inner.*)) {
+                        const t = try self.tmp("z_rv");
+                        try self.line(buf, "uint32_t {s} = {s};", .{ t, v.text });
+                        try self.emitDefersAll(buf);
+                        try self.line(buf, "return {s};", .{t});
+                    } else if (v.err_payload) |payload| {
+                        const t = try self.tmp("z_rv");
+                        try self.line(buf, "{s} {s} = {{0}};", .{ rc, t });
+                        try self.line(buf, "{s}.err = {s};", .{ t, v.text });
+                        if (v.err_payload_ty) |pty| {
+                            try self.line(buf, "memcpy({s}.z_payload, &({s}), sizeof({s}));", .{ t, payload, try self.cType(pty) });
+                        } else {
+                            // Unknown concrete variant payload (e.g. re-returned catch
+                            // binding): the slot is raw bytes; preserve all 16.
+                            try self.line(buf, "memcpy({s}.z_payload, {s}, 16);", .{ t, payload });
+                        }
+                        try self.emitDefersAll(buf);
                         try self.line(buf, "return {s};", .{t});
                     } else {
-                        const rc = try self.cType(self.fn_ret);
+                        const t = try self.tmp("z_rv");
+                        try self.line(buf, "uint32_t {s} = {s};", .{ t, v.text });
+                        try self.emitDefersAll(buf);
                         const zi = self.zeroInitText(inner.*);
-                        try self.line(buf, "return ({s}){{ .err = {s}, .val = {s} }};", .{ rc, t, zi });
+                        try self.line(buf, "return ({s}){{ .err = {s}, .z_payload = {{0}}, .val = {s} }};", .{ rc, t, zi });
                     }
                     return;
                 }
@@ -7352,7 +7450,7 @@ const Self = struct {
                 try self.line(buf, "{s} {s} = {s};", .{ ic, t, cv.text });
                 try self.emitDefersAll(buf);
                 const rc = try self.cType(self.fn_ret);
-                try self.line(buf, "return ({s}){{ .err = 0, .val = {s} }};", .{ rc, t });
+                try self.line(buf, "return ({s}){{ .err = 0, .z_payload = {{0}}, .val = {s} }};", .{ rc, t });
             },
             .optional => |_| {
                 const rc = try self.cType(self.fn_ret);
@@ -7403,7 +7501,7 @@ const Self = struct {
                 } else {
                     const rc = try self.cType(self.fn_ret);
                     const zi = self.zeroInitText(inner.*);
-                    try self.line(buf, "return ({s}){{ .err = {s}, .val = {s} }};", .{ rc, code_text, zi });
+                    try self.line(buf, "return ({s}){{ .err = {s}, .z_payload = {{0}}, .val = {s} }};", .{ rc, code_text, zi });
                 }
             },
             else => {
@@ -8169,6 +8267,18 @@ const TestBuilder = struct {
         return p;
     }
 
+    fn arenaStmts(self: *TestBuilder, list: []const *ast.Stmt) []const *ast.Stmt {
+        return self.alloc.dupe(*ast.Stmt, list) catch unreachable;
+    }
+
+    fn exprs(self: *TestBuilder, list: []const *ast.Expr) []const *ast.Expr {
+        return self.alloc.dupe(*ast.Expr, list) catch unreachable;
+    }
+
+    fn arenaItems(self: *TestBuilder, list: []const ast.Item) []const ast.Item {
+        return self.alloc.dupe(ast.Item, list) catch unreachable;
+    }
+
     fn letStmt(self: *TestBuilder, name: []const u8, ty: ?*ast.TypeRef, init_e: ?*ast.Expr, is_var: bool) *ast.Stmt {
         return self.s(.{ .let_decl = .{ .name = name, .ty = ty, .init = init_e, .is_var = is_var, .span = .{} } });
     }
@@ -8338,6 +8448,55 @@ const TestBuilder = struct {
         return p;
     }
 
+    fn errorPayloadFile(self: *TestBuilder) *ast.File {
+        const i32t = self.namedTy("i32");
+        const err_ty = self.alloc.create(ast.TypeRef) catch unreachable;
+        err_ty.* = .{ .error_set_union = .{ .set = "FileError", .payload = i32t } };
+        const vs = self.alloc.alloc(ast.ErrorVariant, 2) catch unreachable;
+        vs[0] = .{ .name = "not_found", .payload = i32t, .span = .{} };
+        vs[1] = .{ .name = "plain", .payload = null, .span = .{} };
+        const esd = self.alloc.create(ast.ErrorSetDecl) catch unreachable;
+        esd.* = .{ .name = "FileError", .variants = vs, .span = .{} };
+        const open = self.fnDeclPtr("open", &[_]ast.Param{}, err_ty, self.block(self.arenaStmts(&[_]*ast.Stmt{
+            self.retStmt(self.call(self.ident("error.not_found"), self.exprs(&[_]*ast.Expr{self.intLit("7")}))),
+        }), null), &[_][]const u8{});
+        const plain = self.fnDeclPtr("plain_err", &[_]ast.Param{}, err_ty, self.block(self.arenaStmts(&[_]*ast.Stmt{
+            self.retStmt(self.ident("error.plain")),
+        }), null), &[_][]const u8{});
+        const tv = self.e(.{ .try_expr = .{ .operand = self.call(self.ident("open"), self.exprs(&[_]*ast.Expr{})), .span = .{} } });
+        const relay = self.fnDeclPtr("relay", &[_]ast.Param{}, err_ty, self.block(self.arenaStmts(&[_]*ast.Stmt{
+            self.letStmt("x", i32t, tv, false),
+            self.retStmt(self.ident("x")),
+        }), null), &[_][]const u8{});
+        // match err { .not_found(code) => { code }, .plain => { -1 } }
+        const arms = self.alloc.alloc(ast.MatchExpr.Arm, 2) catch unreachable;
+        arms[0] = .{ .pattern = .{ .variant = .{ .name = "not_found", .binding = "code", .span = .{} } }, .body = self.block(self.arenaStmts(&[_]*ast.Stmt{}), self.ident("code")) };
+        arms[1] = .{ .pattern = .{ .variant = .{ .name = "plain", .binding = null, .span = .{} } }, .body = self.block(self.arenaStmts(&[_]*ast.Stmt{}), self.intLit("0")) };
+        const me = self.alloc.create(ast.MatchExpr) catch unreachable;
+        me.* = .{ .subject = self.ident("err"), .arms = arms, .span = .{} };
+        const match_e = self.e(.{ .match_expr = me });
+        const close_ret = self.block(self.arenaStmts(&[_]*ast.Stmt{self.retStmt(match_e)}), null);
+        const handler = self.e(.{ .block = close_ret });
+        const catch_e = self.e(.{ .catch_expr = .{ .operand = self.call(self.ident("open"), self.exprs(&[_]*ast.Expr{})), .binding = "err", .handler = handler, .span = .{} } });
+        const handle = self.fnDeclPtr("handle", &[_]ast.Param{}, i32t, self.block(self.arenaStmts(&[_]*ast.Stmt{
+            self.letStmt("v", i32t, catch_e, false),
+            self.retStmt(self.ident("v")),
+        }), null), &[_][]const u8{});
+        const i64t = self.namedTy("i64");
+        const main = self.fnDeclPtr("main", &[_]ast.Param{}, null, self.block(self.arenaStmts(&[_]*ast.Stmt{
+            self.letStmt("v", i32t, self.call(self.ident("handle"), self.exprs(&[_]*ast.Expr{})), false),
+            self.exprStmt(self.builtin("@print_i", self.exprs(&[_]*ast.Expr{self.cast(self.ident("v"), i64t)}))),
+            self.exprStmt(self.builtin("@println", self.exprs(&[_]*ast.Expr{self.strLit("")}))),
+        }), null), &[_][]const u8{});
+        return self.file(self.arenaItems(&[_]ast.Item{
+            .{ .error_set_decl = esd },
+            .{ .fn_decl = open },
+            .{ .fn_decl = plain },
+            .{ .fn_decl = relay },
+            .{ .fn_decl = handle },
+            .{ .fn_decl = main },
+        }));
+    }
     fn emitProgram(self: *TestBuilder, f: *const ast.File) ![]const u8 {
         var out = std.ArrayList(u8).init(self.alloc);
         try emit(self.alloc, .{
@@ -11618,4 +11777,60 @@ test "codegen: M3-4 coverage — instrumented counters/table sorted, default off
     try std.testing.expect(std.mem.indexOf(u8, plain, "z_cov_lines") == null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "z_cov_br_") == null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "Z_COVERAGE_FILE") == null);
+}
+
+test "codegen: M3-11 error payload slot in error-union struct" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const c = try t.emitProgram(t.errorPayloadFile());
+    try std.testing.expect(std.mem.indexOf(u8, c, "_Alignas(8) uint8_t z_payload[16]") != null);
+}
+
+test "codegen: M3-11 return error.X(v) writes payload slot" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const c = try t.emitProgram(t.errorPayloadFile());
+    try std.testing.expect(std.mem.indexOf(u8, c, "z_payload") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "memcpy(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "error.not_found") == null);
+}
+
+test "codegen: M3-11 payload-less error return clears slot" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const c = try t.emitProgram(t.errorPayloadFile());
+    try std.testing.expect(std.mem.indexOf(u8, c, ".z_payload = {0}") != null);
+}
+
+test "codegen: M3-11 try copies whole error union (payload preserved)" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const c = try t.emitProgram(t.errorPayloadFile());
+    // relay's try error branch returns the whole tagged struct, not just .err.
+    const relay = testRegion(c, "z_relay(void) {") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, relay, "memcpy(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, relay, ".z_payload") != null);
+    try std.testing.expect(std.mem.indexOf(u8, relay, ".err;") != null);
+}
+
+test "codegen: M3-11 catch binding + match reads payload from slot" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const c = try t.emitProgram(t.errorPayloadFile());
+    const handle = testRegion(c, "int32_t z_handle(void) {") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, handle, "memcpy(&code,") != null or std.mem.indexOf(u8, handle, "memcpy(&z_code,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, handle, "memcpy(") != null);
+}
+
+test "codegen: M3-11 payload runtime — construct/try/catch/match" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const c = try t.emitProgram(t.errorPayloadFile());
+    try t.compileRun(c, "7\n");
 }
