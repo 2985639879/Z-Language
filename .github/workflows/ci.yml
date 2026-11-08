@@ -134,6 +134,12 @@ jobs:
       - name: Platform check matrix (§7.4.2)
         run: bash tools/check_platform_matrix.sh --quick
 
+      - name: Toolchain self-check (§17.1)
+        run: ./z self check
+
+      - name: Collections hash-map benchmark (§2.2/§14.1)
+        run: bash benchmarks/collections/run.sh
+
       - name: Algorithm registry gate (§19.2.4)
         run: bash tools/check_algorithm_registry.sh
 

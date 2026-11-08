@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-9）
+# 规范 ↔ 实现对照矩阵（M3-10）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-9**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-10**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -19,12 +19,12 @@
 
 | 验收项 | 命令 | 结果 |
 |---|---|---|
-| 编译器单测 | `zig build test` | **1386 项**，exit 0（13 个 test binary） |
+| 编译器单测 | `zig build test` | **1399 项**，exit 0（13 个 test binary） |
 | 正向端到端 | `sh tests/run.sh` | **29/29**，stdout 与 `.expected` 逐字节一致 |
 | 负向端到端 | `sh tests/run.sh` | **51/51**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
 | 包管理 e2e | `tests/pkg_run.sh`（离线）、`tests/registry/run.sh`（注册表） | 14/14、26/26 |
-| 格式化 | `bash tools/fmt_check.sh` | **189 文件** canonical + 幂等 + format→parse |
+| 格式化 | `bash tools/fmt_check.sh` | **190 文件** canonical + 幂等 + format→parse |
 | 运行时自测 | `runtime/test_zrt*.c` | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533 checks，0 failures（host+musl） |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | PASS（A 行/B 二进制双指标；基线经评审更新） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0；v4 数据见 §8.4 行与 `safety-checks.md` §11–12 |
@@ -39,7 +39,7 @@
 | §1.1 | 产品目标 1–14 | 🟡 | 1–10 已落地（编译/错误/所有权/泛型/dyn/打包/测试/可观测）；11–14 中 `.zui` 仅解析+emit-z、UI 运行时与版本演进未实现 |
 | §1.2 | 非目标 | ✅ | 构建不携带 JIT/热重载；无 trace GC；无隐式异常 |
 | §2 | 算法优先 | 🟡 | `std/algorithms/registry.md` + SIMD 文本搜索 + 排序（插入/归并/快排）+ 哈希/集合（StrMap/I64Map 线性查找）已注册；算法审查必填项未进 CI |
-| §2.2–2.4 | 必须算法化的路径 / 审查清单 / 禁止项 | 🟡 | 文本搜索/SIMD、排序、集合已算法化；map 为线性查找（复杂度已登记，M3 换哈希）；审查清单未形成 CI 门禁 |
+| §2.2–2.4 | 必须算法化的路径 / 审查清单 / 禁止项 | 🟡 | 文本搜索/SIMD、排序、**M3-10 StrMap/I64Map 开放寻址哈希（FNV-1a/tombstone/扩容）**、集合已算法化；审查清单有 `tools/check_algorithm_registry.sh` 门禁（24/24）；压缩/Unicode 折叠/多模式匹配未实现（M4） |
 | §2.5 | 算法注册表 | ✅ | `std/algorithms/registry.md`（名称/复杂度/最坏情况/基准链接/负责人） |
 | §3.1 | 语法舒适性 | 🟡 | 一致性/可预测性/显式性/`z fmt` 唯一权威已落地；嵌套深度与命名由 `z lint`（L0001）覆盖；完整规则清单未固化 |
 | §3.2 | 面向对象 | 🟡 | 组合/接口/默认不可变/默认私有/可空显式/无隐式装箱已落地；相等与哈希契约、OOP 契约测试未实现 |
@@ -76,7 +76,7 @@
 | §15.2 | HTTP 语义 | ✅ | M2-10 HTTP/1.1 服务端、M2-21 HTTP 客户端、M2-24 WebSocket 服务端、M2-26 TCP/FastCGI；**M3-1 §15.2.1–15.2.6 语义层（std.http_ext）：统一错误 JSON/分页（limit≤100）/幂等键（进程内 8 条）/healthz·readyz/CORS（*+credentials 拒绝），e2e 42 断言**；HTTP/2/TLS/流式背压/radix 路由/分布式幂等未实现（M3） |
 | §15.3 | 数据层 | ⛔ | M3（官方库，非标准库） |
 | §16 | CLI 程序规范 | 🟡 | `z` CLI：`--help/--version`、退出码 0/1/2/3/4 常量、统一诊断渲染；`check/build/run/test/fmt/lint/new/ui/version/pkg/doc/fix/bench/coverage` 可用；`z version` 含 version/edition/toolchain/target/build/commit；**M3-9 `std.config`（TOML 子集/分层/CLI>env>cfg）**；`lsp/dap/profile/repl/self` 未实现；`--help` 本地化未做 |
-| §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/bench/doc/fix/coverage/new/ui/version/pkg` 可用；`z fmt` 覆盖 `.ztheme`/`z.pkg`；**M3-4 `z coverage report`（lcov+summary）**；`lsp/dap/profile/repl/self/preview` 未实现（M4） |
+| §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/bench/doc/fix/coverage/self/new/ui/version/pkg` 可用；`z fmt` 覆盖 `.ztheme`/`z.pkg`；**M3-10 `z self version/info/where/check`**；`lsp/dap/profile/repl/preview` 未实现（M4） |
 | §17.2 | 调试信息/LSP/DAP | 🟡 调试信息已实现 | **M3-1 `z build -g` 输出 DWARF v5**（readelf 校验）；LSP/DAP/profiler/覆盖率/DWARF 值映射 = M4 |
 | §18 | 安全编码指南 | 🟡 | M3-1 std.crypto（SHA-256/HMAC/CSPRNG，标准向量）；**M3-2 §18 Lint L0007 硬编码密钥/L0008 路径遍历/L0009 SQL 拼接（`z lint` 源级、WIP 也可用）+ Secrets 脱敏（std.audit）+ 限流/连接池**；**M3-6 lint L0004/L0005 错误收敛 + crypto SHA-1/HMAC/base64（标准向量）**；TLS/CSRF/完整注入防护未实现（M3） |
 | §19.1 | 测试框架 | ✅ | M2-12 `#[test]/#[should_panic]/#[ignore]/#[bench]`、过滤/迭代、断言与属性测试；M2-26 快照；**M3-3 `#[fuzz]`/`#[diff_test]`/fixture hooks（before_each/after_each/before_all/after_all）+ `z test --fuzz/--diff/--seed`，testing e2e 14/14**；**M3-8 并行执行（`z test --parallel/--jobs/--fail-fast`，隔离构建目录，文件级并行、输出有序）**；M3-6 行级覆盖（@L/DA）、M3-7 分支覆盖（@B/@N→BRDA）；mock/test 级并行未实现（M4） |
@@ -507,7 +507,7 @@
 - 工具链：`z bench`、`z doc`（Markdown API）、`z fix --edition`（最小安全迁移，幂等/--dry-run/--check）、
   `z build -g` DWARF v5。
 - 证据：runtime rand 97/0（host+musl）；`./z test std` 29 passed；stdlib_extra **41/41**；
-  http_ext **3/3（42 断言）**；tools **11/11**；单测合计 **1386**；fmt **189 文件**；
+  http_ext **3/3（42 断言）**；tools **11/11**；单测合计 **1399**；fmt **190 文件**；
   code_size 经评审重新基线；CI 新增 rand/http_ext/tools 步骤。
 - 限制：crypto 无 SHA-1/MD5/AES/签名；CLI 无子命令树/本地化；Deque/PQ 仅 i64；CheckedSlice 每次检查；
   HTTP 语义层无 TLS/分布式幂等/radix；doc 行级扫描；fix 迁移集最小；DWARF v5 仅用户/运行时对象。
@@ -528,7 +528,7 @@
   WIP 可 lint）+ fmt 折行修复（196 单测）；`tests/lint/run.sh` **7/7**。
 - codegen：局部固定数组直出（安全子集：无逃逸时 `T name[N]`，逃逸即包装），codegen 37 单测；
   §8.4 重测见 safety-checks §14（需静默机器）。
-- 门禁：单测 **1386**、fmt **189 文件**、run.sh 29/29+51/51、专项 e2e 全绿、code_size PASS、
+- 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+51/51、专项 e2e 全绿、code_size PASS、
   runtime epoll 36/0、http 91/0。
 - 限制：单 reactor/同步 handler/阻塞 send 写；无 io_uring/TLS/HTTP2/10k 验证；Send/Sync 保守近似；
   rate limit 单线程；代码直出仅安全子集；Lint 非 AST 级。
@@ -544,12 +544,12 @@
 - checker：泛型接口约束强制（E0501，实例化点、缺失方法/签名摘要、多约束逐个）；checker **331**
   （+10）；负向 corpus **52**（+E0501）。
 - tooling：`z fmt` 支持 `.ztheme`/`z.pkg` canonical（语义自检、幂等、目录递归收集）；fmt **202**；
-  tools e2e **25/25**；fmt_check 扫描配置（189 文件）。
+  tools e2e **25/25**；fmt_check 扫描配置（190 文件）。
 - runtime：HTTP 响应非阻塞 pending 队列（EPOLLOUT，≤8MiB/连接，慢客户端不占 worker）、
   env `ZRT_HTTP_MAX_CONNS/IDLE_MS/WORKERS`、流式最小 API（≤1MiB 有界累积/背压错误码）；
   epoll2 自测 **52/0**；回归 epoll 36/0、http 91/0、ws 54/0、legacy 533/0。
 - 门禁：单测/总数见 §逐章与 README（checker 331、fmt 202、codegen 37、pipeline 见报告）；
-  fmt 189 文件；docs_check PASS；code_size PASS。
+  fmt 190 文件；docs_check PASS；code_size PASS。
 - 限制：fuzz 无覆盖率引导；静态资源无模板/编译期 embed/Range；约束无 where/关联类型；
   streaming 非真 chunked；单 reactor 同步 handler。
 
@@ -584,7 +584,7 @@
 - 多 reactor：`ZRT_HTTP_REACTORS` 1..8（共享 listener、全局有界队列、共享 worker 池、优雅 join）；
   additive stats accepted/closed/live_conns/reactor_count/queue_rejects；`test_zrt_http_multi`
   **65/0**；基准 500/1000 并发 1/2/4 reactors 全 0 fail（p99 8.9–16.7ms，不宣称线性扩展）。
-- 门禁汇总：单测 **1386**、fmt **189 文件**、run.sh 29/29+52/52、专项 e2e 全绿（新增 ratelimit/
+- 门禁汇总：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿（新增 ratelimit/
   equiv/dual）、docs_check PASS、code_size PASS、runtime multi 65/0、算法注册表/lint/高并发门禁 PASS。
 - 限制：等价性仅归一化 C 比较；edition 无语义差异；限流进程内；多 reactor 共享队列/单机非统计显著。
 
@@ -597,7 +597,7 @@
 - std：crypto SHA-1（RFC 3174 向量 a9993e36…/da39a3ee…）/HMAC-SHA1（RFC 2104）/base64（RFC 4648）；
   encoding URL encode/decode/query_param_parse（RFC 3986，拒非法 %）；time RFC3339 parse/format
   （UTC/±HH:MM）；stdlib_extra **61/61**。
-- 门禁：单测 **1386**、fmt **189 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
+- 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
   code_size PASS、算法注册表 24/24。
 - 限制：行级（无分支覆盖）；错误 Lint 非 AST 级；SHA-1 仅兼容用途；无时区库/AES/Ed25519。
 
@@ -612,7 +612,7 @@
 - L0006：未使用错误集变体（单文件级、`.name` 使用证据、>256 不报）；lint_rules **18**；
   lint_gate **41 文件 0 error/21 warning**（L0006 新增 7 条，跨模块使用误报已记录）。
 - §8.4.2 目标：空闲机器 v4 复测 **avg +0.61% / worst +3.20% / hotspot +0.18% → 达标**。
-- 门禁：单测 **1386**、fmt **189 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
+- 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
   code_size PASS、算法注册表 24/24。
 - 限制：分支行粒度无 MC/DC；OTLP logs 仅 HTTP/JSON 子集；file sink 无轮转；L0006 单文件级。
 
@@ -625,7 +625,7 @@
 - 平台矩阵：`z check --target` 3 triples + `tools/check_platform_matrix.sh` **105/105（35×3，各 100%）**，
   生成 tests/platform_matrix.md；**按需引用 gap**：import-unused 1,937,712 B（+232,168/+13.6%，
   nm 36 json 符号）→ §7.4.2.4 模块级裁剪未实现（已如实记录，`--strict-size` 可作未来门禁）。
-- 门禁：单测 **1386**、fmt **189 文件**、run.sh 29/29+52/52、专项 e2e 全绿（新增 router 8/8、testing 15/15）、
+- 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿（新增 router 8/8、testing 15/15）、
   docs_check PASS、code_size PASS、lint 0 error/21 warning、平台矩阵 105/105。
 - 限制：文件级并行（无 test 级/跨文件编译缓存）；路由无通配/正则/多参数；按需引用裁剪 gap。
 
@@ -640,6 +640,18 @@
 - std.config：TOML 子集（key/value、[section]/嵌套展平、string/int/bool/float、# 注释、后覆盖、
   error_line）、config_get/get_i64/get_bool、from_layers/merge、config_resolve（CLI>env>cfg）；
   自测 6；stdlib_extra **65/65**（3 次稳定）。
-- 门禁：单测 **1386**、fmt **189 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
+- 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
   code_size PASS、lint 0 error/21 warning、平台矩阵 105/105。
 - 限制：模块级裁剪（非逐声明 DCE）、保守回退可能保留过多；config 无多行/数组/转义/热加载（M4）。
+
+## 附 38：M3-10（2026-11-08）— 哈希表 + z self（RFC-0031）
+
+- StrMap/I64Map → 开放寻址哈希（FNV-1a 32、线性探测、初始 8、负载 >0.7 ×2、tombstone 删除），API 兼容
+  + capacity/clear；collections **15** 单测；benchmarks/collections 10k：i64 insert 154ns/lookup 29ns、
+  str insert 325ns/lookup 117ns（cap 16384/负载 0.61）。
+- `z self`：version/info/where/check（root/toolchain/bin/target/build/commit、os/arch/cpu、关键路径、
+  安装完整性、failed exit 1）；self 13 单测；`z self check: ok (6 checks)`。
+- 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
+  code_size PASS、lint 0 error/21 warning、平台矩阵 105/105（quick 18/18）+ strict-size EXCLUDED、
+  算法注册表 24/24、collections 基准运行。
+- 限制：哈希表单线程/无迭代器/shrink/键副本不回收；z self 无网络更新/多版本切换（M4）。

@@ -1,0 +1,162 @@
+#![unsafe]
+
+module main;
+
+import std.collections;
+import std.io;
+import std.obs_rt;
+import std.time;
+
+// M3-10 集合基准：10k 插入 + 10k 查找（I64Map / StrMap，开放寻址哈希表）。
+// 输出绝对纳秒（整型），由 run.sh 汇总为 results.md；不含网络/IO。
+
+fn bench_key(i: usize) -> str {
+    var buf: [24]u8 = [24]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var p: usize = 0;
+    buf[p] = 107;
+    p += 1;
+    if (i >= 1000) {
+        buf[p] = 48 + ((i / 1000) % 10) as u8;
+        p += 1;
+    }
+    if (i >= 100) {
+        buf[p] = 48 + ((i / 100) % 10) as u8;
+        p += 1;
+    }
+    if (i >= 10) {
+        buf[p] = 48 + ((i / 10) % 10) as u8;
+        p += 1;
+    }
+    buf[p] = 48 + (i % 10) as u8;
+    p += 1;
+    let raw = @alloc(p + 1) catch |e| {
+        return "";
+    };
+    var dst: *mut u8 = raw as *mut u8;
+    var j: usize = 0;
+    while (j < p) {
+        *(dst + j) = buf[j];
+        j += 1;
+    }
+    return obs_rt.zrt_str_make(dst, p);
+}
+
+fn main() -> !void {
+    let n: i64 = 10000;
+
+    var m = i64map_new<i64>(8) catch |e| {
+        io.eprintln("i64map_new failed");
+        return;
+    };
+    let t0 = time.time_now_ns();
+    var i: i64 = 0;
+    while (i < n) {
+        let _ = m.put(i, i * 2) catch |e| {
+            io.eprintln("i64 put failed");
+            return;
+        };
+        i += 1;
+    }
+    let t1 = time.time_now_ns();
+    var sum: i64 = 0;
+    i = 0;
+    while (i < n) {
+        if (m.get(i)) |v| {
+            sum += v;
+        }
+        i += 1;
+    }
+    let t2 = time.time_now_ns();
+    io.print("i64_insert_ns=");
+    io.print_int((t1 - t0) as i64);
+    io.newline();
+    io.print("i64_lookup_ns=");
+    io.print_int((t2 - t1) as i64);
+    io.newline();
+    io.print("i64_insert_ns_op=");
+    io.print_int(((t1 - t0) / (n as u64)) as i64);
+    io.newline();
+    io.print("i64_lookup_ns_op=");
+    io.print_int(((t2 - t1) / (n as u64)) as i64);
+    io.newline();
+    io.print("i64_size=");
+    io.print_int(m.size() as i64);
+    io.print(" i64_cap=");
+    io.print_int(m.capacity() as i64);
+    io.print(" sum=");
+    io.print_int(sum);
+    io.newline();
+    m.free();
+
+    var sm = strmap_new<i64>(8) catch |e| {
+        io.eprintln("strmap_new failed");
+        return;
+    };
+    let s0 = time.time_now_ns();
+    var j: i64 = 0;
+    while (j < n) {
+        let k = bench_key(j as usize);
+        let _ = sm.put(k, j) catch |e| {
+            io.eprintln("str put failed");
+            return;
+        };
+        j += 1;
+    }
+    let s1 = time.time_now_ns();
+    var ssum: i64 = 0;
+    j = 0;
+    while (j < n) {
+        let k = bench_key(j as usize);
+        if (sm.get(k)) |v| {
+            ssum += v;
+        }
+        j += 1;
+    }
+    let s2 = time.time_now_ns();
+    io.print("str_insert_ns=");
+    io.print_int((s1 - s0) as i64);
+    io.newline();
+    io.print("str_lookup_ns=");
+    io.print_int((s2 - s1) as i64);
+    io.newline();
+    io.print("str_insert_ns_op=");
+    io.print_int(((s1 - s0) / (n as u64)) as i64);
+    io.newline();
+    io.print("str_lookup_ns_op=");
+    io.print_int(((s2 - s1) / (n as u64)) as i64);
+    io.newline();
+    io.print("str_size=");
+    io.print_int(sm.size() as i64);
+    io.print(" str_cap=");
+    io.print_int(sm.capacity() as i64);
+    io.print(" sum=");
+    io.print_int(ssum);
+    io.newline();
+    sm.free();
+    io.println("collections_bench_ok");
+}

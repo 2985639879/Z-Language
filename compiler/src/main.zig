@@ -24,6 +24,7 @@ const doc = @import("doc.zig");
 const fix = @import("fix.zig");
 const coverage = @import("coverage.zig");
 const edition_mod = @import("edition.zig");
+const self_mod = @import("self.zig");
 
 pub const version = "0.1.0";
 pub const edition = "z2026";
@@ -56,6 +57,7 @@ const usage_text =
     \\    bench [opts] [path]   run #[bench] functions (M3-1)
     \\    doc [--out DIR] [P]   generate Markdown API docs (M3-1)
     \\    fix --edition <e>     migrate project to an edition (M3-1)
+    \\    self <version|info|where|check>  toolchain self-management (M3-10)
     \\    coverage <report|clean>  coverage report (lcov) / clean data (M3-4)
     \\    pkg <cmd>             package manager (add/remove/update/list/verify/audit/sbom)
     \\    ui <dump|emit-z> <file.zui>  inspect .zui compile-time transforms
@@ -435,6 +437,13 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
             }
         }
         return cmdTest(alloc, target, .{ .filter = filter, .bench = true, .iters = iters }, stdout, stderr);
+    }
+
+    if (std.mem.eql(u8, cmd, "self")) {
+        return self_mod.run(alloc, rest, stdout, stderr) catch |e| {
+            try stderr.print("z self: {s}\n", .{@errorName(e)});
+            return 2;
+        };
     }
 
     if (std.mem.eql(u8, cmd, "coverage")) {

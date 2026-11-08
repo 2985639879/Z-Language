@@ -26,8 +26,8 @@ Each cell runs `z check` for that target/file; `tests/negative` is excluded.
 | binary | source | size (bytes) | C lines | C bytes | monomorph total | nm json symbols |
 |---|---|---|---|---|---|---|
 | hello | `examples/hello.z` (no std.json) | 1705544 | 119 | 2763 | 0 | 0 |
-| import-unused | `tests/platform/unused_import.z` (imports std.json, never uses) | 1704320 | 102 | 3184 | 18 | 0 |
-| import-used | `tests/platform/used_import.z` (imports + calls json_parse) | 1939104 | 8012 | 235845 | 18 | 37 |
+| import-unused | `tests/platform/unused_import.z` (imports std.json, never uses) | 1704320 | 103 | 3236 | 20 | 0 |
+| import-used | `tests/platform/used_import.z` (imports + calls json_parse) | 2214120 | 10931 | 324816 | 20 | 37 |
 
 Verdict: **EXCLUDED (unused import adds no bytes)**.
 

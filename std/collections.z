@@ -386,206 +386,492 @@ error MapError {
 }
 
 /// 字符串键 map（线性查找，O(n)；小规模可用，M3 换开放寻址）。
-pub class StrMap<V> {
-    keys: Vec < str >
-    vals: Vec < V >
-    n: usize
+// ---------------------------------------------------------------------------
+// M3-10：开放寻址哈希表（FNV-1a 32、线性探测、负载 ≤0.7 ×2 扩容、tombstone 删除）
+// ---------------------------------------------------------------------------
 
-    /// 插入/更新；新增返回 true。
-    pub fn put(self: &mut StrMap<V>, k: str, v: V) -> MapError!bool {
+pub const COLL_INIT_CAP: usize = 8;
+const COLL_LOAD_NUM: usize = 7;
+const COLL_LOAD_DEN: usize = 10;
+
+fn coll_hash_byte(h0: u32, b: u8) -> u32 {
+    let v = (((h0 ^ (b as u32)) as u64) * 16777619) & 0xFFFFFFFF;
+    return v as u32;
+}
+
+fn coll_hash_str(s: str) -> u32 {
+    var h: u32 = 2166136261;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        h = coll_hash_byte(h, s[i]);
+        i += 1;
+    }
+    return h;
+}
+
+fn coll_hash_i64(k: i64) -> u32 {
+    var x = k as u64;
+    var h: u32 = 2166136261;
+    var i: usize = 0;
+    while (i < 8) {
+        h = coll_hash_byte(h, (x & 0xFF) as u8);
+        x = x >> 8;
+        i += 1;
+    }
+    return h;
+}
+
+fn coll_state_at(p: *mut u8, i: usize) -> u8 {
+    return *(p + i);
+}
+
+fn coll_copy_str(s: str) -> str {
+    let n = @len(s);
+    let raw = @alloc(n + 1) catch |e| {
+        return s;
+    };
+    var dst: *mut u8 = raw as *mut u8;
+    var i: usize = 0;
+    while (i < n) {
+        *(dst + i) = s[i];
+        i += 1;
+    }
+    return obs_rt.zrt_str_make(dst, n);
+}
+
+/// 字符串键 map（string→V，内部复制键）。平均 O(1) 查找/插入/删除，最坏 O(n)。
+/// 初始容量 8，负载 >0.7 时 ×2 重哈希；删除用 tombstone。非线程安全。
+pub class StrMap<V> {
+    keys: *mut str
+    vals: *mut V
+    states: *mut u8
+    cap: usize
+    n: usize
+    tomb: usize
+
+    fn find(self: &StrMap<V>, k: str) -> i64 {
+        let cap = self.cap;
+        let kp = self.keys;
+        let st = self.states;
+        var i: usize = (coll_hash_str(k) as usize) % cap;
+        var probes: usize = 0;
+        while (probes < cap) {
+            let s = *(st + i);
+            if (s == 0) {
+                return -1;
+            }
+            if (s == 1) {
+                if (text.eql(*(kp + i), k)) {
+                    return i as i64;
+                }
+            }
+            i = (i + 1) % cap;
+            probes += 1;
+        }
+        return -1;
+    }
+
+    fn insert_slot(self: &StrMap<V>, k: str) -> usize {
+        let cap = self.cap;
+        let st = self.states;
+        var i: usize = (coll_hash_str(k) as usize) % cap;
+        while (true) {
+            if (coll_state_at(st, i) != 1) {
+                return i;
+            }
+            i = (i + 1) % cap;
+        }
+        return 0;
+    }
+
+    fn write_slot(self: &mut StrMap<V>, slot: usize, key: str, v: V) -> void {
+        let kp = self.keys;
+        let vp = self.vals;
+        let st = self.states;
+        * (kp + slot) = key;
+        * (vp + slot) = v;
+        * (st + slot) = 1;
+    }
+
+    fn grow(self: &mut StrMap<V>) -> MapError!void {
+        let oldcap = self.cap;
+        let newcap = oldcap * 2;
+        let nkraw = @alloc(newcap * @sizeOf(str)) catch |e| {
+            return error.map_oom;
+        };
+        let nvraw = @alloc(newcap * @sizeOf(V)) catch |e| {
+            @free(nkraw, newcap * @sizeOf(str));
+            return error.map_oom;
+        };
+        let nsraw = @alloc(newcap) catch |e| {
+            @free(nvraw, newcap * @sizeOf(V));
+            @free(nkraw, newcap * @sizeOf(str));
+            return error.map_oom;
+        };
+        var nk: *mut str = nkraw as *mut str;
+        var nv: *mut V = nvraw as *mut V;
+        var ns: *mut u8 = nsraw as *mut u8;
         var i: usize = 0;
-        while (i < self.n) {
-            let cur = self.keys.get(i) orelse {
-                i += 1;
-                continue;
-            };
-            if (text.eql(cur, k)) {
-                let _ = self.vals.set(i, v);
-                return false;
+        while (i < newcap) {
+            *(ns + i) = 0;
+            i += 1;
+        }
+        let ok = self.keys;
+        let ov = self.vals;
+        let os = self.states;
+        i = 0;
+        while (i < oldcap) {
+            if (coll_state_at(os, i) == 1) {
+                let key = *(ok + i);
+                var slot: usize = (coll_hash_str(key) as usize) % newcap;
+                while (coll_state_at(ns, slot) == 1) {
+                    slot = (slot + 1) % newcap;
+                }
+                * (nk + slot) = key;
+                * (nv + slot) = *(ov + i);
+                * (ns + slot) = 1;
             }
             i += 1;
         }
-        self.keys.push(k) catch |e| {
-            return error.map_oom;
-        };
-        self.vals.push(v) catch |e| {
-            return error.map_oom;
-        };
+        @free(os as [*]u8, oldcap);
+        @free(ov as [*]u8, oldcap * @sizeOf(V));
+        @free(ok as [*]u8, oldcap * @sizeOf(str));
+        self.keys = nk;
+        self.vals = nv;
+        self.states = ns;
+        self.cap = newcap;
+        self.tomb = 0;
+        return;
+    }
+
+    /// 插入/更新；新增返回 true。
+    pub fn put(self: &mut StrMap<V>, k: str, v: V) -> MapError!bool {
+        if ((self.n + self.tomb) * COLL_LOAD_DEN >= self.cap * COLL_LOAD_NUM) {
+            try self.grow();
+        }
+        let found = self.find(k);
+        if (found >= 0) {
+            let vp = self.vals;
+            * (vp + (found as usize)) = v;
+            return false;
+        }
+        let slot = self.insert_slot(k);
+        let was_tomb = coll_state_at(self.states, slot) == 2;
+        if (was_tomb) {
+            self.tomb -= 1;
+        }
+        let copy = coll_copy_str(k);
+        self.write_slot(slot, copy, v);
         self.n += 1;
         return true;
     }
 
     pub fn get(self: &StrMap<V>, k: str) -> ?V {
-        var i: usize = 0;
-        while (i < self.n) {
-            let cur = self.keys.get(i) orelse {
-                i += 1;
-                continue;
-            };
-            if (text.eql(cur, k)) {
-                return self.vals.get(i);
-            }
-            i += 1;
+        let idx = self.find(k);
+        if (idx >= 0) {
+            let vp = self.vals;
+            return *(vp + (idx as usize));
         }
         return null;
     }
 
     pub fn contains(self: &StrMap<V>, k: str) -> bool {
-        if (self.get(k)) |_| {
+        if (self.find(k) >= 0) {
             return true;
         }
         return false;
     }
 
     pub fn remove(self: &mut StrMap<V>, k: str) -> bool {
-        var i: usize = 0;
-        while (i < self.n) {
-            let cur = self.keys.get(i) orelse {
-                i += 1;
-                continue;
-            };
-            if (text.eql(cur, k)) {
-                let last = self.n - 1;
-                if (i != last) {
-                    let lk = self.keys.get(last);
-                    let lv = self.vals.get(last);
-                    if (lk) |kk| {
-                        let _ = self.keys.set(i, kk);
-                    }
-                    if (lv) |vv| {
-                        let _ = self.vals.set(i, vv);
-                    }
-                }
-                self.keys.clear();
-                self.vals.clear();
-                self.n = 0;
-                return true;
-            }
-            i += 1;
+        let idx = self.find(k);
+        if (idx < 0) {
+            return false;
         }
-        return false;
+        let st = self.states;
+        * (st + (idx as usize)) = 2;
+        self.n -= 1;
+        self.tomb += 1;
+        return true;
     }
 
     pub fn size(self: &StrMap<V>) -> usize {
         return self.n;
     }
 
-    pub fn free(self: &mut StrMap<V>) -> void {
-        self.keys.free();
-        self.vals.free();
+    pub fn capacity(self: &StrMap<V>) -> usize {
+        return self.cap;
+    }
+
+    pub fn clear(self: &mut StrMap<V>) -> void {
+        let st = self.states;
+        var i: usize = 0;
+        while (i < self.cap) {
+            *(st + i) = 0;
+            i += 1;
+        }
         self.n = 0;
+        self.tomb = 0;
+    }
+
+    pub fn free(self: &mut StrMap<V>) -> void {
+        if (self.cap > 0) {
+            @free(self.states as [*]u8, self.cap);
+            @free(self.vals as [*]u8, self.cap * @sizeOf(V));
+            @free(self.keys as [*]u8, self.cap * @sizeOf(str));
+            self.cap = 0;
+            self.n = 0;
+            self.tomb = 0;
+        }
     }
 }
 
-pub fn strmap_new<V>(cap: usize) -> MapError!StrMap<V> {
-    let keys = vec_new<str>(cap) catch |e| {
+pub fn strmap_new<V>(cap0: usize) -> MapError!StrMap<V> {
+    var cap = cap0;
+    if (cap < COLL_INIT_CAP) {
+        cap = COLL_INIT_CAP;
+    }
+    let kraw = @alloc(cap * @sizeOf(str)) catch |e| {
         return error.map_oom;
     };
-    let vals = vec_new<V>(cap) catch |e| {
+    let vraw = @alloc(cap * @sizeOf(V)) catch |e| {
+        @free(kraw, cap * @sizeOf(str));
         return error.map_oom;
     };
-    return StrMap<V> { keys: keys, vals: vals, n: 0 };
+    let sraw = @alloc(cap) catch |e| {
+        @free(vraw, cap * @sizeOf(V));
+        @free(kraw, cap * @sizeOf(str));
+        return error.map_oom;
+    };
+    let states: *mut u8 = sraw as *mut u8;
+    var i: usize = 0;
+    while (i < cap) {
+        *(states + i) = 0;
+        i += 1;
+    }
+    return StrMap<V> {
+        keys: kraw as *mut str,
+        vals: vraw as *mut V,
+        states: states,
+        cap: cap,
+        n: 0,
+        tomb: 0,
+    };
 }
 
-/// i64 键 map（线性查找，O(n)；小规模可用，M3 换开放寻址）。
+/// i64 键 map（开放寻址哈希表）。平均 O(1)，最坏 O(n)；非线程安全。
 pub class I64Map<V> {
-    keys: Vec < i64 >
-    vals: Vec < V >
+    keys: *mut i64
+    vals: *mut V
+    states: *mut u8
+    cap: usize
     n: usize
+    tomb: usize
 
-    pub fn put(self: &mut I64Map<V>, k: i64, v: V) -> MapError!bool {
+    fn find(self: &I64Map<V>, k: i64) -> i64 {
+        let cap = self.cap;
+        let kp = self.keys;
+        let st = self.states;
+        var i: usize = (coll_hash_i64(k) as usize) % cap;
+        var probes: usize = 0;
+        while (probes < cap) {
+            let s = *(st + i);
+            if (s == 0) {
+                return -1;
+            }
+            if (s == 1) {
+                if (*(kp + i) == k) {
+                    return i as i64;
+                }
+            }
+            i = (i + 1) % cap;
+            probes += 1;
+        }
+        return -1;
+    }
+
+    fn insert_slot(self: &I64Map<V>, k: i64) -> usize {
+        let cap = self.cap;
+        let st = self.states;
+        var i: usize = (coll_hash_i64(k) as usize) % cap;
+        while (true) {
+            if (coll_state_at(st, i) != 1) {
+                return i;
+            }
+            i = (i + 1) % cap;
+        }
+        return 0;
+    }
+
+    fn write_slot(self: &mut I64Map<V>, slot: usize, key: i64, v: V) -> void {
+        let kp = self.keys;
+        let vp = self.vals;
+        let st = self.states;
+        * (kp + slot) = key;
+        * (vp + slot) = v;
+        * (st + slot) = 1;
+    }
+
+    fn grow(self: &mut I64Map<V>) -> MapError!void {
+        let oldcap = self.cap;
+        let newcap = oldcap * 2;
+        let nkraw = @alloc(newcap * @sizeOf(i64)) catch |e| {
+            return error.map_oom;
+        };
+        let nvraw = @alloc(newcap * @sizeOf(V)) catch |e| {
+            @free(nkraw, newcap * @sizeOf(i64));
+            return error.map_oom;
+        };
+        let nsraw = @alloc(newcap) catch |e| {
+            @free(nvraw, newcap * @sizeOf(V));
+            @free(nkraw, newcap * @sizeOf(i64));
+            return error.map_oom;
+        };
+        var nk: *mut i64 = nkraw as *mut i64;
+        var nv: *mut V = nvraw as *mut V;
+        var ns: *mut u8 = nsraw as *mut u8;
         var i: usize = 0;
-        while (i < self.n) {
-            let cur = self.keys.get(i) orelse {
-                i += 1;
-                continue;
-            };
-            if (cur == k) {
-                let _ = self.vals.set(i, v);
-                return false;
+        while (i < newcap) {
+            *(ns + i) = 0;
+            i += 1;
+        }
+        let ok = self.keys;
+        let ov = self.vals;
+        let os = self.states;
+        i = 0;
+        while (i < oldcap) {
+            if (coll_state_at(os, i) == 1) {
+                let key = *(ok + i);
+                var slot: usize = (coll_hash_i64(key) as usize) % newcap;
+                while (coll_state_at(ns, slot) == 1) {
+                    slot = (slot + 1) % newcap;
+                }
+                * (nk + slot) = key;
+                * (nv + slot) = *(ov + i);
+                * (ns + slot) = 1;
             }
             i += 1;
         }
-        self.keys.push(k) catch |e| {
-            return error.map_oom;
-        };
-        self.vals.push(v) catch |e| {
-            return error.map_oom;
-        };
+        @free(os as [*]u8, oldcap);
+        @free(ov as [*]u8, oldcap * @sizeOf(V));
+        @free(ok as [*]u8, oldcap * @sizeOf(i64));
+        self.keys = nk;
+        self.vals = nv;
+        self.states = ns;
+        self.cap = newcap;
+        self.tomb = 0;
+        return;
+    }
+
+    pub fn put(self: &mut I64Map<V>, k: i64, v: V) -> MapError!bool {
+        if ((self.n + self.tomb) * COLL_LOAD_DEN >= self.cap * COLL_LOAD_NUM) {
+            try self.grow();
+        }
+        let found = self.find(k);
+        if (found >= 0) {
+            let vp = self.vals;
+            * (vp + (found as usize)) = v;
+            return false;
+        }
+        let slot = self.insert_slot(k);
+        let was_tomb = coll_state_at(self.states, slot) == 2;
+        if (was_tomb) {
+            self.tomb -= 1;
+        }
+        self.write_slot(slot, k, v);
         self.n += 1;
         return true;
     }
 
     pub fn get(self: &I64Map<V>, k: i64) -> ?V {
-        var i: usize = 0;
-        while (i < self.n) {
-            let cur = self.keys.get(i) orelse {
-                i += 1;
-                continue;
-            };
-            if (cur == k) {
-                return self.vals.get(i);
-            }
-            i += 1;
+        let idx = self.find(k);
+        if (idx >= 0) {
+            let vp = self.vals;
+            return *(vp + (idx as usize));
         }
         return null;
     }
 
     pub fn contains(self: &I64Map<V>, k: i64) -> bool {
-        if (self.get(k)) |_| {
+        if (self.find(k) >= 0) {
             return true;
         }
         return false;
     }
 
     pub fn remove(self: &mut I64Map<V>, k: i64) -> bool {
-        var i: usize = 0;
-        while (i < self.n) {
-            let cur = self.keys.get(i) orelse {
-                i += 1;
-                continue;
-            };
-            if (cur == k) {
-                let last = self.n - 1;
-                if (i != last) {
-                    let lk = self.keys.get(last);
-                    let lv = self.vals.get(last);
-                    if (lk) |kk| {
-                        let _ = self.keys.set(i, kk);
-                    }
-                    if (lv) |vv| {
-                        let _ = self.vals.set(i, vv);
-                    }
-                }
-                self.keys.clear();
-                self.vals.clear();
-                self.n = 0;
-                return true;
-            }
-            i += 1;
+        let idx = self.find(k);
+        if (idx < 0) {
+            return false;
         }
-        return false;
+        let st = self.states;
+        * (st + (idx as usize)) = 2;
+        self.n -= 1;
+        self.tomb += 1;
+        return true;
     }
 
     pub fn size(self: &I64Map<V>) -> usize {
         return self.n;
     }
 
-    pub fn free(self: &mut I64Map<V>) -> void {
-        self.keys.free();
-        self.vals.free();
+    pub fn capacity(self: &I64Map<V>) -> usize {
+        return self.cap;
+    }
+
+    pub fn clear(self: &mut I64Map<V>) -> void {
+        let st = self.states;
+        var i: usize = 0;
+        while (i < self.cap) {
+            *(st + i) = 0;
+            i += 1;
+        }
         self.n = 0;
+        self.tomb = 0;
+    }
+
+    pub fn free(self: &mut I64Map<V>) -> void {
+        if (self.cap > 0) {
+            @free(self.states as [*]u8, self.cap);
+            @free(self.vals as [*]u8, self.cap * @sizeOf(V));
+            @free(self.keys as [*]u8, self.cap * @sizeOf(i64));
+            self.cap = 0;
+            self.n = 0;
+            self.tomb = 0;
+        }
     }
 }
 
-pub fn i64map_new<V>(cap: usize) -> MapError!I64Map<V> {
-    let keys = vec_new<i64>(cap) catch |e| {
+pub fn i64map_new<V>(cap0: usize) -> MapError!I64Map<V> {
+    var cap = cap0;
+    if (cap < COLL_INIT_CAP) {
+        cap = COLL_INIT_CAP;
+    }
+    let kraw = @alloc(cap * @sizeOf(i64)) catch |e| {
         return error.map_oom;
     };
-    let vals = vec_new<V>(cap) catch |e| {
+    let vraw = @alloc(cap * @sizeOf(V)) catch |e| {
+        @free(kraw, cap * @sizeOf(i64));
         return error.map_oom;
     };
-    return I64Map<V> { keys: keys, vals: vals, n: 0 };
+    let sraw = @alloc(cap) catch |e| {
+        @free(vraw, cap * @sizeOf(V));
+        @free(kraw, cap * @sizeOf(i64));
+        return error.map_oom;
+    };
+    let states: *mut u8 = sraw as *mut u8;
+    var i: usize = 0;
+    while (i < cap) {
+        *(states + i) = 0;
+        i += 1;
+    }
+    return I64Map<V> {
+        keys: kraw as *mut i64,
+        vals: vraw as *mut V,
+        states: states,
+        cap: cap,
+        n: 0,
+        tomb: 0,
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,4 +1359,369 @@ fn test_priority_queue_i64() -> !void {
     };
     q.free();
     return error.heap_test_failed;
+}
+
+// ---------------------------------------------------------------------------
+// M3-10 哈希表自测
+// ---------------------------------------------------------------------------
+
+fn coll_test_key(i: usize) -> str {
+    var buf: [24]u8 = [24]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var p: usize = 0;
+    buf[p] = 107;
+    p += 1;
+    if (i >= 1000) {
+        buf[p] = 48 + ((i / 1000) % 10) as u8;
+        p += 1;
+    }
+    if (i >= 100) {
+        buf[p] = 48 + ((i / 100) % 10) as u8;
+        p += 1;
+    }
+    if (i >= 10) {
+        buf[p] = 48 + ((i / 10) % 10) as u8;
+        p += 1;
+    }
+    buf[p] = 48 + (i % 10) as u8;
+    p += 1;
+    let raw = @alloc(p + 1) catch |e| {
+        return "";
+    };
+    var dst: *mut u8 = raw as *mut u8;
+    var j: usize = 0;
+    while (j < p) {
+        *(dst + j) = buf[j];
+        j += 1;
+    }
+    return obs_rt.zrt_str_make(dst, p);
+}
+
+#[test]
+fn test_hashmap_i64_insert_get_update() -> !void {
+    var m = i64map_new<i64>(8) catch |e| {
+        return error.collections_test_failed;
+    };
+    let added = m.put(7, 70) catch |e| {
+        return error.collections_test_failed;
+    };
+    if (added == false) {
+        return error.collections_test_failed;
+    }
+    let updated = m.put(7, 71) catch |e| {
+        return error.collections_test_failed;
+    };
+    if (updated) {
+        return error.collections_test_failed;
+    }
+    let v = m.get(7) orelse {
+        return error.collections_test_failed;
+    };
+    let sz = m.size();
+    let has = m.contains(7);
+    if (v != 71 or sz != 1 or has == false) {
+        return error.collections_test_failed;
+    }
+    m.free();
+    return;
+}
+
+#[test]
+fn test_hashmap_i64_delete_reinsert() -> !void {
+    var m = i64map_new<i64>(8) catch |e| {
+        return error.collections_test_failed;
+    };
+    var i: i64 = 0;
+    while (i < 20) {
+        let _ = m.put(i, i * 10) catch |e| {
+            return error.collections_test_failed;
+        };
+        i += 1;
+    }
+    if (m.remove(5) == false) {
+        return error.collections_test_failed;
+    }
+    if (m.get(5)) |_| {
+        return error.collections_test_failed;
+    }
+    if (m.remove(5)) {
+        return error.collections_test_failed;
+    }
+    let _ = m.put(5, 555) catch |e| {
+        return error.collections_test_failed;
+    };
+    let v = m.get(5) orelse {
+        return error.collections_test_failed;
+    };
+    let sz2 = m.size();
+    if (v != 555 or sz2 != 20) {
+        return error.collections_test_failed;
+    }
+    m.free();
+    return;
+}
+
+#[test]
+fn test_hashmap_i64_grow_1000() -> !void {
+    var m = i64map_new<i64>(8) catch |e| {
+        return error.collections_test_failed;
+    };
+    var i: i64 = 0;
+    while (i < 1000) {
+        let _ = m.put(i, i * 3) catch |e| {
+            return error.collections_test_failed;
+        };
+        i += 1;
+    }
+    if (m.size() != 1000) {
+        return error.collections_test_failed;
+    }
+    if (m.capacity() <= 1000) {
+        return error.collections_test_failed;
+    }
+    i = 0;
+    while (i < 1000) {
+        let v = m.get(i) orelse {
+            return error.collections_test_failed;
+        };
+        if (v != i * 3) {
+            return error.collections_test_failed;
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < 1000) {
+        if (i % 2 == 0) {
+            if (m.remove(i) == false) {
+                return error.collections_test_failed;
+            }
+        }
+        i += 1;
+    }
+    if (m.size() != 500) {
+        return error.collections_test_failed;
+    }
+    i = 0;
+    while (i < 1000) {
+        if (i % 2 == 0) {
+            if (m.get(i)) |_| {
+                return error.collections_test_failed;
+            }
+        } else {
+            if (m.get(i)) |_| {
+            } else {
+                return error.collections_test_failed;
+            }
+        }
+        i += 1;
+    }
+    m.free();
+    return;
+}
+
+#[test]
+fn test_hashmap_i64_empty_missing() -> !void {
+    var m = i64map_new<i64>(0) catch |e| {
+        return error.collections_test_failed;
+    };
+    let sz0 = m.size();
+    let cap0 = m.capacity();
+    if (sz0 != 0 or cap0 < 8) {
+        return error.collections_test_failed;
+    }
+    if (m.get(1)) |_| {
+        return error.collections_test_failed;
+    }
+    if (m.contains(1)) {
+        return error.collections_test_failed;
+    }
+    if (m.remove(1)) {
+        return error.collections_test_failed;
+    }
+    let _ = m.put(1, 10) catch |e| {
+        return error.collections_test_failed;
+    };
+    m.clear();
+    let sz1 = m.size();
+    if (sz1 != 0) {
+        return error.collections_test_failed;
+    }
+    if (m.get(1)) |_| {
+        return error.collections_test_failed;
+    }
+    let _ = m.put(2, 20) catch |e| {
+        return error.collections_test_failed;
+    };
+    let v = m.get(2) orelse {
+        return error.collections_test_failed;
+    };
+    if (v != 20) {
+        return error.collections_test_failed;
+    }
+    m.free();
+    return;
+}
+
+#[test]
+fn test_hashmap_str_keys_copy() -> !void {
+    var m = strmap_new<i64>(8) catch |e| {
+        return error.collections_test_failed;
+    };
+    var src: [8]u8 = [8]u8{ 107, 101, 121, 0, 0, 0, 0, 0 };
+    var srcbuf: *mut u8 = (&mut src[0]) as *mut u8;
+    let key = obs_rt.zrt_str_make(srcbuf, 3);
+    let _ = m.put(key, 1) catch |e| {
+        return error.collections_test_failed;
+    };
+    // 修改源缓冲：内部已复制键，查找仍应命中。
+    * (srcbuf) = 120;
+    let v = m.get("key") orelse {
+        return error.collections_test_failed;
+    };
+    let sz3 = m.size();
+    if (v != 1 or sz3 != 1) {
+        return error.collections_test_failed;
+    }
+    if (m.remove("key") == false) {
+        return error.collections_test_failed;
+    }
+    if (m.get("key")) |_| {
+        return error.collections_test_failed;
+    }
+    m.free();
+    return;
+}
+
+#[test]
+fn test_hashmap_str_grow_500() -> !void {
+    var m = strmap_new<i64>(8) catch |e| {
+        return error.collections_test_failed;
+    };
+    var i: usize = 0;
+    while (i < 500) {
+        let k = coll_test_key(i);
+        let _ = m.put(k, i as i64) catch |e| {
+            return error.collections_test_failed;
+        };
+        i += 1;
+    }
+    let sz4 = m.size();
+    let cap4 = m.capacity();
+    if (sz4 != 500 or cap4 <= 500) {
+        return error.collections_test_failed;
+    }
+    i = 0;
+    while (i < 500) {
+        let k = coll_test_key(i);
+        if (m.get(k)) |v| {
+            if (v != i as i64) {
+                return error.collections_test_failed;
+            }
+        } else {
+            return error.collections_test_failed;
+        }
+        i += 1;
+    }
+    m.free();
+    return;
+}
+
+#[test]
+fn test_hashmap_i64_missing_after_remove() -> !void {
+    var m = i64map_new<i64>(8) catch |e| {
+        return error.collections_test_failed;
+    };
+    var i: i64 = 0;
+    while (i < 64) {
+        let _ = m.put(i * 8, i) catch |e| {
+            return error.collections_test_failed;
+        };
+        i += 1;
+    }
+    // 删除一半（制造 tombstone/cluster 场景），其余仍可查找。
+    i = 0;
+    while (i < 64) {
+        if (i % 2 == 1) {
+            let _ = m.remove(i * 8);
+        }
+        i += 1;
+    }
+    if (m.size() != 32) {
+        return error.collections_test_failed;
+    }
+    i = 0;
+    while (i < 64) {
+        let key = i * 8;
+        if (i % 2 == 1) {
+            if (m.get(key)) |_| {
+                return error.collections_test_failed;
+            }
+        } else {
+            let v = m.get(key) orelse {
+                return error.collections_test_failed;
+            };
+            if (v != i) {
+                return error.collections_test_failed;
+            }
+        }
+        i += 1;
+    }
+    m.free();
+    return;
+}
+
+#[test]
+fn test_hashmap_i64_clear_reuse() -> !void {
+    var m = i64map_new<i64>(4) catch |e| {
+        return error.collections_test_failed;
+    };
+    var i: i64 = 0;
+    while (i < 100) {
+        let _ = m.put(i, i + 1) catch |e| {
+            return error.collections_test_failed;
+        };
+        i += 1;
+    }
+    m.clear();
+    if (m.size() != 0) {
+        return error.collections_test_failed;
+    }
+    if (m.get(0)) |_| {
+        return error.collections_test_failed;
+    }
+    let _ = m.put(42, 4242) catch |e| {
+        return error.collections_test_failed;
+    };
+    let v = m.get(42) orelse {
+        return error.collections_test_failed;
+    };
+    if (v != 4242) {
+        return error.collections_test_failed;
+    }
+    m.free();
+    return;
 }
