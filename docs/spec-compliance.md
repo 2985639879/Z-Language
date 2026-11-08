@@ -20,7 +20,7 @@
 | 验收项 | 命令 | 结果 |
 |---|---|---|
 | 编译器单测 | `zig build test` | **1566 项**，exit 0（19 个 test binary） |
-| 正向端到端 | `sh tests/run.sh` | **32/32**，stdout 与 `.expected` 逐字节一致 |
+| 正向端到端 | `sh tests/run.sh` | **35/35**，stdout 与 `.expected` 逐字节一致 |
 | 负向端到端 | `sh tests/run.sh` | **59/59**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
 | 包管理 e2e | `tests/pkg_run.sh`（离线）、`tests/registry/run.sh`（注册表） | 14/14、26/26 |

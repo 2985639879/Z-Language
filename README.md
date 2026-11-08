@@ -1,3 +1,5 @@
+当前门禁：单测 **1566**、正向 e2e **35/35**、负向 e2e **59/59**、fmt **208 文件**（详见下方矩阵与 `docs/m1-report.md` §2）。
+
 # Z 语言与工具链（M3-20）
 
 > 设计规范：[`language-spec/Z-Language-Spec-v8.0.md`](language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
