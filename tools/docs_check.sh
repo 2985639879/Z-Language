@@ -50,7 +50,7 @@ for p, text in LIVE.items():
     live_text = re.split(r'\n## 附', text)[0] if p == 'docs/spec-compliance.md' else text
     if p == 'docs/m1-report.md':
         live_text = re.split(r'\n## 附录', live_text)[0]
-    for token, label in [(UNIT, 'unit count'), ('36/36', 'positive e2e'), ('61/61', 'negative e2e'), ('211 文件', 'fmt count')]:
+    for token, label in [(UNIT, 'unit count'), ('36/36', 'positive e2e'), ('61/61', 'negative e2e'), ('213 文件', 'fmt count')]:
         if token not in live_text:
             bad(f"{p}: missing {label} ({token})")
     for stale in ['1234 项','1266 项','1284 项','1279 项','1240 项']:

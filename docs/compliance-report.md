@@ -207,7 +207,7 @@ bash benchmarks/code_size/run.sh      # §5.4 体积门禁
 bash benchmarks/http/run.sh           # HTTP 基准
 ```
 
-## 8. 最终结论（M3-23）
+## 8. 最终结论（M3-25）
 
 - **矩阵现状**（[`spec-compliance.md`](spec-compliance.md)，51 行）：**✅ 19 行、🟡 28 行、
   ⛔ 3 行（§12 JIT/增量、§15.1 Windows GUI、§15.3 数据层）、🅿️ P2 1 行**。
@@ -218,11 +218,13 @@ bash benchmarks/http/run.sh           # HTTP 基准
   达标**（v4 空闲机器 avg +0.61%/worst +3.20%/hotspot +0.18%）；结构化并发/通道/epoll HTTP（多 reactor/
   非阻塞响应/限流/哈希+分段 trie 路由）/**真实 C10K**；WebSocket 服务端+客户端；FastCGI 响应端+多路
   复用；TCP/HTTP 客户端/HTTP gzip 解码；OTLP metrics/traces/logs（labels+动态采样）+日志文件 sink；
-  包管理（离线+注册表+签名+yank）；标准库（crypto SHA-256/1/HMAC/base64/CSPRNG、CLI/config、frontend、
-  serialize/i18n、UTF-8/URL/RFC3339、哈希表、compress 解码+stored/fixed 编码、限流/池/审计/refcount、
-  测试/覆盖率）；测试框架 + 行/分支覆盖率 + 并行测试 + 覆盖率门禁；**按需引用裁剪 + 平台检查/构建矩阵
-  （含 aarch64 交叉构建）+ edition + z self + z doc HTML + z profile/--timing**；CI 门禁与 **1617 单测 +
-  36/36 正向、61/61 负向 e2e + 20 个专项 e2e 脚本**。
+  **安全（§18）：CSRF（HMAC/常量时间/double-submit 文档）、默认自动转义模板 + 显式 url/js/css/attr
+  上下文过滤（防 `</script>`/U+2028）、secure_zero、L0007–L0011 安全 Lint**；包管理（离线+注册表+签名+
+  yank）；标准库（crypto、CLI/config、frontend、serialize/i18n、UTF-8/URL/RFC3339、哈希表、
+  compress 解码+stored/fixed 编码、限流/池/审计/refcount、测试/覆盖率）；测试框架 + 行/分支覆盖率 +
+  并行测试 + 覆盖率阈值门禁；**按需引用裁剪 + 平台检查/构建矩阵（含 aarch64 交叉构建）+ edition +
+  z self + z doc HTML + z profile/--timing**；CI 门禁与 **1617 单测 + 36/36 正向、61/61 负向 e2e +
+  20+ 专项 e2e 脚本**。
 - **仍未实现/未达标（如实）**：
   1. **§4.1 语言级 `shared` 语义**（std.refcount Arc 原语已有；Send/Sync 自动推导/语言级关键字未实现）；
   2. **§5.3 comptime 扩展**（函数调用/外层 const/整数数组已有；反射/编译期代码生成/泛型或方法调用/
@@ -234,11 +236,12 @@ bash benchmarks/http/run.sh           # HTTP 基准
   7. **§15.1 Windows GUI/注册表**（超范围）；**§15.3 数据层**（规范明确标准库不内置 DB 驱动，
      z-db/z-cache/z-mq 属官方独立库，非本仓库范围）；
   8. **§17 LSP/DAP/repl/preview**（profile 已实现）；**§19.1 mock/test 级并行/fuzz 覆盖率引导**；
-  9. **§10.7 多 label/label set/exemplars/远程动态采样/审计存储**；
+  9. **§10.7 多 label/label set/exemplars/远程动态采样/审计存储**；**§18 自动上下文推断/语言级
+     volatile/完整 CSRF nonce 过期轮换/TLS**；
   10. **超范围**：macOS 打包、WASM 后端、官方公共注册表。
-- **门禁现状**：单测 **1617**、e2e **36/36 + 61/61**、fmt **211 文件**、docs_check/code_size/
-  coverage gate/lint（0 error/21 warning）/平台矩阵/跨构建 6/6/算法注册表/高并发/C10K quick/
-  ws_client/http_gzip/fastcgi mpx/otlp labels/profile 等全绿。
+- **门禁现状**：单测 **1617**、e2e **36/36 + 61/61**、fmt **213 文件**、docs_check/code_size（评审基线）/
+  coverage gate/lint（45 文件 0 error/21 warning）/平台矩阵/跨构建 6/6/算法注册表/高并发/C10K quick/
+  ws_client/http_gzip/fastcgi mpx/otlp labels/profile/security 等全绿。
 - 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。
 - 复现：`bash tools/docs_check.sh`；`zig build test` / `sh tests/run.sh` / `tools/fmt_check.sh` /
   `benchmarks/*/run.sh` / `tools/*_gate.sh`。
