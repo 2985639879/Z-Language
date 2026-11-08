@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-16）
+# 规范 ↔ 实现对照矩阵（M3-17）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-16**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-17**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -24,7 +24,7 @@
 | 负向端到端 | `sh tests/run.sh` | **59/59**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
 | 包管理 e2e | `tests/pkg_run.sh`（离线）、`tests/registry/run.sh`（注册表） | 14/14、26/26 |
-| 格式化 | `bash tools/fmt_check.sh` | **202 文件** canonical + 幂等 + format→parse |
+| 格式化 | `bash tools/fmt_check.sh` | **204 文件** canonical + 幂等 + format→parse |
 | 运行时自测 | `runtime/test_zrt*.c` | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533 checks，0 failures（host+musl） |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | PASS（A 行/B 二进制双指标；基线经评审更新） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0；v4 数据见 §8.4 行与 `safety-checks.md` §11–12 |
@@ -73,7 +73,7 @@
 | §14.1 | 标准库范围 | ✅ | io/core/text（含 UTF-8）/mem（Arena/FixedBuffer/CheckedSlice）/sort/collections（Vec/StringBuilder/StrMap/I64Map/Box/Pair/**DequeI64/PriorityQueueI64**）/json/time/encoding/rand/process/fs/sync/concurrency/channel/http/http_client/net/ws/fastcgi/log/metrics/trace/otlp/test/crypto/cli/http_ext/obs_rt/algorithms；TLS/压缩/Unicode 全文/目录遍历/子进程/**M3-14 std.compress（RFC1950/1951/1952 解码 + CRC32/Adler32）**（encode/流式/多 member M4）；M3-4 serialize/i18n；**M3-6 crypto SHA-1/HMAC/base64、URL 编解码/query 参数、RFC3339 parse/format** |
 | §14.2–14.3 | API 设计/清单 | 🟡 | 文档模板（复杂度/分配/错误/线程安全）在 std 注释中执行；UTF-8 边界/编解码已实现（RFC-0015/RFC-0021）；"无 Zig 类型泄漏"由结构保证；自动检查未实现 |
 | §15.1 | Windows GUI | ⛔ | M4（`.zui` 已可编译期转换，渲染后端未实现；本仓库开发环境为 Linux） |
-| §15.2 | HTTP 语义 | ✅ | M2-10 HTTP/1.1 服务端、M2-21 HTTP 客户端、M2-24 WebSocket 服务端、**M3-16 WebSocket 客户端**（RFC-0033：Upgrade 握手 + Accept 校验 + 掩码帧/收发/ping-pong/close，e2e 8/8）、M2-26 TCP/FastCGI；M3-1 §15.2.1–15.2.6 语义层（std.http_ext）；HTTP/2/TLS/FastCGI multiplex/流式背压/分布式幂等未实现（M4） |
+| §15.2 | HTTP 语义 | ✅ | M2-10 HTTP/1.1 服务端、M2-21 HTTP 客户端、M2-24 WebSocket 服务端、**M3-16 WebSocket 客户端**（RFC-0033：Upgrade 握手 + Accept 校验 + 掩码帧/收发/ping-pong/close，e2e 8/8）、M2-26 TCP/FastCGI；M3-1 §15.2.1–15.2.6 语义层（std.http_ext）；HTTP/2/TLS/FastCGI multiplex/流式背压/分布式幂等未实现（M4）；**M3-17 HTTP gzip 请求/响应解码集成（RFC-0034）** |
 | §15.3 | 数据层 | ⛔ | M3（官方库，非标准库） |
 | §16 | CLI 程序规范 | 🟡 | `z` CLI：`--help/--version`、退出码 0/1/2/3/4 常量、统一诊断渲染；`check/build/run/test/fmt/lint/new/ui/version/pkg/doc/fix/bench/coverage` 可用；`z version` 含 version/edition/toolchain/target/build/commit；**M3-9 `std.config`（TOML 子集/分层/CLI>env>cfg）**；`lsp/dap/profile/repl/self` 未实现；`--help` 本地化未做 |
 | §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/bench/doc/fix/coverage/self/new/ui/version/pkg` 可用；`z fmt` 覆盖 `.ztheme`/`z.pkg`；**M3-10 `z self version/info/where/check`**；`lsp/dap/profile/repl/preview` 未实现（M4） |
@@ -727,3 +727,14 @@
 - 门禁：单测 **1534**、fmt **202 文件**、run.sh **32/32 + 59/59**、专项 e2e 全绿、docs_check PASS、
   code_size PASS、lint gate 43 文件 0 error/22 warning。
 - 限制：WS 无 TLS/wss/分片重组/扩展；覆盖率阈值仅行/函数（无分支）。
+
+## 附 45：M3-17（2026-11-08）— HTTP gzip 解码集成（RFC-0034）
+
+- 服务端：`Content-Encoding: gzip|x-gzip` → `http_decode_request_body` 解压（默认上限 1MiB）；
+  坏数据 400 `bad_encoding`、超限 413 `payload_too_large`、无编码行为不变。
+- 客户端：`Accept-Encoding: gzip` + `http_get_gzip/http_request_gzip` + `http_decode_response`
+  （gzip 解压到调用方缓冲，无 gzip 原样拷贝，坏 gzip/容量不足明确错误）。
+- 证据：tests/http_gzip **15/15**（python 压缩请求回显/坏 gzip 400/1.5MiB 炸弹 413/无编码；
+  Z 客户端 gzip 响应 gzip_len=21/plain_len=14/404 invalid_status；3 次稳定）；`./z test std` 37；
+  tests/http 40×3 不回归；gate.py PASS（p99 10.5ms）；fmt **204 文件**。
+- 限制：仅解码（无 encode/流式/chunked gzip/多 member/deflate/br）；需完整缓冲的压缩体。

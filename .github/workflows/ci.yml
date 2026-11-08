@@ -139,6 +139,9 @@ jobs:
       - name: Coverage threshold gate (§19.2)
         run: bash tools/coverage_gate.sh
 
+      - name: HTTP gzip request/response decoding end-to-end (§10.2, loopback)
+        run: bash tests/http_gzip/run.sh
+
       - name: Platform check matrix (§7.4.2)
         run: bash tools/check_platform_matrix.sh --quick
 

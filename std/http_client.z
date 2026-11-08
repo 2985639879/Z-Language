@@ -6,10 +6,15 @@
 //! 返回字节数；状态码/头部/body 由上层解析（`http_parse_status`/`http_find_body`）。
 //! 请求固定 `Connection: close`（读到 EOF 为止，避免 keep-alive 阻塞）。
 //!
+//! M3-17 增加 gzip 响应解码：`http_request_gzip`/`http_get_gzip` 自动发送
+//! `Accept-Encoding: gzip`，响应 `Content-Encoding: gzip` 时用 std.compress 解压到
+//! 调用方 body 缓冲（返回解码长度）；无 gzip 时原样拷贝 body。失败 `bad_encoding`。
+//!
 //! 限制（M2）：无 TLS、无 chunked **请求**（响应 chunked 以原始字节返回，不做解码）、
 //! 请求缓冲上限 `HC_MAX_REQUEST`=8192 字节（超出 → error.too_large）、无重定向/代理；
 //! 网络错误在本层统一映射为 `error.io`（细分错误见 std.net.TcpStream）。
 
+import std.compress;
 import std.net;
 import std.obs_rt;
 import std.text;
@@ -20,6 +25,8 @@ error HttpClientError {
     io
     timeout
     too_large
+    bad_encoding
+    invalid_status
 }
 
 /// 请求缓冲上限（含请求行/头/body）。
@@ -237,4 +244,847 @@ fn test_http_client_pure() -> !void {
         return error.http_client_test_failed;
     }
     return;
+}
+
+// ---------------------------------------------------------------------------
+// M3-17：HTTP 响应 gzip 解码
+// ---------------------------------------------------------------------------
+
+/// 发送给服务端的 gzip 协商头（`Accept-Encoding: gzip`）。
+pub fn http_accept_encoding() -> str {
+    return "Accept-Encoding: gzip\r\n";
+}
+
+fn hc_lower(c: u8) -> u8 {
+    if (c >= 65 and c <= 90) {
+        return c + 32;
+    }
+    return c;
+}
+
+fn hc_ci_contains(hay: str, needle: str) -> bool {
+    let hn = @len(hay);
+    let nn = @len(needle);
+    if (nn == 0 or nn > hn) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + nn <= hn) {
+        var j: usize = 0;
+        var same = true;
+        while (j < nn) {
+            if (hc_lower(hay[i + j]) != hc_lower(needle[j])) {
+                same = false;
+            }
+            j += 1;
+        }
+        if (same) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn hc_ci_eql(a: str, b: str) -> bool {
+    if (@len(a) != @len(b)) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < @len(a)) {
+        if (hc_lower(a[i]) != hc_lower(b[i])) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// 响应头查询（大小写不敏感；返回去首尾空格的值视图；不存在 → null）。
+pub fn http_response_header(resp: *mut u8, len: usize, name: str) -> ?str {
+    let off = http_find_body(resp, len);
+    if (off == 0) {
+        return null;
+    }
+    let s = obs_rt.zrt_str_make(resp, off);
+    var start: usize = 0;
+    var i: usize = 0;
+    var line_no: usize = 0;
+    while (i <= @len(s)) {
+        if (i == @len(s) or s[i] == 10) {
+            if (line_no > 0) {
+                var line = s[start..i];
+                let ln = @len(line);
+                if (ln > 0 and line[ln - 1] == 13) {
+                    line = line[0..ln - 1];
+                }
+                var colon: usize = 0;
+                var has = false;
+                var k: usize = 0;
+                while (k < @len(line)) {
+                    if (line[k] == 58) {
+                        colon = k;
+                        has = true;
+                        break;
+                    }
+                    k += 1;
+                }
+                if (has) {
+                    let key = line[0..colon];
+                    if (hc_ci_eql(key, name)) {
+                        var a = colon + 1;
+                        while (a < @len(line) and line[a] == 32) {
+                            a += 1;
+                        }
+                        var b = @len(line);
+                        while (b > a and line[b - 1] == 32) {
+                            b -= 1;
+                        }
+                        return line[a..b];
+                    }
+                }
+            }
+            line_no += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// 解码响应 body：`Content-Encoding: gzip` → gzip 解压到 body_buf；否则拷贝原始 body。
+pub fn http_decode_response(resp: *mut u8, len: usize, body_buf: *mut u8, body_cap: usize) -> HttpClientError!usize {
+    let off = http_find_body(resp, len);
+    if (off == 0 or off > len) {
+        return error.bad_encoding;
+    }
+    let raw_body = obs_rt.zrt_str_make(resp + off, len - off);
+    var gzip = false;
+    if (http_response_header(resp, len, "Content-Encoding")) |ce| {
+        if (hc_ci_contains(ce, "gzip")) {
+            gzip = true;
+        }
+    }
+    if (gzip) {
+        let n = compress_gzip_decode(raw_body, body_buf, body_cap) catch |e| {
+            match e {
+                .output_too_small => {
+                    return error.too_large;
+                },
+                .truncated => {
+                    return error.bad_encoding;
+                },
+                .bad_header => {
+                    return error.bad_encoding;
+                },
+                .bad_block => {
+                    return error.bad_encoding;
+                },
+                .bad_huffman => {
+                    return error.bad_encoding;
+                },
+            }
+        };
+        return n;
+    }
+    let bn = len - off;
+    if (bn > body_cap) {
+        return error.too_large;
+    }
+    var i: usize = 0;
+    while (i < bn) {
+        *(body_buf + i) = *(resp + off + i);
+        i += 1;
+    }
+    return bn;
+}
+
+/// gzip 感知 GET：发送 Accept-Encoding: gzip，2xx 状态 + 解码 body 到 body_buf。
+pub fn http_get_gzip(host: str, port: u16, path: str, resp_buf: *mut u8, resp_cap: usize,
+    body_buf: *mut u8, body_cap: usize) -> HttpClientError!usize {
+    return http_request_gzip("GET", host, port, path, "", "", resp_buf, resp_cap, body_buf,
+        body_cap);
+}
+
+/// gzip 感知通用请求：headers 会附加 `Accept-Encoding: gzip`；返回解码后 body 长度。
+pub fn http_request_gzip(method: str, host: str, port: u16, path: str, headers: str, body: str,
+    resp_buf: *mut u8, resp_cap: usize, body_buf: *mut u8, body_cap: usize) -> HttpClientError!usize {
+    var hbuf: [512]u8 = [512]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var hp: usize = 0;
+    var i: usize = 0;
+    while (i < @len(http_accept_encoding())) {
+        hbuf[hp] = http_accept_encoding()[i];
+        hp += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < @len(headers)) {
+        if (hp < 500) {
+            hbuf[hp] = headers[i];
+        }
+        hp += 1;
+        i += 1;
+    }
+    if (hp > 512) {
+        return error.too_large;
+    }
+    let hstr = obs_rt.zrt_str_make((&mut hbuf[0]) as *mut u8, hp);
+    let n = http_request(method, host, port, path, hstr, body, resp_buf, resp_cap) catch |e| {
+        return e;
+    };
+    let status = http_parse_status(resp_buf, n);
+    if (status < 200 or status >= 300) {
+        return error.invalid_status;
+    }
+    return http_decode_response(resp_buf, n, body_buf, body_cap);
+}
+
+#[test]
+fn test_http_client_gzip_headers() -> !void {
+    if (text.eql(http_accept_encoding(), "Accept-Encoding: gzip\r\n")) {
+    } else {
+        return error.http_client_test_failed;
+    }
+    if (hc_ci_contains("gzip", "GZIP")) {
+    } else {
+        return error.http_client_test_failed;
+    }
+    if (hc_ci_contains("x-gzip, deflate", "gzip")) {
+    } else {
+        return error.http_client_test_failed;
+    }
+    if (hc_ci_contains("identity", "gzip")) {
+        return error.http_client_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_http_client_decode_gzip_response() -> !void {
+    let respraw = @alloc(512) catch |e| {
+        return error.http_client_test_failed;
+    };
+    var resp: *mut u8 = respraw as *mut u8;
+    var n: usize = 0;
+    let head = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n";
+    var i: usize = 0;
+    while (i < @len(head)) {
+        *(resp + n) = head[i];
+        n += 1;
+        i += 1;
+    }
+    let gz = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x4b\xaf\xca\x2c\x50\x28\x4a\x2d\x2e\xc8\xcf\x2b\x4e\x55\x28\x48\xac\xcc\xc9\x4f\x4c\x01\x00\xad\x95\x44\xf1\x15\x00\x00\x00";
+    i = 0;
+    while (i < @len(gz)) {
+        *(resp + n) = gz[i];
+        n += 1;
+        i += 1;
+    }
+    let bodyraw = @alloc(128) catch |e| {
+        return error.http_client_test_failed;
+    };
+    var body: *mut u8 = bodyraw as *mut u8;
+    let bn = http_decode_response(resp, n, body, 128) catch |e| {
+        return error.http_client_test_failed;
+    };
+    let bview = obs_rt.zrt_str_make(body, bn);
+    if (text.eql(bview, "gzip response payload")) {
+    } else {
+        return error.http_client_test_failed;
+    }
+    @free(respraw, 512);
+    @free(bodyraw, 128);
+    return;
+}
+
+#[test]
+fn test_http_client_decode_plain_and_errors() -> !void {
+    let respraw = @alloc(512) catch |e| {
+        return error.http_client_test_failed;
+    };
+    var resp: *mut u8 = respraw as *mut u8;
+    var n: usize = 0;
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n";
+    var i: usize = 0;
+    while (i < @len(head)) {
+        *(resp + n) = head[i];
+        n += 1;
+        i += 1;
+    }
+    let plain = "plain body";
+    i = 0;
+    while (i < @len(plain)) {
+        *(resp + n) = plain[i];
+        n += 1;
+        i += 1;
+    }
+    let bodyraw = @alloc(128) catch |e| {
+        return error.http_client_test_failed;
+    };
+    var body: *mut u8 = bodyraw as *mut u8;
+    let bn = http_decode_response(resp, n, body, 128) catch |e| {
+        return error.http_client_test_failed;
+    };
+    if (text.eql(obs_rt.zrt_str_make(body, bn), "plain body")) {
+    } else {
+        return error.http_client_test_failed;
+    }
+    // 坏 gzip：Content-Encoding: gzip + 非 gzip body → bad_encoding。
+    let resp2raw = @alloc(512) catch |e| {
+        return error.http_client_test_failed;
+    };
+    var resp2: *mut u8 = resp2raw as *mut u8;
+    var n2: usize = 0;
+    let head2 = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\nnot-gzip";
+    i = 0;
+    while (i < @len(head2)) {
+        *(resp2 + n2) = head2[i];
+        n2 += 1;
+        i += 1;
+    }
+    http_decode_response(resp2, n2, body, 128) catch |e| {
+        match e {
+            .bad_encoding => {
+                @free(respraw, 512);
+                @free(resp2raw, 512);
+                @free(bodyraw, 128);
+                return;
+            },
+            .resolve => {
+                return error.http_client_test_failed;
+            },
+            .connect => {
+                return error.http_client_test_failed;
+            },
+            .io => {
+                return error.http_client_test_failed;
+            },
+            .timeout => {
+                return error.http_client_test_failed;
+            },
+            .too_large => {
+                return error.http_client_test_failed;
+            },
+            .invalid_status => {
+                return error.http_client_test_failed;
+            },
+        }
+    };
+    @free(respraw, 512);
+    @free(resp2raw, 512);
+    @free(bodyraw, 128);
+    return error.http_client_test_failed;
 }

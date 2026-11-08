@@ -1,0 +1,94 @@
+#![unsafe]
+
+module main;
+
+import std.http_client;
+import std.io;
+import std.obs_rt;
+import std.process;
+import std.text;
+
+// M3-17 Z 客户端：http_get_gzip 拉取 /gzip（gzip 响应）与 /plain（无编码）并解码。
+
+fn parse_u16(s: str) -> u16 {
+    var v: u16 = 0;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        let c = s[i];
+        if (c >= 48 and c <= 57) {
+            v = v * 10 + ((c - 48) as u16);
+        }
+        i += 1;
+    }
+    return v;
+}
+
+fn main() -> !void {
+    let argc = process.proc_argc();
+    if (argc < 3) {
+        io.eprintln("usage: client_main HOST PORT");
+        return;
+    }
+    let host = process.proc_arg(1);
+    let port = parse_u16(process.proc_arg(2));
+    let respraw = @alloc(8192) catch |e| {
+        io.println("alloc_failed");
+        return;
+    };
+    var resp: *mut u8 = respraw as *mut u8;
+    let bodyraw = @alloc(256) catch |e| {
+        io.println("alloc_failed");
+        return;
+    };
+    var body: *mut u8 = bodyraw as *mut u8;
+
+    let gn = http_get_gzip(host, port, "/gzip", resp, 8192, body, 256) catch |e| {
+        io.println("gzip_request_failed");
+        return;
+    };
+    let gview = obs_rt.zrt_str_make(body, gn);
+    io.print("gzip_len=");
+    io.print_int(gn as i64);
+    io.newline();
+    io.print("gzip_body_ok=");
+    io.print_bool(text.eql(gview, "gzip response payload"));
+    io.newline();
+
+    let pn = http_get_gzip(host, port, "/plain", resp, 8192, body, 256) catch |e| {
+        io.println("plain_request_failed");
+        return;
+    };
+    io.print("plain_len=");
+    io.print_int(pn as i64);
+    io.newline();
+    io.print("plain_body_ok=");
+    io.print_bool(text.eql(obs_rt.zrt_str_make(body, pn), "plain response"));
+    io.newline();
+
+    var missing_ok = false;
+    let miss_n = http_get_gzip(host, port, "/missing", resp, 8192, body, 256) catch |e| {
+        match e {
+            .invalid_status => {
+                missing_ok = true;
+            },
+            .bad_encoding => {
+            },
+            .resolve => {
+            },
+            .connect => {
+            },
+            .io => {
+            },
+            .timeout => {
+            },
+            .too_large => {
+            },
+        }
+        0 as usize
+    };
+    let _ = miss_n;
+    io.print("missing_status_ok=");
+    io.print_bool(missing_ok);
+    io.newline();
+    io.println("http_gzip_zclient_ok");
+}

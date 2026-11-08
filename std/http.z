@@ -11,10 +11,15 @@
 //! * Router 固定容量（8 路由 + 4 中间件），只支持静态路径与**末尾单段** `:name` 参数；
 //! * 错误变体：M2-10 起 E0607 放宽为“错误集内唯一”（不同 error set 的同名变体共享
 //!   全局错误码），因此 `std.http` 与 `std.channel` 可在**同一程序**同时 import；
+//! * M3-17 请求体 gzip 解码：`http_request_has_gzip` / `http_decode_request_body`
+//!   （`Content-Encoding: gzip|x-gzip` → std.compress 解压到调用方缓冲；
+//!   坏数据 400 JSON `bad_encoding`、解码后超上限 413 `payload_too_large`；
+//!   无编码请求保持原行为，由调用方继续用 `req.body()`）。
 //!   模块级公开符号已加前缀（`http_*` / `chan_*`）避免 E0201 重名，
 //!   并存验证见 `tests/http/coexist_main.z`；
 //! * TLS/HTTP2/WebSocket/FastCGI/异步运行时 = M3；本层仅演示正确性/背压/超时/优雅关闭。
 
+import std.compress;
 import std.obs_rt;
 import std.text;
 
@@ -934,4 +939,428 @@ fn route_test_path(prefix: str, i: usize) -> str {
         j += 1;
     }
     return obs_rt.zrt_str_make(dst, p);
+}
+
+// ---------------------------------------------------------------------------
+// M3-17：HTTP 请求体 gzip 解码（Content-Encoding: gzip / x-gzip）
+// ---------------------------------------------------------------------------
+
+error HttpGzipError {
+    not_encoded
+    bad_encoding
+    too_large
+}
+
+/// 服务端请求体解码上限（默认 1MiB，防解压炸弹）。
+pub const HTTP_GZIP_MAX: usize = 1048576;
+
+fn http_ci_lower(c: u8) -> u8 {
+    if (c >= 65 and c <= 90) {
+        return c + 32;
+    }
+    return c;
+}
+
+fn http_ci_contains(hay: str, needle: str) -> bool {
+    let hn = @len(hay);
+    let nn = @len(needle);
+    if (nn == 0 or nn > hn) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + nn <= hn) {
+        var j: usize = 0;
+        var same = true;
+        while (j < nn) {
+            if (http_ci_lower(hay[i + j]) != http_ci_lower(needle[j])) {
+                same = false;
+            }
+            j += 1;
+        }
+        if (same) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Content-Encoding 是否 gzip/x-gzip（大小写不敏感子串）。
+pub fn http_encoding_is_gzip(ce: str) -> bool {
+    return http_ci_contains(ce, "gzip");
+}
+
+/// 请求是否带 gzip Content-Encoding。
+pub fn http_request_has_gzip(req: &Request) -> bool {
+    if (req.header("Content-Encoding")) |ce| {
+        return http_encoding_is_gzip(ce);
+    }
+    return false;
+}
+
+fn http_gzip_put(buf: *mut u8, cap: usize, pos: usize, s: str) -> usize {
+    var p = pos;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        if (p < cap) {
+            *(buf + p) = s[i];
+        }
+        p += 1;
+        i += 1;
+    }
+    return p;
+}
+
+fn http_gzip_error_json(res: &mut Response, status: i32, code: str) -> void {
+    var buf: [192]u8 = [192]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var p: usize = 0;
+    p = http_gzip_put((&mut buf[0]) as *mut u8, 192, p, "{\"error\":{\"code\":\"");
+    p = http_gzip_put((&mut buf[0]) as *mut u8, 192, p, code);
+    p = http_gzip_put((&mut buf[0]) as *mut u8, 192, p, "\",\"message\":\"encoding error\"}}");
+    res.status(status);
+    res.header("Content-Type", "application/json");
+    res.bytes(obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, p));
+}
+
+/// 解码 gzip 请求体到 buf（cap 为解码后上限；>= HTTP_GZIP_MAX 建议 1MiB 防炸弹）。
+/// 失败映射：解码错误 → bad_encoding；输出超 cap → too_large。
+pub fn http_gzip_decode_body(body: str, buf: *mut u8, cap: usize) -> HttpGzipError!usize {
+    let n = compress_gzip_decode(body, buf, cap) catch |e| {
+        match e {
+            .output_too_small => {
+                return error.too_large;
+            },
+            .truncated => {
+                return error.bad_encoding;
+            },
+            .bad_header => {
+                return error.bad_encoding;
+            },
+            .bad_block => {
+                return error.bad_encoding;
+            },
+            .bad_huffman => {
+                return error.bad_encoding;
+            },
+        }
+    };
+    return n;
+}
+
+/// 服务端集成：若请求带 gzip/x-gzip → 解压到 buf（标注错误响应）并返回长度；
+/// 无编码 → error.not_encoded（调用方继续用 req.body()，行为不变）；
+/// 不支持的 Content-Encoding → 400 JSON bad_encoding。
+///
+/// 调用示例（handler 开头）：
+/// ```z
+/// var body = req.body();
+/// if (http_request_has_gzip(req)) {
+///     let n = http_decode_request_body(req, res, buf, HTTP_GZIP_MAX) catch |e| { return; };
+///     body = obs_rt.zrt_str_make(buf, n);
+/// }
+/// ```
+pub fn http_decode_request_body(req: &Request, res: &mut Response, buf: *mut u8, cap: usize) -> HttpGzipError!usize {
+    let ce_opt = req.header("Content-Encoding");
+    if (ce_opt) |ce| {
+        if (http_encoding_is_gzip(ce) == false) {
+            if (http_ci_contains(ce, "identity")) {
+                return error.not_encoded;
+            }
+            http_gzip_error_json(res, 400, "bad_encoding");
+            return error.bad_encoding;
+        }
+    } else {
+        return error.not_encoded;
+    }
+    let n = http_gzip_decode_body(req.body(), buf, cap) catch |e| {
+        match e {
+            .bad_encoding => {
+                http_gzip_error_json(res, 400, "bad_encoding");
+                return error.bad_encoding;
+            },
+            .too_large => {
+                http_gzip_error_json(res, 413, "payload_too_large");
+                return error.too_large;
+            },
+            .not_encoded => {
+                return error.not_encoded;
+            },
+        }
+    };
+    return n;
+}
+
+#[test]
+fn test_http_gzip_decode_request() -> !void {
+    let raw = @alloc(256) catch |e| {
+        return error.http_test_failed;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    let gz = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x4b\xaf\xca\x2c\x50\x28\x4a\x2d\x2e\xc8\xcf\x2b\x4e\x55\x28\x48\xac\xcc\xc9\x4f\x4c\x01\x00\xad\x95\x44\xf1\x15\x00\x00\x00";
+    let n = http_gzip_decode_body(gz, buf, 256) catch |e| {
+        return error.http_test_failed;
+    };
+    if (text.eql(obs_rt.zrt_str_make(buf, n), "gzip response payload")) {
+    } else {
+        return error.http_test_failed;
+    }
+    @free(raw, 256);
+    return;
+}
+
+#[test]
+fn test_http_gzip_decode_errors() -> !void {
+    let raw = @alloc(128) catch |e| {
+        return error.http_test_failed;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    let bad = "not-gzip-data";
+    http_gzip_decode_body(bad, buf, 128) catch |e| {
+        match e {
+            .bad_encoding => {
+                @free(raw, 128);
+                return;
+            },
+            .too_large => {
+                return error.http_test_failed;
+            },
+            .not_encoded => {
+                return error.http_test_failed;
+            },
+        }
+    };
+    @free(raw, 128);
+    return error.http_test_failed;
+}
+
+#[test]
+fn test_http_gzip_encoding_detection() -> !void {
+    if (http_encoding_is_gzip("gzip")) {
+    } else {
+        return error.http_test_failed;
+    }
+    if (http_encoding_is_gzip("x-gzip")) {
+    } else {
+        return error.http_test_failed;
+    }
+    if (http_encoding_is_gzip("GZIP")) {
+    } else {
+        return error.http_test_failed;
+    }
+    if (http_encoding_is_gzip("identity")) {
+        return error.http_test_failed;
+    }
+    let raw = @alloc(64) catch |e| {
+        return error.http_test_failed;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    http_gzip_decode_body("\x1f\x8b\x08\x00", buf, 64) catch |e| {
+        match e {
+            .bad_encoding => {
+                @free(raw, 64);
+                return;
+            },
+            .too_large => {
+                return error.http_test_failed;
+            },
+            .not_encoded => {
+                return error.http_test_failed;
+            },
+        }
+    };
+    @free(raw, 64);
+    return error.http_test_failed;
 }

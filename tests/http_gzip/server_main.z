@@ -1,0 +1,87 @@
+#![unsafe]
+
+module main;
+
+import std.http;
+import std.io;
+import std.obs_rt;
+import std.text;
+
+// M3-17 HTTP gzip e2e 服务端：
+//   POST /echo  → 带 Content-Encoding: gzip 时用 http_decode_request_body 解压回显；
+//                 无编码原样回显（行为不变）
+//   GET  /gzip  → 预置 gzip 字节 + Content-Encoding: gzip（供 Z 客户端解码）
+//   GET  /plain → 普通文本（无编码）
+// port 0，stdout 打印 PORT=<n>。
+
+fn echo_handler(req: &Request, res: &mut Response) -> void {
+    var body = req.body();
+    if (http_request_has_gzip(req)) {
+        let raw = @alloc(HTTP_GZIP_MAX) catch |e| {
+            res.status(500);
+            res.text("oom");
+            return;
+        };
+        var dbuf: *mut u8 = raw as *mut u8;
+        let n = http_decode_request_body(req, res, dbuf, HTTP_GZIP_MAX) catch |e| {
+            @free(raw, HTTP_GZIP_MAX);
+            return;
+        };
+        body = obs_rt.zrt_str_make(dbuf, n);
+        res.status(200);
+        res.header("Content-Type", "text/plain");
+        res.text(body);
+        @free(raw, HTTP_GZIP_MAX);
+        return;
+    }
+    res.status(200);
+    res.header("Content-Type", "text/plain");
+    res.text(body);
+}
+
+fn gzip_handler(req: &Request, res: &mut Response) -> void {
+    let gz = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x4b\xaf\xca\x2c\x50\x28\x4a\x2d\x2e\xc8\xcf\x2b\x4e\x55\x28\x48\xac\xcc\xc9\x4f\x4c\x01\x00\xad\x95\x44\xf1\x15\x00\x00\x00";
+    res.status(200);
+    res.header("Content-Type", "text/plain");
+    res.header("Content-Encoding", "gzip");
+    res.bytes(gz);
+}
+
+fn plain_handler(req: &Request, res: &mut Response) -> void {
+    res.status(200);
+    res.header("Content-Type", "text/plain");
+    res.text("plain response");
+}
+
+fn handle(req: &Request, res: &mut Response) -> void {
+    let path = req.path();
+    if (text.eql(req.method(), "POST") and text.eql(path, "/echo")) {
+        echo_handler(req, res);
+        return;
+    }
+    if (text.eql(req.method(), "GET") and text.eql(path, "/gzip")) {
+        gzip_handler(req, res);
+        return;
+    }
+    if (text.eql(req.method(), "GET") and text.eql(path, "/plain")) {
+        plain_handler(req, res);
+        return;
+    }
+    res.status(404);
+    res.text("not found");
+}
+
+fn main() -> !void {
+    var srv = new_server("127.0.0.1:0", 4, 64) catch |e| {
+        io.eprintln("http_gzip server failed");
+        return;
+    };
+    io.print("PORT=");
+    io.print_int(srv.port() as i64);
+    io.newline();
+    io.flush();
+    srv.run(handle) catch |e| {
+        io.eprintln("http_gzip server run failed");
+    };
+    srv.free();
+}
