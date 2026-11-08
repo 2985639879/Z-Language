@@ -7,7 +7,7 @@
 //!
 //! Public API:
 //!   pub const Rule = struct { code, name, message }
-//!   pub const RULES: [3]Rule
+//!   pub const RULES: [6]Rule
 //!   pub fn check_line(line, line_no, sink: *Sink) void
 //!   pub fn check_source(source, sink: *Sink) void
 //!   pub const Diagnostic = struct { code, line, column, message }
@@ -1135,4 +1135,18 @@ test "lint L0006: warning points at the unused variant line/column" {
             try testing.expectEqual(@as(usize, 5), d.column);
         }
     }
+}
+
+test "lint L0006: payload variants and single-file scope" {
+    // A variant with a payload is still a variant; `plain` is used, `payload` is not.
+    const payload = collectSourceCodes(
+        "error E {\n    plain\n    payload(i32)\n}\nfn f() -> !void { return error.plain; }\n",
+    );
+    try testing.expectEqual(@as(usize, 1), countCode(&payload, "L0006"));
+
+    // Known limitation: usages in other files are not visible (single-file rule).
+    const declaration_only = collectSourceCodes("error E {\n    used_elsewhere\n}\n");
+    try testing.expectEqual(@as(usize, 1), countCode(&declaration_only, "L0006"));
+    const usage_only = collectSourceCodes("fn f() -> !void { return error.used_elsewhere; }\n");
+    try testing.expectEqual(@as(usize, 0), countCode(&usage_only, "L0006"));
 }

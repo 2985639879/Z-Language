@@ -11282,6 +11282,11 @@ test "codegen: M3-4 coverage — instrumented counters/table sorted, default off
     try std.testing.expect(std.mem.indexOf(u8, c, "z_cov_lines[") != null);
     try std.testing.expect(std.mem.indexOf(u8, c, "z_cov_lines_table[]") != null);
     try std.testing.expect(std.mem.indexOf(u8, c, "@L\\t%s\\t%d\\t%u") != null);
+    // M3-7: branch truth/total counters + @B/@N dump records.
+    try std.testing.expect(std.mem.indexOf(u8, c, "z_cov_br_true[") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "z_cov_br_total[") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "@B\\t%s\\t%d\\t%u") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "@N\\t%s\\t%d\\t%u") != null);
     // stable sorted table by c_name: z_main, z_never, z_unused? only these 3.
     const main_pos = std.mem.indexOf(u8, c, "\"z_main\"").?;
     const never_pos = std.mem.indexOf(u8, c, "\"z_never\"").?;
@@ -11294,5 +11299,6 @@ test "codegen: M3-4 coverage — instrumented counters/table sorted, default off
     const plain = try t.emitProgram(file);
     try std.testing.expect(std.mem.indexOf(u8, plain, "z_cov_counts") == null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "z_cov_lines") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "z_cov_br_") == null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "Z_COVERAGE_FILE") == null);
 }

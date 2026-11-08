@@ -2314,7 +2314,7 @@ test "pipeline: M3-4 --coverage dump + append merge" {
         \\import std.io;
         \\fn used() -> void { io.println("used"); }
         \\fn never() -> void {}
-        \\fn main() -> void { used(); }
+        \\fn main() -> void { used(); if (1 < 2) { } }
         \\
     );
     const bin = try build(alloc, .{ .input = src, .output = dir ++ "/main", .optimize = .Debug, .coverage = true });
@@ -2328,6 +2328,8 @@ test "pipeline: M3-4 --coverage dump + append merge" {
     try std.testing.expect(std.mem.indexOf(u8, data, "z_used\t1\ttest.z") != null or std.mem.indexOf(u8, data, "z_used\t1\t") != null);
     try std.testing.expect(std.mem.indexOf(u8, data, "z_never\t0\t") != null);
     try std.testing.expect(std.mem.indexOf(u8, data, "z_main\t1\t") != null);
+    try std.testing.expect(std.mem.indexOf(u8, data, "@B\t") != null);
+    try std.testing.expect(std.mem.indexOf(u8, data, "@N\t") != null);
     // second run appends; merging sums counts per (c_name,file,line).
     _ = try std.process.Child.run(.{ .allocator = alloc, .argv = &[_][]const u8{bin}, .env_map = &env, .max_output_bytes = 1024 * 1024 });
     const data2 = try std.fs.cwd().readFileAlloc(alloc, cov, 1024 * 1024);

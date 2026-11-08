@@ -13,6 +13,12 @@ fn never() -> void {
     io.println("never");
 }
 
+fn never_if() -> void {
+    if (cond_false()) {
+        io.println("never-if-body");
+    }
+}
+
 fn cond_true() -> bool {
     io.println("cond_true");
     return true;

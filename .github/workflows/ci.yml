@@ -95,6 +95,9 @@ jobs:
       - name: OTLP trace export end-to-end (§10.7, loopback)
         run: bash tests/otlp/run.sh
 
+      - name: OTLP logs + log file sink end-to-end (§10.7, loopback)
+        run: bash tests/otlp_logs/run.sh
+
       - name: HTTP semantics end-to-end (§15.2, loopback)
         run: bash tests/http_ext/run.sh
 

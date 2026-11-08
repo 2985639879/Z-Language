@@ -1,0 +1,85 @@
+#![unsafe]
+
+module main;
+
+import std.io;
+import std.log;
+import std.obs_rt;
+import std.otlp;
+import std.process;
+import std.text;
+
+// M3-7 OTLP logs e2e：
+//   argv[1]=ok port（stub 返回 200）、argv[2]=bad port（stub 返回 404）、argv[3]=log file
+//   1) 写入 ring 两条日志 → otlp_export_logs 到 ok stub；2) 导出到 bad stub 验证 404；
+//   3) 文件 sink 写入一条并检查计数。
+
+fn arg_at(i: usize) -> str {
+    return process.proc_arg(i);
+}
+
+fn parse_port(s: str) -> u16 {
+    var v: u16 = 0;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        let c = s[i];
+        if (c >= 48 and c <= 57) {
+            v = v * 10 + ((c - 48) as u16);
+        }
+        i += 1;
+    }
+    return v;
+}
+
+fn main() -> !void {
+    let argc = process.proc_argc();
+    if (argc < 4) {
+        io.eprintln("usage: server_main OK_PORT BAD_PORT LOGFILE");
+        return;
+    }
+    let ok_port = parse_port(arg_at(1));
+    let bad_port = parse_port(arg_at(2));
+    let logfile = arg_at(3);
+
+    log.log_recent_clear();
+    log.log_info("otlp-e2e-body");
+    log.log_info_kv("otlp-e2e-num", "n", 7);
+
+    let raw = @alloc(8192) catch |e| {
+        io.println("alloc_failed");
+        return;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    let ok_status = otlp.otlp_export_logs("127.0.0.1", ok_port, "svc-e2e", buf, 8192) catch |e| {
+        io.println("export_failed");
+        return;
+    };
+    io.print("export_status=");
+    io.print_int(ok_status as i64);
+    io.newline();
+    io.print("export_ok=");
+    io.print_bool(otlp.otlp_export_logs_ok(ok_status));
+    io.newline();
+
+    let bad_status = otlp.otlp_export_logs("127.0.0.1", bad_port, "svc-e2e", buf, 8192) catch |e| {
+        io.println("export404_failed");
+        return;
+    };
+    io.print("export404_status=");
+    io.print_int(bad_status as i64);
+    io.newline();
+    io.print("export404_ok=");
+    io.print_bool(otlp.otlp_export_logs_ok(bad_status));
+    io.newline();
+
+    log.log_set_file(logfile) catch |e| {
+        io.println("log_set_file_failed");
+        return;
+    };
+    log.log_info("file-sink-test");
+    io.print("file_written=");
+    io.print_int(log.log_file_written() as i64);
+    io.newline();
+    log.log_close_file();
+    io.println("otlp_e2e_ok");
+}

@@ -999,7 +999,6 @@ fn log_emit(level: i32, msg: str, key: str, value: str, value_is_int: bool, valu
     log_file_append(s);
 }
 
-
 // ---------------------------------------------------------------------------
 // M3-7：最近日志环形缓冲（32 条）与文件 sink
 // ---------------------------------------------------------------------------
@@ -1121,9 +1120,7 @@ fn log_file_append(line: str) -> void {
     var old_len: usize = 0;
     if (fs.fs_exists(path)) {
         old_len = (fs.fs_size(path) catch |e| {
-            tmp.file_errors += 1;
-            log_state_put(s, tmp);
-            return;
+                tmp.file_errors += 1; log_state_put(s, tmp); return;
         }) as usize;
     }
     let add = @len(line);
@@ -1175,8 +1172,7 @@ pub fn log_set_file(path: str) -> LogError!void {
     var old_len: usize = 0;
     if (fs.fs_exists(pv)) {
         old_len = (fs.fs_size(pv) catch |e| {
-            @free(copy as [*]u8, @len(path) + 1);
-            return error.log_io;
+                @free(copy as [*]u8, @len(path) + 1); return error.log_io;
         }) as usize;
     }
     let probe = @alloc(old_len + 1) catch |e| {

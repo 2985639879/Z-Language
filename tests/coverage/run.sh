@@ -68,6 +68,34 @@ else
     bad "line record format" "$(grep '^@L' "$COV" | head -5)"
 fi
 
+# M3-7 branch records: @B<TAB>file<TAB>line<TAB>true / @N<TAB>file<TAB>line<TAB>total.
+# cov_prog.z: if true line26 true=1,total=1; if false line31 true=0,total=1;
+# while line37 true=2,total=3; for-in line44 true=3,total=3.
+if grep -qE '^@B	.*cov_prog\.z	32	1$' "$COV" &&
+    grep -qE '^@N	.*cov_prog\.z	32	1$' "$COV" &&
+    grep -qE '^@B	.*cov_prog\.z	37	0$' "$COV" &&
+    grep -qE '^@N	.*cov_prog\.z	37	1$' "$COV" &&
+    grep -qE '^@B	.*cov_prog\.z	43	2$' "$COV" &&
+    grep -qE '^@N	.*cov_prog\.z	43	3$' "$COV" &&
+    grep -qE '^@B	.*cov_prog\.z	50	3$' "$COV" &&
+    grep -qE '^@N	.*cov_prog\.z	50	3$' "$COV" &&
+    awk -F'\t' '$1=="@N" && $4==0 { found=1 } END { exit found ? 0 : 1 }' "$COV"; then
+    ok "branch records @B/@N: if true/false, while iterations, for-in"
+else
+    bad "branch coverage records" "$(grep -E '^@B|^@N' "$COV" | head -20)"
+fi
+if awk -F'\t' '$1=="@B" || $1=="@N" { if (NF != 4) exit 1 }' "$COV"; then
+    ok "branch format @B/@N<TAB>file<TAB>line<TAB>count"
+else
+    bad "branch record format" "$(grep -E '^@B|^@N' "$COV" | head -5)"
+fi
+# 条件只求值一次：cond_true 有副作用打印，必须只出现 1 次。
+if [ "$(grep -c '^cond_true$' "$TMP/prog.out")" -eq 1 ]; then
+    ok "if condition evaluated exactly once (side-effect marker)"
+else
+    bad "if condition single evaluation" "cond_true count=$(grep -c '^cond_true$' "$TMP/prog.out")"
+fi
+
 # 2. 两次运行追加 + runner 合并（按 name/file/line 求和）
 Z_COVERAGE_FILE="$COV" "$TMP/prog" >/dev/null 2>&1
 if awk -F'\t' '$1=="z_used" { s += $2 } END { exit s == 2 ? 0 : 1 }' "$COV"; then

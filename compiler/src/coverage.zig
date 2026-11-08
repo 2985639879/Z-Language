@@ -54,6 +54,20 @@ pub const Record = struct {
     line: u32,
 };
 
+pub const BranchRecord = struct {
+    file: []const u8,
+    line: u32,
+    count: u64,
+};
+
+pub const BranchCoverage = struct {
+    line: u32,
+    /// Number of times the condition evaluated true.
+    true_count: u64,
+    /// Number of times the condition was evaluated at all.
+    total_count: u64,
+};
+
 pub const ParseStats = struct {
     records: usize = 0,
     invalid_lines: usize = 0,
@@ -65,6 +79,10 @@ pub const ParseResult = struct {
     /// M3-6 line-level counters (`@L<TAB>file<TAB>line<TAB>count`); when present
     /// they take precedence over function-declaration lines for `DA:` records.
     line_records: []Record = &.{},
+    /// M3-7 branch counters: `@B` (condition true count) and `@N` (condition total
+    /// evaluations) keyed by (file,line); BRDA/BRF/BRH are derived from these.
+    branch_true: []BranchRecord = &.{},
+    branch_total: []BranchRecord = &.{},
     stats: ParseStats,
 };
 
@@ -85,10 +103,13 @@ pub const FileCoverage = struct {
     file: []const u8,
     functions: []FunctionCoverage,
     lines: []LineCoverage,
+    branches: []BranchCoverage = &.{},
     fn_found: usize,
     fn_hit: usize,
     line_found: usize,
     line_hit: usize,
+    br_found: usize = 0,
+    br_hit: usize = 0,
 };
 
 pub const default_pattern_prefix = "z-cov";
@@ -198,7 +219,7 @@ pub fn report(alloc: Allocator, args: []const []const u8, stdout: anytype, stder
         try stderr.writeAll("z coverage report: no valid coverage records\n");
         return 2;
     }
-    const coverage = try buildCoverage(alloc, parsed.records, parsed.line_records);
+    const coverage = try buildCoverage(alloc, parsed.records, parsed.line_records, parsed.branch_true, parsed.branch_total);
     const lcov = try buildLcov(alloc, coverage);
     const file = std.fs.cwd().createFile(out_path, .{ .truncate = true }) catch |e| {
         try stderr.print("z coverage report: cannot write '{s}': {s}\n", .{ out_path, @errorName(e) });
@@ -232,9 +253,11 @@ pub fn cleanDir(alloc: Allocator, dir: []const u8) !usize {
 pub fn parseDataFiles(alloc: Allocator, paths: []const []const u8) !ParseResult {
     var records = std.ArrayList(Record).init(alloc);
     var line_records = std.ArrayList(Record).init(alloc);
+    var branch_true = std.ArrayList(BranchRecord).init(alloc);
+    var branch_total = std.ArrayList(BranchRecord).init(alloc);
     var stats = ParseStats{};
     for (paths) |path| {
-        parseDataFile(alloc, path, &records, &line_records, &stats) catch |e| switch (e) {
+        parseDataFile(alloc, path, &records, &line_records, &branch_true, &branch_total, &stats) catch |e| switch (e) {
             error.OutOfMemory => return e,
             else => {
                 // Unreadable file: count the whole file as invalid rather than
@@ -245,10 +268,16 @@ pub fn parseDataFiles(alloc: Allocator, paths: []const []const u8) !ParseResult 
         stats.files += 1;
     }
     stats.records = records.items.len;
-    return .{ .records = try records.toOwnedSlice(), .line_records = try line_records.toOwnedSlice(), .stats = stats };
+    return .{
+        .records = try records.toOwnedSlice(),
+        .line_records = try line_records.toOwnedSlice(),
+        .branch_true = try branch_true.toOwnedSlice(),
+        .branch_total = try branch_total.toOwnedSlice(),
+        .stats = stats,
+    };
 }
 
-fn parseDataFile(alloc: Allocator, path: []const u8, records: *std.ArrayList(Record), line_records: *std.ArrayList(Record), stats: *ParseStats) !void {
+fn parseDataFile(alloc: Allocator, path: []const u8, records: *std.ArrayList(Record), line_records: *std.ArrayList(Record), branch_true: *std.ArrayList(BranchRecord), branch_total: *std.ArrayList(BranchRecord), stats: *ParseStats) !void {
     const data = try std.fs.cwd().readFileAlloc(alloc, path, 64 * 1024 * 1024);
     var it = std.mem.splitScalar(u8, data, '\n');
     while (it.next()) |raw| {
@@ -271,6 +300,35 @@ fn parseDataFile(alloc: Allocator, path: []const u8, records: *std.ArrayList(Rec
         const count_text = fields[1];
         const file = fields[2];
         const line_text = fields[3];
+        if (std.mem.eql(u8, name, "@B") or std.mem.eql(u8, name, "@N")) {
+            // M3-7 branch record: @B/@N <file> <line> <count>
+            const b_file = count_text;
+            const b_line_text = file;
+            const b_count_text = line_text;
+            if (b_file.len == 0) {
+                stats.invalid_lines += 1;
+                continue;
+            }
+            const b_count = std.fmt.parseInt(u64, b_count_text, 10) catch {
+                stats.invalid_lines += 1;
+                continue;
+            };
+            const b_line_u64 = std.fmt.parseInt(u64, b_line_text, 10) catch {
+                stats.invalid_lines += 1;
+                continue;
+            };
+            if (b_line_u64 == 0 or b_line_u64 > std.math.maxInt(u32)) {
+                stats.invalid_lines += 1;
+                continue;
+            }
+            const rec = BranchRecord{ .file = b_file, .line = @intCast(b_line_u64), .count = b_count };
+            if (std.mem.eql(u8, name, "@B")) {
+                try branch_true.append(rec);
+            } else {
+                try branch_total.append(rec);
+            }
+            continue;
+        }
         if (std.mem.eql(u8, name, "@L")) {
             // M3-6 line record: @L <file> <line> <count>
             const l_file = count_text;
@@ -368,7 +426,45 @@ const FileBuilder = struct {
     }
 };
 
-pub fn buildCoverage(alloc: Allocator, records: []const Record, line_records: []const Record) ![]FileCoverage {
+const BranchBuilder = struct {
+    lines: std.ArrayList(BranchCoverage),
+
+    fn init(alloc: Allocator) BranchBuilder {
+        return .{ .lines = std.ArrayList(BranchCoverage).init(alloc) };
+    }
+    fn findOrAdd(self: *BranchBuilder, line: u32) !usize {
+        for (self.lines.items, 0..) |b, i| {
+            if (b.line == line) return i;
+        }
+        try self.lines.append(.{ .line = line, .true_count = 0, .total_count = 0 });
+        return self.lines.items.len - 1;
+    }
+    fn addTotal(self: *BranchBuilder, line: u32, count: u64) !void {
+        const i = try self.findOrAdd(line);
+        self.lines.items[i].total_count +|= count;
+    }
+    fn addTrue(self: *BranchBuilder, line: u32, count: u64) !void {
+        const i = try self.findOrAdd(line);
+        self.lines.items[i].true_count +|= count;
+    }
+    fn finish(self: *BranchBuilder, alloc: Allocator) ![]BranchCoverage {
+        // Sort by line for deterministic lcov output.
+        const items = self.lines.items;
+        var i: usize = 1;
+        while (i < items.len) : (i += 1) {
+            const cur = items[i];
+            var j = i;
+            while (j > 0 and cur.line < items[j - 1].line) : (j -= 1) items[j] = items[j - 1];
+            items[j] = cur;
+        }
+        for (items) |*b| {
+            if (b.total_count < b.true_count) b.total_count = b.true_count;
+        }
+        return alloc.dupe(BranchCoverage, items);
+    }
+};
+
+pub fn buildCoverage(alloc: Allocator, records: []const Record, line_records: []const Record, branch_true: []const BranchRecord, branch_total: []const BranchRecord) ![]FileCoverage {
     var builders = std.ArrayList(FileBuilder).init(alloc);
     var file_index = std.StringHashMap(usize).init(alloc);
     for (records) |rec| {
@@ -415,6 +511,19 @@ pub fn buildCoverage(alloc: Allocator, records: []const Record, line_records: []
         }
     }
 
+    // M3-7: join @B/@N by (file,line) into branch coverage per file builder.
+    var br_builders = std.StringHashMap(BranchBuilder).init(alloc);
+    for (branch_total) |bt| {
+        const gop = try br_builders.getOrPut(bt.file);
+        if (!gop.found_existing) gop.value_ptr.* = BranchBuilder.init(alloc);
+        try gop.value_ptr.addTotal(bt.line, bt.count);
+    }
+    for (branch_true) |bt| {
+        const gop = try br_builders.getOrPut(bt.file);
+        if (!gop.found_existing) gop.value_ptr.* = BranchBuilder.init(alloc);
+        try gop.value_ptr.addTrue(bt.line, bt.count);
+    }
+
     var files = std.ArrayList(FileCoverage).init(alloc);
     for (builders.items) |*fb| {
         sortFunctions(fb.functions.items);
@@ -432,14 +541,29 @@ pub fn buildCoverage(alloc: Allocator, records: []const Record, line_records: []
         const line_found = fb.lines.items.len;
         const functions = try fb.functions.toOwnedSlice();
         const lines = try fb.lines.toOwnedSlice();
+        var branches: []BranchCoverage = &.{};
+        var br_found: usize = 0;
+        var br_hit: usize = 0;
+        if (br_builders.getPtr(fb.file)) |bb| {
+            const brs = try bb.finish(alloc);
+            branches = brs;
+            br_found = branches.len * 2;
+            for (branches) |b| {
+                if (b.true_count != 0) br_hit += 1;
+                if (b.total_count > b.true_count) br_hit += 1;
+            }
+        }
         try files.append(.{
             .file = fb.file,
             .functions = functions,
             .lines = lines,
+            .branches = branches,
             .fn_found = fn_found,
             .fn_hit = fn_hit,
             .line_found = line_found,
             .line_hit = line_hit,
+            .br_found = br_found,
+            .br_hit = br_hit,
         });
     }
     // Deterministic file order.
@@ -470,6 +594,15 @@ pub fn buildLcov(alloc: Allocator, files: []const FileCoverage) ![]u8 {
         try w.print("FNF:{d}\nFNH:{d}\n", .{ fc.fn_found, fc.fn_hit });
         for (fc.lines) |l| try w.print("DA:{d},{d}\n", .{ l.line, l.hits });
         try w.print("LF:{d}\nLH:{d}\n", .{ fc.line_found, fc.line_hit });
+        for (fc.branches) |b| {
+            const false_count = if (b.total_count > b.true_count) b.total_count - b.true_count else 0;
+            if (b.total_count == 0) {
+                try w.print("BRDA:{d},0,0,-\nBRDA:{d},0,1,-\n", .{ b.line, b.line });
+            } else {
+                try w.print("BRDA:{d},0,0,{d}\nBRDA:{d},0,1,{d}\n", .{ b.line, b.true_count, b.line, false_count });
+            }
+        }
+        try w.print("BRF:{d}\nBRH:{d}\n", .{ fc.br_found, fc.br_hit });
         try w.writeAll("end_of_record\n");
     }
     return out.toOwnedSlice();
@@ -639,7 +772,7 @@ test "coverage: lcov output groups functions/lines and aggregates duplicates" {
     );
     const path = try absOf(&tmp, a, "z-cov.txt");
     const parsed = try parseDataFiles(a, &.{path});
-    const files = try buildCoverage(a, parsed.records, parsed.line_records);
+    const files = try buildCoverage(a, parsed.records, parsed.line_records, parsed.branch_true, parsed.branch_total);
     try testing.expectEqual(@as(usize, 2), files.len);
     try testing.expectEqualStrings("a.z", files[0].file);
     try testing.expectEqual(@as(usize, 2), files[0].fn_found);
@@ -661,6 +794,8 @@ test "coverage: lcov output groups functions/lines and aggregates duplicates" {
         \\DA:3,0
         \\LF:3
         \\LH:2
+        \\BRF:0
+        \\BRH:0
         \\end_of_record
         \\SF:b.z
         \\FN:10,run
@@ -670,11 +805,47 @@ test "coverage: lcov output groups functions/lines and aggregates duplicates" {
         \\DA:10,1
         \\LF:1
         \\LH:1
+        \\BRF:0
+        \\BRH:0
         \\end_of_record
         \\
     ;
     try testing.expectEqualStrings(expected, lcov);
     try testing.expect(std.mem.endsWith(u8, lcov, "end_of_record\n"));
+}
+
+test "coverage: @B/@N branch records produce BRDA/BRF/BRH" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeRel(
+        &tmp,
+        "z-cov.txt",
+        "main\t1\ta.z\t1\n" ++
+            "@L\ta.z\t2\t2\n" ++
+            "@B\ta.z\t3\t1\n" ++
+            "@N\ta.z\t3\t3\n" ++
+            "@B\ta.z\t4\t0\n" ++
+            "@N\ta.z\t4\t0\n",
+    );
+    const path = try absOf(&tmp, a, "z-cov.txt");
+    const parsed = try parseDataFiles(a, &.{path});
+    try testing.expectEqual(@as(usize, 2), parsed.branch_true.len);
+    try testing.expectEqual(@as(usize, 2), parsed.branch_total.len);
+    const files = try buildCoverage(a, parsed.records, parsed.line_records, parsed.branch_true, parsed.branch_total);
+    try testing.expectEqual(@as(usize, 1), files.len);
+    try testing.expectEqual(@as(usize, 2), files[0].branches.len);
+    try testing.expectEqual(@as(usize, 4), files[0].br_found);
+    // line 3: one true, two false => both branches hit; line 4: not executed.
+    try testing.expectEqual(@as(usize, 2), files[0].br_hit);
+    const lcov = try buildLcov(a, files);
+    try testing.expect(std.mem.indexOf(u8, lcov, "BRDA:3,0,0,1") != null);
+    try testing.expect(std.mem.indexOf(u8, lcov, "BRDA:3,0,1,2") != null);
+    try testing.expect(std.mem.indexOf(u8, lcov, "BRDA:4,0,0,-") != null);
+    try testing.expect(std.mem.indexOf(u8, lcov, "BRF:4") != null);
+    try testing.expect(std.mem.indexOf(u8, lcov, "BRH:2") != null);
 }
 
 test "coverage: summary percentages (functions) and empty coverage" {
@@ -692,7 +863,7 @@ test "coverage: summary percentages (functions) and empty coverage" {
     );
     const path = try absOf(&tmp, a, "z-cov.txt");
     const parsed = try parseDataFiles(a, &.{path});
-    const files = try buildCoverage(a, parsed.records, parsed.line_records);
+    const files = try buildCoverage(a, parsed.records, parsed.line_records, parsed.branch_true, parsed.branch_total);
     const summary = try buildSummary(a, files);
     const expected =
         \\coverage summary (functions):
@@ -703,7 +874,7 @@ test "coverage: summary percentages (functions) and empty coverage" {
     ;
     try testing.expectEqualStrings(expected, summary);
     // Empty coverage still renders a zero total (report() exits 2 earlier).
-    const empty_files = try buildCoverage(a, &.{}, &.{});
+    const empty_files = try buildCoverage(a, &.{}, &.{}, &.{}, &.{});
     try testing.expectEqual(@as(usize, 0), empty_files.len);
     try testing.expectEqualStrings("TN:\n", try buildLcov(a, empty_files));
     const empty_summary = try buildSummary(a, empty_files);
