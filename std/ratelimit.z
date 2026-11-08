@@ -1,0 +1,323 @@
+#![unsafe]
+
+//! Z M3-2 标准库：限流（规范 §10.4.3）。
+//!
+//! * `TokenBucket`：令牌桶（容量/补充速率/饱和截断/时钟回退保护）；
+//! * `SlidingWindow`：定长分段滑动窗口（16 槽，窗口内计数 ≤ limit）。
+//!
+//! 复杂度：try_acquire/allow O(1)（滑动窗口 O(16)）；分配：无（值内联存储）；
+//! 线程安全：否——单线程调用方（每请求用锁或独立实例）。
+//! 限制：无分布式/跨进程限流、无持久化；时钟使用调用方传入的单调 ns。
+
+error RateError {
+    rate_invalid
+}
+
+pub const RATE_NS_PER_SEC: u64 = 1000000000;
+
+/// 令牌桶：`try_acquire(n, now_ns)` 消耗 n 个令牌；不足返回 false（不消耗）。
+pub class TokenBucket {
+    capacity: i64
+    refill_per_sec: i64
+    tokens: i64
+    last_ns: u64
+
+    fn refill(self: &mut TokenBucket, now_ns: u64) -> void {
+        if (now_ns < self.last_ns) {
+            // 时钟回退：不补充；把基准拉回 now_ns（安全退化，不增加令牌）。
+            self.last_ns = now_ns;
+            return;
+        }
+        let delta = now_ns - self.last_ns;
+        if (delta == 0) {
+            return;
+        }
+        let secs = delta / RATE_NS_PER_SEC;
+        var add: i64 = self.capacity;
+        if ((secs as i64) < self.capacity) {
+            let rem = delta % RATE_NS_PER_SEC;
+            add = (secs as i64) * self.refill_per_sec;
+            add += ((rem as i64) * self.refill_per_sec) / (RATE_NS_PER_SEC as i64);
+        }
+        let max_add = self.capacity - self.tokens;
+        if (add >= max_add) {
+            self.tokens = self.capacity;
+        } else {
+            self.tokens += add;
+        }
+        self.last_ns = now_ns;
+        return;
+    }
+
+    /// 尝试消耗 n 个令牌（n<=0 / n>capacity → false）。
+    pub fn try_acquire(self: &mut TokenBucket, n: i64, now_ns: u64) -> bool {
+        if (n <= 0 or n > self.capacity) {
+            return false;
+        }
+        self.refill(now_ns);
+        if (self.tokens >= n) {
+            self.tokens -= n;
+            return true;
+        }
+        return false;
+    }
+
+    /// 当前可用令牌数（按 now_ns 投射补充，不改状态）。
+    pub fn available(self: &TokenBucket, now_ns: u64) -> i64 {
+        if (now_ns <= self.last_ns) {
+            return self.tokens;
+        }
+        let delta = now_ns - self.last_ns;
+        let secs = delta / RATE_NS_PER_SEC;
+        if ((secs as i64) >= self.capacity) {
+            return self.capacity;
+        }
+        let rem = delta % RATE_NS_PER_SEC;
+        var add: i64 = (secs as i64) * self.refill_per_sec;
+        add += ((rem as i64) * self.refill_per_sec) / (RATE_NS_PER_SEC as i64);
+        if (add >= self.capacity - self.tokens) {
+            return self.capacity;
+        }
+        return self.tokens + add;
+    }
+
+    pub fn capacity(self: &TokenBucket) -> i64 {
+        return self.capacity;
+    }
+}
+
+/// 创建令牌桶（capacity>0、refill_per_sec>0）。
+pub fn token_bucket_new(capacity: i64, refill_per_sec: i64, now_ns: u64) -> RateError!TokenBucket {
+    if (capacity <= 0 or refill_per_sec <= 0) {
+        return error.rate_invalid;
+    }
+    return TokenBucket {
+        capacity: capacity,
+        refill_per_sec: refill_per_sec,
+        tokens: capacity,
+        last_ns: now_ns
+    };
+}
+
+pub const SLIDING_WINDOW_BUCKETS: usize = 16;
+
+/// 定长分段滑动窗口：窗口 window_ns 分 16 槽，窗口内累计 ≤ limit。
+pub class SlidingWindow {
+    window_ns: u64
+    limit: i64
+    slot_ns: u64
+    base_ns: u64
+    cur: u64
+    buckets: [16]i64
+
+    fn advance(self: &mut SlidingWindow, now_ns: u64) -> void {
+        if (now_ns < self.base_ns) {
+            self.base_ns = now_ns;
+            self.cur = 0;
+            var i: usize = 0;
+            while (i < SLIDING_WINDOW_BUCKETS) {
+                self.buckets[i] = 0;
+                i += 1;
+            }
+            return;
+        }
+        let idx = (now_ns - self.base_ns) / self.slot_ns;
+        if (idx <= self.cur) {
+            return;
+        }
+        var step = self.cur + 1;
+        while (step <= idx) {
+            self.buckets[step % (SLIDING_WINDOW_BUCKETS as u64)] = 0;
+            step += 1;
+        }
+        self.cur = idx;
+    }
+
+    fn total(self: &SlidingWindow) -> i64 {
+        var s: i64 = 0;
+        var i: usize = 0;
+        while (i < SLIDING_WINDOW_BUCKETS) {
+            s += self.buckets[i];
+            i += 1;
+        }
+        return s;
+    }
+
+    /// 尝试放行一次（窗口内计数 < limit → 计数并 true）。
+    pub fn allow(self: &mut SlidingWindow, now_ns: u64) -> bool {
+        self.advance(now_ns);
+        let tot = self.total();
+        if (tot >= self.limit) {
+            return false;
+        }
+        self.buckets[self.cur % (SLIDING_WINDOW_BUCKETS as u64)] += 1;
+        return true;
+    }
+
+    /// 当前窗口剩余配额（按 now_ns 投射，不改状态）。
+    pub fn remaining(self: &SlidingWindow, now_ns: u64) -> i64 {
+        var sum = self.total();
+        if (now_ns >= self.base_ns) {
+            let idx = (now_ns - self.base_ns) / self.slot_ns;
+            if (idx > self.cur) {
+                var step = self.cur + 1;
+                while (step <= idx) {
+                    let b = step % (SLIDING_WINDOW_BUCKETS as u64);
+                    sum -= self.buckets[b];
+                    step += 1;
+                }
+            }
+        }
+        let r = self.limit - sum;
+        if (r < 0) {
+            return 0;
+        }
+        return r;
+    }
+
+    pub fn reset(self: &mut SlidingWindow) -> void {
+        self.cur = 0;
+        self.base_ns = 0;
+        var i: usize = 0;
+        while (i < SLIDING_WINDOW_BUCKETS) {
+            self.buckets[i] = 0;
+            i += 1;
+        }
+    }
+}
+
+/// 创建滑动窗口（window_ns>0、limit>0）。
+pub fn sliding_window_new(window_ns: u64, limit: i64) -> RateError!SlidingWindow {
+    if (window_ns == 0 or limit <= 0) {
+        return error.rate_invalid;
+    }
+    var slot_ns = window_ns / (SLIDING_WINDOW_BUCKETS as u64);
+    if (slot_ns == 0) {
+        slot_ns = 1;
+    }
+    return SlidingWindow {
+        window_ns: window_ns,
+        limit: limit,
+        slot_ns: slot_ns,
+        base_ns: 0,
+        cur: 0,
+        buckets: [16]i64{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+}
+
+#[test]
+fn test_token_bucket() -> !void {
+    var tb = token_bucket_new(2, 1, 0) catch |e| {
+        return error.rate_test_failed;
+    };
+    if (tb.try_acquire(1, 0) == false) {
+        return error.rate_test_failed;
+    }
+    if (tb.try_acquire(1, 0) == false) {
+        return error.rate_test_failed;
+    }
+    if (tb.try_acquire(1, 0)) {
+        return error.rate_test_failed;
+    }
+    if (tb.available(0) != 0) {
+        return error.rate_test_failed;
+    }
+    if (tb.try_acquire(1, RATE_NS_PER_SEC) == false) {
+        return error.rate_test_failed;
+    }
+    if (tb.try_acquire(1, 0)) {
+        return error.rate_test_failed;
+    }
+    if (tb.available((100 as u64) * RATE_NS_PER_SEC) != 2) {
+        return error.rate_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_sliding_window() -> !void {
+    var sw = sliding_window_new(1000, 2) catch |e| {
+        return error.rate_test_failed;
+    };
+    if (sw.allow(0) == false) {
+        return error.rate_test_failed;
+    }
+    if (sw.allow(10) == false) {
+        return error.rate_test_failed;
+    }
+    if (sw.allow(20)) {
+        return error.rate_test_failed;
+    }
+    if (sw.remaining(20) != 0) {
+        return error.rate_test_failed;
+    }
+    if (sw.allow(2000) == false) {
+        return error.rate_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_rate_invalid() -> !void {
+    token_bucket_new(0, 1, 0) catch |e| {
+        token_bucket_new(1, 0, 0) catch |e2| {
+            sliding_window_new(0, 1) catch |e3| {
+                return;
+            };
+            return error.rate_test_failed;
+        };
+        return error.rate_test_failed;
+    };
+    return error.rate_test_failed;
+}
+
+#[test]
+fn test_token_bucket_bounds() -> !void {
+    var tb = token_bucket_new(3, 2, 0) catch |e| {
+        return error.rate_test_failed;
+    };
+    if (tb.try_acquire(0, 0)) {
+        return error.rate_test_failed;
+    }
+    if (tb.try_acquire(4, 0)) {
+        return error.rate_test_failed;
+    }
+    if (tb.try_acquire(3, 0) == false) {
+        return error.rate_test_failed;
+    }
+    // 0.5s 补充 1 个（2/s）
+    if (tb.available(RATE_NS_PER_SEC / 2) != 1) {
+        return error.rate_test_failed;
+    }
+    if (tb.try_acquire(1, RATE_NS_PER_SEC / 2) == false) {
+        return error.rate_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_sliding_window_remaining() -> !void {
+    var sw = sliding_window_new(1000, 3) catch |e| {
+        return error.rate_test_failed;
+    };
+    if (sw.allow(0) == false) {
+        return error.rate_test_failed;
+    }
+    if (sw.remaining(0) != 2) {
+        return error.rate_test_failed;
+    }
+    if (sw.allow(0) == false) {
+        return error.rate_test_failed;
+    }
+    if (sw.allow(0) == false) {
+        return error.rate_test_failed;
+    }
+    if (sw.allow(0)) {
+        return error.rate_test_failed;
+    }
+    // 窗口推进后可再次放行
+    if (sw.allow(1500) == false) {
+        return error.rate_test_failed;
+    }
+    return;
+}

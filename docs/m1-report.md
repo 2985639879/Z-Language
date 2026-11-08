@@ -46,7 +46,7 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1296 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1331 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 运行时并发/通道/OS | `runtime/test_zrt_concurrency.c` | 274 checks, 0 failures |
@@ -395,10 +395,27 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   CORS（`*`+credentials 拒绝）；e2e 42 断言。
 - 工具链：`z bench`、`z doc`（Markdown API）、`z fix --edition`（最小迁移，幂等/--check/--dry-run）、
   `z build -g` DWARF v5（readelf 校验）；`tests/tools/run.sh` 11/11。
-- 证据：`./z test std` 29、stdlib_extra 41/41、http_ext 3/3、tools 11/11、单测 1296、fmt 145 文件、
+- 证据：`./z test std` 29、stdlib_extra 41/41、http_ext 3/3、tools 11/11、单测 1331、fmt 150 文件、
   code_size 重新基线（std API 增长）。
 - 限制：crypto 无 SHA-1/MD5/AES/签名；CLI 无子命令树/本地化；Deque/PQ 仅 i64；CheckedSlice 每次检查；
   HTTP 语义层无 TLS/分布式幂等/radix；doc 行级扫描；fix 迁移集最小。
+
+## 4.31 M3-2 epoll HTTP reactor + 语言补全 + 限流/Secrets/Lint（RFC-0023）
+
+- runtime：epoll 事件驱动 HTTP（非阻塞状态机、有界队列+worker 池、keep-alive 不绑定 worker、
+  idle 5s、half-request 408、队列满 503、优雅停止、WS 升级兼容、legacy 回退）；自测 **36/0**
+  （1000 并发 keep-alive ×2 轮 workers=4 全 200、200 idle 不占 worker、背压 503）；
+  C10K 探针 keepalive 500/1000 并发 × workers 4/32 → 0 fail（M2-27 时 2310/4180/810 失败），
+  p99 8.6–24.9ms；**不宣称 10k 活连接**。
+- checker：裸指针隐式转换（&→*、&mut→*mut、*mut→*、只读写 E0202）；Send/Sync 最小检查
+  （spawn/detach 非 Send 实参 E0702）；checker **322**（+11）。
+- std：ratelimit（TokenBucket/SlidingWindow）、pool（FixedPool 零堆分配）、audit（mask_secret/
+  redact_key）；stdlib_extra **46/46**。
+- tooling：lint_rules（L0007/L0008/L0009，8 单测）+ pipeline 源级 lint + fmt 折行修复（196 单测）；
+  tests/lint **7/7**。
+- codegen：局部固定数组直出（安全子集），37 单测；§8.4 测量受机器负载污染（见 safety-checks §14），
+  未宣称改善。
+- 门禁：单测 **1331**、fmt **150 文件**、run.sh 29/51、专项 e2e 全绿、code_size PASS。
 
 ## 5. 已实现 / 未实现（摘要）
 

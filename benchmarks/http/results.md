@@ -122,3 +122,60 @@ python3 benchmarks/http/client_many.py --connections 500 --threads 500 --workers
 # 1000 连接批次（100 threads×10 请求）
 python3 benchmarks/http/client_many.py --connections 1000 --threads 100 --workers 4 --mode keepalive
 ```
+
+---
+
+## M3-2 epoll reactor（1000 并发 keep-alive，诚实对照）
+
+> 同一脚本 `python3 benchmarks/http/client_many.py`（客户端代码未改；服务端为 M3-2 工作区的
+> epoll reactor 默认路径，未提交）。服务端仍是 `tests/http/server_main.z` 的同步 handler 与
+> `new_server(addr, workers, queue)`；runtime 现在把 listener/连接放进 epoll（非阻塞读 +
+> per-connection 请求状态机），完整请求投递到有界队列由 worker 调 handler 并写响应；
+> keep-alive 连接不再绑定 worker，idle 5 s 关闭，队列满回 503。
+> 环境：Linux x86_64，loopback，客户端 python3 threads+sockets（5 s socket 超时，
+> `threads` 为同时打开的客户端 socket 上限）；数据为单机相对观察，不设门禁。
+
+### 结果（客户端观测；M2-27 数据取自本文件上一节）
+
+| # | 模式 | 连接 | threads | workers | M2-27 ok/fail | M3-2 ok/fail | M2-27 p50 / p99 | M3-2 p50 / p99 | M2 wall | M3-2 wall |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 8 | keep-alive ×10 | 500 | 500 | 4 | 2690 / **2310** | **5000 / 0** | 0.43 / 138.78 ms | 1.3 / 8.6 ms | 0.415 s | 0.781 s |
+| 9 | keep-alive ×10 | 500 | 500 | 32 | 5000 / 0 | **5000 / 0** | 1.30 / 7.00 ms | 1.3 / 7.8 ms | 0.605 s | 0.687 s |
+| 10 | keep-alive ×10 | 1000 | 100 | 4 | 5820 / **4180** | **10000 / 0** | 0.21 / 112.28 ms | 5.1 / 23.2 ms | 0.532 s | 0.841 s |
+| 11 | keep-alive ×10 | 1000 | 100 | 32 | 9190 / **810** | **10000 / 0** | 2.63 / 67.19 ms | 6.9 / 24.9 ms | 0.853 s | 0.966 s |
+| 12 | keep-alive ×10 | 1000 | 1000 | 4 | （未测） | **10000 / 0** | — | 1.2 / 8.8 ms | — | 1.452 s |
+| 13 | keep-alive ×10 | 1000 | 1000 | 32 | （未测） | **10000 / 0** | — | 1.9 / 11.3 ms | — | 1.669 s |
+
+- 行 8/10/11 是 M2-27 的失败行：阻塞工作池下 **500/1000 并发 keep-alive 请求被拒/提前关闭**
+  （timeout=0，连接在 accept/queue 侧被丢弃）；epoll reactor 下同一命令 **全部成功、0 fail、0 timeout**。
+- 行 12/13 是新增的 **1000 个同时存活客户端 socket**（1000 客户端线程）真并发探针：两个
+  worker 档均 10000/10000 成功；`workers=4` 时 p50 1.2 ms / p99 8.8 ms。
+- `server_errors` 仍为 n/a（server 未提供 /metrics 端点，脚本不伪造计数）。
+- 数据解读：epoll 消除的是“连接绑定 worker / 队列 64 拒连”的结构性失败；wall 时间包含
+  python 客户端建连/线程调度成本（500–1000 线程），不代表服务端上限。
+
+### 结论（诚实）
+
+- **1000 并发 keep-alive 连接（每连接 10 请求）在 workers=4 下达成本次测试全成功**
+  （10000/10000，0 失败，p99 8.8 ms），idle 连接不占 worker；请求队列满时按设计返回 503
+  （自测 `runtime/test_zrt_http_epoll.c` 覆盖 700 并发 + 慢 handler 的背压路径）。
+- **仍不宣称 C10K 达成**：未测 10,000 个同时存活 socket（需要 10k 客户端线程/更高资源，
+  且 python 客户端本身是瓶颈）；运行时是单 epoll reactor + 同步 handler + 固定 worker 池，
+  无 io_uring、无 TLS、无 HTTP/2；worker 写响应使用阻塞 send（SO_SNDTIMEO 5 s），慢客户端
+  会占用 worker 最多 5 s。这些属 M3-3+ 工作。
+- 与 M2-27 相比，本次目标（1000 idling keep-alive、背压、优雅停止）已达成；`tests/http`
+  e2e（40 passed ×3 iterations + coexist）与全部既有 runtime 自测保持绿色。
+
+### 复现
+
+```bash
+# M3-2 对照命令（与 M2-27 相同，默认即 epoll reactor）
+python3 benchmarks/http/client_many.py --connections 500  --threads 500  --workers 4  --mode keepalive --requests-per-conn 10
+python3 benchmarks/http/client_many.py --connections 500  --threads 500  --workers 32 --mode keepalive --requests-per-conn 10
+python3 benchmarks/http/client_many.py --connections 1000 --threads 100  --workers 4  --mode keepalive
+python3 benchmarks/http/client_many.py --connections 1000 --threads 100  --workers 32 --mode keepalive
+python3 benchmarks/http/client_many.py --connections 1000 --threads 1000 --workers 4  --mode keepalive
+python3 benchmarks/http/client_many.py --connections 1000 --threads 1000 --workers 32 --mode keepalive
+# 回退到旧阻塞实现（对照/排障）
+ZRT_HTTP_LEGACY=1 python3 benchmarks/http/client_many.py --connections 100 --threads 100 --workers 4 --mode keepalive
+```

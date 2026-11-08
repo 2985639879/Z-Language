@@ -13,6 +13,9 @@ import std.text;
 import std.crypto;
 import std.cli;
 import std.mem;
+import std.ratelimit;
+import std.pool;
+import std.audit;
 
 // M2-13 标准库扩展 e2e（RFC-0014）：args/env、文件读写、JSON、编码、集合、时间、随机。
 // 输出确定性（run.sh 3 次对比）；临时路径由 argv 传入。
@@ -624,6 +627,113 @@ fn main() -> !void {
     io.print_bool(pqok);
     io.newline();
     pq.free();
+
+    // M3-2：限流 / 定长池 / Secrets 脱敏。
+    var tbtok = ratelimit.token_bucket_new(2, 1, 0) catch |e| {
+        io.println("ratelimit_failed");
+        return;
+    };
+    var tbtok_ok = true;
+    if (tbtok.try_acquire(1, 0) == false) {
+        tbtok_ok = false;
+    }
+    if (tbtok.try_acquire(1, 0) == false) {
+        tbtok_ok = false;
+    }
+    if (tbtok.try_acquire(1, 0)) {
+        tbtok_ok = false;
+    }
+    if (tbtok.try_acquire(1, ratelimit.RATE_NS_PER_SEC) == false) {
+        tbtok_ok = false;
+    }
+    io.print("ratelimit_ok=");
+    io.print_bool(tbtok_ok);
+    io.newline();
+
+    var swin = ratelimit.sliding_window_new(1000, 2) catch |e| {
+        io.println("sliding_failed");
+        return;
+    };
+    var swin_ok = true;
+    if (swin.allow(0) == false) {
+        swin_ok = false;
+    }
+    if (swin.allow(10) == false) {
+        swin_ok = false;
+    }
+    if (swin.allow(20)) {
+        swin_ok = false;
+    }
+    if (swin.remaining(20) != 0) {
+        swin_ok = false;
+    }
+    io.print("sliding_window_ok=");
+    io.print_bool(swin_ok);
+    io.newline();
+
+    var pflags: [4]u8 = [4]u8{ 0, 0, 0, 0 };
+    var fpool = pool.fixed_pool_init((&mut pflags[0]) as *mut u8, 4) catch |e| {
+        io.println("pool_failed");
+        return;
+    };
+    let slot0 = fpool.get() orelse {
+        io.println("pool_failed");
+        return;
+    };
+    let slot1 = fpool.get() orelse {
+        io.println("pool_failed");
+        return;
+    };
+    let p_inuse = fpool.in_use();
+    let p_avail = fpool.avail();
+    let p_putok = fpool.put(slot0);
+    let p_avail2 = fpool.avail();
+    io.print("pool_ok=");
+    io.print_bool(slot0 == 0 and slot1 == 1 and p_inuse == 2 and p_avail == 2 and p_putok and
+        p_avail2 == 3);
+    io.newline();
+
+    var au_buf: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let au_n = audit.mask_secret((&mut au_buf[0]) as *mut u8, "supersecret123");
+    io.print("mask=");
+    io.println(obs_rt.zrt_str_make((&mut au_buf[0]) as *mut u8, au_n));
+    io.print("audit_ok=");
+    io.print_bool(audit.audit_redact_key("Password") and audit.audit_redact_key("X-Api-Token")
+        and (audit.audit_redact_key("username") == false));
+    io.newline();
 
     io.println("stdlib_extra_ok");
 }

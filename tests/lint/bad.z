@@ -1,0 +1,8 @@
+module main;
+
+fn main() -> i32 {
+    let api_token = "supersecret123";
+    let p = "../etc/passwd";
+    let q = "SELECT * FROM users WHERE id = " + p;
+    return 0;
+}

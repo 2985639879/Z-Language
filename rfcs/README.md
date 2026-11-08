@@ -32,6 +32,7 @@
 | [0020](rfc-0020-protocol-tooling-polish.md) | TCP/FastCGI/快照/yank/OTLP traces | 已实现 | M2-26 |
 | [0021](rfc-0021-utf8-c10k.md) | UTF-8 最小支持 + C10K 探针 | 已实现 | M2-27 |
 | [0022](rfc-0022-stdlib-security-tooling.md) | 标准库补齐 + 工具链 + HTTP 语义层 | 已实现 | M3-1 |
+| [0023](rfc-0023-async-http-and-language-polish.md) | epoll HTTP reactor + 裸指针/Send-Sync + 限流/Secrets/Lint | 已实现 | M3-2 |
 | 0003 | 错误 payload | 提案（未实现，M3） | — |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。

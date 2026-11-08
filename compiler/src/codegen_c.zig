@@ -310,6 +310,8 @@ const Local = struct {
     /// Ranges were refined to a fixed point covering every loop iteration, so
     /// they stay valid even though assignments inside the loop mutate the value.
     invariant_ranges: bool = false,
+    /// M3-2: C declaration is a raw fixed array `T name[N]` (not `zaN_T`).
+    raw_array: bool = false,
     /// Loop-nesting depth at declaration time. Accumulator growth is bounded by
     /// only the loops entered *after* the declaration (the value is
     /// re-initialized each time the declaring enclosing loop iterates).
@@ -384,6 +386,8 @@ const Val = struct {
     /// `text` is a simple C lvalue (local/const/self) safe to evaluate
     /// repeatedly without a temporary copy.
     stable: bool = false,
+    /// M3-2: value text denotes a raw C array lvalue (`T name[N]`).
+    raw_array: bool = false,
     /// The value range stays valid across loop iterations (derived only from
     /// literals, immutable locals/consts, or the current induction range).
     /// Mutable aggregates invalidate it; this keeps §8.4.3.2 proofs sound.
@@ -507,6 +511,9 @@ const Self = struct {
     loop_bases: std.ArrayList(usize),
     /// RFC-0009: active `scope { }` C handles (innermost last) for `spawn`.
     scope_vars: std.ArrayList([]const u8),
+    /// M3-2: temporary flag so the outermost array literal of a raw local array
+    /// emits `{...}` (C array initializer) instead of `(zaN_T){ .d = {...} }`.
+    raw_array_init: bool = false,
     /// RFC-0015: while collecting *generic base declarations* (never emitted),
     /// unresolved `[N]T` refs are placeholder-typed instead of E0901; concrete
     /// instances always carry resolved `array` refs and use strict typing.
@@ -4056,7 +4063,7 @@ const Self = struct {
             },
             .ident => |x| {
                 if (self.lookupLocal(x.name)) |loc| {
-                    var v = Val{ .text = loc.cname, .ty = loc.ty, .lvalue = loc.mutable, .field_ranges = loc.field_ranges, .stable = true };
+                    var v = Val{ .text = loc.cname, .ty = loc.ty, .lvalue = loc.mutable, .field_ranges = loc.field_ranges, .stable = true, .raw_array = loc.raw_array };
                     v.rmin = loc.rmin;
                     v.rmax = loc.rmax;
                     v.range_stable = loc.invariant_ranges or (!loc.mutable and loc.field_ranges == null);
@@ -4454,17 +4461,25 @@ const Self = struct {
             .array => |a| {
                 if (objv.stable and self.guardIndexSafe(objv.text, idx, @as(?usize, @intCast(a.len)))) {
                     self.countElimIter();
+                    if (objv.raw_array) {
+                        return .{ .text = try self.fmt("({s})[{s}]", .{ objv.text, idv.text }), .ty = a.elem.*, .lvalue = true };
+                    }
                     return .{ .text = try self.fmt("({s}).d[{s}]", .{ objv.text, idv.text }), .ty = a.elem.*, .lvalue = true };
                 }
-                const atc = try self.cType(objv.ty);
                 var base: []const u8 = undefined;
-                if (objv.stable) {
+                if (objv.raw_array) {
+                    base = try self.fmt("({s})", .{objv.text});
+                } else if (objv.stable) {
+                    const atc = try self.cType(objv.ty);
                     base = try self.fmt("({s}).d", .{objv.text});
+                    _ = atc;
                 } else if (objv.lvalue) {
+                    const atc = try self.cType(objv.ty);
                     const tp = try self.tmp("z_ap");
                     try self.line(buf, "{s}* {s} = &({s});", .{ atc, tp, objv.text });
                     base = try self.fmt("({s})->d", .{tp});
                 } else {
+                    const atc = try self.cType(objv.ty);
                     const tmpv = try self.tmp("z_ar");
                     try self.line(buf, "{s} {s} = {s};", .{ atc, tmpv, objv.text });
                     base = try self.fmt("({s}).d", .{tmpv});
@@ -4974,8 +4989,134 @@ const Self = struct {
         };
     }
 
+
+    // -- M3-2: raw local fixed arrays (safe subset + escape analysis) ---------
+
+    fn rawArrayAccessRoot(self: *Self, e: *const ast.Expr, name: []const u8) bool {
+        return switch (e.*) {
+            .ident => |x| std.mem.eql(u8, x.name, name),
+            .index => |x| self.rawArrayAccessRoot(x.obj, name),
+            else => false,
+        };
+    }
+
+    fn rawIndexChainExprUses(self: *Self, e: *const ast.Expr, name: []const u8) bool {
+        return switch (e.*) {
+            .index => |x| self.rawIndexChainExprUses(x.obj, name) or self.exprUsesArrayValue(x.index, name),
+            .ident => false,
+            else => self.exprUsesArrayValue(e, name),
+        };
+    }
+
+    fn exprUsesArrayValue(self: *Self, e: *const ast.Expr, name: []const u8) bool {
+        return switch (e.*) {
+            .ident => |x| std.mem.eql(u8, x.name, name),
+            .index => |x| blk: {
+                if (self.rawArrayAccessRoot(x.obj, name)) {
+                    break :blk self.rawIndexChainExprUses(x.obj, name) or self.exprUsesArrayValue(x.index, name);
+                }
+                break :blk self.exprUsesArrayValue(x.obj, name) or self.exprUsesArrayValue(x.index, name);
+            },
+            .builtin => |b| blk: {
+                if (std.mem.eql(u8, b.name, "@len") and b.args.len == 1) {
+                    break :blk (self.rawArrayAccessRoot(b.args[0], name) == false) and self.exprUsesArrayValue(b.args[0], name);
+                }
+                for (b.args) |a| if (self.exprUsesArrayValue(a, name)) break :blk true;
+                break :blk false;
+            },
+            .unary => |u| self.exprUsesArrayValue(u.operand, name),
+            .cast => |c| self.exprUsesArrayValue(c.operand, name),
+            .field => |f| blk: {
+                if (self.rawArrayAccessRoot(f.obj, name)) break :blk true;
+                break :blk self.exprUsesArrayValue(f.obj, name);
+            },
+            .slice_expr => |x| blk: {
+                if (self.rawArrayAccessRoot(x.obj, name)) break :blk true;
+                if (self.exprUsesArrayValue(x.obj, name)) break :blk true;
+                if (x.start) |v| if (self.exprUsesArrayValue(v, name)) break :blk true;
+                if (x.end) |v| if (self.exprUsesArrayValue(v, name)) break :blk true;
+                break :blk false;
+            },
+            .call => |c| blk: {
+                if (self.exprUsesArrayValue(c.callee, name)) break :blk true;
+                for (c.args) |a| if (self.exprUsesArrayValue(a, name)) break :blk true;
+                break :blk false;
+            },
+            .binary => |b| self.exprUsesArrayValue(b.lhs, name) or self.exprUsesArrayValue(b.rhs, name),
+            .try_expr => |x| self.exprUsesArrayValue(x.operand, name),
+            .try_block => |x| self.blockUsesArrayValue(x.block, name),
+            .catch_expr => |x| self.exprUsesArrayValue(x.operand, name) or self.exprUsesArrayValue(x.handler, name),
+            .orelse_expr => |x| self.exprUsesArrayValue(x.operand, name) or self.exprUsesArrayValue(x.fallback, name),
+            .unwrap => |x| self.exprUsesArrayValue(x.operand, name),
+            .enum_lit => |x| blk: {
+                if (x.payload) |pl| break :blk self.exprUsesArrayValue(pl, name);
+                break :blk false;
+            },
+            .struct_init => |x| blk: {
+                for (x.fields) |f| if (self.exprUsesArrayValue(f.value, name)) break :blk true;
+                break :blk false;
+            },
+            .array_lit => |x| blk: {
+                for (x.elems) |el| if (self.exprUsesArrayValue(el, name)) break :blk true;
+                break :blk false;
+            },
+            .if_expr => |x| blk: {
+                for (x.branches) |br| {
+                    if (self.exprUsesArrayValue(br.cond, name) or self.blockUsesArrayValue(br.then, name)) break :blk true;
+                }
+                if (x.else_block) |eb| break :blk self.blockUsesArrayValue(eb, name);
+                break :blk false;
+            },
+            .match_expr => |x| blk: {
+                if (self.exprUsesArrayValue(x.subject, name)) break :blk true;
+                for (x.arms) |arm| if (self.blockUsesArrayValue(arm.body, name)) break :blk true;
+                break :blk false;
+            },
+            .block => |b| self.blockUsesArrayValue(b, name),
+            .unsafe_block => |x| self.blockUsesArrayValue(x.block, name),
+            .scope_block => |x| self.blockUsesArrayValue(x.body, name),
+            else => false,
+        };
+    }
+
+    fn stmtUsesArrayValue(self: *Self, st: *const ast.Stmt, name: []const u8) bool {
+        switch (st.*) {
+            .let_decl => |x| if (x.init) |i| return self.exprUsesArrayValue(i, name),
+            .expr_stmt => |x| return self.exprUsesArrayValue(x.expr, name),
+            .assign => |x| return self.exprUsesArrayValue(x.target, name) or self.exprUsesArrayValue(x.value, name),
+            .return_stmt => |x| if (x.value) |v| return self.exprUsesArrayValue(v, name),
+            .while_stmt => |x| return self.exprUsesArrayValue(x.cond, name) or self.blockUsesArrayValue(x.body, name),
+            .for_stmt => |x| return self.exprUsesArrayValue(x.iter, name) or self.blockUsesArrayValue(x.body, name),
+            .block_stmt => |x| return self.blockUsesArrayValue(x.block, name),
+            .defer_stmt => |x| return self.stmtUsesArrayValue(x.body, name),
+            .spawn_stmt => |x| return self.exprUsesArrayValue(x.callee, name),
+            .break_stmt, .continue_stmt => {},
+        }
+        return false;
+    }
+
+    fn blockUsesArrayValue(self: *Self, b: *const ast.Block, name: []const u8) bool {
+        for (b.stmts) |st| if (self.stmtUsesArrayValue(st, name)) return true;
+        if (b.tail) |t| return self.exprUsesArrayValue(t, name);
+        return false;
+    }
+
+    fn arrayLocalCanBeRaw(self: *Self, x: *const ast.Stmt, name: []const u8, raw_ty: ?Ty) bool {
+        const aty = raw_ty orelse return false;
+        if (aty != .array) return false;
+        if (x.let_decl.init == null) return false;
+        const init_e = x.let_decl.init.?;
+        if (init_e.* != .array_lit) return false;
+        const f = self.cur_fn orelse return false;
+        const body = f.decl.body orelse return false;
+        if (self.blockUsesArrayValue(body, name)) return false;
+        return true;
+    }
+
     fn arrayLit(self: *Self, buf: *Buf, e: *const ast.Expr, maybe_ty: ?*ast.TypeRef, elems: []const *ast.Expr) !Val {
         _ = e;
+        const raw_outer = self.raw_array_init;
+        self.raw_array_init = false;
         var elem_ty: Ty = Ty.unknown;
         var len: u64 = @intCast(elems.len);
         if (maybe_ty) |tr| {
@@ -4992,7 +5133,11 @@ const Self = struct {
         const aty = Ty{ .array = .{ .len = len, .elem = try self.mk(elem_ty) } };
         const atc = try self.cType(aty);
         var out = Buf.init(self.alloc);
-        try out.writer().print("({s}){{ .d = {{", .{atc});
+        if (raw_outer) {
+            try out.appendSlice("{");
+        } else {
+            try out.writer().print("({s}){{ .d = {{", .{atc});
+        }
         var scalar_lo: ?i128 = null;
         var scalar_hi: ?i128 = null;
         var field_map: ?*RangeMap = null;
@@ -5037,7 +5182,11 @@ const Self = struct {
                 try out.appendSlice(ev.text);
             }
         }
-        try out.appendSlice("} }");
+        if (raw_outer) {
+            try out.appendSlice("}");
+        } else {
+            try out.appendSlice("} }");
+        }
         return .{
             .text = out.items,
             .ty = aty,
@@ -6120,9 +6269,27 @@ const Self = struct {
             .let_decl => |x| {
                 const declared_ty: ?Ty = if (x.ty) |tr| try self.tyFromRef(tr) else null;
                 var ty: Ty = declared_ty orelse Ty.unknown;
+                var raw_ty: ?Ty = null;
+                if (declared_ty) |dt| {
+                    if (dt == .array) raw_ty = dt;
+                }
+                if (raw_ty == null) {
+                    if (x.init) |init_e| {
+                        if (init_e.* == .array_lit) {
+                            if (init_e.array_lit.ty) |tr| {
+                                const it = try self.tyFromRef(tr);
+                                if (it == .array) raw_ty = it;
+                            }
+                        }
+                    }
+                }
+                const raw_local = raw_ty != null and self.arrayLocalCanBeRaw(s, x.name, raw_ty);
+                if (raw_local) ty = raw_ty.?;
                 var initv: ?Val = null;
                 if (x.init) |init_e| {
-                    initv = try self.expr(buf, init_e, declared_ty);
+                    if (raw_local and init_e.* == .array_lit) self.raw_array_init = true;
+                    initv = try self.expr(buf, init_e, declared_ty orelse raw_ty);
+                    self.raw_array_init = false;
                     if (isUnknown(ty)) ty = initv.?.ty;
                 }
                 if (std.mem.eql(u8, x.name, "_") or isVoid(ty)) {
@@ -6136,17 +6303,32 @@ const Self = struct {
                     }
                 } else {
                     const cname = try self.cIdent(x.name);
-                    const cdecl = try self.cDeclarator(ty, cname);
-                    if (initv) |v| {
-                        const cv = try self.coerce(v, ty);
-                        try self.line(buf, "{s} = {s};", .{ cdecl, cv.text });
+                    if (raw_local and ty == .array and initv != null) {
+                        const arr = ty.array;
+                        // Declarator-based name so function-pointer elements get
+                        // `ret (*name[N])(args)` instead of an invalid prefix.
+                        const arr_name = try self.fmt("{s}[{d}]", .{ cname, arr.len });
+                        const arr_decl = try self.cDeclarator(arr.elem.*, arr_name);
+                        try self.line(buf, "{s} = {s};", .{ arr_decl, initv.?.text });
                     } else {
-                        try self.line(buf, "{s} = {{0}};", .{cdecl});
+                        const cdecl = try self.cDeclarator(ty, cname);
+                        if (initv) |v| {
+                            const cv = try self.coerce(v, ty);
+                            try self.line(buf, "{s} = {s};", .{ cdecl, cv.text });
+                        } else {
+                            try self.line(buf, "{s} = {{0}};", .{cdecl});
+                        }
                     }
                     // Unused locals are reported by `z lint` (L0003); do not leak
                     // that into the generated C's warning stream.
                     try self.line(buf, "(void){s};", .{cname});
                     try self.registerLocal(x.name, cname, ty, x.is_var);
+                    if (raw_local and ty == .array) {
+                        if (self.scopes.items.len != 0) {
+                            const top = &self.scopes.items[self.scopes.items.len - 1];
+                            if (top.getPtr(x.name)) |loc| loc.raw_array = true;
+                        }
+                    }
                     if (initv) |v| {
                         if (v.rmin) |lo| if (v.rmax) |hi| self.setLocalRange(x.name, lo, hi);
                         if (v.field_ranges) |fm| {
@@ -10539,4 +10721,60 @@ test "codegen: RFC-0019 generic interface dyn — Container<i32>/Container<str> 
     // Unused generic base interface must not emit C.
     try testing.expect(std.mem.indexOf(u8, c, "z_dyn_Container {") == null);
     try t.compileRun(c, "7\n11\nhi\n22\n16\n");
+}
+
+
+test "codegen: M3-2 raw local fixed arrays — direct T name[N] vs escape wrapper" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const i32t = t.namedTy("i32");
+    const uszt = t.namedTy("usize");
+    const a4 = t.arrayTy(4, i32t);
+    const lit = t.arrayLitExpr(i32t, &[_]*ast.Expr{ t.intLit("1"), t.intLit("2"), t.intLit("3"), t.intLit("4") });
+    const xs = t.ident("xs");
+    const i_var = t.ident("i");
+    const s_var = t.ident("s");
+    // fn sum() -> i32 { let xs=[4]i32{1,2,3,4}; var s=0; var i=0;
+    //                   while (i < @len(xs)) { s += xs[i]; i += 1; } return s; }
+    const sum = t.fnDeclPtr("sum", &[_]ast.Param{}, i32t, t.block(&[_]*ast.Stmt{
+        t.letStmt("xs", a4, lit, false),
+        t.letStmt("s", i32t, t.intLit("0"), true),
+        t.letStmt("i", uszt, t.intLit("0"), true),
+        t.whileStmt(t.binary(.lt, i_var, t.builtin("@len", &[_]*ast.Expr{xs})), t.block(&[_]*ast.Stmt{
+            t.assignStmt(s_var, .add, t.index(xs, i_var)),
+            t.assignStmt(i_var, .add, t.intLit("1")),
+        }, null)),
+        t.retStmt(s_var),
+    }, null), &[_][]const u8{});
+    // fn consume(a: [4]i32) -> i32 { return a[0]; }
+    const a_param = t.ident("a");
+    const consume = t.fnDeclPtr("consume", &[_]ast.Param{.{ .name = "a", .ty = a4, .span = .{} }}, i32t,
+        t.block(&[_]*ast.Stmt{t.retStmt(t.index(a_param, t.intLit("0")))}, null), &[_][]const u8{});
+    // fn caller() -> i32 { let xs=[4]i32{...}; return consume(xs); }  // 按值传参 → wrapper
+    const caller = t.fnDeclPtr("caller", &[_]ast.Param{}, i32t, t.block(&[_]*ast.Stmt{
+        t.letStmt("xs", a4, lit, false),
+        t.retStmt(t.call(t.ident("consume"), &[_]*ast.Expr{xs})),
+    }, null), &[_][]const u8{});
+    const main_body = t.block(&[_]*ast.Stmt{
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.ident("sum"), &[_]*ast.Expr{}), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+        t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.call(t.ident("caller"), &[_]*ast.Expr{}), t.namedTy("i64"))})),
+        t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
+    }, null);
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, main_body, &[_][]const u8{});
+    const c = try t.emitProgram(t.file(&[_]ast.Item{
+        .{ .fn_decl = sum },
+        .{ .fn_decl = consume },
+        .{ .fn_decl = caller },
+        .{ .fn_decl = main },
+    }));
+    const sum_r = testRegion(c, "int32_t z_sum(void) {") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, sum_r, "int32_t xs[4] = {") != null);
+    try testing.expect(std.mem.indexOf(u8, sum_r, "za4_int32_t xs") == null);
+    try testing.expect(std.mem.indexOf(u8, sum_r, "(xs)[i]") != null);
+    const caller_r = testRegion(c, "int32_t z_caller(void) {") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, caller_r, "za4_int32_t xs =") != null);
+    try testing.expect(std.mem.indexOf(u8, caller_r, "consume(xs)") != null);
+    try t.compileRun(c, "10\n1\n");
 }

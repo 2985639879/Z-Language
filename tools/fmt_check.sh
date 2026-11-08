@@ -88,6 +88,10 @@ parse_count=0
 for f in $FILES; do
     case "$f" in
         *.zui) continue ;;  # .zui is not a compilation unit for `z check`
+        tests/lint/bad.z)
+            # Intentionally non-compiling fixture used to exercise §18 lint rules
+            # (the lint gate runs on raw source even when type checking fails).
+            continue ;;
         tests/pkg/fixtures/* | tests/registry/fixtures/*)
             # Package/registry fixtures are only valid inside their project
             # context (z.pkg/z.lock + dependency roots); tests/pkg_run.sh and

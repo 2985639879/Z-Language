@@ -453,6 +453,13 @@ const Checker = struct {
         return null;
     }
 
+    fn requireUnsafeForExpr(self: *Checker, e: ?*const ast.Expr, span: Span, what: []const u8) !void {
+        if (e) |ex| {
+            if (ex.* == .unsafe_block) return; // `unsafe { &x }` carries the gate
+        }
+        _ = try self.requireUnsafe(span, what);
+    }
+
     fn requireUnsafe(self: *Checker, span: Span, what: []const u8) !bool {
         if (self.isUnsafeContext()) return true;
         try self.errf("E0701", span, "{s} requires an `unsafe` context; use `unsafe {{ ... }}` or add `#![unsafe]` to the module", .{what});
@@ -639,6 +646,98 @@ const Checker = struct {
 
     fn isCopyType(self: *Checker, id: TypeId) bool {
         return self.isCopyDepth(id, 0);
+    }
+
+    // -- Send/Sync minimal approximation (§4.3.4, E0702) --------------------
+
+    fn isSendHandleClassName(name: []const u8) bool {
+        const base = if (std.mem.indexOfScalar(u8, name, '$')) |i| name[0..i] else name;
+        // Channel owns synchronized runtime state; its handle is safe to move.
+        return std.mem.eql(u8, base, "Channel");
+    }
+
+    fn isSendNamed(self: *Checker, name: []const u8, depth: u32, shared: bool) bool {
+        if (std.mem.startsWith(u8, name, "dyn ")) return false;
+        if (self.prog.aggregates.get(name)) |agg| {
+            // Class values: only thread-safe Channel handles may move by value.
+            if (!shared and agg.kind == .class) return isSendHandleClassName(name);
+            for (agg.fields) |f| {
+                const ok = if (shared) self.isSendShared(f.ty, depth + 1) else self.isSendValue(f.ty, depth + 1);
+                if (!ok) return false;
+            }
+            return true;
+        }
+        if (self.prog.enums.get(name)) |en| {
+            for (en.variants) |v| {
+                if (v.payload) |pt| {
+                    const ok = if (shared) self.isSendShared(pt, depth + 1) else self.isSendValue(pt, depth + 1);
+                    if (!ok) return false;
+                }
+            }
+            return true;
+        }
+        return true; // unknown named type: do not spam E0702
+    }
+
+    /// Value moved into a spawned task (spawn/detach argument).
+    fn isSendValue(self: *Checker, id: TypeId, depth: u32) bool {
+        if (depth > 32) return false;
+        const t = self.ctx.get(id);
+        return switch (t) {
+            .unknown, .void, .bool_, .char_, .int, .float, .str, .comptime_int, .comptime_float, .null_type, .func => true,
+            .ptr => |p| !p.mutable and self.isSendShared(p.child, depth + 1),
+            .raw_ptr, .many_ptr, .slice => false,
+            .optional => |c| self.isSendValue(c, depth + 1),
+            .error_union => |c| self.isSendValue(c, depth + 1),
+            .array => |a| self.isSendValue(a.elem, depth + 1),
+            .named => |n| self.isSendNamed(n, depth, false),
+        };
+    }
+
+    /// Pointee of an immutable `&T` shared across tasks (Sync approximation).
+    fn isSendShared(self: *Checker, id: TypeId, depth: u32) bool {
+        if (depth > 32) return false;
+        const t = self.ctx.get(id);
+        return switch (t) {
+            .unknown, .void, .bool_, .char_, .int, .float, .str, .comptime_int, .comptime_float, .null_type, .func => true,
+            .ptr => |p| !p.mutable and self.isSendShared(p.child, depth + 1),
+            .raw_ptr, .many_ptr, .slice => false,
+            .optional => |c| self.isSendShared(c, depth + 1),
+            .error_union => |c| self.isSendShared(c, depth + 1),
+            .array => |a| self.isSendShared(a.elem, depth + 1),
+            .named => |n| self.isSendNamed(n, depth, true),
+        };
+    }
+
+    fn sendRejectHint(self: *Checker, id: TypeId) []const u8 {
+        const t = self.ctx.get(id);
+        return switch (t) {
+            .ptr => |p| if (p.mutable) "`&mut T` is not Send; transfer ownership through a Channel/Atomic or pass an immutable `&T` reference" else "the referenced value is not Sync (contains `&mut`/raw pointers/`dyn`/mutable slices)",
+            .raw_ptr, .many_ptr => "raw pointers are not Send; use a Channel/Atomic or an immutable reference",
+            .slice => "slices are mutable views and are not Send; use `str`, an array, or a Channel",
+            .named => |n| blk: {
+                if (std.mem.startsWith(u8, n, "dyn ")) break :blk "`dyn` trait objects are not Send/Sync in M2; use a concrete type or a Channel";
+                if (self.prog.aggregates.get(n)) |agg| {
+                    if (agg.kind == .class) break :blk "class values cannot be moved across threads by value; pass `&value` with synchronization, use a `Channel<T>`, or `detach` with a documented contract";
+                }
+                break :blk "the aggregate contains a non-Send field";
+            },
+            else => "move a Send value (scalar/str/immutable reference/array/Send aggregate) or transfer ownership through a Channel",
+        };
+    }
+
+    fn checkSpawnArgSend(self: *Checker, call_expr: *const ast.Expr, word: []const u8) !void {
+        const call = switch (call_expr.*) {
+            .call => |c| c,
+            else => return,
+        };
+        const fname = simpleCalleeName(call.callee);
+        for (call.args, 0..) |arg, i| {
+            const ty = self.prog.typeOf(arg);
+            if (ty == types.unknown_type) continue;
+            if (self.isSendValue(ty, 0)) continue;
+            try self.errf("E0702", ast.exprSpan(arg), "argument {d} of `{s} {s}(...)` has type '{s}' which is not Send: {s}", .{ i + 1, word, fname, self.describe(ty), self.sendRejectHint(ty) });
+        }
     }
 
     fn isCopyDepth(self: *Checker, id: TypeId, depth: u32) bool {
@@ -1518,6 +1617,35 @@ const Checker = struct {
             try self.errf("E0401", span, "expected '{s}', found '{s}'; handle the optional with `if (x) |v|`, `x orelse default`, or `x.?`", .{ self.describe(expected), self.describe(actual) });
             return actual;
         }
+        // §4.1.4 implicit pointer conversions (Zig-like):
+        //   &T -> *T, &mut T -> *mut T (unsafe only), *mut T -> *T;
+        //   *T -> *mut T and *T -> &T are rejected.
+        if (tagOf(et) == .raw_ptr and tagOf(at) == .ptr) {
+            try self.requireUnsafeForExpr(e, span, "implicit reference-to-raw-pointer conversion");
+            if (at.ptr.child != et.raw_ptr.child) {
+                try self.errf("E0202", span, "expected '{s}', found '{s}'; pointer target types differ", .{ self.describe(expected), self.describe(actual) });
+                return actual;
+            }
+            if (at.ptr.mutable or !et.raw_ptr.mutable) return expected;
+            try self.errf("E0202", span, "cannot implicitly convert '{s}' to '{s}': a shared reference cannot become a mutable raw pointer; use `&mut` or an explicit cast inside `unsafe`", .{ self.describe(actual), self.describe(expected) });
+            return actual;
+        }
+        if (tagOf(et) == .raw_ptr and tagOf(at) == .raw_ptr) {
+            if (at.raw_ptr.child != et.raw_ptr.child) {
+                try self.errf("E0202", span, "expected '{s}', found '{s}'; pointer target types differ", .{ self.describe(expected), self.describe(actual) });
+                return actual;
+            }
+            if (!et.raw_ptr.mutable) return expected; // *mut T -> *T (and *T -> *T is identity)
+            if (!at.raw_ptr.mutable) {
+                try self.errf("E0202", span, "cannot implicitly convert read-only raw pointer '{s}' to mutable '{s}'; keep the source as `*mut T`", .{ self.describe(actual), self.describe(expected) });
+                return actual;
+            }
+            return expected;
+        }
+        if (tagOf(at) == .raw_ptr and tagOf(et) == .ptr) {
+            try self.errf("E0202", span, "raw pointer '{s}' does not implicitly convert to reference '{s}'; dereference it in an `unsafe` context (or use an explicit cast)", .{ self.describe(actual), self.describe(expected) });
+            return actual;
+        }
         // RFC-0006 coercion into `dyn Interface`.
         if (self.dynInterfaceOf(expected)) |iface| {
             return self.coerceToDyn(actual, expected, iface, span);
@@ -1742,7 +1870,11 @@ const Checker = struct {
                         .ptr => |p| .{ .ty = p.child, .mutable = p.mutable, .root = self.rootSymbolOf(u.operand), .valid = true, .checked = true },
                         .raw_ptr => |p| blk: {
                             _ = try self.requireUnsafe(u.span, "dereferencing a raw pointer");
-                            break :blk .{ .ty = p.child, .mutable = p.mutable, .root = null, .valid = true, .checked = true };
+                            if (!p.mutable) {
+                                try self.errf("E0202", u.span, "cannot write through read-only raw pointer '{s}'; use `*mut T` (and an `unsafe` context)", .{self.describe(ptr_ty)});
+                                break :blk .{ .ty = p.child, .mutable = false, .root = null, .valid = false, .checked = true };
+                            }
+                            break :blk .{ .ty = p.child, .mutable = true, .root = null, .valid = true, .checked = true };
                         },
                         .many_ptr => |c| blk: {
                             _ = try self.requireUnsafe(u.span, "dereferencing a many-item pointer");
@@ -2577,6 +2709,7 @@ const Checker = struct {
                 // behave exactly like a regular call.
                 ret_ty = try self.checkExpr(call_expr, null);
                 is_named_fn = self.calleeDeclOf(call.callee) != null;
+                if (is_named_fn) try self.checkSpawnArgSend(call_expr, spawn_word);
                 if (!is_named_fn) {
                     try self.errf("E0713", x.span, "{s} target must be a statically-resolvable named function or method; function values/closures are M3", .{spawn_word});
                 }
@@ -4919,6 +5052,15 @@ const Checker = struct {
 // ---------------------------------------------------------------------------
 // Free helpers
 // ---------------------------------------------------------------------------
+
+/// Best-effort function name for spawn/detach diagnostics.
+fn simpleCalleeName(e: *const ast.Expr) []const u8 {
+    return switch (e.*) {
+        .ident => |x| x.name,
+        .field => |x| x.name,
+        else => "<expr>",
+    };
+}
 
 /// True when the expression is a structured-concurrency `scope { ... }` block.
 fn isScopeExpr(e: *const ast.Expr) bool {
@@ -9734,4 +9876,319 @@ test "E0706 generic interface with Self outside receiver cannot be dyn" {
     try expectClean(&parse_diags);
     const diags = try runChecked(&arena, &file);
     try expectCodeCount(&diags, "E0706", 1);
+}
+
+
+// ===========================================================================
+// M3-2: implicit raw-pointer conversions (§4.1.4) + Send/Sync (E0702)
+// ===========================================================================
+
+test "positive: implicit &T->*T, &mut T->*mut T, *mut T->*T (unsafe)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn shared_to_raw(x: &i32) -> *i32 {
+        \\    return unsafe { x };
+        \\}
+        \\
+        \\fn mut_to_raw(x: &mut i32) -> *mut i32 {
+        \\    return unsafe { x };
+        \\}
+        \\
+        \\fn raw_to_shared(p: *mut i32) -> *i32 {
+        \\    return p;
+        \\}
+        \\
+        \\fn read_and_write(x: &mut i32) -> i32 {
+        \\    let p: *mut i32 = unsafe { x };
+        \\    unsafe { *p = 5; }
+        \\    let ro: *i32 = p;
+        \\    return unsafe { *ro };
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0701 implicit reference-to-raw conversion outside unsafe" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn bad(x: &i32) -> *i32 {
+        \\    return x;
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0701", 1);
+}
+
+test "E0202 implicit &T->*mut T is rejected" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn bad(x: &i32) -> *mut i32 {
+        \\    return unsafe { x };
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0202", 1);
+}
+
+test "E0202 implicit *T->*mut T and *T->&T are rejected" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn widen(p: *i32) -> *mut i32 {
+        \\    return p;
+        \\}
+        \\
+        \\fn to_ref(p: *i32) -> &i32 {
+        \\    return unsafe { p };
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0202", 2);
+}
+
+test "E0202 write through read-only *T" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn bad(p: *i32) -> void {
+        \\    unsafe { *p = 1; }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0202", 1);
+    try expectDiagContains(&diags, "E0202", "read-only");
+}
+
+test "positive Send: immutable references and all-Send aggregates" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Payload {
+        \\    a: i32
+        \\    b: u64
+        \\}
+        \\
+        \\fn worker(n: i32, p: &Payload, q: u64) -> void {
+        \\}
+        \\
+        \\fn worker_by_value(p: Payload) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let p = Payload { a: 1, b: 2 };
+        \\    scope {
+        \\        spawn worker(3, &p, 4);
+        \\        spawn worker_by_value(p);
+        \\    }
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0702 spawn with &mut T is rejected" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn worker(x: &mut i32) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    var a: i32 = 0;
+        \\    scope {
+        \\        spawn worker(&mut a);
+        \\    }
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0702", 1);
+    try expectDiagContains(&diags, "E0702", "&mut");
+}
+
+test "E0702 spawn with a raw pointer is rejected" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\#![unsafe]
+        \\
+        \\module main;
+        \\
+        \\fn worker(p: *mut i32) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    var a: i32 = 0;
+        \\    let p: *mut i32 = &mut a;
+        \\    scope {
+        \\        spawn worker(p);
+        \\    }
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0702", 1);
+    try expectDiagContains(&diags, "E0702", "raw pointer");
+}
+
+test "E0702 spawn with a class value is rejected" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\class Conn {
+        \\    fd: i32
+        \\}
+        \\
+        \\fn worker(c: Conn) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let c = Conn { fd: 1 };
+        \\    scope {
+        \\        spawn worker(c);
+        \\    }
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0702", 1);
+    try expectDiagContains(&diags, "E0702", "class");
+}
+
+test "E0702 detach with &mut T is rejected" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn worker(x: &mut i32) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    var a: i32 = 0;
+        \\    detach worker(&mut a);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0702", 1);
+}
+
+test "positive Send: Channel handle by value and shared Channel reference" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\class Channel<T> {
+        \\    handle: u64
+        \\    cap: usize
+        \\
+        \\    fn dup(self: &Channel<T>) -> Channel<T> {
+        \\        return Channel<T> { handle: self.handle, cap: self.cap };
+        \\    }
+        \\}
+        \\
+        \\fn producer(ch: Channel<i32>) -> void {
+        \\}
+        \\
+        \\fn shared_ref(ch: &Channel<i32>) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let ch = Channel<i32> { handle: 1, cap: 2 };
+        \\    scope {
+        \\        spawn producer(ch.dup());
+        \\        spawn shared_ref(&ch);
+        \\    }
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
 }

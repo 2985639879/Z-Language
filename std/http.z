@@ -43,8 +43,7 @@ pub fn http_code_is(code: i32, want: u32) -> bool {
 // ---------------------------------------------------------------------------
 
 pub extern fn zrt_http_server_new(addr: str, workers: usize, queue_cap: usize) -> u64;
-pub extern fn zrt_http_server_run(srv: u64, handler: fn (u64, u64, *mut u8) -> i32, user: *mut
-    u8) -> i32;
+pub extern fn zrt_http_server_run(srv: u64, handler: fn (u64, u64, *mut u8) -> i32, user: *mut u8) -> i32;
 pub extern fn zrt_http_server_stop(srv: u64) -> i32;
 pub extern fn zrt_http_server_bound_addr(srv: u64) -> str;
 pub extern fn zrt_http_server_bound_port(srv: u64) -> i32;
@@ -360,8 +359,7 @@ pub class Router {
 
     /// 注册路由（method 为 "GET"/"POST"/...；"*" 匹配任意方法）。
     /// 返回 false 表示容量已满。
-    pub fn add(self: &mut Router, method: str, pattern: str, handler: fn (&Request, &mut
-        Response) -> void) -> bool {
+    pub fn add(self: &mut Router, method: str, pattern: str, handler: fn (&Request, &mut Response) -> void) -> bool {
         if (self.n == 0) {
             self.m0 = method;
             self.p0 = pattern;

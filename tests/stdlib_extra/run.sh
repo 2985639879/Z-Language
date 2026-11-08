@@ -97,6 +97,11 @@ need "FixedBuffer used/reset" "fb_ok=true"
 need "CheckedSlice bounds error" "checked_slice_ok=true"
 need "Deque ring buffer" "deque_ok=true"
 need "PriorityQueue min-heap" "pq_ok=true"
+need "TokenBucket capacity/refill" "ratelimit_ok=true"
+need "SlidingWindow limit" "sliding_window_ok=true"
+need "FixedPool reuse" "pool_ok=true"
+need "Secrets mask" "mask=su***23"
+need "audit_redact_key" "audit_ok=true"
 need "final marker" "stdlib_extra_ok"
 
 echo

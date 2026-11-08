@@ -42,6 +42,11 @@ jobs:
             "/tmp/zrt_${t}"
           done
 
+      - name: Runtime epoll HTTP reactor self-test (loopback)
+        run: |
+          zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c runtime/test_zrt_http_epoll.c -I runtime -o /tmp/zrt_http_epoll
+          /tmp/zrt_http_epoll
+
       - name: Safety-check elimination stats smoke (§8.4)
         run: |
           ./z build examples/hello.z --stats -o /tmp/h_stats | tee /tmp/stats.txt
@@ -91,6 +96,9 @@ jobs:
 
       - name: Toolchain bench/doc/fix/-g end-to-end (§17)
         run: bash tests/tools/run.sh
+
+      - name: Security lint rules end-to-end (§18)
+        run: bash tests/lint/run.sh
 
       - name: Text search benchmark report (§8.2 gate)
         run: bash benchmarks/text_search/run.sh

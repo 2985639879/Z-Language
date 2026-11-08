@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-1）
+# 规范 ↔ 实现对照矩阵（M3-2）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-1**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-2**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -19,12 +19,12 @@
 
 | 验收项 | 命令 | 结果 |
 |---|---|---|
-| 编译器单测 | `zig build test` | **1296 项**，exit 0（13 个 test binary） |
+| 编译器单测 | `zig build test` | **1331 项**，exit 0（13 个 test binary） |
 | 正向端到端 | `sh tests/run.sh` | **29/29**，stdout 与 `.expected` 逐字节一致 |
 | 负向端到端 | `sh tests/run.sh` | **51/51**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
 | 包管理 e2e | `tests/pkg_run.sh`（离线）、`tests/registry/run.sh`（注册表） | 14/14、26/26 |
-| 格式化 | `bash tools/fmt_check.sh` | **145 文件** canonical + 幂等 + format→parse |
+| 格式化 | `bash tools/fmt_check.sh` | **150 文件** canonical + 幂等 + format→parse |
 | 运行时自测 | `runtime/test_zrt*.c` | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533 checks，0 failures（host+musl） |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | PASS（A 行/B 二进制双指标；基线经评审更新） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0；v4 数据见 §8.4 行与 `safety-checks.md` §11–12 |
@@ -44,9 +44,9 @@
 | §3.1 | 语法舒适性 | 🟡 | 一致性/可预测性/显式性/`z fmt` 唯一权威已落地；嵌套深度与命名由 `z lint`（L0001）覆盖；完整规则清单未固化 |
 | §3.2 | 面向对象 | 🟡 | 组合/接口/默认不可变/默认私有/可空显式/无隐式装箱已落地；相等与哈希契约、OOP 契约测试未实现 |
 | §3.3 | 模块与工程 | 🟡 | 单文件 800 行、公开 API 文档模板在 std 注释中执行；循环依赖检查器未实现 |
-| §4.1 | 值/引用语义 | 🟡 | 值类型按值、`class` 移动、`&T`/`&mut T`、`*mut T` 仅 unsafe 已落地；`*const T` 与引用计数 `shared` 未实现 |
+| §4.1 | 值/引用语义 | 🟡 | 值类型按值、`class` 移动、`&T`/`&mut T`、`*T`/`*mut T` unsafe 门禁；**M3-2 裸指针隐式转换（&→*、&mut→*mut、*mut→*、只读写拒绝 E0202）**；引用计数 `shared` 未实现 |
 | §4.2 | 移动与拷贝 | ✅ | 默认移动 + 移动后使用 E0302；`Copy` 分类；显式拷贝用构造；析构为显式 `defer x.drop();`（符合 §4.2.5 禁止隐式析构） |
-| §4.3 | 生命周期 | 🟡 | 借用/不可逃逸/移动失效由 checker 语句级检查；跨线程 Send/Sync 未实现（E0702 为占位） |
+| §4.3 | 生命周期 | 🟡 | 借用/不可逃逸/移动失效由 checker 语句级检查；**M3-2 Send/Sync 最小检查（E0702：spawn/detach 非 Send 实参拒绝，保守结构近似）**；无 shared/引用计数/跨线程借用生命周期分析 |
 | §4.4 | 接口分发 | ✅ | 静态分发；`dyn Interface`（M2-5）与泛型 `dyn Container<T>` 实例 vtable（M2-25，RFC-0019）：2 字胖指针、版本化 vtable（槽位=声明序）、thunk、`?dyn`、按需生成；no downcast/`Box<dyn>`（M3）；无隐式 vtable |
 | §4.5 | 可空类型 | ✅ | `?T`、`if |v|`、`orelse`、`.?`；隐式解包 E0401/E0402 |
 | §5.1–5.2 | 泛型单态化/语法 | ✅ | 泛型函数（M2-2）、泛型 struct/class/enum + 方法（M2-3）、显式类型实参/`@sizeOf(T)`/方法自身类型参数（M2-6）、`comptime N` 值参数与 `[N]T`（M2-19）、泛型 interface/impl + `dyn Container<T>` 实例 vtable（M2-25）；多实例/去重/约束/E0509/E0510；未支持：interface 方法自身类型参数/关联类型（M3） |
@@ -62,7 +62,7 @@
 | §8.3 | 编译器自身算法 | 🟡 | lexer 线性扫描（SIMD 快路径未做）、parser 错误恢复、安全检查保留；SSA/寄存器分配/增量编译未实现 |
 | §8.4 | 安全检查消除 | 🟡 | 机制完整：for-in/while 归纳 BCE、常量索引、切片合并、重复去重、字面量折叠、值域溢出证明、循环不变式、cold panic、守卫感知 BCE + LICM-lite（M2-14）、常量界/trip-count/%/字段值域（M2-17）、范围下标 + checked 加消除（M2-20）；`--stats` 124/121，array/matrix/string/struct/sieve 主函数 0 检查；消融 `--ablate-checks` 仅研究。**M2-22 方法学 v4 最终数据**：avg **+8.24%–+8.86%**（≤5% ✗）、worst k_sieve **+37.17%–+40.67%**（≤8% ✗）、hotspot k_string_scan **−0.77%–+0.65%**（≤3% ✓ 3 次全部达标）；k_sieve 剩余差异经 safe↔ablated↔hand 三方对照归因为生成 C 结构/布局差异而非检查开销（safe 813.6ns 快于 ablated 1235.1ns）；5/6 kernel ±7% 内。详见 `safety-checks.md` §9–§12 |
 | §9 | 内存优化 | 🟡 | 显式分配器、Arena（Z 实现）、无隐藏全局分配器；分配速率门禁未实现 |
-| §10 | 并发与高并发后端 | 🟡 | M2-9a 结构化并发（`scope`/`spawn`/`detach`/取消/E0710–E0714/std.sync）、M2-9b 有界通道 `Channel<T>`/`select2`/关闭/背压/取消、M2-10 HTTP 服务端（有界池+背压+超时+优雅停止）、M2-11 可观测性（日志/指标/追踪）、M2-21 网络客户端、M2-24 WebSocket、M2-26 TCP/FastCGI；`select` 语法/异步 I/O/epoll/C10K 未实现（M2-27 探针：keepalive 500 并发 4-worker 失败 2310/5000、32-worker 0 失败；真实 10k 并存 socket 未验证 → **C10K 未达标**，阻塞工作池/无事件循环归因见 `benchmarks/http/results.md`） |
+| §10 | 并发与高并发后端 | 🟡 | M2-9a 结构化并发、M2-9b 有界通道/背压、M2-10 HTTP、M2-11 可观测、M2-21 客户端、M2-24 WS、M2-26 TCP/FastCGI；**M3-2 epoll reactor（HTTP）：1000 并发 keep-alive × workers=4 全部成功、p99 8.6–24.9ms，M2-27 结构性失败（2310/4180/810）清零；10k 同时存活 socket 仍未验证（不宣称 C10K）；无 io_uring/TLS/HTTP2** |
 | §11.1 | `.zui` | 🟡 | 解析/`z fmt` 大括号块式/属性顺序/`z ui dump`/`emit-z` 编译期转换；UI 运行时与 Win32 后端未实现 |
 | §11.1.8 | 主题令牌 | 🟡 | `theme/default.ztheme` 语义令牌 + light/dark；`.zui` 内联裸值检查未实现 |
 | §11.2 | 后端 serve HTML/Vue | 🟡 | `std.http` 提供 HTTP/1.1 静态/动态响应（Response.text/bytes、Router 路由/中间件）；HTML 模板渲染、Vue/SFC、XSS 自动转义辅助未实现 |
@@ -78,9 +78,9 @@
 | §16 | CLI 程序规范 | 🟡 | `z` CLI：`--help/--version`、退出码 0/1/2、统一诊断渲染；`check/build/run/test/fmt/lint/new/ui/version/pkg` 全覆盖；`fix/lsp/dap/profile/coverage/repl/self` 未实现；`--help` 本地化等细节未系统验证 |
 | §17.1 | 工具清单 | 🟡 | `fmt/lint/check/build/run/test/bench/doc/fix/new/ui/version/pkg` 可用（M3-1 新增 bench/doc/fix）；`lsp/dap/profile/coverage/repl/self/preview` 未实现（M3–M4） |
 | §17.2 | 调试信息/LSP/DAP | 🟡 调试信息已实现 | **M3-1 `z build -g` 输出 DWARF v5**（readelf 校验）；LSP/DAP/profiler/覆盖率/DWARF 值映射 = M4 |
-| §18 | 安全编码指南 | 🟡 | **M3-1 std.crypto（SHA-256/HMAC/constant-time/CSPRNG）+ runtime getrandom，禁止自造算法（标准向量验证）**；无 SQL/注入面；密钥硬编码 Lint/Secrets 脱敏/TLS 未实现（M3）；安全消除 pass 支撑越界/溢出安全 |
+| §18 | 安全编码指南 | 🟡 | M3-1 std.crypto（SHA-256/HMAC/CSPRNG，标准向量）；**M3-2 §18 Lint L0007 硬编码密钥/L0008 路径遍历/L0009 SQL 拼接（`z lint` 源级、WIP 也可用）+ Secrets 脱敏（std.audit）+ 限流/连接池**；TLS/CSRF/完整注入防护未实现（M3） |
 | §19.1 | 测试框架 | ✅ | M2-12（RFC-0013）`#[test]`/`#[should_panic]`/`#[ignore]`/`#[bench]`、`z test --bench/--filter/--iters`、断言与属性测试；M2-26 快照测试 `test_snapshot`（tests/snapshots+Z_UPDATE_SNAPSHOTS，testing e2e 11/11）；mock/覆盖率/并行/fuzz/diff_test 未实现（M3） |
-| §19.2 | CI 门禁 | 🟡 | 已接入：build、单测、run.sh、fmt、code_size、safety、pkg 离线/注册表、http/obs/testing/stdlib_extra/ws/net/fastcgi/otlp、runtime 自测；依赖未实现能力的门禁（覆盖率/C10K 等）M3 |
+| §19.2 | CI 门禁 | 🟡 | 已接入：build、单测、run.sh、fmt、docs、code_size、safety、pkg 离线/注册表、http/obs/testing/stdlib_extra/ws/net/fastcgi/otlp/http_ext/tools/lint、runtime 自测（含 epoll）；覆盖率/C10K 明确未接入（M3） |
 | §20 | 评审流程 | ✅ | ADR-0001..0004、RFC 模板、PR 检查清单在 `docs/`/`adr/`/`rfcs/`；每轮 Lead 统一验证并提交 |
 | §21 | 仓库结构 | ✅ | 与规范 §21 对齐（compiler/runtime/std/gui/theme/tests/benchmarks/examples/docs/adr/rfcs） |
 | §22 | PR 检查清单 | 🟡 | 适用条目已可执行（单测/负向/基准/fmt/文档不夸大）；覆盖率/C10K 等条目待能力落地 |
@@ -507,7 +507,28 @@
 - 工具链：`z bench`、`z doc`（Markdown API）、`z fix --edition`（最小安全迁移，幂等/--dry-run/--check）、
   `z build -g` DWARF v5。
 - 证据：runtime rand 97/0（host+musl）；`./z test std` 29 passed；stdlib_extra **41/41**；
-  http_ext **3/3（42 断言）**；tools **11/11**；单测合计 **1296**；fmt **145 文件**；
+  http_ext **3/3（42 断言）**；tools **11/11**；单测合计 **1331**；fmt **150 文件**；
   code_size 经评审重新基线；CI 新增 rand/http_ext/tools 步骤。
 - 限制：crypto 无 SHA-1/MD5/AES/签名；CLI 无子命令树/本地化；Deque/PQ 仅 i64；CheckedSlice 每次检查；
   HTTP 语义层无 TLS/分布式幂等/radix；doc 行级扫描；fix 迁移集最小；DWARF v5 仅用户/运行时对象。
+
+## 附 30：M3-2（2026-11-08）— epoll HTTP reactor + 裸指针/Send-Sync + 限流/池/Secrets + §18 Lint（RFC-0023）
+
+- runtime：epoll 事件驱动 HTTP（非阻塞 listener/连接、请求状态机、有界队列+worker 池、keep-alive
+  不绑定 worker、idle 5s、半请求 408、队列满/超连接 503、优雅停止、WS 升级兼容、legacy 回退）；
+  自测 36/0（1000 并发 keep-alive ×2 轮 workers=4 全 200、200 idle 不占 worker、背压 503、413、
+  graceful stop、legacy）；e2e http 40×3；C10K 探针 500/1000 并发 × workers 4/32 → 0 fail（M2-27 时
+  2310/4180/810 失败），p99 8.6–24.9ms；**不宣称 10k 活连接**。
+- checker：裸指针隐式转换（&→*、&mut→*mut、*mut→*、只读写 E0202；unsafe 门禁）；Send/Sync
+  最小检查（spawn/detach 非 Send 实参 E0702：&mut T/裸指针/slice/dyn/class 值；不可变 &T/
+  Channel 句柄允许）；checker **322**（+11）。
+- std：ratelimit（TokenBucket/SlidingWindow）、pool（FixedPool 零堆分配）、audit（mask_secret/
+  redact_key）；stdlib_extra **46/46**。
+- tooling：`compiler/src/lint_rules.zig`（L0007/L0008/L0009，8 单测）+ pipeline 接入（源级 lint，
+  WIP 可 lint）+ fmt 折行修复（196 单测）；`tests/lint/run.sh` **7/7**。
+- codegen：局部固定数组直出（安全子集：无逃逸时 `T name[N]`，逃逸即包装），codegen 37 单测；
+  §8.4 重测见 safety-checks §14（需静默机器）。
+- 门禁：单测 **1331**、fmt **150 文件**、run.sh 29/29+51/51、专项 e2e 全绿、code_size PASS、
+  runtime epoll 36/0、http 91/0。
+- 限制：单 reactor/同步 handler/阻塞 send 写；无 io_uring/TLS/HTTP2/10k 验证；Send/Sync 保守近似；
+  rate limit 单线程；代码直出仅安全子集；Lint 非 AST 级。

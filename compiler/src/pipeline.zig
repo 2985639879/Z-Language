@@ -30,6 +30,8 @@ const pkg = @import("pkg.zig");
 
 pub const Optimize = enum { Debug, ReleaseSafe, ReleaseFast };
 
+const lint_rules = @import("lint_rules.zig");
+
 pub const BuildOptions = struct {
     input: []const u8 = "",
     output: ?[]const u8 = null,
@@ -924,9 +926,28 @@ pub fn check(alloc: std.mem.Allocator, input: []const u8) !void {
 /// Parse + check, then emit lint warnings (L0001..L0003). Warnings do not fail.
 pub fn lint(alloc: std.mem.Allocator, input: []const u8) !void {
     const root = try findRoot(alloc);
-    const dep_roots = try resolveDependencyRoots(alloc, input, null);
-    const compiled = try compileUnit(alloc, root, input, dep_roots);
     var total: usize = 0;
+    // §18 security/lint rules run on raw source first: they must work even when
+    // the file does not (yet) type-check (linters are used on work-in-progress).
+    if (std.fs.cwd().readFileAlloc(alloc, input, 16 * 1024 * 1024)) |text| {
+        var bag = diag.DiagBag.init(alloc);
+        const src = diag.SourceFile.init(alloc, input, text) catch return;
+        var ctx = LintSinkCtx{ .bag = &bag, .src = &src };
+        var sink = lint_rules.Sink{ .ctx = @ptrCast(&ctx), .emit_fn = lintRulesEmit };
+        lint_rules.check_source(text, &sink);
+        if (bag.items.items.len != 0) {
+            bag.render(&src, std.io.getStdErr().writer()) catch {};
+            total += bag.items.items.len;
+        }
+    } else |_| {}
+    const dep_roots = try resolveDependencyRoots(alloc, input, null);
+    const compiled = compileUnit(alloc, root, input, dep_roots) catch |e| {
+        if (e == error.CompileFailed) {
+            std.io.getStdOut().writer().print("lint: {d} warning(s) (source rules only; type check failed — run `z check`)\n", .{total}) catch {};
+            return;
+        }
+        return e;
+    };
     for (compiled.modules) |m| {
         var bag = diag.DiagBag.init(alloc);
         lintModule(alloc, &bag, m);
@@ -942,7 +963,19 @@ pub fn lint(alloc: std.mem.Allocator, input: []const u8) !void {
 // Lint checks (M1 approximations, documented in docs/m1-language.md §14)
 // ---------------------------------------------------------------------------
 
+const LintSinkCtx = struct { bag: *diag.DiagBag, src: *const diag.SourceFile };
+
+fn lintRulesEmit(ctx_op: ?*anyopaque, d: lint_rules.Diagnostic) void {
+    const ctx: *LintSinkCtx = @ptrCast(@alignCast(ctx_op.?));
+    const span = diag.Span{ .line = @intCast(d.line), .col = @intCast(d.column), .len = 1 };
+    ctx.bag.warnf(d.code, span, "{s}", .{d.message}) catch {};
+}
+
 fn lintModule(alloc: std.mem.Allocator, bag: *diag.DiagBag, m: *Module) void {
+    // §18 security lint (L0007/L0008/L0009): pure line-based rules.
+    var ctx = LintSinkCtx{ .bag = bag, .src = &m.src };
+    var sink = lint_rules.Sink{ .ctx = @ptrCast(&ctx), .emit_fn = lintRulesEmit };
+    lint_rules.check_source(m.src.text, &sink);
     for (m.file.items) |item| {
         switch (item) {
             .fn_decl => |fd| lintFn(alloc, bag, m, fd),

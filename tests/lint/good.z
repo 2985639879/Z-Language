@@ -1,0 +1,8 @@
+module main;
+
+fn main() -> i32 {
+    let token_count = 3;
+    let msg = "hello world";
+    let query = "SELECT 1";
+    return token_count + 1;
+}

@@ -503,6 +503,39 @@ const Formatter = struct {
         return true;
     }
 
+    /// Never wrap inside an adjacent type-prefix pair such as `*mut T`,
+    /// `*const T`, `&mut T` or `*(...)`: the formatter only breaks at token
+    /// boundaries, and breaking between `*`/`&` and `mut`/`const`/a pointee
+    /// type produces code that reads (and in the case reported by stdlib,
+    /// compiles) incorrectly.
+    fn noBreakTypeAdjacency(self: *Formatter, tag: token.Tag) bool {
+        const prev = self.prev orelse return false;
+        if ((prev == .star or prev == .amp) and (tag == .kw_mut or tag == .kw_const)) return true;
+        // Keep the pointee type attached: `*mut u8`, `*const T`, `&mut [u8]`.
+        if (prev == .kw_mut or prev == .kw_const) {
+            const pp = self.prev_prev orelse return false;
+            if (pp == .star or pp == .amp) {
+                return tag == .ident or tag == .kw_fn or tag == .l_bracket;
+            }
+            return false;
+        }
+        // Keep the return type attached to `->` (same class of bug as `*mut T`).
+        if (prev == .arrow) {
+            return switch (tag) {
+                .ident, .kw_self_type, .kw_fn, .l_paren, .l_bracket, .star, .amp, .kw_mut, .kw_const, .question, .bang => true,
+                else => false,
+            };
+        }
+        if (prev != .star) return false;
+        const pp = self.prev_prev orelse return false;
+        const type_position = switch (pp) {
+            .kw_as, .colon, .comma, .l_paren, .l_bracket, .arrow, .eq, .kw_orelse, .kw_catch => true,
+            else => false,
+        };
+        if (!type_position) return false;
+        return tag == .ident or tag == .kw_fn or tag == .l_bracket;
+    }
+
     fn emitToken(self: *Formatter, t: token.Token, unary: bool) !void {
         const direct_struct_field = if (self.topFrame()) |f|
             f.kind == .struct_init and self.directlyInside(f)
@@ -512,7 +545,7 @@ const Formatter = struct {
             self.inline_depth == 0 and
             !direct_struct_field and
             self.paren_depth + self.bracket_depth + self.angle_depth > 0 and
-            !isCloser(t.tag) and !noWrapBefore(t.tag))
+            !isCloser(t.tag) and !noWrapBefore(t.tag) and !self.noBreakTypeAdjacency(t.tag))
         {
             const need_sep = self.needsSpace(t.tag);
             const projected = self.continuationLevel() * 4 + self.line_width +
@@ -1391,6 +1424,9 @@ fn angleRole(toks: []const token.Token, i: usize) AngleRole {
 fn noWrapBefore(t: token.Tag) bool {
     return switch (t) {
         .lt, .l_paren, .l_brace => true,
+        // A function-type return arrow must stay with the parameter list; the
+        // parser (like readers) expects `fn (...) -> T` to be one unit.
+        .arrow => true,
         else => false,
     };
 }
@@ -1463,8 +1499,7 @@ test "fmt: module + imports + blank line separation" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const out = try expectStable(a,
-        "module main;\n\n\n\n" ++
+    const out = try expectStable(a, "module main;\n\n\n\n" ++
         \\import std.io;
         \\import std.text   as   txt;
         \\
@@ -1525,7 +1560,8 @@ test "fmt: array literal of struct initializers nests inline correctly" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const out = try expectStable(a,
+    const out = try expectStable(
+        a,
         "fn f() -> void { let ps = [2]Point{Point{x:1.0,y:2.0},Point{x:3.0,y:4.0}}; }\n",
     );
     try testing.expect(std.mem.indexOf(u8, out, "let ps = [2]Point{ Point { x: 1.0, y: 2.0 }, Point { x: 3.0, y: 4.0 } };\n") != null);
@@ -2138,7 +2174,7 @@ test "fmt: struct-init layout never breaks parsing (property matrix)" {
     defer arena.deinit();
     const a = arena.allocator();
     const contexts = [_]ShapeCtx{
-        .let_plain, .let_typed, .ret,      .call_arg,   .if_branch,
+        .let_plain, .let_typed,    .ret,       .call_arg,         .if_branch,
         .match_arm, .nested_block, .tail_expr, .trailing_comment, .nested_init,
     };
     const seps = [_]FieldSep{ .commas, .newlines, .mixed, .trailing_comma };
@@ -2521,7 +2557,7 @@ test "fmt: RFC-0007 explicit type args never break parsing (property matrix)" {
     defer arena.deinit();
     const a = arena.allocator();
     const contexts = [_]RfcCtx{
-        .let_plain, .let_typed, .ret,        .call_arg, .if_branch,
+        .let_plain, .let_typed,    .ret,       .call_arg,         .if_branch,
         .match_arm, .nested_block, .tail_expr, .trailing_comment,
     };
     var cases: usize = 0;
@@ -2581,4 +2617,61 @@ test "fmt: RFC-0007 explicit type args never break parsing (property matrix)" {
     }
 
     try testing.expect(cases >= 400);
+}
+
+test "fmt: cast to *mut T is never split between '*' and 'mut' (regression)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src = std.ArrayList(u8).init(a);
+    try src.appendSlice("fn main() -> !void {\n    let p = ((&mut b");
+    for (0..65) |_| try src.append('x');
+    try src.appendSlice("[0]) as *mut u8);\n}\n");
+    const out = try formatSource(a, "cast_regression.z", src.items);
+    // The pointer type must stay on one line even though the source line is
+    // over `max_line_width` (stdlib reported `as *\n mut u8`, which broke the
+    // build). Wrapping before the `*` is fine; wrapping between them is not.
+    try testing.expect(std.mem.indexOf(u8, out, "*mut u8") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "as *\n") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "*\n        mut") == null);
+    // Idempotent (a second pass sees the same layout).
+    const out2 = try formatSource(a, "cast_regression.z", out);
+    try testing.expectEqualStrings(out, out2);
+}
+
+test "fmt: &mut T and *const T adjacency is never split either" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src = std.ArrayList(u8).init(a);
+    try src.appendSlice("fn f() -> void {\n    let p = ((&mut b");
+    for (0..70) |_| try src.append('y');
+    try src.appendSlice("[0]) as *const u8);\n    let q = (&mut b");
+    for (0..70) |_| try src.append('z');
+    try src.appendSlice("[0]);\n}\n");
+    const out = try formatSource(a, "adjacency.z", src.items);
+    try testing.expect(std.mem.indexOf(u8, out, "*const u8") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "as *\n") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "&\n        mut") == null);
+}
+
+test "fmt: fn-type return arrow stays attached to ')' and return type (regression)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // std/http.z has a >100 column fn-pointer parameter: the formatter used to
+    // break either between `&mut` and `Response` or before `->`, both of which
+    // must not happen (`z check` rejected a break before `->`).
+    const src =
+        \\pub fn add(self: &mut Router, method: str, pattern: str, handler: fn (&Request, &mut Response) -> void) -> bool {
+        \\    return true;
+        \\}
+        \\
+    ;
+    const out = try formatSource(a, "arrow_regression.z", src);
+    try testing.expect(std.mem.indexOf(u8, out, "Response) -> void) -> bool") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\n        ->") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "-> \n") == null);
+    const out2 = try formatSource(a, "arrow_regression.z", out);
+    try testing.expectEqualStrings(out, out2);
 }

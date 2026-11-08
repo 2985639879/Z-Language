@@ -30,6 +30,11 @@ zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_http.c -I runtime -o /tmp/zrt_http_test && /tmp/zrt_http_test
 # -> zrt http tests: 91 checks, 0 failures
 
+# epoll HTTP reactor self-test (M3-2; 1000 keep-alive, backpressure, legacy fallback):
+zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
+    runtime/test_zrt_http_epoll.c -I runtime -o /tmp/zrt_http_epoll_test && /tmp/zrt_http_epoll_test
+# -> zrt http epoll tests: 36 checks, 0 failures
+
 # TCP client self-test (M2-21; loopback listener/echo, refused/EOF/timeout):
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_net.c -I runtime -o /tmp/zrt_net_test && /tmp/zrt_net_test
@@ -267,10 +272,16 @@ casts its `*mut T` temporary buffers to `*mut u8`. Handles are Z `u64`.
 
 ## HTTP/1.1 server (RFC-0011, M2-10)
 
-Bounded-worker-pool HTTP server used by `std.http` (`serve`/`Router`). No
-thread per connection (§10.2): the thread calling `zrt_http_server_run()` runs
-the accept loop, and `1..64` worker threads (default 4) take accepted
-connections from a bounded queue (default 64).
+HTTP server used by `std.http` (`serve`/`Router`). **Default since M3-2: an
+epoll reactor** (Linux) with a bounded worker pool: the thread calling
+`zrt_http_server_run()` owns the event loop (non-blocking listener + all
+connections, per-connection request state machine); complete requests are
+posted to a bounded queue and `1..64` worker threads (default 4) call the
+synchronous handler and write the response. Keep-alive connections return to
+the reactor and are **never bound to a worker** (§10.2 direction). The old
+blocking accept+worker implementation is preserved as a fallback
+(`-DZRT_HTTP_LEGACY` or `ZRT_HTTP_LEGACY=1`, and automatically if epoll is
+unavailable).
 
 ### Semantics
 
@@ -279,22 +290,29 @@ connections from a bounded queue (default 64).
   `zrt_http_server_bound_port`). Returns a `u64` handle (`0` = invalid
   address/bind failure). Uses `SO_REUSEADDR`, so the port can be rebound after
   a graceful stop.
-- `zrt_http_server_run(srv, handler, user)` blocks: accept loop with a 100 ms
-  `poll` timeout, checking the stop flag, `SIGINT`/`SIGTERM` (installed once)
-  and the calling thread's TLS scope cancellation. It returns `0` after a
-  graceful stop, or `ZRT_ERR_CANCELLED` when the scope was cancelled (both
-  paths close the listening socket, so the port can be rebound).
+- `zrt_http_server_run(srv, handler, user)` blocks: in epoll mode it runs the
+  reactor loop (`epoll_wait` in 100 ms slices), in legacy mode the accept loop
+  with a 100 ms `poll` timeout. Both check the stop flag, `SIGINT`/`SIGTERM`
+  (installed once) and the calling thread's TLS scope cancellation. It returns
+  `0` after a graceful stop, or `ZRT_ERR_CANCELLED` when the scope was
+  cancelled (both paths close the listening socket, so the port can be
+  rebound).
   `ZRT_ERR_HTTP_START` for a concurrent second run, `ZRT_ERR_HTTP_INVALID` for a
   bad handle, `ZRT_ERR_HTTP_STOPPED` for a server that was already stopped.
 - `zrt_http_server_stop()` is idempotent and safe from another thread: it stops
-  accepting, lets workers drain the queued connections, then unblocks `run()`.
-  `zrt_http_server_free()` must be called after `run()` returned.
-- Connections are served synchronously with `SO_RCVTIMEO`/`SO_SNDTIMEO` = 5 s:
-  request line, headers (`Content-Length` or `Transfer-Encoding: chunked`
-  bodies), keep-alive (HTTP/1.1 default unless `Connection: close`; HTTP/1.0
-  only with an explicit `Connection: keep-alive`), at most 100 requests per
-  connection. Queue-full connections receive a minimal `503` and are closed
-  (backpressure).
+  accepting, drains in-flight/queued requests (workers finish the bounded
+  request queue), closes idle keep-alive connections, then unblocks `run()`
+  (eventfd wake). `zrt_http_server_free()` must be called after `run()`
+  returned.
+- Connections use non-blocking reads in the reactor: a per-connection state
+  machine parses the request line, headers (`Content-Length` or
+  `Transfer-Encoding: chunked` bodies) and keep-alive
+  (HTTP/1.1 default unless `Connection: close`; HTTP/1.0 only with an explicit
+  `Connection: keep-alive`), at most 100 requests per connection. Idle
+  keep-alive connections are closed after 5 s; a stalled partial request gets
+  `408` after 5 s. A bounded request queue (see below) overflowing answers
+  `503` and closes the connection (backpressure); accepted connections beyond
+  the 4096 connection limit get `503` as well.
 - Request limits → status: request line 8 KiB / single header 8 KiB / 32 KiB
   total headers / 100 headers → `431`; body > 1 MiB → `413`; malformed
   request/header or missing/duplicate HTTP/1.1 `Host` → `400`; receive timeout
@@ -335,22 +353,51 @@ the C prototypes generated for Z `extern fn` declarations byte-identical to
 `zrt.h` (verified by an ABI probe in the task report). The handler callback is
 a plain C function pointer (`Z` `fn (u64, u64, *mut u8) -> i32`).
 
+### M3-2: epoll reactor parameters
+
+- **Mode**: epoll reactor by default; `-DZRT_HTTP_LEGACY` at compile time or
+  `ZRT_HTTP_LEGACY=1` in the environment select the old blocking path (also the
+  automatic fallback when `epoll_create1`/`eventfd` fail).
+- **Workers**: existing `new_server(addr, workers, queue_cap)` keeps its ABI;
+  `workers` is the handler worker-pool size (1..64, default 4).
+- **Request queue**: bounded, derived from the existing `queue_cap` argument as
+  `clamp(queue_cap * 8, 512, 4096)`. The queue holds complete parsed requests;
+  overflow answers `503` (documented backpressure).
+- **Connections**: max 4096 live connections per server (new connections over
+  the limit get `503`); per-connection buffers are allocated on demand and
+  released when the connection is idle.
+- **Timeouts**: idle keep-alive 5 s; mid-request stall 5 s (`408`); worker
+  response writes use the socket's `SO_SNDTIMEO` = 5 s (a slow client can hold
+  a worker up to 5 s — bounded).
+- **WebSocket**: `zrt_http_req_take_conn` detaches the fd from epoll and
+  restores blocking mode before the 101 handshake, so the M2-24 WS API works
+  unchanged in reactor mode (covered by `test_zrt_ws.c`).
+- **Validated**: `runtime/test_zrt_http_epoll.c` — 1000 concurrent keep-alive
+  connections (2 rounds × 1000 requests) with `workers=4` all 200 OK; 200 idle
+  connections do not stall a single worker; 700-request burst with slow
+  handlers on a bounded queue yields 503s; 413 limit unchanged; graceful stop;
+  `ZRT_HTTP_LEGACY=1` fallback still serves. Host + musl-static both green.
+- **Benchmark** (`benchmarks/http/results.md` "M3-2 epoll reactor"): keep-alive
+  500/500 and 1000/100/1000 client threads × workers 4/32 → 0 fails, p99
+  8.6–24.9 ms (M2-27 had 2310/4180/810 failures on the same commands).
+
 ### Limits
 
-1. Blocking I/O + a small fixed worker pool: correct, bounded and
-   backpressure-aware, but not a C10K/async runtime (§10.2/§10.6 targets are
-   M3). No TLS/HTTP2/WebSocket/FastCGI (M3).
-2. Keep-alive idle connections close after the 5 s receive timeout (stricter
-   than the 30 s RFC suggestion; documented simplification) and a graceful
-   stop can wait for the current request/read timeout.
+1. Single epoll reactor thread + synchronous handler + fixed worker pool: no
+   io_uring, no multi-reactor, no async handler (`std.http` handler stays
+   synchronous). Worker response writes are blocking (`SO_SNDTIMEO` 5 s).
+   No TLS/HTTP2 (M3). 10,000 simultaneously live sockets are not claimed; the
+   verified target is 1000 idle keep-alive connections with 0 failures.
+2. Idle keep-alive connections are closed after 5 s; graceful stop drains the
+   bounded request queue (a slow handler can delay it).
 3. `zrt_http_server_free()` must not race with `run()`; stop first.
-4. No request/response streaming APIs yet: bodies are copied into bounded
+4. No request/response streaming APIs: bodies are copied into bounded
    per-connection buffers (request ≤ 1 MiB, response ≤ 8 MiB).
 5. `Host` validation is basic (exactly one Host header for HTTP/1.1); no
    absolute-URI/authority checks yet.
-6. `408` (mid-request receive timeout) is implemented but not exercised by the
-   self-test (it would cost a 5 s wait); the queue-full `503` path is likewise
-   implemented and documented rather than timing-tested.
+6. `408` (mid-request stall) is implemented; the reactor tracks per-connection
+   deadlines but the self-test does not wait 5 s to exercise it (timing cost);
+   the queue-full `503` path is timing-tested.
 
 ## Observability runtime helpers (RFC-0012, M2-11)
 
