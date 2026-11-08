@@ -1,0 +1,2720 @@
+#![unsafe]
+
+//! Z M3-14 标准库：压缩解码（RFC 1950 zlib / RFC 1951 deflate / RFC 1952 gzip）。
+//!
+//! * `compress_crc32(data, init)` / `compress_adler32(data, init)`；
+//! * `compress_inflate(src, dst, dst_cap)`：raw deflate（stored / fixed Huffman /
+//!   dynamic Huffman 三类 block），输出写调用方缓冲并设上限（防解压炸弹）；
+//! * `compress_zlib_decode`：zlib 头（CM=8、FCHECK、FDICT 拒绝）+ adler32 校验；
+//! * `compress_gzip_decode`：gzip 头（FEXTRA/FNAME/FCOMMENT/FHCRC）+ CRC32/ISIZE 校验；
+//!   多 member 明确返回 `error.bad_header`（M4 再支持）。
+//!
+//! 只解码（encode 留 M4）；**无堆分配**（全部定长栈数组、输出写调用方缓冲）、
+//! 不依赖 std.io/运行时；复杂度 O(输入+输出)；线程安全：纯函数。
+//! 限制（M4）：无 compress/encode、无多 member、无 preset dictionary、无 gzip 尾部
+//! 多余字节容忍（严格报错）。
+
+error CompressError {
+    truncated
+    bad_header
+    bad_block
+    bad_huffman
+    output_too_small
+}
+
+pub const COMPRESS_MAX_BITS: u32 = 15;
+const COMPRESS_LEN_BASE: usize = 29;
+const COMPRESS_DIST_BASE: usize = 30;
+
+/// 标准 CRC32（IEEE 802.3，多项式 0xEDB88320；init 为前值，首次用 0）。
+pub fn compress_crc32(data: str, init: u32) -> u32 {
+    var crc = init ^ 0xFFFFFFFF;
+    var i: usize = 0;
+    while (i < @len(data)) {
+        crc = crc ^ (data[i] as u32);
+        var k: u32 = 0;
+        while (k < 8) {
+            if ((crc & 1) != 0) {
+                crc = (crc >> 1) ^ 0xEDB88320;
+            } else {
+                crc = crc >> 1;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    return crc ^ 0xFFFFFFFF;
+}
+
+/// Adler-32（RFC 1950；init 首次用 1）。
+pub fn compress_adler32(data: str, init: u32) -> u32 {
+    var a = init & 0xFFFF;
+    var b = (init >> 16) & 0xFFFF;
+    var i: usize = 0;
+    while (i < @len(data)) {
+        a = (a + (data[i] as u32)) % 65521;
+        b = (b + a) % 65521;
+        i += 1;
+    }
+    return ((b << 16) |a);
+}
+
+/// 规范 Huffman 表（counts[len] + 按 (len, symbol) 排序的 symbols）。
+struct Huff {
+    counts: [16]u32
+    symbols: [288]u32
+}
+
+fn huff_store(h: *mut Huff, v: Huff) -> void {
+    *h = v;
+}
+
+fn huff_zeros() -> Huff {
+    return Huff {
+        counts: [16]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        symbols: [288]u32{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        },
+    };
+}
+
+struct InflateResult {
+    out: usize
+    consumed: usize
+}
+
+class DState {
+    src: str
+    pos: usize
+    bitbuf: u64
+    bitcnt: u32
+    dst: *mut u8
+    cap: usize
+    out: usize
+}
+
+fn ds_store_byte(p: *mut u8, i: usize, b: u8) -> void {
+    *(p + i) = b;
+}
+
+fn ds_get_byte(p: *mut u8, i: usize) -> u8 {
+    return *(p + i);
+}
+
+fn ds_bits(d: &mut DState, n: u32) -> CompressError!u32 {
+    if (n == 0) {
+        return 0;
+    }
+    while (d.bitcnt < n) {
+        if (d.pos >= @len(d.src)) {
+            return error.truncated;
+        }
+        d.bitbuf = d.bitbuf| ((d.src[d.pos] as u64) << d.bitcnt);
+        d.pos += 1;
+        d.bitcnt += 8;
+    }
+    let mask: u64 = ((1 as u64) << n) - 1;
+    let v = (d.bitbuf & mask) as u32;
+    d.bitbuf = d.bitbuf >> n;
+    d.bitcnt -= n;
+    return v;
+}
+
+fn ds_align(d: &mut DState) -> void {
+    let drop = d.bitcnt % 8;
+    d.bitbuf = d.bitbuf >> drop;
+    d.bitcnt -= drop;
+}
+
+fn ds_byte(d: &mut DState) -> CompressError!u8 {
+    if (d.bitcnt >= 8) {
+        let v = (d.bitbuf & 0xFF) as u8;
+        d.bitbuf = d.bitbuf >> 8;
+        d.bitcnt -= 8;
+        return v;
+    }
+    if (d.pos >= @len(d.src)) {
+        return error.truncated;
+    }
+    let v = d.src[d.pos];
+    d.pos += 1;
+    return v;
+}
+
+fn ds_put(d: &mut DState, b: u8) -> CompressError!void {
+    if (d.out >= d.cap) {
+        return error.output_too_small;
+    }
+    ds_store_byte(d.dst, d.out, b);
+    d.out += 1;
+    return;
+}
+
+fn ds_copy(d: &mut DState, dist: usize, length: usize) -> CompressError!void {
+    if (dist == 0 or dist > d.out) {
+        return error.bad_block;
+    }
+    if (d.out + length > d.cap) {
+        return error.output_too_small;
+    }
+    var k: usize = 0;
+    while (k < length) {
+        let b = ds_get_byte(d.dst, d.out - dist);
+        ds_store_byte(d.dst, d.out, b);
+        d.out += 1;
+        k += 1;
+    }
+    return;
+}
+
+fn huff_build(h: *mut Huff, lens: *mut u32, n: usize) -> CompressError!void {
+    var counts: [16]u32 = [16]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var syms: [288]u32 = [288]u32{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var i: usize = 0;
+    while (i < n) {
+        let l = *(lens + i);
+        if (l > 15) {
+            return error.bad_huffman;
+        }
+        counts[l as usize] = counts[l as usize] + 1;
+        i += 1;
+    }
+    counts[0] = 0;
+    var left: i64 = 1;
+    var len: u32 = 1;
+    while (len <= 15) {
+        left = left * 2 - (counts[len as usize] as i64);
+        if (left < 0) {
+            return error.bad_huffman;
+        }
+        len += 1;
+    }
+    var offs: [16]u32 = [16]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var sum: u32 = 0;
+    len = 1;
+    while (len <= 15) {
+        offs[len as usize] = sum;
+        sum += counts[len as usize];
+        len += 1;
+    }
+    i = 0;
+    while (i < n) {
+        let l = *(lens + i);
+        if (l != 0) {
+            syms[offs[l as usize] as usize] = i as u32;
+            offs[l as usize] = offs[l as usize] + 1;
+        }
+        i += 1;
+    }
+    huff_store(h, Huff { counts: counts, symbols: syms });
+    return;
+}
+
+fn huff_decode(d: &mut DState, h: *mut Huff) -> CompressError!u32 {
+    var code: u32 = 0;
+    var first: u32 = 0;
+    var index: u32 = 0;
+    var len: u32 = 1;
+    while (len <= 15) {
+        let bit = ds_bits(d, 1) catch |e| {
+            return e;
+        };
+        code = code | bit;
+        let cnt = (*(h)).counts[len as usize];
+        if (code - first < cnt) {
+            return (*(h)).symbols[(index + (code - first)) as usize];
+        }
+        index += cnt;
+        first = (first + cnt) << 1;
+        code = code << 1;
+        len += 1;
+    }
+    return error.bad_huffman;
+}
+
+fn fixed_huff(lit: *mut Huff, dist: *mut Huff) -> CompressError!void {
+    var lens: [288]u32 = [288]u32{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var dlens: [32]u32 = [32]u32{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var i: usize = 0;
+    while (i < 288) {
+        if (i < 144) {
+            lens[i] = 8;
+        } else if (i < 256) {
+            lens[i] = 9;
+        } else if (i < 280) {
+            lens[i] = 7;
+        } else {
+            lens[i] = 8;
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < 32) {
+        dlens[i] = 5;
+        i += 1;
+    }
+    huff_build(lit, (&mut lens[0]) as *mut u32, 288) catch |e| {
+        return e;
+    };
+    huff_build(dist, (&mut dlens[0]) as *mut u32, 32) catch |e| {
+        return e;
+    };
+    return;
+}
+
+fn len_base(code_in: u32) -> u32 {
+    if (code_in < 257 or code_in > 285) {
+        return 0;
+    }
+    let code = code_in - 257;
+    if (code == 0) {
+        return 3;
+    }
+    if (code == 1) {
+        return 4;
+    }
+    if (code == 2) {
+        return 5;
+    }
+    if (code == 3) {
+        return 6;
+    }
+    if (code == 4) {
+        return 7;
+    }
+    if (code == 5) {
+        return 8;
+    }
+    if (code == 6) {
+        return 9;
+    }
+    if (code == 7) {
+        return 10;
+    }
+    if (code == 8) {
+        return 11;
+    }
+    if (code == 9) {
+        return 13;
+    }
+    if (code == 10) {
+        return 15;
+    }
+    if (code == 11) {
+        return 17;
+    }
+    if (code == 12) {
+        return 19;
+    }
+    if (code == 13) {
+        return 23;
+    }
+    if (code == 14) {
+        return 27;
+    }
+    if (code == 15) {
+        return 31;
+    }
+    if (code == 16) {
+        return 35;
+    }
+    if (code == 17) {
+        return 43;
+    }
+    if (code == 18) {
+        return 51;
+    }
+    if (code == 19) {
+        return 59;
+    }
+    if (code == 20) {
+        return 67;
+    }
+    if (code == 21) {
+        return 83;
+    }
+    if (code == 22) {
+        return 99;
+    }
+    if (code == 23) {
+        return 115;
+    }
+    if (code == 24) {
+        return 131;
+    }
+    if (code == 25) {
+        return 163;
+    }
+    if (code == 26) {
+        return 195;
+    }
+    if (code == 27) {
+        return 227;
+    }
+    if (code == 28) {
+        return 258;
+    }
+    return 0;
+}
+
+fn len_extra(code_in: u32) -> u32 {
+    if (code_in < 257 or code_in > 285) {
+        return 0;
+    }
+    let code = code_in - 257;
+    if (code == 0) {
+        return 0;
+    }
+    if (code == 1) {
+        return 0;
+    }
+    if (code == 2) {
+        return 0;
+    }
+    if (code == 3) {
+        return 0;
+    }
+    if (code == 4) {
+        return 0;
+    }
+    if (code == 5) {
+        return 0;
+    }
+    if (code == 6) {
+        return 0;
+    }
+    if (code == 7) {
+        return 0;
+    }
+    if (code == 8) {
+        return 1;
+    }
+    if (code == 9) {
+        return 1;
+    }
+    if (code == 10) {
+        return 1;
+    }
+    if (code == 11) {
+        return 1;
+    }
+    if (code == 12) {
+        return 2;
+    }
+    if (code == 13) {
+        return 2;
+    }
+    if (code == 14) {
+        return 2;
+    }
+    if (code == 15) {
+        return 2;
+    }
+    if (code == 16) {
+        return 3;
+    }
+    if (code == 17) {
+        return 3;
+    }
+    if (code == 18) {
+        return 3;
+    }
+    if (code == 19) {
+        return 3;
+    }
+    if (code == 20) {
+        return 4;
+    }
+    if (code == 21) {
+        return 4;
+    }
+    if (code == 22) {
+        return 4;
+    }
+    if (code == 23) {
+        return 4;
+    }
+    if (code == 24) {
+        return 5;
+    }
+    if (code == 25) {
+        return 5;
+    }
+    if (code == 26) {
+        return 5;
+    }
+    if (code == 27) {
+        return 5;
+    }
+    if (code == 28) {
+        return 0;
+    }
+    return 0;
+}
+
+fn dist_base(code: u32) -> u32 {
+    if (code > 29) {
+        return 0;
+    }
+    if (code == 0) {
+        return 1;
+    }
+    if (code == 1) {
+        return 2;
+    }
+    if (code == 2) {
+        return 3;
+    }
+    if (code == 3) {
+        return 4;
+    }
+    if (code == 4) {
+        return 5;
+    }
+    if (code == 5) {
+        return 7;
+    }
+    if (code == 6) {
+        return 9;
+    }
+    if (code == 7) {
+        return 13;
+    }
+    if (code == 8) {
+        return 17;
+    }
+    if (code == 9) {
+        return 25;
+    }
+    if (code == 10) {
+        return 33;
+    }
+    if (code == 11) {
+        return 49;
+    }
+    if (code == 12) {
+        return 65;
+    }
+    if (code == 13) {
+        return 97;
+    }
+    if (code == 14) {
+        return 129;
+    }
+    if (code == 15) {
+        return 193;
+    }
+    if (code == 16) {
+        return 257;
+    }
+    if (code == 17) {
+        return 385;
+    }
+    if (code == 18) {
+        return 513;
+    }
+    if (code == 19) {
+        return 769;
+    }
+    if (code == 20) {
+        return 1025;
+    }
+    if (code == 21) {
+        return 1537;
+    }
+    if (code == 22) {
+        return 2049;
+    }
+    if (code == 23) {
+        return 3073;
+    }
+    if (code == 24) {
+        return 4097;
+    }
+    if (code == 25) {
+        return 6145;
+    }
+    if (code == 26) {
+        return 8193;
+    }
+    if (code == 27) {
+        return 12289;
+    }
+    if (code == 28) {
+        return 16385;
+    }
+    if (code == 29) {
+        return 24577;
+    }
+    return 0;
+}
+
+fn dist_extra(code: u32) -> u32 {
+    if (code > 29) {
+        return 0;
+    }
+    if (code == 0) {
+        return 0;
+    }
+    if (code == 1) {
+        return 0;
+    }
+    if (code == 2) {
+        return 0;
+    }
+    if (code == 3) {
+        return 0;
+    }
+    if (code == 4) {
+        return 1;
+    }
+    if (code == 5) {
+        return 1;
+    }
+    if (code == 6) {
+        return 2;
+    }
+    if (code == 7) {
+        return 2;
+    }
+    if (code == 8) {
+        return 3;
+    }
+    if (code == 9) {
+        return 3;
+    }
+    if (code == 10) {
+        return 4;
+    }
+    if (code == 11) {
+        return 4;
+    }
+    if (code == 12) {
+        return 5;
+    }
+    if (code == 13) {
+        return 5;
+    }
+    if (code == 14) {
+        return 6;
+    }
+    if (code == 15) {
+        return 6;
+    }
+    if (code == 16) {
+        return 7;
+    }
+    if (code == 17) {
+        return 7;
+    }
+    if (code == 18) {
+        return 8;
+    }
+    if (code == 19) {
+        return 8;
+    }
+    if (code == 20) {
+        return 9;
+    }
+    if (code == 21) {
+        return 9;
+    }
+    if (code == 22) {
+        return 10;
+    }
+    if (code == 23) {
+        return 10;
+    }
+    if (code == 24) {
+        return 11;
+    }
+    if (code == 25) {
+        return 11;
+    }
+    if (code == 26) {
+        return 12;
+    }
+    if (code == 27) {
+        return 12;
+    }
+    if (code == 28) {
+        return 13;
+    }
+    if (code == 29) {
+        return 13;
+    }
+    return 0;
+}
+
+fn cl_order(i: usize) -> usize {
+    if (i == 0) {
+        return 16;
+    }
+    if (i == 1) {
+        return 17;
+    }
+    if (i == 2) {
+        return 18;
+    }
+    if (i == 3) {
+        return 0;
+    }
+    if (i == 4) {
+        return 8;
+    }
+    if (i == 5) {
+        return 7;
+    }
+    if (i == 6) {
+        return 9;
+    }
+    if (i == 7) {
+        return 6;
+    }
+    if (i == 8) {
+        return 10;
+    }
+    if (i == 9) {
+        return 5;
+    }
+    if (i == 10) {
+        return 11;
+    }
+    if (i == 11) {
+        return 4;
+    }
+    if (i == 12) {
+        return 12;
+    }
+    if (i == 13) {
+        return 3;
+    }
+    if (i == 14) {
+        return 13;
+    }
+    if (i == 15) {
+        return 2;
+    }
+    if (i == 16) {
+        return 14;
+    }
+    if (i == 17) {
+        return 1;
+    }
+    return 15;
+}
+
+fn dynamic_huff(d: &mut DState, lit: *mut Huff, dist: *mut Huff) -> CompressError!void {
+    let hlit = (ds_bits(d, 5) catch |e| {
+            return e;
+    }) + 257;
+    let hdist = (ds_bits(d, 5) catch |e| {
+            return e;
+    }) + 1;
+    let hclen = (ds_bits(d, 4) catch |e| {
+            return e;
+    }) + 4;
+    if (hlit > 286 or hdist > 30) {
+        return error.bad_huffman;
+    }
+    var clens: [19]u32 = [19]u32{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var i: usize = 0;
+    while (i < hclen as usize) {
+        clens[cl_order(i)] = ds_bits(d, 3) catch |e| {
+            return e;
+        };
+        i += 1;
+    }
+    var clh = huff_zeros();
+    huff_build((&mut clh) as *mut Huff, (&mut clens[0]) as *mut u32, 19) catch |e| {
+        return e;
+    };
+    var lens: [320]u32 = [320]u32{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let total = (hlit + hdist) as usize;
+    i = 0;
+    while (i < total) {
+        let sym = huff_decode(d, (&mut clh) as *mut Huff) catch |e| {
+            return e;
+        };
+        if (sym < 16) {
+            lens[i] = sym;
+            i += 1;
+        } else if (sym == 16) {
+            if (i == 0) {
+                return error.bad_huffman;
+            }
+            let prev = lens[i - 1];
+            let rep = (ds_bits(d, 2) catch |e| {
+                    return e;
+            }) + 3;
+            if (i + (rep as usize) > total) {
+                return error.bad_huffman;
+            }
+            var k: u32 = 0;
+            while (k < rep) {
+                lens[i] = prev;
+                i += 1;
+                k += 1;
+            }
+        } else if (sym == 17) {
+            let rep = (ds_bits(d, 3) catch |e| {
+                    return e;
+            }) + 3;
+            if (i + (rep as usize) > total) {
+                return error.bad_huffman;
+            }
+            var k: u32 = 0;
+            while (k < rep) {
+                lens[i] = 0;
+                i += 1;
+                k += 1;
+            }
+        } else {
+            let rep = (ds_bits(d, 7) catch |e| {
+                    return e;
+            }) + 11;
+            if (i + (rep as usize) > total) {
+                return error.bad_huffman;
+            }
+            var k: u32 = 0;
+            while (k < rep) {
+                lens[i] = 0;
+                i += 1;
+                k += 1;
+            }
+        }
+    }
+    huff_build(lit, (&mut lens[0]) as *mut u32, hlit as usize) catch |e| {
+        return e;
+    };
+    huff_build(dist, (&mut lens[hlit as usize]) as *mut u32, hdist as usize) catch |e| {
+        return e;
+    };
+    return;
+}
+
+fn decode_compressed(d: &mut DState, lit: *mut Huff, dist: *mut Huff) -> CompressError!void {
+    while (true) {
+        let sym = huff_decode(d, lit) catch |e| {
+            return e;
+        };
+        if (sym < 256) {
+            ds_put(d, sym as u8) catch |e| {
+                return e;
+            };
+        } else if (sym == 256) {
+            return;
+        } else {
+            if (sym > 285) {
+                return error.bad_huffman;
+            }
+            let extra = ds_bits(d, len_extra(sym)) catch |e| {
+                return e;
+            };
+            let length = len_base(sym) + extra;
+            let dsym = huff_decode(d, dist) catch |e| {
+                return e;
+            };
+            if (dsym > 29) {
+                return error.bad_huffman;
+            }
+            let dextra = ds_bits(d, dist_extra(dsym)) catch |e| {
+                return e;
+            };
+            let distance = dist_base(dsym) + dextra;
+            ds_copy(d, distance as usize, length as usize) catch |e| {
+                return e;
+            };
+        }
+    }
+    return;
+}
+
+fn inflate_blocks(d: &mut DState) -> CompressError!void {
+    var final = false;
+    while (final == false) {
+        let fb = ds_bits(d, 1) catch |e| {
+            return e;
+        };
+        final = fb != 0;
+        let btype = ds_bits(d, 2) catch |e| {
+            return e;
+        };
+        if (btype == 0) {
+            ds_align(d);
+            let l0 = ds_byte(d) catch |e| {
+                return e;
+            };
+            let l1 = ds_byte(d) catch |e| {
+                return e;
+            };
+            let n0 = ds_byte(d) catch |e| {
+                return e;
+            };
+            let n1 = ds_byte(d) catch |e| {
+                return e;
+            };
+            let len = (l0 as u32) |((l1 as u32) << 8);
+            let nlen = (n0 as u32)| ((n1 as u32) << 8);
+            if (((len ^ 0xFFFF) & 0xFFFF) != nlen) {
+                return error.bad_block;
+            }
+            if (d.out + (len as usize) > d.cap) {
+                return error.output_too_small;
+            }
+            var k: u32 = 0;
+            while (k < len) {
+                let b = ds_byte(d) catch |e| {
+                    return e;
+                };
+                ds_put(d, b) catch |e| {
+                    return e;
+                };
+                k += 1;
+            }
+        } else if (btype == 1) {
+            var lit = huff_zeros();
+            var dist = huff_zeros();
+            fixed_huff((&mut lit) as *mut Huff, (&mut dist) as *mut Huff) catch |e| {
+                return e;
+            };
+            decode_compressed(d, (&mut lit) as *mut Huff, (&mut dist) as *mut Huff) catch |e| {
+                return e;
+            };
+        } else if (btype == 2) {
+            var lit = huff_zeros();
+            var dist = huff_zeros();
+            dynamic_huff(d, (&mut lit) as *mut Huff, (&mut dist) as *mut Huff) catch |e| {
+                return e;
+            };
+            decode_compressed(d, (&mut lit) as *mut Huff, (&mut dist) as *mut Huff) catch |e| {
+                return e;
+            };
+        } else {
+            return error.bad_block;
+        }
+    }
+    return;
+}
+
+fn inflate_ex(src: str, dst: *mut u8, cap: usize) -> CompressError!InflateResult {
+    var d = DState {
+        src: src,
+        pos: 0,
+        bitbuf: 0,
+        bitcnt: 0,
+        dst: dst,
+        cap: cap,
+        out: 0,
+    };
+    inflate_blocks(&mut d) catch |e| {
+        return e;
+    };
+    ds_align(&mut d);
+    return InflateResult { out: d.out, consumed: d.pos };
+}
+
+/// 解压 raw deflate 流；输出写入 dst（容量 dst_cap，超出 → error.output_too_small）。
+pub fn compress_inflate(src: str, dst: *mut u8, dst_cap: usize) -> CompressError!usize {
+    let r = inflate_ex(src, dst, dst_cap) catch |e| {
+        return e;
+    };
+    return r.out;
+}
+
+fn compress_crc32_ptr(p: *mut u8, n: usize, init: u32) -> u32 {
+    var crc = init ^ 0xFFFFFFFF;
+    var i: usize = 0;
+    while (i < n) {
+        crc = crc ^ (ds_get_byte(p, i) as u32);
+        var k: u32 = 0;
+        while (k < 8) {
+            if ((crc & 1) != 0) {
+                crc = (crc >> 1) ^ 0xEDB88320;
+            } else {
+                crc = crc >> 1;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    return crc ^ 0xFFFFFFFF;
+}
+
+fn compress_adler32_ptr(p: *mut u8, n: usize, init: u32) -> u32 {
+    var a = init & 0xFFFF;
+    var b = (init >> 16) & 0xFFFF;
+    var i: usize = 0;
+    while (i < n) {
+        a = (a + (ds_get_byte(p, i) as u32)) % 65521;
+        b = (b + a) % 65521;
+        i += 1;
+    }
+    return ((b << 16) |a);
+}
+
+fn read_u32_be(s: str, at: usize) -> u32 {
+    return (((s[at] as u32) << 24)| ((s[at + 1] as u32) << 16) |((s[at + 2] as u32) << 8)| (s[at
+        + 3] as u32));
+}
+
+fn read_u32_le(s: str, at: usize) -> u32 {
+    return ((s[at] as u32) |((s[at + 1] as u32) << 8)| ((s[at + 2] as u32) << 16) |((s[at + 3]
+        as u32) << 24));
+}
+
+/// 解压 zlib（RFC 1950）流：校验头（CM=8/FCHECK/FDICT 拒绝）与 adler32。
+pub fn compress_zlib_decode(src: str, dst: *mut u8, dst_cap: usize) -> CompressError!usize {
+    if (@len(src) < 6) {
+        return error.truncated;
+    }
+    let cmf = src[0];
+    let flg = src[1];
+    if ((cmf & 0x0F) != 8) {
+        return error.bad_header;
+    }
+    if ((cmf >> 4) > 7) {
+        return error.bad_header;
+    }
+    if ((((cmf as u32) << 8)| (flg as u32)) % 31 != 0) {
+        return error.bad_header;
+    }
+    if ((flg & 0x20) != 0) {
+        return error.bad_header;
+    }
+    let r = inflate_ex(src[2..], dst, dst_cap) catch |e| {
+        return e;
+    };
+    let tr = 2 + r.consumed;
+    if (tr + 4 > @len(src)) {
+        return error.truncated;
+    }
+    let stored = read_u32_be(src, tr);
+    let calc = compress_adler32_ptr(dst, r.out, 1);
+    if (stored != calc) {
+        return error.bad_header;
+    }
+    return r.out;
+}
+
+/// 解压 gzip（RFC 1952）单 member：解析 FEXTRA/FNAME/FCOMMENT/FHCRC，校验 CRC32/ISIZE。
+/// 多 member（trailer 后紧跟 gzip magic）明确返回 error.bad_header（M4 再支持）。
+pub fn compress_gzip_decode(src: str, dst: *mut u8, dst_cap: usize) -> CompressError!usize {
+    let n = @len(src);
+    if (n < 18) {
+        return error.truncated;
+    }
+    if (src[0] != 0x1F or src[1] != 0x8B) {
+        return error.bad_header;
+    }
+    if (src[2] != 8) {
+        return error.bad_header;
+    }
+    let flg = src[3];
+    if ((flg & 0xE0) != 0) {
+        return error.bad_header;
+    }
+    var pos: usize = 10;
+    if ((flg & 0x04) != 0) {
+        if (pos + 2 > n) {
+            return error.truncated;
+        }
+        let xlen = (src[pos] as usize) |((src[pos + 1] as usize) << 8);
+        pos += 2;
+        if (pos + xlen > n) {
+            return error.truncated;
+        }
+        pos += xlen;
+    }
+    if ((flg & 0x08) != 0) {
+        var found = false;
+        while (pos < n) {
+            if (src[pos] == 0) {
+                pos += 1;
+                found = true;
+                break;
+            }
+            pos += 1;
+        }
+        if (found == false) {
+            return error.truncated;
+        }
+    }
+    if ((flg & 0x10) != 0) {
+        var found = false;
+        while (pos < n) {
+            if (src[pos] == 0) {
+                pos += 1;
+                found = true;
+                break;
+            }
+            pos += 1;
+        }
+        if (found == false) {
+            return error.truncated;
+        }
+    }
+    if ((flg & 0x02) != 0) {
+        if (pos + 2 > n) {
+            return error.truncated;
+        }
+        let hcrc = (src[pos] as u32)| ((src[pos + 1] as u32) << 8);
+        let hdr_crc = compress_crc32_slice(src, 0, pos);
+        if ((hdr_crc & 0xFFFF) != hcrc) {
+            return error.bad_header;
+        }
+        pos += 2;
+    }
+    let r = inflate_ex(src[pos..], dst, dst_cap) catch |e| {
+        return e;
+    };
+    let tr = pos + r.consumed;
+    if (tr + 8 > n) {
+        return error.truncated;
+    }
+    let stored_crc = read_u32_le(src, tr);
+    let stored_isize = read_u32_le(src, tr + 4);
+    let calc_crc = compress_crc32_ptr(dst, r.out, 0);
+    if (stored_crc != calc_crc) {
+        return error.bad_header;
+    }
+    if (stored_isize != ((r.out as u32) & 0xFFFFFFFF)) {
+        return error.bad_header;
+    }
+    let rest = n - (tr + 8);
+    if (rest > 0) {
+        // 多 member 或多 member 之外的尾随字节：明确拒绝（M4 支持多 member）。
+        return error.bad_header;
+    }
+    return r.out;
+}
+
+fn compress_crc32_slice(s: str, from: usize, to: usize) -> u32 {
+    var crc: u32 = 0xFFFFFFFF;
+    var i = from;
+    while (i < to) {
+        crc = crc ^ (s[i] as u32);
+        var k: u32 = 0;
+        while (k < 8) {
+            if ((crc & 1) != 0) {
+                crc = (crc >> 1) ^ 0xEDB88320;
+            } else {
+                crc = crc >> 1;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    return crc ^ 0xFFFFFFFF;
+}
+
+// ---------------------------------------------------------------------------
+// M3-14 自测（真实 zlib/gzip 字节向量，来源：python zlib/gzip 生成）
+// ---------------------------------------------------------------------------
+
+fn ct_bytes_eq(p: *mut u8, n: usize, e: str) -> bool {
+    if (n != @len(e)) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        if (ds_get_byte(p, i) != e[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn ct_alloc(cap: usize) -> ?*mut u8 {
+    let raw = @alloc(cap) catch |e| {
+        return null;
+    };
+    return raw as *mut u8;
+}
+
+#[test]
+fn test_compress_crc32_adler32() -> !void {
+    if (compress_crc32("123456789", 0) != 0xCBF43926) {
+        return error.compress_test_failed;
+    }
+    if (compress_crc32("hello", 0) != 0x3610A686) {
+        return error.compress_test_failed;
+    }
+    if (compress_crc32("", 0) != 0) {
+        return error.compress_test_failed;
+    }
+    if (compress_adler32("Wikipedia", 1) != 0x11E60398) {
+        return error.compress_test_failed;
+    }
+    if (compress_adler32("hello", 1) != 0x062C0215) {
+        return error.compress_test_failed;
+    }
+    if (compress_adler32("", 1) != 1) {
+        return error.compress_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_inflate_stored_block() -> !void {
+    let buf = ct_alloc(64) orelse {
+        return error.compress_test_failed;
+    };
+    let src = "\x01\x05\x00\xfa\xffhello";
+    let n = compress_inflate(src, buf, 64) catch |e| {
+        return error.compress_test_failed;
+    };
+    if (ct_bytes_eq(buf, n, "hello") == false) {
+        @free(buf as [*]u8, 64);
+        return error.compress_test_failed;
+    }
+    @free(buf as [*]u8, 64);
+    return;
+}
+
+#[test]
+fn test_inflate_fixed_block() -> !void {
+    let buf = ct_alloc(64) orelse {
+        return error.compress_test_failed;
+    };
+    let src = "\xcb\x48\xcd\xc9\xc9\x57\xc8\x40\x90\x00";
+    let n = compress_inflate(src, buf, 64) catch |e| {
+        return error.compress_test_failed;
+    };
+    if (ct_bytes_eq(buf, n, "hello hello hello") == false) {
+        @free(buf as [*]u8, 64);
+        return error.compress_test_failed;
+    }
+    @free(buf as [*]u8, 64);
+    return;
+}
+
+#[test]
+fn test_inflate_dynamic_block() -> !void {
+    let buf = ct_alloc(4096) orelse {
+        return error.compress_test_failed;
+    };
+    let src = "\xed\xc7\xb1\x09\x00\x20\x0c\x00\xb0\x57\xea\x6f\x0a\x1d\x0a\x85\x2e\xbe\xef\xee\x0d\xc9\x96\x3c\x55\x1d\xb7\xa7\xf6\x8a\x14\x11\x11\x11\x11\x11\x11\x91\x3f\x0f";
+    let n = compress_inflate(src, buf, 4096) catch |e| {
+        @free(buf as [*]u8, 4096);
+        return error.compress_test_failed;
+    };
+    if (n != 3900) {
+        @free(buf as [*]u8, 4096);
+        return error.compress_test_failed;
+    }
+    let pattern = "hello world! ";
+    var i: usize = 0;
+    while (i < n) {
+        if (ds_get_byte(buf, i) != pattern[i % 13]) {
+            @free(buf as [*]u8, 4096);
+            return error.compress_test_failed;
+        }
+        i += 1;
+    }
+    @free(buf as [*]u8, 4096);
+    return;
+}
+
+#[test]
+fn test_zlib_decode() -> !void {
+    let buf = ct_alloc(64) orelse {
+        return error.compress_test_failed;
+    };
+    let src = "\x78\xda\xab\xca\xc9\x4c\x52\xc8\x48\xcd\xc9\xc9\x57\x48\x49\x2c\x49\x04\x00\x2d\x91\x05\xa0";
+    let n = compress_zlib_decode(src, buf, 64) catch |e| {
+        @free(buf as [*]u8, 64);
+        return error.compress_test_failed;
+    };
+    if (ct_bytes_eq(buf, n, "zlib hello data") == false) {
+        @free(buf as [*]u8, 64);
+        return error.compress_test_failed;
+    }
+    @free(buf as [*]u8, 64);
+    return;
+}
+
+#[test]
+fn test_gzip_decode_basic() -> !void {
+    let buf = ct_alloc(64) orelse {
+        return error.compress_test_failed;
+    };
+    let src = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\x48\xcd\xc9\xc9\x57\x48\xaf\xca\x2c\x50\x28\xcf\x2f\xca\x49\x01\x00\x6b\x7d\xe8\xb7\x10\x00\x00\x00";
+    let n = compress_gzip_decode(src, buf, 64) catch |e| {
+        @free(buf as [*]u8, 64);
+        return error.compress_test_failed;
+    };
+    if (ct_bytes_eq(buf, n, "hello gzip world") == false) {
+        @free(buf as [*]u8, 64);
+        return error.compress_test_failed;
+    }
+    @free(buf as [*]u8, 64);
+    return;
+}
+
+#[test]
+fn test_gzip_optional_headers() -> !void {
+    let expect = "named gzip payload";
+    let bufs: [4] * mut u8 = [4] * mut u8 {
+        ct_alloc(64) orelse {
+            return error.compress_test_failed;
+        }, ct_alloc(64) orelse {
+            return error.compress_test_failed;
+        }, ct_alloc(64) orelse {
+            return error.compress_test_failed;
+        }, ct_alloc(64) orelse {
+            return error.compress_test_failed;
+        },
+    };
+    let fextra = "\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff\x03\x00\x61\x62\x63\xcb\x4b\xcc\x4d\x4d\x51\x48\xaf\xca\x2c\x50\x28\x48\xac\xcc\xc9\x4f\x4c\x01\x00\x0a\x42\x23\xb1\x12\x00\x00\x00";
+    let fname = "\x1f\x8b\x08\x08\x00\x00\x00\x00\x00\xff\x66\x69\x6c\x65\x2e\x74\x78\x74\x00\xcb\x4b\xcc\x4d\x4d\x51\x48\xaf\xca\x2c\x50\x28\x48\xac\xcc\xc9\x4f\x4c\x01\x00\x0a\x42\x23\xb1\x12\x00\x00\x00";
+    let fcomment = "\x1f\x8b\x08\x10\x00\x00\x00\x00\x00\xff\x6e\x6f\x74\x65\x00\xcb\x4b\xcc\x4d\x4d\x51\x48\xaf\xca\x2c\x50\x28\x48\xac\xcc\xc9\x4f\x4c\x01\x00\x0a\x42\x23\xb1\x12\x00\x00\x00";
+    let fhcrc = "\x1f\x8b\x08\x02\x00\x00\x00\x00\x00\xff\x90\xc9\xcb\x4b\xcc\x4d\x4d\x51\x48\xaf\xca\x2c\x50\x28\x48\xac\xcc\xc9\x4f\x4c\x01\x00\x0a\x42\x23\xb1\x12\x00\x00\x00";
+    let srcs: [4]str = [4]str{ fextra, fname, fcomment, fhcrc };
+    var i: usize = 0;
+    while (i < 4) {
+        let n = compress_gzip_decode(srcs[i], bufs[i], 64) catch |e| {
+            return error.compress_test_failed;
+        };
+        if (ct_bytes_eq(bufs[i], n, expect) == false) {
+            return error.compress_test_failed;
+        }
+        i += 1;
+    }
+    return;
+}
+
+fn ct_expect_bad_block() -> bool {
+    let buf = ct_alloc(16) orelse {
+        return false;
+    };
+    let src = "\x07";
+    let r = compress_inflate(src, buf, 16) catch |e| {
+        match e {
+            .bad_block => {
+                @free(buf as [*]u8, 16);
+                return true;
+            },
+            .truncated => {
+                @free(buf as [*]u8, 16);
+                return false;
+            },
+            .bad_header => {
+                @free(buf as [*]u8, 16);
+                return false;
+            },
+            .bad_huffman => {
+                @free(buf as [*]u8, 16);
+                return false;
+            },
+            .output_too_small => {
+                @free(buf as [*]u8, 16);
+                return false;
+            },
+        }
+    };
+    let _ = r;
+    @free(buf as [*]u8, 16);
+    return false;
+}
+
+fn ct_expect_bad_zlib_header() -> bool {
+    let buf = ct_alloc(16) orelse {
+        return false;
+    };
+    let src = "\x00\x00\x00\x00\x00\x00";
+    let r = compress_zlib_decode(src, buf, 16) catch |e| {
+        match e {
+            .bad_header => {
+                @free(buf as [*]u8, 16);
+                return true;
+            },
+            .truncated => {
+                @free(buf as [*]u8, 16);
+                return false;
+            },
+            .bad_block => {
+                @free(buf as [*]u8, 16);
+                return false;
+            },
+            .bad_huffman => {
+                @free(buf as [*]u8, 16);
+                return false;
+            },
+            .output_too_small => {
+                @free(buf as [*]u8, 16);
+                return false;
+            },
+        }
+    };
+    let _ = r;
+    @free(buf as [*]u8, 16);
+    return false;
+}
+
+fn ct_expect_truncated_gzip() -> bool {
+    let buf = ct_alloc(16) orelse {
+        return false;
+    };
+    let src = "\x1f\x8b\x08\x00";
+    let r = compress_gzip_decode(src, buf, 16) catch |e| {
+        match e {
+            .truncated => {
+                @free(buf as [*]u8, 16);
+                return true;
+            },
+            .bad_header => {
+                @free(buf as [*]u8, 16);
+                return false;
+            },
+            .bad_block => {
+                @free(buf as [*]u8, 16);
+                return false;
+            },
+            .bad_huffman => {
+                @free(buf as [*]u8, 16);
+                return false;
+            },
+            .output_too_small => {
+                @free(buf as [*]u8, 16);
+                return false;
+            },
+        }
+    };
+    let _ = r;
+    @free(buf as [*]u8, 16);
+    return false;
+}
+
+fn ct_expect_output_too_small() -> bool {
+    let buf = ct_alloc(1) orelse {
+        return false;
+    };
+    let src = "\x01\x05\x00\xfa\xffhello";
+    let r = compress_inflate(src, buf, 1) catch |e| {
+        match e {
+            .output_too_small => {
+                @free(buf as [*]u8, 1);
+                return true;
+            },
+            .truncated => {
+                @free(buf as [*]u8, 1);
+                return false;
+            },
+            .bad_header => {
+                @free(buf as [*]u8, 1);
+                return false;
+            },
+            .bad_block => {
+                @free(buf as [*]u8, 1);
+                return false;
+            },
+            .bad_huffman => {
+                @free(buf as [*]u8, 1);
+                return false;
+            },
+        }
+    };
+    let _ = r;
+    @free(buf as [*]u8, 1);
+    return false;
+}
+
+fn ct_expect_multi_member() -> bool {
+    let buf = ct_alloc(64) orelse {
+        return false;
+    };
+    let multi = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\x48\xcd\xc9\xc9\x57\x48\xaf\xca\x2c\x50\x28\xcf\x2f\xca\x49\x01\x00\x6b\x7d\xe8\xb7\x10\x00\x00\x00\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x2b\x4e\x4d\xce\xcf\x4b\x51\xc8\x4d\xcd\x4d\x4a\x2d\x02\x00\x24\x74\xfa\x9f\x0d\x00\x00\x00";
+    let r = compress_gzip_decode(multi, buf, 64) catch |e| {
+        match e {
+            .bad_header => {
+                @free(buf as [*]u8, 64);
+                return true;
+            },
+            .truncated => {
+                @free(buf as [*]u8, 64);
+                return false;
+            },
+            .bad_block => {
+                @free(buf as [*]u8, 64);
+                return false;
+            },
+            .bad_huffman => {
+                @free(buf as [*]u8, 64);
+                return false;
+            },
+            .output_too_small => {
+                @free(buf as [*]u8, 64);
+                return false;
+            },
+        }
+    };
+    let _ = r;
+    @free(buf as [*]u8, 64);
+    return false;
+}
+
+#[test]
+fn test_compress_errors() -> !void {
+    if (ct_expect_bad_block() == false) {
+        return error.compress_test_failed;
+    }
+    if (ct_expect_bad_zlib_header() == false) {
+        return error.compress_test_failed;
+    }
+    if (ct_expect_truncated_gzip() == false) {
+        return error.compress_test_failed;
+    }
+    if (ct_expect_output_too_small() == false) {
+        return error.compress_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_gzip_multi_member_rejected() -> !void {
+    if (ct_expect_multi_member() == false) {
+        return error.compress_test_failed;
+    }
+    return;
+}

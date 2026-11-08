@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-13）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-14）
 
-- 日期：2026-11-08（M3-13）
+- 日期：2026-11-08（M3-14）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -77,6 +77,7 @@
 | M3-11 | 错误 payload（RFC-0003） | parser 136、checker 343、codegen 44、e2e 30/57、payload 42/7/-2/-5/-3 |
 | M3-12 | 错误 payload ABI 收尾（void 联合 + str payload，RFC-0003） | checker 348、codegen 50、e2e 31/57、v1=5/v2=boom/v3=-1/v4=0 |
 | M3-13 | 真实 C10K 验证（M3-13） | runtime 10000/0、探针 40000 ok/0 fail、p99 39.4ms、peak_fd 20007 |
+| M3-14 | std.compress 解码（RFC-0032） | 自测 9、stdlib_extra 69/69、gzip/zlib/CRC 向量 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 最终结论：达标
 
@@ -221,7 +222,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   9. **§15.3 数据层**（官方库范围）；**§17 LSP/DAP/profile/repl/preview**；
   10. **§19.1 mock/test 级并行/fuzz 覆盖率引导**；**§19.2 C10K 门禁**；
   11. **超范围**：Windows GUI/注册表、macOS 打包、WASM 后端、官方公共注册表。
-- 门禁现状：单测 **1476**、e2e **31/31 + 57/57**、fmt **197 文件**、docs_check/code_size/lint/平台矩阵等全绿。
+- 门禁现状：单测 **1476**、e2e **31/31 + 57/57**、fmt **198 文件**、docs_check/code_size/lint/平台矩阵等全绿。
 - 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。
 - 复现：`bash tools/docs_check.sh` 校验文档一致性；`zig build test` / `sh tests/run.sh` /
   `tools/fmt_check.sh` / `benchmarks/*/run.sh` / `tools/*_gate.sh` 为完整门禁集合。

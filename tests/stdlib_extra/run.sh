@@ -121,6 +121,10 @@ need "config section lookup" "config_port=9000"
 need "config load ok" "config_ok=true"
 need "config resolve priority" "config_resolve=cli-value"
 need "config layers override" "config_layers_ok=true"
+need "CRC32 vector" "crc32=3421780262"
+need "gzip decode" "gzip_ok=true"
+need "zlib decode" "zlib_ok=true"
+need "compress + truncated error" "compress_ok=true"
 need "final marker" "stdlib_extra_ok"
 
 echo

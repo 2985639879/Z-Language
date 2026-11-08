@@ -19,6 +19,7 @@ import std.audit;
 import std.serialize;
 import std.i18n;
 import std.config;
+import std.compress;
 
 // M2-13 标准库扩展 e2e（RFC-0014）：args/env、文件读写、JSON、编码、集合、时间、随机。
 // 输出确定性（run.sh 3 次对比）；临时路径由 argv 传入。
@@ -28,6 +29,42 @@ fn fs_probe_missing(path: str) -> bool {
     fs_read_file(path) catch |e| {
         return true;
     };
+    return false;
+}
+
+/// M3-14：截断 gzip 必须返回 error.truncated。
+fn m314_truncated_gzip_ok() -> bool {
+    let raw = @alloc(32) catch |e| {
+        return false;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    let src = "\x1f\x8b\x08\x00";
+    let r = compress.compress_gzip_decode(src, buf, 32) catch |e| {
+        match e {
+            .truncated => {
+                @free(buf as [*]u8, 32);
+                return true;
+            },
+            .bad_header => {
+                @free(buf as [*]u8, 32);
+                return false;
+            },
+            .bad_block => {
+                @free(buf as [*]u8, 32);
+                return false;
+            },
+            .bad_huffman => {
+                @free(buf as [*]u8, 32);
+                return false;
+            },
+            .output_too_small => {
+                @free(buf as [*]u8, 32);
+                return false;
+            },
+        }
+    };
+    let _ = r;
+    @free(buf as [*]u8, 32);
     return false;
 }
 
@@ -1357,6 +1394,66 @@ fn main() -> !void {
     }
     io.print("config_layers_ok=");
     io.print_bool(m39_layer_port == 8080 and m39_res_ok and m39_env_ok);
+    io.newline();
+
+    // M3-14：CRC32 / gzip / zlib 解压 / 截断错误。
+    let m314_crc = compress.compress_crc32("123456789", 0);
+    io.print("crc32=");
+    io.print_int(m314_crc as i64);
+    io.newline();
+    let m314_gz = @alloc(64) catch |e| {
+        io.println("compress_alloc_failed");
+        return;
+    };
+    var m314_gzbuf: *mut u8 = m314_gz as *mut u8;
+    let m314_gzsrc = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\x48\xcd\xc9\xc9\x57\x48\xaf\xca\x2c\x50\x28\xcf\x2f\xca\x49\x01\x00\x6b\x7d\xe8\xb7\x10\x00\x00\x00";
+    let m314_gn = compress.compress_gzip_decode(m314_gzsrc, m314_gzbuf, 64) catch |e| {
+        io.println("gzip_decode_failed");
+        return;
+    };
+    let m314_gexp = "hello gzip world";
+    var m314_gok = m314_gn == @len(m314_gexp);
+    if (m314_gok) {
+        var m314_i: usize = 0;
+        while (m314_i < m314_gn) {
+            if (((*(m314_gzbuf + m314_i)) as u8) != m314_gexp[m314_i]) {
+                m314_gok = false;
+            }
+            m314_i += 1;
+        }
+    }
+    io.print("gzip_ok=");
+    io.print_bool(m314_gok);
+    io.newline();
+    @free(m314_gz as [*]u8, 64);
+    let m314_zl = @alloc(64) catch |e| {
+        io.println("compress_alloc_failed");
+        return;
+    };
+    var m314_zbuf: *mut u8 = m314_zl as *mut u8;
+    let m314_zsrc = "\x78\xda\xab\xca\xc9\x4c\x52\xc8\x48\xcd\xc9\xc9\x57\x48\x49\x2c\x49\x04\x00\x2d\x91\x05\xa0";
+    let m314_zn = compress.compress_zlib_decode(m314_zsrc, m314_zbuf, 64) catch |e| {
+        io.println("zlib_decode_failed");
+        return;
+    };
+    let m314_zexp = "zlib hello data";
+    var m314_zok = m314_zn == @len(m314_zexp);
+    if (m314_zok) {
+        var m314_j: usize = 0;
+        while (m314_j < m314_zn) {
+            if (((*(m314_zbuf + m314_j)) as u8) != m314_zexp[m314_j]) {
+                m314_zok = false;
+            }
+            m314_j += 1;
+        }
+    }
+    io.print("zlib_ok=");
+    io.print_bool(m314_zok);
+    io.newline();
+    @free(m314_zl as [*]u8, 64);
+    let m314_tr = m314_truncated_gzip_ok();
+    io.print("compress_ok=");
+    io.print_bool(m314_crc == 0xCBF43926 and m314_gok and m314_zok and m314_tr);
     io.newline();
 
     io.println("stdlib_extra_ok");

@@ -41,6 +41,7 @@
 | [0029](rfc-0029-parallel-tests-router-platform.md) | 并行测试 + 哈希/前缀树路由 + 平台矩阵（按需 gap） | 已实现 | M3-8 |
 | [0030](rfc-0030-on-demand-import-config.md) | 模块级按需引用裁剪 + std.config 配置加载 | 已实现 | M3-9 |
 | [0031](rfc-0031-hashmap-self.md) | StrMap/I64Map 开放寻址哈希表 + `z self` | 已实现 | M3-10 |
+| [0032](rfc-0032-compress.md) | std.compress（DEFLATE/gzip/zlib 解码 + CRC32） | 已实现（仅解码） | M3-14 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。
