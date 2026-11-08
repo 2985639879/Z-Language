@@ -25,6 +25,9 @@
 //!    .elem = substituted }`; otherwise it is cloned with its element
 //!    substituted. No extra `Env` API is needed: value args are ordinary
 //!    `*ast.TypeRef` (`.int_lit`) in the parallel `params`/`args` arrays.
+//!  * RFC-0004 / M3-15 `Expr.comptime_block` is cloned too (its body block is
+//!    walked with the normal `block()` deep clone, so type args inside are
+//!    substituted like any other expression).
 //!  * RFC-0009 nodes (M2-9a) are cloned as well: `Expr.scope_block` (body
 //!    deep-cloned) and `Stmt.spawn_stmt` (callee expression cloned, `detach`
 //!    flag preserved).
@@ -370,6 +373,8 @@ pub const Env = struct {
             .block => |x| .{ .block = try self.block(x) },
             .unsafe_block => |x| .{ .unsafe_block = .{ .block = try self.block(x.block), .span = x.span } },
             .scope_block => |x| .{ .scope_block = .{ .body = try self.block(x.body), .span = x.span } },
+            // RFC-0004 / M3-15: compile-time block expression; walk its body.
+            .comptime_block => |x| .{ .comptime_block = .{ .block = try self.block(x.block), .span = x.span } },
         };
         return out;
     }
@@ -1476,4 +1481,60 @@ test "instantiate: RFC-0019 dyn generic arguments are substituted" {
     // Input AST untouched.
     try testing.expectEqualStrings("dyn Container", f.params[0].ty.named.name);
     try testing.expectEqualStrings("T", namedName(f.params[0].ty.named.args[0]));
+}
+
+test "instantiate: RFC-0004 comptime blocks are cloned with substitutions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var bag = diag.DiagBag.init(alloc);
+    const f = try parseFirstFn(alloc,
+        \\fn f<T>(x: T) -> void {
+        \\    let y = comptime { 1 as T };
+        \\    let z = comptime {
+        \\        if (true) {
+        \\            comptime { 2 as T }
+        \\        } else {
+        \\            0
+        \\        }
+        \\    };
+        \\    return;
+        \\}
+    , &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+
+    const i32_ref = try namedType(alloc, "i32");
+    var params = [_][]const u8{"T"};
+    var args = [_]*ast.TypeRef{i32_ref};
+    var env = Env.init(alloc, &params, &args);
+    const clone = try env.fnDecl(f, "f$i32");
+    const orig_body = f.body.?;
+    const body = clone.body.?;
+
+    // `comptime { 1 as T }` -> `comptime { 1 as i32 }`, body deep-cloned.
+    const orig_y = findLet(orig_body, "y").let_decl.init.?;
+    const new_y = findLet(body, "y").let_decl.init.?;
+    try testing.expect(new_y.* == .comptime_block);
+    try testing.expect(ptrDiff(new_y.comptime_block.block, orig_y.comptime_block.block));
+    const y_cast = new_y.comptime_block.block.tail.?;
+    try testing.expect(y_cast.* == .cast);
+    try testing.expectEqualStrings("i32", namedName(y_cast.cast.ty));
+    try testing.expect(ptrDiff(y_cast.cast.ty, orig_y.comptime_block.block.tail.?.cast.ty));
+
+    // Nested comptime block inside an if inside a comptime block is walked too.
+    const new_z = findLet(body, "z").let_decl.init.?;
+    try testing.expect(new_z.* == .comptime_block);
+    const z_if = new_z.comptime_block.block.tail.?;
+    try testing.expect(z_if.* == .if_expr);
+    const then_block = z_if.if_expr.branches[0].then;
+    try testing.expect(then_block.tail != null and then_block.tail.?.* == .comptime_block);
+    const inner_cast = then_block.tail.?.comptime_block.block.tail.?;
+    try testing.expect(inner_cast.* == .cast);
+    try testing.expectEqualStrings("i32", namedName(inner_cast.cast.ty));
+
+    // Input AST untouched.
+    try testing.expectEqualStrings("T", namedName(orig_y.comptime_block.block.tail.?.cast.ty));
+    const orig_z = findLet(orig_body, "z").let_decl.init.?;
+    const orig_inner = orig_z.comptime_block.block.tail.?.if_expr.branches[0].then.tail.?;
+    try testing.expectEqualStrings("T", namedName(orig_inner.comptime_block.block.tail.?.cast.ty));
 }

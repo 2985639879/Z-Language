@@ -8,6 +8,28 @@
 > **M1.1 语法修订**：语句以 `;` 终止（RFC-0001 / ADR-0004）。换行是纯排版 trivia，
 > 不做自动分号插入（ASI）。所有示例与迁移后的源码均使用 `;`。
 
+### comptime 块表达式（M3-15，RFC-0004）
+
+```z
+const N: usize = comptime {
+    let a = 3;
+    let b = 4;
+    a * a + b * b        // 块尾表达式 = 编译期结果（25）
+};
+
+fn main() -> i32 {
+    let x: i32 = comptime { 1 + 2 * 3 };
+    return x;
+}
+```
+
+- 支持：int/bool/char 字面量、`let`/`const`/`var`（含 `+=` 等复合赋值）、一元 `-`/`not`/`~`、
+  `+ - * / %`、比较、`and`/`or` 短路、位运算/移位、`if` 表达式、`while`、嵌套块、块尾值。
+- **步数预算 100_000**，超限 E0511；不支持表达式（函数调用/字符串/指针/数组/unsafe/try 等）E0512；
+  期望 float/str 上下文 E0202；结果仅标量（bool 或整数，默认 i64/期望整数类型）。
+- 限制（M4）：不能引用外层 const/变量、无 comptime 函数调用/反射/数组/代码生成、无
+  break/continue/return、i128 中间表示不模拟目标类型溢出。
+
 ### 错误 payload（M3-11，RFC-0003）
 
 ```z

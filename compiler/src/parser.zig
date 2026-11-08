@@ -58,6 +58,13 @@
 //!    reports E0713. Both are ordinary statements and require a terminating
 //!    `;` (block-like rules do not apply); ownership / scope rules
 //!    (E0710–E0712) are checker-side.
+//!  * RFC-0004 / M3-15 comptime blocks: `comptime { ... }` in expression
+//!    position is parsed with the ordinary block parser into
+//!    `Expr.comptime_block{ body }` (block-like: it may be a block tail and needs
+//!    no `;` as a statement; one optional `;` is swallowed). This is distinct
+//!    from the generic-parameter form `comptime N: usize`, which is parsed by
+//!    `parseGenericParams`. Inner statements/expressions use the normal grammar;
+//!    evaluation (budget E0511, unsupported forms) is checker-side.
 //!  * RFC-0015 `comptime` value parameters: `fn f<T, comptime N: usize>` sets
 //!    `GenericParam.is_comptime = true` (the `: usize` spelling is kept in
 //!    `constraints[0]`; non-`usize` types are accepted syntactically and
@@ -281,7 +288,7 @@ fn isBlockLikeStmt(s: *const ast.Stmt) bool {
         .while_stmt, .for_stmt, .block_stmt => true,
         .defer_stmt => |d| d.body.* == .block_stmt,
         .expr_stmt => |e| switch (e.expr.*) {
-            .if_expr, .match_expr, .block, .unsafe_block, .try_block, .scope_block => true,
+            .if_expr, .match_expr, .block, .unsafe_block, .try_block, .scope_block, .comptime_block => true,
             else => false,
         },
         else => false,
@@ -1852,7 +1859,7 @@ const Parser = struct {
                 return self.mkExpr(.{ .unary = .{ .op = .deref, .operand = operand, .span = diag.Span.merge(spanOf(t), ast.exprSpan(operand)) } });
             },
             .kw_try => return self.parseTryExpr(),
-            .kw_async, .kw_await, .kw_detach, .kw_comptime => {
+            .kw_async, .kw_await, .kw_detach => {
                 try self.errf("E0105", spanOf(t), "'{s}' is not supported in M1", .{t.text});
                 self.bump();
                 return self.parseUnary();
@@ -2075,6 +2082,19 @@ const Parser = struct {
                 self.bump();
                 const blk = try self.parseBlock();
                 return self.mkExpr(.{ .scope_block = .{ .body = blk, .span = diag.Span.merge(spanOf(t), blk.span) } });
+            },
+            .kw_comptime => {
+                // `comptime { ... }` — compile-time block expression (RFC-0004,
+                // M3-15). The generic-parameter spelling `comptime N: usize` is
+                // consumed by parseGenericParams and never reaches this point.
+                self.bump();
+                self.skipNl();
+                if (!self.at(.l_brace)) {
+                    try self.errf("E0104", spanOf(self.cur()), "expected '{{' after 'comptime', found '{s}'", .{describe(self.cur())});
+                    return error.ParseError;
+                }
+                const blk = try self.parseBlock();
+                return self.mkExpr(.{ .comptime_block = .{ .block = blk, .span = diag.Span.merge(spanOf(t), blk.span) } });
             },
             .kw_try => return self.parseTryExpr(),
             else => {
@@ -5216,4 +5236,138 @@ test "parser: M3.11 bad payload types recover with E0104" {
         }
         try testing.expect(saw_e0104);
     }
+}
+
+// ---------------------------------------------------------------------------
+// M3-15 comptime blocks (RFC-0004)
+// ---------------------------------------------------------------------------
+
+test "parser: M3.15 comptime block as let initializer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let x = comptime { 1 + 2 };
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const init = firstFn(file).body.?.stmts[0].let_decl.init.?;
+    try testing.expect(init.* == .comptime_block);
+    try testing.expectEqual(@as(usize, 0), init.comptime_block.block.stmts.len);
+    try testing.expect(init.comptime_block.block.tail != null);
+    try testing.expect(init.comptime_block.block.tail.?.* == .binary);
+    try testing.expectEqual(ast.BinaryOp.add, init.comptime_block.block.tail.?.binary.op);
+}
+
+test "parser: M3.15 comptime block in const with let + tail expression" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\const N: usize = comptime {
+        \\    let a = 3;
+        \\    a * a
+        \\};
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const value = file.items[0].const_decl.value;
+    try testing.expect(value.* == .comptime_block);
+    const block = value.comptime_block.block;
+    try testing.expectEqual(@as(usize, 1), block.stmts.len);
+    try testing.expect(block.stmts[0].* == .let_decl);
+    try testing.expectEqualStrings("a", block.stmts[0].let_decl.name);
+    try testing.expect(block.tail != null and block.tail.?.* == .binary);
+    try testing.expectEqual(ast.BinaryOp.mul, block.tail.?.binary.op);
+}
+
+test "parser: M3.15 comptime block containing if (also as a block tail statement)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let y = comptime { if (true) { 1 } else { 2 } };
+        \\    comptime { 1 + 1 }
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const body = firstFn(file).body.?;
+    const init = body.stmts[0].let_decl.init.?;
+    try testing.expect(init.* == .comptime_block);
+    const tail = init.comptime_block.block.tail.?;
+    try testing.expect(tail.* == .if_expr);
+    try testing.expectEqual(@as(usize, 1), tail.if_expr.branches.len);
+    try testing.expect(tail.if_expr.else_block != null);
+
+    // Comptime block is block-like: as the last statement it becomes the block
+    // tail without a required `;`.
+    try testing.expectEqual(@as(usize, 1), body.stmts.len);
+    try testing.expect(body.tail != null and body.tail.?.* == .comptime_block);
+}
+
+test "parser: M3.15 comptime block with while + mutable local assignment" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let z = comptime {
+        \\        var i = 0;
+        \\        while (i < 3) {
+        \\            i = i + 1;
+        \\        }
+        \\        i
+        \\    };
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const init = firstFn(file).body.?.stmts[0].let_decl.init.?;
+    try testing.expect(init.* == .comptime_block);
+    const block = init.comptime_block.block;
+    try testing.expectEqual(@as(usize, 2), block.stmts.len);
+    try testing.expect(block.stmts[0].* == .let_decl and block.stmts[0].let_decl.is_var);
+    try testing.expect(block.stmts[1].* == .while_stmt);
+    const while_body = block.stmts[1].while_stmt.body;
+    try testing.expectEqual(@as(usize, 1), while_body.stmts.len);
+    try testing.expect(while_body.stmts[0].* == .assign);
+    try testing.expect(block.tail != null and block.tail.?.* == .ident);
+    try testing.expectEqualStrings("i", block.tail.?.ident.name);
+}
+
+test "parser: M3.15 comptime block coexists with generic comptime params; bad form E0104" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn g<comptime N: usize>(x: i32) -> i32 {
+        \\    let y = comptime { N };
+        \\    return y;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const g = firstFn(file);
+    try testing.expect(g.generics[0].is_comptime);
+    try testing.expectEqualStrings("N", g.generics[0].name);
+    const init = g.body.?.stmts[0].let_decl.init.?;
+    try testing.expect(init.* == .comptime_block);
+    try testing.expect(init.comptime_block.block.tail.?.* == .ident);
+    try testing.expectEqualStrings("N", init.comptime_block.block.tail.?.ident.name);
+
+    // `comptime` without a block is E0104.
+    var bag2 = diag.DiagBag.init(arena.allocator());
+    _ = try parseFile(arena.allocator(), "fn f() -> void {\n    let x = comptime 1;\n    return;\n}\n", &bag2);
+    try testing.expect(bag2.error_count >= 1);
+    var saw_e0104 = false;
+    for (bag2.items.items) |d| {
+        if (std.mem.eql(u8, d.code, "E0104")) saw_e0104 = true;
+    }
+    try testing.expect(saw_e0104);
 }

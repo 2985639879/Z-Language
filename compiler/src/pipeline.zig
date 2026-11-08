@@ -1109,6 +1109,7 @@ fn checkTryExpr(bag: *diag.DiagBag, e: *const ast.Expr) void {
         .block => |x| checkTryBlocks(bag.alloc, bag, x),
         .unsafe_block => |x| checkTryBlocks(bag.alloc, bag, x.block),
         .scope_block => |x| checkTryBlocks(bag.alloc, bag, x.body),
+        .comptime_block => |x| checkTryBlocks(bag.alloc, bag, x.block),
         .catch_expr => |x| {
             checkTryExpr(bag, x.operand);
             checkTryExpr(bag, x.handler);
@@ -1193,6 +1194,7 @@ fn scanUnusedExpr(alloc: std.mem.Allocator, bag: *diag.DiagBag, m: *Module, e: *
         .block => |x| scanUnusedLocals(alloc, bag, m, x),
         .unsafe_block => |x| scanUnusedLocals(alloc, bag, m, x.block),
         .try_block => |x| scanUnusedLocals(alloc, bag, m, x.block),
+        .comptime_block => |x| scanUnusedLocals(alloc, bag, m, x.block),
         .scope_block => |x| scanUnusedLocals(alloc, bag, m, x.body),
         .binary => |x| {
             scanUnusedExpr(alloc, bag, m, x.lhs);

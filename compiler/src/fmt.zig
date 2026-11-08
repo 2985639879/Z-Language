@@ -195,6 +195,9 @@ const CtorKind = enum {
     defer_,
     fn_,
     decl,
+    /// `comptime { ... }` is an *expression* block (RFC-0004), never a
+    /// statement block: it must not swallow a following `;` like `if {}`.
+    comptime_,
 };
 
 const PendingCtor = struct {
@@ -1005,7 +1008,7 @@ const Formatter = struct {
             switch (pp) {
                 .kw_if, .kw_while, .kw_for, .kw_match, .kw_else => return false,
                 .kw_struct, .kw_class, .kw_enum, .kw_interface, .kw_impl => return false,
-                .kw_fn, .kw_unsafe, .kw_try, .kw_catch, .kw_defer => return false,
+                .kw_fn, .kw_unsafe, .kw_try, .kw_catch, .kw_defer, .kw_comptime => return false,
                 .kw_in, .kw_module, .kw_import => return false,
                 else => {},
             }
@@ -1083,6 +1086,7 @@ const Formatter = struct {
             kind = switch (p.kind) {
                 .match_ => .match_body,
                 .decl => .decl_body,
+                .comptime_ => .stmt_block, // expression-valued block: is_stmt stays false
                 else => .stmt_block,
             };
         }
@@ -3025,4 +3029,113 @@ test "fmt: error-set payload comments and mixed variants are preserved" {
     ;
     try testing.expectEqualStrings(expected, out);
     try testing.expectEqualStrings(out, try formatSource(a, "payload4.z", out));
+}
+
+// ---------------------------------------------------------------------------
+// RFC-0004 comptime block expressions (M3-15)
+// ---------------------------------------------------------------------------
+
+test "fmt: comptime block const with locals and tail expression" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\const N: usize = comptime {
+        \\    let a = 3;
+        \\    let b = 4;
+        \\    a * a + b * b
+        \\};
+        \\
+    ;
+    const out = try formatSource(a, "comptime1.z", src);
+    const expected =
+        \\const N: usize = comptime {
+        \\    let a = 3;
+        \\    let b = 4;
+        \\    a * a + b * b
+        \\};
+        \\
+    ;
+    try testing.expectEqualStrings(expected, out);
+    try testing.expectEqualStrings(out, try formatSource(a, "comptime1.z", out));
+}
+
+test "fmt: comptime block expression keeps closing adjacency" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\fn main() -> i32 {
+        \\    let x: i32 = comptime { 1 + 2 * 3 };
+        \\    return x;
+        \\}
+        \\
+    ;
+    const out = try formatSource(a, "comptime2.z", src);
+    const expected =
+        \\fn main() -> i32 {
+        \\    let x: i32 = comptime {
+        \\        1 + 2 * 3
+        \\    };
+        \\    return x;
+        \\}
+        \\
+    ;
+    try testing.expectEqualStrings(expected, out);
+    try testing.expectEqualStrings(out, try formatSource(a, "comptime2.z", out));
+}
+
+test "fmt: comptime block is an expression, not a semicolon-eating statement" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\fn f() -> void {
+        \\    comptime { 1 };
+        \\    let v = comptime {
+        \\        let mut i = 0;
+        \\        while (i < 3) {
+        \\            i = i + 1;
+        \\        }
+        \\        i
+        \\    };
+        \\}
+        \\
+    ;
+    const out = try formatSource(a, "comptime3.z", src);
+    try testing.expect(std.mem.indexOf(u8, out, "    comptime {\n        1\n    };\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "    let v = comptime {\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "        while (i < 3) {\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "        i\n    };\n") != null);
+    try testing.expectEqualStrings(out, try formatSource(a, "comptime3.z", out));
+}
+
+test "fmt: comptime generic value parameter is not a block" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\struct Buf<T, comptime N: usize> {
+        \\    data: [N]T
+        \\}
+        \\
+        \\fn first<T, comptime N: usize>(b: Buf<T, N>) -> T {
+        \\    return b.data[0];
+        \\}
+        \\
+    ;
+    const out = try formatSource(a, "comptime4.z", src);
+    const expected =
+        \\struct Buf<T, comptime N: usize> {
+        \\    data: [N]T
+        \\}
+        \\
+        \\fn first<T, comptime N: usize>(b: Buf<T, N>) -> T {
+        \\    return b.data[0];
+        \\}
+        \\
+    ;
+    try testing.expectEqualStrings(expected, out);
+    try testing.expect(std.mem.indexOf(u8, out, "comptime {\n") == null);
+    try testing.expectEqualStrings(out, try formatSource(a, "comptime4.z", out));
 }

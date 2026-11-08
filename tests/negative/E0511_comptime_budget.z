@@ -1,0 +1,11 @@
+module main;
+
+fn main() -> i32 {
+    let x: i32 = comptime {
+        while (true) {
+            let a = 1;
+        }
+        0
+    };
+    return x;
+}

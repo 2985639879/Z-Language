@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-14）
+# 规范 ↔ 实现对照矩阵（M3-15）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-14**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-15**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -19,12 +19,12 @@
 
 | 验收项 | 命令 | 结果 |
 |---|---|---|
-| 编译器单测 | `zig build test` | **1476 项**，exit 0（17 个 test binary） |
-| 正向端到端 | `sh tests/run.sh` | **31/31**，stdout 与 `.expected` 逐字节一致 |
-| 负向端到端 | `sh tests/run.sh` | **57/57**，exit 1 + 预期诊断码 |
+| 编译器单测 | `zig build test` | **1530 项**，exit 0（19 个 test binary） |
+| 正向端到端 | `sh tests/run.sh` | **32/32**，stdout 与 `.expected` 逐字节一致 |
+| 负向端到端 | `sh tests/run.sh` | **59/59**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
 | 包管理 e2e | `tests/pkg_run.sh`（离线）、`tests/registry/run.sh`（注册表） | 14/14、26/26 |
-| 格式化 | `bash tools/fmt_check.sh` | **198 文件** canonical + 幂等 + format→parse |
+| 格式化 | `bash tools/fmt_check.sh` | **201 文件** canonical + 幂等 + format→parse |
 | 运行时自测 | `runtime/test_zrt*.c` | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533 checks，0 failures（host+musl） |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | PASS（A 行/B 二进制双指标；基线经评审更新） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0；v4 数据见 §8.4 行与 `safety-checks.md` §11–12 |
@@ -700,3 +700,17 @@
 - 证据：自测 **9**；stdlib_extra **69/69**（+4：CRC32 0xCBF43926、gzip/zlib 解压、截断错误，3 次稳定）；
   `./z test std` 37；run.sh 31/57；fmt 198 文件；code_size PASS。
 - 限制：只解码（encode/流式/多 member/preset dictionary M4）。
+
+## 附 43：M3-15（2026-11-08）— comptime 块表达式（RFC-0004）
+
+- 语法：`comptime { ... }` 表达式（块尾值为结果）；parser/instantiate/fmt 支持；泛型 `comptime N`
+  不受影响。
+- 求值（checker）：i128/bool 解释器（字面量/let/const/var+复合赋值/一元/算术/比较/逻辑短路/位运算/
+  if 表达式/while/嵌套块）；预算 100_000 步 → **E0511**；不支持表达式 → **E0512**；结果类型 bool 或
+  期望整数/默认 i64；写入 `Program.comptime_values`。
+- codegen：查表输出 C 字面量（bool/整数/负数 `(-N)`），缺失 E0901；coverage/reachability 不插桩。
+- 证据：parser **141**、instantiate **161**、checker **361**、codegen **54**、pipeline **464**、
+  fmt **220**；e2e `tests/cases/comptime_blocks.z`（x=7/y=6/N=25/flag=true/pick=20/calc0=6/calc1=7），
+  负向 E0511/E0512；run.sh **32/32 + 59/59**；fmt **201 文件**；全部专项 e2e/门禁不回归。
+- 限制（M4）：无 comptime 函数调用/反射/数组/字符串/指针/unsafe/嵌套 comptime；无
+  break/continue/return；不能引用外层常量；i128 中间表示不模拟目标类型溢出；仅标量结果。

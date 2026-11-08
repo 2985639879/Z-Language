@@ -79,6 +79,8 @@ const Span = diag.Span;
 
 /// RFC-0004: max nesting depth of monomorphization before E0509.
 const max_mono_depth: u32 = 64;
+/// RFC-0004 M3-15: comptime evaluation step budget (per block).
+const comptime_step_budget: u32 = 100_000;
 
 /// RFC-0005 aggregate/enum cloning lives in instantiate.zig (frontend). Until it
 /// lands, generic aggregate instantiation reports E0500 instead of failing to
@@ -187,6 +189,25 @@ const PendingAggBody = struct {
 /// Context for a method that has its own type parameters (RFC-0007): the
 /// aggregate instance arguments are needed to build the combined substitution
 /// environment `agg.generics ++ method.generics`.
+/// RFC-0004 M3-15: compile-time scalar value for `comptime { ... }`.
+const CtValue = union(enum) {
+    int: i128,
+    boolean: bool,
+    void_,
+};
+
+const CtVar = struct {
+    value: CtValue,
+    mutable: bool,
+};
+
+const CtEnv = struct {
+    scopes: std.ArrayList(std.StringHashMap(CtVar)),
+    steps: u32 = 0,
+    budget_hit: bool = false,
+    block_span: Span = .{},
+};
+
 const GenericMethodCtx = struct {
     decl: *const ast.FnDecl,
     agg_ty: TypeId,
@@ -3237,7 +3258,416 @@ const Checker = struct {
                 _ = res;
                 break :blk self.t_void;
             },
+            .comptime_block => |x| self.exprComptimeBlock(e, x, expected),
         };
+    }
+
+    // -- comptime block evaluator (RFC-0004 / M3-15) ------------------------
+
+    fn exprComptimeBlock(self: *Checker, e: *ast.Expr, x: anytype, expected: ?TypeId) !TypeId {
+        var env = CtEnv{
+            .scopes = std.ArrayList(std.StringHashMap(CtVar)).init(self.alloc),
+            .block_span = x.span,
+        };
+        defer {
+            for (env.scopes.items) |*sc| sc.deinit();
+            env.scopes.deinit();
+        }
+        const val = self.ctEvalBlock(&env, x.block) catch |err| switch (err) {
+            error.CtAbort => return types.unknown_type,
+            else => return err,
+        };
+        const exp = if (expected) |ex| self.valueExpected(ex) else null;
+        var context_mismatch = false;
+        switch (val) {
+            .void_ => {
+                try self.errf("E0512", x.span, "comptime block must produce a value (integer or bool)", .{});
+                return types.unknown_type;
+            },
+            .boolean => |b| {
+                if (exp) |t| {
+                    if (tagOf(self.ctx.get(t)) != .bool_ and tagOf(self.ctx.get(t)) != .unknown) {
+                        try self.errf("E0202", x.span, "comptime block produces 'bool' but the context expects '{s}'", .{self.describe(t)});
+                        context_mismatch = true;
+                    }
+                }
+                try self.prog.comptime_values.put(e, .{ .is_bool = true, .bool_value = b });
+                return if (context_mismatch) types.unknown_type else self.t_bool;
+            },
+            .int => |v| {
+                var result: TypeId = self.t_i64;
+                if (exp) |t| {
+                    switch (tagOf(self.ctx.get(t))) {
+                        .bool_ => try self.errf("E0202", x.span, "comptime block produces integer {d} but the context expects 'bool'", .{v}),
+                        .unknown => {},
+                        else => {
+                            if (self.isIntegerType(t) and self.ctIntFits(t, v)) {
+                                result = t;
+                            } else if (self.isIntegerType(t)) {
+                                // Value does not fit the expected type: fall back to i64.
+                                result = self.t_i64;
+                            } else {
+                                try self.errf("E0202", x.span, "comptime block produces an integer value {d} but the context expects '{s}'", .{ v, self.describe(t) });
+                                context_mismatch = true;
+                            }
+                        },
+                    }
+                }
+                try self.prog.comptime_values.put(e, .{ .is_bool = false, .int_value = v });
+                return if (context_mismatch) types.unknown_type else result;
+            },
+        }
+    }
+
+    fn ctIntFits(self: *Checker, t: TypeId, v: i128) bool {
+        const ty = self.ctx.get(t);
+        if (tagOf(ty) != .int) return false;
+        const bits: u32 = ty.int.bits;
+        if (bits == 0 or bits > 127) return false;
+        if (ty.int.signed) {
+            const lo = -(@as(i128, 1) << @intCast(bits - 1));
+            const hi = (@as(i128, 1) << @intCast(bits - 1)) - 1;
+            return v >= lo and v <= hi;
+        }
+        if (v < 0) return false;
+        const hi = (@as(i128, 1) << @intCast(bits)) - 1;
+        return v <= hi;
+    }
+
+    fn ctTick(self: *Checker, env: *CtEnv) !void {
+        if (env.steps >= comptime_step_budget) {
+            if (!env.budget_hit) {
+                env.budget_hit = true;
+                try self.errf("E0511", env.block_span, "comptime evaluation exceeded step budget ({d})", .{comptime_step_budget});
+            }
+            return error.CtAbort;
+        }
+        env.steps += 1;
+    }
+
+    fn ctPushScope(self: *Checker, env: *CtEnv) !void {
+        try env.scopes.append(std.StringHashMap(CtVar).init(self.alloc));
+    }
+
+    fn ctPopScope(self: *Checker, env: *CtEnv) void {
+        _ = self;
+        if (env.scopes.pop()) |sc| {
+            var s = sc;
+            s.deinit();
+        }
+    }
+
+    fn ctDeclare(self: *Checker, env: *CtEnv, name: []const u8, v: CtVar) !void {
+        _ = self;
+        const sc = &env.scopes.items[env.scopes.items.len - 1];
+        try sc.put(name, v);
+    }
+
+    fn ctLookup(self: *Checker, env: *CtEnv, name: []const u8) ?*CtVar {
+        _ = self;
+        var i = env.scopes.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (env.scopes.items[i].getPtr(name)) |v| return v;
+        }
+        return null;
+    }
+
+    fn ctUnsupported(self: *Checker, span: Span, what: []const u8) anyerror!void {
+        try self.errf("E0512", span, "comptime expression not supported: {s}", .{what});
+        return error.CtAbort;
+    }
+
+    fn ctAsBool(self: *Checker, v: CtValue, span: Span) !bool {
+        return switch (v) {
+            .boolean => |b| b,
+            else => blk: {
+                try self.ctUnsupported(span, "condition must be a compile-time bool");
+                break :blk false;
+            },
+        };
+    }
+
+    fn ctAsInt(self: *Checker, v: CtValue, span: Span) !i128 {
+        return switch (v) {
+            .int => |n| n,
+            else => blk: {
+                try self.ctUnsupported(span, "expected a compile-time integer operand");
+                break :blk 0;
+            },
+        };
+    }
+
+    fn ctEvalBlock(self: *Checker, env: *CtEnv, b: *ast.Block) anyerror!CtValue {
+        try self.ctPushScope(env);
+        defer self.ctPopScope(env);
+        for (b.stmts) |st| try self.ctEvalStmt(env, st);
+        if (b.tail) |t| return self.ctEvalExpr(env, t);
+        return .{ .void_ = {} };
+    }
+
+    fn ctEvalStmt(self: *Checker, env: *CtEnv, st: *const ast.Stmt) anyerror!void {
+        try self.ctTick(env);
+        switch (st.*) {
+            .let_decl => |x| {
+                const init = x.init orelse {
+                    try self.ctUnsupported(x.span, "comptime let requires an initializer");
+                    return error.CtAbort;
+                };
+                const v = try self.ctEvalExpr(env, init);
+                if (std.meta.activeTag(v) == .void_) {
+                    try self.ctUnsupported(x.span, "comptime local cannot be void");
+                    return error.CtAbort;
+                }
+                try self.ctDeclare(env, x.name, .{ .value = v, .mutable = x.is_var });
+            },
+            .expr_stmt => |x| {
+                _ = try self.ctEvalExpr(env, x.expr);
+            },
+            .assign => |x| try self.ctEvalAssign(env, x),
+            .while_stmt => |x| {
+                while (true) {
+                    try self.ctTick(env);
+                    const cond = try self.ctEvalExpr(env, x.cond);
+                    const c = try self.ctAsBool(cond, ast.exprSpan(x.cond));
+                    if (!c) break;
+                    _ = try self.ctEvalBlock(env, x.body);
+                }
+            },
+            .block_stmt => |x| {
+                _ = try self.ctEvalBlock(env, x.block);
+            },
+            else => {
+                try self.ctUnsupported(ast.stmtSpan(st), "statement");
+                return error.CtAbort;
+            },
+        }
+    }
+
+    fn ctEvalAssign(self: *Checker, env: *CtEnv, x: anytype) anyerror!void {
+        const name = switch (x.target.*) {
+            .ident => |id| id.name,
+            else => {
+                try self.ctUnsupported(x.span, "assignment target must be a local variable");
+                return error.CtAbort;
+            },
+        };
+        const vp = self.ctLookup(env, name) orelse {
+            try self.ctUnsupported(x.span, "assignment to an unknown comptime local");
+            return error.CtAbort;
+        };
+        if (!vp.mutable) {
+            try self.ctUnsupported(x.span, "cannot assign to an immutable comptime local");
+            return error.CtAbort;
+        }
+        const rhs = try self.ctEvalExpr(env, x.value);
+        var new_val = rhs;
+        if (x.op != .assign) {
+            const old_i = try self.ctAsInt(vp.value, x.span);
+            const rhs_i = try self.ctAsInt(rhs, ast.exprSpan(x.value));
+            new_val = .{ .int = try self.ctArith(x.op, old_i, rhs_i, x.span) };
+        }
+        vp.value = new_val;
+    }
+
+    fn ctArith(self: *Checker, op: ast.AssignOp, a: i128, b: i128, span: Span) anyerror!i128 {
+        switch (op) {
+            .add => return self.ctCheckedAdd(a, b, span),
+            .sub => return self.ctCheckedSub(a, b, span),
+            .mul => return self.ctCheckedMul(a, b, span),
+            .div => {
+                if (b == 0) {
+                    try self.ctUnsupported(span, "division by zero");
+                    return error.CtAbort;
+                }
+                return @divTrunc(a, b);
+            },
+            .mod => {
+                if (b == 0) {
+                    try self.ctUnsupported(span, "division by zero");
+                    return error.CtAbort;
+                }
+                return @rem(a, b);
+            },
+            else => {
+                try self.ctUnsupported(span, "compound assignment operator");
+                return error.CtAbort;
+            },
+        }
+    }
+
+    fn ctCheckedAdd(self: *Checker, a: i128, b: i128, span: Span) anyerror!i128 {
+        const r = @addWithOverflow(a, b);
+        if (r[1] != 0) {
+            try self.ctUnsupported(span, "integer overflow");
+            return error.CtAbort;
+        }
+        return r[0];
+    }
+
+    fn ctCheckedSub(self: *Checker, a: i128, b: i128, span: Span) anyerror!i128 {
+        const r = @subWithOverflow(a, b);
+        if (r[1] != 0) {
+            try self.ctUnsupported(span, "integer overflow");
+            return error.CtAbort;
+        }
+        return r[0];
+    }
+
+    fn ctCheckedMul(self: *Checker, a: i128, b: i128, span: Span) anyerror!i128 {
+        const r = @mulWithOverflow(a, b);
+        if (r[1] != 0) {
+            try self.ctUnsupported(span, "integer overflow");
+            return error.CtAbort;
+        }
+        return r[0];
+    }
+
+    fn ctEvalExpr(self: *Checker, env: *CtEnv, e: *const ast.Expr) anyerror!CtValue {
+        try self.ctTick(env);
+        switch (e.*) {
+            .int_lit => |x| {
+                const raw = x.text;
+                var buf: [128]u8 = undefined;
+                if (raw.len > buf.len) {
+                    try self.ctUnsupported(ast.exprSpan(e), "integer literal too long");
+                    return error.CtAbort;
+                }
+                var n: usize = 0;
+                for (raw) |ch| {
+                    if (ch == '_') continue;
+                    buf[n] = ch;
+                    n += 1;
+                }
+                const v = std.fmt.parseInt(i128, buf[0..n], 0) catch {
+                    try self.ctUnsupported(ast.exprSpan(e), "integer literal out of range");
+                    return error.CtAbort;
+                };
+                return .{ .int = v };
+            },
+            .bool_lit => |x| return .{ .boolean = x.value },
+            .char_lit => |x| return .{ .int = @intCast(x.value) },
+            .ident => |x| {
+                const vp = self.ctLookup(env, x.name) orelse {
+                    try self.ctUnsupported(x.span, "identifier is not a compile-time local (comptime function calls are M4)");
+                    return error.CtAbort;
+                };
+                return vp.value;
+            },
+            .unary => |x| {
+                const v = try self.ctEvalExpr(env, x.operand);
+                switch (x.op) {
+                    .neg => return .{ .int = -(try self.ctAsInt(v, x.span)) },
+                    .not => return .{ .boolean = !(try self.ctAsBool(v, x.span)) },
+                    .bit_not => return .{ .int = ~(try self.ctAsInt(v, x.span)) },
+                    else => {
+                        try self.ctUnsupported(x.span, "unary operator");
+                        return error.CtAbort;
+                    },
+                }
+            },
+            .binary => |x| {
+                if (x.op == .and_) {
+                    const l = try self.ctAsBool(try self.ctEvalExpr(env, x.lhs), ast.exprSpan(x.lhs));
+                    if (!l) return .{ .boolean = false };
+                    return .{ .boolean = try self.ctAsBool(try self.ctEvalExpr(env, x.rhs), ast.exprSpan(x.rhs)) };
+                }
+                if (x.op == .or_) {
+                    const l = try self.ctAsBool(try self.ctEvalExpr(env, x.lhs), ast.exprSpan(x.lhs));
+                    if (l) return .{ .boolean = true };
+                    return .{ .boolean = try self.ctAsBool(try self.ctEvalExpr(env, x.rhs), ast.exprSpan(x.rhs)) };
+                }
+                const lv = try self.ctEvalExpr(env, x.lhs);
+                const rv = try self.ctEvalExpr(env, x.rhs);
+                switch (x.op) {
+                    .add => return .{ .int = try self.ctCheckedAdd(try self.ctAsInt(lv, x.span), try self.ctAsInt(rv, x.span), x.span) },
+                    .sub => return .{ .int = try self.ctCheckedSub(try self.ctAsInt(lv, x.span), try self.ctAsInt(rv, x.span), x.span) },
+                    .mul => return .{ .int = try self.ctCheckedMul(try self.ctAsInt(lv, x.span), try self.ctAsInt(rv, x.span), x.span) },
+                    .div => {
+                        const b = try self.ctAsInt(rv, x.span);
+                        if (b == 0) {
+                            try self.ctUnsupported(x.span, "division by zero");
+                            return error.CtAbort;
+                        }
+                        return .{ .int = @divTrunc(try self.ctAsInt(lv, x.span), b) };
+                    },
+                    .mod => {
+                        const b = try self.ctAsInt(rv, x.span);
+                        if (b == 0) {
+                            try self.ctUnsupported(x.span, "division by zero");
+                            return error.CtAbort;
+                        }
+                        return .{ .int = @rem(try self.ctAsInt(lv, x.span), b) };
+                    },
+                    .eq, .ne => {
+                        if (std.meta.activeTag(lv) == .boolean and std.meta.activeTag(rv) == .boolean) {
+                            const eq = lv.boolean == rv.boolean;
+                            return .{ .boolean = if (x.op == .eq) eq else !eq };
+                        }
+                        const eq = (try self.ctAsInt(lv, x.span)) == (try self.ctAsInt(rv, x.span));
+                        return .{ .boolean = if (x.op == .eq) eq else !eq };
+                    },
+                    .lt, .le, .gt, .ge => {
+                        const a = try self.ctAsInt(lv, x.span);
+                        const b = try self.ctAsInt(rv, x.span);
+                        return .{ .boolean = switch (x.op) {
+                            .lt => a < b,
+                            .le => a <= b,
+                            .gt => a > b,
+                            .ge => a >= b,
+                            else => unreachable,
+                        } };
+                    },
+                    .bit_and => return .{ .int = (try self.ctAsInt(lv, x.span)) & (try self.ctAsInt(rv, x.span)) },
+                    .bit_or => return .{ .int = (try self.ctAsInt(lv, x.span)) | (try self.ctAsInt(rv, x.span)) },
+                    .bit_xor => return .{ .int = (try self.ctAsInt(lv, x.span)) ^ (try self.ctAsInt(rv, x.span)) },
+                    .shl => {
+                        const b = try self.ctAsInt(rv, x.span);
+                        if (b < 0 or b > 126) {
+                            try self.ctUnsupported(x.span, "shift amount out of range");
+                            return error.CtAbort;
+                        }
+                        return .{ .int = @as(i128, try self.ctAsInt(lv, x.span)) << @intCast(b) };
+                    },
+                    .shr => {
+                        const b = try self.ctAsInt(rv, x.span);
+                        if (b < 0 or b > 126) {
+                            try self.ctUnsupported(x.span, "shift amount out of range");
+                            return error.CtAbort;
+                        }
+                        return .{ .int = @as(i128, try self.ctAsInt(lv, x.span)) >> @intCast(b) };
+                    },
+                    else => {
+                        try self.ctUnsupported(x.span, "binary operator");
+                        return error.CtAbort;
+                    },
+                }
+            },
+            .if_expr => |x| {
+                for (x.branches) |br| {
+                    if (br.capture != null) {
+                        try self.ctUnsupported(br.then.span, "if capture pattern");
+                        return error.CtAbort;
+                    }
+                    const cond = try self.ctEvalExpr(env, br.cond);
+                    if (try self.ctAsBool(cond, ast.exprSpan(br.cond))) {
+                        return self.ctEvalBlock(env, br.then);
+                    }
+                }
+                if (x.else_block) |eb| return self.ctEvalBlock(env, eb);
+                return .{ .void_ = {} };
+            },
+            .block => |b| return self.ctEvalBlock(env, b),
+            .comptime_block => |cb| {
+                _ = cb;
+                try self.ctUnsupported(ast.exprSpan(e), "nested comptime block");
+                return error.CtAbort;
+            },
+            else => {
+                try self.ctUnsupported(ast.exprSpan(e), @tagName(std.meta.activeTag(e.*)));
+                return error.CtAbort;
+            },
+        }
     }
 
     fn errorLitType(self: *Checker, name: []const u8, expected: ?TypeId, span: Span) !TypeId {
@@ -11266,4 +11696,246 @@ test "E0606 str payload type mismatch" {
     const diags = try runChecked(&arena, &file);
     try expectCodeCount(&diags, "E0606", 1);
     try expectDiagContains(&diags, "E0606", "expects type 'str'");
+}
+
+
+// ===========================================================================
+// RFC-0004 M3-15: comptime blocks
+// ===========================================================================
+
+test "positive: comptime arithmetic/let with usize expected type" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const N: usize = comptime {
+        \\    let a = 3;
+        \\    let b = 4;
+        \\    a * a + b * b
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(N as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    var value_expr: ?*const ast.Expr = null;
+    for (file.items) |item| switch (item) {
+        .const_decl => |cd| if (std.mem.eql(u8, cd.name, "N")) {
+            value_expr = cd.value;
+        },
+        else => {},
+    };
+    const cv = prog.comptime_values.get(value_expr.?).?;
+    try testing.expect(!cv.is_bool);
+    try testing.expectEqual(@as(i128, 25), cv.int_value);
+    try testing.expectEqualStrings("u64", ctx.describe(prog.typeOf(value_expr.?)));
+    try testing.expectEqualStrings("u64", ctx.describe(prog.consts.get("N").?.ty));
+}
+
+test "positive: comptime bool result" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const OK: bool = comptime {
+        \\    (1 < 2) and (3 == 3)
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_b(OK);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    var value_expr: ?*const ast.Expr = null;
+    for (file.items) |item| switch (item) {
+        .const_decl => |cd| if (std.mem.eql(u8, cd.name, "OK")) {
+            value_expr = cd.value;
+        },
+        else => {},
+    };
+    const cv = prog.comptime_values.get(value_expr.?).?;
+    try testing.expect(cv.is_bool);
+    try testing.expect(cv.bool_value);
+    try testing.expectEqualStrings("bool", ctx.describe(prog.typeOf(value_expr.?)));
+}
+
+test "positive: comptime if expression and expected i32" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn main() -> !void {
+        \\    let x: i32 = comptime {
+        \\        let a = 2;
+        \\        if (a > 1) {
+        \\            a * 10
+        \\        } else {
+        \\            0
+        \\        }
+        \\    };
+        \\    @print_i(x as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    var main_decl: ?*const ast.FnDecl = null;
+    for (file.items) |item| switch (item) {
+        .fn_decl => |fd| if (std.mem.eql(u8, fd.name, "main")) {
+            main_decl = fd;
+        },
+        else => {},
+    };
+    const init = main_decl.?.body.?.stmts[0].let_decl.init.?;
+    const cv = prog.comptime_values.get(init).?;
+    try testing.expectEqual(@as(i128, 20), cv.int_value);
+    try testing.expectEqualStrings("i32", ctx.describe(prog.typeOf(init)));
+}
+
+test "positive: comptime while with mutable local" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn main() -> !void {
+        \\    let n: i64 = comptime {
+        \\        var i: i64 = 0;
+        \\        var sum: i64 = 0;
+        \\        while (i < 3) {
+        \\            sum = sum + i;
+        \\            i = i + 1;
+        \\        }
+        \\        sum
+        \\    };
+        \\    @print_i(n);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    var main_decl: ?*const ast.FnDecl = null;
+    for (file.items) |item| switch (item) {
+        .fn_decl => |fd| if (std.mem.eql(u8, fd.name, "main")) {
+            main_decl = fd;
+        },
+        else => {},
+    };
+    const init = main_decl.?.body.?.stmts[0].let_decl.init.?;
+    try testing.expectEqual(@as(i128, 3), prog.comptime_values.get(init).?.int_value);
+    try testing.expectEqualStrings("i64", ctx.describe(prog.typeOf(init)));
+}
+
+test "E0511 comptime step budget exceeded" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn main() -> !void {
+        \\    let n: i64 = comptime {
+        \\        var i: i64 = 0;
+        \\        while (true) {
+        \\            i = i + 1;
+        \\        }
+        \\        i
+        \\    };
+        \\    @print_i(n);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0511", 1);
+}
+
+test "E0512 unsupported comptime expression" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn main() -> !void {
+        \\    let n: i32 = comptime {
+        \\        print_hello()
+        \\    };
+        \\    @print_i(n as i64);
+        \\}
+        \\
+        \\fn print_hello() -> i32 {
+        \\    return 1;
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0512", 1);
+}
+
+test "E0202 comptime integer in float context" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn main() -> !void {
+        \\    let f: f64 = comptime {
+        \\        1 + 2
+        \\    };
+        \\    @print_f(f);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0202", 1);
 }

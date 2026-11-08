@@ -1587,6 +1587,7 @@ const Self = struct {
             .block => |x| try self.scanBlockErrors(x),
             .unsafe_block => |x| try self.scanBlockErrors(x.block),
             .scope_block => |x| try self.scanBlockErrors(x.body),
+            .comptime_block => |x| try self.scanBlockErrors(x.block),
         }
     }
 
@@ -3009,6 +3010,7 @@ const Self = struct {
             .char_lit => Ty.char_,
             .bool_lit => Ty.bool_,
             .null_lit => expect orelse Ty.null_ty,
+            .comptime_block => expect orelse Ty{ .int = .{ .bits = 64, .signed = true } },
             .self_ref => self.self_ty orelse Ty.unknown,
             .ident => |x| blk: {
                 if (std.mem.startsWith(u8, x.name, "error.")) break :blk Ty.error_code;
@@ -3729,6 +3731,7 @@ const Self = struct {
     fn collectCovExpr(self: *Self, e: *const ast.Expr, path: []const u8) anyerror!void {
         switch (e.*) {
             .ident, .self_ref, .int_lit, .float_lit, .string_lit, .char_lit, .bool_lit, .null_lit => {},
+            .comptime_block => {},
             .call => |x| {
                 try self.collectCovExpr(x.callee, path);
                 for (x.args) |a| try self.collectCovExpr(a, path);
@@ -3907,6 +3910,7 @@ const Self = struct {
         switch (e.*) {
             .ident => |x| try self.reachAddName(names, x.name),
             .int_lit, .float_lit, .string_lit, .char_lit, .bool_lit, .null_lit, .self_ref => {},
+            .comptime_block => {},
             .field => |x| try self.reachExpr(x.obj, names, indirect, known),
             .index => |x| {
                 try self.reachExpr(x.obj, names, indirect, known);
@@ -4653,9 +4657,27 @@ const Self = struct {
         };
     }
 
+    fn comptimeExpr(self: *Self, e: *const ast.Expr, expect: ?Ty) !Val {
+        const p = self.program orelse
+            return self.cgErr("E0901", ast.exprSpan(e), "codegen: comptime value missing (checker must evaluate before codegen)", .{});
+        const cv = p.comptime_values.get(e) orelse
+            return self.cgErr("E0901", ast.exprSpan(e), "codegen: comptime value missing (checker must evaluate before codegen)", .{});
+        var ty: Ty = expect orelse Ty{ .int = .{ .bits = 64, .signed = true } };
+        if (p.expr_types.get(e)) |tid| ty = try self.tyFromTypeId(tid);
+        if (ty == .bool_ or cv.is_bool) {
+            return .{ .text = if (cv.bool_value) "true" else "false", .ty = Ty.bool_, .known = if (cv.bool_value) @as(i128, 1) else 0 };
+        }
+        const text = if (cv.int_value < 0)
+            try self.fmt("({d})", .{cv.int_value})
+        else
+            try self.fmt("{d}", .{cv.int_value});
+        return .{ .text = text, .ty = ty, .known = cv.int_value };
+    }
+
     fn expr(self: *Self, buf: *Buf, e: *const ast.Expr, expect: ?Ty) anyerror!Val {
         switch (e.*) {
             .int_lit => |x| return self.intLit(x.text, x.span, expect),
+            .comptime_block => return self.comptimeExpr(e, expect),
             .float_lit => |x| {
                 const cleaned = try self.stripUnderscores(x.text);
                 const fty: Ty = if (expect) |t| (if (isFloatLike(t)) t else Ty{ .float = 64 }) else Ty{ .float = 64 };
@@ -8545,6 +8567,11 @@ const TestBuilder = struct {
             .{ .fn_decl = main },
         }));
     }
+    fn comptimeBlockExpr(self: *TestBuilder) *ast.Expr {
+        const b = self.block(self.arenaStmts(&[_]*ast.Stmt{}), null);
+        return self.e(.{ .comptime_block = .{ .block = b, .span = .{} } });
+    }
+
     fn emitProgram(self: *TestBuilder, f: *const ast.File) ![]const u8 {
         var out = std.ArrayList(u8).init(self.alloc);
         try emit(self.alloc, .{
@@ -11937,4 +11964,73 @@ test "codegen: M3-12 void+str payload generated C compiles/runs" {
     defer t.deinit();
     const c = try t.emitProgram(t.errorVoidStrFile());
     try t.compileRun(c, "");
+}
+
+test "codegen: M3-15 comptime block integer literal" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    var ctx = try types.TypeCtx.init(t.alloc);
+    var prog = types.Program.init(t.alloc, &ctx);
+    const i32t = t.namedTy("i32");
+    const i64t = t.namedTy("i64");
+    const ce = t.comptimeBlockExpr();
+    const tid = try ctx.add(.{ .int = .{ .bits = 32, .signed = true } });
+    try prog.expr_types.put(ce, tid);
+    try prog.comptime_values.put(ce, .{ .is_bool = false, .int_value = 42 });
+    const x = t.ident("x");
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, t.block(t.arenaStmts(&[_]*ast.Stmt{
+        t.letStmt("x", i32t, ce, false),
+        t.exprStmt(t.builtin("@print_i", t.exprs(&[_]*ast.Expr{t.cast(x, i64t)}))),
+    }), null), &[_][]const u8{});
+    const c = try t.emitProgramWithProgram(t.file(t.arenaItems(&[_]ast.Item{.{ .fn_decl = main }})), &prog);
+    try std.testing.expect(std.mem.indexOf(u8, c, "= 42;") != null);
+}
+
+test "codegen: M3-15 comptime block bool literal" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    var ctx = try types.TypeCtx.init(t.alloc);
+    var prog = types.Program.init(t.alloc, &ctx);
+    const ce = t.comptimeBlockExpr();
+    const tid = try ctx.add(.{ .bool_ = {} });
+    try prog.expr_types.put(ce, tid);
+    try prog.comptime_values.put(ce, .{ .is_bool = true, .bool_value = true });
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, t.block(t.arenaStmts(&[_]*ast.Stmt{
+        t.letStmt("b", t.namedTy("bool"), ce, false),
+    }), null), &[_][]const u8{});
+    const c = try t.emitProgramWithProgram(t.file(t.arenaItems(&[_]ast.Item{.{ .fn_decl = main }})), &prog);
+    try std.testing.expect(std.mem.indexOf(u8, c, "= true;") != null);
+}
+
+test "codegen: M3-15 comptime block usize/i32 types" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    var ctx = try types.TypeCtx.init(t.alloc);
+    var prog = types.Program.init(t.alloc, &ctx);
+    const ce = t.comptimeBlockExpr();
+    const tid = try ctx.add(.{ .int = .{ .bits = 64, .signed = false } });
+    try prog.expr_types.put(ce, tid);
+    try prog.comptime_values.put(ce, .{ .int_value = 123456789 });
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, t.block(t.arenaStmts(&[_]*ast.Stmt{
+        t.letStmt("n", t.namedTy("usize"), ce, false),
+    }), null), &[_][]const u8{});
+    const c = try t.emitProgramWithProgram(t.file(t.arenaItems(&[_]ast.Item{.{ .fn_decl = main }})), &prog);
+    try std.testing.expect(std.mem.indexOf(u8, c, "n = 123456789;") != null);
+}
+
+test "codegen: M3-15 comptime block missing value -> E0901" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    var ctx = try types.TypeCtx.init(t.alloc);
+    var prog = types.Program.init(t.alloc, &ctx);
+    const ce = t.comptimeBlockExpr();
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, t.block(t.arenaStmts(&[_]*ast.Stmt{
+        t.letStmt("x", t.namedTy("i32"), ce, false),
+    }), null), &[_][]const u8{});
+    const file = t.file(t.arenaItems(&[_]ast.Item{.{ .fn_decl = main }}));
+    try testing.expectError(error.CodegenFailed, t.emitProgramWithProgram(file, &prog));
 }

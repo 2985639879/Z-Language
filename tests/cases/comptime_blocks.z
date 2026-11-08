@@ -1,0 +1,68 @@
+module main;
+
+import std.io;
+
+// RFC-0004 / M3-15：comptime 块表达式（标量求值 + 步数预算）。
+const N: usize = comptime {
+    let a = 3;
+    let b = 4;
+    a * a + b * b
+};
+
+fn calc(which: i32) -> i32 {
+    if (which == 0) {
+        return comptime {
+            var i = 0;
+            var acc = 0;
+            while (i < 4) {
+                acc = acc + i;
+                i = i + 1;
+            }
+            acc
+        };
+    }
+    return comptime { 1 + 2 * 3 };
+}
+
+fn main() -> i32 {
+    let x: i32 = comptime { 1 + 2 * 3 };
+    let y: i32 = comptime {
+        var i = 0;
+        var acc = 0;
+        while (i < 4) {
+            acc = acc + i;
+            i = i + 1;
+        }
+        acc
+    };
+    let flag: bool = comptime { (5 == 5) and (2 > 0) };
+    let pick: i32 = comptime {
+        if (5 == 5) {
+            20
+        } else {
+            -20
+        }
+    };
+    io.print("x=");
+    io.print_int(x as i64);
+    io.println("");
+    io.print("y=");
+    io.print_int(y as i64);
+    io.println("");
+    io.print("N=");
+    io.print_int(N as i64);
+    io.println("");
+    io.print("flag=");
+    io.print_bool(flag);
+    io.println("");
+    io.print("pick=");
+    io.print_int(pick as i64);
+    io.println("");
+    io.print("calc0=");
+    io.print_int(calc(0) as i64);
+    io.println("");
+    io.print("calc1=");
+    io.print_int(calc(1) as i64);
+    io.println("");
+    return 0;
+}
