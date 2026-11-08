@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-3）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-4）
 
-- 日期：2026-11-08（M3-3）
+- 日期：2026-11-08（M3-4）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -21,11 +21,11 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build --prefix ./zig-out` | ✅ `zig-out/bin/z` |
-| 编译器单测 | `zig build test` | ✅ **1356 项**，exit 0 |
+| 编译器单测 | `zig build test` | ✅ **1366 项**，exit 0 |
 | 端到端（正向） | `sh tests/run.sh` | ✅ **29/29**，stdout 与 `.expected` 逐字节一致 |
 | 端到端（负向） | `sh tests/run.sh` | ✅ **51/51**，exit 1 + 预期诊断码 |
 | 标准库/HTTP/可观测/测试框架/包管理 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh`、`tests/pkg_run.sh` | ✅ HTTP 40×3、obs 18×3、testing 11/11、stdlib_extra 29/29、fastcgi 10/10、otlp 13/13、registry 26/26、ws 13/13、net 19/19、pkg 14/14 |
-| 格式化门禁 | `bash tools/fmt_check.sh` | ✅ 158 文件 canonical + 幂等 + **format→parse** |
+| 格式化门禁 | `bash tools/fmt_check.sh` | ✅ 164 文件 canonical + 幂等 + **format→parse** |
 | 运行时 C（-Werror） | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | ✅ 0 warning |
 | 运行时自测 | `runtime/test_zrt*.c` | ✅ 并发 274、HTTP 91、net 47、ws 54、tcp 43、legacy 533 checks / 0 failures |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | ✅ PASS（A 生成 C 行/B 二进制双指标；M2-24 runtime 与 M2-27 std.text 增长经评审更新基线，阈值 5%/10%） |
@@ -67,6 +67,7 @@
 | M3-1 | std.crypto/cli/mem-collections + http_ext 语义层 + `z bench/doc/fix`/`z build -g`（RFC-0022） | stdlib_extra 41/41、http_ext 3/3(42 断言)、tools 11/11 |
 | M3-2 | epoll HTTP reactor（1000 并发 keep-alive）+ 裸指针/Send-Sync + 限流/池/Secrets + §18 Lint（RFC-0023） | epoll 36/0、http 40×3、stdlib_extra 46/46、lint 7/7 |
 | M3-3 | fuzz/diff/fixture + std.frontend + E0501 约束 + z fmt 配置 + EPOLLOUT 响应队列（RFC-0024） | testing 14/14、frontend 17/17、checker 331、tools 25/25 |
+| M3-4 | 覆盖率插桩 + z coverage report + 分配门禁 + Zig std 基线 + serialize/i18n（RFC-0025） | coverage 8/8、alloc PASS、Z/Zig 短模式 9.3–12.1×、stdlib_extra 53/53 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 诚实结论
 

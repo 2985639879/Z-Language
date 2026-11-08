@@ -9,3 +9,7 @@ zig-out/
 tests/tmp/
 build/
 z-out/
+
+# coverage artifacts (M3-4)
+z-cov*.txt
+coverage.info

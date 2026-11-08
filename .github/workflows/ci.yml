@@ -105,6 +105,12 @@ jobs:
       - name: Static assets / SPA / HTML end-to-end (§11.2, loopback)
         run: bash tests/frontend/run.sh
 
+      - name: Coverage end-to-end (§19.1/§19.2)
+        run: bash tests/coverage/run.sh
+
+      - name: Allocation-rate gate (§9.4)
+        run: bash benchmarks/alloc/run.sh
+
       - name: Text search benchmark report (§8.2 gate)
         run: bash benchmarks/text_search/run.sh
 

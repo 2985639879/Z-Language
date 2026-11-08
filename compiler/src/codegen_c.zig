@@ -69,6 +69,8 @@ pub const Options = struct {
     test_fuzz: bool = false,
     test_diff: bool = false,
     test_fuzz_iters: u32 = 256,
+    /// M3-4 §19.1/§19.2: per-function coverage counters + dump at exit.
+    coverage: bool = false,
     /// RFC-0013: measured iterations for `#[bench]` (warmup is always 100).
     test_iters: u32 = 1000,
     /// Where codegen-level diagnostics (unsupported constructs) are reported.
@@ -472,6 +474,10 @@ const Self = struct {
     inst_enum_done: std.StringHashMap(void),
     /// §8.4 elimination pass accounting (null unless `--stats`).
     stats: ?*CheckStats = null,
+    /// M3-4: coverage-instrumented functions (sorted by C name) and index map.
+    cov_fns: std.ArrayList(*FnInfo),
+    cov_index: std.StringHashMap(u32),
+    cov_emitted: bool = false,
     /// §8.4.3.3: duplicate-check dedupe cache, cleared per statement/basic
     /// block. Key: "<base-text>|<index-text>" -> C temp holding the checked index.
     check_cache: std.StringHashMap([]const u8),
@@ -561,6 +567,8 @@ const Self = struct {
             .inst_agg_done = std.StringHashMap(void).init(alloc),
             .inst_enum_done = std.StringHashMap(void).init(alloc),
             .stats = opts.stats,
+            .cov_fns = std.ArrayList(*FnInfo).init(alloc),
+            .cov_index = std.StringHashMap(u32).init(alloc),
             .virtual_ranges = std.StringHashMap(Range).init(alloc),
             .dyn_done = std.StringHashMap(void).init(alloc),
             .dyn_slots = std.StringHashMap([]SlotInfo).init(alloc),
@@ -3570,6 +3578,42 @@ const Self = struct {
         for (self.inst_agg_order.items) |agg| _ = try self.ensureInstAgg(agg.name);
     }
 
+    // -- M3-4 §19.1/§19.2: per-function coverage instrumentation ----------------
+
+    fn emitCoverageDecls(self: *Self) !void {
+        if (self.cov_fns.items.len == 0) return;
+        std.mem.sort(*FnInfo, self.cov_fns.items, {}, struct {
+            fn lt(_: void, a: *FnInfo, b: *FnInfo) bool {
+                return std.mem.lessThan(u8, a.c_name, b.c_name);
+            }
+        }.lt);
+        var g = Buf.init(self.alloc);
+        const w = g.writer();
+        const n = self.cov_fns.items.len;
+        // Assign indices after stable sort (c_name is unique).
+        for (self.cov_fns.items, 0..) |f, i| try self.cov_index.put(f.c_name, @intCast(i));
+        try w.print("/* ---- coverage (M3-4): {d} Z functions ---- */\n", .{n});
+        try w.print("static uint32_t z_cov_counts[{d}];\n", .{n});
+        try w.writeAll("static const struct { const char *name; const char *file; int line; } z_cov_functions[] = {\n");
+        for (self.cov_fns.items) |f| {
+            const cname_lit = try self.cStringLiteral(f.c_name);
+            const path_lit = try self.cStringLiteral(f.module_path);
+            try w.print("  {{ {s}, {s}, {d} }},\n", .{ cname_lit, path_lit, f.decl.span.line });
+        }
+        try w.writeAll("};\n");
+        try w.writeAll("static void z_cov_dump(void) {\n");
+        try w.writeAll("  const char *z_cp = getenv(\"Z_COVERAGE_FILE\");\n");
+        try w.writeAll("  if (z_cp == 0 || *z_cp == 0) z_cp = \"z-cov.txt\";\n");
+        try w.writeAll("  FILE *z_cf = fopen(z_cp, \"a\");\n");
+        try w.writeAll("  if (z_cf == 0) return;\n");
+        try w.print("  for (size_t z_i = 0; z_i < {d}; z_i++) {{\n", .{n});
+        try w.writeAll("    fprintf(z_cf, \"%s\\t%u\\t%s\\t%d\\n\", z_cov_functions[z_i].name, z_cov_counts[z_i], z_cov_functions[z_i].file, z_cov_functions[z_i].line);\n");
+        try w.writeAll("  }\n");
+        try w.writeAll("  fclose(z_cf);\n}\n");
+        try self.globals.append(try self.alloc.dupe(u8, g.items));
+        self.cov_emitted = true;
+    }
+
     fn genAll(self: *Self) !void {
         // Enums/aggregates first so #line directives and type units are ordered.
         // RFC-0005: generic base declarations never emit C; instances do.
@@ -3636,6 +3680,7 @@ const Self = struct {
         for (self.inst_agg_order.items) |agg| {
             for (agg.method_order) |info| try self.genProto(info);
         }
+        if (self.opts.coverage) try self.emitCoverageDecls();
         // Bodies, in declaration order.
         for (self.opts.modules) |m| {
             self.cur_module = m.name;
@@ -3682,6 +3727,10 @@ const Self = struct {
 
     fn genProto(self: *Self, f: *FnInfo) !void {
         if (f.c_name.len == 0) return;
+        if (self.opts.coverage and !f.is_extern and f.decl.body != null and !self.cov_index.contains(f.c_name)) {
+            try self.cov_fns.append(f);
+            try self.cov_index.put(f.c_name, 0);
+        }
         const ret = try self.cType(f.ret);
         const params = try self.cParamList(f);
         const text = if (f.is_extern)
@@ -6930,6 +6979,11 @@ const Self = struct {
             // leak -Wunused-parameter into the generated C's warning stream.
             try self.line(&buf, "(void){s};", .{p.cname});
         }
+        if (self.opts.coverage) {
+            if (self.cov_index.get(f.c_name)) |cov_i| {
+                try self.line(&buf, "z_cov_counts[{d}]++;", .{cov_i});
+            }
+        }
         for (body.stmts) |st| try self.stmt(&buf, st, false);
         var tail_returned = false;
         if (body.tail) |tail| {
@@ -7156,6 +7210,7 @@ const Self = struct {
             try w.writeAll("void zrt_set_args(int argc, char **argv);\n");
             try w.writeAll("int main(int argc, char **argv) {\n");
             try w.writeAll("  zrt_set_args(argc, argv);\n");
+            if (self.opts.coverage and self.cov_emitted) try w.writeAll("  atexit(z_cov_dump);\n");
             if (reg) try w.writeAll("  zrt_register_errors(z_error_table, sizeof(z_error_table) / sizeof(z_error_table[0]));\n");
             if (self.opts.test_bench) {
                 try w.writeAll("  int z_failed = 0;\n  int z_benches = 0;\n");
@@ -7283,6 +7338,7 @@ const Self = struct {
         // RFC-0014: capture process args for std.process (`zrt_set_args`).
         try w.writeAll("void zrt_set_args(int argc, char **argv);\n");
         try w.writeAll("int main(int argc, char **argv) {\n  zrt_set_args(argc, argv);\n");
+        if (self.opts.coverage and self.cov_emitted) try w.writeAll("  atexit(z_cov_dump);\n");
         if (reg) try w.writeAll("  zrt_register_errors(z_error_table, sizeof(z_error_table) / sizeof(z_error_table[0]));\n");
         switch (main_fn.ret) {
             .void => try w.print("  {s}();\n", .{main_fn.c_name}),
@@ -7721,6 +7777,15 @@ const TestBuilder = struct {
         var out = std.ArrayList(u8).init(self.alloc);
         try emit(self.alloc, .{
             .modules = &[_]ModuleInput{.{ .name = "main", .path = "test.z", .file = f }},
+        }, out.writer());
+        return out.items;
+    }
+
+    fn emitProgramCoverage(self: *TestBuilder, f: *const ast.File) ![]const u8 {
+        var out = std.ArrayList(u8).init(self.alloc);
+        try emit(self.alloc, .{
+            .modules = &[_]ModuleInput{.{ .name = "main", .path = "test.z", .file = f }},
+            .coverage = true,
         }, out.writer());
         return out.items;
     }
@@ -10948,4 +11013,33 @@ test "codegen: M3-2 raw local fixed arrays — direct T name[N] vs escape wrappe
     try testing.expect(std.mem.indexOf(u8, caller_r, "za4_int32_t xs =") != null);
     try testing.expect(std.mem.indexOf(u8, caller_r, "consume(xs)") != null);
     try t.compileRun(c, "10\n1\n");
+}
+
+test "codegen: M3-4 coverage — instrumented counters/table sorted, default off" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const used = t.fnDeclPtr("used", &[_]ast.Param{}, null, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    const never = t.fnDeclPtr("never", &[_]ast.Param{}, null, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, t.block(&[_]*ast.Stmt{
+        t.exprStmt(t.call(t.ident("used"), &[_]*ast.Expr{})),
+    }, null), &[_][]const u8{});
+    const file = t.file(&[_]ast.Item{ .{ .fn_decl = used }, .{ .fn_decl = never }, .{ .fn_decl = main } });
+    const c = try t.emitProgramCoverage(file);
+    try std.testing.expect(std.mem.indexOf(u8, c, "z_cov_counts[") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "z_cov_functions[]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "Z_COVERAGE_FILE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "z_cov_counts[") != null);
+    // stable sorted table by c_name: z_main, z_never, z_unused? only these 3.
+    const main_pos = std.mem.indexOf(u8, c, "\"z_main\"").?;
+    const never_pos = std.mem.indexOf(u8, c, "\"z_never\"").?;
+    const used_pos = std.mem.indexOf(u8, c, "\"z_used\"").?;
+    try std.testing.expect(main_pos < never_pos and never_pos < used_pos);
+    // each body increments its counter
+    try std.testing.expect(std.mem.indexOf(u8, c, "z_cov_counts[0]++;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "z_cov_counts[2]++;") != null);
+    // default path stays untouched
+    const plain = try t.emitProgram(file);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "z_cov_counts") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Z_COVERAGE_FILE") == null);
 }

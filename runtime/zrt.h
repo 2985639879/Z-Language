@@ -99,6 +99,22 @@ void *zrt_alloc(size_t n);        /* NULL on OOM (checked by codegen helper) */
 void zrt_free(void *p, size_t n); /* `n` accepted for symmetry, may be 0     */
 void *zrt_realloc(void *p, size_t old_n, size_t new_n);
 
+/* §9.4 allocation accounting (M3-4): lightweight, atomically updated process
+ * counters for allocation-rate gating/benchmarks.
+ *   - zrt_alloc_count(): number of successful zrt_alloc() calls since the last
+ *     reset (realloc counts as one allocation of the new size);
+ *   - zrt_alloc_bytes(): cumulative *requested* bytes of those allocations
+ *     after 16-byte alignment rounding (i.e. allocation volume, NOT live bytes:
+ *     zrt_free does not subtract; do not use this as a leak counter);
+ *   - zrt_alloc_reset(): resets both counters to 0.
+ * Updates use relaxed atomic adds/loads, so the counters are safe to read from
+ * other threads (the values are advisory snapshots, not synchronisation). The
+ * arena/HTTP/WS internals that call malloc directly are not counted; only the
+ * Z `@alloc`/`@free`/zrt_realloc path is. */
+uint64_t zrt_alloc_count(void);
+uint64_t zrt_alloc_bytes(void);
+void zrt_alloc_reset(void);
+
 /* Minimal bump arena over malloc'd chunks (std.mem may use it or its own). */
 typedef struct zrt_arena_chunk zrt_arena_chunk;
 typedef struct zrt_arena {

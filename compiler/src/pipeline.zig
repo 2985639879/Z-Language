@@ -53,6 +53,8 @@ pub const BuildOptions = struct {
     test_diff: bool = false,
     /// M3-3 §19.1: fuzz/diff iterations (default 256).
     test_fuzz_iters: u32 = 256,
+    /// M3-4 §19.1/§19.2: per-function coverage instrumentation.
+    coverage: bool = false,
     run_args: []const []const u8 = &.{},
     /// §17.2(1): emit DWARF v5 debug info even in release modes (`z build -g`).
     debug_info: bool = false,
@@ -663,6 +665,7 @@ fn emitC(alloc: std.mem.Allocator, compiled: *Compiled, opts: BuildOptions, stat
         .test_fuzz = opts.test_fuzz,
         .test_diff = opts.test_diff,
         .test_fuzz_iters = opts.test_fuzz_iters,
+        .coverage = opts.coverage,
         .diags = &cg_diags,
         .stats = stats,
     }, out.writer()) catch |e| {
@@ -2293,6 +2296,53 @@ test "pipeline: M3-3 fuzz/diff_test/fixture hooks" {
     try std.testing.expectEqual(@as(u8, 1), diff.code);
     try std.testing.expect(std.mem.indexOf(u8, diff.stdout, "FAIL bad (diff input: x=") != null);
     try std.testing.expect(std.mem.indexOf(u8, diff.stdout, "expected=") != null);
+}
+
+test "pipeline: M3-4 --coverage dump + append merge" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("std/io.z", .{}) catch return error.SkipZigTest;
+    const dir = "/tmp/z_pipeline_test_cov";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makePath(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    const src = dir ++ "/main.z";
+    try writeFileAny(src,
+        \\module main;
+        \\import std.io;
+        \\fn used() -> void { io.println("used"); }
+        \\fn never() -> void {}
+        \\fn main() -> void { used(); }
+        \\
+    );
+    const bin = try build(alloc, .{ .input = src, .output = dir ++ "/main", .optimize = .Debug, .coverage = true });
+    const cov = dir ++ "/cov.txt";
+    var env = try std.process.getEnvMap(alloc);
+    defer env.deinit();
+    try env.put("Z_COVERAGE_FILE", cov);
+    const run = try std.process.Child.run(.{ .allocator = alloc, .argv = &[_][]const u8{bin}, .env_map = &env, .max_output_bytes = 1024 * 1024 });
+    try std.testing.expectEqualStrings("used\n", run.stdout);
+    const data = try std.fs.cwd().readFileAlloc(alloc, cov, 1024 * 1024);
+    try std.testing.expect(std.mem.indexOf(u8, data, "z_used\t1\ttest.z") != null or std.mem.indexOf(u8, data, "z_used\t1\t") != null);
+    try std.testing.expect(std.mem.indexOf(u8, data, "z_never\t0\t") != null);
+    try std.testing.expect(std.mem.indexOf(u8, data, "z_main\t1\t") != null);
+    // second run appends; merging sums counts per (c_name,file,line).
+    _ = try std.process.Child.run(.{ .allocator = alloc, .argv = &[_][]const u8{bin}, .env_map = &env, .max_output_bytes = 1024 * 1024 });
+    const data2 = try std.fs.cwd().readFileAlloc(alloc, cov, 1024 * 1024);
+    var used_total: u32 = 0;
+    var rest = data2;
+    while (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
+        const line = rest[0..nl];
+        rest = rest[nl + 1 ..];
+        var it = std.mem.splitScalar(u8, line, '\t');
+        const name = it.next() orelse continue;
+        const cnt_s = it.next() orelse continue;
+        if (std.mem.eql(u8, name, "z_used")) used_total += std.fmt.parseInt(u32, cnt_s, 10) catch 0;
+    }
+    try std.testing.expectEqual(@as(u32, 2), used_total);
 }
 
 test "pipeline: RFC-0014 argv capture e2e — zrt_argc sees process args" {

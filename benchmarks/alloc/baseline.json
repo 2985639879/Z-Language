@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "mode": "ReleaseSafe",
+  "threshold_pct": 10,
+  "note": "zrt_alloc_count/bytes are cumulative allocation volume (16-byte rounded; free not subtracted). Regeneration only when an intentional allocation change lands.",
+  "phases": {
+    "vec_growth": {
+      "count": 9,
+      "bytes": 8176
+    },
+    "json_parse": {
+      "count": 17,
+      "bytes": 60896
+    },
+    "json_render": {
+      "count": 5,
+      "bytes": 1984
+    },
+    "string_builder": {
+      "count": 10,
+      "bytes": 16368
+    },
+    "http_buf": {
+      "count": 2,
+      "bytes": 320
+    }
+  },
+  "total": {
+    "count": 43,
+    "bytes": 87744
+  },
+  "reference": {
+    "json_len": 741,
+    "http_headers": 4,
+    "body_bytes": 22
+  },
+  "updated_utc": "2026-11-08 05:42:04"
+}

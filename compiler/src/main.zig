@@ -22,6 +22,7 @@ const zui = @import("zui.zig");
 const pkg = @import("pkg.zig");
 const doc = @import("doc.zig");
 const fix = @import("fix.zig");
+const coverage = @import("coverage.zig");
 
 pub const version = "0.1.0";
 pub const edition = "z2026";
@@ -51,6 +52,7 @@ const usage_text =
     \\    bench [opts] [path]   run #[bench] functions (M3-1)
     \\    doc [--out DIR] [P]   generate Markdown API docs (M3-1)
     \\    fix --edition <e>     migrate project to an edition (M3-1)
+    \\    coverage <report|clean>  coverage report (lcov) / clean data (M3-4)
     \\    pkg <cmd>             package manager (add/remove/update/list/verify/audit/sbom)
     \\    ui <dump|emit-z> <file.zui>  inspect .zui compile-time transforms
     \\    version               print toolchain version info
@@ -64,6 +66,7 @@ const usage_text =
     \\    --ablate-checks       benchmark-only ablation (never ship)
     \\    --emit-c              keep and print the generated C file
     \\    --keep-c              keep the generated C file next to the binary
+    \\    --coverage            function-level coverage instrumentation (build/test)
     \\    -g, --debug-info      emit DWARF v5 debug info (release builds)
     \\
 ;
@@ -104,6 +107,9 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
         try stdout.print("z {s} (edition {s}, toolchain Zig {s})\n", .{ version, edition, toolchain_zig });
         try stdout.print("target: {s}-{s}\n", .{ @tagName(@import("builtin").cpu.arch), @tagName(@import("builtin").os.tag) });
         try stdout.print("build: {s}\n", .{@tagName(@import("builtin").mode)});
+        // §16.3.2: source commit hash (best effort; "unknown" outside a git checkout).
+        const commit = readGitCommit(alloc) catch "unknown";
+        try stdout.print("commit: {s}\n", .{commit});
         return 0;
     }
 
@@ -161,6 +167,9 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                 opts.keep_c = true;
             } else if (std.mem.eql(u8, a, "--stats")) {
                 opts.stats = true;
+            } else if (std.mem.eql(u8, a, "--coverage")) {
+                // §19.1/§19.2: function-level coverage instrumentation.
+                opts.coverage = true;
             } else if (std.mem.eql(u8, a, "-g") or std.mem.eql(u8, a, "--debug-info")) {
                 // §17.2(1): emit DWARF v5 debug info in release builds.
                 opts.debug_info = true;
@@ -240,11 +249,14 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
         var fuzz = false;
         var diff = false;
         var seed: u64 = 0;
+        var coverage_on = false;
         var ai: usize = 0;
         while (ai < rest.len) : (ai += 1) {
             const a = rest[ai];
             if (std.mem.eql(u8, a, "--bench")) {
                 bench = true;
+            } else if (std.mem.eql(u8, a, "--coverage")) {
+                coverage_on = true;
             } else if (std.mem.eql(u8, a, "--fuzz")) {
                 fuzz = true;
             } else if (std.mem.eql(u8, a, "--diff")) {
@@ -283,7 +295,7 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                 target = a;
             }
         }
-        return cmdTest(alloc, target, .{ .filter = filter, .bench = bench, .iters = iters, .fuzz = fuzz, .diff = diff, .seed = seed }, stdout, stderr);
+        return cmdTest(alloc, target, .{ .filter = filter, .bench = bench, .iters = iters, .fuzz = fuzz, .diff = diff, .seed = seed, .coverage = coverage_on }, stdout, stderr);
     }
 
     if (std.mem.eql(u8, cmd, "bench")) {
@@ -319,6 +331,13 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
             }
         }
         return cmdTest(alloc, target, .{ .filter = filter, .bench = true, .iters = iters }, stdout, stderr);
+    }
+
+    if (std.mem.eql(u8, cmd, "coverage")) {
+        return coverage.run(alloc, rest, stdout, stderr) catch |e| {
+            try stderr.print("z coverage: {s}\n", .{@errorName(e)});
+            return 1;
+        };
     }
 
     if (std.mem.eql(u8, cmd, "fmt")) {
@@ -417,6 +436,37 @@ fn execBinary(
     stdout: anytype,
     stderr: anytype,
 ) !u8 {
+    return execBinaryEnv(alloc, bin, args, null, stdout, stderr);
+}
+
+fn execBinaryEnv(
+    alloc: std.mem.Allocator,
+    bin: []const u8,
+    args: []const []const u8,
+    env_opt: ?*std.process.EnvMap,
+    stdout: anytype,
+    stderr: anytype,
+) !u8 {
+    if (env_opt != null) {
+        // §19: coverage runs need Z_COVERAGE_FILE propagated to the test binary.
+        var argv = std.ArrayList([]const u8).init(alloc);
+        try argv.append(bin);
+        for (args) |a| try argv.append(a);
+        var child = std.process.Child.init(argv.items, alloc);
+        child.env_map = env_opt;
+        child.stdout_behavior = .Pipe;
+        child.stderr_behavior = .Pipe;
+        try child.spawn();
+        const out = try child.stdout.?.readToEndAlloc(alloc, 64 * 1024 * 1024);
+        const err = try child.stderr.?.readToEndAlloc(alloc, 64 * 1024 * 1024);
+        const term = try child.wait();
+        try stdout.writeAll(out);
+        try stderr.writeAll(err);
+        return switch (term) {
+            .Exited => |c| @intCast(c),
+            else => 1,
+        };
+    }
     var argv = std.ArrayList([]const u8).init(alloc);
     try argv.append(bin);
     for (args) |a| try argv.append(a);
@@ -437,6 +487,28 @@ fn execBinary(
 }
 
 /// Recursively collect .z / .zui files under `path` (or just `path` itself).
+/// §16.3.2: best-effort source commit for `z version` (reads `.git/HEAD`).
+fn readGitCommit(alloc: std.mem.Allocator) ![]const u8 {
+    const candidates = [_][]const u8{ ".git/HEAD", "../.git/HEAD", "../../.git/HEAD" };
+    for (candidates) |rel| {
+        const text = std.fs.cwd().readFileAlloc(alloc, rel, 4096) catch continue;
+        if (text.len == 0) continue;
+        if (std.mem.startsWith(u8, text, "ref: ")) {
+            var ref = std.mem.trim(u8, text[5..], " \r\n\t");
+            if (std.mem.indexOf(u8, ref, "refs/")) |i| ref = ref[i..];
+            const dir = std.fs.path.dirname(rel) orelse ".";
+            const ref_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, ref });
+            const sha = std.fs.cwd().readFileAlloc(alloc, ref_path, 128) catch continue;
+            const trimmed = std.mem.trim(u8, sha, " \r\n\t");
+            if (trimmed.len >= 7) return trimmed[0..@min(trimmed.len, 40)];
+            continue;
+        }
+        const trimmed = std.mem.trim(u8, text, " \r\n\t");
+        if (trimmed.len >= 7) return trimmed[0..@min(trimmed.len, 40)];
+    }
+    return error.NotFound;
+}
+
 fn collectSourceFiles(alloc: std.mem.Allocator, path: []const u8, out: *std.ArrayList([]const u8)) !void {
     const stat = std.fs.cwd().statFile(path) catch {
         return;
@@ -493,6 +565,7 @@ const TestOpts = struct {
     fuzz: bool = false,
     diff: bool = false,
     seed: u64 = 0,
+    coverage: bool = false,
 };
 
 fn cmdTest(alloc: std.mem.Allocator, target: []const u8, opts: TestOpts, stdout: anytype, stderr: anytype) !u8 {
@@ -537,6 +610,7 @@ fn cmdTest(alloc: std.mem.Allocator, target: []const u8, opts: TestOpts, stdout:
             .test_fuzz = opts.fuzz,
             .test_diff = opts.diff,
             .test_seed = opts.seed,
+            .coverage = opts.coverage,
         }) catch |e| {
             if (e != error.CompileFailed) {
                 try stderr.print("z test: {s}: {s}\n", .{ f, @errorName(e) });
@@ -544,7 +618,13 @@ fn cmdTest(alloc: std.mem.Allocator, target: []const u8, opts: TestOpts, stdout:
             failed += 1;
             continue;
         };
-        const rc = try execBinary(alloc, bin, &.{}, stdout, stderr);
+        var env_map: ?std.process.EnvMap = null;
+        defer if (env_map) |*m| m.deinit();
+        if (opts.coverage) {
+            env_map = try std.process.getEnvMap(alloc);
+            try env_map.?.put("Z_COVERAGE_FILE", "z-cov.txt");
+        }
+        const rc = try execBinaryEnv(alloc, bin, &.{}, if (env_map) |*m| m else null, stdout, stderr);
         if (rc == 0) {
             passed += 1;
             if (!opts.bench) try stdout.print("ok   {s}\n", .{f});

@@ -16,6 +16,8 @@ import std.mem;
 import std.ratelimit;
 import std.pool;
 import std.audit;
+import std.serialize;
+import std.i18n;
 
 // M2-13 标准库扩展 e2e（RFC-0014）：args/env、文件读写、JSON、编码、集合、时间、随机。
 // 输出确定性（run.sh 3 次对比）；临时路径由 argv 传入。
@@ -733,6 +735,231 @@ fn main() -> !void {
     io.print("audit_ok=");
     io.print_bool(audit.audit_redact_key("Password") and audit.audit_redact_key("X-Api-Token")
         and (audit.audit_redact_key("username") == false));
+    io.newline();
+
+    // M3-4：TLV 序列化往返 + i18n 查找/复数/千分位。
+    var serbuf: [128]u8 = [128]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let ser_base: *mut u8 = (&mut serbuf[0]) as *mut u8;
+    let sn1 = serialize.tlv_put_u64(ser_base, 128, 1, 42) catch |e| {
+        io.println("serialize_failed");
+        return;
+    };
+    let sn2 = serialize.tlv_put_str(ser_base + sn1, 128 - sn1, 2, "z-tlv") catch |e| {
+        io.println("serialize_failed");
+        return;
+    };
+    let stotal = sn1 + sn2;
+    var spos: usize = 0;
+    let sv1 = serialize.tlv_next(ser_base, stotal, (&mut spos) as *mut usize) catch |e| {
+        io.println("serialize_failed");
+        return;
+    };
+    let su = serialize.tlv_get_u64(sv1) catch |e| {
+        io.println("serialize_failed");
+        return;
+    };
+    let sv2 = serialize.tlv_next(ser_base, stotal, (&mut spos) as *mut usize) catch |e| {
+        io.println("serialize_failed");
+        return;
+    };
+    let ss = serialize.tlv_get_str(sv2) catch |e| {
+        io.println("serialize_failed");
+        return;
+    };
+    io.print("serialize_u64=");
+    io.print_int(su as i64);
+    io.newline();
+    io.print("serialize_str=");
+    io.println(ss);
+    io.print("serialize_ok=");
+    io.print_bool(su == 42 and text.eql(ss, "z-tlv") and spos == stotal);
+    io.newline();
+
+    let i18n_cat = i18n.i18n_catalog(
+        "# M3-4 catalog\nhello = \xE4\xBD\xA0\xE5\xA5\xBD\nitems = items\n");
+    let i18n_hval = i18n.i18n_lookup(&i18n_cat, "hello");
+    let i18n_miss = i18n.i18n_lookup(&i18n_cat, "missing.key");
+    io.print("i18n_hello=");
+    io.println(i18n_hval);
+    io.print("i18n_missing=");
+    io.println(i18n_miss);
+    var i18n_pbuf: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let i18n_pen = i18n.i18n_plural_en(1, "one item", "many items", (&mut i18n_pbuf[0]) as *mut u8,
+        32);
+    let i18n_pen2 = i18n.i18n_plural_en(2, "one item", "many items", (&mut i18n_pbuf[0]) as *mut u8,
+        32);
+    let i18n_pzh = i18n.i18n_plural_zh(3, "\xE9\xA1\xB9\xE7\x9B\xAE", (&mut i18n_pbuf[0]) as *mut u8,
+        32);
+    io.print("plural_en_1=");
+    io.println(obs_rt.zrt_str_make((&mut i18n_pbuf[0]) as *mut u8, i18n_pen));
+    let i18n_th2 = i18n.i18n_fmt_thousands_i64(1234567, (&mut i18n_pbuf[0]) as *mut u8, 32);
+    io.print("thousands=");
+    io.println(obs_rt.zrt_str_make((&mut i18n_pbuf[0]) as *mut u8, i18n_th2));
+    io.print("i18n_ok=");
+    io.print_bool(text.eql(i18n_hval, "\xE4\xBD\xA0\xE5\xA5\xBD") and text.eql(i18n_miss,
+        "missing.key") and i18n_pen == 8 and i18n_pen2 == 10 and i18n_pzh == 6 and i18n_th2 == 9);
     io.newline();
 
     io.println("stdlib_extra_ok");

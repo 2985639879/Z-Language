@@ -102,6 +102,13 @@ need "SlidingWindow limit" "sliding_window_ok=true"
 need "FixedPool reuse" "pool_ok=true"
 need "Secrets mask" "mask=su***23"
 need "audit_redact_key" "audit_ok=true"
+need "TLV u64 roundtrip" "serialize_u64=42"
+need "TLV str roundtrip" "serialize_str=z-tlv"
+need "TLV roundtrip ok" "serialize_ok=true"
+need "i18n lookup" "i18n_hello=你好"
+need "i18n missing fallback" "i18n_missing=missing.key"
+need "i18n plural/thousands" "i18n_ok=true"
+need "i18n thousands" "thousands=1,234,567"
 need "final marker" "stdlib_extra_ok"
 
 echo

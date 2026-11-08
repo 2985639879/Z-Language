@@ -1,0 +1,202 @@
+module main;
+
+import std.io;
+import std.text;
+import std.json;
+import std.collections;
+
+// M3-4 §9.4 分配基准：代表性 Z 代码路径的 @alloc 次数/字节（zrt_alloc 计数）。
+//
+// 每个 phase 前 reset 计数，结束后输出 `alloc: <phase> count=<n> bytes=<n>`
+// （bytes = 16 字节对齐后的分配体积；free 不扣减）。最后输出 total。
+//
+// 说明/局限：
+//   * 只统计 Z `@alloc`/zrt_realloc 路径；runtime 内部用 malloc 的 HTTP/WS
+//     per-connection 缓冲不计入（本基准的 http_buf 是 Z 侧请求帧构造/解析）。
+//   * std.json 目前不深释放（M2 已知限制），json 解析的分配会保留到进程退出；
+//     本基准只测分配次数，不做泄漏判定。
+//   * 输出必须确定性（run.sh 与 baseline.json 比较），不打印时间/地址。
+
+pub extern fn zrt_alloc_count() -> u64;
+pub extern fn zrt_alloc_bytes() -> u64;
+pub extern fn zrt_alloc_reset() -> void;
+
+fn report(name: str) -> Pair<u64, u64> {
+    let c = zrt_alloc_count();
+    let b = zrt_alloc_bytes();
+    io.print("alloc: ");
+    io.print(name);
+    io.print(" count=");
+    io.print_int(c as i64);
+    io.print(" bytes=");
+    io.print_int(b as i64);
+    io.newline();
+    return Pair { first: c, second: b };
+}
+
+fn zero() -> Pair<u64, u64> {
+    return Pair { first: 0, second: 0 };
+}
+
+/// Vec 倍增增长：4 -> 1024 容量共约 9 次缓冲分配。
+fn phase_vec() -> Pair<u64, u64> {
+    zrt_alloc_reset();
+    var v = vec_new<i32>(4) catch |e| {
+        io.println("alloc: vec_failed");
+        return zero();
+    };
+    var i: i32 = 0;
+    while (i < 1000) {
+        v.push(i) catch |e| {
+            io.println("alloc: vec_push_failed");
+            v.free();
+            return zero();
+        };
+        i += 1;
+    }
+    let r = report("vec_growth");
+    v.free();
+    return r;
+}
+
+/// JSON 解析 + 渲染（对象 + 200 个整数的数组 + 嵌套对象）。
+fn phase_json() -> Pair<u64, u64> {
+    let src = "{\"name\":\"bench\",\"ok\":true,\"items\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199],\"meta\":{\"v\":1}}";
+    zrt_alloc_reset();
+    let j = json_parse(src) catch |e| {
+        io.println("alloc: json_parse_failed");
+        return zero();
+    };
+    let rp = report("json_parse");
+    zrt_alloc_reset();
+    let rendered = json_render(&j) catch |e| {
+        io.println("alloc: json_render_failed");
+        return rp;
+    };
+    let rr = report("json_render");
+    io.print("alloc: json_len=");
+    io.print_int(@len(rendered) as i64);
+    io.newline();
+    return Pair { first: rp.first + rr.first, second: rp.second + rr.second };
+}
+
+/// StringBuilder：16 -> ~4096 增长 + 500 次 append（str/u64/byte）。
+fn phase_string_builder() -> Pair<u64, u64> {
+    zrt_alloc_reset();
+    var sb = sb_new(16) catch |e| {
+        io.println("alloc: sb_failed");
+        return zero();
+    };
+    var i: u64 = 0;
+    while (i < 500) {
+        sb.append_str("item-") catch |e| {
+            io.println("alloc: sb_append_failed");
+            sb.free();
+            return zero();
+        };
+        sb.append_u64(i) catch |e| {
+            io.println("alloc: sb_append_failed");
+            sb.free();
+            return zero();
+        };
+        sb.append_byte(44) catch |e| {
+            io.println("alloc: sb_append_failed");
+            sb.free();
+            return zero();
+        };
+        i += 1;
+    }
+    let r = report("string_builder");
+    sb.free();
+    return r;
+}
+
+/// HTTP 请求缓冲（Z 侧合成）：构造请求帧 + 解析 header 行/body 边界。
+fn phase_http_buffer() -> Pair<u64, u64> {
+    zrt_alloc_reset();
+    var sb = sb_new(256) catch |e| {
+        io.println("alloc: http_sb_failed");
+        return zero();
+    };
+    let body = "{\"msg\":\"hello\",\"n\":42}";
+    sb.append_str("POST /api/bench HTTP/1.1\r\nHost: localhost\r\nContent-Length: ") catch |e| {
+        io.println("alloc: http_append_failed");
+        sb.free();
+        return zero();
+    };
+    sb.append_u64(@len(body) as u64) catch |e| {
+        io.println("alloc: http_append_failed");
+        sb.free();
+        return zero();
+    };
+    sb.append_str("\r\nContent-Type: application/json\r\n\r\n") catch |e| {
+        io.println("alloc: http_append_failed");
+        sb.free();
+        return zero();
+    };
+    sb.append_str(body) catch |e| {
+        io.println("alloc: http_append_failed");
+        sb.free();
+        return zero();
+    };
+    let req = sb.build();
+    var offs = vec_new<usize>(8) catch |e| {
+        io.println("alloc: http_vec_failed");
+        sb.free();
+        return zero();
+    };
+    let total = @len(req);
+    var hdr_end: usize = 0;
+    var found = false;
+    if (text.find(req, "\r\n\r\n")) |h| {
+        hdr_end = h;
+        found = true;
+    }
+    if (found == false) {
+        io.println("alloc: http_no_header_end");
+        offs.free();
+        sb.free();
+        return zero();
+    }
+    var pos: usize = 0;
+    while (pos < hdr_end) {
+        offs.push(pos) catch |e| {
+            io.println("alloc: http_vec_push_failed");
+            offs.free();
+            sb.free();
+            return zero();
+        };
+        var nl: usize = hdr_end;
+        if (text.find_from(req, "\r\n", pos)) |n| {
+            nl = n;
+        }
+        if (nl <= pos) {
+            pos = hdr_end;
+        } else {
+            pos = nl + 2;
+        }
+    }
+    let r = report("http_buf");
+    io.print("alloc: http_headers=");
+    io.print_int(offs.size() as i64);
+    io.print(" body_bytes=");
+    io.print_int((total - hdr_end - 4) as i64);
+    io.newline();
+    offs.free();
+    sb.free();
+    return r;
+}
+
+fn main() -> !void {
+    io.println("alloc: bench begin");
+    let a = phase_vec();
+    let b = phase_json();
+    let c = phase_string_builder();
+    let d = phase_http_buffer();
+    io.print("alloc: total count=");
+    io.print_int((a.first + b.first + c.first + d.first) as i64);
+    io.print(" bytes=");
+    io.print_int((a.second + b.second + c.second + d.second) as i64);
+    io.newline();
+    io.println("alloc: bench end");
+}

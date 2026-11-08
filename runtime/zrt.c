@@ -189,18 +189,39 @@ static size_t zrt_round_up(size_t n) {
     return (n + (ZRT_ALIGN - 1u)) & ~(size_t)(ZRT_ALIGN - 1u);
 }
 
+/* M3-4 (§9.4) allocation accounting. Relaxed atomics: cheap on the allocation
+ * fast path, safe to sample from other threads. Counters are allocation volume
+ * (free is not subtracted), see zrt.h. */
+static uint64_t zrt_alloc_count_v;
+static uint64_t zrt_alloc_bytes_v;
+
 void *zrt_alloc(size_t n) {
     size_t size = zrt_round_up(n);
+    void *p;
     if (size == 0) size = ZRT_ALIGN;
 #if defined(_WIN32)
-    return _aligned_malloc(size, ZRT_ALIGN);
+    p = _aligned_malloc(size, ZRT_ALIGN);
 #else
-    {
-        void *p = aligned_alloc(ZRT_ALIGN, size);
-        if (p == NULL && size == ZRT_ALIGN) return NULL;
-        return p;
-    }
+    p = aligned_alloc(ZRT_ALIGN, size);
 #endif
+    if (p != NULL) {
+        (void)__atomic_add_fetch(&zrt_alloc_count_v, 1u, __ATOMIC_RELAXED);
+        (void)__atomic_add_fetch(&zrt_alloc_bytes_v, (uint64_t)size, __ATOMIC_RELAXED);
+    }
+    return p;
+}
+
+uint64_t zrt_alloc_count(void) {
+    return __atomic_load_n(&zrt_alloc_count_v, __ATOMIC_RELAXED);
+}
+
+uint64_t zrt_alloc_bytes(void) {
+    return __atomic_load_n(&zrt_alloc_bytes_v, __ATOMIC_RELAXED);
+}
+
+void zrt_alloc_reset(void) {
+    __atomic_store_n(&zrt_alloc_count_v, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&zrt_alloc_bytes_v, 0u, __ATOMIC_RELAXED);
 }
 
 void zrt_free(void *p, size_t n) {

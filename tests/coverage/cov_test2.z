@@ -1,0 +1,11 @@
+module main;
+
+// M3-4 e2e：第二个测试文件，用于验证 `z test --coverage` 多文件数据合并。
+
+fn helper_two() -> void {
+}
+
+#[test]
+fn test_three() -> void {
+    helper_two();
+}

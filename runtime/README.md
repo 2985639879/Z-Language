@@ -60,6 +60,11 @@ zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_rand.c -I runtime -o /tmp/zrt_rand_test && /tmp/zrt_rand_test
 # -> zrt rand tests: 97 checks, 0 failures
+
+# Allocation accounting self-test (M3-4 §9.4; counters/reset/realloc/threads):
+zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
+    runtime/test_zrt_alloc.c -I runtime -o /tmp/zrt_alloc_test && /tmp/zrt_alloc_test
+# -> zrt alloc tests: 18 checks, 0 failures
 ```
 
 `-pthread` is required when linking a program that uses the concurrency
@@ -80,6 +85,7 @@ portable baseline). Both `zrt_str_find_at` paths are exercised differentially.
 | `zrt_panic(zstr)` | zero-alloc, zero-format panic to stderr + `abort()` (§13.5) |
 | `zrt_print/println/i/u/f/b/ch` | `@print*` builtins |
 | `zrt_alloc/free` | `@alloc`/`@free`, 16-byte aligned |
+| `zrt_alloc_count/bytes/reset` | §9.4 allocation accounting (volume counters, atomic; M3-4) |
 | `zrt_arena_*` | minimal bump arena (std.mem may use it or its own) |
 | `zrt_str_find_simd(zstr, zstr) -> isize` | **canonical team ABI (lead v1.2)**, `-1` = not found |
 | `zrt_str_find_naive(zstr, zstr) -> isize` | scalar reference, same ABI |
@@ -731,6 +737,28 @@ The only runtime random source that is safe for security-sensitive uses
    (getrandom always exists), so it is code-reviewed but not exercised by the
    self-test.
 
+## Allocation accounting (§9.4, M3-4)
+
+Lightweight, always-on process counters for the Z `@alloc`/`zrt_realloc` path
+(e.g. CI "allocation rate didn't regress" gates and `benchmarks/alloc`):
+
+- `zrt_alloc_count()` — number of successful `zrt_alloc()` calls since the last
+  reset. `zrt_realloc(NULL, 0, n)` and a growing `zrt_realloc` each count as one
+  allocation (of the new size).
+- `zrt_alloc_bytes()` — cumulative **allocation volume** in bytes after 16-byte
+  alignment rounding. `zrt_free()` does **not** subtract (this is not a
+  live-bytes/leak counter).
+- `zrt_alloc_reset()` — reset both counters to 0.
+
+Updates use relaxed atomics (`__atomic_add_fetch`), so the counters are safe to
+sample from other threads; values are advisory snapshots, not synchronisation.
+Only the Z `@alloc`/`zrt_realloc` path is counted: runtime internals that call
+`malloc`/`aligned_alloc` directly (HTTP/WS per-connection buffers, arenas, the
+epoll reactor bookkeeping) are not included. The `@alloc` path is covered
+end-to-end by `benchmarks/alloc/prog.z` (Vec growth / JSON / StringBuilder /
+HTTP request buffer) with a `baseline.json` gate: any phase whose count or
+bytes exceeds the baseline × 1.10 fails with exit 1.
+
 ## Text search implementation (§8.2)
 
 1. SSE2 baseline: load 16 haystack bytes, broadcast `needle[0]`, `pcmpeqb` +
@@ -742,6 +770,14 @@ The only runtime random source that is safe for security-sensitive uses
    `start > hlen` return not-found without reading memory.
 
 Disassembly check: `objdump -d /tmp/zrt.o | grep -E 'pcmpeqb|vcmpeqb'`.
+
+Zig std baseline (§8.2.7): `bash benchmarks/text_search/run_zig_baseline.sh`
+builds the same corpus/needle set against Zig 0.14.1
+`std.mem.indexOfPos` (`zig build-exe -O ReleaseFast`) and writes
+`benchmarks/text_search/zig_baseline.md` with GB/s and Z/Zig speedups.
+Latest run: short patterns 2/3/4 B are **10.39–11.90×** faster than Zig std
+(§8.2.7 requires ≥5×, optimization target 10–20×); see that file for the honest
+caveats (build-mode difference, rare-first-byte corpus, single machine).
 
 ## Static, self-contained binaries
 

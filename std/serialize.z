@@ -1,0 +1,869 @@
+#![unsafe]
+
+//! Z M3-4 标准库：TLV 二进制序列化（§14.1 协议基础）。
+//!
+//! 格式（小端）：`tag:u8 | type:u8 | len:u32 | payload[len]`，记录 6 字节头。
+//!   type: 1=u64(8B LE)、2=i64(8B LE)、3=str(UTF-8 字节)、4=bytes(原始字节)。
+//! 上限：单值 payload ≤ 64KiB（`TLV_MAX_VALUE`）、单缓冲总长 ≤ 1MiB（`TLV_MAX_TOTAL`）。
+//! tag=0 保留（`error.bad_tag`）；截断/长度越界/类型不匹配各有明确错误。
+//! 复杂度：编码/解码 O(1)+拷贝；分配：无（调用方缓冲）；线程安全：调用方保证。
+//! 限制（M4）：无嵌套 list/map 容器编码、无 schema/版本、无压缩。
+
+import std.obs_rt;
+
+error SerializeError {
+    too_large
+    bad_tag
+    truncated
+    type_mismatch
+}
+
+pub const TLV_MAX_VALUE: usize = 65536; // 64 KiB
+pub const TLV_MAX_TOTAL: usize = 1048576; // 1 MiB
+pub const TLV_HEADER: usize = 6;
+
+pub const TLV_U64: u8 = 1;
+pub const TLV_I64: u8 = 2;
+pub const TLV_STR: u8 = 3;
+pub const TLV_BYTES: u8 = 4;
+
+/// 解码视图：tag/type/len + payload 指针 + 整个记录长度。
+pub struct Tlv {
+    tag: u8
+    ttype: u8
+    len: usize
+    payload: *mut u8
+    total: usize
+}
+
+fn tlv_u8_at(p: *mut u8, i: usize) -> u8 {
+    return *(p + i);
+}
+
+fn tlv_check(tag: u8, ttype: u8, len: usize, cap: usize) -> SerializeError!usize {
+    if (tag == 0) {
+        return error.bad_tag;
+    }
+    if (len > TLV_MAX_VALUE) {
+        return error.too_large;
+    }
+    let total = TLV_HEADER + len;
+    if (total > cap or total > TLV_MAX_TOTAL) {
+        return error.too_large;
+    }
+    if (ttype == TLV_U64 or ttype == TLV_I64) {
+        if (len != 8) {
+            return error.bad_tag;
+        }
+    }
+    return total;
+}
+
+fn tlv_write_header(out: *mut u8, tag: u8, ttype: u8, len: usize) -> void {
+    *(out) = tag;
+    * (out + 1) = ttype;
+    * (out + 2) = (len & 0xFF) as u8;
+    * (out + 3) = ((len >> 8) & 0xFF) as u8;
+    * (out + 4) = ((len >> 16) & 0xFF) as u8;
+    * (out + 5) = ((len >> 24) & 0xFF) as u8;
+}
+
+fn tlv_write_u64_le(out: *mut u8, v: u64) -> void {
+    var i: usize = 0;
+    while (i < 8) {
+        *(out + i) = ((v >>(i * 8)) & 0xFF) as u8;
+        i += 1;
+    }
+}
+
+fn tlv_read_u64_le(p: *mut u8) -> u64 {
+    var v: u64 = 0;
+    var i: usize = 0;
+    while (i < 8) {
+        v |= (tlv_u8_at(p, i) as u64) << (i * 8);
+        i += 1;
+    }
+    return v;
+}
+
+fn tlv_put_int(buf: *mut u8, cap: usize, tag: u8, v: u64, is_signed: bool) -> SerializeError!usize {
+    var ttype: u8 = TLV_U64;
+    if (is_signed) {
+        ttype = TLV_I64;
+    }
+    let total = tlv_check(tag, ttype, 8, cap) catch |e| {
+        return e;
+    };
+    let out: *mut u8 = buf;
+    tlv_write_header(out, tag, ttype, 8);
+    tlv_write_u64_le(out + TLV_HEADER, v);
+    return total;
+}
+
+/// 编码 u64（小端）；返回记录总字节数。
+pub fn tlv_put_u64(buf: *mut u8, cap: usize, tag: u8, v: u64) -> SerializeError!usize {
+    return tlv_put_int(buf, cap, tag, v, false);
+}
+
+/// 编码 i64（补码小端）；返回记录总字节数。
+pub fn tlv_put_i64(buf: *mut u8, cap: usize, tag: u8, v: i64) -> SerializeError!usize {
+    return tlv_put_int(buf, cap, tag, v as u64, true);
+}
+
+fn tlv_put_raw(buf: *mut u8, cap: usize, tag: u8, ttype: u8, payload: *mut u8, len: usize) -> SerializeError!usize {
+    let total = tlv_check(tag, ttype, len, cap) catch |e| {
+        return e;
+    };
+    let out: *mut u8 = buf;
+    tlv_write_header(out, tag, ttype, len);
+    var src: *mut u8 = payload;
+    var i: usize = 0;
+    while (i < len) {
+        *(out + TLV_HEADER + i) = *(src + i);
+        i += 1;
+    }
+    return total;
+}
+
+/// 编码 str（UTF-8 字节，type=3）。
+pub fn tlv_put_str(buf: *mut u8, cap: usize, tag: u8, s: str) -> SerializeError!usize {
+    let len = @len(s);
+    let total = tlv_check(tag, TLV_STR, len, cap) catch |e| {
+        return e;
+    };
+    let out: *mut u8 = buf;
+    tlv_write_header(out, tag, TLV_STR, len);
+    var i: usize = 0;
+    while (i < len) {
+        *(out + TLV_HEADER + i) = s[i];
+        i += 1;
+    }
+    return total;
+}
+
+/// 编码原始 bytes（type=4）；payload 为调用方缓冲区。
+pub fn tlv_put_bytes(buf: *mut u8, cap: usize, tag: u8, payload: *mut u8, len: usize) -> SerializeError!usize {
+    return tlv_put_raw(buf, cap, tag, TLV_BYTES, payload, len);
+}
+
+/// 从 pos（*pos 输入/输出）读取下一条记录视图。
+pub fn tlv_next(buf: *mut u8, total: usize, pos: *mut usize) -> SerializeError!Tlv {
+    var q: *mut usize = pos;
+    if (total > TLV_MAX_TOTAL) {
+        return error.too_large;
+    }
+    let p = *(q);
+    if (p + TLV_HEADER > total) {
+        return error.truncated;
+    }
+    let tag = tlv_u8_at(buf, p);
+    let ttype = tlv_u8_at(buf, p + 1);
+    if (tag == 0) {
+        return error.bad_tag;
+    }
+    let len = (tlv_u8_at(buf, p + 2) as usize) |((tlv_u8_at(buf, p + 3) as usize) << 8)| ((
+        tlv_u8_at(buf, p + 4) as usize) << 16) |((tlv_u8_at(buf, p + 5) as usize) << 24);
+    if (len > TLV_MAX_VALUE) {
+        return error.too_large;
+    }
+    if (p + TLV_HEADER + len > total) {
+        return error.truncated;
+    }
+    let rec = Tlv {
+        tag: tag,
+        ttype: ttype,
+        len: len,
+        payload: buf + p + TLV_HEADER,
+        total: TLV_HEADER + len,
+    };
+    * (q) = p + TLV_HEADER + len;
+    return rec;
+}
+
+/// 读取 u64（type 必须为 1）。
+pub fn tlv_get_u64(v: Tlv) -> SerializeError!u64 {
+    if (v.ttype != TLV_U64) {
+        return error.type_mismatch;
+    }
+    let p: *mut u8 = v.payload;
+    return tlv_read_u64_le(p);
+}
+
+/// 读取 i64（type 必须为 2）。
+pub fn tlv_get_i64(v: Tlv) -> SerializeError!i64 {
+    if (v.ttype != TLV_I64) {
+        return error.type_mismatch;
+    }
+    let p: *mut u8 = v.payload;
+    return tlv_read_u64_le(p) as i64;
+}
+
+/// 读取 str 视图（type 必须为 3；空 str → ""）。
+pub fn tlv_get_str(v: Tlv) -> SerializeError!str {
+    if (v.ttype != TLV_STR) {
+        return error.type_mismatch;
+    }
+    let p: *mut u8 = v.payload;
+    return obs_rt.zrt_str_make(p, v.len);
+}
+
+/// 读取 bytes 视图（type 必须为 4）。
+pub fn tlv_get_bytes(v: Tlv) -> SerializeError!str {
+    if (v.ttype != TLV_BYTES) {
+        return error.type_mismatch;
+    }
+    let p: *mut u8 = v.payload;
+    return obs_rt.zrt_str_make(p, v.len);
+}
+
+/// 校验整个缓冲区的 TLV 流（返回记录条数）。
+pub fn tlv_validate(buf: *mut u8, total: usize) -> SerializeError!usize {
+    var pos: usize = 0;
+    var count: usize = 0;
+    var guard: usize = 0;
+    while (pos < total) {
+        let v = tlv_next(buf, total, (&mut pos) as *mut usize) catch| e | {
+            return e;
+        };
+        let _ = v;
+        count += 1;
+        guard += 1;
+        if (guard > 65536) {
+            return error.too_large;
+        }
+    }
+    if (pos != total) {
+        return error.truncated;
+    }
+    return count;
+}
+
+#[test]
+fn test_tlv_roundtrip() -> !void {
+    var buf: [256]u8 = [256]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let base: *mut u8 = (&mut buf[0]) as *mut u8;
+    let n1 = tlv_put_u64(base, 256, 1, 0xDEADBEEF) catch |e| {
+        return error.ser_test_failed;
+    };
+    let n2 = tlv_put_i64(base + n1, 256 - n1, 2, -12345) catch |e| {
+        return error.ser_test_failed;
+    };
+    let n3 = tlv_put_str(base + n1 + n2, 256 - n1 - n2, 3, "hello-tlv") catch |e| {
+        return error.ser_test_failed;
+    };
+    let total = n1 + n2 + n3;
+    let cnt = tlv_validate(base, total) catch |e| {
+        return error.ser_test_failed;
+    };
+    if (cnt != 3) {
+        return error.ser_test_failed;
+    }
+    var pos: usize = 0;
+    let v1 = tlv_next(base, total, (&mut pos) as *mut usize) catch |e| {
+        return error.ser_test_failed;
+    };
+    let u = tlv_get_u64(v1) catch |e| {
+        return error.ser_test_failed;
+    };
+    if (u != 0xDEADBEEF or v1.tag != 1) {
+        return error.ser_test_failed;
+    }
+    let v2 = tlv_next(base, total, (&mut pos) as *mut usize) catch |e| {
+        return error.ser_test_failed;
+    };
+    let s = tlv_get_i64(v2) catch |e| {
+        return error.ser_test_failed;
+    };
+    if (s != -12345) {
+        return error.ser_test_failed;
+    }
+    let v3 = tlv_next(base, total, (&mut pos) as *mut usize) catch |e| {
+        return error.ser_test_failed;
+    };
+    let txt = tlv_get_str(v3) catch |e| {
+        return error.ser_test_failed;
+    };
+    if (tlv_eql(txt, "hello-tlv") == false) {
+        return error.ser_test_failed;
+    }
+    if (pos != total) {
+        return error.ser_test_failed;
+    }
+    return;
+}
+
+fn tlv_eql(a: str, b: str) -> bool {
+    if (@len(a) != @len(b)) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < @len(a)) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+#[test]
+fn test_tlv_errors() -> !void {
+    var buf: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let base: *mut u8 = (&mut buf[0]) as *mut u8;
+    tlv_put_u64(base, 4, 1, 1) catch |e| {
+        match e {
+            .too_large => {
+                return;
+            },
+            .bad_tag => {
+                return error.ser_test_failed;
+            },
+            .truncated => {
+                return error.ser_test_failed;
+            },
+            .type_mismatch => {
+                return error.ser_test_failed;
+            },
+        }
+    };
+    return error.ser_test_failed;
+}
+
+#[test]
+fn test_tlv_bad_tag() -> !void {
+    var buf: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let base: *mut u8 = (&mut buf[0]) as *mut u8;
+    tlv_put_u64(base, 32, 0, 7) catch |e| {
+        match e {
+            .bad_tag => {
+                return;
+            },
+            .too_large => {
+                return error.ser_test_failed;
+            },
+            .truncated => {
+                return error.ser_test_failed;
+            },
+            .type_mismatch => {
+                return error.ser_test_failed;
+            },
+        }
+    };
+    return error.ser_test_failed;
+}
+
+#[test]
+fn test_tlv_truncated_and_mismatch() -> !void {
+    var buf: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let base: *mut u8 = (&mut buf[0]) as *mut u8;
+    let n = tlv_put_u64(base, 32, 5, 42) catch |e| {
+        return error.ser_test_failed;
+    };
+    var pos: usize = 0;
+    tlv_next(base, n - 1, (&mut pos) as *mut usize) catch |e| {
+        match e {
+            .truncated => {
+                return;
+            },
+            .too_large => {
+                return error.ser_test_failed;
+            },
+            .bad_tag => {
+                return error.ser_test_failed;
+            },
+            .type_mismatch => {
+                return error.ser_test_failed;
+            },
+        }
+    };
+    return error.ser_test_failed;
+}
+
+#[test]
+fn test_tlv_bytes_and_type_mismatch() -> !void {
+    var buf: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var raw: [3]u8 = [3]u8{ 1, 2, 3 };
+    let n = tlv_put_bytes((&mut buf[0]) as *mut u8, 64, 9, (&mut raw[0]) as *mut u8, 3) catch |e| {
+        return error.ser_test_failed;
+    };
+    var pos: usize = 0;
+    let v = tlv_next((&mut buf[0]) as *mut u8, n, (&mut pos) as *mut usize) catch |e| {
+        return error.ser_test_failed;
+    };
+    let b = tlv_get_bytes(v) catch |e| {
+        return error.ser_test_failed;
+    };
+    if (@len(b) != 3 or b[0] != 1 or b[2] != 3) {
+        return error.ser_test_failed;
+    }
+    tlv_get_u64(v) catch |e| {
+        match e {
+            .type_mismatch => {
+                return;
+            },
+            .too_large => {
+                return error.ser_test_failed;
+            },
+            .bad_tag => {
+                return error.ser_test_failed;
+            },
+            .truncated => {
+                return error.ser_test_failed;
+            },
+        }
+    };
+    return error.ser_test_failed;
+}

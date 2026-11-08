@@ -1,0 +1,17 @@
+module main;
+
+import std.io;
+
+// M3-4 e2e：used 被 main 调用（count≥1），never 未调用（count=0）。
+
+fn used() -> void {
+    io.println("used");
+}
+
+fn never() -> void {
+    io.println("never");
+}
+
+fn main() -> void {
+    used();
+}

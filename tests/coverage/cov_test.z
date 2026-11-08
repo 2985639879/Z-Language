@@ -1,0 +1,19 @@
+module main;
+
+// M3-4 e2e：`z test --coverage` 两个测试，其中 helper_called 由 test_one 调用，
+// helper_unused 不被调用；合并后 count>=1 / 0。
+
+fn helper_called() -> void {
+}
+
+fn helper_unused() -> void {
+}
+
+#[test]
+fn test_one() -> void {
+    helper_called();
+}
+
+#[test]
+fn test_two() -> void {
+}
