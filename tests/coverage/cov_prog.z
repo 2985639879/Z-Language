@@ -2,7 +2,8 @@ module main;
 
 import std.io;
 
-// M3-4 e2e：used 被 main 调用（count≥1），never 未调用（count=0）。
+// M3-4/M3-6/M3-7 e2e：used 被 main 调用（count≥1），never 未调用（count=0）；
+// 分支/循环用于 @B/@N 条件覆盖率（if 真/假、while 迭代、for-in）。
 
 fn used() -> void {
     io.println("used");
@@ -12,6 +13,42 @@ fn never() -> void {
     io.println("never");
 }
 
+fn cond_true() -> bool {
+    io.println("cond_true");
+    return true;
+}
+
+fn cond_false() -> bool {
+    return false;
+}
+
+fn branches(n: i32) -> void {
+    if (cond_true()) {
+        io.println("if-true-body");
+    } else {
+        io.println("if-true-else");
+    }
+    if (cond_false()) {
+        io.println("if-false-body");
+    } else {
+        io.println("if-false-else");
+    }
+    var i: i32 = 0;
+    while (i < n) {
+        io.print_int(i as i64);
+        i += 1;
+    }
+    io.newline();
+    var a = [3]i32{ 10, 20, 30 };
+    var sum: i64 = 0;
+    for x in a {
+        sum += x as i64;
+    }
+    io.print_int(sum);
+    io.newline();
+}
+
 fn main() -> void {
     used();
+    branches(2);
 }

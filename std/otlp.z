@@ -8,10 +8,14 @@
 //!
 //! 实现说明（M2）：OTLP JSON 从 Prometheus 文本视图构造（避免跨模块访问 metrics 内部
 //! 字段；`metrics_text_str` 是唯一新增访问器）；gauge 不导出（任务只要求 counter+histogram）。
-//! 限制：无 TLS（http://）、无重试/批量/压缩、无 OTLP protobuf、histogram 桶固定 8 个指数桶；
-//! 网络错误统一映射为 `error.net`（不静默）。
+//! M3-7 增加日志导出：`otlp_build_logs`/`otlp_export_logs`（`/v1/logs`，
+//! resourceLogs→scopeLogs→logRecords，数据来自 std.log 最近 32 条 ring）。
+//!
+//! 限制：无 TLS（http://）、无重试/批量/压缩、无 OTLP protobuf/gRPC、日志 ring 固定
+//! 32 条且无轮转；网络错误统一映射为 `error.net`（不静默）。
 
 import std.http_client;
+import std.log;
 import std.metrics;
 import std.obs_rt;
 import std.text;
@@ -559,4 +563,360 @@ fn test_otlp_traces_json() -> !void {
     }
     @free(raw, 16384);
     trace_clear();
+}
+
+// ---------------------------------------------------------------------------
+// M3-7：OTLP/HTTP JSON 日志导出（/v1/logs，resourceLogs→scopeLogs→logRecords）
+// ---------------------------------------------------------------------------
+
+fn otlp_log_level_name(level: i32) -> str {
+    if (level <= log.LOG_LEVEL_TRACE) {
+        return "trace";
+    }
+    if (level == log.LOG_LEVEL_DEBUG) {
+        return "debug";
+    }
+    if (level == log.LOG_LEVEL_INFO) {
+        return "info";
+    }
+    if (level == log.LOG_LEVEL_WARN) {
+        return "warn";
+    }
+    return "error";
+}
+
+fn otlp_log_severity_number(level: i32) -> u64 {
+    if (level <= log.LOG_LEVEL_TRACE) {
+        return 1;
+    }
+    if (level == log.LOG_LEVEL_DEBUG) {
+        return 5;
+    }
+    if (level == log.LOG_LEVEL_INFO) {
+        return 9;
+    }
+    if (level == log.LOG_LEVEL_WARN) {
+        return 13;
+    }
+    return 17;
+}
+
+fn otlp_log_severity_text(level: i32) -> str {
+    if (level <= log.LOG_LEVEL_TRACE) {
+        return "TRACE";
+    }
+    if (level == log.LOG_LEVEL_DEBUG) {
+        return "DEBUG";
+    }
+    if (level == log.LOG_LEVEL_INFO) {
+        return "INFO";
+    }
+    if (level == log.LOG_LEVEL_WARN) {
+        return "WARN";
+    }
+    return "ERROR";
+}
+
+/// 构造 OTLP/HTTP JSON `/v1/logs` body（service.name + 最近 32 条 ring 日志）。
+/// 返回字节数；cap 不足 → error.too_large。
+pub fn otlp_build_logs(service: str, out: *mut u8, cap: usize) -> OtlpError!usize {
+    var p: usize = 0;
+    p = otlp_put_str(out, cap, p,
+        "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"");
+    p = otlp_put_escaped(out, cap, p, service);
+    p = otlp_put_str(out, cap, p,
+        "\"}}]},\"scopeLogs\":[{\"scope\":{\"name\":\"z.std.log\",\"version\":\"0.1.0\"},\"logRecords\":[");
+    let count = log.log_recent_count();
+    var i: usize = 0;
+    while (i < count) {
+        if (log.log_recent_at(i)) |rec| {
+            if (i > 0) {
+                p = otlp_put_byte(out, cap, p, 44);
+            }
+            p = otlp_put_str(out, cap, p, "{\"timeUnixNano\":\"");
+            p = otlp_put_u64(out, cap, p, rec.ts);
+            p = otlp_put_str(out, cap, p, "\",\"severityNumber\":");
+            p = otlp_put_u64(out, cap, p, otlp_log_severity_number(rec.level));
+            p = otlp_put_str(out, cap, p, ",\"severityText\":\"");
+            p = otlp_put_escaped(out, cap, p, otlp_log_severity_text(rec.level));
+            p = otlp_put_str(out, cap, p, "\",\"body\":{\"stringValue\":\"");
+            p = otlp_put_escaped(out, cap, p, rec.msg);
+            p = otlp_put_str(out, cap, p,
+                "\"},\"attributes\":[{\"key\":\"level\",\"value\":{\"stringValue\":\"");
+            p = otlp_put_escaped(out, cap, p, otlp_log_level_name(rec.level));
+            p = otlp_put_str(out, cap, p, "\"}}]}");
+        }
+        i += 1;
+    }
+    p = otlp_put_str(out, cap, p, "]}]}]}");
+    if (p > cap) {
+        return error.too_large;
+    }
+    return p;
+}
+
+/// 导出最近日志到 OTLP/HTTP `/v1/logs`；返回 HTTP 状态码（网络错误 → error.net）。
+pub fn otlp_export_logs(host: str, port: u16, service: str, json_buf: *mut u8, cap: usize) -> OtlpError!i32 {
+    let jlen = otlp_build_logs(service, json_buf, cap) catch |e| {
+        return error.encode;
+    };
+    let body = obs_rt.zrt_str_make(json_buf, jlen);
+    let raw = @alloc(16384) catch |e| {
+        return error.encode;
+    };
+    var resp: *mut u8 = raw as *mut u8;
+    let n = http_post_json(host, port, "/v1/logs", body, resp, 16384) catch |e| {
+        @free(raw, 16384);
+        return error.net;
+    };
+    let status = http_parse_status(resp, n);
+    @free(raw, 16384);
+    if (status == 0) {
+        return error.invalid_status;
+    }
+    return status;
+}
+
+/// 2xx 视为日志导出成功。
+pub fn otlp_export_logs_ok(status: i32) -> bool {
+    return otlp_export_ok(status);
+}
+
+#[test]
+fn test_otlp_logs_empty_and_too_small() -> !void {
+    log.log_recent_clear();
+    var buf: [4096]u8 = [4096]u8{
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+    let n = otlp_build_logs("svc-empty", (&mut buf[0]) as *mut u8, 4096) catch |e| {
+        return error.otlp_test_failed;
+    };
+    let body = obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, n);
+    if (text.find(body, "\"logRecords\":[]")) |_| {
+    } else {
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"service.name\"")) |_| {
+    } else {
+        return error.otlp_test_failed;
+    }
+    var tiny: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    otlp_build_logs("svc", (&mut tiny[0]) as *mut u8, 16) catch |e| {
+        match e {
+            .too_large => {
+                return;
+            },
+            .encode => {
+                return error.otlp_test_failed;
+            },
+            .net => {
+                return error.otlp_test_failed;
+            },
+            .invalid_status => {
+                return error.otlp_test_failed;
+            },
+        }
+    };
+    return error.otlp_test_failed;
+}
+
+#[test]
+fn test_otlp_logs_content_and_ok() -> !void {
+    log.log_recent_clear();
+    log.log_info("otlp-log-body");
+    log.log_warn("otlp-warn-body");
+    var buf: [8192]u8 = [8192]u8{
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+    let n = otlp_build_logs("svc-logs", (&mut buf[0]) as *mut u8, 8192) catch |e| {
+        return error.otlp_test_failed;
+    };
+    let body = obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, n);
+    if (text.find(body, "\"body\":{\"stringValue\":\"otlp-log-body\"}")) |_| {
+    } else {
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"severityText\":\"INFO\"")) |_| {
+    } else {
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"severityText\":\"WARN\"")) |_| {
+    } else {
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"severityNumber\":9")) |_| {
+    } else {
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"timeUnixNano\":\"")) |_| {
+    } else {
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "z.std.log")) |_| {
+    } else {
+        return error.otlp_test_failed;
+    }
+    if (otlp_export_logs_ok(200) and otlp_export_logs_ok(204)) {
+    } else {
+        return error.otlp_test_failed;
+    }
+    if (otlp_export_logs_ok(404) == false and otlp_export_logs_ok(302) == false) {
+    } else {
+        return error.otlp_test_failed;
+    }
+    return;
 }

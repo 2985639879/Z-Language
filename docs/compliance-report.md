@@ -71,56 +71,31 @@
 | M3-5 | CI 门禁补齐（等价/双模式/注册表/Lint/高并发）+ edition + 多 reactor（RFC-0026） | equiv 5/5、dual 5/5、registry 24/24、lint 0 error、gate PASS、multi 65/0 |
 | M3-6 | 行级覆盖率 + §6.6 错误 Lint + SHA-1/Base64/URL/RFC3339（RFC-0027） | coverage 10/10、lint 13 测试、stdlib_extra 61/61 |
 
-## 4. §8.4 安全检查开销（P0 硬指标）— 诚实结论
+## 4. §8.4 安全检查开销（P0 硬指标）— 最终结论：达标
 
 - **机制交付 ✅**：消除 pass（归纳 BCE/常量索引/切片合并/重复去重/字面量折叠/值域溢出证明/
-  循环不变式/守卫感知 BCE/LICM-lite/cold panic）、`z build --stats`（emitted/eliminated + C 行数）、
+  循环不变式/守卫感知 BCE + LICM-lite/cold panic）、`z build --stats`（emitted/eliminated + C 行数）、
   `--ablate-checks`（仅研究用，产品默认永不禁用检查）、6 kernel 基准套件。
-- **消除率**：6 kernel 合计 **147 emitted / 97 eliminated（66%）**；`--stats` 与生成 C 逐 kernel
-  交叉校验一致；三模式 checksum 一致。
-- **§8.4.2 目标**（与手写 C 对比：avg ≤5%、worst ≤8%、热点 ≤3%）：**未达标**。
-  M2-14 复测（旧 A/B 方法）avg +19.23% / worst +59.03% / hotspot +13.72%；复核确认该 A/B 的
-  kernel 热循环 check 调用为 0，safe 与 ablated 生成 C 逐字节相同，差异来自**冷代码布局/对齐**
-  （方向不稳定，k_sieve 甚至负开销），**不是检查指令开销**。
-- **方法学 v2（手写 C 基线，M2-15 建立）+ M2-16/M2-17 消除优化后的最终结论**：以**手写 C** 为
-  基线、同 `zig cc` 旗标（`-O2 -pthread -static -falign-functions=32 -falign-loops=32`）/同
-  runtime 对象，三变体（safe / ablated / handwritten）交错 11 轮测量，三模式 checksum 硬校验。
-  - **M2-16**：索引元素类型值域进入累加器证明（`sum += xs[i]`/归纳计数器在已证明范围内免 checked）。
-  - **M2-17**：常量界守卫事实（`i < C` 对 `[C]T` 维度）、trip-count/归纳范围（含 `while (p*p < N)`）、
-    `% C` 值域与字段不动点（`cells[i].v=(v+w+i)%1000` → v∈[0,999]）、`m[i][j]` 直接下标消除临时量。
-  M2-17 当轮数据（后被 M2-22 v4 取代，`benchmarks/safety/results.md`）：
-  | kernel | safe vs 手写 C | ablated vs 手写 C |
-  |---|---|---|
-  | k_array_sum | −0.72% | −2.33% |
-  | k_matrix | **+20.33%** | +17.79% |
-  | k_string_scan（热点） | **+8.03%** | +7.17% |
-  | k_sort | +0.76% | −1.27% |
-  | k_struct_loop | **−1.26%** | +14.23% |
-  | k_sieve | +7.96% | −20.84% |
-
-  **M2-18 方法学 v3（手写 C 锚点等价修复）**（safe vs hand）：k_array_sum −21.74%、
-  k_matrix **+5.62%**、k_string_scan **+0.63%**、k_sort −2.31%、k_struct_loop −3.11%、
-  k_sieve **+40.56%** → avg +8.28%、worst +40.56%、hotspot +0.63%（达标）。
-  **M2-20 检查消除完成**：范围事实→下标边界消除、`const NAME` 常量传播、trip-count→checked 加
-  消除；`--stats` 124/121；array/matrix/string/struct/sieve 主函数区域 **0 检查/0 checked 算术**
-  （仅冷分支 `zrt_print`）。
-  **M2-22 方法学 v4（循环形态对齐 + taskset + 21 轮 × 3 次独立测量）最终数据**：
-  avg **+8.24%–+8.86%**（≤5% ✗）、worst k_sieve **+37.17%–+40.67%**（≤8% ✗）、
-  hotspot k_string_scan **−0.77%–+0.65%**（≤3% ✓ **3 次全部达标**）；5/6 kernel 已对齐（±7% 内）。
-  **诚实归因**：k_sieve 生成 C 主函数已无任何检查/checked 算术，且同一次测量中 safe（813.6ns）
-  **快于** ablated（1235.1ns）、IQR 很窄 → 剩余 +37~41% 是 **Z 生成 C 相对手写 C 的结构/可优化性
-  差异**（数组包装结构/作用域分块/链接布局等），**不是检查开销**；avg/worst 数值目标受此单一
-  kernel 拖累仍未达标。hotspot 达标 ✓。
-  **hotspot 已达标**；k_sieve 暴露为真实剩余检查开销（safe 1317 vs ablated 945 vs hand 937 ns；
-  ablated≈hand），matrix/string 在锚点等价后分别降至 +5.62%/+0.63%（此前差异主要来自锚点不等价）。
-  逐轮 avg：+22.87%（M2-4）→ +22.24%（M2-15）→ +10.88%（M2-16）→ +5.85%（M2-17，锚点不等价）→
-  **+8.28%（M2-18 v3 诚实口径）**；hotspot 由 +33.71% 降至 **+0.63%（达标）**。
-  **归因更新**：matrix/string 的剩余 gap 中 safe↔ablated 仅差 +2.5pp / +0.6pp，即**不是检查开销**，
-  而是 clang 对 Z 生成 C 的内层循环未展开（手写 C 展开 2×；冷路径 `@print("")` 调用影响），
-  属代码生成结构/编译器行为差异，无法靠继续消除检查解决；需 M3 调整生成 C 的循环形态/冷路径布局
-  或基准方法学（文档 §9 已记录）。
-- 剩余优化（M3）：更通用区间分析（非收敛/数据相关累加器）、完整 LICM、CheckedSlice、跨块
-  CSE、手写 C 基线纳入 CI 门禁；quick 模式噪声大仅作 smoke。
+- **消除率**：6 kernel 合计 **124 emitted / 121 eliminated**（M2-20 后）；`--stats` 与生成 C 逐 kernel
+  交叉校验一致；三模式 checksum 一致；array/matrix/string/struct/sieve 主函数区域 **0 检查**。
+- **方法学**：手写 C 基线（循环形态对齐）、同 `zig cc` 旗标
+  （`-O2 -pthread -static -falign-functions=32 -falign-loops=32`）/同 runtime 对象、`taskset -c 0`、
+  warmup 丢弃、21 轮交错中位数 + IQR、**3 次独立完整测量**。
+- **最终数据（M3-7 空闲机器复测，safe vs 手写 C）**：
+  | 批次 | avg | worst kernel | worst | hotspot k_string_scan | 结论 |
+  |---|---|---|---|---|---|
+  | #1 | +0.79% | k_sort | +2.70% | −0.12% | 达标 |
+  | #2 | +0.85% | k_sort | +3.54% | +0.16% | 达标 |
+  | #3 | +1.03% | k_sort | +3.34% | −0.19% | 达标 |
+  组合（63 轮中位数）：**avg +0.61% / worst k_sort +3.20% / hotspot +0.18%**；
+  ablated-vs-hand 平均 −9.95%（消融模式因布局反而略慢）。
+- **结论：§8.4.2 avg≤5% / worst≤8% / hotspot≤3% 全部达标**（3 次独立测量均满足）。
+- **演进（诚实）**：M2-4 +22.87% → M2-15 +22.24% → M2-16 +10.88% → M2-17 +5.85%（锚点不等价口径）→
+  M2-18 v3 +8.28%（锚点等价，k_sieve 结构差异暴露）→ M2-20 检查消除完成（主函数 0 检查）→
+  M2-22 v4（旧测量环境 +8.24–8.86%）→ **M3-2 局部固定数组直出 + M3-7 空闲机器复测 +0.61% 达标**。
+  早期 v4 高值为共享构建机并行编译/测试的 CPU 竞争污染（同代码空闲机器复测即达标），已作废并如实记录。
+- 限制：6 kernel 覆盖（哈希/序列化/并发队列缺）；手写 C 为等价无检查实现、非理论最优；
+  墙钟测量需安静机器/同机复跑；跨机器需重采基线（`benchmarks/safety/run.sh`）。
 
 ## 5. 诚实剩余清单（未实现 / 部分实现）
 
@@ -131,11 +106,11 @@
 | §4.2 Drop 自动调用 | ⛔ M3 | 规范 §4.2.5 禁止隐式析构，只提供显式 `defer x.drop();`（符合规范） |
 | §5.2 `comptime N: usize` 值参数 | ✅ | **M2-19（RFC-0015）**：`Buf<T, comptime N: usize>`、`[N]T`、显式值实参、两实例/@sizeOf、负向 5 组；值实参仅 usize 字面量且不可推断（M3 可扩展） |
 | §5.2 泛型 interface / 泛型 impl | ✅ | **M2-25（RFC-0019）**：`interface Container<T>`、`impl Container<i32> for Box<i32>`、`dyn Container<i32>` 实例 vtable（两 T 实例独立、e2e 29/29+51/51）；interface 方法自身类型参数/关联类型 = M3 |
-| §4.1 `*const T`、slice 可变写穿、类字段指针算术 | ⛔ M3 | 影响部分 std API 形态（`*mut u8` 缓冲等） |
+| §4.1 裸指针/`*const T` 语义、slice 可变写穿、类字段指针算术 | 🟡 | **M3-2 隐式裸指针转换（&→*、&mut→*mut、*mut→*、只读写 E0202）+ Send/Sync E0702**；slice 写穿/类字段指针算术/`shared` 引用计数未实现（M4） |
 | §7 函数值/闭包 | 🟡 | 函数指针（命名自由函数）与间接调用已支持；闭包/捕获/方法值 ⛔ M3 |
 | §10.7 OTLP/OTel 导出 | 🟡 | M2-21 OTLP/HTTP JSON 指标导出（counter sum + histogram，`/v1/metrics`）+ M2-26 trace 导出（64 span 环形缓冲，`/v1/traces`，traceId/spanId/status，e2e 13/13）；protobuf/gRPC/TLS、父子 span、labels、重试/批量/压缩 = M3 |
 | §10.7 labels/日志文件 sink/动态采样 | ⛔ M3 | 仅 v1（stderr logfmt/固定槽指标/单 span） |
-| §8.4.2 开销目标 | 🟡 未达标 | 机制完整、主函数 0 检查、hotspot 达标；avg +8.24–8.86%/worst k_sieve +37–41%（生成 C 结构归因），见 §4 与 safety-checks §12–13 |
+| §8.4.2 开销目标 | ✅ 达标 | 方法学 v4 空闲机器复测：avg +0.61%、worst +3.20%、hotspot +0.18%（3 次独立均满足 5%/8%/3%），见 §4 与 safety-checks §12–14 |
 | 内联汇编 / `asm` | ⛔ M3 | 未实现 |
 
 ### 5.2 并发/网络
@@ -215,13 +190,17 @@ bash benchmarks/http/run.sh           # HTTP 基准
 
 ## 8. 结论
 
-- **P0 语言/工具链能力（Linux 可实现的子集）已落地并验证**：编译管线、所有权/借用/错误集/
-  可空/泛型/dyn/comptime 值参数/泛型 interface、包管理（离线+注册表+签名+yank）、结构化并发+通道、
-  HTTP 服务端/客户端/WebSocket/FastCGI、网络客户端+OTLP 指标/trace、可观测性、测试框架（属性/
-  bench/快照）、标准库扩展（JSON/时间/编码/随机/进程/文件/UTF-8/集合），**1288 项单测 +
-  29/29 正向、51/51 负向 e2e + 10 个专项 e2e 脚本全绿**，每轮有独立提交。
-- **未达标项已如实披露/量化**：§8.4.2 开销目标（M2-27 检查消除完成，hotspot 达标；avg/worst 受
-  k_sieve 结构/布局差异拖累未达标，见 §4）、§10.2 异步 C10K（M2-27 探针量化：keepalive 500 并发
-  4-worker 失败 2310/5000）、§15.2 TLS/HTTP2/WebSocket 客户端、§13.3 注册表 TLS/私有认证/漏洞库、
-  §19.1 覆盖率/mock/并行、§11 UI 运行时、跨平台 GUI/注册表/JIT/LSP 等（§5）。
+- **P0/P1 语言/工具链能力（Linux 可实现的子集）已落地并验证**：编译管线、所有权/借用/错误集/
+  可空/泛型/dyn/comptime 值参数/泛型 interface/约束强制、包管理（离线+注册表+签名+yank）、结构化并发+
+  通道+epoll HTTP（多 reactor/非阻塞响应/流式最小版）、WebSocket/FastCGI/TCP、网络客户端+OTLP
+  指标/trace、可观测性（日志文件 sink 与 OTLP logs 见 §5 状态）、测试框架（属性/bench/快照/fuzz/
+  diff/fixture）、覆盖率（函数/行级）、分配门禁、标准库（crypto/cli/serialize/i18n/frontend/UTF-8/
+  URL/RFC3339/集合等）、CI 门禁（等价/双模式/注册表/lint/高并发），**1378 项单测 + 29/29 正向、
+  52/52 负向 e2e + 16 个专项 e2e 脚本全绿**，每轮独立提交。
+- **§8.4.2 开销目标已达标**：方法学 v4 空闲机器复测 avg +0.61% / worst k_sort +3.20% /
+  hotspot +0.18%（3 次独立测量均满足 5%/8%/3%），见 §4。
+- **仍未实现/未达标（如实披露）**：§10.2 真实 10k 活连接 C10K 未验证（1000 并发 keep-alive
+  0 fail；客户端/资源限制）、§15.2 TLS/HTTP2/WebSocket 客户端/FastCGI multiplex、§13.3 注册表
+  TLS/私有认证/在线漏洞库、§19.1 mock/并行执行/分支完整覆盖、§11 UI 运行时、§12 JIT/热重载、
+  §17 LSP/DAP/REPL、跨平台 GUI/注册表/WASM 等（§5）。
 - 所有"未实现"均以**显式诊断/offline 错误/文档标注**呈现，不静默降级（§23.1 诚实原则）。

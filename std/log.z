@@ -13,8 +13,16 @@
 //! 返回**值类型 `LogLine { buf: [512]u8, len }`**（`log_render_line` 为纯函数可单测），
 //! 调用方用 `line.buf[0..line.len] as str` 取视图；单行渲染为一个函数内联完成。
 //!
-//! 限制（M2）：仅 stderr、无文件 sink/轮转、无变参、无采样率运行时调整（M3）。
+//! * 最近日志环形缓冲（32 条，`log_recent_count`/`log_recent_at`/`log_recent_clear`）：
+//!   供 OTLP 日志导出（std.otlp `otlp_export_logs`）读取。
+//! * 文件 sink（M3-7 §10.7.5）：`log_set_file(path)` 追加写（读旧+写新实现 append）、
+//!   `log_close_file`、`log_file_written`/`log_file_errors`；写失败时 stderr 仍生效
+//!   并累计错误计数；file sink 与 stderr 并存。
+//!
+//! 限制（M3）：ring 固定 32 条、无日志轮转/采样率运行时调整、无变参；file append
+//! 通过“读旧+重写”实现（O(n²)，小日志文件场景够用）。
 
+import std.fs;
 import std.io;
 import std.obs_rt;
 import std.sync;
@@ -36,10 +44,28 @@ pub struct LogLine {
 /// runtime 静态槽（0 = log 状态；1 = metrics 单例，见 std.metrics）。
 const LOG_SLOT: i32 = 0;
 
+/// 环形缓冲单条（msg 为堆拷贝，覆盖时释放）。
+struct LogEntry {
+    ts: u64
+    level: i32
+    msg_ptr: *mut u8
+    msg_len: usize
+}
+
 /// 进程级日志状态（堆分配一次，指针放 runtime static slot）。
 struct LogState {
     level: AtomicI32
+    ring_head: usize
+    ring_count: usize
+    recent: *mut LogEntry
+    file_path: *mut u8
+    file_len: usize
+    file_active: i32
+    file_written: usize
+    file_errors: usize
 }
+
+pub const LOG_RING_CAP: usize = 32;
 
 fn log_oom() -> [*]u8 {
     @panic("std.log: state allocation failed");
@@ -55,7 +81,20 @@ fn log_state() -> *mut LogState {
         log_oom()
     };
     let p: *mut LogState = raw as *mut LogState;
-    (*p).level = new_atomic_i32(LOG_LEVEL_INFO);
+    let rraw = @alloc(LOG_RING_CAP * @sizeOf(LogEntry)) catch |e| {
+        log_oom()
+    };
+    (*p) = LogState {
+        level: new_atomic_i32(LOG_LEVEL_INFO),
+        ring_head: 0,
+        ring_count: 0,
+        recent: rraw as *mut LogEntry,
+        file_path: (0 as usize) as *mut u8,
+        file_len: 0,
+        file_active: 0,
+        file_written: 0,
+        file_errors: 0,
+    };
     let prev = obs_rt.zrt_static_slot_set(LOG_SLOT, raw as u64);
     if (prev != 0) {
         @free(raw, @sizeOf(LogState));
@@ -956,6 +995,248 @@ fn log_emit(level: i32, msg: str, key: str, value: str, value_is_int: bool, valu
     let n = line.len;
     let s = obs_rt.zrt_str_make((&mut line.buf[0]) as *mut u8, n);
     io.eprintln(s);
+    log_ring_push(ts, level, msg);
+    log_file_append(s);
+}
+
+
+// ---------------------------------------------------------------------------
+// M3-7：最近日志环形缓冲（32 条）与文件 sink
+// ---------------------------------------------------------------------------
+
+error LogError {
+    log_io
+    log_invalid
+}
+
+/// 最近日志视图（msg 为 ring 内拷贝视图，覆盖后失效；`i=0` 最旧）。
+pub struct LogRecent {
+    ts: u64
+    level: i32
+    msg: str
+}
+
+fn log_state_put(s: *mut LogState, v: LogState) -> void {
+    *s = v;
+}
+
+fn log_entry_at(s: *mut LogState, i: usize) -> *mut LogEntry {
+    let base = (*s).recent;
+    return base + i;
+}
+
+fn log_ring_store(ent: *mut LogEntry, ts: u64, level: i32, ptr: *mut u8, len: usize) -> void {
+    (*ent).ts = ts;
+    (*ent).level = level;
+    (*ent).msg_ptr = ptr;
+    (*ent).msg_len = len;
+}
+
+fn log_ring_push(ts: u64, level: i32, msg: str) -> void {
+    let s = log_state();
+    var tmp = *s;
+    let idx = tmp.ring_head;
+    let ent = log_entry_at(s, idx);
+    let n = @len(msg);
+    let raw = @alloc(n + 1) catch |e| {
+        log_oom()
+    };
+    var dst: *mut u8 = raw as *mut u8;
+    var i: usize = 0;
+    while (i < n) {
+        *(dst + i) = msg[i];
+        i += 1;
+    }
+    if (tmp.ring_count == LOG_RING_CAP) {
+        @free((*ent).msg_ptr as [*]u8, (*ent).msg_len + 1);
+    }
+    var next_count = tmp.ring_count + 1;
+    if (next_count > LOG_RING_CAP) {
+        next_count = LOG_RING_CAP;
+    }
+    tmp.ring_head = (idx + 1) % LOG_RING_CAP;
+    tmp.ring_count = next_count;
+    log_ring_store(ent, ts, level, dst, n);
+    log_state_put(s, tmp);
+}
+
+/// 最近日志条数（0..32，最旧→最新）。
+pub fn log_recent_count() -> usize {
+    let s = log_state();
+    return (*s).ring_count;
+}
+
+/// 读取第 i 条最近日志（`i=0` 最旧；越界 → null）。
+pub fn log_recent_at(i: usize) -> ?LogRecent {
+    let s = log_state();
+    let count = (*s).ring_count;
+    if (i >= count) {
+        return null;
+    }
+    let start = ((*s).ring_head + LOG_RING_CAP - count) % LOG_RING_CAP;
+    let idx = (start + i) % LOG_RING_CAP;
+    let ent = log_entry_at(s, idx);
+    let msg = obs_rt.zrt_str_make((*ent).msg_ptr, (*ent).msg_len);
+    return LogRecent { ts: (*ent).ts, level: (*ent).level, msg: msg };
+}
+
+/// 清空最近日志 ring（测试/工具用）。
+pub fn log_recent_clear() -> void {
+    let s = log_state();
+    var tmp = *s;
+    var i: usize = 0;
+    while (i < tmp.ring_count) {
+        let start = (tmp.ring_head + LOG_RING_CAP - tmp.ring_count) % LOG_RING_CAP;
+        let idx = (start + i) % LOG_RING_CAP;
+        let ent = log_entry_at(s, idx);
+        @free((*ent).msg_ptr as [*]u8, (*ent).msg_len + 1);
+        i += 1;
+    }
+    tmp.ring_head = 0;
+    tmp.ring_count = 0;
+    log_state_put(s, tmp);
+}
+
+fn log_copy_str(s: str) -> ?*mut u8 {
+    let n = @len(s);
+    let raw = @alloc(n + 1) catch |e| {
+        return null;
+    };
+    var dst: *mut u8 = raw as *mut u8;
+    var i: usize = 0;
+    while (i < n) {
+        *(dst + i) = s[i];
+        i += 1;
+    }
+    return dst;
+}
+
+fn log_file_append(line: str) -> void {
+    let s = log_state();
+    var tmp = *s;
+    if (tmp.file_active == 0) {
+        return;
+    }
+    let path = obs_rt.zrt_str_make(tmp.file_path, tmp.file_len);
+    var old_len: usize = 0;
+    if (fs.fs_exists(path)) {
+        old_len = (fs.fs_size(path) catch |e| {
+            tmp.file_errors += 1;
+            log_state_put(s, tmp);
+            return;
+        }) as usize;
+    }
+    let add = @len(line);
+    let total = old_len + add;
+    let raw = @alloc(total + 1) catch |e| {
+        tmp.file_errors += 1;
+        log_state_put(s, tmp);
+        return;
+    };
+    var dst: *mut u8 = raw as *mut u8;
+    var i: usize = 0;
+    if (old_len > 0) {
+        let old = fs.fs_read_file(path) catch |e| {
+            @free(raw, total + 1);
+            tmp.file_errors += 1;
+            log_state_put(s, tmp);
+            return;
+        };
+        while (i < old_len and i < @len(old)) {
+            *(dst + i) = old[i];
+            i += 1;
+        }
+    }
+    var j: usize = 0;
+    while (j < add) {
+        *(dst + i + j) = line[j];
+        j += 1;
+    }
+    fs.fs_write_file(path, dst, total) catch |e| {
+        @free(raw, total + 1);
+        tmp.file_errors += 1;
+        log_state_put(s, tmp);
+        return;
+    };
+    @free(raw, total + 1);
+    tmp.file_written += 1;
+    log_state_put(s, tmp);
+}
+
+/// 设置日志文件 sink（追加写；打开/探测失败 → error.log_io）。与 stderr 并存。
+pub fn log_set_file(path: str) -> LogError!void {
+    if (@len(path) == 0) {
+        return error.log_invalid;
+    }
+    let copy = log_copy_str(path) orelse {
+        return error.log_io;
+    };
+    let pv = obs_rt.zrt_str_make(copy, @len(path));
+    var old_len: usize = 0;
+    if (fs.fs_exists(pv)) {
+        old_len = (fs.fs_size(pv) catch |e| {
+            @free(copy as [*]u8, @len(path) + 1);
+            return error.log_io;
+        }) as usize;
+    }
+    let probe = @alloc(old_len + 1) catch |e| {
+        @free(copy as [*]u8, @len(path) + 1);
+        return error.log_io;
+    };
+    var pp: *mut u8 = probe as *mut u8;
+    if (old_len > 0) {
+        let old = fs.fs_read_file(pv) catch |e| {
+            @free(probe, old_len + 1);
+            @free(copy as [*]u8, @len(path) + 1);
+            return error.log_io;
+        };
+        var i: usize = 0;
+        while (i < old_len and i < @len(old)) {
+            *(pp + i) = old[i];
+            i += 1;
+        }
+    }
+    fs.fs_write_file(pv, pp, old_len) catch |e| {
+        @free(probe, old_len + 1);
+        @free(copy as [*]u8, @len(path) + 1);
+        return error.log_io;
+    };
+    @free(probe, old_len + 1);
+    let s = log_state();
+    var tmp = *s;
+    if (tmp.file_active != 0) {
+        @free(tmp.file_path as [*]u8, tmp.file_len + 1);
+    }
+    tmp.file_path = copy;
+    tmp.file_len = @len(path);
+    tmp.file_active = 1;
+    log_state_put(s, tmp);
+    return;
+}
+
+/// 关闭文件 sink（之后日志仅 stderr）。
+pub fn log_close_file() -> void {
+    let s = log_state();
+    var tmp = *s;
+    if (tmp.file_active != 0) {
+        @free(tmp.file_path as [*]u8, tmp.file_len + 1);
+        tmp.file_path = (0 as usize) as *mut u8;
+        tmp.file_len = 0;
+        tmp.file_active = 0;
+    }
+    log_state_put(s, tmp);
+}
+
+/// 成功写入文件 sink 的日志行数。
+pub fn log_file_written() -> usize {
+    let s = log_state();
+    return (*s).file_written;
+}
+
+/// 文件 sink 写失败次数（失败时日志仍输出到 stderr）。
+pub fn log_file_errors() -> usize {
+    let s = log_state();
+    return (*s).file_errors;
 }
 
 /// info 日志（无字段）。
@@ -1047,4 +1328,90 @@ fn test_log_level_filter() -> !void {
     }
     log_set_level(LOG_LEVEL_INFO);
     return;
+}
+
+#[test]
+fn test_log_ring_recent() -> !void {
+    log_recent_clear();
+    log_info("ring-a");
+    log_info_kv("ring-b", "k", 7);
+    let cnt = log_recent_count();
+    if (cnt != 2) {
+        return error.log_test_failed;
+    }
+    let a = log_recent_at(0) orelse {
+        return error.log_test_failed;
+    };
+    if (text.eql(a.msg, "ring-a")) {
+    } else {
+        return error.log_test_failed;
+    }
+    let b = log_recent_at(1) orelse {
+        return error.log_test_failed;
+    };
+    if (text.eql(b.msg, "ring-b") and b.level == LOG_LEVEL_INFO) {
+    } else {
+        return error.log_test_failed;
+    }
+    if (log_recent_at(2)) |_| {
+        return error.log_test_failed;
+    }
+    log_recent_clear();
+    return;
+}
+
+#[test]
+fn test_log_ring_wraps_at_32() -> !void {
+    log_recent_clear();
+    var i: usize = 0;
+    while (i < 40) {
+        log_info("wrap-msg");
+        i += 1;
+    }
+    if (log_recent_count() == LOG_RING_CAP) {
+    } else {
+        return error.log_test_failed;
+    }
+    let newest = log_recent_at(LOG_RING_CAP - 1) orelse {
+        return error.log_test_failed;
+    };
+    if (text.eql(newest.msg, "wrap-msg")) {
+    } else {
+        return error.log_test_failed;
+    }
+    log_recent_clear();
+    return;
+}
+
+#[test]
+fn test_log_file_sink() -> !void {
+    log_recent_clear();
+    let path = "/tmp/z_log_m3_7_sink_test.log";
+    log_set_file(path) catch |e| {
+        return error.log_test_failed;
+    };
+    log_info("file-sink-test");
+    if (log_file_written() >= 1) {
+    } else {
+        return error.log_test_failed;
+    }
+    let content = fs.fs_read_file(path) catch |e| {
+        return error.log_test_failed;
+    };
+    if (text.find(content, "file-sink-test")) |_| {
+    } else {
+        return error.log_test_failed;
+    }
+    log_close_file();
+    log_set_file("/definitely-not-a-dir/z.log") catch |e| {
+        match e {
+            .log_io => {
+                return;
+            },
+            .log_invalid => {
+                return error.log_test_failed;
+            },
+        }
+    };
+    return error.log_test_failed;
 }

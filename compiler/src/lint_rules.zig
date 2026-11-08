@@ -20,6 +20,12 @@
 //!         excluded (L0005 covers them). Line/statement counts are token based.
 //!   L0005 boundary try: a boundary function (`main`, `*_handler`, `handle_*`)
 //!         containing >= 3 `try` calls without any catch/match is flagged.
+//!   L0006 unused error-set variant: an `error Set { A, B }` declaration whose
+//!         variant never appears as `error.X` or `.X` (match pattern) in the
+//!         same file is flagged. Usage is tracked per variant *name* (conservative:
+//!         if two sets declare the same name and it is used once, neither is
+//!         flagged); declarations are bounded (256 variants) — overflow disables
+//!         the rule rather than risking partial false positives.
 //!   L0007 hardcoded secret: secret-looking identifier assigned/passed a string
 //!         literal of length >= 8. Secret names: password/passwd/secret/token/
 //!         api_key/apikey/access_key/private_key/auth_key/credential (ignoring
@@ -37,6 +43,9 @@
 //!   * L0004/L0005 use a small token scanner (strings/comments skipped) but no
 //!     real AST: statement count is `;` count, "error construction" is an
 //!     `error` identifier, nested closures/blocks are counted as body tokens;
+//!   * L0006 is single-file only: usages in other files are not visible, and
+//!     any `.name` token counts as usage (match patterns, field access), so
+//!     false negatives are preferred over false positives;
 //!     the current pipeline calls `check_source` twice (raw + per module), so
 //!     these warnings can currently appear twice until the backend dedupes;
 //!   * comment-only and trailing `//` comments are ignored; a `//` inside a
@@ -67,6 +76,12 @@ pub const L0005 = Rule{
     .message = "boundary function propagates multiple errors without catch/match; consider explicit error conversion",
 };
 
+pub const L0006 = Rule{
+    .code = "L0006",
+    .name = "unused-error-set-variant",
+    .message = "error set variant is declared but never constructed (error.X) or matched (.X)",
+};
+
 pub const L0007 = Rule{
     .code = "L0007",
     .name = "hardcoded-secret",
@@ -85,7 +100,7 @@ pub const L0009 = Rule{
     .message = "SQL statement built by string concatenation; use parameterized queries",
 };
 
-pub const RULES = [_]Rule{ L0004, L0005, L0007, L0008, L0009 };
+pub const RULES = [_]Rule{ L0004, L0005, L0006, L0007, L0008, L0009 };
 
 pub const Diagnostic = struct {
     code: []const u8,
@@ -132,6 +147,7 @@ pub fn check_source(source: []const u8, sink: *Sink) void {
         check_line(line, line_no, sink);
     }
     checkFunctions(source, sink);
+    checkUnusedErrorVariants(source, sink);
 }
 
 // ---------------------------------------------------------------------------
@@ -830,15 +846,115 @@ test "lint: check_source line numbers and sink no-op" {
 }
 
 test "lint: rules metadata is stable" {
-    try testing.expectEqual(@as(usize, 5), RULES.len);
+    try testing.expectEqual(@as(usize, 6), RULES.len);
     try testing.expectEqualStrings("L0004", RULES[0].code);
     try testing.expectEqualStrings("L0005", RULES[1].code);
-    try testing.expectEqualStrings("L0007", RULES[2].code);
-    try testing.expectEqualStrings("L0008", RULES[3].code);
-    try testing.expectEqualStrings("L0009", RULES[4].code);
+    try testing.expectEqualStrings("L0006", RULES[2].code);
+    try testing.expectEqualStrings("L0007", RULES[3].code);
+    try testing.expectEqualStrings("L0008", RULES[4].code);
+    try testing.expectEqualStrings("L0009", RULES[5].code);
     for (RULES) |rule| {
         try testing.expect(rule.name.len != 0);
         try testing.expect(rule.message.len != 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// L0006: unused error-set variants (single-file, conservative)
+// ---------------------------------------------------------------------------
+
+const max_error_variants: usize = 256;
+
+const ErrorVariantRec = struct {
+    name: []const u8,
+    line: usize,
+    column: usize,
+    used: bool = false,
+};
+
+/// Two-pass scan (no allocation): pass 1 records `error Set { ... }` variants,
+/// pass 2 marks variants whose name appears as `.name` (which covers
+/// `match .name =>` and `error.name`). The chosen conservative policy is
+/// name-based across the whole file, so the same variant name in two sets
+/// shares usage; this avoids false positives when files declare overlapping
+/// error sets.
+fn checkUnusedErrorVariants(source: []const u8, sink: *Sink) void {
+    var records: [max_error_variants]ErrorVariantRec = undefined;
+    var count: usize = 0;
+    var overflow = false;
+
+    // Pass 1: collect declarations and variant names.
+    var sc = TokenScanner{ .src = source };
+    while (sc.next()) |tok| {
+        if (!isIdentToken(tok) or !std.mem.eql(u8, tok.text, "error")) continue;
+        const after_error = sc;
+        const set_name = sc.next() orelse break;
+        if (!isIdentToken(set_name)) {
+            sc = after_error;
+            continue;
+        }
+        const brace = sc.next() orelse break;
+        if (!std.mem.eql(u8, brace.text, "{")) {
+            sc = after_error; // e.g. `error.name` expression
+            continue;
+        }
+        var depth: usize = 1;
+        var paren_depth: usize = 0;
+        while (sc.next()) |t| {
+            if (std.mem.eql(u8, t.text, "{")) {
+                depth += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, t.text, "}")) {
+                depth -= 1;
+                if (depth == 0) break;
+                continue;
+            }
+            if (paren_depth == 0 and std.mem.eql(u8, t.text, "(")) {
+                paren_depth = 1;
+                continue;
+            }
+            if (paren_depth != 0) {
+                if (std.mem.eql(u8, t.text, "(")) paren_depth += 1;
+                if (std.mem.eql(u8, t.text, ")")) paren_depth -= 1;
+                continue;
+            }
+            if (depth == 1 and isIdentToken(t)) {
+                if (count < max_error_variants) {
+                    records[count] = .{ .name = t.text, .line = t.line, .column = t.column };
+                    count += 1;
+                } else {
+                    overflow = true;
+                }
+            }
+        }
+    }
+    if (overflow or count == 0) return;
+
+    // Pass 2: any `.name` token marks that variant name as used (covers both
+    // `error.name` constructions and `match err { .name => ... }` patterns).
+    var usage_sc = TokenScanner{ .src = source };
+    while (usage_sc.next()) |tok| {
+        if (!std.mem.eql(u8, tok.text, ".")) continue;
+        const probe = usage_sc;
+        const next_tok = usage_sc.next() orelse break;
+        if (!isIdentToken(next_tok)) {
+            usage_sc = probe;
+            continue;
+        }
+        for (records[0..count]) |*rec| {
+            if (std.mem.eql(u8, rec.name, next_tok.text)) rec.used = true;
+        }
+    }
+
+    for (records[0..count]) |rec| {
+        if (rec.used) continue;
+        sink.emit(.{
+            .code = L0006.code,
+            .line = rec.line,
+            .column = rec.column,
+            .message = L0006.message,
+        });
     }
 }
 
@@ -939,6 +1055,84 @@ test "lint L0004/L0005: line/column points at the function name" {
         if (std.mem.eql(u8, d.code, "L0005")) {
             try testing.expectEqual(@as(usize, 2), d.line);
             try testing.expectEqual(@as(usize, 4), d.column);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// L0006 tests (unused error-set variants)
+// ---------------------------------------------------------------------------
+
+test "lint L0006: unused variants are flagged (3+ positives)" {
+    // One of two variants constructed.
+    const one = collectSourceCodes(
+        "error Io {\n    read_failed\n    write_failed\n}\nfn f() -> !void {\n    return error.read_failed;\n}\n",
+    );
+    try testing.expectEqual(@as(usize, 1), countCode(&one, "L0006"));
+
+    // No variant used at all -> one warning per variant.
+    const none = collectSourceCodes(
+        "error Empty {\n    a\n    b\n}\nfn f() -> void {}\n",
+    );
+    try testing.expectEqual(@as(usize, 2), countCode(&none, "L0006"));
+
+    // Match uses only `.a`, `.b`/`.c` remain unused.
+    const matched = collectSourceCodes(
+        "error E {\n    a\n    b\n    c\n}\nfn f(e: E) -> i32 {\n    return match e {\n        .a => 1,\n        _ => 0,\n    };\n}\n",
+    );
+    try testing.expectEqual(@as(usize, 2), countCode(&matched, "L0006"));
+
+    // `pub error` and multi-line variant lists work too.
+    const public_set = collectSourceCodes(
+        "pub error ConfigError {\n    missing_key\n    bad_value\n}\nfn f() -> !void { return error.missing_key; }\n",
+    );
+    try testing.expectEqual(@as(usize, 1), countCode(&public_set, "L0006"));
+}
+
+test "lint L0006: constructed/matched/absent sets are not flagged (negatives)" {
+    const all_constructed = collectSourceCodes(
+        "error E {\n    a\n    b\n}\nfn f() -> !void {\n    if true { return error.a; }\n    return error.b;\n}\n",
+    );
+    try testing.expectEqual(@as(usize, 0), countCode(&all_constructed, "L0006"));
+
+    const all_matched = collectSourceCodes(
+        "error E {\n    a\n    b\n}\nfn f(e: E) -> i32 {\n    return match e {\n        .a => 1,\n        .b => 2,\n    };\n}\n",
+    );
+    try testing.expectEqual(@as(usize, 0), countCode(&all_matched, "L0006"));
+
+    const no_declaration = collectSourceCodes("fn f() -> void {}\n");
+    try testing.expectEqual(@as(usize, 0), countCode(&no_declaration, "L0006"));
+
+    // Same-file two sets sharing a variant name: conservative name-based policy
+    // means one usage silences the shared name in both sets; only the unique
+    // unused names are reported.
+    const shared = collectSourceCodes(
+        "error SetA {\n    shared\n    only_a\n}\nerror SetB {\n    shared\n    only_b\n}\nfn f() -> !void { return error.shared; }\n",
+    );
+    try testing.expectEqual(@as(usize, 2), countCode(&shared, "L0006")); // only_a, only_b
+}
+
+test "lint L0006: comments/strings are not usage; declarations only" {
+    // Mentioning a variant in a comment/string must not mark it used.
+    const src =
+        "// error.hidden is documented here but never constructed\n" ++
+        "fn note() -> void { let s = \"error.also_hidden\"; }\n" ++
+        "error E {\n    hidden\n    also_hidden\n}\n";
+    const c = collectSourceCodes(src);
+    try testing.expectEqual(@as(usize, 2), countCode(&c, "L0006"));
+
+    // `error.name` expressions (not declarations) are usage, not new sets.
+    const usage_only = collectSourceCodes("fn f() -> !void { return error.only; }\n");
+    try testing.expectEqual(@as(usize, 0), countCode(&usage_only, "L0006"));
+}
+
+test "lint L0006: warning points at the unused variant line/column" {
+    const c = collectSourceCodes("error E {\n    kept\n    unused_one\n}\nfn f() -> !void { return error.kept; }\n");
+    try testing.expectEqual(@as(usize, 1), countCode(&c, "L0006"));
+    for (c.items[0..c.len]) |d| {
+        if (std.mem.eql(u8, d.code, "L0006")) {
+            try testing.expectEqual(@as(usize, 3), d.line);
+            try testing.expectEqual(@as(usize, 5), d.column);
         }
     }
 }

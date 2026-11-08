@@ -235,6 +235,11 @@ const CovLine = struct {
     line: u32,
 };
 
+const CovBranch = struct {
+    path: []const u8,
+    line: u32,
+};
+
 const ParamC = struct {
     name: []const u8,
     cname: []const u8,
@@ -484,6 +489,8 @@ const Self = struct {
     cov_index: std.StringHashMap(u32),
     cov_lines: std.ArrayList(CovLine),
     cov_line_index: std.StringHashMap(u32),
+    cov_brs: std.ArrayList(CovBranch),
+    cov_br_index: std.StringHashMap(u32),
     cov_emitted: bool = false,
     /// §8.4.3.3: duplicate-check dedupe cache, cleared per statement/basic
     /// block. Key: "<base-text>|<index-text>" -> C temp holding the checked index.
@@ -578,6 +585,8 @@ const Self = struct {
             .cov_index = std.StringHashMap(u32).init(alloc),
             .cov_lines = std.ArrayList(CovLine).init(alloc),
             .cov_line_index = std.StringHashMap(u32).init(alloc),
+            .cov_brs = std.ArrayList(CovBranch).init(alloc),
+            .cov_br_index = std.StringHashMap(u32).init(alloc),
             .virtual_ranges = std.StringHashMap(Range).init(alloc),
             .dyn_done = std.StringHashMap(void).init(alloc),
             .dyn_slots = std.StringHashMap([]SlotInfo).init(alloc),
@@ -3598,6 +3607,19 @@ const Self = struct {
         try self.cov_lines.append(.{ .path = path, .line = ln });
     }
 
+    fn addCovBranch(self: *Self, path: []const u8, ln: u32) !void {
+        if (ln == 0) return;
+        const key = try self.fmt("{s}\x00{d}", .{ path, ln });
+        if (self.cov_br_index.contains(key)) return;
+        try self.cov_br_index.put(key, 0);
+        try self.cov_brs.append(.{ .path = path, .line = ln });
+    }
+
+    fn covBranchOf(self: *Self, path: []const u8, ln: u32) ?u32 {
+        const key = self.fmt("{s}\x00{d}", .{ path, ln }) catch return null;
+        return self.cov_br_index.get(key);
+    }
+
     fn collectCovBlock(self: *Self, b: *const ast.Block, path: []const u8) anyerror!void {
         for (b.stmts) |st| try self.collectCovStmt(st, path);
         if (b.tail) |t| try self.collectCovExpr(t, path);
@@ -3626,11 +3648,13 @@ const Self = struct {
             },
             .while_stmt => |x| {
                 try self.addCovLine(path, ast.stmtSpan(st).line);
+                try self.addCovBranch(path, ast.stmtSpan(st).line);
                 try self.collectCovExpr(x.cond, path);
                 try self.collectCovBlock(x.body, path);
             },
             .for_stmt => |x| {
                 try self.addCovLine(path, ast.stmtSpan(st).line);
+                try self.addCovBranch(path, ast.stmtSpan(st).line);
                 try self.collectCovExpr(x.iter, path);
                 try self.collectCovBlock(x.body, path);
             },
@@ -3682,6 +3706,7 @@ const Self = struct {
             .builtin => |x| for (x.args) |a| try self.collectCovExpr(a, path),
             .if_expr => |x| {
                 for (x.branches) |br| {
+                    try self.addCovBranch(path, ast.exprSpan(br.cond).line);
                     try self.collectCovExpr(br.cond, path);
                     try self.collectCovBlock(br.then, path);
                 }
@@ -3732,6 +3757,18 @@ const Self = struct {
             const key = try self.fmt("{s}\x00{d}", .{ cl.path, cl.line });
             try self.cov_line_index.put(key, @intCast(i));
         }
+        // M3-7: branch/condition counters (file,line), dedup + stable sort.
+        std.mem.sort(CovBranch, self.cov_brs.items, {}, struct {
+            fn lt(_: void, a: CovBranch, b: CovBranch) bool {
+                if (!std.mem.eql(u8, a.path, b.path)) return std.mem.lessThan(u8, a.path, b.path);
+                return a.line < b.line;
+            }
+        }.lt);
+        const nb = self.cov_brs.items.len;
+        for (self.cov_brs.items, 0..) |cb, i| {
+            const key = try self.fmt("{s}\x00{d}", .{ cb.path, cb.line });
+            try self.cov_br_index.put(key, @intCast(i));
+        }
         try w.print("/* ---- coverage (M3-4): {d} Z functions ---- */\n", .{n});
         try w.print("static uint32_t z_cov_counts[{d}];\n", .{n});
         try w.writeAll("static const struct { const char *name; const char *file; int line; } z_cov_functions[] = {\n");
@@ -3749,6 +3786,15 @@ const Self = struct {
             try w.print("  {{ {s}, {d} }},\n", .{ path_lit, cl.line });
         }
         try w.writeAll("};\n");
+        // M3-7 branch truth/total counters + table.
+        try w.print("static uint32_t z_cov_br_true[{d}];\n", .{nb});
+        try w.print("static uint32_t z_cov_br_total[{d}];\n", .{nb});
+        try w.writeAll("static const struct { const char *file; int line; } z_cov_br_table[] = {\n");
+        for (self.cov_brs.items) |cb| {
+            const path_lit = try self.cStringLiteral(cb.path);
+            try w.print("  {{ {s}, {d} }},\n", .{ path_lit, cb.line });
+        }
+        try w.writeAll("};\n");
         try w.writeAll("static void z_cov_dump(void) {\n");
         try w.writeAll("  const char *z_cp = getenv(\"Z_COVERAGE_FILE\");\n");
         try w.writeAll("  if (z_cp == 0 || *z_cp == 0) z_cp = \"z-cov.txt\";\n");
@@ -3759,6 +3805,10 @@ const Self = struct {
         try w.writeAll("  }\n");
         try w.print("  for (size_t z_i = 0; z_i < {d}; z_i++) {{\n", .{nl});
         try w.writeAll("    fprintf(z_cf, \"@L\\t%s\\t%d\\t%u\\n\", z_cov_lines_table[z_i].file, z_cov_lines_table[z_i].line, z_cov_lines[z_i]);\n");
+        try w.writeAll("  }\n");
+        try w.print("  for (size_t z_i = 0; z_i < {d}; z_i++) {{\n", .{nb});
+        try w.writeAll("    fprintf(z_cf, \"@B\\t%s\\t%d\\t%u\\n\", z_cov_br_table[z_i].file, z_cov_br_table[z_i].line, z_cov_br_true[z_i]);\n");
+        try w.writeAll("    fprintf(z_cf, \"@N\\t%s\\t%d\\t%u\\n\", z_cov_br_table[z_i].file, z_cov_br_table[z_i].line, z_cov_br_total[z_i]);\n");
         try w.writeAll("  }\n");
         try w.writeAll("  fclose(z_cf);\n}\n");
         try self.globals.append(try self.alloc.dupe(u8, g.items));
@@ -5762,6 +5812,19 @@ const Self = struct {
         return .{ .text = slot, .ty = rty };
     }
 
+    fn covBranchCond(self: *Self, buf: *Buf, path: []const u8, ln: u32, cond_text: []const u8) ![]const u8 {
+        if (self.opts.coverage) {
+            if (self.covBranchOf(path, ln)) |idx| {
+                const bt = try self.tmp("z_bt");
+                try self.line(buf, "bool {s} = ({s});", .{ bt, cond_text });
+                try self.line(buf, "z_cov_br_total[{d}]++;", .{idx});
+                try self.line(buf, "if ({s}) z_cov_br_true[{d}]++;", .{ bt, idx });
+                return bt;
+            }
+        }
+        return cond_text;
+    }
+
     fn emitIfChain(self: *Self, buf: *Buf, ife: *const ast.IfExpr, idx: usize, slot: ?[]const u8, rty: Ty) !void {
         if (idx >= ife.branches.len) {
             if (ife.else_block) |eb| try self.blockScoped(buf, eb, rty, false, slot);
@@ -5775,7 +5838,9 @@ const Self = struct {
             const oct = try self.cType(cv.ty);
             const otmp = try self.tmp("z_oc");
             try self.line(&cb, "{s} {s} = {s};", .{ oct, otmp, cv.text });
-            try self.line(&cb, "if ({s}.has) {{", .{otmp});
+            const has_text = try self.fmt("{s}.has", .{otmp});
+            const cond_text = try self.covBranchCond(&cb, self.cur_module_path, ast.exprSpan(br.cond).line, has_text);
+            try self.line(&cb, "if ({s}) {{", .{cond_text});
             try self.raw(buf, cb.items);
             self.indent += 1;
             try self.pushScope();
@@ -5790,8 +5855,9 @@ const Self = struct {
             try self.line(buf, "}}", .{});
         } else {
             const cv = try self.expr(&cb, br.cond, Ty.bool_);
+            const cond_text = try self.covBranchCond(&cb, self.cur_module_path, ast.exprSpan(br.cond).line, cv.text);
             try self.raw(buf, cb.items);
-            try self.line(buf, "if ({s}) {{", .{cv.text});
+            try self.line(buf, "if ({s}) {{", .{cond_text});
             self.indent += 1;
             // §8.4.3.1: bounds facts from the condition hold in the then-branch.
             const gsave = self.guard_facts.items.len;
@@ -6671,7 +6737,14 @@ const Self = struct {
                 try self.addGuardFacts(x.cond);
                 var cb = Buf.init(self.alloc);
                 const cv = try self.expr(&cb, x.cond, Ty.bool_);
-                if (cb.items.len == 0) {
+                if (self.opts.coverage) {
+                    try self.line(buf, "while (1) {{", .{});
+                    self.indent += 1;
+                    try self.raw(buf, cb.items);
+                    const bt = try self.covBranchCond(buf, self.cur_module_path, z_ln, cv.text);
+                    try self.line(buf, "if (!({s})) break;", .{bt});
+                    self.indent -= 1;
+                } else if (cb.items.len == 0) {
                     try self.line(buf, "while ({s}) {{", .{cv.text});
                 } else {
                     try self.line(buf, "while (1) {{", .{});
@@ -6692,7 +6765,7 @@ const Self = struct {
                 if (induction != null) _ = self.loop_indices.pop();
                 try self.line(buf, "}}", .{});
             },
-            .for_stmt => |x| try self.forStmt(buf, x.binding, x.iter, x.body, auto_try),
+            .for_stmt => |x| try self.forStmt(buf, x.binding, x.iter, x.body, auto_try, ast.stmtSpan(s).line),
             .block_stmt => |x| try self.blockScoped(buf, x.block, null, auto_try, null),
         }
     }
@@ -6829,7 +6902,7 @@ const Self = struct {
         }
     }
 
-    fn forStmt(self: *Self, buf: *Buf, binding: []const u8, iter: *const ast.Expr, body: *const ast.Block, auto_try: bool) !void {
+    fn forStmt(self: *Self, buf: *Buf, binding: []const u8, iter: *const ast.Expr, body: *const ast.Block, auto_try: bool, ln: u32) !void {
         self.loop_depth += 1;
         defer self.loop_depth -= 1;
         // §8.4.3.1: the generated `for (i = 0; i < len; i++)` bump is the only
@@ -6851,6 +6924,12 @@ const Self = struct {
                 try self.pushScope();
                 try self.registerLocal(binding, bind_c, Ty{ .int = .{ .bits = 8, .signed = false } }, false);
                 try self.loop_bases.append(self.defer_stack.items.len);
+                if (self.opts.coverage) {
+                    if (self.covBranchOf(self.cur_module_path, ln)) |cov_bi| {
+                        try self.line(buf, "z_cov_br_total[{d}]++;", .{cov_bi});
+                        try self.line(buf, "z_cov_br_true[{d}]++;", .{cov_bi});
+                    }
+                }
                 try self.blockScoped(buf, body, null, auto_try, null);
                 _ = self.loop_bases.pop();
                 self.popScope();
@@ -6869,6 +6948,12 @@ const Self = struct {
                 try self.pushScope();
                 try self.registerLocal(binding, bind_c, elem.*, false);
                 try self.loop_bases.append(self.defer_stack.items.len);
+                if (self.opts.coverage) {
+                    if (self.covBranchOf(self.cur_module_path, ln)) |cov_bi| {
+                        try self.line(buf, "z_cov_br_total[{d}]++;", .{cov_bi});
+                        try self.line(buf, "z_cov_br_true[{d}]++;", .{cov_bi});
+                    }
+                }
                 try self.blockScoped(buf, body, null, auto_try, null);
                 _ = self.loop_bases.pop();
                 self.popScope();
@@ -6887,6 +6972,12 @@ const Self = struct {
                 try self.pushScope();
                 try self.registerLocal(binding, bind_c, a.elem.*, false);
                 try self.loop_bases.append(self.defer_stack.items.len);
+                if (self.opts.coverage) {
+                    if (self.covBranchOf(self.cur_module_path, ln)) |cov_bi| {
+                        try self.line(buf, "z_cov_br_total[{d}]++;", .{cov_bi});
+                        try self.line(buf, "z_cov_br_true[{d}]++;", .{cov_bi});
+                    }
+                }
                 try self.blockScoped(buf, body, null, auto_try, null);
                 _ = self.loop_bases.pop();
                 self.popScope();
