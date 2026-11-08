@@ -35,6 +35,21 @@ def main():
         print(f"FAIL html_escape status={st} body={text[:300]!r}")
         ok = False
 
+    # 1b) JS 上下文：{{js:}} 必须把 < 转成 \\x3C，不得出现原始 </script 注入
+    js_line = 'var v = "\\x3Cscript\\x3Ealert(1)\\x3C/script\\x3E";'
+    if js_line in text:
+        print("js_context_ok")
+    else:
+        print(f"FAIL js_context missing escaped JS line")
+        ok = False
+
+    # 1c) 属性上下文：{{attr:}} 双引号/尖括号实体化
+    if 'data-x="&lt;script&gt;alert(1)&lt;/script&gt;"' in text:
+        print("attr_context_ok")
+    else:
+        print(f"FAIL attr_context")
+        ok = False
+
     # 2) 隐藏 token 出现且为 64 hex
     m = re.search(r'name="_csrf" value="([0-9a-f]{64})"', text)
     if m:

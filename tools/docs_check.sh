@@ -43,7 +43,7 @@ def read(f):
     return open(f, encoding='utf-8').read()
 
 # 3) 当前数字一致（live 文本，排除历史附录取段）
-UNIT = '1613'
+UNIT = '1617'
 LIVE = {p: read(p) for p in ['README.md','docs/m1-report.md','docs/compliance-report.md','docs/spec-compliance.md']}
 for p, text in LIVE.items():
     # 去掉 spec-compliance 的附录（## 附）段落再查主数字
@@ -65,10 +65,10 @@ for p in ['docs/m1-report.md','docs/spec-compliance.md','docs/compliance-report.
 # 4) README/docs 头部里程碑
 for p in ['README.md','docs/architecture.md','docs/language-abi.md','docs/diagnostics.md',
           'docs/spec-compliance.md','docs/compliance-report.md','docs/INDEX.md']:
-    if 'M3-24' not in read(p):
-        bad(f"{p}: header/milestone not M3-24")
-if 'M3-24' not in read('docs/m1-report.md'):
-    bad("docs/m1-report.md: title not M3-24")
+    if 'M3-25' not in read(p):
+        bad(f"{p}: header/milestone not M3-25")
+if 'M3-25' not in read('docs/m1-report.md'):
+    bad("docs/m1-report.md: title not M3-25")
 
 # 5) RFC 状态（0003 提案除外）
 for f in sorted(glob.glob('rfcs/rfc-*.md')):

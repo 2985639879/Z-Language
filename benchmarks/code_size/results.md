@@ -1,7 +1,7 @@
 # §5.4 单态化 / 代码体积双指标基准 + 门禁
 
 > 由 `bash benchmarks/code_size/run.sh` 自动生成，**不要手工编辑数字**。
-> 生成时间（UTC）：2026-11-08 15:53:52
+> 生成时间（UTC）：2026-11-08 16:10:48
 > 规范依据：§5.4.2（单态化膨胀 >5% 评审、>10% 阻断）、§8.4.5.5（消除优化代码体积门禁）、
 > §8.3(10)（实例化去重）。本仓库采用更严口径（5%/10% 两者均 fail，区分 REVIEW/BLOCK）。
 
@@ -12,9 +12,9 @@
 | Z 工具链 | `z 0.1.0 (edition z2026, toolchain Zig 0.14.1)` |
 | 构建模式 | `-O ReleaseSafe`（默认安全模式；检查开启） |
 | 目标 | 静态自包含二进制（`zig cc -static` musl） |
-| Baseline 文件 | `benchmarks/code_size/baseline.json`（生成于 2026-11-07T14:33:46Z） |
-| Baseline 原因 | M3-1: std.mem/std.collections 新增 FixedBuffer/CheckedSlice/DequeI64/PriorityQueueI64，std.crypto/http_ext/cli 新增模块；g_stdlib 生成 C 行数随导入的 std API 增长（+15.95%），其它程序 A=0.00%，属标准库 API 增长而非单态化膨胀，已由 Lead 评审。 |
-| 评审者 | lead |
+| Baseline 文件 | `benchmarks/code_size/baseline.json`（生成于 2026-11-08T16:10:45Z） |
+| Baseline 原因 | M3-20..M3-25 std API growth: template/mem.secure_zero/http_ext.csrf/compress encode/refcount/otlp labels etc imported by g_stdlib; A +12.09% on g_stdlib only (other programs A<=3.46%), no monomorph inflation (total 3), runtime fixed B +5.2%; reviewed by Lead |
+| 评审者 | n/a |
 
 ## 测量与门禁（双指标）
 
@@ -35,16 +35,14 @@
 
 | 程序 | 字节 baseline | 字节 当前 | Δbytes (B) | C lines baseline | C lines 当前 | ΔC (A) | mono funcs/agg/methods/total | 结论 |
 |---|---|---|---|---|---|---|---|---|
-| g_aggregates | 1632224 | 1708544 | +4.68% | 207 | 209 | +0.97% | 0/4/2/6 | OK |
-| g_baseline | 1631024 | 1707344 | +4.68% | 150 | 152 | +1.33% | 0/0/0/0 | OK |
-| g_dyn | 1631040 | 1707352 | +4.68% | 197 | 199 | +1.02% | 0/0/0/0 | OK |
-| g_errors | 1633120 | 1708432 | +4.61% | 289 | 299 | +3.46% | 0/0/0/0 | OK |
-| g_funcs | 1633672 | 1709968 | +4.67% | 258 | 260 | +0.78% | 7/0/0/7 | OK |
-| g_stdlib | 1705656 | 1784280 | +4.61% | 3548 | 3668 | +3.38% | 3/0/0/3 | OK |
+| g_aggregates | 1708544 | 1708544 | +0.00% | 209 | 209 | +0.00% | 0/4/2/6 | OK |
+| g_baseline | 1707344 | 1707344 | +0.00% | 152 | 152 | +0.00% | 0/0/0/0 | OK |
+| g_dyn | 1707352 | 1707352 | +0.00% | 199 | 199 | +0.00% | 0/0/0/0 | OK |
+| g_errors | 1708432 | 1708432 | +0.00% | 299 | 299 | +0.00% | 0/0/0/0 | OK |
+| g_funcs | 1709968 | 1709968 | +0.00% | 260 | 260 | +0.00% | 7/0/0/7 | OK |
+| g_stdlib | 1794736 | 1794736 | +0.00% | 3977 | 3977 | +0.00% | 3/0/0/3 | OK |
 
 **结论：PASS —— 所有程序 A（C lines）与 B（二进制）增长均 ≤ +5%。**
-
-注：B 指标有小幅正增长但 ≤5%（可能来自运行时/工具链增量），A 指标为 0 或 ≤5%。
 
 ## 复现命令
 

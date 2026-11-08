@@ -1761,5 +1761,74 @@ fn main() -> !void {
     @free(t324_rraw, 256);
     @free(t324_traw, 128);
 
+    // M3-25 上下文过滤（url/js/attr）+ secure_zero
+    var t325_vars = [1]template.TemplateVar {
+        template.template_var("x", "a b/c\"<"),
+    };
+    let t325_raw = @alloc(256) catch |e| {
+        io.println("template_alloc_failed");
+        return;
+    };
+    var t325_out: *mut u8 = t325_raw as *mut u8;
+    let t325_n = template.template_render_vars("u={{url:x}}|js={{js:x}}|attr={{attr:x}}", (&mut t325_vars
+        [0]) as *mut template.TemplateVar, 1, t325_out, 256) catch |e| {
+        io.println("template_filter_failed");
+        @free(t325_raw, 256);
+        return;
+    };
+    io.print("template_filters_ok=");
+    io.print_bool(text.eql(obs_rt.zrt_str_make(t325_out, t325_n),
+        "u=a%20b%2Fc%22%3C|js=a b/c\\\"\\x3C|attr=a b/c&quot;&lt;"));
+    io.newline();
+    var t325_bad = @alloc(64) catch |e| {
+        io.println("template_alloc_failed");
+        @free(t325_raw, 256);
+        return;
+    };
+    var t325_bout: *mut u8 = t325_bad as *mut u8;
+    var t325_err_ok = false;
+    template.template_render("{{bad:x}}", "x", "v", t325_bout, 64) catch |e| {
+        match e {
+            .bad_syntax => {
+                t325_err_ok = true;
+            },
+            .undefined_var => {
+            },
+            .too_large => {
+            },
+        }
+        0 as usize
+    };
+    io.print("template_filter_error_ok=");
+    io.print_bool(t325_err_ok);
+    io.newline();
+    let t325_zraw = @alloc(16) catch |e| {
+        io.println("secure_zero_alloc_failed");
+        @free(t325_raw, 256);
+        @free(t325_bad, 64);
+        return;
+    };
+    var t325_z: *mut u8 = t325_zraw as *mut u8;
+    var t325_i: usize = 0;
+    while (t325_i < 16) {
+        *(t325_z + t325_i) = 7;
+        t325_i += 1;
+    }
+    mem.secure_zero(t325_z, 16);
+    var t325_zok = true;
+    t325_i = 0;
+    while (t325_i < 16) {
+        if ((*(t325_z + t325_i)) != 0) {
+            t325_zok = false;
+        }
+        t325_i += 1;
+    }
+    io.print("secure_zero_ok=");
+    io.print_bool(t325_zok);
+    io.newline();
+    @free(t325_raw, 256);
+    @free(t325_bad, 64);
+    @free(t325_zraw, 16);
+
     io.println("stdlib_extra_ok");
 }

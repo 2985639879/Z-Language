@@ -137,6 +137,9 @@ need "gzip fixed ratio<0.5" "gzip_fixed_ratio_ok=true"
 need "template escape" "template_escape_ok=true"
 need "template render escaped+raw" "template_render_ok=true"
 need "csrf hmac verify" "csrf_ok=true"
+need "template context filters" "template_filters_ok=true"
+need "template unknown filter error" "template_filter_error_ok=true"
+need "secure_zero" "secure_zero_ok=true"
 need "final marker" "stdlib_extra_ok"
 
 if python3 -c 'import gzip,sys

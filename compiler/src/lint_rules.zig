@@ -7,7 +7,7 @@
 //!
 //! Public API:
 //!   pub const Rule = struct { code, name, message }
-//!   pub const RULES: [6]Rule
+//!   pub const RULES: [7]Rule
 //!   pub fn check_line(line, line_no, sink: *Sink) void
 //!   pub fn check_source(source, sink: *Sink) void
 //!   pub const Diagnostic = struct { code, line, column, message }
@@ -36,6 +36,9 @@
 //!         least one operand is not a string literal (possible user input).
 //!   L0009 SQL concatenation: a SELECT/INSERT/UPDATE/DELETE string literal
 //!         concatenated with `+` in the same statement.
+//!   L0011 raw template interpolation: a line containing `{{{` in a string
+//!         literal or a `template_*` call uses the explicit raw (unescaped)
+//!         template form; use escaped `{{name}}` or sanitize the value.
 //!
 //! Limitations (false positives are possible, by design "conservative"):
 //!   * line based: no AST/type/dataflow, no interprocedural analysis, no
@@ -52,7 +55,10 @@
 //!     string literal is not treated as a comment;
 //!   * single-quoted char literals are skipped, multi-line strings unsupported;
 //!   * L0007 flags secret-looking token names even when they hold placeholders;
-//!     L0008 flags any `../` literal even without a filesystem call.
+//!     L0008 flags any `../` literal even without a filesystem call;
+//!   * L0011 is line-based: `{{{` is flagged whenever the same line has any
+//!     string literal or a `template_*` reference (even if unrelated), and only
+//!     a trailing `// lint:allow L0011` suppresses it.
 //!
 //! Owner: tooling. `main.zig`/`pipeline.zig` wiring is done by the Lead.
 
@@ -100,7 +106,13 @@ pub const L0009 = Rule{
     .message = "SQL statement built by string concatenation; use parameterized queries",
 };
 
-pub const RULES = [_]Rule{ L0004, L0005, L0006, L0007, L0008, L0009 };
+pub const L0011 = Rule{
+    .code = "L0011",
+    .name = "raw-template-interpolation",
+    .message = "raw template interpolation '{{{' bypasses HTML escaping; only use with trusted HTML (`unsafe_html`)",
+};
+
+pub const RULES = [_]Rule{ L0004, L0005, L0006, L0007, L0008, L0009, L0011 };
 
 pub const Diagnostic = struct {
     code: []const u8,
@@ -127,6 +139,11 @@ pub fn check_line(line: []const u8, line_no: usize, sink: *Sink) void {
     const code = stripLineComment(line);
     if (std.mem.trim(u8, code, " \t\r").len == 0) return;
 
+    if (!hasLintAllow(line, "L0011")) {
+        if (findRawTemplateInterpolation(code)) |col| {
+            sink.emit(.{ .code = L0011.code, .line = line_no, .column = col + 1, .message = L0011.message });
+        }
+    }
     if (findHardcodedSecret(code)) |col| {
         sink.emit(.{ .code = L0007.code, .line = line_no, .column = col + 1, .message = L0007.message });
     }
@@ -471,6 +488,78 @@ fn isFieldColon(code: []const u8, i: usize) bool {
     if (i > 0 and code[i - 1] == ':') return false;
     if (i + 1 < code.len and code[i + 1] == ':') return false;
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// L0011: raw template interpolation
+// ---------------------------------------------------------------------------
+
+fn findRawTemplateInterpolation(code: []const u8) ?usize {
+    var i: usize = 0;
+    var quote: u8 = 0;
+    var in_block_comment = false;
+    var first: ?usize = null;
+    var has_string = false;
+    var has_template = false;
+    while (i < code.len) : (i += 1) {
+        const c = code[i];
+        if (in_block_comment) {
+            if (c == '*' and i + 1 < code.len and code[i + 1] == '/') {
+                in_block_comment = false;
+                i += 1;
+            }
+            continue;
+        }
+        if (quote != 0) {
+            if (c == '\\') {
+                i += 1;
+                continue;
+            }
+            if (c == quote) {
+                quote = 0;
+                continue;
+            }
+            if (first == null and c == '{' and i + 2 < code.len and code[i + 1] == '{' and code[i + 2] == '{') first = i;
+            continue;
+        }
+        if (c == '/' and i + 1 < code.len and code[i + 1] == '*') {
+            in_block_comment = true;
+            i += 1;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            quote = c;
+            has_string = true;
+            continue;
+        }
+        if (first == null and c == '{' and i + 2 < code.len and code[i + 1] == '{' and code[i + 2] == '{') first = i;
+        if (!has_template and i + "template_".len <= code.len and
+            std.mem.eql(u8, code[i .. i + "template_".len], "template_") and
+            (i == 0 or !isIdentChar(code[i - 1])))
+        {
+            has_template = true;
+        }
+    }
+    // Only template/string contexts are relevant; a bare `{{{` in other code
+    // (e.g. a comparison) is a parser error, not this warning.
+    if (first != null and (has_template or has_string)) return first;
+    return null;
+}
+
+/// True when the trailing `//` comment (outside string literals) contains
+/// `lint:allow` followed by `code` (e.g. `// lint:allow L0011`).
+fn hasLintAllow(line: []const u8, code: []const u8) bool {
+    const code_part = stripLineComment(line);
+    if (code_part.len >= line.len) return false; // no trailing comment
+    const comment = line[code_part.len..];
+    const at = std.mem.indexOf(u8, comment, "lint:allow") orelse return false;
+    var rest = comment[at + "lint:allow".len ..];
+    if (rest.len != 0 and (rest[0] == ':' or rest[0] == '=')) rest = rest[1..];
+    var it = std.mem.tokenizeAny(u8, rest, " \t,;[]()");
+    while (it.next()) |tok| {
+        if (std.mem.eql(u8, tok, code)) return true;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -846,7 +935,7 @@ test "lint: check_source line numbers and sink no-op" {
 }
 
 test "lint: rules metadata is stable" {
-    try testing.expectEqual(@as(usize, 6), RULES.len);
+    try testing.expectEqual(@as(usize, 7), RULES.len);
     try testing.expectEqualStrings("L0004", RULES[0].code);
     try testing.expectEqualStrings("L0005", RULES[1].code);
     try testing.expectEqualStrings("L0006", RULES[2].code);
@@ -1149,4 +1238,50 @@ test "lint L0006: payload variants and single-file scope" {
     try testing.expectEqual(@as(usize, 1), countCode(&declaration_only, "L0006"));
     const usage_only = collectSourceCodes("fn f() -> !void { return error.used_elsewhere; }\n");
     try testing.expectEqual(@as(usize, 0), countCode(&usage_only, "L0006"));
+}
+
+test "lint L0011: raw template interpolation positives" {
+    try expectHit("let tpl = \"<p>{{{html}}}</p>\";", "L0011");
+    try expectHit("let n = template_render(\"<p>{{{html}}}</p>\", \"html\", \"<i>x</i>\", out, 256);", "L0011");
+    try expectHit("let raw = 'x'; let tpl = \"{{{\";", "L0011"); // any string literal + {{{
+}
+
+test "lint L0011: negatives (escaped form, comments, no template context)" {
+    try expectMiss("let tpl = \"<p>{{name}}</p>\";", "L0011"); // escaped interpolation
+    try expectMiss("let x = 1;", "L0011");
+    try expectMiss("// {{{html}}} is a raw interpolation documented here", "L0011");
+    try expectMiss("let tpl = template_render(\"<p>{{name}}</p>\", \"name\", v, out, 256);", "L0011");
+    try expectMiss("let cmp = a < b;", "L0011");
+    try expectMiss("template_render(\"x\", v) /* {{{comment}}} */", "L0011");
+}
+
+test "lint L0011: // lint:allow L0011 suppresses only this rule" {
+    try expectMiss("let tpl = \"<p>{{{html}}}</p>\"; // lint:allow L0011", "L0011");
+    // A different allow code does not suppress L0011.
+    var c = collect("template_render(\"<p>{{{html}}}</p>\", \"html\", v, out, 256) // lint:allow L0007");
+    try testing.expect(c.has("L0011"));
+    // The directive must be a trailing comment, not inside the template string.
+    var c2 = collect("let tpl = \"<p>{{{html}}} // lint:allow L0011</p>\";");
+    try testing.expect(c2.has("L0011"));
+}
+
+test "lint L0011: message/column metadata and rule registration" {
+    const line = "const tpl = \"<p>{{{html}}}</p>\";";
+    var c = collect(line);
+    var found = false;
+    for (c.items[0..c.len]) |d| {
+        if (!std.mem.eql(u8, d.code, "L0011")) continue;
+        found = true;
+        try testing.expectEqual(@as(usize, 1), d.line);
+        try testing.expectEqual(std.mem.indexOf(u8, line, "{{{").? + 1, d.column);
+        try testing.expect(std.mem.indexOf(u8, d.message, "raw template interpolation") != null);
+        try testing.expect(std.mem.indexOf(u8, d.message, "HTML escaping") != null);
+        try testing.expect(std.mem.indexOf(u8, d.message, "{{{") != null);
+    }
+    try testing.expect(found);
+    var registered = false;
+    for (RULES) |r| {
+        if (std.mem.eql(u8, r.code, "L0011")) registered = true;
+    }
+    try testing.expect(registered);
 }

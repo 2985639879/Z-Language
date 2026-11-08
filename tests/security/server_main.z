@@ -43,7 +43,7 @@ fn handle(req: &Request, res: &mut Response) -> void {
         if (encoding.query_param_parse(req.query(), "name", qbuf, 256)) |v| {
             name = v;
         }
-        let tpl = "<html><body><p>{{name}}</p><form action=\"/submit\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{{token}}}\"><button>go</button></form></body></html>";
+        let tpl = "<html><body><p>{{name}}</p><script>var v = \"{{js:name}}\";</script><div data-x=\"{{attr:name}}\"></div><form action=\"/submit\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{{token}}}\"><button>go</button></form></body></html>";
         var vars = [2]template.TemplateVar {
             template.template_var("name", name), template.template_var("token", ""),
         };

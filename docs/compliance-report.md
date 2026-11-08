@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-24）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-25）
 
-- 日期：2026-11-08（M3-24）
+- 日期：2026-11-08（M3-25）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -88,6 +88,7 @@
 | M3-22 | comptime 整数数组/查找表（RFC-0039） | parser 145、checker 382、codegen 58、e2e 36/61 |
 | M3-23 | 构建阶段计时（RFC-0040） | profile 4/4、6 phases+total、--json |
 | M3-24 | CSRF + 自动转义模板（RFC-0041） | template 8、csrf 3、security 8/8、stdlib_extra 85 |
+| M3-25 | 上下文转义 + secure_zero + L0011（RFC-0042） | template 14、mem 8、security 10/10、lint 22 |
 
 ## 4. §8.4 安全检查开销（P0 硬指标）— 最终结论：达标
 
@@ -220,7 +221,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   包管理（离线+注册表+签名+yank）；标准库（crypto SHA-256/1/HMAC/base64/CSPRNG、CLI/config、frontend、
   serialize/i18n、UTF-8/URL/RFC3339、哈希表、compress 解码+stored/fixed 编码、限流/池/审计/refcount、
   测试/覆盖率）；测试框架 + 行/分支覆盖率 + 并行测试 + 覆盖率门禁；**按需引用裁剪 + 平台检查/构建矩阵
-  （含 aarch64 交叉构建）+ edition + z self + z doc HTML + z profile/--timing**；CI 门禁与 **1613 单测 +
+  （含 aarch64 交叉构建）+ edition + z self + z doc HTML + z profile/--timing**；CI 门禁与 **1617 单测 +
   36/36 正向、61/61 负向 e2e + 20 个专项 e2e 脚本**。
 - **仍未实现/未达标（如实）**：
   1. **§4.1 语言级 `shared` 语义**（std.refcount Arc 原语已有；Send/Sync 自动推导/语言级关键字未实现）；
@@ -235,8 +236,8 @@ bash benchmarks/http/run.sh           # HTTP 基准
   8. **§17 LSP/DAP/repl/preview**（profile 已实现）；**§19.1 mock/test 级并行/fuzz 覆盖率引导**；
   9. **§10.7 多 label/label set/exemplars/远程动态采样/审计存储**；
   10. **超范围**：macOS 打包、WASM 后端、官方公共注册表。
-- **门禁现状**：单测 **1613**、e2e **36/36 + 61/61**、fmt **211 文件**、docs_check/code_size/
-  coverage gate/lint（0 error/18 warning）/平台矩阵/跨构建 6/6/算法注册表/高并发/C10K quick/
+- **门禁现状**：单测 **1617**、e2e **36/36 + 61/61**、fmt **211 文件**、docs_check/code_size/
+  coverage gate/lint（0 error/21 warning）/平台矩阵/跨构建 6/6/算法注册表/高并发/C10K quick/
   ws_client/http_gzip/fastcgi mpx/otlp labels/profile 等全绿。
 - 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。
 - 复现：`bash tools/docs_check.sh`；`zig build test` / `sh tests/run.sh` / `tools/fmt_check.sh` /

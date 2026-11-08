@@ -62,7 +62,7 @@ done
 [ "$stable" -eq 1 ] && ok "3x python client output identical" || bad "3x python client output stable"
 
 c="$TMP/py.1.out"
-for pat in html_escaped_ok csrf_token_present csrf_valid_200 csrf_invalid_403 csrf_missing_403 security_client_ok; do
+for pat in html_escaped_ok js_context_ok attr_context_ok csrf_token_present csrf_valid_200 csrf_invalid_403 csrf_missing_403 security_client_ok; do
     if grep -qx -- "$pat" "$c" 2>/dev/null; then
         ok "$pat"
     else

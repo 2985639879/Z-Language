@@ -4,6 +4,10 @@
 //!
 //! * `{{name}}`：查变量并 **HTML 转义**（`& < > " '`）；
 //! * `{{{name}}}`：显式 raw（调用方自行保证安全）；
+//! * 显式上下文过滤器（M3-25）：`{{url:name}}` RFC3986 percent、`{{js:name}}`
+//!   （JS 字符串转义，`<`→`\x3C` 防 `</script>` 逃逸）、`{{css:name}}`（保守
+//!   `\HH ` hex 转义）、`{{attr:name}}`（属性上下文 `& < > " ' \``）；未知过滤器
+//!   → `error.bad_syntax`；`{{{name}}}` raw 保持（不解析过滤器）；
 //! * `{{!comment}}`：注释（不输出）；
 //! * `template_render(tpl, name, value, out, cap)` / `template_render_vars(tpl, vars, n, ...)`；
 //! * 未定义变量 → `error.undefined_var`；输出超 cap → `error.too_large`；
@@ -101,6 +105,213 @@ pub fn template_escape_html(s: str, out: *mut u8, cap: usize) -> usize {
     return tmpl_put_escape(out, cap, 0, s);
 }
 
+fn tmpl_hex_digit(v: u8) -> u8 {
+    let x = v & 15;
+    if (x < 10) {
+        return 48 + x;
+    }
+    return 55 + x;
+}
+
+fn tmpl_put_hex_byte(out: *mut u8, cap: usize, pos0: usize, b: u8) -> usize {
+    var pos = pos0;
+    pos = tmpl_put(out, cap, pos, 37);
+    pos = tmpl_put(out, cap, pos, tmpl_hex_digit(b >> 4));
+    pos = tmpl_put(out, cap, pos, tmpl_hex_digit(b & 15));
+    return pos;
+}
+
+fn tmpl_url_unreserved(c: u8) -> bool {
+    if (c >= 65 and c <= 90) {
+        return true;
+    }
+    if (c >= 97 and c <= 122) {
+        return true;
+    }
+    if (c >= 48 and c <= 57) {
+        return true;
+    }
+    return c == 45 or c == 46 or c == 95 or c == 126;
+}
+
+fn tmpl_put_url(out: *mut u8, cap: usize, pos0: usize, s: str) -> usize {
+    var pos = pos0;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        let c = s[i];
+        if (tmpl_url_unreserved(c)) {
+            pos = tmpl_put(out, cap, pos, c);
+        } else {
+            pos = tmpl_put_hex_byte(out, cap, pos, c);
+        }
+        i += 1;
+    }
+    return pos;
+}
+
+fn tmpl_put_js(out: *mut u8, cap: usize, pos0: usize, s: str) -> usize {
+    var pos = pos0;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        let c = s[i];
+        if (c == 92) {
+            pos = tmpl_put_str(out, cap, pos, "\\\\");
+        } else if (c == 39) {
+            pos = tmpl_put_str(out, cap, pos, "\\'");
+        } else if (c == 34) {
+            pos = tmpl_put_str(out, cap, pos, "\\\"");
+        } else if (c == 60) {
+            pos = tmpl_put_str(out, cap, pos, "\\x3C");
+        } else if (c == 62) {
+            pos = tmpl_put_str(out, cap, pos, "\\x3E");
+        } else if (c == 38) {
+            pos = tmpl_put_str(out, cap, pos, "\\x26");
+        } else if (c == 10) {
+            pos = tmpl_put_str(out, cap, pos, "\\n");
+        } else if (c == 13) {
+            pos = tmpl_put_str(out, cap, pos, "\\r");
+        } else if (c == 9) {
+            pos = tmpl_put_str(out, cap, pos, "\\t");
+        } else if (c == 0xE2 and i + 2 < @len(s) and s[i + 1] == 0x80 and s[i + 2] == 0xA8) {
+            // U+2028 LINE SEPARATOR（JS 行终止符，防字符串逃逸）
+            pos = tmpl_put_str(out, cap, pos, "\\u2028");
+            i += 2;
+        } else if (c == 0xE2 and i + 2 < @len(s) and s[i + 1] == 0x80 and s[i + 2] == 0xA9) {
+            // U+2029 PARAGRAPH SEPARATOR
+            pos = tmpl_put_str(out, cap, pos, "\\u2029");
+            i += 2;
+        } else if (c < 32 or c == 127) {
+            pos = tmpl_put_str(out, cap, pos, "\\x");
+            pos = tmpl_put(out, cap, pos, tmpl_hex_digit(c >> 4));
+            pos = tmpl_put(out, cap, pos, tmpl_hex_digit(c & 15));
+        } else {
+            pos = tmpl_put(out, cap, pos, c);
+        }
+        i += 1;
+    }
+    return pos;
+}
+
+fn tmpl_css_safe(c: u8) -> bool {
+    if (c >= 65 and c <= 90) {
+        return true;
+    }
+    if (c >= 97 and c <= 122) {
+        return true;
+    }
+    if (c >= 48 and c <= 57) {
+        return true;
+    }
+    return c == 45 or c == 95;
+}
+
+fn tmpl_put_css(out: *mut u8, cap: usize, pos0: usize, s: str) -> usize {
+    var pos = pos0;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        let c = s[i];
+        if (tmpl_css_safe(c)) {
+            pos = tmpl_put(out, cap, pos, c);
+        } else {
+            // 保守转义：\HH + 空格（CSS escape 终止符）。
+            pos = tmpl_put(out, cap, pos, 92);
+            pos = tmpl_put(out, cap, pos, tmpl_hex_digit(c >> 4));
+            pos = tmpl_put(out, cap, pos, tmpl_hex_digit(c & 15));
+            pos = tmpl_put(out, cap, pos, 32);
+        }
+        i += 1;
+    }
+    return pos;
+}
+
+fn tmpl_put_attr(out: *mut u8, cap: usize, pos0: usize, s: str) -> usize {
+    var pos = pos0;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        let c = s[i];
+        if (c == 38) {
+            pos = tmpl_put_str(out, cap, pos, "&amp;");
+        } else if (c == 60) {
+            pos = tmpl_put_str(out, cap, pos, "&lt;");
+        } else if (c == 62) {
+            pos = tmpl_put_str(out, cap, pos, "&gt;");
+        } else if (c == 34) {
+            pos = tmpl_put_str(out, cap, pos, "&quot;");
+        } else if (c == 39) {
+            pos = tmpl_put_str(out, cap, pos, "&#x27;");
+        } else if (c == 96) {
+            pos = tmpl_put_str(out, cap, pos, "&#x60;");
+        } else if (c == 9) {
+            pos = tmpl_put_str(out, cap, pos, "&#x9;");
+        } else if (c == 10) {
+            pos = tmpl_put_str(out, cap, pos, "&#xA;");
+        } else if (c == 13) {
+            pos = tmpl_put_str(out, cap, pos, "&#xD;");
+        } else {
+            pos = tmpl_put(out, cap, pos, c);
+        }
+        i += 1;
+    }
+    return pos;
+}
+
+const TMPL_FILTER_HTML: i32 = 0;
+const TMPL_FILTER_URL: i32 = 1;
+const TMPL_FILTER_JS: i32 = 2;
+const TMPL_FILTER_CSS: i32 = 3;
+const TMPL_FILTER_ATTR: i32 = 4;
+
+fn tmpl_filter_code(prefix: str) -> i32 {
+    if (text.eql(prefix, "url")) {
+        return TMPL_FILTER_URL;
+    }
+    if (text.eql(prefix, "js")) {
+        return TMPL_FILTER_JS;
+    }
+    if (text.eql(prefix, "css")) {
+        return TMPL_FILTER_CSS;
+    }
+    if (text.eql(prefix, "attr")) {
+        return TMPL_FILTER_ATTR;
+    }
+    return -1;
+}
+
+fn tmpl_emit_filtered(out: *mut u8, cap: usize, pos: usize, val: str, filter: i32) -> usize {
+    if (filter == TMPL_FILTER_URL) {
+        return tmpl_put_url(out, cap, pos, val);
+    }
+    if (filter == TMPL_FILTER_JS) {
+        return tmpl_put_js(out, cap, pos, val);
+    }
+    if (filter == TMPL_FILTER_CSS) {
+        return tmpl_put_css(out, cap, pos, val);
+    }
+    if (filter == TMPL_FILTER_ATTR) {
+        return tmpl_put_attr(out, cap, pos, val);
+    }
+    return tmpl_put_escape(out, cap, pos, val);
+}
+
+fn tmpl_emit_var_filtered(out: *mut u8, cap: usize, pos: usize, ref_text: str, vars: *mut TemplateVar,
+    n: usize) -> TemplateError!usize {
+    var filter = TMPL_FILTER_HTML;
+    var name = ref_text;
+    if (text.find(ref_text, ":")) |colon| {
+        let prefix = ref_text[0..colon];
+        let code = tmpl_filter_code(prefix);
+        if (code < 0) {
+            return error.bad_syntax;
+        }
+        filter = code;
+        name = ref_text[colon + 1..];
+    }
+    let val = tmpl_lookup(vars, n, name) orelse {
+        return error.undefined_var;
+    };
+    return tmpl_emit_filtered(out, cap, pos, val, filter);
+}
+
 fn tmpl_find_from(hay: str, needle: str, from: usize) -> usize {
     if (from > @len(hay)) {
         return @len(hay);
@@ -166,8 +377,8 @@ pub fn template_render_vars(tpl: str, vars: *mut TemplateVar, n: usize, out: *mu
                 if (close >= @len(tpl)) {
                     return error.bad_syntax;
                 }
-                let name = tpl[i + 2..close];
-                pos = tmpl_emit_var(out, cap, pos, name, vars, n, false) catch |e| {
+                let ref_text = tpl[i + 2..close];
+                pos = tmpl_emit_var_filtered(out, cap, pos, ref_text, vars, n) catch |e| {
                     return e;
                 };
                 i = close + 2;
@@ -404,4 +615,104 @@ fn test_template_bad_syntax_and_limit() -> !void {
     @free(raw, 64);
     @free(big_raw, TEMPLATE_MAX + 1);
     return error.template_test_failed;
+}
+
+fn tmpl_filter_ok(tpl: str, name: str, value: str, expect: str) -> bool {
+    let raw = @alloc(512) catch |e| {
+        return false;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = template_render(tpl, name, value, out, 512) catch |e| {
+        @free(raw, 512);
+        return false;
+    };
+    let ok = text.eql(tmpl_view(out, n), expect);
+    @free(raw, 512);
+    return ok;
+}
+
+#[test]
+fn test_template_url_filter() -> !void {
+    if (tmpl_filter_ok("{{url:x}}", "x", "a b/c?d=1&e~", "a%20b%2Fc%3Fd%3D1%26e~")) {
+    } else {
+        return error.template_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_template_js_filter() -> !void {
+    if (tmpl_filter_ok("var s=\"{{js:x}}\";", "x", "</script><b>'q'",
+        "var s=\"\\x3C/script\\x3E\\x3Cb\\x3E\\'q\\'\";")) {
+    } else {
+        return error.template_test_failed;
+    }
+    // 结果中不得出现可闭合脚本的原始 "</script"。
+    let raw = @alloc(256) catch |e| {
+        return error.template_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = template_render("{{js:x}}", "x", "</script>", out, 256) catch |e| {
+        @free(raw, 256);
+        return error.template_test_failed;
+    };
+    if (text.find(tmpl_view(out, n), "</script")) |_| {
+        @free(raw, 256);
+        return error.template_test_failed;
+    }
+    @free(raw, 256);
+    return;
+}
+
+#[test]
+fn test_template_css_filter() -> !void {
+    if (tmpl_filter_ok("{{css:x}}", "x", "a b<c", "a\\20 b\\3C c")) {
+    } else {
+        return error.template_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_template_attr_filter() -> !void {
+    if (tmpl_filter_ok("{{attr:x}}", "x", "\"q\" `y` & <z>",
+        "&quot;q&quot; &#x60;y&#x60; &amp; &lt;z&gt;")) {
+    } else {
+        return error.template_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_template_unknown_filter() -> !void {
+    let raw = @alloc(64) catch |e| {
+        return error.template_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    template_render("{{bad:x}}", "x", "v", out, 64) catch |e| {
+        match e {
+            .bad_syntax => {
+                @free(raw, 64);
+                return;
+            },
+            .undefined_var => {
+                return error.template_test_failed;
+            },
+            .too_large => {
+                return error.template_test_failed;
+            },
+        }
+    };
+    @free(raw, 64);
+    return error.template_test_failed;
+}
+
+#[test]
+fn test_template_mixed_filters_and_raw() -> !void {
+    if (tmpl_filter_ok("u={{url:x}} r={{{x}}} h={{x}}", "x", "a b/c",
+        "u=a%20b%2Fc r=a b/c h=a b/c")) {
+    } else {
+        return error.template_test_failed;
+    }
+    return;
 }

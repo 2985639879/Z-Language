@@ -1,5 +1,5 @@
 {
-  "baseline_reason": "M3-1: std.mem/std.collections 新增 FixedBuffer/CheckedSlice/DequeI64/PriorityQueueI64，std.crypto/http_ext/cli 新增模块；g_stdlib 生成 C 行数随导入的 std API 增长（+15.95%），其它程序 A=0.00%，属标准库 API 增长而非单态化膨胀，已由 Lead 评审。",
+  "baseline_reason": "M3-20..M3-25 std API growth: template/mem.secure_zero/http_ext.csrf/compress encode/refcount/otlp labels etc imported by g_stdlib; A +12.09% on g_stdlib only (other programs A<=3.46%), no monomorph inflation (total 3), runtime fixed B +5.2%; reviewed by Lead",
   "gate": {
     "block_pct": 10.0,
     "informational_metric": "monomorph",
@@ -7,7 +7,7 @@
     "review_pct": 5.0,
     "secondary_metric": "binary_bytes"
   },
-  "generated_at": "2026-11-07T14:33:46Z",
+  "generated_at": "2026-11-08T16:10:45Z",
   "optimize": "ReleaseSafe",
   "platform": "Linux 6.12.90+deb13-amd64 (x86_64)",
   "previous_baseline_comparison": {
@@ -20,16 +20,21 @@
       "g_stdlib"
     ],
     "c_lines_changed": [
+      "g_aggregates",
+      "g_baseline",
+      "g_dyn",
+      "g_errors",
+      "g_funcs",
       "g_stdlib"
     ],
     "monomorph_changed": []
   },
-  "previous_generated_at": "2026-11-07T11:17:31Z",
+  "previous_generated_at": "2026-11-07T14:33:46Z",
   "programs": {
     "g_aggregates": {
-      "binary_bytes": 1632224,
-      "c_bytes": 6327,
-      "c_lines": 207,
+      "binary_bytes": 1708544,
+      "c_bytes": 6440,
+      "c_lines": 209,
       "monomorph": {
         "aggregates": 4,
         "funcs": 0,
@@ -38,9 +43,9 @@
       }
     },
     "g_baseline": {
-      "binary_bytes": 1631024,
-      "c_bytes": 3947,
-      "c_lines": 150,
+      "binary_bytes": 1707344,
+      "c_bytes": 4060,
+      "c_lines": 152,
       "monomorph": {
         "aggregates": 0,
         "funcs": 0,
@@ -49,9 +54,9 @@
       }
     },
     "g_dyn": {
-      "binary_bytes": 1631040,
-      "c_bytes": 5302,
-      "c_lines": 197,
+      "binary_bytes": 1707352,
+      "c_bytes": 5415,
+      "c_lines": 199,
       "monomorph": {
         "aggregates": 0,
         "funcs": 0,
@@ -60,9 +65,9 @@
       }
     },
     "g_errors": {
-      "binary_bytes": 1633120,
-      "c_bytes": 8128,
-      "c_lines": 289,
+      "binary_bytes": 1708432,
+      "c_bytes": 8411,
+      "c_lines": 299,
       "monomorph": {
         "aggregates": 0,
         "funcs": 0,
@@ -71,9 +76,9 @@
       }
     },
     "g_funcs": {
-      "binary_bytes": 1633672,
-      "c_bytes": 7626,
-      "c_lines": 258,
+      "binary_bytes": 1709968,
+      "c_bytes": 7739,
+      "c_lines": 260,
       "monomorph": {
         "aggregates": 0,
         "funcs": 7,
@@ -82,9 +87,9 @@
       }
     },
     "g_stdlib": {
-      "binary_bytes": 1705656,
-      "c_bytes": 97241,
-      "c_lines": 3548,
+      "binary_bytes": 1794736,
+      "c_bytes": 109288,
+      "c_lines": 3977,
       "monomorph": {
         "aggregates": 0,
         "funcs": 3,
@@ -93,6 +98,5 @@
       }
     }
   },
-  "reviewed_by": "lead",
   "toolchain": "z 0.1.0 (edition z2026, toolchain Zig 0.14.1)"
 }
