@@ -1,0 +1,16 @@
+module main;
+
+// §7.4.2.4 fixture: std.json actually used (three-state size comparison).
+import std.json;
+
+fn use_json() -> !void {
+    let parsed = json_parse("{\"a\":1}") catch |err| {
+        return;
+    };
+}
+
+fn main() -> !void {
+    use_json() catch |err| {
+        return;
+    };
+}

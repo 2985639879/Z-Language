@@ -1,0 +1,6 @@
+module main;
+
+// §7.4.2.4 fixture: imported but never used — must not link std.json code.
+import std.json;
+
+fn main() -> !void {}

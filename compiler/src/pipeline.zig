@@ -55,6 +55,10 @@ pub const BuildOptions = struct {
     test_fuzz_iters: u32 = 256,
     /// M3-4 §19.1/§19.2: per-function coverage instrumentation.
     coverage: bool = false,
+    /// M3-8 §19.1.1: isolated build directory for generated C/binary/runtime
+    /// objects (parallel `z test` uses one directory per test file). Null keeps
+    /// the historical single-file path `build/<stem>{.c,_test}` unchanged.
+    build_dir: ?[]const u8 = null,
     run_args: []const []const u8 = &.{},
     /// §17.2(1): emit DWARF v5 debug info even in release modes (`z build -g`).
     debug_info: bool = false,
@@ -840,18 +844,19 @@ pub fn build(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
     try enforceMonomorphBudget(alloc, compiled, opts);
 
     const stem = moduleNameFromPath(alloc, opts.input) catch "main";
-    std.fs.cwd().makePath("build") catch {};
-    const c_path = try std.fmt.allocPrint(alloc, "build/{s}.c", .{stem});
-    const out_path = if (opts.output) |o| o else try std.fmt.allocPrint(alloc, "build/{s}", .{stem});
+    const build_dir = opts.build_dir orelse "build";
+    std.fs.cwd().makePath(build_dir) catch {};
+    const c_path = try std.fmt.allocPrint(alloc, "{s}/{s}.c", .{ build_dir, stem });
+    const out_path = if (opts.output) |o| o else try std.fmt.allocPrint(alloc, "{s}/{s}", .{ build_dir, stem });
     var stats = codegen.CheckStats{};
     const stats_ptr: ?*codegen.CheckStats = if (opts.stats) &stats else null;
     if (opts.test_mode) {
         // Test binaries get their own name so `z test` can run many files
         // without clobbering a user build.
-        const test_out = if (opts.output) |o| o else try std.fmt.allocPrint(alloc, "build/{s}_test", .{stem});
-        return buildWith(alloc, opts, compiled, zig, runtime_dir, c_path, test_out, stem, stats_ptr, &stats);
+        const test_out = if (opts.output) |o| o else try std.fmt.allocPrint(alloc, "{s}/{s}_test", .{ build_dir, stem });
+        return buildWith(alloc, opts, compiled, zig, runtime_dir, c_path, test_out, stem, build_dir, stats_ptr, &stats);
     }
-    return buildWith(alloc, opts, compiled, zig, runtime_dir, c_path, out_path, stem, stats_ptr, &stats);
+    return buildWith(alloc, opts, compiled, zig, runtime_dir, c_path, out_path, stem, build_dir, stats_ptr, &stats);
 }
 
 fn buildWith(
@@ -863,6 +868,7 @@ fn buildWith(
     c_path: []const u8,
     out_path: []const u8,
     stem: []const u8,
+    build_dir: []const u8,
     stats_ptr: ?*codegen.CheckStats,
     stats: *codegen.CheckStats,
 ) ![]const u8 {
@@ -876,11 +882,11 @@ fn buildWith(
     // ablation macro) is shared by safe/ablated links; this isolates the
     // generated program's checks from runtime-object layout noise.
     const Attempt = struct {
-        fn objPath(a: std.mem.Allocator, st: []const u8, mode: []const u8) ![]const u8 {
-            return std.fmt.allocPrint(a, "build/zrt_{s}_{s}.o", .{ st, mode });
+        fn objPath(a: std.mem.Allocator, bd: []const u8, st: []const u8, mode: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(a, "{s}/zrt_{s}_{s}.o", .{ bd, st, mode });
         }
-        fn go(a: std.mem.Allocator, z: []const u8, o: BuildOptions, rd: []const u8, cp: []const u8, op: []const u8, st: []const u8, mode: LinkMode, quiet: bool) !bool {
-            const obj = try objPath(a, st, @tagName(mode));
+        fn go(a: std.mem.Allocator, z: []const u8, o: BuildOptions, rd: []const u8, cp: []const u8, op: []const u8, st: []const u8, bd: []const u8, mode: LinkMode, quiet: bool) !bool {
+            const obj = try objPath(a, bd, st, @tagName(mode));
             const ok_rt = try runZigCc(a, try runtimeObjArgs(a, z, o.optimize, rd, obj, mode, o.debug_info), quiet);
             if (!ok_rt) {
                 deleteFileAny(obj);
@@ -891,10 +897,10 @@ fn buildWith(
             return ok;
         }
     };
-    var built = try Attempt.go(alloc, zig, opts, runtime_dir, c_path, out_path, stem, .static, true);
+    var built = try Attempt.go(alloc, zig, opts, runtime_dir, c_path, out_path, stem, build_dir, .static, true);
     if (!built) {
         std.debug.print("z: note: static link unavailable, falling back to a dynamically linked binary\n", .{});
-        built = try Attempt.go(alloc, zig, opts, runtime_dir, c_path, out_path, stem, .dynamic, false);
+        built = try Attempt.go(alloc, zig, opts, runtime_dir, c_path, out_path, stem, build_dir, .dynamic, false);
     }
     if (!built) {
         std.debug.print("z: C compilation failed; generated C kept at '{s}' for inspection\n", .{c_path});
@@ -2295,6 +2301,32 @@ test "pipeline: M3-3 fuzz/diff_test/fixture hooks" {
     try std.testing.expectEqual(@as(u8, 1), diff.code);
     try std.testing.expect(std.mem.indexOf(u8, diff.stdout, "FAIL bad (diff input: x=") != null);
     try std.testing.expect(std.mem.indexOf(u8, diff.stdout, "expected=") != null);
+}
+
+test "pipeline: M3-8 isolated build_dir allows same-stem parallel tests" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("std/io.z", .{}) catch return error.SkipZigTest;
+    const dir = "/tmp/z_pipeline_test_parallel";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makePath(dir ++ "/a");
+    try std.fs.cwd().makePath(dir ++ "/b");
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    try writeFileAny(dir ++ "/a/main.z", "module main;\nimport std.io;\nfn main() -> void { io.println(\"A\"); }\n");
+    try writeFileAny(dir ++ "/b/main.z", "module main;\nimport std.io;\nfn main() -> void { io.println(\"B\"); }\n");
+    const bin_a = try build(alloc, .{ .input = dir ++ "/a/main.z", .build_dir = dir ++ "/a/build", .keep_c = true, .optimize = .Debug });
+    const bin_b = try build(alloc, .{ .input = dir ++ "/b/main.z", .build_dir = dir ++ "/b/build", .keep_c = true, .optimize = .Debug });
+    try std.testing.expect(std.mem.endsWith(u8, bin_a, "/a/build/main"));
+    try std.testing.expect(std.mem.endsWith(u8, bin_b, "/b/build/main"));
+    try std.fs.cwd().access(dir ++ "/a/build/main.c", .{});
+    try std.fs.cwd().access(dir ++ "/b/build/main.c", .{});
+    const ra = try std.process.Child.run(.{ .allocator = alloc, .argv = &[_][]const u8{bin_a}, .max_output_bytes = 1024 });
+    const rb = try std.process.Child.run(.{ .allocator = alloc, .argv = &[_][]const u8{bin_b}, .max_output_bytes = 1024 });
+    try std.testing.expectEqualStrings("A\n", ra.stdout);
+    try std.testing.expectEqualStrings("B\n", rb.stdout);
 }
 
 test "pipeline: M3-4 --coverage dump + append merge" {

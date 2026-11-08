@@ -15,6 +15,7 @@
 //!   并存验证见 `tests/http/coexist_main.z`；
 //! * TLS/HTTP2/WebSocket/FastCGI/异步运行时 = M3；本层仅演示正确性/背压/超时/优雅关闭。
 
+import std.obs_rt;
 import std.text;
 
 /// HTTP 服务端错误集（具体错误集；M2-1 要求变体名全局唯一）。
@@ -261,19 +262,36 @@ pub fn serve(addr: str, workers: usize, handler: fn (&Request, &mut Response) ->
 }
 
 // ---------------------------------------------------------------------------
-// Router（固定容量：8 路由 + 4 中间件；静态路径 + 末尾单段 :name）
+// Router（§10.5.3：静态精确哈希 O(1) + 分段参数匹配 O(段数≤8)；容量 64 路由 + 4 中间件）
 // ---------------------------------------------------------------------------
 
-/// 路由条目。
+pub const ROUTER_MAX_ROUTES: usize = 64;
+pub const ROUTER_HASH_CAP: usize = 256;
+pub const ROUTER_MAX_SEGS: usize = 8;
+
+/// 路由条目（`ppos=-1` 为静态路由；否则为 `:param` 所在段下标）。
 pub struct Route {
     method: str
     pattern: str
     handler: fn (&Request, &mut Response) -> void
+    nseg: usize
+    ppos: i64
+    prefix_hash: u64
+    suffix_hash: u64
+    param_name: str
 }
 
-/// 路径匹配结果（静态命中 ok=true 且 name/value 为空；带参数命中时填充 name/value）。
-struct RouteMatch {
-    ok: bool
+/// 路径分段（最多 8 段；空段被跳过）。
+struct RouteSegs {
+    starts: [8]usize
+    lens: [8]usize
+    n: usize
+}
+
+/// 路由查找结果（idx<0 且 path_matched=true 表示 405；否则 404）。
+struct RouteHit {
+    idx: i64
+    path_matched: bool
     name: str
     value: str
 }
@@ -287,68 +305,140 @@ fn mw_placeholder(req: &Request, res: &mut Response) -> bool {
     return true;
 }
 
-/// 匹配单个路由模式：静态路径或**末尾单段** `:name`（M2 限制）。
-fn match_route(pattern: str, path: str) -> RouteMatch {
-    let colon = text.find(pattern, ":");
-    if (colon) |pos| {
-        let pn = @len(pattern);
-        let pathn = @len(path);
-        if (pos + 1 >= pn or pathn < pos) {
-            return RouteMatch { ok: false, name: "", value: "" };
+const ROUTE_HASH_SEED32: u32 = 2166136261;
+const ROUTE_HASH_PRIME32: u32 = 16777619;
+
+fn route_hash_bytes(h0: u32, s: str) -> u32 {
+    var h: u32 = h0;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        h = ((((h ^ (s[i] as u32)) as u64) * (ROUTE_HASH_PRIME32 as u64)) & 0xFFFFFFFF) as u32;
+        i += 1;
+    }
+    return h;
+}
+
+fn route_hash_mix32(a: u32, b: u32) -> u32 {
+    let v = (((a as u64) * (ROUTE_HASH_PRIME32 as u64)) + (b as u64)) & 0xFFFFFFFF;
+    return v as u32;
+}
+
+fn route_split(s: str) -> RouteSegs {
+    var starts: [8]usize = [8]usize{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    var lens: [8]usize = [8]usize{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    var n: usize = 0;
+    var i: usize = 0;
+    if (@len(s) > 0 and s[0] == 47) {
+        i = 1;
+    }
+    var start = i;
+    while (i <= @len(s) and n < 8) {
+        if (i == @len(s) or s[i] == 47) {
+            if (i > start) {
+                starts[n] = start;
+                lens[n] = i - start;
+                n += 1;
+            }
+            start = i + 1;
         }
-        let prefix = pattern[0..pos];
-        let pname = pattern[pos + 1..pn];
-        if (text.find(pname, "/")) |_| {
-            // M2 只支持末尾参数段；中间/多段参数不支持。
-            return RouteMatch { ok: false, name: "", value: "" };
+        i += 1;
+    }
+    return RouteSegs { starts: starts, lens: lens, n: n };
+}
+
+fn route_seg(s: str, starts: [8]usize, lens: [8]usize, i: usize) -> str {
+    return s[starts[i]..starts[i] + lens[i]];
+}
+
+fn route_hash_segs(s: str, segs: RouteSegs, from: usize, to: usize) -> u32 {
+    var h: u32 = ROUTE_HASH_SEED32;
+    var i = from;
+    while (i < to) {
+        h = route_hash_bytes(h, route_seg(s, segs.starts, segs.lens, i));
+        h = route_hash_mix32(h, 47);
+        i += 1;
+    }
+    return h;
+}
+
+fn route_hash_exact(method: str, path: str) -> u64 {
+    let m = route_hash_bytes(ROUTE_HASH_SEED32, method);
+    let p = route_hash_bytes(ROUTE_HASH_SEED32, path);
+    return ((((route_hash_mix32(m, p) as u64) << 32) |(p as u64))| (1 as u64));
+}
+
+fn route_hash_path(path: str) -> u64 {
+    let p = route_hash_bytes(ROUTE_HASH_SEED32, path);
+    return ((p as u64) << 32) |(0x100000000 as u64)| (1 as u64);
+}
+
+fn route_hash_param_method(struct_key: u64, method: str) -> u64 {
+    let m = route_hash_bytes(ROUTE_HASH_SEED32, method) as u64;
+    return ((struct_key ^ (m << 32) ^ m) |(1 as u64));
+}
+
+fn route_hash_param(nseg: usize, ppos: usize, prefix: u32, suffix: u32) -> u64 {
+    let h = route_hash_mix32(prefix, suffix);
+    let tail = (((nseg * 16 + ppos) & 0xFF) as u64)| (1 as u64);
+    return ((h as u64) << 32) |tail;
+}
+
+fn route_table_find(keys: *mut u64, vals: *mut i64, key: u64) -> i64 {
+    var slot = (key % (ROUTER_HASH_CAP as u64)) as usize;
+    var probes: usize = 0;
+    while (probes < ROUTER_HASH_CAP) {
+        let k = *(keys + slot);
+        if (k == 0) {
+            return -1;
         }
-        if (text.starts_with(path, prefix)) {
-        } else {
-            return RouteMatch { ok: false, name: "", value: "" };
+        if (k == key) {
+            return *(vals + slot);
         }
-        let value = path[pos..pathn];
-        if (@len(value) == 0) {
-            return RouteMatch { ok: false, name: "", value: "" };
+        slot = (slot + 1) % ROUTER_HASH_CAP;
+        probes += 1;
+    }
+    return -1;
+}
+
+fn route_table_insert(keys: *mut u64, vals: *mut i64, key: u64, val: i64) -> void {
+    var slot = (key % (ROUTER_HASH_CAP as u64)) as usize;
+    var probes: usize = 0;
+    while (probes < ROUTER_HASH_CAP) {
+        let k = *(keys + slot);
+        if (k == 0) {
+            *(keys + slot) = key;
+            * (vals + slot) = val;
+            return;
         }
-        if (text.find(value, "/")) |_| {
-            return RouteMatch { ok: false, name: "", value: "" };
+        if (k == key) {
+            return;
         }
-        return RouteMatch { ok: true, name: pname, value: value };
-    } else {
-        return RouteMatch { ok: text.eql(pattern, path), name: "", value: "" };
+        slot = (slot + 1) % ROUTER_HASH_CAP;
+        probes += 1;
     }
 }
 
-/// 固定容量路由器（M2：8 静态/单参数路由 + 4 中间件）。
-///
-/// 注：M2 codegen 对“类数组字段的索引赋值”有缺口（写入副本），因此这里用
-/// 并列标量字段 + if 链保存路由/中间件（语义相同，固定容量 8 + 4）。
+fn route_table_clear(keys: *mut u64, vals: *mut i64) -> void {
+    var i: usize = 0;
+    while (i < ROUTER_HASH_CAP) {
+        *(keys + i) = 0;
+        * (vals + i) = -1;
+        i += 1;
+    }
+}
+
+/// 哈希 + 分段路由器（动态分配一次；容量 64 路由 + 4 中间件）。
 pub class Router {
+    routes: *mut Route
     n: usize
-    m0: str
-    m1: str
-    m2: str
-    m3: str
-    m4: str
-    m5: str
-    m6: str
-    m7: str
-    p0: str
-    p1: str
-    p2: str
-    p3: str
-    p4: str
-    p5: str
-    p6: str
-    p7: str
-    h0: fn (&Request, &mut Response) -> void
-    h1: fn (&Request, &mut Response) -> void
-    h2: fn (&Request, &mut Response) -> void
-    h3: fn (&Request, &mut Response) -> void
-    h4: fn (&Request, &mut Response) -> void
-    h5: fn (&Request, &mut Response) -> void
-    h6: fn (&Request, &mut Response) -> void
-    h7: fn (&Request, &mut Response) -> void
+    ekeys: *mut u64
+    evals: *mut i64
+    pkeys: *mut u64
+    pvals: *mut i64
+    qkeys: *mut u64
+    qvals: *mut i64
+    qmkeys: *mut u64
+    qmvals: *mut i64
     w0: fn (&Request, &mut Response) -> bool
     w1: fn (&Request, &mut Response) -> bool
     w2: fn (&Request, &mut Response) -> bool
@@ -357,45 +447,65 @@ pub class Router {
     param_name: str
     param_value: str
 
+    fn route_at(self: &Router, i: usize) -> *mut Route {
+        return self.routes + i;
+    }
+
     /// 注册路由（method 为 "GET"/"POST"/...；"*" 匹配任意方法）。
-    /// 返回 false 表示容量已满。
+    /// 容量满/模式非法（多个 `:param`、非段首 ':'）返回 false。
     pub fn add(self: &mut Router, method: str, pattern: str, handler: fn (&Request, &mut Response) -> void) -> bool {
-        if (self.n == 0) {
-            self.m0 = method;
-            self.p0 = pattern;
-            self.h0 = handler;
-        } else if (self.n == 1) {
-            self.m1 = method;
-            self.p1 = pattern;
-            self.h1 = handler;
-        } else if (self.n == 2) {
-            self.m2 = method;
-            self.p2 = pattern;
-            self.h2 = handler;
-        } else if (self.n == 3) {
-            self.m3 = method;
-            self.p3 = pattern;
-            self.h3 = handler;
-        } else if (self.n == 4) {
-            self.m4 = method;
-            self.p4 = pattern;
-            self.h4 = handler;
-        } else if (self.n == 5) {
-            self.m5 = method;
-            self.p5 = pattern;
-            self.h5 = handler;
-        } else if (self.n == 6) {
-            self.m6 = method;
-            self.p6 = pattern;
-            self.h6 = handler;
-        } else if (self.n == 7) {
-            self.m7 = method;
-            self.p7 = pattern;
-            self.h7 = handler;
-        } else {
+        if (self.routes == ((0 as usize) as *mut Route)) {
             return false;
         }
+        if (self.n >= ROUTER_MAX_ROUTES) {
+            return false;
+        }
+        let segs = route_split(pattern);
+        var ppos: i64 = -1;
+        var pname: str = "";
+        var i: usize = 0;
+        var params: usize = 0;
+        while (i < segs.n) {
+            let seg = route_seg(pattern, segs.starts, segs.lens, i);
+            if (@len(seg) > 0 and seg[0] == 58) {
+                params += 1;
+                ppos = i as i64;
+                pname = seg[1..@len(seg)];
+            }
+            i += 1;
+        }
+        if (params > 1) {
+            return false;
+        }
+        if (params == 1 and @len(pname) == 0) {
+            return false;
+        }
+        var prefix: u32 = 0;
+        var suffix: u32 = 0;
+        if (ppos >= 0) {
+            prefix = route_hash_segs(pattern, segs, 0, ppos as usize);
+            suffix = route_hash_segs(pattern, segs, ppos as usize + 1, segs.n);
+        }
+        let idx = self.n as i64;
+        let r = self.route_at(self.n);
+        (*r).method = method;
+        (*r).pattern = pattern;
+        (*r).handler = handler;
+        (*r).nseg = segs.n;
+        (*r).ppos = ppos;
+        (*r).prefix_hash = prefix as u64;
+        (*r).suffix_hash = suffix as u64;
+        (*r).param_name = pname;
         self.n += 1;
+        if (ppos < 0) {
+            route_table_insert(self.ekeys, self.evals, route_hash_exact(method, pattern), idx);
+            route_table_insert(self.pkeys, self.pvals, route_hash_path(pattern), idx);
+        } else {
+            let qk = route_hash_param(segs.n, ppos as usize, prefix, suffix);
+            route_table_insert(self.qkeys, self.qvals, qk, idx);
+            route_table_insert(self.qmkeys, self.qmvals, route_hash_param_method(qk, method),
+                idx);
+        }
         return true;
     }
 
@@ -429,87 +539,125 @@ pub class Router {
         return null;
     }
 
-    /// 分发请求：方法+路径匹配 → 中间件链 → handler；无路由 404，路径有但方法不符 405。
-    /// 返回 true 表示已匹配并调用 handler（或中间件短路）。
-    pub fn dispatch(self: &mut Router, req: &Request, res: &mut Response) -> bool {
-        let method = req.method();
-        let path = req.path();
-        var path_matched = false;
+    fn route_matches_segments(self: &Router, idx: usize, path: str, segs: RouteSegs, ppos: usize) -> bool {
+        let r = self.route_at(idx);
+        if ((*r).nseg != segs.n) {
+            return false;
+        }
+        if ((*r).ppos != (ppos as i64)) {
+            return false;
+        }
+        let rsegs = route_split((*r).pattern);
         var i: usize = 0;
-        while (i < self.n) {
-            var rm: str = "";
-            var rp: str = "";
-            var rh: fn (&Request, &mut Response) -> void = route_placeholder;
-            if (i == 0) {
-                rm = self.m0;
-                rp = self.p0;
-                rh = self.h0;
-            } else if (i == 1) {
-                rm = self.m1;
-                rp = self.p1;
-                rh = self.h1;
-            } else if (i == 2) {
-                rm = self.m2;
-                rp = self.p2;
-                rh = self.h2;
-            } else if (i == 3) {
-                rm = self.m3;
-                rp = self.p3;
-                rh = self.h3;
-            } else if (i == 4) {
-                rm = self.m4;
-                rp = self.p4;
-                rh = self.h4;
-            } else if (i == 5) {
-                rm = self.m5;
-                rp = self.p5;
-                rh = self.h5;
-            } else if (i == 6) {
-                rm = self.m6;
-                rp = self.p6;
-                rh = self.h6;
-            } else if (i == 7) {
-                rm = self.m7;
-                rp = self.p7;
-                rh = self.h7;
-            }
-            let m = match_route(rp, path);
-            if (m.ok) {
-                path_matched = true;
-                if (text.eql(rm, method) or text.eql(rm, "*")) {
-                    self.param_name = m.name;
-                    self.param_value = m.value;
-                    if (self.mw_n > 0) {
-                        self.set_ctx(req, m.name, m.value);
-                    }
-                    var j: usize = 0;
-                    while (j < self.mw_n) {
-                        var wh: fn (&Request, &mut Response) -> bool = mw_placeholder;
-                        if (j == 0) {
-                            wh = self.w0;
-                        } else if (j == 1) {
-                            wh = self.w1;
-                        } else if (j == 2) {
-                            wh = self.w2;
-                        } else if (j == 3) {
-                            wh = self.w3;
-                        }
-                        let proceed = wh(req, res);
-                        if (proceed) {
-                        } else {
-                            self.clear_ctx(req);
-                            return true;
-                        }
-                        j += 1;
-                    }
-                    rh(req, res);
-                    self.clear_ctx(req);
-                    return true;
+        while (i < segs.n) {
+            if (i == ppos) {
+                if (@len(route_seg(path, segs.starts, segs.lens, i)) == 0) {
+                    return false;
+                }
+            } else {
+                let a = route_seg(path, segs.starts, segs.lens, i);
+                let b = route_seg((*r).pattern, rsegs.starts, rsegs.lens, i);
+                if (text.eql(a, b) == false) {
+                    return false;
                 }
             }
             i += 1;
         }
+        return true;
+    }
+
+    /// 查找路由（不调用 handler）：精确哈希 → 分段参数匹配 → 405/404 判定。
+    fn route_lookup(self: &Router, method: str, path: str) -> RouteHit {
+        let none = RouteHit { idx: -1, path_matched: false, name: "", value: "" };
+        if (self.routes == ((0 as usize) as *mut Route) or self.n == 0) {
+            return none;
+        }
+        let eidx = route_table_find(self.ekeys, self.evals, route_hash_exact(method, path));
+        if (eidx >= 0) {
+            return RouteHit { idx: eidx, path_matched: true, name: "", value: "" };
+        }
+        let pidx = route_table_find(self.pkeys, self.pvals, route_hash_path(path));
+        var path_matched = false;
+        if (pidx >= 0) {
+            path_matched = true;
+        }
+        let segs = route_split(path);
+        if (segs.n > 0 and segs.n <= ROUTER_MAX_SEGS) {
+            var pp: usize = 0;
+            while (pp < segs.n) {
+                let prefix = route_hash_segs(path, segs, 0, pp);
+                let suffix = route_hash_segs(path, segs, pp + 1, segs.n);
+                let qk = route_hash_param(segs.n, pp, prefix, suffix);
+                let qstruct = route_table_find(self.qkeys, self.qvals, qk);
+                let qidx = route_table_find(self.qmkeys, self.qmvals, route_hash_param_method(qk,
+                    method));
+                if (qstruct >= 0 or qidx >= 0) {
+                    path_matched = true;
+                }
+                if (qidx >= 0) {
+                    let ok_seg = self.route_matches_segments(qidx as usize, path, segs, pp);
+                    if (ok_seg) {
+                        let r = self.route_at(qidx as usize);
+                        if (text.eql((*r).method, method) or text.eql((*r).method, "*")) {
+                            let pv = route_seg(path, segs.starts, segs.lens, pp);
+                            return RouteHit {
+                                idx: qidx,
+                                path_matched: true,
+                                name: (*r).param_name,
+                                value: pv
+                            };
+                        }
+                    }
+                }
+                pp += 1;
+            }
+        }
         if (path_matched) {
+            return RouteHit { idx: -1, path_matched: true, name: "", value: "" };
+        }
+        return none;
+    }
+
+    fn run_route(self: &mut Router, req: &Request, res: &mut Response, hit: RouteHit) -> void {
+        let r = self.route_at(hit.idx as usize);
+        self.param_name = hit.name;
+        self.param_value = hit.value;
+        if (self.mw_n > 0) {
+            self.set_ctx(req, hit.name, hit.value);
+        }
+        var j: usize = 0;
+        while (j < self.mw_n) {
+            var wh: fn (&Request, &mut Response) -> bool = mw_placeholder;
+            if (j == 0) {
+                wh = self.w0;
+            } else if (j == 1) {
+                wh = self.w1;
+            } else if (j == 2) {
+                wh = self.w2;
+            } else {
+                wh = self.w3;
+            }
+            let proceed = wh(req, res);
+            if (proceed) {
+            } else {
+                self.clear_ctx(req);
+                return;
+            }
+            j += 1;
+        }
+        (*r).handler(req, res);
+        self.clear_ctx(req);
+    }
+
+    /// 分发请求：方法+路径匹配 → 中间件链 → handler；无路由 404，路径有但方法不符 405。
+    /// 返回 true 表示已匹配并调用 handler（或中间件短路）。
+    pub fn dispatch(self: &mut Router, req: &Request, res: &mut Response) -> bool {
+        let hit = self.route_lookup(req.method(), req.path());
+        if (hit.idx >= 0) {
+            self.run_route(req, res, hit);
+            return true;
+        }
+        if (hit.path_matched) {
             res.status(405);
             res.text("method not allowed");
         } else {
@@ -520,7 +668,7 @@ pub class Router {
     }
 
     fn set_ctx(self: &Router, req: &Request, name: str, value: str) -> void {
-        let raw = @alloc(@sizeOf(ParamCtx)) catch |e| {
+        let raw = @alloc(@sizeOf(ParamCtx)) catch| e | {
             return;
         };
         let ctx: *mut ParamCtx = raw as *mut ParamCtx;
@@ -538,34 +686,95 @@ pub class Router {
     }
 }
 
-/// 创建空路由器（8 路由 + 4 中间件的固定容量）。
+/// 创建空路由器（容量 64 路由 + 4 中间件；表与路由数组堆分配一次）。
+/// 分配失败时返回“空路由器”（add/dispatch 安全退化，不 panic）。
 pub fn new_router() -> Router {
+    let routes_raw = @alloc(ROUTER_MAX_ROUTES * @sizeOf(Route)) catch |e| {
+        return router_empty();
+    };
+    let ekeys_raw = @alloc(ROUTER_HASH_CAP * 8) catch |e| {
+        @free(routes_raw, ROUTER_MAX_ROUTES * @sizeOf(Route));
+        return router_empty();
+    };
+    let evals_raw = @alloc(ROUTER_HASH_CAP * 8) catch |e| {
+        @free(ekeys_raw, ROUTER_HASH_CAP * 8);
+        @free(routes_raw, ROUTER_MAX_ROUTES * @sizeOf(Route));
+        return router_empty();
+    };
+    let pkeys_raw = @alloc(ROUTER_HASH_CAP * 8) catch |e| {
+        @free(evals_raw, ROUTER_HASH_CAP * 8);
+        @free(ekeys_raw, ROUTER_HASH_CAP * 8);
+        @free(routes_raw, ROUTER_MAX_ROUTES * @sizeOf(Route));
+        return router_empty();
+    };
+    let pvals_raw = @alloc(ROUTER_HASH_CAP * 8) catch |e| {
+        @free(pkeys_raw, ROUTER_HASH_CAP * 8);
+        @free(evals_raw, ROUTER_HASH_CAP * 8);
+        @free(ekeys_raw, ROUTER_HASH_CAP * 8);
+        @free(routes_raw, ROUTER_MAX_ROUTES * @sizeOf(Route));
+        return router_empty();
+    };
+    let qkeys_raw = @alloc(ROUTER_HASH_CAP * 8) catch |e| {
+        @free(pvals_raw, ROUTER_HASH_CAP * 8);
+        @free(pkeys_raw, ROUTER_HASH_CAP * 8);
+        @free(evals_raw, ROUTER_HASH_CAP * 8);
+        @free(ekeys_raw, ROUTER_HASH_CAP * 8);
+        @free(routes_raw, ROUTER_MAX_ROUTES * @sizeOf(Route));
+        return router_empty();
+    };
+    let qvals_raw = @alloc(ROUTER_HASH_CAP * 8) catch |e| {
+        @free(qkeys_raw, ROUTER_HASH_CAP * 8);
+        @free(pvals_raw, ROUTER_HASH_CAP * 8);
+        @free(pkeys_raw, ROUTER_HASH_CAP * 8);
+        @free(evals_raw, ROUTER_HASH_CAP * 8);
+        @free(ekeys_raw, ROUTER_HASH_CAP * 8);
+        @free(routes_raw, ROUTER_MAX_ROUTES * @sizeOf(Route));
+        return router_empty();
+    };
+    let qmkeys_raw = @alloc(ROUTER_HASH_CAP * 8) catch |e| {
+        @free(qvals_raw, ROUTER_HASH_CAP * 8);
+        @free(qkeys_raw, ROUTER_HASH_CAP * 8);
+        @free(pvals_raw, ROUTER_HASH_CAP * 8);
+        @free(pkeys_raw, ROUTER_HASH_CAP * 8);
+        @free(evals_raw, ROUTER_HASH_CAP * 8);
+        @free(ekeys_raw, ROUTER_HASH_CAP * 8);
+        @free(routes_raw, ROUTER_MAX_ROUTES * @sizeOf(Route));
+        return router_empty();
+    };
+    let qmvals_raw = @alloc(ROUTER_HASH_CAP * 8) catch |e| {
+        @free(qmkeys_raw, ROUTER_HASH_CAP * 8);
+        @free(qvals_raw, ROUTER_HASH_CAP * 8);
+        @free(qkeys_raw, ROUTER_HASH_CAP * 8);
+        @free(pvals_raw, ROUTER_HASH_CAP * 8);
+        @free(pkeys_raw, ROUTER_HASH_CAP * 8);
+        @free(evals_raw, ROUTER_HASH_CAP * 8);
+        @free(ekeys_raw, ROUTER_HASH_CAP * 8);
+        @free(routes_raw, ROUTER_MAX_ROUTES * @sizeOf(Route));
+        return router_empty();
+    };
+    let ekeys: *mut u64 = ekeys_raw as *mut u64;
+    let evals: *mut i64 = evals_raw as *mut i64;
+    let pkeys: *mut u64 = pkeys_raw as *mut u64;
+    let pvals: *mut i64 = pvals_raw as *mut i64;
+    let qkeys: *mut u64 = qkeys_raw as *mut u64;
+    let qvals: *mut i64 = qvals_raw as *mut i64;
+    let qmkeys: *mut u64 = qmkeys_raw as *mut u64;
+    let qmvals: *mut i64 = qmvals_raw as *mut i64;
+    route_table_clear(ekeys, evals);
+    route_table_clear(pkeys, pvals);
+    route_table_clear(qkeys, qvals);
+    route_table_clear(qmkeys, qmvals);
     return Router {
+        routes: routes_raw as *mut Route,
         n: 0,
-        m0: "",
-        m1: "",
-        m2: "",
-        m3: "",
-        m4: "",
-        m5: "",
-        m6: "",
-        m7: "",
-        p0: "",
-        p1: "",
-        p2: "",
-        p3: "",
-        p4: "",
-        p5: "",
-        p6: "",
-        p7: "",
-        h0: route_placeholder,
-        h1: route_placeholder,
-        h2: route_placeholder,
-        h3: route_placeholder,
-        h4: route_placeholder,
-        h5: route_placeholder,
-        h6: route_placeholder,
-        h7: route_placeholder,
+        ekeys: ekeys,
+        evals: evals,
+        pkeys: pkeys,
+        pvals: pvals,
+        qkeys: qkeys,
+        qvals: qvals,
+        qmkeys: qmkeys,
+        qmvals: qmvals,
         w0: mw_placeholder,
         w1: mw_placeholder,
         w2: mw_placeholder,
@@ -574,4 +783,155 @@ pub fn new_router() -> Router {
         param_name: "",
         param_value: "",
     };
+}
+
+fn router_empty() -> Router {
+    return Router {
+        routes: (0 as usize) as *mut Route,
+        n: 0,
+        ekeys: (0 as usize) as *mut u64,
+        evals: (0 as usize) as *mut i64,
+        pkeys: (0 as usize) as *mut u64,
+        pvals: (0 as usize) as *mut i64,
+        qkeys: (0 as usize) as *mut u64,
+        qvals: (0 as usize) as *mut i64,
+        qmkeys: (0 as usize) as *mut u64,
+        qmvals: (0 as usize) as *mut i64,
+        w0: mw_placeholder,
+        w1: mw_placeholder,
+        w2: mw_placeholder,
+        w3: mw_placeholder,
+        mw_n: 0,
+        param_name: "",
+        param_value: "",
+    };
+}
+
+#[test]
+fn test_router_capacity_64() -> !void {
+    var r = new_router();
+    var i: usize = 0;
+    while (i < ROUTER_MAX_ROUTES) {
+        let path = route_test_path("/r", i);
+        if (r.add("GET", path, route_test_handler) == false) {
+            return error.http_router_test_failed;
+        }
+        i += 1;
+    }
+    if (r.route_count() == ROUTER_MAX_ROUTES) {
+    } else {
+        return error.http_router_test_failed;
+    }
+    if (r.add("GET", "/overflow", route_test_handler)) {
+        return error.http_router_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_router_static_param_lookup() -> !void {
+    var r = new_router();
+    if (r.add("GET", "/only", route_test_handler) == false) {
+        return error.http_router_test_failed;
+    }
+    if (r.add("GET", "/users/:id", route_test_handler) == false) {
+        return error.http_router_test_failed;
+    }
+    if (r.add("POST", "/users/:id", route_test_handler) == false) {
+        return error.http_router_test_failed;
+    }
+    let exact = r.route_lookup("GET", "/only");
+    if (exact.idx >= 0 and text.eql(exact.name, "")) {
+    } else {
+        return error.http_router_test_failed;
+    }
+    let param = r.route_lookup("GET", "/users/42");
+    if (param.idx >= 0 and text.eql(param.name, "id") and text.eql(param.value, "42")) {
+    } else {
+        return error.http_router_test_failed;
+    }
+    let post = r.route_lookup("POST", "/users/7");
+    if (post.idx >= 0 and text.eql(post.value, "7")) {
+    } else {
+        return error.http_router_test_failed;
+    }
+    let m405 = r.route_lookup("POST", "/only");
+    if (m405.idx < 0 and m405.path_matched) {
+    } else {
+        return error.http_router_test_failed;
+    }
+    let m404 = r.route_lookup("GET", "/nope");
+    if (m404.idx < 0 and m404.path_matched == false) {
+    } else {
+        return error.http_router_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_router_fixed_segment_and_middleware() -> !void {
+    var r = new_router();
+    if (r.add("GET", "/a/b/:name", route_test_handler) == false) {
+        return error.http_router_test_failed;
+    }
+    let hit = r.route_lookup("GET", "/a/b/z");
+    if (hit.idx >= 0 and text.eql(hit.name, "name") and text.eql(hit.value, "z")) {
+    } else {
+        return error.http_router_test_failed;
+    }
+    let miss = r.route_lookup("GET", "/a/x/z");
+    if (miss.idx < 0 and miss.path_matched == false) {
+    } else {
+        return error.http_router_test_failed;
+    }
+    // 多个 :param 不支持（add 返回 false）
+    if (r.add("GET", "/a/:x/:y", route_test_handler)) {
+        return error.http_router_test_failed;
+    }
+    var mw: usize = 0;
+    while (mw < 4) {
+        if (r.use(route_test_mw) == false) {
+            return error.http_router_test_failed;
+        }
+        mw += 1;
+    }
+    if (r.use(route_test_mw)) {
+        return error.http_router_test_failed;
+    }
+    return;
+}
+
+fn route_test_handler(req: &Request, res: &mut Response) -> void {
+    res.status(200);
+}
+
+fn route_test_mw(req: &Request, res: &mut Response) -> bool {
+    return true;
+}
+
+fn route_test_path(prefix: str, i: usize) -> str {
+    var buf: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var p: usize = 0;
+    var k: usize = 0;
+    while (k < @len(prefix)) {
+        buf[p] = prefix[k];
+        p += 1;
+        k += 1;
+    }
+    if (i >= 10) {
+        buf[p] = 48 + ((i / 10) % 10) as u8;
+        p += 1;
+    }
+    buf[p] = 48 + (i % 10) as u8;
+    p += 1;
+    let raw = @alloc(p + 1) catch |e| {
+        return prefix;
+    };
+    var dst: *mut u8 = raw as *mut u8;
+    var j: usize = 0;
+    while (j < p) {
+        *(dst + j) = buf[j];
+        j += 1;
+    }
+    return obs_rt.zrt_str_make(dst, p);
 }

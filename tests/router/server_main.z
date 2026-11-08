@@ -1,0 +1,163 @@
+#![unsafe]
+
+module main;
+
+import std.http;
+import std.io;
+import std.obs_rt;
+import std.process;
+import std.text;
+
+// M3-8 路由器 e2e：50 静态路由 + 分段参数 + 中间件 + 404/405。
+//   GET /r/<0..49>      → echo path（验证哈希精确命中）
+//   GET /users/:id      → echo id（验证分段参数）
+//   GET /files/:name/meta → echo name（参数在中间段）
+//   GET /blocked        → 中间件短路 403
+//   POST /r/0 → 405；GET /nope → 404
+
+fn echo_path(req: &Request, res: &mut Response) -> void {
+    res.status(200);
+    res.header("Content-Type", "text/plain");
+    res.text(req.path());
+}
+
+fn echo_id(req: &Request, res: &mut Response) -> void {
+    res.status(200);
+    res.header("Content-Type", "text/plain");
+    if (req.param("id")) |v| {
+        res.text(v);
+    } else {
+        res.text("no-param");
+    }
+}
+
+fn echo_name(req: &Request, res: &mut Response) -> void {
+    res.status(200);
+    res.header("Content-Type", "text/plain");
+    if (req.param("name")) |v| {
+        res.text(v);
+    } else {
+        res.text("no-param");
+    }
+}
+
+fn blocked_handler(req: &Request, res: &mut Response) -> void {
+    res.status(200);
+    res.text("should-not-run");
+}
+
+fn mw_header(req: &Request, res: &mut Response) -> bool {
+    res.header("X-MW", "1");
+    if (text.eql(req.path(), "/blocked")) {
+        res.status(403);
+        res.text("blocked by middleware");
+        return false;
+    }
+    return true;
+}
+
+fn build_path(prefix: str, i: usize) -> str {
+    var buf: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var p: usize = 0;
+    var k: usize = 0;
+    while (k < @len(prefix)) {
+        buf[p] = prefix[k];
+        p += 1;
+        k += 1;
+    }
+    if (i >= 10) {
+        buf[p] = 48 + ((i / 10) % 10) as u8;
+        p += 1;
+    }
+    buf[p] = 48 + (i % 10) as u8;
+    p += 1;
+    let raw = @alloc(p + 1) catch |e| {
+        return prefix;
+    };
+    var dst: *mut u8 = raw as *mut u8;
+    var j: usize = 0;
+    while (j < p) {
+        *(dst + j) = buf[j];
+        j += 1;
+    }
+    return obs_rt.zrt_str_make(dst, p);
+}
+
+fn handle(req: &Request, res: &mut Response) -> void {
+    var r = new_router();
+    var i: usize = 0;
+    while (i < 50) {
+        let path = build_path("/r/", i);
+        if (r.add("GET", path, echo_path) == false) {
+            res.status(500);
+            res.text("add failed");
+            return;
+        }
+        i += 1;
+    }
+    if (r.add("GET", "/users/:id", echo_id) == false) {
+        res.status(500);
+        res.text("add param failed");
+        return;
+    }
+    if (r.add("GET", "/files/:name/meta", echo_name) == false) {
+        res.status(500);
+        res.text("add param2 failed");
+        return;
+    }
+    if (r.add("GET", "/blocked", blocked_handler) == false) {
+        res.status(500);
+        res.text("add blocked failed");
+        return;
+    }
+    let _ = r.use(mw_header);
+    r.dispatch(req, res);
+}
+
+fn main() -> !void {
+    var srv = new_server("127.0.0.1:0", 4, 64) catch |e| {
+        io.eprintln("router server failed");
+        return;
+    };
+    io.print("PORT=");
+    io.print_int(srv.port() as i64);
+    io.newline();
+    io.flush();
+    srv.run(handle) catch |e| {
+        io.eprintln("router server run failed");
+    };
+    srv.free();
+}

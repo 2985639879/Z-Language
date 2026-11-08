@@ -47,6 +47,9 @@ const usage_text =
     \\      --fuzz              only run #[fuzz] functions (256 random inputs)
     \\      --diff              only run #[diff_test] functions (vs foo_ref)
     \\      --seed <N>          deterministic PRNG seed for fuzz/diff
+    \\      --parallel          build and run test files in parallel
+    \\      --jobs <N>          parallel worker count (default cpu cores, max 8)
+    \\      --fail-fast         stop launching new files after the first failure
     \\    z bench [opts] [path] run #[bench] functions (same opts as z test)
     \\    fmt [--check] [path]  format .z/.zui sources
     \\    lint [path]           static analysis (nesting, error handling, ...)
@@ -70,6 +73,7 @@ const usage_text =
     \\    --coverage            function-level coverage instrumentation (build/test)
     \\    --edition <e>         language edition override (z2026|z2028)
     \\    -g, --debug-info      emit DWARF v5 debug info (release builds)
+    \\    --target <triple>     platform-check target (x86_64-linux-musl|x86_64-linux-gnu|aarch64-linux-musl)
     \\
 ;
 
@@ -128,16 +132,48 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
     }
 
     if (std.mem.eql(u8, cmd, "check")) {
-        if (rest.len < 1) {
+        var input: ?[]const u8 = null;
+        var check_target: ?[]const u8 = null;
+        var ci: usize = 0;
+        while (ci < rest.len) : (ci += 1) {
+            const a = rest[ci];
+            if (std.mem.eql(u8, a, "--target")) {
+                ci += 1;
+                if (ci >= rest.len) {
+                    try stderr.writeAll("z check: --target requires a triple (x86_64-linux-musl|x86_64-linux-gnu|aarch64-linux-musl)\n");
+                    return 2;
+                }
+                if (!isKnownTarget(rest[ci])) {
+                    try stderr.print("z check: unknown target '{s}' (known: x86_64-linux-musl, x86_64-linux-gnu, aarch64-linux-musl)\n", .{rest[ci]});
+                    return 2;
+                }
+                check_target = rest[ci];
+            } else if (a.len > 0 and a[0] == '-') {
+                try stderr.print("z check: unknown option '{s}'\n", .{a});
+                return 2;
+            } else if (input == null) {
+                input = a;
+            } else {
+                try stderr.print("z check: unexpected argument '{s}'\n", .{a});
+                return 2;
+            }
+        }
+        const check_input = input orelse {
             try stderr.writeAll("z check: missing input file\n");
             return 2;
-        }
-        pipeline.check(alloc, rest[0]) catch |e| {
+        };
+        // §7.4.2 platform-check matrix: the target triple is validated above;
+        // type checking is platform-independent in the current C99 backend.
+        pipeline.check(alloc, check_input) catch |e| {
             if (e == error.CompileFailed) return 1;
             try stderr.print("z check: {s}\n", .{@errorName(e)});
             return 2;
         };
-        try stdout.print("check: ok ({s})\n", .{rest[0]});
+        if (check_target) |t| {
+            try stdout.print("check: ok ({s}) [target {s}]\n", .{ check_input, t });
+        } else {
+            try stdout.print("check: ok ({s})\n", .{check_input});
+        }
         return 0;
     }
 
@@ -272,11 +308,29 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
         var diff = false;
         var seed: u64 = 0;
         var coverage_on = false;
+        var parallel_on = false;
+        var fail_fast = false;
+        var jobs: u32 = 0;
+        var positionals = std.ArrayList([]const u8).init(alloc);
         var ai: usize = 0;
         while (ai < rest.len) : (ai += 1) {
             const a = rest[ai];
             if (std.mem.eql(u8, a, "--bench")) {
                 bench = true;
+            } else if (std.mem.eql(u8, a, "--parallel")) {
+                parallel_on = true;
+            } else if (std.mem.eql(u8, a, "--fail-fast")) {
+                fail_fast = true;
+            } else if (std.mem.eql(u8, a, "--jobs")) {
+                ai += 1;
+                if (ai >= rest.len) {
+                    try stderr.writeAll("z test: --jobs requires a number\n");
+                    return 2;
+                }
+                jobs = std.fmt.parseInt(u32, rest[ai], 10) catch {
+                    try stderr.print("z test: invalid --jobs value '{s}'\n", .{rest[ai]});
+                    return 2;
+                };
             } else if (std.mem.eql(u8, a, "--coverage")) {
                 coverage_on = true;
             } else if (std.mem.eql(u8, a, "--edition")) {
@@ -324,10 +378,28 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                 try stderr.print("z test: unknown option '{s}'\n", .{a});
                 return 2;
             } else {
-                target = a;
+                try positionals.append(a);
             }
         }
-        return cmdTest(alloc, target, .{ .filter = filter, .bench = bench, .iters = iters, .fuzz = fuzz, .diff = diff, .seed = seed, .coverage = coverage_on }, stdout, stderr);
+        if (positionals.items.len > 0) {
+            target = positionals.items[0];
+            if (positionals.items.len > 1) {
+                return cmdTest(alloc, target, .{
+                    .filter = filter,
+                    .bench = bench,
+                    .iters = iters,
+                    .fuzz = fuzz,
+                    .diff = diff,
+                    .seed = seed,
+                    .coverage = coverage_on,
+                    .parallel = parallel_on,
+                    .jobs = jobs,
+                    .fail_fast = fail_fast,
+                    .extra_targets = positionals.items[1..],
+                }, stdout, stderr);
+            }
+        }
+        return cmdTest(alloc, target, .{ .filter = filter, .bench = bench, .iters = iters, .fuzz = fuzz, .diff = diff, .seed = seed, .coverage = coverage_on, .parallel = parallel_on, .jobs = jobs, .fail_fast = fail_fast }, stdout, stderr);
     }
 
     if (std.mem.eql(u8, cmd, "bench")) {
@@ -541,6 +613,16 @@ fn readGitCommit(alloc: std.mem.Allocator) ![]const u8 {
     return error.NotFound;
 }
 
+/// §7.4.2: known target triples for the platform-check matrix (`z check --target`).
+const known_targets = [_][]const u8{ "x86_64-linux-musl", "x86_64-linux-gnu", "aarch64-linux-musl" };
+
+fn isKnownTarget(t: []const u8) bool {
+    for (known_targets) |k| {
+        if (std.mem.eql(u8, k, t)) return true;
+    }
+    return false;
+}
+
 fn collectSourceFiles(alloc: std.mem.Allocator, path: []const u8, out: *std.ArrayList([]const u8)) !void {
     const stat = std.fs.cwd().statFile(path) catch {
         return;
@@ -598,7 +680,133 @@ const TestOpts = struct {
     diff: bool = false,
     seed: u64 = 0,
     coverage: bool = false,
+    parallel: bool = false,
+    jobs: u32 = 0,
+    fail_fast: bool = false,
+    extra_targets: []const []const u8 = &.{},
 };
+
+const ParallelResult = struct {
+    file: []const u8,
+    out: []const u8,
+    err: []const u8,
+    rc: u8,
+    build_failed: bool,
+};
+
+fn sanitizeBuildDir(alloc: std.mem.Allocator, file: []const u8) ![]const u8 {
+    var out = std.ArrayList(u8).init(alloc);
+    try out.appendSlice("build/test/");
+    for (file) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_') {
+            try out.append(c);
+        } else {
+            try out.append('_');
+        }
+    }
+    return out.toOwnedSlice();
+}
+
+fn cmdTestParallel(
+    alloc: std.mem.Allocator,
+    files: []const []const u8,
+    opts: TestOpts,
+    stdout: anytype,
+    stderr: anytype,
+) !u8 {
+    _ = alloc;
+    const pa = std.heap.page_allocator;
+    const results = try pa.alloc(ParallelResult, files.len);
+    var next = std.atomic.Value(usize).init(0);
+    var stop = std.atomic.Value(bool).init(false);
+    const jobs = @min(if (opts.jobs == 0) @as(u32, @intCast(std.Thread.getCpuCount() catch 4)) else opts.jobs, 8);
+    const Worker = struct {
+        fn run(
+            idx: *std.atomic.Value(usize),
+            stop_flag: *std.atomic.Value(bool),
+            fs: []const []const u8,
+            res: []ParallelResult,
+            o: TestOpts,
+        ) void {
+            while (true) {
+                if (stop_flag.load(.acquire)) return;
+                const i = idx.fetchAdd(1, .monotonic);
+                if (i >= fs.len) return;
+                const f = fs[i];
+                var bdir = sanitizeBuildDir(pa, f) catch {
+                    res[i] = .{ .file = f, .out = "", .err = "out of memory\n", .rc = 2, .build_failed = true };
+                    continue;
+                };
+                const bin = pipeline.build(pa, .{
+                    .input = f,
+                    .optimize = .Debug,
+                    .test_mode = true,
+                    .test_filter = o.filter,
+                    .test_bench = o.bench,
+                    .test_iters = o.iters,
+                    .test_fuzz = o.fuzz,
+                    .test_diff = o.diff,
+                    .test_seed = o.seed,
+                    .coverage = o.coverage,
+                    .build_dir = bdir,
+                }) catch |e| {
+                    res[i] = .{
+                        .file = f,
+                        .out = "",
+                        .err = std.fmt.allocPrint(pa, "z test: {s}: {s}\n", .{ f, @errorName(e) }) catch "z test: build error\n",
+                        .rc = 1,
+                        .build_failed = e == error.CompileFailed,
+                    };
+                    if (o.fail_fast) stop_flag.store(true, .release);
+                    continue;
+                };
+                bdir = "";
+                const child_res = std.process.Child.run(.{
+                    .allocator = pa,
+                    .argv = &.{bin},
+                    .max_output_bytes = 64 * 1024 * 1024,
+                }) catch {
+                    res[i] = .{ .file = f, .out = "", .err = "z test: could not execute test binary\n", .rc = 1, .build_failed = false };
+                    continue;
+                };
+                const rc: u8 = switch (child_res.term) {
+                    .Exited => |c| @intCast(c),
+                    else => 1,
+                };
+                res[i] = .{ .file = f, .out = child_res.stdout, .err = child_res.stderr, .rc = rc, .build_failed = false };
+                if (rc != 0 and o.fail_fast) stop_flag.store(true, .release);
+            }
+        }
+    };
+    var threads: [8]std.Thread = undefined;
+    var launched: usize = 0;
+    const n_jobs: usize = @max(1, @min(@as(usize, jobs), files.len));
+    while (launched < n_jobs) : (launched += 1) {
+        threads[launched] = try std.Thread.spawn(.{}, Worker.run, .{ &next, &stop, files, results, opts });
+    }
+    for (threads[0..launched]) |t| t.join();
+    var passed: usize = 0;
+    var failed: usize = 0;
+    for (results) |r| {
+        try stdout.writeAll(r.out);
+        try stderr.writeAll(r.err);
+        if (r.rc == 0 and !r.build_failed) {
+            passed += 1;
+            if (!opts.bench) try stdout.print("ok   {s}\n", .{r.file});
+        } else {
+            failed += 1;
+            try stdout.print("FAIL {s} (exit {d})\n", .{ r.file, r.rc });
+        }
+    }
+    if (failed == 0) {
+        try stdout.print("{s}: {d} passed\n", .{ if (opts.bench) "bench" else "test", passed });
+        try stdout.print("parallel: jobs={d} files={d}\n", .{ n_jobs, files.len });
+        return 0;
+    }
+    try stdout.print("{s}: {d} passed, {d} failed\n", .{ if (opts.bench) "bench" else "test", passed, failed });
+    try stdout.print("parallel: jobs={d} files={d}\n", .{ n_jobs, files.len });
+    return 1;
+}
 
 fn cmdTest(alloc: std.mem.Allocator, target: []const u8, opts: TestOpts, stdout: anytype, stderr: anytype) !u8 {
     var files = std.ArrayList([]const u8).init(alloc);
@@ -619,6 +827,9 @@ fn cmdTest(alloc: std.mem.Allocator, target: []const u8, opts: TestOpts, stdout:
     } else {
         try files.append(target);
     }
+    for (opts.extra_targets) |extra| {
+        try files.append(extra);
+    }
     if (files.items.len == 0) {
         try stderr.print("z test: no .z files under '{s}'\n", .{target});
         return 2;
@@ -629,6 +840,9 @@ fn cmdTest(alloc: std.mem.Allocator, target: []const u8, opts: TestOpts, stdout:
         }
     }.lt);
 
+    if (opts.parallel and files.items.len > 1) {
+        return cmdTestParallel(alloc, files.items, opts, stdout, stderr);
+    }
     var failed: usize = 0;
     var passed: usize = 0;
     for (files.items) |f| {

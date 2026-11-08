@@ -128,6 +128,12 @@ jobs:
       - name: High-concurrency latency gate (§10.6, loopback)
         run: python3 benchmarks/http/gate.py
 
+      - name: Router algorithm end-to-end (§10.5.3, loopback)
+        run: bash tests/router/run.sh
+
+      - name: Platform check matrix (§7.4.2)
+        run: bash tools/check_platform_matrix.sh --quick
+
       - name: Algorithm registry gate (§19.2.4)
         run: bash tools/check_algorithm_registry.sh
 

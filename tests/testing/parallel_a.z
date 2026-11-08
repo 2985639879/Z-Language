@@ -1,0 +1,8 @@
+module main;
+
+import std.io;
+
+#[test]
+fn parallel_a_test() -> void {
+    io.println("parallel-a-ran");
+}

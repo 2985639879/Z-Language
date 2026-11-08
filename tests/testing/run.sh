@@ -226,6 +226,16 @@ else
 $(tail -8 "$TMP/n.out")"
 fi
 
+
+# ---------------------------------------------------------------------------
+# o. M3-8 并行测试执行（3 pass + 1 fail；jobs=1/4 一致）
+# ---------------------------------------------------------------------------
+if bash tests/testing/parallel.sh >"$TMP/o.out" 2>&1; then
+    ok "o: z test --parallel (3 files pass, fail counted, jobs=1/4 stable)"
+else
+    bad "o: z test --parallel" "$(tail -12 "$TMP/o.out")"
+fi
+
 echo
 echo "testing tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

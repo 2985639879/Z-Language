@@ -38,6 +38,7 @@
 | [0026](rfc-0026-ci-gates-edition-multireactor.md) | CI 门禁补齐（等价/双模式/注册表/Lint/高并发）+ edition + 多 reactor | 已实现 | M3-5 |
 | [0027](rfc-0027-line-coverage-error-lint-stdlib.md) | 行级覆盖率 + §6.6 错误 Lint + SHA-1/Base64/URL/RFC3339 | 已实现 | M3-6 |
 | [0028](rfc-0028-branch-coverage-otlp-logs-lint.md) | 分支覆盖率 + OTLP 日志/文件 sink + L0006 | 已实现 | M3-7 |
+| [0029](rfc-0029-parallel-tests-router-platform.md) | 并行测试 + 哈希/前缀树路由 + 平台矩阵（按需 gap） | 已实现 | M3-8 |
 | 0003 | 错误 payload | 提案（未实现，M3） | — |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。

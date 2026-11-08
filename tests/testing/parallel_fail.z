@@ -1,0 +1,6 @@
+module main;
+
+#[test]
+fn parallel_fail_test() -> !void {
+    return error.expected_parallel_failure;
+}
