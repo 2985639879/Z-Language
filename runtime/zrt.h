@@ -228,6 +228,7 @@ uint32_t zrt_error_code(const char *name); /* 0 (ok) if absent             */
 #define ZRT_ERR_HTTP_ADDR ((uint32_t)0xFFFF0009u)    /* bad host:port / bind      */
 #define ZRT_ERR_HTTP_START ((uint32_t)0xFFFF000Au)   /* run() already running     */
 #define ZRT_ERR_HTTP_STOPPED ((uint32_t)0xFFFF000Bu) /* server already stopped    */
+#define ZRT_ERR_HTTP_BACKPRESSURE ((uint32_t)0xFFFF000Cu) /* stream write over limit */
 
 /* File-I/O result codes (RFC-0014, M2-13). The zrt_file_* functions return
  * `int64_t`: >= 0 is a byte count/size, a negative value is one of these codes.
@@ -596,7 +597,18 @@ uint64_t zrt_static_slot_set(int32_t slot, uint64_t value);
 typedef int (*zrt_http_handler)(uint64_t req, uint64_t res, uint8_t *user);
 
 /* Create + bind + listen. `addr` is "host:port" (port may be 0). Returns 0
- * when the address is invalid or bind/listen fails. */
+ * when the address is invalid or bind/listen fails.
+ *
+ * M3-3 environment overrides (read here; precedence env > argument > default):
+ *   - ZRT_HTTP_WORKERS    handler worker threads (argument `workers`, default 4,
+ *                         clamped to 1..64);
+ *   - ZRT_HTTP_MAX_CONNS  live-connection limit of the epoll reactor
+ *                         (default 4096; extra accepted connections get 503);
+ *   - ZRT_HTTP_IDLE_MS    idle keep-alive timeout in milliseconds (default
+ *                         5000, clamped to 100..600000).
+ * Invalid/empty values are ignored. The reactor also bounds per-connection
+ * pending response bytes to 8 MiB (ZRT_HTTP_PENDING_MAX); waiting responses
+ * are drained with EPOLLOUT so slow clients no longer occupy a worker. */
 uint64_t zrt_http_server_new(zstr addr, size_t workers, size_t queue_cap);
 /* Blocking serve loop; see the handler contract above. */
 int zrt_http_server_run(uint64_t srv, zrt_http_handler handler, uint8_t *user);
@@ -642,6 +654,25 @@ int zrt_http_res_header(uint64_t res, zstr key, zstr value);
 int zrt_http_res_body(uint64_t res, zstr body);
 /* Extra []u8 accessor: copy `len` raw bytes into the response body. */
 int zrt_http_res_body_ptr(uint64_t res, uint8_t *body, size_t len);
+
+/* Minimal streaming response API (M3-3, §15.2.5; stdlib wraps it later).
+ *
+ * NOTE: this is a bounded *accumulating* implementation, not true chunked
+ * streaming (documented M3-3 simplification): the response body is accumulated
+ * in memory (ZRT_HTTP_STREAM_MAX_BYTES = 1 MiB) and then written by the normal
+ * response path with Content-Length. `stream_write` never blocks; when the
+ * accumulated body would exceed 1 MiB it returns ZRT_ERR_HTTP_BACKPRESSURE
+ * (0xFFFF000C) and appends nothing. The regular response setters remain
+ * unchanged; stream_begin replaces status/body and sets Content-Type.
+ *
+ *   begin: 0 | ZRT_ERR_HTTP_INVALID (bad handle/status)
+ *   write: 0 | ZRT_ERR_HTTP_INVALID | ZRT_ERR_HTTP_BACKPRESSURE (limit)
+ *   end:   0 | ZRT_ERR_HTTP_INVALID (not streaming)
+ */
+#define ZRT_HTTP_STREAM_MAX_BYTES ((size_t)1024u * 1024u)
+int32_t zrt_http_res_stream_begin(uint64_t res, int32_t status, zstr content_type);
+int32_t zrt_http_res_stream_write(uint64_t res, zstr data);
+int32_t zrt_http_res_stream_end(uint64_t res);
 
 
 

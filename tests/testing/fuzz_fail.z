@@ -1,0 +1,8 @@
+module main;
+
+// M3-3 负向 e2e：fuzz 内 panic 必须被捕获（fork 子进程），打印最小失败输入并 exit 1。
+
+#[fuzz]
+fn fuzz_always_panics(x: i64) -> void {
+    @panic("intentional fuzz panic");
+}

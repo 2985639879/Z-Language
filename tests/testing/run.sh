@@ -184,6 +184,48 @@ $(tail -8 "$TMP/k1.out")"
     restore_snapshots
 fi
 
+
+# ---------------------------------------------------------------------------
+# l-n. M3-3 fuzz / diff_test / fixture hooks（§19.1）
+# ---------------------------------------------------------------------------
+"$Z" test tests/testing/fuzz_diff.z >"$TMP/l.out" 2>"$TMP/l.err"
+l_rc=$?
+if [ "$l_rc" -eq 0 ] && grep -q "test: 5 passed, 0 failed, 0 skipped" "$TMP/l.out" &&
+    grep -q "ok   fuzz_ok_add (fuzz)" "$TMP/l.out" &&
+    grep -q "ok   fuzz_ok_str (fuzz)" "$TMP/l.out" &&
+    grep -q "ok   diff_id (diff)" "$TMP/l.out" &&
+    grep -q "ok   diff_str (diff)" "$TMP/l.out" &&
+    grep -q "fixture:before_all" "$TMP/l.out" &&
+    grep -q "fixture:after_all" "$TMP/l.out" &&
+    [ "$(grep -c 'fixture:before_each' "$TMP/l.out")" -eq 5 ]; then
+    ok "l: fuzz/diff/fixture hooks pass (5 passed, before/after each)"
+else
+    bad "l: fuzz/diff/fixture" "rc=$l_rc
+$(tail -12 "$TMP/l.out")"
+fi
+
+"$Z" test tests/testing/fuzz_fail.z >"$TMP/m.out" 2>"$TMP/m.err"
+m_rc=$?
+if [ "$m_rc" -eq 1 ] && grep -q "FAIL fuzz_always_panics (fuzz input: x=" "$TMP/m.out" &&
+    grep -q "seed=0" "$TMP/m.out" && grep -q "iter=0" "$TMP/m.out" &&
+    grep -q "test: 0 passed, 1 failed" "$TMP/m.out"; then
+    ok "m: failing fuzz -> exit 1 + minimal input (seed/iter)"
+else
+    bad "m: failing fuzz" "rc=$m_rc
+$(tail -8 "$TMP/m.out")"
+fi
+
+"$Z" test tests/testing/diff_fail.z >"$TMP/n.out" 2>"$TMP/n.err"
+n_rc=$?
+if [ "$n_rc" -eq 1 ] && grep -q "FAIL diff_bad (diff input: x=" "$TMP/n.out" &&
+    grep -q "expected=" "$TMP/n.out" && grep -q "actual=" "$TMP/n.out" &&
+    grep -q "test: 0 passed, 1 failed" "$TMP/n.out"; then
+    ok "n: diff mismatch -> exit 1 + input/expected/actual"
+else
+    bad "n: diff mismatch" "rc=$n_rc
+$(tail -8 "$TMP/n.out")"
+fi
+
 echo
 echo "testing tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

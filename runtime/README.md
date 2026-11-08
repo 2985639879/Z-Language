@@ -35,6 +35,11 @@ zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_http_epoll.c -I runtime -o /tmp/zrt_http_epoll_test && /tmp/zrt_http_epoll_test
 # -> zrt http epoll tests: 36 checks, 0 failures
 
+# M3-3 self-test (pending EPOLLOUT responses, env params, stream API):
+zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
+    runtime/test_zrt_http_epoll2.c -I runtime -o /tmp/zrt_http_epoll2_test && /tmp/zrt_http_epoll2_test
+# -> zrt http epoll2 tests: 52 checks, 0 failures
+
 # TCP client self-test (M2-21; loopback listener/echo, refused/EOF/timeout):
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_net.c -I runtime -o /tmp/zrt_net_test && /tmp/zrt_net_test
@@ -366,9 +371,9 @@ a plain C function pointer (`Z` `fn (u64, u64, *mut u8) -> i32`).
 - **Connections**: max 4096 live connections per server (new connections over
   the limit get `503`); per-connection buffers are allocated on demand and
   released when the connection is idle.
-- **Timeouts**: idle keep-alive 5 s; mid-request stall 5 s (`408`); worker
-  response writes use the socket's `SO_SNDTIMEO` = 5 s (a slow client can hold
-  a worker up to 5 s — bounded).
+- **Timeouts**: idle keep-alive 5 s (env-tunable, see M3-3); mid-request
+  stall 5 s (`408`); M3-3 moves response writes to the reactor's EPOLLOUT
+  pending queue, so a slow client no longer holds a worker.
 - **WebSocket**: `zrt_http_req_take_conn` detaches the fd from epoll and
   restores blocking mode before the 101 handshake, so the M2-24 WS API works
   unchanged in reactor mode (covered by `test_zrt_ws.c`).
@@ -381,13 +386,52 @@ a plain C function pointer (`Z` `fn (u64, u64, *mut u8) -> i32`).
   500/500 and 1000/100/1000 client threads × workers 4/32 → 0 fails, p99
   8.6–24.9 ms (M2-27 had 2310/4180/810 failures on the same commands).
 
+### M3-3: non-blocking response queue, parameters and streaming
+
+- **EPOLLOUT pending responses**: a worker serializes the whole response
+  (headers + body, chunked framing included) into a per-connection buffer of at
+  most **8 MiB wire bytes** (`ZRT_HTTP_PENDING_MAX`); the reactor drains it with
+  non-blocking `send` and re-arms `EPOLLOUT` on `EAGAIN`. The worker returns to
+  the pool immediately, so slow readers no longer occupy a worker (the socket
+  `SO_SNDTIMEO` = 5 s is only a fallback). Pending output that cannot drain
+  within 5 s, or a response whose wire size exceeds 8 MiB, closes the
+  connection and bumps `zrt_http_server_errors`.
+- **Parameters** (read in `zrt_http_server_new`, invalid/empty values ignored,
+  precedence env > argument > default):
+  - `ZRT_HTTP_WORKERS` (1..64) overrides the `workers` argument (default 4);
+  - `ZRT_HTTP_MAX_CONNS` (default 4096) — live-connection limit; extra accepted
+    connections receive a minimal `503` and are closed;
+  - `ZRT_HTTP_IDLE_MS` (default 5000, clamped 100..600000) — idle keep-alive
+    timeout; mid-request stalls keep the fixed 5 s `ZRT_EP_READ_DEADLINE_NS`.
+- **Streaming API (minimal, §15.2.5)**: `zrt_http_res_stream_begin(res, status,
+  content_type)`, `zrt_http_res_stream_write(res, data)`,
+  `zrt_http_res_stream_end(res)`. This M3-3 implementation is **bounded
+  accumulation, not true chunked streaming**: chunks are appended in memory up
+  to 1 MiB and the normal response path then sends them with `Content-Length`.
+  `stream_write` never blocks; when the accumulated body would exceed 1 MiB it
+  returns `ZRT_ERR_HTTP_BACKPRESSURE` (`0xFFFF000C`, `zrt_error_name` ->
+  `HttpBackpressure`) and appends nothing. Existing response setters are
+  unchanged.
+- **Validated**: `runtime/test_zrt_http_epoll2.c` — with `workers=1` a slow
+  client that is not reading a 4 MiB response does not delay a second request
+  (served in < 2 s; the 4 MiB body still arrives intact when drained); 1 MiB
+  response intact; 8 MiB body + headers (wire > 8 MiB) closes the connection
+  and increments the error counter; `ZRT_HTTP_MAX_CONNS=2` accepts 2 and
+  rejects the 3rd; `ZRT_HTTP_IDLE_MS=200` closes idle connections;
+  `ZRT_HTTP_WORKERS=1` still serves all requests; stream basic path
+  (`abcdefghi`) and overflow path (507 + `X-Stream-Error: backpressure`).
+  Host + musl-static: 52 checks, 0 failures.
+
 ### Limits
 
 1. Single epoll reactor thread + synchronous handler + fixed worker pool: no
    io_uring, no multi-reactor, no async handler (`std.http` handler stays
    synchronous). Worker response writes are blocking (`SO_SNDTIMEO` 5 s).
-   No TLS/HTTP2 (M3). 10,000 simultaneously live sockets are not claimed; the
-   verified target is 1000 idle keep-alive connections with 0 failures.
+   No TLS/HTTP2 (M3); no io_uring. 10,000 simultaneously live sockets are not
+   claimed; the verified target is 1000 idle keep-alive connections with 0
+   failures. Per-connection pending output is bounded to 8 MiB (memory per
+   slow connection), and the stream API is bounded accumulation (1 MiB), not
+   true chunked streaming.
 2. Idle keep-alive connections are closed after 5 s; graceful stop drains the
    bounded request queue (a slow handler can delay it).
 3. `zrt_http_server_free()` must not race with `run()`; stop first.

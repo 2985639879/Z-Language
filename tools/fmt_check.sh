@@ -1,7 +1,7 @@
 #!/bin/sh
 # fmt_check.sh — CI gate for `z fmt` (§3.1.5, §15 "格式化" gate).
 #
-#   1. `z fmt --check` over every .z / .zui source in the repo tree,
+#   1. `z fmt --check` over every .z / .zui / .ztheme / z.pkg file in the repo tree,
 #   2. two-pass idempotency proof on temporary copies:
 #        format(format(x)) == format(x)   (byte identical)
 #   3. format -> parse gate (task-29): a temporary copy is formatted and then
@@ -26,17 +26,21 @@ fi
 if [ "$#" -gt 0 ]; then
     DIRS="$*"
 else
-    DIRS="examples std gui tools tests benchmarks"
+    DIRS="examples std gui theme tools tests benchmarks"
 fi
 
 FILES=""
 for d in $DIRS; do
     [ -d "$d" ] || continue
-    found=$(find "$d" -type f \( -name '*.z' -o -name '*.zui' \) | LC_ALL=C sort)
+    found=$(find "$d" -type f \( -name '*.z' -o -name '*.zui' -o -name '*.ztheme' \) | LC_ALL=C sort)
     if [ -n "$found" ]; then
         FILES="$FILES $found"
     fi
 done
+# The repository manifest lives at the root, outside the scanned DIRS.
+if [ "$#" -eq 0 ] && [ -f z.pkg ]; then
+    FILES="$FILES z.pkg"
+fi
 if [ -z "${FILES# }" ]; then
     echo "fmt_check: no .z/.zui files under: $DIRS" >&2
     exit 2
@@ -88,6 +92,7 @@ parse_count=0
 for f in $FILES; do
     case "$f" in
         *.zui) continue ;;  # .zui is not a compilation unit for `z check`
+        *.ztheme | z.pkg | */z.pkg) continue ;;  # config formats: canonical+idempotent only
         tests/lint/bad.z)
             # Intentionally non-compiling fixture used to exercise §18 lint rules
             # (the lint gate runs on raw source even when type checking fails).
@@ -126,7 +131,7 @@ for f in $FILES; do
     esac
 done
 if [ "$bad_parse" -ne 0 ]; then
-    echo "fmt_check: $bad_parse/$parse_count .z file(s) failed the format->parse gate" >&2
+    echo "fmt_check: $bad_parse/$parse_count formatted file(s) failed the format->parse gate" >&2
     status=1
 fi
 

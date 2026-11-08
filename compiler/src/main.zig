@@ -42,6 +42,9 @@ const usage_text =
     \\      --bench             run #[bench] functions (timed)
     \\      --filter <substr>   only run functions whose name contains substr
     \\      --iters <N>         bench iterations (default 1000)
+    \\      --fuzz              only run #[fuzz] functions (256 random inputs)
+    \\      --diff              only run #[diff_test] functions (vs foo_ref)
+    \\      --seed <N>          deterministic PRNG seed for fuzz/diff
     \\    z bench [opts] [path] run #[bench] functions (same opts as z test)
     \\    fmt [--check] [path]  format .z/.zui sources
     \\    lint [path]           static analysis (nesting, error handling, ...)
@@ -234,11 +237,28 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
         var filter: ?[]const u8 = null;
         var bench = false;
         var iters: u32 = 1000;
+        var fuzz = false;
+        var diff = false;
+        var seed: u64 = 0;
         var ai: usize = 0;
         while (ai < rest.len) : (ai += 1) {
             const a = rest[ai];
             if (std.mem.eql(u8, a, "--bench")) {
                 bench = true;
+            } else if (std.mem.eql(u8, a, "--fuzz")) {
+                fuzz = true;
+            } else if (std.mem.eql(u8, a, "--diff")) {
+                diff = true;
+            } else if (std.mem.eql(u8, a, "--seed")) {
+                ai += 1;
+                if (ai >= rest.len) {
+                    try stderr.writeAll("z test: --seed requires a number\n");
+                    return 2;
+                }
+                seed = std.fmt.parseInt(u64, rest[ai], 10) catch {
+                    try stderr.print("z test: invalid --seed value '{s}'\n", .{rest[ai]});
+                    return 2;
+                };
             } else if (std.mem.eql(u8, a, "--filter")) {
                 ai += 1;
                 if (ai >= rest.len) {
@@ -263,7 +283,7 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                 target = a;
             }
         }
-        return cmdTest(alloc, target, .{ .filter = filter, .bench = bench, .iters = iters }, stdout, stderr);
+        return cmdTest(alloc, target, .{ .filter = filter, .bench = bench, .iters = iters, .fuzz = fuzz, .diff = diff, .seed = seed }, stdout, stderr);
     }
 
     if (std.mem.eql(u8, cmd, "bench")) {
@@ -431,9 +451,15 @@ fn collectSourceFiles(alloc: std.mem.Allocator, path: []const u8, out: *std.Arra
     defer walker.deinit();
     while (try walker.next()) |entry| {
         if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.path, ".z") and !std.mem.endsWith(u8, entry.path, ".zui")) continue;
+        const is_z = std.mem.endsWith(u8, entry.path, ".z") or std.mem.endsWith(u8, entry.path, ".zui");
+        const is_cfg = std.mem.endsWith(u8, entry.path, ".ztheme") or std.mem.eql(u8, entry.path, "z.pkg");
+        if (!is_z and !is_cfg) continue;
         if (std.mem.startsWith(u8, entry.path, "zig-out") or
             std.mem.startsWith(u8, entry.path, ".zig-cache") or
+            std.mem.startsWith(u8, entry.path, ".cache") or
+            std.mem.startsWith(u8, entry.path, ".toolchain") or
+            std.mem.startsWith(u8, entry.path, ".git") or
+            std.mem.startsWith(u8, entry.path, "tests/tmp") or
             std.mem.startsWith(u8, entry.path, "build/")) continue;
         try out.append(try std.fmt.allocPrint(alloc, "{s}/{s}", .{ path, entry.path }));
     }
@@ -464,6 +490,9 @@ const TestOpts = struct {
     filter: ?[]const u8 = null,
     bench: bool = false,
     iters: u32 = 1000,
+    fuzz: bool = false,
+    diff: bool = false,
+    seed: u64 = 0,
 };
 
 fn cmdTest(alloc: std.mem.Allocator, target: []const u8, opts: TestOpts, stdout: anytype, stderr: anytype) !u8 {
@@ -505,6 +534,9 @@ fn cmdTest(alloc: std.mem.Allocator, target: []const u8, opts: TestOpts, stdout:
             .test_filter = opts.filter,
             .test_bench = opts.bench,
             .test_iters = opts.iters,
+            .test_fuzz = opts.fuzz,
+            .test_diff = opts.diff,
+            .test_seed = opts.seed,
         }) catch |e| {
             if (e != error.CompileFailed) {
                 try stderr.print("z test: {s}: {s}\n", .{ f, @errorName(e) });

@@ -553,6 +553,7 @@ const char *zrt_error_name(uint32_t code) {
     if (code == ZRT_ERR_HTTP_ADDR) return "HttpAddr";
     if (code == ZRT_ERR_HTTP_START) return "HttpStart";
     if (code == ZRT_ERR_HTTP_STOPPED) return "HttpStopped";
+    if (code == ZRT_ERR_HTTP_BACKPRESSURE) return "HttpBackpressure";
     if (code == (uint32_t)ZRT_ERR_FILE_NOTFOUND) return "FileNotFound";
     if (code == (uint32_t)ZRT_ERR_FILE_DENIED) return "FileDenied";
     if (code == (uint32_t)ZRT_ERR_FILE_IO) return "FileIo";
@@ -597,6 +598,7 @@ uint32_t zrt_error_code(const char *name) {
     if (strcmp(name, "HttpAddr") == 0) return ZRT_ERR_HTTP_ADDR;
     if (strcmp(name, "HttpStart") == 0) return ZRT_ERR_HTTP_START;
     if (strcmp(name, "HttpStopped") == 0) return ZRT_ERR_HTTP_STOPPED;
+    if (strcmp(name, "HttpBackpressure") == 0) return ZRT_ERR_HTTP_BACKPRESSURE;
     if (strcmp(name, "FileNotFound") == 0) return (uint32_t)ZRT_ERR_FILE_NOTFOUND;
     if (strcmp(name, "FileDenied") == 0) return (uint32_t)ZRT_ERR_FILE_DENIED;
     if (strcmp(name, "FileIo") == 0) return (uint32_t)ZRT_ERR_FILE_IO;
@@ -1509,6 +1511,12 @@ void zrt_sleep_ns(uint64_t ns) {
 #define ZRT_HTTP_QUEUE_DEFAULT 64u
 #define ZRT_HTTP_QUEUE_MAX 4096u
 #define ZRT_HTTP_ACCEPT_POLL_MS 100
+/* M3-3 parameters (env overrides are read in zrt_http_server_new). */
+#define ZRT_HTTP_MAX_CONNS_DEFAULT 4096
+#define ZRT_HTTP_IDLE_MS_DEFAULT 5000
+#define ZRT_HTTP_PENDING_MAX ((size_t)8u * 1024u * 1024u) /* per-conn out queue */
+#define ZRT_HTTP_ENV_IDLE_MIN_MS 100
+#define ZRT_HTTP_ENV_IDLE_MAX_MS 600000
 #define ZRT_HTTP_BOUND_ADDR_CAP 64u
 
 /* SIGINT/SIGTERM: async-signal-safe flag only; run() polls it. */
@@ -1583,6 +1591,7 @@ typedef struct zrt_http_response {
     size_t body_cap;
     struct zrt_http_request *request; /* set by the connection loop */
     int upgrade_ws;                    /* zrt_http_res_upgrade_ws() was called */
+    int streaming;                     /* zrt_http_res_stream_begin() was called */
 } zrt_http_response;
 
 typedef struct zrt_http_conn {
@@ -1636,6 +1645,9 @@ struct zrt_http_server {
     int ep_queue_head;
     size_t ep_conn_count;
     size_t ep_workers;
+    /* M3-3 parameters (env > new_server arguments > defaults). */
+    int max_conns; /* ZRT_HTTP_MAX_CONNS, default 4096 */
+    int idle_ms;   /* ZRT_HTTP_IDLE_MS, default 5000 */
 };
 
 /* ------------------------------------------------------------------------- */
@@ -1843,6 +1855,22 @@ static int zrt_http_stop_requested(struct zrt_http_server *srv) {
 /* Server lifecycle                                                          */
 /* ------------------------------------------------------------------------- */
 
+/* Small environment-int helper for the HTTP server parameters (M3-3).
+ * Returns `dflt` for unset/empty/invalid values; otherwise the parsed value
+ * clamped to [lo, hi]. */
+static int zrt_http_env_int(const char *name, int dflt, int lo, int hi) {
+    const char *raw = getenv(name);
+    char *end = NULL;
+    long v;
+    if (raw == NULL || raw[0] == '\0') return dflt;
+    errno = 0;
+    v = strtol(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0') return dflt;
+    if (v < (long)lo) v = lo;
+    if (v > (long)hi) v = hi;
+    return (int)v;
+}
+
 uint64_t zrt_http_server_new(zstr addr, size_t workers, size_t queue_cap) {
     struct zrt_http_server *srv;
     struct addrinfo hints;
@@ -1941,6 +1969,11 @@ uint64_t zrt_http_server_new(zstr addr, size_t workers, size_t queue_cap) {
 
     want_workers = workers == 0u ? ZRT_HTTP_WORKERS_DEFAULT : workers;
     if (want_workers > ZRT_HTTP_WORKERS_MAX) want_workers = ZRT_HTTP_WORKERS_MAX;
+    {
+        /* M3-3: env > argument > default for the worker count. */
+        int env_workers = zrt_http_env_int("ZRT_HTTP_WORKERS", 0, 0, (int)ZRT_HTTP_WORKERS_MAX);
+        if (env_workers > 0) want_workers = (size_t)env_workers;
+    }
     want_queue = queue_cap == 0u ? (int)ZRT_HTTP_QUEUE_DEFAULT : (int)queue_cap;
     if (want_queue < 1) want_queue = 1;
     if ((size_t)want_queue > ZRT_HTTP_QUEUE_MAX) want_queue = (int)ZRT_HTTP_QUEUE_MAX;
@@ -2000,6 +2033,9 @@ uint64_t zrt_http_server_new(zstr addr, size_t workers, size_t queue_cap) {
     srv->bound_port = listen_port;
     srv->queue_cap = want_queue;
     srv->workers = want_workers;
+    srv->max_conns = zrt_http_env_int("ZRT_HTTP_MAX_CONNS", ZRT_HTTP_MAX_CONNS_DEFAULT, 1, 65535);
+    srv->idle_ms = zrt_http_env_int("ZRT_HTTP_IDLE_MS", ZRT_HTTP_IDLE_MS_DEFAULT,
+                                    ZRT_HTTP_ENV_IDLE_MIN_MS, ZRT_HTTP_ENV_IDLE_MAX_MS);
     srv->bound_len = strlen(host);
     if (srv->bound_len >= sizeof srv->bound_addr) srv->bound_len = sizeof srv->bound_addr - 1u;
     memcpy(srv->bound_addr, host, srv->bound_len);
@@ -2408,9 +2444,13 @@ static int zrt_http_read_request(zrt_http_conn *cn, zrt_http_request *req) {
 /* Response writing                                                          */
 /* ------------------------------------------------------------------------- */
 
-static int zrt_http_write_response(zrt_http_conn *cn, const zrt_http_request *req,
-                                   zrt_http_response *res, int *keep_out) {
-    char hdr[4096];
+/* Builds the status line + Date/Server + runtime-managed headers into `hdr`.
+ * Returns 1 on success; on success the out-parameters describe the framing
+ * decisions (keep-alive, chunked, no-body). Shared by the blocking writer and
+ * the epoll renderer. */
+static int zrt_http_build_response_headers(const zrt_http_request *req, zrt_http_response *res,
+                                           char *hdr, size_t cap, size_t *hlen_out,
+                                           int *keep_out, int *chunked_out, int *no_body_out) {
     char date[64];
     size_t hlen = 0;
     size_t i;
@@ -2423,8 +2463,8 @@ static int zrt_http_write_response(zrt_http_conn *cn, const zrt_http_request *re
 
 #define ZRT_HTTP_PUT(...)                                                           \
     do {                                                                            \
-        int _n = snprintf(hdr + hlen, sizeof(hdr) - hlen, __VA_ARGS__);             \
-        if (_n < 0 || (size_t)_n >= sizeof(hdr) - hlen) return 0;                   \
+        int _n = snprintf(hdr + hlen, cap - hlen, __VA_ARGS__);                     \
+        if (_n < 0 || (size_t)_n >= cap - hlen) return 0;                           \
         hlen += (size_t)_n;                                                         \
     } while (0)
 
@@ -2462,7 +2502,8 @@ static int zrt_http_write_response(zrt_http_conn *cn, const zrt_http_request *re
     if (!user_server) ZRT_HTTP_PUT("Server: z-http/1.0\r\n");
     if (chunked) {
         ZRT_HTTP_PUT("Transfer-Encoding: chunked\r\n");
-    } else if (!(res->status == 204 || res->status == 304 || (res->status >= 100 && res->status < 200))) {
+    } else if (!(res->status == 204 || res->status == 304 ||
+                 (res->status >= 100 && res->status < 200))) {
         ZRT_HTTP_PUT("Content-Length: %zu\r\n", res->body_len);
     }
     if (!keep) {
@@ -2482,6 +2523,26 @@ static int zrt_http_write_response(zrt_http_conn *cn, const zrt_http_request *re
     }
     ZRT_HTTP_PUT("\r\n");
 #undef ZRT_HTTP_PUT
+
+    *hlen_out = hlen;
+    if (keep_out != NULL) *keep_out = keep;
+    if (chunked_out != NULL) *chunked_out = chunked;
+    if (no_body_out != NULL) *no_body_out = no_body;
+    return 1;
+}
+
+static int zrt_http_write_response(zrt_http_conn *cn, const zrt_http_request *req,
+                                   zrt_http_response *res, int *keep_out) {
+    char hdr[4096];
+    size_t hlen = 0u;
+    int keep = 0;
+    int chunked = 0;
+    int no_body = 0;
+
+    if (!zrt_http_build_response_headers(req, res, hdr, sizeof hdr, &hlen, &keep, &chunked,
+                                         &no_body)) {
+        return 0;
+    }
 
     /* One scatter/gather send for the whole response: avoids Nagle stalls on
      * keep-alive connections (header + body otherwise go out as two writes). */
@@ -2522,6 +2583,68 @@ static int zrt_http_write_response(zrt_http_conn *cn, const zrt_http_request *re
     if (keep_out != NULL) *keep_out = keep;
     return 1;
 }
+
+#if !defined(ZRT_HTTP_LEGACY)
+/* M3-3: serialize a complete response (headers + body / chunked framing) into
+ * a malloc'd buffer for the epoll EPOLLOUT pending queue. Returns 1 on success,
+ * 0 when the response does not fit in `max_wire` bytes or allocation fails. */
+static int zrt_http_render_response(const zrt_http_request *req, zrt_http_response *res,
+                                    size_t max_wire, uint8_t **out, size_t *out_len,
+                                    int *keep_out) {
+    char hdr[4096];
+    size_t hlen = 0u;
+    int keep = 0;
+    int chunked = 0;
+    int no_body = 0;
+    size_t wire;
+    size_t off;
+    uint8_t *buf;
+
+    if (!zrt_http_build_response_headers(req, res, hdr, sizeof hdr, &hlen, &keep, &chunked,
+                                         &no_body)) {
+        return 0;
+    }
+    wire = hlen;
+    if (!no_body) {
+        if (chunked) {
+            wire += res->body_len > 0u ? 32u + res->body_len + 7u : 5u;
+        } else {
+            wire += res->body_len;
+        }
+    }
+    if (wire > max_wire) return 0;
+    buf = (uint8_t *)malloc(wire == 0u ? 1u : wire);
+    if (buf == NULL) return 0;
+    memcpy(buf, hdr, hlen);
+    off = hlen;
+    if (!no_body) {
+        if (chunked) {
+            if (res->body_len > 0u) {
+                int n = snprintf((char *)buf + off, wire - off, "%zx\r\n", res->body_len);
+                if (n <= 0 || (size_t)n >= wire - off) {
+                    free(buf);
+                    return 0;
+                }
+                off += (size_t)n;
+                memcpy(buf + off, res->body, res->body_len);
+                off += res->body_len;
+                memcpy(buf + off, "\r\n0\r\n\r\n", 7u);
+                off += 7u;
+            } else {
+                memcpy(buf + off, "0\r\n\r\n", 5u);
+                off += 5u;
+            }
+        } else if (res->body_len > 0u) {
+            memcpy(buf + off, res->body, res->body_len);
+            off += res->body_len;
+        }
+    }
+    *out = buf;
+    *out_len = off;
+    if (keep_out != NULL) *keep_out = keep;
+    return 1;
+}
+#endif /* !ZRT_HTTP_LEGACY */
 
 static void zrt_http_send_error(int fd, int status) {
     char hdr[512];
@@ -2980,6 +3103,58 @@ int zrt_http_res_body_ptr(uint64_t h, uint8_t *body, size_t len) {
     if (r == NULL) return -1;
     if (body == NULL && len != 0u) return -1;
     return zrt_http_res_set_body(r, body, len);
+}
+
+/* M3-3 minimal streaming API: bounded accumulation (<= 1 MiB), non-blocking;
+ * overflow reports ZRT_ERR_HTTP_BACKPRESSURE. See zrt.h. */
+int32_t zrt_http_res_stream_begin(uint64_t res_h, int32_t status, zstr content_type) {
+    zrt_http_response *res = zrt_http_res_ptr(res_h);
+    if (res == NULL) return (int32_t)ZRT_ERR_HTTP_INVALID;
+    if (status < 100 || status > 999) return (int32_t)ZRT_ERR_HTTP_INVALID;
+    res->status = (int)status;
+    res->streaming = 1;
+    res->body_len = 0u;
+    if (content_type.ptr != NULL && content_type.len > 0u) {
+        zstr key = zstr_make((const uint8_t *)"Content-Type", 12u);
+        (void)zrt_http_res_header(res_h, key, content_type);
+    }
+    return 0;
+}
+
+int32_t zrt_http_res_stream_write(uint64_t res_h, zstr data) {
+    zrt_http_response *res = zrt_http_res_ptr(res_h);
+    uint8_t *grown;
+    size_t need;
+    if (res == NULL || !res->streaming) return (int32_t)ZRT_ERR_HTTP_INVALID;
+    if (data.ptr == NULL && data.len != 0u) return (int32_t)ZRT_ERR_HTTP_INVALID;
+    if (data.len == 0u) return 0;
+    if (res->body_len > ZRT_HTTP_STREAM_MAX_BYTES ||
+        data.len > ZRT_HTTP_STREAM_MAX_BYTES - res->body_len) {
+        return (int32_t)ZRT_ERR_HTTP_BACKPRESSURE;
+    }
+    need = res->body_len + data.len;
+    if (need > res->body_cap) {
+        size_t ncap = res->body_cap == 0u ? 4096u : res->body_cap;
+        while (ncap < need) ncap *= 2u;
+        if (ncap > ZRT_HTTP_STREAM_MAX_BYTES) ncap = ZRT_HTTP_STREAM_MAX_BYTES;
+        grown = (uint8_t *)realloc(res->body, ncap);
+        if (grown == NULL) {
+            res->overflow = 1;
+            return (int32_t)ZRT_ERR_HTTP_BACKPRESSURE;
+        }
+        res->body = grown;
+        res->body_cap = ncap;
+    }
+    memcpy(res->body + res->body_len, data.ptr, data.len);
+    res->body_len = need;
+    return 0;
+}
+
+int32_t zrt_http_res_stream_end(uint64_t res_h) {
+    zrt_http_response *res = zrt_http_res_ptr(res_h);
+    if (res == NULL || !res->streaming) return (int32_t)ZRT_ERR_HTTP_INVALID;
+    res->streaming = 0;
+    return 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -3603,18 +3778,19 @@ zstr zrt_ws_accept_key(zstr key) {
 
 /* --- upgrade handshake -------------------------------------------------- */
 
-static int zrt_http_write_ws_101(int fd, struct zrt_http_request *req,
-                                 struct zrt_http_response *res) {
+/* Builds the 101 handshake response into `out` (used by the blocking
+ * take_conn path and by the epoll pending-output queue). */
+static int zrt_http_build_ws_101(struct zrt_http_request *req, struct zrt_http_response *res,
+                                 char *out, size_t cap, size_t *hlen_out) {
     const zrt_http_header *key;
     char accept[64];
-    char hdr[2048];
     size_t hlen = 0u;
     size_t i;
     int user_upgrade = 0;
     int user_conn = 0;
     int user_accept = 0;
 
-    if (req == NULL || res == NULL) return 0;
+    if (req == NULL || res == NULL || out == NULL) return 0;
     key = zrt_http_req_find_header(req, "sec-websocket-key");
     if (key == NULL) return 0;
     if (!zrt_ws_compute_accept(key->value, key->value_len, accept)) return 0;
@@ -3627,8 +3803,8 @@ static int zrt_http_write_ws_101(int fd, struct zrt_http_request *req,
 
 #define ZRT_WS_PUT(...)                                                             \
     do {                                                                            \
-        int _n = snprintf(hdr + hlen, sizeof(hdr) - hlen, __VA_ARGS__);             \
-        if (_n < 0 || (size_t)_n >= sizeof(hdr) - hlen) return 0;                   \
+        int _n = snprintf(out + hlen, cap - hlen, __VA_ARGS__);                     \
+        if (_n < 0 || (size_t)_n >= cap - hlen) return 0;                           \
         hlen += (size_t)_n;                                                         \
     } while (0)
 
@@ -3647,6 +3823,15 @@ static int zrt_http_write_ws_101(int fd, struct zrt_http_request *req,
     }
     ZRT_WS_PUT("\r\n");
 #undef ZRT_WS_PUT
+    *hlen_out = hlen;
+    return 1;
+}
+
+static int zrt_http_write_ws_101(int fd, struct zrt_http_request *req,
+                                 struct zrt_http_response *res) {
+    char hdr[2048];
+    size_t hlen = 0u;
+    if (!zrt_http_build_ws_101(req, res, hdr, sizeof hdr, &hlen)) return 0;
     return zrt_http_send_all(fd, hdr, hlen);
 }
 
@@ -4039,7 +4224,8 @@ int32_t zrt_random_bytes(uint8_t *buf, size_t len) {
 #define ZRT_EP_QUEUE_FLOOR 512
 #define ZRT_EP_QUEUE_MAX 4096
 #define ZRT_EP_EVENTS 256
-#define ZRT_EP_IDLE_NS (5ull * 1000000000ull)
+#define ZRT_EP_IDLE_NS (5ull * 1000000000ull) /* legacy default, env overrides */
+#define ZRT_EP_WRITE_DEADLINE_NS (5ull * 1000000000ull)
 #define ZRT_EP_READ_DEADLINE_NS (5ull * 1000000000ull)
 #define ZRT_EP_QUEUE_WAIT_MS 100
 #define ZRT_EP_MAX_KEEPALIVE_REQUESTS 100u
@@ -4053,7 +4239,8 @@ enum {
     ZRT_EP_STATE_PROCESSING = 2,
     ZRT_EP_STATE_DONE_KEEP = 3,
     ZRT_EP_STATE_DONE_CLOSE = 4,
-    ZRT_EP_STATE_DETACHED = 5
+    ZRT_EP_STATE_DETACHED = 5,
+    ZRT_EP_STATE_WAIT_WRITE = 6
 };
 
 enum {
@@ -4081,6 +4268,11 @@ struct zrt_http_ep_conn {
     size_t body_remaining;
     size_t body_start;
     int chunked;
+    /* M3-3: pending response bytes drained by the reactor via EPOLLOUT. */
+    uint8_t *out;
+    size_t out_len;
+    size_t out_off;
+    int write_keep;
     uint8_t *chunk_body;
     size_t chunk_len;
     size_t chunk_cap;
@@ -4135,6 +4327,7 @@ static void zrt_http_ep_conn_free(zrt_http_ep_conn *c, int close_fd) {
     if (close_fd && c->fd >= 0) (void)close(c->fd);
     free(c->buf);
     free(c->chunk_body);
+    free(c->out);
     free(c);
 }
 
@@ -4473,6 +4666,110 @@ static int zrt_http_ep_enqueue(struct zrt_http_server *srv, zrt_http_ep_conn *c)
 
 /* --- reactor side: reading, accept, timeouts, completions ---------------- */
 
+static void zrt_http_ep_handle_readable(struct zrt_http_server *srv, zrt_http_ep_conn *c);
+
+static uint64_t zrt_http_ep_idle_ns(struct zrt_http_server *srv) {
+    int ms = srv->idle_ms;
+    if (ms <= 0) ms = ZRT_HTTP_IDLE_MS_DEFAULT;
+    return (uint64_t)ms * 1000000ull;
+}
+
+/* Re-arm a keep-alive connection for the next request: carry leftover
+ * pipelined bytes to the front, reset the parse state and re-register EPOLLIN.
+ * Returns 0 when the connection was closed. */
+static int zrt_http_ep_reset_idle(struct zrt_http_server *srv, zrt_http_ep_conn *c) {
+    struct epoll_event ev;
+    if (c->scan < c->len) {
+        memmove(c->buf, c->buf + c->scan, c->len - c->scan);
+        c->len -= c->scan;
+    } else {
+        c->len = 0u;
+    }
+    c->scan = 0u;
+    if (c->chunk_body != NULL) {
+        free(c->chunk_body);
+        c->chunk_body = NULL;
+    }
+    c->chunk_len = 0u;
+    c->chunk_cap = 0u;
+    memset(&c->req, 0, sizeof c->req);
+    memset(&c->req, 0, sizeof c->req);
+    c->phase = ZRT_EP_PHASE_REQ_LINE;
+    c->hdr_bytes = 0u;
+    c->hdr_count = 0u;
+    c->body_remaining = 0u;
+    c->body_start = 0u;
+    c->chunked = 0;
+    c->out_off = 0u;
+    c->out_len = 0u;
+    if (c->len == 0u && c->buf != NULL) {
+        free(c->buf);
+        c->buf = NULL;
+        c->cap = 0u;
+    }
+    c->deadline_ns = zrt_now_ns() + zrt_http_ep_idle_ns(srv);
+    __atomic_store_n(&c->state, ZRT_EP_STATE_IDLE, __ATOMIC_SEQ_CST);
+    memset(&ev, 0, sizeof ev);
+    ev.events = EPOLLIN | EPOLLONESHOT | EPOLLRDHUP;
+    ev.data.ptr = c;
+    if (epoll_ctl(srv->epoll_fd, EPOLL_CTL_MOD, c->fd, &ev) != 0) {
+        zrt_http_ep_remove(srv, c, 1);
+        return 0;
+    }
+    if (c->len > 0u) {
+        /* pipelined request bytes left over from the previous read */
+        zrt_http_ep_handle_readable(srv, c);
+    }
+    return 1;
+}
+
+/* Drain the per-connection pending response with non-blocking sends; returns
+ * only when the buffer is empty, EAGAIN re-arms EPOLLOUT, or the conn closes. */
+static void zrt_http_ep_on_writable(struct zrt_http_server *srv, zrt_http_ep_conn *c) {
+    while (c->out != NULL && c->out_off < c->out_len) {
+        ssize_t n = send(c->fd, c->out + c->out_off, c->out_len - c->out_off,
+                         MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            c->out_off += (size_t)n;
+            continue;
+        }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                struct epoll_event ev;
+                memset(&ev, 0, sizeof ev);
+                ev.events = EPOLLOUT | EPOLLONESHOT | EPOLLRDHUP;
+                ev.data.ptr = c;
+                if (epoll_ctl(srv->epoll_fd, EPOLL_CTL_MOD, c->fd, &ev) != 0) {
+                    __atomic_fetch_add(&srv->errors, 1u, __ATOMIC_SEQ_CST);
+                    zrt_http_ep_remove(srv, c, 1);
+                    return;
+                }
+                c->deadline_ns = zrt_now_ns() + ZRT_EP_WRITE_DEADLINE_NS;
+                return; /* wait for the next EPOLLOUT */
+            }
+            __atomic_fetch_add(&srv->errors, 1u, __ATOMIC_SEQ_CST);
+            zrt_http_ep_remove(srv, c, 1);
+            return;
+        }
+        __atomic_fetch_add(&srv->errors, 1u, __ATOMIC_SEQ_CST);
+        zrt_http_ep_remove(srv, c, 1);
+        return;
+    }
+    {
+        int keep = c->write_keep;
+        free(c->out);
+        c->out = NULL;
+        c->out_len = 0u;
+        c->out_off = 0u;
+        if (keep && !zrt_http_stop_requested(srv)) {
+            (void)zrt_http_ep_reset_idle(srv, c);
+        } else {
+            zrt_http_ep_remove(srv, c, 1);
+        }
+    }
+}
+
 static void zrt_http_ep_handle_readable(struct zrt_http_server *srv, zrt_http_ep_conn *c) {
     for (;;) {
         int pr = zrt_http_ep_parse(c);
@@ -4547,12 +4844,18 @@ static void zrt_http_ep_handle_readable(struct zrt_http_server *srv, zrt_http_ep
 
 static void zrt_http_ep_handle_event(struct zrt_http_server *srv, zrt_http_ep_conn *c,
                                      uint32_t events) {
+    int state;
     if (c == NULL) return;
-    if (__atomic_load_n(&c->state, __ATOMIC_SEQ_CST) != ZRT_EP_STATE_IDLE) return;
+    state = __atomic_load_n(&c->state, __ATOMIC_SEQ_CST);
     if ((events & (uint32_t)(EPOLLERR | EPOLLHUP)) != 0u) {
         zrt_http_ep_remove(srv, c, 1);
         return;
     }
+    if (state == ZRT_EP_STATE_WAIT_WRITE) {
+        if ((events & (uint32_t)EPOLLOUT) != 0u) zrt_http_ep_on_writable(srv, c);
+        return;
+    }
+    if (state != ZRT_EP_STATE_IDLE) return;
     if ((events & (uint32_t)(EPOLLIN | EPOLLRDHUP)) != 0u) {
         zrt_http_ep_handle_readable(srv, c);
     }
@@ -4576,7 +4879,8 @@ static void zrt_http_ep_accept_all(struct zrt_http_server *srv) {
             (void)close(fd);
             break;
         }
-        if (srv->ep_conn_count >= (size_t)ZRT_EP_MAX_CONNS) {
+        if (srv->ep_conn_count >= (size_t)(srv->max_conns > 0 ? srv->max_conns
+                                                              : ZRT_HTTP_MAX_CONNS_DEFAULT)) {
             __atomic_fetch_add(&srv->errors, 1u, __ATOMIC_SEQ_CST);
             zrt_http_ep_send_simple(fd, 503);
             (void)close(fd);
@@ -4589,7 +4893,7 @@ static void zrt_http_ep_accept_all(struct zrt_http_server *srv) {
         }
         c->fd = fd;
         __atomic_store_n(&c->state, ZRT_EP_STATE_IDLE, __ATOMIC_SEQ_CST);
-        c->deadline_ns = zrt_now_ns() + ZRT_EP_IDLE_NS;
+        c->deadline_ns = zrt_now_ns() + zrt_http_ep_idle_ns(srv);
         c->phase = ZRT_EP_PHASE_REQ_LINE;
         zrt_http_ep_conn_link(srv, c);
         memset(&ev, 0, sizeof ev);
@@ -4610,54 +4914,36 @@ static void zrt_http_ep_drain_done(struct zrt_http_server *srv) {
     pthread_mutex_unlock(&srv->ep_mu);
     while (list != NULL) {
         zrt_http_ep_conn *c = list;
+        int state;
         list = list->done_next;
         c->done_next = NULL;
-        if (__atomic_load_n(&c->state, __ATOMIC_SEQ_CST) == ZRT_EP_STATE_DONE_KEEP &&
-            !zrt_http_stop_requested(srv)) {
-            struct epoll_event ev;
-            if (c->scan < c->len) {
-                memmove(c->buf, c->buf + c->scan, c->len - c->scan);
-                c->len -= c->scan;
-            } else {
-                c->len = 0u;
-            }
-            c->scan = 0u;
-            if (c->chunk_body != NULL) {
-                free(c->chunk_body);
-                c->chunk_body = NULL;
-            }
-            c->chunk_len = 0u;
-            c->chunk_cap = 0u;
-            memset(&c->req, 0, sizeof c->req);
-            c->phase = ZRT_EP_PHASE_REQ_LINE;
-            c->hdr_bytes = 0u;
-            c->hdr_count = 0u;
-            c->body_remaining = 0u;
-            c->body_start = 0u;
-            c->chunked = 0;
-            if (c->len == 0u && c->buf != NULL) {
-                free(c->buf);
-                c->buf = NULL;
-                c->cap = 0u;
-            }
-            c->deadline_ns = zrt_now_ns() + ZRT_EP_IDLE_NS;
-            __atomic_store_n(&c->state, ZRT_EP_STATE_IDLE, __ATOMIC_SEQ_CST);
-            memset(&ev, 0, sizeof ev);
-            ev.events = EPOLLIN | EPOLLONESHOT | EPOLLRDHUP;
-            ev.data.ptr = c;
-            if (epoll_ctl(srv->epoll_fd, EPOLL_CTL_MOD, c->fd, &ev) != 0) {
-                zrt_http_ep_remove(srv, c, 1);
+        state = __atomic_load_n(&c->state, __ATOMIC_SEQ_CST);
+        if (state == ZRT_EP_STATE_DONE_KEEP || state == ZRT_EP_STATE_DONE_CLOSE) {
+            if (c->out != NULL && c->out_off < c->out_len) {
+                /* M3-3: hand the pending bytes to the reactor via EPOLLOUT so
+                 * the worker is not blocked by a slow client. */
+                struct epoll_event ev;
+                c->write_keep =
+                    state == ZRT_EP_STATE_DONE_KEEP && !zrt_http_stop_requested(srv);
+                c->deadline_ns = zrt_now_ns() + ZRT_EP_WRITE_DEADLINE_NS;
+                __atomic_store_n(&c->state, ZRT_EP_STATE_WAIT_WRITE, __ATOMIC_SEQ_CST);
+                memset(&ev, 0, sizeof ev);
+                ev.events = EPOLLOUT | EPOLLONESHOT | EPOLLRDHUP;
+                ev.data.ptr = c;
+                if (epoll_ctl(srv->epoll_fd, EPOLL_CTL_MOD, c->fd, &ev) != 0) {
+                    __atomic_fetch_add(&srv->errors, 1u, __ATOMIC_SEQ_CST);
+                    zrt_http_ep_remove(srv, c, 1);
+                }
                 continue;
             }
-            if (c->len > 0u) {
-                /* pipelined request bytes left over from the previous read */
-                zrt_http_ep_handle_readable(srv, c);
+            if (state == ZRT_EP_STATE_DONE_KEEP && !zrt_http_stop_requested(srv)) {
+                (void)zrt_http_ep_reset_idle(srv, c);
+                continue;
             }
-        } else {
-            int close_fd =
-                __atomic_load_n(&c->state, __ATOMIC_SEQ_CST) != ZRT_EP_STATE_DETACHED;
-            zrt_http_ep_remove(srv, c, close_fd);
+            zrt_http_ep_remove(srv, c, 1);
+            continue;
         }
+        zrt_http_ep_remove(srv, c, state != ZRT_EP_STATE_DETACHED);
     }
 }
 
@@ -4665,13 +4951,19 @@ static void zrt_http_ep_expire(struct zrt_http_server *srv, uint64_t now) {
     zrt_http_ep_conn *c = srv->ep_conns;
     while (c != NULL) {
         zrt_http_ep_conn *next = c->next;
-        if (__atomic_load_n(&c->state, __ATOMIC_SEQ_CST) == ZRT_EP_STATE_IDLE &&
-            now >= c->deadline_ns) {
-            if (c->len > c->scan) {
+        int state = __atomic_load_n(&c->state, __ATOMIC_SEQ_CST);
+        if (now >= c->deadline_ns) {
+            if (state == ZRT_EP_STATE_IDLE) {
+                if (c->len > c->scan) {
+                    __atomic_fetch_add(&srv->errors, 1u, __ATOMIC_SEQ_CST);
+                    zrt_http_ep_send_simple(c->fd, 408);
+                }
+                zrt_http_ep_remove(srv, c, 1);
+            } else if (state == ZRT_EP_STATE_WAIT_WRITE) {
+                /* slow client did not drain the pending response in time */
                 __atomic_fetch_add(&srv->errors, 1u, __ATOMIC_SEQ_CST);
-                zrt_http_ep_send_simple(c->fd, 408);
+                zrt_http_ep_remove(srv, c, 1);
             }
-            zrt_http_ep_remove(srv, c, 1);
         }
         c = next;
     }
@@ -4707,28 +4999,34 @@ static void zrt_http_ep_process(struct zrt_http_server *srv, zrt_http_ep_req *en
     if (req->conn_taken) {
         taken = 1;
     } else if (res.upgrade_ws) {
+        /* Upgrade requested but the handler never took the fd: emit the 101
+         * through the pending queue, then close (legacy behaviour). */
+        char hdr[2048];
+        size_t hlen = 0u;
         __atomic_fetch_add(&srv->errors, 1u, __ATOMIC_SEQ_CST);
-        (void)zrt_http_ep_set_blocking(c->fd, 1);
-        (void)zrt_http_write_ws_101(c->fd, req, &res);
-    } else {
-        zrt_http_conn tmp;
-        memset(&tmp, 0, sizeof tmp);
-        tmp.fd = c->fd;
-        (void)zrt_http_ep_set_blocking(c->fd, 1);
-        if (!zrt_http_write_response(&tmp, req, &res, &keep)) {
-            __atomic_fetch_add(&srv->errors, 1u, __ATOMIC_SEQ_CST);
-            keep = 0;
+        if (zrt_http_build_ws_101(req, &res, hdr, sizeof hdr, &hlen)) {
+            c->out = (uint8_t *)malloc(hlen == 0u ? 1u : hlen);
+            if (c->out != NULL) {
+                memcpy(c->out, hdr, hlen);
+                c->out_len = hlen;
+            }
         }
-        if (keep && !zrt_http_stop_requested(srv)) {
-            (void)zrt_http_ep_set_blocking(c->fd, 0);
-        } else {
-            keep = 0;
-        }
+        keep = 0;
+    } else if (!zrt_http_render_response(req, &res, ZRT_HTTP_PENDING_MAX, &c->out, &c->out_len,
+                                         &keep)) {
+        /* response > 8 MiB pending limit (or internal error): close + count */
+        __atomic_fetch_add(&srv->errors, 1u, __ATOMIC_SEQ_CST);
+        free(c->out);
+        c->out = NULL;
+        c->out_len = 0u;
+        keep = 0;
     }
+    if (keep && zrt_http_stop_requested(srv)) keep = 0;
     free(res.body);
 
     pthread_mutex_lock(&srv->ep_mu);
     c->serviced += 1u;
+    c->out_off = 0u;
     if (taken) {
         __atomic_store_n(&c->state, ZRT_EP_STATE_DETACHED, __ATOMIC_SEQ_CST);
     } else if (keep) {

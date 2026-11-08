@@ -45,6 +45,14 @@ pub const BuildOptions = struct {
     test_bench: bool = false,
     /// RFC-0013: measured benchmark iterations (warmup is always 100).
     test_iters: u32 = 1000,
+    /// M3-3 §19.1: deterministic fuzz/diff seed (`z test --seed`); 0 = default.
+    test_seed: u64 = 0,
+    /// M3-3 §19.1: run only `#[fuzz]` functions when true.
+    test_fuzz: bool = false,
+    /// M3-3 §19.1: run only `#[diff_test]` functions when true.
+    test_diff: bool = false,
+    /// M3-3 §19.1: fuzz/diff iterations (default 256).
+    test_fuzz_iters: u32 = 256,
     run_args: []const []const u8 = &.{},
     /// §17.2(1): emit DWARF v5 debug info even in release modes (`z build -g`).
     debug_info: bool = false,
@@ -103,9 +111,8 @@ pub fn formatMonomorphStats(alloc: std.mem.Allocator, counts: MonomorphCounts) !
 /// §5.4.1 budget diagnostic; the message is kept in one place so `--stats`
 /// consumers/tests can assert on it.
 pub fn formatMonomorphBudgetExceeded(alloc: std.mem.Allocator, count: usize, budget: u32) ![]const u8 {
-    return std.fmt.allocPrint(alloc,
-        "error[E0510]: monomorphization budget exceeded: {d} instances > budget {d} " ++
-            "(raise `monomorph_budget` in z.pkg, use `dyn`, or split generic code)", .{ count, budget });
+    return std.fmt.allocPrint(alloc, "error[E0510]: monomorphization budget exceeded: {d} instances > budget {d} " ++
+        "(raise `monomorph_budget` in z.pkg, use `dyn`, or split generic code)", .{ count, budget });
 }
 
 /// Parse `[compiler] monomorph_budget = N` out of a z.pkg manifest body.
@@ -284,16 +291,11 @@ fn resolveDependencyRoots(alloc: std.mem.Allocator, input: []const u8, injected:
         // Map the package-manager error variants to actionable diagnostics
         // (tooling contract: ManifestInvalid / LockMissing / LockStale).
         switch (e) {
-            error.ManifestInvalid => std.debug.print(
-                "z: cannot resolve package dependencies for '{s}': z.pkg is missing or invalid\n", .{project_dir}),
-            error.LockMissing => std.debug.print(
-                "z: dependencies are declared for '{s}' but z.lock is missing; run `z pkg update` (CI: `z pkg verify`)\n", .{project_dir}),
-            error.LockStale => std.debug.print(
-                "z: z.lock is out of date or dependency content changed for '{s}'; run `z pkg update` (CI: `z pkg verify`)\n", .{project_dir}),
-            error.NotImplemented => std.debug.print(
-                "z: this build has no package manager support; cannot resolve dependencies for '{s}'\n", .{project_dir}),
-            else => std.debug.print(
-                "z: cannot resolve package dependencies for '{s}': {s}; run `z pkg update` or `z pkg verify`\n", .{ project_dir, @errorName(e) }),
+            error.ManifestInvalid => std.debug.print("z: cannot resolve package dependencies for '{s}': z.pkg is missing or invalid\n", .{project_dir}),
+            error.LockMissing => std.debug.print("z: dependencies are declared for '{s}' but z.lock is missing; run `z pkg update` (CI: `z pkg verify`)\n", .{project_dir}),
+            error.LockStale => std.debug.print("z: z.lock is out of date or dependency content changed for '{s}'; run `z pkg update` (CI: `z pkg verify`)\n", .{project_dir}),
+            error.NotImplemented => std.debug.print("z: this build has no package manager support; cannot resolve dependencies for '{s}'\n", .{project_dir}),
+            else => std.debug.print("z: cannot resolve package dependencies for '{s}': {s}; run `z pkg update` or `z pkg verify`\n", .{ project_dir, @errorName(e) }),
         }
         return error.CompileFailed;
     };
@@ -360,9 +362,7 @@ const Loader = struct {
         const first_dot = std.mem.indexOfScalar(u8, target, '.');
         const pkg_name = if (first_dot) |d| target[0..d] else target;
         const dep = self.findDep(pkg_name) orelse {
-            importer.diags.errf("E0105", imp.span,
-                "cannot resolve import '{s}': unknown package '{s}' (declare it in z.pkg [dependencies] and run `z pkg update`)",
-                .{ target, pkg_name }) catch {};
+            importer.diags.errf("E0105", imp.span, "cannot resolve import '{s}': unknown package '{s}' (declare it in z.pkg [dependencies] and run `z pkg update`)", .{ target, pkg_name }) catch {};
             self.failed = true;
             return null;
         };
@@ -372,8 +372,7 @@ const Loader = struct {
             const pkg_path = std.fmt.allocPrint(self.alloc, "{s}/src/{s}.z", .{ dep.root, pkg_name }) catch return null;
             if (pathExistsAny(main_path)) return main_path;
             if (pathExistsAny(pkg_path)) return pkg_path;
-            importer.diags.errf("E0105", imp.span,
-                "cannot resolve import '{s}': neither '{s}' nor '{s}' exists", .{ target, main_path, pkg_path }) catch {};
+            importer.diags.errf("E0105", imp.span, "cannot resolve import '{s}': neither '{s}' nor '{s}' exists", .{ target, main_path, pkg_path }) catch {};
             self.failed = true;
             return null;
         }
@@ -427,8 +426,7 @@ const Loader = struct {
         // files mapping to one module name is a hard error (RFC-0008 §imports).
         if (self.by_name.get(target)) |existing| {
             if (!std.mem.eql(u8, existing.fs_path, path)) {
-                importer.diags.errf("E0105", imp.span,
-                    "duplicate module name '{s}': '{s}' vs '{s}'", .{ target, existing.fs_path, path }) catch {};
+                importer.diags.errf("E0105", imp.span, "duplicate module name '{s}': '{s}' vs '{s}'", .{ target, existing.fs_path, path }) catch {};
                 self.failed = true;
             }
             return;
@@ -661,6 +659,10 @@ fn emitC(alloc: std.mem.Allocator, compiled: *Compiled, opts: BuildOptions, stat
         .test_filter = opts.test_filter,
         .test_bench = opts.test_bench,
         .test_iters = opts.test_iters,
+        .test_seed = opts.test_seed,
+        .test_fuzz = opts.test_fuzz,
+        .test_diff = opts.test_diff,
+        .test_fuzz_iters = opts.test_fuzz_iters,
         .diags = &cg_diags,
         .stats = stats,
     }, out.writer()) catch |e| {
@@ -1343,7 +1345,6 @@ test "pipeline: end-to-end hello (parse -> check -> C -> zig cc -> run)" {
     try std.testing.expectEqualStrings("hello from pipeline\n", run.stdout);
 }
 
-
 test "pipeline: zrt.h ZRT_ABLATE_CHECKS degrades checks to identity (research mode)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1367,9 +1368,9 @@ test "pipeline: zrt.h ZRT_ABLATE_CHECKS degrades checks to identity (research mo
     );
     const exe_path = "/tmp/z_ablate_probe";
     const argv = [_][]const u8{
-        zig,     "cc", "-std=c11", "-O1", "-DZRT_ABLATE_CHECKS",
-        "-I",    runtime_dir, probe_path, try std.fmt.allocPrint(alloc, "{s}/zrt.c", .{runtime_dir}),
-        "-o",    exe_path,
+        zig,      "cc",        "-std=c11", "-O1",                                                      "-DZRT_ABLATE_CHECKS",
+        "-I",     runtime_dir, probe_path, try std.fmt.allocPrint(alloc, "{s}/zrt.c", .{runtime_dir}), "-o",
+        exe_path,
     };
     const comp = try std.process.Child.run(.{ .allocator = alloc, .argv = &argv, .max_output_bytes = 4 * 1024 * 1024 });
     const comp_code: i32 = switch (comp.term) {
@@ -2218,6 +2219,80 @@ test "pipeline: RFC-0013 test-mode — attributes, filter, bench, summary/exit c
     try std.testing.expect(std.mem.indexOf(u8, bench.stdout, "bench bench_fn ") != null);
     try std.testing.expect(std.mem.indexOf(u8, bench.stdout, "ns/op\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, bench.stdout, "bench: 1 benches, 0 failed\n") != null);
+}
+
+test "pipeline: M3-3 fuzz/diff_test/fixture hooks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = findRoot(alloc) catch return error.SkipZigTest;
+    _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
+    std.fs.cwd().access("std/io.z", .{}) catch return error.SkipZigTest;
+    const dir = "/tmp/z_pipeline_test_fuzz";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makePath(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    const RunRes = struct { stdout: []const u8, code: u8 };
+    const runBuild = struct {
+        fn go(a: std.mem.Allocator, opts: BuildOptions) !RunRes {
+            const b = try build(a, opts);
+            const run = try std.process.Child.run(.{ .allocator = a, .argv = &[_][]const u8{b}, .max_output_bytes = 1024 * 1024 });
+            return switch (run.term) {
+                .Exited => |code| .{ .stdout = try a.dupe(u8, run.stdout), .code = @intCast(code) },
+                else => error.TestUnexpectedResult,
+            };
+        }
+    };
+    const src_ok = dir ++ "/ok.z";
+    try writeFileAny(src_ok,
+        \\module main;
+        \\import std.io;
+        \\fn before_all() -> void { io.println("fx:all_start"); }
+        \\fn after_all() -> void { io.println("fx:all_end"); }
+        \\fn before_each() -> void { io.println("fx:each_start"); }
+        \\fn after_each() -> void { io.println("fx:each_end"); }
+        \\#[test]
+        \\fn plain() -> void {}
+        \\#[fuzz]
+        \\fn fz(x: i64) -> void { if (x == 0) { io.println("zero"); } }
+        \\#[diff_test]
+        \\fn d(x: i64) -> i64 { return x + 1; }
+        \\fn d_ref(x: i64) -> i64 { return x + 1; }
+        \\
+    );
+    const ok = try runBuild.go(alloc, .{ .input = src_ok, .output = dir ++ "/ok", .optimize = .Debug, .test_mode = true, .test_fuzz_iters = 8 });
+    try std.testing.expectEqual(@as(u8, 0), ok.code);
+    try std.testing.expect(std.mem.indexOf(u8, ok.stdout, "fx:all_start") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ok.stdout, "fx:all_end") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ok.stdout, "ok   fz (fuzz)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ok.stdout, "ok   d (diff)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ok.stdout, "test: 3 passed, 0 failed, 0 skipped") != null);
+
+    const src_bad = dir ++ "/bad.z";
+    try writeFileAny(src_bad,
+        \\module main;
+        \\#[fuzz]
+        \\fn boom(x: i64) -> void { @panic("boom"); }
+        \\
+    );
+    const bad = try runBuild.go(alloc, .{ .input = src_bad, .output = dir ++ "/bad", .optimize = .Debug, .test_mode = true, .test_seed = 12345, .test_fuzz_iters = 4 });
+    try std.testing.expectEqual(@as(u8, 1), bad.code);
+    try std.testing.expect(std.mem.indexOf(u8, bad.stdout, "FAIL boom (fuzz input: x=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bad.stdout, "seed=12345") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bad.stdout, "test: 0 passed, 1 failed") != null);
+
+    const src_diff = dir ++ "/diff.z";
+    try writeFileAny(src_diff,
+        \\module main;
+        \\#[diff_test]
+        \\fn bad(x: i64) -> i64 { return x + 1; }
+        \\fn bad_ref(x: i64) -> i64 { return x; }
+        \\
+    );
+    const diff = try runBuild.go(alloc, .{ .input = src_diff, .output = dir ++ "/diff", .optimize = .Debug, .test_mode = true, .test_fuzz_iters = 4 });
+    try std.testing.expectEqual(@as(u8, 1), diff.code);
+    try std.testing.expect(std.mem.indexOf(u8, diff.stdout, "FAIL bad (diff input: x=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diff.stdout, "expected=") != null);
 }
 
 test "pipeline: RFC-0014 argv capture e2e — zrt_argc sees process args" {

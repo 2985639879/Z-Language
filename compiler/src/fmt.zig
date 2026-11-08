@@ -57,6 +57,7 @@ const diag = @import("diag.zig");
 /// accepted by the real parser.  (No runtime/formatting dependency.)
 const parser = @import("parser.zig");
 const zui = @import("zui.zig");
+const fmt_cfg = @import("fmt_cfg.zig");
 
 /// §11.1.2 / §3.1: forced wrap threshold (UTF-8 code points).
 pub const max_line_width: usize = 100;
@@ -65,9 +66,23 @@ pub fn isUiPath(path: []const u8) bool {
     return std.mem.endsWith(u8, path, ".zui");
 }
 
-/// Format a `.z` source file. Returns a newly allocated buffer.
+pub fn isThemePath(path: []const u8) bool {
+    return std.mem.endsWith(u8, path, ".ztheme");
+}
+
+pub fn isManifestPath(path: []const u8) bool {
+    return std.mem.eql(u8, std.fs.path.basename(path), "z.pkg");
+}
+
+pub fn isConfigPath(path: []const u8) bool {
+    return isThemePath(path) or isManifestPath(path);
+}
+
+/// Format a `.z` source file (or, for `.ztheme`/`z.pkg`, the canonical config
+/// formatter). Returns a newly allocated buffer.
 pub fn formatSource(alloc: Allocator, path: []const u8, source: []const u8) ![]u8 {
-    _ = path;
+    if (isThemePath(path)) return fmt_cfg.formatTheme(alloc, source);
+    if (isManifestPath(path)) return fmt_cfg.formatManifest(alloc, source);
     var diags = diag.DiagBag.init(alloc);
     const toks = try lexer.tokenize(alloc, source, &diags);
     if (diags.hasErrors()) return error.FormatFailed;
@@ -2674,4 +2689,187 @@ test "fmt: fn-type return arrow stays attached to ')' and return type (regressio
     try testing.expect(std.mem.indexOf(u8, out, "-> \n") == null);
     const out2 = try formatSource(a, "arrow_regression.z", out);
     try testing.expectEqualStrings(out, out2);
+}
+
+// ---------------------------------------------------------------------------
+// .ztheme / z.pkg formatters (M3-3)
+// ---------------------------------------------------------------------------
+
+test "fmt: config path classification" {
+    try testing.expect(isThemePath("theme/default.ztheme"));
+    try testing.expect(!isThemePath("a.z"));
+    try testing.expect(isManifestPath("z.pkg"));
+    try testing.expect(isManifestPath("tests/registry/fixtures/app/z.pkg"));
+    try testing.expect(!isManifestPath("pkg.toml"));
+    try testing.expect(isConfigPath("a.ztheme"));
+    try testing.expect(isConfigPath("z.pkg"));
+    try testing.expect(!isConfigPath("a.z"));
+}
+
+test "fmt: .ztheme canonical layout, comments, blank-line and trailing-space normalisation" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\# header comment
+        \\theme  default {
+        \\    light {
+        \\        color.background=#FFFFFF   
+        \\        color.text =   #1A1A1A
+        \\
+        \\
+        \\        radius.sm = 4
+        \\        # inner comment
+        \\        font.body=14
+        \\    }
+        \\}
+        \\
+    ;
+    const out = try formatSource(a, "t.ztheme", src);
+    const expected =
+        \\# header comment
+        \\theme default {
+        \\    light {
+        \\        color.background = #FFFFFF
+        \\        color.text = #1A1A1A
+        \\        radius.sm = 4
+        \\        # inner comment
+        \\        font.body = 14
+        \\    }
+        \\}
+        \\
+    ;
+    try testing.expectEqualStrings(expected, out);
+    // Idempotent.
+    const again = try formatSource(a, "t.ztheme", out);
+    try testing.expectEqualStrings(out, again);
+    // Comments and all semantic key/value pairs survive.
+    try testing.expect(std.mem.indexOf(u8, out, "# inner comment") != null);
+    for ([_][]const u8{ "color.background = #FFFFFF", "color.text = #1A1A1A", "radius.sm = 4", "font.body = 14" }) |pair| {
+        try testing.expect(std.mem.indexOf(u8, out, pair) != null);
+    }
+    try testing.expect(std.mem.endsWith(u8, out, "}\n"));
+}
+
+test "fmt: .ztheme preserves key order and rejects malformed input" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\theme t {
+        \\    dark {
+        \\        z = 1
+        \\        a = 2
+        \\    }
+        \\    light {
+        \\        b = 3
+        \\    }
+        \\}
+        \\
+    ;
+    const out = try formatSource(a, "order.ztheme", src);
+    // Key/block order is preserved (documented policy), not sorted.
+    try testing.expect(std.mem.indexOf(u8, out, "z = 1\n        a = 2") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "dark {").? < std.mem.indexOf(u8, out, "light {").?);
+    // Unbalanced braces / invalid keys / root entries are rejected.
+    try testing.expectError(error.FormatFailed, formatSource(a, "bad.ztheme", "theme t {\n    light {\n        a = 1\n"));
+    try testing.expectError(error.FormatFailed, formatSource(a, "bad.ztheme", "theme t {\n    bad key = 1\n}"));
+    try testing.expectError(error.FormatFailed, formatSource(a, "bad.ztheme", "a = 1\n"));
+}
+
+test "fmt: z.pkg canonical TOML subset layout" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\# header comment
+        \\[dependencies]
+        \\lib={path="../lib", version = "^0.1.0"}   # trailing
+        \\[package]
+        \\name  =  "demo"
+        \\version="0.1.0"
+        \\edition = "z2026"
+        \\[trust]
+        \\keys=["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+        \\[build]
+        \\compiler = "src/main.z"
+        \\
+    ;
+    const out = try formatSource(a, "z.pkg", src);
+    const expected =
+        \\# header comment
+        \\
+        \\[package]
+        \\name = "demo"
+        \\version = "0.1.0"
+        \\edition = "z2026"
+        \\
+        \\[build]
+        \\compiler = "src/main.z"
+        \\
+        \\[dependencies]
+        \\lib = { path = "../lib", version = "^0.1.0" } # trailing
+        \\
+        \\[trust]
+        \\keys = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+        \\
+    ;
+    try testing.expectEqualStrings(expected, out);
+    const again = try formatSource(a, "z.pkg", out);
+    try testing.expectEqualStrings(out, again);
+}
+
+test "fmt: z.pkg keeps semantics, rejects duplicates and non-subset roots" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Unknown tables follow known tables in original order; key order inside a
+    // table is preserved; comments inside a table survive.
+    const src =
+        \\[zzz]
+        \\b = 2
+        \\a = 1
+        \\[package]
+        \\name = "demo"
+        \\version = "0.1.0"
+        \\edition = "z2026"
+        \\[aaa]
+        \\x = true
+        \\
+    ;
+    const out = try formatSource(a, "z.pkg", src);
+    try testing.expect(std.mem.indexOf(u8, out, "[package]").? < std.mem.indexOf(u8, out, "[zzz]").?);
+    try testing.expect(std.mem.indexOf(u8, out, "[zzz]").? < std.mem.indexOf(u8, out, "[aaa]").?);
+    try testing.expect(std.mem.indexOf(u8, out, "b = 2\n        a = 1") == null); // canonical has no indent
+    try testing.expect(std.mem.indexOf(u8, out, "b = 2\na = 1") != null);
+    try testing.expect(std.mem.endsWith(u8, out, "\n"));
+    // Duplicate tables / duplicate inline-table keys are rejected.
+    try testing.expectError(error.FormatFailed, formatSource(a, "z.pkg",
+        \\[package]
+        \\name = "a"
+        \\[package]
+        \\name = "b"
+        \\
+    ));
+    try testing.expectError(error.FormatFailed, formatSource(a, "z.pkg",
+        \\[dependencies]
+        \\x = { path = "../x", path = "../y" }
+        \\
+    ));
+    // Root key-values are outside the manifest subset.
+    try testing.expectError(error.FormatFailed, formatSource(a, "z.pkg", "root = 1\n"));
+}
+
+test "fmt: repository theme/default.ztheme and z.pkg are canonical" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // These repository files are kept canonical; `zig build test` runs from the
+    // repository root (same as the fmt_check gate).
+    const theme_src = try std.fs.cwd().readFileAlloc(a, "theme/default.ztheme", 4 * 1024 * 1024);
+    const theme_out = try formatSource(a, "theme/default.ztheme", theme_src);
+    try testing.expectEqualStrings(theme_src, theme_out);
+    const pkg_src = try std.fs.cwd().readFileAlloc(a, "z.pkg", 4 * 1024 * 1024);
+    const pkg_out = try formatSource(a, "z.pkg", pkg_src);
+    try testing.expectEqualStrings(pkg_src, pkg_out);
 }

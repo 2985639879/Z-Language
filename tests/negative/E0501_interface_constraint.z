@@ -1,0 +1,18 @@
+module main;
+
+// M3-3：泛型约束 T: Shape，NotShape 未实现 Shape → E0501（含缺失方法）。
+
+interface Shape {
+    fn area(self: &Self) -> i32;
+}
+
+struct NotShape {
+    v: i32
+}
+
+fn total<T: Shape>(x: T) -> void {
+}
+
+fn main() -> !void {
+    total(NotShape { v: 1 });
+}

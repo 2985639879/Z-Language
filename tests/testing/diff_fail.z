@@ -1,0 +1,12 @@
+module main;
+
+// M3-3 负向 e2e：diff_test 与 reference 不等，打印输入/期望/实际并 exit 1。
+
+#[diff_test]
+fn diff_bad(x: i64) -> i64 {
+    return x + 1;
+}
+
+fn diff_bad_ref(x: i64) -> i64 {
+    return x;
+}

@@ -65,6 +65,10 @@ pub const Options = struct {
     test_filter: ?[]const u8 = null,
     /// RFC-0013: `z test --bench` mode (run `#[bench]` functions instead of tests).
     test_bench: bool = false,
+    test_seed: u64 = 0,
+    test_fuzz: bool = false,
+    test_diff: bool = false,
+    test_fuzz_iters: u32 = 256,
     /// RFC-0013: measured iterations for `#[bench]` (warmup is always 100).
     test_iters: u32 = 1000,
     /// Where codegen-level diagnostics (unsupported constructs) are reported.
@@ -1069,7 +1073,6 @@ const Self = struct {
         if (id == types.unknown_type) return null;
         return self.tyFromTypeId(id) catch null;
     }
-
 
     // =========================================================================
     // Driver
@@ -4989,7 +4992,6 @@ const Self = struct {
         };
     }
 
-
     // -- M3-2: raw local fixed arrays (safe subset + escape analysis) ---------
 
     fn rawArrayAccessRoot(self: *Self, e: *const ast.Expr, name: []const u8) bool {
@@ -6143,8 +6145,7 @@ const Self = struct {
             const sp = self_param orelse
                 return self.cgErr("E0901", ast.exprSpan(target), "codegen: spawn method '{s}' has no self parameter", .{f.decl.name});
             if (isPtrLike(sp.ty)) {
-                const ptr_text = if (isPtrLike(r.ty)) r.text else if (r.lvalue) try self.fmt("&({s})", .{r.text}) else
-                    return self.cgErr("E0901", x.span, "codegen: spawn method receiver must be an lvalue borrow (M2-9a limitation)", .{});
+                const ptr_text = if (isPtrLike(r.ty)) r.text else if (r.lvalue) try self.fmt("&({s})", .{r.text}) else return self.cgErr("E0901", x.span, "codegen: spawn method receiver must be an lvalue borrow (M2-9a limitation)", .{});
                 try fields.append(.{ .name = "self", .ty = sp.ty, .text = ptr_text });
             } else {
                 const cv = try self.coerce(r, sp.ty);
@@ -6389,9 +6390,9 @@ const Self = struct {
                     }
                 } else {
                     const tname: ?[]const u8 = switch (x.target.*) {
-                    .ident => |id| id.name,
-                    else => null,
-                };
+                        .ident => |id| id.name,
+                        else => null,
+                    };
                     try self.compoundAssign(buf, target, x.op, val, tname);
                     if (root) |nm| {
                         const direct = switch (x.target.*) {
@@ -6992,12 +6993,165 @@ const Self = struct {
         try w.writeAll("};\n");
     }
 
+    // -- M3-3 §19.1: fuzz / diff_test / fixture hooks -------------------------
+
+    fn testParamKind(t: Ty) u8 {
+        return switch (t) {
+            .int => |it| blk: {
+                if (it.alias) |a| {
+                    if (std.mem.eql(u8, a, "usize")) break :blk 2;
+                }
+                if (it.bits == 64 and it.signed) break :blk 1;
+                break :blk 0;
+            },
+            .str => 3,
+            else => 0,
+        };
+    }
+
+    fn emitFixtureCall(self: *Self, w: anytype, m: *const ModuleInput, name: []const u8) !bool {
+        const fi = self.resolveModuleFn(m.name, name) orelse return false;
+        if (fi.params.len != 0 or fi.ret != .void) return false;
+        try w.print("  {s}();\n", .{fi.c_name});
+        return true;
+    }
+
+    fn emitFuzzTest(self: *Self, w: anytype, fd: *const ast.FnDecl, info: FnInfo) !void {
+        const nm = try self.cStringLiteral(fd.name);
+        if (info.ret != .void or info.params.len > 1 or (info.params.len == 1 and testParamKind(info.params[0].ty) == 0)) {
+            try w.print("  printf(\"FAIL %s (fuzz requires void return and 0/1 arg of i64|usize|str)\\n\", {s}); z_failed++;\n", .{nm});
+            return;
+        }
+        const kind: u8 = if (info.params.len == 0) 0 else testParamKind(info.params[0].ty);
+        const seed = self.opts.test_seed;
+        try w.writeAll("  {\n");
+        try w.print("    uint64_t z_rng = z_test_rand(&z_seed_state) ^ UINT64_C(0x9e3779b97f4a7c15);\n", .{});
+        try w.writeAll("    int z_ffail = 0;\n");
+        try w.print("    for (uint32_t z_iter = 0; z_iter < {d}u; z_iter++) {{\n", .{self.opts.test_fuzz_iters});
+        try w.writeAll("      uint64_t z_rand = z_test_rand(&z_rng);\n");
+        var argbuf = Buf.init(self.alloc);
+        const aw = argbuf.writer();
+        switch (kind) {
+            1 => try aw.writeAll("(int64_t)z_rand"),
+            2 => try aw.writeAll("(size_t)z_rand"),
+            3 => {
+                try aw.writeAll("(zstr){z_sbuf, z_slen}");
+            },
+            else => {},
+        }
+        if (kind == 1) {
+            try w.writeAll("      int64_t z_p0 = (int64_t)z_rand;\n");
+        } else if (kind == 2) {
+            try w.writeAll("      size_t z_p0 = (size_t)z_rand;\n");
+        } else if (kind == 3) {
+            try w.writeAll("      uint8_t z_sbuf[32]; size_t z_slen = (size_t)(z_rand % 33u);\n");
+            try w.writeAll("      for (size_t z_j = 0; z_j < z_slen; z_j++) z_sbuf[z_j] = (uint8_t)(97 + (z_test_rand(&z_rng) % 26u));\n");
+        }
+        try w.writeAll("      zrt_flush();\n      pid_t z_pid = fork();\n      if (z_pid == 0) {\n");
+        try w.print("        {s}(", .{info.c_name});
+        if (kind == 1 or kind == 2) {
+            try w.writeAll("z_p0");
+        } else if (kind == 3) {
+            try w.writeAll("(zstr){z_sbuf, z_slen}");
+        }
+        try w.writeAll(");\n        _exit(0);\n      }\n");
+        try w.writeAll("      int z_st = 0; waitpid(z_pid, &z_st, 0);\n");
+        try w.writeAll("      if (!WIFEXITED(z_st) || WEXITSTATUS(z_st) != 0) {\n");
+        if (kind == 1) {
+            try w.print("        printf(\"FAIL %s (fuzz input: x=%lld, seed=%llu, iter=%u)\\n\", {s}, (long long)z_p0, (unsigned long long){d}ull, z_iter);\n", .{ nm, seed });
+        } else if (kind == 2) {
+            try w.print("        printf(\"FAIL %s (fuzz input: x=%zu, seed=%llu, iter=%u)\\n\", {s}, z_p0, (unsigned long long){d}ull, z_iter);\n", .{ nm, seed });
+        } else if (kind == 3) {
+            try w.print("        printf(\"FAIL %s (fuzz input: s=\\\"%.*s\\\", seed=%llu, iter=%u)\\n\", {s}, (int)z_slen, (const char*)z_sbuf, (unsigned long long){d}ull, z_iter);\n", .{ nm, seed });
+        } else {
+            try w.print("        printf(\"FAIL %s (fuzz input: <no args>, seed=%llu, iter=%u)\\n\", {s}, (unsigned long long){d}ull, z_iter);\n", .{ nm, seed });
+        }
+        try w.writeAll("        z_failed++; z_ffail = 1; break;\n      }\n    }\n");
+        try w.print("    if (!z_ffail) {{ printf(\"ok   %s (fuzz)\\n\", {s}); z_passed++; }}\n  }}\n", .{nm});
+    }
+
+    fn emitDiffTest(self: *Self, w: anytype, m: *const ModuleInput, fd: *const ast.FnDecl, info: FnInfo) !void {
+        const nm = try self.cStringLiteral(fd.name);
+        const ref_name = try self.fmt("{s}_ref", .{fd.name});
+        const ref = self.resolveModuleFn(m.name, ref_name) orelse {
+            try w.print("  printf(\"FAIL %s (diff_test reference not found)\\n\", {s}); z_failed++;\n", .{nm});
+            return;
+        };
+        const comparable = switch (info.ret) {
+            .str, .bool_, .char_, .int, .float => true,
+            else => false,
+        };
+        if (!comparable or info.params.len > 1 or ref.params.len != info.params.len or
+            (info.params.len == 1 and (testParamKind(info.params[0].ty) == 0 or testParamKind(ref.params[0].ty) == 0)))
+        {
+            try w.print("  printf(\"FAIL %s (diff_test requires comparable ret and matching 0/1 arg)\\n\", {s}); z_failed++;\n", .{nm});
+            return;
+        }
+        const kind: u8 = if (info.params.len == 0) 0 else testParamKind(info.params[0].ty);
+        try w.writeAll("  {\n    uint64_t z_rng = z_test_rand(&z_seed_state) ^ UINT64_C(0x9e3779b97f4a7c15);\n");
+        try w.writeAll("    int z_dfail = 0;\n");
+        try w.print("    for (uint32_t z_iter = 0; z_iter < {d}u; z_iter++) {{\n", .{self.opts.test_fuzz_iters});
+        try w.writeAll("      uint64_t z_rand = z_test_rand(&z_rng);\n");
+        if (kind == 1) {
+            try w.writeAll("      int64_t z_p0 = (int64_t)z_rand;\n");
+        } else if (kind == 2) {
+            try w.writeAll("      size_t z_p0 = (size_t)z_rand;\n");
+        } else if (kind == 3) {
+            try w.writeAll("      uint8_t z_sbuf[32]; size_t z_slen = (size_t)(z_rand % 33u);\n");
+            try w.writeAll("      for (size_t z_j = 0; z_j < z_slen; z_j++) z_sbuf[z_j] = (uint8_t)(97 + (z_test_rand(&z_rng) % 26u));\n");
+        }
+        const call_args: []const u8 = switch (kind) {
+            1, 2 => "z_p0",
+            3 => "(zstr){z_sbuf, z_slen}",
+            else => "",
+        };
+        const cc = if (info.ret == .str) "zstr" else try self.cType(info.ret);
+        try w.print("      {s} z_exp = {s}({s}); {s} z_act = {s}({s});\n", .{ cc, ref.c_name, call_args, cc, info.c_name, call_args });
+        if (info.ret == .str) {
+            try w.writeAll("      if (!zrt_str_eq(z_exp, z_act)) {\n");
+        } else {
+            try w.writeAll("      if (z_exp != z_act) {\n");
+        }
+        try w.writeAll("        printf(\"FAIL %s (diff input");
+        if (kind == 3) try w.writeAll(": s=\\\"%.*s\\\"") else if (kind == 2) try w.writeAll(": x=%zu") else if (kind == 1) try w.writeAll(": x=%lld") else try w.writeAll(": <no args>");
+        if (info.ret == .str) {
+            try w.writeAll(", expected=\\\"%.*s\\\", actual=\\\"%.*s\\\")\\n\", ");
+        } else {
+            try w.writeAll(", expected=%lld, actual=%lld)\\n\", ");
+        }
+        try w.print("{s}", .{nm});
+        if (kind == 3) try w.writeAll(", (int)z_slen, (const char*)z_sbuf") else if (kind == 2) try w.writeAll(", z_p0") else if (kind == 1) try w.writeAll(", (long long)z_p0");
+        if (info.ret == .str) {
+            try w.writeAll(", (int)z_exp.len, (const char*)z_exp.ptr, (int)z_act.len, (const char*)z_act.ptr");
+        } else {
+            try w.writeAll(", (long long)z_exp, (long long)z_act");
+        }
+        try w.writeAll("); z_failed++; z_dfail = 1; break;\n      }\n");
+        try w.writeAll("    }\n");
+        try w.print("    if (!z_dfail) {{ printf(\"ok   %s (diff)\\n\", {s}); z_passed++; }}\n  }}\n", .{nm});
+    }
+
     fn genEntryPoint(self: *Self) !void {
         const w = self.output.writer();
         try self.output.appendSlice("\n/* ---- entry point ---- */\n");
         try self.emitErrorRegistration(w);
         const reg = self.error_list.items.len != 0;
         if (self.opts.test_mode) {
+            var has_fuzz = false;
+            var has_diff = false;
+            for (self.opts.modules[0].file.items) |it| {
+                switch (it) {
+                    .fn_decl => |f| {
+                        if (f.hasAttr("fuzz")) has_fuzz = true;
+                        if (f.hasAttr("diff_test")) has_diff = true;
+                    },
+                    else => {},
+                }
+            }
+            if (has_fuzz or has_diff) {
+                try w.writeAll("#include <unistd.h>\n#include <sys/wait.h>\n");
+                try w.writeAll("static uint64_t z_test_rand(uint64_t *s) { uint64_t x = *s; x ^= x << 13; x ^= x >> 7; x ^= x << 17; *s = x; return x; }\n");
+            }
             // RFC-0014: capture process args for std.process (`zrt_set_args`).
             try w.writeAll("void zrt_set_args(int argc, char **argv);\n");
             try w.writeAll("int main(int argc, char **argv) {\n");
@@ -7008,6 +7162,10 @@ const Self = struct {
             } else {
                 try w.writeAll("  int z_passed = 0;\n  int z_failed = 0;\n  int z_skipped = 0;\n");
             }
+            if (has_fuzz or has_diff) {
+                try w.print("  uint64_t z_seed_state = {d}ull;\n", .{self.opts.test_seed});
+            }
+            _ = try self.emitFixtureCall(w, &self.opts.modules[0], "before_all");
             const filter = self.opts.test_filter;
             for (self.opts.modules[0..1]) |m| {
                 for (m.file.items) |item| {
@@ -7017,10 +7175,26 @@ const Self = struct {
                     };
                     const is_test = fd.hasAttr("test") or fd.hasAttr("should_panic");
                     const is_bench = fd.hasAttr("bench");
+                    const is_fuzz = fd.hasAttr("fuzz");
+                    const is_diff = fd.hasAttr("diff_test");
                     if (filter) |needle| {
                         if (std.mem.indexOf(u8, fd.name, needle) == null) continue;
                     }
+                    if (self.opts.test_fuzz and !is_fuzz) continue;
+                    if (self.opts.test_diff and !is_diff) continue;
                     const info = self.resolveModuleFn(m.name, fd.name) orelse continue;
+                    if (is_fuzz) {
+                        _ = try self.emitFixtureCall(w, &m, "before_each");
+                        try self.emitFuzzTest(w, fd, info.*);
+                        _ = try self.emitFixtureCall(w, &m, "after_each");
+                        continue;
+                    }
+                    if (is_diff) {
+                        _ = try self.emitFixtureCall(w, &m, "before_each");
+                        try self.emitDiffTest(w, &m, fd, info.*);
+                        _ = try self.emitFixtureCall(w, &m, "after_each");
+                        continue;
+                    }
                     const nm = try self.cStringLiteral(fd.name);
                     if (self.opts.test_bench) {
                         // `z test --bench`: only #[bench] functions (functions that
@@ -7057,6 +7231,7 @@ const Self = struct {
                         try w.print("  printf(\"skip %s\\n\", {s}); z_skipped++;\n", .{nm});
                         continue;
                     }
+                    _ = try self.emitFixtureCall(w, &m, "before_each");
                     if (fd.hasAttr("should_panic")) {
                         switch (info.ret) {
                             .error_union => |inner| {
@@ -7071,6 +7246,7 @@ const Self = struct {
                                 try w.print("  printf(\"FAIL %s (should_panic requires a fallible return type)\\n\", {s}); z_failed++;\n", .{nm});
                             },
                         }
+                        _ = try self.emitFixtureCall(w, &m, "after_each");
                         continue;
                     }
                     switch (info.ret) {
@@ -7090,8 +7266,10 @@ const Self = struct {
                             try w.print("  {{ {s} z_r = {s}(); (void)z_r; printf(\"ok   %s\\n\", {s}); z_passed++; }}\n", .{ rcc, info.c_name, nm });
                         },
                     }
+                    _ = try self.emitFixtureCall(w, &m, "after_each");
                 }
             }
+            _ = try self.emitFixtureCall(w, &self.opts.modules[0], "after_all");
             if (self.opts.test_bench) {
                 try w.writeAll("  zrt_flush();\n  printf(\"bench: %d benches, %d failed\\n\", z_benches, z_failed);\n  return z_failed == 0 ? 0 : 1;\n}\n");
             } else {
@@ -7126,8 +7304,8 @@ const Self = struct {
 
 fn isPrimitiveName(name: []const u8) bool {
     const names = [_][]const u8{
-        "void", "bool",   "char", "str",    "i8", "i16", "i32", "i64",
-        "u8",   "u16",    "u32",  "u64",    "isize", "usize", "f32", "f64",
+        "void", "bool", "char", "str", "i8",    "i16",   "i32", "i64",
+        "u8",   "u16",  "u32",  "u64", "isize", "usize", "f32", "f64",
     };
     for (names) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
@@ -7223,13 +7401,13 @@ fn isStrLikeFree(t: Ty) bool {
 
 fn isCKeyword(name: []const u8) bool {
     const kws = [_][]const u8{
-        "auto",     "break",  "case",     "char",   "const",    "continue",
-        "default",  "do",     "double",   "else",   "enum",     "extern",
-        "float",    "for",    "goto",     "if",     "inline",   "int",
-        "long",     "register", "restrict", "return", "short",  "signed",
-        "sizeof",   "static", "struct",   "switch", "typedef",  "union",
-        "unsigned", "void",   "volatile", "while",  "bool",     "true",
-        "false",    "NULL",   "main",
+        "auto",     "break",    "case",     "char",   "const",   "continue",
+        "default",  "do",       "double",   "else",   "enum",    "extern",
+        "float",    "for",      "goto",     "if",     "inline",  "int",
+        "long",     "register", "restrict", "return", "short",   "signed",
+        "sizeof",   "static",   "struct",   "switch", "typedef", "union",
+        "unsigned", "void",     "volatile", "while",  "bool",    "true",
+        "false",    "NULL",     "main",
     };
     for (kws) |k| if (std.mem.eql(u8, k, name)) return true;
     return false;
@@ -7859,7 +8037,6 @@ test "codegen: error union + catch, error codes, test mode" {
     try t.compileRun(c, "5\n");
 }
 
-
 test "codegen: concrete error sets (Set!T) + exhaustive match err (RFC-0002)" {
     var t: TestBuilder = undefined;
     t.init();
@@ -7957,7 +8134,6 @@ test "codegen: concrete error sets (Set!T) + exhaustive match err (RFC-0002)" {
 
     try t.compileRun(c, "not_found\n");
 }
-
 
 test "codegen: generic fn monomorphization (RFC-0004) — two instantiations" {
     var t: TestBuilder = undefined;
@@ -8067,7 +8243,6 @@ test "codegen: generic fn monomorphization (RFC-0004) — two instantiations" {
 
     try t.compileRun(c, "5\nhi\n");
 }
-
 
 test "codegen: generic instantiation C name never aliases a user function (collision fix)" {
     var t: TestBuilder = undefined;
@@ -8233,7 +8408,6 @@ test "codegen: instance names stay unique even if sanitize() collides" {
     try t.compileRun(c, "ok\n");
 }
 
-
 test "codegen: generic aggregates (Box<T>, Pair<A,B>, nested) typedefs/methods/init (RFC-0005)" {
     var t: TestBuilder = undefined;
     t.init();
@@ -8292,7 +8466,7 @@ test "codegen: generic aggregates (Box<T>, Pair<A,B>, nested) typedefs/methods/i
         .{ .name = "first", .ty = t.namedTy("A"), .span = .{} },
         .{ .name = "second", .ty = t.namedTy("B"), .span = .{} },
     }, &[_]*ast.FnDecl{});
-    pair_decl.generics = &[_]ast.GenericParam{.{ .name = "A" }, .{ .name = "B" }};
+    pair_decl.generics = &[_]ast.GenericParam{ .{ .name = "A" }, .{ .name = "B" } };
 
     // ---- Program aggregates for each instance (checker's metadata)
     try prog.aggregates.put("Box$i32", try t.aggInfo("Box$i32", &[_]types.FieldInfo{
@@ -8339,24 +8513,36 @@ test "codegen: generic aggregates (Box<T>, Pair<A,B>, nested) typedefs/methods/i
 
     // ---- instantiations (order defines emission/dedupe)
     try prog.instantiations.append(.{
-        .base_name = "Box", .kind = .aggregate,
-        .type_args = &[_]types.TypeId{i32_id}, .type_names = &[_][]const u8{"i32"},
-        .mangled = "Box$i32", .struct_decl = box_decl,
+        .base_name = "Box",
+        .kind = .aggregate,
+        .type_args = &[_]types.TypeId{i32_id},
+        .type_names = &[_][]const u8{"i32"},
+        .mangled = "Box$i32",
+        .struct_decl = box_decl,
     });
     try prog.instantiations.append(.{
-        .base_name = "Box", .kind = .aggregate,
-        .type_args = &[_]types.TypeId{str_id}, .type_names = &[_][]const u8{"str"},
-        .mangled = "Box$str", .struct_decl = box_decl,
+        .base_name = "Box",
+        .kind = .aggregate,
+        .type_args = &[_]types.TypeId{str_id},
+        .type_names = &[_][]const u8{"str"},
+        .mangled = "Box$str",
+        .struct_decl = box_decl,
     });
     try prog.instantiations.append(.{
-        .base_name = "Pair", .kind = .aggregate,
-        .type_args = &[_]types.TypeId{ i32_id, str_id }, .type_names = &[_][]const u8{ "i32", "str" },
-        .mangled = "Pair$i32$str", .struct_decl = pair_decl,
+        .base_name = "Pair",
+        .kind = .aggregate,
+        .type_args = &[_]types.TypeId{ i32_id, str_id },
+        .type_names = &[_][]const u8{ "i32", "str" },
+        .mangled = "Pair$i32$str",
+        .struct_decl = pair_decl,
     });
     try prog.instantiations.append(.{
-        .base_name = "Box", .kind = .aggregate,
-        .type_args = &[_]types.TypeId{box_i32_id}, .type_names = &[_][]const u8{"Box$i32"},
-        .mangled = "Box$Box$i32", .struct_decl = box_decl,
+        .base_name = "Box",
+        .kind = .aggregate,
+        .type_args = &[_]types.TypeId{box_i32_id},
+        .type_names = &[_][]const u8{"Box$i32"},
+        .mangled = "Box$Box$i32",
+        .struct_decl = box_decl,
     });
 
     // ---- main: struct init / field access / instance method calls
@@ -8456,9 +8642,12 @@ test "codegen: generic enum instance (Maybe<T>) typedef + payload + match (RFC-0
     };
     try prog.enums.put("Maybe$i32", inst);
     try prog.instantiations.append(.{
-        .base_name = "Maybe", .kind = .aggregate,
-        .type_args = &[_]types.TypeId{i32_id}, .type_names = &[_][]const u8{"i32"},
-        .mangled = "Maybe$i32", .struct_decl = null,
+        .base_name = "Maybe",
+        .kind = .aggregate,
+        .type_args = &[_]types.TypeId{i32_id},
+        .type_names = &[_][]const u8{"i32"},
+        .mangled = "Maybe$i32",
+        .struct_decl = null,
     });
 
     const m_ty = t.namedTyArgs("Maybe", &[_]*ast.TypeRef{t.namedTy("i32")});
@@ -8501,7 +8690,6 @@ test "codegen: generic enum instance (Maybe<T>) typedef + payload + match (RFC-0
     try t.compileRun(c, "3\n");
 }
 
-
 test "codegen: §8.4.3 check elimination + stats (const index / dedupe / fold / for-in)" {
     var t: TestBuilder = undefined;
     t.init();
@@ -8538,12 +8726,14 @@ test "codegen: §8.4.3 check elimination + stats (const index / dedupe / fold / 
         t.letStmt("i", usize_t, t.intLit("1"), true),
         t.letStmt("c", null, t.e(.{ .index = .{ .obj = t.ident("a"), .index = t.intLit("2"), .span = .{} } }), false),
         t.letStmt("d", null, t.e(.{ .index = .{ .obj = t.ident("a"), .index = i_ident, .span = .{} } }), false),
-        t.letStmt("e", null, t.binary(.add,
+        t.letStmt("e", null, t.binary(
+            .add,
             t.e(.{ .index = .{ .obj = t.ident("a"), .index = i_ident, .span = .{} } }),
             t.e(.{ .index = .{ .obj = t.ident("a"), .index = i_ident, .span = .{} } }),
         ), false),
         t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(
-            t.binary(.add, t.binary(.add, c_ident, d_ident), e_ident), t.namedTy("i64"),
+            t.binary(.add, t.binary(.add, c_ident, d_ident), e_ident),
+            t.namedTy("i64"),
         )})),
         t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
         t.exprStmt(t.builtin("@print_i", &[_]*ast.Expr{t.cast(t.binary(.add, t.intLit("2"), t.intLit("3")), t.namedTy("i64"))})),
@@ -8631,7 +8821,6 @@ test "codegen: §8.4.3.3 slice range merged + const folding arithmetic" {
     try testing.expectEqual(@as(u64, 0), stats.emitted);
 }
 
-
 test "codegen: §8.4.3.4 while-induction bounds elimination + emitted/C consistency" {
     var t: TestBuilder = undefined;
     t.init();
@@ -8690,7 +8879,6 @@ test "codegen: §8.4.3.4 while-induction bounds elimination + emitted/C consiste
     try testing.expectEqual(stats.emitted, actual);
 }
 
-
 test "codegen: dyn dispatch (RFC-0006) — fat pointer, vtables, ?dyn, @sizeOf" {
     var t: TestBuilder = undefined;
     t.init();
@@ -8739,7 +8927,8 @@ test "codegen: dyn dispatch (RFC-0006) — fat pointer, vtables, ?dyn, @sizeOf" 
         &[_]ast.Param{.{ .name = "self", .ty = t.ptrTy(t.namedTy("Point"), false), .is_self = true, .span = .{} }},
         f64t,
         t.block(&[_]*ast.Stmt{
-            t.retStmt(t.binary(.add,
+            t.retStmt(t.binary(
+                .add,
                 t.binary(.mul, t.field(t.selfRef(), "x"), t.field(t.selfRef(), "x")),
                 t.binary(.mul, t.field(t.selfRef(), "y"), t.field(t.selfRef(), "y")),
             )),
@@ -8903,7 +9092,8 @@ test "codegen: dyn dispatch (RFC-0006) — fat pointer, vtables, ?dyn, @sizeOf" 
         t.exprStmt(t.builtin("@print_f", &[_]*ast.Expr{t.call(t.field(t.field(t.ident("h"), "d"), "area"), &[_]*ast.Expr{})})),
         t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
         t.exprStmt(t.builtin("@print_u", &[_]*ast.Expr{t.cast(
-            t.builtin("@sizeOf", &[_]*ast.Expr{t.ident("dyn Shape")}), t.namedTy("u64"),
+            t.builtin("@sizeOf", &[_]*ast.Expr{t.ident("dyn Shape")}),
+            t.namedTy("u64"),
         )})),
         t.exprStmt(t.builtin("@println", &[_]*ast.Expr{t.strLit("")})),
     }, null);
@@ -8950,7 +9140,6 @@ test "codegen: dyn dispatch (RFC-0006) — fat pointer, vtables, ?dyn, @sizeOf" 
     try testing.expect(std.mem.indexOf(u8, c, "z_dyn_Shape d;") != null); // Holder field
     try t.compileRun(c, "25\n100\n4\n100\n100\n100\n16\n");
 }
-
 
 test "codegen: RFC-0007 explicit type args — @sizeOf(Type), explicit init, turbofish dedupe, generic method" {
     var t: TestBuilder = undefined;
@@ -9107,7 +9296,6 @@ test "codegen: RFC-0007 explicit type args — @sizeOf(Type), explicit init, tur
 
     try t.compileRun(c, "7\nx\n4\n64\n16\n5\n6\n");
 }
-
 
 test "codegen: RFC-0009 scope/spawn/detach emit — enter/leave pairing, cancel-before-defer, thunks" {
     var t: TestBuilder = undefined;
@@ -9338,7 +9526,8 @@ test "codegen: RFC-0009 concurrency e2e — spawn join sum, nested scope, detach
             t.spawnStmt(t.call(t.ident("detach_job"), &[_]*ast.Expr{addr.of(&t, "flag")}), true),
             t.letStmt("spins", i32t, t.intLit("0"), true),
             t.whileStmt(
-                t.binary(.and_,
+                t.binary(
+                    .and_,
                     t.binary(.eq, t.call(t.ident("zrt_atomic_i32_load"), &[_]*ast.Expr{addr.of(&t, "flag")}), t.intLit("0")),
                     t.binary(.lt, t.ident("spins"), t.intLit("50000000")),
                 ),
@@ -9584,10 +9773,8 @@ test "codegen: RFC-0011 function pointers — let/param/field/array, extern call
         .{ .name = "user", .ty = raw_u8, .span = .{} },
     }, i32t);
 
-    const add1 = t.fnDeclPtr("add1", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, i32t,
-        t.block(&[_]*ast.Stmt{t.retStmt(t.binary(.add, t.ident("x"), t.intLit("1")))}, null), &[_][]const u8{});
-    const triple = t.fnDeclPtr("triple", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, i32t,
-        t.block(&[_]*ast.Stmt{t.retStmt(t.binary(.mul, t.ident("x"), t.intLit("3")))}, null), &[_][]const u8{});
+    const add1 = t.fnDeclPtr("add1", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, i32t, t.block(&[_]*ast.Stmt{t.retStmt(t.binary(.add, t.ident("x"), t.intLit("1")))}, null), &[_][]const u8{});
+    const triple = t.fnDeclPtr("triple", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, i32t, t.block(&[_]*ast.Stmt{t.retStmt(t.binary(.mul, t.ident("x"), t.intLit("3")))}, null), &[_][]const u8{});
     const http_handler = t.fnDeclPtr("http_handler", &[_]ast.Param{
         .{ .name = "req", .ty = u64t, .span = .{} },
         .{ .name = "res", .ty = u64t, .span = .{} },
@@ -9701,8 +9888,7 @@ test "codegen: wildcard `let _ = expr;` never declares a C variable" {
     t.init();
     defer t.deinit();
     const i32t = t.namedTy("i32");
-    const side = t.fnDeclPtr("side", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, i32t,
-        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("x"))}, null), &[_][]const u8{});
+    const side = t.fnDeclPtr("side", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, i32t, t.block(&[_]*ast.Stmt{t.retStmt(t.ident("x"))}, null), &[_][]const u8{});
     const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")), t.block(&[_]*ast.Stmt{
         t.letStmt("_", null, t.call(t.ident("side"), &[_]*ast.Expr{t.intLit("1")}), false),
         t.letStmt("_", null, t.call(t.ident("side"), &[_]*ast.Expr{t.intLit("2")}), false),
@@ -9726,28 +9912,19 @@ test "codegen: RFC-0013 test-mode — should_panic/ignore/bench/filter/summary s
     const err_void = t.errUnionTy(voidt);
 
     // fn pass_one() -> !void {}  // #[test]
-    const pass_one = t.fnDeclPtr("pass_one", &[_]ast.Param{}, err_void,
-        t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{"test"});
+    const pass_one = t.fnDeclPtr("pass_one", &[_]ast.Param{}, err_void, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{"test"});
     // fn panic_ok() -> !void { return error.boom; }  // #[test] #[should_panic]
-    const panic_ok = t.fnDeclPtr("panic_ok", &[_]ast.Param{}, err_void,
-        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.boom"))}, null),
-        &[_][]const u8{ "test", "should_panic" });
+    const panic_ok = t.fnDeclPtr("panic_ok", &[_]ast.Param{}, err_void, t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.boom"))}, null), &[_][]const u8{ "test", "should_panic" });
     // fn panic_bad() -> void {}  // #[test] #[should_panic] (not fallible)
-    const panic_bad = t.fnDeclPtr("panic_bad", &[_]ast.Param{}, voidt,
-        t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{ "test", "should_panic" });
+    const panic_bad = t.fnDeclPtr("panic_bad", &[_]ast.Param{}, voidt, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{ "test", "should_panic" });
     // #test #ignore
-    const ignored = t.fnDeclPtr("ignored_test", &[_]ast.Param{}, voidt,
-        t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{ "test", "ignore" });
+    const ignored = t.fnDeclPtr("ignored_test", &[_]ast.Param{}, voidt, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{ "test", "ignore" });
     // #[bench] only
-    const bench_fn = t.fnDeclPtr("bench_fn", &[_]ast.Param{}, voidt,
-        t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{"bench"});
+    const bench_fn = t.fnDeclPtr("bench_fn", &[_]ast.Param{}, voidt, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{"bench"});
     // #[test] #[bench] -> test priority
-    const dual = t.fnDeclPtr("dual_fn", &[_]ast.Param{}, voidt,
-        t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{ "test", "bench" });
+    const dual = t.fnDeclPtr("dual_fn", &[_]ast.Param{}, voidt, t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{ "test", "bench" });
     // #[test] returning an error -> FAIL
-    const fail_test = t.fnDeclPtr("fail_test", &[_]ast.Param{}, err_void,
-        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.boom"))}, null),
-        &[_][]const u8{"test"});
+    const fail_test = t.fnDeclPtr("fail_test", &[_]ast.Param{}, err_void, t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.boom"))}, null), &[_][]const u8{"test"});
     const f = t.file(&[_]ast.Item{
         .{ .fn_decl = pass_one },
         .{ .fn_decl = panic_ok },
@@ -9801,10 +9978,8 @@ test "codegen: RFC-0013 test-mode — should_panic/ignore/bench/filter/summary s
         .{ .fn_decl = fail_test },
     });
     const c_fail = try t.emitTestProgram(fail_file, null, false, 1000);
-    try t.compileRunExpect(c_fail,
-        "ok   pass_one\nFAIL panic_bad (should_panic requires a fallible return type)\nFAIL fail_test (error boom)\ntest: 1 passed, 2 failed, 0 skipped\n", 1);
+    try t.compileRunExpect(c_fail, "ok   pass_one\nFAIL panic_bad (should_panic requires a fallible return type)\nFAIL fail_test (error boom)\ntest: 1 passed, 2 failed, 0 skipped\n", 1);
 }
-
 
 test "codegen: RFC-0014 main captures argv via zrt_set_args (ordinary + test mode)" {
     var t: TestBuilder = undefined;
@@ -9814,8 +9989,7 @@ test "codegen: RFC-0014 main captures argv via zrt_set_args (ordinary + test mod
         const hdr = std.fs.cwd().readFileAlloc(t.alloc, "runtime/zrt.h", 4 * 1024 * 1024) catch return error.SkipZigTest;
         if (std.mem.indexOf(u8, hdr, "zrt_set_args") == null) return error.SkipZigTest;
     }
-    const argc_fn = t.fnDeclPtr("zrt_argc", &[_]ast.Param{}, t.namedTy("usize"),
-        t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    const argc_fn = t.fnDeclPtr("zrt_argc", &[_]ast.Param{}, t.namedTy("usize"), t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
     argc_fn.is_extern = true;
     argc_fn.body = null;
     const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")), t.block(&[_]*ast.Stmt{
@@ -9834,7 +10008,6 @@ test "codegen: RFC-0014 main captures argv via zrt_set_args (ordinary + test mod
     try t.compileRunWithArgs(c, "4\n", &[_][]const u8{ "alpha", "beta", "gamma" });
 }
 
-
 test "codegen: E!T error returns zero-initialize aggregate payloads (.val = {0}) without C warnings" {
     var t: TestBuilder = undefined;
     t.init();
@@ -9848,16 +10021,11 @@ test "codegen: E!T error returns zero-initialize aggregate payloads (.val = {0})
         .{ .name = "x", .ty = i32t, .span = .{} },
         .{ .name = "y", .ty = i32t, .span = .{} },
     }, &[_]*ast.FnDecl{});
-    const f_str = t.fnDeclPtr("f_str", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, str_err,
-        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.e_bad"))}, null), &[_][]const u8{});
-    const f_opt = t.fnDeclPtr("f_opt", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, opt_err,
-        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.e_bad"))}, null), &[_][]const u8{});
-    const f_arr = t.fnDeclPtr("f_arr", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, arr_err,
-        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.e_bad"))}, null), &[_][]const u8{});
-    const f_p = t.fnDeclPtr("f_p", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, p_err,
-        t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.e_bad"))}, null), &[_][]const u8{});
-    const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")),
-        t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    const f_str = t.fnDeclPtr("f_str", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, str_err, t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.e_bad"))}, null), &[_][]const u8{});
+    const f_opt = t.fnDeclPtr("f_opt", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, opt_err, t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.e_bad"))}, null), &[_][]const u8{});
+    const f_arr = t.fnDeclPtr("f_arr", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, arr_err, t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.e_bad"))}, null), &[_][]const u8{});
+    const f_p = t.fnDeclPtr("f_p", &[_]ast.Param{.{ .name = "x", .ty = i32t, .span = .{} }}, p_err, t.block(&[_]*ast.Stmt{t.retStmt(t.ident("error.e_bad"))}, null), &[_][]const u8{});
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")), t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
     const c = try t.emitProgram(t.file(&[_]ast.Item{
         .{ .fn_decl = f_str },
         .{ .fn_decl = f_opt },
@@ -9871,7 +10039,6 @@ test "codegen: E!T error returns zero-initialize aggregate payloads (.val = {0})
     try testing.expectEqual(@as(usize, 4), std.mem.count(u8, c, ".val = {0} };"));
     try t.compileRunFiles(c, "", &[_][]const u8{"void probe(void) {}"});
 }
-
 
 fn testRegion(c: []const u8, marker: []const u8) ?[]const u8 {
     const start = std.mem.indexOf(u8, c, marker) orelse return null;
@@ -9988,8 +10155,7 @@ test "codegen: §8.4 guard-aware BCE — then-branch facts, negatives, invalidat
         t.retStmt(t.e(.{ .unary = .{ .op = .neg, .operand = t.intLit("1"), .span = .{} } })),
     }, null), &[_][]const u8{});
 
-    const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")),
-        t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")), t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
     const c = try t.emitProgram(t.file(&[_]ast.Item{
         .{ .fn_decl = probe },
         .{ .fn_decl = guarded },
@@ -10032,34 +10198,31 @@ test "codegen: §8.4 LICM-lite — invariant @len hoisted out of loops (and not 
     probe.body = null;
 
     // fn sum(xs: []i32) -> i32 { var i=0; var s=0; while (i<@len(xs)) { s += xs[i]; i += 1; } return s; }
-    const sum = t.fnDeclPtr("sum", &[_]ast.Param{.{ .name = "xs", .ty = sl, .span = .{} }}, i32t,
-        t.block(&[_]*ast.Stmt{
-            t.letStmt("i", uszt, t.intLit("0"), true),
-            t.letStmt("s", i32t, t.intLit("0"), true),
-            t.whileStmt(t.binary(.lt, i_var, len_xs), t.block(&[_]*ast.Stmt{
-                t.assignStmt(t.ident("s"), .add, t.index(xs, i_var)),
-                t.assignStmt(i_var, .add, t.intLit("1")),
-            }, null)),
-            t.retStmt(t.ident("s")),
-        }, null), &[_][]const u8{});
+    const sum = t.fnDeclPtr("sum", &[_]ast.Param{.{ .name = "xs", .ty = sl, .span = .{} }}, i32t, t.block(&[_]*ast.Stmt{
+        t.letStmt("i", uszt, t.intLit("0"), true),
+        t.letStmt("s", i32t, t.intLit("0"), true),
+        t.whileStmt(t.binary(.lt, i_var, len_xs), t.block(&[_]*ast.Stmt{
+            t.assignStmt(t.ident("s"), .add, t.index(xs, i_var)),
+            t.assignStmt(i_var, .add, t.intLit("1")),
+        }, null)),
+        t.retStmt(t.ident("s")),
+    }, null), &[_][]const u8{});
     // fn mutable_loop(mut xs: []i32): element write in body -> do not hoist.
-    const mut_loop = t.fnDeclPtr("mut_loop", &[_]ast.Param{.{ .name = "xs", .ty = sl, .span = .{} }}, null,
-        t.block(&[_]*ast.Stmt{
-            t.letStmt("i", uszt, t.intLit("0"), true),
-            t.whileStmt(t.binary(.lt, i_var, len_xs), t.block(&[_]*ast.Stmt{
-                t.assignStmt(t.index(xs, i_var), .assign, t.intLit("0")),
-                t.assignStmt(i_var, .add, t.intLit("1")),
-            }, null)),
-        }, null), &[_][]const u8{});
+    const mut_loop = t.fnDeclPtr("mut_loop", &[_]ast.Param{.{ .name = "xs", .ty = sl, .span = .{} }}, null, t.block(&[_]*ast.Stmt{
+        t.letStmt("i", uszt, t.intLit("0"), true),
+        t.whileStmt(t.binary(.lt, i_var, len_xs), t.block(&[_]*ast.Stmt{
+            t.assignStmt(t.index(xs, i_var), .assign, t.intLit("0")),
+            t.assignStmt(i_var, .add, t.intLit("1")),
+        }, null)),
+    }, null), &[_][]const u8{});
     // fn called_loop: unknown call in body -> do not hoist.
-    const called_loop = t.fnDeclPtr("called_loop", &[_]ast.Param{.{ .name = "xs", .ty = sl, .span = .{} }}, null,
-        t.block(&[_]*ast.Stmt{
-            t.letStmt("i", uszt, t.intLit("0"), true),
-            t.whileStmt(t.binary(.lt, i_var, len_xs), t.block(&[_]*ast.Stmt{
-                t.exprStmt(t.call(t.ident("probe"), &[_]*ast.Expr{})),
-                t.assignStmt(i_var, .add, t.intLit("1")),
-            }, null)),
-        }, null), &[_][]const u8{});
+    const called_loop = t.fnDeclPtr("called_loop", &[_]ast.Param{.{ .name = "xs", .ty = sl, .span = .{} }}, null, t.block(&[_]*ast.Stmt{
+        t.letStmt("i", uszt, t.intLit("0"), true),
+        t.whileStmt(t.binary(.lt, i_var, len_xs), t.block(&[_]*ast.Stmt{
+            t.exprStmt(t.call(t.ident("probe"), &[_]*ast.Expr{})),
+            t.assignStmt(i_var, .add, t.intLit("1")),
+        }, null)),
+    }, null), &[_][]const u8{});
     const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")), t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
     const c = try t.emitProgram(t.file(&[_]ast.Item{
         .{ .fn_decl = probe },
@@ -10079,7 +10242,6 @@ test "codegen: §8.4 LICM-lite — invariant @len hoisted out of loops (and not 
     }
     try t.compileRunFiles(c, "", &[_][]const u8{"void probe(void) {}"});
 }
-
 
 test "codegen: §8.4 M2-16 checked-arithmetic elimination — in-range loops vs unknown ranges" {
     var t: TestBuilder = undefined;
@@ -10111,13 +10273,12 @@ test "codegen: §8.4 M2-16 checked-arithmetic elimination — in-range loops vs 
         t.assignStmt(t.ident("acc"), .add, t.call(t.ident("probe_i32"), &[_]*ast.Expr{})),
         t.assignStmt(t.ident("i"), .add, t.intLit("1")),
     }, null);
-    const unknown = t.fnDeclPtr("unknown", &[_]ast.Param{.{ .name = "n", .ty = uszt, .span = .{} }}, i32t,
-        t.block(&[_]*ast.Stmt{
-            t.letStmt("acc", i32t, t.intLit("0"), true),
-            t.letStmt("i", uszt, t.intLit("0"), true),
-            t.whileStmt(t.binary(.lt, t.ident("i"), t.ident("n")), unk_inner),
-            t.retStmt(t.ident("acc")),
-        }, null), &[_][]const u8{});
+    const unknown = t.fnDeclPtr("unknown", &[_]ast.Param{.{ .name = "n", .ty = uszt, .span = .{} }}, i32t, t.block(&[_]*ast.Stmt{
+        t.letStmt("acc", i32t, t.intLit("0"), true),
+        t.letStmt("i", uszt, t.intLit("0"), true),
+        t.whileStmt(t.binary(.lt, t.ident("i"), t.ident("n")), unk_inner),
+        t.retStmt(t.ident("acc")),
+    }, null), &[_][]const u8{});
     const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")), t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
     const c = try t.emitProgram(t.file(&[_]ast.Item{
         .{ .fn_decl = probe },
@@ -10136,7 +10297,6 @@ test "codegen: §8.4 M2-16 checked-arithmetic elimination — in-range loops vs 
     try testing.expect(std.mem.indexOf(u8, unk_r, "zrt_add_i32") != null);
     try t.compileRunFiles(c, "", &[_][]const u8{"int probe_i32(void) { return 1; }"});
 }
-
 
 test "codegen: §8.4 M2-17 constant-bound guard facts + p*p induction" {
     var t: TestBuilder = undefined;
@@ -10212,8 +10372,7 @@ test "codegen: §8.4 M2-17 constant-bound guard facts + p*p induction" {
     // p*p induction: fn sq() -> usize { var p: usize = 2; while (p * p < 512) { p += 1; } return p; }
     const sq = t.fnDeclPtr("sq", &[_]ast.Param{}, uszt, t.block(&[_]*ast.Stmt{
         t.letStmt("p", uszt, t.intLit("2"), true),
-        t.whileStmt(t.binary(.lt, t.binary(.mul, t.ident("p"), t.ident("p")), t.intLit("512")),
-            t.block(&[_]*ast.Stmt{t.assignStmt(t.ident("p"), .add, t.intLit("1"))}, null)),
+        t.whileStmt(t.binary(.lt, t.binary(.mul, t.ident("p"), t.ident("p")), t.intLit("512")), t.block(&[_]*ast.Stmt{t.assignStmt(t.ident("p"), .add, t.intLit("1"))}, null)),
         t.retStmt(t.ident("p")),
     }, null), &[_][]const u8{});
     const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")), t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
@@ -10235,7 +10394,6 @@ test "codegen: §8.4 M2-17 constant-bound guard facts + p*p induction" {
     try testing.expect(std.mem.indexOf(u8, sqr, "zrt_add_u64") == null);
     try t.compileRun(c, "");
 }
-
 
 test "codegen: RFC-0015 comptime value params — Buf<i32,4>/Buf<i32,8> instances (array fields/@sizeOf)" {
     var t: TestBuilder = undefined;
@@ -10273,14 +10431,20 @@ test "codegen: RFC-0015 comptime value params — Buf<i32,4>/Buf<i32,8> instance
         .{ .name = "len", .ty = usize_id, .public = true },
     }, &[_]TestMethod{}));
     try prog.instantiations.append(.{
-        .base_name = "Buf", .kind = .aggregate,
-        .type_args = &[_]types.TypeId{i32_id}, .type_names = &[_][]const u8{ "i32", "4" },
-        .mangled = "Buf$i32$4", .struct_decl = buf4_decl,
+        .base_name = "Buf",
+        .kind = .aggregate,
+        .type_args = &[_]types.TypeId{i32_id},
+        .type_names = &[_][]const u8{ "i32", "4" },
+        .mangled = "Buf$i32$4",
+        .struct_decl = buf4_decl,
     });
     try prog.instantiations.append(.{
-        .base_name = "Buf", .kind = .aggregate,
-        .type_args = &[_]types.TypeId{i32_id}, .type_names = &[_][]const u8{ "i32", "8" },
-        .mangled = "Buf$i32$8", .struct_decl = buf8_decl,
+        .base_name = "Buf",
+        .kind = .aggregate,
+        .type_args = &[_]types.TypeId{i32_id},
+        .type_names = &[_][]const u8{ "i32", "8" },
+        .mangled = "Buf$i32$8",
+        .struct_decl = buf8_decl,
     });
     _ = buf4_id;
     _ = buf8_id;
@@ -10327,7 +10491,6 @@ test "codegen: RFC-0015 comptime value params — Buf<i32,4>/Buf<i32,8> instance
     try t.compileRun(c, "1\n8\n12\n24\n40\n");
 }
 
-
 test "codegen: RFC-0015 unresolved int_lit/array_param TypeRefs are defensive E0901" {
     var t: TestBuilder = undefined;
     t.init();
@@ -10365,7 +10528,6 @@ test "codegen: RFC-0015 unresolved int_lit/array_param TypeRefs are defensive E0
     try mk.go(&t, bad_val);
 }
 
-
 test "codegen: M2-19b &T aggregate field/index access uses -> (generic + plain struct)" {
     var t: TestBuilder = undefined;
     t.init();
@@ -10387,9 +10549,12 @@ test "codegen: M2-19b &T aggregate field/index access uses -> (generic + plain s
         .{ .name = "len", .ty = usize_id, .public = true },
     }, &[_]TestMethod{}));
     try prog.instantiations.append(.{
-        .base_name = "Buf", .kind = .aggregate,
-        .type_args = &[_]types.TypeId{i32_id}, .type_names = &[_][]const u8{ "i32", "4" },
-        .mangled = "Buf$i32$4", .struct_decl = buf_decl,
+        .base_name = "Buf",
+        .kind = .aggregate,
+        .type_args = &[_]types.TypeId{i32_id},
+        .type_names = &[_][]const u8{ "i32", "4" },
+        .mangled = "Buf$i32$4",
+        .struct_decl = buf_decl,
     });
     const ta4 = &[_]*ast.TypeRef{ t.namedTy("i32"), t.intLitRef(4) };
     const buf_ty = t.namedTyArgs("Buf", ta4);
@@ -10458,7 +10623,6 @@ test "codegen: M2-19b &T aggregate field/index access uses -> (generic + plain s
     try t.compileRun(c, "10\n7\n");
 }
 
-
 test "codegen: M2-20 range-index elimination + trip-count unchecked add (positive/negative)" {
     var t: TestBuilder = undefined;
     t.init();
@@ -10495,9 +10659,9 @@ test "codegen: M2-20 range-index elimination + trip-count unchecked add (positiv
 
     // fn pidx() -> i32 { let a=[16]i32{1..16}; var p=0; var s=0; while (p*p < 16) { s += a[p]; p += 1; } return s; }
     const arr16 = t.arrayLitExpr(i32t, &[_]*ast.Expr{
-        t.intLit("1"), t.intLit("2"), t.intLit("3"), t.intLit("4"),
-        t.intLit("5"), t.intLit("6"), t.intLit("7"), t.intLit("8"),
-        t.intLit("9"), t.intLit("10"), t.intLit("11"), t.intLit("12"),
+        t.intLit("1"),  t.intLit("2"),  t.intLit("3"),  t.intLit("4"),
+        t.intLit("5"),  t.intLit("6"),  t.intLit("7"),  t.intLit("8"),
+        t.intLit("9"),  t.intLit("10"), t.intLit("11"), t.intLit("12"),
         t.intLit("13"), t.intLit("14"), t.intLit("15"), t.intLit("16"),
     });
     const p_sq_cond = t.binary(.lt, t.binary(.mul, t.ident("p"), t.ident("p")), t.intLit("16"));
@@ -10551,7 +10715,6 @@ test "codegen: M2-20 range-index elimination + trip-count unchecked add (positiv
     // counted = 4*8 = 32; pidx = 1+2+3+4 = 10.
     try t.compileRun(c, "32\n10\n");
 }
-
 
 test "codegen: RFC-0019 generic interface dyn — Container<i32>/Container<str> two instances" {
     var t: TestBuilder = undefined;
@@ -10626,32 +10789,42 @@ test "codegen: RFC-0019 generic interface dyn — Container<i32>/Container<str> 
     try prog.fn_sigs.put("Box$i32.get", .{
         .name = "Box$i32.get",
         .params = &[_]types.ParamInfo{.{ .name = "self", .ty = try ctx.add(.{ .ptr = .{ .child = box_i32_id, .mutable = false } }), .mutable = false }},
-        .ret = i32_id, .decl = bi_get,
+        .ret = i32_id,
+        .decl = bi_get,
     });
     try prog.fn_sigs.put("Box$i32.label", .{
         .name = "Box$i32.label",
         .params = &[_]types.ParamInfo{.{ .name = "self", .ty = try ctx.add(.{ .ptr = .{ .child = box_i32_id, .mutable = false } }), .mutable = false }},
-        .ret = i64_id, .decl = bi_label,
+        .ret = i64_id,
+        .decl = bi_label,
     });
     try prog.fn_sigs.put("Box$str.get", .{
         .name = "Box$str.get",
         .params = &[_]types.ParamInfo{.{ .name = "self", .ty = try ctx.add(.{ .ptr = .{ .child = box_str_id, .mutable = false } }), .mutable = false }},
-        .ret = str_id, .decl = bs_get,
+        .ret = str_id,
+        .decl = bs_get,
     });
     try prog.fn_sigs.put("Box$str.label", .{
         .name = "Box$str.label",
         .params = &[_]types.ParamInfo{.{ .name = "self", .ty = try ctx.add(.{ .ptr = .{ .child = box_str_id, .mutable = false } }), .mutable = false }},
-        .ret = i64_id, .decl = bs_label,
+        .ret = i64_id,
+        .decl = bs_label,
     });
     try prog.instantiations.append(.{
-        .base_name = "Box", .kind = .aggregate,
-        .type_args = &[_]types.TypeId{i32_id}, .type_names = &[_][]const u8{"i32"},
-        .mangled = "Box$i32", .struct_decl = box_decl,
+        .base_name = "Box",
+        .kind = .aggregate,
+        .type_args = &[_]types.TypeId{i32_id},
+        .type_names = &[_][]const u8{"i32"},
+        .mangled = "Box$i32",
+        .struct_decl = box_decl,
     });
     try prog.instantiations.append(.{
-        .base_name = "Box", .kind = .aggregate,
-        .type_args = &[_]types.TypeId{str_id}, .type_names = &[_][]const u8{"str"},
-        .mangled = "Box$str", .struct_decl = box_decl,
+        .base_name = "Box",
+        .kind = .aggregate,
+        .type_args = &[_]types.TypeId{str_id},
+        .type_names = &[_][]const u8{"str"},
+        .mangled = "Box$str",
+        .struct_decl = box_decl,
     });
 
     // ---- Program interface metadata (mangled instance keys)
@@ -10723,7 +10896,6 @@ test "codegen: RFC-0019 generic interface dyn — Container<i32>/Container<str> 
     try t.compileRun(c, "7\n11\nhi\n22\n16\n");
 }
 
-
 test "codegen: M3-2 raw local fixed arrays — direct T name[N] vs escape wrapper" {
     var t: TestBuilder = undefined;
     t.init();
@@ -10749,8 +10921,7 @@ test "codegen: M3-2 raw local fixed arrays — direct T name[N] vs escape wrappe
     }, null), &[_][]const u8{});
     // fn consume(a: [4]i32) -> i32 { return a[0]; }
     const a_param = t.ident("a");
-    const consume = t.fnDeclPtr("consume", &[_]ast.Param{.{ .name = "a", .ty = a4, .span = .{} }}, i32t,
-        t.block(&[_]*ast.Stmt{t.retStmt(t.index(a_param, t.intLit("0")))}, null), &[_][]const u8{});
+    const consume = t.fnDeclPtr("consume", &[_]ast.Param{.{ .name = "a", .ty = a4, .span = .{} }}, i32t, t.block(&[_]*ast.Stmt{t.retStmt(t.index(a_param, t.intLit("0")))}, null), &[_][]const u8{});
     // fn caller() -> i32 { let xs=[4]i32{...}; return consume(xs); }  // 按值传参 → wrapper
     const caller = t.fnDeclPtr("caller", &[_]ast.Param{}, i32t, t.block(&[_]*ast.Stmt{
         t.letStmt("xs", a4, lit, false),

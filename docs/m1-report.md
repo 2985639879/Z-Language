@@ -46,7 +46,7 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1331 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1356 项通过**（11 个 test binary，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 运行时并发/通道/OS | `runtime/test_zrt_concurrency.c` | 274 checks, 0 failures |
@@ -395,7 +395,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   CORS（`*`+credentials 拒绝）；e2e 42 断言。
 - 工具链：`z bench`、`z doc`（Markdown API）、`z fix --edition`（最小迁移，幂等/--check/--dry-run）、
   `z build -g` DWARF v5（readelf 校验）；`tests/tools/run.sh` 11/11。
-- 证据：`./z test std` 29、stdlib_extra 41/41、http_ext 3/3、tools 11/11、单测 1331、fmt 150 文件、
+- 证据：`./z test std` 29、stdlib_extra 41/41、http_ext 3/3、tools 11/11、单测 1356、fmt 158 文件、
   code_size 重新基线（std API 增长）。
 - 限制：crypto 无 SHA-1/MD5/AES/签名；CLI 无子命令树/本地化；Deque/PQ 仅 i64；CheckedSlice 每次检查；
   HTTP 语义层无 TLS/分布式幂等/radix；doc 行级扫描；fix 迁移集最小。
@@ -415,7 +415,25 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   tests/lint **7/7**。
 - codegen：局部固定数组直出（安全子集），37 单测；§8.4 测量受机器负载污染（见 safety-checks §14），
   未宣称改善。
-- 门禁：单测 **1331**、fmt **150 文件**、run.sh 29/51、专项 e2e 全绿、code_size PASS。
+- 门禁：单测 **1356**、fmt **158 文件**、run.sh 29/51、专项 e2e 全绿、code_size PASS。
+
+## 4.32 M3-3 测试框架 + 静态资源 + 约束强制 + 配置格式化（RFC-0024）
+
+- pipeline/codegen：`#[fuzz]`（0/i64/usize/str，fork 隔离，确定性 seed，失败最小输入）、
+  `#[diff_test]`（foo vs foo_ref）、fixture hooks（before_all/after_all/before_each/after_each）；
+  `z test --fuzz/--diff/--seed`；testing e2e **14/14**。
+- std.frontend：html_file（安全头/≤8MiB）/static_dir（安全路径、Content-Type、Cache-Control）/
+  frontend_mount_spa/html_escape；`tools/gen_embed_assets.sh` 构建期嵌入资源生成；
+  frontend e2e **17/17**。
+- checker：泛型接口约束强制 **E0501**（实例化点、缺失方法/签名摘要、多约束逐个）；checker **331**；
+  负向 corpus **52**。
+- tooling：`z fmt` 支持 `.ztheme`/`z.pkg` canonical（语义自检、幂等、目录收集）；fmt **202**；
+  tools e2e **25/25**；fmt_check **158 文件**。
+- runtime：HTTP 响应非阻塞 pending 队列（EPOLLOUT/≤8MiB/慢客户端不占 worker）、
+  env MAX_CONNS/IDLE_MS/WORKERS、流式最小 API（≤1MiB/背压）；epoll2 **52/0**。
+- 门禁：单测 **1356**、run.sh 29/29+52/52、专项 e2e 全绿、fmt 158、docs_check PASS、code_size PASS。
+- 限制：fuzz 无覆盖率引导/shrink；静态资源无模板/编译期 embed/Range；约束无 where/关联类型；
+  streaming 非真 chunked。
 
 ## 5. 已实现 / 未实现（摘要）
 

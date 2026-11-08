@@ -1,0 +1,60 @@
+module main;
+
+import std.io;
+
+// M3-3 e2e：fuzz/diff/fixture hooks（全部应通过）。
+
+fn before_all() -> void {
+    io.println("fixture:before_all");
+}
+
+fn after_all() -> void {
+    io.println("fixture:after_all");
+}
+
+fn before_each() -> void {
+    io.println("fixture:before_each");
+}
+
+fn after_each() -> void {
+    io.println("fixture:after_each");
+}
+
+#[test]
+fn plain_test() -> void {
+    io.println("plain_test:body");
+}
+
+#[fuzz]
+fn fuzz_ok_add(x: i64) -> void {
+    let y = x + 1;
+    if (y == 0) {
+        @panic("unlikely");
+    }
+}
+
+#[fuzz]
+fn fuzz_ok_str(s: str) -> void {
+    let n = @len(s);
+    if (n > 32) {
+        @panic("fuzz string too long");
+    }
+}
+
+#[diff_test]
+fn diff_id(x: i64) -> i64 {
+    return x + 1;
+}
+
+fn diff_id_ref(x: i64) -> i64 {
+    return x + 1;
+}
+
+#[diff_test]
+fn diff_str(s: str) -> str {
+    return s;
+}
+
+fn diff_str_ref(s: str) -> str {
+    return s;
+}

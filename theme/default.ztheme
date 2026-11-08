@@ -3,34 +3,34 @@
 theme default {
     light {
         color.background = #FFFFFF
-        color.surface    = #F7F7F8
-        color.text       = #1A1A1A
+        color.surface = #F7F7F8
+        color.text = #1A1A1A
         color.text_muted = #6B6B70
-        color.accent     = #2F6FEB
-        color.danger     = #D93F3F
-        color.border     = #E3E3E6
+        color.accent = #2F6FEB
+        color.danger = #D93F3F
+        color.border = #E3E3E6
         radius.sm = 4
         radius.md = 8
         spacing.sm = 8
         spacing.md = 16
-        font.body    = 14
-        font.title   = 20
+        font.body = 14
+        font.title = 20
         font.caption = 12
     }
     dark {
         color.background = #121214
-        color.surface    = #1C1C20
-        color.text       = #ECECEE
+        color.surface = #1C1C20
+        color.text = #ECECEE
         color.text_muted = #9A9AA2
-        color.accent     = #5B8DEF
-        color.danger     = #EF6B6B
-        color.border     = #2C2C32
+        color.accent = #5B8DEF
+        color.danger = #EF6B6B
+        color.border = #2C2C32
         radius.sm = 4
         radius.md = 8
         spacing.sm = 8
         spacing.md = 16
-        font.body    = 14
-        font.title   = 20
+        font.body = 14
+        font.title = 20
         font.caption = 12
     }
 }

@@ -52,5 +52,84 @@ for c in bench doc fix; do
     if printf '%s' "$help" | grep -qE "^    (z )?$c"; then ok "help lists z $c"; else bad "help missing z $c"; fi
 done
 
+# 6) z fmt covers .ztheme + z.pkg (M3-3)
+REPO=$(pwd)
+case "$Z" in
+    /*) ZABS="$Z" ;;
+    *) ZABS="$REPO/${Z#./}" ;;
+esac
+if "$Z" fmt --check theme/default.ztheme z.pkg >/dev/null 2>&1; then
+    ok "repo theme/default.ztheme + z.pkg are canonical"
+else bad "repo .ztheme/z.pkg not canonical"; fi
+
+cat > "$WORK/theme.ztheme" <<'THEME'
+# theme header
+theme demo {
+    light {
+        color.background=#FFFFFF   
+        color.text =   #1A1A1A
+
+ 
+        radius.sm = 4
+        # inner comment
+        font.body=14
+    }
+}
+THEME
+cp "$WORK/theme.ztheme" "$WORK/theme.before"
+if "$Z" fmt "$WORK/theme.ztheme" >/dev/null 2>&1; then ok "z fmt .ztheme"; else bad "z fmt .ztheme"; fi
+cp "$WORK/theme.ztheme" "$WORK/theme.once"
+if "$Z" fmt "$WORK/theme.ztheme" >/dev/null 2>&1 && cmp -s "$WORK/theme.once" "$WORK/theme.ztheme"; then
+    ok "z fmt .ztheme is idempotent"
+else bad "z fmt .ztheme idempotency"; fi
+if "$Z" fmt --check "$WORK/theme.ztheme" >/dev/null 2>&1; then ok "z fmt --check .ztheme"; else bad "z fmt --check .ztheme"; fi
+if grep -q '^    light {' "$WORK/theme.ztheme" && grep -q '# inner comment' "$WORK/theme.ztheme" && ! grep -nE '[[:space:]]+$' "$WORK/theme.ztheme" >/dev/null; then
+    ok "ztheme canonical indentation/comments/trailing-space"
+else bad "ztheme canonical layout"; fi
+sed -n 's/^[[:space:]]*\([A-Za-z0-9_.][A-Za-z0-9_.]*\)[[:space:]]*=[[:space:]]*\(.*[^[:space:]]\)[[:space:]]*$/\1=\2/p' "$WORK/theme.before" | LC_ALL=C sort > "$WORK/theme.pairs.before"
+sed -n 's/^[[:space:]]*\([A-Za-z0-9_.][A-Za-z0-9_.]*\)[[:space:]]*=[[:space:]]*\(.*[^[:space:]]\)[[:space:]]*$/\1=\2/p' "$WORK/theme.ztheme" | LC_ALL=C sort > "$WORK/theme.pairs.after"
+if cmp -s "$WORK/theme.pairs.before" "$WORK/theme.pairs.after"; then
+    ok "ztheme key/value semantics preserved"
+else bad "ztheme semantics changed"; fi
+
+mkdir -p "$WORK/cfg/lib/src" "$WORK/cfg/app/src"
+printf '[package]\nname = "mylib"\nversion = "0.1.0"\nedition = "z2026"\n' > "$WORK/cfg/lib/z.pkg"
+printf 'pub fn value() -> i32 {\n    return 7;\n}\n' > "$WORK/cfg/lib/src/mod.z"
+cat > "$WORK/cfg/app/z.pkg" <<'PKG'
+# app manifest
+[dependencies]
+mylib={path="../lib",   version="^0.1.0"}   # local dep
+
+[package]
+name    = "cfgapp"
+version = "0.1.0"
+edition = "z2026"
+
+[trust]
+keys=[ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ]
+PKG
+printf 'fn main() -> !void {}\n' > "$WORK/cfg/app/src/main.z"
+if ( cd "$WORK/cfg/app" && "$ZABS" pkg update >/dev/null 2>&1 ); then
+    ok "cfg fixture: z pkg update before formatting"
+else bad "cfg fixture pkg update"; fi
+( cd "$WORK/cfg/app" && cp z.pkg ../z.pkg.before )
+if ( cd "$WORK/cfg/app" && "$ZABS" fmt z.pkg >/dev/null 2>&1 ); then ok "z fmt z.pkg"; else bad "z fmt z.pkg"; fi
+( cd "$WORK/cfg/app" && cp z.pkg ../z.pkg.once && "$ZABS" fmt z.pkg >/dev/null 2>&1 \
+    && cmp -s ../z.pkg.once z.pkg ) \
+    && ok "z fmt z.pkg is idempotent" || bad "z fmt z.pkg idempotency"
+if ( cd "$WORK/cfg/app" && "$ZABS" fmt --check z.pkg >/dev/null 2>&1 ); then ok "z fmt --check z.pkg"; else bad "z fmt --check z.pkg"; fi
+if ( cd "$WORK/cfg/app" && "$ZABS" pkg verify >/dev/null 2>&1 ) \
+    && ( cd "$WORK/cfg/app" && "$ZABS" pkg list 2>/dev/null | grep -q mylib ); then
+    ok "z.pkg formatting preserves semantics (z pkg verify/list)"
+else bad "z.pkg semantics changed"; fi
+pkg_first=$( ( cd "$WORK/cfg/app" && grep -n '^\[package\]' z.pkg ) | cut -d: -f1 )
+dep_first=$( ( cd "$WORK/cfg/app" && grep -n '^\[dependencies\]' z.pkg ) | cut -d: -f1 )
+if [ "$pkg_first" -lt "$dep_first" ]; then ok "z.pkg canonical table order"; else bad "z.pkg table order"; fi
+if grep -q '^name = "cfgapp"' "$WORK/cfg/app/z.pkg" && grep -q '# local dep' "$WORK/cfg/app/z.pkg"; then
+    ok "z.pkg canonical spacing/comments"
+else bad "z.pkg canonical spacing/comments"; fi
+if "$Z" pkg verify >/dev/null 2>&1; then ok "repo z.pkg formats without changing semantics"; else bad "repo z.pkg verify"; fi
+
+
 echo "tools tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

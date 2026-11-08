@@ -105,6 +105,7 @@ pub fn check(
         .agg_decls = std.StringHashMap(*const ast.StructDecl).init(alloc),
         .enum_decls = std.StringHashMap(*const ast.EnumDecl).init(alloc),
         .iface_decls = std.StringHashMap(*const ast.InterfaceDecl).init(alloc),
+        .impl_decls = std.ArrayList(*const ast.ImplDecl).init(alloc),
         .const_decls = std.StringHashMap(*const ast.ConstDecl).init(alloc),
         .const_order = std.ArrayList(*const ast.ConstDecl).init(alloc),
         .error_set_decls = std.StringHashMap(*const ast.ErrorSetDecl).init(alloc),
@@ -269,6 +270,9 @@ const Checker = struct {
     agg_decls: std.StringHashMap(*const ast.StructDecl),
     enum_decls: std.StringHashMap(*const ast.EnumDecl),
     iface_decls: std.StringHashMap(*const ast.InterfaceDecl),
+    /// All top-level impl declarations (RFC-0019 / M3-3 constraint checking is
+    /// phase-independent: it works even before fillTypes registers Program.impls).
+    impl_decls: std.ArrayList(*const ast.ImplDecl),
     const_decls: std.StringHashMap(*const ast.ConstDecl),
     const_order: std.ArrayList(*const ast.ConstDecl),
     error_set_decls: std.StringHashMap(*const ast.ErrorSetDecl),
@@ -332,6 +336,7 @@ const Checker = struct {
         self.agg_decls.deinit();
         self.enum_decls.deinit();
         self.iface_decls.deinit();
+        self.impl_decls.deinit();
         self.const_decls.deinit();
         self.const_order.deinit();
         self.error_set_decls.deinit();
@@ -1133,9 +1138,8 @@ const Checker = struct {
     fn checkTypeParamConstraints(self: *Checker, generics: []const ast.GenericParam, type_args: []const TypeId, span: Span, owner: []const u8) !void {
         for (generics, type_args) |g, t| {
             for (g.constraints) |c| {
-                if (!self.satisfiesConstraint(t, c)) {
-                    try self.errf("E0501", span, "type '{s}' does not satisfy constraint '{s}' on type parameter '{s}' of '{s}'", .{ self.describe(t), c, g.name, owner });
-                }
+                const cr = try self.checkConstraintDetailed(t, c);
+                if (!cr.ok) try self.reportConstraintFailure(t, c, g.name, owner, span, cr.detail);
             }
         }
     }
@@ -1258,9 +1262,8 @@ const Checker = struct {
             const t = args.type_ids[ti];
             ti += 1;
             for (g.constraints) |c| {
-                if (!self.satisfiesConstraint(t, c)) {
-                    try self.errf("E0501", span, "type '{s}' does not satisfy constraint '{s}' on type parameter '{s}' of '{s}'", .{ self.describe(t), c, g.name, owner });
-                }
+                const cr = try self.checkConstraintDetailed(t, c);
+                if (!cr.ok) try self.reportConstraintFailure(t, c, g.name, owner, span, cr.detail);
             }
         }
     }
@@ -2030,6 +2033,7 @@ const Checker = struct {
                 }
                 try self.iface_decls.put(decl.name, decl);
             },
+            .impl_decl => |decl| try self.impl_decls.append(decl),
             else => {},
         };
     }
@@ -4027,10 +4031,159 @@ const Checker = struct {
     fn checkGenericConstraints(self: *Checker, decl: *const ast.FnDecl, type_args: []const TypeId, span: Span) !void {
         for (decl.generics, type_args) |g, t| {
             for (g.constraints) |c| {
-                if (!self.satisfiesConstraint(t, c)) {
-                    try self.errf("E0501", span, "type '{s}' does not satisfy constraint '{s}' on type parameter '{s}' of function '{s}'", .{ self.describe(t), c, g.name, decl.name });
+                const cr = try self.checkConstraintDetailed(t, c);
+                if (!cr.ok) try self.reportConstraintFailure(t, c, g.name, decl.name, span, cr.detail);
+            }
+        }
+    }
+
+    const ConstraintResult = struct {
+        ok: bool,
+        /// Empty for builtin constraints (generic message is used); detailed
+        /// explanation for interface constraints (missing methods/signatures).
+        detail: []const u8 = "",
+    };
+
+    fn isInterfaceConstraint(self: *Checker, constraint: []const u8) bool {
+        // Builtin constraints keep their existing behavior; a declared concrete
+        // (non-generic) interface name is enforced structurally.
+        if (std.mem.eql(u8, constraint, "Copy") or std.mem.eql(u8, constraint, "Numeric") or
+            std.mem.eql(u8, constraint, "Ordered") or std.mem.eql(u8, constraint, "Equatable") or
+            std.mem.eql(u8, constraint, "Send") or std.mem.eql(u8, constraint, "Sync") or
+            std.mem.eql(u8, constraint, "Hash")) return false;
+        return self.prog.interfaces.contains(constraint) or
+            (self.iface_decls.get(constraint) != null and self.iface_decls.get(constraint).?.generics.len == 0);
+    }
+
+    fn sigsCompatible(self: *Checker, a: types.FnSig, b: types.FnSig) bool {
+        _ = self;
+        if (a.params.len != b.params.len or a.ret != b.ret) return false;
+        for (a.params, b.params) |pa, pb| {
+            if (pa.ty != pb.ty or pa.mutable != pb.mutable) return false;
+        }
+        return true;
+    }
+
+    fn sigSummary(self: *Checker, sig: types.FnSig) ![]const u8 {
+        var out = std.ArrayList(u8).init(self.alloc);
+        defer out.deinit();
+        try out.appendSlice("fn (");
+        for (sig.params, 0..) |p, i| {
+            if (i > 0) try out.appendSlice(", ");
+            if (p.mutable) try out.appendSlice("mut ");
+            try out.appendSlice(self.describe(p.ty));
+        }
+        try out.appendSlice(") -> ");
+        try out.appendSlice(self.describe(sig.ret));
+        return try out.toOwnedSlice();
+    }
+
+    fn checkInterfaceConstraint(self: *Checker, t: TypeId, iface_name: []const u8) !ConstraintResult {
+        const iface_decl = self.iface_decls.get(iface_name) orelse
+            return .{ .ok = false, .detail = try std.fmt.allocPrint(self.alloc, "unknown interface '{s}'", .{iface_name}) };
+        const ty = self.ctx.get(t);
+        if (tagOf(ty) != .named) {
+            return .{ .ok = false, .detail = try std.fmt.allocPrint(self.alloc, "type '{s}' is not an aggregate; interfaces can only be implemented for struct/class types", .{self.describe(t)}) };
+        }
+        const tname = ty.named;
+        if (std.mem.startsWith(u8, tname, "dyn ")) {
+            return .{ .ok = false, .detail = try std.fmt.allocPrint(self.alloc, "type '{s}' is a `dyn` value; constraints require a concrete implementing type", .{tname}) };
+        }
+        // Locate the impl declaration for (interface, target instance). Matching
+        // works before fillTypes registers Program.impls.
+        var impl_decl: ?*const ast.ImplDecl = null;
+        for (self.impl_decls.items) |d| {
+            if (!std.mem.eql(u8, d.interface, iface_name)) continue;
+            var matches = false;
+            if (d.target_args.len == 0) {
+                matches = std.mem.eql(u8, d.target, tname);
+            } else {
+                var ids = try self.alloc.alloc(TypeId, d.target_args.len);
+                var ok = true;
+                for (d.target_args, 0..) |a, i| {
+                    const id = try self.resolveType(a, d.span);
+                    if (id == types.unknown_type) {
+                        ok = false;
+                        break;
+                    }
+                    ids[i] = id;
+                }
+                if (ok) {
+                    const mangled = try self.mangleName(d.target, ids);
+                    matches = std.mem.eql(u8, mangled, tname);
                 }
             }
+            if (matches) {
+                impl_decl = d;
+                break;
+            }
+        }
+        var missing = std.ArrayList([]const u8).init(self.alloc);
+        defer missing.deinit();
+        var mismatches = std.ArrayList([]const u8).init(self.alloc);
+        defer mismatches.deinit();
+        if (impl_decl == null) {
+            for (iface_decl.methods) |m| {
+                if (m.generics.len == 0) try missing.append(m.name);
+            }
+        } else {
+            const id = impl_decl.?;
+            for (iface_decl.methods) |im| {
+                if (im.generics.len > 0) continue; // reported as E0500 at declaration
+                var impl_m: ?*const ast.FnDecl = null;
+                for (id.methods) |mm| {
+                    if (std.mem.eql(u8, mm.name, im.name)) {
+                        impl_m = mm;
+                        break;
+                    }
+                }
+                const mm = impl_m orelse {
+                    try missing.append(im.name);
+                    continue;
+                };
+                const key = try std.fmt.allocPrint(self.alloc, "constraint {s}.{s}", .{ tname, im.name });
+                const iface_sig = try self.buildFnSigFor(im, key, t, null, &.{});
+                const impl_sig = try self.buildFnSigFor(mm, key, t, null, &.{});
+                if (!self.sigsCompatible(iface_sig, impl_sig)) {
+                    try mismatches.append(try std.fmt.allocPrint(self.alloc, "'{s}' (expected {s}, found {s})", .{ im.name, try self.sigSummary(iface_sig), try self.sigSummary(impl_sig) }));
+                }
+            }
+        }
+        if (missing.items.len == 0 and mismatches.items.len == 0) return .{ .ok = true };
+        var detail = std.ArrayList(u8).init(self.alloc);
+        defer detail.deinit();
+        try detail.writer().print("type '{s}' does not satisfy interface '{s}'", .{ tname, iface_name });
+        if (impl_decl == null) {
+            try detail.writer().print("; no `impl {s} for {s}` was found", .{ iface_name, tname });
+        }
+        if (missing.items.len > 0) {
+            try detail.appendSlice("; missing method(s): ");
+            for (missing.items, 0..) |m, i| {
+                if (i > 0) try detail.appendSlice(", ");
+                try detail.appendSlice(m);
+            }
+        }
+        if (mismatches.items.len > 0) {
+            try detail.appendSlice("; signature mismatch: ");
+            for (mismatches.items, 0..) |m, i| {
+                if (i > 0) try detail.appendSlice("; ");
+                try detail.appendSlice(m);
+            }
+        }
+        return .{ .ok = false, .detail = try detail.toOwnedSlice() };
+    }
+
+    fn checkConstraintDetailed(self: *Checker, t: TypeId, constraint: []const u8) !ConstraintResult {
+        if (self.isInterfaceConstraint(constraint)) return self.checkInterfaceConstraint(t, constraint);
+        if (self.satisfiesConstraint(t, constraint)) return .{ .ok = true };
+        return .{ .ok = false };
+    }
+
+    fn reportConstraintFailure(self: *Checker, t: TypeId, constraint: []const u8, param_name: []const u8, owner: []const u8, span: Span, detail: []const u8) !void {
+        if (detail.len > 0) {
+            try self.errf("E0501", span, "type '{s}' does not satisfy constraint '{s}' on type parameter '{s}' of '{s}': {s}", .{ self.describe(t), constraint, param_name, owner, detail });
+        } else {
+            try self.errf("E0501", span, "type '{s}' does not satisfy constraint '{s}' on type parameter '{s}' of '{s}'", .{ self.describe(t), constraint, param_name, owner });
         }
     }
 
@@ -10191,4 +10344,331 @@ test "positive Send: Channel handle by value and shared Channel reference" {
     try expectClean(&parse_diags);
     const diags = try runChecked(&arena, &file);
     try expectClean(&diags);
+}
+
+
+// ===========================================================================
+// M3-3: generic interface constraints (§5.2 / E0501)
+// ===========================================================================
+
+test "positive: T: Shape constraint satisfied (generic fn)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Shape {
+        \\    fn area(self: &Self) -> i32;
+        \\}
+        \\
+        \\struct Point {
+        \\    x: i32
+        \\}
+        \\
+        \\impl Shape for Point {
+        \\    fn area(self: &Point) -> i32 {
+        \\        return self.x;
+        \\    }
+        \\}
+        \\
+        \\fn total<T: Shape>(x: T) -> i32 {
+        \\    return x.area();
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let p = Point { x: 3 };
+        \\    @print_i(total(p) as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0501 interface constraint not implemented by the type" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Shape {
+        \\    fn area(self: &Self) -> i32;
+        \\}
+        \\
+        \\struct No {
+        \\    v: i32
+        \\}
+        \\
+        \\fn total<T: Shape>(x: T) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    total(No { v: 1 });
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0501", 1);
+    try expectDiagContains(&diags, "E0501", "No");
+    try expectDiagContains(&diags, "E0501", "Shape");
+    try expectDiagContains(&diags, "E0501", "area");
+}
+
+test "E0501 multi constraints report only the missing interface" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface A {
+        \\    fn a(self: &Self) -> void;
+        \\}
+        \\
+        \\interface B {
+        \\    fn b(self: &Self) -> void;
+        \\}
+        \\
+        \\struct Both {
+        \\    v: i32
+        \\}
+        \\
+        \\impl A for Both {
+        \\    fn a(self: &Both) -> void {
+        \\    }
+        \\}
+        \\
+        \\fn need_ab<T: A + B>(x: T) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    need_ab(Both { v: 1 });
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0501", 1);
+    try expectDiagContains(&diags, "E0501", "'B'");
+    try expectDiagContains(&diags, "E0501", "b");
+}
+
+test "E0501 multi constraints report all missing interfaces" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface A {
+        \\    fn a(self: &Self) -> void;
+        \\}
+        \\
+        \\interface B {
+        \\    fn b(self: &Self) -> void;
+        \\}
+        \\
+        \\struct None {
+        \\    v: i32
+        \\}
+        \\
+        \\fn need_ab<T: A + B>(x: T) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    need_ab(None { v: 1 });
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0501", 2);
+}
+
+test "positive: multi constraints satisfied" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface A {
+        \\    fn a(self: &Self) -> void;
+        \\}
+        \\
+        \\interface B {
+        \\    fn b(self: &Self) -> void;
+        \\}
+        \\
+        \\struct Both {
+        \\    v: i32
+        \\}
+        \\
+        \\impl A for Both {
+        \\    fn a(self: &Both) -> void {
+        \\    }
+        \\}
+        \\
+        \\impl B for Both {
+        \\    fn b(self: &Both) -> void {
+        \\    }
+        \\}
+        \\
+        \\fn need_ab<T: A + B>(x: T) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    need_ab(Both { v: 1 });
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0501 generic aggregate type constraint" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Shape {
+        \\    fn area(self: &Self) -> i32;
+        \\}
+        \\
+        \\struct Bad {
+        \\    v: i32
+        \\}
+        \\
+        \\struct Holder<T: Shape> {
+        \\    value: T
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let h: Holder<Bad> = Holder { value: Bad { v: 1 } };
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0501", 1);
+    try expectDiagContains(&diags, "E0501", "Holder");
+}
+
+test "E0501 interface constraint signature mismatch" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Shape {
+        \\    fn area(self: &Self) -> i32;
+        \\}
+        \\
+        \\struct Bad {
+        \\    v: i32
+        \\}
+        \\
+        \\impl Shape for Bad {
+        \\    fn area(self: &Bad) -> i64 {
+        \\        return 1;
+        \\    }
+        \\}
+        \\
+        \\fn total<T: Shape>(x: T) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    total(Bad { v: 1 });
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0501", 1);
+    try expectDiagContains(&diags, "E0501", "signature mismatch");
+}
+
+test "positive: unconstrained generic function is unaffected" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct No {
+        \\    v: i32
+        \\}
+        \\
+        \\fn anything<T>(x: T) -> void {
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    anything(No { v: 1 });
+        \\    anything(3);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0501 generic method constraint" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\interface Shape {
+        \\    fn area(self: &Self) -> i32;
+        \\}
+        \\
+        \\struct No {
+        \\    v: i32
+        \\}
+        \\
+        \\struct Box {
+        \\    h: i32
+        \\
+        \\    fn apply<T: Shape>(self: &Box, x: T) -> void {
+        \\    }
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    let b = Box { h: 1 };
+        \\    b.apply(No { v: 1 });
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0501", 1);
+    try expectDiagContains(&diags, "E0501", "Shape");
 }
