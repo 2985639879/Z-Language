@@ -36,6 +36,8 @@
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <pwd.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -597,6 +599,7 @@ const char *zrt_error_name(uint32_t code) {
     if (code == (uint32_t)ZRT_ERR_UI_HANDLE) return "UiHandle";
     if (code == (uint32_t)ZRT_ERR_UI_EVENT) return "UiEvent";
     if (code == (uint32_t)ZRT_ERR_UI_IO) return "UiIo";
+    if (code == (uint32_t)ZRT_ERR_UI_X11) return "UiX11";
     if (code == 0u) return "ok";
     for (i = 0; i < g_error_count; i++) {
         if (g_errors[i].code == code) return g_errors[i].name;
@@ -647,6 +650,7 @@ uint32_t zrt_error_code(const char *name) {
     if (strcmp(name, "UiHandle") == 0) return (uint32_t)ZRT_ERR_UI_HANDLE;
     if (strcmp(name, "UiEvent") == 0) return (uint32_t)ZRT_ERR_UI_EVENT;
     if (strcmp(name, "UiIo") == 0) return (uint32_t)ZRT_ERR_UI_IO;
+    if (strcmp(name, "UiX11") == 0) return (uint32_t)ZRT_ERR_UI_X11;
     return 0u;
 }
 
@@ -5588,6 +5592,9 @@ static const uint8_t zrt_ui_font5x7[95][7] = {
 
 #define ZRT_UI_MAX_HANDLES 64
 
+#define ZRT_UI_BACKEND_HEADLESS 0
+#define ZRT_UI_BACKEND_X11 1
+
 typedef struct zrt_ui {
     int32_t w;
     int32_t h;
@@ -5599,11 +5606,32 @@ typedef struct zrt_ui {
     int q_len;
     pthread_mutex_t mu;   /* protects queue */
     int mu_ok;
+    /* M3-34: X11 backend state (backend == ZRT_UI_BACKEND_X11 only). */
+    int backend;
+    int x11_fd; /* -1 when headless/closed */
+    uint32_t x11_root;
+    uint32_t x11_window;
+    uint32_t x11_gc;
+    uint32_t x11_visual;
+    uint32_t x11_wm_delete;
+    uint32_t x11_wm_protocols;
+    uint32_t x11_utf8_string;
+    int x11_depth;
+    int x11_bpp;
+    int x11_scanline_pad;
+    int x11_byte_order; /* 0 = LSB, 1 = MSB (setup image byte order) */
+    uint32_t x11_red_mask;
+    uint32_t x11_green_mask;
+    uint32_t x11_blue_mask;
+    uint8_t *x11_img; /* converted framebuffer for PutImage */
+    size_t x11_img_len;
+    int x11_max_request_units; /* setup reply maximum_request_length */
 } zrt_ui;
 
 static pthread_mutex_t zrt_ui_reg_mu = PTHREAD_MUTEX_INITIALIZER;
 static zrt_ui *zrt_ui_slots[ZRT_UI_MAX_HANDLES];
 static _Thread_local int32_t zrt_ui_last_error;
+static _Thread_local int32_t zrt_ui_last_mode;
 
 static zrt_ui *zrt_ui_lookup(uint64_t handle) {
     size_t idx;
@@ -5637,12 +5665,630 @@ static void zrt_ui_push(zrt_ui *ui, int32_t kind, int32_t a, int32_t b, int32_t 
     pthread_mutex_unlock(&ui->mu);
 }
 
+
+/* ------------------------------------------------------------------------- */
+/* M3-34: minimal X11 protocol client (no libX11, no SHM, local Unix socket)  */
+/* ------------------------------------------------------------------------- */
+#define ZRT_X11_TIMEOUT_MS 5000
+/* Exposure | KeyPress | KeyRelease | ButtonPress | ButtonRelease | StructureNotify */
+#define ZRT_X11_EVENT_MASK (0x8000u | 0x1u | 0x2u | 0x4u | 0x8u | 0x20000u)
+#define ZRT_X11_ATOM_WM_NAME 39u /* predefined XA_WM_NAME */
+#define ZRT_X11_ATOM_ATOM 4u     /* predefined XA_ATOM */
+
+static uint16_t zrt_x11_u16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t zrt_x11_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static void zrt_x11_w16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void zrt_x11_w32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static size_t zrt_x11_pad4(size_t n) {
+    return (n + 3u) & ~(size_t)3u;
+}
+
+static int zrt_x11_send_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t n = send(fd, p + off, len - off, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (n == 0) return 0;
+        off += (size_t)n;
+    }
+    return 1;
+}
+
+static int zrt_x11_recv_exact(int fd, void *buf, size_t len, int timeout_ms) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0u;
+    while (got < len) {
+        struct pollfd pfd;
+        int pr;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        pr = poll(&pfd, 1, timeout_ms);
+        if (pr <= 0) return 0;
+        {
+            ssize_t n = recv(fd, p + got, len - got, 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return 0;
+            }
+            if (n == 0) return 0;
+            got += (size_t)n;
+        }
+    }
+    return 1;
+}
+
+/* DISPLAY parsing: only local (:N, unix:N, localhost:N) Unix sockets. */
+static int zrt_x11_parse_display(const char *display, char *path, size_t cap) {
+    const char *colon;
+    const char *num;
+    long n = 0;
+    if (display == NULL || display[0] == '\0') return 0;
+    colon = strrchr(display, ':');
+    if (colon == NULL) return 0;
+    if (colon != display) {
+        size_t hlen = (size_t)(colon - display);
+        int ok = (hlen == 4u && memcmp(display, "unix", 4u) == 0) ||
+                 (hlen == 9u && memcmp(display, "localhost", 9u) == 0);
+        if (!ok) return 0; /* no remote TCP display support */
+    }
+    num = colon + 1;
+    if (*num < '0' || *num > '9') return 0;
+    while (*num >= '0' && *num <= '9') {
+        n = n * 10 + (long)(*num - '0');
+        if (n > 65535) return 0;
+        num += 1;
+    }
+    if (*num != '\0' && *num != '.') return 0; /* ignore screen suffix */
+    if (snprintf(path, cap, "/tmp/.X11-unix/X%ld", n) <= 0) return 0;
+    return 1;
+}
+
+/* Reads ~/.Xauthority (or $XAUTHORITY) and returns the MIT-MAGIC-COOKIE-1
+ * data for this host (FamilyLocal), falling back to the first MIT cookie.
+ * Missing/invalid auth file is not fatal: the setup is then sent without
+ * authentication (documented; a mock or permissive server accepts it). */
+static int zrt_x11_read_cookie(char *hostname, size_t hostname_cap, uint8_t *cookie,
+                               size_t *cookie_len) {
+    const char *path = getenv("XAUTHORITY");
+    char pathbuf[1024];
+    FILE *f;
+    uint8_t *data;
+    size_t n;
+    size_t off = 0u;
+    int found = 0;
+    if (path == NULL || path[0] == '\0') {
+        const char *home = getenv("HOME");
+        if (home == NULL) {
+            struct passwd *pw = getpwuid(getuid());
+            if (pw != NULL) home = pw->pw_dir;
+        }
+        if (home == NULL) return 0;
+        if (snprintf(pathbuf, sizeof pathbuf, "%s/.Xauthority", home) <= 0) return 0;
+        path = pathbuf;
+    }
+    if (gethostname(hostname, hostname_cap) != 0) return 0;
+    hostname[hostname_cap - 1u] = '\0';
+    f = fopen(path, "rb");
+    if (f == NULL) return 0;
+    data = (uint8_t *)malloc(65536u);
+    if (data == NULL) {
+        (void)fclose(f);
+        return 0;
+    }
+    n = fread(data, 1u, 65536u, f);
+    (void)fclose(f);
+    while (off + 10u <= n) {
+        uint16_t family = zrt_x11_u16(data + off);
+        size_t alen = zrt_x11_u16(data + off + 2u);
+        size_t nlen = zrt_x11_u16(data + off + 4u);
+        size_t namelen = zrt_x11_u16(data + off + 6u);
+        size_t dlen = zrt_x11_u16(data + off + 8u);
+        size_t need = 10u + zrt_x11_pad4(alen) + zrt_x11_pad4(nlen) +
+                      zrt_x11_pad4(namelen) + zrt_x11_pad4(dlen);
+        const uint8_t *addr = data + off + 10u;
+        const uint8_t *nam = addr + zrt_x11_pad4(alen) + zrt_x11_pad4(nlen);
+        const uint8_t *val = nam + zrt_x11_pad4(namelen);
+        if (off + need > n) break;
+        if (namelen == 18u && memcmp(nam, "MIT-MAGIC-COOKIE-1", 18u) == 0 && dlen > 0u &&
+            dlen <= 512u) {
+            int local = (family == 0xffffu && alen == strlen(hostname) &&
+                         memcmp(addr, hostname, alen) == 0);
+            if (local || found == 0) {
+                memcpy(cookie, val, dlen);
+                *cookie_len = dlen;
+                found = local ? 2 : 1;
+                if (local) break;
+            }
+        }
+        off += need;
+    }
+    free(data);
+    return found != 0;
+}
+
+/* InternAtom: sends the request and waits for the 32-byte reply. */
+static uint32_t zrt_x11_intern(int fd, const char *name, size_t len) {
+    uint8_t req[128];
+    uint8_t rep[32];
+    size_t units = 2u + zrt_x11_pad4(len) / 4u;
+    if (sizeof req < units * 4u) return 0u;
+    memset(req, 0, sizeof req);
+    req[0] = 16u; /* InternAtom */
+    req[1] = 0u;  /* only-if-exists = false */
+    zrt_x11_w16(req + 2, (uint16_t)units);
+    zrt_x11_w16(req + 4, (uint16_t)len);
+    zrt_x11_w16(req + 6, 0u);
+    memcpy(req + 8, name, len);
+    if (!zrt_x11_send_all(fd, req, units * 4u)) return 0u;
+    if (!zrt_x11_recv_exact(fd, rep, sizeof rep, ZRT_X11_TIMEOUT_MS)) return 0u;
+    if (rep[0] != 1u) return 0u;
+    return zrt_x11_u32(rep + 8u);
+}
+
+static int zrt_x11_change_property(int fd, uint32_t window, uint32_t property, uint32_t type,
+                                   uint8_t format, const void *data, size_t nbytes) {
+    uint8_t req[1024];
+    size_t units = (nbytes + 3u) / 4u;
+    size_t total = 24u + units * 4u;
+    size_t data_count;
+    if (total > sizeof req) return 0;
+    data_count = format == 32u ? nbytes / 4u : nbytes;
+    memset(req, 0, sizeof req);
+    req[0] = 18u; /* ChangeProperty */
+    req[1] = 0u;  /* mode = Replace */
+    zrt_x11_w16(req + 2, (uint16_t)(6u + units));
+    zrt_x11_w32(req + 4, window);
+    zrt_x11_w32(req + 8, property);
+    zrt_x11_w32(req + 12, type);
+    req[16] = format;
+    zrt_x11_w32(req + 20, (uint32_t)data_count);
+    memcpy(req + 24, data, nbytes);
+    return zrt_x11_send_all(fd, req, total);
+}
+
+/* Primary setup: connect, auth handshake, pick screen/visual/format, create the
+ * window/GC, set WM_NAME/WM_PROTOCOLS, select events and map the window.
+ * Returns 1 on success (ui fields populated), 0 on any failure (caller falls
+ * back to headless; fd is closed here). */
+static int zrt_x11_setup(zrt_ui *ui, const char *display, zstr title) {
+    char path[128];
+    char hostname[256];
+    uint8_t cookie[512];
+    size_t cookie_len = 0u;
+    uint8_t req[1024];
+    uint8_t hdr[8];
+    uint8_t *body = NULL;
+    size_t body_len;
+    size_t vendor_len;
+    size_t formats_off;
+    size_t screens_off;
+    int fd = -1;
+    int depth = -1;
+    int bpp = 0;
+    int scanline_pad = 32;
+    int image_order = 0;
+    uint32_t visual = 0u;
+    uint32_t red_mask = 0u;
+    uint32_t green_mask = 0u;
+    uint32_t blue_mask = 0u;
+    size_t o;
+    int i;
+    struct sockaddr_un sa;
+
+    if (!zrt_x11_parse_display(display, path, sizeof path)) return 0;
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof sa.sun_path) {
+        (void)close(fd);
+        return 0;
+    }
+    memcpy(sa.sun_path, path, strlen(path) + 1u);
+    if (connect(fd, (const struct sockaddr *)&sa, sizeof sa) != 0) {
+        (void)close(fd);
+        return 0;
+    }
+    (void)zrt_x11_read_cookie(hostname, sizeof hostname, cookie, &cookie_len);
+    if (cookie_len > 900u) cookie_len = 0u; /* setup request buffer safety */
+    memset(req, 0, sizeof req);
+    req[0] = 'l'; /* little-endian */
+    req[1] = 0;
+    zrt_x11_w16(req + 2, 11u);
+    zrt_x11_w16(req + 4, 0u);
+    zrt_x11_w16(req + 6, 18u);
+    zrt_x11_w16(req + 8, (uint16_t)cookie_len);
+    memcpy(req + 12, "MIT-MAGIC-COOKIE-1", 18u);
+    if (cookie_len > 0u) memcpy(req + 12 + zrt_x11_pad4(18u), cookie, cookie_len);
+    {
+        size_t total = 12u + zrt_x11_pad4(18u) + zrt_x11_pad4(cookie_len);
+        if (!zrt_x11_send_all(fd, req, total)) {
+            (void)close(fd);
+            return 0;
+        }
+    }
+    if (!zrt_x11_recv_exact(fd, hdr, sizeof hdr, ZRT_X11_TIMEOUT_MS)) {
+        (void)close(fd);
+        return 0;
+    }
+    if (hdr[0] != 1u) {
+        (void)close(fd);
+        return 0;
+    }
+    body_len = zrt_x11_u16(hdr + 6) * 4u;
+    if (body_len < 32u) {
+        (void)close(fd);
+        return 0;
+    }
+    body = (uint8_t *)malloc(body_len);
+    if (body == NULL) {
+        (void)close(fd);
+        return 0;
+    }
+    if (!zrt_x11_recv_exact(fd, body, body_len, ZRT_X11_TIMEOUT_MS)) {
+        free(body);
+        (void)close(fd);
+        return 0;
+    }
+    vendor_len = zrt_x11_u16(body + 16);
+    formats_off = 32u + zrt_x11_pad4(vendor_len);
+    if (formats_off > body_len) goto fail_body;
+    screens_off = formats_off + (size_t)body[21] * 8u;
+    if (screens_off > body_len) goto fail_body;
+    image_order = (int)body[22];
+    /* Pick a TrueColor visual (prefer depth 24, then 32) and its pixmap format. */
+    o = screens_off;
+    if (o + 40u > body_len || body[20] == 0u) goto fail_body;
+    {
+        uint8_t root_depth = body[o + 38u];
+        uint8_t depth_count = body[o + 39u];
+        uint32_t root_visual = zrt_x11_u32(body + o + 32u);
+        size_t doff = o + 40u;
+        int d;
+        (void)root_depth;
+        for (d = 0; d < (int)depth_count; d++) {
+            uint8_t dpty;
+            uint16_t vcount;
+            size_t voff;
+            int v;
+            if (doff + 4u > body_len) goto fail_body;
+            dpty = body[doff];
+            vcount = zrt_x11_u16(body + doff + 2u);
+            voff = doff + 4u;
+            for (v = 0; v < (int)vcount; v++) {
+                uint32_t vid;
+                uint8_t vclass;
+                uint32_t rm;
+                uint32_t gm;
+                uint32_t bm;
+                if (voff + 24u > body_len) goto fail_body;
+                vid = zrt_x11_u32(body + voff);
+                vclass = body[voff + 4u];
+                rm = zrt_x11_u32(body + voff + 8u);
+                gm = zrt_x11_u32(body + voff + 12u);
+                bm = zrt_x11_u32(body + voff + 16u);
+                if (vclass == 4u && (depth < 0 || (dpty == 24u && depth != 24) ||
+                                     (dpty == 24u && depth == 24) ||
+                                     (dpty == 32u && depth != 24))) {
+                    depth = (int)dpty;
+                    visual = vid;
+                    red_mask = rm;
+                    green_mask = gm;
+                    blue_mask = bm;
+                }
+                voff += 24u;
+            }
+            doff = voff;
+        }
+        if (depth < 0 || visual == 0u) {
+            /* fall back to the root visual */
+            visual = root_visual;
+            depth = 24;
+            red_mask = 0x00ff0000u;
+            green_mask = 0x0000ff00u;
+            blue_mask = 0x000000ffu;
+        }
+    }
+    /* Find the pixmap format for the chosen depth. */
+    for (i = 0; i < (int)body[21]; i++) {
+        size_t fo = formats_off + (size_t)i * 8u;
+        if (fo + 8u > body_len) goto fail_body;
+        if ((int)body[fo] == depth && body[fo + 1u] >= 16u) {
+            bpp = (int)body[fo + 1u];
+            scanline_pad = (int)body[fo + 2u];
+        }
+    }
+    if (bpp == 0 || bpp > 32) bpp = 32;
+    ui->x11_fd = fd;
+    ui->x11_max_request_units = (int)zrt_x11_u16(body + 18);
+    ui->x11_root = zrt_x11_u32(body + o);
+    ui->x11_visual = visual;
+    ui->x11_depth = depth;
+    ui->x11_bpp = bpp;
+    ui->x11_scanline_pad = scanline_pad;
+    ui->x11_byte_order = image_order;
+    ui->x11_red_mask = red_mask;
+    ui->x11_green_mask = green_mask;
+    ui->x11_blue_mask = blue_mask;
+    ui->x11_window = 0x200000u;
+    ui->x11_gc = 0x200001u;
+    free(body);
+    body = NULL;
+    ui->x11_wm_delete = zrt_x11_intern(fd, "WM_DELETE_WINDOW", 16u);
+    ui->x11_wm_protocols = zrt_x11_intern(fd, "WM_PROTOCOLS", 12u);
+    ui->x11_utf8_string = zrt_x11_intern(fd, "UTF8_STRING", 11u);
+    if (ui->x11_wm_delete == 0u || ui->x11_wm_protocols == 0u || ui->x11_utf8_string == 0u) {
+        (void)close(fd);
+        ui->x11_fd = -1;
+        return 0;
+    }
+    /* CreateWindow: depth, wid, parent, x, y, w, h, border, class, visual,
+     * CWBackPixel=black. */
+    memset(req, 0, sizeof req);
+    req[0] = 1u;
+    req[1] = (uint8_t)depth;
+    zrt_x11_w16(req + 2, 9u);
+    zrt_x11_w32(req + 4, ui->x11_window);
+    zrt_x11_w32(req + 8, ui->x11_root);
+    zrt_x11_w16(req + 12, 0u);
+    zrt_x11_w16(req + 14, 0u);
+    zrt_x11_w16(req + 16, (uint16_t)ui->w);
+    zrt_x11_w16(req + 18, (uint16_t)ui->h);
+    zrt_x11_w16(req + 20, 0u);
+    zrt_x11_w16(req + 22, 1u); /* InputOutput */
+    zrt_x11_w32(req + 24, ui->x11_visual);
+    zrt_x11_w32(req + 28, 0x2u); /* CWBackPixel */
+    zrt_x11_w32(req + 32, 0u);
+    if (!zrt_x11_send_all(fd, req, 36u)) goto fail_fd;
+    /* CreateGC (no values). */
+    memset(req, 0, sizeof req);
+    req[0] = 55u;
+    zrt_x11_w16(req + 2, 4u);
+    zrt_x11_w32(req + 4, ui->x11_gc);
+    zrt_x11_w32(req + 8, ui->x11_window);
+    zrt_x11_w32(req + 12, 0u);
+    if (!zrt_x11_send_all(fd, req, 16u)) goto fail_fd;
+    /* WM_NAME (UTF8_STRING), WM_PROTOCOLS = { WM_DELETE_WINDOW }. */
+    if (title.ptr != NULL && title.len > 0u) {
+        if (!zrt_x11_change_property(fd, ui->x11_window, ZRT_X11_ATOM_WM_NAME,
+                                     ui->x11_utf8_string, 8u, title.ptr, title.len)) {
+            goto fail_fd;
+        }
+    }
+    {
+        uint8_t atom_data[4];
+        zrt_x11_w32(atom_data, ui->x11_wm_delete);
+        if (!zrt_x11_change_property(fd, ui->x11_window, ui->x11_wm_protocols,
+                                     ZRT_X11_ATOM_ATOM, 32u, atom_data, 4u)) {
+            goto fail_fd;
+        }
+    }
+    /* SelectInput via ChangeWindowAttributes(CWEventMask). */
+    memset(req, 0, sizeof req);
+    req[0] = 2u;
+    zrt_x11_w16(req + 2, 4u);
+    zrt_x11_w32(req + 4, ui->x11_window);
+    zrt_x11_w32(req + 8, 0x800u); /* CWEventMask */
+    zrt_x11_w32(req + 12, ZRT_X11_EVENT_MASK);
+    if (!zrt_x11_send_all(fd, req, 16u)) goto fail_fd;
+    /* MapWindow. */
+    memset(req, 0, sizeof req);
+    req[0] = 8u;
+    zrt_x11_w16(req + 2, 2u);
+    zrt_x11_w32(req + 4, ui->x11_window);
+    if (!zrt_x11_send_all(fd, req, 8u)) goto fail_fd;
+    return 1;
+
+fail_body:
+    free(body);
+fail_fd:
+    if (body != NULL) free(body);
+    (void)close(fd);
+    ui->x11_fd = -1;
+    return 0;
+}
+
+static uint32_t zrt_x11_scale_channel(uint8_t v, uint32_t mask) {
+    int bits = 0;
+    int shift = 0;
+    uint32_t m = mask;
+    uint32_t out;
+    if (m == 0u) return 0u;
+    while ((m & 1u) == 0u) {
+        shift += 1;
+        m >>= 1;
+    }
+    while ((m & 1u) != 0u) {
+        bits += 1;
+        m >>= 1;
+    }
+    if (bits >= 8) {
+        out = (uint32_t)v << (bits - 8);
+    } else {
+        out = (uint32_t)v >> (8 - bits);
+    }
+    return (out & ((1u << bits) - 1u)) << shift;
+}
+
+static uint32_t zrt_x11_convert_pixel(const zrt_ui *ui, uint32_t argb) {
+    uint8_t r = (uint8_t)((argb >> 16) & 0xffu);
+    uint8_t g = (uint8_t)((argb >> 8) & 0xffu);
+    uint8_t b = (uint8_t)(argb & 0xffu);
+    return zrt_x11_scale_channel(r, ui->x11_red_mask) |
+           zrt_x11_scale_channel(g, ui->x11_green_mask) |
+           zrt_x11_scale_channel(b, ui->x11_blue_mask);
+}
+
+/* present() on X11: convert the client framebuffer and send PutImage (ZPixmap). */
+static int zrt_x11_send_image(zrt_ui *ui) {
+    size_t bytes_per_pixel;
+    size_t row_bytes;
+    size_t data_len;
+    size_t x;
+    size_t y;
+    uint8_t hdr[24];
+    if (ui->x11_fd < 0) return 0;
+    bytes_per_pixel = (size_t)((ui->x11_bpp + 7) / 8);
+    if (bytes_per_pixel < 2u || bytes_per_pixel > 4u) bytes_per_pixel = 4u;
+    row_bytes = zrt_x11_pad4((size_t)ui->w * bytes_per_pixel);
+    data_len = row_bytes * (size_t)ui->h;
+    if (ui->x11_img == NULL || ui->x11_img_len < data_len) {
+        free(ui->x11_img);
+        ui->x11_img = (uint8_t *)malloc(data_len);
+        ui->x11_img_len = data_len;
+        if (ui->x11_img == NULL) {
+            ui->x11_img_len = 0u;
+            return 0;
+        }
+    }
+    memset(ui->x11_img, 0, data_len);
+    for (y = 0; y < (size_t)ui->h; y++) {
+        for (x = 0; x < (size_t)ui->w; x++) {
+            uint32_t value = zrt_x11_convert_pixel(ui, ui->fb[y * (size_t)ui->w + x]);
+            uint8_t *px = ui->x11_img + y * row_bytes + x * bytes_per_pixel;
+            if (bytes_per_pixel == 4u) {
+                if (ui->x11_byte_order == 0) {
+                    zrt_x11_w32(px, value);
+                } else {
+                    px[0] = (uint8_t)(value >> 24);
+                    px[1] = (uint8_t)(value >> 16);
+                    px[2] = (uint8_t)(value >> 8);
+                    px[3] = (uint8_t)value;
+                }
+            } else if (bytes_per_pixel == 3u) {
+                if (ui->x11_byte_order == 0) {
+                    px[0] = (uint8_t)value;
+                    px[1] = (uint8_t)(value >> 8);
+                    px[2] = (uint8_t)(value >> 16);
+                } else {
+                    px[0] = (uint8_t)(value >> 16);
+                    px[1] = (uint8_t)(value >> 8);
+                    px[2] = (uint8_t)value;
+                }
+            } else {
+                if (ui->x11_byte_order == 0) {
+                    zrt_x11_w16(px, (uint16_t)value);
+                } else {
+                    px[0] = (uint8_t)(value >> 8);
+                    px[1] = (uint8_t)value;
+                }
+            }
+        }
+    }
+    /* Chunk the image into PutImage requests that fit the server's maximum
+     * request length (real servers often cap requests at 256 KiB). */
+    {
+        size_t max_units = (size_t)ui->x11_max_request_units;
+        size_t max_payload;
+        size_t rows_per_band;
+        size_t y0;
+        if (max_units <= 6u) max_units = 65535u;
+        max_payload = (max_units - 6u) * 4u;
+        if (max_payload < row_bytes) max_payload = row_bytes;
+        rows_per_band = max_payload / row_bytes;
+        if (rows_per_band < 1u) rows_per_band = 1u;
+        for (y0 = 0; y0 < (size_t)ui->h; y0 += rows_per_band) {
+            size_t rows = (size_t)ui->h - y0;
+            size_t band_len;
+            if (rows > rows_per_band) rows = rows_per_band;
+            band_len = row_bytes * rows;
+            memset(hdr, 0, sizeof hdr);
+            hdr[0] = 72u; /* PutImage */
+            hdr[1] = 2u;  /* ZPixmap */
+            zrt_x11_w16(hdr + 2, (uint16_t)(6u + (band_len + 3u) / 4u));
+            zrt_x11_w32(hdr + 4, ui->x11_window);
+            zrt_x11_w32(hdr + 8, ui->x11_gc);
+            zrt_x11_w16(hdr + 12, (uint16_t)ui->w);
+            zrt_x11_w16(hdr + 14, (uint16_t)rows);
+            zrt_x11_w16(hdr + 16, 0u);
+            zrt_x11_w16(hdr + 18, (uint16_t)y0);
+            hdr[20] = 0u; /* left-pad */
+            hdr[21] = (uint8_t)ui->x11_depth;
+            if (!zrt_x11_send_all(ui->x11_fd, hdr, sizeof hdr)) return 0;
+            if (!zrt_x11_send_all(ui->x11_fd, ui->x11_img + y0 * row_bytes, band_len)) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/* Drain pending X11 events into the local ring (non-blocking). */
+static void zrt_x11_drain(zrt_ui *ui) {
+    if (ui->x11_fd < 0) return;
+    for (;;) {
+        uint8_t ev[32];
+        ssize_t peek;
+        peek = recv(ui->x11_fd, ev, sizeof ev, MSG_PEEK | MSG_DONTWAIT);
+        if (peek < (ssize_t)sizeof ev) return;
+        if (!zrt_x11_recv_exact(ui->x11_fd, ev, sizeof ev, 1000)) return;
+        if (ev[0] == 1u) continue; /* stray reply (InternAtom) */
+        {
+            int type = (int)(ev[0] & 0x7fu);
+            if (type == 2) { /* KeyPress: detail = keycode */
+                zrt_ui_push(ui, 1, (int32_t)ev[1], 0, 0, 0);
+            } else if (type == 4) { /* ButtonPress */
+                zrt_ui_push(ui, 2, (int32_t)zrt_x11_u16(ev + 24), (int32_t)zrt_x11_u16(ev + 26),
+                            (int32_t)ev[1], (int32_t)zrt_x11_u16(ev + 28));
+            } else if (type == 22) { /* ConfigureNotify -> resize */
+                zrt_ui_push(ui, 4, (int32_t)zrt_x11_u16(ev + 20),
+                            (int32_t)zrt_x11_u16(ev + 22), (int32_t)zrt_x11_u16(ev + 16),
+                            (int32_t)zrt_x11_u16(ev + 18));
+            } else if (type == 33) { /* ClientMessage */
+                if (zrt_x11_u32(ev + 8) == ui->x11_wm_protocols &&
+                    zrt_x11_u32(ev + 12) == ui->x11_wm_delete) {
+                    __atomic_store_n(&ui->closed, 1, __ATOMIC_RELAXED);
+                    zrt_ui_push(ui, 3, 0, 0, 0, 0);
+                }
+            }
+        }
+    }
+}
+
+static void zrt_x11_destroy(zrt_ui *ui) {
+    if (ui->x11_fd >= 0) {
+        uint8_t req[8];
+        memset(req, 0, sizeof req);
+        req[0] = 4u; /* DestroyWindow */
+        zrt_x11_w16(req + 2, 2u);
+        zrt_x11_w32(req + 4, ui->x11_window);
+        (void)zrt_x11_send_all(ui->x11_fd, req, sizeof req);
+        (void)close(ui->x11_fd);
+        ui->x11_fd = -1;
+    }
+    free(ui->x11_img);
+    ui->x11_img = NULL;
+    ui->x11_img_len = 0u;
+}
+
 uint64_t zrt_ui_open(int32_t w, int32_t h, zstr title) {
     zrt_ui *ui = NULL;
     uint64_t handle = 0u;
     size_t idx;
-    (void)title; /* headless: title is informational only */
     zrt_ui_last_error = 0;
+    zrt_ui_last_mode = 0;
     if (w < 1 || h < 1 || w > ZRT_UI_MAX_DIM || h > ZRT_UI_MAX_DIM) {
         zrt_ui_last_error = ZRT_ERR_UI_SIZE;
         return 0u;
@@ -5660,6 +6306,8 @@ uint64_t zrt_ui_open(int32_t w, int32_t h, zstr title) {
     }
     ui->w = w;
     ui->h = h;
+    ui->backend = ZRT_UI_BACKEND_HEADLESS;
+    ui->x11_fd = -1;
     if (pthread_mutex_init(&ui->mu, NULL) != 0) {
         free(ui->fb);
         free(ui);
@@ -5667,6 +6315,25 @@ uint64_t zrt_ui_open(int32_t w, int32_t h, zstr title) {
         return 0u;
     }
     ui->mu_ok = 1;
+    /* M3-34: real X11 window when DISPLAY is set and ZRT_UI_HEADLESS is not;
+     * any connect/auth/setup failure silently falls back to headless (mode 0)
+     * with ZRT_ERR_UI_X11 reported through zrt_ui_error(). */
+    {
+        const char *headless = getenv("ZRT_UI_HEADLESS");
+        const char *display = getenv("DISPLAY");
+        int want_x11 = (headless == NULL || headless[0] == '\0') && display != NULL &&
+                       display[0] != '\0';
+        if (want_x11) {
+            if (zrt_x11_setup(ui, display, title)) {
+                ui->backend = ZRT_UI_BACKEND_X11;
+                zrt_ui_last_mode = 1;
+            } else {
+                zrt_ui_last_error = ZRT_ERR_UI_X11;
+                ui->backend = ZRT_UI_BACKEND_HEADLESS;
+                ui->x11_fd = -1;
+            }
+        }
+    }
     pthread_mutex_lock(&zrt_ui_reg_mu);
     for (idx = 0u; idx < ZRT_UI_MAX_HANDLES; idx++) {
         if (zrt_ui_slots[idx] == NULL) {
@@ -5677,6 +6344,7 @@ uint64_t zrt_ui_open(int32_t w, int32_t h, zstr title) {
     }
     pthread_mutex_unlock(&zrt_ui_reg_mu);
     if (handle == 0u) {
+        zrt_x11_destroy(ui);
         (void)pthread_mutex_destroy(&ui->mu);
         free(ui->fb);
         free(ui);
@@ -5688,13 +6356,14 @@ uint64_t zrt_ui_open(int32_t w, int32_t h, zstr title) {
 void zrt_ui_close(uint64_t handle) {
     zrt_ui *ui;
     size_t idx;
-    if (handle == 0u || handle > ZRT_UI_MAX_HANDLES) return;
+    if (handle == 0u || handle > (uint64_t)ZRT_UI_MAX_HANDLES) return;
     idx = (size_t)(handle - 1u);
     pthread_mutex_lock(&zrt_ui_reg_mu);
     ui = zrt_ui_slots[idx];
     zrt_ui_slots[idx] = NULL;
     pthread_mutex_unlock(&zrt_ui_reg_mu);
     if (ui == NULL) return;
+    if (ui->backend == ZRT_UI_BACKEND_X11) zrt_x11_destroy(ui);
     if (ui->mu_ok) (void)pthread_mutex_destroy(&ui->mu);
     free(ui->fb);
     free(ui);
@@ -5804,6 +6473,9 @@ uint32_t zrt_ui_pixel(uint64_t handle, int32_t x, int32_t y) {
 void zrt_ui_present(uint64_t handle) {
     zrt_ui *ui = zrt_ui_lookup(handle);
     if (ui == NULL) return;
+    if (ui->backend == ZRT_UI_BACKEND_X11) {
+        if (!zrt_x11_send_image(ui)) zrt_ui_last_error = ZRT_ERR_UI_X11;
+    }
     (void)__atomic_add_fetch(&ui->frame_count, 1u, __ATOMIC_RELAXED);
 }
 
@@ -5818,6 +6490,7 @@ int32_t zrt_ui_poll(uint64_t handle, zrt_ui_event *out) {
         zrt_ui_last_error = ZRT_ERR_UI_EVENT;
         return -1;
     }
+    if (ui->backend == ZRT_UI_BACKEND_X11) zrt_x11_drain(ui);
     pthread_mutex_lock(&ui->mu);
     if (ui->q_len > 0) {
         *out = ui->queue[ui->q_head];
@@ -5872,4 +6545,8 @@ uint64_t zrt_ui_frame_count(uint64_t handle) {
 
 int32_t zrt_ui_error(void) {
     return zrt_ui_last_error;
+}
+
+int32_t zrt_ui_mode(void) {
+    return zrt_ui_last_mode;
 }

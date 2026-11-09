@@ -60,6 +60,11 @@ zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_ui.c -I runtime -o /tmp/zrt_ui_test && /tmp/zrt_ui_test
 # -> zrt ui tests: 60 checks, 0 failures
 
+# M3-34 X11 backend e2e against the python mock X server (no real X server
+# needed; 3 stable runs + headless/fallback checks):
+bash runtime/test_x11.sh
+# -> x11 tests: 58 passed, 0 failed
+
 # TCP client self-test (M2-21; loopback listener/echo, refused/EOF/timeout):
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_net.c -I runtime -o /tmp/zrt_net_test && /tmp/zrt_net_test
@@ -865,9 +870,16 @@ bytes exceeds the baseline × 1.10 fails with exit 1.
 
 ## Headless UI runtime (M3-31, `docs/ui-runtime-contract.md` §1)
 
-`zrt_ui_*` provides a **headless framebuffer** (no real window backend; X11 /
-Windows are M4) with a built-in 5x7 ASCII font and a thread-safe input event
-ring. `std.gui` wraps it and `.zui emit-z` code targets `std.gui`.
+`zrt_ui_*` provides a framebuffer + built-in 5x7 ASCII font + thread-safe input
+event ring. **Headless is the default**; an **X11 window backend** is used when
+`DISPLAY` is set and `ZRT_UI_HEADLESS` is not (M3-34, see next section). Windows
+is M4. `std.gui` wraps it and `.zui emit-z` code targets `std.gui`.
+
+Backend selection: `zrt_ui_open` tries X11 first when `DISPLAY` is set and
+`ZRT_UI_HEADLESS` is unset; if the connection/auth/setup fails it silently falls
+back to headless and `zrt_ui_error()` reports `ZRT_ERR_UI_X11` (-4035).
+`zrt_ui_mode()` returns the backend of the most recent open on the calling
+thread: 1 = X11, 0 = headless (also 0 before the first open).
 
 - **Framebuffer**: `w*h` `u32` pixels, row-major, packed `0xAARRGGBB`,
   initialised to transparent black (`0x00000000`). `zrt_ui_open(w,h,title)`
@@ -892,8 +904,9 @@ ring. `std.gui` wraps it and `.zui emit-z` code targets `std.gui`.
   failure (registry full/OOM), `ZRT_ERR_UI_SIZE (-4031)` invalid size/scale,
   `ZRT_ERR_UI_HANDLE (-4032)` invalid/closed handle, `ZRT_ERR_UI_EVENT (-4033)`
   bad event pointer/ring overflow, `ZRT_ERR_UI_IO (-4034)` backend failure
-  (unused in headless). `zrt_error_name` maps `UiOpen/UiSize/UiHandle/UiEvent/
-  UiIo`.
+  (unused in headless), `ZRT_ERR_UI_X11 (-4035)` X11 connect/auth/setup/protocol
+  failure (open then falls back to headless). `zrt_error_name` maps
+  `UiOpen/UiSize/UiHandle/UiEvent/UiIo/UiX11`.
 - **Lifetime/safety**: handles are slot indices (0 = invalid); functions on 0
   or closed handles are no-ops / return 0 (poll returns -1). `inject_*` and
   `poll` are thread-safe; `zrt_ui_close` must not race with other calls on the
@@ -912,6 +925,58 @@ ring. `std.gui` wraps it and `.zui emit-z` code targets `std.gui`.
   `poll_raw` layout, `frame_count`, close/no-op/double-close, reopen, 1024x768
   and max 4096x4096 framebuffers, two-thread inject/poll. Headless limits are
   documented above (no X11/Windows until M4).
+
+## X11 window backend (M3-34)
+
+A **minimal X11 protocol client implemented directly in `zrt.c`** (no libX11,
+no XCB, no SHM): it speaks the wire protocol over a local Unix socket to show a
+real window when a display is available. Headless remains the default and the
+fallback.
+
+- **Connection/auth**: `zrt_ui_open` parses `DISPLAY` (`:N`, `unix:N`,
+  `localhost:N`; remote TCP displays are rejected), connects to
+  `/tmp/.X11-unix/XN`, reads `$XAUTHORITY` or `~/.Xauthority` (binary
+  Xauthority format) for a FamilyLocal **MIT-MAGIC-COOKIE-1** entry (first MIT
+  cookie as fallback) and sends the little-endian connection setup. No auth
+  file → setup is sent without authentication (documented; permissive/mock
+  servers accept it).
+- **Setup reply**: parses vendor, pixmap formats, first screen and an 24-bit
+  TrueColor visual (depth 24 preferred, then depth 32) with its R/G/B masks and
+  the server's `maximum_request_length`/image byte order; failure at any step
+  closes the socket and falls back to headless with `-4035`.
+- **Window**: `InternAtom` (WM_DELETE_WINDOW / WM_PROTOCOLS / UTF8_STRING),
+  `CreateWindow` (root, depth, chosen visual, black background), `CreateGC`,
+  `ChangeProperty` `WM_NAME` (UTF8_STRING), `ChangeProperty` `WM_PROTOCOLS` =
+  `{WM_DELETE_WINDOW}`, `ChangeWindowAttributes` = `SelectInput`
+  (Exposure|KeyPress|KeyRelease|ButtonPress|ButtonRelease|StructureNotify) and
+  `MapWindow`.
+- **present**: converts the `0xAARRGGBB` framebuffer to the server's visual and
+  sends `PutImage` (ZPixmap), **chunked into bands** that fit the server's
+  maximum request length (real servers cap requests at ~256 KiB). Alpha is
+  dropped for 24-bit visuals (documented).
+- **poll**: drains pending X11 events non-blocking and maps them into the
+  existing `zrt_ui_event`: Expose ignored, `ConfigureNotify` → kind 4 resize
+  (a=w,b=h,c=x,d=y), `KeyPress` → kind 1 key (a = X11 keycode), `ButtonPress`
+  → kind 2 mouse (a/b = window-relative x/y, c = button, d = state),
+  `ClientMessage(WM_PROTOCOLS/WM_DELETE_WINDOW)` → kind 3 close (marks the UI
+  closed). `inject_*` events still go to the local queue (tests).
+- **close**: best-effort `DestroyWindow`, socket close, image/framebuffer free.
+- **Validated**: `bash runtime/test_x11.sh` builds a C probe and runs it 3 times
+  against `runtime/x11_mock.py` (a python Unix-socket mock X server with its own
+  setup reply, request/sequence assertions, pixel validation and scripted
+  Expose/Configure/KeyPress/ButtonPress/WM_DELETE events): **58 checks/passed,
+  0 failed** (open via X11, key/mouse/resize/close mapping, frame count,
+  CreateWindow/WM_NAME/SelectInput/MapWindow/PutImage(center pixel
+  `0x112233`)/DestroyWindow sequence, clean shutdown, 3x stable). It also
+  verifies headless fallbacks: no `DISPLAY` → mode 0, `ZRT_UI_HEADLESS=1` wins
+  over `DISPLAY`, dead `DISPLAY` → headless + `-4035`.
+- **Limits (M3-34)**: validated against the mock, **not a real X server**; no
+  SHM/`MIT-SHM`, no compositor/damage/window-manager integration (no
+  ConfigureNotify-driven resizing of the framebuffer — the resize event is
+  surfaced but the framebuffer size stays fixed), no X font service (built-in
+  5x7 only), no input-method/XIM, no multi-screen/DPI/RandR, no Xlib/XCB, no
+  keycode→keysym mapping (raw X11 keycodes), 24/32-bit TrueColor visuals only.
+  Headless (`ZRT_UI_HEADLESS=1` or no `DISPLAY`) is unchanged.
 
 ## Text search implementation (§8.2)
 

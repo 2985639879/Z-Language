@@ -915,6 +915,7 @@ typedef struct zrt_ui_event {
 #define ZRT_ERR_UI_HANDLE ((int32_t)-4032) /* invalid/closed ui handle         */
 #define ZRT_ERR_UI_EVENT ((int32_t)-4033)  /* invalid event pointer/queue      */
 #define ZRT_ERR_UI_IO ((int32_t)-4034)     /* headless backend failure          */
+#define ZRT_ERR_UI_X11 ((int32_t)-4035)    /* X11 connect/setup/protocol failure */
 
 uint64_t zrt_ui_open(int32_t w, int32_t h, zstr title);
 void zrt_ui_close(uint64_t ui);
@@ -933,6 +934,13 @@ void zrt_ui_inject_mouse(uint64_t ui, int32_t x, int32_t y, int32_t buttons);
 void zrt_ui_inject_close(uint64_t ui);
 uint64_t zrt_ui_frame_count(uint64_t ui);
 int32_t zrt_ui_error(void);
+
+/* Backend of the most recent zrt_ui_open() on this thread:
+ * 0 = headless framebuffer, 1 = X11 window. Before any open: 0.
+ * X11 is attempted only when DISPLAY is set and ZRT_UI_HEADLESS is unset; on
+ * connect/auth/setup failure zrt_ui_open falls back to headless (mode stays 0,
+ * zrt_ui_error() reports ZRT_ERR_UI_X11). */
+int32_t zrt_ui_mode(void);
 
 /* ------------------------------------------------------------------------- */
 /* Checked arithmetic (§13.4 checks stay enabled in every build mode)        */

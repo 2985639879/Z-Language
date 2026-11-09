@@ -153,6 +153,9 @@ jobs:
           zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c runtime/test_zrt_ui.c -I runtime -o /tmp/zrt_ui
           /tmp/zrt_ui
 
+      - name: Runtime X11 backend mock e2e (§11.1, no real X server)
+        run: bash runtime/test_x11.sh
+
       - name: Platform check matrix (§7.4.2)
         run: bash tools/check_platform_matrix.sh --quick
 

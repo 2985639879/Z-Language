@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-33）
+# 规范 ↔ 实现对照矩阵（M3-34）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-33**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-34**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -925,3 +925,16 @@
 - e2e `tests/cases/comptime_reflection.z`（SZ=16/AL=8/FC=2/TK=5）+ 负向 @sizeOf(void)/
   @fieldCount(1) E0512；run.sh **38/38 + 65/65**。
 - 限制：仅 comptime 块内；无 packed/显式 align；enum 固定 4/4；无 @typeName/字段遍历（M4）。
+
+## 附 62：M3-34（2026-11-08）— X11 真窗口后端（RFC-0051）
+
+- `zrt_ui_open`：DISPLAY 且非 ZRT_UI_HEADLESS → X11（Unix socket + Xauthority MIT cookie + setup
+  reply + CreateWindow/InternAtom/CreateGC/ChangeProperty/MapWindow + SelectInput）；失败回退
+  headless（UiX11 -4035）；`zrt_ui_mode()` 暴露后端；present→PutImage（24/32bpp）；poll 映射
+  Expose/Configure/Key/Button/WM_DELETE；close→DestroyWindow。
+- e2e：`runtime/x11_mock.py`（python mock X server：cookie 校验/setup/Create/Map/PutImage 像素断言/
+  事件注入/Destroy）+ `runtime/test_x11.sh`（DISPLAY=:99 + 临时 XAUTHORITY；3 次稳定；headless
+  回退断言）；**x11 tests 58/58**。
+- 门禁：单测 1674、run.sh **38/38 + 65/65**、fmt **225 文件**、docs_check PASS、coverage gate PASS、
+  code_size PASS、lint 47 文件 0 error/23 warning、headless ui 60/0。
+- 限制（M4）：协议级 mock 验证（无真实 X server）；无 SHM/IME/多屏/DPI/合成器；Windows 后端 M4。

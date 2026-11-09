@@ -782,6 +782,16 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   run.sh **38/38 + 65/65**。
 - 限制：仅 comptime 块内；无 packed/显式 align；enum 4/4；无 @typeName/字段遍历（M4）。
 
+## 4.63 M3-34 X11 真窗口后端（RFC-0051）
+
+- `zrt_ui_open`：DISPLAY 且非 ZRT_UI_HEADLESS → X11（Unix socket + Xauthority MIT cookie + setup
+  reply + CreateWindow/InternAtom/CreateGC/ChangeProperty/MapWindow + SelectInput）；失败回退
+  headless（UiX11 -4035）；`zrt_ui_mode()`；present→PutImage（24/32bpp）；poll 映射事件；
+  close→DestroyWindow。
+- e2e：`runtime/x11_mock.py` + `runtime/test_x11.sh`（DISPLAY=:99 + 临时 XAUTHORITY；3 次稳定；
+  headless 回退断言）；**x11 tests 58/58**。
+- 限制（M4）：协议级 mock（无真实 X server）；无 SHM/IME/多屏/DPI；Windows 后端 M4。
+
 ## 5. 已实现 / 未实现（摘要）
 
 **已实现**（有测试/门禁）：完整表达式/语句/声明语法（`;` 语句、block-like、`defer`、`unsafe`、
