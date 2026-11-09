@@ -2134,3 +2134,1724 @@ fn tls_test_aead_tamper_detected() -> TlsTestError!void {
     }
     return;
 }
+
+// ---------------------------------------------------------------------------
+// AES-128 + GCM（FIPS-197 / NIST SP 800-38D）—— TLS 1.3 的另一必需套件
+// ---------------------------------------------------------------------------
+
+/// AES S-box（FIPS-197 Figure 7）。
+fn tls_aes_sbox() -> [256]u8 {
+    return [256]u8{
+        99,
+        124,
+        119,
+        123,
+        242,
+        107,
+        111,
+        197,
+        48,
+        1,
+        103,
+        43,
+        254,
+        215,
+        171,
+        118,
+        202,
+        130,
+        201,
+        125,
+        250,
+        89,
+        71,
+        240,
+        173,
+        212,
+        162,
+        175,
+        156,
+        164,
+        114,
+        192,
+        183,
+        253,
+        147,
+        38,
+        54,
+        63,
+        247,
+        204,
+        52,
+        165,
+        229,
+        241,
+        113,
+        216,
+        49,
+        21,
+        4,
+        199,
+        35,
+        195,
+        24,
+        150,
+        5,
+        154,
+        7,
+        18,
+        128,
+        226,
+        235,
+        39,
+        178,
+        117,
+        9,
+        131,
+        44,
+        26,
+        27,
+        110,
+        90,
+        160,
+        82,
+        59,
+        214,
+        179,
+        41,
+        227,
+        47,
+        132,
+        83,
+        209,
+        0,
+        237,
+        32,
+        252,
+        177,
+        91,
+        106,
+        203,
+        190,
+        57,
+        74,
+        76,
+        88,
+        207,
+        208,
+        239,
+        170,
+        251,
+        67,
+        77,
+        51,
+        133,
+        69,
+        249,
+        2,
+        127,
+        80,
+        60,
+        159,
+        168,
+        81,
+        163,
+        64,
+        143,
+        146,
+        157,
+        56,
+        245,
+        188,
+        182,
+        218,
+        33,
+        16,
+        255,
+        243,
+        210,
+        205,
+        12,
+        19,
+        236,
+        95,
+        151,
+        68,
+        23,
+        196,
+        167,
+        126,
+        61,
+        100,
+        93,
+        25,
+        115,
+        96,
+        129,
+        79,
+        220,
+        34,
+        42,
+        144,
+        136,
+        70,
+        238,
+        184,
+        20,
+        222,
+        94,
+        11,
+        219,
+        224,
+        50,
+        58,
+        10,
+        73,
+        6,
+        36,
+        92,
+        194,
+        211,
+        172,
+        98,
+        145,
+        149,
+        228,
+        121,
+        231,
+        200,
+        55,
+        109,
+        141,
+        213,
+        78,
+        169,
+        108,
+        86,
+        244,
+        234,
+        101,
+        122,
+        174,
+        8,
+        186,
+        120,
+        37,
+        46,
+        28,
+        166,
+        180,
+        198,
+        232,
+        221,
+        116,
+        31,
+        75,
+        189,
+        139,
+        138,
+        112,
+        62,
+        181,
+        102,
+        72,
+        3,
+        246,
+        14,
+        97,
+        53,
+        87,
+        185,
+        134,
+        193,
+        29,
+        158,
+        225,
+        248,
+        152,
+        17,
+        105,
+        217,
+        142,
+        148,
+        155,
+        30,
+        135,
+        233,
+        206,
+        85,
+        40,
+        223,
+        140,
+        161,
+        137,
+        13,
+        191,
+        230,
+        66,
+        104,
+        65,
+        153,
+        45,
+        15,
+        176,
+        84,
+        187,
+        22
+    };
+}
+
+fn tls_aes_xtime(x: u8) -> u8 {
+    let v = ((x as u32) << 1) & 0xFF;
+    var r = v as u8;
+    if ((x as u32) & 0x80 != 0) {
+        r = (v ^ 0x1B) as u8;
+    }
+    return r;
+}
+
+/// AES-128 密钥扩展：11 个轮密钥（176 字节）写入 `rk`。
+pub fn tls_aes128_expand_key(key: *mut u8, rk: *mut u8) -> void {
+    var i: usize = 0;
+    while (i < 16) {
+        *(rk + i) = *(key + i);
+        i += 1;
+    }
+    var produced: usize = 1; // 已生成的 16 字节轮密钥块数
+    var rcon: u8 = 1;
+    var tmp: [4]u8 = [4]u8{ 0, 0, 0, 0 };
+    while (produced < 11) {
+        let base = (produced - 1) * 16;
+        tmp[0] = *(rk + base + 13);
+        tmp[1] = *(rk + base + 14);
+        tmp[2] = *(rk + base + 15);
+        tmp[3] = *(rk + base + 12);
+        let sb = tls_aes_sbox();
+        tmp[0] = sb[tmp[0] as usize];
+        tmp[1] = sb[tmp[1] as usize];
+        tmp[2] = sb[tmp[2] as usize];
+        tmp[3] = sb[tmp[3] as usize];
+        tmp[0] = tmp[0] ^ rcon;
+        rcon = tls_aes_xtime(rcon);
+        let out_base = produced * 16;
+        var k: usize = 0;
+        while (k < 4) {
+            *(rk + out_base + k) = *(rk + base + k) ^ tmp[k];
+            k += 1;
+        }
+        k = 4;
+        while (k < 16) {
+            *(rk + out_base + k) = *(rk + out_base + k - 4) ^ (*(rk + base + k));
+            k += 1;
+        }
+        produced += 1;
+    }
+}
+
+/// 轮密钥异或（按值返回：Z 目前无法通过指针写内联数组元素）。
+fn tls_aes_add_round_key(st: [16]u8, rk: *mut u8, round: usize) -> [16]u8 {
+    var y = st;
+    var i: usize = 0;
+    while (i < 16) {
+        y[i] = st[i] ^ (*(rk + round * 16 + i));
+        i += 1;
+    }
+    return y;
+}
+
+/// SubBytes + ShiftRows（按值返回）。
+fn tls_aes_sub_shift(st: [16]u8) -> [16]u8 {
+    let sb = tls_aes_sbox();
+    var sub: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var i: usize = 0;
+    while (i < 16) {
+        sub[i] = sb[st[i] as usize];
+        i += 1;
+    }
+    var y: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var c: usize = 0;
+    while (c < 4) {
+        var r: usize = 0;
+        while (r < 4) {
+            let src_c = (c + r) % 4;
+            y[r + 4 * c] = sub[r + 4 * src_c];
+            r += 1;
+        }
+        c += 1;
+    }
+    return y;
+}
+
+/// MixColumns（按值返回）。
+fn tls_aes_mix_columns(st: [16]u8) -> [16]u8 {
+    var y = st;
+    var c: usize = 0;
+    while (c < 4) {
+        let a0 = st[4 * c];
+        let a1 = st[4 * c + 1];
+        let a2 = st[4 * c + 2];
+        let a3 = st[4 * c + 3];
+        let t = a0 ^ a1 ^ a2 ^ a3;
+        y[4 * c] = a0 ^ t ^ tls_aes_xtime(a0 ^ a1);
+        y[4 * c + 1] = a1 ^ t ^ tls_aes_xtime(a1 ^ a2);
+        y[4 * c + 2] = a2 ^ t ^ tls_aes_xtime(a2 ^ a3);
+        y[4 * c + 3] = a3 ^ t ^ tls_aes_xtime(a3 ^ a0);
+        c += 1;
+    }
+    return y;
+}
+
+/// AES-128 单块加密：`in`/`out` 各 16 字节，`rk` 为 176 字节轮密钥。
+pub fn tls_aes128_encrypt_block(rk: *mut u8, src: *mut u8, out: *mut u8) -> void {
+    var st: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var i: usize = 0;
+    while (i < 16) {
+        st[i] = *(src + i);
+        i += 1;
+    }
+    st = tls_aes_add_round_key(st, rk, 0);
+    var round: usize = 1;
+    while (round < 10) {
+        st = tls_aes_sub_shift(st);
+        st = tls_aes_mix_columns(st);
+        st = tls_aes_add_round_key(st, rk, round);
+        round += 1;
+    }
+    st = tls_aes_sub_shift(st);
+    st = tls_aes_add_round_key(st, rk, 10);
+    i = 0;
+    while (i < 16) {
+        *(out + i) = st[i];
+        i += 1;
+    }
+}
+
+// ---- GHASH（GF(2^128)，SP 800-38D §6.4）-----------------------------------
+
+fn tls_gf128_mul(x: *mut u8, y: *mut u8, out: *mut u8) -> void {
+    // 位级 carry-less 乘法（128 位 × 128 位 mod x^128 + x^7 + x^2 + x + 1）
+    var z: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var v: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var i: usize = 0;
+    while (i < 16) {
+        v[i] = *(y + i);
+        i += 1;
+    }
+    var bit: usize = 0;
+    while (bit < 128) {
+        let byte_idx = bit / 8;
+        let bit_in_byte = 7 - (bit % 8);
+        let set = ((*(x + byte_idx) >> bit_in_byte) & 1) != 0;
+        if (set) {
+            var j: usize = 0;
+            while (j < 16) {
+                z[j] = z[j] ^ v[j];
+                j += 1;
+            }
+        }
+        // v = v >> 1，若最低位为 1 则再异或 R = 0xE1 << 120
+        let lsb = v[15] & 1;
+        var k: usize = 15;
+        while (k > 0) {
+            let hi = v[k - 1] & 1;
+            v[k] = (v[k] >> 1) |(hi << 7);
+            k -= 1;
+        }
+        v[0] = v[0] >> 1;
+        if (lsb != 0) {
+            v[0] = v[0] ^ 0xE1;
+        }
+        bit += 1;
+    }
+    i = 0;
+    while (i < 16) {
+        *(out + i) = z[i];
+        i += 1;
+    }
+}
+
+fn tls_ghash(h: *mut u8, data: *mut u8, len: usize, out: *mut u8) -> void {
+    var y: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var off: usize = 0;
+    while (off < len) {
+        var blk: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        var i: usize = 0;
+        let avail = len - off;
+        let take = if (avail < 16) {
+            avail
+        } else {
+            16 as usize
+        };
+        while (i < take) {
+            blk[i] = *(data + off + i);
+            i += 1;
+        }
+        i = 0;
+        while (i < 16) {
+            y[i] = y[i] ^ blk[i];
+            i += 1;
+        }
+        var prod: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        tls_gf128_mul((&mut y[0]) as *mut u8, h, (&mut prod[0]) as *mut u8);
+        i = 0;
+        while (i < 16) {
+            y[i] = prod[i];
+            i += 1;
+        }
+        off += take;
+    }
+    var i2: usize = 0;
+    while (i2 < 16) {
+        *(out + i2) = y[i2];
+        i2 += 1;
+    }
+}
+
+/// 计数器最低 32 位加一（GCM 的 inc32，只影响最后 4 字节）。
+fn tls_gcm_inc32(x: *mut u8) -> void {
+    var i: usize = 16;
+    var carry: u16 = 1;
+    while (i > 12) {
+        i -= 1;
+        let v = ((*(x + i)) as u16) + carry;
+        * (x + i) = (v & 0xFF) as u8;
+        carry = v >> 8;
+        if (carry == 0) {
+            return;
+        }
+    }
+}
+
+/// AES-128-GCM 的 tag 计算（加密/解密共用）：写 16 字节 tag。
+/// MAC 数据 = AAD ‖ pad ‖ CT ‖ pad ‖ len(AAD) ‖ len(CT)（bit 长度，大端 64 位）。
+fn tls_gcm_tag(rk: *mut u8, iv: *mut u8, aad: *mut u8, aad_len: usize, ct: *mut u8, ct_len:
+    usize, tag: *mut u8,) -> void {
+    var h: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var zero: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    tls_aes128_encrypt_block(rk, (&mut zero[0]) as *mut u8, (&mut h[0]) as *mut u8);
+
+    let aad_pad = (16 - (aad_len % 16)) % 16;
+    let ct_pad = (16 - (ct_len % 16)) % 16;
+    let len_blk: usize = 16;
+    let mac_len = aad_len + aad_pad + ct_len + ct_pad + len_blk;
+    let buf = @alloc(mac_len) catch {
+        var k: usize = 0;
+        while (k < 16) {
+            *(tag + k) = 0;
+            k += 1;
+        }
+        return;
+    };
+    let p: *mut u8 = buf as *mut u8;
+    var pos: usize = 0;
+    var i: usize = 0;
+    while (i < aad_len) {
+        *(p + pos) = *(aad + i);
+        pos += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < aad_pad) {
+        *(p + pos) = 0;
+        pos += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < ct_len) {
+        *(p + pos) = *(ct + i);
+        pos += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < ct_pad) {
+        *(p + pos) = 0;
+        pos += 1;
+        i += 1;
+    }
+    let aad_bits = ((aad_len as u64) * 8) & M32;
+    let ct_bits = ((ct_len as u64) * 8) & M32;
+    // 64-bit big-endian each：高 32 位在前（长度 < 2^32 时为 4 个零字节）
+    * (p + pos) = 0;
+    * (p + pos + 1) = 0;
+    * (p + pos + 2) = 0;
+    * (p + pos + 3) = 0;
+    * (p + pos + 4) = ((aad_bits >> 24) & 0xFF) as u8;
+    * (p + pos + 5) = ((aad_bits >> 16) & 0xFF) as u8;
+    * (p + pos + 6) = ((aad_bits >> 8) & 0xFF) as u8;
+    * (p + pos + 7) = (aad_bits & 0xFF) as u8;
+    * (p + pos + 8) = 0;
+    * (p + pos + 9) = 0;
+    * (p + pos + 10) = 0;
+    * (p + pos + 11) = 0;
+    * (p + pos + 12) = ((ct_bits >> 24) & 0xFF) as u8;
+    * (p + pos + 13) = ((ct_bits >> 16) & 0xFF) as u8;
+    * (p + pos + 14) = ((ct_bits >> 8) & 0xFF) as u8;
+    * (p + pos + 15) = (ct_bits & 0xFF) as u8;
+    pos += 16;
+
+    var s: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    tls_ghash((&mut h[0]) as *mut u8, p, pos, (&mut s[0]) as *mut u8);
+    @free(buf, mac_len);
+
+    // tag = GHASH ⊕ AES_K(J0)，J0 = IV‖0x00000001（96-bit IV）
+    var j0: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    i = 0;
+    while (i < 12) {
+        j0[i] = *(iv + i);
+        i += 1;
+    }
+    j0[15] = 1;
+    var ek: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    tls_aes128_encrypt_block(rk, (&mut j0[0]) as *mut u8, (&mut ek[0]) as *mut u8);
+    i = 0;
+    while (i < 16) {
+        *(tag + i) = s[i] ^ ek[i];
+        i += 1;
+    }
+}
+
+/// AES-128-GCM 加密：`out` = 密文（len 字节）‖ tag（16 字节）。
+/// 约束：AAD ≤ 256B、明文 ≤ 4096B（内部 MAC 缓冲按需分配）。
+pub fn tls_gcm_encrypt(key: *mut u8, iv: *mut u8, aad: *mut u8, aad_len: usize, plaintext: *mut u8,
+    len: usize, out: *mut u8,) -> TlsError!void {
+    if (aad_len > 256 or len > 4096) {
+        return error.invalid;
+    }
+    var rk: [176]u8 = [176]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    tls_aes128_expand_key(key, (&mut rk[0]) as *mut u8);
+    var ctr: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var i: usize = 0;
+    while (i < 12) {
+        ctr[i] = *(iv + i);
+        i += 1;
+    }
+    ctr[15] = 1;
+    var ks: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var off: usize = 0;
+    while (off < len) {
+        tls_gcm_inc32((&mut ctr[0]) as *mut u8);
+        tls_aes128_encrypt_block((&mut rk[0]) as *mut u8, (&mut ctr[0]) as *mut u8, (&mut ks[0])
+            as *mut u8);
+        let take = if (len - off < 16) {
+            len - off
+        } else {
+            16 as usize
+        };
+        var k: usize = 0;
+        while (k < take) {
+            *(out + off + k) = (*(plaintext + off + k)) ^ ks[k];
+            k += 1;
+        }
+        off += take;
+    }
+    tls_gcm_tag((&mut rk[0]) as *mut u8, iv, aad, aad_len, out, len, out + len);
+}
+
+/// AES-128-GCM 解密：`ct` = 密文 ‖ tag（共 len+16），成功写 len 字节明文到 `out`。
+pub fn tls_gcm_decrypt(key: *mut u8, iv: *mut u8, aad: *mut u8, aad_len: usize, ct: *mut u8, len
+    : usize, out: *mut u8,) -> TlsError!void {
+    if (aad_len > 256 or len > 4096) {
+        return error.invalid;
+    }
+    var rk: [176]u8 = [176]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    tls_aes128_expand_key(key, (&mut rk[0]) as *mut u8);
+    var tag: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    tls_gcm_tag((&mut rk[0]) as *mut u8, iv, aad, aad_len, ct, len, (&mut tag[0]) as *mut u8);
+    var diff: u8 = 0;
+    var i: usize = 0;
+    while (i < 16) {
+        diff = diff| (tag[i] ^ (*(ct + len + i)));
+        i += 1;
+    }
+    if (diff != 0) {
+        return error.auth_failed;
+    }
+    var ctr: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    i = 0;
+    while (i < 12) {
+        ctr[i] = *(iv + i);
+        i += 1;
+    }
+    ctr[15] = 1;
+    var ks: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var off: usize = 0;
+    while (off < len) {
+        tls_gcm_inc32((&mut ctr[0]) as *mut u8);
+        tls_aes128_encrypt_block((&mut rk[0]) as *mut u8, (&mut ctr[0]) as *mut u8, (&mut ks[0])
+            as *mut u8);
+        let take = if (len - off < 16) {
+            len - off
+        } else {
+            16 as usize
+        };
+        var k: usize = 0;
+        while (k < take) {
+            *(out + off + k) = (*(ct + off + k)) ^ ks[k];
+            k += 1;
+        }
+        off += take;
+    }
+}
+
+#[test]
+fn tls_test_aes128_block_fips197() -> TlsTestError!void {
+    // FIPS-197 Appendix B/C.1：key 000102...0f, plaintext 00112233...ff
+    var key: [16]u8 = [16]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    var pt: [16]u8 = [16]u8{
+        0,
+        17,
+        34,
+        51,
+        68,
+        85,
+        102,
+        119,
+        136,
+        153,
+        170,
+        187,
+        204,
+        221,
+        238,
+        255
+    };
+    var ct: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var rk: [176]u8 = [176]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    tls_aes128_expand_key((&mut key[0]) as *mut u8, (&mut rk[0]) as *mut u8);
+    tls_aes128_encrypt_block((&mut rk[0]) as *mut u8, (&mut pt[0]) as *mut u8, (&mut ct[0]) as *mut u8);
+    if (tls_hex_eq((&mut ct[0]) as *mut u8, 16, "69c4e0d86a7b0430d8cdb78070b4c55a") == false) {
+        return error.assertion_failed;
+    }
+    return;
+}
+
+#[test]
+fn tls_test_gcm_nist_case1() -> TlsTestError!void {
+    var key: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var iv: [12]u8 = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var pt: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var out: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var aad0: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try tls_gcm_encrypt((&mut key[0]) as *mut u8, (&mut iv[0]) as *mut u8, (&mut aad0[0]) as *mut u8,
+        0, (&mut pt[0]) as *mut u8, 16, (&mut out[0]) as *mut u8);
+    if (tls_hex_eq((&mut out[0]) as *mut u8, 32,
+        "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf") == false) {
+        return error.assertion_failed;
+    }
+    return;
+}
+
+#[test]
+fn tls_test_gcm_nist_case2_aad() -> TlsTestError!void {
+    var key: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var iv: [12]u8 = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var aad: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var pt: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var out: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var back: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try tls_gcm_encrypt((&mut key[0]) as *mut u8, (&mut iv[0]) as *mut u8, (&mut aad[0]) as *mut u8,
+        16, (&mut pt[0]) as *mut u8, 16, (&mut out[0]) as *mut u8);
+    if (tls_hex_eq((&mut out[0]) as *mut u8, 32,
+        "0388dace60b6a392f328c2b971b2fe78d24e503a1bb037071c71b35d987b8657") == false) {
+        return error.assertion_failed;
+    }
+    try tls_gcm_decrypt((&mut key[0]) as *mut u8, (&mut iv[0]) as *mut u8, (&mut aad[0]) as *mut u8,
+        16, (&mut out[0]) as *mut u8, 16, (&mut back[0]) as *mut u8);
+    if (tls_hex_eq((&mut back[0]) as *mut u8, 16, "00000000000000000000000000000000") == false) {
+        return error.assertion_failed;
+    }
+    return;
+}
+
+#[test]
+fn tls_test_gcm_nist_case3_64bytes() -> TlsTestError!void {
+    var key: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var iv: [12]u8 = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var pt: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var out: [80]u8 = [80]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var aad1: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try tls_gcm_encrypt((&mut key[0]) as *mut u8, (&mut iv[0]) as *mut u8, (&mut aad1[0]) as *mut u8,
+        0, (&mut pt[0]) as *mut u8, 64, (&mut out[0]) as *mut u8);
+    if (tls_hex_eq((&mut out[0]) as *mut u8, 80,
+        "0388dace60b6a392f328c2b971b2fe78f795aaab494b5923f7fd89ff948bc1e0200211214e7394da2089b6acd093abe0c94da219118e297d7b7ebcbcc9c388f2a25c524b069089f1674445d64e18c4f5")
+        == false) {
+        return error.assertion_failed;
+    }
+    return;
+}
+
+#[test]
+fn tls_test_gcm_tamper_detected() -> TlsTestError!void {
+    var key: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var iv: [12]u8 = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var pt: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var out: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var back: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var aad0: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try tls_gcm_encrypt((&mut key[0]) as *mut u8, (&mut iv[0]) as *mut u8, (&mut aad0[0]) as *mut u8,
+        0, (&mut pt[0]) as *mut u8, 16, (&mut out[0]) as *mut u8);
+    out[16] = out[16] ^ 1;
+    var rejected = false;
+    tls_gcm_decrypt((&mut key[0]) as *mut u8, (&mut iv[0]) as *mut u8, (&mut aad0[0]) as *mut u8,
+        0, (&mut out[0]) as *mut u8, 16, (&mut back[0]) as *mut u8) catch |e| {
+        rejected = true;
+    };
+    if (rejected == false) {
+        return error.assertion_failed;
+    }
+    return;
+}
+
+#[test]
+fn tls_test_gcm_multiblock_with_aad() -> TlsTestError!void {
+    // 权威向量（本地 cryptography/OpenSSL 生成，可复现）：key=0^16、iv=0^12、
+    // PT=0^60、AAD=0^20 —— 覆盖多块 CTR + AAD 的 GHASH 路径。
+    var key: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var iv: [12]u8 = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var aad: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var pt: [60]u8 = [60]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var out: [76]u8 = [76]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    try tls_gcm_encrypt((&mut key[0]) as *mut u8, (&mut iv[0]) as *mut u8, (&mut aad[0]) as *mut u8,
+        20, (&mut pt[0]) as *mut u8, 60, (&mut out[0]) as *mut u8);
+    if (tls_hex_eq((&mut out[0]) as *mut u8, 76,
+        "0388dace60b6a392f328c2b971b2fe78f795aaab494b5923f7fd89ff948bc1e0200211214e7394da2089b6acd093abe0c94da219118e297d7b7ebcbc457d5bf5a222ecb38d9bc6ce0be3b58e")
+        == false) {
+        return error.assertion_failed;
+    }
+    return;
+}
