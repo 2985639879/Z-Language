@@ -1,9 +1,9 @@
-当前门禁：单测 **1694**、正向 e2e **46/46**、负向 e2e **71/71**、fmt **245 文件**（详见下方矩阵与 `docs/m1-report.md` §2）。
+当前门禁：单测 **1694**、正向 e2e **47/47**、负向 e2e **71/71**、fmt **247 文件**（详见下方矩阵与 `docs/m1-report.md` §2）。
 
-# Z 语言与工具链（M3-44）
+# Z 语言与工具链（M3-45）
 
 > 设计规范：[`language-spec/Z-Language-Spec-v8.0.md`](language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-44**（M1 = 可运行最小工具链，M2 = 语言/运行时/工具链/生态补齐）
+> 当前里程碑：**M3-45**（M1 = 可运行最小工具链，M2 = 语言/运行时/工具链/生态补齐）
 > 诚实状态矩阵：[`docs/spec-compliance.md`](docs/spec-compliance.md) · 交付报告：[`docs/m1-report.md`](docs/m1-report.md) ·
 > 最终合规结论：[`docs/compliance-report.md`](docs/compliance-report.md) · 文档总索引：[`docs/INDEX.md`](docs/INDEX.md)
 
@@ -48,7 +48,7 @@ zig build test                   # 编译器单元测试（1288 项）
 | 单态化预算 + 代码体积门禁（§5.4） | ✅ | `--stats monomorph`、E0510；`benchmarks/code_size`（A 行/B 二进制） |
 | 结构化并发 v1（RFC-0009）：`scope`/`spawn`/`detach`/取消/`std.sync` | ✅ | runtime concurrency 274 checks；`tests/cases/concurrency.z` |
 | 有界通道与背压（RFC-0010）：`Channel<T>`/`select2_recv`/关闭 | ✅ | `tests/cases/channels.z`；3 次 sha256 一致 |
-| HTTP/1.1 服务端（RFC-0011）：keep-alive/chunked/路由/中间件/有界池 | ✅ | e2e 46/46 ×3；keep-alive p50 ~164µs |
+| HTTP/1.1 服务端（RFC-0011）：keep-alive/chunked/路由/中间件/有界池 | ✅ | e2e 47/47 ×3；keep-alive p50 ~164µs |
 | HTTP 客户端 + TCP 客户端（RFC-0016） | ✅ | net e2e 19/19；runtime net 47 checks |
 | WebSocket 服务端（RFC-0018，RFC 6455 子集） | ✅ | ws e2e 13/13（握手/Accept/masked 帧/ping-pong/close/超长拒绝） |
 | TCP 服务端 + FastCGI 响应端（RFC-0020） | ✅ | tcp 43 checks；fastcgi e2e 10/10 |
@@ -57,7 +57,7 @@ zig build test                   # 编译器单元测试（1288 项）
 | 标准库（RFC-0014 + 0021）：集合/JSON/时间/编码/随机/进程/文件/UTF-8 | ✅ | stdlib_extra 32/32；UTF-8 RFC 3629 严格校验 |
 | 包管理（RFC-0008/0017/0020）：离线 + 注册表 HTTP/JSON + ed25519 签名 + yank/deprecate | ✅ | pkg 单测 28、离线 e2e 14/14、registry e2e 26/26 |
 | 安全检查消除 pass（§8.4） | 🟡 | 消除机制完整、主函数 0 检查、**hotspot 达标 +0.63%**；avg +8.24–8.86%/worst k_sieve +37–41% 未达标（归因生成 C 结构，见 `docs/safety-checks.md`） |
-| `z` CLI：`version/check/build/run/test/fmt/lint/new/ui/pkg` | ✅ | `--help`/退出码 0/1/2；格式化 245 文件 canonical |
+| `z` CLI：`version/check/build/run/test/fmt/lint/new/ui/pkg` | ✅ | `--help`/退出码 0/1/2；格式化 247 文件 canonical |
 | 文档/流程：规范矩阵、诊断目录、ABI、RFC/ADR、CI | ✅ | `docs/`、`rfcs/`、`adr/`、`.github/workflows/ci.yml` |
 
 **明确未实现/未达标**（见 [`docs/spec-compliance.md`](docs/spec-compliance.md) 与
@@ -74,7 +74,7 @@ zig build test                   # 编译器单元测试（1288 项）
 | 负向 e2e | `sh tests/run.sh` | **59/59**（exit 1 + 预期诊断码） |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net,http_ext,tools}/run.sh` | 40×3 / 18×3 / 11 / 41 / 10 / 13 / 26 / 13 / 19 / 3(42 断言) / 11 |
 | 包管理 | `tests/pkg_run.sh`、`tests/registry/run.sh` | 14/14、26/26 |
-| 格式化 | `bash tools/fmt_check.sh` | 245 文件 canonical + 幂等 + format→parse |
+| 格式化 | `bash tools/fmt_check.sh` | 247 文件 canonical + 幂等 + format→parse |
 | 运行时自测 | `runtime/test_zrt*.c`（host+musl `-Werror`） | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533，0 failures |
 | 代码体积 | `bash benchmarks/code_size/run.sh` | PASS（>5% REVIEW / >10% BLOCK，基线经评审） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0（方法学 v4；数据见 `docs/safety-checks.md` §12） |

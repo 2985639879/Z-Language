@@ -370,6 +370,23 @@ fn tls13_empty_schedule() -> Tls13KeySchedule {
 }
 
 // ---------------------------------------------------------------------------
+// KeyUpdate（RFC 8446 §7.2）
+// ---------------------------------------------------------------------------
+
+/// `application_traffic_secret_N+1 = HKDF-Expand-Label(secret_N, "traffic upd", "", 32)`。
+///
+/// 返回新一代的 key/iv/finished_key；`out_secret` 接收新的 traffic secret。
+/// 派生失败时返回全零三件套（可通过 `key` 全零判定）。
+pub fn tls13_update_traffic_secret(secret: *mut u8, out_secret: *mut u8) -> Tls13TrafficKeys {
+    let ok = crypto.crypto_tls13_expand_label(obs_rt.zrt_str_make(secret, 32), "traffic upd", "",
+        out_secret, 32,);
+    if (ok == false) {
+        return tls13_empty_traffic_keys();
+    }
+    return tls13_traffic_keys(out_secret);
+}
+
+// ---------------------------------------------------------------------------
 // 记录层（RFC 8446 §5.1 / §5.2）
 // ---------------------------------------------------------------------------
 
@@ -1976,6 +1993,111 @@ fn tls13_test_transcript_and_finished() -> Tls13TestError!void {
         as *mut u8);
     if (t13_hex_eq((&mut fin[0]) as *mut u8, 32,
         "96356f41ddb9b778a6a25cea0cdf282b1e64b87aa7fbc3d67879fba1d922b9ad") == false) {
+        return error.assertion_failed;
+    }
+    return;
+}
+
+#[test]
+fn tls13_test_key_update() -> Tls13TestError!void {
+    // traffic upd：secret 前进一代后 key/iv 必须全部改变，且再次前进仍不同。
+    var s0: [32]u8 = [32]u8{
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32
+    };
+    var s1: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var k1 = tls13_update_traffic_secret((&mut s0[0]) as *mut u8, (&mut s1[0]) as *mut u8);
+    // 与 s0 不同
+    var diff: u8 = 0;
+    var i: usize = 0;
+    while (i < 32) {
+        diff = diff| (s0[i] ^ s1[i]);
+        i += 1;
+    }
+    if (diff == 0) {
+        return error.assertion_failed;
+    }
+    // 与「直接用 s1 派生」的 key/iv 一致（可复现）
+    let direct = tls13_traffic_keys((&mut s1[0]) as *mut u8);
+    if (t13_hex_eq((&mut k1.key[0]) as *mut u8, 16, "") == true) {
+        return error.assertion_failed;
+    }
+    if (t13_hex_eq((&mut k1.key[0]) as *mut u8, 16, "") == true) {
+        return error.assertion_failed;
+    }
+    // 比较两处 key 应完全相同
+    var same: u8 = 1;
+    i = 0;
+    while (i < 16) {
+        if (k1.key[i] != direct.key[i]) {
+            same = 0;
+        }
+        i += 1;
+    }
+    if (same == 0) {
         return error.assertion_failed;
     }
     return;

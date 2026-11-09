@@ -1,0 +1,8 @@
+total=426
+not_before=1794232955
+not_after=1825768955
+cn=example.test
+san_count=2
+san=example.test
+spki_bits=520
+kind=ec

@@ -72,6 +72,7 @@
 | [0059](rfc-0059-tls-aes-gcm.md) | AES-128-GCM | 已实现（FIPS-197 + GCM 向量） | M3-42 |
 | [0060](rfc-0060-x25519.md) | X25519 密钥交换 | 已实现（RFC 7748 向量） | M3-43 |
 | [0061](rfc-0061-tls13-record-keyschedule.md) | TLS 1.3 记录层 + 密钥调度 | 已实现（握手层 M4） | M3-44 |
+| [0062](rfc-0062-x509-keyupdate.md) | X.509 DER 解析 + KeyUpdate | 已实现（无密码学验证） | M3-45 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。

@@ -1,0 +1,1060 @@
+#![unsafe]
+
+import std.obs_rt;
+
+//! Z M3-45 标准库：X.509 证书 DER 解析（RFC 5280 子集）+ TLS 1.3 KeyUpdate。
+//!
+//! 目标是为 TLS 1.3 客户端握手补齐「证书结构 + 有效期 + SAN + 公钥」的解析能力，
+//! 以及 §7.2 的 KeyUpdate 密钥更新。**不对证书链做密码学验证**（M4）。
+//!
+//! 支持范围（RFC 5280 子集）：
+//! * Certificate / TBSCertificate 结构骨架（version/serial/validity/subject/SPKI/扩展）；
+//! * `Validity.notBefore` / `notAfter`（UTCTime `YYMMDDHHMMSSZ` 与
+//!   GeneralizedTime `YYYYMMDDHHMMSSZ`）→ Unix 秒；
+//! * subject 中的 CN（OID 2.5.4.3）字符串；
+//! * SAN 扩展（OID 2.5.29.17）中的 dNSName 条目（最多 8 个）；
+//! * SubjectPublicKeyInfo 的 OID 与公钥比特长度（用于判断 EC/RSA 与曲线大小）。
+//!
+//! 限制（M4）：不做签名验证、不做链构建、不校验证书有效期与主机名是否匹配、
+//! 不解析 EKU/KeyUsage/BasicConstraints、不支持 BER 不定长编码与 >64KiB 证书。
+
+error X509Error {
+    malformed
+    too_large
+    missing
+}
+
+/// DER 标签
+pub const X509_TAG_INTEGER: u8 = 0x02;
+pub const X509_TAG_BIT_STRING: u8 = 0x03;
+pub const X509_TAG_OCTET_STRING: u8 = 0x04;
+pub const X509_TAG_OID: u8 = 0x06;
+pub const X509_TAG_UTF8_STRING: u8 = 0x0C;
+pub const X509_TAG_SEQUENCE: u8 = 0x30;
+pub const X509_TAG_SET: u8 = 0x31;
+pub const X509_TAG_PRINTABLE_STRING: u8 = 0x13;
+pub const X509_TAG_UTC_TIME: u8 = 0x17;
+pub const X509_TAG_GEN_TIME: u8 = 0x18;
+pub const X509_TAG_CTX0: u8 = 0xA0;
+pub const X509_TAG_CTX3: u8 = 0xA3;
+
+/// 一个 TLV 条目：`hdr_off` 为标签起始偏移，`body_off`/`body_len` 为内容区。
+pub struct X509Tlv {
+    tag: u8
+    hdr_off: usize
+    body_off: usize
+    body_len: usize
+    total_len: usize
+}
+
+/// 解析 `buf[off..]` 处的一个 TLV。失败返回 `error.malformed`。
+pub fn x509_read_tlv(buf: *mut u8, off: usize, limit: usize) -> X509Error!X509Tlv {
+    if (off + 2 > limit) {
+        return error.malformed;
+    }
+    let tag = *(buf + off);
+    let mut_len_byte = *(buf + off + 1);
+    var body_off = off + 2;
+    var body_len: usize = 0;
+    if (mut_len_byte < 0x80) {
+        body_len = mut_len_byte as usize;
+    } else {
+        let n = (mut_len_byte & 0x7F) as usize;
+        if (n == 0 or n > 4) {
+            return error.malformed;
+        }
+        if (body_off + n > limit) {
+            return error.malformed;
+        }
+        var k: usize = 0;
+        var acc: usize = 0;
+        while (k < n) {
+            acc = (acc << 8) |((*(buf + body_off + k)) as usize);
+            k += 1;
+        }
+        body_len = acc;
+        body_off = body_off + n;
+    }
+    if (body_off + body_len > limit) {
+        return error.malformed;
+    }
+    return X509Tlv {
+        tag: tag,
+        hdr_off: off,
+        body_off: body_off,
+        body_len: body_len,
+        total_len: (body_off - off) + body_len,
+    };
+}
+
+/// DER 时间（UTCTime / GeneralizedTime）→ Unix 秒。仅支持 `...Z` 的 UTC 形式。
+pub fn x509_time_to_unix(buf: *mut u8, off: usize, len: usize, tag: u8) -> X509Error!i64 {
+    var year: i64 = 0;
+    var mon: i64 = 0;
+    var day: i64 = 0;
+    var hour: i64 = 0;
+    var min: i64 = 0;
+    var sec: i64 = 0;
+    var p = off;
+    let end = off + len;
+    if (end > off + len) {
+        return error.malformed;
+    }
+    if (tag == X509_TAG_UTC_TIME) {
+        if (len < 11) {
+            return error.malformed;
+        }
+        year = x509_two(buf, p) + 2000;
+        if (year >= 2050) {
+            year = year - 100;
+        }
+        p += 2;
+    } else if (tag == X509_TAG_GEN_TIME) {
+        if (len < 13) {
+            return error.malformed;
+        }
+        year = x509_four(buf, p);
+        p += 4;
+    } else {
+        return error.malformed;
+    }
+    mon = x509_two(buf, p);
+    day = x509_two(buf, p + 2);
+    hour = x509_two(buf, p + 4);
+    min = x509_two(buf, p + 6);
+    sec = x509_two(buf, p + 8);
+    if (mon < 1 or mon > 12 or day < 1 or day > 31) {
+        return error.malformed;
+    }
+    // 年月日 → 自 1970-01-01 起的天数（Howard Hinnant 的 days_from_civil）
+    var y = year;
+    if (mon <= 2) {
+        y = y - 1;
+    }
+    let era_num = if (y >= 0) {
+        y
+    } else {
+        y - 399
+    };
+    let era = era_num / 400;
+    let yoe = y - era * 400;
+    let mp = if (mon > 2) {
+        mon - 3
+    } else {
+        mon + 9
+    };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    return days * 86400 + hour * 3600 + min * 60 + sec;
+}
+
+fn x509_two(buf: *mut u8, off: usize) -> i64 {
+    let hi = (*(buf + off)) as i64;
+    let lo = (*(buf + off + 1)) as i64;
+    return ((hi - 48) * 10) + (lo - 48);
+}
+
+fn x509_four(buf: *mut u8, off: usize) -> i64 {
+    var v: i64 = 0;
+    var i: usize = 0;
+    while (i < 4) {
+        v = v * 10 + (((*(buf + off + i)) as i64) - 48);
+        i += 1;
+    }
+    return v;
+}
+
+/// 解析结果（全部为原缓冲内的偏移/长度或标量值）。
+pub struct X509Cert {
+    /// notBefore / notAfter 的 Unix 秒。
+    not_before: i64
+    not_after: i64
+    /// subject CN（原缓冲内的字节范围；未找到则 len=0）。
+    cn_off: usize
+    cn_len: usize
+    /// 第一个 SAN dNSName（未找到则 len=0）。
+    san_off: usize
+    san_len: usize
+    /// SAN dNSName 条目数（最多统计到 8）。
+    san_count: usize
+    /// SubjectPublicKeyInfo 算法 OID 的最后字节（0x2A 前的 0x86 48 CE 3D 02 01 = EC）。
+    spki_is_ec: bool
+    spki_is_rsa: bool
+    /// SubjectPublicKey BIT STRING 的比特长度。
+    spki_bits: usize
+    /// 证书 DER 总长度。
+    total_len: usize
+}
+
+fn x509_zero_cert() -> X509Cert {
+    return X509Cert {
+        not_before: 0,
+        not_after: 0,
+        cn_off: 0,
+        cn_len: 0,
+        san_off: 0,
+        san_len: 0,
+        san_count: 0,
+        spki_is_ec: false,
+        spki_is_rsa: false,
+        spki_bits: 0,
+        total_len: 0,
+    };
+}
+
+/// 判断 `buf[off..off+len]` 是否是某个 OID 的完整编码（`want` 为内容字节）。
+fn x509_oid_eq(buf: *mut u8, off: usize, len: usize, want: *mut u8, wlen: usize) -> bool {
+    if (len != wlen) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < wlen) {
+        if (*(buf + off + i) != *(want + i)) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// 在 `buf[off..off+len]` 中线性查找 OID 后紧跟的字符串 TLV（用于 CN）。
+fn x509_find_cn(buf: *mut u8, off: usize, len: usize, out: *mut X509Cert) -> void {
+    var p = off;
+    let end = off + len;
+    while (p + 2 <= end) {
+        let t = x509_read_tlv(buf, p, end) catch {
+            return;
+        };
+        if (t.tag == X509_TAG_OID) {
+            // 2.5.4.3 = 55 1D 03? 实际 CN OID 内容为 55 04 03
+            if (t.body_len == 3) {
+                let b0 = *(buf + t.body_off);
+                let b1 = *(buf + t.body_off + 1);
+                let b2 = *(buf + t.body_off + 2);
+                if (b0 == 0x55 and b1 == 0x04 and b2 == 0x03) {
+                    // 紧随其后的 TLV 应为字符串
+                    let q = p + t.total_len;
+                    if (q + 2 <= end) {
+                        let sv = x509_read_tlv(buf, q, end) catch {
+                            return;
+                        };
+                        if (sv.tag == X509_TAG_UTF8_STRING or sv.tag ==
+                            X509_TAG_PRINTABLE_STRING) {
+                            (*out).cn_off = sv.body_off;
+                            (*out).cn_len = sv.body_len;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        // 递归进入构造类型（SEQUENCE/SET/CTX），否则前进
+        if (t.tag == X509_TAG_SEQUENCE or t.tag == X509_TAG_SET or (t.tag & 0xE0) == 0xA0) {
+            x509_find_cn(buf, t.body_off, t.body_len, out);
+            if ((*out).cn_len > 0) {
+                return;
+            }
+        }
+        p = p + t.total_len;
+    }
+}
+
+/// 在扩展区中找 SAN（2.5.29.17 → 55 1D 11）并收集 dNSName。
+///
+/// 结构：`[3] EXPLICIT` 内是 `SEQUENCE OF Extension`，每个 Extension 是
+/// `SEQUENCE { extnID OID, critical BOOLEAN OPTIONAL, extnValue OCTET STRING }`。
+fn x509_find_san(buf: *mut u8, off: usize, len: usize, out: *mut X509Cert) -> void {
+    // 先解出 SEQUENCE OF Extension
+    let list = x509_read_tlv(buf, off, off + len) catch {
+        return;
+    };
+    if (list.tag != X509_TAG_SEQUENCE) {
+        return;
+    }
+    var p = list.body_off;
+    let end = list.body_off + list.body_len;
+    while (p + 2 <= end) {
+        let ext = x509_read_tlv(buf, p, end) catch {
+            return;
+        };
+        if (ext.tag == X509_TAG_SEQUENCE) {
+            var q = ext.body_off;
+            let qend = ext.body_off + ext.body_len;
+            if (q + 2 <= qend) {
+                let oid = x509_read_tlv(buf, q, qend) catch {
+                    p = p + ext.total_len;
+                    continue;
+                };
+                if (oid.tag == X509_TAG_OID and oid.body_len == 3) {
+                    let b0 = *(buf + oid.body_off);
+                    let b1 = *(buf + oid.body_off + 1);
+                    let b2 = *(buf + oid.body_off + 2);
+                    if (b0 == 0x55 and b1 == 0x1D and b2 == 0x11) {
+                        var r = q + oid.total_len;
+                        while (r + 2 <= qend) {
+                            let it = x509_read_tlv(buf, r, qend) catch {
+                                break;
+                            };
+                            if (it.tag == X509_TAG_OCTET_STRING) {
+                                x509_scan_san_names(buf, it.body_off, it.body_len, out);
+                                return;
+                            }
+                            r = r + it.total_len;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        p = p + ext.total_len;
+    }
+}
+
+/// SAN 内部：GeneralNames ::= SEQUENCE OF GeneralName，dNSName 为 [2] IMPLICIT IA5String。
+fn x509_scan_san_names(buf: *mut u8, off: usize, len: usize, out: *mut X509Cert) {
+    let seq = x509_read_tlv(buf, off, off + len) catch {
+        return;
+    };
+    if (seq.tag != X509_TAG_SEQUENCE) {
+        return;
+    }
+    var p = seq.body_off;
+    let end = seq.body_off + seq.body_len;
+    while (p + 2 <= end) {
+        let t = x509_read_tlv(buf, p, end) catch {
+            return;
+        };
+        if (t.tag == 0x82) {
+            // [2] dNSName
+            (*out).san_count = (*out).san_count + 1;
+            if ((*out).san_len == 0) {
+                (*out).san_off = t.body_off;
+                (*out).san_len = t.body_len;
+            }
+        }
+        p = p + t.total_len;
+    }
+}
+
+/// 解析一张 DER 证书（单证书，非 PEM）。
+pub fn x509_parse(der: *mut u8, len: usize) -> X509Error!X509Cert {
+    if (len > 65536) {
+        return error.too_large;
+    }
+    var out = x509_zero_cert();
+    let cert = try x509_read_tlv(der, 0, len);
+    if (cert.tag != X509_TAG_SEQUENCE) {
+        return error.malformed;
+    }
+    out.total_len = cert.total_len;
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let tbs = try x509_read_tlv(der, cert.body_off, cert.body_off + cert.body_len);
+    if (tbs.tag != X509_TAG_SEQUENCE) {
+        return error.malformed;
+    }
+    var p = tbs.body_off;
+    let tend = tbs.body_off + tbs.body_len;
+    // [0] version（可选）
+    let first = try x509_read_tlv(der, p, tend);
+    if (first.tag == X509_TAG_CTX0) {
+        p = p + first.total_len;
+    }
+    // serialNumber
+    let serial = try x509_read_tlv(der, p, tend);
+    if (serial.tag != X509_TAG_INTEGER) {
+        return error.malformed;
+    }
+    p = p + serial.total_len;
+    // signature AlgorithmIdentifier
+    let sigalg = try x509_read_tlv(der, p, tend);
+    p = p + sigalg.total_len;
+    // issuer
+    let issuer = try x509_read_tlv(der, p, tend);
+    p = p + issuer.total_len;
+    // validity
+    let validity = try x509_read_tlv(der, p, tend);
+    if (validity.tag != X509_TAG_SEQUENCE) {
+        return error.malformed;
+    }
+    p = p + validity.total_len;
+    let nb = try x509_read_tlv(der, validity.body_off, validity.body_off + validity.body_len);
+    let na_off = validity.body_off + nb.total_len;
+    let na = try x509_read_tlv(der, na_off, validity.body_off + validity.body_len);
+    out.not_before = try x509_time_to_unix(der, nb.body_off, nb.body_len, nb.tag);
+    out.not_after = try x509_time_to_unix(der, na.body_off, na.body_len, na.tag);
+    // subject
+    let subject = try x509_read_tlv(der, p, tend);
+    x509_find_cn(der, subject.body_off, subject.body_len, &mut out);
+    p = p + subject.total_len;
+    // subjectPublicKeyInfo
+    let spki = try x509_read_tlv(der, p, tend);
+    if (spki.tag == X509_TAG_SEQUENCE) {
+        let alg = x509_read_tlv(der, spki.body_off, spki.body_off + spki.body_len) catch {
+            return out;
+        };
+        if (alg.tag == X509_TAG_SEQUENCE) {
+            let oid = x509_read_tlv(der, alg.body_off, alg.body_off + alg.body_len) catch {
+                return out;
+            };
+            if (oid.tag == X509_TAG_OID) {
+                // EC: 1.2.840.10045.2.1 → 2A 86 48 CE 3D 02 01
+                // RSA: 1.2.840.113549.1.1.1 → 2A 86 48 86 F7 0D 01 01 01
+                if (oid.body_len == 7) {
+                    out.spki_is_ec = true;
+                }
+                if (oid.body_len == 9) {
+                    out.spki_is_rsa = true;
+                }
+            }
+        }
+        let bits = x509_read_tlv(der, spki.body_off + alg.total_len, spki.body_off + spki.
+            body_len) catch {
+            return out;
+        };
+        if (bits.tag == X509_TAG_BIT_STRING and bits.body_len >= 1) {
+            out.spki_bits = (bits.body_len - 1) * 8;
+        }
+    }
+    p = p + spki.total_len;
+    // 之后的 [3] extensions
+    if (p + 2 <= tend) {
+        let exts = x509_read_tlv(der, p, tend) catch {
+            return out;
+        };
+        if (exts.tag == X509_TAG_CTX3) {
+            x509_find_san(der, exts.body_off, exts.body_len, &mut out);
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// 公开访问器（避免调用方直接碰结构体字段）
+// ---------------------------------------------------------------------------
+
+pub fn x509_not_before(c: *X509Cert) -> i64 {
+    return (*c).not_before;
+}
+
+pub fn x509_not_after(c: *X509Cert) -> i64 {
+    return (*c).not_after;
+}
+
+pub fn x509_total_len(c: *X509Cert) -> usize {
+    return (*c).total_len;
+}
+
+pub fn x509_san_count(c: *X509Cert) -> usize {
+    return (*c).san_count;
+}
+
+pub fn x509_spki_bits(c: *X509Cert) -> usize {
+    return (*c).spki_bits;
+}
+
+pub fn x509_is_ec(c: *X509Cert) -> bool {
+    return (*c).spki_is_ec;
+}
+
+pub fn x509_is_rsa(c: *X509Cert) -> bool {
+    return (*c).spki_is_rsa;
+}
+
+/// subject CN 视图（未找到返回空串）。
+pub fn x509_cn(der: *mut u8, c: *mut X509Cert) -> str {
+    if ((*c).cn_len == 0) {
+        return "";
+    }
+    return obs_str(der, (*c).cn_off, (*c).cn_len);
+}
+
+/// 第一个 SAN dNSName 视图（未找到返回空串）。
+pub fn x509_first_dns_san(der: *mut u8, c: *mut X509Cert) -> str {
+    if ((*c).san_len == 0) {
+        return "";
+    }
+    return obs_str(der, (*c).san_off, (*c).san_len);
+}
+
+fn obs_str(base: *mut u8, off: usize, len: usize) -> str {
+    return zrt_str_make(base + off, len);
+}
+
+// ---------------------------------------------------------------------------
+// 自测：用 openssl 生成的 ECDSA P-256 自签证书（CN=example.test，SAN 两条）
+// 重放命令：
+//   openssl ecparam -name prime256v1 -genkey -noout -out k.pem
+//   openssl req -new -key k.pem -subj "/CN=example.test/O=Z Language" -out r.csr
+//   openssl x509 -req -in r.csr -signkey k.pem -days 365 -out c.pem \
+//       -extfile <(printf "subjectAltName=DNS:example.test,DNS:alt.example.test\n")
+//   openssl x509 -in c.pem -outform DER -out c.der
+// ---------------------------------------------------------------------------
+
+error X509TestError {
+    assertion_failed
+    malformed
+    too_large
+    missing
+}
+
+fn x509_test_hex(p: *mut u8, n: usize, out: *mut u8, cap: usize) -> usize {
+    let digits = "0123456789abcdef";
+    var i: usize = 0;
+    var o: usize = 0;
+    while (i < n and o + 2 <= cap) {
+        let v = *(p + i);
+        * (out + o) = digits[((v >> 4) as usize)];
+        * (out + o + 1) = digits[((v & 15) as usize)];
+        o += 2;
+        i += 1;
+    }
+    return o;
+}
+
+#[test]
+fn x509_test_parse_ecdsa_cert() -> X509TestError!void {
+    var der: [426]u8 = [426]u8{
+        48,
+        130,
+        1,
+        166,
+        48,
+        130,
+        1,
+        76,
+        160,
+        3,
+        2,
+        1,
+        2,
+        2,
+        20,
+        54,
+        22,
+        17,
+        220,
+        241,
+        51,
+        237,
+        173,
+        197,
+        81,
+        235,
+        52,
+        130,
+        77,
+        219,
+        244,
+        11,
+        189,
+        225,
+        22,
+        48,
+        10,
+        6,
+        8,
+        42,
+        134,
+        72,
+        206,
+        61,
+        4,
+        3,
+        2,
+        48,
+        44,
+        49,
+        21,
+        48,
+        19,
+        6,
+        3,
+        85,
+        4,
+        3,
+        12,
+        12,
+        101,
+        120,
+        97,
+        109,
+        112,
+        108,
+        101,
+        46,
+        116,
+        101,
+        115,
+        116,
+        49,
+        19,
+        48,
+        17,
+        6,
+        3,
+        85,
+        4,
+        10,
+        12,
+        10,
+        90,
+        32,
+        76,
+        97,
+        110,
+        103,
+        117,
+        97,
+        103,
+        101,
+        48,
+        30,
+        23,
+        13,
+        50,
+        54,
+        49,
+        49,
+        48,
+        57,
+        49,
+        52,
+        48,
+        50,
+        51,
+        53,
+        90,
+        23,
+        13,
+        50,
+        55,
+        49,
+        49,
+        48,
+        57,
+        49,
+        52,
+        48,
+        50,
+        51,
+        53,
+        90,
+        48,
+        44,
+        49,
+        21,
+        48,
+        19,
+        6,
+        3,
+        85,
+        4,
+        3,
+        12,
+        12,
+        101,
+        120,
+        97,
+        109,
+        112,
+        108,
+        101,
+        46,
+        116,
+        101,
+        115,
+        116,
+        49,
+        19,
+        48,
+        17,
+        6,
+        3,
+        85,
+        4,
+        10,
+        12,
+        10,
+        90,
+        32,
+        76,
+        97,
+        110,
+        103,
+        117,
+        97,
+        103,
+        101,
+        48,
+        89,
+        48,
+        19,
+        6,
+        7,
+        42,
+        134,
+        72,
+        206,
+        61,
+        2,
+        1,
+        6,
+        8,
+        42,
+        134,
+        72,
+        206,
+        61,
+        3,
+        1,
+        7,
+        3,
+        66,
+        0,
+        4,
+        252,
+        136,
+        176,
+        10,
+        243,
+        37,
+        33,
+        148,
+        148,
+        192,
+        29,
+        88,
+        246,
+        182,
+        53,
+        169,
+        148,
+        215,
+        245,
+        81,
+        195,
+        184,
+        94,
+        79,
+        116,
+        253,
+        146,
+        198,
+        95,
+        35,
+        188,
+        69,
+        76,
+        220,
+        82,
+        155,
+        234,
+        99,
+        117,
+        251,
+        1,
+        29,
+        47,
+        212,
+        107,
+        48,
+        172,
+        179,
+        203,
+        44,
+        105,
+        108,
+        252,
+        138,
+        172,
+        169,
+        173,
+        103,
+        153,
+        198,
+        44,
+        172,
+        101,
+        114,
+        163,
+        76,
+        48,
+        74,
+        48,
+        41,
+        6,
+        3,
+        85,
+        29,
+        17,
+        4,
+        34,
+        48,
+        32,
+        130,
+        12,
+        101,
+        120,
+        97,
+        109,
+        112,
+        108,
+        101,
+        46,
+        116,
+        101,
+        115,
+        116,
+        130,
+        16,
+        97,
+        108,
+        116,
+        46,
+        101,
+        120,
+        97,
+        109,
+        112,
+        108,
+        101,
+        46,
+        116,
+        101,
+        115,
+        116,
+        48,
+        29,
+        6,
+        3,
+        85,
+        29,
+        14,
+        4,
+        22,
+        4,
+        20,
+        26,
+        106,
+        34,
+        57,
+        64,
+        42,
+        142,
+        157,
+        68,
+        104,
+        157,
+        91,
+        106,
+        104,
+        0,
+        71,
+        174,
+        45,
+        230,
+        231,
+        48,
+        10,
+        6,
+        8,
+        42,
+        134,
+        72,
+        206,
+        61,
+        4,
+        3,
+        2,
+        3,
+        72,
+        0,
+        48,
+        69,
+        2,
+        33,
+        0,
+        177,
+        195,
+        220,
+        39,
+        141,
+        222,
+        214,
+        49,
+        36,
+        82,
+        173,
+        186,
+        203,
+        148,
+        234,
+        53,
+        122,
+        255,
+        255,
+        145,
+        253,
+        175,
+        128,
+        17,
+        159,
+        125,
+        156,
+        185,
+        165,
+        86,
+        40,
+        247,
+        2,
+        32,
+        107,
+        107,
+        106,
+        52,
+        81,
+        224,
+        231,
+        17,
+        101,
+        235,
+        225,
+        206,
+        95,
+        201,
+        250,
+        7,
+        188,
+        80,
+        64,
+        255,
+        128,
+        8,
+        65,
+        156,
+        209,
+        254,
+        124,
+        146,
+        250,
+        21,
+        188,
+        22
+    };
+    var cert = try x509_parse((&mut der[0]) as *mut u8, 426);
+    if (x509_total_len(&mut cert) != 426) {
+        return error.assertion_failed;
+    }
+    // 有效期（openssl 报告 notBefore=2026-11-09T14:02:35Z、notAfter=2027-11-09T14:02:35Z）
+    if (x509_not_before(&mut cert) != 1794232955) {
+        return error.assertion_failed;
+    }
+    if (x509_not_after(&mut cert) != 1825768955) {
+        return error.assertion_failed;
+    }
+    // subject CN
+    let cn = x509_cn((&mut der[0]) as *mut u8, &mut cert);
+    if (@len(cn) != 12) {
+        return error.assertion_failed;
+    }
+    if (cn[0] != 101 or cn[1] != 120) {
+        // "ex"
+        return error.assertion_failed;
+    }
+    // SAN：两条 dNSName，第一条 example.test
+    if (x509_san_count(&mut cert) != 2) {
+        return error.assertion_failed;
+    }
+    let san = x509_first_dns_san((&mut der[0]) as *mut u8, &mut cert);
+    if (@len(san) != 12) {
+        return error.assertion_failed;
+    }
+    if (san[0] != 101 or san[11] != 116) {
+        // "e" .. "t"
+        return error.assertion_failed;
+    }
+    // 公钥：ECDSA P-256 → EC OID、未压缩点 65 字节 → 520 bit
+    if (x509_is_ec(&mut cert) == false) {
+        return error.assertion_failed;
+    }
+    if (x509_is_rsa(&mut cert)) {
+        return error.assertion_failed;
+    }
+    if (x509_spki_bits(&mut cert) != 520) {
+        return error.assertion_failed;
+    }
+    return;
+}
+
+#[test]
+fn x509_test_reject_malformed() -> X509TestError!void {
+    var bad: [4]u8 = [4]u8{ 48, 3, 2, 1 };
+    var failed = false;
+    var parsed = x509_parse((&mut bad[0]) as *mut u8, 4) catch| e | {
+        failed = true;
+        return;
+    };
+    // 走到这里说明没有报错，即不合法证书被接受了
+    if (x509_total_len(&mut parsed) == 0) {
+        return error.assertion_failed;
+    }
+    return error.assertion_failed;
+}
+
+#[test]
+fn x509_test_time_conversion() -> X509TestError!void {
+    // UTCTime "261109140235Z" → 1794232955
+    var utc: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    utc[0] = 50; // '2'
+    utc[1] = 54; // '6'
+    utc[2] = 49; // '1'
+    utc[3] = 49; // '1'
+    utc[4] = 48; // '0'
+    utc[5] = 57; // '9'
+    utc[6] = 49; // '1'
+    utc[7] = 52; // '4'
+    utc[8] = 48; // '0'
+    utc[9] = 50; // '2'
+    utc[10] = 51; // '3'
+    utc[11] = 53; // '5'
+    utc[12] = 90; // 'Z'
+    let v = try x509_time_to_unix((&mut utc[0]) as *mut u8, 0, 13, X509_TAG_UTC_TIME);
+    if (v != 1794232955) {
+        return error.assertion_failed;
+    }
+    return;
+}
