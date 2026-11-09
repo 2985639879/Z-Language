@@ -70,6 +70,7 @@
 | [0057](rfc-0057-hkdf-tls13-keyschedule.md) | HKDF + TLS 1.3 密钥调度基础 | 已实现（地基；TLS 端到端 M4） | M3-40 |
 | [0058](rfc-0058-tls-aead-chacha20.md) | ChaCha20-Poly1305 AEAD | 已实现（RFC 8439 向量） | M3-41 |
 | [0059](rfc-0059-tls-aes-gcm.md) | AES-128-GCM | 已实现（FIPS-197 + GCM 向量） | M3-42 |
+| [0060](rfc-0060-x25519.md) | X25519 密钥交换 | 已实现（RFC 7748 向量） | M3-43 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。
