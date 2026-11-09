@@ -236,6 +236,27 @@ else
     bad "o: z test --parallel" "$(tail -12 "$TMP/o.out")"
 fi
 
+# ---------------------------------------------------------------------------
+# p. M3-37 std.mock 集成（§19.1）：mock 替代函数 + 验证；参数不匹配 -> 失败
+# ---------------------------------------------------------------------------
+"$Z" run tests/testing/mock_basic.z >"$TMP/p.out" 2>"$TMP/p.err"
+p_rc=$?
+if [ "$p_rc" -eq 0 ] && grep -q "^mock_basic ok$" "$TMP/p.out"; then
+    ok "p: std.mock (mock replaces fn, call count + verify)"
+else
+    bad "p: std.mock basic" "rc=$p_rc
+$(tail -8 "$TMP/p.out")"
+fi
+
+"$Z" run tests/testing/mock_mismatch.z >"$TMP/q.out" 2>"$TMP/q.err"
+q_rc=$?
+if [ "$q_rc" -eq 1 ] && grep -q "expected to fail: mock had a mismatch" "$TMP/q.err"; then
+    ok "q: std.mock arg mismatch -> assertion failure (exit 1)"
+else
+    bad "q: std.mock mismatch" "rc=$q_rc
+$(tail -8 "$TMP/q.out")"
+fi
+
 echo
 echo "testing tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

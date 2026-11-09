@@ -1,0 +1,17 @@
+module main;
+
+import std.io;
+import std.mock;
+import std.test;
+
+fn main() -> !void {
+    let mid = mock.mock_register("svc");
+    let registered = mock.mock_expect(mid, 7, 42);
+    try test.test_expect_true(registered, "expectation registered");
+    // Wrong argument: mock records a failure, so verification must fail.
+    let v = mock.mock_call(mid, 99);
+    try test.test_expect_eq_i64(v, mock.MOCK_FAIL_SENTINEL, "mismatch yields the sentinel");
+    try test.test_expect_mock_verified(mid, "expected to fail: mock had a mismatch");
+    io.println("unreachable");
+    return;
+}

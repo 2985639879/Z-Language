@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-36）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-37）
 
-- 日期：2026-11-08（M3-36）
+- 日期：2026-11-08（M3-37）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -223,7 +223,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   本地离线漏洞库审计）**；标准库（crypto/CLI/config/frontend/serialize/i18n/UTF-8/URL/RFC3339/
   哈希表/compress 解码+stored/fixed 编码/限流/池/审计/refcount/测试/覆盖率）；测试框架 + 行/分支
   覆盖率 + 并行测试 + 覆盖率门禁；按需引用裁剪 + 平台检查/构建矩阵（含 aarch64 交叉构建）+
-  edition + z self + z doc HTML + z profile/--timing + z repl；CI 门禁与 **1674 单测 + 40/40 正向、
+  edition + z self + z doc HTML + z profile/--timing + z repl；CI 门禁与 **1688 单测 + 40/40 正向、
   69/69 负向 e2e + 20+ 专项 e2e 脚本**。
 - **仍未实现/未达标（如实）**：
   1. **§4.1 语言级 `shared` 剩余**（M3-35 已实现 `shared class/struct` 声明 + `shared T` 类型标记 + 字段递归 Send/Sync；完整 trait 系统/自动推导/运行时 Arc 关键字 M4）；
@@ -240,8 +240,8 @@ bash benchmarks/http/run.sh           # HTTP 基准
   9. **§10.7 远程动态采样/审计存储**（histogram exemplars M3-32 已实现）；**§18 自动上下文推断/语言级 volatile/CSRF nonce
      过期轮换/TLS**；
   10. **超范围**：macOS 打包、WASM 后端、官方公共注册表。
-- **门禁现状**：单测 **1674**、e2e **40/40 + 69/69**、fmt **231 文件**、docs_check/code_size（评审基线）/
-  coverage gate/lint（47 文件 0 error/23 warning）/平台矩阵/跨构建 6/6/算法注册表/高并发/C10K quick/
+- **门禁现状**：单测 **1688**、e2e **40/40 + 69/69**、fmt **234 文件**、docs_check/code_size（评审基线）/
+  coverage gate/lint（48 文件 0 error/23 warning）/平台矩阵/跨构建 6/6/算法注册表/高并发/C10K quick/
   ws_client/http_gzip/fastcgi mpx/otlp labels/profile/security/repl/pkg vuln 等全绿。
 - 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。
 - 复现：`bash tools/docs_check.sh`；`zig build test` / `sh tests/run.sh` / `tools/fmt_check.sh` /

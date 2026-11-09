@@ -64,6 +64,7 @@
 | [0051](rfc-0051-x11-backend.md) | UI X11 真窗口后端 + python mock e2e | 已实现（协议级） | M3-34 |
 | [0052](rfc-0052-shared-send-sync.md) | 语言级 shared + Send/Sync 深化 | 已实现（字段递归） | M3-35 |
 | [0053](rfc-0053-reflection-names.md) | comptime 反射遍历 + comptime str | 已实现 | M3-36 |
+| [0054](rfc-0054-std-mock.md) | std.mock 显式 mock 框架 | 已实现（显式注册） | M3-37 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。

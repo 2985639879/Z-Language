@@ -17,6 +17,7 @@
 
 import std.fs;
 import std.io;
+import std.mock;
 import std.obs_rt;
 import std.process;
 import std.text;
@@ -43,6 +44,25 @@ pub fn test_expect_true(cond: bool, msg: str) -> TestError!void {
 /// 断言两个 i64 相等。
 pub fn test_expect_eq_i64(a: i64, b: i64, msg: str) -> TestError!void {
     if (a == b) {
+        return;
+    }
+    io.eprintln(msg);
+    return error.assertion_failed;
+}
+
+/// M3-37（§19.1）：断言 mock 的所有期望已消费且次数匹配（std.mock 集成）。
+/// 失败打印 msg 并返回 error.assertion_failed。
+pub fn test_expect_mock_verified(id: i32, msg: str) -> TestError!void {
+    if (mock.mock_verify(id)) {
+        return;
+    }
+    io.eprintln(msg);
+    return error.assertion_failed;
+}
+
+/// 断言 mock 被调用了恰好 n 次。
+pub fn test_expect_mock_calls(id: i32, n: usize, msg: str) -> TestError!void {
+    if (mock.mock_call_count(id) == n) {
         return;
     }
     io.eprintln(msg);
