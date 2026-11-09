@@ -1880,5 +1880,41 @@ fn main() -> !void {
     io.newline();
     @free(m326_jraw, 4096);
 
+    // M3-28 模板自动上下文推断（文本/属性/script/style + 显式过滤优先）
+    let a328_tpl = "<p>{{x}}</p><i title=\"{{x}}\"></i><script>\"{{x}}\"</script><style>{{x}}</style>";
+    let a328_eraw = @alloc(1024) catch |e| {
+        io.println("template_alloc_failed");
+        return;
+    };
+    var a328_out: *mut u8 = a328_eraw as *mut u8;
+    let a328_n = template.template_render_auto(a328_tpl, "x", "<a>&", a328_out, 1024) catch |e| {
+        io.println("template_auto_failed");
+        @free(a328_eraw, 1024);
+        return;
+    };
+    io.print("template_auto_ok=");
+    io.print_bool(text.eql(obs_rt.zrt_str_make(a328_out, a328_n),
+        "<p>&lt;a&gt;&amp;</p><i title=\"&lt;a&gt;&amp;\"></i><script>\"\\x3Ca\\x3E\\x26\"</script><style>\\3C a\\3E \\26 </style>"));
+    io.newline();
+    let a328_fraw = @alloc(256) catch |e| {
+        io.println("template_alloc_failed");
+        @free(a328_eraw, 1024);
+        return;
+    };
+    var a328_fout: *mut u8 = a328_fraw as *mut u8;
+    let a328_fn = template.template_render_auto("<script>{{attr:x}}</script>", "x", "\"<",
+        a328_fout, 256) catch |e| {
+        io.println("template_auto_failed");
+        @free(a328_eraw, 1024);
+        @free(a328_fraw, 256);
+        return;
+    };
+    io.print("template_auto_explicit_ok=");
+    io.print_bool(text.eql(obs_rt.zrt_str_make(a328_fout, a328_fn),
+        "<script>&quot;&lt;</script>"));
+    io.newline();
+    @free(a328_eraw, 1024);
+    @free(a328_fraw, 256);
+
     io.println("stdlib_extra_ok");
 }

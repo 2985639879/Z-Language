@@ -1460,6 +1460,11 @@ const Self = struct {
         return null;
     }
 
+    fn emitPayloadFitCheck(self: *Self, buf: *Buf, ctype: []const u8) !void {
+        try self.line(buf, "_Static_assert(sizeof({s}) <= 16u, \"Z error payload exceeds 16-byte slot\");", .{ctype});
+        try self.line(buf, "_Static_assert(_Alignof({s}) <= 8u, \"Z error payload alignment exceeds 8\");", .{ctype});
+    }
+
     fn errorPayloadLit(self: *Self, buf: *Buf, variant: []const u8, arg: *const ast.Expr) !Val {
         const code = try self.errorCodeOf(variant);
         const pty = self.errorPayloadTy(variant) orelse {
@@ -1468,6 +1473,7 @@ const Self = struct {
         const av = try self.expr(buf, arg, pty);
         const cv = try self.coerce(av, pty);
         const pc = try self.cType(pty);
+        try self.emitPayloadFitCheck(buf, pc);
         const pt = try self.tmp("z_epv");
         try self.line(buf, "{s} {s} = {s};", .{ pc, pt, cv.text });
         return .{ .text = try self.fmt("{d}u", .{code}), .ty = Ty.error_code, .err_payload = pt, .err_payload_ty = pty };
@@ -6461,6 +6467,7 @@ const Self = struct {
                             return self.cgErr("E0901", p.span, "codegen: error payload slot is not available for binding '{s}'", .{bn});
                         };
                         const pc = try self.cType(pty);
+                        try self.emitPayloadFitCheck(buf, pc);
                         const bc = try self.cIdent(bn);
                         try self.line(buf, "{s} {s};", .{ pc, bc });
                         try self.line(buf, "memcpy(&{s}, {s}, sizeof({s}));", .{ bc, payload, pc });
@@ -8632,6 +8639,70 @@ const TestBuilder = struct {
         }));
     }
 
+    fn errorAggregateFile(self: *TestBuilder) *ast.File {
+        const i32t = self.namedTy("i32");
+        const i64t = self.namedTy("i64");
+        const voidt = self.namedTy("void");
+        const everr = self.errUnionTy(voidt);
+        const pair_t = self.namedTy("Pair");
+        const arr_t = self.arrayTy(4, i32t);
+        const pair_struct = self.structDecl("Pair", self.alloc.dupe(ast.FieldDecl, &[_]ast.FieldDecl{
+            .{ .name = "x", .ty = i32t, .span = .{} },
+            .{ .name = "y", .ty = i32t, .span = .{} },
+        }) catch unreachable, &[_]*ast.FnDecl{});
+        const vs = self.alloc.alloc(ast.ErrorVariant, 2) catch unreachable;
+        vs[0] = .{ .name = "pair", .payload = pair_t, .span = .{} };
+        vs[1] = .{ .name = "arr", .payload = arr_t, .span = .{} };
+        const esd = self.alloc.create(ast.ErrorSetDecl) catch unreachable;
+        esd.* = .{ .name = "FileError", .variants = vs, .span = .{} };
+        const pair_val = self.structInit("Pair", self.alloc.dupe(ast.FieldInit, &[_]ast.FieldInit{
+            .{ .name = "x", .value = self.intLit("1"), .span = .{} },
+            .{ .name = "y", .value = self.intLit("2"), .span = .{} },
+        }) catch unreachable);
+        const fail_pair = self.fnDeclPtr("fail_pair", &[_]ast.Param{}, everr, self.block(self.arenaStmts(&[_]*ast.Stmt{
+            self.retStmt(self.call(self.ident("error.pair"), self.exprs(&[_]*ast.Expr{pair_val}))),
+        }), null), &[_][]const u8{});
+        const arr_val = self.arrayLitExpr(i32t, self.exprs(&[_]*ast.Expr{ self.intLit("1"), self.intLit("2"), self.intLit("3"), self.intLit("4") }));
+        const fail_arr = self.fnDeclPtr("fail_arr", &[_]ast.Param{}, everr, self.block(self.arenaStmts(&[_]*ast.Stmt{
+            self.retStmt(self.call(self.ident("error.arr"), self.exprs(&[_]*ast.Expr{arr_val}))),
+        }), null), &[_][]const u8{});
+        const pbind = self.ident("p");
+        const abind = self.ident("a");
+        const pair_arm = self.alloc.create(ast.MatchExpr.Arm) catch unreachable;
+        pair_arm.* = .{
+            .pattern = .{ .variant = .{ .name = "pair", .binding = "p", .span = .{} } },
+            .body = self.block(self.arenaStmts(&[_]*ast.Stmt{
+                self.exprStmt(self.builtin("@print_i", self.exprs(&[_]*ast.Expr{self.cast(self.binary(.add, self.field(pbind, "x"), self.field(pbind, "y")), i64t)}))),
+            }), null),
+        };
+        const arr_arm = self.alloc.create(ast.MatchExpr.Arm) catch unreachable;
+        arr_arm.* = .{
+            .pattern = .{ .variant = .{ .name = "arr", .binding = "a", .span = .{} } },
+            .body = self.block(self.arenaStmts(&[_]*ast.Stmt{
+                self.exprStmt(self.builtin("@print_i", self.exprs(&[_]*ast.Expr{self.cast(self.index(abind, self.intLit("2")), i64t)}))),
+            }), null),
+        };
+        const arms = self.alloc.alloc(ast.MatchExpr.Arm, 2) catch unreachable;
+        arms[0] = pair_arm.*;
+        arms[1] = arr_arm.*;
+        const me1 = self.alloc.create(ast.MatchExpr) catch unreachable;
+        me1.* = .{ .subject = self.ident("err"), .arms = arms, .span = .{} };
+        const me2 = self.alloc.create(ast.MatchExpr) catch unreachable;
+        me2.* = .{ .subject = self.ident("err"), .arms = arms, .span = .{} };
+        const catch_pair = self.e(.{ .catch_expr = .{ .operand = self.call(self.ident("fail_pair"), self.exprs(&[_]*ast.Expr{})), .binding = "err", .handler = self.e(.{ .block = self.block(self.arenaStmts(&[_]*ast.Stmt{self.exprStmt(self.e(.{ .match_expr = me1 }))}), null) }), .span = .{} } });
+        const catch_arr = self.e(.{ .catch_expr = .{ .operand = self.call(self.ident("fail_arr"), self.exprs(&[_]*ast.Expr{})), .binding = "err", .handler = self.e(.{ .block = self.block(self.arenaStmts(&[_]*ast.Stmt{self.exprStmt(self.e(.{ .match_expr = me2 }))}), null) }), .span = .{} } });
+        const main = self.fnDeclPtr("main", &[_]ast.Param{}, null, self.block(self.arenaStmts(&[_]*ast.Stmt{
+            self.exprStmt(catch_pair),
+            self.exprStmt(catch_arr),
+        }), null), &[_][]const u8{});
+        return self.file(self.arenaItems(&[_]ast.Item{
+            .{ .struct_decl = pair_struct },
+            .{ .error_set_decl = esd },
+            .{ .fn_decl = fail_pair },
+            .{ .fn_decl = fail_arr },
+            .{ .fn_decl = main },
+        }));
+    }
     fn comptimeArrayProgram(self: *TestBuilder, items: []const i128, map_values: bool, type_len: u64) !struct { file: *ast.File, prog: *types.Program } {
         const i32t = self.namedTy("i32");
         const i64t = self.namedTy("i64");
@@ -12167,4 +12238,35 @@ test "codegen: M3-22 comptime array missing/length mismatch -> E0901" {
     try testing.expectError(error.CodegenFailed, t.emitProgramWithProgram(missing.file, missing.prog));
     const wrong_len = try t.comptimeArrayProgram(&[_]i128{ 1, 2, 3 }, true, 4);
     try testing.expectError(error.CodegenFailed, t.emitProgramWithProgram(wrong_len.file, wrong_len.prog));
+}
+
+test "codegen: M3-28 struct payload construction writes sizeof memcpy + fit assert" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const c = try t.emitProgram(t.errorAggregateFile());
+    try std.testing.expect(std.mem.indexOf(u8, c, "_Static_assert(sizeof(z_Pair) <= 16u") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "_Static_assert(_Alignof(z_Pair) <= 8u") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "memcpy(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "sizeof(z_Pair)") != null);
+}
+
+test "codegen: M3-28 struct payload try/catch/match binding memcpy" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const c = try t.emitProgram(t.errorAggregateFile());
+    // try/catch copies the whole 16-byte slot; match reads with sizeof(Pair).
+    try std.testing.expect(std.mem.indexOf(u8, c, "z_payload, 16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "memcpy(&p,") != null);
+}
+
+test "codegen: M3-28 fixed array payload construction/read" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const c = try t.emitProgram(t.errorAggregateFile());
+    try std.testing.expect(std.mem.indexOf(u8, c, "_Static_assert(sizeof(za4_int32_t) <= 16u") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "sizeof(za4_int32_t)") != null);
+    try t.compileRun(c, "33");
 }

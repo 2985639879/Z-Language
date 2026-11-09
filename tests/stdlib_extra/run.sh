@@ -143,6 +143,8 @@ need "secure_zero" "secure_zero_ok=true"
 need "metrics multi-label render" "metrics_multi_render_ok=true"
 need "metrics no-label compat" "metrics_plain_compat_ok=true"
 need "metrics OTLP multi attributes" "metrics_otlp_multi_ok=true"
+need "template auto contexts" "template_auto_ok=true"
+need "template auto explicit priority" "template_auto_explicit_ok=true"
 need "final marker" "stdlib_extra_ok"
 
 if python3 -c 'import gzip,sys

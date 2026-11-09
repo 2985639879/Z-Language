@@ -89,6 +89,39 @@ fn handle(req: &Request, res: &mut Response) -> void {
         @free(outraw, 4096);
         return;
     }
+    if (text.eql(req.method(), "GET") and text.eql(path, "/auto")) {
+        let qraw = @alloc(256) catch |e| {
+            res.status(500);
+            res.text("oom");
+            return;
+        };
+        var qbuf: *mut u8 = qraw as *mut u8;
+        var name: str = "<none>";
+        if (encoding.query_param_parse(req.query(), "name", qbuf, 256)) |v| {
+            name = v;
+        }
+        let tpl = "<!doctype html><html><body><p>{{name}}</p><div data-x=\"{{name}}\"></div><script>var v=\"{{name}}\";</script><style>/*{{name}}*/</style></body></html>";
+        let outraw = @alloc(4096) catch |e| {
+            @free(qraw, 256);
+            res.status(500);
+            res.text("oom");
+            return;
+        };
+        var out: *mut u8 = outraw as *mut u8;
+        let on = template.template_render_auto(tpl, "name", name, out, 4096) catch |e| {
+            @free(qraw, 256);
+            @free(outraw, 4096);
+            res.status(500);
+            res.text("auto_render_failed");
+            return;
+        };
+        res.status(200);
+        res.header("Content-Type", "text/html; charset=utf-8");
+        res.text(obs_rt.zrt_str_make(out, on));
+        @free(qraw, 256);
+        @free(outraw, 4096);
+        return;
+    }
     if (text.eql(req.method(), "POST") and text.eql(path, "/submit")) {
         var token: str = "";
         if (req.header("X-CSRF-Token")) |h| {

@@ -593,6 +593,65 @@ const Checker = struct {
         };
     }
 
+    const PayloadLayout = struct { size: u32, alignment: u32 };
+
+    fn payloadAlignUp(n: u32, a: u32) u32 {
+        if (a <= 1) return n;
+        return (n + a - 1) / a * a;
+    }
+
+    /// Conservative layout for a flat scalar aggregate payload (RFC error payload
+    /// M3-28): scalars, fixed arrays of scalars, and structs whose fields are
+    /// scalars/arrays (no nested structs, pointers, str fields). Returns null
+    /// when the type is not such a layout.
+    fn errorPayloadLayout(self: *Checker, t: TypeId, depth: u32) ?PayloadLayout {
+        if (depth > 8) return null;
+        const ty = self.ctx.get(t);
+        return switch (ty) {
+            .bool_, .char_ => .{ .size = 1, .alignment = 1 },
+            .int => |i| .{ .size = @intCast(i.bits / 8), .alignment = @intCast(@min(i.bits / 8, 8)) },
+            .float => |f| .{ .size = @intCast(f.bits / 8), .alignment = @intCast(@min(f.bits / 8, 8)) },
+            .array => |a| blk: {
+                const el = self.errorPayloadLayout(a.elem, depth + 1) orelse break :blk null;
+                const total_i = @as(u64, a.len) * @as(u64, el.size);
+                if (total_i > 16) break :blk null;
+                break :blk .{ .size = @intCast(total_i), .alignment = el.alignment };
+            },
+            .named => |n| blk: {
+                // Only the top-level payload may be a struct; nested aggregates
+                // inside fields are "complex nesting" (M4).
+                if (depth > 0) break :blk null;
+                const sd = self.agg_decls.get(n) orelse break :blk null;
+                if (sd.generics.len > 0) break :blk null;
+                var offset: u32 = 0;
+                var max_align: u32 = 1;
+                for (sd.fields) |fd| {
+                    const ft = self.resolveType(fd.ty, fd.span) catch break :blk null;
+                    const fl = self.errorPayloadLayout(ft, depth + 1) orelse break :blk null;
+                    offset = payloadAlignUp(offset, fl.alignment);
+                    offset += fl.size;
+                    if (offset > 16) break :blk null;
+                    if (fl.alignment > max_align) max_align = fl.alignment;
+                }
+                const total = payloadAlignUp(offset, max_align);
+                if (total > 16) break :blk null;
+                break :blk .{ .size = total, .alignment = max_align };
+            },
+            else => null,
+        };
+    }
+
+    /// True when the payload type is ABI-supported: scalars/str as before, or a
+    /// flat scalar aggregate whose conservative layout is <= 16 bytes.
+    fn checkErrorPayloadType(self: *Checker, t: TypeId, span: Span) !bool {
+        if (self.isErrorPayloadType(t)) return true;
+        if (self.errorPayloadLayout(t, 0)) |layout| {
+            if (layout.size <= 16) return true;
+        }
+        try self.errf("E0606", span, "error payload type '{s}' is not supported: payload type too large or not a flat scalar aggregate (<=16 bytes, M4)", .{self.describe(t)});
+        return false;
+    }
+
     /// Bare `error.X` (no call) for a payload variant is a missing-payload error.
     fn checkBareErrorPayload(self: *Checker, name: []const u8, span: Span) !void {
         const lk = self.lookupErrorVariantPayload(name);
@@ -2172,11 +2231,7 @@ const Checker = struct {
                     if (v.payload) |pref| {
                         const pt = try self.resolveType(pref, v.span);
                         if (pt != types.unknown_type) {
-                            if (!self.isErrorPayloadType(pt)) {
-                                try self.errf("E0606", v.span, "error payload type '{s}' is not supported in M3-19; use i32/i64/u32/u64/usize/bool/str/f64/char (aggregate payloads are M4)", .{self.describe(pt)});
-                            } else {
-                                payload_ty = pt;
-                            }
+                            if (try self.checkErrorPayloadType(pt, v.span)) payload_ty = pt;
                         }
                     }
                     try variants.append(.{ .name = v.name, .code = code, .payload = payload_ty });
@@ -11818,7 +11873,7 @@ test "E0606 no-payload variant cannot bind a payload in match" {
     try expectDiagContains(&diags, "E0606", "no payload");
 }
 
-test "E0606 unsupported error payload type (aggregate)" {
+test "E0606 unsupported error payload type (aggregate > 16 bytes)" {
     const parser = @import("parser.zig");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -11826,12 +11881,14 @@ test "E0606 unsupported error payload type (aggregate)" {
     const source =
         \\module main;
         \\
-        \\struct Meta {
-        \\    kind: i32
+        \\struct Big {
+        \\    a: i64
+        \\    b: i64
+        \\    c: i64
         \\}
         \\
         \\error Bad {
-        \\    detail: Meta
+        \\    detail: Big
         \\}
         \\
         \\fn main() -> !void {
@@ -12955,4 +13012,206 @@ test "E0512 comptime array result requires expected array type" {
     try expectClean(&parse_diags);
     const diags = try runChecked(&arena, &file);
     try expectCodeCount(&diags, "E0512", 1);
+}
+
+
+// ===========================================================================
+// M3-28: aggregate error payloads (flat scalar aggregates <= 16 bytes)
+// ===========================================================================
+
+test "positive: two-field struct error payload construct and match fields" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Meta {
+        \\    kind: i32
+        \\    code: u32
+        \\}
+        \\
+        \\error E {
+        \\    meta: Meta
+        \\}
+        \\
+        \\fn fail() -> E!void {
+        \\    return error.meta(Meta { kind: 1, code: 2 });
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    fail() catch |err| {
+        \\        match err {
+        \\            .meta(m) => {
+        \\                @print_i(m.kind as i64);
+        \\                @print_i(m.code as i64);
+        \\                return;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "positive: single-field struct error payload" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Point {
+        \\    x: i32
+        \\}
+        \\
+        \\error E {
+        \\    p: Point
+        \\}
+        \\
+        \\fn fail() -> E!void {
+        \\    return error.p(Point { x: 7 });
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    fail() catch |err| {
+        \\        match err {
+        \\            .p(v) => {
+        \\                @print_i(v.x as i64);
+        \\                return;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "positive: fixed array error payload [4]i32 (16 bytes)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\error E {
+        \\    arr: [4]i32
+        \\}
+        \\
+        \\fn fail() -> E!void {
+        \\    return error.arr([4]i32{ 1, 2, 3, 4 });
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    fail() catch |err| {
+        \\        match err {
+        \\            .arr(a) => {
+        \\                @print_i(a[2] as i64);
+        \\                return;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0606 aggregate payload with a pointer field is rejected" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct PtrBox {
+        \\    p: *i32
+        \\}
+        \\
+        \\error E {
+        \\    box: PtrBox
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0606", 1);
+    try expectDiagContains(&diags, "E0606", "flat scalar aggregate");
+}
+
+test "E0606 aggregate payload with a str field is rejected" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Named {
+        \\    name: str
+        \\    v: i32
+        \\}
+        \\
+        \\error E {
+        \\    named: Named
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0606", 1);
+    try expectDiagContains(&diags, "E0606", "flat scalar aggregate");
+}
+
+test "E0606 aggregate payload nested struct is rejected" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Inner {
+        \\    v: i32
+        \\}
+        \\
+        \\struct Outer {
+        \\    inner: Inner
+        \\}
+        \\
+        \\error E {
+        \\    out: Outer
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0606", 1);
 }

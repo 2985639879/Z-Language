@@ -1,0 +1,16 @@
+module main;
+
+struct WithPtr {
+    data: *i32
+}
+
+error Fail {
+    bad: WithPtr
+}
+
+fn f() -> Fail!i32 {
+    return error.bad;
+}
+
+fn main() -> !void {
+}

@@ -50,6 +50,22 @@ def main():
         print(f"FAIL attr_context")
         ok = False
 
+    # 1d) auto 上下文推断：文本/属性 HTML 转义，script 内 JS 转义，无原始注入
+    q2 = "%3Cscript%3Ealert(1)%3C/script%3E"
+    st, _hs, abody = req(port, "GET", f"/auto?name={q2}")
+    atext = abody.decode("utf-8", "replace")
+    if (st == 200 and atext.count("&lt;script&gt;alert(1)&lt;/script&gt;") >= 2
+            and "<script>alert(1)" not in atext):
+        print("auto_text_attr_ok")
+    else:
+        print(f"FAIL auto_text_attr status={st} body={atext[:300]!r}")
+        ok = False
+    if st == 200 and 'var v="\\x3Cscript\\x3Ealert(1)\\x3C/script\\x3E";' in atext:
+        print("auto_js_ok")
+    else:
+        print(f"FAIL auto_js body={atext[:300]!r}")
+        ok = False
+
     # 2) 隐藏 token 出现且为 64 hex
     m = re.search(r'name="_csrf" value="([0-9a-f]{64})"', text)
     if m:

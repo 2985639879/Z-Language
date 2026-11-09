@@ -1,0 +1,56 @@
+module main;
+import std.io;
+
+struct Code {
+    kind: i32
+    detail: i32
+}
+
+error Failure {
+    bad: Code
+    two_ints: [2]i32
+}
+
+fn fail_code() -> Failure!i32 {
+    return error.bad(Code { kind: 7, detail: 9 });
+}
+
+fn fail_arr() -> Failure!i32 {
+    return error.two_ints([2]i32{ 11, 22 });
+}
+
+fn run_code() -> i32 {
+    let v = fail_code() catch |err| {
+        return match err {
+            .bad(c) => {
+                c.kind * 10 + c.detail
+            }
+            .two_ints(_a) => {
+                -1
+            }
+        };
+    };
+    return v;
+}
+
+fn run_arr() -> i32 {
+    let v = fail_arr() catch |err| {
+        return match err {
+            .bad(_c) => {
+                -2
+            }
+            .two_ints(a) => {
+                a[0] + a[1]
+            }
+        };
+    };
+    return v;
+}
+
+fn main() -> i32 {
+    io.print_int(run_code() as i64);
+    io.println("");
+    io.print_int(run_arr() as i64);
+    io.println("");
+    return 0;
+}

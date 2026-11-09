@@ -401,6 +401,239 @@ pub fn template_render(tpl: str, name: str, value: str, out: *mut u8, cap: usize
 }
 
 // ---------------------------------------------------------------------------
+// M3-28：自动上下文推断（HTML 文本/属性/<script>/<style>）
+// ---------------------------------------------------------------------------
+
+const AUTO_TEXT: i32 = 0;
+const AUTO_TAG: i32 = 1;
+const AUTO_DQ: i32 = 2;
+const AUTO_SQ: i32 = 3;
+const AUTO_SCRIPT: i32 = 4;
+const AUTO_STYLE: i32 = 5;
+
+struct AutoCtx {
+    mode: i32
+    tlen: usize
+    closing: bool
+    tag: [8]u8
+    next: usize
+}
+
+fn auto_ctx_init() -> AutoCtx {
+    return AutoCtx {
+        mode: AUTO_TEXT,
+        tlen: 0,
+        closing: false,
+        tag: [8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 },
+        next: 0,
+    };
+}
+
+fn auto_lower(c: u8) -> u8 {
+    if (c >= 65 and c <= 90) {
+        return c + 32;
+    }
+    return c;
+}
+
+fn auto_match_word(tpl: str, j: usize, word: str) -> bool {
+    if (j + @len(word) > @len(tpl)) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < @len(word)) {
+        if (auto_lower(tpl[j + i]) != word[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn auto_tag_is(tag: [8]u8, tlen: usize, name: str) -> bool {
+    if (tlen != @len(name)) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < tlen) {
+        if (tag[i] != name[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn auto_ctx_step(tpl: str, j: usize, c: AutoCtx) -> AutoCtx {
+    let ch = tpl[j];
+    var m = c.mode;
+    var tlen = c.tlen;
+    var closing = c.closing;
+    var tag = c.tag;
+    var next = j + 1;
+    if (m == AUTO_TEXT) {
+        if (ch == 60) {
+            m = AUTO_TAG;
+            tlen = 0;
+            closing = false;
+        }
+    } else if (m == AUTO_TAG) {
+        if (ch == 62) {
+            if (closing == false and auto_tag_is(tag, tlen, "script")) {
+                m = AUTO_SCRIPT;
+            } else if (closing == false and auto_tag_is(tag, tlen, "style")) {
+                m = AUTO_STYLE;
+            } else {
+                m = AUTO_TEXT;
+            }
+            tlen = 0;
+        } else if (ch == 34) {
+            m = AUTO_DQ;
+        } else if (ch == 39) {
+            m = AUTO_SQ;
+        } else if (ch == 47 and tlen == 0) {
+            closing = true;
+        } else if ((ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122)) {
+            if (tlen < 8) {
+                tag[tlen] = auto_lower(ch);
+                tlen += 1;
+            }
+        }
+    } else if (m == AUTO_DQ) {
+        if (ch == 34) {
+            m = AUTO_TAG;
+        }
+    } else if (m == AUTO_SQ) {
+        if (ch == 39) {
+            m = AUTO_TAG;
+        }
+    } else if (m == AUTO_SCRIPT) {
+        if (ch == 60 and auto_match_word(tpl, j, "</script")) {
+            m = AUTO_TAG;
+            closing = true;
+            tlen = 0;
+            next = j + 8;
+        }
+    } else if (m == AUTO_STYLE) {
+        if (ch == 60 and auto_match_word(tpl, j, "</style")) {
+            m = AUTO_TAG;
+            closing = true;
+            tlen = 0;
+            next = j + 7;
+        }
+    }
+    return AutoCtx {
+        mode: m,
+        tlen: tlen,
+        closing: closing,
+        tag: tag,
+        next: next,
+    };
+}
+
+fn auto_mode_ctx_filter(mode: i32) -> i32 {
+    if (mode == AUTO_TAG or mode == AUTO_DQ or mode == AUTO_SQ) {
+        return TMPL_FILTER_ATTR;
+    }
+    if (mode == AUTO_SCRIPT) {
+        return TMPL_FILTER_JS;
+    }
+    if (mode == AUTO_STYLE) {
+        return TMPL_FILTER_CSS;
+    }
+    return TMPL_FILTER_HTML;
+}
+
+fn tmpl_emit_var_auto(out: *mut u8, cap: usize, pos: usize, ref_text: str, vars: *mut TemplateVar,
+    n: usize, mode: i32) -> TemplateError!usize {
+    var filter = auto_mode_ctx_filter(mode);
+    var name = ref_text;
+    if (text.find(ref_text, ":")) |colon| {
+        let prefix = ref_text[0..colon];
+        let code = tmpl_filter_code(prefix);
+        if (code < 0) {
+            return error.bad_syntax;
+        }
+        filter = code;
+        name = ref_text[colon + 1..];
+    }
+    let val = tmpl_lookup(vars, n, name) orelse {
+        return error.undefined_var;
+    };
+    return tmpl_emit_filtered(out, cap, pos, val, filter);
+}
+
+/// 自动上下文推断渲染（多变量）：文本→HTML、属性引号内→attr、script→JS、style→CSS。
+pub fn template_render_auto_vars(tpl: str, vars: *mut TemplateVar, n: usize, out: *mut u8, cap:
+    usize) -> TemplateError!usize {
+    if (@len(tpl) > TEMPLATE_MAX) {
+        return error.too_large;
+    }
+    var pos: usize = 0;
+    var i: usize = 0;
+    var st = auto_ctx_init();
+    while (i < @len(tpl)) {
+        if (i + 1 < @len(tpl) and tpl[i] == 123 and tpl[i + 1] == 123) {
+            if (i + 2 < @len(tpl) and tpl[i + 2] == 123) {
+                let close = tmpl_find_from(tpl, "}}}", i + 3);
+                if (close >= @len(tpl)) {
+                    return error.bad_syntax;
+                }
+                let name = tpl[i + 3..close];
+                pos = tmpl_emit_var(out, cap, pos, name, vars, n, true) catch |e| {
+                    return e;
+                };
+                // raw 后上下文未知：回退 TEXT（历史 HTML 转义侧），保守处理。
+                st = auto_ctx_init();
+                i = close + 3;
+            } else if (i + 2 < @len(tpl) and tpl[i + 2] == 33) {
+                let close = tmpl_find_from(tpl, "}}", i + 3);
+                if (close >= @len(tpl)) {
+                    return error.bad_syntax;
+                }
+                i = close + 2;
+            } else {
+                let close = tmpl_find_from(tpl, "}}", i + 2);
+                if (close >= @len(tpl)) {
+                    return error.bad_syntax;
+                }
+                let ref_text = tpl[i + 2..close];
+                pos = tmpl_emit_var_auto(out, cap, pos, ref_text, vars, n, st.mode) catch |e| {
+                    return e;
+                };
+                i = close + 2;
+            }
+        } else {
+            let start = i;
+            st = auto_ctx_step(tpl, i, st);
+            var end = st.next;
+            if (end <= i) {
+                return error.bad_syntax;
+            }
+            if (end > @len(tpl)) {
+                end = @len(tpl);
+            }
+            var k = start;
+            while (k < end) {
+                pos = tmpl_put(out, cap, pos, tpl[k]);
+                k += 1;
+            }
+            i = end;
+        }
+    }
+    if (pos > cap) {
+        return error.too_large;
+    }
+    return pos;
+}
+
+/// 单变量便捷自动渲染。
+pub fn template_render_auto(tpl: str, name: str, value: str, out: *mut u8, cap: usize) -> TemplateError!usize {
+    var v = TemplateVar { name: name, value: value };
+    return template_render_auto_vars(tpl, (&mut v) as *mut TemplateVar, 1, out, cap);
+}
+
+// ---------------------------------------------------------------------------
 // 自测
 // ---------------------------------------------------------------------------
 
@@ -711,6 +944,106 @@ fn test_template_unknown_filter() -> !void {
 fn test_template_mixed_filters_and_raw() -> !void {
     if (tmpl_filter_ok("u={{url:x}} r={{{x}}} h={{x}}", "x", "a b/c",
         "u=a%20b%2Fc r=a b/c h=a b/c")) {
+    } else {
+        return error.template_test_failed;
+    }
+    return;
+}
+
+fn tmpl_auto_ok(tpl: str, name: str, value: str, expect: str) -> bool {
+    let raw = @alloc(1024) catch |e| {
+        return false;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = template_render_auto(tpl, name, value, out, 1024) catch |e| {
+        @free(raw, 1024);
+        return false;
+    };
+    let ok = text.eql(tmpl_view(out, n), expect);
+    @free(raw, 1024);
+    return ok;
+}
+
+#[test]
+fn test_template_auto_text() -> !void {
+    if (tmpl_auto_ok("<p>{{x}}</p>", "x", "<b>&</b>", "<p>&lt;b&gt;&amp;&lt;/b&gt;</p>")) {
+    } else {
+        return error.template_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_template_auto_attr() -> !void {
+    if (tmpl_auto_ok("<div title=\"{{x}}\" data-y='{{x}}'></div>", "x", "\"q\" <b>",
+        "<div title=\"&quot;q&quot; &lt;b&gt;\" data-y='&quot;q&quot; &lt;b&gt;'></div>")) {
+    } else {
+        return error.template_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_template_auto_script() -> !void {
+    if (tmpl_auto_ok("<script>var v=\"{{x}}\";</script>", "x", "</script><b>",
+        "<script>var v=\"\\x3C/script\\x3E\\x3Cb\\x3E\";</script>")) {
+    } else {
+        return error.template_test_failed;
+    }
+    // 插值不得产生可闭合脚本的原始 "</script"。
+    if (tmpl_auto_ok("<script>var v=\"{{x}}\";</script>", "x", "</script>",
+        "<script>var v=\"\\x3C/script\\x3E\";</script>")) {
+    } else {
+        return error.template_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_template_auto_style() -> !void {
+    if (tmpl_auto_ok("<style>{{x}}</style>", "x", "a b<c", "<style>a\\20 b\\3C c</style>")) {
+    } else {
+        return error.template_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_template_auto_explicit_filter_priority() -> !void {
+    // script 上下文内显式 attr 过滤器优先于自动 JS。
+    if (tmpl_auto_ok("<script>{{attr:x}}</script>", "x", "\"<", "<script>&quot;&lt;</script>")) {
+    } else {
+        return error.template_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_template_auto_unclosed_fallback() -> !void {
+    // 未闭合 <script>：仍按 JS 上下文转义（安全侧），不得输出原始 <。
+    if (tmpl_auto_ok("<script>var v=\"{{x}}", "x", "<b>", "<script>var v=\"\\x3Cb\\x3E")) {
+    } else {
+        return error.template_test_failed;
+    }
+    // 未闭合标签：attr 上下文安全转义。
+    if (tmpl_auto_ok("<div title=\"{{x}}", "x", "<b>", "<div title=\"&lt;b&gt;")) {
+    } else {
+        return error.template_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_template_auto_raw_and_cross_tag() -> !void {
+    // raw 保持；raw 后上下文回退 TEXT（保守 HTML 转义）。
+    if (tmpl_auto_ok("<script>{{{x}}}{{x}}</script>", "x", "<b>",
+        "<script><b>&lt;b&gt;</script>")) {
+    } else {
+        return error.template_test_failed;
+    }
+    // 跨标签：文本 → 属性 → script 上下文切换。
+    if (tmpl_auto_ok("<p>{{a}}</p><i title=\"{{a}}\"></i><script>\"{{a}}\"</script>", "a", "<x>",
+        "<p>&lt;x&gt;</p><i title=\"&lt;x&gt;\"></i><script>\"\\x3Cx\\x3E\"</script>")) {
     } else {
         return error.template_test_failed;
     }
