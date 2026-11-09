@@ -57,6 +57,7 @@
 | [0044](rfc-0044-pkg-vuln-db.md) | z pkg audit 离线漏洞库 | 已实现（本地库） | M3-27 |
 | [0045](rfc-0045-aggregate-payload-auto-context.md) | 聚合错误 payload + 模板自动上下文推断 | 已实现（≤16B flat） | M3-28 |
 | [0046](rfc-0046-http2-h2c.md) | HTTP/2 h2c 最小服务端 + 客户端 | 已实现（最小子集） | M3-29 |
+| [0047](rfc-0047-http2-hpack-full.md) | HTTP/2 HPACK Huffman/动态表 + CONTINUATION + 流控 | 已实现（解码完整） | M3-30 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。

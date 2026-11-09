@@ -1,8 +1,9 @@
 """Minimal HPACK subset shared by tests/http2 python client/server.
 
-Only static-table indexes + literal without indexing (no Huffman/dynamic table),
-mirroring std/http2.z subset.
+Static-table indexes + literals + Huffman strings + dynamic-table encoder
+(decode via dynamic indices is Z-server side).
 """
+from huffman_table import CODES, LENS
 
 STATIC = [
     (b":authority", b""), (b":method", b"GET"), (b":method", b"POST"), (b":path", b"/"),
@@ -74,10 +75,10 @@ def enc_literal(name, value):
 
 
 def dec_str(buf, pos):
-    if buf[pos] & 0x80:
-        raise ValueError("huffman")
+    huff = bool(buf[pos] & 0x80)
     n, pos = dec_int(buf, pos, 7)
-    return bytes(buf[pos:pos + n]), pos + n
+    raw = bytes(buf[pos:pos + n])
+    return (huff_decode(raw) if huff else raw), pos + n
 
 
 def decode(block):
@@ -136,3 +137,77 @@ def read_frame(sock):
     sid = ((hdr[5] & 0x7F) << 24) | (hdr[6] << 16) | (hdr[7] << 8) | hdr[8]
     payload = recv_exact(sock, ln) if ln else b""
     return typ, flags, sid, payload
+
+# ---------------------------------------------------------------------------
+# Huffman (RFC7541 Appendix B)
+# ---------------------------------------------------------------------------
+
+
+def huff_encode(data):
+    bits = []
+    for b in data:
+        c, l = CODES[b], LENS[b]
+        for i in range(l - 1, -1, -1):
+            bits.append((c >> i) & 1)
+    while len(bits) % 8:
+        bits.append(1)
+    out = bytearray()
+    for i in range(0, len(bits), 8):
+        v = 0
+        for bit in bits[i:i + 8]:
+            v = (v << 1) | bit
+        out.append(v)
+    return bytes(out)
+
+
+class _Node(dict):
+    pass
+
+
+_ROOT = _Node()
+for _sym in range(257):
+    _node = _ROOT
+    _c, _l = CODES[_sym], LENS[_sym]
+    for _i in range(_l - 1, -1, -1):
+        _bit = (_c >> _i) & 1
+        _node = _node.setdefault(_bit, _Node())
+    _node["sym"] = _sym
+
+
+def huff_decode(data):
+    out = bytearray()
+    node = _ROOT
+    for byte in data:
+        for i in range(7, -1, -1):
+            bit = (byte >> i) & 1
+            if bit not in node:
+                raise ValueError("bad huffman bit")
+            node = node[bit]
+            if "sym" in node:
+                sym = node["sym"]
+                if sym == 256:
+                    raise ValueError("huffman EOS")
+                out.append(sym)
+                node = _ROOT
+    return bytes(out)
+
+
+def enc_str_huff(s):
+    b = s if isinstance(s, bytes) else s.encode()
+    enc = huff_encode(b)
+    if len(enc) < 127:
+        return bytes([0x80 | len(enc)]) + enc
+    return enc_int(len(enc), 7, 0x80) + enc
+
+
+def enc_literal_idx_name_huff(idx, value):
+    return enc_int(idx, 4, 0x00) + enc_str_huff(value)
+
+
+def enc_literal_incremental(name, value):
+    """incremental indexing literal（name 原样 + value 原样）。"""
+    return enc_int(0, 6, 0x40) + enc_str(name) + enc_str(value)
+
+
+def enc_literal_incremental_idx(idx, value):
+    return enc_int(idx, 6, 0x40) + enc_str(value)

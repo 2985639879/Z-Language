@@ -18,6 +18,43 @@ def enc_request(sid, method, path, body, end_stream):
     return hpack.frame(hpack.HEADERS, flags, sid, block)
 
 
+def new_conn(port, settings=b""):
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    s.settimeout(10)
+    s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    s.sendall(hpack.frame(hpack.SETTINGS, 0, 0, settings))
+    return s
+
+
+def read_resp(s, sid, want_headers_first=False):
+    """读取直到 sid 的 END_STREAM；返回 (status, body, headers_seen)。"""
+    status = 0
+    body = b""
+    headers_seen = False
+    while True:
+        typ, flags, rsid, payload = hpack.read_frame(s)
+        if typ == hpack.SETTINGS:
+            if not (flags & hpack.ACK):
+                s.sendall(hpack.frame(hpack.SETTINGS, hpack.ACK, 0, b""))
+        elif typ == hpack.PING:
+            if not (flags & hpack.ACK):
+                s.sendall(hpack.frame(hpack.PING, hpack.ACK, 0, payload))
+        elif typ == hpack.HEADERS and rsid == sid:
+            headers = dict(hpack.decode(payload))
+            status = int(headers.get(b":status", b"0"))
+            headers_seen = True
+            if want_headers_first and not (flags & hpack.END_STREAM):
+                return status, body, headers_seen
+            if flags & hpack.END_STREAM:
+                return status, body, headers_seen
+        elif typ == hpack.DATA and rsid == sid:
+            body += payload
+            if flags & hpack.END_STREAM:
+                return status, body, headers_seen
+        elif typ in (hpack.RST, hpack.GOAWAY):
+            return status, body, headers_seen
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: client.py PORT")
@@ -85,6 +122,96 @@ def main():
         else:
             print(f"FAIL order={order}")
             ok = False
+
+        # ---- B. Huffman 头 + 动态表索引（同连接两请求） ----
+        s = new_conn(port)
+        block = hpack.enc_indexed(2) + hpack.enc_indexed(6)
+        block += hpack.enc_literal_idx_name_huff(4, b"/hello")
+        block += hpack.enc_literal_idx_name_huff(1, b"localhost")
+        block += hpack.enc_literal_incremental(b"x-token", b"dyn-value")
+        s.sendall(hpack.frame(hpack.HEADERS, hpack.END_HEADERS | hpack.END_STREAM, 1, block))
+        st, body, _ = read_resp(s, 1)
+        if st == 200 and body == b"hello http2":
+            print("huffman_ok")
+        else:
+            print(f"FAIL huffman status={st} body={body!r}")
+            ok = False
+        block2 = hpack.enc_indexed(2) + hpack.enc_indexed(6)
+        block2 += hpack.enc_literal_idx_name(4, b"/hello")
+        block2 += hpack.enc_literal_idx_name(1, b"localhost")
+        block2 += hpack.enc_indexed(62)  # 动态表索引（第一请求的 x-token 条目）
+        s.sendall(hpack.frame(hpack.HEADERS, hpack.END_HEADERS | hpack.END_STREAM, 3, block2))
+        st2, body2, _ = read_resp(s, 3)
+        s.close()
+        if st2 == 200 and body2 == b"hello http2":
+            print("dynamic_table_ok")
+        else:
+            print(f"FAIL dynamic status={st2} body={body2!r}")
+            ok = False
+
+        # ---- C. CONTINUATION 分片 ----
+        s = new_conn(port)
+        blk = hpack.enc_indexed(2) + hpack.enc_indexed(6)
+        blk += hpack.enc_literal_idx_name(4, b"/hello")
+        blk += hpack.enc_literal_idx_name(1, b"localhost")
+        cut = len(blk) // 2
+        s.sendall(hpack.frame(hpack.HEADERS, hpack.END_STREAM, 1, blk[:cut]))
+        s.sendall(hpack.frame(9, hpack.END_HEADERS, 1, blk[cut:]))  # CONTINUATION
+        st, body, _ = read_resp(s, 1)
+        s.close()
+        if st == 200 and body == b"hello http2":
+            print("continuation_ok")
+        else:
+            print(f"FAIL continuation status={st} body={body!r}")
+            ok = False
+
+        # ---- D. PADDED + PRIORITY ----
+        s = new_conn(port)
+        blk = hpack.enc_indexed(2) + hpack.enc_indexed(6)
+        blk += hpack.enc_literal_idx_name(4, b"/hello")
+        blk += hpack.enc_literal_idx_name(1, b"localhost")
+        payload = b"\x02" + b"\x00\x00\x00\x00\x0f" + blk + b"XX"
+        flags = hpack.END_HEADERS | hpack.END_STREAM | 0x8 | 0x20  # PADDED|PRIORITY
+        s.sendall(hpack.frame(hpack.HEADERS, flags, 1, payload))
+        st, body, _ = read_resp(s, 1)
+        s.close()
+        if st == 200 and body == b"hello http2":
+            print("padded_priority_ok")
+        else:
+            print(f"FAIL padded status={st} body={body!r}")
+            ok = False
+
+        # ---- E. 流控：INITIAL_WINDOW_SIZE=0，等 WINDOW_UPDATE 后收 DATA ----
+        settings = b"\x00\x04\x00\x00\x00\x00"  # id=4 INITIAL_WINDOW_SIZE=0
+        s = new_conn(port, settings)
+        s.sendall(enc_request(1, "GET", "/hello", b"", True))
+        st, body, hseen = read_resp(s, 1, want_headers_first=True)
+        if not hseen:
+            print("FAIL flow control: no HEADERS")
+            ok = False
+        else:
+            # 窗口为 0：HEADERS 后 DATA 应被阻塞（短超时内无帧）
+            s.settimeout(0.3)
+            blocked = True
+            try:
+                hpack.read_frame(s)
+                blocked = False
+            except socket.timeout:
+                blocked = True
+            except (EOFError, ConnectionError):
+                blocked = False
+            s.settimeout(10)
+            wu = b"\x00\x00\x03\xe8"  # 1000
+            s.sendall(hpack.frame(hpack.WINDOW_UPDATE, 0, 1, wu))
+            s.sendall(hpack.frame(hpack.WINDOW_UPDATE, 0, 0, wu))
+            st2, body2, _ = read_resp(s, 1)
+            s.close()
+            if st == 200 and blocked and body2 == b"hello http2":
+                print("flow_control_ok")
+            else:
+                print(f"FAIL flow control status={st} blocked={blocked} body={body2!r}")
+                ok = False
+
         if ok:
             print("h2_py_client_ok")
             return 0

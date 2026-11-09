@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-29）
+# 规范 ↔ 实现对照矩阵（M3-30）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-29**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-30**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -879,3 +879,14 @@
 - 未实现（M4）：CONTINUATION/Huffman/动态表/PADDED/PRIORITY/完整流控/TLS-ALPN/h2c Upgrade/
   PRIORITY/推送/trailers；客户端单流。
 - 限制：每请求头字面量较大（无动态表）；服务端 header 块 ≤16384、body ≤1MiB、≤16 流。
+
+## 附 58：M3-30（2026-11-08）— HTTP/2 HPACK 完整化 + 流控（RFC-0047）
+
+- HPACK：Huffman 解码全 257 码表（RFC C.4.1 向量通过）、动态表（incremental indexing/never indexed/
+  索引/evict/size update/max 4096）、CONTINUATION 拼接（同 stream、≤64KiB）、PADDED/PRIORITY 解析。
+- 流控：H2Window + SETTINGS INITIAL_WINDOW_SIZE + 响应发送前等 WINDOW_UPDATE + 每 DATA 回
+  WINDOW_UPDATE + 接收窗口记账（超限 GOAWAY FLOW_CONTROL_ERROR）；客户端解析+回 WU。
+- 证据：std/http2 **17** 单测；tests/http2 **17/17 ×3**（huffman_ok/dynamic_table_ok/
+  continuation_ok/padded_priority_ok/flow_control_ok/3 流乱序/客户端↔python server）。
+- 限制：编码无 Huffman/动态表条目、HEADER_TABLE_SIZE 固定 4096、客户端发送窗口简化、等待期非控制帧
+  unsupported、无 TLS/ALPN/PRIORITY 语义/推送/trailers。

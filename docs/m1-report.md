@@ -740,6 +740,17 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - 未实现（M4）：CONTINUATION/Huffman/动态表/PADDED/PRIORITY/完整流控/TLS-ALPN/h2c Upgrade/
   PRIORITY/推送/trailers；客户端单流。
 
+## 4.59 M3-30 HTTP/2 HPACK 完整化 + 流控（RFC-0047）
+
+- HPACK：Huffman 解码全 257 码表、动态表（incremental/never/索引/evict/size update/max 4096）、
+  CONTINUATION（同 stream、≤64KiB）、PADDED/PRIORITY 解析；编码仍静态/字面量（文档化）。
+- 流控：H2Window、SETTINGS INITIAL_WINDOW_SIZE、响应发送前等 WINDOW_UPDATE、每 DATA 回
+  WINDOW_UPDATE、接收窗口记账（超限 GOAWAY FLOW_CONTROL_ERROR）；客户端解析+回 WU。
+- 证据：std/http2 **17** 单测；tests/http2 **17/17 ×3**（huffman/dynamic_table/continuation/
+  padded_priority/flow_control/3 流乱序/客户端↔python server）；std 40。
+- 限制：编码无 Huffman/动态表条目、HEADER_TABLE_SIZE 固定 4096、客户端发送窗口简化、无 TLS/ALPN/
+  PRIORITY 语义/推送/trailers。
+
 ## 5. 已实现 / 未实现（摘要）
 
 **已实现**（有测试/门禁）：完整表达式/语句/声明语法（`;` 语句、block-like、`defer`、`unsafe`、

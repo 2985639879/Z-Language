@@ -69,7 +69,7 @@ for run in 1 2 3; do
 done
 [ "$stable" -eq 1 ] && ok "3x python client output identical" || bad "3x python client output stable"
 pc="$TMP/py.1.out"
-for pat in stream1_get_ok stream3_post_echo_ok stream5_404_ok out_of_order_ok h2_py_client_ok; do
+for pat in stream1_get_ok stream3_post_echo_ok stream5_404_ok out_of_order_ok huffman_ok dynamic_table_ok continuation_ok padded_priority_ok flow_control_ok h2_py_client_ok; do
     if grep -qx -- "$pat" "$pc" 2>/dev/null; then ok "$pat"; else bad "$pat" "missing in python output"; fi
 done
 kill -TERM "$PID" 2>/dev/null || true

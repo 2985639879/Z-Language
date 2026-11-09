@@ -33,8 +33,8 @@ def handle(conn):
                     responded = True
             if responded:
                 body = b"hello from py h2"
-                hdrs = hpack.enc_literal_idx_name(8, b"200")
-                hdrs += hpack.enc_literal_idx_name(31, b"text/plain")
+                hdrs = hpack.enc_literal_idx_name_huff(8, b"200")
+                hdrs += hpack.enc_literal_idx_name_huff(31, b"text/plain")
                 hdrs += hpack.enc_literal_idx_name(28, str(len(body)).encode())
                 conn.sendall(hpack.frame(hpack.HEADERS, hpack.END_HEADERS, 1, hdrs))
                 conn.sendall(hpack.frame(hpack.DATA, hpack.END_STREAM, 1, body))
