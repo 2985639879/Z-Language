@@ -1,0 +1,55 @@
+#![unsafe]
+
+module main;
+
+import std.http2;
+import std.io;
+import std.obs_rt;
+import std.process;
+import std.text;
+
+// M3-29 h2c e2e Z 客户端：连接 python h2c server，单流 GET 取响应。
+
+fn parse_u16(s: str) -> u16 {
+    var v: u16 = 0;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        let c = s[i];
+        if (c >= 48 and c <= 57) {
+            v = v * 10 + ((c - 48) as u16);
+        }
+        i += 1;
+    }
+    return v;
+}
+
+fn main() -> !void {
+    if (process.proc_argc() < 2) {
+        io.eprintln("usage: client_main PORT");
+        return;
+    }
+    let port = parse_u16(process.proc_arg(1));
+    var c = http2.h2c_connect("127.0.0.1", port) catch |e| {
+        io.println("h2c_connect_failed");
+        return;
+    };
+    let raw = @alloc(256) catch |e| {
+        io.println("alloc_failed");
+        return;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    let n = http2.h2c_request(&mut c, "GET", "/", "", "", buf, 256) catch |e| {
+        io.println("h2c_request_failed");
+        @free(raw, 256);
+        return;
+    };
+    io.print("h2c_status=");
+    io.print_int(c.status as i64);
+    io.newline();
+    io.print("h2c_body_ok=");
+    io.print_bool(text.eql(obs_rt.zrt_str_make(buf, n), "hello from py h2"));
+    io.newline();
+    @free(raw, 256);
+    http2.h2c_close(&mut c);
+    io.println("h2c_client_ok");
+}

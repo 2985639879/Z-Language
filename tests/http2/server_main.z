@@ -1,0 +1,41 @@
+#![unsafe]
+
+module main;
+
+import std.fastcgi;
+import std.http2;
+import std.io;
+import std.text;
+
+// M3-29 h2c e2e 服务端：GET /hello、POST /echo（回显 body）、其它 → 404。
+
+fn handle(req: &H2Request, res: &mut H2Response) -> void {
+    if (text.eql(req.method, "GET") and text.eql(req.path, "/hello")) {
+        res.status = 200;
+        res.content_type = "text/plain";
+        res.body = "hello http2";
+    } else if (text.eql(req.method, "POST") and text.eql(req.path, "/echo")) {
+        res.status = 200;
+        res.content_type = "text/plain";
+        res.body = req.body;
+    } else {
+        res.status = 404;
+        res.content_type = "text/plain";
+        res.body = "not found";
+    }
+}
+
+fn main() -> !void {
+    var listener = fastcgi.fcgi_listen("127.0.0.1", 0) catch |e| {
+        io.eprintln("http2 server listen failed");
+        return;
+    };
+    io.print("PORT=");
+    io.print_int(listener.port() as i64);
+    io.newline();
+    io.flush();
+    http2.http2_serve(&listener, handle) catch |e| {
+        io.eprintln("http2 server failed");
+    };
+    listener.close();
+}

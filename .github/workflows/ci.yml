@@ -142,6 +142,9 @@ jobs:
       - name: HTTP gzip request/response decoding end-to-end (§10.2, loopback)
         run: bash tests/http_gzip/run.sh
 
+      - name: HTTP/2 h2c end-to-end (§15.2, loopback)
+        run: bash tests/http2/run.sh
+
       - name: Platform check matrix (§7.4.2)
         run: bash tools/check_platform_matrix.sh --quick
 

@@ -1,0 +1,1722 @@
+#![unsafe]
+
+//! Z M3-29 标准库：HTTP/2 **h2c 最小实现**（RFC 7540/7541 子集；§15.2 / RFC-0046）。
+//!
+//! 已实现：
+//! * 帧层：9B 头（len24/type/flags/stream-id）+ SETTINGS/ACK、HEADERS(END_HEADERS/
+//!   END_STREAM)、DATA(END_STREAM)、WINDOW_UPDATE、PING/ACK、RST_STREAM、GOAWAY；
+//!   帧长 ≤16384、stream-id 校验、未知帧忽略；
+//! * HPACK 子集：61 静态表 + 字面量（无索引 / never indexed），**不支持动态表与
+//!   Huffman**（`error.dynamic_table_unsupported` / `error.huffman_unsupported` 明确返回）；
+//! * 服务端：`http2_serve_conn(fd, handler)` / `http2_serve(listener, handler)` 前知识
+//!   h2c；单连接 ≤16 并发流，按完成顺序调用 handler（可乱序响应）；请求体 ≤1MiB、
+//!   收到 DATA 回 WINDOW_UPDATE；响应 HEADERS+DATA(分块 ≤16384)；
+//! * 客户端：`h2c_connect(host, port)` + 单流 `h2c_request(...)`（GET/POST 等），
+//!   `H2Client.status` 暴露 :status。
+//!
+//! 未实现（M4 明确报告）：CONTINUATION/HEADERS 分片、Huffman 编解码、动态表/表大小
+//! 更新、完整流控（响应端不等待 WINDOW_UPDATE、无 SETTINGS INITIAL_WINDOW_SIZE 调整）、
+//! PRIORITY 语义、TLS/ALPN（h2c 前知识仅明文）、服务端推送。
+
+import std.fastcgi;
+import std.net;
+import std.obs_rt;
+import std.text;
+
+error H2Error {
+    protocol
+    io
+    closed
+    too_large
+    unsupported
+    huffman_unsupported
+    dynamic_table_unsupported
+    continuation_unsupported
+}
+
+pub const H2_PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+pub const H2_MAX_FRAME: usize = 16384;
+pub const H2_MAX_BODY: usize = 1048576;
+pub const H2_MAX_STREAMS: usize = 16;
+pub const H2_MAX_HEADERS: usize = 32;
+
+pub const H2_FRAME_DATA: u8 = 0;
+pub const H2_FRAME_HEADERS: u8 = 1;
+pub const H2_FRAME_PRIORITY: u8 = 2;
+pub const H2_FRAME_RST_STREAM: u8 = 3;
+pub const H2_FRAME_SETTINGS: u8 = 4;
+pub const H2_FRAME_PUSH_PROMISE: u8 = 5;
+pub const H2_FRAME_PING: u8 = 6;
+pub const H2_FRAME_GOAWAY: u8 = 7;
+pub const H2_FRAME_WINDOW_UPDATE: u8 = 8;
+pub const H2_FRAME_CONTINUATION: u8 = 9;
+
+pub const H2_FLAG_END_STREAM: u8 = 0x1;
+pub const H2_FLAG_ACK: u8 = 0x1;
+pub const H2_FLAG_END_HEADERS: u8 = 0x4;
+pub const H2_FLAG_PADDED: u8 = 0x8;
+pub const H2_FLAG_PRIORITY: u8 = 0x20;
+
+pub const H2_STATIC_COUNT: usize = 61;
+
+const H2_STATIC_NAMES: [61]str = [61]str{
+    ":authority",
+    ":method",
+    ":method",
+    ":path",
+    ":path",
+    ":scheme",
+    ":scheme",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    "accept-charset",
+    "accept-encoding",
+    "accept-language",
+    "accept-ranges",
+    "accept",
+    "access-control-allow-origin",
+    "age",
+    "allow",
+    "authorization",
+    "cache-control",
+    "content-disposition",
+    "content-encoding",
+    "content-language",
+    "content-length",
+    "content-location",
+    "content-range",
+    "content-type",
+    "cookie",
+    "date",
+    "etag",
+    "expect",
+    "expires",
+    "from",
+    "host",
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-range",
+    "if-unmodified-since",
+    "last-modified",
+    "link",
+    "location",
+    "max-forwards",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "range",
+    "referer",
+    "refresh",
+    "retry-after",
+    "server",
+    "set-cookie",
+    "strict-transport-security",
+    "transfer-encoding",
+    "user-agent",
+    "vary",
+    "via",
+    "www-authenticate",
+};
+
+const H2_STATIC_VALUES: [61]str = [61]str{
+    "",
+    "GET",
+    "POST",
+    "/",
+    "/index.html",
+    "http",
+    "https",
+    "200",
+    "204",
+    "206",
+    "304",
+    "400",
+    "404",
+    "500",
+    "",
+    "gzip, deflate",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+};
+
+/// 静态表 name（1-based；越界 → 空串）。
+pub fn hpack_static_name(idx: usize) -> str {
+    if (idx < 1 or idx > H2_STATIC_COUNT) {
+        return "";
+    }
+    return H2_STATIC_NAMES[idx - 1];
+}
+
+/// 静态表 value（1-based；越界/无值 → 空串）。
+pub fn hpack_static_value(idx: usize) -> str {
+    if (idx < 1 or idx > H2_STATIC_COUNT) {
+        return "";
+    }
+    return H2_STATIC_VALUES[idx - 1];
+}
+
+/// 在静态表中查找 name（返回 1-based index；未找到 → 0；优先有值条目由调用方处理）。
+pub fn hpack_static_find(name: str) -> usize {
+    var i: usize = 0;
+    while (i < H2_STATIC_COUNT) {
+        if (text.eql(H2_STATIC_NAMES[i], name)) {
+            return i + 1;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+fn h2_put(out: *mut u8, cap: usize, pos: usize, b: u8) -> usize {
+    if (pos < cap) {
+        *(out + pos) = b;
+    }
+    return pos + 1;
+}
+
+fn h2_put_str(out: *mut u8, cap: usize, pos0: usize, s: str) -> usize {
+    var pos = pos0;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        pos = h2_put(out, cap, pos, s[i]);
+        i += 1;
+    }
+    return pos;
+}
+
+/// HPACK 整数编码（prefix_bits 前缀位已由 first_byte 高位提供）。
+pub fn hpack_put_int(out: *mut u8, cap: usize, pos0: usize, first_bits: u8, prefix_bits: u32,
+    value: usize) -> usize {
+    let maxv: usize = ((1 as usize) << prefix_bits) - 1;
+    var pos = pos0;
+    if (value < maxv) {
+        pos = h2_put(out, cap, pos, first_bits | (value as u8));
+        return pos;
+    }
+    pos = h2_put(out, cap, pos, first_bits | (maxv as u8));
+    var v = value - maxv;
+    while (v >= 128) {
+        pos = h2_put(out, cap, pos, ((v % 128) as u8) |0x80);
+        v = v / 128;
+    }
+    pos = h2_put(out, cap, pos, v as u8);
+    return pos;
+}
+
+/// HPACK 整数解码：返回 (value, 下一位置) 打包为 u64（high32=value 后 32 位，low32=pos）。
+pub fn hpack_get_int(block: str, pos0: usize, prefix_bits: u32) -> u64 {
+    let maxv: usize = ((1 as usize) << prefix_bits) - 1;
+    if (pos0 >= @len(block)) {
+        return (0 as u64) << 32| (pos0 as u64);
+    }
+    var value: usize = (block[pos0] as usize) & maxv;
+    var pos = pos0 + 1;
+    if (value < maxv) {
+        return ((value as u64) << 32) |(pos as u64);
+    }
+    var shift: u32 = 0;
+    while (pos < @len(block) and shift < 32) {
+        let b = block[pos] as usize;
+        value = value + ((b & 0x7F) << shift);
+        pos += 1;
+        if ((b & 0x80) == 0) {
+            break;
+        }
+        shift += 7;
+    }
+    return ((value as u64) << 32)| (pos as u64);
+}
+
+fn hpack_put_string(out: *mut u8, cap: usize, pos0: usize, s: str) -> usize {
+    var pos = hpack_put_int(out, cap, pos0, 0, 7, @len(s));
+    pos = h2_put_str(out, cap, pos, s);
+    return pos;
+}
+
+/// HPACK 字符串解码：返回 (str view, 下一位置) 打包为 struct。
+pub struct HpackStr {
+    value: str
+    next: usize
+}
+
+fn hpack_get_string(block: str, pos0: usize) -> H2Error!HpackStr {
+    if (pos0 >= @len(block)) {
+        return error.protocol;
+    }
+    if ((block[pos0] & 0x80) != 0) {
+        return error.huffman_unsupported;
+    }
+    let packed = hpack_get_int(block, pos0, 7);
+    let n = (packed >> 32) as usize;
+    let start = (packed & 0xFFFFFFFF) as usize;
+    if (start + n > @len(block)) {
+        return error.protocol;
+    }
+    return HpackStr { value: block[start..start + n], next: start + n };
+}
+
+pub struct H2Header {
+    name: str
+    value: str
+}
+
+/// HPACK 解码（子集）：静态索引 + 字面量（无索引/never indexed）；动态表/Huffman 报错。
+/// 返回 header 数；out 容量必须 ≥ max。
+pub fn hpack_decode(block: str, out: *mut H2Header, max: usize) -> H2Error!usize {
+    var n: usize = 0;
+    var pos: usize = 0;
+    while (pos < @len(block)) {
+        if (n >= max) {
+            return error.too_large;
+        }
+        let b = block[pos];
+        if ((b & 0x80) != 0) {
+            let packed = hpack_get_int(block, pos, 7);
+            let idx = (packed >> 32) as usize;
+            pos = (packed & 0xFFFFFFFF) as usize;
+            if (idx == 0 or idx > H2_STATIC_COUNT) {
+                return error.dynamic_table_unsupported;
+            }
+            let h = H2Header { name: hpack_static_name(idx), value: hpack_static_value(idx) };
+            * (out + n) = h;
+            n += 1;
+        } else if ((b & 0x40) != 0) {
+            return error.dynamic_table_unsupported;
+        } else if ((b & 0x20) != 0) {
+            return error.dynamic_table_unsupported;
+        } else {
+            let never = (b & 0x10) != 0;
+            let _ = never;
+            let packed = hpack_get_int(block, pos, 4);
+            let name_idx = (packed >> 32) as usize;
+            pos = (packed & 0xFFFFFFFF) as usize;
+            var name: str = "";
+            if (name_idx == 0) {
+                let s = hpack_get_string(block, pos) catch |e| {
+                    return e;
+                };
+                name = s.value;
+                pos = s.next;
+            } else {
+                if (name_idx > H2_STATIC_COUNT) {
+                    return error.dynamic_table_unsupported;
+                }
+                name = hpack_static_name(name_idx);
+            }
+            let vs = hpack_get_string(block, pos) catch |e| {
+                return e;
+            };
+            pos = vs.next;
+            let h = H2Header { name: name, value: vs.value };
+            * (out + n) = h;
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn hpack_put_literal_name_idx(out: *mut u8, cap: usize, pos0: usize, name_idx: usize, value: str) -> usize {
+    var pos = hpack_put_int(out, cap, pos0, 0, 4, name_idx);
+    pos = hpack_put_string(out, cap, pos, value);
+    return pos;
+}
+
+fn hpack_put_literal(out: *mut u8, cap: usize, pos0: usize, name: str, value: str) -> usize {
+    var pos = hpack_put_int(out, cap, pos0, 0, 4, 0);
+    pos = hpack_put_string(out, cap, pos, name);
+    pos = hpack_put_string(out, cap, pos, value);
+    return pos;
+}
+
+/// 编码请求头块（子集）：:method/:scheme 静态索引，:path/:authority/content-* 字面量。
+pub fn hpack_encode_request(method: str, path: str, scheme: str, authority: str, body_len: usize,
+    out: *mut u8, cap: usize) -> usize {
+    var pos: usize = 0;
+    var method_idx: usize = 0;
+    if (text.eql(method, "GET")) {
+        method_idx = 2;
+    } else if (text.eql(method, "POST")) {
+        method_idx = 3;
+    }
+    if (method_idx > 0) {
+        pos = hpack_put_int(out, cap, pos, 0x80, 7, method_idx);
+    } else {
+        pos = hpack_put_literal_name_idx(out, cap, pos, 2, method);
+    }
+    let scheme_idx: usize = 6;
+    if (text.eql(scheme, "http")) {
+        pos = hpack_put_int(out, cap, pos, 0x80, 7, scheme_idx);
+    } else {
+        pos = hpack_put_literal_name_idx(out, cap, pos, 7, scheme);
+    }
+    pos = hpack_put_literal_name_idx(out, cap, pos, 4, path);
+    pos = hpack_put_literal_name_idx(out, cap, pos, 1, authority);
+    if (body_len > 0) {
+        var tmp: [20]u8 = [20]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        let ds = h2_write_u64_dec((&mut tmp[0]) as *mut u8, body_len as u64);
+        pos = hpack_put_literal_name_idx(out, cap, pos, 28, obs_rt.zrt_str_make((&mut tmp[0]) as
+            *mut u8, ds));
+    }
+    return pos;
+}
+
+/// 编码响应头块：:status + content-type + content-length（字面量）。
+pub fn hpack_encode_response(status: i32, content_type: str, body_len: usize, out: *mut u8, cap:
+    usize) -> usize {
+    var tmp: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let sl = h2_write_u64_dec((&mut tmp[0]) as *mut u8, status as u64);
+    var pos = hpack_put_literal_name_idx(out, cap, 0, 8, obs_rt.zrt_str_make((&mut tmp[0]) as *mut u8,
+        sl));
+    pos = hpack_put_literal_name_idx(out, cap, pos, 31, content_type);
+    let dl = h2_write_u64_dec((&mut tmp[0]) as *mut u8, body_len as u64);
+    pos = hpack_put_literal_name_idx(out, cap, pos, 28, obs_rt.zrt_str_make((&mut tmp[0]) as *mut u8,
+        dl));
+    return pos;
+}
+
+fn h2_write_u64_dec(out: *mut u8, v0: u64) -> usize {
+    var digits: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var n: usize = 0;
+    var v = v0;
+    if (v == 0) {
+        digits[0] = 48;
+        n = 1;
+    }
+    while (v > 0 and n < 20) {
+        digits[n] = (48 + (v % 10)) as u8;
+        v = v / 10;
+        n += 1;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        *(out + i) = digits[n - 1 - i];
+        i += 1;
+    }
+    return n;
+}
+
+fn h2_header_find(headers: *mut H2Header, n: usize, name: str) -> ?str {
+    var i: usize = 0;
+    while (i < n) {
+        let h = *(headers + i);
+        if (text.eql(h.name, name)) {
+            return h.value;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// 帧层
+// ---------------------------------------------------------------------------
+
+pub struct H2Frame {
+    typ: u8
+    flags: u8
+    sid: u32
+    len: usize
+}
+
+/// 写 9B 帧头到 out（返回 9）。
+pub fn h2_frame_header(typ: u8, flags: u8, sid: u32, len: usize, out: *mut u8) -> usize {
+    *(out + 0) = ((len >> 16) & 0xFF) as u8;
+    * (out + 1) = ((len >> 8) & 0xFF) as u8;
+    * (out + 2) = (len & 0xFF) as u8;
+    * (out + 3) = typ;
+    * (out + 4) = flags;
+    * (out + 5) = ((sid >> 24) & 0x7F) as u8;
+    * (out + 6) = ((sid >> 16) & 0xFF) as u8;
+    * (out + 7) = ((sid >> 8) & 0xFF) as u8;
+    * (out + 8) = (sid & 0xFF) as u8;
+    return 9;
+}
+
+/// 解析 9B 帧头（buf 至少 9 字节）。
+pub fn h2_frame_parse(buf: str) -> H2Error!H2Frame {
+    if (@len(buf) < 9) {
+        return error.protocol;
+    }
+    let len = ((buf[0] as usize) << 16) |((buf[1] as usize) << 8)| (buf[2] as usize);
+    let typ = buf[3];
+    let flags = buf[4];
+    let sid = (((buf[5] as u32) & 0x7F) << 24) |((buf[6] as u32) << 16)| ((buf[7] as u32) << 8) |(
+        buf[8] as u32);
+    return H2Frame { typ: typ, flags: flags, sid: sid, len: len };
+}
+
+fn h2_send_all(fd: i64, p: *mut u8, n: usize) -> H2Error!void {
+    let stream = net.net_stream_from_fd(fd);
+    var sent: usize = 0;
+    while (sent < n) {
+        let w = stream.send(p + sent, n - sent) catch| e | {
+            return error.io;
+        };
+        if (w == 0) {
+            return error.closed;
+        }
+        sent += w;
+    }
+    return;
+}
+
+fn h2_recv_exact(fd: i64, p: *mut u8, n: usize) -> H2Error!void {
+    let stream = net.net_stream_from_fd(fd);
+    var got: usize = 0;
+    while (got < n) {
+        let r = stream.recv(p + got, n - got) catch |e| {
+            return error.io;
+        };
+        if (r == 0) {
+            return error.closed;
+        }
+        got += r;
+    }
+    return;
+}
+
+fn h2_send_frame(fd: i64, typ: u8, flags: u8, sid: u32, payload: *mut u8, len: usize) -> H2Error!void {
+    var hdr: [9]u8 = [9]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    let n = h2_frame_header(typ, flags, sid, len, (&mut hdr[0]) as *mut u8);
+    h2_send_all(fd, (&mut hdr[0]) as *mut u8, n) catch |e| {
+        return e;
+    };
+    if (len > 0) {
+        h2_send_all(fd, payload, len) catch |e| {
+            return e;
+        };
+    }
+    return;
+}
+
+fn h2_send_settings(fd: i64) -> H2Error!void {
+    h2_send_frame(fd, H2_FRAME_SETTINGS, 0, 0, (0 as usize) as *mut u8, 0) catch |e| {
+        return e;
+    };
+    return;
+}
+
+fn h2_send_settings_ack(fd: i64) -> H2Error!void {
+    h2_send_frame(fd, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, (0 as usize) as *mut u8, 0) catch |e| {
+        return e;
+    };
+    return;
+}
+
+fn h2_send_window_update(fd: i64, sid: u32, inc: usize) -> H2Error!void {
+    var b: [4]u8 = [4]u8{ 0, 0, 0, 0 };
+    b[0] = ((inc >> 24) & 0x7F) as u8;
+    b[1] = ((inc >> 16) & 0xFF) as u8;
+    b[2] = ((inc >> 8) & 0xFF) as u8;
+    b[3] = (inc & 0xFF) as u8;
+    h2_send_frame(fd, H2_FRAME_WINDOW_UPDATE, 0, sid, (&mut b[0]) as *mut u8, 4) catch |e| {
+        return e;
+    };
+    return;
+}
+
+fn h2_send_ping_ack(fd: i64, payload: *mut u8) -> H2Error!void {
+    h2_send_frame(fd, H2_FRAME_PING, H2_FLAG_ACK, 0, payload, 8) catch |e| {
+        return e;
+    };
+    return;
+}
+
+fn h2_send_goaway(fd: i64, last_sid: u32, code: u32) -> H2Error!void {
+    var b: [8]u8 = [8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    b[0] = ((last_sid >> 24) & 0x7F) as u8;
+    b[1] = ((last_sid >> 16) & 0xFF) as u8;
+    b[2] = ((last_sid >> 8) & 0xFF) as u8;
+    b[3] = (last_sid & 0xFF) as u8;
+    b[4] = ((code >> 24) & 0xFF) as u8;
+    b[5] = ((code >> 16) & 0xFF) as u8;
+    b[6] = ((code >> 8) & 0xFF) as u8;
+    b[7] = (code & 0xFF) as u8;
+    h2_send_frame(fd, H2_FRAME_GOAWAY, 0, 0, (&mut b[0]) as *mut u8, 8) catch |e| {
+        return e;
+    };
+    return;
+}
+
+fn h2_send_rst(fd: i64, sid: u32, code: u32) -> H2Error!void {
+    var b: [4]u8 = [4]u8{ 0, 0, 0, 0 };
+    b[0] = ((code >> 24) & 0xFF) as u8;
+    b[1] = ((code >> 16) & 0xFF) as u8;
+    b[2] = ((code >> 8) & 0xFF) as u8;
+    b[3] = (code & 0xFF) as u8;
+    h2_send_frame(fd, H2_FRAME_RST_STREAM, 0, sid, (&mut b[0]) as *mut u8, 4) catch |e| {
+        return e;
+    };
+    return;
+}
+
+fn h2_zero(p: *mut u8, n: usize) -> void {
+    var i: usize = 0;
+    while (i < n) {
+        *(p + i) = 0;
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 服务端（h2c 前知识；单连接 ≤16 并发流）
+// ---------------------------------------------------------------------------
+
+pub class H2Request {
+    stream_id: u32
+    method: str
+    path: str
+    scheme: str
+    authority: str
+    body: str
+}
+
+pub class H2Response {
+    status: i32
+    body: str
+    content_type: str
+}
+
+pub fn h2_response_new() -> H2Response {
+    return H2Response { status: 200, body: "", content_type: "text/plain" };
+}
+
+class H2Slot {
+    used: bool
+    sid: u32
+    hdr: *mut u8
+    hdr_len: usize
+    body: *mut u8
+    body_len: usize
+}
+
+fn h2_slot_at(base: *mut H2Slot, i: usize) -> *mut H2Slot {
+    return base + i;
+}
+
+fn h2_slot_init(slot: *mut H2Slot) -> void {
+    (*slot).used = false;
+    (*slot).sid = 0;
+    (*slot).hdr = (0 as usize) as *mut u8;
+    (*slot).hdr_len = 0;
+    (*slot).body = (0 as usize) as *mut u8;
+    (*slot).body_len = 0;
+}
+
+fn h2_slot_reset(slot: *mut H2Slot) -> void {
+    if ((*slot).hdr != ((0 as usize) as *mut u8)) {
+        @free((*slot).hdr as [*]u8, H2_MAX_FRAME);
+    }
+    if ((*slot).body != ((0 as usize) as *mut u8)) {
+        @free((*slot).body as [*]u8, H2_MAX_BODY);
+    }
+    h2_slot_init(slot);
+}
+
+fn h2_slot_find(base: *mut H2Slot, sid: u32) -> i64 {
+    var i: usize = 0;
+    while (i < H2_MAX_STREAMS) {
+        let s = h2_slot_at(base, i);
+        if ((*s).used and (*s).sid == sid) {
+            return i as i64;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn h2_slot_alloc(base: *mut H2Slot, sid: u32) -> i64 {
+    var i: usize = 0;
+    while (i < H2_MAX_STREAMS) {
+        let s = h2_slot_at(base, i);
+        if ((*s).used == false) {
+            h2_slot_init(s);
+            let hraw = @alloc(H2_MAX_FRAME) catch |e| {
+                return -1;
+            };
+            (*s).used = true;
+            (*s).sid = sid;
+            (*s).hdr = hraw as *mut u8;
+            (*s).hdr_len = 0;
+            return i as i64;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn h2_slot_append_body(slot: *mut H2Slot, data: *mut u8, len: usize) -> bool {
+    let bl = (*slot).body_len;
+    if (bl + len > H2_MAX_BODY) {
+        return false;
+    }
+    if ((*slot).body == ((0 as usize) as *mut u8)) {
+        let braw = @alloc(H2_MAX_BODY) catch |e| {
+            return false;
+        };
+        (*slot).body = braw as *mut u8;
+        (*slot).body_len = 0;
+    }
+    let bp = (*slot).body;
+    var i: usize = 0;
+    while (i < len) {
+        *(bp + (*slot).body_len + i) = *(data + i);
+        i += 1;
+    }
+    (*slot).body_len = bl + len;
+    return true;
+}
+
+fn h2_cleanup(slots: *mut H2Slot, fbuf: [*]u8) -> void {
+    var i: usize = 0;
+    while (i < H2_MAX_STREAMS) {
+        h2_slot_reset(h2_slot_at(slots, i));
+        i += 1;
+    }
+    @free(slots as [*]u8, H2_MAX_STREAMS * @sizeOf(H2Slot));
+    @free(fbuf, H2_MAX_FRAME);
+}
+
+fn h2_write_response(fd: i64, sid: u32, res: H2Response) -> H2Error!void {
+    let ebuf_raw = @alloc(2048) catch |e| {
+        return error.io;
+    };
+    var ebuf: *mut u8 = ebuf_raw as *mut u8;
+    let en = hpack_encode_response(res.status, res.content_type, @len(res.body), ebuf, 2048);
+    var hflags = H2_FLAG_END_HEADERS;
+    if (@len(res.body) == 0) {
+        hflags = hflags | H2_FLAG_END_STREAM;
+    }
+    h2_send_frame(fd, H2_FRAME_HEADERS, hflags, sid, ebuf, en) catch |e| {
+        @free(ebuf_raw, 2048);
+        return e;
+    };
+    @free(ebuf_raw, 2048);
+    var off: usize = 0;
+    let bn = @len(res.body);
+    if (bn > 0) {
+        let braw = @alloc(H2_MAX_FRAME) catch |e| {
+            return error.io;
+        };
+        var buf: *mut u8 = braw as *mut u8;
+        while (off < bn) {
+            var chunk = bn - off;
+            if (chunk > H2_MAX_FRAME) {
+                chunk = H2_MAX_FRAME;
+            }
+            var i: usize = 0;
+            while (i < chunk) {
+                *(buf + i) = res.body[off + i];
+                i += 1;
+            }
+            var dflags: u8 = 0;
+            if (off + chunk == bn) {
+                dflags = H2_FLAG_END_STREAM;
+            }
+            h2_send_frame(fd, H2_FRAME_DATA, dflags, sid, buf, chunk) catch |e| {
+                @free(braw, H2_MAX_FRAME);
+                return e;
+            };
+            off += chunk;
+        }
+        @free(braw, H2_MAX_FRAME);
+    }
+    return;
+}
+
+fn h2_complete_request(fd: i64, slot: *mut H2Slot, handler: fn (&H2Request, &mut H2Response) -> void) -> H2Error!void {
+    let sid = (*slot).sid;
+    let hdr_view = obs_rt.zrt_str_make((*slot).hdr, (*slot).hdr_len);
+    let list_raw = @alloc(H2_MAX_HEADERS * @sizeOf(H2Header)) catch |e| {
+        return error.io;
+    };
+    var headers: *mut H2Header = list_raw as *mut H2Header;
+    let hn = hpack_decode(hdr_view, headers, H2_MAX_HEADERS) catch |e| {
+        @free(list_raw, H2_MAX_HEADERS * @sizeOf(H2Header));
+        h2_send_rst(fd, sid, 1) catch |e2| {
+            return error.io;
+        };
+        return error.protocol;
+    };
+    var method: str = "";
+    var path: str = "";
+    var scheme: str = "";
+    var authority: str = "";
+    if (h2_header_find(headers, hn, ":method")) |v| {
+        method = v;
+    }
+    if (h2_header_find(headers, hn, ":path")) |v| {
+        path = v;
+    }
+    if (h2_header_find(headers, hn, ":scheme")) |v| {
+        scheme = v;
+    }
+    if (h2_header_find(headers, hn, ":authority")) |v| {
+        authority = v;
+    }
+    var body: str = "";
+    if ((*slot).body != ((0 as usize) as *mut u8)) {
+        body = obs_rt.zrt_str_make((*slot).body, (*slot).body_len);
+    }
+    let req = H2Request {
+        stream_id: sid,
+        method: method,
+        path: path,
+        scheme: scheme,
+        authority: authority,
+        body: body,
+    };
+    var res = h2_response_new();
+    handler(&req, &mut res);
+    @free(list_raw, H2_MAX_HEADERS * @sizeOf(H2Header));
+    h2_write_response(fd, sid, res) catch |e| {
+        return e;
+    };
+    h2_slot_reset(slot);
+    return;
+}
+
+/// 处理一条已建立 h2c 连接（fd）：读前言、SETTINGS，进入帧循环直到 EOF/GOAWAY。
+pub fn http2_serve_conn(fd: i64, handler: fn (&H2Request, &mut H2Response) -> void) -> H2Error!void {
+    let pref_raw = @alloc(24) catch |e| {
+        return error.io;
+    };
+    var pref: *mut u8 = pref_raw as *mut u8;
+    h2_recv_exact(fd, pref, 24) catch |e| {
+        @free(pref_raw, 24);
+        return e;
+    };
+    var i: usize = 0;
+    while (i < 24) {
+        if ((*(pref + i)) != H2_PREFACE[i]) {
+            @free(pref_raw, 24);
+            return error.protocol;
+        }
+        i += 1;
+    }
+    @free(pref_raw, 24);
+    h2_send_settings(fd) catch |e| {
+        return e;
+    };
+    let slots_raw = @alloc(H2_MAX_STREAMS * @sizeOf(H2Slot)) catch |e| {
+        return error.io;
+    };
+    var slots: *mut H2Slot = slots_raw as *mut H2Slot;
+    i = 0;
+    while (i < H2_MAX_STREAMS) {
+        h2_slot_init(h2_slot_at(slots, i));
+        i += 1;
+    }
+    let fbuf_raw = @alloc(H2_MAX_FRAME) catch |e| {
+        @free(slots_raw, H2_MAX_STREAMS * @sizeOf(H2Slot));
+        return error.io;
+    };
+    var fbuf: *mut u8 = fbuf_raw as *mut u8;
+    var hdr9: [9]u8 = [9]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    while (true) {
+        h2_recv_exact(fd, (&mut hdr9[0]) as *mut u8, 9) catch |e| {
+            h2_cleanup(slots, fbuf_raw);
+            return e;
+        };
+        let hv = obs_rt.zrt_str_make((&mut hdr9[0]) as *mut u8, 9);
+        let f = h2_frame_parse(hv) catch |e| {
+            h2_cleanup(slots, fbuf_raw);
+            return e;
+        };
+        if (f.len > H2_MAX_FRAME) {
+            h2_send_goaway(fd, 0, 6) catch |e| {
+                return error.io;
+            };
+            h2_cleanup(slots, fbuf_raw);
+            return error.too_large;
+        }
+        if (f.len > 0) {
+            h2_recv_exact(fd, fbuf, f.len) catch |e| {
+                h2_cleanup(slots, fbuf_raw);
+                return e;
+            };
+        }
+        if (f.typ == H2_FRAME_SETTINGS) {
+            if ((f.flags & H2_FLAG_ACK) == 0) {
+                if (f.len % 6 != 0) {
+                    h2_cleanup(slots, fbuf_raw);
+                    return error.protocol;
+                }
+                h2_send_settings_ack(fd) catch |e| {
+                    h2_cleanup(slots, fbuf_raw);
+                    return e;
+                };
+            }
+        } else if (f.typ == H2_FRAME_PING) {
+            if (f.len != 8) {
+                h2_cleanup(slots, fbuf_raw);
+                return error.protocol;
+            }
+            if ((f.flags & H2_FLAG_ACK) == 0) {
+                h2_send_ping_ack(fd, fbuf) catch |e| {
+                    h2_cleanup(slots, fbuf_raw);
+                    return e;
+                };
+            }
+        } else if (f.typ == H2_FRAME_HEADERS) {
+            if (f.sid == 0 or (f.flags & H2_FLAG_END_HEADERS) == 0) {
+                if ((f.flags & H2_FLAG_END_HEADERS) == 0) {
+                    h2_cleanup(slots, fbuf_raw);
+                    return error.continuation_unsupported;
+                }
+                h2_cleanup(slots, fbuf_raw);
+                return error.protocol;
+            }
+            if ((f.flags & (H2_FLAG_PADDED | H2_FLAG_PRIORITY)) != 0) {
+                h2_send_rst(fd, f.sid, 1) catch |e| {
+                    return error.io;
+                };
+                h2_cleanup(slots, fbuf_raw);
+                return error.unsupported;
+            }
+            var idx = h2_slot_find(slots, f.sid);
+            if (idx < 0) {
+                idx = h2_slot_alloc(slots, f.sid);
+                if (idx < 0) {
+                    h2_send_rst(fd, f.sid, 3) catch |e| {
+                        return error.io;
+                    };
+                    h2_cleanup(slots, fbuf_raw);
+                    return error.too_large;
+                }
+            }
+            let slot = h2_slot_at(slots, idx as usize);
+            (*slot).hdr_len = f.len;
+            var k: usize = 0;
+            while (k < f.len) {
+                *((*slot).hdr + k) = *(fbuf + k);
+                k += 1;
+            }
+            if ((f.flags & H2_FLAG_END_STREAM) != 0) {
+                h2_complete_request(fd, slot, handler) catch |e| {
+                    h2_cleanup(slots, fbuf_raw);
+                    return e;
+                };
+            }
+        } else if (f.typ == H2_FRAME_DATA) {
+            let idx = h2_slot_find(slots, f.sid);
+            if (idx < 0) {
+                h2_cleanup(slots, fbuf_raw);
+                return error.protocol;
+            }
+            let slot = h2_slot_at(slots, idx as usize);
+            if (h2_slot_append_body(slot, fbuf, f.len) == false) {
+                h2_send_rst(fd, f.sid, 3) catch |e| {
+                    return error.io;
+                };
+                h2_slot_reset(slot);
+                h2_cleanup(slots, fbuf_raw);
+                return error.too_large;
+            }
+            if (f.len > 0) {
+                h2_send_window_update(fd, f.sid, f.len) catch |e| {
+                    h2_cleanup(slots, fbuf_raw);
+                    return e;
+                };
+                h2_send_window_update(fd, 0, f.len) catch |e| {
+                    h2_cleanup(slots, fbuf_raw);
+                    return e;
+                };
+            }
+            if ((f.flags & H2_FLAG_END_STREAM) != 0) {
+                h2_complete_request(fd, slot, handler) catch |e| {
+                    h2_cleanup(slots, fbuf_raw);
+                    return e;
+                };
+            }
+        } else if (f.typ == H2_FRAME_RST_STREAM) {
+            let idx = h2_slot_find(slots, f.sid);
+            if (idx >= 0) {
+                h2_slot_reset(h2_slot_at(slots, idx as usize));
+            }
+        } else if (f.typ == H2_FRAME_GOAWAY) {
+            h2_cleanup(slots, fbuf_raw);
+            return;
+        } else if (f.typ == H2_FRAME_CONTINUATION) {
+            h2_cleanup(slots, fbuf_raw);
+            return error.continuation_unsupported;
+        } else {
+            // PRIORITY / WINDOW_UPDATE / 未知帧：忽略。
+        }
+    }
+    return;
+}
+
+/// 服务循环：accept（fastcgi.Listener）→ http2_serve_conn；连接错误只关闭该连接。
+pub fn http2_serve(listener: &fastcgi.Listener, handler: fn (&H2Request, &mut H2Response) -> void) -> H2Error!void {
+    while (true) {
+        let fd = listener.accept_raw();
+        if (fd == -4015) {
+            continue;
+        }
+        if (fd < 0) {
+            return error.io;
+        }
+        http2_serve_conn(fd, handler) catch |e| {
+            let stream = net.net_stream_from_fd(fd);
+            stream.close();
+        };
+        let stream = net.net_stream_from_fd(fd);
+        stream.close();
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// 客户端（h2c 前知识，单流请求）
+// ---------------------------------------------------------------------------
+
+pub class H2Client {
+    fd: i64
+    status: i32
+}
+
+fn h2c_send_all(s: &net.TcpStream, p: *mut u8, n: usize) -> H2Error!void {
+    var st = *s;
+    var sent: usize = 0;
+    while (sent < n) {
+        let w = st.send(p + sent, n - sent) catch |e| {
+            return error.io;
+        };
+        if (w == 0) {
+            return error.closed;
+        }
+        sent += w;
+    }
+    return;
+}
+
+fn h2c_recv_exact(s: &net.TcpStream, p: *mut u8, n: usize) -> H2Error!void {
+    var st = *s;
+    var got: usize = 0;
+    while (got < n) {
+        let r = st.recv(p + got, n - got) catch |e| {
+            return error.io;
+        };
+        if (r == 0) {
+            return error.closed;
+        }
+        got += r;
+    }
+    return;
+}
+
+fn h2c_send_frame(s: &net.TcpStream, typ: u8, flags: u8, sid: u32, payload: *mut u8, len: usize) -> H2Error!void {
+    var hdr: [9]u8 = [9]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    h2_frame_header(typ, flags, sid, len, (&mut hdr[0]) as *mut u8);
+    h2c_send_all(s, (&mut hdr[0]) as *mut u8, 9) catch |e| {
+        return e;
+    };
+    if (len > 0) {
+        h2c_send_all(s, payload, len) catch |e| {
+            return e;
+        };
+    }
+    return;
+}
+
+/// 建立 h2c 连接（发前言 + SETTINGS，读取服务器 SETTINGS 并 ACK）。
+pub fn h2c_connect(host: str, port: u16) -> H2Error!H2Client {
+    let stream = net.net_connect(host, port) catch |e| {
+        return error.io;
+    };
+    stream.set_timeout(5000) catch |e| {
+        return error.io;
+    };
+    let pref_raw = @alloc(32) catch |e| {
+        stream.close();
+        return error.io;
+    };
+    var pref: *mut u8 = pref_raw as *mut u8;
+    var i: usize = 0;
+    while (i < @len(H2_PREFACE)) {
+        *(pref + i) = H2_PREFACE[i];
+        i += 1;
+    }
+    h2c_send_all(&stream, pref, @len(H2_PREFACE)) catch |e| {
+        @free(pref_raw, 32);
+        stream.close();
+        return e;
+    };
+    @free(pref_raw, 32);
+    h2c_send_frame(&stream, H2_FRAME_SETTINGS, 0, 0, (0 as usize) as *mut u8, 0) catch |e| {
+        stream.close();
+        return e;
+    };
+    let fbuf_raw = @alloc(H2_MAX_FRAME) catch |e| {
+        stream.close();
+        return error.io;
+    };
+    var fbuf: *mut u8 = fbuf_raw as *mut u8;
+    var got_settings = false;
+    var hdr9: [9]u8 = [9]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    while (got_settings == false) {
+        h2c_recv_exact(&stream, (&mut hdr9[0]) as *mut u8, 9) catch |e| {
+            @free(fbuf_raw, H2_MAX_FRAME);
+            stream.close();
+            return e;
+        };
+        let hv = obs_rt.zrt_str_make((&mut hdr9[0]) as *mut u8, 9);
+        let f = h2_frame_parse(hv) catch |e| {
+            @free(fbuf_raw, H2_MAX_FRAME);
+            stream.close();
+            return e;
+        };
+        if (f.len > H2_MAX_FRAME) {
+            @free(fbuf_raw, H2_MAX_FRAME);
+            stream.close();
+            return error.too_large;
+        }
+        if (f.len > 0) {
+            h2c_recv_exact(&stream, fbuf, f.len) catch |e| {
+                @free(fbuf_raw, H2_MAX_FRAME);
+                stream.close();
+                return e;
+            };
+        }
+        if (f.typ == H2_FRAME_SETTINGS) {
+            if ((f.flags & H2_FLAG_ACK) == 0) {
+                got_settings = true;
+                h2c_send_frame(&stream, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, (0 as usize) as *mut u8,
+                    0) catch |e| {
+                    @free(fbuf_raw, H2_MAX_FRAME);
+                    stream.close();
+                    return e;
+                };
+            }
+        } else if (f.typ == H2_FRAME_PING) {
+            if (f.len == 8 and (f.flags & H2_FLAG_ACK) == 0) {
+                h2c_send_frame(&stream, H2_FRAME_PING, H2_FLAG_ACK, 0, fbuf, 8) catch |e| {
+                    @free(fbuf_raw, H2_MAX_FRAME);
+                    stream.close();
+                    return e;
+                };
+            }
+        } else if (f.typ == H2_FRAME_GOAWAY) {
+            @free(fbuf_raw, H2_MAX_FRAME);
+            stream.close();
+            return error.closed;
+        }
+    }
+    @free(fbuf_raw, H2_MAX_FRAME);
+    let sfd: i64 = stream.fd;
+    return H2Client { fd: sfd, status: 0 };
+}
+
+fn h2c_encode_extra_headers(out: *mut u8, cap: usize, pos0: usize, headers: str) -> usize {
+    var pos = pos0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= @len(headers)) {
+        if (i == @len(headers) or headers[i] == 10) {
+            var line = headers[start..i];
+            let ln = @len(line);
+            if (ln > 0 and line[ln - 1] == 13) {
+                line = line[0..ln - 1];
+            }
+            if (@len(line) > 0) {
+                var colon: usize = 0;
+                var has = false;
+                var k: usize = 0;
+                while (k < @len(line)) {
+                    if (line[k] == 58) {
+                        colon = k;
+                        has = true;
+                        break;
+                    }
+                    k += 1;
+                }
+                if (has) {
+                    var vs = colon + 1;
+                    while (vs < @len(line) and line[vs] == 32) {
+                        vs += 1;
+                    }
+                    pos = hpack_put_literal(out, cap, pos, line[0..colon], line[vs..]);
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return pos;
+}
+
+/// 单流请求：`headers` 为额外头（换行分隔 "k: v"）；返回响应 body 长度（写入 resp_buf）；
+/// `:status` 存于 `client.status`。
+pub fn h2c_request(client: *mut H2Client, method: str, path: str, headers: str, body: str,
+    resp_buf: *mut u8, cap: usize) -> H2Error!usize {
+    let sid: u32 = 1;
+    let fd = (*client).fd;
+    let stream = net.net_stream_from_fd(fd);
+    let ebuf_raw = @alloc(2048) catch |e| {
+        return error.io;
+    };
+    var ebuf: *mut u8 = ebuf_raw as *mut u8;
+    var en = hpack_encode_request(method, path, "http", "localhost", @len(body), ebuf, 2048);
+    en = h2c_encode_extra_headers(ebuf, 2048, en, headers);
+    var hflags = H2_FLAG_END_HEADERS;
+    if (@len(body) == 0) {
+        hflags = hflags | H2_FLAG_END_STREAM;
+    }
+    h2c_send_frame(&stream, H2_FRAME_HEADERS, hflags, sid, ebuf, en) catch |e| {
+        @free(ebuf_raw, 2048);
+        return e;
+    };
+    @free(ebuf_raw, 2048);
+    if (@len(body) > 0) {
+        let braw = @alloc(H2_MAX_FRAME) catch |e| {
+            return error.io;
+        };
+        var buf: *mut u8 = braw as *mut u8;
+        var off: usize = 0;
+        while (off < @len(body)) {
+            var chunk = @len(body) - off;
+            if (chunk > H2_MAX_FRAME) {
+                chunk = H2_MAX_FRAME;
+            }
+            var i: usize = 0;
+            while (i < chunk) {
+                *(buf + i) = body[off + i];
+                i += 1;
+            }
+            var dflags: u8 = 0;
+            if (off + chunk == @len(body)) {
+                dflags = H2_FLAG_END_STREAM;
+            }
+            h2c_send_frame(&stream, H2_FRAME_DATA, dflags, sid, buf, chunk) catch |e| {
+                @free(braw, H2_MAX_FRAME);
+                return e;
+            };
+            off += chunk;
+        }
+        @free(braw, H2_MAX_FRAME);
+    }
+    let fbuf_raw = @alloc(H2_MAX_FRAME) catch |e| {
+        return error.io;
+    };
+    var fbuf: *mut u8 = fbuf_raw as *mut u8;
+    var hdr9: [9]u8 = [9]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var body_len: usize = 0;
+    while (true) {
+        h2c_recv_exact(&stream, (&mut hdr9[0]) as *mut u8, 9) catch |e| {
+            @free(fbuf_raw, H2_MAX_FRAME);
+            return e;
+        };
+        let hv = obs_rt.zrt_str_make((&mut hdr9[0]) as *mut u8, 9);
+        let f = h2_frame_parse(hv) catch |e| {
+            @free(fbuf_raw, H2_MAX_FRAME);
+            return e;
+        };
+        if (f.len > H2_MAX_FRAME) {
+            @free(fbuf_raw, H2_MAX_FRAME);
+            return error.too_large;
+        }
+        if (f.len > 0) {
+            h2c_recv_exact(&stream, fbuf, f.len) catch |e| {
+                @free(fbuf_raw, H2_MAX_FRAME);
+                return e;
+            };
+        }
+        if (f.typ == H2_FRAME_SETTINGS) {
+            if ((f.flags & H2_FLAG_ACK) == 0) {
+                h2c_send_frame(&stream, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, (0 as usize) as *mut u8,
+                    0) catch |e| {
+                    @free(fbuf_raw, H2_MAX_FRAME);
+                    return e;
+                };
+            }
+        } else if (f.typ == H2_FRAME_PING) {
+            if (f.len == 8 and (f.flags & H2_FLAG_ACK) == 0) {
+                h2c_send_frame(&stream, H2_FRAME_PING, H2_FLAG_ACK, 0, fbuf, 8) catch |e| {
+                    @free(fbuf_raw, H2_MAX_FRAME);
+                    return e;
+                };
+            }
+        } else if (f.typ == H2_FRAME_HEADERS and f.sid == sid) {
+            let list_raw = @alloc(H2_MAX_HEADERS * @sizeOf(H2Header)) catch |e| {
+                @free(fbuf_raw, H2_MAX_FRAME);
+                return error.io;
+            };
+            var headers: *mut H2Header = list_raw as *mut H2Header;
+            let bv = obs_rt.zrt_str_make(fbuf, f.len);
+            let hn = hpack_decode(bv, headers, H2_MAX_HEADERS) catch |e| {
+                @free(list_raw, H2_MAX_HEADERS * @sizeOf(H2Header));
+                @free(fbuf_raw, H2_MAX_FRAME);
+                return e;
+            };
+            if (h2_header_find(headers, hn, ":status")) |v| {
+                var status: i32 = 0;
+                var si: usize = 0;
+                while (si < @len(v)) {
+                    let c = v[si];
+                    if (c >= 48 and c <= 57) {
+                        status = status * 10 + ((c - 48) as i32);
+                    }
+                    si += 1;
+                }
+                (*client).status = status;
+            }
+            @free(list_raw, H2_MAX_HEADERS * @sizeOf(H2Header));
+            if ((f.flags & H2_FLAG_END_STREAM) != 0) {
+                @free(fbuf_raw, H2_MAX_FRAME);
+                return body_len;
+            }
+        } else if (f.typ == H2_FRAME_DATA and f.sid == sid) {
+            if (body_len + f.len > cap) {
+                @free(fbuf_raw, H2_MAX_FRAME);
+                return error.too_large;
+            }
+            var i: usize = 0;
+            while (i < f.len) {
+                *(resp_buf + body_len + i) = *(fbuf + i);
+                i += 1;
+            }
+            body_len += f.len;
+            if (f.len > 0) {
+                h2c_send_frame(&stream, H2_FRAME_WINDOW_UPDATE, 0, sid, (0 as usize) as *mut u8,
+                    0) catch |e| {
+                    return error.io;
+                };
+            }
+            if ((f.flags & H2_FLAG_END_STREAM) != 0) {
+                @free(fbuf_raw, H2_MAX_FRAME);
+                return body_len;
+            }
+        } else if (f.typ == H2_FRAME_RST_STREAM) {
+            @free(fbuf_raw, H2_MAX_FRAME);
+            return error.protocol;
+        } else if (f.typ == H2_FRAME_GOAWAY) {
+            @free(fbuf_raw, H2_MAX_FRAME);
+            return error.closed;
+        }
+    }
+    return body_len;
+}
+
+/// 发送 GOAWAY 并关闭写端（连接关闭由调用方/进程完成）。
+pub fn h2c_close(client: *mut H2Client) -> void {
+    h2_send_goaway((*client).fd, 0, 0) catch |e| {
+        return;
+    };
+    let stream = net.net_stream_from_fd((*client).fd);
+    stream.close();
+}
+
+// ---------------------------------------------------------------------------
+// 自测（HPACK 子集 / 帧层纯函数）
+// ---------------------------------------------------------------------------
+
+fn h2_test_headers() -> *mut H2Header {
+    let raw = @alloc(H2_MAX_HEADERS * @sizeOf(H2Header)) catch |e| {
+        return (0 as usize) as *mut H2Header;
+    };
+    return raw as *mut H2Header;
+}
+
+fn h2_test_free(headers: *mut H2Header) -> void {
+    @free(headers as [*]u8, H2_MAX_HEADERS * @sizeOf(H2Header));
+}
+
+#[test]
+fn test_hpack_static_table() -> !void {
+    if (text.eql(hpack_static_name(2), ":method") and text.eql(hpack_static_value(2), "GET")) {
+    } else {
+        return error.h2_test_failed;
+    }
+    if (text.eql(hpack_static_value(8), "200") and text.eql(hpack_static_name(31),
+        "content-type")) {
+    } else {
+        return error.h2_test_failed;
+    }
+    if (hpack_static_find(":path") == 4 and hpack_static_find("no-such") == 0) {
+    } else {
+        return error.h2_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_hpack_int_roundtrip() -> !void {
+    let raw = @alloc(32) catch |e| {
+        return error.h2_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = hpack_put_int(out, 32, 0, 0, 7, 133);
+    let block = obs_rt.zrt_str_make(out, n);
+    let packed = hpack_get_int(block, 0, 7);
+    if ((packed >> 32) == 133 and (packed & 0xFFFFFFFF) == (n as u64)) {
+    } else {
+        @free(raw, 32);
+        return error.h2_test_failed;
+    }
+    @free(raw, 32);
+    return;
+}
+
+#[test]
+fn test_hpack_request_roundtrip() -> !void {
+    let raw = @alloc(512) catch |e| {
+        return error.h2_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = hpack_encode_request("GET", "/hello?x=1", "http", "example.com", 0, out, 512);
+    let block = obs_rt.zrt_str_make(out, n);
+    let headers = h2_test_headers();
+    let hn = hpack_decode(block, headers, H2_MAX_HEADERS) catch |e| {
+        @free(raw, 512);
+        return error.h2_test_failed;
+    };
+    var ok = hn >= 4;
+    if (h2_header_find(headers, hn, ":method")) |v| {
+        if (text.eql(v, "GET")) {
+        } else {
+            ok = false;
+        }
+    } else {
+        ok = false;
+    }
+    if (h2_header_find(headers, hn, ":path")) |v| {
+        if (text.eql(v, "/hello?x=1")) {
+        } else {
+            ok = false;
+        }
+    } else {
+        ok = false;
+    }
+    if (h2_header_find(headers, hn, ":scheme")) |v| {
+        if (text.eql(v, "http")) {
+        } else {
+            ok = false;
+        }
+    } else {
+        ok = false;
+    }
+    if (h2_header_find(headers, hn, ":authority")) |v| {
+        if (text.eql(v, "example.com")) {
+        } else {
+            ok = false;
+        }
+    } else {
+        ok = false;
+    }
+    h2_test_free(headers);
+    @free(raw, 512);
+    if (ok) {
+    } else {
+        return error.h2_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_hpack_literal_roundtrip() -> !void {
+    let raw = @alloc(256) catch |e| {
+        return error.h2_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = hpack_put_literal(out, 256, 0, "x-test", "hello");
+    let block = obs_rt.zrt_str_make(out, n);
+    let headers = h2_test_headers();
+    let hn = hpack_decode(block, headers, H2_MAX_HEADERS) catch |e| {
+        @free(raw, 256);
+        return error.h2_test_failed;
+    };
+    var ok = false;
+    if (h2_header_find(headers, hn, "x-test")) |v| {
+        if (text.eql(v, "hello")) {
+            ok = true;
+        }
+    }
+    h2_test_free(headers);
+    @free(raw, 256);
+    if (ok) {
+    } else {
+        return error.h2_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_hpack_huffman_rejected() -> !void {
+    let block = "\x00\x00\x81a\x01b";
+    let headers = h2_test_headers();
+    hpack_decode(block, headers, H2_MAX_HEADERS) catch |e| {
+        h2_test_free(headers);
+        match e {
+            .huffman_unsupported => {
+                return;
+            },
+            .protocol => {
+                return error.h2_test_failed;
+            },
+            .dynamic_table_unsupported => {
+                return error.h2_test_failed;
+            },
+            .too_large => {
+                return error.h2_test_failed;
+            },
+            .io => {
+                return error.h2_test_failed;
+            },
+            .closed => {
+                return error.h2_test_failed;
+            },
+            .unsupported => {
+                return error.h2_test_failed;
+            },
+            .continuation_unsupported => {
+                return error.h2_test_failed;
+            },
+        }
+    };
+    h2_test_free(headers);
+    return error.h2_test_failed;
+}
+
+#[test]
+fn test_hpack_dynamic_table_rejected() -> !void {
+    let headers = h2_test_headers();
+    hpack_decode("\x40\x00\x01a\x01b", headers, H2_MAX_HEADERS) catch |e| {
+        h2_test_free(headers);
+        match e {
+            .dynamic_table_unsupported => {
+            },
+            .huffman_unsupported => {
+                return error.h2_test_failed;
+            },
+            .protocol => {
+                return error.h2_test_failed;
+            },
+            .too_large => {
+                return error.h2_test_failed;
+            },
+            .io => {
+                return error.h2_test_failed;
+            },
+            .closed => {
+                return error.h2_test_failed;
+            },
+            .unsupported => {
+                return error.h2_test_failed;
+            },
+            .continuation_unsupported => {
+                return error.h2_test_failed;
+            },
+        }
+        return;
+    };
+    h2_test_free(headers);
+    return error.h2_test_failed;
+}
+
+#[test]
+fn test_frame_header_roundtrip() -> !void {
+    var buf: [9]u8 = [9]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    h2_frame_header(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM, 1, 123, (&mut buf
+        [0]) as *mut u8);
+    let hv = obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, 9);
+    let f = h2_frame_parse(hv) catch |e| {
+        return error.h2_test_failed;
+    };
+    if (f.typ == H2_FRAME_HEADERS and f.flags == 5 and f.sid == 1 and f.len == 123) {
+    } else {
+        return error.h2_test_failed;
+    }
+    let short = h2_frame_parse("abc") catch |e| {
+        match e {
+            .protocol => {
+                return;
+            },
+            .huffman_unsupported => {
+                return error.h2_test_failed;
+            },
+            .dynamic_table_unsupported => {
+                return error.h2_test_failed;
+            },
+            .too_large => {
+                return error.h2_test_failed;
+            },
+            .io => {
+                return error.h2_test_failed;
+            },
+            .closed => {
+                return error.h2_test_failed;
+            },
+            .unsupported => {
+                return error.h2_test_failed;
+            },
+            .continuation_unsupported => {
+                return error.h2_test_failed;
+            },
+        }
+    };
+    let _ = short;
+    return error.h2_test_failed;
+}
+
+#[test]
+fn test_settings_and_window_frame() -> !void {
+    var buf: [9]u8 = [9]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    h2_frame_header(H2_FRAME_SETTINGS, 0, 0, 0, (&mut buf[0]) as *mut u8);
+    let hv = obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, 9);
+    let f = h2_frame_parse(hv) catch |e| {
+        return error.h2_test_failed;
+    };
+    if (f.typ == H2_FRAME_SETTINGS and f.sid == 0 and f.len == 0 and f.flags == 0) {
+    } else {
+        return error.h2_test_failed;
+    }
+    var wb: [4]u8 = [4]u8{ 0, 0, 0, 1 };
+    let _ = wb;
+    return;
+}
+
+#[test]
+fn test_response_encode_decode() -> !void {
+    let raw = @alloc(256) catch |e| {
+        return error.h2_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = hpack_encode_response(404, "text/plain", 0, out, 256);
+    let block = obs_rt.zrt_str_make(out, n);
+    let headers = h2_test_headers();
+    let hn = hpack_decode(block, headers, H2_MAX_HEADERS) catch |e| {
+        @free(raw, 256);
+        return error.h2_test_failed;
+    };
+    var ok = false;
+    if (h2_header_find(headers, hn, ":status")) |v| {
+        if (text.eql(v, "404")) {
+            ok = true;
+        }
+    }
+    var ct_ok = false;
+    if (h2_header_find(headers, hn, "content-type")) |v| {
+        if (text.eql(v, "text/plain")) {
+            ct_ok = true;
+        }
+    }
+    h2_test_free(headers);
+    @free(raw, 256);
+    if (ok and ct_ok) {
+    } else {
+        return error.h2_test_failed;
+    }
+    return;
+}

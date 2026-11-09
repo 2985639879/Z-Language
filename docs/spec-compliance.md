@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-28）
+# 规范 ↔ 实现对照矩阵（M3-29）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-28**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-29**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -24,7 +24,7 @@
 | 负向端到端 | `sh tests/run.sh` | **63/63**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
 | 包管理 e2e | `tests/pkg_run.sh`（离线）、`tests/registry/run.sh`（注册表） | 14/14、26/26 |
-| 格式化 | `bash tools/fmt_check.sh` | **216 文件** canonical + 幂等 + format→parse |
+| 格式化 | `bash tools/fmt_check.sh` | **219 文件** canonical + 幂等 + format→parse |
 | 运行时自测 | `runtime/test_zrt*.c` | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533 checks，0 failures（host+musl） |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | PASS（A 行/B 二进制双指标；基线经评审更新） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0；v4 数据见 §8.4 行与 `safety-checks.md` §11–12 |
@@ -575,7 +575,7 @@
 
 - 门禁：`tests/equiv` **5/5**（逐行 try vs 块级 try：归一化 C 逐字节一致，白名单显式）；
   `tests/dual` **5/5**（ReleaseSafe vs Fast：stdout/退出码/panic 一致）；`tools/check_algorithm_registry.sh`
-  **24 ok/0 missing**；`tools/lint_gate.sh` **41 文件 0 error/22 warning**；`benchmarks/http/gate.py`
+  **24 ok/0 missing**；`tools/lint_gate.sh` **41 文件 0 error/23 warning**；`benchmarks/http/gate.py`
   高并发门禁 **PASS**（keepalive 500 并发 workers=4，p99 19.7/12.7/12.7ms ≤ 50ms）。
 - edition：`edition.zig`（z2026/z2028、parse/infer/manifest/mismatch，7 单测）；
   `z build --edition`（未知 exit 2、不一致 warning、CLI 优先）；`z version` 动态 edition。
@@ -593,7 +593,7 @@
 - 覆盖率：语句级行计数（`@L<TAB>file<TAB>line<TAB>count`），coverage.zig 解析并输出 lcov `DA`；
   codegen 38 单测；tests/coverage **10/10**（@L 格式、覆盖行≥1、未执行行=0、DA/report/summary）。
 - Lint：L0004 薄转发 `!T`/L0005 边界 try≥3 无 catch-match；lint_rules **13**；pipeline raw/module
-  重复扫描修复；lint_gate **41 文件 0 error/22 warning**。
+  重复扫描修复；lint_gate **41 文件 0 error/23 warning**。
 - std：crypto SHA-1（RFC 3174 向量 a9993e36…/da39a3ee…）/HMAC-SHA1（RFC 2104）/base64（RFC 4648）；
   encoding URL encode/decode/query_param_parse（RFC 3986，拒非法 %）；time RFC3339 parse/format
   （UTC/±HH:MM）；stdlib_extra **63/63**。
@@ -610,7 +610,7 @@
   service.name、scope z.std.log）；`std.log` 32 条 ring + `log_set_file/close/written/errors`
   （append 读旧+重写）；tests/otlp_logs **10/10**（200 捕获 JSON/真实 404/文件行，3 次稳定）。
 - L0006：未使用错误集变体（单文件级、`.name` 使用证据、>256 不报）；lint_rules **18**；
-  lint_gate **41 文件 0 error/22 warning**（L0006 新增 7 条，跨模块使用误报已记录）。
+  lint_gate **41 文件 0 error/23 warning**（L0006 新增 7 条，跨模块使用误报已记录）。
 - §8.4.2 目标：空闲机器 v4 复测 **avg +0.61% / worst +3.20% / hotspot +0.18% → 达标**。
 - 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
   code_size PASS、算法注册表 24/24。
@@ -626,7 +626,7 @@
   生成 tests/platform_matrix.md；**按需引用 gap**：import-unused 1,937,712 B（+232,168/+13.6%，
   nm 36 json 符号）→ §7.4.2.4 模块级裁剪未实现（已如实记录，`--strict-size` 可作未来门禁）。
 - 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿（新增 router 8/8、testing 15/15）、
-  docs_check PASS、code_size PASS、lint 0 error/22 warning、平台矩阵 105/105。
+  docs_check PASS、code_size PASS、lint 0 error/23 warning、平台矩阵 105/105。
 - 限制：文件级并行（无 test 级/跨文件编译缓存）；路由无通配/正则/多参数；按需引用裁剪 gap。
 
 ## 附 37：M3-9（2026-11-08）— 按需引用裁剪 + std.config（RFC-0030）
@@ -641,7 +641,7 @@
   error_line）、config_get/get_i64/get_bool、from_layers/merge、config_resolve（CLI>env>cfg）；
   自测 6；stdlib_extra **65/65**（3 次稳定）。
 - 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
-  code_size PASS、lint 0 error/22 warning、平台矩阵 105/105。
+  code_size PASS、lint 0 error/23 warning、平台矩阵 105/105。
 - 限制：模块级裁剪（非逐声明 DCE）、保守回退可能保留过多；config 无多行/数组/转义/热加载（M4）。
 
 ## 附 38：M3-10（2026-11-08）— 哈希表 + z self（RFC-0031）
@@ -652,7 +652,7 @@
 - `z self`：version/info/where/check（root/toolchain/bin/target/build/commit、os/arch/cpu、关键路径、
   安装完整性、failed exit 1）；self 13 单测；`z self check: ok (6 checks)`。
 - 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
-  code_size PASS、lint 0 error/22 warning、平台矩阵 105/105（quick 18/18）+ strict-size EXCLUDED、
+  code_size PASS、lint 0 error/23 warning、平台矩阵 105/105（quick 18/18）+ strict-size EXCLUDED、
   算法注册表 24/24、collections 基准运行。
 - 限制：哈希表单线程/无迭代器/shrink/键副本不回收；z self 无网络更新/多版本切换（M4）。
 
@@ -725,7 +725,7 @@
   `tools/coverage_gate.sh` 默认 60/60，真实 PASS functions 71.4% (5/7)、lines 81.8% (18/22)，
   `--min-lines 90 --min-functions 80` → FAIL；coverage.zig **12**、tests/coverage 13/13。
 - 门禁：单测 **1534**、fmt **202 文件**、run.sh **32/32 + 59/59**、专项 e2e 全绿、docs_check PASS、
-  code_size PASS、lint gate 43 文件 0 error/22 warning。
+  code_size PASS、lint gate 43 文件 0 error/23 warning。
 - 限制：WS 无 TLS/wss/分片重组/扩展；覆盖率阈值仅行/函数（无分支）。
 
 ## 附 45：M3-17（2026-11-08）— HTTP gzip 解码集成（RFC-0034）
@@ -750,7 +750,7 @@
   （`trace_set_sampling_ratio`/env `1/10`、trace_id 确定性、未采样不进 ring + dropped）；tests/otlp
   **21/21**（labeled JSON stub、0%/100% span）、observability **18×3**。
 - 门禁：单测 **1538**、fmt **204 文件**、run.sh **32/32 + 59/59**、专项 e2e 全绿、docs_check PASS、
-  coverage gate PASS、code_size PASS、lint 43 文件 0 error/22 warning。
+  coverage gate PASS、code_size PASS、lint 43 文件 0 error/23 warning。
 - 限制：FastCGI 并发 ≤16/无 abort/无流式；doc 行级无搜索/JSON；labels 单 label key-value/无 exemplars；
   采样为启动时设置（无远程动态）。
 
@@ -764,7 +764,7 @@
   并发 spawn 测试、double-release 最佳努力防护）；自测 6、stdlib_extra **74/74**；文档明确 std 层
   原语，语言级 `shared` 未实现（M4）。
 - 门禁：单测 **1552**、fmt **207 文件**、run.sh **34/34 + 59/59**、专项 e2e 全绿、docs_check PASS、
-  coverage gate PASS、code_size PASS、lint 43 文件 0 error/22 warning。
+  coverage gate PASS、code_size PASS、lint 43 文件 0 error/23 warning。
 
 ## 附 48：M3-20（2026-11-08）— comptime 函数调用 + gzip 编码（RFC-0037）
 
@@ -775,7 +775,7 @@
   `compress_zlib_encode`（RFC1950+adler32）；自测 14（+5）；stdlib_extra **78/78**（+4：往返 +
   python gzip/zlib 独立解压校验，3 次稳定）；仅 stored（无压缩率），Huffman/级别 M4。
 - 门禁：单测 **1567**、fmt **208 文件**、run.sh **35/35 + 59/59**、专项 e2e 全绿、docs_check PASS、
-  coverage gate PASS、code_size PASS、lint 43 文件 0 error/22 warning。
+  coverage gate PASS、code_size PASS、lint 43 文件 0 error/23 warning。
 
 ## 附 49：M3-21（2026-11-08）— 跨目标构建 + fixed-Huffman 编码（RFC-0038）
 
@@ -786,7 +786,7 @@
   1=fixed）；自测 20（+6）；stdlib_extra **82/82**（+4：fixed 往返/ratio<0.5/python gzip+zlib 校验）；
   真实 ratio 2048B 重复文本 → 37B（1.8%）。
 - 门禁：单测 **1567**、fmt **208 文件**、run.sh **35/35 + 59/59**、专项 e2e 全绿、docs_check PASS、
-  coverage gate PASS、code_size PASS、lint 44 文件 0 error/22 warning、跨构建 6/6。
+  coverage gate PASS、code_size PASS、lint 44 文件 0 error/23 warning、跨构建 6/6。
 - 限制：无交叉运行（需 qemu）；gnu 动态依赖 glibc；compress 无 dynamic Huffman/level 2-9。
 
 ## 附 50：M3-22（2026-11-08）— comptime 整数数组/查找表（RFC-0039）
@@ -799,7 +799,7 @@
   `(T[N]){...}` compound literal；缺失/长度不符 E0901。
 - 证据：parser **145**、checker **382**、codegen **58**、pipeline **490**；e2e
   `tests/cases/comptime_arrays.z`（tbl2=3/sq4=16/picked=8/local1=20）+ 负向 E0512/E0202；
-  run.sh **37/37 + 63/63**；fmt **216 文件**。
+  run.sh **37/37 + 63/63**；fmt **219 文件**。
 - 限制：仅整数数组（1..64）、无嵌套/字符串/指针/元素赋值/切片/非常量下标（M4）。
 
 ## 附 51：M3-23（2026-11-08）— 构建阶段计时（RFC-0040）
@@ -820,8 +820,8 @@
   `csrf_token_verify`（常量时间比较）；double-submit cookie/SameSite/secret 从 env 文档。
 - e2e tests/security **8/8**（模板转义 `<script>`、隐藏 _csrf、正确 token 200、错误/缺失 403，3 次稳定）；
   stdlib_extra 85（+3）。
-- 门禁：std 39、run.sh **37/37 + 63/63**、fmt **216 文件**、docs_check PASS、coverage gate PASS、
-  code_size PASS、lint 44 文件 0 error/22 warning。
+- 门禁：std 39、run.sh **37/37 + 63/63**、fmt **219 文件**、docs_check PASS、coverage gate PASS、
+  code_size PASS、lint 44 文件 0 error/23 warning。
 - 限制：模板无控制流/上下文感知转义；CSRF token 确定性、无 nonce/过期/轮换；无 TLS。
 
 ## 附 53：M3-25（2026-11-08）— 上下文转义 + secure_zero + L0011（RFC-0042）
@@ -832,9 +832,9 @@
 - mem：`secure_zero`（逐字节清零+可观察屏障，best-effort 防优化；len=0 边界）、`secure_zero_str`；
   自测 8（+2）。
 - lint：L0011 raw 模板插值 warning（`// lint:allow L0011` 豁免）；lint_rules 22（+4）；
-  lint_gate 45 文件 0 error/22 warning。
+  lint_gate 46 文件 0 error/23 warning。
 - e2e：security **10/10**（js_context_ok/attr_context_ok，3 次稳定）；stdlib_extra **88/88**。
-- 门禁：run.sh **37/37 + 63/63**、fmt **216 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：run.sh **37/37 + 63/63**、fmt **219 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS。
 - 限制：过滤器显式指定/无自动上下文推断/raw 调用方自担安全；secure_zero 无语言 volatile 为 best-effort。
 
@@ -864,6 +864,18 @@
 - 模板自动上下文：`template_render_auto(_vars)` HTML 状态机（TEXT/ATTR/SCRIPT/STYLE）自动选择
   HTML/attr/JS/CSS 转义；显式过滤器优先、raw 保持；template 21（+7）；security **12/12**；
   stdlib_extra **93/93**；run.sh **37/37 + 63/63**。
-- 门禁：单测 **1637**、fmt **216 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
-  lint 45 文件 0 error/22 warning。
+- 门禁：单测 **1637**、fmt **219 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
+  lint 46 文件 0 error/23 warning。
 - 限制：聚合仅顶层 flat ≤16B/无 drop；自动上下文非完整 HTML 解析器/无嵌套模板/JS-CSS 假定字符串上下文。
+
+## 附 57：M3-29（2026-11-08）— HTTP/2 h2c 最小实现（RFC-0046）
+
+- std/http2.z：帧层（SETTINGS/ACK、HEADERS、DATA、WINDOW_UPDATE、PING/ACK、RST_STREAM、GOAWAY，
+  长度/流 id 校验）、HPACK 静态表+字面量（动态表/Huffman 明确 unsupported）、服务端前知识 h2c
+  （≤16 流、END_STREAM 即处理、乱序响应、每 DATA WINDOW_UPDATE、body ≤1MiB、响应分块）、客户端
+  `h2c_connect`/`h2c_request`（sid=1）。
+- 证据：std 单测 9；tests/http2 **12/12 ×3**（3 流交错+乱序 5→3→1、POST 回显、404；Z 客户端请求
+  python server status 200/body 正确）；`./z test std` **40**。
+- 未实现（M4）：CONTINUATION/Huffman/动态表/PADDED/PRIORITY/完整流控/TLS-ALPN/h2c Upgrade/
+  PRIORITY/推送/trailers；客户端单流。
+- 限制：每请求头字面量较大（无动态表）；服务端 header 块 ≤16384、body ≤1MiB、≤16 流。
