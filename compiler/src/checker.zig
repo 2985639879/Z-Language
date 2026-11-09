@@ -196,8 +196,9 @@ const PendingAggBody = struct {
 const CtValue = union(enum) {
     int: i128,
     boolean: bool,
-    /// RFC-0004 M3-22: compile-time integer array (arena-owned).
-    array: []const i128,
+    /// RFC-0004 M3-22: compile-time integer array (arena-owned). Mutable since
+    /// M3-39 so `while` loops can fill programmatically generated tables.
+    array: []i128,
     /// M3-36: compile-time string (arena-owned) — @typeName/@fieldName/@variantName.
     str: []const u8,
     void_,
@@ -3806,7 +3807,55 @@ const Checker = struct {
         }
     }
 
+    /// M3-39: `t[i] = v` inside a comptime block — element write into a
+    /// compile-time array local (enables loop-generated lookup tables).
+    fn ctEvalIndexAssign(self: *Checker, env: *CtEnv, ix: anytype, x: anytype) anyerror!void {
+        const base_name = switch (ix.obj.*) {
+            .ident => |id| id.name,
+            else => {
+                try self.ctUnsupported(x.span, "comptime index assignment requires an array local");
+                return error.CtAbort;
+            },
+        };
+        const vp = self.ctLookup(env, base_name) orelse {
+            try self.ctUnsupported(x.span, "assignment to an unknown comptime local");
+            return error.CtAbort;
+        };
+        if (!vp.mutable) {
+            try self.ctUnsupported(x.span, "cannot assign into an immutable comptime local");
+            return error.CtAbort;
+        }
+        const items = switch (vp.value) {
+            .array => |a| a,
+            else => {
+                try self.ctUnsupported(x.span, "comptime index assignment requires an integer array value");
+                return error.CtAbort;
+            },
+        };
+        const idx_v = try self.ctEvalExpr(env, ix.index);
+        const idx = switch (idx_v) {
+            .int => |n| n,
+            else => {
+                try self.ctUnsupported(x.span, "comptime array index must be an integer");
+                return error.CtAbort;
+            },
+        };
+        if (idx < 0 or idx >= @as(i128, @intCast(items.len))) {
+            try self.ctUnsupported(x.span, "comptime array index out of bounds");
+            return error.CtAbort;
+        }
+        const rhs = try self.ctEvalExpr(env, x.value);
+        var new_v = try self.ctAsInt(rhs, ast.exprSpan(x.value));
+        if (x.op != .assign) {
+            new_v = try self.ctArith(x.op, items[@intCast(idx)], new_v, x.span);
+        }
+        items[@intCast(idx)] = new_v;
+    }
+
     fn ctEvalAssign(self: *Checker, env: *CtEnv, x: anytype) anyerror!void {
+        if (x.target.* == .index) {
+            return self.ctEvalIndexAssign(env, x.target.index, x);
+        }
         const name = switch (x.target.*) {
             .ident => |id| id.name,
             else => {
@@ -13932,4 +13981,129 @@ test "positive: shared type annotation marks a non-shared class for spawning" {
     var file = try mkFile(a, "main", &.{}, &.{ .{ .struct_decl = cdecl }, .{ .fn_decl = worker }, .{ .fn_decl = main_fn } });
     const diags = try runChecked(&arena, &file);
     try expectClean(&diags);
+}
+
+test "comptime: loop-generated integer lookup table (M3-39)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const SQ: [4]i32 = comptime {
+        \\    var t = [0, 0, 0, 0];
+        \\    var i = 0;
+        \\    while (i < 4) {
+        \\        t[i] = i * i;
+        \\        i += 1;
+        \\    }
+        \\    t
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(SQ[3] as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    defer parse_diags.deinit();
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    var found = false;
+    for (file.items) |item| switch (item) {
+        .const_decl => |cd| {
+            if (prog.comptime_values.get(cd.value)) |cv| {
+                if (cv.array_items) |items| {
+                    if (items.len == 4 and items[0] == 0 and items[1] == 1 and items[2] == 4 and items[3] == 9) found = true;
+                }
+            }
+        },
+        else => {},
+    };
+    try testing.expect(found);
+}
+
+test "comptime: table generated from a pure comptime function call (M3-39)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn poly(x: i32) -> i32 {
+        \\    return 2 * x + 3;
+        \\}
+        \\
+        \\const V: [3]i32 = comptime {
+        \\    var t = [0, 0, 0];
+        \\    var i = 0;
+        \\    while (i < 3) {
+        \\        t[i] = poly(i);
+        \\        i += 1;
+        \\    }
+        \\    t
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(V[2] as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    defer parse_diags.deinit();
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    var found = false;
+    for (file.items) |item| switch (item) {
+        .const_decl => |cd| {
+            if (prog.comptime_values.get(cd.value)) |cv| {
+                if (cv.array_items) |items| {
+                    if (items.len == 3 and items[0] == 3 and items[1] == 5 and items[2] == 7) found = true;
+                }
+            }
+        },
+        else => {},
+    };
+    try testing.expect(found);
+}
+
+test "negative: comptime index assignment out of bounds is E0512 (M3-39)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const B: [2]i32 = comptime {
+        \\    var t = [0, 0];
+        \\    t[5] = 1;
+        \\    t
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    defer parse_diags.deinit();
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try testing.expect(countCode(&diags, "E0512") >= 1);
 }

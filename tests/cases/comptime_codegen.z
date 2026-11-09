@@ -1,0 +1,23 @@
+module main;
+import std.io;
+
+const SQ: [8]i32 = comptime {
+    var t = [0, 0, 0, 0, 0, 0, 0, 0];
+    var i = 0;
+    while (i < 8) {
+        t[i] = i * i;
+        i += 1;
+    }
+    t
+};
+
+fn main() -> i32 {
+    var i: usize = 0;
+    while (i < 8) {
+        io.print_int(SQ[i] as i64);
+        io.print(" ");
+        i += 1;
+    }
+    io.println("");
+    return 0;
+}

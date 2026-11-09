@@ -1,0 +1,11 @@
+module main;
+
+const BAD: [4]i32 = comptime {
+    let t = [0, 0, 0, 0];
+    t[0] = 1;
+    t
+};
+
+fn main() -> i32 {
+    return 0;
+}

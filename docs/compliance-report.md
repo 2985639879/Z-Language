@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-38）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-39）
 
-- 日期：2026-11-08（M3-38）
+- 日期：2026-11-08（M3-39）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -69,15 +69,15 @@
 | M3-3 | fuzz/diff/fixture + std.frontend + E0501 约束 + z fmt 配置 + EPOLLOUT 响应队列（RFC-0024） | testing 14/14、frontend 17/17、checker 331、tools 25/25 |
 | M3-4 | 覆盖率插桩 + z coverage report + 分配门禁 + Zig std 基线 + serialize/i18n（RFC-0025） | coverage 8/8、alloc PASS、Z/Zig 短模式 9.3–12.1×、stdlib_extra 53/53 |
 | M3-5 | CI 门禁补齐（等价/双模式/注册表/Lint/高并发）+ edition + 多 reactor（RFC-0026） | equiv 5/5、dual 5/5、registry 24/24、lint 0 error、gate PASS、multi 65/0 |
-| M3-6 | 行级覆盖率 + §6.6 错误 Lint + SHA-1/Base64/URL/RFC3339（RFC-0027） | coverage 10/10、lint 13 测试、stdlib_extra 69/69 |
+| M3-6 | 行级覆盖率 + §6.6 错误 Lint + SHA-1/Base64/URL/RFC3339（RFC-0027） | coverage 10/10、lint 13 测试、stdlib_extra 71/71 |
 | M3-7 | 分支覆盖率 + OTLP 日志/文件 sink + L0006；§8.4.2 达标 | coverage 13/13、otlp_logs 10/10、safety avg +0.61% |
 | M3-8 | 并行测试执行 + 哈希/前缀树路由 + 平台检查矩阵（RFC-0029） | testing 15/15、router 8/8、platform 105/105 |
-| M3-9 | 模块级按需引用裁剪 + std.config（RFC-0030） | unused import 0 bytes、strict-size 105/105、stdlib_extra 69/69 |
+| M3-9 | 模块级按需引用裁剪 + std.config（RFC-0030） | unused import 0 bytes、strict-size 105/105、stdlib_extra 71/71 |
 | M3-10 | 哈希表（StrMap/I64Map）+ z self（RFC-0031） | collections 15、z self 13、benchmark 29–117ns/op |
 | M3-11 | 错误 payload（RFC-0003） | parser 136、checker 343、codegen 44、e2e 30/57、payload 42/7/-2/-5/-3 |
 | M3-12 | 错误 payload ABI 收尾（void 联合 + str payload，RFC-0003） | checker 348、codegen 50、e2e 31/57、v1=5/v2=boom/v3=-1/v4=0 |
 | M3-13 | 真实 C10K 验证（M3-13） | runtime 10000/0、探针 40000 ok/0 fail、p99 39.4ms、peak_fd 20007 |
-| M3-14 | std.compress 解码（RFC-0032） | 自测 9、stdlib_extra 69/69、gzip/zlib/CRC 向量 |
+| M3-14 | std.compress 解码（RFC-0032） | 自测 9、stdlib_extra 71/71、gzip/zlib/CRC 向量 |
 | M3-15 | comptime 块表达式（RFC-0004） | parser 141、checker 361、codegen 54、e2e 32/59、E0511/E0512 |
 | M3-16 | WebSocket 客户端 + 覆盖率门禁（RFC-0033） | ws_client 8/8、coverage gate PASS 81.8%/71.4% |
 | M3-17 | HTTP gzip 解码集成（RFC-0034） | http_gzip 15/15、400/413 语义、gate PASS |
@@ -223,11 +223,11 @@ bash benchmarks/http/run.sh           # HTTP 基准
   本地离线漏洞库审计）**；标准库（crypto/CLI/config/frontend/serialize/i18n/UTF-8/URL/RFC3339/
   哈希表/compress 解码+stored/fixed 编码/限流/池/审计/refcount/测试/覆盖率）；测试框架 + 行/分支
   覆盖率 + 并行测试 + 覆盖率门禁；按需引用裁剪 + 平台检查/构建矩阵（含 aarch64 交叉构建）+
-  edition + z self + z doc HTML + z profile/--timing + z repl；CI 门禁与 **1688 单测 + 40/40 正向、
-  69/69 负向 e2e + 20+ 专项 e2e 脚本**。
+  edition + z self + z doc HTML + z profile/--timing + z repl；CI 门禁与 **1694 单测 + 41/41 正向、
+  71/71 负向 e2e + 20+ 专项 e2e 脚本**。
 - **仍未实现/未达标（如实）**：
   1. **§4.1 语言级 `shared` 剩余**（M3-35 已实现 `shared class/struct` 声明 + `shared T` 类型标记 + 字段递归 Send/Sync；完整 trait 系统/自动推导/运行时 Arc 关键字 M4）；
-  2. **§5.3 comptime 扩展**（函数调用/外层 const/整数数组/反射原语+遍历已有；完整 @typeInfo/编译期代码生成/泛型或方法调用/
+  2. **§5.3 comptime 扩展**（函数调用/外层 const/整数数组/反射原语+遍历/编译期查表生成已有；完整 @typeInfo/生成函数或类型/泛型或方法调用/
      嵌套或字符串数组/break-continue-return 仍 M4）；
   3. **§6 错误 payload 嵌套/指针聚合与所有权/drop**（M3-28 已支持 ≤16B flat struct/固定数组；嵌套/指针字段/drop 仍 M4）；
   4. **§9/§10 完整异步 I/O**（io_uring/TLS/HTTP2/流式；C10K 已达成）；
@@ -240,7 +240,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   9. **§10.7 按服务/尾部采样与审计存储**（histogram exemplars M3-32、远程动态采样 M3-38 已实现）；**§18 自动上下文推断/语言级 volatile/CSRF nonce
      过期轮换/TLS**；
   10. **超范围**：macOS 打包、WASM 后端、官方公共注册表。
-- **门禁现状**：单测 **1688**、e2e **40/40 + 69/69**、fmt **234 文件**、docs_check/code_size（评审基线）/
+- **门禁现状**：单测 **1694**、e2e **41/41 + 71/71**、fmt **237 文件**、docs_check/code_size（评审基线）/
   coverage gate/lint（48 文件 0 error/24 warning）/平台矩阵/跨构建 6/6/算法注册表/高并发/C10K quick/
   ws_client/http_gzip/fastcgi mpx/otlp labels/profile/security/repl/pkg vuln 等全绿。
 - 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。
