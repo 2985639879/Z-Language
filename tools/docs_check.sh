@@ -43,14 +43,14 @@ def read(f):
     return open(f, encoding='utf-8').read()
 
 # 3) 当前数字一致（live 文本，排除历史附录取段）
-UNIT = '1645'
+UNIT = '1674'
 LIVE = {p: read(p) for p in ['README.md','docs/m1-report.md','docs/compliance-report.md','docs/spec-compliance.md']}
 for p, text in LIVE.items():
     # 去掉 spec-compliance 的附录（## 附）段落再查主数字
     live_text = re.split(r'\n## 附', text)[0] if p == 'docs/spec-compliance.md' else text
     if p == 'docs/m1-report.md':
         live_text = re.split(r'\n## 附录', live_text)[0]
-    for token, label in [(UNIT, 'unit count'), ('37/37', 'positive e2e'), ('63/63', 'negative e2e'), ('222 文件', 'fmt count')]:
+    for token, label in [(UNIT, 'unit count'), ('38/38', 'positive e2e'), ('65/65', 'negative e2e'), ('225 文件', 'fmt count')]:
         if token not in live_text:
             bad(f"{p}: missing {label} ({token})")
     for stale in ['1234 项','1266 项','1284 项','1279 项','1240 项']:
@@ -65,10 +65,10 @@ for p in ['docs/m1-report.md','docs/spec-compliance.md','docs/compliance-report.
 # 4) README/docs 头部里程碑
 for p in ['README.md','docs/architecture.md','docs/language-abi.md','docs/diagnostics.md',
           'docs/spec-compliance.md','docs/compliance-report.md','docs/INDEX.md']:
-    if 'M3-32' not in read(p):
-        bad(f"{p}: header/milestone not M3-32")
-if 'M3-32' not in read('docs/m1-report.md'):
-    bad("docs/m1-report.md: title not M3-32")
+    if 'M3-33' not in read(p):
+        bad(f"{p}: header/milestone not M3-33")
+if 'M3-33' not in read('docs/m1-report.md'):
+    bad("docs/m1-report.md: title not M3-33")
 
 # 5) RFC 状态（0003 提案除外）
 for f in sorted(glob.glob('rfcs/rfc-*.md')):

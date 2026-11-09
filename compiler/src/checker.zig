@@ -641,6 +641,100 @@ const Checker = struct {
         };
     }
 
+    const TypeLayout = struct { size: u64, alignment: u32 };
+
+    fn typeLayoutAlignUp(n: u64, a: u32) u64 {
+        if (a <= 1) return n;
+        return (n + a - 1) / a * a;
+    }
+
+    /// RFC-0004 M3-33: conservative C-compatible layout for `@sizeOf`/`@alignOf`
+    /// on comptime reflection. Returns null for types whose layout is not
+    /// supported (void, optional, error union, interfaces, unknown, ...).
+    fn typeLayout(self: *Checker, t: TypeId, depth: u32) ?TypeLayout {
+        if (depth > 32) return null;
+        const ty = self.ctx.get(t);
+        return switch (ty) {
+            .bool_, .char_ => .{ .size = 1, .alignment = 1 },
+            .int => |i| blk: {
+                const bytes: u64 = @intCast(i.bits / 8);
+                if (bytes == 0 or bytes > 16) break :blk null;
+                break :blk .{ .size = bytes, .alignment = @intCast(bytes) };
+            },
+            .float => |f| blk: {
+                const bytes: u64 = @intCast(f.bits / 8);
+                if (bytes == 0 or bytes > 16) break :blk null;
+                break :blk .{ .size = bytes, .alignment = @intCast(bytes) };
+            },
+            .comptime_int, .comptime_float => null,
+            .str => .{ .size = 16, .alignment = 8 }, // ptr + len
+            .slice => .{ .size = 16, .alignment = 8 },
+            .ptr, .raw_ptr, .many_ptr => .{ .size = 8, .alignment = 8 },
+            .func => .{ .size = 8, .alignment = 8 }, // function pointer
+            .array => |a| blk: {
+                const el = self.typeLayout(a.elem, depth + 1) orelse break :blk null;
+                break :blk .{ .size = a.len * el.size, .alignment = el.alignment };
+            },
+            .named => |n| self.namedTypeLayout(n, depth),
+            else => null,
+        };
+    }
+
+    fn namedTypeLayout(self: *Checker, n: []const u8, depth: u32) ?TypeLayout {
+        if (std.mem.startsWith(u8, n, "dyn ")) return .{ .size = 16, .alignment = 8 };
+        if (self.prog.enums.get(n)) |_| return .{ .size = 4, .alignment = 4 }; // C enum (int)
+        const ai = self.prog.aggregates.get(n) orelse return null;
+        if (ai.generics.len > 0) return null;
+        switch (ai.kind) {
+            .union_ => {
+                var size: u64 = 0;
+                var alignment: u32 = 1;
+                for (ai.fields) |f| {
+                    const fl = self.typeLayout(f.ty, depth + 1) orelse return null;
+                    if (fl.size > size) size = fl.size;
+                    if (fl.alignment > alignment) alignment = fl.alignment;
+                }
+                return .{ .size = typeLayoutAlignUp(size, alignment), .alignment = alignment };
+            },
+            .struct_, .class => {
+                var offset: u64 = 0;
+                var alignment: u32 = 1;
+                for (ai.fields) |f| {
+                    const fl = self.typeLayout(f.ty, depth + 1) orelse return null;
+                    offset = typeLayoutAlignUp(offset, fl.alignment);
+                    offset += fl.size;
+                    if (fl.alignment > alignment) alignment = fl.alignment;
+                }
+                return .{ .size = typeLayoutAlignUp(offset, alignment), .alignment = alignment };
+            },
+        }
+    }
+
+    /// M3-33 `@typeKind(T)` codes (documented; stable for e2e):
+    /// 0 int, 1 float, 2 bool, 3 char, 4 str, 5 struct (struct/union/class),
+    /// 6 enum, 7 array, 8 pointer (ptr/raw_ptr/many_ptr/slice/fn),
+    /// 9 interface/dyn, 10 other (optional/error-union/void/unknown).
+    fn typeKindCode(self: *Checker, t: TypeId) u8 {
+        const ty = self.ctx.get(t);
+        return switch (ty) {
+            .int, .comptime_int => 0,
+            .float, .comptime_float => 1,
+            .bool_ => 2,
+            .char_ => 3,
+            .str => 4,
+            .ptr, .raw_ptr, .many_ptr, .slice, .func => 8,
+            .array => 7,
+            .named => |n| blk: {
+                if (std.mem.startsWith(u8, n, "dyn ")) break :blk 9;
+                if (self.prog.enums.get(n)) |_| break :blk 6;
+                if (self.prog.interfaces.get(n)) |_| break :blk 9;
+                if (self.prog.aggregates.get(n)) |_| break :blk 5;
+                break :blk 10;
+            },
+            else => 10,
+        };
+    }
+
     /// True when the payload type is ABI-supported: scalars/str as before, or a
     /// flat scalar aggregate whose conservative layout is <= 16 bytes.
     fn checkErrorPayloadType(self: *Checker, t: TypeId, span: Span) !bool {
@@ -3697,6 +3791,55 @@ const Checker = struct {
         vp.value = new_val;
     }
 
+    /// RFC-0004 M3-33: comptime reflection builtins. Values are integers stored
+    /// through the normal comptime-block result path.
+    fn ctEvalBuiltin(self: *Checker, env: *CtEnv, e: *const ast.Expr, x: anytype) anyerror!CtValue {
+        _ = env;
+        const raw = x.name;
+        const name = if (raw.len > 0 and raw[0] == '@') raw[1..] else raw;
+        if (!std.mem.eql(u8, name, "sizeOf") and !std.mem.eql(u8, name, "alignOf") and
+            !std.mem.eql(u8, name, "fieldCount") and !std.mem.eql(u8, name, "typeKind"))
+        {
+            try self.ctUnsupported(ast.exprSpan(e), "builtin is not supported in comptime blocks");
+            return error.CtAbort;
+        }
+        const tref = x.type_arg orelse {
+            try self.ctUnsupported(ast.exprSpan(e), "comptime reflection builtin requires a type argument");
+            return error.CtAbort;
+        };
+        const t = try self.resolveType(tref, ast.exprSpan(e));
+        if (t == types.unknown_type) {
+            try self.ctUnsupported(ast.exprSpan(e), "invalid type argument for comptime reflection builtin");
+            return error.CtAbort;
+        }
+        if (std.mem.eql(u8, name, "fieldCount")) {
+            const ty = self.ctx.get(t);
+            const n: u64 = switch (ty) {
+                .named => |tn| blk: {
+                    if (self.prog.aggregates.get(tn)) |ai| break :blk ai.fields.len;
+                    break :blk {
+                        try self.ctUnsupported(ast.exprSpan(e), "@fieldCount requires a struct, union or class type");
+                        return error.CtAbort;
+                    };
+                },
+                else => {
+                    try self.ctUnsupported(ast.exprSpan(e), "@fieldCount requires a struct, union or class type");
+                    return error.CtAbort;
+                },
+            };
+            return .{ .int = @intCast(n) };
+        }
+        if (std.mem.eql(u8, name, "typeKind")) {
+            return .{ .int = @intCast(self.typeKindCode(t)) };
+        }
+        const layout = self.typeLayout(t, 0) orelse {
+            try self.ctUnsupported(ast.exprSpan(e), "type layout is not supported (void/optional/error-union/interface/unknown)");
+            return error.CtAbort;
+        };
+        const v: u64 = if (std.mem.eql(u8, name, "sizeOf")) layout.size else layout.alignment;
+        return .{ .int = @intCast(v) };
+    }
+
     fn ctIsScalarType(self: *Checker, t: TypeId) bool {
         return switch (self.ctx.get(t)) {
             .int, .bool_, .char_ => true,
@@ -4053,6 +4196,7 @@ const Checker = struct {
                 return .{ .int = items[@intCast(idx)] };
             },
             .call => |x| return self.ctEvalCall(env, e, x),
+            .builtin => |x| return self.ctEvalBuiltin(env, e, x),
             .comptime_block => |cb| {
                 _ = cb;
                 try self.ctUnsupported(ast.exprSpan(e), "nested comptime block");
@@ -6695,6 +6839,18 @@ fn runChecked(arena: *std.heap.ArenaAllocator, file: *ast.File) !diag.DiagBag {
     var prog = try check(alloc, &ctx, file, &diags);
     defer prog.deinit();
     return diags;
+}
+
+fn comptimeConstInt(prog: *types.Program, file: *ast.File, name: []const u8) i128 {
+    for (file.items) |item| switch (item) {
+        .const_decl => |cd| {
+            if (std.mem.eql(u8, cd.name, name)) {
+                return prog.comptime_values.get(cd.value).?.int_value;
+            }
+        },
+        else => {},
+    };
+    @panic("const not found");
 }
 
 fn expectClean(diags: *const diag.DiagBag) !void {
@@ -13214,4 +13370,332 @@ test "E0606 aggregate payload nested struct is rejected" {
     try expectClean(&parse_diags);
     const diags = try runChecked(&arena, &file);
     try expectCodeCount(&diags, "E0606", 1);
+}
+
+
+// ===========================================================================
+// M3-33: comptime reflection builtins + type layout
+// ===========================================================================
+
+test "positive: comptime reflection struct size/align/fieldCount/typeKind" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Point {
+        \\    x: i32
+        \\    y: i32
+        \\}
+        \\
+        \\const SZ: usize = comptime {
+        \\    @sizeOf(Point)
+        \\};
+        \\const AL: usize = comptime {
+        \\    @alignOf(Point)
+        \\};
+        \\const FC: usize = comptime {
+        \\    @fieldCount(Point)
+        \\};
+        \\const K: i32 = comptime {
+        \\    @typeKind(Point)
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(SZ as i64);
+        \\    @print_i(AL as i64);
+        \\    @print_i(FC as i64);
+        \\    @print_i(K as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expectEqual(@as(i128, 8), comptimeConstInt(&prog, &file, "SZ"));
+    try testing.expectEqual(@as(i128, 4), comptimeConstInt(&prog, &file, "AL"));
+    try testing.expectEqual(@as(i128, 2), comptimeConstInt(&prog, &file, "FC"));
+    try testing.expectEqual(@as(i128, 5), comptimeConstInt(&prog, &file, "K"));
+}
+
+test "positive: comptime reflection fixed array layout" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const SZ: usize = comptime {
+        \\    @sizeOf([4]i32)
+        \\};
+        \\const AL: usize = comptime {
+        \\    @alignOf([4]i32)
+        \\};
+        \\const K: i32 = comptime {
+        \\    @typeKind([4]i32)
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(SZ as i64);
+        \\    @print_i(AL as i64);
+        \\    @print_i(K as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expectEqual(@as(i128, 16), comptimeConstInt(&prog, &file, "SZ"));
+    try testing.expectEqual(@as(i128, 4), comptimeConstInt(&prog, &file, "AL"));
+    try testing.expectEqual(@as(i128, 7), comptimeConstInt(&prog, &file, "K"));
+}
+
+test "positive: comptime reflection enum layout and kind" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\enum Color {
+        \\    red
+        \\    green
+        \\    blue
+        \\}
+        \\
+        \\const SZ: usize = comptime {
+        \\    @sizeOf(Color)
+        \\};
+        \\const AL: usize = comptime {
+        \\    @alignOf(Color)
+        \\};
+        \\const K: i32 = comptime {
+        \\    @typeKind(Color)
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(SZ as i64);
+        \\    @print_i(AL as i64);
+        \\    @print_i(K as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expectEqual(@as(i128, 4), comptimeConstInt(&prog, &file, "SZ"));
+    try testing.expectEqual(@as(i128, 4), comptimeConstInt(&prog, &file, "AL"));
+    try testing.expectEqual(@as(i128, 6), comptimeConstInt(&prog, &file, "K"));
+}
+
+test "positive: comptime reflection nested struct layout" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\struct Inner {
+        \\    v: i32
+        \\}
+        \\
+        \\struct Outer {
+        \\    a: i32
+        \\    b: Inner
+        \\}
+        \\
+        \\const SZ: usize = comptime {
+        \\    @sizeOf(Outer)
+        \\};
+        \\const AL: usize = comptime {
+        \\    @alignOf(Outer)
+        \\};
+        \\const FC: usize = comptime {
+        \\    @fieldCount(Outer)
+        \\};
+        \\const K: i32 = comptime {
+        \\    @typeKind(Outer)
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\    @print_i(SZ as i64);
+        \\    @print_i(AL as i64);
+        \\    @print_i(FC as i64);
+        \\    @print_i(K as i64);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expectEqual(@as(i128, 8), comptimeConstInt(&prog, &file, "SZ"));
+    try testing.expectEqual(@as(i128, 4), comptimeConstInt(&prog, &file, "AL"));
+    try testing.expectEqual(@as(i128, 2), comptimeConstInt(&prog, &file, "FC"));
+    try testing.expectEqual(@as(i128, 5), comptimeConstInt(&prog, &file, "K"));
+}
+
+test "positive: comptime reflection scalar layout and kind table" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const B_SZ: usize = comptime {
+        \\    @sizeOf(bool)
+        \\};
+        \\const B_AL: usize = comptime {
+        \\    @alignOf(bool)
+        \\};
+        \\const B_K: i32 = comptime {
+        \\    @typeKind(bool)
+        \\};
+        \\const I8_SZ: usize = comptime {
+        \\    @sizeOf(i8)
+        \\};
+        \\const U16_SZ: usize = comptime {
+        \\    @sizeOf(u16)
+        \\};
+        \\const I32_SZ: usize = comptime {
+        \\    @sizeOf(i32)
+        \\};
+        \\const I64_SZ: usize = comptime {
+        \\    @sizeOf(i64)
+        \\};
+        \\const F64_SZ: usize = comptime {
+        \\    @sizeOf(f64)
+        \\};
+        \\const F64_AL: usize = comptime {
+        \\    @alignOf(f64)
+        \\};
+        \\const F64_K: i32 = comptime {
+        \\    @typeKind(f64)
+        \\};
+        \\const STR_SZ: usize = comptime {
+        \\    @sizeOf(str)
+        \\};
+        \\const STR_AL: usize = comptime {
+        \\    @alignOf(str)
+        \\};
+        \\const STR_K: i32 = comptime {
+        \\    @typeKind(str)
+        \\};
+        \\const PTR_SZ: usize = comptime {
+        \\    @sizeOf(*i32)
+        \\};
+        \\const PTR_AL: usize = comptime {
+        \\    @alignOf(*i32)
+        \\};
+        \\const PTR_K: i32 = comptime {
+        \\    @typeKind(*i32)
+        \\};
+        \\const INT_K: i32 = comptime {
+        \\    @typeKind(i32)
+        \\};
+        \\const CH_K: i32 = comptime {
+        \\    @typeKind(char)
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    try testing.expectEqual(@as(i128, 1), comptimeConstInt(&prog, &file, "B_SZ"));
+    try testing.expectEqual(@as(i128, 1), comptimeConstInt(&prog, &file, "B_AL"));
+    try testing.expectEqual(@as(i128, 2), comptimeConstInt(&prog, &file, "B_K"));
+    try testing.expectEqual(@as(i128, 1), comptimeConstInt(&prog, &file, "I8_SZ"));
+    try testing.expectEqual(@as(i128, 2), comptimeConstInt(&prog, &file, "U16_SZ"));
+    try testing.expectEqual(@as(i128, 4), comptimeConstInt(&prog, &file, "I32_SZ"));
+    try testing.expectEqual(@as(i128, 8), comptimeConstInt(&prog, &file, "I64_SZ"));
+    try testing.expectEqual(@as(i128, 8), comptimeConstInt(&prog, &file, "F64_SZ"));
+    try testing.expectEqual(@as(i128, 8), comptimeConstInt(&prog, &file, "F64_AL"));
+    try testing.expectEqual(@as(i128, 1), comptimeConstInt(&prog, &file, "F64_K"));
+    try testing.expectEqual(@as(i128, 16), comptimeConstInt(&prog, &file, "STR_SZ"));
+    try testing.expectEqual(@as(i128, 8), comptimeConstInt(&prog, &file, "STR_AL"));
+    try testing.expectEqual(@as(i128, 4), comptimeConstInt(&prog, &file, "STR_K"));
+    try testing.expectEqual(@as(i128, 8), comptimeConstInt(&prog, &file, "PTR_SZ"));
+    try testing.expectEqual(@as(i128, 8), comptimeConstInt(&prog, &file, "PTR_AL"));
+    try testing.expectEqual(@as(i128, 8), comptimeConstInt(&prog, &file, "PTR_K"));
+    try testing.expectEqual(@as(i128, 0), comptimeConstInt(&prog, &file, "INT_K"));
+    try testing.expectEqual(@as(i128, 3), comptimeConstInt(&prog, &file, "CH_K"));
+}
+
+test "E0512 comptime reflection layout unsupported type" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const X: usize = comptime {
+        \\    @sizeOf(void)
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0512", 1);
+    try expectDiagContains(&diags, "E0512", "layout is not supported");
+}
+
+test "E0512 comptime reflection missing type argument" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const X: usize = comptime {
+        \\    @fieldCount(1)
+        \\};
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0512", 1);
+    try expectDiagContains(&diags, "E0512", "requires a type argument");
 }

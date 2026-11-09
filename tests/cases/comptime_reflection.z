@@ -1,0 +1,37 @@
+module main;
+import std.io;
+struct Point {
+    x: i32
+    y: i32
+}
+struct Pair {
+    a: Point
+    b: i64
+}
+const SZ: usize = comptime {
+    @sizeOf(Pair)
+};
+const AL: usize = comptime {
+    @alignOf(Pair)
+};
+const FC: usize = comptime {
+    @fieldCount(Pair)
+};
+const TK: i32 = comptime {
+    @typeKind(Pair)
+};
+fn main() -> i32 {
+    io.print("SZ=");
+    io.print_int(SZ as i64);
+    io.println("");
+    io.print("AL=");
+    io.print_int(AL as i64);
+    io.println("");
+    io.print("FC=");
+    io.print_int(FC as i64);
+    io.println("");
+    io.print("TK=");
+    io.print_int(TK as i64);
+    io.println("");
+    return 0;
+}

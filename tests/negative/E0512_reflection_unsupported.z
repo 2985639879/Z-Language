@@ -1,0 +1,8 @@
+module main;
+
+fn main() -> i32 {
+    let x: usize = comptime {
+        @sizeOf(void)
+    };
+    return x as i32;
+}

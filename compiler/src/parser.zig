@@ -77,10 +77,12 @@
 //!    (`Buf<i32, 4>`, turbofish `make<4>()`, explicit init) become
 //!    `TypeRef.int_lit`; `[N]T` with an identifier length becomes
 //!    `TypeRef.array_param{ name, elem }` (numeric `[4]T` stays `TypeRef.array`).
-//!  * `@sizeOf(T)` fills `Expr.builtin.type_arg`: the parenthesised token
-//!    sequence is first tried as a `TypeRef`; if that fails (or does not end at
-//!    `)`) the parser silently backtracks and parses a normal expression
-//!    argument, keeping `@sizeOf(expr)` working (RFC-0007 compat fallback).
+//!  * Type-first builtins (RFC-0007 / M3-33): `@sizeOf(T)`, `@alignOf(T)`,
+//!    `@fieldCount(T)` and `@typeKind(T)` fill `Expr.builtin.type_arg`. The
+//!    parenthesised token sequence is first tried as a `TypeRef`; if that fails
+//!    (or does not end at `)`) the parser silently backtracks and parses a
+//!    normal expression argument, keeping the expression forms working
+//!    (compat fallback). All other builtins still parse expression arguments.
 //!  * `Set!T` → `ast.TypeRef.error_set_union{ .set = "Set", .payload = T }`
 //!    (RFC-0002). The prefix `!T` form stays `TypeRef.error_union`.
 //!  * RFC-0003 (M3-11) error payloads: `error E { variant: Type }` parses the
@@ -259,6 +261,17 @@ fn assignOpOf(t: token.Token) ?ast.AssignOp {
 
 fn visOf(pub_: bool) ast.Visibility {
     return if (pub_) .public else .private;
+}
+
+/// Builtins whose sole argument is a **type** and is parsed type-first into
+/// `Expr.builtin.type_arg` (RFC-0007 `@sizeOf`; M3-33 adds the comptime
+/// reflection primitives). On failure the parser silently falls back to an
+/// ordinary expression argument, so runtime/old spellings keep working.
+fn builtinTakesTypeArg(name: []const u8) bool {
+    return std.mem.eql(u8, name, "@sizeOf") or
+        std.mem.eql(u8, name, "@alignOf") or
+        std.mem.eql(u8, name, "@fieldCount") or
+        std.mem.eql(u8, name, "@typeKind");
 }
 
 /// True for top-level declarations that must be terminated by `;`.
@@ -2243,10 +2256,11 @@ const Parser = struct {
             try self.errf("E0104", spanOf(self.cur()), "expected '(' after builtin name '{s}', found '{s}'", .{ name, describe(self.cur()) });
             return error.ParseError;
         }
-        // `@sizeOf(Type)` (RFC-0007): prefer a TypeRef argument. On success the
-        // builtin carries `type_arg`; otherwise we silently backtrack and parse
-        // a normal expression argument, keeping `@sizeOf(expr)` compatible.
-        if (std.mem.eql(u8, name, "@sizeOf")) {
+        // Type-first builtins (`@sizeOf` since RFC-0007; `@alignOf`,
+        // `@fieldCount`, `@typeKind` since M3-33): prefer a TypeRef argument.
+        // On success the builtin carries `type_arg`; otherwise we silently
+        // backtrack and parse a normal expression argument (compat fallback).
+        if (builtinTakesTypeArg(name)) {
             const cp = self.checkpoint();
             {
                 const old = self.nl_trivia;
@@ -5555,4 +5569,118 @@ test "parser: M3.22 bad untyped array literals recover with E0104" {
         }
         try testing.expect(saw_e0104);
     }
+}
+
+// ---------------------------------------------------------------------------
+// M3-33 comptime reflection builtins with type arguments
+// ---------------------------------------------------------------------------
+
+test "parser: M3.33 @alignOf/@fieldCount/@typeKind parse type arguments" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let a = @alignOf(Point);
+        \\    let b = @fieldCount(Point);
+        \\    let c = @typeKind(Point);
+        \\    let d = @alignOf([4]u8);
+        \\    let e = @fieldCount(dyn Shape);
+        \\    let g = @typeKind(?i32);
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const body = firstFn(file).body.?;
+
+    const a = body.stmts[0].let_decl.init.?;
+    try testing.expect(a.* == .builtin);
+    try testing.expectEqualStrings("@alignOf", a.builtin.name);
+    try testing.expect(a.builtin.type_arg != null);
+    try testing.expectEqualStrings("Point", a.builtin.type_arg.?.named.name);
+    try testing.expectEqual(@as(usize, 0), a.builtin.args.len);
+
+    const b = body.stmts[1].let_decl.init.?;
+    try testing.expect(b.* == .builtin and b.builtin.type_arg != null);
+    try testing.expectEqualStrings("@fieldCount", b.builtin.name);
+    try testing.expectEqualStrings("Point", b.builtin.type_arg.?.named.name);
+
+    const c = body.stmts[2].let_decl.init.?;
+    try testing.expect(c.* == .builtin and c.builtin.type_arg != null);
+    try testing.expectEqualStrings("@typeKind", c.builtin.name);
+    try testing.expectEqualStrings("Point", c.builtin.type_arg.?.named.name);
+
+    // Composite type arguments are handled by the ordinary type parser.
+    const d = body.stmts[3].let_decl.init.?;
+    try testing.expect(d.builtin.type_arg.?.* == .array);
+    try testing.expectEqual(@as(u64, 4), d.builtin.type_arg.?.array.len);
+    const e = body.stmts[4].let_decl.init.?;
+    try testing.expectEqualStrings("dyn Shape", e.builtin.type_arg.?.named.name);
+    const g = body.stmts[5].let_decl.init.?;
+    try testing.expect(g.builtin.type_arg.?.* == .optional);
+}
+
+test "parser: M3.33 reflection builtins fall back to expression arguments" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f() -> void {
+        \\    let a = @alignOf(1 + 1);
+        \\    let b = @fieldCount(get_n());
+        \\    let c = @typeKind("x");
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const body = firstFn(file).body.?;
+
+    const a = body.stmts[0].let_decl.init.?;
+    try testing.expect(a.* == .builtin and a.builtin.type_arg == null);
+    try testing.expectEqual(@as(usize, 1), a.builtin.args.len);
+    try testing.expect(a.builtin.args[0].* == .binary);
+
+    const b = body.stmts[1].let_decl.init.?;
+    try testing.expect(b.* == .builtin and b.builtin.type_arg == null);
+    try testing.expect(b.builtin.args[0].* == .call);
+
+    const c = body.stmts[2].let_decl.init.?;
+    try testing.expect(c.* == .builtin and c.builtin.type_arg == null);
+    try testing.expect(c.builtin.args[0].* == .string_lit);
+}
+
+test "parser: M3.33 @sizeOf and other builtins unchanged" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var bag = diag.DiagBag.init(arena.allocator());
+    const src =
+        \\fn f(xs: []i32) -> void {
+        \\    let s = @sizeOf(Point);
+        \\    let e = @sizeOf(1 + 2);
+        \\    let l = @len(xs);
+        \\    let p = @print("hi");
+        \\    return;
+        \\}
+    ;
+    const file = try parseFile(arena.allocator(), src, &bag);
+    try testing.expectEqual(@as(usize, 0), bag.error_count);
+    const body = firstFn(file).body.?;
+
+    // @sizeOf keeps its type-first behaviour...
+    const s = body.stmts[0].let_decl.init.?;
+    try testing.expect(s.* == .builtin and s.builtin.type_arg != null);
+    try testing.expectEqualStrings("Point", s.builtin.type_arg.?.named.name);
+    // ... and its expression fallback.
+    const e = body.stmts[1].let_decl.init.?;
+    try testing.expect(e.builtin.type_arg == null and e.builtin.args.len == 1);
+    // Other builtins still take expression arguments.
+    const l = body.stmts[2].let_decl.init.?;
+    try testing.expectEqualStrings("@len", l.builtin.name);
+    try testing.expect(l.builtin.type_arg == null and l.builtin.args.len == 1);
+    try testing.expect(l.builtin.args[0].* == .ident);
+    const p = body.stmts[3].let_decl.init.?;
+    try testing.expectEqualStrings("@print", p.builtin.name);
+    try testing.expect(p.builtin.type_arg == null and p.builtin.args.len == 1);
 }

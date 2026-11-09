@@ -1,0 +1,8 @@
+module main;
+
+fn main() -> i32 {
+    let x: usize = comptime {
+        @fieldCount(1)
+    };
+    return x as i32;
+}
