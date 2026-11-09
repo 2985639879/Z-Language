@@ -309,6 +309,79 @@ fn otlp_put_attrs(out: *mut u8, cap: usize, p0: usize, pt: *mut OtlpPoint) -> us
     return p;
 }
 
+struct OtlpExemplar {
+    trace_id: str
+    span_id: str
+    value: i64
+    ts_ns: i64
+}
+
+fn otlp_make_ex_needle(name: str) -> str {
+    let raw = @alloc(128) catch |e| {
+        return "";
+    };
+    var p: *mut u8 = raw as *mut u8;
+    var pos: usize = 0;
+    let a = "# exemplar ";
+    var i: usize = 0;
+    while (i < @len(a)) {
+        *(p + pos) = a[i];
+        pos += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < @len(name) and pos < 127) {
+        *(p + pos) = name[i];
+        pos += 1;
+        i += 1;
+    }
+    let b = "{trace_id=\"";
+    i = 0;
+    while (i < @len(b) and pos < 127) {
+        *(p + pos) = b[i];
+        pos += 1;
+        i += 1;
+    }
+    return obs_rt.zrt_str_make(p, pos);
+}
+
+fn otlp_parse_exemplar(s: str, at: usize) -> OtlpExemplar {
+    var ex = OtlpExemplar { trace_id: "", span_id: "", value: 0, ts_ns: 0 };
+    var pos = at;
+    // at 指向 "# exemplar name{trace_id=\"" 之后由调用方给出 trace 起始
+    var end = otlp_find_ch(s, 34, pos);
+    ex.trace_id = s[pos..end];
+    pos = end + 1;
+    let sp = otlp_find(s, "span_id=\"", pos);
+    if (sp >= @len(s)) {
+        return ex;
+    }
+    pos = sp + 9;
+    end = otlp_find_ch(s, 34, pos);
+    ex.span_id = s[pos..end];
+    pos = end + 1;
+    let vp = otlp_find(s, "value=\"", pos);
+    if (vp >= @len(s)) {
+        return ex;
+    }
+    pos = vp + 7;
+    end = otlp_find_ch(s, 34, pos);
+    ex.value = otlp_parse_i64(s, pos);
+    pos = end + 1;
+    // 找到 "} " 后的 ts（十进制直到换行）
+    let ts = otlp_find(s, "} ", pos);
+    if (ts < @len(s)) {
+        var q = ts + 2;
+        var v: i64 = 0;
+        while (q < @len(s) and s[q] >= 48 and s[q] <= 57) {
+            v = v * 10 + ((s[q] as i64) - 48);
+            q += 1;
+        }
+        ex.ts_ns = v;
+    }
+    return ex;
+}
+
 /// 把 metrics 渲染视图转换为 OTLP JSON；返回写入 `out` 的逻辑字节数（> cap 返回 too_large）。
 pub fn otlp_build_json(service: str, met: &mut Metrics, out: *mut u8, cap: usize) -> OtlpError!usize {
     var txt = met.render();
@@ -396,7 +469,7 @@ pub fn otlp_build_json(service: str, met: &mut Metrics, out: *mut u8, cap: usize
             let iat = otlp_find(s, infneedle, hpos);
             var total: i64 = 0;
             if (iat < @len(s)) {
-                let q = otlp_find(s, "\"} ", iat + @len(infneedle));
+                let q = otlp_find(s, "\"} ", iat + @len(infneedle) - 1);
                 if (q < @len(s)) {
                     total = otlp_parse_i64(s, q + 3);
                 }
@@ -442,6 +515,32 @@ pub fn otlp_build_json(service: str, met: &mut Metrics, out: *mut u8, cap: usize
             p = otlp_put_str(out, cap, p,
                 "],\"explicitBounds\":[\"1000\",\"5000\",\"10000\",\"50000\",\"100000\",\"500000\",\"1000000\",\"5000000\"]");
             p = otlp_put_attrs(out, cap, p, ((&mut hpt) as *mut OtlpPoint));
+            // exemplars（若有）：从文本注释解析 trace/span/value/ts。
+            let exneedle = otlp_make_ex_needle(name);
+            var exat = otlp_find(s, exneedle, hpos);
+            var ex_count: usize = 0;
+            while (exat < @len(s) and ex_count < 4) {
+                let ex = otlp_parse_exemplar(s, exat + @len(exneedle));
+                if (ex_count == 0) {
+                    p = otlp_put_str(out, cap, p, ",\"exemplars\":[");
+                } else {
+                    p = otlp_put_byte(out, cap, p, 44);
+                }
+                p = otlp_put_str(out, cap, p, "{\"asInt\":\"");
+                p = otlp_put_i64(out, cap, p, ex.value);
+                p = otlp_put_str(out, cap, p, "\",\"timeUnixNano\":\"");
+                p = otlp_put_i64(out, cap, p, ex.ts_ns);
+                p = otlp_put_str(out, cap, p, "\",\"traceId\":\"");
+                p = otlp_put_escaped(out, cap, p, ex.trace_id);
+                p = otlp_put_str(out, cap, p, "\",\"spanId\":\"");
+                p = otlp_put_escaped(out, cap, p, ex.span_id);
+                p = otlp_put_str(out, cap, p, "\"}");
+                ex_count += 1;
+                exat = otlp_find(s, exneedle, exat + @len(exneedle));
+            }
+            if (ex_count > 0) {
+                p = otlp_put_str(out, cap, p, "]");
+            }
             p = otlp_put_str(out, cap, p, ",\"timeUnixNano\":\"0\"}]}}");
             pos = hpos;
         } else if (text.eql(kind, "gauge")) {
@@ -3557,6 +3656,76 @@ fn test_otlp_metrics_no_label_compat() -> !void {
     }
     // 无 label 的 dataPoint 不应带 attributes（resource.attributes 除外）。
     if (text.find(body, "\"asInt\":\"5\",\"attributes\"")) |_| {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    @free(raw, 8192);
+    return;
+}
+
+#[test]
+fn test_otlp_metrics_exemplars() -> !void {
+    var m = metrics_new();
+    m.histogram_observe_exemplar("dur_ex", 1500, "00112233445566778899aabbccddeeff",
+        "0102030405060708");
+    let raw = @alloc(8192) catch |e| {
+        return error.otlp_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = otlp_build_json("svc-ex", (&mut m), out, 8192) catch |e| {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    };
+    let body = obs_rt.zrt_str_make(out, n);
+    if (text.find(body, "\"exemplars\":[")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"traceId\":\"00112233445566778899aabbccddeeff\"")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"spanId\":\"0102030405060708\"")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"asInt\":\"1500\"")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    // exemplar 注释不得污染 histogram 的 count/sum/buckets。
+    if (text.find(body, "\"count\":\"1\",\"sum\":\"1500\"")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    @free(raw, 8192);
+    return;
+}
+
+#[test]
+fn test_otlp_metrics_no_exemplars_compat() -> !void {
+    var m = metrics_new();
+    m.histogram_observe("plain_dur", 1500);
+    let raw = @alloc(8192) catch |e| {
+        return error.otlp_test_failed;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let n = otlp_build_json("svc-plain", (&mut m), out, 8192) catch |e| {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    };
+    let body = obs_rt.zrt_str_make(out, n);
+    if (text.find(body, "\"histogram\"")) |_| {
+    } else {
+        @free(raw, 8192);
+        return error.otlp_test_failed;
+    }
+    if (text.find(body, "\"exemplars\"")) |_| {
         @free(raw, 8192);
         return error.otlp_test_failed;
     }

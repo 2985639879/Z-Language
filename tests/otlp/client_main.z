@@ -107,6 +107,9 @@ fn main() -> !void {
         MetricLabel { key: "path", value: "/x" },
     };
     lm.counter_add_labels("http_requests_labels_multi", (&mut mlbl[0]) as *mut MetricLabel, 2, 4);
+    lm.histogram_observe_exemplar("http_dur_ex", 1500, "00112233445566778899aabbccddeeff",
+        "0102030405060708");
+    lm.histogram_observe("http_dur_noex", 1500);
     let mjn = otlp_build_json("z-m2-26", (&mut lm), buf, 16384) catch |e| {
         io.println("metrics_json_failed");
         @free(raw, 16384);
@@ -119,6 +122,14 @@ fn main() -> !void {
     io.newline();
     io.print("metrics_labels_multi=");
     io.print_bool(has(mjs, "\"key\":\"path\",\"value\":{\"stringValue\":\"/x\"}"));
+    io.newline();
+    io.print("metrics_exemplars=");
+    io.print_bool(has(mjs, "\"exemplars\":[") and has(mjs,
+        "\"traceId\":\"00112233445566778899aabbccddeeff\"") and has(mjs,
+        "\"spanId\":\"0102030405060708\"") and has(mjs, "\"asInt\":\"1500\""));
+    io.newline();
+    io.print("metrics_no_exemplars=");
+    io.print_bool(has(mjs, "\"name\":\"http_dur_noex\"") and has(mjs, "\"exemplars\""));
     io.newline();
     let mst = otlp_export_metrics("127.0.0.1", stub_port, "z-m2-26", (&mut lm), buf, 16384) catch |e| {
         io.println("metrics_export_error");

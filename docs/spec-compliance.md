@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-31）
+# 规范 ↔ 实现对照矩阵（M3-32）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-31**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-32**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -19,7 +19,7 @@
 
 | 验收项 | 命令 | 结果 |
 |---|---|---|
-| 编译器单测 | `zig build test` | **1637 项**，exit 0（19 个 test binary） |
+| 编译器单测 | `zig build test` | **1645 项**，exit 0（19 个 test binary） |
 | 正向端到端 | `sh tests/run.sh` | **37/37**，stdout 与 `.expected` 逐字节一致 |
 | 负向端到端 | `sh tests/run.sh` | **63/63**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
@@ -864,7 +864,7 @@
 - 模板自动上下文：`template_render_auto(_vars)` HTML 状态机（TEXT/ATTR/SCRIPT/STYLE）自动选择
   HTML/attr/JS/CSS 转义；显式过滤器优先、raw 保持；template 21（+7）；security **12/12**；
   stdlib_extra **93/93**；run.sh **37/37 + 63/63**。
-- 门禁：单测 **1637**、fmt **222 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
+- 门禁：单测 **1645**、fmt **222 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
   lint 47 文件 0 error/23 warning。
 - 限制：聚合仅顶层 flat ≤16B/无 drop；自动上下文非完整 HTML 解析器/无嵌套模板/JS-CSS 假定字符串上下文。
 
@@ -903,3 +903,15 @@
   code_size PASS、lint 47 文件 0 error/23 warning。
 - 限制：headless（无真实窗口/X11/Windows）；ASCII 字体；简单布局；Node 不释放；全 framebuffer 扫描
   曾触发 headless 崩溃（e2e 缩至 label 区域）。
+
+## 附 60：M3-32（2026-11-08）— histogram exemplars + 注册表私有认证（RFC-0049）
+
+- exemplars：histogram 每序列 ≤4 环（trace_id/span_id/value/ts）；API `histogram_observe_exemplar`
+  (+labeled/labels) + 单例版；文本 `# exemplar ...`；OTLP `exemplars:[{asInt,timeUnixNano,traceId,
+  spanId}]`（无 exemplar 不输出，旧版兼容）；修复 +Inf bucket 与 exemplar 注释冲突；metrics 12（+4）、
+  otlp 10（+2）、tests/otlp **24/24 ×3**。
+- registry auth：token 优先级 `--token` > `Z_PKG_TOKEN` > `z.pkg [registry] token_env`；写操作缺 token
+  exit2 明确错误；读可匿名；`--no-auth`（写操作拒绝）；token ≤512B/无 CRLF 校验；Authorization
+  Bearer；pkg 33（+4）、tests/registry **30/30**。
+- 门禁：run.sh **37/37 + 63/63**、fmt **222 文件**、docs_check PASS、coverage gate PASS、
+  code_size PASS、lint 47 文件 0 error/23 warning。

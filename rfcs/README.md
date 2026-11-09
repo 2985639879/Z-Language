@@ -59,6 +59,7 @@
 | [0046](rfc-0046-http2-h2c.md) | HTTP/2 h2c 最小服务端 + 客户端 | 已实现（最小子集） | M3-29 |
 | [0047](rfc-0047-http2-hpack-full.md) | HTTP/2 HPACK Huffman/动态表 + CONTINUATION + 流控 | 已实现（解码完整） | M3-30 |
 | [0048](rfc-0048-ui-runtime-headless.md) | headless UI 运行时 + std.gui + .zui 构建器 | 已实现（headless） | M3-31 |
+| [0049](rfc-0049-exemplars-registry-auth.md) | histogram exemplars + 注册表私有认证 | 已实现（静态 Bearer） | M3-32 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。

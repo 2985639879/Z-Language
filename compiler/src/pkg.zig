@@ -18,12 +18,12 @@
 //!     GET  <registry>/packages/<name>/<version> -> package document
 //!     PUT  <registry>/packages/<name>/<version> <- package document (Bearer token)
 //!   commands
-//!     z pkg publish --registry URL --token TOKEN [--key FILE]
-//!     z pkg add --registry URL <name>[@ver] [--version req] [--token T] [--trust-key HEX]
-//!     z pkg update [--token T] [--trust-key HEX]   (re-resolves registry deps)
+//!     z pkg publish --registry URL [--token T|--no-auth] [--key FILE]
+//!     z pkg add --registry URL <name>[@ver] [--version req] [--token T|--no-auth] [--trust-key HEX]
+//!     z pkg update [--token T|--no-auth] [--trust-key HEX]   (re-resolves registry deps)
 //!     z pkg keygen [--out DIR]                     (ed25519 seed 0600 + hex pubkey)
-//!     z pkg yank --registry URL --token T <name>[@ver] [--undo]
-//!     z pkg deprecate --registry URL --token T <name>[@ver] --message TEXT
+//!     z pkg yank --registry URL [--token T|--no-auth] <name>[@ver] [--undo]
+//!     z pkg deprecate --registry URL [--token T|--no-auth] <name>[@ver] --message TEXT
 //!   package document
 //!     { "name", "version", "edition", "manifest",
 //!       "files": [ {"path","sha256","content_b64"} ],
@@ -46,6 +46,14 @@
 //!     versions are usable; their message + yanked state are cached in
 //!     `.z-registry.json` and shown as warnings by `list`/`audit` (never a
 //!     verify failure).
+//!   M3-32 private registry auth
+//!     token sources (highest wins): `--token` > env `Z_PKG_TOKEN` >
+//!     `z.pkg [registry] token_env` (value is an env var name);
+//!     write operations (publish/yank/deprecate) require a token, reads may be
+//!     anonymous; `--no-auth` forces anonymous reads (and is a clear error on
+//!     writes). Tokens are validated (non-empty, <= 512 bytes, no CR/LF to
+//!     prevent header injection) before `Authorization: Bearer <token>` is
+//!     emitted.
 //!   bounds: 10s HTTP timeout, 16 MiB response/file/package payload,
 //!     4096 files, path traversal rejected; http:// only (https => M3 error).
 //!
@@ -284,11 +292,18 @@ pub const CompilerOptions = struct {
     monomorph_budget: ?u32 = null,
 };
 
+/// `[registry]` manifest table (M3-32 private registry auth).
+pub const RegistryConfig = struct {
+    /// Environment variable name holding the registry bearer token.
+    token_env: ?[]const u8 = null,
+};
+
 pub const Manifest = struct {
     package: PackageInfo = .{},
     dependencies: []const Dependency = &.{},
     zig_dependencies: []const ZigDependency = &.{},
     compiler: CompilerOptions = .{},
+    registry: RegistryConfig = .{},
     /// Trusted ed25519 public keys (hex) for registry signature verification.
     trust_keys: []const []const u8 = &.{},
 };
@@ -500,13 +515,14 @@ fn findField(fields: []const InlineField, key: []const u8) ?[]const u8 {
 // Manifest parsing / validation
 // ===========================================================================
 
-const Section = enum { none, package, dependencies, zig_dependencies, compiler, trust, unknown };
+const Section = enum { none, package, dependencies, zig_dependencies, compiler, registry, trust, unknown };
 
 fn parseSection(name: []const u8) Section {
     if (std.mem.eql(u8, name, "package")) return .package;
     if (std.mem.eql(u8, name, "dependencies")) return .dependencies;
     if (std.mem.eql(u8, name, "zig-dependencies")) return .zig_dependencies;
     if (std.mem.eql(u8, name, "compiler")) return .compiler;
+    if (std.mem.eql(u8, name, "registry")) return .registry;
     if (std.mem.eql(u8, name, "trust")) return .trust;
     return .unknown;
 }
@@ -516,6 +532,7 @@ fn parseManifest(self: *Ctx, text: []const u8) !Manifest {
     var deps = std.ArrayList(Dependency).init(self.alloc);
     var zig_deps = std.ArrayList(ZigDependency).init(self.alloc);
     var compiler = CompilerOptions{};
+    var registry_cfg = RegistryConfig{};
     var trust_keys = std.ArrayList([]const u8).init(self.alloc);
     var section: Section = .none;
     var line_no: u32 = 0;
@@ -644,6 +661,19 @@ fn parseManifest(self: *Ctx, text: []const u8) !Manifest {
                         return self.fail("z.pkg:{d}: `compiler.monomorph_budget` must be a non-negative integer", .{line_no});
                 }
             },
+            .registry => {
+                if (std.mem.eql(u8, key, "token_env")) {
+                    const name = parseTomlString(self.alloc, val) catch
+                        return self.fail("z.pkg:{d}: `registry.token_env` must be a string", .{line_no});
+                    if (name.len == 0) return self.fail("z.pkg:{d}: `registry.token_env` is empty", .{line_no});
+                    for (name) |c| {
+                        if (!((c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_')) {
+                            return self.fail("z.pkg:{d}: `registry.token_env` must be an environment variable name", .{line_no});
+                        }
+                    }
+                    registry_cfg.token_env = name;
+                }
+            },
             .none => return self.fail("z.pkg:{d}: `{s}` appears before any table header", .{ line_no, key }),
             .unknown => {},
         }
@@ -663,6 +693,7 @@ fn parseManifest(self: *Ctx, text: []const u8) !Manifest {
         .dependencies = try deps.toOwnedSlice(),
         .zig_dependencies = try zig_deps.toOwnedSlice(),
         .compiler = compiler,
+        .registry = registry_cfg,
         .trust_keys = try trust_keys.toOwnedSlice(),
     };
 }
@@ -1853,6 +1884,108 @@ fn parseHttpUrl(self: *Ctx, url: []const u8) !struct { host: []const u8, port: u
     return .{ .host = host, .port = port, .path = if (base_path.len == 0) "/" else base_path };
 }
 
+// ---------------------------------------------------------------------------
+// M3-32 registry auth: token sources, validation, Authorization header
+// ---------------------------------------------------------------------------
+
+pub const TokenValidationError = error{
+    TokenEmpty,
+    TokenTooLong,
+    TokenHasControlChars,
+};
+
+/// Token must be non-empty, <= 512 bytes, and must not contain CR/LF (header
+/// injection). This is enforced before any Authorization header is emitted.
+pub fn validateRegistryToken(token: []const u8) TokenValidationError!void {
+    if (token.len == 0) return error.TokenEmpty;
+    if (token.len > 512) return error.TokenTooLong;
+    if (std.mem.indexOfAny(u8, token, "\r\n") != null) return error.TokenHasControlChars;
+}
+
+fn tokenValidationMessage(e: TokenValidationError) []const u8 {
+    return switch (e) {
+        error.TokenEmpty => "package registry token is empty",
+        error.TokenTooLong => "package registry token is too long (max 512 bytes)",
+        error.TokenHasControlChars => "package registry token must not contain CR/LF (header injection)",
+    };
+}
+
+/// Priority: CLI `--token` > env `Z_PKG_TOKEN` > `z.pkg [registry] token_env`
+/// (whose value is the env var name, already resolved by the caller). Empty
+/// values fall through to the next source. `--no-auth` is handled by callers.
+pub fn resolveRegistryTokenSources(
+    cli: ?[]const u8,
+    env: ?[]const u8,
+    manifest_env_name: ?[]const u8,
+    manifest_env_value: ?[]const u8,
+) ?[]const u8 {
+    if (cli) |t| return t;
+    if (env) |t| {
+        if (t.len != 0) return t;
+    }
+    if (manifest_env_name) |name| {
+        if (name.len != 0) {
+            if (manifest_env_value) |t| {
+                if (t.len != 0) return t;
+            }
+        }
+    }
+    return null;
+}
+
+fn envValue(self: *Ctx, name: []const u8) ?[]const u8 {
+    if (name.len == 0) return null;
+    return std.process.getEnvVarOwned(self.alloc, name) catch null;
+}
+
+/// Read `[registry] token_env` from the project manifest (absent root/invalid
+/// manifest => no manifest token source).
+fn manifestTokenEnv(self: *Ctx, root: ?[]const u8) ?[]const u8 {
+    const project_root = root orelse return null;
+    const manifest = readManifestDir(self, project_root) catch return null;
+    return manifest.registry.token_env;
+}
+
+/// Resolve a token for a registry operation. `required` is true for writes
+/// (publish/yank/deprecate); reads may remain anonymous.
+fn tokenFor(self: *Ctx, cli_token: ?[]const u8, no_auth: bool, root: ?[]const u8, required: bool) !?[]const u8 {
+    if (no_auth) {
+        if (required) {
+            return self.usageFail("registry write operation requires a token; `--no-auth` is only for anonymous reads", .{});
+        }
+        return null;
+    }
+    const env_token = std.process.getEnvVarOwned(self.alloc, "Z_PKG_TOKEN") catch null;
+    const token_env_name = manifestTokenEnv(self, root);
+    const token_env_value = if (token_env_name) |n| envValue(self, n) else null;
+    const picked = resolveRegistryTokenSources(cli_token, env_token, token_env_name, token_env_value);
+    if (picked) |t| {
+        validateRegistryToken(t) catch |e| {
+            return self.usageFail("{s}", .{tokenValidationMessage(e)});
+        };
+        return t;
+    }
+    if (required) {
+        return self.usageFail("registry write operation requires a token (--token, Z_PKG_TOKEN, or z.pkg [registry] token_env)", .{});
+    }
+    return null;
+}
+
+fn requiredToken(self: *Ctx, cli_token: ?[]const u8, no_auth: bool, root: ?[]const u8) ![]const u8 {
+    const token = try tokenFor(self, cli_token, no_auth, root, true);
+    return token orelse self.usageFail("registry write operation requires a token", .{});
+}
+
+/// Append `Authorization: Bearer <token>\r\n`, validating the token first.
+/// (The error set includes writer errors; callers that need the specific token
+/// validation message should validate first.)
+fn appendAuthorizationHeader(writer: anytype, token: []const u8) !void {
+    try validateRegistryToken(token);
+    try writer.writeAll("Authorization: Bearer ");
+    try writer.writeAll(token);
+    try writer.writeAll("\r\n");
+}
+
 fn httpRequest(self: *Ctx, method: []const u8, url: []const u8, token: ?[]const u8, body: ?[]const u8) anyerror!HttpResponse {
     const parsed = try parseHttpUrl(self, url);
     var stream = std.net.tcpConnectToHost(self.alloc, parsed.host, parsed.port) catch
@@ -1865,7 +1998,12 @@ fn httpRequest(self: *Ctx, method: []const u8, url: []const u8, token: ?[]const 
     if (parsed.port != 80) try req.writer().print(":{d}", .{parsed.port});
     try req.writer().print("\r\nAccept: application/json\r\n", .{});
     if (token) |t| {
-        if (t.len != 0) try req.writer().print("Authorization: Bearer {s}\r\n", .{t});
+        if (t.len != 0) {
+            validateRegistryToken(t) catch |e| {
+                return self.fail("{s}", .{tokenValidationMessage(e)});
+            };
+            try req.writer().print("Authorization: Bearer {s}\r\n", .{t});
+        }
     }
     if (body) |b| {
         try req.writer().print("Content-Type: application/json\r\nContent-Length: {d}\r\n", .{b.len});
@@ -2404,16 +2542,16 @@ fn printUsage(self: *Ctx) !void {
         \\
         \\COMMANDS:
         \\    add <path> [--name N] [--version V]  add/update a path dependency
-        \\    add --registry URL <name>[@ver] [--version req] [--token T] [--trust-key HEX]
+        \\    add --registry URL <name>[@ver] [--version req] [--token T] [--no-auth] [--trust-key HEX]
         \\                                         fetch a registry dependency into the local cache
         \\    remove <name>                        remove a dependency
-        \\    update [--token T] [--trust-key HEX]  re-resolve dependencies, rewrite z.lock
+        \\    update [--token T] [--no-auth] [--trust-key HEX]  re-resolve dependencies, rewrite z.lock
         \\    list                                 print the dependency tree
         \\    verify                               check manifest <-> z.lock <-> content hashes
         \\    audit [--vuln-db FILE] [--json]      verify + offline supply-chain report (local vuln DB)
         \\    sbom [-o <file>]                     CycloneDX-lite JSON (components + hashes)
         \\    publish --dry-run                    validate publishable content + print tree hash
-        \\    publish --registry URL --token T [--key FILE]
+        \\    publish --registry URL [--token T|--no-auth] [--key FILE]
         \\                                         publish to a plain-HTTP registry (TLS: M3)
         \\    keygen [--out DIR]                   generate an ed25519 signing key pair
         \\    yank --registry URL --token T <name>[@ver] [--undo]
@@ -2422,6 +2560,9 @@ fn printUsage(self: *Ctx) !void {
         \\                                         attach a deprecation warning to a version
         \\    help                                 show this help
         \\
+        \\Registry auth token priority: --token > Z_PKG_TOKEN > z.pkg
+        \\[registry] token_env = "ENV_NAME". Writes (publish/yank/deprecate)
+        \\require a token; reads may be anonymous; --no-auth is read-only.
         \\Registry commands use plain HTTP (TLS: M3). `add`/`update` never select
         \\yanked versions; deprecated versions are usable but shown as warnings in
         \\`list`/`audit`. Without --registry, publish stays offline (exit 2).
@@ -2623,6 +2764,7 @@ fn findDependency(manifest: Manifest, name: []const u8) ?Dependency {
 fn cmdAddRegistry(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8 {
     var registry: ?[]const u8 = null;
     var token: ?[]const u8 = null;
+    var no_auth = false;
     var req_raw_flag: ?[]const u8 = null;
     var name_arg: ?[]const u8 = null;
     var cli_trust = std.ArrayList([]const u8).init(self.alloc);
@@ -2637,6 +2779,8 @@ fn cmdAddRegistry(self: *Ctx, root: []const u8, args: []const []const u8) anyerr
             i += 1;
             if (i >= args.len) return self.usageFail("`--token` requires a value", .{});
             token = args[i];
+        } else if (std.mem.eql(u8, arg, "--no-auth")) {
+            no_auth = true;
         } else if (std.mem.eql(u8, arg, "--version")) {
             i += 1;
             if (i >= args.len) return self.usageFail("`--version` requires a value", .{});
@@ -2667,8 +2811,9 @@ fn cmdAddRegistry(self: *Ctx, root: []const u8, args: []const []const u8) anyerr
     const req = parseVersionReq(self.alloc, req_raw) catch
         return self.fail("invalid version constraint `{s}` (exact/^/~ only)", .{req_raw});
     const manifest = try readManifestDir(self, root);
+    const effective_token = try tokenFor(self, token, no_auth, root, false);
     const trust = try mergeTrustKeys(self, manifest.trust_keys, cli_trust.items);
-    const fetched = try fetchPackage(self, registry_v, name, req_raw, req, token, trust);
+    const fetched = try fetchPackage(self, registry_v, name, req_raw, req, effective_token, trust);
 
     const manifest_path = try std.fs.path.join(self.alloc, &.{ root, "z.pkg" });
     const old_text = std.fs.cwd().readFileAlloc(self.alloc, manifest_path, 16 * 1024 * 1024) catch
@@ -2749,12 +2894,15 @@ fn cmdRemove(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8
 fn cmdUpdate(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8 {
     var cli_trust = std.ArrayList([]const u8).init(self.alloc);
     var token: ?[]const u8 = null;
+    var no_auth = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--token")) {
             i += 1;
             if (i >= args.len) return self.usageFail("`--token` requires a value", .{});
             token = args[i];
+        } else if (std.mem.eql(u8, args[i], "--no-auth")) {
+            no_auth = true;
         } else if (std.mem.eql(u8, args[i], "--trust-key")) {
             i += 1;
             if (i >= args.len) return self.usageFail("`--trust-key` requires a hex public key", .{});
@@ -2765,13 +2913,14 @@ fn cmdUpdate(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8
         }
     }
     const manifest = try readManifestDir(self, root);
+    const effective_token = try tokenFor(self, token, no_auth, root, false);
     const trust = try mergeTrustKeys(self, manifest.trust_keys, cli_trust.items);
     var manifest_path: ?[]const u8 = null;
     var text: []const u8 = "";
     var registry_updates: usize = 0;
     for (manifest.dependencies) |dep| {
         const registry = dep.registry orelse continue;
-        const fetched = try fetchPackage(self, registry, dep.name, dep.version_req, dep.req, token, trust);
+        const fetched = try fetchPackage(self, registry, dep.name, dep.version_req, dep.req, effective_token, trust);
         registry_updates += 1;
         if (manifest_path == null) {
             manifest_path = try std.fs.path.join(self.alloc, &.{ root, "z.pkg" });
@@ -3122,6 +3271,7 @@ fn cmdSbom(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8 {
 const RegistryCli = struct {
     registry: ?[]const u8 = null,
     token: ?[]const u8 = null,
+    no_auth: bool = false,
     name: ?[]const u8 = null,
     version: ?[]const u8 = null,
     undo: bool = false,
@@ -3141,6 +3291,8 @@ fn parseRegistryCli(self: *Ctx, args: []const []const u8, allow_undo: bool, allo
             i += 1;
             if (i >= args.len) return self.usageFail("`--token` requires a value", .{});
             cli.token = args[i];
+        } else if (std.mem.eql(u8, arg, "--no-auth")) {
+            cli.no_auth = true;
         } else if (allow_undo and std.mem.eql(u8, arg, "--undo")) {
             cli.undo = true;
         } else if (allow_message and std.mem.eql(u8, arg, "--message")) {
@@ -3166,14 +3318,14 @@ fn parseRegistryCli(self: *Ctx, args: []const []const u8, allow_undo: bool, allo
 /// Resolve the version a yank/deprecate action applies to: explicit `@ver`, or
 /// the highest non-yanked version (M2-26 policy: yanked versions are never
 /// selected; deprecating/yanking an already-yanked version needs `@ver`).
-fn registryActionVersion(self: *Ctx, cli: RegistryCli) ![]const u8 {
+fn registryActionVersion(self: *Ctx, cli: RegistryCli, token: ?[]const u8) ![]const u8 {
     if (cli.version) |v| {
         _ = parseSemver(self.alloc, v) catch return self.fail("invalid version `{s}`", .{v});
         return v;
     }
     const registry = cli.registry orelse unreachable;
     const name = cli.name orelse unreachable;
-    const index = try fetchRegistryIndex(self, registry, name, cli.token);
+    const index = try fetchRegistryIndex(self, registry, name, token);
     const chosen = try selectRegistryVersion(self, index, .any, "");
     return chosen.version;
 }
@@ -3213,15 +3365,16 @@ fn cmdYank(self: *Ctx, args: []const []const u8, default_undo: bool) anyerror!u8
     var cli = try parseRegistryCli(self, args, true, false);
     cli.undo = cli.undo or default_undo;
     const registry = cli.registry orelse return self.usageFail("`z pkg yank` requires `--registry URL`", .{});
-    _ = cli.token orelse return self.usageFail("`z pkg yank` requires `--token TOKEN`", .{});
+    const root_opt = findProjectRootUp(self.alloc, ".") catch null;
+    const token = try requiredToken(self, cli.token, cli.no_auth, root_opt);
     const name = cli.name orelse return self.usageFail("`z pkg yank` requires `<name>[@version]`", .{});
     if (!validPackageName(name)) return self.fail("invalid package name `{s}`", .{name});
-    const target_version = try registryActionVersion(self, cli);
+    const target_version = try registryActionVersion(self, cli, token);
     const base = std.mem.trimRight(u8, registry, "/");
     const url = try std.fmt.allocPrint(self.alloc, "{s}/packages/{s}/{s}/yank", .{ base, name, target_version });
     const body = if (cli.undo) "{\"yanked\":false}" else "{\"yanked\":true}";
     const action = if (cli.undo) "unyank" else "yank";
-    const resp = try httpRequest(self, "POST", url, cli.token, body);
+    const resp = try httpRequest(self, "POST", url, token, body);
     try checkRegistryActionResponse(self, resp, action);
     try updateCachedAdvisory(self, registry, name, target_version, null, !cli.undo);
     if (cli.undo) {
@@ -3235,18 +3388,19 @@ fn cmdYank(self: *Ctx, args: []const []const u8, default_undo: bool) anyerror!u8
 fn cmdDeprecate(self: *Ctx, args: []const []const u8) anyerror!u8 {
     const cli = try parseRegistryCli(self, args, false, true);
     const registry = cli.registry orelse return self.usageFail("`z pkg deprecate` requires `--registry URL`", .{});
-    _ = cli.token orelse return self.usageFail("`z pkg deprecate` requires `--token TOKEN`", .{});
+    const root_opt = findProjectRootUp(self.alloc, ".") catch null;
+    const token = try requiredToken(self, cli.token, cli.no_auth, root_opt);
     const name = cli.name orelse return self.usageFail("`z pkg deprecate` requires `<name>[@version]`", .{});
     const message = cli.message orelse return self.usageFail("`z pkg deprecate` requires `--message TEXT`", .{});
     if (!validPackageName(name)) return self.fail("invalid package name `{s}`", .{name});
-    const target_version = try registryActionVersion(self, cli);
+    const target_version = try registryActionVersion(self, cli, token);
     const base = std.mem.trimRight(u8, registry, "/");
     const url = try std.fmt.allocPrint(self.alloc, "{s}/packages/{s}/{s}/deprecate", .{ base, name, target_version });
     var body = std.ArrayList(u8).init(self.alloc);
     try body.appendSlice("{\"message\": ");
     try jsonString(body.writer(), message);
     try body.appendSlice("}");
-    const resp = try httpRequest(self, "POST", url, cli.token, body.items);
+    const resp = try httpRequest(self, "POST", url, token, body.items);
     try checkRegistryActionResponse(self, resp, "deprecate");
     try updateCachedAdvisory(self, registry, name, target_version, message, null);
     try self.printOut("deprecated {s}@{s}: {s}\n", .{ name, target_version, message });
@@ -3282,6 +3436,7 @@ fn cmdPublish(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u
     var dry_run = false;
     var registry: ?[]const u8 = null;
     var token: ?[]const u8 = null;
+    var no_auth = false;
     var keyfile: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -3296,6 +3451,8 @@ fn cmdPublish(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u
             i += 1;
             if (i >= args.len) return self.usageFail("`--token` requires a value", .{});
             token = args[i];
+        } else if (std.mem.eql(u8, arg, "--no-auth")) {
+            no_auth = true;
         } else if (std.mem.eql(u8, arg, "--key")) {
             i += 1;
             if (i >= args.len) return self.usageFail("`--key` requires a key file", .{});
@@ -3306,7 +3463,7 @@ fn cmdPublish(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u
     }
     if (registry) |reg| {
         if (dry_run) return self.usageFail("`publish --dry-run` and `--registry` cannot be combined", .{});
-        const tok = token orelse return self.usageFail("`publish --registry` requires `--token`", .{});
+        const tok = try requiredToken(self, token, no_auth, root);
         const manifest = try readManifestDir(self, root);
         const manifest_text = std.fs.cwd().readFileAlloc(self.alloc, try std.fs.path.join(self.alloc, &.{ root, "z.pkg" }), 16 * 1024 * 1024) catch
             return self.fail("cannot read z.pkg", .{});
@@ -4858,4 +5015,55 @@ test "pkg: audit version requirement matching (M3-27)" {
     try testing.expectEqual(@as(i32, -1), versionCompare("1.2.3", "1.2.10"));
     try testing.expectEqual(@as(i32, 1), versionCompare("2.0.0", "1.9.9"));
     try testing.expectEqual(@as(i32, 0), versionCompare("1.0.0", "1.0.0"));
+}
+
+// ---------------------------------------------------------------------------
+// M3-32 registry auth tests
+// ---------------------------------------------------------------------------
+
+test "pkg auth: token source priority --token > Z_PKG_TOKEN > z.pkg token_env" {
+    try testing.expectEqualStrings("cli", resolveRegistryTokenSources("cli", "env", "MANIFEST_TOKEN", "manifest").?);
+    try testing.expectEqualStrings("env", resolveRegistryTokenSources(null, "env", "MANIFEST_TOKEN", "manifest").?);
+    try testing.expectEqualStrings("manifest", resolveRegistryTokenSources(null, null, "MANIFEST_TOKEN", "manifest").?);
+    try testing.expect(resolveRegistryTokenSources(null, "", "", "") == null);
+    try testing.expect(resolveRegistryTokenSources(null, null, "MANIFEST_TOKEN", null) == null);
+    // Empty manifest env value falls through to nothing (no lower source exists).
+    try testing.expect(resolveRegistryTokenSources(null, null, "MANIFEST_TOKEN", "") == null);
+}
+
+test "pkg auth: token length and CR/LF validation" {
+    try validateRegistryToken("tok");
+    var long: [512]u8 = undefined;
+    @memset(&long, 'a');
+    try validateRegistryToken(&long);
+    try testing.expectError(error.TokenEmpty, validateRegistryToken(""));
+    var too_long: [513]u8 = undefined;
+    @memset(&too_long, 'a');
+    try testing.expectError(error.TokenTooLong, validateRegistryToken(&too_long));
+    try testing.expectError(error.TokenHasControlChars, validateRegistryToken("abc\r\ndef"));
+    try testing.expectError(error.TokenHasControlChars, validateRegistryToken("abc\n"));
+    try testing.expectError(error.TokenHasControlChars, validateRegistryToken("abc\r"));
+}
+
+test "pkg auth: write operation rejects missing token / --no-auth clearly" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cap = try Captured.init(a);
+    // --no-auth is only for anonymous reads; yank is a write -> usage error.
+    try expectExit(cmdYank(&cap.ctx, &.{ "--registry", "http://127.0.0.1:1", "--no-auth", "mylib@1.0.0" }, false), 2);
+    const msg = cap.ctx.err_msg orelse "";
+    try testing.expect(std.mem.indexOf(u8, msg, "write operation requires a token") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "--no-auth") != null);
+}
+
+test "pkg auth: Authorization Bearer header is emitted only for valid tokens" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf = std.ArrayList(u8).init(a);
+    try appendAuthorizationHeader(buf.writer(), "secret-token");
+    try testing.expectEqualStrings("Authorization: Bearer secret-token\r\n", buf.items);
+    try testing.expectError(error.TokenHasControlChars, appendAuthorizationHeader(buf.writer(), "bad\r\n"));
+    try testing.expectError(error.TokenEmpty, appendAuthorizationHeader(buf.writer(), ""));
 }

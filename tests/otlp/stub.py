@@ -83,6 +83,30 @@ def validate_metrics(body):
             errors.append(f"counter attrs={attrs}")
         if dp.get("asInt") != "3":
             errors.append(f"counter value={dp.get('asInt')}")
+    # histogram exemplars（trace/span ids）
+    ex = by_name.get("http_dur_ex")
+    if not ex:
+        errors.append("http_dur_ex")
+    else:
+        dp = ex.get("histogram", {}).get("dataPoints", [{}])[0]
+        exs = dp.get("exemplars") or []
+        if len(exs) != 1:
+            errors.append(f"exemplars count={len(exs)}")
+        else:
+            e0 = exs[0]
+            if e0.get("traceId") != "00112233445566778899aabbccddeeff":
+                errors.append(f"exemplar traceId={e0.get('traceId')}")
+            if e0.get("spanId") != "0102030405060708":
+                errors.append(f"exemplar spanId={e0.get('spanId')}")
+            if e0.get("asInt") != "1500":
+                errors.append(f"exemplar value={e0.get('asInt')}")
+    noex = by_name.get("http_dur_noex")
+    if not noex:
+        errors.append("http_dur_noex")
+    else:
+        dp = noex.get("histogram", {}).get("dataPoints", [{}])[0]
+        if "exemplars" in dp:
+            errors.append("plain histogram has exemplars")
     # multi-label counter attributes（2 个 label 全部输出）
     mm = by_name.get("http_requests_labels_multi")
     if not mm:

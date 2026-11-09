@@ -11,6 +11,7 @@
 #   b. app: pkg add --registry -> z.pkg/z.lock(source=registry+URL, sha256)/pkg list
 #   c. cross-package build + run (7/42)，3 次稳定输出
 #   d. 负向：错误 token（401/拒绝）、篡改内容（sha256 mismatch）、404 包、坏签名（已实现时）
+#   a2. M3-32 私有认证：缺 token 明确错误 exit2、Z_PKG_TOKEN 成功 3x、--token 优先、CRLF 拒绝
 #   d2. M2-26 注册表 flags：deprecate → add 可用 + pkg list 警告；yank → add 拒绝；--undo 恢复；错误 token/404
 #   e. server SIGTERM 干净退出
 
@@ -95,6 +96,53 @@ if grep -q "stored mylib@0.2.0" "$WORK/server.err" 2>/dev/null; then
     ok "stub received PUT mylib/0.2.0"
 else
     bad "stub received PUT" "$(tail -10 "$WORK/server.err")"
+fi
+
+# --- a2. M3-32 private registry auth: missing token, env token, CRLF reject ---
+out="$WORK/01b_notoken.out"
+if (cd "$WORK/mylib" && env -u Z_PKG_TOKEN "$Z" pkg publish --registry "$URL") >"$out" 2>&1; then
+    bad "publish without token must fail" "$(tail -10 "$out")"
+else
+    rc=$?
+    if [ "$rc" -eq 2 ] && grep -q "requires a token" "$out"; then
+        ok "publish without token: clear error exit 2"
+    else
+        bad "publish without token (rc=$rc)" "$(tail -10 "$out")"
+    fi
+fi
+
+# Z_PKG_TOKEN is used when --token is absent (Bearer accepted by stub), 3x stable.
+auth_ok=1
+for auth_run in 1 2 3; do
+    out="$WORK/01c_envtoken.$auth_run.out"
+    if ! (cd "$WORK/mylib" && Z_PKG_TOKEN=test "$Z" pkg publish --registry "$URL") >"$out" 2>&1; then
+        auth_ok=0
+        bad "env token publish #$auth_run" "$(tail -10 "$out")"
+        break
+    fi
+done
+[ "$auth_ok" -eq 1 ] && ok "Z_PKG_TOKEN=test publish accepted 3x (Bearer)"
+
+# --token takes priority over a wrong Z_PKG_TOKEN.
+out="$WORK/01d_priority.out"
+if (cd "$WORK/mylib" && Z_PKG_TOKEN=wrong "$Z" pkg publish --registry "$URL" --token test) >"$out" 2>&1; then
+    ok "--token overrides wrong Z_PKG_TOKEN"
+else
+    bad "--token priority" "$(tail -10 "$out")"
+fi
+
+# CR/LF in token is rejected before any request (header injection prevention).
+out="$WORK/01e_crlf.out"
+BAD_TOKEN=$(printf 'bad\r\ntoken')
+if (cd "$WORK/mylib" && "$Z" pkg publish --registry "$URL" --token "$BAD_TOKEN") >"$out" 2>&1; then
+    bad "CRLF token must be rejected" "$(tail -10 "$out")"
+else
+    rc=$?
+    if [ "$rc" -eq 2 ] && grep -q "CR/LF" "$out"; then
+        ok "CRLF token rejected (exit 2, clear message)"
+    else
+        bad "CRLF token (rc=$rc)" "$(tail -10 "$out")"
+    fi
 fi
 
 # --- b/c. add -> lock/manifest/list -> cross-package build/run, 3x stable ---
