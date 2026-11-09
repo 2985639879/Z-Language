@@ -375,6 +375,9 @@ pub const ComptimeValue = struct {
     bool_value: bool = false,
     /// When non-null the value is an array of compile-time integers (arena-owned).
     array_items: ?[]const i128 = null,
+    /// When non-null the value is a compile-time string (arena-owned), e.g. the
+    /// result of `@typeName`/`@fieldName`/`@variantName` (M3-36).
+    str_value: ?[]const u8 = null,
 };
 
 pub const Program = struct {

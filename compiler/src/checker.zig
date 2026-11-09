@@ -198,6 +198,8 @@ const CtValue = union(enum) {
     boolean: bool,
     /// RFC-0004 M3-22: compile-time integer array (arena-owned).
     array: []const i128,
+    /// M3-36: compile-time string (arena-owned) — @typeName/@fieldName/@variantName.
+    str: []const u8,
     void_,
 };
 
@@ -3589,6 +3591,16 @@ const Checker = struct {
         const exp = if (expected) |ex| self.valueExpected(ex) else null;
         var context_mismatch = false;
         switch (val) {
+            .str => |sv| {
+                if (exp) |t| {
+                    if (tagOf(self.ctx.get(t)) != .str and tagOf(self.ctx.get(t)) != .unknown) {
+                        try self.errf("E0202", x.span, "comptime block produces 'str' but the context expects '{s}'", .{self.describe(t)});
+                        context_mismatch = true;
+                    }
+                }
+                try self.prog.comptime_values.put(e, .{ .str_value = try self.alloc.dupe(u8, sv) });
+                return if (context_mismatch) types.unknown_type else self.t_str;
+            },
             .void_ => {
                 try self.errf("E0512", x.span, "comptime block must produce a value (integer or bool)", .{});
                 return types.unknown_type;
@@ -3823,11 +3835,12 @@ const Checker = struct {
     /// RFC-0004 M3-33: comptime reflection builtins. Values are integers stored
     /// through the normal comptime-block result path.
     fn ctEvalBuiltin(self: *Checker, env: *CtEnv, e: *const ast.Expr, x: anytype) anyerror!CtValue {
-        _ = env;
         const raw = x.name;
         const name = if (raw.len > 0 and raw[0] == '@') raw[1..] else raw;
         if (!std.mem.eql(u8, name, "sizeOf") and !std.mem.eql(u8, name, "alignOf") and
-            !std.mem.eql(u8, name, "fieldCount") and !std.mem.eql(u8, name, "typeKind"))
+            !std.mem.eql(u8, name, "fieldCount") and !std.mem.eql(u8, name, "typeKind") and
+            !std.mem.eql(u8, name, "typeName") and !std.mem.eql(u8, name, "fieldName") and
+            !std.mem.eql(u8, name, "variantName"))
         {
             try self.ctUnsupported(ast.exprSpan(e), "builtin is not supported in comptime blocks");
             return error.CtAbort;
@@ -3860,6 +3873,51 @@ const Checker = struct {
         }
         if (std.mem.eql(u8, name, "typeKind")) {
             return .{ .int = @intCast(self.typeKindCode(t)) };
+        }
+        if (std.mem.eql(u8, name, "typeName")) {
+            return .{ .str = try self.alloc.dupe(u8, self.describe(t)) };
+        }
+        if (std.mem.eql(u8, name, "fieldName") or std.mem.eql(u8, name, "variantName")) {
+            const is_field = std.mem.eql(u8, name, "fieldName");
+            if (x.args.len != 1) {
+                try self.ctUnsupported(ast.exprSpan(e), if (is_field) "@fieldName requires an integer index argument" else "@variantName requires an integer index argument");
+                return error.CtAbort;
+            }
+            const idx_v = try self.ctEvalExpr(env, x.args[0]);
+            if (idx_v != .int or idx_v.int < 0) {
+                try self.ctUnsupported(ast.exprSpan(e), "reflection index must be a non-negative integer constant");
+                return error.CtAbort;
+            }
+            const idx: usize = @intCast(idx_v.int);
+            const ty = self.ctx.get(t);
+            switch (ty) {
+                .named => |tn| {
+                    if (is_field) {
+                        if (self.prog.aggregates.get(tn)) |ai| {
+                            if (idx >= ai.fields.len) {
+                                try self.ctUnsupported(ast.exprSpan(e), "@fieldName index is out of bounds");
+                                return error.CtAbort;
+                            }
+                            return .{ .str = try self.alloc.dupe(u8, ai.fields[idx].name) };
+                        }
+                        try self.ctUnsupported(ast.exprSpan(e), "@fieldName requires a struct, union or class type");
+                        return error.CtAbort;
+                    }
+                    if (self.prog.enums.get(tn)) |ei| {
+                        if (idx >= ei.variants.len) {
+                            try self.ctUnsupported(ast.exprSpan(e), "@variantName index is out of bounds");
+                            return error.CtAbort;
+                        }
+                        return .{ .str = try self.alloc.dupe(u8, ei.variants[idx].name) };
+                    }
+                    try self.ctUnsupported(ast.exprSpan(e), "@variantName requires an enum type");
+                    return error.CtAbort;
+                },
+                else => {
+                    try self.ctUnsupported(ast.exprSpan(e), if (is_field) "@fieldName requires a struct, union or class type" else "@variantName requires an enum type");
+                    return error.CtAbort;
+                },
+            }
         }
         const layout = self.typeLayout(t, 0) orelse {
             try self.ctUnsupported(ast.exprSpan(e), "type layout is not supported (void/optional/error-union/interface/unknown)");

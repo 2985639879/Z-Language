@@ -1,0 +1,10 @@
+module main;
+struct Point {
+    x: i32
+}
+const V: str = comptime {
+    @variantName(Point, 0)
+};
+fn main() -> i32 {
+    return 0;
+}

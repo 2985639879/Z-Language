@@ -277,7 +277,10 @@ fn builtinTakesTypeArg(name: []const u8) bool {
     return std.mem.eql(u8, name, "@sizeOf") or
         std.mem.eql(u8, name, "@alignOf") or
         std.mem.eql(u8, name, "@fieldCount") or
-        std.mem.eql(u8, name, "@typeKind");
+        std.mem.eql(u8, name, "@typeKind") or
+        std.mem.eql(u8, name, "@typeName") or
+        std.mem.eql(u8, name, "@fieldName") or
+        std.mem.eql(u8, name, "@variantName");
 }
 
 /// True for top-level declarations that must be terminated by `;`.
@@ -2318,6 +2321,27 @@ const Parser = struct {
                             .type_arg = ty,
                             .span = diag.Span.merge(spanOf(at_tok), spanOf(self.toks[self.i - 1])),
                         } });
+                    }
+                    // M3-36: `@fieldName(T, i)` / `@variantName(T, i)` — the type
+                    // argument is followed by `,` and a normal expression index.
+                    if (self.at(.comma)) {
+                        self.bump();
+                        self.skipNl();
+                        const idx_expr = self.parseExpr() catch null;
+                        if (idx_expr != null) {
+                            self.skipNl();
+                            if (self.at(.r_paren)) {
+                                self.bump();
+                                const args = try self.alloc.alloc(*ast.Expr, 1);
+                                args[0] = idx_expr.?;
+                                return self.mkExpr(.{ .builtin = .{
+                                    .name = name,
+                                    .args = args,
+                                    .type_arg = ty,
+                                    .span = diag.Span.merge(spanOf(at_tok), spanOf(self.toks[self.i - 1])),
+                                } });
+                            }
+                        }
                     }
                 }
             }

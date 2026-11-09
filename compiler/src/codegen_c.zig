@@ -4727,6 +4727,14 @@ const Self = struct {
             const tc = try self.cType(ty);
             return .{ .text = try self.fmt("({s}){{ .d = {s} }}", .{ tc, braces }), .ty = ty };
         }
+        if (cv.str_value) |sv| {
+            // M3-36: comptime string result (@typeName/@fieldName/@variantName) —
+            // emit as a zstr string literal (escaped).
+            var v = try self.strVal(sv);
+            v.known_len = sv.len;
+            v.ty = Ty.str;
+            return v;
+        }
         if (ty == .bool_ or cv.is_bool) {
             return .{ .text = if (cv.bool_value) "true" else "false", .ty = Ty.bool_, .known = if (cv.bool_value) @as(i128, 1) else 0 };
         }

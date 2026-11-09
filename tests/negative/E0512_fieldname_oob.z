@@ -1,0 +1,11 @@
+module main;
+struct Point {
+    x: i32
+    y: i32
+}
+const F: str = comptime {
+    @fieldName(Point, 5)
+};
+fn main() -> i32 {
+    return 0;
+}
