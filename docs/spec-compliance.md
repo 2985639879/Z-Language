@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-30）
+# 规范 ↔ 实现对照矩阵（M3-31）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-30**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-31**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -24,7 +24,7 @@
 | 负向端到端 | `sh tests/run.sh` | **63/63**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
 | 包管理 e2e | `tests/pkg_run.sh`（离线）、`tests/registry/run.sh`（注册表） | 14/14、26/26 |
-| 格式化 | `bash tools/fmt_check.sh` | **219 文件** canonical + 幂等 + format→parse |
+| 格式化 | `bash tools/fmt_check.sh` | **222 文件** canonical + 幂等 + format→parse |
 | 运行时自测 | `runtime/test_zrt*.c` | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533 checks，0 failures（host+musl） |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | PASS（A 行/B 二进制双指标；基线经评审更新） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0；v4 数据见 §8.4 行与 `safety-checks.md` §11–12 |
@@ -799,7 +799,7 @@
   `(T[N]){...}` compound literal；缺失/长度不符 E0901。
 - 证据：parser **145**、checker **382**、codegen **58**、pipeline **490**；e2e
   `tests/cases/comptime_arrays.z`（tbl2=3/sq4=16/picked=8/local1=20）+ 负向 E0512/E0202；
-  run.sh **37/37 + 63/63**；fmt **219 文件**。
+  run.sh **37/37 + 63/63**；fmt **222 文件**。
 - 限制：仅整数数组（1..64）、无嵌套/字符串/指针/元素赋值/切片/非常量下标（M4）。
 
 ## 附 51：M3-23（2026-11-08）— 构建阶段计时（RFC-0040）
@@ -820,7 +820,7 @@
   `csrf_token_verify`（常量时间比较）；double-submit cookie/SameSite/secret 从 env 文档。
 - e2e tests/security **8/8**（模板转义 `<script>`、隐藏 _csrf、正确 token 200、错误/缺失 403，3 次稳定）；
   stdlib_extra 85（+3）。
-- 门禁：std 39、run.sh **37/37 + 63/63**、fmt **219 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：std 39、run.sh **37/37 + 63/63**、fmt **222 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS、lint 44 文件 0 error/23 warning。
 - 限制：模板无控制流/上下文感知转义；CSRF token 确定性、无 nonce/过期/轮换；无 TLS。
 
@@ -832,9 +832,9 @@
 - mem：`secure_zero`（逐字节清零+可观察屏障，best-effort 防优化；len=0 边界）、`secure_zero_str`；
   自测 8（+2）。
 - lint：L0011 raw 模板插值 warning（`// lint:allow L0011` 豁免）；lint_rules 22（+4）；
-  lint_gate 46 文件 0 error/23 warning。
+  lint_gate 47 文件 0 error/23 warning。
 - e2e：security **10/10**（js_context_ok/attr_context_ok，3 次稳定）；stdlib_extra **88/88**。
-- 门禁：run.sh **37/37 + 63/63**、fmt **219 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：run.sh **37/37 + 63/63**、fmt **222 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS。
 - 限制：过滤器显式指定/无自动上下文推断/raw 调用方自担安全；secure_zero 无语言 volatile 为 best-effort。
 
@@ -864,8 +864,8 @@
 - 模板自动上下文：`template_render_auto(_vars)` HTML 状态机（TEXT/ATTR/SCRIPT/STYLE）自动选择
   HTML/attr/JS/CSS 转义；显式过滤器优先、raw 保持；template 21（+7）；security **12/12**；
   stdlib_extra **93/93**；run.sh **37/37 + 63/63**。
-- 门禁：单测 **1637**、fmt **219 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
-  lint 46 文件 0 error/23 warning。
+- 门禁：单测 **1637**、fmt **222 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
+  lint 47 文件 0 error/23 warning。
 - 限制：聚合仅顶层 flat ≤16B/无 drop；自动上下文非完整 HTML 解析器/无嵌套模板/JS-CSS 假定字符串上下文。
 
 ## 附 57：M3-29（2026-11-08）— HTTP/2 h2c 最小实现（RFC-0046）
@@ -890,3 +890,16 @@
   continuation_ok/padded_priority_ok/flow_control_ok/3 流乱序/客户端↔python server）。
 - 限制：编码无 Huffman/动态表条目、HEADER_TABLE_SIZE 固定 4096、客户端发送窗口简化、等待期非控制帧
   unsupported、无 TLS/ALPN/PRIORITY 语义/推送/trailers。
+
+## 附 59：M3-31（2026-11-08）— headless UI 运行时 + std.gui（RFC-0048）
+
+- runtime `zrt_ui_*`：headless framebuffer（u32 0xAARRGGBB、1..4096、clear/fill_rect 裁剪、像素）、
+  原创 5x7 ASCII 字体、64 事件环+mutex、inject/poll、-4030..-4034；自测 **60/0**（host+musl）。
+- `std/gui.z`：Kind/Arg/Prop/Node、模块级 node_new/kind_*/prop_*/arg_*、setProp/setBinding/setEvent/
+  addChild（堆深拷贝）、row/column 栈式布局、渲染/事件派发/注入；单测 8；tests/ui **12/12 ×3**。
+- `.zui`：emitter 对齐 std.gui 模块级 API（补分号/f64/cast/checkbox）、`z ui emit-z -o` 接线；
+  zui 19；tests/ui/zui_run.sh（幂等、-o cmp、像素/事件/handler、3 次运行）PASS。
+- 门禁：std 41、run.sh **37/37 + 63/63**、fmt **222 文件**、docs_check PASS、coverage gate PASS、
+  code_size PASS、lint 47 文件 0 error/23 warning。
+- 限制：headless（无真实窗口/X11/Windows）；ASCII 字体；简单布局；Node 不释放；全 framebuffer 扫描
+  曾触发 headless 崩溃（e2e 缩至 label 区域）。

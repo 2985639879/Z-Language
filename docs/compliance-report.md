@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-30）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-31）
 
-- 日期：2026-11-08（M3-30）
+- 日期：2026-11-08（M3-31）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -231,7 +231,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
      嵌套或字符串数组/break-continue-return 仍 M4）；
   3. **§6 错误 payload 嵌套/指针聚合与所有权/drop**（M3-28 已支持 ≤16B flat struct/固定数组；嵌套/指针字段/drop 仍 M4）；
   4. **§9/§10 完整异步 I/O**（io_uring/TLS/HTTP2/流式；C10K 已达成）；
-  5. **§12 JIT/增量/热重载**；**§11 UI 运行时**（仅 `.zui` 解析/fmt/dump/emit-z 与主题令牌）；
+  5. **§12 JIT/增量/热重载**；**§11 UI 真实窗口后端**（M3-31 headless runtime/std.gui/.zui 路径已实现；X11/Windows/GPU/IME/DPI M4）；
   6. **§13.3 registry TLS/在线漏洞源；§13.4 多 edition 语义差异/LTS**（本地离线漏洞库 M3-27 已实现；
      Bearer token/签名/yank 已有）；
   7. **§15.1 Windows GUI/注册表**（超范围）；**§15.3 数据层**（规范明确标准库不内置 DB 驱动，
@@ -240,8 +240,8 @@ bash benchmarks/http/run.sh           # HTTP 基准
   9. **§10.7 exemplars/远程动态采样/审计存储**；**§18 自动上下文推断/语言级 volatile/CSRF nonce
      过期轮换/TLS**；
   10. **超范围**：macOS 打包、WASM 后端、官方公共注册表。
-- **门禁现状**：单测 **1637**、e2e **37/37 + 63/63**、fmt **219 文件**、docs_check/code_size（评审基线）/
-  coverage gate/lint（46 文件 0 error/23 warning）/平台矩阵/跨构建 6/6/算法注册表/高并发/C10K quick/
+- **门禁现状**：单测 **1637**、e2e **37/37 + 63/63**、fmt **222 文件**、docs_check/code_size（评审基线）/
+  coverage gate/lint（47 文件 0 error/23 warning）/平台矩阵/跨构建 6/6/算法注册表/高并发/C10K quick/
   ws_client/http_gzip/fastcgi mpx/otlp labels/profile/security/repl/pkg vuln 等全绿。
 - 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。
 - 复现：`bash tools/docs_check.sh`；`zig build test` / `sh tests/run.sh` / `tools/fmt_check.sh` /

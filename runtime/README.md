@@ -55,6 +55,11 @@ zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
 # ZRT_TEST_C10K=1 /tmp/zrt_http_c10k_test
 # -> c10k: n=10000 connected=10000 ok=10000 ... peak_fd=20007 rss_peak_kb=42248 total_ms=903
 
+# M3-31 headless UI runtime self-test (framebuffer/font/events/error codes):
+zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
+    runtime/test_zrt_ui.c -I runtime -o /tmp/zrt_ui_test && /tmp/zrt_ui_test
+# -> zrt ui tests: 60 checks, 0 failures
+
 # TCP client self-test (M2-21; loopback listener/echo, refused/EOF/timeout):
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c \
     runtime/test_zrt_net.c -I runtime -o /tmp/zrt_net_test && /tmp/zrt_net_test
@@ -857,6 +862,56 @@ epoll reactor bookkeeping) are not included. The `@alloc` path is covered
 end-to-end by `benchmarks/alloc/prog.z` (Vec growth / JSON / StringBuilder /
 HTTP request buffer) with a `baseline.json` gate: any phase whose count or
 bytes exceeds the baseline × 1.10 fails with exit 1.
+
+## Headless UI runtime (M3-31, `docs/ui-runtime-contract.md` §1)
+
+`zrt_ui_*` provides a **headless framebuffer** (no real window backend; X11 /
+Windows are M4) with a built-in 5x7 ASCII font and a thread-safe input event
+ring. `std.gui` wraps it and `.zui emit-z` code targets `std.gui`.
+
+- **Framebuffer**: `w*h` `u32` pixels, row-major, packed `0xAARRGGBB`,
+  initialised to transparent black (`0x00000000`). `zrt_ui_open(w,h,title)`
+  validates `1 <= w,h <= ZRT_UI_MAX_DIM (4096)` and returns a handle (0 on
+  failure; `zrt_ui_error()` reports the TLS last error, 0 = ok).
+  `zrt_ui_clear`, `zrt_ui_fill_rect` (clipped to the framebuffer, no-op for
+  `w<=0`/`h<=0`), `zrt_ui_pixel` (0 out of bounds).
+- **Text**: `zrt_ui_draw_text(ui,x,y,s,rgba,scale)` — built-in original 5x7
+  bitmap font for printable ASCII 32..126; non-ASCII bytes render as `'?'`;
+  `scale >= 1`, glyph advance `6*scale`, clipped at every edge; `scale < 1` is
+  a no-op reported as `ZRT_ERR_UI_SIZE`.
+- **Events**: per-UI 64-entry ring + mutex; `zrt_ui_inject_key/key`,
+  `zrt_ui_inject_mouse/x,y,buttons`, `zrt_ui_inject_close` (marks closed and
+  enqueues a close event). `zrt_ui_poll(ui, zrt_ui_event*)` returns
+  1 = event (`kind` 1=key `a=key`, 2=mouse `a=x,b=y,c=buttons`, 3=close),
+  0 = empty, -1 = closed/invalid. `zrt_ui_poll_raw(ui, uint8_t*)` is the
+  Z-binding variant writing 5 x i32 `[kind,a,b,c,d]`. A full ring drops the
+  oldest event.
+- **Frames**: `zrt_ui_present()` only increments `zrt_ui_frame_count()` (no
+  real display in headless mode).
+- **Errors** (documented `-4030..-4039`): `ZRT_ERR_UI_OPEN (-4030)` open
+  failure (registry full/OOM), `ZRT_ERR_UI_SIZE (-4031)` invalid size/scale,
+  `ZRT_ERR_UI_HANDLE (-4032)` invalid/closed handle, `ZRT_ERR_UI_EVENT (-4033)`
+  bad event pointer/ring overflow, `ZRT_ERR_UI_IO (-4034)` backend failure
+  (unused in headless). `zrt_error_name` maps `UiOpen/UiSize/UiHandle/UiEvent/
+  UiIo`.
+- **Lifetime/safety**: handles are slot indices (0 = invalid); functions on 0
+  or closed handles are no-ops / return 0 (poll returns -1). `inject_*` and
+  `poll` are thread-safe; `zrt_ui_close` must not race with other calls on the
+  same handle. Up to 64 simultaneously open UIs; the largest framebuffer is
+  4096x4096 = 64 MiB.
+- **Z binding**: title/text use `zstr` (repo string ABI; the contract's C
+  `const char*` is not representable in Z) and events go through
+  `zrt_ui_poll_raw(ui, *mut u8)` (the C `zrt_ui_poll` keeps the
+  `zrt_ui_event*` prototype for C callers). `std/gui.z` declares exactly these
+  signatures.
+- **Validated**: `runtime/test_zrt_ui.c` — 60 checks, 0 failures (host and
+  musl-static, 3 stable runs): open/size validation + `-4031`, framebuffer
+  init/clear/pixel, `fill_rect` clipping (negative/origin, bottom-right,
+  w/h<=0), text at scale 1/2, `6*scale` advance, non-ASCII -> `'?'`, clipped
+  draws, event order key/mouse/close, closed -> -1, 64-entry ring capacity,
+  `poll_raw` layout, `frame_count`, close/no-op/double-close, reopen, 1024x768
+  and max 4096x4096 framebuffers, two-thread inject/poll. Headless limits are
+  documented above (no X11/Windows until M4).
 
 ## Text search implementation (§8.2)
 

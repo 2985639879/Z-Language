@@ -1,270 +1,103 @@
-# gui/ — `.zui` → UI IR → renderer
+# gui/ — `.zui` → std.gui headless UI
 
-> 状态（M1，不得夸大）：**`.zui` 解析、格式化、`z ui dump`、`z ui emit-z` 已实现**；
-> **UI IR 运行时、headless 渲染器、Win32 后端均为 M2 规划**（见 §1 状态矩阵与
-> `ROADMAP.md`）。本目录当前只包含设计文档，没有可执行代码。
-
-规范依据：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)
-§11.1（`.zui`）、§11.3（检查清单）、§15.1（Windows GUI）、§3.1（fmt 唯一权威）、
-§11.1.8（主题令牌）。实现代码：
-[`compiler/src/zui.zig`](../compiler/src/zui.zig)（解析/格式化/转换）、
-[`compiler/src/fmt.zig`](../compiler/src/fmt.zig)（`z fmt` 入口）。
+> 状态（M3-31，诚实）：**`.zui` 解析/格式化/`z ui dump`/`z ui emit-z` 与
+> headless UI 运行时（`std/gui.z` + runtime `zrt_ui_*`）已可用**；窗口系统后端
+> （X11/Win32）与真实输入源为 **M4**。没有桌面窗口：渲染到内存 framebuffer，
+> 可断言像素、注入事件，适合 CI。
+>
+> 规范：`language-spec/Z-Language-Spec-v8.0.md` §11.1/§11.3/§15.1/§3.1/§11.1.8；
+> 契约：[`docs/ui-runtime-contract.md`](../docs/ui-runtime-contract.md)。
 
 ## 1. 状态矩阵
 
 | 能力 | 里程碑 | 状态 | 入口 |
 |---|---|---|---|
-| `.zui` 词法/语法（独立于 Z） | M1 | ✅ 已实现 | `compiler/src/zui.zig` |
-| `.zui` 规范化格式（大括号块式、4 空格、属性排序、行长 100） | M1 | ✅ 已实现 | `z fmt file.zui` |
-| `z ui dump`（AST 树形输出） | M1 | ✅ 已实现 | `z ui dump file.zui` |
-| `z ui emit-z`（编译期转换为 Z 构建代码） | M1 | ✅ 已实现 | `z ui emit-z file.zui` |
-| 结构/属性/嵌套/for-key 校验（E0801–E0807） | M1 | ✅ 已实现 | `zui.validate`（`dump`/`emit-z` 执行） |
-| UI IR 运行时（`gui.Node` 库） | M2 | ⛔ 未实现 | `std/gui.z`（规划） |
-| headless 渲染器 + 截图/布局测试 | M2 | ⛔ 未实现 | `gui/headless/`（规划） |
-| Win32 后端（消息循环、DPI、无障访问） | M2 | ⛔ 未实现 | `gui/win32/`（规划） |
-| `.ztheme` 格式化/Lint | M2 | ⛔ 未实现 | 令牌文件已存在：`theme/default.ztheme` |
+| `.zui` 词法/语法（独立于 Z） | M1 | ✅ | `compiler/src/zui.zig` |
+| `.zui` 规范化格式（4 空格、属性排序、行长 100） | M1 | ✅ | `z fmt file.zui` |
+| `z ui dump`（AST 树） | M1 | ✅ | `z ui dump file.zui` |
+| `z ui emit-z`（编译期转 Z builder） | M1/M3-31 | ✅ 对齐 `std/gui` | `z ui emit-z file.zui` |
+| 结构/属性/嵌套/for-key 校验 E0801–E0807 | M1 | ✅ | `zui.validate`（dump/emit-z） |
+| `std/gui.z` Node/Prop/Layout/Render/事件 | M3-31 | ✅ headless | `std/gui.z` |
+| runtime `zrt_ui_*` framebuffer/事件 | M3-31 | ✅ headless | `runtime/zrt.c` |
+| `.zui` → 像素级 e2e | M3-31 | ✅ | `tests/ui/zui_run.sh` |
+| X11/Win32 原生后端、真实键鼠/IME/DPI | M4 | ⛔ | 规划 |
+| `.ztheme` 解析/Lint/主题切换 | M4 | ⛔ | `theme/default.ztheme` |
 
-## 2. `.zui` 语言契约（实现摘要）
+## 2. `.zui` 语言（实现摘要）
 
-`.zui` **不是 Z**，只有自己的极小语法（无函数、无变量、无控制流、无表达式体）：
+`.zui` 不是 Z：只有组件/属性/嵌套/`for`，值只能是字符串、数字、路径、元组、调用。
+属性顺序：`id` → 结构 → 样式 → `bind` → `on_*`；`z fmt` 是唯一权威格式。
+组件：`window row column label button input list checkbox spacer` + 导入自定义组件；
+叶子组件不得有子组件；嵌套深度只有容器计层（≤4）；`for` 必须带 `key:`。
+诊断：E0801（属性顺序 warning）/E0802（未解析绑定 note）/E0803（深度）/E0804（for key）/
+E0805（表达式体）/E0806（语法）/E0807（重复属性 warning）。详见
+`compiler/src/zui.zig` 头部与 `language-spec` §11.1。
 
-```zui
-import ui.header                      // 引入组件命名空间（M2 解析组件接口）
+## 3. `z ui emit-z` 生成契约（对齐 `std/gui.z`）
 
-window TodoApp {                      // 每个文件恰好一个根 window
-    title: "任务"                     // 结构属性（一行一个；window 属性在花括号内）
-    size:  (420, 560)
-    theme: Minimal
+生成代码是普通 Z（每条语句带 `;`），`module ui.<stem>;` + `import gui;`。
+由于当前 Z 不支持 `Node.new`/`Kind.window` 这类静态方法/枚举变体表达式，
+`std/gui.z` 提供模块级构造器，emitter 与之对齐：
 
-    column padding: 24 spacing: 16 {  // 容器：属性在 `{` 前，子组件在块内
-        label "任务" style: font.title  // 组件名后的字符串是标签内容
-        input id: new_todo              // id 永远在最前
-            placeholder: "添加一项…"
-            on_submit:   add_todo
-
-        list id: items {
-            for item in state.todos key: item.id {   // for 必须写 key
-                row { checkbox bind: item.done on_change: toggle(item.id) }
-            }
-        }
-    }
-}
-```
-
-- 组件：`window row column label button input list checkbox spacer` +
-  `namespace.Component`（导入的自定义组件）；叶子组件 `label/button/input/checkbox/spacer`
-  不得有子组件。
-- 值只能是：字符串、数字、路径（`font.title`、`state.todos`、`item.id`）、
-  元组 `(a, b)`、调用 `toggle(item.id)`。**禁止表达式体**（§11.1.2-7）。
-- 属性分类与强制顺序（§11.1.3）：`id` → 结构（`title/size/padding/spacing/width/height/align/...`）
-  → 样式（`style/theme/background/color/border/radius/shadow/font/opacity`）
-  → `bind` → `on_*`。`z fmt` 自动重排；未知键视为组件自定义 prop，归入结构组。
-- 嵌套深度 ≤ 4（含 `window`）。实现口径：**只有容器（window/row/column/list/自定义组件）
-  计入层级；`for` 与叶子组件不计层**（否则规范自带的 `todo.zui` 示例会违反自己的规则）。
-- `for` 必须带 `key:` 且值必须是稳定路径；建议 `for` 内恰好一个子组件。
-- 诊断码（E08xx，`.zui` 域）：
-
-  | 码 | 级别 | 含义 |
-  |---|---|---|
-  | E0801 | warning | 属性顺序不符合 §11.1.3（fmt 会重排） |
-  | E0802 | note | 事件绑定未在 M1 解析到 Z 符号（符号表 M2） |
-  | E0803 | error | 嵌套深度 > 4 |
-  | E0804 | error | `for` 缺少 `key:` |
-  | E0805 | error | 声明位置出现表达式体/非法值 |
-  | E0806 | error | `.zui` 语法错误 |
-  | E0807 | warning | 同一组件重复属性键 |
-
-- 格式化规则（`z fmt`）：大括号块式；4 空格缩进；`window` 属性在花括号内一行一个；
-  其他组件属性按 §11.1.3 排序后，整行 ≤ 100 列则紧凑一行，否则一行一个；
-  连续空行最多保留 1 行；注释保留（前置注释随属性一起被重排）；行尾空白删除；
-  `format(format(x)) == format(x)`（幂等，见 `compiler/src/zui.zig` 测试）。
-
-## 3. `.zui` → UI IR（编译期转换，§11.1.7）
-
-原则：**不引入运行时解析器、不引入解释开销**。`z ui emit-z` 在编译期把声明树
-展开成 Z 构建代码；M1 只产出结构 + 绑定引用，UI 运行时与绑定解析在 M2 完成。
-
-### 3.1 IR 形状（M2 `std/gui.z` 的目标接口）
-
-```z
-// std/gui.z（M2 规划；名字即 emit-z 的生成契约）
-pub enum Kind { window, row, column, label, button, input, list, checkbox, spacer, custom }
-
-pub struct Arg { kind: ArgKind, text: str, num: f64 }
-pub enum ArgKind { text, num, ident, call, raw }
-
-pub struct PropValue { kind: PropKind, text: str, num: f64, num2: f64, args: []Arg }
-pub enum PropKind { text, num, size, ident, call, raw }
-
-pub struct Prop { key: str, value: PropValue }
-pub struct Event { name: str, handler: str }      // handler 在 M2 解析为 Z 函数指针
-pub struct Binding { path: str }                   // `state.x` / `item.done`
-pub struct Node {
-    kind: Kind,
-    name: str,        // window 名 / 自定义组件名
-    id: str,
-    label: str,
-    props: []Prop,
-    bindings: []Binding,
-    events: []Event,
-    key: str,         // for 的 key 表达式（M2 求值）
-    children: []Node,
-}
-```
-
-### 3.2 `emit-z` 生成的代码
-
-输入 `examples/todo.zui`，输出（节选，完整实现见 `compiler/src/zui.zig`）：
-
-```z
-// Generated by `z ui emit-z` from examples/todo.zui — do not edit.
-module ui.todo
-
-import gui
-
-pub fn build_TodoApp() -> gui.Node {
-    var n0 = gui.Node.new(gui.Kind.window)
-    n0.name = "TodoApp"
-    n0.setProp("title", gui.Prop.text("任务"))
-    n0.setProp("size", gui.Prop.size(420, 560))
-    var n1 = gui.Node.new(gui.Kind.column)
-    n1.setProp("padding", gui.Prop.num(24))
-    var n2 = gui.Node.new(gui.Kind.input)
-    n2.id = "new_todo"
-    n2.setEvent("on_submit", "add_todo")
-    n1.addChild(n2)
-    // .zui: for item in state.todos
-    for item in state.todos {
-        var n3 = gui.Node.new(gui.Kind.row)
-        n3.key = "item.id"
-        n1.addChild(n3)
-    }
-    n0.addChild(n1)
-    return n0
-}
-```
-
-映射表：
-
-| `.zui` | `emit-z` |
+| `.zui` | 生成代码 |
 |---|---|
-| `label "文本"` | `n.label = "文本"` |
-| `id: x` | `n.id = "x"` |
-| `padding: 24` | `n.setProp("padding", gui.Prop.num(24))` |
-| `style: font.title` | `n.setProp("style", gui.Prop.ident("font.title"))` |
-| `bind: state.summary` | `n.setBinding("state.summary")` |
-| `on_click: remove(item.id)` | `n.setEvent("on_click", "remove(item.id)")` |
-| `size: (420, 560)` | `n.setProp("size", gui.Prop.size(420, 560))` |
-| `for item in state.todos key: item.id` | `for item in state.todos { ... n.key = "item.id" }` |
+| `label "文本"` | `n.label = "文本";` |
+| `padding: 24` | `gui.node_set_prop((&mut n) as *mut gui.Node, "padding", gui.prop_num(24.0));` |
+| `style: font.title` | `gui.node_set_prop((&mut n) as *mut gui.Node, "style", gui.prop_ident("font.title"));` |
+| `bind: state.x` | `gui.node_set_binding((&mut n) as *mut gui.Node, "state.x");` |
+| `on_click: h` | `gui.node_set_event((&mut n) as *mut gui.Node, "on_click", "h");` |
+| `size: (420, 560)` | `gui.node_set_prop((&mut n) as *mut gui.Node, "size", gui.prop_size(420.0, 560.0));` |
+| 子节点 | `gui.node_add_child((&mut parent) as *mut gui.Node, child);` |
+| 任意组件 | `var n = gui.node_new(gui.kind_window());`（custom: `gui.node_component("X")`） |
+| `for item in xs key: item.id` | `for item in xs { ...; n.key = "item.id"; }` |
+| 调用值 `f(1, x)` | `gui.prop_call("f", (&[_]gui.Arg{gui.arg_num(1.0), gui.arg_ident("x")}) as []gui.Arg)` |
 
-`emit-z` 是**引用型产物**：`state.todos`、`add_todo` 等来自配套 `.z` 模块，
-M1 不做符号解析（`z ui dump`/`emit-z` 以 E0802 note 明确提示）；M2 由 `z build`
-在 checker 拿到 Z 符号表后完成绑定校验（§11.1.5-3：未解析绑定是编译错误）。
+emitter 生成 **模块级函数**：`gui.node_set_prop/node_set_binding/node_set_event/node_add_child`
+（实例方法 `Node.setProp/...` 虽在 std/gui 保留，emitter 不使用）。`n.name/n.label/n.id/n.key`
+是 pub 字段，直接赋值。`gui.prop_*`/`gui.arg_*` 为模块级构造器
+（`Prop.call(name, args: []Arg)` 接收 slice；emitter 用 `(&[_]gui.Arg{...}) as []gui.Arg`
+显式转换——编译器不接受对 `&[_]...` 直接 `[0..]` 切片）。
 
-## 4. headless 渲染器规划（M2）
+### 3.1 e2e 约定（`tests/ui/zui_run.sh`）
 
-目标：无窗口也可跑布局/绘制/事件回放，产出确定性 PNG 与布局快照，用于 CI 门禁。
+生成文件引用逻辑模块 `gui`；测试项目没有该模块，因此 e2e 在生成文件里把
+`import gui;` 改写为 `import std.gui as gui;`（并补 `import std.io;`），再追加测试
+`main`：`gui_mount` → `gui_layout` → `gui_render` → `gui_present` → 像素断言
+（默认背景 + 文本非背景像素）→ inject mouse/key → `gui_poll` → 注册并 dispatch
+`on_click` handler → `frame_count` → close。脚本还会断言 emit-z 两次输出字节相同，
+并运行 3 次。产物只在临时目录，不污染仓库。
 
-1. **布局求解**（算法审查，§2.2）：自顶向下 Measure + 自底向上 Arrange；
-   `row/column` 采用主轴 flex（`grow/shrink/basis`）+ 交叉轴 stretch/center/start/end；
-   文本用行盒（line box）与字宽表；结果带缓存（`(node_id, constraints) → size`）。
-   复杂度：每个节点 O(子节点数 + 文本行数)，约束变化时按脏路径失效。
-2. **绘制**：保留模式树 + 软件光栅后端（先只支持矩形、圆角、1px 边框、纯色与文本占位），
-   输出 RGBA framebuffer；字体先用内置 8×16 位图，保证跨机器像素一致。
-3. **脏矩形**：节点标记 dirty → 向上合并矩形；只重绘脏区（§15.1 要求算法审查）。
-4. **事件分发**：命中测试用树遍历（先按布局矩形剪枝）；键盘焦点图（focus ring）显式维护。
-5. **测试**：`gui.Node` 树 → 布局快照（JSON）与截图（PNG）双基准；同一树两次渲染逐字节
-   相等；键盘 Tab 顺序、滚动、焦点环有 golden 测试。
-6. **`.zui` 集成**：测试里直接调用 `emit-z` 产出的 builder，或 `dump` 的 AST 转 IR，
-   确保声明文件修改触发增量重编译（§12.2）。
+## 4. headless 运行时（`std/gui.z` + runtime）
 
-## 5. Win32 后端路线（M2）
+- framebuffer：窗口宽高来自 `size`/`width`/`height` props，默认 320×200；
+  像素格式 0xAARRGGBB；`gui_pixel(x,y)` 读像素；`gui_present()` 记录帧计数。
+- 布局：window 下 row/column 简单栈式布局；label/button/input 有内建高度与内边距。
+- 绘制：window/row/column 背景、label/text 5×7 ASCII 字体、button/input 矩形+边框+文本；
+  颜色 prop（`bg`/`fg`/`border`）由 stdlib 解析（见限制）。
+- 事件：`gui_inject_key/mouse/close` 进入 runtime 环形队列，`gui_poll()` 读取；
+  `gui_register_handler(name, fn)` + `gui_dispatch(name)` 供测试/运行时调用。
+- 生命周期：`gui_mount(root)` 打开 framebuffer 并保存 root 拷贝；`gui_close()` 释放。
 
-遵循 §15.1：原生 Win32 为一等目标，可引用 Capy 或其 Win32 封装作为 A 级底层依赖，
-但 **Z 的 GUI 公共 API 不得透传 Zig/C 类型**。
-
-1. 窗口与消息循环：主线程唯一 UI 线程；`RegisterClassEx`/`CreateWindowEx`/`GetMessage`；
-   框架强制“UI 更新只能发生在主线程”（编译期/运行期双检查）。
-2. 控件：自绘控件优先（与 headless 光栅共用绘制代码），原生控件仅用于输入法/无障碍桥。
-3. DPI：Per-Monitor V2 感知；所有尺寸按逻辑单位 × DPI 缩放；切换显示器触发重排。
-4. 文本与 IME：UTF-16 边界封装；`WM_IME_*` 组合输入；`DirectWrite` 字体度量（M3 可换）。
-5. 输入：键盘（含 Tab/Shift+Tab、快捷键表）、鼠标、触控板；事件进同一分发器。
-6. 无障碍（§15.1 + §11.3）：暴露 `IAccessible2`/UIA 名称与角色；必测键盘导航与 DPI。
-7. 资源：生产构建把 `.zui` 产物、字体、图标嵌入二进制，不依赖运行时文件系统（§11.3）。
-8. 60fps：动画与布局分帧；重绘走脏矩形；启动性能对比 Electron 3–5×（§15.1 目标，
-   需在 M2 基准里实测，不得提前写死结论）。
-
-### 5.1 无障访问检查清单（M2 验收）
-
-- [ ] 所有交互组件可用 Tab/Shift+Tab 到达，焦点环可见且对比度 ≥ 3:1。
-- [ ] `label`/`button` 的文本进入无障碍名称；纯图形按钮必须有 `label` 或 `title`。
-- [ ] 点击目标 ≥ 44×44 逻辑像素（`spacing` 令牌保证）。
-- [ ] 100%/125%/150%/200% DPI 下布局快照通过。
-- [ ] 高对比度主题可切换；颜色不单独承载语义（错误同时有文字/图标）。
-- [ ] 键盘可完成 todo 示例的全部操作（添加/勾选/删除/清除）。
-
-## 6. 主题令牌契约（`.ztheme`，§11.1.8）
-
-- `.zui` 只能写语义名（`style: font.title`、`theme: Minimal`），**不得内联颜色/字号/圆角裸值**。
-- 令牌文件独立于组件，组件不绑定具体主题；每个主题必须同时提供 `light` 与 `dark` 两套值。
-- 令牌名必须是语义名：`color.*`、`radius.*`、`spacing.*`、`font.*`；禁止实现名（如 `Win10Blue`）。
-- 当前仓库令牌见 [`theme/default.ztheme`](../theme/default.ztheme)：
-
-```ztheme
-theme default {
-    light {
-        color.background = #FFFFFF
-        color.accent     = #2F6FEB
-        radius.md        = 8
-        spacing.md       = 16
-        font.title       = 20
-    }
-    dark {
-        color.background = #121214
-        color.accent     = #5B8DEF
-        radius.md        = 8
-        spacing.md       = 16
-        font.title       = 20
-    }
-}
-```
-
-- 解析在编译期完成：主题名 + 模式 → 令牌表；`.zui` 里 `theme:` 引用主题名，
-  读取系统 light/dark 由运行时选择，但 `.zui` 源文件不区分模式。
-- M1 只提供令牌文件与约定；`.ztheme` 的 `z fmt`/Lint 与 `.zui` 内联裸值检查为 M2。
-
-## 7. 工具链命令
+## 5. 命令 / 路径
 
 ```bash
-z fmt examples/todo.zui              # 规范化（唯一权威格式）
-z fmt --check examples std gui       # CI 门禁：有差异退出 1
-z ui dump examples/todo.zui          # AST 树：组件/属性/深度/for-key
-z ui emit-z examples/todo.zui        # 编译期转换后的 Z 构建代码（stdout）
-tools/fmt_check.sh                   # 双遍幂等 + --check，CI 用
-tools/gen_zui_example.sh             # dump + emit-z 人工审查示例
+z fmt examples/todo.zui
+z fmt --check examples std gui
+z ui dump examples/todo.zui
+z ui emit-z examples/todo.zui
+sh tests/ui/zui_run.sh          # M3-31 e2e（emit/import/像素/事件/handler/3 次）
+tools/fmt_check.sh
 ```
 
-`z ui dump` 输出形如（节选）：
+实现路径：`compiler/src/zui.zig`（解析/fmt/emit-z）、`std/gui.z`（Node/布局/渲染/事件）、
+`runtime/zrt.c`（`zrt_ui_*`）、`tests/ui/`（e2e）、`theme/default.ztheme`（令牌）。
 
-```text
-zui: examples/todo.zui
-window TodoApp [d1]
-    attr title = "任务"
-    column [d2]
-        attr padding = 24
-        for item in state.todos [repeat]
-            attr key = item.id
-            row [d4]
-                checkbox [leaf]
-                    attr bind = item.done
-```
+## 6. 已知限制 / M4
 
-## 8. 已知缺口 / 风险
-
-1. UI 运行时、渲染器、Win32 后端均未实现（M2）——`emit-z` 产物目前不链接、不运行。
-2. 事件绑定只保留引用串，未做 Z 符号解析；未解析绑定最终必须在 M2 成为编译错误（§11.1.5-3）。
-3. `.ztheme` 尚无解析器/格式化器；主题令牌类型（颜色/数值）未强类型化。
-4. `for` 目前只做语法与 key 存在性检查；key 唯一性、稳定性（是否来自 `item.id`）留 M2。
-5. 自定义组件的 prop/事件接口（§11.1.5-2）未校验，需导入 `.zui` 组件定义后做接口检查。
-6. 深度口径“只有容器计层”是对 §11.1.4-1 的工程解释（规范示例自身按此口径才合法），
-   已在 `compiler/src/zui.zig` 与本文档注明。
+1. **无 X11/Win32 原生窗口**、无真实键鼠/IME/DPI/无障碍；headless 仅测试后端。
+2. 无真实事件循环/命中测试/焦点环；事件需手动 inject/poll/dispatch。
+3. 布局仅 row/column 栈式，无 flex/滚动/裁剪/文本换行/度量缓存；字体仅 ASCII 5×7。
+4. 主题 `.ztheme` 未实现解析/切换；颜色 prop 受 stdlib 当前 prop key 存储实现限制
+   （`node_prop_color` 依赖 key 匹配，当前可能只生效部分内建 key；e2e 用默认背景断言）。
+5. Node 树在 mount 生命周期内不释放；无增量重绘/脏矩形。
+6. 自定义组件 prop/事件接口校验、for key 稳定性校验留 M4。

@@ -1,0 +1,90 @@
+#![unsafe]
+
+module main;
+
+import std.gui as gui;
+import std.io;
+
+// M3-31 std.gui headless smoke fixture（手写 Z；不依赖 .zui emitter）。
+
+fn on_click() -> void {
+    io.println("handler_called");
+}
+
+fn main() -> !void {
+    var root = gui.node_new(gui.kind_window());
+    root.setProp("title", gui.prop_text("gui-demo"));
+    root.setProp("size", gui.prop_size(200.0, 120.0));
+    root.setProp("bg", gui.prop_text("#FF202020"));
+
+    var col = gui.node_new(gui.kind_column());
+    col.setProp("padding", gui.prop_num(4.0));
+    col.setProp("bg", gui.prop_text("#FFFFFFFF"));
+
+    var lab = gui.node_new(gui.kind_label());
+    lab.setProp("text", gui.prop_text("Hello"));
+    lab.setProp("fg", gui.prop_text("#FF000000"));
+    lab.setProp("width", gui.prop_num(100.0));
+    lab.setProp("height", gui.prop_num(20.0));
+
+    var btn = gui.node_new(gui.kind_button());
+    btn.setProp("text", gui.prop_text("OK"));
+    btn.setBinding("ok_clicked");
+    btn.setEvent("on_click", "on_click");
+
+    var inp = gui.node_new(gui.kind_input());
+    inp.setBinding("name_field");
+
+    col.addChild(lab);
+    col.addChild(btn);
+    col.addChild(inp);
+    root.addChild(col);
+
+    let ui = gui.gui_mount(root);
+    gui.gui_layout((&mut root) as *mut gui.Node);
+    gui.gui_render((&mut root) as *mut gui.Node);
+    gui.gui_present();
+
+    io.print("mount_ok=");
+    io.print_bool(ui.h != 0);
+    io.newline();
+    io.print("frame_count=");
+    io.print_int(gui.gui_frame_count() as i64);
+    io.newline();
+    io.print("bg_pixel=");
+    io.print_int(gui.gui_pixel(1, 115) as i64);
+    io.newline();
+    io.print("text_pixel_ok=");
+    io.print_bool(gui.gui_pixel(4, 4) == 0xFF000000);
+    io.newline();
+
+    gui.gui_inject_mouse(10, 12, 1);
+    if (gui.gui_poll()) |ev| {
+        io.print("mouse_event=");
+        io.print_int(ev.kind as i64);
+        io.print(",");
+        io.print_int(ev.mouse_x as i64);
+        io.print(",");
+        io.print_int(ev.mouse_y as i64);
+        io.newline();
+    } else {
+        io.println("mouse_event=none");
+    }
+    gui.gui_inject_key(65);
+    if (gui.gui_poll()) |ev| {
+        io.print("key_event=");
+        io.print_int(ev.kind as i64);
+        io.print(",");
+        io.print_int(ev.key as i64);
+        io.newline();
+    } else {
+        io.println("key_event=none");
+    }
+
+    gui.gui_register_handler("on_click", on_click);
+    gui.gui_dispatch("on_click");
+    io.println("dispatch_done");
+
+    gui.gui_close();
+    io.println("gui_demo_ok");
+}

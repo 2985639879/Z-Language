@@ -592,6 +592,11 @@ const char *zrt_error_name(uint32_t code) {
     if (code == (uint32_t)ZRT_ERR_WS_TOOBIG) return "WsTooBig";
     if (code == (uint32_t)ZRT_ERR_WS_IO) return "WsIo";
     if (code == (uint32_t)ZRT_ERR_WS_CLOSED) return "WsClosed";
+    if (code == (uint32_t)ZRT_ERR_UI_OPEN) return "UiOpen";
+    if (code == (uint32_t)ZRT_ERR_UI_SIZE) return "UiSize";
+    if (code == (uint32_t)ZRT_ERR_UI_HANDLE) return "UiHandle";
+    if (code == (uint32_t)ZRT_ERR_UI_EVENT) return "UiEvent";
+    if (code == (uint32_t)ZRT_ERR_UI_IO) return "UiIo";
     if (code == 0u) return "ok";
     for (i = 0; i < g_error_count; i++) {
         if (g_errors[i].code == code) return g_errors[i].name;
@@ -637,6 +642,11 @@ uint32_t zrt_error_code(const char *name) {
     if (strcmp(name, "WsTooBig") == 0) return (uint32_t)ZRT_ERR_WS_TOOBIG;
     if (strcmp(name, "WsIo") == 0) return (uint32_t)ZRT_ERR_WS_IO;
     if (strcmp(name, "WsClosed") == 0) return (uint32_t)ZRT_ERR_WS_CLOSED;
+    if (strcmp(name, "UiOpen") == 0) return (uint32_t)ZRT_ERR_UI_OPEN;
+    if (strcmp(name, "UiSize") == 0) return (uint32_t)ZRT_ERR_UI_SIZE;
+    if (strcmp(name, "UiHandle") == 0) return (uint32_t)ZRT_ERR_UI_HANDLE;
+    if (strcmp(name, "UiEvent") == 0) return (uint32_t)ZRT_ERR_UI_EVENT;
+    if (strcmp(name, "UiIo") == 0) return (uint32_t)ZRT_ERR_UI_IO;
     return 0u;
 }
 
@@ -5467,4 +5477,399 @@ int zrt_http_server_run(uint64_t handle, zrt_http_handler handler, uint8_t *user
         return rc;
     }
 #endif
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* Headless UI runtime (M3-31, docs/ui-runtime-contract.md §1)                */
+/* ------------------------------------------------------------------------- */
+
+/* Built-in original 5x7 ASCII bitmap font (95 glyphs for 32..126). Each glyph
+ * has 7 rows; a row's low 5 bits are the pixels left->right (bit4 = leftmost).
+ * Non-ASCII bytes render as '?'. */
+static const uint8_t zrt_ui_font5x7[95][7] = {
+    { 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u },
+    { 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x00u, 0x04u },
+    { 0x0Au, 0x0Au, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u },
+    { 0x0Au, 0x0Au, 0x1Fu, 0x0Au, 0x1Fu, 0x0Au, 0x0Au },
+    { 0x04u, 0x0Fu, 0x14u, 0x0Eu, 0x05u, 0x1Eu, 0x04u },
+    { 0x19u, 0x1Au, 0x02u, 0x04u, 0x08u, 0x16u, 0x13u },
+    { 0x0Cu, 0x12u, 0x14u, 0x08u, 0x0Au, 0x12u, 0x0Du },
+    { 0x04u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u },
+    { 0x02u, 0x04u, 0x08u, 0x08u, 0x08u, 0x04u, 0x02u },
+    { 0x08u, 0x04u, 0x02u, 0x02u, 0x02u, 0x04u, 0x08u },
+    { 0x00u, 0x04u, 0x15u, 0x0Eu, 0x15u, 0x04u, 0x00u },
+    { 0x00u, 0x04u, 0x04u, 0x1Fu, 0x04u, 0x04u, 0x00u },
+    { 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x04u, 0x08u },
+    { 0x00u, 0x00u, 0x00u, 0x1Fu, 0x00u, 0x00u, 0x00u },
+    { 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x04u },
+    { 0x01u, 0x01u, 0x02u, 0x04u, 0x08u, 0x10u, 0x10u },
+    { 0x0Eu, 0x11u, 0x13u, 0x15u, 0x19u, 0x11u, 0x0Eu },
+    { 0x04u, 0x0Cu, 0x04u, 0x04u, 0x04u, 0x04u, 0x0Eu },
+    { 0x0Eu, 0x11u, 0x01u, 0x02u, 0x04u, 0x08u, 0x1Fu },
+    { 0x1Fu, 0x02u, 0x04u, 0x02u, 0x01u, 0x11u, 0x0Eu },
+    { 0x02u, 0x06u, 0x0Au, 0x12u, 0x1Fu, 0x02u, 0x02u },
+    { 0x1Fu, 0x10u, 0x1Eu, 0x01u, 0x01u, 0x11u, 0x0Eu },
+    { 0x06u, 0x08u, 0x10u, 0x1Eu, 0x11u, 0x11u, 0x0Eu },
+    { 0x1Fu, 0x01u, 0x02u, 0x04u, 0x08u, 0x08u, 0x08u },
+    { 0x0Eu, 0x11u, 0x11u, 0x0Eu, 0x11u, 0x11u, 0x0Eu },
+    { 0x0Eu, 0x11u, 0x11u, 0x0Fu, 0x01u, 0x02u, 0x0Cu },
+    { 0x00u, 0x04u, 0x00u, 0x00u, 0x00u, 0x04u, 0x00u },
+    { 0x00u, 0x04u, 0x00u, 0x00u, 0x04u, 0x04u, 0x08u },
+    { 0x02u, 0x04u, 0x08u, 0x10u, 0x08u, 0x04u, 0x02u },
+    { 0x00u, 0x00u, 0x1Fu, 0x00u, 0x1Fu, 0x00u, 0x00u },
+    { 0x08u, 0x04u, 0x02u, 0x01u, 0x02u, 0x04u, 0x08u },
+    { 0x0Eu, 0x11u, 0x01u, 0x02u, 0x04u, 0x00u, 0x04u },
+    { 0x0Eu, 0x11u, 0x17u, 0x15u, 0x17u, 0x10u, 0x0Eu },
+    { 0x0Eu, 0x11u, 0x11u, 0x1Fu, 0x11u, 0x11u, 0x11u },
+    { 0x1Eu, 0x11u, 0x11u, 0x1Eu, 0x11u, 0x11u, 0x1Eu },
+    { 0x0Eu, 0x11u, 0x10u, 0x10u, 0x10u, 0x11u, 0x0Eu },
+    { 0x1Cu, 0x12u, 0x11u, 0x11u, 0x11u, 0x12u, 0x1Cu },
+    { 0x1Fu, 0x10u, 0x10u, 0x1Eu, 0x10u, 0x10u, 0x1Fu },
+    { 0x1Fu, 0x10u, 0x10u, 0x1Eu, 0x10u, 0x10u, 0x10u },
+    { 0x0Eu, 0x11u, 0x10u, 0x17u, 0x11u, 0x11u, 0x0Fu },
+    { 0x11u, 0x11u, 0x11u, 0x1Fu, 0x11u, 0x11u, 0x11u },
+    { 0x0Eu, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x0Eu },
+    { 0x07u, 0x02u, 0x02u, 0x02u, 0x02u, 0x12u, 0x0Cu },
+    { 0x11u, 0x12u, 0x14u, 0x18u, 0x14u, 0x12u, 0x11u },
+    { 0x10u, 0x10u, 0x10u, 0x10u, 0x10u, 0x10u, 0x1Fu },
+    { 0x11u, 0x1Bu, 0x15u, 0x15u, 0x11u, 0x11u, 0x11u },
+    { 0x11u, 0x19u, 0x15u, 0x13u, 0x11u, 0x11u, 0x11u },
+    { 0x0Eu, 0x11u, 0x11u, 0x11u, 0x11u, 0x11u, 0x0Eu },
+    { 0x1Eu, 0x11u, 0x11u, 0x1Eu, 0x10u, 0x10u, 0x10u },
+    { 0x0Eu, 0x11u, 0x11u, 0x11u, 0x15u, 0x12u, 0x0Du },
+    { 0x1Eu, 0x11u, 0x11u, 0x1Eu, 0x14u, 0x12u, 0x11u },
+    { 0x0Fu, 0x10u, 0x10u, 0x0Eu, 0x01u, 0x01u, 0x1Eu },
+    { 0x1Fu, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u },
+    { 0x11u, 0x11u, 0x11u, 0x11u, 0x11u, 0x11u, 0x0Eu },
+    { 0x11u, 0x11u, 0x11u, 0x11u, 0x11u, 0x0Au, 0x04u },
+    { 0x11u, 0x11u, 0x11u, 0x15u, 0x15u, 0x1Bu, 0x11u },
+    { 0x11u, 0x11u, 0x0Au, 0x04u, 0x0Au, 0x11u, 0x11u },
+    { 0x11u, 0x11u, 0x0Au, 0x04u, 0x04u, 0x04u, 0x04u },
+    { 0x1Fu, 0x01u, 0x02u, 0x04u, 0x08u, 0x10u, 0x1Fu },
+    { 0x0Eu, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x0Eu },
+    { 0x10u, 0x10u, 0x08u, 0x04u, 0x02u, 0x01u, 0x01u },
+    { 0x0Eu, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x0Eu },
+    { 0x04u, 0x0Au, 0x11u, 0x00u, 0x00u, 0x00u, 0x00u },
+    { 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x1Fu },
+    { 0x08u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u },
+    { 0x00u, 0x00u, 0x0Eu, 0x01u, 0x0Fu, 0x11u, 0x0Fu },
+    { 0x10u, 0x10u, 0x1Eu, 0x11u, 0x11u, 0x11u, 0x1Eu },
+    { 0x00u, 0x00u, 0x0Fu, 0x10u, 0x10u, 0x10u, 0x0Fu },
+    { 0x01u, 0x01u, 0x0Fu, 0x11u, 0x11u, 0x11u, 0x0Fu },
+    { 0x00u, 0x00u, 0x0Eu, 0x11u, 0x1Fu, 0x10u, 0x0Eu },
+    { 0x06u, 0x09u, 0x08u, 0x1Eu, 0x08u, 0x08u, 0x08u },
+    { 0x00u, 0x0Fu, 0x11u, 0x11u, 0x0Fu, 0x01u, 0x0Eu },
+    { 0x10u, 0x10u, 0x1Eu, 0x11u, 0x11u, 0x11u, 0x11u },
+    { 0x04u, 0x00u, 0x0Cu, 0x04u, 0x04u, 0x04u, 0x0Eu },
+    { 0x02u, 0x00u, 0x06u, 0x02u, 0x02u, 0x12u, 0x0Cu },
+    { 0x10u, 0x10u, 0x12u, 0x14u, 0x18u, 0x14u, 0x12u },
+    { 0x0Cu, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x0Eu },
+    { 0x00u, 0x00u, 0x1Au, 0x15u, 0x15u, 0x11u, 0x11u },
+    { 0x00u, 0x00u, 0x1Eu, 0x11u, 0x11u, 0x11u, 0x11u },
+    { 0x00u, 0x00u, 0x0Eu, 0x11u, 0x11u, 0x11u, 0x0Eu },
+    { 0x00u, 0x00u, 0x1Eu, 0x11u, 0x1Eu, 0x10u, 0x10u },
+    { 0x00u, 0x00u, 0x0Fu, 0x11u, 0x0Fu, 0x01u, 0x01u },
+    { 0x00u, 0x00u, 0x16u, 0x19u, 0x10u, 0x10u, 0x10u },
+    { 0x00u, 0x00u, 0x0Fu, 0x10u, 0x0Eu, 0x01u, 0x1Eu },
+    { 0x08u, 0x08u, 0x1Eu, 0x08u, 0x08u, 0x09u, 0x06u },
+    { 0x00u, 0x00u, 0x11u, 0x11u, 0x11u, 0x13u, 0x0Du },
+    { 0x00u, 0x00u, 0x11u, 0x11u, 0x11u, 0x0Au, 0x04u },
+    { 0x00u, 0x00u, 0x11u, 0x11u, 0x15u, 0x15u, 0x0Au },
+    { 0x00u, 0x00u, 0x11u, 0x0Au, 0x04u, 0x0Au, 0x11u },
+    { 0x00u, 0x00u, 0x11u, 0x11u, 0x0Fu, 0x01u, 0x0Eu },
+    { 0x00u, 0x00u, 0x1Fu, 0x02u, 0x04u, 0x08u, 0x1Fu },
+    { 0x02u, 0x04u, 0x04u, 0x08u, 0x04u, 0x04u, 0x02u },
+    { 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u },
+    { 0x08u, 0x04u, 0x04u, 0x02u, 0x04u, 0x04u, 0x08u },
+    { 0x00u, 0x00u, 0x08u, 0x15u, 0x02u, 0x00u, 0x00u },
+};
+
+
+#define ZRT_UI_MAX_HANDLES 64
+
+typedef struct zrt_ui {
+    int32_t w;
+    int32_t h;
+    uint32_t *fb;      /* w*h pixels, 0xAARRGGBB, row-major */
+    uint64_t frame_count; /* atomic */
+    int closed;           /* atomic */
+    zrt_ui_event queue[ZRT_UI_EVENT_QUEUE];
+    int q_head;
+    int q_len;
+    pthread_mutex_t mu;   /* protects queue */
+    int mu_ok;
+} zrt_ui;
+
+static pthread_mutex_t zrt_ui_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+static zrt_ui *zrt_ui_slots[ZRT_UI_MAX_HANDLES];
+static _Thread_local int32_t zrt_ui_last_error;
+
+static zrt_ui *zrt_ui_lookup(uint64_t handle) {
+    size_t idx;
+    zrt_ui *ui;
+    if (handle == 0u) return NULL;
+    idx = (size_t)(handle - 1u);
+    if (idx >= ZRT_UI_MAX_HANDLES) return NULL;
+    pthread_mutex_lock(&zrt_ui_reg_mu);
+    ui = zrt_ui_slots[idx];
+    pthread_mutex_unlock(&zrt_ui_reg_mu);
+    return ui;
+}
+
+static void zrt_ui_push(zrt_ui *ui, int32_t kind, int32_t a, int32_t b, int32_t c,
+                        int32_t d) {
+    int tail;
+    pthread_mutex_lock(&ui->mu);
+    if (ui->q_len >= ZRT_UI_EVENT_QUEUE) {
+        /* full ring: drop the oldest event (advisory overflow) */
+        ui->q_head = (ui->q_head + 1) % ZRT_UI_EVENT_QUEUE;
+        ui->q_len -= 1;
+        zrt_ui_last_error = ZRT_ERR_UI_EVENT;
+    }
+    tail = (ui->q_head + ui->q_len) % ZRT_UI_EVENT_QUEUE;
+    ui->queue[tail].kind = kind;
+    ui->queue[tail].a = a;
+    ui->queue[tail].b = b;
+    ui->queue[tail].c = c;
+    ui->queue[tail].d = d;
+    ui->q_len += 1;
+    pthread_mutex_unlock(&ui->mu);
+}
+
+uint64_t zrt_ui_open(int32_t w, int32_t h, zstr title) {
+    zrt_ui *ui = NULL;
+    uint64_t handle = 0u;
+    size_t idx;
+    (void)title; /* headless: title is informational only */
+    zrt_ui_last_error = 0;
+    if (w < 1 || h < 1 || w > ZRT_UI_MAX_DIM || h > ZRT_UI_MAX_DIM) {
+        zrt_ui_last_error = ZRT_ERR_UI_SIZE;
+        return 0u;
+    }
+    ui = (zrt_ui *)calloc(1u, sizeof *ui);
+    if (ui == NULL) {
+        zrt_ui_last_error = ZRT_ERR_UI_OPEN;
+        return 0u;
+    }
+    ui->fb = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
+    if (ui->fb == NULL) {
+        free(ui);
+        zrt_ui_last_error = ZRT_ERR_UI_OPEN;
+        return 0u;
+    }
+    ui->w = w;
+    ui->h = h;
+    if (pthread_mutex_init(&ui->mu, NULL) != 0) {
+        free(ui->fb);
+        free(ui);
+        zrt_ui_last_error = ZRT_ERR_UI_OPEN;
+        return 0u;
+    }
+    ui->mu_ok = 1;
+    pthread_mutex_lock(&zrt_ui_reg_mu);
+    for (idx = 0u; idx < ZRT_UI_MAX_HANDLES; idx++) {
+        if (zrt_ui_slots[idx] == NULL) {
+            zrt_ui_slots[idx] = ui;
+            handle = (uint64_t)idx + 1u;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&zrt_ui_reg_mu);
+    if (handle == 0u) {
+        (void)pthread_mutex_destroy(&ui->mu);
+        free(ui->fb);
+        free(ui);
+        zrt_ui_last_error = ZRT_ERR_UI_OPEN;
+    }
+    return handle;
+}
+
+void zrt_ui_close(uint64_t handle) {
+    zrt_ui *ui;
+    size_t idx;
+    if (handle == 0u || handle > ZRT_UI_MAX_HANDLES) return;
+    idx = (size_t)(handle - 1u);
+    pthread_mutex_lock(&zrt_ui_reg_mu);
+    ui = zrt_ui_slots[idx];
+    zrt_ui_slots[idx] = NULL;
+    pthread_mutex_unlock(&zrt_ui_reg_mu);
+    if (ui == NULL) return;
+    if (ui->mu_ok) (void)pthread_mutex_destroy(&ui->mu);
+    free(ui->fb);
+    free(ui);
+}
+
+int32_t zrt_ui_width(uint64_t handle) {
+    zrt_ui *ui = zrt_ui_lookup(handle);
+    return ui == NULL ? 0 : ui->w;
+}
+
+int32_t zrt_ui_height(uint64_t handle) {
+    zrt_ui *ui = zrt_ui_lookup(handle);
+    return ui == NULL ? 0 : ui->h;
+}
+
+void zrt_ui_clear(uint64_t handle, uint32_t rgba) {
+    zrt_ui *ui = zrt_ui_lookup(handle);
+    size_t i;
+    size_t n;
+    if (ui == NULL) return;
+    n = (size_t)ui->w * (size_t)ui->h;
+    for (i = 0; i < n; i++) ui->fb[i] = rgba;
+}
+
+void zrt_ui_fill_rect(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t h,
+                      uint32_t rgba) {
+    zrt_ui *ui = zrt_ui_lookup(handle);
+    int64_t x0;
+    int64_t y0;
+    int64_t x1;
+    int64_t y1;
+    int64_t yy;
+    int64_t xx;
+    if (ui == NULL) return;
+    if (w <= 0 || h <= 0) return;
+    x0 = (int64_t)x;
+    y0 = (int64_t)y;
+    x1 = x0 + (int64_t)w;
+    y1 = y0 + (int64_t)h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int64_t)ui->w) x1 = (int64_t)ui->w;
+    if (y1 > (int64_t)ui->h) y1 = (int64_t)ui->h;
+    if (x0 >= x1 || y0 >= y1) return;
+    for (yy = y0; yy < y1; yy++) {
+        uint32_t *row = ui->fb + (size_t)yy * (size_t)ui->w;
+        for (xx = x0; xx < x1; xx++) row[xx] = rgba;
+    }
+}
+
+/* Draw one 5x7 glyph (scale may be > 1); clipped to the framebuffer. */
+static void zrt_ui_blit_glyph(zrt_ui *ui, const uint8_t *rows, int64_t px, int64_t py,
+                              int32_t scale, uint32_t rgba) {
+    int32_t gy;
+    int32_t gx;
+    for (gy = 0; gy < 7; gy++) {
+        uint8_t bits = rows[gy];
+        for (gx = 0; gx < 5; gx++) {
+            int64_t x;
+            int64_t y;
+            int32_t sy;
+            int32_t sx;
+            if ((bits & (uint8_t)(1u << (4 - gx))) == 0u) continue;
+            x = px + (int64_t)gx * scale;
+            y = py + (int64_t)gy * scale;
+            for (sy = 0; sy < scale; sy++) {
+                if (y + sy < 0 || y + sy >= ui->h) continue;
+                for (sx = 0; sx < scale; sx++) {
+                    if (x + sx < 0 || x + sx >= ui->w) continue;
+                    ui->fb[(size_t)(y + sy) * (size_t)ui->w + (size_t)(x + sx)] = rgba;
+                }
+            }
+        }
+    }
+}
+
+void zrt_ui_draw_text(uint64_t handle, int32_t x, int32_t y, zstr s, uint32_t rgba,
+                      int32_t scale) {
+    zrt_ui *ui = zrt_ui_lookup(handle);
+    size_t i;
+    if (ui == NULL) return;
+    if (scale < 1 || scale > 1024) {
+        zrt_ui_last_error = ZRT_ERR_UI_SIZE;
+        return;
+    }
+    if (s.ptr == NULL || s.len == 0u) return;
+    for (i = 0; i < s.len; i++) {
+        uint8_t ch = s.ptr[i];
+        int idx;
+        if (ch < 32u || ch > 126u) {
+            idx = '?' - 32; /* non-ASCII -> '?' */
+        } else {
+            idx = (int)ch - 32;
+        }
+        zrt_ui_blit_glyph(ui, zrt_ui_font5x7[idx], (int64_t)x + (int64_t)i * 6 * scale,
+                          (int64_t)y, scale, rgba);
+    }
+}
+
+uint32_t zrt_ui_pixel(uint64_t handle, int32_t x, int32_t y) {
+    zrt_ui *ui = zrt_ui_lookup(handle);
+    if (ui == NULL) return 0u;
+    if (x < 0 || y < 0 || x >= ui->w || y >= ui->h) return 0u;
+    return ui->fb[(size_t)y * (size_t)ui->w + (size_t)x];
+}
+
+void zrt_ui_present(uint64_t handle) {
+    zrt_ui *ui = zrt_ui_lookup(handle);
+    if (ui == NULL) return;
+    (void)__atomic_add_fetch(&ui->frame_count, 1u, __ATOMIC_RELAXED);
+}
+
+int32_t zrt_ui_poll(uint64_t handle, zrt_ui_event *out) {
+    zrt_ui *ui = zrt_ui_lookup(handle);
+    int closed;
+    if (ui == NULL) {
+        zrt_ui_last_error = ZRT_ERR_UI_HANDLE;
+        return -1;
+    }
+    if (out == NULL) {
+        zrt_ui_last_error = ZRT_ERR_UI_EVENT;
+        return -1;
+    }
+    pthread_mutex_lock(&ui->mu);
+    if (ui->q_len > 0) {
+        *out = ui->queue[ui->q_head];
+        ui->q_head = (ui->q_head + 1) % ZRT_UI_EVENT_QUEUE;
+        ui->q_len -= 1;
+        pthread_mutex_unlock(&ui->mu);
+        return 1;
+    }
+    closed = __atomic_load_n(&ui->closed, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&ui->mu);
+    return closed ? -1 : 0;
+}
+
+int32_t zrt_ui_poll_raw(uint64_t handle, uint8_t *out) {
+    zrt_ui_event ev;
+    int32_t rc;
+    if (out == NULL) {
+        zrt_ui_last_error = ZRT_ERR_UI_EVENT;
+        return -1;
+    }
+    rc = zrt_ui_poll(handle, &ev);
+    if (rc == 1) {
+        memcpy(out, &ev, sizeof ev);
+    }
+    return rc;
+}
+
+void zrt_ui_inject_key(uint64_t handle, int32_t key) {
+    zrt_ui *ui = zrt_ui_lookup(handle);
+    if (ui == NULL) return;
+    zrt_ui_push(ui, 1, key, 0, 0, 0);
+}
+
+void zrt_ui_inject_mouse(uint64_t handle, int32_t x, int32_t y, int32_t buttons) {
+    zrt_ui *ui = zrt_ui_lookup(handle);
+    if (ui == NULL) return;
+    zrt_ui_push(ui, 2, x, y, buttons, 0);
+}
+
+void zrt_ui_inject_close(uint64_t handle) {
+    zrt_ui *ui = zrt_ui_lookup(handle);
+    if (ui == NULL) return;
+    __atomic_store_n(&ui->closed, 1, __ATOMIC_RELAXED);
+    zrt_ui_push(ui, 3, 0, 0, 0, 0);
+}
+
+uint64_t zrt_ui_frame_count(uint64_t handle) {
+    zrt_ui *ui = zrt_ui_lookup(handle);
+    if (ui == NULL) return 0u;
+    return __atomic_load_n(&ui->frame_count, __ATOMIC_RELAXED);
+}
+
+int32_t zrt_ui_error(void) {
+    return zrt_ui_last_error;
 }

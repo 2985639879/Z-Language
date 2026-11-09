@@ -145,6 +145,14 @@ jobs:
       - name: HTTP/2 h2c end-to-end (§15.2, loopback)
         run: bash tests/http2/run.sh
 
+      - name: Headless UI runtime + std.gui end-to-end (§11.1)
+        run: bash tests/ui/run.sh
+
+      - name: Runtime headless UI self-tests
+        run: |
+          zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c runtime/test_zrt_ui.c -I runtime -o /tmp/zrt_ui
+          /tmp/zrt_ui
+
       - name: Platform check matrix (§7.4.2)
         run: bash tools/check_platform_matrix.sh --quick
 

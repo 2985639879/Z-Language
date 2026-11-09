@@ -1,0 +1,14 @@
+// M3-31 zui -> std.gui headless e2e fixture (tooling-owned; prefix zui_).
+// Uses std.gui default window background (0xFF202020); text is drawn by the
+// label/button/input renderer, which the e2e asserts via non-background pixels.
+window UiDemo {
+    title: "ZUI demo"
+    size: (200, 120)
+    bg: "#112233"
+
+    column padding: 8 {
+        label "Hello ZUI"
+        button "Click" on_click: click_demo
+        input id: name placeholder: "type"
+    }
+}

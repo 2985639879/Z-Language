@@ -871,6 +871,70 @@ int64_t zrt_ws_recv(int64_t fd, uint8_t *buf, size_t cap, int32_t *opcode);
 int32_t zrt_ws_close(int64_t fd, int32_t code);
 
 /* ------------------------------------------------------------------------- */
+/* Headless UI runtime (M3-31, docs/ui-runtime-contract.md §1)                */
+/* ------------------------------------------------------------------------- */
+/* Headless framebuffer + built-in 5x7 ASCII font + input event ring. No
+ * windowing backend: present() only increments the frame counter and the
+ * inject_* calls are the only event sources (tests / std.gui). X11/Windows
+ * backends are M4 work.
+ *
+ * framebuffer: w*h u32 pixels, row-major, packed 0xAARRGGBB, initialised to
+ * 0x00000000 (transparent black). open() validates 1 <= w,h <=
+ * ZRT_UI_MAX_DIM (4096) and returns a handle, or 0 on failure;
+ * zrt_ui_error() reports the last ZRT_ERR_UI_* code (TLS, 0 = ok).
+ * All functions are no-ops / return 0 for handle 0 and after close; a closed
+ * handle stays a no-op (slots are reused only after close).
+ *
+ * Events: 64-entry ring per UI handle; inject_* and poll are thread-safe
+ * (per-UI mutex). kind: 1=key (a=key), 2=mouse (a=x,b=y,c=buttons),
+ * 3=close (headless: no a/b/c/d). poll returns 1 with an event, 0 when none,
+ * -1 when the UI is closed/invalid. `zrt_ui_close` (destroy) is not
+ * thread-safe against concurrent use of the same handle.
+ *
+ * Text: built-in 5x7 ASCII bitmap, printable 32..126, non-ASCII bytes render
+ * as '?', scale >= 1 (scale < 1 is a no-op), clipping at the framebuffer
+ * edges; each glyph advances 6*scale pixels.
+ *
+ * Z binding: use zrt_ui_poll_raw(ui, *mut u8) with 5 x i32 [kind,a,b,c,d]
+ * (the C zrt_ui_poll takes zrt_ui_event*, which Z cannot name); other calls
+ * map directly; title/text use zstr (repo string ABI).
+ */
+#define ZRT_UI_MAX_DIM 4096
+#define ZRT_UI_EVENT_QUEUE 64
+
+typedef struct zrt_ui_event {
+    int32_t kind; /* 0=none 1=key 2=mouse 3=close 4=resize(reserved) */
+    int32_t a;
+    int32_t b;
+    int32_t c;
+    int32_t d;
+} zrt_ui_event;
+
+#define ZRT_ERR_UI_OPEN ((int32_t)-4030)   /* open failed (registry/alloc)      */
+#define ZRT_ERR_UI_SIZE ((int32_t)-4031)   /* invalid width/height/scale        */
+#define ZRT_ERR_UI_HANDLE ((int32_t)-4032) /* invalid/closed ui handle         */
+#define ZRT_ERR_UI_EVENT ((int32_t)-4033)  /* invalid event pointer/queue      */
+#define ZRT_ERR_UI_IO ((int32_t)-4034)     /* headless backend failure          */
+
+uint64_t zrt_ui_open(int32_t w, int32_t h, zstr title);
+void zrt_ui_close(uint64_t ui);
+int32_t zrt_ui_width(uint64_t ui);
+int32_t zrt_ui_height(uint64_t ui);
+void zrt_ui_clear(uint64_t ui, uint32_t rgba);
+void zrt_ui_fill_rect(uint64_t ui, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t rgba);
+void zrt_ui_draw_text(uint64_t ui, int32_t x, int32_t y, zstr s, uint32_t rgba, int32_t scale);
+uint32_t zrt_ui_pixel(uint64_t ui, int32_t x, int32_t y);
+void zrt_ui_present(uint64_t ui);
+int32_t zrt_ui_poll(uint64_t ui, zrt_ui_event *out);
+/* Z-friendly event accessor: writes 5 x i32 (kind,a,b,c,d) at `out`. */
+int32_t zrt_ui_poll_raw(uint64_t ui, uint8_t *out);
+void zrt_ui_inject_key(uint64_t ui, int32_t key);
+void zrt_ui_inject_mouse(uint64_t ui, int32_t x, int32_t y, int32_t buttons);
+void zrt_ui_inject_close(uint64_t ui);
+uint64_t zrt_ui_frame_count(uint64_t ui);
+int32_t zrt_ui_error(void);
+
+/* ------------------------------------------------------------------------- */
 /* Checked arithmetic (§13.4 checks stay enabled in every build mode)        */
 /* ------------------------------------------------------------------------- */
 

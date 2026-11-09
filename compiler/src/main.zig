@@ -592,10 +592,26 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
 
     if (std.mem.eql(u8, cmd, "ui")) {
         if (rest.len < 2) {
-            try stderr.writeAll("z ui: usage: z ui <dump|emit-z> <file.zui>\n");
+            try stderr.writeAll("z ui: usage: z ui <dump|emit-z> <file.zui> [-o OUT]\n");
             return 2;
         }
-        return cmdUi(alloc, rest[0], rest[1], stdout, stderr);
+        var ui_out: ?[]const u8 = null;
+        var ui_i: usize = 2;
+        while (ui_i < rest.len) : (ui_i += 1) {
+            const a = rest[ui_i];
+            if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--output")) {
+                ui_i += 1;
+                if (ui_i >= rest.len) {
+                    try stderr.writeAll("z ui: -o requires a path\n");
+                    return 2;
+                }
+                ui_out = rest[ui_i];
+            } else {
+                try stderr.print("z ui: unknown option '{s}'\n", .{a});
+                return 2;
+            }
+        }
+        return cmdUi(alloc, rest[0], rest[1], ui_out, stdout, stderr);
     }
 
     try stderr.print("z: unknown command '{s}' (try `z help`)\n", .{cmd});
@@ -1047,7 +1063,7 @@ fn cmdTest(alloc: std.mem.Allocator, target: []const u8, opts: TestOpts, stdout:
     return 1;
 }
 
-fn cmdUi(alloc: std.mem.Allocator, what: []const u8, path: []const u8, stdout: anytype, stderr: anytype) !u8 {
+fn cmdUi(alloc: std.mem.Allocator, what: []const u8, path: []const u8, out_path: ?[]const u8, stdout: anytype, stderr: anytype) !u8 {
     const source = std.fs.cwd().readFileAlloc(alloc, path, 64 * 1024 * 1024) catch |e| {
         try stderr.print("z ui: cannot read {s}: {s}\n", .{ path, @errorName(e) });
         return 2;
@@ -1064,7 +1080,14 @@ fn cmdUi(alloc: std.mem.Allocator, what: []const u8, path: []const u8, stdout: a
             try stderr.print("z ui: {s}\n", .{@errorName(e)});
             return 1;
         };
-        try stdout.writeAll(z);
+        if (out_path) |op| {
+            std.fs.cwd().writeFile(.{ .sub_path = op, .data = z }) catch |e| {
+                try stderr.print("z ui: cannot write {s}: {s}\n", .{ op, @errorName(e) });
+                return 2;
+            };
+        } else {
+            try stdout.writeAll(z);
+        }
         return 0;
     }
     try stderr.print("z ui: unknown action '{s}'\n", .{what});
