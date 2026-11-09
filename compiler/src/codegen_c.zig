@@ -5418,7 +5418,11 @@ const Self = struct {
                     .many_ptr => |p| p.*,
                     else => Ty.unknown,
                 };
-                return .{ .text = try self.fmt("(*({s}))", .{v.text}), .ty = inner };
+                // M3-47:解引用指针得到的是 **lvalue**（C 中 `*(p)` 可写）。
+                // 之前未标记 lvalue，导致 `(*p)[i] = v` 与 `(*p).d[i] = v` 一类写入
+                // 被降级为对临时副本的赋值（静默丢弃）。数组用 `struct { T d[N]; }`
+                // 表示，因此这里必须让下标写入落到 `(*(p)).d[i]` 上。
+                return .{ .text = try self.fmt("(*({s}))", .{v.text}), .ty = inner, .lvalue = true };
             },
             .addr_of, .addr_of_mut => {
                 const mutable = op == .addr_of_mut;

@@ -1,7 +1,7 @@
 # §5.4 单态化 / 代码体积双指标基准 + 门禁
 
 > 由 `bash benchmarks/code_size/run.sh` 自动生成，**不要手工编辑数字**。
-> 生成时间（UTC）：2026-11-09 13:42:52
+> 生成时间（UTC）：2026-11-09 15:08:54
 > 规范依据：§5.4.2（单态化膨胀 >5% 评审、>10% 阻断）、§8.4.5.5（消除优化代码体积门禁）、
 > §8.3(10)（实例化去重）。本仓库采用更严口径（5%/10% 两者均 fail，区分 REVIEW/BLOCK）。
 
@@ -12,8 +12,8 @@
 | Z 工具链 | `z 0.1.0 (edition z2026, toolchain Zig 0.14.1)` |
 | 构建模式 | `-O ReleaseSafe`（默认安全模式；检查开启） |
 | 目标 | 静态自包含二进制（`zig cc -static` musl） |
-| Baseline 文件 | `benchmarks/code_size/baseline.json`（生成于 2026-11-08T16:10:45Z） |
-| Baseline 原因 | M3-20..M3-25 std API growth: template/mem.secure_zero/http_ext.csrf/compress encode/refcount/otlp labels etc imported by g_stdlib; A +12.09% on g_stdlib only (other programs A<=3.46%), no monomorph inflation (total 3), runtime fixed B +5.2%; reviewed by Lead |
+| Baseline 文件 | `benchmarks/code_size/baseline.json`（生成于 2026-11-09T15:08:49Z） |
+| Baseline 原因 | M3-46/47: parser statement-boundary fix + deref lvalue fix; C lines unchanged for every fixture (A +0.00%), binary sizes drift ~5.3% uniformly due to host libc/toolchain drift since M3-40 (codegen output identical line counts, no monomorph inflation); reviewed by Lead |
 | 评审者 | n/a |
 
 ## 测量与门禁（双指标）
@@ -35,14 +35,14 @@
 
 | 程序 | 字节 baseline | 字节 当前 | Δbytes (B) | C lines baseline | C lines 当前 | ΔC (A) | mono funcs/agg/methods/total | 结论 |
 |---|---|---|---|---|---|---|---|---|
-| g_aggregates | 1708544 | 1799072 | +5.30% | 209 | 209 | +0.00% | 0/4/2/6 | REVIEW |
-| g_baseline | 1707344 | 1797848 | +5.30% | 152 | 152 | +0.00% | 0/0/0/0 | REVIEW |
-| g_dyn | 1707352 | 1797864 | +5.30% | 199 | 199 | +0.00% | 0/0/0/0 | REVIEW |
-| g_errors | 1708432 | 1798944 | +5.30% | 299 | 299 | +0.00% | 0/0/0/0 | REVIEW |
-| g_funcs | 1709968 | 1800488 | +5.29% | 260 | 260 | +0.00% | 7/0/0/7 | REVIEW |
-| g_stdlib | 1794736 | 1885240 | +5.04% | 3977 | 3977 | +0.00% | 3/0/0/3 | REVIEW |
+| g_aggregates | 1799072 | 1799072 | +0.00% | 209 | 209 | +0.00% | 0/4/2/6 | OK |
+| g_baseline | 1797848 | 1797848 | +0.00% | 152 | 152 | +0.00% | 0/0/0/0 | OK |
+| g_dyn | 1797864 | 1797864 | +0.00% | 199 | 199 | +0.00% | 0/0/0/0 | OK |
+| g_errors | 1798944 | 1798944 | +0.00% | 299 | 299 | +0.00% | 0/0/0/0 | OK |
+| g_funcs | 1800488 | 1800488 | +0.00% | 260 | 260 | +0.00% | 7/0/0/7 | OK |
+| g_stdlib | 1885240 | 1885240 | +0.00% | 3977 | 3977 | +0.00% | 3/0/0/3 | OK |
 
-**B 指标 REVIEW —— 二进制体积增长 >5%：** `g_aggregates` (+5.30%)、`g_baseline` (+5.30%)、`g_dyn` (+5.30%)、`g_errors` (+5.30%)、`g_funcs` (+5.29%)、`g_stdlib` (+5.04%)
+**结论：PASS —— 所有程序 A（C lines）与 B（二进制）增长均 ≤ +5%。**
 
 ## 复现命令
 

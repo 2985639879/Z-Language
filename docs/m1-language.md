@@ -992,7 +992,7 @@ zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c runtime/test_zr
    parser 在产生 block-like 表达式（`if`/`match`/`unsafe{}`/`try{}`/`scope{}`/`comptime{}`/
    裸块）后置位 `block_expr_just_parsed`，所有二元运算符循环据此终止，语句边界恢复正确。
    回归用例：`tests/cases/if_then_ptr_store.z` 与 parser 两个单测。
-3. **`(*p)[i] = v`（通过 `*mut [N]T` 写数组元素）不生效**（未修复，M4）：写入被静默丢弃。
+3. ~~**`(*p)[i] = v`（通过 `*mut [N]T` 写数组元素）不生效**~~ ★ **已修复（M3-47）**：根因在 codegen——`*p` 没有被标记为 lvalue，数组下标写入因此被降级为对临时副本赋值。现在两种形态都正确写入。回归用例：`tests/cases/ptr_aggregate_store.z`。原始症状存档：
    ```z
    fn set_first(p: *mut [4]u8) -> void { (*p)[0] = 7; }  // 调用后数组仍是 0
    ```
