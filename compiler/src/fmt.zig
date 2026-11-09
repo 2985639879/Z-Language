@@ -410,6 +410,10 @@ const Formatter = struct {
     fn noteToken(self: *Formatter, tag: token.Tag) void {
         if (!self.at_stmt_start) return;
         if (tag == .hash or tag == .kw_pub) return;
+        // M3-35: `shared` before `class`/`struct` is a transparent modifier like
+        // `pub`; it must not clear at_stmt_start (otherwise the following
+        // aggregate keyword never opens a decl body).
+        if (tag == .kw_shared) return;
         if (self.line_first_tag) |first| {
             if (first == .hash) return;
         }
@@ -710,6 +714,21 @@ const Formatter = struct {
             },
             .kw_struct, .kw_class, .kw_enum, .kw_interface, .kw_impl => {
                 if (stmt_start) try self.pending.append(.{ .kind = .decl, .is_stmt = true });
+                try self.emitToken(t, false);
+            },
+            .kw_shared => {
+                // M3-35: `shared class C` / `shared struct S` — the `shared`
+                // modifier must not hide the following aggregate keyword from
+                // decl detection; it is itself a decl start when followed by
+                // `class`/`struct` (statement-start, next significant token).
+                if (stmt_start) {
+                    var is_agg = false;
+                    if (self.nextSigIndex(i + 1, true)) |ni| {
+                        const nt = self.toks[ni].tag;
+                        if (nt == .kw_class or nt == .kw_struct) is_agg = true;
+                    }
+                    if (is_agg) try self.pending.append(.{ .kind = .decl, .is_stmt = true });
+                }
                 try self.emitToken(t, false);
             },
             .ident => {

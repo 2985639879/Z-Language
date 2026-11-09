@@ -84,7 +84,7 @@ pub const Env = struct {
             .named => |n| blk: {
                 const args = try self.alloc.alloc(*ast.TypeRef, n.args.len);
                 for (n.args, 0..) |a, i| args[i] = try self.typeRef(a);
-                break :blk .{ .named = .{ .name = n.name, .args = args } };
+                break :blk .{ .named = .{ .name = n.name, .args = args, .shared = n.shared } };
             },
             // RFC-0015: integer value arguments clone verbatim.
             .int_lit => |v| .{ .int_lit = v },
@@ -132,7 +132,7 @@ pub const Env = struct {
             .named => |n| blk: {
                 const args = try self.alloc.alloc(*ast.TypeRef, n.args.len);
                 for (n.args, 0..) |a, i| args[i] = try self.groundClone(a);
-                break :blk .{ .named = .{ .name = n.name, .args = args } };
+                break :blk .{ .named = .{ .name = n.name, .args = args, .shared = n.shared } };
             },
             .int_lit => |v| .{ .int_lit = v },
             .array_param => |x| .{ .array_param = .{ .name = x.name, .elem = try self.groundClone(x.elem) } },

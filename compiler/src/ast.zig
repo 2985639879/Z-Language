@@ -53,6 +53,8 @@ pub const TypeRef = union(enum) {
     pub const Named = struct {
         name: []const u8,
         args: []const *TypeRef = &.{},
+        /// `shared Foo` — language-level shared marker (§4.1, M3-35). Default false.
+        shared: bool = false,
     };
     pub const Array = struct {
         len: u64,
@@ -348,6 +350,8 @@ pub const StructDecl = struct {
     fields: []const FieldDecl,
     methods: []const *FnDecl,
     span: Span,
+    /// `shared class C { ... }` / `shared struct S` (M3-35).
+    is_shared: bool = false,
 };
 
 pub const EnumVariant = struct {

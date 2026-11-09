@@ -110,6 +110,8 @@ pub fn check(
         .impl_decls = std.ArrayList(*const ast.ImplDecl).init(alloc),
         .const_decls = std.StringHashMap(*const ast.ConstDecl).init(alloc),
         .const_order = std.ArrayList(*const ast.ConstDecl).init(alloc),
+        .shared_agg_names = std.StringHashMap(void).init(alloc),
+        .shared_type_ids = std.AutoHashMap(TypeId, void).init(alloc),
         .const_scalars = std.StringHashMap(CtValue).init(alloc),
         .error_set_decls = std.StringHashMap(*const ast.ErrorSetDecl).init(alloc),
         .call_decls = std.AutoHashMap(*const ast.Expr, *const ast.FnDecl).init(alloc),
@@ -306,6 +308,11 @@ const Checker = struct {
     impl_decls: std.ArrayList(*const ast.ImplDecl),
     const_decls: std.StringHashMap(*const ast.ConstDecl),
     const_order: std.ArrayList(*const ast.ConstDecl),
+    /// M3-35: language-level shared markers. `shared_agg_names` holds names of
+    /// `shared class/struct` declarations; `shared_type_ids` holds type ids seen
+    /// through a `shared T` type annotation.
+    shared_agg_names: std.StringHashMap(void),
+    shared_type_ids: std.AutoHashMap(TypeId, void),
     /// RFC-0004 M3-19: scalar values of module-level `const`s (int/bool) for
     /// comptime-block lookup. Only previously checked consts are present
     /// (source-order / "already defined" policy).
@@ -374,6 +381,8 @@ const Checker = struct {
         self.impl_decls.deinit();
         self.const_decls.deinit();
         self.const_order.deinit();
+        self.shared_agg_names.deinit();
+        self.shared_type_ids.deinit();
         self.const_scalars.deinit();
         self.error_set_decls.deinit();
         self.call_decls.deinit();
@@ -1003,13 +1012,26 @@ const Checker = struct {
         return std.mem.eql(u8, base, "Channel");
     }
 
+    /// M3-35: `shared class C`/`shared struct S` declarations, or generic
+    /// instances of such declarations (`C$i32`).
+    fn isSharedTypeName(self: *Checker, name: []const u8) bool {
+        if (self.shared_agg_names.contains(name)) return true;
+        const base = if (std.mem.indexOfScalar(u8, name, '$')) |i| name[0..i] else name;
+        return self.shared_agg_names.contains(base);
+    }
+
     fn isSendNamed(self: *Checker, name: []const u8, depth: u32, shared: bool) bool {
         if (std.mem.startsWith(u8, name, "dyn ")) return false;
+        const is_shared = shared or self.isSharedTypeName(name);
         if (self.prog.aggregates.get(name)) |agg| {
-            // Class values: only thread-safe Channel handles may move by value.
-            if (!shared and agg.kind == .class) return isSendHandleClassName(name);
+            // Non-shared class values cannot move across threads by value;
+            // only the synchronized Channel handle is an exception. A `shared`
+            // class/struct may move, but its fields must be Send (value) or
+            // Sync (shared reference): mutable/raw pointers are rejected, `str`
+            // is fine, nested aggregates are checked recursively.
+            if (!is_shared and agg.kind == .class) return isSendHandleClassName(name);
             for (agg.fields) |f| {
-                const ok = if (shared) self.isSendShared(f.ty, depth + 1) else self.isSendValue(f.ty, depth + 1);
+                const ok = if (is_shared) self.isSendShared(f.ty, depth + 1) else self.isSendValue(f.ty, depth + 1);
                 if (!ok) return false;
             }
             return true;
@@ -1017,7 +1039,7 @@ const Checker = struct {
         if (self.prog.enums.get(name)) |en| {
             for (en.variants) |v| {
                 if (v.payload) |pt| {
-                    const ok = if (shared) self.isSendShared(pt, depth + 1) else self.isSendValue(pt, depth + 1);
+                    const ok = if (is_shared) self.isSendShared(pt, depth + 1) else self.isSendValue(pt, depth + 1);
                     if (!ok) return false;
                 }
             }
@@ -1037,7 +1059,7 @@ const Checker = struct {
             .optional => |c| self.isSendValue(c, depth + 1),
             .error_union => |c| self.isSendValue(c, depth + 1),
             .array => |a| self.isSendValue(a.elem, depth + 1),
-            .named => |n| self.isSendNamed(n, depth, false),
+            .named => |n| self.isSendNamed(n, depth, self.shared_type_ids.contains(id)),
         };
     }
 
@@ -1205,6 +1227,12 @@ const Checker = struct {
     fn resolveType(self: *Checker, ref: *const ast.TypeRef, span: Span) anyerror!TypeId {
         switch (ref.*) {
             .named => |n| {
+                if (n.shared) {
+                    var inner = ast.TypeRef{ .named = .{ .name = n.name, .args = n.args, .shared = false } };
+                    const inner_id = try self.resolveType(&inner, span);
+                    if (inner_id != types.unknown_type) try self.shared_type_ids.put(inner_id, {});
+                    return inner_id;
+                }
                 if (self.lookupSubst(n.name)) |id| return id;
                 if (std.mem.eql(u8, n.name, "Self")) {
                     if (self.curSelfType()) |st| return st;
@@ -2356,6 +2384,7 @@ const Checker = struct {
                 };
                 try self.prog.aggregates.put(decl.name, info);
                 try self.agg_decls.put(decl.name, decl);
+                if (decl.is_shared) try self.shared_agg_names.put(decl.name, {});
             },
             .enum_decl => |decl| {
                 if (self.isUserTypeName(decl.name)) {
@@ -6771,6 +6800,16 @@ fn structDeclEx(alloc: std.mem.Allocator, kind: ast.AggregateKind, name: []const
     const p = try alloc.create(ast.StructDecl);
     p.* = .{ .kind = kind, .name = name, .fields = fields, .methods = methods, .span = tspan(1) };
     return p;
+}
+
+fn sharedAggDecl(alloc: std.mem.Allocator, kind: ast.AggregateKind, name: []const u8, fields: []const ast.FieldDecl, is_shared: bool) !*ast.StructDecl {
+    const d = try structDeclEx(alloc, kind, name, fields, &.{});
+    d.is_shared = is_shared;
+    return d;
+}
+
+fn namedShared(alloc: std.mem.Allocator, name: []const u8) !*ast.TypeRef {
+    return makeType(alloc, .{ .named = .{ .name = name, .shared = true } });
 }
 
 fn errVariant(name: []const u8) ast.ErrorVariant {
@@ -13698,4 +13737,141 @@ test "E0512 comptime reflection missing type argument" {
     const diags = try runChecked(&arena, &file);
     try expectCodeCount(&diags, "E0512", 1);
     try expectDiagContains(&diags, "E0512", "requires a type argument");
+}
+
+
+// ===========================================================================
+// M3-35: language-level `shared` + Send/Sync
+// ===========================================================================
+
+test "positive: shared class with scalar fields can be spawned" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cdecl = try sharedAggDecl(a, .class, "C", &.{
+        fieldDecl(a, "x", try i32T(a)),
+        fieldDecl(a, "y", try i32T(a)),
+    }, true);
+    const worker = try fnDecl(a, "worker", &.{paramDecl("c", try named(a, "C"))}, null, try mkBlock(a, &.{}, null));
+    const scope_expr = try scopeBlockExpr(a, try mkBlock(a, &.{
+        try spawnStmt(a, try callExpr(a, try ident(a, "worker"), &.{try ident(a, "c")}), false),
+    }, null));
+    const main_body = try mkBlock(a, &.{try exprStmt(a, scope_expr)}, null);
+    const main_fn = try fnDecl(a, "main", &.{paramDecl("c", try named(a, "C"))}, try errOf(a, try named(a, "void")), main_body);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .struct_decl = cdecl }, .{ .fn_decl = worker }, .{ .fn_decl = main_fn } });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0702 shared class with *mut field cannot be spawned" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cdecl = try sharedAggDecl(a, .class, "C", &.{
+        fieldDecl(a, "p", try rawPtrOf(a, try i32T(a), true)),
+    }, true);
+    const worker = try fnDecl(a, "worker", &.{paramDecl("c", try named(a, "C"))}, null, try mkBlock(a, &.{}, null));
+    const scope_expr = try scopeBlockExpr(a, try mkBlock(a, &.{
+        try spawnStmt(a, try callExpr(a, try ident(a, "worker"), &.{try ident(a, "c")}), false),
+    }, null));
+    const main_body = try mkBlock(a, &.{try exprStmt(a, scope_expr)}, null);
+    const main_fn = try fnDecl(a, "main", &.{paramDecl("c", try named(a, "C"))}, try errOf(a, try named(a, "void")), main_body);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .struct_decl = cdecl }, .{ .fn_decl = worker }, .{ .fn_decl = main_fn } });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0702", 1);
+    try expectDiagContains(&diags, "E0702", "not Send");
+}
+
+test "E0702 non-shared custom class cannot be spawned" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cdecl = try sharedAggDecl(a, .class, "C", &.{
+        fieldDecl(a, "x", try i32T(a)),
+    }, false);
+    const worker = try fnDecl(a, "worker", &.{paramDecl("c", try named(a, "C"))}, null, try mkBlock(a, &.{}, null));
+    const scope_expr = try scopeBlockExpr(a, try mkBlock(a, &.{
+        try spawnStmt(a, try callExpr(a, try ident(a, "worker"), &.{try ident(a, "c")}), false),
+    }, null));
+    const main_body = try mkBlock(a, &.{try exprStmt(a, scope_expr)}, null);
+    const main_fn = try fnDecl(a, "main", &.{paramDecl("c", try named(a, "C"))}, try errOf(a, try named(a, "void")), main_body);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .struct_decl = cdecl }, .{ .fn_decl = worker }, .{ .fn_decl = main_fn } });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0702", 1);
+}
+
+test "positive: shared struct with scalar fields can be spawned" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sdecl = try sharedAggDecl(a, .struct_, "S", &.{
+        fieldDecl(a, "x", try i32T(a)),
+    }, true);
+    const worker = try fnDecl(a, "worker", &.{paramDecl("s", try named(a, "S"))}, null, try mkBlock(a, &.{}, null));
+    const scope_expr = try scopeBlockExpr(a, try mkBlock(a, &.{
+        try spawnStmt(a, try callExpr(a, try ident(a, "worker"), &.{try ident(a, "s")}), false),
+    }, null));
+    const main_body = try mkBlock(a, &.{try exprStmt(a, scope_expr)}, null);
+    const main_fn = try fnDecl(a, "main", &.{paramDecl("s", try named(a, "S"))}, try errOf(a, try named(a, "void")), main_body);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .struct_decl = sdecl }, .{ .fn_decl = worker }, .{ .fn_decl = main_fn } });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "E0702 nested shared struct containing a pointer field" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const inner = try sharedAggDecl(a, .struct_, "Inner", &.{
+        fieldDecl(a, "p", try rawPtrOf(a, try i32T(a), true)),
+    }, true);
+    const outer = try sharedAggDecl(a, .struct_, "Outer", &.{
+        fieldDecl(a, "inner", try named(a, "Inner")),
+    }, true);
+    const worker = try fnDecl(a, "worker", &.{paramDecl("o", try named(a, "Outer"))}, null, try mkBlock(a, &.{}, null));
+    const scope_expr = try scopeBlockExpr(a, try mkBlock(a, &.{
+        try spawnStmt(a, try callExpr(a, try ident(a, "worker"), &.{try ident(a, "o")}), false),
+    }, null));
+    const main_body = try mkBlock(a, &.{try exprStmt(a, scope_expr)}, null);
+    const main_fn = try fnDecl(a, "main", &.{paramDecl("o", try named(a, "Outer"))}, try errOf(a, try named(a, "void")), main_body);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .struct_decl = inner }, .{ .struct_decl = outer }, .{ .fn_decl = worker }, .{ .fn_decl = main_fn } });
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0702", 1);
+}
+
+test "positive: shared class with a str field can be spawned" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cdecl = try sharedAggDecl(a, .class, "C", &.{
+        fieldDecl(a, "name", try named(a, "str")),
+        fieldDecl(a, "x", try i32T(a)),
+    }, true);
+    const worker = try fnDecl(a, "worker", &.{paramDecl("c", try named(a, "C"))}, null, try mkBlock(a, &.{}, null));
+    const scope_expr = try scopeBlockExpr(a, try mkBlock(a, &.{
+        try spawnStmt(a, try callExpr(a, try ident(a, "worker"), &.{try ident(a, "c")}), false),
+    }, null));
+    const main_body = try mkBlock(a, &.{try exprStmt(a, scope_expr)}, null);
+    const main_fn = try fnDecl(a, "main", &.{paramDecl("c", try named(a, "C"))}, try errOf(a, try named(a, "void")), main_body);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .struct_decl = cdecl }, .{ .fn_decl = worker }, .{ .fn_decl = main_fn } });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
+}
+
+test "positive: shared type annotation marks a non-shared class for spawning" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cdecl = try sharedAggDecl(a, .class, "C", &.{
+        fieldDecl(a, "x", try i32T(a)),
+    }, false);
+    const worker = try fnDecl(a, "worker", &.{paramDecl("c", try namedShared(a, "C"))}, null, try mkBlock(a, &.{}, null));
+    const scope_expr = try scopeBlockExpr(a, try mkBlock(a, &.{
+        try spawnStmt(a, try callExpr(a, try ident(a, "worker"), &.{try ident(a, "c")}), false),
+    }, null));
+    const main_body = try mkBlock(a, &.{try exprStmt(a, scope_expr)}, null);
+    const main_fn = try fnDecl(a, "main", &.{paramDecl("c", try named(a, "C"))}, try errOf(a, try named(a, "void")), main_body);
+    var file = try mkFile(a, "main", &.{}, &.{ .{ .struct_decl = cdecl }, .{ .fn_decl = worker }, .{ .fn_decl = main_fn } });
+    const diags = try runChecked(&arena, &file);
+    try expectClean(&diags);
 }

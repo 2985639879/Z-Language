@@ -1,0 +1,17 @@
+module main;
+
+shared class Bad {
+    data: *mut i32
+}
+
+fn main() -> i32 {
+    var b = Bad { data: undefined };
+    scope {
+        spawn work(b);
+    }
+    return 0;
+}
+
+fn work(b: Bad) -> i32 {
+    return 0;
+}

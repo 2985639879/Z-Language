@@ -1,0 +1,17 @@
+module main;
+
+class Plain {
+    value: i32
+}
+
+fn main() -> i32 {
+    var p = Plain { value: 1 };
+    scope {
+        spawn work(p);
+    }
+    return 0;
+}
+
+fn work(p: Plain) -> i32 {
+    return 0;
+}

@@ -63,6 +63,12 @@
 //!    reports E0713. Both are ordinary statements and require a terminating
 //!    `;` (block-like rules do not apply); ownership / scope rules
 //!    (E0710–E0712) are checker-side.
+//!  * M3-35 `shared`: a type prefix `shared Foo` marks the named type via
+//!    `TypeRef.Named.shared = true` (only consumed when a named-type start
+//!    follows; otherwise `shared` is taken as the ordinary type name "shared"
+//!    for backward compatibility). A declaration modifier `shared class C { ... }`
+//!    / `shared struct S { ... }` sets `StructDecl.is_shared = true`; the
+//!    Send/Sync semantics are checker-side.
 //!  * RFC-0004 / M3-15 comptime blocks: `comptime { ... }` in expression
 //!    position is parsed with the ordinary block parser into
 //!    `Expr.comptime_block{ body }` (block-like: it may be a block tail and needs
@@ -795,9 +801,18 @@ const Parser = struct {
         if (self.isErrorSetDeclStart()) {
             return .{ .error_set_decl = try self.parseErrorSetDecl(start, visibility) };
         }
+        // M3-35: `shared class C` / `shared struct S` declaration modifier.
+        // Only consume `shared` when an aggregate declaration actually follows.
+        var is_shared = false;
+        if (self.at(.kw_shared) and
+            (self.peekRaw(1).tag == .kw_class or self.peekRaw(1).tag == .kw_struct))
+        {
+            is_shared = true;
+            self.bump(); // `shared`
+        }
         switch (self.cur().tag) {
             .kw_fn => return .{ .fn_decl = try self.parseFnDecl(start, visibility, false, attrs, true) },
-            .kw_struct, .kw_class => return .{ .struct_decl = try self.parseStructDecl(start, visibility) },
+            .kw_struct, .kw_class => return .{ .struct_decl = try self.parseStructDecl(start, visibility, is_shared) },
             .kw_enum => return .{ .enum_decl = try self.parseEnumDecl(start, visibility) },
             .kw_interface => return .{ .interface_decl = try self.parseInterfaceDecl(start, visibility) },
             .kw_impl => return .{ .impl_decl = try self.parseImplDecl(start) },
@@ -915,7 +930,12 @@ const Parser = struct {
         return list.toOwnedSlice();
     }
 
-    fn parseStructDecl(self: *Parser, start: token.Token, visibility: ast.Visibility) ParseError!*ast.StructDecl {
+    fn parseStructDecl(
+        self: *Parser,
+        start: token.Token,
+        visibility: ast.Visibility,
+        is_shared: bool,
+    ) ParseError!*ast.StructDecl {
         const kind_tok = self.advance(); // `struct` / `class`
         const kind: ast.AggregateKind = if (kind_tok.tag == .kw_class) .class else .struct_;
         const name = try self.expectIdent("struct/class name");
@@ -974,6 +994,7 @@ const Parser = struct {
             .fields = try fields.toOwnedSlice(),
             .methods = try methods.toOwnedSlice(),
             .span = self.sp(start),
+            .is_shared = is_shared,
         };
         return decl;
     }
@@ -1300,6 +1321,25 @@ const Parser = struct {
                 var ret: ?*ast.TypeRef = null;
                 if (self.eat(.arrow)) ret = try self.parseType();
                 return self.mkType(.{ .func = .{ .params = try params.toOwnedSlice(), .ret = ret } });
+            },
+            .kw_shared => {
+                // M3-35 `shared Foo`: consume the modifier only when a named
+                // type start follows; otherwise fall back to the ordinary type
+                // name "shared" (backward compatibility).
+                const nxt = self.peekRaw(1);
+                const starts_named = nxt.tag == .ident or nxt.tag == .kw_self_type or nxt.tag == .kw_dyn;
+                if (!starts_named) {
+                    self.bump();
+                    return self.mkType(.{ .named = .{ .name = "shared" } });
+                }
+                self.bump(); // `shared`
+                const child = try self.parseType();
+                return switch (child.*) {
+                    .named => |n| self.mkType(.{
+                        .named = .{ .name = n.name, .args = n.args, .shared = true },
+                    }),
+                    else => child, // defensive; named-type starts above always yield `.named`
+                };
             },
             .kw_self_type => {
                 self.bump();

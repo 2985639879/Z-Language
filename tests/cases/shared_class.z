@@ -1,0 +1,21 @@
+module main;
+import std.io;
+
+shared class Counter {
+    value: i64
+    name: str
+}
+
+fn main() -> i32 {
+    var c = Counter { value: 7, name: "x" };
+    io.print_int(c.value);
+    io.println("");
+    scope {
+        spawn work(c.value);
+    }
+    return 0;
+}
+
+fn work(v: i64) -> i32 {
+    return v as i32;
+}
