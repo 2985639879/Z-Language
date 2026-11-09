@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-26）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-27）
 
-- 日期：2026-11-08（M3-26）
+- 日期：2026-11-08（M3-27）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -223,7 +223,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   标准库（crypto/CLI/config/frontend/serialize/i18n/UTF-8/URL/RFC3339/哈希表/compress 解码+
   stored/fixed 编码/限流/池/审计/refcount/测试/覆盖率）；测试框架 + 行/分支覆盖率 + 并行测试 +
   覆盖率门禁；按需引用裁剪 + 平台检查/构建矩阵（含 aarch64 交叉构建）+ edition + z self +
-  z doc HTML + z profile/--timing + **z repl**；CI 门禁与 **1617 单测 + 36/36 正向、61/61 负向
+  z doc HTML + z profile/--timing + **z repl**；CI 门禁与 **1619 单测 + 36/36 正向、61/61 负向
   e2e + 20+ 专项 e2e 脚本**。
 - **仍未实现/未达标（如实）**：
   1. **§4.1 语言级 `shared` 语义**（std.refcount Arc 原语已有；Send/Sync 自动推导/语言级关键字未实现）；
@@ -232,14 +232,14 @@ bash benchmarks/http/run.sh           # HTTP 基准
   3. **§6 错误 payload 聚合类型/所有权/drop 语义**（标量+f64/char+str 已有）；
   4. **§9/§10 完整异步 I/O**（io_uring/TLS/HTTP2/流式；C10K 已达成）；
   5. **§12 JIT/增量/热重载**；**§11 UI 运行时**（仅 `.zui` 解析/fmt/dump/emit-z 与主题令牌）；
-  6. **§13.3 registry TLS/私有认证/在线漏洞库；§13.4 多 edition 语义差异/LTS**；
+  6. **§13.3 registry TLS/在线漏洞源；§13.4 多 edition 语义差异/LTS**（M3-27 本地离线漏洞库已实现；Bearer token/签名/yank 已有）；
   7. **§15.1 Windows GUI/注册表**（超范围）；**§15.3 数据层**（规范明确标准库不内置 DB 驱动，
      z-db/z-cache/z-mq 属官方独立库，非本仓库范围）；
   8. **§17 LSP/DAP/preview**（profile/repl 已实现）；**§19.1 mock/test 级并行/fuzz 覆盖率引导**；
   9. **§10.7 exemplars/远程动态采样/审计存储**；**§18 自动上下文推断/语言级 volatile/CSRF nonce
      过期轮换/TLS**；
   10. **超范围**：macOS 打包、WASM 后端、官方公共注册表。
-- **门禁现状**：单测 **1617**、e2e **36/36 + 61/61**、fmt **213 文件**、docs_check/code_size（评审基线）/
+- **门禁现状**：单测 **1619**、e2e **36/36 + 61/61**、fmt **213 文件**、docs_check/code_size（评审基线）/
   coverage gate/lint（45 文件 0 error/21 warning）/平台矩阵/跨构建 6/6/算法注册表/高并发/C10K quick/
   ws_client/http_gzip/fastcgi mpx/otlp labels/profile/security/repl 等全绿。
 - 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。

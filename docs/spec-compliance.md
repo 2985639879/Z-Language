@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-26）
+# 规范 ↔ 实现对照矩阵（M3-27）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-26**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-27**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -19,7 +19,7 @@
 
 | 验收项 | 命令 | 结果 |
 |---|---|---|
-| 编译器单测 | `zig build test` | **1617 项**，exit 0（19 个 test binary） |
+| 编译器单测 | `zig build test` | **1619 项**，exit 0（19 个 test binary） |
 | 正向端到端 | `sh tests/run.sh` | **36/36**，stdout 与 `.expected` 逐字节一致 |
 | 负向端到端 | `sh tests/run.sh` | **61/61**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
@@ -845,3 +845,12 @@
 - z repl：定义持久 + 语句累积重放、自动 `import std.io`、`:help/:clear/:show/:quit`；tests/repl 4/4。
 - e2e：stdlib_extra **91/91**、observability 18×3、otlp **22/22 ×3**、run.sh **36/36 + 61/61**。
 - 限制：label 值不转义/无 exemplars；REPL 语句重放非增量状态、无自动表达式打印。
+
+## 附 55：M3-27（2026-11-08）— z pkg audit 离线漏洞库（RFC-0044）
+
+- `z pkg audit [--vuln-db FILE] [--json]`：本地 TSV（id/dependency/version_req/severity/description；
+  `#` 注释；≤1MiB/≤1000 行）匹配 lock 包；version_req `*`/精确/`>=`/`<`；命中 exit 1、无命中 0、
+  库错误 2；默认 `$Z_VULN_DB`；未配置保持 offline 提示；JSON 输出 count/vulnerable。
+- 证据：pkg 单测 29（+1）；tests/pkg_run.sh **17/17**（+3：命中 exit1+vuln 行、无命中 exit0、
+  --json count/id/severity）；真实输出 `vuln: CVE-9999-1 mylib@0.1.0 severity=high ...`。
+- 限制：无在线漏洞源/CVSS/修复建议；简单版本比较；仅直接 lock 包；无 TLS。

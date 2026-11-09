@@ -2410,7 +2410,7 @@ fn printUsage(self: *Ctx) !void {
         \\    update [--token T] [--trust-key HEX]  re-resolve dependencies, rewrite z.lock
         \\    list                                 print the dependency tree
         \\    verify                               check manifest <-> z.lock <-> content hashes
-        \\    audit                                verify + offline supply-chain report
+        \\    audit [--vuln-db FILE] [--json]      verify + offline supply-chain report (local vuln DB)
         \\    sbom [-o <file>]                     CycloneDX-lite JSON (components + hashes)
         \\    publish --dry-run                    validate publishable content + print tree hash
         \\    publish --registry URL --token T [--key FILE]
@@ -2876,22 +2876,165 @@ fn cmdVerify(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8
     return 0;
 }
 
+/// RFC-0044 M3-27: compare dotted numeric versions (fallback: lexicographic).
+fn versionCompare(va: []const u8, vb: []const u8) i32 {
+    var ai: usize = 0;
+    var bi: usize = 0;
+    while (true) {
+        const as = ai;
+        while (ai < va.len and va[ai] != '.') ai += 1;
+        const bs = bi;
+        while (bi < vb.len and vb[bi] != '.') bi += 1;
+        const ap = va[as..ai];
+        const bp = vb[bs..bi];
+        const an = std.fmt.parseInt(u64, ap, 10) catch null;
+        const bn = std.fmt.parseInt(u64, bp, 10) catch null;
+        if (an != null and bn != null) {
+            if (an.? < bn.?) return -1;
+            if (an.? > bn.?) return 1;
+        } else {
+            const ord = std.mem.order(u8, ap, bp);
+            if (ord == .lt) return -1;
+            if (ord == .gt) return 1;
+        }
+        if (ai >= va.len and bi >= vb.len) return 0;
+        if (ai >= va.len) return -1;
+        if (bi >= vb.len) return 1;
+        ai += 1;
+        bi += 1;
+    }
+}
+
+/// Match a simple version requirement: `*`, exact, `>=X`, and `<X`.
+fn versionReqMatches(req: []const u8, ver: []const u8) bool {
+    const r = std.mem.trim(u8, req, " \t");
+    if (r.len == 0 or std.mem.eql(u8, r, "*")) return true;
+    if (std.mem.startsWith(u8, r, ">=")) {
+        return versionCompare(ver, r[2..]) >= 0;
+    }
+    if (std.mem.startsWith(u8, r, "<")) {
+        return versionCompare(ver, r[1..]) < 0;
+    }
+    return std.mem.eql(u8, r, ver);
+}
+
+const VulnHit = struct {
+    id: []const u8,
+    dep: []const u8,
+    version: []const u8,
+    severity: []const u8,
+    description: []const u8,
+};
+
 fn cmdAudit(self: *Ctx, root: []const u8, args: []const []const u8) anyerror!u8 {
-    if (args.len != 0) return self.usageFail("usage: z pkg audit", .{});
+    var vuln_db_path: ?[]const u8 = null;
+    var json_out = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--vuln-db")) {
+            i += 1;
+            if (i >= args.len) return self.usageFail("usage: z pkg audit [--vuln-db FILE] [--json]", .{});
+            vuln_db_path = args[i];
+        } else if (std.mem.startsWith(u8, a, "--vuln-db=")) {
+            vuln_db_path = a["--vuln-db=".len..];
+        } else if (std.mem.eql(u8, a, "--json")) {
+            json_out = true;
+        } else {
+            return self.usageFail("usage: z pkg audit [--vuln-db FILE] [--json]", .{});
+        }
+    }
+    if (vuln_db_path == null) {
+        const env = std.process.getEnvVarOwned(self.alloc, "Z_VULN_DB") catch null;
+        if (env) |e| {
+            if (e.len != 0) vuln_db_path = e;
+        }
+    }
     const lock = try verifyOrReport(self, root) orelse return 1;
-    try self.printOut("audit: supply-chain report ({d} package(s))\n", .{lock.packages.len});
-    for (lock.packages) |p| {
-        try self.printOut("  - {s} {s} {s} sha256:{s}", .{ p.name, p.version, p.source, p.sha256 });
-        if (p.signature_status) |st| try self.printOut(" signature:{s}", .{st});
-        if (p.pubkey) |pk| try self.printOut(" pubkey:{s}", .{pk[0..@min(pk.len, 12)]});
-        try self.printOut("\n", .{});
+    var hits = std.ArrayList(VulnHit).init(self.alloc);
+    defer hits.deinit();
+    var db_note: []const u8 = "offline: vulnerability database unavailable; no network scan performed (RFC-0008; pass --vuln-db or set Z_VULN_DB)";
+    if (vuln_db_path) |dbp| {
+        const data = std.fs.cwd().readFileAlloc(self.alloc, dbp, 1024 * 1024) catch |e| {
+            try self.printErr("z pkg audit: cannot read vulnerability database '{s}': {s}\n", .{ dbp, @errorName(e) });
+            return 2;
+        };
+        var line_no: usize = 0;
+        var it = std.mem.splitScalar(u8, data, '\n');
+        while (it.next()) |raw| {
+            const line = std.mem.trimRight(u8, raw, "\r");
+            const trimmed = std.mem.trim(u8, line, " \t");
+            if (trimmed.len == 0 or trimmed[0] == '#') continue;
+            line_no += 1;
+            if (line_no > 1000) {
+                try self.printErr("z pkg audit: vulnerability database exceeds 1000 entries\n", .{});
+                return 2;
+            }
+            var fields: [5][]const u8 = undefined;
+            var nfields: usize = 0;
+            var fit = std.mem.splitScalar(u8, line, '\t');
+            while (fit.next()) |f| {
+                if (nfields < fields.len) fields[nfields] = std.mem.trim(u8, f, " \t");
+                nfields += 1;
+            }
+            if (nfields < 4) continue; // tolerate malformed rows (skip)
+            const id = fields[0];
+            const dep_name = fields[1];
+            const req = fields[2];
+            const severity = fields[3];
+            const desc = if (nfields >= 5) fields[4] else "";
+            for (lock.packages) |p| {
+                if (!std.mem.eql(u8, p.name, dep_name)) continue;
+                if (!versionReqMatches(req, p.version)) continue;
+                try hits.append(.{
+                    .id = id,
+                    .dep = p.name,
+                    .version = p.version,
+                    .severity = severity,
+                    .description = desc[0..@min(desc.len, 256)],
+                });
+            }
+        }
+        db_note = "vulnerability database scanned (offline)";
     }
-    for (lock.zig_packages) |zp| {
-        try self.printOut("  - {s} (zig dependency, level {s}) {s} hash:{s}\n", .{ zp.name, if (zp.level == .A) "A" else "B", zp.url, zp.hash });
+    if (json_out) {
+        var out = std.ArrayList(u8).init(self.alloc);
+        const w = out.writer();
+        try w.writeAll("{\"vulnerable\":[");
+        for (hits.items, 0..) |h, idx| {
+            if (idx != 0) try w.writeAll(",");
+            try w.writeAll("{\"id\":");
+            try jsonString(w, h.id);
+            try w.writeAll(",\"dependency\":");
+            try jsonString(w, h.dep);
+            try w.writeAll(",\"version\":");
+            try jsonString(w, h.version);
+            try w.writeAll(",\"severity\":");
+            try jsonString(w, h.severity);
+            try w.writeAll(",\"description\":");
+            try jsonString(w, h.description);
+            try w.writeAll("}");
+        }
+        try std.fmt.format(w, "],\"count\":{d}}}\n", .{hits.items.len});
+        try self.printOut("{s}", .{out.items});
+    } else {
+        try self.printOut("audit: supply-chain report ({d} package(s))\n", .{lock.packages.len});
+        for (lock.packages) |p| {
+            try self.printOut("  - {s} {s} {s} sha256:{s}", .{ p.name, p.version, p.source, p.sha256 });
+            if (p.signature_status) |st| try self.printOut(" signature:{s}", .{st});
+            if (p.pubkey) |pk| try self.printOut(" pubkey:{s}", .{pk[0..@min(pk.len, 12)]});
+            try self.printOut("\n", .{});
+        }
+        for (lock.zig_packages) |zp| {
+            try self.printOut("  - {s} (zig dependency, level {s}) {s} hash:{s}\n", .{ zp.name, if (zp.level == .A) "A" else "B", zp.url, zp.hash });
+        }
+        try printRegistryAdvisories(self, lock);
+        for (hits.items) |h| {
+            try self.printOut("vuln: {s} {s}@{s} severity={s} {s}\n", .{ h.id, h.dep, h.version, h.severity, h.description });
+        }
+        try self.printOut("{s}; {d} vulnerability match(es)\n", .{ db_note, hits.items.len });
     }
-    try printRegistryAdvisories(self, lock);
-    try self.printOut("offline: vulnerability database unavailable; no network scan performed (RFC-0008; M3)\n", .{});
-    return 0;
+    return if (hits.items.len > 0) 1 else 0;
 }
 
 fn sbomToJson(self: *Ctx, manifest: Manifest, lock: Lock) ![]u8 {
@@ -4701,4 +4844,18 @@ test "pkg: registry index older format is accepted (no yank metadata)" {
     try testing.expectEqualStrings("0.1.1", idx.versions[1].version);
     // Name mismatch is still rejected.
     try testing.expectError(error.PkgFailed, parseRegistryIndexJson(&cap.ctx, "{\"name\":\"other\",\"versions\":[\"0.1.0\"]}", "legacy"));
+}
+
+test "pkg: audit version requirement matching (M3-27)" {
+    try testing.expect(versionReqMatches("*", "0.1.0"));
+    try testing.expect(versionReqMatches("0.1.0", "0.1.0"));
+    try testing.expect(!versionReqMatches("0.2.0", "0.1.0"));
+    try testing.expect(versionReqMatches(">=0.1.0", "0.1.0"));
+    try testing.expect(versionReqMatches(">=0.1.0", "0.2.0"));
+    try testing.expect(!versionReqMatches(">=1.0.0", "0.9.9"));
+    try testing.expect(versionReqMatches("<2.0.0", "1.9.0"));
+    try testing.expect(!versionReqMatches("<1.0.0", "1.0.0"));
+    try testing.expectEqual(@as(i32, -1), versionCompare("1.2.3", "1.2.10"));
+    try testing.expectEqual(@as(i32, 1), versionCompare("2.0.0", "1.9.9"));
+    try testing.expectEqual(@as(i32, 0), versionCompare("1.0.0", "1.0.0"));
 }

@@ -137,6 +137,47 @@ else
 $(tail_of "$out")"
 fi
 
+# M3-27: offline vulnerability DB audit.
+printf 'CVE-9999-1\tmylib\t>=0.1.0\thigh\tdemo vulnerability\n' >"$WORK/vuln_hit.tsv"
+printf 'CVE-9999-0\tmylib\t>=2.0.0\tlow\tnot applicable\n' >"$WORK/vuln_miss.tsv"
+out="$WORK/04b_audit_vuln.out"
+(cd "$APP" && "$Z" pkg audit --vuln-db "$WORK/vuln_hit.tsv") >"$out" 2>&1
+rc=$?
+if [ "$rc" -eq 1 ] && grep -q "vuln: CVE-9999-1 mylib@0.1.0 severity=high" "$out"; then
+    ok "audit --vuln-db hit (exit 1 + vuln line)"
+else
+    bad "audit --vuln-db hit" "rc=$rc
+$(tail_of "$out")"
+fi
+
+out="$WORK/04c_audit_novuln.out"
+(cd "$APP" && "$Z" pkg audit --vuln-db "$WORK/vuln_miss.tsv") >"$out" 2>&1
+rc=$?
+if [ "$rc" -eq 0 ] && grep -q "0 vulnerability match" "$out"; then
+    ok "audit --vuln-db no match (exit 0)"
+else
+    bad "audit --vuln-db no match" "rc=$rc
+$(tail_of "$out")"
+fi
+
+out="$WORK/04d_audit_json.out"
+(cd "$APP" && "$Z" pkg audit --vuln-db "$WORK/vuln_hit.tsv" --json) >"$out" 2>&1
+rc=$?
+if [ "$rc" -eq 1 ] && python3 - "$out" >/dev/null 2>&1 <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    data = json.load(f)
+assert data["count"] == 1, data
+assert data["vulnerable"][0]["id"] == "CVE-9999-1", data
+assert data["vulnerable"][0]["severity"] == "high", data
+PY
+then
+    ok "audit --vuln-db --json (count=1, id/severity)"
+else
+    bad "audit --vuln-db --json" "rc=$rc
+$(tail_of "$out")"
+fi
+
 out="$WORK/05_sbom.out"
 (cd "$APP" && "$Z" pkg sbom -o sbom.json) >"$out" 2>&1
 rc=$?
