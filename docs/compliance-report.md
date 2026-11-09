@@ -208,41 +208,41 @@ bash benchmarks/code_size/run.sh      # §5.4 体积门禁
 bash benchmarks/http/run.sh           # HTTP 基准
 ```
 
-## 8. 最终结论（M3-27）
+## 8. 最终结论（M3-40）
 
 - **矩阵现状**（[`spec-compliance.md`](spec-compliance.md)，51 行）：**✅ 19 行、🟡 28 行、
   ⛔ 3 行（§12 JIT/增量、§15.1 Windows GUI、§15.3 数据层）、🅿️ P2 1 行**。
-- **已达成（有测试/门禁）**：完整编译管线（lexer→parser→checker→C99→静态二进制）；类型/所有权/
-  可空/具体错误集 + 错误 payload（标量+f64/char+str，void 联合 16B 槽）；泛型单态化/comptime 值参数/
-  泛型 interface/约束；**comptime 块（标量求值、纯标量函数调用/递归/预算、外层 const、整数数组
-  查找表）**；`dyn` 与泛型 dyn 实例；**§8.4.2 开销目标达标**（v4 avg +0.61%/worst +3.20%/
-  hotspot +0.18%）；结构化并发/通道/epoll HTTP（多 reactor/非阻塞响应/限流/路由）/**真实 C10K**；
-  WebSocket 服务端+客户端；FastCGI 响应端+多路复用；TCP/HTTP 客户端/HTTP gzip 解码；OTLP
-  metrics（labels+多 label 集合）/traces（动态采样）/logs + 日志文件 sink；**§18 安全**（CSRF、
-  自动转义模板+上下文过滤、secure_zero、L0007–L0011 安全 Lint）；**包管理（离线+注册表+签名+yank+
-  本地离线漏洞库审计）**；标准库（crypto/CLI/config/frontend/serialize/i18n/UTF-8/URL/RFC3339/
-  哈希表/compress 解码+stored/fixed 编码/限流/池/审计/refcount/测试/覆盖率）；测试框架 + 行/分支
-  覆盖率 + 并行测试 + 覆盖率门禁；按需引用裁剪 + 平台检查/构建矩阵（含 aarch64 交叉构建）+
-  edition + z self + z doc HTML + z profile/--timing + z repl；CI 门禁与 **1694 单测 + 42/42 正向、
-  71/71 负向 e2e + 20+ 专项 e2e 脚本**。
-- **仍未实现/未达标（如实）**：
-  1. **§4.1 语言级 `shared` 剩余**（M3-35 已实现 `shared class/struct` 声明 + `shared T` 类型标记 + 字段递归 Send/Sync；完整 trait 系统/自动推导/运行时 Arc 关键字 M4）；
-  2. **§5.3 comptime 扩展**（函数调用/外层 const/整数数组/反射原语+遍历/编译期查表生成已有；完整 @typeInfo/生成函数或类型/泛型或方法调用/
-     嵌套或字符串数组/break-continue-return 仍 M4）；
-  3. **§6 错误 payload 嵌套/指针聚合与所有权/drop**（M3-28 已支持 ≤16B flat struct/固定数组；嵌套/指针字段/drop 仍 M4）；
-  4. **§9/§10 完整异步 I/O**（io_uring/TLS/HTTP2/流式；C10K 已达成）；
-  5. **§12 JIT/增量/热重载**；**§11 UI 真实窗口后端剩余**（M3-31 headless + M3-34 X11 协议级后端已实现；真实 X server 验证/Windows/GPU/IME/DPI M4）；
-  6. **§13.3 registry TLS/在线漏洞源；§13.4 多 edition 语义差异/LTS**（本地离线漏洞库 M3-27 已实现；
-     Bearer token/签名/yank 已有）；
-  7. **§15.1 Windows GUI/注册表**（超范围）；**§15.3 数据层**（规范明确标准库不内置 DB 驱动，
-     z-db/z-cache/z-mq 属官方独立库，非本仓库范围）；
-  8. **§17 LSP/DAP/preview**（profile/repl 已实现）；**§19.1 mock/test 级并行/fuzz 覆盖率引导**；
-  9. **§10.7 按服务/尾部采样与审计存储**（histogram exemplars M3-32、远程动态采样 M3-38 已实现）；**§18 自动上下文推断/语言级 volatile/CSRF nonce
-     过期轮换/TLS**；
-  10. **超范围**：macOS 打包、WASM 后端、官方公共注册表。
-- **门禁现状**：单测 **1694**、e2e **42/42 + 71/71**、fmt **238 文件**、docs_check/code_size（评审基线）/
-  coverage gate/lint（48 文件 0 error/24 warning）/平台矩阵/跨构建 6/6/算法注册表/高并发/C10K quick/
-  ws_client/http_gzip/fastcgi mpx/otlp labels/profile/security/repl/pkg vuln 等全绿。
+- **Goal 八项缺口（2026-11 续作）逐条状态**：
+  1. **§6 聚合错误 payload**（≤16B flat struct/固定数组，`_Static_assert` 槽校验）— ✅ M3-28；
+  2. **§18 模板自动上下文推断**（HTML/attr/JS/CSS 状态机）— ✅ M3-28；
+  3. **§15.2 HTTP/2 h2c**（帧层/HPACK Huffman+动态表/CONTINUATION/流控/多流乱序/客户端）— ✅ M3-29/30；
+  4. **§11 Linux UI 运行时**（headless framebuffer + std.gui + `.zui` 构建器 + X11 协议级后端）— ✅ M3-31/34；
+  5. **§4.1 语言级 shared/Send-Sync**（`shared class/struct`、`shared T`、字段递归 E0702）— ✅ M3-35；
+  6. **§5.3 comptime 反射与编译期代码生成**（`@sizeOf/@alignOf/@fieldCount/@typeKind`、
+     `@typeName/@fieldName/@variantName`、comptime str、循环/纯函数填充查找表）— ✅ M3-33/36/39；
+  7. **§19.1 mock/测试增强**（`std.mock` + `test_expect_mock_*`；并行测试 M3-8）— ✅ M3-37；
+  8. **§10.7 exemplars/远程采样**（histogram exemplars、`trace_sampling_apply_remote` 远程配置）— ✅ M3-32/38。
+- **额外达成**：CSRF/自动转义模板/上下文过滤/secure_zero/L0007–L0011 安全 Lint（§18）；
+  本地离线漏洞库审计（§13.3）；注册表 token 优先级/Bearer 校验；`z repl`；`z ui emit-z -o`；
+  **HKDF + TLS 1.3 密钥调度地基**（RFC 5869/8448 向量，RFC-0057）。
+- **仍未实现（如实，均为 M4 或超范围）**：
+  1. **§18.2/§10.2 TLS 端到端**：X25519、AES-GCM/ChaCha20-Poly1305、记录层、证书校验、ALPN、
+     会话票据/0-RTT、OCSP（当前仅密钥调度地基）；
+  2. **§9/§10 完整异步 I/O**：io_uring 后端、流式背压（epoll + C10K 已达成）；
+  3. **§12 JIT/增量/热重载**（⛔ 超范围）；**§15.1 Windows GUI/注册表**（⛔ 超范围）；
+     **§15.3 数据层**（官方独立库 z-db/z-cache/z-mq，非本仓库范围）；
+  4. **§11 剩余**：真实 X server 验证、Windows 后端、GPU、IME/DPI、SHM；
+  5. **§6 剩余**：嵌套 struct/指针字段聚合、drop/所有权；
+  6. **§4.1 剩余**：完整 trait 系统、Send/Sync 自动推导、运行时 `shared` 关键字（Arc）；
+  7. **§5.3 剩余**：完整 `@typeInfo`、生成函数/类型、浮点/字符串数组；
+  8. **§13.3 registry TLS/在线漏洞源；§13.4 多 edition 语义差异/LTS**；
+  9. **§17 LSP/DAP/preview**（profile/repl/doc 已实现）；**§19.1 fuzz 覆盖率引导**；
+  10. **§10.7 按服务/尾部采样、审计存储**；**§18 完整 HTML 解析、语言级 volatile、
+      CSRF nonce 轮换**；**超范围**：macOS 打包、WASM 后端、官方公共注册表。
+- **门禁现状**：单测 **1694**（17 模块计数之和）、e2e **42/42 + 71/71**、fmt **238 文件**、
+  docs_check/code_size（评审基线）/coverage gate/lint（48 文件 0 error/24 warning）/平台矩阵/
+  跨构建 6/6/算法注册表/高并发/C10K quick/ws_client/http_gzip/fastcgi mpx/http2 17/17/
+  x11 mock 58/58/security/repl/mock/tls-key-schedule 等全绿。
 - 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。
 - 复现：`bash tools/docs_check.sh`；`zig build test` / `sh tests/run.sh` / `tools/fmt_check.sh` /
   `benchmarks/*/run.sh` / `tools/*_gate.sh`。
