@@ -283,6 +283,17 @@ fn builtinTakesTypeArg(name: []const u8) bool {
         std.mem.eql(u8, name, "@variantName");
 }
 
+/// True for expressions that end a statement/operand by themselves (block-like):
+/// `if`/`while`/`for`/`match`/`unsafe {}`/`try {}`/`scope {}`/`comptime {}`/bare block.
+/// The binary-operator loops stop after one of these so that
+/// `if (c) { }\n*(p+0) = v;` is two statements, not `(if ...) * (p + 0)`.
+fn isBlockLikeExpr(e: *const ast.Expr) bool {
+    return switch (e.*) {
+        .if_expr, .match_expr, .unsafe_block, .try_block, .scope_block, .comptime_block, .block => true,
+        else => false,
+    };
+}
+
 /// True for top-level declarations that must be terminated by `;`.
 fn itemNeedsSemicolon(item: ast.Item) bool {
     return switch (item) {
@@ -336,6 +347,11 @@ const Parser = struct {
     /// struct-literal fields) set this to false so that a newline acts as a
     /// member separator, exactly like a comma.
     nl_trivia: bool = true,
+    /// Set right after a block-like expression (`if`/`while`/`for`/`match`/`unsafe`/
+    /// `scope`/`comptime`/block) is produced, so the binary-operator loops do not
+    /// continue across the following statement (e.g. `if (c) { }\n*(p+0) = v;`
+    /// must not parse as `(if ...) * (p + 0)`).
+    block_expr_just_parsed: bool = false,
     /// Extra `>` logically available from a split `>>` type-argument closer.
     pending_gt: u8 = 0,
     /// One-token pushback used to split `>=` / `>>=` in type-argument lists.
@@ -1697,12 +1713,14 @@ const Parser = struct {
 
     fn parseExpr(self: *Parser) ParseError!*ast.Expr {
         self.skipNl();
+        self.block_expr_just_parsed = false;
         return self.parseCatch();
     }
 
     fn parseCatch(self: *Parser) ParseError!*ast.Expr {
         var e = try self.parseOrelse();
         while (true) {
+            if (self.block_expr_just_parsed) break;
             self.skipNl();
             if (!self.at(.kw_catch)) break;
             self.bump();
@@ -1731,6 +1749,7 @@ const Parser = struct {
     fn parseOrelse(self: *Parser) ParseError!*ast.Expr {
         var e = try self.parseOr();
         while (true) {
+            if (self.block_expr_just_parsed) break;
             self.skipNl();
             if (!self.at(.kw_orelse)) break;
             self.bump();
@@ -1745,6 +1764,7 @@ const Parser = struct {
     fn parseOr(self: *Parser) ParseError!*ast.Expr {
         var e = try self.parseAnd();
         while (true) {
+            if (self.block_expr_just_parsed) break;
             self.skipNl();
             if (!self.at(.kw_or)) break;
             self.bump();
@@ -1759,6 +1779,7 @@ const Parser = struct {
     fn parseAnd(self: *Parser) ParseError!*ast.Expr {
         var e = try self.parseComparison();
         while (true) {
+            if (self.block_expr_just_parsed) break;
             self.skipNl();
             if (!self.at(.kw_and)) break;
             self.bump();
@@ -1773,6 +1794,7 @@ const Parser = struct {
     fn parseComparison(self: *Parser) ParseError!*ast.Expr {
         var e = try self.parseBitOr();
         while (true) {
+            if (self.block_expr_just_parsed) break;
             self.skipNl();
             const op: ast.BinaryOp = switch (self.cur().tag) {
                 .eq_eq => .eq,
@@ -1795,6 +1817,7 @@ const Parser = struct {
     fn parseBitOr(self: *Parser) ParseError!*ast.Expr {
         var e = try self.parseBitXor();
         while (true) {
+            if (self.block_expr_just_parsed) break;
             self.skipNl();
             if (!self.at(.pipe)) break;
             self.bump();
@@ -1809,6 +1832,7 @@ const Parser = struct {
     fn parseBitXor(self: *Parser) ParseError!*ast.Expr {
         var e = try self.parseBitAnd();
         while (true) {
+            if (self.block_expr_just_parsed) break;
             self.skipNl();
             if (!self.at(.caret)) break;
             self.bump();
@@ -1823,6 +1847,7 @@ const Parser = struct {
     fn parseBitAnd(self: *Parser) ParseError!*ast.Expr {
         var e = try self.parseShift();
         while (true) {
+            if (self.block_expr_just_parsed) break;
             self.skipNl();
             if (!self.at(.amp)) break;
             self.bump();
@@ -1837,6 +1862,7 @@ const Parser = struct {
     fn parseShift(self: *Parser) ParseError!*ast.Expr {
         var e = try self.parseAdd();
         while (true) {
+            if (self.block_expr_just_parsed) break;
             self.skipNl();
             const op: ast.BinaryOp = switch (self.cur().tag) {
                 .lt_lt => .shl,
@@ -1855,6 +1881,7 @@ const Parser = struct {
     fn parseAdd(self: *Parser) ParseError!*ast.Expr {
         var e = try self.parseMul();
         while (true) {
+            if (self.block_expr_just_parsed) break;
             self.skipNl();
             const op: ast.BinaryOp = switch (self.cur().tag) {
                 .plus => .add,
@@ -1873,6 +1900,7 @@ const Parser = struct {
     fn parseMul(self: *Parser) ParseError!*ast.Expr {
         var e = try self.parseUnary();
         while (true) {
+            if (self.block_expr_just_parsed) break;
             self.skipNl();
             const op: ast.BinaryOp = switch (self.cur().tag) {
                 .star => .mul,
@@ -1927,7 +1955,9 @@ const Parser = struct {
             },
             else => {},
         }
-        return self.parsePostfix();
+        const e = try self.parsePostfix();
+        if (isBlockLikeExpr(e)) self.block_expr_just_parsed = true;
+        return e;
     }
 
     fn parseTryExpr(self: *Parser) ParseError!*ast.Expr {
@@ -5747,4 +5777,68 @@ test "parser: M3.33 @sizeOf and other builtins unchanged" {
     const p = body.stmts[3].let_decl.init.?;
     try testing.expectEqualStrings("@print", p.builtin.name);
     try testing.expect(p.builtin.type_arg == null and p.builtin.args.len == 1);
+}
+
+
+test "parser: block-like statement ends the statement (no cross-statement binary op)" {
+    // 回归：`if (c) { }` 后的 `*(p + 0) = v;` 曾把整个 if 当作乘法左操作数解析。
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diags = diag.DiagBag.init(a);
+    defer diags.deinit();
+    const src =
+        \\#![unsafe]
+        \\module main;
+        \\
+        \\pub fn f(flag: bool, v: u8, out: *mut u8) -> i32 {
+        \\    if (flag) { }
+        \\    *(out + 0) = v;
+        \\    return 0;
+        \\}
+        \\
+        \\fn main() -> i32 {
+        \\    return 0;
+        \\}
+    ;
+    const file = try parseFile(a, src, &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.error_count);
+    // 找到 f 的函数体，应为 3 条语句（if / assign / return）
+    var found = false;
+    for (file.items) |item| switch (item) {
+        .fn_decl => |d| {
+            if (std.mem.eql(u8, d.name, "f")) {
+                const body = d.body orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(@as(usize, 3), body.stmts.len);
+                try std.testing.expect(body.stmts[0].* == .expr_stmt);
+                try std.testing.expect(body.stmts[1].* == .assign);
+                found = true;
+            }
+        },
+        else => {},
+    };
+    try std.testing.expect(found);
+}
+
+test "parser: block-like expression still allows if/else values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diags = diag.DiagBag.init(a);
+    defer diags.deinit();
+    const src =
+        \\module main;
+        \\
+        \\fn f(c: bool) -> i32 {
+        \\    let x = if (c) { 1 } else { 2 };
+        \\    return x + 1;
+        \\}
+        \\
+        \\fn main() -> i32 {
+        \\    return 0;
+        \\}
+    ;
+    const file = try parseFile(a, src, &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.error_count);
+    _ = file;
 }
