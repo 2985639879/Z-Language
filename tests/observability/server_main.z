@@ -37,7 +37,26 @@ fn handle(req: &Request, res: &mut Response) -> void {
     metrics_counter_add_labels("http_requests_multi", (&mut m326_lbl[0]) as *mut MetricLabel, 2,
         1);
     metrics_histogram_observe_labeled("http_request_duration_by_route", "route", "/", 1000);
-    if (text.eql(path, "/metrics")) {
+    if (text.eql(path, "/admin/sampling")) {
+        // M3-38 §10.7：远程动态采样配置（body 形如 `ratio=1/10`）。
+        let rc = trace_sampling_apply_remote(req.body(), req.header("x-admin-token") orelse "");
+        res.status(rc);
+        res.header("Content-Type", "text/plain");
+        if (rc == 200) {
+            res.text("applied");
+        } else if (rc == 403) {
+            res.text("forbidden");
+        } else {
+            res.text("bad_request");
+        }
+    } else if (text.eql(path, "/admin/sampling/status")) {
+        var st = trace_sampling_status();
+        let n = st.len;
+        let body = obs_rt.zrt_str_make((&mut st.buf[0]) as *mut u8, n);
+        res.status(200);
+        res.header("Content-Type", "text/plain");
+        res.text(body);
+    } else if (text.eql(path, "/metrics")) {
         var mt = metrics_render_singleton();
         var n = mt.len;
         if (n > 8192) {

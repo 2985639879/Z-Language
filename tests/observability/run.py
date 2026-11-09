@@ -74,6 +74,19 @@ def get(port, path, headers=None):
         conn.close()
 
 
+def post(port, path, body, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=CLIENT_TIMEOUT)
+    try:
+        h = {"Content-Type": "text/plain"}
+        if headers:
+            h.update(headers)
+        conn.request("POST", path, body=body, headers=h)
+        resp = conn.getresponse()
+        return resp.status, dict(resp.getheaders()), resp.read()
+    finally:
+        conn.close()
+
+
 def parse_counter(text, name):
     m = re.search(rf"^{re.escape(name)} (\d+)$", text, re.M)
     return int(m.group(1)) if m else -1
@@ -136,6 +149,27 @@ def iteration(index):
             ok("/metrics Prometheus text (TYPE/counter>=6/histogram)")
         else:
             bad("/metrics", f"status={st} failed=" + ", ".join(c[1] for c in checks if not c[0]) + f" body[:200]={text[:200]!r}")
+
+        # M3-38 §10.7: remote dynamic sampling admin endpoint.
+        st, _, body = get(port, "/admin/sampling/status")
+        before = body.decode("utf-8", "replace")
+        st_app, _, body_app = post(port, "/admin/sampling", "ratio=1/10")
+        st_bad, _, body_bad = post(port, "/admin/sampling", "")
+        st2, _, body2 = get(port, "/admin/sampling/status")
+        after = body2.decode("utf-8", "replace")
+        checks2 = [
+            (st == 200 and "sampling=" in before, f"status before ({before!r})"),
+            (st_app == 200 and body_app == b"applied", f"apply ratio=1/10 -> 200 applied ({st_app}/{body_app!r})"),
+            (st_bad == 400, f"empty payload -> 400 ({st_bad})"),
+            ("sampling=1/10" in after, f"status reflects 1/10 ({after!r})"),
+            ("updates=1" in after, f"updates counter 1 ({after!r})"),
+            ("rejected=1" in after, f"rejected counter 1 ({after!r})"),
+        ]
+        if all(c[0] for c in checks2):
+            ok("remote dynamic sampling (apply/status/reject counters)")
+        else:
+            bad("remote dynamic sampling",
+                "failed=" + ", ".join(c[1] for c in checks2 if not c[0]))
 
         # stderr logs (give server a moment; logs are written synchronously per request)
         time.sleep(0.2)

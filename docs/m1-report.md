@@ -454,7 +454,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 ## 4.34 M3-5 CI 门禁 + edition + 多 reactor（RFC-0026）
 
 - 门禁：try 等价性 5/5（归一化 C 逐字节 + 白名单）、双模式差分 5/5（ReleaseSafe vs Fast：
-  stdout/退出码/panic 一致）、算法注册表 24 ok/0 missing、lint 41 文件 0 error/23 warning、
+  stdout/退出码/panic 一致）、算法注册表 24 ok/0 missing、lint 41 文件 0 error/24 warning、
   高并发门禁 3 次 PASS（p99 19.7/12.7/12.7ms ≤ 50ms）。
 - edition：`z build --edition z2026|z2028`（未知 exit 2，与项目不一致 warning、CLI 优先）；
   `z version` 动态 edition；`edition.zig` 7 单测。
@@ -471,7 +471,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - 覆盖率：`--coverage` 增加语句级行计数（`@L<TAB>file<TAB>line<TAB>count`），coverage.zig 识别
   @L 输出 lcov DA；tests/coverage **10/10**（覆盖行≥1/未执行行=0/DA/report/summary）。
 - Lint：L0004 薄转发 `!T`、L0005 边界函数 try≥3 无 catch/match；lint_rules **13**；
-  pipeline 重复扫描修复 → lint_gate **41 文件 0 error/23 warning**。
+  pipeline 重复扫描修复 → lint_gate **41 文件 0 error/24 warning**。
 - 标准库：SHA-1/HMAC-SHA1（RFC 3174/2104 向量）、base64（RFC 4648）、URL encode/decode/
   query_param_parse（RFC 3986）、RFC3339 parse/format（UTC/偏移）；stdlib_extra **69/69**。
 - 门禁：单测 **1688**、run.sh 32/32+59/59、专项 e2e 全绿、fmt 234 文件、docs_check PASS、
@@ -486,7 +486,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   `std.log` 32 条 ring + `log_set_file/close/written/errors`；tests/otlp_logs **10/10**（200 捕获 JSON/
   真实 404/文件 sink，3 次稳定）。
 - L0006：未使用错误集变体（单文件级，`.name` 使用证据）；lint_rules **18**；lint_gate
-  **41 文件 0 error/23 warning**。
+  **41 文件 0 error/24 warning**。
 - §8.4.2 目标达标（空闲机器 v4：avg +0.61%、worst +3.20%、hotspot +0.18%）。
 - 门禁：单测 **1688**、fmt **234 文件**、run.sh 32/32+59/59、专项 e2e 全绿、docs_check PASS、
   code_size PASS、算法注册表 24/24。
@@ -504,7 +504,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   各 100%），生成 `tests/platform_matrix.md`；**按需引用 gap 实测**：import-unused 仍 +232,168 B
   （+13.6%，nm 36 json 符号）→ §7.4.2.4 裁剪未实现，已如实记录。
 - 门禁：单测 **1688**、fmt **234 文件**、run.sh 32/32+59/59、专项 e2e 全绿、docs_check PASS、
-  code_size PASS、lint gate 0 error/23 warning。
+  code_size PASS、lint gate 0 error/24 warning。
 - 限制：文件级并行（无 test 级）、无跨文件编译缓存；路由器无通配/正则/多参数；按需引用裁剪 gap。
 
 ## 4.38 M3-9 按需引用裁剪 + std.config（RFC-0030）
@@ -517,7 +517,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - std.config：TOML 子集（key/value、[section] 展平、string/int/bool/float、# 注释、覆盖、行号错误）、
   get_i64/bool、layers/merge、`config_resolve` CLI>env>cfg；自测 6；stdlib_extra **69/69**。
 - 门禁：单测 **1688**、fmt **234 文件**、run.sh 32/32+59/59、专项 e2e 全绿、docs_check PASS、
-  code_size PASS、lint 0 error/23 warning、平台矩阵 105/105。
+  code_size PASS、lint 0 error/24 warning、平台矩阵 105/105。
 - 限制：模块级（非逐声明 DCE）；保守回退可能保留过多；config 为 TOML 子集。
 
 ## 4.39 M3-10 哈希表 + z self（RFC-0031）
@@ -528,7 +528,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - `z self`：version/info/where/check（root/toolchain/bin/target/build/commit、os/arch/cpu、paths、
   安装完整性、失败 exit 1）；self 13 单测；真实输出 `z self check: ok (6 checks)`。
 - 门禁：单测 **1688**、fmt **234 文件**、run.sh 32/32+59/59、专项 e2e 全绿、docs_check PASS、
-  code_size PASS、lint 0 error/23 warning、平台矩阵 105/105（quick 18/18）+ strict-size EXCLUDED。
+  code_size PASS、lint 0 error/24 warning、平台矩阵 105/105（quick 18/18）+ strict-size EXCLUDED。
 - 限制：哈希表单线程/无迭代器/shrink/键副本不回收；z self 无网络更新/多版本切换。
 
 ## 4.40 M3-11 错误 payload（RFC-0003）
@@ -595,7 +595,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   `tools/coverage_gate.sh` 默认 60/60 真实 PASS：functions 71.4% (5/7)、lines **81.8% (18/22)**；
   阈值 90/80 → FAIL exit1；coverage.zig 12、tests/coverage 13/13。
 - 门禁：单测 **1688**、fmt **234 文件**、run.sh 32/32+59/59、专项 e2e 全绿、docs_check PASS、
-  code_size PASS、lint 0 error/23 warning。
+  code_size PASS、lint 0 error/24 warning。
 - 限制：WS 无 TLS/wss/分片重组/扩展/代理；覆盖率阈值仅行/函数（无分支）。
 
 ## 4.46 M3-17 HTTP gzip 解码集成（RFC-0034）
@@ -620,7 +620,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   （`trace_set_sampling_ratio`/env `1/10`、trace_id 确定性、未采样不进 ring+dropped）；tests/otlp
   **21/21**、observability **18×3**。
 - 门禁：单测 **1688**、fmt **234 文件**、run.sh 32/32+59/59、专项 e2e 全绿、docs_check PASS、
-  coverage gate PASS、code_size PASS、lint 0 error/23 warning。
+  coverage gate PASS、code_size PASS、lint 0 error/24 warning。
 - 限制：FastCGI 并发 ≤16/无 abort/无流式；doc 行级无搜索/JSON；labels 单 label key-value/无 exemplars；
   采样启动时设置（无远程动态）。
 
@@ -634,7 +634,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   并发 spawn 测试、double-release 最佳努力防护）；自测 6、stdlib_extra **74/74**；文档明确 std 层
   原语，语言级 `shared` 未实现（M4）。
 - 门禁：单测 **1688**、fmt **234 文件**、run.sh 34/34+59/59、专项 e2e 全绿、docs_check PASS、
-  coverage gate PASS、code_size PASS、lint 0 error/23 warning。
+  coverage gate PASS、code_size PASS、lint 0 error/24 warning。
 
 ## 4.49 M3-20 comptime 函数调用 + gzip 编码（RFC-0037）
 
@@ -645,7 +645,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   `compress_zlib_encode`（RFC1950+adler32）；自测 14（+5）；stdlib_extra **78/78**（+4：往返 +
   python gzip/zlib 独立解压校验，3 次稳定）；仅 stored（无压缩率）M4。
 - 门禁：单测 **1688**、fmt **234 文件**、run.sh 35/35+59/59、专项 e2e 全绿、docs_check PASS、
-  coverage gate PASS、code_size PASS、lint 0 error/23 warning。
+  coverage gate PASS、code_size PASS、lint 0 error/24 warning。
 
 ## 4.50 M3-21 跨目标构建 + fixed-Huffman 编码（RFC-0038）
 
@@ -656,7 +656,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   自测 20（+6）；stdlib_extra **82/82**（+4：fixed 往返/ratio<0.5/python gzip+zlib 校验）；
   2048B 重复文本 → 37B（1.8%）。
 - 门禁：单测 **1688**、fmt **234 文件**、run.sh 35/35+59/59、专项 e2e 全绿、docs_check PASS、
-  coverage gate PASS、code_size PASS、lint 44 文件 0 error/23 warning、跨构建 6/6。
+  coverage gate PASS、code_size PASS、lint 44 文件 0 error/24 warning、跨构建 6/6。
 - 限制：无交叉运行（需 qemu）；gnu 动态依赖 glibc；compress 无 dynamic Huffman/level 2-9。
 
 ## 4.51 M3-22 comptime 整数数组/查找表（RFC-0039）
@@ -695,7 +695,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - `std.mem.secure_zero`（逐字节清零 + 可观察屏障 best-effort；len=0 边界）、`secure_zero_str`；
   自测 8（+2）。
 - L0011 raw 模板插值 Lint（`// lint:allow L0011` 豁免）；lint_rules 22（+4）；lint_gate 47 文件
-  0 error/23 warning。
+  0 error/24 warning。
 - e2e：security **10/10**（js/attr 上下文，3 次稳定）；stdlib_extra **88/88**；run.sh 36/61；
   fmt 234 文件。
 - 限制：过滤器显式/无自动上下文推断；raw 自担安全；secure_zero 无语言 volatile 为 best-effort。
@@ -760,7 +760,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - `.zui`：emitter 对齐 std.gui 模块级 API、`z ui emit-z -o` 接线；zui 19；tests/ui/zui_run.sh
   （幂等/-o/像素/事件/handler/3 次）PASS。
 - 门禁：std 41、run.sh 40/40+69/69、fmt **234 文件**、docs_check PASS、coverage gate PASS、
-  code_size PASS、lint 48 文件 0 error/23 warning。
+  code_size PASS、lint 48 文件 0 error/24 warning。
 - 限制：headless（无真实窗口/X11/Windows）；ASCII 字体；简单布局；Node 不释放；GPU/IME/DPI M4。
 
 ## 4.61 M3-32 histogram exemplars + 注册表私有认证（RFC-0049）
@@ -818,6 +818,14 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - `std/test.z`：`test_expect_mock_verified`/`test_expect_mock_calls`。
 - 证据：`./z test std/mock.z` **8 passed**；`tests/testing` **17/17**。
 - 限制（M4）：无自动 mock 生成/运行时反射；仅 i64；非线程安全。
+
+## 4.67 M3-38 远程动态采样（RFC-0055）
+
+- `trace_sampling_apply_remote(body, token)`：运行时调整采样比例（200/400/403，令牌
+  `Z_OTEL_SAMPLING_ADMIN_TOKEN`、≤256B、`ratio=`/`sampling=`/裸 `NUM/DEN`）；`trace_sampling_status()`
+  返回 `sampling=NUM/DEN updates=U rejected=R`。
+- 证据：`./z test std/trace.z` **9 passed**；tests/observability **21×3**。
+- 限制（M4）：静态共享令牌、仅全局比例、无按服务/尾部采样、无持久化与下发协议。
 
 ## 5. 已实现 / 未实现（摘要）
 

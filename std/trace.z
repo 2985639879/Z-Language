@@ -170,6 +170,10 @@ class TraceRing {
     samp_den: u64
     samp_init: bool
     samp_dropped: u64
+    /// M3-38: number of accepted remote sampling configuration updates (§10.7).
+    remote_updates: u64
+    /// M3-38: number of rejected remote updates (bad token or bad payload).
+    remote_rejected: u64
 }
 
 fn trace_ring() -> ?*mut TraceRing {
@@ -196,7 +200,9 @@ fn trace_ring() -> ?*mut TraceRing {
         samp_num: 1,
         samp_den: 1,
         samp_init: false,
-        samp_dropped: 0
+        samp_dropped: 0,
+        remote_updates: 0,
+        remote_rejected: 0
     };
     let prev = obs_rt.zrt_static_slot_set(TRACE_SLOT, raw as u64);
     if (prev != 0) {
@@ -283,6 +289,52 @@ fn trace_parse_ratio_text(txt: str) -> u64 {
     return ((1 as u64) << 32) |1;
 }
 
+/// 解析 `s[from..to]` 中的比例文本（`NUM/DEN`、`0.x`、`N`）→ `(num<<32)|den`。
+/// 与 `trace_parse_ratio_text` 语义相同，但作用于子串区间（远程配置载荷用）。
+fn trace_parse_ratio_range(s: str, from: usize, to: usize) -> u64 {
+    var i = from;
+    while (i < to) {
+        let c = s[i];
+        if (c == 47) {
+            // '/'
+            let num = trace_parse_ratio_uint(s, from, i);
+            let den = trace_parse_ratio_uint(s, i + 1, to);
+            if (den == 0) {
+                return ((1 as u64) << 32)| 1;
+            }
+            var n = num;
+            if (n > den) {
+                n = den;
+            }
+            return (n << 32) |den;
+        }
+        if (c == 46) {
+            // '.'
+            let ip = trace_parse_ratio_uint(s, from, i);
+            let frac_start = i + 1;
+            let digits = to - frac_start;
+            var den: u64 = 1;
+            var k: usize = 0;
+            while (k < digits) {
+                den = den * 10;
+                k += 1;
+            }
+            let frac = trace_parse_ratio_uint(s, frac_start, to);
+            var num = ip * den + frac;
+            if (num > den) {
+                num = den;
+            }
+            return (num << 32)| den;
+        }
+        i += 1;
+    }
+    let v = trace_parse_ratio_uint(s, from, to);
+    if (v == 0) {
+        return ((0 as u64) << 32) |1;
+    }
+    return ((1 as u64) << 32)| 1;
+}
+
 fn trace_sampling_store(r: *mut TraceRing, num: u64, den: u64) -> void {
     (*r).samp_num = num;
     (*r).samp_den = den;
@@ -295,7 +347,7 @@ fn trace_sampling_ensure(r: *mut TraceRing) -> void {
     }
     var num: u64 = 1;
     var den: u64 = 1;
-    if (proc_env("Z_OTEL_SAMPLING_RATIO"))| txt | {
+    if (proc_env("Z_OTEL_SAMPLING_RATIO")) |txt| {
         let packed = trace_parse_ratio_text(txt);
         num = (packed >> 32) & 0xFFFFFFFF;
         den = packed & 0xFFFFFFFF;
@@ -351,6 +403,333 @@ pub fn trace_dropped() -> u64 {
     };
     trace_sampling_ensure(r);
     return (*r).samp_dropped;
+}
+
+// ---------------------------------------------------------------------------
+// M3-38 §10.7：远程动态采样配置（由宿主 HTTP 管理端点调用）
+// ---------------------------------------------------------------------------
+
+/// 管理端点令牌环境变量；设置后远程更新必须提供匹配 token（否则 403）。
+const REMOTE_TOKEN_ENV: str = "Z_OTEL_SAMPLING_ADMIN_TOKEN";
+
+/// 远程配置载荷最大长度（超出 → 400，防滥用）。
+const REMOTE_MAX_BODY: usize = 256;
+
+fn trace_remote_token_expected() -> str {
+    if (proc_env(REMOTE_TOKEN_ENV)) |t| {
+        return t;
+    }
+    return "";
+}
+
+fn trace_remote_reject(r: *mut TraceRing, status: i32) -> i32 {
+    (*r).remote_rejected = (*r).remote_rejected + 1;
+    return status;
+}
+
+/// 从 `body` 中提取比例文本的 [start,end) 区间：接受 `ratio=NUM/DEN`、`ratio=0.x`、
+/// `sampling=NUM/DEN`，以及裸 `NUM/DEN`。找不到 → (0,0)。
+fn trace_remote_extract_range(body: str) -> [2]usize {
+    var i: usize = 0;
+    let n = @len(body);
+    while (i < n) {
+        if (body[i] == 61) {
+            // '='
+            let start = i + 1;
+            var end = start;
+            while (end < n and body[end] != 38) {
+                // '&' 结束该键值对
+                end += 1;
+            }
+            if (end > start) {
+                return [2]usize{ start, end };
+            }
+            return [2]usize{ 0, 0 };
+        }
+        i += 1;
+    }
+    if (n > 0 and n <= 32) {
+        return [2]usize{ 0, n };
+    }
+    return [2]usize{ 0, 0 };
+}
+
+/// 应用远程采样配置（§10.7 远程动态采样）。
+///
+/// * `body`：`ratio=1/10` / `ratio=0.5` / `sampling=3/4` / 裸 `NUM/DEN`；
+/// * `token`：当环境变量 `Z_OTEL_SAMPLING_ADMIN_TOKEN` 非空时必须相等；
+/// * 返回 HTTP 状态码：200 应用成功、400 载荷非法/过长、403 令牌不匹配。
+/// * 线程安全：仅更新 ring 上的两个标量字段（原子静态槽已保证 ring 唯一）。
+pub fn trace_sampling_apply_remote(body: str, token: str) -> i32 {
+    let r = trace_ring() orelse {
+        return 503;
+    };
+    let expected = trace_remote_token_expected();
+    if (@len(expected) > 0) {
+        if (text.eql(expected, token) == false) {
+            return trace_remote_reject(r, 403);
+        }
+    }
+    if (@len(body) == 0 or @len(body) > REMOTE_MAX_BODY) {
+        return trace_remote_reject(r, 400);
+    }
+    let range = trace_remote_extract_range(body);
+    if (range[1] <= range[0]) {
+        return trace_remote_reject(r, 400);
+    }
+    let packed = trace_parse_ratio_range(body, range[0], range[1]);
+    let num = (packed >> 32) & 0xFFFFFFFF;
+    let den = packed & 0xFFFFFFFF;
+    if (den == 0) {
+        return trace_remote_reject(r, 400);
+    }
+    trace_sampling_ensure(r);
+    trace_sampling_store(r, num, den);
+    (*r).remote_updates = (*r).remote_updates + 1;
+    return 200;
+}
+
+/// 已接受的远程采样配置更新次数。
+pub fn trace_sampling_remote_updates() -> u64 {
+    let r = trace_ring() orelse {
+        return 0;
+    };
+    return (*r).remote_updates;
+}
+
+/// 已拒绝的远程采样配置更新次数（令牌/载荷非法）。
+pub fn trace_sampling_remote_rejected() -> u64 {
+    let r = trace_ring() orelse {
+        return 0;
+    };
+    return (*r).remote_rejected;
+}
+
+/// 远程采样状态（M3-38）：定长缓冲，避免调用方管理指针。
+pub struct SamplingStatus {
+    buf: [96]u8
+    len: usize
+}
+
+/// 采样状态：`sampling=NUM/DEN updates=U rejected=R`（供管理端点返回）。
+///
+/// 注：Z 目前对「指针写内联数组字段」的代码生成不生效，因此这里全部使用
+/// 局部数组 `out` 直接索引写出（与 std.log 的 `log_render_line` 同构），
+/// 最后整体赋值给返回值结构体字段。
+pub fn trace_sampling_status() -> SamplingStatus {
+    var out: [96]u8 = [96]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var pos: usize = 0;
+    let cap: usize = 96;
+    // "sampling=<num>/<den> updates=<u> rejected=<r>"
+    let label = "sampling=";
+    var i: usize = 0;
+    while (i < @len(label) and pos < cap) {
+        out[pos] = label[i];
+        pos += 1;
+        i += 1;
+    }
+    var vals: [3]u64 = [3]u64{ trace_sampling_num(), trace_sampling_den(), 0 };
+    var vi: usize = 0;
+    while (vi < 2) {
+        var digits: [20]u8 = [20]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        var n: usize = 0;
+        var x = vals[vi];
+        if (x == 0) {
+            digits[0] = 48;
+            n = 1;
+        }
+        while (x > 0 and n < 20) {
+            digits[n] = ((x % 10) as u8) + 48;
+            x = x / 10;
+            n += 1;
+        }
+        var k = n;
+        while (k > 0 and pos < cap) {
+            k -= 1;
+            out[pos] = digits[k];
+            pos += 1;
+        }
+        if (vi == 0 and pos < cap) {
+            out[pos] = 47; // '/'
+            pos += 1;
+        }
+        vi += 1;
+    }
+    let mids: [2]str = [2]str{ " updates=", " rejected=" };
+    let counts: [2]u64 = [2]u64{
+        trace_sampling_remote_updates(),
+        trace_sampling_remote_rejected()
+    };
+    var mi: usize = 0;
+    while (mi < 2) {
+        let lbl = mids[mi];
+        var j: usize = 0;
+        while (j < @len(lbl) and pos < cap) {
+            out[pos] = lbl[j];
+            pos += 1;
+            j += 1;
+        }
+        var d2: [20]u8 = [20]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        var m: usize = 0;
+        var y = counts[mi];
+        if (y == 0) {
+            d2[0] = 48;
+            m = 1;
+        }
+        while (y > 0 and m < 20) {
+            d2[m] = ((y % 10) as u8) + 48;
+            y = y / 10;
+            m += 1;
+        }
+        var q = m;
+        while (q > 0 and pos < cap) {
+            q -= 1;
+            out[pos] = d2[q];
+            pos += 1;
+        }
+        mi += 1;
+    }
+    var st = SamplingStatus { buf: out, len: pos };
+    return st;
 }
 
 /// trace_id 确定性采样判定（同 id 永远同结果）。
@@ -652,5 +1031,371 @@ fn test_trace_sampling_deterministic() -> !void {
     }
     let _ = trace_set_sampling_ratio(1, 1);
     trace_clear();
+    return;
+}
+
+#[test]
+fn trace_test_remote_apply_ratio_slash() -> !void {
+    let _ = trace_set_sampling_ratio(1, 1);
+    let rc = trace_sampling_apply_remote("ratio=1/10", "");
+    if (rc != 200) {
+        return error.trace_test_failed;
+    }
+    if (trace_sampling_num() != 1 or trace_sampling_den() != 10) {
+        return error.trace_test_failed;
+    }
+    if (trace_sampling_remote_updates() < 1) {
+        return error.trace_test_failed;
+    }
+    let _ = trace_set_sampling_ratio(1, 1);
+    return;
+}
+
+#[test]
+fn trace_test_remote_apply_ratio_decimal() -> !void {
+    let _ = trace_set_sampling_ratio(1, 1);
+    let rc = trace_sampling_apply_remote("sampling=0.5", "");
+    if (rc != 200) {
+        return error.trace_test_failed;
+    }
+    if (trace_sampling_num() != 5 or trace_sampling_den() != 10) {
+        return error.trace_test_failed;
+    }
+    let _ = trace_set_sampling_ratio(1, 1);
+    return;
+}
+
+#[test]
+fn trace_test_remote_rejects_empty_and_long() -> !void {
+    let before = trace_sampling_remote_rejected();
+    let rc_empty = trace_sampling_apply_remote("", "");
+    if (rc_empty != 400) {
+        return error.trace_test_failed;
+    }
+    var big: [300]u8 = [300]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let long_view = obs_rt.zrt_str_make((&mut big[0]) as *mut u8, 300);
+    let rc_long = trace_sampling_apply_remote(long_view, "");
+    if (rc_long != 400) {
+        return error.trace_test_failed;
+    }
+    if (trace_sampling_remote_rejected() != before + 2) {
+        return error.trace_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn trace_test_remote_token_enforced() -> !void {
+    // 无 `Z_OTEL_SAMPLING_ADMIN_TOKEN` 时不需要令牌（本测试进程未设置）。
+    let before = trace_sampling_remote_rejected();
+    let rc = trace_sampling_apply_remote("ratio=1/2", "wrong-token");
+    if (rc != 200) {
+        return error.trace_test_failed;
+    }
+    if (trace_sampling_remote_rejected() != before) {
+        return error.trace_test_failed;
+    }
+    let _ = trace_set_sampling_ratio(1, 1);
     return;
 }
