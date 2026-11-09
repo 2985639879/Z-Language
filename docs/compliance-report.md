@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-39）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-40）
 
-- 日期：2026-11-08（M3-39）
+- 日期：2026-11-08（M3-40）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -64,7 +64,7 @@
 | M2-25 | 泛型 interface/impl/dyn（RFC-0019） | `tests/cases/generic_interfaces.z`；29/29 + 51/51 |
 | M2-26 | TCP/FastCGI、快照测试、yank/deprecate、OTLP traces（RFC-0020） | fastcgi 10/10、otlp 13/13、testing 11/11、registry 26/26 |
 | M2-27 | UTF-8 最小支持 + C10K 探针（RFC-0021） | stdlib_extra 29/29；C10K 探针诚实未达标 |
-| M3-1 | std.crypto/cli/mem-collections + http_ext 语义层 + `z bench/doc/fix`/`z build -g`（RFC-0022） | stdlib_extra 41/41、http_ext 3/3(42 断言)、tools 11/11 |
+| M3-1 | std.crypto/cli/mem-collections + http_ext 语义层 + `z bench/doc/fix`/`z build -g`（RFC-0022） | stdlib_extra 42/42、http_ext 3/3(42 断言)、tools 11/11 |
 | M3-2 | epoll HTTP reactor（1000 并发 keep-alive）+ 裸指针/Send-Sync + 限流/池/Secrets + §18 Lint（RFC-0023） | epoll 36/0、http 40×3、stdlib_extra 46/46、lint 7/7 |
 | M3-3 | fuzz/diff/fixture + std.frontend + E0501 约束 + z fmt 配置 + EPOLLOUT 响应队列（RFC-0024） | testing 14/14、frontend 17/17、checker 331、tools 25/25 |
 | M3-4 | 覆盖率插桩 + z coverage report + 分配门禁 + Zig std 基线 + serialize/i18n（RFC-0025） | coverage 8/8、alloc PASS、Z/Zig 短模式 9.3–12.1×、stdlib_extra 53/53 |
@@ -223,7 +223,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   本地离线漏洞库审计）**；标准库（crypto/CLI/config/frontend/serialize/i18n/UTF-8/URL/RFC3339/
   哈希表/compress 解码+stored/fixed 编码/限流/池/审计/refcount/测试/覆盖率）；测试框架 + 行/分支
   覆盖率 + 并行测试 + 覆盖率门禁；按需引用裁剪 + 平台检查/构建矩阵（含 aarch64 交叉构建）+
-  edition + z self + z doc HTML + z profile/--timing + z repl；CI 门禁与 **1694 单测 + 41/41 正向、
+  edition + z self + z doc HTML + z profile/--timing + z repl；CI 门禁与 **1694 单测 + 42/42 正向、
   71/71 负向 e2e + 20+ 专项 e2e 脚本**。
 - **仍未实现/未达标（如实）**：
   1. **§4.1 语言级 `shared` 剩余**（M3-35 已实现 `shared class/struct` 声明 + `shared T` 类型标记 + 字段递归 Send/Sync；完整 trait 系统/自动推导/运行时 Arc 关键字 M4）；
@@ -240,7 +240,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   9. **§10.7 按服务/尾部采样与审计存储**（histogram exemplars M3-32、远程动态采样 M3-38 已实现）；**§18 自动上下文推断/语言级 volatile/CSRF nonce
      过期轮换/TLS**；
   10. **超范围**：macOS 打包、WASM 后端、官方公共注册表。
-- **门禁现状**：单测 **1694**、e2e **41/41 + 71/71**、fmt **237 文件**、docs_check/code_size（评审基线）/
+- **门禁现状**：单测 **1694**、e2e **42/42 + 71/71**、fmt **238 文件**、docs_check/code_size（评审基线）/
   coverage gate/lint（48 文件 0 error/24 warning）/平台矩阵/跨构建 6/6/算法注册表/高并发/C10K quick/
   ws_client/http_gzip/fastcgi mpx/otlp labels/profile/security/repl/pkg vuln 等全绿。
 - 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。

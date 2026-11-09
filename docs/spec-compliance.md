@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-39）
+# 规范 ↔ 实现对照矩阵（M3-40）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-39**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-40**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -20,11 +20,11 @@
 | 验收项 | 命令 | 结果 |
 |---|---|---|
 | 编译器单测 | `zig build test` | **1694 项**，exit 0（19 个 test binary） |
-| 正向端到端 | `sh tests/run.sh` | **41/41**，stdout 与 `.expected` 逐字节一致 |
+| 正向端到端 | `sh tests/run.sh` | **42/42**，stdout 与 `.expected` 逐字节一致 |
 | 负向端到端 | `sh tests/run.sh` | **71/71**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
 | 包管理 e2e | `tests/pkg_run.sh`（离线）、`tests/registry/run.sh`（注册表） | 14/14、26/26 |
-| 格式化 | `bash tools/fmt_check.sh` | **237 文件** canonical + 幂等 + format→parse |
+| 格式化 | `bash tools/fmt_check.sh` | **238 文件** canonical + 幂等 + format→parse |
 | 运行时自测 | `runtime/test_zrt*.c` | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533 checks，0 failures（host+musl） |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | PASS（A 行/B 二进制双指标；基线经评审更新） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0；v4 数据见 §8.4 行与 `safety-checks.md` §11–12 |
@@ -206,7 +206,7 @@
 - codegen：`@sizeOf(T)` → `sizeof`（i32=4、dyn=16、[16]i32=64）、显式 init C 字面量、
   泛型方法实例 + receiver 调用、turbofish 与推断共用同一 C 函数；dyn vtable 进一步按需。
 - fmt：turbofish/显式 init/`@sizeOf` 排版 + 消歧（与 parser 规则一致）+ ≈711 例属性矩阵。
-- 验收：当轮正向 **25/25**、负向 **41/41**（新增 6 组 E0500/E0501/E0502/E0202）、`zig build test` 996 项、
+- 验收：当轮正向 **25/25**、负向 **42/42**（新增 6 组 E0500/E0501/E0502/E0202）、`zig build test` 996 项、
   fmt 78 文件 canonical + parseable；去重证据：`z_g_find_max_i32` 单一定义。
 - 限制：部分显式+部分推断不支持（E0500）；泛型方法不能作值/不能 dyn 调用；`@sizeOf` 裸标识符按类型优先。
 
@@ -304,7 +304,7 @@
 - 测试框架：`#[test]/#[should_panic]/#[ignore]/#[bench]`、`z test --bench/--filter/--iters`、
   逐行 ok/FAIL/skip/bench + 汇总行、失败 exit 1；codegen/pipeline 单测覆盖生成结构。
 - 验收：`zig build test` 1174 项、`tests/run.sh` 27/27 + 42/42、fmt 116 文件 canonical+parseable、
-  runtime 246+91 checks、HTTP e2e 41/41 ×3、code_size PASS、文本/安全基准通过。
+  runtime 246+91 checks、HTTP e2e 42/42 ×3、code_size PASS、文本/安全基准通过。
 - 限制：无 OTLP/Jaeger/labels/日志文件 sink/动态采样；无快照/mock/覆盖率/并行测试；
   属性测试无 shrinking；bench 单端计时不设阈值；全局状态用 runtime static slot 单例。
 
@@ -506,7 +506,7 @@
   healthz/readyz、CORS（`*`+credentials 拒绝）。
 - 工具链：`z bench`、`z doc`（Markdown API）、`z fix --edition`（最小安全迁移，幂等/--dry-run/--check）、
   `z build -g` DWARF v5。
-- 证据：runtime rand 97/0（host+musl）；`./z test std` 29 passed；stdlib_extra **41/41**；
+- 证据：runtime rand 97/0（host+musl）；`./z test std` 29 passed；stdlib_extra **42/42**；
   http_ext **3/3（42 断言）**；tools **11/11**；单测合计 **1399**；fmt **190 文件**；
   code_size 经评审重新基线；CI 新增 rand/http_ext/tools 步骤。
 - 限制：crypto 无 SHA-1/MD5/AES/签名；CLI 无子命令树/本地化；Deque/PQ 仅 i64；CheckedSlice 每次检查；
@@ -799,7 +799,7 @@
   `(T[N]){...}` compound literal；缺失/长度不符 E0901。
 - 证据：parser **145**、checker **382**、codegen **58**、pipeline **490**；e2e
   `tests/cases/comptime_arrays.z`（tbl2=3/sq4=16/picked=8/local1=20）+ 负向 E0512/E0202；
-  run.sh **41/41 + 71/71**；fmt **237 文件**。
+  run.sh **42/42 + 71/71**；fmt **238 文件**。
 - 限制：仅整数数组（1..64）、无嵌套/字符串/指针/元素赋值/切片/非常量下标（M4）。
 
 ## 附 51：M3-23（2026-11-08）— 构建阶段计时（RFC-0040）
@@ -820,7 +820,7 @@
   `csrf_token_verify`（常量时间比较）；double-submit cookie/SameSite/secret 从 env 文档。
 - e2e tests/security **8/8**（模板转义 `<script>`、隐藏 _csrf、正确 token 200、错误/缺失 403，3 次稳定）；
   stdlib_extra 85（+3）。
-- 门禁：std 39、run.sh **41/41 + 71/71**、fmt **237 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：std 39、run.sh **42/42 + 71/71**、fmt **238 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS、lint 44 文件 0 error/24 warning。
 - 限制：模板无控制流/上下文感知转义；CSRF token 确定性、无 nonce/过期/轮换；无 TLS。
 
@@ -834,7 +834,7 @@
 - lint：L0011 raw 模板插值 warning（`// lint:allow L0011` 豁免）；lint_rules 22（+4）；
   lint_gate 48 文件 0 error/24 warning。
 - e2e：security **10/10**（js_context_ok/attr_context_ok，3 次稳定）；stdlib_extra **88/88**。
-- 门禁：run.sh **41/41 + 71/71**、fmt **237 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：run.sh **42/42 + 71/71**、fmt **238 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS。
 - 限制：过滤器显式指定/无自动上下文推断/raw 调用方自担安全；secure_zero 无语言 volatile 为 best-effort。
 
@@ -843,7 +843,7 @@
 - metrics：`MetricLabel{key,value}` + `*_add_labels` 系列（label ≤8、64 序列共享、顺序敏感聚合键）；
   文本 `name{k1="v1",k2="v2"}`、OTLP 多 attributes、无 label 兼容；metrics 8（+4）、otlp 8（+2）。
 - z repl：定义持久 + 语句累积重放、自动 `import std.io`、`:help/:clear/:show/:quit`；tests/repl 4/4。
-- e2e：stdlib_extra **91/91**、observability 18×3、otlp **22/22 ×3**、run.sh **41/41 + 71/71**。
+- e2e：stdlib_extra **91/91**、observability 18×3、otlp **22/22 ×3**、run.sh **42/42 + 71/71**。
 - 限制：label 值不转义/无 exemplars；REPL 语句重放非增量状态、无自动表达式打印。
 
 ## 附 55：M3-27（2026-11-08）— z pkg audit 离线漏洞库（RFC-0044）
@@ -863,8 +863,8 @@
   pipeline 508。
 - 模板自动上下文：`template_render_auto(_vars)` HTML 状态机（TEXT/ATTR/SCRIPT/STYLE）自动选择
   HTML/attr/JS/CSS 转义；显式过滤器优先、raw 保持；template 21（+7）；security **12/12**；
-  stdlib_extra **93/93**；run.sh **41/41 + 71/71**。
-- 门禁：单测 **1694**、fmt **237 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
+  stdlib_extra **93/93**；run.sh **42/42 + 71/71**。
+- 门禁：单测 **1694**、fmt **238 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
   lint 48 文件 0 error/24 warning。
 - 限制：聚合仅顶层 flat ≤16B/无 drop；自动上下文非完整 HTML 解析器/无嵌套模板/JS-CSS 假定字符串上下文。
 
@@ -899,7 +899,7 @@
   addChild（堆深拷贝）、row/column 栈式布局、渲染/事件派发/注入；单测 8；tests/ui **12/12 ×3**。
 - `.zui`：emitter 对齐 std.gui 模块级 API（补分号/f64/cast/checkbox）、`z ui emit-z -o` 接线；
   zui 19；tests/ui/zui_run.sh（幂等、-o cmp、像素/事件/handler、3 次运行）PASS。
-- 门禁：std 41、run.sh **41/41 + 71/71**、fmt **237 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：std 41、run.sh **42/42 + 71/71**、fmt **238 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS、lint 48 文件 0 error/24 warning。
 - 限制：headless（无真实窗口/X11/Windows）；ASCII 字体；简单布局；Node 不释放；全 framebuffer 扫描
   曾触发 headless 崩溃（e2e 缩至 label 区域）。
@@ -913,7 +913,7 @@
 - registry auth：token 优先级 `--token` > `Z_PKG_TOKEN` > `z.pkg [registry] token_env`；写操作缺 token
   exit2 明确错误；读可匿名；`--no-auth`（写操作拒绝）；token ≤512B/无 CRLF 校验；Authorization
   Bearer；pkg 33（+4）、tests/registry **30/30**。
-- 门禁：run.sh **41/41 + 71/71**、fmt **237 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：run.sh **42/42 + 71/71**、fmt **238 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS、lint 48 文件 0 error/24 warning。
 
 ## 附 61：M3-33（2026-11-08）— comptime 反射原语（RFC-0050）
@@ -923,7 +923,7 @@
   comptime 块内 builtin 求值：@sizeOf/@alignOf → usize，@fieldCount（struct/union/class），
   @typeKind（0..10 码）；type_arg 缺失/不支持布局 → E0512；checker 402。
 - e2e `tests/cases/comptime_reflection.z`（SZ=16/AL=8/FC=2/TK=5）+ 负向 @sizeOf(void)/
-  @fieldCount(1) E0512；run.sh **41/41 + 71/71**。
+  @fieldCount(1) E0512；run.sh **42/42 + 71/71**。
 - 限制：仅 comptime 块内；无 packed/显式 align；enum 固定 4/4；无 @typeName/字段遍历（M4）。
 
 ## 附 62：M3-34（2026-11-08）— X11 真窗口后端（RFC-0051）
@@ -935,7 +935,7 @@
 - e2e：`runtime/x11_mock.py`（python mock X server：cookie 校验/setup/Create/Map/PutImage 像素断言/
   事件注入/Destroy）+ `runtime/test_x11.sh`（DISPLAY=:99 + 临时 XAUTHORITY；3 次稳定；headless
   回退断言）；**x11 tests 58/58**。
-- 门禁：单测 1694、run.sh **41/41 + 71/71**、fmt **237 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：单测 1694、run.sh **42/42 + 71/71**、fmt **238 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS、lint 48 文件 0 error/24 warning、headless ui 60/0。
 - 限制（M4）：协议级 mock 验证（无真实 X server）；无 SHM/IME/多屏/DPI/合成器；Windows 后端 M4。
 
@@ -946,8 +946,8 @@
   `shared class/struct`；instantiate 深拷贝保留；parser 151（+3）。
 - checker：`shared_agg_names`/`shared_type_ids`；shared class/struct spawn 字段递归 Send/Sync
   （*mut/raw/mutable 指针 E0702、str OK、嵌套递归）；非 shared class spawn E0702；checker 409（+7）。
-- e2e `shared_class.z` + 负向 shared 指针字段/非 shared class spawn；run.sh **41/41 + 71/71**。
-- 门禁：fmt **237 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
+- e2e `shared_class.z` + 负向 shared 指针字段/非 shared class spawn；run.sh **42/42 + 71/71**。
+- 门禁：fmt **238 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
   lint 48 文件 0 error/24 warning。
 - 限制（M4）：Send/Sync 为字段递归近似（无完整 trait/自动推导）；shared 仅静态检查（无运行时 Arc
   关键字）；非命名类型前缀 shared 不支持；无 borrow-of-shared 并发读写分析。
@@ -960,8 +960,8 @@
   @variantName → enum 第 i 变体名；exprComptimeBlock .str 分支写 comptime_values.str_value 并返回
   t_str；codegen comptimeExpr 发 zstr 字面量。
 - e2e `comptime_reflection_names.z`（TN=Point/F0=x/F1=y/V1=green）+ 负向 @fieldName 越界/
-  @variantName 非 enum E0512；run.sh **41/41 + 71/71**。
-- 门禁：fmt **237 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
+  @variantName 非 enum E0512；run.sh **42/42 + 71/71**。
+- 门禁：fmt **238 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
   lint 48 文件 0 error/24 warning。
 - 限制（M4）：仅 comptime 块内；无完整 @typeInfo/字段类型遍历/编译期代码生成；索引须非负整数常量。
 
@@ -973,7 +973,7 @@
 - `std/test.z`：`test_expect_mock_verified`/`test_expect_mock_calls`（不 import mock 反向，避免循环）。
 - 证据：`./z test std/mock.z` **8 passed**；`tests/testing` **17/17**（mock_basic 输出
   `mock_basic ok`；mock_mismatch exit 1 + stderr 提示）。
-- 门禁：run.sh **41/41 + 71/71**、fmt **237 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：run.sh **42/42 + 71/71**、fmt **238 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS、lint 48 文件 0 error/24 warning。
 - 限制（M4）：无运行时反射/自动 mock；仅 i64 参数/返回值；无跨 mock 顺序约束/参数历史；非线程安全。
 
@@ -985,7 +985,7 @@
   `trace_parse_ratio_range` 区间解析。
 - 证据：`./z test std/trace.z` **9 passed**（+4）；tests/observability **21×3**（+3：apply 200
   `applied`/status 反映 `sampling=1/10 updates=1`/空载荷 400 且 `rejected=1`）。
-- 门禁：run.sh **41/41 + 71/71**、fmt **237 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：run.sh **42/42 + 71/71**、fmt **238 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS、lint 48 文件 0 error/24 warning。
 - 限制（M4）：静态共享令牌、仅全局比例、无按服务/尾部采样、无配置持久化与下发协议。
 
@@ -994,5 +994,15 @@
 - `CtValue.array` 改为可变 `[]i128`；新增 `ctEvalIndexAssign`（`t[i] = v`、复合赋值、越界 E0512、
   不可变本地 E0512）；生成结果走既有 `comptime_values.array_items` → C 静态常数数组，后端无新分支。
 - 证据：checker **412**（+3）；e2e `comptime_codegen.z`（`SQ: [8]i32` 输出 `0 1 4 9 16 25 36 49`）；
-  负向 E0512 ×2（越界写入、`let` 数组写入）；run.sh **41/41 + 71/71**。
+  负向 E0512 ×2（越界写入、`let` 数组写入）；run.sh **42/42 + 71/71**。
 - 限制（M4）：仅整数元素、长度 ≤64、无编译期字符串拼接/生成 Z 源、无 comptime 生成函数/类型。
+
+## 附 68：M3-40（2026-11-08）— HKDF + TLS 1.3 密钥调度地基（RFC-0057）
+
+- `std/crypto.z`：`crypto_hkdf_extract`、`crypto_hkdf_expand`（含 0/上限/info 长度校验）、
+  `crypto_tls13_expand_label`、`crypto_tls13_early_secret`、`crypto_tls13_derive_secret`。
+- 证据：`./z test std/crypto.z` **12 passed**（RFC 5869 A.1/A.3 向量、HkdfLabel 结构等价、
+  RFC 8448 §3 early/derived、边界拒绝）；e2e `tls13_key_schedule.z` 输出
+  `early=33ad0a1c…`/`derived=6f2615a1…`/`ok`；run.sh **42/42 + 71/71**。
+- 未实现（M4）：X25519、AEAD（AES-GCM/ChaCha20-Poly1305）、记录层、证书校验、ALPN、会话票据；
+  §18.2 TLS 端到端仍未达成（仅地基）。

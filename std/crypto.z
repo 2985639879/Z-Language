@@ -603,6 +603,521 @@ pub fn crypto_hmac_sha256_hex(key: str, msg: str, buf: *mut u8, cap: usize) -> u
     return crypto_hex_encode((&mut digest[0]) as *mut u8, 32, buf, cap);
 }
 
+// ---------------------------------------------------------------------------
+// M3-40 §18.2 / RFC 5869 + RFC 8446 §7.1：HKDF-SHA256 与 TLS 1.3 密钥调度
+// ---------------------------------------------------------------------------
+
+/// HKDF-SHA256 Extract（RFC 5869 §2.2）：`PRK = HMAC-SHA256(salt, IKM)`。
+/// salt 为空时按 RFC 使用 32 个零字节。写 32 字节到 `out`。
+pub fn crypto_hkdf_extract(salt: str, ikm: str, out: *mut u8) -> void {
+    if (@len(salt) == 0) {
+        var zero: [32]u8 = [32]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        crypto_hmac_raw(obs_rt.zrt_str_make((&mut zero[0]) as *mut u8, 32), ikm, out);
+        return;
+    }
+    crypto_hmac_raw(salt, ikm, out);
+}
+
+/// HKDF-SHA256 Expand（RFC 5869 §2.3）：
+/// `T(i) = HMAC(PRK, T(i-1) || info || i)`，输出 `okm[0..out_len]`。
+///
+/// 约束：`out_len <= 255*32`；`@len(info) <= 128`（内部拼接缓冲 160B）。成功返回 true。
+pub fn crypto_hkdf_expand(prk: str, info: str, okm: *mut u8, out_len: usize) -> bool {
+    if (out_len == 0 or out_len > 255 * 32) {
+        return false;
+    }
+    if (@len(info) > 128) {
+        return false;
+    }
+    var t: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var have_t = false;
+    var written: usize = 0;
+    var counter: u16 = 1;
+    while (written < out_len) {
+        // msg = T(i-1) [optional] || info || counter(1 byte)
+        var msg: [161]u8 = [161]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        var mlen: usize = 0;
+        if (have_t) {
+            var k: usize = 0;
+            while (k < 32) {
+                msg[mlen] = t[k];
+                mlen += 1;
+                k += 1;
+            }
+        }
+        var ii: usize = 0;
+        while (ii < @len(info)) {
+            msg[mlen] = info[ii];
+            mlen += 1;
+            ii += 1;
+        }
+        msg[mlen] = counter as u8;
+        mlen += 1;
+        crypto_hmac_raw(prk, obs_rt.zrt_str_make((&mut msg[0]) as *mut u8, mlen), (&mut t[0]) as
+            *mut u8);
+        have_t = true;
+        var copy_n: usize = 32;
+        if (out_len - written < copy_n) {
+            copy_n = out_len - written;
+        }
+        var c: usize = 0;
+        while (c < copy_n) {
+            *(okm + written) = t[c];
+            written += 1;
+            c += 1;
+        }
+        counter += 1;
+    }
+    return true;
+}
+
+/// HKDF-Expand-Label（RFC 8446 §7.1）：
+/// `HkdfLabel = uint16(length) || uint8("tls13 " + label len) || "tls13 " + label || uint8(context len) || context`。
+/// 成功返回 true（`label` ≤ 64，`context` ≤ 32，`out_len` ≤ 255*32）。
+pub fn crypto_tls13_expand_label(secret: str, label: str, context: str, out: *mut u8, out_len:
+    usize,) -> bool {
+    if (@len(label) > 64 or @len(context) > 32 or out_len > 255 * 32 or out_len == 0) {
+        return false;
+    }
+    var info: [160]u8 = [160]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var n: usize = 0;
+    // uint16 length (big endian)
+    info[0] = ((out_len >> 8) & 0xFF) as u8;
+    info[1] = (out_len & 0xFF) as u8;
+    n = 2;
+    // opaque label<7..255> = "tls13 " + label
+    let prefix = "tls13 ";
+    info[n] = (@len(prefix) + @len(label)) as u8;
+    n += 1;
+    var i: usize = 0;
+    while (i < @len(prefix)) {
+        info[n] = prefix[i];
+        n += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < @len(label)) {
+        info[n] = label[i];
+        n += 1;
+        i += 1;
+    }
+    // opaque context<0..255>
+    info[n] = @len(context) as u8;
+    n += 1;
+    i = 0;
+    while (i < @len(context)) {
+        info[n] = context[i];
+        n += 1;
+        i += 1;
+    }
+    return crypto_hkdf_expand(secret, obs_rt.zrt_str_make((&mut info[0]) as *mut u8, n), out,
+        out_len);
+}
+
+/// TLS 1.3 早期密钥调度第一步（RFC 8446 §7.1）：
+/// `early_secret = HKDF-Extract(salt=0, IKM=PSK)`，写 32 字节。
+pub fn crypto_tls13_early_secret(psk: str, out: *mut u8) -> void {
+    crypto_hkdf_extract("", psk, out);
+}
+
+/// TLS 1.3 `Derive-Secret(secret, label, messages) = HKDF-Expand-Label(secret, label,
+/// Transcript-Hash(messages), Hash.length)`；此处 `transcript_hash` 由调用方计算。
+pub fn crypto_tls13_derive_secret(secret: str, label: str, transcript_hash: str, out: *mut u8,) -> bool {
+    if (@len(transcript_hash) != 32) {
+        return false;
+    }
+    return crypto_tls13_expand_label(secret, label, transcript_hash, out, 32);
+}
+
 /// 常数时间比较（长度不同直接 false；等长时 xor 累积）。
 pub fn crypto_constant_time_eq(a: str, b: str) -> bool {
     let n = @len(a);
@@ -1699,4 +2214,1055 @@ fn test_crypto_base64() -> !void {
         return;
     };
     return error.crypto_test_failed;
+}
+
+// ---------------------------------------------------------------------------
+// M3-40 HKDF / TLS 1.3 密钥调度自测（RFC 5869 / RFC 8446 向量）
+// ---------------------------------------------------------------------------
+
+error HkdfTestError {
+    assertion_failed
+}
+
+fn hkdf28(side: i32) -> u8 {
+    return 0;
+}
+
+fn hkdf_bytes_hex_eq(got: *mut u8, n: usize, want_hex: str) -> bool {
+    var hexbuf: [256]u8 = [256]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let n_out = crypto_hex_encode(got, n, (&mut hexbuf[0]) as *mut u8, 256);
+    if (n_out != @len(want_hex)) {
+        return false;
+    }
+    return crypto_constant_time_eq(obs_rt.zrt_str_make((&mut hexbuf[0]) as *mut u8, n_out),
+        want_hex);
+}
+
+#[test]
+fn crypto_test_hkdf_rfc5869_case1() -> HkdfTestError!void {
+    var ikm: [22]u8 = [22]u8{
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11
+    };
+    var salt: [13]u8 = [13]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    var info: [10]u8 = [10]u8{ 240, 241, 242, 243, 244, 245, 246, 247, 248, 249 };
+    var prk: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    crypto_hkdf_extract(obs_rt.zrt_str_make((&mut salt[0]) as *mut u8, 13), obs_rt.zrt_str_make((
+        &mut ikm[0]) as *mut u8, 22), (&mut prk[0]) as *mut u8,);
+    let prk_ok = hkdf_bytes_hex_eq((&mut prk[0]) as *mut u8, 32,
+        "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
+    if (prk_ok == false) {
+        return error.assertion_failed;
+    }
+    var okm: [42]u8 = [42]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let expanded = crypto_hkdf_expand(obs_rt.zrt_str_make((&mut prk[0]) as *mut u8, 32), obs_rt.
+        zrt_str_make((&mut info[0]) as *mut u8, 10), (&mut okm[0]) as *mut u8, 42,);
+    if (expanded == false) {
+        return error.assertion_failed;
+    }
+    let okm_ok = hkdf_bytes_hex_eq((&mut okm[0]) as *mut u8, 42,
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+    if (okm_ok == false) {
+        return error.assertion_failed;
+    }
+    return;
+}
+
+#[test]
+fn crypto_test_hkdf_rfc5869_case3_empty_salt_info() -> HkdfTestError!void {
+    var ikm: [22]u8 = [22]u8{
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11
+    };
+    var prk: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    crypto_hkdf_extract("", obs_rt.zrt_str_make((&mut ikm[0]) as *mut u8, 22), (&mut prk[0]) as
+        *mut u8);
+    let prk_ok = hkdf_bytes_hex_eq((&mut prk[0]) as *mut u8, 32,
+        "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04");
+    if (prk_ok == false) {
+        return error.assertion_failed;
+    }
+    var okm: [42]u8 = [42]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let expanded = crypto_hkdf_expand(obs_rt.zrt_str_make((&mut prk[0]) as *mut u8, 32), "", (&mut okm
+        [0]) as *mut u8, 42,);
+    if (expanded == false) {
+        return error.assertion_failed;
+    }
+    let okm_ok = hkdf_bytes_hex_eq((&mut okm[0]) as *mut u8, 42,
+        "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8");
+    if (okm_ok == false) {
+        return error.assertion_failed;
+    }
+    return;
+}
+
+#[test]
+fn crypto_test_hkdf_expand_limits() -> HkdfTestError!void {
+    var prk: [32]u8 = [32]u8{
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32
+    };
+    var out: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let zero_len = crypto_hkdf_expand(obs_rt.zrt_str_make((&mut prk[0]) as *mut u8, 32), "", (&mut out
+        [0]) as *mut u8, 0);
+    if (zero_len) {
+        return error.assertion_failed;
+    }
+    let too_long = crypto_hkdf_expand(obs_rt.zrt_str_make((&mut prk[0]) as *mut u8, 32), "", (&mut out
+        [0]) as *mut u8, 255 * 32 + 1);
+    if (too_long) {
+        return error.assertion_failed;
+    }
+    var big_info: [129]u8 = [129]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let info_too_long = crypto_hkdf_expand(obs_rt.zrt_str_make((&mut prk[0]) as *mut u8, 32),
+        obs_rt.zrt_str_make((&mut big_info[0]) as *mut u8, 129), (&mut out[0]) as *mut u8, 32);
+    if (info_too_long) {
+        return error.assertion_failed;
+    }
+    return;
+}
+
+#[test]
+fn crypto_test_tls13_expand_label_structure() -> HkdfTestError!void {
+    var secret: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var a: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var b: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let ok_a = crypto_tls13_expand_label(obs_rt.zrt_str_make((&mut secret[0]) as *mut u8, 32),
+        "derived", "", (&mut a[0]) as *mut u8, 32,);
+    if (ok_a == false) {
+        return error.assertion_failed;
+    }
+    // 手工 HkdfLabel: 0020 | 0c "tls13 derived" | 00
+    var info: [17]u8 = [17]u8{
+        0,
+        32,
+        13,
+        116,
+        108,
+        115,
+        49,
+        51,
+        32,
+        100,
+        101,
+        114,
+        105,
+        118,
+        101,
+        100,
+        0
+    };
+    let ok_b = crypto_hkdf_expand(obs_rt.zrt_str_make((&mut secret[0]) as *mut u8, 32), obs_rt.
+        zrt_str_make((&mut info[0]) as *mut u8, 17), (&mut b[0]) as *mut u8, 32,);
+    if (ok_b == false) {
+        return error.assertion_failed;
+    }
+    let same = crypto_constant_time_eq(obs_rt.zrt_str_make((&mut a[0]) as *mut u8, 32), obs_rt.
+        zrt_str_make((&mut b[0]) as *mut u8, 32),);
+    if (same == false) {
+        return error.assertion_failed;
+    }
+    return;
+}
+
+#[test]
+fn crypto_test_tls13_early_and_derived_secret() -> HkdfTestError!void {
+    var early: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    // RFC 8448 §3：PSK = 0*32
+    var zero_psk: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    crypto_tls13_early_secret(obs_rt.zrt_str_make((&mut zero_psk[0]) as *mut u8, 32), (&mut early
+        [0]) as *mut u8);
+    let early_ok = hkdf_bytes_hex_eq((&mut early[0]) as *mut u8, 32,
+        "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a",);
+    if (early_ok == false) {
+        return error.assertion_failed;
+    }
+    var derived: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    // 空握手记录的 Transcript-Hash = SHA-256("")（由实现计算，避免手抄出错）
+    var th: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    crypto_sha256("", (&mut th[0]) as *mut u8);
+    let ok_d = crypto_tls13_derive_secret(obs_rt.zrt_str_make((&mut early[0]) as *mut u8, 32),
+        "derived", obs_rt.zrt_str_make((&mut th[0]) as *mut u8, 32), (&mut derived[0]) as *mut u8,);
+    if (ok_d == false) {
+        return error.assertion_failed;
+    }
+    let derived_ok = hkdf_bytes_hex_eq((&mut derived[0]) as *mut u8, 32,
+        "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba",);
+    if (derived_ok == false) {
+        return error.assertion_failed;
+    }
+    return;
 }

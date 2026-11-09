@@ -67,6 +67,7 @@
 | [0054](rfc-0054-std-mock.md) | std.mock 显式 mock 框架 | 已实现（显式注册） | M3-37 |
 | [0055](rfc-0055-remote-dynamic-sampling.md) | 远程动态采样配置 | 已实现（静态令牌） | M3-38 |
 | [0056](rfc-0056-comptime-codegen-tables.md) | comptime 编译期数据/代码生成 | 已实现（整数表） | M3-39 |
+| [0057](rfc-0057-hkdf-tls13-keyschedule.md) | HKDF + TLS 1.3 密钥调度基础 | 已实现（地基；TLS 端到端 M4） | M3-40 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。
