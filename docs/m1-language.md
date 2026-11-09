@@ -980,6 +980,36 @@ bash benchmarks/text_search/run.sh  # 文本搜索基准
 zig cc -std=c11 -O2 -Wall -Wextra -Werror -pthread runtime/zrt.c runtime/test_zrt_*.c  # 运行时自测
 ```
 
+## 15.1 已知语义限制与绕过方式（M3-44 记录，均来自实测）
+
+以下为**实现层面**的已知限制（非规范意图），写代码时需要绕过；后续可在 checker/codegen 修复。
+
+1. **`len` 不能作为变量名或参数名**：checker 把裸标识符 `len` 解析为 `@len` 内建，导致
+   `if (cap < len + 5)` 报 `operator requires numeric operands, found 'void' and '*mut u8'`。
+   绕过：改用 `dlen`/`n` 等其它名字。（建议在 checker 侧把 `len` 从裸标识符解析排除。）
+2. **「早返回 `if` + 直接把参数值存入裸指针」会误报 E0202**，且诊断定位在**前面那行 `if`** 上。
+   最小复现：
+
+   ```z
+   pub fn f(content_type: u8, out: *mut u8, cap: usize) -> usize {
+       if (cap < 100) { return 0; }   // ← 错误定位在此
+       *(out + 0) = content_type;     // ← 实际触发点
+       return 7;
+   }
+   ```
+
+   绕过：先把参数复制成同类型局部变量（`let ct: u8 = content_type;`）再写指针。
+3. **`(*arr)[i] = v`（通过指针写内联数组元素）不生效**：`*mut [N]T` 的元素写入会被静默忽略。
+   绕过：让函数**按值接收并返回** `[N]T`（见 `std/tls.z` 的 ChaCha20/AES 状态、
+   `std/x25519.z` 的条件交换、`std/gui.z` 的 Node 字段）。
+4. **裸指针下标写 `p[i] = v` 报 E0202**：必须写 `*(p + i) = v`（`p: *mut u8`）。
+5. **同一结构体的多个字段不能同时 `&mut` 借用**（E0303）：先算到局部变量，最后一次性组装结构体。
+6. **结构体字段的数组长度必须是字面量**（不能用命名常量）；大缓冲改用运行期 `@alloc`。
+7. **函数体内只能用 `let`**（`const` 仅限顶层）；`if` 表达式两分支类型必须一致（必要时显式 `as`）。
+8. **没有 `@divTrunc`/`@rem`**：整数除法/取模用 `/`、`%`（对 `i32` 先转 `u32`）。
+9. **`_ = expr;` 不是合法语句**：需绑定到具名变量（`let _unused = ...;` 或使用结果）。
+10. **数组字面量必须给全每个元素**：`[N]u8{ 0 }` 非法，要写满 N 个（可用脚本生成）。
+
 ## 16. 工作分配提示（给各 teammate）
 
 - frontend：`token.zig` 已含全部 tag（含 `newline`/注释/`semicolon`）；按本文 §1–§6 出 AST。

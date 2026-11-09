@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-43）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-44）
 
-- 日期：2026-11-08（M3-43）
+- 日期：2026-11-08（M3-44）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -64,7 +64,7 @@
 | M2-25 | 泛型 interface/impl/dyn（RFC-0019） | `tests/cases/generic_interfaces.z`；29/29 + 51/51 |
 | M2-26 | TCP/FastCGI、快照测试、yank/deprecate、OTLP traces（RFC-0020） | fastcgi 10/10、otlp 13/13、testing 11/11、registry 26/26 |
 | M2-27 | UTF-8 最小支持 + C10K 探针（RFC-0021） | stdlib_extra 29/29；C10K 探针诚实未达标 |
-| M3-1 | std.crypto/cli/mem-collections + http_ext 语义层 + `z bench/doc/fix`/`z build -g`（RFC-0022） | stdlib_extra 45/45、http_ext 3/3(42 断言)、tools 11/11 |
+| M3-1 | std.crypto/cli/mem-collections + http_ext 语义层 + `z bench/doc/fix`/`z build -g`（RFC-0022） | stdlib_extra 46/46、http_ext 3/3(42 断言)、tools 11/11 |
 | M3-2 | epoll HTTP reactor（1000 并发 keep-alive）+ 裸指针/Send-Sync + 限流/池/Secrets + §18 Lint（RFC-0023） | epoll 36/0、http 40×3、stdlib_extra 46/46、lint 7/7 |
 | M3-3 | fuzz/diff/fixture + std.frontend + E0501 约束 + z fmt 配置 + EPOLLOUT 响应队列（RFC-0024） | testing 14/14、frontend 17/17、checker 331、tools 25/25 |
 | M3-4 | 覆盖率插桩 + z coverage report + 分配门禁 + Zig std 基线 + serialize/i18n（RFC-0025） | coverage 8/8、alloc PASS、Z/Zig 短模式 9.3–12.1×、stdlib_extra 53/53 |
@@ -238,8 +238,8 @@ bash benchmarks/http/run.sh           # HTTP 基准
   9. **§17 LSP/DAP/preview**（profile/repl/doc 已实现）；**§19.1 fuzz 覆盖率引导**；
   10. **§10.7 按服务/尾部采样、审计存储**；**§18 完整 HTML 解析、语言级 volatile、
       CSRF nonce 轮换**；**超范围**：macOS 打包、WASM 后端、官方公共注册表。
-- **门禁现状**：单测 **1694**（17 模块计数之和）、e2e **45/45 + 71/71**、fmt **243 文件**、
-  docs_check/code_size（评审基线）/coverage gate/lint（49 文件 0 error/24 warning）/平台矩阵/
+- **门禁现状**：单测 **1694**（17 模块计数之和）、e2e **46/46 + 71/71**、fmt **245 文件**、
+  docs_check/code_size（评审基线）/coverage gate/lint（51 文件 0 error/30 warning）/平台矩阵/
   跨构建 6/6/算法注册表/高并发/C10K quick/ws_client/http_gzip/fastcgi mpx/http2 17/17/
   x11 mock 58/58/security/repl/mock/tls-key-schedule 等全绿。
 - 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。
