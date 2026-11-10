@@ -998,6 +998,9 @@ pub struct Conn {
     wiv: [12]u8
     rkey: [16]u8
     riv: [12]u8
+    /// 应用流量密钥（用于 KeyUpdate 前进一代）
+    wsecret: [32]u8
+    rsecret: [32]u8
     wseq: u64
     rseq: u64
     /// 记录读取缓冲 + 已读字节数
@@ -1034,6 +1037,74 @@ fn new_conn(fd: i64) -> Conn {
         wiv: [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
         rkey: [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
         riv: [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        wsecret: [32]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        },
+        rsecret: [32]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        },
         wseq: 0,
         rseq: 0,
         rbuf: (0 as usize) as *mut u8,
@@ -1820,6 +1891,8 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
     c.wiv = ks.client_ap.iv;
     c.rkey = ks.server_ap.key;
     c.riv = ks.server_ap.iv;
+    c.wsecret = ks.client_ap_secret;
+    c.rsecret = ks.server_ap_secret;
     c.wseq = 0;
     c.rseq = 0;
     c.rbuf = rbuf;
@@ -1939,6 +2012,19 @@ pub fn client_read(c: *mut Conn, out: *mut u8, cap: usize) -> usize {
             }
             (*c).poff = avail2;
             return avail2;
+        }
+        if (rec.ctype == 22) {
+            // 应用数据阶段的握手消息：KeyUpdate（type 24）
+            let mt = g8((*c).pbuf, 0);
+            if (mt == 24 and rec.len >= 5) {
+                let req = g8((*c).pbuf, 4);
+                advance_read_keys(c);
+                if (req == 1) {
+                    let _wu = client_key_update(c, 0);
+                }
+                continue;
+            }
+            continue;
         }
         if (rec.ctype == 21) {
             // alert：对端关闭
@@ -2511,4 +2597,132 @@ fn check_certificate(msg: *mut u8, mlen: usize, host: str, now_secs: i64) -> Cer
         res.time_ok = 0;
     }
     return res;
+}
+
+// ---------------------------------------------------------------------------
+// KeyUpdate（RFC 8446 §4.6.3 / §7.2）
+//
+// 语义：KeyUpdate 是**握手类型**消息，但作为应用数据记录（inner type 22）发送。
+// 发送后立即用自己的新密钥；收到后立即用对端的新密钥。
+// ---------------------------------------------------------------------------
+
+/// 发送 KeyUpdate 并前进发送密钥。`request_update` 非 0 时请求对端也更新。
+/// 返回 0 成功、1 io、2 protocol。
+pub fn client_key_update(c: *mut Conn, request_update: u8) -> u8 {
+    if ((*c).ok == false) {
+        return 2;
+    }
+    // 1) 用**当前**写密钥发送 KeyUpdate
+    var msg: [5]u8 = [5]u8{ 24, 0, 0, 1, 0 }; // type=24, len=1, request_update
+    if (request_update != 0) {
+        msg[4] = 1;
+    }
+    let rec_raw = @alloc(REC_CAP) catch |e| {
+        return 1;
+    };
+    let rec: *mut u8 = rec_raw as *mut u8;
+    let rn = tls13.tls13_record_encode_aead((&mut (*c).wkey[0]) as *mut u8, (&mut (*c).wiv[0])
+        as *mut u8, (*c).wseq, 22, // inner type = handshake（KeyUpdate 属于握手消息命名空间）
+        (*c).use_chacha, (&mut msg[0]) as *mut u8, 5, rec, REC_CAP,);
+    if (rn == 0) {
+        @free(rec_raw, REC_CAP);
+        return 2;
+    }
+    (*c).wseq = (*c).wseq + 1;
+    send_all((*c).fd, rec, rn) catch |e| {
+        @free(rec_raw, REC_CAP);
+        return 1;
+    };
+    @free(rec_raw, REC_CAP);
+    // 2) 前进发送密钥
+    advance_write_keys(c);
+    return 0;
+}
+
+/// 发送密钥前进一代（`traffic upd`）。
+fn advance_write_keys(c: *mut Conn) {
+    var ns: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let ks = tls13.tls13_update_traffic_secret((&mut (*c).wsecret[0]) as *mut u8, (&mut ns[0])
+        as *mut u8);
+    (*c).wsecret = ns;
+    (*c).wkey = ks.key;
+    (*c).wiv = ks.iv;
+    (*c).wseq = 0;
+}
+
+/// 接收密钥前进一代（`traffic upd`）。
+fn advance_read_keys(c: *mut Conn) {
+    var ns: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let ks = tls13.tls13_update_traffic_secret((&mut (*c).rsecret[0]) as *mut u8, (&mut ns[0])
+        as *mut u8);
+    (*c).rsecret = ns;
+    (*c).rkey = ks.key;
+    (*c).riv = ks.iv;
+    (*c).rseq = 0;
 }

@@ -946,24 +946,29 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   （PEM bundle 2 张；**真实系统 bundle 148 张全部解码**）。
 - 限制（M4）：不查 EKU/叶用途、无 CRL/OCSP/CT、仅 ECDSA-P256（RSA 根不可用）。
 
-## 4.83 M3-59 RSA 验签（RFC-0071）
+## 4.83 M3-60 RSA 验签（RFC-0071）
 
 - `std/rsa.z`：2048-bit 大整数 + 模幂 + PKCS#1 v1.5/SHA-256 验签；x509 按签名算法分派。
 - 证据：rsa **3 passed**（含 2048 位向量对 Python）、x509 **11 passed**（RSA 链）、tests/tls13 **15/15**
   （RSA 根签 ECDSA 叶 → chain=1 + HTTP 200）。
 - 限制（M4）：无 RSA-PSS（TLS1.3 RSA CV 必需）、无 secp384r1/SHA-1/384、无签名/解密。
 
-## 4.84 M3-59 TLS 1.3 RSA CertificateVerify 打通（RFC-0073）
+## 4.84 M3-60 TLS 1.3 RSA CertificateVerify 打通（RFC-0073）
 
 - 根因：CV 里先做 DER-ECDSA 签名解析，RSA-PSS（裸 256 字节）必然失败并提前 `return 0`；
   把 PSS 分支移到 DER 解析之前即可。
 - 证据：tests/tls13 **16/16**（新增全 RSA 路径：RSA CA + RSA 叶 → chain=1 + verify=1 + HTTP 200）。
 - 现状：ECDSA 与 RSA 服务器在钉住信任锚时都能完整校验。
 
-## 4.85 M3-59 叶证书 EKU/serverAuth（RFC-0074）
+## 4.85 M3-60 叶证书 EKU/serverAuth（RFC-0074）
 
 - `x509_allows_server_auth` + 客户端 `cert_eku`；严格模式新增 `cert_eku == 1` 条件。
 - 证据：x509 **12 passed**；tests/tls13 **18/18**（clientAuth-only 拒绝 / serverAuth 通过）。
+
+## 4.86 M3-60 TLS 1.3 KeyUpdate 收发（RFC-0075）
+
+- 保存应用流量密钥 + 收发 KeyUpdate（前进密钥、重置序号）；修掉内层内容类型 23→22 的 bug。
+- 证据：tests/tls13 **19/19**（真实互操作，KeyUpdate 后仍 HTTP 200）。
 
 ## 5. 已实现 / 未实现（摘要）
 

@@ -23,6 +23,7 @@ cleanup() {
     [ -n "${SRV5_PID:-}" ] && kill "$SRV5_PID" 2>/dev/null
     [ -n "${SRV6_PID:-}" ] && kill "$SRV6_PID" 2>/dev/null
     [ -n "${SRV7_PID:-}" ] && kill "$SRV7_PID" 2>/dev/null
+    [ -n "${SRV8_PID:-}" ] && kill "$SRV8_PID" 2>/dev/null
     rm -rf "$TMP"
 }
 trap cleanup EXIT HUP INT TERM
@@ -408,7 +409,38 @@ else
     bad "EKU serverAuth accept" "rc=$eku_rc_srv $(head -8 "$TMP/eku_srv.out")"
 fi
 
-# 11) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
+# 11) KeyUpdate：客户端发 KeyUpdate(request_update=1)，服务器回自己的 KeyUpdate，
+#     双方密钥各前进一代后应用数据仍可正常收发（用 RSA 根锚的服务器）
+PORT8=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+openssl s_server -accept "$PORT8" -cert "$TMP/eku_srv.pem" -key "$TMP/eku.key" -tls1_3 -www -quiet \
+    >"$TMP/srv8.log" 2>&1 </dev/null &
+SRV8_PID=$!
+i=0
+while [ $i -lt 40 ]; do
+    if python3 - "$PORT8" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(); s.settimeout(0.3)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except Exception:
+    raise SystemExit(1)
+finally:
+    s.close()
+PY
+    then break; fi
+    i=$((i+1)); sleep 0.2
+done
+"$TMP/tlsclient" "$PORT8" localhost strict "$TMP/rca.pem" ku >"$TMP/ku.out" 2>&1
+ku_rc=$?
+if [ "$ku_rc" -eq 0 ] && grep -q '^keyupdate_rc=0$' "$TMP/ku.out" \
+    && grep -q '^http_ok=HTTP/1.0 200' "$TMP/ku.out"; then
+    ok "KeyUpdate: client sends KeyUpdate, server answers with its own, traffic continues (HTTP 200)"
+else
+    bad "KeyUpdate" "rc=$ku_rc $(head -8 "$TMP/ku.out")"
+fi
+kill "$SRV8_PID" 2>/dev/null
+
+# 12) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
 python3 -c '
 import socket, sys, time
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

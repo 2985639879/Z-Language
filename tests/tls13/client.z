@@ -4191,6 +4191,20 @@ fn main() -> i32 {
     io.print("cert_verify=");
     io.print_int(tls13_client.client_cert_verify_ok(&mut c) as i64);
     io.println("");
+    // 可选第 6 个参数 "ku"：先发 KeyUpdate（request_update=1）再发请求
+    var do_ku = false;
+    if (@len(process.proc_arg(5)) > 0) {
+        if (process.proc_arg(5)[0] == 107) {
+            // 'k'
+            do_ku = true;
+        }
+    }
+    if (do_ku) {
+        let ku_rc = tls13_client.client_key_update(&mut c, 1);
+        io.print("keyupdate_rc=");
+        io.print_int(ku_rc as i64);
+        io.println("");
+    }
     let req = "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n";
     var reqbuf: [64]u8 = [64]u8{
         0,

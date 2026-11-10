@@ -1218,3 +1218,14 @@
 - 现状：严格模式现在检查 主机名 + 有效期 + CV 签名 + 链签名 + CA 约束 + EKU。
 - 仍缺（M4）：内置公共 CA 根、secp384r1/rsa_pss_pss_sha256/SHA-1/384、name constraints/policy、
   CRL/OCSP、CT、非恒定时间、TLS 服务端/票据/0-RTT/KeyUpdate/h2-over-TLS。
+
+## 附 86：M3-60（2026-11-09）— TLS 1.3 KeyUpdate 收发（RFC-0075）
+
+- `std/tls13_client.z`：`Conn.wsecret/rsecret`（保存应用流量密钥）+ `advance_write_keys` /
+  `advance_read_keys` + `client_key_update(c, request_update)`；`client_read` 处理收到的
+  KeyUpdate（前进接收密钥，必要时回发自己的）。
+- **真实 bug**：KeyUpdate 的内层内容类型必须是 `22 (handshake)`，首版误用 23 导致 openssl 把
+  5 字节当 HTTP 数据 → fatal alert → 客户端 `no_data`；改为 22 后正常。
+- 证据：`tests/tls13` **19/19**（新增：客户端发 `KeyUpdate(request_update=1)` → 服务器回自己的
+  KeyUpdate + 2× NewSessionTicket → 客户端前进接收密钥后仍成功解出 `HTTP/1.0 200 ok`）。
+- 限制：未做多次连续 KeyUpdate 压力测试；无密钥材料擦除；仍无 TLS 服务端/票据/0-RTT/h2-over-TLS。
