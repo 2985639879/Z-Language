@@ -22,6 +22,7 @@ cleanup() {
     [ -n "${SRV4_PID:-}" ] && kill "$SRV4_PID" 2>/dev/null
     [ -n "${SRV5_PID:-}" ] && kill "$SRV5_PID" 2>/dev/null
     [ -n "${SRV6_PID:-}" ] && kill "$SRV6_PID" 2>/dev/null
+    [ -n "${SRV7_PID:-}" ] && kill "$SRV7_PID" 2>/dev/null
     rm -rf "$TMP"
 }
 trap cleanup EXIT HUP INT TERM
@@ -296,6 +297,11 @@ openssl ecparam -name prime256v1 -genkey -noout -out "$TMP/re.key" 2>/dev/null
 openssl req -new -key "$TMP/re.key" -subj "/CN=localhost" -out "$TMP/re.csr" 2>/dev/null
 openssl x509 -req -in "$TMP/re.csr" -CA "$TMP/rca.pem" -CAkey "$TMP/rca.key" -CAcreateserial \
     -days 3 -out "$TMP/re.pem" -extfile <(printf "subjectAltName=DNS:localhost\n") 2>/dev/null
+# RSA 叶证书（同一 RSA 根签发），用于「全 RSA 路径」用例
+openssl genrsa -out "$TMP/leaf_rsa.key" 2048 2>/dev/null
+openssl req -new -key "$TMP/leaf_rsa.key" -subj "/CN=localhost" -out "$TMP/leaf_rsa.csr" 2>/dev/null
+openssl x509 -req -in "$TMP/leaf_rsa.csr" -CA "$TMP/rca.pem" -CAkey "$TMP/rca.key" -CAcreateserial \
+    -days 3 -out "$TMP/leaf_rsa.pem" -extfile <(printf "subjectAltName=DNS:localhost\n") 2>/dev/null
 PORT6=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
 openssl s_server -accept "$PORT6" -cert "$TMP/re.pem" -key "$TMP/re.key" -tls1_3 -www -quiet \
     >"$TMP/srv6.log" 2>&1 </dev/null &
@@ -325,7 +331,37 @@ else
 fi
 kill "$SRV6_PID" 2>/dev/null
 
-# 9) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
+# 9) 全 RSA 路径：RSA CA + RSA 叶证书（CertificateVerify 用 RSA-PSS）
+PORT7=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+openssl s_server -accept "$PORT7" -cert "$TMP/leaf_rsa.pem" -key "$TMP/leaf_rsa.key" -tls1_3 -www -quiet \
+    >"$TMP/srv7.log" 2>&1 </dev/null &
+SRV7_PID=$!
+i=0
+while [ $i -lt 40 ]; do
+    if python3 - "$PORT7" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(); s.settimeout(0.3)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except Exception:
+    raise SystemExit(1)
+finally:
+    s.close()
+PY
+    then break; fi
+    i=$((i+1)); sleep 0.2
+done
+"$TMP/tlsclient" "$PORT7" localhost strict "$TMP/rca.pem" >"$TMP/rsafull.out" 2>&1
+rf_rc=$?
+if [ "$rf_rc" -eq 0 ] && grep -q '^cert_chain=1$' "$TMP/rsafull.out" \
+    && grep -q '^cert_verify=1$' "$TMP/rsafull.out" && grep -q '^http_ok=HTTP/1.0 200' "$TMP/rsafull.out"; then
+    ok "full RSA path: RSA CA + RSA leaf with RSA-PSS CertificateVerify (chain=1, verify=1, HTTP 200)"
+else
+    bad "full RSA path" "rc=$rf_rc $(head -10 "$TMP/rsafull.out")"
+fi
+kill "$SRV7_PID" 2>/dev/null
+
+# 10) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
 python3 -c '
 import socket, sys, time
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

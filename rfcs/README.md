@@ -82,7 +82,8 @@
 | [0069](rfc-0069-chain-building-pem.md) | 多级链构建 + PEM 信任锚 | 已实现 | M3-54 |
 | [0070](rfc-0070-path-constraints-system-ca.md) | 路径约束 + 系统 CA bundle | 已实现 | M3-55 |
 | [0071](rfc-0071-rsa-pkcs1-verify.md) | RSA 验签（PKCS#1 v1.5） | 已实现 | M3-56 |
-| [0072](rfc-0072-rsa-pss.md) | RSA-PSS 验签原语 | 原语已实现；TLS 接线未通过 | M3-57 |
+| [0072](rfc-0072-rsa-pss.md) | RSA-PSS 验签原语 | 已实现 | M3-57 |
+| [0073](rfc-0073-tls-rsa-certverify.md) | TLS 1.3 RSA CertificateVerify | 已实现（全 RSA 路径） | M3-58 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。

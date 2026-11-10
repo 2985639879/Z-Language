@@ -1196,3 +1196,14 @@
 - `std/tls13_client.z` 已接线 `0x0804`，但实测 **`cert_verify=0`**（链 `cert_chain=1` 正常）：
   失败在 TLS 数据传递而非算法；**未完成**，下一步导出 CV 的 spki/签名切片逐字节比对。
 - 现状：RSA 证书链可验证；**RSA 叶证书握手仍被严格模式拒绝**（ECDSA 叶路径完全可用）。
+
+## 附 84：M3-58（2026-11-09）— TLS 1.3 RSA CertificateVerify 打通（RFC-0073）
+
+- 根因：`verify_certificate_verify` **先**做 DER ECDSA 签名解析（RSA-PSS 是裸 256 字节 → 解析失败
+  即 `return 0`），PSS 分支不可达。修复：把 `alg == 0x0804` 分支移到 DER 解析**之前**。
+- 证据：`tests/tls13` **16/16**，新增「**全 RSA 路径**」真实互操作用例：RSA CA 2048 + RSA 叶 2048，
+  客户端只钉 RSA 根 PEM → `cert_chain=1`（v1.5 链签名）、`cert_verify=1`（RSA-PSS CV）、`HTTP/1.0 200 ok`。
+- 现状：链签名支持 ECDSA-SHA256 + RSA v1.5；握手 CV 支持 `ecdsa_secp256r1_sha256` +
+  `rsa_pss_rsae_sha256` → **钉住信任锚时 ECDSA 与 RSA 服务器都能通过完整校验**。
+- 仍缺（M4）：内置公共 CA 根集合、secp384r1/`rsa_pss_pss_sha256`/SHA-1/384、EKU/叶用途、
+  CRL/OCSP、CT、非恒定时间、TLS 服务端/票据/0-RTT/KeyUpdate/h2-over-TLS。
