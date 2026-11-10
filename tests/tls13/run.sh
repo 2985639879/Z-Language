@@ -441,6 +441,64 @@ else
     bad "EKU serverAuth accept" "rc=$eku_rc_srv $(head -8 "$TMP/eku_srv.out")"
 fi
 
+# 10b) CRL 吊销检查：被吊销的叶证书必须被拒绝，未吊销的必须通过
+# 注意：`openssl ca` 的 private_key/certificate 是**相对当前工作目录**解析的，
+#       因此配置里必须写绝对路径（否则会静默失败，不产出 CRL）。
+openssl ecparam -name prime256v1 -genkey -noout -out "$TMP/crlca.key" 2>/dev/null
+openssl req -new -x509 -key "$TMP/crlca.key" -subj "/CN=Z CRL CA" -days 5 \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -out "$TMP/crlca.pem" 2>/dev/null
+make_leaf() {  # $1=key base  $2=cert out
+    openssl ecparam -name prime256v1 -genkey -noout -out "$1" 2>/dev/null
+    openssl req -new -key "$1" -subj "/CN=localhost" -out "$1.csr" 2>/dev/null
+    openssl x509 -req -in "$1.csr" -CA "$TMP/crlca.pem" -CAkey "$TMP/crlca.key" -CAcreateserial \
+        -days 3 -out "$2" -extfile <(printf "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n") 2>/dev/null
+}
+make_leaf "$TMP/rvk.key" "$TMP/rvk.pem"
+make_leaf "$TMP/nr.key" "$TMP/nr.pem"
+printf "[ca]\ndefault_ca=CA_default\n[CA_default]\ndir=%s\ndatabase=%s/index.txt\ncrlnumber=%s/crlnum\ncertificate=%s/crlca.pem\nprivate_key=%s/crlca.key\ndefault_md=sha256\ndefault_crl_days=2\n" \
+    "$TMP" "$TMP" "$TMP" "$TMP" "$TMP" > "$TMP/crl.cnf"
+: > "$TMP/index.txt"
+echo 1000 > "$TMP/crlnum"
+openssl ca -batch -config "$TMP/crl.cnf" -revoke "$TMP/rvk.pem" >>"$TMP/crl.log" 2>&1
+openssl ca -batch -config "$TMP/crl.cnf" -gencrl -out "$TMP/crl.pem" >>"$TMP/crl.log" 2>&1
+openssl crl -in "$TMP/crl.pem" -outform DER -out "$TMP/crl.der" 2>/dev/null
+serve_crl() {  # $1=cert $2=key $3=label
+    P=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+    openssl s_server -accept "$P" -cert "$1" -key "$2" -tls1_3 -www -quiet >"$TMP/srv_crl.log" 2>&1 </dev/null &
+    CP_PID=$!
+    i=0
+    while [ $i -lt 40 ]; do
+        if python3 - "$P" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(); s.settimeout(0.3)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except Exception:
+    raise SystemExit(1)
+finally:
+    s.close()
+PY
+        then break; fi
+        i=$((i+1)); sleep 0.2
+    done
+    "$TMP/tlsclient" "$P" localhost strict "$TMP/crlca.pem" "" "$TMP/crl.der" >"$TMP/crl_$3.out" 2>&1
+    eval "crl_rc_$3=$?"
+    kill "$CP_PID" 2>/dev/null
+}
+serve_crl "$TMP/rvk.pem" "$TMP/rvk.key" rvk
+serve_crl "$TMP/nr.pem" "$TMP/nr.key" nr
+if [ "$crl_rc_rvk" -eq 1 ] && grep -q '^fail=5$' "$TMP/crl_rvk.out"; then
+    ok "CRL: revoked leaf rejected by strict mode (exit 1, fail=5)"
+else
+    bad "CRL revoked rejection" "rc=$crl_rc_rvk $(head -6 "$TMP/crl_rvk.out") / $(tail -3 "$TMP/crl.log" 2>/dev/null)"
+fi
+if [ "$crl_rc_nr" -eq 0 ] && grep -q '^cert_revoked=1$' "$TMP/crl_nr.out" && grep -q '^http_ok=HTTP/1.0 200' "$TMP/crl_nr.out"; then
+    ok "CRL: non-revoked leaf accepted (cert_revoked=1, HTTP 200)"
+else
+    bad "CRL non-revoked accept" "rc=$crl_rc_nr $(head -6 "$TMP/crl_nr.out")"
+fi
+
 # 11) KeyUpdate：客户端发 KeyUpdate(request_update=1)，服务器回自己的 KeyUpdate，
 #     双方密钥各前进一代后应用数据仍可正常收发（用 RSA 根锚的服务器）
 PORT8=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')

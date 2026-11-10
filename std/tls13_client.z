@@ -16,6 +16,7 @@
 //! * 不通过 `*mut [N]T` 写数组元素（M3-47 已修，但此处仍以按值返回为主，便于阅读）；
 //! * 指针偏移写统一 `*(p + i) = v`。
 
+import std.crl;
 import std.crypto;
 import std.fs;
 import std.io;
@@ -1018,6 +1019,8 @@ pub struct Conn {
     cert_chain: i32
     /// 叶证书是否允许 TLS 服务器认证（EKU）：1 允许、0 不允许、-1 未收到证书。
     cert_eku: i32
+    /// 吊销检查结果：1 未吊销、0 已吊销、-1 未提供 CRL 或未收到证书。
+    cert_revoked: i32
     /// 服务器选择的 ALPN 协议（空串表示未协商）。
     alpn: [16]u8
     alpn_len: usize
@@ -1114,6 +1117,7 @@ fn new_conn(fd: i64) -> Conn {
         cert_verify: -2,
         cert_chain: -2,
         cert_eku: -1,
+        cert_revoked: -1,
         alpn: [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
         alpn_len: 0,
         ok: false,
@@ -1333,15 +1337,23 @@ pub fn tls13_connect_system(host: str, port: u16) -> HsOut {
 /// 要求：证书主机名匹配 + 有效期 + CertificateVerify 验签 + **证书由该信任锚签发**。
 /// 任一不满足即拒绝（`err=6`）。这使客户端可以用钉住的 CA/自签证书做真实校验，
 /// 而不依赖系统 CA bundle（那部分仍未实现，M4）。
+/// 带信任锚 + **CRL 吊销检查**的连接：叶证书序列号在 CRL 中被吊销则拒绝（`err=5`）。
+pub fn tls13_connect_trusted_crl(host: str, port: u16, trust_der: *mut u8, trust_len: usize,
+    crl_der: *mut u8, crl_len: usize,) -> HsOut {
+    return tls13_connect_full(host, port, true, trust_der, trust_len, crl_der, crl_len);
+}
+
 pub fn tls13_connect_trusted(host: str, port: u16, trust_der: *mut u8, trust_len: usize,) -> HsOut {
-    return tls13_connect_full(host, port, true, trust_der, trust_len);
+    return tls13_connect_full(host, port, true, trust_der, trust_len, (0 as usize) as *mut u8, 0);
 }
 
 fn tls13_connect_mode(host: str, port: u16, strict: bool) -> HsOut {
-    return tls13_connect_full(host, port, strict, (0 as usize) as *mut u8, 0);
+    return tls13_connect_full(host, port, strict, (0 as usize) as *mut u8, 0, (0 as usize) as *mut u8,
+        0);
 }
 
-fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, trust_len: usize,) -> HsOut {
+fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, trust_len: usize,
+    crl_der: *mut u8, crl_len: usize,) -> HsOut {
     let fd = net.zrt_net_connect(host, port);
     if (fd < 0) {
         return HsOut { conn: new_conn(-1), ok: false, err: 1 };
@@ -1441,6 +1453,7 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
     var cert_host: i32 = -2;
     var cert_time: i32 = -1;
     var cert_eku: i32 = -1;
+    var cert_revoked: i32 = -1;
     var alpn_bytes: [16]u8 = [16]u8{
         0,
         0,
@@ -1835,6 +1848,21 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
         }
     }
 
+    // ---- 4c) 吊销检查（提供 CRL 时）
+    if (crl_len > 0 and leaf_ready) {
+        var lcert = x509.x509_parse(leaf_buf, leaf_len) catch {
+            return hs_fail(fd, 3);
+        };
+        let ser = x509.x509_serial_range(leaf_buf, &mut lcert);
+        if (ser.ok) {
+            if (crl.crl_is_revoked(crl_der, crl_len, leaf_buf + ser.off, ser.len)) {
+                cert_revoked = 0;
+            } else {
+                cert_revoked = 1;
+            }
+        }
+    }
+
     // ---- 5) 应用密钥（transcript 到 server Finished 为止）
     var th_ap: [32]u8 = z32();
     tr_hash(&mut tr, (&mut th_ap[0]) as *mut u8);
@@ -1904,6 +1932,7 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
     c.cert_verify = cert_verify;
     c.cert_chain = cert_chain;
     c.cert_eku = cert_eku;
+    c.cert_revoked = cert_revoked;
     c.ok = true;
     if (strict) {
         var chain_ok = true;
@@ -1911,7 +1940,7 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
             chain_ok = (cert_chain == x509.X509_CHAIN_OK);
         }
         if (cert_seen == false or cert_host != 1 or cert_time != 1 or cert_verify != 1 or
-            chain_ok == false or cert_eku != 1) {
+            chain_ok == false or cert_eku != 1 or cert_revoked == 0) {
             // 严格模式：证书主机名不匹配/过期/缺失 → 拒绝（签名校验仍缺，见模块文档）
             let _cl = net.zrt_net_close(fd);
             var bad = new_conn(-1);
@@ -1921,6 +1950,7 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
             bad.cert_verify = cert_verify;
             bad.cert_chain = cert_chain;
             bad.cert_eku = cert_eku;
+            bad.cert_revoked = cert_revoked;
             return HsOut { conn: bad, ok: false, err: 5 };
         }
     }
@@ -2402,6 +2432,11 @@ pub fn client_cert_chain(c: *mut Conn) -> i32 {
 /// （EKU 存在但无 serverAuth）、-1 未收到证书。
 pub fn client_cert_eku_ok(c: *mut Conn) -> i32 {
     return (*c).cert_eku;
+}
+
+/// 吊销检查：1 未吊销、0 已吊销（CRL 命中）、-1 未提供 CRL 或未收到证书。
+pub fn client_cert_not_revoked(c: *mut Conn) -> i32 {
+    return (*c).cert_revoked;
 }
 
 /// 服务器选择的 ALPN 协议（未协商返回空串）。

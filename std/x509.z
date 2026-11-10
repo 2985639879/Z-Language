@@ -3506,6 +3506,28 @@ pub fn x509_ecdsa_sig_split(sig: *mut u8, len: usize) -> EcdsaSig {
 // （例如内置/钉住的根证书）。不做多级链构建、不做路径长度/约束检查、不做吊销。
 // ---------------------------------------------------------------------------
 
+/// 证书序列号（INTEGER 内容，去除前导 0）。
+pub fn x509_serial_range(der: *mut u8, c: *mut X509Cert) -> ByteRange {
+    var r = ByteRange { off: 0, len: 0, ok: false };
+    let raw = x509_tbs_field_range(der, c, 0);
+    if (raw.ok == false or raw.len < 4) {
+        return r;
+    }
+    let t = x509_read_tlv(der, raw.off, raw.off + raw.len) catch {
+        return r;
+    };
+    if (t.tag != X509_TAG_INTEGER) {
+        return r;
+    }
+    var off = t.body_off;
+    var len = t.body_len;
+    if (len > 1 and (*(der + off)) == 0) {
+        off += 1;
+        len -= 1;
+    }
+    return ByteRange { off: off, len: len, ok: true };
+}
+
 /// `issuer` 字段的完整 DER 编码范围（用于与候选签发者的 `subject` 精确比较）。
 pub fn x509_issuer_range(der: *mut u8, c: *mut X509Cert) -> ByteRange {
     return x509_tbs_field_range(der, c, 2);
