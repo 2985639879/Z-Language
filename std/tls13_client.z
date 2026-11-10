@@ -1426,6 +1426,17 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
     };
     let leaf_buf: *mut u8 = leaf_raw as *mut u8;
     var leaf_len: usize = 0;
+    // 中间证书（服务器 Certificate 消息里 leaf 之后的部分）
+    let certs_raw = @alloc(65536) catch |e| {
+        return hs_fail(fd, 1);
+    };
+    let certs_buf: *mut u8 = certs_raw as *mut u8;
+    var certs_used: usize = 0;
+    var extra_ptrs: [6] * mut u8 = [6] * mut u8 {
+        certs_buf, certs_buf, certs_buf, certs_buf, certs_buf, certs_buf
+    };
+    var extra_lens: [6]usize = [6]usize{ 0, 0, 0, 0, 0, 0 };
+    var n_extras: usize = 0;
     var srv_fin: [32]u8 = z32();
     var th_before_ccs: [32]u8 = z32();
     var guard: usize = 0;
@@ -1580,6 +1591,26 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
                 // 取首张证书公钥（供 CertificateVerify 验签）
                 let first_cert = first_cert_range(hbuf + off, mlen);
                 if (first_cert.ok) {
+                    // 收集 leaf 之后的所有证书（中间证书）
+                    var ei: usize = 0;
+                    while (ei < 6) {
+                        let er = nth_cert_range(hbuf + off, mlen, ei + 1);
+                        if (er.ok == false) {
+                            break;
+                        }
+                        if (er.len <= 8192 and certs_used + er.len <= 65536) {
+                            var ec: usize = 0;
+                            while (ec < er.len) {
+                                *(certs_buf + certs_used + ec) = *(hbuf + off + er.off + ec);
+                                ec += 1;
+                            }
+                            extra_ptrs[ei] = certs_buf + certs_used;
+                            extra_lens[ei] = er.len;
+                            certs_used = certs_used + er.len;
+                            n_extras = ei + 1;
+                        }
+                        ei += 1;
+                    }
                     if (first_cert.len <= 8192) {
                         var lc: usize = 0;
                         while (lc < first_cert.len) {
@@ -1618,11 +1649,49 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
         return hs_fail(fd, 2);
     }
 
-    // ---- 4b) 证书链验证（提供信任锚时）
+    // ---- 4b) 证书链验证（提供信任锚时）：leaf ← intermediates ← 任一锚
     if (trust_len > 0 and leaf_ready) {
         let now_ns2 = time.time_wall_clock_ns();
         let now2: i64 = (now_ns2 / 1000000000) as i64;
-        cert_chain = x509.x509_verify_issued_by(leaf_buf, leaf_len, trust_der, trust_len, now2,);
+        // 信任锚：可能是 PEM（可含多张证书）或单张 DER
+        let anchor_raw = @alloc(65536) catch |e| {
+            return hs_fail(fd, 1);
+        };
+        let anchor_buf: *mut u8 = anchor_raw as *mut u8;
+        var anchor_ptrs: [8] * mut u8 = [8] * mut u8 {
+            anchor_buf, anchor_buf, anchor_buf, anchor_buf, anchor_buf, anchor_buf, anchor_buf, anchor_buf
+        };
+        var anchor_lens: [8]usize = [8]usize{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        var n_anchors: usize = 0;
+        if (is_pem(trust_der, trust_len)) {
+            let set = x509.x509_pem_decode_all(trust_der, trust_len, anchor_buf, 65536);
+            n_anchors = set.count;
+            var ai: usize = 0;
+            while (ai < set.count) {
+                anchor_ptrs[ai] = anchor_buf + set.off[ai];
+                anchor_lens[ai] = set.len[ai];
+                ai += 1;
+            }
+        } else {
+            var ci2: usize = 0;
+            while (ci2 < trust_len and ci2 < 65536) {
+                *(anchor_buf + ci2) = *(trust_der + ci2);
+                ci2 += 1;
+            }
+            anchor_ptrs[0] = anchor_buf;
+            anchor_lens[0] = trust_len;
+            n_anchors = 1;
+        }
+        if (n_anchors > 0) {
+            let r = x509.x509_build_path(leaf_buf, leaf_len, (&mut extra_ptrs[0]) as [*] * mut u8, (
+                &mut extra_lens[0]) as *mut usize, n_extras, (&mut anchor_ptrs[0]) as [*] * mut u8, (
+                &mut anchor_lens[0]) as *mut usize, n_anchors, now2,);
+            if (r == x509.X509_PATH_OK) {
+                cert_chain = 1;
+            } else {
+                cert_chain = 0;
+            }
+        }
     }
 
     // ---- 5) 应用密钥（transcript 到 server Finished 为止）
@@ -2176,6 +2245,66 @@ struct CertRange {
     off: usize
     len: usize
     ok: bool
+}
+
+/// 是否为 PEM 文本（以 "-----BEGIN" 开头，允许前置空白）。
+fn is_pem(buf: *mut u8, n: usize) -> bool {
+    var i: usize = 0;
+    while (i < n and (*(buf + i) == 10 or *(buf + i) == 13 or *(buf + i) == 32)) {
+        i += 1;
+    }
+    if (i + 10 > n) {
+        return false;
+    }
+    let probe = "-----BEGIN";
+    var k: usize = 0;
+    while (k < 10) {
+        if (*(buf + i + k) != probe[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    return true;
+}
+
+/// Certificate 消息中第 `idx` 张证书（0 = 叶子）的 DER 范围。
+fn nth_cert_range(msg: *mut u8, mlen: usize, idx: usize) -> CertRange {
+    var r = CertRange { off: 0, len: 0, ok: false };
+    if (mlen < 4 + 4) {
+        return r;
+    }
+    var o: usize = 4;
+    let ctx_len: usize = (g8(msg, o)) as usize;
+    o = o + 1 + ctx_len;
+    if (o + 3 > mlen) {
+        return r;
+    }
+    let list_len = g24(msg, o);
+    o = o + 3;
+    let list_end = o + list_len;
+    var i: usize = 0;
+    while (i <= idx) {
+        if (o + 3 > mlen or o > list_end) {
+            return r;
+        }
+        let clen = g24(msg, o);
+        o = o + 3;
+        if (clen == 0 or o + clen > mlen) {
+            return r;
+        }
+        if (i == idx) {
+            return CertRange { off: o, len: clen, ok: true };
+        }
+        o = o + clen;
+        // 跳过该条目的 extensions
+        if (o + 2 > mlen) {
+            return r;
+        }
+        let elen: usize = (g16(msg, o)) as usize;
+        o = o + 2 + elen;
+        i += 1;
+    }
+    return r;
 }
 
 fn first_cert_range(msg: *mut u8, mlen: usize) -> CertRange {

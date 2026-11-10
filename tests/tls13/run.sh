@@ -20,6 +20,7 @@ cleanup() {
     [ -n "${SRV2_PID:-}" ] && kill "$SRV2_PID" 2>/dev/null
     [ -n "${SRV3_PID:-}" ] && kill "$SRV3_PID" 2>/dev/null
     [ -n "${SRV4_PID:-}" ] && kill "$SRV4_PID" 2>/dev/null
+    [ -n "${SRV5_PID:-}" ] && kill "$SRV5_PID" 2>/dev/null
     rm -rf "$TMP"
 }
 trap cleanup EXIT HUP INT TERM
@@ -213,7 +214,54 @@ else
 fi
 kill "$SRV4_PID" 2>/dev/null
 
-# 6) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
+# 6) 多级链（leaf ← intermediate ← root）：只钉根证书，服务器用 -cert_chain 提供中间证书
+openssl ecparam -name prime256v1 -genkey -noout -out "$TMP/rt.key" 2>/dev/null
+openssl req -new -x509 -key "$TMP/rt.key" -subj "/CN=Z Root CA" -days 5 -out "$TMP/rt.pem" 2>/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "$TMP/im.key" 2>/dev/null
+openssl req -new -key "$TMP/im.key" -subj "/CN=Z Intermediate CA" -out "$TMP/im.csr" 2>/dev/null
+printf "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n" > "$TMP/ext.cnf"
+openssl x509 -req -in "$TMP/im.csr" -CA "$TMP/rt.pem" -CAkey "$TMP/rt.key" -CAcreateserial \
+    -days 4 -extfile "$TMP/ext.cnf" -out "$TMP/im.pem" 2>/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "$TMP/lt.key" 2>/dev/null
+openssl req -new -key "$TMP/lt.key" -subj "/CN=localhost" -out "$TMP/lt.csr" 2>/dev/null
+openssl x509 -req -in "$TMP/lt.csr" -CA "$TMP/im.pem" -CAkey "$TMP/im.key" -CAcreateserial \
+    -days 3 -out "$TMP/lt.pem" -extfile <(printf "subjectAltName=DNS:localhost\n") 2>/dev/null
+PORT5=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+openssl s_server -accept "$PORT5" -cert "$TMP/lt.pem" -key "$TMP/lt.key" -cert_chain "$TMP/im.pem" \
+    -tls1_3 -www -quiet >"$TMP/srv5.log" 2>&1 </dev/null &
+SRV5_PID=$!
+i=0
+while [ $i -lt 40 ]; do
+    if python3 - "$PORT5" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(); s.settimeout(0.3)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except Exception:
+    raise SystemExit(1)
+finally:
+    s.close()
+PY
+    then break; fi
+    i=$((i+1)); sleep 0.2
+done
+"$TMP/tlsclient" "$PORT5" localhost strict "$TMP/rt.pem" >"$TMP/path_ok.out" 2>&1
+pt_rc=$?
+if [ "$pt_rc" -eq 0 ] && grep -q '^cert_chain=1$' "$TMP/path_ok.out" && grep -q '^http_ok=HTTP/1.0 200' "$TMP/path_ok.out"; then
+    ok "3-level chain via PEM root anchor (leaf<-intermediate<-root, cert_chain=1, HTTP 200)"
+else
+    bad "3-level chain" "rc=$pt_rc $(head -10 "$TMP/path_ok.out")"
+fi
+"$TMP/tlsclient" "$PORT5" localhost strict "$TMP/lt.pem" >"$TMP/path_bad.out" 2>&1
+pb_rc=$?
+if [ "$pb_rc" -eq 1 ] && grep -q '^fail=5$' "$TMP/path_bad.out"; then
+    ok "pinning the leaf instead of the root is rejected (exit 1, fail=5)"
+else
+    bad "pin leaf rejection" "rc=$pb_rc $(head -8 "$TMP/path_bad.out")"
+fi
+kill "$SRV5_PID" 2>/dev/null
+
+# 7) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
 python3 -c '
 import socket, sys, time
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

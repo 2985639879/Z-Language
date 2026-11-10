@@ -931,6 +931,13 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - 证据：x509 **8 passed**；tests/tls13 **10/10**（正确锚 chain=1 + HTTP 200；错误锚拒绝）。
 - 限制（M4）：无公共 CA 根存储/多级链构建/BasicConstraints/EKU/CRL/OCSP；仅 ECDSA P-256。
 
+## 4.81 M3-54 多级链 + PEM（RFC-0069）
+
+- `x509_build_path`（叶←中间←锚，≤6 层）与 `x509_pem_decode_all`；客户端解析服务器全部证书，
+  锚可为 PEM bundle。
+- 证据：x509 **10 passed**（多级链正/负例、PEM 解码）；tests/tls13 **12/12**（只钉根 PEM → chain=1 + HTTP 200）。
+- 限制（M4）：不内置公共 CA 根；不检查 BasicConstraints/pathLen/KeyUsage/EKU；无 CRL/OCSP；仅 P-256。
+
 ## 5. 已实现 / 未实现（摘要）
 
 **已实现**（有测试/门禁）：完整表达式/语句/声明语法（`;` 语句、block-like、`defer`、`unsafe`、

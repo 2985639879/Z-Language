@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-53）
+# 规范 ↔ 实现对照矩阵（M3-54）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-53**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-54**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -1145,3 +1145,16 @@
   锚过期 EXPIRED）；`tests/tls13` **10/10**（新增「正确锚 → chain=1 + HTTP 200」与「错误锚 → 拒绝 exit 1」）。
 - **安全现状**：自签/私有 CA（钉住信任锚）场景现在具备真实校验能力。仍缺公共 CA 根证书存储、
   多级链构建、BasicConstraints/EKU、CRL/OCSP → 公网 HTTPS 仍不能开箱即用；仅 ECDSA P-256。
+
+## 附 80：M3-54（2026-11-09）— 多级链构建 + PEM 解析（RFC-0069）
+
+- `std/x509.z`：`x509_issued_by`（仅签发关系）、`x509_build_path`（leaf ← 中间证书 ← 任一锚，
+  最多 6 层，返回 OK/NO_ANCHOR/UNSUPPORTED/TOO_LONG）、`x509_pem_decode_all`（PEM→DER，最多 8 张）。
+- `std/tls13_client.z`：解析 Certificate 消息里**全部**证书（叶 + 最多 6 张中间）；
+  信任锚支持 DER 或 **PEM bundle**；链验证改走 `x509_build_path`。
+- 证据：x509 **10 passed**（多级链 OK；去掉中间证书 → NO_ANCHOR；钉中间证书 → OK；
+  篡改中间证书 → NO_ANCHOR；PEM 解码 `AAAA`→3 字节）；`tests/tls13` **12/12**
+  （只钉根 PEM → `cert_chain=1` + HTTP 200；钉叶证书 → 拒绝）。
+- 限制（M4）：**不内置公共 CA 根集合**（需调用方传 PEM，如系统 bundle）；
+  **不检查 BasicConstraints/pathLen/KeyUsage/EKU**（只验签名链，不做 RFC 5280 路径约束）；
+  无 CRL/OCSP；仅 ecdsa-with-SHA256。
