@@ -17,6 +17,7 @@ fi
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/z-tls13.XXXXXX") || exit 2
 cleanup() {
     [ -n "${SRV_PID:-}" ] && kill "$SRV_PID" 2>/dev/null
+    [ -n "${SRV2_PID:-}" ] && kill "$SRV2_PID" 2>/dev/null
     rm -rf "$TMP"
 }
 trap cleanup EXIT HUP INT TERM
@@ -32,9 +33,13 @@ if ! "$Z" build tests/tls13/client.z -o "$TMP/tlsclient" >"$TMP/build.log" 2>&1;
 fi
 ok "build tls13 client"
 
-# 生成证书
+# 生成证书：SAN=localhost（主机名匹配）与 SAN=example.test（故意不匹配，用于负向断言）
 openssl ecparam -name prime256v1 -genkey -noout -out "$TMP/k.pem" 2>/dev/null || bad "ecparam"
-openssl req -new -x509 -key "$TMP/k.pem" -subj "/CN=localhost" -days 2 -out "$TMP/c.pem" 2>/dev/null || bad "self-signed cert"
+openssl req -new -x509 -key "$TMP/k.pem" -subj "/CN=localhost" -days 2 \
+    -addext "subjectAltName=DNS:localhost" -out "$TMP/c.pem" 2>/dev/null || bad "self-signed cert (localhost)"
+openssl ecparam -name prime256v1 -genkey -noout -out "$TMP/k2.pem" 2>/dev/null || bad "ecparam2"
+openssl req -new -x509 -key "$TMP/k2.pem" -subj "/CN=example.test" -days 2 \
+    -addext "subjectAltName=DNS:example.test" -out "$TMP/c2.pem" 2>/dev/null || bad "self-signed cert (example.test)"
 
 # 找一个空闲端口
 PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
@@ -65,13 +70,17 @@ done
 run_ok=0
 for it in 1 2 3; do
     if "$TMP/tlsclient" "$PORT" >"$TMP/c$it.out" 2>"$TMP/c$it.err"; then
-        if grep -q '^http_ok=HTTP/1.0 200' "$TMP/c$it.out" && grep -q '^cipher=4865$\|^cipher=4867$' "$TMP/c$it.out"; then
+        if grep -q '^http_ok=HTTP/1.0 200' "$TMP/c$it.out" \
+            && grep -q '^cipher=4865$\|^cipher=4867$' "$TMP/c$it.out" \
+            && grep -q '^cert_seen=1$' "$TMP/c$it.out" \
+            && grep -q '^cert_host=1$' "$TMP/c$it.out" \
+            && grep -q '^cert_time=1$' "$TMP/c$it.out"; then
             run_ok=$((run_ok+1))
         fi
     fi
 done
 if [ "$run_ok" -eq 3 ]; then
-    ok "3x TLS 1.3 handshake + HTTP/1.0 200 (cipher=$(sed -n 's/^cipher=//p' "$TMP/c1.out"))"
+    ok "3x TLS 1.3 handshake + HTTP/1.0 200 + cert SAN/validity ok (cipher=$(sed -n 's/^cipher=//p' "$TMP/c1.out"))"
 else
     bad "TLS 1.3 handshake/HTTP" "$(cat "$TMP/c1.out" "$TMP/c1.err" 2>/dev/null | head -20)"
 fi
@@ -83,7 +92,52 @@ else
     bad "client output stability" "$(diff -u "$TMP/c1.out" "$TMP/c2.out" 2>/dev/null | head -10)"
 fi
 
-# 3) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
+# 3) 证书主机名不匹配必须被识别（cert_host=0，但握手仍完成——签名校验仍缺，见 RFC-0063）
+PORT2=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+openssl s_server -accept "$PORT2" -cert "$TMP/c2.pem" -key "$TMP/k2.pem" -tls1_3 -www -quiet >"$TMP/srv2.log" 2>&1 </dev/null &
+SRV2_PID=$!
+i=0
+while [ $i -lt 40 ]; do
+    if python3 - "$PORT2" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(); s.settimeout(0.3)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except Exception:
+    raise SystemExit(1)
+finally:
+    s.close()
+PY
+    then break; fi
+    i=$((i+1)); sleep 0.2
+done
+"$TMP/tlsclient" "$PORT2" >"$TMP/mismatch.out" 2>&1
+mm_rc=$?
+if [ "$mm_rc" -eq 0 ] && grep -q '^cert_host=0$' "$TMP/mismatch.out" && grep -q '^cert_seen=1$' "$TMP/mismatch.out"; then
+    ok "certificate hostname mismatch detected (cert_host=0, handshake still completes)"
+else
+    bad "certificate hostname mismatch" "rc=$mm_rc $(head -8 "$TMP/mismatch.out")"
+fi
+# 严格模式：同一台「证书主机名不匹配」的服务器必须被拒绝（exit 1）
+"$TMP/tlsclient" "$PORT2" localhost strict >"$TMP/strict.out" 2>&1
+st_rc=$?
+if [ "$st_rc" -eq 1 ] && grep -q '^fail=5$' "$TMP/strict.out"; then
+    ok "strict mode rejects hostname-mismatched certificate (exit 1, fail=5)"
+else
+    bad "strict mode mismatch rejection" "rc=$st_rc $(head -8 "$TMP/strict.out")"
+fi
+
+# 严格模式：匹配的服务器必须通过
+"$TMP/tlsclient" "$PORT" localhost strict >"$TMP/strictok.out" 2>&1
+sok_rc=$?
+if [ "$sok_rc" -eq 0 ] && grep -q '^http_ok=HTTP/1.0 200' "$TMP/strictok.out"; then
+    ok "strict mode accepts matching certificate"
+else
+    bad "strict mode accept" "rc=$sok_rc $(head -8 "$TMP/strictok.out")"
+fi
+kill "$SRV2_PID" 2>/dev/null
+
+# 4) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
 python3 -c '
 import socket, sys, time
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

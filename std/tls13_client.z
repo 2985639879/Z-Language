@@ -22,7 +22,9 @@ import std.obs_rt;
 import std.process;
 import std.tls;
 import std.tls13;
+import std.time;
 import std.x25519;
+import std.x509;
 
 error ClientError {
     io
@@ -989,6 +991,11 @@ pub struct Conn {
     /// 已解出的应用数据长度与读取偏移
     plen: usize
     poff: usize
+    /// 服务器首张证书的主机名匹配（1 命中 / 0 不命中 / -1 无 SAN 无 CN）与有效期（1 有效 / 0 过期）。
+    cert_host: i32
+    cert_time: i32
+    /// 是否收到并解析了证书。
+    cert_seen: bool
     ok: bool
 }
 
@@ -1008,6 +1015,9 @@ fn new_conn(fd: i64) -> Conn {
         pbuf: (0 as usize) as *mut u8,
         plen: 0,
         poff: 0,
+        cert_host: -2,
+        cert_time: -1,
+        cert_seen: false,
         ok: false,
     };
 }
@@ -1165,6 +1175,23 @@ fn hs_fail(fd: i64, code: u8) -> HsOut {
 ///
 /// `err` 语义：1=io、2=protocol、3=auth_failed、4=unsupported、5=too_large。
 pub fn tls13_connect(host: str, port: u16) -> HsOut {
+    return tls13_connect_mode(host, port, false);
+}
+
+/// 严格模式：若收到服务器证书而主机名不匹配或已过期，则**拒绝连接**（`err=5`）。
+///
+/// 仍然**没有签名校验**（M4），所以严格模式只能挡住"证书明显是别人的/过期的"这类错误，
+/// 不能挡住伪造证书——这一点在文档中明确说明，不要当作生产级校验。
+pub fn tls13_connect_strict(host: str, port: u16) -> HsOut {
+    return tls13_connect_mode(host, port, true);
+}
+
+/// 显式选择模式的入口（供测试/工具使用；`strict` 语义见 `tls13_connect_strict`）。
+pub fn tls13_connect_mode_public(host: str, port: u16, strict: bool) -> HsOut {
+    return tls13_connect_mode(host, port, strict);
+}
+
+fn tls13_connect_mode(host: str, port: u16, strict: bool) -> HsOut {
     let fd = zrt_net_connect(host, port);
     if (fd < 0) {
         return HsOut { conn: new_conn(-1), ok: false, err: 1 };
@@ -1260,6 +1287,9 @@ pub fn tls13_connect(host: str, port: u16) -> HsOut {
     var hlen: usize = 0;
     var rseq: u64 = 0;
     var got_fin = false;
+    var cert_seen = false;
+    var cert_host: i32 = -2;
+    var cert_time: i32 = -1;
     var srv_fin: [32]u8 = z32();
     var th_before_ccs: [32]u8 = z32();
     var guard: usize = 0;
@@ -1338,6 +1368,15 @@ pub fn tls13_connect(host: str, port: u16) -> HsOut {
                 got_fin = true;
                 off = off + mlen;
                 break;
+            }
+            if (mt == 11) {
+                // Certificate：记录主机名/有效期事实（签名校验仍缺，M4）
+                let now_ns = time.time_wall_clock_ns();
+                let now_secs: i64 = (now_ns / 1000000000) as i64;
+                let cc = check_certificate(hbuf + off, mlen, host, now_secs);
+                cert_seen = cc.seen;
+                cert_host = cc.host;
+                cert_time = cc.time_ok;
             }
             // 其它握手消息：仅纳入 transcript
             if (tr_add(&mut tr, hbuf + off, mlen) == false) {
@@ -1419,7 +1458,21 @@ pub fn tls13_connect(host: str, port: u16) -> HsOut {
     c.pbuf = pbuf;
     c.plen = 0;
     c.poff = 0;
+    c.cert_seen = cert_seen;
+    c.cert_host = cert_host;
+    c.cert_time = cert_time;
     c.ok = true;
+    if (strict) {
+        if (cert_seen == false or cert_host != 1 or cert_time != 1) {
+            // 严格模式：证书主机名不匹配/过期/缺失 → 拒绝（签名校验仍缺，见模块文档）
+            let _cl = zrt_net_close(fd);
+            var bad = new_conn(-1);
+            bad.cert_seen = cert_seen;
+            bad.cert_host = cert_host;
+            bad.cert_time = cert_time;
+            return HsOut { conn: bad, ok: false, err: 5 };
+        }
+    }
     return HsOut { conn: c, ok: true, err: 0 };
 }
 
@@ -1531,4 +1584,70 @@ pub fn client_close(c: *mut Conn) {
 /// 协商到的密码套件（0x1301 = AES-128-GCM，0x1303 = ChaCha20-Poly1305）。
 pub fn client_cipher(c: *mut Conn) -> u16 {
     return (*c).cipher;
+}
+
+/// 服务器证书的主机名匹配结果：1 命中、0 不命中、-1 证书无 SAN/CN、-2 未收到证书。
+/// **注意**：主机名匹配不代表可信——签名校验尚未实现（M4）。
+pub fn client_cert_hostname(c: *mut Conn) -> i32 {
+    return (*c).cert_host;
+}
+
+/// 服务器证书在连接建立时刻是否处于有效期内：1 有效、0 过期/未生效、-1 未收到证书。
+pub fn client_cert_time_ok(c: *mut Conn) -> i32 {
+    return (*c).cert_time;
+}
+
+/// 是否收到并解析了服务器证书（结构层）。
+pub fn client_cert_seen(c: *mut Conn) -> bool {
+    return (*c).cert_seen;
+}
+
+// ---------------------------------------------------------------------------
+// Certificate 消息解析（RFC 8446 §4.4.2）与证书事实检查
+// ---------------------------------------------------------------------------
+
+/// 证书检查结果。
+struct CertCheck {
+    host: i32
+    time_ok: i32
+    seen: bool
+}
+
+/// 解析 Certificate 握手消息体，取首张证书做主机名/有效期检查。
+///
+/// 结构：`certificate_request_context<0..255>` ‖ `CertificateEntry list<0..2^24-1>`，
+/// 每个 entry 为 `cert_data<1..2^24-1>` ‖ `extensions<0..2^16-1>`。
+fn check_certificate(msg: *mut u8, mlen: usize, host: str, now_secs: i64) -> CertCheck {
+    var res = CertCheck { host: -2, time_ok: -1, seen: false };
+    if (mlen < 4 + 4) {
+        return res;
+    }
+    var o: usize = 4; // 跳过握手头
+    let ctx_len: usize = (g8(msg, o)) as usize;
+    o = o + 1 + ctx_len;
+    if (o + 3 > mlen) {
+        return res;
+    }
+    let list_len = g24(msg, o);
+    o = o + 3;
+    if (o + 3 > mlen or list_len < 3) {
+        return res;
+    }
+    let cert_len = g24(msg, o);
+    o = o + 3;
+    if (cert_len == 0 or o + cert_len > mlen) {
+        return res;
+    }
+    let cert_der: *mut u8 = msg + o;
+    var cert = x509.x509_parse(cert_der, cert_len) catch {
+        return res;
+    };
+    res.seen = true;
+    res.host = x509.x509_hostname_matches(cert_der, &mut cert, host);
+    if (x509.x509_valid_at(&mut cert, now_secs)) {
+        res.time_ok = 1;
+    } else {
+        res.time_ok = 0;
+    }
+    return res;
 }

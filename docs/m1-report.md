@@ -760,7 +760,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - `.zui`：emitter 对齐 std.gui 模块级 API、`z ui emit-z -o` 接线；zui 19；tests/ui/zui_run.sh
   （幂等/-o/像素/事件/handler/3 次）PASS。
 - 门禁：std 41、run.sh 49/49+71/71、fmt **251 文件**、docs_check PASS、coverage gate PASS、
-  code_size PASS、lint 53 文件 0 error/37 warning。
+  code_size PASS、lint 53 文件 0 error/38 warning。
 - 限制：headless（无真实窗口/X11/Windows）；ASCII 字体；简单布局；Node 不释放；GPU/IME/DPI M4。
 
 ## 4.61 M3-32 histogram exemplars + 注册表私有认证（RFC-0049）
@@ -894,6 +894,13 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   进程退出码（此前恒为 0）。
 - 限制（M4）：证书链/主机名校验、ALPN、会话票据/0-RTT、KeyUpdate 收发、secp256r1；
   TLS 客户端当前不可用于生产。
+
+## 4.76 M3-49 证书主机名/有效期 + 严格模式（RFC-0064）
+
+- `x509_hostname_matches`（SAN 优先、单层通配符、大小写不敏感）、`x509_valid_at`；
+  客户端解析证书并暴露 `cert_seen/cert_host/cert_time`，新增 `tls13_connect_strict`。
+- 证据：x509 **6 passed**（真实证书）；tests/tls13 **7/7**（含严格模式拒绝不匹配证书）。
+- 限制（M4）：**无签名校验/信任锚**（主机名+有效期 ≠ 可信），TLS 客户端不可用于生产。
 
 ## 5. 已实现 / 未实现（摘要）
 

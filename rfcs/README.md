@@ -73,7 +73,8 @@
 | [0060](rfc-0060-x25519.md) | X25519 密钥交换 | 已实现（RFC 7748 向量） | M3-43 |
 | [0061](rfc-0061-tls13-record-keyschedule.md) | TLS 1.3 记录层 + 密钥调度 | 已实现（握手层 M4） | M3-44 |
 | [0062](rfc-0062-x509-keyupdate.md) | X.509 DER 解析 + KeyUpdate | 已实现（无密码学验证） | M3-45 |
-| [0063](rfc-0063-tls13-client-main-exit.md) | TLS 1.3 客户端握手 + main 退出码 | 已实现（openssl 互操作；证书未校验） | M3-48 |
+| [0063](rfc-0063-tls13-client-main-exit.md) | TLS 1.3 客户端握手 + main 退出码 | 已实现（openssl 互操作） | M3-48 |
+| [0064](rfc-0064-tls13-cert-checks.md) | 证书主机名/有效期检查 + 严格模式 | 已实现（无签名校验） | M3-49 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。
