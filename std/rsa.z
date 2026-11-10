@@ -1,0 +1,737 @@
+#![unsafe]
+
+//! Z M3-56 标准库：RSA 公钥验签（PKCS#1 v1.5 + SHA-256）。
+//!
+//! 用途：证书签名绝大多数是 `sha256WithRSAEncryption`（PKCS#1 v1.5），这是让
+//! 系统 CA bundle 里的 RSA 根真正可用的关键一步。
+//!
+//! 实现要点（Z 无 u128）：32-bit limb 大整数，最多 64 limb = 2048 bit。
+//! * 乘法：schoolbook 64×64 → 128 limb（u64 累加，不溢出：2^64-1 恰好容得下）；
+//! * 约简：**只用已验证的模加**（`r = rsa_add_mod(2r)` + `rsa_add_mod(bit)` 逐位），
+//!   避免手写移位/进位出错（P-256 模块用过同样策略并逐层验证通过）；
+//! * 模幂：平方-乘；PKCS#1 v1.5 校验：EM = 00 01 FF…FF 00 ‖ DigestInfo(SHA-256) ‖ hash。
+//!
+//! 限制：仅 PKCS#1 v1.5 + SHA-256 **验签**；不支持 PSS（TLS 1.3 RSA CertificateVerify 需要 PSS，
+//! M4 待办）、不支持签名/解密、不支持 SHA-1/384/512；非恒定时间。
+
+import std.crypto;
+
+fn rsa_zero_n() -> [64]u32 {
+    return [64]u32{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+}
+
+fn rsa_one_n() -> [64]u32 {
+    var r = rsa_zero_n();
+    r[0] = 1;
+    return r;
+}
+
+/// 大端字节 → limb（`n` 字节，左补零）。
+fn rsa_from_be(buf: *mut u8, n: usize) -> [64]u32 {
+    var r = rsa_zero_n();
+    var i: usize = 0;
+    while (i < n and i < 256) {
+        let back = n - 1 - i;
+        let byte = (*(buf + back)) as u32;
+        let limb = i / 4;
+        let sh: u32 = (((i % 4) * 8) as u32);
+        r[limb] = r[limb] | (byte << sh);
+        i += 1;
+    }
+    return r;
+}
+
+/// limb → 大端字节（固定 `n` 字节，左补零）。
+fn rsa_to_be(a: [64]u32, out: *mut u8, n: usize) -> void {
+    var i: usize = 0;
+    while (i < n) {
+        let limb = i / 4;
+        let sh: u32 = (((i % 4) * 8) as u32);
+        let v = (a[limb] >> sh) & 0xFF;
+        let back = n - 1 - i;
+        * (out + back) = v as u8;
+        i += 1;
+    }
+}
+
+fn rsa_limb_len(a: [64]u32) -> usize {
+    var i: usize = 64;
+    while (i > 0) {
+        i -= 1;
+        if (a[i] != 0) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+pub fn rsa_cmp(a: [64]u32, b: [64]u32) -> i32 {
+    var i: usize = 64;
+    while (i > 0) {
+        i -= 1;
+        if (a[i] < b[i]) {
+            return -1;
+        }
+        if (a[i] > b[i]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+struct RsaAddRes {
+    v: [64]u32
+    carry: u32
+}
+
+fn rsa_add_raw(a: [64]u32, b: [64]u32) -> RsaAddRes {
+    var r = rsa_zero_n();
+    var carry: u64 = 0;
+    var i: usize = 0;
+    while (i < 64) {
+        let s = (a[i] as u64) + (b[i] as u64) + carry;
+        r[i] = (s & (0xFFFFFFFF as u64)) as u32;
+        carry = s >>(32 as u64);
+        i += 1;
+    }
+    return RsaAddRes { v: r, carry: carry as u32 };
+}
+
+fn rsa_sub_raw(a: [64]u32, b: [64]u32) -> [64]u32 {
+    var r = rsa_zero_n();
+    var borrow: u64 = 0;
+    var i: usize = 0;
+    while (i < 64) {
+        let ai = a[i] as u64;
+        let bi = (b[i] as u64) + borrow;
+        if (ai < bi) {
+            r[i] = ((ai + (4294967296 as u64)) - bi) as u32;
+            borrow = 1;
+        } else {
+            r[i] = (ai - bi) as u32;
+            borrow = 0;
+        }
+        i += 1;
+    }
+    return r;
+}
+
+/// 模加（a, b < m）。
+fn rsa_add_mod(a: [64]u32, b: [64]u32, m: [64]u32) -> [64]u32 {
+    let s = rsa_add_raw(a, b);
+    var r = s.v;
+    if (s.carry != 0) {
+        return rsa_sub_raw(r, m);
+    }
+    if (rsa_cmp(r, m) >= 0) {
+        r = rsa_sub_raw(r, m);
+    }
+    return r;
+}
+
+/// 128 limb 乘积（schoolbook）。
+pub fn rsa_mul_raw(a: [64]u32, b: [64]u32, out: *mut u32) -> void {
+    var acc: [128]u64 = [128]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var i: usize = 0;
+    while (i < 64) {
+        let ai = a[i] as u64;
+        if (ai != 0) {
+            var carry: u64 = 0;
+            var j: usize = 0;
+            while (j < 64) {
+                let t = acc[i + j] + ai * (b[j] as u64) + carry;
+                acc[i + j] = t & (0xFFFFFFFF as u64);
+                carry = t >>(32 as u64);
+                j += 1;
+            }
+            var k = i + 64;
+            while (carry != 0 and k < 128) {
+                let t = acc[k] + carry;
+                acc[k] = t & (0xFFFFFFFF as u64);
+                carry = t >>(32 as u64);
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < 128) {
+        *(out + i) = acc[i] as u32;
+        i += 1;
+    }
+}
+
+/// 用「逐位加倍取模 + 加位取模」把 `wide`（128 limb）约简到 `m` 之下。
+fn rsa_reduce_wide(wide: *mut u32, m: [64]u32) -> [64]u32 {
+    var r = rsa_zero_n();
+    let onev = rsa_one_n();
+    var bit: usize = 4096;
+    while (bit > 0) {
+        bit -= 1;
+        r = rsa_add_mod(r, r, m);
+        let word = *(wide + bit / 32);
+        let sh: u32 = (bit % 32) as u32;
+        let b = (word >> sh) & 1;
+        if (b == 1) {
+            r = rsa_add_mod(r, onev, m);
+        }
+    }
+    return r;
+}
+
+fn rsa_mul_mod(a: [64]u32, b: [64]u32, m: [64]u32) -> [64]u32 {
+    let wide_raw = @alloc(512) catch |e| {
+        return rsa_zero_n();
+    };
+    let wide: *mut u32 = wide_raw as *mut u32;
+    rsa_mul_raw(a, b, wide);
+    let r = rsa_reduce_wide(wide, m);
+    @free(wide_raw, 512);
+    return r;
+}
+
+/// 模幂（平方-乘，从指数最高位起）。
+fn rsa_pow_mod(base: [64]u32, exp: [64]u32, m: [64]u32) -> [64]u32 {
+    var r = rsa_one_n();
+    let elen = rsa_limb_len(exp);
+    if (elen == 0) {
+        return r;
+    }
+    var bit: usize = elen * 32;
+    while (bit > 0) {
+        bit -= 1;
+        r = rsa_mul_mod(r, r, m);
+        let word = exp[bit / 32];
+        let sh: u32 = (bit % 32) as u32;
+        if (((word >> sh) & 1) == 1) {
+            r = rsa_mul_mod(r, base, m);
+        }
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// 自检（供测试/排障）
+// ---------------------------------------------------------------------------
+
+/// 3^1000 mod (2^127-1)；把低 4 个 limb 以 16 字节小端写入 `out`。
+pub fn rsa_selftest_big(out: *mut u8) -> void {
+    var b = rsa_zero_n();
+    b[0] = 3;
+    var e = rsa_zero_n();
+    e[0] = 1000;
+    var m = rsa_zero_n();
+    m[0] = 0xFFFFFFFF;
+    m[1] = 0xFFFFFFFF;
+    m[2] = 0xFFFFFFFF;
+    m[3] = 0x7FFFFFFF;
+    let r = rsa_pow_mod(b, e, m);
+    var i: usize = 0;
+    while (i < 4) {
+        let w = r[i];
+        let base = i * 4;
+        * (out + base) = (w & 0xFF) as u8;
+        * (out + base + 1) = ((w >> 8) & 0xFF) as u8;
+        * (out + base + 2) = ((w >> 16) & 0xFF) as u8;
+        * (out + base + 3) = ((w >> 24) & 0xFF) as u8;
+        i += 1;
+    }
+}
+
+/// 4^13 mod 497 = 445。
+pub fn rsa_selftest_small() -> i32 {
+    var b = rsa_zero_n();
+    b[0] = 4;
+    var e = rsa_zero_n();
+    e[0] = 13;
+    var m = rsa_zero_n();
+    m[0] = 497;
+    return rsa_pow_mod(b, e, m)[0] as i32;
+}
+
+// ---------------------------------------------------------------------------
+// 公钥解析（PKCS#1 RSAPublicKey ::= SEQUENCE { INTEGER n, INTEGER e }）
+// ---------------------------------------------------------------------------
+
+pub struct RsaKey {
+    n_off: usize
+    n_len: usize
+    e_off: usize
+    e_len: usize
+    ok: bool
+}
+
+struct RsaTlvHdr {
+    hdr: usize
+    body: usize
+    ok: bool
+}
+
+fn rsa_read_tlv(der: *mut u8, off: usize, limit: usize) -> RsaTlvHdr {
+    var r = RsaTlvHdr { hdr: 0, body: 0, ok: false };
+    if (off + 2 > limit) {
+        return r;
+    }
+    let off1 = off + 1;
+    let lb = (*(der + off1));
+    if ((lb & 0x80) == 0) {
+        return RsaTlvHdr { hdr: 2, body: lb as usize, ok: true };
+    }
+    let n = (lb & 0x7F) as usize;
+    if (n == 0 or n > 4 or off + 2 + n > limit) {
+        return r;
+    }
+    var acc: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let idx = off + 2 + i;
+        acc = (acc << 8) |((*(der + idx)) as usize);
+        i += 1;
+    }
+    return RsaTlvHdr { hdr: 2 + n, body: acc, ok: true };
+}
+
+pub fn rsa_parse_public_key(der: *mut u8, len: usize) -> RsaKey {
+    var k = RsaKey { n_off: 0, n_len: 0, e_off: 0, e_len: 0, ok: false };
+    if (len < 4 or (*(der)) != 0x30) {
+        return k;
+    }
+    let seq = rsa_read_tlv(der, 0, len);
+    if (seq.ok == false) {
+        return k;
+    }
+    let body_start = seq.hdr;
+    let end = body_start + seq.body;
+    if (end > len) {
+        return k;
+    }
+    if ((*(der + body_start)) != 0x02) {
+        return k;
+    }
+    let ih = rsa_read_tlv(der, body_start, end);
+    if (ih.ok == false) {
+        return k;
+    }
+    let n_raw = body_start + ih.hdr;
+    if (n_raw + ih.body > end) {
+        return k;
+    }
+    var n_off = n_raw;
+    var n_len = ih.body;
+    if (n_len > 1 and (*(der + n_off)) == 0) {
+        n_off += 1;
+        n_len -= 1;
+    }
+    let e_body = n_raw + ih.body;
+    if (e_body + 2 > end or (*(der + e_body)) != 0x02) {
+        return k;
+    }
+    let eh = rsa_read_tlv(der, e_body, end);
+    if (eh.ok == false) {
+        return k;
+    }
+    let e_raw = e_body + eh.hdr;
+    if (e_raw + eh.body > end) {
+        return k;
+    }
+    var e_off = e_raw;
+    var e_len = eh.body;
+    if (e_len > 1 and (*(der + e_off)) == 0) {
+        e_off += 1;
+        e_len -= 1;
+    }
+    return RsaKey { n_off: n_off, n_len: n_len, e_off: e_off, e_len: e_len, ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// PKCS#1 v1.5 + SHA-256 验签
+// ---------------------------------------------------------------------------
+
+fn rsa_sha256_prefix() -> [19]u8 {
+    return [19]u8{
+        0x30,
+        0x31,
+        0x30,
+        0x0d,
+        0x06,
+        0x09,
+        0x60,
+        0x86,
+        0x48,
+        0x01,
+        0x65,
+        0x03,
+        0x04,
+        0x02,
+        0x01,
+        0x05,
+        0x00,
+        0x04,
+        0x20
+    };
+}
+
+/// 诊断版：0 = 成功，其余为失败步骤（1 公钥解析、2 长度、3 s>=n、4 EM 头、5 PS、
+/// 6 总长、7 DigestInfo、8 摘要）。
+pub fn rsa_verify_debug(pub_der: *mut u8, pub_len: usize, sig: *mut u8, sig_len: usize, digest:
+    *mut u8) -> i32 {
+    let key = rsa_parse_public_key(pub_der, pub_len);
+    if (key.ok == false) {
+        return 1;
+    }
+    if (key.n_len > 256 or sig_len != key.n_len) {
+        return 2;
+    }
+    let n = rsa_from_be(pub_der + key.n_off, key.n_len);
+    let e = rsa_from_be(pub_der + key.e_off, key.e_len);
+    let s = rsa_from_be(sig, sig_len);
+    if (rsa_cmp(s, n) >= 0) {
+        return 3;
+    }
+    let m = rsa_pow_mod(s, e, n);
+    let nlen = key.n_len;
+    let emr = @alloc(512) catch| e2 | {
+        return 9;
+    };
+    let em: *mut u8 = emr as *mut u8;
+    rsa_to_be(m, em, nlen);
+    if ((*(em)) != 0 or (*(em + 1)) != 1) {
+        @free(emr, 512);
+        return 4;
+    }
+    var i: usize = 2;
+    while (i < nlen) {
+        if ((*(em + i)) != 0xFF) {
+            break;
+        }
+        i += 1;
+    }
+    if (i < 10 or (*(em + i)) != 0) {
+        @free(emr, 512);
+        return 5;
+    }
+    let start = i + 1;
+    if (start + 51 != nlen) {
+        @free(emr, 512);
+        return 6;
+    }
+    let prefix = rsa_sha256_prefix();
+    var j: usize = 0;
+    while (j < 19) {
+        if ((*(em + start + j)) != prefix[j]) {
+            @free(emr, 512);
+            return 7;
+        }
+        j += 1;
+    }
+    var d: usize = 0;
+    while (d < 32) {
+        if ((*(em + start + 19 + d)) != (*(digest + d))) {
+            @free(emr, 512);
+            return 8;
+        }
+        d += 1;
+    }
+    @free(emr, 512);
+    return 0;
+}
+
+/// PKCS#1 v1.5 + SHA-256 验签（`sig` 长度必须等于模长）。
+pub fn rsa_verify_pkcs1_sha256(pub_der: *mut u8, pub_len: usize, sig: *mut u8, sig_len: usize,
+    digest: *mut u8) -> bool {
+    return rsa_verify_debug(pub_der, pub_len, sig, sig_len, digest) == 0;
+}
+
+error RsaTestError {
+    assertion_failed
+}
+
+// ---------------------------------------------------------------------------
+// 自测（M3-56）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rsa_test_small_modexp() -> RsaTestError!void {
+    // 4^13 mod 497 = 445
+    if (rsa_selftest_small() != 445) {
+        return error.assertion_failed;
+    }
+    return;
+}
+
+#[test]
+fn rsa_test_big_modexp() -> RsaTestError!void {
+    // 3^1000 mod (2^127-1)，与独立实现（Python）逐字节一致
+    var out: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    rsa_selftest_big((&mut out[0]) as *mut u8);
+    let expect: [16]u8 = [16]u8{
+        0x73,
+        0xa2,
+        0x87,
+        0x6e,
+        0x7e,
+        0x92,
+        0x1f,
+        0x21,
+        0xf3,
+        0x9a,
+        0xed,
+        0xfc,
+        0x36,
+        0xd6,
+        0x1d,
+        0x74
+    };
+    var i: usize = 0;
+    while (i < 16) {
+        if (out[i] != expect[i]) {
+            return error.assertion_failed;
+        }
+        i += 1;
+    }
+    return;
+}
+
+#[test]
+fn rsa_test_reject_short_key() -> RsaTestError!void {
+    // 非 SEQUENCE / 截断输入必须被拒绝（不得误判为有效）
+    var bad: [8]u8 = [8]u8{ 0x02, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    let k = rsa_parse_public_key((&mut bad[0]) as *mut u8, 8);
+    if (k.ok) {
+        return error.assertion_failed;
+    }
+    var dg: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var bad2: [8]u8 = [8]u8{ 0x02, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    if (rsa_verify_pkcs1_sha256((&mut bad[0]) as *mut u8, 8, (&mut bad2[0]) as *mut u8, 8, (&mut dg
+        [0]) as *mut u8)) {
+        return error.assertion_failed;
+    }
+    return;
+}

@@ -21,6 +21,7 @@ cleanup() {
     [ -n "${SRV3_PID:-}" ] && kill "$SRV3_PID" 2>/dev/null
     [ -n "${SRV4_PID:-}" ] && kill "$SRV4_PID" 2>/dev/null
     [ -n "${SRV5_PID:-}" ] && kill "$SRV5_PID" 2>/dev/null
+    [ -n "${SRV6_PID:-}" ] && kill "$SRV6_PID" 2>/dev/null
     rm -rf "$TMP"
 }
 trap cleanup EXIT HUP INT TERM
@@ -286,7 +287,45 @@ else
     bad "build pem_bundle" "$(tail -5 "$TMP/pemb.log")"
 fi
 
-# 8) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
+# 8) RSA 签发链：RSA CA 签 ECDSA 叶证书（sha256WithRSAEncryption）→ 只钉 RSA 根即可通过
+openssl genrsa -out "$TMP/rca.key" 2048 2>/dev/null
+openssl req -new -x509 -key "$TMP/rca.key" -subj "/CN=Z RSA Root CA" -days 5 \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -out "$TMP/rca.pem" 2>/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "$TMP/re.key" 2>/dev/null
+openssl req -new -key "$TMP/re.key" -subj "/CN=localhost" -out "$TMP/re.csr" 2>/dev/null
+openssl x509 -req -in "$TMP/re.csr" -CA "$TMP/rca.pem" -CAkey "$TMP/rca.key" -CAcreateserial \
+    -days 3 -out "$TMP/re.pem" -extfile <(printf "subjectAltName=DNS:localhost\n") 2>/dev/null
+PORT6=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+openssl s_server -accept "$PORT6" -cert "$TMP/re.pem" -key "$TMP/re.key" -tls1_3 -www -quiet \
+    >"$TMP/srv6.log" 2>&1 </dev/null &
+SRV6_PID=$!
+i=0
+while [ $i -lt 40 ]; do
+    if python3 - "$PORT6" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(); s.settimeout(0.3)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except Exception:
+    raise SystemExit(1)
+finally:
+    s.close()
+PY
+    then break; fi
+    i=$((i+1)); sleep 0.2
+done
+"$TMP/tlsclient" "$PORT6" localhost strict "$TMP/rca.pem" >"$TMP/rsachain.out" 2>&1
+rs_rc=$?
+if [ "$rs_rc" -eq 0 ] && grep -q '^cert_chain=1$' "$TMP/rsachain.out" \
+    && grep -q '^cert_verify=1$' "$TMP/rsachain.out" && grep -q '^http_ok=HTTP/1.0 200' "$TMP/rsachain.out"; then
+    ok "RSA-signed certificate chain verified (sha256WithRSAEncryption, cert_chain=1, HTTP 200)"
+else
+    bad "RSA-signed chain" "rc=$rs_rc $(head -10 "$TMP/rsachain.out")"
+fi
+kill "$SRV6_PID" 2>/dev/null
+
+# 9) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
 python3 -c '
 import socket, sys, time
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
