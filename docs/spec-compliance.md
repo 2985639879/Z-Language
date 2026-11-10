@@ -1289,3 +1289,12 @@
   `in.example.test, other.evil.test` → 返回 0（整体拒绝）。
 - 证据：x509 **15 passed**（新增混合 SAN 用例）；tests/tls13 **24/24**（回归全绿）。
 - 限制（M4）：仅 dNSName 形式；无 min/max/policy；无内置公共 CA 根、无 CRL 签名验证/OCSP/CT。
+
+## 附 92：M3-67（2026-11-09）— close_notify + 连接 API 别名（RFC-0081）
+
+- `client_close` 关闭前发送 **close_notify**（alert warning/close_notify，用当前写密钥加密为
+  inner type 21 记录）；发送失败仍完成关闭与释放。
+- 新增 `write(c, data, n)` / `read(c, out, cap)` / `close(c)` 短别名。
+- 证据：`tests/tls13` **24/24**（每条用例结束都实际发出 close_notify 且服务器无报错）；
+  `./z test std` **51**；run.sh 49/49+71/71；fmt/lint/docs 全绿。
+- 限制：不等待对端回送 close_notify、无半关闭/user_canceled、无关闭时序压力测试。

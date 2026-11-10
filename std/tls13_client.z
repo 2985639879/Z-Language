@@ -2061,9 +2061,31 @@ pub fn client_read(c: *mut Conn, out: *mut u8, cap: usize) -> usize {
     return 0;
 }
 
-/// 关闭连接并释放缓冲。
+/// 关闭连接并释放缓冲；发送 `close_notify`（RFC 8446 §6.1）。
 pub fn client_close(c: *mut Conn) {
     if ((*c).fd >= 0) {
+        // close_notify：alert(level=warning(1), description=close_notify(0))，
+        // 用当前写密钥加密为应用数据记录发送（尽力而为，不影响后续清理）。
+        var alert: [2]u8 = [2]u8{ 1, 0 };
+        let rec_raw = @alloc(256) catch |e| {
+            let _r2 = net.zrt_net_close((*c).fd);
+            (*c).fd = -1;
+            return;
+        };
+        let rec: *mut u8 = rec_raw as *mut u8;
+        let rn = tls13.tls13_record_encode_aead((&mut (*c).wkey[0]) as *mut u8, (&mut (*c).wiv[0])
+            as *mut u8, (*c).wseq, 21, // alert
+            (*c).use_chacha, (&mut alert[0]) as *mut u8, 2, rec, 256,);
+        if (rn > 0) {
+            (*c).wseq = (*c).wseq + 1;
+            send_all((*c).fd, rec, rn) catch |e| {
+                @free(rec_raw, 256);
+                let _r3 = net.zrt_net_close((*c).fd);
+                (*c).fd = -1;
+                return;
+            };
+        }
+        @free(rec_raw, 256);
         let _r = net.zrt_net_close((*c).fd);
         (*c).fd = -1;
     }
@@ -3048,4 +3070,24 @@ fn advance_read_keys(c: *mut Conn) {
     (*c).rkey = ks.key;
     (*c).riv = ks.iv;
     (*c).rseq = 0;
+}
+
+// ---------------------------------------------------------------------------
+// 双向别名（M3-67）：`write`/`read`/`close`（与连接生命周期习惯写法一致）
+// ---------------------------------------------------------------------------
+
+/// 向 TLS 连接写入应用数据；`c` 为 `tls13_connect*` 返回的连接。
+/// 返回 0 成功；错误时返回非 0（见 `client_write`）。
+pub fn write(c: *mut Conn, data: *mut u8, n: usize) -> u8 {
+    return client_write(c, data, n);
+}
+
+/// 从 TLS 连接读应用数据；返回读取字节数（0 = 对端关闭或错误）。
+pub fn read(c: *mut Conn, out: *mut u8, cap: usize) -> usize {
+    return client_read(c, out, cap);
+}
+
+/// 关闭连接并释放资源。
+pub fn close(c: *mut Conn) {
+    client_close(c);
 }
