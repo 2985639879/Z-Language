@@ -23,7 +23,39 @@ cleanup() {
     [ -n "${SRV5_PID:-}" ] && kill "$SRV5_PID" 2>/dev/null
     [ -n "${SRV6_PID:-}" ] && kill "$SRV6_PID" 2>/dev/null
     [ -n "${SRV7_PID:-}" ] && kill "$SRV7_PID" 2>/dev/null
-    [ -n "${SRV8_PID:-}" ] && kill "$SRV8_PID" 2>/dev/null
+    [ -n "${SRV8_PID:-}" ] && # HTTPS 便捷 API：std.http_client.https_get_with_trust（独立服务器实例）
+PORT9=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+openssl s_server -accept "$PORT9" -cert "$TMP/eku_srv.pem" -key "$TMP/eku.key" -tls1_3 -www -quiet \
+    >"$TMP/srv9.log" 2>&1 </dev/null &
+SRV9_PID=$!
+i=0
+while [ $i -lt 40 ]; do
+    if python3 - "$PORT9" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(); s.settimeout(0.3)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except Exception:
+    raise SystemExit(1)
+finally:
+    s.close()
+PY
+    then break; fi
+    i=$((i+1)); sleep 0.2
+done
+if "$Z" build tests/tls13/https_get.z -o "$TMP/httpsget" >"$TMP/httpsget.log" 2>&1; then
+    "$TMP/httpsget" "$PORT9" "$TMP/rca.pem" >"$TMP/https.out" 2>&1
+    hg_rc=$?
+    if [ "$hg_rc" -eq 0 ] && grep -q 'status_line=HTTP/1.0 200' "$TMP/https.out"; then
+        ok "https_get_with_trust returns HTTP/1.0 200 through std.http_client"
+    else
+        bad "https_get_with_trust" "rc=$hg_rc $(head -6 "$TMP/https.out")"
+    fi
+else
+    bad "build https_get" "$(tail -5 "$TMP/httpsget.log")"
+fi
+kill "$SRV9_PID" 2>/dev/null
+kill "$SRV8_PID" 2>/dev/null
     rm -rf "$TMP"
 }
 trap cleanup EXIT HUP INT TERM
@@ -438,6 +470,38 @@ if [ "$ku_rc" -eq 0 ] && grep -q '^keyupdate_rc=0$' "$TMP/ku.out" \
 else
     bad "KeyUpdate" "rc=$ku_rc $(head -8 "$TMP/ku.out")"
 fi
+# HTTPS 便捷 API：std.http_client.https_get_with_trust（独立服务器实例）
+PORT9=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+openssl s_server -accept "$PORT9" -cert "$TMP/eku_srv.pem" -key "$TMP/eku.key" -tls1_3 -www -quiet \
+    >"$TMP/srv9.log" 2>&1 </dev/null &
+SRV9_PID=$!
+i=0
+while [ $i -lt 40 ]; do
+    if python3 - "$PORT9" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(); s.settimeout(0.3)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except Exception:
+    raise SystemExit(1)
+finally:
+    s.close()
+PY
+    then break; fi
+    i=$((i+1)); sleep 0.2
+done
+if "$Z" build tests/tls13/https_get.z -o "$TMP/httpsget" >"$TMP/httpsget.log" 2>&1; then
+    "$TMP/httpsget" "$PORT9" "$TMP/rca.pem" >"$TMP/https.out" 2>&1
+    hg_rc=$?
+    if [ "$hg_rc" -eq 0 ] && grep -q 'status_line=HTTP/1.0 200' "$TMP/https.out"; then
+        ok "https_get_with_trust returns HTTP/1.0 200 through std.http_client"
+    else
+        bad "https_get_with_trust" "rc=$hg_rc $(head -6 "$TMP/https.out")"
+    fi
+else
+    bad "build https_get" "$(tail -5 "$TMP/httpsget.log")"
+fi
+kill "$SRV9_PID" 2>/dev/null
 kill "$SRV8_PID" 2>/dev/null
 
 # 12) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）

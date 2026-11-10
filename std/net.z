@@ -22,10 +22,10 @@ pub const NET_ERR_CONNECT: i64 = -4007;
 pub const NET_ERR_IO: i64 = -4008;
 pub const NET_ERR_INVALID: i64 = -4009;
 
-extern fn zrt_net_connect(host: str, port: u16) -> i64;
-extern fn zrt_net_send(fd: i64, buf: *mut u8, len: usize) -> i64;
-extern fn zrt_net_recv(fd: i64, buf: *mut u8, cap: usize) -> i64;
-extern fn zrt_net_close(fd: i64) -> i32;
+pub extern fn zrt_net_connect(host: str, port: u16) -> i64;
+pub extern fn zrt_net_send(fd: i64, buf: *mut u8, len: usize) -> i64;
+pub extern fn zrt_net_recv(fd: i64, buf: *mut u8, cap: usize) -> i64;
+pub extern fn zrt_net_close(fd: i64) -> i32;
 extern fn zrt_net_set_timeout(fd: i64, ms: i32) -> i32;
 
 /// 错误码分类（纯逻辑，供自测/映射复用）。
