@@ -84,6 +84,7 @@
 | [0071](rfc-0071-rsa-pkcs1-verify.md) | RSA 验签（PKCS#1 v1.5） | 已实现 | M3-56 |
 | [0072](rfc-0072-rsa-pss.md) | RSA-PSS 验签原语 | 已实现 | M3-57 |
 | [0073](rfc-0073-tls-rsa-certverify.md) | TLS 1.3 RSA CertificateVerify | 已实现（全 RSA 路径） | M3-58 |
+| [0074](rfc-0074-eku-server-auth.md) | 叶证书 EKU/serverAuth | 已实现 | M3-59 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。

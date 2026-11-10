@@ -1207,3 +1207,14 @@
   `rsa_pss_rsae_sha256` → **钉住信任锚时 ECDSA 与 RSA 服务器都能通过完整校验**。
 - 仍缺（M4）：内置公共 CA 根集合、secp384r1/`rsa_pss_pss_sha256`/SHA-1/384、EKU/叶用途、
   CRL/OCSP、CT、非恒定时间、TLS 服务端/票据/0-RTT/KeyUpdate/h2-over-TLS。
+
+## 附 85：M3-59（2026-11-09）— 叶证书 EKU / serverAuth 检查（RFC-0074）
+
+- `std/x509.z`：`x509_has_eku`、`x509_allows_server_auth`（无 EKU 视为未限制；有 EKU 必须含
+  `serverAuth` OID `2B 06 01 05 05 07 03 01`）。
+- `std/tls13_client.z`：记录 `cert_eku`（`client_cert_eku_ok()`），**严格模式新增 `cert_eku == 1` 条件**。
+- 证据：x509 **12 passed**（serverAuth / clientAuth / 无 EKU 根三种情形）；`tests/tls13` **18/18**
+  （新增：clientAuth-only 叶证书 → 拒绝 exit 1；serverAuth → `cert_eku=1` + HTTP 200）。
+- 现状：严格模式现在检查 主机名 + 有效期 + CV 签名 + 链签名 + CA 约束 + EKU。
+- 仍缺（M4）：内置公共 CA 根、secp384r1/rsa_pss_pss_sha256/SHA-1/384、name constraints/policy、
+  CRL/OCSP、CT、非恒定时间、TLS 服务端/票据/0-RTT/KeyUpdate/h2-over-TLS。

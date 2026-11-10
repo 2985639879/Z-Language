@@ -1017,6 +1017,8 @@ pub struct Conn {
     cert_verify: i32
     /// 证书链验证结果（X509_CHAIN_* 或 -2 表示未提供信任锚）。
     cert_chain: i32
+    /// 叶证书是否允许 TLS 服务器认证（EKU）：1 允许、0 不允许、-1 未收到证书。
+    cert_eku: i32
     /// 服务器选择的 ALPN 协议（空串表示未协商）。
     alpn: [16]u8
     alpn_len: usize
@@ -1044,6 +1046,7 @@ fn new_conn(fd: i64) -> Conn {
         cert_seen: false,
         cert_verify: -2,
         cert_chain: -2,
+        cert_eku: -1,
         alpn: [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
         alpn_len: 0,
         ok: false,
@@ -1370,6 +1373,7 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
     var cert_seen = false;
     var cert_host: i32 = -2;
     var cert_time: i32 = -1;
+    var cert_eku: i32 = -1;
     var alpn_bytes: [16]u8 = [16]u8{
         0,
         0,
@@ -1636,6 +1640,7 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
                 cert_seen = cc.seen;
                 cert_host = cc.host;
                 cert_time = cc.time_ok;
+                cert_eku = cc.eku_ok;
                 // 取首张证书公钥（供 CertificateVerify 验签）
                 let first_cert = first_cert_range(hbuf + off, mlen);
                 if (first_cert.ok) {
@@ -1829,6 +1834,7 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
     c.alpn_len = alpn_len;
     c.cert_verify = cert_verify;
     c.cert_chain = cert_chain;
+    c.cert_eku = cert_eku;
     c.ok = true;
     if (strict) {
         var chain_ok = true;
@@ -1836,7 +1842,7 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
             chain_ok = (cert_chain == x509.X509_CHAIN_OK);
         }
         if (cert_seen == false or cert_host != 1 or cert_time != 1 or cert_verify != 1 or
-            chain_ok == false) {
+            chain_ok == false or cert_eku != 1) {
             // 严格模式：证书主机名不匹配/过期/缺失 → 拒绝（签名校验仍缺，见模块文档）
             let _cl = zrt_net_close(fd);
             var bad = new_conn(-1);
@@ -1845,6 +1851,7 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
             bad.cert_time = cert_time;
             bad.cert_verify = cert_verify;
             bad.cert_chain = cert_chain;
+            bad.cert_eku = cert_eku;
             return HsOut { conn: bad, ok: false, err: 5 };
         }
     }
@@ -2309,6 +2316,12 @@ pub fn client_cert_chain(c: *mut Conn) -> i32 {
     return (*c).cert_chain;
 }
 
+/// 叶证书 EKU 是否允许 TLS 服务器认证：1 允许（无 EKU 或含 serverAuth）、0 不允许
+/// （EKU 存在但无 serverAuth）、-1 未收到证书。
+pub fn client_cert_eku_ok(c: *mut Conn) -> i32 {
+    return (*c).cert_eku;
+}
+
 /// 服务器选择的 ALPN 协议（未协商返回空串）。
 pub fn client_alpn(c: *mut Conn) -> str {
     if ((*c).alpn_len == 0) {
@@ -2362,6 +2375,7 @@ fn parse_alpn_from_ee(msg: *mut u8, mlen: usize) -> [16]u8 {
 struct CertCheck {
     host: i32
     time_ok: i32
+    eku_ok: i32
     seen: bool
 }
 
@@ -2460,7 +2474,7 @@ fn first_cert_range(msg: *mut u8, mlen: usize) -> CertRange {
 /// 结构：`certificate_request_context<0..255>` ‖ `CertificateEntry list<0..2^24-1>`，
 /// 每个 entry 为 `cert_data<1..2^24-1>` ‖ `extensions<0..2^16-1>`。
 fn check_certificate(msg: *mut u8, mlen: usize, host: str, now_secs: i64) -> CertCheck {
-    var res = CertCheck { host: -2, time_ok: -1, seen: false };
+    var res = CertCheck { host: -2, time_ok: -1, eku_ok: -1, seen: false };
     if (mlen < 4 + 4) {
         return res;
     }
@@ -2486,6 +2500,11 @@ fn check_certificate(msg: *mut u8, mlen: usize, host: str, now_secs: i64) -> Cer
     };
     res.seen = true;
     res.host = x509.x509_hostname_matches(cert_der, &mut cert, host);
+    if (x509.x509_allows_server_auth(cert_der, &mut cert)) {
+        res.eku_ok = 1;
+    } else {
+        res.eku_ok = 0;
+    }
     if (x509.x509_valid_at(&mut cert, now_secs)) {
         res.time_ok = 1;
     } else {

@@ -4185,6 +4185,9 @@ fn main() -> i32 {
     io.print("cert_chain=");
     io.print_int(tls13_client.client_cert_chain(&mut c) as i64);
     io.println("");
+    io.print("cert_eku=");
+    io.print_int(tls13_client.client_cert_eku_ok(&mut c) as i64);
+    io.println("");
     io.print("cert_verify=");
     io.print_int(tls13_client.client_cert_verify_ok(&mut c) as i64);
     io.println("");

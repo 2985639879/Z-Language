@@ -80,6 +80,7 @@ for it in 1 2 3; do
             && grep -q '^cert_seen=1$' "$TMP/c$it.out" \
             && grep -q '^cert_host=1$' "$TMP/c$it.out" \
             && grep -q '^cert_time=1$' "$TMP/c$it.out" \
+            && grep -q '^cert_eku=1$' "$TMP/c$it.out" \
             && grep -q '^alpn=http/1.1$' "$TMP/c$it.out" \
             && grep -q '^cert_verify=1$' "$TMP/c$it.out"; then
             run_ok=$((run_ok+1))
@@ -361,7 +362,53 @@ else
 fi
 kill "$SRV7_PID" 2>/dev/null
 
-# 10) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
+# 10) EKU：clientAuth-only 叶证书必须被严格模式拒绝；serverAuth 必须通过
+openssl ecparam -name prime256v1 -genkey -noout -out "$TMP/eku.key" 2>/dev/null
+openssl req -new -key "$TMP/eku.key" -subj "/CN=localhost" -out "$TMP/eku.csr" 2>/dev/null
+openssl x509 -req -in "$TMP/eku.csr" -CA "$TMP/rca.pem" -CAkey "$TMP/rca.key" -CAcreateserial \
+    -days 3 -out "$TMP/eku_cli.pem" \
+    -extfile <(printf "subjectAltName=DNS:localhost\nextendedKeyUsage=clientAuth\n") 2>/dev/null
+openssl x509 -req -in "$TMP/eku.csr" -CA "$TMP/rca.pem" -CAkey "$TMP/rca.key" -CAcreateserial \
+    -days 3 -out "$TMP/eku_srv.pem" \
+    -extfile <(printf "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n") 2>/dev/null
+run_eku() {  # $1=cert  $2=label
+    P=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+    openssl s_server -accept "$P" -cert "$1" -key "$TMP/eku.key" -tls1_3 -www -quiet \
+        >"$TMP/srv_eku.log" 2>&1 </dev/null &
+    EK_PID=$!
+    i=0
+    while [ $i -lt 40 ]; do
+        if python3 - "$P" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(); s.settimeout(0.3)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except Exception:
+    raise SystemExit(1)
+finally:
+    s.close()
+PY
+        then break; fi
+        i=$((i+1)); sleep 0.2
+    done
+    "$TMP/tlsclient" "$P" localhost strict "$TMP/rca.pem" >"$TMP/eku_$2.out" 2>&1
+    eval "eku_rc_$2=$?"
+    kill "$EK_PID" 2>/dev/null
+}
+run_eku "$TMP/eku_cli.pem" cli
+run_eku "$TMP/eku_srv.pem" srv
+if [ "$eku_rc_cli" -eq 1 ] && grep -q '^fail=5$' "$TMP/eku_cli.out"; then
+    ok "EKU: clientAuth-only leaf rejected by strict mode (exit 1, fail=5)"
+else
+    bad "EKU clientAuth rejection" "rc=$eku_rc_cli $(head -8 "$TMP/eku_cli.out")"
+fi
+if [ "$eku_rc_srv" -eq 0 ] && grep -q '^cert_eku=1$' "$TMP/eku_srv.out" && grep -q '^http_ok=HTTP/1.0 200' "$TMP/eku_srv.out"; then
+    ok "EKU: serverAuth leaf accepted (cert_eku=1, HTTP 200)"
+else
+    bad "EKU serverAuth accept" "rc=$eku_rc_srv $(head -8 "$TMP/eku_srv.out")"
+fi
+
+# 11) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
 python3 -c '
 import socket, sys, time
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
