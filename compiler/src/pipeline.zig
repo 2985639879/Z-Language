@@ -1256,7 +1256,10 @@ fn scanUnusedLocals(alloc: std.mem.Allocator, bag: *diag.DiagBag, m: *Module, b:
     for (b.stmts) |s| {
         switch (s.*) {
             .let_decl => |x| {
-                if (!isNameUsedMoreThanOnce(alloc, m.src.text, x.name)) {
+                // 以 '_' 开头的名字是「有意忽略」的约定（Z 没有  语句），
+                // 与 Rust/Go 一致：不报未使用。
+                const intentionally_ignored = x.name.len > 0 and x.name[0] == '_';
+                if (!intentionally_ignored and !isNameUsedMoreThanOnce(alloc, m.src.text, x.name)) {
                     bag.warnf("L0003", x.span, "unused local '{s}' (name never referenced)", .{x.name}) catch {};
                 }
                 if (x.init) |i| scanUnusedExpr(alloc, bag, m, i);
