@@ -280,7 +280,9 @@ fn builtinTakesTypeArg(name: []const u8) bool {
         std.mem.eql(u8, name, "@typeKind") or
         std.mem.eql(u8, name, "@typeName") or
         std.mem.eql(u8, name, "@fieldName") or
-        std.mem.eql(u8, name, "@variantName");
+        std.mem.eql(u8, name, "@variantName") or
+        std.mem.eql(u8, name, "@fieldTypeName") or
+        std.mem.eql(u8, name, "@fieldTypeKind");
 }
 
 /// True for expressions that end a statement/operand by themselves (block-like):

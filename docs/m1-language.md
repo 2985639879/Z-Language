@@ -27,8 +27,24 @@ fn main() -> i32 {
   `+ - * / %`、比较、`and`/`or` 短路、位运算/移位、`if` 表达式、`while`、嵌套块、块尾值。
 - **步数预算 100_000**，超限 E0511；不支持表达式（函数调用/字符串/指针/数组/unsafe/try 等）E0512；
   期望 float/str 上下文 E0202；结果仅标量（bool 或整数，默认 i64/期望整数类型）。
-- 限制（M4）：不能引用外层 const/变量、无 comptime 函数调用/反射/数组/代码生成、无
-  break/continue/return、i128 中间表示不模拟目标类型溢出。
+- 已支持（M3 系列）：外层 `const` 引用、纯标量 comptime 函数调用、整数数组（含 `while` 填表）、
+  反射内置（见下表）、越界/预算诊断。
+- 限制（M4）：无 comptime 生成类型/函数（codegen 级代码生成）、无 `break`/`continue`/`return`、
+  i128 中间表示不模拟目标类型溢出。
+
+### 5.3.1 编译期反射内置（comptime）
+
+| 内置 | 返回 | 说明 |
+|---|---|---|
+| `@sizeOf(T)` / `@alignOf(T)` | usize | 类型大小/对齐（保守 ABI 布局） |
+| `@fieldCount(T)` | usize | 结构体/class 字段数 |
+| `@typeKind(T)` | u8 | 0 整数 / 1 float / 2 bool / 3 char / 4 str / 5 结构体 / 6 枚举 / 7 数组 / 8 指针·函数 / 9 接口·dyn / 10 其它 |
+| `@typeName(T)` | str | 类型名文本 |
+| `@fieldName(T, i)` / `@variantName(T, i)` | str | 第 i 个字段名 / 枚举变体名 |
+| `@fieldTypeName(T, i)` | str | **第 i 个字段的类型名**（M3-69 新增） |
+| `@fieldTypeKind(T, i)` | u8 | **第 i 个字段的类型种类码**（与 `@typeKind` 同一套编码，M3-69 新增） |
+
+全部在 `comptime { ... }` 内求值；越界与非聚合类型会给出明确诊断（不静默返回 0）。
 
 ### 错误 payload（M3-11，RFC-0003）
 
@@ -952,7 +968,7 @@ fn main() -> !void {
 
 | 能力 | 现状 |
 |---|---|
-| `comptime` 块/反射/编译期预算 | 未实现（`comptime N` 值参数已支持，§4.5.4） |
+| `comptime` 块/反射/编译期预算 | **已实现**：`comptime { ... }` 块（标量/字符串/整数数组）、反射内置 `@sizeOf/@alignOf/@fieldCount/@typeKind/@typeName/@fieldName/@variantName/@fieldTypeName/@fieldTypeKind`、步数预算 E0511；`comptime N` 值参数见 §4.5.4 |
 | interface 方法自身类型参数、关联类型、泛型 impl 约束求解 | 未实现（E0500，M3） |
 | 闭包/函数值捕获、函数值作类型实参 | 未实现（命名函数指针已支持） |
 | 错误 payload（`E!T` 的具名 payload） | 未实现（RFC-0003） |

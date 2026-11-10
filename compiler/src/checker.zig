@@ -3889,7 +3889,8 @@ const Checker = struct {
         if (!std.mem.eql(u8, name, "sizeOf") and !std.mem.eql(u8, name, "alignOf") and
             !std.mem.eql(u8, name, "fieldCount") and !std.mem.eql(u8, name, "typeKind") and
             !std.mem.eql(u8, name, "typeName") and !std.mem.eql(u8, name, "fieldName") and
-            !std.mem.eql(u8, name, "variantName"))
+            !std.mem.eql(u8, name, "variantName") and !std.mem.eql(u8, name, "fieldTypeName") and
+            !std.mem.eql(u8, name, "fieldTypeKind"))
         {
             try self.ctUnsupported(ast.exprSpan(e), "builtin is not supported in comptime blocks");
             return error.CtAbort;
@@ -3967,6 +3968,44 @@ const Checker = struct {
                     return error.CtAbort;
                 },
             }
+        }
+        if (std.mem.eql(u8, name, "fieldTypeName") or std.mem.eql(u8, name, "fieldTypeKind")) {
+            const want_name = std.mem.eql(u8, name, "fieldTypeName");
+            if (x.args.len != 1) {
+                try self.ctUnsupported(ast.exprSpan(e), if (want_name) "@fieldTypeName requires an integer index argument" else "@fieldTypeKind requires an integer index argument");
+                return error.CtAbort;
+            }
+            const idx_v2 = try self.ctEvalExpr(env, x.args[0]);
+            if (idx_v2 != .int or idx_v2.int < 0) {
+                try self.ctUnsupported(ast.exprSpan(e), "reflection index must be a non-negative integer constant");
+                return error.CtAbort;
+            }
+            const idx2: usize = @intCast(idx_v2.int);
+            const ty2 = self.ctx.get(t);
+            const tn2 = switch (ty2) {
+                .named => |tn| tn,
+                else => {
+                    try self.ctUnsupported(ast.exprSpan(e), "field type reflection requires a struct, union or class type");
+                    return error.CtAbort;
+                },
+            };
+            const ai2 = self.prog.aggregates.get(tn2) orelse {
+                try self.ctUnsupported(ast.exprSpan(e), "field type reflection requires a struct, union or class type");
+                return error.CtAbort;
+            };
+            if (idx2 >= ai2.fields.len) {
+                try self.ctUnsupported(ast.exprSpan(e), "field type reflection index is out of bounds");
+                return error.CtAbort;
+            }
+            const ftid = ai2.fields[idx2].ty;
+            if (ftid == types.unknown_type) {
+                try self.ctUnsupported(ast.exprSpan(e), "field type could not be resolved");
+                return error.CtAbort;
+            }
+            if (want_name) {
+                return .{ .str = try self.alloc.dupe(u8, self.describe(ftid)) };
+            }
+            return .{ .int = @intCast(self.typeKindCode(ftid)) };
         }
         const layout = self.typeLayout(t, 0) orelse {
             try self.ctUnsupported(ast.exprSpan(e), "type layout is not supported (void/optional/error-union/interface/unknown)");

@@ -93,6 +93,7 @@
 | [0080](rfc-0080-all-sans-constrained.md) | NameConstraints 全部 SAN | 已实现 | M3-66 |
 | [0081](rfc-0081-close-notify-connection-api.md) | close_notify + 连接 API | 已实现 | M3-67 |
 | [0082](rfc-0082-tls-probe-example.md) | TLS 探测示例 | 已实现 | M3-68 |
+| [0083](rfc-0083-field-type-reflection.md) | 字段类型反射 | 已实现 | M3-69 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。
