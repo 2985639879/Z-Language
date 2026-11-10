@@ -8123,6 +8123,17 @@ const Self = struct {
                     try w.print("  {{ {s} z_rc = {s}(); if (z_rc.err != 0u) {{ zrt_uncaught_error(z_rc.err); return 1; }} }}\n", .{ rc, main_fn.c_name });
                 }
             },
+            .int => {
+                // M3-48: `fn main() -> i32` 的返回值作为进程退出码（§16 CLI 约定）。
+                try w.print("  int z_main_rc = (int){s}();\n", .{main_fn.c_name});
+                try w.writeAll("  zrt_flush();\n  return z_main_rc;\n}\n");
+                return;
+            },
+            .bool_ => {
+                try w.print("  bool z_main_rc = {s}();\n", .{main_fn.c_name});
+                try w.writeAll("  zrt_flush();\n  return z_main_rc ? 0 : 1;\n}\n");
+                return;
+            },
             else => try w.print("  (void){s}();\n", .{main_fn.c_name}),
         }
         try w.writeAll("  zrt_flush();\n  return 0;\n}\n");

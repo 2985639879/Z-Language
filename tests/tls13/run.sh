@@ -1,0 +1,116 @@
+#!/bin/sh
+# M3-48：TLS 1.3 客户端 ↔ openssl s_server 真实互操作（§18.2）。
+#
+#   sh tests/tls13/run.sh
+#
+# 生成一次性 ECDSA P-256 自签证书 → 启动 `openssl s_server -tls1_3 -www` →
+# 用 Z 客户端完成握手 + 发送 HTTP/1.0 GET + 解密响应，断言 `HTTP/1.0 200`。
+# 同时验证：非 TLS 端点的握手被拒绝（协议错误退出）。
+set -u
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd) || exit 2
+cd "$ROOT" || exit 2
+Z="$ROOT/z"
+if ! command -v openssl >/dev/null 2>&1; then
+    echo "tls13 tests: BLOCKED (openssl not found; refusing to fake results)"
+    exit 2
+fi
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/z-tls13.XXXXXX") || exit 2
+cleanup() {
+    [ -n "${SRV_PID:-}" ] && kill "$SRV_PID" 2>/dev/null
+    rm -rf "$TMP"
+}
+trap cleanup EXIT HUP INT TERM
+
+pass=0; fail=0
+ok() { pass=$((pass+1)); echo "ok   $1"; }
+bad() { fail=$((fail+1)); echo "FAIL $1"; shift; [ $# -ge 1 ] && printf '%s\n' "$*" | sed 's/^/     /' | tail -12; }
+
+# 构建客户端
+if ! "$Z" build tests/tls13/client.z -o "$TMP/tlsclient" >"$TMP/build.log" 2>&1; then
+    bad "build tls13 client" "$(cat "$TMP/build.log")"
+    echo; echo "tls13 tests: $pass passed, $fail failed"; exit 1
+fi
+ok "build tls13 client"
+
+# 生成证书
+openssl ecparam -name prime256v1 -genkey -noout -out "$TMP/k.pem" 2>/dev/null || bad "ecparam"
+openssl req -new -x509 -key "$TMP/k.pem" -subj "/CN=localhost" -days 2 -out "$TMP/c.pem" 2>/dev/null || bad "self-signed cert"
+
+# 找一个空闲端口
+PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+[ -n "$PORT" ] || { bad "pick port"; PORT=18443; }
+
+# 启动 s_server（TLS 1.3 only）
+openssl s_server -accept "$PORT" -cert "$TMP/c.pem" -key "$TMP/k.pem" -tls1_3 -www -quiet >"$TMP/srv.log" 2>&1 </dev/null &
+SRV_PID=$!
+i=0
+while [ $i -lt 40 ]; do
+    if python3 - "$PORT" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket()
+s.settimeout(0.3)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+    print("up")
+except Exception:
+    raise SystemExit(1)
+finally:
+    s.close()
+PY
+    then break; fi
+    i=$((i+1)); sleep 0.2
+done
+
+# 1) 三次握手 + HTTP GET（AES-128-GCM 与 ChaCha 各一由服务器决定，这里断言成功即可）
+run_ok=0
+for it in 1 2 3; do
+    if "$TMP/tlsclient" "$PORT" >"$TMP/c$it.out" 2>"$TMP/c$it.err"; then
+        if grep -q '^http_ok=HTTP/1.0 200' "$TMP/c$it.out" && grep -q '^cipher=4865$\|^cipher=4867$' "$TMP/c$it.out"; then
+            run_ok=$((run_ok+1))
+        fi
+    fi
+done
+if [ "$run_ok" -eq 3 ]; then
+    ok "3x TLS 1.3 handshake + HTTP/1.0 200 (cipher=$(sed -n 's/^cipher=//p' "$TMP/c1.out"))"
+else
+    bad "TLS 1.3 handshake/HTTP" "$(cat "$TMP/c1.out" "$TMP/c1.err" 2>/dev/null | head -20)"
+fi
+
+# 2) 输出稳定性（3 次首行一致）
+if [ -f "$TMP/c1.out" ] && cmp -s "$TMP/c1.out" "$TMP/c2.out" && cmp -s "$TMP/c2.out" "$TMP/c3.out"; then
+    ok "3x identical client output"
+else
+    bad "client output stability" "$(diff -u "$TMP/c1.out" "$TMP/c2.out" 2>/dev/null | head -10)"
+fi
+
+# 3) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
+python3 -c '
+import socket, sys, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0)); s.listen(4)
+print(s.getsockname()[1], flush=True)
+c, _ = s.accept()
+time.sleep(1.2)
+c.close(); s.close()
+' > "$TMP/plainport" 2>/dev/null &
+PLAIN_PID=$!
+i=0
+while [ ! -s "$TMP/plainport" ] && [ $i -lt 30 ]; do i=$((i+1)); sleep 0.1; done
+PLAIN_PORT=$(head -1 "$TMP/plainport" 2>/dev/null)
+if [ -n "$PLAIN_PORT" ]; then
+    "$TMP/tlsclient" "$PLAIN_PORT" >"$TMP/plain.out" 2>&1
+    plain_rc=$?
+    if [ "$plain_rc" -eq 1 ] && grep -q '^fail=' "$TMP/plain.out"; then
+        ok "non-TLS peer -> handshake failure (exit 1, $(cat "$TMP/plain.out"))"
+    else
+        bad "non-TLS peer" "rc=$plain_rc out=$(cat "$TMP/plain.out" | head -5)"
+    fi
+    kill "$PLAIN_PID" 2>/dev/null
+else
+    bad "non-TLS peer setup"
+fi
+
+echo
+echo "tls13 tests: $pass passed, $fail failed"
+[ "$fail" -eq 0 ] || exit 1
+exit 0

@@ -1982,6 +1982,10 @@ const Parser = struct {
     fn parsePostfix(self: *Parser) ParseError!*ast.Expr {
         var e = try self.parsePrimary();
         while (true) {
+            // Block-like expressions are self-contained: a following `(`/`[`/`.`
+            // starts a new statement, not a call/index/field on the block value.
+            // (e.g. `if (c) { }\n(*p).x = 1;` must be two statements.)
+            if (isBlockLikeExpr(e)) break;
             self.skipNl();
             switch (self.cur().tag) {
                 .dot_question => {
@@ -2119,6 +2123,9 @@ const Parser = struct {
         });
     }
 
+    /// Block-like expressions terminate their statement (RFC-0001): once one of them is
+    /// produced the binary loops stop, so a statement like `*(p + 0) = v;` following an
+    /// `if (c) { }` cannot be swallowed into the previous expression.
     fn parsePrimary(self: *Parser) ParseError!*ast.Expr {
         self.skipNl();
         const t = self.cur();
