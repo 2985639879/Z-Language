@@ -76,13 +76,14 @@ for it in 1 2 3; do
             && grep -q '^cert_seen=1$' "$TMP/c$it.out" \
             && grep -q '^cert_host=1$' "$TMP/c$it.out" \
             && grep -q '^cert_time=1$' "$TMP/c$it.out" \
-            && grep -q '^alpn=http/1.1$' "$TMP/c$it.out"; then
+            && grep -q '^alpn=http/1.1$' "$TMP/c$it.out" \
+            && grep -q '^cert_verify=1$' "$TMP/c$it.out"; then
             run_ok=$((run_ok+1))
         fi
     fi
 done
 if [ "$run_ok" -eq 3 ]; then
-    ok "3x TLS 1.3 handshake + HTTP/1.0 200 + cert SAN/validity + ALPN http/1.1 (cipher=$(sed -n 's/^cipher=//p' "$TMP/c1.out"))"
+    ok "3x TLS 1.3 handshake + HTTP/1.0 200 + SAN/validity + CertificateVerify(ECDSA P-256) + ALPN (cipher=$(sed -n 's/^cipher=//p' "$TMP/c1.out"))"
 else
     bad "TLS 1.3 handshake/HTTP" "$(cat "$TMP/c1.out" "$TMP/c1.err" 2>/dev/null | head -20)"
 fi

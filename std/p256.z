@@ -1,0 +1,1231 @@
+#![unsafe]
+
+//! Z M3-52 标准库：NIST P-256（secp256r1）ECDSA 验签（FIPS 186-4 / SEC1）。
+//!
+//! 用于验证 X.509 证书签名与 TLS 1.3 `ecdsa_secp256r1_sha256` 的 CertificateVerify。
+//!
+//! 实现要点（Z 无 u128 且无类型别名/匿名结构体字面量）：
+//! * 大整数固定 8×u32 limb（256 bit）小端，直接用 `[8]u32`；
+//! * 模乘：8×8 limb 乘积（16 limb）→ **二进制长除法**约简（逐位 shift + 条件减），
+//!   实现简单、正确性易逐层验证；
+//! * 点运算用 Jacobian 坐标；标量乘为 double-and-add；
+//! * 逆元用费马小定理（p、n 均为素数）。
+//!
+//! 限制：仅 P-256 + SHA-256；标量乘非恒定时间（侧信道防护依赖调用场景）；
+//! 不支持 RSA / secp384r1。
+
+import std.crypto;
+import std.obs_rt;
+
+fn zero() -> [8]u32 {
+    return [8]u32{ 0, 0, 0, 0, 0, 0, 0, 0 };
+}
+
+fn one() -> [8]u32 {
+    return [8]u32{ 1, 0, 0, 0, 0, 0, 0, 0 };
+}
+
+/// 32 字节大端 → 8 limb。
+fn from_be(buf: *mut u8) -> [8]u32 {
+    var r = zero();
+    var i: usize = 0;
+    while (i < 8) {
+        let b = 4 * i;
+        let b0: u32 = (*(buf + b)) as u32;
+        let b1: u32 = (*(buf + b + 1)) as u32;
+        let b2: u32 = (*(buf + b + 2)) as u32;
+        let b3: u32 = (*(buf + b + 3)) as u32;
+        r[7 - i] = (b0 << 24) |(b1 << 16)| (b2 << 8) |b3;
+        i += 1;
+    }
+    return r;
+}
+
+/// 8 limb → 32 字节大端。
+fn to_be(a: [8]u32, out: *mut u8) -> void {
+    var i: usize = 0;
+    while (i < 8) {
+        let w = a[7 - i];
+        let b = 4 * i;
+        * (out + b) = ((w >> 24) & 0xFF) as u8;
+        * (out + b + 1) = ((w >> 16) & 0xFF) as u8;
+        * (out + b + 2) = ((w >> 8) & 0xFF) as u8;
+        * (out + b + 3) = (w & 0xFF) as u8;
+        i += 1;
+    }
+}
+
+pub fn u256_cmp(a: [8]u32, b: [8]u32) -> i32 {
+    var i: usize = 8;
+    while (i > 0) {
+        i -= 1;
+        if (a[i] < b[i]) {
+            return -1;
+        }
+        if (a[i] > b[i]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+fn is_zero256(a: [8]u32) -> bool {
+    var i: usize = 0;
+    while (i < 8) {
+        if (a[i] != 0) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// 加法结果（和 + 进位）。
+struct AddRes {
+    v: [8]u32
+    carry: u32
+}
+
+/// 减法结果（差 + 借位）。
+struct SubRes {
+    v: [8]u32
+    borrow: u32
+}
+
+fn add_raw(a: [8]u32, b: [8]u32) -> AddRes {
+    var r = zero();
+    var carry: u64 = 0;
+    var i: usize = 0;
+    while (i < 8) {
+        let s: u64 = ((a[i]) as u64) + ((b[i]) as u64) + carry;
+        r[i] = (s & 0xFFFFFFFF) as u32;
+        carry = s >> 32;
+        i += 1;
+    }
+    return AddRes { v: r, carry: carry as u32 };
+}
+
+pub fn p256_sub_raw(a: [8]u32, b: [8]u32) -> SubRes {
+    var r = zero();
+    var borrow: u64 = 0;
+    var i: usize = 0;
+    while (i < 8) {
+        let ai: u64 = a[i] as u64;
+        let bi: u64 = b[i] as u64;
+        let sub: u64 = bi + borrow;
+        if (ai < sub) {
+            r[i] = ((ai + 4294967296) - sub) as u32;
+            borrow = 1;
+        } else {
+            r[i] = (ai - sub) as u32;
+            borrow = 0;
+        }
+        i += 1;
+    }
+    return SubRes { v: r, borrow: borrow as u32 };
+}
+
+fn add_mod(a: [8]u32, b: [8]u32, m: [8]u32) -> [8]u32 {
+    let s = add_raw(a, b);
+    var r = s.v;
+    if (s.carry != 0) {
+        let d = p256_sub_raw(r, m);
+        return d.v;
+    }
+    if (u256_cmp(r, m) >= 0) {
+        let d = p256_sub_raw(r, m);
+        return d.v;
+    }
+    return r;
+}
+
+fn sub_mod(a: [8]u32, b: [8]u32, m: [8]u32) -> [8]u32 {
+    let d = p256_sub_raw(a, b);
+    if (d.borrow != 0) {
+        let s = add_raw(d.v, m);
+        return s.v;
+    }
+    return d.v;
+}
+
+/// 512 bit（16 limb）模 `m` 约简：逐位「加倍取模 + 加位取模」。
+///
+/// 只用已验证的 `add_mod`（避免手写移位/进位处理出错），代价是每 bit 两次 8 limb 加法：
+/// 每次模乘约 1024 次加法，握手只做数千次模乘，性能可接受。
+fn reduce512(x: [16]u32, m: [8]u32) -> [8]u32 {
+    var r = zero();
+    var onev = zero();
+    onev[0] = 1;
+    var bit: usize = 512;
+    while (bit > 0) {
+        bit -= 1;
+        r = add_mod(r, r, m);
+        let word = x[bit / 32];
+        let sh: u32 = (bit % 32) as u32;
+        let b: u32 = (word >> sh) & 1;
+        if (b == 1) {
+            r = add_mod(r, onev, m);
+        }
+    }
+    return r;
+}
+
+/// 8×8 → 16 limb 乘积。
+pub fn p256_mul_wide(a: [8]u32, b: [8]u32) -> [16]u32 {
+    var acc: [16]u64 = [16]u64{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var i: usize = 0;
+    while (i < 8) {
+        let ai = a[i] as u64;
+        var carry: u64 = 0;
+        var j: usize = 0;
+        while (j < 8) {
+            let t = acc[i + j] + ai * (b[j] as u64) + carry;
+            acc[i + j] = t & 0xFFFFFFFF;
+            carry = t >> 32;
+            j += 1;
+        }
+        var k = i + 8;
+        while (carry != 0 and k < 16) {
+            let t = acc[k] + carry;
+            acc[k] = t & 0xFFFFFFFF;
+            carry = t >> 32;
+            k += 1;
+        }
+        i += 1;
+    }
+    var out: [16]u32 = [16]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    i = 0;
+    while (i < 16) {
+        out[i] = acc[i] as u32;
+        i += 1;
+    }
+    return out;
+}
+
+fn wide_of(a: [8]u32) -> [16]u32 {
+    var w: [16]u32 = [16]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var i: usize = 0;
+    while (i < 8) {
+        w[i] = a[i];
+        i += 1;
+    }
+    return w;
+}
+
+pub fn p256_mul_mod(a: [8]u32, b: [8]u32, m: [8]u32) -> [8]u32 {
+    return reduce512(p256_mul_wide(a, b), m);
+}
+
+pub fn p256_pow_mod(base: [8]u32, exp: [8]u32, m: [8]u32) -> [8]u32 {
+    var r = one();
+    var bit: usize = 256;
+    while (bit > 0) {
+        bit -= 1;
+        r = p256_mul_mod(r, r, m);
+        let word = exp[bit / 32];
+        let sh: u32 = (bit % 32) as u32;
+        let b: u32 = (word >> sh) & 1;
+        if (b == 1) {
+            r = p256_mul_mod(r, base, m);
+        }
+    }
+    return r;
+}
+
+pub fn p256_inv_mod(a: [8]u32, m: [8]u32) -> [8]u32 {
+    var two = zero();
+    two[0] = 2;
+    let e = p256_sub_raw(m, two).v;
+    return p256_pow_mod(a, e, m);
+}
+
+// ---------------------------------------------------------------------------
+// 曲线参数
+// ---------------------------------------------------------------------------
+
+pub fn p256_p() -> [8]u32 {
+    return [8]u32{
+        0xFFFFFFFF,
+        0xFFFFFFFF,
+        0xFFFFFFFF,
+        0x00000000,
+        0x00000000,
+        0x00000000,
+        0x00000001,
+        0xFFFFFFFF
+    };
+}
+
+pub fn p256_n() -> [8]u32 {
+    return [8]u32{
+        0xFC632551,
+        0xF3B9CAC2,
+        0xA7179E84,
+        0xBCE6FAAD,
+        0xFFFFFFFF,
+        0xFFFFFFFF,
+        0x00000000,
+        0xFFFFFFFF
+    };
+}
+
+fn p_b() -> [8]u32 {
+    return [8]u32{
+        0x27D2604B,
+        0x3BCE3C3E,
+        0xCC53B0F6,
+        0x651D06B0,
+        0x769886BC,
+        0xB3EBBD55,
+        0xAA3A93E7,
+        0x5AC635D8
+    };
+}
+
+pub fn p256_gx() -> [8]u32 {
+    return [8]u32{
+        0xD898C296,
+        0xF4A13945,
+        0x2DEB33A0,
+        0x77037D81,
+        0x63A440F2,
+        0xF8BCE6E5,
+        0xE12C4247,
+        0x6B17D1F2
+    };
+}
+
+pub fn p256_gy() -> [8]u32 {
+    return [8]u32{
+        0x37BF51F5,
+        0xCBB64068,
+        0x6B315ECE,
+        0x2BCE3357,
+        0x7C0F9E16,
+        0x8EE7EB4A,
+        0xFE1A7F9B,
+        0x4FE342E2
+    };
+}
+
+pub fn fp_add(a: [8]u32, b: [8]u32) -> [8]u32 {
+    return add_mod(a, b, p256_p());
+}
+
+pub fn fp_sub(a: [8]u32, b: [8]u32) -> [8]u32 {
+    return sub_mod(a, b, p256_p());
+}
+
+pub fn fp_mul(a: [8]u32, b: [8]u32) -> [8]u32 {
+    return p256_mul_mod(a, b, p256_p());
+}
+
+fn fp_inv(a: [8]u32) -> [8]u32 {
+    return p256_inv_mod(a, p256_p());
+}
+
+// ---------------------------------------------------------------------------
+// 点运算（Jacobian）
+// ---------------------------------------------------------------------------
+
+pub struct Point {
+    x: [8]u32
+    y: [8]u32
+    z: [8]u32
+}
+
+/// 仿射点（含"是否有效"标记，用于返回值）。
+struct AffPoint {
+    x: [8]u32
+    y: [8]u32
+    ok: bool
+}
+
+fn pt_inf() -> Point {
+    return Point { x: zero(), y: zero(), z: zero() };
+}
+
+fn pt_affine(x: [8]u32, y: [8]u32) -> Point {
+    return Point { x: x, y: y, z: one() };
+}
+
+fn pt_double(p: Point) -> Point {
+    if (is_zero256(p.z)) {
+        return pt_inf();
+    }
+    let delta = fp_mul(p.z, p.z); // Z^2
+    let gamma = fp_mul(p.y, p.y); // Y^2
+    let beta = fp_mul(p.x, gamma); // X*Y^2
+    let t1 = fp_sub(p.x, delta);
+    let t2 = fp_add(p.x, delta);
+    let prod = fp_mul(t1, t2); // (X-delta)*(X+delta)
+    let p2 = fp_add(prod, prod);
+    let alpha = fp_add(p2, prod); // 3*(X-delta)*(X+delta)
+    let alpha2 = fp_mul(alpha, alpha);
+    let b2 = fp_add(beta, beta);
+    let b4 = fp_add(b2, b2);
+    let b8 = fp_add(b4, b4);
+    let x3 = fp_sub(alpha2, b8);
+    let yz = fp_add(p.y, p.z);
+    let z3 = fp_sub(fp_sub(fp_mul(yz, yz), gamma), delta);
+    let g2 = fp_mul(gamma, gamma); // gamma^2
+    let g4 = fp_add(g2, g2); // 2*gamma^2
+    let g8 = fp_add(g4, g4); // 4*gamma^2
+    let g16 = fp_add(g8, g8); // 8*gamma^2
+    let y3 = fp_sub(fp_mul(alpha, fp_sub(b4, x3)), g16);
+    return Point { x: x3, y: y3, z: z3 };
+}
+
+fn pt_add(p: Point, q: Point) -> Point {
+    if (is_zero256(p.z)) {
+        return q;
+    }
+    if (is_zero256(q.z)) {
+        return p;
+    }
+    let z1z1 = fp_mul(p.z, p.z);
+    let z2z2 = fp_mul(q.z, q.z);
+    let u1 = fp_mul(p.x, z2z2);
+    let u2 = fp_mul(q.x, z1z1);
+    let s1 = fp_mul(fp_mul(p.y, q.z), z2z2);
+    let s2 = fp_mul(fp_mul(q.y, p.z), z1z1);
+    if (u256_cmp(u1, u2) == 0) {
+        if (u256_cmp(s1, s2) == 0) {
+            return pt_double(p);
+        }
+        return pt_inf();
+    }
+    let h = fp_sub(u2, u1);
+    let r = fp_sub(s2, s1);
+    let h2 = fp_mul(h, h);
+    let h3 = fp_mul(h2, h);
+    let u1h2 = fp_mul(u1, h2);
+    let two_u1h2 = fp_add(u1h2, u1h2);
+    let x3 = fp_sub(fp_sub(fp_mul(r, r), h3), two_u1h2);
+    let y3 = fp_sub(fp_mul(r, fp_sub(u1h2, x3)), fp_mul(s1, h3));
+    let z3 = fp_mul(fp_mul(p.z, q.z), h);
+    return Point { x: x3, y: y3, z: z3 };
+}
+
+fn pt_to_affine(p: Point) -> AffPoint {
+    if (is_zero256(p.z)) {
+        return AffPoint { x: zero(), y: zero(), ok: false };
+    }
+    let zi = fp_inv(p.z);
+    let zi2 = fp_mul(zi, zi);
+    let zi3 = fp_mul(zi2, zi);
+    return AffPoint { x: fp_mul(p.x, zi2), y: fp_mul(p.y, zi3), ok: true };
+}
+
+fn pt_mul(k: [8]u32, p: Point) -> Point {
+    var r = pt_inf();
+    var bit: usize = 256;
+    while (bit > 0) {
+        bit -= 1;
+        r = pt_double(r);
+        let word = k[bit / 32];
+        let sh: u32 = (bit % 32) as u32;
+        let b: u32 = (word >> sh) & 1;
+        if (b == 1) {
+            r = pt_add(r, p);
+        }
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// ECDSA 验签（FIPS 186-4 §6.4.2）
+// ---------------------------------------------------------------------------
+
+/// 验证 P-256 ECDSA 签名。
+///
+/// `pub_x`/`pub_y`：公钥仿射坐标（各 32 字节大端）；
+/// `digest`：SHA-256 摘要（32 字节）；
+/// `r_bytes`/`s_bytes`：签名值（各 32 字节大端）。
+pub fn p256_ecdsa_verify(pub_x: *mut u8, pub_y: *mut u8, digest: *mut u8, r_bytes: *mut u8,
+    s_bytes: *mut u8,) -> bool {
+    let n = p256_n();
+    let qx = from_be(pub_x);
+    let qy = from_be(pub_y);
+    let r = from_be(r_bytes);
+    let s = from_be(s_bytes);
+    if (is_zero256(r) or is_zero256(s)) {
+        return false;
+    }
+    if (u256_cmp(r, n) >= 0 or u256_cmp(s, n) >= 0) {
+        return false;
+    }
+    // 公钥必须在曲线上：y^2 == x^3 - 3x + b (mod p)
+    let y2 = fp_mul(qy, qy);
+    let x2 = fp_mul(qx, qx);
+    let x3 = fp_mul(x2, qx);
+    let three_x = fp_add(fp_add(qx, qx), qx);
+    let rhs = fp_add(fp_sub(x3, three_x), p_b());
+    if (u256_cmp(y2, rhs) != 0) {
+        return false;
+    }
+    let e = from_be(digest);
+    let w = p256_inv_mod(s, n);
+    let u1 = p256_mul_mod(e, w, n);
+    let u2 = p256_mul_mod(r, w, n);
+    let g = pt_affine(p256_gx(), p256_gy());
+    let q = pt_affine(qx, qy);
+    let p1 = pt_mul(u1, g);
+    let p2 = pt_mul(u2, q);
+    let sum = pt_add(p1, p2);
+    let aff = pt_to_affine(sum);
+    if (aff.ok == false) {
+        return false;
+    }
+    let xr = reduce512(wide_of(aff.x), n);
+    return u256_cmp(xr, r) == 0;
+}
+
+/// 基点标量乘（测试/密钥交换用）：输出仿射 x/y（各 32 字节大端）。
+pub fn p256_mul_base(k: *mut u8, out_x: *mut u8, out_y: *mut u8) -> bool {
+    let kk = from_be(k);
+    let g = pt_affine(p256_gx(), p256_gy());
+    let p = pt_mul(kk, g);
+    let aff = pt_to_affine(p);
+    if (aff.ok == false) {
+        return false;
+    }
+    to_be(aff.x, out_x);
+    to_be(aff.y, out_y);
+    return true;
+}
+
+/// 任意点标量乘：输出仿射 x/y（各 32 字节大端）。
+pub fn p256_mul_point(k: *mut u8, px: *mut u8, py: *mut u8, out_x: *mut u8, out_y: *mut u8,) -> bool {
+    let kk = from_be(k);
+    let p = pt_affine(from_be(px), from_be(py));
+    let r = pt_mul(kk, p);
+    let aff = pt_to_affine(r);
+    if (aff.ok == false) {
+        return false;
+    }
+    to_be(aff.x, out_x);
+    to_be(aff.y, out_y);
+    return true;
+}
+
+/// 便捷入口：把大整数转回 32 字节（供测试/上层使用）。
+pub fn p256_encode(a: [8]u32, out: *mut u8) -> void {
+    to_be(a, out);
+}
+
+// ---------------------------------------------------------------------------
+// 自测（M3-52）：曲线算术与 ECDSA 验签
+// ---------------------------------------------------------------------------
+
+error P256TestError {
+    assertion_failed
+}
+
+#[test]
+fn p256_test_two_g() -> P256TestError!void {
+    // 2G（NIST P-256 已知向量）
+    var two: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2
+    };
+    var x: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var y: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    if (p256_mul_base((&mut two[0]) as *mut u8, (&mut x[0]) as *mut u8, (&mut y[0]) as *mut u8)
+        == false) {
+        return error.assertion_failed;
+    }
+    let ex: [32]u8 = [32]u8{
+        124,
+        242,
+        123,
+        24,
+        141,
+        3,
+        79,
+        126,
+        138,
+        82,
+        56,
+        3,
+        4,
+        181,
+        26,
+        195,
+        192,
+        137,
+        105,
+        226,
+        119,
+        242,
+        27,
+        53,
+        166,
+        11,
+        72,
+        252,
+        71,
+        102,
+        153,
+        120
+    };
+    let ey: [32]u8 = [32]u8{
+        7,
+        119,
+        85,
+        16,
+        219,
+        142,
+        208,
+        64,
+        41,
+        61,
+        154,
+        198,
+        159,
+        116,
+        48,
+        219,
+        186,
+        125,
+        173,
+        230,
+        60,
+        233,
+        130,
+        41,
+        158,
+        4,
+        183,
+        157,
+        34,
+        120,
+        115,
+        209
+    };
+    var i: usize = 0;
+    while (i < 32) {
+        if (x[i] != ex[i] or y[i] != ey[i]) {
+            return error.assertion_failed;
+        }
+        i += 1;
+    }
+    return;
+}
+
+#[test]
+fn p256_test_scalar_mul_12345() -> P256TestError!void {
+    var kk: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x30,
+        0x39
+    };
+    var x: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var y: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    if (p256_mul_base((&mut kk[0]) as *mut u8, (&mut x[0]) as *mut u8, (&mut y[0]) as *mut u8)
+        == false) {
+        return error.assertion_failed;
+    }
+    let ex: [32]u8 = [32]u8{
+        38,
+        239,
+        206,
+        189,
+        14,
+        233,
+        227,
+        74,
+        102,
+        145,
+        135,
+        225,
+        139,
+        58,
+        145,
+        34,
+        178,
+        247,
+        51,
+        148,
+        91,
+        100,
+        156,
+        201,
+        249,
+        249,
+        33,
+        233,
+        249,
+        218,
+        216,
+        18
+    };
+    let ey: [32]u8 = [32]u8{
+        144,
+        35,
+        139,
+        222,
+        156,
+        199,
+        187,
+        51,
+        13,
+        21,
+        12,
+        103,
+        112,
+        77,
+        210,
+        90,
+        231,
+        5,
+        82,
+        5,
+        116,
+        75,
+        111,
+        49,
+        191,
+        64,
+        112,
+        116,
+        88,
+        114,
+        208,
+        230
+    };
+    var i: usize = 0;
+    while (i < 32) {
+        if (x[i] != ex[i] or y[i] != ey[i]) {
+            return error.assertion_failed;
+        }
+        i += 1;
+    }
+    return;
+}
+
+#[test]
+fn p256_test_reject_bad_signature() -> P256TestError!void {
+    // r/s 为 0 或 >= n 时必须拒绝；公钥不在曲线上也必须拒绝
+    var z32: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var one32: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1
+    };
+    var gx: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var gy: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    p256_encode(p256_gx(), (&mut gx[0]) as *mut u8);
+    p256_encode(p256_gy(), (&mut gy[0]) as *mut u8);
+    // r=0 → false
+    var r0: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var s1: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1
+    };
+    var dg: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1
+    };
+    if (p256_ecdsa_verify((&mut gx[0]) as *mut u8, (&mut gy[0]) as *mut u8, (&mut dg[0]) as *mut u8, (
+        &mut r0[0]) as *mut u8, (&mut s1[0]) as *mut u8)) {
+        return error.assertion_failed;
+    }
+    // s=0 → false
+    if (p256_ecdsa_verify((&mut gx[0]) as *mut u8, (&mut gy[0]) as *mut u8, (&mut dg[0]) as *mut u8, (
+        &mut s1[0]) as *mut u8, (&mut r0[0]) as *mut u8)) {
+        return error.assertion_failed;
+    }
+    // 公钥不在曲线上（y+1）→ false
+    var gy_bad: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var i: usize = 0;
+    while (i < 32) {
+        gy_bad[i] = gy[i];
+        i += 1;
+    }
+    gy_bad[31] = gy_bad[31] ^ 1;
+    var s2: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1
+    };
+    if (p256_ecdsa_verify((&mut gx[0]) as *mut u8, (&mut gy_bad[0]) as *mut u8, (&mut dg[0]) as
+        *mut u8, (&mut s1[0]) as *mut u8, (&mut s2[0]) as *mut u8)) {
+        return error.assertion_failed;
+    }
+    return;
+}

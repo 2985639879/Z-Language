@@ -3384,3 +3384,114 @@ fn x509_test_signature_ranges() -> X509TestError!void {
     }
     return;
 }
+
+// ---------------------------------------------------------------------------
+// ECDSA 签名拆分（DER：SEQUENCE{ INTEGER r, INTEGER s }，M3-52）
+// ---------------------------------------------------------------------------
+
+/// ECDSA 签名分量（各 32 字节大端，左侧补零）。
+pub struct EcdsaSig {
+    r: [32]u8
+    s: [32]u8
+    ok: bool
+}
+
+fn ecdsa_zero32() -> [32]u8 {
+    return [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+}
+
+/// 把 32 字节大端整数拷进固定 32 字节（左侧补零 / 去掉 INTEGER 的前导 0）。
+fn ecdsa_copy_int(dst: *mut u8, src: *mut u8, n: usize) -> bool {
+    if (n > 32) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < 32) {
+        *(dst + i) = 0;
+        i += 1;
+    }
+    var k: usize = 0;
+    while (k < n) {
+        *(dst + 32 - n + k) = *(src + k);
+        k += 1;
+    }
+    return true;
+}
+
+/// 拆分 ECDSA DER 签名。
+pub fn x509_ecdsa_sig_split(sig: *mut u8, len: usize) -> EcdsaSig {
+    var out = EcdsaSig { r: ecdsa_zero32(), s: ecdsa_zero32(), ok: false };
+    let seq = x509_read_tlv(sig, 0, len) catch {
+        return out;
+    };
+    if (seq.tag != X509_TAG_SEQUENCE) {
+        return out;
+    }
+    let r = x509_read_tlv(sig, seq.body_off, seq.body_off + seq.body_len) catch {
+        return out;
+    };
+    if (r.tag != X509_TAG_INTEGER) {
+        return out;
+    }
+    let s_off = seq.body_off + r.total_len;
+    let s = x509_read_tlv(sig, s_off, seq.body_off + seq.body_len) catch {
+        return out;
+    };
+    if (s.tag != X509_TAG_INTEGER) {
+        return out;
+    }
+    // INTEGER 可能带 1 字节前导 0（正数）；跳过之
+    var r_off = r.body_off;
+    var r_len = r.body_len;
+    if (r_len > 1 and *(sig + r_off) == 0) {
+        r_off += 1;
+        r_len -= 1;
+    }
+    var s_off2 = s.body_off;
+    var s_len = s.body_len;
+    if (s_len > 1 and *(sig + s_off2) == 0) {
+        s_off2 += 1;
+        s_len -= 1;
+    }
+    if (ecdsa_copy_int((&mut out.r[0]) as *mut u8, sig + r_off, r_len) == false) {
+        return out;
+    }
+    if (ecdsa_copy_int((&mut out.s[0]) as *mut u8, sig + s_off2, s_len) == false) {
+        return out;
+    }
+    out.ok = true;
+    return out;
+}
