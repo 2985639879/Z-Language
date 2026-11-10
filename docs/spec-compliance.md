@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-49）
+# 规范 ↔ 实现对照矩阵（M3-50）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-49**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-50**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -1093,3 +1093,13 @@
   不匹配被识别（cert_host=0）、**严格模式拒绝不匹配证书**、严格模式接受匹配证书、非 TLS 端点拒绝）。
 - **安全边界（务必如实）**：仍无签名校验/信任锚 → 主机名+有效期通过**不代表证书可信**，
   TLS 客户端尚不可用于生产（M4）。
+
+## 附 76：M3-50（2026-11-09）— TLS 1.3 ALPN 协商（RFC-0065）
+
+- ClientHello 增加 ALPN（0x0010，提案 `http/1.1`：list_len=9、ext_len=11）；解析
+  EncryptedExtensions 中的 ALPN 选择结果；`Conn.alpn` + `client_alpn()` 访问器；
+  服务器忽略 ALPN 时握手照常完成（RFC 7301 提案语义）。
+- 证据：`tests/tls13` **8/8**（含 `alpn=http/1.1` 断言与「服务器不支持 ALPN → alpn 空」断言，
+  全部与 `openssl s_server -tls1_3` 真实互操作）。
+- 限制（M4）：仅提案 http/1.1（无 h2 协商/无 h2-over-TLS 集成）、无 TLS 服务端、
+  **仍无证书签名校验**（不可用于生产）。

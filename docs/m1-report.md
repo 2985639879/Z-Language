@@ -902,6 +902,13 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - 证据：x509 **6 passed**（真实证书）；tests/tls13 **7/7**（含严格模式拒绝不匹配证书）。
 - 限制（M4）：**无签名校验/信任锚**（主机名+有效期 ≠ 可信），TLS 客户端不可用于生产。
 
+## 4.77 M3-50 TLS 1.3 ALPN（RFC-0065）
+
+- ClientHello 携带 ALPN 提案 `http/1.1`；解析服务器在 EncryptedExtensions 中的选择 →
+  `client_alpn()`；服务器忽略时为空且握手成功。
+- 证据：tests/tls13 **8/8**（真实 openssl 互操作，含 alpn=http/1.1 与空 alpn 两种断言）。
+- 限制（M4）：仅 http/1.1 提案；无 h2-over-TLS 集成、无服务端 TLS、无证书签名校验。
+
 ## 5. 已实现 / 未实现（摘要）
 
 **已实现**（有测试/门禁）：完整表达式/语句/声明语法（`;` 语句、block-like、`defer`、`unsafe`、

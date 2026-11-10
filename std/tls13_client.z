@@ -202,6 +202,20 @@ fn build_client_hello(host: str, pubkey: *mut u8, random: *mut u8, out: *mut u8)
     o = p8(out, o, 2);
     o = p16(out, o, 0x0304);
 
+    // ALPN：application_layer_protocol_negotiation（RFC 7301）
+    // ext_data = ProtocolNameList: uint16 len ‖ (uint8 len ‖ name)*
+    o = p16(out, o, 0x0010);
+    o = p16(out, o, 11); // ext_data 长度 = 2(list len) + 1(name len) + 8
+    o = p16(out, o, 9); // ProtocolNameList 长度 = 1 + 8
+    o = p8(out, o, 8); // "http/1.1"
+    let alpn_proto = "http/1.1";
+    var ai: usize = 0;
+    while (ai < 8) {
+        *(out + o + ai) = alpn_proto[ai];
+        ai += 1;
+    }
+    o = o + 8;
+
     // key_share (x25519)
     o = p16(out, o, 0x0033);
     o = p16(out, o, 38);
@@ -996,6 +1010,9 @@ pub struct Conn {
     cert_time: i32
     /// 是否收到并解析了证书。
     cert_seen: bool
+    /// 服务器选择的 ALPN 协议（空串表示未协商）。
+    alpn: [16]u8
+    alpn_len: usize
     ok: bool
 }
 
@@ -1018,6 +1035,8 @@ fn new_conn(fd: i64) -> Conn {
         cert_host: -2,
         cert_time: -1,
         cert_seen: false,
+        alpn: [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        alpn_len: 0,
         ok: false,
     };
 }
@@ -1290,6 +1309,25 @@ fn tls13_connect_mode(host: str, port: u16, strict: bool) -> HsOut {
     var cert_seen = false;
     var cert_host: i32 = -2;
     var cert_time: i32 = -1;
+    var alpn_bytes: [16]u8 = [16]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var alpn_len: usize = 0;
     var srv_fin: [32]u8 = z32();
     var th_before_ccs: [32]u8 = z32();
     var guard: usize = 0;
@@ -1368,6 +1406,20 @@ fn tls13_connect_mode(host: str, port: u16, strict: bool) -> HsOut {
                 got_fin = true;
                 off = off + mlen;
                 break;
+            }
+            if (mt == 8) {
+                let proto = parse_alpn_from_ee(hbuf + off, mlen);
+                var pk: usize = 0;
+                while (pk < 16) {
+                    if (proto[pk] != 0) {
+                        alpn_len = pk + 1;
+                    }
+                    pk += 1;
+                }
+                if (alpn_len > 16) {
+                    alpn_len = 16;
+                }
+                alpn_bytes = proto;
             }
             if (mt == 11) {
                 // Certificate：记录主机名/有效期事实（签名校验仍缺，M4）
@@ -1461,6 +1513,8 @@ fn tls13_connect_mode(host: str, port: u16, strict: bool) -> HsOut {
     c.cert_seen = cert_seen;
     c.cert_host = cert_host;
     c.cert_time = cert_time;
+    c.alpn = alpn_bytes;
+    c.alpn_len = alpn_len;
     c.ok = true;
     if (strict) {
         if (cert_seen == false or cert_host != 1 or cert_time != 1) {
@@ -1600,6 +1654,51 @@ pub fn client_cert_time_ok(c: *mut Conn) -> i32 {
 /// 是否收到并解析了服务器证书（结构层）。
 pub fn client_cert_seen(c: *mut Conn) -> bool {
     return (*c).cert_seen;
+}
+
+/// 服务器选择的 ALPN 协议（未协商返回空串）。
+pub fn client_alpn(c: *mut Conn) -> str {
+    if ((*c).alpn_len == 0) {
+        return "";
+    }
+    return obs_rt.zrt_str_make((&mut (*c).alpn[0]) as *mut u8, (*c).alpn_len);
+}
+
+/// 从 EncryptedExtensions 里取 ALPN 选择结果（RFC 7301）。
+/// 结构：EE = type(8) ‖ len(3) ‖ extensions<2>；ALPN ext = 0x0010,
+/// ext_data = ProtocolNameList: uint16 len ‖ (uint8 len ‖ name)*。
+fn parse_alpn_from_ee(msg: *mut u8, mlen: usize) -> [16]u8 {
+    var out: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    if (mlen < 4 + 2) {
+        return out;
+    }
+    let ext_total: usize = (g16(msg, 4)) as usize;
+    var o: usize = 6;
+    let end = o + ext_total;
+    if (end > mlen) {
+        return out;
+    }
+    while (o + 4 <= end) {
+        let et = g16(msg, o);
+        let el: usize = (g16(msg, o + 2)) as usize;
+        o = o + 4;
+        if (et == 0x0010 and el >= 3) {
+            let list_len: usize = (g16(msg, o)) as usize;
+            if (list_len >= 1 and o + 2 + list_len <= end + 4) {
+                let plen: usize = (g8(msg, o + 2)) as usize;
+                if (plen <= 16 and plen > 0) {
+                    var k: usize = 0;
+                    while (k < plen) {
+                        out[k] = g8(msg, o + 3 + k);
+                        k += 1;
+                    }
+                }
+            }
+            return out;
+        }
+        o = o + el;
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------

@@ -18,6 +18,7 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/z-tls13.XXXXXX") || exit 2
 cleanup() {
     [ -n "${SRV_PID:-}" ] && kill "$SRV_PID" 2>/dev/null
     [ -n "${SRV2_PID:-}" ] && kill "$SRV2_PID" 2>/dev/null
+    [ -n "${SRV3_PID:-}" ] && kill "$SRV3_PID" 2>/dev/null
     rm -rf "$TMP"
 }
 trap cleanup EXIT HUP INT TERM
@@ -46,7 +47,7 @@ PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print
 [ -n "$PORT" ] || { bad "pick port"; PORT=18443; }
 
 # 启动 s_server（TLS 1.3 only）
-openssl s_server -accept "$PORT" -cert "$TMP/c.pem" -key "$TMP/k.pem" -tls1_3 -www -quiet >"$TMP/srv.log" 2>&1 </dev/null &
+openssl s_server -accept "$PORT" -cert "$TMP/c.pem" -key "$TMP/k.pem" -tls1_3 -www -alpn http/1.1 -quiet >"$TMP/srv.log" 2>&1 </dev/null &
 SRV_PID=$!
 i=0
 while [ $i -lt 40 ]; do
@@ -74,13 +75,14 @@ for it in 1 2 3; do
             && grep -q '^cipher=4865$\|^cipher=4867$' "$TMP/c$it.out" \
             && grep -q '^cert_seen=1$' "$TMP/c$it.out" \
             && grep -q '^cert_host=1$' "$TMP/c$it.out" \
-            && grep -q '^cert_time=1$' "$TMP/c$it.out"; then
+            && grep -q '^cert_time=1$' "$TMP/c$it.out" \
+            && grep -q '^alpn=http/1.1$' "$TMP/c$it.out"; then
             run_ok=$((run_ok+1))
         fi
     fi
 done
 if [ "$run_ok" -eq 3 ]; then
-    ok "3x TLS 1.3 handshake + HTTP/1.0 200 + cert SAN/validity ok (cipher=$(sed -n 's/^cipher=//p' "$TMP/c1.out"))"
+    ok "3x TLS 1.3 handshake + HTTP/1.0 200 + cert SAN/validity + ALPN http/1.1 (cipher=$(sed -n 's/^cipher=//p' "$TMP/c1.out"))"
 else
     bad "TLS 1.3 handshake/HTTP" "$(cat "$TMP/c1.out" "$TMP/c1.err" 2>/dev/null | head -20)"
 fi
@@ -137,7 +139,35 @@ else
 fi
 kill "$SRV2_PID" 2>/dev/null
 
-# 4) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
+# 4) 服务器不支持 ALPN 时，协商结果为空且握手仍成功（RFC 7301：提案可被忽略）
+PORT3=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+openssl s_server -accept "$PORT3" -cert "$TMP/c.pem" -key "$TMP/k.pem" -tls1_3 -www -quiet >"$TMP/srv3.log" 2>&1 </dev/null &
+SRV3_PID=$!
+i=0
+while [ $i -lt 40 ]; do
+    if python3 - "$PORT3" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(); s.settimeout(0.3)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except Exception:
+    raise SystemExit(1)
+finally:
+    s.close()
+PY
+    then break; fi
+    i=$((i+1)); sleep 0.2
+done
+"$TMP/tlsclient" "$PORT3" localhost >"$TMP/noalpn.out" 2>&1
+na_rc=$?
+if [ "$na_rc" -eq 0 ] && grep -q '^alpn=$' "$TMP/noalpn.out" && grep -q '^http_ok=HTTP/1.0 200' "$TMP/noalpn.out"; then
+    ok "server without ALPN -> alpn empty, handshake still succeeds"
+else
+    bad "no-ALPN server" "rc=$na_rc $(head -8 "$TMP/noalpn.out")"
+fi
+kill "$SRV3_PID" 2>/dev/null
+
+# 5) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
 python3 -c '
 import socket, sys, time
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

@@ -57,6 +57,8 @@ fn main() -> i32 {
     io.print("cert_time=");
     io.print_int(tls13_client.client_cert_time_ok(&mut c) as i64);
     io.println("");
+    io.print("alpn=");
+    io.println(tls13_client.client_alpn(&mut c));
     let req = "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n";
     var reqbuf: [64]u8 = [64]u8{
         0,
