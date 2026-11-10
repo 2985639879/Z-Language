@@ -946,7 +946,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   （PEM bundle 2 张；**真实系统 bundle 148 张全部解码**）。
 - 限制（M4）：不查 EKU/叶用途、无 CRL/OCSP/CT、仅 ECDSA-P256（RSA 根不可用）。
 
-## 4.83 M3-56 RSA 验签（RFC-0071）
+## 4.83 M3-57 RSA 验签（RFC-0071）
 
 - `std/rsa.z`：2048-bit 大整数 + 模幂 + PKCS#1 v1.5/SHA-256 验签；x509 按签名算法分派。
 - 证据：rsa **3 passed**（含 2048 位向量对 Python）、x509 **11 passed**（RSA 链）、tests/tls13 **15/15**

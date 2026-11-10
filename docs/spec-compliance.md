@@ -1186,3 +1186,13 @@
   `tests/tls13` **15/15**（新增 **RSA 根签 ECDSA 叶** → `cert_chain=1` + `cert_verify=1` + HTTP 200）。
 - 限制（M4）：**仅 v1.5 + SHA-256**；TLS 1.3 的 RSA CertificateVerify 需要 PSS（未实现，
   故 RSA 叶证书握手仍 `cert_verify=-1`）；不支持 SHA-1/384/512、>2048 bit、签名/解密；非恒定时间。
+
+## 附 83：M3-57（2026-11-09）— RSA-PSS 验签原语（RFC-0072）
+
+- `std/rsa.z`：`rsa_verify_pss_sha256`（RFC 8017 §9.1.2 EMSA-PSS-VERIFY，MGF1-SHA256，salt=32）；
+  排障：分隔字节 0x01 位置算错 1 字节（用 Python 复算 DB 后修正）。
+- 证据：`./z test std/rsa.z` **4 passed**（含用 openssl `pkeyutl -sign ... pss` 产出的真实签名
+  验签通过 + 篡改消息失败）。
+- `std/tls13_client.z` 已接线 `0x0804`，但实测 **`cert_verify=0`**（链 `cert_chain=1` 正常）：
+  失败在 TLS 数据传递而非算法；**未完成**，下一步导出 CV 的 spki/签名切片逐字节比对。
+- 现状：RSA 证书链可验证；**RSA 叶证书握手仍被严格模式拒绝**（ECDSA 叶路径完全可用）。

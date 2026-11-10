@@ -15,6 +15,7 @@
 //! M4 待办）、不支持签名/解密、不支持 SHA-1/384/512；非恒定时间。
 
 import std.crypto;
+import std.obs_rt;
 
 fn rsa_zero_n() -> [64]u32 {
     return [64]u32{
@@ -731,6 +732,854 @@ fn rsa_test_reject_short_key() -> RsaTestError!void {
     var bad2: [8]u8 = [8]u8{ 0x02, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00 };
     if (rsa_verify_pkcs1_sha256((&mut bad[0]) as *mut u8, 8, (&mut bad2[0]) as *mut u8, 8, (&mut dg
         [0]) as *mut u8)) {
+        return error.assertion_failed;
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// RSA-PSS 验签（EMSA-PSS-VERIFY，SHA-256 / MGF1-SHA-256，salt 长度 = 32）
+//
+// TLS 1.3 的 RSA CertificateVerify 使用 PSS，因此这是 RSA 叶证书握手可用的关键。
+// ---------------------------------------------------------------------------
+
+/// MGF1（SHA-256）：把 `seed` 扩展为 `out_len` 字节输出。
+fn mgf1_sha256(seed: *mut u8, seed_len: usize, out: *mut u8, out_len: usize) -> void {
+    var counter: u32 = 0;
+    var pos: usize = 0;
+    while (pos < out_len) {
+        let buf_raw = @alloc(seed_len + 4) catch |e| {
+            return;
+        };
+        let buf: *mut u8 = buf_raw as *mut u8;
+        var i: usize = 0;
+        while (i < seed_len) {
+            *(buf + i) = *(seed + i);
+            i += 1;
+        }
+        * (buf + seed_len) = ((counter >> 24) & 0xFF) as u8;
+        * (buf + seed_len + 1) = ((counter >> 16) & 0xFF) as u8;
+        * (buf + seed_len + 2) = ((counter >> 8) & 0xFF) as u8;
+        * (buf + seed_len + 3) = (counter & 0xFF) as u8;
+        var blk: [32]u8 = [32]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        crypto.crypto_sha256(obs_rt_str(buf, seed_len + 4), (&mut blk[0]) as *mut u8);
+        @free(buf_raw, seed_len + 4);
+        var k: usize = 0;
+        while (k < 32 and pos < out_len) {
+            *(out + pos) = blk[k];
+            pos += 1;
+            k += 1;
+        }
+        counter += 1;
+    }
+}
+
+fn obs_rt_str(p: *mut u8, n: usize) -> str {
+    return zrt_str_make(p, n);
+}
+
+/// RSA-PSS 验签（SHA-256，MGF1-SHA-256，salt 长度 = 32）。
+///
+/// `msg` 为被签名内容（TLS 1.3 CertificateVerify 的握手上下文串 + transcript hash）。
+pub fn rsa_verify_pss_sha256(pub_der: *mut u8, pub_len: usize, sig: *mut u8, sig_len: usize, msg
+    : *mut u8, msg_len: usize) -> bool {
+    let key = rsa_parse_public_key(pub_der, pub_len);
+    if (key.ok == false) {
+        return false;
+    }
+    if (key.n_len > 256 or sig_len != key.n_len) {
+        return false;
+    }
+    let n = rsa_from_be(pub_der + key.n_off, key.n_len);
+    let e = rsa_from_be(pub_der + key.e_off, key.e_len);
+    let s = rsa_from_be(sig, sig_len);
+    if (rsa_cmp(s, n) >= 0) {
+        return false;
+    }
+    let m = rsa_pow_mod(s, e, n);
+    let em_len = key.n_len;
+    let emr = @alloc(512) catch |e2| {
+        return false;
+    };
+    let em: *mut u8 = emr as *mut u8;
+    rsa_to_be(m, em, em_len);
+    // 1) 末字节必须是 0xBC
+    if ((*(em + em_len - 1)) != 0xBC) {
+        @free(emr, 512);
+        return false;
+    }
+    let hlen: usize = 32;
+    let slen: usize = 32;
+    if (em_len < hlen + slen + 2) {
+        @free(emr, 512);
+        return false;
+    }
+    // 2) H = EM 中倒数第二段
+    let h_off = em_len - 1 - hlen;
+    // 3) 最高位必须为 0（emBits = 8*emLen - 1 时为 7 位，这里模长为 8 的倍数故检查 1 位）
+    let top = (*(em));
+    if ((top & 0x80) != 0) {
+        @free(emr, 512);
+        return false;
+    }
+    // 4) DB = maskedDB XOR MGF1(H)
+    let db_len = em_len - hlen - 1;
+    let dbr = @alloc(512) catch |e3| {
+        @free(emr, 512);
+        return false;
+    };
+    let db: *mut u8 = dbr as *mut u8;
+    let maskr = @alloc(512) catch |e4| {
+        @free(emr, 512);
+        @free(dbr, 512);
+        return false;
+    };
+    let mask: *mut u8 = maskr as *mut u8;
+    mgf1_sha256(em + h_off, hlen, mask, db_len);
+    var i: usize = 0;
+    while (i < db_len) {
+        *(db + i) = (*(em + i)) ^ (*(mask + i));
+        i += 1;
+    }
+    // 清掉最高位
+    * (db) = (*(db)) & 0x7F;
+    // 5) DB = 0x00…00 ‖ 0x01 ‖ salt
+    // DB = 0x00…0x00 ‖ 0x01 ‖ salt：0x01 位于 db_len - slen - 1，salt 从 db_len - slen 开始
+    let sep_off = db_len - slen - 1;
+    let salt_off = db_len - slen;
+    var ok = true;
+    i = 0;
+    while (i < sep_off) {
+        if ((*(db + i)) != 0) {
+            ok = false;
+            break;
+        }
+        i += 1;
+    }
+    if (ok and (*(db + sep_off)) != 0x01) {
+        ok = false;
+    }
+    // 6) H' = SHA256(0x00*8 ‖ mHash ‖ salt)，与 H 比较
+    if (ok) {
+        var mhash: [32]u8 = [32]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        crypto.crypto_sha256(obs_rt_str(msg, msg_len), (&mut mhash[0]) as *mut u8);
+        let bufr = @alloc(8 + 32 + 32) catch |e5| {
+            @free(emr, 512);
+            @free(dbr, 512);
+            @free(maskr, 512);
+            return false;
+        };
+        let mb: *mut u8 = bufr as *mut u8;
+        i = 0;
+        while (i < 8) {
+            *(mb + i) = 0;
+            i += 1;
+        }
+        i = 0;
+        while (i < 32) {
+            *(mb + 8 + i) = mhash[i];
+            i += 1;
+        }
+        i = 0;
+        while (i < 32) {
+            *(mb + 40 + i) = *(db + salt_off + i);
+            i += 1;
+        }
+        var hprime: [32]u8 = [32]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        crypto.crypto_sha256(obs_rt_str(mb, 72), (&mut hprime[0]) as *mut u8);
+        @free(bufr, 72);
+        i = 0;
+        while (i < 32) {
+            if (hprime[i] != (*(em + h_off + i))) {
+                ok = false;
+                break;
+            }
+            i += 1;
+        }
+    }
+    @free(maskr, 512);
+    @free(dbr, 512);
+    @free(emr, 512);
+    return ok;
+}
+
+#[test]
+fn rsa_test_pss_sha256() -> RsaTestError!void {
+    // rel="nofollow"
+    //   openssl pkeyutl -sign -rawin -digest sha256 -pkeyopt rsa_padding_mode:pss \
+    //       -pkeyopt rsa_pss_saltlen:32 -inkey k.pem -in msg.bin -out sig.bin
+    // 公钥用 `openssl rsa -pubin -RSAPublicKey_out -outform DER` 导出（PKCS#1）。
+    var pubk: [270]u8 = [270]u8{
+        48,
+        130,
+        1,
+        10,
+        2,
+        130,
+        1,
+        1,
+        0,
+        192,
+        147,
+        225,
+        20,
+        165,
+        60,
+        167,
+        79,
+        133,
+        26,
+        234,
+        116,
+        240,
+        114,
+        236,
+        7,
+        114,
+        156,
+        78,
+        177,
+        156,
+        155,
+        198,
+        179,
+        45,
+        36,
+        51,
+        182,
+        4,
+        136,
+        221,
+        166,
+        95,
+        230,
+        161,
+        26,
+        182,
+        34,
+        246,
+        221,
+        199,
+        207,
+        36,
+        210,
+        87,
+        122,
+        104,
+        196,
+        120,
+        9,
+        88,
+        151,
+        53,
+        23,
+        195,
+        165,
+        187,
+        39,
+        0,
+        232,
+        176,
+        78,
+        108,
+        163,
+        52,
+        228,
+        46,
+        56,
+        139,
+        200,
+        167,
+        94,
+        190,
+        34,
+        92,
+        193,
+        150,
+        163,
+        163,
+        81,
+        225,
+        220,
+        70,
+        68,
+        193,
+        91,
+        13,
+        215,
+        88,
+        159,
+        71,
+        37,
+        40,
+        156,
+        122,
+        83,
+        2,
+        72,
+        225,
+        221,
+        123,
+        54,
+        92,
+        41,
+        172,
+        56,
+        69,
+        99,
+        94,
+        10,
+        4,
+        178,
+        245,
+        228,
+        25,
+        62,
+        172,
+        246,
+        185,
+        187,
+        237,
+        105,
+        27,
+        149,
+        248,
+        107,
+        222,
+        235,
+        87,
+        186,
+        183,
+        60,
+        246,
+        70,
+        61,
+        149,
+        182,
+        145,
+        68,
+        84,
+        127,
+        129,
+        144,
+        155,
+        179,
+        76,
+        49,
+        70,
+        233,
+        189,
+        238,
+        150,
+        47,
+        195,
+        73,
+        124,
+        117,
+        223,
+        253,
+        83,
+        210,
+        225,
+        226,
+        18,
+        188,
+        91,
+        200,
+        164,
+        186,
+        27,
+        106,
+        14,
+        247,
+        215,
+        245,
+        208,
+        45,
+        1,
+        237,
+        193,
+        213,
+        37,
+        113,
+        68,
+        175,
+        181,
+        234,
+        41,
+        109,
+        253,
+        158,
+        138,
+        156,
+        175,
+        93,
+        64,
+        109,
+        129,
+        193,
+        235,
+        155,
+        50,
+        93,
+        109,
+        111,
+        52,
+        189,
+        78,
+        71,
+        80,
+        228,
+        107,
+        221,
+        131,
+        122,
+        77,
+        40,
+        6,
+        154,
+        156,
+        238,
+        229,
+        139,
+        242,
+        110,
+        206,
+        91,
+        252,
+        5,
+        233,
+        161,
+        175,
+        26,
+        45,
+        160,
+        179,
+        132,
+        54,
+        139,
+        230,
+        194,
+        202,
+        217,
+        16,
+        136,
+        140,
+        75,
+        32,
+        226,
+        114,
+        17,
+        204,
+        49,
+        37,
+        113,
+        37,
+        2,
+        3,
+        1,
+        0,
+        1
+    };
+    var msg: [15]u8 = [15]u8{
+        104,
+        101,
+        108,
+        108,
+        111,
+        32,
+        112,
+        115,
+        115,
+        32,
+        119,
+        111,
+        114,
+        108,
+        100
+    };
+    var sig: [256]u8 = [256]u8{
+        20,
+        82,
+        192,
+        214,
+        152,
+        93,
+        71,
+        246,
+        9,
+        127,
+        194,
+        201,
+        185,
+        204,
+        47,
+        39,
+        62,
+        53,
+        94,
+        166,
+        32,
+        210,
+        25,
+        98,
+        98,
+        140,
+        214,
+        25,
+        165,
+        35,
+        176,
+        4,
+        103,
+        95,
+        20,
+        66,
+        169,
+        204,
+        239,
+        94,
+        136,
+        10,
+        20,
+        68,
+        240,
+        230,
+        219,
+        3,
+        219,
+        93,
+        12,
+        26,
+        137,
+        214,
+        77,
+        163,
+        165,
+        98,
+        166,
+        191,
+        184,
+        200,
+        193,
+        202,
+        22,
+        68,
+        118,
+        23,
+        78,
+        34,
+        39,
+        165,
+        136,
+        46,
+        182,
+        171,
+        118,
+        197,
+        156,
+        165,
+        224,
+        171,
+        212,
+        34,
+        150,
+        121,
+        168,
+        143,
+        246,
+        160,
+        177,
+        91,
+        111,
+        53,
+        74,
+        173,
+        221,
+        245,
+        248,
+        184,
+        252,
+        245,
+        146,
+        73,
+        248,
+        213,
+        59,
+        41,
+        66,
+        159,
+        73,
+        119,
+        89,
+        161,
+        244,
+        55,
+        174,
+        133,
+        210,
+        19,
+        180,
+        1,
+        240,
+        122,
+        207,
+        139,
+        4,
+        201,
+        109,
+        150,
+        88,
+        46,
+        212,
+        50,
+        242,
+        49,
+        46,
+        251,
+        52,
+        39,
+        115,
+        111,
+        182,
+        62,
+        30,
+        155,
+        78,
+        173,
+        169,
+        232,
+        44,
+        58,
+        6,
+        120,
+        39,
+        161,
+        51,
+        255,
+        179,
+        158,
+        186,
+        226,
+        32,
+        138,
+        141,
+        61,
+        254,
+        129,
+        46,
+        39,
+        138,
+        123,
+        219,
+        173,
+        140,
+        253,
+        205,
+        127,
+        162,
+        151,
+        72,
+        218,
+        71,
+        195,
+        166,
+        229,
+        252,
+        156,
+        5,
+        100,
+        3,
+        171,
+        42,
+        106,
+        235,
+        217,
+        39,
+        204,
+        132,
+        140,
+        237,
+        226,
+        222,
+        170,
+        53,
+        136,
+        179,
+        30,
+        251,
+        167,
+        179,
+        241,
+        46,
+        153,
+        69,
+        89,
+        100,
+        32,
+        182,
+        18,
+        250,
+        91,
+        108,
+        114,
+        3,
+        202,
+        216,
+        144,
+        108,
+        218,
+        73,
+        236,
+        57,
+        171,
+        251,
+        85,
+        196,
+        32,
+        120,
+        102,
+        170,
+        139,
+        180,
+        141,
+        208,
+        100,
+        214,
+        31,
+        220,
+        208,
+        84,
+        223,
+        191,
+        32,
+        198,
+        107
+    };
+    if (rsa_verify_pss_sha256((&mut pubk[0]) as *mut u8, 270, (&mut sig[0]) as *mut u8, 256, (&mut msg
+        [0]) as *mut u8, 15) == false) {
+        return error.assertion_failed;
+    }
+    // 篡改消息 → 必须失败
+    var msg2: [15]u8 = [15]u8{
+        104,
+        101,
+        108,
+        108,
+        111,
+        32,
+        112,
+        115,
+        115,
+        32,
+        119,
+        111,
+        114,
+        108,
+        100
+    };
+    msg2[0] = msg2[0] ^ 0x20;
+    if (rsa_verify_pss_sha256((&mut pubk[0]) as *mut u8, 270, (&mut sig[0]) as *mut u8, 256, (&mut msg2
+        [0]) as *mut u8, 15)) {
         return error.assertion_failed;
     }
     return;

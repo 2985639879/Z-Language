@@ -21,6 +21,7 @@ import std.fs;
 import std.io;
 import std.obs_rt;
 import std.p256;
+import std.rsa;
 import std.process;
 import std.tls;
 import std.tls13;
@@ -1458,6 +1459,10 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
         0
     };
     var cert_verify: i32 = -2;
+    var cert_spki_off: usize = 0;
+    var cert_spki_len: usize = 0;
+    var cert_key_rsa = false;
+    var cert_key_ec = false;
     var cert_chain: i32 = -2;
     var leaf_ready = false;
     // 叶证书单独拷到稳定缓冲（hbuf 会随握手推进被 memmove，偏移不能留到循环之后用）
@@ -1578,6 +1583,15 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
                 alpn_bytes = proto;
             }
             if (mt == 15) {
+                if (dbg_on()) {
+                    io.print("dbg_cv pubok=");
+                    io.print_int((if (cert_pub_ok) {
+                            1 as i64
+                    } else {
+                            0 as i64
+                    }));
+                    io.println("");
+                }
                 if (cert_pub_ok) {
                     var th_cv: [32]u8 = [32]u8{
                         0,
@@ -1615,7 +1629,8 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
                     };
                     tr_hash(&mut tr, (&mut th_cv[0]) as *mut u8);
                     cert_verify = verify_certificate_verify(hbuf + off, mlen, (&mut cert_pub_x[0])
-                        as *mut u8, (&mut cert_pub_y[0]) as *mut u8, (&mut th_cv[0]) as *mut u8,);
+                        as *mut u8, (&mut cert_pub_y[0]) as *mut u8, (&mut th_cv[0]) as *mut u8,
+                        leaf_buf + cert_spki_off, cert_spki_len, cert_key_rsa,);
                 } else {
                     cert_verify = -1;
                 }
@@ -1665,6 +1680,27 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
                         cert_pub_ok = true;
                         cert_pub_x = pubk.x;
                         cert_pub_y = pubk.y;
+                        cert_spki_off = pubk.spki_off;
+                        cert_spki_len = pubk.spki_len;
+                        cert_key_rsa = pubk.is_rsa;
+                        cert_key_ec = pubk.is_ec;
+                        if (dbg_on()) {
+                            io.print("dbg_pub ok=");
+                            io.print_int((if (pubk.ok) {
+                                    1 as i64
+                            } else {
+                                    0 as i64
+                            }));
+                            io.print(" rsa=");
+                            io.print_int((if (pubk.is_rsa) {
+                                    1 as i64
+                            } else {
+                                    0 as i64
+                            }));
+                            io.print(" spki_len=");
+                            io.print_int(pubk.spki_len as i64);
+                            io.println("");
+                        }
                     }
                 }
             }
@@ -1959,6 +1995,11 @@ pub fn client_cert_verify_ok(c: *mut Conn) -> i32 {
 struct CertPub {
     x: [32]u8
     y: [32]u8
+    /// SPKI 公钥字节在证书内的偏移/长度（EC: 65 字节点；RSA: RSAPublicKey DER）
+    spki_off: usize
+    spki_len: usize
+    is_ec: bool
+    is_rsa: bool
     ok: bool
 }
 
@@ -2032,21 +2073,33 @@ fn cert_public_key(cert_der: *mut u8, cert_len: usize) -> CertPub {
             0,
             0
         },
+        spki_off: 0,
+        spki_len: 0,
+        is_ec: false,
+        is_rsa: false,
         ok: false,
     };
     var cert = x509.x509_parse(cert_der, cert_len) catch {
         return out;
     };
+    let spki = x509.x509_spki_bits_range(cert_der, &mut cert);
+    if (spki.ok == false) {
+        return out;
+    }
+    out.spki_off = spki.off;
+    out.spki_len = spki.len;
+    if (x509.x509_is_rsa(&mut cert)) {
+        out.is_rsa = true;
+        out.ok = true;
+        return out;
+    }
     if (x509.x509_is_ec(&mut cert) == false) {
         return out;
     }
-    let spki = x509.x509_spki_bits_range(cert_der, &mut cert);
-    if (spki.ok == false or spki.len != 65) {
+    if (spki.len != 65 or (*(cert_der + spki.off)) != 4) {
         return out;
     }
-    if (*(cert_der + spki.off) != 4) {
-        return out;
-    }
+    out.is_ec = true;
     var i: usize = 0;
     while (i < 32) {
         out.x[i] = *(cert_der + spki.off + 1 + i);
@@ -2061,12 +2114,14 @@ fn cert_public_key(cert_der: *mut u8, cert_len: usize) -> CertPub {
 ///
 /// 待签内容 = 64×0x20 ‖ "TLS 1.3, server CertificateVerify" ‖ 0x00 ‖ transcript_hash，
 /// 签名值为 r‖s（各 32 字节），摘要算法 SHA-256。
-fn verify_certificate_verify(msg: *mut u8, mlen: usize, qx: *mut u8, qy: *mut u8, th: *mut u8,) -> i32 {
+fn verify_certificate_verify(msg: *mut u8, mlen: usize, qx: *mut u8, qy: *mut u8, th: *mut u8,
+    rsa_spki: *mut u8, rsa_spki_len: usize, key_is_rsa: bool,) -> i32 {
     if (mlen < 4 + 4) {
         return 0;
     }
     let alg = g16(msg, 4);
-    if (alg != 0x0403) {
+    // 0x0403 = ecdsa_secp256r1_sha256，0x0804 = rsa_pss_rsae_sha256
+    if (alg != 0x0403 and alg != 0x0804) {
         return -1;
     }
     let sig_len: usize = (g16(msg, 6)) as usize;
@@ -2208,6 +2263,43 @@ fn verify_certificate_verify(msg: *mut u8, mlen: usize, qx: *mut u8, qy: *mut u8
         rr[i] = es.r[i];
         ss[i] = es.s[i];
         i += 1;
+    }
+    if (alg == 0x0804) {
+        if (key_is_rsa == false) {
+            @free(content, 256);
+            return -1;
+        }
+        // PSS 对内容本身做 SHA-256（内部计算 mHash），所以传 130 字节内容
+        if (dbg_on()) {
+            let kk = rsa.rsa_parse_public_key(rsa_spki, rsa_spki_len);
+            io.print("dbg_pss keyok=");
+            io.print_int((if (kk.ok) {
+                    1 as i64
+            } else {
+                    0 as i64
+            }));
+            io.print(" nlen=");
+            io.print_int(kk.n_len as i64);
+            io.print(" elen=");
+            io.print_int(kk.e_len as i64);
+            io.print(" siglen=");
+            io.print_int(sig_len as i64);
+            io.print(" b0=");
+            io.print_int((*(rsa_spki)) as i64);
+            io.print(" b1=");
+            io.print_int((*(rsa_spki + 1)) as i64);
+            io.print(" b2=");
+            io.print_int((*(rsa_spki + 2)) as i64);
+            io.print(" b3=");
+            io.print_int((*(rsa_spki + 3)) as i64);
+            io.println("");
+        }
+        let okp = rsa.rsa_verify_pss_sha256(rsa_spki, rsa_spki_len, msg + 8, sig_len, cp, 130);
+        @free(content, 256);
+        if (okp) {
+            return 1;
+        }
+        return 0;
     }
     let ok = p256.p256_ecdsa_verify(qx, qy, (&mut digest[0]) as *mut u8, (&mut rr[0]) as *mut u8, (
         &mut ss[0]) as *mut u8);
