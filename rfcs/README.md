@@ -79,7 +79,8 @@
 | [0066](rfc-0066-x509-signature-ranges.md) | X.509 签名/TBS/SPKI 字节范围 | 已实现 | M3-51 |
 | [0067](rfc-0067-p256-ecdsa-verify.md) | P-256 ECDSA 验签 + CertificateVerify | 已实现 | M3-52 |
 | [0068](rfc-0068-x509-chain-trust-anchor.md) | 信任锚链验证 + tls13_connect_trusted | 已实现 | M3-53 |
-| [0069](rfc-0069-chain-building-pem.md) | 多级链构建 + PEM 信任锚 | 已实现（无公共 CA 根/路径约束） | M3-54 |
+| [0069](rfc-0069-chain-building-pem.md) | 多级链构建 + PEM 信任锚 | 已实现 | M3-54 |
+| [0070](rfc-0070-path-constraints-system-ca.md) | 路径约束 + 系统 CA bundle | 已实现（无 EKU/吊销） | M3-55 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。

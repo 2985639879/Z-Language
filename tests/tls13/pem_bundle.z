@@ -1,0 +1,61 @@
+module main;
+
+import std.fs;
+import std.io;
+import std.process;
+import std.tls13_client;
+import std.x509;
+
+// 读取（默认）系统 CA bundle 并解码为 DER，验证 PEM 解析在真实 bundle 上可用。
+// 用法：pem_bundle [path]；输出 count=<n> first_ok=<0/1>
+fn main() -> i32 {
+    var path = process.proc_arg(1);
+    if (@len(path) == 0) {
+        path = tls13_client.tls13_system_bundle_path();
+    }
+    if (@len(path) == 0) {
+        io.println("no_bundle");
+        return 2;
+    }
+    let text = fs.fs_read_file(path) catch |e| {
+        io.println("read_fail");
+        return 2;
+    };
+    let cap = @len(text) + 4096;
+    let raw = @alloc(cap) catch |e| {
+        io.println("alloc_fail");
+        return 2;
+    };
+    let buf: *mut u8 = raw as *mut u8;
+    let out_raw = @alloc(cap) catch |e| {
+        io.println("alloc_fail");
+        return 2;
+    };
+    let out: *mut u8 = out_raw as *mut u8;
+    var i: usize = 0;
+    while (i < @len(text)) {
+        *(buf + i) = text[i];
+        i += 1;
+    }
+    let set = x509.x509_pem_decode_all(buf, @len(text), out, cap);
+    var first_ok: i64 = 0;
+    if (set.count > 0) {
+        var c = x509.x509_parse(out + set.off[0], set.len[0]) catch |e| {
+            io.println("first_parse_fail");
+            @free(out_raw, cap);
+            @free(raw, cap);
+            return 1;
+        };
+        if (x509.x509_total_len(&mut c) == set.len[0]) {
+            first_ok = 1;
+        }
+    }
+    io.print("count=");
+    io.print_int(set.count as i64);
+    io.print(" first_ok=");
+    io.print_int(first_ok);
+    io.println("");
+    @free(out_raw, cap);
+    @free(raw, cap);
+    return 0;
+}

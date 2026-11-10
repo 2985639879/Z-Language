@@ -261,7 +261,32 @@ else
 fi
 kill "$SRV5_PID" 2>/dev/null
 
-# 7) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
+# 7) PEM bundle 解析（真实多证书 PEM）+ 系统 bundle（若存在）
+if "$Z" build tests/tls13/pem_bundle.z -o "$TMP/pemb" >"$TMP/pemb.log" 2>&1; then
+    cat "$TMP/rt.pem" "$TMP/im.pem" > "$TMP/bundle.pem"
+    "$TMP/pemb" "$TMP/bundle.pem" >"$TMP/pemb.out" 2>&1
+    if grep -q '^count=2 first_ok=1$' "$TMP/pemb.out"; then
+        ok "PEM bundle with 2 certificates decoded (count=2, first parseable)"
+    else
+        bad "PEM bundle decode" "$(head -5 "$TMP/pemb.out")"
+    fi
+    SYS=/etc/ssl/certs/ca-certificates.crt
+    if [ -f "$SYS" ]; then
+        "$TMP/pemb" "$SYS" >"$TMP/pemb_sys.out" 2>&1
+        n=$(sed -n 's/^count=\([0-9]*\) first_ok=1$/\1/p' "$TMP/pemb_sys.out")
+        if [ -n "$n" ] && [ "$n" -ge 50 ]; then
+            ok "system CA bundle decoded ($n certificates, first parseable)"
+        else
+            bad "system CA bundle" "$(head -5 "$TMP/pemb_sys.out")"
+        fi
+    else
+        ok "system CA bundle absent -> skipped (no fabrication)"
+    fi
+else
+    bad "build pem_bundle" "$(tail -5 "$TMP/pemb.log")"
+fi
+
+# 8) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
 python3 -c '
 import socket, sys, time
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

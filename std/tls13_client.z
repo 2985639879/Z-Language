@@ -17,6 +17,7 @@
 //! * 指针偏移写统一 `*(p + i) = v`。
 
 import std.crypto;
+import std.fs;
 import std.io;
 import std.obs_rt;
 import std.p256;
@@ -1217,6 +1218,45 @@ pub fn tls13_connect_mode_public(host: str, port: u16, strict: bool) -> HsOut {
     return tls13_connect_mode(host, port, strict);
 }
 
+/// 系统默认 CA bundle 路径（按顺序尝试第一个存在的）。
+pub fn tls13_system_bundle_path() -> str {
+    if (fs.fs_exists("/etc/ssl/certs/ca-certificates.crt")) {
+        return "/etc/ssl/certs/ca-certificates.crt";
+    }
+    if (fs.fs_exists("/etc/pki/tls/certs/ca-bundle.crt")) {
+        return "/etc/pki/tls/certs/ca-bundle.crt";
+    }
+    if (fs.fs_exists("/etc/ssl/cert.pem")) {
+        return "/etc/ssl/cert.pem";
+    }
+    return "";
+}
+
+/// 用宿主系统的 CA bundle 作为信任锚连接（零配置，前提是系统装有 CA 证书）。
+///
+/// 找不到 bundle 时返回 `err=7`。语义与 `tls13_connect_trusted` 相同（严格校验 + 链必须通过）。
+pub fn tls13_connect_system(host: str, port: u16) -> HsOut {
+    let path = tls13_system_bundle_path();
+    if (@len(path) == 0) {
+        return HsOut { conn: new_conn(-1), ok: false, err: 7 };
+    }
+    let text = fs.fs_read_file(path) catch |e| {
+        return HsOut { conn: new_conn(-1), ok: false, err: 7 };
+    };
+    let raw = @alloc(@len(text) + 1) catch |e| {
+        return HsOut { conn: new_conn(-1), ok: false, err: 1 };
+    };
+    let buf: *mut u8 = raw as *mut u8;
+    var i: usize = 0;
+    while (i < @len(text)) {
+        *(buf + i) = text[i];
+        i += 1;
+    }
+    let out = tls13_connect_trusted(host, port, buf, @len(text));
+    @free(raw, @len(text) + 1);
+    return out;
+}
+
 /// 带信任锚的连接（信任锚 = 调用方信任的签发者证书 DER）。
 ///
 /// 要求：证书主机名匹配 + 有效期 + CertificateVerify 验签 + **证书由该信任锚签发**。
@@ -1654,7 +1694,7 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
         let now_ns2 = time.time_wall_clock_ns();
         let now2: i64 = (now_ns2 / 1000000000) as i64;
         // 信任锚：可能是 PEM（可含多张证书）或单张 DER
-        let anchor_raw = @alloc(65536) catch |e| {
+        let anchor_raw = @alloc(524288) catch |e| {
             return hs_fail(fd, 1);
         };
         let anchor_buf: *mut u8 = anchor_raw as *mut u8;
@@ -1664,7 +1704,7 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
         var anchor_lens: [8]usize = [8]usize{ 0, 0, 0, 0, 0, 0, 0, 0 };
         var n_anchors: usize = 0;
         if (is_pem(trust_der, trust_len)) {
-            let set = x509.x509_pem_decode_all(trust_der, trust_len, anchor_buf, 65536);
+            let set = x509.x509_pem_decode_all(trust_der, trust_len, anchor_buf, 524288);
             n_anchors = set.count;
             var ai: usize = 0;
             while (ai < set.count) {
@@ -1674,7 +1714,7 @@ fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, tr
             }
         } else {
             var ci2: usize = 0;
-            while (ci2 < trust_len and ci2 < 65536) {
+            while (ci2 < trust_len and ci2 < 524288) {
                 *(anchor_buf + ci2) = *(trust_der + ci2);
                 ci2 += 1;
             }
