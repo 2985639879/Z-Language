@@ -90,6 +90,7 @@
 | [0077](rfc-0077-crl-revocation.md) | CRL 解析与离线吊销检查 | 已实现（已入 CI） | M3-62 |
 | [0078](rfc-0078-name-constraints.md) | NameConstraints（dNSName） | 已实现 | M3-64 |
 | [0079](rfc-0079-p384-sha384.md) | P-384 + SHA-384 验签 | 已实现 | M3-65 |
+| [0080](rfc-0080-all-sans-constrained.md) | NameConstraints 全部 SAN | 已实现 | M3-66 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。

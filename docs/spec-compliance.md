@@ -1264,8 +1264,10 @@
 - 证据：x509 **13 passed**（`permitted;DNS:.example.test` CA：`in.example.test` 通过、
   `out.evil.test` 违反）；`tests/tls13` **23/23**（CA 只允许 `.example.test` + 叶 SAN=localhost →
   严格模式拒绝，`dbg_chain=0` 证明是链验证挡住）。
-- 限制（M4）：仅 dNSName 形式约束（IP/email/URI/DN 形式不解析）、无 min/max、无策略处理、
-  只检查第一个 dNSName SAN；仍无内置公共 CA 根、无 CRL 签名验证/OCSP/CT、无 TLS 服务端。
+- 限制（M4）：仅 dNSName 形式约束（IP/email/URI/DN 形式不解析）、无 min/max、无策略处理；
+  仍无内置公共 CA 根、无 CRL 签名验证/OCSP/CT、无 TLS 服务端。
+- **M3-66 补上多 SAN**：`x509_all_sans_allowed`（每个 dNSName SAN 逐一受检），链验证走 `issuer_accepts_all`；
+  新增单测（`in.example.test, other.evil.test` 混合 SAN 被拒）→ x509 **15 passed**。
 
 ## 附 90：M3-65（2026-11-09）— P-384 + SHA-384 验签（RFC-0079）
 
@@ -1279,3 +1281,11 @@
   x509 **14 passed**（P-384 证书自签验签通过、篡改失败）；`tests/tls13` **24/24**
   （`openssl s_server` 用 P-384 证书 → `cert_verify=1` + HTTP 200）。
 - 限制（M4）：仅 `ecdsa_secp384r1_sha384`；无 P-521、无 SHA-1/SHA-512；非恒定时间。
+
+## 附 91：M3-66（2026-11-09）— NameConstraints 覆盖全部 dNSName SAN（RFC-0080）
+
+- `std/x509.z`：`x509_all_sans_allowed`（逐一检查每个 `[2] dNSName`）+ `issuer_accepts_all`；
+  修掉 RFC-0078 的「只查第一个 SAN」漏洞：约束 `permitted;DNS:.example.test` + 叶 SAN
+  `in.example.test, other.evil.test` → 返回 0（整体拒绝）。
+- 证据：x509 **15 passed**（新增混合 SAN 用例）；tests/tls13 **24/24**（回归全绿）。
+- 限制（M4）：仅 dNSName 形式；无 min/max/policy；无内置公共 CA 根、无 CRL 签名验证/OCSP/CT。
