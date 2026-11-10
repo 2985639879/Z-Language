@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-50）
+# 规范 ↔ 实现对照矩阵（M3-51）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-50**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-51**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -1103,3 +1103,15 @@
   全部与 `openssl s_server -tls1_3` 真实互操作）。
 - 限制（M4）：仅提案 http/1.1（无 h2 协商/无 h2-over-TLS 集成）、无 TLS 服务端、
   **仍无证书签名校验**（不可用于生产）。
+
+## 附 77：M3-51（2026-11-09）— X.509 签名/TBS/SPKI 字节范围（RFC-0066）
+
+- `std/x509.z`：`x509_tbs_range`（签名覆盖的 tbsCertificate 完整编码）、`x509_signature_range`
+  （signatureValue BIT STRING 内容）、`x509_sig_alg_range`（签名算法 OID 内容）、
+  `x509_spki_bits_range`（SPKI 公钥内容，EC 未压缩点 65B）；全部零拷贝指向原 DER。
+- 证据：`./z test std/x509.z` **7 passed**（真实 ECDSA P-256 证书：tbs 偏移/0x30 头、签名长度
+  68..74、OID `2A 86 48 CE 3D 04 03 02`、公钥 65B `0x04`、范围顺序一致性）。
+- **未完成（M4，如实）**：签名验证的**密码学运算**仍未实现——M3-51 曾尝试 `std/p256.z`
+  （32-bit limb 大整数 + 二进制长除法 + Jacobian 点运算 + FIPS 186-4 验签），因 Z 不支持
+  `u128`/类型别名/匿名结构体字面量而使逐层验证成本过高，**未完成即删除**（不提交半成品）。
+  因此 TLS 客户端仍不能判断证书是否由可信 CA 签发（不可用于生产）。
