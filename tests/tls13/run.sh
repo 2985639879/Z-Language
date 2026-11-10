@@ -499,6 +499,44 @@ else
     bad "CRL non-revoked accept" "rc=$crl_rc_nr $(head -6 "$TMP/crl_nr.out")"
 fi
 
+# 10c) NameConstraints：CA 只允许 .example.test，但叶证书 SAN=localhost → 必须拒绝
+openssl ecparam -name prime256v1 -genkey -noout -out "$TMP/ncca.key" 2>/dev/null
+openssl req -new -x509 -key "$TMP/ncca.key" -subj "/CN=Z NC CA" -days 5 \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -addext "nameConstraints=critical,permitted;DNS:.example.test" -out "$TMP/ncca.pem" 2>/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "$TMP/ncleaf.key" 2>/dev/null
+openssl req -new -key "$TMP/ncleaf.key" -subj "/CN=localhost" -out "$TMP/ncleaf.csr" 2>/dev/null
+openssl x509 -req -in "$TMP/ncleaf.csr" -CA "$TMP/ncca.pem" -CAkey "$TMP/ncca.key" -CAcreateserial \
+    -days 3 -out "$TMP/ncleaf.pem" \
+    -extfile <(printf "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n") 2>/dev/null
+PNC=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+openssl s_server -accept "$PNC" -cert "$TMP/ncleaf.pem" -key "$TMP/ncleaf.key" -tls1_3 -www -quiet \
+    >"$TMP/srv_nc.log" 2>&1 </dev/null &
+NC_PID=$!
+i=0
+while [ $i -lt 40 ]; do
+    if python3 - "$PNC" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(); s.settimeout(0.3)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except Exception:
+    raise SystemExit(1)
+finally:
+    s.close()
+PY
+    then break; fi
+    i=$((i+1)); sleep 0.2
+done
+"$TMP/tlsclient" "$PNC" localhost strict "$TMP/ncca.pem" >"$TMP/nc.out" 2>&1
+nc_rc=$?
+if [ "$nc_rc" -eq 1 ] && grep -q '^fail=5$' "$TMP/nc.out" && grep -q 'dbg_chain=0' "$TMP/nc.out"; then
+    ok "NameConstraints violation rejected by chain validation (exit 1, fail=5)"
+else
+    bad "NameConstraints rejection" "rc=$nc_rc $(head -8 "$TMP/nc.out")"
+fi
+kill "$NC_PID" 2>/dev/null
+
 # 11) KeyUpdate：客户端发 KeyUpdate(request_update=1)，服务器回自己的 KeyUpdate，
 #     双方密钥各前进一代后应用数据仍可正常收发（用 RSA 根锚的服务器）
 PORT8=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')

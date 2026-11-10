@@ -1253,3 +1253,16 @@
   （新增：已吊销叶证书 → 严格模式拒绝 exit 1；未吊销 → `cert_revoked=1` + HTTP 200）。
   harness 教训：`openssl ca` 的 `private_key/certificate` 相对 **CWD** 解析，配置里必须写绝对路径。
 - 限制（M4）：无 CRL 签名验证/delta CRL/分发点/OCSP；无 CRL 时报告"未知"（-1）。
+
+## 附 89：M3-64（2026-11-09）— NameConstraints（RFC-0078）
+
+- `std/x509.z`：`x509_name_constraints_ok`（OID 2.5.29.30；`[0]/[1]` 为 **IMPLICIT** 标记，
+  内容直接是 GeneralSubtree 序列）+ 标签边界后缀匹配；接入 `x509_verify_issued_by` 与
+  `x509_build_path`（签发者必须允许下属证书的 dNSName）。
+- 排障：初版按「`[0]` 内再套 SEQUENCE」解析（显式标记的样子）→ 合法叶证书也被判违规；
+  另修「约束带前导 `.` 未剥离」的比较错误。
+- 证据：x509 **13 passed**（`permitted;DNS:.example.test` CA：`in.example.test` 通过、
+  `out.evil.test` 违反）；`tests/tls13` **23/23**（CA 只允许 `.example.test` + 叶 SAN=localhost →
+  严格模式拒绝，`dbg_chain=0` 证明是链验证挡住）。
+- 限制（M4）：仅 dNSName 形式约束（IP/email/URI/DN 形式不解析）、无 min/max、无策略处理、
+  只检查第一个 dNSName SAN；仍无内置公共 CA 根、无 CRL 签名验证/OCSP/CT、无 TLS 服务端。

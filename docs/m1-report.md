@@ -946,40 +946,45 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   （PEM bundle 2 张；**真实系统 bundle 148 张全部解码**）。
 - 限制（M4）：不查 EKU/叶用途、无 CRL/OCSP/CT、仅 ECDSA-P256（RSA 根不可用）。
 
-## 4.83 M3-62 RSA 验签（RFC-0071）
+## 4.83 M3-64 RSA 验签（RFC-0071）
 
 - `std/rsa.z`：2048-bit 大整数 + 模幂 + PKCS#1 v1.5/SHA-256 验签；x509 按签名算法分派。
 - 证据：rsa **3 passed**（含 2048 位向量对 Python）、x509 **11 passed**（RSA 链）、tests/tls13 **15/15**
   （RSA 根签 ECDSA 叶 → chain=1 + HTTP 200）。
 - 限制（M4）：无 RSA-PSS（TLS1.3 RSA CV 必需）、无 secp384r1/SHA-1/384、无签名/解密。
 
-## 4.84 M3-62 TLS 1.3 RSA CertificateVerify 打通（RFC-0073）
+## 4.84 M3-64 TLS 1.3 RSA CertificateVerify 打通（RFC-0073）
 
 - 根因：CV 里先做 DER-ECDSA 签名解析，RSA-PSS（裸 256 字节）必然失败并提前 `return 0`；
   把 PSS 分支移到 DER 解析之前即可。
 - 证据：tests/tls13 **16/16**（新增全 RSA 路径：RSA CA + RSA 叶 → chain=1 + verify=1 + HTTP 200）。
 - 现状：ECDSA 与 RSA 服务器在钉住信任锚时都能完整校验。
 
-## 4.85 M3-62 叶证书 EKU/serverAuth（RFC-0074）
+## 4.85 M3-64 叶证书 EKU/serverAuth（RFC-0074）
 
 - `x509_allows_server_auth` + 客户端 `cert_eku`；严格模式新增 `cert_eku == 1` 条件。
 - 证据：x509 **12 passed**；tests/tls13 **18/18**（clientAuth-only 拒绝 / serverAuth 通过）。
 
-## 4.86 M3-62 TLS 1.3 KeyUpdate 收发（RFC-0075）
+## 4.86 M3-64 TLS 1.3 KeyUpdate 收发（RFC-0075）
 
 - 保存应用流量密钥 + 收发 KeyUpdate（前进密钥、重置序号）；修掉内层内容类型 23→22 的 bug。
 - 证据：tests/tls13 **19/19**（真实互操作，KeyUpdate 后仍 HTTP 200）。
 
-## 4.87 M3-62 HTTPS 客户端（RFC-0076）
+## 4.87 M3-64 HTTPS 客户端（RFC-0076）
 
 - `https_get*` 三个入口（系统 bundle / 显式信任锚），失败即报错不降级。
 - 证据：tests/tls13 **20/20**（真实 HTTPS GET → HTTP/1.0 200 ok）。
 
-## 4.88 M3-62 CRL 解析与离线吊销检查（RFC-0077）
+## 4.88 M3-64 CRL 解析与离线吊销检查（RFC-0077）
 
 - `std/crl.z` + `x509_serial_range` + `tls13_connect_trusted_crl`；修掉「CRL version 是裸 INTEGER」
   的解析错位 bug。
 - 证据：crl **1 passed**（真实 CRL，三态正确）；tests/tls13 **22/22**（吊销拒绝 / 未吊销通过）。
+
+## 4.89 M3-64 NameConstraints（RFC-0078）
+
+- `x509_name_constraints_ok` + 链验证强制；修掉 IMPLICIT 标记与前导 '.' 两处解析错误。
+- 证据：x509 **13 passed**；tests/tls13 **23/23**（越界 SAN 被链验证拒绝）。
 
 ## 5. 已实现 / 未实现（摘要）
 

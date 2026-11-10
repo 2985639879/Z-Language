@@ -87,7 +87,8 @@
 | [0074](rfc-0074-eku-server-auth.md) | 叶证书 EKU/serverAuth | 已实现 | M3-59 |
 | [0075](rfc-0075-keyupdate.md) | TLS 1.3 KeyUpdate 收发 | 已实现 | M3-60 |
 | [0076](rfc-0076-https-client.md) | HTTPS 客户端（http_client.https_get*） | 已实现（仅 HTTP/1.1） | M3-61 |
-| [0077](rfc-0077-crl-revocation.md) | CRL 解析与离线吊销检查 | 已实现（客户端接线仅手工验证） | M3-62 |
+| [0077](rfc-0077-crl-revocation.md) | CRL 解析与离线吊销检查 | 已实现（已入 CI） | M3-62 |
+| [0078](rfc-0078-name-constraints.md) | NameConstraints（dNSName） | 已实现 | M3-64 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。
