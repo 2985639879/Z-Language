@@ -1,0 +1,848 @@
+#![unsafe]
+
+//! Z M3-65 标准库：NIST P-384（secp384r1）ECDSA 验签 + SHA-384。
+//!
+//! P-384 需要 384 bit 域算术（12×u32 limb），与 P-256（8 limb）不同，因此本模块自带
+//! 一套 12-limb 大整数实现（schoolbook 乘法 + 逐位「加倍取模 + 加位取模」约简、
+//! 费马求逆、Jacobian 点运算、double-and-add 标量乘），算法与 `std.p256` 完全一致、
+//! 已在 P-256 上逐层交叉验证。
+//!
+//! 限制：仅 `ecdsa_secp384r1_sha384`；非恒定时间；无 P-521 / RSA-384。
+
+import std.obs_rt;
+
+fn p384_zero() -> [12]u32 {
+    return [12]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+}
+
+fn p384_one() -> [12]u32 {
+    var r = p384_zero();
+    r[0] = 1;
+    return r;
+}
+
+fn p384_from_be(buf: *mut u8) -> [12]u32 {
+    var r = p384_zero();
+    var i: usize = 0;
+    while (i < 12) {
+        let b = 4 * i;
+        let b0: u32 = (*(buf + b)) as u32;
+        let b1: u32 = (*(buf + b + 1)) as u32;
+        let b2: u32 = (*(buf + b + 2)) as u32;
+        let b3: u32 = (*(buf + b + 3)) as u32;
+        r[11 - i] = (b0 << 24) |(b1 << 16)| (b2 << 8) |b3;
+        i += 1;
+    }
+    return r;
+}
+
+fn p384_to_be(a: [12]u32, out: *mut u8) -> void {
+    var i: usize = 0;
+    while (i < 12) {
+        let w = a[11 - i];
+        let b = 4 * i;
+        * (out + b) = ((w >> 24) & 0xFF) as u8;
+        * (out + b + 1) = ((w >> 16) & 0xFF) as u8;
+        * (out + b + 2) = ((w >> 8) & 0xFF) as u8;
+        * (out + b + 3) = (w & 0xFF) as u8;
+        i += 1;
+    }
+}
+
+fn p384_cmp(a: [12]u32, b: [12]u32) -> i32 {
+    var i: usize = 12;
+    while (i > 0) {
+        i -= 1;
+        if (a[i] < b[i]) {
+            return -1;
+        }
+        if (a[i] > b[i]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+fn p384_is_zero(a: [12]u32) -> bool {
+    var i: usize = 0;
+    while (i < 12) {
+        if (a[i] != 0) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+struct P384AddRes {
+    v: [12]u32
+    carry: u32
+}
+
+fn p384_add_raw(a: [12]u32, b: [12]u32) -> P384AddRes {
+    var r = p384_zero();
+    var carry: u64 = 0;
+    var i: usize = 0;
+    while (i < 12) {
+        let s: u64 = ((a[i]) as u64) + ((b[i]) as u64) + carry;
+        r[i] = (s & (0xFFFFFFFF as u64)) as u32;
+        carry = s >>(32 as u64);
+        i += 1;
+    }
+    return P384AddRes { v: r, carry: carry as u32 };
+}
+
+fn p384_sub_raw(a: [12]u32, b: [12]u32) -> [12]u32 {
+    var r = p384_zero();
+    var borrow: u64 = 0;
+    var i: usize = 0;
+    while (i < 12) {
+        let ai = a[i] as u64;
+        let bi = (b[i] as u64) + borrow;
+        if (ai < bi) {
+            r[i] = ((ai + (4294967296 as u64)) - bi) as u32;
+            borrow = 1;
+        } else {
+            r[i] = (ai - bi) as u32;
+            borrow = 0;
+        }
+        i += 1;
+    }
+    return r;
+}
+
+fn p384_add_mod(a: [12]u32, b: [12]u32, m: [12]u32) -> [12]u32 {
+    let s = p384_add_raw(a, b);
+    var r = s.v;
+    if (s.carry != 0) {
+        return p384_sub_raw(r, m);
+    }
+    if (p384_cmp(r, m) >= 0) {
+        r = p384_sub_raw(r, m);
+    }
+    return r;
+}
+
+/// 12×12 limb 乘积（24 limb）。
+fn p384_mul_wide(a: [12]u32, b: [12]u32, out: *mut u32) -> void {
+    var acc: [24]u64 = [24]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var i: usize = 0;
+    while (i < 12) {
+        let ai = a[i] as u64;
+        if (ai != 0) {
+            var carry: u64 = 0;
+            var j: usize = 0;
+            while (j < 12) {
+                let t = acc[i + j] + ai * (b[j] as u64) + carry;
+                acc[i + j] = t & (0xFFFFFFFF as u64);
+                carry = t >>(32 as u64);
+                j += 1;
+            }
+            var k = i + 12;
+            while (carry != 0 and k < 24) {
+                let t = acc[k] + carry;
+                acc[k] = t & (0xFFFFFFFF as u64);
+                carry = t >>(32 as u64);
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < 24) {
+        *(out + i) = acc[i] as u32;
+        i += 1;
+    }
+}
+
+/// 24 limb → 模 m（逐位「加倍取模 + 加位取模」）。
+fn p384_reduce_wide(wide: *mut u32, m: [12]u32) -> [12]u32 {
+    var r = p384_zero();
+    let onev = p384_one();
+    var bit: usize = 768;
+    while (bit > 0) {
+        bit -= 1;
+        r = p384_add_mod(r, r, m);
+        let word = *(wide + bit / 32);
+        let sh: u32 = (bit % 32) as u32;
+        let b = (word >> sh) & 1;
+        if (b == 1) {
+            r = p384_add_mod(r, onev, m);
+        }
+    }
+    return r;
+}
+
+fn p384_mul_mod(a: [12]u32, b: [12]u32, m: [12]u32) -> [12]u32 {
+    let wide_raw = @alloc(96) catch| e | {
+        return p384_zero();
+    };
+    let wide: *mut u32 = wide_raw as *mut u32;
+    p384_mul_wide(a, b, wide);
+    let r = p384_reduce_wide(wide, m);
+    @free(wide_raw, 96);
+    return r;
+}
+
+fn p384_pow_mod(base: [12]u32, exp: [12]u32, m: [12]u32) -> [12]u32 {
+    var r = p384_one();
+    var bit: usize = 384;
+    while (bit > 0) {
+        bit -= 1;
+        r = p384_mul_mod(r, r, m);
+        let word = exp[bit / 32];
+        let sh: u32 = (bit % 32) as u32;
+        if (((word >> sh) & 1) == 1) {
+            r = p384_mul_mod(r, base, m);
+        }
+    }
+    return r;
+}
+
+fn p384_inv_mod(a: [12]u32, m: [12]u32) -> [12]u32 {
+    var two = p384_zero();
+    two[0] = 2;
+    let e = p384_sub_raw(m, two);
+    return p384_pow_mod(a, e, m);
+}
+
+// ---------------------------------------------------------------------------
+// P-384 曲线参数
+// ---------------------------------------------------------------------------
+
+pub fn p384_p() -> [12]u32 {
+    return [12]u32{
+        0xFFFFFFFF,
+        0x00000000,
+        0x00000000,
+        0xFFFFFFFF,
+        0xFFFFFFFE,
+        0xFFFFFFFF,
+        0xFFFFFFFF,
+        0xFFFFFFFF,
+        0xFFFFFFFF,
+        0xFFFFFFFF,
+        0xFFFFFFFF,
+        0xFFFFFFFF
+    };
+}
+
+pub fn p384_n() -> [12]u32 {
+    return [12]u32{
+        0xCCC52973,
+        0xECEC196A,
+        0x48B0A77A,
+        0x581A0DB2,
+        0xF4372DDF,
+        0xC7634D81,
+        0xFFFFFFFF,
+        0xFFFFFFFF,
+        0xFFFFFFFF,
+        0xFFFFFFFF,
+        0xFFFFFFFF,
+        0xFFFFFFFF
+    };
+}
+
+pub fn p384_b() -> [12]u32 {
+    return [12]u32{
+        0xD3EC2AEF,
+        0x2A85C8ED,
+        0x8A2ED19D,
+        0xC656398D,
+        0x5013875A,
+        0x0314088F,
+        0xFE814112,
+        0x181D9C6E,
+        0xE3F82D19,
+        0x988E056B,
+        0xE23EE7E4,
+        0xB3312FA7
+    };
+}
+
+pub fn p384_gx() -> [12]u32 {
+    return [12]u32{
+        0x72760AB7,
+        0x3A545E38,
+        0xBF55296C,
+        0x5502F25D,
+        0x82542A38,
+        0x59F741E0,
+        0x8BA79B98,
+        0x6E1D3B62,
+        0xF320AD74,
+        0x8EB1C71E,
+        0xBE8B0537,
+        0xAA87CA22
+    };
+}
+
+pub fn p384_gy() -> [12]u32 {
+    return [12]u32{
+        0x90EA0E5F,
+        0x7A431D7C,
+        0x1D7E819D,
+        0x0A60B1CE,
+        0xB5F0B8C0,
+        0xE9DA3113,
+        0x289A147C,
+        0xF8F41DBD,
+        0x9292DC29,
+        0x5D9E98BF,
+        0x96262C6F,
+        0x3617DE4A
+    };
+}
+
+fn p384_fp_add(a: [12]u32, b: [12]u32) -> [12]u32 {
+    return p384_add_mod(a, b, p384_p());
+}
+
+fn p384_fp_sub(a: [12]u32, b: [12]u32) -> [12]u32 {
+    return p384_sub_mod(a, b);
+}
+
+/// 模减（借用位感知）：a-b mod m = (a-b)（若 a>=b），否则 (a-b)+m。
+fn p384_sub_mod(a: [12]u32, b: [12]u32) -> [12]u32 {
+    let m = p384_p();
+    if (p384_cmp(a, b) < 0) {
+        // a<b：先算 b-a（不溢出），再从 m 减
+        return p384_sub_raw(m, p384_sub_raw(b, a));
+    }
+    return p384_sub_raw(a, b);
+}
+
+fn p384_fp_mul(a: [12]u32, b: [12]u32) -> [12]u32 {
+    return p384_mul_mod(a, b, p384_p());
+}
+
+fn p384_fp_inv(a: [12]u32) -> [12]u32 {
+    return p384_inv_mod(a, p384_p());
+}
+
+// ---------------------------------------------------------------------------
+// 点运算（Jacobian）
+// ---------------------------------------------------------------------------
+
+pub struct P384Point {
+    x: [12]u32
+    y: [12]u32
+    z: [12]u32
+}
+
+struct P384Aff {
+    x: [12]u32
+    y: [12]u32
+    ok: bool
+}
+
+fn p384_pt_inf() -> P384Point {
+    return P384Point { x: p384_zero(), y: p384_zero(), z: p384_zero() };
+}
+
+fn p384_pt_affine(x: [12]u32, y: [12]u32) -> P384Point {
+    return P384Point { x: x, y: y, z: p384_one() };
+}
+
+fn p384_pt_double(p: P384Point) -> P384Point {
+    if (p384_is_zero(p.z)) {
+        return p384_pt_inf();
+    }
+    let delta = p384_fp_mul(p.z, p.z);
+    let gamma = p384_fp_mul(p.y, p.y);
+    let beta = p384_fp_mul(p.x, gamma);
+    let t1 = p384_fp_sub(p.x, delta);
+    let t2 = p384_fp_add(p.x, delta);
+    let prod = p384_fp_mul(t1, t2);
+    let p2 = p384_fp_add(prod, prod);
+    let alpha = p384_fp_add(p2, prod);
+    let alpha2 = p384_fp_mul(alpha, alpha);
+    let b2 = p384_fp_add(beta, beta);
+    let b4 = p384_fp_add(b2, b2);
+    let b8 = p384_fp_add(b4, b4);
+    let x3 = p384_fp_sub(alpha2, b8);
+    let yz = p384_fp_add(p.y, p.z);
+    let z3 = p384_fp_sub(p384_fp_sub(p384_fp_mul(yz, yz), gamma), delta);
+    let g2 = p384_fp_mul(gamma, gamma);
+    let g4 = p384_fp_add(g2, g2);
+    let g8 = p384_fp_add(g4, g4);
+    let g16 = p384_fp_add(g8, g8);
+    let y3 = p384_fp_sub(p384_fp_mul(alpha, p384_fp_sub(b4, x3)), g16);
+    return P384Point { x: x3, y: y3, z: z3 };
+}
+
+fn p384_pt_add(p: P384Point, q: P384Point) -> P384Point {
+    if (p384_is_zero(p.z)) {
+        return q;
+    }
+    if (p384_is_zero(q.z)) {
+        return p;
+    }
+    let z1z1 = p384_fp_mul(p.z, p.z);
+    let z2z2 = p384_fp_mul(q.z, q.z);
+    let u1 = p384_fp_mul(p.x, z2z2);
+    let u2 = p384_fp_mul(q.x, z1z1);
+    let s1 = p384_fp_mul(p384_fp_mul(p.y, q.z), z2z2);
+    let s2 = p384_fp_mul(p384_fp_mul(q.y, p.z), z1z1);
+    if (p384_cmp(u1, u2) == 0) {
+        if (p384_cmp(s1, s2) == 0) {
+            return p384_pt_double(p);
+        }
+        return p384_pt_inf();
+    }
+    let h = p384_fp_sub(u2, u1);
+    let r = p384_fp_sub(s2, s1);
+    let h2 = p384_fp_mul(h, h);
+    let h3 = p384_fp_mul(h2, h);
+    let u1h2 = p384_fp_mul(u1, h2);
+    let two_u1h2 = p384_fp_add(u1h2, u1h2);
+    let x3 = p384_fp_sub(p384_fp_sub(p384_fp_mul(r, r), h3), two_u1h2);
+    let y3 = p384_fp_sub(p384_fp_mul(r, p384_fp_sub(u1h2, x3)), p384_fp_mul(s1, h3));
+    let z3 = p384_fp_mul(p384_fp_mul(p.z, q.z), h);
+    return P384Point { x: x3, y: y3, z: z3 };
+}
+
+fn p384_pt_to_affine(p: P384Point) -> P384Aff {
+    if (p384_is_zero(p.z)) {
+        return P384Aff { x: p384_zero(), y: p384_zero(), ok: false };
+    }
+    let zi = p384_fp_inv(p.z);
+    let zi2 = p384_fp_mul(zi, zi);
+    let zi3 = p384_fp_mul(zi2, zi);
+    return P384Aff { x: p384_fp_mul(p.x, zi2), y: p384_fp_mul(p.y, zi3), ok: true };
+}
+
+fn p384_pt_mul(k: [12]u32, p: P384Point) -> P384Point {
+    var r = p384_pt_inf();
+    var bit: usize = 384;
+    while (bit > 0) {
+        bit -= 1;
+        r = p384_pt_double(r);
+        let word = k[bit / 32];
+        let sh: u32 = (bit % 32) as u32;
+        let b: u32 = (word >> sh) & 1;
+        if (b == 1) {
+            r = p384_pt_add(r, p);
+        }
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// ECDSA 验签（FIPS 186-4 §6.4.2；SHA-384 摘要 48 字节）
+// ---------------------------------------------------------------------------
+
+/// 诊断版：0 通过；1 r/s 为 0；2 r/s 越界；3 公钥不在曲线上；4 和为无穷远；5 x 不匹配。
+pub fn p384_verify_debug(pub_x: *mut u8, pub_y: *mut u8, digest: *mut u8, r_bytes: *mut u8,
+    s_bytes: *mut u8,) -> i32 {
+    let n = p384_n();
+    let qx = p384_from_be(pub_x);
+    let qy = p384_from_be(pub_y);
+    let r = p384_from_be(r_bytes);
+    let s = p384_from_be(s_bytes);
+    if (p384_is_zero(r) or p384_is_zero(s)) {
+        return 1;
+    }
+    if (p384_cmp(r, n) >= 0 or p384_cmp(s, n) >= 0) {
+        return 2;
+    }
+    let y2 = p384_fp_mul(qy, qy);
+    let x2 = p384_fp_mul(qx, qx);
+    let x3 = p384_fp_mul(x2, qx);
+    let three_x = p384_fp_add(p384_fp_add(qx, qx), qx);
+    let rhs = p384_fp_add(p384_fp_sub(x3, three_x), p384_b());
+    if (p384_cmp(y2, rhs) != 0) {
+        return 3;
+    }
+    let e = p384_from_be(digest);
+    let w = p384_inv_mod(s, n);
+    let u1 = p384_mul_mod(e, w, n);
+    let u2 = p384_mul_mod(r, w, n);
+    let g = p384_pt_affine(p384_gx(), p384_gy());
+    let q = p384_pt_affine(qx, qy);
+    let p1 = p384_pt_mul(u1, g);
+    let p2 = p384_pt_mul(u2, q);
+    let sum = p384_pt_add(p1, p2);
+    let aff = p384_pt_to_affine(sum);
+    if (aff.ok == false) {
+        return 4;
+    }
+    let xr = if (p384_cmp(aff.x, n) >= 0) {
+        p384_sub_raw(aff.x, n)
+    } else {
+        aff.x
+    };
+    if (p384_cmp(xr, r) == 0) {
+        return 0;
+    }
+    return 5;
+}
+
+pub fn p384_ecdsa_verify(pub_x: *mut u8, pub_y: *mut u8, digest: *mut u8, // 48 字节
+    r_bytes: *mut u8, s_bytes: *mut u8,) -> bool {
+    let n = p384_n();
+    let qx = p384_from_be(pub_x);
+    let qy = p384_from_be(pub_y);
+    let r = p384_from_be(r_bytes);
+    let s = p384_from_be(s_bytes);
+    if (p384_is_zero(r) or p384_is_zero(s)) {
+        return false;
+    }
+    if (p384_cmp(r, n) >= 0 or p384_cmp(s, n) >= 0) {
+        return false;
+    }
+    let y2 = p384_fp_mul(qy, qy);
+    let x2 = p384_fp_mul(qx, qx);
+    let x3 = p384_fp_mul(x2, qx);
+    let three_x = p384_fp_add(p384_fp_add(qx, qx), qx);
+    let rhs = p384_fp_add(p384_fp_sub(x3, three_x), p384_b());
+    if (p384_cmp(y2, rhs) != 0) {
+        return false;
+    }
+    // FIPS 186-4：n 位长 384 ≥ 摘要 384 → e = 摘要全部（48 字节）
+    let e = p384_from_be(digest);
+    let w = p384_inv_mod(s, n);
+    let u1 = p384_mul_mod(e, w, n);
+    let u2 = p384_mul_mod(r, w, n);
+    let g = p384_pt_affine(p384_gx(), p384_gy());
+    let q = p384_pt_affine(qx, qy);
+    let p1 = p384_pt_mul(u1, g);
+    let p2 = p384_pt_mul(u2, q);
+    let sum = p384_pt_add(p1, p2);
+    let aff = p384_pt_to_affine(sum);
+    if (aff.ok == false) {
+        return false;
+    }
+    let xr = if (p384_cmp(aff.x, n) >= 0) {
+        p384_sub_raw(aff.x, n)
+    } else {
+        aff.x
+    };
+    return p384_cmp(xr, r) == 0;
+}
+
+/// 基点标量乘（测试/调试用）。
+pub fn p384_mul_base(k: *mut u8, out_x: *mut u8, out_y: *mut u8) -> bool {
+    let kk = p384_from_be(k);
+    let g = p384_pt_affine(p384_gx(), p384_gy());
+    let p = p384_pt_mul(kk, g);
+    let aff = p384_pt_to_affine(p);
+    if (aff.ok == false) {
+        return false;
+    }
+    p384_to_be(aff.x, out_x);
+    p384_to_be(aff.y, out_y);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// SHA-384（SHA-512 族，截断前 48 字节；FIPS 180-4）
+// ---------------------------------------------------------------------------
+
+/// u64 **环绕**加法（Z 的算术是检查溢出的；SHA-384 需要 mod 2^64 环绕）。
+/// 用高低 32 位分别相加，任何中间量都不会溢出 u64。
+fn add64(a: u64, b: u64) -> u64 {
+    let mask: u64 = 0xFFFFFFFF;
+    let a_lo = a & mask;
+    let b_lo = b & mask;
+    let lo = a_lo + b_lo;
+    let carry = lo >>(32 as u64);
+    let hi = ((a >>(32 as u64)) + (b >>(32 as u64)) + carry) & mask;
+    return (hi << (32 as u64)) |(lo & mask);
+}
+
+fn rotr64(x: u64, n: u32) -> u64 {
+    if (n == 0) {
+        return x;
+    }
+    let nn = n as u64;
+    return (x >>(nn as u64))| (x << ((64 - nn) as u64));
+}
+
+/// SHA-384：读入一段连续缓冲（一次性处理，含 padding）。
+pub fn p384_sha384(msg: *mut u8, len: usize, out: *mut u8) -> void {
+    var h: [8]u64 = [8]u64{
+        0xcbbb9d5dc1059ed8,
+        0x629a292a367cd507,
+        0x9159015a3070dd17,
+        0x152fecd8f70e5939,
+        0x67332667ffc00b31,
+        0x8eb44a8768581511,
+        0xdb0c2e0d64f98fa7,
+        0x47b5481dbefa4fa4
+    };
+    let k: [80]u64 = [80]u64{
+        0x428a2f98d728ae22,
+        0x7137449123ef65cd,
+        0xb5c0fbcfec4d3b2f,
+        0xe9b5dba58189dbbc,
+        0x3956c25bf348b538,
+        0x59f111f1b605d019,
+        0x923f82a4af194f9b,
+        0xab1c5ed5da6d8118,
+        0xd807aa98a3030242,
+        0x12835b0145706fbe,
+        0x243185be4ee4b28c,
+        0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f,
+        0x80deb1fe3b1696b1,
+        0x9bdc06a725c71235,
+        0xc19bf174cf692694,
+        0xe49b69c19ef14ad2,
+        0xefbe4786384f25e3,
+        0x0fc19dc68b8cd5b5,
+        0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275,
+        0x4a7484aa6ea6e483,
+        0x5cb0a9dcbd41fbd4,
+        0x76f988da831153b5,
+        0x983e5152ee66dfab,
+        0xa831c66d2db43210,
+        0xb00327c898fb213f,
+        0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2,
+        0xd5a79147930aa725,
+        0x06ca6351e003826f,
+        0x142929670a0e6e70,
+        0x27b70a8546d22ffc,
+        0x2e1b21385c26c926,
+        0x4d2c6dfc5ac42aed,
+        0x53380d139d95b3df,
+        0x650a73548baf63de,
+        0x766a0abb3c77b2a8,
+        0x81c2c92e47edaee6,
+        0x92722c851482353b,
+        0xa2bfe8a14cf10364,
+        0xa81a664bbc423001,
+        0xc24b8b70d0f89791,
+        0xc76c51a30654be30,
+        0xd192e819d6ef5218,
+        0xd69906245565a910,
+        0xf40e35855771202a,
+        0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8,
+        0x1e376c085141ab53,
+        0x2748774cdf8eeb99,
+        0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63,
+        0x4ed8aa4ae3418acb,
+        0x5b9cca4f7763e373,
+        0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc,
+        0x78a5636f43172f60,
+        0x84c87814a1f0ab72,
+        0x8cc702081a6439ec,
+        0x90befffa23631e28,
+        0xa4506cebde82bde9,
+        0xbef9a3f7b2c67915,
+        0xc67178f2e372532b,
+        0xca273eceea26619c,
+        0xd186b8c721c0c207,
+        0xeada7dd6cde0eb1e,
+        0xf57d4f7fee6ed178,
+        0x06f067aa72176fba,
+        0x0a637dc5a2c898a6,
+        0x113f9804bef90dae,
+        0x1b710b35131c471b,
+        0x28db77f523047d84,
+        0x32caab7b40c72493,
+        0x3c9ebe0a15c9bebc,
+        0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6,
+        0x597f299cfc657e2a,
+        0x5fcb6fab3ad6faec,
+        0x6c44198c4a475817
+    };
+    let nblocks = (len + 17 + 127) / 128;
+    var bi: usize = 0;
+    while (bi < nblocks) {
+        var w: [80]u64 = [80]u64{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        var j: usize = 0;
+        while (j < 16) {
+            var v: u64 = 0;
+            var b: usize = 0;
+            while (b < 8) {
+                let pos = bi * 128 + j * 8 + b;
+                var byte: u64 = 0;
+                if (pos < len) {
+                    byte = (*(msg + pos)) as u64;
+                } else if (pos == len) {
+                    byte = 0x80;
+                } else if (pos >= nblocks * 128 - 16) {
+                    let bit_len: u64 = (len as u64) * 8;
+                    let li = pos - (nblocks * 128 - 16);
+                    if (li >= 8) {
+                        let sh: u64 = ((15 - li) * 8) as u64;
+                        byte = ((bit_len >> sh) & 0xFF) as u64;
+                    }
+                }
+                v = (v << 8) |byte;
+                b += 1;
+            }
+            w[j] = v;
+            j += 1;
+        }
+        j = 16;
+        while (j < 80) {
+            let s0 = rotr64(w[j - 15], 1) ^ rotr64(w[j - 15], 8) ^ (w[j - 15] >> 7);
+            let s1 = rotr64(w[j - 2], 19) ^ rotr64(w[j - 2], 61) ^ (w[j - 2] >> 6);
+            w[j] = add64(add64(w[j - 16], s0), add64(w[j - 7], s1));
+            j += 1;
+        }
+        var a = h[0];
+        var b = h[1];
+        var c = h[2];
+        var d = h[3];
+        var e = h[4];
+        var f = h[5];
+        var g = h[6];
+        var hh = h[7];
+        j = 0;
+        while (j < 80) {
+            let s1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41);
+            let ch = (e & f) ^ ((~e) & g);
+            let t1 = add64(add64(add64(hh, s1), add64(ch, k[j])), w[j]);
+            let s0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = add64(s0, maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = add64(d, t1);
+            d = c;
+            c = b;
+            b = a;
+            a = add64(t1, t2);
+            j += 1;
+        }
+        h[0] = add64(h[0], a);
+        h[1] = add64(h[1], b);
+        h[2] = add64(h[2], c);
+        h[3] = add64(h[3], d);
+        h[4] = add64(h[4], e);
+        h[5] = add64(h[5], f);
+        h[6] = add64(h[6], g);
+        h[7] = add64(h[7], hh);
+        bi += 1;
+    }
+    var i: usize = 0;
+    while (i < 6) {
+        let v = h[i];
+        * (out + i * 8) = ((v >> 56) & 0xFF) as u8;
+        * (out + i * 8 + 1) = ((v >> 48) & 0xFF) as u8;
+        * (out + i * 8 + 2) = ((v >> 40) & 0xFF) as u8;
+        * (out + i * 8 + 3) = ((v >> 32) & 0xFF) as u8;
+        * (out + i * 8 + 4) = ((v >> 24) & 0xFF) as u8;
+        * (out + i * 8 + 5) = ((v >> 16) & 0xFF) as u8;
+        * (out + i * 8 + 6) = ((v >> 8) & 0xFF) as u8;
+        * (out + i * 8 + 7) = (v & 0xFF) as u8;
+        i += 1;
+    }
+}

@@ -17,17 +17,17 @@
 import std.crypto;
 import std.obs_rt;
 
-fn zero() -> [8]u32 {
+pub fn p256_zero() -> [8]u32 {
     return [8]u32{ 0, 0, 0, 0, 0, 0, 0, 0 };
 }
 
-fn one() -> [8]u32 {
+pub fn p256_one() -> [8]u32 {
     return [8]u32{ 1, 0, 0, 0, 0, 0, 0, 0 };
 }
 
 /// 32 字节大端 → 8 limb。
-fn from_be(buf: *mut u8) -> [8]u32 {
-    var r = zero();
+pub fn p256_from_be(buf: *mut u8) -> [8]u32 {
+    var r = p256_zero();
     var i: usize = 0;
     while (i < 8) {
         let b = 4 * i;
@@ -69,7 +69,7 @@ pub fn u256_cmp(a: [8]u32, b: [8]u32) -> i32 {
     return 0;
 }
 
-fn is_zero256(a: [8]u32) -> bool {
+pub fn p256_is_zero(a: [8]u32) -> bool {
     var i: usize = 0;
     while (i < 8) {
         if (a[i] != 0) {
@@ -93,7 +93,7 @@ struct SubRes {
 }
 
 fn add_raw(a: [8]u32, b: [8]u32) -> AddRes {
-    var r = zero();
+    var r = p256_zero();
     var carry: u64 = 0;
     var i: usize = 0;
     while (i < 8) {
@@ -106,7 +106,7 @@ fn add_raw(a: [8]u32, b: [8]u32) -> AddRes {
 }
 
 pub fn p256_sub_raw(a: [8]u32, b: [8]u32) -> SubRes {
-    var r = zero();
+    var r = p256_zero();
     var borrow: u64 = 0;
     var i: usize = 0;
     while (i < 8) {
@@ -125,7 +125,7 @@ pub fn p256_sub_raw(a: [8]u32, b: [8]u32) -> SubRes {
     return SubRes { v: r, borrow: borrow as u32 };
 }
 
-fn add_mod(a: [8]u32, b: [8]u32, m: [8]u32) -> [8]u32 {
+pub fn p256_add_mod(a: [8]u32, b: [8]u32, m: [8]u32) -> [8]u32 {
     let s = add_raw(a, b);
     var r = s.v;
     if (s.carry != 0) {
@@ -139,7 +139,7 @@ fn add_mod(a: [8]u32, b: [8]u32, m: [8]u32) -> [8]u32 {
     return r;
 }
 
-fn sub_mod(a: [8]u32, b: [8]u32, m: [8]u32) -> [8]u32 {
+pub fn p256_sub_mod(a: [8]u32, b: [8]u32, m: [8]u32) -> [8]u32 {
     let d = p256_sub_raw(a, b);
     if (d.borrow != 0) {
         let s = add_raw(d.v, m);
@@ -153,18 +153,18 @@ fn sub_mod(a: [8]u32, b: [8]u32, m: [8]u32) -> [8]u32 {
 /// 只用已验证的 `add_mod`（避免手写移位/进位处理出错），代价是每 bit 两次 8 limb 加法：
 /// 每次模乘约 1024 次加法，握手只做数千次模乘，性能可接受。
 fn reduce512(x: [16]u32, m: [8]u32) -> [8]u32 {
-    var r = zero();
-    var onev = zero();
+    var r = p256_zero();
+    var onev = p256_zero();
     onev[0] = 1;
     var bit: usize = 512;
     while (bit > 0) {
         bit -= 1;
-        r = add_mod(r, r, m);
+        r = p256_add_mod(r, r, m);
         let word = x[bit / 32];
         let sh: u32 = (bit % 32) as u32;
         let b: u32 = (word >> sh) & 1;
         if (b == 1) {
-            r = add_mod(r, onev, m);
+            r = p256_add_mod(r, onev, m);
         }
     }
     return r;
@@ -217,7 +217,7 @@ pub fn p256_mul_mod(a: [8]u32, b: [8]u32, m: [8]u32) -> [8]u32 {
 }
 
 pub fn p256_pow_mod(base: [8]u32, exp: [8]u32, m: [8]u32) -> [8]u32 {
-    var r = one();
+    var r = p256_one();
     var bit: usize = 256;
     while (bit > 0) {
         bit -= 1;
@@ -233,7 +233,7 @@ pub fn p256_pow_mod(base: [8]u32, exp: [8]u32, m: [8]u32) -> [8]u32 {
 }
 
 pub fn p256_inv_mod(a: [8]u32, m: [8]u32) -> [8]u32 {
-    var two = zero();
+    var two = p256_zero();
     two[0] = 2;
     let e = p256_sub_raw(m, two).v;
     return p256_pow_mod(a, e, m);
@@ -269,7 +269,7 @@ pub fn p256_n() -> [8]u32 {
     };
 }
 
-fn p_b() -> [8]u32 {
+pub fn p256_b() -> [8]u32 {
     return [8]u32{
         0x27D2604B,
         0x3BCE3C3E,
@@ -309,11 +309,11 @@ pub fn p256_gy() -> [8]u32 {
 }
 
 pub fn fp_add(a: [8]u32, b: [8]u32) -> [8]u32 {
-    return add_mod(a, b, p256_p());
+    return p256_add_mod(a, b, p256_p());
 }
 
 pub fn fp_sub(a: [8]u32, b: [8]u32) -> [8]u32 {
-    return sub_mod(a, b, p256_p());
+    return p256_sub_mod(a, b, p256_p());
 }
 
 pub fn fp_mul(a: [8]u32, b: [8]u32) -> [8]u32 {
@@ -341,17 +341,17 @@ struct AffPoint {
     ok: bool
 }
 
-fn pt_inf() -> Point {
-    return Point { x: zero(), y: zero(), z: zero() };
+pub fn p256_pt_inf() -> Point {
+    return Point { x: p256_zero(), y: p256_zero(), z: p256_zero() };
 }
 
-fn pt_affine(x: [8]u32, y: [8]u32) -> Point {
-    return Point { x: x, y: y, z: one() };
+pub fn p256_pt_affine(x: [8]u32, y: [8]u32) -> Point {
+    return Point { x: x, y: y, z: p256_one() };
 }
 
-fn pt_double(p: Point) -> Point {
-    if (is_zero256(p.z)) {
-        return pt_inf();
+fn p256_pt_double(p: Point) -> Point {
+    if (p256_is_zero(p.z)) {
+        return p256_pt_inf();
     }
     let delta = fp_mul(p.z, p.z); // Z^2
     let gamma = fp_mul(p.y, p.y); // Y^2
@@ -376,11 +376,11 @@ fn pt_double(p: Point) -> Point {
     return Point { x: x3, y: y3, z: z3 };
 }
 
-fn pt_add(p: Point, q: Point) -> Point {
-    if (is_zero256(p.z)) {
+fn p256_pt_add(p: Point, q: Point) -> Point {
+    if (p256_is_zero(p.z)) {
         return q;
     }
-    if (is_zero256(q.z)) {
+    if (p256_is_zero(q.z)) {
         return p;
     }
     let z1z1 = fp_mul(p.z, p.z);
@@ -391,9 +391,9 @@ fn pt_add(p: Point, q: Point) -> Point {
     let s2 = fp_mul(fp_mul(q.y, p.z), z1z1);
     if (u256_cmp(u1, u2) == 0) {
         if (u256_cmp(s1, s2) == 0) {
-            return pt_double(p);
+            return p256_pt_double(p);
         }
-        return pt_inf();
+        return p256_pt_inf();
     }
     let h = fp_sub(u2, u1);
     let r = fp_sub(s2, s1);
@@ -407,9 +407,9 @@ fn pt_add(p: Point, q: Point) -> Point {
     return Point { x: x3, y: y3, z: z3 };
 }
 
-fn pt_to_affine(p: Point) -> AffPoint {
-    if (is_zero256(p.z)) {
-        return AffPoint { x: zero(), y: zero(), ok: false };
+pub fn p256_pt_to_affine(p: Point) -> AffPoint {
+    if (p256_is_zero(p.z)) {
+        return AffPoint { x: p256_zero(), y: p256_zero(), ok: false };
     }
     let zi = fp_inv(p.z);
     let zi2 = fp_mul(zi, zi);
@@ -417,17 +417,17 @@ fn pt_to_affine(p: Point) -> AffPoint {
     return AffPoint { x: fp_mul(p.x, zi2), y: fp_mul(p.y, zi3), ok: true };
 }
 
-fn pt_mul(k: [8]u32, p: Point) -> Point {
-    var r = pt_inf();
+fn p256_pt_mul(k: [8]u32, p: Point) -> Point {
+    var r = p256_pt_inf();
     var bit: usize = 256;
     while (bit > 0) {
         bit -= 1;
-        r = pt_double(r);
+        r = p256_pt_double(r);
         let word = k[bit / 32];
         let sh: u32 = (bit % 32) as u32;
         let b: u32 = (word >> sh) & 1;
         if (b == 1) {
-            r = pt_add(r, p);
+            r = p256_pt_add(r, p);
         }
     }
     return r;
@@ -445,11 +445,11 @@ fn pt_mul(k: [8]u32, p: Point) -> Point {
 pub fn p256_ecdsa_verify(pub_x: *mut u8, pub_y: *mut u8, digest: *mut u8, r_bytes: *mut u8,
     s_bytes: *mut u8,) -> bool {
     let n = p256_n();
-    let qx = from_be(pub_x);
-    let qy = from_be(pub_y);
-    let r = from_be(r_bytes);
-    let s = from_be(s_bytes);
-    if (is_zero256(r) or is_zero256(s)) {
+    let qx = p256_from_be(pub_x);
+    let qy = p256_from_be(pub_y);
+    let r = p256_from_be(r_bytes);
+    let s = p256_from_be(s_bytes);
+    if (p256_is_zero(r) or p256_is_zero(s)) {
         return false;
     }
     if (u256_cmp(r, n) >= 0 or u256_cmp(s, n) >= 0) {
@@ -460,20 +460,20 @@ pub fn p256_ecdsa_verify(pub_x: *mut u8, pub_y: *mut u8, digest: *mut u8, r_byte
     let x2 = fp_mul(qx, qx);
     let x3 = fp_mul(x2, qx);
     let three_x = fp_add(fp_add(qx, qx), qx);
-    let rhs = fp_add(fp_sub(x3, three_x), p_b());
+    let rhs = fp_add(fp_sub(x3, three_x), p256_b());
     if (u256_cmp(y2, rhs) != 0) {
         return false;
     }
-    let e = from_be(digest);
+    let e = p256_from_be(digest);
     let w = p256_inv_mod(s, n);
     let u1 = p256_mul_mod(e, w, n);
     let u2 = p256_mul_mod(r, w, n);
-    let g = pt_affine(p256_gx(), p256_gy());
-    let q = pt_affine(qx, qy);
-    let p1 = pt_mul(u1, g);
-    let p2 = pt_mul(u2, q);
-    let sum = pt_add(p1, p2);
-    let aff = pt_to_affine(sum);
+    let g = p256_pt_affine(p256_gx(), p256_gy());
+    let q = p256_pt_affine(qx, qy);
+    let p1 = p256_pt_mul(u1, g);
+    let p2 = p256_pt_mul(u2, q);
+    let sum = p256_pt_add(p1, p2);
+    let aff = p256_pt_to_affine(sum);
     if (aff.ok == false) {
         return false;
     }
@@ -483,10 +483,10 @@ pub fn p256_ecdsa_verify(pub_x: *mut u8, pub_y: *mut u8, digest: *mut u8, r_byte
 
 /// 基点标量乘（测试/密钥交换用）：输出仿射 x/y（各 32 字节大端）。
 pub fn p256_mul_base(k: *mut u8, out_x: *mut u8, out_y: *mut u8) -> bool {
-    let kk = from_be(k);
-    let g = pt_affine(p256_gx(), p256_gy());
-    let p = pt_mul(kk, g);
-    let aff = pt_to_affine(p);
+    let kk = p256_from_be(k);
+    let g = p256_pt_affine(p256_gx(), p256_gy());
+    let p = p256_pt_mul(kk, g);
+    let aff = p256_pt_to_affine(p);
     if (aff.ok == false) {
         return false;
     }
@@ -497,10 +497,10 @@ pub fn p256_mul_base(k: *mut u8, out_x: *mut u8, out_y: *mut u8) -> bool {
 
 /// 任意点标量乘：输出仿射 x/y（各 32 字节大端）。
 pub fn p256_mul_point(k: *mut u8, px: *mut u8, py: *mut u8, out_x: *mut u8, out_y: *mut u8,) -> bool {
-    let kk = from_be(k);
-    let p = pt_affine(from_be(px), from_be(py));
-    let r = pt_mul(kk, p);
-    let aff = pt_to_affine(r);
+    let kk = p256_from_be(k);
+    let p = p256_pt_affine(p256_from_be(px), p256_from_be(py));
+    let r = p256_pt_mul(kk, p);
+    let aff = p256_pt_to_affine(r);
     if (aff.ok == false) {
         return false;
     }

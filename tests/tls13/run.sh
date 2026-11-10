@@ -537,6 +537,39 @@ else
 fi
 kill "$NC_PID" 2>/dev/null
 
+# 10d) P-384：secp384r1 + ecdsa-with-SHA384 证书（主机名匹配即可，无锚）
+openssl ecparam -name secp384r1 -genkey -noout -out "$TMP/p384.key" 2>/dev/null
+openssl req -new -x509 -key "$TMP/p384.key" -subj "/CN=localhost" -days 3 \
+    -addext "subjectAltName=DNS:localhost" -addext "extendedKeyUsage=serverAuth" \
+    -sha384 -out "$TMP/p384.pem" 2>/dev/null
+P384=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+openssl s_server -accept "$P384" -cert "$TMP/p384.pem" -key "$TMP/p384.key" -tls1_3 -www -quiet \
+    >"$TMP/srv_p384.log" 2>&1 </dev/null &
+P384_PID=$!
+i=0
+while [ $i -lt 40 ]; do
+    if python3 - "$P384" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(); s.settimeout(0.3)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except Exception:
+    raise SystemExit(1)
+finally:
+    s.close()
+PY
+    then break; fi
+    i=$((i+1)); sleep 0.2
+done
+"$TMP/tlsclient" "$P384" localhost >"$TMP/p384.out" 2>&1
+p384_rc=$?
+if [ "$p384_rc" -eq 0 ] && grep -q '^cert_verify=1$' "$TMP/p384.out" && grep -q '^http_ok=HTTP/1.0 200' "$TMP/p384.out"; then
+    ok "P-384 server: ecdsa_secp384r1_sha384 CertificateVerify verified (cert_verify=1, HTTP 200)"
+else
+    bad "P-384 server" "rc=$p384_rc $(head -8 "$TMP/p384.out")"
+fi
+kill "$P384_PID" 2>/dev/null
+
 # 11) KeyUpdate：客户端发 KeyUpdate(request_update=1)，服务器回自己的 KeyUpdate，
 #     双方密钥各前进一代后应用数据仍可正常收发（用 RSA 根锚的服务器）
 PORT8=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
