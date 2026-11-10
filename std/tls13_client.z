@@ -1013,6 +1013,8 @@ pub struct Conn {
     cert_seen: bool
     /// CertificateVerify 验签结果：1 通过、0 失败、-1 不支持的算法、-2 未收到。
     cert_verify: i32
+    /// 证书链验证结果（X509_CHAIN_* 或 -2 表示未提供信任锚）。
+    cert_chain: i32
     /// 服务器选择的 ALPN 协议（空串表示未协商）。
     alpn: [16]u8
     alpn_len: usize
@@ -1039,6 +1041,7 @@ fn new_conn(fd: i64) -> Conn {
         cert_time: -1,
         cert_seen: false,
         cert_verify: -2,
+        cert_chain: -2,
         alpn: [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
         alpn_len: 0,
         ok: false,
@@ -1183,7 +1186,7 @@ fn next_record(fd: i64, rbuf: *mut u8, rlen: *mut usize, enc: bool, use_chacha: 
 }
 
 /// 握手结果（内部）。
-struct HsOut {
+pub struct HsOut {
     conn: Conn
     ok: bool
     err: u8
@@ -1214,7 +1217,20 @@ pub fn tls13_connect_mode_public(host: str, port: u16, strict: bool) -> HsOut {
     return tls13_connect_mode(host, port, strict);
 }
 
+/// 带信任锚的连接（信任锚 = 调用方信任的签发者证书 DER）。
+///
+/// 要求：证书主机名匹配 + 有效期 + CertificateVerify 验签 + **证书由该信任锚签发**。
+/// 任一不满足即拒绝（`err=6`）。这使客户端可以用钉住的 CA/自签证书做真实校验，
+/// 而不依赖系统 CA bundle（那部分仍未实现，M4）。
+pub fn tls13_connect_trusted(host: str, port: u16, trust_der: *mut u8, trust_len: usize,) -> HsOut {
+    return tls13_connect_full(host, port, true, trust_der, trust_len);
+}
+
 fn tls13_connect_mode(host: str, port: u16, strict: bool) -> HsOut {
+    return tls13_connect_full(host, port, strict, (0 as usize) as *mut u8, 0);
+}
+
+fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, trust_len: usize,) -> HsOut {
     let fd = zrt_net_connect(host, port);
     if (fd < 0) {
         return HsOut { conn: new_conn(-1), ok: false, err: 1 };
@@ -1402,6 +1418,14 @@ fn tls13_connect_mode(host: str, port: u16, strict: bool) -> HsOut {
         0
     };
     var cert_verify: i32 = -2;
+    var cert_chain: i32 = -2;
+    var leaf_ready = false;
+    // 叶证书单独拷到稳定缓冲（hbuf 会随握手推进被 memmove，偏移不能留到循环之后用）
+    let leaf_raw = @alloc(8192) catch |e| {
+        return hs_fail(fd, 1);
+    };
+    let leaf_buf: *mut u8 = leaf_raw as *mut u8;
+    var leaf_len: usize = 0;
     var srv_fin: [32]u8 = z32();
     var th_before_ccs: [32]u8 = z32();
     var guard: usize = 0;
@@ -1451,6 +1475,13 @@ fn tls13_connect_mode(host: str, port: u16, strict: bool) -> HsOut {
                 break;
             }
             let mt = g8(hbuf, off);
+            if (dbg_on()) {
+                io.print("dbg_mt=");
+                io.print_int(mt as i64);
+                io.print(" len=");
+                io.print_int(mlen as i64);
+                io.println("");
+            }
             if (mt == 20) {
                 // Finished
                 tr_hash(&mut tr, (&mut th_before_ccs[0]) as *mut u8);
@@ -1549,6 +1580,15 @@ fn tls13_connect_mode(host: str, port: u16, strict: bool) -> HsOut {
                 // 取首张证书公钥（供 CertificateVerify 验签）
                 let first_cert = first_cert_range(hbuf + off, mlen);
                 if (first_cert.ok) {
+                    if (first_cert.len <= 8192) {
+                        var lc: usize = 0;
+                        while (lc < first_cert.len) {
+                            *(leaf_buf + lc) = *(hbuf + off + first_cert.off + lc);
+                            lc += 1;
+                        }
+                        leaf_len = first_cert.len;
+                        leaf_ready = true;
+                    }
                     let pubk = cert_public_key(hbuf + off + first_cert.off, first_cert.len);
                     if (pubk.ok) {
                         cert_pub_ok = true;
@@ -1576,6 +1616,13 @@ fn tls13_connect_mode(host: str, port: u16, strict: bool) -> HsOut {
     }
     if (got_fin == false) {
         return hs_fail(fd, 2);
+    }
+
+    // ---- 4b) 证书链验证（提供信任锚时）
+    if (trust_len > 0 and leaf_ready) {
+        let now_ns2 = time.time_wall_clock_ns();
+        let now2: i64 = (now_ns2 / 1000000000) as i64;
+        cert_chain = x509.x509_verify_issued_by(leaf_buf, leaf_len, trust_der, trust_len, now2,);
     }
 
     // ---- 5) 应用密钥（transcript 到 server Finished 为止）
@@ -1643,15 +1690,23 @@ fn tls13_connect_mode(host: str, port: u16, strict: bool) -> HsOut {
     c.alpn = alpn_bytes;
     c.alpn_len = alpn_len;
     c.cert_verify = cert_verify;
+    c.cert_chain = cert_chain;
     c.ok = true;
     if (strict) {
-        if (cert_seen == false or cert_host != 1 or cert_time != 1 or cert_verify != 1) {
+        var chain_ok = true;
+        if (trust_len > 0) {
+            chain_ok = (cert_chain == x509.X509_CHAIN_OK);
+        }
+        if (cert_seen == false or cert_host != 1 or cert_time != 1 or cert_verify != 1 or
+            chain_ok == false) {
             // 严格模式：证书主机名不匹配/过期/缺失 → 拒绝（签名校验仍缺，见模块文档）
             let _cl = zrt_net_close(fd);
             var bad = new_conn(-1);
             bad.cert_seen = cert_seen;
             bad.cert_host = cert_host;
             bad.cert_time = cert_time;
+            bad.cert_verify = cert_verify;
+            bad.cert_chain = cert_chain;
             return HsOut { conn: bad, ok: false, err: 5 };
         }
     }
@@ -2052,6 +2107,12 @@ fn verify_certificate_verify(msg: *mut u8, mlen: usize, qx: *mut u8, qy: *mut u8
         return 1;
     }
     return 0;
+}
+
+/// 证书链验证结果：1 通过、0 签名不符、-1 名称不匹配、-2 未提供信任锚/未收到证书、
+/// -3 签发者过期、-4 非 EC 公钥。
+pub fn client_cert_chain(c: *mut Conn) -> i32 {
+    return (*c).cert_chain;
 }
 
 /// 服务器选择的 ALPN 协议（未协商返回空串）。

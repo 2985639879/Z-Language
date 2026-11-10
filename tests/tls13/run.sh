@@ -19,6 +19,7 @@ cleanup() {
     [ -n "${SRV_PID:-}" ] && kill "$SRV_PID" 2>/dev/null
     [ -n "${SRV2_PID:-}" ] && kill "$SRV2_PID" 2>/dev/null
     [ -n "${SRV3_PID:-}" ] && kill "$SRV3_PID" 2>/dev/null
+    [ -n "${SRV4_PID:-}" ] && kill "$SRV4_PID" 2>/dev/null
     rm -rf "$TMP"
 }
 trap cleanup EXIT HUP INT TERM
@@ -168,7 +169,51 @@ else
 fi
 kill "$SRV3_PID" 2>/dev/null
 
-# 5) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
+# 5) 证书链验证（信任锚）：CA 签发叶证书 → 正确锚通过、错误锚被拒
+openssl ecparam -name prime256v1 -genkey -noout -out "$TMP/ca.key" 2>/dev/null
+openssl req -new -x509 -key "$TMP/ca.key" -subj "/CN=Z Test CA" -days 5 -out "$TMP/ca.pem" 2>/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "$TMP/lf.key" 2>/dev/null
+openssl req -new -key "$TMP/lf.key" -subj "/CN=localhost" -out "$TMP/lf.csr" 2>/dev/null
+openssl x509 -req -in "$TMP/lf.csr" -CA "$TMP/ca.pem" -CAkey "$TMP/ca.key" -CAcreateserial \
+    -days 3 -out "$TMP/lf.pem" -extfile <(printf "subjectAltName=DNS:localhost\n") 2>/dev/null
+openssl x509 -in "$TMP/ca.pem" -outform DER -out "$TMP/ca.der" 2>/dev/null
+openssl x509 -in "$TMP/lf.pem" -outform DER -out "$TMP/lf.der" 2>/dev/null
+PORT4=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+openssl s_server -accept "$PORT4" -cert "$TMP/lf.pem" -key "$TMP/lf.key" -tls1_3 -www -quiet >"$TMP/srv4.log" 2>&1 </dev/null &
+SRV4_PID=$!
+i=0
+while [ $i -lt 40 ]; do
+    if python3 - "$PORT4" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(); s.settimeout(0.3)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except Exception:
+    raise SystemExit(1)
+finally:
+    s.close()
+PY
+    then break; fi
+    i=$((i+1)); sleep 0.2
+done
+"$TMP/tlsclient" "$PORT4" localhost strict "$TMP/ca.der" >"$TMP/chain_ok.out" 2>&1
+ch_rc=$?
+if [ "$ch_rc" -eq 0 ] && grep -q '^cert_chain=1$' "$TMP/chain_ok.out" && grep -q '^cert_verify=1$' "$TMP/chain_ok.out" \
+    && grep -q '^http_ok=HTTP/1.0 200' "$TMP/chain_ok.out"; then
+    ok "chain verification with pinned CA anchor (cert_chain=1, cert_verify=1, HTTP 200)"
+else
+    bad "chain verification (pinned CA)" "rc=$ch_rc $(head -10 "$TMP/chain_ok.out")"
+fi
+"$TMP/tlsclient" "$PORT4" localhost strict "$TMP/lf.der" >"$TMP/chain_bad.out" 2>&1
+cb_rc=$?
+if [ "$cb_rc" -eq 1 ] && grep -q '^fail=5$' "$TMP/chain_bad.out"; then
+    ok "wrong trust anchor rejected (exit 1, fail=5)"
+else
+    bad "wrong trust anchor" "rc=$cb_rc $(head -6 "$TMP/chain_bad.out")"
+fi
+kill "$SRV4_PID" 2>/dev/null
+
+# 6) 非 TLS 端点：握手必须以协议/IO 错误失败（不是崩溃、不是 0 退出）
 python3 -c '
 import socket, sys, time
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

@@ -1,7 +1,7 @@
-# 规范 ↔ 实现对照矩阵（M3-52）
+# 规范 ↔ 实现对照矩阵（M3-53）
 
 > 规范：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-52**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+> 当前里程碑：**M3-53**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 > 本表按规范章节逐节给出**真实**实现状态，遵循 §23 路线图规则：未实现的能力必须显式标注，
 > 禁止默认假装可用。历史里程碑验收见文末附录 1–28，逐节证据见
 > [`m1-report.md`](m1-report.md)、[`safety-checks.md`](safety-checks.md)、[`compliance-report.md`](compliance-report.md)。
@@ -1131,3 +1131,17 @@
 - **安全现状**：`cert_verify=1` 证明对端持有该证书私钥，配合主机名匹配可抗「无该域名证书」的 MITM；
   但**无证书链/信任锚**（不能判断是否公共 CA 签发）、仅支持 `ecdsa_secp256r1_sha256`
   （RSA/secp384r1 得 `cert_verify=-1`）→ 仍不可直接生产使用。
+
+## 附 79：M3-53（2026-11-09）— 信任锚链验证 + `tls13_connect_trusted`（RFC-0068）
+
+- `std/x509.z`：`x509_issuer_range`/`x509_subject_range`（DER 范围）与
+  `x509_verify_issued_by(leaf, issuer, now)`：issuer 名称精确匹配 → 锚有效期 → 仅
+  `ecdsa-with-SHA256` → 锚公钥 EC P-256 → `SHA256(leaf.tbs)` 验签；返回
+  `X509_CHAIN_OK/BAD_SIG/NAME_MISMATCH/UNSUPPORTED_ALG/EXPIRED/NOT_EC`。
+- `std/tls13_client.z`：`tls13_connect_trusted(host, port, trust_der, trust_len)`（严格模式 + 链必须 OK，
+  否则 `err=5`）；`client_cert_chain()`；失败连接也带诊断字段。
+  修复：叶证书原以 `hbuf` 偏移保存，而 `hbuf` 会随握手推进 memmove → 改为**拷贝到独立缓冲**。
+- 证据：x509 **8 passed**（CA/叶证书真实链：正确锚 OK、自锚 NAME_MISMATCH、篡改签名 BAD_SIG、
+  锚过期 EXPIRED）；`tests/tls13` **10/10**（新增「正确锚 → chain=1 + HTTP 200」与「错误锚 → 拒绝 exit 1」）。
+- **安全现状**：自签/私有 CA（钉住信任锚）场景现在具备真实校验能力。仍缺公共 CA 根证书存储、
+  多级链构建、BasicConstraints/EKU、CRL/OCSP → 公网 HTTPS 仍不能开箱即用；仅 ECDSA P-256。

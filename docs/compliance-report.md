@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-52）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-53）
 
-- 日期：2026-11-09（M3-52）
+- 日期：2026-11-09（M3-53）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -226,7 +226,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   本地离线漏洞库审计（§13.3）；注册表 token 优先级/Bearer 校验；`z repl`；`z ui emit-z -o`；
   **HKDF + TLS 1.3 密钥调度地基**（RFC 5869/8448 向量，RFC-0057）。
 - **仍未实现（如实，均为 M4 或超范围）**：
-  1. **§18.2/§10.2 TLS 剩余**：握手（M3-48）与主机名/有效期检查（M3-49）已实现；握手/主机名/有效期/**ECDSA P-256 验签**已实现（M3-52），仍缺**证书链与信任锚（公共 CA 根）**、RSA/secp384r1 验签（因此仍不可直接用于生产）、服务端 TLS、h2-over-TLS 集成、会话票据/0-RTT、KeyUpdate 收发、OCSP；
+  1. **§18.2/§10.2 TLS 剩余**：握手（M3-48）与主机名/有效期检查（M3-49）已实现；握手/主机名/有效期/ECDSA P-256 验签/**信任锚链验证**已实现（M3-52/53，钉住锚的自签与私有 CA 场景可用），仍缺**公共 CA 根证书存储、多级链构建、BasicConstraints/EKU、CRL/OCSP**、RSA/secp384r1 验签（因此公网 HTTPS 仍不能开箱即用）、服务端 TLS、h2-over-TLS、会话票据/0-RTT、KeyUpdate 收发；
   2. **§9/§10 完整异步 I/O**：io_uring 后端、流式背压（epoll + C10K 已达成）；
   3. **§12 JIT/增量/热重载**（⛔ 超范围）；**§15.1 Windows GUI/注册表**（⛔ 超范围）；
      **§15.3 数据层**（官方独立库 z-db/z-cache/z-mq，非本仓库范围）；
@@ -239,7 +239,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   10. **§10.7 按服务/尾部采样、审计存储**；**§18 完整 HTML 解析、语言级 volatile、
       CSRF nonce 轮换**；**超范围**：macOS 打包、WASM 后端、官方公共注册表。
 - **门禁现状**：单测 **1704**（17 模块计数之和）、e2e **49/49 + 71/71**、fmt **252 文件**、
-  docs_check/code_size（评审基线）/coverage gate/lint（54 文件 0 error/42 warning）/平台矩阵/
+  docs_check/code_size（评审基线）/coverage gate/lint（54 文件 0 error/44 warning）/平台矩阵/
   跨构建 6/6/算法注册表/高并发/C10K quick/ws_client/http_gzip/fastcgi mpx/http2 17/17/
   x11 mock 58/58/security/repl/mock/tls-key-schedule 等全绿。
 - 所有未实现项均以显式诊断/退出码/文档标注呈现，**不静默降级、不虚报**（§23.1 诚实原则）。

@@ -923,6 +923,14 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - 证据：p256 **3 passed**（对 Python 向量）；真实证书 `verify=1`/篡改 `tampered=0`；tests/tls13 **8/8**。
 - 限制（M4）：无证书链/信任锚（不能判断公共 CA 签发）、仅 `ecdsa_secp256r1_sha256`。
 
+## 4.80 M3-53 信任锚链验证（RFC-0068）
+
+- `x509_verify_issued_by`：名称精确匹配 + 锚有效期 + ECDSA-SHA256 + P-256 验签；
+  客户端 `tls13_connect_trusted` 要求链通过（否则 err=5），`client_cert_chain()` 暴露结果。
+- 修复：叶证书缓冲被 hbuf 的 memmove 破坏 → 改为独立拷贝。
+- 证据：x509 **8 passed**；tests/tls13 **10/10**（正确锚 chain=1 + HTTP 200；错误锚拒绝）。
+- 限制（M4）：无公共 CA 根存储/多级链构建/BasicConstraints/EKU/CRL/OCSP；仅 ECDSA P-256。
+
 ## 5. 已实现 / 未实现（摘要）
 
 **已实现**（有测试/门禁）：完整表达式/语句/声明语法（`;` 语句、block-like、`defer`、`unsafe`、

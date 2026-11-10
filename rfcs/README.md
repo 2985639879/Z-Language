@@ -77,7 +77,8 @@
 | [0064](rfc-0064-tls13-cert-checks.md) | 证书主机名/有效期检查 + 严格模式 | 已实现（无签名校验） | M3-49 |
 | [0065](rfc-0065-tls13-alpn.md) | TLS 1.3 ALPN 协商 | 已实现（http/1.1） | M3-50 |
 | [0066](rfc-0066-x509-signature-ranges.md) | X.509 签名/TBS/SPKI 字节范围 | 已实现 | M3-51 |
-| [0067](rfc-0067-p256-ecdsa-verify.md) | P-256 ECDSA 验签 + CertificateVerify | 已实现（无链/信任锚） | M3-52 |
+| [0067](rfc-0067-p256-ecdsa-verify.md) | P-256 ECDSA 验签 + CertificateVerify | 已实现 | M3-52 |
+| [0068](rfc-0068-x509-chain-trust-anchor.md) | 信任锚链验证 + tls13_connect_trusted | 已实现（无公共 CA 存储） | M3-53 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。
