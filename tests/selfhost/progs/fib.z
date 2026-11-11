@@ -1,0 +1,15 @@
+module main;
+
+// 参考实现（Zig 前端 + C99 后端）编译的斐波那契；与 Z 后端 selfhost/calc.z 的结果必须一致。
+fn main() -> i32 {
+    var a: i32 = 0;
+    var b: i32 = 1;
+    var i: i32 = 0;
+    while (i < 10) {
+        let t = a + b;
+        a = b;
+        b = t;
+        i = i + 1;
+    }
+    return a;
+}

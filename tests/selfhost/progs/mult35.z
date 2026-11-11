@@ -1,0 +1,22 @@
+module main;
+
+// 参考实现版：20 以下所有 3 或 5 的倍数之和（= 78）。
+fn main() -> i32 {
+    var i: i32 = 0;
+    var a: i32 = 3;
+    var b: i32 = 5;
+    var s: i32 = 0;
+    while (i < 20) {
+        if (i == a) {
+            s = s + i;
+            a = a + 3;
+        } else {
+            if (i == b) {
+                s = s + i;
+                b = b + 5;
+            }
+        }
+        i = i + 1;
+    }
+    return s;
+}

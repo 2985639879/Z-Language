@@ -387,6 +387,39 @@ FLOWS
     fi
 fi
 
+# 15) 阶段 D1-7：Z 后端与**参考实现**在同一算法程序上结果一致
+#     同一算法分别用 `./z build`（参考实现）与 Z 后端（selfhost/calc.z）编译，退出码必须相同。
+if [ -x "$TMP/zcalc" ]; then
+    afail=""
+    acount=0
+    while IFS='|' read -r name zprog; do
+        [ -z "$name" ] && continue
+        acount=$((acount+1))
+        ref_rc="?"
+        if "$Z" build "tests/selfhost/progs/$name.z" -o "$TMP/ref-$name" >/dev/null 2>&1; then
+            "$TMP/ref-$name" >/dev/null 2>&1
+            ref_rc=$?
+        fi
+        z_rc="?"
+        if "$TMP/zcalc" "$TMP/z-$name" "$zprog" >/dev/null 2>&1; then
+            chmod +x "$TMP/z-$name" 2>/dev/null || true
+            "$TMP/z-$name" >/dev/null 2>&1
+            z_rc=$?
+        fi
+        if [ "$ref_rc" = "?" ] || [ "$z_rc" = "?" ] || [ "$ref_rc" != "$z_rc" ]; then
+            afail="$afail {$name: ref=$ref_rc zback=$z_rc}"
+        fi
+    done <<'ALGOS'
+fib|let a = 0; let b = 1; let i = 0; while (i < 10) { let t = a + b; a = b; b = t; i = i + 1; } return a;
+mult35|let i = 0; let a = 3; let b = 5; let s = 0; while (i < 20) { if (i == a) { s = s + i; a = a + 3; } else { if (i == b) { s = s + i; b = b + 5; } } i = i + 1; } return s;
+ALGOS
+    if [ -z "$afail" ]; then
+        ok "Z backend agrees with the reference compiler on $acount algorithm programs"
+    else
+        bad "Z backend vs reference" "$afail"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
