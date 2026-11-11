@@ -140,6 +140,28 @@ else
     bad "z ast oracle" "$(head -6 "$TMP/ast.txt")"
 fi
 
+# 7) 阶段 B2：**Z 版声明级 parser** 与 `z ast` 逐文件一致
+if "$Z" build selfhost/ast.z -o "$TMP/zast" >"$TMP/astbuild.log" 2>&1; then
+    ok "build selfhost/ast.z (Z-written declaration parser)"
+    PFILES=$(ls examples/*.z tests/cases/*.z std/*.z std/algorithms/*.z 2>/dev/null)
+    PTOT=$(printf '%s\n' $PFILES | wc -l)
+    pbad=""
+    pcount=0
+    for f in $PFILES; do
+        pcount=$((pcount+1))
+        if ! diff -q <("$TMP/zast" "$f" 2>/dev/null) <("$Z" ast "$f" 2>/dev/null) >/dev/null 2>&1; then
+            pbad="$pbad $(basename "$f")"
+        fi
+    done
+    if [ -z "$pbad" ]; then
+        ok "declaration-level parser parity on $PTOT files (module/imports/fn/struct/enum/const + type shapes identical)"
+    else
+        bad "declaration-level parser parity" "differing:$pbad"
+    fi
+else
+    bad "build selfhost/ast.z" "$(cat "$TMP/astbuild.log")"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

@@ -1,0 +1,2887 @@
+#![unsafe]
+
+//! Z 自举阶段 B2：**用 Z 写的顶层声明 parser**。
+//!
+//! 不构造完整 AST，而是产出与 `z ast`（参考实现 dump）**同格式**的文本，便于逐文件 diff：
+//! `module=/unsafe=/imports=/fns=/structs=/enums=/consts=/ifaces=/impls=/errsets=` +
+//! 每条 `import`/`fn`/`struct`/`enum`/`const` 明细；类型用递归 shape 表示
+//! （`named:i32`、`ptr:mut:named:u8`、`array:4:named:u8`、`optional:…`、`errorunion:…`、
+//! `func/N->…`、`errorset:S:…`）。
+//!
+//! 限制：只解析**顶层结构**（跳过函数体/构造体内部）；语句与表达式级 AST 属阶段 B3。
+
+import std.io;
+import std.selflex;
+import std.text;
+
+/// 解析上下文。
+pub struct P {
+    src: str
+    path: str
+    toks: *mut selflex.Tok
+    n: usize
+    i: usize
+}
+
+fn tag_at(p: *P, k: usize) -> usize {
+    if ((*p).i + k >= (*p).n) {
+        return selflex.tag_id("eof");
+    }
+    let t = *(((*p).toks + (*p).i + k));
+    return t.tag;
+}
+
+fn text_at(p: *mut P, k: usize) -> str {
+    if ((*p).i + k >= (*p).n) {
+        return "";
+    }
+    let t = *(((*p).toks + (*p).i + k));
+    let base = (&mut (*p).src[0]) as *mut u8;
+    return selflex.substr_ptr(base, t.off, t.off + t.len);
+}
+
+fn is_tok(p: *P, name: str) -> bool {
+    return tag_at(p, 0) == selflex.tag_id(name);
+}
+
+fn at_k(p: *P, k: usize, name: str) -> bool {
+    return tag_at(p, k) == selflex.tag_id(name);
+}
+
+fn is_eof(p: *P) -> bool {
+    return (*p).i >= (*p).n;
+}
+
+fn bump(p: *mut P) -> void {
+    if ((*p).i < (*p).n) {
+        (*p).i += 1;
+    }
+}
+
+fn skip_trivia(p: *mut P) -> void {
+    while (not is_eof(p)) {
+        let t = tag_at(p, 0);
+        if (t == selflex.tag_id("newline") or t == selflex.tag_id("line_comment") or t ==
+            selflex.tag_id("doc_comment") or t == selflex.tag_id("block_comment")) {
+            (*p).i += 1;
+            continue;
+        }
+        return;
+    }
+}
+
+/// 跳到下一个 `;`（含）或配对 `}` 之后。
+fn skip_item(p: *mut P) -> void {
+    var depth: usize = 0;
+    while (not is_eof(p)) {
+        let t = tag_at(p, 0);
+        if (t == selflex.tag_id("l_brace")) {
+            depth += 1;
+            (*p).i += 1;
+            continue;
+        }
+        if (t == selflex.tag_id("r_brace")) {
+            if (depth > 0) {
+                depth -= 1;
+                (*p).i += 1;
+                if (depth == 0) {
+                    return;
+                }
+                continue;
+            }
+            (*p).i += 1;
+            return;
+        }
+        if (t == selflex.tag_id("semicolon") and depth == 0) {
+            (*p).i += 1;
+            return;
+        }
+        (*p).i += 1;
+    }
+}
+
+/// 跳过 `<...>`（泛型参数表）。
+fn skip_angle(p: *mut P) -> void {
+    if (not is_tok(p, "lt")) {
+        return;
+    }
+    var depth: usize = 0;
+    while (not is_eof(p)) {
+        let t = tag_at(p, 0);
+        if (t == selflex.tag_id("lt")) {
+            depth += 1;
+            (*p).i += 1;
+            continue;
+        }
+        if (t == selflex.tag_id("gt")) {
+            depth -= 1;
+            (*p).i += 1;
+            if (depth == 0) {
+                return;
+            }
+            continue;
+        }
+        if (t == selflex.tag_id("gt_gt")) {
+            (*p).i += 1;
+            if (depth <= 2) {
+                return;
+            }
+            depth -= 2;
+            continue;
+        }
+        (*p).i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 类型 shape（与 compiler/src/main.zig 的 shapeOfType 对齐，直接打印）
+// ---------------------------------------------------------------------------
+
+fn pr(s: str) -> void {
+    io.print(s);
+}
+
+fn pr_num(v: usize) -> void {
+    io.print_int(v as i64);
+}
+
+fn print_shape(p: *mut P) -> void {
+    skip_trivia(p);
+    let t = tag_at(p, 0);
+    if (t == selflex.tag_id("l_bracket")) {
+        (*p).i += 1;
+        if (is_tok(p, "int_lit")) {
+            pr("array:");
+            pr(text_at(p, 0));
+            pr(":");
+            (*p).i += 1;
+            if (is_tok(p, "r_bracket")) {
+                (*p).i += 1;
+            }
+            print_shape(p);
+            return;
+        }
+        if (is_tok(p, "star")) {
+            (*p).i += 1;
+            if (is_tok(p, "r_bracket")) {
+                (*p).i += 1;
+            }
+            pr("manyptr:");
+            print_shape(p);
+            return;
+        }
+        if (is_tok(p, "ident") and @len(text_at(p, 0)) == 1) {
+            // [_]T（长度推断）或 [N:param]
+            let w = text_at(p, 0);
+            if (w[0] == 95) {
+                (*p).i += 1;
+                if (is_tok(p, "r_bracket")) {
+                    (*p).i += 1;
+                }
+                pr("inferred:");
+                print_shape(p);
+                return;
+            }
+        }
+        // [N]T 其中 N 是 comptime 参数名
+        if (is_tok(p, "ident")) {
+            pr("arrayparam:");
+            pr(text_at(p, 0));
+            pr(":");
+            (*p).i += 1;
+            if (is_tok(p, "r_bracket")) {
+                (*p).i += 1;
+            }
+            print_shape(p);
+            return;
+        }
+        if (is_tok(p, "r_bracket")) {
+            (*p).i += 1;
+            pr("slice:");
+            print_shape(p);
+            return;
+        }
+        (*p).i += 1;
+        pr("slice:");
+        print_shape(p);
+        return;
+    }
+    if (t == selflex.tag_id("question")) {
+        (*p).i += 1;
+        pr("optional:");
+        print_shape(p);
+        return;
+    }
+    if (t == selflex.tag_id("bang")) {
+        (*p).i += 1;
+        pr("errorunion:");
+        print_shape(p);
+        return;
+    }
+    if (t == selflex.tag_id("amp")) {
+        (*p).i += 1;
+        if (is_tok(p, "kw_mut")) {
+            (*p).i += 1;
+            pr("ptr:mut:");
+        } else {
+            pr("ptr:const:");
+        }
+        print_shape(p);
+        return;
+    }
+    if (t == selflex.tag_id("star")) {
+        (*p).i += 1;
+        if (is_tok(p, "kw_mut")) {
+            (*p).i += 1;
+            pr("rawptr:mut:");
+        } else {
+            pr("rawptr:const:");
+        }
+        print_shape(p);
+        return;
+    }
+    if (t == selflex.tag_id("kw_fn")) {
+        (*p).i += 1;
+        var count: usize = 0;
+        if (is_tok(p, "l_paren")) {
+            (*p).i += 1;
+            var depth: usize = 1;
+            var expect_param = true;
+            while (not is_eof(p) and depth > 0) {
+                let tt = tag_at(p, 0);
+                if (tt == selflex.tag_id("l_paren")) {
+                    depth += 1;
+                } else if (tt == selflex.tag_id("r_paren")) {
+                    depth -= 1;
+                    if (depth == 0) {
+                        if (expect_param and count > 0) {}
+                        (*p).i += 1;
+                        break;
+                    }
+                } else if (tt == selflex.tag_id("comma") and depth == 1) {
+                    count += 1;
+                }
+                (*p).i += 1;
+            }
+            // 参数计数：非空的最后一个参数也要计
+            var any = false;
+            var k: usize = 0;
+            var j = (*p).i;
+            while (j > 0) {
+                j -= 1;
+                let tk = *(((*p).toks + j));
+                if (tk.tag == selflex.tag_id("l_paren")) {
+                    k = j;
+                    break;
+                }
+            }
+            if ((*p).i >= 2 and k + 1 < (*p).i - 1) {
+                any = true;
+            }
+            if (any) {
+                count += 1;
+            }
+        }
+        pr("func/");
+        pr_num(count);
+        if (is_tok(p, "arrow")) {
+            (*p).i += 1;
+            pr("->");
+            print_shape(p);
+        }
+        return;
+    }
+    if (t == selflex.tag_id("kw_dyn")) {
+        (*p).i += 1;
+        pr("named:dyn ");
+        if (is_tok(p, "ident")) {
+            pr(text_at(p, 0));
+            (*p).i += 1;
+        }
+        return;
+    }
+    if (t == selflex.tag_id("ident")) {
+        let name = text_at(p, 0);
+        (*p).i += 1;
+        if (is_tok(p, "bang")) {
+            // `Set!T`
+            (*p).i += 1;
+            pr("errorset:");
+            pr(name);
+            pr(":");
+            print_shape(p);
+            return;
+        }
+        if (is_tok(p, "lt")) {
+            pr("named:");
+            pr(name);
+            pr("<");
+            (*p).i += 1;
+            var first = true;
+            while (not is_eof(p) and not is_tok(p, "gt") and not is_tok(p, "gt_gt")) {
+                if (is_tok(p, "comma")) {
+                    (*p).i += 1;
+                    continue;
+                }
+                if (not first) {
+                    pr(",");
+                }
+                first = false;
+                if (is_tok(p, "int_lit")) {
+                    pr("int:");
+                    pr(text_at(p, 0));
+                    (*p).i += 1;
+                } else {
+                    print_shape(p);
+                }
+            }
+            if (is_tok(p, "gt")) {
+                (*p).i += 1;
+            }
+            pr(">");
+            return;
+        }
+        pr("named:");
+        pr(name);
+        // 模块限定名 `net.TcpStream`
+        while (is_tok(p, "dot") and at_k(p, 1, "ident")) {
+            (*p).i += 1;
+            pr(".");
+            pr(text_at(p, 0));
+            (*p).i += 1;
+        }
+        return;
+    }
+    // 兜底：未知/无效类型——必须消费一个 token 以保证外层循环能推进
+    pr("unparsed");
+    if (not is_eof(p)) {
+        (*p).i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 顶层声明 dump（与 `z ast` 同格式）
+// ---------------------------------------------------------------------------
+
+struct Counts {
+    imports: usize
+    fns: usize
+    structs: usize
+    enums: usize
+    consts: usize
+    ifaces: usize
+    impls: usize
+    errsets: usize
+}
+
+fn count_items(p: *mut P, c: *mut Counts) -> void {
+    while (true) {
+        skip_trivia(p);
+        if (is_eof(p)) {
+            return;
+        }
+        let t = tag_at(p, 0);
+        if (t == selflex.tag_id("kw_pub") or t == selflex.tag_id("kw_shared")) {
+            (*p).i += 1;
+            continue;
+        }
+        if (t == selflex.tag_id("hash")) {
+            // `#[test]` 之类的属性：跳到 `]`
+            while (not is_eof(p) and not is_tok(p, "r_bracket")) {
+                (*p).i += 1;
+            }
+            if (is_tok(p, "r_bracket")) {
+                (*p).i += 1;
+            }
+            continue;
+        }
+        if (t == selflex.tag_id("kw_import")) {
+            (*c).imports += 1;
+            skip_item(p);
+            continue;
+        }
+        if (t == selflex.tag_id("kw_extern")) {
+            (*p).i += 1;
+            // `extern fn ...` 或 `extern "lib" fn`
+            if (is_tok(p, "string_lit")) {
+                (*p).i += 1;
+            }
+            continue;
+        }
+        if (t == selflex.tag_id("kw_fn")) {
+            (*c).fns += 1;
+            skip_item(p);
+            continue;
+        }
+        if (t == selflex.tag_id("kw_struct") or t == selflex.tag_id("kw_class")) {
+            (*c).structs += 1;
+            skip_item(p);
+            continue;
+        }
+        if (t == selflex.tag_id("kw_enum")) {
+            (*c).enums += 1;
+            skip_item(p);
+            continue;
+        }
+        if (t == selflex.tag_id("kw_const") or t == selflex.tag_id("kw_var")) {
+            (*c).consts += 1;
+            skip_item(p);
+            continue;
+        }
+        if (t == selflex.tag_id("kw_interface")) {
+            (*c).ifaces += 1;
+            skip_item(p);
+            continue;
+        }
+        if (t == selflex.tag_id("kw_impl")) {
+            (*c).impls += 1;
+            skip_item(p);
+            continue;
+        }
+        if (t == selflex.tag_id("ident") and @len(text_at(p, 0)) == 5 and text_at(p, 0)[0] ==
+            101) {
+            // `error Name { ... }`（错误集声明）
+            (*c).errsets += 1;
+            skip_item(p);
+            continue;
+        }
+        (*p).i += 1;
+    }
+}
+
+fn print_dotted_path(p: *mut P) -> str {
+    var out: [256]u8 = [256]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var n: usize = 0;
+    while (not is_eof(p)) {
+        let t = tag_at(p, 0);
+        if (t == selflex.tag_id("semicolon") or t == selflex.tag_id("kw_as")) {
+            break;
+        }
+        if (t == selflex.tag_id("ident") or t == selflex.tag_id("dot")) {
+            let w = text_at(p, 0);
+            var k: usize = 0;
+            while (k < @len(w) and n < 255) {
+                out[n] = w[k];
+                n += 1;
+                k += 1;
+            }
+            (*p).i += 1;
+            continue;
+        }
+        break;
+    }
+    let base = (&mut out[0]) as *mut u8;
+    return selflex.substr_ptr(base, 0, n);
+}
+
+/// 解析并打印顶层声明 dump。返回 0（成功）或负的错误数。
+pub fn dump(alloc_size: usize, src: str, path: str) -> i32 {
+    var toks_raw = @alloc(alloc_size * 32) catch |e| {
+        return -1;
+    };
+    var toks: *mut selflex.Tok = toks_raw as *mut selflex.Tok;
+    var errs: usize = 0;
+    let n = selflex.lex_into(src, toks, alloc_size, &mut errs);
+    var p = P { src: src, path: path, toks: toks, n: n, i: 0 };
+    var mod_name: str = "";
+    var is_unsafe = false;
+    // 前导属性 `#![unsafe]` 等可能在 `module` 之前
+    skip_trivia(&mut p);
+    while (is_tok(&mut p, "hash")) {
+        is_unsafe = true;
+        while (not is_eof(&mut p)) {
+            if (is_tok(&mut p, "r_bracket")) {
+                p.i += 1;
+                break;
+            }
+            p.i += 1;
+        }
+        skip_trivia(&mut p);
+    }
+    if (is_tok(&mut p, "kw_module")) {
+        p.i += 1;
+        if (is_tok(&mut p, "ident")) {
+            mod_name = text_at(&mut p, 0);
+            p.i += 1;
+        }
+        while (not is_eof(&mut p)) {
+            if (is_tok(&mut p, "semicolon")) {
+                break;
+            }
+            p.i += 1;
+        }
+        if (is_tok(&mut p, "semicolon")) {
+            p.i += 1;
+        }
+    }
+    skip_trivia(&mut p);
+    if (is_tok(&mut p, "hash")) {
+        is_unsafe = true;
+        while (not is_eof(&mut p)) {
+            if (is_tok(&mut p, "r_bracket")) {
+                break;
+            }
+            p.i += 1;
+        }
+        if (is_tok(&mut p, "r_bracket")) {
+            p.i += 1;
+        }
+    }
+    var c = Counts {
+        imports: 0,
+        fns: 0,
+        structs: 0,
+        enums: 0,
+        consts: 0,
+        ifaces: 0,
+        impls: 0,
+        errsets: 0
+    };
+    let save = p.i;
+    count_items(&mut p, &mut c);
+    pr(path);
+    pr(" ");
+    pr("module=");
+    pr(mod_name);
+    pr(" unsafe=");
+    if (is_unsafe) {
+        pr("1");
+    } else {
+        pr("0");
+    }
+    pr(" imports=");
+    pr_num(c.imports);
+    pr(" fns=");
+    pr_num(c.fns);
+    pr(" structs=");
+    pr_num(c.structs);
+    pr(" enums=");
+    pr_num(c.enums);
+    pr(" consts=");
+    pr_num(c.consts);
+    pr(" ifaces=");
+    pr_num(c.ifaces);
+    pr(" impls=");
+    pr_num(c.impls);
+    pr(" errsets=");
+    pr_num(c.errsets);
+    io.println("");
+    p.i = save;
+    print_details(&mut p);
+    @free(toks_raw, alloc_size * 32);
+    return 0 - (errs as i32);
+}
+
+fn print_details(p: *mut P) -> void {
+    // 先把每条声明的位置记下来（固定上限 512 条），再按类别输出
+    var starts: [512]usize = [512]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var kinds: [512]usize = [512]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var count: usize = 0;
+    while (true) {
+        skip_trivia(p);
+        if (is_eof(p)) {
+            break;
+        }
+        let t = tag_at(p, 0);
+        if (t == selflex.tag_id("kw_pub") or t == selflex.tag_id("kw_extern") or t == selflex.
+            tag_id("kw_shared")) {
+            (*p).i += 1;
+            continue;
+        }
+        if (t == selflex.tag_id("hash")) {
+            while (not is_eof(p) and not is_tok(p, "r_bracket")) {
+                (*p).i += 1;
+            }
+            if (is_tok(p, "r_bracket")) {
+                (*p).i += 1;
+            }
+            continue;
+        }
+        var kind: usize = 0; // 0 其它 1 import 2 fn 3 struct 4 enum 5 const
+        if (t == selflex.tag_id("kw_import")) {
+            kind = 1;
+        } else if (t == selflex.tag_id("kw_fn")) {
+            kind = 2;
+        } else if (t == selflex.tag_id("kw_struct") or t == selflex.tag_id("kw_class")) {
+            kind = 3;
+        } else if (t == selflex.tag_id("kw_enum")) {
+            kind = 4;
+        } else if (t == selflex.tag_id("kw_const")) {
+            kind = 5;
+        }
+        if (kind > 0 and count < 512) {
+            starts[count] = (*p).i;
+            kinds[count] = kind;
+            count += 1;
+        }
+        skip_item(p);
+    }
+    // 参考实现按**源码顺序**输出
+    var k: usize = 0;
+    while (k < count) {
+        (*p).i = starts[k];
+        print_one(p, kinds[k]);
+        k += 1;
+    }
+}
+
+fn print_one(p: *mut P, kind: usize) -> void {
+    if (kind == 1) {
+        (*p).i += 1;
+        let path = print_dotted_path(p);
+        var alias: str = "-";
+        if (is_tok(p, "kw_as")) {
+            (*p).i += 1;
+            if (is_tok(p, "ident")) {
+                alias = text_at(p, 0);
+                (*p).i += 1;
+            }
+        }
+        pr((*p).path);
+        pr(" ");
+        pr("import ");
+        pr(path);
+        pr(" as ");
+        pr(alias);
+        io.println("");
+        return;
+    }
+    if (kind == 2) {
+        (*p).i += 1;
+        var name: str = "";
+        if (is_tok(p, "ident")) {
+            name = text_at(p, 0);
+            (*p).i += 1;
+        }
+        skip_angle(p);
+        // 参数表：数逗号
+        var params: usize = 0;
+        if (is_tok(p, "l_paren")) {
+            (*p).i += 1;
+            var depth: usize = 1;
+            var adepth: usize = 0;
+            var any = false;
+            while (not is_eof(p) and depth > 0) {
+                let tt = tag_at(p, 0);
+                if (tt == selflex.tag_id("lt")) {
+                    adepth += 1;
+                    (*p).i += 1;
+                    continue;
+                }
+                if (tt == selflex.tag_id("gt")) {
+                    if (adepth > 0) {
+                        adepth -= 1;
+                    }
+                    (*p).i += 1;
+                    continue;
+                }
+                if (tt == selflex.tag_id("l_paren") or tt == selflex.tag_id("l_bracket")) {
+                    depth += 1;
+                    (*p).i += 1;
+                    continue;
+                }
+                if (tt == selflex.tag_id("r_paren") or tt == selflex.tag_id("r_bracket")) {
+                    depth -= 1;
+                    if (depth == 0) {
+                        (*p).i += 1;
+                        break;
+                    }
+                    (*p).i += 1;
+                    continue;
+                }
+                if (tt == selflex.tag_id("comma") and depth == 1 and adepth == 0) {
+                    params += 1;
+                    any = false; // 只有逗号之后还有实参才 +1（容忍尾随逗号）
+                    (*p).i += 1;
+                    continue;
+                }
+                if (tt != selflex.tag_id("newline") and tt != selflex.tag_id("line_comment") and
+                    tt != selflex.tag_id("doc_comment") and tt != selflex.tag_id("block_comment")) {
+                    any = true;
+                }
+                (*p).i += 1;
+            }
+            if (any) {
+                params += 1;
+            }
+        }
+        pr((*p).path);
+        pr(" ");
+        pr("fn ");
+        pr(name);
+        pr(" params=");
+        pr_num(params);
+        pr(" ret=");
+        if (is_tok(p, "arrow")) {
+            (*p).i += 1;
+            print_shape(p);
+        } else if (is_tok(p, "bang")) {
+            print_shape(p);
+        } else {
+            pr("-");
+        }
+        io.println("");
+        return;
+    }
+    if (kind == 3) {
+        (*p).i += 1;
+        var name: str = "";
+        if (is_tok(p, "ident")) {
+            name = text_at(p, 0);
+            (*p).i += 1;
+        }
+        skip_angle(p);
+        var fields: usize = 0;
+        pr((*p).path);
+        pr(" ");
+        pr("struct ");
+        pr(name);
+        // 收集字段（name + shape），先计数
+        if (is_tok(p, "l_brace")) {
+            (*p).i += 1;
+            var depth: usize = 1;
+            var pos: [256]usize = [256]usize{
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            };
+            var fnames: [256]str = [256]str{
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                ""
+            };
+            var pdepth: usize = 0;
+            while (not is_eof(p) and depth > 0) {
+                let tt = tag_at(p, 0);
+                if (tt == selflex.tag_id("l_brace")) {
+                    depth += 1;
+                    (*p).i += 1;
+                    continue;
+                }
+                if (tt == selflex.tag_id("r_brace")) {
+                    depth -= 1;
+                    if (depth == 0) {
+                        (*p).i += 1;
+                        break;
+                    }
+                    (*p).i += 1;
+                    continue;
+                }
+                if (tt == selflex.tag_id("l_paren") or tt == selflex.tag_id("l_bracket")) {
+                    pdepth += 1;
+                    (*p).i += 1;
+                    continue;
+                }
+                if (tt == selflex.tag_id("r_paren") or tt == selflex.tag_id("r_bracket")) {
+                    if (pdepth > 0) {
+                        pdepth -= 1;
+                    }
+                    (*p).i += 1;
+                    continue;
+                }
+                if (depth == 1 and pdepth == 0 and (tt == selflex.tag_id("ident") or tt ==
+                    selflex.tag_id("kw_pub")) and at_k(p, 1, "colon")) {
+                    var foff = 0;
+                    if (tt == selflex.tag_id("kw_pub")) {
+                        (*p).i += 1;
+                        foff = 1;
+                    }
+                    let fname = text_at(p, 0);
+                    if (fields < 256 and is_tok(p, "ident")) {
+                        fnames[fields] = fname;
+                        fields += 1;
+                    }
+                    (*p).i += 2; // 名字 + 冒号
+                    if (fields > 0 and fields <= 256) {
+                        pos[fields - 1] = (*p).i;
+                    }
+                    // 跳过类型（到逗号/newline/`}`）
+                    var tdepth: usize = 0;
+                    while (not is_eof(p)) {
+                        let st = tag_at(p, 0);
+                        if (st == selflex.tag_id("l_paren") or st == selflex.tag_id("l_bracket")
+                            or st == selflex.tag_id("lt")) {
+                            tdepth += 1;
+                            (*p).i += 1;
+                            continue;
+                        }
+                        if (st == selflex.tag_id("r_paren") or st == selflex.tag_id("r_bracket")
+                            or st == selflex.tag_id("gt")) {
+                            if (tdepth > 0) {
+                                tdepth -= 1;
+                                (*p).i += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        if (tdepth == 0 and (st == selflex.tag_id("comma") or st == selflex.
+                            tag_id("newline") or st == selflex.tag_id("r_brace"))) {
+                            break;
+                        }
+                        (*p).i += 1;
+                    }
+                    if (is_tok(p, "comma")) {
+                        (*p).i += 1;
+                    }
+                    continue;
+                }
+                (*p).i += 1;
+            }
+            pr(" fields=");
+            pr_num(fields);
+            // 第二遍：逐字段打印 shape
+            var fi: usize = 0;
+            let after_body = (*p).i;
+            while (fi < fields) {
+                pr(" ");
+                pr(fnames[fi]);
+                pr(":");
+                (*p).i = pos[fi];
+                print_shape(p);
+                fi += 1;
+            }
+            (*p).i = after_body;
+        } else {
+            pr(" fields=0");
+        }
+        io.println("");
+        return;
+    }
+    if (kind == 4) {
+        (*p).i += 1;
+        var name: str = "";
+        if (is_tok(p, "ident")) {
+            name = text_at(p, 0);
+            (*p).i += 1;
+        }
+        skip_angle(p);
+        var variants: usize = 0;
+        pr((*p).path);
+        pr(" ");
+        pr("enum ");
+        pr(name);
+        var vnames: [128]str = [128]str{
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            ""
+        };
+        var pd: usize = 0;
+        if (is_tok(p, "l_brace")) {
+            (*p).i += 1;
+            var depth: usize = 1;
+            while (not is_eof(p) and depth > 0) {
+                let tt = tag_at(p, 0);
+                if (tt == selflex.tag_id("l_brace")) {
+                    depth += 1;
+                    (*p).i += 1;
+                    continue;
+                }
+                if (tt == selflex.tag_id("r_brace")) {
+                    depth -= 1;
+                    if (depth == 0) {
+                        (*p).i += 1;
+                        break;
+                    }
+                    (*p).i += 1;
+                    continue;
+                }
+                if (tt == selflex.tag_id("l_paren") or tt == selflex.tag_id("l_bracket")) {
+                    pd += 1;
+                    (*p).i += 1;
+                    continue;
+                }
+                if (tt == selflex.tag_id("r_paren") or tt == selflex.tag_id("r_bracket")) {
+                    if (pd > 0) {
+                        pd -= 1;
+                    }
+                    (*p).i += 1;
+                    continue;
+                }
+                if (depth == 1 and pd == 0 and tt == selflex.tag_id("ident")) {
+                    // 变体名（后面可能是 `(` payload 或 `=` 值）
+                    if (variants < 128) {
+                        vnames[variants] = text_at(p, 0);
+                        variants += 1;
+                    }
+                }
+                (*p).i += 1;
+            }
+        }
+        pr(" variants=");
+        pr_num(variants);
+        var vi: usize = 0;
+        while (vi < variants) {
+            pr(" ");
+            pr(vnames[vi]);
+            vi += 1;
+        }
+        io.println("");
+        return;
+    }
+    if (kind == 5) {
+        (*p).i += 1;
+        var name: str = "";
+        if (is_tok(p, "ident")) {
+            name = text_at(p, 0);
+            (*p).i += 1;
+        }
+        pr((*p).path);
+        pr(" ");
+        pr("const ");
+        pr(name);
+        pr(" type=");
+        if (is_tok(p, "colon")) {
+            (*p).i += 1;
+            print_shape(p);
+        } else {
+            pr("-");
+        }
+        io.println("");
+        return;
+    }
+}
+
+/// 回退到某字段名之后，打印其类型 shape（用于结构体字段的第二遍输出）。
+fn print_field_shape(p: *mut P, fname: str) -> void {
+    // 从头扫 struct 体，找到该字段的 `:` 之后打印 shape
+    var i: usize = (*p).i;
+    var found = false;
+    while (i < (*p).n) {
+        let tk = *(((*p).toks + i));
+        if (tk.tag == selflex.tag_id("ident")) {
+            let base = (&mut (*p).src[0]) as *mut u8;
+            let w = selflex.substr_ptr(base, tk.off, tk.off + tk.len);
+            if (text.eql(w, fname)) {
+                // 期望后面是 `:`
+                if (i + 1 < (*p).n) {
+                    let ck = *(((*p).toks + i + 1));
+                    if (ck.tag == selflex.tag_id("colon")) {
+                        (*p).i = i + 2;
+                        print_shape(p);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if (not found) {
+        pr("unparsed");
+    }
+    (*p).i = i;
+}

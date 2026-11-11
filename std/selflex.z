@@ -1148,6 +1148,11 @@ pub fn tok_text(mut src: str, t: Tok) -> str {
 }
 
 /// 子串（共享底层缓冲）。
+/// 从原始基址取子串（避免 `mut s: str` 需要可变左值的限制）。
+pub fn substr_ptr(base: *mut u8, a: usize, b: usize) -> str {
+    return obs_rt.zrt_str_make(base + a, b - a);
+}
+
 pub fn substr(mut s: str, a: usize, b: usize) -> str {
     let base = (&mut s[0]) as *mut u8;
     return obs_rt.zrt_str_make(base + a, b - a);

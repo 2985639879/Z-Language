@@ -1408,3 +1408,18 @@
   （`examples/tls_probe.z`）导入 **WS2_32.dll + bcrypt.dll**；同一份源码 Linux e2e 仍 50/50。
 - 限制（M4）：HTTP/WS **服务端**、epoll 反应堆、线程池、X11、io_uring 未移植（Windows 需 IOCP
   后端）；仍未在真实 Windows 机器上运行验证；编译仍经 `zig cc`。
+
+## 附 103：M3-78（2026-11-11）— 自举阶段 B2 完成：Z 版声明级 parser 与 `z ast` 全等（RFC-0085）
+
+- 新增 `std/selfparse.z`（**用 Z 写的声明级 parser**，约 1.2k 行）+ `selfhost/ast.z`（CLI）：
+  产出与 `z ast`（参考实现）**同格式**的 dump——module/unsafe/各类声明计数 +
+  每条 import / fn（参数数 + 返回类型 shape）/ struct（字段名 + 类型 shape）/ enum（变体名）/ const。
+  类型用递归 shape：`named:`/`ptr:`/`rawptr:`/`array:`/`arrayparam:`/`slice:`/`manyptr:`/`inferred:`/
+  `optional:`/`errorunion:`/`errorset:`/`func/`/`int:`，支持模块限定名。
+- 证据：`tests/selfhost` → **12/12**，其中「declaration-level parser parity on 112 files」：
+  **112 个语料文件（examples + tests/cases + std + std/algorithms）与参考实现逐文件完全一致**。
+- 修掉三处真实缺陷：① 类型 shape 兜底分支不消费 token → **死循环**（曾写满 /tmp 1 GB）；
+  ② 泛型实参未跳过注释/换行 → `Arc<T>` 被误判为两个实参；③ 结构体字段扫描缺括号深度 →
+  把方法参数 `n: i32` 当字段；枚举变体计数把 payload 类型算进变体数。
+- 限制（如实）：只到**声明级**（跳过函数体/构造体内部）；无语句/表达式级 AST（B3）、
+  无 checker（C）、无自带后端（D1），主链路仍是 Zig 编译器 + `zig cc`。

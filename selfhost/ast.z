@@ -1,0 +1,27 @@
+module main;
+
+// 阶段 B2 CLI：用 **Z 版 parser** 输出与 `z ast` 同格式的顶层声明 dump。
+//
+//   ./z run selfhost/ast.z <file...>
+
+import std.fs;
+import std.io;
+import std.process;
+import std.selfparse;
+
+fn main() -> i32 {
+    var idx: usize = 1;
+    let argc = process.proc_argc();
+    while (idx < argc) {
+        let path = process.proc_arg(idx);
+        let src = fs.fs_read_file(path) catch |e| {
+            io.print(path);
+            io.println(" read_failed");
+            idx += 1;
+            continue;
+        };
+        selfparse.dump(@len(src) + 64, src, path);
+        idx += 1;
+    }
+    return 0;
+}
