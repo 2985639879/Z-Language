@@ -3786,8 +3786,20 @@ fn parse_primary(p: *mut P, a: *mut Arena) -> usize {
     return node_new(a, K_NULL);
 }
 
-// 打印节点
+// 打印节点（深度受限，避免节点环导致栈溢出）
 fn print_node(p: *mut P, a: *mut Arena, idx: usize) -> void {
+    print_node_d(p, a, idx, 0);
+}
+
+fn print_node_d(p: *mut P, a: *mut Arena, idx: usize, depth: usize) -> void {
+    if (depth > 200) {
+        pr("...");
+        return;
+    }
+    print_node_inner(p, a, idx, depth);
+}
+
+fn print_node_inner(p: *mut P, a: *mut Arena, idx: usize, depth: usize) -> void {
     if (idx >= MAX_NODES) {
         pr("null");
         return;
@@ -3839,7 +3851,7 @@ fn print_node(p: *mut P, a: *mut Arena, idx: usize) -> void {
     }
     if (nd.kind == K_FL) {
         pr("fl(");
-        print_node(p, a, nd.p0);
+        print_node_d(p, a, nd.p0, depth + 1);
         pr(",");
         pr(selflex.substr_ptr((&mut (*p).src[0]) as *mut u8, nd.off, nd.off + nd.len));
         pr(")");
@@ -3847,40 +3859,40 @@ fn print_node(p: *mut P, a: *mut Arena, idx: usize) -> void {
     }
     if (nd.kind == K_IX) {
         pr("ix(");
-        print_node(p, a, nd.p0);
+        print_node_d(p, a, nd.p0, depth + 1);
         pr(",");
-        print_node(p, a, nd.p1);
+        print_node_d(p, a, nd.p1, depth + 1);
         pr(")");
         return;
     }
     if (nd.kind == K_SL) {
         pr("sl(");
-        print_node(p, a, nd.p0);
+        print_node_d(p, a, nd.p0, depth + 1);
         pr(",");
         if (nd.p1 == 0) {
             pr("-");
         } else {
-            print_node(p, a, nd.p1 - 1);
+            print_node_d(p, a, nd.p1 - 1, depth + 1);
         }
         pr(",");
         if (nd.p2 == 0) {
             pr("-");
         } else {
-            print_node(p, a, nd.p2 - 1);
+            print_node_d(p, a, nd.p2 - 1, depth + 1);
         }
         pr(")");
         return;
     }
     if (nd.kind == K_CALL) {
         pr("call(");
-        print_node(p, a, nd.p0);
+        print_node_d(p, a, nd.p0, depth + 1);
         var k: usize = 0;
         while (k < nd.n) {
             if (nd.p1 + k >= (*a).nk) {
                 break;
             }
             pr(",");
-            print_node(p, a, *(((*a).kids + nd.p1 + k)));
+            print_node_d(p, a, *(((*a).kids + nd.p1 + k)), depth + 1);
             k += 1;
         }
         pr(")");
@@ -3890,7 +3902,7 @@ fn print_node(p: *mut P, a: *mut Arena, idx: usize) -> void {
         pr("un(");
         pr(un_op_name(nd.n));
         pr(",");
-        print_node(p, a, nd.p0);
+        print_node_d(p, a, nd.p0, depth + 1);
         pr(")");
         return;
     }
@@ -3898,9 +3910,9 @@ fn print_node(p: *mut P, a: *mut Arena, idx: usize) -> void {
         pr("bi(");
         pr(bin_op_name(nd.n));
         pr(",");
-        print_node(p, a, nd.p0);
+        print_node_d(p, a, nd.p0, depth + 1);
         pr(",");
-        print_node(p, a, nd.p1);
+        print_node_d(p, a, nd.p1, depth + 1);
         pr(")");
         return;
     }
@@ -3928,7 +3940,7 @@ fn print_node(p: *mut P, a: *mut Arena, idx: usize) -> void {
     }
     if (nd.kind == K_CAST) {
         pr("cast(");
-        print_node(p, a, nd.p0);
+        print_node_d(p, a, nd.p0, depth + 1);
         pr(",");
         if (nd.n > 0) {
             (*p).i = nd.n;
@@ -3941,7 +3953,7 @@ fn print_node(p: *mut P, a: *mut Arena, idx: usize) -> void {
     }
     if (nd.kind == K_TRY) {
         pr("try(");
-        print_node(p, a, nd.p0);
+        print_node_d(p, a, nd.p0, depth + 1);
         pr(")");
         return;
     }
@@ -3951,7 +3963,7 @@ fn print_node(p: *mut P, a: *mut Arena, idx: usize) -> void {
     }
     if (nd.kind == K_CATCH) {
         pr("catch(");
-        print_node(p, a, nd.p0);
+        print_node_d(p, a, nd.p0, depth + 1);
         pr(",");
         if (nd.len > 0) {
             pr(selflex.substr_ptr((&mut (*p).src[0]) as *mut u8, nd.off, nd.off + nd.len));
@@ -3959,21 +3971,21 @@ fn print_node(p: *mut P, a: *mut Arena, idx: usize) -> void {
             pr("-");
         }
         pr(",");
-        print_node(p, a, nd.p1);
+        print_node_d(p, a, nd.p1, depth + 1);
         pr(")");
         return;
     }
     if (nd.kind == K_ORELSE) {
         pr("orelse(");
-        print_node(p, a, nd.p0);
+        print_node_d(p, a, nd.p0, depth + 1);
         pr(",");
-        print_node(p, a, nd.p1);
+        print_node_d(p, a, nd.p1, depth + 1);
         pr(")");
         return;
     }
     if (nd.kind == K_UNW) {
         pr("unw(");
-        print_node(p, a, nd.p0);
+        print_node_d(p, a, nd.p0, depth + 1);
         pr(")");
         return;
     }
@@ -3996,7 +4008,7 @@ fn print_node(p: *mut P, a: *mut Arena, idx: usize) -> void {
                 pr(",");
             }
             first = false;
-            print_node(p, a, *(((*a).kids + nd.p0 + k)));
+            print_node_d(p, a, *(((*a).kids + nd.p0 + k)), depth + 1);
             k += 1;
         }
         pr(")");
@@ -4209,6 +4221,24 @@ fn dump_stmt2(p: *mut P, a: *mut Arena) -> void {
         (*p).i += 1;
         pr("for ");
         skip_inline(p);
+        if (not is_tok(p, "l_paren")) {
+            // `for c in expr { ... }`（无括号形式）
+            var binding: str = "";
+            if (is_tok(p, "ident")) {
+                binding = text_at(p, 0);
+                (*p).i += 1;
+            }
+            if (is_tok(p, "kw_in")) {
+                (*p).i += 1;
+            }
+            pr(binding);
+            pr(" ");
+            let it = parse_expr(p, a, 1);
+            print_node(p, a, it);
+            skip_body(p);
+            io.println("");
+            return;
+        }
         if (is_tok(p, "l_paren")) {
             (*p).i += 1;
             var binding: str = "";
@@ -4403,8 +4433,44 @@ fn dump_fn2(p: *mut P, a: *mut Arena) -> void {
     @free(starts_raw, 4096 * 8);
 }
 
-/// 跳过 body 里的一条顶层语句（用于计数）。
+/// 跳过 body 里的一条顶层语句（用于计数）。block-like 语句（if/while/for/match/裸块）整体算一条。
 fn skip_stmt_top(p: *mut P) -> void {
+    let t0 = tag_at(p, 0);
+    if (t0 == selflex.tag_id("kw_if") or t0 == selflex.tag_id("kw_while") or t0 == selflex.
+        tag_id("kw_for") or t0 == selflex.tag_id("kw_match") or t0 == selflex.tag_id("l_brace")) {
+        var guard: usize = 0;
+        while (not is_eof(p) and guard < 200000) {
+            guard += 1;
+            let t = tag_at(p, 0);
+            if (t == selflex.tag_id("l_paren")) {
+                skip_balanced(p);
+                continue;
+            }
+            if (t == selflex.tag_id("l_brace")) {
+                skip_balanced(p);
+                skip_inline(p);
+                if (is_tok(p, "kw_else")) {
+                    (*p).i += 1;
+                    skip_inline(p);
+                    if (is_tok(p, "kw_if")) {
+                        (*p).i += 1;
+                        continue;
+                    }
+                    skip_inline(p);
+                    if (is_tok(p, "l_brace")) {
+                        skip_balanced(p);
+                    }
+                }
+                return;
+            }
+            if (t == selflex.tag_id("semicolon") or t == selflex.tag_id("newline")) {
+                (*p).i += 1;
+                return;
+            }
+            (*p).i += 1;
+        }
+        return;
+    }
     var depth: usize = 0;
     while (not is_eof(p)) {
         let t = tag_at(p, 0);
