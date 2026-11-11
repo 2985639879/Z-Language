@@ -156,6 +156,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_immutable_assign(toks, n, base, lets, lv[0], vars_, lv[1]);
     @free(vars_raw, 4096 * 16);
     @free(lets_raw, 4096 * 16);
+    // --- impl 缺少接口方法
+    count += sc_scan_impl_missing_methods(toks, n, base);
     // --- 有类型证据的赋值/`return` 不匹配
     count += sc_scan_typed_mismatch(toks, n, base);
     // --- 泛型函数作为值
@@ -1757,7 +1759,6 @@ const SC_MAX_SYMS: usize = 512;
 
 fn sc_zero_syms() -> [512]usize {
     return [512]usize{
-        
         0,
         0,
         0,
@@ -2270,22 +2271,23 @@ fn sc_zero_syms() -> [512]usize {
         0,
         0,
         0
-    
     };
 }
 
-fn sc_sym_push(noff: *mut usize, nlen: *mut usize, kinds: *mut usize, levels: *mut usize, np: *mut usize, off: usize, len: usize, kind: usize, level: usize) -> void {
+fn sc_sym_push(noff: *mut usize, nlen: *mut usize, kinds: *mut usize, levels: *mut usize, np: *mut usize,
+    off: usize, len: usize, kind: usize, level: usize) -> void {
     let n = *np;
     if (n < SC_MAX_SYMS) {
         *(noff + n) = off;
-        *(nlen + n) = len;
-        *(kinds + n) = kind;
-        *(levels + n) = level;
-        *np = n + 1;
+        * (nlen + n) = len;
+        * (kinds + n) = kind;
+        * (levels + n) = level;
+        * np = n + 1;
     }
 }
 
-fn sc_sym_lookup(noff: *mut usize, nlen: *mut usize, kinds: *mut usize, np: *mut usize, src_base: *mut u8, tok: selflex.Tok) -> usize {
+fn sc_sym_lookup(noff: *mut usize, nlen: *mut usize, kinds: *mut usize, np: *mut usize, src_base
+    : *mut u8, tok: selflex.Tok) -> usize {
     let n = *np;
     var i = n;
     while (i > 0) {
@@ -2315,7 +2317,7 @@ fn sc_sym_pop_level(levels: *mut usize, np: *mut usize, level: usize) -> void {
     while (n > 0 and *(levels + n - 1) >= level) {
         n -= 1;
     }
-    *np = n;
+    * np = n;
 }
 
 /// `x = <字面量>` 且 x 的类型已知且与字面量不相容 → E0202（有类型证据才报）。
@@ -2393,7 +2395,8 @@ fn sc_scan_typed_mismatch(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -
                 }
                 if (kind != 0) {
                     let nt = sc_tk(toks, k);
-                    sc_sym_push(p_off, p_len, p_kind, p_lev, &mut nsym, nt.off, nt.len, kind, depth);
+                    sc_sym_push(p_off, p_len, p_kind, p_lev, &mut nsym, nt.off, nt.len, kind,
+                        depth);
                 }
             }
             i += 1;
@@ -2419,7 +2422,8 @@ fn sc_scan_typed_mismatch(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -
                     }
                     break;
                 }
-                if (tk2.tag == selflex.tag_id("l_brace") or tk2.tag == selflex.tag_id("semicolon")) {
+                if (tk2.tag == selflex.tag_id("l_brace") or tk2.tag == selflex.tag_id(
+                    "semicolon")) {
                     break;
                 }
                 k += 1;
@@ -2456,8 +2460,8 @@ fn sc_scan_typed_mismatch(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -
                         if (sc_is_trivia(pt.tag)) {
                             continue;
                         }
-                        if (pt.tag == selflex.tag_id("dot") or pt.tag == selflex.tag_id("kw_let") or
-                            pt.tag == selflex.tag_id("kw_var")) {
+                        if (pt.tag == selflex.tag_id("dot") or pt.tag == selflex.tag_id("kw_let")
+                            or pt.tag == selflex.tag_id("kw_var")) {
                             prev_bad = true;
                         }
                         break;
@@ -2474,6 +2478,188 @@ fn sc_scan_typed_mismatch(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -
                                 sc_report("E0202", vt.line, vt.col);
                                 count += 1;
                             }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+/// 收集某个 `interface <name> { ... }` 体内声明的 `fn` 名（返回子串，写入 out）。
+fn sc_collect_iface_methods(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, off: usize, len
+    : usize, out: *mut usize, out_len: *mut usize, cap: usize) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_interface")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let it = sc_tk(toks, k);
+                var match_it = true;
+                if (it.len != len) {
+                    match_it = false;
+                } else {
+                    var c: usize = 0;
+                    while (c < len) {
+                        if (*(src_base + it.off + c) != *(src_base + off + c)) {
+                            match_it = false;
+                            break;
+                        }
+                        c += 1;
+                    }
+                }
+                if (match_it) {
+                    // 进入接口体
+                    var m = k + 1;
+                    while (m < n and sc_tk(toks, m).tag != selflex.tag_id("l_brace")) {
+                        m += 1;
+                    }
+                    if (m < n) {
+                        var d2: usize = 1;
+                        m += 1;
+                        while (m < n and d2 > 0) {
+                            let tm = sc_tk(toks, m);
+                            if (tm.tag == selflex.tag_id("l_brace")) {
+                                d2 += 1;
+                                m += 1;
+                                continue;
+                            }
+                            if (tm.tag == selflex.tag_id("r_brace")) {
+                                d2 -= 1;
+                                m += 1;
+                                continue;
+                            }
+                            if (d2 == 1 and tm.tag == selflex.tag_id("kw_fn")) {
+                                var q = m + 1;
+                                while (q < n and sc_is_trivia(sc_tk(toks, q).tag)) {
+                                    q += 1;
+                                }
+                                if (q < n and sc_tk(toks, q).tag == selflex.tag_id("ident") and
+                                    count < cap) {
+                                    let mt = sc_tk(toks, q);
+                                    * (out + count) = mt.off;
+                                    * (out_len + count) = mt.len;
+                                    count += 1;
+                                }
+                            }
+                            m += 1;
+                        }
+                    }
+                    return count;
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+/// `impl I for T { ... }` 缺少接口 `I` 声明的方法 → E0202，报在 `impl` 上。
+fn sc_scan_impl_missing_methods(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_impl")) {
+            // 接口名（可能带泛型实参，取首个 ident）
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let it = sc_tk(toks, k);
+                var mo = sc_zero_syms();
+                var ml = sc_zero_syms();
+                let nm = sc_collect_iface_methods(toks, n, src_base, it.off, it.len, (&mut mo[0])
+                    as *mut usize, (&mut ml[0]) as *mut usize, 512);
+                if (nm > 0) {
+                    // impl 体内的 fn 名
+                    var m = k + 1;
+                    while (m < n and sc_tk(toks, m).tag != selflex.tag_id("l_brace")) {
+                        m += 1;
+                    }
+                    if (m < n) {
+                        var io = sc_zero_syms();
+                        var il = sc_zero_syms();
+                        var ni: usize = 0;
+                        var d2: usize = 1;
+                        m += 1;
+                        while (m < n and d2 > 0) {
+                            let tm = sc_tk(toks, m);
+                            if (tm.tag == selflex.tag_id("l_brace")) {
+                                d2 += 1;
+                                m += 1;
+                                continue;
+                            }
+                            if (tm.tag == selflex.tag_id("r_brace")) {
+                                d2 -= 1;
+                                m += 1;
+                                continue;
+                            }
+                            if (d2 == 1 and tm.tag == selflex.tag_id("kw_fn")) {
+                                var q = m + 1;
+                                while (q < n and sc_is_trivia(sc_tk(toks, q).tag)) {
+                                    q += 1;
+                                }
+                                if (q < n and sc_tk(toks, q).tag == selflex.tag_id("ident") and
+                                    ni < 512) {
+                                    let ft = sc_tk(toks, q);
+                                    let p_io = (&mut io[0]) as *mut usize;
+                                    * (p_io + ni) = ft.off;
+                                    let p_il = (&mut il[0]) as *mut usize;
+                                    * (p_il + ni) = ft.len;
+                                    ni += 1;
+                                }
+                            }
+                            m += 1;
+                        }
+                        // 检查每个接口方法是否实现
+                        var miss = false;
+                        var a: usize = 0;
+                        while (a < nm) {
+                            let p_mo = (&mut mo[0]) as *mut usize;
+                            let moo = *(p_mo + a);
+                            let p_ml = (&mut ml[0]) as *mut usize;
+                            let mll = *(p_ml + a);
+                            var found = false;
+                            var b: usize = 0;
+                            while (b < ni) {
+                                let p_io2 = (&mut io[0]) as *mut usize;
+                                let ioo = *(p_io2 + b);
+                                let p_il2 = (&mut il[0]) as *mut usize;
+                                let ill = *(p_il2 + b);
+                                if (ill == mll) {
+                                    var same = true;
+                                    var c: usize = 0;
+                                    while (c < mll) {
+                                        if (*(src_base + ioo + c) != *(src_base + moo + c)) {
+                                            same = false;
+                                            break;
+                                        }
+                                        c += 1;
+                                    }
+                                    if (same) {
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                b += 1;
+                            }
+                            if (not found) {
+                                miss = true;
+                            }
+                            a += 1;
+                        }
+                        if (miss) {
+                            sc_report("E0202", t.line, t.col);
+                            count += 1;
                         }
                     }
                 }
