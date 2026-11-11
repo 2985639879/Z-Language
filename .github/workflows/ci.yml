@@ -115,6 +115,17 @@ jobs:
       - name: Coverage end-to-end (§19.1/§19.2)
         run: bash tests/coverage/run.sh
 
+      - name: IDE headless smoke — screenshots + scripted UI (no X/wine, M3-70)
+        run: bash tests/ide/smoke.sh
+
+      - name: IDE + toolchain Windows cross-build (z.exe + standalone zide.exe)
+        run: |
+          export PATH="$PWD/.toolchain/bin:$PATH"
+          zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe --prefix ./zig-out-win
+          test -x ./zig-out-win/bin/z.exe
+          test -x ./zig-out-win/bin/zide.exe
+          ls -l ./zig-out-win/bin/
+
       - name: Allocation-rate gate (§9.4)
         run: bash benchmarks/alloc/run.sh
 

@@ -5,7 +5,7 @@
 
 ## 0. 当前里程碑
 
-**当前：M3-69**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+**当前：M3-70**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 最终状态与未实现项以 [`docs/spec-compliance.md`](docs/spec-compliance.md)、
 [`docs/compliance-report.md`](docs/compliance-report.md) 为准；验收门禁见
 [`docs/m1-report.md`](docs/m1-report.md) §2，运行 `bash tools/docs_check.sh` 校验文档一致性。
@@ -37,7 +37,8 @@ M1 目标（已完成，历史）：
 export PATH=/home/ZLanguage/.toolchain/bin:$PATH
 ```
 
-- 构建 CLI：`zig build --prefix ./zig-out`（产物 `zig-out/bin/z`）
+- 构建 CLI + IDE：`zig build --prefix ./zig-out`（产物 `zig-out/bin/z` 与 `zig-out/bin/zide`）
+- IDE 单测：`zig test --dep langsrv -Mroot=ide/src/test_root.zig -Mlangsrv=compiler/src/langsrv.zig`
 - 跑全部单元测试：`zig build test`
 - 只跑某模块测试：`zig test compiler/src/parser.zig`
 - 端到端：`./z run examples/hello.z`、`./z check tests/negative/xxx.z`
@@ -60,6 +61,8 @@ export PATH=/home/ZLanguage/.toolchain/bin:$PATH
 | `compiler/src/pipeline.zig` | backend | 编排水位：文件、import、zig cc、诊断渲染 |
 | `compiler/src/fmt.zig` | tooling | `z fmt`（.z） |
 | `compiler/src/zui.zig` | tooling | `.zui` 解析/格式化/编译期转换 |
+| `compiler/src/langsrv/` | lang | 共享语言服务（高亮/诊断/补全/悬停/定义/引用/格式化），`zide` 与 `z lsp` 共用 |
+| `ide/src/` | **Lead** | 官方 IDE 独立程序 `zide`（UI/编辑器/工程/任务/Win32+离屏后端），只经 `langsrv` 模块用编译器前端 |
 | `runtime/` | backend | C 运行时（分配器、panic、字符串、SIMD 搜索、refcount） |
 | `std/` | stdlib | Z 标准库源码 + `std/algorithms/` 算法注册表 |
 | `examples/`, `tests/cases`, `tests/negative`, `tests/run.sh`, `benchmarks/` | stdlib | 示例、正/负向用例、基准 |

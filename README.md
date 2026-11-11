@@ -1,9 +1,9 @@
-当前门禁：单测 **1704**、正向 e2e **50/50**、负向 e2e **71/71**、fmt **258 文件**（详见下方矩阵与 `docs/m1-report.md` §2）。
+当前门禁：单测 **1704**、正向 e2e **50/50**、负向 e2e **71/71**、fmt **259 文件**（详见下方矩阵与 `docs/m1-report.md` §2）。
 
-# Z 语言与工具链（M3-69）
+# Z 语言与工具链（M3-70）
 
 > 设计规范：[`language-spec/Z-Language-Spec-v8.0.md`](language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-69**（M1 = 可运行最小工具链，M2 = 语言/运行时/工具链/生态补齐）
+> 当前里程碑：**M3-70**（M1 = 可运行最小工具链，M2 = 语言/运行时/工具链/生态补齐）
 > 诚实状态矩阵：[`docs/spec-compliance.md`](docs/spec-compliance.md) · 交付报告：[`docs/m1-report.md`](docs/m1-report.md) ·
 > 最终合规结论：[`docs/compliance-report.md`](docs/compliance-report.md) · 文档总索引：[`docs/INDEX.md`](docs/INDEX.md)
 
@@ -29,8 +29,9 @@ Z 是一门编译型、显式错误、显式所有权、安全默认的系统语
 
 ```bash
 export PATH=/home/ZLanguage/.toolchain/bin:$PATH
-zig build --prefix ./zig-out     # 产物 zig-out/bin/z
-zig build test                   # 编译器单元测试（1288 项）
+zig build                         # 产物 zig-out/bin/z 与 zig-out/bin/zide
+zig build test                   # 编译器 + IDE 单测（IDE 走 ide/src/test_root.zig）
+./zig-out/bin/zide               # 官方 IDE（独立程序；Windows 上为 zide.exe）
 ```
 
 ## 已实现能力（M2-27，实测非声明）
@@ -57,24 +58,27 @@ zig build test                   # 编译器单元测试（1288 项）
 | 标准库（RFC-0014 + 0021）：集合/JSON/时间/编码/随机/进程/文件/UTF-8 | ✅ | stdlib_extra 32/32；UTF-8 RFC 3629 严格校验 |
 | 包管理（RFC-0008/0017/0020）：离线 + 注册表 HTTP/JSON + ed25519 签名 + yank/deprecate | ✅ | pkg 单测 28、离线 e2e 14/14、registry e2e 26/26 |
 | 安全检查消除 pass（§8.4） | 🟡 | 消除机制完整、主函数 0 检查、**hotspot 达标 +0.63%**；avg +8.24–8.86%/worst k_sieve +37–41% 未达标（归因生成 C 结构，见 `docs/safety-checks.md`） |
-| `z` CLI：`version/check/build/run/test/fmt/lint/new/ui/pkg` | ✅ | `--help`/退出码 0/1/2；格式化 258 文件 canonical |
+| `z` CLI：`version/check/build/run/test/fmt/lint/new/ui/pkg/**ide**` | ✅ | `--help`/退出码 0/1/2；格式化 259 文件 canonical |
+| **官方 IDE（M3-70，独立程序 `zide`）**：Win32 原生单 `zide.exe`（GDI、零依赖，**不是 `z` 的子命令**） | ✅ | 多标签/多光标编辑、编译器同源高亮+诊断、补全/悬停/跳转定义/引用、`z fmt` 格式化、项目树+git 标记、全局搜索、任务面板（check/build/run/test/lint）、命令面板、深浅主题；`zig build -Dtarget=x86_64-windows-gnu` 产出 `z.exe` 与 `zide.exe`（各自独立可执行文件，IDE 只共享语言服务 `compiler/src/langsrv/`）；无窗口验证 `zide --selftest` 8/8 + `tests/ide/smoke.sh` |
 | 文档/流程：规范矩阵、诊断目录、ABI、RFC/ADR、CI | ✅ | `docs/`、`rfcs/`、`adr/`、`.github/workflows/ci.yml` |
 
 **明确未实现/未达标**（见 [`docs/spec-compliance.md`](docs/spec-compliance.md) 与
 [`docs/compliance-report.md`](docs/compliance-report.md) §5）：§8.4.2 avg/worst 数值目标、
 §10.2 完整异步 I/O（io_uring/TLS/HTTP2）、WebSocket 客户端/FastCGI multiplex、registry TLS/漏洞库、
-覆盖率/mock/并行测试、UI 运行时、JIT/增量、LSP/DAP、Windows GUI/注册表、WASM 后端。
+覆盖率/mock/并行测试、UI 运行时（GUI 窗口后端）、JIT/增量、**LSP/DAP 与 IDE 调试器**、Windows 注册表、WASM 后端。
+> 注：`zide`（官方 IDE，Win32 原生）已在 M3-70 交付，见 [`docs/ide.md`](docs/ide.md)；其断点调试/单步属 M4。
 
 ## 质量门禁（每次提交前全绿）
 
 | 门禁 | 命令 | 当前结果 |
 |---|---|---|
-| 编译器单测 | `zig build test` | **1704 项**，exit 0 |
+| 编译器 + IDE 单测 | `zig build test` | **1704 + IDE 自有套件**，exit 0（IDE 走 `ide/src/test_root.zig`） |
+| IDE 冒烟（无窗口） | `bash tests/ide/smoke.sh` | 独立 `zide --selftest` 8/8 + 深浅主题 PNG 尺寸/魔数断言，exit 0 |
 | 正向 e2e | `sh tests/run.sh` | **32/32**（stdout 逐字节比对） |
 | 负向 e2e | `sh tests/run.sh` | **59/59**（exit 1 + 预期诊断码） |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net,http_ext,tools}/run.sh` | 40×3 / 18×3 / 11 / 41 / 10 / 13 / 26 / 13 / 19 / 3(42 断言) / 11 |
 | 包管理 | `tests/pkg_run.sh`、`tests/registry/run.sh` | 14/14、26/26 |
-| 格式化 | `bash tools/fmt_check.sh` | 258 文件 canonical + 幂等 + format→parse |
+| 格式化 | `bash tools/fmt_check.sh` | 259 文件 canonical + 幂等 + format→parse |
 | 运行时自测 | `runtime/test_zrt*.c`（host+musl `-Werror`） | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533，0 failures |
 | 代码体积 | `bash benchmarks/code_size/run.sh` | PASS（>5% REVIEW / >10% BLOCK，基线经评审） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0（方法学 v4；数据见 `docs/safety-checks.md` §12） |

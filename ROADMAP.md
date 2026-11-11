@@ -61,8 +61,21 @@
 - [ ] TLS、HTTP/2、WebSocket 客户端/分片/deflate、FastCGI multiplex、HTTP 流式
 - [ ] registry TLS/私有认证/漏洞库、undeprecate/allow-yanked、完整 TOML
 
+## M3-70 官方 IDE（独立程序 `zide`，Win32 原生）
+- [x] **独立程序**：`zig build` 产出 `z` 与 `zide` 两个可执行文件；`z ide` 子命令已移除，IDE 只通过 `langsrv` 模块共享语言服务
+- [x] 分层：`gfx`（Canvas/离屏 RGBA/PNG）· `font`（内嵌位图字体）· `theme`（dark/light）· `platform`（事件/服务契约）
+- [x] 控件库 `widgets.zig`：菜单/标签条/文件树/列表/问题/输出/输入框/命令面板/模态/状态栏/toast/tooltip/分隔条
+- [x] 编辑器内核 `buffer.zig` + `editor.zig`：多光标/选区/撤销重做/自动缩进/括号配对/查找/补全/悬停/折叠标记
+- [x] 共享语言服务 `compiler/src/langsrv/lang.zig`（复用 lexer/parser/checker/fmt，与 `z check`、`z lsp` 同源）：高亮/诊断/补全/悬停/定义/引用/格式化
+- [x] 工程与任务 `project.zig`/`tasks.zig`：目录树 + git 状态 + 全局搜索 + `z check/build/run/test/lint` 子进程与问题解析
+- [x] 应用外壳 `app.zig`：布局/焦点/命令分派/overlay/欢迎页/状态栏；`commands.zig` 命令表与默认键位；`session.zig` 设置与会话
+- [x] 后端：`win32.zig`（Win32+GDI 双缓冲、输入映射、剪贴板、文件对话框、拖放、30ms tick）· `offscreen.zig`（截图/脚本自测）
+- [x] CLI：`zide [path] [--theme] [--size] [--screenshot] [--selftest] [--no-persist] [--version]`
+- [x] 验证：`zig build`（产出 `z` + `zide`）✅ · `zig build test` exit 0 · `-Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe` → `z.exe` + `zide.exe` ✅ · `zide --selftest` 8/8 · `tests/ide/smoke.sh` ✅
+- [ ] M4：断点调试（DAP）、LSP 服务端、真 PTY 终端、per-monitor DPI 缩放、Linux/macOS 原生窗口、CJK 字形
+
 ## M4 — 生态与开发工具
-- [ ] LSP/DAP、REPL、增量编译、热重载、profiler、覆盖率/mock/并行测试/fuzz/diff_test
+- [ ] LSP/DAP（IDE 的调试器部分）、REPL、增量编译、热重载、profiler、覆盖率/mock/并行测试/fuzz/diff_test
 - [ ] `z fix/doc/self`、edition 迁移、多 edition 并存
 - [ ] UI 运行时（Win32/macOS）、JIT/增量后端、WASM、Windows 注册表
 

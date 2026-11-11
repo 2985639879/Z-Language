@@ -25,6 +25,7 @@ const fix = @import("fix.zig");
 const coverage = @import("coverage.zig");
 const edition_mod = @import("edition.zig");
 const self_mod = @import("self.zig");
+const lsp_cli = @import("lsp/main.zig");
 
 pub const version = "0.1.0";
 pub const edition = "z2026";
@@ -60,6 +61,7 @@ const usage_text =
     \\    self <version|info|where|check>  toolchain self-management (M3-10)
     \\    coverage <report|clean>  coverage report (lcov) / clean data (M3-4)
     \\    pkg <cmd>             package manager (add/remove/update/list/verify/audit/sbom)
+    \\    lsp [--root DIR]       Language Server Protocol server on stdio
     \\    ui <dump|emit-z> <file.zui>  inspect .zui compile-time transforms
     \\    version               print toolchain version info
     \\    help                  show this help
@@ -78,7 +80,7 @@ const usage_text =
     \\    --target <triple>     build/check target (x86_64-linux-musl|x86_64-linux-gnu|aarch64-linux-musl)
     \\    --timing [--json]     print per-phase build timings (stderr; JSON one line)
     \\  z profile <file>        build with phase timings (alias of --timing)
-\\  z repl                  minimal definition/statement REPL (accumulates and replays)
+    \\  z repl                  minimal definition/statement REPL (accumulates and replays)
     \\
 ;
 
@@ -590,6 +592,13 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
         };
     }
 
+    if (std.mem.eql(u8, cmd, "lsp")) {
+        return lsp_cli.main(alloc, rest) catch |e| {
+            try stderr.print("z lsp: {s}\n", .{@errorName(e)});
+            return 1;
+        };
+    }
+
     if (std.mem.eql(u8, cmd, "ui")) {
         if (rest.len < 2) {
             try stderr.writeAll("z ui: usage: z ui <dump|emit-z> <file.zui> [-o OUT]\n");
@@ -900,10 +909,10 @@ fn cmdTestParallel(
 fn replIsDefinition(line: []const u8) bool {
     const trimmed = std.mem.trim(u8, line, " \t\r");
     const prefixes = [_][]const u8{
-        "fn ",        "pub fn ",    "struct ", "pub struct ", "enum ",
-        "pub enum ",  "error ",     "const ",  "pub const ",  "import ",
-        "interface ", "pub interface ", "impl ", "pub impl ", "trait ",
-        "pub trait ", "class ",     "pub class ", "type ",      "pub type ",
+        "fn ",        "pub fn ",        "struct ",    "pub struct ", "enum ",
+        "pub enum ",  "error ",         "const ",     "pub const ",  "import ",
+        "interface ", "pub interface ", "impl ",      "pub impl ",   "trait ",
+        "pub trait ", "class ",         "pub class ", "type ",       "pub type ",
     };
     for (prefixes) |p| {
         if (std.mem.startsWith(u8, trimmed, p)) return true;
