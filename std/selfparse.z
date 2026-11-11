@@ -4527,6 +4527,22 @@ fn dump_fn2(p: *mut P, a: *mut Arena) -> void {
         count += 1;
         skip_stmt_top(p);
     }
+    // 末尾的 block-like 表达式是 block 的 tail（不是语句），参考实现不计入 stmts
+    if (count > 0) {
+        let last = *((starts + count - 1));
+        (*p).i = last;
+        let lt2 = tag_at(p, 0);
+        let blocklike = (lt2 == selflex.tag_id("kw_if") or lt2 == selflex.tag_id("kw_while") or
+            lt2 == selflex.tag_id("kw_for") or lt2 == selflex.tag_id("kw_match") or lt2 == selflex.
+            tag_id("kw_try") or lt2 == selflex.tag_id("kw_scope") or lt2 == selflex.tag_id("l_brace"));
+        if (blocklike) {
+            skip_stmt_top(p);
+            skip_trivia(p);
+            if (is_tok(p, "r_brace")) {
+                count -= 1;
+            }
+        }
+    }
     pr((*p).path);
     pr(" body ");
     pr(name);
