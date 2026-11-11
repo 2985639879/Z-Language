@@ -1,0 +1,11 @@
+module main;
+
+// 实参字面量与形参声明类型不相容 → E0202（需要形参类型表才能判定）。
+fn takes_str(s: str) -> i32 {
+    return @len(s) as i32;
+}
+
+fn main() -> i32 {
+    let n = takes_str(42);
+    return n;
+}
