@@ -1503,3 +1503,11 @@
   `Box<i32>{ ... }` → `st(Box,1)`。
 - 实测：**35/59 逐字节一致**（M3-85 为 34）。**遗留**：`fizzbuzz.z` 等 `let` + `while` 只数到 1 条语句，
   下一轮需打印计数起点定位。
+
+## 附 112：M3-87（2026-11-11）— 阶段 B3：tail 修正真正生效 + if/match 语句处理（RFC-0085）
+
+- 上一轮「tail 只对 match/try/scope」的编辑**静默未命中**（`z fmt` 重排长行导致字符串替换失败），
+  本轮按格式化后的真实文本重做后立即生效：`fizzbuzz.z`、`channels.z`、`concurrency.z` 对齐（35→39）。
+- `dump_stmt2` 新增 `if`/`match` 语句分支（`parse_if_node`/`parse_match_node`）：整体消费条件、
+  全部分支块与 `else if`/`else` 链，避免把分支块误当后续二元运算的操作数（39→41）。
+- 实测：**41/59 逐字节一致**。教训已写入项目记忆：改 `std/selfparse.z` 后必须 `grep` 验证替换是否命中。

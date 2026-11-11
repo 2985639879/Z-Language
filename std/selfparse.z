@@ -4309,6 +4309,80 @@ fn assign_op_label(t: usize) -> str {
     return "shr";
 }
 
+/// 解析 `if`（含 else if / else 链），返回 K_IF 节点（已消费整个结构）。
+fn parse_if_node(p: *mut P, a: *mut Arena) -> usize {
+    (*p).i += 1; // kw_if
+    var branches: usize = 0;
+    var has_else: usize = 0;
+    while (not is_eof(p)) {
+        skip_trivia(p);
+        if (is_tok(p, "l_paren")) {
+            skip_balanced(p);
+        }
+        branches += 1;
+        skip_trivia(p);
+        if (is_tok(p, "l_brace")) {
+            skip_balanced(p);
+        }
+        skip_trivia(p);
+        if (is_tok(p, "kw_else")) {
+            (*p).i += 1;
+            skip_trivia(p);
+            if (is_tok(p, "kw_if")) {
+                (*p).i += 1;
+                continue;
+            }
+            has_else = 1;
+            skip_trivia(p);
+            if (is_tok(p, "l_brace")) {
+                skip_balanced(p);
+            }
+        }
+        break;
+    }
+    let idx = node_new(a, K_IF);
+    var nd = node_get(a, idx);
+    nd.n = branches;
+    nd.p0 = has_else;
+    node_set(a, idx, nd);
+    return idx;
+}
+
+/// 解析 `match`，返回 K_MATCH 节点（arms 数按 `=>` 计）。
+fn parse_match_node(p: *mut P, a: *mut Arena) -> usize {
+    (*p).i += 1; // kw_match
+    var arms: usize = 0;
+    skip_trivia(p);
+    if (is_tok(p, "l_paren")) {
+        skip_balanced(p);
+    }
+    skip_trivia(p);
+    if (is_tok(p, "l_brace")) {
+        (*p).i += 1;
+        var depth: usize = 1;
+        while (not is_eof(p) and depth > 0) {
+            let tt = tag_at(p, 0);
+            if (tt == selflex.tag_id("l_brace")) {
+                depth += 1;
+            } else if (tt == selflex.tag_id("r_brace")) {
+                depth -= 1;
+                if (depth == 0) {
+                    (*p).i += 1;
+                    break;
+                }
+            } else if (depth == 1 and tt == selflex.tag_id("fat_arrow")) {
+                arms += 1;
+            }
+            (*p).i += 1;
+        }
+    }
+    let idx = node_new(a, K_MATCH);
+    var nd = node_get(a, idx);
+    nd.n = arms;
+    node_set(a, idx, nd);
+    return idx;
+}
+
 fn dump_stmt2(p: *mut P, a: *mut Arena) -> void {
     skip_trivia(p);
     let t = tag_at(p, 0);
@@ -4480,6 +4554,23 @@ fn dump_stmt2(p: *mut P, a: *mut Arena) -> void {
         io.println("");
         return;
     }
+    // `if` / `match` 作为语句：整体消费后按表达式形状打印
+    if (t == selflex.tag_id("kw_if")) {
+        pr("expr ");
+        let nd = parse_if_node(p, a);
+        print_node(p, a, nd);
+        end_stmt2(p);
+        io.println("");
+        return;
+    }
+    if (t == selflex.tag_id("kw_match")) {
+        pr("expr ");
+        let nd2 = parse_match_node(p, a);
+        print_node(p, a, nd2);
+        end_stmt2(p);
+        io.println("");
+        return;
+    }
     // 赋值或表达式语句
     let target = parse_expr(p, a, 1);
     skip_inline(p);
@@ -4618,9 +4709,8 @@ fn dump_fn2(p: *mut P, a: *mut Arena) -> void {
         let last = *((starts + count - 1));
         (*p).i = last;
         let lt2 = tag_at(p, 0);
-        let blocklike = (lt2 == selflex.tag_id("kw_if") or lt2 == selflex.tag_id("kw_while") or
-            lt2 == selflex.tag_id("kw_for") or lt2 == selflex.tag_id("kw_match") or lt2 == selflex.
-            tag_id("kw_try") or lt2 == selflex.tag_id("kw_scope") or lt2 == selflex.tag_id("l_brace"));
+        let blocklike = (lt2 == selflex.tag_id("kw_match") or lt2 == selflex.tag_id("kw_try") or
+            lt2 == selflex.tag_id("kw_scope"));
         if (blocklike) {
             skip_stmt_top(p);
             skip_trivia(p);
