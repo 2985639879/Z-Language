@@ -1,0 +1,17 @@
+module main;
+
+// 通过**声明类型**（而非结构体字面量）绑定的变量，访问不存在的字段 → E0203。
+struct Point {
+    x: i32
+    y: i32
+}
+
+fn make() -> Point {
+    return Point { x: 1, y: 2 };
+}
+
+fn main() -> i32 {
+    let p: Point = make();
+    let n = p.z;
+    return n;
+}

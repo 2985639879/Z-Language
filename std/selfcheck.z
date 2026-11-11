@@ -518,6 +518,67 @@ fn sc_scan_unknown_field(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) ->
             }
             if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
                 let var_name = sc_name_at(src_base, sc_tk(toks, k));
+                // 声明类型：`let x: Type = ...`（Type 必须是本文件的模块级 struct/class）
+                var c0 = k + 1;
+                while (c0 < n and sc_is_trivia(sc_tk(toks, c0).tag)) {
+                    c0 += 1;
+                }
+                if (c0 < n and sc_tk(toks, c0).tag == selflex.tag_id("colon")) {
+                    var ty0 = c0 + 1;
+                    while (ty0 < n and sc_is_trivia(sc_tk(toks, ty0).tag)) {
+                        ty0 += 1;
+                    }
+                    if (ty0 < n and sc_tk(toks, ty0).tag == selflex.tag_id("ident")) {
+                        let tyn = sc_name_at(src_base, sc_tk(toks, ty0));
+                        var mem_raw = @alloc(1024 * 16) catch |e| {
+                            return count;
+                        };
+                        let mem: *mut str = mem_raw as *mut str;
+                        let nm0 = sc_collect_members(toks, n, src_base, tyn, mem, 1024);
+                        if (nm0 > 0) {
+                            // 同块内 `var_name.field`
+                            var j0 = ty0 + 1;
+                            var d0: usize = 0;
+                            while (j0 < n) {
+                                let tj0 = sc_tk(toks, j0);
+                                if (tj0.tag == selflex.tag_id("l_brace")) {
+                                    d0 += 1;
+                                    j0 += 1;
+                                    continue;
+                                }
+                                if (tj0.tag == selflex.tag_id("r_brace")) {
+                                    if (d0 == 0) {
+                                        break;
+                                    }
+                                    d0 -= 1;
+                                    j0 += 1;
+                                    continue;
+                                }
+                                if (tj0.tag == selflex.tag_id("ident") and text.eql(sc_name_at(src_base, tj0), var_name)) {
+                                    var r0 = j0 + 1;
+                                    while (r0 < n and sc_is_trivia(sc_tk(toks, r0).tag)) {
+                                        r0 += 1;
+                                    }
+                                    if (r0 + 1 < n and sc_tk(toks, r0).tag == selflex.tag_id("dot") and
+                                        sc_tk(toks, r0 + 1).tag == selflex.tag_id("ident")) {
+                                        var aft = r0 + 2;
+                                        while (aft < n and sc_is_trivia(sc_tk(toks, aft).tag)) {
+                                            aft += 1;
+                                        }
+                                        let mcall = aft < n and sc_tk(toks, aft).tag == selflex.tag_id("l_paren");
+                                        let fld0 = sc_name_at(src_base, sc_tk(toks, r0 + 1));
+                                        if (not mcall and not sc_has_name(mem, nm0, fld0)) {
+                                            sc_report("E0203", tj0.line, tj0.col);
+                                            count += 1;
+                                        }
+                                    }
+                                }
+                                j0 += 1;
+                            }
+                        }
+                        @free(mem_raw, 1024 * 16);
+                    }
+                }
                 var m = k + 1;
                 var guard: usize = 0;
                 while (m < n and guard < 24) {
@@ -2669,6 +2730,7 @@ fn sc_scan_impl_missing_methods(toks: *mut selflex.Tok, n: usize, src_base: *mut
     }
     return count;
 }
+
 
 fn sc_is_stmt_start(t: usize) -> bool {
     return t == selflex.tag_id("kw_let") or t == selflex.tag_id("kw_var") or t == selflex.tag_id(

@@ -50,7 +50,7 @@ for p, text in LIVE.items():
     live_text = re.split(r'\n## 附', text)[0] if p == 'docs/spec-compliance.md' else text
     if p == 'docs/m1-report.md':
         live_text = re.split(r'\n## 附录', live_text)[0]
-    for token, label in [(UNIT, 'unit count'), ('50/50', 'positive e2e'), ('74/74', 'negative e2e'), ('262 文件', 'fmt count')]:
+    for token, label in [(UNIT, 'unit count'), ('50/50', 'positive e2e'), ('75/75', 'negative e2e'), ('262 文件', 'fmt count')]:
         if token not in live_text:
             bad(f"{p}: missing {label} ({token})")
     for stale in ['1234 项','1266 项','1284 项','1279 项','1240 项']:
@@ -65,10 +65,10 @@ for p in ['docs/m1-report.md','docs/spec-compliance.md','docs/compliance-report.
 # 4) README/docs 头部里程碑
 for p in ['README.md','docs/architecture.md','docs/language-abi.md','docs/diagnostics.md',
           'docs/spec-compliance.md','docs/compliance-report.md','docs/INDEX.md']:
-    if 'M3-106' not in read(p):
-        bad(f"{p}: header/milestone not M3-106")
-if 'M3-106' not in read('docs/m1-report.md'):
-    bad("docs/m1-report.md: title not M3-106")
+    if 'M3-107' not in read(p):
+        bad(f"{p}: header/milestone not M3-107")
+if 'M3-107' not in read('docs/m1-report.md'):
+    bad("docs/m1-report.md: title not M3-107")
 
 # 5) RFC 状态（0003 提案除外）
 for f in sorted(glob.glob('rfcs/rfc-*.md')):
