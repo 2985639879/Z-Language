@@ -16,17 +16,30 @@ fn main() -> i32 {
     let out = process.proc_arg(1);
     let src = process.proc_arg(2);
     // 含 `let`/`return` 的源码走小程序编译器，否则按单一表达式处理
-    var is_prog = false;
+    // 含 `while` → 控制流编译器；含 `let` → 顺序语句编译器；否则按单一表达式处理
+    var has_while = false;
+    var has_let = false;
     var i: usize = 0;
+    while (i + 5 <= @len(src)) {
+        if (src[i] == 119 and src[i + 1] == 104 and src[i + 2] == 105 and src[i + 3] == 108 and
+            src[i + 4] == 101) {
+            has_while = true;
+            break;
+        }
+        i += 1;
+    }
+    i = 0;
     while (i + 3 <= @len(src)) {
         if (src[i] == 108 and src[i + 1] == 101 and src[i + 2] == 116) {
-            is_prog = true;
+            has_let = true;
             break;
         }
         i += 1;
     }
     var n: usize = 0;
-    if (is_prog) {
+    if (has_while) {
+        n = selfexpr.compile_flow_exit(out, src);
+    } else if (has_let) {
         n = selfexpr.compile_prog_exit(out, src);
     } else {
         n = selfexpr.compile_expr_exit(out, src);

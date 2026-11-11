@@ -352,6 +352,36 @@ else
     bad "zcalc missing for program tests"
 fi
 
+# 14) 阶段 D1-5：**控制流**（一层 while + 赋值 + 比较）编译到 cmp/jcc/回边
+if [ -x "$TMP/zcalc" ]; then
+    wfail=""
+    wcount=0
+    while IFS='|' read -r prog want; do
+        [ -z "$prog" ] && continue
+        wcount=$((wcount+1))
+        if "$TMP/zcalc" "$TMP/z-flow-bin" "$prog" >/dev/null 2>&1; then
+            chmod +x "$TMP/z-flow-bin" 2>/dev/null || true
+            "$TMP/z-flow-bin" >/dev/null 2>&1
+            got=$?
+            if [ "$got" != "$want" ]; then
+                wfail="$wfail {$prog: got=$got want=$want}"
+            fi
+        else
+            wfail="$wfail {$prog: compile-failed}"
+        fi
+    done <<'FLOWS'
+let i = 0; let s = 0; while (i < 5) { s = s + i; i = i + 1; } return s;|10
+let i = 1; let p = 1; while (i <= 5) { p = p * i; i = i + 1; } return p;|120
+let n = 10; let c = 0; while (n > 0) { n = n - 1; c = c + 2; } return c;|20
+let a = 0; while (a < 3) { a = a + 1; } return a * 7;|21
+FLOWS
+    if [ -z "$wfail" ]; then
+        ok "control flow (while/assignment/comparison): $wcount programs evaluate correctly"
+    else
+        bad "control flow programs" "$wfail"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

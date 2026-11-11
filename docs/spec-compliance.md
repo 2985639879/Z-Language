@@ -1716,3 +1716,10 @@
   代码生成与 ELF 容器分离（`selfelf.wrap_code`）。
 - 门禁：`tests/selfhost` 第 13 项校验 3 组小程序（42 / 25 / 10）全部正确；`tests/selfhost` **24/24**。
 - 边界（如实）：仍无函数调用、控制流、字符串与类型检查；仅 x86_64 Linux；结果经退出码。
+
+## 附 138：M3-113（2026-11-11）— 阶段 D1-5：控制流（RFC-0085）
+
+- `std/selfexpr.z::compile_flow_exit`：`while (cond) { ... }` + 赋值 + 比较（`< <= > >= == !=`），
+  比较用 `cmp ecx,eax`，条件用 `jcc rel32`，回边用 `e9 rel32`，跳转目标占位后回填。
+- 门禁：`tests/selfhost` 第 14 项校验 4 个循环程序（10 / 120 / 20 / 21）；`tests/selfhost` **25/25**。
+- 边界（如实）：**一层** while（嵌套未实现），无 `if`、函数调用、字符串、类型检查；仅 x86_64 Linux。
