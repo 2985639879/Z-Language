@@ -205,7 +205,7 @@ fi
 #     （`z check` 归一化后）逐行一致。
 if "$Z" build selfhost/diag.z -o "$TMP/zdiag" >"$TMP/diagbuild.log" 2>&1; then
     ok "build selfhost/diag.z (Z-written diagnostic scanner)"
-    DIAGFILES="E0104_missing_semicolon.z E0104_missing_semicolon_import.z E0201_duplicate_fn_arity.z E0500_generic_interface_arity.z E0706_generic_interface_self.z"
+    DIAGFILES="E0104_missing_semicolon.z E0104_missing_semicolon_import.z E0201_duplicate_fn_arity.z E0201_unknown_symbol.z E0500_generic_interface_arity.z E0706_generic_interface_self.z"
     dfail=""
     dcount=0
     for base in $DIAGFILES; do
@@ -218,6 +218,18 @@ if "$Z" build selfhost/diag.z -o "$TMP/zdiag" >"$TMP/diagbuild.log" 2>&1; then
             dfail="$dfail $base"
         fi
     done
+
+    # 精确性：对**正例语料与 std/ 全部文件**不得报任何诊断（宁漏报，不误报）
+    pfail=""
+    for f in tests/cases/*.z examples/*.z std/*.z; do
+        out=$("$TMP/zdiag" "$f" 2>&1)
+        if [ -n "$out" ]; then pfail="$pfail $(basename "$f")"; fi
+    done
+    if [ -z "$pfail" ]; then
+        ok "no false positives on the positive corpus and std/ (precision check)"
+    else
+        bad "diagnostic precision" "false positives:$pfail"
+    fi
     if [ -z "$dfail" ]; then
         ok "diagnostic parity on $dcount negative cases (E0104/E0201 code+line+col identical)"
     else

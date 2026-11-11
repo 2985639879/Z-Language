@@ -125,10 +125,179 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
         }
         i += 1;
     }
+    // --- 未知符号：`ident(` 且 ident 未声明
+    var all_names_raw = @alloc(8192 * 16) catch |e| {
+        @free(names_raw, 4096 * 16);
+        @free(toks_raw, alloc_size * 32);
+        return count;
+    };
+    let all_names: *mut str = all_names_raw as *mut str;
+    let all_count = sc_collect_names(toks, n, base, all_names, 8192);
+    // 只有当文件**没有 import** 时才做「未知符号」判定：Z 的 `import std.x` 会把该模块的 pub 名字
+    // 引入当前作用域，语法层无法知道它们，贸然判定会误报（实测 channels.z / concurrency.z）。
+    if (sc_has_import(toks, n) == false) {
+        count += sc_scan_unknown_calls(toks, n, base, all_names, all_count);
+    }
+    @free(all_names_raw, 8192 * 16);
     @free(names_raw, 4096 * 16);
     // --- 函数体内：非 block-like 语句必须以 `;` 结束（下一行前），否则在下一个 token 上报 E0104
     count += sc_scan_bodies(toks, n);
     @free(toks_raw, alloc_size * 32);
+    return count;
+}
+
+/// 收集「已声明名字」的扁平集合（顶层声明 + 所有 let/var/参数名 + import 模块名）。
+/// 近似实现：扁平集合只会造成**漏报**，不会把已声明的名字误判为未声明。
+fn sc_collect_names(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, names: *mut str, cap:
+    usize) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    var depth: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("l_brace")) {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("r_brace")) {
+            if (depth > 0) {
+                depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        var want = false;
+        if (t.tag == selflex.tag_id("kw_let") or t.tag == selflex.tag_id("kw_var")) {
+            want = true;
+        }
+        if (depth == 0 and (t.tag == selflex.tag_id("kw_fn") or t.tag == selflex.tag_id(
+            "kw_struct") or t.tag == selflex.tag_id("kw_class") or t.tag == selflex.tag_id("kw_enum")
+            or t.tag == selflex.tag_id("kw_interface") or t.tag == selflex.tag_id("kw_const") or t.
+            tag == selflex.tag_id("kw_import"))) {
+            want = true;
+        }
+        if (want) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                if (count < cap) {
+                    *((names + count)) = sc_name_at(src_base, sc_tk(toks, k));
+                    count += 1;
+                }
+            }
+        }
+        // 枚举体内的变体名（`enum E { a, b(i32) }`）也算"已声明"
+        if (t.tag == selflex.tag_id("kw_enum")) {
+            var m = i + 1;
+            while (m < n and not (sc_tk(toks, m).tag == selflex.tag_id("l_brace"))) {
+                m += 1;
+            }
+            if (m < n) {
+                var d2: usize = 1;
+                m += 1;
+                while (m < n and d2 > 0) {
+                    let tm = sc_tk(toks, m);
+                    if (tm.tag == selflex.tag_id("l_brace")) {
+                        d2 += 1;
+                    } else if (tm.tag == selflex.tag_id("r_brace")) {
+                        d2 -= 1;
+                    } else if (d2 == 1 and tm.tag == selflex.tag_id("ident")) {
+                        if (count < cap) {
+                            *((names + count)) = sc_name_at(src_base, tm);
+                            count += 1;
+                        }
+                    }
+                    m += 1;
+                }
+            }
+        }
+        // 参数名：`(ident: ` 或 `, ident: `
+        if (t.tag == selflex.tag_id("ident") and at_next_colon(toks, n, i)) {
+            if (count < cap) {
+                *((names + count)) = sc_name_at(src_base, t);
+                count += 1;
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn at_next_colon(toks: *mut selflex.Tok, n: usize, i: usize) -> bool {
+    var k = i + 1;
+    while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+        k += 1;
+    }
+    if (k < n and sc_tk(toks, k).tag == selflex.tag_id("colon")) {
+        return true;
+    }
+    return false;
+}
+
+fn sc_has_import(toks: *mut selflex.Tok, n: usize) -> bool {
+    var i: usize = 0;
+    while (i < n) {
+        if (sc_tk(toks, i).tag == selflex.tag_id("kw_import")) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn sc_has_name(names: *mut str, count: usize, nm: str) -> bool {
+    var d: usize = 0;
+    while (d < count) {
+        if (text.eql(*((names + d)), nm)) {
+            return true;
+        }
+        d += 1;
+    }
+    return false;
+}
+
+/// `ident(` 且该 ident 未在任何地方声明 → E0201（未知符号）。
+fn sc_scan_unknown_calls(toks: *mut selflex.Tok, n: usize, base: *mut u8, names: *mut str,
+    name_count: usize) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("ident")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            let is_call = k < n and sc_tk(toks, k).tag == selflex.tag_id("l_paren");
+            // 排除字段/方法调用（前面是 `.`）与类型转换位置
+            var prev_dot = false;
+            var p = i;
+            while (p > 0) {
+                p -= 1;
+                let pt = sc_tk(toks, p);
+                if (sc_is_trivia(pt.tag)) {
+                    continue;
+                }
+                if (pt.tag == selflex.tag_id("dot") or pt.tag == selflex.tag_id("at") or pt.tag
+                    == selflex.tag_id("kw_fn")) {
+                    // 字段/方法调用、`@builtin(...)`、以及 `fn name(` 定义，都不算未知符号
+                    prev_dot = true;
+                }
+                break;
+            }
+            if (is_call and not prev_dot) {
+                let nm = sc_name_at(base, t);
+                if (not sc_has_name(names, name_count, nm)) {
+                    sc_report("E0201", t.line, t.col);
+                    count += 1;
+                }
+            }
+        }
+        i += 1;
+    }
     return count;
 }
 
