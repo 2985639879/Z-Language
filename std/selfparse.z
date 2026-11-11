@@ -3392,6 +3392,40 @@ fn parse_unary(p: *mut P, a: *mut Arena) -> usize {
     return parse_postfix(p, a);
 }
 
+/// 前瞻：当前是 `<`，且匹配到 `>` 之后紧跟 `(` 或 `{` → 说明这是泛型实参表。
+fn angle_then_call(p: *mut P) -> bool {
+    var depth: usize = 0;
+    var j: usize = 0;
+    while ((*p).i + j < (*p).n and j < 256) {
+        let t = tag_at(p, j);
+        if (t == selflex.tag_id("lt")) {
+            depth += 1;
+        } else if (t == selflex.tag_id("gt")) {
+            if (depth > 0) {
+                depth -= 1;
+            }
+            if (depth == 0) {
+                let nxt = tag_at(p, j + 1);
+                return nxt == selflex.tag_id("l_paren") or nxt == selflex.tag_id("l_brace");
+            }
+        } else if (t == selflex.tag_id("gt_gt")) {
+            if (depth >= 2) {
+                depth -= 2;
+            } else {
+                depth = 0;
+            }
+            if (depth == 0) {
+                return false;
+            }
+        } else if (t == selflex.tag_id("semicolon") or t == selflex.tag_id("r_brace") or t ==
+            selflex.tag_id("newline")) {
+            return false;
+        }
+        j += 1;
+    }
+    return false;
+}
+
 fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
     var cur = parse_primary(p, a);
     // 结构体初始化：`Type{ field: expr, ... }`（`Type` 刚解析为 K_ID）
@@ -3445,6 +3479,58 @@ fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
     while (true) {
         skip_inline(p);
         let t = tag_at(p, 0);
+        if (t == selflex.tag_id("lt") and node_get(a, cur).kind == K_ID and angle_then_call(p)) {
+            skip_angle(p);
+            skip_inline(p);
+            continue;
+        }
+        if (t == selflex.tag_id("l_brace") and node_get(a, cur).kind == K_ID and (at_k(p, 1,
+            "r_brace") or (at_k(p, 1, "ident") and at_k(p, 2, "colon")))) {
+            let idn2 = node_get(a, cur);
+            (*p).i += 1;
+            var fields2: usize = 0;
+            var depth2: usize = 1;
+            var expect_name2 = true;
+            while (not is_eof(p) and depth2 > 0) {
+                skip_inline(p);
+                let tt2 = tag_at(p, 0);
+                if (tt2 == selflex.tag_id("l_brace")) {
+                    depth2 += 1;
+                    (*p).i += 1;
+                    continue;
+                }
+                if (tt2 == selflex.tag_id("r_brace")) {
+                    depth2 -= 1;
+                    (*p).i += 1;
+                    if (depth2 == 0) {
+                        break;
+                    }
+                    continue;
+                }
+                if (depth2 == 1 and expect_name2 and tt2 == selflex.tag_id("ident") and at_k(p,
+                    1, "colon")) {
+                    fields2 += 1;
+                    (*p).i += 2;
+                    let _v2 = parse_expr(p, a, 1);
+                    expect_name2 = false;
+                    continue;
+                }
+                if (depth2 == 1 and tt2 == selflex.tag_id("comma")) {
+                    expect_name2 = true;
+                    (*p).i += 1;
+                    continue;
+                }
+                (*p).i += 1;
+            }
+            let sidx2 = node_new(a, K_ST);
+            var snd2 = node_get(a, sidx2);
+            snd2.off = idn2.off;
+            snd2.len = idn2.len;
+            snd2.n = fields2;
+            node_set(a, sidx2, snd2);
+            cur = sidx2;
+            continue;
+        }
         if (t == selflex.tag_id("l_paren")) {
             (*p).i += 1;
             let kids_start = (*a).nk;
