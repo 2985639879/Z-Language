@@ -162,6 +162,16 @@ else
     bad "build selfhost/ast.z" "$(cat "$TMP/astbuild.log")"
 fi
 
+# 8) 阶段 B3 判据工具：`z ast --stmts`（语句/表达式 dump）必须稳定可用
+"$Z" ast --stmts examples/structs.z >"$TMP/stmts.txt" 2>&1
+if grep -q "examples/structs.z body main stmts=10" "$TMP/stmts.txt" \
+   && grep -q "let counter var - st(Counter,1)" "$TMP/stmts.txt" \
+   && grep -q "expr call(fl(id(io),print_int),cast(fl(id(counter),value),named:i64))" "$TMP/stmts.txt"; then
+    ok "z ast --stmts oracle dumps statements/expressions (stage B3 reference)"
+else
+    bad "z ast --stmts oracle" "$(head -5 "$TMP/stmts.txt")"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

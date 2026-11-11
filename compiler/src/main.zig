@@ -189,6 +189,184 @@ fn dumpAstFile(alloc: std.mem.Allocator, writer: anytype, path: []const u8, file
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Stage B3 oracle: canonical statement/expression dump (`z ast --stmts <file>`).
+// The Z-written parser must reproduce this text exactly.
+// ---------------------------------------------------------------------------
+
+fn dumpStmt(alloc: std.mem.Allocator, w: anytype, depth: usize, st: *const ast.Stmt) anyerror!void {
+    var i: usize = 0;
+    while (i < depth) : (i += 1) try w.writeAll("  ");
+    switch (st.*) {
+        .let_decl => |x| {
+            try w.print("let {s} {s} {s} ", .{ x.name, if (x.is_var) "var" else "cst", if (x.ty) |t| try shapeOfType(alloc, t) else "-" });
+            if (x.init) |e| try dumpExpr(alloc, w, e) else try w.writeAll("-");
+            try w.writeAll("\n");
+        },
+        .expr_stmt => |x| {
+            try w.writeAll("expr ");
+            try dumpExpr(alloc, w, x.expr);
+            try w.writeAll("\n");
+        },
+        .assign => |x| {
+            try w.print("assign {s} ", .{@tagName(x.op)});
+            try dumpExpr(alloc, w, x.target);
+            try w.writeAll(" ");
+            try dumpExpr(alloc, w, x.value);
+            try w.writeAll("\n");
+        },
+        .return_stmt => |x| {
+            try w.writeAll("return ");
+            if (x.value) |e| try dumpExpr(alloc, w, e) else try w.writeAll("-");
+            try w.writeAll("\n");
+        },
+        .break_stmt => try w.writeAll("break\n"),
+        .continue_stmt => try w.writeAll("continue\n"),
+        .defer_stmt => |_| try w.writeAll("defer\n"),
+        .while_stmt => |x| {
+            try w.writeAll("while ");
+            try dumpExpr(alloc, w, x.cond);
+            try w.writeAll("\n");
+        },
+        .for_stmt => |x| {
+            try w.print("for {s} ", .{x.binding});
+            try dumpExpr(alloc, w, x.iter);
+            try w.writeAll("\n");
+        },
+        .block_stmt => try w.writeAll("block\n"),
+        .spawn_stmt => |x| {
+            try w.print("spawn detach={d} ", .{@as(u8, if (x.detach) 1 else 0)});
+            try dumpExpr(alloc, w, x.callee);
+            try w.writeAll("\n");
+        },
+    }
+}
+
+fn dumpExpr(alloc: std.mem.Allocator, w: anytype, e: *const ast.Expr) anyerror!void {
+    switch (e.*) {
+        .int_lit => |x| try w.print("int({s})", .{x.text}),
+        .float_lit => |x| try w.print("flt({s})", .{x.text}),
+        .string_lit => |x| try w.print("str({d})", .{x.text.len}),
+        .char_lit => |x| try w.print("chr({d})", .{x.value}),
+        .bool_lit => |x| try w.print("bool({d})", .{@as(u8, if (x.value) 1 else 0)}),
+        .null_lit => try w.writeAll("null"),
+        .ident => |x| try w.print("id({s})", .{x.name}),
+        .self_ref => try w.writeAll("self"),
+        .field => |x| {
+            try w.writeAll("fl(");
+            try dumpExpr(alloc, w, x.obj);
+            try w.print(",{s})", .{x.name});
+        },
+        .index => |x| {
+            try w.writeAll("ix(");
+            try dumpExpr(alloc, w, x.obj);
+            try w.writeAll(",");
+            try dumpExpr(alloc, w, x.index);
+            try w.writeAll(")");
+        },
+        .slice_expr => |x| {
+            try w.writeAll("sl(");
+            try dumpExpr(alloc, w, x.obj);
+            try w.writeAll(",");
+            if (x.start) |v| try dumpExpr(alloc, w, v) else try w.writeAll("-");
+            try w.writeAll(",");
+            if (x.end) |v| try dumpExpr(alloc, w, v) else try w.writeAll("-");
+            try w.writeAll(")");
+        },
+        .call => |x| {
+            try w.writeAll("call(");
+            try dumpExpr(alloc, w, x.callee);
+            for (x.args) |a| {
+                try w.writeAll(",");
+                try dumpExpr(alloc, w, a);
+            }
+            try w.writeAll(")");
+        },
+        .unary => |x| {
+            try w.print("un({s},", .{@tagName(x.op)});
+            try dumpExpr(alloc, w, x.operand);
+            try w.writeAll(")");
+        },
+        .binary => |x| {
+            try w.print("bi({s},", .{@tagName(x.op)});
+            try dumpExpr(alloc, w, x.lhs);
+            try w.writeAll(",");
+            try dumpExpr(alloc, w, x.rhs);
+            try w.writeAll(")");
+        },
+        .struct_init => |x| try w.print("st({s},{d})", .{ x.type_name, x.fields.len }),
+        .array_lit => |x| try w.print("arr({d})", .{x.elems.len}),
+        .enum_lit => |x| try w.print("en({s},{d})", .{ x.name, @as(u8, if (x.payload != null) 1 else 0) }),
+        .cast => |x| {
+            try w.writeAll("cast(");
+            try dumpExpr(alloc, w, x.operand);
+            try w.print(",{s})", .{try shapeOfType(alloc, x.ty)});
+        },
+        .try_expr => |x| {
+            try w.writeAll("try(");
+            try dumpExpr(alloc, w, x.operand);
+            try w.writeAll(")");
+        },
+        .try_block => |_| try w.writeAll("tryblk"),
+        .catch_expr => |x| {
+            try w.writeAll("catch(");
+            try dumpExpr(alloc, w, x.operand);
+            try w.print(",{s},", .{x.binding orelse "-"});
+            try dumpExpr(alloc, w, x.handler);
+            try w.writeAll(")");
+        },
+        .orelse_expr => |x| {
+            try w.writeAll("orelse(");
+            try dumpExpr(alloc, w, x.operand);
+            try w.writeAll(",");
+            try dumpExpr(alloc, w, x.fallback);
+            try w.writeAll(")");
+        },
+        .unwrap => |x| {
+            try w.writeAll("unw(");
+            try dumpExpr(alloc, w, x.operand);
+            try w.writeAll(")");
+        },
+        .builtin => |x| {
+            try w.print("@{s}(", .{x.name});
+            var first = true;
+            if (x.type_arg) |t| {
+                try w.writeAll(try shapeOfType(alloc, t));
+                first = false;
+            }
+            for (x.args) |a| {
+                if (!first) try w.writeAll(",");
+                first = false;
+                try dumpExpr(alloc, w, a);
+            }
+            try w.writeAll(")");
+        },
+        .if_expr => |x| {
+            try w.print("if({d},{d})", .{ x.branches.len, if (x.else_block != null) @as(u8, 1) else 0 });
+        },
+        .match_expr => |x| try w.print("match({d})", .{x.arms.len}),
+        .comptime_block => |_| try w.writeAll("ct"),
+        .block => |_| try w.writeAll("blk"),
+        .unsafe_block => |_| try w.writeAll("uns"),
+        .scope_block => |_| try w.writeAll("scp"),
+    }
+}
+
+fn dumpBodies(alloc: std.mem.Allocator, w: anytype, path: []const u8, file: *const ast.File) !void {
+    for (file.items) |it| {
+        switch (it) {
+            .fn_decl => |f| {
+                if (f.body) |b| {
+                    try w.print("{s} body {s} stmts={d}\n", .{ path, f.name, b.stmts.len });
+                    for (b.stmts) |st| try dumpStmt(alloc, w, 1, st);
+                }
+            },
+            else => {},
+        }
+    }
+}
+
 fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
     const stdout = std.io.getStdOut().writer();
     const stderr = std.io.getStdErr().writer();
@@ -694,6 +872,27 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
             try stderr.print("z pkg: {s}\n", .{@errorName(e)});
             return 2;
         };
+    }
+
+    // `z ast --stmts <file...>` — statement/expression dump (stage B3 oracle).
+    if (std.mem.eql(u8, cmd, "ast") and args.len >= 2 and std.mem.eql(u8, args[1], "--stmts")) {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        var si: usize = 1;
+        while (si < rest.len) : (si += 1) {
+            const path = rest[si];
+            const src = std.fs.cwd().readFileAlloc(arena_state.allocator(), path, 64 * 1024 * 1024) catch {
+                try stdout.print("{s} read_failed\n", .{path});
+                continue;
+            };
+            var bag = diag.DiagBag.init(arena_state.allocator());
+            var file = parser.parseFile(arena_state.allocator(), src, &bag) catch {
+                try stdout.print("{s} parse_failed\n", .{path});
+                continue;
+            };
+            try dumpBodies(arena_state.allocator(), stdout, path, &file);
+        }
+        return 0;
     }
 
     // `z ast <file...>` — top-level declaration dump (self-hosting parity oracle for stage B2).

@@ -1436,3 +1436,15 @@
   与「服务端导入 `WS2_32` 的 `listen`/`accept`」；59 个语料程序仍全部可编译。
 - 限制（M4）：线程/连接模型（无 1 万连接能力）、无 chunked/HTTP2/压缩、每响应 `Connection: close`、
   未在真机运行验证。
+
+## 附 105：M3-80（2026-11-11）— 自举阶段 B3 判据工具 `z ast --stmts`（RFC-0085）
+
+- 新增 `z ast --stmts <file...>`：用**参考实现**打印语句/表达式规范化 dump（S 表达式，逐语句一行、
+  按块缩进），覆盖 let/var、表达式语句、赋值（复合赋值带运算符名）、return/break/continue/defer、
+  while/for/裸块、spawn，以及字面量/id/self/fl/ix/sl/call/un/bi/st/arr/en/cast/try/catch/orelse/unw/
+  `@builtin`/if/match。
+- 证据：`tests/selfhost` **13/13**（新增「`z ast --stmts` oracle」检查，断言 `examples/structs.z`
+  的 `stmts=10` 与两条精确语句文本）。
+- **未完成（如实）**：Z 版语句/表达式 parser 本轮未完成。方向已确认：必须先在 Z 侧建**小型表达式
+  AST**（前缀 S 表达式无法边解析边打印——`call(callee,…)` 需要包住已解析的 callee），半成品已删除，
+  未接入任何门禁。
