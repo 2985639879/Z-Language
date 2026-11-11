@@ -2331,6 +2331,7 @@ fn sc_scan_typed_mismatch(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -
     let p_lev = (&mut levels[0]) as *mut usize;
     var count: usize = 0;
     var depth: usize = 0;
+    var cur_ret: usize = 0;
     var i: usize = 0;
     while (i < n) {
         let t = sc_tk(toks, i);
@@ -2397,6 +2398,47 @@ fn sc_scan_typed_mismatch(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -
             }
             i += 1;
             continue;
+        }
+        // 记录/更新当前函数的返回类型 kind（只认原始类型，其余为"未知"）
+        if (t.tag == selflex.tag_id("kw_fn")) {
+            cur_ret = 0;
+            var k = i + 1;
+            var guard: usize = 0;
+            var seen_arrow = false;
+            while (k < n and guard < 96) {
+                guard += 1;
+                let tk2 = sc_tk(toks, k);
+                if (tk2.tag == selflex.tag_id("arrow")) {
+                    seen_arrow = true;
+                    k += 1;
+                    continue;
+                }
+                if (seen_arrow) {
+                    if (tk2.tag == selflex.tag_id("ident")) {
+                        cur_ret = sc_prim_kind(sc_name_at(src_base, tk2));
+                    }
+                    break;
+                }
+                if (tk2.tag == selflex.tag_id("l_brace") or tk2.tag == selflex.tag_id("semicolon")) {
+                    break;
+                }
+                k += 1;
+            }
+        }
+        // `return <字面量>` 与当前函数返回类型不相容 → E0202
+        if (t.tag == selflex.tag_id("kw_return") and cur_ret != 0) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n) {
+                let lit = sc_lit_kind(sc_tk(toks, k).tag);
+                if (lit != 0 and sc_kinds_clash(cur_ret, lit)) {
+                    let vt = sc_tk(toks, k);
+                    sc_report("E0202", vt.line, vt.col);
+                    count += 1;
+                }
+            }
         }
         if (t.tag == selflex.tag_id("ident")) {
             let kind_of_x = sc_sym_lookup(p_off, p_len, p_kind, &mut nsym, src_base, t);

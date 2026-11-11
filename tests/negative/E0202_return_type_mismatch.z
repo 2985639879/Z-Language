@@ -1,0 +1,10 @@
+module main;
+
+// `return` 的字面量与函数声明的返回类型不相容 → E0202（需要类型环境才能判定）。
+fn bad() -> i32 {
+    return "not a number";
+}
+
+fn main() -> i32 {
+    return bad();
+}

@@ -473,7 +473,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - Lint：L0004 薄转发 `!T`、L0005 边界函数 try≥3 无 catch/match；lint_rules **13**；
   pipeline 重复扫描修复 → lint_gate **41 文件 0 error/24 warning**。
 - 标准库：SHA-1/HMAC-SHA1（RFC 3174/2104 向量）、base64（RFC 4648）、URL encode/decode/
-  query_param_parse（RFC 3986）、RFC3339 parse/format（UTC/偏移）；stdlib_extra **73/73**。
+  query_param_parse（RFC 3986）、RFC3339 parse/format（UTC/偏移）；stdlib_extra **74/74**。
 - 门禁：单测 **1704**、run.sh 32/32+59/59、专项 e2e 全绿、fmt 262 文件、docs_check PASS、
   code_size PASS、算法注册表 24/24。
 - 限制：行级（无分支覆盖）；Lint 非 AST 级；无 AES/Ed25519、无时区库。
@@ -515,7 +515,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   used_import 保留；`check_platform_matrix.sh --strict-size` **105/105 PASS + EXCLUDED**（M3-8 gap
   +232KB/+13.6% 清零）；pipeline **418**。
 - std.config：TOML 子集（key/value、[section] 展平、string/int/bool/float、# 注释、覆盖、行号错误）、
-  get_i64/bool、layers/merge、`config_resolve` CLI>env>cfg；自测 6；stdlib_extra **73/73**。
+  get_i64/bool、layers/merge、`config_resolve` CLI>env>cfg；自测 6；stdlib_extra **74/74**。
 - 门禁：单测 **1704**、fmt **262 文件**、run.sh 32/32+59/59、专项 e2e 全绿、docs_check PASS、
   code_size PASS、lint 0 error/24 warning、平台矩阵 105/105。
 - 限制：模块级（非逐声明 DCE）；保守回退可能保留过多；config 为 TOML 子集。
@@ -570,7 +570,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - `std/compress.z`（纯 Z、无堆分配、输出上限）：`compress_inflate`（RFC1951 stored/fixed/dynamic
   Huffman）、`compress_zlib_decode`（RFC1950+adler32）、`compress_gzip_decode`（RFC1952+可选头+
   CRC32/ISIZE）、`compress_crc32`/`compress_adler32`。
-- 证据：自测 9；stdlib_extra **73/73**（+4：CRC32 0xCBF43926、gzip/zlib 解压、截断错误，3 次稳定）；
+- 证据：自测 9；stdlib_extra **74/74**（+4：CRC32 0xCBF43926、gzip/zlib 解压、截断错误，3 次稳定）；
   `./z test std` 37；run.sh 31/57；fmt **262 文件**；code_size PASS。
 - 限制：只解码（encode/流式/多 member/preset dictionary M4）；未接 HTTP gzip 自动解码。
 
@@ -667,7 +667,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - codegen：const → `static const <T> zconst_x[N] = {...};`（下标直接 `name[i]`）；局部 let →
   `(T[N]){...}` compound literal；codegen 58、pipeline 490。
 - 证据：e2e `tests/cases/comptime_arrays.z`（tbl2=3/sq4=16/picked=8/local1=20）+ 负向
-  E0512/E0202；run.sh **49/49 + 73/73**；fmt **262 文件**。
+  E0512/E0202；run.sh **49/49 + 74/74**；fmt **262 文件**。
 - 限制：仅整数数组 1..64、无嵌套/字符串/指针/元素赋值/切片/非常量下标（M4）。
 
 ## 4.52 M3-23 构建阶段计时（RFC-0040）
@@ -724,7 +724,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   str/optional/error union E0606），保守自然对齐布局；codegen 通用 sizeof memcpy +
   `_Static_assert(sizeof<=16, align<=8)`；checker 392（+6）、codegen 61（+3）、pipeline 508。
 - e2e `tests/cases/error_payload_aggregate.z`（struct→79、array→33）+ 负向 24B struct/指针字段
-  E0606；run.sh **49/49 + 73/73**。
+  E0606；run.sh **49/49 + 74/74**。
 - 模板自动上下文：`template_render_auto(_vars)` HTML 状态机（TEXT/ATTR/SCRIPT/STYLE）自动选择
   HTML/attr/JS/CSS 转义；显式过滤器优先、raw 保持；template 21（+7）；security **12/12**；
   stdlib_extra **93/93**。
@@ -759,7 +759,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   addChild（堆深拷贝）、row/column 布局、渲染/事件派发；单测 8；tests/ui **12/12 ×3**。
 - `.zui`：emitter 对齐 std.gui 模块级 API、`z ui emit-z -o` 接线；zui 19；tests/ui/zui_run.sh
   （幂等/-o/像素/事件/handler/3 次）PASS。
-- 门禁：std 41、run.sh 49/49+73/73、fmt **262 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：std 41、run.sh 49/49+74/74、fmt **262 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS、lint 54 文件 0 error/42 warning。
 - 限制：headless（无真实窗口/X11/Windows）；ASCII 字体；简单布局；Node 不释放；GPU/IME/DPI M4。
 
@@ -779,7 +779,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   块内求值 @sizeOf/@alignOf/@fieldCount/@typeKind（i32 码 0..10），E0512 覆盖不支持布局/缺 type_arg；
   checker 402。
 - e2e `comptime_reflection.z`（SZ=16/AL=8/FC=2/TK=5）+ 负向 @sizeOf(void)/@fieldCount(1)；
-  run.sh **49/49 + 73/73**。
+  run.sh **49/49 + 74/74**。
 - 限制：仅 comptime 块内；无 packed/显式 align；enum 4/4；无 @typeName/字段遍历（M4）。
 
 ## 4.63 M3-34 X11 真窗口后端（RFC-0051）
@@ -798,7 +798,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - parser：`shared T` 类型前缀（命名类型起始才消费）+ `shared class/struct` 声明；parser 151（+3）。
 - checker：shared class/struct spawn 字段递归 Send/Sync（*mut/raw/mutable 指针 E0702、str OK、嵌套
   递归）；非 shared class spawn E0702；checker 409（+7）。
-- e2e `shared_class.z` + 负向 shared 指针字段/非 shared class spawn；run.sh **49/49 + 73/73**。
+- e2e `shared_class.z` + 负向 shared 指针字段/非 shared class spawn；run.sh **49/49 + 74/74**。
 - 限制（M4）：字段递归近似（无完整 trait/自动推导）；shared 仅静态检查（无运行时 Arc 关键字）；
   非命名类型前缀不支持；无 borrow-of-shared 并发读写分析。
 
@@ -808,7 +808,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - checker：@typeName → 类型名；@fieldName → 字段名；@variantName → 变体名；comptime str 结果写回；
   codegen zstr 字面量。
 - e2e `comptime_reflection_names.z`（TN=Point/F0=x/F1=y/V1=green）+ 负向越界/非 enum E0512；
-  run.sh **49/49 + 73/73**。
+  run.sh **49/49 + 74/74**。
 - 限制（M4）：仅 comptime 块内；无完整 @typeInfo/编译期代码生成。
 
 ## 4.66 M3-37 std.mock（RFC-0054）
@@ -832,7 +832,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - comptime 块内整数数组可用 `while` 循环与纯标量函数逐个元素生成（`t[i] = f(i)`），结果落到 C 静态
   常数数组（零运行时开销）；越界/不可变写入 → E0512。
 - 证据：checker **412**（+3）；e2e `comptime_codegen.z` 输出 `0 1 4 9 16 25 36 49`；负向 E0512 ×2；
-  run.sh **49/49 + 73/73**。
+  run.sh **49/49 + 74/74**。
 - 限制（M4）：仅整数元素、长度 ≤64、无编译期字符串拼接/生成 Z 源、无 comptime 生成函数或类型。
 
 ## 4.69 M3-40 HKDF + TLS 1.3 密钥调度地基（RFC-0057）
@@ -846,7 +846,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 
 - 新模块 `std/tls.z`：ChaCha20（块/流）、Poly1305（26-bit limb）、AEAD 加解密（常数时间 tag）。
 - 证据：`./z test std/tls.z` **4 passed**（RFC 8439 三组向量逐字节一致 + 篡改检测）；e2e
-  `tls_aead_chacha20.z`；run.sh **49/49 + 73/73**。
+  `tls_aead_chacha20.z`；run.sh **49/49 + 74/74**。
 - 限制（M4）：X25519、AES-128-GCM、记录层、握手、证书链、ALPN、会话票据 → TLS 端到端仍未达成。
 
 ## 4.71 M3-42 AES-128-GCM（RFC-0059）
@@ -854,7 +854,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - `std/tls.z`：AES-128 密钥扩展/单块加密（FIPS-197）、GF(2^128) 乘法 + GHASH、AES-128-GCM
   加解密（常数时间 tag 校验）。
 - 证据：`./z test std/tls.z` **10 passed**（FIPS-197 向量 + 4 组 GCM 权威向量 + 篡改拒绝）；
-  e2e `tls_aes_gcm.z`；run.sh **49/49 + 73/73**。
+  e2e `tls_aes_gcm.z`；run.sh **49/49 + 74/74**。
 - 限制（M4）：X25519、记录层、握手、证书链、ALPN、会话票据 → TLS 端到端仍未达成。
 
 ## 4.72 M3-43 X25519（RFC-0060）
@@ -862,7 +862,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - 新模块 `std/x25519.z`：Montgomery ladder、base、shared_secret（全零公钥拒绝）；字段算术
   radix 2^16 十六 limb + u64（Z 无 u128）。
 - 证据：`./z test std/x25519.z` **5 passed**（RFC 7748 §5.2 两组向量、§6.1 DH 公钥+共享密钥、
-  全零拒绝、字段原语）；e2e `x25519_dh.z`；run.sh **49/49 + 73/73**；std 44。
+  全零拒绝、字段原语）；e2e `x25519_dh.z`；run.sh **49/49 + 74/74**；std 44。
 - 限制（M4）：记录层、握手、证书链、ALPN、会话票据、secp256r1 → TLS 端到端仍未达成。
 
 ## 4.73 M3-44 TLS 1.3 记录层与密钥调度（RFC-0061）
@@ -870,7 +870,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - 新模块 `std/tls13.z`：完整 1-RTT 密钥调度、记录层编解码（两种套件）、transcript、
   finished verify_data。
 - 证据：`./z test std/tls13.z` **6 passed**（密钥调度与独立 Python 实现一致、记录往返、
-  seq 不匹配/篡改拒绝）；e2e `tls13_keyschedule.z`；run.sh **49/49 + 73/73**；std 45。
+  seq 不匹配/篡改拒绝）；e2e `tls13_keyschedule.z`；run.sh **49/49 + 74/74**；std 45。
 - 新增 docs/m1-language §15.1《已知语义限制与绕过方式》10 条（实测）。
 - 限制（M4）：握手驱动、X.509 证书链、SNI/ALPN、KeyUpdate、会话票据/0-RTT。
 
@@ -879,7 +879,7 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
 - 新模块 `std/x509.z`：DER TLV、Certificate 解析、有效期→Unix 秒、CN、SAN、SPKI 类型/位数
   （**不做密码学验证**）；`std/tls13.z` 增加 KeyUpdate。
 - 证据：x509 **3 passed**（真实 openssl 证书，日期/CN/SAN/EC/520bit 全对）；tls13 **7 passed**；
-  e2e `x509_parse.z`；run.sh **49/49 + 73/73**；std 46。
+  e2e `x509_parse.z`；run.sh **49/49 + 74/74**；std 46。
 - 限制（M4）：握手驱动、证书链校验、EKU/KeyUsage、ALPN、会话票据。
 
 ## 4.75 M3-46/47/48 编译器正确性 + TLS 1.3 客户端
@@ -946,136 +946,136 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   （PEM bundle 2 张；**真实系统 bundle 148 张全部解码**）。
 - 限制（M4）：不查 EKU/叶用途、无 CRL/OCSP/CT、仅 ECDSA-P256（RSA 根不可用）。
 
-## 4.83 M3-104 RSA 验签（RFC-0071）
+## 4.83 M3-105 RSA 验签（RFC-0071）
 
 - `std/rsa.z`：2048-bit 大整数 + 模幂 + PKCS#1 v1.5/SHA-256 验签；x509 按签名算法分派。
 - 证据：rsa **3 passed**（含 2048 位向量对 Python）、x509 **11 passed**（RSA 链）、tests/tls13 **15/15**
   （RSA 根签 ECDSA 叶 → chain=1 + HTTP 200）。
 - 限制（M4）：无 RSA-PSS（TLS1.3 RSA CV 必需）、无 secp384r1/SHA-1/384、无签名/解密。
 
-## 4.84 M3-104 TLS 1.3 RSA CertificateVerify 打通（RFC-0073）
+## 4.84 M3-105 TLS 1.3 RSA CertificateVerify 打通（RFC-0073）
 
 - 根因：CV 里先做 DER-ECDSA 签名解析，RSA-PSS（裸 256 字节）必然失败并提前 `return 0`；
   把 PSS 分支移到 DER 解析之前即可。
 - 证据：tests/tls13 **16/16**（新增全 RSA 路径：RSA CA + RSA 叶 → chain=1 + verify=1 + HTTP 200）。
 - 现状：ECDSA 与 RSA 服务器在钉住信任锚时都能完整校验。
 
-## 4.85 M3-104 叶证书 EKU/serverAuth（RFC-0074）
+## 4.85 M3-105 叶证书 EKU/serverAuth（RFC-0074）
 
 - `x509_allows_server_auth` + 客户端 `cert_eku`；严格模式新增 `cert_eku == 1` 条件。
 - 证据：x509 **12 passed**；tests/tls13 **18/18**（clientAuth-only 拒绝 / serverAuth 通过）。
 
-## 4.86 M3-104 TLS 1.3 KeyUpdate 收发（RFC-0075）
+## 4.86 M3-105 TLS 1.3 KeyUpdate 收发（RFC-0075）
 
 - 保存应用流量密钥 + 收发 KeyUpdate（前进密钥、重置序号）；修掉内层内容类型 23→22 的 bug。
 - 证据：tests/tls13 **19/19**（真实互操作，KeyUpdate 后仍 HTTP 200）。
 
-## 4.87 M3-104 HTTPS 客户端（RFC-0076）
+## 4.87 M3-105 HTTPS 客户端（RFC-0076）
 
 - `https_get*` 三个入口（系统 bundle / 显式信任锚），失败即报错不降级。
 - 证据：tests/tls13 **20/20**（真实 HTTPS GET → HTTP/1.0 200 ok）。
 
-## 4.88 M3-104 CRL 解析与离线吊销检查（RFC-0077）
+## 4.88 M3-105 CRL 解析与离线吊销检查（RFC-0077）
 
 - `std/crl.z` + `x509_serial_range` + `tls13_connect_trusted_crl`；修掉「CRL version 是裸 INTEGER」
   的解析错位 bug。
 - 证据：crl **1 passed**（真实 CRL，三态正确）；tests/tls13 **22/22**（吊销拒绝 / 未吊销通过）。
 
-## 4.89 M3-104 NameConstraints（RFC-0078）
+## 4.89 M3-105 NameConstraints（RFC-0078）
 
 - `x509_name_constraints_ok` + 链验证强制；修掉 IMPLICIT 标记与前导 '.' 两处解析错误。
 - 证据：x509 **13 passed**；tests/tls13 **23/23**（越界 SAN 被链验证拒绝）。
 
-## 4.90 M3-104 P-384 + SHA-384（RFC-0079）
+## 4.90 M3-105 P-384 + SHA-384（RFC-0079）
 
 - `std/p384.z`：12-limb 域算术 + SHA-384 + FIPS 186-4 验签；x509/TLS 接入 `ecdsa_secp384r1_sha384`。
 - 证据：2G/12345G 与 Python 逐字节一致；sha384("abc") 与 hashlib 一致；x509 **14 passed**；
   tests/tls13 **24/24**。
 
-## 4.91 M3-104 NameConstraints 全部 SAN（RFC-0080）
+## 4.91 M3-105 NameConstraints 全部 SAN（RFC-0080）
 
 - `x509_all_sans_allowed` + `issuer_accepts_all`：多 SAN 每个都查约束，修掉只查第一个的漏洞。
 - 证据：x509 **15 passed**（混合 SAN 用例）；tests/tls13 **24/24**。
 
-## 4.92 M3-104 close_notify + 连接 API（RFC-0081）
+## 4.92 M3-105 close_notify + 连接 API（RFC-0081）
 
 - 关闭前实际发送 close_notify（加密 alert 记录）；新增 `write/read/close` 别名。
 - 证据：tests/tls13 **24/24**；全量门禁绿。
 
-## 4.93 M3-104 TLS 探测示例（RFC-0082）
+## 4.93 M3-105 TLS 探测示例（RFC-0082）
 
 - `examples/tls_probe.z`：一条命令打印 TLS 协商结果与证书校验事实（含 close_notify）。
 - 证据：本地 openssl s_server 实测全部校验项为 1。
 
-## 4.94 M3-104 字段类型反射（RFC-0083）
+## 4.94 M3-105 字段类型反射（RFC-0083）
 
 - `@fieldTypeName` / `@fieldTypeKind`：comptime 枚举字段类型；`docs/m1-language.md` 更正过时描述。
 - 证据：run.sh **50/50**（新增 e2e）。
 
-## 4.95 M3-104b `z lsp`（RFC-0084）
+## 4.95 M3-105b `z lsp`（RFC-0084）
 
 - 新模块 `compiler/src/lsp/main.zig`；`z lsp` 子命令；复用 IDE 分析器实现诊断推送与
   completion/hover/definition/formatting。
 - 证据：`tests/lsp` **13/13**（含「修好错误后诊断清空」回路）。
 
-## 4.96 M3-104 自举路线 + `z lex`（RFC-0085）
+## 4.96 M3-105 自举路线 + `z lex`（RFC-0085）
 
 - 用户要求「编译器用 Z 重写」→ 交付分阶段路线（docs/self-hosting.md）+ 对齐判据工具 `z lex`。
 - 现状如实：编译器仍为 Zig（约 56k 行），`z build` 仍调用 `zig cc`；阶段 A 的 Z 词法器本轮未完成即删除。
 
-## 4.97 M3-104 自举阶段 A 完成（RFC-0085）
+## 4.97 M3-105 自举阶段 A 完成（RFC-0085）
 
 - `std/selflex.z`（Z 写词法器）+ `selfhost/lex.z` + `tests/selfhost`：**7/7**，180 语料文件与参考
   实现逐文件一致（含错误计数），并纠正 3 处真实语义差异。
 - 现状如实：只做统计口径；token 流/AST/语义/后端未自举，`z build` 仍调用 `zig cc`。
 
-## 4.98 M3-104 自举阶段 B 第 1 步：Z 写 token 流（RFC-0085）
+## 4.98 M3-105 自举阶段 B 第 1 步：Z 写 token 流（RFC-0085）
 
 - `dump_tokens`：完整 token 流（tag/line/col/offset/len），与 `z lex --tokens` 一致。
 - 证据：`tests/selfhost` **9/9**——109 文件 / 644,625 行逐 token 一致；修掉 UTF-8 列宽差异。
 
-## 4.99 M3-104 阶段 B2 判据工具 `z ast`（RFC-0085）
+## 4.99 M3-105 阶段 B2 判据工具 `z ast`（RFC-0085）
 
 - `z ast`：参考实现的顶层声明 dump（含递归类型 shape），作为 B2 对齐判据。
 - 修掉 `z lex --tokens`/`z ast` 的 off-by-one（曾静默跳过第一个文件）；重验 109 文件 / 644,625 行一致。
 
-## 5.0 M3-104 阶段 B2 输入件：Z 侧 token 数组（RFC-0085）
+## 5.0 M3-105 阶段 B2 输入件：Z 侧 token 数组（RFC-0085）
 
 - `std/selflex.z`：`Tok` + `TAG_NAMES`（与 token.zig 枚举同序）+ `lex_into(...)`；parser 的直接输入。
 - 证据：tests/selfhost 10/10 全绿；`./z test std` 52。
 - 未完成：Z 版顶层 parser（初版语法受阻，已删除，未提交半成品）。
 
-## 5.1 M3-104 Windows 窗口程序（RFC-0086）
+## 5.1 M3-105 Windows 窗口程序（RFC-0086）
 
 - 新目标 `x86_64-windows-gnu` + `runtime/zrt_win.c`（含 Win32+GDI 的 `zrt_ui_*` 后端）。
 - 证据：`tests/wingui` **7/7**（PE32+、导入 USER32/GDI32/KERNEL32、14 个 API、Linux headless 运行）。
 
-## 5.2 M3-104 Windows 运行时补齐（RFC-0087）
+## 5.2 M3-105 Windows 运行时补齐（RFC-0087）
 
 - 新增：文件/环境/时钟/原子量/mutex/condvar/scope-spawn-cancel/channel/随机数/**WinSock TCP**。
 - 证据：`tests/winrt` **4/4**——59 个语料程序全部交叉编译到 Windows；TLS 客户端导入 WS2_32+bcrypt。
 
-## 5.3 M3-104 自举阶段 B2：Z 版声明级 parser（RFC-0085）
+## 5.3 M3-105 自举阶段 B2：Z 版声明级 parser（RFC-0085）
 
 - `std/selfparse.z` + `selfhost/ast.z`：与 `z ast` 同格式的声明级 dump。
 - 证据：`tests/selfhost` **12/12**——**112 个语料文件逐文件完全一致**；修掉死循环等三处真实缺陷。
 
-## 5.4 M3-104 Windows 服务端（RFC-0088）
+## 5.4 M3-105 Windows 服务端（RFC-0088）
 
 - `zrt_win_http.c`：HTTP/1.1 服务端（线程/连接）+ WebSocket（SHA-1/base64 自包含）。
 - 证据：`tests/winrt` **6/6**（服务端交叉编译 + `WS2_32.listen/accept` 导入）。
 
-## 5.5 M3-104 阶段 B3 判据工具（RFC-0085）
+## 5.5 M3-105 阶段 B3 判据工具（RFC-0085）
 
 - `z ast --stmts`：语句/表达式 S 表达式 dump（参考实现），作为 B3 对齐判据。
 - 证据：`tests/selfhost` **13/13**。Z 版语句 parser 未完成（需先建小型表达式 AST），半成品已删除。
 
-## 5.6 M3-104 阶段 B3 实现（进行中，RFC-0085）
+## 5.6 M3-105 阶段 B3 实现（进行中，RFC-0085）
 
 - Z 版表达式 AST + 语句/表达式 parser 落地；`selfhost/ast.z --stmts` 同格式。
 - 实测：59 文件里 19 个逐字节一致（40 个待修）；门禁仍只断言声明级 112 文件全等。
 
-## 5.7 M3-104 阶段 B3 覆盖面 19 → 34（RFC-0085）
+## 5.7 M3-105 阶段 B3 覆盖面 19 → 34（RFC-0085）
 
 - 修掉实参孩子节点全局栈交错的结构性 bug；补 `catch`/`orelse` 后缀、字符解码、`error.X`、泛型初始化。
 - 实测：59 文件中 **34 个逐字节一致**；门禁 selfhost 13/13。
