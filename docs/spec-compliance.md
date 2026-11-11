@@ -1693,3 +1693,10 @@
   （`hello from z elf`）；`tests/selfhost` **20/20**。
 - 边界（如实）：只产出固定消息 + `exit(0)`；平台仅 x86_64 Linux；PE/COFF 未实现；
   `z build --cc=self` 尚不可用（代码生成仍缺）。
+
+## 附 135：M3-110（2026-11-11）— 阶段 D1-2：参数化指令发射（RFC-0085）
+
+- `std/selfelf.z` 重构为**指令发射器**：`emit_mov_eax/emit_mov_edi/emit_mov_edx/emit_lea_rsi/
+  emit_syscall/emit_xor_edi_edi` 拼装代码，`emit_prog(path, msg, exit_code)` 按参数生成。
+- 门禁新增第二组参数校验（自定义消息 + 退出码 7，`$?` 必须为 7）；`tests/selfhost` **21/21**。
+- 边界（如实）：程序形状仍只有「write + exit」；AST→指令的代码生成未开始；仅 x86_64 Linux。

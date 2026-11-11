@@ -263,6 +263,17 @@ if "$Z" build selfhost/elf.z -o "$TMP/zelf" >"$TMP/elfbuild.log" 2>&1; then
             else
                 bad "run Z-written ELF" "$(cat "$TMP/elfrun.err" 2>/dev/null)"
             fi
+            # 参数化：另一个消息 + 退出码 7（证明指令发射器可按参数生成，而非写死）
+            "$TMP/zelf" "$TMP/z-elf-custom" 7 "custom exit
+" >/dev/null 2>&1
+            chmod +x "$TMP/z-elf-custom" 2>/dev/null || true
+            "$TMP/z-elf-custom" >"$TMP/elfrun2.txt" 2>/dev/null
+            rc2=$?
+            if [ "$(cat "$TMP/elfrun2.txt")" = "custom exit" ] && [ "$rc2" = "7" ]; then
+                ok "Z-written ELF honours parameters (message + exit code)"
+            else
+                bad "Z-written ELF parameters" "stdout=$(cat "$TMP/elfrun2.txt") rc=$rc2"
+            fi
         else
             bad "Z-written ELF file missing"
         fi
