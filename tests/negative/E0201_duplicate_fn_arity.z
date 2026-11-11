@@ -1,0 +1,10 @@
+module main;
+
+// 同名函数、不同参数个数：必须是 E0201（此前会让 checker 在 checkFnBody 里 panic）
+fn dup(a: str, b: usize) -> void {}
+
+fn dup(a: i32) -> void {}
+
+fn main() -> i32 {
+    return 0;
+}

@@ -3115,7 +3115,13 @@ const Checker = struct {
                 };
                 break :blk try self.methodKey(agg_name, decl);
             } else decl.name;
-            existing = self.prog.fn_sigs.get(key);
+            // M3-94: a merged program can contain same-named functions from different modules
+            // (Z has no module-qualified private names). If the stored signature has a different
+            // arity it belongs to another module's function: ignore it and resolve this decl's
+            // own signature instead of indexing out of bounds below.
+            if (self.prog.fn_sigs.get(key)) |sig| {
+                if (sig.params.len == decl.params.len) existing = sig;
+            }
         }
         const ret = if (existing) |sig| sig.ret else try self.resolveRetFor(decl, self_type, subst);
         const params = if (existing) |sig| sig.params else try self.resolveParamsFor(decl, self_type, subst);
