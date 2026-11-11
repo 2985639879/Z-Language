@@ -298,6 +298,30 @@ fn print_shape(p: *mut P) -> void {
             pr(text_at(p, 0));
             (*p).i += 1;
         }
+        if (is_tok(p, "lt")) {
+            pr("<");
+            (*p).i += 1;
+            var first_d = true;
+            while (not is_eof(p)) {
+                skip_inline(p);
+                if (is_tok(p, "gt")) {
+                    break;
+                }
+                if (is_tok(p, "comma")) {
+                    (*p).i += 1;
+                    continue;
+                }
+                if (not first_d) {
+                    pr(",");
+                }
+                first_d = false;
+                print_shape(p);
+            }
+            if (is_tok(p, "gt")) {
+                (*p).i += 1;
+            }
+            pr(">");
+        }
         return;
     }
     if (t == selflex.tag_id("ident")) {
@@ -337,6 +361,11 @@ fn print_shape(p: *mut P) -> void {
             }
             if (is_tok(p, "gt")) {
                 (*p).i += 1;
+            } else if (is_tok(p, "gt_gt")) {
+                // 嵌套泛型 `Box<Box<i32>>`：`>>` 是本层与外层共用的两个 `>`
+                (*p).i += 1;
+                pr(">");
+                return;
             }
             pr(">");
             return;
@@ -3415,7 +3444,8 @@ fn angle_then_call(p: *mut P) -> bool {
                 depth = 0;
             }
             if (depth == 0) {
-                return false;
+                let nxt2 = tag_at(p, j + 1);
+                return nxt2 == selflex.tag_id("l_paren") or nxt2 == selflex.tag_id("l_brace");
             }
         } else if (t == selflex.tag_id("semicolon") or t == selflex.tag_id("r_brace") or t ==
             selflex.tag_id("newline")) {
@@ -4321,6 +4351,17 @@ fn parse_if_node(p: *mut P, a: *mut Arena) -> usize {
         }
         branches += 1;
         skip_trivia(p);
+        // 可选捕获：`if (maybe) |v| { ... }`
+        if (is_tok(p, "pipe")) {
+            (*p).i += 1;
+            if (is_tok(p, "ident")) {
+                (*p).i += 1;
+            }
+            if (is_tok(p, "pipe")) {
+                (*p).i += 1;
+            }
+            skip_trivia(p);
+        }
         if (is_tok(p, "l_brace")) {
             skip_balanced(p);
         }
@@ -4355,6 +4396,16 @@ fn parse_match_node(p: *mut P, a: *mut Arena) -> usize {
     skip_trivia(p);
     if (is_tok(p, "l_paren")) {
         skip_balanced(p);
+    } else {
+        // 无括号：`match expr {`——先跳过被匹配的表达式
+        var guard: usize = 0;
+        while (not is_eof(p) and guard < 10000) {
+            guard += 1;
+            if (is_tok(p, "l_brace")) {
+                break;
+            }
+            (*p).i += 1;
+        }
     }
     skip_trivia(p);
     if (is_tok(p, "l_brace")) {
