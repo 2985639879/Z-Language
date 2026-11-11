@@ -3509,7 +3509,8 @@ fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
     while (true) {
         skip_inline(p);
         let t = tag_at(p, 0);
-        if (t == selflex.tag_id("lt") and node_get(a, cur).kind == K_ID and angle_then_call(p)) {
+        if (t == selflex.tag_id("lt") and (node_get(a, cur).kind == K_ID or node_get(a, cur).
+            kind == K_FL) and angle_then_call(p)) {
             skip_angle(p);
             skip_inline(p);
             continue;
@@ -3566,7 +3567,7 @@ fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
             let kids_start = (*a).nk;
             var count: usize = 0;
             while (not is_eof(p)) {
-                skip_inline(p);
+                skip_trivia(p);
                 if (is_tok(p, "r_paren")) {
                     (*p).i += 1;
                     break;
@@ -3634,17 +3635,24 @@ fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
                 startn = parse_expr(p, a, 1) + 1;
             }
             var endn: usize = 0;
+            var saw_dd = false;
             if (is_tok(p, "dot_dot")) {
+                saw_dd = true;
                 (*p).i += 1;
                 skip_inline(p);
                 if (not is_tok(p, "r_bracket")) {
                     endn = parse_expr(p, a, 1) + 1;
                 }
             }
+            var is_slice = saw_dd;
             if (is_tok(p, "r_bracket")) {
                 (*p).i += 1;
             }
-            if (startn > 0 and endn == 0 and startn - 1 < MAX_NODES) {
+            if (startn == 0 and endn == 0) {
+                // `xs[..]`
+                is_slice = true;
+            }
+            if (startn > 0 and endn == 0 and startn - 1 < MAX_NODES and not is_slice) {
                 let idx = node_new(a, K_IX);
                 var nd = node_get(a, idx);
                 nd.p0 = cur;
@@ -3883,7 +3891,7 @@ fn parse_primary(p: *mut P, a: *mut Arena) -> usize {
         if (is_tok(p, "l_brace")) {
             (*p).i += 1;
             while (not is_eof(p)) {
-                skip_inline(p);
+                skip_trivia(p);
                 if (is_tok(p, "r_brace")) {
                     (*p).i += 1;
                     break;
