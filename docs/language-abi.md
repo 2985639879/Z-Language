@@ -1,4 +1,4 @@
-# Z 语言 ABI 与 vtable 布局（v1，M3-76）
+# Z 语言 ABI 与 vtable 布局（v1，M3-77）
 
 > 规范依据：§4.4.4（vtable 布局由项目定义并版本化；跨 ABI 边界的 `dyn` 必须显式声明兼容性）、
 > §13.4.6（v1 不承诺稳定 ABI；跨版本 ABI 兼容需显式声明 `extern "z-abi-v1"`）。

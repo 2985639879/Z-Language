@@ -10,6 +10,7 @@
  * Those stay Linux-only until the POSIX layer is ported.
  */
 #include <windows.h>
+#include <bcrypt.h>
 #include "zrt.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -586,4 +587,650 @@ uint64_t zrt_static_slot_set(int32_t slot, uint64_t value) {
     uint64_t prev = g_slots[slot];
     g_slots[slot] = value;
     return prev;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Atomics (§7): C11 atomics, supported by clang for the mingw target too.   */
+/* ------------------------------------------------------------------------- */
+
+#include <stdatomic.h>
+
+zrt_atomic_i32 zrt_atomic_i32_new(int32_t value) { return value; }
+int32_t zrt_atomic_i32_add(zrt_atomic_i32 *a, int32_t value) {
+    return atomic_fetch_add_explicit((_Atomic int32_t *)a, value, memory_order_seq_cst);
+}
+int32_t zrt_atomic_i32_sub(zrt_atomic_i32 *a, int32_t value) {
+    return atomic_fetch_sub_explicit((_Atomic int32_t *)a, value, memory_order_seq_cst);
+}
+int32_t zrt_atomic_i32_load(zrt_atomic_i32 *a) {
+    return atomic_load_explicit((_Atomic int32_t *)a, memory_order_seq_cst);
+}
+void zrt_atomic_i32_store(zrt_atomic_i32 *a, int32_t value) {
+    atomic_store_explicit((_Atomic int32_t *)a, value, memory_order_seq_cst);
+}
+int32_t zrt_atomic_i32_xchg(zrt_atomic_i32 *a, int32_t value) {
+    return atomic_exchange_explicit((_Atomic int32_t *)a, value, memory_order_seq_cst);
+}
+bool zrt_atomic_i32_cas(zrt_atomic_i32 *a, int32_t expected, int32_t desired) {
+    return atomic_compare_exchange_strong_explicit((_Atomic int32_t *)a, &expected, desired,
+                                                   memory_order_seq_cst, memory_order_seq_cst);
+}
+
+zrt_atomic_i64 zrt_atomic_i64_new(int64_t value) { return value; }
+int64_t zrt_atomic_i64_add(zrt_atomic_i64 *a, int64_t value) {
+    return atomic_fetch_add_explicit((_Atomic int64_t *)a, value, memory_order_seq_cst);
+}
+int64_t zrt_atomic_i64_sub(zrt_atomic_i64 *a, int64_t value) {
+    return atomic_fetch_sub_explicit((_Atomic int64_t *)a, value, memory_order_seq_cst);
+}
+int64_t zrt_atomic_i64_load(zrt_atomic_i64 *a) {
+    return atomic_load_explicit((_Atomic int64_t *)a, memory_order_seq_cst);
+}
+void zrt_atomic_i64_store(zrt_atomic_i64 *a, int64_t value) {
+    atomic_store_explicit((_Atomic int64_t *)a, value, memory_order_seq_cst);
+}
+int64_t zrt_atomic_i64_xchg(zrt_atomic_i64 *a, int64_t value) {
+    return atomic_exchange_explicit((_Atomic int64_t *)a, value, memory_order_seq_cst);
+}
+bool zrt_atomic_i64_cas(zrt_atomic_i64 *a, int64_t expected, int64_t desired) {
+    return atomic_compare_exchange_strong_explicit((_Atomic int64_t *)a, &expected, desired,
+                                                   memory_order_seq_cst, memory_order_seq_cst);
+}
+
+zrt_atomic_bool zrt_atomic_bool_new(bool value) { return value; }
+zrt_atomic_bool zrt_atomic_bool_add(zrt_atomic_bool *a, bool value) {
+    (void)value;
+    return atomic_load_explicit((_Atomic bool *)a, memory_order_seq_cst);
+}
+bool zrt_atomic_bool_load(zrt_atomic_bool *a) {
+    return atomic_load_explicit((_Atomic bool *)a, memory_order_seq_cst);
+}
+void zrt_atomic_bool_store(zrt_atomic_bool *a, bool value) {
+    atomic_store_explicit((_Atomic bool *)a, value, memory_order_seq_cst);
+}
+bool zrt_atomic_bool_cas(zrt_atomic_bool *a, bool expected, bool desired) {
+    return atomic_compare_exchange_strong_explicit((_Atomic bool *)a, &expected, desired,
+                                                   memory_order_seq_cst, memory_order_seq_cst);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Mutex / condvar (§7): Win32 critical sections + condition variables.      */
+/* ------------------------------------------------------------------------- */
+
+#define ZRT_WIN_MAX_SYNC 256
+
+static CRITICAL_SECTION g_mutex[ZRT_WIN_MAX_SYNC];
+static CONDITION_VARIABLE g_cond[ZRT_WIN_MAX_SYNC];
+static int g_mutex_used[ZRT_WIN_MAX_SYNC];
+static int g_cond_used[ZRT_WIN_MAX_SYNC];
+
+zrt_mutex_handle zrt_mutex_new(void) {
+    int i;
+    for (i = 0; i < ZRT_WIN_MAX_SYNC; i++) {
+        if (!g_mutex_used[i]) {
+            InitializeCriticalSection(&g_mutex[i]);
+            g_mutex_used[i] = 1;
+            return (zrt_mutex_handle)(i + 1);
+        }
+    }
+    return 0;
+}
+
+zrt_mutex_handle zrt_mutex_init(void) { return zrt_mutex_new(); }
+
+void zrt_mutex_destroy(zrt_mutex_handle handle) {
+    if (handle == 0 || handle > ZRT_WIN_MAX_SYNC) return;
+    int i = (int)handle - 1;
+    if (!g_mutex_used[i]) return;
+    DeleteCriticalSection(&g_mutex[i]);
+    g_mutex_used[i] = 0;
+}
+
+void zrt_mutex_lock(zrt_mutex_handle handle) {
+    if (handle == 0 || handle > ZRT_WIN_MAX_SYNC) return;
+    EnterCriticalSection(&g_mutex[(int)handle - 1]);
+}
+
+bool zrt_mutex_try_lock(zrt_mutex_handle handle) {
+    if (handle == 0 || handle > ZRT_WIN_MAX_SYNC) return false;
+    return TryEnterCriticalSection(&g_mutex[(int)handle - 1]) != 0;
+}
+
+void zrt_mutex_unlock(zrt_mutex_handle handle) {
+    if (handle == 0 || handle > ZRT_WIN_MAX_SYNC) return;
+    LeaveCriticalSection(&g_mutex[(int)handle - 1]);
+}
+
+zrt_condvar_handle zrt_condvar_new(void) {
+    int i;
+    for (i = 0; i < ZRT_WIN_MAX_SYNC; i++) {
+        if (!g_cond_used[i]) {
+            InitializeConditionVariable(&g_cond[i]);
+            g_cond_used[i] = 1;
+            return (zrt_condvar_handle)(i + 1);
+        }
+    }
+    return 0;
+}
+
+zrt_condvar_handle zrt_condvar_init(void) { return zrt_condvar_new(); }
+
+void zrt_condvar_destroy(zrt_condvar_handle handle) {
+    if (handle == 0 || handle > ZRT_WIN_MAX_SYNC) return;
+    g_cond_used[(int)handle - 1] = 0;
+}
+
+void zrt_condvar_wait(zrt_condvar_handle cond, zrt_mutex_handle mutex) {
+    if (cond == 0 || cond > ZRT_WIN_MAX_SYNC || mutex == 0 || mutex > ZRT_WIN_MAX_SYNC) return;
+    SleepConditionVariableCS(&g_cond[(int)cond - 1], &g_mutex[(int)mutex - 1], INFINITE);
+}
+
+void zrt_condvar_signal(zrt_condvar_handle handle) {
+    if (handle == 0 || handle > ZRT_WIN_MAX_SYNC) return;
+    WakeConditionVariable(&g_cond[(int)handle - 1]);
+}
+
+void zrt_condvar_broadcast(zrt_condvar_handle handle) {
+    if (handle == 0 || handle > ZRT_WIN_MAX_SYNC) return;
+    WakeAllConditionVariable(&g_cond[(int)handle - 1]);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Scope / spawn (§7 structured concurrency): Win32 threads.                 */
+/* ------------------------------------------------------------------------- */
+
+#define ZRT_WIN_MAX_TASKS 256
+
+typedef struct zrt_win_task {
+    HANDLE th;
+    void *(*fn)(void *);
+    void *args;
+    size_t args_size;
+} zrt_win_task;
+
+struct zrt_scope {
+    zrt_win_task tasks[ZRT_WIN_MAX_TASKS];
+    size_t n;
+    volatile LONG cancelled;
+};
+
+static __declspec(thread) zrt_scope *g_tls_scope = NULL;
+static volatile LONG g_thread_count = 0;
+
+zrt_scope *zrt_scope_enter(void) {
+    zrt_scope *s = (zrt_scope *)calloc(1, sizeof(zrt_scope));
+    if (s == NULL) return NULL;
+    g_tls_scope = s;
+    return s;
+}
+
+typedef struct {
+    zrt_scope *scope;
+    void *(*fn)(void *);
+    void *args;
+} zrt_win_tramp;
+
+static DWORD WINAPI zrt_win_tramp_main(LPVOID p) {
+    zrt_win_tramp *t = (zrt_win_tramp *)p;
+    g_tls_scope = t->scope;
+    t->fn(t->args);
+    InterlockedDecrement(&g_thread_count);
+    free(t);
+    return 0;
+}
+
+int zrt_spawn(zrt_scope *scope, void *(*fn)(void *), void *args, size_t args_size) {
+    if (scope == NULL || fn == NULL) return ZRT_ERR_SPAWN_FAILED;
+    if (scope->n >= ZRT_WIN_MAX_TASKS) return ZRT_ERR_THREAD_LIMIT;
+    zrt_win_tramp *t = (zrt_win_tramp *)malloc(sizeof(zrt_win_tramp));
+    if (t == NULL) return ZRT_ERR_OUT_OF_MEMORY;
+    t->scope = scope;
+    t->fn = fn;
+    t->args = NULL;
+    if (args != NULL && args_size > 0) {
+        t->args = malloc(args_size);
+        if (t->args == NULL) {
+            free(t);
+            return ZRT_ERR_OUT_OF_MEMORY;
+        }
+        memcpy(t->args, args, args_size);
+    }
+    /* hand the copied args to the thread through the trampoline */
+    {
+        void *copied = t->args;
+        zrt_win_task *slot = &scope->tasks[scope->n];
+        slot->fn = fn;
+        slot->args = copied;
+        slot->args_size = args_size;
+        slot->th = CreateThread(NULL, 0, zrt_win_tramp_main, t, 0, NULL);
+        if (slot->th == NULL) {
+            free(copied);
+            free(t);
+            return ZRT_ERR_SPAWN_FAILED;
+        }
+        scope->n += 1;
+    }
+    InterlockedIncrement(&g_thread_count);
+    return 0;
+}
+
+int zrt_detach_spawn(void *(*fn)(void *), void *args, size_t args_size) {
+    zrt_scope *tmp = zrt_scope_enter();
+    int rc = zrt_spawn(tmp, fn, args, args_size);
+    if (rc != 0) return rc;
+    /* detached: drop the handle so nobody joins it */
+    CloseHandle(tmp->tasks[tmp->n - 1].th);
+    tmp->tasks[tmp->n - 1].th = NULL;
+    tmp->n -= 1;
+    return 0;
+}
+
+int zrt_scope_leave(zrt_scope *scope) {
+    size_t i;
+    if (scope == NULL) return 0;
+    for (i = 0; i < scope->n; i++) {
+        if (scope->tasks[i].th != NULL) {
+            WaitForSingleObject(scope->tasks[i].th, INFINITE);
+            CloseHandle(scope->tasks[i].th);
+            if (scope->tasks[i].args != NULL) free(scope->tasks[i].args);
+        }
+    }
+    free(scope);
+    if (g_tls_scope == scope) g_tls_scope = NULL;
+    return 0;
+}
+
+void zrt_scope_cancel(zrt_scope *scope) {
+    if (scope == NULL) return;
+    InterlockedExchange(&scope->cancelled, 1);
+}
+
+int zrt_check_cancelled(void) {
+    zrt_scope *s = g_tls_scope;
+    if (s == NULL) return 0;
+    return InterlockedCompareExchange(&s->cancelled, 0, 0) != 0;
+}
+
+int zrt_thread_count(void) { return (int)InterlockedCompareExchange(&g_thread_count, 0, 0); }
+
+uint64_t zrt_thread_id(void) { return (uint64_t)GetCurrentThreadId(); }
+
+/* ------------------------------------------------------------------------- */
+/* Random bytes: BCryptGenRandom (system CSPRNG).                            */
+/* ------------------------------------------------------------------------- */
+
+int zrt_random_bytes(uint8_t *out, size_t n) {
+    if (out == NULL) return ZRT_ERR_NET_IO;
+    if (n == 0) return 0;
+    if (BCryptGenRandom(NULL, out, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        return ZRT_ERR_NET_IO;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Channels (§7): bounded ring buffer + critical section + condition var.    */
+/* ------------------------------------------------------------------------- */
+
+#define ZRT_WIN_MAX_CHAN 128
+
+typedef struct {
+    int used;
+    CRITICAL_SECTION cs;
+    CONDITION_VARIABLE not_empty;
+    CONDITION_VARIABLE not_full;
+    uint8_t *buf;
+    size_t elem_size;
+    size_t cap;
+    size_t head;
+    size_t len;
+    int closed;
+} zrt_win_chan;
+
+static zrt_win_chan g_chan[ZRT_WIN_MAX_CHAN];
+
+static zrt_win_chan *chan_get(uint64_t h) {
+    if (h == 0 || h > ZRT_WIN_MAX_CHAN) return NULL;
+    zrt_win_chan *c = &g_chan[h - 1];
+    if (!c->used) return NULL;
+    return c;
+}
+
+uint64_t zrt_chan_new(size_t elem_size, size_t cap) {
+    int i;
+    if (elem_size == 0 || cap == 0 || cap > 65536) return 0;
+    for (i = 0; i < ZRT_WIN_MAX_CHAN; i++) {
+        if (!g_chan[i].used) {
+            zrt_win_chan *c = &g_chan[i];
+            memset(c, 0, sizeof(*c));
+            c->buf = (uint8_t *)calloc(cap, elem_size);
+            if (c->buf == NULL) return 0;
+            InitializeCriticalSection(&c->cs);
+            InitializeConditionVariable(&c->not_empty);
+            InitializeConditionVariable(&c->not_full);
+            c->elem_size = elem_size;
+            c->cap = cap;
+            c->used = 1;
+            return (uint64_t)(i + 1);
+        }
+    }
+    return 0;
+}
+
+void zrt_chan_free(uint64_t chan) {
+    zrt_win_chan *c = chan_get(chan);
+    if (c == NULL) return;
+    DeleteCriticalSection(&c->cs);
+    free(c->buf);
+    memset(c, 0, sizeof(*c));
+}
+
+int zrt_chan_send(uint64_t chan, uint8_t *elem) {
+    zrt_win_chan *c = chan_get(chan);
+    if (c == NULL || elem == NULL) return (int)ZRT_ERR_CHAN_INVALID;
+    EnterCriticalSection(&c->cs);
+    while (c->len == c->cap && !c->closed) {
+        SleepConditionVariableCS(&c->not_full, &c->cs, INFINITE);
+    }
+    if (c->closed) {
+        LeaveCriticalSection(&c->cs);
+        return (int)ZRT_ERR_CHAN_CLOSED;
+    }
+    size_t slot = (c->head + c->len) % c->cap;
+    memcpy(c->buf + slot * c->elem_size, elem, c->elem_size);
+    c->len += 1;
+    WakeConditionVariable(&c->not_empty);
+    LeaveCriticalSection(&c->cs);
+    return 0;
+}
+
+int zrt_chan_recv(uint64_t chan, uint8_t *out) {
+    zrt_win_chan *c = chan_get(chan);
+    if (c == NULL || out == NULL) return (int)ZRT_ERR_CHAN_INVALID;
+    EnterCriticalSection(&c->cs);
+    while (c->len == 0 && !c->closed) {
+        SleepConditionVariableCS(&c->not_empty, &c->cs, INFINITE);
+    }
+    if (c->len == 0 && c->closed) {
+        LeaveCriticalSection(&c->cs);
+        return (int)ZRT_ERR_CHAN_CLOSED;
+    }
+    memcpy(out, c->buf + c->head * c->elem_size, c->elem_size);
+    c->head = (c->head + 1) % c->cap;
+    c->len -= 1;
+    WakeConditionVariable(&c->not_full);
+    LeaveCriticalSection(&c->cs);
+    return 0;
+}
+
+int zrt_chan_try_send(uint64_t chan, uint8_t *elem) {
+    zrt_win_chan *c = chan_get(chan);
+    if (c == NULL || elem == NULL) return (int)ZRT_ERR_CHAN_INVALID;
+    EnterCriticalSection(&c->cs);
+    if (c->closed) {
+        LeaveCriticalSection(&c->cs);
+        return (int)ZRT_ERR_CHAN_CLOSED;
+    }
+    if (c->len == c->cap) {
+        LeaveCriticalSection(&c->cs);
+        return (int)ZRT_ERR_WOULD_BLOCK;
+    }
+    size_t slot = (c->head + c->len) % c->cap;
+    memcpy(c->buf + slot * c->elem_size, elem, c->elem_size);
+    c->len += 1;
+    WakeConditionVariable(&c->not_empty);
+    LeaveCriticalSection(&c->cs);
+    return 0;
+}
+
+int zrt_chan_try_recv(uint64_t chan, uint8_t *out) {
+    zrt_win_chan *c = chan_get(chan);
+    if (c == NULL || out == NULL) return (int)ZRT_ERR_CHAN_INVALID;
+    EnterCriticalSection(&c->cs);
+    if (c->len == 0) {
+        int rc = c->closed ? (int)ZRT_ERR_CHAN_CLOSED : (int)ZRT_ERR_WOULD_BLOCK;
+        LeaveCriticalSection(&c->cs);
+        return rc;
+    }
+    memcpy(out, c->buf + c->head * c->elem_size, c->elem_size);
+    c->head = (c->head + 1) % c->cap;
+    c->len -= 1;
+    WakeConditionVariable(&c->not_full);
+    LeaveCriticalSection(&c->cs);
+    return 0;
+}
+
+void zrt_chan_close(uint64_t chan) {
+    zrt_win_chan *c = chan_get(chan);
+    if (c == NULL) return;
+    EnterCriticalSection(&c->cs);
+    c->closed = 1;
+    WakeAllConditionVariable(&c->not_empty);
+    WakeAllConditionVariable(&c->not_full);
+    LeaveCriticalSection(&c->cs);
+}
+
+size_t zrt_chan_len(uint64_t chan) {
+    zrt_win_chan *c = chan_get(chan);
+    if (c == NULL) return 0;
+    EnterCriticalSection(&c->cs);
+    size_t n = c->len;
+    LeaveCriticalSection(&c->cs);
+    return n;
+}
+
+size_t zrt_chan_capacity(uint64_t chan) {
+    zrt_win_chan *c = chan_get(chan);
+    if (c == NULL) return 0;
+    return c->cap;
+}
+
+/* Returns 1 when `a` is ready, 2 when `b` is ready, 0 on timeout, error code < 0. */
+int zrt_chan_select2(uint64_t a, uint64_t b) {
+    zrt_win_chan *ca = chan_get(a);
+    zrt_win_chan *cb = chan_get(b);
+    if (ca == NULL || cb == NULL) return (int)ZRT_ERR_CHAN_INVALID;
+    for (;;) {
+        if (zrt_chan_len(a) > 0) return 1;
+        if (zrt_chan_len(b) > 0) return 2;
+        if (ca->closed) return 1;
+        if (cb->closed) return 2;
+        Sleep(1);
+    }
+}
+
+/* Time helpers (§7). */
+uint64_t zrt_now_ns(void) {
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (uint64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
+}
+
+void zrt_sleep_ns(uint64_t ns) {
+    DWORD ms = (DWORD)(ns / 1000000ull);
+    if (ms == 0 && ns > 0) ms = 1;
+    Sleep(ms);
+}
+
+/* ------------------------------------------------------------------------- */
+/* File I/O (RFC-0014): Win32 file API, same result codes as the POSIX side. */
+/* ------------------------------------------------------------------------- */
+
+#define ZRT_WIN_PATH_MAX 4096
+
+static int win_path(zstr path, char *out, size_t cap) {
+    if (path.ptr == NULL || path.len == 0 || path.len >= cap) return 0;
+    memcpy(out, path.ptr, path.len);
+    out[path.len] = 0;
+    return 1;
+}
+
+int64_t zrt_file_read(zstr path, uint8_t *buf, size_t cap) {
+    char p[ZRT_WIN_PATH_MAX];
+    if (buf == NULL || !win_path(path, p, sizeof(p))) return ZRT_ERR_FILE_INVALID;
+    HANDLE h = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return ZRT_ERR_FILE_NOTFOUND;
+    DWORD got = 0;
+    int64_t total = 0;
+    while (total < (int64_t)cap) {
+        if (!ReadFile(h, buf + total, (DWORD)(cap - (size_t)total), &got, NULL)) {
+            CloseHandle(h);
+            return total > 0 ? total : ZRT_ERR_FILE_IO;
+        }
+        if (got == 0) break;
+        total += (int64_t)got;
+    }
+    CloseHandle(h);
+    return total;
+}
+
+int64_t zrt_file_write(zstr path, uint8_t *buf, size_t len) {
+    char p[ZRT_WIN_PATH_MAX];
+    if ((buf == NULL && len > 0) || !win_path(path, p, sizeof(p))) return ZRT_ERR_FILE_INVALID;
+    HANDLE h = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return ZRT_ERR_FILE_IO;
+    DWORD wrote = 0;
+    size_t total = 0;
+    while (total < len) {
+        if (!WriteFile(h, buf + total, (DWORD)(len - total), &wrote, NULL)) {
+            CloseHandle(h);
+            return ZRT_ERR_FILE_IO;
+        }
+        total += wrote;
+    }
+    CloseHandle(h);
+    return (int64_t)len;
+}
+
+int64_t zrt_file_size(zstr path) {
+    char p[ZRT_WIN_PATH_MAX];
+    if (!win_path(path, p, sizeof(p))) return ZRT_ERR_FILE_INVALID;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExA(p, GetFileExInfoStandard, &fa)) return ZRT_ERR_FILE_NOTFOUND;
+    if (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return ZRT_ERR_FILE_IO;
+    LARGE_INTEGER sz;
+    sz.HighPart = (LONG)fa.nFileSizeHigh;
+    sz.LowPart = fa.nFileSizeLow;
+    return (int64_t)sz.QuadPart;
+}
+
+int32_t zrt_file_exists(zstr path) {
+    char p[ZRT_WIN_PATH_MAX];
+    if (!win_path(path, p, sizeof(p))) return 0;
+    DWORD at = GetFileAttributesA(p);
+    return (at != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Environment, wall clock                                                  */
+/* ------------------------------------------------------------------------- */
+
+zstr zrt_env(zstr name) {
+    char key[512];
+    if (name.ptr == NULL || name.len == 0 || name.len >= sizeof(key)) {
+        return zrt_str_make((uint8_t *)"", 0);
+    }
+    memcpy(key, name.ptr, name.len);
+    key[name.len] = 0;
+    char *v = getenv(key);
+    if (v == NULL) return zrt_str_make((uint8_t *)"", 0);
+    return zrt_str_make((uint8_t *)v, strlen(v));
+}
+
+uint64_t zrt_wall_clock_ns(void) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER u;
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = (DWORD)ft.dwHighDateTime;
+    /* 100-ns intervals since 1601-01-01; shift to the UNIX epoch. */
+    const uint64_t epoch_diff = 116444736000000000ull;
+    if (u.QuadPart <= epoch_diff) return 0;
+    return (u.QuadPart - epoch_diff) * 100ull;
+}
+
+/* ------------------------------------------------------------------------- */
+/* TCP client (§7 / std.net): WinSock2.                                      */
+/* ------------------------------------------------------------------------- */
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+static int g_wsa_ready = 0;
+
+static int win_wsa_init(void) {
+    if (g_wsa_ready) return 1;
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 0;
+    g_wsa_ready = 1;
+    return 1;
+}
+
+int64_t zrt_net_connect(zstr host, uint16_t port) {
+    if (!win_wsa_init()) return ZRT_ERR_NET_IO;
+    char h[512];
+    if (host.ptr == NULL || host.len == 0 || host.len >= sizeof(h)) return ZRT_ERR_NET_INVALID;
+    memcpy(h, host.ptr, host.len);
+    h[host.len] = 0;
+    char portbuf[16];
+    snprintf(portbuf, sizeof(portbuf), "%u", (unsigned)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(h, portbuf, &hints, &res) != 0) return ZRT_ERR_NET_RESOLVE;
+    SOCKET s = INVALID_SOCKET;
+    struct addrinfo *ai;
+    for (ai = res; ai != NULL; ai = ai->ai_next) {
+        s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == INVALID_SOCKET) continue;
+        if (connect(s, ai->ai_addr, (int)ai->ai_addrlen) == 0) break;
+        closesocket(s);
+        s = INVALID_SOCKET;
+    }
+    freeaddrinfo(res);
+    if (s == INVALID_SOCKET) return ZRT_ERR_NET_CONNECT;
+    return (int64_t)s;
+}
+
+int64_t zrt_net_send(int64_t fd, uint8_t *buf, size_t len) {
+    if (fd <= 0 || buf == NULL) return ZRT_ERR_NET_INVALID;
+    SOCKET s = (SOCKET)fd;
+    size_t sent = 0;
+    while (sent < len) {
+        int n = send(s, (const char *)(buf + sent), (int)(len - sent), 0);
+        if (n <= 0) return ZRT_ERR_NET_IO;
+        sent += (size_t)n;
+    }
+    return (int64_t)sent;
+}
+
+int64_t zrt_net_recv(int64_t fd, uint8_t *buf, size_t cap) {
+    if (fd <= 0 || buf == NULL) return ZRT_ERR_NET_INVALID;
+    if (cap == 0) return 0;
+    int n = recv((SOCKET)fd, (char *)buf, (int)cap, 0);
+    if (n < 0) return ZRT_ERR_NET_IO;
+    return (int64_t)n;
+}
+
+int zrt_net_close(int64_t fd) {
+    if (fd <= 0) return ZRT_ERR_NET_INVALID;
+    if (closesocket((SOCKET)fd) != 0) return ZRT_ERR_NET_IO;
+    return 0;
+}
+
+int zrt_net_set_timeout(int64_t fd, int32_t ms) {
+    if (fd <= 0) return ZRT_ERR_NET_INVALID;
+    DWORD t = (DWORD)(ms > 0 ? ms : 0);
+    if (setsockopt((SOCKET)fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&t, sizeof(t)) != 0) {
+        return ZRT_ERR_NET_IO;
+    }
+    if (setsockopt((SOCKET)fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&t, sizeof(t)) != 0) {
+        return ZRT_ERR_NET_IO;
+    }
+    return 0;
 }

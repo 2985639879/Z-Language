@@ -55,11 +55,32 @@ fn main() -> i32 {
 - `examples/win_gui.z`：示例程序。
 - `tests/wingui/run.sh` + `tests/wingui/pe_imports.py`：门禁（PE 头 + 导入表逐项断言 + Linux headless 运行）。
 
-## 4. 限制（M4，如实）
+## 4. Windows 运行时覆盖（M3-77 补齐）
 
-- Windows 运行时目前只有上述子集：**没有网络、线程/spawn、文件系统扩展**（这些在 Linux 上
-  由 `zrt.c` 提供）；要在 Windows 上用它们，需要把 POSIX 层逐个移植（Win32 sockets、
-  thread pool / fibers）。
+`runtime/zrt_win.c` 现在覆盖 Z 程序实际用到的全部运行时面（判据：**59 个语料程序全部**交叉
+编译通过，见 `tests/winrt/run.sh`）：
+
+| 能力 | Windows 实现 | 判据 |
+|---|---|---|
+| 内存 / panic / 打印 / 字符串 / argv | malloc、ExitProcess、stdio | 语料全量 |
+| 错误名表 / 模块静态槽 / 字符串搜索 | 与 POSIX 同表结构 + 标量搜索 | 语料全量 |
+| 文件 I/O（`zrt_file_*`） | `CreateFileA`/`ReadFile`/`WriteFile`/`GetFileAttributesExA` | `examples/tls_probe.z` 读信任锚 |
+| 环境变量 / 单调与墙上时钟 | `getenv` / `QueryPerformanceCounter` / `GetSystemTimeAsFileTime` | 语料全量 |
+| 原子量（i32/i64/bool） | C11 `<stdatomic.h>` | `tests/cases` 原子用例 |
+| mutex / condvar | `CRITICAL_SECTION` / `CONDITION_VARIABLE` | 并发语料 |
+| scope / spawn / detach / cancel | `CreateThread` + TLS scope 栈 + `InterlockedExchange` 取消位 | `channels.z` 等 |
+| channel（有界环 + 阻塞 send/recv + try_* + close + select2） | 临界区 + 条件变量 | `channels.z` |
+| 随机字节 | `BCryptGenRandom`（系统 CSPRNG） | TLS 客户端 |
+| TCP 客户端（`zrt_net_*`） | **WinSock2**（`getaddrinfo`/`connect`/`send`/`recv`/`setsockopt`） | `examples/tls_probe.z` 导入 `WS2_32.dll` |
+| UI / 窗口 + GDI | 本文 §2 | `tests/wingui` 7/7 |
+
+**因此 TLS 1.3 / HTTPS 客户端（`std.tls13_client`、`std.http_client`）现在也能编译成 Windows
+程序**：`examples/tls_probe.z` 的 PE 导入表含 `WS2_32.dll` 与 `bcrypt.dll`。
+
+## 5. 限制（M4，如实）
+
+- **HTTP/WebSocket 服务端、epoll 反应堆、X11、io_uring、线程池**未移植（Windows 上要另做
+  IOCP 后端）；因此「服务端」类标准库在 Windows 上仍不可用。
 - 只有 GDI 立即模式绘制 + DPI 未适配（等比缩放靠 `scale` 参数），无 Direct2D/DirectWrite、
   无 IME、无高 DPI 感知声明、无 OpenGL/Vulkan。
 - 事件只有 key/mouse/close（resize 保留未实现）；无剪贴板、拖放、菜单、对话框。

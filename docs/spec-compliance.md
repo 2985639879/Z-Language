@@ -1395,3 +1395,16 @@
   Linux headless 后端运行输出 `window closed`。
 - 限制（M4）：Windows 运行时仅有该子集（无网络/线程/文件系统扩展）；仅 GDI 立即模式，
   无高 DPI/IME/对话框/剪贴板、事件缺 resize；**未在真实 Windows 机器上运行**；编译仍经 `zig cc`。
+
+## 附 102：M3-77（2026-11-11）— Windows 运行时补齐到与语料同等覆盖（RFC-0087）
+
+- `runtime/zrt_win.c` 新增：文件 I/O（`CreateFileA` 系列）、环境变量、单调/墙上时钟、
+  **原子量（C11 atomics）**、**mutex/condvar（CRITICAL_SECTION/CONDITION_VARIABLE）**、
+  **scope/spawn/detach/cancel（CreateThread + TLS scope 栈）**、**channel（有界环 + 阻塞
+  send/recv + try_*/close/select2）**、**随机字节（BCryptGenRandom）**、**TCP 客户端
+  （WinSock2：getaddrinfo/connect/send/recv/setsockopt）**；链接追加 `-lws2_32 -lbcrypt`。
+- 证据：新门禁 `tests/winrt` **4/4** —— **59 个语料程序（tests/cases + examples）全部**交叉编译
+  成 x86_64-windows-gnu；GUI 程序导入 USER32/GDI32+CreateWindowExA；**TLS/HTTPS 客户端**
+  （`examples/tls_probe.z`）导入 **WS2_32.dll + bcrypt.dll**；同一份源码 Linux e2e 仍 50/50。
+- 限制（M4）：HTTP/WS **服务端**、epoll 反应堆、线程池、X11、io_uring 未移植（Windows 需 IOCP
+  后端）；仍未在真实 Windows 机器上运行验证；编译仍经 `zig cc`。

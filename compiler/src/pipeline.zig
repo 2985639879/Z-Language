@@ -785,6 +785,8 @@ fn ccBaseArgs(
             try args.append("-luser32");
             try args.append("-lgdi32");
             try args.append("-lkernel32");
+            try args.append("-lbcrypt");
+            try args.append("-lws2_32");
         }
     }
     // RFC-0009: POSIX threads only; the Windows runtime does not need them.
