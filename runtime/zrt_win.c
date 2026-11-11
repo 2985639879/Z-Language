@@ -1234,3 +1234,19 @@ int zrt_net_set_timeout(int64_t fd, int32_t ms) {
     }
     return 0;
 }
+
+/* Substring with clamped bounds (std.text uses this). */
+zstr zrt_str_sub(zstr s, size_t start, size_t end) {
+    if (s.ptr == NULL) return zrt_str_make((uint8_t *)"", 0);
+    if (start > s.len) start = s.len;
+    if (end > s.len) end = s.len;
+    if (end < start) end = start;
+    return zrt_str_make(s.ptr + start, end - start);
+}
+
+/* ------------------------------------------------------------------------- */
+/* HTTP/1.1 + WebSocket server (M3-79). Kept in its own file for readability, */
+/* but compiled as part of this translation unit: the Windows link path uses a */
+/* single runtime object (COFF cannot merge several objects in one step).     */
+/* ------------------------------------------------------------------------- */
+#include "zrt_win_http.c"

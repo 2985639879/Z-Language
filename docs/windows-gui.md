@@ -73,14 +73,20 @@ fn main() -> i32 {
 | 随机字节 | `BCryptGenRandom`（系统 CSPRNG） | TLS 客户端 |
 | TCP 客户端（`zrt_net_*`） | **WinSock2**（`getaddrinfo`/`connect`/`send`/`recv`/`setsockopt`） | `examples/tls_probe.z` 导入 `WS2_32.dll` |
 | UI / 窗口 + GDI | 本文 §2 | `tests/wingui` 7/7 |
+| **HTTP/1.1 服务端** | `zrt_http_server_*`（**线程/连接**模型：`bind`/`listen`/`accept` + 每连接一个线程；请求行+头+Content-Length 体解析；`Connection: close`） | `tests/winrt`：`tests/http/server_main.z` 交叉编译 + 导入 `WS2_32` 的 `listen`/`accept` |
+| **WebSocket 服务端** | `zrt_ws_accept_key`（自带 SHA-1 + base64）/`zrt_ws_send`/`zrt_ws_recv`/`zrt_ws_close`（RFC 6455 帧，掩码解码） | `tests/winrt`：`tests/ws/server_main.z` 交叉编译 |
 
 **因此 TLS 1.3 / HTTPS 客户端（`std.tls13_client`、`std.http_client`）现在也能编译成 Windows
 程序**：`examples/tls_probe.z` 的 PE 导入表含 `WS2_32.dll` 与 `bcrypt.dll`。
 
 ## 5. 限制（M4，如实）
 
-- **HTTP/WebSocket 服务端、epoll 反应堆、X11、io_uring、线程池**未移植（Windows 上要另做
-  IOCP 后端）；因此「服务端」类标准库在 Windows 上仍不可用。
+- **服务端是「线程/连接」模型（M3-79）**，不是 epoll/IOCP 反应堆：适合开发与小规模并发，
+  **不具备** POSIX 反应堆的 1 万连接目标；`ZRT_HTTP_MAX_CONNS` 生效，但 `ZRT_HTTP_REACTORS`/
+  空闲超时等调参在 Windows 上被忽略。
+- HTTP 解析刻意做小：请求行 + 头 + `Content-Length` 体；**无 chunked、无 HTTP/2、无压缩**；
+  每个响应都 `Connection: close`（合法但非持久连接）。
+- **X11、io_uring、线程池、`select` 反应堆**仍未移植。
 - 只有 GDI 立即模式绘制 + DPI 未适配（等比缩放靠 `scale` 参数），无 Direct2D/DirectWrite、
   无 IME、无高 DPI 感知声明、无 OpenGL/Vulkan。
 - 事件只有 key/mouse/close（resize 保留未实现）；无剪贴板、拖放、菜单、对话框。

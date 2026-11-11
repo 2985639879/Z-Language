@@ -98,6 +98,7 @@
 | [0085](rfc-0085-self-hosting.md) | 编译器自举路线（阶段 A + B1 完成） | 已接受；A、B1 已实现 | M3-76 |
 | [0086](rfc-0086-windows-gui.md) | Z 语言支持 Windows 窗口程序 | 已实现（交叉编译 + 导入表验证） | M3-76 |
 | [0087](rfc-0087-windows-runtime-parity.md) | Windows 运行时补齐（文件/线程/channel/网络） | 已实现 | M3-77 |
+| [0088](rfc-0088-windows-server.md) | Windows 服务端（HTTP/1.1 + WebSocket） | 已实现 | M3-79 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。

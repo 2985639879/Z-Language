@@ -69,6 +69,27 @@ else
     bad "linux e2e corpus" "$(grep -E 'positive:|failed' "$TMP/run.log" | head -3)"
 fi
 
+# 5) 服务端程序（HTTP + WebSocket）也必须能交叉编译，且导入 WinSock 的监听/接受函数
+srv_ok=1
+for f in tests/http/server_main.z tests/ws/server_main.z; do
+    base=$(basename "$(dirname "$f")")
+    if ! "$Z" build "$f" -o "$TMP/srv_$base.exe" --target x86_64-windows-gnu >"$TMP/srv.log" 2>&1; then
+        srv_ok=0
+        bad "server cross-compile: $f" "$(tail -5 "$TMP/srv.log")"
+    fi
+done
+if [ "$srv_ok" -eq 1 ]; then
+    ok "HTTP + WebSocket server programs cross-compile to x86_64-windows-gnu"
+    python3 tests/wingui/pe_imports.py "$TMP/srv_http.exe" >"$TMP/srv_imports.txt" 2>/dev/null || true
+    if grep -qx "DLL WS2_32.dll" "$TMP/srv_imports.txt" \
+       && grep -qx "API listen" "$TMP/srv_imports.txt" \
+       && grep -qx "API accept" "$TMP/srv_imports.txt"; then
+        ok "server imports WS2_32 winSock listen/accept"
+    else
+        bad "server WinSock imports" "$(grep -E '^(DLL|API (listen|accept|bind))' "$TMP/srv_imports.txt" | head -6)"
+    fi
+fi
+
 echo
 echo "winrt tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

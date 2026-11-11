@@ -1423,3 +1423,16 @@
   把方法参数 `n: i32` 当字段；枚举变体计数把 payload 类型算进变体数。
 - 限制（如实）：只到**声明级**（跳过函数体/构造体内部）；无语句/表达式级 AST（B3）、
   无 checker（C）、无自带后端（D1），主链路仍是 Zig 编译器 + `zig cc`。
+
+## 附 104：M3-79（2026-11-11）— Windows 服务端（HTTP/1.1 + WebSocket）（RFC-0088）
+
+- 新增 `runtime/zrt_win_http.c`（作为 `zrt_win.c` 的同一翻译单元编译）：实现 POSIX 侧同一契约的
+  `zrt_http_server_new/run/stop/free/bound_addr/bound_port` + 计数器、
+  `zrt_http_req_method/path/query/version/header/body/body_ptr/ctx/set_ctx/take_conn`、
+  `zrt_http_res_status/header/body/body_ptr/stream_*/upgrade_ws`，以及
+  `zrt_ws_accept_key`（自带 SHA-1+base64）/`zrt_ws_send`/`zrt_ws_recv`/`zrt_ws_close`。
+  模型为**线程/连接**（Windows 无 epoll；IOCP 反应堆为后续工作）。
+- 证据：`tests/winrt` **6/6**——新增「HTTP + WebSocket 服务端程序交叉编译到 x86_64-windows-gnu」
+  与「服务端导入 `WS2_32` 的 `listen`/`accept`」；59 个语料程序仍全部可编译。
+- 限制（M4）：线程/连接模型（无 1 万连接能力）、无 chunked/HTTP2/压缩、每响应 `Connection: close`、
+  未在真机运行验证。
