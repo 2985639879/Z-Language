@@ -156,6 +156,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_immutable_assign(toks, n, base, lets, lv[0], vars_, lv[1]);
     @free(vars_raw, 4096 * 16);
     @free(lets_raw, 4096 * 16);
+    // --- 有类型证据的赋值/`return` 不匹配
+    count += sc_scan_typed_mismatch(toks, n, base);
     // --- 泛型函数作为值
     var generics_raw = @alloc(256 * 16) catch |e| {
         @free(toks_raw, alloc_size * 32);
@@ -1745,6 +1747,700 @@ fn sc_scan_generic_as_value(toks: *mut selflex.Tok, n: usize, src_base: *mut u8,
     return count;
 }
 
+// ---------------------------------------------------------------------------
+// C-2：最小类型环境（局部变量 kind），只用于**有证据**的判定。
+// kind 与 sc_prim_kind 同一套编号：1 int 2 float 3 bool 4 char 5 str，0 未知。
+// 用并行数组实现（避免结构体字面量的构造限制）。
+// ---------------------------------------------------------------------------
+
+const SC_MAX_SYMS: usize = 512;
+
+fn sc_zero_syms() -> [512]usize {
+    return [512]usize{
+        
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    
+    };
+}
+
+fn sc_sym_push(noff: *mut usize, nlen: *mut usize, kinds: *mut usize, levels: *mut usize, np: *mut usize, off: usize, len: usize, kind: usize, level: usize) -> void {
+    let n = *np;
+    if (n < SC_MAX_SYMS) {
+        *(noff + n) = off;
+        *(nlen + n) = len;
+        *(kinds + n) = kind;
+        *(levels + n) = level;
+        *np = n + 1;
+    }
+}
+
+fn sc_sym_lookup(noff: *mut usize, nlen: *mut usize, kinds: *mut usize, np: *mut usize, src_base: *mut u8, tok: selflex.Tok) -> usize {
+    let n = *np;
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        let off = *(noff + i);
+        let len = *(nlen + i);
+        if (len == tok.len) {
+            var same = true;
+            var k: usize = 0;
+            while (k < len) {
+                if (*(src_base + off + k) != *(src_base + tok.off + k)) {
+                    same = false;
+                    break;
+                }
+                k += 1;
+            }
+            if (same) {
+                return *(kinds + i);
+            }
+        }
+    }
+    return 0;
+}
+
+fn sc_sym_pop_level(levels: *mut usize, np: *mut usize, level: usize) -> void {
+    var n = *np;
+    while (n > 0 and *(levels + n - 1) >= level) {
+        n -= 1;
+    }
+    *np = n;
+}
+
+/// `x = <字面量>` 且 x 的类型已知且与字面量不相容 → E0202（有类型证据才报）。
+fn sc_scan_typed_mismatch(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var noff = sc_zero_syms();
+    var nlen = sc_zero_syms();
+    var kinds = sc_zero_syms();
+    var levels = sc_zero_syms();
+    var nsym: usize = 0;
+    let p_off = (&mut noff[0]) as *mut usize;
+    let p_len = (&mut nlen[0]) as *mut usize;
+    let p_kind = (&mut kinds[0]) as *mut usize;
+    let p_lev = (&mut levels[0]) as *mut usize;
+    var count: usize = 0;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("l_brace")) {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("r_brace")) {
+            if (depth > 0) {
+                sc_sym_pop_level(p_lev, &mut nsym, depth);
+                depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("kw_let") or t.tag == selflex.tag_id("kw_var")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                var kind: usize = 0;
+                var c = k + 1;
+                while (c < n and sc_is_trivia(sc_tk(toks, c).tag)) {
+                    c += 1;
+                }
+                if (c < n and sc_tk(toks, c).tag == selflex.tag_id("colon")) {
+                    var ty = c + 1;
+                    while (ty < n and sc_is_trivia(sc_tk(toks, ty).tag)) {
+                        ty += 1;
+                    }
+                    if (ty < n and sc_tk(toks, ty).tag == selflex.tag_id("ident")) {
+                        kind = sc_prim_kind(sc_name_at(src_base, sc_tk(toks, ty)));
+                    }
+                }
+                if (kind == 0) {
+                    var eq = k + 1;
+                    var guard: usize = 0;
+                    while (eq < n and guard < 16) {
+                        guard += 1;
+                        if (sc_tk(toks, eq).tag == selflex.tag_id("eq")) {
+                            break;
+                        }
+                        if (sc_tk(toks, eq).tag == selflex.tag_id("semicolon")) {
+                            break;
+                        }
+                        eq += 1;
+                    }
+                    if (eq < n and sc_tk(toks, eq).tag == selflex.tag_id("eq")) {
+                        var v = eq + 1;
+                        while (v < n and sc_is_trivia(sc_tk(toks, v).tag)) {
+                            v += 1;
+                        }
+                        if (v < n) {
+                            kind = sc_lit_kind(sc_tk(toks, v).tag);
+                        }
+                    }
+                }
+                if (kind != 0) {
+                    let nt = sc_tk(toks, k);
+                    sc_sym_push(p_off, p_len, p_kind, p_lev, &mut nsym, nt.off, nt.len, kind, depth);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("ident")) {
+            let kind_of_x = sc_sym_lookup(p_off, p_len, p_kind, &mut nsym, src_base, t);
+            if (kind_of_x != 0) {
+                var k = i + 1;
+                while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                    k += 1;
+                }
+                if (k < n and sc_tk(toks, k).tag == selflex.tag_id("eq")) {
+                    var prev_bad = false;
+                    var p = i;
+                    while (p > 0) {
+                        p -= 1;
+                        let pt = sc_tk(toks, p);
+                        if (sc_is_trivia(pt.tag)) {
+                            continue;
+                        }
+                        if (pt.tag == selflex.tag_id("dot") or pt.tag == selflex.tag_id("kw_let") or
+                            pt.tag == selflex.tag_id("kw_var")) {
+                            prev_bad = true;
+                        }
+                        break;
+                    }
+                    if (not prev_bad) {
+                        var v = k + 1;
+                        while (v < n and sc_is_trivia(sc_tk(toks, v).tag)) {
+                            v += 1;
+                        }
+                        if (v < n) {
+                            let lit = sc_lit_kind(sc_tk(toks, v).tag);
+                            if (lit != 0 and sc_kinds_clash(kind_of_x, lit)) {
+                                let vt = sc_tk(toks, v);
+                                sc_report("E0202", vt.line, vt.col);
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
 
 fn sc_is_stmt_start(t: usize) -> bool {
     return t == selflex.tag_id("kw_let") or t == selflex.tag_id("kw_var") or t == selflex.tag_id(
