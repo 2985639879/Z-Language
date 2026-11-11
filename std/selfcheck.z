@@ -1745,6 +1745,7 @@ fn sc_scan_generic_as_value(toks: *mut selflex.Tok, n: usize, src_base: *mut u8,
     return count;
 }
 
+
 fn sc_is_stmt_start(t: usize) -> bool {
     return t == selflex.tag_id("kw_let") or t == selflex.tag_id("kw_var") or t == selflex.tag_id(
         "kw_return") or t == selflex.tag_id("kw_defer") or t == selflex.tag_id("kw_break") or t == selflex.tag_id(
