@@ -4835,6 +4835,7 @@ fn skip_stmt_top(p: *mut P) -> void {
         return;
     }
     var depth: usize = 0;
+    var pdepth: usize = 0;
     while (not is_eof(p)) {
         let t = tag_at(p, 0);
         if (t == selflex.tag_id("l_brace")) {
@@ -4850,11 +4851,23 @@ fn skip_stmt_top(p: *mut P) -> void {
             (*p).i += 1;
             continue;
         }
-        if (t == selflex.tag_id("semicolon") and depth == 0) {
+        if (t == selflex.tag_id("l_paren") or t == selflex.tag_id("l_bracket")) {
+            pdepth += 1;
+            (*p).i += 1;
+            continue;
+        }
+        if (t == selflex.tag_id("r_paren") or t == selflex.tag_id("r_bracket")) {
+            if (pdepth > 0) {
+                pdepth -= 1;
+            }
+            (*p).i += 1;
+            continue;
+        }
+        if (t == selflex.tag_id("semicolon") and depth == 0 and pdepth == 0) {
             (*p).i += 1;
             return;
         }
-        if (depth == 0 and t == selflex.tag_id("newline")) {
+        if (depth == 0 and pdepth == 0 and t == selflex.tag_id("newline")) {
             (*p).i += 1;
             return;
         }
