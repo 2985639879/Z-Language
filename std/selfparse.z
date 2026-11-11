@@ -362,10 +362,11 @@ fn print_shape(p: *mut P) -> void {
             if (is_tok(p, "gt")) {
                 (*p).i += 1;
             } else if (is_tok(p, "gt_gt")) {
-                // 嵌套泛型 `Box<Box<i32>>`：`>>` 是本层与外层共用的两个 `>`
-                (*p).i += 1;
-                pr(">");
-                return;
+                // `>>` 是本层与外层共用的两个 `>`：把该 token 就地改写成 `gt` 且**不前进**，
+                // 由外层再消费一次，于是两层各自打印一个 `>`。
+                var tk = *(((*p).toks + (*p).i));
+                tk.tag = selflex.tag_id("gt");
+                * (((*p).toks + (*p).i)) = tk;
             }
             pr(">");
             return;
@@ -3300,22 +3301,6 @@ fn parse_expr(p: *mut P, a: *mut Arena, min_prec: i32) -> usize {
     while (true) {
         skip_inline(p);
         let t = tag_at(p, 0);
-        if (t == selflex.tag_id("kw_as")) {
-            (*p).i += 1;
-            let type_idx = (*p).i;
-            let before_t = (*p).i;
-            skip_type(p);
-            if ((*p).i == before_t and not is_eof(p)) {
-                (*p).i += 1;
-            }
-            let cidx = node_new(a, K_CAST);
-            var cnd = node_get(a, cidx);
-            cnd.p0 = left;
-            cnd.n = type_idx;
-            node_set(a, cidx, cnd);
-            left = cidx;
-            continue;
-        }
         // `catch |e| { ... }` / `catch { ... }`
         if (t == selflex.tag_id("kw_catch")) {
             (*p).i += 1;
@@ -3418,7 +3403,28 @@ fn parse_unary(p: *mut P, a: *mut Arena) -> usize {
         node_set(a, idx, nd);
         return idx;
     }
-    return parse_postfix(p, a);
+    var node = parse_postfix(p, a);
+    // `expr as T`：作为**一元后缀**，比二元运算符结合更紧（与参考实现一致）
+    while (true) {
+        skip_trivia(p);
+        if (not is_tok(p, "kw_as")) {
+            return node;
+        }
+        (*p).i += 1;
+        let type_idx = (*p).i;
+        let before_t = (*p).i;
+        skip_type(p);
+        if ((*p).i == before_t and not is_eof(p)) {
+            (*p).i += 1;
+        }
+        let cidx = node_new(a, K_CAST);
+        var cnd = node_get(a, cidx);
+        cnd.p0 = node;
+        cnd.n = type_idx;
+        node_set(a, cidx, cnd);
+        node = cidx;
+    }
+    return node;
 }
 
 /// 前瞻：当前是 `<`，且匹配到 `>` 之后紧跟 `(` 或 `{` → 说明这是泛型实参表。
@@ -4768,8 +4774,8 @@ fn dump_fn2(p: *mut P, a: *mut Arena) -> void {
         let last = *((starts + count - 1));
         (*p).i = last;
         let lt2 = tag_at(p, 0);
-        let blocklike = (lt2 == selflex.tag_id("kw_match") or lt2 == selflex.tag_id("kw_try") or
-            lt2 == selflex.tag_id("kw_scope"));
+        let blocklike = (lt2 == selflex.tag_id("kw_if") or lt2 == selflex.tag_id("kw_match") or
+            lt2 == selflex.tag_id("kw_try") or lt2 == selflex.tag_id("kw_scope"));
         if (blocklike) {
             skip_stmt_top(p);
             skip_trivia(p);
