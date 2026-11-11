@@ -3287,6 +3287,52 @@ fn parse_expr(p: *mut P, a: *mut Arena, min_prec: i32) -> usize {
             left = cidx;
             continue;
         }
+        // `catch |e| { ... }` / `catch { ... }`
+        if (t == selflex.tag_id("kw_catch")) {
+            (*p).i += 1;
+            skip_inline(p);
+            var b_off: usize = 0;
+            var b_len: usize = 0;
+            if (is_tok(p, "pipe")) {
+                (*p).i += 1;
+                if (is_tok(p, "ident")) {
+                    b_off = tok_off(p, 0);
+                    b_len = tok_len(p, 0);
+                    (*p).i += 1;
+                }
+                if (is_tok(p, "pipe")) {
+                    (*p).i += 1;
+                }
+            }
+            skip_inline(p);
+            var handler: usize = 0;
+            if (is_tok(p, "l_brace")) {
+                skip_balanced(p);
+                handler = node_new(a, K_BLK);
+            } else {
+                handler = parse_expr(p, a, 1);
+            }
+            let ci = node_new(a, K_CATCH);
+            var cnd2 = node_get(a, ci);
+            cnd2.p0 = left;
+            cnd2.p1 = handler;
+            cnd2.off = b_off;
+            cnd2.len = b_len;
+            node_set(a, ci, cnd2);
+            left = ci;
+            continue;
+        }
+        if (t == selflex.tag_id("kw_orelse")) {
+            (*p).i += 1;
+            let fb = parse_expr(p, a, 1);
+            let oi = node_new(a, K_ORELSE);
+            var ond = node_get(a, oi);
+            ond.p0 = left;
+            ond.p1 = fb;
+            node_set(a, oi, ond);
+            left = oi;
+            continue;
+        }
         let op = bin_op_id(t);
         if (op == 0) {
             return left;
@@ -3350,7 +3396,8 @@ fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
     var cur = parse_primary(p, a);
     // 结构体初始化：`Type{ field: expr, ... }`（`Type` 刚解析为 K_ID）
     skip_inline(p);
-    if (is_tok(p, "l_brace") and node_get(a, cur).kind == K_ID) {
+    if (is_tok(p, "l_brace") and node_get(a, cur).kind == K_ID and (at_k(p, 1, "r_brace") or (
+        at_k(p, 1, "ident") and at_k(p, 2, "colon")))) {
         let idn = node_get(a, cur);
         (*p).i += 1;
         var fields: usize = 0;
@@ -3412,8 +3459,11 @@ fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
                     (*p).i += 1;
                     continue;
                 }
+                let slot = kid_push(a, 0);
                 let argn = parse_expr(p, a, 1);
-                let _k = kid_push(a, argn);
+                if (slot < MAX_KIDS) {
+                    *(((*a).kids + slot)) = argn;
+                }
                 count += 1;
             }
             let idx = node_new(a, K_CALL);
@@ -3426,6 +3476,19 @@ fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
             continue;
         }
         if (t == selflex.tag_id("dot") and at_k(p, 1, "ident")) {
+            let cur_nd = node_get(a, cur);
+            if (cur_nd.kind == K_ID and cur_nd.len == 5 and text.eql(selflex.substr_ptr((&mut (*p)
+                .src[0]) as *mut u8, cur_nd.off, cur_nd.off + 5), "error")) {
+                let end_off = tok_off(p, 1) + tok_len(p, 1);
+                (*p).i += 2;
+                let idx_e = node_new(a, K_ID);
+                var nd_e = node_get(a, idx_e);
+                nd_e.off = cur_nd.off;
+                nd_e.len = end_off - cur_nd.off;
+                node_set(a, idx_e, nd_e);
+                cur = idx_e;
+                continue;
+            }
             let off = tok_off(p, 1);
             let len = tok_len(p, 1);
             (*p).i += 2;
@@ -3533,9 +3596,55 @@ fn parse_primary(p: *mut P, a: *mut Arena) -> usize {
         return idx;
     }
     if (t == selflex.tag_id("char_lit")) {
+        // 解码字符字面量：'A'、'\n'、'\x41'
+        let off = tok_off(p, 0);
+        let len = tok_len(p, 0);
+        let src = (*p).src;
+        var v: usize = 0;
+        if (len >= 3) {
+            if (src[off + 1] == 92 and len >= 4) {
+                let e = src[off + 2];
+                if (e == 110) {
+                    v = 10;
+                } else if (e == 116) {
+                    v = 9;
+                } else if (e == 114) {
+                    v = 13;
+                } else if (e == 48) {
+                    v = 0;
+                } else if (e == 92) {
+                    v = 92;
+                } else if (e == 39) {
+                    v = 39;
+                } else if (e == 34) {
+                    v = 34;
+                } else if (e == 120 and len >= 6) {
+                    var d: usize = 0;
+                    var k: usize = 3;
+                    while (k < len - 1) {
+                        let h = src[off + k];
+                        var dv: usize = 0;
+                        if (h >= 48 and h <= 57) {
+                            dv = (h - 48) as usize;
+                        } else if (h >= 97 and h <= 102) {
+                            dv = (h - 87) as usize;
+                        } else if (h >= 65 and h <= 70) {
+                            dv = (h - 55) as usize;
+                        }
+                        d = (d * 16) + dv;
+                        k += 1;
+                    }
+                    v = d;
+                } else {
+                    v = (e) as usize;
+                }
+            } else {
+                v = src[off + 1] as usize;
+            }
+        }
         let idx = node_new(a, K_CHR);
         var nd = node_get(a, idx);
-        nd.n = 0;
+        nd.n = v;
         node_set(a, idx, nd);
         (*p).i += 1;
         return idx;
@@ -3627,8 +3736,11 @@ fn parse_primary(p: *mut P, a: *mut Arena) -> usize {
                     count += 1;
                     continue;
                 }
+                let slot2 = kid_push(a, 0);
                 let argn = parse_expr(p, a, 1);
-                let _k = kid_push(a, argn);
+                if (slot2 < MAX_KIDS) {
+                    *(((*a).kids + slot2)) = argn;
+                }
                 count += 1;
             }
             var nd2 = node_get(a, idx);
@@ -3718,11 +3830,11 @@ fn parse_primary(p: *mut P, a: *mut Arena) -> usize {
                 skip_balanced(p);
             }
             branches += 1;
-            skip_inline(p);
+            skip_trivia(p);
             if (is_tok(p, "l_brace")) {
                 skip_balanced(p);
             }
-            skip_inline(p);
+            skip_trivia(p);
             if (is_tok(p, "kw_else")) {
                 (*p).i += 1;
                 skip_inline(p);
