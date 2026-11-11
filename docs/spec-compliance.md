@@ -1708,3 +1708,11 @@
 - 门禁：`tests/selfhost` 第 12 项用 7 个表达式校验「退出码 = 结果」全部通过；`tests/selfhost` **23/23**。
 - 排障：减法操作数顺序错（右-左 → 255），修为 `sub ecx,eax` + `mov eax,ecx`。
 - 边界（如实）：仅整数常量表达式（无变量/函数/控制流/类型检查），结果经退出码返回；仅 x86_64 Linux。
+
+## 附 137：M3-112（2026-11-11）— 阶段 D1-4：变量与顺序语句（RFC-0085）
+
+- `std/selfexpr.z::compile_prog_exit` 支持 `let NAME = expr; ... return expr;`：变量走**栈槽**
+  `[rbp-8*(i+1)]`（`mov eax,[rbp-n]` / `mov [rbp-n],eax`），序言 `push rbp; mov rbp,rsp; sub rsp,64`；
+  代码生成与 ELF 容器分离（`selfelf.wrap_code`）。
+- 门禁：`tests/selfhost` 第 13 项校验 3 组小程序（42 / 25 / 10）全部正确；`tests/selfhost` **24/24**。
+- 边界（如实）：仍无函数调用、控制流、字符串与类型检查；仅 x86_64 Linux；结果经退出码。

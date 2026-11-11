@@ -169,6 +169,362 @@ fn ce_primary(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs:
     return ce_new_num(vals, kinds, lhs, rhs, np, err, v);
 }
 
+// ---------------------------------------------------------------------------
+// D1-4：带变量与顺序语句的小程序
+//   程序 := ('let' NAME '=' expr ';')* 'return' expr ';'
+// 变量放在栈槽 `[rbp - 8*(i+1)]`，用 `mov eax,[rbp-n]` / `mov [rbp-n],eax` 读写。
+// ---------------------------------------------------------------------------
+
+const K_VAR: usize = 6;
+
+/// 编译小程序：返回写入字节数，失败返回 0。
+pub fn compile_prog_exit(out_path: str, src: str) -> usize {
+    var kinds = ce_zero_usize();
+    var vals = ce_zero_i64();
+    var lhs = ce_zero_usize();
+    var rhs = ce_zero_usize();
+    var n: usize = 0;
+    var pos: usize = 0;
+    var err: bool = false;
+    var var_off = ce_zero_usize(); // 变量名字符串偏移
+    var var_len = ce_zero_usize();
+    var var_slot = ce_zero_usize();
+    var nvars: usize = 0;
+    var code_raw = @alloc(16384) catch |e| {
+        return 0;
+    };
+    let code: *mut u8 = code_raw as *mut u8;
+    var c: usize = 0;
+    // 序言：push rbp / mov rbp,rsp / sub rsp,64
+    * (code + c) = 0x55;
+    c += 1;
+    * (code + c) = 0x48;
+    * (code + (c + 1)) = 0x89;
+    * (code + (c + 2)) = 0xe5;
+    c += 3;
+    * (code + c) = 0x48;
+    * (code + (c + 1)) = 0x83;
+    * (code + (c + 2)) = 0xec;
+    * (code + (c + 3)) = 64;
+    c += 4;
+    var done = false;
+    while (not err and not done) {
+        ce_skip_ws(src, &mut pos);
+        if (pos >= @len(src)) {
+            err = true;
+            break;
+        }
+        // 关键字
+        if (kw_at(src, pos, "let")) {
+            pos += 3;
+            ce_skip_ws(src, &mut pos);
+            // 变量名
+            var name_start = pos;
+            while (pos < @len(src)) {
+                let ch = src[pos];
+                if ((ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or ch == 95 or (ch >= 48
+                    and ch <= 57)) {
+                    pos += 1;
+                    continue;
+                }
+                break;
+            }
+            if (pos == name_start) {
+                err = true;
+                break;
+            }
+            let voff = name_start;
+            let vlen = pos - name_start;
+            ce_skip_ws(src, &mut pos);
+            if (ce_peek(src, pos) != 61) {
+                err = true;
+                break;
+            }
+            pos += 1;
+            let e = cs_expr(src, &mut pos, (&mut kinds[0]) as *mut usize, (&mut vals[0]) as *mut i64, (
+                &mut lhs[0]) as *mut usize, (&mut rhs[0]) as *mut usize, &mut n, &mut err, (&mut var_off
+                [0]) as *mut usize, (&mut var_len[0]) as *mut usize, (&mut var_slot[0]) as *mut usize,
+                &mut nvars, src);
+            if (err) {
+                break;
+            }
+            c = cg_node(code, c, (&mut kinds[0]) as *mut usize, (&mut vals[0]) as *mut i64, (&mut lhs
+                [0]) as *mut usize, (&mut rhs[0]) as *mut usize, e);
+            // 分配栈槽并存储
+            let slot = nvars;
+            nvars += 1;
+            let p_vo = (&mut var_off[0]) as *mut usize;
+            let p_vl = (&mut var_len[0]) as *mut usize;
+            let p_vs = (&mut var_slot[0]) as *mut usize;
+            * (p_vo + slot) = voff;
+            * (p_vl + slot) = vlen;
+            * (p_vs + slot) = slot;
+            c = cg_store_slot(code, c, slot);
+            ce_skip_ws(src, &mut pos);
+            if (ce_peek(src, pos) == 59) {
+                pos += 1;
+            } else {
+                err = true;
+            }
+            continue;
+        }
+        if (kw_at(src, pos, "return")) {
+            pos += 6;
+            let e = cs_expr(src, &mut pos, (&mut kinds[0]) as *mut usize, (&mut vals[0]) as *mut i64, (
+                &mut lhs[0]) as *mut usize, (&mut rhs[0]) as *mut usize, &mut n, &mut err, (&mut var_off
+                [0]) as *mut usize, (&mut var_len[0]) as *mut usize, (&mut var_slot[0]) as *mut usize,
+                &mut nvars, src);
+            if (err) {
+                break;
+            }
+            c = cg_node(code, c, (&mut kinds[0]) as *mut usize, (&mut vals[0]) as *mut i64, (&mut lhs
+                [0]) as *mut usize, (&mut rhs[0]) as *mut usize, e);
+            ce_skip_ws(src, &mut pos);
+            if (ce_peek(src, pos) == 59) {
+                pos += 1;
+            }
+            done = true;
+            break;
+        }
+        err = true;
+    }
+    if (err or not done) {
+        @free(code_raw, 16384);
+        return 0;
+    }
+    // 退出：mov edi,eax / mov eax,60 / syscall
+    * (code + c) = 0x89;
+    * (code + (c + 1)) = 0xc7;
+    c += 2;
+    * (code + c) = 0xb8;
+    put32le(code, c + 1, 60);
+    c += 5;
+    * (code + c) = 0x0f;
+    * (code + (c + 1)) = 0x05;
+    c += 2;
+    let total = selfelf.wrap_code(out_path, code, c);
+    @free(code_raw, 16384);
+    return total;
+}
+
+fn kw_at(src: str, pos: usize, kw: str) -> bool {
+    if (pos + @len(kw) > @len(src)) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < @len(kw)) {
+        if (src[pos + i] != kw[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn put32le(buf: *mut u8, off: usize, v: u32) -> void {
+    var k: usize = 0;
+    while (k < 4) {
+        let shift: u32 = (k as u32) * 8;
+        * (buf + off + k) = ((v >> shift) & 0xff) as u8;
+        k += 1;
+    }
+}
+
+/// 变量名解析：返回槽号 + 1（0 表示未找到）
+fn cs_lookup(var_off: *mut usize, var_len: *mut usize, nvars: usize, src: str, voff: usize, vlen
+    : usize, base: str) -> usize {
+    var i: usize = 0;
+    while (i < nvars) {
+        let o = *(var_off + i);
+        let l = *(var_len + i);
+        if (l == vlen) {
+            var same = true;
+            var k: usize = 0;
+            while (k < l) {
+                if (base[o + k] != base[voff + k]) {
+                    same = false;
+                    break;
+                }
+                k += 1;
+            }
+            if (same) {
+                return i + 1;
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+fn cg_store_slot(code: *mut u8, c: usize, slot: usize) -> usize {
+    let off = ((slot + 1) * 8) as u32;
+    * (code + c) = 0x89; // mov [rbp-off], eax
+    * (code + (c + 1)) = 0x45;
+    * (code + (c + 2)) = (0 - off) as u8;
+    return c + 3;
+}
+
+fn cg_node(code: *mut u8, c0: usize, kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs: *mut usize,
+    node: usize) -> usize {
+    let kind = *(kinds + node);
+    if (kind == K_NUM) {
+        let v = *(vals + node);
+        * (code + c0) = 0xb8;
+        put32le(code, c0 + 1, (v & 0xffffffff) as u32);
+        return c0 + 5;
+    }
+    if (kind == K_VAR) {
+        let slot = *(vals + node);
+        let off = ((slot + 1) * 8) as u32;
+        * (code + c0) = 0x8b; // mov eax,[rbp-off]
+        * (code + (c0 + 1)) = 0x45;
+        * (code + (c0 + 2)) = (0 - off) as u8;
+        return c0 + 3;
+    }
+    if (kind == K_NEG) {
+        var c = cg_node(code, c0, kinds, vals, lhs, rhs, *(lhs + node));
+        * (code + c) = 0xf7;
+        * (code + (c + 1)) = 0xd8;
+        return c + 2;
+    }
+    var c2 = cg_node(code, c0, kinds, vals, lhs, rhs, *(lhs + node));
+    * (code + c2) = 0x50; // push rax
+    c2 += 1;
+    c2 = cg_node(code, c2, kinds, vals, lhs, rhs, *(rhs + node));
+    * (code + c2) = 0x59; // pop rcx
+    c2 += 1;
+    if (kind == K_ADD) {
+        *(code + c2) = 0x01;
+        * (code + (c2 + 1)) = 0xc8;
+        return c2 + 2;
+    }
+    if (kind == K_SUB) {
+        *(code + c2) = 0x29;
+        * (code + (c2 + 1)) = 0xc1;
+        * (code + (c2 + 2)) = 0x89;
+        * (code + (c2 + 3)) = 0xc8;
+        return c2 + 4;
+    }
+    if (kind == K_MUL) {
+        *(code + c2) = 0x0f;
+        * (code + (c2 + 1)) = 0xaf;
+        * (code + (c2 + 2)) = 0xc1;
+        return c2 + 3;
+    }
+    return c2;
+}
+
+/// 表达式（支持变量名）：解析后若为标识符则查表生成 K_VAR 节点。
+fn cs_expr(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs: *mut usize,
+    np: *mut usize, err: *mut bool, var_off: *mut usize, var_len: *mut usize, var_slot: *mut usize,
+    nvars: *mut usize, base: str) -> usize {
+    var left = cs_mul(src, pos, kinds, vals, lhs, rhs, np, err, var_off, var_len, var_slot,
+        nvars, base);
+    while (true) {
+        ce_skip_ws(src, pos);
+        let ch = ce_peek(src, *pos);
+        if (ch == 43 or ch == 45) {
+            *pos += 1;
+            let right = cs_mul(src, pos, kinds, vals, lhs, rhs, np, err, var_off, var_len,
+                var_slot, nvars, base);
+            let kind = if (ch == 43) {
+                K_ADD
+            } else {
+                K_SUB
+            };
+            left = ce_new_bin(kinds, vals, lhs, rhs, np, err, kind, left, right);
+            continue;
+        }
+        break;
+    }
+    return left;
+}
+
+fn cs_mul(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs: *mut usize,
+    np: *mut usize, err: *mut bool, var_off: *mut usize, var_len: *mut usize, var_slot: *mut usize,
+    nvars: *mut usize, base: str) -> usize {
+    var left = cs_unary(src, pos, kinds, vals, lhs, rhs, np, err, var_off, var_len, var_slot,
+        nvars, base);
+    while (true) {
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 42) {
+            *pos += 1;
+            let right = cs_unary(src, pos, kinds, vals, lhs, rhs, np, err, var_off, var_len,
+                var_slot, nvars, base);
+            left = ce_new_bin(kinds, vals, lhs, rhs, np, err, K_MUL, left, right);
+            continue;
+        }
+        break;
+    }
+    return left;
+}
+
+fn cs_unary(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs:
+    *mut usize, np: *mut usize, err: *mut bool, var_off: *mut usize, var_len: *mut usize, var_slot:
+    *mut usize, nvars: *mut usize, base: str) -> usize {
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) == 45) {
+        *pos += 1;
+        let inner = cs_unary(src, pos, kinds, vals, lhs, rhs, np, err, var_off, var_len,
+            var_slot, nvars, base);
+        return ce_new_bin(kinds, vals, lhs, rhs, np, err, K_NEG, inner, 0);
+    }
+    return cs_primary(src, pos, kinds, vals, lhs, rhs, np, err, var_off, var_len, var_slot,
+        nvars, base);
+}
+
+fn cs_primary(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs
+    : *mut usize, np: *mut usize, err: *mut bool, var_off: *mut usize, var_len: *mut usize, var_slot
+    : *mut usize, nvars: *mut usize, base: str) -> usize {
+    ce_skip_ws(src, pos);
+    let ch = ce_peek(src, *pos);
+    if (ch == 40) {
+        *pos += 1;
+        let inner = cs_expr(src, pos, kinds, vals, lhs, rhs, np, err, var_off, var_len, var_slot,
+            nvars, base);
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 41) {
+            *pos += 1;
+        } else {
+            *err = true;
+        }
+        return inner;
+    }
+    if ((ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or ch == 95) {
+        let start = *pos;
+        var p = start;
+        while (p < @len(src)) {
+            let cch = src[p];
+            if ((cch >= 97 and cch <= 122) or (cch >= 65 and cch <= 90) or cch == 95 or (cch >=
+                48 and cch <= 57)) {
+                p += 1;
+                continue;
+            }
+            break;
+        }
+        * pos = p;
+        let slot = cs_lookup(var_off, var_len, *nvars, src, start, p - start, base);
+        if (slot == 0) {
+            *err = true;
+            return 0;
+        }
+        let node = ce_new_num(vals, kinds, lhs, rhs, np, err, 0);
+        * (kinds + node) = K_VAR;
+        * (vals + node) = (slot - 1) as i64;
+        return node;
+    }
+    if (ch < 48 or ch > 57) {
+        *err = true;
+        return 0;
+    }
+    var v: i64 = 0;
+    while (ce_peek(src, *pos) >= 48 and ce_peek(src, *pos) <= 57) {
+        v = (v * 10) + ((ce_peek(src, *pos) - 48) as i64);
+        * pos += 1;
+    }
+    return ce_new_num(vals, kinds, lhs, rhs, np, err, v);
+}
+
 fn ce_zero_usize() -> [256]usize {
     return [256]usize{
         0,

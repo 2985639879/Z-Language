@@ -15,7 +15,22 @@ fn main() -> i32 {
     }
     let out = process.proc_arg(1);
     let src = process.proc_arg(2);
-    let n = selfexpr.compile_expr_exit(out, src);
+    // 含 `let`/`return` 的源码走小程序编译器，否则按单一表达式处理
+    var is_prog = false;
+    var i: usize = 0;
+    while (i + 3 <= @len(src)) {
+        if (src[i] == 108 and src[i + 1] == 101 and src[i + 2] == 116) {
+            is_prog = true;
+            break;
+        }
+        i += 1;
+    }
+    var n: usize = 0;
+    if (is_prog) {
+        n = selfexpr.compile_prog_exit(out, src);
+    } else {
+        n = selfexpr.compile_expr_exit(out, src);
+    }
     if (n == 0) {
         io.eprintln("calc: bad expression");
         return 2;

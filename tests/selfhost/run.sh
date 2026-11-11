@@ -321,6 +321,37 @@ else
     bad "build selfhost/calc.z" "$(cat "$TMP/calcbuild.log")"
 fi
 
+# 13) 阶段 D1-4：带**变量与顺序语句**的小程序（let/return）→ 栈槽 + 机器码
+if [ -x "$TMP/zcalc" ]; then
+    vfail=""
+    vcount=0
+    while IFS='|' read -r prog want; do
+        [ -z "$prog" ] && continue
+        vcount=$((vcount+1))
+        if "$TMP/zcalc" "$TMP/z-prog-bin" "$prog" >/dev/null 2>&1; then
+            chmod +x "$TMP/z-prog-bin" 2>/dev/null || true
+            "$TMP/z-prog-bin" >/dev/null 2>&1
+            got=$?
+            if [ "$got" != "$want" ]; then
+                vfail="$vfail {$prog: got=$got want=$want}"
+            fi
+        else
+            vfail="$vfail {$prog: compile-failed}"
+        fi
+    done <<'PROGS'
+let x = 6; return x * 7;|42
+let a = 2; let b = 3; return (a + b) * (a + b);|25
+let n = 10; let m = n * 2; return m - n;|10
+PROGS
+    if [ -z "$vfail" ]; then
+        ok "programs with variables and statements: $vcount cases evaluate correctly"
+    else
+        bad "programs with variables" "$vfail"
+    fi
+else
+    bad "zcalc missing for program tests"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
