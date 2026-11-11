@@ -558,18 +558,20 @@ fn sc_scan_unknown_field(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) ->
                                     j0 += 1;
                                     continue;
                                 }
-                                if (tj0.tag == selflex.tag_id("ident") and text.eql(sc_name_at(src_base, tj0), var_name)) {
+                                if (tj0.tag == selflex.tag_id("ident") and text.eql(sc_name_at(
+                                    src_base, tj0), var_name)) {
                                     var r0 = j0 + 1;
                                     while (r0 < n and sc_is_trivia(sc_tk(toks, r0).tag)) {
                                         r0 += 1;
                                     }
-                                    if (r0 + 1 < n and sc_tk(toks, r0).tag == selflex.tag_id("dot") and
-                                        sc_tk(toks, r0 + 1).tag == selflex.tag_id("ident")) {
+                                    if (r0 + 1 < n and sc_tk(toks, r0).tag == selflex.tag_id(
+                                        "dot") and sc_tk(toks, r0 + 1).tag == selflex.tag_id("ident")) {
                                         var aft = r0 + 2;
                                         while (aft < n and sc_is_trivia(sc_tk(toks, aft).tag)) {
                                             aft += 1;
                                         }
-                                        let mcall = aft < n and sc_tk(toks, aft).tag == selflex.tag_id("l_paren");
+                                        let mcall = aft < n and sc_tk(toks, aft).tag == selflex.tag_id(
+                                            "l_paren");
                                         let fld0 = sc_name_at(src_base, sc_tk(toks, r0 + 1));
                                         if (not mcall and not sc_has_name(mem, nm0, fld0)) {
                                             sc_report("E0203", tj0.line, tj0.col);
@@ -2735,14 +2737,13 @@ fn sc_scan_impl_missing_methods(toks: *mut selflex.Tok, n: usize, src_base: *mut
     return count;
 }
 
-
-
 // ---------------------------------------------------------------------------
 // C-2b：形参 kind 表 —— 记录同文件「单一原始类型形参」的函数，
 // 供实参类型不匹配判定使用（多参数/泛型/用户类型一律不记录，宁缺勿错）。
 // ---------------------------------------------------------------------------
 
-fn sc_collect_fn1_sigs(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, offs: *mut usize, lens: *mut usize, kinds: *mut usize, cap: usize) -> usize {
+fn sc_collect_fn1_sigs(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, offs: *mut usize,
+    lens: *mut usize, kinds: *mut usize, cap: usize) -> usize {
     var count: usize = 0;
     var i: usize = 0;
     while (i < n) {
@@ -2762,8 +2763,8 @@ fn sc_collect_fn1_sigs(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, offs
                 if (not is_generic) {
                     // 找到参数列表
                     var p = nk;
-                    while (p < n and sc_tk(toks, p).tag != selflex.tag_id("l_paren") and
-                        sc_tk(toks, p).tag != selflex.tag_id("l_brace")) {
+                    while (p < n and sc_tk(toks, p).tag != selflex.tag_id("l_paren") and sc_tk(
+                        toks, p).tag != selflex.tag_id("l_brace")) {
                         p += 1;
                     }
                     if (p < n and sc_tk(toks, p).tag == selflex.tag_id("l_paren")) {
@@ -2778,7 +2779,8 @@ fn sc_collect_fn1_sigs(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, offs
                         var seen_any = false;
                         while (q < n) {
                             let tq = sc_tk(toks, q);
-                            if (tq.tag == selflex.tag_id("l_paren") or tq.tag == selflex.tag_id("l_bracket")) {
+                            if (tq.tag == selflex.tag_id("l_paren") or tq.tag == selflex.tag_id(
+                                "l_bracket")) {
                                 depth += 1;
                                 q += 1;
                                 continue;
@@ -2827,12 +2829,13 @@ fn sc_collect_fn1_sigs(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, offs
                                         ty += 1;
                                     }
                                     if (ty < n and sc_tk(toks, ty).tag == selflex.tag_id("ident")) {
-                                        let pk = sc_prim_kind(sc_name_at(src_base, sc_tk(toks, ty)));
+                                        let pk = sc_prim_kind(sc_name_at(src_base, sc_tk(toks,
+                                            ty)));
                                         if (pk != 0 and count < cap) {
                                             let fnt = sc_tk(toks, k);
-                                            *(offs + count) = fnt.off;
-                                            *(lens + count) = fnt.len;
-                                            *(kinds + count) = pk;
+                                            * (offs + count) = fnt.off;
+                                            * (lens + count) = fnt.len;
+                                            * (kinds + count) = pk;
                                             one_off = pn.off;
                                             one_len = pn.len;
                                             one_kind = pk;
@@ -2881,7 +2884,8 @@ fn sc_scan_call_arg_mismatch(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
     var offs = sc_zero_syms();
     var lens = sc_zero_syms();
     var kinds = sc_zero_syms();
-    let nsig = sc_collect_fn1_sigs(toks, n, src_base, (&mut offs[0]) as *mut usize, (&mut lens[0]) as *mut usize, (&mut kinds[0]) as *mut usize, SC_MAX_SYMS);
+    let nsig = sc_collect_fn1_sigs(toks, n, src_base, (&mut offs[0]) as *mut usize, (&mut lens[0])
+        as *mut usize, (&mut kinds[0]) as *mut usize, SC_MAX_SYMS);
     if (nsig == 0) {
         return 0;
     }

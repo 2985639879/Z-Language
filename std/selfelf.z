@@ -73,7 +73,6 @@ pub fn emit_hello_elf(out_path: str, msg: str) -> usize {
     return emit_prog(out_path, msg, 0);
 }
 
-
 /// 把一段已生成的机器码包装成静态 ELF（D1-4 之后，代码生成与容器分离）。
 pub fn wrap_code(out_path: str, code: *mut u8, clen: usize) -> usize {
     let ehdr_size: usize = 64;
