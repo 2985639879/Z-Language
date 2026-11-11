@@ -65,10 +65,10 @@ for p in ['docs/m1-report.md','docs/spec-compliance.md','docs/compliance-report.
 # 4) README/docs 头部里程碑
 for p in ['README.md','docs/architecture.md','docs/language-abi.md','docs/diagnostics.md',
           'docs/spec-compliance.md','docs/compliance-report.md','docs/INDEX.md']:
-    if 'M3-94' not in read(p):
-        bad(f"{p}: header/milestone not M3-94")
-if 'M3-94' not in read('docs/m1-report.md'):
-    bad("docs/m1-report.md: title not M3-94")
+    if 'M3-95' not in read(p):
+        bad(f"{p}: header/milestone not M3-95")
+if 'M3-95' not in read('docs/m1-report.md'):
+    bad("docs/m1-report.md: title not M3-95")
 
 # 5) RFC 状态（0003 提案除外）
 for f in sorted(glob.glob('rfcs/rfc-*.md')):

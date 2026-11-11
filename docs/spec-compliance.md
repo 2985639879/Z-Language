@@ -1573,3 +1573,14 @@
 - **修复**：`fn_sigs` 命中的签名若参数个数与该声明不一致则忽略并使用本声明解析；同一输入现在给出
   `E0201 duplicate function definition` 而不是崩溃。
 - **回归**：新增 `tests/negative/E0201_duplicate_fn_arity.z`（修复前会 panic）；负向套件 **72/72**。
+
+## 附 120：M3-95（2026-11-11）— 阶段 C-1：Z 写诊断扫描器（RFC-0085）
+
+- 新增 `std/selfcheck.z` + `selfhost/diag.z`：输出归一化诊断 `<code> <line> <col>`。
+  覆盖 `E0104`（缺分号：`import` 后、函数体内非 block-like 语句）与 `E0201`（顶层函数重名）。
+- 门禁：`tests/selfhost` 第 10 项对 **5 个**负向用例逐行比对参考实现（code/line/col 全等）；
+  `tests/selfhost` **17/17**、`./z test std` **54**。
+- 排障：初版把 `impl`/`interface` 体内的方法也算进「顶层函数重名」→ 在 `E0500_generic_interface_arity.z`
+  与 `E0706_generic_interface_self.z` 上误报 E0201；改为只统计花括号深度 0 的 `fn`。
+  E0201 的报错位置也从函数名改到 **`fn` 关键字**（参考实现如此）。
+- 未覆盖：需要名字解析与完整语义模型的诊断（全部 E02xx 其余、E03xx–E07xx）。

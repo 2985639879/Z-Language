@@ -1,0 +1,223 @@
+#![unsafe]
+
+//! Z 自举阶段 C 的第 1 步：**用 Z 写的诊断扫描器**（当前覆盖 E0104「缺分号」与
+//! E0201「重复函数定义」）。
+//!
+//! 输出格式与 `tests/selfhost/diag_ref.sh` 归一化后的参考实现一致：每行 `<code> <line> <col>`。
+//! 只做**语法层**能判定的诊断；类型/所有权/错误集等语义诊断（E02xx 其余、E03xx–E07xx）属后续阶段。
+//!
+//! 命名约定：内部函数一律带 `sc_` 前缀（Z 的私有名没有模块限定，避免与其他 std 模块重名）。
+
+import std.io;
+import std.selflex;
+import std.text;
+
+fn sc_tk(toks: *mut selflex.Tok, i: usize) -> selflex.Tok {
+    return *((toks + i));
+}
+
+fn sc_is_trivia(t: usize) -> bool {
+    return t == selflex.tag_id("newline") or t == selflex.tag_id("line_comment") or t == selflex.tag_id(
+        "doc_comment") or t == selflex.tag_id("block_comment");
+}
+
+fn sc_report(code: str, line: usize, col: usize) -> void {
+    io.print(code);
+    io.print(" ");
+    io.print_int(line as i64);
+    io.print(" ");
+    io.print_int(col as i64);
+    io.println("");
+}
+
+fn sc_name_at(base: *mut u8, t: selflex.Tok) -> str {
+    return selflex.substr_ptr(base, t.off, t.off + t.len);
+}
+
+/// `import a.b [as c]` 必须紧跟 `;`；`fn <name>` 的重复名报 E0201。
+/// 返回诊断条数。
+pub fn scan(alloc_size: usize, src: str) -> usize {
+    var src_local = src;
+    let base = (&mut src_local[0]) as *mut u8;
+    var toks_raw = @alloc(alloc_size * 32) catch |e| {
+        return 0;
+    };
+    let toks: *mut selflex.Tok = toks_raw as *mut selflex.Tok;
+    var errs: usize = 0;
+    let n = selflex.lex_into(src, toks, alloc_size, &mut errs);
+    var count: usize = 0;
+    // --- 顶层：import 结尾必须 `;`；fn 名重复 → E0201
+    var names_raw = @alloc(4096 * 16) catch |e| {
+        @free(toks_raw, alloc_size * 32);
+        return 0;
+    };
+    let names: *mut str = names_raw as *mut str;
+    var nnames: usize = 0;
+    var i: usize = 0;
+    var tdepth: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("l_brace")) {
+            tdepth += 1;
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("r_brace")) {
+            if (tdepth > 0) {
+                tdepth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("kw_import")) {
+            var j = i + 1;
+            while (j < n) {
+                let tj = sc_tk(toks, j);
+                if (tj.tag == selflex.tag_id("semicolon")) {
+                    break;
+                }
+                if (sc_is_trivia(tj.tag) or tj.tag == selflex.tag_id("ident") or tj.tag ==
+                    selflex.tag_id("kw_as") or tj.tag == selflex.tag_id("dot")) {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            var k = j;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag != selflex.tag_id("semicolon")) {
+                let tk2 = sc_tk(toks, k);
+                sc_report("E0104", tk2.line, tk2.col);
+                count += 1;
+            }
+            i = k + 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("kw_fn") and tdepth == 0) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let nm = sc_name_at(base, sc_tk(toks, k));
+                var dup = false;
+                var d: usize = 0;
+                while (d < nnames) {
+                    if (text.eql(*((names + d)), nm)) {
+                        dup = true;
+                        break;
+                    }
+                    d += 1;
+                }
+                if (dup) {
+                    let tk2 = t;
+                    sc_report("E0201", tk2.line, tk2.col);
+                    count += 1;
+                } else if (nnames < 4096) {
+                    *((names + nnames)) = nm;
+                    nnames += 1;
+                }
+            }
+            i = k + 1;
+            continue;
+        }
+        i += 1;
+    }
+    @free(names_raw, 4096 * 16);
+    // --- 函数体内：非 block-like 语句必须以 `;` 结束（下一行前），否则在下一个 token 上报 E0104
+    count += sc_scan_bodies(toks, n);
+    @free(toks_raw, alloc_size * 32);
+    return count;
+}
+
+fn sc_is_stmt_start(t: usize) -> bool {
+    return t == selflex.tag_id("kw_let") or t == selflex.tag_id("kw_var") or t == selflex.tag_id(
+        "kw_return") or t == selflex.tag_id("kw_defer") or t == selflex.tag_id("kw_break") or t == selflex.tag_id(
+        "kw_continue") or t == selflex.tag_id("kw_spawn") or t == selflex.tag_id("kw_detach");
+}
+
+fn sc_scan_bodies(toks: *mut selflex.Tok, n: usize) -> usize {
+    var count: usize = 0;
+    var bdepth: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("l_brace")) {
+            bdepth += 1;
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("r_brace")) {
+            if (bdepth > 0) {
+                bdepth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (bdepth > 0 and sc_is_stmt_start(t.tag)) {
+            var j = i + 1;
+            var pd: usize = 0;
+            var bd: usize = 0;
+            var terminated = false;
+            while (j < n) {
+                let tj = sc_tk(toks, j);
+                if (tj.tag == selflex.tag_id("l_paren") or tj.tag == selflex.tag_id("l_bracket")) {
+                    pd += 1;
+                    j += 1;
+                    continue;
+                }
+                if (tj.tag == selflex.tag_id("r_paren") or tj.tag == selflex.tag_id("r_bracket")) {
+                    if (pd > 0) {
+                        pd -= 1;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if (tj.tag == selflex.tag_id("l_brace")) {
+                    bd += 1;
+                    j += 1;
+                    continue;
+                }
+                if (tj.tag == selflex.tag_id("r_brace")) {
+                    if (bd > 0) {
+                        bd -= 1;
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if (pd == 0 and bd == 0 and tj.tag == selflex.tag_id("semicolon")) {
+                    terminated = true;
+                    break;
+                }
+                if (pd == 0 and bd == 0 and tj.tag == selflex.tag_id("newline")) {
+                    break;
+                }
+                j += 1;
+            }
+            if (not terminated) {
+                var k = j;
+                while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                    k += 1;
+                }
+                if (k < n) {
+                    let tk2 = sc_tk(toks, k);
+                    if (tk2.tag != selflex.tag_id("r_brace")) {
+                        sc_report("E0104", tk2.line, tk2.col);
+                        count += 1;
+                    }
+                }
+            }
+            if (j > i) {
+                i = j;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return count;
+}

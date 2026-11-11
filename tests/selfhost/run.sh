@@ -200,6 +200,33 @@ else
     bad "build selfhost/ast.z --stmts" "$(cat "$TMP/b3build.log")"
 fi
 
+# 10) 阶段 C 第 1 步：Z 写的诊断扫描器（E0104 缺分号 / E0201 重复顶层函数名）
+#     对下列负向用例，`selfhost/diag.z` 输出的 `<code> <line> <col>` 必须与参考实现
+#     （`z check` 归一化后）逐行一致。
+if "$Z" build selfhost/diag.z -o "$TMP/zdiag" >"$TMP/diagbuild.log" 2>&1; then
+    ok "build selfhost/diag.z (Z-written diagnostic scanner)"
+    DIAGFILES="E0104_missing_semicolon.z E0104_missing_semicolon_import.z E0201_duplicate_fn_arity.z E0500_generic_interface_arity.z E0706_generic_interface_self.z"
+    dfail=""
+    dcount=0
+    for base in $DIAGFILES; do
+        f="tests/negative/$base"
+        dcount=$((dcount+1))
+        "$Z" check "$f" 2>&1 | grep -oE ':[0-9]+:[0-9]+: error\[E[0-9]+\]' \
+            | sed 's/^:\([0-9]*\):\([0-9]*\): error\[\(E[0-9]*\)\]/\3 \1 \2/' | sort >"$TMP/dref.txt"
+        "$TMP/zdiag" "$f" 2>&1 | sort >"$TMP/dmine.txt"
+        if ! cmp -s "$TMP/dref.txt" "$TMP/dmine.txt"; then
+            dfail="$dfail $base"
+        fi
+    done
+    if [ -z "$dfail" ]; then
+        ok "diagnostic parity on $dcount negative cases (E0104/E0201 code+line+col identical)"
+    else
+        bad "diagnostic parity" "differing:$dfail"
+    fi
+else
+    bad "build selfhost/diag.z" "$(cat "$TMP/diagbuild.log")"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
