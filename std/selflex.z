@@ -1,0 +1,428 @@
+#![unsafe]
+
+//! Z 自举阶段 A：**用 Z 写的 Z 词法分析器**（对齐 `compiler/src/lexer.zig` 的 token 计数）。
+//!
+//! 目前以 `std.selflex` 模块形式发布（自举完成前，本地模块导入需声明 z.pkg 依赖，
+//! 因此先放在 std 下；自举成熟后迁到 compiler/）。
+//!
+//! 分词语义与参考实现一致：关键字集合、嵌套块注释、字符串/字符转义、数字（含 `_` 分隔、
+//! 十六进制、指数、类型后缀），多字符运算符最长匹配。
+//! 统计口径与 `z lex` 相同：**不计** newline 与三类注释，也不计 EOF。
+//!
+//! Z 写法约定（本项目实测有效的形态）：可写参数用 `*mut T`，写字段用 `(*p).f = v`，
+//! 同一函数里频繁访问的字段先取局部变量，避免借用冲突。
+
+import std.obs_rt;
+import std.text;
+
+/// 词法统计结果。
+pub struct Stats {
+    toks: usize
+    newlines: usize
+    errors: usize
+}
+
+/// 词法器状态。
+pub struct Lexer {
+    src: str
+    pos: usize
+    toks: usize
+    newlines: usize
+    errors: usize
+}
+
+pub fn lexer_new(src: str) -> Lexer {
+    return Lexer { src: src, pos: 0, toks: 0, newlines: 0, errors: 0 };
+}
+
+fn is_digit(c: u8) -> bool {
+    return c >= 48 and c <= 57;
+}
+
+fn is_hex(c: u8) -> bool {
+    if (is_digit(c)) {
+        return true;
+    }
+    if (c >= 97 and c <= 102) {
+        return true;
+    }
+    return c >= 65 and c <= 70;
+}
+
+fn is_alpha(c: u8) -> bool {
+    if (c >= 97 and c <= 122) {
+        return true;
+    }
+    if (c >= 65 and c <= 90) {
+        return true;
+    }
+    return c == 95;
+}
+
+fn is_alnum(c: u8) -> bool {
+    return is_alpha(c) or is_digit(c);
+}
+
+fn is_space(c: u8) -> bool {
+    return c == 32 or c == 9 or c == 13;
+}
+
+const KWS: [46]str = [46]str{
+    "module",
+    "import",
+    "as",
+    "const",
+    "fn",
+    "pub",
+    "extern",
+    "struct",
+    "class",
+    "interface",
+    "impl",
+    "enum",
+    "let",
+    "var",
+    "mut",
+    "self",
+    "Self",
+    "if",
+    "else",
+    "while",
+    "for",
+    "in",
+    "match",
+    "return",
+    "break",
+    "continue",
+    "defer",
+    "try",
+    "catch",
+    "orelse",
+    "null",
+    "true",
+    "false",
+    "and",
+    "or",
+    "not",
+    "comptime",
+    "unsafe",
+    "async",
+    "await",
+    "scope",
+    "spawn",
+    "dyn",
+    "shared",
+    "detach",
+    "fn"
+};
+
+/// 关键字识别（结果为是否关键字，词法统计不区分）。
+pub fn is_keyword(word: str) -> bool {
+    var i: usize = 0;
+    while (i < 46) {
+        if (text.eql(word, KWS[i])) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// 取字节（越界返回 0）。
+fn at(src: str, p: usize) -> u8 {
+    if (p >= @len(src)) {
+        return 0;
+    }
+    return src[p];
+}
+
+/// 主循环：与参考实现同口径统计。
+pub fn lex_count(src: str) -> Stats {
+    var lx = lexer_new(src);
+    run(&mut lx);
+    return Stats { toks: lx.toks, newlines: lx.newlines, errors: lx.errors };
+}
+
+fn run(lx: *mut Lexer) -> void {
+    let src = (*lx).src;
+    let n = @len(src);
+    var p: usize = 0;
+    while (p < n) {
+        let c = at(src, p);
+        if (c == 10) {
+            (*lx).newlines = (*lx).newlines + 1;
+            p += 1;
+            continue;
+        }
+        if (is_space(c)) {
+            p += 1;
+            continue;
+        }
+        // `//` 行注释（含 `///` 文档注释）
+        if (c == 47 and at(src, p + 1) == 47) {
+            while (p < n and at(src, p) != 10) {
+                p += 1;
+            }
+            continue;
+        }
+        // `/* ... */`（支持嵌套）
+        if (c == 47 and at(src, p + 1) == 42) {
+            p += 2;
+            var depth: usize = 1;
+            while (p < n) {
+                if (at(src, p) == 47 and at(src, p + 1) == 42) {
+                    depth += 1;
+                    p += 2;
+                    continue;
+                }
+                if (at(src, p) == 42 and at(src, p + 1) == 47) {
+                    depth -= 1;
+                    p += 2;
+                    if (depth == 0) {
+                        break;
+                    }
+                    continue;
+                }
+                if (at(src, p) == 10) {
+                    (*lx).newlines = (*lx).newlines + 1;
+                }
+                p += 1;
+            }
+            if (depth != 0) {
+                (*lx).errors = (*lx).errors + 1;
+            }
+            continue;
+        }
+        // 标识符/关键字
+        if (is_alpha(c)) {
+            while (p < n and is_alnum(at(src, p))) {
+                p += 1;
+            }
+            (*lx).toks = (*lx).toks + 1;
+            continue;
+        }
+        // 数字（含十六进制/浮点/指数/类型后缀）
+        if (is_digit(c)) {
+            p = skip_number(src, p, lx);
+            continue;
+        }
+        // 字符串
+        if (c == 34) {
+            p = skip_string(src, p, lx);
+            continue;
+        }
+        // 字符字面量
+        if (c == 39) {
+            p = skip_char(src, p, lx);
+            continue;
+        }
+        // 运算符/标点（最长匹配 3 → 2 → 1）
+        p = skip_operator(src, p, lx);
+    }
+}
+
+fn skip_number(src: str, start: usize, lx: *mut Lexer) -> usize {
+    var p = start;
+    if (at(src, p) == 48 and (at(src, p + 1) == 120 or at(src, p + 1) == 88)) {
+        p += 2;
+        var digits: usize = 0;
+        while (p < @len(src) and (is_hex(at(src, p)) or at(src, p) == 95)) {
+            if (at(src, p) != 95) {
+                digits += 1;
+            }
+            p += 1;
+        }
+        if (digits == 0) {
+            (*lx).errors = (*lx).errors + 1;
+        }
+        p = skip_suffix(src, p, lx);
+        (*lx).toks = (*lx).toks + 1;
+        return p;
+    }
+    while (p < @len(src) and (is_digit(at(src, p)) or at(src, p) == 95)) {
+        p += 1;
+    }
+    if (at(src, p) == 46 and is_digit(at(src, p + 1))) {
+        p += 1;
+        while (p < @len(src) and (is_digit(at(src, p)) or at(src, p) == 95)) {
+            p += 1;
+        }
+    }
+    if (at(src, p) == 101 or at(src, p) == 69) {
+        var q = p + 1;
+        if (at(src, q) == 43 or at(src, q) == 45) {
+            q += 1;
+        }
+        if (is_digit(at(src, q))) {
+            p = q;
+            while (p < @len(src) and is_digit(at(src, p))) {
+                p += 1;
+            }
+        }
+    }
+    p = skip_suffix(src, p, lx);
+    (*lx).toks = (*lx).toks + 1;
+    return p;
+}
+
+/// 数字后紧跟字母/下划线：参考实现（`compiler/src/lexer.zig`）判为**无效数字字面量**（E0103）。
+/// Z 没有 `42i32` 这类类型后缀（要用 `42 as i32`），因此这里消费整段并记 1 个错误，
+/// 与原实现保持「1 个 token + 1 个错误」的同一行为。
+fn skip_suffix(src: str, start: usize, lx: *mut Lexer) -> usize {
+    if (not is_alpha(at(src, start))) {
+        return start;
+    }
+    var k: usize = 0;
+    while (is_alnum(at(src, start + k))) {
+        k += 1;
+    }
+    (*lx).errors = (*lx).errors + 1;
+    return start + k;
+}
+
+fn skip_string(src: str, start: usize, lx: *mut Lexer) -> usize {
+    var p = start + 1;
+    let n = @len(src);
+    while (p < n) {
+        let c = at(src, p);
+        if (c == 92) {
+            p += 1;
+            if (p >= n) {
+                break;
+            }
+            let e = at(src, p);
+            if (e == 110 or e == 116 or e == 114 or e == 48 or e == 34 or e == 39 or e == 92) {
+                p += 1;
+                continue;
+            }
+            if (e == 120) {
+                // `\xNN`
+                p += 1;
+                var d: usize = 0;
+                while (d < 2 and is_hex(at(src, p))) {
+                    p += 1;
+                    d += 1;
+                }
+                if (d == 0) {
+                    (*lx).errors = (*lx).errors + 1;
+                }
+                continue;
+            }
+            if (e == 117) {
+                // `\u{HEX...}`（1–6 位十六进制）
+                p += 1;
+                if (at(src, p) != 123) {
+                    (*lx).errors = (*lx).errors + 1;
+                    continue;
+                }
+                p += 1;
+                var hd: usize = 0;
+                while (hd < 6 and is_hex(at(src, p))) {
+                    p += 1;
+                    hd += 1;
+                }
+                if (at(src, p) == 125) {
+                    p += 1;
+                } else {
+                    (*lx).errors = (*lx).errors + 1;
+                }
+                if (hd == 0) {
+                    (*lx).errors = (*lx).errors + 1;
+                }
+                continue;
+            }
+            (*lx).errors = (*lx).errors + 1;
+            p += 1;
+            continue;
+        }
+        if (c == 34) {
+            (*lx).toks = (*lx).toks + 1;
+            return p + 1;
+        }
+        if (c == 10) {
+            // 未闭合字符串：报错并在换行前停止（换行由主循环计为 newline），
+            // 与参考实现一致：**仍计 1 个字符串 token + 1 个错误**，之后的代码继续被分词。
+            (*lx).errors = (*lx).errors + 1;
+            (*lx).toks = (*lx).toks + 1;
+            return p;
+        }
+        p += 1;
+    }
+    // 到文件尾仍未闭合：同样计 1 个 token + 1 个错误
+    (*lx).errors = (*lx).errors + 1;
+    (*lx).toks = (*lx).toks + 1;
+    return p;
+}
+
+fn skip_char(src: str, start: usize, lx: *mut Lexer) -> usize {
+    var p = start + 1;
+    let n = @len(src);
+    while (p < n) {
+        let c = at(src, p);
+        if (c == 92) {
+            p += 2;
+            continue;
+        }
+        if (c == 39) {
+            (*lx).toks = (*lx).toks + 1;
+            return p + 1;
+        }
+        if (c == 10) {
+            break;
+        }
+        p += 1;
+    }
+    (*lx).errors = (*lx).errors + 1;
+    return p;
+}
+
+/// 2 字符运算符判定（与 token.zig 的 Tag 集合对齐）。
+fn is_two_char(c0: u8, c1: u8) -> bool {
+    if (c0 == 60 and c1 == 60) {
+        return true;
+    }
+    if (c0 == 62 and c1 == 62) {
+        return true;
+    }
+    if (c0 == 61 and c1 == 61) {
+        return true;
+    }
+    if (c0 == 33 and c1 == 61) {
+        return true;
+    }
+    if ((c0 == 60 or c0 == 62) and c1 == 61) {
+        return true;
+    }
+    if (c0 == 45 and c1 == 62) {
+        return true;
+    }
+    if (c0 == 61 and c1 == 62) {
+        return true;
+    }
+    if (c0 == 46 and (c1 == 46 or c1 == 63)) {
+        return true;
+    }
+    if ((c0 == 43 or c0 == 45 or c0 == 42 or c0 == 47 or c0 == 37) and c1 == 61) {
+        return true;
+    }
+    if ((c0 == 38 or c0 == 124 or c0 == 94) and c1 == 61) {
+        return true;
+    }
+    return false;
+}
+
+fn skip_operator(src: str, start: usize, lx: *mut Lexer) -> usize {
+    let c0 = at(src, start);
+    let c1 = at(src, start + 1);
+    let c2 = at(src, start + 2);
+    if ((c0 == 60 and c1 == 60 and c2 == 61) or (c0 == 62 and c1 == 62 and c2 == 61)) {
+        (*lx).toks = (*lx).toks + 1;
+        return start + 3;
+    }
+    if (is_two_char(c0, c1)) {
+        (*lx).toks = (*lx).toks + 1;
+        return start + 2;
+    }
+    (*lx).toks = (*lx).toks + 1;
+    return start + 1;
+}

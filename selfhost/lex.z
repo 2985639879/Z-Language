@@ -1,0 +1,34 @@
+module main;
+
+// 阶段 A 的 CLI：用 **Z 版词法器** 输出与 `z lex` 完全相同的格式，供逐文件对齐。
+//
+//   ./z run selfhost/lex.z <file...>
+//   <path> toks=<n> errors=<n>
+
+import std.fs;
+import std.io;
+import std.process;
+import std.selflex;
+
+fn main() -> i32 {
+    var idx: usize = 1;
+    let argc = process.proc_argc();
+    while (idx < argc) {
+        let path = process.proc_arg(idx);
+        let src = fs.fs_read_file(path) catch |e| {
+            io.print(path);
+            io.println(" toks=0 errors=1");
+            idx += 1;
+            continue;
+        };
+        let st = selflex.lex_count(src);
+        io.print(path);
+        io.print(" toks=");
+        io.print_int(st.toks as i64);
+        io.print(" errors=");
+        io.print_int(st.errors as i64);
+        io.println("");
+        idx += 1;
+    }
+    return 0;
+}

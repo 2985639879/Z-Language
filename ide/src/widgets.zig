@@ -30,22 +30,26 @@ pub const Theme = theme_mod.Theme;
 // 统一度量（4px 网格）
 // ---------------------------------------------------------------------------
 
-/// 基础网格。所有留白都应是它的整数倍。
-pub const unit: i32 = 4;
-/// 标准行高（树 / 列表 / 问题 / 输出）。
-pub const row_h: i32 = 22;
-/// 紧凑行高（面包屑、次级列表）。
-pub const compact_row_h: i32 = 18;
-/// 面板标题栏高。
-pub const header_h: i32 = 24;
-/// 菜单 / 工具栏高。
-pub const bar_h: i32 = 24;
-/// 滚动条占用宽度。
-pub const scrollbar_w: i32 = 10;
-/// 缩进宽度（树）。
-pub const indent_w: i32 = 12;
+/// 统一度量来自 `ide/src/metrics.zig`（4px 栅格），这里只做再导出，
+/// 保证控件与 app 外壳用同一套数值。
+const metrics = @import("metrics.zig");
 
-const pad: i32 = 8;
+/// 基础网格。所有留白都应是它的整数倍。
+pub const unit: i32 = metrics.grid;
+/// 标准行高（树 / 列表 / 问题 / 输出）。
+pub const row_h: i32 = metrics.row_h;
+/// 紧凑行高（面包屑、次级列表）。
+pub const compact_row_h: i32 = metrics.compact_row_h;
+/// 面板标题栏高。
+pub const header_h: i32 = metrics.bar_h;
+/// 菜单 / 工具栏高。
+pub const bar_h: i32 = metrics.bar_h;
+/// 滚动条占用宽度。
+pub const scrollbar_w: i32 = metrics.scrollbar_w;
+/// 缩进宽度（树）。
+pub const indent_w: i32 = metrics.indent_w;
+
+const pad: i32 = metrics.pad;
 /// 5x7 位图字体一行文本的实际像素高（8）+ 4px 行距。
 const line_h: i32 = 12;
 /// 滚动条滑块最小高度（太短抓不住）。
@@ -2285,16 +2289,17 @@ test "tree/list：半行不画，文字不溢出面板" {
     defer s.deinit();
     const c = s.canvas();
     c.fill(Rect.init(0, 0, 200, 60), th.bg_panel);
-    // 区域高 40 = 1 整行(22) + 18px：第 2 行是半行，既不画也不可点
-    const r = Rect.init(0, 0, 200, 40);
+    // 区域 = 1 整行 + 半行：第 2 行既画不下也不可点（与具体 row_h 解耦）
+    const half = @divTrunc(row_h, 2);
+    const r = Rect.init(0, 0, 200, row_h + half);
     const rows = [_]TreeRow{ .{ .label = "a" }, .{ .label = "b" } };
     var st = TreeState{};
-    var hit = tree(c, r, &rows, -1, 0, th, &st, Mouse.atClick(100, 30));
+    var hit = tree(c, r, &rows, -1, 0, th, &st, Mouse.atClick(100, row_h + 1));
     try std.testing.expectEqual(@as(i32, -1), hit.index);
     hit = tree(c, r, &rows, -1, 0, th, &st, Mouse.atClick(100, 10));
     try std.testing.expectEqual(@as(i32, 0), hit.index);
     // 半行区域里不应出现第 2 行的文字（bg_panel 保持干净）
-    try std.testing.expect(Color.eql(th.bg_panel, s.at(100, 38)));
+    try std.testing.expect(Color.eql(th.bg_panel, s.at(100, row_h + half - 2)));
 }
 
 test "problemsList：级别色点 + file:line + 点击" {

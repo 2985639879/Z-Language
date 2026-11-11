@@ -31,13 +31,19 @@ const Theme = theme_mod.Theme;
 
 pub const version = "0.1.0";
 
-const bar_h = widgets.bar_h; // 24
-const row_h = widgets.row_h; // 22
-const compact_row_h = widgets.compact_row_h; // 18
-const status_h: i32 = 22;
-const tab_h: i32 = 26;
-const panel_head_h: i32 = 24;
-const scrollbar_w = widgets.scrollbar_w;
+const metrics = @import("metrics.zig");
+
+// Every chrome surface takes its size from `metrics.zig` — one grid, one bar
+// height, one text baseline rule.
+const bar_h = metrics.bar_h;
+const row_h = metrics.row_h;
+const compact_row_h = metrics.compact_row_h;
+const status_h = metrics.bar_h;
+const tab_h = metrics.bar_h;
+const panel_head_h = metrics.bar_h;
+const crumb_h = metrics.breadcrumb_h;
+const scrollbar_w = metrics.scrollbar_w;
+const pad = metrics.pad;
 
 pub const Options = struct {
     /// Project directory ("" = single-file mode).
@@ -120,6 +126,13 @@ const Doc = struct {
     }
 };
 
+/// Right-click menu: which surface it belongs to and where it popped up.
+const CtxMenu = struct {
+    x: i32,
+    y: i32,
+    surface: enum { editor, tree, problems, output },
+};
+
 const Row = struct {
     path: []const u8,
     name: []const u8,
@@ -196,6 +209,19 @@ pub const App = struct {
     split_panel: widgets.SplitState = .{},
     /// Last document position the pointer hovered (mouse-driven hover).
     hover_pos: ?Pos = null,
+    /// Sidebar header refresh button (hit box cached while drawing).
+    sidebar_refresh_hit: Rect = .{},
+    /// Status-bar segment hit boxes (filled while drawing, used by clicks).
+    status_hits: [12]Rect = [_]Rect{.{}} ** 12,
+    status_cmds: [12]?cmds.Command = [_]?cmds.Command{null} ** 12,
+    status_hit_count: usize = 0,
+    /// Right-click context menu (editor / explorer / problems).
+    ctx: ?CtxMenu = null,
+    ctx_state: widgets.MenuState = .{},
+    /// Horizontal scroll of the tab strip when tabs overflow.
+    tabs_scroll: i32 = 0,
+    /// Total width of all tabs (for scroll clamping), cached while drawing.
+    tabs_total_width: i32 = 0,
     last_click_ms: u64 = 0,
 
     // overlays
@@ -580,7 +606,7 @@ pub const App = struct {
             self.proj = null;
         }
         self.alloc.free(self.root);
-        self.root = try self.alloc.dupe(u8, root);
+        self.root = std.fs.cwd().realpathAlloc(self.alloc, root) catch try self.alloc.dupe(u8, root);
         self.proj = project_mod.Project.open(self.alloc, root) catch |e| {
             try self.setStatus("cannot open folder: {s}", .{@errorName(e)});
             return;
@@ -747,7 +773,25 @@ pub const App = struct {
                 self.mouse.pos = .{ .x = m.x, .y = m.y };
                 self.mouse.down = true;
                 self.mouse.click = true;
-                if (m.button == .right) self.mouse.right_click = true;
+                if (m.button == .right) {
+                    self.mouse.right_click = true;
+                    self.openContextMenu(m.x, m.y);
+                    return;
+                }
+                if (self.ctx != null) {
+                    // A left click outside the menu dismisses it.
+                    self.ctx = null;
+                }
+                if (self.layout().status.contains(m.x, m.y)) {
+                    var i: usize = 0;
+                    while (i < self.status_hit_count) : (i += 1) {
+                        if (self.status_hits[i].contains(m.x, m.y)) {
+                            if (self.status_cmds[i]) |cmd| _ = try self.runCommand(cmd);
+                            return;
+                        }
+                    }
+                    return;
+                }
                 if (self.docs.items.len > 0) {
                     self.hover_pos = null;
                     self.activeDoc().ed.clearHover();
@@ -1073,6 +1117,12 @@ pub const App = struct {
 
     fn handleWheel(self: *App, x: i32, y: i32, amount: i32) !void {
         const L = self.layout();
+        if (L.tabs.contains(x, y)) {
+            const max_scroll = @max(0, self.tabs_total_width - L.tabs.w);
+            self.tabs_scroll = std.math.clamp(self.tabs_scroll - amount * 24, 0, max_scroll);
+            self.frame_dirty = true;
+            return;
+        }
         if (self.sidebar_visible and L.sidebar.contains(x, y)) {
             self.tree_first = @max(0, self.tree_first - amount * 2);
             return;
@@ -1667,6 +1717,8 @@ pub const App = struct {
         full: Rect,
         menu: Rect,
         tabs: Rect,
+        /// Breadcrumb strip above the editor (path > symbol).
+        crumb: Rect,
         sidebar: Rect,
         editor: Rect,
         panel: Rect,
@@ -1681,11 +1733,13 @@ pub const App = struct {
         const panel_h: i32 = if (self.panel_visible) @min(self.panel_height, @divTrunc(body.h * 2, 3)) else 0;
         const side, const main_area = body.cutLeft(side_w);
         const panel_area, const main = main_area.cutBottom(panel_h);
-        const t, const ed = main.cutTop(tab_h);
+        const t, const after_tabs = main.cutTop(tab_h);
+        const crumb, const ed = after_tabs.cutTop(crumb_h);
         return .{
             .full = full,
             .menu = top,
             .tabs = t,
+            .crumb = crumb,
             .sidebar = side,
             .editor = ed,
             .panel = panel_area,
@@ -1738,7 +1792,16 @@ pub const App = struct {
             c.fill(L.sidebar, self.th.bg_panel);
             c.fill(head, self.th.bg_bar);
             const header_title = if (self.root.len > 0) std.fs.path.basename(self.root) else "EXPLORER";
-            c.textEllipsized(head.x + widgets.unit * 2, head.y + @divTrunc(head.h - c.textHeight(.{}), 2), header_title, self.th.text_dim, .{ .bold = true }, head.w - widgets.unit * 2);
+            c.textEllipsized(head.x + pad, metrics.textTop(head.y, head.h, c.textHeight(.{ .bold = true })), header_title, self.th.text_dim, .{ .bold = true }, head.w - 3 * pad);
+            // Refresh button (re-scans the project) + entry count, right aligned.
+            var cnt_buf: [24]u8 = undefined;
+            const cnt = std.fmt.bufPrint(&cnt_buf, "{d}", .{if (self.proj) |*p| p.files().len else 0}) catch "";
+            c.textRightVCenter(head, cnt, self.th.text_faint, .{});
+            const btn = Rect.init(head.right() - pad - c.textWidth(cnt, .{}) - 24, head.y + 3, 20, head.h - 6);
+            self.sidebar_refresh_hit = btn;
+            const hot = self.mouse.over(btn);
+            if (hot) c.fill(btn, self.th.bg_hover);
+            c.textCenter(btn, "R", if (hot) self.th.accent else self.th.text_faint, .{ .bold = true });
 
             var tree_rows = std.ArrayList(widgets.TreeRow).init(self.alloc);
             defer tree_rows.deinit();
@@ -1790,7 +1853,26 @@ pub const App = struct {
                     .icon = if (std.mem.endsWith(u8, d.buf.path, ".z")) self.th.syn_fn else self.th.syn_type,
                 }) catch break;
             }
-            const hit = widgets.tabStrip(c, L.tabs, tabs.items, self.active, self.th, &self.tab_state, self.mouse);
+            // Tabs can overflow: lay them out in a virtual strip shifted by
+            // `tabs_scroll`, clipped to the visible bar.
+            var view = L.tabs;
+            view.x -= self.tabs_scroll;
+            var lay = widgets.tabLayout(c, view, tabs.items);
+            const total: i32 = if (lay.count > 0) lay.rects[lay.count - 1].right() - view.x else 0;
+            const max_scroll = @max(0, total - L.tabs.w);
+            // Keep the active tab visible even when the strip overflows.
+            if (self.active < lay.count) {
+                const ar = lay.rects[self.active];
+                if (ar.right() > L.tabs.right()) self.tabs_scroll += ar.right() - L.tabs.right();
+                if (ar.x < L.tabs.x) self.tabs_scroll -= L.tabs.x - ar.x;
+            }
+            self.tabs_scroll = std.math.clamp(self.tabs_scroll, 0, max_scroll);
+            view.x = L.tabs.x - self.tabs_scroll;
+            lay = widgets.tabLayout(c, view, tabs.items);
+            c.pushClip(L.tabs);
+            const hit = widgets.tabStrip(c, view, tabs.items, self.active, self.th, &self.tab_state, self.mouse);
+            c.popClip();
+            self.tabs_total_width = total;
             if (hit.index >= 0) {
                 const idx: usize = @intCast(hit.index);
                 if (hit.close) pending_close_tab = idx else pending_select_tab = idx;
@@ -1799,6 +1881,9 @@ pub const App = struct {
             const rx = L.tabs.right() - 8;
             _ = rx;
         }
+
+        // ---- breadcrumbs --------------------------------------------------
+        if (!L.crumb.isEmpty()) self.drawBreadcrumbs(c, L.crumb);
 
         // ---- editor -------------------------------------------------------
         if (!L.editor.isEmpty()) {
@@ -1828,14 +1913,14 @@ pub const App = struct {
                 .{ .kind = .output, .label = "OUTPUT" },
             };
             for (panel_tabs) |pt| {
-                const w = c.textWidth(pt.label, .{ .bold = true }) + 28;
+                const w = c.textWidth(pt.label, .{ .bold = true }) + 2 * pad + 8;
                 const tr = Rect.init(tx, head.y, w, head.h);
                 const active = self.panel == pt.kind;
                 if (active) {
                     c.fill(tr, self.th.bg_panel);
                     c.fill(.init(tr.x, tr.bottom() - 2, tr.w, 2), self.th.accent);
                 }
-                c.textVCenter(.{ .x = tr.x + 14, .y = tr.y, .w = w, .h = tr.h }, pt.label, if (active) self.th.text else self.th.text_dim, .{ .bold = true });
+                c.textVCenter(.{ .x = tr.x + pad + 4, .y = tr.y, .w = w, .h = tr.h }, pt.label, if (active) self.th.text else self.th.text_dim, .{ .bold = true });
                 if (self.mouse.click and self.mouse.over(tr)) self.panel = pt.kind;
                 tx += w;
             }
@@ -1874,7 +1959,7 @@ pub const App = struct {
                     if (hit >= 0) pending_goto_problem = @intCast(hit);
                     self.drawScrollbar(c, sb, prow.items.len, @divTrunc(body.h, row_h), &self.problems_first, &self.problem_scroll);
                     if (prow.items.len == 0) {
-                        c.text(body.x + 8, body.y + 8, "No problems detected. Diagnostics come from the same checker as `z check`.", self.th.text_dim, .{});
+                        c.text(body.x + pad, metrics.textTop(body.y + pad, row_h, c.textHeight(.{})), "No problems detected. Diagnostics come from the same checker as `z check`.", self.th.text_dim, .{});
                     }
                 },
                 .output => {
@@ -1930,6 +2015,20 @@ pub const App = struct {
                 .{ .text = "Z " ++ version },
             };
             widgets.statusBar(c, L.status, left, &segs, self.th);
+            // Cache the segment rectangles so a click can act on them. Same
+            // helper as the drawing routine => no drift between pixels and hits.
+            const lay = widgets.statusBarLayout(c, L.status, &segs);
+            self.status_hit_count = lay.count;
+            var i: usize = 0;
+            while (i < lay.count and i < self.status_hits.len) : (i += 1) {
+                self.status_hits[i] = lay.segs[i];
+                self.status_cmds[i] = switch (i) {
+                    0, 1 => .toggle_problems, // error/warning counters
+                    4 => .toggle_theme, // theme name
+                    5 => .shortcut_help, // version -> shortcuts/about
+                    else => .about,
+                };
+            }
         }
 
         // ---- menu bar (drawn last so its dropdown covers the content) ------
@@ -1944,11 +2043,28 @@ pub const App = struct {
                 for (cmds.all()) |m| {
                     if (m.category != cat) continue;
                     if (n >= item_storage[mi].len) break;
+                    const d = self.activeDoc();
+                    const enabled = switch (m.cmd) {
+                        .undo => d.buf.canUndo(),
+                        .redo => d.buf.canRedo(),
+                        .save, .save_as, .close_tab => d.buf.dirty or d.buf.path.len == 0,
+                        .find_next, .find_prev => self.find_field.items().len > 0,
+                        .stop_task => self.task_status == .running,
+                        .reload_file => d.buf.path.len > 0,
+                        else => true,
+                    };
+                    const checked = switch (m.cmd) {
+                        .toggle_sidebar => self.sidebar_visible,
+                        .toggle_panel => self.panel_visible,
+                        else => false,
+                    };
                     item_storage[mi][n] = .{
                         .kind = .item,
                         .label = m.label,
                         .shortcut = m.key,
                         .command = @intFromEnum(m.cmd),
+                        .enabled = enabled,
+                        .checked = checked,
                     };
                     n += 1;
                 }
@@ -1963,6 +2079,9 @@ pub const App = struct {
 
         // ---- find bar -----------------------------------------------------
         if (self.find_open) self.drawFindBar(c, L.editor);
+
+        // ---- context menu -------------------------------------------------
+        if (self.ctx != null) self.drawContextMenu(c, L);
 
         // ---- overlays -----------------------------------------------------
         if (self.overlay != .none) self.drawOverlay(c, L);
@@ -1993,6 +2112,7 @@ pub const App = struct {
             if (idx < self.docs.items.len) {
                 self.active = idx;
                 self.analyzeActive(true);
+                self.revealActiveTab(c, L);
             }
         }
         if (pending_goto_problem) |idx| self.gotoProblem(idx) catch {};
@@ -2016,6 +2136,173 @@ pub const App = struct {
         if (st.drag_offset == null and !st.hover) st.first = first.*;
         widgets.scrollbarEx(c, track, visible, @intCast(total), self.th, st, self.mouse);
         if (st.first != first.*) first.* = @max(0, st.first);
+    }
+
+    fn openContextMenu(self: *App, x: i32, y: i32) void {
+        const L = self.layout();
+        const surface: @FieldType(CtxMenu, "surface") = if (self.sidebar_visible and L.sidebar.contains(x, y))
+            .tree
+        else if (self.panel_visible and L.panel.contains(x, y))
+            (if (self.panel == .problems) .problems else .output)
+        else if (L.editor.contains(x, y))
+            .editor
+        else
+            return;
+        self.ctx = .{ .x = x, .y = y, .surface = surface };
+        self.ctx_state.open = 0;
+        self.ctx_state.hover_item = -1;
+        self.frame_dirty = true;
+    }
+
+    /// Items for the current context menu, mapped onto command ids.
+    fn contextItems(self: *App, surface: @FieldType(CtxMenu, "surface"), buf: *[8]widgets.MenuItem) []widgets.MenuItem {
+        _ = self;
+        var n: usize = 0;
+        const add = struct {
+            fn f(items: []widgets.MenuItem, i: *usize, label: []const u8, key: []const u8, cmd: cmds.Command) void {
+                if (i.* >= items.len) return;
+                items[i.*] = .{ .label = label, .shortcut = key, .command = @intFromEnum(cmd) };
+                i.* += 1;
+            }
+        }.f;
+        switch (surface) {
+            .editor => {
+                add(buf, &n, "Cut", "Ctrl+X", .cut);
+                add(buf, &n, "Copy", "Ctrl+C", .copy);
+                add(buf, &n, "Paste", "Ctrl+V", .paste);
+                add(buf, &n, "Select All", "Ctrl+A", .select_all);
+                add(buf, &n, "Format Document", "Shift+Alt+F", .format_document);
+                add(buf, &n, "Go To Definition", "F12", .goto_definition);
+                add(buf, &n, "Find References", "Shift+F12", .find_references);
+                add(buf, &n, "Toggle Line Comment", "Ctrl+/", .toggle_comment);
+            },
+            .tree => {
+                add(buf, &n, "Open", "Enter", .open_file);
+                add(buf, &n, "Refresh Explorer", "", .reload_file);
+                add(buf, &n, "Search In Files", "Ctrl+Shift+F", .find_in_files);
+            },
+            .problems => {
+                add(buf, &n, "Go To Problem", "Enter", .toggle_problems);
+                add(buf, &n, "Clear Problems", "", .clear_output);
+            },
+            .output => {
+                add(buf, &n, "Clear Output", "", .clear_output);
+                add(buf, &n, "Stop Task", "Ctrl+Shift+X", .stop_task);
+            },
+        }
+        return buf[0..n];
+    }
+
+    fn drawContextMenu(self: *App, c: gfx.Canvas, L: Layout) void {
+        const ctx = self.ctx orelse return;
+        var storage: [8]widgets.MenuItem = [_]widgets.MenuItem{.{}} ** 8;
+        const items = self.contextItems(ctx.surface, &storage);
+        const hit = widgets.contextMenu(c, L.full, .{ .x = ctx.x, .y = ctx.y }, items, self.th, &self.ctx_state, self.mouse);
+        if (hit.command) |v| {
+            self.ctx = null;
+            _ = self.runCommand(@enumFromInt(v)) catch false;
+        } else if (hit.dismiss) {
+            self.ctx = null;
+        }
+    }
+
+    /// Keep the active tab inside the visible strip after a tab change.
+    fn revealActiveTab(self: *App, c: gfx.Canvas, L: Layout) void {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        var tabs = std.ArrayList(widgets.TabView).init(arena.allocator());
+        for (self.docs.items) |*d| {
+            tabs.append(.{ .title = d.name(), .dirty = d.buf.dirty }) catch return;
+        }
+        var view = L.tabs;
+        view.x -= self.tabs_scroll;
+        const lay = widgets.tabLayout(c, view, tabs.items);
+        if (self.active >= lay.count) return;
+        const r = lay.rects[self.active];
+        if (r.x < L.tabs.x) {
+            self.tabs_scroll = @max(0, self.tabs_scroll - (L.tabs.x - r.x));
+        } else if (r.right() > L.tabs.right()) {
+            self.tabs_scroll += r.right() - L.tabs.right();
+        }
+    }
+
+    /// Breadcrumbs: `dir / file.z > symbol` for the active document, using the
+    /// same 4px grid and baseline as every other bar.
+    fn drawBreadcrumbs(self: *App, c: gfx.Canvas, r: Rect) void {
+        c.fill(r, self.th.bg_panel);
+        c.hline(r.x, r.bottom() - 1, r.w, self.th.divider);
+        const d = self.activeDoc();
+
+        var parts: [8][]const u8 = undefined;
+        var n: usize = 0;
+        // Project-relative path segments.
+        var rel: []const u8 = d.buf.path;
+        if (self.root.len > 0 and std.mem.startsWith(u8, rel, self.root)) {
+            rel = std.mem.trimLeft(u8, rel[self.root.len..], "/\\");
+        }
+        var all: [16][]const u8 = undefined;
+        var total: usize = 0;
+        var it = std.mem.tokenizeAny(u8, rel, "/\\");
+        while (it.next()) |seg| {
+            if (total == all.len) break;
+            all[total] = seg;
+            total += 1;
+        }
+        if (total == 0) {
+            all[0] = d.name();
+            total = 1;
+        }
+        const max_segs: usize = 5;
+        if (total > max_segs) {
+            // Deep path: keep the tail and mark the elision.
+            parts[0] = "...";
+            n = 1;
+            var k = total - (max_segs - 1);
+            while (k < total) : (k += 1) {
+                parts[n] = all[k];
+                n += 1;
+            }
+        } else {
+            for (all[0..total]) |seg| {
+                parts[n] = seg;
+                n += 1;
+            }
+        }
+        // Symbol under the caret (nearest enclosing fn/type), if any.
+        var sym: ?lang.Symbol = null;
+        if (d.analysis()) |an| {
+            const cur = d.ed.cursor();
+            for (an.symbols) |sy| {
+                if (sy.line > cur.line) break;
+                switch (sy.kind) {
+                    .fn_, .struct_, .class_, .enum_, .interface_, .impl_, .method => sym = sy,
+                    else => {},
+                }
+            }
+        }
+
+        var x = r.x + pad;
+        const lh = c.textHeight(.{});
+        const ty = metrics.textTop(r.y, r.h, lh);
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            if (x > r.right() - pad) return;
+            const is_last = i == n - 1;
+            const w = c.textWidth(parts[i], .{});
+            c.textEllipsized(x, ty, parts[i], if (is_last) self.th.text else self.th.text_dim, .{}, r.right() - x - pad);
+            x += w + 2;
+            if (!is_last) {
+                c.text(x, ty, ">", self.th.text_faint, .{});
+                x += 8;
+            }
+        }
+        if (sym) |sy| {
+            c.text(x, ty, ">", self.th.text_faint, .{});
+            x += 8;
+            var buf: [128]u8 = undefined;
+            const label = std.fmt.bufPrint(&buf, "{s}  ({s})", .{ sy.name, @tagName(sy.kind) }) catch sy.name;
+            c.textEllipsized(x, ty, label, self.th.syn_fn, .{}, r.right() - x - pad);
+        }
     }
 
     /// Empty-document hint: the first thing a new user sees.
@@ -2054,7 +2341,7 @@ pub const App = struct {
         c.frame(bar, self.th.border_focus);
 
         const q = self.find_field.items();
-        const field_r = Rect.init(bar.x + 6, bar.y + 5, bar.w - 150, 20);
+        const field_r = Rect.init(bar.x + metrics.pad_sm + 2, bar.y + 5, bar.w - 170, 20);
         _ = widgets.textField(c, field_r, q, self.find_field.caret, self.th, .{ .focused = true, .placeholder = "Find" });
 
         // Buttons (drawn by hand; hits handled on click below).
@@ -2097,8 +2384,20 @@ pub const App = struct {
             }
         }
 
+        // Hit counter: "3 of 12" right after the input, aligned with the buttons.
+        {
+            const fs = self.activeDoc().ed.findState();
+            var nb: [48]u8 = undefined;
+            const label = if (fs.hits.items.len == 0)
+                "no results"
+            else
+                std.fmt.bufPrint(&nb, "{d} of {d}", .{ fs.active + 1, fs.hits.items.len }) catch "";
+            const lw = c.textWidth(label, .{});
+            c.text(bar.right() - 150 - lw - 8, metrics.textTop(bar.y + 5, 20, c.textHeight(.{})), label, if (fs.hits.items.len == 0) self.th.text_faint else self.th.text_dim, .{});
+        }
+
         if (self.find_replace_mode) {
-            const rr = Rect.init(bar.x + 6, bar.y + 30, bar.w - 150, 20);
+            const rr = Rect.init(bar.x + metrics.pad_sm + 2, bar.y + 30, bar.w - 170, 20);
             _ = widgets.textField(c, rr, self.replace_field.items(), self.replace_field.caret, self.th, .{ .focused = false, .placeholder = "Replace" });
         }
         _ = editor;

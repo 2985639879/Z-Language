@@ -1489,7 +1489,8 @@ pub const Editor = struct {
             self.gutter = gfx.Rect.init(area.x, area.y, gw, area.h);
             c.fill(self.gutter, th.bg_gutter);
             c.vline(self.gutter.right() - 1, area.y, area.h, th.border);
-            text_area = gfx.Rect.init(area.x + gw, area.y, area.w - gw, area.h);
+            // 6px breathing room between the gutter rule and the code.
+            text_area = gfx.Rect.init(area.x + gw + 6, area.y, area.w - gw - 6, area.h);
         }
         self.text_area = text_area;
         if (text_area.isEmpty()) return;
@@ -1541,7 +1542,7 @@ pub const Editor = struct {
                 const num = std.fmt.bufPrint(&nbuf, "{d}", .{line_no + 1}) catch "";
                 const nx = self.gutter.right() - 8 - self.runeW(num);
                 const is_cur = line_no == self.cursor().line;
-                c.text(nx, y + 2, num, if (is_cur) th.gutter_text_active else th.gutter_text, opt);
+                c.text(nx, y + @divTrunc(line_h - c.textHeight(opt), 2), num, if (is_cur) th.gutter_text_active else th.gutter_text, opt);
                 if (hasFoldAt(an, line_no)) {
                     drawFoldMarker(c, self.gutter.x + 3, y + 3, true, th.fold_marker);
                 }

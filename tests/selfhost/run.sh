@@ -1,0 +1,89 @@
+#!/bin/sh
+# M3-72 / 自举阶段 A 门禁：**Z 写的词法器**必须与参考实现（Zig 词法器）逐文件一致。
+#
+#   sh tests/selfhost/run.sh
+#
+# 判据：对 std/ + examples/ + tests/cases/ + tests/negative/ 的全部 .z 文件，
+#       `z lex`（参考）与 selfhost/lex.z（Z 版）输出的 `<path> toks=<n> errors=<n>` 完全相同。
+set -u
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd) || exit 2
+cd "$ROOT" || exit 2
+Z="$ROOT/zig-out/bin/z"
+if [ ! -x "$Z" ]; then
+    echo "selfhost tests: BLOCKED (zig-out/bin/z missing; run: zig build --prefix ./zig-out)"
+    exit 2
+fi
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/z-selfhost.XXXXXX") || exit 2
+cleanup() { rm -rf "$TMP"; }
+trap cleanup EXIT HUP INT TERM
+
+pass=0; fail=0
+ok() { pass=$((pass+1)); echo "ok   $1"; }
+bad() { fail=$((fail+1)); echo "FAIL $1"; shift; [ $# -ge 1 ] && printf '%s\n' "$*" | sed 's/^/     /' | tail -12; }
+
+# 1) 构建 Z 版词法器 CLI（用 Z 编译器编译 Z 代码）
+if "$Z" build selfhost/lex.z -o "$TMP/zlex" >"$TMP/build.log" 2>&1; then
+    ok "build selfhost/lex.z (Z-written lexer)"
+else
+    bad "build selfhost/lex.z" "$(cat "$TMP/build.log")"
+    echo; echo "selfhost tests: $pass passed, $fail failed"; exit 1
+fi
+
+# 2) 全量语料逐文件对齐
+FILES=$(ls std/*.z std/algorithms/*.z examples/*.z tests/cases/*.z tests/negative/*.z 2>/dev/null)
+COUNT=$(printf '%s\n' $FILES | wc -l)
+"$Z" lex $FILES >"$TMP/ref.txt" 2>&1
+"$TMP/zlex" $FILES >"$TMP/z.txt" 2>&1
+if cmp -s "$TMP/ref.txt" "$TMP/z.txt"; then
+    ok "lexer parity on $COUNT corpus files (toks + errors identical)"
+else
+    bad "lexer parity on corpus" "$(diff "$TMP/ref.txt" "$TMP/z.txt" | head -12)"
+fi
+
+# 3) 边界构造：嵌套块注释 / 未闭合字符串 / 未闭合注释 / \u{...} / 数字后缀 / 多字符运算符
+cat > "$TMP/edge1.z" <<'ZEOF'
+module main;
+/* outer /* inner */ still comment */
+fn f() -> i32 { let a: u64 = 1_000u64; let b = 0xFFu8; let c = 1.5e3; return a as i32; }
+ZEOF
+cat > "$TMP/edge2.z" <<'ZEOF'
+module main;
+fn g() -> i32 { let s = "unterminated
+    return 0;
+}
+ZEOF
+cat > "$TMP/edge3.z" <<'ZEOF'
+module main;
+/* never closed
+fn h() -> i32 { return 0; }
+ZEOF
+cat > "$TMP/edge4.z" <<'ZEOF'
+module main;
+fn i() -> i32 {
+    let u = "\u{4e2d}\u{1F600}";
+    let x = "\x41\x42";
+    let e = "\t\n\\\"";
+    return 0;
+}
+ZEOF
+cat > "$TMP/edge5.z" <<'ZEOF'
+module main;
+fn j(a: i32, b: i32) -> i32 {
+    if (a <= b and a != b) { return a << 2; }
+    let m = a >> 1; let n = a <<= 1; return m;
+}
+ZEOF
+for f in edge1 edge2 edge3 edge4 edge5; do
+    "$Z" lex "$TMP/$f.z" > "$TMP/r_$f.txt" 2>&1
+    "$TMP/zlex" "$TMP/$f.z" > "$TMP/z_$f.txt" 2>&1
+    if cmp -s "$TMP/r_$f.txt" "$TMP/z_$f.txt"; then
+        ok "edge case $f matches reference ($(cat "$TMP/r_$f.txt" | sed 's|.*/||'))"
+    else
+        bad "edge case $f" "$(diff "$TMP/r_$f.txt" "$TMP/z_$f.txt" | head -8)"
+    fi
+done
+
+echo
+echo "selfhost tests: $pass passed, $fail failed"
+[ "$fail" -eq 0 ] || exit 1
+exit 0
