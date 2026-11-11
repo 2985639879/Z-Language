@@ -1328,3 +1328,14 @@
   `add`/`x`、hover markdown、跳转定义、格式化编辑、**修好错误后诊断清空**、shutdown 返回 null）。
 - 限制（M4）：仅全量同步；无 workspace/symbol、documentSymbol、rename、codeAction、
   semanticTokens、signatureHelp、$/progress、$/cancelRequest、多根工作区；DAP 未实现。
+
+## 附 96：M3-71（2026-11-11）— 自举路线 + `z lex` 判据工具（RFC-0085）
+
+- 新增 `z lex <file...>`：用**参考（Zig）词法器**输出 `toks=<n> errors=<n>`（不计 newline 与注释），
+  作为「Z 重写词法器」的对齐判据。真实输出：`examples/hello.z toks=24 errors=0`、
+  `tests/cases/chars.z toks=148 errors=0`。
+- 新增 `docs/self-hosting.md`：盘点（编译器约 56k 行 Zig、后端调用 `zig cc`）、五阶段计划
+  （A 词法 / B 语法 / C 语义 / D1 Z 版 C 子集编译器+ELF / D2 直出机器码）、每阶段门禁与
+  Z 语言自身阻塞点。
+- **未完成（如实）**：`selfhost/lexer.z`（阶段 A）起步时撞到 Z 的借用粒度与 `mut` 参数问题，
+  未完成即删除，**不提交半成品**；自举尚未开始接线，主链路仍是 Zig 版编译器。

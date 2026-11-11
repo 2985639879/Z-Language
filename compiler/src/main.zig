@@ -26,6 +26,8 @@ const coverage = @import("coverage.zig");
 const edition_mod = @import("edition.zig");
 const self_mod = @import("self.zig");
 const lsp_cli = @import("lsp/main.zig");
+const lexer = @import("lexer.zig");
+const diag = @import("diag.zig");
 
 pub const version = "0.1.0";
 pub const edition = "z2026";
@@ -62,6 +64,7 @@ const usage_text =
     \\    coverage <report|clean>  coverage report (lcov) / clean data (M3-4)
     \\    pkg <cmd>             package manager (add/remove/update/list/verify/audit/sbom)
     \\    lsp [--root DIR]       Language Server Protocol server on stdio
+    \\    lex <file...>          token statistics (reference lexer; parity for selfhost/lexer.z)
     \\    ui <dump|emit-z> <file.zui>  inspect .zui compile-time transforms
     \\    version               print toolchain version info
     \\    help                  show this help
@@ -590,6 +593,35 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
             try stderr.print("z pkg: {s}\n", .{@errorName(e)});
             return 2;
         };
+    }
+
+    // `z lex <file...>` — token statistics from the reference (Zig) lexer. The self-hosted
+    // lexer in selfhost/lexer.z must report identical numbers (tests/selfhost/run.sh).
+    if (std.mem.eql(u8, cmd, "lex")) {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        var li: usize = 0;
+        while (li < rest.len) : (li += 1) {
+            const path = rest[li];
+            const src = std.fs.cwd().readFileAlloc(arena_state.allocator(), path, 64 * 1024 * 1024) catch {
+                try stdout.print("{s} toks=0 errors=1\n", .{path});
+                continue;
+            };
+            var bag = diag.DiagBag.init(arena_state.allocator());
+            const toks = lexer.tokenize(arena_state.allocator(), src, &bag) catch {
+                try stdout.print("{s} toks=0 errors={d}\n", .{ path, bag.error_count });
+                continue;
+            };
+            var n: usize = 0;
+            for (toks) |t| {
+                switch (t.tag) {
+                    .newline, .line_comment, .doc_comment, .block_comment, .eof => {},
+                    else => n += 1,
+                }
+            }
+            try stdout.print("{s} toks={d} errors={d}\n", .{ path, n, bag.error_count });
+        }
+        return 0;
     }
 
     if (std.mem.eql(u8, cmd, "lsp")) {
