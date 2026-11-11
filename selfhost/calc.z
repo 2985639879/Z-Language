@@ -28,6 +28,15 @@ fn main() -> i32 {
         }
         i += 1;
     }
+    // `if` 也交给控制流编译器
+    i = 0;
+    while (i + 2 <= @len(src)) {
+        if (src[i] == 105 and src[i + 1] == 102) {
+            has_while = true;
+            break;
+        }
+        i += 1;
+    }
     i = 0;
     while (i + 3 <= @len(src)) {
         if (src[i] == 108 and src[i + 1] == 101 and src[i + 2] == 116) {

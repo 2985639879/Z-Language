@@ -374,6 +374,11 @@ let i = 0; let s = 0; while (i < 5) { s = s + i; i = i + 1; } return s;|10
 let i = 1; let p = 1; while (i <= 5) { p = p * i; i = i + 1; } return p;|120
 let n = 10; let c = 0; while (n > 0) { n = n - 1; c = c + 2; } return c;|20
 let a = 0; while (a < 3) { a = a + 1; } return a * 7;|21
+let x = 7; let r = 0; if (x > 5) { r = 1; } return r;|1
+let x = 3; let r = 0; if (x > 5) { r = 1; } else { r = 9; } return r;|9
+let i = 0; let s = 0; while (i < 3) { let j = 0; while (j < 2) { s = s + 1; j = j + 1; } i = i + 1; } return s;|6
+let i = 0; let s = 0; while (i < 6) { if (i > 3) { s = s + 10; } else { s = s + 1; } i = i + 1; } return s;|24
+let n = 10; let s = 0; while (n > 0) { if (n > 5) { s = s + 2; } else { s = s + 3; } n = n - 1; } return s;|25
 FLOWS
     if [ -z "$wfail" ]; then
         ok "control flow (while/assignment/comparison): $wcount programs evaluate correctly"

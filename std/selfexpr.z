@@ -538,7 +538,7 @@ const K_GE: usize = 10;
 const K_EQ: usize = 11;
 const K_NE: usize = 12;
 
-/// 编译带控制流的小程序（变量 + 赋值 + 一层 while + return）。
+/// 编译带控制流的小程序（变量 + 赋值 + 可嵌套的 while/if-else + return）。
 pub fn compile_flow_exit(out_path: str, src: str) -> usize {
     var kinds = ce_zero_usize();
     var vals = ce_zero_i64();
@@ -547,7 +547,6 @@ pub fn compile_flow_exit(out_path: str, src: str) -> usize {
     var n: usize = 0;
     var var_off = ce_zero_usize();
     var var_len = ce_zero_usize();
-    var var_slot = ce_zero_usize();
     var nvars: usize = 0;
     var pos: usize = 0;
     var err: bool = false;
@@ -568,142 +567,21 @@ pub fn compile_flow_exit(out_path: str, src: str) -> usize {
     * (code + (c + 2)) = 0xec;
     * (code + (c + 3)) = 64;
     c += 4;
-    var done = false;
-    while (not err and not done) {
-        ce_skip_ws(src, &mut pos);
-        if (pos >= @len(src)) {
-            err = true;
-            break;
-        }
-        if (kw_at(src, pos, "let")) {
-            pos += 3;
-            let voff = cf_name_start(src, &mut pos, &mut err);
-            let vlen = pos - voff;
-            if (err) {
-                break;
-            }
-            ce_skip_ws(src, &mut pos);
-            if (ce_peek(src, pos) != 61) {
-                err = true;
-                break;
-            }
-            pos += 1;
-            let e = cf_expr(src, &mut pos, (&mut kinds[0]) as *mut usize, (&mut vals[0]) as *mut i64, (
-                &mut lhs[0]) as *mut usize, (&mut rhs[0]) as *mut usize, &mut n, &mut err, (&mut var_off
-                [0]) as *mut usize, (&mut var_len[0]) as *mut usize, &mut nvars);
-            if (err) {
-                break;
-            }
-            c = cg_node2(code, c, (&mut kinds[0]) as *mut usize, (&mut vals[0]) as *mut i64, (&mut lhs
-                [0]) as *mut usize, (&mut rhs[0]) as *mut usize, e);
-            let slot = nvars;
-            nvars += 1;
-            let p_vo = (&mut var_off[0]) as *mut usize;
-            let p_vl = (&mut var_len[0]) as *mut usize;
-            let p_vs = (&mut var_slot[0]) as *mut usize;
-            * (p_vo + slot) = voff;
-            * (p_vl + slot) = vlen;
-            * (p_vs + slot) = slot;
-            c = cg_store_slot(code, c, slot);
-            ce_skip_ws(src, &mut pos);
-            if (ce_peek(src, pos) == 59) {
-                pos += 1;
-            }
-            continue;
-        }
-        if (kw_at(src, pos, "while")) {
-            pos += 5;
-            ce_skip_ws(src, &mut pos);
-            if (ce_peek(src, pos) != 40) {
-                err = true;
-                break;
-            }
-            pos += 1;
-            let check_pos = c;
-            let cmp_node = cf_cond(src, &mut pos, (&mut kinds[0]) as *mut usize, (&mut vals[0])
-                as *mut i64, (&mut lhs[0]) as *mut usize, (&mut rhs[0]) as *mut usize, &mut n, &mut err, (
-                &mut var_off[0]) as *mut usize, (&mut var_len[0]) as *mut usize, &mut nvars);
-            if (err) {
-                break;
-            }
-            ce_skip_ws(src, &mut pos);
-            if (ce_peek(src, pos) != 41) {
-                err = true;
-                break;
-            }
-            pos += 1;
-            // 求左右操作数并 cmp
-            let p_k = (&mut kinds[0]) as *mut usize;
-            let p_v = (&mut vals[0]) as *mut i64;
-            let p_l = (&mut lhs[0]) as *mut usize;
-            let p_r = (&mut rhs[0]) as *mut usize;
-            c = cg_node2(code, c, p_k, p_v, p_l, p_r, *(p_l + cmp_node));
-            * (code + c) = 0x50; // push rax
-            c += 1;
-            c = cg_node2(code, c, p_k, p_v, p_l, p_r, *(p_r + cmp_node));
-            * (code + c) = 0x59; // pop rcx
-            c += 1;
-            * (code + c) = 0x39; // cmp ecx,eax
-            * (code + (c + 1)) = 0xc1;
-            c += 2;
-            // 反向条件跳转到循环结束（先占位）
-            let jpos = c;
-            * (code + c) = 0x0f;
-            * (code + (c + 1)) = cf_neg_jcc(*(p_k + cmp_node));
-            put32le(code, c + 2, 0);
-            c += 6;
-            // 循环体
-            ce_skip_ws(src, &mut pos);
-            if (ce_peek(src, pos) != 123) {
-                err = true;
-                break;
-            }
-            pos += 1;
-            var body_done = false;
-            while (not err and not body_done) {
-                ce_skip_ws(src, &mut pos);
-                if (pos >= @len(src)) {
-                    err = true;
-                    break;
-                }
-                if (ce_peek(src, pos) == 125) {
-                    pos += 1;
-                    body_done = true;
-                    break;
-                }
-                c = cf_stmt(code, c, src, &mut pos, p_k, p_v, p_l, p_r, &mut n, &mut err, (&mut var_off
-                    [0]) as *mut usize, (&mut var_len[0]) as *mut usize, &mut nvars);
-            }
-            if (err) {
-                break;
-            }
-            // 回边
-            * (code + c) = 0xe9;
-            put32le(code, c + 1, ((check_pos as i64) - ((c + 5) as i64)) as u32);
-            c += 5;
-            // 补丁：结束位置
-            put32le(code, jpos + 2, ((c as i64) - ((jpos + 6) as i64)) as u32);
-            continue;
-        }
-        if (kw_at(src, pos, "return")) {
-            pos += 6;
-            let e = cf_expr(src, &mut pos, (&mut kinds[0]) as *mut usize, (&mut vals[0]) as *mut i64, (
-                &mut lhs[0]) as *mut usize, (&mut rhs[0]) as *mut usize, &mut n, &mut err, (&mut var_off
-                [0]) as *mut usize, (&mut var_len[0]) as *mut usize, &mut nvars);
-            if (err) {
-                break;
-            }
-            c = cg_node2(code, c, (&mut kinds[0]) as *mut usize, (&mut vals[0]) as *mut i64, (&mut lhs
-                [0]) as *mut usize, (&mut rhs[0]) as *mut usize, e);
-            done = true;
-            break;
-        }
-        err = true;
-    }
-    if (err or not done) {
+    let p_k = (&mut kinds[0]) as *mut usize;
+    let p_v = (&mut vals[0]) as *mut i64;
+    let p_l = (&mut lhs[0]) as *mut usize;
+    let p_r = (&mut rhs[0]) as *mut usize;
+    let p_vo = (&mut var_off[0]) as *mut usize;
+    let p_vl = (&mut var_len[0]) as *mut usize;
+    var done_flags = cf_zero_u8();
+    let done: *mut u8 = (&mut done_flags[0]) as *mut u8;
+    c = cf_block(code, c, src, &mut pos, p_k, p_v, p_l, p_r, &mut n, &mut err, p_vo, p_vl, &mut nvars,
+        done, 0);
+    if (err or *(done) == 0) {
         @free(code_raw, 65536);
         return 0;
     }
+    // 退出序列
     * (code + c) = 0x89;
     * (code + (c + 1)) = 0xc7;
     c += 2;
@@ -716,6 +594,431 @@ pub fn compile_flow_exit(out_path: str, src: str) -> usize {
     let total = selfelf.wrap_code(out_path, code, c);
     @free(code_raw, 65536);
     return total;
+}
+
+fn cf_zero_u8() -> [256]u8 {
+    return [256]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+}
+
+/// 语句块：处理到 `}` 或文件结束。`done` 置 1 表示遇到了 `return`。
+fn cf_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64,
+    lhs: *mut usize, rhs: *mut usize, np: *mut usize, err: *mut bool, var_off: *mut usize, var_len:
+    *mut usize, nvars: *mut usize, done: *mut u8, depth: usize) -> usize {
+    var c = c0;
+    if (depth > 8) {
+        *err = true;
+        return c;
+    }
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        if (*pos >= @len(src)) {
+            return c;
+        }
+        if (ce_peek(src, *pos) == 125) {
+            // '}'
+            return c;
+        }
+        if (kw_at(src, *pos, "return")) {
+            *pos += 6;
+            let e = cf_expr(src, pos, kinds, vals, lhs, rhs, np, err, var_off, var_len, nvars);
+            if (*err) {
+                return c;
+            }
+            c = cg_node2(code, c, kinds, vals, lhs, rhs, e);
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 59) {
+                *pos += 1;
+            }
+            * done = 1;
+            return c;
+        }
+        if (kw_at(src, *pos, "while")) {
+            *pos += 5;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 40) {
+                *err = true;
+                return c;
+            }
+            * pos += 1;
+            let check_pos = c;
+            c = cf_emit_cond_jump(code, c, src, pos, kinds, vals, lhs, rhs, np, err, var_off,
+                var_len, nvars);
+            if (*err) {
+                return c;
+            }
+            let jpos = c - 6; // cf_emit_cond_jump 末尾写入的占位跳转位置
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 123) {
+                *err = true;
+                return c;
+            }
+            * pos += 1;
+            c = cf_block(code, c, src, pos, kinds, vals, lhs, rhs, np, err, var_off, var_len,
+                nvars, done, depth + 1);
+            if (*err) {
+                return c;
+            }
+            if (ce_peek(src, *pos) == 125) {
+                *pos += 1;
+            }
+            // 回边
+            * (code + c) = 0xe9;
+            put32le(code, c + 1, ((check_pos as i64) - ((c + 5) as i64)) as u32);
+            c += 5;
+            put32le(code, jpos + 2, ((c as i64) - ((jpos + 6) as i64)) as u32);
+            continue;
+        }
+        if (kw_at(src, *pos, "if")) {
+            *pos += 2;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 40) {
+                *err = true;
+                return c;
+            }
+            * pos += 1;
+            c = cf_emit_cond_jump(code, c, src, pos, kinds, vals, lhs, rhs, np, err, var_off,
+                var_len, nvars);
+            if (*err) {
+                return c;
+            }
+            let jelse = c - 6;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 123) {
+                *err = true;
+                return c;
+            }
+            * pos += 1;
+            c = cf_block(code, c, src, pos, kinds, vals, lhs, rhs, np, err, var_off, var_len,
+                nvars, done, depth + 1);
+            if (*err) {
+                return c;
+            }
+            if (ce_peek(src, *pos) == 125) {
+                *pos += 1;
+            }
+            ce_skip_ws(src, pos);
+            if (kw_at(src, *pos, "else")) {
+                *pos += 4;
+                // 跳过 then 分支
+                * (code + c) = 0xe9;
+                put32le(code, c + 1, 0);
+                let jend = c;
+                c += 5;
+                put32le(code, jelse + 2, ((c as i64) - ((jelse + 6) as i64)) as u32);
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) != 123) {
+                    *err = true;
+                    return c;
+                }
+                * pos += 1;
+                c = cf_block(code, c, src, pos, kinds, vals, lhs, rhs, np, err, var_off, var_len,
+                    nvars, done, depth + 1);
+                if (*err) {
+                    return c;
+                }
+                if (ce_peek(src, *pos) == 125) {
+                    *pos += 1;
+                }
+                put32le(code, jend + 1, ((c as i64) - ((jend + 5) as i64)) as u32);
+            } else {
+                put32le(code, jelse + 2, ((c as i64) - ((jelse + 6) as i64)) as u32);
+            }
+            continue;
+        }
+        let before = *pos;
+        c = cf_stmt(code, c, src, pos, kinds, vals, lhs, rhs, np, err, var_off, var_len, nvars);
+        if (*pos == before and not *err) {
+            *err = true; // 没有前进说明语法不认识，避免死循环
+        }
+    }
+    return c;
+}
+
+/// 生成「求条件 + cmp + 反向条件跳转（占位）」，返回新的代码偏移（跳转 6 字节在末尾）。
+fn cf_emit_cond_jump(code: *mut u8, c0: usize, src: str, pos: *mut usize, kinds: *mut usize,
+    vals: *mut i64, lhs: *mut usize, rhs: *mut usize, np: *mut usize, err: *mut bool, var_off: *mut usize,
+    var_len: *mut usize, nvars: *mut usize) -> usize {
+    var c = c0;
+    let cmp_node = cf_cond(src, pos, kinds, vals, lhs, rhs, np, err, var_off, var_len, nvars);
+    if (*err) {
+        return c;
+    }
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) != 41) {
+        *err = true;
+        return c;
+    }
+    * pos += 1;
+    c = cg_node2(code, c, kinds, vals, lhs, rhs, *(lhs + cmp_node));
+    * (code + c) = 0x50;
+    c += 1;
+    c = cg_node2(code, c, kinds, vals, lhs, rhs, *(rhs + cmp_node));
+    * (code + c) = 0x59;
+    c += 1;
+    * (code + c) = 0x39;
+    * (code + (c + 1)) = 0xc1;
+    c += 2;
+    * (code + c) = 0x0f;
+    * (code + (c + 1)) = cf_neg_jcc(*(kinds + cmp_node));
+    put32le(code, c + 2, 0);
+    return c + 6;
 }
 
 fn cf_neg_jcc(kind: usize) -> u8 {

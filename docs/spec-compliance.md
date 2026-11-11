@@ -1723,3 +1723,12 @@
   比较用 `cmp ecx,eax`，条件用 `jcc rel32`，回边用 `e9 rel32`，跳转目标占位后回填。
 - 门禁：`tests/selfhost` 第 14 项校验 4 个循环程序（10 / 120 / 20 / 21）；`tests/selfhost` **25/25**。
 - 边界（如实）：**一层** while（嵌套未实现），无 `if`、函数调用、字符串、类型检查；仅 x86_64 Linux。
+
+## 附 139：M3-114（2026-11-11）— 阶段 D1-6：`if/else` 与任意嵌套（RFC-0085）
+
+- 语句块编译改为递归 `cf_block`，`while` / `if-else` 任意嵌套（深度上限 8）；`if` 用反向条件跳转 +
+  `jmp` 两处占位回填。
+- 门禁：`tests/selfhost` 第 14 项由 4 个程序扩到 **9 个**（含 if/else、嵌套 while、while 内 if）；
+  `tests/selfhost` **25/25**。
+- 踩坑：`selfhost/calc.z` 的分派补丁**静默未命中**（`z fmt` 重排长行），导致 `if` 完全走错编译器；
+  另有 `*pos as i64` 的优先级陷阱（应为 `(*pos) as i64`）。
