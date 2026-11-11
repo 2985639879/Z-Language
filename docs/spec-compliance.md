@@ -1684,3 +1684,12 @@
 - 排障：首版把**形参名**当成函数名登记，导致调用点永不匹配（`E0202 9 23` 漏报）；改为登记函数名后对齐。
 - 新增负向用例 `tests/negative/E0202_call_arg_mismatch.z` → 负向套件 **76/76**；诊断门禁 **19 例**；
   精度 0 假阳性；`tests/selfhost` **18/18**。
+
+## 附 134：M3-109（2026-11-11）— 阶段 D1-1：Z 写的 ELF64 写出器（RFC-0085）
+
+- 新增 `std/selfelf.z`（ELF64 容器构造）+ `selfhost/elf.z`（CLI）：**不经过 `zig cc`** 产出
+  x86_64 Linux 静态可执行文件（ELF 头 + 单 `PT_LOAD` + 裸 syscall `_start`）。
+- 门禁：`tests/selfhost` 第 11 项构建该 ELF、`chmod +x`、**真的运行**并逐字节校验 stdout
+  （`hello from z elf`）；`tests/selfhost` **20/20**。
+- 边界（如实）：只产出固定消息 + `exit(0)`；平台仅 x86_64 Linux；PE/COFF 未实现；
+  `z build --cc=self` 尚不可用（代码生成仍缺）。

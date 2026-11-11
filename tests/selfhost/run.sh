@@ -247,6 +247,32 @@ else
     bad "build selfhost/diag.z" "$(cat "$TMP/diagbuild.log")"
 fi
 
+# 11) 阶段 D1 第一块：Z 写的 **ELF64 写出器**（不经过 `zig cc`）
+#     产出静态可执行文件并**真的运行**它，stdout 必须逐字节等于预期。
+if "$Z" build selfhost/elf.z -o "$TMP/zelf" >"$TMP/elfbuild.log" 2>&1; then
+    ok "build selfhost/elf.z (Z-written ELF64 writer)"
+    if "$TMP/zelf" "$TMP/z-elf-hello" >"$TMP/elfout.txt" 2>&1; then
+        if [ -f "$TMP/z-elf-hello" ]; then
+            chmod +x "$TMP/z-elf-hello" 2>/dev/null || true
+            if "$TMP/z-elf-hello" >"$TMP/elfrun.txt" 2>"$TMP/elfrun.err"; then
+                if [ "$(cat "$TMP/elfrun.txt")" = "hello from z elf" ]; then
+                    ok "Z-written ELF runs and prints the expected output (no zig cc involved)"
+                else
+                    bad "Z-written ELF output" "got: $(cat "$TMP/elfrun.txt")"
+                fi
+            else
+                bad "run Z-written ELF" "$(cat "$TMP/elfrun.err" 2>/dev/null)"
+            fi
+        else
+            bad "Z-written ELF file missing"
+        fi
+    else
+        bad "run selfhost/elf.z" "$(cat "$TMP/elfout.txt")"
+    fi
+else
+    bad "build selfhost/elf.z" "$(cat "$TMP/elfbuild.log")"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
