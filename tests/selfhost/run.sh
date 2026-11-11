@@ -284,6 +284,43 @@ else
     bad "build selfhost/elf.z" "$(cat "$TMP/elfbuild.log")"
 fi
 
+# 12) 阶段 D1-3：Z 写的**常量表达式编译器**（源码 → 表达式树 → x86-64 机器码 → ELF）
+#     程序退出码必须等于表达式结果 & 0xff。
+if "$Z" build selfhost/calc.z -o "$TMP/zcalc" >"$TMP/calcbuild.log" 2>&1; then
+    ok "build selfhost/calc.z (Z-written expression compiler)"
+    cfail=""
+    ccount=0
+    while IFS='|' read -r expr want; do
+        [ -z "$expr" ] && continue
+        ccount=$((ccount+1))
+        if "$TMP/zcalc" "$TMP/z-calc-bin" "$expr" >/dev/null 2>&1; then
+            chmod +x "$TMP/z-calc-bin" 2>/dev/null || true
+            "$TMP/z-calc-bin" >/dev/null 2>&1
+            got=$?
+            if [ "$got" != "$want" ]; then
+                cfail="$cfail {$expr: got=$got want=$want}"
+            fi
+        else
+            cfail="$cfail {$expr: compile-failed}"
+        fi
+    done <<'CASES'
+2*3+4|10
+7-2*3|1
+1+2+3+4|10
+(2+3)*4|20
+-5+9|4
+100-30-20|50
+2*3*4|24
+CASES
+    if [ -z "$cfail" ]; then
+        ok "constant-expression compiler: $ccount expressions evaluate correctly in the emitted ELF"
+    else
+        bad "constant-expression compiler" "$cfail"
+    fi
+else
+    bad "build selfhost/calc.z" "$(cat "$TMP/calcbuild.log")"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

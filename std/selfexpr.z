@@ -1,0 +1,692 @@
+#![unsafe]
+
+//! Z 自举阶段 D1 的第三块：**整数常量表达式 → x86-64 指令**。
+//!
+//! 这是一条完整的微型链路（不含类型检查）：源码文本 → 词法/语法 → 表达式树 → 机器码。
+//! 支持的语法：十进制整数、`+` `-` `*`、括号、一元负号；优先级与 Z 一致（`*` 高于 `+`/`-`）。
+//!
+//! 边界（如实）：只有整数常量表达式；没有变量、函数、控制流、类型。
+
+import std.selfelf;
+
+const K_NUM: usize = 1;
+const K_ADD: usize = 2;
+const K_SUB: usize = 3;
+const K_MUL: usize = 4;
+const K_NEG: usize = 5;
+
+const MAX_NODES: usize = 256;
+
+/// 解析 + 生成代码：把 `src` 里的常量表达式编译成「以结果为退出码」的 ELF。
+/// 成功返回写入字节数，失败返回 0。
+pub fn compile_expr_exit(out_path: str, src: str) -> usize {
+    var kinds = ce_zero_usize();
+    var vals = ce_zero_i64();
+    var lhs = ce_zero_usize();
+    var rhs = ce_zero_usize();
+    var n: usize = 0;
+    var pos: usize = 0;
+    var err: bool = false;
+    let root = ce_expr(src, &mut pos, (&mut kinds[0]) as *mut usize, (&mut vals[0]) as *mut i64, (
+        &mut lhs[0]) as *mut usize, (&mut rhs[0]) as *mut usize, &mut n, &mut err);
+    ce_skip_ws(src, &mut pos);
+    if (err or pos < @len(src)) {
+        return 0;
+    }
+    return selfelf.emit_expr_exit(out_path, (&mut kinds[0]) as *mut usize, (&mut vals[0]) as *mut i64, (
+        &mut lhs[0]) as *mut usize, (&mut rhs[0]) as *mut usize, root);
+}
+
+// --- 词法/语法 ---
+
+fn ce_skip_ws(src: str, pos: *mut usize) -> void {
+    var p = *pos;
+    while (p < @len(src)) {
+        let ch = src[p];
+        if (ch == 32 or ch == 9 or ch == 10 or ch == 13) {
+            p += 1;
+            continue;
+        }
+        break;
+    }
+    * pos = p;
+}
+
+fn ce_peek(src: str, pos: usize) -> u8 {
+    if (pos < @len(src)) {
+        return src[pos];
+    }
+    return 0;
+}
+
+fn ce_new_num(vals: *mut i64, kinds: *mut usize, lhs: *mut usize, rhs: *mut usize, np: *mut usize,
+    err: *mut bool, v: i64) -> usize {
+    let n = *np;
+    if (n >= MAX_NODES) {
+        *err = true;
+        return 0;
+    }
+    * (kinds + n) = K_NUM;
+    * (vals + n) = v;
+    * (lhs + n) = 0;
+    * (rhs + n) = 0;
+    * np = n + 1;
+    return n;
+}
+
+fn ce_new_bin(kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs: *mut usize, np: *mut usize,
+    err: *mut bool, kind: usize, l: usize, r: usize) -> usize {
+    let n = *np;
+    if (n >= MAX_NODES) {
+        *err = true;
+        return 0;
+    }
+    * (kinds + n) = kind;
+    * (vals + n) = 0;
+    * (lhs + n) = l;
+    * (rhs + n) = r;
+    * np = n + 1;
+    return n;
+}
+
+/// expr := mul (('+' | '-') mul)*
+fn ce_expr(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs: *mut usize,
+    np: *mut usize, err: *mut bool) -> usize {
+    var left = ce_mul(src, pos, kinds, vals, lhs, rhs, np, err);
+    while (true) {
+        ce_skip_ws(src, pos);
+        let ch = ce_peek(src, *pos);
+        if (ch == 43 or ch == 45) {
+            *pos += 1;
+            let right = ce_mul(src, pos, kinds, vals, lhs, rhs, np, err);
+            let kind = if (ch == 43) {
+                K_ADD
+            } else {
+                K_SUB
+            };
+            left = ce_new_bin(kinds, vals, lhs, rhs, np, err, kind, left, right);
+            continue;
+        }
+        break;
+    }
+    return left;
+}
+
+/// mul := unary ('*' unary)*
+fn ce_mul(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs: *mut usize,
+    np: *mut usize, err: *mut bool) -> usize {
+    var left = ce_unary(src, pos, kinds, vals, lhs, rhs, np, err);
+    while (true) {
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 42) {
+            *pos += 1;
+            let right = ce_unary(src, pos, kinds, vals, lhs, rhs, np, err);
+            left = ce_new_bin(kinds, vals, lhs, rhs, np, err, K_MUL, left, right);
+            continue;
+        }
+        break;
+    }
+    return left;
+}
+
+/// unary := '-' unary | primary
+fn ce_unary(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs:
+    *mut usize, np: *mut usize, err: *mut bool) -> usize {
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) == 45) {
+        *pos += 1;
+        let inner = ce_unary(src, pos, kinds, vals, lhs, rhs, np, err);
+        return ce_new_bin(kinds, vals, lhs, rhs, np, err, K_NEG, inner, 0);
+    }
+    return ce_primary(src, pos, kinds, vals, lhs, rhs, np, err);
+}
+
+/// primary := number | '(' expr ')'
+fn ce_primary(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs
+    : *mut usize, np: *mut usize, err: *mut bool) -> usize {
+    ce_skip_ws(src, pos);
+    let ch = ce_peek(src, *pos);
+    if (ch == 40) {
+        *pos += 1;
+        let inner = ce_expr(src, pos, kinds, vals, lhs, rhs, np, err);
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 41) {
+            *pos += 1;
+        } else {
+            *err = true;
+        }
+        return inner;
+    }
+    if (ch < 48 or ch > 57) {
+        *err = true;
+        return 0;
+    }
+    var v: i64 = 0;
+    while (ce_peek(src, *pos) >= 48 and ce_peek(src, *pos) <= 57) {
+        v = (v * 10) + ((ce_peek(src, *pos) - 48) as i64);
+        * pos += 1;
+    }
+    return ce_new_num(vals, kinds, lhs, rhs, np, err, v);
+}
+
+fn ce_zero_usize() -> [256]usize {
+    return [256]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+}
+
+fn ce_zero_i64() -> [256]i64 {
+    return [256]i64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+}

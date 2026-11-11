@@ -74,6 +74,107 @@ pub fn emit_hello_elf(out_path: str, msg: str) -> usize {
 }
 
 // ---------------------------------------------------------------------------
+// D1-3：整数常量表达式树 → 指令（K_NUM=1 K_ADD=2 K_SUB=3 K_MUL=4 K_NEG=5）
+// ---------------------------------------------------------------------------
+
+const EK_NUM: usize = 1;
+const EK_ADD: usize = 2;
+const EK_SUB: usize = 3;
+const EK_MUL: usize = 4;
+const EK_NEG: usize = 5;
+
+/// 把表达式树编译成「以结果低 8 位为退出码」的 ELF。成功返回写入字节数。
+pub fn emit_expr_exit(out_path: str, kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs: *mut usize,
+    root: usize) -> usize {
+    var code_raw = @alloc(8192) catch |e| {
+        return 0;
+    };
+    let code: *mut u8 = code_raw as *mut u8;
+    var c: usize = 0;
+    c = emit_node(code, c, kinds, vals, lhs, rhs, root);
+    // 结果在 eax：mov edi, eax / mov eax, 60 / syscall
+    * (code + c) = 0x89;
+    * (code + (c + 1)) = 0xc7;
+    c += 2;
+    c = emit_mov_eax(code, c, 60);
+    c = emit_syscall(code, c);
+    let clen = c;
+    let ehdr_size: usize = 64;
+    let phdr_size: usize = 56;
+    let code_off: usize = ehdr_size + phdr_size;
+    let base_vaddr: u64 = 0x400000;
+    let total: usize = code_off + clen;
+    var buf_raw = @alloc(total + 16) catch |e| {
+        @free(code_raw, 8192);
+        return 0;
+    };
+    let buf: *mut u8 = buf_raw as *mut u8;
+    var i: usize = 0;
+    while (i < total + 16) {
+        *(buf + i) = 0;
+        i += 1;
+    }
+    write_ehdr(buf, ehdr_size, phdr_size, base_vaddr, code_off, total);
+    write_phdr(buf, ehdr_size, phdr_size, base_vaddr, total);
+    var k: usize = 0;
+    while (k < clen) {
+        *(buf + code_off + k) = *(code + k);
+        k += 1;
+    }
+    fs.fs_write_file(out_path, buf, total) catch |e| {
+        @free(buf_raw, total + 16);
+        @free(code_raw, 8192);
+        return 0;
+    };
+    @free(buf_raw, total + 16);
+    @free(code_raw, 8192);
+    return total;
+}
+
+fn emit_node(code: *mut u8, c0: usize, kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs:
+    *mut usize, node: usize) -> usize {
+    let kind = *(kinds + node);
+    if (kind == EK_NUM) {
+        let v = *(vals + node);
+        return emit_mov_eax(code, c0, (v & 0xffffffff) as u32);
+    }
+    if (kind == EK_NEG) {
+        var c = emit_node(code, c0, kinds, vals, lhs, rhs, *(lhs + node));
+        // neg eax
+        * (code + c) = 0xf7;
+        * (code + (c + 1)) = 0xd8;
+        return c + 2;
+    }
+    // 二元：左 → push rax → 右 → pop rcx → op
+    var c2 = emit_node(code, c0, kinds, vals, lhs, rhs, *(lhs + node));
+    * (code + c2) = 0x50; // push rax
+    c2 += 1;
+    c2 = emit_node(code, c2, kinds, vals, lhs, rhs, *(rhs + node));
+    * (code + c2) = 0x59; // pop rcx
+    c2 += 1;
+    if (kind == EK_ADD) {
+        *(code + c2) = 0x01; // add eax, ecx
+        * (code + (c2 + 1)) = 0xc8;
+        return c2 + 2;
+    }
+    if (kind == EK_SUB) {
+        // 栈上 rcx 是**左**操作数、eax 是**右**操作数：先 sub ecx, eax 再 mov eax, ecx
+        *(code + c2) = 0x29; // sub ecx, eax
+        * (code + (c2 + 1)) = 0xc1;
+        * (code + (c2 + 2)) = 0x89; // mov eax, ecx
+        * (code + (c2 + 3)) = 0xc8;
+        return c2 + 4;
+    }
+    if (kind == EK_MUL) {
+        *(code + c2) = 0x0f; // imul eax, ecx
+        * (code + (c2 + 1)) = 0xaf;
+        * (code + (c2 + 2)) = 0xc1;
+        return c2 + 3;
+    }
+    return c2;
+}
+
+// ---------------------------------------------------------------------------
 // 指令编码（x86-64）
 // ---------------------------------------------------------------------------
 

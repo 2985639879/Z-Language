@@ -1,0 +1,28 @@
+module main;
+
+// 阶段 D1 CLI：把整数常量表达式编译成可执行文件（Z 写的前端 + ELF 指令发射，不含 zig cc）。
+//
+//   ./z run selfhost/calc.z <out-path> "<expr>"      # 程序退出码 = 表达式结果 & 0xff
+
+import std.io;
+import std.process;
+import std.selfexpr;
+
+fn main() -> i32 {
+    if (process.proc_argc() < 3) {
+        io.eprintln("usage: calc <out-path> \"<expr>\"");
+        return 2;
+    }
+    let out = process.proc_arg(1);
+    let src = process.proc_arg(2);
+    let n = selfexpr.compile_expr_exit(out, src);
+    if (n == 0) {
+        io.eprintln("calc: bad expression");
+        return 2;
+    }
+    io.print("wrote ");
+    io.print_int(n as i64);
+    io.print(" bytes to ");
+    io.println(out);
+    return 0;
+}

@@ -1700,3 +1700,11 @@
   emit_syscall/emit_xor_edi_edi` 拼装代码，`emit_prog(path, msg, exit_code)` 按参数生成。
 - 门禁新增第二组参数校验（自定义消息 + 退出码 7，`$?` 必须为 7）；`tests/selfhost` **21/21**。
 - 边界（如实）：程序形状仍只有「write + exit」；AST→指令的代码生成未开始；仅 x86_64 Linux。
+
+## 附 136：M3-111（2026-11-11）— 阶段 D1-3：Z 写的常量表达式编译器（RFC-0085）
+
+- 新增 `std/selfexpr.z`（表达式 → 树）+ `std/selfelf.z::emit_expr_exit`（树 → x86-64 指令）
+  + `selfhost/calc.z`（CLI）：**源码 → 表达式树 → 机器码 → ELF**，全程 Z，无 C 编译器参与。
+- 门禁：`tests/selfhost` 第 12 项用 7 个表达式校验「退出码 = 结果」全部通过；`tests/selfhost` **23/23**。
+- 排障：减法操作数顺序错（右-左 → 255），修为 `sub ecx,eax` + `mov eax,ecx`。
+- 边界（如实）：仅整数常量表达式（无变量/函数/控制流/类型检查），结果经退出码返回；仅 x86_64 Linux。
