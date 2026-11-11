@@ -156,6 +156,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_immutable_assign(toks, n, base, lets, lv[0], vars_, lv[1]);
     @free(vars_raw, 4096 * 16);
     @free(lets_raw, 4096 * 16);
+    // --- 声明类型与字面量种类不相容
+    count += sc_scan_literal_mismatch(toks, n, base);
     // --- 未知字段：`let x = Type{...}` 后 `x.field` 中 field 不是 Type 的成员
     count += sc_scan_unknown_field(toks, n, base);
     // --- 函数体内：非 block-like 语句必须以 `;` 结束（下一行前），否则在下一个 token 上报 E0104
@@ -580,6 +582,117 @@ fn sc_scan_unknown_field(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) ->
         i += 1;
     }
     return count;
+}
+
+/// 原始类型的种类：1 整数 2 浮点 3 布尔 4 字符 5 字符串 0 非原始/未知
+fn sc_prim_kind(name: str) -> usize {
+    if (text.eql(name, "str")) {
+        return 5;
+    }
+    if (text.eql(name, "bool")) {
+        return 3;
+    }
+    if (text.eql(name, "char") or text.eql(name, "u8c")) {
+        return 4;
+    }
+    if (text.eql(name, "f32") or text.eql(name, "f64")) {
+        return 2;
+    }
+    if (text.eql(name, "i8") or text.eql(name, "i16") or text.eql(name, "i32") or text.eql(name,
+        "i64") or text.eql(name, "u8") or text.eql(name, "u16") or text.eql(name, "u32") or text.eql(
+        name, "u64") or text.eql(name, "usize") or text.eql(name, "isize")) {
+        return 1;
+    }
+    return 0;
+}
+
+/// 字面量的种类（同上编号）。
+fn sc_lit_kind(t: usize) -> usize {
+    if (t == selflex.tag_id("int_lit")) {
+        return 1;
+    }
+    if (t == selflex.tag_id("float_lit")) {
+        return 2;
+    }
+    if (t == selflex.tag_id("kw_true") or t == selflex.tag_id("kw_false")) {
+        return 3;
+    }
+    if (t == selflex.tag_id("char_lit")) {
+        return 4;
+    }
+    if (t == selflex.tag_id("string_lit")) {
+        return 5;
+    }
+    return 0;
+}
+
+/// `let x: <原始类型> = <字面量>` 且两者种类不相容 → E0202（报在字面量上）。
+fn sc_scan_literal_mismatch(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_let") or t.tag == selflex.tag_id("kw_var")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                var c = k + 1;
+                while (c < n and sc_is_trivia(sc_tk(toks, c).tag)) {
+                    c += 1;
+                }
+                if (c < n and sc_tk(toks, c).tag == selflex.tag_id("colon")) {
+                    var ty = c + 1;
+                    while (ty < n and sc_is_trivia(sc_tk(toks, ty).tag)) {
+                        ty += 1;
+                    }
+                    if (ty < n and sc_tk(toks, ty).tag == selflex.tag_id("ident")) {
+                        let kind_decl = sc_prim_kind(sc_name_at(src_base, sc_tk(toks, ty)));
+                        var eq = ty + 1;
+                        while (eq < n and sc_tk(toks, eq).tag != selflex.tag_id("eq") and sc_tk(
+                            toks, eq).tag != selflex.tag_id("semicolon")) {
+                            eq += 1;
+                        }
+                        if (kind_decl != 0 and eq < n and sc_tk(toks, eq).tag == selflex.tag_id(
+                            "eq")) {
+                            var v = eq + 1;
+                            while (v < n and sc_is_trivia(sc_tk(toks, v).tag)) {
+                                v += 1;
+                            }
+                            if (v < n) {
+                                let kind_lit = sc_lit_kind(sc_tk(toks, v).tag);
+                                if (kind_lit != 0 and sc_kinds_clash(kind_decl, kind_lit)) {
+                                    let vt = sc_tk(toks, v);
+                                    sc_report("E0202", vt.line, vt.col);
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+/// 只判定**明确不相容**的搭配，避免误报。
+fn sc_kinds_clash(decl: usize, lit: usize) -> bool {
+    if (decl == 5) {
+        return lit != 5; // str 只能配字符串
+    }
+    if (decl == 3) {
+        return lit != 3; // bool 只能配 true/false
+    }
+    if (decl == 4) {
+        return lit != 4; // char 只能配字符字面量
+    }
+    if (decl == 1 or decl == 2) {
+        return lit == 3 or lit == 4 or lit == 5; // 数值类型不能配 bool/char/str
+    }
+    return false;
 }
 
 fn sc_is_stmt_start(t: usize) -> bool {
