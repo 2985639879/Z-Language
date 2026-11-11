@@ -105,7 +105,6 @@ pub fn main() void {
     std.process.exit(code);
 }
 
-
 /// Compact "shape" of an AST type reference, used by `z ast` (self-hosting parity oracle).
 fn shapeOfType(alloc: std.mem.Allocator, t: *const ast.TypeRef) ![]const u8 {
     return switch (t.*) {
@@ -152,10 +151,9 @@ fn countItems(file: *const ast.File, tag: std.meta.Tag(ast.Item)) usize {
 
 fn dumpAstFile(alloc: std.mem.Allocator, writer: anytype, path: []const u8, file: *const ast.File) !void {
     try writer.print("{s} module={s} unsafe={d} imports={d} fns={d} structs={d} enums={d} consts={d} ifaces={d} impls={d} errsets={d}\n", .{
-        path,  file.module,  @as(u8, if (file.is_unsafe) 1 else 0), file.imports.len,
-        countItems(file, .fn_decl), countItems(file, .struct_decl), countItems(file, .enum_decl),
-        countItems(file, .const_decl), countItems(file, .interface_decl), countItems(file, .impl_decl),
-        countItems(file, .error_set_decl),
+        path,                              file.module,                    @as(u8, if (file.is_unsafe) 1 else 0), file.imports.len,
+        countItems(file, .fn_decl),        countItems(file, .struct_decl), countItems(file, .enum_decl),          countItems(file, .const_decl),
+        countItems(file, .interface_decl), countItems(file, .impl_decl),   countItems(file, .error_set_decl),
     });
     for (file.imports) |im| {
         try writer.print("{s} import {s} as {s}\n", .{ path, im.module, im.alias orelse "-" });
@@ -243,7 +241,7 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                     return 2;
                 }
                 if (!isKnownTarget(rest[ci])) {
-                    try stderr.print("z check: unknown target '{s}' (known: x86_64-linux-musl, x86_64-linux-gnu, aarch64-linux-musl)\n", .{rest[ci]});
+                    try stderr.print("z check: unknown target '{s}' (known: x86_64-linux-musl, x86_64-linux-gnu, aarch64-linux-musl, x86_64-windows-gnu)\n", .{rest[ci]});
                     return 2;
                 }
                 check_target = rest[ci];
@@ -345,7 +343,7 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                     return 2;
                 }
                 if (!isKnownTarget(rest[i])) {
-                    try stderr.print("z build: unknown target '{s}' (known: x86_64-linux-musl, x86_64-linux-gnu, aarch64-linux-musl)\n", .{rest[i]});
+                    try stderr.print("z build: unknown target '{s}' (known: x86_64-linux-musl, x86_64-linux-gnu, aarch64-linux-musl, x86_64-windows-gnu)\n", .{rest[i]});
                     return 2;
                 }
                 opts.target = rest[i];
@@ -894,7 +892,7 @@ fn readGitCommit(alloc: std.mem.Allocator) ![]const u8 {
 }
 
 /// §7.4.2: known target triples for the platform-check matrix (`z check --target`).
-const known_targets = [_][]const u8{ "x86_64-linux-musl", "x86_64-linux-gnu", "aarch64-linux-musl" };
+const known_targets = [_][]const u8{ "x86_64-linux-musl", "x86_64-linux-gnu", "aarch64-linux-musl", "x86_64-windows-gnu" };
 
 fn isKnownTarget(t: []const u8) bool {
     for (known_targets) |k| {
@@ -1336,6 +1334,18 @@ fn cmdNew(alloc: std.mem.Allocator, name: []const u8, stdout: anytype, stderr: a
     try std.fs.cwd().writeFile(.{ .sub_path = try std.fmt.allocPrint(alloc, "{s}/src/main.z", .{name}), .data = main_z });
     try stdout.print("created project '{s}'\n", .{name});
     return 0;
+}
+
+test "z check --json emits parseable diagnostics" {
+    var buf = std.ArrayList(u8).init(std.testing.allocator);
+    defer buf.deinit();
+    const clean = try pipeline.checkJson(std.testing.allocator, "tests/negative/E0301_assign_to_let.z", &buf);
+    try std.testing.expect(!clean);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, buf.items, .{});
+    defer parsed.deinit();
+    const diags = parsed.value.object.get("diagnostics").?.array;
+    try std.testing.expect(diags.items.len >= 1);
+    try std.testing.expectEqualStrings("E0301", diags.items[0].object.get("code").?.string);
 }
 
 test "version constants" {

@@ -1,4 +1,4 @@
-# 文档总索引（M3-75）
+# 文档总索引（M3-76）
 
 > 所有文档以**真实实现状态**为准；未实现/未达标项在对应文档显式标注，不夸大。
 
@@ -20,6 +20,7 @@
 | [`m1-report.md`](m1-report.md) | 交付报告：每轮验证命令与真实输出（M1→M2-27） |
 | [`ide.md`](ide.md) | **`zide` 官方 IDE 用户手册**：构建/CLI/功能/快捷键/配置/无窗口验证/已知限制/源码地图 |
 | [`ide-architecture.md`](ide-architecture.md) | IDE 架构与模块契约（分层、Canvas 抽象、各模块公开 API、Windows/离屏双后端） |
+| [`ide-in-z.md`](ide-in-z.md) | **用 Z 重写 IDE 的现状与计划**：三条阻塞链（Windows 目标/运行时/语言服务）、阶段 M4-1..5 与验收、已落地前置件（`z check --json`、Win32 FFI 探针） |
 | [`ide-windows-checklist.md`](ide-windows-checklist.md) | Windows 手工冒烟清单（W1–W14 + 已知限制 L1–L9 + 缺陷报告模板） |
 | [`diagnostics.md`](diagnostics.md) | 诊断码目录（E01–E09、L0xxx）+ 约定 + 负向覆盖说明 |
 | [`language-abi.md`](language-abi.md) | 值表示、vtable 布局（含泛型 interface 实例）、运行时 extern API/错误码段 |

@@ -1,0 +1,60 @@
+#![unsafe]
+
+// Windows 窗口示例（M3-76）：用 Z 直接开一个 Win32 窗口、GDI 绘制、跑消息循环。
+//
+//   ./z build examples/win_gui.z -o win_gui.exe --target x86_64-windows-gnu
+//
+// 说明：窗口后端由运行时的 `zrt_ui_*` 契约提供（Linux 上是 headless/X11，
+// Windows 上是真实 Win32 + GDI）。本示例只用契约 API，因此同一份 Z 源码
+// 既能交叉编译成 .exe，也能在 Linux 上 headless 跑通。
+
+import std.gui;
+import std.io;
+
+fn main() -> i32 {
+    let ui = gui.zrt_ui_open(640, 400, "Z on Windows");
+    if (gui.zrt_ui_error() != 0) {
+        io.println("ui open failed");
+        return 1;
+    }
+    gui.zrt_ui_clear(ui, 0x00101828);
+    gui.zrt_ui_fill_rect(ui, 20, 20, 600, 60, 0x00204060);
+    gui.zrt_ui_draw_text(ui, 32, 40, "Hello from Z!", 0x00FFFFFF, 2);
+    gui.zrt_ui_present(ui);
+    var frames: i32 = 0;
+    var running = true;
+    while (running and frames < 600) {
+        var ev: [20]u8 = [20]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        let kind = gui.zrt_ui_poll_raw(ui, (&mut ev[0]) as *mut u8);
+        if (kind > 0) {
+            if (ev[0] == 3) {
+                running = false;
+            }
+        }
+        frames += 1;
+    }
+    gui.zrt_ui_close(ui);
+    io.println("window closed");
+    return 0;
+}

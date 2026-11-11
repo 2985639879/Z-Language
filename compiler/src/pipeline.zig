@@ -779,7 +779,18 @@ fn ccBaseArgs(
     try args.append("-std=c11");
     // RFC-0009: the v1 structured-concurrency runtime uses POSIX pthreads.
     // musl supports `-static -pthread`, so binaries stay self-contained.
-    try args.append("-pthread");
+    // M3-76: Windows GUI programs link the Win32 user/GDI libraries.
+    if (target) |t| {
+        if (std.mem.indexOf(u8, t, "windows") != null) {
+            try args.append("-luser32");
+            try args.append("-lgdi32");
+            try args.append("-lkernel32");
+        }
+    }
+    // RFC-0009: POSIX threads only; the Windows runtime does not need them.
+    if (target == null or std.mem.indexOf(u8, target.?, "windows") == null) {
+        try args.append("-pthread");
+    }
     switch (optimize) {
         .Debug => {
             try args.append("-O0");
@@ -820,7 +831,13 @@ fn runtimeObjArgs(
 ) ![][]const u8 {
     var args = try ccBaseArgs(alloc, zig, optimize, runtime_dir, link_mode, target, debug_info);
     try args.append("-c");
-    try args.append(try std.fmt.allocPrint(alloc, "{s}/zrt.c", .{runtime_dir}));
+    // M3-76: the POSIX runtime does not build for Windows (pthread/unistd/arpa),
+    // so Windows targets use the Win32 subset runtime instead.
+    var rt_name: []const u8 = "zrt.c";
+    if (target) |t| {
+        if (std.mem.indexOf(u8, t, "windows") != null) rt_name = "zrt_win.c";
+    }
+    try args.append(try std.fmt.allocPrint(alloc, "{s}/{s}", .{ runtime_dir, rt_name }));
     try args.append("-o");
     try args.append(obj_path);
     return args.items;

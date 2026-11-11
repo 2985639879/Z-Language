@@ -79,6 +79,18 @@
 - [x] 面包屑、状态栏可点分段、右键上下文菜单、菜单勾选/禁用态、查找命中计数、标签溢出滚动
 - [ ] M4：断点调试（DAP）、LSP 客户端接入、真 PTY（ConPTY/openpty）、二级子菜单、Linux/macOS 原生窗口
 
+## M4-IDE — 用 Z 语言重写 `zide`（规划，前置件已落地）
+
+计划与验收见 [`docs/ide-in-z.md`](docs/ide-in-z.md)。依赖顺序不可跳：
+
+- [x] **前置件 1**：`z check --json`（结构化诊断，外部编辑器/IDE 的标准通道）+ 单测
+- [x] **前置件 2**：`examples/win32_probe.z`（Win32/GDI `extern fn` 声明通过前端，证明语言侧可行）
+- [ ] **M4-1 Windows 运行时**：`zrt.c` 拆平台层，`zrt_win32.c` 实现内存/文件/线程/时间/panic，网络并发在 Windows 下桩化
+- [ ] **M4-2 Windows 目标**：`pipeline` 支持 `x86_64-windows-gnu`，`z build --target ...` 产出自包含 exe
+- [ ] **M4-3 Z 版窗口层**：`std/gui` + `zrt_ui_win32.c`（CreateWindowExW + GDI + 消息泵）
+- [ ] **M4-4 Z 版 IDE 外壳**：移植 `ide/src/` 的度量/布局/面板/编辑器到 Z，语言服务走 `z check --json` / `z lsp`
+- [ ] **M4-5 切换**：`zide` 默认由 Z 源码构建，Zig 版转为 legacy 或移除
+
 ## M4 — 生态与开发工具
 - [ ] LSP/DAP（IDE 的调试器部分）、REPL、增量编译、热重载、profiler、覆盖率/mock/并行测试/fuzz/diff_test
 - [ ] `z fix/doc/self`、edition 迁移、多 edition 并存

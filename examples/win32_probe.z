@@ -1,0 +1,51 @@
+//! Win32 FFI 探针：证明 Z 能声明并类型检查 Windows API（M4 目标的前置验证）。
+//!
+//! 这个文件目前**只做类型检查**（`z check examples/win32_probe.z`）：Z 的
+//! 平台目标里还没有 Windows，`z build` 会拒绝 `--target x86_64-windows-gnu`。
+//! 一旦 runtime/ 完成 Windows 移植（见 docs/ide-in-z.md），同一批声明就可以
+//! 直接链接 user32/gdi32，作为 Z 版 IDE 的窗口层。
+//!
+//! 语法要点：`extern fn` 声明、`str` 映射到 `const char*`、
+//! `*mut u8` 作为不透明句柄（HWND/HDC 之类）。
+
+module win32probe;
+
+import std.io;
+
+/// 窗口消息处理回调（WNDPROC）。
+extern fn DefWindowProcW(hwnd: *mut u8, msg: u32, wparam: usize, lparam: isize) -> isize;
+extern fn RegisterClassExW(cls: *mut u8) -> u16;
+extern fn CreateWindowExW(ex_style: u32, cls: str, title: str, style: u32, x: i32, y: i32, w:
+    i32, h: i32, parent: *mut u8, menu: *mut u8, inst: *mut u8, param: *mut u8) -> *mut u8;
+extern fn ShowWindow(hwnd: *mut u8, cmd: i32) -> i32;
+extern fn GetMessageW(msg: *mut u8, hwnd: *mut u8, min: u32, max: u32) -> i32;
+extern fn TranslateMessage(msg: *mut u8) -> i32;
+extern fn DispatchMessageW(msg: *mut u8) -> isize;
+extern fn PostQuitMessage(code: i32) -> void;
+extern fn MessageBoxW(hwnd: *mut u8, text: str, caption: str, flags: u32) -> i32;
+
+// GDI：Z 版 IDE 的绘制层（与现在 Zig 版 zide 的 GDI 后端同一套 API）。
+extern fn GetDC(hwnd: *mut u8) -> *mut u8;
+extern fn ReleaseDC(hwnd: *mut u8, dc: *mut u8) -> i32;
+extern fn TextOutW(dc: *mut u8, x: i32, y: i32, text: str, len: i32) -> i32;
+extern fn FillRect(dc: *mut u8, rect: *mut u8, brush: *mut u8) -> i32;
+extern fn CreateFontW(height: i32, width: i32, esc: i32, orient: i32, weight: i32, italic: u32,
+    underline: u32, strike: u32, charset: u32, out_prec: u32, clip_prec: u32, quality: u32, pitch:
+    u32, face: str) -> *mut u8;
+
+/// 这些常量与 Zig 版 win32.zig 保持一致。
+fn ws_overlapped_window() -> u32 {
+    return 0x00CF0000;
+}
+
+fn sw_show() -> i32 {
+    return 5;
+}
+
+fn main() -> !void {
+    // 只打印，不做任何 Win32 调用；本文件的目的是"声明能过前端"。
+    io.println("z win32 ffi probe: declarations type-check");
+    let style: i32 = sw_show();
+    io.println("SW_SHOW = 5");
+    io.println("WS_OVERLAPPEDWINDOW declared");
+}
