@@ -21,6 +21,7 @@ const editor_mod = @import("editor.zig");
 const lang = @import("langsrv").lang;
 const project_mod = @import("project.zig");
 const tasks_mod = @import("tasks.zig");
+const terminal_mod = @import("terminal.zig");
 
 const Buffer = buffer_mod.Buffer;
 const Pos = buffer_mod.Pos;
@@ -60,7 +61,7 @@ pub const Options = struct {
 
 const Focus = enum { editor, explorer, panel, find };
 
-const PanelKind = enum { problems, output };
+const PanelKind = enum { problems, output, terminal };
 
 const Overlay = enum { none, palette, quick_open, goto_line, symbols, find_in_files, shortcuts, about, confirm_quit };
 
@@ -247,6 +248,11 @@ pub const App = struct {
     toast_kind: widgets.ToastKind = .info,
     toast_until: u64 = 0,
 
+    // terminal (piped shell)
+    term: ?terminal_mod.Terminal = null,
+    term_input: Field = undefined,
+    term_started: bool = false,
+
     // tasks
     runner: ?tasks_mod.Runner = null,
     task_status: tasks_mod.TaskStatus = .idle,
@@ -294,6 +300,7 @@ pub const App = struct {
             .confirm_msg = std.ArrayList(u8).init(alloc),
             .find_field = Field.init(alloc),
             .replace_field = Field.init(alloc),
+            .term_input = Field.init(alloc),
             .problems = std.ArrayList(Problem).init(alloc),
             .problems_arena = std.heap.ArenaAllocator.init(alloc),
             .output = std.ArrayList(u8).init(alloc),
@@ -341,6 +348,7 @@ pub const App = struct {
         self.self_exe = std.fs.selfExePathAlloc(alloc) catch try alloc.dupe(u8, "zide");
         self.tool_exe = toolPathNear(alloc, self.self_exe) catch try alloc.dupe(u8, "z");
         self.runner = tasks_mod.Runner.init(alloc, if (self.root.len > 0) self.root else ".", self.tool_exe);
+        self.term = terminal_mod.Terminal.init(alloc, if (self.root.len > 0) self.root else ".") catch null;
         self.updateTitle();
         self.frame_dirty = true;
         return self;
@@ -373,6 +381,8 @@ pub const App = struct {
         self.confirm_msg.deinit();
         self.find_field.deinit();
         self.replace_field.deinit();
+        self.term_input.deinit();
+        if (self.term) |*t| t.deinit();
         self.title_buf.deinit();
         self.alloc.free(self.root);
         self.settings.deinit(self.alloc);
@@ -842,6 +852,8 @@ pub const App = struct {
                     const d = self.activeDoc();
                     try d.ed.insertText(&d.buf, t);
                     self.onDocChanged();
+                } else if (self.focus == .panel and self.panel == .terminal) {
+                    try self.term_input.insert(t);
                 }
             },
             .wheel => |w| try self.handleWheel(w.x, w.y, w.amount),
@@ -871,6 +883,9 @@ pub const App = struct {
                     try self.showToast(.err, "task failed - see Problems", .{});
                 }
             }
+        }
+        if (self.term) |*term| {
+            if (term.poll()) self.frame_dirty = true;
         }
         if (self.toast.items.len > 0 and t > self.toast_until) self.toast.clearRetainingCapacity();
         self.frame_dirty = true;
@@ -944,6 +959,12 @@ pub const App = struct {
                 const n = std.unicode.utf8Encode(c.ch, &buf) catch return;
                 try self.find_field.insert(buf[0..n]);
                 self.applyFindQuery();
+            },
+            .panel => {
+                if (self.panel != .terminal) return;
+                var buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(c.ch, &buf) catch return;
+                try self.term_input.insert(buf[0..n]);
             },
             else => {},
         }
@@ -1093,6 +1114,23 @@ pub const App = struct {
                 .down => self.output_first += 1,
                 .page_up => self.output_first = @max(0, self.output_first - 12),
                 .page_down => self.output_first += 12,
+                else => {},
+            },
+            .terminal => switch (k.key) {
+                .enter => self.submitTerminal(),
+                .backspace => self.term_input.backspace(),
+                .del => self.term_input.delete(),
+                .left => if (self.term_input.caret > 0) {
+                    self.term_input.caret -= 1;
+                },
+                .right => if (self.term_input.caret < self.term_input.items().len) {
+                    self.term_input.caret += 1;
+                },
+                .up => self.output_first = @max(0, self.output_first - 1),
+                .down => self.output_first += 1,
+                .page_up => self.output_first = @max(0, self.output_first - 12),
+                .page_down => self.output_first += 12,
+                .esc => self.focus = .editor,
                 else => {},
             },
         }
@@ -1530,6 +1568,17 @@ pub const App = struct {
                 try self.applyEditorAction(act);
             },
             .format_document => self.formatDoc(self.active),
+            .toggle_fold, .fold_all, .unfold_all => {
+                const d = self.activeDoc();
+                d.ed.refreshFolds(d.analysis());
+                switch (cmd) {
+                    .toggle_fold => _ = d.ed.toggleFold(d.ed.cursor().line),
+                    .fold_all => d.ed.foldAll(),
+                    .unfold_all => d.ed.unfoldAll(),
+                    else => {},
+                }
+                self.frame_dirty = true;
+            },
             .format_all => for (self.docs.items, 0..) |*d, i| {
                 if (std.mem.endsWith(u8, d.buf.path, ".z") or std.mem.endsWith(u8, d.buf.path, ".zui")) self.formatDoc(i);
             },
@@ -1566,6 +1615,17 @@ pub const App = struct {
             .toggle_problems => {
                 self.panel = .problems;
                 self.panel_visible = true;
+            },
+            .toggle_terminal => {
+                if (self.panel_visible and self.panel == .terminal) {
+                    self.panel_visible = false;
+                } else {
+                    self.panel = .terminal;
+                    self.panel_visible = true;
+                    self.focus = .panel;
+                    const need_start = if (self.term) |*t| !t.running() else true;
+                    if (!self.term_started or need_start) self.startTerminalShell();
+                }
             },
             .toggle_theme => {
                 const next = if (std.mem.eql(u8, self.settings.theme, "dark")) "light" else "dark";
@@ -1911,6 +1971,7 @@ pub const App = struct {
             const panel_tabs = [_]struct { kind: PanelKind, label: []const u8 }{
                 .{ .kind = .problems, .label = "PROBLEMS" },
                 .{ .kind = .output, .label = "OUTPUT" },
+                .{ .kind = .terminal, .label = "TERMINAL" },
             };
             for (panel_tabs) |pt| {
                 const w = c.textWidth(pt.label, .{ .bold = true }) + 2 * pad + 8;
@@ -1921,7 +1982,14 @@ pub const App = struct {
                     c.fill(.init(tr.x, tr.bottom() - 2, tr.w, 2), self.th.accent);
                 }
                 c.textVCenter(.{ .x = tr.x + pad + 4, .y = tr.y, .w = w, .h = tr.h }, pt.label, if (active) self.th.text else self.th.text_dim, .{ .bold = true });
-                if (self.mouse.click and self.mouse.over(tr)) self.panel = pt.kind;
+                if (self.mouse.click and self.mouse.over(tr)) {
+                    self.panel = pt.kind;
+                    if (pt.kind == .terminal) {
+                        self.focus = .panel;
+                        const need_start = if (self.term) |*t| !t.running() else true;
+                        if (!self.term_started or need_start) self.startTerminalShell();
+                    }
+                }
                 tx += w;
             }
             var summary_buf: [96]u8 = undefined;
@@ -1961,6 +2029,9 @@ pub const App = struct {
                     if (prow.items.len == 0) {
                         c.text(body.x + pad, metrics.textTop(body.y + pad, row_h, c.textHeight(.{})), "No problems detected. Diagnostics come from the same checker as `z check`.", self.th.text_dim, .{});
                     }
+                },
+                .terminal => {
+                    self.drawTerminal(c, body);
                 },
                 .output => {
                     // The task runner owns the subprocess log; the app's own
@@ -2124,6 +2195,62 @@ pub const App = struct {
     }
 
     /// Draw a scrollbar for one list and write back a drag/click the user made.
+    /// Terminal panel: scrollback + a single input line at the bottom.
+    fn drawTerminal(self: *App, c: gfx.Canvas, body: Rect) void {
+        const input_h: i32 = row_h + 4;
+        // cutBottom returns {strip, rest}: the input line is the strip.
+        const in_row, const out = body.cutBottom(input_h);
+        if (self.term) |*t| {
+            const raw = t.output();
+            self.output_lines.clearRetainingCapacity();
+            var it = std.mem.splitScalar(u8, raw, '\n');
+            while (it.next()) |ln| self.output_lines.append(ln) catch break;
+            if (self.output_lines.items.len == 0) {
+                self.output_lines.append("Piped shell (no PTY). Press Ctrl+` or click here, type a command, Enter to run.") catch {};
+            }
+            const rows = @max(1, @divTrunc(out.h, row_h));
+            const total: i32 = @intCast(self.output_lines.items.len);
+            if (self.output_first >= total - rows - 1) self.output_first = @max(0, total - rows);
+            self.output_scroll.first = self.output_first;
+            const sb, const content = out.cutRight(scrollbar_w);
+            widgets.outputView(c, content, self.output_lines.items, self.th, &self.output_scroll);
+            self.output_first = self.output_scroll.first;
+            self.drawScrollbar(c, sb, self.output_lines.items.len, rows, &self.output_first, &self.output_scroll);
+        }
+
+        c.fill(in_row, self.th.bg_widget);
+        c.hline(in_row.x, in_row.y, in_row.w, self.th.divider);
+        const prompt = "$ ";
+        c.text(in_row.x + pad, metrics.textTop(in_row.y, in_row.h, c.textHeight(.{})), prompt, self.th.ok, .{ .bold = true });
+        const pw = c.textWidth(prompt, .{ .bold = true });
+        const field = Rect.init(in_row.x + pad + pw, in_row.y + 2, in_row.w - 2 * pad - pw, in_row.h - 4);
+        _ = widgets.textField(c, field, self.term_input.items(), self.term_input.caret, self.th, .{
+            .focused = self.focus == .panel and self.panel == .terminal,
+            .placeholder = "type a command and press Enter",
+        });
+    }
+
+    /// Send the current terminal input line to the shell.
+    fn submitTerminal(self: *App) void {
+        const line = self.term_input.items();
+        if (self.term) |*t| {
+            t.sendLine(line);
+            if (!t.running() and std.mem.trim(u8, line, " ").len > 0) self.startTerminalShell();
+        }
+        self.term_input.set("") catch {};
+        self.panel = .terminal;
+        self.panel_visible = true;
+        self.frame_dirty = true;
+    }
+
+    fn startTerminalShell(self: *App) void {
+        if (self.term) |*t| {
+            t.start(null) catch return;
+            self.term_started = true;
+            self.frame_dirty = true;
+        }
+    }
+
     fn drawScrollbar(
         self: *App,
         c: gfx.Canvas,

@@ -1356,7 +1356,17 @@
 
 - `std/selflex.z` 新增 `dump_tokens`/`token_count`：输出 `<tag> <line> <col> <offset> <len>` 的
   完整 token 流（关键字/运算符/字面量/注释/newline 的精确 tag），与 `z lex --tokens` 同格式。
-- 证据：`tests/selfhost` → **9/9**：**109 个语料文件、644,626 行 token 流逐 token 完全一致**
+- 证据：`tests/selfhost` → **9/9**：**109 个语料文件、644,625 行 token 流逐 token 完全一致**
   （tag 名 + line/col/offset/len）；额外发现并修掉**第四个真实差异**——参考实现的 `col`
   按 **UTF-8 码点**计（不是字节），含中文注释的文件列号才对齐。
 - 现状（如实）：仍无 Z 版 AST/parser/checker/后端；主链路与 `zig cc` 依赖不变。
+
+## 附 99：M3-74（2026-11-11）— 自举阶段 B2 判据工具 `z ast`（RFC-0085）
+
+- 新增 `z ast <file...>`：用**参考实现**（`compiler/src/parser.zig` + `ast.zig`）打印顶层声明 dump
+  （module/unsafe/各类声明计数 + import/fn/struct/enum/const 的细节，类型用递归 shape：
+  `named:`/`ptr:`/`array:`/`slice:`/`optional:`/`errorunion:`/`func/`/`errorset:`）。
+  Z 版 parser 完成后按同一格式 diff 即构成阶段 B2 门禁。
+- **修掉两个真实 off-by-one**：`z lex --tokens` 与 `z ast` 从错误参数下标开始，**静默跳过第一个文件**
+  （两侧都跳过使对比假相等）；修正后重验：109 文件 / **644,625 行** token 流逐 token 一致。
+- 状态（如实）：Z 版 parser/AST **尚未实现**；主链路与 `zig cc` 依赖不变。

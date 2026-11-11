@@ -20,7 +20,7 @@
 | 阶段 | 内容 | 规模估计 | 门禁 |
 |---|---|---|---|
 | A ✅ | Z 写的词法器 | 约 380 行 Z（`std/selflex.z`） | 180 语料文件 + 5 边界构造逐文件一致（`tests/selfhost` 7/7） |
-| B1 ✅ | Z 写的**完整 token 流** | 约 330 行 Z（在 `std/selflex.z` 内） | 109 文件 / 644,626 行 token 流逐 token 一致（含 UTF-8 列宽） |
+| B1 ✅ | Z 写的**完整 token 流** | 约 330 行 Z（在 `std/selflex.z` 内） | 109 文件 / 644,625 行 token 流逐 token 一致（含 UTF-8 列宽） |
 | B2 | Z 写的 parser → 同构 AST | ~6k 行 Z | AST 与 Zig 版逐节点对比一致 |
 | C | Z 写的 checker | ~20k 行 Z | `tests/negative` 71 例诊断码/行列全一致 + `tests/cases` 全绿 |
 | D1 | Z 写的 C 子集编译器 + ELF 写出（去掉 `zig cc`） | ~8–12k 行 Z | `--cc=self` 下 run.sh/tls13/benchmarks 全绿 |

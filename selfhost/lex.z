@@ -13,7 +13,9 @@ import std.selflex;
 fn main() -> i32 {
     let toks_mode = process.proc_arg(1);
     var base: usize = 1;
-    if (toks_mode[0] == 45 and toks_mode[1] == 45) {
+    var want_tokens = false;
+    if (@len(toks_mode) >= 2 and toks_mode[0] == 45 and toks_mode[1] == 45) {
+        want_tokens = true;
         base = 2;
     }
     var idx: usize = base;
@@ -26,7 +28,7 @@ fn main() -> i32 {
             idx += 1;
             continue;
         };
-        if (base == 2) {
+        if (want_tokens) {
             // --tokens：与 `z lex --tokens` 同格式
             io.print(path);
             io.print(" tokens=");

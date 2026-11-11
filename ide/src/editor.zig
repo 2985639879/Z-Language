@@ -173,6 +173,8 @@ const Span = struct {
 /// Per-line horizontal shift produced by a line-level edit.
 const Delta = struct { line: u32, delta: i32 };
 
+const FoldSpan = struct { start: u32, end: u32 };
+
 const EditPlan = struct {
     edits: std.ArrayList(Edit),
     cursors: std.ArrayList(Cursor),
@@ -206,6 +208,10 @@ pub const Editor = struct {
     hover: Hover = .{},
     focused: bool = true,
     dragging: bool = false,
+    /// Fold ranges from the language service (refreshed on every draw).
+    fold_spans: std.ArrayList(FoldSpan) = undefined,
+    /// Fold *start* lines the user collapsed.
+    folded: std.ArrayList(u32) = undefined,
     /// Geometry of the last `draw` call (needed for mouse mapping / paging).
     area: gfx.Rect = gfx.Rect.init(0, 0, 0, 0),
     gutter: gfx.Rect = gfx.Rect.init(0, 0, 0, 0),
@@ -226,6 +232,8 @@ pub const Editor = struct {
             .cursors = std.ArrayList(Cursor).init(alloc),
             .find = FindState.init(alloc),
             .span_scratch = std.ArrayList(Span).init(alloc),
+            .fold_spans = std.ArrayList(FoldSpan).init(alloc),
+            .folded = std.ArrayList(u32).init(alloc),
         };
         errdefer self.deinit();
         try self.cursors.append(.{ .head = .{}, .anchor = null });
@@ -237,6 +245,8 @@ pub const Editor = struct {
         self.cursors.deinit();
         self.find.deinit();
         self.span_scratch.deinit();
+        self.fold_spans.deinit();
+        self.folded.deinit();
         self.* = undefined;
     }
 
@@ -244,6 +254,104 @@ pub const Editor = struct {
         const s = self.opts.font_scale;
         self.char_w = font.advance(s, false);
         self.line_h = font.glyphHeight(s) + @as(i32, s) + 2;
+    }
+
+    /// Is `line` the start of a foldable region?
+    pub fn isFoldStart(self: *const Editor, line: u32) bool {
+        for (self.fold_spans.items) |sp| {
+            if (sp.start == line) return true;
+        }
+        return false;
+    }
+
+    pub fn isFolded(self: *const Editor, line: u32) bool {
+        for (self.folded.items) |l| {
+            if (l == line) return true;
+        }
+        return false;
+    }
+
+    /// Hidden because an enclosing fold (started earlier) is collapsed.
+    fn hidden(self: *const Editor, line: u32) bool {
+        for (self.fold_spans.items) |sp| {
+            if (line > sp.start and line <= sp.end and self.isFolded(sp.start)) return true;
+        }
+        return false;
+    }
+
+    /// Fold range that starts at `line`, if any.
+    pub fn foldEndAt(self: *const Editor, line: u32) ?u32 {
+        for (self.fold_spans.items) |sp| {
+            if (sp.start == line) return sp.end;
+        }
+        return null;
+    }
+
+    /// Import foldable ranges from the language service (idempotent).
+    pub fn refreshFolds(self: *Editor, an: ?*const lang.Analysis) void {
+        self.fold_spans.clearRetainingCapacity();
+        if (an) |analysis| {
+            for (analysis.folds) |f| {
+                if (f.end_line > f.start_line) {
+                    self.fold_spans.append(.{ .start = f.start_line, .end = f.end_line }) catch break;
+                }
+            }
+        }
+    }
+
+    /// Collapse/expand the region starting at `line`. Returns true on change.
+    pub fn toggleFold(self: *Editor, line: u32) bool {
+        if (!self.isFoldStart(line)) return false;
+        for (self.folded.items, 0..) |l, i| {
+            if (l == line) {
+                _ = self.folded.orderedRemove(i);
+                // Move the caret out of a region that just became visible.
+                return true;
+            }
+        }
+        self.folded.append(line) catch return false;
+        // Any caret inside the collapsed region jumps to its header line.
+        for (self.cursors.items) |*cur| {
+            if (cur.head.line > line) cur.head = .{ .line = line, .col = 0 };
+            if (cur.anchor) |a| {
+                if (a.line > line) cur.anchor = .{ .line = line, .col = 0 };
+            }
+        }
+        return true;
+    }
+
+    pub fn foldAll(self: *Editor) void {
+        self.folded.clearRetainingCapacity();
+        for (self.fold_spans.items) |sp| self.folded.append(sp.start) catch {};
+    }
+
+    pub fn unfoldAll(self: *Editor) void {
+        self.folded.clearRetainingCapacity();
+    }
+
+    pub fn foldsCollapsed(self: *const Editor) usize {
+        return self.folded.items.len;
+    }
+
+    /// Next document line that is actually drawn when moving down from `line`.
+    fn nextVisible(self: *const Editor, buf: *const Buffer, line: u32) u32 {
+        const total = buf.lineCount();
+        var l = line;
+        while (l + 1 < total) {
+            l += 1;
+            if (!self.hidden(l)) return l;
+        }
+        return line;
+    }
+
+    /// Previous drawn line when moving up from `line`.
+    fn prevVisible(self: *const Editor, line: u32) u32 {
+        var l = line;
+        while (l > 0) {
+            l -= 1;
+            if (!self.hidden(l)) return l;
+        }
+        return line;
     }
 
     pub fn setOptions(self: *Editor, opts: Options) void {
@@ -443,7 +551,13 @@ pub const Editor = struct {
         var row = @divFloor(y - self.text_area.y, self.line_h);
         if (row < 0) row = 0;
         const total: i32 = @intCast(buf.lineCount());
-        var ln = self.view.first_line + row;
+        var ln: i32 = self.view.first_line;
+        var seen: i32 = 0;
+        while (seen < row) : (seen += 1) {
+            const nxt = self.nextVisible(buf, @intCast(ln));
+            if (nxt == @as(u32, @intCast(ln))) break;
+            ln = @intCast(nxt);
+        }
         ln = std.math.clamp(ln, 0, total - 1);
         const line = buf.line(@intCast(ln));
         const rel = x - (self.text_area.x - self.view.hscroll);
@@ -1180,6 +1294,24 @@ pub const Editor = struct {
                     _ = try self.toggleComment(buf);
                     return .changed;
                 },
+                '[', ']' => {
+                    // Ctrl+[ / Ctrl+] : fold / unfold the block at the caret.
+                    const line = self.cursor().line;
+                    if (self.isFolded(line)) {
+                        _ = self.toggleFold(line);
+                    } else if (self.isFoldStart(line)) {
+                        _ = self.toggleFold(line);
+                    } else {
+                        // Not on a header: collapse the enclosing fold if any.
+                        for (self.fold_spans.items) |sp| {
+                            if (line > sp.start and line <= sp.end) {
+                                _ = self.toggleFold(sp.start);
+                                break;
+                            }
+                        }
+                    }
+                    return .none;
+                },
                 else => return .none,
             }
         }
@@ -1366,7 +1498,20 @@ pub const Editor = struct {
         const goal = self.goal_col.?;
         const total: i32 = @intCast(buf.lineCount());
         for (self.cursors.items) |*c| {
-            var ln: i32 = @as(i32, @intCast(c.head.line)) + delta;
+            var ln: i32 = @intCast(c.head.line);
+            if (delta != 0) {
+                var step: i32 = 0;
+                const dir: i32 = if (delta > 0) 1 else -1;
+                const want: i32 = if (delta < 0) -delta else delta;
+                while (step < want) : (step += 1) {
+                    const moved = if (dir > 0)
+                        self.nextVisible(buf, @intCast(ln))
+                    else
+                        self.prevVisible(@intCast(ln));
+                    if (moved == @as(u32, @intCast(ln))) break;
+                    ln = @intCast(moved);
+                }
+            }
             ln = std.math.clamp(ln, 0, total - 1);
             const col = @min(goal, buf.lineLen(@intCast(ln)));
             if (extend) {
@@ -1424,6 +1569,23 @@ pub const Editor = struct {
     }
 
     fn onMouseDown(self: *Editor, buf: *const Buffer, m: platform.MouseEvent) void {
+        // Clicking the fold marker in the gutter toggles that region.
+        if (!self.gutter.isEmpty() and self.gutter.contains(m.x, m.y)) {
+            const row = @divFloor(m.y - self.text_area.y, self.line_h);
+            if (row >= 0) {
+                var ln = self.view.first_line;
+                var i: i32 = 0;
+                while (i < row) : (i += 1) {
+                    const nxt = self.nextVisible(buf, @intCast(ln));
+                    if (nxt == @as(u32, @intCast(ln))) break;
+                    ln = @intCast(nxt);
+                }
+                if (ln >= 0 and ln < buf.lineCount()) {
+                    _ = self.toggleFold(@intCast(ln));
+                }
+            }
+            return;
+        }
         const p = self.posFromPoint(buf, m.x, m.y) orelse return;
         self.dragging = true;
         if (m.clicks >= 3) {
@@ -1504,6 +1666,10 @@ pub const Editor = struct {
         self.view.first_line = std.math.clamp(self.view.first_line, 0, max_first);
         const first = self.view.first_line;
 
+        // Refresh the foldable ranges (cheap: a handful per file) so folding
+        // works from keyboard/mouse code that has no `Analysis` at hand.
+        self.refreshFolds(an);
+
         // Collect the syntax spans / fold starts / diags that are on screen.
         self.span_scratch.clearRetainingCapacity();
         if (an) |analysis| {
@@ -1524,9 +1690,13 @@ pub const Editor = struct {
         var hit_idx: usize = 0;
 
         var vi: i32 = 0;
+        var doc_line: i32 = first;
         while (vi < rows) : (vi += 1) {
-            const ln = first + vi;
+            // Skip lines hidden inside a collapsed fold.
+            while (doc_line < total and self.hidden(@intCast(doc_line))) : (doc_line += 1) {}
+            const ln = doc_line;
             if (ln >= total) break;
+            doc_line += 1;
             const line_no: u32 = @intCast(ln);
             const line = buf.line(line_no);
             const y = text_area.y + vi * line_h;
@@ -1544,7 +1714,22 @@ pub const Editor = struct {
                 const is_cur = line_no == self.cursor().line;
                 c.text(nx, y + @divTrunc(line_h - c.textHeight(opt), 2), num, if (is_cur) th.gutter_text_active else th.gutter_text, opt);
                 if (hasFoldAt(an, line_no)) {
-                    drawFoldMarker(c, self.gutter.x + 3, y + 3, true, th.fold_marker);
+                    // ▸ when collapsed, ▾ when expanded.
+                    drawFoldMarker(c, self.gutter.x + 3, y + 3, !self.isFolded(line_no), th.fold_marker);
+                }
+            }
+
+            // Collapsed fold hint, drawn last so the current-line background
+            // cannot cover it.
+            if (self.isFolded(line_no)) {
+                if (self.foldEndAt(line_no)) |end| {
+                    var hint: [48]u8 = undefined;
+                    const txt = std.fmt.bufPrint(&hint, "  ... {d} lines folded", .{end - line_no}) catch "  ...";
+                    const hx = text_area.x + self.colToX(line, @intCast(line.len)) - self.view.hscroll + 6;
+                    const ty = y + @divTrunc(line_h - c.textHeight(opt), 2);
+                    const tw = c.textWidth(txt, opt);
+                    c.fill(gfx.Rect.init(hx - 2, ty - 1, tw + 4, c.textHeight(opt) + 2), th.bg_select);
+                    c.text(hx, ty, txt, th.accent, opt);
                 }
             }
 

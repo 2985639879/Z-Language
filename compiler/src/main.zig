@@ -27,6 +27,8 @@ const edition_mod = @import("edition.zig");
 const self_mod = @import("self.zig");
 const lsp_cli = @import("lsp/main.zig");
 const lexer = @import("lexer.zig");
+const ast = @import("ast.zig");
+const parser = @import("parser.zig");
 const diag = @import("diag.zig");
 
 pub const version = "0.1.0";
@@ -101,6 +103,92 @@ pub fn main() void {
         std.process.exit(2);
     };
     std.process.exit(code);
+}
+
+
+/// Compact "shape" of an AST type reference, used by `z ast` (self-hosting parity oracle).
+fn shapeOfType(alloc: std.mem.Allocator, t: *const ast.TypeRef) ![]const u8 {
+    return switch (t.*) {
+        .named => |n| blk: {
+            if (n.args.len == 0) break :blk try std.fmt.allocPrint(alloc, "named:{s}", .{n.name});
+            var buf = std.ArrayList(u8).init(alloc);
+            const w = buf.writer();
+            try w.print("named:{s}<", .{n.name});
+            for (n.args, 0..) |a, i| {
+                if (i > 0) try w.writeAll(",");
+                try w.writeAll(try shapeOfType(alloc, a));
+            }
+            try w.writeAll(">");
+            break :blk try buf.toOwnedSlice();
+        },
+        .int_lit => |v| try std.fmt.allocPrint(alloc, "int:{d}", .{v}),
+        .array_param => |a| try std.fmt.allocPrint(alloc, "arrayparam:{s}:{s}", .{ a.name, try shapeOfType(alloc, a.elem) }),
+        .slice => |e| try std.fmt.allocPrint(alloc, "slice:{s}", .{try shapeOfType(alloc, e)}),
+        .many_ptr => |e| try std.fmt.allocPrint(alloc, "manyptr:{s}", .{try shapeOfType(alloc, e)}),
+        .array => |a| try std.fmt.allocPrint(alloc, "array:{d}:{s}", .{ a.len, try shapeOfType(alloc, a.elem) }),
+        .inferred_array => |e| try std.fmt.allocPrint(alloc, "inferred:{s}", .{try shapeOfType(alloc, e)}),
+        .optional => |e| try std.fmt.allocPrint(alloc, "optional:{s}", .{try shapeOfType(alloc, e)}),
+        .error_union => |e| try std.fmt.allocPrint(alloc, "errorunion:{s}", .{try shapeOfType(alloc, e)}),
+        .error_set_union => |e| try std.fmt.allocPrint(alloc, "errorset:{s}:{s}", .{ e.set, try shapeOfType(alloc, e.payload) }),
+        .ptr => |p2| try std.fmt.allocPrint(alloc, "ptr:{s}:{s}", .{ if (p2.mutable) "mut" else "const", try shapeOfType(alloc, p2.child) }),
+        .raw_ptr => |p2| try std.fmt.allocPrint(alloc, "rawptr:{s}:{s}", .{ if (p2.mutable) "mut" else "const", try shapeOfType(alloc, p2.child) }),
+        .func => |f| blk: {
+            var buf = std.ArrayList(u8).init(alloc);
+            const w = buf.writer();
+            try w.print("func/{d}", .{f.params.len});
+            if (f.ret) |r| try w.print("->{s}", .{try shapeOfType(alloc, r)});
+            break :blk try buf.toOwnedSlice();
+        },
+    };
+}
+
+fn countItems(file: *const ast.File, tag: std.meta.Tag(ast.Item)) usize {
+    var n: usize = 0;
+    for (file.items) |it| {
+        if (std.meta.activeTag(it) == tag) n += 1;
+    }
+    return n;
+}
+
+fn dumpAstFile(alloc: std.mem.Allocator, writer: anytype, path: []const u8, file: *const ast.File) !void {
+    try writer.print("{s} module={s} unsafe={d} imports={d} fns={d} structs={d} enums={d} consts={d} ifaces={d} impls={d} errsets={d}\n", .{
+        path,  file.module,  @as(u8, if (file.is_unsafe) 1 else 0), file.imports.len,
+        countItems(file, .fn_decl), countItems(file, .struct_decl), countItems(file, .enum_decl),
+        countItems(file, .const_decl), countItems(file, .interface_decl), countItems(file, .impl_decl),
+        countItems(file, .error_set_decl),
+    });
+    for (file.imports) |im| {
+        try writer.print("{s} import {s} as {s}\n", .{ path, im.module, im.alias orelse "-" });
+    }
+    for (file.items) |it| {
+        switch (it) {
+            .fn_decl => |f| {
+                try writer.print("{s} fn {s} params={d} ret=", .{ path, f.name, f.params.len });
+                if (f.ret) |r| {
+                    try writer.writeAll(try shapeOfType(alloc, r));
+                } else {
+                    try writer.writeAll("-");
+                }
+                try writer.writeAll("\n");
+            },
+            .struct_decl => |st| {
+                try writer.print("{s} struct {s} fields={d}", .{ path, st.name, st.fields.len });
+                for (st.fields) |fl| {
+                    try writer.print(" {s}:{s}", .{ fl.name, try shapeOfType(alloc, fl.ty) });
+                }
+                try writer.writeAll("\n");
+            },
+            .enum_decl => |e| {
+                try writer.print("{s} enum {s} variants={d}", .{ path, e.name, e.variants.len });
+                for (e.variants) |v| try writer.print(" {s}", .{v.name});
+                try writer.writeAll("\n");
+            },
+            .const_decl => |c| {
+                try writer.print("{s} const {s} type={s}\n", .{ path, c.name, if (c.ty) |t| try shapeOfType(alloc, t) else "-" });
+            },
+            else => {},
+        }
+    }
 }
 
 fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
@@ -595,14 +683,35 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
         };
     }
 
+    // `z ast <file...>` — top-level declaration dump (self-hosting parity oracle for stage B2).
+    if (std.mem.eql(u8, cmd, "ast")) {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        var ai: usize = 0;
+        while (ai < rest.len) : (ai += 1) {
+            const path = rest[ai];
+            const src = std.fs.cwd().readFileAlloc(arena_state.allocator(), path, 64 * 1024 * 1024) catch {
+                try stdout.print("{s} read_failed\n", .{path});
+                continue;
+            };
+            var bag = diag.DiagBag.init(arena_state.allocator());
+            var file = parser.parseFile(arena_state.allocator(), src, &bag) catch {
+                try stdout.print("{s} parse_failed errors={d}\n", .{ path, bag.error_count });
+                continue;
+            };
+            try dumpAstFile(arena_state.allocator(), stdout, path, &file);
+        }
+        return 0;
+    }
+
     // `z lex --tokens <file>` — full token stream (`<tag> <start> <len>` per token, EOF excluded).
     // The self-hosted lexer must reproduce it token for token (tests/selfhost/run.sh).
     if (std.mem.eql(u8, cmd, "lex") and args.len >= 3 and std.mem.eql(u8, args[1], "--tokens")) {
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer arena_state.deinit();
-        var fi: usize = 2;
-        while (fi < args.len) : (fi += 1) {
-            const path = args[fi];
+        var fi: usize = 1;
+        while (fi < rest.len) : (fi += 1) {
+            const path = rest[fi];
             const src = std.fs.cwd().readFileAlloc(arena_state.allocator(), path, 64 * 1024 * 1024) catch {
                 try stdout.print("{s} read_failed\n", .{path});
                 continue;

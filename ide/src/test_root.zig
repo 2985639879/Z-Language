@@ -23,6 +23,7 @@ test {
     _ = @import("editor.zig");
     _ = @import("project.zig");
     _ = @import("tasks.zig");
+    _ = @import("terminal.zig");
     _ = @import("offscreen.zig");
     _ = @import("win32.zig");
     _ = @import("main.zig");

@@ -50,9 +50,22 @@
 - `std/selflex.z` 新增 `dump_tokens(src)`：输出 `<tag> <line> <col> <offset> <len>` 的**完整
   token 流**（含 keyword/运算符/字面量/注释/newline 的精确 tag），与 `z lex --tokens` 同格式；
 - `tests/selfhost/run.sh` → **9/9**，其中：
-  - **109 个语料文件、644,626 行 token 流逐 token 完全一致**（tag 名 + line/col/offset/len）；
+  - **109 个语料文件、644,625 行 token 流逐 token 完全一致**（tag 名 + line/col/offset/len）；
   - **UTF-8 列宽按码点**而不是字节计（含中文注释的文件列号一致）——这是对照参考实现发现的**第四个真实差异**；
-- 下一步（阶段 B 第 2 步）：把 token 流喂给 Z 写的递归下降 parser，产出与 `ast.zig` 同构的 AST。
+- **阶段 B2 判据工具已就绪（M3-74）**：新增 `z ast <file...>`，用**参考实现（Zig parser）**打印
+  顶层声明 dump（`module=/unsafe=/imports=/fns=/structs=/enums=/consts=/ifaces=/impls=/errsets=`，
+  外加每条 `import`/`fn`（参数个数 + 返回类型 shape）/`struct`（字段名 + 类型 shape）/`enum`/`const`），
+  类型用递归 shape 表示：`named:i32`、`ptr:mut:named:u8`、`array:4:named:u8`、`slice:…`、
+  `optional:…`、`errorunion:…`、`func/N->…`、`errorset:S:…`。真实输出例：
+  ```
+  examples/hello.z module=main unsafe=0 imports=1 fns=1 structs=0 …
+  examples/hello.z import std.io as -
+  examples/hello.z fn main params=0 ret=errorunion:named:void
+  ```
+  Z 版 parser 产出同一格式后即可 `diff` 对齐（下一步）。
+- **顺带修掉两个真实 off-by-one**：`z lex --tokens` 与 `z ast` 最初都从错误的参数下标开始，
+  导致**第一个文件被静默跳过**（两边都跳过 → 对比仍然"相等"）。修正后重新验证：
+  109 个文件、**644,625 行** token 流完全一致（此前的 644,626 里少算了一个文件）。
 
 #### 原计划（阶段 B 整体）
 - 目标：Z 版 parser 产出与 `ast.zig` 契约一致的 AST（先用「与 Zig 版解析结果逐节点对比」

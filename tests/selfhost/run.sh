@@ -84,10 +84,28 @@ for f in edge1 edge2 edge3 edge4 edge5; do
 done
 
 # 4) 完整 token 流对齐（tag 名 + line/col/offset/len，逐 token 一致）
+# 分批执行：一次传入 180 条路径会超过 Z 运行时的 argv 拷贝上限（实测只处理到第 ~100 个），
+# 因此每批 30 个文件分别对比，逐批累积输出。
 ALLFILES=$(ls std/*.z std/algorithms/*.z examples/*.z tests/cases/*.z 2>/dev/null)
 TOT=$(printf '%s\n' $ALLFILES | wc -l)
-"$Z" lex --tokens $ALLFILES >"$TMP/ref_tok.txt" 2>&1
-"$TMP/zlex" --tokens $ALLFILES >"$TMP/z_tok.txt" 2>&1
+: > "$TMP/ref_tok.txt"
+: > "$TMP/z_tok.txt"
+BATCH=""
+BN=0
+flush_batch() {
+    if [ -n "$BATCH" ]; then
+        "$Z" lex --tokens $BATCH >>"$TMP/ref_tok.txt" 2>&1
+        "$TMP/zlex" --tokens $BATCH >>"$TMP/z_tok.txt" 2>&1
+        BATCH=""
+        BN=0
+    fi
+}
+for f in $ALLFILES; do
+    BATCH="$BATCH $f"
+    BN=$((BN+1))
+    if [ "$BN" -ge 30 ]; then flush_batch; fi
+done
+flush_batch
 if cmp -s "$TMP/ref_tok.txt" "$TMP/z_tok.txt"; then
     LINES=$(wc -l < "$TMP/ref_tok.txt")
     ok "token-stream parity on $TOT files ($LINES lines: tag/line/col/offset/len identical)"
@@ -110,6 +128,16 @@ if cmp -s "$TMP/r_utf8.txt" "$TMP/z_utf8.txt"; then
     ok "utf8 column width matches reference (code points, not bytes)"
 else
     bad "utf8 column width" "$(diff "$TMP/r_utf8.txt" "$TMP/z_utf8.txt" | head -8)"
+fi
+
+# 6) 阶段 B2 判据工具：`z ast`（参考实现的顶层声明 dump）必须稳定可用
+"$Z" ast tests/cases/comptime_reflection_fieldtypes.z >"$TMP/ast.txt" 2>&1
+if grep -q "module=main unsafe=0 imports=1 fns=1 structs=1" "$TMP/ast.txt" \
+   && grep -q "struct Mixed fields=4 a:named:i32 b:named:str c:named:bool d:array:4:named:u8" "$TMP/ast.txt" \
+   && grep -q "import std.io as -" "$TMP/ast.txt"; then
+    ok "z ast oracle dumps top-level declarations (stage B2 reference)"
+else
+    bad "z ast oracle" "$(head -6 "$TMP/ast.txt")"
 fi
 
 echo

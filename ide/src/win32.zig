@@ -271,8 +271,6 @@ const Win32 = struct {
     extern "gdi32" fn CreateCompatibleDC(dc: ?HDC) callconv(.winapi) ?HDC;
     extern "gdi32" fn CreateCompatibleBitmap(dc: ?HDC, w: i32, h: i32) callconv(.winapi) ?HBITMAP;
     extern "gdi32" fn SelectObject(dc: ?HDC, obj: ?HGDIOBJ) callconv(.winapi) ?HGDIOBJ;
-    extern "gdi32" fn DeleteObject(obj: ?HGDIOBJ) callconv(.winapi) i32;
-    extern "gdi32" fn DeleteDC(dc: ?HDC) callconv(.winapi) i32;
     extern "gdi32" fn BitBlt(dst: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC, sx: i32, sy: i32, rop: u32) callconv(.winapi) i32;
     extern "gdi32" fn StretchDIBits(
         dc: HDC,
@@ -318,6 +316,83 @@ const Win32 = struct {
     extern "shell32" fn DragFinish(drop: HDROP) callconv(.winapi) void;
     extern "shell32" fn DragQueryPoint(drop: HDROP, pt: *POINT) callconv(.winapi) i32;
     extern "ole32" fn CoTaskMemFree(mem: ?*anyopaque) callconv(.winapi) void;
+
+    // ---- text: real GDI fonts -------------------------------------------
+    const SIZE = extern struct { cx: i32, cy: i32 };
+
+    /// `TEXTMETRICW` (x64: 60 bytes). Only the fields the IDE needs are read,
+    /// but the whole layout is mirrored so `GetTextMetricsW` may write it.
+    const TEXTMETRICW = extern struct {
+        tmHeight: i32,
+        tmAscent: i32,
+        tmDescent: i32,
+        tmInternalLeading: i32,
+        tmExternalLeading: i32,
+        tmAveCharWidth: i32,
+        tmMaxCharWidth: i32,
+        tmWeight: i32,
+        tmOverhang: i32,
+        tmDigitizedAspectX: i32,
+        tmDigitizedAspectY: i32,
+        tmFirstChar: u16,
+        tmLastChar: u16,
+        tmDefaultChar: u16,
+        tmBreakChar: u16,
+        tmItalic: u8,
+        tmUnderlined: u8,
+        tmStruckOut: u8,
+        tmPitchAndFamily: u8,
+        tmCharSet: u8,
+        _pad: [3]u8 = .{ 0, 0, 0 },
+    };
+
+    extern "gdi32" fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strike_out: u32,
+        char_set: u32,
+        out_precision: u32,
+        clip_precision: u32,
+        quality: u32,
+        pitch_and_family: u32,
+        face: ?[*:0]const u16,
+    ) callconv(.winapi) ?HGDIOBJ;
+    extern "gdi32" fn DeleteObject(obj: ?HGDIOBJ) callconv(.winapi) i32;
+    extern "gdi32" fn SetTextColor(dc: ?HDC, color: u32) callconv(.winapi) u32;
+    extern "gdi32" fn SetBkMode(dc: ?HDC, mode: i32) callconv(.winapi) i32;
+    extern "gdi32" fn TextOutW(dc: ?HDC, x: i32, y: i32, s: [*]const u16, len: i32) callconv(.winapi) i32;
+    extern "gdi32" fn ExtTextOutW(
+        dc: ?HDC,
+        x: i32,
+        y: i32,
+        options: u32,
+        rect: ?*const RECT,
+        s: [*]const u16,
+        len: u32,
+        dx: ?*const i32,
+    ) callconv(.winapi) i32;
+    extern "gdi32" fn GetTextExtentPoint32W(dc: ?HDC, s: [*]const u16, len: i32, size: *SIZE) callconv(.winapi) i32;
+    extern "gdi32" fn GetTextMetricsW(dc: ?HDC, tm: *TEXTMETRICW) callconv(.winapi) i32;
+    extern "gdi32" fn SetDCBrushColor(dc: ?HDC, color: u32) callconv(.winapi) u32;
+    extern "gdi32" fn SaveDC(dc: ?HDC) callconv(.winapi) i32;
+    extern "gdi32" fn RestoreDC(dc: ?HDC, saved: i32) callconv(.winapi) i32;
+    extern "gdi32" fn IntersectClipRect(dc: ?HDC, l: i32, t: i32, r: i32, b: i32) callconv(.winapi) i32;
+    extern "gdi32" fn DeleteDC(dc: ?HDC) callconv(.winapi) i32;
+    extern "gdi32" fn GetDeviceCaps(dc: ?HDC, index: i32) callconv(.winapi) i32;
+    extern "user32" fn SetWindowPos(hwnd: HWND, after: ?HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) callconv(.winapi) i32;
+
+    const DC_BRUSH: i32 = 18;
+    const TRANSPARENT_: i32 = 1;
+    const fw_normal: i32 = 400;
+    const fw_bold: i32 = 700;
+    const cleartype_quality: u32 = 5;
+    const fixed_pitch: u32 = 1;
+    const swp_nozorder: u32 = 0x0004;
 
     // ---- constants ------------------------------------------------------
     const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
@@ -488,38 +563,144 @@ const Win32 = struct {
     }
 
     // -----------------------------------------------------------------------
+    // Recorder: ordered fill/text commands, replayed into a GDI DC
+    // -----------------------------------------------------------------------
+    //
+    // Why record instead of rasterising: the IDE draws with real fonts on
+    // Windows (Consolas + CJK font linking), and text must interleave with
+    // rectangles in draw order (a scrim drawn later has to cover earlier text).
+    // So `fill`/`text` become commands, and `present` replays them onto the
+    // memory DC in order. Layout still asks the canvas for text widths, which
+    // come from the same GDI font — metrics and pixels can never disagree.
+
+    const FillCmd = struct { r: gfx.Rect, color: u32 };
+    const TextCmd = struct {
+        x: i32,
+        y: i32,
+        w: []const u16,
+        color: u32,
+        bold: bool,
+        clip: gfx.Rect,
+    };
+    const Cmd = union(enum) { fill: FillCmd, text: TextCmd };
+
+    const Recorder = struct {
+        alloc: std.mem.Allocator,
+        arena: std.heap.ArenaAllocator,
+        cmds: std.ArrayList(Cmd),
+        clip_stack: std.ArrayList(gfx.Rect),
+        clip: gfx.Rect = .{},
+
+        fn init(alloc: std.mem.Allocator) !Recorder {
+            return .{
+                .alloc = alloc,
+                .arena = std.heap.ArenaAllocator.init(alloc),
+                .cmds = std.ArrayList(Cmd).init(alloc),
+                .clip_stack = std.ArrayList(gfx.Rect).init(alloc),
+            };
+        }
+        fn deinit(self: *Recorder) void {
+            self.cmds.deinit();
+            self.clip_stack.deinit();
+            self.arena.deinit();
+        }
+        fn reset(self: *Recorder, w: i32, h: i32) void {
+            _ = self.arena.reset(.retain_capacity);
+            self.cmds.clearRetainingCapacity();
+            self.clip_stack.clearRetainingCapacity();
+            self.clip = gfx.Rect.init(0, 0, w, h);
+        }
+        fn pushClip(self: *Recorder, r: gfx.Rect) void {
+            const merged = gfx.Rect.intersect(r, self.clip);
+            self.clip_stack.append(self.clip) catch {};
+            self.clip = merged;
+        }
+        fn popClip(self: *Recorder) void {
+            if (self.clip_stack.pop()) |prev| self.clip = prev;
+        }
+        fn fill(self: *Recorder, r: gfx.Rect, color: u32) void {
+            const area = gfx.Rect.intersect(r, self.clip);
+            if (area.isEmpty()) return;
+            self.cmds.append(.{ .fill = .{ .r = area, .color = color } }) catch {};
+        }
+        fn text(self: *Recorder, x: i32, y: i32, s: []const u8, color: u32, bold: bool) void {
+            if (s.len == 0) return;
+            const w = utf16Dup(self.arena.allocator(), s) catch return;
+            if (w.len == 0) return;
+            self.cmds.append(.{ .text = .{
+                .x = x,
+                .y = y,
+                .w = w,
+                .color = color,
+                .bold = bold,
+                .clip = self.clip,
+            } }) catch {};
+        }
+    };
+
+    fn utf16Dup(alloc: std.mem.Allocator, s: []const u8) ![]u16 {
+        const len = try std.unicode.calcUtf16LeLen(s);
+        const buf = try alloc.alloc(u16, len);
+        const n = try std.unicode.utf8ToUtf16Le(buf, s);
+        return buf[0..n];
+    }
+
+    /// Effective DPI for the window: `GetDpiForWindow` when available (Win10
+    /// 1607+), otherwise the screen's `LOGPIXELSY`. Resolved dynamically so the
+    /// binary still starts on older Windows.
+    fn queryDpi(hwnd: HWND) u32 {
+        const user32 = GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("user32.dll"));
+        if (user32) |mod| {
+            if (GetProcAddress(mod, "GetDpiForWindow")) |fp| {
+                const f: *const fn (HWND) callconv(.winapi) u32 = @ptrCast(fp);
+                const d = f(hwnd);
+                if (d > 0) return d;
+            }
+        }
+        const dc = GetDC(null) orelse return 96;
+        defer _ = ReleaseDC(null, dc);
+        const d = GetDeviceCaps(dc, 90); // LOGPIXELSY
+        return if (d > 0) @intCast(d) else 96;
+    }
+
+    /// gfx.Color -> COLORREF (0x00BBGGRR).
+    fn colorref(c: gfx.Color) u32 {
+        return (@as(u32, c.r)) | (@as(u32, c.g) << 8) | (@as(u32, c.b) << 16);
+    }
+
+    // -----------------------------------------------------------------------
     // GdiCanvas: the `gfx.Canvas` the app draws with
     // -----------------------------------------------------------------------
 
-    /// Rasterises into the window's `gfx.Surface`; `Window.present` then uploads
-    /// the finished frame to GDI in one call. See the file header for why this
-    /// beats per-primitive `FillRect`/`TextOut`.
+    /// Records draw commands and measures text with the real GDI font, so the
+    /// layout engine works on Windows font metrics (CJK, DPI) while the pixels
+    /// come from GDI text output.
     const GdiCanvas = struct {
-        surface: *gfx.Surface,
+        win: *Window,
 
         fn fillFn(ctx: *anyopaque, r: gfx.Rect, c: gfx.Color) void {
             const self: *GdiCanvas = @ptrCast(@alignCast(ctx));
-            self.surface.canvas().fill(r, c);
+            self.win.rec.fill(r, colorref(c));
         }
         fn textFn(ctx: *anyopaque, x: i32, y: i32, s: []const u8, c: gfx.Color, o: gfx.TextOpt) void {
             const self: *GdiCanvas = @ptrCast(@alignCast(ctx));
-            self.surface.canvas().text(x, y, s, c, o);
+            self.win.rec.text(x, y, s, colorref(c), o.bold);
         }
         fn textWidthFn(ctx: *anyopaque, s: []const u8, o: gfx.TextOpt) i32 {
             const self: *GdiCanvas = @ptrCast(@alignCast(ctx));
-            return self.surface.canvas().textWidth(s, o);
+            return self.win.measureTextWidth(s, o.bold);
         }
         fn textHeightFn(ctx: *anyopaque, o: gfx.TextOpt) i32 {
             const self: *GdiCanvas = @ptrCast(@alignCast(ctx));
-            return self.surface.canvas().textHeight(o);
+            return self.win.textHeightOf(o);
         }
         fn pushClipFn(ctx: *anyopaque, r: gfx.Rect) void {
             const self: *GdiCanvas = @ptrCast(@alignCast(ctx));
-            self.surface.canvas().pushClip(r);
+            self.win.rec.pushClip(r);
         }
         fn popClipFn(ctx: *anyopaque) void {
             const self: *GdiCanvas = @ptrCast(@alignCast(ctx));
-            self.surface.canvas().popClip();
+            self.win.rec.popClip();
         }
 
         const vtable = gfx.Canvas.VTable{
@@ -554,6 +735,16 @@ const Win32 = struct {
         memdc: ?HDC = null,
         membmp: ?HBITMAP = null,
         old_bmp: ?HGDIOBJ = null,
+        /// Ordered draw commands for the current frame (see `Recorder`).
+        rec: Recorder = undefined,
+        /// DC used only for text measurement (font selected into it).
+        measure_dc: ?HDC = null,
+        font_reg: ?HGDIOBJ = null,
+        font_bold: ?HGDIOBJ = null,
+        /// `TEXTMETRICW.tmHeight` of the regular font; 0 = fonts unavailable
+        /// (then the bitmap-font path is used, e.g. CreateFontW failed).
+        font_h: i32 = 0,
+        dpi: u32 = 96,
         tick_ms: u64 = 0,
         tick_id: usize = 1,
         destroyed: bool = false,
@@ -576,9 +767,12 @@ const Win32 = struct {
                 .host = host,
                 .hwnd = hwnd,
                 .surface = surface,
+                .rec = try Recorder.init(alloc),
                 .title_cache = std.ArrayList(u8).init(alloc),
             };
-            self.gdi = .{ .surface = &self.surface };
+            self.dpi = queryDpi(hwnd);
+            self.loadFonts();
+            self.gdi = .{ .win = self };
             try self.syncClientSize();
             return self;
         }
@@ -587,6 +781,13 @@ const Win32 = struct {
             self.releaseBackbuffer();
             if (self.memdc) |dc| _ = DeleteDC(dc);
             self.memdc = null;
+            if (self.font_reg) |f| _ = DeleteObject(f);
+            if (self.font_bold) |f| _ = DeleteObject(f);
+            self.font_reg = null;
+            self.font_bold = null;
+            if (self.measure_dc) |dc| _ = DeleteDC(dc);
+            self.measure_dc = null;
+            self.rec.deinit();
             if (self.bgra.len > 0) self.alloc.free(self.bgra);
             self.surface.deinit();
             self.title_cache.deinit();
@@ -603,6 +804,90 @@ const Win32 = struct {
                 _ = DeleteObject(bmp);
                 self.membmp = null;
             }
+        }
+
+        /// Create (or recreate, after a DPI change) the UI font and the measure
+        /// DC. Falls back to the embedded bitmap font when GDI refuses.
+        fn loadFonts(self: *Window) void {
+            if (self.font_reg) |f| _ = DeleteObject(f);
+            if (self.font_bold) |f| _ = DeleteObject(f);
+            self.font_reg = null;
+            self.font_bold = null;
+            self.font_h = 0;
+            if (self.measure_dc == null) self.measure_dc = CreateCompatibleDC(null);
+            const dc = self.measure_dc orelse return;
+
+            // 11px body text at 96 dpi, scaled by the real DPI.
+            const px: i32 = @max(9, @divTrunc(11 * @as(i32, @intCast(self.dpi)), 96));
+            const face: [*:0]const u16 = std.unicode.utf8ToUtf16LeStringLiteral("Consolas");
+            self.font_reg = CreateFontW(-px, 0, 0, 0, fw_normal, 0, 0, 0, 1, 0, 0, cleartype_quality, fixed_pitch | 0x30, face);
+            self.font_bold = CreateFontW(-px, 0, 0, 0, fw_bold, 0, 0, 0, 1, 0, 0, cleartype_quality, fixed_pitch | 0x30, face);
+            const font = self.font_reg orelse return;
+            _ = SelectObject(dc, font);
+            var tm = TEXTMETRICW{
+                .tmHeight = 0, .tmAscent = 0, .tmDescent = 0, .tmInternalLeading = 0, .tmExternalLeading = 0,
+                .tmAveCharWidth = 0, .tmMaxCharWidth = 0, .tmWeight = 0, .tmOverhang = 0,
+                .tmDigitizedAspectX = 0, .tmDigitizedAspectY = 0,
+                .tmFirstChar = 0, .tmLastChar = 0, .tmDefaultChar = 0, .tmBreakChar = 0,
+                .tmItalic = 0, .tmUnderlined = 0, .tmStruckOut = 0, .tmPitchAndFamily = 0, .tmCharSet = 0,
+            };
+            if (GetTextMetricsW(dc, &tm) == 0) return;
+            self.font_h = tm.tmHeight;
+        }
+
+        /// GDI text width; the layout engine calls this for every label, so the
+        /// chrome adapts to the real font (and to DPI) automatically.
+        fn measureTextWidth(self: *Window, s: []const u8, bold: bool) i32 {
+            if (self.font_h == 0) return @import("font.zig").textWidth(s, 1, bold);
+            const dc = self.measure_dc orelse return @import("font.zig").textWidth(s, 1, bold);
+            const font = if (bold) self.font_bold else self.font_reg;
+            if (font) |f| _ = SelectObject(dc, f);
+            var buf: [1024]u16 = undefined;
+            const n = std.unicode.utf8ToUtf16Le(&buf, s) catch return 0;
+            var size = SIZE{ .cx = 0, .cy = 0 };
+            if (GetTextExtentPoint32W(dc, &buf, @intCast(n), &size) == 0) return 0;
+            return size.cx;
+        }
+
+        fn textHeightOf(self: *Window, o: gfx.TextOpt) i32 {
+            if (self.font_h == 0) return @import("font.zig").glyphHeight(o.scale) + o.scale;
+            return self.font_h;
+        }
+
+        /// Replay the recorded frame onto the memory DC, then blit it out.
+        fn replay(self: *Window, dc: HDC) void {
+            _ = SetBkMode(dc, TRANSPARENT_);
+            const dc_brush: ?HBRUSH = @ptrFromInt(DC_BRUSH);
+            for (self.rec.cmds.items) |cmd| switch (cmd) {
+                .fill => |f| {
+                    var r = RECT{
+                        .left = f.r.x,
+                        .top = f.r.y,
+                        .right = f.r.right(),
+                        .bottom = f.r.bottom(),
+                    };
+                    _ = SetDCBrushColor(dc, f.color);
+                    _ = FillRect(dc, &r, dc_brush);
+                },
+                .text => |t| {
+                    const font = if (t.bold) self.font_bold else self.font_reg;
+                    if (font) |f| _ = SelectObject(dc, f);
+                    _ = SetTextColor(dc, t.color);
+                    const n: u32 = @intCast(t.w.len);
+                    if (t.clip.isEmpty()) {
+                        _ = TextOutW(dc, t.x, t.y, t.w.ptr, @intCast(n));
+                    } else {
+                        var r = RECT{
+                            .left = t.clip.x,
+                            .top = t.clip.y,
+                            .right = t.clip.right(),
+                            .bottom = t.clip.bottom(),
+                        };
+                        // ETO_CLIPPED = 0x0004
+                        _ = ExtTextOutW(dc, t.x, t.y, 0x0004, &r, t.w.ptr, n, null);
+                    }
+                },
+            };
         }
 
         fn ensureBackbuffer(self: *Window, w: i32, h: i32) bool {
@@ -661,15 +946,25 @@ const Win32 = struct {
         }
 
         fn render(self: *Window) void {
+            self.rec.reset(self.surface.width, self.surface.height);
             const c = self.gdi.canvas();
             self.host.drawFn(self.host.app, c);
             self.rendered = true;
         }
 
-        /// Convert the surface to BGRA, stage it in the memory DC and blit.
+        /// Replay the recorded frame (real fonts) or, when GDI fonts are
+        /// unavailable, upload the software-rasterised surface.
         fn present(self: *Window, hdc: HDC) void {
             const w = self.surface.width;
             const h = self.surface.height;
+            if (self.font_h != 0 and w > 0 and h > 0) {
+                if (self.ensureBackbuffer(w, h)) {
+                    const dc = self.memdc.?;
+                    self.replay(dc);
+                    _ = BitBlt(hdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+                    return;
+                }
+            }
             if (w <= 0 or h <= 0 or self.bgra.len < @as(usize, @intCast(w * h * 4))) return;
             rgbaToBgra(self.surface.px, self.bgra);
             var bmi = BITMAPINFO{
@@ -877,8 +1172,26 @@ const Win32 = struct {
             },
 
             WM_DPICHANGED => {
-                // We render at 1:1 device pixels; a DPI change only alters the
-                // client size, handled by WM_SIZE. Nothing extra to do.
+                // Re-scale the UI font and resize to the rectangle the system
+                // suggests (drag between monitors with different scaling).
+                const new_dpi: u32 = @intCast(wparam & 0xffff);
+                if (new_dpi > 0 and new_dpi != self.dpi) {
+                    self.dpi = new_dpi;
+                    self.loadFonts();
+                }
+                if (lparam != 0) {
+                    const r: *const RECT = @ptrFromInt(@as(usize, @bitCast(lparam)));
+                    _ = SetWindowPos(
+                        self.hwnd,
+                        null,
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        swp_nozorder,
+                    );
+                }
+                _ = InvalidateRect(self.hwnd, null, 0);
                 return 0;
             },
 
