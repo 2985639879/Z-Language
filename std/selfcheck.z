@@ -156,6 +156,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_immutable_assign(toks, n, base, lets, lv[0], vars_, lv[1]);
     @free(vars_raw, 4096 * 16);
     @free(lets_raw, 4096 * 16);
+    // --- 未知字段：`let x = Type{...}` 后 `x.field` 中 field 不是 Type 的成员
+    count += sc_scan_unknown_field(toks, n, base);
     // --- 函数体内：非 block-like 语句必须以 `;` 结束（下一行前），否则在下一个 token 上报 E0104
     count += sc_scan_bodies(toks, n);
     @free(toks_raw, alloc_size * 32);
@@ -393,6 +395,185 @@ fn sc_scan_immutable_assign(toks: *mut selflex.Tok, n: usize, src_base: *mut u8,
                 if (sc_has_name(lets, nl, nm) and not sc_has_name(vars, nv, nm)) {
                     sc_report("E0301", t.line, t.col);
                     count += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+/// 顶层聚合类型（struct/class）名集合。
+
+/// 收集「模块级 struct/class」的成员名（字段 + 体内 `fn` 名），返回成员总数。
+/// 只有在本文件内声明、且成员全都能看到的类型才适合做 E0203 判定。
+fn sc_collect_members(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, ty: str, out: *mut str,
+    cap: usize) -> usize {
+    var count: usize = 0;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("l_brace") or t.tag == selflex.tag_id("r_brace")) {
+            // 只在模块级（depth 0）找类型声明
+        }
+        if (depth == 0 and (t.tag == selflex.tag_id("kw_struct") or t.tag == selflex.tag_id(
+            "kw_class"))) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident") and text.eql(sc_name_at(
+                src_base, sc_tk(toks, k)), ty)) {
+                // 进入类型体
+                var m = k + 1;
+                while (m < n and sc_tk(toks, m).tag != selflex.tag_id("l_brace")) {
+                    m += 1;
+                }
+                if (m < n) {
+                    var d2: usize = 1;
+                    m += 1;
+                    while (m < n and d2 > 0) {
+                        let tm = sc_tk(toks, m);
+                        if (tm.tag == selflex.tag_id("l_brace")) {
+                            d2 += 1;
+                            m += 1;
+                            continue;
+                        }
+                        if (tm.tag == selflex.tag_id("r_brace")) {
+                            d2 -= 1;
+                            m += 1;
+                            continue;
+                        }
+                        if (d2 == 1 and tm.tag == selflex.tag_id("kw_fn")) {
+                            var q = m + 1;
+                            while (q < n and sc_is_trivia(sc_tk(toks, q).tag)) {
+                                q += 1;
+                            }
+                            if (q < n and sc_tk(toks, q).tag == selflex.tag_id("ident") and
+                                count < cap) {
+                                *((out + count)) = sc_name_at(src_base, sc_tk(toks, q));
+                                count += 1;
+                            }
+                        }
+                        if (d2 == 1 and tm.tag == selflex.tag_id("ident") and at_next_colon(toks,
+                            n, m) and count < cap) {
+                            *((out + count)) = sc_name_at(src_base, tm);
+                            count += 1;
+                        }
+                        m += 1;
+                    }
+                }
+                return count;
+            }
+        }
+        if (t.tag == selflex.tag_id("l_brace")) {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("r_brace")) {
+            if (depth > 0) {
+                depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    return count;
+}
+
+/// `let/var x = Type{...}` 的绑定 → `x.field` 中 field 不是 Type 的成员 → E0203。
+fn sc_scan_unknown_field(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_let") or t.tag == selflex.tag_id("kw_var")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let var_name = sc_name_at(src_base, sc_tk(toks, k));
+                var m = k + 1;
+                var guard: usize = 0;
+                while (m < n and guard < 24) {
+                    guard += 1;
+                    if (sc_tk(toks, m).tag == selflex.tag_id("eq")) {
+                        break;
+                    }
+                    if (sc_tk(toks, m).tag == selflex.tag_id("semicolon")) {
+                        break;
+                    }
+                    m += 1;
+                }
+                if (m < n and sc_tk(toks, m).tag == selflex.tag_id("eq")) {
+                    m += 1;
+                    while (m < n and sc_is_trivia(sc_tk(toks, m).tag)) {
+                        m += 1;
+                    }
+                    if (m < n and sc_tk(toks, m).tag == selflex.tag_id("ident")) {
+                        let ty = sc_name_at(src_base, sc_tk(toks, m));
+                        // 后面必须紧跟 `{`（结构体字面量），否则不是可判定的初始化
+                        var q = m + 1;
+                        while (q < n and sc_is_trivia(sc_tk(toks, q).tag)) {
+                            q += 1;
+                        }
+                        var brace = q < n and sc_tk(toks, q).tag == selflex.tag_id("l_brace");
+                        if (brace) {
+                            var members_raw = @alloc(1024 * 16) catch |e| {
+                                return count;
+                            };
+                            let members: *mut str = members_raw as *mut str;
+                            let nm = sc_collect_members(toks, n, src_base, ty, members, 1024);
+                            // 该绑定之后（同块内）的 `var_name.<field>`
+                            var j = q;
+                            var depth2: usize = 0;
+                            while (j < n) {
+                                let tj = sc_tk(toks, j);
+                                if (tj.tag == selflex.tag_id("l_brace")) {
+                                    depth2 += 1;
+                                    j += 1;
+                                    continue;
+                                }
+                                if (tj.tag == selflex.tag_id("r_brace")) {
+                                    if (depth2 == 0) {
+                                        break;
+                                    }
+                                    depth2 -= 1;
+                                    j += 1;
+                                    continue;
+                                }
+                                if (tj.tag == selflex.tag_id("ident") and text.eql(sc_name_at(
+                                    src_base, tj), var_name)) {
+                                    var r = j + 1;
+                                    while (r < n and sc_is_trivia(sc_tk(toks, r).tag)) {
+                                        r += 1;
+                                    }
+                                    if (r + 1 < n and sc_tk(toks, r).tag == selflex.tag_id("dot")
+                                        and sc_tk(toks, r + 1).tag == selflex.tag_id("ident")) {
+                                        let fld = sc_name_at(src_base, sc_tk(toks, r + 1));
+                                        // 方法调用（`x.name(`）不判定：方法可能来自 impl/interface
+                                        var after = r + 2;
+                                        while (after < n and sc_is_trivia(sc_tk(toks, after).tag)) {
+                                            after += 1;
+                                        }
+                                        let is_method = after < n and sc_tk(toks, after).tag == selflex.tag_id(
+                                            "l_paren");
+                                        if (not is_method and not sc_has_name(members, nm, fld)) {
+                                            // 报在**对象**表达式上（与参考实现一致）
+                                            sc_report("E0203", tj.line, tj.col);
+                                            count += 1;
+                                        }
+                                    }
+                                }
+                                j += 1;
+                            }
+                            @free(members_raw, 1024 * 16);
+                        }
+                    }
                 }
             }
         }
