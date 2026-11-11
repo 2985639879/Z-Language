@@ -172,6 +172,34 @@ else
     bad "z ast --stmts oracle" "$(head -5 "$TMP/stmts.txt")"
 fi
 
+# 9) 阶段 B3：Z 版语句/表达式 parser 的逐文件对齐（已知 5 个文件受参考实现的
+#    「跨行括号内 as 归属」影响，列为已知差异，其余必须逐字节一致）
+KNOWN_DIFF="comptime_params.z tls13_key_schedule.z tls13_keyschedule.z tls_aead_chacha20.z x25519_dh.z"
+if "$Z" build selfhost/ast.z -o "$TMP/zast2" >"$TMP/b3build.log" 2>&1; then
+    ok "build selfhost/ast.z --stmts (Z-written body parser)"
+    B3FILES=$(ls examples/*.z tests/cases/*.z 2>/dev/null)
+    B3TOT=$(printf '%s\n' $B3FILES | wc -l)
+    b3match=0; b3bad=""; b3crash=0
+    for f in $B3FILES; do
+        base=$(basename "$f")
+        if ! "$TMP/zast2" --stmts "$f" >"$TMP/b3a.txt" 2>/dev/null; then b3crash=$((b3crash+1)); fi
+        "$Z" ast --stmts "$f" >"$TMP/b3b.txt" 2>/dev/null
+        if cmp -s "$TMP/b3a.txt" "$TMP/b3b.txt"; then
+            b3match=$((b3match+1))
+            case " $KNOWN_DIFF " in *" $base "*) b3bad="$b3bad unexpected-match:$base";; esac
+        else
+            case " $KNOWN_DIFF " in *" $base "*) : ;; *) b3bad="$b3bad $base";; esac
+        fi
+    done
+    if [ "$b3crash" -eq 0 ] && [ -z "$b3bad" ] && [ "$b3match" -eq $((B3TOT - 5)) ]; then
+        ok "statement/expression dump parity: $b3match/$B3TOT files identical (5 known reference quirks)"
+    else
+        bad "statement/expression dump parity" "matched=$b3match/$B3TOT crash=$b3crash diffs:$b3bad"
+    fi
+else
+    bad "build selfhost/ast.z --stmts" "$(cat "$TMP/b3build.log")"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

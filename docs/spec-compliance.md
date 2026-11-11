@@ -1544,3 +1544,11 @@
 - 实测：**53/59 逐字节一致**（M3-90 为 50）。
 - 未对齐（6）：`comptime_params.z`、`generic_interfaces.z`、4 个 TLS 语料（`@sizeOf(...) as i64`
   的嵌套与长表达式换行处的运算符归属）。
+
+## 附 117：M3-92（2026-11-11）— 阶段 B3 纳入门禁（RFC-0085）
+
+- `tests/selfhost` 新增第 9 项：对 59 个语料文件逐一比较 `selfhost/ast.z --stmts` 与 `z ast --stmts`，
+  要求 **54 个逐字节一致、零崩溃**，并**固定 5 个已知差异文件**（参考实现「跨行括号内 `as` 归属」
+  怪癖：`io.print_int((a +\n b) as i64)` 的 cast 在参考实现里落在调用外）。
+- 同时修掉 `skip_type` 的 `dyn I<T>` 未跳过泛型实参（`generic_interfaces.z` 对齐）。
+- 门禁：`tests/selfhost` **15/15**；逐字节对齐 **54/59**（M3-91 为 53）。

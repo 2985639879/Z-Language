@@ -4935,6 +4935,9 @@ fn skip_type(p: *mut P) -> void {
         if (is_tok(p, "ident")) {
             (*p).i += 1;
         }
+        if (is_tok(p, "lt")) {
+            skip_angle(p);
+        }
         return;
     }
     if (t == selflex.tag_id("ident")) {
