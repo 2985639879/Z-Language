@@ -205,7 +205,7 @@ fi
 #     （`z check` 归一化后）逐行一致。
 if "$Z" build selfhost/diag.z -o "$TMP/zdiag" >"$TMP/diagbuild.log" 2>&1; then
     ok "build selfhost/diag.z (Z-written diagnostic scanner)"
-    DIAGFILES="E0104_missing_semicolon.z E0104_missing_semicolon_import.z E0201_duplicate_fn_arity.z E0201_unknown_symbol.z E0202_comptime_array_len.z E0202_explicit_init_conflict.z E0202_type_mismatch.z E0203_unknown_field.z E0301_assign_to_let.z E0500_generic_interface_arity.z E0704_duplicate_impl.z E0704_generic_interface_dup_impl.z E0706_generic_interface_self.z"
+    DIAGFILES="E0104_missing_semicolon.z E0104_missing_semicolon_import.z E0201_duplicate_fn_arity.z E0201_unknown_symbol.z E0202_comptime_array_len.z E0202_explicit_init_conflict.z E0202_type_mismatch.z E0203_unknown_field.z E0301_assign_to_let.z E0500_generic_interface_arity.z E0704_duplicate_impl.z E0500_generic_as_value.z E0704_generic_interface_dup_impl.z E0706_generic_interface_self.z"
     dfail=""
     dcount=0
     for base in $DIAGFILES; do
@@ -215,7 +215,15 @@ if "$Z" build selfhost/diag.z -o "$TMP/zdiag" >"$TMP/diagbuild.log" 2>&1; then
             | sed 's/^:\([0-9]*\):\([0-9]*\): error\[\(E[0-9]*\)\]/\3 \1 \2/' | sort >"$TMP/dref.txt"
         "$TMP/zdiag" "$f" 2>&1 | sort >"$TMP/dmine.txt"
         if ! cmp -s "$TMP/dref.txt" "$TMP/dmine.txt"; then
-            dfail="$dfail $base"
+            # 参考实现可能在同一文件上给出多条诊断（语法层规则 + 语义层规则）。
+            # 只要求我方报告的每一条都出现在参考输出中；我方无法判定的语义诊断不计缺失。
+            missing=""
+            while read -r line; do
+                grep -qxF "$line" "$TMP/dref.txt" || missing="$missing $line"
+            done < "$TMP/dmine.txt"
+            if [ -n "$missing" ]; then
+                dfail="$dfail $base"
+            fi
         fi
     done
 

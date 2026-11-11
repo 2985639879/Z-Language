@@ -156,6 +156,15 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_immutable_assign(toks, n, base, lets, lv[0], vars_, lv[1]);
     @free(vars_raw, 4096 * 16);
     @free(lets_raw, 4096 * 16);
+    // --- 泛型函数作为值
+    var generics_raw = @alloc(256 * 16) catch |e| {
+        @free(toks_raw, alloc_size * 32);
+        return count;
+    };
+    let generics: *mut str = generics_raw as *mut str;
+    let ng = sc_collect_generics(toks, n, base, generics, 256);
+    count += sc_scan_generic_as_value(toks, n, base, generics, ng);
+    @free(generics_raw, 256 * 16);
     // --- 重复 impl
     count += sc_scan_duplicate_impl(toks, n, base);
     // --- comptime 数组长度不匹配
@@ -1651,6 +1660,88 @@ fn sc_scan_duplicate_impl(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -
         i += 1;
     }
     @free(seen_raw, 64 * 512);
+    return count;
+}
+
+/// 泛型声明名的扁平集合（`fn f<T>`、`struct S<T>`）。
+fn sc_collect_generics(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, out: *mut str, cap:
+    usize) -> usize {
+    var count: usize = 0;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("l_brace")) {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("r_brace")) {
+            if (depth > 0) {
+                depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (depth == 0 and (t.tag == selflex.tag_id("kw_fn") or t.tag == selflex.tag_id(
+            "kw_struct") or t.tag == selflex.tag_id("kw_class") or t.tag == selflex.tag_id("kw_enum")
+            or t.tag == selflex.tag_id("kw_interface"))) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident") and k + 1 < n and sc_tk(
+                toks, k + 1).tag == selflex.tag_id("lt")) {
+                if (count < cap) {
+                    *((out + count)) = sc_name_at(src_base, sc_tk(toks, k));
+                    count += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+/// `let f = identity`（identity 是泛型函数）→ E0500，报在**初始化的泛型名**上。
+fn sc_scan_generic_as_value(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, generics: *mut str,
+    ng: usize) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_let") or t.tag == selflex.tag_id("kw_var")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                var eq = k + 1;
+                var guard: usize = 0;
+                while (eq < n and guard < 16 and sc_tk(toks, eq).tag != selflex.tag_id("eq") and
+                    sc_tk(toks, eq).tag != selflex.tag_id("semicolon")) {
+                    guard += 1;
+                    eq += 1;
+                }
+                if (eq < n and sc_tk(toks, eq).tag == selflex.tag_id("eq")) {
+                    eq += 1;
+                    while (eq < n and sc_is_trivia(sc_tk(toks, eq).tag)) {
+                        eq += 1;
+                    }
+                    if (eq < n and sc_tk(toks, eq).tag == selflex.tag_id("ident") and eq + 1 < n
+                        and sc_tk(toks, eq + 1).tag == selflex.tag_id("semicolon")) {
+                        let nm = sc_name_at(src_base, sc_tk(toks, eq));
+                        if (sc_has_name(generics, ng, nm)) {
+                            let gt = sc_tk(toks, eq);
+                            sc_report("E0500", gt.line, gt.col);
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
     return count;
 }
 
