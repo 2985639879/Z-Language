@@ -2885,3 +2885,1606 @@ fn print_field_shape(p: *mut P, fname: str) -> void {
     }
     (*p).i = i;
 }
+
+// ---------------------------------------------------------------------------
+/// 字符串字面量解码后的字节数（与参考实现的 `text.len` 对齐）。
+fn decoded_len(p: *mut P, t: selflex.Tok) -> usize {
+    var i: usize = 1;
+    var n: usize = 0;
+    let end = t.len - 1;
+    let src = (*p).src;
+    while (i < end) {
+        if (src[t.off + i] == 92) {
+            let c = src[t.off + i + 1];
+            if (c == 120) {
+                i += 4;
+            } else if (c == 117) {
+                // `\u{HEX}`：按码点算 UTF-8 字节数（1/2/3/4）
+                var k = i + 3;
+                var v: usize = 0;
+                while (k < end and src[t.off + k] != 125) {
+                    let h = src[t.off + k];
+                    var d: usize = 0;
+                    if (h >= 48 and h <= 57) {
+                        d = (h - 48) as usize;
+                    } else if (h >= 97 and h <= 102) {
+                        d = (h - 87) as usize;
+                    } else if (h >= 65 and h <= 70) {
+                        d = (h - 55) as usize;
+                    }
+                    v = (v * 16) + d;
+                    k += 1;
+                }
+                i = k + 1;
+                if (v < 128) {
+                    n += 1;
+                } else if (v < 2048) {
+                    n += 2;
+                } else if (v < 65536) {
+                    n += 3;
+                } else {
+                    n += 4;
+                }
+                continue;
+            } else {
+                i += 2;
+            }
+            n += 1;
+            continue;
+        }
+        n += 1;
+        i += 1;
+    }
+    return n;
+}
+
+// 阶段 B3：语句 / 表达式（先建小型 AST，再按参考实现格式打印）
+//
+// 之所以必须先建 AST：dump 是**前缀** S 表达式（`call(callee,args)` 的括号要在 callee 之前
+// 输出），边解析边打印表达不了。
+// ---------------------------------------------------------------------------
+
+// 节点种类
+const K_INT: usize = 1;
+const K_FLT: usize = 2;
+const K_STR: usize = 3;
+const K_CHR: usize = 4;
+const K_BOOL: usize = 5;
+const K_NULL: usize = 6;
+const K_ID: usize = 7;
+const K_SELF: usize = 8;
+const K_FL: usize = 9;
+const K_IX: usize = 10;
+const K_SL: usize = 11;
+const K_CALL: usize = 12;
+const K_UN: usize = 13;
+const K_BI: usize = 14;
+const K_ST: usize = 15;
+const K_ARR: usize = 16;
+const K_EN: usize = 17;
+const K_CAST: usize = 18;
+const K_TRY: usize = 19;
+const K_CATCH: usize = 20;
+const K_ORELSE: usize = 21;
+const K_UNW: usize = 22;
+const K_BUILTIN: usize = 23;
+const K_IF: usize = 24;
+const K_MATCH: usize = 25;
+const K_CT: usize = 26;
+const K_BLK: usize = 27;
+const K_UNS: usize = 28;
+const K_SCP: usize = 29;
+const K_TRYBLK: usize = 30;
+
+const MAX_NODES: usize = 65536;
+const MAX_KIDS: usize = 65536;
+
+struct Node {
+    kind: usize
+    p0: usize
+    p1: usize
+    p2: usize
+    off: usize
+    len: usize
+    n: usize
+}
+
+struct Arena {
+    nodes: *mut Node
+    nn: usize
+    kids: *mut usize
+    nk: usize
+}
+
+fn node_new(a: *mut Arena, kind: usize) -> usize {
+    let idx = (*a).nn;
+    if (idx < MAX_NODES) {
+        *(((*a).nodes + idx)) = Node {
+            kind: kind,
+            p0: 0,
+            p1: 0,
+            p2: 0,
+            off: 0,
+            len: 0,
+            n: 0
+        };
+        (*a).nn += 1;
+    }
+    return idx;
+}
+
+fn node_get(a: *mut Arena, idx: usize) -> Node {
+    return *(((*a).nodes + idx));
+}
+
+fn node_set(a: *mut Arena, idx: usize, nd: Node) -> void {
+    if (idx < MAX_NODES) {
+        *(((*a).nodes + idx)) = nd;
+    }
+}
+
+fn kid_push(a: *mut Arena, v: usize) -> usize {
+    let i = (*a).nk;
+    if (i < MAX_KIDS) {
+        *(((*a).kids + i)) = v;
+        (*a).nk += 1;
+    }
+    return i;
+}
+
+// 运算符 id（与打印名一一对应）
+const OP_MINUS: usize = 1;
+const OP_NOT: usize = 2;
+const OP_BITNOT: usize = 3;
+const OP_DEREF: usize = 4;
+const OP_ADDR: usize = 5;
+const OP_ADDRMUT: usize = 6;
+
+fn un_op_name(id: usize) -> str {
+    if (id == OP_MINUS) {
+        return "neg";
+    }
+    if (id == OP_NOT) {
+        return "not";
+    }
+    if (id == OP_BITNOT) {
+        return "bit_not";
+    }
+    if (id == OP_DEREF) {
+        return "deref";
+    }
+    if (id == OP_ADDR) {
+        return "addr_of";
+    }
+    return "addr_of_mut";
+}
+
+fn bin_op_id(t: usize) -> usize {
+    // 返回 0 表示不是二元运算符；否则 1..N
+    if (t == selflex.tag_id("kw_or")) {
+        return 1;
+    }
+    if (t == selflex.tag_id("kw_and")) {
+        return 2;
+    }
+    if (t == selflex.tag_id("pipe")) {
+        return 3;
+    }
+    if (t == selflex.tag_id("caret")) {
+        return 4;
+    }
+    if (t == selflex.tag_id("amp")) {
+        return 5;
+    }
+    if (t == selflex.tag_id("eq_eq")) {
+        return 6;
+    }
+    if (t == selflex.tag_id("bang_eq")) {
+        return 7;
+    }
+    if (t == selflex.tag_id("lt")) {
+        return 8;
+    }
+    if (t == selflex.tag_id("lt_eq")) {
+        return 9;
+    }
+    if (t == selflex.tag_id("gt")) {
+        return 10;
+    }
+    if (t == selflex.tag_id("gt_eq")) {
+        return 11;
+    }
+    if (t == selflex.tag_id("lt_lt")) {
+        return 12;
+    }
+    if (t == selflex.tag_id("gt_gt")) {
+        return 13;
+    }
+    if (t == selflex.tag_id("plus")) {
+        return 14;
+    }
+    if (t == selflex.tag_id("minus")) {
+        return 15;
+    }
+    if (t == selflex.tag_id("star")) {
+        return 16;
+    }
+    if (t == selflex.tag_id("slash")) {
+        return 17;
+    }
+    if (t == selflex.tag_id("percent")) {
+        return 18;
+    }
+    return 0;
+}
+
+fn bin_op_name(id: usize) -> str {
+    if (id == 1) {
+        return "or_";
+    }
+    if (id == 2) {
+        return "and_";
+    }
+    if (id == 3) {
+        return "bit_or";
+    }
+    if (id == 4) {
+        return "bit_xor";
+    }
+    if (id == 5) {
+        return "bit_and";
+    }
+    if (id == 6) {
+        return "eq";
+    }
+    if (id == 7) {
+        return "ne";
+    }
+    if (id == 8) {
+        return "lt";
+    }
+    if (id == 9) {
+        return "le";
+    }
+    if (id == 10) {
+        return "gt";
+    }
+    if (id == 11) {
+        return "ge";
+    }
+    if (id == 12) {
+        return "shl";
+    }
+    if (id == 13) {
+        return "shr";
+    }
+    if (id == 14) {
+        return "add";
+    }
+    if (id == 15) {
+        return "sub";
+    }
+    if (id == 16) {
+        return "mul";
+    }
+    if (id == 17) {
+        return "div";
+    }
+    return "mod";
+}
+
+fn bin_prec_of(id: usize) -> i32 {
+    if (id == 1) {
+        return 1;
+    }
+    if (id == 2) {
+        return 2;
+    }
+    if (id == 3) {
+        return 3;
+    }
+    if (id == 4) {
+        return 4;
+    }
+    if (id == 5) {
+        return 5;
+    }
+    if (id == 6 or id == 7) {
+        return 6;
+    }
+    if (id >= 8 and id <= 11) {
+        return 7;
+    }
+    if (id == 12 or id == 13) {
+        return 8;
+    }
+    if (id == 14 or id == 15) {
+        return 9;
+    }
+    return 10;
+}
+
+fn skip_inline(p: *mut P) -> void {
+    while (not is_eof(p)) {
+        let t = tag_at(p, 0);
+        if (t == selflex.tag_id("line_comment") or t == selflex.tag_id("doc_comment") or t ==
+            selflex.tag_id("block_comment")) {
+            (*p).i += 1;
+            continue;
+        }
+        return;
+    }
+}
+
+fn tok_off(p: *mut P, k: usize) -> usize {
+    if ((*p).i + k >= (*p).n) {
+        return 0;
+    }
+    return (*(((*p).toks + (*p).i + k))).off;
+}
+
+fn tok_len(p: *mut P, k: usize) -> usize {
+    if ((*p).i + k >= (*p).n) {
+        return 0;
+    }
+    return (*(((*p).toks + (*p).i + k))).len;
+}
+
+fn tok_decoded_len(p: *mut P, k: usize) -> usize {
+    if ((*p).i + k >= (*p).n) {
+        return 0;
+    }
+    return decoded_len(p, *(((*p).toks + (*p).i + k)));
+}
+
+/// 跳过配对的 `(...)`/`[...]`/`{...}`（当前 token 必须是开括号）。
+fn skip_balanced(p: *mut P) -> void {
+    let open = tag_at(p, 0);
+    var close = selflex.tag_id("r_paren");
+    if (open == selflex.tag_id("l_bracket")) {
+        close = selflex.tag_id("r_bracket");
+    } else if (open == selflex.tag_id("l_brace")) {
+        close = selflex.tag_id("r_brace");
+    }
+    var depth: usize = 0;
+    while (not is_eof(p)) {
+        let t = tag_at(p, 0);
+        if (t == open) {
+            depth += 1;
+        } else if (t == close) {
+            depth -= 1;
+            if (depth == 0) {
+                (*p).i += 1;
+                return;
+            }
+        }
+        (*p).i += 1;
+    }
+}
+
+/// 表达式：precedence climbing。
+fn parse_expr(p: *mut P, a: *mut Arena, min_prec: i32) -> usize {
+    var left = parse_unary(p, a);
+    while (true) {
+        skip_inline(p);
+        let t = tag_at(p, 0);
+        if (t == selflex.tag_id("kw_as")) {
+            (*p).i += 1;
+            let type_idx = (*p).i;
+            let before_t = (*p).i;
+            skip_type(p);
+            if ((*p).i == before_t and not is_eof(p)) {
+                (*p).i += 1;
+            }
+            let cidx = node_new(a, K_CAST);
+            var cnd = node_get(a, cidx);
+            cnd.p0 = left;
+            cnd.n = type_idx;
+            node_set(a, cidx, cnd);
+            left = cidx;
+            continue;
+        }
+        let op = bin_op_id(t);
+        if (op == 0) {
+            return left;
+        }
+        let prec = bin_prec_of(op);
+        if (prec < min_prec) {
+            return left;
+        }
+        (*p).i += 1;
+        let right = parse_expr(p, a, prec + 1);
+        let idx = node_new(a, K_BI);
+        var nd = node_get(a, idx);
+        nd.p0 = left;
+        nd.p1 = right;
+        nd.n = op;
+        node_set(a, idx, nd);
+        left = idx;
+    }
+    return left;
+}
+
+fn parse_unary(p: *mut P, a: *mut Arena) -> usize {
+    skip_inline(p);
+    let t = tag_at(p, 0);
+    var opid: usize = 0;
+    if (t == selflex.tag_id("minus")) {
+        opid = OP_MINUS;
+    } else if (t == selflex.tag_id("kw_not")) {
+        opid = OP_NOT;
+    } else if (t == selflex.tag_id("tilde")) {
+        opid = OP_BITNOT;
+    } else if (t == selflex.tag_id("star")) {
+        opid = OP_DEREF;
+    } else if (t == selflex.tag_id("amp")) {
+        if (at_k(p, 1, "kw_mut")) {
+            (*p).i += 2;
+            let inner = parse_unary(p, a);
+            let idx = node_new(a, K_UN);
+            var nd = node_get(a, idx);
+            nd.p0 = inner;
+            nd.n = OP_ADDRMUT;
+            node_set(a, idx, nd);
+            return idx;
+        }
+        opid = OP_ADDR;
+    }
+    if (opid > 0) {
+        (*p).i += 1;
+        let inner = parse_unary(p, a);
+        let idx = node_new(a, K_UN);
+        var nd = node_get(a, idx);
+        nd.p0 = inner;
+        nd.n = opid;
+        node_set(a, idx, nd);
+        return idx;
+    }
+    return parse_postfix(p, a);
+}
+
+fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
+    var cur = parse_primary(p, a);
+    // 结构体初始化：`Type{ field: expr, ... }`（`Type` 刚解析为 K_ID）
+    skip_inline(p);
+    if (is_tok(p, "l_brace") and node_get(a, cur).kind == K_ID) {
+        let idn = node_get(a, cur);
+        (*p).i += 1;
+        var fields: usize = 0;
+        var depth: usize = 1;
+        var expect_name = true;
+        while (not is_eof(p) and depth > 0) {
+            skip_inline(p);
+            let tt = tag_at(p, 0);
+            if (tt == selflex.tag_id("l_brace")) {
+                depth += 1;
+                (*p).i += 1;
+                continue;
+            }
+            if (tt == selflex.tag_id("r_brace")) {
+                depth -= 1;
+                (*p).i += 1;
+                if (depth == 0) {
+                    break;
+                }
+                continue;
+            }
+            if (depth == 1 and expect_name and tt == selflex.tag_id("ident") and at_k(p, 1,
+                "colon")) {
+                fields += 1;
+                (*p).i += 2;
+                let _v = parse_expr(p, a, 1);
+                expect_name = false;
+                continue;
+            }
+            if (depth == 1 and tt == selflex.tag_id("comma")) {
+                expect_name = true;
+                (*p).i += 1;
+                continue;
+            }
+            (*p).i += 1;
+        }
+        let sidx = node_new(a, K_ST);
+        var snd = node_get(a, sidx);
+        snd.off = idn.off;
+        snd.len = idn.len;
+        snd.n = fields;
+        node_set(a, sidx, snd);
+        cur = sidx;
+    }
+    while (true) {
+        skip_inline(p);
+        let t = tag_at(p, 0);
+        if (t == selflex.tag_id("l_paren")) {
+            (*p).i += 1;
+            let kids_start = (*a).nk;
+            var count: usize = 0;
+            while (not is_eof(p)) {
+                skip_inline(p);
+                if (is_tok(p, "r_paren")) {
+                    (*p).i += 1;
+                    break;
+                }
+                if (is_tok(p, "comma")) {
+                    (*p).i += 1;
+                    continue;
+                }
+                let argn = parse_expr(p, a, 1);
+                let _k = kid_push(a, argn);
+                count += 1;
+            }
+            let idx = node_new(a, K_CALL);
+            var nd = node_get(a, idx);
+            nd.p0 = cur;
+            nd.p1 = kids_start;
+            nd.n = count;
+            node_set(a, idx, nd);
+            cur = idx;
+            continue;
+        }
+        if (t == selflex.tag_id("dot") and at_k(p, 1, "ident")) {
+            let off = tok_off(p, 1);
+            let len = tok_len(p, 1);
+            (*p).i += 2;
+            let idx = node_new(a, K_FL);
+            var nd = node_get(a, idx);
+            nd.p0 = cur;
+            nd.off = off;
+            nd.len = len;
+            node_set(a, idx, nd);
+            cur = idx;
+            continue;
+        }
+        if (t == selflex.tag_id("dot_question")) {
+            (*p).i += 1;
+            let idx = node_new(a, K_UNW);
+            var nd = node_get(a, idx);
+            nd.p0 = cur;
+            node_set(a, idx, nd);
+            cur = idx;
+            continue;
+        }
+        if (t == selflex.tag_id("l_bracket")) {
+            (*p).i += 1;
+            skip_inline(p);
+            var startn: usize = 0;
+            if (not is_tok(p, "dot_dot") and not is_tok(p, "r_bracket")) {
+                startn = parse_expr(p, a, 1) + 1;
+            }
+            var endn: usize = 0;
+            if (is_tok(p, "dot_dot")) {
+                (*p).i += 1;
+                skip_inline(p);
+                if (not is_tok(p, "r_bracket")) {
+                    endn = parse_expr(p, a, 1) + 1;
+                }
+            }
+            if (is_tok(p, "r_bracket")) {
+                (*p).i += 1;
+            }
+            if (startn > 0 and endn == 0 and startn - 1 < MAX_NODES) {
+                let idx = node_new(a, K_IX);
+                var nd = node_get(a, idx);
+                nd.p0 = cur;
+                nd.p1 = startn - 1;
+                node_set(a, idx, nd);
+                cur = idx;
+                continue;
+            }
+            let idx2 = node_new(a, K_SL);
+            var nd2 = node_get(a, idx2);
+            nd2.p0 = cur;
+            nd2.p1 = startn;
+            nd2.p2 = endn;
+            node_set(a, idx2, nd2);
+            cur = idx2;
+            continue;
+        }
+        return cur;
+    }
+    return cur;
+}
+
+fn parse_primary(p: *mut P, a: *mut Arena) -> usize {
+    skip_inline(p);
+    let t = tag_at(p, 0);
+    if (t == selflex.tag_id("int_lit")) {
+        let idx = node_new(a, K_INT);
+        var nd = node_get(a, idx);
+        nd.off = tok_off(p, 0);
+        nd.len = tok_len(p, 0);
+        node_set(a, idx, nd);
+        (*p).i += 1;
+        return idx;
+    }
+    if (t == selflex.tag_id("float_lit")) {
+        let idx = node_new(a, K_FLT);
+        var nd = node_get(a, idx);
+        nd.off = tok_off(p, 0);
+        nd.len = tok_len(p, 0);
+        node_set(a, idx, nd);
+        (*p).i += 1;
+        return idx;
+    }
+    if (t == selflex.tag_id("string_lit")) {
+        let idx = node_new(a, K_STR);
+        var nd = node_get(a, idx);
+        nd.n = tok_decoded_len(p, 0);
+        node_set(a, idx, nd);
+        (*p).i += 1;
+        return idx;
+    }
+    if (t == selflex.tag_id("char_lit")) {
+        let idx = node_new(a, K_CHR);
+        var nd = node_get(a, idx);
+        nd.n = 0;
+        node_set(a, idx, nd);
+        (*p).i += 1;
+        return idx;
+    }
+    if (t == selflex.tag_id("kw_true") or t == selflex.tag_id("kw_false")) {
+        let idx = node_new(a, K_BOOL);
+        var nd = node_get(a, idx);
+        if (t == selflex.tag_id("kw_true")) {
+            nd.n = 1;
+        }
+        node_set(a, idx, nd);
+        (*p).i += 1;
+        return idx;
+    }
+    if (t == selflex.tag_id("kw_null")) {
+        let idx = node_new(a, K_NULL);
+        (*p).i += 1;
+        return idx;
+    }
+    if (t == selflex.tag_id("kw_self")) {
+        let idx = node_new(a, K_SELF);
+        (*p).i += 1;
+        return idx;
+    }
+    if (t == selflex.tag_id("ident")) {
+        let idx = node_new(a, K_ID);
+        var nd = node_get(a, idx);
+        nd.off = tok_off(p, 0);
+        nd.len = tok_len(p, 0);
+        node_set(a, idx, nd);
+        (*p).i += 1;
+        return idx;
+    }
+    if (t == selflex.tag_id("dot") and at_k(p, 1, "ident")) {
+        // `.variant` 或 `.variant(payload)`
+        let idx = node_new(a, K_EN);
+        var nd = node_get(a, idx);
+        nd.off = tok_off(p, 1);
+        nd.len = tok_len(p, 1);
+        node_set(a, idx, nd);
+        (*p).i += 2;
+        if (is_tok(p, "l_paren")) {
+            (*p).i += 1;
+            skip_inline(p);
+            if (not is_tok(p, "r_paren")) {
+                let _e = parse_expr(p, a, 1);
+            }
+            if (is_tok(p, "r_paren")) {
+                (*p).i += 1;
+            }
+            var nd2 = node_get(a, idx);
+            nd2.n = 1;
+            node_set(a, idx, nd2);
+        }
+        return idx;
+    }
+    if (t == selflex.tag_id("at")) {
+        // `@name` / `@name(args)` / `@name(T, args)`
+        let idx = node_new(a, K_BUILTIN);
+        var nd = node_get(a, idx);
+        nd.off = tok_off(p, 1);
+        nd.len = tok_len(p, 1);
+        node_set(a, idx, nd);
+        (*p).i += 2;
+        if (is_tok(p, "l_paren")) {
+            (*p).i += 1;
+            let kids_start = (*a).nk;
+            var count: usize = 0;
+            var type_idx: usize = 0;
+            while (not is_eof(p)) {
+                skip_inline(p);
+                if (is_tok(p, "r_paren")) {
+                    (*p).i += 1;
+                    break;
+                }
+                if (is_tok(p, "comma")) {
+                    (*p).i += 1;
+                    continue;
+                }
+                // 第一个实参可能是类型（@sizeOf(T)）——用保守判断：`ident` 后跟 `)`/`,`
+                // 且形如类型名时按 shape 处理；否则按表达式。
+                let save = (*p).i;
+                let tt = tag_at(p, 0);
+                if (count == 0 and (tt == selflex.tag_id("ident") or tt == selflex.tag_id(
+                    "l_bracket") or tt == selflex.tag_id("question") or tt == selflex.tag_id(
+                    "asterisk"))) {
+                    if (at_k(p, 1, "r_paren") or at_k(p, 1, "comma")) {
+                        type_idx = save;
+                        // 只消费一个 ident
+                        (*p).i += 1;
+                        count += 1;
+                        continue;
+                    }
+                }
+                let argn = parse_expr(p, a, 1);
+                let _k = kid_push(a, argn);
+                count += 1;
+            }
+            var nd2 = node_get(a, idx);
+            nd2.p0 = kids_start;
+            nd2.p1 = count;
+            nd2.n = type_idx;
+            node_set(a, idx, nd2);
+        }
+        return idx;
+    }
+    if (t == selflex.tag_id("l_paren")) {
+        (*p).i += 1;
+        let inner = parse_expr(p, a, 1);
+        if (is_tok(p, "r_paren")) {
+            (*p).i += 1;
+        }
+        return inner;
+    }
+    if (t == selflex.tag_id("l_bracket")) {
+        // 数组字面量：`[N]T{...}` 或 `[_]T{...}`
+        skip_balanced(p);
+        skip_type(p);
+        var count: usize = 0;
+        if (is_tok(p, "l_brace")) {
+            (*p).i += 1;
+            while (not is_eof(p)) {
+                skip_inline(p);
+                if (is_tok(p, "r_brace")) {
+                    (*p).i += 1;
+                    break;
+                }
+                if (is_tok(p, "comma")) {
+                    (*p).i += 1;
+                    continue;
+                }
+                let _e = parse_expr(p, a, 1);
+                count += 1;
+            }
+        }
+        let idx = node_new(a, K_ARR);
+        var nd = node_get(a, idx);
+        nd.n = count;
+        node_set(a, idx, nd);
+        return idx;
+    }
+    if (t == selflex.tag_id("ident") or t == selflex.tag_id("kw_self")) {}
+    if (t == selflex.tag_id("l_brace")) {
+        skip_balanced(p);
+        return node_new(a, K_BLK);
+    }
+    if (t == selflex.tag_id("kw_unsafe")) {
+        (*p).i += 1;
+        skip_balanced(p);
+        return node_new(a, K_UNS);
+    }
+    if (t == selflex.tag_id("kw_scope")) {
+        (*p).i += 1;
+        skip_balanced(p);
+        return node_new(a, K_SCP);
+    }
+    if (t == selflex.tag_id("kw_comptime")) {
+        (*p).i += 1;
+        skip_balanced(p);
+        return node_new(a, K_CT);
+    }
+    if (t == selflex.tag_id("kw_try")) {
+        (*p).i += 1;
+        if (is_tok(p, "l_brace")) {
+            skip_balanced(p);
+            return node_new(a, K_TRYBLK);
+        }
+        let inner = parse_unary(p, a);
+        let idx = node_new(a, K_TRY);
+        var nd = node_get(a, idx);
+        nd.p0 = inner;
+        node_set(a, idx, nd);
+        return idx;
+    }
+    if (t == selflex.tag_id("kw_if")) {
+        (*p).i += 1;
+        var branches: usize = 0;
+        var has_else: usize = 0;
+        // if (cond) {..} else if ... else {..}
+        while (not is_eof(p)) {
+            skip_inline(p);
+            if (is_tok(p, "l_paren")) {
+                skip_balanced(p);
+            }
+            branches += 1;
+            skip_inline(p);
+            if (is_tok(p, "l_brace")) {
+                skip_balanced(p);
+            }
+            skip_inline(p);
+            if (is_tok(p, "kw_else")) {
+                (*p).i += 1;
+                skip_inline(p);
+                if (is_tok(p, "kw_if")) {
+                    (*p).i += 1;
+                    continue;
+                }
+                has_else = 1;
+                skip_inline(p);
+                if (is_tok(p, "l_brace")) {
+                    skip_balanced(p);
+                }
+            }
+            break;
+        }
+        let idx = node_new(a, K_IF);
+        var nd = node_get(a, idx);
+        nd.n = branches;
+        nd.p0 = has_else;
+        node_set(a, idx, nd);
+        return idx;
+    }
+    if (t == selflex.tag_id("kw_match")) {
+        (*p).i += 1;
+        var arms: usize = 0;
+        if (is_tok(p, "l_paren")) {
+            skip_balanced(p);
+        }
+        skip_inline(p);
+        if (is_tok(p, "l_brace")) {
+            (*p).i += 1;
+            var depth: usize = 1;
+            while (not is_eof(p) and depth > 0) {
+                let tt = tag_at(p, 0);
+                if (tt == selflex.tag_id("l_brace")) {
+                    depth += 1;
+                } else if (tt == selflex.tag_id("r_brace")) {
+                    depth -= 1;
+                    if (depth == 0) {
+                        (*p).i += 1;
+                        break;
+                    }
+                } else if (depth == 1 and tt == selflex.tag_id("fat_arrow")) {
+                    arms += 1;
+                }
+                (*p).i += 1;
+            }
+        }
+        let idx = node_new(a, K_MATCH);
+        var nd = node_get(a, idx);
+        nd.n = arms;
+        node_set(a, idx, nd);
+        return idx;
+    }
+    // 结构与字面量初始化：`Type{...}` / `Type<T>{...}`
+    if (t == selflex.tag_id("ident") or t == selflex.tag_id("l_brace")) {}
+    // 兜底
+    if (not is_eof(p)) {
+        (*p).i += 1;
+    }
+    return node_new(a, K_NULL);
+}
+
+// 打印节点
+fn print_node(p: *mut P, a: *mut Arena, idx: usize) -> void {
+    if (idx >= MAX_NODES) {
+        pr("null");
+        return;
+    }
+    let nd = node_get(a, idx);
+    if (nd.kind == K_INT) {
+        pr("int(");
+        pr(selflex.substr_ptr((&mut (*p).src[0]) as *mut u8, nd.off, nd.off + nd.len));
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_FLT) {
+        pr("flt(");
+        pr(selflex.substr_ptr((&mut (*p).src[0]) as *mut u8, nd.off, nd.off + nd.len));
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_STR) {
+        pr("str(");
+        pr_num(nd.n);
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_CHR) {
+        pr("chr(");
+        pr_num(nd.n);
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_BOOL) {
+        pr("bool(");
+        pr_num(nd.n);
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_NULL) {
+        pr("null");
+        return;
+    }
+    if (nd.kind == K_ID) {
+        pr("id(");
+        pr(selflex.substr_ptr((&mut (*p).src[0]) as *mut u8, nd.off, nd.off + nd.len));
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_SELF) {
+        pr("self");
+        return;
+    }
+    if (nd.kind == K_FL) {
+        pr("fl(");
+        print_node(p, a, nd.p0);
+        pr(",");
+        pr(selflex.substr_ptr((&mut (*p).src[0]) as *mut u8, nd.off, nd.off + nd.len));
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_IX) {
+        pr("ix(");
+        print_node(p, a, nd.p0);
+        pr(",");
+        print_node(p, a, nd.p1);
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_SL) {
+        pr("sl(");
+        print_node(p, a, nd.p0);
+        pr(",");
+        if (nd.p1 == 0) {
+            pr("-");
+        } else {
+            print_node(p, a, nd.p1 - 1);
+        }
+        pr(",");
+        if (nd.p2 == 0) {
+            pr("-");
+        } else {
+            print_node(p, a, nd.p2 - 1);
+        }
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_CALL) {
+        pr("call(");
+        print_node(p, a, nd.p0);
+        var k: usize = 0;
+        while (k < nd.n) {
+            pr(",");
+            print_node(p, a, *(((*a).kids + nd.p1 + k)));
+            k += 1;
+        }
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_UN) {
+        pr("un(");
+        pr(un_op_name(nd.n));
+        pr(",");
+        print_node(p, a, nd.p0);
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_BI) {
+        pr("bi(");
+        pr(bin_op_name(nd.n));
+        pr(",");
+        print_node(p, a, nd.p0);
+        pr(",");
+        print_node(p, a, nd.p1);
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_ST) {
+        pr("st(");
+        pr(selflex.substr_ptr((&mut (*p).src[0]) as *mut u8, nd.off, nd.off + nd.len));
+        pr(",");
+        pr_num(nd.n);
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_ARR) {
+        pr("arr(");
+        pr_num(nd.n);
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_EN) {
+        pr("en(");
+        pr(selflex.substr_ptr((&mut (*p).src[0]) as *mut u8, nd.off, nd.off + nd.len));
+        pr(",");
+        pr_num(nd.n);
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_CAST) {
+        pr("cast(");
+        print_node(p, a, nd.p0);
+        pr(",");
+        if (nd.n > 0) {
+            (*p).i = nd.n;
+            print_shape(p);
+        } else {
+            pr("-");
+        }
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_TRY) {
+        pr("try(");
+        print_node(p, a, nd.p0);
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_TRYBLK) {
+        pr("tryblk");
+        return;
+    }
+    if (nd.kind == K_CATCH) {
+        pr("catch(");
+        print_node(p, a, nd.p0);
+        pr(",");
+        if (nd.len > 0) {
+            pr(selflex.substr_ptr((&mut (*p).src[0]) as *mut u8, nd.off, nd.off + nd.len));
+        } else {
+            pr("-");
+        }
+        pr(",");
+        print_node(p, a, nd.p1);
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_ORELSE) {
+        pr("orelse(");
+        print_node(p, a, nd.p0);
+        pr(",");
+        print_node(p, a, nd.p1);
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_UNW) {
+        pr("unw(");
+        print_node(p, a, nd.p0);
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_BUILTIN) {
+        pr("@");
+        pr(selflex.substr_ptr((&mut (*p).src[0]) as *mut u8, nd.off, nd.off + nd.len));
+        pr("(");
+        var first = true;
+        if (nd.n > 0) {
+            (*p).i = nd.n;
+            print_shape(p);
+            first = false;
+        }
+        var k: usize = 0;
+        while (k < nd.p1) {
+            if (not first) {
+                pr(",");
+            }
+            first = false;
+            print_node(p, a, *(((*a).kids + nd.p0 + k)));
+            k += 1;
+        }
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_IF) {
+        pr("if(");
+        pr_num(nd.n);
+        pr(",");
+        pr_num(nd.p0);
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_MATCH) {
+        pr("match(");
+        pr_num(nd.n);
+        pr(")");
+        return;
+    }
+    if (nd.kind == K_CT) {
+        pr("ct");
+        return;
+    }
+    if (nd.kind == K_BLK) {
+        pr("blk");
+        return;
+    }
+    if (nd.kind == K_UNS) {
+        pr("uns");
+        return;
+    }
+    if (nd.kind == K_SCP) {
+        pr("scp");
+        return;
+    }
+    pr("null");
+}
+
+// ---------------------------------------------------------------------------
+// 语句级 dump（AST 版）
+// ---------------------------------------------------------------------------
+
+fn end_stmt2(p: *mut P) -> void {
+    var guard: usize = 0;
+    while (not is_eof(p) and guard < 4096) {
+        guard += 1;
+        if (is_tok(p, "semicolon")) {
+            (*p).i += 1;
+            return;
+        }
+        if (is_tok(p, "newline") or is_tok(p, "r_brace")) {
+            return;
+        }
+        if (is_tok(p, "line_comment") or is_tok(p, "doc_comment") or is_tok(p, "block_comment")) {
+            (*p).i += 1;
+            return;
+        }
+        (*p).i += 1;
+    }
+}
+
+fn skip_body(p: *mut P) -> void {
+    skip_inline(p);
+    if (is_tok(p, "l_brace")) {
+        skip_balanced(p);
+    }
+}
+
+fn assign_op_label(t: usize) -> str {
+    if (t == selflex.tag_id("eq")) {
+        return "assign";
+    }
+    if (t == selflex.tag_id("plus_eq")) {
+        return "add";
+    }
+    if (t == selflex.tag_id("minus_eq")) {
+        return "sub";
+    }
+    if (t == selflex.tag_id("star_eq")) {
+        return "mul";
+    }
+    if (t == selflex.tag_id("slash_eq")) {
+        return "div";
+    }
+    if (t == selflex.tag_id("percent_eq")) {
+        return "mod";
+    }
+    if (t == selflex.tag_id("amp_eq")) {
+        return "bit_and";
+    }
+    if (t == selflex.tag_id("pipe_eq")) {
+        return "bit_or";
+    }
+    if (t == selflex.tag_id("caret_eq")) {
+        return "bit_xor";
+    }
+    if (t == selflex.tag_id("lt_lt_eq")) {
+        return "shl";
+    }
+    return "shr";
+}
+
+fn dump_stmt2(p: *mut P, a: *mut Arena) -> void {
+    skip_trivia(p);
+    let t = tag_at(p, 0);
+    if (t == selflex.tag_id("kw_let") or t == selflex.tag_id("kw_var")) {
+        let is_var = (t == selflex.tag_id("kw_var"));
+        (*p).i += 1;
+        var name: str = "";
+        if (is_tok(p, "ident")) {
+            name = text_at(p, 0);
+            (*p).i += 1;
+        }
+        pr("let ");
+        pr(name);
+        if (is_var) {
+            pr(" var ");
+        } else {
+            pr(" cst ");
+        }
+        if (is_tok(p, "colon")) {
+            (*p).i += 1;
+            print_shape(p);
+        } else {
+            pr("-");
+        }
+        pr(" ");
+        if (is_tok(p, "eq")) {
+            (*p).i += 1;
+            let init = parse_expr(p, a, 1);
+            print_node(p, a, init);
+        } else {
+            pr("-");
+        }
+        end_stmt2(p);
+        io.println("");
+        return;
+    }
+    if (t == selflex.tag_id("kw_return")) {
+        (*p).i += 1;
+        pr("return ");
+        skip_inline(p);
+        if (is_tok(p, "semicolon") or is_tok(p, "r_brace") or is_eof(p) or is_tok(p, "newline")) {
+            pr("-");
+        } else {
+            let e = parse_expr(p, a, 1);
+            print_node(p, a, e);
+        }
+        end_stmt2(p);
+        io.println("");
+        return;
+    }
+    if (t == selflex.tag_id("kw_break")) {
+        (*p).i += 1;
+        pr("break");
+        end_stmt2(p);
+        io.println("");
+        return;
+    }
+    if (t == selflex.tag_id("kw_continue")) {
+        (*p).i += 1;
+        pr("continue");
+        end_stmt2(p);
+        io.println("");
+        return;
+    }
+    if (t == selflex.tag_id("kw_defer")) {
+        (*p).i += 1;
+        pr("defer");
+        // 跳过一条语句
+        var depth: usize = 0;
+        while (not is_eof(p)) {
+            let tt = tag_at(p, 0);
+            if (tt == selflex.tag_id("l_brace")) {
+                depth += 1;
+            } else if (tt == selflex.tag_id("r_brace")) {
+                if (depth == 0) {
+                    break;
+                }
+                depth -= 1;
+            } else if (tt == selflex.tag_id("semicolon") and depth == 0) {
+                (*p).i += 1;
+                break;
+            }
+            (*p).i += 1;
+        }
+        io.println("");
+        return;
+    }
+    if (t == selflex.tag_id("kw_while")) {
+        (*p).i += 1;
+        pr("while ");
+        skip_inline(p);
+        if (is_tok(p, "l_paren")) {
+            (*p).i += 1;
+            let cond = parse_expr(p, a, 1);
+            print_node(p, a, cond);
+            if (is_tok(p, "r_paren")) {
+                (*p).i += 1;
+            }
+        } else {
+            let cond2 = parse_expr(p, a, 1);
+            print_node(p, a, cond2);
+        }
+        skip_body(p);
+        io.println("");
+        return;
+    }
+    if (t == selflex.tag_id("kw_for")) {
+        (*p).i += 1;
+        pr("for ");
+        skip_inline(p);
+        if (is_tok(p, "l_paren")) {
+            (*p).i += 1;
+            var binding: str = "";
+            if (is_tok(p, "ident")) {
+                binding = text_at(p, 0);
+                (*p).i += 1;
+            }
+            if (is_tok(p, "kw_in")) {
+                (*p).i += 1;
+            }
+            pr(binding);
+            pr(" ");
+            let it = parse_expr(p, a, 1);
+            print_node(p, a, it);
+            if (is_tok(p, "r_paren")) {
+                (*p).i += 1;
+            }
+        }
+        skip_body(p);
+        io.println("");
+        return;
+    }
+    if (t == selflex.tag_id("l_brace")) {
+        pr("block");
+        skip_balanced(p);
+        io.println("");
+        return;
+    }
+    if (t == selflex.tag_id("kw_spawn") or t == selflex.tag_id("kw_detach")) {
+        let is_detach = (t == selflex.tag_id("kw_detach"));
+        (*p).i += 1;
+        pr("spawn detach=");
+        if (is_detach) {
+            pr("1 ");
+        } else {
+            pr("0 ");
+        }
+        let callee = parse_expr(p, a, 1);
+        print_node(p, a, callee);
+        end_stmt2(p);
+        io.println("");
+        return;
+    }
+    // 赋值或表达式语句
+    let target = parse_expr(p, a, 1);
+    skip_inline(p);
+    let t2 = tag_at(p, 0);
+    if (t2 == selflex.tag_id("eq") or t2 == selflex.tag_id("plus_eq") or t2 == selflex.tag_id(
+        "minus_eq") or t2 == selflex.tag_id("star_eq") or t2 == selflex.tag_id("slash_eq") or t2 ==
+        selflex.tag_id("percent_eq") or t2 == selflex.tag_id("amp_eq") or t2 == selflex.tag_id(
+        "pipe_eq") or t2 == selflex.tag_id("caret_eq") or t2 == selflex.tag_id("lt_lt_eq") or t2 ==
+        selflex.tag_id("gt_gt_eq")) {
+        let label = assign_op_label(t2);
+        (*p).i += 1;
+        let value = parse_expr(p, a, 1);
+        pr("assign ");
+        pr(label);
+        pr(" ");
+        print_node(p, a, target);
+        pr(" ");
+        print_node(p, a, value);
+        end_stmt2(p);
+        io.println("");
+        return;
+    }
+    pr("expr ");
+    print_node(p, a, target);
+    end_stmt2(p);
+    io.println("");
+}
+
+fn indent(depth: usize) -> void {
+    var i: usize = 0;
+    while (i < depth) {
+        pr("  ");
+        i += 1;
+    }
+}
+
+/// 语句级 dump 的公开入口（与 `z ast --stmts` 同格式）。
+pub fn dump_bodies(alloc_size: usize, src: str, path: str) -> i32 {
+    var toks_raw = @alloc(alloc_size * 32) catch |e| {
+        return -1;
+    };
+    var toks: *mut selflex.Tok = toks_raw as *mut selflex.Tok;
+    var nodes_raw = @alloc(MAX_NODES * 64) catch |e| {
+        @free(toks_raw, alloc_size * 32);
+        return -1;
+    };
+    var kids_raw = @alloc(MAX_KIDS * 8) catch |e| {
+        @free(nodes_raw, MAX_NODES * 64);
+        @free(toks_raw, alloc_size * 32);
+        return -1;
+    };
+    var errs: usize = 0;
+    let n = selflex.lex_into(src, toks, alloc_size, &mut errs);
+    var p = P { src: src, path: path, toks: toks, n: n, i: 0 };
+    var a = Arena {
+        nodes: nodes_raw as *mut Node,
+        nn: 0,
+        kids: kids_raw as *mut usize,
+        nk: 0
+    };
+    while (true) {
+        skip_trivia(&mut p);
+        if (is_eof(&mut p)) {
+            break;
+        }
+        let t = tag_at(&mut p, 0);
+        if (t == selflex.tag_id("kw_pub") or t == selflex.tag_id("kw_extern") or t == selflex.
+            tag_id("kw_shared")) {
+            p.i += 1;
+            continue;
+        }
+        if (t == selflex.tag_id("hash")) {
+            while (not is_eof(&mut p)) {
+                if (is_tok(&mut p, "r_bracket")) {
+                    p.i += 1;
+                    break;
+                }
+                p.i += 1;
+            }
+            continue;
+        }
+        if (t == selflex.tag_id("kw_fn")) {
+            dump_fn2(&mut p, &mut a);
+            continue;
+        }
+        skip_item(&mut p);
+    }
+    @free(kids_raw, MAX_KIDS * 8);
+    @free(nodes_raw, MAX_NODES * 64);
+    @free(toks_raw, alloc_size * 32);
+    return 0 - (errs as i32);
+}
+
+fn dump_fn2(p: *mut P, a: *mut Arena) -> void {
+    (*p).i += 1; // kw_fn
+    var name: str = "";
+    if (is_tok(p, "ident")) {
+        name = text_at(p, 0);
+        (*p).i += 1;
+    }
+    skip_angle(p);
+    if (is_tok(p, "l_paren")) {
+        skip_balanced(p);
+    }
+    while (not is_eof(p)) {
+        let t = tag_at(p, 0);
+        if (t == selflex.tag_id("l_brace") or t == selflex.tag_id("semicolon")) {
+            break;
+        }
+        (*p).i += 1;
+    }
+    if (is_tok(p, "semicolon") or is_eof(p)) {
+        return;
+    }
+    let body_open = (*p).i;
+    // 计数：扫描顶层语句起始位置
+    var starts_raw = @alloc(4096 * 8) catch |e| {
+        return;
+    };
+    let starts: *mut usize = starts_raw as *mut usize;
+    var count: usize = 0;
+    (*p).i = body_open + 1;
+    while (not is_eof(p)) {
+        skip_trivia(p);
+        if (is_eof(p) or is_tok(p, "r_brace")) {
+            break;
+        }
+        if (count < 4096) {
+            *((starts + count)) = (*p).i;
+        }
+        count += 1;
+        skip_stmt_top(p);
+    }
+    pr((*p).path);
+    pr(" body ");
+    pr(name);
+    pr(" stmts=");
+    pr_num(count);
+    io.println("");
+    var k: usize = 0;
+    while (k < count and k < 4096) {
+        (*p).i = *((starts + k));
+        indent(1);
+        dump_stmt2(p, a);
+        k += 1;
+    }
+    (*p).i = body_open;
+    skip_balanced(p);
+    @free(starts_raw, 4096 * 8);
+}
+
+/// 跳过 body 里的一条顶层语句（用于计数）。
+fn skip_stmt_top(p: *mut P) -> void {
+    var depth: usize = 0;
+    while (not is_eof(p)) {
+        let t = tag_at(p, 0);
+        if (t == selflex.tag_id("l_brace")) {
+            depth += 1;
+            (*p).i += 1;
+            continue;
+        }
+        if (t == selflex.tag_id("r_brace")) {
+            if (depth == 0) {
+                return;
+            }
+            depth -= 1;
+            (*p).i += 1;
+            continue;
+        }
+        if (t == selflex.tag_id("semicolon") and depth == 0) {
+            (*p).i += 1;
+            return;
+        }
+        if (depth == 0 and t == selflex.tag_id("newline")) {
+            (*p).i += 1;
+            return;
+        }
+        (*p).i += 1;
+    }
+}
+
+/// 跳过类型（与 print_shape 的消费保持一致，但不打印）。返回起始 token 索引。
+fn skip_type(p: *mut P) -> void {
+    skip_inline(p);
+    let t = tag_at(p, 0);
+    if (t == selflex.tag_id("l_bracket")) {
+        // `[N]T` / `[]T` / `[*]T` / `[_]T` / `[N:p]T`
+        (*p).i += 1;
+        var depth: usize = 1;
+        while (not is_eof(p) and depth > 0) {
+            let tt = tag_at(p, 0);
+            if (tt == selflex.tag_id("l_bracket")) {
+                depth += 1;
+            } else if (tt == selflex.tag_id("r_bracket")) {
+                depth -= 1;
+                (*p).i += 1;
+                if (depth == 0) {
+                    break;
+                }
+                continue;
+            }
+            (*p).i += 1;
+        }
+        skip_type(p);
+        return;
+    }
+    if (t == selflex.tag_id("question") or t == selflex.tag_id("bang")) {
+        (*p).i += 1;
+        skip_type(p);
+        return;
+    }
+    if (t == selflex.tag_id("amp") or t == selflex.tag_id("star")) {
+        (*p).i += 1;
+        if (is_tok(p, "kw_mut")) {
+            (*p).i += 1;
+        }
+        skip_type(p);
+        return;
+    }
+    if (t == selflex.tag_id("kw_fn")) {
+        (*p).i += 1;
+        if (is_tok(p, "l_paren")) {
+            skip_balanced(p);
+        }
+        if (is_tok(p, "arrow")) {
+            (*p).i += 1;
+            skip_type(p);
+        }
+        return;
+    }
+    if (t == selflex.tag_id("kw_dyn")) {
+        (*p).i += 1;
+        if (is_tok(p, "ident")) {
+            (*p).i += 1;
+        }
+        return;
+    }
+    if (t == selflex.tag_id("ident")) {
+        (*p).i += 1;
+        while (is_tok(p, "dot") and at_k(p, 1, "ident")) {
+            (*p).i += 2;
+        }
+        if (is_tok(p, "bang")) {
+            (*p).i += 1;
+            skip_type(p);
+            return;
+        }
+        if (is_tok(p, "lt")) {
+            skip_angle(p);
+        }
+        return;
+    }
+    // 无法识别：消费一个 token 保证推进
+    if (not is_eof(p)) {
+        (*p).i += 1;
+    }
+}

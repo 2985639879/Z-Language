@@ -1448,3 +1448,14 @@
 - **未完成（如实）**：Z 版语句/表达式 parser 本轮未完成。方向已确认：必须先在 Z 侧建**小型表达式
   AST**（前缀 S 表达式无法边解析边打印——`call(callee,…)` 需要包住已解析的 callee），半成品已删除，
   未接入任何门禁。
+
+## 附 106：M3-81（2026-11-11）— 自举阶段 B3 实现：Z 版语句/表达式 parser（RFC-0085）
+
+- `std/selfparse.z` 新增：表达式 **AST 节点池**（`Node` + children 数组）、precedence-climbing
+  表达式解析（含一元/后缀/`as` 转换/结构体初始化/`@builtin`/枚举/数组/`if`/`match`/`try`/块）、
+  语句解析（let/var、表达式语句、赋值与复合赋值、return/break/continue/defer、while/for、
+  裸块、`spawn detach=N`）；`selfhost/ast.z --stmts` 与 `z ast --stmts` 同格式。
+- **实测**：`examples/` + `tests/cases/` **59 个文件中 19 个逐字节一致**（40 个仍不一致：
+  if/match 作表达式、catch/orelse 后缀、for 区间、函数体内 `#[test]` 等）。
+- 门禁：`tests/selfhost` **13/13**（仍只断言声明级全等 112 文件 + 判据工具，**未**把 B3 半成品
+  计入通过项）。
