@@ -12,6 +12,7 @@
 //! Z 写法约定（本项目实测有效的形态）：可写参数用 `*mut T`，写字段用 `(*p).f = v`，
 //! 同一函数里频繁访问的字段先取局部变量，避免借用冲突。
 
+import std.io;
 import std.obs_rt;
 import std.text;
 
@@ -425,4 +426,581 @@ fn skip_operator(src: str, start: usize, lx: *mut Lexer) -> usize {
     }
     (*lx).toks = (*lx).toks + 1;
     return start + 1;
+}
+
+// ---------------------------------------------------------------------------
+// 阶段 B 第 1 步：**完整 token 流**（与参考实现 `z lex --tokens` 逐 token 一致）
+//
+// 输出格式：`<tag> <line> <col> <offset> <len>`（1-based line/col，跳过 eof），
+// 与 `compiler/src/lexer.zig` + `token.Token` 的字段完全对应。
+// ---------------------------------------------------------------------------
+
+/// 关键字 → tag 名（与 `compiler/src/token.zig` 的 kw_* 逐一对应）。
+struct KwEntry {
+    word: str
+    tag: str
+}
+
+const KW_TABLE: [45]KwEntry = [45]KwEntry{
+    KwEntry { word: "module", tag: "kw_module" },
+    KwEntry { word: "import", tag: "kw_import" },
+    KwEntry { word: "as", tag: "kw_as" },
+    KwEntry { word: "const", tag: "kw_const" },
+    KwEntry { word: "fn", tag: "kw_fn" },
+    KwEntry { word: "pub", tag: "kw_pub" },
+    KwEntry { word: "extern", tag: "kw_extern" },
+    KwEntry { word: "struct", tag: "kw_struct" },
+    KwEntry { word: "class", tag: "kw_class" },
+    KwEntry { word: "interface", tag: "kw_interface" },
+    KwEntry { word: "impl", tag: "kw_impl" },
+    KwEntry { word: "enum", tag: "kw_enum" },
+    KwEntry { word: "let", tag: "kw_let" },
+    KwEntry { word: "var", tag: "kw_var" },
+    KwEntry { word: "mut", tag: "kw_mut" },
+    KwEntry { word: "self", tag: "kw_self" },
+    KwEntry { word: "Self", tag: "kw_self_type" },
+    KwEntry { word: "if", tag: "kw_if" },
+    KwEntry { word: "else", tag: "kw_else" },
+    KwEntry { word: "while", tag: "kw_while" },
+    KwEntry { word: "for", tag: "kw_for" },
+    KwEntry { word: "in", tag: "kw_in" },
+    KwEntry { word: "match", tag: "kw_match" },
+    KwEntry { word: "return", tag: "kw_return" },
+    KwEntry { word: "break", tag: "kw_break" },
+    KwEntry { word: "continue", tag: "kw_continue" },
+    KwEntry { word: "defer", tag: "kw_defer" },
+    KwEntry { word: "try", tag: "kw_try" },
+    KwEntry { word: "catch", tag: "kw_catch" },
+    KwEntry { word: "orelse", tag: "kw_orelse" },
+    KwEntry { word: "null", tag: "kw_null" },
+    KwEntry { word: "true", tag: "kw_true" },
+    KwEntry { word: "false", tag: "kw_false" },
+    KwEntry { word: "and", tag: "kw_and" },
+    KwEntry { word: "or", tag: "kw_or" },
+    KwEntry { word: "not", tag: "kw_not" },
+    KwEntry { word: "comptime", tag: "kw_comptime" },
+    KwEntry { word: "unsafe", tag: "kw_unsafe" },
+    KwEntry { word: "async", tag: "kw_async" },
+    KwEntry { word: "await", tag: "kw_await" },
+    KwEntry { word: "scope", tag: "kw_scope" },
+    KwEntry { word: "spawn", tag: "kw_spawn" },
+    KwEntry { word: "dyn", tag: "kw_dyn" },
+    KwEntry { word: "shared", tag: "kw_shared" },
+    KwEntry { word: "detach", tag: "kw_detach" }
+};
+
+fn keyword_tag(word: str) -> str {
+    var i: usize = 0;
+    while (i < 45) {
+        if (text.eql(word, KW_TABLE[i].word)) {
+            return KW_TABLE[i].tag;
+        }
+        i += 1;
+    }
+    return "";
+}
+
+/// 3 字符运算符 → tag 名；未命中返回 ""。
+fn op3_tag(c0: u8, c1: u8, c2: u8) -> str {
+    if (c0 == 60 and c1 == 60 and c2 == 61) {
+        return "lt_lt_eq";
+    }
+    if (c0 == 62 and c1 == 62 and c2 == 61) {
+        return "gt_gt_eq";
+    }
+    return "";
+}
+
+/// 2 字符运算符 → tag 名；未命中返回 ""。
+fn operator_tag(c0: u8, c1: u8) -> str {
+    if (c0 == 61 and c1 == 61) {
+        return "eq_eq";
+    }
+    if (c0 == 33 and c1 == 61) {
+        return "bang_eq";
+    }
+    if (c0 == 60 and c1 == 61) {
+        return "lt_eq";
+    }
+    if (c0 == 62 and c1 == 61) {
+        return "gt_eq";
+    }
+    if (c0 == 60 and c1 == 60) {
+        return "lt_lt";
+    }
+    if (c0 == 62 and c1 == 62) {
+        return "gt_gt";
+    }
+    if (c0 == 45 and c1 == 62) {
+        return "arrow";
+    }
+    if (c0 == 61 and c1 == 62) {
+        return "fat_arrow";
+    }
+    if (c0 == 46 and c1 == 46) {
+        return "dot_dot";
+    }
+    if (c0 == 46 and c1 == 63) {
+        return "dot_question";
+    }
+    if (c0 == 43 and c1 == 61) {
+        return "plus_eq";
+    }
+    if (c0 == 45 and c1 == 61) {
+        return "minus_eq";
+    }
+    if (c0 == 42 and c1 == 61) {
+        return "star_eq";
+    }
+    if (c0 == 47 and c1 == 61) {
+        return "slash_eq";
+    }
+    if (c0 == 37 and c1 == 61) {
+        return "percent_eq";
+    }
+    if (c0 == 38 and c1 == 61) {
+        return "amp_eq";
+    }
+    if (c0 == 124 and c1 == 61) {
+        return "pipe_eq";
+    }
+    if (c0 == 94 and c1 == 61) {
+        return "caret_eq";
+    }
+    return "";
+}
+
+/// 1 字符运算符/标点 → tag 名；未命中返回 ""。
+fn punct_tag(c0: u8) -> str {
+    if (c0 == 40) {
+        return "l_paren";
+    }
+    if (c0 == 41) {
+        return "r_paren";
+    }
+    if (c0 == 123) {
+        return "l_brace";
+    }
+    if (c0 == 125) {
+        return "r_brace";
+    }
+    if (c0 == 91) {
+        return "l_bracket";
+    }
+    if (c0 == 93) {
+        return "r_bracket";
+    }
+    if (c0 == 44) {
+        return "comma";
+    }
+    if (c0 == 58) {
+        return "colon";
+    }
+    if (c0 == 59) {
+        return "semicolon";
+    }
+    if (c0 == 46) {
+        return "dot";
+    }
+    if (c0 == 63) {
+        return "question";
+    }
+    if (c0 == 33) {
+        return "bang";
+    }
+    if (c0 == 43) {
+        return "plus";
+    }
+    if (c0 == 45) {
+        return "minus";
+    }
+    if (c0 == 42) {
+        return "star";
+    }
+    if (c0 == 47) {
+        return "slash";
+    }
+    if (c0 == 37) {
+        return "percent";
+    }
+    if (c0 == 38) {
+        return "amp";
+    }
+    if (c0 == 124) {
+        return "pipe";
+    }
+    if (c0 == 94) {
+        return "caret";
+    }
+    if (c0 == 126) {
+        return "tilde";
+    }
+    if (c0 == 61) {
+        return "eq";
+    }
+    if (c0 == 60) {
+        return "lt";
+    }
+    if (c0 == 62) {
+        return "gt";
+    }
+    if (c0 == 64) {
+        return "at";
+    }
+    if (c0 == 35) {
+        return "hash";
+    }
+    return "";
+}
+
+/// 完整 token 流打印（阶段 B 判据）。
+pub fn dump_tokens(src: str) -> Stats {
+    return scan_tokens(src, false);
+}
+
+/// 只计数、不打印（用于打印表头时的 token 数）。
+pub fn token_count(src: str) -> Stats {
+    return scan_tokens(src, true);
+}
+
+/// 区间 [a,b) 的**列宽**：UTF-8 续字节（0x80..0xBF）不计入列（与参考实现的 col 一致）。
+fn cols(src: str, a: usize, b: usize) -> usize {
+    var k = a;
+    var w: usize = 0;
+    while (k < b) {
+        let c = at(src, k);
+        if (c < 128 or c >= 192) {
+            w += 1;
+        }
+        k += 1;
+    }
+    return w;
+}
+
+fn emit_q(name: str, line: usize, col: usize, off: usize, len: usize, quiet: bool) -> void {
+    if (quiet) {
+        return;
+    }
+    emit(name, line, col, off, len);
+}
+
+fn emit(name: str, line: usize, col: usize, off: usize, len: usize) -> void {
+    io.print(name);
+    io.print(" ");
+    io.print_int(line as i64);
+    io.print(" ");
+    io.print_int(col as i64);
+    io.print(" ");
+    io.print_int(off as i64);
+    io.print(" ");
+    io.print_int(len as i64);
+    io.println("");
+}
+
+/// 完整 token 流打印（阶段 B 判据）。返回 (tokens, errors)。
+fn scan_tokens(src: str, quiet: bool) -> Stats {
+    var line: usize = 1;
+    var col: usize = 1;
+    var p: usize = 0;
+    let n = @len(src);
+    var toks: usize = 0;
+    var errors: usize = 0;
+    while (p < n) {
+        let c = at(src, p);
+        // 换行：独立 newline token
+        if (c == 10) {
+            emit_q("newline", line, col, p, 1, quiet);
+            toks += 1;
+            line += 1;
+            col = 1;
+            p += 1;
+            continue;
+        }
+        if (is_space(c)) {
+            col += 1;
+            p += 1;
+            continue;
+        }
+        // 非 ASCII 但不在字符串/注释里（例如全角空格）：按一个码点推进列
+        if (c >= 128) {
+            if (c < 192) {
+                // 孤立续字节：非法字符
+                errors += 1;
+            } else {
+                col += 1;
+            }
+            p += 1;
+            continue;
+        }
+        // 注释
+        if (c == 47 and at(src, p + 1) == 47) {
+            let start = p;
+            var is_doc = false;
+            if (at(src, p + 2) == 47) {
+                is_doc = true;
+            }
+            while (p < n and at(src, p) != 10) {
+                p += 1;
+            }
+            if (is_doc) {
+                emit_q("doc_comment", line, col, start, p - start, quiet);
+            } else {
+                emit_q("line_comment", line, col, start, p - start, quiet);
+            }
+            toks += 1;
+            col += cols(src, start, p);
+            continue;
+        }
+        if (c == 47 and at(src, p + 1) == 42) {
+            let start = p;
+            p += 2;
+            var l = line;
+            var cc = col + 2;
+            while (p < n) {
+                if (at(src, p) == 42 and at(src, p + 1) == 47) {
+                    p += 2;
+                    cc += 2;
+                    break;
+                }
+                if (at(src, p) == 10) {
+                    l += 1;
+                    cc = 1;
+                    p += 1;
+                    continue;
+                }
+                if (at(src, p) < 128 or at(src, p) >= 192) {
+                    cc += 1;
+                }
+                p += 1;
+            }
+            emit_q("block_comment", line, col, start, p - start, quiet);
+            toks += 1;
+            line = l;
+            col = cc;
+            continue;
+        }
+        // 标识符 / 关键字
+        if (is_alpha(c)) {
+            let start = p;
+            while (p < n and is_alnum(at(src, p))) {
+                p += 1;
+            }
+            let kwt = kw_at(src, start, p);
+            if (@len(kwt) > 0) {
+                emit_q(kwt, line, col, start, p - start, quiet);
+            } else {
+                emit_q("ident", line, col, start, p - start, quiet);
+            }
+            toks += 1;
+            col += p - start;
+            continue;
+        }
+        // 数字
+        if (is_digit(c)) {
+            let start = p;
+            var is_float = false;
+            if (at(src, p) == 48 and (at(src, p + 1) == 120 or at(src, p + 1) == 88)) {
+                p += 2;
+                while (p < n and (is_hex(at(src, p)) or at(src, p) == 95)) {
+                    p += 1;
+                }
+            } else {
+                while (p < n and (is_digit(at(src, p)) or at(src, p) == 95)) {
+                    p += 1;
+                }
+                if (at(src, p) == 46 and is_digit(at(src, p + 1))) {
+                    is_float = true;
+                    p += 1;
+                    while (p < n and (is_digit(at(src, p)) or at(src, p) == 95)) {
+                        p += 1;
+                    }
+                }
+                if (at(src, p) == 101 or at(src, p) == 69) {
+                    var q = p + 1;
+                    if (at(src, q) == 43 or at(src, q) == 45) {
+                        q += 1;
+                    }
+                    if (is_digit(at(src, q))) {
+                        is_float = true;
+                        p = q;
+                        while (p < n and is_digit(at(src, p))) {
+                            p += 1;
+                        }
+                    }
+                }
+            }
+            // 数字后紧跟字母：参考实现报 E0103 并把它并入同一 token
+            if (is_alpha(at(src, p))) {
+                errors += 1;
+                while (p < n and is_alnum(at(src, p))) {
+                    p += 1;
+                }
+            }
+            if (is_float) {
+                emit_q("float_lit", line, col, start, p - start, quiet);
+            } else {
+                emit_q("int_lit", line, col, start, p - start, quiet);
+            }
+            toks += 1;
+            col += p - start;
+            continue;
+        }
+        // 字符串
+        if (c == 34) {
+            let start = p;
+            let r = scan_str_end(src, p);
+            p = r.end;
+            if (r.bad) {
+                errors += 1;
+            }
+            emit_q("string_lit", line, col, start, p - start, quiet);
+            toks += 1;
+            col += cols(src, start, p);
+            continue;
+        }
+        // 字符字面量
+        if (c == 39) {
+            let start = p;
+            let r2 = scan_char_end(src, p);
+            p = r2.end;
+            if (r2.bad) {
+                errors += 1;
+            }
+            emit_q("char_lit", line, col, start, p - start, quiet);
+            toks += 1;
+            col += cols(src, start, p);
+            continue;
+        }
+        // 运算符 / 标点（最长匹配）
+        let c1 = at(src, p + 1);
+        let c2 = at(src, p + 2);
+        let t3 = op3_tag(c, c1, c2);
+        if (@len(t3) > 0) {
+            emit_q(t3, line, col, p, 3, quiet);
+            toks += 1;
+            col += 3;
+            p += 3;
+            continue;
+        }
+        let t2 = operator_tag(c, c1);
+        if (@len(t2) > 0) {
+            emit_q(t2, line, col, p, 2, quiet);
+            toks += 1;
+            col += 2;
+            p += 2;
+            continue;
+        }
+        let t1 = punct_tag(c);
+        if (@len(t1) > 0) {
+            emit_q(t1, line, col, p, 1, quiet);
+            toks += 1;
+            col += 1;
+            p += 1;
+            continue;
+        }
+        // 非法字符：参考实现记 E0101 并跳过
+        errors += 1;
+        col += 1;
+        p += 1;
+    }
+    return Stats { toks: toks, newlines: 0, errors: errors };
+}
+
+struct EndRes {
+    end: usize
+    bad: bool
+}
+
+fn scan_str_end(src: str, start: usize) -> EndRes {
+    var p = start + 1;
+    let n = @len(src);
+    while (p < n) {
+        let c = at(src, p);
+        if (c == 92) {
+            p += 1;
+            if (p >= n) {
+                return EndRes { end: p, bad: true };
+            }
+            let e = at(src, p);
+            if (e == 120) {
+                p += 1;
+                var d: usize = 0;
+                while (d < 2 and is_hex(at(src, p))) {
+                    p += 1;
+                    d += 1;
+                }
+                continue;
+            }
+            if (e == 117) {
+                p += 1;
+                if (at(src, p) == 123) {
+                    p += 1;
+                    var hd: usize = 0;
+                    while (hd < 6 and is_hex(at(src, p))) {
+                        p += 1;
+                        hd += 1;
+                    }
+                    if (at(src, p) == 125) {
+                        p += 1;
+                    }
+                }
+                continue;
+            }
+            p += 1;
+            continue;
+        }
+        if (c == 34) {
+            return EndRes { end: p + 1, bad: false };
+        }
+        if (c == 10) {
+            return EndRes { end: p, bad: true };
+        }
+        p += 1;
+    }
+    return EndRes { end: p, bad: true };
+}
+
+fn scan_char_end(src: str, start: usize) -> EndRes {
+    var p = start + 1;
+    let n = @len(src);
+    while (p < n) {
+        let c = at(src, p);
+        if (c == 92) {
+            p += 2;
+            continue;
+        }
+        if (c == 39) {
+            return EndRes { end: p + 1, bad: false };
+        }
+        if (c == 10) {
+            return EndRes { end: p, bad: true };
+        }
+        p += 1;
+    }
+    return EndRes { end: p, bad: true };
+}
+
+/// 按源码区间识别关键字（避免切片带来的借用问题）。
+fn kw_at(src: str, start: usize, end: usize) -> str {
+    let wlen = end - start;
+    var i: usize = 0;
+    while (i < 45) {
+        let cand = KW_TABLE[i].word;
+        if (@len(cand) == wlen) {
+            var k: usize = 0;
+            var same = true;
+            while (k < wlen) {
+                if (at(src, start + k) != cand[k]) {
+                    same = false;
+                    break;
+                }
+                k += 1;
+            }
+            if (same) {
+                return KW_TABLE[i].tag;
+            }
+        }
+        i += 1;
+    }
+    return "";
 }

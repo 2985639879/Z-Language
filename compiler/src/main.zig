@@ -595,8 +595,34 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
         };
     }
 
+    // `z lex --tokens <file>` — full token stream (`<tag> <start> <len>` per token, EOF excluded).
+    // The self-hosted lexer must reproduce it token for token (tests/selfhost/run.sh).
+    if (std.mem.eql(u8, cmd, "lex") and args.len >= 3 and std.mem.eql(u8, args[1], "--tokens")) {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        var fi: usize = 2;
+        while (fi < args.len) : (fi += 1) {
+            const path = args[fi];
+            const src = std.fs.cwd().readFileAlloc(arena_state.allocator(), path, 64 * 1024 * 1024) catch {
+                try stdout.print("{s} read_failed\n", .{path});
+                continue;
+            };
+            var bag = diag.DiagBag.init(arena_state.allocator());
+            const toks = lexer.tokenize(arena_state.allocator(), src, &bag) catch {
+                try stdout.print("{s} lex_failed\n", .{path});
+                continue;
+            };
+            try stdout.print("{s} tokens={d} errors={d}\n", .{ path, toks.len - 1, bag.error_count });
+            for (toks) |t| {
+                if (t.tag == .eof) continue;
+                try stdout.print("{s} {d} {d} {d} {d}\n", .{ @tagName(t.tag), t.line, t.col, t.offset, t.text.len });
+            }
+        }
+        return 0;
+    }
+
     // `z lex <file...>` — token statistics from the reference (Zig) lexer. The self-hosted
-    // lexer in selfhost/lexer.z must report identical numbers (tests/selfhost/run.sh).
+    // lexer in std/selflex.z must report identical numbers (tests/selfhost/run.sh).
     if (std.mem.eql(u8, cmd, "lex")) {
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer arena_state.deinit();

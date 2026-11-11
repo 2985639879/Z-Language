@@ -83,6 +83,35 @@ for f in edge1 edge2 edge3 edge4 edge5; do
     fi
 done
 
+# 4) 完整 token 流对齐（tag 名 + line/col/offset/len，逐 token 一致）
+ALLFILES=$(ls std/*.z std/algorithms/*.z examples/*.z tests/cases/*.z 2>/dev/null)
+TOT=$(printf '%s\n' $ALLFILES | wc -l)
+"$Z" lex --tokens $ALLFILES >"$TMP/ref_tok.txt" 2>&1
+"$TMP/zlex" --tokens $ALLFILES >"$TMP/z_tok.txt" 2>&1
+if cmp -s "$TMP/ref_tok.txt" "$TMP/z_tok.txt"; then
+    LINES=$(wc -l < "$TMP/ref_tok.txt")
+    ok "token-stream parity on $TOT files ($LINES lines: tag/line/col/offset/len identical)"
+else
+    bad "token-stream parity" "$(diff "$TMP/ref_tok.txt" "$TMP/z_tok.txt" | head -12)"
+fi
+
+# 5) UTF-8 列宽：含中文注释的文件列号必须按码点而非字节计
+cat > "$TMP/utf8.z" <<'ZEOF'
+module main;
+// 中文注释：列宽按码点
+fn f() -> i32 {
+    let s = "中文"; // 尾部注释
+    return 0;
+}
+ZEOF
+"$Z" lex --tokens "$TMP/utf8.z" > "$TMP/r_utf8.txt" 2>&1
+"$TMP/zlex" --tokens "$TMP/utf8.z" > "$TMP/z_utf8.txt" 2>&1
+if cmp -s "$TMP/r_utf8.txt" "$TMP/z_utf8.txt"; then
+    ok "utf8 column width matches reference (code points, not bytes)"
+else
+    bad "utf8 column width" "$(diff "$TMP/r_utf8.txt" "$TMP/z_utf8.txt" | head -8)"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

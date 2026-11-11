@@ -2009,6 +2009,8 @@ pub const App = struct {
             var segs = [_]widgets.Seg{
                 .{ .text = std.fmt.bufPrint(&e_buf, "{d} error{s}", .{ scount.err, plural(scount.err) }) catch "", .dot_color = if (scount.err > 0) self.th.err else self.th.ok },
                 .{ .text = std.fmt.bufPrint(&w_buf, "{d} warning{s}", .{ scount.warn, plural(scount.warn) }) catch "", .dot_color = if (scount.warn > 0) self.th.warn else self.th.ok },
+                .{ .text = "Spaces: 4" },
+                .{ .text = "UTF-8" },
                 .{ .text = if (d.buf.eol == .crlf) "CRLF" else "LF" },
                 .{ .text = @tagName(lang.langOf(d.buf.path)) },
                 .{ .text = self.settings.theme },
@@ -2023,10 +2025,10 @@ pub const App = struct {
             while (i < lay.count and i < self.status_hits.len) : (i += 1) {
                 self.status_hits[i] = lay.segs[i];
                 self.status_cmds[i] = switch (i) {
-                    0, 1 => .toggle_problems, // error/warning counters
-                    4 => .toggle_theme, // theme name
-                    5 => .shortcut_help, // version -> shortcuts/about
-                    else => .about,
+                    0, 1 => .toggle_problems, // error / warning counters
+                    6 => .toggle_theme, // theme name
+                    7 => .shortcut_help, // version
+                    else => null,
                 };
             }
         }
@@ -2235,6 +2237,11 @@ pub const App = struct {
 
         var parts: [8][]const u8 = undefined;
         var n: usize = 0;
+        if (self.root.len > 0) {
+            parts[0] = std.fs.path.basename(self.root);
+            if (parts[0].len == 0) parts[0] = self.root;
+            n = 1;
+        }
         // Project-relative path segments.
         var rel: []const u8 = d.buf.path;
         if (self.root.len > 0 and std.mem.startsWith(u8, rel, self.root)) {
@@ -2252,8 +2259,14 @@ pub const App = struct {
             all[0] = d.name();
             total = 1;
         }
-        const max_segs: usize = 5;
-        if (total > max_segs) {
+        // The project root name is already in front of the segments.
+        if (n > 0 and total > 0 and std.mem.eql(u8, all[0], parts[0])) {
+            total -= 1;
+            var j: usize = 0;
+            while (j < total) : (j += 1) all[j] = all[j + 1];
+        }
+        const max_segs: usize = 5 - n;
+        if (total > max_segs and max_segs > 1) {
             // Deep path: keep the tail and mark the elision.
             parts[0] = "...";
             n = 1;
@@ -2264,6 +2277,7 @@ pub const App = struct {
             }
         } else {
             for (all[0..total]) |seg| {
+                if (n == parts.len) break;
                 parts[n] = seg;
                 n += 1;
             }

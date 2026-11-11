@@ -11,7 +11,12 @@ import std.process;
 import std.selflex;
 
 fn main() -> i32 {
-    var idx: usize = 1;
+    let toks_mode = process.proc_arg(1);
+    var base: usize = 1;
+    if (toks_mode[0] == 45 and toks_mode[1] == 45) {
+        base = 2;
+    }
+    var idx: usize = base;
     let argc = process.proc_argc();
     while (idx < argc) {
         let path = process.proc_arg(idx);
@@ -21,13 +26,25 @@ fn main() -> i32 {
             idx += 1;
             continue;
         };
-        let st = selflex.lex_count(src);
-        io.print(path);
-        io.print(" toks=");
-        io.print_int(st.toks as i64);
-        io.print(" errors=");
-        io.print_int(st.errors as i64);
-        io.println("");
+        if (base == 2) {
+            // --tokens：与 `z lex --tokens` 同格式
+            io.print(path);
+            io.print(" tokens=");
+            let pre = selflex.token_count(src);
+            io.print_int(pre.toks as i64);
+            io.print(" errors=");
+            io.print_int(pre.errors as i64);
+            io.println("");
+            selflex.dump_tokens(src);
+        } else {
+            let st = selflex.lex_count(src);
+            io.print(path);
+            io.print(" toks=");
+            io.print_int(st.toks as i64);
+            io.print(" errors=");
+            io.print_int(st.errors as i64);
+            io.println("");
+        }
         idx += 1;
     }
     return 0;

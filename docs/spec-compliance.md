@@ -1351,3 +1351,12 @@
   ② 未闭合字符串在**换行处**结束且仍计 1 token+1 error；③ `\u{HEX}` 转义（1–6 位）。
 - 现状（如实）：Z 版词法器目前只产出**统计**（token/错误数），未产出 token 流与 AST，
   主链路仍由 Zig 版编译器构建；`z build` 仍调用 `zig cc`。阶段 B（Z parser）未完。
+
+## 附 98：M3-73（2026-11-11）— 自举阶段 B 第 1 步：Z 写的完整 token 流（RFC-0085）
+
+- `std/selflex.z` 新增 `dump_tokens`/`token_count`：输出 `<tag> <line> <col> <offset> <len>` 的
+  完整 token 流（关键字/运算符/字面量/注释/newline 的精确 tag），与 `z lex --tokens` 同格式。
+- 证据：`tests/selfhost` → **9/9**：**109 个语料文件、644,626 行 token 流逐 token 完全一致**
+  （tag 名 + line/col/offset/len）；额外发现并修掉**第四个真实差异**——参考实现的 `col`
+  按 **UTF-8 码点**计（不是字节），含中文注释的文件列号才对齐。
+- 现状（如实）：仍无 Z 版 AST/parser/checker/后端；主链路与 `zig cc` 依赖不变。

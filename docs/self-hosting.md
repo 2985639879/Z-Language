@@ -44,7 +44,17 @@
 - 有效的 Z 写法（本阶段实测，供后续阶段复用）：可写参数用 `*mut T`；写字段用 `(*p).f = v`；
   同一函数内频繁访问的字段先取局部变量再写，避免借用冲突；`not` 代替 `!`。
 
-### 阶段 B：Z 写的语法分析器 → AST
+### 阶段 B：Z 写的语法分析器 → AST（第 1 步 ✅ 已完成）
+
+**阶段 B 第 1 步：完整 token 流（M3-73）**
+- `std/selflex.z` 新增 `dump_tokens(src)`：输出 `<tag> <line> <col> <offset> <len>` 的**完整
+  token 流**（含 keyword/运算符/字面量/注释/newline 的精确 tag），与 `z lex --tokens` 同格式；
+- `tests/selfhost/run.sh` → **9/9**，其中：
+  - **109 个语料文件、644,626 行 token 流逐 token 完全一致**（tag 名 + line/col/offset/len）；
+  - **UTF-8 列宽按码点**而不是字节计（含中文注释的文件列号一致）——这是对照参考实现发现的**第四个真实差异**；
+- 下一步（阶段 B 第 2 步）：把 token 流喂给 Z 写的递归下降 parser，产出与 `ast.zig` 同构的 AST。
+
+#### 原计划（阶段 B 整体）
 - 目标：Z 版 parser 产出与 `ast.zig` 契约一致的 AST（先用「与 Zig 版解析结果逐节点对比」
   的自测，再切主链路）。
 - 规模估计：~6k 行 Z，需要 Z 侧先补齐「泛型 + 变体 + 指针运算」等自身表达力。

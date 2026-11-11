@@ -41,6 +41,7 @@ ide/src/main.zig            程序入口：参数解析、平台分派、--scree
                     │                          │
               ide/src/buffer.zig          compiler/src/langsrv/lang.zig
                     │                          │
+        ide/src/metrics.zig（度量） +
         ide/src/gfx.zig + font.zig +       复用 compiler/{lexer,parser,
         theme.zig + platform.zig（冻结）     checker,fmt,lint}.zig
                                               ↑ 同一份也被 `z check` / `z lsp` 使用
@@ -62,6 +63,7 @@ b.installArtifact(zide);
 
 | 文件 | 内容 |
 |---|---|
+| `ide/src/metrics.zig` | 统一度量：4px 栅格、`bar_h`/`row_h`、内边距、`textTop()` 基线（widgets 与 app 共用） |
 | `ide/src/gfx.zig` | `Color` / `Rect` / `TextOpt` / `Canvas`（`fill/text/textWidth/textHeight/pushClip/popClip`）/ `Surface`（离屏 RGBA + PNG 写出）/ `NullCanvas` |
 | `ide/src/font.zig` | 内嵌 5x7 位图字体（ASCII 32..126，其它码位画方框） |
 | `ide/src/theme.zig` | `Theme`（语义色槽）+ `dark()` / `light()` / `byName()` / `synColor()` |

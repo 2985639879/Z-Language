@@ -1,6 +1,6 @@
 # RFC-0085: 编译器自举（用 Z 重写编译器）路线与阶段门禁
 
-- 状态：**已接受（路线）**；**阶段 A 已完成（M3-72）**，判据工具 `z lex` 已落地
+- 状态：**已接受（路线）**；**阶段 A 已完成（M3-72）**，**阶段 B 第 1 步（token 流）已完成（M3-73）**
 - 关联规范：整体工程目标（工具链自举）；§17.1 工具清单
 - 详见 [`docs/self-hosting.md`](../docs/self-hosting.md)
 
@@ -20,7 +20,8 @@
 | 阶段 | 内容 | 规模估计 | 门禁 |
 |---|---|---|---|
 | A ✅ | Z 写的词法器 | 约 380 行 Z（`std/selflex.z`） | 180 语料文件 + 5 边界构造逐文件一致（`tests/selfhost` 7/7） |
-| B | Z 写的 parser → 同构 AST | ~6k 行 Z | AST 与 Zig 版逐节点对比一致 |
+| B1 ✅ | Z 写的**完整 token 流** | 约 330 行 Z（在 `std/selflex.z` 内） | 109 文件 / 644,626 行 token 流逐 token 一致（含 UTF-8 列宽） |
+| B2 | Z 写的 parser → 同构 AST | ~6k 行 Z | AST 与 Zig 版逐节点对比一致 |
 | C | Z 写的 checker | ~20k 行 Z | `tests/negative` 71 例诊断码/行列全一致 + `tests/cases` 全绿 |
 | D1 | Z 写的 C 子集编译器 + ELF 写出（去掉 `zig cc`） | ~8–12k 行 Z | `--cc=self` 下 run.sh/tls13/benchmarks 全绿 |
 | D2 | 跳过 C，IR → x86-64 + ELF | ~15k+ 行 Z | 同上，且 code_size/性能不退化 |

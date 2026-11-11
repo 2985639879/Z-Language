@@ -95,7 +95,7 @@
 | [0082](rfc-0082-tls-probe-example.md) | TLS 探测示例 | 已实现 | M3-68 |
 | [0083](rfc-0083-field-type-reflection.md) | 字段类型反射 | 已实现 | M3-69 |
 | [0084](rfc-0084-lsp-server.md) | `z lsp` LSP 服务端 | 已实现（LSP 子集） | M3-70b |
-| [0085](rfc-0085-self-hosting.md) | 编译器自举路线（阶段 A 完成） | 已接受；阶段 A 已实现 | M3-72 |
+| [0085](rfc-0085-self-hosting.md) | 编译器自举路线（阶段 A + B1 完成） | 已接受；A、B1 已实现 | M3-73 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。
