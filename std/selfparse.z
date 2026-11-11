@@ -3014,6 +3014,9 @@ fn node_new(a: *mut Arena, kind: usize) -> usize {
 }
 
 fn node_get(a: *mut Arena, idx: usize) -> Node {
+    if (idx >= (*a).nn or idx >= MAX_NODES) {
+        return Node { kind: 0, p0: 0, p1: 0, p2: 0, off: 0, len: 0, n: 0 };
+    }
     return *(((*a).nodes + idx));
 }
 
@@ -3485,6 +3488,21 @@ fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
     return cur;
 }
 
+/// 与 `compiler/src/parser.zig::builtinTakesTypeArg` 一致：这些内置的第一个实参是类型。
+fn builtin_takes_type(name: str) -> bool {
+    if (text.eql(name, "sizeOf") or text.eql(name, "alignOf") or text.eql(name, "fieldCount")) {
+        return true;
+    }
+    if (text.eql(name, "typeKind") or text.eql(name, "typeName") or text.eql(name, "fieldName")) {
+        return true;
+    }
+    if (text.eql(name, "variantName") or text.eql(name, "fieldTypeName") or text.eql(name,
+        "fieldTypeKind")) {
+        return true;
+    }
+    return false;
+}
+
 fn parse_primary(p: *mut P, a: *mut Arena) -> usize {
     skip_inline(p);
     let t = tag_at(p, 0);
@@ -3578,8 +3596,9 @@ fn parse_primary(p: *mut P, a: *mut Arena) -> usize {
         // `@name` / `@name(args)` / `@name(T, args)`
         let idx = node_new(a, K_BUILTIN);
         var nd = node_get(a, idx);
-        nd.off = tok_off(p, 1);
-        nd.len = tok_len(p, 1);
+        nd.off = tok_off(p, 0);
+        nd.len = tok_len(p, 0) + tok_len(p, 1);
+        let name = text_at(p, 1);
         node_set(a, idx, nd);
         (*p).i += 2;
         if (is_tok(p, "l_paren")) {
@@ -3597,20 +3616,16 @@ fn parse_primary(p: *mut P, a: *mut Arena) -> usize {
                     (*p).i += 1;
                     continue;
                 }
-                // 第一个实参可能是类型（@sizeOf(T)）——用保守判断：`ident` 后跟 `)`/`,`
-                // 且形如类型名时按 shape 处理；否则按表达式。
-                let save = (*p).i;
-                let tt = tag_at(p, 0);
-                if (count == 0 and (tt == selflex.tag_id("ident") or tt == selflex.tag_id(
-                    "l_bracket") or tt == selflex.tag_id("question") or tt == selflex.tag_id(
-                    "asterisk"))) {
-                    if (at_k(p, 1, "r_paren") or at_k(p, 1, "comma")) {
-                        type_idx = save;
-                        // 只消费一个 ident
+                // 只有 parse.zig 的 builtinTakesTypeArg 白名单里的内置才把第一个实参当类型
+                if (count == 0 and type_idx == 0 and builtin_takes_type(name)) {
+                    type_idx = (*p).i;
+                    let bt = (*p).i;
+                    skip_type(p);
+                    if ((*p).i == bt and not is_eof(p)) {
                         (*p).i += 1;
-                        count += 1;
-                        continue;
                     }
+                    count += 1;
+                    continue;
                 }
                 let argn = parse_expr(p, a, 1);
                 let _k = kid_push(a, argn);
@@ -3861,6 +3876,9 @@ fn print_node(p: *mut P, a: *mut Arena, idx: usize) -> void {
         print_node(p, a, nd.p0);
         var k: usize = 0;
         while (k < nd.n) {
+            if (nd.p1 + k >= (*a).nk) {
+                break;
+            }
             pr(",");
             print_node(p, a, *(((*a).kids + nd.p1 + k)));
             k += 1;
@@ -3971,6 +3989,9 @@ fn print_node(p: *mut P, a: *mut Arena, idx: usize) -> void {
         }
         var k: usize = 0;
         while (k < nd.p1) {
+            if (nd.p0 + k >= (*a).nk) {
+                break;
+            }
             if (not first) {
                 pr(",");
             }
