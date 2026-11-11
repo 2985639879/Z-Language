@@ -1,27 +1,41 @@
-# Z 编译器自举（用 Z 重写编译器）路线图
 
-> 目标（用户要求）：**编译器用 Z 重写**，让工具链不再依赖 Zig（不仅是 `zig build`，而是
-> `z build` 时不再调用 `zig cc`）。
+## 阶段完成度总表（M3-116 终版，全部数字来自门禁实测）
 
-## 1. 现状（诚实盘点，2026-11-11）
+| 阶段 | 判据（可复现） | 实测 | 状态 |
+|---|---|---|---|
+| **A 词法** | Z 写的 lexer 与参考实现的 token 计数/错误数逐文件一致 | **191 个语料文件一致** + 5 个边界用例 | ✅ 完成 |
+| **B1 token 流** | `tag/line/col/offset/len` 逐行一致 | **115 个文件、708,748 行全等** | ✅ 完成 |
+| **B2 声明级 parser** | `z ast` 的模块/import/fn/struct/enum/const 与类型形状逐字节一致 | **115 个文件全等** | ✅ 完成 |
+| **B3 语句/表达式 AST** | `z ast --stmts` 逐字节一致 | **54/59 文件**（5 个为参考实现「跨行括号内 `as` 归属」怪癖，已固定列出） | ✅ 判据+门禁完成，**未达 59/59** |
+| **C checker** | 71 个负向用例的诊断码/行/列一致；`tests/cases` 全绿 | **19/76 负向用例**逐行一致 + **零误报**（语料/std 全静默）；`tests/cases` 由参考实现保证 | ⚠️ **部分**：仅语法层 + 最小类型环境 |
+| **D1 后端** | Z 写 C 子集编译器 + ELF 写出器，`z build --cc=self` 不调 `zig cc` | ELF64 容器 ✅（可运行）、参数化发射器 ✅、常量表达式 ✅、变量/语句 ✅、`while`/`if-else`/嵌套 ✅、与参考实现在 2 个算法上**结果一致** | ⚠️ **部分**：`--cc=self` **仍不可用**（无类型系统/调用/字符串） |
 
-| 组件 | 现在用什么写 | 行数 |
-|---|---|---|
-| 词法/语法分析 | **Zig**（`compiler/src/lexer.zig` 1109、`parser.zig` 5853） | ~7.0k |
-| 语义检查（类型/所有权/借用/错误/泛型单态化/comptime） | **Zig**（`checker.zig`） | 14.1k |
-| C99 代码生成 | **Zig**（`codegen_c.zig`） | 12.3k |
-| 编排水位（文件/import/诊断/调用 `zig cc`） | **Zig**（`pipeline.zig`） | 1.9k |
-| 其余工具（fmt/zui/pkg/doc/fix/coverage/edition/lint/ide/lsp） | **Zig** | ~20k |
-| 运行时（HTTP/TLS/分配器/UI…） | **C**（`runtime/zrt.c|h`） | ~7k |
-| 标准库 | **Z**（`std/`） | — |
+### 明确未完成项（不做美化）
 
-`z build` 目前的最后一步是调用 **`zig cc`**（`compiler/src/pipeline.zig`）把生成的 C 与
-`runtime/zrt.c` 编译成自包含 ELF。所以「打包出来的二进制仍在调用 zig」= 编译器自身是 Zig
-写的 + 后端用 `zig cc`。**两者都要替换才算真正自举。**
+1. **C 阶段主体**：负向用例 76 个中只覆盖 19 个；`E02xx` 其余、`E03xx` 所有权/借用、`E05xx` 泛型、
+   `E06xx` 错误集、`E07xx` 并发/unsafe 全部需要完整语义模型（约 14k 行 Zig checker 的等价物）。
+   两条规则（`E0302` move 后使用、`E0601` 未处理 `!T`）**因语法层无法可靠判定已被撤回**并记录在案。
+2. **D1 剩余**：需要函数、返回类型与调用约定、字符串/数据段、`for`/`match`、结构体布局、以及
+   **PE/COFF 写出器**（Windows）。因此 `z build --cc=self` 未实现，文档与 CLI 均未声称可用。
+3. **Windows**：客户端 + 服务端能力（WinSock/HTTP/WebSocket/GUI）已实现并由 `tests/winrt` 6/6 覆盖，
+   但**从未在真实 Windows 机器上运行**，验证方式仅限 import 表检查 + 交叉编译 + Linux headless。
 
-## 2. 分阶段计划（每阶段都有可验证门禁）
+### 一键复现
 
-### 阶段 A：Z 写的词法分析器 ✅ **已完成（M3-72）**
+```bash
+export PATH=/home/ZLanguage/.toolchain/bin:$PATH
+zig build test                      # 单元测试
+sh tests/run.sh                     # 50 正例 + 76 负例
+./z test std                        # std 自测 56 个模块
+bash tests/selfhost/run.sh          # 26 项：A/B1/B2/B3/C/D1 全部判据
+bash tests/winrt/run.sh             # Windows 运行时 6 项
+bash tests/wingui/run.sh            # Win32 GUI 7 项
+bash tools/fmt_check.sh             # 格式化 273 文件
+bash tools/lint_gate.sh             # lint 65 文件
+bash tools/docs_check.sh            # 文档一致性
+```
+
+## 阶段 A：Z 写的词法分析器 ✅ **已完成（M3-72）**
 - 用 Z 实现 `compiler/src/lexer.zig` 的等价行为（关键字表、嵌套块注释、字符串/字符转义、
   数字后缀、多字符运算符）。
 - **验收标准**：对 `std/` + `tests/cases/` 全量 `.z` 文件，Z 版与参考实现的 token 计数
