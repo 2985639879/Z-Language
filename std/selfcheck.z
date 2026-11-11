@@ -179,6 +179,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_comptime_array_len(toks, n, base);
     // --- 显式类型实参与期望类型冲突
     count += sc_scan_explicit_init_conflict(toks, n, base);
+    // --- 聚合/原始类型的初始化形态不相容
+    count += sc_scan_decl_init_shape(toks, n, base);
     // --- 声明类型与字面量种类不相容
     count += sc_scan_literal_mismatch(toks, n, base);
     // --- 未知字段：`let x = Type{...}` 后 `x.field` 中 field 不是 Type 的成员
@@ -2947,6 +2949,149 @@ fn sc_scan_call_arg_mismatch(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
         }
         i += 1;
     }
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// C-3：类型模型扩充 —— 除原始类型外，本文件模块级 struct/class/enum 也算已知类型（kind=6）。
+// 只用于**有证据**的判定：聚合类型不能用标量字面量初始化，原始类型不能用聚合字面量初始化。
+// ---------------------------------------------------------------------------
+
+const SC_KIND_AGG: usize = 6;
+
+/// 收集本文件模块级聚合类型名（struct/class/enum）。
+fn sc_collect_type_names(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, out: *mut str, cap
+    : usize) -> usize {
+    var count: usize = 0;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("l_brace")) {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("r_brace")) {
+            if (depth > 0) {
+                depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (depth == 0 and (t.tag == selflex.tag_id("kw_struct") or t.tag == selflex.tag_id(
+            "kw_class") or t.tag == selflex.tag_id("kw_enum"))) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident") and count < cap) {
+                *((out + count)) = sc_name_at(src_base, sc_tk(toks, k));
+                count += 1;
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+/// 类型名的 kind：原始类型 1..5，本文件聚合类型 6，其余 0（未知）。
+fn sc_type_kind(name: str, types: *mut str, ntypes: usize) -> usize {
+    let pk = sc_prim_kind(name);
+    if (pk != 0) {
+        return pk;
+    }
+    if (sc_has_name(types, ntypes, name)) {
+        return SC_KIND_AGG;
+    }
+    return 0;
+}
+
+/// 声明类型与初始化表达式不相容 → E0202：
+///   * 聚合类型（struct/class/enum）用**标量字面量**初始化
+///   * 原始类型用**聚合字面量** `Name { ... }` 初始化
+fn sc_scan_decl_init_shape(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var types_raw = @alloc(512 * 16) catch |e| {
+        return 0;
+    };
+    let types: *mut str = types_raw as *mut str;
+    let ntypes = sc_collect_type_names(toks, n, src_base, types, 512);
+    if (ntypes == 0) {
+        @free(types_raw, 512 * 16);
+        return 0;
+    }
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_let") or t.tag == selflex.tag_id("kw_var")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                var c = k + 1;
+                while (c < n and sc_is_trivia(sc_tk(toks, c).tag)) {
+                    c += 1;
+                }
+                if (c < n and sc_tk(toks, c).tag == selflex.tag_id("colon")) {
+                    var ty = c + 1;
+                    while (ty < n and sc_is_trivia(sc_tk(toks, ty).tag)) {
+                        ty += 1;
+                    }
+                    if (ty < n and sc_tk(toks, ty).tag == selflex.tag_id("ident")) {
+                        let decl_kind = sc_type_kind(sc_name_at(src_base, sc_tk(toks, ty)),
+                            types, ntypes);
+                        var eq = ty + 1;
+                        var guard: usize = 0;
+                        while (eq < n and guard < 24) {
+                            guard += 1;
+                            if (sc_tk(toks, eq).tag == selflex.tag_id("eq")) {
+                                break;
+                            }
+                            if (sc_tk(toks, eq).tag == selflex.tag_id("semicolon") or sc_tk(toks,
+                                eq).tag == selflex.tag_id("l_brace")) {
+                                break;
+                            }
+                            eq += 1;
+                        }
+                        if (decl_kind != 0 and eq < n and sc_tk(toks, eq).tag == selflex.tag_id(
+                            "eq")) {
+                            var v = eq + 1;
+                            while (v < n and sc_is_trivia(sc_tk(toks, v).tag)) {
+                                v += 1;
+                            }
+                            if (v < n) {
+                                let vt = sc_tk(toks, v);
+                                let lit = sc_lit_kind(vt.tag);
+                                if (decl_kind == SC_KIND_AGG and lit != 0) {
+                                    sc_report("E0202", vt.line, vt.col);
+                                    count += 1;
+                                } else if (decl_kind != SC_KIND_AGG and vt.tag == selflex.tag_id(
+                                    "ident")) {
+                                    // 聚合字面量：`Name { ... }`
+                                    let nm = sc_name_at(src_base, vt);
+                                    if (sc_has_name(types, ntypes, nm)) {
+                                        var w = v + 1;
+                                        while (w < n and sc_is_trivia(sc_tk(toks, w).tag)) {
+                                            w += 1;
+                                        }
+                                        if (w < n and sc_tk(toks, w).tag == selflex.tag_id(
+                                            "l_brace")) {
+                                            sc_report("E0202", vt.line, vt.col);
+                                            count += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    @free(types_raw, 512 * 16);
     return count;
 }
 

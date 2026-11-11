@@ -1,0 +1,14 @@
+module main;
+
+// 聚合类型不能用标量字面量初始化；原始类型不能用聚合字面量初始化 → 两条 E0202。
+struct Point {
+    x: i32
+    y: i32
+}
+
+fn main() -> i32 {
+    let a: Point = 1;
+    let b: i32 = Point { x: 1, y: 2 };
+    let c = a.x + b;
+    return c;
+}
