@@ -1370,3 +1370,14 @@
 - **修掉两个真实 off-by-one**：`z lex --tokens` 与 `z ast` 从错误参数下标开始，**静默跳过第一个文件**
   （两侧都跳过使对比假相等）；修正后重验：109 文件 / **644,625 行** token 流逐 token 一致。
 - 状态（如实）：Z 版 parser/AST **尚未实现**；主链路与 `zig cc` 依赖不变。
+
+## 附 100：M3-75（2026-11-11）— 阶段 B2 输入件：Z 侧 token 数组（RFC-0085）
+
+- `std/selflex.z` 新增 `Tok`（tag id + line/col/off/len）、`TAG_NAMES`（**顺序与
+  `compiler/src/token.zig` 的 `Tag` 枚举完全一致**）、`lex_into(src, out, cap, errs)`、
+  `tag_id`/`tok_text`/`substr`。Z 版 parser 从此有了可直接索引的 token 流（此前只有打印形式）。
+- 证据：`tests/selfhost` **10/10** 仍全绿（token 流逐 token 对齐、`z ast` 判据可用）；
+  `./z test std` **52**、fmt 260 文件、docs_check PASS。
+- **未完成（如实）**：Z 版**顶层声明 parser 本轮未完成**——`std/selfparse.z` 初版在 Z 自身
+  语法上多次报错（`not` 代替 `!`、`fn` 声明后不能带 `;`、`*mut T` 索引需指针运算），
+  为避免提交半成品已删除；阶段 B2 的 parser/AST 仍是下一步。

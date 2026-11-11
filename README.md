@@ -1,9 +1,9 @@
 当前门禁：单测 **1704**、正向 e2e **50/50**、负向 e2e **71/71**、fmt **260 文件**（详见下方矩阵与 `docs/m1-report.md` §2）。
 
-# Z 语言与工具链（M3-74）
+# Z 语言与工具链（M3-75）
 
 > 设计规范：[`language-spec/Z-Language-Spec-v8.0.md`](language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-74**（M1 = 可运行最小工具链，M2 = 语言/运行时/工具链/生态补齐）
+> 当前里程碑：**M3-75**（M1 = 可运行最小工具链，M2 = 语言/运行时/工具链/生态补齐）
 > 诚实状态矩阵：[`docs/spec-compliance.md`](docs/spec-compliance.md) · 交付报告：[`docs/m1-report.md`](docs/m1-report.md) ·
 > 最终合规结论：[`docs/compliance-report.md`](docs/compliance-report.md) · 文档总索引：[`docs/INDEX.md`](docs/INDEX.md)
 
@@ -59,7 +59,7 @@ zig build test                   # 编译器 + IDE 单测（IDE 走 ide/src/test
 | 包管理（RFC-0008/0017/0020）：离线 + 注册表 HTTP/JSON + ed25519 签名 + yank/deprecate | ✅ | pkg 单测 28、离线 e2e 14/14、registry e2e 26/26 |
 | 安全检查消除 pass（§8.4） | 🟡 | 消除机制完整、主函数 0 检查、**hotspot 达标 +0.63%**；avg +8.24–8.86%/worst k_sieve +37–41% 未达标（归因生成 C 结构，见 `docs/safety-checks.md`） |
 | `z` CLI：`version/check/build/run/test/fmt/lint/new/ui/pkg/**ide**` | ✅ | `--help`/退出码 0/1/2；格式化 260 文件 canonical |
-| **官方 IDE（M3-70，独立程序 `zide`）**：Win32 原生单 `zide.exe`（GDI、零依赖，**不是 `z` 的子命令**） | ✅ | 多标签/多光标编辑、编译器同源高亮+诊断、补全/悬停/跳转定义/引用、`z fmt` 格式化、项目树+git 标记、全局搜索、任务面板（check/build/run/test/lint）、命令面板、深浅主题；`zig build -Dtarget=x86_64-windows-gnu` 产出 `z.exe` 与 `zide.exe`（各自独立可执行文件，IDE 只共享语言服务 `compiler/src/langsrv/`）；无窗口验证 `zide --selftest` 8/8 + `tests/ide/smoke.sh` |
+| **官方 IDE（M3-70，独立程序 `zide`）**：Win32 原生单 `zide.exe`（GDI 真字体 + DPI、零依赖，**不是 `z` 的子命令**） | ✅ | 多标签/多光标编辑、代码折叠、编译器同源高亮+诊断、补全/悬停/跳转定义/引用、`z fmt` 格式化、项目树+git 标记、全局搜索、任务面板（check/build/run/test/lint）、内嵌终端、面包屑、右键菜单、命令面板、深浅主题；`zig build -Dtarget=x86_64-windows-gnu` 产出 `z.exe` 与 `zide.exe`（各自独立可执行文件，IDE 只共享语言服务 `compiler/src/langsrv/`）；无窗口验证 `zide --selftest` 8/8 + `tests/ide/smoke.sh` |
 | 文档/流程：规范矩阵、诊断目录、ABI、RFC/ADR、CI | ✅ | `docs/`、`rfcs/`、`adr/`、`.github/workflows/ci.yml` |
 
 **明确未实现/未达标**（见 [`docs/spec-compliance.md`](docs/spec-compliance.md) 与

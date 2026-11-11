@@ -72,7 +72,12 @@
 - [x] 后端：`win32.zig`（Win32+GDI 双缓冲、输入映射、剪贴板、文件对话框、拖放、30ms tick）· `offscreen.zig`（截图/脚本自测）
 - [x] CLI：`zide [path] [--theme] [--size] [--screenshot] [--selftest] [--no-persist] [--version]`
 - [x] 验证：`zig build`（产出 `z` + `zide`）✅ · `zig build test` exit 0 · `-Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe` → `z.exe` + `zide.exe` ✅ · `zide --selftest` 8/8 · `tests/ide/smoke.sh` ✅
-- [ ] M4：断点调试（DAP）、LSP 服务端、真 PTY 终端、per-monitor DPI 缩放、Linux/macOS 原生窗口、CJK 字形
+- [x] 视觉对齐：`ide/src/metrics.zig` 单一度量（4px 栅格、统一栏高/行高/基线）
+- [x] Windows GDI 真字体（CJK/emoji 正常）+ `GetTextExtentPoint32W` 度量同源 + `WM_DPICHANGED` 重建字体
+- [x] 内嵌终端（`Ctrl+``，管道 shell：非阻塞读、256 KB 回滚、输入行）
+- [x] 代码折叠（gutter 点击 / `Ctrl+Shift+[` / Fold All / Unfold All，隐藏行跳过 + 行尾提示）
+- [x] 面包屑、状态栏可点分段、右键上下文菜单、菜单勾选/禁用态、查找命中计数、标签溢出滚动
+- [ ] M4：断点调试（DAP）、LSP 客户端接入、真 PTY（ConPTY/openpty）、二级子菜单、Linux/macOS 原生窗口
 
 ## M4 — 生态与开发工具
 - [ ] LSP/DAP（IDE 的调试器部分）、REPL、增量编译、热重载、profiler、覆盖率/mock/并行测试/fuzz/diff_test

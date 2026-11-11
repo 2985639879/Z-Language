@@ -232,6 +232,7 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
     if (std.mem.eql(u8, cmd, "check")) {
         var input: ?[]const u8 = null;
         var check_target: ?[]const u8 = null;
+        var json_out = false;
         var ci: usize = 0;
         while (ci < rest.len) : (ci += 1) {
             const a = rest[ci];
@@ -246,6 +247,8 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                     return 2;
                 }
                 check_target = rest[ci];
+            } else if (std.mem.eql(u8, a, "--json")) {
+                json_out = true;
             } else if (a.len > 0 and a[0] == '-') {
                 try stderr.print("z check: unknown option '{s}'\n", .{a});
                 return 2;
@@ -262,6 +265,18 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
         };
         // §7.4.2 platform-check matrix: the target triple is validated above;
         // type checking is platform-independent in the current C99 backend.
+        if (json_out) {
+            // Machine readable diagnostics for editors (`zide` talks to this).
+            var buf = std.ArrayList(u8).init(alloc);
+            defer buf.deinit();
+            const clean = pipeline.checkJson(alloc, check_input, &buf) catch |e| {
+                if (e == error.CompileFailed) return 1;
+                try stderr.print("z check: {s}\n", .{@errorName(e)});
+                return 2;
+            };
+            try stdout.print("{s}\n", .{buf.items});
+            return if (clean) 0 else 1;
+        }
         pipeline.check(alloc, check_input) catch |e| {
             if (e == error.CompileFailed) return 1;
             try stderr.print("z check: {s}\n", .{@errorName(e)});

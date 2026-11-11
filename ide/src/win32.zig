@@ -825,11 +825,26 @@ const Win32 = struct {
             const font = self.font_reg orelse return;
             _ = SelectObject(dc, font);
             var tm = TEXTMETRICW{
-                .tmHeight = 0, .tmAscent = 0, .tmDescent = 0, .tmInternalLeading = 0, .tmExternalLeading = 0,
-                .tmAveCharWidth = 0, .tmMaxCharWidth = 0, .tmWeight = 0, .tmOverhang = 0,
-                .tmDigitizedAspectX = 0, .tmDigitizedAspectY = 0,
-                .tmFirstChar = 0, .tmLastChar = 0, .tmDefaultChar = 0, .tmBreakChar = 0,
-                .tmItalic = 0, .tmUnderlined = 0, .tmStruckOut = 0, .tmPitchAndFamily = 0, .tmCharSet = 0,
+                .tmHeight = 0,
+                .tmAscent = 0,
+                .tmDescent = 0,
+                .tmInternalLeading = 0,
+                .tmExternalLeading = 0,
+                .tmAveCharWidth = 0,
+                .tmMaxCharWidth = 0,
+                .tmWeight = 0,
+                .tmOverhang = 0,
+                .tmDigitizedAspectX = 0,
+                .tmDigitizedAspectY = 0,
+                .tmFirstChar = 0,
+                .tmLastChar = 0,
+                .tmDefaultChar = 0,
+                .tmBreakChar = 0,
+                .tmItalic = 0,
+                .tmUnderlined = 0,
+                .tmStruckOut = 0,
+                .tmPitchAndFamily = 0,
+                .tmCharSet = 0,
             };
             if (GetTextMetricsW(dc, &tm) == 0) return;
             self.font_h = tm.tmHeight;

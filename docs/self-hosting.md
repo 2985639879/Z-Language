@@ -52,6 +52,10 @@
 - `tests/selfhost/run.sh` → **9/9**，其中：
   - **109 个语料文件、644,625 行 token 流逐 token 完全一致**（tag 名 + line/col/offset/len）；
   - **UTF-8 列宽按码点**而不是字节计（含中文注释的文件列号一致）——这是对照参考实现发现的**第四个真实差异**；
+- **阶段 B2 基础件已落地（M3-75）**：`std/selflex.z` 新增 `Tok` 结构 + `TAG_NAMES`（顺序与
+  `token.zig` 的 `Tag` 枚举**完全一致**）+ `lex_into(src, out, cap, errs)` → 把源码切成
+  **token 数组**（tag id + line/col/off/len，含 trivia），以及 `tag_id`/`tok_text`/`substr` 辅助。
+  这是 Z 版 parser 的直接输入（此前只有打印形式的 dump）。
 - **阶段 B2 判据工具已就绪（M3-74）**：新增 `z ast <file...>`，用**参考实现（Zig parser）**打印
   顶层声明 dump（`module=/unsafe=/imports=/fns=/structs=/enums=/consts=/ifaces=/impls=/errsets=`，
   外加每条 `import`/`fn`（参数个数 + 返回类型 shape）/`struct`（字段名 + 类型 shape）/`enum`/`const`），

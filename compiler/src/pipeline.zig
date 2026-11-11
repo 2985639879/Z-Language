@@ -510,7 +510,11 @@ fn compileUnit(alloc: std.mem.Allocator, root: []const u8, input: []const u8, de
     var any_errors = false;
     for (loader.modules.items) |m| {
         if (m.diags.items.items.len != 0) {
-            m.diags.render(&m.src, std.io.getStdErr().writer()) catch {};
+            if (json_sink != null) {
+                emitJsonDiags(&m.diags, &m.src);
+            } else {
+                m.diags.render(&m.src, std.io.getStdErr().writer()) catch {};
+            }
             if (m.diags.hasErrors()) any_errors = true;
         }
     }
@@ -570,7 +574,11 @@ fn compileUnit(alloc: std.mem.Allocator, root: []const u8, input: []const u8, de
     };
     timingMark(timing, .check, check_start);
     if (check_diags.items.items.len != 0) {
-        check_diags.render(compiled.main_src, std.io.getStdErr().writer()) catch {};
+        if (json_sink != null) {
+            emitJsonDiags(&check_diags, compiled.main_src);
+        } else {
+            check_diags.render(compiled.main_src, std.io.getStdErr().writer()) catch {};
+        }
     }
     if (check_diags.hasErrors()) return error.CompileFailed;
     return compiled;
@@ -1042,6 +1050,85 @@ pub fn build(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
 }
 
 /// Parse + check only; no C, no binary.
+// ---------------------------------------------------------------------------
+// `z check --json` — machine readable diagnostics for IDEs / editors
+// ---------------------------------------------------------------------------
+//
+// The IDE written in Z cannot link the Zig frontend, so it shells out to
+// `z check --json` and renders the returned diagnostics. The collector below is
+// module state (the CLI is single-threaded per invocation) so the existing
+// rendering paths keep working untouched.
+
+var json_sink: ?*std.ArrayList(u8) = null;
+var json_first: bool = true;
+
+fn jsonEscape(out: *std.ArrayList(u8), s: []const u8) !void {
+    for (s) |c| {
+        switch (c) {
+            '"' => try out.appendSlice("\\\""),
+            '\\' => try out.appendSlice("\\\\"),
+            '\n' => try out.appendSlice("\\n"),
+            '\r' => try out.appendSlice("\\r"),
+            '\t' => try out.appendSlice("\\t"),
+            else => {
+                if (c < 0x20) {
+                    try out.writer().print("\\u{x:0>4}", .{c});
+                } else {
+                    try out.append(c);
+                }
+            },
+        }
+    }
+}
+
+/// Serialise one diagnostics bag as `{"diagnostics":[...]}` items.
+fn emitJsonDiags(diags: *const diag.DiagBag, src: *const diag.SourceFile) void {
+    const out = json_sink orelse return;
+    for (diags.items.items) |d| {
+        if (!json_first) out.append(',') catch return;
+        json_first = false;
+        out.append('{') catch return;
+        out.writer().print("\"file\":\"{s}\",", .{src.path}) catch return;
+        out.writer().print("\"severity\":\"{s}\",", .{d.severity.label()}) catch return;
+        out.appendSlice("\"code\":\"") catch return;
+        jsonEscape(out, d.code) catch return;
+        out.appendSlice("\",") catch return;
+        out.writer().print("\"line\":{d},\"col\":{d},\"len\":{d},", .{
+            d.span.line, d.span.col, d.span.len,
+        }) catch return;
+        out.appendSlice("\"message\":\"") catch return;
+        jsonEscape(out, d.message) catch return;
+        out.appendSlice("\"") catch return;
+        if (d.note) |note| {
+            out.appendSlice(",\"note\":\"") catch return;
+            jsonEscape(out, note) catch return;
+            out.appendSlice("\"") catch return;
+        }
+        out.append('}') catch return;
+    }
+}
+
+/// Parse + type-check and collect diagnostics as JSON (no codegen, no zig cc).
+/// Returns true when the file has no errors.
+pub fn checkJson(alloc: std.mem.Allocator, input: []const u8, out: *std.ArrayList(u8)) !bool {
+    json_sink = out;
+    json_first = true;
+    defer json_sink = null;
+    try out.appendSlice("{\"diagnostics\":[");
+    var ok = true;
+    const root = try findRoot(alloc);
+    const dep_roots = try resolveDependencyRoots(alloc, input, null);
+    _ = compileUnit(alloc, root, input, dep_roots, null) catch |e| {
+        if (e != error.CompileFailed) {
+            try out.appendSlice("]}");
+            return e;
+        }
+        ok = false;
+    };
+    try out.appendSlice("]}");
+    return ok;
+}
+
 pub fn check(alloc: std.mem.Allocator, input: []const u8) !void {
     const root = try findRoot(alloc);
     const dep_roots = try resolveDependencyRoots(alloc, input, null);

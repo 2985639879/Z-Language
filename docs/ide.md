@@ -9,9 +9,9 @@
 
 ![Z IDE 深色主题](images/ide-dark.png)
 
-| 浅色主题 | 问题面板 + 诊断下划线 | 命令面板 | 任务面板（`z check` 子进程输出） | 补全弹窗 |
-|---|---|---|---|---|
-| ![](images/ide-light.png) | ![](images/ide-problems.png) | ![](images/ide-palette.png) | ![](images/ide-output.png) | ![](images/ide-completion.png) |
+| 浅色主题 | 问题面板 + 诊断下划线 | 命令面板 | 任务面板（`z check` 子进程输出） | 补全弹窗 | 内嵌终端 | 代码折叠 |
+|---|---|---|---|---|---|---|
+| ![](images/ide-light.png) | ![](images/ide-problems.png) | ![](images/ide-palette.png) | ![](images/ide-output.png) | ![](images/ide-completion.png) | ![](images/ide-terminal.png) | ![](images/ide-fold.png) |
 
 > 以上截图全部由 `zide --screenshot` 在**无窗口**的 Linux 上离屏渲染生成（同一套 UI 代码，
 > 与 Windows 原生窗口逐像素一致），因此它们同时也是可复现的回归基线。
@@ -67,7 +67,9 @@ zide path --theme light   # 浅色主题
 多标签 · 多光标（`Ctrl+Click` 加光标、`Ctrl+D` 选下一个相同词）· 选区/双击选词/三击选行 ·
 撤销重做（全文快照，200 步）· 自动缩进 · 括号自动配对 · 行注释切换 · 行上下移动 · 复制行 · 删行 ·
 智能 Home/End · Tab/Shift+Tab 多行缩进 · 行号槽 · 当前行高亮 · 缩进参考线 · 折叠标记（`▾` 三角）·
-查找/替换（字面子串，大小写可选，命中高亮 + 当前命中强调）· 括号外拖动选择 · 鼠标滚轮。
+查找/替换（字面子串，大小写可选，命中高亮 + 当前命中强调）· 括号外拖动选择 · 鼠标滚轮 ·
+**代码折叠**（点击行号槽的三角、`Ctrl+Shift+[` 或命令面板 Fold All/Unfold All；折叠后行号连续跳过，
+行尾显示 `... N lines folded`，光标上下移动自动跳过折叠区）。
 
 ### 3.2 语言服务（与编译器同源）
 * **语法高亮**：关键字/类型/函数/字段/字符串/数字/注释/文档注释/内置 `@xxx`/属性 `#xxx`/标点；
@@ -111,7 +113,8 @@ zide path --theme light   # 浅色主题
 菜单栏（File/Edit/Search/View/Build/Help，含快捷键提示、hover、**禁用态**（Undo/Redo/Save 按状态）、
 **勾选态**（View 里的 Sidebar/Panel））· 命令面板（`Ctrl+Shift+P`）·
 **编辑器面包屑**（`工程路径 > 文件 > 当前符号`，路径过深自动折叠成 `...`）·
-底部面板（PROBLEMS / OUTPUT，头部标签可点）· 侧栏与底部面板之间**可拖动分隔条** ·
+底部面板（PROBLEMS / OUTPUT / **TERMINAL**，头部标签可点）· **内嵌终端**（`Ctrl+\`` 打开/聚焦：
+管道式 shell，输入行 `$ ` 提示，回车执行，输出实时流入面板）· 侧栏与底部面板之间**可拖动分隔条** ·
 **资源管理器头部刷新按钮**（`R`）与条目计数 · **标签条溢出横向滚动**（滚轮在标签条上滚动，切换标签自动滚入视野）·
 **状态栏分段可点**（错误/警告数 → PROBLEMS、主题名 → 切换主题）·
 **右键上下文菜单**（编辑器：剪切/复制/粘贴/全选/格式化/跳转定义/查找引用/注释；文件树；PROBLEMS；OUTPUT）·
@@ -133,6 +136,23 @@ Toast 提示 · `F1` 快捷键一览 · About · 深浅两套主题（`Ctrl+K T`
 
 编辑器：行号列右对齐、与代码间留 6px、行号基线同样居中；gutter 分隔线 1px。
 
+### 3.6 Windows 渲染：真字体 + DPI
+
+Windows 后端不再用内嵌位图字体，而是：
+
+* **GDI 文本**：`CreateFontW("Consolas", 11px * dpi/96)` + `TextOutW`/`ExtTextOutW`，
+  字形由系统提供，因此 **CJK/emoji 正常显示**，中文注释不再是方框；
+* **测量与像素同源**：布局用的 `Canvas.textWidth` 走 `GetTextExtentPoint32W`，
+  所以面板/按钮宽度会随真实字体自适应，不会出现"文字超框"；
+* **绘制顺序**：`fill`/`text` 记录成有序指令（`Recorder`），整帧在内存 DC 上按序回放后
+  `BitBlt` 上屏 —— 这样后画的遮罩能盖住先画的文字，且仍零闪烁；
+* **DPI**：启动读取 `GetDpiForWindow`（动态解析，旧系统回退 `LOGPIXELSY`），
+  `WM_DPICHANGED` 时重建字体并按系统建议矩形重设窗口；
+* **回退**：`CreateFontW` 失败则退回内嵌位图字体 + 软件光栅（与 Linux 截图同一路径）。
+
+> Linux 的离屏截图后端仍用内嵌 ASCII 位图字体（无 GDI），所以 CI 截图里的中文会显示为方框——
+> 这*只是验证后端的字形*，不是 Windows 交付物的行为。
+
 ## 4. 快捷键
 
 | 快捷键 | 命令 | 快捷键 | 命令 |
@@ -150,6 +170,7 @@ Toast 提示 · `F1` 快捷键一览 · About · 深浅两套主题（`Ctrl+K T`
 | `Ctrl+B` / `Ctrl+J` | 侧栏 / 底部面板 | `Ctrl+Shift+M` | 显示 Problems |
 | `Ctrl+Shift+B` / `F5` | 构建 / 运行 | `Ctrl+Shift+T` / `Ctrl+Shift+C` | 测试 / 检查 |
 | `Shift+Alt+F` | 格式化文档 | `Ctrl+K T` | 切换主题 |
+| `Ctrl+Shift+[` | 折叠/展开当前块 | `Ctrl+\`` | 打开/聚焦终端 |
 
 （默认键位表在 `ide/src/commands.zig`，是唯一权威；菜单/面板/`F1` 都读同一张表。）
 
@@ -193,17 +214,16 @@ ide selftest: PASS (artifacts in /tmp/ide-st)
 ## 7. 已知限制（诚实清单）
 
 1. **原生窗口只有 Windows 后端**。Linux/macOS 只能用 `--screenshot` / `--selftest` 跑同一套 UI。
-2. **无 per-monitor DPI 缩放**：位图字体按 1:1 设备像素渲染，200% 缩放下字号偏小；
-   变通：`Ctrl+=` 放大编辑器字号。
-3. **内嵌字体仅覆盖 ASCII 32..126**：CJK/emoji 画方框（源码注释里的中文会显示为方块）。
-   这是位图字体的取舍，不是渲染 bug。
+2. **终端没有 PTY**：`/bin/sh` / `cmd.exe` 以管道方式运行，`vim`/`less` 这类全屏程序、
+   作业控制、ANSI 颜色与依赖终端的交互提示不工作；`z build`、`git status`、`ls` 正常。
+3. **离屏截图后端仍用内嵌 ASCII 位图字体**：CI 截图里中文显示为方框；Windows 交付物用 GDI 真字体，
+   中文正常（见 §3.6）。二者布局规则一致（同一套 `metrics.zig`），但字形不同。
 4. **正则查找未实现**：`FindState.use_regex` 字段保留但被忽略，只做字面子串匹配。
-5. **折叠只有标记**：`▾` 三角已画，但没有 collapsed 状态（不能隐藏行）。
 6. **重命名符号 = 打开符号列表**，不做工程级批量重写（避免无预览的破坏性编辑）。
 7. **调试器（DAP）与 LSP 服务端未实现**：断点/单步/变量视图属于 M4。
-8. 菜单子项只有 `▸` 标记，没有二级弹层（一级菜单、右键菜单均可用）。
+8. 菜单项只有一级（含右键菜单）；`▸` 子菜单标记已画出，但没有二级弹层。
 9. `Ctrl`+标点类快捷键在非 US 键盘布局下按 US 表解释（字母/数字不受影响）。
-10. 内置终端未实现：任务面板输出是**管道读取**（无 PTY），交互式程序不可用。
+10. 断点调试（DAP）与 LSP 服务端不在 IDE 进程内：`z lsp` 是独立命令，IDE 暂不连接它。
 
 ## 8. 源码地图
 
@@ -220,6 +240,7 @@ ide selftest: PASS (artifacts in /tmp/ide-st)
 | `ide/src/lang.zig` | 语言服务（高亮/诊断/补全/悬停/定义/引用/格式化） | 复用编译器前端 |
 | `ide/src/project.zig` | 工程扫描/搜索/git 状态 | — |
 | `ide/src/tasks.zig` | 任务子进程 + 输出/问题解析 | — |
+| `ide/src/terminal.zig` | 内嵌终端（管道 shell，非阻塞读、256 KB 回滚） | ~300 |
 | `ide/src/commands.zig` | 命令表 + 默认键位 + 模糊匹配 | ~320 |
 | `ide/src/session.zig` | settings/会话持久化 | ~380 |
 | `ide/src/app.zig` | 应用外壳：布局/焦点/命令分派/面板/overlay | ~2100 |

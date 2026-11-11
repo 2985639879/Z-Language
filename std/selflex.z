@@ -1004,3 +1004,345 @@ fn kw_at(src: str, start: usize, end: usize) -> str {
     }
     return "";
 }
+
+// ---------------------------------------------------------------------------
+// 阶段 B2：token 数组（供 Z 版 parser 使用）
+//
+// `TAG_NAMES` 顺序与 `compiler/src/token.zig` 的 `Tag` 枚举完全一致。
+// ---------------------------------------------------------------------------
+
+pub const TAG_COUNT: usize = 101;
+
+pub const TAG_NAMES: [101]str = [101]str{
+    "int_lit",
+    "float_lit",
+    "string_lit",
+    "char_lit",
+    "ident",
+    "kw_module",
+    "kw_import",
+    "kw_as",
+    "kw_const",
+    "kw_fn",
+    "kw_pub",
+    "kw_extern",
+    "kw_struct",
+    "kw_class",
+    "kw_interface",
+    "kw_impl",
+    "kw_enum",
+    "kw_let",
+    "kw_var",
+    "kw_mut",
+    "kw_self",
+    "kw_self_type",
+    "kw_if",
+    "kw_else",
+    "kw_while",
+    "kw_for",
+    "kw_in",
+    "kw_match",
+    "kw_return",
+    "kw_break",
+    "kw_continue",
+    "kw_defer",
+    "kw_try",
+    "kw_catch",
+    "kw_orelse",
+    "kw_null",
+    "kw_true",
+    "kw_false",
+    "kw_and",
+    "kw_or",
+    "kw_not",
+    "kw_comptime",
+    "kw_unsafe",
+    "kw_async",
+    "kw_await",
+    "kw_scope",
+    "kw_spawn",
+    "kw_dyn",
+    "kw_shared",
+    "kw_detach",
+    "newline",
+    "line_comment",
+    "doc_comment",
+    "block_comment",
+    "l_paren",
+    "r_paren",
+    "l_brace",
+    "r_brace",
+    "l_bracket",
+    "r_bracket",
+    "comma",
+    "colon",
+    "semicolon",
+    "dot",
+    "dot_dot",
+    "dot_question",
+    "question",
+    "bang",
+    "plus",
+    "minus",
+    "star",
+    "slash",
+    "percent",
+    "amp",
+    "pipe",
+    "caret",
+    "tilde",
+    "eq",
+    "eq_eq",
+    "bang_eq",
+    "lt",
+    "lt_eq",
+    "gt",
+    "gt_eq",
+    "lt_lt",
+    "gt_gt",
+    "lt_lt_eq",
+    "gt_gt_eq",
+    "arrow",
+    "fat_arrow",
+    "at",
+    "hash",
+    "plus_eq",
+    "minus_eq",
+    "star_eq",
+    "slash_eq",
+    "percent_eq",
+    "amp_eq",
+    "pipe_eq",
+    "caret_eq",
+    "eof"
+};
+
+pub fn tag_id(name: str) -> usize {
+    var i: usize = 0;
+    while (i < TAG_COUNT) {
+        if (text.eql(TAG_NAMES[i], name)) {
+            return i;
+        }
+        i += 1;
+    }
+    return TAG_COUNT;
+}
+
+/// 一个 token：tag id + 位置与文本区间（trivia 也在内，与参考实现一致）。
+pub struct Tok {
+    tag: usize
+    line: usize
+    col: usize
+    off: usize
+    len: usize
+}
+
+/// 便捷：token 是否等于某个 tag 名。
+pub fn is_tag(t: Tok, name: str) -> bool {
+    return t.tag == tag_id(name);
+}
+
+/// 便捷：token 文本。
+pub fn tok_text(mut src: str, t: Tok) -> str {
+    return substr(src, t.off, t.off + t.len);
+}
+
+/// 子串（共享底层缓冲）。
+pub fn substr(mut s: str, a: usize, b: usize) -> str {
+    let base = (&mut s[0]) as *mut u8;
+    return obs_rt.zrt_str_make(base + a, b - a);
+}
+
+fn put(out: *mut Tok, cap: usize, n: usize, tag: usize, line: usize, col: usize, off: usize, len
+    : usize) -> void {
+    if (n < cap) {
+        *((out + n)) = Tok { tag: tag, line: line, col: col, off: off, len: len };
+    }
+}
+
+/// 把源码切成 token 数组，返回 token 数（不含 eof）。缓冲区不足时截断。
+pub fn lex_into(src: str, out: *mut Tok, cap: usize, errs: *mut usize) -> usize {
+    var n: usize = 0;
+    var errors: usize = 0;
+    var line: usize = 1;
+    var col: usize = 1;
+    var p: usize = 0;
+    let n_src = @len(src);
+    while (p < n_src) {
+        let c = at(src, p);
+        if (c == 10) {
+            put(out, cap, n, 50, line, col, p, 1);
+            n += 1;
+            line += 1;
+            col = 1;
+            p += 1;
+            continue;
+        }
+        if (is_space(c)) {
+            col += 1;
+            p += 1;
+            continue;
+        }
+        var start = p;
+        var tag: usize = 0;
+        if (c == 47 and at(src, p + 1) == 47) {
+            let is_doc = at(src, p + 2) == 47;
+            while (p < n_src and at(src, p) != 10) {
+                p += 1;
+            }
+            tag = if (is_doc) {
+                52
+            } else {
+                51
+            };
+            put(out, cap, n, tag, line, col, start, p - start);
+            n += 1;
+            col += cols(src, start, p);
+            continue;
+        }
+        if (c == 47 and at(src, p + 1) == 42) {
+            p += 2;
+            var l = line;
+            var cc = col + 2;
+            while (p < n_src) {
+                if (at(src, p) == 42 and at(src, p + 1) == 47) {
+                    p += 2;
+                    cc += 2;
+                    break;
+                }
+                if (at(src, p) == 10) {
+                    l += 1;
+                    cc = 1;
+                    p += 1;
+                    continue;
+                }
+                if (at(src, p) < 128 or at(src, p) >= 192) {
+                    cc += 1;
+                }
+                p += 1;
+            }
+            put(out, cap, n, 53, line, col, start, p - start);
+            n += 1;
+            line = l;
+            col = cc;
+            continue;
+        }
+        if (is_alpha(c)) {
+            while (p < n_src and is_alnum(at(src, p))) {
+                p += 1;
+            }
+            let kwt = kw_at(src, start, p);
+            tag = if (@len(kwt) > 0) {
+                tag_id(kwt)
+            } else {
+                4
+            };
+            put(out, cap, n, tag, line, col, start, p - start);
+            n += 1;
+            col += p - start;
+            continue;
+        }
+        if (is_digit(c)) {
+            var is_float = false;
+            if (at(src, p) == 48 and (at(src, p + 1) == 120 or at(src, p + 1) == 88)) {
+                p += 2;
+                while (p < n_src and (is_hex(at(src, p)) or at(src, p) == 95)) {
+                    p += 1;
+                }
+            } else {
+                while (p < n_src and (is_digit(at(src, p)) or at(src, p) == 95)) {
+                    p += 1;
+                }
+                if (at(src, p) == 46 and is_digit(at(src, p + 1))) {
+                    is_float = true;
+                    p += 1;
+                    while (p < n_src and (is_digit(at(src, p)) or at(src, p) == 95)) {
+                        p += 1;
+                    }
+                }
+                if (at(src, p) == 101 or at(src, p) == 69) {
+                    var q = p + 1;
+                    if (at(src, q) == 43 or at(src, q) == 45) {
+                        q += 1;
+                    }
+                    if (is_digit(at(src, q))) {
+                        is_float = true;
+                        p = q;
+                        while (p < n_src and is_digit(at(src, p))) {
+                            p += 1;
+                        }
+                    }
+                }
+            }
+            if (is_alpha(at(src, p))) {
+                errors += 1;
+                while (p < n_src and is_alnum(at(src, p))) {
+                    p += 1;
+                }
+            }
+            tag = if (is_float) {
+                1
+            } else {
+                0
+            };
+            put(out, cap, n, tag, line, col, start, p - start);
+            n += 1;
+            col += p - start;
+            continue;
+        }
+        if (c == 34) {
+            let r = scan_str_end(src, p);
+            p = r.end;
+            if (r.bad) {
+                errors += 1;
+            }
+            put(out, cap, n, 2, line, col, start, p - start);
+            n += 1;
+            col += cols(src, start, p);
+            continue;
+        }
+        if (c == 39) {
+            let r2 = scan_char_end(src, p);
+            p = r2.end;
+            if (r2.bad) {
+                errors += 1;
+            }
+            put(out, cap, n, 3, line, col, start, p - start);
+            n += 1;
+            col += cols(src, start, p);
+            continue;
+        }
+        let c1 = at(src, p + 1);
+        let c2 = at(src, p + 2);
+        var len: usize = 1;
+        let t3 = op3_tag(c, c1, c2);
+        if (@len(t3) > 0) {
+            tag = tag_id(t3);
+            len = 3;
+        } else {
+            let t2 = operator_tag(c, c1);
+            if (@len(t2) > 0) {
+                tag = tag_id(t2);
+                len = 2;
+            } else {
+                let t1 = punct_tag(c);
+                if (@len(t1) > 0) {
+                    tag = tag_id(t1);
+                } else {
+                    errors += 1;
+                    col += 1;
+                    p += 1;
+                    continue;
+                }
+            }
+        }
+        put(out, cap, n, tag, line, col, start, len);
+        n += 1;
+        col += len;
+        p = start + len;
+    }
+    if (errors > 0) {
+        (*errs) = errors;
+    }
+    return n;
+}
