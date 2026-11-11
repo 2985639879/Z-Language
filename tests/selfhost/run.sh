@@ -205,7 +205,7 @@ fi
 #     （`z check` 归一化后）逐行一致。
 if "$Z" build selfhost/diag.z -o "$TMP/zdiag" >"$TMP/diagbuild.log" 2>&1; then
     ok "build selfhost/diag.z (Z-written diagnostic scanner)"
-    DIAGFILES="E0104_missing_semicolon.z E0104_missing_semicolon_import.z E0201_duplicate_fn_arity.z E0201_unknown_symbol.z E0202_type_mismatch.z E0203_unknown_field.z E0301_assign_to_let.z E0500_generic_interface_arity.z E0706_generic_interface_self.z"
+    DIAGFILES="E0104_missing_semicolon.z E0104_missing_semicolon_import.z E0201_duplicate_fn_arity.z E0201_unknown_symbol.z E0202_comptime_array_len.z E0202_explicit_init_conflict.z E0202_type_mismatch.z E0203_unknown_field.z E0301_assign_to_let.z E0500_generic_interface_arity.z E0706_generic_interface_self.z"
     dfail=""
     dcount=0
     for base in $DIAGFILES; do
