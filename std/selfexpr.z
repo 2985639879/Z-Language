@@ -6,6 +6,27 @@
 //! 支持的语法：十进制整数、`+` `-` `*`、括号、一元负号；优先级与 Z 一致（`*` 高于 `+`/`-`）。
 //!
 //! 边界（如实）：只有整数常量表达式；没有变量、函数、控制流、类型。
+//!
+//! ---------------------------------------------------------------------------
+//! **整数模型（64 位；全后端的算术语义，改任何发射点之前先读这一节）**
+//!
+//! * 每个帧槽是 8 字节，装**一个完整的 64 位值**：读 `mov rax,[slot]`、写 `mov [slot],rax`，
+//!   不存在"只写低 32 位"的槽。这条不变量一旦破，64 位寻址/比较/打印就都是静默错值。
+//! * 算术/比较/除模/取负一律用 64 位形式：`add rax,rcx` `sub rcx,rax` `imul rax,rcx`
+//!   `cqo; idiv rcx` `neg rax` `cmp rcx,rax`；条件判断用 `test rax,rax`；数组下标缩放用
+//!   `mov rcx,rax`（不再 `movsxd rcx,eax`）。
+//! * 字面量按 64 位解析：0..2^32-1 发 `mov eax,imm32`（写 eax 即零扩展），更大的发
+//!   `movabs rax,imm64`；超过 u64 上限的字面量是**显式 E0901**（绝不静默取模）。
+//! * `as T` 是唯一的显式加宽/收窄点（C 语义）：源值本来就是 64 位精确值，所以"宽化"
+//!   是无动作、"窄化"才按目标宽度截断（`movsxd`/`movzx`/`mov eax,eax`）。
+//! * 打包字（枚举值、错误值）是**唯一的 32 位车道**：枚举跨函数是 `(tag<<32)|payload`、
+//!   错误通道 rdx 是 `(payload<<32)|tag`。拆车道时 payload 必须先 `movsxd rax,eax`
+//!   （i32 → 64 位精确值），pack 回去时先 `mov eax,eax`（只留低 32 位）—— 少了这一步，
+//!   负载荷的符号位会污染 tag。
+//! * 已知边界（如实，不是截断）：`u64`/`usize` 里 **≥ 2^63** 的值按有符号解释，所以
+//!   该区间的 `/` `%` `<` `>` 与 C 的无符号语义不同（后端不追踪表达式的有无符号性；
+//!   这与旧 32 位模型对 `u32` ≥ 2^31 的边界同构）。值域 = -2^63..2^63-1 精确。
+//! ---------------------------------------------------------------------------
 
 import std.fs;
 import std.io;
@@ -338,7 +359,9 @@ fn put32le(buf: *mut u8, off: usize, v: u32) -> void {
 // ---------------------------------------------------------------------------
 // 帧槽（frame slot）寻址 —— 统一走 disp32 形式
 //
-// 约定：槽 i 位于 [rbp - 8*(i+1)]，一槽 8 字节（i32 在低 32 位；枚举值按"打包字"占 64 位）。
+// 约定：槽 i 位于 [rbp - 8*(i+1)]，一槽 8 字节，装**一个完整的 64 位值**（整数模型见
+// 文件头「整数模型」一节；枚举值/错误值在帧里占两槽：tag 槽 + payload 槽，各自也是干净的
+// 64 位值；跨函数传递时才打包成一个 64 位字）。
 // 旧实现大多数槽访问点是 disp8 形式（例如 `mov eax,[rbp+disp8]` = 8b 45 xx，位移只有一个
 // 有符号字节），所以只能寻址槽 0..15：槽号再大，`as u8` 会把位移静默截断，读写落到别的
 // 槽上（`cg_store_slot` 就是这么写的隐藏 bug）。现在**所有**槽访问统一改成 disp32 形式
@@ -393,19 +416,26 @@ fn cg_arg_reg(i: usize) -> u8 {
 /// 实参一律先求值进帧槽，`call` 指令之前才这样搬进寄存器：实参位置的嵌套调用就再也
 /// 覆盖不到已经装好的实参寄存器（见 fe_primary 的调用分支）。整字搬运对三种载荷都安全：
 /// 指针（切片 ptr、结构体地址的 lea）、枚举打包字（高 32 tag / 低 32 payload）、
-/// 以及标量（callee 序言做 64 位 spill，读值只取低 32 位）。
+/// 以及标量（callee 序言同样是整字 spill，标量值本身就是完整 64 位）。
 fn cg_ld_argreg(code: *mut u8, c: usize, i: usize, slot: usize) -> usize {
     return cg_fslot(code, c, 0x48, 0x8b, cg_arg_reg(i), slot);
 }
 
-fn cg_ld_eax(code: *mut u8, c: usize, slot: usize) -> usize {
-    return cg_fslot(code, c, 0, 0x8b, 0, slot); // mov eax,[rbp-slot]
+/// 帧槽的**标量值**读写一律 64 位（帧槽本来就是 8 字节）：`mov rax,[rbp-slot]` /
+/// `mov [rbp-slot],rax`。这条不变量是全后端 64 位正确性的前提 —— 任何槽在任何时刻
+/// 都装着一个**干净的 64 位值**，于是 64 位加法/乘法/除法/比较/数组下标寻址/打印
+/// 都可以直接按整字做。由「32 位打包字拆车道」产生的地方（枚举 tag/payload、错误 tag/
+/// 载荷）先做一次显式规范化：payload 用 `movsxd rax,eax`（i32 → 64 位精确值），
+/// tag 用 `mov eax,eax`（零扩展），然后再整字存。
+fn cg_ld_q(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0x48, 0x8b, 0, slot); // mov rax,[rbp-slot]
 }
 
-fn cg_ld_ecx(code: *mut u8, c: usize, slot: usize) -> usize {
-    return cg_fslot(code, c, 0, 0x8b, 1, slot); // mov ecx,[rbp-slot]
+fn cg_ld_q_cx(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0x48, 0x8b, 1, slot); // mov rcx,[rbp-slot]
 }
 
+/// 32 位读：**只**用于 syscall 的长度参数（`write(2)` 的 count、PE 的 nBytes）。
 fn cg_ld_edx(code: *mut u8, c: usize, slot: usize) -> usize {
     return cg_fslot(code, c, 0, 0x8b, 2, slot); // mov edx,[rbp-slot]
 }
@@ -426,16 +456,20 @@ fn cg_ld_rsi(code: *mut u8, c: usize, slot: usize) -> usize {
     return cg_fslot(code, c, 0x48, 0x8b, 6, slot); // mov rsi,[rbp-slot]
 }
 
-fn cg_st_eax(code: *mut u8, c: usize, slot: usize) -> usize {
-    return cg_fslot(code, c, 0, 0x89, 0, slot); // mov [rbp-slot],eax
+fn cg_st_q(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0x48, 0x89, 0, slot); // mov [rbp-slot],rax
 }
 
-fn cg_st_ecx(code: *mut u8, c: usize, slot: usize) -> usize {
-    return cg_fslot(code, c, 0, 0x89, 1, slot); // mov [rbp-slot],ecx
+fn cg_st_q_cx(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0x48, 0x89, 1, slot); // mov [rbp-slot],rcx
 }
 
-fn cg_st_edx(code: *mut u8, c: usize, slot: usize) -> usize {
-    return cg_fslot(code, c, 0, 0x89, 2, slot); // mov [rbp-slot],edx
+/// 错误通道 rdx 的**低 32 位**（= tag）存进槽：先 `mov ecx,edx`（零扩展成干净的 64 位
+/// tag），再整字存 —— rdx 的高 32 位是错误载荷，绝不能跟着落进 tag 槽。
+fn cg_st_tag(code: *mut u8, c: usize, slot: usize) -> usize {
+    *(code + c) = 0x89; // mov ecx,edx
+    * (code + (c + 1)) = 0xd1;
+    return cg_st_q_cx(code, c + 2, slot);
 }
 
 fn cg_st_rax(code: *mut u8, c: usize, slot: usize) -> usize {
@@ -450,15 +484,31 @@ fn cg_lea_rdx(code: *mut u8, c: usize, slot: usize) -> usize {
     return cg_fslot(code, c, 0x48, 0x8d, 2, slot); // lea rdx,[rbp-slot]
 }
 
-fn cg_inc_dword(code: *mut u8, c: usize, slot: usize) -> usize {
-    return cg_fslot(code, c, 0, 0xff, 0, slot); // inc dword [rbp-slot]
+fn cg_inc_q(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0x48, 0xff, 0, slot); // inc qword [rbp-slot]
 }
 
-/// mov dword [rbp-slot], imm32
-fn cg_st_dword_imm(code: *mut u8, c: usize, slot: usize, v: u32) -> usize {
-    let k = cg_fslot(code, c, 0, 0xc7, 0, slot);
+/// mov qword [rbp-slot], imm32（imm32 符号扩展到 64 位；调用点都是 0 / 长度 / tag 这类小值）
+fn cg_st_imm_q(code: *mut u8, c: usize, slot: usize, v: u32) -> usize {
+    let k = cg_fslot(code, c, 0x48, 0xc7, 0, slot);
     put32le(code, k, v);
     return k + 4;
+}
+
+/// 64 位整数字面量 → rax。0..2^32-1 用 `mov eax,imm32`（5 字节；写 eax 会把 rax 高 32 位
+/// 清零，值精确）；更大的字面量才发 `movabs rax,imm64`（10 字节）。负号由一元 `-` 负责。
+fn cg_imm64(code: *mut u8, c0: usize, v: i64) -> usize {
+    if (v >= 0 and v <= 4294967295) {
+        *(code + c0) = 0xb8;
+        put32le(code, c0 + 1, v as u32);
+        return c0 + 5;
+    }
+    let u = v as u64;
+    * (code + c0) = 0x48; // movabs rax,imm64
+    * (code + (c0 + 1)) = 0xb8;
+    put32le(code, c0 + 2, (u & 0xffffffff) as u32);
+    put32le(code, c0 + 6, ((u >> 32) & 0xffffffff) as u32);
+    return c0 + 10;
 }
 
 /// 申请 n 个连续帧槽：成功返回基槽号；超出槽预算返回 usize_max()（调用方必须显式报错）。
@@ -507,9 +557,9 @@ fn cs_lookup(var_off: *mut usize, var_len: *mut usize, nvars: usize, src: str, v
 }
 
 fn cg_store_slot(code: *mut u8, c: usize, slot: usize) -> usize {
-    // mov [rbp-8*(slot+1)],eax —— disp32 形式。旧版把位移塞进一个字节（89 45 xx），
+    // mov [rbp-8*(slot+1)],rax —— disp32 形式。旧版把位移塞进一个字节（89 45 xx），
     // 槽号 >= 16 时位移越界被 as u8 截断，值就静默写到了别的槽（本函数的历史 bug）。
-    return cg_st_eax(code, c, slot);
+    return cg_st_q(code, c, slot);
 }
 
 fn cg_node(code: *mut u8, c0: usize, kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs: *mut usize,
@@ -517,19 +567,18 @@ fn cg_node(code: *mut u8, c0: usize, kinds: *mut usize, vals: *mut i64, lhs: *mu
     let kind = *(kinds + node);
     if (kind == K_NUM) {
         let v = *(vals + node);
-        * (code + c0) = 0xb8;
-        put32le(code, c0 + 1, (v & 0xffffffff) as u32);
-        return c0 + 5;
+        return cg_imm64(code, c0, v); // 64 位字面量（> 2^32-1 走 movabs）
     }
     if (kind == K_VAR) {
         let slot = *(vals + node);
-        return cg_ld_eax(code, c0, slot as usize); // mov eax,[rbp-8*(slot+1)]（disp32）
+        return cg_ld_q(code, c0, slot as usize); // mov rax,[rbp-8*(slot+1)]（disp32）
     }
     if (kind == K_NEG) {
         var c = cg_node(code, c0, kinds, vals, lhs, rhs, *(lhs + node));
-        * (code + c) = 0xf7;
-        * (code + (c + 1)) = 0xd8;
-        return c + 2;
+        * (code + c) = 0x48; // neg rax
+        * (code + (c + 1)) = 0xf7;
+        * (code + (c + 2)) = 0xd8;
+        return c + 3;
     }
     var c2 = cg_node(code, c0, kinds, vals, lhs, rhs, *(lhs + node));
     * (code + c2) = 0x50; // push rax
@@ -538,22 +587,26 @@ fn cg_node(code: *mut u8, c0: usize, kinds: *mut usize, vals: *mut i64, lhs: *mu
     * (code + c2) = 0x59; // pop rcx
     c2 += 1;
     if (kind == K_ADD) {
-        *(code + c2) = 0x01;
-        * (code + (c2 + 1)) = 0xc8;
-        return c2 + 2;
+        *(code + c2) = 0x48; // add rax,rcx
+        * (code + (c2 + 1)) = 0x01;
+        * (code + (c2 + 2)) = 0xc8;
+        return c2 + 3;
     }
     if (kind == K_SUB) {
-        *(code + c2) = 0x29;
-        * (code + (c2 + 1)) = 0xc1;
-        * (code + (c2 + 2)) = 0x89;
-        * (code + (c2 + 3)) = 0xc8;
-        return c2 + 4;
+        *(code + c2) = 0x48; // sub rcx,rax
+        * (code + (c2 + 1)) = 0x29;
+        * (code + (c2 + 2)) = 0xc1;
+        * (code + (c2 + 3)) = 0x48; // mov rax,rcx
+        * (code + (c2 + 4)) = 0x89;
+        * (code + (c2 + 5)) = 0xc8;
+        return c2 + 6;
     }
     if (kind == K_MUL) {
-        *(code + c2) = 0x0f;
-        * (code + (c2 + 1)) = 0xaf;
-        * (code + (c2 + 2)) = 0xc1;
-        return c2 + 3;
+        *(code + c2) = 0x48; // imul rax,rcx
+        * (code + (c2 + 1)) = 0x0f;
+        * (code + (c2 + 2)) = 0xaf;
+        * (code + (c2 + 3)) = 0xc1;
+        return c2 + 4;
     }
     return c2;
 }
@@ -1157,9 +1210,10 @@ fn cf_emit_cond_jump(code: *mut u8, c0: usize, src: str, pos: *mut usize, kinds:
     c = cg_node2(code, c, kinds, vals, lhs, rhs, *(rhs + cmp_node));
     * (code + c) = 0x59;
     c += 1;
-    * (code + c) = 0x39;
-    * (code + (c + 1)) = 0xc1;
-    c += 2;
+    * (code + c) = 0x48; // cmp rcx,rax（64 位）
+    * (code + (c + 1)) = 0x39;
+    * (code + (c + 2)) = 0xc1;
+    c += 3;
     * (code + c) = 0x0f;
     * (code + (c + 1)) = cf_neg_jcc(*(kinds + cmp_node));
     put32le(code, c + 2, 0);
@@ -2099,9 +2153,10 @@ fn sx_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, pk: *mut usize,
             c = cg_node(code, c, pk, pv, pl, pr, *(pr + cmp_node));
             * (code + c) = 0x59;
             c += 1;
-            * (code + c) = 0x39;
-            * (code + (c + 1)) = 0xc1;
-            c += 2;
+            * (code + c) = 0x48; // cmp rcx,rax（64 位）
+            * (code + (c + 1)) = 0x39;
+            * (code + (c + 2)) = 0xc1;
+            c += 3;
             let jpos = c;
             * (code + c) = 0x0f;
             * (code + (c + 1)) = sx_neg_jcc(*(pk + cmp_node));
@@ -2152,9 +2207,10 @@ fn sx_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, pk: *mut usize,
             c = cg_node(code, c, pk, pv, pl, pr, *(pr + cmp_node2));
             * (code + c) = 0x59;
             c += 1;
-            * (code + c) = 0x39;
-            * (code + (c + 1)) = 0xc1;
-            c += 2;
+            * (code + c) = 0x48; // cmp rcx,rax（64 位）
+            * (code + (c + 1)) = 0x39;
+            * (code + (c + 2)) = 0xc1;
+            c += 3;
             let jelse = c;
             * (code + c) = 0x0f;
             * (code + (c + 1)) = sx_neg_jcc(*(pk + cmp_node2));
@@ -3433,8 +3489,12 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 * (code + (c + 2)) = 0xe9;
                 * (code + (c + 3)) = 32;
                 c += 4;
-                c = cg_st_ecx(code, c, base); // mov [rbp-tag 槽],ecx
-                c = cg_st_eax(code, c, base + 1); // mov [rbp-payload 槽],eax
+                c = cg_st_q_cx(code, c, base); // mov [rbp-tag 槽],rcx
+                * (code + c) = 0x48; // movsxd rax,eax（载荷 = 低 32 位，按 i32 符号扩展）
+                * (code + (c + 1)) = 0x63;
+                * (code + (c + 2)) = 0xc0;
+                c += 3;
+                c = cg_st_q(code, c, base + 1); // mov [rbp-payload 槽],rax
             } else if (psi != usize_max() and arrv == 0) {
                 let nfp = *(ctx + FE_CTX_ST_NF + psi);
                 // 槽预算：结构体形参的字段全部落进帧槽（disp32，任意槽都可达，但不能出帧）
@@ -3446,9 +3506,10 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 * (ctx + FE_CTX_VBASE + pidx) = base;
                 var fk2: usize = 0;
                 while (fk2 < nfp) {
-                    // mov eax,[reg-8*fk2]：形参寄存器里是结构体地址（disp32，字段数不设上限）
-                    c = cg_mem32(code, c, 0, 0x8b, 0, cg_arg_reg(preg), (0 - (fk2 * 8)) as u32);
-                    c = cg_st_eax(code, c, base + fk2); // mov [rbp-8*(base+fk2+1)],eax
+                    // mov rax,[reg-8*fk2]：形参寄存器里是结构体地址（disp32，字段数不设上限）
+                    c = cg_mem32(code, c, 0x48, 0x8b, 0, cg_arg_reg(preg), (0 - (fk2 * 8)) as
+                        u32);
+                    c = cg_st_q(code, c, base + fk2); // mov [rbp-8*(base+fk2+1)],rax
                     fk2 += 1;
                 }
             } else if (*((&mut sym_arr[0]) as *mut usize + pidx) == FE_VK_SLICE) {
@@ -3509,9 +3570,9 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 * (ctx + FE_CTX_ARR + pidx) = na;
                 var ak: usize = 0;
                 while (ak < ntot) {
-                    // mov eax,[reg-8*ak]（形参寄存器里是数组地址）
-                    c = cg_mem32(code, c, 0, 0x8b, 0, cg_arg_reg(preg), (0 - (ak * 8)) as u32);
-                    c = cg_st_eax(code, c, base + ak); // mov [rbp-8*(base+ak+1)],eax
+                    // mov rax,[reg-8*ak]（形参寄存器里是数组地址）
+                    c = cg_mem32(code, c, 0x48, 0x8b, 0, cg_arg_reg(preg), (0 - (ak * 8)) as u32);
+                    c = cg_st_q(code, c, base + ak); // mov [rbp-8*(base+ak+1)],rax
                     ak += 1;
                 }
             } else {
@@ -5537,34 +5598,42 @@ fn fe_arr_count(src: str, brace: usize) -> usize {
 fn fe_emit_binop(code: *mut u8, c0: usize, op: u8) -> usize {
     var c = c0;
     if (op == 43) {
-        *(code + c) = 0x01; // add eax,ecx
-        * (code + (c + 1)) = 0xc8;
-        return c + 2;
-    }
-    if (op == 45) {
-        *(code + c) = 0x29; // sub ecx,eax（左 - 右）
-        * (code + (c + 1)) = 0xc1;
-        * (code + (c + 2)) = 0x89; // mov eax,ecx
-        * (code + (c + 3)) = 0xc8;
-        return c + 4;
-    }
-    if (op == 42) {
-        *(code + c) = 0x0f; // imul eax,ecx
-        * (code + (c + 1)) = 0xaf;
-        * (code + (c + 2)) = 0xc1;
+        *(code + c) = 0x48; // add rax,rcx
+        * (code + (c + 1)) = 0x01;
+        * (code + (c + 2)) = 0xc8;
         return c + 3;
     }
-    * (code + c) = 0x91; // xchg eax,ecx → eax = 左、ecx = 右
-    c += 1;
-    * (code + c) = 0x99; // cdq
-    c += 1;
-    * (code + c) = 0xf7; // idiv ecx
-    * (code + (c + 1)) = 0xf9;
+    if (op == 45) {
+        *(code + c) = 0x48; // sub rcx,rax（左 - 右）
+        * (code + (c + 1)) = 0x29;
+        * (code + (c + 2)) = 0xc1;
+        * (code + (c + 3)) = 0x48; // mov rax,rcx
+        * (code + (c + 4)) = 0x89;
+        * (code + (c + 5)) = 0xc8;
+        return c + 6;
+    }
+    if (op == 42) {
+        *(code + c) = 0x48; // imul rax,rcx
+        * (code + (c + 1)) = 0x0f;
+        * (code + (c + 2)) = 0xaf;
+        * (code + (c + 3)) = 0xc1;
+        return c + 4;
+    }
+    * (code + c) = 0x48; // xchg rax,rcx → rax = 左、rcx = 右
+    * (code + (c + 1)) = 0x91;
     c += 2;
+    * (code + c) = 0x48; // cqo（rdx:rax 符号扩展）
+    * (code + (c + 1)) = 0x99;
+    c += 2;
+    * (code + c) = 0x48; // idiv rcx
+    * (code + (c + 1)) = 0xf7;
+    * (code + (c + 2)) = 0xf9;
+    c += 3;
     if (op == 37) {
-        *(code + c) = 0x89; // mov eax,edx（余数）
-        * (code + (c + 1)) = 0xd0;
-        c += 2;
+        *(code + c) = 0x48; // mov rax,rdx（余数）
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xd0;
+        c += 3;
     }
     return c;
 }
@@ -5872,19 +5941,14 @@ fn fe_io_write_slots(code: *mut u8, c0: usize, ps: usize) -> usize {
 }
 
 /// `std.io` 内置：十进制输出（`io.print_int`）。
-/// **位宽边界（如实）**：本后端的表达式值一律是 32 位（`eax`：加法/乘法/比较都在 32 位里做），
-/// 所以这里按**有符号 32 位**把 eax 提升成 64 位（`movsxd`）再展开十进制 —— 与既有原语
-/// `write_int` 用 `cdq; idiv` 的"有符号"约定一致。源语言里的负号因此打得对；反过来
-/// `u32` 里 ≥ 2^31 的值会打成负数 —— 那是"32 位表达式模型"的既有边界（真正的 64 位值
-/// 在本后端里本就无法表示），不是 io 映射引入的偏差。负号也进同一个缓冲区
-/// （`dec r8; mov [r8],'-'`），所以一次 `write` 就够；缓冲区从 rbp-(FE_FRAME-64) 向下
-/// 写最多 21 字节。
+/// **位宽**：表达式的值进来时已经在 rax 里是**完整 64 位有符号数**（整数模型见文件头），
+/// 所以这里不做任何提升：直接判符号 → 取绝对值（`neg rax`）→ `div r10` 展开十进制。
+/// 打印的值域是 -2^63..2^63-1 的精确十进制（`u64`/`usize` 里 ≥ 2^63 的值按有符号打印，
+/// 与 `io.print_int(i64)` 的签名一致）。负号也进同一个缓冲区（`dec r8; mov [r8],'-'`），
+/// 所以一次 `write` 就够；缓冲区从 rbp-(FE_FRAME-64) 向下写最多 21 字节（20 位数字 + 负号）。
 fn fe_io_write_int(code: *mut u8, c0: usize) -> usize {
     var c = c0;
-    * (code + c) = 0x48; // movsxd rax,eax（按有符号 32 位提升）
-    * (code + (c + 1)) = 0x63;
-    * (code + (c + 2)) = 0xc0;
-    c += 3;
+    // 值已经在 rax 里是**完整 64 位**有符号数（整数模型见文件头）：不需要任何提升。
     * (code + c) = 0x45; // xor r9d,r9d（符号标志）
     * (code + (c + 1)) = 0x31;
     * (code + (c + 2)) = 0xc9;
@@ -6001,9 +6065,10 @@ fn fe_io_write_bool(code: *mut u8, c0: usize, ctx: *mut usize, data: *mut u8, er
         return c0;
     }
     var c = c0;
-    * (code + c) = 0x85; // test eax,eax
-    * (code + (c + 1)) = 0xc0;
-    c += 2;
+    * (code + c) = 0x48; // test rax,rax（64 位）
+    * (code + (c + 1)) = 0x85;
+    * (code + (c + 2)) = 0xc0;
+    c += 3;
     * (code + c) = 0x0f; // jz Lf（0 → "false"）
     * (code + (c + 1)) = 0x84;
     let jz = c + 2;
@@ -6421,9 +6486,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     }
                     c = cg_ld_rdx(code, c, srst); // mov rdx,[rbp-sret 槽]
                     while (rk < rnf) {
-                        c = cg_ld_eax(code, c, rbase + rk); // mov eax,[rbp-8*(rbase+rk+1)]
-                        // mov [rdx-8*rk],eax（sret 指针 + disp32）
-                        c = cg_mem32(code, c, 0, 0x89, 0, 2, (0 - (rk * 8)) as u32);
+                        c = cg_ld_q(code, c, rbase + rk); // mov rax,[rbp-8*(rbase+rk+1)]
+                        // mov [rdx-8*rk],rax（sret 指针 + disp32）
+                        c = cg_mem32(code, c, 0x48, 0x89, 0, 2, (0 - (rk * 8)) as u32);
                         rk += 1;
                     }
                     if (*(ctx + FE_CTX_FALL) != 0) {
@@ -6489,8 +6554,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 }
             }
             if (evb9 != 0) {
-                c = cg_ld_eax(code, c, evb9); // 载荷 → eax
-                c = cg_ld_ecx(code, c, evb9 - 1); // tag → ecx
+                c = cg_ld_q(code, c, evb9); // 载荷 → rax
+                * (code + c) = 0x89; // mov eax,eax（载荷是 i32：只留低 32 位，别让符号位污染 tag）
+                * (code + (c + 1)) = 0xc0;
+                c += 2;
+                c = cg_ld_q_cx(code, c, evb9 - 1); // tag → rcx
                 * (code + c) = 0x48; // shl rcx,32（tag → 高 32 位）
                 * (code + (c + 1)) = 0xc1;
                 * (code + (c + 2)) = 0xe1;
@@ -6743,7 +6811,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             c += 2;
             continue;
         }
-        // write_int(<expr>);  —— 十进制输出非负整数（缓冲区在栈帧末尾）
+        // write_int(<expr>);  —— 十进制输出**有符号 64 位**整数（缓冲区在栈帧末尾）
+        // ELF 路径与 `io.print_int` 走**同一段**发射代码（fe_io_write_int，逐字节一致）；
+        // PE 路径没有 io 内置映射，保留自己的循环，同样按 64 位做（cqo / idiv rsi）。
         if (kw_at(src, *pos, "write_int")) {
             *pos += 9;
             ce_skip_ws(src, pos);
@@ -6765,13 +6835,18 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             if (ce_peek(src, *pos) == 59) {
                 *pos += 1;
             }
-            // lea r8,[rbp-(FE_FRAME-16)]：十进制缓冲区占帧最底部 16 字节。
-            // 缓冲区向下写 16 字节 → 落在 [rbp-FE_FRAME, rbp-(FE_FRAME-16))；
+            if (*(ctx + FE_CTX_PE) == 0) {
+                c = fe_io_write_int(code, c); // 64 位有符号十进制 + write(1, 栈缓冲, 长度)
+                continue;
+            }
+            // ---- PE 模式：GetStdHandle/WriteFile 通道（没有 io 内置映射，自有循环）----
+            // lea r8,[rbp-(FE_FRAME-32)]：十进制缓冲区占帧最底部 32 字节（u64 最多 20 位）。
+            // 缓冲区向下写 ≤ 21 字节 → 落在 [rbp-FE_FRAME, rbp-(FE_FRAME-32)) 之内；
             // 槽最多到 [rbp-8*FE_MAX_SLOTS] = [rbp-1920]，两者不重叠。
             * (code + c) = 0x4c;
             * (code + (c + 1)) = 0x8d;
             * (code + (c + 2)) = 0x85;
-            put32le(code, c + 3, 0 - (FE_FRAME - 16));
+            put32le(code, c + 3, 0 - (FE_FRAME - 32));
             c += 7;
             // xor ecx,ecx
             * (code + c) = 0x31;
@@ -6782,12 +6857,14 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             put32le(code, c + 1, 10);
             c += 5;
             let dloop = c;
-            // cdq; idiv esi
-            * (code + c) = 0x99;
-            c += 1;
-            * (code + c) = 0xf7;
-            * (code + (c + 1)) = 0xfe;
+            // cqo; idiv rsi（64 位有符号除法：不再截断到 32 位）
+            * (code + c) = 0x48;
+            * (code + (c + 1)) = 0x99;
             c += 2;
+            * (code + c) = 0x48;
+            * (code + (c + 1)) = 0xf7;
+            * (code + (c + 2)) = 0xfe;
+            c += 3;
             // add dl,48
             * (code + c) = 0x80;
             * (code + (c + 1)) = 0xc2;
@@ -6807,10 +6884,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * (code + c) = 0xff;
             * (code + (c + 1)) = 0xc1;
             c += 2;
-            // test eax,eax
-            * (code + c) = 0x85;
-            * (code + (c + 1)) = 0xc0;
-            c += 2;
+            // test rax,rax
+            * (code + c) = 0x48;
+            * (code + (c + 1)) = 0x85;
+            * (code + (c + 2)) = 0xc0;
+            c += 3;
             // jnz dloop
             * (code + c) = 0x0f;
             * (code + (c + 1)) = 0x85;
@@ -6918,10 +6996,14 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 if (sck == 1) {
                     packed_subj = true;
                     c = cg_st_rax(code, c, tslot); // mov [rbp-tmp],rax（打包字整字存）
-                    c = cg_st_eax(code, c, tslot + 1); // 载荷 = 低 32 位（eax 仍是它）
+                    * (code + c) = 0x48; // movsxd rax,eax（载荷 = 低 32 位，按 i32 符号扩展）
+                    * (code + (c + 1)) = 0x63;
+                    * (code + (c + 2)) = 0xc0;
+                    c += 3;
+                    c = cg_st_q(code, c, tslot + 1);
                 } else {
-                    c = cg_st_eax(code, c, tslot); // mov [rbp-tmp],eax（tag）
-                    c = cg_st_dword_imm(code, c, tslot + 1, 0); // mov dword [rbp-tmp+1],0（无载荷）
+                    c = cg_st_q(code, c, tslot); // mov [rbp-tmp],rax（tag）
+                    c = cg_st_imm_q(code, c, tslot + 1, 0); // mov qword [rbp-tmp+1],0（无载荷）
                 }
             } else {
                 let svk = *(ctx + FE_CTX_VKIND + sidx);
@@ -6930,16 +7012,19 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     err_subj = true;
                 }
                 if (svk == FE_VK_ENUMV or svk == FE_VK_ERRV) {
-                    c = cg_ld_eax(code, c, svb); // tag → tmp
-                    c = cg_st_eax(code, c, tslot);
-                    c = cg_ld_eax(code, c, svb + 1); // payload → tmp+1
+                    c = cg_ld_q(code, c, svb); // tag → tmp
+                    c = cg_st_q(code, c, tslot);
+                    c = cg_ld_q(code, c, svb + 1); // payload → tmp+1
                 } else {
                     packed_subj = true;
                     c = cg_ld_rax(code, c, svb); // mov rax,[rbp-变量槽]（整个打包字）
                     c = cg_st_rax(code, c, tslot); // mov [rbp-tmp],rax
-                    c = cg_ld_eax(code, c, svb); // payload = 低 32 位
+                    * (code + c) = 0x48; // movsxd rax,eax（payload = 低 32 位，按 i32 扩展）
+                    * (code + (c + 1)) = 0x63;
+                    * (code + (c + 2)) = 0xc0;
+                    c += 3;
                 }
-                c = cg_st_eax(code, c, tslot + 1); // payload → tmp+1
+                c = cg_st_q(code, c, tslot + 1); // payload → tmp+1
             }
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) != 123) {
@@ -6986,7 +7071,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         *pos += 1;
                     }
                     ce_skip_ws(src, pos);
-                    c = cg_ld_eax(code, c, tslot); // mov eax,[rbp-tmp]（tag）
+                    c = cg_ld_q(code, c, tslot); // mov rax,[rbp-tmp]（tag）
                     * (code + c) = 0x48;
                     * (code + (c + 1)) = 0x3d;
                     put32le(code, c + 2, (if (is_true) {
@@ -7134,7 +7219,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (code + (c + 3)) = 32;
                         c += 4;
                     } else {
-                        c = cg_ld_eax(code, c, tslot); // mov eax,[rbp-tmp]
+                        c = cg_ld_q(code, c, tslot); // mov rax,[rbp-tmp]
                     }
                     * (code + c) = 0x48;
                     * (code + (c + 1)) = 0x3d; // cmp rax, imm32
@@ -7162,8 +7247,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (ctx + FE_CTX_VBASE + *ns) = pslot9;
                         * (ctx + FE_CTX_ARR + *ns) = 0;
                         * ns += 1;
-                        c = cg_ld_eax(code, c, tslot + 1); // mov eax,[rbp-payload 临时槽]
-                        c = cg_st_eax(code, c, pslot9); // mov [rbp-绑定槽],eax
+                        c = cg_ld_q(code, c, tslot + 1); // mov rax,[rbp-payload 临时槽]
+                        c = cg_st_q(code, c, pslot9); // mov [rbp-绑定槽],rax
                     }
                 }
                 ce_skip_ws(src, pos);
@@ -7282,7 +7367,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 * (ctx + FE_CTX_PATCH_DATA + *(ctx + FE_CTX_NPATCH)) = ds6;
                 * (ctx + FE_CTX_NPATCH) = *(ctx + FE_CTX_NPATCH) + 1;
                 c = cg_st_rax(code, c, sb6); // ptr → ptr 槽
-                c = cg_st_dword_imm(code, c, sb6 + 1, dl6 as u32); // len → len 槽
+                c = cg_st_imm_q(code, c, sb6 + 1, dl6 as u32); // len → len 槽
                 asym6 = *ns;
                 * (so + asym6) = lit_o6;
                 * (sl + asym6) = 1;
@@ -7366,19 +7451,22 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * ns += 1;
             * pos += 1; // `{`
             // 索引 = 0
-            c = cg_st_dword_imm(code, c, ind6, 0); // mov dword [rbp-idx],0
+            c = cg_st_imm_q(code, c, ind6, 0); // mov qword [rbp-idx],0
             let ltop6 = c;
-            // 载入索引 → eax，比较 len（定长数组 = 编译期常量；切片 = 运行期 len 槽）
-            c = cg_ld_eax(code, c, ind6); // mov eax,[rbp-idx]
+            // 载入索引 → rax，比较 len（定长数组 = 编译期常量；切片 = 运行期 len 槽）。
+            // 比较必须是 64 位：索引槽装的是 64 位值，32 位比较只看低 32 位（静默错值）。
+            c = cg_ld_q(code, c, ind6); // mov rax,[rbp-idx]
             if (isl6) {
-                c = cg_ld_ecx(code, c, abase6 + 1); // mov ecx,[rbp-len]
-                * (code + c) = 0x39; // cmp eax, ecx
-                * (code + (c + 1)) = 0xc8;
-                c += 2;
+                c = cg_ld_q_cx(code, c, abase6 + 1); // mov rcx,[rbp-len]
+                * (code + c) = 0x48; // cmp rax, rcx
+                * (code + (c + 1)) = 0x39;
+                * (code + (c + 2)) = 0xc8;
+                c += 3;
             } else {
-                *(code + c) = 0x3d; // cmp eax, imm32
-                put32le(code, c + 1, alen6 as u32);
-                c += 5;
+                *(code + c) = 0x48; // cmp rax, imm32
+                * (code + (c + 1)) = 0x3d;
+                put32le(code, c + 2, alen6 as u32);
+                c += 6;
             }
             let jend6 = c;
             * (code + c) = 0x0f;
@@ -7387,10 +7475,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             c += 6;
             // 元素 = ARR[索引]：rcx = -idx*元素槽数 ; rdx = &slot[abase]（数组）或 ptr 槽（切片）；
             // 逐字段拷进元素槽
-            c = cg_ld_eax(code, c, ind6); // mov eax,[rbp-idx]
-            * (code + c) = 0x48; // movsxd rcx,eax
-            * (code + (c + 1)) = 0x63;
-            * (code + (c + 2)) = 0xc8;
+            c = cg_ld_q(code, c, ind6); // mov rax,[rbp-idx]
+            * (code + c) = 0x48; // mov rcx,rax（下标是 64 位值，直接整字取）
+            * (code + (c + 1)) = 0x89;
+            * (code + (c + 2)) = 0xc1;
             c += 3;
             if (nfe6 != 1) {
                 *(code + c) = 0x48; // imul rcx,rcx,nfe6
@@ -7411,12 +7499,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             var fj6: usize = 0;
             while (fj6 < nfe6) {
                 if (isl6) {
-                    // mov eax,[rdx+rcx*8-8*字段号]（切片的元素按元素步长从 ptr 向低地址走）
-                    *(code + c) = 0x8b;
-                    * (code + (c + 1)) = 0x84;
-                    * (code + (c + 2)) = 0xca;
-                    put32le(code, c + 3, (0 - (fj6 * 8)) as u32);
-                    c += 7;
+                    // mov rax,[rdx+rcx*8-8*字段号]（切片的元素按元素步长从 ptr 向低地址走）
+                    *(code + c) = 0x48;
+                    * (code + (c + 1)) = 0x8b;
+                    * (code + (c + 2)) = 0x84;
+                    * (code + (c + 3)) = 0xca;
+                    put32le(code, c + 4, (0 - (fj6 * 8)) as u32);
+                    c += 8;
                 } else {
                     if (fj6 > 0) {
                         *(code + c) = 0x48; // lea rcx,[rcx-1]（下一个字段：向低地址走一格）
@@ -7425,12 +7514,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (code + (c + 3)) = 0xff;
                         c += 4;
                     }
-                    * (code + c) = 0x8b; // mov eax,[rdx+rcx*8]
-                    * (code + (c + 1)) = 0x04;
-                    * (code + (c + 2)) = 0xca;
-                    c += 3;
+                    * (code + c) = 0x48; // mov rax,[rdx+rcx*8]
+                    * (code + (c + 1)) = 0x8b;
+                    * (code + (c + 2)) = 0x04;
+                    * (code + (c + 3)) = 0xca;
+                    c += 4;
                 }
-                c = cg_st_eax(code, c, elem6 + fj6); // mov [rbp-elem],eax
+                c = cg_st_q(code, c, elem6 + fj6); // mov [rbp-elem],rax
                 fj6 += 1;
             }
             // 循环体
@@ -7443,7 +7533,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 *pos += 1;
             }
             // 索引自增并回边
-            c = cg_inc_dword(code, c, ind6); // inc dword [rbp-idx]
+            c = cg_inc_q(code, c, ind6); // inc qword [rbp-idx]
             * (code + c) = 0xe9;
             put32le(code, c + 1, ((ltop6 as i64) - ((c + 5) as i64)) as u32);
             c += 5;
@@ -7529,10 +7619,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             if (*err) {
                 return c;
             }
-            // 比较结果在 eax：0 表示不成立
-            * (code + c) = 0x85;
-            * (code + (c + 1)) = 0xc0;
-            c += 2;
+            // 比较结果在 rax：0 表示不成立（64 位 test：高 32 位非零也算真）
+            * (code + c) = 0x48;
+            * (code + (c + 1)) = 0x85;
+            * (code + (c + 2)) = 0xc0;
+            c += 3;
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) != 41) {
                 *err = true;
@@ -7595,9 +7686,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 if (*err) {
                     return c;
                 }
-                * (code + c) = 0x85;
-                * (code + (c + 1)) = 0xc0;
-                c += 2;
+                * (code + c) = 0x48; // test rax,rax（64 位）
+                * (code + (c + 1)) = 0x85;
+                * (code + (c + 2)) = 0xc0;
+                c += 3;
                 ce_skip_ws(src, pos);
                 if (ce_peek(src, *pos) != 41) {
                     *err = true;
@@ -7737,8 +7829,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * (ctx + FE_CTX_PATCH_DATA + *(ctx + FE_CTX_NPATCH)) = dstart;
                     * (ctx + FE_CTX_NPATCH) = *(ctx + FE_CTX_NPATCH) + 1;
                     c = cg_st_rax(code, c, sbase); // mov [rbp-8*(sbase+1)],rax
-                    // mov dword [rbp-8*(sbase+2)], len
-                    c = cg_st_dword_imm(code, c, sbase + 1, dl as u32);
+                    // mov qword [rbp-8*(sbase+2)], len
+                    c = cg_st_imm_q(code, c, sbase + 1, dl as u32);
                     ce_skip_ws(src, pos);
                     if (ce_peek(src, *pos) == 59) {
                         *pos += 1;
@@ -7894,8 +7986,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                     * ns += 1;
                                     c = cg_lea_rax(code, c, abase7); // lea rax,[rbp-8*(abase+1)]
                                     c = cg_st_rax(code, c, pslot7); // mov [rbp-8*(pslot+1)],rax
-                                    // mov dword [rbp-8*(pslot+2)],len
-                                    c = cg_st_dword_imm(code, c, pslot7 + 1, alen7 as u32);
+                                    // mov qword [rbp-8*(pslot+2)],len
+                                    c = cg_st_imm_q(code, c, pslot7 + 1, alen7 as u32);
                                     * pos = r7;
                                     ce_skip_ws(src, pos);
                                     if (ce_peek(src, *pos) == 59) {
@@ -8165,9 +8257,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         if (has_eq5) {
                             ipos += 1;
                             // 索引 → rcx（按元素槽数缩放）→ 取负；元素字段地址 → rdx
-                            * (code + c) = 0x48; // movsxd rcx,eax
-                            * (code + (c + 1)) = 0x63;
-                            * (code + (c + 2)) = 0xc8;
+                            * (code + c) = 0x48; // mov rcx,rax（下标是 64 位值）
+                            * (code + (c + 1)) = 0x89;
+                            * (code + (c + 2)) = 0xc1;
                             c += 3;
                             if (nfe5 != 1) {
                                 *(code + c) = 0x48; // imul rcx,rcx,nfe5
@@ -8203,9 +8295,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             }
                             * (code + c) = 0x5a; // pop rdx
                             c += 1;
-                            * (code + c) = 0x89; // mov [rdx],eax
-                            * (code + (c + 1)) = 0x02;
-                            c += 2;
+                            * (code + c) = 0x48; // mov [rdx],rax
+                            * (code + (c + 1)) = 0x89;
+                            * (code + (c + 2)) = 0x02;
+                            c += 3;
                             * pos = ipos;
                             ce_skip_ws(src, pos);
                             if (ce_peek(src, *pos) == 59) {
@@ -8314,8 +8407,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (code + (c + 2)) = 0xe9;
                         * (code + (c + 3)) = 32;
                         c += 4;
-                        c = cg_st_ecx(code, c, be3); // mov [rbp-tag 槽],ecx
-                        c = cg_st_eax(code, c, be3 + 1); // mov [rbp-payload 槽],eax
+                        c = cg_st_q_cx(code, c, be3); // mov [rbp-tag 槽],rcx
+                        * (code + c) = 0x48; // movsxd rax,eax（载荷 = 低 32 位，按 i32 扩展）
+                        * (code + (c + 1)) = 0x63;
+                        * (code + (c + 2)) = 0xc0;
+                        c += 3;
+                        c = cg_st_q(code, c, be3 + 1); // mov [rbp-payload 槽],rax
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
                             *pos += 1;
@@ -8448,7 +8545,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             }
                         } else {
                             // 无载荷变体：payload 槽清零
-                            c = cg_st_dword_imm(code, c, basee + 1, 0);
+                            c = cg_st_imm_q(code, c, basee + 1, 0);
                         }
                         if (*ns >= FE_MAX_SYMS) {
                             *err = true;
@@ -8460,8 +8557,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (ctx + FE_CTX_VBASE + *ns) = basee;
                         * (ctx + FE_CTX_ARR + *ns) = 0;
                         * ns += 1;
-                        // mov dword [rbp-tag 槽],变体序号
-                        c = cg_st_dword_imm(code, c, basee, vidx as u32);
+                        // mov qword [rbp-tag 槽],变体序号
+                        c = cg_st_imm_q(code, c, basee, vidx as u32);
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
                             *pos += 1;
@@ -8497,10 +8594,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (ctx + FE_CTX_VBASE + *ns) = bb;
                         * (ctx + FE_CTX_ARR + *ns) = 0;
                         * ns += 1;
-                        c = cg_ld_eax(code, c, sbase2); // mov eax,[rbp-源 tag 槽]
-                        c = cg_st_eax(code, c, bb); // mov [rbp-目标 tag 槽],eax
-                        c = cg_ld_eax(code, c, sbase2 + 1); // mov eax,[rbp-源 payload 槽]
-                        c = cg_st_eax(code, c, bb + 1); // mov [rbp-目标 payload 槽],eax
+                        c = cg_ld_q(code, c, sbase2); // mov rax,[rbp-源 tag 槽]
+                        c = cg_st_q(code, c, bb); // mov [rbp-目标 tag 槽],rax
+                        c = cg_ld_q(code, c, sbase2 + 1); // mov rax,[rbp-源 payload 槽]
+                        c = cg_st_q(code, c, bb + 1); // mov [rbp-目标 payload 槽],rax
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
                             *pos += 1;
@@ -8551,10 +8648,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                 }
                             } else {
                                 // 无载荷变体：payload 槽清零
-                                c = cg_st_dword_imm(code, c, abase + 1, 0);
+                                c = cg_st_imm_q(code, c, abase + 1, 0);
                             }
-                            // mov dword [rbp-tag 槽],变体序号
-                            c = cg_st_dword_imm(code, c, abase, vid2 as u32);
+                            // mov qword [rbp-tag 槽],变体序号
+                            c = cg_st_imm_q(code, c, abase, vid2 as u32);
                             ce_skip_ws(src, pos);
                             if (ce_peek(src, *pos) == 59) {
                                 *pos += 1;
@@ -8592,10 +8689,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         FE_VK_ENUMV and (crq >= @len(src) or src[crq] == 59)) {
                         let lb2 = *(ctx + FE_CTX_VBASE + clsym);
                         let rb2 = *(ctx + FE_CTX_VBASE + crsym);
-                        c = cg_ld_eax(code, c, rb2); // mov eax,[rbp-源 tag 槽]
-                        c = cg_st_eax(code, c, lb2); // mov [rbp-目标 tag 槽],eax
-                        c = cg_ld_eax(code, c, rb2 + 1); // mov eax,[rbp-源 payload 槽]
-                        c = cg_st_eax(code, c, lb2 + 1); // mov [rbp-目标 payload 槽],eax
+                        c = cg_ld_q(code, c, rb2); // mov rax,[rbp-源 tag 槽]
+                        c = cg_st_q(code, c, lb2); // mov [rbp-目标 tag 槽],rax
+                        c = cg_ld_q(code, c, rb2 + 1); // mov rax,[rbp-源 payload 槽]
+                        c = cg_st_q(code, c, lb2 + 1); // mov [rbp-目标 payload 槽],rax
                         * pos = crq;
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
@@ -8770,8 +8867,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             * (code + (c + 2)) = 0xe9;
                             * (code + (c + 3)) = 32;
                             c += 4;
-                            c = cg_st_ecx(code, c, be5); // mov [rbp-tag 槽],ecx
-                            c = cg_st_eax(code, c, be5 + 1); // mov [rbp-payload 槽],eax
+                            c = cg_st_q_cx(code, c, be5); // mov [rbp-tag 槽],rcx
+                            * (code + c) = 0x48; // movsxd rax,eax（载荷 = 低 32 位，按 i32 扩展）
+                            * (code + (c + 1)) = 0x63;
+                            * (code + (c + 2)) = 0xc0;
+                            c += 3;
+                            c = cg_st_q(code, c, be5 + 1); // mov [rbp-payload 槽],rax
                             * (so + *ns) = vo5;
                             * (sl + *ns) = vl5;
                             * (ctx + FE_CTX_VKIND + *ns) = FE_VK_ENUMV;
@@ -8913,7 +9014,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         put32le(code, c + 1, 0);
                         c += 5;
                         * (code + (jerrs5 + 1)) = ((c as i64) - ((jerrs5 + 2) as i64)) as u8;
-                        c = cg_st_edx(code, c, eslot5); // mov [rbp-tag 槽],edx
+                        c = cg_st_tag(code, c, eslot5); // 低 32 位 = tag（整字存干净的 64 位 tag）
                         * (code + c) = 0x48; // mov rax,rdx
                         * (code + (c + 1)) = 0x89;
                         * (code + (c + 2)) = 0xd0;
@@ -8923,7 +9024,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (code + (c + 2)) = 0xe8;
                         * (code + (c + 3)) = 32;
                         c += 4;
-                        c = cg_st_eax(code, c, eslot5 + 1); // mov [rbp-payload 槽],eax
+                        * (code + c) = 0x48; // movsxd rax,eax（错误载荷是 i32：按符号扩展）
+                        * (code + (c + 1)) = 0x63;
+                        * (code + (c + 2)) = 0xc0;
+                        c += 3;
+                        c = cg_st_q(code, c, eslot5 + 1); // mov [rbp-payload 槽],rax
                         if (ce_peek(src, *pos) != 123) {
                             *err = true; // 结构体结果的 catch 只支持"以 return 收尾"的块 handler
                             return c;
@@ -8991,15 +9096,19 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (code + (c + 2)) = 0xe9;
                         * (code + (c + 3)) = 32;
                         c += 4;
-                        c = cg_st_ecx(code, c, cel5); // mov [rbp-tag 槽],ecx
-                        c = cg_st_eax(code, c, cel5 + 1); // mov [rbp-payload 槽],eax
+                        c = cg_st_q_cx(code, c, cel5); // mov [rbp-tag 槽],rcx
+                        * (code + c) = 0x48; // movsxd rax,eax（载荷 = 低 32 位，按 i32 扩展）
+                        * (code + (c + 1)) = 0x63;
+                        * (code + (c + 2)) = 0xc0;
+                        c += 3;
+                        c = cg_st_q(code, c, cel5 + 1); // mov [rbp-payload 槽],rax
                         let jende5 = c;
                         * (code + c) = 0xe9; // jmp 结束
                         put32le(code, c + 1, 0);
                         c += 5;
                         * (code + (jerre5 + 1)) = ((c as i64) - ((jerre5 + 2) as i64)) as u8;
                         // 错误路径：绑定 e = 错误值（tag 槽 + payload 槽）
-                        c = cg_st_edx(code, c, cel5 + 2); // mov [rbp-绑定 tag 槽],edx
+                        c = cg_st_tag(code, c, cel5 + 2); // 低 32 位 = tag（整字存干净的 64 位 tag）
                         * (code + c) = 0x48; // mov rax,rdx
                         * (code + (c + 1)) = 0x89;
                         * (code + (c + 2)) = 0xd0;
@@ -9009,7 +9118,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (code + (c + 2)) = 0xe8;
                         * (code + (c + 3)) = 32;
                         c += 4;
-                        c = cg_st_eax(code, c, cel5 + 3); // mov [rbp-绑定 payload 槽],eax
+                        * (code + c) = 0x48; // movsxd rax,eax（错误载荷是 i32：按符号扩展）
+                        * (code + (c + 1)) = 0x63;
+                        * (code + (c + 2)) = 0xc0;
+                        c += 3;
+                        c = cg_st_q(code, c, cel5 + 3); // mov [rbp-payload 槽],rax
                         let nseE5 = *ns;
                         * (so + *ns) = ebo5;
                         * (sl + *ns) = ebl5;
@@ -9078,7 +9191,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     // 错误路径：绑定 `e` = **错误值**（tag 槽 + payload 槽，两槽布局与枚举值
                     // 完全相同，只在 handler 内可见）。tag 取 edx 低 32 位；payload 取错误通道
                     // rdx 的高 32 位（见 FE_VK_ERRV / FE_CTX_E_PM 处注释）。
-                    c = cg_st_edx(code, c, cslot5 + 1); // mov [rbp-tag 槽],edx
+                    c = cg_st_tag(code, c, cslot5 + 1); // 低 32 位 = tag（整字存干净的 64 位 tag）
                     * (code + c) = 0x48; // mov rax,rdx
                     * (code + (c + 1)) = 0x89;
                     * (code + (c + 2)) = 0xd0;
@@ -9088,7 +9201,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * (code + (c + 2)) = 0xe8;
                     * (code + (c + 3)) = 32;
                     c += 4;
-                    c = cg_st_eax(code, c, cslot5 + 2); // mov [rbp-payload 槽],eax
+                    * (code + c) = 0x48; // movsxd rax,eax（错误载荷是 i32：按符号扩展）
+                    * (code + (c + 1)) = 0x63;
+                    * (code + (c + 2)) = 0xc0;
+                    c += 3;
+                    c = cg_st_q(code, c, cslot5 + 2); // mov [rbp-payload 槽],rax
                     let ns_save5 = *ns;
                     * (so + *ns) = ebo5;
                     * (sl + *ns) = ebl5;
@@ -9287,7 +9404,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     c += 5;
                     * (code + (jerr9 + 1)) = ((c as i64) - ((jerr9 + 2) as i64)) as u8;
                     // 错误路径：绑定 e = 错误值（tag 槽 + payload 槽，同 `let … catch` 形态）
-                    c = cg_st_edx(code, c, csl9 + 1); // mov [rbp-tag 槽],edx
+                    c = cg_st_tag(code, c, csl9 + 1); // 低 32 位 = tag（整字存干净的 64 位 tag）
                     * (code + c) = 0x48; // mov rax,rdx
                     * (code + (c + 1)) = 0x89;
                     * (code + (c + 2)) = 0xd0;
@@ -9297,7 +9414,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * (code + (c + 2)) = 0xe8;
                     * (code + (c + 3)) = 32;
                     c += 4;
-                    c = cg_st_eax(code, c, csl9 + 2); // mov [rbp-payload 槽],eax
+                    * (code + c) = 0x48; // movsxd rax,eax（错误载荷是 i32：按符号扩展）
+                    * (code + (c + 1)) = 0x63;
+                    * (code + (c + 2)) = 0xc0;
+                    c += 3;
+                    c = cg_st_q(code, c, csl9 + 2); // mov [rbp-payload 槽],rax
                     let ns_s9 = *ns;
                     * (so + *ns) = ebo9;
                     * (sl + *ns) = ebl9;
@@ -9417,8 +9538,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 *err = true; // 槽预算越界（FE_MAX_SLOTS）
                 return c;
             }
-            c = cg_ld_eax(code, c, *(ctx + FE_CTX_VBASE + olds)); // 旧值 → eax
-            c = cg_st_eax(code, c, ctmp); // → 临时槽
+            c = cg_ld_q(code, c, *(ctx + FE_CTX_VBASE + olds)); // 旧值 → rax
+            c = cg_st_q(code, c, ctmp); // → 临时槽
         }
         c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
             ctl, nc, ctx);
@@ -9427,7 +9548,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         }
         if (cop != 0) {
             // 与 fe_expr / fe_mul 同一约定：ecx = 左、eax = 右 → 结果回 eax
-            c = cg_ld_ecx(code, c, ctmp);
+            c = cg_ld_q_cx(code, c, ctmp); // 左操作数（旧值）→ rcx
             c = fe_emit_binop(code, c, cop);
             if (not cg_slot_mark(ctx, ctmp)) {
                 *err = true;
@@ -9484,16 +9605,19 @@ fn fe_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, 
             * (code + left) = 0x59;
             left += 1;
             if (ch == 43) {
-                *(code + left) = 0x01;
-                * (code + (left + 1)) = 0xc8;
+                *(code + left) = 0x48; // add rax,rcx
+                * (code + (left + 1)) = 0x01;
+                * (code + (left + 2)) = 0xc8;
+                left += 3;
             } else {
-                *(code + left) = 0x29;
-                * (code + (left + 1)) = 0xc1;
-                * (code + (left + 2)) = 0x89;
-                * (code + (left + 3)) = 0xc8;
-                left += 2;
+                *(code + left) = 0x48; // sub rcx,rax（左 - 右）
+                * (code + (left + 1)) = 0x29;
+                * (code + (left + 2)) = 0xc1;
+                * (code + (left + 3)) = 0x48; // mov rax,rcx
+                * (code + (left + 4)) = 0x89;
+                * (code + (left + 5)) = 0xc8;
+                left += 6;
             }
-            left += 2;
             continue;
         }
         if (ch == 60 or ch == 62) {
@@ -9523,9 +9647,10 @@ fn fe_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, 
             left = right;
             * (code + left) = 0x59;
             left += 1;
-            * (code + left) = 0x39;
-            * (code + (left + 1)) = 0xc1; // cmp ecx, eax → 左 - 右
-            left += 2;
+            * (code + left) = 0x48; // cmp rcx,rax → 左 - 右（64 位）
+            * (code + (left + 1)) = 0x39;
+            * (code + (left + 2)) = 0xc1;
+            left += 3;
             // 用 setcc 简化：setl/dl 等 → 直接生成 0/1
             * (code + left) = 0x0f;
             * (code + (left + 1)) = (op_kind + 0x10) as u8; // jcc → setcc
@@ -9553,9 +9678,10 @@ fn fe_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, 
             left = right;
             * (code + left) = 0x59;
             left += 1;
-            * (code + left) = 0x39;
-            * (code + (left + 1)) = 0xc1; // cmp ecx, eax
-            left += 2;
+            * (code + left) = 0x48; // cmp rcx,rax（64 位）
+            * (code + (left + 1)) = 0x39;
+            * (code + (left + 2)) = 0xc1;
+            left += 3;
             * (code + left) = 0x0f;
             * (code + (left + 1)) = 0x94; // sete al
             * (code + (left + 2)) = 0xc0;
@@ -9593,17 +9719,21 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             left = right;
             * (code + left) = 0x59; // pop rcx（左 → rcx）
             left += 1;
-            * (code + left) = 0x91; // xchg eax, ecx → eax=左, ecx=右
-            left += 1;
-            * (code + left) = 0x99; // cdq
-            left += 1;
-            * (code + left) = 0xf7; // idiv ecx
-            * (code + (left + 1)) = 0xf9;
+            * (code + left) = 0x48; // xchg rax, rcx → rax=左, rcx=右
+            * (code + (left + 1)) = 0x91;
             left += 2;
+            * (code + left) = 0x48; // cqo
+            * (code + (left + 1)) = 0x99;
+            left += 2;
+            * (code + left) = 0x48; // idiv rcx
+            * (code + (left + 1)) = 0xf7;
+            * (code + (left + 2)) = 0xf9;
+            left += 3;
             if (is_mod) {
-                *(code + left) = 0x89; // mov eax, edx
-                * (code + (left + 1)) = 0xd0;
-                left += 2;
+                *(code + left) = 0x48; // mov rax, rdx
+                * (code + (left + 1)) = 0x89;
+                * (code + (left + 2)) = 0xd0;
+                left += 3;
             }
             continue;
         }
@@ -9620,10 +9750,11 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             left = right;
             * (code + left) = 0x59;
             left += 1;
-            * (code + left) = 0x0f;
-            * (code + (left + 1)) = 0xaf;
-            * (code + (left + 2)) = 0xc1;
-            left += 3;
+            * (code + left) = 0x48; // imul rax, rcx
+            * (code + (left + 1)) = 0x0f;
+            * (code + (left + 2)) = 0xaf;
+            * (code + (left + 3)) = 0xc1;
+            left += 4;
             continue;
         }
         break;
@@ -9681,8 +9812,9 @@ fn fe_ty_code(src: str, off: usize, len: usize) -> usize {
 fn fe_emit_cast(code: *mut u8, c0: usize, dst: usize, srck: usize) -> usize {
     let dw = dst >> 1;
     let ds = dst & 1;
-    // 源类型未知（0）时按 i32 有符号处理：字面量 / 变量 / 参数都是 32 位车道上的值。
-    var sw: usize = 32;
+    // 源类型未知（0）：值已经是 64 位车道里的**精确值**（见文件头「整数模型」），
+    // 所以宽化到 64 位是无动作，窄化才按目标宽度截断 —— 绝不再"先砍成 32 位"。
+    var sw: usize = 64;
     var ss: usize = 1;
     if (srck != 0) {
         sw = srck >> 1;
@@ -9745,9 +9877,10 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         *pos += 1;
         c = fe_unary(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
             cto, ctl, nc, ctx);
-        * (code + c) = 0xf7;
-        * (code + (c + 1)) = 0xd8;
-        c += 2;
+        * (code + c) = 0x48; // neg rax
+        * (code + (c + 1)) = 0xf7;
+        * (code + (c + 2)) = 0xd8;
+        c += 3;
     } else {
         c = fe_primary(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
             cto, ctl, nc, ctx);
@@ -9807,7 +9940,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             let lvk = *(ctx + FE_CTX_VKIND + lsym);
             if (lvk == FE_VK_SLICE or lvk == FE_VK_STRLIT) {
                 let lslot = *(ctx + FE_CTX_VBASE + lsym) + 1;
-                return cg_ld_eax(code, c0, lslot); // mov eax,[rbp-8*(lslot+1)]（len 槽）
+                return cg_ld_q(code, c0, lslot); // mov rax,[rbp-8*(lslot+1)]（len 槽）
             }
             if (*(ctx + FE_CTX_ARR + lsym) == 0) {
                 *err = true;
@@ -10015,8 +10148,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                                         c = cg_fslot(code, c, 0x48, 0x8d, 0, ibase8);
                                         c = cg_st_rax(code, c, abase + nargs);
                                         // mov dword [rbp-实参槽 k+1], imm32(len)
-                                        c = cg_st_dword_imm(code, c, abase + nargs + 1, ilen8 as
-                                            u32);
+                                        c = cg_st_imm_q(code, c, abase + nargs + 1, ilen8 as u32);
                                         * pos = ir8;
                                         ce_skip_ws(src, pos);
                                         if (ce_peek(src, *pos) == 44) {
@@ -10049,8 +10181,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         // ptr → 实参槽 k（整字），len → 实参槽 k+1
                         c = cg_ld_rax(code, c, ps8); // mov rax,[rbp-ptr]
                         c = cg_st_rax(code, c, abase + nargs);
-                        c = cg_ld_eax(code, c, ps8 + 1); // mov eax,[rbp-len]
-                        c = cg_st_eax(code, c, abase + nargs + 1);
+                        c = cg_ld_q(code, c, ps8 + 1); // mov rax,[rbp-len]
+                        c = cg_st_q(code, c, abase + nargs + 1);
                         * pos = sa8;
                         // 跳过 `,` 或 `)` 的通用处理
                         ce_skip_ws(src, pos);
@@ -10136,7 +10268,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         }
                         if (eq >= @len(src) or (src[eq] != 46 and src[eq] != 91)) {
                             let ebase = *(ctx + FE_CTX_VBASE + esym);
-                            c = cg_ld_ecx(code, c, ebase); // mov ecx,[rbp-tag 槽]
+                            c = cg_ld_q_cx(code, c, ebase); // mov rcx,[rbp-tag 槽]
                             * (code + c) = 0x48; // mov rax,rcx
                             * (code + (c + 1)) = 0x89;
                             * (code + (c + 2)) = 0xc8;
@@ -10146,7 +10278,10 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                             * (code + (c + 2)) = 0xe0;
                             * (code + (c + 3)) = 32;
                             c += 4;
-                            c = cg_ld_ecx(code, c, ebase + 1); // mov ecx,[rbp-payload 槽]
+                            c = cg_ld_q_cx(code, c, ebase + 1); // mov rcx,[rbp-payload 槽]
+                            * (code + c) = 0x89; // mov ecx,ecx（载荷是 i32：清掉高 32 位）
+                            * (code + (c + 1)) = 0xc9;
+                            c += 2;
                             * (code + c) = 0x48; // or rax,rcx（payload → 低 32 位）
                             * (code + (c + 1)) = 0x09;
                             * (code + (c + 2)) = 0xc8;
@@ -10337,9 +10472,9 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             * (code + (csl + 2)) = 0x95;
             put32le(code, csl + 3, (0 - ((slot + 1) * 8)) as u32);
             csl += 7;
-            * (code + csl) = 0x48; // movsxd rcx,eax
-            * (code + (csl + 1)) = 0x63;
-            * (code + (csl + 2)) = 0xc8;
+            * (code + csl) = 0x48; // mov rcx,rax（下标是 64 位值）
+            * (code + (csl + 1)) = 0x89;
+            * (code + (csl + 2)) = 0xc1;
             csl += 3;
             if (nf1 != 1) {
                 *(code + csl) = 0x48; // imul rcx,rcx,nf1（元素步长 → 槽数）
@@ -10358,14 +10493,15 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 * (code + (csl + 2)) = 0x14;
                 * (code + (csl + 3)) = 0xca;
                 csl += 4;
-                // mov eax,[rdx-8*字段号]（disp32）
-                csl = cg_mem32(code, csl, 0, 0x8b, 0, 2, (0 - (fo1 * 8)) as u32);
+                // mov rax,[rdx-8*字段号]（disp32）
+                csl = cg_mem32(code, csl, 0x48, 0x8b, 0, 2, (0 - (fo1 * 8)) as u32);
                 return csl;
             }
-            * (code + csl) = 0x8b; // mov eax,[rdx+rcx*8]
-            * (code + (csl + 1)) = 0x04;
-            * (code + (csl + 2)) = 0xca;
-            csl += 3;
+            * (code + csl) = 0x48; // mov rax,[rdx+rcx*8]
+            * (code + (csl + 1)) = 0x8b;
+            * (code + (csl + 2)) = 0x04;
+            * (code + (csl + 3)) = 0xca;
+            csl += 4;
             return csl;
         }
         // 数组下标读取 `NAME[<idx>]`（结构体数组必须再取 `.字段`）
@@ -10411,11 +10547,11 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 }
                 fob = fib;
             }
-            // movsxd rcx,eax ; [imul rcx,rcx,元素槽数] ; neg rcx ;
-            // lea rdx,[rbp-(元素基址+字段偏移)] ; mov eax,[rdx+rcx*8]
+            // mov rcx,rax（下标 64 位）; [imul rcx,rcx,元素槽数] ; neg rcx ;
+            // lea rdx,[rbp-(元素基址+字段偏移)] ; mov rax,[rdx+rcx*8]
             * (code + c2) = 0x48;
-            * (code + (c2 + 1)) = 0x63;
-            * (code + (c2 + 2)) = 0xc8;
+            * (code + (c2 + 1)) = 0x89;
+            * (code + (c2 + 2)) = 0xc1;
             c2 += 3;
             if (nfb != 1) {
                 *(code + c2) = 0x48;
@@ -10434,10 +10570,11 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             * (code + (c2 + 2)) = 0x95;
             put32le(code, c2 + 3, bd as u32);
             c2 += 7;
-            * (code + c2) = 0x8b;
-            * (code + (c2 + 1)) = 0x04;
-            * (code + (c2 + 2)) = 0xca;
-            c2 += 3;
+            * (code + c2) = 0x48; // mov rax,[rdx+rcx*8]
+            * (code + (c2 + 1)) = 0x8b;
+            * (code + (c2 + 2)) = 0x04;
+            * (code + (c2 + 3)) = 0xca;
+            c2 += 4;
             return c2;
         }
         if (pk2 < @len(src) and src[pk2] == 46) {
@@ -10465,20 +10602,25 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             *err = true; // 数组整体不能当标量值读取（必须带下标）
             return c0;
         }
-        return cg_ld_eax(code, c0, slot); // mov eax,[rbp-8*(slot+1)]（disp32）
+        return cg_ld_q(code, c0, slot); // mov rax,[rbp-8*(slot+1)]（disp32）
     }
     if (ch < 48 or ch > 57) {
         *err = true;
         return c0;
     }
-    var v: u32 = 0;
+    // 整数字面量按 **64 位** 解析（直到 u64 上限；再大就显式拒绝，绝不静默取模）：
+    var v: u64 = 0;
     while (ce_peek(src, *pos) >= 48 and ce_peek(src, *pos) <= 57) {
-        v = (v * 10) + ((ce_peek(src, *pos) - 48) as u32);
+        if (v > 1844674407370955161) {
+            fe_diag("selfexpr", "error[E0901]: integer literal at ", src, *pos, 1,
+                " — 超出 64 位无符号范围（--cc=self 的整数模型是 64 位，不支持更宽的字面量）");
+            * err = true;
+            return c0;
+        }
+        v = (v * 10) + ((ce_peek(src, *pos) - 48) as u64);
         * pos += 1;
     }
-    * (code + c0) = 0xb8;
-    put32le(code, c0 + 1, v);
-    return c0 + 5;
+    return cg_imm64(code, c0, v as i64);
 }
 
 // ---------------------------------------------------------------------------

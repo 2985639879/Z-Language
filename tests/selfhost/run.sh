@@ -1560,6 +1560,232 @@ else
     fi
 fi
 
+# 43) **64 位整数正确性门禁**（`--cc=self` 的整数模型是 64 位；这条门禁钉住它）
+#
+#     背景（真实缺陷）：Z 写后端曾经把**每条**表达式都按 32 位算，于是 `tests/cases/recursion.z`
+#     的 `fact20` 静默打成 `-2102132736`（参考实现是 `2432902008176640000`）——两个二进制都
+#     能编、都能跑，属于"静默错值"。修法见 std/selfexpr.z 文件头「整数模型」：帧槽读写整字
+#     8 字节、算术/比较/除法一律 64 位、只在语言要求的边界（`as` 转换、枚举/错误的打包字拆装、
+#     打印）显式加宽/收窄。
+#
+#     判据（每个程序三件事都成立才算过）：
+#       ① 参考实现 `z build` 与 Z 后端 `zcalc` **都能产出可执行文件**；
+#       ② 两个二进制的 **stdout 逐字节相同** 且 **退出码相同**（最强的交叉验证形式）；
+#       ③ 期望值被**钉住**（只比"两边一致"不够：两边一起退化也会一致），并且超出 32 位的
+#          值必须以十进制正确打印（`fact20=2432902008176640000`、`1099511627776` 等）。
+#     程序源码**就地生成**在 $TMP 里（不占仓库语料，不进 tests/cases/）。覆盖：64 位乘法链、
+#     2^40 附近的加减、64 位除法/取模、驱动分支的 64 位比较、超过 2^32 的 usize 循环计数器、
+#     结构体字段里的 64 位值、`as` 转换往返。
+if [ -x "$TMP/zcalc" ]; then
+    N64="$TMP/n64"
+    mkdir -p "$N64"
+    n64_ok=1
+    n64_msg=""
+    # $1 = 用例名 $2 = 源码文件 $3 = 必须出现的 stdout 片段（钉住的期望值）
+    n64_case() {
+        n64_name="$1"; n64_src="$2"; n64_pin="$3"
+        if ! "$Z" build "$n64_src" -o "$N64/$n64_name.ref" >"$N64/$n64_name.reflog" 2>&1; then
+            n64_ok=0; n64_msg="$n64_msg $n64_name(reference-build)"; return
+        fi
+        if ! "$TMP/zcalc" "$N64/$n64_name.zbin" "@$n64_src" >"$N64/$n64_name.clog" 2>&1; then
+            n64_ok=0; n64_msg="$n64_msg $n64_name(Z-build:$(tail -1 "$N64/$n64_name.clog"))"; return
+        fi
+        chmod +x "$N64/$n64_name.zbin" 2>/dev/null || true
+        "$N64/$n64_name.ref" >"$N64/$n64_name.ref.out" 2>/dev/null
+        n64_rrc=$?
+        "$N64/$n64_name.zbin" >"$N64/$n64_name.z.out" 2>/dev/null
+        n64_zrc=$?
+        if ! cmp -s "$N64/$n64_name.ref.out" "$N64/$n64_name.z.out"; then
+            n64_ok=0; n64_msg="$n64_msg $n64_name(stdout-diff:$(diff "$N64/$n64_name.ref.out" "$N64/$n64_name.z.out" | head -2 | tr '\n' ' '))"; return
+        fi
+        if [ "$n64_rrc" != "$n64_zrc" ]; then
+            n64_ok=0; n64_msg="$n64_msg $n64_name(rc ref=$n64_rrc z=$n64_zrc)"; return
+        fi
+        if [ -z "$n64_pin" ] || ! grep -qF "$n64_pin" "$N64/$n64_name.z.out"; then
+            n64_ok=0; n64_msg="$n64_msg $n64_name(pinned '$n64_pin' missing)"; return
+        fi
+        : # 本用例通过
+    }
+    # (a) 64 位乘法链（1..20 阶乘，超过 2^62 之前都是精确值）
+    cat > "$N64/mul.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn fact(n: i64) -> i64 {
+    if (n <= 1) {
+        return 1;
+    }
+    return n * fact(n - 1);
+}
+
+fn main() -> i32 {
+    io.print("fact10=");
+    io.print_int(fact(10));
+    io.newline();
+    io.print("fact20=");
+    io.print_int(fact(20));
+    io.newline();
+    return 0;
+}
+ZEOF
+    n64_case mul "$N64/mul.z" "fact20=2432902008176640000"
+    # (b) 2^40 附近的 64 位加/减 + 一元负号
+    cat > "$N64/addsub.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    let a: i64 = 1099511627776;
+    let b: i64 = a * 3 + 7;
+    let c: i64 = b - a - 5;
+    let neg: i64 = -a;
+    io.print("b=");
+    io.print_int(b);
+    io.newline();
+    io.print("c=");
+    io.print_int(c);
+    io.newline();
+    io.print("neg=");
+    io.print_int(neg);
+    io.newline();
+    return 0;
+}
+ZEOF
+    n64_case addsub "$N64/addsub.z" "c=2199023255554"
+    # (c) 64 位除法与取模（被除数超出 32 位）
+    cat > "$N64/divmod.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    let a: i64 = 3298534883335;
+    let q: i64 = a / 3;
+    let r: i64 = a % 97;
+    let nq: i64 = (-a) / 7;
+    io.print("q=");
+    io.print_int(q);
+    io.newline();
+    io.print("r=");
+    io.print_int(r);
+    io.newline();
+    io.print("nq=");
+    io.print_int(nq);
+    io.newline();
+    return 0;
+}
+ZEOF
+    n64_case divmod "$N64/divmod.z" "q=1099511627778"
+    # (d) 64 位比较驱动分支（`>` / `==` / `<` 都要按 64 位有符号比）
+    cat > "$N64/cmp.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    let big: i64 = 1099511627776;
+    let x: i64 = big + 1;
+    if (x > big) {
+        io.print("gt\n");
+    } else {
+        io.print("le\n");
+    }
+    if (x == big) {
+        io.print("eq\n");
+    } else {
+        io.print("neq\n");
+    }
+    if (big < x) {
+        io.print("lt\n");
+    }
+    return 0;
+}
+ZEOF
+    n64_case cmp "$N64/cmp.z" "gt"
+    # (e) 超过 2^32 的 usize 循环计数器（索引/计数器槽必须是 64 位）
+    cat > "$N64/usize.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    var i: usize = 5000000000;
+    var n: i64 = 0;
+    while (i < 5000000004) {
+        n = n + (i as i64);
+        i = i + 1;
+    }
+    io.print("n=");
+    io.print_int(n);
+    io.newline();
+    io.print("i=");
+    io.print_int(i as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    n64_case usize "$N64/usize.z" "n=20000000006"
+    # (f) 64 位值存进结构体字段再读回
+    cat > "$N64/struct.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct S {
+    a: i64
+    b: i64
+}
+
+fn main() -> i32 {
+    let s = S { a: 1099511627776, b: 2199023255552 };
+    let t: i64 = s.a * 2 + s.b;
+    io.print("a=");
+    io.print_int(s.a);
+    io.newline();
+    io.print("t=");
+    io.print_int(t);
+    io.newline();
+    return 0;
+}
+ZEOF
+    n64_case struct "$N64/struct.z" "t=4398046511104"
+    # (g) `as` 转换往返（i64 → i32 截断 → i64 符号扩展；C 语义）
+    cat > "$N64/cast.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    let big: i64 = 5000000000;
+    let small = big as i32;
+    let back = small as i64;
+    let ok: i64 = 123456789;
+    let rt = (ok as i32) as i64;
+    io.print("big=");
+    io.print_int(big);
+    io.newline();
+    io.print("small=");
+    io.print_int(small as i64);
+    io.newline();
+    io.print("back=");
+    io.print_int(back);
+    io.newline();
+    io.print("rt=");
+    io.print_int(rt);
+    io.newline();
+    return 0;
+}
+ZEOF
+    n64_case cast "$N64/cast.z" "rt=123456789"
+    if [ "$n64_ok" = "1" ]; then
+        ok "64-bit integer model: 7 programs (factorial chain, add/sub near 2^40, div/mod, compare-driven branch, usize counter > 2^32, struct field, as round-trip) print byte-identical stdout to the reference"
+    else
+        bad "64-bit integer model" "$n64_msg"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

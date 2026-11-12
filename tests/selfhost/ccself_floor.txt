@@ -26,4 +26,4 @@
 # 注意：`bash tools/ccself_report.sh` 独立跑时用 zig-out/bin/zself；那个二进制若比源码旧，报表会偏低
 # （脚本会打 STALE 警告）。门禁不受影响：它每次都用本树现场构建的后端。
 5
-4
+5
