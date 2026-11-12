@@ -1,0 +1,20 @@
+module main;
+
+// 参考实现版：match 整数分支求和（10+20+30 = 60），用于与 Z 后端交叉验证。
+fn cls(n: i32) -> i32 {
+    match n {
+        0 => {
+            return 10;
+        }
+        1 => {
+            return 20;
+        }
+        else => {
+            return 30;
+        }
+    }
+}
+
+fn main() -> i32 {
+    return cls(0) + cls(1) + cls(9);
+}

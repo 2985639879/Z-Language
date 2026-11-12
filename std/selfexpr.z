@@ -3260,6 +3260,10 @@ fn fe1() -> [1]usize {
     return [1]usize{ 0 };
 }
 
+fn fe16() -> [16]usize {
+    return [16]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+}
+
 fn fe8() -> [8]usize {
     return [8]usize{ 0, 0, 0, 0, 0, 0, 0, 0 };
 }
@@ -4136,6 +4140,129 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             continue;
         }
         // for NAME in ARR { ... }  —— 数组遍历（只支持本函数的数组变量）
+        // match EXPR { <int> => { ... } ... else => { ... } }
+        if (kw_at(src, *pos, "match")) {
+            *pos += 5;
+            // 求值一次（可选括号）存进临时槽
+            c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+                cto, ctl, nc, ctx);
+            if (*err) {
+                return c;
+            }
+            let tslot = *(ctx + FE_CTX_SLOT);
+            * (ctx + FE_CTX_SLOT) = tslot + 1;
+            * (code + c) = 0x89; // mov [rbp-tmp],eax
+            * (code + (c + 1)) = 0x45;
+            * (code + (c + 2)) = (0 - ((tslot + 1) * 8)) as u8;
+            c += 3;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 123) {
+                *err = true;
+                return c;
+            }
+            * pos += 1;
+            var jend = fe16();
+            var nje: usize = 0;
+            var saw_else = false;
+            while (not *err) {
+                ce_skip_ws(src, pos);
+                if (*pos >= @len(src)) {
+                    *err = true;
+                    return c;
+                }
+                if (ce_peek(src, *pos) == 125) {
+                    *pos += 1;
+                    break;
+                }
+                var jne_site: usize = usize_max();
+                if (kw_at(src, *pos, "else")) {
+                    *pos += 4;
+                    saw_else = true;
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) == 61) {
+                        *pos += 1;
+                    }
+                    if (ce_peek(src, *pos) == 62) {
+                        *pos += 1;
+                    }
+                } else {
+                    // 整数常量模式
+                    var pv9: usize = 0;
+                    var neg9 = false;
+                    if (ce_peek(src, *pos) == 45) {
+                        neg9 = true;
+                        * pos += 1;
+                    }
+                    while (*pos < @len(src) and ce_peek(src, *pos) >= 48 and ce_peek(src, *pos)
+                        <= 57) {
+                        pv9 = (pv9 * 10) + ((ce_peek(src, *pos) - 48) as usize);
+                        * pos += 1;
+                    }
+                    if (neg9) {
+                        pv9 = 0 - pv9;
+                    }
+                    ce_skip_ws(src, pos);
+                    // `=>`
+                    if (ce_peek(src, *pos) == 61) {
+                        *pos += 1;
+                    }
+                    if (ce_peek(src, *pos) == 62) {
+                        *pos += 1;
+                    }
+                    ce_skip_ws(src, pos);
+                    // mov eax,[rbp-tmp]; cmp eax,模式; jne 下一分支
+                    * (code + c) = 0x8b;
+                    * (code + (c + 1)) = 0x45;
+                    * (code + (c + 2)) = (0 - ((tslot + 1) * 8)) as u8;
+                    c += 3;
+                    * (code + c) = 0x48;
+                    * (code + (c + 1)) = 0x3d; // cmp rax, imm32
+                    put32le(code, c + 2, pv9 as u32);
+                    c += 6;
+                    jne_site = c;
+                    * (code + c) = 0x0f;
+                    * (code + (c + 1)) = 0x85;
+                    put32le(code, c + 2, 0);
+                    c += 6;
+                }
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) != 123) {
+                    *err = true;
+                    return c;
+                }
+                * pos += 1;
+                c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
+                    cs, cto, ctl, nc, depth + 1, done, rj, nrj, data, ctx);
+                if (*err) {
+                    return c;
+                }
+                if (ce_peek(src, *pos) == 125) {
+                    *pos += 1;
+                }
+                if (not saw_else) {
+                    if (nje >= 16) {
+                        *err = true;
+                        return c;
+                    }
+                    * ((&mut jend[0]) as *mut usize + nje) = c;
+                    nje += 1;
+                    * (code + c) = 0xe9;
+                    put32le(code, c + 1, 0);
+                    c += 5;
+                }
+                if (jne_site != usize_max()) {
+                    put32le(code, jne_site + 2, ((c as i64) - ((jne_site + 6) as i64)) as u32);
+                }
+            }
+            var ji9: usize = 0;
+            while (ji9 < nje) {
+                let site = *((&mut jend[0]) as *mut usize + ji9);
+                put32le(code, site + 1, ((c as i64) - ((site + 5) as i64)) as u32);
+                ji9 += 1;
+            }
+            continue;
+        }
+
         if (kw_at(src, *pos, "for")) {
             *pos += 3;
             ce_skip_ws(src, pos);
