@@ -205,6 +205,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_comptime_array_len(toks, n, base);
     // --- 显式类型实参与期望类型冲突
     count += sc_scan_explicit_init_conflict(toks, n, base);
+    // --- dyn 构造
+    count += sc_scan_dyn_construct(toks, n, base);
     // --- 并发：spawn/detach/scope 规则
     count += sc_scan_concurrency(toks, n, base);
     // --- 可空捕获 / try 内 catch / catch 吞错
@@ -6419,6 +6421,204 @@ fn sc_scan_concurrency(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> u
     }
     @free(fb_raw, 256 * 16);
     return count;
+}
+
+// ---------------------------------------------------------------------------
+// C-17：E0705 `dyn` 构造失败
+//   ① `let d: dyn I = <expr>;` 且 expr **不是借用**（无 `&`）→ 报在 expr 起始
+//   ② `let d: dyn I = &NAME;` 且 NAME 的**确定类型**没有 `impl I` → 报在 `&`
+// ---------------------------------------------------------------------------
+
+/// 找出某标识符在本文件内**确定的类型名**（`let n = T { ... }` / `let n: T = ...` / 形参 `n: T`）。
+fn sc_var_type_name(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, voff2: usize, vlen:
+    usize, ty_len: *mut usize) -> usize {
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_let") or t.tag == selflex.tag_id("kw_var")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let nt = sc_tk(toks, k);
+                if (nt.len == vlen and blk_eq(src_base, nt.off, voff2, vlen)) {
+                    var c2 = k + 1;
+                    while (c2 < n and sc_is_trivia(sc_tk(toks, c2).tag)) {
+                        c2 += 1;
+                    }
+                    if (c2 < n and sc_tk(toks, c2).tag == selflex.tag_id("colon")) {
+                        c2 += 1;
+                        while (c2 < n and sc_is_trivia(sc_tk(toks, c2).tag)) {
+                            c2 += 1;
+                        }
+                        if (c2 < n and sc_tk(toks, c2).tag == selflex.tag_id("ident")) {
+                            *ty_len = sc_tk(toks, c2).len;
+                            return sc_tk(toks, c2).off;
+                        }
+                        return 0;
+                    }
+                    if (c2 < n and sc_tk(toks, c2).tag == selflex.tag_id("eq")) {
+                        var v2 = c2 + 1;
+                        while (v2 < n and sc_is_trivia(sc_tk(toks, v2).tag)) {
+                            v2 += 1;
+                        }
+                        // `let n = T { ... }` → 类型 T
+                        if (v2 + 1 < n and sc_tk(toks, v2).tag == selflex.tag_id("ident")) {
+                            var b2 = v2 + 1;
+                            while (b2 < n and sc_is_trivia(sc_tk(toks, b2).tag)) {
+                                b2 += 1;
+                            }
+                            if (b2 < n and sc_tk(toks, b2).tag == selflex.tag_id("l_brace")) {
+                                *ty_len = sc_tk(toks, v2).len;
+                                return sc_tk(toks, v2).off;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+/// 该名字的声明是否为**引用/借用类型**（`NAME: &...` 或 `NAME = &...`）——用于区分 dyn 的借用来路。
+fn sc_var_decl_is_ref(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, voff: usize, vlen:
+    usize) -> bool {
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("ident") and t.len == vlen and blk_eq(src_base, t.off, voff,
+            vlen)) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("colon")) {
+                k += 1;
+                while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                    k += 1;
+                }
+                // `: &T` / `: &mut T`
+                if (k < n and sc_tk(toks, k).tag == selflex.tag_id("amp")) {
+                    return true;
+                }
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("eq")) {
+                k += 1;
+                while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                    k += 1;
+                }
+                if (k < n and sc_tk(toks, k).tag == selflex.tag_id("amp")) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn sc_scan_dyn_construct(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var count: usize = 0;
+    // impl 对表
+    var pio = sc_zero_syms();
+    var pil = sc_zero_syms();
+    var pto = sc_zero_syms();
+    var ptl = sc_zero_syms();
+    let nimpl = sc_collect_impl_pairs(toks, n, src_base, (&mut pio[0]) as *mut usize, (&mut pil[
+        0]) as *mut usize, (&mut pto[0]) as *mut usize, (&mut ptl[0]) as *mut usize, 128);
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        // 找 `: dyn IFACE =`
+        if (t.tag == selflex.tag_id("colon")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("kw_dyn")) {
+                var f = k + 1;
+                while (f < n and sc_is_trivia(sc_tk(toks, f).tag)) {
+                    f += 1;
+                }
+                if (f < n and sc_tk(toks, f).tag == selflex.tag_id("ident")) {
+                    let iface = sc_tk(toks, f);
+                    var e2 = f + 1;
+                    while (e2 < n and sc_is_trivia(sc_tk(toks, e2).tag)) {
+                        e2 += 1;
+                    }
+                    if (e2 < n and sc_tk(toks, e2).tag == selflex.tag_id("eq")) {
+                        var v = e2 + 1;
+                        while (v < n and sc_is_trivia(sc_tk(toks, v).tag)) {
+                            v += 1;
+                        }
+                        if (v < n) {
+                            let vt = sc_tk(toks, v);
+                            if (vt.tag == selflex.tag_id("amp")) {
+                                // 借用：`&NAME`，检查 NAME 的类型是否有 impl
+                                var a = v + 1;
+                                while (a < n and sc_is_trivia(sc_tk(toks, a).tag)) {
+                                    a += 1;
+                                }
+                                if (a < n and sc_tk(toks, a).tag == selflex.tag_id("ident")) {
+                                    let nt = sc_tk(toks, a);
+                                    var tlen: usize = 0;
+                                    let toff = sc_var_type_name(toks, n, src_base, nt.off, nt.
+                                        len, &mut tlen);
+                                    if (toff != 0 and tlen > 0) {
+                                        if (not sc_impl_exists((&mut pio[0]) as *mut usize, (&mut pil
+                                            [0]) as *mut usize, (&mut pto[0]) as *mut usize, (&mut ptl
+                                            [0]) as *mut usize, nimpl, src_base, iface, toff, tlen)) {
+                                            sc_report("E0705", vt.line, vt.col);
+                                            count += 1;
+                                        }
+                                    }
+                                }
+                            } else if (vt.tag == selflex.tag_id("ident")) {
+                                // 具体值（非借用）→ E0705；但若该名字本身是引用类型（形参/局部），则是借用，跳过
+                                if (not sc_var_decl_is_ref(toks, n, src_base, vt.off, vt.len)) {
+                                    sc_report("E0705", vt.line, vt.col);
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn sc_impl_exists(io: *mut usize, il: *mut usize, to: *mut usize, tl: *mut usize, nimpl: usize,
+    src_base: *mut u8, iface: selflex.Tok, ty_off: usize, ty_len: usize) -> bool {
+    var i: usize = 0;
+    while (i < nimpl) {
+        if (*(il + i) == iface.len and blk_eq(src_base, *(io + i), iface.off, iface.len) and *(
+            tl + i) == ty_len and blk_eq(src_base, *(to + i), ty_off, ty_len)) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn sc_name_is(src_base: *mut u8, t: selflex.Tok, want: str) -> bool {
+    let have = sc_name_at(src_base, t);
+    if (@len(have) != @len(want)) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < @len(want)) {
+        if (have[i] != want[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
 }
 
 fn sc_is_stmt_start(t: usize) -> bool {
