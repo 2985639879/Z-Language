@@ -205,6 +205,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_comptime_array_len(toks, n, base);
     // --- 显式类型实参与期望类型冲突
     count += sc_scan_explicit_init_conflict(toks, n, base);
+    // --- 错误集 match 未穷尽
+    count += sc_scan_error_match_exhaustive(toks, n, base);
     // --- 错误集：重复集合名/变体、以及不属于声明集的 error.<v>
     count += sc_scan_error_set_dups(toks, n, base);
     count += sc_scan_bad_error_variant(toks, n, base);
@@ -3799,6 +3801,7 @@ fn sc_collect_error_sets(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, so
                 if (m < n) {
                     var d: usize = 1;
                     m += 1;
+                    // 逐个变体：在 d == 1 的每一行，第一个 ident 是变体名；若其后是 `:`，跳过 payload 类型
                     while (m < n and d > 0) {
                         let tm = sc_tk(toks, m);
                         if (tm.tag == selflex.tag_id("l_brace")) {
@@ -3811,29 +3814,37 @@ fn sc_collect_error_sets(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, so
                             m += 1;
                             continue;
                         }
-                        // 变体：`name` 或 `name: Type`（d == 1）
-                        if (d == 1 and tm.tag == selflex.tag_id("ident") and count < cap) {
-                            var prev_dot = false;
-                            var p = m;
-                            while (p > 0) {
-                                p -= 1;
-                                let pt = sc_tk(toks, p);
-                                if (sc_is_trivia(pt.tag)) {
-                                    continue;
-                                }
-                                if (pt.tag == selflex.tag_id("dot") or pt.tag == selflex.tag_id(
-                                    "colon")) {
-                                    prev_dot = true;
-                                }
-                                break;
-                            }
-                            if (not prev_dot) {
+                        if (d == 1 and tm.tag == selflex.tag_id("ident")) {
+                            if (count < cap) {
                                 *(so + count) = st.off;
                                 * (sl + count) = st.len;
                                 * (vo + count) = tm.off;
                                 * (vl + count) = tm.len;
                                 count += 1;
                             }
+                            // 跳过该变体余下部分（payload 类型 / 逗号），直到行尾或 `}`
+                            var nx = m + 1;
+                            var pd: usize = 0;
+                            while (nx < n) {
+                                let tn = sc_tk(toks, nx);
+                                if (tn.tag == selflex.tag_id("l_brace") or tn.tag == selflex.
+                                    tag_id("l_bracket") or tn.tag == selflex.tag_id("l_paren") or tn
+                                    .tag == selflex.tag_id("lt")) {
+                                    pd += 1;
+                                } else if (tn.tag == selflex.tag_id("r_bracket") or tn.tag ==
+                                    selflex.tag_id("r_paren") or tn.tag == selflex.tag_id("gt")) {
+                                    if (pd > 0) {
+                                        pd -= 1;
+                                    }
+                                } else if (tn.tag == selflex.tag_id("r_brace") and pd == 0) {
+                                    break;
+                                } else if (tn.tag == selflex.tag_id("newline") and pd == 0) {
+                                    break;
+                                }
+                                nx += 1;
+                            }
+                            m = nx;
+                            continue;
                         }
                         m += 1;
                     }
@@ -4052,6 +4063,329 @@ fn sc_word_is(toks: *mut selflex.Tok, i: usize, src_base: *mut u8, w: str) -> bo
         k += 1;
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// C-8：E0608 —— `catch |err| { match err { ... } }`：
+//   * 函数返回 `Set!T`（具名集）时，match 必须覆盖 Set 的全部变体
+//   * 函数返回 `!T`（any）时，match 必须有 `else` / `_`
+// 位置：`match` 关键字。
+// ---------------------------------------------------------------------------
+
+fn sc_collect_fn_sets(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, fo: *mut usize, fl: *mut usize,
+    so: *mut usize, sl: *mut usize, cap: usize) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_fn")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let fnt = sc_tk(toks, k);
+                var m = k + 1;
+                var arrow = usize_max();
+                var guard: usize = 0;
+                while (m < n and guard < 128) {
+                    guard += 1;
+                    let tm = sc_tk(toks, m);
+                    if (tm.tag == selflex.tag_id("arrow")) {
+                        arrow = m;
+                        break;
+                    }
+                    if (tm.tag == selflex.tag_id("l_brace") or tm.tag == selflex.tag_id(
+                        "semicolon")) {
+                        break;
+                    }
+                    m += 1;
+                }
+                if (arrow != usize_max() and arrow + 1 < n) {
+                    var r1 = arrow + 1;
+                    while (r1 < n and sc_is_trivia(sc_tk(toks, r1).tag)) {
+                        r1 += 1;
+                    }
+                    var set_off: usize = 0;
+                    var set_len: usize = 0;
+                    var fallible = false;
+                    if (r1 < n and sc_tk(toks, r1).tag == selflex.tag_id("bang")) {
+                        fallible = true; // any
+                    } else if (r1 + 1 < n and sc_tk(toks, r1).tag == selflex.tag_id("ident") and
+                        sc_tk(toks, r1 + 1).tag == selflex.tag_id("bang")) {
+                        fallible = true;
+                        let st = sc_tk(toks, r1);
+                        set_off = st.off;
+                        set_len = st.len;
+                    }
+                    if (fallible and count < cap) {
+                        *(fo + count) = fnt.off;
+                        * (fl + count) = fnt.len;
+                        * (so + count) = set_off;
+                        * (sl + count) = set_len;
+                        count += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn sc_scan_error_match_exhaustive(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    // 错误集表
+    var eso = sc_zero_syms();
+    var esl = sc_zero_syms();
+    var evo = sc_zero_syms();
+    var evl = sc_zero_syms();
+    let nset = sc_collect_error_sets(toks, n, src_base, (&mut eso[0]) as *mut usize, (&mut esl[0])
+        as *mut usize, (&mut evo[0]) as *mut usize, (&mut evl[0]) as *mut usize, SC_MAX_ERRS);
+    // 函数 → 错误集
+    var fo = sc_zero_syms();
+    var fl = sc_zero_syms();
+    var fso = sc_zero_syms();
+    var fsl = sc_zero_syms();
+    let nfn = sc_collect_fn_sets(toks, n, src_base, (&mut fo[0]) as *mut usize, (&mut fl[0]) as
+        *mut usize, (&mut fso[0]) as *mut usize, (&mut fsl[0]) as *mut usize, SC_MAX_ERRS);
+    if (nfn == 0) {
+        return 0;
+    }
+    let p_fo = (&mut fo[0]) as *mut usize;
+    let p_fl = (&mut fl[0]) as *mut usize;
+    let p_fso = (&mut fso[0]) as *mut usize;
+    let p_fsl = (&mut fsl[0]) as *mut usize;
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_catch")) {
+            // 绑定名：`catch |err|`
+            var b = i + 1;
+            while (b < n and sc_is_trivia(sc_tk(toks, b).tag)) {
+                b += 1;
+            }
+            if (b < n and sc_tk(toks, b).tag == selflex.tag_id("pipe")) {
+                var b2 = b + 1;
+                while (b2 < n and sc_is_trivia(sc_tk(toks, b2).tag)) {
+                    b2 += 1;
+                }
+                if (b2 < n and sc_tk(toks, b2).tag == selflex.tag_id("ident")) {
+                    let bind = sc_tk(toks, b2);
+                    // 找被 catch 的调用：向前找 `)`，再找其 `(`，再取其前 ident
+                    var callee_off: usize = 0;
+                    var callee_len: usize = 0;
+                    var q = i;
+                    var found_close = false;
+                    while (q > 0 and not found_close) {
+                        q -= 1;
+                        let tq = sc_tk(toks, q);
+                        if (sc_is_trivia(tq.tag)) {
+                            continue;
+                        }
+                        if (tq.tag == selflex.tag_id("r_paren")) {
+                            found_close = true;
+                        } else {
+                            break;
+                        }
+                    }
+                    if (found_close) {
+                        // 匹配到 `(`
+                        var depth: usize = 0;
+                        var r = q + 1;
+                        var open = usize_max();
+                        while (r > 0) {
+                            r -= 1;
+                            let tr = sc_tk(toks, r);
+                            if (tr.tag == selflex.tag_id("r_paren")) {
+                                depth += 1;
+                            } else if (tr.tag == selflex.tag_id("l_paren")) {
+                                depth -= 1;
+                                if (depth == 0) {
+                                    open = r;
+                                    break;
+                                }
+                            }
+                        }
+                        if (open != usize_max() and open > 0) {
+                            var ci = open;
+                            while (ci > 0) {
+                                ci -= 1;
+                                let tc = sc_tk(toks, ci);
+                                if (sc_is_trivia(tc.tag)) {
+                                    continue;
+                                }
+                                if (tc.tag == selflex.tag_id("ident")) {
+                                    callee_off = tc.off;
+                                    callee_len = tc.len;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if (callee_len > 0) {
+                        // 查该函数的错误集（len 0 = any）
+                        var set_off: usize = 0;
+                        var set_len: usize = usize_max();
+                        var d: usize = 0;
+                        while (d < nfn) {
+                            if (*(p_fl + d) == callee_len and blk_eq(src_base, *(p_fo + d),
+                                callee_off, callee_len)) {
+                                set_off = *(p_fso + d);
+                                set_len = *(p_fsl + d);
+                                break;
+                            }
+                            d += 1;
+                        }
+                        if (set_len != usize_max()) {
+                            // 找 `match <bind> {`
+                            var m = b2 + 1;
+                            var match_tok = usize_max();
+                            var guard2: usize = 0;
+                            while (m < n and guard2 < 64) {
+                                guard2 += 1;
+                                let tm = sc_tk(toks, m);
+                                if (tm.tag == selflex.tag_id("kw_match")) {
+                                    match_tok = m;
+                                    break;
+                                }
+                                m += 1;
+                            }
+                            if (match_tok != usize_max()) {
+                                // 收集 match 臂的变体名与 `else`/`_`
+                                var has_else = false;
+                                var arm_off = sc_zero_syms();
+                                var arm_len = sc_zero_syms();
+                                var arms: usize = 0;
+                                var r2 = match_tok + 1;
+                                var depth2: usize = 0;
+                                while (r2 < n) {
+                                    let tr2 = sc_tk(toks, r2);
+                                    if (tr2.tag == selflex.tag_id("l_brace")) {
+                                        depth2 += 1;
+                                        r2 += 1;
+                                        continue;
+                                    }
+                                    if (tr2.tag == selflex.tag_id("r_brace")) {
+                                        depth2 -= 1;
+                                        if (depth2 == 0) {
+                                            r2 += 1;
+                                            break;
+                                        }
+                                        r2 += 1;
+                                        continue;
+                                    }
+                                    if (depth2 == 1) {
+                                        if (tr2.tag == selflex.tag_id("kw_else")) {
+                                            has_else = true;
+                                        }
+                                        if (tr2.tag == selflex.tag_id("ident") and tr2.len == 1
+                                            and *(src_base + tr2.off) == 95) {
+                                            has_else = true; // `_`
+                                        }
+                                        // `.variant =>`
+                                        if (tr2.tag == selflex.tag_id("dot") and r2 + 1 < n and
+                                            sc_tk(toks, r2 + 1).tag == selflex.tag_id("ident")) {
+                                            var nx = r2 + 2;
+                                            while (nx < n and sc_is_trivia(sc_tk(toks, nx).tag)) {
+                                                nx += 1;
+                                            }
+                                            let var_tok = sc_tk(toks, r2 + 1);
+                                            var arrow_ok = nx < n and sc_tk(toks, nx).tag == selflex.tag_id(
+                                                "fat_arrow");
+                                            if (not arrow_ok and nx < n and sc_tk(toks, nx).tag
+                                                == selflex.tag_id("l_paren")) {
+                                                // `.v(payload) =>`
+                                                var dd: usize = 0;
+                                                var y = nx;
+                                                while (y < n) {
+                                                    let ty2 = sc_tk(toks, y);
+                                                    if (ty2.tag == selflex.tag_id("l_paren")) {
+                                                        dd += 1;
+                                                    } else if (ty2.tag == selflex.tag_id(
+                                                        "r_paren")) {
+                                                        dd -= 1;
+                                                        if (dd == 0) {
+                                                            y += 1;
+                                                            break;
+                                                        }
+                                                    }
+                                                    y += 1;
+                                                }
+                                                var yy = y;
+                                                while (yy < n and sc_is_trivia(sc_tk(toks, yy).
+                                                    tag)) {
+                                                    yy += 1;
+                                                }
+                                                arrow_ok = yy < n and sc_tk(toks, yy).tag == selflex.tag_id(
+                                                    "fat_arrow");
+                                            }
+                                            if (arrow_ok) {
+                                                if (arms < SC_MAX_ERRS) {
+                                                    let p_ao = (&mut arm_off[0]) as *mut usize;
+                                                    let p_al = (&mut arm_len[0]) as *mut usize;
+                                                    * (p_ao + arms) = var_tok.off;
+                                                    * (p_al + arms) = var_tok.len;
+                                                    arms += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    r2 += 1;
+                                }
+                                // 判定
+                                var missing_any = false;
+                                if (set_len == 0) {
+                                    // any：必须有 else
+                                    if (not has_else) {
+                                        missing_any = true;
+                                    }
+                                } else {
+                                    // 具名集：每个变体都要有臂（或用 else）
+                                    if (not has_else) {
+                                        var a: usize = 0;
+                                        let p_eso = (&mut eso[0]) as *mut usize;
+                                        let p_esl = (&mut esl[0]) as *mut usize;
+                                        let p_evo = (&mut evo[0]) as *mut usize;
+                                        let p_evl = (&mut evl[0]) as *mut usize;
+                                        while (a < nset) {
+                                            if (*(p_esl + a) == set_len and blk_eq(src_base, *(
+                                                p_eso + a), set_off, set_len)) {
+                                                let vlen = *(p_evl + a);
+                                                var covered = false;
+                                                let p_ao = (&mut arm_off[0]) as *mut usize;
+                                                let p_al = (&mut arm_len[0]) as *mut usize;
+                                                var k2: usize = 0;
+                                                while (k2 < arms) {
+                                                    if (*(p_al + k2) == vlen and blk_eq(src_base,
+                                                        *(p_evo + a), *(p_ao + k2), vlen)) {
+                                                        covered = true;
+                                                        break;
+                                                    }
+                                                    k2 += 1;
+                                                }
+                                                if (not covered) {
+                                                    missing_any = true;
+                                                }
+                                            }
+                                            a += 1;
+                                        }
+                                    }
+                                }
+                                if (missing_any) {
+                                    let mt = sc_tk(toks, match_tok);
+                                    sc_report("E0608", mt.line, mt.col);
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
 }
 
 fn sc_is_stmt_start(t: usize) -> bool {
