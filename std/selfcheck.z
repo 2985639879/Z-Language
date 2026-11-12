@@ -205,6 +205,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_comptime_array_len(toks, n, base);
     // --- 显式类型实参与期望类型冲突
     count += sc_scan_explicit_init_conflict(toks, n, base);
+    // --- 泛型约束不满足
+    count += sc_scan_constraint_violations(toks, n, base);
     // --- 泛型实参个数/非 usize comptime 参数
     count += sc_scan_generic_arity(toks, n, base);
     // --- payload ABI（类型宽度/布局）
@@ -5182,6 +5184,449 @@ fn sc_scan_generic_arity(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) ->
                             if (not has_args) {
                                 sc_report("E0500", t.line, t.col);
                                 count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// C-12：**约束表** —— 泛型形参的 `T: Constraint`；以及 `impl I for T` 表。
+//   * 显式实参不满足约束（`f<NotOrdered>(...)`）→ E0501 报在**被调名**（`16 13`）
+//   * 类型标注不满足约束（`let s: Sorted<NotOrdered>`）→ E0501 报在 **`let`**（`15 5`）
+//   * 推断实参不满足约束（`total(NotShape{...})` / `greater(p, b)`）→ E0501 报在被调名
+// 约束判定：同文件 interface → 需要存在 `impl I for T`；其他（内置如 Ordered）→ 要求实参是数值原始类型。
+// ---------------------------------------------------------------------------
+
+const SC_MAX_CONSTRAINTS: usize = 256;
+
+/// 泛型声明名 + 形参 index + 约束名
+fn sc_collect_constraints(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, do_: *mut usize,
+    dl: *mut usize, pi: *mut usize, co: *mut usize, cl: *mut usize, cap: usize) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_fn") or t.tag == selflex.tag_id("kw_struct") or t.tag ==
+            selflex.tag_id("kw_class") or t.tag == selflex.tag_id("kw_interface")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let dt = sc_tk(toks, k);
+                var lt = k + 1;
+                while (lt < n and sc_is_trivia(sc_tk(toks, lt).tag)) {
+                    lt += 1;
+                }
+                if (lt < n and sc_tk(toks, lt).tag == selflex.tag_id("lt")) {
+                    var d: usize = 1;
+                    var idx: usize = 0;
+                    var q = lt + 1;
+                    while (q < n and d > 0) {
+                        let tq = sc_tk(toks, q);
+                        if (tq.tag == selflex.tag_id("lt")) {
+                            d += 1;
+                            q += 1;
+                            continue;
+                        }
+                        if (tq.tag == selflex.tag_id("gt")) {
+                            d -= 1;
+                            q += 1;
+                            continue;
+                        }
+                        if (d == 1 and tq.tag == selflex.tag_id("comma")) {
+                            idx += 1;
+                            q += 1;
+                            continue;
+                        }
+                        // `T: Constraint`
+                        if (d == 1 and tq.tag == selflex.tag_id("ident")) {
+                            var c2 = q + 1;
+                            while (c2 < n and sc_is_trivia(sc_tk(toks, c2).tag)) {
+                                c2 += 1;
+                            }
+                            if (c2 < n and sc_tk(toks, c2).tag == selflex.tag_id("colon")) {
+                                c2 += 1;
+                                while (c2 < n and sc_is_trivia(sc_tk(toks, c2).tag)) {
+                                    c2 += 1;
+                                }
+                                if (c2 < n and sc_tk(toks, c2).tag == selflex.tag_id("ident")
+                                    and count < cap) {
+                                    let ct = sc_tk(toks, c2);
+                                    * (do_ + count) = dt.off;
+                                    * (dl + count) = dt.len;
+                                    * (pi + count) = idx;
+                                    * (co + count) = ct.off;
+                                    * (cl + count) = ct.len;
+                                    count += 1;
+                                }
+                            }
+                        }
+                        q += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+/// 收集 `impl <Iface> for <Type>` 的 (iface, type) 名对。
+fn sc_collect_impl_pairs(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, io: *mut usize, il
+    : *mut usize, to: *mut usize, tl: *mut usize, cap: usize) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_impl")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let it = sc_tk(toks, k);
+                var m = k + 1;
+                var for_tok = usize_max();
+                while (m < n and sc_tk(toks, m).tag != selflex.tag_id("l_brace")) {
+                    let tm = sc_tk(toks, m);
+                    if (tm.tag == selflex.tag_id("kw_for")) {
+                        for_tok = m;
+                    }
+                    m += 1;
+                }
+                if (for_tok != usize_max()) {
+                    var ty = for_tok + 1;
+                    while (ty < n and sc_is_trivia(sc_tk(toks, ty).tag)) {
+                        ty += 1;
+                    }
+                    if (ty < n and sc_tk(toks, ty).tag == selflex.tag_id("ident") and count <
+                        cap) {
+                        let tt = sc_tk(toks, ty);
+                        * (io + count) = it.off;
+                        * (il + count) = it.len;
+                        * (to + count) = tt.off;
+                        * (tl + count) = tt.len;
+                        count += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn sc_is_impl_present(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, iface: str, ty: str) -> bool {
+    var io = sc_zero_syms();
+    var il = sc_zero_syms();
+    var to = sc_zero_syms();
+    var tl = sc_zero_syms();
+    let np = sc_collect_impl_pairs(toks, n, src_base, (&mut io[0]) as *mut usize, (&mut il[0])
+        as *mut usize, (&mut to[0]) as *mut usize, (&mut tl[0]) as *mut usize, SC_MAX_CONSTRAINTS);
+    let p_io = (&mut io[0]) as *mut usize;
+    let p_il = (&mut il[0]) as *mut usize;
+    let p_to = (&mut to[0]) as *mut usize;
+    let p_tl = (&mut tl[0]) as *mut usize;
+    var i: usize = 0;
+    while (i < np) {
+        let iil = *(p_il + i);
+        let ttl = *(p_tl + i);
+        if (iil == @len(iface) and ttl == @len(ty)) {
+            var ok1 = true;
+            var k: usize = 0;
+            while (k < iil) {
+                if (*(src_base + *(p_io + i) + k) != iface[k]) {
+                    ok1 = false;
+                    break;
+                }
+                k += 1;
+            }
+            var ok2 = true;
+            k = 0;
+            while (k < ttl) {
+                if (*(src_base + *(p_to + i) + k) != ty[k]) {
+                    ok2 = false;
+                    break;
+                }
+                k += 1;
+            }
+            if (ok1 and ok2) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// 约束是否被类型名满足：内置约束（Ordered 等）要求数值原始类型；同文件 interface 要求 impl 存在。
+fn sc_constraint_satisfied(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, constraint: str,
+    ty_name: str) -> bool {
+    // 同文件是否有同名 interface
+    var has_iface = false;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_interface")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                if (text.eql(sc_name_at(src_base, sc_tk(toks, k)), constraint)) {
+                    has_iface = true;
+                }
+            }
+        }
+        i += 1;
+    }
+    if (has_iface) {
+        return sc_is_impl_present(toks, n, src_base, constraint, ty_name);
+    }
+    // 内置约束：数值原始类型满足，其他不满足
+    return sc_prim_width(ty_name) != 0;
+}
+
+fn sc_scan_constraint_violations(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var do_ = sc_zero_syms();
+    var dl = sc_zero_syms();
+    var pi = sc_zero_syms();
+    var co = sc_zero_syms();
+    var cl = sc_zero_syms();
+    let nc = sc_collect_constraints(toks, n, src_base, (&mut do_[0]) as *mut usize, (&mut dl[0])
+        as *mut usize, (&mut pi[0]) as *mut usize, (&mut co[0]) as *mut usize, (&mut cl[0]) as *mut usize,
+        SC_MAX_CONSTRAINTS);
+    if (nc == 0) {
+        return 0;
+    }
+    let p_do = (&mut do_[0]) as *mut usize;
+    let p_dl = (&mut dl[0]) as *mut usize;
+    let p_pi = (&mut pi[0]) as *mut usize;
+    let p_co = (&mut co[0]) as *mut usize;
+    let p_cl = (&mut cl[0]) as *mut usize;
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        // (1) 调用：`name<TypeArg>(...)` 或 `name(StructName{...})` / `name(var)`
+        if (t.tag == selflex.tag_id("ident")) {
+            // 该名字是否有带约束的声明
+            var has_constraint = false;
+            var d: usize = 0;
+            while (d < nc) {
+                if (*(p_dl + d) == t.len and blk_eq(src_base, *(p_do + d), t.off, t.len)) {
+                    has_constraint = true;
+                    break;
+                }
+                d += 1;
+            }
+            if (has_constraint) {
+                // 跳过声明位（`fn/struct/class/interface name<...>`）
+                var decl_site = false;
+                var pv = i;
+                while (pv > 0) {
+                    pv -= 1;
+                    let pt = sc_tk(toks, pv);
+                    if (sc_is_trivia(pt.tag)) {
+                        continue;
+                    }
+                    if (pt.tag == selflex.tag_id("kw_fn") or pt.tag == selflex.tag_id(
+                        "kw_struct") or pt.tag == selflex.tag_id("kw_class") or pt.tag == selflex.
+                        tag_id("kw_interface") or pt.tag == selflex.tag_id("kw_impl") or pt.tag ==
+                        selflex.tag_id("colon")) {
+                        // 声明位，或类型标注里的类型名（由 let 路径处理）
+                        decl_site = true;
+                    }
+                    break;
+                }
+                if (decl_site) {
+                    i += 1;
+                    continue;
+                }
+                var k = i + 1;
+                while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                    k += 1;
+                }
+                var ty_name_off: usize = 0;
+                var ty_name_len: usize = 0;
+                var have_ty = false;
+                if (k < n and sc_tk(toks, k).tag == selflex.tag_id("lt")) {
+                    // 显式类型实参（取第一个）
+                    var a = k + 1;
+                    while (a < n and sc_is_trivia(sc_tk(toks, a).tag)) {
+                        a += 1;
+                    }
+                    if (a < n and sc_tk(toks, a).tag == selflex.tag_id("ident")) {
+                        ty_name_off = sc_tk(toks, a).off;
+                        ty_name_len = sc_tk(toks, a).len;
+                        have_ty = true;
+                    }
+                } else if (k < n and sc_tk(toks, k).tag == selflex.tag_id("l_paren")) {
+                    // 推断：第一个实参是 `StructName {` 或标识符
+                    var a = k + 1;
+                    while (a < n and sc_is_trivia(sc_tk(toks, a).tag)) {
+                        a += 1;
+                    }
+                    if (a < n and sc_tk(toks, a).tag == selflex.tag_id("ident")) {
+                        var nx = a + 1;
+                        while (nx < n and sc_is_trivia(sc_tk(toks, nx).tag)) {
+                            nx += 1;
+                        }
+                        if (nx < n and sc_tk(toks, nx).tag == selflex.tag_id("l_brace")) {
+                            // 结构体字面量：直接取其类型名
+                            ty_name_off = sc_tk(toks, a).off;
+                            ty_name_len = sc_tk(toks, a).len;
+                            have_ty = true;
+                        } else {
+                            // 变量：回溯其声明 `let <same> : T` 或 `let <same> = T { ... }`
+                            let vn = sc_tk(toks, a);
+                            var q2: usize = 0;
+                            while (q2 < n) {
+                                let tq2 = sc_tk(toks, q2);
+                                if ((tq2.tag == selflex.tag_id("kw_let") or tq2.tag == selflex.
+                                    tag_id("kw_var")) and q2 < a) {
+                                    var n2 = q2 + 1;
+                                    while (n2 < n and sc_is_trivia(sc_tk(toks, n2).tag)) {
+                                        n2 += 1;
+                                    }
+                                    if (n2 < n and sc_tk(toks, n2).tag == selflex.tag_id("ident")
+                                        and sc_tk(toks, n2).len == vn.len and blk_eq(src_base, sc_tk(
+                                        toks, n2).off, vn.off, vn.len)) {
+                                        var c2 = n2 + 1;
+                                        while (c2 < n and sc_is_trivia(sc_tk(toks, c2).tag)) {
+                                            c2 += 1;
+                                        }
+                                        if (c2 < n and sc_tk(toks, c2).tag == selflex.tag_id(
+                                            "colon")) {
+                                            var ty2 = c2 + 1;
+                                            while (ty2 < n and sc_is_trivia(sc_tk(toks, ty2).tag)) {
+                                                ty2 += 1;
+                                            }
+                                            if (ty2 < n and sc_tk(toks, ty2).tag == selflex.
+                                                tag_id("ident")) {
+                                                ty_name_off = sc_tk(toks, ty2).off;
+                                                ty_name_len = sc_tk(toks, ty2).len;
+                                                have_ty = true;
+                                            }
+                                        } else if (c2 < n and sc_tk(toks, c2).tag == selflex.
+                                            tag_id("eq")) {
+                                            var v2 = c2 + 1;
+                                            while (v2 < n and sc_is_trivia(sc_tk(toks, v2).tag)) {
+                                                v2 += 1;
+                                            }
+                                            if (v2 < n and sc_tk(toks, v2).tag == selflex.tag_id(
+                                                "ident")) {
+                                                var w2 = v2 + 1;
+                                                while (w2 < n and sc_is_trivia(sc_tk(toks, w2).
+                                                    tag)) {
+                                                    w2 += 1;
+                                                }
+                                                if (w2 < n and sc_tk(toks, w2).tag == selflex.
+                                                    tag_id("l_brace")) {
+                                                    ty_name_off = sc_tk(toks, v2).off;
+                                                    ty_name_len = sc_tk(toks, v2).len;
+                                                    have_ty = true;
+                                                }
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                                q2 += 1;
+                            }
+                        }
+                    }
+                }
+                if (have_ty) {
+                    let ty_name = selflex.substr_ptr(src_base, ty_name_off, ty_name_off +
+                        ty_name_len);
+                    var bad = false;
+                    var d2: usize = 0;
+                    while (d2 < nc) {
+                        if (*(p_dl + d2) == t.len and blk_eq(src_base, *(p_do + d2), t.off, t.
+                            len)) {
+                            let ct = selflex.substr_ptr(src_base, *(p_co + d2), *(p_co + d2) + *(
+                                p_cl + d2));
+                            if (not sc_constraint_satisfied(toks, n, src_base, ct, ty_name)) {
+                                bad = true;
+                            }
+                        }
+                        d2 += 1;
+                    }
+                    if (bad) {
+                        sc_report("E0501", t.line, t.col);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        // (2) 类型标注：`let x: Name<TypeArg>`（Name 带约束）
+        if (t.tag == selflex.tag_id("kw_let") or t.tag == selflex.tag_id("kw_var")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                var c = k + 1;
+                while (c < n and sc_is_trivia(sc_tk(toks, c).tag)) {
+                    c += 1;
+                }
+                if (c < n and sc_tk(toks, c).tag == selflex.tag_id("colon")) {
+                    var ty = c + 1;
+                    while (ty < n and sc_is_trivia(sc_tk(toks, ty).tag)) {
+                        ty += 1;
+                    }
+                    if (ty < n and sc_tk(toks, ty).tag == selflex.tag_id("ident")) {
+                        let base = sc_tk(toks, ty);
+                        var has_constraint = false;
+                        var d: usize = 0;
+                        while (d < nc) {
+                            if (*(p_dl + d) == base.len and blk_eq(src_base, *(p_do + d), base.
+                                off, base.len)) {
+                                has_constraint = true;
+                                break;
+                            }
+                            d += 1;
+                        }
+                        if (has_constraint) {
+                            var lt = ty + 1;
+                            while (lt < n and sc_is_trivia(sc_tk(toks, lt).tag)) {
+                                lt += 1;
+                            }
+                            if (lt < n and sc_tk(toks, lt).tag == selflex.tag_id("lt")) {
+                                var a = lt + 1;
+                                while (a < n and sc_is_trivia(sc_tk(toks, a).tag)) {
+                                    a += 1;
+                                }
+                                if (a < n and sc_tk(toks, a).tag == selflex.tag_id("ident")) {
+                                    let argt = sc_tk(toks, a);
+                                    let ty_name = sc_name_at(src_base, argt);
+                                    var bad = false;
+                                    var d3: usize = 0;
+                                    while (d3 < nc) {
+                                        if (*(p_dl + d3) == base.len and blk_eq(src_base, *(p_do
+                                            + d3), base.off, base.len)) {
+                                            let ct = selflex.substr_ptr(src_base, *(p_co + d3),
+                                                *(p_co + d3) + *(p_cl + d3));
+                                            if (not sc_constraint_satisfied(toks, n, src_base,
+                                                ct, ty_name)) {
+                                                bad = true;
+                                            }
+                                        }
+                                        d3 += 1;
+                                    }
+                                    if (bad) {
+                                        sc_report("E0501", t.line, t.col);
+                                        count += 1;
+                                    }
+                                }
                             }
                         }
                     }
