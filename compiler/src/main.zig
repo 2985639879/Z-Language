@@ -589,6 +589,7 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
         }
         var input: []const u8 = "";
         var run_args = std.ArrayList([]const u8).init(alloc);
+        var run_cc_self = false;
         var i: usize = 0;
         while (i < rest.len) : (i += 1) {
             if (std.mem.eql(u8, rest[i], "--")) {
@@ -596,9 +597,18 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                 while (i < rest.len) : (i += 1) try run_args.append(rest[i]);
                 break;
             }
+            if (std.mem.eql(u8, rest[i], "--cc=self")) {
+                run_cc_self = true;
+                continue;
+            }
             if (input.len == 0) input = rest[i] else try run_args.append(rest[i]);
         }
-        const bin = pipeline.build(alloc, .{ .input = input, .optimize = .Debug, .run_args = run_args.items }) catch |e| {
+        const bin = pipeline.build(alloc, .{
+            .input = input,
+            .optimize = .Debug,
+            .run_args = run_args.items,
+            .cc_self = run_cc_self,
+        }) catch |e| {
             if (e == error.CompileFailed) return 1;
             try stderr.print("z run: {s}\n", .{@errorName(e)});
             return 2;

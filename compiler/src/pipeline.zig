@@ -1079,6 +1079,10 @@ fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
         const stem = if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| base[0..dot] else base;
         break :blk try std.fmt.allocPrint(alloc, "build/{s}", .{stem});
     };
+    // 确保输出目录存在（后端只负责写文件本身）
+    if (std.fs.path.dirname(out)) |d| {
+        std.fs.cwd().makePath(d) catch {};
+    }
     // 后端查找顺序：$Z_SELF_BACKEND → <z 可执行文件目录>/zself → zig-out/bin/zself（cwd 相对）
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     var backend_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1113,6 +1117,11 @@ fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
         },
         else => return error.CompileFailed,
     }
+    // 后端写出的是普通文件；补上可执行位（z run 需要）
+    if (std.fs.cwd().openFile(out, .{ .mode = .read_write })) |f| {
+        defer f.close();
+        f.chmod(0o755) catch {};
+    } else |_| {}
     return out;
 }
 

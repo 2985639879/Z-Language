@@ -107,9 +107,7 @@ fn main() -> i32 {
         io.eprintln("calc: bad expression");
         return 2;
     }
-    io.print("wrote ");
-    io.print_int(n as i64);
-    io.print(" bytes to ");
-    io.println(out);
+    // 日志走 stderr，避免污染程序自身输出（z run --cc=self）
+    io.eprintln("calc: backend ok");
     return 0;
 }

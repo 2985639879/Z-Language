@@ -647,6 +647,17 @@ else
     bad "z build --cc=self" "zig-out/bin/zself missing"
 fi
 
+# 23) **`z run --cc=self`**：编译并在同一命令里运行（输出不被后端日志污染）
+if [ -x "$ROOT/zig-out/bin/zself" ]; then
+    rr_out=$( ( cd "$TMP" && env PATH=/usr/bin:/bin "$Z" run --cc=self "$ROOT/tests/selfhost/ccself/sum.zsrc" ) 2>/dev/null )
+    rr_rc=$?
+    if [ "$rr_out" = "10" ] && [ "$rr_rc" = "0" ]; then
+        ok "z run --cc=self: compiles and runs through the Z backend, clean stdout, exit 0"
+    else
+        bad "z run --cc=self" "out=[$rr_out] rc=$rr_rc"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
