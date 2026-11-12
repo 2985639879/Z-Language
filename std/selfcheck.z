@@ -205,6 +205,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_comptime_array_len(toks, n, base);
     // --- 显式类型实参与期望类型冲突
     count += sc_scan_explicit_init_conflict(toks, n, base);
+    // --- comptime 反射 / 预算
+    count += sc_scan_comptime_builtins(toks, n, base);
     // --- 类型实参个数 / 泛型深度
     count += sc_scan_type_arg_count(toks, n, base);
     // --- dyn 不可 dyn / 非失败函数里的失败 spawn
@@ -6993,6 +6995,225 @@ fn sc_fn_exists(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, name: selfl
     while (i < n) {
         let t = sc_tk(toks, i);
         if (t.tag == selflex.tag_id("kw_fn")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident") and sc_tk(toks, k).len
+                == name.len and blk_eq(src_base, sc_tk(toks, k).off, name.off, name.len)) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// C-20：comptime 反射/预算（E0512 / E0511）
+//   E0512：`@fieldCount(<字面量>)`、`@sizeOf(void)`、`@fieldName(T,N)` 越界、
+//          `@variantName(T,N)` 用于非枚举 —— 均报在 `@`
+//   E0511：`comptime { while (true) { …无 break/return… } }` → 报在 `comptime`
+// ---------------------------------------------------------------------------
+
+fn sc_scan_comptime_builtins(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("at")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let bt = sc_tk(toks, k);
+                var lp = k + 1;
+                while (lp < n and sc_is_trivia(sc_tk(toks, lp).tag)) {
+                    lp += 1;
+                }
+                if (lp < n and sc_tk(toks, lp).tag == selflex.tag_id("l_paren")) {
+                    // 第一个实参
+                    var a1 = lp + 1;
+                    while (a1 < n and sc_is_trivia(sc_tk(toks, a1).tag)) {
+                        a1 += 1;
+                    }
+                    var a1t = sc_tk(toks, a1);
+                    if (sc_name_is(src_base, bt, "fieldCount")) {
+                        // 实参是字面量（数字/字符串）→ 非类型
+                        if (sc_lit_kind(a1t.tag) != 0) {
+                            sc_report("E0512", t.line, t.col);
+                            count += 1;
+                        }
+                    }
+                    if (sc_name_is(src_base, bt, "sizeOf")) {
+                        //  没有大小（也不是关键字，是 ident）
+                        if (a1t.tag == selflex.tag_id("ident") and sc_name_is(src_base, a1t,
+                            "void")) {
+                            sc_report("E0512", t.line, t.col);
+                            count += 1;
+                        }
+                    }
+                    if (sc_name_is(src_base, bt, "fieldName")) {
+                        // `@fieldName(T, N)`：N 越界
+                        var idx = sc_second_int_arg(toks, n, src_base, a1);
+                        if (idx != usize_max()) {
+                            if (a1t.tag == selflex.tag_id("ident")) {
+                                let ty = sc_name_at(src_base, a1t);
+                                var members_raw = @alloc(64 * 16) catch |e| {
+                                    return count;
+                                };
+                                let members: *mut str = members_raw as *mut str;
+                                let nm = sc_collect_members(toks, n, src_base, ty, members, 64);
+                                if (idx >= nm and nm > 0) {
+                                    sc_report("E0512", t.line, t.col);
+                                    count += 1;
+                                }
+                                @free(members_raw, 64 * 16);
+                            }
+                        }
+                    }
+                    if (sc_name_is(src_base, bt, "variantName")) {
+                        // `@variantName(T, N)`：T 不是枚举
+                        if (a1t.tag == selflex.tag_id("ident")) {
+                            if (sc_type_is_enum(toks, n, src_base, a1t) == false and
+                                sc_type_decl_exists(toks, n, src_base, a1t)) {
+                                sc_report("E0512", t.line, t.col);
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // E0511：comptime 内的 `while (true)` 且体内无 break/return
+        if (t.tag == selflex.tag_id("kw_comptime")) {
+            var b = i + 1;
+            while (b < n and sc_is_trivia(sc_tk(toks, b).tag)) {
+                b += 1;
+            }
+            if (b < n and sc_tk(toks, b).tag == selflex.tag_id("l_brace")) {
+                var d: usize = 1;
+                var m = b + 1;
+                while (m < n and d > 0) {
+                    let tm = sc_tk(toks, m);
+                    if (tm.tag == selflex.tag_id("l_brace")) {
+                        d += 1;
+                    } else if (tm.tag == selflex.tag_id("r_brace")) {
+                        d -= 1;
+                    } else if (tm.tag == selflex.tag_id("kw_while")) {
+                        // `while (true)` ?
+                        var c1 = m + 1;
+                        while (c1 < n and sc_is_trivia(sc_tk(toks, c1).tag)) {
+                            c1 += 1;
+                        }
+                        if (c1 < n and sc_tk(toks, c1).tag == selflex.tag_id("l_paren")) {
+                            var v1 = c1 + 1;
+                            while (v1 < n and sc_is_trivia(sc_tk(toks, v1).tag)) {
+                                v1 += 1;
+                            }
+                            if (v1 < n and sc_tk(toks, v1).tag == selflex.tag_id("kw_true")) {
+                                // 体内是否有 break / return
+                                var wb = v1 + 1;
+                                while (wb < n and sc_tk(toks, wb).tag != selflex.tag_id(
+                                    "l_brace")) {
+                                    wb += 1;
+                                }
+                                var dw: usize = 1;
+                                var w2 = wb + 1;
+                                var escapes = false;
+                                while (w2 < n and dw > 0) {
+                                    let tw = sc_tk(toks, w2);
+                                    if (tw.tag == selflex.tag_id("l_brace")) {
+                                        dw += 1;
+                                    } else if (tw.tag == selflex.tag_id("r_brace")) {
+                                        dw -= 1;
+                                    } else if (tw.tag == selflex.tag_id("kw_break") or tw.tag ==
+                                        selflex.tag_id("kw_return")) {
+                                        escapes = true;
+                                    }
+                                    w2 += 1;
+                                }
+                                if (not escapes) {
+                                    sc_report("E0511", t.line, t.col);
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                    m += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+/// 若该实参之后紧跟 `, <整数> )`，返回整数；否则 usize_max。
+fn sc_second_int_arg(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, first_arg: usize) -> usize {
+    var q = first_arg;
+    var d: usize = 0;
+    while (q < n) {
+        let tq = sc_tk(toks, q);
+        if (tq.tag == selflex.tag_id("l_paren")) {
+            d += 1;
+        } else if (tq.tag == selflex.tag_id("r_paren")) {
+            if (d == 0) {
+                return usize_max();
+            }
+            d -= 1;
+        } else if (tq.tag == selflex.tag_id("comma") and d == 0) {
+            var v = q + 1;
+            while (v < n and sc_is_trivia(sc_tk(toks, v).tag)) {
+                v += 1;
+            }
+            if (v < n and sc_tk(toks, v).tag == selflex.tag_id("int_lit")) {
+                let txt = sc_name_at(src_base, sc_tk(toks, v));
+                var val: usize = 0;
+                var ci: usize = 0;
+                while (ci < @len(txt)) {
+                    let ch = txt[ci];
+                    if (ch < 48 or ch > 57) {
+                        break;
+                    }
+                    val = (val * 10) + ((ch - 48) as usize);
+                    ci += 1;
+                }
+                return val;
+            }
+            return usize_max();
+        }
+        q += 1;
+    }
+    return usize_max();
+}
+
+fn sc_type_is_enum(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, name: selflex.Tok) -> bool {
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_enum")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident") and sc_tk(toks, k).len
+                == name.len and blk_eq(src_base, sc_tk(toks, k).off, name.off, name.len)) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn sc_type_decl_exists(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, name: selflex.Tok) -> bool {
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_struct") or t.tag == selflex.tag_id("kw_class") or t.tag
+            == selflex.tag_id("kw_enum") or t.tag == selflex.tag_id("kw_interface")) {
             var k = i + 1;
             while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
                 k += 1;
