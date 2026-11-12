@@ -205,6 +205,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_comptime_array_len(toks, n, base);
     // --- 显式类型实参与期望类型冲突
     count += sc_scan_explicit_init_conflict(toks, n, base);
+    // --- 泛型无法推断
+    count += sc_scan_inference_failures(toks, n, base);
     // --- 泛型约束不满足
     count += sc_scan_constraint_violations(toks, n, base);
     // --- 泛型实参个数/非 usize comptime 参数
@@ -5629,6 +5631,276 @@ fn sc_scan_constraint_violations(toks: *mut selflex.Tok, n: usize, src_base: *mu
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// C-13：E0502（无法推断类型实参）
+//   (a) 泛型聚合字面量 `Box { ... }` 既无 `<...>` 也无期望类型（let 无标注）→ 报在类型名
+//   (b) 泛型函数调用 `make()`，其类型形参**只出现在返回类型**、且调用未给 `<...>` → 报在被调名/接收者
+// ---------------------------------------------------------------------------
+
+/// 泛型 fn 的「类型形参是否都出现在参数表里」——返回 1 表示存在只出现在返回类型的形参。
+fn sc_generic_fn_param_unused(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, name_tok:
+    selflex.Tok) -> usize {
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_fn")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident") and sc_tk(toks, k).len
+                == name_tok.len and blk_eq(src_base, sc_tk(toks, k).off, name_tok.off, name_tok.len)) {
+                // 取类型形参名列表
+                var lt = k + 1;
+                while (lt < n and sc_is_trivia(sc_tk(toks, lt).tag)) {
+                    lt += 1;
+                }
+                if (lt < n and sc_tk(toks, lt).tag == selflex.tag_id("lt")) {
+                    // 参数表位置
+                    var pl = lt;
+                    while (pl < n and sc_tk(toks, pl).tag != selflex.tag_id("l_paren")) {
+                        pl += 1;
+                    }
+                    if (pl >= n) {
+                        return 0;
+                    }
+                    // 参数表范围
+                    var pe = pl;
+                    var d: usize = 0;
+                    while (pe < n) {
+                        let tp = sc_tk(toks, pe);
+                        if (tp.tag == selflex.tag_id("l_paren")) {
+                            d += 1;
+                        } else if (tp.tag == selflex.tag_id("r_paren")) {
+                            d -= 1;
+                            if (d == 0) {
+                                break;
+                            }
+                        }
+                        pe += 1;
+                    }
+                    // 逐个类型形参检查是否出现在参数表
+                    var q = lt + 1;
+                    var dd: usize = 1;
+                    while (q < n and dd > 0) {
+                        let tq = sc_tk(toks, q);
+                        if (tq.tag == selflex.tag_id("lt")) {
+                            dd += 1;
+                            q += 1;
+                            continue;
+                        }
+                        if (tq.tag == selflex.tag_id("gt")) {
+                            dd -= 1;
+                            q += 1;
+                            continue;
+                        }
+                        // 跳过约束名（`T: Ordered` 里的 `Ordered`）与 comptime 参数的类型名
+                        var is_constraint = false;
+                        var pb = q;
+                        while (pb > lt) {
+                            pb -= 1;
+                            let tpb = sc_tk(toks, pb);
+                            if (sc_is_trivia(tpb.tag)) {
+                                continue;
+                            }
+                            if (tpb.tag == selflex.tag_id("colon")) {
+                                is_constraint = true;
+                            }
+                            break;
+                        }
+                        if (dd == 1 and tq.tag == selflex.tag_id("ident") and not is_constraint) {
+                            // 该形参名是否在 (pl, pe) 中出现
+                            var found = false;
+                            var r = pl;
+                            while (r < pe) {
+                                let tr = sc_tk(toks, r);
+                                if (tr.tag == selflex.tag_id("ident") and tr.len == tq.len and
+                                    blk_eq(src_base, tr.off, tq.off, tq.len)) {
+                                    found = true;
+                                    break;
+                                }
+                                r += 1;
+                            }
+                            if (not found) {
+                                return 1;
+                            }
+                        }
+                        q += 1;
+                    }
+                    return 0;
+                }
+                return 0;
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+fn sc_scan_inference_failures(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var go = sc_zero_syms();
+    var gl = sc_zero_syms();
+    var ga = sc_zero_syms();
+    var gbad = sc_zero_syms();
+    let ng = sc_collect_generic_decls(toks, n, src_base, (&mut go[0]) as *mut usize, (&mut gl[0])
+        as *mut usize, (&mut ga[0]) as *mut usize, (&mut gbad[0]) as *mut usize, SC_MAX_SYMS);
+    if (ng == 0) {
+        return 0;
+    }
+    let p_go = (&mut go[0]) as *mut usize;
+    let p_gl = (&mut gl[0]) as *mut usize;
+    let p_ga = (&mut ga[0]) as *mut usize;
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("ident")) {
+            // 该名字是否是泛型声明
+            var arity: usize = usize_max();
+            var d: usize = 0;
+            while (d < ng) {
+                if (*(p_gl + d) == t.len and blk_eq(src_base, *(p_go + d), t.off, t.len)) {
+                    arity = *(p_ga + d);
+                    break;
+                }
+                d += 1;
+            }
+            if (arity != usize_max() and arity > 0) {
+                // 跳过声明位
+                var decl_site = false;
+                var pv = i;
+                while (pv > 0) {
+                    pv -= 1;
+                    let pt = sc_tk(toks, pv);
+                    if (sc_is_trivia(pt.tag)) {
+                        continue;
+                    }
+                    if (pt.tag == selflex.tag_id("kw_fn") or pt.tag == selflex.tag_id(
+                        "kw_struct") or pt.tag == selflex.tag_id("kw_class") or pt.tag == selflex.
+                        tag_id("kw_interface") or pt.tag == selflex.tag_id("colon")) {
+                        decl_site = true;
+                    }
+                    break;
+                }
+                if (decl_site) {
+                    i += 1;
+                    continue;
+                }
+                // 仅限 `let/var <ident> = ...` 这一**唯一初始化**位置（返回值/实参等有上下文，不判定）
+                var in_let = false;
+                var back = i;
+                var step = 0;
+                var seen_eq = false;
+                while (back > 0 and step < 12) {
+                    step += 1;
+                    back -= 1;
+                    let tb = sc_tk(toks, back);
+                    if (sc_is_trivia(tb.tag)) {
+                        continue;
+                    }
+                    if (not seen_eq) {
+                        if (tb.tag == selflex.tag_id("eq")) {
+                            seen_eq = true;
+                            continue;
+                        }
+                        if (tb.tag == selflex.tag_id("dot")) {
+                            continue;
+                        }
+                        if (tb.tag == selflex.tag_id("ident")) {
+                            continue;
+                        }
+                        break;
+                    }
+                    if (tb.tag == selflex.tag_id("ident")) {
+                        continue;
+                    }
+                    if (tb.tag == selflex.tag_id("kw_let") or tb.tag == selflex.tag_id("kw_var")) {
+                        in_let = true;
+                    }
+                    break;
+                }
+                if (not in_let) {
+                    i += 1;
+                    continue;
+                }
+                // (a) 聚合字面量：`Name {` 且 Name 后无 `<...>`
+                var k = i + 1;
+                while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                    k += 1;
+                }
+                var reported = false;
+                if (k < n and sc_tk(toks, k).tag == selflex.tag_id("l_brace")) {
+                    // 期望类型？紧邻的 `let x: ...` 标注 或 `->` 返回位
+                    var has_expected = false;
+                    var pv2 = i;
+                    while (pv2 > 0) {
+                        pv2 -= 1;
+                        let pt2 = sc_tk(toks, pv2);
+                        if (sc_is_trivia(pt2.tag)) {
+                            continue;
+                        }
+                        if (pt2.tag == selflex.tag_id("eq")) {
+                            // 看 `=` 之前是否有 `: Type`
+                            var q = pv2;
+                            while (q > 0) {
+                                q -= 1;
+                                let tq = sc_tk(toks, q);
+                                if (sc_is_trivia(tq.tag)) {
+                                    continue;
+                                }
+                                if (tq.tag == selflex.tag_id("colon")) {
+                                    has_expected = true;
+                                }
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    if (not has_expected) {
+                        sc_report("E0502", t.line, t.col);
+                        count += 1;
+                        reported = true;
+                    }
+                }
+                // (b) 调用：`name(...)` 且类型形参只出现在返回类型
+                if (not reported and k < n and sc_tk(toks, k).tag == selflex.tag_id("l_paren")) {
+                    if (sc_generic_fn_param_unused(toks, n, src_base, t) == 1) {
+                        // 方法调用 `recv.name(` → 报在接收者起点
+                        var rep_tok = t;
+                        var pv3 = i;
+                        while (pv3 > 0) {
+                            pv3 -= 1;
+                            let pt3 = sc_tk(toks, pv3);
+                            if (sc_is_trivia(pt3.tag)) {
+                                continue;
+                            }
+                            if (pt3.tag == selflex.tag_id("dot")) {
+                                var q3 = pv3;
+                                while (q3 > 0) {
+                                    q3 -= 1;
+                                    let tq3 = sc_tk(toks, q3);
+                                    if (sc_is_trivia(tq3.tag)) {
+                                        continue;
+                                    }
+                                    if (tq3.tag == selflex.tag_id("ident")) {
+                                        rep_tok = tq3;
+                                    }
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                        sc_report("E0502", rep_tok.line, rep_tok.col);
+                        count += 1;
                     }
                 }
             }
