@@ -2757,10 +2757,11 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         var sym_tyl = fe12();
         var sym_arr = fe12();
         var nsym: usize = 0;
-        // ctx 缓冲跨函数复用 → 先清空 `[]u8` 形参标志
+        // ctx 缓冲跨函数复用 → 先清空 `[]u8` / 切片结构体元素标志
         var zf: usize = 0;
         while (zf < FE_MAX_SYMS) {
             *(ctx + FE_CTX_U8SL + zf) = 0;
+            * (ctx + FE_CTX_ELEM + zf) = 0;
             zf += 1;
         }
         while (not err) {
@@ -2816,6 +2817,12 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                         if (pos - toe == 2 and src[toe] == 117 and src[toe + 1] == 56) {
                             *(ctx + FE_CTX_U8SL + nsym - 1) = 1;
                         }
+                        // 记下元素类型名：`[]S`（S 为结构体）→ 元素跨度为 ST_NF 个槽，
+                        // 下标读取必须按结构体步长算地址（下标为纯量时不能按 8 字节算）。
+                        if (pos > toe) {
+                            *((&mut sym_tyo[0]) as *mut usize + nsym - 1) = toe;
+                            * ((&mut sym_tyl[0]) as *mut usize + nsym - 1) = pos - toe;
+                        }
                         // 跳过剩余类型文本
                         while (pos < @len(src) and ce_peek(src, pos) != 44 and ce_peek(src, pos)
                             != 41) {
@@ -2837,7 +2844,17 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                         pos += 1;
                     }
                     * ((&mut sym_arr[0]) as *mut usize + nsym - 1) = npa;
+                    // `[N]T`：取元素类型名（`[N]S` 且 S 为结构体 → 结构体数组形参）
+                    while (pos < @len(src) and (ce_peek(src, pos) == 32 or ce_peek(src, pos) ==
+                        9)) {
+                        pos += 1;
+                    }
+                    let tao = pos;
                     pos = sx_scan_ident(src, pos);
+                    if (pos > tao) {
+                        *((&mut sym_tyo[0]) as *mut usize + nsym - 1) = tao;
+                        * ((&mut sym_tyl[0]) as *mut usize + nsym - 1) = pos - tao;
+                    }
                 } else {
                     let tyo = pos;
                     let tya = sx_scan_ident(src, pos);
@@ -2931,8 +2948,38 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
             let tyo2 = *((&mut sym_tyo[0]) as *mut usize + pidx);
             let tyl2 = *((&mut sym_tyl[0]) as *mut usize + pidx);
             let psi = fe_ctx_find_struct(ctx, src, tyo2, tyl2);
+            let arrv = *((&mut sym_arr[0]) as *mut usize + pidx);
             let base = *(ctx + FE_CTX_SLOT);
-            if (psi != usize_max() and *(ctx + FE_CTX_ENUMS + psi) != 0) {
+            if (psi != usize_max() and arrv == FE_VK_SLICE) {
+                // 结构体元素切片形参 `[]S`：ptr → VBASE 槽、len → VBASE+1 槽；
+                // 元素类型下标另存 FE_CTX_ELEM（+1，0 = 非结构体元素），供 `sl[i].f` 算步长。
+                *(ctx + FE_CTX_SLOT) = base + 2;
+                * (ctx + FE_CTX_VKIND + pidx) = FE_VK_SLICE;
+                * (ctx + FE_CTX_VBASE + pidx) = base;
+                * (ctx + FE_CTX_ELEM + pidx) = psi + 1;
+                * (code + c) = 0x48;
+                * (code + (c + 1)) = 0x89;
+                if (pidx == 0) {
+                    *(code + (c + 2)) = 0xbd;
+                } else if (pidx == 1) {
+                    *(code + (c + 2)) = 0xb5;
+                } else {
+                    *(code + (c + 2)) = 0x95;
+                }
+                put32le(code, c + 3, (0 - ((base + 1) * 8)) as u32);
+                c += 7;
+                * (code + c) = 0x48;
+                * (code + (c + 1)) = 0x89;
+                if (pidx == 0) {
+                    *(code + (c + 2)) = 0xb5;
+                } else if (pidx == 1) {
+                    *(code + (c + 2)) = 0x95;
+                } else {
+                    *(code + (c + 2)) = 0x8d;
+                }
+                put32le(code, c + 3, (0 - ((base + 2) * 8)) as u32);
+                c += 7;
+            } else if (psi != usize_max() and arrv == 0 and *(ctx + FE_CTX_ENUMS + psi) != 0) {
                 // 枚举类型形参：实参是打包字（高 32 = tag、低 32 = payload）→ 拆进两个槽
                 *(ctx + FE_CTX_SLOT) = base + 2;
                 * (ctx + FE_CTX_VKIND + pidx) = FE_VK_ENUMV;
@@ -2964,7 +3011,7 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 * (code + (c + 1)) = 0x45;
                 * (code + (c + 2)) = (0 - ((base + 2) * 8)) as u8;
                 c += 3;
-            } else if (psi != usize_max()) {
+            } else if (psi != usize_max() and arrv == 0) {
                 let nfp = *(ctx + FE_CTX_ST_NF + psi);
                 * (ctx + FE_CTX_SLOT) = base + nfp;
                 * (ctx + FE_CTX_VKIND + pidx) = psi;
@@ -3014,15 +3061,35 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 }
                 put32le(code, c + 3, (0 - ((base + 2) * 8)) as u32);
                 c += 7;
-            } else if (*((&mut sym_arr[0]) as *mut usize + pidx) > 0) {
+            } else if (arrv > 0) {
                 // 数组形参：寄存器里是地址，按 [reg-8k] 拷 n 个元素进本地槽
-                let na = *((&mut sym_arr[0]) as *mut usize + pidx);
-                * (ctx + FE_CTX_SLOT) = base + na;
-                * (ctx + FE_CTX_VKIND + pidx) = usize_max();
+                let na = arrv;
+                var nfp2: usize = 1;
+                if (psi != usize_max()) {
+                    // 结构体数组形参 `[N]S`：元素占 nfp2 个槽，共拷 na*nfp2 个 dword。
+                    // 枚举元素数组显式拒绝（枚举值跨函数按打包字走，槽布局不同）。
+                    if (*(ctx + FE_CTX_ENUMS + psi) != 0) {
+                        err = true;
+                        break;
+                    }
+                    nfp2 = *(ctx + FE_CTX_ST_NF + psi);
+                }
+                let ntot = na * nfp2;
+                // 槽预算：[rbp+disp8] 只能寻址 slot 0..15，越界会静默写错位置 → 显式拒绝
+                if (ntot == 0 or base + ntot > 16) {
+                    err = true;
+                    break;
+                }
+                * (ctx + FE_CTX_SLOT) = base + ntot;
+                * (ctx + FE_CTX_VKIND + pidx) = if (psi != usize_max()) {
+                    psi
+                } else {
+                    usize_max()
+                };
                 * (ctx + FE_CTX_VBASE + pidx) = base;
                 * (ctx + FE_CTX_ARR + pidx) = na;
                 var ak: usize = 0;
-                while (ak < na) {
+                while (ak < ntot) {
                     *(code + c) = 0x8b; // mov eax,[reg-8*ak]
                     if (pidx == 0) {
                         *(code + (c + 1)) = 0x47;
@@ -3428,6 +3495,10 @@ const FE_CTX_ENUMS: usize = 256;
 /// [12] 每个符号是否是 `[]u8` 切片形参（1 = 是）。只有元素宽度为 1 字节的切片才允许
 /// `write_str` 按字节写出；`[]i32` 等仍显式报错（猜测宽度会生成错误代码）。
 const FE_CTX_U8SL: usize = 264;
+/// [12] 每个符号的"切片元素结构体下标 + 1"（0 = 元素不是结构体）。
+/// 结构体数组的元素类型下标直接放在 FE_CTX_VKIND（0..7 与标量共用），而切片只有
+/// ptr/len 两槽、没有地方放元素类型，所以单独用这块。
+const FE_CTX_ELEM: usize = 276;
 /// VKIND 取值：切片（ptr 在 VBASE 槽、len 在 VBASE+1 槽）
 const FE_VK_SLICE: usize = 254;
 /// VKIND 取值：字符串字面量值（ptr 在 VBASE 槽、len 在 VBASE+1 槽，ptr 指向 .rodata）
@@ -3607,6 +3678,10 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
                 if (*pos < @len(src)) {
                     *pos += 1;
                 }
+            }
+            // 字段之间允许逗号：`struct P { x: i32, y: i32 }`（空格分隔也照旧支持）
+            if (*pos < @len(src) and ce_peek(src, *pos) == 44) {
+                *pos += 1;
             }
             if (nf < FE_MAX_FIELDS) {
                 *(ctx + FE_CTX_FLD_OFF + si * FE_MAX_FIELDS + nf) = fo;
@@ -4772,11 +4847,26 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             }
             let alen6 = *(ctx + FE_CTX_ARR + asym6);
             let abase6 = *(ctx + FE_CTX_VBASE + asym6);
+            // 元素类型：结构体数组的元素占 nfe6 个槽（循环变量按值拷 nfe6 个字段）
+            let avk6 = *(ctx + FE_CTX_VKIND + asym6);
+            var nfe6: usize = 1;
+            if (avk6 == FE_VK_ENUMV) {
+                *err = true; // 枚举元素数组不支持
+                return c;
+            }
+            if (avk6 != usize_max()) {
+                nfe6 = *(ctx + FE_CTX_ST_NF + avk6);
+            }
             // 分配：元素槽（绑定 NAME）+ 索引槽
             let elem6 = *(ctx + FE_CTX_SLOT);
-            * (ctx + FE_CTX_SLOT) = elem6 + 1;
+            * (ctx + FE_CTX_SLOT) = elem6 + nfe6;
             let ind6 = *(ctx + FE_CTX_SLOT);
             * (ctx + FE_CTX_SLOT) = ind6 + 1;
+            // 槽预算：[rbp+disp8] 只能寻址 slot 0..15，越界显式拒绝
+            if (elem6 + nfe6 > 16 or ind6 > 15) {
+                *err = true;
+                return c;
+            }
             if (*ns >= FE_MAX_SYMS) {
                 *err = true;
                 return c;
@@ -4784,7 +4874,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             let nidx6 = *ns;
             * (so + nidx6) = no6;
             * (sl + nidx6) = nl6;
-            * (ctx + FE_CTX_VKIND + nidx6) = usize_max();
+            * (ctx + FE_CTX_VKIND + nidx6) = avk6;
             * (ctx + FE_CTX_VBASE + nidx6) = elem6;
             * (ctx + FE_CTX_ARR + nidx6) = 0;
             * ns += 1;
@@ -4809,7 +4899,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * (code + (c + 1)) = 0x8d; // jge
             put32le(code, c + 2, 0);
             c += 6;
-            // 元素 = arr[索引]：rcx = -idx; rdx = &slot[abase]; eax = [rdx+rcx*8]
+            // 元素 = arr[索引]：rcx = -idx*元素槽数 ; rdx = &slot[abase] ; 逐字段拷进元素槽
             * (code + c) = 0x8b; // mov eax,[rbp-idx]
             * (code + (c + 1)) = 0x45;
             * (code + (c + 2)) = (0 - ((ind6 + 1) * 8)) as u8;
@@ -4818,6 +4908,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * (code + (c + 1)) = 0x63;
             * (code + (c + 2)) = 0xc8;
             c += 3;
+            if (nfe6 != 1) {
+                *(code + c) = 0x48; // imul rcx,rcx,nfe6
+                * (code + (c + 1)) = 0x6b;
+                * (code + (c + 2)) = 0xc9;
+                * (code + (c + 3)) = nfe6 as u8;
+                c += 4;
+            }
             * (code + c) = 0x48; // neg rcx
             * (code + (c + 1)) = 0xf7;
             * (code + (c + 2)) = 0xd9;
@@ -4827,14 +4924,25 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * (code + (c + 2)) = 0x95;
             put32le(code, c + 3, (0 - ((abase6 + 1) * 8)) as u32);
             c += 7;
-            * (code + c) = 0x8b; // mov eax,[rdx+rcx*8]
-            * (code + (c + 1)) = 0x04;
-            * (code + (c + 2)) = 0xca;
-            c += 3;
-            * (code + c) = 0x89; // mov [rbp-elem],eax
-            * (code + (c + 1)) = 0x45;
-            * (code + (c + 2)) = (0 - ((elem6 + 1) * 8)) as u8;
-            c += 3;
+            var fj6: usize = 0;
+            while (fj6 < nfe6) {
+                if (fj6 > 0) {
+                    *(code + c) = 0x48; // lea rcx,[rcx-1]（下一个字段：向低地址走一格）
+                    * (code + (c + 1)) = 0x8d;
+                    * (code + (c + 2)) = 0x49;
+                    * (code + (c + 3)) = 0xff;
+                    c += 4;
+                }
+                * (code + c) = 0x8b; // mov eax,[rdx+rcx*8]
+                * (code + (c + 1)) = 0x04;
+                * (code + (c + 2)) = 0xca;
+                c += 3;
+                * (code + c) = 0x89; // mov [rbp-elem],eax
+                * (code + (c + 1)) = 0x45;
+                * (code + (c + 2)) = (0 - ((elem6 + fj6 + 1) * 8)) as u8;
+                c += 3;
+                fj6 += 1;
+            }
             // 循环体
             c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
                 cto, ctl, nc, depth + 1, done, rj, nrj, data, ctx);
@@ -5258,6 +5366,17 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                     * (ctx + FE_CTX_VKIND + nidx7) = FE_VK_SLICE;
                                     * (ctx + FE_CTX_VBASE + nidx7) = pslot7;
                                     * (ctx + FE_CTX_ARR + nidx7) = 0;
+                                    // 结构体元素数组的切片：记下元素类型下标（+1），
+                                    // 供 `sl[i].f` 按下标算元素步长
+                                    let avk7 = *(ctx + FE_CTX_VKIND + asym7);
+                                    * (ctx + FE_CTX_ELEM + nidx7) = 0;
+                                    if (avk7 != usize_max()) {
+                                        if (avk7 == FE_VK_ENUMV) {
+                                            *err = true; // 枚举元素数组切片不支持
+                                            return c;
+                                        }
+                                        * (ctx + FE_CTX_ELEM + nidx7) = avk7 + 1;
+                                    }
                                     * ns += 1;
                                     // lea rax,[rbp-8*(abase+1)] → 48 8d 85 disp32
                                     * (code + c) = 0x48;
@@ -5292,6 +5411,19 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = save7;
         }
         // let NAME = [N]T{ e0, e1, ... } ;  （数组字面量）
+        //
+        // 结构体元素数组（M3 新增）：`[N]S{ S{ f: e, ... }, ... }`。元素占 ST_NF[S] 个槽，
+        // 元素 k 的字段 j 落在帧槽 base + k*ST_NF[S] + j（结构体数组变量 VKIND = S 的下标、
+        // ARR = N；标量数组 VKIND = usize_max()、ARR = N，元素 1 槽）。配套支持：
+        //   `ps[i].f` 读（fe_primary 数组下标分支）、`ps[i].f = v` 写（下面的数组元素赋值分支）、
+        //   `@len(ps)`、`for p in ps { … }`（循环变量按值拷 ST_NF 个字段）、
+        //   `f(ps)` → `[N]S` 按值形参、`f(ps[0..])` / `let sl = ps[0..]` → `[]S` 切片。
+        // 显式拒绝（*err = true，宁可报错也不生成错代码）：
+        //   * 枚举元素数组 `[N]E{…}`（枚举值跨函数按打包字传递，槽布局不同）；
+        //   * 槽预算越界：结构体数组整块必须落在 [rbp+disp8] 能寻址的 slot 0..15
+        //     （base + N*ST_NF > 16 即拒绝；也正是不重叠槽、不写出 rbp 的保证）；
+        //   * 元素不是同类型结构体字面量、元素个数与 `[N]` 不一致；
+        //   * 结构体值整体当标量读：`ps[i]` 不带 `.字段`、`ps.f`（漏写下标）、返回/整体拷贝数组。
         if (kw_at(src, *pos, "let")) {
             let save4 = *pos;
             * pos += 3;
@@ -5317,12 +5449,109 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     ce_skip_ws(src, pos);
                     if (got_n and ce_peek(src, *pos) == 93) {
                         *pos += 1;
-                        // 跳过元素类型
+                        // 取元素类型名（`[N]S` 且 S 为结构体 → 结构体数组字面量）
                         ce_skip_ws(src, pos);
+                        let teo4 = *pos;
                         * pos = sx_scan_ident(src, *pos);
+                        let tel4 = *pos - teo4;
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 123 and n4 > 0 and n4 <= 16) {
-                            *pos += 1;
+                            let esi4 = fe_ctx_find_struct(ctx, src, teo4, tel4);
+                            if (esi4 != usize_max()) {
+                                // `[N]S{ S{ f: e, ... }, ... }`：元素占 nfp4 个槽，
+                                // 元素 k 的字段 j 落在槽 base4s + k*nfp4 + j。
+                                // 枚举元素数组显式拒绝（枚举值按打包字跨函数走，槽布局不同）。
+                                if (*(ctx + FE_CTX_ENUMS + esi4) != 0) {
+                                    *err = true;
+                                    return c;
+                                }
+                                let nfp4 = *(ctx + FE_CTX_ST_NF + esi4);
+                                let base4s = *(ctx + FE_CTX_SLOT);
+                                // 槽预算：[rbp+disp8] 只能寻址 slot 0..15，越界会静默写错位置
+                                if (nfp4 == 0 or base4s + n4 * nfp4 > 16) {
+                                    *err = true;
+                                    return c;
+                                }
+                                * (ctx + FE_CTX_SLOT) = base4s + n4 * nfp4;
+                                if (*ns >= FE_MAX_SYMS) {
+                                    *err = true;
+                                    return c;
+                                }
+                                let idx4s = *ns;
+                                * (so + idx4s) = vo4;
+                                * (sl + idx4s) = vl4;
+                                * (ctx + FE_CTX_VKIND + idx4s) = esi4;
+                                * (ctx + FE_CTX_VBASE + idx4s) = base4s;
+                                * (ctx + FE_CTX_ARR + idx4s) = n4;
+                                * ns += 1;
+                                * pos += 1; // `{`
+                                var k4s: usize = 0;
+                                while (not *err) {
+                                    ce_skip_ws(src, pos);
+                                    if (ce_peek(src, *pos) == 125) {
+                                        *pos += 1;
+                                        break;
+                                    }
+                                    // 元素必须是同类型的结构体字面量 `S { f: e, ... }`
+                                    let eo4 = *pos;
+                                    * pos = sx_scan_ident(src, *pos);
+                                    let el4 = *pos - eo4;
+                                    if (el4 == 0 or k4s >= n4 or fe_ctx_find_struct(ctx, src,
+                                        eo4, el4) != esi4) {
+                                        *err = true;
+                                        return c;
+                                    }
+                                    ce_skip_ws(src, pos);
+                                    if (ce_peek(src, *pos) != 123) {
+                                        *err = true;
+                                        return c;
+                                    }
+                                    * pos += 1;
+                                    while (not *err) {
+                                        ce_skip_ws(src, pos);
+                                        if (ce_peek(src, *pos) == 125) {
+                                            *pos += 1;
+                                            break;
+                                        }
+                                        let fo4 = *pos;
+                                        * pos = sx_scan_ident(src, *pos);
+                                        let fl4 = *pos - fo4;
+                                        let fi4 = fe_ctx_find_field(ctx, esi4, src, fo4, fl4);
+                                        ce_skip_ws(src, pos);
+                                        if (fl4 == 0 or fi4 == usize_max() or ce_peek(src, *pos)
+                                            != 58) {
+                                            *err = true;
+                                            return c;
+                                        }
+                                        * pos += 1;
+                                        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off,
+                                            f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                        if (*err) {
+                                            return c;
+                                        }
+                                        c = cg_store_slot(code, c, base4s + k4s * nfp4 + fi4);
+                                        ce_skip_ws(src, pos);
+                                        if (ce_peek(src, *pos) == 44) {
+                                            *pos += 1;
+                                        }
+                                    }
+                                    k4s += 1;
+                                    ce_skip_ws(src, pos);
+                                    if (ce_peek(src, *pos) == 44) {
+                                        *pos += 1;
+                                    }
+                                }
+                                if (k4s != n4) {
+                                    *err = true; // 元素个数与 `[N]` 不一致
+                                    return c;
+                                }
+                                ce_skip_ws(src, pos);
+                                if (ce_peek(src, *pos) == 59) {
+                                    *pos += 1;
+                                }
+                                continue;
+                            }
+                            * pos += 1;
                             let base4 = *(ctx + FE_CTX_SLOT);
                             * (ctx + FE_CTX_SLOT) = base4 + n4;
                             if (*ns >= FE_MAX_SYMS) {
@@ -5376,7 +5605,17 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             if (vl5 > 0 and ce_peek(src, *pos) == 91) {
                 let sym5 = fe_sym_find(so, sl, *ns, src, vo5, vl5);
                 if (sym5 != usize_max() and *(ctx + FE_CTX_ARR + sym5) > 0) {
-                    *pos += 1;
+                    // 元素类型：结构体数组的元素占 nfe5 个槽，赋值必须带 `.字段`
+                    let svk5 = *(ctx + FE_CTX_VKIND + sym5);
+                    var nfe5: usize = 1;
+                    if (svk5 == FE_VK_ENUMV) {
+                        *err = true; // 枚举元素数组不支持
+                        return c;
+                    }
+                    if (svk5 != usize_max()) {
+                        nfe5 = *(ctx + FE_CTX_ST_NF + svk5);
+                    }
+                    * pos += 1;
                     // 值先算，压栈保存
                     let c_save = c;
                     // 先跳过索引求值位置：先求索引再求值会破坏顺序，这里采用"值优先"：
@@ -5389,49 +5628,79 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         *pos = save5;
                     } else {
                         ce_skip_ws(src, &mut ipos);
+                        var has_eq5 = false;
+                        var foe5: usize = 0;
                         if (ce_peek(src, ipos) == 93) {
                             ipos += 1;
                             ce_skip_ws(src, &mut ipos);
-                            if (ce_peek(src, ipos) == 61) {
-                                ipos += 1;
-                                // 索引 → rcx（取负）
-                                * (code + c) = 0x48; // movsxd rcx,eax
-                                * (code + (c + 1)) = 0x63;
-                                * (code + (c + 2)) = 0xc8;
-                                c += 3;
-                                * (code + c) = 0x50; // push rax（占位无用，保持对齐简单）
-                                c += 1;
-                                * (code + c) = 0x48; // neg rcx
-                                * (code + (c + 1)) = 0xf7;
-                                * (code + (c + 2)) = 0xd9;
-                                c += 3;
-                                // lea rdx,[rbp-8*(base+1)]
-                                let bdisp = 0 - (((*(ctx + FE_CTX_VBASE + sym5)) + 1) * 8);
-                                * (code + c) = 0x48;
-                                * (code + (c + 1)) = 0x8d;
-                                * (code + (c + 2)) = 0x95;
-                                put32le(code, c + 3, bdisp as u32);
-                                c += 7;
-                                * (code + c) = 0x58; // pop rax（与上面的 push 配对，丢弃）
-                                c += 1;
-                                // 求值 → eax
-                                c = fe_expr(code, c, src, &mut ipos, err, so, sl, ns, f_off,
-                                    f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
-                                if (*err) {
-                                    return c;
+                            if (svk5 != usize_max()) {
+                                // 结构体元素：只支持 `NAME[<idx>].<字段> = <expr>`
+                                if (ce_peek(src, ipos) == 46) {
+                                    ipos += 1;
+                                    ce_skip_ws(src, &mut ipos);
+                                    let fo5 = ipos;
+                                    ipos = sx_scan_ident(src, ipos);
+                                    let fi5 = fe_ctx_find_field(ctx, svk5, src, fo5, ipos - fo5);
+                                    if (fi5 != usize_max()) {
+                                        foe5 = fi5;
+                                        ce_skip_ws(src, &mut ipos);
+                                        has_eq5 = ce_peek(src, ipos) == 61;
+                                    }
                                 }
-                                // mov [rdx+rcx*8], eax
-                                * (code + c) = 0x89;
-                                * (code + (c + 1)) = 0x04;
-                                * (code + (c + 2)) = 0xca;
-                                c += 3;
-                                * pos = ipos;
-                                ce_skip_ws(src, pos);
-                                if (ce_peek(src, *pos) == 59) {
-                                    *pos += 1;
-                                }
-                                continue;
+                            } else {
+                                has_eq5 = ce_peek(src, ipos) == 61;
                             }
+                        }
+                        if (has_eq5) {
+                            ipos += 1;
+                            // 索引 → rcx（按元素槽数缩放）→ 取负；元素字段地址 → rdx
+                            * (code + c) = 0x48; // movsxd rcx,eax
+                            * (code + (c + 1)) = 0x63;
+                            * (code + (c + 2)) = 0xc8;
+                            c += 3;
+                            if (nfe5 != 1) {
+                                *(code + c) = 0x48; // imul rcx,rcx,nfe5
+                                * (code + (c + 1)) = 0x6b;
+                                * (code + (c + 2)) = 0xc9;
+                                * (code + (c + 3)) = nfe5 as u8;
+                                c += 4;
+                            }
+                            * (code + c) = 0x48; // neg rcx
+                            * (code + (c + 1)) = 0xf7;
+                            * (code + (c + 2)) = 0xd9;
+                            c += 3;
+                            // lea rdx,[rbp-8*(base+1+字段号)]
+                            let bdisp = 0 - (((*(ctx + FE_CTX_VBASE + sym5)) + foe5 + 1) * 8);
+                            * (code + c) = 0x48;
+                            * (code + (c + 1)) = 0x8d;
+                            * (code + (c + 2)) = 0x95;
+                            put32le(code, c + 3, bdisp as u32);
+                            c += 7;
+                            * (code + c) = 0x48; // lea rdx,[rdx+rcx*8]
+                            * (code + (c + 1)) = 0x8d;
+                            * (code + (c + 2)) = 0x14;
+                            * (code + (c + 3)) = 0xca;
+                            c += 4;
+                            // 目标地址入栈：值表达式可能用到 rcx/rdx（乘法、比较、除法、调用）
+                            * (code + c) = 0x52; // push rdx
+                            c += 1;
+                            // 求值 → eax
+                            c = fe_expr(code, c, src, &mut ipos, err, so, sl, ns, f_off, f_len,
+                                f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                            if (*err) {
+                                return c;
+                            }
+                            * (code + c) = 0x5a; // pop rdx
+                            c += 1;
+                            * (code + c) = 0x89; // mov [rdx],eax
+                            * (code + (c + 1)) = 0x02;
+                            c += 2;
+                            * pos = ipos;
+                            ce_skip_ws(src, pos);
+                            if (ce_peek(src, *pos) == 59) {
+                                *pos += 1;
+                            }
+                            continue;
                         }
                         // 不是赋值：回退（数组读由 fe_primary 处理）
                         c = c_save;
@@ -6555,6 +6824,31 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) == 93) {
                 *pos += 1;
+            } else {
+                *err = true;
+                return csl;
+            }
+            // 结构体元素切片 `[]S`：元素跨 ST_NF 个 8 字节槽，必须再取一个字段
+            let elem1 = *(ctx + FE_CTX_ELEM + sym);
+            var nf1: usize = 1;
+            var fo1: usize = 0;
+            if (elem1 > 0) {
+                nf1 = *(ctx + FE_CTX_ST_NF + (elem1 - 1));
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) != 46) {
+                    *err = true; // 整个结构体元素放不进 eax：显式拒绝
+                    return csl;
+                }
+                * pos += 1;
+                ce_skip_ws(src, pos);
+                let fo1o = *pos;
+                * pos = sx_scan_ident(src, *pos);
+                let fi1 = fe_ctx_find_field(ctx, elem1 - 1, src, fo1o, *pos - fo1o);
+                if (fi1 == usize_max()) {
+                    *err = true;
+                    return csl;
+                }
+                fo1 = fi1;
             }
             * (code + csl) = 0x48; // mov rdx,[rbp-ptr]
             * (code + (csl + 1)) = 0x8b;
@@ -6565,39 +6859,96 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             * (code + (csl + 1)) = 0x63;
             * (code + (csl + 2)) = 0xc8;
             csl += 3;
+            if (nf1 != 1) {
+                *(code + csl) = 0x48; // imul rcx,rcx,nf1（元素步长 → 槽数）
+                * (code + (csl + 1)) = 0x6b;
+                * (code + (csl + 2)) = 0xc9;
+                * (code + (csl + 3)) = nf1 as u8;
+                csl += 4;
+            }
             * (code + csl) = 0x48; // neg rcx
             * (code + (csl + 1)) = 0xf7;
             * (code + (csl + 2)) = 0xd9;
             csl += 3;
+            if (nf1 != 1) {
+                *(code + csl) = 0x48; // lea rdx,[rdx+rcx*8]
+                * (code + (csl + 1)) = 0x8d;
+                * (code + (csl + 2)) = 0x14;
+                * (code + (csl + 3)) = 0xca;
+                csl += 4;
+                * (code + csl) = 0x8b; // mov eax,[rdx-8*字段号]
+                * (code + (csl + 1)) = 0x42;
+                * (code + (csl + 2)) = (0 - (fo1 * 8)) as u8;
+                csl += 3;
+                return csl;
+            }
             * (code + csl) = 0x8b; // mov eax,[rdx+rcx*8]
             * (code + (csl + 1)) = 0x04;
             * (code + (csl + 2)) = 0xca;
             csl += 3;
             return csl;
         }
-        // 数组下标读取 `NAME[<idx>]`
+        // 数组下标读取 `NAME[<idx>]`（结构体数组必须再取 `.字段`）
         let arrlen = *(ctx + FE_CTX_ARR + sym);
         if (arrlen > 0 and pk2 < @len(src) and src[pk2] == 91) {
-            *pos = pk2 + 1;
+            let vkb = *(ctx + FE_CTX_VKIND + sym);
+            var nfb: usize = 1;
+            var fob: usize = 0;
+            if (vkb != usize_max()) {
+                if (vkb == FE_VK_ENUMV) {
+                    *err = true; // 枚举元素数组不支持
+                    return c0;
+                }
+                nfb = *(ctx + FE_CTX_ST_NF + vkb);
+            }
+            * pos = pk2 + 1;
             var c2 = fe_expr(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
                 nf, cs, cto, ctl, nc, ctx);
             if (*err) {
                 return c2;
             }
             ce_skip_ws(src, pos);
-            if (ce_peek(src, *pos) == 93) {
-                *pos += 1;
+            if (ce_peek(src, *pos) != 93) {
+                *err = true;
+                return c2;
             }
-            // movsxd rcx,eax ; neg rcx ; lea rdx,[rbp-disp] ; mov eax,[rdx+rcx*8]
+            * pos += 1;
+            if (vkb != usize_max()) {
+                // 元素是结构体值：取一个字段（整个结构体放不进 eax，缺 `.字段` 显式拒绝）
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) != 46) {
+                    *err = true;
+                    return c2;
+                }
+                * pos += 1;
+                ce_skip_ws(src, pos);
+                let fbo = *pos;
+                * pos = sx_scan_ident(src, *pos);
+                let fib = fe_ctx_find_field(ctx, vkb, src, fbo, *pos - fbo);
+                if (fib == usize_max()) {
+                    *err = true;
+                    return c2;
+                }
+                fob = fib;
+            }
+            // movsxd rcx,eax ; [imul rcx,rcx,元素槽数] ; neg rcx ;
+            // lea rdx,[rbp-(元素基址+字段偏移)] ; mov eax,[rdx+rcx*8]
             * (code + c2) = 0x48;
             * (code + (c2 + 1)) = 0x63;
             * (code + (c2 + 2)) = 0xc8;
             c2 += 3;
+            if (nfb != 1) {
+                *(code + c2) = 0x48;
+                * (code + (c2 + 1)) = 0x6b;
+                * (code + (c2 + 2)) = 0xc9;
+                * (code + (c2 + 3)) = nfb as u8;
+                c2 += 4;
+            }
             * (code + c2) = 0x48;
             * (code + (c2 + 1)) = 0xf7;
             * (code + (c2 + 2)) = 0xd9;
             c2 += 3;
-            let bd = 0 - ((slot + 1) * 8);
+            let bd = 0 - ((slot + fob + 1) * 8);
             * (code + c2) = 0x48;
             * (code + (c2 + 1)) = 0x8d;
             * (code + (c2 + 2)) = 0x95;
@@ -6611,8 +6962,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         }
         if (pk2 < @len(src) and src[pk2] == 46) {
             let vkind = *(ctx + FE_CTX_VKIND + sym);
-            if (vkind == usize_max() or vkind == FE_VK_ENUMV) {
-                *err = true;
+            if (vkind == usize_max() or vkind == FE_VK_ENUMV or arrlen > 0) {
+                *err = true; // 数组不是结构体值：`arr.f`（未写下标）显式拒绝
                 return c0;
             }
             var fq = pk2 + 1;
@@ -6629,6 +6980,10 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             }
             slot = slot + fi2;
             * pos = fafter;
+        }
+        if (arrlen > 0) {
+            *err = true; // 数组整体不能当标量值读取（必须带下标）
+            return c0;
         }
         let disp: u8 = (0 - ((slot + 1) * 8)) as u8;
         * (code + c0) = 0x8b;

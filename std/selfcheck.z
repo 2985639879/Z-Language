@@ -60,12 +60,17 @@ fn sc_name_at(base: *mut u8, t: selflex.Tok) -> str {
     return selflex.substr_ptr(base, t.off, t.off + t.len);
 }
 
+/// token 缓冲区**每个 token 的字节数**：`selflex.Tok` = 5 × usize = 40 字节（x86_64，
+/// 实测 `(@as(usize,&tok[1]) - @as(usize,&tok[0]))` = 40）。早先按 32 字节/Tok 分配，
+/// token 密度高的文件（如整行 `;;;…`：n ≈ 源码长度）会写穿这 8/40 的差额 → 段错误。
+const SC_TOK_BYTES: usize = 40;
+
 /// `import a.b [as c]` 必须紧跟 `;`；`fn <name>` 的重复名报 E0201。
 /// 返回诊断条数。
 pub fn scan(alloc_size: usize, src: str) -> usize {
     var src_local = src;
     let base = (&mut src_local[0]) as *mut u8;
-    var toks_raw = @alloc(alloc_size * 32) catch |e| {
+    var toks_raw = @alloc(alloc_size * SC_TOK_BYTES) catch |e| {
         return 0;
     };
     let toks: *mut selflex.Tok = toks_raw as *mut selflex.Tok;
@@ -74,7 +79,7 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     var count: usize = 0;
     // --- 顶层：import 结尾必须 `;`；fn 名重复 → E0201
     var names_raw = @alloc(4096 * 16) catch |e| {
-        @free(toks_raw, alloc_size * 32);
+        @free(toks_raw, alloc_size * SC_TOK_BYTES);
         return 0;
     };
     let names: *mut str = names_raw as *mut str;
@@ -154,7 +159,7 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     // --- 未知符号：`ident(` 且 ident 未声明
     var all_names_raw = @alloc(8192 * 16) catch |e| {
         @free(names_raw, 4096 * 16);
-        @free(toks_raw, alloc_size * 32);
+        @free(toks_raw, alloc_size * SC_TOK_BYTES);
         return count;
     };
     let all_names: *mut str = all_names_raw as *mut str;
@@ -168,12 +173,12 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     @free(names_raw, 4096 * 16);
     // --- 不可变赋值：`let` 名被赋值 → E0301
     var lets_raw = @alloc(4096 * 16) catch |e| {
-        @free(toks_raw, alloc_size * 32);
+        @free(toks_raw, alloc_size * SC_TOK_BYTES);
         return count;
     };
     var vars_raw = @alloc(4096 * 16) catch |e| {
         @free(lets_raw, 4096 * 16);
-        @free(toks_raw, alloc_size * 32);
+        @free(toks_raw, alloc_size * SC_TOK_BYTES);
         return count;
     };
     let lets: *mut str = lets_raw as *mut str;
@@ -192,7 +197,7 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_typed_mismatch(toks, n, base);
     // --- 泛型函数作为值
     var generics_raw = @alloc(256 * 16) catch |e| {
-        @free(toks_raw, alloc_size * 32);
+        @free(toks_raw, alloc_size * SC_TOK_BYTES);
         return count;
     };
     let generics: *mut str = generics_raw as *mut str;
@@ -216,6 +221,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     // --- comptime 常量求值：数组下标越界 / 不支持的字符串字面量
     count += sc_scan_comptime_const_index(toks, n, base);
     count += sc_scan_comptime_strlit(toks, n);
+    // --- comptime 本地数组下标写入（越界 / 写不可变数组）
+    count += sc_scan_comptime_array_assign(toks, n, base);
     // --- 类型实参个数 / 泛型深度
     count += sc_scan_type_arg_count(toks, n, base);
     // --- dyn 不可 dyn / 非失败函数里的失败 spawn
@@ -246,12 +253,12 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     // --- 可空值当作算术操作数（仅同文件、无 import）
     if (sc_has_import(toks, n) == false) {
         var nf_raw = @alloc(256 * 16) catch |e| {
-            @free(toks_raw, alloc_size * 32);
+            @free(toks_raw, alloc_size * SC_TOK_BYTES);
             return count;
         };
         var nv_raw = @alloc(512 * 16) catch |e| {
             @free(nf_raw, 256 * 16);
-            @free(toks_raw, alloc_size * 32);
+            @free(toks_raw, alloc_size * SC_TOK_BYTES);
             return count;
         };
         let nfns: *mut str = nf_raw as *mut str;
@@ -269,7 +276,7 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     // --- 未处理的可失败调用（仅同文件、无 import）
     if (sc_has_import(toks, n) == false) {
         var fb_raw = @alloc(256 * 16) catch |e| {
-            @free(toks_raw, alloc_size * 32);
+            @free(toks_raw, alloc_size * SC_TOK_BYTES);
             return count;
         };
         let fb: *mut str = fb_raw as *mut str;
@@ -291,7 +298,7 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_unknown_field(toks, n, base);
     // --- 函数体内：非 block-like 语句必须以 `;` 结束（下一行前），否则在下一个 token 上报 E0104
     count += sc_scan_bodies(toks, n);
-    @free(toks_raw, alloc_size * 32);
+    @free(toks_raw, alloc_size * SC_TOK_BYTES);
     return count;
 }
 
@@ -4078,7 +4085,8 @@ fn sc_scan_xmod_nullable_value(toks: *mut selflex.Tok, n: usize, src_base: *mut 
         *(marks + z) = 0;
         z += 1;
     }
-    sc_fn_scope_ids(toks, n, scopes);
+    // scopes 是 `buf` 里 `n` 个 usize 的堆区（`total` 已按 `n * 16` 预留），容量即 n
+    sc_fn_scope_ids(toks, n, scopes, n);
     // ① 可空声明的位点：`let|var x = <别名>.<表内函数>(…)`
     var ndecl: usize = 0;
     var i: usize = 0;
@@ -6369,12 +6377,17 @@ fn sc_scan_inference_failures(toks: *mut selflex.Tok, n: usize, src_base: *mut u
 
 fn sc_scan_borrow_conflicts(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
     var count: usize = 0;
-    // 预算每个 token 的花括号深度
-    var depth_at = sc_zero_syms();
-    let p_d = (&mut depth_at[0]) as *mut usize;
+    // 预算每个 token 的花括号深度。**必须能下标 0..n**：早先用 `sc_zero_syms()` 的
+    // 512 栈槽（循环还加了 `di < SC_MAX_SYMS` 截断），但后面按 token 下标读 `p_d + j`
+    // 直到 n-1，越界读会越过栈顶映射区 → 段错误。改按 n 分配在堆上、全量填充。
+    let depth_bytes = sc_arr_bytes(n);
+    var depth_raw = @alloc(depth_bytes) catch |e| {
+        return 0;
+    };
+    let p_d = depth_raw as *mut usize;
     var cur: usize = 0;
     var di: usize = 0;
-    while (di < n and di < SC_MAX_SYMS) {
+    while (di < n) {
         let td = sc_tk(toks, di);
         if (td.tag == selflex.tag_id("r_brace")) {
             if (cur > 0) {
@@ -6526,6 +6539,7 @@ fn sc_scan_borrow_conflicts(toks: *mut selflex.Tok, n: usize, src_base: *mut u8)
         }
         i += 1;
     }
+    @free(depth_raw, depth_bytes);
     return count;
 }
 
@@ -6761,12 +6775,16 @@ fn sc_scan_catch_swallow(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) ->
 
 fn sc_scan_concurrency(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
     var count: usize = 0;
-    // 花括号深度
-    var depth_at = sc_zero_syms();
-    let p_d = (&mut depth_at[0]) as *mut usize;
+    // 花括号深度：同 sc_scan_borrow_conflicts，按 token 数 n 分配（512 栈槽不够，
+    // 后面按 token 下标读到 n-1，越界读会冲出栈映射区）。
+    let depth_bytes = sc_arr_bytes(n);
+    var depth_raw = @alloc(depth_bytes) catch |e| {
+        return 0;
+    };
+    let p_d = depth_raw as *mut usize;
     var cur: usize = 0;
     var di: usize = 0;
-    while (di < n and di < SC_MAX_SYMS) {
+    while (di < n) {
         let td = sc_tk(toks, di);
         if (td.tag == selflex.tag_id("r_brace")) {
             if (cur > 0) {
@@ -6781,6 +6799,7 @@ fn sc_scan_concurrency(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> u
     }
     // 可失败函数名（用于 E0712）
     var fb_raw = @alloc(256 * 16) catch |e| {
+        @free(depth_raw, depth_bytes);
         return 0;
     };
     let fb: *mut str = fb_raw as *mut str;
@@ -6861,6 +6880,7 @@ fn sc_scan_concurrency(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> u
         i += 1;
     }
     @free(fb_raw, 256 * 16);
+    @free(depth_raw, depth_bytes);
     return count;
 }
 
@@ -8200,11 +8220,389 @@ fn sc_scan_comptime_strlit(toks: *mut selflex.Tok, n: usize) -> usize {
 }
 
 // ---------------------------------------------------------------------------
+// C-2y：E0512 编译期**本地数组下标写入**（`comptime { var t = [0,0,0,0]; t[9] = 1; }`）
+//   · `var` 本地数组按常量下标越界写 → "comptime array index out of bounds"
+//   · 通过 `let`（不可变）本地数组写 → "cannot assign into an immutable comptime local"
+//
+// 判据（**极窄**，任何一环未知即沉默）：
+//   ① 只看 `comptime { … }` 块的**直接层**；块内嵌套 `{}` 里出现过同名 ident → 该名字不跟踪
+//      （嵌套块可能改掉数组长度，模拟不了就别猜）；
+//   ② 只跟踪 `let|var NAME[: [N]T] = [<常量整数元素…>];`（元素个数、可写性都已知）；
+//   ③ 下标必须是现有求值器（sc_cev_expr）能算出的常量；
+//   ④ 参考实现在块内**首个出错语句**处中止（同块后面不再报），故每个块最多报一条，
+//      且只有"肯定出错"的直接层写入才报——不是常量下标 / 名字没跟踪 → 整块沉默。
+// 报告位置与参考一致：报在**被写数组名**那个 token 的 line/col。
+// ---------------------------------------------------------------------------
+
+const SC_MAX_ARRS: usize = 128;
+/// `sc_arrw_find` 的"没找到/重名"哨兵（< SC_CE_MAX，不会与真实下标冲突）。
+const SC_ARR_NONE: usize = 1099511627775;
+
+/// 名字（`src_base` 的 `off/len`）是否在 taint（嵌套块里出现过）表内。
+fn sc_arrw_tainted(src_base: *mut u8, toff: *mut usize, tlen: *mut usize, nt: usize, off: usize,
+    len: usize) -> bool {
+    var k: usize = 0;
+    while (k < nt) {
+        if (*(tlen + k) == len and blk_eq(src_base, *(toff + k), off, len)) {
+            return true;
+        }
+        k += 1;
+    }
+    return false;
+}
+
+/// 数组表里唯一命中 → 表内下标；重名/未命中 → `SC_ARR_NONE`。
+fn sc_arrw_find(src_base: *mut u8, aoff: *mut usize, alen: *mut usize, na: usize, off: usize,
+    len: usize) -> usize {
+    if (len == 0) {
+        return SC_ARR_NONE;
+    }
+    var hits: usize = 0;
+    var at: usize = SC_ARR_NONE;
+    var k: usize = 0;
+    while (k < na) {
+        if (*(alen + k) == len and blk_eq(src_base, *(aoff + k), off, len)) {
+            hits += 1;
+            at = k;
+        }
+        k += 1;
+    }
+    if (hits != 1) {
+        return SC_ARR_NONE;
+    }
+    return at;
+}
+
+/// 唯一命中且**长度仍有效**（`cnt > 0`）→ 元素个数 + 可写性。重名/已失效 → false（沉默）。
+fn sc_arrw_lookup(src_base: *mut u8, aoff: *mut usize, alen: *mut usize, acnt: *mut usize, amut:
+    *mut usize, na: usize, off: usize, len: usize, out_cnt: *mut usize, out_mut: *mut usize) -> bool {
+    let k = sc_arrw_find(src_base, aoff, alen, na, off, len);
+    if (k == SC_ARR_NONE) {
+        return false;
+    }
+    if (*(acnt + k) == 0) {
+        return false;
+    }
+    * out_cnt = *(acnt + k);
+    * out_mut = *(amut + k);
+    return true;
+}
+
+/// `at`（`let`/`var`）处尝试登记本地数组 `NAME[: [N]T] = [ … ];`，返回新表长。
+/// 形态不完整 / 元素不是常量整数 / 显式长度与元素数不符 / 名字被 taint → 不登记。
+fn sc_arrw_try_bind(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, at: usize, coff: *mut usize,
+    clen: *mut usize, cval: *mut usize, nc: usize, aoff: *mut usize, alen: *mut usize, acnt: *mut usize,
+    amut: *mut usize, np0: usize, cap: usize, toff: *mut usize, tlen: *mut usize, nt: usize) -> usize {
+    var np = np0;
+    if (np0 >= cap) {
+        return np;
+    }
+    var mutv: usize = 0;
+    if (sc_tk(toks, at).tag == selflex.tag_id("kw_var")) {
+        mutv = 1;
+    }
+    let k = sc_code_from(toks, n, at + 1);
+    if (k >= n or sc_tk(toks, k).tag != selflex.tag_id("ident")) {
+        return np;
+    }
+    let nm = sc_tk(toks, k);
+    var c = sc_code_from(toks, n, k + 1);
+    var declared: usize = 0;
+    var has_decl = false;
+    if (c < n and sc_tk(toks, c).tag == selflex.tag_id("colon")) {
+        let ty = sc_code_from(toks, n, c + 1);
+        if (ty >= n) {
+            return np;
+        }
+        if (sc_tk(toks, ty).tag == selflex.tag_id("l_bracket")) {
+            let nk = sc_code_from(toks, n, ty + 1);
+            let rk = sc_code_from(toks, n, nk + 1);
+            if (nk < n and rk < n and sc_tk(toks, nk).tag == selflex.tag_id("int_lit") and sc_tk(
+                toks, rk).tag == selflex.tag_id("r_bracket")) {
+                if (sc_dec_val(src_base, sc_tk(toks, nk), (&mut declared) as *mut usize)) {
+                    has_decl = true;
+                }
+            }
+        }
+        // 类型注解之后找到同层的 `=`（类型里可能带 `[`/`(`）
+        var p2 = ty;
+        var dep: usize = 0;
+        while (p2 < n) {
+            let tp = sc_tk(toks, p2);
+            if (tp.tag == selflex.tag_id("l_paren") or tp.tag == selflex.tag_id("l_bracket")) {
+                dep += 1;
+            } else if (tp.tag == selflex.tag_id("r_paren") or tp.tag == selflex.tag_id(
+                "r_bracket")) {
+                if (dep > 0) {
+                    dep -= 1;
+                }
+            } else if (dep == 0 and tp.tag == selflex.tag_id("eq")) {
+                break;
+            } else if (dep == 0 and (tp.tag == selflex.tag_id("semicolon") or tp.tag == selflex.
+                tag_id("l_brace") or tp.tag == selflex.tag_id("r_brace"))) {
+                return np;
+            }
+            p2 += 1;
+        }
+        c = p2;
+    }
+    if (c >= n or sc_tk(toks, c).tag != selflex.tag_id("eq")) {
+        return np;
+    }
+    let tl = sc_code_from(toks, n, c + 1);
+    if (tl >= n or sc_tk(toks, tl).tag != selflex.tag_id("l_bracket")) {
+        return np;
+    }
+    var end: usize = 0;
+    var elems: usize = 0;
+    if (not sc_arrlit_len(toks, n, src_base, tl, coff, clen, cval, nc, (&mut end) as *mut usize, (
+        &mut elems) as *mut usize)) {
+        return np;
+    }
+    if (has_decl and declared != elems) {
+        return np;
+    }
+    let semi = sc_code_from(toks, n, end);
+    if (semi >= n or sc_tk(toks, semi).tag != selflex.tag_id("semicolon")) {
+        return np;
+    }
+    if (sc_arrw_tainted(src_base, toff, tlen, nt, nm.off, nm.len)) {
+        return np;
+    }
+    * (aoff + np) = nm.off;
+    * (alen + np) = nm.len;
+    * (acnt + np) = elems;
+    * (amut + np) = mutv;
+    return np + 1;
+}
+
+fn sc_scan_comptime_array_assign(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var count: usize = 0;
+    if (n == 0) {
+        return 0;
+    }
+    let cap = SC_MAX_ARRS;
+    var cbuf_raw = @alloc(cap * 8 * 3) catch |e| {
+        return 0;
+    };
+    let cbuf = cbuf_raw as *mut usize;
+    let coff = cbuf;
+    let clen = cbuf + cap;
+    let cval = cbuf + cap * 2;
+    var nc = sc_collect_int_consts(toks, n, src_base, coff, clen, cval, cap);
+    var abuf_raw = @alloc(cap * 8 * 4) catch |e| {
+        @free(cbuf_raw, cap * 8 * 3);
+        return 0;
+    };
+    let abuf = abuf_raw as *mut usize;
+    let aoff = abuf;
+    let alen = abuf + cap;
+    let acnt = abuf + cap * 2;
+    let amut = abuf + cap * 3;
+    var tbuf_raw = @alloc(cap * 8 * 2) catch |e| {
+        @free(abuf_raw, cap * 8 * 4);
+        @free(cbuf_raw, cap * 8 * 3);
+        return 0;
+    };
+    let tbuf = tbuf_raw as *mut usize;
+    let toff = tbuf;
+    let tlen = tbuf + cap;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag != selflex.tag_id("kw_comptime")) {
+            i += 1;
+            continue;
+        }
+        let b = sc_code_from(toks, n, i + 1);
+        if (b >= n or sc_tk(toks, b).tag != selflex.tag_id("l_brace")) {
+            i += 1;
+            continue;
+        }
+        var d: usize = 1;
+        var e = b + 1;
+        while (e < n and d > 0) {
+            let te = sc_tk(toks, e);
+            if (te.tag == selflex.tag_id("l_brace")) {
+                d += 1;
+            } else if (te.tag == selflex.tag_id("r_brace")) {
+                d -= 1;
+            }
+            e += 1;
+        }
+        let bend = e;
+        // 预扫：块内**嵌套层**（`{}` 深度 > 1）出现的 ident 名一律 taint
+        var nt: usize = 0;
+        var okblk = true;
+        var bdp: usize = 1;
+        var jp = b + 1;
+        while (jp < bend) {
+            let tp2 = sc_tk(toks, jp);
+            if (tp2.tag == selflex.tag_id("l_brace")) {
+                bdp += 1;
+            } else if (tp2.tag == selflex.tag_id("r_brace")) {
+                if (bdp > 0) {
+                    bdp -= 1;
+                }
+            } else if (bdp > 1 and tp2.tag == selflex.tag_id("ident")) {
+                if (nt >= cap) {
+                    okblk = false;
+                } else {
+                    *(toff + nt) = tp2.off;
+                    * (tlen + nt) = tp2.len;
+                    nt += 1;
+                }
+            }
+            jp += 1;
+        }
+        if (okblk) {
+            var na: usize = 0;
+            var stop = false;
+            var bd: usize = 1;
+            var j = b + 1;
+            while (j < bend and not stop) {
+                let tj = sc_tk(toks, j);
+                if (tj.tag == selflex.tag_id("l_brace")) {
+                    bd += 1;
+                    j += 1;
+                    continue;
+                }
+                if (tj.tag == selflex.tag_id("r_brace")) {
+                    if (bd > 0) {
+                        bd -= 1;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if (bd == 1 and (tj.tag == selflex.tag_id("kw_let") or tj.tag == selflex.tag_id(
+                    "kw_var"))) {
+                    nc = sc_ct_try_bind(toks, n, src_base, j, coff, clen, cval, nc, cap);
+                    na = sc_arrw_try_bind(toks, n, src_base, j, coff, clen, cval, nc, aoff, alen,
+                        acnt, amut, na, cap, toff, tlen, nt);
+                    j += 1;
+                    continue;
+                }
+                if (tj.tag == selflex.tag_id("ident")) {
+                    let lb = sc_code_from(toks, n, j + 1);
+                    if (lb < n and sc_tk(toks, lb).tag == selflex.tag_id("l_bracket")) {
+                        // `NAME [ <常量> ] ( . field )* …`
+                        var iv: usize = 0;
+                        var p = lb + 1;
+                        var okev = sc_cev_expr(toks, n, src_base, (&mut p) as *mut usize, coff,
+                            clen, cval, nc, (&mut iv) as *mut usize);
+                        var q = p;
+                        if (okev) {
+                            q = sc_code_from(toks, n, p);
+                            if (q >= n or sc_tk(toks, q).tag != selflex.tag_id("r_bracket")) {
+                                okev = false;
+                            } else {
+                                q = sc_code_from(toks, n, q + 1);
+                            }
+                        }
+                        var chain = okev;
+                        while (chain and q < n and sc_tk(toks, q).tag == selflex.tag_id("dot")) {
+                            let fld = sc_code_from(toks, n, q + 1);
+                            if (fld < n and sc_tk(toks, fld).tag == selflex.tag_id("ident")) {
+                                q = sc_code_from(toks, n, fld + 1);
+                            } else {
+                                chain = false;
+                            }
+                        }
+                        var is_write = false;
+                        if (chain and q < n and sc_tk(toks, q).tag == selflex.tag_id("eq")) {
+                            let prev = sc_code_prev(toks, j, b);
+                            if (prev == b or (prev > b and sc_tk(toks, prev).tag == selflex.
+                                tag_id("semicolon"))) {
+                                is_write = true;
+                            }
+                        }
+                        var cnt: usize = 0;
+                        var mu: usize = 0;
+                        if (is_write) {
+                            if (not sc_arrw_lookup(src_base, aoff, alen, acnt, amut, na, tj.off,
+                                tj.len, (&mut cnt) as *mut usize, (&mut mu) as *mut usize)) {
+                                // 名字没跟踪（或长度已失效）：可能出错，判不了 → 整块沉默
+                                stop = true;
+                            } else if (mu == 0 or iv >= cnt) {
+                                // 不可变数组写入 / 常量下标越界：必错。只有直接层才报
+                                // （嵌套层可能没被执行，参考实现不一定报）
+                                if (bd == 1) {
+                                    sc_report("E0512", tj.line, tj.col);
+                                    count += 1;
+                                }
+                                stop = true;
+                            }
+                        } else if (okev) {
+                            // 读：确定越界也不报（不在本规则范围），但要阻止后面把
+                            // 参考实现已经中止的那一条当成本块的错误报出来
+                            var hitr = false;
+                            if (sc_arrw_lookup(src_base, aoff, alen, acnt, amut, na, tj.off, tj.
+                                len, (&mut cnt) as *mut usize, (&mut mu) as *mut usize)) {
+                                hitr = true;
+                            }
+                            if (hitr and iv >= cnt) {
+                                stop = true;
+                            }
+                        }
+                    } else if (lb < n and sc_tk(toks, lb).tag == selflex.tag_id("eq") and bd ==
+                        1) {
+                        // `NAME = <rhs>`：普通重绑定 → 长度跟着变，跟不上就失效
+                        let prev = sc_code_prev(toks, j, b);
+                        if (prev == b or (prev > b and sc_tk(toks, prev).tag == selflex.tag_id(
+                            "semicolon"))) {
+                            let kk = sc_arrw_find(src_base, aoff, alen, na, tj.off, tj.len);
+                            if (kk != SC_ARR_NONE) {
+                                let tl2 = sc_code_from(toks, n, lb + 1);
+                                var end2: usize = 0;
+                                var elems2: usize = 0;
+                                if (tl2 < n and sc_tk(toks, tl2).tag == selflex.tag_id(
+                                    "l_bracket") and sc_arrlit_len(toks, n, src_base, tl2, coff,
+                                    clen, cval, nc, (&mut end2) as *mut usize, (&mut elems2) as *mut usize)) {
+                                    *(acnt + kk) = elems2;
+                                } else {
+                                    *(acnt + kk) = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+                j += 1;
+            }
+        }
+        i = bend;
+    }
+    @free(tbuf_raw, cap * 8 * 2);
+    @free(abuf_raw, cap * 8 * 4);
+    @free(cbuf_raw, cap * 8 * 3);
+    return count;
+}
+
+// ---------------------------------------------------------------------------
 // 作用域基础设施：每个 token 归属到**最内层 `fn`**（顶层 fn 序号，从 1 开始；0 = 不在任何 fn 内）
 // 这是 E0302（移动后使用）等"同名变量跨函数混淆"问题的前置条件。
 // ---------------------------------------------------------------------------
 
-fn sc_fn_scope_ids(toks: *mut selflex.Tok, n: usize, out: *mut usize) -> usize {
+/// "每 token 一个 usize" 的数组字节数（至少 8，避免 `@alloc(0)`）。
+fn sc_arr_bytes(n: usize) -> usize {
+    if (n == 0) {
+        return 8;
+    }
+    return n * 8;
+}
+
+/// 把前 `n` 个 usize 槽清零。
+fn sc_zero_arr(out: *mut usize, n: usize) -> void {
+    var k: usize = 0;
+    while (k < n) {
+        *(out + k) = 0;
+        k += 1;
+    }
+}
+
+/// `cap` 必须是 `out` 字节容量 / 8；越界部分**不写**（早先没有 cap 参数，
+/// 调用方传 `sc_zero_syms()` 的 `[512]usize` 栈数组、而本函数按 token 数 `n` 写，
+/// `n > 512` 时直接把调用方栈帧写穿——这就是 selfcheck 在真实语料上段错误的根因）。
+fn sc_fn_scope_ids(toks: *mut selflex.Tok, n: usize, out: *mut usize, cap: usize) -> usize {
     var cur: usize = 0;
     var depth: usize = 0;
     var next_id: usize = 0;
@@ -8223,7 +8621,9 @@ fn sc_fn_scope_ids(toks: *mut selflex.Tok, n: usize, out: *mut usize) -> usize {
             next_id += 1;
             cur = next_id;
         }
-        * (out + i) = cur;
+        if (i < cap) {
+            *(out + i) = cur;
+        }
         if (t.tag == selflex.tag_id("l_brace")) {
             depth += 1;
         }
@@ -8240,9 +8640,15 @@ fn sc_fn_scope_ids(toks: *mut selflex.Tok, n: usize, out: *mut usize) -> usize {
 // ---------------------------------------------------------------------------
 
 fn sc_scan_use_after_move2(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
-    var scopes = sc_zero_syms();
-    let ps = (&mut scopes[0]) as *mut usize;
-    sc_fn_scope_ids(toks, n, ps);
+    // 作用域数组按 **token 数** n 定长（不是 512 栈槽）：`sc_zero_syms()` 只有 512 个槽，
+    // 而这里要下标 0..n（真实语料 n 上万），写穿栈帧就是段错误根因。见 sc_fn_scope_ids。
+    let scope_bytes = sc_arr_bytes(n);
+    var scope_raw = @alloc(scope_bytes) catch |e| {
+        return 0;
+    };
+    let ps = scope_raw as *mut usize;
+    sc_zero_arr(ps, n);
+    sc_fn_scope_ids(toks, n, ps, n);
     // class 名
     var clo = sc_zero_syms();
     var cll = sc_zero_syms();
@@ -8264,6 +8670,7 @@ fn sc_scan_use_after_move2(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) 
         i += 1;
     }
     if (ncl == 0) {
+        @free(scope_raw, scope_bytes);
         return 0;
     }
     var count: usize = 0;
@@ -8357,6 +8764,7 @@ fn sc_scan_use_after_move2(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) 
         }
         i += 1;
     }
+    @free(scope_raw, scope_bytes);
     return count;
 }
 
@@ -8380,9 +8788,14 @@ fn sc_name_in_list2(lo: *mut usize, ll: *mut usize, cnt: usize, src_base: *mut u
 // ---------------------------------------------------------------------------
 
 fn sc_scan_nonsend_spawn(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
-    var scopes = sc_zero_syms();
-    let ps = (&mut scopes[0]) as *mut usize;
-    sc_fn_scope_ids(toks, n, ps);
+    // 同 sc_scan_use_after_move2：作用域数组必须能容纳下标 0..n，512 栈槽会写穿栈帧。
+    let scope_bytes = sc_arr_bytes(n);
+    var scope_raw = @alloc(scope_bytes) catch |e| {
+        return 0;
+    };
+    let ps = scope_raw as *mut usize;
+    sc_zero_arr(ps, n);
+    sc_fn_scope_ids(toks, n, ps, n);
     // 不可 Send 的 class 名表
     var bo = sc_zero_syms();
     var bl = sc_zero_syms();
@@ -8521,6 +8934,7 @@ fn sc_scan_nonsend_spawn(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) ->
         }
         i += 1;
     }
+    @free(scope_raw, scope_bytes);
     return count;
 }
 
@@ -8674,9 +9088,8 @@ fn sc_scan_errorset_propagation(toks: *mut selflex.Tok, n: usize, src_base: *mut
     if (nf == 0) {
         return 0;
     }
-    var scopes = sc_zero_syms();
-    let ps = (&mut scopes[0]) as *mut usize;
-    sc_fn_scope_ids(toks, n, ps);
+    // 早先这里建了一张"每个 token 所属 fn"的作用域表（`sc_zero_syms()` 512 槽），
+    // 但本规则从不读它 —— 纯属写穿栈帧（n 上万时必段错误），已删除。
     var count: usize = 0;
     var i: usize = 0;
     while (i < n) {

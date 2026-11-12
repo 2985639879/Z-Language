@@ -206,7 +206,7 @@ fi
 if "$Z" build selfhost/diag.z -o "$TMP/zdiag" >"$TMP/diagbuild.log" 2>&1; then
     ok "build selfhost/diag.z (Z-written diagnostic scanner)"
     # 覆盖地板：至少 23 个负向文件能报出**与参考一致**的诊断（只增不减）
-    COVERAGE_FLOOR=74
+    COVERAGE_FLOOR=76
     dfail=""
     dcount=0
     dhit=0
@@ -740,6 +740,36 @@ if [ -x "$TMP/zcalc" ]; then
         w_ok=0; echo "  []i32 write_str was accepted (should be rejected)"
     fi
     [ "$w_ok" = "1" ] && ok "write_str on []u8 parameter works; []i32 parameter still explicitly rejected" || bad "write_str param" "see above"
+fi
+
+# 28) 结构体元素数组：[N]P 字面量、ps[i].f 读写、for p in ps、[]P 切片形参
+if [ -x "$TMP/zcalc" ]; then
+    sa_ok=1
+    run_sa() {
+        rm -f "$TMP/sa.bin"
+        if ! "$TMP/zcalc" "$TMP/sa.bin" "$1" >/dev/null 2>&1; then sa_ok=0; echo "  struct-array case: compile failed"; return; fi
+        chmod +x "$TMP/sa.bin" 2>/dev/null || true
+        "$TMP/sa.bin" >/dev/null 2>&1
+        [ "$?" = "$2" ] || { sa_ok=0; echo "  struct-array case want $2"; }
+    }
+    run_sa 'struct P { x: i32, y: i32 } fn main() -> i32 { let ps = [3]P{ P { x: 1, y: 2 }, P { x: 3, y: 4 }, P { x: 5, y: 6 } }; let i = 1; ps[i].x = 30; return ps[0].x + ps[i].x + ps[2].y; }' 37
+    [ "$sa_ok" = "1" ] && run_sa 'struct P { x: i32, y: i32 } fn main() -> i32 { let ps = [4]P{ P { x: 1, y: 2 }, P { x: 3, y: 4 }, P { x: 5, y: 6 }, P { x: 7, y: 8 } }; let s = 0; for p in ps { s = s + p.x + p.y; } return s; }' 36
+    [ "$sa_ok" = "1" ] && run_sa 'struct P { x: i32, y: i32 } fn ssum(ps: []P) -> i32 { let i = 0; let s = 0; while (i < @len(ps)) { s = s + ps[i].x; i = i + 1; } return s; } fn main() -> i32 { let ps = [3]P{ P { x: 1, y: 0 }, P { x: 3, y: 0 }, P { x: 5, y: 0 } }; return ssum(ps[0..]); }' 9
+    [ "$sa_ok" = "1" ] && ok "struct arrays: [N]P literal, ps[i].f read+write, for p in ps, []P slice param" || bad "struct arrays" "see above"
+fi
+
+# 29) 诊断扫描器**永不崩溃**：全仓 .z 文件逐个跑，必须 rc=0
+if [ -x "$TMP/zdiag" ]; then
+    crash=0; crashf=""
+    for cf in $(find "$ROOT" -name '*.z' -not -path '*/.toolchain/*' -not -path '*/.cache/*' -not -path '*/zig-out/*' 2>/dev/null); do
+        "$TMP/zdiag" "$cf" >/dev/null 2>&1
+        if [ $? -ne 0 ]; then crash=$((crash+1)); crashf="$cf"; fi
+    done
+    if [ "$crash" = "0" ]; then
+        ok "diagnostic scanner never crashes on any .z file in the repository (rc=0 for all)"
+    else
+        bad "scanner crash" "$crash file(s), e.g. $crashf"
+    fi
 fi
 
 echo
