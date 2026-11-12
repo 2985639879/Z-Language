@@ -1,0 +1,18 @@
+module main;
+
+// 参考实现版：结构体元素数组 [N]P 字面量 + 循环内 ps[i].f 读改写
+// （(1*2+2)+(3*2+4)+(5*2+6) = 4+10+16 = 30），与 Z 后端交叉验证。
+struct P {
+    x: i32
+    y: i32
+}
+
+fn main() -> i32 {
+    var ps = [3]P{ P { x: 1, y: 2 }, P { x: 3, y: 4 }, P { x: 5, y: 6 } };
+    var i: usize = 0;
+    while (i < 3) {
+        ps[i].x = ps[i].x * 2 + ps[i].y;
+        i = i + 1;
+    }
+    return ps[0].x + ps[1].x + ps[2].x;
+}

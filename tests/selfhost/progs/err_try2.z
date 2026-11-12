@@ -1,0 +1,43 @@
+module main;
+
+// 参考实现版：错误穿过**两层 try 传播**进入 catch，catch 里按载荷贪出 41 → 82，
+// 成功路径 outer(true) 走 mid(3+1)+1 = 5。与 Z 后端交叉验证。
+// 钉住：error 集声明 + try 链 + catch |e| + match 载荷变体。
+error Code {
+    bad: i32
+    worse
+}
+
+fn inner(ok: bool) -> Code!i32 {
+    if (ok) {
+        return 3;
+    }
+    return error.bad(41);
+}
+
+fn mid(ok: bool) -> Code!i32 {
+    let v = try inner(ok);
+    return v + 1;
+}
+
+fn outer(ok: bool) -> Code!i32 {
+    let v = try mid(ok);
+    return v + 1;
+}
+
+fn main() -> i32 {
+    let good = outer(true) catch |e| {
+        return 1;
+    };
+    let bad = outer(false) catch |e| {
+        return match e {
+            .bad(v) => {
+                v * 2
+            }
+            .worse => {
+                9
+            }
+        };
+    };
+    return good + bad;
+}

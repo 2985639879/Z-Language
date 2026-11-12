@@ -1,0 +1,19 @@
+module main;
+
+// 参考实现版：切片形参 + **内联切片实参**（sum(a[0..]) + sum(b[0..]) = 15 + 30 = 45），
+// 与 Z 后端交叉验证。钉住：[]T 形参、a[0..] 直接作实参（不经过一个中间 let 切片）。
+fn sum(xs: []i32) -> i32 {
+    var i: usize = 0;
+    var s: i32 = 0;
+    while (i < @len(xs)) {
+        s = s + xs[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let a = [5]i32{ 1, 2, 3, 4, 5 };
+    let b = [2]i32{ 10, 20 };
+    return sum(a[0..]) + sum(b[0..]);
+}

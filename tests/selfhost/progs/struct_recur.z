@@ -1,0 +1,28 @@
+module main;
+
+// 参考实现版：**递归 + 结构体**（结构体按值传入、按值返回；递归函数本身返回标量）。
+// step 每层按值收/回 Acc；go 递归 4 层后返回 s+k = 20+5 = 25。与 Z 后端交叉验证。
+// 钉住：结构体形参的实参搬运 + 结构体返回的 sret 在"非递归 helper"里，递归帧里再传结构体值。
+// 注：递归函数**同时**有结构体形参和结构体返回会被 Z 后端拒绝（见 run.sh ALGOS 上方的缺口说明）。
+struct Acc {
+    s: i32
+    k: i32
+}
+
+fn step(acc: Acc, n: i32) -> Acc {
+    let q = Acc { s: acc.s + n * acc.k, k: acc.k + 1 };
+    return q;
+}
+
+fn go(n: i32, acc: Acc) -> i32 {
+    if (n <= 0) {
+        return acc.s + acc.k;
+    }
+    let nx = step(acc, n);
+    return go(n - 1, nx);
+}
+
+fn main() -> i32 {
+    let z = Acc { s: 0, k: 1 };
+    return go(4, z);
+}

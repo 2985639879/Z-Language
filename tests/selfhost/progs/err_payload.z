@@ -1,0 +1,37 @@
+module main;
+
+// 参考实现版：载荷错误 .bad(v) 绑定 + 成功路径 + 无载荷变体 .worse 共存
+// （one(3)=6，one(0)=7+30=37，one(-1)=2 → 45），与 Z 后端交叉验证。
+// 钉住：catch |e| 里 match e { .bad(v) => ... .worse => ... }，且同一函数三条路径都走到。
+error Code {
+    bad: i32
+    worse
+}
+
+fn f(n: i32) -> Code!i32 {
+    if (n > 0) {
+        return n * 2;
+    }
+    if (n == 0) {
+        return error.bad(7);
+    }
+    return error.worse;
+}
+
+fn one(n: i32) -> i32 {
+    let v = f(n) catch |e| {
+        return match e {
+            .bad(x) => {
+                x + 30
+            }
+            .worse => {
+                2
+            }
+        };
+    };
+    return v;
+}
+
+fn main() -> i32 {
+    return one(3) + one(0) + one(-1);
+}

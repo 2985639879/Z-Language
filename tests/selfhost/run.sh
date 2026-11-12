@@ -446,11 +446,14 @@ fi
 
 # 15) 阶段 D1-7：Z 后端与**参考实现**在同一算法程序上结果一致
 #     同一算法分别用 `./z build`（参考实现）与 Z 后端（selfhost/calc.z）编译，退出码必须相同。
+#     表里 `name|zprog` 的 name 对应 tests/selfhost/progs/<name>.z（参考实现版，真实语法 + 注释），
+#     zprog 是给 Z 后端的一行版本；两者语义必须相同，退出码逐条比对。
+#     `#` 开头的行是注释（说明该条目钉住哪项后端能力），循环会跳过。
 if [ -x "$TMP/zcalc" ]; then
     afail=""
     acount=0
     while IFS='|' read -r name zprog; do
-        [ -z "$name" ] && continue
+        case "$name" in ''|'#'*) continue ;; esac
         acount=$((acount+1))
         ref_rc="?"
         if "$Z" build "tests/selfhost/progs/$name.z" -o "$TMP/ref-$name" >/dev/null 2>&1; then
@@ -487,6 +490,41 @@ slice_sum|fn sum(xs: []i32) -> i32 { let i = 0; let s = 0; while (i < @len(xs)) 
 match_sum|fn cls(n: i32) -> i32 { match n { 0 => { return 10; } 1 => { return 20; } else => { return 30; } } } fn main() -> i32 { return cls(0) + cls(1) + cls(9); }
 match_bool|fn bl(b: i32) -> i32 { match b { true => { return 7; } false => { return 0; } } } fn main() -> i32 { return bl(1) + bl(0); }
 match_enum|enum Color { red green blue } fn lbl(c: i32) -> i32 { match c { .red => { return 10; } .green => { return 20; } else => { return 30; } } } fn main() -> i32 { let a = .red; let b = .green; let d = .blue; return lbl(a) + lbl(b) + lbl(d); }
+# --- 扩充（20 → 30）：覆盖后端近期的切片 / 结构体值 / 结构体数组 / 载荷枚举 / 错误处理能力 ---
+#   每条都必须在**两个**编译器上都通过；后端拒绝的形状不进表（缺口见本段末尾的 NOTE 与报告）。
+# slice_inline：[]i32 形参 + **内联切片实参** a[0..]（不经过中间切片变量），两个不同数组相加 → 45
+slice_inline|fn sum(xs: []i32) -> i32 { let i = 0; let s = 0; while (i < @len(xs)) { s = s + xs[i]; i = i + 1; } return s; } fn main() -> i32 { let a = [5]i32{ 1, 2, 3, 4, 5 }; let b = [2]i32{ 10, 20 }; return sum(a[0..]) + sum(b[0..]); }
+# struct_pass_ret：结构体**按值传入 + 按值返回**，返回值再按值传入（sret 目标与实参槽复用）→ 86
+struct_pass_ret|struct P { x: i32  y: i32 } fn shift(p: P, d: i32) -> P { let q = P { x: p.x + d, y: p.y + d }; return q; } fn main() -> i32 { let a = P { x: 1, y: 2 }; let b = shift(a, 10); let c = shift(b, 20); return b.x + b.y + c.x + c.y; }
+# struct_array_rw：[N]P 字面量 + 循环内 ps[i].f 读改写（元素寻址 × 元素宽度）→ 30
+struct_array_rw|struct P { x: i32  y: i32 } fn main() -> i32 { let ps = [3]P{ P { x: 1, y: 2 }, P { x: 3, y: 4 }, P { x: 5, y: 6 } }; let i = 0; while (i < 3) { ps[i].x = ps[i].x * 2 + ps[i].y; i = i + 1; } return ps[0].x + ps[1].x + ps[2].x; }
+# struct_array_iter：for p in ps（迭代元素是结构体，绑定后读两个字段）→ 110
+struct_array_iter|struct P { x: i32  y: i32 } fn main() -> i32 { let ps = [4]P{ P { x: 1, y: 10 }, P { x: 2, y: 20 }, P { x: 3, y: 30 }, P { x: 4, y: 40 } }; let s = 0; for p in ps { s = s + p.x + p.y; } return s; }
+# enum_payload_loop：带载荷枚举在循环里构造 .number(i*10)，match 绑定载荷 n；同枚举的无载荷变体 .add 共存 → 164
+enum_payload_loop|enum Op { add number(i32) } fn ev(op: i32) -> i32 { match op { .add => { return 100; } .number(n) => { return n + 1; } } } fn main() -> i32 { let s = 0; let i = 0; while (i < 4) { let o = .number(i * 10); s = s + ev(o); i = i + 1; } let a = .add; return s + ev(a); }
+# err_try2：错误穿过**两层 try**（inner → mid → outer）涌进 catch，载荷 41*2 保留到底 → 82
+err_try2|error Code { bad: i32  worse } fn inner(ok: bool) -> Code!i32 { if (ok) { return 3; } return error.bad(41); } fn mid(ok: bool) -> Code!i32 { let v = try inner(ok); return v + 1; } fn outer(ok: bool) -> Code!i32 { let v = try mid(ok); return v + 1; } fn main() -> i32 { let good = outer(true) catch |e| { return 1; }; let bad = outer(false) catch |e| { match e { .bad(v) => { return v * 2; } .worse => { return 9; } } }; return good + bad; }
+# err_payload：同一函数三条路径（成功 / .bad(v) 带载荷 / .worse 无载荷）+ catch |e| 里 match e 绑定 payload → 45
+err_payload|error Code { bad: i32  worse } fn f(n: i32) -> Code!i32 { if (n > 0) { return n * 2; } if (n == 0) { return error.bad(7); } return error.worse; } fn one(n: i32) -> i32 { let v = f(n) catch |e| { match e { .bad(x) => { return x + 30; } .worse => { return 2; } } }; return v; } fn main() -> i32 { return one(3) + one(0) + one(-1); }
+# struct_recur：递归 + 结构体（递归帧里传结构体按值，helper 结构体进/出）→ 25
+struct_recur|struct Acc { s: i32  k: i32 } fn step(acc: Acc, n: i32) -> Acc { let q = Acc { s: acc.s + n * acc.k, k: acc.k + 1 }; return q; } fn go(n: i32, acc: Acc) -> i32 { if (n <= 0) { return acc.s + acc.k; } let nx = step(acc, n); return go(n - 1, nx); } fn main() -> i32 { let z = Acc { s: 0, k: 1 }; return go(4, z); }
+# str_len：str 局部值 + @len（按 UTF-8 字节计，"中文" = 6；参考实现无 write_str，故只比退出码）→ 20
+str_len|fn main() -> i32 { let s = "hello"; let t = "abc\n"; let u = "中文"; let total = @len(s) + @len(t) + @len(u); total = total + @len(s); return total; }
+# integration_flow：集成 —— []Item 切片形参 + [N]Item 结构体数组 + 载荷枚举 match + Bad!i32 catch 载荷匹配 → 141
+integration_flow|error Bad { empty: i32 } struct Item { id: i32  qty: i32 } enum Res { none big(i32) } fn total(items: []Item) -> i32 { let i = 0; let s = 0; while (i < @len(items)) { s = s + items[i].qty; i = i + 1; } return s; } fn classify(id: i32, qty: i32) -> Res { if (qty > 2) { return .big(id); } return .none; } fn score(items: []Item) -> Bad!i32 { let t = total(items); if (t == 0) { return error.empty(t); } let i = 0; let s = t; while (i < @len(items)) { let id = items[i].id; let q = items[i].qty; let r = classify(id, q); match r { .big(a) => { s = s + a * 10; } .none => { s = s + 1; } } i = i + 1; } return s; } fn one(items: []Item) -> i32 { let v = score(items) catch |e| { match e { .empty(x) => { return x + 90; } } }; return v; } fn main() -> i32 { let items = [3]Item{ Item { id: 1, qty: 5 }, Item { id: 2, qty: 1 }, Item { id: 3, qty: 4 } }; let blank = [1]Item{ Item { id: 9, qty: 0 } }; return one(items[0..]) + one(blank[0..]); }
+# NOTE 本表**没有**覆盖、且后端目前会拒绝/算错的形状（均可复现：参考实现正常构建并给出退出码，
+#      后端 `selfhost/calc.z` 拒绝。括号里是参考实现的退出码）：
+#   (a) `x as i64` 等 as 强制转换 —— 后端 `calc: bad expression`（参考 5）；
+#   (b) 直接对字符串字面量取长度 `@len("xy")` —— 后端 `calc: bad expression`（先 let 绑定则可用；参考 2）；
+#   (c) 结构体数组**整元素**作值：`let e = ps[1];`、`f(ps[1])` —— 后端 `calc: bad expression`
+#       （只有 `ps[i].f` 字段投影可用）（参考 7 / 3）；
+#   (d) 切片形参元素的字段直接作实参：`f(ps[i].x)` —— 后端 `calc: bad expression`
+#       （先 `let x = ps[i].x;` 再传则可用）（参考 3）；
+#   (e) `for x in <切片>`（形参或局部切片）—— 后端只支持 for-in 定长数组（参考 6）；
+#   (f) 递归函数**同时**有结构体形参和结构体返回 —— 后端 `calc: bad expression`（参考 10）；
+#   (g) `match f(...) { .big(a) => { 赋值语句; } ... }`（直接匹配调用结果 + 非 return 的臂）——
+#       后端能编译但**静默算错**（臂里的赋值丢失/载荷读成 0；参考 9，后端 0）。
+#       必须先 `let r = f(...); match r {...}`——integration_flow 就是这么写的。
 ALGOS
     if [ -z "$afail" ]; then
         ok "Z backend agrees with the reference compiler on $acount algorithm programs"

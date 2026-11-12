@@ -1,0 +1,22 @@
+module main;
+
+// 参考实现版：结构体数组 + `for p in ps`（11+22+33+44 = 110），与 Z 后端交叉验证。
+// 钉住：for-in 迭代元素类型为结构体时，绑定变量 p 能读多个字段。
+struct P {
+    x: i32
+    y: i32
+}
+
+fn main() -> i32 {
+    let ps = [4]P{
+        P { x: 1, y: 10 },
+        P { x: 2, y: 20 },
+        P { x: 3, y: 30 },
+        P { x: 4, y: 40 }
+    };
+    var s: i32 = 0;
+    for p in ps {
+        s = s + p.x + p.y;
+    }
+    return s;
+}

@@ -1,0 +1,20 @@
+module main;
+
+// 参考实现版：结构体**按值传入 + 按值返回**（shift(P{1,2},10) = {11,12}，再 shift(...,20) = {31,32}；
+// 23 + 63 = 86），与 Z 后端交叉验证。钉住：P 形参、-> P 返回、返回值再次参与字段读。
+struct P {
+    x: i32
+    y: i32
+}
+
+fn shift(p: P, d: i32) -> P {
+    let q = P { x: p.x + d, y: p.y + d };
+    return q;
+}
+
+fn main() -> i32 {
+    let a = P { x: 1, y: 2 };
+    let b = shift(a, 10);
+    let c = shift(b, 20);
+    return b.x + b.y + c.x + c.y;
+}

@@ -2838,8 +2838,9 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         FE_CTX_FN_F + FE_MAX_FNS or FE_CTX_E_PM + 1 > FE_CTX_DATA_LEN or FE_CTX_NPATCH !=
         FE_CTX_DATA_LEN + 1 or FE_CTX_PATCH_SITES != FE_CTX_NPATCH + 1 or FE_CTX_PATCH_DATA !=
         FE_CTX_PATCH_SITES + FE_MAX_PATCHES or FE_CTX_PSRET != FE_CTX_PATCH_DATA + FE_MAX_PATCHES or
-        FE_CTX_PSREG != FE_CTX_PSRET + 1 or FE_CTX_CALLSRET != FE_CTX_PSREG + 1 or FE_CTX_CALLSRET +
-        FE_MAX_CALLS != FE_CTX_SIZE) {
+        FE_CTX_PSREG != FE_CTX_PSRET + 1 or FE_CTX_CALLSRET != FE_CTX_PSREG + 1 or FE_CTX_FN_V !=
+        FE_CTX_CALLSRET + FE_MAX_CALLS or FE_CTX_RETV != FE_CTX_FN_V + FE_MAX_FNS or FE_CTX_SIZE !=
+        FE_CTX_RETV + 1) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -3056,11 +3057,18 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         ce_skip_ws(src, &mut pos);
         // `-> Type`：结构体返回类型用于 sret；枚举返回类型走"打包字"（不进 sret）。
         // 错误处理：`-> Set!T` / `-> !T` 是可失败函数 —— 值在 eax、错误 tag 在 edx
-        // （0 = 成功）。**可失败结构体返回（`Set!struct` / `!struct`）也支持**，见下面
-        // 的"双通道 ABI"注释；`Set!void` / `Set!enum` 仍显式拒绝。
+        // （0 = 成功）。三种返回形态的 ABI：
+        //   * `Set!struct` / `!struct`：值走 sret（指针在 r8）、tag 在 edx（双通道 ABI，
+        //     见下面的序言注释）；
+        //   * `Set!enum` / `!enum`：值 = 打包字在 rax（高 32 = 枚举变体序号、低 32 = 载荷），
+        //     tag 仍走 edx —— 两个寄存器通道互不冲突，调用点把 rax 拆进两槽；
+        //   * `Set!void` / `!void`（以及 `-> void`）：没有值。调用点只有**语句形态**
+        //     （`try f();` / `f() catch |e| { … };`），函数体里裸 `return;` 合法
+        //     （FE_CTX_RETV）；给 void 结果绑定名字一律拒绝（参考实现 E0202）。
         var ret_si: usize = usize_max();
         var ret_ty: usize = usize_max();
         var fn_fall = false;
+        var ret_void = false;
         * (ctx + FE_CTX_FALL) = 0;
         // 每函数重置：sret 指针槽（可失败结构体返回时由序言填）/ 尾表达式结果槽与深度
         // / 调用点的"待用 sret 目标槽"（见 FE_CTX_PSRET）
@@ -3086,17 +3094,20 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 let pva = sx_scan_ident(src, pos);
                 if (pva == pvo) {
                     err = true;
-                } else if (pva - pvo == 4 and src[pvo] == 118 and src[pvo + 1] == 111 and src[
-                    pvo + 2] == 105 and src[pvo + 3] == 100) {
-                    err = true; // `!void`：没有值可回传，本切片显式拒绝
+                } else if (fe_is_void_name(src, pvo, pva - pvo)) {
+                    // `!void`：没有值可回传（eax 恒 0），错误 tag 仍走 edx。调用点因此只有
+                    // **语句形态**（`try f();` / `f() catch |e| { … };`），没有可绑定的结果。
+                    ret_void = true;
                 } else {
                     let fsi = fe_ctx_find_struct(ctx, src, pvo, pva - pvo);
                     if (fsi != usize_max()) {
+                        ret_ty = fsi;
                         if (*(ctx + FE_CTX_ENUMS + fsi) != 0) {
-                            err = true; // `!enum`：打包字返回（rax）与结果槽拆分未接，显式拒绝
+                            // `!enum`：值 = **打包字**在 rax（高 32 = 变体序号、低 32 = 载荷），
+                            // 错误 tag 另走 edx —— 两个通道互不冲突，所以不是 sret 形态。
+                            ret_si = usize_max();
                         } else {
                             // `!struct`：值走 sret（指针在 **r8**）、tag 仍走 edx（双通道 ABI）
-                            ret_ty = fsi;
                             ret_si = fsi;
                         }
                     }
@@ -3106,6 +3117,12 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 let rto2 = pos;
                 let rta2 = sx_scan_ident(src, pos);
                 if (rta2 > rto2) {
+                    // `-> void`：值恒为 0（eax），裸 `return;` 在这里合法；`void` 不是
+                    // struct/enum 池条目，所以必须单独认，否则 `-> void` 函数体里的
+                    // `return;` 会被当成"返回表达式"而解析失败。
+                    if (fe_is_void_name(src, rto2, rta2 - rto2)) {
+                        ret_void = true;
+                    }
                     let found2 = fe_ctx_find_struct(ctx, src, rto2, rta2 - rto2);
                     if (found2 != usize_max()) {
                         ret_ty = found2;
@@ -3133,17 +3150,18 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                         let pva2 = sx_scan_ident(src, eq);
                         if (pva2 == pvo2) {
                             err = true;
-                        } else if (pva2 - pvo2 == 4 and src[pvo2] == 118 and src[pvo2 + 1] ==
-                            111 and src[pvo2 + 2] == 105 and src[pvo2 + 3] == 100) {
-                            err = true; // `Set!void`
+                        } else if (fe_is_void_name(src, pvo2, pva2 - pvo2)) {
+                            // `Set!void`：同 `!void` —— 没有值可回传，只有语句形态
+                            ret_void = true;
                         } else {
                             let fsi2 = fe_ctx_find_struct(ctx, src, pvo2, pva2 - pvo2);
                             if (fsi2 != usize_max()) {
+                                ret_ty = fsi2;
                                 if (*(ctx + FE_CTX_ENUMS + fsi2) != 0) {
-                                    err = true; // `Set!enum`：同上，显式拒绝
+                                    // `Set!enum`：值 = 打包字在 rax、错误 tag 在 edx（同 `!enum`）
+                                    ret_si = usize_max();
                                 } else {
                                     // `Set!struct`：sret 指针在 r8、错误 tag 在 edx（双通道 ABI）
-                                    ret_ty = fsi2;
                                     ret_si = fsi2;
                                 }
                             }
@@ -3167,6 +3185,11 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
             err = true;
         }
         * (ctx + FE_CTX_RET) = ret_si;
+        * (ctx + FE_CTX_RETV) = if (ret_void) {
+            1
+        } else {
+            0
+        };
         ce_skip_ws(src, &mut pos);
         if (ce_peek(src, pos) != 123) {
             err = true;
@@ -3180,6 +3203,11 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
             * (ctx + FE_CTX_FN_L + fnn2) = nl;
             * (ctx + FE_CTX_FN_R + fnn2) = ret_ty;
             * (ctx + FE_CTX_FN_F + fnn2) = if (fn_fall) {
+                1
+            } else {
+                0
+            };
+            * (ctx + FE_CTX_FN_V + fnn2) = if (ret_void) {
                 1
             } else {
                 0
@@ -3400,6 +3428,21 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         //   非可失败的结构体返回（sret 指针在 rdx）同样要溢出：函数体里任何一次调用
         //   （尤其 `let q = mk(...)` 的 sret `lea rdx`）都会把这个寄存器踩掉 —— 不溢出
         //   的话 `return <struct>` 就照着一个垃圾地址写字段（静默错值，非段错误）。
+        //
+        // **结构体返回的 sret 寄存器约定（完整版）**
+        //   整型实参寄存器是 rdi(0) / rsi(1) / rdx(2)（切片实参占两个），sret 指针按下面
+        //   三条规则选寄存器 —— 调用点（`fe_primary` 的 `lea`）与 callee（本序言）必须
+        //   用**同一套判据**，否则指针静默错位：
+        //   1. 可失败结构体返回（`Set!struct` / `!struct`）→ **r8**。rdx 已被错误 tag 通道
+        //      占用（成功 edx=0；失败 eax=0、edx 低 32 = tag、高 32 = 载荷）；r8 不和任何
+        //      实参寄存器冲突，三个整型实参照样可传。
+        //   2. 不可失败结构体返回且形参用满 **< 3** 个整型实参寄存器 → **rdx**（既有约定，
+        //      rdi/rsi 之后第一个空闲寄存器）。
+        //   3. 不可失败结构体返回且形参用满 **3** 个整型实参寄存器（rdi/rsi/rdx 全被占）
+        //      → **r9**。callee 侧判据是"本函数的形参寄存器计数 preg >= 3"（切片占两格），
+        //      调用点侧是"本次调用的实参寄存器计数 nargs >= 3"，两者恒等。
+        //   4 个以上整型实参仍不存在（`fe_primary` 在 nargs >= 3 之后先拒），所以不需要
+        //   r10；错误 tag 通道（edx）与 r8 双通道都未受影响。
         if (*(ctx + FE_CTX_RET) != usize_max()) {
             let ss = cg_slot_take(ctx, 1);
             if (ss == usize_max()) {
@@ -3409,6 +3452,11 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
             * (ctx + FE_CTX_SRET) = ss;
             if (*(ctx + FE_CTX_FALL) != 0) {
                 c = cg_fslot(code, c, 0x4c, 0x89, 0, ss); // mov [rbp-sret 槽],r8
+            } else if (preg >= 3) {
+                // 不可失败结构体返回 + 三个整型实参（rdi/rsi/rdx 全被形参占用）：
+                // rdx 里是第 3 个实参而不是 sret 指针 → sret 指针按约定走 **r9**
+                // （调用点 `fe_primary` 同步发 `lea r9,[…]`，见那里的 ABI 注释）。
+                c = cg_fslot(code, c, 0x4c, 0x89, 1, ss); // mov [rbp-sret 槽],r9
             } else {
                 c = cg_fslot(code, c, 0x48, 0x89, 2, ss); // mov [rbp-sret 槽],rdx
             }
@@ -3836,9 +3884,12 @@ fn fe64() -> [64]usize {
 //   [426..490) PATCH_SITES [FE_MAX_PATCHES] 每条 `lea rsi/rdx/rax,[rip+disp32]` 的 disp 偏移
 //   [490..554) PATCH_DATA  [FE_MAX_PATCHES] 对应数据段偏移（回填时 target = code_len + doff）
 //   [554]      PSRET                    本次调用待用的 sret 目标帧槽（usize_max = 不是）
-//   [555]      PSREG                    sret 指针进哪个寄存器：1 = rdx、2 = r8
+//   [555]      PSREG                    sret 指针通道：1 = rdx（3 个整型实参时改 r9）、2 = r8
 //   [556..620) CALLSRET  [FE_MAX_CALLS] 每个调用点是否已登记 sret 目标（回填阶段终审）
-//   FE_CTX_SIZE = 620（必须等于 fe_ctx_zero() 的数组长度）
+//   [620..628) FN_V      [FE_MAX_FNS]   每个函数的返回类型是不是 void
+//                                       （`-> void` / `Set!void` / `!void`；1 = 是）
+//   [628]      RETV                     当前函数的返回类型是不是 void（1 = 是）
+//   FE_CTX_SIZE = 629（必须等于 fe_ctx_zero() 的数组长度）
 // 数据段游标/重定位表**必须待在 ctx 尾部**（> FE_CTX_POOL_END）：它们曾经直接寻址
 // `ctx[0]`/`ctx[1]`/`ctx[2..66)`/`ctx[66..130)`，与 ST_/FLD_ 池重叠 —— 同一函数里先 `write_str`
 // 再用结构体会读坏结构体表（干净编译失败，不是静默错码）。下面的布局自检会拦住这类改名回归。
@@ -3930,8 +3981,9 @@ const FE_MAX_PATCHES: usize = 64;
 /// sret 指针（历史缺陷：指针先放进寄存器，实参里的调用把它踩掉 → 静默写错地址）。
 /// 由 `fe_primary` 取出后立刻清成 usize_max()，所以实参里的嵌套调用不会误用它。
 const FE_CTX_PSRET: usize = 554;
-/// [555] 上面那个 sret 指针该进哪个寄存器：1 = rdx（不可失败结构体返回的既有约定），
-/// 2 = r8（可失败结构体返回的双通道 ABI：rdx 被错误 tag 占用）。
+/// [555] 上面那个 sret 指针该走哪个寄存器通道：1 = 不可失败结构体返回（**rdx**，
+/// 调用点用满三个整型实参寄存器时改走 **r9**，见下面的大段 ABI 注释），
+/// 2 = 可失败结构体返回（**r8**：rdx 被错误 tag 通道占用）。
 const FE_CTX_PSREG: usize = 555;
 /// [FE_MAX_CALLS] 每个调用点是否**已经**为结构体返回登记了 sret 目标槽
 /// （1 = 调用点发了 `lea rdx/r8`，0 = 没有）。`fe_primary` 记调用点时顺手写一格；
@@ -3939,7 +3991,14 @@ const FE_CTX_PSREG: usize = 555;
 /// 这一格专门拦"前向引用"：callee 定义在调用点后面时，`fe_primary` 那一刻还不知道
 /// 它返回结构体（FN 表里没有），若不终审就会发出"callee 往垃圾地址写结构体"的调用。
 const FE_CTX_CALLSRET: usize = 556;
-const FE_CTX_SIZE: usize = 620;
+/// [FE_MAX_FNS] 每个函数的返回类型是不是 void（`-> void` / `Set!void` / `!void`，1 = 是）。
+/// 调用点靠它拦"给 void 结果绑定名字"（`let x = try voidfn();` → 参考实现 E0202）：
+/// void 结果没有值，绑定的 eax 是垃圾。`try`/`catch` 的**语句形态**则专门为它而存在。
+const FE_CTX_FN_V: usize = 620;
+/// [628] 当前函数的返回类型是不是 void（1 = 是）。裸 `return;`（`Set!void` / `-> void`）
+/// 只在这里合法；非 void 函数里的 `return;` 显式拒绝（参考实现同样报错）。
+const FE_CTX_RETV: usize = 628;
+const FE_CTX_SIZE: usize = 629;
 /// VKIND 取值：切片（ptr 在 VBASE 槽、len 在 VBASE+1 槽）
 const FE_VK_SLICE: usize = 254;
 /// VKIND 取值：字符串字面量值（ptr 在 VBASE 槽、len 在 VBASE+1 槽，ptr 指向 .rodata）
@@ -4145,8 +4204,17 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [620]usize {
-    return [620]usize{
+fn fe_ctx_zero() -> [629]usize {
+    return [629]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -5011,6 +5079,54 @@ fn fe_fn_fallible(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
     return 0;
 }
 
+/// 类型名是不是就是 `void`（长度 4、逐字符）。`void` 不是 struct/enum 池条目，所以
+/// `-> void` / `Set!void` / `!void` 必须单独识别：它们的返回值没有值可读，调用点只有
+/// **语句形态**（`try f();` / `f() catch |e| { … };`），把结果绑定给名字必须拒绝。
+fn fe_is_void_name(src: str, off: usize, len: usize) -> bool {
+    return len == 4 and src[off] == 118 and src[off + 1] == 111 and src[off + 2] == 105 and src[
+        off + 3] == 100;
+}
+
+/// 函数名 → 返回类型是不是 void：1 = void（`-> void` / `Set!void` / `!void`）、
+/// 2 = 已知但**不是** void、0 = 未知（可能定义在后面；调用点按"不是 void"放行，
+/// 与前向引用的其它返回值限制一致）。
+fn fe_fn_void(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
+    let n = *(ctx + FE_CTX_FN_N);
+    var i: usize = 0;
+    while (i < n) {
+        if (*(ctx + FE_CTX_FN_L + i) == len and str_eq_at(src, *(ctx + FE_CTX_FN_O + i), off,
+            len)) {
+            return if (*(ctx + FE_CTX_FN_V + i) != 0) {
+                1
+            } else {
+                2
+            };
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+/// 函数名 → 返回**枚举**时的枚举池下标（usize_max() = 不是枚举返回 / 尚未登记）。
+/// 枚举值跨函数按打包字（高 32 = 变体序号、低 32 = 载荷）在 rax 里传，调用点负责
+/// 拆进"tag 槽 + payload 槽"两槽（与 FE_VK_ENUMV 的本地表示一致）。
+fn fe_fn_enum_ret(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
+    let n = *(ctx + FE_CTX_FN_N);
+    var i: usize = 0;
+    while (i < n) {
+        if (*(ctx + FE_CTX_FN_L + i) == len and str_eq_at(src, *(ctx + FE_CTX_FN_O + i), off,
+            len)) {
+            let r = *(ctx + FE_CTX_FN_R + i);
+            if (r != usize_max() and *(ctx + FE_CTX_ENUMS + r) != 0) {
+                return r;
+            }
+            return usize_max();
+        }
+        i += 1;
+    }
+    return usize_max();
+}
+
 /// `pos` 处若是 `IDENT ( ... )` 调用形状，返回配对 `)` 之后的位置；否则 usize_max()。
 /// 用于 `try`/`catch` 的操作数前瞻（操作数必须是函数调用，否则显式拒绝）。
 fn fe_call_end(src: str, pos0: usize) -> usize {
@@ -5119,6 +5235,35 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             // 本条语句是 `return`（三种返回形态都算）：块 handler 靠这个事实确认块以 return 收尾
             * (ctx + FE_CTX_LASTK + depth) = 1;
             ce_skip_ws(src, pos);
+            // `return;`（裸返回）：只在返回 void 的函数里合法 ——
+            // `-> void` / `Set!void` / `!void`（FE_CTX_RETV = 1）。值恒为 0（eax = 0）；
+            // 可失败函数同时把错误 tag 清零（edx = 0 = 成功），然后跳统一尾声。
+            // 显式拒绝：非 void 函数里的 `return;`（参考实现同样报错：缺少返回值）。
+            if (ce_peek(src, *pos) == 59) {
+                if (*(ctx + FE_CTX_RETV) == 0) {
+                    *err = true;
+                    return c;
+                }
+                * pos += 1;
+                * (code + c) = 0xb8; // mov eax,0（void：没有值）
+                put32le(code, c + 1, 0);
+                c += 5;
+                if (*(ctx + FE_CTX_FALL) != 0) {
+                    *(code + c) = 0x31; // xor edx,edx（成功：没有错误）
+                    * (code + (c + 1)) = 0xd2;
+                    c += 2;
+                }
+                if (*nrj >= 64) {
+                    *err = true;
+                    return c;
+                }
+                * (rj + *nrj) = c;
+                * nrj += 1;
+                * (code + c) = 0xe9; // jmp 统一尾声（稍后回填）
+                put32le(code, c + 1, 0);
+                c += 5;
+                continue;
+            }
             // 错误处理切片：`return error.VARIANT;` —— 可失败函数把错误 tag 放进 edx
             // （eax = 0：错误路径没有值），然后跳到**统一尾声**把错误交给调用方。
             // 显式拒绝：非可失败函数里返回错误、未声明的变体名、带载荷的 `error.X(载荷)`。
@@ -6877,6 +7022,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         *err = true;
                         return c;
                     }
+                    // 被调方返回 **void**（`-> void` / `Set!void` / `!void`）时没有值可绑定：
+                    // `let x = voidfn();` 参考实现是 E0202（use the expression as a statement）。
+                    // 不拒绝的话会把 eax 里的垃圾绑给 x（静默错值）。
+                    if (plain3 and *(ctx + FE_CTX_FN_V + fi3) != 0) {
+                        *err = true;
+                        return c;
+                    }
                     if (plain3 and retid != usize_max() and *(ctx + FE_CTX_ENUMS + retid) != 0) {
                         // 枚举值返回：callee 在 rax 里给打包字（高 32 = tag、低 32 = payload）
                         // → 拆进变量的两槽（tag 槽 + payload 槽）
@@ -7209,10 +7361,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         //   let NAME = try CALL(...);                       错误向外传播（跳到统一尾声）
         //   let NAME = CALL(...) catch |e| { return X; };    就地处理（块 handler）
         //   let NAME = CALL(...) catch |e| <expr>;           就地处理（表达式 handler）
+        // 返回值形态：标量（1 槽）/ 枚举（rax 打包字 → tag 槽 + payload 槽两槽）/
+        // 结构体（sret）/ void（无值 → 只允许语句形态，见下面的语句级分支）。
         // 显式拒绝（*err = true，不生成半对代码）：
         //   * 非可失败函数里的 `try`（无法传播）；已知不可失败被调方的 `try`/`catch`
         //   * 操作数不是函数调用、handler 块不是单条 `return`、无绑定 `catch`、
-        //     `error.X(载荷)`、`Set!struct` / `Set!void` 返回（见 compile_fn_core）
+        //     `error.X(载荷)`、给 **void** 结果绑定名字（`Set!void` / `!void`）
         // ------------------------------------------------------------------
         if (kw_at(src, *pos, "let")) {
             let saveeh = *pos;
@@ -7261,6 +7415,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         *err = true; // 非可失败函数里 `try`：没有地方传播，显式拒绝
                         return c;
                     }
+                    if (fe_fn_void(ctx, src, call_o, ca5 - call_o) == 1) {
+                        // 被调方返回 void（`Set!void` / `!void`）：没有值可以绑给名字 ——
+                        // 参考实现 E0202「cannot bind a value of type 'void'」。
+                        // 对应的合法写法是**语句形态**（`try f();` / `f() catch |e| { … };`）。
+                        *err = true;
+                        return c;
+                    }
                     if (is_try5) {
                         // --- `let NAME = try CALL(...);` ---
                         let cret5 = fe_fn_struct_ret(ctx, src, call_o, ca5 - call_o);
@@ -7307,6 +7468,63 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             put32le(code, c + 1, 0);
                             c += 5;
                             * (code + (joks5 + 1)) = ((c as i64) - ((joks5 + 2) as i64)) as u8;
+                            ce_skip_ws(src, pos);
+                            if (ce_peek(src, *pos) == 59) {
+                                *pos += 1;
+                            }
+                            continue;
+                        }
+                        let crete5 = fe_fn_enum_ret(ctx, src, call_o, ca5 - call_o);
+                        if (crete5 != usize_max()) {
+                            // 可失败**枚举**返回：值 = 打包字在 rax（高 32 = 枚举变体序号、
+                            // 低 32 = 载荷），错误 tag 另走 edx —— 两个通道互不冲突。
+                            // 成功：把 rax 拆进变量的两槽（tag 槽 + payload 槽，FE_VK_ENUMV
+                            // 的本地表示）；失败：edx 原样交给统一尾声（含载荷）。
+                            let be5 = cg_slot_take(ctx, 2);
+                            if (be5 == usize_max() or *ns >= FE_MAX_SYMS) {
+                                *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
+                                return c;
+                            }
+                            * pos = call_o;
+                            c = fe_primary(code, c, src, pos, err, so, sl, ns, f_off, f_len,
+                                f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                            if (*err) {
+                                return c;
+                            }
+                            * (code + c) = 0x85; // test edx,edx（tag）
+                            * (code + (c + 1)) = 0xd2;
+                            c += 2;
+                            let joke5 = c;
+                            * (code + c) = 0x74; // je 成功路径（rel8 回填）
+                            * (code + (c + 1)) = 0;
+                            c += 2;
+                            if (*nrj >= 64) {
+                                *err = true;
+                                return c;
+                            }
+                            * (rj + *nrj) = c;
+                            * nrj += 1;
+                            * (code + c) = 0xe9; // jmp 统一尾声（tag 在 edx）
+                            put32le(code, c + 1, 0);
+                            c += 5;
+                            * (code + (joke5 + 1)) = ((c as i64) - ((joke5 + 2) as i64)) as u8;
+                            * (code + c) = 0x48; // mov rcx,rax
+                            * (code + (c + 1)) = 0x89;
+                            * (code + (c + 2)) = 0xc1;
+                            c += 3;
+                            * (code + c) = 0x48; // shr rcx,32（高 32 = 枚举变体序号）
+                            * (code + (c + 1)) = 0xc1;
+                            * (code + (c + 2)) = 0xe9;
+                            * (code + (c + 3)) = 32;
+                            c += 4;
+                            c = cg_st_ecx(code, c, be5); // mov [rbp-tag 槽],ecx
+                            c = cg_st_eax(code, c, be5 + 1); // mov [rbp-payload 槽],eax
+                            * (so + *ns) = vo5;
+                            * (sl + *ns) = vl5;
+                            * (ctx + FE_CTX_VKIND + *ns) = FE_VK_ENUMV;
+                            * (ctx + FE_CTX_VBASE + *ns) = be5;
+                            * (ctx + FE_CTX_ARR + *ns) = 0;
+                            * ns += 1;
                             ce_skip_ws(src, pos);
                             if (ce_peek(src, *pos) == 59) {
                                 *pos += 1;
@@ -7481,6 +7699,99 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         }
                         continue;
                     }
+                    let cere5 = fe_fn_enum_ret(ctx, src, call_o, ca5 - call_o);
+                    if (cere5 != usize_max()) {
+                        // 可失败**枚举**返回 + catch：成功 → 把 rax 的打包字拆进变量的两槽；
+                        // 错误 → 把 rdx 拆成绑定 `e` 的 tag / payload 两槽，然后跑 handler 块。
+                        // handler 块必须以 `return` 收尾：尾表达式的值是一个枚举值（跨函数形态
+                        // 是"打包字"），而变量是两槽表示 —— 这里不做这条隐式转换，显式拒绝
+                        // （FE_CTX_TAILK 保持关）。
+                        let cel5 = cg_slot_take(ctx, 4); // 结果 tag/payload + 绑定 tag/payload
+                        if (cel5 == usize_max() or *ns + 1 > FE_MAX_SYMS) {
+                            *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
+                            return c;
+                        }
+                        var ces5 = fe_sym_find(so, sl, *ns, src, vo5, vl5);
+                        if (ces5 == usize_max()) {
+                            ces5 = *ns;
+                            * (so + ces5) = vo5;
+                            * (sl + ces5) = vl5;
+                            * ns += 1;
+                        }
+                        * (ctx + FE_CTX_VKIND + ces5) = FE_VK_ENUMV;
+                        * (ctx + FE_CTX_VBASE + ces5) = cel5;
+                        * (ctx + FE_CTX_ARR + ces5) = 0;
+                        * (code + c) = 0x85; // test edx,edx（tag）
+                        * (code + (c + 1)) = 0xd2;
+                        c += 2;
+                        let jerre5 = c;
+                        * (code + c) = 0x75; // jne 错误路径（rel8 回填）
+                        * (code + (c + 1)) = 0;
+                        c += 2;
+                        // 成功路径：打包字 → 两槽
+                        * (code + c) = 0x48; // mov rcx,rax
+                        * (code + (c + 1)) = 0x89;
+                        * (code + (c + 2)) = 0xc1;
+                        c += 3;
+                        * (code + c) = 0x48; // shr rcx,32（枚举变体序号）
+                        * (code + (c + 1)) = 0xc1;
+                        * (code + (c + 2)) = 0xe9;
+                        * (code + (c + 3)) = 32;
+                        c += 4;
+                        c = cg_st_ecx(code, c, cel5); // mov [rbp-tag 槽],ecx
+                        c = cg_st_eax(code, c, cel5 + 1); // mov [rbp-payload 槽],eax
+                        let jende5 = c;
+                        * (code + c) = 0xe9; // jmp 结束
+                        put32le(code, c + 1, 0);
+                        c += 5;
+                        * (code + (jerre5 + 1)) = ((c as i64) - ((jerre5 + 2) as i64)) as u8;
+                        // 错误路径：绑定 e = 错误值（tag 槽 + payload 槽）
+                        c = cg_st_edx(code, c, cel5 + 2); // mov [rbp-绑定 tag 槽],edx
+                        * (code + c) = 0x48; // mov rax,rdx
+                        * (code + (c + 1)) = 0x89;
+                        * (code + (c + 2)) = 0xd0;
+                        c += 3;
+                        * (code + c) = 0x48; // shr rax,32（载荷）
+                        * (code + (c + 1)) = 0xc1;
+                        * (code + (c + 2)) = 0xe8;
+                        * (code + (c + 3)) = 32;
+                        c += 4;
+                        c = cg_st_eax(code, c, cel5 + 3); // mov [rbp-绑定 payload 槽],eax
+                        let nseE5 = *ns;
+                        * (so + *ns) = ebo5;
+                        * (sl + *ns) = ebl5;
+                        * (ctx + FE_CTX_VKIND + *ns) = FE_VK_ERRV;
+                        * (ctx + FE_CTX_VBASE + *ns) = cel5 + 2;
+                        * (ctx + FE_CTX_ARR + *ns) = 0;
+                        * ns += 1;
+                        if (ce_peek(src, *pos) != 123) {
+                            *err = true; // 枚举结果的 catch 只支持"以 return 收尾"的块 handler
+                            return c;
+                        }
+                        * pos += 1;
+                        c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                            f_np, nf, cs, cto, ctl, nc, depth + 1, done, rj, nrj, data, ctx);
+                        if (*err) {
+                            return c;
+                        }
+                        if (*(ctx + FE_CTX_LASTK + depth + 1) != 1) {
+                            *err = true; // 必须以 `return` 收尾（尾表达式的值不是两槽枚举）
+                            return c;
+                        }
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) != 125) {
+                            *err = true;
+                            return c;
+                        }
+                        * pos += 1;
+                        * ns = nseE5;
+                        put32le(code, jende5 + 1, ((c as i64) - ((jende5 + 5) as i64)) as u32);
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) == 59) {
+                            *pos += 1;
+                        }
+                        continue;
+                    }
                     // 槽预算：结果槽 + 绑定槽（tag）+ 绑定的载荷槽
                     let cslot5 = cg_slot_take(ctx, 3);
                     if (cslot5 == usize_max() or *ns + 2 > FE_MAX_SYMS) {
@@ -7590,6 +7901,188 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 }
             }
             * pos = saveeh;
+        }
+        // ------------------------------------------------------------------
+        // **语句形态**的错误处理（结果为 void / 值被丢弃）：`Set!void` / `!void` 的被调方
+        // 没有任何值可读，`try`/`catch` 只能以**语句**出现（没有可绑定的名字）：
+        //   try CALL(...);                     错误向外传播（edx → 统一尾声）
+        //   CALL(...) catch |e| { ... };       就地处理（块 handler）
+        // 参考实现决定的合法性（`z check` 已逐条核对）：
+        //   * `try` 只许出现在可失败函数里（否则 E0601）；被调方不得是已知不可失败；
+        //   * `try CALL(...);` 允许**丢弃**被调方的返回值（`try f();` 其中 f 是 `Set!i32`
+        //     参考实现接受）—— 所以这里不要求被调方返回 void；
+        //   * `CALL(...) catch |e| { … };` 的 handler 块：被调方返回 void 时按纯语句序列
+        //     处理（不要求收尾）；返回**非 void** 时块必须以 `return` 收尾或给出尾表达式
+        //     （参考实现要求 handler 的值类型等于被调方返回类型；这里把值丢弃）。
+        // 显式拒绝（*err = true，绝不生成半对代码）：操作数不是函数调用、已知不可失败
+        // 被调方的 `try`/`catch`、无绑定 `catch`、handler 不是块。
+        // ------------------------------------------------------------------
+        if (fe_kw(src, *pos, "try")) {
+            var tp9: usize = *pos + 3;
+            ce_skip_ws(src, &mut tp9);
+            if (fe_call_end(src, tp9) != usize_max()) {
+                if (*(ctx + FE_CTX_FALL) == 0) {
+                    *err = true; // 非可失败函数里的语句级 `try`：没有地方传播
+                    return c;
+                }
+                let ta9 = sx_scan_ident(src, tp9);
+                if (fe_fn_fallible(ctx, src, tp9, ta9 - tp9) == 2) {
+                    *err = true; // 已知被调方不可失败：`try` 无意义
+                    return c;
+                }
+                * pos = tp9;
+                c = fe_primary(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                    nf, cs, cto, ctl, nc, ctx);
+                if (*err) {
+                    return c;
+                }
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 59) {
+                    *pos += 1;
+                }
+                * (code + c) = 0x85; // test edx,edx（tag）
+                * (code + (c + 1)) = 0xd2;
+                c += 2;
+                let jokt9 = c;
+                * (code + c) = 0x74; // je 成功（值被丢弃，什么都不做）
+                * (code + (c + 1)) = 0;
+                c += 2;
+                if (*nrj >= 64) {
+                    *err = true;
+                    return c;
+                }
+                * (rj + *nrj) = c;
+                * nrj += 1;
+                * (code + c) = 0xe9; // jmp 统一尾声（edx 里已是 tag/载荷）
+                put32le(code, c + 1, 0);
+                c += 5;
+                * (code + (jokt9 + 1)) = ((c as i64) - ((jokt9 + 2) as i64)) as u8;
+                continue;
+            }
+            // `try` 后面不是函数调用 → 落到下面的通用语句路径（那里会干净报错）
+        }
+        if (sc_tk_start(src, *pos)) {
+            let ce9 = fe_call_end(src, *pos);
+            if (ce9 != usize_max()) {
+                var cp9 = ce9;
+                while (cp9 < @len(src) and (src[cp9] == 32 or src[cp9] == 9 or is_line_end(src[
+                    cp9]))) {
+                    cp9 += 1;
+                }
+                if (fe_kw(src, cp9, "catch")) {
+                    let co9 = *pos;
+                    let ca9 = sx_scan_ident(src, co9);
+                    let cl9 = ca9 - co9;
+                    if (fe_fn_fallible(ctx, src, co9, cl9) == 2) {
+                        *err = true; // 已知被调方不可失败：`catch` 无意义
+                        return c;
+                    }
+                    // 被调方返回 void？void → handler 可以是纯语句序列；非 void → 必须收尾
+                    let vd9 = fe_fn_void(ctx, src, co9, cl9);
+                    // 槽：结果槽（被丢弃，尾表达式写这里）+ 绑定 e 的 tag/payload 两槽
+                    let csl9 = cg_slot_take(ctx, 3);
+                    if (csl9 == usize_max() or *ns >= FE_MAX_SYMS) {
+                        *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
+                        return c;
+                    }
+                    c = fe_primary(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                        f_np, nf, cs, cto, ctl, nc, ctx);
+                    if (*err) {
+                        return c;
+                    }
+                    ce_skip_ws(src, pos);
+                    if (not fe_kw(src, *pos, "catch")) {
+                        *err = true;
+                        return c;
+                    }
+                    * pos += 5;
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) != 124) {
+                        *err = true; // 本切片只支持带绑定 `catch |e|`
+                        return c;
+                    }
+                    * pos += 1;
+                    ce_skip_ws(src, pos);
+                    let ebo9 = *pos;
+                    * pos = sx_scan_ident(src, *pos);
+                    let ebl9 = *pos - ebo9;
+                    if (ebl9 == 0) {
+                        *err = true;
+                        return c;
+                    }
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) != 124) {
+                        *err = true;
+                        return c;
+                    }
+                    * pos += 1;
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) != 123) {
+                        *err = true; // 语句形态只支持块 handler
+                        return c;
+                    }
+                    * (code + c) = 0x85; // test edx,edx（tag）
+                    * (code + (c + 1)) = 0xd2;
+                    c += 2;
+                    let jerr9 = c;
+                    * (code + c) = 0x75; // jne 错误路径（rel8 回填）
+                    * (code + (c + 1)) = 0;
+                    c += 2;
+                    let jend9 = c;
+                    * (code + c) = 0xe9; // jmp 结束（成功：值被丢弃）
+                    put32le(code, c + 1, 0);
+                    c += 5;
+                    * (code + (jerr9 + 1)) = ((c as i64) - ((jerr9 + 2) as i64)) as u8;
+                    // 错误路径：绑定 e = 错误值（tag 槽 + payload 槽，同 `let … catch` 形态）
+                    c = cg_st_edx(code, c, csl9 + 1); // mov [rbp-tag 槽],edx
+                    * (code + c) = 0x48; // mov rax,rdx
+                    * (code + (c + 1)) = 0x89;
+                    * (code + (c + 2)) = 0xd0;
+                    c += 3;
+                    * (code + c) = 0x48; // shr rax,32（载荷在高 32 位）
+                    * (code + (c + 1)) = 0xc1;
+                    * (code + (c + 2)) = 0xe8;
+                    * (code + (c + 3)) = 32;
+                    c += 4;
+                    c = cg_st_eax(code, c, csl9 + 2); // mov [rbp-payload 槽],eax
+                    let ns_s9 = *ns;
+                    * (so + *ns) = ebo9;
+                    * (sl + *ns) = ebl9;
+                    * (ctx + FE_CTX_VKIND + *ns) = FE_VK_ERRV;
+                    * (ctx + FE_CTX_VBASE + *ns) = csl9 + 1;
+                    * (ctx + FE_CTX_ARR + *ns) = 0;
+                    * ns += 1;
+                    * pos += 1; // `{`
+                    let ptk9 = *(ctx + FE_CTX_TAILK);
+                    let ptd9 = *(ctx + FE_CTX_TAILD);
+                    * (ctx + FE_CTX_TAILK) = csl9; // 尾表达式的值进"被丢弃"的结果槽
+                    * (ctx + FE_CTX_TAILD) = depth + 1;
+                    c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                        nf, cs, cto, ctl, nc, depth + 1, done, rj, nrj, data, ctx);
+                    * (ctx + FE_CTX_TAILK) = ptk9;
+                    * (ctx + FE_CTX_TAILD) = ptd9;
+                    if (*err) {
+                        return c;
+                    }
+                    if (vd9 == 2 and *(ctx + FE_CTX_LASTK + depth + 1) == 0) {
+                        *err = true; // 非 void 被调方：handler 必须以 return/尾表达式收尾
+                        return c;
+                    }
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) != 125) {
+                        *err = true;
+                        return c;
+                    }
+                    * pos += 1;
+                    * ns = ns_s9;
+                    put32le(code, jend9 + 1, ((c as i64) - ((jend9 + 5) as i64)) as u32);
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) == 59) {
+                        *pos += 1;
+                    }
+                    continue;
+                }
+            }
         }
         // let NAME = expr ;   /   NAME = expr ;
         let gstart = *pos;
@@ -8270,16 +8763,20 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 c = cg_ld_argreg(code, c, akr, abase + akr); // mov reg[k],[rbp-实参槽]
                 akr += 1;
             }
-            // sret 指针（结构体返回的调用方空间）同样在这里才 lea：
-            // r8 = 可失败结构体返回（双通道 ABI），rdx = 不可失败结构体返回（既有约定）。
+            // sret 指针（结构体返回的调用方空间）同样在这里才 lea。**结构体返回的 sret 约定**：
+            //   * 可失败结构体返回（`Set!struct` / `!struct`）：指针走 **r8**，因为 rdx 已经
+            //     是错误 tag 通道（成功 edx=0；失败 eax=0、edx 低 32 = tag、高 32 = 载荷）。
+            //     r8 不和 rdi/rsi/rdx 冲突，所以三个整型实参照样放得下。
+            //   * 不可失败结构体返回：指针走 **rdx**（既有约定，rdi/rsi 之后第一个空闲寄存器）；
+            //     但**用满三个整型实参**（rdi/rsi/rdx）时 rdx 里是第 3 个实参 → 指针改走
+            //     **r9**。callee 侧按自己的形参寄存器数（preg >= 3，切片占两格）做同一判断，
+            //     在序言里从 r9 溢出到 FE_CTX_SRET 槽。两个方向必须同时改，否则指针错位。
+            //   * r9 之外的组合（4 个以上整型实参）仍然不存在：`nargs >= 3` 以上一律先拒。
             if (psret != usize_max()) {
                 if (psreg == 2) {
                     c = cg_fslot(code, c, 0x4c, 0x8d, 0, psret); // lea r8,[rbp-8*(psret+1)]
                 } else if (nargs >= 3) {
-                    // sret 指针走 rdx，而第 3 个整型实参也占 rdx：这个 ABI 组合无法同时满足
-                    // → 显式拒绝（绝不发"指针被实参覆盖"的静默错码）。
-                    *err = true;
-                    return c;
+                    c = cg_fslot(code, c, 0x4c, 0x8d, 1, psret); // lea r9,[rbp-8*(psret+1)]
                 } else {
                     c = cg_lea_rdx(code, c, psret); // lea rdx,[rbp-8*(psret+1)]
                 }

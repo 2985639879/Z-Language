@@ -1,0 +1,13 @@
+module main;
+
+// 参考实现版：字符串值 **@len(s)**（5 + 4 + 6 + 5 = 20；"中文" 计 6 个 UTF-8 字节），
+// 与 Z 后端交叉验证。钉住：str 局部值 + @len 取字节长度；写 4 字节以上 UTF-8 字面量
+// 放进 .rodata/静态数据。注意参考实现没有 write_str（后端专有），所以这里只比退出码。
+fn main() -> i32 {
+    let s = "hello";
+    let t = "abc\n";
+    let u = "中文";
+    var total: u64 = @len(s) + @len(t) + @len(u);
+    total = total + @len(s);
+    return total as i32;
+}
