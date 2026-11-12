@@ -3782,11 +3782,10 @@ fn sc_scan_nullable_as_value(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
 const SC_MAX_ERRS: usize = 512;
 
 fn sc_collect_error_sets(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, so: *mut usize, sl
-    : *mut usize, vo: *mut usize, vl: *mut usize, cap: usize) -> usize {
+    : *mut usize, vo: *mut usize, vl: *mut usize, hp: *mut usize, cap: usize) -> usize {
     var count: usize = 0;
     var i: usize = 0;
     while (i < n) {
-        let t = sc_tk(toks, i);
         if (sc_word_is(toks, i, src_base, "error")) {
             var k = i + 1;
             while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
@@ -3801,7 +3800,6 @@ fn sc_collect_error_sets(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, so
                 if (m < n) {
                     var d: usize = 1;
                     m += 1;
-                    // 逐个变体：在 d == 1 的每一行，第一个 ident 是变体名；若其后是 `:`，跳过 payload 类型
                     while (m < n and d > 0) {
                         let tm = sc_tk(toks, m);
                         if (tm.tag == selflex.tag_id("l_brace")) {
@@ -3815,14 +3813,24 @@ fn sc_collect_error_sets(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, so
                             continue;
                         }
                         if (d == 1 and tm.tag == selflex.tag_id("ident")) {
+                            // 变体名之后（跳过 trivia）是否为 `:` → 带 payload
+                            var pk = m + 1;
+                            while (pk < n and sc_is_trivia(sc_tk(toks, pk).tag)) {
+                                pk += 1;
+                            }
+                            var has_payload: usize = 0;
+                            if (pk < n and sc_tk(toks, pk).tag == selflex.tag_id("colon")) {
+                                has_payload = 1;
+                            }
                             if (count < cap) {
                                 *(so + count) = st.off;
                                 * (sl + count) = st.len;
                                 * (vo + count) = tm.off;
                                 * (vl + count) = tm.len;
+                                * (hp + count) = has_payload;
                                 count += 1;
                             }
-                            // 跳过该变体余下部分（payload 类型 / 逗号），直到行尾或 `}`
+                            // 跳过该变体余下部分，直到行尾或 `}`
                             var nx = m + 1;
                             var pd: usize = 0;
                             while (nx < n) {
@@ -3862,8 +3870,10 @@ fn sc_scan_error_set_dups(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -
     var sl = sc_zero_syms();
     var vo = sc_zero_syms();
     var vl = sc_zero_syms();
+    var hp = sc_zero_syms();
     let count = sc_collect_error_sets(toks, n, src_base, (&mut so[0]) as *mut usize, (&mut sl[0])
-        as *mut usize, (&mut vo[0]) as *mut usize, (&mut vl[0]) as *mut usize, SC_MAX_ERRS);
+        as *mut usize, (&mut vo[0]) as *mut usize, (&mut vl[0]) as *mut usize, (&mut hp[0]) as *mut usize,
+        SC_MAX_ERRS);
     if (count == 0) {
         return 0;
     }
@@ -3968,8 +3978,10 @@ fn sc_scan_bad_error_variant(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
     var sl = sc_zero_syms();
     var vo = sc_zero_syms();
     var vl = sc_zero_syms();
+    var hp2 = sc_zero_syms();
     let nv = sc_collect_error_sets(toks, n, src_base, (&mut so[0]) as *mut usize, (&mut sl[0])
-        as *mut usize, (&mut vo[0]) as *mut usize, (&mut vl[0]) as *mut usize, SC_MAX_ERRS);
+        as *mut usize, (&mut vo[0]) as *mut usize, (&mut vl[0]) as *mut usize, (&mut hp2[0]) as *mut usize,
+        SC_MAX_ERRS);
     if (nv == 0) {
         return 0;
     }
@@ -4042,6 +4054,39 @@ fn sc_scan_bad_error_variant(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
                     // 报在 `error` 关键字上（与参考实现一致）
                     sc_report("E0606", t.line, t.col);
                     count += 1;
+                } else if (ok) {
+                    // payload 形态：变体带 payload 就必须调用，反之不得带括号
+                    var pk = k + 2;
+                    while (pk < n and sc_is_trivia(sc_tk(toks, pk).tag)) {
+                        pk += 1;
+                    }
+                    let used_with_args = pk < n and sc_tk(toks, pk).tag == selflex.tag_id(
+                        "l_paren");
+                    var want_payload = false;
+                    var a2: usize = 0;
+                    let ph = (&mut hp2[0]) as *mut usize;
+                    while (a2 < nv) {
+                        if (*(p_sl + a2) == cur_set_len and blk_eq(src_base, *(p_so + a2),
+                            cur_set_off, cur_set_len) and *(p_vl + a2) == vt.len) {
+                            if (blk_eq(src_base, *(p_vo + a2), vt.off, vt.len)) {
+                                want_payload = *(ph + a2) == 1;
+                                break;
+                            }
+                        }
+                        a2 += 1;
+                    }
+                    // 只有**原始类型** payload 才做 arity 判定：聚合 payload 有独立的 ABI 规则
+                    // （例如 payload 过大），参考实现在那种情况下不报 arity。
+                    var payload_is_prim = true;
+                    if (want_payload and not used_with_args) {
+                        payload_is_prim = sc_payload_is_prim(toks, n, src_base, cur_set_off,
+                            cur_set_len, vt.off, vt.len);
+                    }
+
+                    if (want_payload != used_with_args and payload_is_prim) {
+                        sc_report("E0606", t.line, t.col);
+                        count += 1;
+                    }
                 }
             }
         }
@@ -4139,8 +4184,10 @@ fn sc_scan_error_match_exhaustive(toks: *mut selflex.Tok, n: usize, src_base: *m
     var esl = sc_zero_syms();
     var evo = sc_zero_syms();
     var evl = sc_zero_syms();
+    var ehp = sc_zero_syms();
     let nset = sc_collect_error_sets(toks, n, src_base, (&mut eso[0]) as *mut usize, (&mut esl[0])
-        as *mut usize, (&mut evo[0]) as *mut usize, (&mut evl[0]) as *mut usize, SC_MAX_ERRS);
+        as *mut usize, (&mut evo[0]) as *mut usize, (&mut evl[0]) as *mut usize, (&mut ehp[0]) as *mut usize,
+        SC_MAX_ERRS);
     // 函数 → 错误集
     var fo = sc_zero_syms();
     var fl = sc_zero_syms();
@@ -4328,6 +4375,44 @@ fn sc_scan_error_match_exhaustive(toks: *mut selflex.Tok, n: usize, src_base: *m
                                                     * (p_al + arms) = var_tok.len;
                                                     arms += 1;
                                                 }
+                                                // payload 形态：没有 payload 的变体不得绑定 `(x)`
+                                                var with_args = false;
+                                                var nx2 = r2 + 2;
+                                                while (nx2 < n and sc_is_trivia(sc_tk(toks, nx2)
+                                                    .tag)) {
+                                                    nx2 += 1;
+                                                }
+                                                if (nx2 < n and sc_tk(toks, nx2).tag == selflex.
+                                                    tag_id("l_paren")) {
+                                                    with_args = true;
+                                                }
+                                                if (with_args and set_len > 0) {
+                                                    var want = false;
+                                                    var a3: usize = 0;
+                                                    let p_eso2 = (&mut eso[0]) as *mut usize;
+                                                    let p_esl2 = (&mut esl[0]) as *mut usize;
+                                                    let p_evo2 = (&mut evo[0]) as *mut usize;
+                                                    let p_evl2 = (&mut evl[0]) as *mut usize;
+                                                    let p_ehp2 = (&mut ehp[0]) as *mut usize;
+                                                    while (a3 < nset) {
+                                                        if (*(p_esl2 + a3) == set_len and blk_eq(
+                                                            src_base, *(p_eso2 + a3), set_off,
+                                                            set_len) and *(p_evl2 + a3) == var_tok.
+                                                            len) {
+                                                            if (blk_eq(src_base, *(p_evo2 + a3),
+                                                                var_tok.off, var_tok.len)) {
+                                                                want = *(p_ehp2 + a3) == 1;
+                                                                break;
+                                                            }
+                                                        }
+                                                        a3 += 1;
+                                                    }
+                                                    if (not want) {
+                                                        let dt = sc_tk(toks, r2);
+                                                        sc_report("E0606", dt.line, dt.col);
+                                                        count += 1;
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -4386,6 +4471,65 @@ fn sc_scan_error_match_exhaustive(toks: *mut selflex.Tok, n: usize, src_base: *m
         i += 1;
     }
     return count;
+}
+
+/// 判断某错误集变体的 payload 类型是否为**原始类型**（无 payload 返回 false）。
+fn sc_payload_is_prim(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, set_off: usize,
+    set_len: usize, var_off: usize, var_len: usize) -> bool {
+    var i: usize = 0;
+    while (i < n) {
+        if (sc_word_is(toks, i, src_base, "error")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident") and sc_tk(toks, k).len
+                == set_len and blk_eq(src_base, sc_tk(toks, k).off, set_off, set_len)) {
+                var m = k + 1;
+                while (m < n and sc_tk(toks, m).tag != selflex.tag_id("l_brace")) {
+                    m += 1;
+                }
+                if (m < n) {
+                    var d: usize = 1;
+                    m += 1;
+                    while (m < n and d > 0) {
+                        let tm = sc_tk(toks, m);
+                        if (tm.tag == selflex.tag_id("l_brace")) {
+                            d += 1;
+                            m += 1;
+                            continue;
+                        }
+                        if (tm.tag == selflex.tag_id("r_brace")) {
+                            d -= 1;
+                            m += 1;
+                            continue;
+                        }
+                        if (d == 1 and tm.tag == selflex.tag_id("ident") and tm.len == var_len
+                            and blk_eq(src_base, tm.off, var_off, var_len)) {
+                            var pk = m + 1;
+                            while (pk < n and sc_is_trivia(sc_tk(toks, pk).tag)) {
+                                pk += 1;
+                            }
+                            if (pk < n and sc_tk(toks, pk).tag == selflex.tag_id("colon")) {
+                                pk += 1;
+                                while (pk < n and sc_is_trivia(sc_tk(toks, pk).tag)) {
+                                    pk += 1;
+                                }
+                                if (pk < n and sc_tk(toks, pk).tag == selflex.tag_id("ident")) {
+                                    return sc_prim_kind(sc_name_at(src_base, sc_tk(toks, pk))) != 0;
+                                }
+                                return false;
+                            }
+                            return false;
+                        }
+                        m += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return true;
 }
 
 fn sc_is_stmt_start(t: usize) -> bool {
