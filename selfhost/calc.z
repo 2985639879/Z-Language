@@ -45,6 +45,17 @@ fn main() -> i32 {
         }
         i += 1;
     }
+    // 是否含 `struct`
+    var has_struct = false;
+    var si: usize = 0;
+    while (si + 6 <= @len(src)) {
+        if (src[si] == 115 and src[si + 1] == 116 and src[si + 2] == 114 and src[si + 3] == 117 and
+            src[si + 4] == 99 and src[si + 5] == 116) {
+            has_struct = true;
+            break;
+        }
+        si += 1;
+    }
     var n: usize = 0;
     if (has_while) {
         n = selfexpr.compile_flow_exit(out, src);
