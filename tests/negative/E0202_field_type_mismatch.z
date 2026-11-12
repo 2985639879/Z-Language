@@ -1,0 +1,14 @@
+module main;
+
+// 字段类型是 str，却赋给声明为 i32 的变量 → E0202（需要「类型 → 字段类型」表才能判定）。
+struct Rec {
+    name: str
+    n: i32
+}
+
+fn main() -> i32 {
+    let r: Rec = Rec { name: "hi", n: 3 };
+    let bad: i32 = r.name;
+    let ok: i32 = r.n;
+    return ok + bad;
+}

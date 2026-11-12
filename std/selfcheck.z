@@ -179,6 +179,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_comptime_array_len(toks, n, base);
     // --- 显式类型实参与期望类型冲突
     count += sc_scan_explicit_init_conflict(toks, n, base);
+    // --- 字段类型与声明类型不相容
+    count += sc_scan_field_type_mismatch(toks, n, base);
     // --- 聚合/原始类型的初始化形态不相容
     count += sc_scan_decl_init_shape(toks, n, base);
     // --- 声明类型与字面量种类不相容
@@ -3092,6 +3094,317 @@ fn sc_scan_decl_init_shape(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) 
         i += 1;
     }
     @free(types_raw, 512 * 16);
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// C-4：**类型 → 字段类型表**。只收模块级 struct/class 的**原始类型**字段；
+// 未知/聚合/泛型字段记为 kind 0（永不据此报错）。
+// ---------------------------------------------------------------------------
+
+const SC_MAX_FIELDS: usize = 512;
+
+/// 收集所有模块级 struct/class 的「类型名 + 字段名 + 字段 kind」到并行数组。
+fn sc_collect_field_kinds(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, tyo: *mut usize,
+    tyl: *mut usize, fno: *mut usize, fnl: *mut usize, fk: *mut usize, cap: usize) -> usize {
+    var count: usize = 0;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("l_brace")) {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("r_brace")) {
+            if (depth > 0) {
+                depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (depth == 0 and (t.tag == selflex.tag_id("kw_struct") or t.tag == selflex.tag_id(
+            "kw_class"))) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            // 跳过泛型参数表（`struct Box<T>`）
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let tyt = sc_tk(toks, k);
+                var m = k + 1;
+                while (m < n and sc_tk(toks, m).tag != selflex.tag_id("l_brace")) {
+                    m += 1;
+                }
+                if (m < n) {
+                    var d2: usize = 1;
+                    m += 1;
+                    while (m < n and d2 > 0) {
+                        let tm = sc_tk(toks, m);
+                        if (tm.tag == selflex.tag_id("l_brace")) {
+                            d2 += 1;
+                            m += 1;
+                            continue;
+                        }
+                        if (tm.tag == selflex.tag_id("r_brace")) {
+                            d2 -= 1;
+                            m += 1;
+                            continue;
+                        }
+                        // 字段：`name: Type`（d2 == 1，且不是 `fn` 声明）
+                        if (d2 == 1 and tm.tag == selflex.tag_id("ident") and at_next_colon(toks,
+                            n, m)) {
+                            // 跳过 `fn` 名与参数名
+                            var pv = m;
+                            var is_fn_name = false;
+                            while (pv > 0) {
+                                pv -= 1;
+                                let pt = sc_tk(toks, pv);
+                                if (sc_is_trivia(pt.tag)) {
+                                    continue;
+                                }
+                                if (pt.tag == selflex.tag_id("kw_fn")) {
+                                    is_fn_name = true;
+                                }
+                                break;
+                            }
+                            if (not is_fn_name) {
+                                // 跳过 `self: ...` 之类的方法参数（在括号里）
+                                var tyi = m + 1;
+                                while (tyi < n and sc_is_trivia(sc_tk(toks, tyi).tag)) {
+                                    tyi += 1;
+                                }
+                                if (tyi < n and sc_tk(toks, tyi).tag == selflex.tag_id("colon")) {
+                                    tyi += 1;
+                                    while (tyi < n and sc_is_trivia(sc_tk(toks, tyi).tag)) {
+                                        tyi += 1;
+                                    }
+                                    var kind: usize = 0;
+                                    if (tyi < n and sc_tk(toks, tyi).tag == selflex.tag_id(
+                                        "ident")) {
+                                        kind = sc_prim_kind(sc_name_at(src_base, sc_tk(toks, tyi)));
+                                    }
+                                    if (count < cap) {
+                                        *(tyo + count) = tyt.off;
+                                        * (tyl + count) = tyt.len;
+                                        * (fno + count) = tm.off;
+                                        * (fnl + count) = tm.len;
+                                        * (fk + count) = kind;
+                                        count += 1;
+                                    }
+                                }
+                            }
+                        }
+                        m += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+/// 查字段 kind：type_name + field_name → kind（0 表示未知/不存在）。
+fn sc_field_kind(tyo: *mut usize, tyl: *mut usize, fno: *mut usize, fnl: *mut usize, fk: *mut usize,
+    count: usize, src_base: *mut u8, ty_off: usize, ty_len: usize, fld_off: usize, fld_len: usize) -> usize {
+    var i: usize = 0;
+    while (i < count) {
+        let tl = *(tyl + i);
+        let fl = *(fnl + i);
+        if (tl == ty_len and fl == fld_len) {
+            var same = true;
+            var k: usize = 0;
+            while (k < tl) {
+                if (*(src_base + *(tyo + i) + k) != *(src_base + ty_off + k)) {
+                    same = false;
+                    break;
+                }
+                k += 1;
+            }
+            if (same) {
+                k = 0;
+                while (k < fl) {
+                    if (*(src_base + *(fno + i) + k) != *(src_base + fld_off + k)) {
+                        same = false;
+                        break;
+                    }
+                    k += 1;
+                }
+                if (same) {
+                    return *(fk + i);
+                }
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+/// `let x: <primitive> = <var>.<field>` 且字段 kind 已知且不相容 → E0202（报在字段访问起点）。
+fn sc_scan_field_type_mismatch(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var tyo = sc_zero_syms();
+    var tyl = sc_zero_syms();
+    var fno = sc_zero_syms();
+    var fnl = sc_zero_syms();
+    var fk = sc_zero_syms();
+    let p_tyo = (&mut tyo[0]) as *mut usize;
+    let p_tyl = (&mut tyl[0]) as *mut usize;
+    let p_fno = (&mut fno[0]) as *mut usize;
+    let p_fnl = (&mut fnl[0]) as *mut usize;
+    let p_fk = (&mut fk[0]) as *mut usize;
+    let nf = sc_collect_field_kinds(toks, n, src_base, p_tyo, p_tyl, p_fno, p_fnl, p_fk,
+        SC_MAX_FIELDS);
+    if (nf == 0) {
+        return 0;
+    }
+    // 变量 → 声明类型（`let v: T = ...`）
+    var vo = sc_zero_syms();
+    var vl = sc_zero_syms();
+    var vt_o = sc_zero_syms();
+    var vt_l = sc_zero_syms();
+    var nv: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_let") or t.tag == selflex.tag_id("kw_var")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                var c = k + 1;
+                while (c < n and sc_is_trivia(sc_tk(toks, c).tag)) {
+                    c += 1;
+                }
+                if (c < n and sc_tk(toks, c).tag == selflex.tag_id("colon")) {
+                    var ty = c + 1;
+                    while (ty < n and sc_is_trivia(sc_tk(toks, ty).tag)) {
+                        ty += 1;
+                    }
+                    if (ty < n and sc_tk(toks, ty).tag == selflex.tag_id("ident") and nv <
+                        SC_MAX_FIELDS) {
+                        let vn = sc_tk(toks, k);
+                        let tn = sc_tk(toks, ty);
+                        let p_vo = (&mut vo[0]) as *mut usize;
+                        let p_vl = (&mut vl[0]) as *mut usize;
+                        let p_vo2 = (&mut vt_o[0]) as *mut usize;
+                        let p_vl2 = (&mut vt_l[0]) as *mut usize;
+                        * (p_vo + nv) = vn.off;
+                        * (p_vl + nv) = vn.len;
+                        * (p_vo2 + nv) = tn.off;
+                        * (p_vl2 + nv) = tn.len;
+                        nv += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if (nv == 0) {
+        return 0;
+    }
+    var count: usize = 0;
+    i = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_let") or t.tag == selflex.tag_id("kw_var")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                var c = k + 1;
+                while (c < n and sc_is_trivia(sc_tk(toks, c).tag)) {
+                    c += 1;
+                }
+                if (c < n and sc_tk(toks, c).tag == selflex.tag_id("colon")) {
+                    var ty = c + 1;
+                    while (ty < n and sc_is_trivia(sc_tk(toks, ty).tag)) {
+                        ty += 1;
+                    }
+                    if (ty < n and sc_tk(toks, ty).tag == selflex.tag_id("ident")) {
+                        let decl_kind = sc_prim_kind(sc_name_at(src_base, sc_tk(toks, ty)));
+                        var eq = ty + 1;
+                        var guard: usize = 0;
+                        while (eq < n and guard < 24) {
+                            guard += 1;
+                            if (sc_tk(toks, eq).tag == selflex.tag_id("eq")) {
+                                break;
+                            }
+                            if (sc_tk(toks, eq).tag == selflex.tag_id("semicolon")) {
+                                break;
+                            }
+                            eq += 1;
+                        }
+                        if (decl_kind != 0 and eq < n and sc_tk(toks, eq).tag == selflex.tag_id(
+                            "eq")) {
+                            var v = eq + 1;
+                            while (v < n and sc_is_trivia(sc_tk(toks, v).tag)) {
+                                v += 1;
+                            }
+                            // 形如 `var.field` 且后面只有 `;`
+                            if (v + 2 < n and sc_tk(toks, v).tag == selflex.tag_id("ident") and
+                                sc_tk(toks, v + 1).tag == selflex.tag_id("dot") and sc_tk(toks, v +
+                                2).tag == selflex.tag_id("ident")) {
+                                var w = v + 3;
+                                while (w < n and sc_is_trivia(sc_tk(toks, w).tag)) {
+                                    w += 1;
+                                }
+                                let simple = w < n and sc_tk(toks, w).tag == selflex.tag_id(
+                                    "semicolon");
+                                if (simple) {
+                                    let vn = sc_tk(toks, v);
+                                    let fld = sc_tk(toks, v + 2);
+                                    // 变量声明类型
+                                    var tty_off: usize = 0;
+                                    var tty_len: usize = 0;
+                                    var found_var = false;
+                                    var d: usize = 0;
+                                    let p_vo = (&mut vo[0]) as *mut usize;
+                                    let p_vl = (&mut vl[0]) as *mut usize;
+                                    let p_vo2 = (&mut vt_o[0]) as *mut usize;
+                                    let p_vl2 = (&mut vt_l[0]) as *mut usize;
+                                    while (d < nv) {
+                                        let ol = *(p_vl + d);
+                                        if (ol == vn.len) {
+                                            var same = true;
+                                            var q: usize = 0;
+                                            while (q < ol) {
+                                                if (*(src_base + *(p_vo + d) + q) != *(src_base
+                                                    + vn.off + q)) {
+                                                    same = false;
+                                                    break;
+                                                }
+                                                q += 1;
+                                            }
+                                            if (same) {
+                                                tty_off = *(p_vo2 + d);
+                                                tty_len = *(p_vl2 + d);
+                                                found_var = true;
+                                                break;
+                                            }
+                                        }
+                                        d += 1;
+                                    }
+                                    if (found_var) {
+                                        let fkind = sc_field_kind(p_tyo, p_tyl, p_fno, p_fnl,
+                                            p_fk, nf, src_base, tty_off, tty_len, fld.off, fld.len);
+                                        if (fkind != 0 and sc_kinds_clash(decl_kind, fkind)) {
+                                            sc_report("E0202", vn.line, vn.col);
+                                            count += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
     return count;
 }
 
