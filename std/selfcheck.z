@@ -205,6 +205,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_comptime_array_len(toks, n, base);
     // --- 显式类型实参与期望类型冲突
     count += sc_scan_explicit_init_conflict(toks, n, base);
+    // --- 借用冲突
+    count += sc_scan_borrow_conflicts(toks, n, base);
     // --- 泛型无法推断
     count += sc_scan_inference_failures(toks, n, base);
     // --- 泛型约束不满足
@@ -5901,6 +5903,174 @@ fn sc_scan_inference_failures(toks: *mut selflex.Tok, n: usize, src_base: *mut u
                         }
                         sc_report("E0502", rep_tok.line, rep_tok.col);
                         count += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// C-14：E0303 借用冲突（两条可判定形态）
+//   (a) `&mut x` 其中 x 是 `let` 绑定（不可变） → 报在 `&`
+//   (b) 同一块内 `let v = &mut x;` 之后再次 `&x` / `&mut x` → 报在**名字**与 `&` 两处
+// ---------------------------------------------------------------------------
+
+fn sc_scan_borrow_conflicts(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var count: usize = 0;
+    // 预算每个 token 的花括号深度
+    var depth_at = sc_zero_syms();
+    let p_d = (&mut depth_at[0]) as *mut usize;
+    var cur: usize = 0;
+    var di: usize = 0;
+    while (di < n and di < SC_MAX_SYMS) {
+        let td = sc_tk(toks, di);
+        if (td.tag == selflex.tag_id("r_brace")) {
+            if (cur > 0) {
+                cur -= 1;
+            }
+        }
+        * (p_d + di) = cur;
+        if (td.tag == selflex.tag_id("l_brace")) {
+            cur += 1;
+        }
+        di += 1;
+    }
+    // --- (a) `&mut <name>`：就近声明若是 `let`（不可变）→ 报在 `&`
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("amp")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            var is_mut = false;
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("kw_mut")) {
+                is_mut = true;
+                k += 1;
+                while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                    k += 1;
+                }
+            }
+            if (is_mut and k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let nt = sc_tk(toks, k);
+                // 向前找同名声明（跳过跨作用域）
+                var q = i;
+                var found_kind: usize = 0; // 1=let 2=var
+                var steps: usize = 0;
+                while (q > 0 and steps < 512) {
+                    steps += 1;
+                    q -= 1;
+                    let tq = sc_tk(toks, q);
+                    if (sc_is_trivia(tq.tag)) {
+                        continue;
+                    }
+                    if (*(p_d + q) != *(p_d + i)) {
+                        break; // 出了当前块
+                    }
+                    if ((tq.tag == selflex.tag_id("kw_let") or tq.tag == selflex.tag_id("kw_var"))) {
+                        var n2 = q + 1;
+                        while (n2 < n and sc_is_trivia(sc_tk(toks, n2).tag)) {
+                            n2 += 1;
+                        }
+                        if (n2 < n and sc_tk(toks, n2).tag == selflex.tag_id("ident") and sc_tk(
+                            toks, n2).len == nt.len and blk_eq(src_base, sc_tk(toks, n2).off, nt.off,
+                            nt.len)) {
+                            found_kind = if (tq.tag == selflex.tag_id("kw_let")) {
+                                1
+                            } else {
+                                2
+                            };
+                            break;
+                        }
+                    }
+                }
+                // 只对**整个绑定**的借用判定：`&mut x.f` / `&mut x[i]` 是借用字段/元素，
+                // 其合法性取决于 x 是否为指针，语法层不可判定 → 跳过。
+                var af = k + 1;
+                while (af < n and sc_is_trivia(sc_tk(toks, af).tag)) {
+                    af += 1;
+                }
+                let part_access = af < n and (sc_tk(toks, af).tag == selflex.tag_id("dot") or
+                    sc_tk(toks, af).tag == selflex.tag_id("l_bracket"));
+                if (found_kind == 1 and not part_access) {
+                    sc_report("E0303", t.line, t.col);
+                    count += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    // --- (b) `let v = &mut x;` 之后的第二次借用（同块内）
+    i = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_let") or t.tag == selflex.tag_id("kw_var")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                var eq = k + 1;
+                while (eq < n and sc_is_trivia(sc_tk(toks, eq).tag)) {
+                    eq += 1;
+                }
+                if (eq < n and sc_tk(toks, eq).tag == selflex.tag_id("eq")) {
+                    var a = eq + 1;
+                    while (a < n and sc_is_trivia(sc_tk(toks, a).tag)) {
+                        a += 1;
+                    }
+                    if (a + 1 < n and sc_tk(toks, a).tag == selflex.tag_id("amp")) {
+                        var m = a + 1;
+                        while (m < n and sc_is_trivia(sc_tk(toks, m).tag)) {
+                            m += 1;
+                        }
+                        var is_mut2 = false;
+                        if (m < n and sc_tk(toks, m).tag == selflex.tag_id("kw_mut")) {
+                            is_mut2 = true;
+                            m += 1;
+                            while (m < n and sc_is_trivia(sc_tk(toks, m).tag)) {
+                                m += 1;
+                            }
+                        }
+                        if (is_mut2 and m < n and sc_tk(toks, m).tag == selflex.tag_id("ident")) {
+                            let borrow_name = sc_tk(toks, m);
+                            var j = m + 1;
+                            while (j < n) {
+                                let tj = sc_tk(toks, j);
+                                if (*(p_d + j) < *(p_d + i) or (*(p_d + j) == *(p_d + i) and tj.
+                                    tag == selflex.tag_id("r_brace"))) {
+                                    break;
+                                }
+                                if (tj.tag == selflex.tag_id("amp")) {
+                                    var a2 = j + 1;
+                                    while (a2 < n and sc_is_trivia(sc_tk(toks, a2).tag)) {
+                                        a2 += 1;
+                                    }
+                                    if (a2 < n and sc_tk(toks, a2).tag == selflex.tag_id(
+                                        "kw_mut")) {
+                                        a2 += 1;
+                                        while (a2 < n and sc_is_trivia(sc_tk(toks, a2).tag)) {
+                                            a2 += 1;
+                                        }
+                                    }
+                                    if (a2 < n and sc_tk(toks, a2).tag == selflex.tag_id("ident")
+                                        and sc_tk(toks, a2).len == borrow_name.len and blk_eq(
+                                        src_base, sc_tk(toks, a2).off, borrow_name.off, borrow_name.
+                                        len)) {
+                                        sc_report("E0303", sc_tk(toks, a2).line, sc_tk(toks, a2)
+                                            .col);
+                                        sc_report("E0303", tj.line, tj.col);
+                                        count += 2;
+                                        break;
+                                    }
+                                }
+                                j += 1;
+                            }
+                        }
                     }
                 }
             }
