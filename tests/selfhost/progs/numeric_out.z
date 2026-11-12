@@ -1,0 +1,14 @@
+module main;
+
+// 参考实现版：数字输出（1 到 5，空格分隔），用于与 Z 后端 write_int 的 stdout 逐字节对比。
+import std.io;
+
+fn main() -> !void {
+    var i: i32 = 1;
+    while (i <= 5) {
+        io.print_int(i as i64);
+        io.print(" ");
+        i += 1;
+    }
+    io.newline();
+}

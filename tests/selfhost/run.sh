@@ -518,6 +518,24 @@ if [ -x "$TMP/zcalc" ]; then
     fi
 fi
 
+# 19) 数字输出：Z 后端 `write_int` 与参考实现 `io.print_int` 的 stdout 逐字节相同
+if [ -x "$TMP/zcalc" ]; then
+    NUM_Z='fn main() -> i32 { let i = 1; while (i <= 5) { write_int(i); write_str(" "); i = i + 1; } write_str("\n"); return 0; }'
+    if "$Z" build tests/selfhost/progs/numeric_out.z -o "$TMP/ref-num" >/dev/null 2>&1 &&
+       "$TMP/zcalc" "$TMP/z-num" "$NUM_Z" >/dev/null 2>&1; then
+        chmod +x "$TMP/z-num" 2>/dev/null || true
+        "$TMP/ref-num" >"$TMP/num_ref.txt" 2>/dev/null
+        "$TMP/z-num" >"$TMP/num_z.txt" 2>/dev/null
+        if cmp -s "$TMP/num_ref.txt" "$TMP/num_z.txt" && [ -s "$TMP/num_z.txt" ]; then
+            ok "numeric output: write_int matches io.print_int byte for byte"
+        else
+            bad "numeric output mismatch" "ref=[$(cat "$TMP/num_ref.txt")] z=[$(cat "$TMP/z_num.txt" 2>/dev/null || cat "$TMP/num_z.txt")]"
+        fi
+    else
+        bad "numeric output build" "one compiler failed"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

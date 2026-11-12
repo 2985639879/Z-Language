@@ -1,5 +1,5 @@
 
-## 阶段完成度总表（M3-156 终版，全部数字来自门禁实测）
+## 阶段完成度总表（M3-157 终版，全部数字来自门禁实测）
 
 | 阶段 | 判据（可复现） | 实测 | 状态 |
 |---|---|---|---|
@@ -15,7 +15,7 @@
 
 1. **C 阶段 9 个未覆盖用例**：7 个需要 **comptime 求值器**（常量数组越界、不可变赋值、不支持表达式、
    未知符号、类型实参），1 个需要**跨文件签名表**（`text.find` 返回 `?usize`），1 个需要**逐函数错误集摘要**
-   （`E0606` 多跳传播）。逐条原因见下方"阶段总表（M3-156）"。
+   （`E0606` 多跳传播）。逐条原因见下方"阶段总表（M3-157）"。
 2. **D1 剩余**：`for`/`match`、数组、字符串作值、结构体数组、完全错误处理；以及 **PE/COFF 写出器**（Windows）。
    因此 **`z build --cc=self` 未实现**，文档与 CLI 均未声称可用。
 3. **Windows**：客户端 + 服务端 + GUI 已实现并由 `tests/winrt` 6/6、`tests/wingui` 7/7 覆盖，
@@ -29,10 +29,10 @@ export PATH=/home/ZLanguage/.toolchain/bin:$PATH
 zig build test                      # 单元测试
 sh tests/run.sh                     # 51 正例 + 79 负例
 ./z test std                        # std 自测 57 个模块
-bash tests/selfhost/run.sh          # 29 项：A/B1/B2/B3/C/D1 全部判据
+bash tests/selfhost/run.sh          # 30 项：A/B1/B2/B3/C/D1 全部判据
 bash tests/winrt/run.sh             # Windows 交叉编译 6 项
 bash tests/wingui/run.sh            # Win32 GUI 7 项
-bash tools/fmt_check.sh             # 格式化 288 文件
+bash tools/fmt_check.sh             # 格式化 289 文件
 bash tools/lint_gate.sh             # lint 65 文件
 bash tools/docs_check.sh            # 文档一致性
 ```
@@ -92,7 +92,7 @@ bash tools/docs_check.sh            # 文档一致性
   的自测，再切主链路）。
 - 规模估计：~6k 行 Z，需要 Z 侧先补齐「泛型 + 变体 + 指针运算」等自身表达力。
 
-### 阶段总表（M3-156，如实结论）
+### 阶段总表（M3-157，如实结论）
 
 **C 阶段：诊断覆盖 70/79（89%），零错报、零误报、无 panic。**
 覆盖的判定一律是"单文件 token 流可判定"；剩余 9 个用例的缺口**不是没写完，而是当前架构判不了**：

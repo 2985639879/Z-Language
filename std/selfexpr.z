@@ -2838,10 +2838,10 @@ pub fn compile_fn_exit(out_path: str, src: str) -> usize {
         * (code + (c + 2)) = 0xe5;
         c += 3;
         * (code + c) = 0x48;
-        * (code + (c + 1)) = 0x83;
+        * (code + (c + 1)) = 0x81;
         * (code + (c + 2)) = 0xec;
-        * (code + (c + 3)) = 0x80;
-        c += 4;
+        put32le(code, c + 3, 192);
+        c += 7;
         // 形参入槽：标量直接 spill；结构体形参寄存器里是地址，按 [reg-8k] 拷进本地槽
         * (ctx + FE_CTX_SLOT) = 0;
         var pidx: usize = 0;
@@ -3766,6 +3766,96 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * (ctx + 1) = *(ctx + 1) + 1;
             * (code + c) = 0xba;
             put32le(code, c + 1, dl as u32);
+            c += 5;
+            * (code + c) = 0x0f;
+            * (code + (c + 1)) = 0x05;
+            c += 2;
+            continue;
+        }
+        // write_int(<expr>);  —— 十进制输出非负整数（缓冲区在栈帧末尾）
+        if (kw_at(src, *pos, "write_int")) {
+            *pos += 9;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 40) {
+                *err = true;
+                return c;
+            }
+            * pos += 1;
+            c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+                cto, ctl, nc, ctx);
+            if (*err) {
+                return c;
+            }
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 41) {
+                *pos += 1;
+            }
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 59) {
+                *pos += 1;
+            }
+            // lea r8,[rbp-136]  → 4c 8d 85 78 ff ff ff
+            * (code + c) = 0x4c;
+            * (code + (c + 1)) = 0x8d;
+            * (code + (c + 2)) = 0x85;
+            put32le(code, c + 3, (0 - 136) as u32);
+            c += 7;
+            // xor ecx,ecx
+            * (code + c) = 0x31;
+            * (code + (c + 1)) = 0xc9;
+            c += 2;
+            // mov esi,10
+            * (code + c) = 0xbe;
+            put32le(code, c + 1, 10);
+            c += 5;
+            let dloop = c;
+            // cdq; idiv esi
+            * (code + c) = 0x99;
+            c += 1;
+            * (code + c) = 0xf7;
+            * (code + (c + 1)) = 0xfe;
+            c += 2;
+            // add dl,48
+            * (code + c) = 0x80;
+            * (code + (c + 1)) = 0xc2;
+            * (code + (c + 2)) = 48;
+            c += 3;
+            // dec r8
+            * (code + c) = 0x49;
+            * (code + (c + 1)) = 0xff;
+            * (code + (c + 2)) = 0xc8;
+            c += 3;
+            // mov [r8],dl
+            * (code + c) = 0x41;
+            * (code + (c + 1)) = 0x88;
+            * (code + (c + 2)) = 0x10;
+            c += 3;
+            // inc ecx
+            * (code + c) = 0xff;
+            * (code + (c + 1)) = 0xc1;
+            c += 2;
+            // test eax,eax
+            * (code + c) = 0x85;
+            * (code + (c + 1)) = 0xc0;
+            c += 2;
+            // jnz dloop
+            * (code + c) = 0x0f;
+            * (code + (c + 1)) = 0x85;
+            put32le(code, c + 2, ((dloop as i64) - ((c + 6) as i64)) as u32);
+            c += 6;
+            // write(1, r8, ecx)
+            * (code + c) = 0x89;
+            * (code + (c + 1)) = 0xca;
+            c += 2;
+            * (code + c) = 0x4c;
+            * (code + (c + 1)) = 0x89;
+            * (code + (c + 2)) = 0xc6;
+            c += 3;
+            * (code + c) = 0xbf;
+            put32le(code, c + 1, 1);
+            c += 5;
+            * (code + c) = 0xb8;
+            put32le(code, c + 1, 1);
             c += 5;
             * (code + c) = 0x0f;
             * (code + (c + 1)) = 0x05;
