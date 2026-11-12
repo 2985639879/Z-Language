@@ -206,7 +206,7 @@ fi
 if "$Z" build selfhost/diag.z -o "$TMP/zdiag" >"$TMP/diagbuild.log" 2>&1; then
     ok "build selfhost/diag.z (Z-written diagnostic scanner)"
     # 覆盖地板：至少 23 个负向文件能报出**与参考一致**的诊断（只增不减）
-    COVERAGE_FLOOR=71
+    COVERAGE_FLOOR=72
     dfail=""
     dcount=0
     dhit=0
@@ -658,18 +658,24 @@ if [ -x "$ROOT/zig-out/bin/zself" ]; then
     fi
 fi
 
-# 24) 带载荷枚举变体（`.number(n) =>`）必须**明确拒绝**，不生成错代码
+# 24) 带载荷枚举变体：`.number(n) =>` 现在是**正向能力**（曾被显式拒绝，M3-183 起支持）
 if [ -x "$TMP/zcalc" ]; then
-    if "$TMP/zcalc" "$TMP/pl.bin" 'enum Op { add number(i32) } fn ev(o: i32) -> i32 { match o { .add => { return 1; } .number(n) => { return n; } } } fn main() -> i32 { return ev(0); }' >/dev/null 2>&1; then
-        bad "payload variant must be rejected" "compiled anyway (would be wrong code)"
+    if "$TMP/zcalc" "$TMP/pl.bin" 'enum Op { add number(i32) } fn ev(o: i32) -> i32 { match o { .add => { return 1; } .number(n) => { return n + 100; } } } fn main() -> i32 { let o = .number(5); return ev(o); }' >/dev/null 2>&1; then
+        chmod +x "$TMP/pl.bin" 2>/dev/null || true
+        "$TMP/pl.bin" >/dev/null 2>&1; pl_rc=$?
+        if [ "$pl_rc" = "105" ]; then
+            ok "payload enum variant: .number(5) binds n and evaluates to 105"
+        else
+            bad "payload enum variant" "exit=$pl_rc, want 105"
+        fi
     else
-        ok "payload enum variants (.number(n) =>) are explicitly rejected, not miscompiled"
+        bad "payload enum variant" "compilation failed"
     fi
-    # 反向确认：同一枚举里无载荷的变体仍可用
-    if "$TMP/zcalc" "$TMP/pl2.bin" 'enum Op { add number(i32) } fn main() -> i32 { let o = .add; return o; }' >/dev/null 2>&1; then
+    # 同一枚举里无载荷的变体仍然可用
+    if "$TMP/zcalc" "$TMP/pl2.bin" 'enum Op { add number(i32) } fn ev(o: i32) -> i32 { match o { .add => { return 7; } .number(n) => { return n; } } } fn main() -> i32 { let o = .add; return ev(o); }' >/dev/null 2>&1; then
         chmod +x "$TMP/pl2.bin" 2>/dev/null || true
         "$TMP/pl2.bin" >/dev/null 2>&1
-        if [ "$?" = "0" ]; then ok "enum with a payload variant still usable for payload-free variants"; else bad "payload-free variant" "wrong exit code"; fi
+        if [ "$?" = "7" ]; then ok "payload-free variant in a payload enum still works"; else bad "payload-free variant" "wrong exit code"; fi
     else
         bad "payload-free variant" "declaration broke the scan"
     fi

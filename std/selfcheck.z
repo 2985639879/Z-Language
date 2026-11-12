@@ -276,6 +276,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
         }
         @free(fb_raw, 256 * 16);
     }
+    // --- 可空值当作算术操作数（跨文件签名表：`import std.text;` 后 `text.find(..)` 返回 `?usize`）
+    count += sc_scan_xmod_nullable_value(toks, n, base);
     // --- 字段类型与声明类型不相容
     count += sc_scan_field_type_mismatch(toks, n, base);
     // --- 聚合/原始类型的初始化形态不相容
@@ -3800,6 +3802,430 @@ fn sc_scan_nullable_as_value(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
         i += 1;
     }
     return count;
+}
+
+// ---------------------------------------------------------------------------
+// C-6b：**跨文件签名表**（内建、逐条核对 std 源码；只做能证明的部分）
+//
+// 场景：`tests/negative/E0401_optional_as_value.z`
+//     import std.text;
+//     let idx = text.find("abc", "b");   // std/text.z:33 → ?usize
+//     let n = idx + 1;                  // 可空值当值用 → E0401（与参考实现一致）
+//
+// 边界（宁漏报、不误报）：
+//  * 只收录**模块级** `pub fn … -> ?T`；方法调用（`v.get(0)`）需要类型推断，不收录。
+//  * 只有本文件**确实 import 了该模块**、且别名与调用点一致时才生效，
+//    避免把 `x.find(..)` 这类成员调用当成模块函数。
+//  * 只有初始化表达式**恰好**是 `alias.fn(…)` 且其后紧跟 `;` 时才算可空；
+//    被 `orelse` / `.?` / `catch` / `as` 处理过的一律不算。
+//  * 只在**同一个函数作用域**内、且同名变量此后**没有**被重新声明（形参 / `|v|` 捕获 /
+//    `for` 变量 / 再次 `let`）时才判定；任何遮挡都会让判定失效（漏报）。
+//  * 只报「可空值直接作为算术操作数」（`+ - * / %`），其余上下文一律不报。
+// ---------------------------------------------------------------------------
+
+const SC_MAX_XMOD: usize = 64;
+
+/// 取 src_base 上 (off, len) 处的 str。
+fn sc_str_at(src_base: *mut u8, off: usize, len: usize) -> str {
+    return selflex.substr_ptr(src_base, off, off + len);
+}
+
+/// token 的名字是否等于 src_base 上 (off, len) 处的名字。
+fn sc_same_name(src_base: *mut u8, t: selflex.Tok, off: usize, len: usize) -> bool {
+    if (t.len != len) {
+        return false;
+    }
+    return blk_eq(src_base, t.off, off, len);
+}
+
+/// `import <a>.<b> [as <c>]` → 别名（默认模块末段）+ 模块末段（用 src_base 偏移表示）。
+fn sc_collect_import_aliases(toks: *mut selflex.Tok, n: usize, ao: *mut usize, al: *mut usize,
+    mo: *mut usize, ml: *mut usize, cap: usize) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag != selflex.tag_id("kw_import")) {
+            i += 1;
+            continue;
+        }
+        var last_off = usize_max();
+        var last_len: usize = 0;
+        var as_off = usize_max();
+        var as_len: usize = 0;
+        var saw_as = false;
+        var j = i + 1;
+        while (j < n) {
+            let tj = sc_tk(toks, j);
+            if (tj.tag == selflex.tag_id("semicolon")) {
+                break;
+            }
+            if (sc_is_trivia(tj.tag) == false) {
+                if (tj.tag == selflex.tag_id("kw_as")) {
+                    saw_as = true;
+                } else if (tj.tag == selflex.tag_id("ident")) {
+                    if (saw_as) {
+                        if (as_off == usize_max()) {
+                            as_off = tj.off;
+                            as_len = tj.len;
+                        }
+                    } else {
+                        last_off = tj.off;
+                        last_len = tj.len;
+                    }
+                }
+            }
+            j += 1;
+        }
+        if (last_off != usize_max() and count < cap) {
+            *(mo + count) = last_off;
+            * (ml + count) = last_len;
+            if (as_off != usize_max()) {
+                *(ao + count) = as_off;
+                * (al + count) = as_len;
+            } else {
+                *(ao + count) = last_off;
+                * (al + count) = last_len;
+            }
+            count += 1;
+        }
+        i = j + 1;
+    }
+    return count;
+}
+
+/// 跨文件签名表：`<mod>.<fn>` 是否**必定**返回可空类型。
+/// 每条都对应 std 源码里的模块级 `pub fn … -> ?T`（注释给出文件:行号）。
+fn sc_xmod_nullable_fn(src_base: *mut u8, moff: usize, mlen: usize, foff: usize, flen: usize) -> bool {
+    let m = sc_str_at(src_base, moff, mlen);
+    let f = sc_str_at(src_base, foff, flen);
+    if (text.eql(m, "text")) {
+        // std/text.z:33 find / :43 find_naive / :54 find_scalar / :85 find_from / :118 index_of
+        return text.eql(f, "find") or text.eql(f, "find_naive") or text.eql(f, "find_scalar") or text.eql(
+            f, "find_from") or text.eql(f, "index_of");
+    }
+    if (text.eql(m, "json")) {
+        // std/json.z:636 json_get / :666 json_at / :673..:697 json_as_*
+        return text.eql(f, "json_get") or text.eql(f, "json_at") or text.eql(f, "json_as_i64") or text.eql(
+            f, "json_as_f64") or text.eql(f, "json_as_str") or text.eql(f, "json_as_bool");
+    }
+    if (text.eql(m, "config")) {
+        // std/config.z:353 config_get / :400 config_get_i64 / :408 config_get_bool / :465 config_resolve
+        return text.eql(f, "config_get") or text.eql(f, "config_get_i64") or text.eql(f,
+            "config_get_bool") or text.eql(f, "config_resolve");
+    }
+    if (text.eql(m, "process")) {
+        // std/process.z:26 proc_env
+        return text.eql(f, "proc_env");
+    }
+    if (text.eql(m, "time")) {
+        // std/time.z:299 time_parse_rfc3339
+        return text.eql(f, "time_parse_rfc3339");
+    }
+    if (text.eql(m, "log")) {
+        // std/log.z:1069 log_recent_at
+        return text.eql(f, "log_recent_at");
+    }
+    if (text.eql(m, "trace")) {
+        // std/trace.z:839 trace_span_at
+        return text.eql(f, "trace_span_at");
+    }
+    if (text.eql(m, "cli")) {
+        // std/cli.z:523 cli_resolve_value
+        return text.eql(f, "cli_resolve_value");
+    }
+    if (text.eql(m, "encoding")) {
+        // std/encoding.z:358 query_param_parse
+        return text.eql(f, "query_param_parse");
+    }
+    if (text.eql(m, "gui")) {
+        // std/gui.z:1127 gui_poll
+        return text.eql(f, "gui_poll");
+    }
+    if (text.eql(m, "http2")) {
+        // std/http2.z:1184 h2_dyn_get / :1593 h2_hdrblock_new
+        return text.eql(f, "h2_dyn_get") or text.eql(f, "h2_hdrblock_new");
+    }
+    if (text.eql(m, "http_client")) {
+        // std/http_client.z:305 http_response_header
+        return text.eql(f, "http_response_header");
+    }
+    if (text.eql(m, "http_ext")) {
+        // std/http_ext.z:335 idempotency_key / :355 idempotency_get
+        return text.eql(f, "idempotency_key") or text.eql(f, "idempotency_get");
+    }
+    return false;
+}
+
+/// `let|var <name>_i = <import 别名>.<表内函数>(…)`，且调用结果**未**被处理
+/// （紧跟的必须就是 `;`）→ true。
+fn sc_let_is_xmod_nullable(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, name_i: usize,
+    ao: *mut usize, al: *mut usize, mo: *mut usize, ml: *mut usize, nimp: usize) -> bool {
+    var eq = name_i + 1;
+    var guard: usize = 0;
+    while (eq < n and guard < 32) {
+        guard += 1;
+        let te = sc_tk(toks, eq);
+        if (te.tag == selflex.tag_id("eq")) {
+            break;
+        }
+        if (te.tag == selflex.tag_id("semicolon") or te.tag == selflex.tag_id("l_brace")) {
+            return false;
+        }
+        eq += 1;
+    }
+    if (eq >= n or sc_tk(toks, eq).tag != selflex.tag_id("eq")) {
+        return false;
+    }
+    var v = eq + 1;
+    while (v < n and sc_is_trivia(sc_tk(toks, v).tag)) {
+        v += 1;
+    }
+    if (v + 3 >= n) {
+        return false;
+    }
+    let ta = sc_tk(toks, v);
+    if (ta.tag != selflex.tag_id("ident")) {
+        return false;
+    }
+    if (sc_tk(toks, v + 1).tag != selflex.tag_id("dot")) {
+        return false;
+    }
+    let tf = sc_tk(toks, v + 2);
+    if (tf.tag != selflex.tag_id("ident")) {
+        return false;
+    }
+    var lp = v + 3;
+    while (lp < n and sc_is_trivia(sc_tk(toks, lp).tag)) {
+        lp += 1;
+    }
+    if (lp >= n or sc_tk(toks, lp).tag != selflex.tag_id("l_paren")) {
+        return false;
+    }
+    // 别名 → 模块末段（只认本文件真的 import 过的模块）
+    var ie: usize = 0;
+    var moff = usize_max();
+    var mlen: usize = 0;
+    while (ie < nimp) {
+        if (sc_same_name(src_base, ta, *(ao + ie), *(al + ie))) {
+            moff = *(mo + ie);
+            mlen = *(ml + ie);
+            break;
+        }
+        ie += 1;
+    }
+    if (moff == usize_max()) {
+        return false;
+    }
+    if (sc_xmod_nullable_fn(src_base, moff, mlen, tf.off, tf.len) == false) {
+        return false;
+    }
+    // 实参表闭合后必须紧跟 `;`：被 `orelse` / `.?` / `catch` / `as` 处理过就不算可空
+    var depth: usize = 0;
+    var q = lp;
+    var close = usize_max();
+    while (q < n) {
+        let tq = sc_tk(toks, q);
+        if (tq.tag == selflex.tag_id("l_paren")) {
+            depth += 1;
+        } else if (tq.tag == selflex.tag_id("r_paren")) {
+            depth -= 1;
+            if (depth == 0) {
+                close = q;
+                break;
+            }
+        }
+        q += 1;
+    }
+    if (close == usize_max()) {
+        return false;
+    }
+    var w = close + 1;
+    while (w < n and sc_is_trivia(sc_tk(toks, w).tag)) {
+        w += 1;
+    }
+    if (w >= n) {
+        return false;
+    }
+    return sc_tk(toks, w).tag == selflex.tag_id("semicolon");
+}
+
+/// 跨文件可空值被当作算术操作数 → E0401（报在这个变量上）。
+fn sc_scan_xmod_nullable_value(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    if (n == 0) {
+        return 0;
+    }
+    let total = SC_MAX_XMOD * 8 * 7 + n * 16;
+    var buf_raw = @alloc(total) catch |e| {
+        return 0;
+    };
+    let buf = buf_raw as *mut usize;
+    let ao = buf;
+    let al = buf + SC_MAX_XMOD;
+    let mo = buf + SC_MAX_XMOD * 2;
+    let ml = buf + SC_MAX_XMOD * 3;
+    let d_off = buf + SC_MAX_XMOD * 4;
+    let d_len = buf + SC_MAX_XMOD * 5;
+    let d_idx = buf + SC_MAX_XMOD * 6;
+    let marks = buf + SC_MAX_XMOD * 7;
+    let scopes = marks + n;
+    let nimp = sc_collect_import_aliases(toks, n, ao, al, mo, ml, SC_MAX_XMOD);
+    var z: usize = 0;
+    while (z < n) {
+        *(marks + z) = 0;
+        z += 1;
+    }
+    sc_fn_scope_ids(toks, n, scopes);
+    // ① 可空声明的位点：`let|var x = <别名>.<表内函数>(…)`
+    var ndecl: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_let") or t.tag == selflex.tag_id("kw_var")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident") and *(marks + k) == 0) {
+                if (sc_let_is_xmod_nullable(toks, n, src_base, k, ao, al, mo, ml, nimp) and
+                    ndecl < SC_MAX_XMOD) {
+                    let tk2 = sc_tk(toks, k);
+                    * (marks + k) = 2;
+                    * (d_off + ndecl) = tk2.off;
+                    * (d_len + ndecl) = tk2.len;
+                    * (d_idx + ndecl) = k;
+                    ndecl += 1;
+                } else {
+                    *(marks + k) = 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    if (ndecl == 0) {
+        @free(buf_raw, total);
+        return 0;
+    }
+    // ② 其它声明位点（`for x in` / 形参 / `|v|` 捕获）：只会让判定失效（漏报），不会误报
+    var i2: usize = 0;
+    while (i2 < n) {
+        let t2 = sc_tk(toks, i2);
+        if (t2.tag == selflex.tag_id("kw_for")) {
+            var k = i2 + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident") and *(marks + k) == 0) {
+                *(marks + k) = 1;
+            }
+        } else if (t2.tag == selflex.tag_id("kw_fn")) {
+            var k = i2 + 1;
+            var lp = usize_max();
+            var guard: usize = 0;
+            while (k < n and guard < 96) {
+                guard += 1;
+                let tk2 = sc_tk(toks, k);
+                if (tk2.tag == selflex.tag_id("l_paren")) {
+                    lp = k;
+                    break;
+                }
+                if (tk2.tag == selflex.tag_id("l_brace") or tk2.tag == selflex.tag_id(
+                    "semicolon") or tk2.tag == selflex.tag_id("arrow")) {
+                    break;
+                }
+                k += 1;
+            }
+            if (lp != usize_max()) {
+                var depth: usize = 0;
+                var q = lp;
+                while (q < n) {
+                    let tq = sc_tk(toks, q);
+                    if (tq.tag == selflex.tag_id("l_paren")) {
+                        depth += 1;
+                    } else if (tq.tag == selflex.tag_id("r_paren")) {
+                        depth -= 1;
+                        if (depth == 0) {
+                            break;
+                        }
+                    } else if (depth == 1 and tq.tag == selflex.tag_id("ident")) {
+                        var r = q + 1;
+                        while (r < n and sc_is_trivia(sc_tk(toks, r).tag)) {
+                            r += 1;
+                        }
+                        if (r < n and sc_tk(toks, r).tag == selflex.tag_id("colon") and *(marks
+                            + q) == 0) {
+                            *(marks + q) = 1;
+                        }
+                    }
+                    q += 1;
+                }
+            }
+        } else if (t2.tag == selflex.tag_id("pipe")) {
+            var k = i2 + 1;
+            while (k < n) {
+                let tk2 = sc_tk(toks, k);
+                if (tk2.tag == selflex.tag_id("ident")) {
+                    if (*(marks + k) == 0) {
+                        *(marks + k) = 1;
+                    }
+                } else if (tk2.tag != selflex.tag_id("comma") and sc_is_trivia(tk2.tag) == false) {
+                    break;
+                }
+                k += 1;
+            }
+        }
+        i2 += 1;
+    }
+    // ③ 同一函数作用域内、同名未被遮挡的使用点：可空值直接作为算术操作数 → E0401
+    var cnt: usize = 0;
+    var dI: usize = 0;
+    while (dI < ndecl) {
+        let di = *(d_idx + dI);
+        let noff = *(d_off + dI);
+        let nlen = *(d_len + dI);
+        let dscope = *(scopes + di);
+        var u = di + 1;
+        while (u < n) {
+            if (*(scopes + u) != dscope) {
+                break;
+            }
+            let ut = sc_tk(toks, u);
+            if (*(marks + u) != 0) {
+                if (sc_same_name(src_base, ut, noff, nlen)) {
+                    break;
+                }
+                u += 1;
+                continue;
+            }
+            if (ut.tag == selflex.tag_id("ident") and sc_same_name(src_base, ut, noff, nlen)) {
+                var prev_ok = true;
+                var p = u;
+                while (p > 0) {
+                    p -= 1;
+                    let pt = sc_tk(toks, p);
+                    if (sc_is_trivia(pt.tag)) {
+                        continue;
+                    }
+                    if (pt.tag == selflex.tag_id("dot")) {
+                        prev_ok = false;
+                    }
+                    break;
+                }
+                var nx = u + 1;
+                while (nx < n and sc_is_trivia(sc_tk(toks, nx).tag)) {
+                    nx += 1;
+                }
+                if (prev_ok and nx < n and sc_is_arith(sc_tk(toks, nx).tag)) {
+                    sc_report("E0401", ut.line, ut.col);
+                    cnt += 1;
+                }
+            }
+            u += 1;
+        }
+        dI += 1;
+    }
+    @free(buf_raw, total);
+    return cnt;
 }
 
 // ---------------------------------------------------------------------------

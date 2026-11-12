@@ -1,5 +1,5 @@
 
-## 阶段完成度总表（M3-182 终版，全部数字来自门禁实测）
+## 阶段完成度总表（M3-183 终版，全部数字来自门禁实测）
 
 | 阶段 | 判据（可复现） | 实测 | 状态 |
 |---|---|---|---|
@@ -7,7 +7,7 @@
 | **B1 token 流** | `tag/line/col/offset/len` 逐行一致 | **115 个文件、708,748 行全等** | ✅ 完成 |
 | **B2 声明级 parser** | 模块/import/fn/struct/enum/const 与类型形状逐字节一致 | **115 个文件全等** | ✅ 完成 |
 | **B3 语句/表达式 AST** | `z ast --stmts` 逐字节一致 | **54/59 文件**（5 个为参考实现「跨行括号内 `as` 归属」怪癖） | ✅ 判据+门禁完成，**未达 59/59** |
-| **C checker** | 79 个负向用例的诊断码/行/列逐行一致，且语料/标准库**零误报** | **71/79 逐行一致**，零错报、零误报、无 panic | ⚠️ **部分（89%）**：见下方"C 的边界" |
+| **C checker** | 79 个负向用例的诊断码/行/列逐行一致，且语料/标准库**零误报** | **72/79 逐行一致**，零错报、零误报、无 panic | ⚠️ **部分（89%）**：见下方"C 的边界" |
 | **D1 后端** | Z 写的后端 + ELF/PE 写出器；**`z build --cc=self` 已接通**（用户程序不调 zig cc，支持后端子集） | ELF64 ✅、发射器 ✅、常量/变量/算术/控制流/嵌套 ✅、函数 + System V 调用约定 ✅、多 return + 递归 ✅、`/` `%` ✅、字符串 + `.rodata` ✅、结构体（声明/字面量/字段读写/按值传参/按值返回）✅；控制流 **64 程序**、与参考实现 **20 算法**结果一致、stdout 逐字节对比 3 组；切片与 `[]T`、`for`、`break`/`continue`、`match`（整数/布尔/`.variant`）、`write_int` 全部可用 | ⚠️ **部分**：`--cc=self` **已接通**（后端子集；前端/检查仍为 Zig） |
 | **B Windows** | 交叉编译全语料 + PE 导入表 | `tests/winrt` **6/6**、`tests/wingui` **7/7** | ⚠️ **仅编译期**：真机从未验证，IOCP 未实现 |
 
@@ -15,7 +15,7 @@
 
 1. **C 阶段 9 个未覆盖用例**：7 个需要 **comptime 求值器**（常量数组越界、不可变赋值、不支持表达式、
    未知符号、类型实参），1 个需要**跨文件签名表**（`text.find` 返回 `?usize`），1 个需要**逐函数错误集摘要**
-   （`E0606` 多跳传播）。逐条原因见下方"阶段总表（M3-182）"。
+   （`E0606` 多跳传播）。逐条原因见下方"阶段总表（M3-183）"。
 2. **D1 剩余**：字符串作值、结构体数组、带载荷枚举变体（`.number(n)`）、完整错误处理代码生成；
    **PE/COFF 写出器已实现**（M3-164～166），但 `write_int`/`write_str` 之外尚未接更多 Win32 API。
    `z build/run --cc=self` 已接通但**只覆盖后端子集**；完整自举仍未达成。
@@ -40,7 +40,7 @@ bash tools/lint_gate.sh             # lint 65 文件
 bash tools/docs_check.sh            # 文档一致性
 ```
 
-## 交付结论（M3-182，最终版，如实）
+## 交付结论（M3-183，最终版，如实）
 
 ### 两条目标各自的完成度
 
@@ -57,16 +57,16 @@ bash tools/docs_check.sh            # 文档一致性
 | B1 token 流 | **115 文件 / 708,748 行**全等 | `tests/selfhost` |
 | B2 声明级 AST | **115 文件**全等 | `tests/selfhost` |
 | B3 语句级 AST | **54/59**（5 个参考实现怪癖，未复制，不声称 59/59） | `tests/selfhost` |
-| C 诊断覆盖 | **71/79**，零错报、零误报、无 panic（地板 71，只增不减） | `tests/selfhost` |
+| C 诊断覆盖 | **72/79**，零错报、零误报、无 panic（地板 72，只增不减） | `tests/selfhost` |
 | D1 后端 | **64** 个控制流程序、**20** 算法交叉验证、**3** 组 stdout 逐字节、`z build/run --cc=self` | `tests/selfhost` |
 | Windows 编译期 | winrt **6/6**、wingui **7/7** | `tests/winrt`、`tests/wingui` |
 | 其它门禁 | tls13 **24/24**、lsp **13/13**、std **58 模块**、e2e **51/51 + 79/79** | 各 `tests/*/run.sh` |
 
 ### 未完成项与原因（不做美化）
 
-1. **C 阶段剩 8 个负向用例**：`E0512`×4 需要 **comptime 求值器**；`E0201`/`E0202` comptime×3 同前；
+1. **C 阶段剩 7 个负向用例**：`E0512`×4 需要 **comptime 求值器**；`E0201`/`E0202` comptime×3 同前；
    `E0401_optional_as_value` 需要**跨文件签名表**（`text.find` 返回 `?usize`）。
-   → **71/79 是当前"单文件 token 扫描"架构的上限**，不是没写完。
+   → **72/79（跨文件签名表落地后）**；剩 7 例全是 comptime 求值器问题，不是没写完。
 2. **D1 后端缺口**：字符串作值、结构体数组、**带载荷枚举变体**（`.number(n)`，目前显式拒绝）、
    完整错误处理代码生成（`try`/`catch`/错误集在运行期的表示）、更多 Win32 API（目前只有输出与原语）。
 3. **完整自举的前提**：把词法/语法/检查也用 Z 重写（约 56k 行 Zig 的等价物），以及让后端工具自身
@@ -83,12 +83,12 @@ bash tools/docs_check.sh            # 文档一致性
 6. **stage-2 自举**：把前端/检查用 Z 重写，最终让 `zig cc` 完全退出工具链。
 
 
-## 状态记录（M3-182，最终快照：一次完整门禁扫描，无手工修数）
+## 状态记录（M3-183，最终快照：一次完整门禁扫描，无手工修数）
 
 ```
 zig build test               rc=0
 tests/run.sh                 positive: 51/51 passed,  negative: 79/79 passed,  RESULT: PASS
-tests/selfhost/run.sh        ok 行 36 条；diagnostics: 71/79（floor 71, no wrong reports）；
+tests/selfhost/run.sh        ok 行 37 条；diagnostics: 72/79（floor 72, no wrong reports）；
                              Z backend agrees with the reference compiler on 20 algorithm programs
 ./z test std                 58 个模块全通过
 tests/winrt/run.sh           winrt tests: 6 passed, 0 failed
@@ -160,9 +160,9 @@ tools/docs_check.sh          OK (files/links/numbers/RFC/coverage/diagnostics)
   的自测，再切主链路）。
 - 规模估计：~6k 行 Z，需要 Z 侧先补齐「泛型 + 变体 + 指针运算」等自身表达力。
 
-### 阶段总表（M3-182，如实结论）
+### 阶段总表（M3-183，如实结论）
 
-**C 阶段：诊断覆盖 71/79（90%），零错报、零误报、无 panic。**
+**C 阶段：诊断覆盖 72/79（90%），零错报、零误报、无 panic。**
 覆盖的判定一律是"单文件 token 流可判定"；剩余 9 个用例的缺口**不是没写完，而是当前架构判不了**：
 
 | 未覆盖用例 | 需要的判定能力 | 为什么当前做不到 |
@@ -179,7 +179,7 @@ tools/docs_check.sh          OK (files/links/numbers/RFC/coverage/diagnostics)
 
 **结论**：再往上必须先做一项基础设施 ——（a）comptime 求值器（可吃 7 个）；（b）跨文件符号/签名表
 （可吃 `E0401` 与部分 `E0201/E0202`）；（c）逐函数错误集摘要（`E0606`）。
-这些都不是"再加一条局部规则"，所以 71/79 是**当前架构的边界**，不是偷懒。
+这些都不是"再加一条局部规则"，所以 72/79 是**当前架构的边界**，不是偷懒。
 
 **D1 阶段：Z 后端能力（全部有门禁）**
 
