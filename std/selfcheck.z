@@ -16,6 +16,32 @@ fn sc_tk(toks: *mut selflex.Tok, i: usize) -> selflex.Tok {
     return *((toks + i));
 }
 
+/// 上一 token 是否表示「表达式/语句尚未结束」（用于 E0104 的换行判定）。
+fn sc_prev_continues(toks: *mut selflex.Tok, i: usize) -> bool {
+    var k = i;
+    while (k > 0) {
+        k -= 1;
+        let t = *((toks + k));
+        if (sc_is_trivia(t.tag)) {
+            continue;
+        }
+        if (t.tag == selflex.tag_id("kw_or") or t.tag == selflex.tag_id("kw_and") or t.tag ==
+            selflex.tag_id("plus") or t.tag == selflex.tag_id("minus") or t.tag == selflex.tag_id(
+            "star") or t.tag == selflex.tag_id("slash") or t.tag == selflex.tag_id("percent") or t.
+            tag == selflex.tag_id("eq") or t.tag == selflex.tag_id("eq_eq") or t.tag == selflex.
+            tag_id("bang_eq") or t.tag == selflex.tag_id("lt") or t.tag == selflex.tag_id("gt") or t
+            .tag == selflex.tag_id("lt_eq") or t.tag == selflex.tag_id("gt_eq") or t.tag == selflex.
+            tag_id("comma") or t.tag == selflex.tag_id("dot") or t.tag == selflex.tag_id("kw_as") or
+            t.tag == selflex.tag_id("amp") or t.tag == selflex.tag_id("pipe") or t.tag == selflex.
+            tag_id("l_paren") or t.tag == selflex.tag_id("l_bracket") or t.tag == selflex.tag_id(
+            "arrow") or t.tag == selflex.tag_id("question")) {
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 fn sc_is_trivia(t: usize) -> bool {
     return t == selflex.tag_id("newline") or t == selflex.tag_id("line_comment") or t == selflex.tag_id(
         "doc_comment") or t == selflex.tag_id("block_comment");
@@ -179,6 +205,29 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_comptime_array_len(toks, n, base);
     // --- 显式类型实参与期望类型冲突
     count += sc_scan_explicit_init_conflict(toks, n, base);
+    // --- 可空值当作算术操作数（仅同文件、无 import）
+    if (sc_has_import(toks, n) == false) {
+        var nf_raw = @alloc(256 * 16) catch |e| {
+            @free(toks_raw, alloc_size * 32);
+            return count;
+        };
+        var nv_raw = @alloc(512 * 16) catch |e| {
+            @free(nf_raw, 256 * 16);
+            @free(toks_raw, alloc_size * 32);
+            return count;
+        };
+        let nfns: *mut str = nf_raw as *mut str;
+        let nvars_: *mut str = nv_raw as *mut str;
+        let nn = sc_collect_nullable_fns(toks, n, base, nfns, 256);
+        if (nn > 0) {
+            let nv2 = sc_collect_nullable_vars(toks, n, base, nfns, nn, nvars_, 512);
+            if (nv2 > 0) {
+                count += sc_scan_nullable_as_value(toks, n, base, nvars_, nv2);
+            }
+        }
+        @free(nv_raw, 512 * 16);
+        @free(nf_raw, 256 * 16);
+    }
     // --- 未处理的可失败调用（仅同文件、无 import）
     if (sc_has_import(toks, n) == false) {
         var fb_raw = @alloc(256 * 16) catch |e| {
@@ -3552,6 +3601,172 @@ fn sc_scan_unhandled_fallible(toks: *mut selflex.Tok, n: usize, src_base: *mut u
     return count;
 }
 
+// ---------------------------------------------------------------------------
+// C-6：**可空类型表**（同文件）：`fn f() -> ?T` 与 `let x = f()` / `let x: ?T = ...`
+// 据此判定 E0401：可空值被当作算术操作数使用（未 orelse/未 if 捕获/未 `.?` 解包）。
+// ---------------------------------------------------------------------------
+
+fn sc_collect_nullable_fns(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, out: *mut str,
+    cap: usize) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_fn")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                var m = k + 1;
+                var arrow = usize_max();
+                var guard: usize = 0;
+                while (m < n and guard < 128) {
+                    guard += 1;
+                    let tm = sc_tk(toks, m);
+                    if (tm.tag == selflex.tag_id("arrow")) {
+                        arrow = m;
+                        break;
+                    }
+                    if (tm.tag == selflex.tag_id("l_brace") or tm.tag == selflex.tag_id(
+                        "semicolon")) {
+                        break;
+                    }
+                    m += 1;
+                }
+                if (arrow != usize_max()) {
+                    var r1 = arrow + 1;
+                    while (r1 < n and sc_is_trivia(sc_tk(toks, r1).tag)) {
+                        r1 += 1;
+                    }
+                    if (r1 < n and sc_tk(toks, r1).tag == selflex.tag_id("question") and count <
+                        cap) {
+                        *((out + count)) = sc_name_at(src_base, sc_tk(toks, k));
+                        count += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+/// 可空局部变量名：`let x = <可空函数>(...)` 或 `let x: ?T = ...`。
+fn sc_collect_nullable_vars(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, nfns: *mut str,
+    nnfns: usize, out: *mut str, cap: usize) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_let") or t.tag == selflex.tag_id("kw_var")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let vname = sc_tk(toks, k);
+                var nullable = false;
+                // 声明类型 `?T`
+                var c = k + 1;
+                while (c < n and sc_is_trivia(sc_tk(toks, c).tag)) {
+                    c += 1;
+                }
+                if (c < n and sc_tk(toks, c).tag == selflex.tag_id("colon")) {
+                    var ty = c + 1;
+                    while (ty < n and sc_is_trivia(sc_tk(toks, ty).tag)) {
+                        ty += 1;
+                    }
+                    if (ty < n and sc_tk(toks, ty).tag == selflex.tag_id("question")) {
+                        nullable = true;
+                    }
+                }
+                // 初始化是已知可空函数的调用
+                if (not nullable) {
+                    var eq = k + 1;
+                    var g2: usize = 0;
+                    while (eq < n and g2 < 24) {
+                        g2 += 1;
+                        if (sc_tk(toks, eq).tag == selflex.tag_id("eq")) {
+                            break;
+                        }
+                        if (sc_tk(toks, eq).tag == selflex.tag_id("semicolon")) {
+                            break;
+                        }
+                        eq += 1;
+                    }
+                    if (eq < n and sc_tk(toks, eq).tag == selflex.tag_id("eq")) {
+                        var v = eq + 1;
+                        while (v < n and sc_is_trivia(sc_tk(toks, v).tag)) {
+                            v += 1;
+                        }
+                        if (v < n and sc_tk(toks, v).tag == selflex.tag_id("ident")) {
+                            if (sc_has_name(nfns, nnfns, sc_name_at(src_base, sc_tk(toks, v)))) {
+                                nullable = true;
+                            }
+                        }
+                    }
+                }
+                if (nullable and count < cap) {
+                    *((out + count)) = sc_name_at(src_base, vname);
+                    count += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn sc_is_arith(t: usize) -> bool {
+    return t == selflex.tag_id("plus") or t == selflex.tag_id("minus") or t == selflex.tag_id(
+        "star") or t == selflex.tag_id("slash") or t == selflex.tag_id("percent");
+}
+
+/// 可空变量参与算术运算 → E0401（报在该变量上）。
+fn sc_scan_nullable_as_value(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, vars: *mut str,
+    nvars: usize) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("ident") and sc_has_name(vars, nvars, sc_name_at(src_base, t))) {
+            // 排除：字段访问（前 `.`）、`orelse`（后）、`.?`（后）、`if (...)` 捕获位置（后为 `)` 或 `|`）
+            var prev_ok = true;
+            var p = i;
+            while (p > 0) {
+                p -= 1;
+                let pt = sc_tk(toks, p);
+                if (sc_is_trivia(pt.tag)) {
+                    continue;
+                }
+                if (pt.tag == selflex.tag_id("dot")) {
+                    prev_ok = false;
+                }
+                break;
+            }
+            var nxt = i + 1;
+            while (nxt < n and sc_is_trivia(sc_tk(toks, nxt).tag)) {
+                nxt += 1;
+            }
+            var nxt2 = nxt + 1;
+            while (nxt2 < n and sc_is_trivia(sc_tk(toks, nxt2).tag)) {
+                nxt2 += 1;
+            }
+            var after_ok = false;
+            if (nxt < n and sc_is_arith(sc_tk(toks, nxt).tag)) {
+                after_ok = true;
+            }
+            if (prev_ok and after_ok) {
+                sc_report("E0401", t.line, t.col);
+                count += 1;
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
 fn sc_is_stmt_start(t: usize) -> bool {
     return t == selflex.tag_id("kw_let") or t == selflex.tag_id("kw_var") or t == selflex.tag_id(
         "kw_return") or t == selflex.tag_id("kw_defer") or t == selflex.tag_id("kw_break") or t == selflex.tag_id(
@@ -3613,6 +3828,12 @@ fn sc_scan_bodies(toks: *mut selflex.Tok, n: usize) -> usize {
                     break;
                 }
                 if (pd == 0 and bd == 0 and tj.tag == selflex.tag_id("newline")) {
+                    // 换行不一定是语句结束：上一 token 是运算符/延续符时语句仍在继续
+                    // （例 `return a or\n b or\n c;`）。
+                    if (sc_prev_continues(toks, j)) {
+                        j += 1;
+                        continue;
+                    }
                     break;
                 }
                 j += 1;

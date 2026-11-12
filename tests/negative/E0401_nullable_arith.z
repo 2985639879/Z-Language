@@ -1,0 +1,12 @@
+module main;
+
+// 可空返回值被当作算术操作数（未 orelse / 未 if 捕获 / 未 `.?` 解包）→ E0401。
+fn maybe() -> ?i32 {
+    return 1;
+}
+
+fn main() -> i32 {
+    let n = maybe();
+    let m = n + 1;
+    return m;
+}
