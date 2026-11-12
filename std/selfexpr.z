@@ -3255,6 +3255,35 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
         cto, ctl, nc);
     while (not *err) {
         ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 47 or ce_peek(src, *pos) == 37) {
+            // `/` 或 `%`：idiv（被除数 edx:eax，除数 ecx；余数在 edx）
+            let is_mod = ce_peek(src, *pos) == 37;
+            * pos += 1;
+            * (code + left) = 0x50; // push rax（左）
+            left += 1;
+            let right = fe_unary(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                f_np, nf, cs, cto, ctl, nc);
+            if (*err) {
+                return right;
+            }
+            left = right;
+            * (code + left) = 0x59; // pop rcx（左 → rcx）
+            left += 1;
+            * (code + left) = 0x91; // xchg eax, ecx → eax=左, ecx=右
+            left += 1;
+            * (code + left) = 0x99; // cdq
+            left += 1;
+            * (code + left) = 0xf7; // idiv ecx
+            * (code + (left + 1)) = 0xf9;
+            left += 2;
+            if (is_mod) {
+                *(code + left) = 0x89; // mov eax, edx
+                * (code + (left + 1)) = 0xd0;
+                left += 2;
+            }
+            continue;
+        }
+
         if (ce_peek(src, *pos) == 42) {
             *pos += 1;
             * (code + left) = 0x50;

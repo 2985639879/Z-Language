@@ -1,0 +1,17 @@
+module main;
+
+// 参考实现版：gcd(48, 18) = 6，用于与 Z 后端交叉验证（除法/取模）。
+fn gcd(mut a: i32, mut b: i32) -> i32 {
+    while (b > 0) {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+fn main() -> i32 {
+    var x: i32 = 48;
+    var y: i32 = 18;
+    return gcd(x, y);
+}
