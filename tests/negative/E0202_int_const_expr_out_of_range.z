@@ -1,0 +1,25 @@
+module main;
+
+// 常量表达式（不只是一个裸字面量）超出注释的整数类型 → E0202。
+// 检查只在"值能在编译期算出来、期望类型又是具体整数类型"时生效，
+// 算不出来的表达式保持沉默，显式 `as` 转换按用户意图截断（见
+// tests/cases/int_literal_bounds.z）。
+
+struct Pair {
+    a: i32
+    b: u8
+}
+
+const LIMIT: i32 = 5000000000; // const 初始化表达式
+
+fn take_u8(x: u8) -> i32 {
+    return x as i32;
+}
+
+fn main() -> i32 {
+    let folded: i32 = 0 - 2147483649; // 算术表达式结果越界
+    let literal_sum: i32 = 2147483647 + 1; // 加法结果越界
+    let p: Pair = Pair { a: 5000000000, b: 300 }; // 结构体字段初始化
+    let r: i32 = take_u8(300); // 函数实参 vs 声明的形参类型
+    return folded + literal_sum + p.a + (p.b as i32) + r + LIMIT;
+}

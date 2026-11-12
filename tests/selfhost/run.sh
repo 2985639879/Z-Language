@@ -2131,6 +2131,372 @@ ZEOF
     fi
 fi
 
+# 45) **注释（trivia）门禁**：`//` 行注释与可嵌套的 `/* … */` 块注释，在 `--cc=self` 的
+#     **每一个** trivia 位置都必须与参考实现一致。
+#
+#     背景（真实缺陷）：后端原来是两套互不相干的跳过器 —— 顶层声明之间用 `fe_skip_trivia`
+#     （支持 `//`，但**块注释不嵌套**），语句之间与所有表达式位置用 `ce_skip_ws`（**只吃空白**，
+#     一个注释都不跳）。于是函数体里写一行 `// 注释` 就让整个块解析失败，`z build --cc=self`
+#     对**几乎所有真实程序**都只回一句 `calc: bad expression`。修法：只留一个跳过器
+#     （`std/selfexpr.z` 的 `ce_skip_trivia`，规则照抄 `compiler/src/lexer.zig::scanSlash`：
+#     `/*` depth+1、`*/` depth-1），`ce_skip_ws` 变成它的别名；原始花括号/括号配对扫描器
+#     统一走 `ce_skip_noise_at`（注释与字符串整段跳过，别被 `/* } */`、`"}"` 骗）。
+#
+#     判据（每个程序三件事都成立）：
+#       ① 参考实现 `z build` 与 Z 后端都能产出可执行文件；
+#       ② 两个二进制的 stdout **逐字节相同** 且退出码相同；
+#       ③ 期望值被钉住（只比"两边一致"不够：两边一起错也会一致）；
+#       并且**未闭合块注释**（参考实现 E0102）必须被显式拒绝、不产出二进制。
+if [ -x "$TMP/zcalc" ]; then
+    CMS="$TMP/comments"
+    mkdir -p "$CMS"
+    cms_ok=1
+    cms_msg=""
+    # $1 = 用例名 $2 = 源码文件 $3 = 必须出现的 stdout 片段（钉住的期望值）
+    cms_case() {
+        cms_name="$1"; cms_src="$2"; cms_pin="$3"; cms_rc="$4"
+        if ! "$Z" build "$cms_src" -o "$CMS/$cms_name.ref" >"$CMS/$cms_name.reflog" 2>&1; then
+            cms_ok=0; cms_msg="$cms_msg $cms_name(reference-build)"; return
+        fi
+        if ! "$TMP/zcalc" "$CMS/$cms_name.zbin" "@$cms_src" >"$CMS/$cms_name.clog" 2>&1; then
+            cms_ok=0; cms_msg="$cms_msg $cms_name(Z-build:$(tail -1 "$CMS/$cms_name.clog"))"; return
+        fi
+        chmod +x "$CMS/$cms_name.zbin" 2>/dev/null || true
+        "$CMS/$cms_name.ref" >"$CMS/$cms_name.ref.out" 2>/dev/null
+        cms_rrc=$?
+        "$CMS/$cms_name.zbin" >"$CMS/$cms_name.z.out" 2>/dev/null
+        cms_zrc=$?
+        if ! cmp -s "$CMS/$cms_name.ref.out" "$CMS/$cms_name.z.out"; then
+            cms_ok=0; cms_msg="$cms_msg $cms_name(stdout-diff:$(diff "$CMS/$cms_name.ref.out" "$CMS/$cms_name.z.out" | head -2 | tr '\n' ' '))"; return
+        fi
+        if [ "$cms_rrc" != "$cms_zrc" ]; then
+            cms_ok=0; cms_msg="$cms_msg $cms_name(rc ref=$cms_rrc z=$cms_zrc)"; return
+        fi
+        if [ -n "$cms_pin" ] && ! grep -qF "$cms_pin" "$CMS/$cms_name.z.out"; then
+            cms_ok=0; cms_msg="$cms_msg $cms_name(pinned '$cms_pin' missing)"; return
+        fi
+        if [ -n "$cms_rc" ] && [ "$cms_zrc" != "$cms_rc" ]; then
+            cms_ok=0; cms_msg="$cms_msg $cms_name(exit $cms_zrc, pinned $cms_rc)"; return
+        fi
+        : # 本用例通过
+    }
+    # (a) 题干那三行：函数体第一行就是注释
+    cat > "$CMS/body.z" <<'ZEOF'
+fn main() -> i32 {
+    // this comment breaks --cc=self today
+    return 3;
+}
+ZEOF
+    cms_case body "$CMS/body.z" "" 3
+
+    # (b) 语句之间 / 尾随 / 实参括号内 / `}` 之前 / 文件末尾
+    cat > "$CMS/positions.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+// 顶层：声明之前的注释
+/* 顶层块注释 */
+fn helper(a: i32, b: i32) -> i32 {
+    // 语句之间
+    let s = a + b; // 行尾
+    /* 语句之间的块注释 */
+    return s * 2;
+}
+
+fn main() -> i32 {
+    let x = helper(1, /* 括号内 */ 2);
+    io.print_int(x as i64);
+    io.newline();
+    // 收尾 `}` 之前
+    return 0;
+}
+// 文件末尾的注释（没有换行）
+ZEOF
+    cms_case positions "$CMS/positions.z" "6" 0
+
+    # (c) 嵌套块注释 + 字符串字面量里的注释文本（必须是**字符串内容**）
+    cat > "$CMS/nested.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+/* outer /* inner: `}` 与 `{` 都只是注释内容 */ 仍然是注释 */
+fn main() -> i32 {
+    io.println("http://not-a-comment // nope /* nope */");
+    io.println("brace in string: { }");
+    return 0 /* 结尾注释 */;
+}
+ZEOF
+    cms_case nested "$CMS/nested.z" "http://not-a-comment // nope /* nope */" 0
+
+    # (d) 结构体/枚举/error 声明体里、数组字面量里、while/if 条件里
+    cat > "$CMS/decls.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+error Bad {
+    // 变体之间的注释
+    oops
+    worse /* 第二个变体 */
+}
+
+enum Color {
+    red
+    // green
+    green
+}
+
+struct Pair {
+    // 字段之间
+    a: i32
+    b: i32 /* 第二个字段 */
+}
+
+fn sum(p: Pair) -> i32 {
+    return p.a + p.b;
+}
+
+fn main() -> i32 {
+    let xs = [3]i32{ 1, /* 中间 */ 2, 3 };
+    var i: usize = 0;
+    var acc: i32 = 0;
+    while (i < 3 /* 上界 */) {
+        // 累加
+        acc = acc + xs[i];
+        i = i + 1;
+    }
+    // 注：`sum(Pair { … })`（结构体字面量直接当实参）超出 `--cc=self` 的子集，
+    // 那是与本门禁无关的既有边界 —— 先绑定再传参，覆盖点（字面量字段之间也能写注释）不变。
+    let q = Pair { a: 1, /* 字段实参 */ b: 2 };
+    if (acc == /* 六 */ 6) {
+        io.print_int(sum(q) as i64);
+    }
+    io.newline();
+    return 0;
+}
+ZEOF
+    cms_case decls "$CMS/decls.z" "3" 0
+
+    # (e) 未闭合块注释：参考实现是 E0102；后端必须显式拒绝且**不产出二进制**
+    cat > "$CMS/unterminated.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    io.println("never closes below");
+    return 0;
+}
+/* 这个块注释不闭合
+ZEOF
+    rm -f "$CMS/unterminated.zbin"
+    if "$TMP/zcalc" "$CMS/unterminated.zbin" "@$CMS/unterminated.z" >"$CMS/unterminated.clog" 2>&1; then
+        cms_ok=0; cms_msg="$cms_msg unterminated(silently-accepted)"
+    elif [ -e "$CMS/unterminated.zbin" ]; then
+        cms_ok=0; cms_msg="$cms_msg unterminated(binary-emitted)"
+    elif ! grep -q "E0901" "$CMS/unterminated.clog"; then
+        cms_ok=0; cms_msg="$cms_msg unterminated(no-explicit-diagnostic)"
+    elif "$Z" build "$CMS/unterminated.z" -o "$CMS/unterminated.ref" >"$CMS/unterminated.reflog" 2>&1; then
+        cms_ok=0; cms_msg="$cms_msg unterminated(reference-accepts-it)"
+    fi
+    if [ "$cms_ok" = "1" ]; then
+        ok "comments: 4 programs (`//` at the top of a body, between statements / in parens / before `}` / at EOF, nested block comment, comment text inside string literals, comments inside struct/enum/error declarations and array literals) print byte-identical stdout to the reference"
+        ok "unterminated block comment is refused explicitly (E0901, no binary; the reference reports E0102)"
+    else
+        bad "comments gate" "$cms_msg"
+    fi
+fi
+
+# 46) **`import std.text;` 内置映射门禁**（`--cc=self` 的第二块 std 模块：固定面 + 显式拒绝）
+#
+#     背景：`import-std-other` 是 `bash tools/ccself_gaps.sh` 里最大的桶（17 个失败用例），
+#     其中 `std.text` 出现 6 次（与 `std.obs_rt` 并列第一；obs_rt 是 `extern` 运行时 ABI，
+#     墙钟/PRNG 无法在这一层做到逐字节相同）。`std/text.z` 本身无法被这套后端编译
+#     （`?usize` 可空、`*mut u32` 出参、codepoint 计算都没有表示），所以做的是
+#     **固定面内置映射**（见 std/selfexpr.z 的 `D1-11b` 一节），不是它的编译结果。
+#
+#     判据：
+#       ① 面内 6 个函数（ascii_lower_byte / ascii_upper_byte / eql / starts_with /
+#          ends_with / count_byte）在**字面量与变量两种实参**上，stdout 逐字节等于参考实现
+#         且退出码相同（含空串、长度不等、后缀/前缀错位这些边界）；
+#       ② 面外调用**必须是显式 E0901 且不产出二进制**：`?usize` 家族（find/index_of…）、
+#          utf8/codepoint 家族、以及非字符串实参。
+#       注：本映射**当前解锁 0 个 tests/cases 用例**（那 6 个 std.text 用例各自还撞着
+#       字符字面量 / `?T` / 泛型 / import 条数上限）—— 门禁只钉"映射本身正确"。
+if [ -x "$TMP/zcalc" ]; then
+    TXG="$TMP/stdtext"
+    mkdir -p "$TXG"
+    txg_ok=1
+    txg_msg=""
+    txg_case() {
+        txg_name="$1"; txg_src="$2"; txg_pin="$3"
+        if ! "$Z" build "$txg_src" -o "$TXG/$txg_name.ref" >"$TXG/$txg_name.reflog" 2>&1; then
+            txg_ok=0; txg_msg="$txg_msg $txg_name(reference-build)"; return
+        fi
+        if ! "$TMP/zcalc" "$TXG/$txg_name.zbin" "@$txg_src" >"$TXG/$txg_name.clog" 2>&1; then
+            txg_ok=0; txg_msg="$txg_msg $txg_name(Z-build:$(tail -1 "$TXG/$txg_name.clog"))"; return
+        fi
+        chmod +x "$TXG/$txg_name.zbin" 2>/dev/null || true
+        "$TXG/$txg_name.ref" >"$TXG/$txg_name.ref.out" 2>/dev/null
+        txg_rrc=$?
+        "$TXG/$txg_name.zbin" >"$TXG/$txg_name.z.out" 2>/dev/null
+        txg_zrc=$?
+        if ! cmp -s "$TXG/$txg_name.ref.out" "$TXG/$txg_name.z.out"; then
+            txg_ok=0; txg_msg="$txg_msg $txg_name(stdout-diff:$(diff "$TXG/$txg_name.ref.out" "$TXG/$txg_name.z.out" | head -2 | tr '\n' ' '))"; return
+        fi
+        if [ "$txg_rrc" != "$txg_zrc" ]; then
+            txg_ok=0; txg_msg="$txg_msg $txg_name(rc ref=$txg_rrc z=$txg_zrc)"; return
+        fi
+        if [ -z "$txg_pin" ] || ! grep -qF "$txg_pin" "$TXG/$txg_name.z.out"; then
+            txg_ok=0; txg_msg="$txg_msg $txg_name(pinned '$txg_pin' missing)"; return
+        fi
+        : # 本用例通过
+    }
+    # $1 = 用例名 $2 = 源码文件 $3 = 诊断里必须出现的片段
+    txg_refuse() {
+        txg_name="$1"; txg_src="$2"; txg_pat="$3"
+        rm -f "$TXG/$txg_name.zbin"
+        if "$TMP/zcalc" "$TXG/$txg_name.zbin" "@$txg_src" >"$TXG/$txg_name.clog" 2>&1; then
+            txg_ok=0; txg_msg="$txg_msg $txg_name(silently-accepted)"; return
+        fi
+        if [ -e "$TXG/$txg_name.zbin" ]; then
+            txg_ok=0; txg_msg="$txg_msg $txg_name(binary-emitted)"; return
+        fi
+        if ! grep -q "E0901" "$TXG/$txg_name.clog" || ! grep -qF "$txg_pat" "$TXG/$txg_name.clog"; then
+            txg_ok=0; txg_msg="$txg_msg $txg_name(not-an-explicit-refusal)"; return
+        fi
+        : # 本用例通过
+    }
+    # (a) 面内 6 个函数（字面量实参）
+    cat > "$TXG/面内字面量.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.text;
+
+fn main() -> i32 {
+    io.print_int(text.ascii_lower_byte(81) as i64);
+    io.newline();
+    io.print_int(text.ascii_upper_byte(113) as i64);
+    io.newline();
+    io.print_int(text.ascii_lower_byte(65) as i64);
+    io.newline();
+    io.print_int(text.ascii_lower_byte(200) as i64);
+    io.newline();
+    io.print_bool(text.eql("abc", "abc"));
+    io.newline();
+    io.print_bool(text.eql("abc", "abd"));
+    io.newline();
+    io.print_bool(text.starts_with("hello", "he"));
+    io.newline();
+    io.print_bool(text.starts_with("hello", "lo"));
+    io.newline();
+    io.print_bool(text.ends_with("hello", "lo"));
+    io.newline();
+    io.print_bool(text.ends_with("hello", "he"));
+    io.newline();
+    io.print_int(text.count_byte("banana", 97) as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    txg_case lit "$TXG/面内字面量.z" "113"
+
+    # (b) 面内 6 个函数（变量实参）+ 空串/长度不等的边界（不得越界读）
+    cat > "$TXG/vars.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.text;
+
+fn main() -> i32 {
+    let a = "abc";
+    let b = "abd";
+    let empty = "";
+    io.print_bool(text.eql(a, "abc"));
+    io.newline();
+    io.print_bool(text.eql(a, b));
+    io.newline();
+    io.print_bool(text.eql(empty, ""));
+    io.newline();
+    io.print_bool(text.eql("", "a"));
+    io.newline();
+    io.print_bool(text.eql("ab", "abc"));
+    io.newline();
+    io.print_bool(text.starts_with("abc", ""));
+    io.newline();
+    io.print_bool(text.starts_with("ab", "abc"));
+    io.newline();
+    io.print_bool(text.ends_with("abc", ""));
+    io.newline();
+    io.print_bool(text.ends_with("ab", "abc"));
+    io.newline();
+    io.print_bool(text.ends_with("abcabc", "abc"));
+    io.newline();
+    io.print_int(text.count_byte("aaaa", 98) as i64);
+    io.newline();
+    io.print_int(text.count_byte(empty, 97) as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    txg_case vars "$TXG/vars.z" "false"
+
+    # (c) 面外：`?usize` 家族必须点名（可空是 E0401 家族，不是"忘了实现"）
+    cat > "$TXG/find.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.text;
+
+fn main() -> i32 {
+    let p = text.find("abcabc", "bca");
+    io.print_int(1);
+    io.newline();
+    return 0;
+}
+ZEOF
+    txg_refuse find "$TXG/find.z" "\`text.find\` — 它返回 \`?usize\`"
+
+    # (d) 面外：utf8/codepoint 家族
+    cat > "$TXG/utf8.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.text;
+
+fn main() -> i32 {
+    io.print_int(text.text_utf8_len("abc") as i64);
+    return 0;
+}
+ZEOF
+    txg_refuse utf8 "$TXG/utf8.z" "固定面里"
+
+    # (e) 面外：非字符串实参（i32 变量）
+    cat > "$TXG/argkind.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.text;
+
+fn main() -> i32 {
+    let n = 5;
+    io.print_bool(text.eql(n, "abc"));
+    return 0;
+}
+ZEOF
+    txg_refuse argkind "$TXG/argkind.z" "只支持字符串字面量"
+
+    if [ "$txg_ok" = "1" ]; then
+        ok "std.text builtin mapping: 6 functions (ascii_lower_byte / ascii_upper_byte / eql / starts_with / ends_with / count_byte) with literal AND variable arguments print byte-identical stdout to the reference (incl. empty strings and length-mismatch edges)"
+        ok "std.text refusals are explicit E0901 with no binary (?usize family, utf8/codepoint family, non-string argument)"
+    else
+        bad "std.text mapping gate" "$txg_msg"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

@@ -1944,6 +1944,9 @@ const Checker = struct {
 
     fn expectValue(self: *Checker, e: ?*const ast.Expr, actual: TypeId, expected: TypeId, span: Span) !TypeId {
         if (expected == types.unknown_type or actual == types.unknown_type) return actual;
+        // An integer constant that does not fit the annotated type would be
+        // silently narrowed by the C backend, so reject it here (E0202).
+        if (e) |ex| try self.checkIntConstFits(ex, expected);
         if (actual == expected) return actual;
         // RFC-0009 E0714: `scope { ... }` has type void and cannot be used as a value.
         if (e) |ex| {
@@ -2043,6 +2046,32 @@ const Checker = struct {
 
     fn expectValueInner(self: *Checker, actual: TypeId, expected: TypeId) bool {
         return self.typesCompatible(actual, expected) or actual == types.unknown_type;
+    }
+
+    /// E0202: an integer *constant* (literal or constant-folded expression) whose
+    /// value does not fit the annotated integer type. Without this the backend
+    /// emits `int32_t y = 5000000000;` and C narrows it silently (705032704).
+    ///
+    /// Deliberately conservative: it only fires when the value is a compile-time
+    /// constant (`ctTryConstValue` folds literals, unary `-`, `+ - * / %` over
+    /// constants, previously checked module-level scalar `const`s and comptime
+    /// blocks — an explicit `as` cast and every runtime value return `null`), and
+    /// only when the expected type is a concrete integer type. So
+    /// `let y = 5000000000;` (inferred) and `let y: i32 = 5000000000 as i32;`
+    /// (explicit truncation) stay legal.
+    fn checkIntConstFits(self: *Checker, e: *const ast.Expr, expected: TypeId) !void {
+        const exp = self.valueExpected(expected) orelse return;
+        const et = self.ctx.get(exp);
+        if (tagOf(et) != .int) return;
+        const cv = self.ctTryConstValue(e) orelse return;
+        if (cv != .int) return;
+        const v = cv.int;
+        if (self.ctIntFits(exp, v)) return;
+        const bits: u32 = et.int.bits;
+        if (bits == 0 or bits >= 128) return; // unknown width: stay silent
+        const lo: i128 = if (et.int.signed) -(@as(i128, 1) << @intCast(bits - 1)) else 0;
+        const hi: i128 = if (et.int.signed) (@as(i128, 1) << @intCast(bits - 1)) - 1 else (@as(i128, 1) << @intCast(bits)) - 1;
+        try self.errf("E0202", ast.exprSpan(e), "integer value {d} does not fit in type '{s}' (range {d}..{d}); use an explicit `as` cast or a wider type", .{ v, self.describe(exp), lo, hi });
     }
 
     // -- coercing expression helpers ---------------------------------------

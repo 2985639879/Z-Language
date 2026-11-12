@@ -1,0 +1,69 @@
+module main;
+
+import std.io;
+
+// 整数字面量边界：恰好装得进注释类型的值必须被接受（越界值必须被
+// E0202 拒绝，见 tests/negative/E0202_int_literal_out_of_range.z）。
+// 这里同时证明两件事：
+//   * 显式 `as` 转换仍然按用户意图截断（用户要求的窄化不报错）；
+//   * 无类型标注的 `let _ = 大整数;` 不被拒绝。
+fn line(name: str, v: i64) -> void {
+    io.print(name);
+    io.print_int(v);
+    io.newline();
+}
+
+fn line_u(name: str, v: u64) -> void {
+    io.print(name);
+    io.print_uint(v);
+    io.newline();
+}
+
+fn main() -> !void {
+    let i8_lo: i8 = -128;
+    let i8_hi: i8 = 127;
+    let u8_lo: u8 = 0;
+    let u8_hi: u8 = 255;
+    let i16_lo: i16 = -32768;
+    let i16_hi: i16 = 32767;
+    let u16_lo: u16 = 0;
+    let u16_hi: u16 = 65535;
+    let i32_lo: i32 = -2147483648;
+    let i32_hi: i32 = 2147483647;
+    let u32_lo: u32 = 0;
+    let u32_hi: u32 = 4294967295;
+    let i64_lo: i64 = -9223372036854775808;
+    let i64_hi: i64 = 9223372036854775807;
+    let u64_lo: u64 = 0;
+    let u64_hi: u64 = 18446744073709551615;
+
+    // 常量表达式算到边界内同样接受。
+    let folded_lo: i32 = 0 - 2147483648;
+    let folded_hi: i32 = 2147483646 + 1;
+
+    // 显式窄化是用户意图，不报错。
+    let truncated: i32 = 5000000000 as i32;
+
+    // 无类型标注：由推断决定类型，不因"装不进 i32"被拒绝。
+    let _ = 5000000000;
+
+    line("i8_lo=", i8_lo as i64);
+    line("i8_hi=", i8_hi as i64);
+    line("u8_lo=", u8_lo as i64);
+    line("u8_hi=", u8_hi as i64);
+    line("i16_lo=", i16_lo as i64);
+    line("i16_hi=", i16_hi as i64);
+    line("u16_lo=", u16_lo as i64);
+    line("u16_hi=", u16_hi as i64);
+    line("i32_lo=", i32_lo as i64);
+    line("i32_hi=", i32_hi as i64);
+    line("u32_lo=", u32_lo as i64);
+    line("u32_hi=", u32_hi as i64);
+    line("i64_lo=", i64_lo);
+    line("i64_hi=", i64_hi);
+    line_u("u64_lo=", u64_lo);
+    line_u("u64_hi=", u64_hi);
+    line("folded_lo=", folded_lo as i64);
+    line("folded_hi=", folded_hi as i64);
+    line("truncated=", truncated as i64);
+}

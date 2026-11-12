@@ -64,7 +64,94 @@ pub fn compile_expr_exit(out_path: str, src: str) -> usize {
 
 // --- 词法/语法 ---
 
-fn ce_skip_ws(src: str, pos: *mut usize) -> void {
+//! **trivia（空白 / 注释）—— 全后端只有一个跳过器（`ce_skip_trivia`）**
+//!
+//! 规则**照抄** `compiler/src/lexer.zig::scanSlash`，因为"参考实现接受什么"就是它说了算：
+//!   * `//` 行注释：跳到 `\n`（或文件末尾）为止。`///` 也只是行注释（doc comment 是同一个
+//!     跳过动作，这里不区分）。
+//!   * `/* … */` 块注释：**可嵌套**（`/* a /* b */ c */` 是一个注释）。逐字符扫描时，
+//!     每见到 `/*` depth+1、每见到 `*/` depth-1，depth 归零才算注释结束。
+//!   * 块注释在 EOF 前没闭合 = 参考实现的 **E0102**。本文件 `ce_skip_trivia` 用 `ok`
+//!     出参把这个事实交回给调用方：**能报错的地方一律拒绝**（顶层声明之间、函数体语句之间），
+//!     表达式内部那 ~150 个调用点拿不到 `err`，就靠"注释吃到 EOF → 后续 token 缺失 →
+//!     解析失败 → bad expression"兜住（同样是拒绝，不会静默产出不同代码）。
+//!
+//! **跳过的只是 trivia，源码文本一个字节都不删**：所有诊断的行号/列号都由原始 `src`
+//! 现算，跳过式实现不会让行号漂移（这也是这里不做"预处理去注释"的原因）。
+//!
+//! 一个 `//` 或 `/*` 只要落在**字符串字面量内部**就是普通字符：字符串内容由各处的
+//! 直读扫描器（`fe_io_lit`、`fe_primary` 的字符串分支等）按 `"`…`"` 原样取走，从不经过
+//! 这里 —— 所以 `io.print("http://x /* y */")` 的输出就是字面内容。
+
+/// 跳过一个块注释：进入时 `*pos` 指向 `/*` 的第一个字节；退出时 `*pos` 移过配对的 `*/`。
+/// 未闭合（扫到 EOF 仍未归零）→ `*ok = false`，`*pos` 停在 EOF（调用方必须拒绝或失败）。
+fn ce_skip_block_comment(src: str, pos: *mut usize, ok: *mut bool) -> void {
+    var p = *pos + 2;
+    var depth: usize = 1;
+    while (p < @len(src)) {
+        if (p + 1 < @len(src) and src[p] == 47 and src[p + 1] == 42) {
+            depth += 1; // 嵌套开始 `/*`
+            p += 2;
+            continue;
+        }
+        if (p + 1 < @len(src) and src[p] == 42 and src[p + 1] == 47) {
+            depth -= 1; // 嵌套结束 `*/`
+            p += 2;
+            if (depth == 0) {
+                *pos = p;
+                return;
+            }
+            continue;
+        }
+        p += 1;
+    }
+    * ok = false; // 未闭合：参考实现 E0102
+    * pos = p;
+}
+
+/// 原始扫描器（花括号配对、括号配对、"跳到一个字符"这类**不经过** `ce_skip_trivia` 的
+/// 直读循环）专用的单步过滤器：`p0` 处若是注释或字符串字面量的起点，返回跳过它之后的
+/// 偏移；否则原样返回 `p0`。目的只有一个 —— **别让注释/字符串里的 `{` `}` `(` `)` `;`
+/// 骗到配对计数**（`struct` 字段默认值里的 `"}"`、注释里的 `/* } */` 都是真实存在的形状）。
+/// 用法固定为循环体开头三行：
+///     let nz = ce_skip_noise_at(src, i); if (nz != i) { i = nz; continue; }
+fn ce_skip_noise_at(src: str, p0: usize) -> usize {
+    if (p0 >= @len(src)) {
+        return p0;
+    }
+    let ch = src[p0];
+    if (ch == 34) {
+        var p = p0 + 1;
+        while (p < @len(src) and src[p] != 34) {
+            if (src[p] == 92 and p + 1 < @len(src)) {
+                p += 1; // 转义：连下一个字节一起跳
+            }
+            p += 1;
+        }
+        if (p < @len(src)) {
+            p += 1;
+        }
+        return p;
+    }
+    if (ch == 47 and p0 + 1 < @len(src) and src[p0 + 1] == 47) {
+        var p = p0;
+        while (p < @len(src) and not is_line_end(src[p])) {
+            p += 1;
+        }
+        return p;
+    }
+    if (ch == 47 and p0 + 1 < @len(src) and src[p0 + 1] == 42) {
+        var p = p0;
+        var ok: bool = true;
+        ce_skip_block_comment(src, &mut p, &mut ok);
+        return p;
+    }
+    return p0;
+}
+
+/// 跳过空白 + 行注释 + 块注释（块注释可嵌套，见上面的规则说明）。
+/// `*ok` 置 false 的唯一原因：块注释未闭合。调用方若能报错就报错，否则交给后续解析失败。
+fn ce_skip_trivia(src: str, pos: *mut usize, ok: *mut bool) -> void {
     var p = *pos;
     while (p < @len(src)) {
         let ch = src[p];
@@ -72,9 +159,32 @@ fn ce_skip_ws(src: str, pos: *mut usize) -> void {
             p += 1;
             continue;
         }
+        if (ch == 47 and p + 1 < @len(src) and src[p + 1] == 47) {
+            p += 2;
+            while (p < @len(src) and not is_line_end(src[p])) {
+                p += 1;
+            }
+            continue;
+        }
+        if (ch == 47 and p + 1 < @len(src) and src[p + 1] == 42) {
+            *pos = p;
+            ce_skip_block_comment(src, pos, ok);
+            p = *pos;
+            if (not *ok) {
+                return;
+            }
+            continue;
+        }
         break;
     }
     * pos = p;
+}
+
+/// 表达式/语句/声明**所有**位置的 trivia 跳过点：空白 + 注释（= `ce_skip_trivia`）。
+/// 未闭合块注释在这里被"忽略"（`*pos` 已停在 EOF），后果是后续 token 缺失 → 解析失败。
+fn ce_skip_ws(src: str, pos: *mut usize) -> void {
+    var ok: bool = true;
+    ce_skip_trivia(src, pos, &mut ok);
 }
 
 fn ce_peek(src: str, pos: usize) -> u8 {
@@ -1392,7 +1502,12 @@ fn skip_struct_decls(src: str, pos: *mut usize) -> void {
         }
         * pos += 6;
         while (*pos < @len(src) and ce_peek(src, *pos) != 123) {
-            *pos += 1;
+            let nz = ce_skip_noise_at(src, *pos);
+            if (nz != *pos) {
+                *pos = nz;
+                continue;
+            }
+            * pos += 1;
         }
         if (*pos >= @len(src)) {
             return;
@@ -1400,6 +1515,11 @@ fn skip_struct_decls(src: str, pos: *mut usize) -> void {
         * pos += 1;
         var d: usize = 1;
         while (*pos < @len(src) and d > 0) {
+            let nz = ce_skip_noise_at(src, *pos);
+            if (nz != *pos) {
+                *pos = nz;
+                continue;
+            }
             let ch = ce_peek(src, *pos);
             if (ch == 123) {
                 d += 1;
@@ -2755,9 +2875,7 @@ fn sx_primary(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs:
         let nl = after - no;
         * pos = after;
         var p = *pos;
-        while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
-            p += 1;
-        }
+        ce_skip_ws(src, &mut p);
         // 标量变量：直接返回其槽（不要求 `.field`）
         if (p >= @len(src) or src[p] != 46) {
             var vs_i: usize = 0;
@@ -2777,9 +2895,7 @@ fn sx_primary(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs:
             return 0;
         }
         p += 1;
-        while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
-            p += 1;
-        }
+        ce_skip_ws(src, &mut p);
         let foff = p;
         let fafter = sx_scan_ident(src, foff);
         let flen = fafter - foff;
@@ -2869,6 +2985,9 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
     let data: *mut u8 = data_raw as *mut u8;
     var ctx_buf = fe_ctx_zero();
     let ctx: *mut usize = (&mut ctx_buf[0]) as *mut usize;
+    // 数据段指针存进 ctx：表达式位置（`fe_primary` → `fe_text_strarg`）物化字符串字面量时
+    // 需要它，而把 `data` 再透传进 40+ 个表达式解析调用点不值得（见 FE_CTX_DATA_PTR 的说明）。
+    * (ctx + FE_CTX_DATA_PTR) = data as usize;
     // ctx 布局自检（全是编译期常量不变量）：五张 per-符号表必须首尾相接、每张都装得下
     // FE_MAX_SYMS 个符号，其余定宽表也不能压到下一张表上；数据段游标/重定位表
     // （FE_CTX_DATA_LEN/NPATCH/PATCH_SITES/PATCH_DATA）必须整体待在定宽表区之后
@@ -2885,8 +3004,9 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         FE_CTX_K_OFF != FE_CTX_FLD_TL + FE_MAX_STRUCTS * FE_MAX_FIELDS or FE_CTX_K_LEN !=
         FE_CTX_K_OFF + FE_MAX_CONSTS or FE_CTX_K_K != FE_CTX_K_LEN + FE_MAX_CONSTS or FE_CTX_K_V !=
         FE_CTX_K_K + FE_MAX_CONSTS or FE_CTX_K_AB != FE_CTX_K_V + FE_MAX_CONSTS or FE_CTX_K_AL !=
-        FE_CTX_K_AB + FE_MAX_CONSTS or FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SIZE
-        != FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR) {
+        FE_CTX_K_AB + FE_MAX_CONSTS or FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or
+        FE_CTX_DATA_PTR != FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR or FE_CTX_SIZE !=
+        FE_CTX_DATA_PTR + 1) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -2908,7 +3028,7 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         FE_CTX_RETV + 1 or FE_CTX_IOIMP != FE_CTX_RETE + 1 or FE_CTX_FLD_TO != FE_CTX_IOIMP + 1 or
         FE_CTX_FLD_TL != FE_CTX_FLD_TO + FE_MAX_STRUCTS * FE_MAX_FIELDS or FE_CTX_K_OFF !=
         FE_CTX_FLD_TL + FE_MAX_STRUCTS * FE_MAX_FIELDS or FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR
-        != FE_CTX_SIZE) {
+        != FE_CTX_DATA_PTR or FE_CTX_SIZE != FE_CTX_DATA_PTR + 1) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -3026,8 +3146,16 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
     // 2) 逐个函数（从头开始；循环内会跳过 struct 声明）
     pos = 0;
     while (not err) {
-        // 顶层声明之间跳过注释（`fe_skip_trivia` 只在这里用；语句/表达式仍走 ce_skip_ws）
-        fe_skip_trivia(src, &mut pos);
+        // 顶层声明之间的 trivia：空白 + `//` + 可嵌套 `/* */`（与语句/表达式同一个跳过器）。
+        // 未闭合块注释（参考实现 E0102）在这里点名拒绝，而不是"吃到 EOF 然后当作编译成功"。
+        var tv_ok: bool = true;
+        ce_skip_trivia(src, &mut pos, &mut tv_ok);
+        if (not tv_ok) {
+            fe_diag("selfexpr", "error[E0901]: ", src, pos, 2,
+                " 块注释到文件末尾仍未闭合（参考实现报 E0102）；--cc=self 不支持这种源码");
+            err = true;
+            break;
+        }
         if (pos >= @len(src)) {
             break;
         }
@@ -3075,12 +3203,22 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 pos += 4;
             }
             while (pos < @len(src) and ce_peek(src, pos) != 123) {
+                let nz = ce_skip_noise_at(src, pos);
+                if (nz != pos) {
+                    pos = nz;
+                    continue;
+                }
                 pos += 1;
             }
             if (pos < @len(src)) {
                 var ds: usize = 1;
                 pos += 1;
                 while (pos < @len(src) and ds > 0) {
+                    let nz = ce_skip_noise_at(src, pos);
+                    if (nz != pos) {
+                        pos = nz;
+                        continue;
+                    }
                     if (ce_peek(src, pos) == 123) {
                         ds += 1;
                     } else if (ce_peek(src, pos) == 125) {
@@ -3096,6 +3234,11 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         if (kw_at(src, pos, "const")) {
             var cd: usize = 0;
             while (pos < @len(src)) {
+                let nz = ce_skip_noise_at(src, pos);
+                if (nz != pos) {
+                    pos = nz;
+                    continue;
+                }
                 let ch2 = ce_peek(src, pos);
                 if (ch2 == 123 or ch2 == 40 or ch2 == 91) {
                     cd += 1;
@@ -4254,7 +4397,13 @@ const FE_CTX_K_AB: usize = 831;
 const FE_CTX_K_AL: usize = 839;
 /// [FE_MAX_CONSTS*CT_MAX_ARR] 数组常量的元素（i64 位模式，一元素一槽）。
 const FE_CTX_K_ELEM: usize = 847;
-const FE_CTX_SIZE: usize = 975;
+/// 数据段缓冲（`compile_fn_core` 里 `@alloc(8192)` 那块）的指针，**以 usize 存一格**。
+/// 为什么不加参数：`fe_primary` 是**表达式位置**唯一的发射点，参数表已经 18 个，再透传
+/// 一个 `data` 要改 40+ 个 `fe_expr/fe_mul/fe_unary/fe_primary` 调用点；而 ctx 本来就是
+/// 这套代码生成器的"当前编译状态"载体（槽水位、数据段游标、重定位表都在里面）。
+/// 目前只有 `fe_text_strarg`（std.text 内置映射的字符串字面量实参）读它。
+const FE_CTX_DATA_PTR: usize = 975;
+const FE_CTX_SIZE: usize = 976;
 /// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
 const FE_MAX_CONSTS: usize = 8;
 /// VKIND 取值：切片（ptr 在 VBASE 槽、len 在 VBASE+1 槽）
@@ -4342,10 +4491,20 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
         let is_enum = kw_at(src, scan, "enum");
         if (not kw_at(src, scan, "struct") and not is_enum) {
             // 跳过当前 token（顶层只找 struct）
+            let nz = ce_skip_noise_at(src, scan);
+            if (nz != scan) {
+                scan = nz;
+                continue;
+            }
             if (ce_peek(src, scan) == 123) {
                 var d: usize = 1;
                 scan += 1;
                 while (scan < @len(src) and d > 0) {
+                    let nz2 = ce_skip_noise_at(src, scan);
+                    if (nz2 != scan) {
+                        scan = nz2;
+                        continue;
+                    }
                     if (ce_peek(src, scan) == 123) {
                         d += 1;
                     } else if (ce_peek(src, scan) == 125) {
@@ -4479,8 +4638,9 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [975]usize {
-    return [975]usize{
+fn fe_ctx_zero() -> [976]usize {
+    return [976]usize{
+        0,
         0,
         0,
         0,
@@ -5549,10 +5709,20 @@ fn fe_ctx_scan_errors(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool
             return;
         }
         if (not fe_kw(src, scan, "error")) {
+            let nz = ce_skip_noise_at(src, scan);
+            if (nz != scan) {
+                scan = nz;
+                continue;
+            }
             if (ce_peek(src, scan) == 123) {
                 var d: usize = 1;
                 scan += 1;
                 while (scan < @len(src) and d > 0) {
+                    let nz2 = ce_skip_noise_at(src, scan);
+                    if (nz2 != scan) {
+                        scan = nz2;
+                        continue;
+                    }
                     if (ce_peek(src, scan) == 123) {
                         d += 1;
                     } else if (ce_peek(src, scan) == 125) {
@@ -5756,14 +5926,38 @@ fn fe_call_end(src: str, pos0: usize) -> usize {
         return usize_max();
     }
     var p = ia;
-    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
-        p += 1;
-    }
+    ce_skip_ws(src, &mut p);
     if (p >= @len(src) or src[p] != 40) {
         return usize_max();
     }
     var dp: usize = 0;
     while (p < @len(src)) {
+        // 括号计数必须**不理注释和字符串字面量**：`f("a)b")` / `f(1 /* ) */` 里的 `)`
+        // 不是配对括号。注释规则与 `ce_skip_block_comment` 同一份（可嵌套）。
+        if (src[p] == 34) {
+            p += 1;
+            while (p < @len(src) and src[p] != 34) {
+                if (src[p] == 92 and p + 1 < @len(src)) {
+                    p += 1; // `"` / `\` 等转义：连下一个字节一起跳
+                }
+                p += 1;
+            }
+            if (p < @len(src)) {
+                p += 1;
+            }
+            continue;
+        }
+        if (src[p] == 47 and p + 1 < @len(src) and src[p + 1] == 47) {
+            while (p < @len(src) and not is_line_end(src[p])) {
+                p += 1;
+            }
+            continue;
+        }
+        if (src[p] == 47 and p + 1 < @len(src) and src[p + 1] == 42) {
+            var cok: bool = true;
+            ce_skip_block_comment(src, &mut p, &mut cok);
+            continue;
+        }
         if (src[p] == 40) {
             dp += 1;
         } else if (src[p] == 41) {
@@ -5781,16 +5975,12 @@ fn fe_call_end(src: str, pos0: usize) -> usize {
 /// 否则返回 usize_max() 且不改动 `pos`。
 fn fe_subject_var(so: *mut usize, sl: *mut usize, ns: usize, src: str, pos: *mut usize, ctx: *mut usize) -> usize {
     var p = *pos;
-    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
-        p += 1;
-    }
+    ce_skip_ws(src, &mut p);
     var paren = false;
     if (p < @len(src) and src[p] == 40) {
         paren = true;
         p += 1;
-        while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
-            p += 1;
-        }
+        ce_skip_ws(src, &mut p);
     }
     let io = p;
     let ia = sx_scan_ident(src, p);
@@ -5847,9 +6037,7 @@ fn fe_subject_call_kind(ctx: *mut usize, src: str, pos0: usize) -> usize {
         return 0;
     }
     var p = ia;
-    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
-        p += 1;
-    }
+    ce_skip_ws(src, &mut p);
     if (p >= @len(src) or src[p] != 40) {
         return 0;
     }
@@ -6055,9 +6243,7 @@ fn fe_has_std_io(src: str) -> bool {
     while (i + 6 < @len(src)) {
         if (src[i] == 105 and kw_at(src, i, "import")) {
             var p = i + 6;
-            while (p < @len(src) and (src[p] == 32 or src[p] == 9)) {
-                p += 1;
-            }
+            ce_skip_ws(src, &mut p);
             if (p + 6 <= @len(src) and fe_slice_is(src, p, 6, "std.io")) {
                 return true;
             }
@@ -6069,31 +6255,26 @@ fn fe_has_std_io(src: str) -> bool {
 
 /// 识别 `io.<fn>(`（`*pos` 在 `io` 上）。成功：`*pos` 移到 `(` 之后（指向第一个实参），
 /// 函数名范围写进 `*fno` / `*fnl`；不是这个形状 → 返回 false 且**不动** `*pos`。
-fn fe_io_open(src: str, pos: *mut usize, fno: *mut usize, fnl: *mut usize) -> bool {
+fn fe_mod_open(src: str, pos: *mut usize, modn: str, fno: *mut usize, fnl: *mut usize) -> bool {
     let p0 = *pos;
-    if (not fe_kw(src, p0, "io")) {
+    let mlen = @len(modn);
+    if (mlen == 0 or not fe_slice_is(src, p0, mlen, modn)) {
         return false;
     }
-    var p = p0 + 2;
-    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
-        p += 1;
-    }
+    var p = p0 + mlen;
+    ce_skip_ws(src, &mut p);
     if (p >= @len(src) or src[p] != 46) {
         return false;
     }
     p += 1;
-    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
-        p += 1;
-    }
+    ce_skip_ws(src, &mut p);
     let fo = p;
     p = sx_scan_ident(src, p);
     if (p == fo) {
         return false;
     }
     let fl = p - fo;
-    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
-        p += 1;
-    }
+    ce_skip_ws(src, &mut p);
     if (p >= @len(src) or src[p] != 40) {
         return false;
     }
@@ -6101,6 +6282,11 @@ fn fe_io_open(src: str, pos: *mut usize, fno: *mut usize, fnl: *mut usize) -> bo
     * fnl = fl;
     * pos = p + 1;
     return true;
+}
+
+/// `io.<fn>(`：`fe_mod_open` 的 `std.io` 特化（语句映射用；见 fe_io_* 一节）。
+fn fe_io_open(src: str, pos: *mut usize, fno: *mut usize, fnl: *mut usize) -> bool {
+    return fe_mod_open(src, pos, "io", fno, fnl);
 }
 
 /// 语句位置是否是 `io.<fn>(…)`：还要求 `io` **不是**本函数的局部符号/形参
@@ -6732,6 +6918,404 @@ fn fe_str_sym(code: *mut u8, c0: usize, src: str, noff: usize, nlen: usize, voff
     return c;
 }
 
+// ---------------------------------------------------------------------------
+// D1-11b：`import std.text;` 的**内置映射**（`--cc=self` 的第二块 std 模块）
+//
+// **这不是 `std/text.z` 的编译结果**（如实声明，避免误解能力边界）：`std/text.z` 的公开函数
+// 用的是 `?usize`（`find`/`index_of`）、`*mut u32` 出参（`text_utf8_decode_at`）、
+// `[]u8`/切片与 codepoint 计算，`--cc=self` 一条都表示不了，所以"把 std/text.z 编进来"
+// 在本切片是不可能的。这里改成一份**固定面（fixed surface）**的内置映射，每个函数
+// **手写发射机器码**（不调运行时、不链接 libc、不产出任何中间语言）：
+//
+//   text.ascii_lower_byte(b: u8) -> u8        'A'..'Z' → +32，其它原样
+//   text.ascii_upper_byte(b: u8) -> u8        'a'..'z' → -32，其它原样
+//   text.eql(a: str, b: str) -> bool          长度相同且逐字节相同
+//   text.starts_with(s: str, p: str) -> bool  p 是 s 的前缀
+//   text.ends_with(s: str, t: str) -> bool    t 是 s 的后缀
+//   text.count_byte(s: str, b: u8) -> usize   s 里字节 b 的出现次数
+//
+// 这三个字符串比较函数共用一个手写比较器（`fe_text_cmp`，`repe cmpsb` 逐字节比）：
+// 长度不匹配 / 越界都折进同一个"错误位"，最后一次 `sete` 交出 bool，语义与
+// `std/text.z` 的实现（`eql` = 长度检查 + 逐字节比较，`starts_with`/`ends_with` =
+// 长度检查 + 偏移后逐字节比较，见 std/text.z:124/141/160）逐字节一致。
+//
+// **固定面的边界（超出即显式 E0901，绝不静默产出不同结果）**：
+//   * 实参只认**字符串字面量**、**字符串值变量**（`let s = "…";`）与 **`[]u8` 变量**
+//     （三者在本后端里都是"ptr 槽 + len 槽"）。其它形状（拼接表达式、结构体字段、
+//     其它函数调用的返回值）显式拒绝 —— 拒绝的理由写在 `fe_text_strarg` 的诊断里。
+//   * `text.find` / `find_naive` / `find_scalar` / `find_from` / `index_of` 返回
+//     `?usize`（可空）：`--cc=self` 没有 `?T` 的表示（可空是 E0401 家族的地盘），
+//     显式 E0901 并点出函数名（绝不返回一个"看起来能用"的 usize）。
+//   * `text.text_utf8_*` / `text_is_ascii` / `text_count_codepoint` 等 codepoint/`u32`/
+//     出参形状不在本切片的面里 → 显式 E0901 并点出函数名。
+//   * 只在**表达式位置**映射（std.text 全是纯函数，有返回值；语句位置调用被丢弃的结果
+//     也走同一条表达式路径）。`PE`（Windows）模式下同样显式 E0901 —— 这套手写序列只对
+//     裸 ELF 有意义。
+//   * 本映射**不延伸到任何别的模块**：`std.mem` / `std.sort` / `std.crypto` / … 仍然按
+//     原来的 M6 墙显式拒绝。
+//
+// 为什么值得映射它（诚实说明）：`bash tools/ccself_gaps.sh` 里 `import-std-other` 是最大
+// 的桶（17 个用例），而 `std.text` 出现在其中 6 个用例里（与 `std.obs_rt` 并列第一；
+// obs_rt 是 `extern` 运行时 ABI（墙钟/PRNG），无法在这一层做到"逐字节相同"）。
+// 但是：**本映射现在解锁 0 个用例** —— 那 6 个 std.text 用例各自还撞着别的墙
+// （`chars` 要字符字面量、`optionals`/`test_attributes`/`text_search` 要 `?T`、
+// `generic_interfaces` 要泛型/接口、`stdlib_api` 撞 import 条数上限）。如实记账，
+// 不拿"模块映射了"冒充"用例过了"。
+// ---------------------------------------------------------------------------
+
+/// `import std.text;` 是否出现在（合并后的）源码里 —— 与 `fe_has_std_io` 同一种判定。
+/// 不为它开 ctx 槽：`text` 这个 4 字节标识符 + `.` + `(` 的形状过滤已经把扫描点压到
+/// 极少数，而新增一个 ctx 槽要牵动 `FE_CTX_*` 的整条布局与 `compile_fn_core` 的布局自检。
+fn fe_has_std_text(src: str) -> bool {
+    var i: usize = 0;
+    while (i + 6 < @len(src)) {
+        if (src[i] == 105 and kw_at(src, i, "import")) {
+            var p = i + 6;
+            ce_skip_ws(src, &mut p);
+            if (p + 8 <= @len(src) and fe_slice_is(src, p, 8, "std.text")) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// 追加 2/3/4/5 个指令字节：手写机器码的**唯一**写入口（每个调用点旁边都注明指令）。
+fn cg_b2(code: *mut u8, c: usize, b0: u8, b1: u8) -> usize {
+    *(code + c) = b0;
+    * (code + (c + 1)) = b1;
+    return c + 2;
+}
+
+fn cg_b3(code: *mut u8, c: usize, b0: u8, b1: u8, b2: u8) -> usize {
+    *(code + c) = b0;
+    * (code + (c + 1)) = b1;
+    * (code + (c + 2)) = b2;
+    return c + 3;
+}
+
+fn cg_b4(code: *mut u8, c: usize, b0: u8, b1: u8, b2: u8, b3: u8) -> usize {
+    *(code + c) = b0;
+    * (code + (c + 1)) = b1;
+    * (code + (c + 2)) = b2;
+    * (code + (c + 3)) = b3;
+    return c + 4;
+}
+
+fn cg_b5(code: *mut u8, c: usize, b0: u8, b1: u8, b2: u8, b3: u8, b4: u8) -> usize {
+    *(code + c) = b0;
+    * (code + (c + 1)) = b1;
+    * (code + (c + 2)) = b2;
+    * (code + (c + 3)) = b3;
+    * (code + (c + 4)) = b4;
+    return c + 5;
+}
+
+/// `rdi = [slot]`（字符串比较器的"左/目标"指针）
+fn cg_ld_rdi(code: *mut u8, c: usize, slot: usize) -> usize {
+    let k = cg_ld_rax(code, c, slot);
+    return cg_b3(code, k, 0x48, 0x89, 0xc7); // mov rdi,rax
+}
+
+/// `r8 = [slot]`（字符串比较器里的长度/字节临时）
+fn cg_ld_r8(code: *mut u8, c: usize, slot: usize) -> usize {
+    let k = cg_ld_rax(code, c, slot);
+    return cg_b3(code, k, 0x49, 0x89, 0xc0); // mov r8,rax
+}
+
+/// 字符串比较器的结果收尾：`eax = (r11 == 0) ? 1 : 0`（r11 = 错误位累加器）。
+fn fe_text_cmp_result(code: *mut u8, c0: usize) -> usize {
+    var c = cg_b3(code, c0, 0x4d, 0x85, 0xdb); // test r11,r11
+    c = cg_b3(code, c, 0x0f, 0x94, 0xc0); // sete al
+    return cg_b3(code, c, 0x0f, 0xb6, 0xc0); // movzx eax,al → bool
+}
+
+/// std.text 的字符串比较器（三个比较函数共用；结果 bool 在 rax）。
+/// 槽布局（调用方已按此物化）：`sb` = a.ptr、`sb+1` = a.len、`sb+2` = b.ptr、`sb+3` = b.len。
+/// `mode`：0 = eql（长度必须相等）、1 = starts_with、2 = ends_with。
+///
+/// 寄存器用法：rdi = 比较起点（a 侧）、rsi = b.ptr、rcx = 比较字节数、
+/// r8 = a.len、rdx = b.len、r11 = 错误位累加器（长度不匹配 / 越界 / 首个不同字节）。
+fn fe_text_cmp(code: *mut u8, c0: usize, sb: usize, mode: usize) -> usize {
+    var c = c0;
+    c = cg_ld_rdi(code, c, sb); // rdi = a.ptr
+    c = cg_ld_rsi(code, c, sb + 2); // rsi = b.ptr
+    c = cg_ld_r8(code, c, sb + 1); // r8  = a.len
+    c = cg_ld_rdx(code, c, sb + 3); // rdx = b.len
+    if (mode == 2) {
+        // ends_with：比较起点前移到 `a.ptr + (a.len - b.len)`
+        // （b.len > a.len 时这个和不对外可见 —— 下面把比较字节数压成 0，指针不会被解引用）
+        c = cg_b3(code, c, 0x4c, 0x89, 0xc0); // mov rax,r8
+        c = cg_b3(code, c, 0x48, 0x29, 0xd0); // sub rax,rdx
+        c = cg_b3(code, c, 0x48, 0x01, 0xc7); // add rdi,rax
+    }
+    if (mode == 0) {
+        // eql：错误位初值 = a.len ^ b.len（长度不同 ⇒ 必然不等）
+        c = cg_b3(code, c, 0x4c, 0x89, 0xc0); // mov rax,r8
+        c = cg_b3(code, c, 0x48, 0x31, 0xd0); // xor rax,rdx
+        c = cg_b3(code, c, 0x49, 0x89, 0xc3); // mov r11,rax
+    } else {
+        // starts_with / ends_with：错误位初值 = (b.len > a.len)（无符号）
+        c = cg_b3(code, c, 0x45, 0x31, 0xdb); // xor r11d,r11d
+        c = cg_b3(code, c, 0x4c, 0x39, 0xc2); // cmp rdx,r8
+        c = cg_b3(code, c, 0x0f, 0x97, 0xc0); // seta al
+        c = cg_b3(code, c, 0x0f, 0xb6, 0xc0); // movzx eax,al
+        c = cg_b3(code, c, 0x49, 0x89, 0xc3); // mov r11,rax
+    }
+    if (mode == 2) {
+        // ends_with 的比较字节数 = (a.len >= b.len) ? b.len : 0（越界长度一律 0 字节）
+        c = cg_b3(code, c, 0x48, 0x89, 0xd1); // mov rcx,rdx
+        c = cg_b3(code, c, 0x45, 0x31, 0xd2); // xor r10d,r10d
+        c = cg_b3(code, c, 0x49, 0x39, 0xd0); // cmp r8,rdx
+        c = cg_b4(code, c, 0x49, 0x0f, 0x42, 0xca); // cmovb rcx,r10
+    } else {
+        // eql / starts_with 的比较字节数 = min(a.len, b.len)（两个指针都至少这么多字节有效）
+        c = cg_b3(code, c, 0x4c, 0x89, 0xc0); // mov rax,r8
+        c = cg_b3(code, c, 0x48, 0x39, 0xd0); // cmp rax,rdx
+        c = cg_b4(code, c, 0x48, 0x0f, 0x47, 0xc2); // cmova rax,rdx
+        c = cg_b3(code, c, 0x48, 0x89, 0xc1); // mov rcx,rax
+    }
+    // 比较字节数为 0 时 `repe cmpsb` 一次都不做、也**不置标志** → 先显式把 ZF 置 1（"相等"）。
+    c = cg_b2(code, c, 0x39, 0xc0); // cmp eax,eax（ZF=1）
+    c = cg_b2(code, c, 0xf3, 0xa6); // repe cmpsb
+    c = cg_b3(code, c, 0x0f, 0x95, 0xc0); // setne al（首个不同字节 ⇒ 1）
+    c = cg_b3(code, c, 0x0f, 0xb6, 0xc0); // movzx eax,al
+    c = cg_b3(code, c, 0x49, 0x09, 0xc3); // or r11,rax（把"字节不同"折进错误位）
+    return fe_text_cmp_result(code, c);
+}
+
+/// `text.count_byte(s, b) -> usize`：槽布局 `sb` = s.ptr、`sb+1` = s.len、`sb+2` = 字节值。
+/// 循环体是**定长**的，所以三条跳转的相对位移是手算常量（没有再开一套补丁表），
+/// 逐条对应如下（L = 循环头、NEXT = 计数后、END = 循环尾）：
+///   L+0  cmp rcx,rsi   (3)    L+3  jae END  (2) → rel8 = 23-5  = 18 (0x12)
+///   L+5  movzx r8d,[rdi+rcx] (5)   L+10 cmp r8d,edx (3)
+///   L+13 jne NEXT      (2) → rel8 = 18-15 = 3
+///   L+15 inc rax       (3)    NEXT L+18 inc rcx (3)   L+21 jmp L (2) → rel8 = -23 (0xE9)
+///   END  L+23
+fn fe_text_count_byte(code: *mut u8, c0: usize, sb: usize) -> usize {
+    var c = c0;
+    c = cg_ld_rdi(code, c, sb); // rdi = s.ptr
+    c = cg_ld_rsi(code, c, sb + 1); // rsi = s.len
+    c = cg_ld_rdx(code, c, sb + 2); // rdx = 字节值
+    c = cg_b3(code, c, 0x0f, 0xb6, 0xd2); // movzx edx,dl（u8 语义：只比低 8 位）
+    c = cg_b3(code, c, 0x48, 0x31, 0xc0); // xor rax,rax   ; count = 0
+    c = cg_b3(code, c, 0x48, 0x31, 0xc9); // xor rcx,rcx   ; i = 0
+    c = cg_b3(code, c, 0x48, 0x39, 0xf1); // cmp rcx,rsi   ; i vs len
+    c = cg_b2(code, c, 0x73, 0x12); // jae END  (+18)
+    c = cg_b5(code, c, 0x44, 0x0f, 0xb6, 0x04, 0x0f); // movzx r8d, byte [rdi+rcx]
+    c = cg_b3(code, c, 0x41, 0x39, 0xd0); // cmp r8d,edx
+    c = cg_b2(code, c, 0x75, 0x03); // jne NEXT (+3，跳过 inc rax)
+    c = cg_b3(code, c, 0x48, 0xff, 0xc0); // inc rax
+    c = cg_b3(code, c, 0x48, 0xff, 0xc1); // inc rcx
+    return cg_b2(code, c, 0xeb, 0xe9); // jmp L (-23)
+}
+
+/// 把 std.text 的**字符串实参**物化到两个帧槽（ptr → `slot`、len → `slot+1`）。
+/// 固定面：字符串字面量 / 字符串值变量 / `[]u8` 变量；其它形状显式 E0901（点出实参文本）。
+fn fe_text_strarg(code: *mut u8, c0: usize, src: str, pos: *mut usize, slot: usize, fno: usize,
+    fnl: usize, so: *mut usize, sl: *mut usize, ns: *mut usize, ctx: *mut usize, err: *mut bool) -> usize {
+    var c = c0;
+    let data: *mut u8 = (*(ctx + FE_CTX_DATA_PTR)) as *mut u8;
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) == 34) {
+        // 字符串字面量：字节进数据段，`lea rax,[rip+disp32]` + 重定位（与 fe_str_sym 同形）
+        var dl: usize = 0;
+        let ds = fe_io_lit(data, ctx, src, pos, &mut dl, err);
+        if (*err) {
+            return c;
+        }
+        if (*(ctx + FE_CTX_NPATCH) >= FE_MAX_PATCHES) {
+            *err = true;
+            return c;
+        }
+        let site = c + 3; // `lea rax,[rip+disp32]` 的 disp32 起点（回填到数据段偏移）
+        * (code + c) = 0x48;
+        * (code + (c + 1)) = 0x8d;
+        * (code + (c + 2)) = 0x05;
+        put32le(code, site, 0);
+        c += 7;
+        * (ctx + FE_CTX_PATCH_SITES + *(ctx + FE_CTX_NPATCH)) = site;
+        * (ctx + FE_CTX_PATCH_DATA + *(ctx + FE_CTX_NPATCH)) = ds;
+        * (ctx + FE_CTX_NPATCH) = *(ctx + FE_CTX_NPATCH) + 1;
+        c = cg_st_rax(code, c, slot); // ptr → 槽
+        return cg_st_imm_q(code, c, slot + 1, dl as u32); // len → 槽
+    }
+    // 变量形态：ptr/len 两槽整字搬到本映射的实参槽
+    let vo = *pos;
+    let va = sx_scan_ident(src, *pos);
+    let vl = va - vo;
+    let sym = fe_sym_find(so, sl, *ns, src, vo, vl);
+    var okv = false;
+    if (vl > 0 and sym != usize_max()) {
+        if (*(ctx + FE_CTX_VKIND + sym) == FE_VK_STRLIT) {
+            okv = true;
+        } else if (*(ctx + FE_CTX_VKIND + sym) == FE_VK_SLICE and *(ctx + FE_CTX_U8SL + sym) ==
+            1) {
+            okv = true;
+        }
+    }
+    if (not okv) {
+        fe_diag("selfexpr", "error[E0901]: `text.", src, fno, fnl,
+            "` 的字符串实参在 --cc=self 的 std.text 内置映射里只支持字符串字面量、字符串值变量或 `[]u8` 变量");
+        * err = true;
+        return c;
+    }
+    let ps = *(ctx + FE_CTX_VBASE + sym);
+    c = cg_ld_q(code, c, ps); // rax = ptr
+    c = cg_st_q(code, c, slot); // ptr → 槽
+    c = cg_ld_q(code, c, ps + 1); // rax = len
+    c = cg_st_q(code, c, slot + 1); // len → 槽
+    * pos = va;
+    return c;
+}
+
+/// 表达式位置的 `text.<fn>(…)`：解析 + 发射，结果在 rax。
+/// 只认**固定面**里的 6 个函数；其余一律显式 E0901 并点出函数名与原因。
+fn fe_text_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    var c = c0;
+    var fno: usize = 0;
+    var fnl: usize = 0;
+    if (not fe_mod_open(src, pos, "text", &mut fno, &mut fnl)) {
+        *err = true; // 调用方只在形状匹配后才进来
+        return c;
+    }
+    if (*(ctx + FE_CTX_PE) == 1) {
+        fe_diag("selfexpr", "error[E0901]: `text.", src, fno, fnl,
+            "` — std.text 内置映射只实现了 ELF 路径（PE 的 WriteFile 通道未接）");
+        * err = true;
+        return c;
+    }
+    // (a) 单参数纯整数：ascii_lower_byte / ascii_upper_byte
+    if (fnl == 16 and (fe_slice_is(src, fno, 16, "ascii_lower_byte") or fe_slice_is(src, fno, 16,
+        "ascii_upper_byte"))) {
+        ce_skip_ws(src, pos);
+        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
+            ctl, nc, ctx);
+        if (*err) {
+            return c;
+        }
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 41) {
+            *err = true;
+            return c;
+        }
+        * pos += 1;
+        // 范围检查用无符号比较，一条前向 `ja rel8=4` 跳过 `add rax,delta`：
+        //   mov rcx,rax ; sub rcx,'A'|'a' ; cmp rcx,25 ; ja +4 ; add rax,+32|-32 ; movzx eax,al
+        let lo0 = if (fe_slice_is(src, fno, 16, "ascii_lower_byte")) {
+            65
+        } else {
+            97
+        };
+        let delta = if (fe_slice_is(src, fno, 16, "ascii_lower_byte")) {
+            32
+        } else {
+            224 // -32 的 imm8 位模式
+        };
+        c = cg_b3(code, c, 0x48, 0x89, 0xc1); // mov rcx,rax
+        c = cg_b4(code, c, 0x48, 0x83, 0xe9, lo0 as u8); // sub rcx,lo0
+        c = cg_b4(code, c, 0x48, 0x83, 0xf9, 25); // cmp rcx,25
+        c = cg_b2(code, c, 0x77, 4); // ja +4（跳过下面的 add）
+        c = cg_b4(code, c, 0x48, 0x83, 0xc0, delta as u8); // add rax,delta
+        return cg_b3(code, c, 0x0f, 0xb6, 0xc0); // movzx eax,al（结果就是 u8）
+    }
+    // (b) 两个字符串参数：eql / starts_with / ends_with
+    var mode = usize_max();
+    if (fnl == 3 and fe_slice_is(src, fno, 3, "eql")) {
+        mode = 0;
+    } else if (fnl == 11 and fe_slice_is(src, fno, 11, "starts_with")) {
+        mode = 1;
+    } else if (fnl == 9 and fe_slice_is(src, fno, 9, "ends_with")) {
+        mode = 2;
+    }
+    if (mode != usize_max()) {
+        let sb = cg_slot_take(ctx, 4);
+        if (sb == usize_max()) {
+            *err = true;
+            return c;
+        }
+        ce_skip_ws(src, pos);
+        c = fe_text_strarg(code, c, src, pos, sb, fno, fnl, so, sl, ns, ctx, err);
+        if (*err) {
+            return c;
+        }
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 44) {
+            fe_diag("selfexpr", "error[E0901]: `text.", src, fno, fnl,
+                "` — 这个函数在 --cc=self 的内置映射里要两个字符串实参（逗号分隔）");
+            * err = true;
+            return c;
+        }
+        * pos += 1;
+        c = fe_text_strarg(code, c, src, pos, sb + 2, fno, fnl, so, sl, ns, ctx, err);
+        if (*err) {
+            return c;
+        }
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 41) {
+            *err = true;
+            return c;
+        }
+        * pos += 1;
+        c = fe_text_cmp(code, c, sb, mode);
+        cg_slot_mark(ctx, sb);
+        return c;
+    }
+    // (c) count_byte(s, b) -> usize
+    if (fnl == 10 and fe_slice_is(src, fno, 10, "count_byte")) {
+        let sb = cg_slot_take(ctx, 4);
+        if (sb == usize_max()) {
+            *err = true;
+            return c;
+        }
+        ce_skip_ws(src, pos);
+        c = fe_text_strarg(code, c, src, pos, sb, fno, fnl, so, sl, ns, ctx, err);
+        if (*err) {
+            return c;
+        }
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 44) {
+            fe_diag("selfexpr", "error[E0901]: `text.count_byte`", src, fno, fnl,
+                " — 内置映射要两个实参：字符串值 + 字节值");
+            * err = true;
+            return c;
+        }
+        * pos += 1;
+        ce_skip_ws(src, pos);
+        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
+            ctl, nc, ctx);
+        if (*err) {
+            return c;
+        }
+        c = cg_st_q(code, c, sb + 2); // 字节值 → 槽
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 41) {
+            *err = true;
+            return c;
+        }
+        * pos += 1;
+        c = fe_text_count_byte(code, c, sb);
+        cg_slot_mark(ctx, sb);
+        return c;
+    }
+    // (d) 固定面之外：显式拒绝（可空家族单独点名：它们不是"忘了实现"，是本后端没有 `?T`）
+    if ((fnl == 4 and fe_slice_is(src, fno, 4, "find")) or (fnl == 10 and fe_slice_is(src, fno,
+        10, "find_naive")) or (fnl == 11 and fe_slice_is(src, fno, 11, "find_scalar")) or (fnl == 9
+        and fe_slice_is(src, fno, 9, "find_from")) or (fnl == 8 and fe_slice_is(src, fno, 8,
+        "index_of"))) {
+        fe_diag("selfexpr", "error[E0901]: `text.", src, fno, fnl,
+            "` — 它返回 `?usize`（可空）：--cc=self 没有 `?T` 的表示（可空是 E0401 家族的地盘），所以 std.text 内置映射显式不提供它（绝不返回一个看着能用的 usize）");
+    } else {
+        fe_diag("selfexpr", "error[E0901]: `text.", src, fno, fnl,
+            "` — 不在 --cc=self 的 std.text 内置映射的固定面里（只有 ascii_lower_byte / ascii_upper_byte / eql / starts_with / ends_with / count_byte；这不是 std/text.z 的编译结果，不延伸到 utf8/codepoint/出参形状）");
+    }
+    * err = true;
+    return c;
+}
+
 /// 语句块（递归）。
 fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
@@ -6747,7 +7331,19 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
     // 陈旧 1（→ 空 handler 被静默接受，错误路径带着垃圾值落进结果槽）。
     * (ctx + FE_CTX_LASTK + depth) = 0;
     while (not *err) {
-        ce_skip_ws(src, pos);
+        // 语句之间的 trivia（空白 + `//` 行注释 + 可嵌套的 `/* */` 块注释）。
+        // **这里是本题（注释支持）的主修复点**：在这之前这一行是 `ce_skip_ws`，而
+        // `ce_skip_ws` 只吃空白 —— 函数体里第一条 `// 注释` 就让整个块解析失败，
+        // 后端只报 "calc: bad expression"。
+        // 用带 `ok` 的形态：块注释未闭合（参考实现 E0102）在这里能点名拒绝。
+        var tv_ok: bool = true;
+        ce_skip_trivia(src, pos, &mut tv_ok);
+        if (not tv_ok) {
+            fe_diag("selfexpr", "error[E0901]: ", src, *pos, 0,
+                "— `/*` 块注释到文件末尾仍未闭合（参考实现报 E0102）；--cc=self 不支持这种源码");
+            * err = true;
+            return c;
+        }
         if (*pos >= @len(src)) {
             return c;
         }
@@ -10645,6 +11241,24 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 }
             }
         }
+        // `text.<fn>(…)` 出现在**表达式位置**：--cc=self 的 std.text 内置映射
+        // （固定面见 `fe_text_expr` 上方的大段说明）。`text` 是局部符号时让位给用户变量。
+        if (nl == 4 and fe_slice_is(src, no, 4, "text") and *pos < @len(src) and src[*pos] == 46) {
+            var tq = *pos + 1;
+            ce_skip_ws(src, &mut tq);
+            let tfo = tq;
+            let tfa = sx_scan_ident(src, tq);
+            var tq2 = tfa;
+            ce_skip_ws(src, &mut tq2);
+            if (tfa > tfo and tq2 < @len(src) and src[tq2] == 40 and fe_has_std_text(src) and
+                fe_sym_find(so, sl, *ns, src, no, 4) == usize_max()) {
+                // `fe_text_expr` 自己从模块名开头重新解析（`fe_mod_open`），这里把位置退回
+                // 标识符起点，避免"两处各自解析、形状判定与执行判定不一致"。
+                *pos = no;
+                return fe_text_expr(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                    f_np, nf, cs, cto, ctl, nc, ctx);
+            }
+        }
         if (ce_peek(src, *pos) == 40) {
             // 调用：**先把每个实参求值进帧槽**（从左到右），全部求完再紧贴 `call`
             // 把槽搬进 rdi/rsi/rdx（sret 指针同样在 `call` 前才 lea）。
@@ -11305,37 +11919,13 @@ const FE_MAX_PATH: usize = 4096;
 /// 单条诊断消息 / 模块名缓冲上限。
 const FE_MAX_MSG: usize = 1024;
 
-/// 跳过**顶层声明之间**的 trivia：空白、行注释 `//`、块注释 `/* */`。
-/// 顶层声明前的注释必须跳过（`// helper.z` 这种文件头注释很常见）；语句里的注释仍由
-/// `fe_block` 自己的分支处理，表达式解析继续用 `ce_skip_ws`（不动既有语义）。
+/// 顶层声明之间的 trivia：**不再自带一套扫描**，直接走 `ce_skip_trivia`（唯一跳过器）。
+/// 历史：这里曾经有一份**不支持嵌套**的块注释实现，于是 `/* a /* b */ c */` 在顶层被当成
+/// `/* a /* b */` + 尾巴 `c */`，而语句里的注释压根没人跳（`fe_block` 只调 `ce_skip_ws`，
+/// 那句"语句里的注释由 fe_block 自己的分支处理"从来没有对应代码）。现在三处（顶层声明、
+/// 语句、表达式）共用同一个核心，规则与 `lexer.zig::scanSlash` 一致。
 fn fe_skip_trivia(src: str, pos: *mut usize) -> void {
-    var p = *pos;
-    while (p < @len(src)) {
-        let ch = src[p];
-        if (ch == 32 or ch == 9 or is_line_end(ch)) {
-            p += 1;
-            continue;
-        }
-        if (ch == 47 and p + 1 < @len(src) and src[p + 1] == 47) {
-            while (p < @len(src) and not is_line_end(src[p])) {
-                p += 1;
-            }
-            continue;
-        }
-        if (ch == 47 and p + 1 < @len(src) and src[p + 1] == 42) {
-            p += 2;
-            while (p + 1 < @len(src)) {
-                if (src[p] == 42 and src[p + 1] == 47) {
-                    p += 2;
-                    break;
-                }
-                p += 1;
-            }
-            continue;
-        }
-        break;
-    }
-    * pos = p;
+    ce_skip_ws(src, pos);
 }
 
 /// `src[off..off+len]` 是否等于字面量 `lit`（越界一律 false）。
@@ -11868,23 +12458,13 @@ fn fe_check_import_module(fname: str, text: str) -> bool {
         var d: usize = 1;
         p += 1;
         while (p < @len(text) and d > 0) {
+            // 字符串/`//`/可嵌套 `/* */` 一律整段跳过（统一走 ce_skip_noise_at）
+            let nz = ce_skip_noise_at(text, p);
+            if (nz != p) {
+                p = nz;
+                continue;
+            }
             let ch2 = text[p];
-            if (ch2 == 47 and p + 1 < @len(text) and text[p + 1] == 47) {
-                while (p < @len(text) and not is_line_end(text[p])) {
-                    p += 1;
-                }
-                continue;
-            }
-            if (ch2 == 34) {
-                p += 1;
-                while (p < @len(text) and text[p] != 34) {
-                    p += 1;
-                }
-                if (p < @len(text)) {
-                    p += 1;
-                }
-                continue;
-            }
             if (ch2 == 123) {
                 d += 1;
             } else if (ch2 == 125) {
@@ -11933,10 +12513,20 @@ fn fe_dup_check(src: str, ok: *mut bool) -> void {
         }
         if (kw_at(src, p, "struct") or kw_at(src, p, "enum") or kw_at(src, p, "error")) {
             while (p < @len(src) and src[p] != 123) {
+                let nz = ce_skip_noise_at(src, p);
+                if (nz != p) {
+                    p = nz;
+                    continue;
+                }
                 p += 1;
             }
             var ds: usize = 0;
             while (p < @len(src)) {
+                let nz = ce_skip_noise_at(src, p);
+                if (nz != p) {
+                    p = nz;
+                    continue;
+                }
                 if (src[p] == 123) {
                     ds += 1;
                 } else if (src[p] == 125) {
@@ -11978,33 +12568,23 @@ fn fe_dup_check(src: str, ok: *mut bool) -> void {
             nm += 1;
         }
         while (p < @len(src) and src[p] != 123) {
+            let nz = ce_skip_noise_at(src, p);
+            if (nz != p) {
+                p = nz;
+                continue;
+            }
             p += 1;
         }
         var db: usize = 0;
         while (p < @len(src)) {
+            // 函数体配对：字符串字面量、`//` 行注释、可嵌套 `/* */` 一律整段跳过
+            // （体内可能有 `{`/`}` 文本）；统一走 `ce_skip_noise_at`，不再自己写第三套。
+            let nz = ce_skip_noise_at(src, p);
+            if (nz != p) {
+                p = nz;
+                continue;
+            }
             let bc = src[p];
-            if (bc == 34) {
-                // 字符串字面量：整段跳过（体内可能有 `{`/`}` 文本）
-                p += 1;
-                while (p < @len(src)) {
-                    if (src[p] == 92 and p + 1 < @len(src)) {
-                        p += 2;
-                        continue;
-                    }
-                    if (src[p] == 34) {
-                        p += 1;
-                        break;
-                    }
-                    p += 1;
-                }
-                continue;
-            }
-            if (bc == 47 and p + 1 < @len(src) and src[p + 1] == 47) {
-                while (p < @len(src) and not is_line_end(src[p])) {
-                    p += 1;
-                }
-                continue;
-            }
             if (bc == 123) {
                 db += 1;
             } else if (bc == 125) {
@@ -12137,9 +12717,16 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 @free(nb_raw, FE_MAX_MSG);
                 continue;
             }
+            // `import std.text;`：同样**不合并标准库源码** —— std/text.z 用 `?usize`（可空）、
+            // `*mut u32` 出参、codepoint 计算，后端表示不了；改成 `fe_text_*` 的**固定面**
+            // 内置映射（见该节说明）。同样不解析文件、不合并源码、不参与名字前缀改写。
+            if (fe_slice_is(src, no, nlen, "std.text")) {
+                @free(nb_raw, FE_MAX_MSG);
+                continue;
+            }
             if (nlen > 4 and fe_slice_is(src, no, 4, "std.")) {
                 fe_diag("selfexpr", "error[E0901]: `import ", src, no, nlen,
-                    "` — only `import std.io;` is mapped by --cc=self (builtin io shim); other standard-library imports are still unsupported (RFC-0089 M6 wall #1)");
+                    "` — only `import std.io;` and `import std.text;` are mapped by --cc=self (builtin io/text shims); other standard-library imports are still unsupported (RFC-0089 M6 wall #1)");
             } else {
                 fe_diag("selfexpr", "error[E0901]: `import ", src, no, nlen,
                     "` — multi-segment (pkg.module) imports are out of scope in this slice (only single-segment local modules)");
@@ -12793,18 +13380,13 @@ fn ct_match_paren(src: str, from: usize) -> usize {
     var d: usize = 1;
     var p = from;
     while (p < @len(src)) {
-        let ch = src[p];
-        if (ch == 34) {
-            p += 1;
-            while (p < @len(src) and src[p] != 34) {
-                if (src[p] == 92) {
-                    p += 1;
-                }
-                p += 1;
-            }
-            p += 1;
+        // 字符串/注释整段跳过：`f(")")` / `f(/* ) */)` 里的 `)` 不是配对括号
+        let nz = ce_skip_noise_at(src, p);
+        if (nz != p) {
+            p = nz;
             continue;
         }
+        let ch = src[p];
         if (ch == 40) {
             d += 1;
             p += 1;
@@ -12831,19 +13413,17 @@ fn ct_skip_block(src: str, pos: *mut usize) -> void {
     var d: usize = 1;
     * pos += 1;
     while (*pos < @len(src) and d > 0) {
+        // 字符串/注释整段跳过（注释里的 `}` 不是配对括号）
+        let nz = ce_skip_noise_at(src, *pos);
+        if (nz != *pos) {
+            *pos = nz;
+            continue;
+        }
         let ch = src[*pos];
         if (ch == 123) {
             d += 1;
         } else if (ch == 125) {
             d -= 1;
-        } else if (ch == 34) {
-            *pos += 1;
-            while (*pos < @len(src) and src[*pos] != 34) {
-                if (src[*pos] == 92) {
-                    *pos += 1;
-                }
-                * pos += 1;
-            }
         }
         * pos += 1;
     }
