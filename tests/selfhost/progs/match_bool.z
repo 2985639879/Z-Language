@@ -1,0 +1,17 @@
+module main;
+
+// 参考实现版：布尔 match（true → 7，false → 0；7+0 = 7），用于与 Z 后端交叉验证。
+fn bl(b: bool) -> i32 {
+    match b {
+        true => {
+            return 7;
+        }
+        false => {
+            return 0;
+        }
+    }
+}
+
+fn main() -> i32 {
+    return bl(true) + bl(false);
+}

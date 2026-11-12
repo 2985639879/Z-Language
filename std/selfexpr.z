@@ -4175,7 +4175,40 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     break;
                 }
                 var jne_site: usize = usize_max();
-                if (kw_at(src, *pos, "else")) {
+                if (kw_at(src, *pos, "true") or kw_at(src, *pos, "false")) {
+                    // 布尔模式：`true` = 1，`false` = 0
+                    let is_true = kw_at(src, *pos, "true");
+                    * pos += (if (is_true) {
+                            4
+                    } else {
+                            5
+                    });
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) == 61) {
+                        *pos += 1;
+                    }
+                    if (ce_peek(src, *pos) == 62) {
+                        *pos += 1;
+                    }
+                    ce_skip_ws(src, pos);
+                    * (code + c) = 0x8b;
+                    * (code + (c + 1)) = 0x45;
+                    * (code + (c + 2)) = (0 - ((tslot + 1) * 8)) as u8;
+                    c += 3;
+                    * (code + c) = 0x48;
+                    * (code + (c + 1)) = 0x3d;
+                    put32le(code, c + 2, (if (is_true) {
+                            1
+                    } else {
+                            0
+                    }));
+                    c += 6;
+                    jne_site = c;
+                    * (code + c) = 0x0f;
+                    * (code + (c + 1)) = 0x85;
+                    put32le(code, c + 2, 0);
+                    c += 6;
+                } else if (kw_at(src, *pos, "else")) {
                     *pos += 4;
                     saw_else = true;
                     ce_skip_ws(src, pos);
