@@ -577,8 +577,13 @@ if [ -x "$TMP/zcalc" ]; then
         if "$TMP/zcalc" "$TMP/pe-b.exe" 'fn main() -> i32 { write_str("hi"); return 7; }' >/dev/null 2>&1 &&
            python3 tests/selfhost/pe_check.py "$TMP/pe-b.exe" 'hi' >/dev/null 2>&1; then :; else pe_ok=0; fi
     fi
+    # (c) 数字输出（write_int → WriteFile 路径）
     if [ "$pe_ok" = "1" ]; then
-        ok "PE/COFF writer: PE32+ headers, kernel32 imports (ExitProcess/GetStdHandle/WriteFile), string output wired (NOT executed - no Windows host)"
+        if "$TMP/zcalc" "$TMP/pe-c.exe" 'fn main() -> i32 { write_int(7); return 0; }' >/dev/null 2>&1 &&
+           python3 tests/selfhost/pe_check.py "$TMP/pe-c.exe" >/dev/null 2>&1; then :; else pe_ok=0; fi
+    fi
+    if [ "$pe_ok" = "1" ]; then
+        ok "PE/COFF writer: PE32+ headers, kernel32 imports (ExitProcess/GetStdHandle/WriteFile), write_str+write_int wired (NOT executed - no Windows host)"
     else
         bad "PE/COFF writer" "structure check failed"
     fi

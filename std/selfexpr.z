@@ -4019,6 +4019,51 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * (code + (c + 1)) = 0x85;
             put32le(code, c + 2, ((dloop as i64) - ((c + 6) as i64)) as u32);
             c += 6;
+            // PE 模式：WriteFile(GetStdHandle(-11), r8, ecx, NULL, NULL)
+            if (*(ctx + FE_CTX_PE) == 1) {
+                *(code + c) = 0x41; // push r8（缓冲区）
+                * (code + (c + 1)) = 0x50;
+                c += 2;
+                * (code + c) = 0x51; // push rcx（长度）
+                c += 1;
+                * (code + c) = 0xb9; // mov ecx, -11
+                put32le(code, c + 1, 0xfffffff5 as u32);
+                c += 5;
+                * (code + c) = 0xff; // call [GetStdHandle]
+                * (code + (c + 1)) = 0x15;
+                put32le(code, c + 2, ((selfpe.PE_IAT_GETSTD as i64) - ((0x1000 + (c + 6)) as i64))
+                    as u32);
+                c += 6;
+                * (code + c) = 0x48; // mov rcx, rax
+                * (code + (c + 1)) = 0x89;
+                * (code + (c + 2)) = 0xc1;
+                c += 3;
+                * (code + c) = 0x41; // pop r8（长度 → nBytes）
+                * (code + (c + 1)) = 0x58;
+                c += 2;
+                * (code + c) = 0x5a; // pop rdx（缓冲区）
+                c += 1;
+                * (code + c) = 0x45; // xor r9d,r9d
+                * (code + (c + 1)) = 0x31;
+                * (code + (c + 2)) = 0xc9;
+                c += 3;
+                * (code + c) = 0x48; // mov qword [rsp+0x20],0
+                * (code + (c + 1)) = 0xc7;
+                * (code + (c + 2)) = 0x44;
+                * (code + (c + 3)) = 0x24;
+                * (code + (c + 4)) = 0x20;
+                * (code + (c + 5)) = 0;
+                * (code + (c + 6)) = 0;
+                * (code + (c + 7)) = 0;
+                * (code + (c + 8)) = 0;
+                c += 9;
+                * (code + c) = 0xff; // call [WriteFile]
+                * (code + (c + 1)) = 0x15;
+                put32le(code, c + 2, ((selfpe.PE_IAT_WRITEFILE as i64) - ((0x1000 + (c + 6)) as
+                    i64)) as u32);
+                c += 6;
+                continue;
+            }
             // write(1, r8, ecx)
             * (code + c) = 0x89;
             * (code + (c + 1)) = 0xca;
