@@ -5267,6 +5267,49 @@ fn fe_subject_call_kind(ctx: *mut usize, src: str, pos0: usize) -> usize {
 }
 
 /// 语句块（递归）。
+// ---------------------------------------------------------------------------
+// 声明关键字与类型标注（`let` / `var`）
+//
+// 参考实现里 `var` 与 `let` 的唯一区别是**可变性**：`let` 绑定的名字不可赋值（E0301），
+// `var` 可以。本后端**不追踪可变性** —— 它一直允许给 `let` 绑定赋值（历史宽松，
+// 后端专用夹具与 ALGOS 表都依赖它，保持不变）。所以 `var` 在这里只作为**与 `let`
+// 等价的声明关键字**：语句分派点统一用 fe_kw_decl 识别（都占 3 字节），后续代码生成
+// 完全复用既有的 `let` 路径 —— 字符串值 / 结构体字面量 / 切片 / 结构体数组 /
+// 枚举值 / 可失败调用 / 通用表达式，以及循环体与块内递归（fe_block）。
+// 类型标注 `: TYPE` 只做**跳过**：值与槽布局由初始化表达式决定，与无标注声明同一份代码。
+// ---------------------------------------------------------------------------
+
+/// 声明关键字识别：`let` / `var` 都占 3 字节，返回已消费字节数（0 = 不是声明开头）。
+/// 带词边界检查：`letter` / `variable` 不会被误判成声明。
+fn fe_kw_decl(src: str, pos: usize) -> usize {
+    if (fe_kw(src, pos, "let")) {
+        return 3;
+    }
+    if (fe_kw(src, pos, "var")) {
+        return 3;
+    }
+    return 0;
+}
+
+/// 跳过声明后的**可选类型标注** `: TYPE`（没有冒号则原地返回，pos 不变）。
+/// 类型文本一律扫到初始化 `=`（或 `;` / `,` / `)`）为止：`i32` / `usize` / `str` /
+/// `[3]i32` / `[]u8` / 结构体名 / 枚举名都靠这条兜住 —— 后端不从标注取类型信息。
+fn fe_skip_type_annot(src: str, pos: *mut usize) -> void {
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) != 58) {
+        return;
+    }
+    * pos += 1;
+    while (*pos < @len(src)) {
+        let ch = ce_peek(src, *pos);
+        if (ch == 61 or ch == 59 or ch == 44 or ch == 41) {
+            break;
+        }
+        * pos += 1;
+    }
+    ce_skip_ws(src, pos);
+}
+/// 语句块（递归）。
 fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, depth:
@@ -6621,7 +6664,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             continue;
         }
         // let NAME = "字面量" ;  （字符串值：ptr 在 VBASE 槽、len 在 VBASE+1 槽）
-        if (kw_at(src, *pos, "let")) {
+        if (fe_kw_decl(src, *pos) != 0) {
             let saves = *pos;
             * pos += 3;
             ce_skip_ws(src, pos);
@@ -6629,6 +6672,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = sx_scan_ident(src, *pos);
             let vls = *pos - vos;
             ce_skip_ws(src, pos);
+            // 类型标注 `: TYPE`（只跳过标注文本：值/槽布局仍由初始化表达式决定）。
+            fe_skip_type_annot(src, pos);
             if (vls > 0 and ce_peek(src, *pos) == 61) {
                 *pos += 1;
                 ce_skip_ws(src, pos);
@@ -6699,7 +6744,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = saves;
         }
         // let NAME = S { ... } ;  （结构体字面量）
-        if (kw_at(src, *pos, "let")) {
+        if (fe_kw_decl(src, *pos) != 0) {
             let save = *pos;
             * pos += 3;
             ce_skip_ws(src, pos);
@@ -6707,6 +6752,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = sx_scan_ident(src, *pos);
             let vl0 = *pos - vo0;
             ce_skip_ws(src, pos);
+            // 类型标注 `: TYPE`（只跳过标注文本：值/槽布局仍由初始化表达式决定）。
+            fe_skip_type_annot(src, pos);
             if (vl0 > 0 and ce_peek(src, *pos) == 61) {
                 *pos += 1;
                 ce_skip_ws(src, pos);
@@ -6775,7 +6822,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = save;
         }
         // let NAME = ARR[0..];  （整数组切片 → ptr+len 两槽）
-        if (kw_at(src, *pos, "let")) {
+        if (fe_kw_decl(src, *pos) != 0) {
             let save7 = *pos;
             * pos += 3;
             ce_skip_ws(src, pos);
@@ -6783,6 +6830,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = sx_scan_ident(src, *pos);
             let vl7 = *pos - vo7;
             ce_skip_ws(src, pos);
+            // 类型标注 `: TYPE`（只跳过标注文本：值/槽布局仍由初始化表达式决定）。
+            fe_skip_type_annot(src, pos);
             if (vl7 > 0 and ce_peek(src, *pos) == 61) {
                 *pos += 1;
                 ce_skip_ws(src, pos);
@@ -6870,7 +6919,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         //     （base + N*ST_NF > 16 即拒绝；也正是不重叠槽、不写出 rbp 的保证）；
         //   * 元素不是同类型结构体字面量、元素个数与 `[N]` 不一致；
         //   * 结构体值整体当标量读：`ps[i]` 不带 `.字段`、`ps.f`（漏写下标）、返回/整体拷贝数组。
-        if (kw_at(src, *pos, "let")) {
+        if (fe_kw_decl(src, *pos) != 0) {
             let save4 = *pos;
             * pos += 3;
             ce_skip_ws(src, pos);
@@ -6878,6 +6927,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = sx_scan_ident(src, *pos);
             let vl4 = *pos - vo4;
             ce_skip_ws(src, pos);
+            // 类型标注 `: TYPE`（只跳过标注文本：值/槽布局仍由初始化表达式决定）。
+            fe_skip_type_annot(src, pos);
             if (vl4 > 0 and ce_peek(src, *pos) == 61) {
                 *pos += 1;
                 ce_skip_ws(src, pos);
@@ -7040,7 +7091,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = save4;
         }
         // NAME[<idx>] = <expr> ;  （数组元素赋值）
-        if (not kw_at(src, *pos, "let")) {
+        if (fe_kw_decl(src, *pos) == 0) {
             let save5 = *pos;
             let vo5 = *pos;
             * pos = sx_scan_ident(src, *pos);
@@ -7155,7 +7206,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = save5;
         }
         // let NAME = FN ( ... ) ;  （函数返回结构体：调用方提供 sret 空间）
-        if (kw_at(src, *pos, "let")) {
+        if (fe_kw_decl(src, *pos) != 0) {
             let save3 = *pos;
             * pos += 3;
             ce_skip_ws(src, pos);
@@ -7163,6 +7214,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = sx_scan_ident(src, *pos);
             let vl3 = *pos - vo3;
             ce_skip_ws(src, pos);
+            // 类型标注 `: TYPE`（只跳过标注文本：值/槽布局仍由初始化表达式决定）。
+            fe_skip_type_annot(src, pos);
             if (vl3 > 0 and ce_peek(src, *pos) == 61) {
                 *pos += 1;
                 ce_skip_ws(src, pos);
@@ -7288,7 +7341,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = save3;
         }
         // NAME . FIELD = expr ;  （结构体字段赋值）
-        if (not kw_at(src, *pos, "let")) {
+        if (fe_kw_decl(src, *pos) == 0) {
             let save2 = *pos;
             let vo1 = *pos;
             * pos = sx_scan_ident(src, *pos);
@@ -7334,7 +7387,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = save2;
         }
         // let NAME [: TYPE] = .variant [(载荷)] ;  （枚举值：tag 槽 + payload 槽）
-        if (kw_at(src, *pos, "let")) {
+        if (fe_kw_decl(src, *pos) != 0) {
             let saveev = *pos;
             * pos += 3;
             ce_skip_ws(src, pos);
@@ -7342,13 +7395,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = sx_scan_ident(src, *pos);
             let vle = *pos - voe;
             ce_skip_ws(src, pos);
-            // 可选类型标注 `: TYPE`（只跳过类型名）
-            if (vle > 0 and ce_peek(src, *pos) == 58) {
-                *pos += 1;
-                ce_skip_ws(src, pos);
-                * pos = sx_scan_ident(src, *pos);
-                ce_skip_ws(src, pos);
-            }
+            // 可选类型标注 `: TYPE`（`Color` / `[N]E` 同样扫到 `=` 为止跳过）
+            fe_skip_type_annot(src, pos);
             if (vle > 0 and ce_peek(src, *pos) == 61) {
                 *pos += 1;
                 ce_skip_ws(src, pos);
@@ -7448,7 +7496,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = saveev;
         }
         // NAME = .variant [(载荷)] ;  （已有枚举值变量：tag 槽与 payload 槽都写）
-        if (not kw_at(src, *pos, "let")) {
+        if (fe_kw_decl(src, *pos) == 0) {
             let saveaa = *pos;
             let ao0 = *pos;
             * pos = sx_scan_ident(src, *pos);
@@ -7503,7 +7551,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = saveaa;
         }
         // NAME = OTHER ;  （两边都是枚举值变量：tag 槽与 payload 槽都拷）
-        if (not kw_at(src, *pos, "let")) {
+        if (fe_kw_decl(src, *pos) == 0) {
             let savecp = *pos;
             let clo = *pos;
             * pos = sx_scan_ident(src, *pos);
@@ -7555,7 +7603,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         //   * 操作数不是函数调用、handler 块不是单条 `return`、无绑定 `catch`、
         //     `error.X(载荷)`、给 **void** 结果绑定名字（`Set!void` / `!void`）
         // ------------------------------------------------------------------
-        if (kw_at(src, *pos, "let")) {
+        if (fe_kw_decl(src, *pos) != 0) {
             let saveeh = *pos;
             * pos += 3;
             ce_skip_ws(src, pos);
@@ -7563,6 +7611,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = sx_scan_ident(src, *pos);
             let vl5 = *pos - vo5;
             ce_skip_ws(src, pos);
+            // 类型标注 `: TYPE`（只跳过标注文本：值/槽布局仍由初始化表达式决定）。
+            fe_skip_type_annot(src, pos);
             if (vl5 > 0 and ce_peek(src, *pos) == 61) {
                 var ep5 = *pos + 1;
                 ce_skip_ws(src, &mut ep5);
@@ -8274,9 +8324,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         // let NAME = expr ;   /   NAME = expr ;
         let gstart = *pos;
         var is_let = false;
-        if (kw_at(src, *pos, "let")) {
+        let dkw = fe_kw_decl(src, *pos);
+        if (dkw != 0) {
             is_let = true;
-            * pos += 3;
+            * pos += dkw;
             ce_skip_ws(src, pos);
         }
         let vo = *pos;
@@ -8285,6 +8336,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         if (vl > 0) {
             ce_skip_ws(src, pos);
         }
+        // 类型标注 `: TYPE`（`var s: i32 = 0;` / `var xs: [3]i32 = …`）：只跳过标注，
+        // 值与槽布局仍由初始化表达式决定（与无标注声明生成同一份代码）。
+        fe_skip_type_annot(src, pos);
         // **尾表达式**：`catch |e| { write_str("x"); 7 }` 里的 `7` —— handler 块里"解析不出
         // 赋值语句"的位置按表达式求值，值写进结果槽（FE_CTX_TAILK），块到此结束；结果槽的值
         // 就是整个 catch 表达式的值。只在 handler 块的深度上开放（FE_CTX_TAILD），

@@ -481,10 +481,10 @@ fn_gcd|fn gcd(a: i32, b: i32) -> i32 { while (b > 0) { let t = a % b; a = b; b =
 struct_fn|fn add(a: i32, b: i32) -> i32 { return a + b; } struct S { v: i32 } fn main() -> i32 { let p = S { v: 40 }; return add(p.v, 2); }
 struct_param|struct P { x: i32  y: i32 } fn sum(p: P) -> i32 { return p.x + p.y; } fn main() -> i32 { let q = P { x: 3, y: 4 }; return sum(q); }
 struct_ret|struct P { x: i32  y: i32 } fn make(a: i32, b: i32) -> P { let p = P { x: a, y: b }; return p; } fn main() -> i32 { let q = make(20, 22); return q.x + q.y; }
-array_sum|fn main() -> i32 { let xs = [5]i32{ 1, 2, 3, 4, 5 }; let i = 0; let s = 0; while (i < 5) { s = s + xs[i]; i = i + 1; } return s; }
+array_sum|fn main() -> i32 { let xs = [5]i32{ 1, 2, 3, 4, 5 }; var i: usize = 0; var s: i32 = 0; while (i < @len(xs)) { s = s + xs[i]; i = i + 1; } return s; }
 array_len|fn main() -> i32 { let xs = [4]i32{ 5, 6, 7, 8 }; let i = 0; let s = 0; while (i < @len(xs)) { s = s + xs[i]; i = i + 1; } return s; }
 array_param|fn sum(xs: [4]i32) -> i32 { let i = 0; let s = 0; while (i < @len(xs)) { s = s + xs[i]; i = i + 1; } return s; } fn main() -> i32 { let ys = [4]i32{ 1, 2, 3, 4 }; return sum(ys); }
-for_sum|fn main() -> i32 { let xs = [4]i32{ 1, 2, 3, 4 }; let s = 0; for x in xs { s = s + x; } return s; }
+for_sum|fn main() -> i32 { let xs = [4]i32{ 1, 2, 3, 4 }; var s: i32 = 0; for x in xs { s = s + x; } return s; }
 break_continue|fn main() -> i32 { let i = 0; let s = 0; while (i < 10) { i = i + 1; if (i == 2) { continue; } if (i == 5) { break; } s = s + i; } return s; }
 slice_sum|fn sum(xs: []i32) -> i32 { let i = 0; let s = 0; while (i < @len(xs)) { s = s + xs[i]; i = i + 1; } return s; } fn main() -> i32 { let a = [4]i32{ 1, 2, 3, 4 }; let sl = a[0..]; return sum(sl); }
 match_sum|fn cls(n: i32) -> i32 { match n { 0 => { return 10; } 1 => { return 20; } else => { return 30; } } } fn main() -> i32 { return cls(0) + cls(1) + cls(9); }
@@ -497,7 +497,7 @@ slice_inline|fn sum(xs: []i32) -> i32 { let i = 0; let s = 0; while (i < @len(xs
 # struct_pass_ret：结构体**按值传入 + 按值返回**，返回值再按值传入（sret 目标与实参槽复用）→ 86
 struct_pass_ret|struct P { x: i32  y: i32 } fn shift(p: P, d: i32) -> P { let q = P { x: p.x + d, y: p.y + d }; return q; } fn main() -> i32 { let a = P { x: 1, y: 2 }; let b = shift(a, 10); let c = shift(b, 20); return b.x + b.y + c.x + c.y; }
 # struct_array_rw：[N]P 字面量 + 循环内 ps[i].f 读改写（元素寻址 × 元素宽度）→ 30
-struct_array_rw|struct P { x: i32  y: i32 } fn main() -> i32 { let ps = [3]P{ P { x: 1, y: 2 }, P { x: 3, y: 4 }, P { x: 5, y: 6 } }; let i = 0; while (i < 3) { ps[i].x = ps[i].x * 2 + ps[i].y; i = i + 1; } return ps[0].x + ps[1].x + ps[2].x; }
+struct_array_rw|struct P { x: i32  y: i32 } fn main() -> i32 { var ps = [3]P{ P { x: 1, y: 2 }, P { x: 3, y: 4 }, P { x: 5, y: 6 } }; var i: usize = 0; while (i < 3) { ps[i].x = ps[i].x * 2 + ps[i].y; i = i + 1; } return ps[0].x + ps[1].x + ps[2].x; }
 # match_call_assign：**直接 match 调用结果 + 臂里做赋值**（M3-194 修掉的静默错码）→ 9
 match_call_assign|enum Cls { big(i32) none } fn cls(n: i32) -> Cls { if (n > 5) { return .big(n); } return .none; } fn main() -> i32 { let s = 0; match cls(9) { .big(a) => { s = a; } .none => { s = 100; } } return s; }
 # as_cast：整数 as 转换（截断/符号扩展，C 语义）→ 44
@@ -1039,6 +1039,133 @@ if [ -x "$TMP/zdiag" ]; then
             bad "scanner performance" "${ms}ms on $(basename "$big") exceeds the 10000ms bound"
         fi
     fi
+fi
+
+# 39) RFC-0089 M1「词法转正」：**Z 词法器成为用户可调用的主词法器**
+#
+#     `z lex --lexer=self` 走 Z 写的词法器（`std/selflex.z` 的 CLI `selfhost/lex.z`），
+#     `z lex --lexer=zig`（默认）保留 Zig 参考实现作为 oracle。CLI 的定位约定与
+#     `--cc=self`（$Z_SELF_BACKEND）、$Z_SELF_DIAG 完全一致：
+#         $Z_SELF_LEXER → <z 可执行文件目录>/zlex → zig-out/bin/zlex
+#     一次性引导构建：`z build selfhost/lex.z -o zig-out/bin/zlex`。
+#     这里用第 1 步刚构建出来的 `$TMP/zlex`（`Z_SELF_LEXER=$TMP/zlex`），所以门禁**不依赖**
+#     zig-out 里有没有预构建产物，换台机器也能跑。
+#
+#     判据：
+#     (a) `--lexer=self --tokens` 与 Zig 词法器的 token 流**逐字节**相同：
+#         tests/cases + examples 全量，外加第 3 步那 5 个边界构造（嵌套块注释 / 未闭合字符串 /
+#         未闭合注释 / \u{...} 与 \xNN 转义 / 多字符运算符），共 $LXTOT+5 个文件；
+#         统计模式（`toks=` + `errors=`）在全量语料（含 tests/negative）上也逐字节相同。
+#     (b) 不认识的选项必须是**错误**（rc=2 + stderr 说明），不能再被当成文件路径静默通过
+#         —— RFC-0089 §4 的原始 bug 是 `--lexer=self toks=0 errors=1` 且 rc=0。
+#     (c) 普通 `z lex`（不带 `--lexer`）行为不变：字节等于 `--lexer=zig`，且完全不读 zlex
+#         （把 Z_SELF_LEXER 指向不存在的路径也照常工作）。
+LXFILES=$(ls tests/cases/*.z examples/*.z 2>/dev/null)
+LXTOT=$(printf '%s\n' $LXFILES | wc -l)
+LXEDGE="$TMP/edge1.z $TMP/edge2.z $TMP/edge3.z $TMP/edge4.z $TMP/edge5.z"
+LXCORPUS=$(ls std/*.z std/algorithms/*.z examples/*.z tests/cases/*.z tests/negative/*.z 2>/dev/null)
+LXCORPN=$(printf '%s\n' $LXCORPUS | wc -l)
+if [ -x "$TMP/zlex" ]; then
+    # (a1) token 流（tag/line/col/offset/len）逐字节
+    : > "$TMP/lxp_ref_tok.txt"
+    : > "$TMP/lxp_self_tok.txt"
+    LB=""; LN=0
+    lx_flush() {
+        if [ -n "$LB" ]; then
+            "$Z" lex --tokens $LB >>"$TMP/lxp_ref_tok.txt" 2>&1
+            env Z_SELF_LEXER="$TMP/zlex" "$Z" lex --lexer=self --tokens $LB >>"$TMP/lxp_self_tok.txt" 2>&1
+            LB=""; LN=0
+        fi
+    }
+    for f in $LXFILES $LXEDGE; do
+        LB="$LB $f"
+        LN=$((LN+1))
+        [ "$LN" -ge 30 ] && lx_flush
+    done
+    lx_flush
+    LXLINES=$(wc -l < "$TMP/lxp_ref_tok.txt")
+    if cmp -s "$TMP/lxp_ref_tok.txt" "$TMP/lxp_self_tok.txt"; then
+        ok "z lex --lexer=self --tokens == Zig lexer on $((LXTOT + 5)) files ($LXTOT corpus + 5 edge, $LXLINES lines identical)"
+    else
+        bad "z lex --lexer=self --tokens parity" "$(diff "$TMP/lxp_ref_tok.txt" "$TMP/lxp_self_tok.txt" | head -12)"
+    fi
+
+    # (a2) 统计模式（toks= + errors=）逐字节，全量语料
+    : > "$TMP/lxp_ref_st.txt"
+    : > "$TMP/lxp_self_st.txt"
+    LB=""; LN=0
+    lx_flush_st() {
+        if [ -n "$LB" ]; then
+            "$Z" lex $LB >>"$TMP/lxp_ref_st.txt" 2>&1
+            env Z_SELF_LEXER="$TMP/zlex" "$Z" lex --lexer=self $LB >>"$TMP/lxp_self_st.txt" 2>&1
+            LB=""; LN=0
+        fi
+    }
+    for f in $LXCORPUS; do
+        LB="$LB $f"
+        LN=$((LN+1))
+        [ "$LN" -ge 30 ] && lx_flush_st
+    done
+    lx_flush_st
+    if cmp -s "$TMP/lxp_ref_st.txt" "$TMP/lxp_self_st.txt"; then
+        ok "z lex --lexer=self (toks= + errors=) == Zig lexer on all $LXCORPN corpus files"
+    else
+        bad "z lex --lexer=self statistics parity" "$(diff "$TMP/lxp_ref_st.txt" "$TMP/lxp_self_st.txt" | head -12)"
+    fi
+
+    # (b) 未知/非法选项必须是错误（rc=2），且不得退化成"当成文件名"
+    lx_ok=1; lx_why=""
+    "$Z" lex --lexer=bogus examples/hello.z >"$TMP/lx_b1.txt" 2>&1; lx_rc1=$?
+    "$Z" lex --nonsense examples/hello.z >"$TMP/lx_b2.txt" 2>&1; lx_rc2=$?
+    "$Z" ast --parser=self examples/hello.z >"$TMP/lx_b3.txt" 2>&1; lx_rc3=$?
+    "$Z" lex --lexer=self --nonsense examples/hello.z >"$TMP/lx_b4.txt" 2>&1; lx_rc4=$?
+    [ "$lx_rc1" -eq 2 ] || { lx_ok=0; lx_why="$lx_why lex-invalid-lexer-rc=$lx_rc1"; }
+    [ "$lx_rc2" -eq 2 ] || { lx_ok=0; lx_why="$lx_why lex-unknown-rc=$lx_rc2"; }
+    [ "$lx_rc3" -eq 2 ] || { lx_ok=0; lx_why="$lx_why ast-unknown-rc=$lx_rc3"; }
+    [ "$lx_rc4" -eq 2 ] || { lx_ok=0; lx_why="$lx_why lex-self-unknown-rc=$lx_rc4"; }
+    grep -q "invalid --lexer value 'bogus'" "$TMP/lx_b1.txt" || { lx_ok=0; lx_why="$lx_why no-invalid-lexer-msg"; }
+    grep -q "unknown option '--nonsense'" "$TMP/lx_b2.txt" || { lx_ok=0; lx_why="$lx_why no-unknown-option-msg"; }
+    grep -q "unknown option '--parser=self'" "$TMP/lx_b3.txt" || { lx_ok=0; lx_why="$lx_why no-ast-unknown-msg"; }
+    # RFC-0089 §4 的原始 bug 形态：选项被当成路径（`--xxx toks=0 errors=1` / `read_failed`）且 rc=0
+    for bf in "$TMP/lx_b1.txt" "$TMP/lx_b2.txt" "$TMP/lx_b3.txt" "$TMP/lx_b4.txt"; do
+        if grep -q -e "toks=" -e "read_failed" "$bf"; then
+            lx_ok=0; lx_why="$lx_why silent-option-as-path($(basename "$bf"))"
+        fi
+    done
+    if [ "$lx_ok" = "1" ]; then
+        ok "z lex/z ast reject unknown options (rc=2 + message; no silent option-as-path)"
+    else
+        bad "unknown option handling" "$lx_why"
+    fi
+
+    # (b2) Z 词法器缺失时必须**报错**（rc=2 + 构建提示），不能静默降级
+    env Z_SELF_LEXER="$TMP/no-such-zlex" "$Z" lex --lexer=self examples/hello.z >"$TMP/lx_miss.txt" 2>&1; lx_mrc=$?
+    if [ "$lx_mrc" -eq 2 ] && grep -q "Z-written lexer is not available" "$TMP/lx_miss.txt" \
+       && grep -q "z build selfhost/lex.z -o zig-out/bin/zlex" "$TMP/lx_miss.txt"; then
+        ok "z lex --lexer=self diagnoses a missing Z lexer (rc=2 + bootstrap hint)"
+    else
+        bad "missing Z lexer diagnosis" "rc=$lx_mrc $(head -3 "$TMP/lx_miss.txt")"
+    fi
+
+    # (c) 普通 `z lex` 行为不变：等于 `--lexer=zig`，且不读 zlex
+    "$Z" lex "$TMP/edge1.z" examples/hello.z >"$TMP/lxp_plain.txt" 2>&1; lx_prc=$?
+    "$Z" lex --lexer=zig "$TMP/edge1.z" examples/hello.z >"$TMP/lxp_zigexplicit.txt" 2>&1
+    env Z_SELF_LEXER="$TMP/no-such-zlex" "$Z" lex examples/hello.z >"$TMP/lxp_without_zlex.txt" 2>&1; lx_erc=$?
+    "$Z" lex examples/hello.z >"$TMP/lxp_plain_hello.txt" 2>&1
+    lx_pok=1; lx_pwhy=""
+    [ "$lx_prc" -eq 0 ] || { lx_pok=0; lx_pwhy="$lx_pwhy plain-rc=$lx_prc"; }
+    [ "$lx_erc" -eq 0 ] || { lx_pok=0; lx_pwhy="$lx_pwhy plain-without-zlex-rc=$lx_erc"; }
+    cmp -s "$TMP/lxp_plain.txt" "$TMP/lxp_zigexplicit.txt" || { lx_pok=0; lx_pwhy="$lx_pwhy plain!=--lexer=zig"; }
+    cmp -s "$TMP/lxp_without_zlex.txt" "$TMP/lxp_plain_hello.txt" || { lx_pok=0; lx_pwhy="$lx_pwhy plain-consults-zlex"; }
+    [ "$(wc -l < "$TMP/lxp_plain.txt")" -eq 2 ] || { lx_pok=0; lx_pwhy="$lx_pwhy plain-line-count"; }
+    grep -q " toks=0 errors=1" "$TMP/lxp_plain.txt" && { lx_pok=0; lx_pwhy="$lx_pwhy plain-read-failure"; }
+    if [ "$lx_pok" = "1" ]; then
+        ok "plain z lex unchanged: identical to --lexer=zig and never invokes zlex"
+    else
+        bad "plain z lex regression" "$lx_pwhy"
+    fi
+else
+    bad "z lex --lexer=self gate" "$TMP/zlex missing (step 1 failed)"
 fi
 
 echo

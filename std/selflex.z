@@ -752,15 +752,28 @@ fn scan_tokens(src: str, quiet: bool) -> Stats {
             continue;
         }
         if (c == 47 and at(src, p + 1) == 42) {
+            // 块注释：**支持嵌套**（与参考实现 `lexer.zig:scanSlash` 同口径），
+            // 未闭合时计一条 E0102（这里只计数，诊断码由 `selfcheck` 负责）。
             let start = p;
             p += 2;
             var l = line;
             var cc = col + 2;
+            var depth: usize = 1;
             while (p < n) {
-                if (at(src, p) == 42 and at(src, p + 1) == 47) {
+                if (at(src, p) == 47 and at(src, p + 1) == 42) {
+                    depth += 1;
                     p += 2;
                     cc += 2;
-                    break;
+                    continue;
+                }
+                if (at(src, p) == 42 and at(src, p + 1) == 47) {
+                    depth -= 1;
+                    p += 2;
+                    cc += 2;
+                    if (depth == 0) {
+                        break;
+                    }
+                    continue;
                 }
                 if (at(src, p) == 10) {
                     l += 1;
@@ -772,6 +785,9 @@ fn scan_tokens(src: str, quiet: bool) -> Stats {
                     cc += 1;
                 }
                 p += 1;
+            }
+            if (depth != 0) {
+                errors += 1;
             }
             emit_q("block_comment", line, col, start, p - start, quiet);
             toks += 1;

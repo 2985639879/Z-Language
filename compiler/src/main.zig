@@ -66,7 +66,8 @@ const usage_text =
     \\    coverage <report|clean>  coverage report (lcov) / clean data (M3-4)
     \\    pkg <cmd>             package manager (add/remove/update/list/verify/audit/sbom)
     \\    lsp [--root DIR]       Language Server Protocol server on stdio
-    \\    lex <file...>          token statistics (reference lexer; parity for selfhost/lexer.z)
+    \\    lex [--tokens] [--lexer=zig|self] <file...>  token stats / token stream
+    \\                          (--lexer=zig = reference lexer, default; --lexer=self = std/selflex.z)
     \\    ui <dump|emit-z> <file.zui>  inspect .zui compile-time transforms
     \\    version               print toolchain version info
     \\    help                  show this help
@@ -907,101 +908,18 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
         };
     }
 
-    // `z ast --stmts <file...>` — statement/expression dump (stage B3 oracle).
-    if (std.mem.eql(u8, cmd, "ast") and args.len >= 2 and std.mem.eql(u8, args[1], "--stmts")) {
-        var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer arena_state.deinit();
-        var si: usize = 1;
-        while (si < rest.len) : (si += 1) {
-            const path = rest[si];
-            const src = std.fs.cwd().readFileAlloc(arena_state.allocator(), path, 64 * 1024 * 1024) catch {
-                try stdout.print("{s} read_failed\n", .{path});
-                continue;
-            };
-            var bag = diag.DiagBag.init(arena_state.allocator());
-            var file = parser.parseFile(arena_state.allocator(), src, &bag) catch {
-                try stdout.print("{s} parse_failed\n", .{path});
-                continue;
-            };
-            try dumpBodies(arena_state.allocator(), stdout, path, &file);
-        }
-        return 0;
-    }
-
-    // `z ast <file...>` — top-level declaration dump (self-hosting parity oracle for stage B2).
+    // `z ast [--stmts] <file...>` — parser dump (self-hosting parity oracles: B2 declarations,
+    // B3 statements). Options are parsed (unknown ones are an error, see runAst).
     if (std.mem.eql(u8, cmd, "ast")) {
-        var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer arena_state.deinit();
-        var ai: usize = 0;
-        while (ai < rest.len) : (ai += 1) {
-            const path = rest[ai];
-            const src = std.fs.cwd().readFileAlloc(arena_state.allocator(), path, 64 * 1024 * 1024) catch {
-                try stdout.print("{s} read_failed\n", .{path});
-                continue;
-            };
-            var bag = diag.DiagBag.init(arena_state.allocator());
-            var file = parser.parseFile(arena_state.allocator(), src, &bag) catch {
-                try stdout.print("{s} parse_failed errors={d}\n", .{ path, bag.error_count });
-                continue;
-            };
-            try dumpAstFile(arena_state.allocator(), stdout, path, &file);
-        }
-        return 0;
+        return runAst(alloc, rest, stdout, stderr);
     }
 
-    // `z lex --tokens <file>` — full token stream (`<tag> <start> <len>` per token, EOF excluded).
-    // The self-hosted lexer must reproduce it token for token (tests/selfhost/run.sh).
-    if (std.mem.eql(u8, cmd, "lex") and args.len >= 3 and std.mem.eql(u8, args[1], "--tokens")) {
-        var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer arena_state.deinit();
-        var fi: usize = 1;
-        while (fi < rest.len) : (fi += 1) {
-            const path = rest[fi];
-            const src = std.fs.cwd().readFileAlloc(arena_state.allocator(), path, 64 * 1024 * 1024) catch {
-                try stdout.print("{s} read_failed\n", .{path});
-                continue;
-            };
-            var bag = diag.DiagBag.init(arena_state.allocator());
-            const toks = lexer.tokenize(arena_state.allocator(), src, &bag) catch {
-                try stdout.print("{s} lex_failed\n", .{path});
-                continue;
-            };
-            try stdout.print("{s} tokens={d} errors={d}\n", .{ path, toks.len - 1, bag.error_count });
-            for (toks) |t| {
-                if (t.tag == .eof) continue;
-                try stdout.print("{s} {d} {d} {d} {d}\n", .{ @tagName(t.tag), t.line, t.col, t.offset, t.text.len });
-            }
-        }
-        return 0;
-    }
-
-    // `z lex <file...>` — token statistics from the reference (Zig) lexer. The self-hosted
-    // lexer in std/selflex.z must report identical numbers (tests/selfhost/run.sh).
+    // `z lex [--tokens] [--lexer=zig|self] <file...>` — token statistics (`toks=`) or the full
+    // token stream. `--lexer=zig` (default) is the reference lexer in compiler/src/lexer.zig;
+    // `--lexer=self` runs the Z-written lexer (std/selflex.z via selfhost/lex.z), which must
+    // produce byte-identical output (tests/selfhost/run.sh).
     if (std.mem.eql(u8, cmd, "lex")) {
-        var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer arena_state.deinit();
-        var li: usize = 0;
-        while (li < rest.len) : (li += 1) {
-            const path = rest[li];
-            const src = std.fs.cwd().readFileAlloc(arena_state.allocator(), path, 64 * 1024 * 1024) catch {
-                try stdout.print("{s} toks=0 errors=1\n", .{path});
-                continue;
-            };
-            var bag = diag.DiagBag.init(arena_state.allocator());
-            const toks = lexer.tokenize(arena_state.allocator(), src, &bag) catch {
-                try stdout.print("{s} toks=0 errors={d}\n", .{ path, bag.error_count });
-                continue;
-            };
-            var n: usize = 0;
-            for (toks) |t| {
-                switch (t.tag) {
-                    .newline, .line_comment, .doc_comment, .block_comment, .eof => {},
-                    else => n += 1,
-                }
-            }
-            try stdout.print("{s} toks={d} errors={d}\n", .{ path, n, bag.error_count });
-        }
-        return 0;
+        return runLex(alloc, rest, stdout, stderr);
     }
 
     if (std.mem.eql(u8, cmd, "lsp")) {
@@ -1037,6 +955,217 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
 
     try stderr.print("z: unknown command '{s}' (try `z help`)\n", .{cmd});
     return 2;
+}
+
+// ---------------------------------------------------------------------------
+// `z lex` / `z ast` — argument parsing + the Z-written lexer (RFC-0089 M1)
+// ---------------------------------------------------------------------------
+
+const lex_usage =
+    "  usage: z lex [--tokens] [--lexer=zig|self] <file...>\n" ++
+    "    (--lexer=zig = reference lexer, default; --lexer=self = std/selflex.z)\n";
+
+const ast_usage =
+    "  usage: z ast [--stmts] <file...>\n";
+
+fn isOption(a: []const u8) bool {
+    return a.len > 1 and a[0] == '-';
+}
+
+/// `z lex [--tokens] [--lexer=zig|self] <file...>`.
+fn runLex(alloc: std.mem.Allocator, rest: []const []const u8, stdout: anytype, stderr: anytype) !u8 {
+    var tokens = false;
+    var use_self = false;
+    var files = std.ArrayList([]const u8).init(alloc);
+    defer files.deinit();
+    var end_of_opts = false;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        const a = rest[i];
+        if (!end_of_opts and std.mem.eql(u8, a, "--")) {
+            end_of_opts = true;
+        } else if (!end_of_opts and std.mem.eql(u8, a, "--tokens")) {
+            tokens = true;
+        } else if (!end_of_opts and std.mem.startsWith(u8, a, "--lexer=")) {
+            const v = a["--lexer=".len..];
+            if (std.mem.eql(u8, v, "zig")) {
+                use_self = false;
+            } else if (std.mem.eql(u8, v, "self")) {
+                use_self = true;
+            } else {
+                try stderr.print("z lex: invalid --lexer value '{s}' (expected zig|self)\n", .{v});
+                try stderr.writeAll(lex_usage);
+                return 2;
+            }
+        } else if (!end_of_opts and isOption(a)) {
+            try stderr.print("z lex: unknown option '{s}'\n", .{a});
+            try stderr.writeAll(lex_usage);
+            return 2;
+        } else {
+            try files.append(a);
+        }
+    }
+    if (files.items.len == 0) {
+        try stderr.writeAll("z lex: no input files\n");
+        try stderr.writeAll(lex_usage);
+        return 2;
+    }
+    if (use_self) return lexWithSelfLexer(alloc, tokens, files.items, stderr);
+    return lexWithReference(alloc, tokens, files.items, stdout);
+}
+
+/// The reference (Zig) lexer path — byte-for-byte the pre-M1 behaviour of `z lex`.
+fn lexWithReference(
+    alloc: std.mem.Allocator,
+    tokens: bool,
+    files: []const []const u8,
+    stdout: anytype,
+) !u8 {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    for (files) |path| {
+        const src = std.fs.cwd().readFileAlloc(arena_state.allocator(), path, 64 * 1024 * 1024) catch {
+            if (tokens) {
+                try stdout.print("{s} read_failed\n", .{path});
+            } else {
+                try stdout.print("{s} toks=0 errors=1\n", .{path});
+            }
+            continue;
+        };
+        var bag = diag.DiagBag.init(arena_state.allocator());
+        const toks = lexer.tokenize(arena_state.allocator(), src, &bag) catch {
+            if (tokens) {
+                try stdout.print("{s} lex_failed\n", .{path});
+            } else {
+                try stdout.print("{s} toks=0 errors={d}\n", .{ path, bag.error_count });
+            }
+            continue;
+        };
+        if (tokens) {
+            // `<path> tokens=<n> errors=<n>` then `<tag> <line> <col> <offset> <len>` per token.
+            try stdout.print("{s} tokens={d} errors={d}\n", .{ path, toks.len - 1, bag.error_count });
+            for (toks) |t| {
+                if (t.tag == .eof) continue;
+                try stdout.print("{s} {d} {d} {d} {d}\n", .{ @tagName(t.tag), t.line, t.col, t.offset, t.text.len });
+            }
+        } else {
+            var n: usize = 0;
+            for (toks) |t| {
+                switch (t.tag) {
+                    .newline, .line_comment, .doc_comment, .block_comment, .eof => {},
+                    else => n += 1,
+                }
+            }
+            try stdout.print("{s} toks={d} errors={d}\n", .{ path, n, bag.error_count });
+        }
+    }
+    return 0;
+}
+
+/// `z lex --lexer=self`: locate the Z-written lexer CLI and run it with the same arguments.
+///
+/// Mechanism (chosen over linking in-process, see docs/report): the Z lexer is a **separate
+/// executable**, exactly like the Z backend of `z build --cc=self` (`$Z_SELF_BACKEND` →
+/// `<z exe dir>/zself` → `zig-out/bin/zself`) and the Z diagnostic scanner (`$Z_SELF_DIAG`).
+/// Linking it in-process is not honest: `.z` sources are compiled by `z` itself (C99 → zig cc),
+/// so there is no object file the Zig CLI could import; `@cImport`-ing a freshly generated C
+/// lexer inside the CLI would mean generating + compiling C during a lex run.
+///
+/// Lookup order: `$Z_SELF_LEXER` → `<z executable dir>/zlex` → `zig-out/bin/zlex`.
+/// Build it once with: `z build selfhost/lex.z -o zig-out/bin/zlex`.
+///
+/// stdout/stderr are inherited, so the child's bytes reach the caller unmodified (no re-encoding,
+/// no buffering differences) — only then is "byte-identical to the Zig lexer" a meaningful gate.
+fn lexWithSelfLexer(
+    alloc: std.mem.Allocator,
+    tokens: bool,
+    files: []const []const u8,
+    stderr: anytype,
+) !u8 {
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var zlex_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var cli: []const u8 = "zig-out/bin/zlex";
+    if (std.posix.getenv("Z_SELF_LEXER")) |envp| {
+        if (envp.len > 0) cli = envp;
+    } else if (std.fs.selfExeDirPath(&dir_buf)) |dir| {
+        cli = std.fmt.bufPrint(&zlex_buf, "{s}/zlex", .{dir}) catch "zig-out/bin/zlex";
+    } else |_| {}
+    std.fs.cwd().access(cli, .{}) catch {
+        try stderr.print(
+            "z lex --lexer=self: the Z-written lexer is not available at '{s}'.\n" ++
+                "  build it once with: z build selfhost/lex.z -o zig-out/bin/zlex\n" ++
+                "  (or set Z_SELF_LEXER to an existing zlex binary)\n",
+            .{cli},
+        );
+        return 2;
+    };
+    var argv = std.ArrayList([]const u8).init(alloc);
+    defer argv.deinit();
+    try argv.append(cli);
+    if (tokens) try argv.append("--tokens");
+    for (files) |f| try argv.append(f);
+    var child = std.process.Child.init(argv.items, alloc);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Inherit;
+    child.stderr_behavior = .Inherit;
+    const term = child.spawnAndWait() catch |e| {
+        try stderr.print("z lex --lexer=self: could not run '{s}': {s}\n", .{ cli, @errorName(e) });
+        return 2;
+    };
+    return switch (term) {
+        .Exited => |c| @intCast(c),
+        else => 1,
+    };
+}
+
+/// `z ast [--stmts] <file...>` — top-level declaration dump (stage B2) or statement/expression
+/// dump (stage B3) from the reference parser. Unknown options are an error (RFC-0089 §4).
+fn runAst(alloc: std.mem.Allocator, rest: []const []const u8, stdout: anytype, stderr: anytype) !u8 {
+    var stmts = false;
+    var files = std.ArrayList([]const u8).init(alloc);
+    defer files.deinit();
+    var end_of_opts = false;
+    for (rest) |a| {
+        if (!end_of_opts and std.mem.eql(u8, a, "--")) {
+            end_of_opts = true;
+        } else if (!end_of_opts and std.mem.eql(u8, a, "--stmts")) {
+            stmts = true;
+        } else if (!end_of_opts and isOption(a)) {
+            try stderr.print("z ast: unknown option '{s}'\n", .{a});
+            try stderr.writeAll(ast_usage);
+            return 2;
+        } else {
+            try files.append(a);
+        }
+    }
+    if (files.items.len == 0) {
+        try stderr.writeAll("z ast: no input files\n");
+        try stderr.writeAll(ast_usage);
+        return 2;
+    }
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    for (files.items) |path| {
+        const src = std.fs.cwd().readFileAlloc(arena_state.allocator(), path, 64 * 1024 * 1024) catch {
+            try stdout.print("{s} read_failed\n", .{path});
+            continue;
+        };
+        var bag = diag.DiagBag.init(arena_state.allocator());
+        var file = parser.parseFile(arena_state.allocator(), src, &bag) catch {
+            if (stmts) {
+                try stdout.print("{s} parse_failed\n", .{path});
+            } else {
+                try stdout.print("{s} parse_failed errors={d}\n", .{ path, bag.error_count });
+            }
+            continue;
+        };
+        if (stmts) {
+            try dumpBodies(arena_state.allocator(), stdout, path, &file);
+        } else {
+            try dumpAstFile(arena_state.allocator(), stdout, path, &file);
+        }
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------

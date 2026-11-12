@@ -23,8 +23,13 @@ fn main() -> i32 {
     while (idx < argc) {
         let path = process.proc_arg(idx);
         let src = fs.fs_read_file(path) catch |e| {
+            // 与参考实现同一个失败行：统计模式 `toks=0 errors=1`，token 流模式 `read_failed`。
             io.print(path);
-            io.println(" toks=0 errors=1");
+            if (want_tokens) {
+                io.println(" read_failed");
+            } else {
+                io.println(" toks=0 errors=1");
+            }
             idx += 1;
             continue;
         };
