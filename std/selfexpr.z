@@ -2779,7 +2779,8 @@ pub fn compile_fn_exit(out_path: str, src: str) -> usize {
             }
         }
         ce_skip_ws(src, &mut pos);
-        // 跳过 `-> Type`
+        // `-> Type`：结构体返回类型用于 sret
+        var ret_si: usize = usize_max();
         if (kw_at(src, pos, "->") or ce_peek(src, pos) == 45) {
             if (ce_peek(src, pos) == 45) {
                 pos += 1;
@@ -2787,16 +2788,35 @@ pub fn compile_fn_exit(out_path: str, src: str) -> usize {
             if (ce_peek(src, pos) == 62) {
                 pos += 1;
             }
+            ce_skip_ws(src, &mut pos);
+            let rto2 = pos;
+            let rta2 = sx_scan_ident(src, pos);
+            if (rta2 > rto2) {
+                let found2 = fe_ctx_find_struct(ctx, src, rto2, rta2 - rto2);
+                if (found2 != usize_max()) {
+                    ret_si = found2;
+                }
+            }
+            pos = rto2;
             while (pos < @len(src) and ce_peek(src, pos) != 123) {
                 pos += 1;
             }
         }
+        * (ctx + FE_CTX_RET) = ret_si;
         ce_skip_ws(src, &mut pos);
         if (ce_peek(src, pos) != 123) {
             err = true;
             break;
         }
         pos += 1;
+        // 登记到函数表（调用点据此判断"是否结构体返回"）
+        let fnn2 = *(ctx + FE_CTX_FN_N);
+        if (fnn2 < 8) {
+            *(ctx + FE_CTX_FN_O + fnn2) = no;
+            * (ctx + FE_CTX_FN_L + fnn2) = nl;
+            * (ctx + FE_CTX_FN_R + fnn2) = ret_si;
+            * (ctx + FE_CTX_FN_N) = fnn2 + 1;
+        }
         // 记录函数起点
         let fn_start = c;
         * ((&mut f_off[0]) as *mut usize + nf) = no;
@@ -3200,7 +3220,12 @@ const FE_CTX_FLD_LEN: usize = 88;
 const FE_CTX_VKIND: usize = 152;
 const FE_CTX_VBASE: usize = 168;
 const FE_CTX_SLOT: usize = 184;
-const FE_CTX_SIZE: usize = 192;
+const FE_CTX_RET: usize = 191;
+const FE_CTX_FN_O: usize = 192;
+const FE_CTX_FN_L: usize = 200;
+const FE_CTX_FN_R: usize = 208;
+const FE_CTX_FN_N: usize = 216;
+const FE_CTX_SIZE: usize = 224;
 const FE_MAX_STRUCTS: usize = 8;
 const FE_MAX_FIELDS: usize = 8;
 
@@ -3212,6 +3237,8 @@ fn sc_tk_start(src: str, pos: usize) -> bool {
     let ch = src[pos];
     return (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or ch == 95;
 }
+
+/// 当前位置是否是标识符开头。
 
 fn fe_ctx_find_struct(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
     var i: usize = 0;
@@ -3349,8 +3376,40 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [192]usize {
-    return [192]usize{
+fn fe_ctx_zero() -> [224]usize {
+    return [224]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -3577,6 +3636,46 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         }
         if (kw_at(src, *pos, "return")) {
             *pos += 6;
+            ce_skip_ws(src, pos);
+            // 结构体返回：`return <结构体变量>;` → 拷到 sret 指针（rdx）
+            let retsi = *(ctx + FE_CTX_RET);
+            if (retsi != usize_max() and sc_tk_start(src, *pos)) {
+                let ro = *pos;
+                let ra = sx_scan_ident(src, ro);
+                let rl = ra - ro;
+                let rsym = fe_sym_find(so, sl, *ns, src, ro, rl);
+                if (rsym != usize_max() and *(ctx + FE_CTX_VKIND + rsym) != usize_max()) {
+                    let rbase = *(ctx + FE_CTX_VBASE + rsym);
+                    let rnf = *(ctx + FE_CTX_ST_NF + retsi);
+                    var rk: usize = 0;
+                    while (rk < rnf) {
+                        *(code + c) = 0x8b; // mov eax,[rbp-8*(rbase+rk+1)]
+                        * (code + (c + 1)) = 0x45;
+                        * (code + (c + 2)) = (0 - ((rbase + rk + 1) * 8)) as u8;
+                        c += 3;
+                        * (code + c) = 0x89; // mov [rdx-8*rk], eax
+                        * (code + (c + 1)) = 0x42;
+                        * (code + (c + 2)) = (0 - (rk * 8)) as u8;
+                        c += 3;
+                        rk += 1;
+                    }
+                    * pos = ra;
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) == 59) {
+                        *pos += 1;
+                    }
+                    if (*nrj >= 64) {
+                        *err = true;
+                        return c;
+                    }
+                    * (rj + *nrj) = c;
+                    * nrj += 1;
+                    * (code + c) = 0xe9;
+                    put32le(code, c + 1, 0);
+                    c += 5;
+                    continue;
+                }
+            }
             c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
                 cto, ctl, nc, ctx);
             if (*err) {
@@ -3864,6 +3963,73 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 }
             }
             * pos = save;
+        }
+        // let NAME = FN ( ... ) ;  （函数返回结构体：调用方提供 sret 空间）
+        if (kw_at(src, *pos, "let")) {
+            let save3 = *pos;
+            * pos += 3;
+            ce_skip_ws(src, pos);
+            let vo3 = *pos;
+            * pos = sx_scan_ident(src, *pos);
+            let vl3 = *pos - vo3;
+            ce_skip_ws(src, pos);
+            if (vl3 > 0 and ce_peek(src, *pos) == 61) {
+                *pos += 1;
+                ce_skip_ws(src, pos);
+                let co = *pos;
+                let ca = sx_scan_ident(src, *pos);
+                let cl = ca - co;
+                var cq = ca;
+                while (cq < @len(src) and (src[cq] == 32 or src[cq] == 9 or is_line_end(src[cq]))) {
+                    cq += 1;
+                }
+                if (cl > 0 and cq < @len(src) and src[cq] == 40) {
+                    let fcnt = *(ctx + FE_CTX_FN_N);
+                    var fi3: usize = 0;
+                    var retid: usize = usize_max();
+                    while (fi3 < fcnt) {
+                        if (*(ctx + FE_CTX_FN_L + fi3) == cl and str_eq_at(src, *(ctx +
+                            FE_CTX_FN_O + fi3), co, cl)) {
+                            retid = *(ctx + FE_CTX_FN_R + fi3);
+                            break;
+                        }
+                        fi3 += 1;
+                    }
+                    if (retid != usize_max()) {
+                        let nf3 = *(ctx + FE_CTX_ST_NF + retid);
+                        let base3 = *(ctx + FE_CTX_SLOT);
+                        * (ctx + FE_CTX_SLOT) = base3 + nf3;
+                        if (*ns >= FE_MAX_SYMS) {
+                            *err = true;
+                            return c;
+                        }
+                        let idx3 = *ns;
+                        * (so + idx3) = vo3;
+                        * (sl + idx3) = vl3;
+                        * (ctx + FE_CTX_VKIND + idx3) = retid;
+                        * (ctx + FE_CTX_VBASE + idx3) = base3;
+                        * ns += 1;
+                        // lea rdx,[rbp-8*(base3+1)] → 48 8d 55 disp8
+                        * (code + c) = 0x48;
+                        * (code + (c + 1)) = 0x8d;
+                        * (code + (c + 2)) = 0x55;
+                        * (code + (c + 3)) = (0 - ((base3 + 1) * 8)) as u8;
+                        c += 4;
+                        * pos = co;
+                        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                            f_np, nf, cs, cto, ctl, nc, ctx);
+                        if (*err) {
+                            return c;
+                        }
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) == 59) {
+                            *pos += 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+            * pos = save3;
         }
         // NAME . FIELD = expr ;  （结构体字段赋值）
         if (not kw_at(src, *pos, "let")) {

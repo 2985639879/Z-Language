@@ -410,6 +410,8 @@ struct Acc { s: i32 } fn bump(a: i32) -> i32 { return a + 1; } fn main() -> i32 
 struct P { x: i32  y: i32 } fn sum(p: P) -> i32 { return p.x + p.y; } fn main() -> i32 { let q = P { x: 3, y: 4 }; return sum(q); }|7
 struct P { x: i32 } fn get(p: P) -> i32 { return p.x; } fn main() -> i32 { let q = P { x: 21 }; return get(q) * 2; }|42
 struct P { x: i32 } fn bump(p: P) -> i32 { p.x = p.x + 1; return p.x; } fn main() -> i32 { let q = P { x: 5 }; let a = bump(q); let b = bump(q); return a * 10 + b; }|66
+struct P { x: i32 } fn make() -> P { let p = P { x: 7 }; return p; } fn main() -> i32 { let q = make(); return q.x; }|7
+struct P { x: i32  y: i32 } fn make(a: i32, b: i32) -> P { let p = P { x: a, y: b }; return p; } fn main() -> i32 { let q = make(20, 22); return q.x + q.y; }|42
 FLOWS
     if [ -z "$wfail" ]; then
         ok "control flow (while/assignment/comparison): $wcount programs evaluate correctly"
@@ -451,6 +453,7 @@ fn_fib|fn fib(n: i32) -> i32 { if (n < 2) { return n; } return fib(n - 1) + fib(
 fn_gcd|fn gcd(a: i32, b: i32) -> i32 { while (b > 0) { let t = a % b; a = b; b = t; } return a; } fn main() -> i32 { return gcd(48, 18); }
 struct_fn|fn add(a: i32, b: i32) -> i32 { return a + b; } struct S { v: i32 } fn main() -> i32 { let p = S { v: 40 }; return add(p.v, 2); }
 struct_param|struct P { x: i32  y: i32 } fn sum(p: P) -> i32 { return p.x + p.y; } fn main() -> i32 { let q = P { x: 3, y: 4 }; return sum(q); }
+struct_ret|struct P { x: i32  y: i32 } fn make(a: i32, b: i32) -> P { let p = P { x: a, y: b }; return p; } fn main() -> i32 { let q = make(20, 22); return q.x + q.y; }
 ALGOS
     if [ -z "$afail" ]; then
         ok "Z backend agrees with the reference compiler on $acount algorithm programs"

@@ -1,0 +1,17 @@
+module main;
+
+// 参考实现版：结构体按值返回（make(20,22) 返回 P，取 x+y = 42），用于与 Z 后端交叉验证。
+struct P {
+    x: i32
+    y: i32
+}
+
+fn make(a: i32, b: i32) -> P {
+    var p: P = P { x: a, y: b };
+    return p;
+}
+
+fn main() -> i32 {
+    let q = make(20, 22);
+    return q.x + q.y;
+}
