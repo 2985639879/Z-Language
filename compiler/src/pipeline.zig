@@ -42,6 +42,10 @@ pub const BuildOptions = struct {
     /// 改为调用 **Z 写的后端**（`zig-out/bin/zself`，由 `selfhost/calc.z` 构建）
     /// 直接产出可执行文件。仅支持后端已实现的子集（见 docs/self-hosting.md）。
     cc_self: bool = false,
+    /// `z build --cc=self --deny-selfcheck`：把 Z 写的前端自检（`selfhost/diag.z`）
+    /// 的 findings 从"建议"升级为硬失败。默认只是 warning，因为扫描器只覆盖
+    /// 诊断码的一个子集（见 docs/self-hosting.md）。
+    deny_selfcheck: bool = false,
     test_mode: bool = false,
     /// RFC-0013: `z test --filter <substr>` (test/bench source-name substring).
     test_filter: ?[]const u8 = null,
@@ -1066,11 +1070,69 @@ pub fn formatTimingJson(alloc: std.mem.Allocator, timings: []const PhaseTiming) 
     return b.items;
 }
 
-/// Backward-compatible build API: path only; timing data via buildTimed.
+/// `z build --cc=self` 的 **Z 前端自检钩子**：用 Z 写的诊断扫描器
+/// （`selfhost/diag.z` → `std/selfcheck.z`，输出归一化的 `<code> <line> <col>`）
+/// 扫描同一个输入文件，把 findings 以 `z build --cc=self: self-check: ...` 形式
+/// 打到 stderr。
+///
+/// 查找顺序与后端保持一致：`$Z_SELF_DIAG` → `<z 可执行文件目录>/zdiag` →
+/// `zig-out/bin/zdiag`（cwd 相对）。**扫描器缺失时静默跳过**：`--cc=self` 的
+/// 后端路径必须在没有扫描器时保持字节级不变（tests/selfhost 检查 22/23 依赖此点）。
+///
+/// 扫描器只实现了规则子集（宁可漏报也不误报），所以默认 findings 是**建议**：
+/// 打印但不影响退出码。`--deny-selfcheck` 才升级为 `error.CompileFailed`。
+fn selfCheck(alloc: std.mem.Allocator, opts: BuildOptions) !void {
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var diag_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var scanner: []const u8 = "zig-out/bin/zdiag";
+    if (std.posix.getenv("Z_SELF_DIAG")) |envp| {
+        scanner = envp;
+    } else if (std.fs.selfExeDirPath(&dir_buf)) |dir| {
+        scanner = std.fmt.bufPrint(&diag_buf, "{s}/zdiag", .{dir}) catch "zig-out/bin/zdiag";
+    } else |_| {}
+    std.fs.cwd().access(scanner, .{}) catch return; // 扫描器不存在：什么都不打印
+    // 输入不是可读文件（例如后端接受的内联源码）时同样静默跳过。
+    std.fs.cwd().access(opts.input, .{}) catch return;
+    var child = std.process.Child.init(&.{ scanner, opts.input }, alloc);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Ignore; // 扫描器自身的崩溃信息不应混进构建输出
+    child.spawn() catch return;
+    const raw = blk: {
+        const stdout = child.stdout orelse break :blk "";
+        const text = stdout.reader().readAllAlloc(alloc, 1 << 20) catch "";
+        break :blk text;
+    };
+    _ = child.wait() catch {};
+    const errw = std.io.getStdErr().writer();
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line_raw| {
+        const line = std.mem.trim(u8, line_raw, " \t\r");
+        if (line.len == 0) continue;
+        count += 1;
+        errw.print("z build --cc=self: self-check: {s}\n", .{line}) catch {};
+    }
+    if (count == 0) return;
+    if (opts.deny_selfcheck) {
+        errw.print(
+            "z build --cc=self: self-check: {d} finding(s); --deny-selfcheck turns them into a hard failure.\n",
+            .{count},
+        ) catch {};
+        return error.CompileFailed;
+    }
+    errw.print(
+        "z build --cc=self: self-check: {d} finding(s) — advisory only (the Z scanner covers a subset of\n" ++
+            "  the reference rules, so it can miss things but never invents them); use --deny-selfcheck to fail instead.\n",
+        .{count},
+    ) catch {};
+}
+
 /// `z build --cc=self`：用 **Z 写的后端** 编译，不生成 C、不调用 `zig cc`。
 ///
-/// 后端可执行文件查找顺序：`Z_SELF_BACKEND` 环境变量 → `zig-out/bin/zself`。
-/// 该工具由 `z build selfhost/calc.z -o zig-out/bin/zself` 一次性构建（引导步骤）。
+/// 后端可执行文件查找顺序：`Z_SELF_BACKEND` 环境变量 → `<z 可执行文件目录>/zself`
+/// → `zig-out/bin/zself`。该工具由
+/// `z build selfhost/calc.z -o zig-out/bin/zself` 一次性构建（引导步骤）。
 /// **注意**：只有后端已实现的子集能编译；超出子集时后端返回非零，这里统一报
 /// `error.CompileFailed`，并如实提示"该源文件超出 --cc=self 当前支持的子集"。
 fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
@@ -1099,6 +1161,11 @@ fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
             "  (that bootstrap step still uses zig cc; compiling YOUR program does not)\n", .{backend});
         return error.CompileFailed;
     };
+    // Z 前端自检（advisory，除非 --deny-selfcheck）：见 selfCheck 的注释。
+    // 放在**调用后端之前**：① `--deny-selfcheck` 在花掉后端工作之前就失败；
+    // ② 建议行属于"分析阶段"，不会和后面的后端进度/日志输出交错。
+    // 扫描器不存在时 selfCheck 什么都不打印，后端路径与之前完全一致。
+    try selfCheck(alloc, opts);
     const src_arg = try std.fmt.allocPrint(alloc, "@{s}", .{opts.input});
     var child = std.process.Child.init(&.{ backend, out, src_arg }, alloc);
     child.stdout_behavior = .Inherit;
@@ -1125,6 +1192,7 @@ fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
     return out;
 }
 
+/// Backward-compatible build API: path only; timing data via buildTimed.
 pub fn build(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
     if (opts.cc_self) return buildSelfHosted(alloc, opts);
     const r = try buildTimed(alloc, opts);

@@ -658,7 +658,82 @@ if [ -x "$ROOT/zig-out/bin/zself" ]; then
     fi
 fi
 
-# 24) 带载荷枚举变体：`.number(n) =>` 现在是**正向能力**（曾被显式拒绝，M3-183 起支持）
+# 24) **Z 写的前端自检真正进入 `z build --cc=self` 的构建路径**：`selfhost/diag.z`
+#     （Z 写的诊断扫描器）在后端之前扫描同一输入文件，findings 以
+#     `z build --cc=self: self-check: CODE line col` 的标签形式打到 **stderr**，
+#     **默认只是建议**（不影响构建/退出码）；`--deny-selfcheck` 才升级为硬失败（exit 1）；
+#     干净程序不得有任何额外 stderr 噪音；扫描器缺失（Z_SELF_DIAG 指向不存在的路径）时
+#     同样零噪音、照常构建（后端路径与 M3-190 完全一致）。
+#     注：tests/negative/E0301_assign_to_let.z 是 E0301 的参考触发点，但它用 `-> void` 的
+#     main，超出后端当前子集（79 个负向文件里 0 个能被后端编译），所以 (a)/(b) 用同一诊断
+#     的 i32 版本，保证"真的有诊断 + 真的能构建运行"两件事同时成立。
+if [ -x "$ROOT/zig-out/bin/zself" ] && [ -x "$TMP/zdiag" ]; then
+    sc_ok=1
+    scdir="$TMP/selfcheck"
+    rm -rf "$scdir"; mkdir -p "$scdir"
+    printf '%s\n' 'fn main() -> i32 { let x = 1; x = 2; return x; }' >"$scdir/immut.zsrc"
+    # (a) 带 E0301 的程序：**仍然构建成功并能运行**（退出码 2），自检行带标签出现在 stderr
+    ( cd "$scdir" && env Z_SELF_DIAG="$TMP/zdiag" PATH=/usr/bin:/bin "$Z" build --cc=self \
+        immut.zsrc -o "$scdir/a.bin" >"$scdir/a.out" 2>"$scdir/a.err" )
+    sc_arc=$?
+    if [ "$sc_arc" = "0" ]; then
+        chmod +x "$scdir/a.bin" 2>/dev/null || true
+        sc_a=$("$scdir/a.bin" 2>/dev/null)
+        sc_a_rc=$?
+        [ "$sc_a_rc" = "2" ] || { sc_ok=0; echo "  selfcheck(a): ran with $sc_a_rc, want 2"; }
+        grep -q 'z build --cc=self: self-check: E0301 ' "$scdir/a.err" || {
+            sc_ok=0; echo "  selfcheck(a): no labelled E0301 line on stderr: [$(cat "$scdir/a.err")]"
+        }
+    else
+        sc_ok=0; echo "  selfcheck(a): build exited $sc_arc (advisory findings must not fail the build)"
+    fi
+    # (b) 同一程序 + --deny-selfcheck：硬失败 exit 1，且不留下二进制
+    ( cd "$scdir" && env Z_SELF_DIAG="$TMP/zdiag" PATH=/usr/bin:/bin "$Z" build --cc=self \
+        --deny-selfcheck immut.zsrc -o "$scdir/b.bin" >"$scdir/b.out" 2>"$scdir/b.err" )
+    sc_brc=$?
+    if [ "$sc_brc" = "1" ]; then
+        grep -q 'z build --cc=self: self-check: E0301 ' "$scdir/b.err" || {
+            sc_ok=0; echo "  selfcheck(b): no labelled E0301 line on stderr"
+        }
+        if [ -e "$scdir/b.bin" ]; then sc_ok=0; echo "  selfcheck(b): binary left behind after the hard failure"; fi
+    else
+        sc_ok=0; echo "  selfcheck(b): --deny-selfcheck exited $sc_brc, want 1"
+    fi
+    # (c) 干净程序（参考前端零诊断、后端子集内）：构建 + 运行正常，stderr 上没有任何 self-check 行
+    printf '%s\n' 'fn add(a: i32, b: i32) -> i32 { return a + b; } fn main() -> i32 { let x = 3; let y = 4; return add(x, y); }' >"$scdir/clean.zsrc"
+    ( cd "$scdir" && env Z_SELF_DIAG="$TMP/zdiag" PATH=/usr/bin:/bin "$Z" build --cc=self \
+        clean.zsrc -o "$scdir/c.bin" >"$scdir/c.out" 2>"$scdir/c.err" )
+    sc_crc=$?
+    if [ "$sc_crc" = "0" ]; then
+        chmod +x "$scdir/c.bin" 2>/dev/null || true
+        "$scdir/c.bin" >/dev/null 2>&1
+        sc_c=$?
+        [ "$sc_c" = "7" ] || { sc_ok=0; echo "  selfcheck(c): clean program ran with $sc_c, want 7"; }
+        if grep -q 'self-check' "$scdir/c.err"; then
+            sc_ok=0; echo "  selfcheck(c): self-check noise on a clean program: [$(cat "$scdir/c.err")]"
+        fi
+    else
+        sc_ok=0; echo "  selfcheck(c): clean program failed to build ($sc_crc)"
+    fi
+    # (d) 扫描器缺失：不得凭空失败，也不得有任何 self-check 输出（后端路径保持原样）
+    ( cd "$scdir" && env Z_SELF_DIAG="$scdir/no-such-zdiag" PATH=/usr/bin:/bin "$Z" build --cc=self \
+        --deny-selfcheck clean.zsrc -o "$scdir/d.bin" >"$scdir/d.out" 2>"$scdir/d.err" )
+    sc_drc=$?
+    if [ "$sc_drc" = "0" ]; then
+        if grep -q 'self-check' "$scdir/d.err"; then
+            sc_ok=0; echo "  selfcheck(d): self-check output with no scanner installed"
+        fi
+    else
+        sc_ok=0; echo "  selfcheck(d): build exited $sc_drc when the scanner is absent"
+    fi
+    if [ "$sc_ok" = "1" ]; then
+        ok "z build --cc=self runs the Z self-check: advisory E0301 labelled on stderr and the program still builds+runs, --deny-selfcheck exits 1, a clean program stays silent, a missing scanner stays silent"
+    else
+        bad "z build --cc=self self-check wiring" "see above"
+    fi
+fi
+
+# 25) 带载荷枚举变体：`.number(n) =>` 现在是**正向能力**（曾被显式拒绝，M3-183 起支持）
 if [ -x "$TMP/zcalc" ]; then
     if "$TMP/zcalc" "$TMP/pl.bin" 'enum Op { add number(i32) } fn ev(o: i32) -> i32 { match o { .add => { return 1; } .number(n) => { return n + 100; } } } fn main() -> i32 { let o = .number(5); return ev(o); }' >/dev/null 2>&1; then
         chmod +x "$TMP/pl.bin" 2>/dev/null || true
@@ -681,7 +756,7 @@ if [ -x "$TMP/zcalc" ]; then
     fi
 fi
 
-# 25) 字符串值：let s = "..."; write_str(s) + @len(s)
+# 26) 字符串值：let s = "..."; write_str(s) + @len(s)
 if [ -x "$TMP/zcalc" ]; then
     sv_ok=1
     run_sv() {  # $1 = 源码, $2 = 期望 stdout（去掉尾部换行）, $3 = 期望退出码
@@ -706,7 +781,7 @@ loop" 3; fi
     fi
 fi
 
-# 26) 枚举载荷：表达式位置构造 / 赋值拷贝 / 从函数返回
+# 27) 枚举载荷：表达式位置构造 / 赋值拷贝 / 从函数返回
 if [ -x "$TMP/zcalc" ]; then
     e_ok=1
     run_e() {
@@ -724,7 +799,7 @@ if [ -x "$TMP/zcalc" ]; then
     [ "$e_ok" = "1" ] && ok "enum payload: expression position, assignment copy, reassignment, payload from call" || bad "enum payload extras" "see above"
 fi
 
-# 27) write_str([]u8 形参)：只有元素宽度确定的 u8 切片形参才允许
+# 28) write_str([]u8 形参)：只有元素宽度确定的 u8 切片形参才允许
 if [ -x "$TMP/zcalc" ]; then
     w_ok=1
     rm -f "$TMP/w.bin"
@@ -742,7 +817,7 @@ if [ -x "$TMP/zcalc" ]; then
     [ "$w_ok" = "1" ] && ok "write_str on []u8 parameter works; []i32 parameter still explicitly rejected" || bad "write_str param" "see above"
 fi
 
-# 28) 结构体元素数组：[N]P 字面量、ps[i].f 读写、for p in ps、[]P 切片形参
+# 29) 结构体元素数组：[N]P 字面量、ps[i].f 读写、for p in ps、[]P 切片形参
 if [ -x "$TMP/zcalc" ]; then
     sa_ok=1
     run_sa() {
@@ -758,7 +833,7 @@ if [ -x "$TMP/zcalc" ]; then
     [ "$sa_ok" = "1" ] && ok "struct arrays: [N]P literal, ps[i].f read+write, for p in ps, []P slice param" || bad "struct arrays" "see above"
 fi
 
-# 29) 诊断扫描器**永不崩溃**：全仓 .z 文件逐个跑，必须 rc=0
+# 30) 诊断扫描器**永不崩溃**：全仓 .z 文件逐个跑，必须 rc=0
 if [ -x "$TMP/zdiag" ]; then
     crash=0; crashf=""
     for cf in $(find "$ROOT" -name '*.z' -not -path '*/.toolchain/*' -not -path '*/.cache/*' -not -path '*/zig-out/*' 2>/dev/null); do
@@ -772,7 +847,7 @@ if [ -x "$TMP/zdiag" ]; then
     fi
 fi
 
-# 30) 错误处理第一切片：error 集声明 + `?`回传 + try 传播 + catch 处理
+# 31) 错误处理第一切片：error 集声明 + `?`回传 + try 传播 + catch 处理
 if [ -x "$TMP/zcalc" ]; then
     eh_ok=1
     run_eh() {
@@ -792,7 +867,7 @@ fn main() -> i32 { let v = maybe(false) catch |e| { return 42; }; return v; }' 4
     [ "$eh_ok" = "1" ] && ok "error handling: error sets, try propagation through a callee, catch with |e|" || bad "error handling" "see above"
 fi
 
-# 31) 帧槽上限已解除（disp32 寻址）：12 个局部变量、8 个枚举局部、[12]P 结构体数组
+# 32) 帧槽上限已解除（disp32 寻址）：12 个局部变量、8 个枚举局部、[12]P 结构体数组
 if [ -x "$TMP/zcalc" ]; then
     sl_ok=1
     run_sl() {
@@ -808,7 +883,7 @@ if [ -x "$TMP/zcalc" ]; then
     [ "$sl_ok" = "1" ] && ok "frame slots no longer capped at 16: 12 locals, 8 enum locals, [12]P struct array" || bad "frame slot capacity" "see above"
 fi
 
-# 32) 错误处理：多语句 catch handler + 每函数符号数上限 12 → 32
+# 33) 错误处理：多语句 catch handler + 每函数符号数上限 12 → 32
 if [ -x "$TMP/zcalc" ]; then
     eh2_ok=1
     run_eh2() {
@@ -826,7 +901,7 @@ fn main() -> i32 { let v = maybe(false) catch |e| { write_str("failed\n"); let w
     [ "$eh2_ok" = "1" ] && ok "error handling: multi-statement catch handler; 20 locals per function (FE_MAX_SYMS 32)" || bad "error handling extras" "see above"
 fi
 
-# 33) 诊断**逐例精确**（不只是子集）：归一化 code/line/col 多重集必须完全相同，且不得有额外行
+# 34) 诊断**逐例精确**（不只是子集）：归一化 code/line/col 多重集必须完全相同，且不得有额外行
 if [ -x "$TMP/zdiag" ]; then
     dx_exact=0; dx_sub=0; dx_extra=0
     for df in tests/negative/*.z; do
@@ -844,7 +919,7 @@ if [ -x "$TMP/zdiag" ]; then
     fi
 fi
 
-# 34) write_str 与结构体/枚举/字符串值/切片共存（ctx 数据区与类型池曾经重叠 → 曾编译失败）
+# 35) write_str 与结构体/枚举/字符串值/切片共存（ctx 数据区与类型池曾经重叠 → 曾编译失败）
 if [ -x "$TMP/zcalc" ]; then
     cw_ok=1
     run_cw() {
@@ -865,7 +940,7 @@ caught"
     [ "$cw_ok" = "1" ] && ok "write_str coexists with struct literals / string values / slices / enums / try-catch (ctx pools disjoint)" || bad "ctx pool overlap" "see above"
 fi
 
-# 35) 错误载荷 + 载荷模式匹配（.bad(v) => …）
+# 36) 错误载荷 + 载荷模式匹配（.bad(v) => …）
 if [ -x "$TMP/zcalc" ]; then
     ep_ok=1
     run_ep() {

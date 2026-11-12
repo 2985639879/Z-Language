@@ -79,6 +79,8 @@ const usage_text =
     \\    --ablate-checks       benchmark-only ablation (never ship)
     \\    --emit-c              keep and print the generated C file
     \\    --keep-c              keep the generated C file next to the binary
+    \\    --cc=self             compile through the Z-written backend (no C, no zig cc)
+    \\    --deny-selfcheck      with --cc=self: make Z front-end self-check findings fatal
     \\    --coverage            function-level coverage instrumentation (build/test)
     \\    --edition <e>         language edition override (z2026|z2028)
     \\    -g, --debug-info      emit DWARF v5 debug info (release builds)
@@ -493,6 +495,9 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
             } else if (std.mem.eql(u8, a, "--cc=self")) {
                 // 自举后端：不生成 C、不调用 zig cc
                 opts.cc_self = true;
+            } else if (std.mem.eql(u8, a, "--deny-selfcheck")) {
+                // 与 --cc=self 同一路径：把 Z 写的前端自检 findings 升级为硬失败。
+                opts.deny_selfcheck = true;
             } else if (std.mem.eql(u8, a, "--emit-c")) {
                 opts.emit_c = true;
             } else if (std.mem.eql(u8, a, "--keep-c")) {
@@ -563,6 +568,11 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
             try stderr.writeAll("z build: missing input file\n");
             return 2;
         }
+        if (opts.deny_selfcheck and !opts.cc_self) {
+            // 自检只在自举前端路径上跑；静默忽略一个"严格模式"开关是不诚实的。
+            try stderr.writeAll("z build: --deny-selfcheck requires --cc=self (only the self-hosted path runs the Z self-check)\n");
+            return 2;
+        }
         if (cli_edition) |cli_ed| {
             const cli_val = edition_mod.parse(cli_ed) catch edition_mod.default_edition;
             const manifest_ed = edition_mod.infer(alloc, opts.input) catch edition_mod.default_edition;
@@ -590,6 +600,7 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
         var input: []const u8 = "";
         var run_args = std.ArrayList([]const u8).init(alloc);
         var run_cc_self = false;
+        var run_deny_selfcheck = false;
         var i: usize = 0;
         while (i < rest.len) : (i += 1) {
             if (std.mem.eql(u8, rest[i], "--")) {
@@ -601,13 +612,22 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                 run_cc_self = true;
                 continue;
             }
+            if (std.mem.eql(u8, rest[i], "--deny-selfcheck")) {
+                run_deny_selfcheck = true;
+                continue;
+            }
             if (input.len == 0) input = rest[i] else try run_args.append(rest[i]);
+        }
+        if (run_deny_selfcheck and !run_cc_self) {
+            try stderr.writeAll("z run: --deny-selfcheck requires --cc=self (only the self-hosted path runs the Z self-check)\n");
+            return 2;
         }
         const bin = pipeline.build(alloc, .{
             .input = input,
             .optimize = .Debug,
             .run_args = run_args.items,
             .cc_self = run_cc_self,
+            .deny_selfcheck = run_deny_selfcheck,
         }) catch |e| {
             if (e == error.CompileFailed) return 1;
             try stderr.print("z run: {s}\n", .{@errorName(e)});
