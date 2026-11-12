@@ -1749,11 +1749,12 @@ pub fn compile_struct_exit(out_path: str, src: str) -> usize {
     var st_nf = sx8();
     var fld_off = sx64();
     var fld_len = sx64();
-    var v_off = sx8();
-    var v_len = sx8();
-    var v_base = sx8();
-    var v_st = sx8();
+    var v_off = sx16();
+    var v_len = sx16();
+    var v_base = sx16();
+    var v_st = sx16();
     var nv: usize = 0;
+    var nslots: usize = 0;
     var pos: usize = 0;
     // --- 预扫描结构体声明
     while (true) {
@@ -1803,7 +1804,6 @@ pub fn compile_struct_exit(out_path: str, src: str) -> usize {
                 return 0;
             }
             pos += 1;
-            // 只吃掉**一个类型**：可选前缀（* & ? !）+ 标识符 + 可选 [N]
             while (pos < @len(src) and (src[pos] == 32 or src[pos] == 9)) {
                 pos += 1;
             }
@@ -1855,9 +1855,8 @@ pub fn compile_struct_exit(out_path: str, src: str) -> usize {
     * (code + c) = 0x48;
     * (code + (c + 1)) = 0x83;
     * (code + (c + 2)) = 0xec;
-    * (code + (c + 3)) = 0x80;
+    * (code + (c + 3)) = 0xf0;
     c += 4;
-    var nslots: usize = 0;
     let pk = (&mut kinds[0]) as *mut usize;
     let pv = (&mut vals[0]) as *mut i64;
     let pl = (&mut lhs[0]) as *mut usize;
@@ -1871,93 +1870,11 @@ pub fn compile_struct_exit(out_path: str, src: str) -> usize {
     let p_vl = (&mut v_len[0]) as *mut usize;
     let p_vb = (&mut v_base[0]) as *mut usize;
     let p_vs = (&mut v_st[0]) as *mut usize;
+    // 语句（支持 while / 标量 let / 字段读写）
     while (not err) {
         ce_skip_ws(src, &mut pos);
         if (pos >= @len(src)) {
             break;
-        }
-        if (kw_at(src, pos, "let")) {
-            pos += 3;
-            ce_skip_ws(src, &mut pos);
-            let vo = pos;
-            pos = sx_scan_ident(src, pos);
-            let vl = pos - vo;
-            ce_skip_ws(src, &mut pos);
-            if (ce_peek(src, pos) != 61) {
-                err = true;
-                break;
-            }
-            pos += 1;
-            ce_skip_ws(src, &mut pos);
-            let to = pos;
-            pos = sx_scan_ident(src, pos);
-            let tl = pos - to;
-            ce_skip_ws(src, &mut pos);
-            if (tl == 0 or ce_peek(src, pos) != 123) {
-                err = true;
-                break;
-            }
-            let si = sx_find_struct(p_so, p_sl, src, to, tl);
-            if (si == usize_max()) {
-                err = true;
-                break;
-            }
-            pos += 1;
-            let base = nslots;
-            let nf2 = *(p_sn + si);
-            nslots += nf2;
-            if (nv >= 8) {
-                err = true;
-                break;
-            }
-            * (p_vo + nv) = vo;
-            * (p_vl + nv) = vl;
-            * (p_vb + nv) = base;
-            * (p_vs + nv) = si;
-            nv += 1;
-            var fk: usize = 0;
-            while (not err) {
-                ce_skip_ws(src, &mut pos);
-                if (ce_peek(src, pos) == 125) {
-                    pos += 1;
-                    break;
-                }
-                let fo2 = pos;
-                pos = sx_scan_ident(src, pos);
-                let fl2 = pos - fo2;
-                ce_skip_ws(src, &mut pos);
-                if (ce_peek(src, pos) != 58) {
-                    err = true;
-                    break;
-                }
-                pos += 1;
-                let e = sx_expr(src, &mut pos, pk, pv, pl, pr, &mut n, &mut err, p_vo, p_vl,
-                    p_vb, p_vs, &mut nv, p_fo, p_fl, p_sn);
-                if (err) {
-                    break;
-                }
-                c = cg_node(code, c, pk, pv, pl, pr, e);
-                let fi = sx_find_field(p_fo, p_fl, p_sn, si, src, fo2, fl2);
-                if (fi == usize_max()) {
-                    err = true;
-                    break;
-                }
-                c = cg_store_slot(code, c, base + fi);
-                fk += 1;
-                ce_skip_ws(src, &mut pos);
-                if (ce_peek(src, pos) == 44) {
-                    pos += 1;
-                }
-            }
-            if (err or fk != nf2) {
-                err = true;
-                break;
-            }
-            ce_skip_ws(src, &mut pos);
-            if (ce_peek(src, pos) == 59) {
-                pos += 1;
-            }
-            continue;
         }
         if (kw_at(src, pos, "return")) {
             pos += 6;
@@ -1984,74 +1901,310 @@ pub fn compile_struct_exit(out_path: str, src: str) -> usize {
             @free(code_raw, 65536);
             return total;
         }
-        // 字段赋值：`NAME . FIELD = expr ;`
-        let vo2 = pos;
-        var pv2 = pos;
-        while (pv2 < @len(src) and ((src[pv2] >= 97 and src[pv2] <= 122) or (src[pv2] >= 65 and
-            src[pv2] <= 90) or src[pv2] == 95 or (src[pv2] >= 48 and src[pv2] <= 57))) {
-            pv2 += 1;
-        }
-        let vl2 = pv2 - vo2;
-        if (vl2 > 0) {
-            var q2 = pv2;
-            while (q2 < @len(src) and (src[q2] == 32 or src[q2] == 9)) {
-                q2 += 1;
+        if (kw_at(src, pos, "while")) {
+            pos += 5;
+            ce_skip_ws(src, &mut pos);
+            if (ce_peek(src, pos) != 40) {
+                err = true;
+                break;
             }
-            if (q2 < @len(src) and src[q2] == 46) {
-                q2 += 1;
-                while (q2 < @len(src) and (src[q2] == 32 or src[q2] == 9)) {
-                    q2 += 1;
-                }
-                let fo3 = q2;
-                let fa3 = sx_scan_ident(src, q2);
-                let fl3 = fa3 - fo3;
-                var q3 = fa3;
-                while (q3 < @len(src) and (src[q3] == 32 or src[q3] == 9)) {
-                    q3 += 1;
-                }
-                if (fl3 > 0 and q3 < @len(src) and src[q3] == 61) {
-                    // 找变量
-                    var vi2: usize = 0;
-                    var found_var = false;
-                    var tslot: usize = 0;
-                    while (vi2 < nv) {
-                        if (*(p_vl + vi2) == vl2 and str_eq_at(src, *(p_vo + vi2), vo2, vl2)) {
-                            let si2 = *(p_vs + vi2);
-                            let fi3 = sx_find_field(p_fo, p_fl, p_sn, si2, src, fo3, fl3);
-                            if (fi3 == usize_max()) {
-                                break;
-                            }
-                            tslot = *(p_vb + vi2) + fi3;
-                            found_var = true;
-                            break;
-                        }
-                        vi2 += 1;
-                    }
-                    if (not found_var) {
-                        err = true;
-                        break;
-                    }
-                    pos = q3 + 1;
-                    let e2 = sx_expr(src, &mut pos, pk, pv, pl, pr, &mut n, &mut err, p_vo, p_vl,
-                        p_vb, p_vs, &mut nv, p_fo, p_fl, p_sn);
-                    if (err) {
-                        break;
-                    }
-                    c = cg_node(code, c, pk, pv, pl, pr, e2);
-                    c = cg_store_slot(code, c, tslot);
-                    ce_skip_ws(src, &mut pos);
-                    if (ce_peek(src, pos) == 59) {
-                        pos += 1;
-                    }
-                    continue;
-                }
+            pos += 1;
+            let check_pos = c;
+            let cmp_node = sx_cond(src, &mut pos, pk, pv, pl, pr, &mut n, &mut err, p_vo, p_vl,
+                p_vb, p_vs, &mut nv, p_fo, p_fl, p_sn);
+            if (err) {
+                break;
             }
+            ce_skip_ws(src, &mut pos);
+            if (ce_peek(src, pos) != 41) {
+                err = true;
+                break;
+            }
+            pos += 1;
+            c = cg_node(code, c, pk, pv, pl, pr, *(pl + cmp_node));
+            * (code + c) = 0x50;
+            c += 1;
+            c = cg_node(code, c, pk, pv, pl, pr, *(pr + cmp_node));
+            * (code + c) = 0x59;
+            c += 1;
+            * (code + c) = 0x39;
+            * (code + (c + 1)) = 0xc1;
+            c += 2;
+            let jpos = c;
+            * (code + c) = 0x0f;
+            * (code + (c + 1)) = sx_neg_jcc(*(pk + cmp_node));
+            put32le(code, c + 2, 0);
+            c += 6;
+            ce_skip_ws(src, &mut pos);
+            if (ce_peek(src, pos) != 123) {
+                err = true;
+                break;
+            }
+            pos += 1;
+            while (not err) {
+                ce_skip_ws(src, &mut pos);
+                if (pos >= @len(src)) {
+                    err = true;
+                    break;
+                }
+                if (ce_peek(src, pos) == 125) {
+                    pos += 1;
+                    break;
+                }
+                if (kw_at(src, pos, "return")) {
+                    err = true;
+                    break;
+                }
+                c = sx_simple(code, c, src, &mut pos, pk, pv, pl, pr, &mut n, &mut err, p_vo,
+                    p_vl, p_vb, p_vs, &mut nv, p_fo, p_fl, p_sn, p_so, p_sl, &mut nslots);
+            }
+            if (err) {
+                break;
+            }
+            * (code + c) = 0xe9;
+            put32le(code, c + 1, ((check_pos as i64) - ((c + 5) as i64)) as u32);
+            c += 5;
+            put32le(code, jpos + 2, ((c as i64) - ((jpos + 6) as i64)) as u32);
+            continue;
         }
-
-        err = true;
+        c = sx_simple(code, c, src, &mut pos, pk, pv, pl, pr, &mut n, &mut err, p_vo, p_vl, p_vb,
+            p_vs, &mut nv, p_fo, p_fl, p_sn, p_so, p_sl, &mut nslots);
     }
     @free(code_raw, 65536);
     return 0;
+}
+
+fn sx_neg_jcc(kind: usize) -> u8 {
+    if (kind == K_LT) {
+        return 0x8d;
+    }
+    if (kind == K_LE) {
+        return 0x8f;
+    }
+    if (kind == K_GT) {
+        return 0x8e;
+    }
+    if (kind == K_GE) {
+        return 0x8c;
+    }
+    if (kind == K_EQ) {
+        return 0x85;
+    }
+    return 0x84;
+}
+
+/// 简单语句：`let NAME = <expr|literal> ;` / `NAME = expr;` / `NAME.F = expr;`
+fn sx_simple(code: *mut u8, c0: usize, src: str, pos: *mut usize, pk: *mut usize, pv: *mut i64,
+    pl: *mut usize, pr: *mut usize, np: *mut usize, err: *mut bool, p_vo: *mut usize, p_vl: *mut usize,
+    p_vb: *mut usize, p_vs: *mut usize, nv: *mut usize, p_fo: *mut usize, p_fl: *mut usize, p_sn: *mut usize,
+    p_so: *mut usize, p_sl: *mut usize, nslots: *mut usize) -> usize {
+    var c = c0;
+    ce_skip_ws(src, pos);
+    if (kw_at(src, *pos, "let")) {
+        *pos += 3;
+        ce_skip_ws(src, pos);
+        let vo = *pos;
+        * pos = sx_scan_ident(src, *pos);
+        let vl = *pos - vo;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 61) {
+            *err = true;
+            return c;
+        }
+        * pos += 1;
+        ce_skip_ws(src, pos);
+        // 结构体字面量？
+        let to = *pos;
+        let ta = sx_scan_ident(src, *pos);
+        let tl = ta - to;
+        var lit = false;
+        if (tl > 0) {
+            var q = ta;
+            while (q < @len(src) and (src[q] == 32 or src[q] == 9)) {
+                q += 1;
+            }
+            if (q < @len(src) and src[q] == 123) {
+                lit = true;
+            }
+        }
+        if (lit) {
+            let si = sx_find_struct(p_so, p_sl, src, to, tl);
+            if (si == usize_max()) {
+                *err = true;
+                return c;
+            }
+            * pos = ta;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 123) {
+                *err = true;
+                return c;
+            }
+            * pos += 1;
+            let base = *nslots;
+            let nf2 = *(p_sn + si);
+            * nslots += nf2;
+            if (*nv >= 16) {
+                *err = true;
+                return c;
+            }
+            * (p_vo + *nv) = vo;
+            * (p_vl + *nv) = vl;
+            * (p_vb + *nv) = base;
+            * (p_vs + *nv) = si;
+            * nv += 1;
+            var fk: usize = 0;
+            while (not *err) {
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 125) {
+                    *pos += 1;
+                    break;
+                }
+                let fo2 = *pos;
+                * pos = sx_scan_ident(src, *pos);
+                let fl2 = *pos - fo2;
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) != 58) {
+                    *err = true;
+                    return c;
+                }
+                * pos += 1;
+                let e3 = sx_expr(src, pos, pk, pv, pl, pr, np, err, p_vo, p_vl, p_vb, p_vs, nv,
+                    p_fo, p_fl, p_sn);
+                if (*err) {
+                    return c;
+                }
+                c = cg_node(code, c, pk, pv, pl, pr, e3);
+                let fi2 = sx_find_field(p_fo, p_fl, p_sn, si, src, fo2, fl2);
+                if (fi2 == usize_max()) {
+                    *err = true;
+                    return c;
+                }
+                c = cg_store_slot(code, c, base + fi2);
+                fk += 1;
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 44) {
+                    *pos += 1;
+                }
+            }
+            if (fk != nf2) {
+                *err = true;
+                return c;
+            }
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 59) {
+                *pos += 1;
+            }
+            return c;
+        }
+        // 标量
+        let e = sx_expr(src, pos, pk, pv, pl, pr, np, err, p_vo, p_vl, p_vb, p_vs, nv, p_fo,
+            p_fl, p_sn);
+        if (*err) {
+            return c;
+        }
+        c = cg_node(code, c, pk, pv, pl, pr, e);
+        let slot = *nslots;
+        * nslots += 1;
+        if (*nv >= 16) {
+            *err = true;
+            return c;
+        }
+        * (p_vo + *nv) = vo;
+        * (p_vl + *nv) = vl;
+        * (p_vb + *nv) = slot;
+        * (p_vs + *nv) = usize_max(); // 标量标记
+        * nv += 1;
+        c = cg_store_slot(code, c, slot);
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 59) {
+            *pos += 1;
+        }
+        return c;
+    }
+    // 赋值：`NAME = expr;` / `NAME.F = expr;`
+    let vo2 = *pos;
+    * pos = sx_scan_ident(src, *pos);
+    let vl2 = *pos - vo2;
+    if (vl2 == 0) {
+        *err = true;
+        return c;
+    }
+    var q2 = *pos;
+    while (q2 < @len(src) and (src[q2] == 32 or src[q2] == 9)) {
+        q2 += 1;
+    }
+    var tslot: usize = 0;
+    var found = false;
+    if (q2 < @len(src) and src[q2] == 46) {
+        // 字段赋值
+        q2 += 1;
+        while (q2 < @len(src) and (src[q2] == 32 or src[q2] == 9)) {
+            q2 += 1;
+        }
+        let fo3 = q2;
+        let fa3 = sx_scan_ident(src, q2);
+        let fl3 = fa3 - fo3;
+        var q3 = fa3;
+        while (q3 < @len(src) and (src[q3] == 32 or src[q3] == 9)) {
+            q3 += 1;
+        }
+        if (fl3 == 0 or q3 >= @len(src) or src[q3] != 61) {
+            *err = true;
+            return c;
+        }
+        var vi: usize = 0;
+        while (vi < *nv) {
+            if (*(p_vl + vi) == vl2 and str_eq_at(src, *(p_vo + vi), vo2, vl2)) {
+                let si = *(p_vs + vi);
+                if (si == usize_max()) {
+                    break;
+                }
+                let fi = sx_find_field(p_fo, p_fl, p_sn, si, src, fo3, fl3);
+                if (fi == usize_max()) {
+                    break;
+                }
+                tslot = *(p_vb + vi) + fi;
+                found = true;
+                break;
+            }
+            vi += 1;
+        }
+        * pos = q3 + 1;
+    } else if (q2 < @len(src) and src[q2] == 61) {
+        var vi: usize = 0;
+        while (vi < *nv) {
+            if (*(p_vl + vi) == vl2 and str_eq_at(src, *(p_vo + vi), vo2, vl2)) {
+                tslot = *(p_vb + vi);
+                found = true;
+                break;
+            }
+            vi += 1;
+        }
+        * pos = q2 + 1;
+    } else {
+        *err = true;
+        return c;
+    }
+    if (not found) {
+        *err = true;
+        return c;
+    }
+    let e2 = sx_expr(src, pos, pk, pv, pl, pr, np, err, p_vo, p_vl, p_vb, p_vs, nv, p_fo, p_fl,
+        p_sn);
+    if (*err) {
+        return c;
+    }
+    c = cg_node(code, c, pk, pv, pl, pr, e2);
+    c = cg_store_slot(code, c, tslot);
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) == 59) {
+        *pos += 1;
+    }
+    return c;
+}
+
+fn usize_max() -> usize {
+    return 0xffffffffffffffff;
 }
 
 fn str_eq_at(src: str, ao: usize, bo: usize, len: usize) -> bool {
@@ -2069,8 +2222,55 @@ fn is_line_end(ch: u8) -> bool {
     return ch == 10 or ch == 13;
 }
 
-fn usize_max() -> usize {
-    return 0xffffffffffffffff;
+/// 条件：`expr (<|<=|>|>=|==|!=) expr`
+fn sx_cond(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs: *mut usize,
+    np: *mut usize, err: *mut bool, v_off: *mut usize, v_len: *mut usize, v_base: *mut usize, v_st:
+    *mut usize, nv: *mut usize, fld_off: *mut usize, fld_len: *mut usize, st_nf: *mut usize) -> usize {
+    let left = sx_expr(src, pos, kinds, vals, lhs, rhs, np, err, v_off, v_len, v_base, v_st, nv,
+        fld_off, fld_len, st_nf);
+    if (*err) {
+        return 0;
+    }
+    ce_skip_ws(src, pos);
+    let ch = ce_peek(src, *pos);
+    var kind: usize = 0;
+    if (ch == 60) {
+        *pos += 1;
+        kind = K_LT;
+        if (ce_peek(src, *pos) == 61) {
+            *pos += 1;
+            kind = K_LE;
+        }
+    } else if (ch == 62) {
+        *pos += 1;
+        kind = K_GT;
+        if (ce_peek(src, *pos) == 61) {
+            *pos += 1;
+            kind = K_GE;
+        }
+    } else if (ch == 61) {
+        *pos += 1;
+        if (ce_peek(src, *pos) == 61) {
+            *pos += 1;
+        }
+        kind = K_EQ;
+    } else if (ch == 33) {
+        *pos += 1;
+        if (ce_peek(src, *pos) == 61) {
+            *pos += 1;
+        }
+        kind = K_NE;
+    } else {
+        *err = true;
+        return 0;
+    }
+    let right = sx_expr(src, pos, kinds, vals, lhs, rhs, np, err, v_off, v_len, v_base, v_st, nv,
+        fld_off, fld_len, st_nf);
+    return ce_new_bin(kinds, vals, lhs, rhs, np, err, kind, left, right);
+}
+
+fn sx16() -> [16]usize {
+    return [16]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 }
 
 fn sx8() -> [8]usize {
@@ -2268,8 +2468,22 @@ fn sx_primary(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs:
         while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
             p += 1;
         }
+        // 标量变量：直接返回其槽（不要求 `.field`）
         if (p >= @len(src) or src[p] != 46) {
-            *err = true;
+            var vs_i: usize = 0;
+            while (vs_i < *nv) {
+                if (*(v_len + vs_i) == nl and str_eq_at(src, *(v_off + vs_i), no, nl)) {
+                    if (*(v_st + vs_i) == usize_max()) {
+                        let node0 = ce_new_num(vals, kinds, lhs, rhs, np, err, 0);
+                        * (kinds + node0) = K_VAR;
+                        * (vals + node0) = (*(v_base + vs_i)) as i64;
+                        return node0;
+                    }
+                    break;
+                }
+                vs_i += 1;
+            }
+            * err = true;
             return 0;
         }
         p += 1;

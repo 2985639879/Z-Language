@@ -388,6 +388,8 @@ struct Pair { a: i32  b: i32 } let p = Pair { a: 3, b: 4 }; return p.a * p.b;|12
 struct T { x: i64  y: i64 } let t = T { x: 6, y: 7 }; return t.x * t.y - t.x;|36
 struct S { a: i32 } let p = S { a: 3 }; p.a = 7; return p.a;|7
 struct Pair { a: i32  b: i32 } let p = Pair { a: 3, b: 4 }; p.a = 10; return p.a + p.b;|14
+struct Acc { sum: i32 } let a = Acc { sum: 0 }; let i = 0; while (i < 5) { a.sum = a.sum + i; i = i + 1; } return a.sum;|10
+struct Acc { sum: i32 } let a = Acc { sum: 0 }; let i = 0; while (i < 4) { a.sum = a.sum + i; i = i + 1; } return a.sum;|6
 FLOWS
     if [ -z "$wfail" ]; then
         ok "control flow (while/assignment/comparison): $wcount programs evaluate correctly"
@@ -421,6 +423,7 @@ if [ -x "$TMP/zcalc" ]; then
     done <<'ALGOS'
 fib|let a = 0; let b = 1; let i = 0; while (i < 10) { let t = a + b; a = b; b = t; i = i + 1; } return a;
 mult35|let i = 0; let a = 3; let b = 5; let s = 0; while (i < 20) { if (i == a) { s = s + i; a = a + 3; } else { if (i == b) { s = s + i; b = b + 5; } } i = i + 1; } return s;
+struct_acc|struct Acc { sum: i32 } let a = Acc { sum: 0 }; let i = 0; while (i < 5) { a.sum = a.sum + i; i = i + 1; } return a.sum;
 ALGOS
     if [ -z "$afail" ]; then
         ok "Z backend agrees with the reference compiler on $acount algorithm programs"

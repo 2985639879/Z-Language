@@ -1,0 +1,16 @@
+module main;
+
+// 参考实现版：结构体累加器（0+1+2+3+4 = 10），用于与 Z 后端的 struct+while 结果交叉验证。
+struct Acc {
+    sum: i32
+}
+
+fn main() -> i32 {
+    var a: Acc = Acc { sum: 0 };
+    var i: i32 = 0;
+    while (i < 5) {
+        a.sum = a.sum + i;
+        i = i + 1;
+    }
+    return a.sum;
+}
