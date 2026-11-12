@@ -1,0 +1,17 @@
+module main;
+
+// 参考实现版：数组按值传参（sum([1,2,3,4]) = 10），用于与 Z 后端交叉验证。
+fn sum(xs: [4]i32) -> i32 {
+    var i: usize = 0;
+    var s: i32 = 0;
+    while (i < @len(xs)) {
+        s = s + xs[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let ys = [4]i32{ 1, 2, 3, 4 };
+    return sum(ys);
+}

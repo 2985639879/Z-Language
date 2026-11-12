@@ -2733,6 +2733,7 @@ pub fn compile_fn_exit(out_path: str, src: str) -> usize {
         var sym_len = fe12();
         var sym_tyo = fe12();
         var sym_tyl = fe12();
+        var sym_arr = fe12();
         var nsym: usize = 0;
         while (not err) {
             ce_skip_ws(src, &mut pos);
@@ -2766,13 +2767,28 @@ pub fn compile_fn_exit(out_path: str, src: str) -> usize {
                     pos += 3;
                     ce_skip_ws(src, &mut pos);
                 }
-                let tyo = pos;
-                let tya = sx_scan_ident(src, pos);
-                if (tya > tyo) {
-                    *((&mut sym_tyo[0]) as *mut usize + nsym - 1) = tyo;
-                    * ((&mut sym_tyl[0]) as *mut usize + nsym - 1) = tya - tyo;
+                // 数组形参 `[N]T`
+                if (ce_peek(src, pos) == 91) {
+                    pos += 1;
+                    var npa: usize = 0;
+                    while (pos < @len(src) and ce_peek(src, pos) >= 48 and ce_peek(src, pos) <=
+                        57) {
+                        npa = (npa * 10) + ((ce_peek(src, pos) - 48) as usize);
+                        pos += 1;
+                    }
+                    if (pos < @len(src) and ce_peek(src, pos) == 93) {
+                        pos += 1;
+                    }
+                    * ((&mut sym_arr[0]) as *mut usize + nsym - 1) = npa;
+                    pos = sx_scan_ident(src, pos);
+                } else {
+                    let tyo = pos;
+                    let tya = sx_scan_ident(src, pos);
+                    if (tya > tyo) {
+                        *((&mut sym_tyo[0]) as *mut usize + nsym - 1) = tyo;
+                        * ((&mut sym_tyl[0]) as *mut usize + nsym - 1) = tya - tyo;
+                    }
                 }
-                pos = tyo;
                 while (pos < @len(src) and ce_peek(src, pos) != 44 and ce_peek(src, pos) != 41) {
                     pos += 1;
                 }
@@ -2872,6 +2888,31 @@ pub fn compile_fn_exit(out_path: str, src: str) -> usize {
                     * (code + (c + 2)) = (0 - ((base + fk2 + 1) * 8)) as u8;
                     c += 3;
                     fk2 += 1;
+                }
+            } else if (*((&mut sym_arr[0]) as *mut usize + pidx) > 0) {
+                // 数组形参：寄存器里是地址，按 [reg-8k] 拷 n 个元素进本地槽
+                let na = *((&mut sym_arr[0]) as *mut usize + pidx);
+                * (ctx + FE_CTX_SLOT) = base + na;
+                * (ctx + FE_CTX_VKIND + pidx) = usize_max();
+                * (ctx + FE_CTX_VBASE + pidx) = base;
+                * (ctx + FE_CTX_ARR + pidx) = na;
+                var ak: usize = 0;
+                while (ak < na) {
+                    *(code + c) = 0x8b; // mov eax,[reg-8*ak]
+                    if (pidx == 0) {
+                        *(code + (c + 1)) = 0x47;
+                    } else if (pidx == 1) {
+                        *(code + (c + 1)) = 0x46;
+                    } else {
+                        *(code + (c + 1)) = 0x42;
+                    }
+                    * (code + (c + 2)) = (0 - (ak * 8)) as u8;
+                    c += 3;
+                    * (code + c) = 0x89; // mov [rbp-8*(base+ak+1)],eax
+                    * (code + (c + 1)) = 0x45;
+                    * (code + (c + 2)) = (0 - ((base + ak + 1) * 8)) as u8;
+                    c += 3;
+                    ak += 1;
                 }
             } else {
                 *(ctx + FE_CTX_SLOT) = base + 1;
@@ -4657,8 +4698,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     let aa = sx_scan_ident(src, ao);
                     let al = aa - ao;
                     let asym = fe_sym_find(so, sl, *ns, src, ao, al);
-                    if (asym != usize_max() and *(ctx + FE_CTX_VKIND + asym) != usize_max() and
-                        nargs < 3) {
+                    if (asym != usize_max() and (*(ctx + FE_CTX_VKIND + asym) != usize_max() or
+                        *(ctx + FE_CTX_ARR + asym) > 0) and nargs < 3) {
                         var aq = aa;
                         while (aq < @len(src) and (src[aq] == 32 or src[aq] == 9 or is_line_end(
                             src[aq]))) {
