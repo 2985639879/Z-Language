@@ -420,6 +420,9 @@ fn main() -> i32 { let xs = [4]i32{ 5, 6, 7, 8 }; return @len(xs); }|4
 fn main() -> i32 { let xs = [4]i32{ 5, 6, 7, 8 }; let i = 0; let s = 0; while (i < @len(xs)) { s = s + xs[i]; i = i + 1; } return s; }|26
 fn sum(xs: [4]i32) -> i32 { let i = 0; let s = 0; while (i < @len(xs)) { s = s + xs[i]; i = i + 1; } return s; } fn main() -> i32 { let ys = [4]i32{ 1, 2, 3, 4 }; return sum(ys); }|10
 fn bump(xs: [3]i32) -> i32 { xs[0] = 100; return xs[0]; } fn main() -> i32 { let ys = [3]i32{ 1, 2, 3 }; let a = bump(ys); return a + ys[0]; }|101
+fn main() -> i32 { let xs = [4]i32{ 1, 2, 3, 4 }; let s = 0; for x in xs { s = s + x; } return s; }|10
+fn main() -> i32 { let xs = [3]i32{ 5, 6, 7 }; let m = 0; for x in xs { if (x > m) { m = x; } } return m; }|7
+fn main() -> i32 { let xs = [3]i32{ 1, 2, 3 }; let c = 0; for x in xs { for y in xs { c = c + 1; } } return c; }|9
 FLOWS
     if [ -z "$wfail" ]; then
         ok "control flow (while/assignment/comparison): $wcount programs evaluate correctly"
@@ -465,6 +468,7 @@ struct_ret|struct P { x: i32  y: i32 } fn make(a: i32, b: i32) -> P { let p = P 
 array_sum|fn main() -> i32 { let xs = [5]i32{ 1, 2, 3, 4, 5 }; let i = 0; let s = 0; while (i < 5) { s = s + xs[i]; i = i + 1; } return s; }
 array_len|fn main() -> i32 { let xs = [4]i32{ 5, 6, 7, 8 }; let i = 0; let s = 0; while (i < @len(xs)) { s = s + xs[i]; i = i + 1; } return s; }
 array_param|fn sum(xs: [4]i32) -> i32 { let i = 0; let s = 0; while (i < @len(xs)) { s = s + xs[i]; i = i + 1; } return s; } fn main() -> i32 { let ys = [4]i32{ 1, 2, 3, 4 }; return sum(ys); }
+for_sum|fn main() -> i32 { let xs = [4]i32{ 1, 2, 3, 4 }; let s = 0; for x in xs { s = s + x; } return s; }
 ALGOS
     if [ -z "$afail" ]; then
         ok "Z backend agrees with the reference compiler on $acount algorithm programs"

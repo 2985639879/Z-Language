@@ -4083,6 +4083,119 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             c += 2;
             continue;
         }
+        // for NAME in ARR { ... }  —— 数组遍历（只支持本函数的数组变量）
+        if (kw_at(src, *pos, "for")) {
+            *pos += 3;
+            ce_skip_ws(src, pos);
+            let no6 = *pos;
+            * pos = sx_scan_ident(src, *pos);
+            let nl6 = *pos - no6;
+            ce_skip_ws(src, pos);
+            if (not kw_at(src, *pos, "in")) {
+                *err = true;
+                return c;
+            }
+            * pos += 2;
+            ce_skip_ws(src, pos);
+            let ao6 = *pos;
+            let aa6 = sx_scan_ident(src, *pos);
+            let al6 = aa6 - ao6;
+            * pos = aa6;
+            ce_skip_ws(src, pos);
+            let asym6 = fe_sym_find(so, sl, *ns, src, ao6, al6);
+            if (nl6 == 0 or asym6 == usize_max() or *(ctx + FE_CTX_ARR + asym6) == 0 or ce_peek(
+                src, *pos) != 123) {
+                *err = true;
+                return c;
+            }
+            let alen6 = *(ctx + FE_CTX_ARR + asym6);
+            let abase6 = *(ctx + FE_CTX_VBASE + asym6);
+            // 分配：元素槽（绑定 NAME）+ 索引槽
+            let elem6 = *(ctx + FE_CTX_SLOT);
+            * (ctx + FE_CTX_SLOT) = elem6 + 1;
+            let ind6 = *(ctx + FE_CTX_SLOT);
+            * (ctx + FE_CTX_SLOT) = ind6 + 1;
+            if (*ns >= FE_MAX_SYMS) {
+                *err = true;
+                return c;
+            }
+            let nidx6 = *ns;
+            * (so + nidx6) = no6;
+            * (sl + nidx6) = nl6;
+            * (ctx + FE_CTX_VKIND + nidx6) = usize_max();
+            * (ctx + FE_CTX_VBASE + nidx6) = elem6;
+            * (ctx + FE_CTX_ARR + nidx6) = 0;
+            * ns += 1;
+            * pos += 1; // `{`
+            // 索引 = 0
+            * (code + c) = 0xc7;
+            * (code + (c + 1)) = 0x45;
+            * (code + (c + 2)) = (0 - ((ind6 + 1) * 8)) as u8;
+            put32le(code, c + 3, 0);
+            c += 7;
+            let ltop6 = c;
+            // 载入索引 → eax，比较 len
+            * (code + c) = 0x8b;
+            * (code + (c + 1)) = 0x45;
+            * (code + (c + 2)) = (0 - ((ind6 + 1) * 8)) as u8;
+            c += 3;
+            * (code + c) = 0x3d; // cmp eax, imm32
+            put32le(code, c + 1, alen6 as u32);
+            c += 5;
+            let jend6 = c;
+            * (code + c) = 0x0f;
+            * (code + (c + 1)) = 0x8d; // jge
+            put32le(code, c + 2, 0);
+            c += 6;
+            // 元素 = arr[索引]：rcx = -idx; rdx = &slot[abase]; eax = [rdx+rcx*8]
+            * (code + c) = 0x8b; // mov eax,[rbp-idx]
+            * (code + (c + 1)) = 0x45;
+            * (code + (c + 2)) = (0 - ((ind6 + 1) * 8)) as u8;
+            c += 3;
+            * (code + c) = 0x48; // movsxd rcx,eax
+            * (code + (c + 1)) = 0x63;
+            * (code + (c + 2)) = 0xc8;
+            c += 3;
+            * (code + c) = 0x48; // neg rcx
+            * (code + (c + 1)) = 0xf7;
+            * (code + (c + 2)) = 0xd9;
+            c += 3;
+            * (code + c) = 0x48; // lea rdx,[rbp-8*(abase+1)]
+            * (code + (c + 1)) = 0x8d;
+            * (code + (c + 2)) = 0x95;
+            put32le(code, c + 3, (0 - ((abase6 + 1) * 8)) as u32);
+            c += 7;
+            * (code + c) = 0x8b; // mov eax,[rdx+rcx*8]
+            * (code + (c + 1)) = 0x04;
+            * (code + (c + 2)) = 0xca;
+            c += 3;
+            * (code + c) = 0x89; // mov [rbp-elem],eax
+            * (code + (c + 1)) = 0x45;
+            * (code + (c + 2)) = (0 - ((elem6 + 1) * 8)) as u8;
+            c += 3;
+            // 循环体
+            c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+                cto, ctl, nc, depth + 1, done, rj, nrj, data, ctx);
+            if (*err) {
+                return c;
+            }
+            if (ce_peek(src, *pos) == 125) {
+                *pos += 1;
+            }
+            // 索引自增并回边
+            * (code + c) = 0xff; // inc dword [rbp-idx]
+            * (code + (c + 1)) = 0x45;
+            * (code + (c + 2)) = (0 - ((ind6 + 1) * 8)) as u8;
+            c += 3;
+            * (code + c) = 0xe9;
+            put32le(code, c + 1, ((ltop6 as i64) - ((c + 5) as i64)) as u32);
+            c += 5;
+            put32le(code, jend6 + 2, ((c as i64) - ((jend6 + 6) as i64)) as u32);
+            // 恢复符号表（NAME 只在循环体内可见）
+            * ns = nidx6;
+            continue;
+        }
+
         if (kw_at(src, *pos, "while")) {
             *pos += 5;
             ce_skip_ws(src, pos);
