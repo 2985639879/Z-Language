@@ -2667,6 +2667,9 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
     var sc_err = false;
     var scan_pos: usize = 0;
     fe_ctx_scan_structs(ctx, src, &mut scan_pos, &mut sc_err);
+    // 顶层 `error Set { v1, v2 }`：登记错误变体 → tag（切片 ABI：tag 在 edx，0 = 成功）
+    var escan_pos: usize = 0;
+    fe_ctx_scan_errors(ctx, src, &mut escan_pos, &mut sc_err);
     if (sc_err) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
@@ -2707,10 +2710,12 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         if (pos >= @len(src)) {
             break;
         }
-        if (kw_at(src, pos, "struct") or kw_at(src, pos, "enum")) {
-            // 跳过 struct/enum 声明（已在预扫描登记）
+        if (kw_at(src, pos, "struct") or kw_at(src, pos, "enum") or kw_at(src, pos, "error")) {
+            // 跳过 struct/enum/error 声明（已在预扫描登记）
             if (kw_at(src, pos, "struct")) {
                 pos += 6;
+            } else if (kw_at(src, pos, "error")) {
+                pos += 5;
             } else {
                 pos += 4;
             }
@@ -2869,9 +2874,13 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
             }
         }
         ce_skip_ws(src, &mut pos);
-        // `-> Type`：结构体返回类型用于 sret；枚举返回类型走"打包字"（不进 sret）
+        // `-> Type`：结构体返回类型用于 sret；枚举返回类型走"打包字"（不进 sret）。
+        // 错误处理切片：`-> Set!T` / `-> !T` 是可失败函数 —— 值在 eax、错误 tag 在 edx
+        // （0 = 成功）。可失败函数只支持标量载荷（`Set!struct` / `Set!void` 显式拒绝）。
         var ret_si: usize = usize_max();
         var ret_ty: usize = usize_max();
+        var fn_fall = false;
+        * (ctx + FE_CTX_FALL) = 0;
         if (kw_at(src, pos, "->") or ce_peek(src, pos) == 45) {
             if (ce_peek(src, pos) == 45) {
                 pos += 1;
@@ -2880,22 +2889,76 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 pos += 1;
             }
             ce_skip_ws(src, &mut pos);
-            let rto2 = pos;
-            let rta2 = sx_scan_ident(src, pos);
-            if (rta2 > rto2) {
-                let found2 = fe_ctx_find_struct(ctx, src, rto2, rta2 - rto2);
-                if (found2 != usize_max()) {
-                    ret_ty = found2;
-                    // 枚举返回类型不做 sret（枚举值按打包字（高 32 tag、低 32 payload）返回）
-                    if (*(ctx + FE_CTX_ENUMS + found2) == 0) {
-                        ret_si = found2;
+            if (ce_peek(src, pos) == 33) {
+                // `-> !T`
+                fn_fall = true;
+                pos += 1;
+                ce_skip_ws(src, &mut pos);
+                let pvo = pos;
+                let pva = sx_scan_ident(src, pos);
+                if (pva == pvo) {
+                    err = true;
+                } else if (pva - pvo == 4 and src[pvo] == 118 and src[pvo + 1] == 111 and src[
+                    pvo + 2] == 105 and src[pvo + 3] == 100) {
+                    err = true; // `!void`：没有值可回传，本切片显式拒绝
+                } else if (fe_ctx_find_struct(ctx, src, pvo, pva - pvo) != usize_max()) {
+                    err = true; // 可失败的聚合返回（sret + tag）本切片显式拒绝
+                }
+                pos = pva;
+            } else {
+                let rto2 = pos;
+                let rta2 = sx_scan_ident(src, pos);
+                if (rta2 > rto2) {
+                    let found2 = fe_ctx_find_struct(ctx, src, rto2, rta2 - rto2);
+                    if (found2 != usize_max()) {
+                        ret_ty = found2;
+                        // 枚举返回类型不做 sret（枚举值按打包字（高 32 tag、低 32 payload）返回）
+                        if (*(ctx + FE_CTX_ENUMS + found2) == 0) {
+                            ret_si = found2;
+                        }
+                    }
+                    // `Set!T`：错误集名（错误集不进 struct/enum 池）
+                    var eq = rta2;
+                    while (eq < @len(src) and (ce_peek(src, eq) == 32 or ce_peek(src, eq) == 9
+                        or is_line_end(src[eq]))) {
+                        eq += 1;
+                    }
+                    if (eq < @len(src) and src[eq] == 33) {
+                        fn_fall = true;
+                        ret_ty = usize_max();
+                        ret_si = usize_max();
+                        eq += 1;
+                        while (eq < @len(src) and (ce_peek(src, eq) == 32 or ce_peek(src, eq) ==
+                            9 or is_line_end(src[eq]))) {
+                            eq += 1;
+                        }
+                        let pvo2 = eq;
+                        let pva2 = sx_scan_ident(src, eq);
+                        if (pva2 == pvo2) {
+                            err = true;
+                        } else if (pva2 - pvo2 == 4 and src[pvo2] == 118 and src[pvo2 + 1] ==
+                            111 and src[pvo2 + 2] == 105 and src[pvo2 + 3] == 100) {
+                            err = true; // `Set!void`
+                        } else if (fe_ctx_find_struct(ctx, src, pvo2, pva2 - pvo2) != usize_max()) {
+                            err = true; // `Set!struct/enum`
+                        }
+                        pos = pva2;
                     }
                 }
+                pos = rto2;
             }
-            pos = rto2;
             while (pos < @len(src) and ce_peek(src, pos) != 123) {
                 pos += 1;
             }
+        }
+        if (fn_fall) {
+            *(ctx + FE_CTX_FALL) = 1;
+        }
+        // 可失败 `main`：入口桩只把 eax 当退出码，没有错误传播通道 → 显式拒绝，
+        // 否则错误路径会静默变成"退出码 0"
+        if (fn_fall and nl == 4 and src[no] == 109 and src[no + 1] == 97 and src[no + 2] == 105
+            and src[no + 3] == 110) {
+            err = true;
         }
         * (ctx + FE_CTX_RET) = ret_si;
         ce_skip_ws(src, &mut pos);
@@ -2910,6 +2973,11 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
             *(ctx + FE_CTX_FN_O + fnn2) = no;
             * (ctx + FE_CTX_FN_L + fnn2) = nl;
             * (ctx + FE_CTX_FN_R + fnn2) = ret_ty;
+            * (ctx + FE_CTX_FN_F + fnn2) = if (fn_fall) {
+                1
+            } else {
+                0
+            };
             * (ctx + FE_CTX_FN_N) = fnn2 + 1;
         }
         // 记录函数起点
@@ -3145,9 +3213,14 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         if (ce_peek(src, pos) == 125) {
             pos += 1;
         }
-        // 若函数体没有 return，补 eax=0
+        // 若函数体没有 return，补 eax=0（可失败函数同时把 tag 清零 = 成功）
         if (nrj == 0) {
-            *(code + c) = 0xb8;
+            if (*(ctx + FE_CTX_FALL) != 0) {
+                *(code + c) = 0x31; // xor edx,edx
+                * (code + (c + 1)) = 0xd2;
+                c += 2;
+            }
+            * (code + c) = 0xb8;
             put32le(code, c + 1, 0);
             c += 5;
         }
@@ -3489,7 +3562,7 @@ const FE_CTX_LDEPTH: usize = 234; // 当前循环嵌套深度
 const FE_CTX_LCONT: usize = 236; // [4] 每层 continue 目标（代码偏移）
 const FE_CTX_LBRK: usize = 240; // [4][4] 每层 break 待回填位置
 const FE_CTX_LBRKN: usize = 250; // [4] 每层 break 计数
-const FE_CTX_SIZE: usize = 288;
+const FE_CTX_SIZE: usize = 328;
 /// [8] 每个 struct 池条目是否为 enum（1 = enum，0 = struct）
 const FE_CTX_ENUMS: usize = 256;
 /// [12] 每个符号是否是 `[]u8` 切片形参（1 = 是）。只有元素宽度为 1 字节的切片才允许
@@ -3499,6 +3572,17 @@ const FE_CTX_U8SL: usize = 264;
 /// 结构体数组的元素类型下标直接放在 FE_CTX_VKIND（0..7 与标量共用），而切片只有
 /// ptr/len 两槽、没有地方放元素类型，所以单独用这块。
 const FE_CTX_ELEM: usize = 276;
+/// [8] 错误变体的名字 off / len / tag（`error Set { a, b }` 预扫描登记）。
+/// tag ≥ 1（0 表示"没有错误"），按变体名全局 intern：同名变体共享一个 tag。
+const FE_CTX_E_O: usize = 288;
+const FE_CTX_E_L: usize = 296;
+const FE_CTX_E_T: usize = 304;
+/// 已登记的错误变体个数
+const FE_CTX_E_N: usize = 312;
+/// 当前函数是否可失败（返回 `Set!T` / `!T`）：`try` 与 `return error.X` 只能出现在里面。
+const FE_CTX_FALL: usize = 313;
+/// [8] 每个函数的返回是否可失败（1 = 可失败），供调用点判断 `try`/`catch` 的操作数
+const FE_CTX_FN_F: usize = 314;
 /// VKIND 取值：切片（ptr 在 VBASE 槽、len 在 VBASE+1 槽）
 const FE_VK_SLICE: usize = 254;
 /// VKIND 取值：字符串字面量值（ptr 在 VBASE 槽、len 在 VBASE+1 槽，ptr 指向 .rodata）
@@ -3507,6 +3591,7 @@ const FE_VK_STRLIT: usize = 253;
 const FE_VK_ENUMV: usize = 252;
 const FE_MAX_STRUCTS: usize = 8;
 const FE_MAX_FIELDS: usize = 8;
+const FE_MAX_ERRORS: usize = 8;
 
 /// 当前位置是否是一个标识符的开头。
 fn sc_tk_start(src: str, pos: usize) -> bool {
@@ -3694,8 +3779,48 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [288]usize {
-    return [288]usize{
+fn fe_ctx_zero() -> [328]usize {
+    return [328]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -4014,6 +4139,163 @@ fn fe_variant_index(ctx: *mut usize, src: str, off: usize, len: usize) -> usize 
     return usize_max();
 }
 
+/// 关键字匹配：要求关键字后面不是标识符字符（避免把 `try2`、`catchy`、`errors` 当关键字）。
+fn fe_kw(src: str, pos: usize, kw: str) -> bool {
+    if (not kw_at(src, pos, kw)) {
+        return false;
+    }
+    let p = pos + @len(kw);
+    if (p >= @len(src)) {
+        return true;
+    }
+    let ch = src[p];
+    return not ((ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or (ch >= 48 and ch <= 57)
+        or ch == 95);
+}
+
+/// 错误变体名 → 错误 tag（≥1）；未声明返回 0。
+/// 切片简化：错误变体按**变体名**全局 intern（同名共享 tag），不校验错误集归属
+/// （`Set!T` 的子集/归属检查是参考检查器 E0606 的职责，本切片不做）。
+fn fe_ctx_find_error(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
+    let n = *(ctx + FE_CTX_E_N);
+    var i: usize = 0;
+    while (i < n) {
+        if (*(ctx + FE_CTX_E_L + i) == len and str_eq_at(src, *(ctx + FE_CTX_E_O + i), off, len)) {
+            return *(ctx + FE_CTX_E_T + i);
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+/// 预扫描顶层 `error NAME { v1, v2 }`：登记变体名与 tag（按出现顺序 1,2,3…，同名复用）。
+fn fe_ctx_scan_errors(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool) -> void {
+    var scan: usize = 0;
+    while (scan < @len(src)) {
+        ce_skip_ws(src, &mut scan);
+        if (scan >= @len(src)) {
+            return;
+        }
+        if (not fe_kw(src, scan, "error")) {
+            if (ce_peek(src, scan) == 123) {
+                var d: usize = 1;
+                scan += 1;
+                while (scan < @len(src) and d > 0) {
+                    if (ce_peek(src, scan) == 123) {
+                        d += 1;
+                    } else if (ce_peek(src, scan) == 125) {
+                        d -= 1;
+                    }
+                    scan += 1;
+                }
+                continue;
+            }
+            scan += 1;
+            continue;
+        }
+        // `error NAME { v1, v2 }`；`error.variant` 这种表达式不是声明（名字后没有 `{`）
+        var p = scan + 5;
+        ce_skip_ws(src, &mut p);
+        let eno = p;
+        p = sx_scan_ident(src, p);
+        if (p == eno) {
+            scan += 1;
+            continue;
+        }
+        * pos = p;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 123) {
+            scan += 1;
+            continue;
+        }
+        * pos += 1;
+        while (*pos < @len(src)) {
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 125) {
+                *pos += 1;
+                break;
+            }
+            let vo = *pos;
+            let va = sx_scan_ident(src, *pos);
+            if (va == vo) {
+                *err = true;
+                return;
+            }
+            * pos = va;
+            // 变体名 → tag：已登记过（同名）就复用，否则分配下一个 tag
+            if (fe_ctx_find_error(ctx, src, vo, va - vo) == 0) {
+                let n = *(ctx + FE_CTX_E_N);
+                if (n >= FE_MAX_ERRORS) {
+                    *err = true;
+                    return;
+                }
+                * (ctx + FE_CTX_E_O + n) = vo;
+                * (ctx + FE_CTX_E_L + n) = va - vo;
+                * (ctx + FE_CTX_E_T + n) = n + 1;
+                * (ctx + FE_CTX_E_N) = n + 1;
+            }
+            ce_skip_ws(src, pos);
+            // 带载荷的错误变体 `variant(T)`：载荷在本切片里显式拒绝
+            if (ce_peek(src, *pos) == 40) {
+                *err = true;
+                return;
+            }
+            if (ce_peek(src, *pos) == 44) {
+                *pos += 1;
+            }
+        }
+        scan = *pos;
+    }
+}
+
+/// 函数名 → 可失败标记：1 = 可失败（返回 `Set!T`/`!T`），2 = 已知但不可失败，
+/// 0 = 未知（可能定义在后面；调用点回填时才解析，按可失败处理）。
+fn fe_fn_fallible(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
+    let n = *(ctx + FE_CTX_FN_N);
+    var i: usize = 0;
+    while (i < n) {
+        if (*(ctx + FE_CTX_FN_L + i) == len and str_eq_at(src, *(ctx + FE_CTX_FN_O + i), off,
+            len)) {
+            return if (*(ctx + FE_CTX_FN_F + i) != 0) {
+                1
+            } else {
+                2
+            };
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+/// `pos` 处若是 `IDENT ( ... )` 调用形状，返回配对 `)` 之后的位置；否则 usize_max()。
+/// 用于 `try`/`catch` 的操作数前瞻（操作数必须是函数调用，否则显式拒绝）。
+fn fe_call_end(src: str, pos0: usize) -> usize {
+    let ia = sx_scan_ident(src, pos0);
+    if (ia == pos0) {
+        return usize_max();
+    }
+    var p = ia;
+    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    if (p >= @len(src) or src[p] != 40) {
+        return usize_max();
+    }
+    var dp: usize = 0;
+    while (p < @len(src)) {
+        if (src[p] == 40) {
+            dp += 1;
+        } else if (src[p] == 41) {
+            dp -= 1;
+            if (dp == 0) {
+                return p + 1;
+            }
+        }
+        p += 1;
+    }
+    return usize_max();
+}
+
 /// `match` 主语若是纯变量（允许一层括号），返回其符号下标并把 `pos` 推到变量名之后；
 /// 否则返回 usize_max() 且不改动 `pos`。
 fn fe_subject_var(so: *mut usize, sl: *mut usize, ns: usize, src: str, pos: *mut usize, ctx: *mut usize) -> usize {
@@ -4081,6 +4363,57 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         if (kw_at(src, *pos, "return")) {
             *pos += 6;
             ce_skip_ws(src, pos);
+            // 错误处理切片：`return error.VARIANT;` —— 可失败函数把错误 tag 放进 edx
+            // （eax = 0：错误路径没有值），然后跳到**统一尾声**把错误交给调用方。
+            // 显式拒绝：非可失败函数里返回错误、未声明的变体名、带载荷的 `error.X(载荷)`。
+            if (fe_kw(src, *pos, "error")) {
+                if (*(ctx + FE_CTX_FALL) == 0) {
+                    *err = true;
+                    return c;
+                }
+                * pos += 5;
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) != 46) {
+                    *err = true;
+                    return c;
+                }
+                * pos += 1;
+                ce_skip_ws(src, pos);
+                let ero = *pos;
+                * pos = sx_scan_ident(src, *pos);
+                var etag: usize = 0;
+                if (*pos > ero) {
+                    etag = fe_ctx_find_error(ctx, src, ero, *pos - ero);
+                }
+                if (etag == 0) {
+                    *err = true; // 未声明的错误变体名（`error Set { … }` 里没有）
+                    return c;
+                }
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 40) {
+                    *err = true; // 带载荷的错误 `error.X(载荷)`：本切片显式拒绝
+                    return c;
+                }
+                if (ce_peek(src, *pos) == 59) {
+                    *pos += 1;
+                }
+                * (code + c) = 0x31; // xor eax,eax
+                * (code + (c + 1)) = 0xc0;
+                c += 2;
+                * (code + c) = 0xba; // mov edx, tag
+                put32le(code, c + 1, etag as u32);
+                c += 5;
+                if (*nrj >= 64) {
+                    *err = true;
+                    return c;
+                }
+                * (rj + *nrj) = c;
+                * nrj += 1;
+                * (code + c) = 0xe9;
+                put32le(code, c + 1, 0);
+                c += 5;
+                continue;
+            }
             // 结构体返回：`return <结构体变量>;` → 拷到 sret 指针（rdx）
             let retsi = *(ctx + FE_CTX_RET);
             if (retsi != usize_max() and sc_tk_start(src, *pos)) {
@@ -4129,6 +4462,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) == 59) {
                 *pos += 1;
+            }
+            // 可失败函数：成功返回时错误 tag = 0（清零 edx），值留在 eax
+            if (*(ctx + FE_CTX_FALL) != 0) {
+                *(code + c) = 0x31;
+                * (code + (c + 1)) = 0xd2;
+                c += 2;
             }
             // 跳到**统一尾声**（占位，稍后回填）——支持多个 return 与递归
             if (*nrj >= 64) {
@@ -6109,6 +6448,247 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             }
             * pos = savecp;
         }
+        // ------------------------------------------------------------------
+        // 错误处理第一切片（ABI：可失败调用**值在 eax、错误 tag 在 edx**，0 = 成功）
+        //   let NAME = try CALL(...);                       错误向外传播（跳到统一尾声）
+        //   let NAME = CALL(...) catch |e| { return X; };    就地处理（块 handler）
+        //   let NAME = CALL(...) catch |e| <expr>;           就地处理（表达式 handler）
+        // 显式拒绝（*err = true，不生成半对代码）：
+        //   * 非可失败函数里的 `try`（无法传播）；已知不可失败被调方的 `try`/`catch`
+        //   * 操作数不是函数调用、handler 块不是单条 `return`、无绑定 `catch`、
+        //     `error.X(载荷)`、`Set!struct` / `Set!void` 返回（见 compile_fn_core）
+        // ------------------------------------------------------------------
+        if (kw_at(src, *pos, "let")) {
+            let saveeh = *pos;
+            * pos += 3;
+            ce_skip_ws(src, pos);
+            let vo5 = *pos;
+            * pos = sx_scan_ident(src, *pos);
+            let vl5 = *pos - vo5;
+            ce_skip_ws(src, pos);
+            if (vl5 > 0 and ce_peek(src, *pos) == 61) {
+                var ep5 = *pos + 1;
+                ce_skip_ws(src, &mut ep5);
+                let is_try5 = fe_kw(src, ep5, "try");
+                var call_o: usize = ep5;
+                var call_e: usize = usize_max();
+                var has_catch5 = false;
+                if (is_try5) {
+                    var tp5 = ep5 + 3;
+                    ce_skip_ws(src, &mut tp5);
+                    call_o = tp5;
+                    call_e = fe_call_end(src, tp5);
+                } else {
+                    call_e = fe_call_end(src, ep5);
+                    if (call_e != usize_max()) {
+                        var cp5 = call_e;
+                        while (cp5 < @len(src) and (src[cp5] == 32 or src[cp5] == 9 or
+                            is_line_end(src[cp5]))) {
+                            cp5 += 1;
+                        }
+                        if (fe_kw(src, cp5, "catch")) {
+                            has_catch5 = true;
+                        }
+                    }
+                }
+                if (is_try5 or has_catch5) {
+                    if (call_e == usize_max() or call_o >= call_e) {
+                        *err = true; // 操作数必须是函数调用
+                        return c;
+                    }
+                    let ca5 = sx_scan_ident(src, call_o);
+                    if (fe_fn_fallible(ctx, src, call_o, ca5 - call_o) == 2) {
+                        *err = true; // 已知被调方不可失败：`try`/`catch` 无意义，显式拒绝
+                        return c;
+                    }
+                    if (is_try5 and *(ctx + FE_CTX_FALL) == 0) {
+                        *err = true; // 非可失败函数里 `try`：没有地方传播，显式拒绝
+                        return c;
+                    }
+                    if (is_try5) {
+                        // --- `let NAME = try CALL(...);` ---
+                        let bslot5 = *(ctx + FE_CTX_SLOT);
+                        if (bslot5 + 1 > 15 or *ns >= FE_MAX_SYMS) {
+                            *err = true; // 槽预算（[rbp+disp8] 只到 slot 14）/ 符号表满
+                            return c;
+                        }
+                        * (ctx + FE_CTX_SLOT) = bslot5 + 1;
+                        * pos = call_o;
+                        c = fe_primary(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                            f_np, nf, cs, cto, ctl, nc, ctx);
+                        if (*err) {
+                            return c;
+                        }
+                        * (code + c) = 0x85; // test edx,edx（tag）
+                        * (code + (c + 1)) = 0xd2;
+                        c += 2;
+                        let jok5 = c;
+                        * (code + c) = 0x74; // je 成功路径（rel8 回填）
+                        * (code + (c + 1)) = 0;
+                        c += 2;
+                        * (code + c) = 0x31; // xor eax,eax（错误路径：没有值）
+                        * (code + (c + 1)) = 0xc0;
+                        c += 2;
+                        if (*nrj >= 64) {
+                            *err = true;
+                            return c;
+                        }
+                        * (rj + *nrj) = c;
+                        * nrj += 1;
+                        * (code + c) = 0xe9; // jmp 统一尾声（错误 tag 已在 edx 里）
+                        put32le(code, c + 1, 0);
+                        c += 5;
+                        * (code + (jok5 + 1)) = ((c as i64) - ((jok5 + 2) as i64)) as u8;
+                        * (so + *ns) = vo5;
+                        * (sl + *ns) = vl5;
+                        * (ctx + FE_CTX_VKIND + *ns) = usize_max();
+                        * (ctx + FE_CTX_VBASE + *ns) = bslot5;
+                        * (ctx + FE_CTX_ARR + *ns) = 0;
+                        * ns += 1;
+                        c = cg_store_slot(code, c, bslot5);
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) == 59) {
+                            *pos += 1;
+                        }
+                        continue;
+                    }
+                    // --- `let NAME = CALL(...) catch |e| ... ;` ---
+                    * pos = call_o;
+                    c = fe_primary(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                        f_np, nf, cs, cto, ctl, nc, ctx);
+                    if (*err) {
+                        return c;
+                    }
+                    ce_skip_ws(src, pos);
+                    if (not fe_kw(src, *pos, "catch")) {
+                        *err = true;
+                        return c;
+                    }
+                    * pos += 5;
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) != 124) {
+                        *err = true; // 本切片只支持带绑定 `catch |e|`
+                        return c;
+                    }
+                    * pos += 1;
+                    ce_skip_ws(src, pos);
+                    let ebo5 = *pos;
+                    * pos = sx_scan_ident(src, *pos);
+                    let ebl5 = *pos - ebo5;
+                    if (ebl5 == 0) {
+                        *err = true;
+                        return c;
+                    }
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) != 124) {
+                        *err = true;
+                        return c;
+                    }
+                    * pos += 1;
+                    ce_skip_ws(src, pos);
+                    // 槽预算：结果槽 + 绑定槽
+                    let cslot5 = *(ctx + FE_CTX_SLOT);
+                    if (cslot5 + 2 > 15 or *ns + 2 > FE_MAX_SYMS) {
+                        *err = true;
+                        return c;
+                    }
+                    * (ctx + FE_CTX_SLOT) = cslot5 + 2;
+                    // 结果变量（成功/失败两条路径都写它的槽）
+                    var cs5 = fe_sym_find(so, sl, *ns, src, vo5, vl5);
+                    if (cs5 == usize_max()) {
+                        cs5 = *ns;
+                        * (so + cs5) = vo5;
+                        * (sl + cs5) = vl5;
+                        * ns += 1;
+                    }
+                    * (ctx + FE_CTX_VKIND + cs5) = usize_max();
+                    * (ctx + FE_CTX_VBASE + cs5) = cslot5;
+                    * (ctx + FE_CTX_ARR + cs5) = 0;
+                    * (code + c) = 0x85; // test edx,edx
+                    * (code + (c + 1)) = 0xd2;
+                    c += 2;
+                    let jerr5 = c;
+                    * (code + c) = 0x75; // jne 错误路径（rel8 回填）
+                    * (code + (c + 1)) = 0;
+                    c += 2;
+                    c = cg_store_slot(code, c, cslot5); // 成功：值 → 结果槽
+                    let jend5 = c;
+                    * (code + c) = 0xe9; // jmp 结束
+                    put32le(code, c + 1, 0);
+                    c += 5;
+                    * (code + (jerr5 + 1)) = ((c as i64) - ((jerr5 + 2) as i64)) as u8;
+                    // 错误路径：绑定 `e` = 错误 tag（单槽标量，只在 handler 内可见）
+                    * (code + c) = 0x89; // mov [rbp-绑定槽],edx
+                    * (code + (c + 1)) = 0x55;
+                    * (code + (c + 2)) = (0 - ((cslot5 + 2) * 8)) as u8;
+                    c += 3;
+                    let ns_save5 = *ns;
+                    * (so + *ns) = ebo5;
+                    * (sl + *ns) = ebl5;
+                    * (ctx + FE_CTX_VKIND + *ns) = usize_max();
+                    * (ctx + FE_CTX_VBASE + *ns) = cslot5 + 1;
+                    * (ctx + FE_CTX_ARR + *ns) = 0;
+                    * ns += 1;
+                    if (ce_peek(src, *pos) == 123) {
+                        // handler 块：本切片只接受 `{ return <expr>; }`（单条 return）
+                        *pos += 1;
+                        ce_skip_ws(src, pos);
+                        if (not fe_kw(src, *pos, "return")) {
+                            *err = true;
+                            return c;
+                        }
+                        * pos += 6;
+                        ce_skip_ws(src, pos);
+                        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                            f_np, nf, cs, cto, ctl, nc, ctx);
+                        if (*err) {
+                            return c;
+                        }
+                        // handler 的 `return` 就是所在函数的返回 → 与 return 语句一样跳尾声
+                        if (*(ctx + FE_CTX_FALL) != 0) {
+                            *(code + c) = 0x31; // xor edx,edx（成功返回：tag = 0）
+                            * (code + (c + 1)) = 0xd2;
+                            c += 2;
+                        }
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) == 59) {
+                            *pos += 1;
+                        }
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) != 125) {
+                            *err = true; // handler 块里多于一条语句：显式拒绝
+                            return c;
+                        }
+                        * pos += 1;
+                        if (*nrj >= 64) {
+                            *err = true;
+                            return c;
+                        }
+                        * (rj + *nrj) = c;
+                        * nrj += 1;
+                        * (code + c) = 0xe9;
+                        put32le(code, c + 1, 0);
+                        c += 5;
+                    } else {
+                        // handler 表达式：值留在 eax
+                        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                            f_np, nf, cs, cto, ctl, nc, ctx);
+                        if (*err) {
+                            return c;
+                        }
+                    }
+                    c = cg_store_slot(code, c, cslot5); // handler 的值 → 结果槽
+                    * ns = ns_save5;
+                    put32le(code, jend5 + 1, ((c as i64) - ((jend5 + 5) as i64)) as u32);
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) == 59) {
+                        *pos += 1;
+                    }
+                    continue;
+                }
+            }
+            * pos = saveeh;
+        }
         // let NAME = expr ;   /   NAME = expr ;
         var is_let = false;
         if (kw_at(src, *pos, "let")) {
@@ -6467,6 +7047,17 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         let nl = after - no;
         * pos = after;
         ce_skip_ws(src, pos);
+        // 布尔字面量 `true` / `false`（值 1 / 0）：错误处理切片的实参与条件都用得上
+        if (nl == 4 and kw_at(src, no, "true")) {
+            *(code + c0) = 0xb8;
+            put32le(code, c0 + 1, 1);
+            return c0 + 5;
+        }
+        if (nl == 5 and kw_at(src, no, "false")) {
+            *(code + c0) = 0xb8;
+            put32le(code, c0 + 1, 0);
+            return c0 + 5;
+        }
         if (ce_peek(src, *pos) == 40) {
             // 调用：先求参（最多 3 个），再 call 占位
             *pos += 1;

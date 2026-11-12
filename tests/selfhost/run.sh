@@ -206,7 +206,7 @@ fi
 if "$Z" build selfhost/diag.z -o "$TMP/zdiag" >"$TMP/diagbuild.log" 2>&1; then
     ok "build selfhost/diag.z (Z-written diagnostic scanner)"
     # 覆盖地板：至少 23 个负向文件能报出**与参考一致**的诊断（只增不减）
-    COVERAGE_FLOOR=76
+    COVERAGE_FLOOR=79
     dfail=""
     dcount=0
     dhit=0
@@ -770,6 +770,26 @@ if [ -x "$TMP/zdiag" ]; then
     else
         bad "scanner crash" "$crash file(s), e.g. $crashf"
     fi
+fi
+
+# 30) 错误处理第一切片：error 集声明 + `?`回传 + try 传播 + catch 处理
+if [ -x "$TMP/zcalc" ]; then
+    eh_ok=1
+    run_eh() {
+        rm -f "$TMP/eh.bin"; printf '%s\n' "$1" > "$TMP/eh.zsrc"
+        if ! "$TMP/zcalc" "$TMP/eh.bin" "@$TMP/eh.zsrc" >/dev/null 2>&1; then eh_ok=0; echo "  err-handling case: compile failed"; return; fi
+        chmod +x "$TMP/eh.bin" 2>/dev/null || true
+        "$TMP/eh.bin" >/dev/null 2>&1
+        [ "$?" = "$2" ] || { eh_ok=0; echo "  err-handling case want $2"; }
+    }
+    run_eh 'error FileError { not_found  permission_denied }
+fn maybe(ok: bool) -> FileError!i32 { if (ok) { return 1; } return error.not_found; }
+fn caller() -> FileError!i32 { let v = try maybe(true); return v + 10; }
+fn main() -> i32 { let r = caller() catch |e| { return 42; }; return r; }' 11
+    [ "$eh_ok" = "1" ] && run_eh 'error FileError { not_found  permission_denied }
+fn maybe(ok: bool) -> FileError!i32 { if (ok) { return 1; } return error.not_found; }
+fn main() -> i32 { let v = maybe(false) catch |e| { return 42; }; return v; }' 42
+    [ "$eh_ok" = "1" ] && ok "error handling: error sets, try propagation through a callee, catch with |e|" || bad "error handling" "see above"
 fi
 
 echo

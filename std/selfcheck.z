@@ -243,6 +243,10 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_constraint_violations(toks, n, base);
     // --- 泛型实参个数/非 usize comptime 参数
     count += sc_scan_generic_arity(toks, n, base);
+    // --- comptime 数组长度用了未绑定的 comptime 参数（非泛型聚合）
+    count += sc_scan_unknown_array_len(toks, n, base);
+    // --- comptime 类型实参种类错配（E0202）+ 标注失效后的聚合推断失败（E0502）
+    count += sc_scan_comptime_arg_kind(toks, n, base);
     // --- payload ABI（类型宽度/布局）
     count += sc_scan_error_payload_abi(toks, n, base);
     // --- 错误集 match 未穷尽
@@ -9151,6 +9155,481 @@ fn sc_scan_errorset_propagation(toks: *mut selflex.Tok, n: usize, src_base: *mut
                         }
                     }
                 }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// C-26：comptime **类型实参**（RFC-0015）——两条窄规则
+//
+// ① `struct Bad { data: [M]i32 }`：**非泛型**聚合声明里，字段类型的数组长度用了
+//    未绑定的 comptime 参数 → E0201 报在**字段名**。
+//    判据（对参考实现探针实测）：非泛型声明的字段类型**立即**解析，`const K: usize = 4;`
+//    **不能**满足 `[K]i32`；泛型声明的字段类型是**惰性**的——不实例化就不解析
+//    （`struct G<T> { d: [M]T }` 未被实例化时参考实现**不报**），因此泛型声明一律跳过：
+//    宁可漏报，不误报。
+//
+// ② `let b: Buf<i32, i32> = Buf { … }`：泛型**实参与形参种类**错配
+//    （`comptime N: usize` 收到类型实参 / 类型形参收到整数字面量）→ E0202 报在 `let|var`。
+//    期望类型因此失效后，裸聚合字面量 `Buf { … }` 无法推断类型实参 → E0502 报在初始化里
+//    那个名字（参考实现：E0202 在 `let`，E0502 在 `= Buf` 的 `Buf`）。
+//    同一条 E0502 也覆盖另外两种「标注失效」——实参个数不符、`comptime P: 非 usize`
+//    （这两种的 E0500 由既有 `sc_scan_generic_arity` 报，这里**不重复**报，只补 E0502）。
+// ---------------------------------------------------------------------------
+
+const SC_MAX_GENK: usize = 512;
+const SC_MAX_ARGS: usize = 64;
+
+/// 下一个非 trivia token 下标（越界返回 n）。
+fn sc_nn(toks: *mut selflex.Tok, n: usize, from: usize) -> usize {
+    var k = from;
+    while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+        k += 1;
+    }
+    return k;
+}
+
+/// 收集泛型声明的**形参种类**：每个形参一行（decl 名 + 形参名 + 种类），同一 decl 的行连续。
+/// 种类：0 = 类型形参；1 = `comptime P: usize`；3 = `comptime P: <非 usize>`。
+/// 容量由 `cap` 兜住，越界不写（表按 cap 在堆上分配，不得按下标盲写）。
+fn sc_genk_collect(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, doff: *mut usize, dlen:
+    *mut usize, poff: *mut usize, plen: *mut usize, pkind: *mut usize, cap: usize) -> usize {
+    var count: usize = 0;
+    var depth: usize = 0;
+    var i: usize = 0;
+    let tag_lt = selflex.tag_id("lt");
+    let tag_gt = selflex.tag_id("gt");
+    let tag_gg = selflex.tag_id("gt_gt");
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("l_brace")) {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("r_brace")) {
+            if (depth > 0) {
+                depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        let is_decl = t.tag == selflex.tag_id("kw_fn") or t.tag == selflex.tag_id("kw_struct") or t.tag == selflex.tag_id(
+            "kw_class") or t.tag == selflex.tag_id("kw_enum") or t.tag == selflex.tag_id(
+            "kw_interface");
+        if (depth == 0 and is_decl) {
+            let k = sc_nn(toks, n, i + 1);
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let lt = sc_nn(toks, n, k + 1);
+                if (lt < n and sc_tk(toks, lt).tag == tag_lt) {
+                    let dn = sc_tk(toks, k);
+                    var q = lt + 1;
+                    while (q < n) {
+                        let tq = sc_tk(toks, q);
+                        if (tq.tag == tag_gt or tq.tag == tag_gg) {
+                            break;
+                        }
+                        if (tq.tag == selflex.tag_id("comma") or sc_is_trivia(tq.tag)) {
+                            q += 1;
+                            continue;
+                        }
+                        // 形参头：`comptime P: T` / `P: Constraint` / `P`
+                        var kind: usize = 0;
+                        var pn_off: usize = 0;
+                        var pn_len: usize = 0;
+                        if (tq.tag == selflex.tag_id("kw_comptime")) {
+                            let h = sc_nn(toks, n, q + 1);
+                            if (h < n and sc_tk(toks, h).tag == selflex.tag_id("ident")) {
+                                let ht = sc_tk(toks, h);
+                                pn_off = ht.off;
+                                pn_len = ht.len;
+                                kind = 1;
+                                let hc = sc_nn(toks, n, h + 1);
+                                if (hc < n and sc_tk(toks, hc).tag == selflex.tag_id("colon")) {
+                                    let hv = sc_nn(toks, n, hc + 1);
+                                    if (hv < n and sc_tk(toks, hv).tag == selflex.tag_id("ident")) {
+                                        if (not text.eql(sc_name_at(src_base, sc_tk(toks, hv)),
+                                            "usize")) {
+                                            kind = 3;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (tq.tag == selflex.tag_id("ident")) {
+                            pn_off = tq.off;
+                            pn_len = tq.len;
+                        }
+                        if (count < cap) {
+                            *(doff + count) = dn.off;
+                            * (dlen + count) = dn.len;
+                            * (poff + count) = pn_off;
+                            * (plen + count) = pn_len;
+                            * (pkind + count) = kind;
+                            count += 1;
+                        }
+                        // 跳过本形参余下部分（约束 / 嵌套泛型 / 默认值）直到顶层逗号或收尾 `>`
+                        var r = q;
+                        var d2: usize = 1;
+                        var closed = false;
+                        while (r < n) {
+                            let tr = sc_tk(toks, r);
+                            if (tr.tag == tag_lt) {
+                                d2 += 1;
+                            } else if (tr.tag == tag_gt) {
+                                if (d2 > 0) {
+                                    d2 -= 1;
+                                }
+                                if (d2 == 0) {
+                                    closed = true;
+                                    break;
+                                }
+                            } else if (tr.tag == tag_gg) {
+                                if (d2 >= 2) {
+                                    d2 -= 2;
+                                } else {
+                                    d2 = 0;
+                                }
+                                if (d2 == 0) {
+                                    closed = true;
+                                    break;
+                                }
+                            } else if (d2 == 1 and tr.tag == selflex.tag_id("comma")) {
+                                break;
+                            }
+                            r += 1;
+                        }
+                        if (closed or r >= n) {
+                            q = n;
+                            break;
+                        }
+                        q = r + 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+/// 找 decl 名第一次出现的形参行下标；没有返回 usize_max()。
+fn sc_genk_find(src_base: *mut u8, doff: *mut usize, dlen: *mut usize, nk: usize, off: usize,
+    len: usize) -> usize {
+    var d: usize = 0;
+    while (d < nk) {
+        if (*(dlen + d) == len and blk_eq(src_base, *(doff + d), off, len)) {
+            return d;
+        }
+        d += 1;
+    }
+    return usize_max();
+}
+
+/// 泛型**实参**首 token 的种类：1 = 值（整数字面量）；2 = 类型；0 = 未知（不判定）。
+fn sc_arg_kind(toks: *mut selflex.Tok, n: usize, at: usize, src_base: *mut u8, types: *mut str,
+    ntypes: usize, poff: *mut usize, plen: *mut usize, pkind: *mut usize, nk: usize) -> usize {
+    let t = sc_tk(toks, at);
+    if (t.tag == selflex.tag_id("int_lit")) {
+        return 1;
+    }
+    if (t.tag == selflex.tag_id("l_bracket") or t.tag == selflex.tag_id("amp") or t.tag ==
+        selflex.tag_id("question") or t.tag == selflex.tag_id("star") or t.tag == selflex.tag_id(
+        "kw_fn") or t.tag == selflex.tag_id("kw_mut") or t.tag == selflex.tag_id("l_paren")) {
+        return 2;
+    }
+    if (t.tag != selflex.tag_id("ident")) {
+        return 0;
+    }
+    let nx = sc_nn(toks, n, at + 1);
+    if (nx < n and sc_tk(toks, nx).tag == selflex.tag_id("lt")) {
+        return 2; // 嵌套泛型实参 `Foo<i32>`
+    }
+    let nm = sc_name_at(src_base, t);
+    if (sc_prim_kind(nm) != 0) {
+        return 2;
+    }
+    if (sc_has_name(types, ntypes, nm)) {
+        return 2; // 本文件的 struct/class/enum 名
+    }
+    var d: usize = 0;
+    while (d < nk) {
+        let pn = selflex.substr_ptr(src_base, *(poff + d), *(poff + d) + *(plen + d));
+        if (text.eql(pn, nm)) {
+            if (*(pkind + d) == 0) {
+                return 2; // 类型形参名
+            }
+            return 1; // comptime 值形参名
+        }
+        d += 1;
+    }
+    return 0;
+}
+
+/// `let|var x: Base<args> = Base { … }` 的**实参种类**错配 → E0202；标注失效 → 补 E0502。
+fn sc_scan_comptime_arg_kind(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    let tbl_bytes = SC_MAX_GENK * 8 * 5;
+    var tbl_raw = @alloc(tbl_bytes) catch |e| {
+        return 0;
+    };
+    let pdo = tbl_raw as *mut usize;
+    let pdl = pdo + SC_MAX_GENK;
+    let ppo = pdl + SC_MAX_GENK;
+    let ppl = ppo + SC_MAX_GENK;
+    let ppk = ppl + SC_MAX_GENK;
+    let nk = sc_genk_collect(toks, n, src_base, pdo, pdl, ppo, ppl, ppk, SC_MAX_GENK);
+    if (nk == 0) {
+        @free(tbl_raw, tbl_bytes);
+        return 0;
+    }
+    var types_raw = @alloc(512 * 16) catch |e| {
+        @free(tbl_raw, tbl_bytes);
+        return 0;
+    };
+    let types: *mut str = types_raw as *mut str;
+    let ntypes = sc_collect_type_names(toks, n, src_base, types, 512);
+    var args_raw = @alloc(SC_MAX_ARGS * 8) catch |e| {
+        @free(types_raw, 512 * 16);
+        @free(tbl_raw, tbl_bytes);
+        return 0;
+    };
+    let pargs = args_raw as *mut usize;
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        let is_bind = t.tag == selflex.tag_id("kw_let") or t.tag == selflex.tag_id("kw_var");
+        if (is_bind) {
+            let k = sc_nn(toks, n, i + 1);
+            var have_base = false;
+            var bt = t;
+            var fe = usize_max();
+            var ty = i;
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let c = sc_nn(toks, n, k + 1);
+                if (c < n and sc_tk(toks, c).tag == selflex.tag_id("colon")) {
+                    ty = sc_nn(toks, n, c + 1);
+                    if (ty < n and sc_tk(toks, ty).tag == selflex.tag_id("ident")) {
+                        bt = sc_tk(toks, ty);
+                        fe = sc_genk_find(src_base, pdo, pdl, nk, bt.off, bt.len);
+                        if (fe != usize_max()) {
+                            have_base = true;
+                        }
+                    }
+                }
+            }
+            if (have_base) {
+                // 该 decl 的形参个数（行连续）
+                var np: usize = 0;
+                while (fe + np < nk and *(pdl + fe + np) == bt.len and blk_eq(src_base, *(pdo +
+                    fe + np), bt.off, bt.len)) {
+                    np += 1;
+                }
+                // 实参起点表
+                var nargs: usize = 0;
+                var after: usize = ty + 1;
+                let lt = sc_nn(toks, n, ty + 1);
+                if (lt < n and sc_tk(toks, lt).tag == selflex.tag_id("lt")) {
+                    var q = lt + 1;
+                    var d: usize = 1;
+                    var expect = true;
+                    while (q < n) {
+                        let tq = sc_tk(toks, q);
+                        if (tq.tag == selflex.tag_id("lt")) {
+                            d += 1;
+                            expect = false;
+                            q += 1;
+                            continue;
+                        }
+                        if (tq.tag == selflex.tag_id("gt")) {
+                            d -= 1;
+                            if (d == 0) {
+                                after = q + 1;
+                                break;
+                            }
+                            q += 1;
+                            continue;
+                        }
+                        if (tq.tag == selflex.tag_id("gt_gt")) {
+                            if (d >= 2) {
+                                d -= 2;
+                            } else {
+                                d = 0;
+                            }
+                            if (d == 0) {
+                                after = q + 1;
+                                break;
+                            }
+                            q += 1;
+                            continue;
+                        }
+                        if (d == 1 and tq.tag == selflex.tag_id("comma")) {
+                            expect = true;
+                            q += 1;
+                            continue;
+                        }
+                        if (d == 1 and expect and not sc_is_trivia(tq.tag)) {
+                            if (nargs < SC_MAX_ARGS) {
+                                *(pargs + nargs) = q;
+                                nargs += 1;
+                            }
+                            expect = false;
+                        }
+                        q += 1;
+                    }
+                }
+                // 种类比对
+                var bad_kind = false;
+                var bad_ct = false;
+                var pi: usize = 0;
+                while (pi < np) {
+                    if (*(ppk + fe + pi) == 3) {
+                        bad_ct = true;
+                    }
+                    pi += 1;
+                }
+                if (nargs == np) {
+                    var ai: usize = 0;
+                    while (ai < nargs) {
+                        let pk = *(ppk + fe + ai);
+                        let ak = sc_arg_kind(toks, n, *(pargs + ai), src_base, types, ntypes,
+                            ppo, ppl, ppk, nk);
+                        if (ak != 0) {
+                            if ((pk == 1 or pk == 3) and ak == 2) {
+                                bad_kind = true;
+                            }
+                            if (pk == 0 and ak == 1) {
+                                bad_kind = true;
+                            }
+                        }
+                        ai += 1;
+                    }
+                }
+                if (bad_kind) {
+                    sc_report("E0202", t.line, t.col);
+                    count += 1;
+                }
+                if (bad_kind or bad_ct or nargs != np) {
+                    // 初始化是**裸聚合字面量** `Base { … }` → 期望类型失效 → 无法推断
+                    var e = sc_nn(toks, n, after);
+                    if (e < n and sc_tk(toks, e).tag == selflex.tag_id("eq")) {
+                        e = sc_nn(toks, n, e + 1);
+                        if (e < n and sc_tk(toks, e).tag == selflex.tag_id("ident")) {
+                            let it = sc_tk(toks, e);
+                            if (it.len == bt.len and blk_eq(src_base, it.off, bt.off, bt.len)) {
+                                let b2 = sc_nn(toks, n, e + 1);
+                                if (b2 < n and sc_tk(toks, b2).tag == selflex.tag_id("l_brace")) {
+                                    sc_report("E0502", it.line, it.col);
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    @free(args_raw, SC_MAX_ARGS * 8);
+    @free(types_raw, 512 * 16);
+    @free(tbl_raw, tbl_bytes);
+    return count;
+}
+
+/// 字段类型（从 `:` 起）里是否出现「数组长度用标识符」的形态 `[ Ident ]`。
+fn sc_type_has_array_param(toks: *mut selflex.Tok, n: usize, from: usize) -> bool {
+    var k = from + 1;
+    var steps: usize = 0;
+    while (k < n and steps < 64) {
+        steps += 1;
+        let t = sc_tk(toks, k);
+        if (t.tag == selflex.tag_id("newline") or t.tag == selflex.tag_id("line_comment") or t.
+            tag == selflex.tag_id("block_comment") or t.tag == selflex.tag_id("doc_comment")) {
+            return false;
+        }
+        if (t.tag == selflex.tag_id("semicolon") or t.tag == selflex.tag_id("l_brace") or t.tag
+            == selflex.tag_id("r_brace")) {
+            return false;
+        }
+        if (t.tag == selflex.tag_id("l_bracket")) {
+            let k2 = sc_nn(toks, n, k + 1);
+            if (k2 < n and sc_tk(toks, k2).tag == selflex.tag_id("ident")) {
+                let k3 = sc_nn(toks, n, k2 + 1);
+                if (k3 < n and sc_tk(toks, k3).tag == selflex.tag_id("r_bracket")) {
+                    return true;
+                }
+            }
+        }
+        k += 1;
+    }
+    return false;
+}
+
+/// **非泛型** struct/class 的字段类型用了未绑定的 comptime 数组长度 → E0201（报在字段名）。
+fn sc_scan_unknown_array_len(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var count: usize = 0;
+    var depth: usize = 0;
+    var pdepth: usize = 0;
+    var in_agg = false;
+    var agg_generic = false;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("l_paren")) {
+            pdepth += 1;
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("r_paren")) {
+            if (pdepth > 0) {
+                pdepth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("l_brace")) {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("r_brace")) {
+            if (depth > 0) {
+                depth -= 1;
+            }
+            if (depth == 0) {
+                in_agg = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (depth == 0 and (t.tag == selflex.tag_id("kw_struct") or t.tag == selflex.tag_id(
+            "kw_class"))) {
+            let k = sc_nn(toks, n, i + 1);
+            in_agg = true;
+            agg_generic = false;
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let lt = sc_nn(toks, n, k + 1);
+                if (lt < n and sc_tk(toks, lt).tag == selflex.tag_id("lt")) {
+                    agg_generic = true;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if (depth == 0 and t.tag == selflex.tag_id("kw_fn")) {
+            in_agg = false;
+            i += 1;
+            continue;
+        }
+        if (in_agg and not agg_generic and depth == 1 and pdepth == 0 and t.tag == selflex.
+            tag_id("ident")) {
+            let c = sc_nn(toks, n, i + 1);
+            if (c < n and sc_tk(toks, c).tag == selflex.tag_id("colon") and
+                sc_type_has_array_param(toks, n, c)) {
+                sc_report("E0201", t.line, t.col);
+                count += 1;
             }
         }
         i += 1;
