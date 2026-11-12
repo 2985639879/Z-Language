@@ -213,6 +213,9 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_use_after_move2(toks, n, base);
     // --- comptime 反射 / 预算
     count += sc_scan_comptime_builtins(toks, n, base);
+    // --- comptime 常量求值：数组下标越界 / 不支持的字符串字面量
+    count += sc_scan_comptime_const_index(toks, n, base);
+    count += sc_scan_comptime_strlit(toks, n);
     // --- 类型实参个数 / 泛型深度
     count += sc_scan_type_arg_count(toks, n, base);
     // --- dyn 不可 dyn / 非失败函数里的失败 spawn
@@ -7658,6 +7661,542 @@ fn sc_type_decl_exists(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, name
         i += 1;
     }
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// C-21：comptime 常量求值（E0512「comptime 表达式不支持」的两个子形状）
+//   `comptime { [1, 2, 3][5] }` → 「comptime array index out of bounds」，报在数组字面量的 `[`；
+//   `comptime { "…" }`          → 「string_lit」，报在字符串字面量。
+//
+// 只做**极窄**的求值：十进制整数字面量、同文件顶层 `const NAME[: usize] = <常量>;`、
+// comptime 块内的 `let|var NAME[: usize] = <常量>;`、`+ - * / %` 与括号。
+// **任何一个操作数解析不出具体值就沉默**（宁漏勿错）；块内控制流（if/while/match）不模拟，
+// 因此只认块**直接层**的形态；重名常量一律不解析。
+// ---------------------------------------------------------------------------
+
+const SC_MAX_CONSTS: usize = 128;
+const SC_CE_MAX: usize = 1099511627776;
+
+/// 跳过 trivia，返回下一个代码 token 的下标。
+fn sc_code_from(toks: *mut selflex.Tok, n: usize, from: usize) -> usize {
+    var k = from;
+    while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+        k += 1;
+    }
+    return k;
+}
+
+/// 跳过 trivia，返回**上一个**代码 token 的下标（不到 `floor` 之外）。
+fn sc_code_prev(toks: *mut selflex.Tok, from: usize, floor: usize) -> usize {
+    var k = from;
+    while (k > floor) {
+        k -= 1;
+        if (not sc_is_trivia(sc_tk(toks, k).tag)) {
+            return k;
+        }
+    }
+    return floor;
+}
+
+/// 纯十进制整数字面量 → 值（含 `_`/十六进制/类型后缀、或超出上限的一律失败）。
+fn sc_dec_val(src_base: *mut u8, t: selflex.Tok, out: *mut usize) -> bool {
+    let txt = sc_name_at(src_base, t);
+    if (@len(txt) == 0) {
+        return false;
+    }
+    var v: usize = 0;
+    var m: usize = 0;
+    while (m < @len(txt)) {
+        let c = txt[m];
+        if (c < 48 or c > 57) {
+            return false;
+        }
+        v = (v * 10) + ((c - 48) as usize);
+        if (v > SC_CE_MAX) {
+            return false;
+        }
+        m += 1;
+    }
+    * out = v;
+    return true;
+}
+
+/// 常量表查找：只有**唯一命中**才返回值（重名 → 沉默；只会漏报，不会误报）。
+fn sc_ct_lookup(src_base: *mut u8, coff: *mut usize, clen: *mut usize, cval: *mut usize, nc:
+    usize, off: usize, len: usize, out: *mut usize) -> bool {
+    if (len == 0) {
+        return false;
+    }
+    var hits: usize = 0;
+    var val: usize = 0;
+    var k: usize = 0;
+    while (k < nc) {
+        if (*(clen + k) == len and blk_eq(src_base, *(coff + k), off, len)) {
+            hits += 1;
+            val = *(cval + k);
+        }
+        k += 1;
+    }
+    if (hits != 1) {
+        return false;
+    }
+    * out = val;
+    return true;
+}
+
+/// `NAME[: usize] = <常量> ;` 的公共解析（`at` 指向 `let`/`var`/`const`）；成功则入表。
+fn sc_ct_try_bind(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, at: usize, coff: *mut usize,
+    clen: *mut usize, cval: *mut usize, np0: usize, cap: usize) -> usize {
+    var np = np0;
+    if (np0 >= cap) {
+        return np;
+    }
+    let k = sc_code_from(toks, n, at + 1);
+    if (k >= n or sc_tk(toks, k).tag != selflex.tag_id("ident")) {
+        return np;
+    }
+    let nt = sc_tk(toks, k);
+    var c = sc_code_from(toks, n, k + 1);
+    if (c < n and sc_tk(toks, c).tag == selflex.tag_id("colon")) {
+        let ty = sc_code_from(toks, n, c + 1);
+        if (ty >= n or not sc_name_is(src_base, sc_tk(toks, ty), "usize")) {
+            return np;
+        }
+        c = sc_code_from(toks, n, ty + 1);
+    }
+    if (c >= n or sc_tk(toks, c).tag != selflex.tag_id("eq")) {
+        return np;
+    }
+    var v: usize = 0;
+    var p = c + 1;
+    if (not sc_cev_expr(toks, n, src_base, (&mut p) as *mut usize, coff, clen, cval, np, (&mut v)
+        as *mut usize)) {
+        return np;
+    }
+    let semi = sc_code_from(toks, n, p);
+    if (semi >= n or sc_tk(toks, semi).tag != selflex.tag_id("semicolon")) {
+        return np;
+    }
+    * (coff + np) = nt.off;
+    * (clen + np) = nt.len;
+    * (cval + np) = v;
+    return np + 1;
+}
+
+/// 顶层（`{}` 深度 0）的 `const NAME[: usize] = <常量>;`。
+fn sc_collect_int_consts(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, coff: *mut usize,
+    clen: *mut usize, cval: *mut usize, cap: usize) -> usize {
+    var np: usize = 0;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("l_brace")) {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("r_brace")) {
+            if (depth > 0) {
+                depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("kw_const") and depth == 0) {
+            np = sc_ct_try_bind(toks, n, src_base, i, coff, clen, cval, np, cap);
+        }
+        i += 1;
+    }
+    return np;
+}
+
+/// primary := INT | IDENT(常量表) | `(` expr `)`
+fn sc_cev_prim(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, pos: *mut usize, coff: *mut usize,
+    clen: *mut usize, cval: *mut usize, nc: usize, val: *mut usize) -> bool {
+    let k = sc_code_from(toks, n, *pos);
+    if (k >= n) {
+        return false;
+    }
+    let t = sc_tk(toks, k);
+    if (t.tag == selflex.tag_id("int_lit")) {
+        var v: usize = 0;
+        if (not sc_dec_val(src_base, t, (&mut v) as *mut usize)) {
+            return false;
+        }
+        * val = v;
+        * pos = k + 1;
+        return true;
+    }
+    if (t.tag == selflex.tag_id("ident")) {
+        var v2: usize = 0;
+        if (not sc_ct_lookup(src_base, coff, clen, cval, nc, t.off, t.len, (&mut v2) as *mut usize)) {
+            return false;
+        }
+        * val = v2;
+        * pos = k + 1;
+        return true;
+    }
+    if (t.tag == selflex.tag_id("l_paren")) {
+        var inner: usize = 0;
+        * pos = k + 1;
+        if (not sc_cev_expr(toks, n, src_base, pos, coff, clen, cval, nc, (&mut inner) as *mut usize)) {
+            return false;
+        }
+        let r = sc_code_from(toks, n, *pos);
+        if (r >= n or sc_tk(toks, r).tag != selflex.tag_id("r_paren")) {
+            return false;
+        }
+        * val = inner;
+        * pos = r + 1;
+        return true;
+    }
+    return false;
+}
+
+/// mul := prim (('*' | '/' | '%') prim)*
+fn sc_cev_mul(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, pos: *mut usize, coff: *mut usize,
+    clen: *mut usize, cval: *mut usize, nc: usize, val: *mut usize) -> bool {
+    var left: usize = 0;
+    if (not sc_cev_prim(toks, n, src_base, pos, coff, clen, cval, nc, (&mut left) as *mut usize)) {
+        return false;
+    }
+    while (true) {
+        let k = sc_code_from(toks, n, *pos);
+        if (k >= n) {
+            break;
+        }
+        let t = sc_tk(toks, k);
+        if (t.tag != selflex.tag_id("star") and t.tag != selflex.tag_id("slash") and t.tag !=
+            selflex.tag_id("percent")) {
+            break;
+        }
+        var rhs: usize = 0;
+        var p2 = k + 1;
+        if (not sc_cev_prim(toks, n, src_base, (&mut p2) as *mut usize, coff, clen, cval, nc, (&mut rhs)
+            as *mut usize)) {
+            return false;
+        }
+        if (t.tag == selflex.tag_id("star")) {
+            left = left * rhs;
+        } else {
+            if (rhs == 0) {
+                return false;
+            }
+            if (t.tag == selflex.tag_id("slash")) {
+                left = left / rhs;
+            } else {
+                left = left % rhs;
+            }
+        }
+        if (left > SC_CE_MAX) {
+            return false;
+        }
+        * pos = p2;
+    }
+    * val = left;
+    return true;
+}
+
+/// expr := mul (('+' | '-') mul)*
+fn sc_cev_expr(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, pos: *mut usize, coff: *mut usize,
+    clen: *mut usize, cval: *mut usize, nc: usize, val: *mut usize) -> bool {
+    var left: usize = 0;
+    if (not sc_cev_mul(toks, n, src_base, pos, coff, clen, cval, nc, (&mut left) as *mut usize)) {
+        return false;
+    }
+    while (true) {
+        let k = sc_code_from(toks, n, *pos);
+        if (k >= n) {
+            break;
+        }
+        let t = sc_tk(toks, k);
+        if (t.tag != selflex.tag_id("plus") and t.tag != selflex.tag_id("minus")) {
+            break;
+        }
+        var rhs: usize = 0;
+        var p2 = k + 1;
+        if (not sc_cev_mul(toks, n, src_base, (&mut p2) as *mut usize, coff, clen, cval, nc, (&mut rhs)
+            as *mut usize)) {
+            return false;
+        }
+        if (t.tag == selflex.tag_id("plus")) {
+            left = left + rhs;
+        } else {
+            if (rhs > left) {
+                return false;
+            }
+            left = left - rhs;
+        }
+        if (left > SC_CE_MAX) {
+            return false;
+        }
+        * pos = p2;
+    }
+    * val = left;
+    return true;
+}
+
+/// 从 `open`（`[` 或 `{`）之后解析「逗号分隔的**常量整数**元素列表」，直到 `close_tag`。
+/// 只有**每个元素都能求值成常量整数**才算成功；返回元素个数（0 = 不合法/空/有元素不是常量），
+/// 闭合符号之后的下标写入 `out_end`。
+fn sc_cev_int_elems(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, open: usize, close_tag:
+    usize, coff: *mut usize, clen: *mut usize, cval: *mut usize, nc: usize, out_end: *mut usize) -> usize {
+    var elems: usize = 0;
+    var j = open + 1;
+    while (true) {
+        var v: usize = 0;
+        var p = j;
+        if (not sc_cev_expr(toks, n, src_base, (&mut p) as *mut usize, coff, clen, cval, nc, (&mut v)
+            as *mut usize)) {
+            return 0;
+        }
+        elems += 1;
+        let sep = sc_code_from(toks, n, p);
+        if (sep >= n) {
+            return 0;
+        }
+        let ts = sc_tk(toks, sep);
+        if (ts.tag == close_tag) {
+            *out_end = sep + 1;
+            return elems;
+        }
+        if (ts.tag != selflex.tag_id("comma")) {
+            return 0;
+        }
+        j = sc_code_from(toks, n, sep + 1);
+        if (j >= n) {
+            return 0;
+        }
+        // 尾随逗号：`[1, 2, 3,]`
+        if (sc_tk(toks, j).tag == close_tag) {
+            *out_end = j + 1;
+            return elems;
+        }
+    }
+    return 0;
+}
+
+/// `[` 是否**开始一个数组字面量**（而不是下标后缀）：前一个代码 token 必须是取值位置的分隔符。
+/// 这条守卫排除了 `m[0][1]`、`a[i][j]` 这类嵌套下标被误当成「字面量 + 下标」。
+fn sc_bracket_starts_value(toks: *mut selflex.Tok, n: usize, at: usize) -> bool {
+    if (at == 0) {
+        return true;
+    }
+    let prev = sc_code_prev(toks, at, 0);
+    let t = sc_tk(toks, prev);
+    if (t.tag == selflex.tag_id("l_brace") or t.tag == selflex.tag_id("semicolon") or t.tag ==
+        selflex.tag_id("comma") or t.tag == selflex.tag_id("l_paren") or t.tag == selflex.tag_id(
+        "l_bracket") or t.tag == selflex.tag_id("eq") or t.tag == selflex.tag_id("kw_return") or t.
+        tag == selflex.tag_id("fat_arrow") or t.tag == selflex.tag_id("colon")) {
+        return true;
+    }
+    return false;
+}
+
+/// `[a, b, c]` / `[N]T{ a, b, c }` → 元素个数（写入 `out_len`）+ 字面量之后的下标（`out_end`）。
+/// 类型位置、形态不完整、元素不是常量整数、或声明长度与元素数不符 → false（沉默）。
+fn sc_arrlit_len(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, at: usize, coff: *mut usize,
+    clen: *mut usize, cval: *mut usize, nc: usize, out_end: *mut usize, out_len: *mut usize) -> bool {
+    let rb_tag = selflex.tag_id("r_bracket");
+    let k = sc_code_from(toks, n, at + 1);
+    let rk = sc_code_from(toks, n, k + 1);
+    if (k < n and rk < n and sc_tk(toks, k).tag == selflex.tag_id("int_lit") and sc_tk(toks, rk)
+        .tag == rb_tag) {
+        // 带类型数组字面量 `[N]T{ … }`：声明长度必须与元素数一致，否则沉默
+        var declared: usize = 0;
+        if (not sc_dec_val(src_base, sc_tk(toks, k), (&mut declared) as *mut usize)) {
+            return false;
+        }
+        let ty = sc_code_from(toks, n, rk + 1);
+        if (ty >= n or sc_tk(toks, ty).tag != selflex.tag_id("ident")) {
+            return false;
+        }
+        let ob = sc_code_from(toks, n, ty + 1);
+        if (ob >= n or sc_tk(toks, ob).tag != selflex.tag_id("l_brace")) {
+            return false;
+        }
+        var end: usize = 0;
+        let cnt = sc_cev_int_elems(toks, n, src_base, ob, selflex.tag_id("r_brace"), coff, clen,
+            cval, nc, (&mut end) as *mut usize);
+        if (cnt == 0 or cnt != declared) {
+            return false;
+        }
+        * out_end = end;
+        * out_len = declared;
+        return true;
+    }
+    var end2: usize = 0;
+    let cnt2 = sc_cev_int_elems(toks, n, src_base, at, rb_tag, coff, clen, cval, nc, (&mut end2)
+        as *mut usize);
+    if (cnt2 == 0) {
+        return false;
+    }
+    * out_end = end2;
+    * out_len = cnt2;
+    return true;
+}
+
+/// `comptime { [1, 2, 3][5] }`：编译期常量下标越界 → E0512，报在数组字面量的 `[`。
+fn sc_scan_comptime_const_index(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var count: usize = 0;
+    if (n == 0) {
+        return 0;
+    }
+    let cap = SC_MAX_CONSTS;
+    var buf_raw = @alloc(cap * 8 * 3) catch |e| {
+        return 0;
+    };
+    let buf = buf_raw as *mut usize;
+    let coff = buf;
+    let clen = buf + cap;
+    let cval = buf + cap * 2;
+    var nc = sc_collect_int_consts(toks, n, src_base, coff, clen, cval, cap);
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag != selflex.tag_id("kw_comptime")) {
+            i += 1;
+            continue;
+        }
+        let b = sc_code_from(toks, n, i + 1);
+        if (b >= n or sc_tk(toks, b).tag != selflex.tag_id("l_brace")) {
+            i += 1;
+            continue;
+        }
+        var d: usize = 1;
+        var e = b + 1;
+        while (e < n and d > 0) {
+            let te = sc_tk(toks, e);
+            if (te.tag == selflex.tag_id("l_brace")) {
+                d += 1;
+            } else if (te.tag == selflex.tag_id("r_brace")) {
+                d -= 1;
+            }
+            e += 1;
+        }
+        let bend = e;
+        // 只看块的**直接层**（`{}` 深度 1）：参考实现对 `if`/`while` 没走到的分支不求值，
+        // 不模拟控制流就只能在直接层判定。
+        var bd: usize = 1;
+        var j = b + 1;
+        while (j < bend) {
+            let tj = sc_tk(toks, j);
+            if (tj.tag == selflex.tag_id("l_brace")) {
+                bd += 1;
+                j += 1;
+                continue;
+            }
+            if (tj.tag == selflex.tag_id("r_brace")) {
+                if (bd > 0) {
+                    bd -= 1;
+                }
+                j += 1;
+                continue;
+            }
+            if (bd != 1) {
+                j += 1;
+                continue;
+            }
+            if (tj.tag == selflex.tag_id("kw_let") or tj.tag == selflex.tag_id("kw_var")) {
+                nc = sc_ct_try_bind(toks, n, src_base, j, coff, clen, cval, nc, cap);
+            }
+            if (tj.tag == selflex.tag_id("l_bracket") and sc_bracket_starts_value(toks, n, j)) {
+                var end: usize = 0;
+                var elems: usize = 0;
+                if (sc_arrlit_len(toks, n, src_base, j, coff, clen, cval, nc, (&mut end) as *mut usize, (
+                    &mut elems) as *mut usize)) {
+                    let lb = sc_code_from(toks, n, end);
+                    if (lb < n and sc_tk(toks, lb).tag == selflex.tag_id("l_bracket")) {
+                        var iv: usize = 0;
+                        var p = lb + 1;
+                        if (sc_cev_expr(toks, n, src_base, (&mut p) as *mut usize, coff, clen,
+                            cval, nc, (&mut iv) as *mut usize)) {
+                            let rb = sc_code_from(toks, n, p);
+                            if (rb < n and sc_tk(toks, rb).tag == selflex.tag_id("r_bracket")
+                                and elems > 0 and iv >= elems) {
+                                let lt = sc_tk(toks, j);
+                                sc_report("E0512", lt.line, lt.col);
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            j += 1;
+        }
+        i = bend;
+    }
+    @free(buf_raw, cap * 8 * 3);
+    return count;
+}
+
+/// `comptime { "…" }`：编译期不支持字符串字面量 → E0512，报在该字面量上。
+/// 只认 comptime 块**直接层**（不在嵌套 `{}`/`()`/`[]` 内）且**是完整表达式**的字面量：
+/// 参考实现对 `if`/`while` 未走到的分支**不报**，模拟不了控制流，故一律沉默。
+fn sc_scan_comptime_strlit(toks: *mut selflex.Tok, n: usize) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag != selflex.tag_id("kw_comptime")) {
+            i += 1;
+            continue;
+        }
+        let b = sc_code_from(toks, n, i + 1);
+        if (b >= n or sc_tk(toks, b).tag != selflex.tag_id("l_brace")) {
+            i += 1;
+            continue;
+        }
+        var bd: usize = 1;
+        var pd: usize = 0;
+        var kd: usize = 0;
+        var j = b + 1;
+        while (j < n and bd > 0) {
+            let tj = sc_tk(toks, j);
+            if (tj.tag == selflex.tag_id("l_brace")) {
+                bd += 1;
+            } else if (tj.tag == selflex.tag_id("r_brace")) {
+                bd -= 1;
+            } else if (tj.tag == selflex.tag_id("l_paren")) {
+                pd += 1;
+            } else if (tj.tag == selflex.tag_id("r_paren")) {
+                if (pd > 0) {
+                    pd -= 1;
+                }
+            } else if (tj.tag == selflex.tag_id("l_bracket")) {
+                kd += 1;
+            } else if (tj.tag == selflex.tag_id("r_bracket")) {
+                if (kd > 0) {
+                    kd -= 1;
+                }
+            } else if (tj.tag == selflex.tag_id("string_lit") and bd == 1 and pd == 0 and kd ==
+                0) {
+                let prev = sc_code_prev(toks, j, b);
+                var okp = false;
+                if (prev == b) {
+                    okp = true;
+                } else if (prev > b) {
+                    let tp = sc_tk(toks, prev);
+                    okp = tp.tag == selflex.tag_id("semicolon") or tp.tag == selflex.tag_id("eq");
+                }
+                let nxt = sc_code_from(toks, n, j + 1);
+                var okn = false;
+                if (nxt < n) {
+                    let tn = sc_tk(toks, nxt);
+                    okn = tn.tag == selflex.tag_id("semicolon") or tn.tag == selflex.tag_id(
+                        "r_brace");
+                }
+                if (okp and okn) {
+                    sc_report("E0512", tj.line, tj.col);
+                    count += 1;
+                }
+            }
+            j += 1;
+        }
+        i = j;
+    }
+    return count;
 }
 
 // ---------------------------------------------------------------------------

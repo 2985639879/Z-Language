@@ -206,7 +206,7 @@ fi
 if "$Z" build selfhost/diag.z -o "$TMP/zdiag" >"$TMP/diagbuild.log" 2>&1; then
     ok "build selfhost/diag.z (Z-written diagnostic scanner)"
     # 覆盖地板：至少 23 个负向文件能报出**与参考一致**的诊断（只增不减）
-    COVERAGE_FLOOR=72
+    COVERAGE_FLOOR=74
     dfail=""
     dcount=0
     dhit=0
@@ -704,6 +704,42 @@ loop" 3; fi
     else
         bad "string values" "see the failing case above"
     fi
+fi
+
+# 26) 枚举载荷：表达式位置构造 / 赋值拷贝 / 从函数返回
+if [ -x "$TMP/zcalc" ]; then
+    e_ok=1
+    run_e() {
+        rm -f "$TMP/e.bin"
+        if ! "$TMP/zcalc" "$TMP/e.bin" "$1" >/dev/null 2>&1; then e_ok=0; return; fi
+        chmod +x "$TMP/e.bin" 2>/dev/null || true
+        "$TMP/e.bin" >/dev/null 2>&1
+        [ "$?" = "$2" ] || { e_ok=0; echo "  enum case want $2"; }
+    }
+    EV='enum Op { add number(i32) } fn ev(o: i32) -> i32 { match o { .add => { return 1; } .number(n) => { return n + 100; } } } '
+    run_e "$EV fn main() -> i32 { return ev(.number(5)); }" 105
+    [ "$e_ok" = "1" ] && run_e "$EV fn main() -> i32 { let o = .number(9); let p = .add; p = o; return ev(p); }" 109
+    [ "$e_ok" = "1" ] && run_e "$EV fn main() -> i32 { let o = .add; o = .number(3); return ev(o); }" 103
+    [ "$e_ok" = "1" ] && run_e "enum Op { add number(i32) } fn ev(o: i32) -> i32 { match o { .number(n) => { return n; } else => { return 0; } } } fn mk() -> i32 { return 7; } fn main() -> i32 { return ev(.number(mk())); }" 7
+    [ "$e_ok" = "1" ] && ok "enum payload: expression position, assignment copy, reassignment, payload from call" || bad "enum payload extras" "see above"
+fi
+
+# 27) write_str([]u8 形参)：只有元素宽度确定的 u8 切片形参才允许
+if [ -x "$TMP/zcalc" ]; then
+    w_ok=1
+    rm -f "$TMP/w.bin"
+    if "$TMP/zcalc" "$TMP/w.bin" 'fn say(x: []u8) -> i32 { write_str(x); return 3; } fn main() -> i32 { let s = "from callee\n"; return say(s); }' >/dev/null 2>&1; then
+        chmod +x "$TMP/w.bin" 2>/dev/null || true
+        w_out=$("$TMP/w.bin" 2>/dev/null); w_rc=$?
+        { [ "$w_out" = "from callee" ] && [ "$w_rc" = "3" ]; } || w_ok=0
+    else
+        w_ok=0
+    fi
+    # []i32 形参必须仍然被拒绝（按字节写出就是错码）
+    if "$TMP/zcalc" "$TMP/w2.bin" 'fn bad(x: []i32) -> i32 { write_str(x); return 0; } fn main() -> i32 { let a = [2]i32{ 1, 2 }; return bad(a[0..]); }' >/dev/null 2>&1; then
+        w_ok=0; echo "  []i32 write_str was accepted (should be rejected)"
+    fi
+    [ "$w_ok" = "1" ] && ok "write_str on []u8 parameter works; []i32 parameter still explicitly rejected" || bad "write_str param" "see above"
 fi
 
 echo

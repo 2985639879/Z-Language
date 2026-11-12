@@ -2757,6 +2757,12 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         var sym_tyl = fe12();
         var sym_arr = fe12();
         var nsym: usize = 0;
+        // ctx 缓冲跨函数复用 → 先清空 `[]u8` 形参标志
+        var zf: usize = 0;
+        while (zf < FE_MAX_SYMS) {
+            *(ctx + FE_CTX_U8SL + zf) = 0;
+            zf += 1;
+        }
         while (not err) {
             ce_skip_ws(src, &mut pos);
             if (ce_peek(src, pos) == 41) {
@@ -2799,7 +2805,17 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                         // `[]T`
                         *((&mut sym_arr[0]) as *mut usize + nsym - 1) = FE_VK_SLICE;
                         pos = rp + 1;
+                        while (pos < @len(src) and (ce_peek(src, pos) == 32 or ce_peek(src, pos)
+                            == 9)) {
+                            pos += 1;
+                        }
+                        let toe = pos;
                         pos = sx_scan_ident(src, pos);
+                        // 记下 `[]u8`：元素宽度 1 字节，`write_str(x)` 可按字节写出。
+                        // 其它元素类型（`[]i32` 等）保持显式拒绝 —— 猜宽度会生成错误代码。
+                        if (pos - toe == 2 and src[toe] == 117 and src[toe + 1] == 56) {
+                            *(ctx + FE_CTX_U8SL + nsym - 1) = 1;
+                        }
                         // 跳过剩余类型文本
                         while (pos < @len(src) and ce_peek(src, pos) != 44 and ce_peek(src, pos)
                             != 41) {
@@ -2836,8 +2852,9 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
             }
         }
         ce_skip_ws(src, &mut pos);
-        // `-> Type`：结构体返回类型用于 sret
+        // `-> Type`：结构体返回类型用于 sret；枚举返回类型走"打包字"（不进 sret）
         var ret_si: usize = usize_max();
+        var ret_ty: usize = usize_max();
         if (kw_at(src, pos, "->") or ce_peek(src, pos) == 45) {
             if (ce_peek(src, pos) == 45) {
                 pos += 1;
@@ -2850,9 +2867,12 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
             let rta2 = sx_scan_ident(src, pos);
             if (rta2 > rto2) {
                 let found2 = fe_ctx_find_struct(ctx, src, rto2, rta2 - rto2);
-                // 枚举返回类型不做 sret（枚举值按 tag 放进 eax 返回）
-                if (found2 != usize_max() and *(ctx + FE_CTX_ENUMS + found2) == 0) {
-                    ret_si = found2;
+                if (found2 != usize_max()) {
+                    ret_ty = found2;
+                    // 枚举返回类型不做 sret（枚举值按打包字（高 32 tag、低 32 payload）返回）
+                    if (*(ctx + FE_CTX_ENUMS + found2) == 0) {
+                        ret_si = found2;
+                    }
                 }
             }
             pos = rto2;
@@ -2867,12 +2887,12 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
             break;
         }
         pos += 1;
-        // 登记到函数表（调用点据此判断"是否结构体返回"）
+        // 登记到函数表（调用点据此判断"结构体返回"还是"枚举返回"）
         let fnn2 = *(ctx + FE_CTX_FN_N);
         if (fnn2 < 8) {
             *(ctx + FE_CTX_FN_O + fnn2) = no;
             * (ctx + FE_CTX_FN_L + fnn2) = nl;
-            * (ctx + FE_CTX_FN_R + fnn2) = ret_si;
+            * (ctx + FE_CTX_FN_R + fnn2) = ret_ty;
             * (ctx + FE_CTX_FN_N) = fnn2 + 1;
         }
         // 记录函数起点
@@ -3405,6 +3425,9 @@ const FE_CTX_LBRKN: usize = 250; // [4] 每层 break 计数
 const FE_CTX_SIZE: usize = 288;
 /// [8] 每个 struct 池条目是否为 enum（1 = enum，0 = struct）
 const FE_CTX_ENUMS: usize = 256;
+/// [12] 每个符号是否是 `[]u8` 切片形参（1 = 是）。只有元素宽度为 1 字节的切片才允许
+/// `write_str` 按字节写出；`[]i32` 等仍显式报错（猜测宽度会生成错误代码）。
+const FE_CTX_U8SL: usize = 264;
 /// VKIND 取值：切片（ptr 在 VBASE 槽、len 在 VBASE+1 槽）
 const FE_VK_SLICE: usize = 254;
 /// VKIND 取值：字符串字面量值（ptr 在 VBASE 槽、len 在 VBASE+1 槽，ptr 指向 .rodata）
@@ -4059,8 +4082,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 let ia9 = sx_scan_ident(src, *pos);
                 let il9 = ia9 - io9;
                 let isym9 = fe_sym_find(so, sl, *ns, src, io9, il9);
-                if (il9 > 0 and isym9 != usize_max() and *(ctx + FE_CTX_VKIND + isym9) ==
-                    FE_VK_STRLIT) {
+                // `write_str(NAME)`：NAME 是字符串值（ptr 槽 + len 槽），或是 `[]u8` 切片形参
+                // （同样 ptr 槽 + len 槽，元素宽度 1 字节）→ write(1, ptr, len)
+                if (il9 > 0 and isym9 != usize_max() and (*(ctx + FE_CTX_VKIND + isym9) ==
+                    FE_VK_STRLIT or (*(ctx + FE_CTX_VKIND + isym9) == FE_VK_SLICE and *(ctx +
+                    FE_CTX_U8SL + isym9) == 1))) {
                     let ps9 = *(ctx + FE_CTX_VBASE + isym9);
                     * pos = ia9;
                     ce_skip_ws(src, pos);
@@ -5446,6 +5472,50 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         }
                         fi3 += 1;
                     }
+                    if (retid != usize_max() and *(ctx + FE_CTX_ENUMS + retid) != 0) {
+                        // 枚举值返回：callee 在 rax 里给打包字（高 32 = tag、低 32 = payload）
+                        // → 拆进变量的两槽（tag 槽 + payload 槽）
+                        let be3 = *(ctx + FE_CTX_SLOT);
+                        * (ctx + FE_CTX_SLOT) = be3 + 2;
+                        if (*ns >= FE_MAX_SYMS) {
+                            *err = true;
+                            return c;
+                        }
+                        * (so + *ns) = vo3;
+                        * (sl + *ns) = vl3;
+                        * (ctx + FE_CTX_VKIND + *ns) = FE_VK_ENUMV;
+                        * (ctx + FE_CTX_VBASE + *ns) = be3;
+                        * (ctx + FE_CTX_ARR + *ns) = 0;
+                        * ns += 1;
+                        * pos = co;
+                        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                            f_np, nf, cs, cto, ctl, nc, ctx);
+                        if (*err) {
+                            return c;
+                        }
+                        * (code + c) = 0x48; // mov rcx,rax
+                        * (code + (c + 1)) = 0x89;
+                        * (code + (c + 2)) = 0xc1;
+                        c += 3;
+                        * (code + c) = 0x48; // shr rcx,32（tag）
+                        * (code + (c + 1)) = 0xc1;
+                        * (code + (c + 2)) = 0xe9;
+                        * (code + (c + 3)) = 32;
+                        c += 4;
+                        * (code + c) = 0x89; // mov [rbp-tag 槽],ecx
+                        * (code + (c + 1)) = 0x4d;
+                        * (code + (c + 2)) = (0 - ((be3 + 1) * 8)) as u8;
+                        c += 3;
+                        * (code + c) = 0x89; // mov [rbp-payload 槽],eax
+                        * (code + (c + 1)) = 0x45;
+                        * (code + (c + 2)) = (0 - ((be3 + 2) * 8)) as u8;
+                        c += 3;
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) == 59) {
+                            *pos += 1;
+                        }
+                        continue;
+                    }
                     if (retid != usize_max()) {
                         let nf3 = *(ctx + FE_CTX_ST_NF + retid);
                         let base3 = *(ctx + FE_CTX_SLOT);
@@ -5654,6 +5724,121 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 }
             }
             * pos = saveev;
+        }
+        // NAME = .variant [(载荷)] ;  （已有枚举值变量：tag 槽与 payload 槽都写）
+        if (not kw_at(src, *pos, "let")) {
+            let saveaa = *pos;
+            let ao0 = *pos;
+            * pos = sx_scan_ident(src, *pos);
+            let al0 = *pos - ao0;
+            if (al0 > 0) {
+                ce_skip_ws(src, pos);
+                let asym0 = fe_sym_find(so, sl, *ns, src, ao0, al0);
+                if (asym0 != usize_max() and *(ctx + FE_CTX_VKIND + asym0) == FE_VK_ENUMV and
+                    ce_peek(src, *pos) == 61) {
+                    *pos += 1;
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) == 46) {
+                        *pos += 1;
+                        ce_skip_ws(src, pos);
+                        let vdo2 = *pos;
+                        let vda2 = sx_scan_ident(src, *pos);
+                        let vid2 = fe_variant_index(ctx, src, vdo2, vda2 - vdo2);
+                        if (vid2 != usize_max()) {
+                            *pos = vda2;
+                            ce_skip_ws(src, pos);
+                            let abase = *(ctx + FE_CTX_VBASE + asym0);
+                            if (ce_peek(src, *pos) == 40) {
+                                *pos += 1;
+                                c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len,
+                                    f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                if (*err) {
+                                    return c;
+                                }
+                                c = cg_store_slot(code, c, abase + 1);
+                                ce_skip_ws(src, pos);
+                                if (ce_peek(src, *pos) == 41) {
+                                    *pos += 1;
+                                } else {
+                                    *err = true;
+                                    return c;
+                                }
+                            } else {
+                                // 无载荷变体：payload 槽清零
+                                *(code + c) = 0xc7; // mov dword [rbp-payload 槽],0
+                                * (code + (c + 1)) = 0x45;
+                                * (code + (c + 2)) = (0 - ((abase + 2) * 8)) as u8;
+                                put32le(code, c + 3, 0);
+                                c += 7;
+                            }
+                            * (code + c) = 0xc7; // mov dword [rbp-tag 槽],变体序号
+                            * (code + (c + 1)) = 0x45;
+                            * (code + (c + 2)) = (0 - ((abase + 1) * 8)) as u8;
+                            put32le(code, c + 3, vid2 as u32);
+                            c += 7;
+                            ce_skip_ws(src, pos);
+                            if (ce_peek(src, *pos) == 59) {
+                                *pos += 1;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            * pos = saveaa;
+        }
+        // NAME = OTHER ;  （两边都是枚举值变量：tag 槽与 payload 槽都拷）
+        if (not kw_at(src, *pos, "let")) {
+            let savecp = *pos;
+            let clo = *pos;
+            * pos = sx_scan_ident(src, *pos);
+            let cll = *pos - clo;
+            if (cll > 0) {
+                ce_skip_ws(src, pos);
+                let clsym = fe_sym_find(so, sl, *ns, src, clo, cll);
+                if (clsym != usize_max() and *(ctx + FE_CTX_VKIND + clsym) == FE_VK_ENUMV and
+                    ce_peek(src, *pos) == 61) {
+                    *pos += 1;
+                    ce_skip_ws(src, pos);
+                    let cro = *pos;
+                    let cra = sx_scan_ident(src, *pos);
+                    let crl = cra - cro;
+                    let crsym = fe_sym_find(so, sl, *ns, src, cro, crl);
+                    var crq = cra;
+                    while (crq < @len(src) and (src[crq] == 32 or src[crq] == 9 or is_line_end(
+                        src[crq]))) {
+                        crq += 1;
+                    }
+                    if (crl > 0 and crsym != usize_max() and *(ctx + FE_CTX_VKIND + crsym) ==
+                        FE_VK_ENUMV and (crq >= @len(src) or src[crq] == 59)) {
+                        let lb2 = *(ctx + FE_CTX_VBASE + clsym);
+                        let rb2 = *(ctx + FE_CTX_VBASE + crsym);
+                        * (code + c) = 0x8b; // mov eax,[rbp-源 tag 槽]
+                        * (code + (c + 1)) = 0x45;
+                        * (code + (c + 2)) = (0 - ((rb2 + 1) * 8)) as u8;
+                        c += 3;
+                        * (code + c) = 0x89; // mov [rbp-目标 tag 槽],eax
+                        * (code + (c + 1)) = 0x45;
+                        * (code + (c + 2)) = (0 - ((lb2 + 1) * 8)) as u8;
+                        c += 3;
+                        * (code + c) = 0x8b; // mov eax,[rbp-源 payload 槽]
+                        * (code + (c + 1)) = 0x45;
+                        * (code + (c + 2)) = (0 - ((rb2 + 2) * 8)) as u8;
+                        c += 3;
+                        * (code + c) = 0x89; // mov [rbp-目标 payload 槽],eax
+                        * (code + (c + 1)) = 0x45;
+                        * (code + (c + 2)) = (0 - ((lb2 + 2) * 8)) as u8;
+                        c += 3;
+                        * pos = crq;
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) == 59) {
+                            *pos += 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+            * pos = savecp;
         }
         // let NAME = expr ;   /   NAME = expr ;
         var is_let = false;
@@ -5958,6 +6143,39 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             return c0;
         }
         * pos = dv_a;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 40) {
+            // 带载荷的枚举值构造 `.variant(载荷)`：载荷求值结果留在 eax，随即打包成跨函数
+            // 传递的形态（高 32 = tag、低 32 = payload）放进 rax。不额外占栈槽。
+            *pos += 1;
+            var c = fe_expr(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
+                cs, cto, ctl, nc, ctx);
+            if (*err) {
+                return c;
+            }
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 41) {
+                *pos += 1;
+            } else {
+                *err = true;
+                return c;
+            }
+            * (code + c) = 0x89; // mov eax,eax（零扩展：清掉高 32 位）
+            * (code + (c + 1)) = 0xc0;
+            c += 2;
+            * (code + c) = 0xb9; // mov ecx, tag
+            put32le(code, c + 1, dfi as u32);
+            c += 5;
+            * (code + c) = 0x48; // shl rcx,32（tag → 高 32 位）
+            * (code + (c + 1)) = 0xc1;
+            * (code + (c + 2)) = 0xe1;
+            * (code + (c + 3)) = 32;
+            c += 4;
+            * (code + c) = 0x48; // or rax,rcx（payload 在低 32 位）
+            * (code + (c + 1)) = 0x09;
+            * (code + (c + 2)) = 0xc8;
+            return c + 3;
+        }
         * (code + c0) = 0xb8;
         put32le(code, c0 + 1, dfi as u32);
         return c0 + 5;
@@ -6093,6 +6311,74 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                             *pos += 1;
                         }
                         nargs += 2;
+                        continue;
+                    }
+                }
+                // 内联枚举值实参 `.variant(载荷)`：载荷求值结果留在 eax，随即打包成 64 位字
+                // （高 32 = tag、低 32 = payload）放进实参寄存器 reg[nargs]。
+                if (ce_peek(src, *pos) == 46 and nargs < 3) {
+                    let vq = *pos + 1;
+                    var vq2 = vq;
+                    while (vq2 < @len(src) and (src[vq2] == 32 or src[vq2] == 9 or is_line_end(
+                        src[vq2]))) {
+                        vq2 += 1;
+                    }
+                    let vo2 = vq2;
+                    let va2 = sx_scan_ident(src, vq2);
+                    let vi2 = fe_variant_index(ctx, src, vo2, va2 - vo2);
+                    if (va2 > vo2 and vi2 != usize_max()) {
+                        *pos = va2;
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) == 40) {
+                            *pos += 1;
+                            c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len,
+                                f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                            if (*err) {
+                                return c;
+                            }
+                            ce_skip_ws(src, pos);
+                            if (ce_peek(src, *pos) == 41) {
+                                *pos += 1;
+                            } else {
+                                *err = true;
+                                return c;
+                            }
+                        } else {
+                            // 无载荷变体：payload = 0
+                            *(code + c) = 0x31; // xor eax,eax
+                            * (code + (c + 1)) = 0xc0;
+                            c += 2;
+                        }
+                        * (code + c) = 0x89; // mov eax,eax（零扩展：清掉高 32 位）
+                        * (code + (c + 1)) = 0xc0;
+                        c += 2;
+                        * (code + c) = 0xb9; // mov ecx, tag
+                        put32le(code, c + 1, vi2 as u32);
+                        c += 5;
+                        * (code + c) = 0x48; // shl rcx,32（tag → 高 32 位）
+                        * (code + (c + 1)) = 0xc1;
+                        * (code + (c + 2)) = 0xe1;
+                        * (code + (c + 3)) = 32;
+                        c += 4;
+                        * (code + c) = 0x48; // or rax,rcx（payload 在低 32 位）
+                        * (code + (c + 1)) = 0x09;
+                        * (code + (c + 2)) = 0xc8;
+                        c += 3;
+                        * (code + c) = 0x48; // mov reg[nargs],rax
+                        * (code + (c + 1)) = 0x89;
+                        if (nargs == 0) {
+                            *(code + (c + 2)) = 0xc7; // rdi
+                        } else if (nargs == 1) {
+                            *(code + (c + 2)) = 0xc6; // rsi
+                        } else {
+                            *(code + (c + 2)) = 0xc2; // rdx
+                        }
+                        c += 3;
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) == 44) {
+                            *pos += 1;
+                        }
+                        nargs += 1;
                         continue;
                     }
                 }
