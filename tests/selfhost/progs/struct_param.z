@@ -1,0 +1,16 @@
+module main;
+
+// 参考实现版：结构体按值传参（sum(P{3,4}) = 7），用于与 Z 后端交叉验证。
+struct P {
+    x: i32
+    y: i32
+}
+
+fn sum(p: P) -> i32 {
+    return p.x + p.y;
+}
+
+fn main() -> i32 {
+    var q: P = P { x: 3, y: 4 };
+    return sum(q);
+}

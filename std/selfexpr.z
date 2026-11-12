@@ -2731,6 +2731,8 @@ pub fn compile_fn_exit(out_path: str, src: str) -> usize {
         // 形参名
         var sym_off = fe12();
         var sym_len = fe12();
+        var sym_tyo = fe12();
+        var sym_tyl = fe12();
         var nsym: usize = 0;
         while (not err) {
             ce_skip_ws(src, &mut pos);
@@ -2752,10 +2754,25 @@ pub fn compile_fn_exit(out_path: str, src: str) -> usize {
             * ((&mut sym_off[0]) as *mut usize + nsym) = po;
             * ((&mut sym_len[0]) as *mut usize + nsym) = pl2;
             nsym += 1;
-            // 跳过 `: Type`
+            // 记录形参类型名（供结构体按值传参使用），并跳过类型
+            * ((&mut sym_tyo[0]) as *mut usize + nsym - 1) = 0;
+            * ((&mut sym_tyl[0]) as *mut usize + nsym - 1) = 0;
             ce_skip_ws(src, &mut pos);
             if (ce_peek(src, pos) == 58) {
                 pos += 1;
+                ce_skip_ws(src, &mut pos);
+                // 跳过 `mut`
+                if (kw_at(src, pos, "mut")) {
+                    pos += 3;
+                    ce_skip_ws(src, &mut pos);
+                }
+                let tyo = pos;
+                let tya = sx_scan_ident(src, pos);
+                if (tya > tyo) {
+                    *((&mut sym_tyo[0]) as *mut usize + nsym - 1) = tyo;
+                    * ((&mut sym_tyl[0]) as *mut usize + nsym - 1) = tya - tyo;
+                }
+                pos = tyo;
                 while (pos < @len(src) and ce_peek(src, pos) != 44 and ce_peek(src, pos) != 41) {
                     pos += 1;
                 }
@@ -2805,32 +2822,57 @@ pub fn compile_fn_exit(out_path: str, src: str) -> usize {
         * (code + (c + 2)) = 0xec;
         * (code + (c + 3)) = 0x80;
         c += 4;
-        // 形参入槽：rdi/rsi/rdx → [rbp-8(k+1)]
-        var k2: usize = 0;
-        while (k2 < nsym and k2 < 3) {
-            let disp: u8 = (0 - ((k2 + 1) * 8)) as u8;
-            if (k2 == 0) {
-                *(code + c) = 0x89;
-                * (code + (c + 1)) = 0x7d;
-            } else if (k2 == 1) {
-                *(code + c) = 0x89;
-                * (code + (c + 1)) = 0x75;
-            } else {
-                *(code + c) = 0x89;
-                * (code + (c + 1)) = 0x55;
-            }
-            * (code + (c + 2)) = disp;
-            c += 3;
-            k2 += 1;
-        }
-        // 形参在符号表里：标量，槽号 = 形参序号
+        // 形参入槽：标量直接 spill；结构体形参寄存器里是地址，按 [reg-8k] 拷进本地槽
+        * (ctx + FE_CTX_SLOT) = 0;
         var pidx: usize = 0;
         while (pidx < nsym) {
-            *(ctx + FE_CTX_VKIND + pidx) = usize_max();
-            * (ctx + FE_CTX_VBASE + pidx) = pidx;
+            let tyo2 = *((&mut sym_tyo[0]) as *mut usize + pidx);
+            let tyl2 = *((&mut sym_tyl[0]) as *mut usize + pidx);
+            let psi = fe_ctx_find_struct(ctx, src, tyo2, tyl2);
+            let base = *(ctx + FE_CTX_SLOT);
+            if (psi != usize_max()) {
+                let nfp = *(ctx + FE_CTX_ST_NF + psi);
+                * (ctx + FE_CTX_SLOT) = base + nfp;
+                * (ctx + FE_CTX_VKIND + pidx) = psi;
+                * (ctx + FE_CTX_VBASE + pidx) = base;
+                var fk2: usize = 0;
+                while (fk2 < nfp) {
+                    *(code + c) = 0x8b; // mov eax, [reg - 8*fk2]
+                    if (pidx == 0) {
+                        *(code + (c + 1)) = 0x47;
+                    } else if (pidx == 1) {
+                        *(code + (c + 1)) = 0x46;
+                    } else {
+                        *(code + (c + 1)) = 0x42;
+                    }
+                    * (code + (c + 2)) = (0 - (fk2 * 8)) as u8;
+                    c += 3;
+                    * (code + c) = 0x89; // mov [rbp-8*(base+fk2+1)], eax
+                    * (code + (c + 1)) = 0x45;
+                    * (code + (c + 2)) = (0 - ((base + fk2 + 1) * 8)) as u8;
+                    c += 3;
+                    fk2 += 1;
+                }
+            } else {
+                *(ctx + FE_CTX_SLOT) = base + 1;
+                * (ctx + FE_CTX_VKIND + pidx) = usize_max();
+                * (ctx + FE_CTX_VBASE + pidx) = base;
+                let disp: u8 = (0 - ((base + 1) * 8)) as u8;
+                if (pidx == 0) {
+                    *(code + c) = 0x89;
+                    * (code + (c + 1)) = 0x7d;
+                } else if (pidx == 1) {
+                    *(code + c) = 0x89;
+                    * (code + (c + 1)) = 0x75;
+                } else {
+                    *(code + c) = 0x89;
+                    * (code + (c + 1)) = 0x55;
+                }
+                * (code + (c + 2)) = disp;
+                c += 3;
+            }
             pidx += 1;
         }
-        * (ctx + FE_CTX_SLOT) = nsym;
         // 函数体
         var done = fe1();
         let pdone = (&mut done[0]) as *mut usize;
@@ -3161,6 +3203,15 @@ const FE_CTX_SLOT: usize = 184;
 const FE_CTX_SIZE: usize = 192;
 const FE_MAX_STRUCTS: usize = 8;
 const FE_MAX_FIELDS: usize = 8;
+
+/// 当前位置是否是一个标识符的开头。
+fn sc_tk_start(src: str, pos: usize) -> bool {
+    if (pos >= @len(src)) {
+        return false;
+    }
+    let ch = src[pos];
+    return (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or ch == 95;
+}
 
 fn fe_ctx_find_struct(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
     var i: usize = 0;
@@ -4133,27 +4184,61 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     *pos += 1;
                     continue;
                 }
-                c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
-                    cs, cto, ctl, nc, ctx);
-                if (*err) {
-                    return c;
+                // 结构体变量实参：传地址（callee 按值拷进自己的槽）
+                var passed_struct = false;
+                if (sc_tk_start(src, *pos)) {
+                    let ao = *pos;
+                    let aa = sx_scan_ident(src, ao);
+                    let al = aa - ao;
+                    let asym = fe_sym_find(so, sl, *ns, src, ao, al);
+                    if (asym != usize_max() and *(ctx + FE_CTX_VKIND + asym) != usize_max() and
+                        nargs < 3) {
+                        var aq = aa;
+                        while (aq < @len(src) and (src[aq] == 32 or src[aq] == 9 or is_line_end(
+                            src[aq]))) {
+                            aq += 1;
+                        }
+                        if (aq >= @len(src) or (src[aq] != 46 and src[aq] != 91)) {
+                            let vbase2 = *(ctx + FE_CTX_VBASE + asym);
+                            * (code + c) = 0x48;
+                            * (code + (c + 1)) = 0x8d;
+                            if (nargs == 0) {
+                                *(code + (c + 2)) = 0x7d;
+                            } else if (nargs == 1) {
+                                *(code + (c + 2)) = 0x75;
+                            } else {
+                                *(code + (c + 2)) = 0x55;
+                            }
+                            * (code + (c + 3)) = (0 - ((vbase2 + 1) * 8)) as u8;
+                            c += 4;
+                            * pos = aa;
+                            passed_struct = true;
+                        }
+                    }
                 }
-                if (nargs >= 3) {
-                    *err = true;
-                    return c;
+                if (not passed_struct) {
+                    c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                        nf, cs, cto, ctl, nc, ctx);
+                    if (*err) {
+                        return c;
+                    }
+                    if (nargs >= 3) {
+                        *err = true;
+                        return c;
+                    }
+                    // 结果 eax → rdi/rsi/rdx
+                    if (nargs == 0) {
+                        *(code + c) = 0x89;
+                        * (code + (c + 1)) = 0xc7;
+                    } else if (nargs == 1) {
+                        *(code + c) = 0x89;
+                        * (code + (c + 1)) = 0xc6;
+                    } else {
+                        *(code + c) = 0x89;
+                        * (code + (c + 1)) = 0xc2;
+                    }
+                    c += 2;
                 }
-                // 结果 eax → rdi/rsi/rdx
-                if (nargs == 0) {
-                    *(code + c) = 0x89;
-                    * (code + (c + 1)) = 0xc7;
-                } else if (nargs == 1) {
-                    *(code + c) = 0x89;
-                    * (code + (c + 1)) = 0xc6;
-                } else {
-                    *(code + c) = 0x89;
-                    * (code + (c + 1)) = 0xc2;
-                }
-                c += 2;
                 nargs += 1;
             }
             if (*nc >= FE_MAX_CALLS) {
