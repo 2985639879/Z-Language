@@ -565,6 +565,17 @@ if [ -x "$TMP/zcalc" ]; then
     fi
 fi
 
+# 21) PE/COFF 写出器（Windows x64）：**结构验证**（本仓库没有 Windows 主机，未做运行验证）
+if [ -x "$TMP/zcalc" ]; then
+    if "$TMP/zcalc" "$TMP/pe-test.exe" 'fn main() -> i32 { return 42; }' >/dev/null 2>&1 &&
+       [ -s "$TMP/pe-test.exe" ] &&
+       python3 tests/selfhost/pe_check.py "$TMP/pe-test.exe" >/dev/null 2>&1; then
+        ok "PE/COFF writer: PE32+ x64 headers + .text/.rdata + kernel32!ExitProcess import verified structurally (NOT executed)"
+    else
+        bad "PE/COFF writer" "structure check failed"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

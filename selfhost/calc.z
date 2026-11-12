@@ -68,7 +68,17 @@ fn main() -> i32 {
         fi2 += 1;
     }
     var n: usize = 0;
-    if (has_fn) {
+    // 输出路径以 `.exe` 结尾 → PE（Windows）模式
+    var is_pe = false;
+    if (@len(out) >= 4) {
+        if (out[@len(out) - 4] == 46 and out[@len(out) - 3] == 101 and out[@len(out) - 2] == 120 and
+            out[@len(out) - 1] == 101) {
+            is_pe = true;
+        }
+    }
+    if (is_pe) {
+        n = selfexpr.compile_pe_exit(out, src);
+    } else if (has_fn) {
         n = selfexpr.compile_fn_exit(out, src);
     }
     if (n == 0 and has_struct) {
