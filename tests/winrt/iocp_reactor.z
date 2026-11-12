@@ -1,0 +1,158 @@
+#![unsafe]
+
+//! IOCP 反应堆编译夹具 #1：真端口 + 真投递 + 真派发（**只交叉编译，不执行**）。
+//!
+//! ```text
+//! ./z build tests/winrt/iocp_reactor.z -o /tmp/iocp_reactor.exe --target x86_64-windows-gnu
+//! ```
+//!
+//! 本文件同时承担「平台绑定」的职责：`std/iocp.z` 只声明 Win32/WinSock 的**签名表**
+//! [`iocp.WinApi`]（原因见该文件头：`z test std` 会把每个 std/*.z 在 Linux 主机上链接，
+//! 里面出现 `extern fn CreateIoCompletionPort` 会直接 undefined symbol），真符号由这里
+//! 的 `extern fn` 注入：先取 `iocp.iocp_winapi_stub()` 再逐字段改写成真符号。
+//!
+//! 在 Windows 上的语义是：建一个 4 worker 的完成端口，登记 handler，
+//! 用 `PostQueuedCompletionStatus` 投递 8 个回调项，取够 8 个后 `stop` + `close`。
+//! 仓库里没有 Windows 机器，所以「跑起来对不对」从未被验证——只验证它能编成 PE32+
+//! 并且导入表里确实有 kernel32 的 IOCP 三件套与 WS2_32 的重叠 I/O 入口。
+
+import std.iocp;
+import std.io;
+
+// ---------------------------------------------------------------------------
+// 平台绑定：Win32 / WinSock extern 声明（符号名与 MinGW 头文件一致）
+// 链接行由 compiler/src/pipeline.zig 的 windows 分支提供：
+//   -lkernel32 -lws2_32 -luser32 -lgdi32 -lbcrypt   （**没有** -lmswsock）
+// ---------------------------------------------------------------------------
+
+extern fn CreateIoCompletionPort(handle: *mut u8, existing: *mut u8, key: usize, threads: u32) -> *mut u8;
+
+extern fn GetQueuedCompletionStatus(port: *mut u8, bytes: *mut u32, key: *mut usize, ov: *mut *mut u8,
+    ms: u32) -> i32;
+
+extern fn PostQueuedCompletionStatus(port: *mut u8, bytes: u32, key: usize, ov: *mut u8) -> i32;
+
+extern fn CloseHandle(h: *mut u8) -> i32;
+
+extern fn GetLastError() -> u32;
+
+extern fn GetModuleHandleA(name: str) -> *mut u8;
+
+extern fn LoadLibraryA(name: str) -> *mut u8;
+
+extern fn GetProcAddress(mod: *mut u8, name: str) -> *mut u8;
+
+extern fn CreateThread(attrs: *mut u8, stack: usize, start: fn (*mut u8) -> u32, arg: *mut u8,
+    flags: u32, id: *mut u32) -> *mut u8;
+
+extern fn WSAStartup(version: u16, data: *mut u8) -> i32;
+
+extern fn WSACleanup() -> i32;
+
+extern fn socket(af: i32, kind: i32, proto: i32) -> usize;
+
+extern fn closesocket(s: usize) -> i32;
+
+extern fn listen(s: usize, backlog: i32) -> i32;
+
+extern fn accept(s: usize, addr: *mut u8, len: *mut i32) -> usize;
+
+extern fn WSARecv(s: usize, bufs: *mut u8, count: u32, got: *mut u32, flags: *mut u32, ov: *mut u8,
+    routine: *mut u8) -> i32;
+
+extern fn WSASend(s: usize, bufs: *mut u8, count: u32, sent: *mut u32, flags: u32, ov: *mut u8,
+    routine: *mut u8) -> i32;
+
+extern fn WSAGetLastError() -> i32;
+
+/// 把 `std.iocp` 的签名表接上真 Windows 符号。
+///
+/// 逐个字段赋值是必须的：Z 不支持 `Type { ... }` 的跨模块字面量构造
+/// （`iocp.WinApi { ... }` 会被解析成「语句结束」，已实测），所以从全 stub 表起步。
+fn win32_api() -> iocp.WinApi {
+    var api = iocp.iocp_winapi_stub();
+    api.create_port = CreateIoCompletionPort;
+    api.get_queued = GetQueuedCompletionStatus;
+    api.post_queued = PostQueuedCompletionStatus;
+    api.close_handle = CloseHandle;
+    api.last_error = GetLastError;
+    api.get_module = GetModuleHandleA;
+    api.load_library = LoadLibraryA;
+    api.get_proc = GetProcAddress;
+    api.create_thread = CreateThread;
+    api.wsa_start = WSAStartup;
+    api.wsa_stop = WSACleanup;
+    api.sock_new = socket;
+    api.sock_close = closesocket;
+    api.sock_listen = listen;
+    api.sock_accept = accept;
+    api.recv = WSARecv;
+    api.send = WSASend;
+    api.sock_error = WSAGetLastError;
+    return api;
+}
+
+/// 完成回调：按操作码打点（跨线程回调的典型形态）。
+fn on_completion(key: usize, bytes: u32, err: u32) -> void {
+    let op = iocp.iocp_key_op(key);
+    if (op == iocp.OP_POST) {
+        io.println("post completion");
+    } else if (op == iocp.OP_RECV) {
+        io.println("recv completion");
+    } else if (op == iocp.OP_ACCEPT) {
+        io.println("accept completion");
+    } else {
+        io.println("other completion");
+    }
+    if (bytes == 0xFFFFFFFF and err == 0xFFFFFFFF) {
+        io.println("unreachable");
+    }
+    return;
+}
+
+fn main() -> i32 {
+    let api = win32_api();
+    var reactor = iocp.iocp_reactor_new(api, 4);
+    if (not reactor.valid()) {
+        io.println("CreateIoCompletionPort failed");
+        return 2;
+    }
+    let wsa = reactor.wsa_startup();
+    if (wsa != 0) {
+        io.println("WSAStartup failed");
+        reactor.close();
+        return 1;
+    }
+    reactor.set_handler(on_completion);
+    var i: usize = 0;
+    while (i < 8) {
+        if (not reactor.post_callback(i)) {
+            io.println("PostQueuedCompletionStatus failed");
+            let rc = reactor.wsa_cleanup();
+            if (rc != 0) {
+                io.println("WSACleanup failed");
+            }
+            reactor.close();
+            return 3;
+        }
+        i += 1;
+    }
+    // 取够 8 个完成项就退出（真机上这就是 worker 循环；`max_completions` 只给测试用）
+    let n = reactor.run(iocp.INFINITE, 8);
+    reactor.stop();
+    let clean = reactor.wsa_cleanup();
+    if (clean != 0) {
+        io.println("WSACleanup failed");
+    }
+    let posts = reactor.total_posts();
+    if (posts < 8) {
+        reactor.close();
+        return 5;
+    }
+    reactor.close();
+    io.println("iocp reactor drained completions");
+    if (n < 8) {
+        return 4;
+    }
+    return 0;
+}

@@ -1,0 +1,184 @@
+#![unsafe]
+
+//! IOCP 反应堆编译夹具 #2：accept / 重叠收发入口（**只交叉编译，不执行**）。
+//!
+//! ```text
+//! ./z build tests/winrt/iocp_accept.z -o /tmp/iocp_accept.exe --target x86_64-windows-gnu
+//! ```
+//!
+//! 这个夹具把「接受连接」的两条路径都编一遍，并让 PE 导入表里出现
+//! `accept`（WS2_32，回退路径）与 `WSARecv`/`WSASend`（WS2_32，重叠 I/O），
+//! 以及 `LoadLibraryA`/`GetProcAddress`（`mswsock!AcceptEx` 的运行时解析）：
+//!
+//! 1. `submit_accept`：`AcceptEx` 运行时解析路径（当前链接行没有 `-lmswsock`，
+//!    解析不到时返回 -1，并计入 `errors`）；
+//! 2. `submit_accept_blocking`：阻塞 `accept()` + `PostQueuedCompletionStatus`
+//!    桥接的**单线程回退**路径（文档化兜底，真机上这条能跑）。
+//!
+//! 夹具里没有 `bind`/`setsockopt`：地址准备由调用方做，`std.iocp` 只负责把已有
+//! socket 挂到端口上并提交重叠操作。所以下面用的是占位 SOCKET（`INVALID_SOCKET`），
+//! 在真机上这些提交会失败——**这正是「没在 Windows 上跑过」的证据，不是可用示例**。
+
+import std.iocp;
+import std.io;
+
+// ---------------------------------------------------------------------------
+// 平台绑定：Win32 / WinSock extern 声明（同 iocp_reactor.z；每个夹具各自声明，
+// 因为 Z 的 import 只支持 std.* 与 z.pkg 里的包，不能 import 同目录夹具）
+// ---------------------------------------------------------------------------
+
+extern fn CreateIoCompletionPort(handle: *mut u8, existing: *mut u8, key: usize, threads: u32) -> *mut u8;
+
+extern fn GetQueuedCompletionStatus(port: *mut u8, bytes: *mut u32, key: *mut usize, ov: *mut *mut u8,
+    ms: u32) -> i32;
+
+extern fn PostQueuedCompletionStatus(port: *mut u8, bytes: u32, key: usize, ov: *mut u8) -> i32;
+
+extern fn CloseHandle(h: *mut u8) -> i32;
+
+extern fn GetLastError() -> u32;
+
+extern fn GetModuleHandleA(name: str) -> *mut u8;
+
+extern fn LoadLibraryA(name: str) -> *mut u8;
+
+extern fn GetProcAddress(mod: *mut u8, name: str) -> *mut u8;
+
+extern fn CreateThread(attrs: *mut u8, stack: usize, start: fn (*mut u8) -> u32, arg: *mut u8,
+    flags: u32, id: *mut u32) -> *mut u8;
+
+extern fn WSAStartup(version: u16, data: *mut u8) -> i32;
+
+extern fn WSACleanup() -> i32;
+
+extern fn socket(af: i32, kind: i32, proto: i32) -> usize;
+
+extern fn closesocket(s: usize) -> i32;
+
+extern fn listen(s: usize, backlog: i32) -> i32;
+
+extern fn accept(s: usize, addr: *mut u8, len: *mut i32) -> usize;
+
+extern fn WSARecv(s: usize, bufs: *mut u8, count: u32, got: *mut u32, flags: *mut u32, ov: *mut u8,
+    routine: *mut u8) -> i32;
+
+extern fn WSASend(s: usize, bufs: *mut u8, count: u32, sent: *mut u32, flags: u32, ov: *mut u8,
+    routine: *mut u8) -> i32;
+
+extern fn WSAGetLastError() -> i32;
+
+/// 把 `std.iocp` 的签名表接上真 Windows 符号（同 iocp_reactor.z）。
+fn win32_api() -> iocp.WinApi {
+    var api = iocp.iocp_winapi_stub();
+    api.create_port = CreateIoCompletionPort;
+    api.get_queued = GetQueuedCompletionStatus;
+    api.post_queued = PostQueuedCompletionStatus;
+    api.close_handle = CloseHandle;
+    api.last_error = GetLastError;
+    api.get_module = GetModuleHandleA;
+    api.load_library = LoadLibraryA;
+    api.get_proc = GetProcAddress;
+    api.create_thread = CreateThread;
+    api.wsa_start = WSAStartup;
+    api.wsa_stop = WSACleanup;
+    api.sock_new = socket;
+    api.sock_close = closesocket;
+    api.sock_listen = listen;
+    api.sock_accept = accept;
+    api.recv = WSARecv;
+    api.send = WSASend;
+    api.sock_error = WSAGetLastError;
+    return api;
+}
+
+/// 完成回调：按操作码打点。
+fn on_completion(key: usize, bytes: u32, err: u32) -> void {
+    let op = iocp.iocp_key_op(key);
+    if (op == iocp.OP_ACCEPT) {
+        io.println("accept completion");
+    } else if (op == iocp.OP_RECV) {
+        io.println("recv completion");
+    } else if (op == iocp.OP_SEND) {
+        io.println("send completion");
+    } else if (op == iocp.OP_STOP) {
+        io.println("stop completion");
+    } else {
+        io.println("post completion");
+    }
+    if (bytes == 0xFFFFFFFF and err == 0xFFFFFFFF) {
+        io.println("unreachable");
+    }
+    return;
+}
+
+fn main() -> i32 {
+    var reactor = iocp.iocp_reactor_new(win32_api(), 1);
+    if (not reactor.valid()) {
+        io.println("CreateIoCompletionPort failed");
+        return 2;
+    }
+    let wsa = reactor.wsa_startup();
+    if (wsa != 0) {
+        io.println("WSAStartup failed");
+        reactor.close();
+        return 1;
+    }
+    reactor.set_handler(on_completion);
+    // 占位 SOCKET：本仓库的 std.iocp 不含地址层（bind 由调用方负责）
+    let listen_sock = iocp.iocp_invalid_socket();
+    var ov_accept = iocp.iocp_overlapped_new();
+    var ov_recv = iocp.iocp_overlapped_new();
+    var ov_send = iocp.iocp_overlapped_new();
+    // 1 KiB 收发 / AcceptEx 地址缓冲
+    let buf = @alloc(1024) catch |e| {
+        reactor.close();
+        return 4;
+    };
+    defer @free(buf, 1024);
+    let buf_ptr = buf as *mut u8;
+    // 1) AcceptEx 路径（mswsock 运行时解析；当前链接行解析不到 → -1）
+    let rc_ex = reactor.submit_accept(listen_sock, iocp.iocp_invalid_socket(), buf_ptr, 1024, &mut ov_accept,
+        1,);
+    if (rc_ex >= 0) {
+        io.println("AcceptEx submitted");
+    } else if (reactor.accept_ex_available()) {
+        io.println("AcceptEx available but submit failed");
+    } else {
+        io.println("AcceptEx unavailable, use blocking fallback");
+    }
+    // 2) 回退路径：阻塞 accept + PostQueuedCompletionStatus 桥接
+    let client = reactor.submit_accept_blocking(listen_sock, 2);
+    if (client != iocp.iocp_invalid_socket()) {
+        // 3) 重叠收发入口
+        let rc_r = reactor.submit_recv(client, buf_ptr, 512, &mut ov_recv, 3);
+        let rc_s = reactor.submit_send(client, buf_ptr, 4, &mut ov_send, 4);
+        if (rc_r < 0 or rc_s < 0) {
+            io.println("overlapped submit failed");
+        }
+    }
+    // 4) TCP socket + listen 便利方法（真机上必须先 bind，这里只验证链接）
+    let srv = reactor.new_tcp_socket();
+    if (srv != iocp.iocp_invalid_socket()) {
+        let ok = reactor.listen(srv, 16);
+        if (not ok) {
+            io.println("listen failed (expected: no bind)");
+        }
+        let closed = reactor.close_socket(srv);
+        if (not closed) {
+            io.println("closesocket failed");
+        }
+    }
+    // 5) 单线程 worker 循环 + 干净关闭握手
+    let drained = reactor.run(1000, 1);
+    reactor.stop();
+    let clean = reactor.wsa_cleanup();
+    if (clean != 0) {
+        io.println("WSACleanup failed");
+    }
+    reactor.close();
+    io.println("iocp accept fixture done");
+    if (drained < 0) {
+        return 3;
+    }
+    return 0;
+}

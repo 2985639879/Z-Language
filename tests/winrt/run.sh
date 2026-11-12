@@ -6,7 +6,12 @@
 # 判据：
 #   1) tests/cases/*.z 与 examples/*.z **全部**能交叉编译成 x86_64-windows-gnu 可执行文件；
 #   2) GUI 示例的 PE 导入 USER32/GDI32（窗口 + GDI 后端真的接上了）；
-#   3) TLS/HTTPS 客户端示例的 PE 导入 WS2_32（WinSock）与 bcrypt（系统 CSPRNG）。
+#   3) TLS/HTTPS 客户端示例的 PE 导入 WS2_32（WinSock）与 bcrypt（系统 CSPRNG）；
+#   4) `std/iocp.z`（Windows IOCP 反应堆）的夹具能交叉编译，且 PE 导入 kernel32 的
+#      IOCP 三件套（CreateIoCompletionPort / GetQueuedCompletionStatus /
+#      PostQueuedCompletionStatus）与 WS2_32 的重叠 I/O 入口（WSARecv / WSASend / accept）。
+#      **注意**：这一条只证明「编得过、连得上真 API」，不证明能在 Windows 上跑通
+#      （仓库没有 Windows 机器；见 std/iocp.z 文件头的「平台边界」）。
 set -u
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd) || exit 2
 cd "$ROOT" || exit 2
@@ -87,6 +92,31 @@ if [ "$srv_ok" -eq 1 ]; then
         ok "server imports WS2_32 winSock listen/accept"
     else
         bad "server WinSock imports" "$(grep -E '^(DLL|API (listen|accept|bind))' "$TMP/srv_imports.txt" | head -6)"
+    fi
+fi
+
+# 6) IOCP 反应堆（std/iocp.z）：真完成端口 + 真重叠 I/O 入口，只验证交叉编译与导入表
+iocp_ok=1
+for f in tests/winrt/iocp_reactor.z tests/winrt/iocp_accept.z; do
+    base=$(basename "$f" .z)
+    if ! "$Z" build "$f" -o "$TMP/$base.exe" --target x86_64-windows-gnu >"$TMP/iocp.log" 2>&1; then
+        iocp_ok=0
+        bad "IOCP fixture cross-compile: $f" "$(tail -5 "$TMP/iocp.log")"
+    fi
+done
+if [ "$iocp_ok" -eq 1 ]; then
+    ok "IOCP reactor fixtures cross-compile to x86_64-windows-gnu"
+    python3 tests/wingui/pe_imports.py "$TMP/iocp_reactor.exe" >"$TMP/iocp_imports.txt" 2>/dev/null || true
+    python3 tests/wingui/pe_imports.py "$TMP/iocp_accept.exe" >>"$TMP/iocp_imports.txt" 2>/dev/null || true
+    if grep -qx "API CreateIoCompletionPort" "$TMP/iocp_imports.txt" \
+       && grep -qx "API GetQueuedCompletionStatus" "$TMP/iocp_imports.txt" \
+       && grep -qx "API PostQueuedCompletionStatus" "$TMP/iocp_imports.txt" \
+       && grep -qx "API WSARecv" "$TMP/iocp_imports.txt" \
+       && grep -qx "API WSASend" "$TMP/iocp_imports.txt" \
+       && grep -qx "API accept" "$TMP/iocp_imports.txt"; then
+        ok "IOCP fixtures import kernel32 IOCP trio + WS2_32 WSARecv/WSASend/accept"
+    else
+        bad "IOCP PE imports" "$(grep -E '^(DLL|API (CreateIoCompletionPort|GetQueuedCompletionStatus|PostQueuedCompletionStatus|WSARecv|WSASend|accept))' "$TMP/iocp_imports.txt" | head -8)"
     fi
 fi
 

@@ -675,6 +675,31 @@ if [ -x "$TMP/zcalc" ]; then
     fi
 fi
 
+# 25) 字符串值：let s = "..."; write_str(s) + @len(s)
+if [ -x "$TMP/zcalc" ]; then
+    sv_ok=1
+    run_sv() {  # $1 = 源码, $2 = 期望 stdout（去掉尾部换行）, $3 = 期望退出码
+        rm -f "$TMP/sv.bin"
+        if ! "$TMP/zcalc" "$TMP/sv.bin" "$1" >/dev/null 2>&1; then sv_ok=0; return; fi
+        chmod +x "$TMP/sv.bin" 2>/dev/null || true
+        out=$("$TMP/sv.bin" 2>/dev/null); rc=$?
+        { [ "$out" = "$2" ] && [ "$rc" = "$3" ]; } || { sv_ok=0; echo "  sv case got [$out]/$rc want [$2]/$3"; }
+    }
+    run_sv 'fn main() -> i32 { let s = "abc\n"; write_str(s); return @len(s); }' "abc" 4
+    if [ "$sv_ok" = "1" ]; then run_sv 'fn main() -> i32 { let s = "abc"; write_str(s); return @len(s); }' "abc" 3; fi
+    if [ "$sv_ok" = "1" ]; then run_sv 'fn main() -> i32 { let s = ""; write_str(s); return @len(s); }' "" 0; fi
+    if [ "$sv_ok" = "1" ]; then run_sv 'fn main() -> i32 { let a = "one\n"; let b = "two\n"; write_str(a); write_str(b); return @len(a) + @len(b); }' "one
+two" 8; fi
+    if [ "$sv_ok" = "1" ]; then run_sv 'fn main() -> i32 { let s = "loop\n"; let i = 0; while (i < 3) { write_str(s); i = i + 1; } return i; }' "loop
+loop
+loop" 3; fi
+    if [ "$sv_ok" = "1" ]; then
+        ok "string values: let s = "..."; write_str(s) + @len(s) (incl. empty, multi-var, in-loop)"
+    else
+        bad "string values" "see the failing case above"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

@@ -3370,6 +3370,8 @@ const FE_CTX_LBRKN: usize = 250; // [4] 每层 break 计数
 const FE_CTX_SIZE: usize = 256;
 /// VKIND 取值：切片（ptr 在 VBASE 槽、len 在 VBASE+1 槽）
 const FE_VK_SLICE: usize = 254;
+/// VKIND 取值：字符串字面量值（ptr 在 VBASE 槽、len 在 VBASE+1 槽，ptr 指向 .rodata）
+const FE_VK_STRLIT: usize = 253;
 const FE_MAX_STRUCTS: usize = 8;
 const FE_MAX_FIELDS: usize = 8;
 
@@ -3912,6 +3914,90 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             }
             * pos += 1;
             ce_skip_ws(src, pos);
+            // `write_str(NAME)`：NAME 是字符串值（ptr 槽 + len 槽）→ write(1, ptr, len)
+            if (ce_peek(src, *pos) != 34) {
+                let io9 = *pos;
+                let ia9 = sx_scan_ident(src, *pos);
+                let il9 = ia9 - io9;
+                let isym9 = fe_sym_find(so, sl, *ns, src, io9, il9);
+                if (il9 > 0 and isym9 != usize_max() and *(ctx + FE_CTX_VKIND + isym9) ==
+                    FE_VK_STRLIT) {
+                    let ps9 = *(ctx + FE_CTX_VBASE + isym9);
+                    * pos = ia9;
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) == 41) {
+                        *pos += 1;
+                    }
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) == 59) {
+                        *pos += 1;
+                    }
+                    if (*(ctx + FE_CTX_PE) == 1) {
+                        // PE：GetStdHandle(-11) → WriteFile(handle, ptr, len, NULL, NULL)
+                        *(code + c) = 0xb9; // mov ecx, -11
+                        put32le(code, c + 1, (0xfffffff5) as u32);
+                        c += 5;
+                        * (code + c) = 0xff; // call [rip + GetStdHandle]
+                        * (code + (c + 1)) = 0x15;
+                        put32le(code, c + 2, ((selfpe.PE_IAT_GETSTD as i64) - ((0x1000 + (c + 6))
+                            as i64)) as u32);
+                        c += 6;
+                        * (code + c) = 0x48; // mov rcx, rax
+                        * (code + (c + 1)) = 0x89;
+                        * (code + (c + 2)) = 0xc1;
+                        c += 3;
+                        * (code + c) = 0x48; // mov rdx,[rbp-8*(ps+1)]
+                        * (code + (c + 1)) = 0x8b;
+                        * (code + (c + 2)) = 0x95;
+                        put32le(code, c + 3, (0 - ((ps9 + 1) * 8)) as u32);
+                        c += 7;
+                        * (code + c) = 0x44; // mov r8d,[rbp-8*(ps+2)]
+                        * (code + (c + 1)) = 0x8b;
+                        * (code + (c + 2)) = 0x85;
+                        put32le(code, c + 3, (0 - ((ps9 + 2) * 8)) as u32);
+                        c += 7;
+                        * (code + c) = 0x45; // xor r9d, r9d
+                        * (code + (c + 1)) = 0x31;
+                        * (code + (c + 2)) = 0xc9;
+                        c += 3;
+                        * (code + c) = 0x48; // mov qword [rsp+0x20], 0
+                        * (code + (c + 1)) = 0xc7;
+                        * (code + (c + 2)) = 0x44;
+                        * (code + (c + 3)) = 0x24;
+                        * (code + (c + 4)) = 0x20;
+                        * (code + (c + 5)) = 0;
+                        * (code + (c + 6)) = 0;
+                        * (code + (c + 7)) = 0;
+                        * (code + (c + 8)) = 0;
+                        c += 9;
+                        * (code + c) = 0xff; // call [rip + WriteFile]
+                        * (code + (c + 1)) = 0x15;
+                        put32le(code, c + 2, ((selfpe.PE_IAT_WRITEFILE as i64) - ((0x1000 + (c +
+                            6)) as i64)) as u32);
+                        c += 6;
+                        continue;
+                    }
+                    * (code + c) = 0xbf; // mov edi, 1
+                    put32le(code, c + 1, 1);
+                    c += 5;
+                    * (code + c) = 0x48; // mov rsi,[rbp-8*(ps+1)]
+                    * (code + (c + 1)) = 0x8b;
+                    * (code + (c + 2)) = 0xb5;
+                    put32le(code, c + 3, (0 - ((ps9 + 1) * 8)) as u32);
+                    c += 7;
+                    * (code + c) = 0x8b; // mov edx,[rbp-8*(ps+2)]
+                    * (code + (c + 1)) = 0x95;
+                    put32le(code, c + 2, (0 - ((ps9 + 2) * 8)) as u32);
+                    c += 6;
+                    * (code + c) = 0xb8; // mov eax, 1 (write)
+                    put32le(code, c + 1, 1);
+                    c += 5;
+                    * (code + c) = 0x0f;
+                    * (code + (c + 1)) = 0x05;
+                    c += 2;
+                    continue;
+                }
+            }
             if (ce_peek(src, *pos) != 34) {
                 *err = true;
                 return c;
@@ -4709,6 +4795,90 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             }
             continue;
         }
+        // let NAME = "字面量" ;  （字符串值：ptr 在 VBASE 槽、len 在 VBASE+1 槽）
+        if (kw_at(src, *pos, "let")) {
+            let saves = *pos;
+            * pos += 3;
+            ce_skip_ws(src, pos);
+            let vos = *pos;
+            * pos = sx_scan_ident(src, *pos);
+            let vls = *pos - vos;
+            ce_skip_ws(src, pos);
+            if (vls > 0 and ce_peek(src, *pos) == 61) {
+                *pos += 1;
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 34) {
+                    *pos += 1;
+                    // 字符串内容 → 数据段
+                    let dstart = *(ctx + 0);
+                    var dl: usize = 0;
+                    while (*pos < @len(src) and ce_peek(src, *pos) != 34) {
+                        if (ce_peek(src, *pos) == 92 and *pos + 1 < @len(src)) {
+                            *pos += 1;
+                            if (ce_peek(src, *pos) == 110) {
+                                *(data + dstart + dl) = 10;
+                            } else {
+                                *(data + dstart + dl) = ce_peek(src, *pos);
+                            }
+                            dl += 1;
+                            * pos += 1;
+                            continue;
+                        }
+                        * (data + dstart + dl) = ce_peek(src, *pos);
+                        dl += 1;
+                        * pos += 1;
+                    }
+                    if (ce_peek(src, *pos) == 34) {
+                        *pos += 1;
+                    }
+                    * (ctx + 0) = dstart + dl;
+                    if (*ns >= FE_MAX_SYMS) {
+                        *err = true;
+                        return c;
+                    }
+                    let sbase = *(ctx + FE_CTX_SLOT);
+                    * (ctx + FE_CTX_SLOT) = sbase + 2;
+                    * (so + *ns) = vos;
+                    * (sl + *ns) = vls;
+                    * (ctx + FE_CTX_VKIND + *ns) = FE_VK_STRLIT;
+                    * (ctx + FE_CTX_VBASE + *ns) = sbase;
+                    * (ctx + FE_CTX_ARR + *ns) = 0;
+                    * ns += 1;
+                    // lea rax,[rip+disp32] 占位（disp 在 site 处，回填到数据段 dstart）
+                    * (code + c) = 0x48;
+                    * (code + (c + 1)) = 0x8d;
+                    * (code + (c + 2)) = 0x05;
+                    let ssite = c + 3;
+                    put32le(code, ssite, 0);
+                    c += 7;
+                    if (*(ctx + 1) >= 64) {
+                        *err = true;
+                        return c;
+                    }
+                    * (ctx + 2 + *(ctx + 1)) = ssite;
+                    * (ctx + 66 + *(ctx + 1)) = dstart;
+                    * (ctx + 1) = *(ctx + 1) + 1;
+                    // mov [rbp-8*(sbase+1)], rax
+                    * (code + c) = 0x48;
+                    * (code + (c + 1)) = 0x89;
+                    * (code + (c + 2)) = 0x85;
+                    put32le(code, c + 3, (0 - ((sbase + 1) * 8)) as u32);
+                    c += 7;
+                    // mov dword [rbp-8*(sbase+2)], len
+                    * (code + c) = 0xc7;
+                    * (code + (c + 1)) = 0x85;
+                    put32le(code, c + 2, (0 - ((sbase + 2) * 8)) as u32);
+                    put32le(code, c + 6, dl as u32);
+                    c += 10;
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) == 59) {
+                        *pos += 1;
+                    }
+                    continue;
+                }
+            }
+            * pos = saves;
+        }
         // let NAME = S { ... } ;  （结构体字面量）
         if (kw_at(src, *pos, "let")) {
             let save = *pos;
@@ -5391,7 +5561,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 *err = true;
                 return c0;
             }
-            if (*(ctx + FE_CTX_VKIND + lsym) == FE_VK_SLICE) {
+            let lvk = *(ctx + FE_CTX_VKIND + lsym);
+            if (lvk == FE_VK_SLICE or lvk == FE_VK_STRLIT) {
                 let lslot = *(ctx + FE_CTX_VBASE + lsym) + 1;
                 * (code + c0) = 0x8b;
                 * (code + (c0 + 1)) = 0x45;
@@ -5533,12 +5704,14 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     }
                 }
                 // 切片变量实参：ptr → reg[k]，len → reg[k+1]
+                // （字符串字面量值同构：ptr 槽 + len 槽，按同样两寄存器传）
                 if (sc_tk_start(src, *pos) and nargs <= 1) {
                     let so8 = *pos;
                     let sa8 = sx_scan_ident(src, so8);
                     let sl8 = sa8 - so8;
                     let ssym8 = fe_sym_find(so, sl, *ns, src, so8, sl8);
-                    if (ssym8 != usize_max() and *(ctx + FE_CTX_VKIND + ssym8) == FE_VK_SLICE) {
+                    if (ssym8 != usize_max() and (*(ctx + FE_CTX_VKIND + ssym8) == FE_VK_SLICE
+                        or *(ctx + FE_CTX_VKIND + ssym8) == FE_VK_STRLIT)) {
                         let ps8 = *(ctx + FE_CTX_VBASE + ssym8);
                         // mov reg[nargs], [rbp-ptr]
                         * (code + c) = 0x48;
