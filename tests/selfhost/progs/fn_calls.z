@@ -1,0 +1,14 @@
+module main;
+
+// 参考实现版：两个函数协作（sq 3 + sq 4 = 25），用于与 Z 后端交叉验证。
+fn sq(x: i32) -> i32 {
+    return x * x;
+}
+
+fn sum2(a: i32, b: i32) -> i32 {
+    return sq(a) + sq(b);
+}
+
+fn main() -> i32 {
+    return sum2(3, 4);
+}

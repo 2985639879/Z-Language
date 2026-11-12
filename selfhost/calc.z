@@ -49,26 +49,41 @@ fn main() -> i32 {
     var has_struct = false;
     var si: usize = 0;
     while (si + 6 <= @len(src)) {
-        if (src[si] == 115 and src[si + 1] == 116 and src[si + 2] == 114 and src[si + 3] == 117 and
-            src[si + 4] == 99 and src[si + 5] == 116) {
+        if (src[si] == 115 and src[si + 1] == 116 and src[si + 2] == 114 and src[si + 3] == 117
+            and src[si + 4] == 99 and src[si + 5] == 116) {
             has_struct = true;
             break;
         }
         si += 1;
     }
+    // 含 `fn ` 且不是 `fn main` 单函数 → 函数编译器
+    var has_fn = false;
+    var fi2: usize = 0;
+    while (fi2 + 2 <= @len(src)) {
+        if (src[fi2] == 102 and src[fi2 + 1] == 110 and fi2 + 2 < @len(src) and src[fi2 + 2] ==
+            32) {
+            has_fn = true;
+            break;
+        }
+        fi2 += 1;
+    }
     var n: usize = 0;
-    if (has_struct) {
+    if (has_fn) {
+        n = selfexpr.compile_fn_exit(out, src);
+    }
+    if (n == 0 and has_struct) {
         n = selfexpr.compile_struct_exit(out, src);
     }
-    if (has_struct and n > 0) {
-        // 已由结构体编译器完成
-    } else if (has_while) {
+    if (n == 0 and has_while) {
         n = selfexpr.compile_flow_exit(out, src);
-    } else if (has_let) {
+    }
+    if (n == 0 and has_let) {
         n = selfexpr.compile_prog_exit(out, src);
-    } else {
+    }
+    if (n == 0) {
         n = selfexpr.compile_expr_exit(out, src);
     }
+
     if (n == 0) {
         io.eprintln("calc: bad expression");
         return 2;
