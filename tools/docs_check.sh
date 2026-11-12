@@ -53,7 +53,7 @@ for p, text in LIVE.items():
     for token, label in [(UNIT, 'unit count'), ('51/51', 'positive e2e'), ('79/79', 'negative e2e'), ('262 文件', 'fmt count')]:
         if token not in live_text:
             bad(f"{p}: missing {label} ({token})")
-    for stale in ['1234 项','1266 项','1284 项','1279 项','1240 项']:
+    for stale in ['1236 项','1266 项','1284 项','1279 项','1240 项']:
         if stale in live_text:
             bad(f"{p}: stale number {stale}")
 # 历史 1178 只允许与"当轮/历史/附"同段出现
@@ -65,10 +65,10 @@ for p in ['docs/m1-report.md','docs/spec-compliance.md','docs/compliance-report.
 # 4) README/docs 头部里程碑
 for p in ['README.md','docs/architecture.md','docs/language-abi.md','docs/diagnostics.md',
           'docs/spec-compliance.md','docs/compliance-report.md','docs/INDEX.md']:
-    if 'M3-176' not in read(p):
-        bad(f"{p}: header/milestone not M3-176")
-if 'M3-176' not in read('docs/m1-report.md'):
-    bad("docs/m1-report.md: title not M3-176")
+    if 'M3-177' not in read(p):
+        bad(f"{p}: header/milestone not M3-177")
+if 'M3-177' not in read('docs/m1-report.md'):
+    bad("docs/m1-report.md: title not M3-177")
 
 # 5) RFC 状态（0003 提案除外）
 for f in sorted(glob.glob('rfcs/rfc-*.md')):

@@ -1,5 +1,5 @@
 
-## 阶段完成度总表（M3-176 终版，全部数字来自门禁实测）
+## 阶段完成度总表（M3-177 终版，全部数字来自门禁实测）
 
 | 阶段 | 判据（可复现） | 实测 | 状态 |
 |---|---|---|---|
@@ -15,9 +15,9 @@
 
 1. **C 阶段 9 个未覆盖用例**：7 个需要 **comptime 求值器**（常量数组越界、不可变赋值、不支持表达式、
    未知符号、类型实参），1 个需要**跨文件签名表**（`text.find` 返回 `?usize`），1 个需要**逐函数错误集摘要**
-   （`E0606` 多跳传播）。逐条原因见下方"阶段总表（M3-176）"。
+   （`E0606` 多跳传播）。逐条原因见下方"阶段总表（M3-177）"。
 2. **D1 剩余**：`for`/`match`、数组、字符串作值、结构体数组、完全错误处理；以及 **PE/COFF 写出器**（Windows）。
-   因此 **`z build --cc=self` 已接通但只覆盖后端子集**（见下文 M3-176）；完整自举仍未达成。
+   因此 **`z build --cc=self` 已接通但只覆盖后端子集**（见下文 M3-177）；完整自举仍未达成。
 3. **Windows**：客户端 + 服务端 + GUI 已实现并由 `tests/winrt` 6/6、`tests/wingui` 7/7 覆盖，
    但**从未在真实 Windows 机器上运行**；新增 `tools/win_verify_real.sh` 供真机一键验证（非 Windows 会报 BLOCKED）。
 4. **B3 的 5 个文件**：参考实现的行内 `as` 归属怪癖，未复制该行为（如实标注，不假装 59/59）。
@@ -29,7 +29,7 @@ export PATH=/home/ZLanguage/.toolchain/bin:$PATH
 zig build test                      # 单元测试
 sh tests/run.sh                     # 51 正例 + 79 负例
 ./z test std                        # std 自测 58 个模块
-bash tests/selfhost/run.sh          # 34 项：A/B1/B2/B3/C/D1 全部判据
+bash tests/selfhost/run.sh          # 36 项：A/B1/B2/B3/C/D1 全部判据
 bash tests/tls13/run.sh             # TLS 1.3 24 项
 bash tests/lsp/run.sh               # LSP 13 项
 bash tests/winrt/run.sh             # Windows 交叉编译 6 项
@@ -39,7 +39,7 @@ bash tools/lint_gate.sh             # lint 65 文件
 bash tools/docs_check.sh            # 文档一致性
 ```
 
-## 交付结论（M3-176，最终版，如实）
+## 交付结论（M3-177，最终版，如实）
 
 **两条目标各自的完成度**：
 
@@ -73,7 +73,7 @@ bash tools/docs_check.sh            # 文档一致性
 **下一步（若继续）按性价比排序**：① 数组 + 切片（后端能力跃升最大）→ ② 跨文件签名表（吃掉 `E0401` 等）
 → ③ comptime 求值器（吃掉 7 个 C 用例）→ ④ PE/COFF 写出器 + IOCP（Windows 真机化）。
 
-## 状态记录（M3-176，本文件的最终实测快照）
+## 状态记录（M3-177，本文件的最终实测快照）
 
 以下输出为**一次完整门禁扫描**的真实结果（无手工修数）：
 
@@ -91,7 +91,7 @@ tools/lint_gate.sh           files=66 errors=0 warnings=67
 tools/docs_check.sh          OK (files/links/numbers/RFC/coverage/diagnostics)
 ```
 
-`tests/selfhost` 的 34 项里包含：A/B1/B2/B3 一致性与 C 诊断覆盖地板、D1 的 ELF 运行、参数化发射器、
+`tests/selfhost` 的 36 项里包含：A/B1/B2/B3 一致性与 C 诊断覆盖地板、D1 的 ELF 运行、参数化发射器、
 常量表达式、变量、控制流/嵌套（**40 个程序**）、**20 个算法与参考实现结果一致**、
 **3 组 stdout 逐字节对比**（FizzBuzz、数字输出、集成程序）。
 
@@ -150,7 +150,7 @@ tools/docs_check.sh          OK (files/links/numbers/RFC/coverage/diagnostics)
   的自测，再切主链路）。
 - 规模估计：~6k 行 Z，需要 Z 侧先补齐「泛型 + 变体 + 指针运算」等自身表达力。
 
-### 阶段总表（M3-176，如实结论）
+### 阶段总表（M3-177，如实结论）
 
 **C 阶段：诊断覆盖 71/79（90%），零错报、零误报、无 panic。**
 覆盖的判定一律是"单文件 token 流可判定"；剩余 9 个用例的缺口**不是没写完，而是当前架构判不了**：

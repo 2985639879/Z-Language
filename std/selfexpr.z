@@ -3493,6 +3493,19 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
                     * (ctx + FE_CTX_FLD_LEN + si * FE_MAX_FIELDS + nf) = fa - fo;
                     nf += 1;
                 }
+                if (ce_peek(src, *pos) == 40) {
+                    // 载荷变体 `number(i32)`：跳过括号内容（载荷暂不支持）
+                    var dp: usize = 1;
+                    * pos += 1;
+                    while (*pos < @len(src) and dp > 0) {
+                        if (ce_peek(src, *pos) == 40) {
+                            dp += 1;
+                        } else if (ce_peek(src, *pos) == 41) {
+                            dp -= 1;
+                        }
+                        * pos += 1;
+                    }
+                }
                 if (ce_peek(src, *pos) == 44) {
                     *pos += 1;
                 }
@@ -4268,6 +4281,15 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             return c;
                         }
                         * pos = va8;
+                        // 载荷变体 `.number(n) =>` 暂不支持：明确拒绝（不生成错代码）
+                        var pl8 = va8;
+                        while (pl8 < @len(src) and (src[pl8] == 32 or src[pl8] == 9)) {
+                            pl8 += 1;
+                        }
+                        if (pl8 < @len(src) and src[pl8] == 40) {
+                            *err = true;
+                            return c;
+                        }
                         is_dot_pat = true;
                     }
                     var neg9 = false;

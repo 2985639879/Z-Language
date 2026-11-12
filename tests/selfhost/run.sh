@@ -658,6 +658,23 @@ if [ -x "$ROOT/zig-out/bin/zself" ]; then
     fi
 fi
 
+# 24) 带载荷枚举变体（`.number(n) =>`）必须**明确拒绝**，不生成错代码
+if [ -x "$TMP/zcalc" ]; then
+    if "$TMP/zcalc" "$TMP/pl.bin" 'enum Op { add number(i32) } fn ev(o: i32) -> i32 { match o { .add => { return 1; } .number(n) => { return n; } } } fn main() -> i32 { return ev(0); }' >/dev/null 2>&1; then
+        bad "payload variant must be rejected" "compiled anyway (would be wrong code)"
+    else
+        ok "payload enum variants (.number(n) =>) are explicitly rejected, not miscompiled"
+    fi
+    # 反向确认：同一枚举里无载荷的变体仍可用
+    if "$TMP/zcalc" "$TMP/pl2.bin" 'enum Op { add number(i32) } fn main() -> i32 { let o = .add; return o; }' >/dev/null 2>&1; then
+        chmod +x "$TMP/pl2.bin" 2>/dev/null || true
+        "$TMP/pl2.bin" >/dev/null 2>&1
+        if [ "$?" = "0" ]; then ok "enum with a payload variant still usable for payload-free variants"; else bad "payload-free variant" "wrong exit code"; fi
+    else
+        bad "payload-free variant" "declaration broke the scan"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
