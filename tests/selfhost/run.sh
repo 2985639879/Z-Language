@@ -386,6 +386,8 @@ struct P { a: i32  b: i32 } let t = 7; while (t > 0) { t = t - 1; } return t;|0
 struct S { a: i32 } let p = S { a: 3 }; return p.a;|3
 struct Pair { a: i32  b: i32 } let p = Pair { a: 3, b: 4 }; return p.a * p.b;|12
 struct T { x: i64  y: i64 } let t = T { x: 6, y: 7 }; return t.x * t.y - t.x;|36
+struct S { a: i32 } let p = S { a: 3 }; p.a = 7; return p.a;|7
+struct Pair { a: i32  b: i32 } let p = Pair { a: 3, b: 4 }; p.a = 10; return p.a + p.b;|14
 FLOWS
     if [ -z "$wfail" ]; then
         ok "control flow (while/assignment/comparison): $wcount programs evaluate correctly"

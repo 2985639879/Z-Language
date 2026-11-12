@@ -1984,6 +1984,70 @@ pub fn compile_struct_exit(out_path: str, src: str) -> usize {
             @free(code_raw, 65536);
             return total;
         }
+        // 字段赋值：`NAME . FIELD = expr ;`
+        let vo2 = pos;
+        var pv2 = pos;
+        while (pv2 < @len(src) and ((src[pv2] >= 97 and src[pv2] <= 122) or (src[pv2] >= 65 and
+            src[pv2] <= 90) or src[pv2] == 95 or (src[pv2] >= 48 and src[pv2] <= 57))) {
+            pv2 += 1;
+        }
+        let vl2 = pv2 - vo2;
+        if (vl2 > 0) {
+            var q2 = pv2;
+            while (q2 < @len(src) and (src[q2] == 32 or src[q2] == 9)) {
+                q2 += 1;
+            }
+            if (q2 < @len(src) and src[q2] == 46) {
+                q2 += 1;
+                while (q2 < @len(src) and (src[q2] == 32 or src[q2] == 9)) {
+                    q2 += 1;
+                }
+                let fo3 = q2;
+                let fa3 = sx_scan_ident(src, q2);
+                let fl3 = fa3 - fo3;
+                var q3 = fa3;
+                while (q3 < @len(src) and (src[q3] == 32 or src[q3] == 9)) {
+                    q3 += 1;
+                }
+                if (fl3 > 0 and q3 < @len(src) and src[q3] == 61) {
+                    // 找变量
+                    var vi2: usize = 0;
+                    var found_var = false;
+                    var tslot: usize = 0;
+                    while (vi2 < nv) {
+                        if (*(p_vl + vi2) == vl2 and str_eq_at(src, *(p_vo + vi2), vo2, vl2)) {
+                            let si2 = *(p_vs + vi2);
+                            let fi3 = sx_find_field(p_fo, p_fl, p_sn, si2, src, fo3, fl3);
+                            if (fi3 == usize_max()) {
+                                break;
+                            }
+                            tslot = *(p_vb + vi2) + fi3;
+                            found_var = true;
+                            break;
+                        }
+                        vi2 += 1;
+                    }
+                    if (not found_var) {
+                        err = true;
+                        break;
+                    }
+                    pos = q3 + 1;
+                    let e2 = sx_expr(src, &mut pos, pk, pv, pl, pr, &mut n, &mut err, p_vo, p_vl,
+                        p_vb, p_vs, &mut nv, p_fo, p_fl, p_sn);
+                    if (err) {
+                        break;
+                    }
+                    c = cg_node(code, c, pk, pv, pl, pr, e2);
+                    c = cg_store_slot(code, c, tslot);
+                    ce_skip_ws(src, &mut pos);
+                    if (ce_peek(src, pos) == 59) {
+                        pos += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+
         err = true;
     }
     @free(code_raw, 65536);
