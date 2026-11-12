@@ -205,28 +205,30 @@ fi
 #     （`z check` 归一化后）逐行一致。
 if "$Z" build selfhost/diag.z -o "$TMP/zdiag" >"$TMP/diagbuild.log" 2>&1; then
     ok "build selfhost/diag.z (Z-written diagnostic scanner)"
-    DIAGFILES="E0104_missing_semicolon.z E0202_aggregate_init_shape.z E0202_assign_type_mismatch.z E0202_call_arg_mismatch.z E0202_field_type_mismatch.z E0202_impl_missing_method.z E0202_return_type_mismatch.z E0104_missing_semicolon_import.z E0201_duplicate_fn_arity.z E0201_unknown_symbol.z E0202_comptime_array_len.z E0202_explicit_init_conflict.z E0202_type_mismatch.z E0203_unknown_field.z E0203_unknown_field_typed.z E0301_assign_to_let.z E0500_generic_interface_arity.z E0704_duplicate_impl.z E0500_generic_as_value.z E0704_generic_interface_dup_impl.z E0706_generic_interface_self.z"
+    # 覆盖地板：至少 23 个负向文件能报出**与参考一致**的诊断（只增不减）
+    COVERAGE_FLOOR=23
     dfail=""
     dcount=0
-    for base in $DIAGFILES; do
-        f="tests/negative/$base"
+    dhit=0
+    for f in tests/negative/*.z; do
         dcount=$((dcount+1))
         "$Z" check "$f" 2>&1 | grep -oE ':[0-9]+:[0-9]+: error\[E[0-9]+\]' \
             | sed 's/^:\([0-9]*\):\([0-9]*\): error\[\(E[0-9]*\)\]/\3 \1 \2/' | sort >"$TMP/dref.txt"
         "$TMP/zdiag" "$f" 2>&1 | sort >"$TMP/dmine.txt"
-        if ! cmp -s "$TMP/dref.txt" "$TMP/dmine.txt"; then
-            # 参考实现可能在同一文件上给出多条诊断（语法层规则 + 语义层规则）。
-            # 只要求我方报告的每一条都出现在参考输出中；我方无法判定的语义诊断不计缺失。
+        if [ -s "$TMP/dmine.txt" ]; then
+            # 我方报告的每一条都必须出现在参考输出中（宁缺勿错）
             missing=""
             while read -r line; do
-                grep -qxF "$line" "$TMP/dref.txt" || missing="$missing $line"
+                [ -z "$line" ] && continue
+                grep -qxF "$line" "$TMP/dref.txt" || missing="$missing [$line]"
             done < "$TMP/dmine.txt"
             if [ -n "$missing" ]; then
-                dfail="$dfail $base"
+                dfail="$dfail $(basename "$f"):$missing"
+            else
+                dhit=$((dhit+1))
             fi
         fi
     done
-
     # 精确性：对**正例语料与 std/ 全部文件**不得报任何诊断（宁漏报，不误报）
     pfail=""
     for f in tests/cases/*.z examples/*.z std/*.z; do
@@ -238,10 +240,10 @@ if "$Z" build selfhost/diag.z -o "$TMP/zdiag" >"$TMP/diagbuild.log" 2>&1; then
     else
         bad "diagnostic precision" "false positives:$pfail"
     fi
-    if [ -z "$dfail" ]; then
-        ok "diagnostic parity on $dcount negative cases (E0104/E0201 code+line+col identical)"
+    if [ -z "$dfail" ] && [ "$dhit" -ge "$COVERAGE_FLOOR" ]; then
+        ok "diagnostics: $dhit/$dcount negative files reported correctly (floor $COVERAGE_FLOOR, no wrong reports)"
     else
-        bad "diagnostic parity" "differing:$dfail"
+        bad "diagnostic parity" "hit=$dhit floor=$COVERAGE_FLOOR wrong-reports:$dfail"
     fi
 else
     bad "build selfhost/diag.z" "$(cat "$TMP/diagbuild.log")"
