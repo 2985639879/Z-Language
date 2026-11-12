@@ -499,6 +499,25 @@ if [ -x "$TMP/zcalc" ]; then
     fi
 fi
 
+# 18) 结构体 + 函数组合程序：**参考实现与 Z 后端 stdout 与退出码都相同**
+if [ -x "$TMP/zcalc" ]; then
+    VEC_Z='struct Vec { x: i32  y: i32 } fn mk(x: i32, y: i32) -> Vec { let v = Vec { x: x, y: y }; return v; } fn dot(a: Vec, b: Vec) -> i32 { return a.x * b.x + a.y * b.y; } fn main() -> i32 { let a = mk(3, 4); let b = mk(5, 6); let d = dot(a, b); if (d == 39) { write_str("ok\n"); } else { write_str("bad\n"); } return d; }'
+    if "$Z" build tests/selfhost/progs/struct_vec.z -o "$TMP/ref-vec" >/dev/null 2>&1 &&
+       "$TMP/zcalc" "$TMP/z-vec" "$VEC_Z" >/dev/null 2>&1; then
+        chmod +x "$TMP/z-vec" 2>/dev/null || true
+        "#$TMP/ref-vec" >/dev/null 2>&1
+        v_ref_out=$("$TMP/ref-vec" 2>/dev/null); v_ref_rc=$?
+        v_z_out=$("$TMP/z-vec" 2>/dev/null); v_z_rc=$?
+        if [ "$v_ref_out" = "$v_z_out" ] && [ "$v_ref_rc" = "$v_z_rc" ] && [ "$v_z_rc" = "39" ]; then
+            ok "struct+fn program: identical stdout and exit code in both compilers (39, ok)"
+        else
+            bad "struct+fn program mismatch" "ref=[$v_ref_out/$v_ref_rc] z=[$v_z_out/$v_z_rc]"
+        fi
+    else
+        bad "struct+fn program build" "one compiler failed"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

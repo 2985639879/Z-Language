@@ -1,0 +1,30 @@
+module main;
+
+// 参考实现版：结构体 + 函数 + 按值传参/返回的组合（点积 3*5+4*6 = 39）。
+import std.io;
+
+struct Vec {
+    x: i32
+    y: i32
+}
+
+fn mk(x: i32, y: i32) -> Vec {
+    var v: Vec = Vec { x: x, y: y };
+    return v;
+}
+
+fn dot(a: Vec, b: Vec) -> i32 {
+    return a.x * b.x + a.y * b.y;
+}
+
+fn main() -> i32 {
+    let a = mk(3, 4);
+    let b = mk(5, 6);
+    let d = dot(a, b);
+    if (d == 39) {
+        io.println("ok");
+    } else {
+        io.println("bad");
+    }
+    return d;
+}
