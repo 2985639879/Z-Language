@@ -1483,6 +1483,83 @@ else
     bad "z build --cc=self import gate" "$(tail -6 "$TMP/zself.log")"
 fi
 
+# 42) `z build --cc=self` 的**覆盖度下限门禁**（tools/ccself_report.sh + tests/selfhost/ccself_floor.txt）
+#
+#     动机：自举后端能编 `tests/cases/*.z` 的**几个**，此前**没有任何门禁跟踪**（第 41 块只覆盖
+#     import 的三两个小项目），"0/53" 是靠人工发现的。这个数字会随 std 切片推进而上涨，
+#     也容易在重构中静默回退 —— 所以把它钉成可反复测量、只许涨的下限。
+#
+#     两个数字（本注释块即契约；改语义要同时改 tools/ccself_report.sh 头注释与 floor 文件注释）：
+#       compiles  = 自举后端为用例**产出了可执行文件**的数量（只问"能不能编"，不问行为）；
+#       identical = 自举产物与参考编译器（`z build`）产物**stdout 逐字节相同 且 退出码相同**的数量。
+#                   identical ⊆ compiles：没有二进制就无从比较行为。
+#
+#     floor 文件（tests/selfhost/ccself_floor.txt）第一行整数 = compiles 下限、第二行 = identical 下限；
+#     实测低于任一下限即失败，并打印实测值。后端优先用第 41 块在**本树现场构建**的 $TMP/zself，
+#     跑的就是当前工作区的 selfexpr.z/calc.z；没有就自己再建一次，还不成就报"无法测量"
+#     （measurement blocked）而不是拿 zig-out/bin/zself 那种可能过期的二进制去比 floor ——
+#     一次别人的编译失败不该被读成"覆盖度掉了"。
+CCSELF_FLOOR="$ROOT/tests/selfhost/ccself_floor.txt"
+ccself_floor() { # $1 = 1(compiles) / 2(identical)：跳过注释与空行后取第 N 个整数
+    sed -e 's/#.*//' "$CCSELF_FLOOR" 2>/dev/null | tr -d '[:blank:]' | grep -v '^$' | sed -n "$1p"
+}
+if [ ! -f "$CCSELF_FLOOR" ]; then
+    bad "ccself coverage floor" "$CCSELF_FLOOR missing (line 1 = compiles floor, line 2 = identical floor)"
+else
+    cc_f_compile=$(ccself_floor 1)
+    cc_f_ident=$(ccself_floor 2)
+    case "${cc_f_compile:-x}${cc_f_ident:-x}" in
+        '' | *[!0-9]*) cc_f_ok=0 ;;
+        *) cc_f_ok=1 ;;
+    esac
+    if [ "$cc_f_ok" = "0" ]; then
+        bad "ccself coverage floor" "$CCSELF_FLOOR must hold two integers (line 1 compiles, line 2 identical); got '${cc_f_compile:-}' / '${cc_f_ident:-}'"
+    else
+        # 测量必须基于**本树现场构建**的后端（第 41 块已建一次，直接复用）；建不出来就如实报
+        # "无法测量"，**绝不**拿 zig-out/bin/zself 那种可能过期的二进制去比 floor（否则一次
+        # 别人的编译失败会被误读成"覆盖度掉了"）。
+        cc_backend=""
+        if [ -x "$TMP/zself" ]; then
+            cc_backend="$TMP/zself"
+        elif "$Z" build selfhost/calc.z -o "$TMP/zself_cov" >"$TMP/ccself_backend.log" 2>&1 &&
+             [ -x "$TMP/zself_cov" ]; then
+            cc_backend="$TMP/zself_cov"
+        fi
+        if [ -z "$cc_backend" ]; then
+            bad "ccself coverage: measurement blocked" \
+                "the self-hosted backend does not build from this tree, so coverage cannot be measured" \
+                "(this is NOT a coverage drop; see the selfhost/calc.z errors above)" \
+                "$(tail -6 "$TMP/ccself_backend.log" 2>/dev/null)"
+        else
+            cc_out=$(env Z_SELF_BACKEND="$cc_backend" bash "$ROOT/tools/ccself_report.sh" --quiet 2>"$TMP/ccself.err")
+            cc_rc=$?
+            cc_n=$(printf '%s\n' "$cc_out" | sed -n 's/^ccself: compiles \([0-9][0-9]*\)\/[0-9][0-9]*, identical [0-9][0-9]*\/[0-9][0-9]*$/\1/p')
+            cc_tot=$(printf '%s\n' "$cc_out" | sed -n 's/^ccself: compiles [0-9][0-9]*\/\([0-9][0-9]*\), identical .*/\1/p')
+            cc_m=$(printf '%s\n' "$cc_out" | sed -n 's/^ccself: compiles [0-9][0-9]*\/[0-9][0-9]*, identical \([0-9][0-9]*\)\/[0-9][0-9]*$/\1/p')
+            if [ "$cc_rc" -ne 0 ] || [ -z "$cc_n" ] || [ -z "$cc_m" ]; then
+                bad "ccself coverage: measurement" \
+                    "tools/ccself_report.sh exited $cc_rc; stdout='$cc_out'" \
+                    "$(tail -8 "$TMP/ccself.err")"
+            else
+                if [ "$cc_n" -lt "$cc_f_compile" ]; then
+                    bad "ccself coverage floor (compiles)" \
+                        "measured compiles $cc_n/$cc_tot is BELOW the floor $cc_f_compile (tests/selfhost/ccself_floor.txt line 1)" \
+                        "the self-hosted path lost coverage; fix the backend or, if the loss is intended, justify it to Lead before touching the floor"
+                else
+                    ok "ccself coverage (compiles): $cc_n/$cc_tot cases compile with --cc=self (floor $cc_f_compile)"
+                fi
+                if [ "$cc_m" -lt "$cc_f_ident" ]; then
+                    bad "ccself coverage floor (identical)" \
+                        "measured identical $cc_m/$cc_tot is BELOW the floor $cc_f_ident (tests/selfhost/ccself_floor.txt line 2)" \
+                        "compiled cases changed stdout/exit code vs the reference compiler"
+                else
+                    ok "ccself coverage (identical): $cc_m/$cc_tot cases behave identically to the reference (floor $cc_f_ident)"
+                fi
+            fi
+        fi
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

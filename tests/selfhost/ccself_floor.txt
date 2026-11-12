@@ -1,0 +1,29 @@
+# tests/selfhost/ccself_floor.txt — `z build --cc=self` 覆盖度下限（门禁见 tests/selfhost/run.sh 第 42 块）。
+#
+# 由 tools/ccself_report.sh 测量；固定两行整数，顺序不可换：
+#   第 1 行 = compiles  下限：自举后端为 tests/cases/*.z 的用例**产出了可执行文件**的数量。
+#   第 2 行 = identical 下限：自举产物与参考实现（`z build`）产物**行为完全一致**的数量，
+#              判据是 stdout 逐字节相同 **且** 退出码相同。
+#
+# 两个数只许涨不许降：这是"只增不减"的回归闸门；实测值低于对应下限时 run.sh 失败并打印实测值。
+# identical ⊆ compiles（没有二进制就无从比较行为）。改语义必须同时改本文件注释、
+# tools/ccself_report.sh 的头注释与 run.sh 第 42 块的注释块。
+#
+# 测量记录（commit 3c3e2fe + 工作区里 std/selfexpr.z 的未提交改动；每次都要求
+# `./z check std/selfexpr.z` 在**测量前后都干净**，后端由 selfhost/calc.z 当场构建 —— 与门禁 41/42 块的用法一致。
+# 期间 std/selfexpr.z 正被另一个 agent 改（数字一路在涨），这里如实留全部读数：
+#   04:23:00  compiles 0/53, identical 0/53   std.io 尚不支持（47x std.io + 5x std.crypto + 1x FE_MAX_IMPORTS）
+#   04:27:39  compiles 0/53, identical 0/53   同一状态复测
+#   04:31:49  compiles 2/53, identical 1/53   hello 全绿；recursion 能编但产物 exit 139（崩）
+#   04:36:30  compiles 3/53, identical 2/53   += fizzbuzz；recursion 仍不等
+#   04:39:17  compiles 5/53, identical 4/53   += arrays / loops；recursion 仍不等（stdout 有差异）
+#   04:39:36  compiles 5/53, identical 4/53   同一状态复测
+#   04:42:09  compiles 5/53, identical 3/53   identical 在 3↔4 之间抖（同一秒里 recursion 等用例还在被改）
+# （另有一次 04:38:46 的读数 0/53 是无效的：那一秒 std/selfexpr.z 正处于半写状态，前后 check 不干净 —— 正是"别人正在改"
+#   的典型噪声，测量必须以 `z check std/selfexpr.z` 干净为前提，不要拿这种读数当回归。）
+# 种子值：compiles 取 5（04:39–04:42 稳定）；identical 取 **3**（04:42 门禁实测值，也是 std 切片落地后的最低读数），
+# 不拿 4 去当基线——那个 4 是别人改动进行中的瞬时值。两个数都只许涨：std 切片收尾后由 Lead 重新测量并抬高。
+# 注意：`bash tools/ccself_report.sh` 独立跑时用 zig-out/bin/zself；那个二进制若比源码旧，报表会偏低
+# （脚本会打 STALE 警告）。门禁不受影响：它每次都用本树现场构建的后端。
+5
+4
