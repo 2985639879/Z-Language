@@ -332,6 +332,142 @@ fn put32le(buf: *mut u8, off: usize, v: u32) -> void {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 帧槽（frame slot）寻址 —— 统一走 disp32 形式
+//
+// 约定：槽 i 位于 [rbp - 8*(i+1)]，一槽 8 字节（i32 在低 32 位；枚举值按"打包字"占 64 位）。
+// 旧实现大多数槽访问点是 disp8 形式（例如 `mov eax,[rbp+disp8]` = 8b 45 xx，位移只有一个
+// 有符号字节），所以只能寻址槽 0..15：槽号再大，`as u8` 会把位移静默截断，读写落到别的
+// 槽上（`cg_store_slot` 就是这么写的隐藏 bug）。现在**所有**槽访问统一改成 disp32 形式
+// （modrm 0x85 = mod=10 / rm=101），槽 0..FE_MAX_SLOTS-1 全部可达；帧大小 FE_FRAME 与槽
+// 预算 FE_MAX_SLOTS 一起放大，超出预算在**分配处**显式报错（绝不发错位移）。
+// ---------------------------------------------------------------------------
+
+/// 栈帧字节数。取 16 的倍数：入口 rsp%16=8，push rbp 后 rbp 16 对齐，帧大小是 16 的
+/// 倍数即可保证每个 `call` 之前 rsp 仍 16 对齐。（类型直接给 u32：它只用于 `sub rsp,imm32`）
+const FE_FRAME: u32 = 2048;
+
+/// 槽预算：槽 i 占 [rbp-8*(i+1)]，帧底部 16 字节留给 write_int 的十进制缓冲区，
+/// 因此 8*FE_MAX_SLOTS + 16 <= FE_FRAME（1920 + 16 <= 2048）。
+const FE_MAX_SLOTS: usize = 240;
+
+/// 槽位移：两补码的 -(8*(slot+1))
+fn cg_fdisp(slot: usize) -> u32 {
+    return (0 - ((slot + 1) * 8)) as u32;
+}
+
+/// 发一条 `REX? op modrm disp32`（mod=10、reg=regf、base=base 寄存器号 0..7），
+/// 返回新的代码游标。base=5 即 rbp → [rbp+disp32] 的帧槽访问。
+fn cg_mem32(code: *mut u8, c: usize, rex: u8, op: u8, regf: u8, base: u8, disp: u32) -> usize {
+    var k: usize = c;
+    if (rex != 0) {
+        *(code + k) = rex;
+        k += 1;
+    }
+    * (code + k) = op;
+    * (code + (k + 1)) = 0x80 | (regf * 8) |base;
+    put32le(code, k + 2, disp);
+    return k + 6;
+}
+
+/// [rbp+disp32] 的帧槽访问（槽 0..FE_MAX_SLOTS-1 都可达）
+fn cg_fslot(code: *mut u8, c: usize, rex: u8, op: u8, regf: u8, slot: usize) -> usize {
+    return cg_mem32(code, c, rex, op, regf, 5, cg_fdisp(slot));
+}
+
+/// 第 i 个整型实参寄存器（rdi/rsi/rdx）的寄存器号
+fn cg_arg_reg(i: usize) -> u8 {
+    if (i == 0) {
+        return 7;
+    }
+    if (i == 1) {
+        return 6;
+    }
+    return 2;
+}
+
+fn cg_ld_eax(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0, 0x8b, 0, slot); // mov eax,[rbp-slot]
+}
+
+fn cg_ld_ecx(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0, 0x8b, 1, slot); // mov ecx,[rbp-slot]
+}
+
+fn cg_ld_edx(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0, 0x8b, 2, slot); // mov edx,[rbp-slot]
+}
+
+fn cg_ld_r8d(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0x44, 0x8b, 0, slot); // mov r8d,[rbp-slot]
+}
+
+fn cg_ld_rax(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0x48, 0x8b, 0, slot); // mov rax,[rbp-slot]
+}
+
+fn cg_ld_rdx(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0x48, 0x8b, 2, slot); // mov rdx,[rbp-slot]
+}
+
+fn cg_ld_rsi(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0x48, 0x8b, 6, slot); // mov rsi,[rbp-slot]
+}
+
+fn cg_st_eax(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0, 0x89, 0, slot); // mov [rbp-slot],eax
+}
+
+fn cg_st_ecx(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0, 0x89, 1, slot); // mov [rbp-slot],ecx
+}
+
+fn cg_st_edx(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0, 0x89, 2, slot); // mov [rbp-slot],edx
+}
+
+fn cg_st_rax(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0x48, 0x89, 0, slot); // mov [rbp-slot],rax
+}
+
+fn cg_lea_rax(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0x48, 0x8d, 0, slot); // lea rax,[rbp-slot]
+}
+
+fn cg_lea_rdx(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0x48, 0x8d, 2, slot); // lea rdx,[rbp-slot]
+}
+
+fn cg_inc_dword(code: *mut u8, c: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0, 0xff, 0, slot); // inc dword [rbp-slot]
+}
+
+/// mov dword [rbp-slot], imm32
+fn cg_st_dword_imm(code: *mut u8, c: usize, slot: usize, v: u32) -> usize {
+    let k = cg_fslot(code, c, 0, 0xc7, 0, slot);
+    put32le(code, k, v);
+    return k + 4;
+}
+
+/// 申请 n 个连续帧槽：成功返回基槽号；超出槽预算返回 usize_max()（调用方必须显式报错）。
+fn cg_slot_take(ctx: *mut usize, n: usize) -> usize {
+    let base = *(ctx + FE_CTX_SLOT);
+    if (n == 0 or base + n > FE_MAX_SLOTS) {
+        return usize_max();
+    }
+    * (ctx + FE_CTX_SLOT) = base + n;
+    return base;
+}
+
+/// 抬起槽水位到 top 并校验预算：超出返回 false（调用方必须显式报错，绝不发错位移）。
+fn cg_slot_mark(ctx: *mut usize, top: usize) -> bool {
+    if (top > FE_MAX_SLOTS) {
+        return false;
+    }
+    * (ctx + FE_CTX_SLOT) = top;
+    return true;
+}
+
 /// 变量名解析：返回槽号 + 1（0 表示未找到）
 fn cs_lookup(var_off: *mut usize, var_len: *mut usize, nvars: usize, src: str, voff: usize, vlen
     : usize, base: str) -> usize {
@@ -359,11 +495,9 @@ fn cs_lookup(var_off: *mut usize, var_len: *mut usize, nvars: usize, src: str, v
 }
 
 fn cg_store_slot(code: *mut u8, c: usize, slot: usize) -> usize {
-    let off = ((slot + 1) * 8) as u32;
-    * (code + c) = 0x89; // mov [rbp-off], eax
-    * (code + (c + 1)) = 0x45;
-    * (code + (c + 2)) = (0 - off) as u8;
-    return c + 3;
+    // mov [rbp-8*(slot+1)],eax —— disp32 形式。旧版把位移塞进一个字节（89 45 xx），
+    // 槽号 >= 16 时位移越界被 as u8 截断，值就静默写到了别的槽（本函数的历史 bug）。
+    return cg_st_eax(code, c, slot);
 }
 
 fn cg_node(code: *mut u8, c0: usize, kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs: *mut usize,
@@ -377,11 +511,7 @@ fn cg_node(code: *mut u8, c0: usize, kinds: *mut usize, vals: *mut i64, lhs: *mu
     }
     if (kind == K_VAR) {
         let slot = *(vals + node);
-        let off = ((slot + 1) * 8) as u32;
-        * (code + c0) = 0x8b; // mov eax,[rbp-off]
-        * (code + (c0 + 1)) = 0x45;
-        * (code + (c0 + 2)) = (0 - off) as u8;
-        return c0 + 3;
+        return cg_ld_eax(code, c0, slot as usize); // mov eax,[rbp-8*(slot+1)]（disp32）
     }
     if (kind == K_NEG) {
         var c = cg_node(code, c0, kinds, vals, lhs, rhs, *(lhs + node));
@@ -553,7 +683,7 @@ pub fn compile_flow_exit(out_path: str, src: str) -> usize {
     var pos: usize = 0;
     var err: bool = false;
     skip_struct_decls(src, &mut pos);
-    var code_raw = @alloc(65536) catch |e| {
+    var code_raw = @alloc(65536) catch| e | {
         return 0;
     };
     let code: *mut u8 = code_raw as *mut u8;
@@ -2629,6 +2759,10 @@ fn sx_primary(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs:
 
 const FE_MAX_FNS: usize = 8;
 const FE_MAX_CALLS: usize = 64;
+/// 每个函数的符号（形参 + 局部变量名）上限。这是**符号表**容量，与槽寻址无关：
+/// 槽寻址已全部改成 disp32（见 FE_MAX_SLOTS = 240 = 240 个槽），所以"占多少槽"
+/// 不再是瓶颈；但 ctx 的 per-符号池（VKIND/VBASE/ARR…）只有这么多格，
+/// 超过就 `*err = true` 干净报错（绝不越界写 ctx）。
 const FE_MAX_SYMS: usize = 12;
 
 /// PE（Windows x64）模式：把同一份源码编成 `.exe`（入口 = main，出口 = ExitProcess）。
@@ -2997,7 +3131,7 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
             main_len = nl;
             found_main = true;
         }
-        // 序言：push rbp; mov rbp,rsp; sub rsp,128
+        // 序言：push rbp; mov rbp,rsp; sub rsp,FE_FRAME（槽预算 FE_MAX_SLOTS 的栈空间）
         * (code + c) = 0x55;
         c += 1;
         * (code + c) = 0x48;
@@ -3007,7 +3141,7 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         * (code + c) = 0x48;
         * (code + (c + 1)) = 0x81;
         * (code + (c + 2)) = 0xec;
-        put32le(code, c + 3, 192);
+        put32le(code, c + 3, FE_FRAME);
         c += 7;
         // 形参入槽：标量直接 spill；结构体形参寄存器里是地址，按 [reg-8k] 拷进本地槽
         * (ctx + FE_CTX_SLOT) = 0;
@@ -3021,7 +3155,10 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
             if (psi != usize_max() and arrv == FE_VK_SLICE) {
                 // 结构体元素切片形参 `[]S`：ptr → VBASE 槽、len → VBASE+1 槽；
                 // 元素类型下标另存 FE_CTX_ELEM（+1，0 = 非结构体元素），供 `sl[i].f` 算步长。
-                *(ctx + FE_CTX_SLOT) = base + 2;
+                if (not cg_slot_mark(ctx, base + 2)) {
+                    err = true;
+                    break;
+                }
                 * (ctx + FE_CTX_VKIND + pidx) = FE_VK_SLICE;
                 * (ctx + FE_CTX_VBASE + pidx) = base;
                 * (ctx + FE_CTX_ELEM + pidx) = psi + 1;
@@ -3049,7 +3186,10 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 c += 7;
             } else if (psi != usize_max() and arrv == 0 and *(ctx + FE_CTX_ENUMS + psi) != 0) {
                 // 枚举类型形参：实参是打包字（高 32 = tag、低 32 = payload）→ 拆进两个槽
-                *(ctx + FE_CTX_SLOT) = base + 2;
+                if (not cg_slot_mark(ctx, base + 2)) {
+                    err = true;
+                    break;
+                }
                 * (ctx + FE_CTX_VKIND + pidx) = FE_VK_ENUMV;
                 * (ctx + FE_CTX_VBASE + pidx) = base;
                 * (code + c) = 0x48; // mov rax,reg
@@ -3071,40 +3211,30 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 * (code + (c + 2)) = 0xe9;
                 * (code + (c + 3)) = 32;
                 c += 4;
-                * (code + c) = 0x89; // mov [rbp-tag 槽],ecx
-                * (code + (c + 1)) = 0x4d;
-                * (code + (c + 2)) = (0 - ((base + 1) * 8)) as u8;
-                c += 3;
-                * (code + c) = 0x89; // mov [rbp-payload 槽],eax
-                * (code + (c + 1)) = 0x45;
-                * (code + (c + 2)) = (0 - ((base + 2) * 8)) as u8;
-                c += 3;
+                c = cg_st_ecx(code, c, base); // mov [rbp-tag 槽],ecx
+                c = cg_st_eax(code, c, base + 1); // mov [rbp-payload 槽],eax
             } else if (psi != usize_max() and arrv == 0) {
                 let nfp = *(ctx + FE_CTX_ST_NF + psi);
-                * (ctx + FE_CTX_SLOT) = base + nfp;
+                // 槽预算：结构体形参的字段全部落进帧槽（disp32，任意槽都可达，但不能出帧）
+                if (not cg_slot_mark(ctx, base + nfp)) {
+                    err = true;
+                    break;
+                }
                 * (ctx + FE_CTX_VKIND + pidx) = psi;
                 * (ctx + FE_CTX_VBASE + pidx) = base;
                 var fk2: usize = 0;
                 while (fk2 < nfp) {
-                    *(code + c) = 0x8b; // mov eax, [reg - 8*fk2]
-                    if (pidx == 0) {
-                        *(code + (c + 1)) = 0x47;
-                    } else if (pidx == 1) {
-                        *(code + (c + 1)) = 0x46;
-                    } else {
-                        *(code + (c + 1)) = 0x42;
-                    }
-                    * (code + (c + 2)) = (0 - (fk2 * 8)) as u8;
-                    c += 3;
-                    * (code + c) = 0x89; // mov [rbp-8*(base+fk2+1)], eax
-                    * (code + (c + 1)) = 0x45;
-                    * (code + (c + 2)) = (0 - ((base + fk2 + 1) * 8)) as u8;
-                    c += 3;
+                    // mov eax,[reg-8*fk2]：形参寄存器里是结构体地址（disp32，字段数不设上限）
+                    c = cg_mem32(code, c, 0, 0x8b, 0, cg_arg_reg(pidx), (0 - (fk2 * 8)) as u32);
+                    c = cg_st_eax(code, c, base + fk2); // mov [rbp-8*(base+fk2+1)],eax
                     fk2 += 1;
                 }
             } else if (*((&mut sym_arr[0]) as *mut usize + pidx) == FE_VK_SLICE) {
                 // 切片形参：寄存器是 ptr，下一寄存器是 len
-                *(ctx + FE_CTX_SLOT) = base + 2;
+                if (not cg_slot_mark(ctx, base + 2)) {
+                    err = true;
+                    break;
+                }
                 * (ctx + FE_CTX_VKIND + pidx) = FE_VK_SLICE;
                 * (ctx + FE_CTX_VBASE + pidx) = base;
                 * (code + c) = 0x48;
@@ -3143,12 +3273,11 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                     nfp2 = *(ctx + FE_CTX_ST_NF + psi);
                 }
                 let ntot = na * nfp2;
-                // 槽预算：[rbp+disp8] 只能寻址 slot 0..15，越界会静默写错位置 → 显式拒绝
-                if (ntot == 0 or base + ntot > 16) {
+                // 槽预算：数组形参的 N*元素槽全部落进帧槽 → 超出即显式拒绝（不生成半对代码）
+                if (ntot == 0 or not cg_slot_mark(ctx, base + ntot)) {
                     err = true;
                     break;
                 }
-                * (ctx + FE_CTX_SLOT) = base + ntot;
                 * (ctx + FE_CTX_VKIND + pidx) = if (psi != usize_max()) {
                     psi
                 } else {
@@ -3158,41 +3287,20 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 * (ctx + FE_CTX_ARR + pidx) = na;
                 var ak: usize = 0;
                 while (ak < ntot) {
-                    *(code + c) = 0x8b; // mov eax,[reg-8*ak]
-                    if (pidx == 0) {
-                        *(code + (c + 1)) = 0x47;
-                    } else if (pidx == 1) {
-                        *(code + (c + 1)) = 0x46;
-                    } else {
-                        *(code + (c + 1)) = 0x42;
-                    }
-                    * (code + (c + 2)) = (0 - (ak * 8)) as u8;
-                    c += 3;
-                    * (code + c) = 0x89; // mov [rbp-8*(base+ak+1)],eax
-                    * (code + (c + 1)) = 0x45;
-                    * (code + (c + 2)) = (0 - ((base + ak + 1) * 8)) as u8;
-                    c += 3;
+                    // mov eax,[reg-8*ak]（形参寄存器里是数组地址）
+                    c = cg_mem32(code, c, 0, 0x8b, 0, cg_arg_reg(pidx), (0 - (ak * 8)) as u32);
+                    c = cg_st_eax(code, c, base + ak); // mov [rbp-8*(base+ak+1)],eax
                     ak += 1;
                 }
             } else {
-                *(ctx + FE_CTX_SLOT) = base + 1;
+                if (not cg_slot_mark(ctx, base + 1)) {
+                    err = true;
+                    break;
+                }
                 * (ctx + FE_CTX_VKIND + pidx) = usize_max();
                 * (ctx + FE_CTX_VBASE + pidx) = base;
-                let disp: u8 = (0 - ((base + 1) * 8)) as u8;
                 // 64 位 spill：保留实参寄存器的高 32 位（枚举值按"打包字"跨函数传递）
-                * (code + c) = 0x48;
-                if (pidx == 0) {
-                    *(code + (c + 1)) = 0x89;
-                    * (code + (c + 2)) = 0x7d;
-                } else if (pidx == 1) {
-                    *(code + (c + 1)) = 0x89;
-                    * (code + (c + 2)) = 0x75;
-                } else {
-                    *(code + (c + 1)) = 0x89;
-                    * (code + (c + 2)) = 0x55;
-                }
-                * (code + (c + 3)) = disp;
-                c += 4;
+                c = cg_fslot(code, c, 0x48, 0x89, cg_arg_reg(pidx), base);
             }
             pidx += 1;
         }
@@ -3555,14 +3663,17 @@ const FE_CTX_FN_O: usize = 192;
 const FE_CTX_FN_L: usize = 200;
 const FE_CTX_FN_R: usize = 208;
 const FE_CTX_FN_N: usize = 216;
-const FE_CTX_ARR: usize = 224;
 const FE_CTX_PE: usize = 232;
 const FE_CTX_MAIN: usize = 233;
 const FE_CTX_LDEPTH: usize = 234; // 当前循环嵌套深度
 const FE_CTX_LCONT: usize = 236; // [4] 每层 continue 目标（代码偏移）
 const FE_CTX_LBRK: usize = 240; // [4][4] 每层 break 待回填位置
 const FE_CTX_LBRKN: usize = 250; // [4] 每层 break 计数
-const FE_CTX_SIZE: usize = 328;
+const FE_CTX_SIZE: usize = 384;
+/// [16] 每个符号的数组长度（0 = 不是数组）。放在 ctx 尾部：旧版把它挤在 [224..232)，
+/// 符号下标 ≥ 8 就会读到 PE/MAIN 等字段，于是第 10 个局部变量被误判成
+/// "数组整体当标量读"而编译失败（这也是"12 个 let 局部"过不去的第二个坑）。
+const FE_CTX_ARR: usize = 328;
 /// [8] 每个 struct 池条目是否为 enum（1 = enum，0 = struct）
 const FE_CTX_ENUMS: usize = 256;
 /// [12] 每个符号是否是 `[]u8` 切片形参（1 = 是）。只有元素宽度为 1 字节的切片才允许
@@ -3779,8 +3890,64 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [328]usize {
-    return [328]usize{
+fn fe_ctx_zero() -> [384]usize {
+    return [384]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -4427,14 +4594,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     let rnf = *(ctx + FE_CTX_ST_NF + retsi);
                     var rk: usize = 0;
                     while (rk < rnf) {
-                        *(code + c) = 0x8b; // mov eax,[rbp-8*(rbase+rk+1)]
-                        * (code + (c + 1)) = 0x45;
-                        * (code + (c + 2)) = (0 - ((rbase + rk + 1) * 8)) as u8;
-                        c += 3;
-                        * (code + c) = 0x89; // mov [rdx-8*rk], eax
-                        * (code + (c + 1)) = 0x42;
-                        * (code + (c + 2)) = (0 - (rk * 8)) as u8;
-                        c += 3;
+                        c = cg_ld_eax(code, c, rbase + rk); // mov eax,[rbp-8*(rbase+rk+1)]
+                        // mov [rdx-8*rk],eax（sret 指针 + disp32）
+                        c = cg_mem32(code, c, 0, 0x89, 0, 2, (0 - (rk * 8)) as u32);
                         rk += 1;
                     }
                     * pos = ra;
@@ -4525,16 +4687,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (code + (c + 1)) = 0x89;
                         * (code + (c + 2)) = 0xc1;
                         c += 3;
-                        * (code + c) = 0x48; // mov rdx,[rbp-8*(ps+1)]
-                        * (code + (c + 1)) = 0x8b;
-                        * (code + (c + 2)) = 0x95;
-                        put32le(code, c + 3, (0 - ((ps9 + 1) * 8)) as u32);
-                        c += 7;
-                        * (code + c) = 0x44; // mov r8d,[rbp-8*(ps+2)]
-                        * (code + (c + 1)) = 0x8b;
-                        * (code + (c + 2)) = 0x85;
-                        put32le(code, c + 3, (0 - ((ps9 + 2) * 8)) as u32);
-                        c += 7;
+                        c = cg_ld_rdx(code, c, ps9); // mov rdx,[rbp-ptr]
+                        c = cg_ld_r8d(code, c, ps9 + 1); // mov r8d,[rbp-len]
                         * (code + c) = 0x45; // xor r9d, r9d
                         * (code + (c + 1)) = 0x31;
                         * (code + (c + 2)) = 0xc9;
@@ -4559,15 +4713,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * (code + c) = 0xbf; // mov edi, 1
                     put32le(code, c + 1, 1);
                     c += 5;
-                    * (code + c) = 0x48; // mov rsi,[rbp-8*(ps+1)]
-                    * (code + (c + 1)) = 0x8b;
-                    * (code + (c + 2)) = 0xb5;
-                    put32le(code, c + 3, (0 - ((ps9 + 1) * 8)) as u32);
-                    c += 7;
-                    * (code + c) = 0x8b; // mov edx,[rbp-8*(ps+2)]
-                    * (code + (c + 1)) = 0x95;
-                    put32le(code, c + 2, (0 - ((ps9 + 2) * 8)) as u32);
-                    c += 6;
+                    c = cg_ld_rsi(code, c, ps9); // mov rsi,[rbp-ptr]
+                    c = cg_ld_edx(code, c, ps9 + 1); // mov edx,[rbp-len]
                     * (code + c) = 0xb8; // mov eax, 1 (write)
                     put32le(code, c + 1, 1);
                     c += 5;
@@ -4725,11 +4872,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             if (ce_peek(src, *pos) == 59) {
                 *pos += 1;
             }
-            // lea r8,[rbp-136]  → 4c 8d 85 78 ff ff ff
+            // lea r8,[rbp-(FE_FRAME-16)]：十进制缓冲区占帧最底部 16 字节。
+            // 缓冲区向下写 16 字节 → 落在 [rbp-FE_FRAME, rbp-(FE_FRAME-16))；
+            // 槽最多到 [rbp-8*FE_MAX_SLOTS] = [rbp-1920]，两者不重叠。
             * (code + c) = 0x4c;
             * (code + (c + 1)) = 0x8d;
             * (code + (c + 2)) = 0x85;
-            put32le(code, c + 3, (0 - 136) as u32);
+            put32le(code, c + 3, 0 - (FE_FRAME - 16));
             c += 7;
             // xor ecx,ecx
             * (code + c) = 0x31;
@@ -4843,8 +4992,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         if (kw_at(src, *pos, "match")) {
             *pos += 5;
             // 临时槽：tag 在 tslot、payload 在 tslot+1
-            let tslot = *(ctx + FE_CTX_SLOT);
-            * (ctx + FE_CTX_SLOT) = tslot + 2;
+            let tslot = cg_slot_take(ctx, 2);
+            if (tslot == usize_max()) {
+                *err = true; // 槽预算越界（FE_MAX_SLOTS）：显式拒绝
+                return c;
+            }
             // 主语是纯变量时直接按它的槽取 tag/payload（避免 32 位读丢掉打包枚举值的高 32 位）；
             // 枚举值变量 = 两个槽；标量变量 = 单字打包（高 32 = tag、低 32 = payload，跨函数传递的形态）；
             // 其它表达式 = 结果本身就是 tag（原行为）。
@@ -4856,52 +5008,22 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 if (*err) {
                     return c;
                 }
-                * (code + c) = 0x89; // mov [rbp-tmp],eax（tag）
-                * (code + (c + 1)) = 0x45;
-                * (code + (c + 2)) = (0 - ((tslot + 1) * 8)) as u8;
-                c += 3;
-                * (code + c) = 0xc7; // mov dword [rbp-tmp+1],0（无载荷）
-                * (code + (c + 1)) = 0x45;
-                * (code + (c + 2)) = (0 - ((tslot + 2) * 8)) as u8;
-                put32le(code, c + 3, 0);
-                c += 7;
+                c = cg_st_eax(code, c, tslot); // mov [rbp-tmp],eax（tag）
+                c = cg_st_dword_imm(code, c, tslot + 1, 0); // mov dword [rbp-tmp+1],0（无载荷）
             } else {
                 let svk = *(ctx + FE_CTX_VKIND + sidx);
                 let svb = *(ctx + FE_CTX_VBASE + sidx);
                 if (svk == FE_VK_ENUMV) {
-                    *(code + c) = 0x8b; // tag → tmp
-                    * (code + (c + 1)) = 0x45;
-                    * (code + (c + 2)) = (0 - ((svb + 1) * 8)) as u8;
-                    c += 3;
-                    * (code + c) = 0x89;
-                    * (code + (c + 1)) = 0x45;
-                    * (code + (c + 2)) = (0 - ((tslot + 1) * 8)) as u8;
-                    c += 3;
-                    * (code + c) = 0x8b; // payload → tmp+1
-                    * (code + (c + 1)) = 0x45;
-                    * (code + (c + 2)) = (0 - ((svb + 2) * 8)) as u8;
-                    c += 3;
+                    c = cg_ld_eax(code, c, svb); // tag → tmp
+                    c = cg_st_eax(code, c, tslot);
+                    c = cg_ld_eax(code, c, svb + 1); // payload → tmp+1
                 } else {
                     packed_subj = true;
-                    * (code + c) = 0x48; // mov rax,[rbp-变量槽]（整个打包字）
-                    * (code + (c + 1)) = 0x8b;
-                    * (code + (c + 2)) = 0x45;
-                    * (code + (c + 3)) = (0 - ((svb + 1) * 8)) as u8;
-                    c += 4;
-                    * (code + c) = 0x48; // mov [rbp-tmp],rax
-                    * (code + (c + 1)) = 0x89;
-                    * (code + (c + 2)) = 0x45;
-                    * (code + (c + 3)) = (0 - ((tslot + 1) * 8)) as u8;
-                    c += 4;
-                    * (code + c) = 0x8b; // payload = 低 32 位
-                    * (code + (c + 1)) = 0x45;
-                    * (code + (c + 2)) = (0 - ((svb + 1) * 8)) as u8;
-                    c += 3;
+                    c = cg_ld_rax(code, c, svb); // mov rax,[rbp-变量槽]（整个打包字）
+                    c = cg_st_rax(code, c, tslot); // mov [rbp-tmp],rax
+                    c = cg_ld_eax(code, c, svb); // payload = 低 32 位
                 }
-                * (code + c) = 0x89; // payload → tmp+1
-                * (code + (c + 1)) = 0x45;
-                * (code + (c + 2)) = (0 - ((tslot + 2) * 8)) as u8;
-                c += 3;
+                c = cg_st_eax(code, c, tslot + 1); // payload → tmp+1
             }
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) != 123) {
@@ -4942,10 +5064,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         *pos += 1;
                     }
                     ce_skip_ws(src, pos);
-                    * (code + c) = 0x8b;
-                    * (code + (c + 1)) = 0x45;
-                    * (code + (c + 2)) = (0 - ((tslot + 1) * 8)) as u8;
-                    c += 3;
+                    c = cg_ld_eax(code, c, tslot); // mov eax,[rbp-tmp]（tag）
                     * (code + c) = 0x48;
                     * (code + (c + 1)) = 0x3d;
                     put32le(code, c + 2, (if (is_true) {
@@ -5066,21 +5185,14 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     ce_skip_ws(src, pos);
                     // tag 与模式比较：枚举值变量的 tag 已在临时槽；打包主语要先取高 32 位
                     if (is_dot_pat and packed_subj) {
-                        *(code + c) = 0x48; // mov rax,[rbp-tmp]
-                        * (code + (c + 1)) = 0x8b;
-                        * (code + (c + 2)) = 0x45;
-                        * (code + (c + 3)) = (0 - ((tslot + 1) * 8)) as u8;
-                        c += 4;
+                        c = cg_ld_rax(code, c, tslot); // mov rax,[rbp-tmp]
                         * (code + c) = 0x48; // shr rax,32
                         * (code + (c + 1)) = 0xc1;
                         * (code + (c + 2)) = 0xe8;
                         * (code + (c + 3)) = 32;
                         c += 4;
                     } else {
-                        *(code + c) = 0x8b; // mov eax,[rbp-tmp]
-                        * (code + (c + 1)) = 0x45;
-                        * (code + (c + 2)) = (0 - ((tslot + 1) * 8)) as u8;
-                        c += 3;
+                        c = cg_ld_eax(code, c, tslot); // mov eax,[rbp-tmp]
                     }
                     * (code + c) = 0x48;
                     * (code + (c + 1)) = 0x3d; // cmp rax, imm32
@@ -5097,22 +5209,19 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             *err = true;
                             return c;
                         }
-                        let pslot9 = *(ctx + FE_CTX_SLOT);
-                        * (ctx + FE_CTX_SLOT) = pslot9 + 1;
+                        let pslot9 = cg_slot_take(ctx, 1);
+                        if (pslot9 == usize_max()) {
+                            *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                            return c;
+                        }
                         * (so + *ns) = pbind_o;
                         * (sl + *ns) = pbind_l;
                         * (ctx + FE_CTX_VKIND + *ns) = usize_max();
                         * (ctx + FE_CTX_VBASE + *ns) = pslot9;
                         * (ctx + FE_CTX_ARR + *ns) = 0;
                         * ns += 1;
-                        * (code + c) = 0x8b; // mov eax,[rbp-payload 临时槽]
-                        * (code + (c + 1)) = 0x45;
-                        * (code + (c + 2)) = (0 - ((tslot + 2) * 8)) as u8;
-                        c += 3;
-                        * (code + c) = 0x89; // mov [rbp-绑定槽],eax
-                        * (code + (c + 1)) = 0x45;
-                        * (code + (c + 2)) = (0 - ((pslot9 + 1) * 8)) as u8;
-                        c += 3;
+                        c = cg_ld_eax(code, c, tslot + 1); // mov eax,[rbp-payload 临时槽]
+                        c = cg_st_eax(code, c, pslot9); // mov [rbp-绑定槽],eax
                     }
                 }
                 ce_skip_ws(src, pos);
@@ -5197,12 +5306,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 nfe6 = *(ctx + FE_CTX_ST_NF + avk6);
             }
             // 分配：元素槽（绑定 NAME）+ 索引槽
-            let elem6 = *(ctx + FE_CTX_SLOT);
-            * (ctx + FE_CTX_SLOT) = elem6 + nfe6;
-            let ind6 = *(ctx + FE_CTX_SLOT);
-            * (ctx + FE_CTX_SLOT) = ind6 + 1;
-            // 槽预算：[rbp+disp8] 只能寻址 slot 0..15，越界显式拒绝
-            if (elem6 + nfe6 > 16 or ind6 > 15) {
+            let elem6 = cg_slot_take(ctx, nfe6);
+            let ind6 = cg_slot_take(ctx, 1);
+            // 槽预算：元素槽与索引槽都必须落在帧槽预算内（disp32，任意槽可达但不得出帧）
+            if (elem6 == usize_max() or ind6 == usize_max()) {
                 *err = true;
                 return c;
             }
@@ -5219,17 +5326,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * ns += 1;
             * pos += 1; // `{`
             // 索引 = 0
-            * (code + c) = 0xc7;
-            * (code + (c + 1)) = 0x45;
-            * (code + (c + 2)) = (0 - ((ind6 + 1) * 8)) as u8;
-            put32le(code, c + 3, 0);
-            c += 7;
+            c = cg_st_dword_imm(code, c, ind6, 0); // mov dword [rbp-idx],0
             let ltop6 = c;
             // 载入索引 → eax，比较 len
-            * (code + c) = 0x8b;
-            * (code + (c + 1)) = 0x45;
-            * (code + (c + 2)) = (0 - ((ind6 + 1) * 8)) as u8;
-            c += 3;
+            c = cg_ld_eax(code, c, ind6); // mov eax,[rbp-idx]
             * (code + c) = 0x3d; // cmp eax, imm32
             put32le(code, c + 1, alen6 as u32);
             c += 5;
@@ -5239,10 +5339,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             put32le(code, c + 2, 0);
             c += 6;
             // 元素 = arr[索引]：rcx = -idx*元素槽数 ; rdx = &slot[abase] ; 逐字段拷进元素槽
-            * (code + c) = 0x8b; // mov eax,[rbp-idx]
-            * (code + (c + 1)) = 0x45;
-            * (code + (c + 2)) = (0 - ((ind6 + 1) * 8)) as u8;
-            c += 3;
+            c = cg_ld_eax(code, c, ind6); // mov eax,[rbp-idx]
             * (code + c) = 0x48; // movsxd rcx,eax
             * (code + (c + 1)) = 0x63;
             * (code + (c + 2)) = 0xc8;
@@ -5258,11 +5355,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * (code + (c + 1)) = 0xf7;
             * (code + (c + 2)) = 0xd9;
             c += 3;
-            * (code + c) = 0x48; // lea rdx,[rbp-8*(abase+1)]
-            * (code + (c + 1)) = 0x8d;
-            * (code + (c + 2)) = 0x95;
-            put32le(code, c + 3, (0 - ((abase6 + 1) * 8)) as u32);
-            c += 7;
+            c = cg_lea_rdx(code, c, abase6); // lea rdx,[rbp-8*(abase6+1)]
             var fj6: usize = 0;
             while (fj6 < nfe6) {
                 if (fj6 > 0) {
@@ -5276,10 +5369,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 * (code + (c + 1)) = 0x04;
                 * (code + (c + 2)) = 0xca;
                 c += 3;
-                * (code + c) = 0x89; // mov [rbp-elem],eax
-                * (code + (c + 1)) = 0x45;
-                * (code + (c + 2)) = (0 - ((elem6 + fj6 + 1) * 8)) as u8;
-                c += 3;
+                c = cg_st_eax(code, c, elem6 + fj6); // mov [rbp-elem],eax
                 fj6 += 1;
             }
             // 循环体
@@ -5292,10 +5382,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 *pos += 1;
             }
             // 索引自增并回边
-            * (code + c) = 0xff; // inc dword [rbp-idx]
-            * (code + (c + 1)) = 0x45;
-            * (code + (c + 2)) = (0 - ((ind6 + 1) * 8)) as u8;
-            c += 3;
+            c = cg_inc_dword(code, c, ind6); // inc dword [rbp-idx]
             * (code + c) = 0xe9;
             put32le(code, c + 1, ((ltop6 as i64) - ((c + 5) as i64)) as u32);
             c += 5;
@@ -5535,8 +5622,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         *err = true;
                         return c;
                     }
-                    let sbase = *(ctx + FE_CTX_SLOT);
-                    * (ctx + FE_CTX_SLOT) = sbase + 2;
+                    let sbase = cg_slot_take(ctx, 2);
+                    if (sbase == usize_max()) {
+                        *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                        return c;
+                    }
                     * (so + *ns) = vos;
                     * (sl + *ns) = vls;
                     * (ctx + FE_CTX_VKIND + *ns) = FE_VK_STRLIT;
@@ -5557,18 +5647,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * (ctx + 2 + *(ctx + 1)) = ssite;
                     * (ctx + 66 + *(ctx + 1)) = dstart;
                     * (ctx + 1) = *(ctx + 1) + 1;
-                    // mov [rbp-8*(sbase+1)], rax
-                    * (code + c) = 0x48;
-                    * (code + (c + 1)) = 0x89;
-                    * (code + (c + 2)) = 0x85;
-                    put32le(code, c + 3, (0 - ((sbase + 1) * 8)) as u32);
-                    c += 7;
+                    c = cg_st_rax(code, c, sbase); // mov [rbp-8*(sbase+1)],rax
                     // mov dword [rbp-8*(sbase+2)], len
-                    * (code + c) = 0xc7;
-                    * (code + (c + 1)) = 0x85;
-                    put32le(code, c + 2, (0 - ((sbase + 2) * 8)) as u32);
-                    put32le(code, c + 6, dl as u32);
-                    c += 10;
+                    c = cg_st_dword_imm(code, c, sbase + 1, dl as u32);
                     ce_skip_ws(src, pos);
                     if (ce_peek(src, *pos) == 59) {
                         *pos += 1;
@@ -5598,9 +5679,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     let si0 = fe_ctx_find_struct(ctx, src, to0, tl0);
                     if (si0 != usize_max()) {
                         *pos += 1;
-                        let base0 = *(ctx + FE_CTX_SLOT);
-                        let nf0 = *(ctx + FE_CTX_ST_NF + si0);
-                        * (ctx + FE_CTX_SLOT) = base0 + nf0;
+                        let base0 = cg_slot_take(ctx, *(ctx + FE_CTX_ST_NF + si0));
+                        if (base0 == usize_max()) {
+                            *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                            return c;
+                        }
                         if (*ns >= FE_MAX_SYMS) {
                             *err = true;
                             return c;
@@ -5693,10 +5776,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                 if (asym7 != usize_max() and *(ctx + FE_CTX_ARR + asym7) > 0) {
                                     let abase7 = *(ctx + FE_CTX_VBASE + asym7);
                                     let alen7 = *(ctx + FE_CTX_ARR + asym7);
-                                    let pslot7 = *(ctx + FE_CTX_SLOT);
-                                    * (ctx + FE_CTX_SLOT) = pslot7 + 2;
-                                    if (*ns >= FE_MAX_SYMS) {
-                                        *err = true;
+                                    let pslot7 = cg_slot_take(ctx, 2);
+                                    if (pslot7 == usize_max() or *ns >= FE_MAX_SYMS) {
+                                        *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                                         return c;
                                     }
                                     let nidx7 = *ns;
@@ -5717,24 +5799,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                         * (ctx + FE_CTX_ELEM + nidx7) = avk7 + 1;
                                     }
                                     * ns += 1;
-                                    // lea rax,[rbp-8*(abase+1)] → 48 8d 85 disp32
-                                    * (code + c) = 0x48;
-                                    * (code + (c + 1)) = 0x8d;
-                                    * (code + (c + 2)) = 0x85;
-                                    put32le(code, c + 3, (0 - ((abase7 + 1) * 8)) as u32);
-                                    c += 7;
-                                    // mov [rbp-8*(pslot+1)],rax → 48 89 85 disp32
-                                    * (code + c) = 0x48;
-                                    * (code + (c + 1)) = 0x89;
-                                    * (code + (c + 2)) = 0x85;
-                                    put32le(code, c + 3, (0 - ((pslot7 + 1) * 8)) as u32);
-                                    c += 7;
-                                    // mov dword [rbp-8*(pslot+2)],len → c7 85 disp32 imm
-                                    * (code + c) = 0xc7;
-                                    * (code + (c + 1)) = 0x85;
-                                    put32le(code, c + 2, (0 - ((pslot7 + 2) * 8)) as u32);
-                                    put32le(code, c + 6, alen7 as u32);
-                                    c += 10;
+                                    c = cg_lea_rax(code, c, abase7); // lea rax,[rbp-8*(abase+1)]
+                                    c = cg_st_rax(code, c, pslot7); // mov [rbp-8*(pslot+1)],rax
+                                    // mov dword [rbp-8*(pslot+2)],len
+                                    c = cg_st_dword_imm(code, c, pslot7 + 1, alen7 as u32);
                                     * pos = r7;
                                     ce_skip_ws(src, pos);
                                     if (ce_peek(src, *pos) == 59) {
@@ -5794,7 +5862,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * pos = sx_scan_ident(src, *pos);
                         let tel4 = *pos - teo4;
                         ce_skip_ws(src, pos);
-                        if (ce_peek(src, *pos) == 123 and n4 > 0 and n4 <= 16) {
+                        if (ce_peek(src, *pos) == 123 and n4 > 0 and n4 <= FE_MAX_SLOTS) {
                             let esi4 = fe_ctx_find_struct(ctx, src, teo4, tel4);
                             if (esi4 != usize_max()) {
                                 // `[N]S{ S{ f: e, ... }, ... }`：元素占 nfp4 个槽，
@@ -5805,13 +5873,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                     return c;
                                 }
                                 let nfp4 = *(ctx + FE_CTX_ST_NF + esi4);
-                                let base4s = *(ctx + FE_CTX_SLOT);
-                                // 槽预算：[rbp+disp8] 只能寻址 slot 0..15，越界会静默写错位置
-                                if (nfp4 == 0 or base4s + n4 * nfp4 > 16) {
+                                let base4s = cg_slot_take(ctx, n4 * nfp4);
+                                // 槽预算：N*元素槽必须落进帧槽预算（disp32，任意槽可达但不得出帧）
+                                if (nfp4 == 0 or base4s == usize_max()) {
                                     *err = true;
                                     return c;
                                 }
-                                * (ctx + FE_CTX_SLOT) = base4s + n4 * nfp4;
                                 if (*ns >= FE_MAX_SYMS) {
                                     *err = true;
                                     return c;
@@ -5891,10 +5958,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                 continue;
                             }
                             * pos += 1;
-                            let base4 = *(ctx + FE_CTX_SLOT);
-                            * (ctx + FE_CTX_SLOT) = base4 + n4;
-                            if (*ns >= FE_MAX_SYMS) {
-                                *err = true;
+                            let base4 = cg_slot_take(ctx, n4);
+                            if (base4 == usize_max() or *ns >= FE_MAX_SYMS) {
+                                *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                                 return c;
                             }
                             let idx4 = *ns;
@@ -6083,10 +6149,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     if (retid != usize_max() and *(ctx + FE_CTX_ENUMS + retid) != 0) {
                         // 枚举值返回：callee 在 rax 里给打包字（高 32 = tag、低 32 = payload）
                         // → 拆进变量的两槽（tag 槽 + payload 槽）
-                        let be3 = *(ctx + FE_CTX_SLOT);
-                        * (ctx + FE_CTX_SLOT) = be3 + 2;
-                        if (*ns >= FE_MAX_SYMS) {
-                            *err = true;
+                        let be3 = cg_slot_take(ctx, 2);
+                        if (be3 == usize_max() or *ns >= FE_MAX_SYMS) {
+                            *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                             return c;
                         }
                         * (so + *ns) = vo3;
@@ -6110,14 +6175,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (code + (c + 2)) = 0xe9;
                         * (code + (c + 3)) = 32;
                         c += 4;
-                        * (code + c) = 0x89; // mov [rbp-tag 槽],ecx
-                        * (code + (c + 1)) = 0x4d;
-                        * (code + (c + 2)) = (0 - ((be3 + 1) * 8)) as u8;
-                        c += 3;
-                        * (code + c) = 0x89; // mov [rbp-payload 槽],eax
-                        * (code + (c + 1)) = 0x45;
-                        * (code + (c + 2)) = (0 - ((be3 + 2) * 8)) as u8;
-                        c += 3;
+                        c = cg_st_ecx(code, c, be3); // mov [rbp-tag 槽],ecx
+                        c = cg_st_eax(code, c, be3 + 1); // mov [rbp-payload 槽],eax
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
                             *pos += 1;
@@ -6126,10 +6185,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     }
                     if (retid != usize_max()) {
                         let nf3 = *(ctx + FE_CTX_ST_NF + retid);
-                        let base3 = *(ctx + FE_CTX_SLOT);
-                        * (ctx + FE_CTX_SLOT) = base3 + nf3;
-                        if (*ns >= FE_MAX_SYMS) {
-                            *err = true;
+                        let base3 = cg_slot_take(ctx, nf3);
+                        if (base3 == usize_max() or *ns >= FE_MAX_SYMS) {
+                            *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                             return c;
                         }
                         let idx3 = *ns;
@@ -6138,12 +6196,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (ctx + FE_CTX_VKIND + idx3) = retid;
                         * (ctx + FE_CTX_VBASE + idx3) = base3;
                         * ns += 1;
-                        // lea rdx,[rbp-8*(base3+1)] → 48 8d 55 disp8
-                        * (code + c) = 0x48;
-                        * (code + (c + 1)) = 0x8d;
-                        * (code + (c + 2)) = 0x55;
-                        * (code + (c + 3)) = (0 - ((base3 + 1) * 8)) as u8;
-                        c += 4;
+                        c = cg_lea_rdx(code, c, base3); // lea rdx,[rbp-8*(base3+1)]
                         * pos = co;
                         c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
                             f_np, nf, cs, cto, ctl, nc, ctx);
@@ -6234,8 +6287,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     if (vidx != usize_max()) {
                         *pos = vda;
                         ce_skip_ws(src, pos);
-                        let basee = *(ctx + FE_CTX_SLOT);
-                        * (ctx + FE_CTX_SLOT) = basee + 2;
+                        let basee = cg_slot_take(ctx, 2);
+                        if (basee == usize_max()) {
+                            *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                            return c;
+                        }
                         // payload 先求值（符号此时尚未登记，名字解析仍指向外层）
                         if (ce_peek(src, *pos) == 40) {
                             *pos += 1;
@@ -6254,11 +6310,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             }
                         } else {
                             // 无载荷变体：payload 槽清零
-                            *(code + c) = 0xc7; // mov dword [rbp-payload 槽],0
-                            * (code + (c + 1)) = 0x45;
-                            * (code + (c + 2)) = (0 - ((basee + 2) * 8)) as u8;
-                            put32le(code, c + 3, 0);
-                            c += 7;
+                            c = cg_st_dword_imm(code, c, basee + 1, 0);
                         }
                         if (*ns >= FE_MAX_SYMS) {
                             *err = true;
@@ -6270,11 +6322,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (ctx + FE_CTX_VBASE + *ns) = basee;
                         * (ctx + FE_CTX_ARR + *ns) = 0;
                         * ns += 1;
-                        * (code + c) = 0xc7; // mov dword [rbp-tag 槽],变体序号
-                        * (code + (c + 1)) = 0x45;
-                        * (code + (c + 2)) = (0 - ((basee + 1) * 8)) as u8;
-                        put32le(code, c + 3, vidx as u32);
-                        c += 7;
+                        // mov dword [rbp-tag 槽],变体序号
+                        c = cg_st_dword_imm(code, c, basee, vidx as u32);
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
                             *pos += 1;
@@ -6299,30 +6348,21 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             return c;
                         }
                         * pos = cdq;
-                        let bb = *(ctx + FE_CTX_SLOT);
-                        * (ctx + FE_CTX_SLOT) = bb + 2;
+                        let bb = cg_slot_take(ctx, 2);
+                        if (bb == usize_max()) {
+                            *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                            return c;
+                        }
                         * (so + *ns) = voe;
                         * (sl + *ns) = vle;
                         * (ctx + FE_CTX_VKIND + *ns) = FE_VK_ENUMV;
                         * (ctx + FE_CTX_VBASE + *ns) = bb;
                         * (ctx + FE_CTX_ARR + *ns) = 0;
                         * ns += 1;
-                        * (code + c) = 0x8b; // mov eax,[rbp-源 tag 槽]
-                        * (code + (c + 1)) = 0x45;
-                        * (code + (c + 2)) = (0 - ((sbase2 + 1) * 8)) as u8;
-                        c += 3;
-                        * (code + c) = 0x89; // mov [rbp-目标 tag 槽],eax
-                        * (code + (c + 1)) = 0x45;
-                        * (code + (c + 2)) = (0 - ((bb + 1) * 8)) as u8;
-                        c += 3;
-                        * (code + c) = 0x8b; // mov eax,[rbp-源 payload 槽]
-                        * (code + (c + 1)) = 0x45;
-                        * (code + (c + 2)) = (0 - ((sbase2 + 2) * 8)) as u8;
-                        c += 3;
-                        * (code + c) = 0x89; // mov [rbp-目标 payload 槽],eax
-                        * (code + (c + 1)) = 0x45;
-                        * (code + (c + 2)) = (0 - ((bb + 2) * 8)) as u8;
-                        c += 3;
+                        c = cg_ld_eax(code, c, sbase2); // mov eax,[rbp-源 tag 槽]
+                        c = cg_st_eax(code, c, bb); // mov [rbp-目标 tag 槽],eax
+                        c = cg_ld_eax(code, c, sbase2 + 1); // mov eax,[rbp-源 payload 槽]
+                        c = cg_st_eax(code, c, bb + 1); // mov [rbp-目标 payload 槽],eax
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
                             *pos += 1;
@@ -6373,17 +6413,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                 }
                             } else {
                                 // 无载荷变体：payload 槽清零
-                                *(code + c) = 0xc7; // mov dword [rbp-payload 槽],0
-                                * (code + (c + 1)) = 0x45;
-                                * (code + (c + 2)) = (0 - ((abase + 2) * 8)) as u8;
-                                put32le(code, c + 3, 0);
-                                c += 7;
+                                c = cg_st_dword_imm(code, c, abase + 1, 0);
                             }
-                            * (code + c) = 0xc7; // mov dword [rbp-tag 槽],变体序号
-                            * (code + (c + 1)) = 0x45;
-                            * (code + (c + 2)) = (0 - ((abase + 1) * 8)) as u8;
-                            put32le(code, c + 3, vid2 as u32);
-                            c += 7;
+                            // mov dword [rbp-tag 槽],变体序号
+                            c = cg_st_dword_imm(code, c, abase, vid2 as u32);
                             ce_skip_ws(src, pos);
                             if (ce_peek(src, *pos) == 59) {
                                 *pos += 1;
@@ -6421,22 +6454,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         FE_VK_ENUMV and (crq >= @len(src) or src[crq] == 59)) {
                         let lb2 = *(ctx + FE_CTX_VBASE + clsym);
                         let rb2 = *(ctx + FE_CTX_VBASE + crsym);
-                        * (code + c) = 0x8b; // mov eax,[rbp-源 tag 槽]
-                        * (code + (c + 1)) = 0x45;
-                        * (code + (c + 2)) = (0 - ((rb2 + 1) * 8)) as u8;
-                        c += 3;
-                        * (code + c) = 0x89; // mov [rbp-目标 tag 槽],eax
-                        * (code + (c + 1)) = 0x45;
-                        * (code + (c + 2)) = (0 - ((lb2 + 1) * 8)) as u8;
-                        c += 3;
-                        * (code + c) = 0x8b; // mov eax,[rbp-源 payload 槽]
-                        * (code + (c + 1)) = 0x45;
-                        * (code + (c + 2)) = (0 - ((rb2 + 2) * 8)) as u8;
-                        c += 3;
-                        * (code + c) = 0x89; // mov [rbp-目标 payload 槽],eax
-                        * (code + (c + 1)) = 0x45;
-                        * (code + (c + 2)) = (0 - ((lb2 + 2) * 8)) as u8;
-                        c += 3;
+                        c = cg_ld_eax(code, c, rb2); // mov eax,[rbp-源 tag 槽]
+                        c = cg_st_eax(code, c, lb2); // mov [rbp-目标 tag 槽],eax
+                        c = cg_ld_eax(code, c, rb2 + 1); // mov eax,[rbp-源 payload 槽]
+                        c = cg_st_eax(code, c, lb2 + 1); // mov [rbp-目标 payload 槽],eax
                         * pos = crq;
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
@@ -6507,12 +6528,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     }
                     if (is_try5) {
                         // --- `let NAME = try CALL(...);` ---
-                        let bslot5 = *(ctx + FE_CTX_SLOT);
-                        if (bslot5 + 1 > 15 or *ns >= FE_MAX_SYMS) {
-                            *err = true; // 槽预算（[rbp+disp8] 只到 slot 14）/ 符号表满
+                        let bslot5 = cg_slot_take(ctx, 1);
+                        if (bslot5 == usize_max() or *ns >= FE_MAX_SYMS) {
+                            *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                             return c;
                         }
-                        * (ctx + FE_CTX_SLOT) = bslot5 + 1;
                         * pos = call_o;
                         c = fe_primary(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
                             f_np, nf, cs, cto, ctl, nc, ctx);
@@ -6587,12 +6607,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * pos += 1;
                     ce_skip_ws(src, pos);
                     // 槽预算：结果槽 + 绑定槽
-                    let cslot5 = *(ctx + FE_CTX_SLOT);
-                    if (cslot5 + 2 > 15 or *ns + 2 > FE_MAX_SYMS) {
-                        *err = true;
+                    let cslot5 = cg_slot_take(ctx, 2);
+                    if (cslot5 == usize_max() or *ns + 2 > FE_MAX_SYMS) {
+                        *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                         return c;
                     }
-                    * (ctx + FE_CTX_SLOT) = cslot5 + 2;
                     // 结果变量（成功/失败两条路径都写它的槽）
                     var cs5 = fe_sym_find(so, sl, *ns, src, vo5, vl5);
                     if (cs5 == usize_max()) {
@@ -6618,10 +6637,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     c += 5;
                     * (code + (jerr5 + 1)) = ((c as i64) - ((jerr5 + 2) as i64)) as u8;
                     // 错误路径：绑定 `e` = 错误 tag（单槽标量，只在 handler 内可见）
-                    * (code + c) = 0x89; // mov [rbp-绑定槽],edx
-                    * (code + (c + 1)) = 0x55;
-                    * (code + (c + 2)) = (0 - ((cslot5 + 2) * 8)) as u8;
-                    c += 3;
+                    c = cg_st_edx(code, c, cslot5 + 1); // mov [rbp-绑定槽],edx
                     let ns_save5 = *ns;
                     * (so + *ns) = ebo5;
                     * (sl + *ns) = ebl5;
@@ -6720,12 +6736,16 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 *err = true;
                 return c;
             }
+            let slot = cg_slot_take(ctx, 1);
+            if (slot == usize_max()) {
+                *err = true; // 槽预算越界（FE_MAX_SLOTS）：显式拒绝，绝不发错位移
+                return c;
+            }
             sym = *ns;
             * (so + sym) = vo;
             * (sl + sym) = vl;
             * (ctx + FE_CTX_VKIND + sym) = usize_max();
-            * (ctx + FE_CTX_VBASE + sym) = *(ctx + FE_CTX_SLOT);
-            * (ctx + FE_CTX_SLOT) = *(ctx + FE_CTX_SLOT) + 1;
+            * (ctx + FE_CTX_VBASE + sym) = slot;
             * ns += 1;
         }
         c = cg_store_slot(code, c, *(ctx + FE_CTX_VBASE + sym));
@@ -6951,10 +6971,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             let lvk = *(ctx + FE_CTX_VKIND + lsym);
             if (lvk == FE_VK_SLICE or lvk == FE_VK_STRLIT) {
                 let lslot = *(ctx + FE_CTX_VBASE + lsym) + 1;
-                * (code + c0) = 0x8b;
-                * (code + (c0 + 1)) = 0x45;
-                * (code + (c0 + 2)) = (0 - ((lslot + 1) * 8)) as u8;
-                return c0 + 3;
+                return cg_ld_eax(code, c0, lslot); // mov eax,[rbp-8*(lslot+1)]（len 槽）
             }
             if (*(ctx + FE_CTX_ARR + lsym) == 0) {
                 *err = true;
@@ -7258,10 +7275,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         }
                         if (eq >= @len(src) or (src[eq] != 46 and src[eq] != 91)) {
                             let ebase = *(ctx + FE_CTX_VBASE + esym);
-                            * (code + c) = 0x8b; // mov ecx,[rbp-tag 槽]
-                            * (code + (c + 1)) = 0x4d;
-                            * (code + (c + 2)) = (0 - ((ebase + 1) * 8)) as u8;
-                            c += 3;
+                            c = cg_ld_ecx(code, c, ebase); // mov ecx,[rbp-tag 槽]
                             * (code + c) = 0x48; // mov rax,rcx
                             * (code + (c + 1)) = 0x89;
                             * (code + (c + 2)) = 0xc8;
@@ -7271,10 +7285,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                             * (code + (c + 2)) = 0xe0;
                             * (code + (c + 3)) = 32;
                             c += 4;
-                            * (code + c) = 0x8b; // mov ecx,[rbp-payload 槽]
-                            * (code + (c + 1)) = 0x4d;
-                            * (code + (c + 2)) = (0 - ((ebase + 2) * 8)) as u8;
-                            c += 3;
+                            c = cg_ld_ecx(code, c, ebase + 1); // mov ecx,[rbp-payload 槽]
                             * (code + c) = 0x48; // or rax,rcx（payload → 低 32 位）
                             * (code + (c + 1)) = 0x09;
                             * (code + (c + 2)) = 0xc8;
@@ -7315,17 +7326,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         }
                         if (aq >= @len(src) or (src[aq] != 46 and src[aq] != 91)) {
                             let vbase2 = *(ctx + FE_CTX_VBASE + asym);
-                            * (code + c) = 0x48;
-                            * (code + (c + 1)) = 0x8d;
-                            if (nargs == 0) {
-                                *(code + (c + 2)) = 0x7d;
-                            } else if (nargs == 1) {
-                                *(code + (c + 2)) = 0x75;
-                            } else {
-                                *(code + (c + 2)) = 0x55;
-                            }
-                            * (code + (c + 3)) = (0 - ((vbase2 + 1) * 8)) as u8;
-                            c += 4;
+                            // lea reg[nargs],[rbp-8*(vbase2+1)]（disp32）
+                            c = cg_fslot(code, c, 0x48, 0x8d, cg_arg_reg(nargs), vbase2);
                             * pos = aa;
                             passed_struct = true;
                         }
@@ -7467,10 +7469,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 * (code + (csl + 2)) = 0x14;
                 * (code + (csl + 3)) = 0xca;
                 csl += 4;
-                * (code + csl) = 0x8b; // mov eax,[rdx-8*字段号]
-                * (code + (csl + 1)) = 0x42;
-                * (code + (csl + 2)) = (0 - (fo1 * 8)) as u8;
-                csl += 3;
+                // mov eax,[rdx-8*字段号]（disp32）
+                csl = cg_mem32(code, csl, 0, 0x8b, 0, 2, (0 - (fo1 * 8)) as u32);
                 return csl;
             }
             * (code + csl) = 0x8b; // mov eax,[rdx+rcx*8]
@@ -7576,11 +7576,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             *err = true; // 数组整体不能当标量值读取（必须带下标）
             return c0;
         }
-        let disp: u8 = (0 - ((slot + 1) * 8)) as u8;
-        * (code + c0) = 0x8b;
-        * (code + (c0 + 1)) = 0x45;
-        * (code + (c0 + 2)) = disp;
-        return c0 + 3;
+        return cg_ld_eax(code, c0, slot); // mov eax,[rbp-8*(slot+1)]（disp32）
     }
     if (ch < 48 or ch > 57) {
         *err = true;

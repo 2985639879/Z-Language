@@ -300,6 +300,14 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_literal_mismatch(toks, n, base);
     // --- 未知字段：`let x = Type{...}` 后 `x.field` 中 field 不是 Type 的成员
     count += sc_scan_unknown_field(toks, n, base);
+    // --- 未声明的 `undefined`（它不是内建名）
+    count += sc_scan_undefined_ident(toks, n, base);
+    // --- 主报错之后的 `<unknown>` 类型退化：`v(..)` / `v.f` / `if (v) |x|`
+    count += sc_scan_unknown_var_uses(toks, n, base);
+    // --- E0401 之后初始化式退化为 `bool`：`return m;` 再报一条 E0202（仅同文件、无 import）
+    if (sc_has_import(toks, n) == false) {
+        count += sc_scan_degraded_bool_uses(toks, n, base);
+    }
     // --- 函数体内：非 block-like 语句必须以 `;` 结束（下一行前），否则在下一个 token 上报 E0104
     count += sc_scan_bodies(toks, n);
     @free(toks_raw, alloc_size * SC_TOK_BYTES);
@@ -4895,6 +4903,9 @@ fn sc_scan_error_match_exhaustive(toks: *mut selflex.Tok, n: usize, src_base: *m
                                                         let dt = sc_tk(toks, r2);
                                                         sc_report("E0606", dt.line, dt.col);
                                                         count += 1;
+                                                        // 绑定名未成立：臂内每次使用再报一条 E0201
+                                                        count += sc_unbound_binding(toks, n,
+                                                            src_base, nx2);
                                                     }
                                                 }
                                             }
@@ -5876,6 +5887,18 @@ fn sc_scan_constraint_violations(toks: *mut selflex.Tok, n: usize, src_base: *mu
     let p_pi = (&mut pi[0]) as *mut usize;
     let p_co = (&mut co[0]) as *mut usize;
     let p_cl = (&mut cl[0]) as *mut usize;
+    // 「泛型函数体内的比较」去重表（按 n 在堆上定尺）
+    let cmpc = n + 8;
+    var cdo_raw = @alloc(cmpc * 8) catch |e| {
+        return 0;
+    };
+    var cdl_raw = @alloc(cmpc * 8) catch |e| {
+        @free(cdo_raw, cmpc * 8);
+        return 0;
+    };
+    let p_cdo = cdo_raw as *mut usize;
+    let p_cdl = cdl_raw as *mut usize;
+    var ncmp: usize = 0;
     var count: usize = 0;
     var i: usize = 0;
     while (i < n) {
@@ -6028,6 +6051,9 @@ fn sc_scan_constraint_violations(toks: *mut selflex.Tok, n: usize, src_base: *mu
                     if (bad) {
                         sc_report("E0501", t.line, t.col);
                         count += 1;
+                        // 泛型函数体内的比较在具体类型非数值时还会再报一条 E0202
+                        count += sc_cmp_body(toks, t, n, src_base, ty_name, p_cdo, p_cdl, (&mut ncmp)
+                            as *mut usize, cmpc);
                     }
                 }
             }
@@ -6100,6 +6126,8 @@ fn sc_scan_constraint_violations(toks: *mut selflex.Tok, n: usize, src_base: *mu
         }
         i += 1;
     }
+    @free(cdl_raw, cmpc * 8);
+    @free(cdo_raw, cmpc * 8);
     return count;
 }
 
@@ -9730,5 +9758,902 @@ fn sc_scan_bodies(toks: *mut selflex.Tok, n: usize) -> usize {
         }
         i += 1;
     }
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// C-16：**主报错之后的次级诊断**
+//
+// 参考实现把出错的初始化式/绑定类型记为 `<unknown>`，之后对它的调用、字段访问、
+// 可空捕获都会再各报一条；另有几个「类型退化」的确定形态。全部只在**已经报过主错误**
+// （或形态本身可证）时才判定——宁漏报，不误报。
+//
+//   (a) `undefined` 不是内建名 → E0201（报在 `undefined` 上）
+//   (b) `let v = <泛型当值 E0500 / 泛型推断失败 E0502>` 之后：
+//       `v(...)` → E0202、`v.f` → E0203、`if (v) |y|` → E0402（都报在 `v` 上）
+//   (c) `let m = <可空值参与算术>`（E0401）之后 `return m;`：m 的类型退化为 `bool`
+//       → 在非 `bool` 返回的函数里再报 E0202（报在 `m` 上）
+//   (d) 泛型函数体内针对类型形参的比较（`a > b`）在实参为非数值类型时 → E0202
+//
+// 所有表一律按 `n` 在**堆上**定尺，写入前判 cap；不得出现固定容量盲写。
+// ---------------------------------------------------------------------------
+
+/// 上一个非 trivia token 下标（没有则返回 usize_max()）。
+fn sc_pv(toks: *mut selflex.Tok, i: usize) -> usize {
+    var p = i;
+    while (p > 0) {
+        p -= 1;
+        if (not sc_is_trivia(sc_tk(toks, p).tag)) {
+            return p;
+        }
+    }
+    return usize_max();
+}
+
+/// `i` 所在块的右花括号下标（找不到返回 n）。
+fn sc_block_end_at(toks: *mut selflex.Tok, n: usize, i: usize) -> usize {
+    var depth: usize = 0;
+    var open = usize_max();
+    var p = i;
+    while (p > 0) {
+        p -= 1;
+        let t = sc_tk(toks, p);
+        if (t.tag == selflex.tag_id("r_brace")) {
+            depth += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("l_brace")) {
+            if (depth == 0) {
+                open = p;
+                break;
+            }
+            depth -= 1;
+        }
+    }
+    if (open == usize_max()) {
+        return n;
+    }
+    var d: usize = 0;
+    var q = open;
+    while (q < n) {
+        let tq = sc_tk(toks, q);
+        if (tq.tag == selflex.tag_id("l_brace")) {
+            d += 1;
+        } else if (tq.tag == selflex.tag_id("r_brace")) {
+            d -= 1;
+            if (d == 0) {
+                return q;
+            }
+        }
+        q += 1;
+    }
+    return n;
+}
+
+/// 该名字是否是本文件的泛型声明：1 = 泛型 fn，2 = 泛型聚合（struct/class/enum/interface），
+/// 0 = 不是泛型声明（含非泛型声明与未声明）。
+fn sc_genkind(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, nm: selflex.Tok) -> usize {
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_fn") or t.tag == selflex.tag_id("kw_struct") or t.tag ==
+            selflex.tag_id("kw_class") or t.tag == selflex.tag_id("kw_enum") or t.tag == selflex.
+            tag_id("kw_interface")) {
+            let k = sc_nn(toks, n, i + 1);
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident") and sc_tk(toks, k).len
+                == nm.len and blk_eq(src_base, sc_tk(toks, k).off, nm.off, nm.len)) {
+                let lt = sc_nn(toks, n, k + 1);
+                if (lt < n and sc_tk(toks, lt).tag == selflex.tag_id("lt")) {
+                    if (t.tag == selflex.tag_id("kw_fn")) {
+                        return 1;
+                    }
+                    return 2;
+                }
+                return 0;
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// (a) `undefined`：Z 没有这个内建名，参考实现按未声明标识符报 E0201。
+//     只在整份文件没有任何声明叫 `undefined` 时判定；声明位/字段名/参数名不算使用。
+// ---------------------------------------------------------------------------
+fn sc_scan_undefined_ident(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    if (n == 0) {
+        return 0;
+    }
+    let cap = n + 8;
+    var names_raw = @alloc(cap * 16) catch |e| {
+        return 0;
+    };
+    let names: *mut str = names_raw as *mut str;
+    let cnt = sc_collect_names(toks, n, src_base, names, cap);
+    var declared = false;
+    var d: usize = 0;
+    while (d < cnt) {
+        if (text.eql(*((names + d)), "undefined")) {
+            declared = true;
+            break;
+        }
+        d += 1;
+    }
+    var count: usize = 0;
+    if (not declared) {
+        var i: usize = 0;
+        while (i < n) {
+            let t = sc_tk(toks, i);
+            if (t.tag == selflex.tag_id("ident") and sc_word_is(toks, i, src_base, "undefined")) {
+                // 声明位（`fn/let/var/const/struct/class/enum/interface NAME`）与字段名（`x.NAME`）
+                var prev_ok = true;
+                let p = sc_pv(toks, i);
+                if (p != usize_max()) {
+                    let pt = sc_tk(toks, p);
+                    if (pt.tag == selflex.tag_id("dot") or pt.tag == selflex.tag_id("kw_fn") or
+                        pt.tag == selflex.tag_id("kw_let") or pt.tag == selflex.tag_id("kw_var") or
+                        pt.tag == selflex.tag_id("kw_const") or pt.tag == selflex.tag_id("kw_struct")
+                        or pt.tag == selflex.tag_id("kw_class") or pt.tag == selflex.tag_id(
+                        "kw_enum") or pt.tag == selflex.tag_id("kw_interface")) {
+                        prev_ok = false;
+                    }
+                }
+                // 字段/参数声明（`NAME:`）
+                var next_ok = true;
+                let nx = sc_nn(toks, n, i + 1);
+                if (nx < n and sc_tk(toks, nx).tag == selflex.tag_id("colon")) {
+                    next_ok = false;
+                }
+                if (prev_ok and next_ok) {
+                    sc_report("E0201", t.line, t.col);
+                    count += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+    @free(names_raw, cap * 16);
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// (b) `<unknown>` 类型的局部变量：`let v = <泛型当值/泛型推断失败>;` 之后的三种使用。
+//     poison 源（与既有主报错形态完全同形，避免额外误报）：
+//       1. `= GENERIC_FN ;`                       （E0500 泛型函数当值）
+//       2. `= GENERIC_AGG { ... }` 且 let 无标注   （E0502 泛型聚合推断失败）
+//       3. `= GENERIC_FN ( ... )` 且类型形参只出现在返回类型（E0502 函数推断失败）
+// ---------------------------------------------------------------------------
+fn sc_scan_unknown_var_uses(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    if (n == 0) {
+        return 0;
+    }
+    let cap = n + 8;
+    var off_raw = @alloc(cap * 8) catch |e| {
+        return 0;
+    };
+    var len_raw = @alloc(cap * 8) catch |e| {
+        @free(off_raw, cap * 8);
+        return 0;
+    };
+    var from_raw = @alloc(cap * 8) catch |e| {
+        @free(len_raw, cap * 8);
+        @free(off_raw, cap * 8);
+        return 0;
+    };
+    var to_raw = @alloc(cap * 8) catch |e| {
+        @free(from_raw, cap * 8);
+        @free(len_raw, cap * 8);
+        @free(off_raw, cap * 8);
+        return 0;
+    };
+    let p_off = off_raw as *mut usize;
+    let p_len = len_raw as *mut usize;
+    let p_from = from_raw as *mut usize;
+    let p_to = to_raw as *mut usize;
+    var np: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag != selflex.tag_id("kw_let") and t.tag != selflex.tag_id("kw_var")) {
+            i += 1;
+            continue;
+        }
+        let k = sc_nn(toks, n, i + 1);
+        if (k >= n or sc_tk(toks, k).tag != selflex.tag_id("ident")) {
+            i += 1;
+            continue;
+        }
+        // 找 `=`
+        var eq = usize_max();
+        var guard: usize = 0;
+        var q = k + 1;
+        while (q < n and guard < 32) {
+            guard += 1;
+            let tq = sc_tk(toks, q);
+            if (tq.tag == selflex.tag_id("eq")) {
+                eq = q;
+                break;
+            }
+            if (tq.tag == selflex.tag_id("semicolon")) {
+                break;
+            }
+            q += 1;
+        }
+        if (eq == usize_max()) {
+            i += 1;
+            continue;
+        }
+        let v = sc_nn(toks, n, eq + 1);
+        if (v >= n or sc_tk(toks, v).tag != selflex.tag_id("ident")) {
+            i += 1;
+            continue;
+        }
+        let vt = sc_tk(toks, v);
+        let gk = sc_genkind(toks, n, src_base, vt);
+        let nx = sc_nn(toks, n, v + 1);
+        var poison = false;
+        if (gk == 1 and nx < n and sc_tk(toks, nx).tag == selflex.tag_id("semicolon")) {
+            poison = true;
+        }
+        if (gk == 2 and nx < n and sc_tk(toks, nx).tag == selflex.tag_id("l_brace")) {
+            // 与 sc_scan_inference_failures (a) 同形：let 名到 `=` 之间没有 `: 类型` 标注
+            var annotated = false;
+            var q2 = k + 1;
+            while (q2 < eq) {
+                if (sc_tk(toks, q2).tag == selflex.tag_id("colon")) {
+                    annotated = true;
+                    break;
+                }
+                q2 += 1;
+            }
+            if (not annotated) {
+                poison = true;
+            }
+        }
+        if (gk == 1 and nx < n and sc_tk(toks, nx).tag == selflex.tag_id("l_paren")) {
+            // 方法调用（`recv.mk()`）不判定：接收者类型需要推断
+            let pv = sc_pv(toks, v);
+            var is_method = false;
+            if (pv != usize_max() and sc_tk(toks, pv).tag == selflex.tag_id("dot")) {
+                is_method = true;
+            }
+            if (not is_method and sc_generic_fn_param_unused(toks, n, src_base, vt) == 1) {
+                poison = true;
+            }
+        }
+        if (poison and np < cap) {
+            *(p_off + np) = sc_tk(toks, k).off;
+            * (p_len + np) = sc_tk(toks, k).len;
+            * (p_from + np) = nx;
+            * (p_to + np) = sc_next_redecl(toks, n, src_base, nx, sc_block_end_at(toks, n, i),
+                sc_tk(toks, k));
+            np += 1;
+        }
+        i += 1;
+    }
+    // 用途扫描
+    var count: usize = 0;
+    var pi: usize = 0;
+    while (pi < np) {
+        let noff = *(p_off + pi);
+        let nlen = *(p_len + pi);
+        var j = *(p_from + pi);
+        let jend = *(p_to + pi);
+        while (j < jend and j < n) {
+            let t = sc_tk(toks, j);
+            if (t.tag != selflex.tag_id("ident") or t.len != nlen or not blk_eq(src_base, t.off,
+                noff, nlen)) {
+                j += 1;
+                continue;
+            }
+            let pv = sc_pv(toks, j);
+            var prev_dot = false;
+            var prev_if_paren = false;
+            if (pv != usize_max()) {
+                let pt = sc_tk(toks, pv);
+                if (pt.tag == selflex.tag_id("dot")) {
+                    prev_dot = true;
+                }
+                if (pt.tag == selflex.tag_id("l_paren")) {
+                    let pp = sc_pv(toks, pv);
+                    if (pp != usize_max() and sc_tk(toks, pp).tag == selflex.tag_id("kw_if")) {
+                        prev_if_paren = true;
+                    }
+                }
+            }
+            let nx = sc_nn(toks, n, j + 1);
+            if (prev_dot) {
+                j += 1;
+                continue;
+            }
+            if (nx < n and sc_tk(toks, nx).tag == selflex.tag_id("l_paren")) {
+                sc_report("E0202", t.line, t.col);
+                count += 1;
+            } else if (nx < n and sc_tk(toks, nx).tag == selflex.tag_id("dot")) {
+                sc_report("E0203", t.line, t.col);
+                count += 1;
+            } else if (prev_if_paren and nx < n and sc_tk(toks, nx).tag == selflex.tag_id(
+                "r_paren")) {
+                let np2 = sc_nn(toks, n, nx + 1);
+                if (np2 < n and sc_tk(toks, np2).tag == selflex.tag_id("pipe")) {
+                    sc_report("E0402", t.line, t.col);
+                    count += 1;
+                }
+            }
+            j += 1;
+        }
+        pi += 1;
+    }
+    @free(to_raw, cap * 8);
+    @free(from_raw, cap * 8);
+    @free(len_raw, cap * 8);
+    @free(off_raw, cap * 8);
+    return count;
+}
+
+/// 包围 `at` 的函数声明的返回类型名（`-> NAME`）；不是单个 ident 时返回空串。
+fn sc_enclosing_ret_name(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, at: usize) -> str {
+    var i = at;
+    var decl = usize_max();
+    while (i > 0) {
+        i -= 1;
+        if (sc_tk(toks, i).tag == selflex.tag_id("kw_fn")) {
+            decl = i;
+            break;
+        }
+    }
+    if (decl == usize_max()) {
+        return "";
+    }
+    var k = decl + 1;
+    while (k < n and sc_tk(toks, k).tag != selflex.tag_id("l_brace") and sc_tk(toks, k).tag !=
+        selflex.tag_id("semicolon")) {
+        if (sc_tk(toks, k).tag == selflex.tag_id("arrow")) {
+            let r = sc_nn(toks, n, k + 1);
+            if (r < n and sc_tk(toks, r).tag == selflex.tag_id("ident")) {
+                return sc_name_at(src_base, sc_tk(toks, r));
+            }
+            return "";
+        }
+        k += 1;
+    }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// (c) E0401 之后类型退化：参考实现把「可空值参与算术」的初始化式判为 `bool`，
+//     于是 `let m = n + 1;` 之后 `return m;` 在非 `bool` 返回的函数里再报 E0202（报在 `m`）。
+//     只在**同文件、无 import**、且初始化式与 E0401 同形时判定。
+// ---------------------------------------------------------------------------
+fn sc_scan_degraded_bool_uses(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    if (n == 0) {
+        return 0;
+    }
+    let cap = n + 8;
+    var f_raw = @alloc(cap * 16) catch |e| {
+        return 0;
+    };
+    let nfns: *mut str = f_raw as *mut str;
+    let nfn = sc_collect_nullable_fns(toks, n, src_base, nfns, cap);
+    if (nfn == 0) {
+        @free(f_raw, cap * 16);
+        return 0;
+    }
+    var v_raw = @alloc(cap * 16) catch |e| {
+        @free(f_raw, cap * 16);
+        return 0;
+    };
+    let nvars: *mut str = v_raw as *mut str;
+    let nvar = sc_collect_nullable_vars(toks, n, src_base, nfns, nfn, nvars, cap);
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag != selflex.tag_id("kw_let") and t.tag != selflex.tag_id("kw_var")) {
+            i += 1;
+            continue;
+        }
+        let k = sc_nn(toks, n, i + 1);
+        if (k >= n or sc_tk(toks, k).tag != selflex.tag_id("ident")) {
+            i += 1;
+            continue;
+        }
+        let name_tok = sc_tk(toks, k);
+        // `=` 的位置
+        var eq = usize_max();
+        var guard: usize = 0;
+        var q = k + 1;
+        while (q < n and guard < 32) {
+            guard += 1;
+            if (sc_tk(toks, q).tag == selflex.tag_id("eq")) {
+                eq = q;
+                break;
+            }
+            if (sc_tk(toks, q).tag == selflex.tag_id("semicolon")) {
+                break;
+            }
+            q += 1;
+        }
+        if (eq == usize_max()) {
+            i += 1;
+            continue;
+        }
+        // 初始化式范围：`=` 之后到本语句的 `;`
+        var stop = usize_max();
+        var q2 = eq + 1;
+        while (q2 < n) {
+            if (sc_tk(toks, q2).tag == selflex.tag_id("semicolon")) {
+                stop = q2;
+                break;
+            }
+            q2 += 1;
+        }
+        if (stop == usize_max()) {
+            i += 1;
+            continue;
+        }
+        // 初始化式里是否有「可空变量 + 算术运算符」（E0401 同形）
+        var degraded = false;
+        var q3 = eq + 1;
+        while (q3 < stop) {
+            let tq = sc_tk(toks, q3);
+            if (tq.tag == selflex.tag_id("ident") and sc_has_name(nvars, nvar, sc_name_at(
+                src_base, tq))) {
+                let nx = sc_nn(toks, n, q3 + 1);
+                let pv = sc_pv(toks, q3);
+                var prev_dot = false;
+                if (pv != usize_max() and sc_tk(toks, pv).tag == selflex.tag_id("dot")) {
+                    prev_dot = true;
+                }
+                if (not prev_dot and nx < stop and sc_is_arith(sc_tk(toks, nx).tag)) {
+                    degraded = true;
+                    break;
+                }
+            }
+            q3 += 1;
+        }
+        if (degraded) {
+            // 该块内 `return NAME;` 且函数返回类型为「非 bool 的原始类型」
+            let ret = sc_enclosing_ret_name(toks, n, src_base, i);
+            let bend = sc_block_end_at(toks, n, i);
+            var okret = false;
+            if (sc_prim_kind(ret) != 0 and not text.eql(ret, "bool")) {
+                okret = true;
+            }
+            var j = stop + 1;
+            while (okret and j < bend and j < n) {
+                let tj = sc_tk(toks, j);
+                if (tj.tag == selflex.tag_id("kw_return")) {
+                    let r1 = sc_nn(toks, n, j + 1);
+                    if (r1 < n and sc_tk(toks, r1).tag == selflex.tag_id("ident") and sc_tk(toks,
+                        r1).len == name_tok.len and blk_eq(src_base, sc_tk(toks, r1).off, name_tok.
+                        off, name_tok.len)) {
+                        let r2 = sc_nn(toks, n, r1 + 1);
+                        if (r2 < n and sc_tk(toks, r2).tag == selflex.tag_id("semicolon")) {
+                            let rt = sc_tk(toks, r1);
+                            sc_report("E0202", rt.line, rt.col);
+                            count += 1;
+                            okret = false;
+                        }
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    @free(v_raw, cap * 16);
+    @free(f_raw, cap * 16);
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// (d) 泛型函数体内的比较：实参类型为非数值（struct/class/enum）时，
+//     参考实现按 `comparison requires numeric operands` 在**左侧操作数**上再报一条 E0202。
+//     只在「同一次调用已经报了 E0501（约束不满足）」且具体类型非数值时判定；
+//     同一函数体最多报一次（参考实现会去重）。
+// ---------------------------------------------------------------------------
+fn sc_cmp_body(toks: *mut selflex.Tok, ft: selflex.Tok, n: usize, src_base: *mut u8, tn: str,
+    dof: *mut usize, dln: *mut usize, nd: *mut usize, cap: usize) -> usize {
+    if (sc_prim_width(tn) != 0 or *(nd) >= cap) {
+        return 0;
+    }
+    var d0: usize = 0;
+    while (d0 < *(nd)) {
+        if (*(dln + d0) == ft.len and blk_eq(src_base, *(dof + d0), ft.off, ft.len)) {
+            return 0;
+        }
+        d0 += 1;
+    }
+    // 找 `fn NAME<...>` 声明
+    var decl = usize_max();
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_fn")) {
+            let k = sc_nn(toks, n, i + 1);
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident") and sc_tk(toks, k).len
+                == ft.len and blk_eq(src_base, sc_tk(toks, k).off, ft.off, ft.len)) {
+                decl = i;
+                break;
+            }
+        }
+        i += 1;
+    }
+    if (decl == usize_max()) {
+        return 0;
+    }
+    let k1 = sc_nn(toks, n, decl + 1);
+    let lt = sc_nn(toks, n, k1 + 1);
+    if (lt >= n or sc_tk(toks, lt).tag != selflex.tag_id("lt")) {
+        return 0;
+    }
+    var tpo_raw = @alloc(cap * 8) catch |e| {
+        return 0;
+    };
+    var tpl_raw = @alloc(cap * 8) catch |e| {
+        @free(tpo_raw, cap * 8);
+        return 0;
+    };
+    let tpo = tpo_raw as *mut usize;
+    let tpl = tpl_raw as *mut usize;
+    var ntp: usize = 0;
+    // 类型形参名：`<` 深度 1 的 ident，且其后不是 `:`（`:` 之后是约束名/comptime 类型）
+    var d: usize = 1;
+    var q = lt + 1;
+    while (q < n and d > 0) {
+        let tq = sc_tk(toks, q);
+        if (tq.tag == selflex.tag_id("lt")) {
+            d += 1;
+            q += 1;
+            continue;
+        }
+        if (tq.tag == selflex.tag_id("gt")) {
+            d -= 1;
+            q += 1;
+            continue;
+        }
+        if (d == 1 and tq.tag == selflex.tag_id("ident") and ntp < cap) {
+            let nx = sc_nn(toks, n, q + 1);
+            var is_constraint = false;
+            let pv = sc_pv(toks, q);
+            if (pv != usize_max() and sc_tk(toks, pv).tag == selflex.tag_id("colon")) {
+                is_constraint = true;
+            }
+            var is_type = false;
+            if (nx < n and sc_tk(toks, nx).tag == selflex.tag_id("colon")) {
+                is_type = true;
+            }
+            if (not is_constraint and is_type) {
+                *(tpo + ntp) = tq.off;
+                * (tpl + ntp) = tq.len;
+                ntp += 1;
+            }
+        }
+        q += 1;
+    }
+    // 参数表：`(a: T, b: T)`；收集「声明类型是类型形参」的参数名
+    let po_raw = @alloc(cap * 8) catch |e| {
+        @free(tpl_raw, cap * 8);
+        @free(tpo_raw, cap * 8);
+        return 0;
+    };
+    let pl_raw = @alloc(cap * 8) catch |e| {
+        @free(po_raw, cap * 8);
+        @free(tpl_raw, cap * 8);
+        @free(tpo_raw, cap * 8);
+        return 0;
+    };
+    let po = po_raw as *mut usize;
+    let pl = pl_raw as *mut usize;
+    var npar: usize = 0;
+    var open = usize_max();
+    var pc = lt;
+    while (pc < n) {
+        if (sc_tk(toks, pc).tag == selflex.tag_id("l_paren")) {
+            open = pc;
+            break;
+        }
+        if (sc_tk(toks, pc).tag == selflex.tag_id("l_brace") or sc_tk(toks, pc).tag == selflex.
+            tag_id("semicolon")) {
+            break;
+        }
+        pc += 1;
+    }
+    if (open == usize_max()) {
+        @free(pl_raw, cap * 8);
+        @free(po_raw, cap * 8);
+        @free(tpl_raw, cap * 8);
+        @free(tpo_raw, cap * 8);
+        return 0;
+    }
+    var pd: usize = 0;
+    var close = usize_max();
+    var r = open;
+    while (r < n) {
+        let tr = sc_tk(toks, r);
+        if (tr.tag == selflex.tag_id("l_paren")) {
+            pd += 1;
+        } else if (tr.tag == selflex.tag_id("r_paren")) {
+            pd -= 1;
+            if (pd == 0) {
+                close = r;
+                break;
+            }
+        }
+        r += 1;
+    }
+    if (close == usize_max()) {
+        @free(pl_raw, cap * 8);
+        @free(po_raw, cap * 8);
+        @free(tpl_raw, cap * 8);
+        @free(tpo_raw, cap * 8);
+        return 0;
+    }
+    var p2 = open + 1;
+    while (p2 < close) {
+        let tp2 = sc_tk(toks, p2);
+        if (tp2.tag != selflex.tag_id("ident")) {
+            p2 += 1;
+            continue;
+        }
+        let c2 = sc_nn(toks, n, p2 + 1);
+        if (c2 >= close or sc_tk(toks, c2).tag != selflex.tag_id("colon")) {
+            p2 += 1;
+            continue;
+        }
+        // `: ` 之后第一个 ident 即声明类型（跳过 `?`/`&`/`*mut`/`[]` 等）
+        var ty = c2 + 1;
+        var g3: usize = 0;
+        var tyok = false;
+        while (ty < close and g3 < 8) {
+            g3 += 1;
+            let tt = sc_tk(toks, ty);
+            if (tt.tag == selflex.tag_id("ident") and not sc_word_is(toks, ty, src_base, "mut")) {
+                tyok = true;
+                break;
+            }
+            ty += 1;
+        }
+        if (tyok and npar < cap) {
+            let tty = sc_tk(toks, ty);
+            var a: usize = 0;
+            var hit = false;
+            while (a < ntp) {
+                if (*(tpl + a) == tty.len and blk_eq(src_base, *(tpo + a), tty.off, tty.len)) {
+                    hit = true;
+                    break;
+                }
+                a += 1;
+            }
+            if (hit) {
+                *(po + npar) = tp2.off;
+                * (pl + npar) = tp2.len;
+                npar += 1;
+            }
+        }
+        p2 += 1;
+    }
+    var count: usize = 0;
+    if (npar > 0) {
+        // 函数体范围
+        var bstart = usize_max();
+        var bb = close + 1;
+        while (bb < n) {
+            if (sc_tk(toks, bb).tag == selflex.tag_id("l_brace")) {
+                bstart = bb;
+                break;
+            }
+            if (sc_tk(toks, bb).tag == selflex.tag_id("semicolon")) {
+                break;
+            }
+            bb += 1;
+        }
+        if (bstart != usize_max()) {
+            let bend = sc_block_end_at(toks, n, bstart);
+            var bd: usize = 0;
+            var j = bstart;
+            while (j < bend and j < n) {
+                let tj = sc_tk(toks, j);
+                if (tj.tag == selflex.tag_id("l_brace")) {
+                    bd += 1;
+                } else if (tj.tag == selflex.tag_id("r_brace")) {
+                    if (bd > 0) {
+                        bd -= 1;
+                    }
+                } else if (tj.tag == selflex.tag_id("gt") or tj.tag == selflex.tag_id("lt") or
+                    tj.tag == selflex.tag_id("gt_eq") or tj.tag == selflex.tag_id("lt_eq")) {
+                    let lp = sc_pv(toks, j);
+                    let rp = sc_nn(toks, n, j + 1);
+                    if (lp != usize_max() and rp < bend) {
+                        let tl = sc_tk(toks, lp);
+                        let tr2 = sc_tk(toks, rp);
+                        // 任一侧是「声明类型为该类型形参」的形参即视为涉及该类型
+                        var involved = false;
+                        if (tl.tag == selflex.tag_id("ident") and sc_param_in(po, pl, npar,
+                            src_base, tl.off, tl.len)) {
+                            involved = true;
+                        }
+                        if (tr2.tag == selflex.tag_id("ident") and sc_param_in(po, pl, npar,
+                            src_base, tr2.off, tr2.len)) {
+                            involved = true;
+                        }
+                        // 报在**左侧操作数**上，所以它必须是可定位的表达式起始 token
+                        var lp_ok = tl.tag == selflex.tag_id("ident");
+                        if (sc_lit_kind(tl.tag) == 1 or sc_lit_kind(tl.tag) == 2) {
+                            lp_ok = true;
+                        }
+                        // 排除泛型实参表（`Box<i32>` / `f<i32>(..)`）：`<` 前是类型名
+                        var is_args = false;
+                        if (tj.tag == selflex.tag_id("gt")) {
+                            let lpp = sc_pv(toks, lp);
+                            if (lpp != usize_max() and sc_tk(toks, lpp).tag == selflex.tag_id(
+                                "lt")) {
+                                is_args = true;
+                            }
+                        }
+                        if (involved and lp_ok and not is_args) {
+                            sc_report("E0202", tl.line, tl.col);
+                            count += 1;
+                        }
+                    }
+                }
+                j += 1;
+            }
+        }
+    }
+    if (count > 0) {
+        *(dof + *(nd)) = ft.off;
+        * (dln + *(nd)) = ft.len;
+        * (nd) = *(nd) + 1;
+    }
+    @free(pl_raw, cap * 8);
+    @free(po_raw, cap * 8);
+    @free(tpl_raw, cap * 8);
+    @free(tpo_raw, cap * 8);
+    return count;
+}
+
+/// `off/len` 是否在参数名表里。
+fn sc_param_in(po: *mut usize, pl: *mut usize, npar: usize, src_base: *mut u8, off: usize, len:
+    usize) -> bool {
+    var a: usize = 0;
+    while (a < npar) {
+        if (*(pl + a) == len and blk_eq(src_base, *(po + a), off, len)) {
+            return true;
+        }
+        a += 1;
+    }
+    return false;
+}
+
+/// 从 `from` 起、在 `bend` 之前，找到同名局部**重新声明**（`let/var/for NAME`）的位置；
+/// 没有则返回 `bend`。用于把 `<unknown>` 变量的判定范围收紧到「被遮蔽之前」。
+fn sc_next_redecl(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, from: usize, bend: usize,
+    nm: selflex.Tok) -> usize {
+    var j = from;
+    while (j < bend and j < n) {
+        let t = sc_tk(toks, j);
+        if (t.tag == selflex.tag_id("kw_let") or t.tag == selflex.tag_id("kw_var") or t.tag ==
+            selflex.tag_id("kw_for")) {
+            let k = sc_nn(toks, n, j + 1);
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident") and sc_tk(toks, k).len
+                == nm.len and blk_eq(src_base, sc_tk(toks, k).off, nm.off, nm.len)) {
+                return j;
+            }
+        }
+        j += 1;
+    }
+    return bend;
+}
+
+// ---------------------------------------------------------------------------
+// (e) `.variant(bind) => { ... }` 中的变体**没有 payload**（E0606 已报）时，`bind` 并未成立，
+//     参考实现对臂内每次使用再报一条 E0201（报在使用的标识符上）。
+//     只在「括号内恰好一个标识符」「整份文件没有同名声明」「臂体是 `{ ... }`」时判定。
+// ---------------------------------------------------------------------------
+fn sc_unbound_binding(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, open: usize) -> usize {
+    if (sc_tk(toks, open).tag != selflex.tag_id("l_paren")) {
+        return 0;
+    }
+    // 括号范围
+    var d: usize = 0;
+    var close = usize_max();
+    var q = open;
+    while (q < n) {
+        let tq = sc_tk(toks, q);
+        if (tq.tag == selflex.tag_id("l_paren")) {
+            d += 1;
+        } else if (tq.tag == selflex.tag_id("r_paren")) {
+            d -= 1;
+            if (d == 0) {
+                close = q;
+                break;
+            }
+        }
+        q += 1;
+    }
+    if (close == usize_max()) {
+        return 0;
+    }
+    // 括号内必须恰好一个 ident
+    var name_off: usize = 0;
+    var name_len: usize = 0;
+    var nids: usize = 0;
+    var r = open + 1;
+    while (r < close) {
+        let tr = sc_tk(toks, r);
+        if (tr.tag == selflex.tag_id("ident")) {
+            name_off = tr.off;
+            name_len = tr.len;
+            nids += 1;
+        } else if (not sc_is_trivia(tr.tag)) {
+            return 0;
+        }
+        r += 1;
+    }
+    if (nids != 1) {
+        return 0;
+    }
+    // `=> {`
+    let ar = sc_nn(toks, n, close + 1);
+    if (ar >= n or sc_tk(toks, ar).tag != selflex.tag_id("fat_arrow")) {
+        return 0;
+    }
+    let bs = sc_nn(toks, n, ar + 1);
+    if (bs >= n or sc_tk(toks, bs).tag != selflex.tag_id("l_brace")) {
+        return 0;
+    }
+    let be = sc_block_end_at(toks, n, bs);
+    if (be <= bs) {
+        return 0;
+    }
+    // 整份文件是否另有同名声明（有则不做判定，宁漏报）
+    let cap = n + 8;
+    var names_raw = @alloc(cap * 16) catch |e| {
+        return 0;
+    };
+    let names: *mut str = names_raw as *mut str;
+    let cnt = sc_collect_names(toks, n, src_base, names, cap);
+    let target = selflex.substr_ptr(src_base, name_off, name_off + name_len);
+    var declared = false;
+    var c: usize = 0;
+    while (c < cnt) {
+        if (text.eql(*((names + c)), target)) {
+            declared = true;
+            break;
+        }
+        c += 1;
+    }
+    var count: usize = 0;
+    if (not declared) {
+        var j = bs + 1;
+        while (j < be) {
+            let t = sc_tk(toks, j);
+            if (t.tag == selflex.tag_id("ident") and t.len == name_len and blk_eq(src_base, t.
+                off, name_off, name_len)) {
+                var ok = true;
+                let pv = sc_pv(toks, j);
+                if (pv != usize_max()) {
+                    let pt = sc_tk(toks, pv);
+                    if (pt.tag == selflex.tag_id("dot") or pt.tag == selflex.tag_id("kw_let") or
+                        pt.tag == selflex.tag_id("kw_var") or pt.tag == selflex.tag_id("kw_fn")) {
+                        ok = false;
+                    }
+                }
+                let nx = sc_nn(toks, n, j + 1);
+                if (nx < n and sc_tk(toks, nx).tag == selflex.tag_id("colon")) {
+                    ok = false;
+                }
+                if (ok) {
+                    sc_report("E0201", t.line, t.col);
+                    count += 1;
+                }
+            }
+            j += 1;
+        }
+    }
+    @free(names_raw, cap * 16);
     return count;
 }

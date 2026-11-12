@@ -792,6 +792,22 @@ fn main() -> i32 { let v = maybe(false) catch |e| { return 42; }; return v; }' 4
     [ "$eh_ok" = "1" ] && ok "error handling: error sets, try propagation through a callee, catch with |e|" || bad "error handling" "see above"
 fi
 
+# 31) 帧槽上限已解除（disp32 寻址）：12 个局部变量、8 个枚举局部、[12]P 结构体数组
+if [ -x "$TMP/zcalc" ]; then
+    sl_ok=1
+    run_sl() {
+        rm -f "$TMP/sl.bin"
+        if ! "$TMP/zcalc" "$TMP/sl.bin" "$1" >/dev/null 2>&1; then sl_ok=0; echo "  slot case: compile failed"; return; fi
+        chmod +x "$TMP/sl.bin" 2>/dev/null || true
+        "$TMP/sl.bin" >/dev/null 2>&1
+        [ "$?" = "$2" ] || { sl_ok=0; echo "  slot case want $2"; }
+    }
+    run_sl 'fn main() -> i32 { let a=1; let b=2; let c=3; let d=4; let e=5; let f=6; let g=7; let h=8; let i=9; let j=10; let k=11; let l=12; return a+b+c+d+e+f+g+h+i+j+k+l; }' 78
+    [ "$sl_ok" = "1" ] && run_sl 'enum Color { red green blue } fn lbl(c: i32) -> i32 { match c { .red => { return 1; } .green => { return 2; } else => { return 3; } } } fn main() -> i32 { let c1 = .red; let c2 = .red; let c3 = .red; let c4 = .red; let c5 = .red; let c6 = .red; let c7 = .red; let c8 = .blue; return lbl(c1)+lbl(c2)+lbl(c3)+lbl(c4)+lbl(c5)+lbl(c6)+lbl(c7)+lbl(c8); }' 10
+    [ "$sl_ok" = "1" ] && run_sl 'struct P { x: i32, y: i32 } fn main() -> i32 { let ps = [12]P{ P{x:1,y:10}, P{x:2,y:20}, P{x:3,y:30}, P{x:4,y:40}, P{x:5,y:50}, P{x:6,y:60}, P{x:7,y:70}, P{x:8,y:80}, P{x:9,y:90}, P{x:10,y:100}, P{x:11,y:110}, P{x:12,y:120} }; return ps[11].y; }' 120
+    [ "$sl_ok" = "1" ] && ok "frame slots no longer capped at 16: 12 locals, 8 enum locals, [12]P struct array" || bad "frame slot capacity" "see above"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
