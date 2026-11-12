@@ -1,0 +1,4 @@
+fn main() -> i32 {
+    write_str("cc=self ok\n");
+    return 9;
+}

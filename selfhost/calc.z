@@ -4,6 +4,7 @@ module main;
 //
 //   ./z run selfhost/calc.z <out-path> "<expr>"      # 程序退出码 = 表达式结果 & 0xff
 
+import std.fs;
 import std.io;
 import std.process;
 import std.selfexpr;
@@ -14,7 +15,15 @@ fn main() -> i32 {
         return 2;
     }
     let out = process.proc_arg(1);
-    let src = process.proc_arg(2);
+    var src = process.proc_arg(2);
+    // `@<path>` → 从文件读源码（供 `z build --cc=self` 调用）
+    if (@len(src) > 1 and src[0] == 64) {
+        let path = src[1..];
+        src = fs.fs_read_file(path) catch |e| {
+            io.eprintln("calc: cannot read source file");
+            return 2;
+        };
+    }
     // 含 `let`/`return` 的源码走小程序编译器，否则按单一表达式处理
     // 含 `while` → 控制流编译器；含 `let` → 顺序语句编译器；否则按单一表达式处理
     var has_while = false;

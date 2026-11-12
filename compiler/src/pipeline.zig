@@ -38,6 +38,10 @@ pub const BuildOptions = struct {
     optimize: Optimize = .ReleaseSafe,
     keep_c: bool = false,
     emit_c: bool = false,
+    /// 自举后端：`z build --cc=self` —— 不生成 C、不调用 `zig cc`，
+    /// 改为调用 **Z 写的后端**（`zig-out/bin/zself`，由 `selfhost/calc.z` 构建）
+    /// 直接产出可执行文件。仅支持后端已实现的子集（见 docs/self-hosting.md）。
+    cc_self: bool = false,
     test_mode: bool = false,
     /// RFC-0013: `z test --filter <substr>` (test/bench source-name substring).
     test_filter: ?[]const u8 = null,
@@ -1063,7 +1067,57 @@ pub fn formatTimingJson(alloc: std.mem.Allocator, timings: []const PhaseTiming) 
 }
 
 /// Backward-compatible build API: path only; timing data via buildTimed.
+/// `z build --cc=self`：用 **Z 写的后端** 编译，不生成 C、不调用 `zig cc`。
+///
+/// 后端可执行文件查找顺序：`Z_SELF_BACKEND` 环境变量 → `zig-out/bin/zself`。
+/// 该工具由 `z build selfhost/calc.z -o zig-out/bin/zself` 一次性构建（引导步骤）。
+/// **注意**：只有后端已实现的子集能编译；超出子集时后端返回非零，这里统一报
+/// `error.CompileFailed`，并如实提示"该源文件超出 --cc=self 当前支持的子集"。
+fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
+    const out = opts.output orelse blk: {
+        const base = std.fs.path.basename(opts.input);
+        const stem = if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| base[0..dot] else base;
+        break :blk try std.fmt.allocPrint(alloc, "build/{s}", .{stem});
+    };
+    // 后端查找顺序：$Z_SELF_BACKEND → <z 可执行文件目录>/zself → zig-out/bin/zself（cwd 相对）
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var backend_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var backend: []const u8 = "zig-out/bin/zself";
+    if (std.posix.getenv("Z_SELF_BACKEND")) |envp| {
+        backend = envp;
+    } else if (std.fs.selfExeDirPath(&dir_buf)) |dir| {
+        backend = std.fmt.bufPrint(&backend_buf, "{s}/zself", .{dir}) catch "zig-out/bin/zself";
+    } else |_| {}
+    std.fs.cwd().access(backend, .{}) catch {
+        std.debug.print(
+            "z build --cc=self: self-hosted backend not found at '{s}'.\n" ++
+            "  build it once with: z build selfhost/calc.z -o zig-out/bin/zself\n" ++
+            "  (that bootstrap step still uses zig cc; compiling YOUR program does not)\n", .{backend});
+        return error.CompileFailed;
+    };
+    const src_arg = try std.fmt.allocPrint(alloc, "@{s}", .{opts.input});
+    var child = std.process.Child.init(&.{ backend, out, src_arg }, alloc);
+    child.stdout_behavior = .Inherit;
+    child.stderr_behavior = .Inherit;
+    const term = child.spawnAndWait() catch |e| {
+        std.debug.print("z build --cc=self: failed to run backend: {s}\n", .{@errorName(e)});
+        return error.CompileFailed;
+    };
+    switch (term) {
+        .Exited => |code| if (code != 0) {
+            std.debug.print(
+            "z build --cc=self: the Z backend could not compile this program.\n" ++
+            "  --cc=self currently supports a subset (functions, structs, arrays, control flow,\n" ++
+            "  string/number output, recursion). See docs/self-hosting.md for the exact list.\n", .{});
+            return error.CompileFailed;
+        },
+        else => return error.CompileFailed,
+    }
+    return out;
+}
+
 pub fn build(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
+    if (opts.cc_self) return buildSelfHosted(alloc, opts);
     const r = try buildTimed(alloc, opts);
     return r.path;
 }

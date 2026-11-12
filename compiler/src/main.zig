@@ -490,6 +490,9 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                     try stderr.print("z build: unknown optimize mode '{s}'\n", .{rest[i]});
                     return 2;
                 };
+            } else if (std.mem.eql(u8, a, "--cc=self")) {
+                // 自举后端：不生成 C、不调用 zig cc
+                opts.cc_self = true;
             } else if (std.mem.eql(u8, a, "--emit-c")) {
                 opts.emit_c = true;
             } else if (std.mem.eql(u8, a, "--keep-c")) {

@@ -589,6 +589,42 @@ if [ -x "$TMP/zcalc" ]; then
     fi
 fi
 
+# 22) **`z build --cc=self`**：用 Z 写的后端编译，**不调 zig cc**（PATH 里没有 zig 也能过）
+if [ -x "$ROOT/zig-out/bin/zself" ]; then
+    cs_ok=1
+    csdir="$TMP/ccself-run"
+    rm -rf "$csdir"; mkdir -p "$csdir"
+    # (a) 字符串输出 + 退出码（在干净的临时目录里跑，便于检查"没有产出 C 文件"）
+    if ! ( cd "$csdir" && env PATH=/usr/bin:/bin "$Z" build --cc=self "$ROOT/tests/selfhost/ccself/hello.zsrc" -o "$csdir/a.bin" >/dev/null 2>&1 ); then
+        cs_ok=0
+    else
+        chmod +x "$csdir/a.bin" 2>/dev/null || true
+        cs_a=$("$csdir/a.bin" 2>/dev/null); cs_arc=$?
+        { [ "$cs_a" = "cc=self ok" ] && [ "$cs_arc" = "9" ]; } || cs_ok=0
+    fi
+    # (b) 数组 + 函数 + 数字输出
+    if [ "$cs_ok" = "1" ]; then
+        if ( cd "$csdir" && env PATH=/usr/bin:/bin "$Z" build --cc=self "$ROOT/tests/selfhost/ccself/sum.zsrc" -o "$csdir/b.bin" >/dev/null 2>&1 ); then
+            chmod +x "$csdir/b.bin" 2>/dev/null || true
+            cs_b=$("$csdir/b.bin" 2>/dev/null)
+            [ "$cs_b" = "10" ] || cs_ok=0
+        else
+            cs_ok=0
+        fi
+    fi
+    # (c) 该目录里不应出现任何 .c（走的是 Z 后端而不是 C 前端）
+    if [ "$cs_ok" = "1" ] && ls "$csdir"/*.c >/dev/null 2>&1; then
+        cs_ok=0
+    fi
+    if [ "$cs_ok" = "1" ]; then
+        ok "z build --cc=self: through the Z backend (no zig in PATH, no C emitted): hello + arrays/number output"
+    else
+        bad "z build --cc=self" "one of (a) string+exit / (b) arrays+int / (c) no C failed"
+    fi
+else
+    bad "z build --cc=self" "zig-out/bin/zself missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
