@@ -23,7 +23,9 @@ const PE_TEXT_OFF: usize = 0x200;
 const PE_RDATA_OFF: usize = 0x400;
 const PE_HANDLERS_END: usize = 0x400;
 /// PE 模式下 IAT[0]（ExitProcess）的 RVA —— 代码生成器用它算 `call [rip+disp]`。
-pub const PE_IAT_RVA: u32 = 0x2010;
+pub const PE_IAT_RVA: u32 = 0x2010; // ExitProcess
+pub const PE_IAT_GETSTD: u32 = 0x2018; // GetStdHandle
+pub const PE_IAT_WRITEFILE: u32 = 0x2020; // WriteFile
 const PE_TOTAL: usize = 0x600;
 
 fn pe_put16(buf: *mut u8, off: usize, v: u16) -> void {
@@ -110,21 +112,6 @@ pub fn emit_pe_exitcode(out_path: str, exit_code: u32) -> usize {
     pe_put32(buf, c + 2, (target_rva - next_rva) as u32);
     c += 6;
     * (buf + c) = 0xCC;
-    // --- .rdata：ILT / IAT / hint+name / dll 名 / 描述符
-    let r: usize = PE_RDATA_OFF;
-    pe_put64(buf, r + 0x00, (PE_RDATA_RVA + 0x20) as u64); // ILT[0]
-    pe_put64(buf, r + 0x08, 0); // ILT 结束
-    pe_put64(buf, r + 0x10, (PE_RDATA_RVA + 0x20) as u64); // IAT[0]
-    pe_put64(buf, r + 0x18, 0); // IAT 结束
-    pe_put16(buf, r + 0x20, 0); // Hint
-    var dummy3 = pe_put_bytes(buf, r + 0x22, "ExitProcess");
-    var dummy4 = pe_put_bytes(buf, r + 0x30, "kernel32.dll");
-    // IMAGE_IMPORT_DESCRIPTOR（20B）
-    let d: usize = r + 0x40;
-    pe_put32(buf, d + 0, PE_RDATA_RVA); // OriginalFirstThunk = ILT
-    pe_put32(buf, d + 12, PE_RDATA_RVA + 0x30); // Name
-    pe_put32(buf, d + 16, PE_RDATA_RVA + 0x10); // FirstThunk = IAT
-    // 第二个描述符全 0（结束）
     fs.fs_write_file(out_path, buf, PE_TOTAL) catch |e| {
         @free(buf_raw, PE_TOTAL + 16);
         return 0;
@@ -171,7 +158,7 @@ fn pe_write_headers(buf: *mut u8) -> void {
     pe_put32(buf, oh + 108, 16); // NumberOfRvaAndSizes
     // 数据目录：1 = Import Table，12 = IAT
     let dd: usize = oh + 112;
-    pe_put32(buf, dd + 8, PE_RDATA_RVA + 0x40); // Import 目录 RVA
+    pe_put32(buf, dd + 8, PE_RDATA_RVA + 0xA0); // Import 目录 RVA
     pe_put32(buf, dd + 12, 40); // Import 目录大小
     pe_put32(buf, dd + 12 * 8, PE_RDATA_RVA + 0x10); // IAT RVA
     pe_put32(buf, dd + 12 * 8 + 4, 16); // IAT 大小
@@ -187,25 +174,37 @@ fn pe_write_headers(buf: *mut u8) -> void {
     // .rdata
     let sh2: usize = sh + 40;
     var dummy2 = pe_put_bytes(buf, sh2, ".rdata");
-    pe_put32(buf, sh2 + 8, 0x60);
+    pe_put32(buf, sh2 + 8, 0xC8);
     pe_put32(buf, sh2 + 12, PE_RDATA_RVA);
     pe_put32(buf, sh2 + 16, 0x200);
     pe_put32(buf, sh2 + 20, PE_RDATA_OFF as u32);
     pe_put32(buf, sh2 + 36, 0x40000040); // INITIALIZED_DATA|READ
 }
 
-/// 写 .rdata：ILT / IAT / hint+name / DLL 名 / 导入描述符。
+/// 写 .rdata：ILT / IAT / hint+name / DLL 名 / 导入描述符（ExitProcess、GetStdHandle、WriteFile）。
 fn pe_write_rdata(buf: *mut u8) -> void {
     let r: usize = PE_RDATA_OFF;
-    pe_put64(buf, r + 0x00, (PE_RDATA_RVA + 0x20) as u64);
-    pe_put64(buf, r + 0x08, 0);
-    pe_put64(buf, r + 0x10, (PE_RDATA_RVA + 0x20) as u64);
-    pe_put64(buf, r + 0x18, 0);
-    pe_put16(buf, r + 0x20, 0);
-    var d1 = pe_put_bytes(buf, r + 0x22, "ExitProcess");
-    var d2 = pe_put_bytes(buf, r + 0x30, "kernel32.dll");
-    let d: usize = r + 0x40;
-    pe_put32(buf, d + 0, PE_RDATA_RVA);
-    pe_put32(buf, d + 12, PE_RDATA_RVA + 0x30);
+    // IAT：0x2010 ExitProcess / 0x2018 GetStdHandle / 0x2020 WriteFile
+    pe_put64(buf, r + 0x10, (PE_RDATA_RVA + 0x50) as u64);
+    pe_put64(buf, r + 0x18, (PE_RDATA_RVA + 0x60) as u64);
+    pe_put64(buf, r + 0x20, (PE_RDATA_RVA + 0x74) as u64);
+    pe_put64(buf, r + 0x28, 0);
+    // ILT：0x2030 / 0x2038 / 0x2040
+    pe_put64(buf, r + 0x30, (PE_RDATA_RVA + 0x50) as u64);
+    pe_put64(buf, r + 0x38, (PE_RDATA_RVA + 0x60) as u64);
+    pe_put64(buf, r + 0x40, (PE_RDATA_RVA + 0x74) as u64);
+    pe_put64(buf, r + 0x48, 0);
+    // hint + 名字
+    pe_put16(buf, r + 0x50, 0);
+    var d1 = pe_put_bytes(buf, r + 0x52, "ExitProcess");
+    pe_put16(buf, r + 0x60, 0);
+    var d2 = pe_put_bytes(buf, r + 0x62, "GetStdHandle");
+    pe_put16(buf, r + 0x74, 0);
+    var d3 = pe_put_bytes(buf, r + 0x76, "WriteFile");
+    var d4 = pe_put_bytes(buf, r + 0x88, "kernel32.dll");
+    // IMAGE_IMPORT_DESCRIPTOR
+    let d: usize = r + 0xA0;
+    pe_put32(buf, d + 0, PE_RDATA_RVA + 0x30);
+    pe_put32(buf, d + 12, PE_RDATA_RVA + 0x88);
     pe_put32(buf, d + 16, PE_RDATA_RVA + 0x10);
 }

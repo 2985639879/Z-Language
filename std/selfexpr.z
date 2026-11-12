@@ -3068,7 +3068,7 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
     }
     var total: usize = 0;
     if (pe_mode) {
-        total = selfpe.wrap_pe_code(out_path, code, code_len, *(ctx + FE_CTX_MAIN));
+        total = selfpe.wrap_pe_code(out_path, code, code_len + dlen, *(ctx + FE_CTX_MAIN));
     } else {
         total = selfelf.wrap_code(out_path, code, code_len + dlen);
     }
@@ -3858,6 +3858,66 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) == 59) {
                 *pos += 1;
+            }
+            // --- PE 模式：GetStdHandle(-11) → WriteFile(handle, str, len, NULL, NULL)
+            if (*(ctx + FE_CTX_PE) == 1) {
+                // mov ecx, -11
+                *(code + c) = 0xb9;
+                put32le(code, c + 1, (0xfffffff5) as u32);
+                c += 5;
+                // call [rip + GetStdHandle]
+                * (code + c) = 0xff;
+                * (code + (c + 1)) = 0x15;
+                put32le(code, c + 2, ((selfpe.PE_IAT_GETSTD as i64) - ((0x1000 + (c + 6)) as i64))
+                    as u32);
+                c += 6;
+                // mov rcx, rax
+                * (code + c) = 0x48;
+                * (code + (c + 1)) = 0x89;
+                * (code + (c + 2)) = 0xc1;
+                c += 3;
+                // lea rdx,[rip+disp]（占位，稍后按数据段回填）
+                * (code + c) = 0x48;
+                * (code + (c + 1)) = 0x8d;
+                * (code + (c + 2)) = 0x15;
+                let site = c + 3;
+                put32le(code, site, 0);
+                c += 7;
+                if (*(ctx + 1) >= 64) {
+                    *err = true;
+                    return c;
+                }
+                * (ctx + 2 + *(ctx + 1)) = site;
+                * (ctx + 66 + *(ctx + 1)) = dstart;
+                * (ctx + 1) = *(ctx + 1) + 1;
+                // mov r8d, dl
+                * (code + c) = 0x41;
+                * (code + (c + 1)) = 0xb8;
+                put32le(code, c + 2, dl as u32);
+                c += 6;
+                // xor r9d, r9d
+                * (code + c) = 0x45;
+                * (code + (c + 1)) = 0x31;
+                * (code + (c + 2)) = 0xc9;
+                c += 3;
+                // mov qword [rsp+0x20], 0
+                * (code + c) = 0x48;
+                * (code + (c + 1)) = 0xc7;
+                * (code + (c + 2)) = 0x44;
+                * (code + (c + 3)) = 0x24;
+                * (code + (c + 4)) = 0x20;
+                * (code + (c + 5)) = 0;
+                * (code + (c + 6)) = 0;
+                * (code + (c + 7)) = 0;
+                * (code + (c + 8)) = 0;
+                c += 9;
+                // call [rip + WriteFile]
+                * (code + c) = 0xff;
+                * (code + (c + 1)) = 0x15;
+                put32le(code, c + 2, ((selfpe.PE_IAT_WRITEFILE as i64) - ((0x1000 + (c + 6)) as
+                    i64)) as u32);
+                c += 6;
+                continue;
             }
             // write(1, data+dstart, dl)
             * (code + c) = 0xb8;

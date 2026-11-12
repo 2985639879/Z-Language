@@ -567,10 +567,18 @@ fi
 
 # 21) PE/COFF 写出器（Windows x64）：**结构验证**（本仓库没有 Windows 主机，未做运行验证）
 if [ -x "$TMP/zcalc" ]; then
-    if "$TMP/zcalc" "$TMP/pe-test.exe" 'fn main() -> i32 { return 42; }' >/dev/null 2>&1 &&
-       [ -s "$TMP/pe-test.exe" ] &&
-       python3 tests/selfhost/pe_check.py "$TMP/pe-test.exe" >/dev/null 2>&1; then
-        ok "PE/COFF writer: PE32+ x64 headers + .text/.rdata + kernel32!ExitProcess import verified structurally (NOT executed)"
+    pe_ok=1
+    # (a) 计算并退出
+    if "$TMP/zcalc" "$TMP/pe-a.exe" 'fn main() -> i32 { return 42; }' >/dev/null 2>&1 &&
+       [ -s "$TMP/pe-a.exe" ] &&
+       python3 tests/selfhost/pe_check.py "$TMP/pe-a.exe" >/dev/null 2>&1; then :; else pe_ok=0; fi
+    # (b) 字符串输出（GetStdHandle + WriteFile 路径，字符串落在 .text 内并被 lea 命中）
+    if [ "$pe_ok" = "1" ]; then
+        if "$TMP/zcalc" "$TMP/pe-b.exe" 'fn main() -> i32 { write_str("hi"); return 7; }' >/dev/null 2>&1 &&
+           python3 tests/selfhost/pe_check.py "$TMP/pe-b.exe" 'hi' >/dev/null 2>&1; then :; else pe_ok=0; fi
+    fi
+    if [ "$pe_ok" = "1" ]; then
+        ok "PE/COFF writer: PE32+ headers, kernel32 imports (ExitProcess/GetStdHandle/WriteFile), string output wired (NOT executed - no Windows host)"
     else
         bad "PE/COFF writer" "structure check failed"
     fi
