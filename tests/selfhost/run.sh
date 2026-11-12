@@ -536,6 +536,24 @@ if [ -x "$TMP/zcalc" ]; then
     fi
 fi
 
+# 20) 集成程序：结构体 + 函数 + 循环 + 数字输出，两个编译器 stdout 与退出码都相同
+if [ -x "$TMP/zcalc" ]; then
+    IV_Z='struct Vec { x: i32  y: i32 } fn mk(x: i32, y: i32) -> Vec { let v = Vec { x: x, y: y }; return v; } fn dot(a: Vec, b: Vec) -> i32 { return a.x * b.x + a.y * b.y; } fn main() -> i32 { let a = mk(1, 2); let b = mk(3, 4); let total = 0; let i = 0; while (i < 3) { total = total + dot(a, b); write_int(total); write_str("\n"); i = i + 1; } return total; }'
+    if "$Z" build tests/selfhost/progs/integration_vec.z -o "$TMP/ref-iv" >/dev/null 2>&1 &&
+       "$TMP/zcalc" "$TMP/z-iv" "$IV_Z" >/dev/null 2>&1; then
+        chmod +x "$TMP/z-iv" 2>/dev/null || true
+        iv_ref_out=$("$TMP/ref-iv" 2>/dev/null); iv_ref_rc=$?
+        iv_z_out=$("$TMP/z-iv" 2>/dev/null); iv_z_rc=$?
+        if [ "$iv_ref_out" = "$iv_z_out" ] && [ "$iv_ref_rc" = "$iv_z_rc" ] && [ "$iv_z_rc" = "33" ]; then
+            ok "integration program (structs+functions+loop+numbers): identical stdout and exit code"
+        else
+            bad "integration program mismatch" "ref=[$iv_ref_out/$iv_ref_rc] z=[$iv_z_out/$iv_z_rc]"
+        fi
+    else
+        bad "integration program build" "one compiler failed"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
