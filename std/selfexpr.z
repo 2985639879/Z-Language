@@ -5177,6 +5177,66 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     *pos += 1;
                     continue;
                 }
+                // 内联整数组切片实参 `ARR[0..]`：ptr(lea) → reg[k]，len(imm) → reg[k+1]
+                if (sc_tk_start(src, *pos) and nargs <= 1) {
+                    let io8 = *pos;
+                    let ia8 = sx_scan_ident(src, io8);
+                    let il8 = ia8 - io8;
+                    var iq8 = ia8;
+                    while (iq8 < @len(src) and (src[iq8] == 32 or src[iq8] == 9)) {
+                        iq8 += 1;
+                    }
+                    if (il8 > 0 and iq8 < @len(src) and src[iq8] == 91) {
+                        var ir8 = iq8 + 1;
+                        while (ir8 < @len(src) and (src[ir8] == 32 or src[ir8] == 9)) {
+                            ir8 += 1;
+                        }
+                        if (ir8 < @len(src) and src[ir8] == 48) {
+                            ir8 += 1;
+                            while (ir8 < @len(src) and (src[ir8] == 32 or src[ir8] == 9)) {
+                                ir8 += 1;
+                            }
+                            if (ir8 + 1 < @len(src) and src[ir8] == 46 and src[ir8 + 1] == 46) {
+                                ir8 += 2;
+                                while (ir8 < @len(src) and (src[ir8] == 32 or src[ir8] == 9)) {
+                                    ir8 += 1;
+                                }
+                                if (ir8 < @len(src) and src[ir8] == 93) {
+                                    ir8 += 1;
+                                    let isym8 = fe_sym_find(so, sl, *ns, src, io8, il8);
+                                    if (isym8 != usize_max() and *(ctx + FE_CTX_ARR + isym8) > 0) {
+                                        let ibase8 = *(ctx + FE_CTX_VBASE + isym8);
+                                        let ilen8 = *(ctx + FE_CTX_ARR + isym8);
+                                        * (code + c) = 0x48; // lea reg[k],[rbp-8*(base+1)]
+                                        * (code + (c + 1)) = 0x8d;
+                                        if (nargs == 0) {
+                                            *(code + (c + 2)) = 0xbd; // rdi
+                                        } else {
+                                            *(code + (c + 2)) = 0xb5;
+                                        }
+                                        put32le(code, c + 3, (0 - ((ibase8 + 1) * 8)) as u32);
+                                        c += 7;
+                                        // mov reg[k+1]d, imm32(len)
+                                        if (nargs == 0) {
+                                            *(code + c) = 0xbe; // esi
+                                        } else {
+                                            *(code + c) = 0xba; // edx
+                                        }
+                                        put32le(code, c + 1, ilen8 as u32);
+                                        c += 5;
+                                        * pos = ir8;
+                                        ce_skip_ws(src, pos);
+                                        if (ce_peek(src, *pos) == 44) {
+                                            *pos += 1;
+                                        }
+                                        nargs += 2;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 // 切片变量实参：ptr → reg[k]，len → reg[k+1]
                 if (sc_tk_start(src, *pos) and nargs <= 1) {
                     let so8 = *pos;

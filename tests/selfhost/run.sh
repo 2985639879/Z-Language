@@ -429,6 +429,7 @@ fn main() -> i32 { let xs = [5]i32{ 1, 2, 3, 4, 5 }; let s = 0; for x in xs { if
 fn main() -> i32 { let xs = [4]i32{ 1, 2, 3, 4 }; let s = xs[0..]; return @len(s); }|4
 fn main() -> i32 { let xs = [4]i32{ 10, 20, 30, 40 }; let s = xs[0..]; let i = 1; return s[i]; }|20
 fn sum(xs: []i32) -> i32 { let i = 0; let s = 0; while (i < @len(xs)) { s = s + xs[i]; i = i + 1; } return s; } fn main() -> i32 { let a = [4]i32{ 1, 2, 3, 4 }; let sl = a[0..]; return sum(sl); }|10
+fn sum(xs: []i32) -> i32 { let i = 0; let s = 0; while (i < @len(xs)) { s = s + xs[i]; i = i + 1; } return s; } fn main() -> i32 { let a = [4]i32{ 1, 2, 3, 4 }; return sum(a[0..]); }|10
 FLOWS
     if [ -z "$wfail" ]; then
         ok "control flow (while/assignment/comparison): $wcount programs evaluate correctly"
