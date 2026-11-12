@@ -1,34 +1,36 @@
 
-## 阶段完成度总表（M3-116 终版，全部数字来自门禁实测）
+## 阶段完成度总表（M3-156 终版，全部数字来自门禁实测）
 
 | 阶段 | 判据（可复现） | 实测 | 状态 |
 |---|---|---|---|
 | **A 词法** | Z 写的 lexer 与参考实现的 token 计数/错误数逐文件一致 | **191 个语料文件一致** + 5 个边界用例 | ✅ 完成 |
 | **B1 token 流** | `tag/line/col/offset/len` 逐行一致 | **115 个文件、708,748 行全等** | ✅ 完成 |
-| **B2 声明级 parser** | `z ast` 的模块/import/fn/struct/enum/const 与类型形状逐字节一致 | **115 个文件全等** | ✅ 完成 |
-| **B3 语句/表达式 AST** | `z ast --stmts` 逐字节一致 | **54/59 文件**（5 个为参考实现「跨行括号内 `as` 归属」怪癖，已固定列出） | ✅ 判据+门禁完成，**未达 59/59** |
-| **C checker** | 71 个负向用例的诊断码/行/列一致；`tests/cases` 全绿 | **19/76 负向用例**逐行一致 + **零误报**（语料/std 全静默）；`tests/cases` 由参考实现保证 | ⚠️ **部分**：仅语法层 + 最小类型环境 |
-| **D1 后端** | Z 写 C 子集编译器 + ELF 写出器，`z build --cc=self` 不调 `zig cc` | ELF64 容器 ✅（可运行）、参数化发射器 ✅、常量表达式 ✅、变量/语句 ✅、`while`/`if-else`/嵌套 ✅、与参考实现在 2 个算法上**结果一致** | ⚠️ **部分**：`--cc=self` **仍不可用**（无类型系统/调用/字符串） |
+| **B2 声明级 parser** | 模块/import/fn/struct/enum/const 与类型形状逐字节一致 | **115 个文件全等** | ✅ 完成 |
+| **B3 语句/表达式 AST** | `z ast --stmts` 逐字节一致 | **54/59 文件**（5 个为参考实现「跨行括号内 `as` 归属」怪癖） | ✅ 判据+门禁完成，**未达 59/59** |
+| **C checker** | 79 个负向用例的诊断码/行/列逐行一致，且语料/标准库**零误报** | **70/79 逐行一致**，零错报、零误报、无 panic | ⚠️ **部分（89%）**：见下方"C 的边界" |
+| **D1 后端** | Z 写的 C 子集编译器 + ELF 写出器；`z build --cc=self` 不调 `zig cc` | ELF64 ✅、发射器 ✅、常量/变量/算术/控制流/嵌套 ✅、函数 + System V 调用约定 ✅、多 return + 递归 ✅、`/` `%` ✅、字符串 + `.rodata` ✅、结构体（声明/字面量/字段读写/按值传参/按值返回）✅；控制流 **40 程序**、与参考实现 **11 算法**结果一致、stdout 逐字节对比 2 组 | ⚠️ **部分**：`--cc=self` **仍不可用** |
+| **B Windows** | 交叉编译全语料 + PE 导入表 | `tests/winrt` **6/6**、`tests/wingui` **7/7** | ⚠️ **仅编译期**：真机从未验证，IOCP 未实现 |
 
 ### 明确未完成项（不做美化）
 
-1. **C 阶段主体**：负向用例 76 个中只覆盖 19 个；`E02xx` 其余、`E03xx` 所有权/借用、`E05xx` 泛型、
-   `E06xx` 错误集、`E07xx` 并发/unsafe 全部需要完整语义模型（约 14k 行 Zig checker 的等价物）。
-   两条规则（`E0302` move 后使用、`E0601` 未处理 `!T`）**因语法层无法可靠判定已被撤回**并记录在案。
-2. **D1 剩余**：需要函数、返回类型与调用约定、字符串/数据段、`for`/`match`、结构体布局、以及
-   **PE/COFF 写出器**（Windows）。因此 `z build --cc=self` 未实现，文档与 CLI 均未声称可用。
-3. **Windows**：客户端 + 服务端能力（WinSock/HTTP/WebSocket/GUI）已实现并由 `tests/winrt` 6/6 覆盖，
-   但**从未在真实 Windows 机器上运行**，验证方式仅限 import 表检查 + 交叉编译 + Linux headless。
+1. **C 阶段 9 个未覆盖用例**：7 个需要 **comptime 求值器**（常量数组越界、不可变赋值、不支持表达式、
+   未知符号、类型实参），1 个需要**跨文件签名表**（`text.find` 返回 `?usize`），1 个需要**逐函数错误集摘要**
+   （`E0606` 多跳传播）。逐条原因见下方"阶段总表（M3-156）"。
+2. **D1 剩余**：`for`/`match`、数组、字符串作值、结构体数组、完全错误处理；以及 **PE/COFF 写出器**（Windows）。
+   因此 **`z build --cc=self` 未实现**，文档与 CLI 均未声称可用。
+3. **Windows**：客户端 + 服务端 + GUI 已实现并由 `tests/winrt` 6/6、`tests/wingui` 7/7 覆盖，
+   但**从未在真实 Windows 机器上运行**；新增 `tools/win_verify_real.sh` 供真机一键验证（非 Windows 会报 BLOCKED）。
+4. **B3 的 5 个文件**：参考实现的行内 `as` 归属怪癖，未复制该行为（如实标注，不假装 59/59）。
 
 ### 一键复现
 
 ```bash
 export PATH=/home/ZLanguage/.toolchain/bin:$PATH
 zig build test                      # 单元测试
-sh tests/run.sh                     # 50 正例 + 76 负例
-./z test std                        # std 自测 56 个模块
-bash tests/selfhost/run.sh          # 26 项：A/B1/B2/B3/C/D1 全部判据
-bash tests/winrt/run.sh             # Windows 运行时 6 项
+sh tests/run.sh                     # 51 正例 + 79 负例
+./z test std                        # std 自测 57 个模块
+bash tests/selfhost/run.sh          # 29 项：A/B1/B2/B3/C/D1 全部判据
+bash tests/winrt/run.sh             # Windows 交叉编译 6 项
 bash tests/wingui/run.sh            # Win32 GUI 7 项
 bash tools/fmt_check.sh             # 格式化 288 文件
 bash tools/lint_gate.sh             # lint 65 文件
@@ -90,7 +92,7 @@ bash tools/docs_check.sh            # 文档一致性
   的自测，再切主链路）。
 - 规模估计：~6k 行 Z，需要 Z 侧先补齐「泛型 + 变体 + 指针运算」等自身表达力。
 
-### 阶段总表（M3-155，如实结论）
+### 阶段总表（M3-156，如实结论）
 
 **C 阶段：诊断覆盖 70/79（89%），零错报、零误报、无 panic。**
 覆盖的判定一律是"单文件 token 流可判定"；剩余 9 个用例的缺口**不是没写完，而是当前架构判不了**：
