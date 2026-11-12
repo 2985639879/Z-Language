@@ -205,6 +205,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_comptime_array_len(toks, n, base);
     // --- 显式类型实参与期望类型冲突
     count += sc_scan_explicit_init_conflict(toks, n, base);
+    // --- dyn 不可 dyn / 非失败函数里的失败 spawn
+    count += sc_scan_dyn_and_spawn(toks, n, base);
     // --- dyn 构造
     count += sc_scan_dyn_construct(toks, n, base);
     // --- 并发：spawn/detach/scope 规则
@@ -6619,6 +6621,168 @@ fn sc_name_is(src_base: *mut u8, t: selflex.Tok, want: str) -> bool {
         i += 1;
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// C-18：E0706（接口在**参数位置**用 `Self` → 不可 dyn）、E0711（非失败函数里的 scope 含失败 spawn）
+// ---------------------------------------------------------------------------
+
+/// 判断接口是否"不可 dyn"：任一成员函数的**参数位**（第一个逗号之后）出现 `Self`。
+fn sc_iface_not_dynable(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, iface: selflex.Tok) -> bool {
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_interface") and t.len == 0) {
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("kw_interface")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident") and sc_tk(toks, k).len
+                == iface.len and blk_eq(src_base, sc_tk(toks, k).off, iface.off, iface.len)) {
+                var b = k + 1;
+                while (b < n and sc_is_trivia(sc_tk(toks, b).tag)) {
+                    b += 1;
+                }
+                if (b >= n or sc_tk(toks, b).tag != selflex.tag_id("l_brace")) {
+                    return false;
+                }
+                var d: usize = 1;
+                var m = b + 1;
+                while (m < n and d > 0) {
+                    let tm = sc_tk(toks, m);
+                    if (tm.tag == selflex.tag_id("l_brace")) {
+                        d += 1;
+                    } else if (tm.tag == selflex.tag_id("r_brace")) {
+                        d -= 1;
+                    } else if (d == 1 and tm.tag == selflex.tag_id("kw_fn")) {
+                        // 扫描该形参表
+                        var q = m + 1;
+                        while (q < n and sc_is_trivia(sc_tk(toks, q).tag)) {
+                            q += 1;
+                        }
+                        while (q < n and sc_tk(toks, q).tag != selflex.tag_id("l_paren")) {
+                            q += 1;
+                        }
+                        q += 1;
+                        var seen_comma = false;
+                        var pdepth: usize = 1;
+                        while (q < n and pdepth > 0) {
+                            let tq = sc_tk(toks, q);
+                            if (tq.tag == selflex.tag_id("l_paren")) {
+                                pdepth += 1;
+                            } else if (tq.tag == selflex.tag_id("r_paren")) {
+                                pdepth -= 1;
+                            } else if (pdepth == 1 and tq.tag == selflex.tag_id("comma")) {
+                                seen_comma = true;
+                            } else if (pdepth == 1 and seen_comma and tq.tag == selflex.tag_id(
+                                "kw_self_type")) {
+                                return true;
+                            }
+                            q += 1;
+                        }
+                    }
+                    m += 1;
+                }
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// 某位置之前最近的 `fn` 的返回类型是否含 `!`（可失败）。
+fn sc_enclosing_fn_fallible(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, at: usize) -> bool {
+    var i = at;
+    while (i > 0) {
+        i -= 1;
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_fn")) {
+            // 找 `->`
+            var k = i + 1;
+            while (k < n and sc_tk(toks, k).tag != selflex.tag_id("l_brace") and sc_tk(toks, k).
+                tag != selflex.tag_id("semicolon")) {
+                if (sc_tk(toks, k).tag == selflex.tag_id("bang")) {
+                    return true;
+                }
+                k += 1;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+fn sc_scan_dyn_and_spawn(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var count: usize = 0;
+    var fb_raw = @alloc(256 * 16) catch |e| {
+        return 0;
+    };
+    let fb: *mut str = fb_raw as *mut str;
+    let nfb = sc_collect_fallible_names(toks, n, src_base, fb, 256);
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        // E0706：`: dyn IFACE` 且 IFACE 不可 dyn → 报在该语句的 `let`/`var`
+        if (t.tag == selflex.tag_id("kw_dyn")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let iface = sc_tk(toks, k);
+                if (sc_iface_not_dynable(toks, n, src_base, iface)) {
+                    // 往前找本语句的 let / var
+                    var q = i;
+                    var lt = t;
+                    var found = false;
+                    while (q > 0) {
+                        q -= 1;
+                        let tq = sc_tk(toks, q);
+                        if (tq.tag == selflex.tag_id("kw_let") or tq.tag == selflex.tag_id(
+                            "kw_var")) {
+                            lt = tq;
+                            found = true;
+                            break;
+                        }
+                        if (tq.tag == selflex.tag_id("semicolon") or tq.tag == selflex.tag_id(
+                            "l_brace") or tq.tag == selflex.tag_id("r_brace")) {
+                            break;
+                        }
+                    }
+                    if (found) {
+                        sc_report("E0706", lt.line, lt.col);
+                    } else {
+                        sc_report("E0706", t.line, t.col);
+                    }
+                    count += 1;
+                }
+            }
+        }
+        // E0711：非失败函数里的 scope 内 spawn 可失败函数 → 报在 `spawn`
+        if (t.tag == selflex.tag_id("kw_spawn")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let callee = sc_name_at(src_base, sc_tk(toks, k));
+                if (sc_has_name(fb, nfb, callee)) {
+                    if (not sc_enclosing_fn_fallible(toks, n, src_base, i)) {
+                        sc_report("E0711", t.line, t.col);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    @free(fb_raw, 256 * 16);
+    return count;
 }
 
 fn sc_is_stmt_start(t: usize) -> bool {
