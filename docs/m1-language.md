@@ -986,7 +986,7 @@ fn main() -> !void {
 ```bash
 export PATH=/home/ZLanguage/.toolchain/bin:$PATH
 zig build test                      # 1288 项单测，exit 0
-sh tests/run.sh                     # 正向 29/29 + 负向 51/51
+sh tests/run.sh                     # 正向 51/51 + 负向 79/79
 bash tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh
 bash tests/pkg_run.sh               # 离线包管理 14/14
 bash tools/fmt_check.sh             # 140 文件 canonical + 幂等 + parse 门禁

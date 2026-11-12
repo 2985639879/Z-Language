@@ -1,5 +1,5 @@
 
-## 阶段完成度总表（M3-158 终版，全部数字来自门禁实测）
+## 阶段完成度总表（M3-159 终版，全部数字来自门禁实测）
 
 | 阶段 | 判据（可复现） | 实测 | 状态 |
 |---|---|---|---|
@@ -15,7 +15,7 @@
 
 1. **C 阶段 9 个未覆盖用例**：7 个需要 **comptime 求值器**（常量数组越界、不可变赋值、不支持表达式、
    未知符号、类型实参），1 个需要**跨文件签名表**（`text.find` 返回 `?usize`），1 个需要**逐函数错误集摘要**
-   （`E0606` 多跳传播）。逐条原因见下方"阶段总表（M3-158）"。
+   （`E0606` 多跳传播）。逐条原因见下方"阶段总表（M3-159）"。
 2. **D1 剩余**：`for`/`match`、数组、字符串作值、结构体数组、完全错误处理；以及 **PE/COFF 写出器**（Windows）。
    因此 **`z build --cc=self` 未实现**，文档与 CLI 均未声称可用。
 3. **Windows**：客户端 + 服务端 + GUI 已实现并由 `tests/winrt` 6/6、`tests/wingui` 7/7 覆盖，
@@ -38,6 +38,28 @@ bash tools/fmt_check.sh             # 格式化 290 文件
 bash tools/lint_gate.sh             # lint 65 文件
 bash tools/docs_check.sh            # 文档一致性
 ```
+
+## 状态记录（M3-159，本文件的最终实测快照）
+
+以下输出为**一次完整门禁扫描**的真实结果（无手工修数）：
+
+```
+zig build test               rc=0
+tests/run.sh                 positive: 51/51 passed,  negative: 79/79 passed,  RESULT: PASS
+tests/selfhost/run.sh        ok 行 31 条；diagnostics: 70/79（floor 70, no wrong reports）；selfhost tests: 31 passed, 0 failed
+./z test std                 57 个模块全通过
+tests/winrt/run.sh           winrt tests: 6 passed, 0 failed
+tests/wingui/run.sh          wingui tests: 7 passed, 0 failed
+tests/tls13/run.sh           tls13 tests: 24 passed, 0 failed
+tests/lsp/run.sh             lsp tests: 13 passed, 0 failed
+tools/fmt_check.sh           OK (290 files, canonical + idempotent + parseable)
+tools/lint_gate.sh           files=65 errors=0 warnings=54
+tools/docs_check.sh          OK (files/links/numbers/RFC/coverage/diagnostics)
+```
+
+`tests/selfhost` 的 31 项里包含：A/B1/B2/B3 一致性与 C 诊断覆盖地板、D1 的 ELF 运行、参数化发射器、
+常量表达式、变量、控制流/嵌套（**40 个程序**）、**11 个算法与参考实现结果一致**、
+**3 组 stdout 逐字节对比**（FizzBuzz、数字输出、集成程序）。
 
 ## 阶段 A：Z 写的词法分析器 ✅ **已完成（M3-72）**
 - 用 Z 实现 `compiler/src/lexer.zig` 的等价行为（关键字表、嵌套块注释、字符串/字符转义、
@@ -94,7 +116,7 @@ bash tools/docs_check.sh            # 文档一致性
   的自测，再切主链路）。
 - 规模估计：~6k 行 Z，需要 Z 侧先补齐「泛型 + 变体 + 指针运算」等自身表达力。
 
-### 阶段总表（M3-158，如实结论）
+### 阶段总表（M3-159，如实结论）
 
 **C 阶段：诊断覆盖 70/79（89%），零错报、零误报、无 panic。**
 覆盖的判定一律是"单文件 token 流可判定"；剩余 9 个用例的缺口**不是没写完，而是当前架构判不了**：
