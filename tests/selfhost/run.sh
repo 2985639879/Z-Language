@@ -206,7 +206,7 @@ fi
 if "$Z" build selfhost/diag.z -o "$TMP/zdiag" >"$TMP/diagbuild.log" 2>&1; then
     ok "build selfhost/diag.z (Z-written diagnostic scanner)"
     # 覆盖地板：至少 23 个负向文件能报出**与参考一致**的诊断（只增不减）
-    COVERAGE_FLOOR=35
+    COVERAGE_FLOOR=38
     dfail=""
     dcount=0
     dhit=0

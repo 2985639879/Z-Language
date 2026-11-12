@@ -205,6 +205,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_comptime_array_len(toks, n, base);
     // --- 显式类型实参与期望类型冲突
     count += sc_scan_explicit_init_conflict(toks, n, base);
+    // --- 泛型实参个数/非 usize comptime 参数
+    count += sc_scan_generic_arity(toks, n, base);
     // --- payload ABI（类型宽度/布局）
     count += sc_scan_error_payload_abi(toks, n, base);
     // --- 错误集 match 未穷尽
@@ -4887,6 +4889,308 @@ fn sc_variant_payload_ident(toks: *mut selflex.Tok, n: usize, src_base: *mut u8,
         i += 1;
     }
     return [2]usize{ 0, 0 };
+}
+
+// ---------------------------------------------------------------------------
+// C-11：**泛型声明表**（名称 → 形参个数 / 是否含非 usize 的 comptime 参数）
+//   * `let x: Base<...>` 实参个数与声明不符 或 含非 usize comptime 参数 → E0500（报在 Base）
+//   * `let x: Base`（泛型聚合未实例化） → E0500（报在 Base）
+//   * 字段 `f: Base`（泛型聚合未实例化） → E0500（报在字段名）
+// ---------------------------------------------------------------------------
+
+/// 收集泛型声明：名字 + 形参个数 + 是否含非 usize 的 comptime 参数（1/0）。
+fn sc_collect_generic_decls(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, go: *mut usize,
+    gl: *mut usize, ga: *mut usize, gbad: *mut usize, cap: usize) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_fn") or t.tag == selflex.tag_id("kw_struct") or t.tag ==
+            selflex.tag_id("kw_class") or t.tag == selflex.tag_id("kw_enum") or t.tag == selflex.
+            tag_id("kw_interface")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                var lt = k + 1;
+                while (lt < n and sc_is_trivia(sc_tk(toks, lt).tag)) {
+                    lt += 1;
+                }
+                if (lt < n and sc_tk(toks, lt).tag == selflex.tag_id("lt")) {
+                    // 数形参：顶层逗号 + 1；同时检查 comptime 参数类型
+                    var arity: usize = 0;
+                    var bad_ct: usize = 0;
+                    var d: usize = 1;
+                    var seen = false;
+                    var q = lt + 1;
+                    var cur_start = q;
+                    while (q < n and d > 0) {
+                        let tq = sc_tk(toks, q);
+                        if (tq.tag == selflex.tag_id("lt")) {
+                            d += 1;
+                            q += 1;
+                            continue;
+                        }
+                        if (tq.tag == selflex.tag_id("gt")) {
+                            d -= 1;
+                            if (d == 0) {
+                                if (seen) {
+                                    arity += 1;
+                                }
+                                break;
+                            }
+                            q += 1;
+                            continue;
+                        }
+                        if (d == 1 and tq.tag == selflex.tag_id("comma")) {
+                            arity += 1;
+                            seen = false;
+                            q += 1;
+                            cur_start = q;
+                            continue;
+                        }
+                        if (d == 1 and not sc_is_trivia(tq.tag) and not seen) {
+                            seen = true;
+                            cur_start = q;
+                        }
+                        // `comptime N: i32` —— 非 usize 的 comptime 参数不支持
+                        if (d == 1 and tq.tag == selflex.tag_id("kw_comptime")) {
+                            var c2 = q + 1;
+                            while (c2 < n and sc_is_trivia(sc_tk(toks, c2).tag)) {
+                                c2 += 1;
+                            }
+                            if (c2 < n and sc_tk(toks, c2).tag == selflex.tag_id("ident")) {
+                                var c3 = c2 + 1;
+                                while (c3 < n and sc_is_trivia(sc_tk(toks, c3).tag)) {
+                                    c3 += 1;
+                                }
+                                if (c3 < n and sc_tk(toks, c3).tag == selflex.tag_id("colon")) {
+                                    c3 += 1;
+                                    while (c3 < n and sc_is_trivia(sc_tk(toks, c3).tag)) {
+                                        c3 += 1;
+                                    }
+                                    if (c3 < n and sc_tk(toks, c3).tag == selflex.tag_id("ident")) {
+                                        if (not text.eql(sc_name_at(src_base, sc_tk(toks, c3)),
+                                            "usize")) {
+                                            bad_ct = 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        q += 1;
+                    }
+                    if (count < cap) {
+                        let gt = sc_tk(toks, k);
+                        * (go + count) = gt.off;
+                        * (gl + count) = gt.len;
+                        * (ga + count) = arity;
+                        * (gbad + count) = bad_ct;
+                        count += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn sc_generic_arity(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, go: *mut usize, gl: *mut usize,
+    ga: *mut usize, gbad: *mut usize, count: usize, tok: selflex.Tok) -> [2]usize {
+    var i: usize = 0;
+    while (i < count) {
+        if (*(gl + i) == tok.len and blk_eq(src_base, *(go + i), tok.off, tok.len)) {
+            return [2]usize{ *(ga + i), *(gbad + i) };
+        }
+        i += 1;
+    }
+    return [2]usize{ usize_max(), 0 };
+}
+
+/// 数 `<...>` 的顶层实参个数（`lt_idx` 指向 `<`）；返回个数，`>` 未闭合返回 usize_max()。
+fn sc_count_type_args(toks: *mut selflex.Tok, n: usize, lt_idx: usize) -> usize {
+    var d: usize = 0;
+    var args: usize = 0;
+    var seen = false;
+    var q = lt_idx;
+    while (q < n) {
+        let tq = sc_tk(toks, q);
+        if (tq.tag == selflex.tag_id("lt")) {
+            d += 1;
+            q += 1;
+            continue;
+        }
+        if (tq.tag == selflex.tag_id("gt")) {
+            d -= 1;
+            if (d == 0) {
+                if (seen) {
+                    args += 1;
+                }
+                return args;
+            }
+            q += 1;
+            continue;
+        }
+        if (tq.tag == selflex.tag_id("gt_gt")) {
+            // 嵌套泛型 `Box<Box<i32>>`：`>>` 收两层
+            if (d >= 2) {
+                d -= 2;
+            } else {
+                d = 0;
+            }
+            if (d == 0) {
+                if (seen) {
+                    args += 1;
+                }
+                return args;
+            }
+            q += 1;
+            continue;
+        }
+        if (tq.tag == selflex.tag_id("comma") and d == 1) {
+            args += 1;
+            seen = false;
+            q += 1;
+            continue;
+        }
+        if (d == 1 and not sc_is_trivia(tq.tag) and not seen) {
+            seen = true;
+        }
+        q += 1;
+    }
+    return usize_max();
+}
+
+fn sc_scan_generic_arity(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var go = sc_zero_syms();
+    var gl = sc_zero_syms();
+    var ga = sc_zero_syms();
+    var gbad = sc_zero_syms();
+    let ng = sc_collect_generic_decls(toks, n, src_base, (&mut go[0]) as *mut usize, (&mut gl[0])
+        as *mut usize, (&mut ga[0]) as *mut usize, (&mut gbad[0]) as *mut usize, SC_MAX_SYMS);
+    if (ng == 0) {
+        return 0;
+    }
+    let p_go = (&mut go[0]) as *mut usize;
+    let p_gl = (&mut gl[0]) as *mut usize;
+    let p_ga = (&mut ga[0]) as *mut usize;
+    let p_gb = (&mut gbad[0]) as *mut usize;
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_let") or t.tag == selflex.tag_id("kw_var")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                var c = k + 1;
+                while (c < n and sc_is_trivia(sc_tk(toks, c).tag)) {
+                    c += 1;
+                }
+                if (c < n and sc_tk(toks, c).tag == selflex.tag_id("colon")) {
+                    var ty = c + 1;
+                    while (ty < n and sc_is_trivia(sc_tk(toks, ty).tag)) {
+                        ty += 1;
+                    }
+                    if (ty < n and sc_tk(toks, ty).tag == selflex.tag_id("ident")) {
+                        let base = sc_tk(toks, ty);
+                        let info = sc_generic_arity(toks, n, src_base, p_go, p_gl, p_ga, p_gb,
+                            ng, base);
+                        if (info[0] != usize_max()) {
+                            // 是否带类型实参
+                            var lt = ty + 1;
+                            while (lt < n and sc_is_trivia(sc_tk(toks, lt).tag)) {
+                                lt += 1;
+                            }
+                            let has_args = lt < n and sc_tk(toks, lt).tag == selflex.tag_id("lt");
+                            var bad = false;
+                            if (info[1] == 1) {
+                                bad = true; // 非 usize comptime 参数
+                            } else if (not has_args) {
+                                bad = info[0] > 0;
+                            } else {
+                                let given = sc_count_type_args(toks, n, lt);
+                                bad = given != info[0];
+                            }
+                            if (bad) {
+                                // 报在 `let`/`var` 关键字上（与参考实现一致）
+                                sc_report("E0500", t.line, t.col);
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    // 3) 字段声明 `f: Base`（Base 为泛型却未给类型实参）→ E0500 报在字段名
+    i = 0;
+    var depth: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("l_brace")) {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (t.tag == selflex.tag_id("r_brace")) {
+            if (depth > 0) {
+                depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (depth == 1 and t.tag == selflex.tag_id("ident") and at_next_colon(toks, n, i)) {
+            var pv = i;
+            var is_fn_name = false;
+            while (pv > 0) {
+                pv -= 1;
+                let pt = sc_tk(toks, pv);
+                if (sc_is_trivia(pt.tag)) {
+                    continue;
+                }
+                if (pt.tag == selflex.tag_id("kw_fn")) {
+                    is_fn_name = true;
+                }
+                break;
+            }
+            if (not is_fn_name) {
+                var ty = i + 1;
+                while (ty < n and sc_is_trivia(sc_tk(toks, ty).tag)) {
+                    ty += 1;
+                }
+                if (ty < n and sc_tk(toks, ty).tag == selflex.tag_id("colon")) {
+                    ty += 1;
+                    while (ty < n and sc_is_trivia(sc_tk(toks, ty).tag)) {
+                        ty += 1;
+                    }
+                    if (ty < n and sc_tk(toks, ty).tag == selflex.tag_id("ident")) {
+                        let base = sc_tk(toks, ty);
+                        let info = sc_generic_arity(toks, n, src_base, p_go, p_gl, p_ga, p_gb,
+                            ng, base);
+                        if (info[0] != usize_max() and info[0] > 0) {
+                            var nx = ty + 1;
+                            while (nx < n and sc_is_trivia(sc_tk(toks, nx).tag)) {
+                                nx += 1;
+                            }
+                            let has_args = nx < n and sc_tk(toks, nx).tag == selflex.tag_id("lt");
+                            if (not has_args) {
+                                sc_report("E0500", t.line, t.col);
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
 }
 
 fn sc_is_stmt_start(t: usize) -> bool {
