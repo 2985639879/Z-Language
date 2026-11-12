@@ -3309,6 +3309,10 @@ const FE_CTX_FN_N: usize = 216;
 const FE_CTX_ARR: usize = 224;
 const FE_CTX_PE: usize = 232;
 const FE_CTX_MAIN: usize = 233;
+const FE_CTX_LDEPTH: usize = 234; // 当前循环嵌套深度
+const FE_CTX_LCONT: usize = 236; // [4] 每层 continue 目标（代码偏移）
+const FE_CTX_LBRK: usize = 240; // [4][4] 每层 break 待回填位置
+const FE_CTX_LBRKN: usize = 250; // [4] 每层 break 计数
 const FE_CTX_SIZE: usize = 256;
 const FE_MAX_STRUCTS: usize = 8;
 const FE_MAX_FIELDS: usize = 8;
@@ -4108,6 +4112,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 *err = true;
                 return c;
             }
+            let ld6 = *(ctx + FE_CTX_LDEPTH);
+            if (ld6 < 4) {
+                *(ctx + FE_CTX_LCONT + ld6) = usize_max(); // for 暂不支持 continue
+                * (ctx + FE_CTX_LBRKN + ld6) = 0;
+                * (ctx + FE_CTX_LDEPTH) = ld6 + 1;
+            }
             let alen6 = *(ctx + FE_CTX_ARR + asym6);
             let abase6 = *(ctx + FE_CTX_VBASE + asym6);
             // 分配：元素槽（绑定 NAME）+ 索引槽
@@ -4192,7 +4202,63 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             c += 5;
             put32le(code, jend6 + 2, ((c as i64) - ((jend6 + 6) as i64)) as u32);
             // 恢复符号表（NAME 只在循环体内可见）
+            if (ld6 < 4) {
+                *(ctx + FE_CTX_LDEPTH) = ld6;
+                var bk6: usize = 0;
+                while (bk6 < *(ctx + FE_CTX_LBRKN + ld6)) {
+                    let site6 = *(ctx + FE_CTX_LBRK + ld6 * 4 + bk6);
+                    put32le(code, site6 + 1, ((c as i64) - ((site6 + 5) as i64)) as u32);
+                    bk6 += 1;
+                }
+            }
             * ns = nidx6;
+            continue;
+        }
+
+        // break; / continue;（只在循环内有效）
+        if (kw_at(src, *pos, "break")) {
+            *pos += 5;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 59) {
+                *pos += 1;
+            }
+            let ld2 = *(ctx + FE_CTX_LDEPTH);
+            if (ld2 == 0) {
+                *err = true;
+                return c;
+            }
+            let dep2 = ld2 - 1;
+            let bn2 = *(ctx + FE_CTX_LBRKN + dep2);
+            if (bn2 >= 4) {
+                *err = true;
+                return c;
+            }
+            * (ctx + FE_CTX_LBRK + dep2 * 4 + bn2) = c;
+            * (ctx + FE_CTX_LBRKN + dep2) = bn2 + 1;
+            * (code + c) = 0xe9;
+            put32le(code, c + 1, 0);
+            c += 5;
+            continue;
+        }
+        if (kw_at(src, *pos, "continue")) {
+            *pos += 8;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 59) {
+                *pos += 1;
+            }
+            let ld3 = *(ctx + FE_CTX_LDEPTH);
+            if (ld3 == 0) {
+                *err = true;
+                return c;
+            }
+            let tgt = *(ctx + FE_CTX_LCONT + ld3 - 1);
+            if (tgt == usize_max()) {
+                *err = true; // `for` 循环暂不支持 continue（如实拒绝，不静默生成错代码）
+                return c;
+            }
+            * (code + c) = 0xe9;
+            put32le(code, c + 1, ((tgt as i64) - ((c + 5) as i64)) as u32);
+            c += 5;
             continue;
         }
 
@@ -4204,6 +4270,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 return c;
             }
             * pos += 1;
+            let ld = *(ctx + FE_CTX_LDEPTH);
+            if (ld < 4) {
+                *(ctx + FE_CTX_LCONT + ld) = c;
+                * (ctx + FE_CTX_LBRKN + ld) = 0;
+                * (ctx + FE_CTX_LDEPTH) = ld + 1;
+            }
             let check_pos = c;
             c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
                 cto, ctl, nc, ctx);
@@ -4243,6 +4315,15 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             put32le(code, c + 1, ((check_pos as i64) - ((c + 5) as i64)) as u32);
             c += 5;
             put32le(code, jout + 2, ((c as i64) - ((jout + 6) as i64)) as u32);
+            if (ld < 4) {
+                *(ctx + FE_CTX_LDEPTH) = ld;
+                var bk: usize = 0;
+                while (bk < *(ctx + FE_CTX_LBRKN + ld)) {
+                    let site = *(ctx + FE_CTX_LBRK + ld * 4 + bk);
+                    put32le(code, site + 1, ((c as i64) - ((site + 5) as i64)) as u32);
+                    bk += 1;
+                }
+            }
             continue;
         }
         if (kw_at(src, *pos, "if")) {

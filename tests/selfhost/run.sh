@@ -423,6 +423,9 @@ fn bump(xs: [3]i32) -> i32 { xs[0] = 100; return xs[0]; } fn main() -> i32 { let
 fn main() -> i32 { let xs = [4]i32{ 1, 2, 3, 4 }; let s = 0; for x in xs { s = s + x; } return s; }|10
 fn main() -> i32 { let xs = [3]i32{ 5, 6, 7 }; let m = 0; for x in xs { if (x > m) { m = x; } } return m; }|7
 fn main() -> i32 { let xs = [3]i32{ 1, 2, 3 }; let c = 0; for x in xs { for y in xs { c = c + 1; } } return c; }|9
+fn main() -> i32 { let i = 0; let s = 0; while (i < 10) { i = i + 1; if (i > 3) { break; } s = s + i; } return s; }|6
+fn main() -> i32 { let i = 0; let s = 0; while (i < 10) { i = i + 1; if (i == 2) { continue; } s = s + i; } return s; }|53
+fn main() -> i32 { let xs = [5]i32{ 1, 2, 3, 4, 5 }; let s = 0; for x in xs { if (x > 3) { break; } s = s + x; } return s; }|6
 FLOWS
     if [ -z "$wfail" ]; then
         ok "control flow (while/assignment/comparison): $wcount programs evaluate correctly"
@@ -469,6 +472,7 @@ array_sum|fn main() -> i32 { let xs = [5]i32{ 1, 2, 3, 4, 5 }; let i = 0; let s 
 array_len|fn main() -> i32 { let xs = [4]i32{ 5, 6, 7, 8 }; let i = 0; let s = 0; while (i < @len(xs)) { s = s + xs[i]; i = i + 1; } return s; }
 array_param|fn sum(xs: [4]i32) -> i32 { let i = 0; let s = 0; while (i < @len(xs)) { s = s + xs[i]; i = i + 1; } return s; } fn main() -> i32 { let ys = [4]i32{ 1, 2, 3, 4 }; return sum(ys); }
 for_sum|fn main() -> i32 { let xs = [4]i32{ 1, 2, 3, 4 }; let s = 0; for x in xs { s = s + x; } return s; }
+break_continue|fn main() -> i32 { let i = 0; let s = 0; while (i < 10) { i = i + 1; if (i == 2) { continue; } if (i == 5) { break; } s = s + i; } return s; }
 ALGOS
     if [ -z "$afail" ]; then
         ok "Z backend agrees with the reference compiler on $acount algorithm programs"
