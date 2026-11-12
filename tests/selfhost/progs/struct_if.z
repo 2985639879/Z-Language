@@ -1,0 +1,16 @@
+module main;
+
+// 参考实现版：结构体 + if/else（9 > 5 → 9-5 = 4），用于与 Z 后端交叉验证。
+struct Box2 {
+    v: i32
+}
+
+fn main() -> i32 {
+    var b: Box2 = Box2 { v: 9 };
+    if (b.v > 5) {
+        b.v = b.v - 5;
+    } else {
+        b.v = b.v + 1;
+    }
+    return b.v;
+}
