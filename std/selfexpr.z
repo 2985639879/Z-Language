@@ -1870,23 +1870,53 @@ pub fn compile_struct_exit(out_path: str, src: str) -> usize {
     let p_vl = (&mut v_len[0]) as *mut usize;
     let p_vb = (&mut v_base[0]) as *mut usize;
     let p_vs = (&mut v_st[0]) as *mut usize;
-    // 语句（支持 while / 标量 let / 字段读写）
-    while (not err) {
-        ce_skip_ws(src, &mut pos);
-        if (pos >= @len(src)) {
-            break;
+    // 语句块（可嵌套 while / if）
+    var done_flags = sx1();
+    let done: *mut usize = (&mut done_flags[0]) as *mut usize;
+    c = sx_block(code, c, src, &mut pos, pk, pv, pl, pr, &mut n, &mut err, p_vo, p_vl, p_vb,
+        p_vs, &mut nv, p_fo, p_fl, p_sn, p_so, p_sl, &mut nslots, done, 0);
+    if (err or *(done) == 0) {
+        @free(code_raw, 65536);
+        return 0;
+    }
+    let total = selfelf.wrap_code(out_path, code, c);
+    @free(code_raw, 65536);
+    return total;
+}
+
+fn sx1() -> [1]usize {
+    return [1]usize{ 0 };
+}
+
+/// 语句块：处理到 `}` 或文件结束；`return` 会写入退出序列并置 done。
+fn sx_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, pk: *mut usize, pv: *mut i64,
+    pl: *mut usize, pr: *mut usize, np: *mut usize, err: *mut bool, p_vo: *mut usize, p_vl: *mut usize,
+    p_vb: *mut usize, p_vs: *mut usize, nv: *mut usize, p_fo: *mut usize, p_fl: *mut usize, p_sn: *mut usize,
+    p_so: *mut usize, p_sl: *mut usize, nslots: *mut usize, done: *mut usize, depth: usize) -> usize {
+    var c = c0;
+    if (depth > 8) {
+        *err = true;
+        return c;
+    }
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        if (*pos >= @len(src)) {
+            return c;
         }
-        if (kw_at(src, pos, "return")) {
-            pos += 6;
-            let e = sx_expr(src, &mut pos, pk, pv, pl, pr, &mut n, &mut err, p_vo, p_vl, p_vb,
-                p_vs, &mut nv, p_fo, p_fl, p_sn);
-            if (err) {
-                break;
+        if (ce_peek(src, *pos) == 125) {
+            return c;
+        }
+        if (kw_at(src, *pos, "return")) {
+            *pos += 6;
+            let e = sx_expr(src, pos, pk, pv, pl, pr, np, err, p_vo, p_vl, p_vb, p_vs, nv, p_fo,
+                p_fl, p_sn);
+            if (*err) {
+                return c;
             }
             c = cg_node(code, c, pk, pv, pl, pr, e);
-            ce_skip_ws(src, &mut pos);
-            if (ce_peek(src, pos) == 59) {
-                pos += 1;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 59) {
+                *pos += 1;
             }
             * (code + c) = 0x89;
             * (code + (c + 1)) = 0xc7;
@@ -1897,30 +1927,29 @@ pub fn compile_struct_exit(out_path: str, src: str) -> usize {
             * (code + c) = 0x0f;
             * (code + (c + 1)) = 0x05;
             c += 2;
-            let total = selfelf.wrap_code(out_path, code, c);
-            @free(code_raw, 65536);
-            return total;
+            * done = 1;
+            return c;
         }
-        if (kw_at(src, pos, "while")) {
-            pos += 5;
-            ce_skip_ws(src, &mut pos);
-            if (ce_peek(src, pos) != 40) {
-                err = true;
-                break;
+        if (kw_at(src, *pos, "while")) {
+            *pos += 5;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 40) {
+                *err = true;
+                return c;
             }
-            pos += 1;
+            * pos += 1;
             let check_pos = c;
-            let cmp_node = sx_cond(src, &mut pos, pk, pv, pl, pr, &mut n, &mut err, p_vo, p_vl,
-                p_vb, p_vs, &mut nv, p_fo, p_fl, p_sn);
-            if (err) {
-                break;
+            let cmp_node = sx_cond(src, pos, pk, pv, pl, pr, np, err, p_vo, p_vl, p_vb, p_vs, nv,
+                p_fo, p_fl, p_sn);
+            if (*err) {
+                return c;
             }
-            ce_skip_ws(src, &mut pos);
-            if (ce_peek(src, pos) != 41) {
-                err = true;
-                break;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 41) {
+                *err = true;
+                return c;
             }
-            pos += 1;
+            * pos += 1;
             c = cg_node(code, c, pk, pv, pl, pr, *(pl + cmp_node));
             * (code + c) = 0x50;
             c += 1;
@@ -1935,31 +1964,19 @@ pub fn compile_struct_exit(out_path: str, src: str) -> usize {
             * (code + (c + 1)) = sx_neg_jcc(*(pk + cmp_node));
             put32le(code, c + 2, 0);
             c += 6;
-            ce_skip_ws(src, &mut pos);
-            if (ce_peek(src, pos) != 123) {
-                err = true;
-                break;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 123) {
+                *err = true;
+                return c;
             }
-            pos += 1;
-            while (not err) {
-                ce_skip_ws(src, &mut pos);
-                if (pos >= @len(src)) {
-                    err = true;
-                    break;
-                }
-                if (ce_peek(src, pos) == 125) {
-                    pos += 1;
-                    break;
-                }
-                if (kw_at(src, pos, "return")) {
-                    err = true;
-                    break;
-                }
-                c = sx_simple(code, c, src, &mut pos, pk, pv, pl, pr, &mut n, &mut err, p_vo,
-                    p_vl, p_vb, p_vs, &mut nv, p_fo, p_fl, p_sn, p_so, p_sl, &mut nslots);
+            * pos += 1;
+            c = sx_block(code, c, src, pos, pk, pv, pl, pr, np, err, p_vo, p_vl, p_vb, p_vs, nv,
+                p_fo, p_fl, p_sn, p_so, p_sl, nslots, done, depth + 1);
+            if (*err) {
+                return c;
             }
-            if (err) {
-                break;
+            if (ce_peek(src, *pos) == 125) {
+                *pos += 1;
             }
             * (code + c) = 0xe9;
             put32le(code, c + 1, ((check_pos as i64) - ((c + 5) as i64)) as u32);
@@ -1967,29 +1984,29 @@ pub fn compile_struct_exit(out_path: str, src: str) -> usize {
             put32le(code, jpos + 2, ((c as i64) - ((jpos + 6) as i64)) as u32);
             continue;
         }
-        if (kw_at(src, pos, "if")) {
-            pos += 2;
-            ce_skip_ws(src, &mut pos);
-            if (ce_peek(src, pos) != 40) {
-                err = true;
-                break;
+        if (kw_at(src, *pos, "if")) {
+            *pos += 2;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 40) {
+                *err = true;
+                return c;
             }
-            pos += 1;
-            let cmp_node = sx_cond(src, &mut pos, pk, pv, pl, pr, &mut n, &mut err, p_vo, p_vl,
-                p_vb, p_vs, &mut nv, p_fo, p_fl, p_sn);
-            if (err) {
-                break;
+            * pos += 1;
+            let cmp_node2 = sx_cond(src, pos, pk, pv, pl, pr, np, err, p_vo, p_vl, p_vb, p_vs,
+                nv, p_fo, p_fl, p_sn);
+            if (*err) {
+                return c;
             }
-            ce_skip_ws(src, &mut pos);
-            if (ce_peek(src, pos) != 41) {
-                err = true;
-                break;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 41) {
+                *err = true;
+                return c;
             }
-            pos += 1;
-            c = cg_node(code, c, pk, pv, pl, pr, *(pl + cmp_node));
+            * pos += 1;
+            c = cg_node(code, c, pk, pv, pl, pr, *(pl + cmp_node2));
             * (code + c) = 0x50;
             c += 1;
-            c = cg_node(code, c, pk, pv, pl, pr, *(pr + cmp_node));
+            c = cg_node(code, c, pk, pv, pl, pr, *(pr + cmp_node2));
             * (code + c) = 0x59;
             c += 1;
             * (code + c) = 0x39;
@@ -1997,60 +2014,44 @@ pub fn compile_struct_exit(out_path: str, src: str) -> usize {
             c += 2;
             let jelse = c;
             * (code + c) = 0x0f;
-            * (code + (c + 1)) = sx_neg_jcc(*(pk + cmp_node));
+            * (code + (c + 1)) = sx_neg_jcc(*(pk + cmp_node2));
             put32le(code, c + 2, 0);
             c += 6;
-            ce_skip_ws(src, &mut pos);
-            if (ce_peek(src, pos) != 123) {
-                err = true;
-                break;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 123) {
+                *err = true;
+                return c;
             }
-            pos += 1;
-            while (not err) {
-                ce_skip_ws(src, &mut pos);
-                if (pos >= @len(src)) {
-                    err = true;
-                    break;
-                }
-                if (ce_peek(src, pos) == 125) {
-                    pos += 1;
-                    break;
-                }
-                c = sx_simple(code, c, src, &mut pos, pk, pv, pl, pr, &mut n, &mut err, p_vo,
-                    p_vl, p_vb, p_vs, &mut nv, p_fo, p_fl, p_sn, p_so, p_sl, &mut nslots);
+            * pos += 1;
+            c = sx_block(code, c, src, pos, pk, pv, pl, pr, np, err, p_vo, p_vl, p_vb, p_vs, nv,
+                p_fo, p_fl, p_sn, p_so, p_sl, nslots, done, depth + 1);
+            if (*err) {
+                return c;
             }
-            if (err) {
-                break;
+            if (ce_peek(src, *pos) == 125) {
+                *pos += 1;
             }
-            ce_skip_ws(src, &mut pos);
-            if (kw_at(src, pos, "else")) {
-                pos += 4;
+            ce_skip_ws(src, pos);
+            if (kw_at(src, *pos, "else")) {
+                *pos += 4;
                 * (code + c) = 0xe9;
                 put32le(code, c + 1, 0);
                 let jend = c;
                 c += 5;
                 put32le(code, jelse + 2, ((c as i64) - ((jelse + 6) as i64)) as u32);
-                ce_skip_ws(src, &mut pos);
-                if (ce_peek(src, pos) != 123) {
-                    err = true;
-                    break;
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) != 123) {
+                    *err = true;
+                    return c;
                 }
-                pos += 1;
-                while (not err) {
-                    ce_skip_ws(src, &mut pos);
-                    if (pos >= @len(src)) {
-                        err = true;
-                        break;
-                    }
-                    if (ce_peek(src, pos) == 125) {
-                        pos += 1;
-                        break;
-                    }
-                    c = sx_simple(code, c, src, &mut pos, pk, pv, pl, pr, &mut n, &mut err, p_vo,
-                        p_vl, p_vb, p_vs, &mut nv, p_fo, p_fl, p_sn, p_so, p_sl, &mut nslots);
+                * pos += 1;
+                c = sx_block(code, c, src, pos, pk, pv, pl, pr, np, err, p_vo, p_vl, p_vb, p_vs,
+                    nv, p_fo, p_fl, p_sn, p_so, p_sl, nslots, done, depth + 1);
+                if (*err) {
+                    return c;
                 }
-                if (err) {
-                    break;
+                if (ce_peek(src, *pos) == 125) {
+                    *pos += 1;
                 }
                 put32le(code, jend + 1, ((c as i64) - ((jend + 5) as i64)) as u32);
             } else {
@@ -2058,12 +2059,10 @@ pub fn compile_struct_exit(out_path: str, src: str) -> usize {
             }
             continue;
         }
-
-        c = sx_simple(code, c, src, &mut pos, pk, pv, pl, pr, &mut n, &mut err, p_vo, p_vl, p_vb,
-            p_vs, &mut nv, p_fo, p_fl, p_sn, p_so, p_sl, &mut nslots);
+        c = sx_simple(code, c, src, pos, pk, pv, pl, pr, np, err, p_vo, p_vl, p_vb, p_vs, nv,
+            p_fo, p_fl, p_sn, p_so, p_sl, nslots);
     }
-    @free(code_raw, 65536);
-    return 0;
+    return c;
 }
 
 fn sx_neg_jcc(kind: usize) -> u8 {

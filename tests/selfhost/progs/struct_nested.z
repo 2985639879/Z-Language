@@ -1,0 +1,20 @@
+module main;
+
+// 参考实现版：结构体 + 嵌套 while（3×2 次自增 = 6），用于与 Z 后端交叉验证。
+struct Acc {
+    s: i32
+}
+
+fn main() -> i32 {
+    var a: Acc = Acc { s: 0 };
+    var i: i32 = 0;
+    while (i < 3) {
+        var j: i32 = 0;
+        while (j < 2) {
+            a.s = a.s + 1;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return a.s;
+}

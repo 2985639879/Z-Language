@@ -393,6 +393,8 @@ struct Acc { sum: i32 } let a = Acc { sum: 0 }; let i = 0; while (i < 4) { a.sum
 struct S { a: i32 } let p = S { a: 5 }; if (p.a > 3) { p.a = 1; } else { p.a = 2; } return p.a;|1
 struct S { a: i32 } let p = S { a: 1 }; if (p.a > 3) { p.a = 1; } else { p.a = 2; } return p.a;|2
 struct S { a: i32 } let p = S { a: 9 }; if (p.a > 3) { p.a = p.a - 4; } return p.a;|5
+struct Acc { s: i32 } let a = Acc { s: 0 }; let i = 0; while (i < 3) { let j = 0; while (j < 2) { a.s = a.s + 1; j = j + 1; } i = i + 1; } return a.s;|6
+struct S { a: i32 } let p = S { a: 0 }; let i = 0; while (i < 5) { if (i > 2) { p.a = p.a + 10; } else { p.a = p.a + 1; } i = i + 1; } return p.a;|23
 FLOWS
     if [ -z "$wfail" ]; then
         ok "control flow (while/assignment/comparison): $wcount programs evaluate correctly"
@@ -428,6 +430,7 @@ fib|let a = 0; let b = 1; let i = 0; while (i < 10) { let t = a + b; a = b; b = 
 mult35|let i = 0; let a = 3; let b = 5; let s = 0; while (i < 20) { if (i == a) { s = s + i; a = a + 3; } else { if (i == b) { s = s + i; b = b + 5; } } i = i + 1; } return s;
 struct_acc|struct Acc { sum: i32 } let a = Acc { sum: 0 }; let i = 0; while (i < 5) { a.sum = a.sum + i; i = i + 1; } return a.sum;
 struct_if|struct Box2 { v: i32 } let b = Box2 { v: 9 }; if (b.v > 5) { b.v = b.v - 5; } else { b.v = b.v + 1; } return b.v;
+struct_nested|struct Acc { s: i32 } let a = Acc { s: 0 }; let i = 0; while (i < 3) { let j = 0; while (j < 2) { a.s = a.s + 1; j = j + 1; } i = i + 1; } return a.s;
 ALGOS
     if [ -z "$afail" ]; then
         ok "Z backend agrees with the reference compiler on $acount algorithm programs"
