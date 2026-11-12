@@ -4589,6 +4589,33 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
     ce_skip_ws(src, pos);
     let ch = ce_peek(src, *pos);
+    // `@len(数组名)` → 常量长度
+    if (ch == 64 and kw_at(src, *pos, "@len")) {
+        *pos += 4;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 40) {
+            *pos += 1;
+            ce_skip_ws(src, pos);
+            let lo = *pos;
+            let la = sx_scan_ident(src, *pos);
+            let ll = la - lo;
+            let lsym = fe_sym_find(so, sl, *ns, src, lo, ll);
+            * pos = la;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 41) {
+                *pos += 1;
+            }
+            if (lsym == usize_max() or *(ctx + FE_CTX_ARR + lsym) == 0) {
+                *err = true;
+                return c0;
+            }
+            * (code + c0) = 0xb8;
+            put32le(code, c0 + 1, (*(ctx + FE_CTX_ARR + lsym)) as u32);
+            return c0 + 5;
+        }
+        * err = true;
+        return c0;
+    }
     if (ch == 40) {
         *pos += 1;
         var c = fe_expr(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
