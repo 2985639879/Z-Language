@@ -2802,12 +2802,31 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
     var ctx_buf = fe_ctx_zero();
     let ctx: *mut usize = (&mut ctx_buf[0]) as *mut usize;
     // ctx 布局自检（全是编译期常量不变量）：五张 per-符号表必须首尾相接、每张都装得下
-    // FE_MAX_SYMS 个符号，其余定宽表也不能压到下一张表上。放宽 FE_MAX_SYMS 却忘了改布局
-    // 时**立刻干净失败**（返回 0），绝不越界写 ctx —— 上一轮 60 个段错误正是这一类。
+    // FE_MAX_SYMS 个符号，其余定宽表也不能压到下一张表上；数据段游标/重定位表
+    // （FE_CTX_DATA_LEN/NPATCH/PATCH_SITES/PATCH_DATA）必须整体待在定宽表区之后
+    // （> FE_CTX_POOL_END），且内部首尾相接、正好用满 FE_CTX_SIZE。
+    // 放宽 FE_MAX_SYMS 却忘了改布局、或把数据游标挪回低格（历史缺陷：write_str 写坏
+    // 结构体名池）时**立刻干净失败**（返回 0），绝不越界写 ctx —— 上一轮 60 个段错误正是这一类。
     if (FE_CTX_VBASE != FE_CTX_VKIND + FE_MAX_SYMS or FE_CTX_ARR != FE_CTX_VBASE + FE_MAX_SYMS
         or FE_CTX_U8SL != FE_CTX_ARR + FE_MAX_SYMS or FE_CTX_ELEM != FE_CTX_U8SL + FE_MAX_SYMS or
         FE_CTX_ENUMS < FE_CTX_ELEM + FE_MAX_SYMS or FE_CTX_E_T + FE_MAX_ERRORS > FE_CTX_E_N or
         FE_CTX_FN_F + FE_MAX_FNS > FE_CTX_FN_N or FE_CTX_LASTK + 10 > FE_CTX_SIZE) {
+        @free(data_raw, 8192);
+        @free(code_raw, 65536);
+        return 0;
+    }
+    // 数据段/重定位区 vs 每张定宽表/池：逐段断言"数据区起点 >= 该表右端"，任何重叠都干净失败。
+    if (FE_CTX_DATA_LEN < FE_CTX_POOL_END or FE_CTX_DATA_LEN < FE_CTX_ST_OFF + FE_MAX_STRUCTS or
+        FE_CTX_DATA_LEN < FE_CTX_ST_LEN + FE_MAX_STRUCTS or FE_CTX_DATA_LEN < FE_CTX_ST_NF +
+        FE_MAX_STRUCTS or FE_CTX_DATA_LEN < FE_CTX_FLD_OFF + FE_MAX_STRUCTS * FE_MAX_FIELDS or
+        FE_CTX_DATA_LEN < FE_CTX_FLD_LEN + FE_MAX_STRUCTS * FE_MAX_FIELDS or FE_CTX_DATA_LEN <
+        FE_CTX_VKIND + FE_MAX_SYMS or FE_CTX_DATA_LEN < FE_CTX_VBASE + FE_MAX_SYMS or
+        FE_CTX_DATA_LEN < FE_CTX_ARR + FE_MAX_SYMS or FE_CTX_DATA_LEN < FE_CTX_U8SL + FE_MAX_SYMS or
+        FE_CTX_DATA_LEN < FE_CTX_ELEM + FE_MAX_SYMS or FE_CTX_DATA_LEN < FE_CTX_ENUMS +
+        FE_MAX_STRUCTS or FE_CTX_DATA_LEN < FE_CTX_E_T + FE_MAX_ERRORS or FE_CTX_DATA_LEN <
+        FE_CTX_FN_F + FE_MAX_FNS or FE_CTX_NPATCH != FE_CTX_DATA_LEN + 1 or FE_CTX_PATCH_SITES !=
+        FE_CTX_NPATCH + 1 or FE_CTX_PATCH_DATA != FE_CTX_PATCH_SITES + FE_MAX_PATCHES or
+        FE_CTX_PATCH_DATA + FE_MAX_PATCHES != FE_CTX_SIZE) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -3418,17 +3437,17 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
     }
     // 4) 追加 .rodata 数据段（紧跟代码之后，同一 PT_LOAD）并回填 `lea rsi,[rip+disp]`
     let code_len = c;
-    let dlen = *(ctx + 0);
+    let dlen = *(ctx + FE_CTX_DATA_LEN);
     var di: usize = 0;
     while (di < dlen) {
         *(code + code_len + di) = *(data + di);
         di += 1;
     }
-    let npatch = *(ctx + 1);
+    let npatch = *(ctx + FE_CTX_NPATCH);
     var pi: usize = 0;
     while (pi < npatch) {
-        let site = *(ctx + 2 + pi);
-        let doff = *(ctx + 66 + pi);
+        let site = *(ctx + FE_CTX_PATCH_SITES + pi);
+        let doff = *(ctx + FE_CTX_PATCH_DATA + pi);
         let target = code_len + doff;
         put32le(code, site, ((target as i64) - ((site + 4) as i64)) as u32);
         pi += 1;
@@ -3722,10 +3741,15 @@ fn fe64() -> [64]usize {
 //   [400..408) FN_F     [FE_MAX_FNS]    返回是否可失败
 //   [408]      FN_N                     已登记函数个数
 //   [409..419) LASTK    [10]            每个块深度的"最后一条语句是 return"标志
-//   FE_CTX_SIZE = 424（必须等于 fe_ctx_zero() 的数组长度）
-// 注意（历史遗留，未在本轮改动）：write_str 的数据段游标/重定位表用 `ctx[0]`、`ctx[1]`、
-// `ctx[2..66)`、`ctx[66..130)` 直接寻址，与 ST_/FLD_ 池重叠 —— 同一函数里先 `write_str` 再
-// 用结构体会读坏结构体表（干净编译失败，不是静默错码）。
+//   --- 以上是"定宽表区"，右端 = FE_CTX_POOL_END = 419 ---
+//   [424]      DATA_LEN                  write_str/字符串字面量的数据段游标（字节数）
+//   [425]      NPATCH                   已登记的重定位条数（≤ FE_MAX_PATCHES = 64）
+//   [426..490) PATCH_SITES [FE_MAX_PATCHES] 每条 `lea rsi/rdx/rax,[rip+disp32]` 的 disp 偏移
+//   [490..554) PATCH_DATA  [FE_MAX_PATCHES] 对应数据段偏移（回填时 target = code_len + doff）
+//   FE_CTX_SIZE = 554（必须等于 fe_ctx_zero() 的数组长度）
+// 数据段游标/重定位表**必须待在 ctx 尾部**（> FE_CTX_POOL_END）：它们曾经直接寻址
+// `ctx[0]`/`ctx[1]`/`ctx[2..66)`/`ctx[66..130)`，与 ST_/FLD_ 池重叠 —— 同一函数里先 `write_str`
+// 再用结构体会读坏结构体表（干净编译失败，不是静默错码）。下面的布局自检会拦住这类改名回归。
 const FE_CTX_ST_OFF: usize = 0;
 const FE_CTX_ST_LEN: usize = 8;
 const FE_CTX_ST_NF: usize = 16;
@@ -3772,7 +3796,24 @@ const FE_CTX_FN_N: usize = 408;
 /// 开头清 0、在 `return` 分支置 1；块 handler（`catch |e| { … }`）用它确认块以 `return`
 /// 收尾 —— 否则错误路径会带着垃圾 eax 落进结果槽（静默错值）。按深度分格，嵌套块不串味。
 const FE_CTX_LASTK: usize = 409;
-const FE_CTX_SIZE: usize = 424;
+/// 定宽表区（结构体/字段/错误/函数/循环/LASTK 等所有"直接寻址"的表）的右端（开区间）
+/// = FE_CTX_LASTK + 10。数据段游标与重定位表必须整体待在这条线之后，否则 write_str 会
+/// 写坏结构体/字段名池。**这里的常量都写成字面量**：本工具链的 C99 代码生成不支持
+/// `const` 初始化器里再做常量算术，所以下面的 `compile_fn_core` 用运行期断言保证
+/// "字面量之间仍然满足布局等式"（改任何一格忘了同步另一格都会干净失败）。
+const FE_CTX_POOL_END: usize = 419;
+/// write_str / 字符串字面量已写进数据段的字节数（= 下一个数据段空闲 offset）。
+const FE_CTX_DATA_LEN: usize = 424;
+/// 已登记的重定位条数（`lea ...,[rip+disp32]` 待回填的条数）。
+const FE_CTX_NPATCH: usize = 425;
+/// [FE_MAX_PATCHES] 每条待回填 `lea` 的 disp32 在代码里的位置（426..490）。
+const FE_CTX_PATCH_SITES: usize = 426;
+/// [FE_MAX_PATCHES] 与 FE_CTX_PATCH_SITES 一一对应的数据段偏移（490..554）。
+const FE_CTX_PATCH_DATA: usize = 490;
+/// 单次 `compile_fn_core` 里数据段重定位的容量（每条字符串输出/字面量占一条）。
+/// 超了干净报错（`*err = true`），不越界写 ctx。
+const FE_MAX_PATCHES: usize = 64;
+const FE_CTX_SIZE: usize = 554;
 /// VKIND 取值：切片（ptr 在 VBASE 槽、len 在 VBASE+1 槽）
 const FE_VK_SLICE: usize = 254;
 /// VKIND 取值：字符串字面量值（ptr 在 VBASE 槽、len 在 VBASE+1 槽，ptr 指向 .rodata）
@@ -3969,8 +4010,138 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [424]usize {
-    return [424]usize{
+fn fe_ctx_zero() -> [554]usize {
+    return [554]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -4854,7 +5025,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             }
             * pos += 1;
             // 字符串内容 → 数据段
-            let dstart = *(ctx + 0);
+            let dstart = *(ctx + FE_CTX_DATA_LEN);
             var dl: usize = 0;
             while (*pos < @len(src) and ce_peek(src, *pos) != 34) {
                 if (ce_peek(src, *pos) == 92 and *pos + 1 < @len(src)) {
@@ -4876,7 +5047,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             if (ce_peek(src, *pos) == 34) {
                 *pos += 1;
             }
-            * (ctx + 0) = dstart + dl;
+            * (ctx + FE_CTX_DATA_LEN) = dstart + dl;
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) == 41) {
                 *pos += 1;
@@ -4909,13 +5080,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 let site = c + 3;
                 put32le(code, site, 0);
                 c += 7;
-                if (*(ctx + 1) >= 64) {
+                if (*(ctx + FE_CTX_NPATCH) >= FE_MAX_PATCHES) {
                     *err = true;
                     return c;
                 }
-                * (ctx + 2 + *(ctx + 1)) = site;
-                * (ctx + 66 + *(ctx + 1)) = dstart;
-                * (ctx + 1) = *(ctx + 1) + 1;
+                * (ctx + FE_CTX_PATCH_SITES + *(ctx + FE_CTX_NPATCH)) = site;
+                * (ctx + FE_CTX_PATCH_DATA + *(ctx + FE_CTX_NPATCH)) = dstart;
+                * (ctx + FE_CTX_NPATCH) = *(ctx + FE_CTX_NPATCH) + 1;
                 // mov r8d, dl
                 * (code + c) = 0x41;
                 * (code + (c + 1)) = 0xb8;
@@ -4959,13 +5130,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             let site = c + 3;
             put32le(code, site, 0);
             c += 7;
-            if (*(ctx + 1) >= 64) {
+            if (*(ctx + FE_CTX_NPATCH) >= FE_MAX_PATCHES) {
                 *err = true;
                 return c;
             }
-            * (ctx + 2 + *(ctx + 1)) = site;
-            * (ctx + 66 + *(ctx + 1)) = dstart;
-            * (ctx + 1) = *(ctx + 1) + 1;
+            * (ctx + FE_CTX_PATCH_SITES + *(ctx + FE_CTX_NPATCH)) = site;
+            * (ctx + FE_CTX_PATCH_DATA + *(ctx + FE_CTX_NPATCH)) = dstart;
+            * (ctx + FE_CTX_NPATCH) = *(ctx + FE_CTX_NPATCH) + 1;
             * (code + c) = 0xba;
             put32le(code, c + 1, dl as u32);
             c += 5;
@@ -5720,7 +5891,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 if (ce_peek(src, *pos) == 34) {
                     *pos += 1;
                     // 字符串内容 → 数据段
-                    let dstart = *(ctx + 0);
+                    let dstart = *(ctx + FE_CTX_DATA_LEN);
                     var dl: usize = 0;
                     while (*pos < @len(src) and ce_peek(src, *pos) != 34) {
                         if (ce_peek(src, *pos) == 92 and *pos + 1 < @len(src)) {
@@ -5741,7 +5912,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     if (ce_peek(src, *pos) == 34) {
                         *pos += 1;
                     }
-                    * (ctx + 0) = dstart + dl;
+                    * (ctx + FE_CTX_DATA_LEN) = dstart + dl;
                     if (*ns >= FE_MAX_SYMS) {
                         *err = true;
                         return c;
@@ -5764,13 +5935,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     let ssite = c + 3;
                     put32le(code, ssite, 0);
                     c += 7;
-                    if (*(ctx + 1) >= 64) {
+                    if (*(ctx + FE_CTX_NPATCH) >= FE_MAX_PATCHES) {
                         *err = true;
                         return c;
                     }
-                    * (ctx + 2 + *(ctx + 1)) = ssite;
-                    * (ctx + 66 + *(ctx + 1)) = dstart;
-                    * (ctx + 1) = *(ctx + 1) + 1;
+                    * (ctx + FE_CTX_PATCH_SITES + *(ctx + FE_CTX_NPATCH)) = ssite;
+                    * (ctx + FE_CTX_PATCH_DATA + *(ctx + FE_CTX_NPATCH)) = dstart;
+                    * (ctx + FE_CTX_NPATCH) = *(ctx + FE_CTX_NPATCH) + 1;
                     c = cg_st_rax(code, c, sbase); // mov [rbp-8*(sbase+1)],rax
                     // mov dword [rbp-8*(sbase+2)], len
                     c = cg_st_dword_imm(code, c, sbase + 1, dl as u32);

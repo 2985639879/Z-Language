@@ -826,6 +826,45 @@ fn main() -> i32 { let v = maybe(false) catch |e| { write_str("failed\n"); let w
     [ "$eh2_ok" = "1" ] && ok "error handling: multi-statement catch handler; 20 locals per function (FE_MAX_SYMS 32)" || bad "error handling extras" "see above"
 fi
 
+# 33) 诊断**逐例精确**（不只是子集）：归一化 code/line/col 多重集必须完全相同，且不得有额外行
+if [ -x "$TMP/zdiag" ]; then
+    dx_exact=0; dx_sub=0; dx_extra=0
+    for df in tests/negative/*.z; do
+        "$Z" check "$df" 2>&1 | grep -oE ":[0-9]+:[0-9]+: error\[E[0-9]+\]" | sed 's/^:\([0-9]*\):\([0-9]*\): error\[\(E[0-9]*\)\]/\3 \1 \2/' | sort > "$TMP/dxr.txt"
+        "$TMP/zdiag" "$df" 2>&1 | sort > "$TMP/dxm.txt"
+        dx_miss=$(comm -23 "$TMP/dxr.txt" "$TMP/dxm.txt" | grep -c .  || true)
+        dx_xtra=$(comm -13 "$TMP/dxr.txt" "$TMP/dxm.txt" | grep -c .  || true)
+        if [ "$dx_xtra" -gt 0 ]; then dx_extra=$((dx_extra+1)); fi
+        if [ "$dx_miss" -gt 0 ]; then dx_sub=$((dx_sub+1)); else dx_exact=$((dx_exact+1)); fi
+    done
+    if [ "$dx_exact" = "79" ] && [ "$dx_extra" = "0" ]; then
+        ok "diagnostics are EXACT on all 79 negative files (multiset equal, no extra lines)"
+    else
+        bad "diagnostic exactness" "exact=$dx_exact subset_only=$dx_sub with_extra=$dx_extra (want 79/0/0)"
+    fi
+fi
+
+# 34) write_str 与结构体/枚举/字符串值/切片共存（ctx 数据区与类型池曾经重叠 → 曾编译失败）
+if [ -x "$TMP/zcalc" ]; then
+    cw_ok=1
+    run_cw() {
+        rm -f "$TMP/cw.bin"
+        if ! "$TMP/zcalc" "$TMP/cw.bin" "$1" >/dev/null 2>&1; then cw_ok=0; echo "  ctx case: compile failed"; return; fi
+        chmod +x "$TMP/cw.bin" 2>/dev/null || true
+        out=$("$TMP/cw.bin" 2>/dev/null); rc=$?
+        [ "$rc" = "$2" ] || { cw_ok=0; echo "  ctx case want rc=$2 got $rc"; }
+        [ "$out" = "$3" ] || { cw_ok=0; echo "  ctx case want out=[$3]"; }
+    }
+    run_cw 'struct P { x: i32, y: i32 } fn main() -> i32 { write_str("hi\n"); let p = P{x:1,y:2}; return p.x+p.y; }' 3 "hi"
+    [ "$cw_ok" = "1" ] && run_cw 'struct P { x: i32, y: i32 } fn main() -> i32 { let p = P{x:1,y:2}; write_str("hi\n"); return p.x+p.y; }' 3 "hi"
+    [ "$cw_ok" = "1" ] && run_cw 'struct P { x: i32, y: i32 } enum C { red blue } fn main() -> i32 { write_str("m1\n"); let ps = [2]P{ P{x:1,y:2}, P{x:3,y:4} }; let s = "sv\n"; write_str(s); let a = [2]i32{ 5, 6 }; let sl = a[0..]; let c = .red; write_str("m2\n"); return ps[1].x + @len(sl) + @len(s) + c; }' 8 "m1
+sv
+m2"
+    [ "$cw_ok" = "1" ] && run_cw 'error E1 { bad } fn mustfail() -> E1!i32 { return error.bad; } fn main() -> i32 { write_str("pre\n"); let v = mustfail() catch |e| { write_str("caught\n"); return 9; }; return v; }' 9 "pre
+caught"
+    [ "$cw_ok" = "1" ] && ok "write_str coexists with struct literals / string values / slices / enums / try-catch (ctx pools disjoint)" || bad "ctx pool overlap" "see above"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
