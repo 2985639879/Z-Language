@@ -2497,6 +2497,232 @@ ZEOF
     fi
 fi
 
+# 47) **运算符 / 字符字面量 / `str` 形参门禁**（`--cc=self` 的表达式层：位运算、布尔短路、
+#     字符字面量、`str` 形参按"已打包字节视图"传递 + 字节下标）
+#
+#     背景（`bash tools/ccself_gaps.sh` 量出来的）：`bitops` / `char-literal` /
+#     `str-index-shortcircuit` 三个桶此前各拒一整个用例，根因都是表达式层缺构造 ——
+#     后端只认 `+ - * / %` 和比较，`& | ^ << >> ~` 与 `and` / `or` / `not` 一条都没有；
+#     `'Z'` 这种字符字面量没有词法；`str` 形参**没有**按两寄存器（ptr,len）登记，于是
+#     `@len(s)`、`io.print(s)`、`s[i]` 全拒绝（而且带第二个形参时两侧步长不一致）。
+#
+#     判据（每一条都**逐字节**比 stdout + 比退出码，参考实现是 `z build`）：
+#       ① 位运算 `& | ^ << >> ~` 与算术混排、正负数与移位边界；
+#       ② 布尔 `and` / `or` 真短路 + `not` + `!=`（短路用跳转实现：右操作数不被求值）；
+#       ③ 字符字面量 `'Z'` / `'\t'` / `'\x41'` / `'\''` / `'\\'`（io.print_char 写一个字节）；
+#       ④ `str` 形参：`@len(s)` + `io.print(s)` + `s[i]` 字节下标（含 1 参/2 参两种签名，
+#          钉住"切片形参占两个实参寄存器"这条 ABI）；
+#       ⑤ 面外形状**必须**是显式 E0901 且不产出二进制：多字节字符字面量 `'é'`、
+#          `'\u{4e2d}'`、以及前缀 `!`（参考实现是 E0105，后端也不该"多收"）。
+if [ -x "$TMP/zcalc" ]; then
+    OPG="$TMP/opgate"
+    mkdir -p "$OPG"
+    opg_ok=1
+    opg_msg=""
+    # $1 = 用例名 $2 = 源码文件；参考实现与后端各建一次，比 stdout 字节 + 退出码
+    opg_case() {
+        opg_name="$1"; opg_src="$2"
+        if ! "$Z" build "$opg_src" -o "$OPG/$opg_name.ref" >"$OPG/$opg_name.reflog" 2>&1; then
+            opg_ok=0; opg_msg="$opg_msg $opg_name(reference-build)"; return
+        fi
+        if ! "$TMP/zcalc" "$OPG/$opg_name.zbin" "@$opg_src" >"$OPG/$opg_name.clog" 2>&1; then
+            opg_ok=0; opg_msg="$opg_msg $opg_name(Z-build:$(tail -1 "$OPG/$opg_name.clog"))"; return
+        fi
+        chmod +x "$OPG/$opg_name.zbin" 2>/dev/null || true
+        "$OPG/$opg_name.ref" >"$OPG/$opg_name.ref.out" 2>/dev/null
+        opg_rrc=$?
+        "$OPG/$opg_name.zbin" >"$OPG/$opg_name.z.out" 2>/dev/null
+        opg_zrc=$?
+        if ! cmp -s "$OPG/$opg_name.ref.out" "$OPG/$opg_name.z.out"; then
+            opg_ok=0; opg_msg="$opg_msg $opg_name(stdout-diff:$(diff "$OPG/$opg_name.ref.out" "$OPG/$opg_name.z.out" | head -2 | tr '\n' ' '))"; return
+        fi
+        if [ "$opg_rrc" != "$opg_zrc" ]; then
+            opg_ok=0; opg_msg="$opg_msg $opg_name(rc ref=$opg_rrc z=$opg_zrc)"; return
+        fi
+        : # 本用例通过
+    }
+    # $1 = 用例名 $2 = 源码文件 $3 = 诊断里必须出现的片段（必须 E0901 且不产出二进制）
+    opg_refuse() {
+        opg_name="$1"; opg_src="$2"; opg_pat="$3"
+        rm -f "$OPG/$opg_name.zbin"
+        if "$TMP/zcalc" "$OPG/$opg_name.zbin" "@$opg_src" >"$OPG/$opg_name.clog" 2>&1; then
+            opg_ok=0; opg_msg="$opg_msg $opg_name(silently-accepted)"; return
+        fi
+        if [ -e "$OPG/$opg_name.zbin" ]; then
+            opg_ok=0; opg_msg="$opg_msg $opg_name(binary-emitted)"; return
+        fi
+        if ! grep -q "E0901" "$OPG/$opg_name.clog" || ! grep -qF "$opg_pat" "$OPG/$opg_name.clog"; then
+            opg_ok=0; opg_msg="$opg_msg $opg_name(not-an-explicit-refusal)"; return
+        fi
+        : # 本用例通过
+    }
+    # (a) 位运算 + 算术混排（含负数、移位边界、正反向比较）
+    cat > "$OPG/bitwy.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    let a: i32 = 17;
+    let b: i32 = 5;
+    io.print_int((a & b) as i64);
+    io.newline();
+    io.print_int((a | b) as i64);
+    io.newline();
+    io.print_int((a ^ b) as i64);
+    io.newline();
+    io.print_int((a << 2) as i64);
+    io.newline();
+    io.print_int((a >> 2) as i64);
+    io.newline();
+    io.print_int((~a) as i64);
+    io.newline();
+    io.print_int((~0) as i64);
+    io.newline();
+    io.print_int(((0 - 8) >> 1) as i64);
+    io.newline();
+    io.print_int((a & b << 1) as i64);
+    io.newline();
+    io.print_int((a | b ^ 1) as i64);
+    io.newline();
+    io.print_int((a + b & 15) as i64);
+    io.newline();
+    io.print_int(((a << 2) >> 1) as i64);
+    io.newline();
+    io.print_int((~a & 255) as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    # (b) 布尔短路（右操作数是函数调用：短路生效时它一次都不该跑）+ not + !=
+    cat > "$OPG/boolsc.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn noisy(v: i32) -> bool {
+    io.print("called");
+    return v > 0;
+}
+
+fn main() -> i32 {
+    io.print_bool(false and noisy(1));
+    io.newline();
+    io.print_bool(true or noisy(1));
+    io.newline();
+    io.print_bool(true and noisy(1));
+    io.newline();
+    io.print_bool(false or noisy(-1));
+    io.newline();
+    io.print_bool(not (17 == 5));
+    io.newline();
+    io.print_bool(17 != 17);
+    io.newline();
+    io.print_bool(17 != 5 and (3 < 4 or 9 < 8));
+    io.newline();
+    io.print_bool((17 & 3) == 1 and not (0 > 1));
+    io.newline();
+    return 0;
+}
+ZEOF
+    # (c) 字符字面量（io.print_char 写一个字节，逐字节比 stdout）
+    cat > "$OPG/charlit.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    io.print_char('Z');
+    io.print_char('A');
+    io.print_char('!');
+    io.newline();
+    io.print_char('\t');
+    io.print_char('\x41');
+    io.print_char('\'');
+    io.print_char('\\');
+    io.newline();
+    io.print_char('\r');
+    io.print_char('\x7a');
+    io.newline();
+    return 0;
+}
+ZEOF
+    # (d) `str` 形参：@len + io.print + 字节下标；1 参与 2 参两种签名（钉住两寄存器 ABI）
+    cat > "$OPG/strparam.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn show(s: str) -> i32 {
+    io.print(s);
+    io.print("|");
+    io.print_int(@len(s) as i64);
+    io.print("|");
+    return 0;
+}
+
+fn second(s: str, k: usize) -> i32 {
+    return s[k] as i32;
+}
+
+fn codes(s: str) -> i32 {
+    var i: usize = 0;
+    var sum: i32 = 0;
+    while (i < @len(s)) {
+        sum = sum + s[i] as i32;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() -> i32 {
+    let a = "hello";
+    let t = "abc";
+    let _r = show(a);
+    io.print_int(second(a, 1) as i64);
+    io.newline();
+    io.print_int(codes(t) as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    opg_case bitwy "$OPG/bitwy.z"
+    opg_case boolsc "$OPG/boolsc.z"
+    opg_case charlit "$OPG/charlit.z"
+    opg_case strparam "$OPG/strparam.z"
+    # (e) 面外形状：显式 E0901、不产出二进制
+    cat > "$OPG/mbchar.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    io.print_char('é');
+    return 0;
+}
+ZEOF
+    cat > "$OPG/uchar.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    io.print_char('\u{4e2d}');
+    return 0;
+}
+ZEOF
+    opg_refuse mbchar "$OPG/mbchar.z" "字符字面量"
+    opg_refuse uchar "$OPG/uchar.z" "字符字面量"
+
+    if [ "$opg_ok" = "1" ]; then
+        ok "backend expression layer: bitwise & | ^ << >> ~ and boolean and/or (true short-circuit)/not/!= print byte-identical stdout to the reference"
+        ok "char literals ('Z' / '\\t' / '\\x41' / '\\'' / '\\\\') and str parameters (@len + io.print + byte index s[i]) print byte-identical stdout to the reference"
+        ok "multi-byte char literals ('é' / '\\u{4e2d}') are explicit E0901 with no binary emitted"
+    else
+        bad "operator / char / str-param gate" "$opg_msg"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

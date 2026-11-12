@@ -3391,6 +3391,20 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                         *((&mut sym_tyo[0]) as *mut usize + nsym - 1) = tyo;
                         * ((&mut sym_tyl[0]) as *mut usize + nsym - 1) = tya - tyo;
                     }
+                    // 边界（未做，显式）：字符串**字面量**直接作实参（`f("abc")`）仍走不通 ——
+                    // 调用点的切片实参分支只认符号（字符串值变量 / 切片变量 / 内联 `a[0..]`），
+                    // 字面量实参落进 `fe_primary` 的字符串分支前就先 `bad expression` 拒绝了
+                    // （是拒绝，不是静默错值）。语料里的用例都先 `let` 绑定，不受影响。
+                    //
+                    // `str` 形参 = **已打包字节视图**（ptr + len 两个寄存器），与 `let s = "…";`
+                    // 物化出来的字符串值同形 —— 所以按"切片形参"的寄存器/槽布局登记（占两格），
+                    // 序言里 VKIND 再改成 FE_VK_STRLIT。这是**修正**而不是新语法：调用点
+                    // （fe_primary 的实参循环）对字符串值实参本来就是传两个寄存器，旧实现只
+                    // 登记成一格，于是 `fn f(s: str, n: i32)` 的 n 在 callee 侧读 rsi（实参的
+                    // len）—— 静默错值。现在两侧用同一套判据。
+                    if (tya > tyo and fe_ident_is(src, tyo, tya - tyo, "str")) {
+                        *((&mut sym_arr[0]) as *mut usize + nsym - 1) = FE_VK_SLICE;
+                    }
                 }
                 while (pos < @len(src) and ce_peek(src, pos) != 44 and ce_peek(src, pos) != 41) {
                     pos += 1;
@@ -3700,7 +3714,15 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                     err = true;
                     break;
                 }
-                * (ctx + FE_CTX_VKIND + pidx) = FE_VK_SLICE;
+                // `str` 形参在这条路径上和切片**同布局**（ptr 槽 + len 槽、两个实参寄存器），
+                // 但它是"已打包字节视图"：VKIND 登记成 FE_VK_STRLIT，于是 io.print /
+                // text.* / 下标读取都按**字节**处理，而不会掉进 `[]T` 的"每元素一个 8 字节槽"
+                // 步长（那会把 `s[1]` 读成第二个槽里的垃圾）。
+                if (fe_ident_is(src, tyo2, tyl2, "str")) {
+                    *(ctx + FE_CTX_VKIND + pidx) = FE_VK_STRLIT;
+                } else {
+                    *(ctx + FE_CTX_VKIND + pidx) = FE_VK_SLICE;
+                }
                 * (ctx + FE_CTX_VBASE + pidx) = base;
                 * (code + c) = 0x48;
                 * (code + (c + 1)) = 0x89;
@@ -10727,8 +10749,314 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
     return c;
 }
 
-/// 表达式：结果在 eax。支持调用（参数 → rdi/rsi/rdx，call 占位）。
+/// 表达式（入口）：结果在 rax。整条优先级梯子见下面的 `fe_or`（最松）→ … → `fe_mul`（最紧）。
 fn fe_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    return fe_or(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
+        ctl, nc, ctx);
+}
+
+// ---------------------------------------------------------------------------
+// **运算符优先级梯子（照抄参考实现的语法优先级，不是"左到右一锅烩"）**
+//
+// 参考实现 `compiler/src/parser.zig` 的二元运算符优先级（由紧到松）：
+//   `* / %`  →  `+ -`  →  `<< >>`  →  `&`  →  `^`  →  `|`  →  `== != < <= > >=`  →  `and`  →  `or`
+// 每一层一个函数、只调用**下一层**，所以 `a & b << 1` 一定解析成 `a & (b << 1)`，
+// `a < b and c` 一定是 `(a < b) and c`。历史实现把 `+ -` 与比较塞在同一个左结合循环里
+// （两者优先级其实不同），本切片把它拆成真正的层次 —— 语义等价于参考实现，
+// 这是"绝不发出算得不一样的值"的前提。
+//
+// 发射约定（与 `fe_mul` 一致）：左操作数 `push rax`，再求右操作数，`pop rcx` 得左值；
+// 结果一律留在 rax。`and`/`or` 走**真正的短路跳转**（右操作数里可能有函数调用/副作用，
+// 用位运算"顺手算完"在观察行为上与参考不一致，所以不做那种简化）。
+// ---------------------------------------------------------------------------
+
+/// `test rax,rax`（64 位判零）：条件判据的唯一形态（与 if/while 的条件发射一致）。
+fn cg_test_rax(code: *mut u8, c: usize) -> usize {
+    return cg_b3(code, c, 0x48, 0x85, 0xc0);
+}
+
+/// `jcc rel32`（`0f 8x`）：disp 先填 0，返回**下一条指令**的位置；disp 位置 = 返回前 +2，
+/// 回填用 `cg_patch_rel32(code, jcc_pos + 2, target)`。
+fn cg_jcc(code: *mut u8, c: usize, cc: u8) -> usize {
+    *(code + c) = 0x0f;
+    * (code + (c + 1)) = cc;
+    put32le(code, c + 2, 0);
+    return c + 6;
+}
+
+/// 回填一条 `rel32` 跳转：`disp` 是 4 字节位移的位置，`target` 是目标指令位置。
+fn cg_patch_rel32(code: *mut u8, disp: usize, target: usize) -> void {
+    put32le(code, disp, ((target as i64) - ((disp + 4) as i64)) as u32);
+}
+
+/// `mov eax,imm32`（0/1 布尔结果收尾；写 eax 即清高 32 位）。
+fn cg_bool_imm(code: *mut u8, c: usize, v: u32) -> usize {
+    *(code + c) = 0xb8;
+    put32le(code, c + 1, v);
+    return c + 5;
+}
+
+/// `or`（最低优先级，短路）。
+fn fe_or(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize, sl
+    : *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np: *mut usize,
+    nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    var left = fe_and(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+        cto, ctl, nc, ctx);
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        if (not fe_kw(src, *pos, "or")) {
+            break;
+        }
+        * pos += 2;
+        // 左为真 → 短路到真（右操作数不求值）
+        left = cg_test_rax(code, left);
+        let jt = left;
+        left = cg_jcc(code, left, 0x85); // jnz Ltrue
+        let right = fe_and(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+            nf, cs, cto, ctl, nc, ctx);
+        if (*err) {
+            return right;
+        }
+        left = right;
+        left = cg_test_rax(code, left);
+        let jt2 = left;
+        left = cg_jcc(code, left, 0x85); // jnz Ltrue
+        left = cg_bool_imm(code, left, 0); // xor 更短，但 mov eax,0 与 0/1 归一化同形更易读
+        * (code + left) = 0xe9; // jmp Lend
+        put32le(code, left + 1, 0);
+        let jend = left + 1;
+        left += 5;
+        // Ltrue: 结果为 1（两个 jt 都跳到这里）
+        cg_patch_rel32(code, jt + 2, left);
+        cg_patch_rel32(code, jt2 + 2, left);
+        left = cg_bool_imm(code, left, 1);
+        cg_patch_rel32(code, jend, left); // Lend:
+    }
+    return left;
+}
+
+/// `and`（短路：左为假 → 结果 0，右操作数不求值）。
+fn fe_and(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    var left = fe_cmp(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+        cto, ctl, nc, ctx);
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        if (not fe_kw(src, *pos, "and")) {
+            break;
+        }
+        * pos += 3;
+        left = cg_test_rax(code, left);
+        let jf = left;
+        left = cg_jcc(code, left, 0x84); // jz Lfalse
+        let right = fe_cmp(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+            nf, cs, cto, ctl, nc, ctx);
+        if (*err) {
+            return right;
+        }
+        left = right;
+        left = cg_test_rax(code, left);
+        let jf2 = left;
+        left = cg_jcc(code, left, 0x84); // jz Lfalse
+        left = cg_bool_imm(code, left, 1);
+        * (code + left) = 0xe9; // jmp Lend
+        put32le(code, left + 1, 0);
+        let jend = left + 1;
+        left += 5;
+        cg_patch_rel32(code, jf + 2, left); // Lfalse:
+        cg_patch_rel32(code, jf2 + 2, left);
+        left = cg_bool_imm(code, left, 0);
+        cg_patch_rel32(code, jend, left); // Lend:
+    }
+    return left;
+}
+
+/// 比较：`==` `!=` `<` `<=` `>` `>=`，结果 0/1（64 位比较，见文件头「整数模型」）。
+fn fe_cmp(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    var left = fe_bor(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+        cto, ctl, nc, ctx);
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        let ch = ce_peek(src, *pos);
+        var setcc: u8 = 0;
+        if (ch == 61) {
+            *pos += 1;
+            if (ce_peek(src, *pos) == 61) {
+                *pos += 1;
+            }
+            setcc = 0x94; // sete
+        } else if (ch == 33 and ce_peek(src, *pos + 1) == 61) {
+            *pos += 2;
+            setcc = 0x95; // setne
+        } else if (ch == 60 or ch == 62) {
+            *pos += 1;
+            if (ch == 60) {
+                setcc = 0x9c; // setl
+                if (ce_peek(src, *pos) == 61) {
+                    *pos += 1;
+                    setcc = 0x9e; // setle
+                }
+            } else {
+                setcc = 0x9f; // setg
+                if (ce_peek(src, *pos) == 61) {
+                    *pos += 1;
+                    setcc = 0x9d; // setge
+                }
+            }
+        } else {
+            break;
+        }
+        * (code + left) = 0x50; // push rax（左）
+        left += 1;
+        let right = fe_bor(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+            nf, cs, cto, ctl, nc, ctx);
+        if (*err) {
+            return right;
+        }
+        left = right;
+        * (code + left) = 0x59; // pop rcx（左）
+        left += 1;
+        left = cg_b3(code, left, 0x48, 0x39, 0xc1); // cmp rcx,rax（左 - 右，64 位）
+        * (code + left) = 0x0f; // setcc al
+        * (code + (left + 1)) = setcc;
+        * (code + (left + 2)) = 0xc0;
+        left += 3;
+        left = cg_b3(code, left, 0x0f, 0xb6, 0xc0); // movzx eax,al
+    }
+    return left;
+}
+
+/// `|`（按位或；布尔的真短路形式是关键字 `or`，两者不可混淆）。
+fn fe_bor(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    var left = fe_bxor(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+        cto, ctl, nc, ctx);
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 124) {
+            break;
+        }
+        if (ce_peek(src, *pos + 1) == 124) {
+            *err = true; // `||` 不是 Z 语法（布尔或是 `or`）
+            return left;
+        }
+        * pos += 1;
+        * (code + left) = 0x50;
+        left += 1;
+        let right = fe_bxor(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+            nf, cs, cto, ctl, nc, ctx);
+        if (*err) {
+            return right;
+        }
+        left = right;
+        * (code + left) = 0x59; // pop rcx
+        left += 1;
+        left = cg_b3(code, left, 0x48, 0x09, 0xc8); // or rax,rcx
+    }
+    return left;
+}
+
+/// `^`（按位异或）。
+fn fe_bxor(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    var left = fe_band(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+        cto, ctl, nc, ctx);
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 94) {
+            break;
+        }
+        * pos += 1;
+        * (code + left) = 0x50;
+        left += 1;
+        let right = fe_band(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+            nf, cs, cto, ctl, nc, ctx);
+        if (*err) {
+            return right;
+        }
+        left = right;
+        * (code + left) = 0x59; // pop rcx
+        left += 1;
+        left = cg_b3(code, left, 0x48, 0x31, 0xc8); // xor rax,rcx
+    }
+    return left;
+}
+
+/// `&`（按位与；前缀 `&`/`&mut` 取地址由 `fe_primary`/语句层处理，不会落到这里）。
+fn fe_band(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    var left = fe_shift(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+        cto, ctl, nc, ctx);
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 38) {
+            break;
+        }
+        if (ce_peek(src, *pos + 1) == 38) {
+            *err = true; // `&&` 不是 Z 语法（布尔与是 `and`）
+            return left;
+        }
+        * pos += 1;
+        * (code + left) = 0x50;
+        left += 1;
+        let right = fe_shift(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+            nf, cs, cto, ctl, nc, ctx);
+        if (*err) {
+            return right;
+        }
+        left = right;
+        * (code + left) = 0x59; // pop rcx
+        left += 1;
+        left = cg_b3(code, left, 0x48, 0x21, 0xc8); // and rax,rcx
+    }
+    return left;
+}
+
+/// `<<` / `>>`：移位数必须在 cl，所以左值先 `xchg` 回 rax。
+/// `>>` 发 `sar`（算术右移）：与文件头「整数模型」一致 —— 值按有符号解释，
+/// `u64 ≥ 2^63` 的区间是已声明的边界（与 `/` `%` 的边界同源）。
+fn fe_shift(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    var left = fe_add(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+        cto, ctl, nc, ctx);
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        let ch = ce_peek(src, *pos);
+        if ((ch != 60 and ch != 62) or ce_peek(src, *pos + 1) != ch) {
+            break;
+        }
+        * pos += 2;
+        * (code + left) = 0x50; // push rax（左）
+        left += 1;
+        let right = fe_add(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+            nf, cs, cto, ctl, nc, ctx);
+        if (*err) {
+            return right;
+        }
+        left = right;
+        * (code + left) = 0x59; // pop rcx（左）
+        left += 1;
+        left = cg_b2(code, left, 0x48, 0x91); // xchg rax,rcx → rax = 左、rcx = 移位量
+        if (ch == 60) {
+            left = cg_b3(code, left, 0x48, 0xd3, 0xe0); // shl rax,cl
+        } else {
+            left = cg_b3(code, left, 0x48, 0xd3, 0xf8); // sar rax,cl
+        }
+    }
+    return left;
+}
+
+/// `+ -`（左结合）。
+fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
     var left = fe_mul(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
@@ -10736,109 +11064,26 @@ fn fe_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, 
     while (not *err) {
         ce_skip_ws(src, pos);
         let ch = ce_peek(src, *pos);
-        if (ch == 43 or ch == 45) {
-            *pos += 1;
-            // 左值入栈
-            * (code + left) = 0x50;
-            left += 1;
-            let right = fe_mul(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start,
-                f_np, nf, cs, cto, ctl, nc, ctx);
-            if (*err) {
-                return right;
-            }
-            left = right;
-            * (code + left) = 0x59;
-            left += 1;
-            if (ch == 43) {
-                *(code + left) = 0x48; // add rax,rcx
-                * (code + (left + 1)) = 0x01;
-                * (code + (left + 2)) = 0xc8;
-                left += 3;
-            } else {
-                *(code + left) = 0x48; // sub rcx,rax（左 - 右）
-                * (code + (left + 1)) = 0x29;
-                * (code + (left + 2)) = 0xc1;
-                * (code + (left + 3)) = 0x48; // mov rax,rcx
-                * (code + (left + 4)) = 0x89;
-                * (code + (left + 5)) = 0xc8;
-                left += 6;
-            }
-            continue;
+        if (ch != 43 and ch != 45) {
+            break;
         }
-        if (ch == 60 or ch == 62) {
-            // 比较：结果 0/1
-            *pos += 1;
-            var op_kind: usize = 0;
-            if (ch == 60) {
-                op_kind = 0x8c; // jl
-                if (ce_peek(src, *pos) == 61) {
-                    *pos += 1;
-                    op_kind = 0x8e; // jle
-                }
-            } else {
-                op_kind = 0x8f; // jg
-                if (ce_peek(src, *pos) == 61) {
-                    *pos += 1;
-                    op_kind = 0x8d; // jge
-                }
-            }
-            * (code + left) = 0x50;
-            left += 1;
-            let right = fe_mul(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start,
-                f_np, nf, cs, cto, ctl, nc, ctx);
-            if (*err) {
-                return right;
-            }
-            left = right;
-            * (code + left) = 0x59;
-            left += 1;
-            * (code + left) = 0x48; // cmp rcx,rax → 左 - 右（64 位）
-            * (code + (left + 1)) = 0x39;
-            * (code + (left + 2)) = 0xc1;
-            left += 3;
-            // 用 setcc 简化：setl/dl 等 → 直接生成 0/1
-            * (code + left) = 0x0f;
-            * (code + (left + 1)) = (op_kind + 0x10) as u8; // jcc → setcc
-            * (code + (left + 2)) = 0xc0; // setcc al
-            left += 3;
-            * (code + left) = 0x0f;
-            * (code + (left + 1)) = 0xb6;
-            * (code + (left + 2)) = 0xc0; // movzx eax, al
-            left += 3;
-            continue;
+        * pos += 1;
+        * (code + left) = 0x50; // push rax（左）
+        left += 1;
+        let right = fe_mul(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+            nf, cs, cto, ctl, nc, ctx);
+        if (*err) {
+            return right;
         }
-        if (ch == 61) {
-            // `==`（0/1 结果）：cmp ecx,eax + sete al + movzx eax,al
-            *pos += 1;
-            if (ce_peek(src, *pos) == 61) {
-                *pos += 1;
-            }
-            * (code + left) = 0x50;
-            left += 1;
-            let right = fe_mul(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start,
-                f_np, nf, cs, cto, ctl, nc, ctx);
-            if (*err) {
-                return right;
-            }
-            left = right;
-            * (code + left) = 0x59;
-            left += 1;
-            * (code + left) = 0x48; // cmp rcx,rax（64 位）
-            * (code + (left + 1)) = 0x39;
-            * (code + (left + 2)) = 0xc1;
-            left += 3;
-            * (code + left) = 0x0f;
-            * (code + (left + 1)) = 0x94; // sete al
-            * (code + (left + 2)) = 0xc0;
-            left += 3;
-            * (code + left) = 0x0f;
-            * (code + (left + 1)) = 0xb6; // movzx eax, al
-            * (code + (left + 2)) = 0xc0;
-            left += 3;
-            continue;
+        left = right;
+        * (code + left) = 0x59; // pop rcx（左）
+        left += 1;
+        if (ch == 43) {
+            left = cg_b3(code, left, 0x48, 0x01, 0xc8); // add rax,rcx
+        } else {
+            left = cg_b3(code, left, 0x48, 0x29, 0xc1); // sub rcx,rax（左 - 右）
+            left = cg_b3(code, left, 0x48, 0x89, 0xc8); // mov rax,rcx
         }
-
-        break;
     }
     return left;
 }
@@ -11013,11 +11258,107 @@ fn fe_emit_cast(code: *mut u8, c0: usize, dst: usize, srck: usize) -> usize {
     return c + 4;
 }
 
+// ---------------------------------------------------------------------------
+// D1-12：**字符字面量**（`'Z'` / `'\t'` / `'\x41'`）
+//
+// 参考实现里 `char` 是一个**单字节**标量（`docs/m1-language.md` 的标量表），
+// `io.print_char(c)` 写出的就是那一个字节（运行时 `zrt_print_ch` = `fputc`）。
+// 所以这里把字面量直接折成 0..255 的整数常量，`cg_imm64` 发 `mov eax,imm32` —— 与
+// `io.print_char(90)` 同一条路径，**没有额外的类型/表示**。
+//
+// 支持面（固定面，超出即显式 E0901，绝不"猜一个字节"）：
+//   * `'x'` 单字节可见 ASCII；
+//   * 转义 `\n` `\t` `\r` `\0` `\\` `\'` `\"` `\xNN`（`NN` 是 1~2 位十六进制）。
+//   * 多字节码点（UTF-8 的 `'é'`、`'\u{4e2d}'`）**不支持**：`char` 在这条路径上只有一字节，
+//     截断成低字节就是错输出。`fe_char_lit` 置 `bad`，`fe_primary` 报 E0901 并点出字面量。
+//   * 空字面量 `''`、未闭合引号、未知转义同样是 `bad`（拒绝，不产出半对代码）。
+// ---------------------------------------------------------------------------
+
+/// 解析 `*pos` 处的字符字面量（进入时 `*pos` 指向开引号 `'`）。
+/// 成功：返回字节值并把 `*pos` 移过闭引号；失败：返回 0、置 `*bad = true`（`*pos` 不动）。
+fn fe_char_lit(src: str, pos: *mut usize, bad: *mut bool) -> i64 {
+    *bad = true;
+    if (ce_peek(src, *pos) != 39) {
+        return 0;
+    }
+    var p = *pos + 1;
+    if (p >= @len(src)) {
+        return 0;
+    }
+    var v: u32 = 0;
+    if (src[p] == 92) {
+        p += 1;
+        if (p >= @len(src)) {
+            return 0;
+        }
+        let e = src[p];
+        if (e == 110) {
+            v = 10; // \n
+            p += 1;
+        } else if (e == 116) {
+            v = 9; // \t
+            p += 1;
+        } else if (e == 114) {
+            v = 13; // \r
+            p += 1;
+        } else if (e == 48) {
+            v = 0; // \0
+            p += 1;
+        } else if (e == 92) {
+            v = 92; // \\
+            p += 1;
+        } else if (e == 39) {
+            v = 39; // \'
+            p += 1;
+        } else if (e == 34) {
+            v = 34; // \"
+            p += 1;
+        } else if (e == 120) {
+            // `\xNN`：1~2 位十六进制（多写的十六进制位一律拒绝：那与参考实现的读法不同）
+            p += 1;
+            var nd: usize = 0;
+            while (nd < 2 and p < @len(src)) {
+                let h = fe_hexval(src[p]);
+                if (h > 15) {
+                    break;
+                }
+                v = (v * 16) + h;
+                p += 1;
+                nd += 1;
+            }
+            if (nd == 0) {
+                return 0;
+            }
+            if (p < @len(src) and fe_hexval(src[p]) <= 15) {
+                return 0; // 三位的 `\xNNN`：参考实现读法不同，显式拒绝
+            }
+        } else {
+            return 0; // `\u{…}` 等其它转义：不支持
+        }
+    } else {
+        if (src[p] == 39 or src[p] >= 128) {
+            return 0; // 空字面量 / 多字节（UTF-8 首字节 ≥ 0x80）
+        }
+        v = src[p] as u32;
+        p += 1;
+    }
+    if (p >= @len(src) or src[p] != 39) {
+        return 0; // 未闭合 / 一个字符字面量里塞了多个字节
+    }
+    * pos = p + 1;
+    * bad = false;
+    return v as i64;
+}
+
+/// 一元前缀（`-` / `~` / `!` / `not`）+ 后缀 `as T` 链，结果在 rax。
 fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
     ce_skip_ws(src, pos);
     var c = c0;
+    // 一元前缀：`-`（算术取负）、`~`（按位取反）、`not`（逻辑非，结果归一化成 0/1）。
+    // 三者都**右结合递归**：`- -x` / `not not b` 与参考实现同形。`~` 直接对整个 64 位车道取反
+    // （文件头「整数模型」：槽里存的是精确 64 位值，所以 `~i32` 的符号结果与参考一致）。
     if (ce_peek(src, *pos) == 45) {
         *pos += 1;
         c = fe_unary(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
@@ -11026,6 +11367,27 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         * (code + (c + 1)) = 0xf7;
         * (code + (c + 2)) = 0xd8;
         c += 3;
+    } else if (ce_peek(src, *pos) == 126) {
+        *pos += 1;
+        c = fe_unary(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+            cto, ctl, nc, ctx);
+        * (code + c) = 0x48; // not rax（按位取反）
+        * (code + (c + 1)) = 0xf7;
+        * (code + (c + 2)) = 0xd0;
+        c += 3;
+    } else if (fe_kw(src, *pos, "not")) {
+        // 只有关键字 `not`：参考实现的词法/语法**没有**前缀 `!`（`!(a == b)` 是 E0105），
+        // 所以这里也不认它 —— 后端不替参考实现"多收"语法（`!=` 是**中缀**，见 fe_cmp）。
+        *pos += 3;
+        c = fe_unary(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+            cto, ctl, nc, ctx);
+        // `not x`：test rax,rax ; sete al ; movzx eax,al（0/1 归一化）
+        c = cg_test_rax(code, c);
+        * (code + c) = 0x0f; // sete al
+        * (code + (c + 1)) = 0x94;
+        * (code + (c + 2)) = 0xc0;
+        c += 3;
+        c = cg_b3(code, c, 0x0f, 0xb6, 0xc0); // movzx eax,al
     } else {
         c = fe_primary(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
             cto, ctl, nc, ctx);
@@ -11199,6 +11561,20 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             *err = true;
         }
         return c;
+    }
+    // 字符字面量 `'x'`（含转义）：值是那**一个字节**的数值，与参考实现的 `char` 一致。
+    // 边界：多字节码点（`'é'`、`'\u{4e2d}'`）在本后端没有表示 → 显式 E0901，绝不悄悄截断
+    // 成"看起来能用"的低字节。
+    if (ch == 39) {
+        var cerr: bool = false;
+        let cv = fe_char_lit(src, pos, &mut cerr);
+        if (cerr) {
+            fe_diag("selfexpr", "error[E0901]: 字符字面量 ", src, *pos, 1,
+                "：--cc=self 的 `char` 只有**单字节**形态（支持 `'x'` 与 `\\n \\t \\r \\0 \\\\ \\' \\\" \\xNN`）；多字节码点（`'é'`、`'\\u{…}'`）显式拒绝，绝不截断成低字节");
+            * err = true;
+            return c0;
+        }
+        return cg_imm64(code, c0, cv);
     }
     if ((ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or ch == 95) {
         let no = *pos;
@@ -11690,6 +12066,55 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         var pk2 = *pos;
         while (pk2 < @len(src) and (src[pk2] == 32 or src[pk2] == 9 or is_line_end(src[pk2]))) {
             pk2 += 1;
+        }
+        // 字符串值下标读取 `NAME[<idx>]`（`str` 形参 / `let s = "…";`）：
+        // 字符串值是**打包字节视图**，所以按**字节**取（`movzx eax,byte [ptr+idx]`），
+        // 绝不按下面切片那条 `[rdx+rcx*8]`（那是 `[]T` 的"每元素一个 8 字节槽"步长）。
+        // 边界（实测，写明不掩盖）：越界读取这里发 `ud2`（SIGILL，退出码 132）；参考实现是
+        // `z panic: index out of bounds`（stderr）+ SIGABRT（退出码 134）。两者都是"进程非零
+        // 终止"，但 stderr 文本与退出码**不同** —— 所以 OOB 不是"逐字节等价"的形态，
+        // 只是把静默读垃圾换成了显式陷阱。语料里没有 OOB 读取（都是先 `i < @len(s)` 守住）。
+        if (*(ctx + FE_CTX_VKIND + sym) == FE_VK_STRLIT and pk2 < @len(src) and src[pk2] == 91) {
+            *pos = pk2 + 1;
+            var cbs = fe_expr(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                nf, cs, cto, ctl, nc, ctx);
+            if (*err) {
+                return cbs;
+            }
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 93) {
+                *err = true;
+                return cbs;
+            }
+            * pos += 1;
+            // mov rcx,rax（下标 64 位）; cmp rcx,[len 槽]（越界 → ud2）;
+            // mov rdx,[ptr 槽] ; movzx eax,byte [rdx+rcx]
+            cbs = cg_b3(code, cbs, 0x48, 0x89, 0xc1);
+            * (code + cbs) = 0x48; // cmp rcx,[rbp-len 槽]
+            * (code + (cbs + 1)) = 0x3b;
+            * (code + (cbs + 2)) = 0x8d;
+            put32le(code, cbs + 3, (4294967296 - ((slot + 2) * 8)) as u32);
+            cbs += 7;
+            * (code + cbs) = 0x73; // jae +2（越界：跳到 ud2）
+            * (code + (cbs + 1)) = 0x02;
+            cbs += 2;
+            * (code + cbs) = 0xeb; // jmp +2（在界内：跳过 ud2）
+            * (code + (cbs + 1)) = 0x02;
+            cbs += 2;
+            * (code + cbs) = 0x0f; // ud2
+            * (code + (cbs + 1)) = 0x0b;
+            cbs += 2;
+            * (code + cbs) = 0x48; // mov rdx,[rbp-ptr 槽]
+            * (code + (cbs + 1)) = 0x8b;
+            * (code + (cbs + 2)) = 0x95;
+            put32le(code, cbs + 3, (4294967296 - ((slot + 1) * 8)) as u32);
+            cbs += 7;
+            * (code + cbs) = 0x0f; // movzx eax,byte [rdx+rcx]
+            * (code + (cbs + 1)) = 0xb6;
+            * (code + (cbs + 2)) = 0x04;
+            * (code + (cbs + 3)) = 0x0a;
+            cbs += 4;
+            return cbs;
         }
         // 切片下标读取 `NAME[<idx>]`（指针在 VBASE 槽）
         if (*(ctx + FE_CTX_VKIND + sym) == FE_VK_SLICE and pk2 < @len(src) and src[pk2] == 91) {

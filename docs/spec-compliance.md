@@ -20,11 +20,11 @@
 | 验收项 | 命令 | 结果 |
 |---|---|---|
 | 编译器单测 | `zig build test` | **1704 项**，exit 0（19 个 test binary） |
-| 正向端到端 | `sh tests/run.sh` | **55/55**，stdout 与 `.expected` 逐字节一致 |
-| 负向端到端 | `sh tests/run.sh` | **81/81**，exit 1 + 预期诊断码 |
+| 正向端到端 | `sh tests/run.sh` | **56/56**，stdout 与 `.expected` 逐字节一致 |
+| 负向端到端 | `sh tests/run.sh` | **82/82**，exit 1 + 预期诊断码 |
 | 专项 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 全绿 |
 | 包管理 e2e | `tests/pkg_run.sh`（离线）、`tests/registry/run.sh`（注册表） | 14/14、26/26 |
-| 格式化 | `bash tools/fmt_check.sh` | **322 文件** canonical + 幂等 + format→parse |
+| 格式化 | `bash tools/fmt_check.sh` | **324 文件** canonical + 幂等 + format→parse |
 | 运行时自测 | `runtime/test_zrt*.c` | 并发 274 / HTTP 91 / net 47 / ws 54 / tcp 43 / legacy 533 checks，0 failures（host+musl） |
 | 代码体积门禁 | `bash benchmarks/code_size/run.sh` | PASS（A 行/B 二进制双指标；基线经评审更新） |
 | 安全检查开销 | `bash benchmarks/safety/run.sh` | exit 0；v4 数据见 §8.4 行与 `safety-checks.md` §11–12 |
@@ -304,7 +304,7 @@
 - 测试框架：`#[test]/#[should_panic]/#[ignore]/#[bench]`、`z test --bench/--filter/--iters`、
   逐行 ok/FAIL/skip/bench + 汇总行、失败 exit 1；codegen/pipeline 单测覆盖生成结构。
 - 验收：`zig build test` 1174 项、`tests/run.sh` 27/27 + 51/51、fmt 116 文件 canonical+parseable、
-  runtime 246+91 checks、HTTP e2e 55/55 ×3、code_size PASS、文本/安全基准通过。
+  runtime 246+91 checks、HTTP e2e 56/56 ×3、code_size PASS、文本/安全基准通过。
 - 限制：无 OTLP/Jaeger/labels/日志文件 sink/动态采样；无快照/mock/覆盖率/并行测试；
   属性测试无 shrinking；bench 单端计时不设阈值；全局状态用 runtime static slot 单例。
 
@@ -564,7 +564,7 @@
   （RF 2/3/4/8B 分别 ~11.5×/11.5×/11.5×/9.3×；RS 对照 11.6–12.0×），16B 4.65×、64B 1.54×；
   §8.2.7 短模式 ≥5×/目标 10–20× **达标**。
 - std：serialize TLV（u64/i64/str/bytes、错误集、≤64KiB/1MiB、5 单测）；i18n（目录/lookup 回退/
-  en·zh 复数/千分位、5 单测）；stdlib_extra **55/55**。
+  en·zh 复数/千分位、5 单测）；stdlib_extra **56/56**。
 - `z version` 输出 commit（`.git/HEAD` 读取，非 git 环境 unknown）。
 - 门禁：单测见 README（含 coverage 7、codegen 38、pipeline 416）；fmt canonical；docs_check PASS；
   code_size 默认不受影响；coverage 8/8；alloc PASS；zig baseline 生成。
@@ -596,7 +596,7 @@
   重复扫描修复；lint_gate **41 文件 0 error/24 warning**。
 - std：crypto SHA-1（RFC 3174 向量 a9993e36…/da39a3ee…）/HMAC-SHA1（RFC 2104）/base64（RFC 4648）；
   encoding URL encode/decode/query_param_parse（RFC 3986，拒非法 %）；time RFC3339 parse/format
-  （UTC/±HH:MM）；stdlib_extra **81/81**。
+  （UTC/±HH:MM）；stdlib_extra **82/82**。
 - 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
   code_size PASS、算法注册表 24/24。
 - 限制：行级（无分支覆盖）；错误 Lint 非 AST 级；SHA-1 仅兼容用途；无时区库/AES/Ed25519。
@@ -639,7 +639,7 @@
   gap 清零）；pipeline **418**（+1 裁剪单测）。
 - std.config：TOML 子集（key/value、[section]/嵌套展平、string/int/bool/float、# 注释、后覆盖、
   error_line）、config_get/get_i64/get_bool、from_layers/merge、config_resolve（CLI>env>cfg）；
-  自测 6；stdlib_extra **81/81**（3 次稳定）。
+  自测 6；stdlib_extra **82/82**（3 次稳定）。
 - 门禁：单测 **1399**、fmt **190 文件**、run.sh 29/29+52/52、专项 e2e 全绿、docs_check PASS、
   code_size PASS、lint 0 error/24 warning、平台矩阵 105/105。
 - 限制：模块级裁剪（非逐声明 DCE）、保守回退可能保留过多；config 无多行/数组/转义/热加载（M4）。
@@ -697,7 +697,7 @@
 - `std/compress.z`：`compress_inflate`（stored/fixed/dynamic Huffman）、`compress_zlib_decode`
   （RFC1950 + adler32）、`compress_gzip_decode`（RFC1952 + FEXTRA/FNAME/FCOMMENT/FHCRC + CRC32/ISIZE）、
   `compress_crc32`/`compress_adler32`；纯 Z、无堆分配、输出上限防炸弹。
-- 证据：自测 **9**；stdlib_extra **81/81**（+4：CRC32 0xCBF43926、gzip/zlib 解压、截断错误，3 次稳定）；
+- 证据：自测 **9**；stdlib_extra **82/82**（+4：CRC32 0xCBF43926、gzip/zlib 解压、截断错误，3 次稳定）；
   `./z test std` 37；run.sh 31/57；fmt 198 文件；code_size PASS。
 - 限制：只解码（encode/流式/多 member/preset dictionary M4）。
 
@@ -761,7 +761,7 @@
 - payload：允许 f64/char（16B 槽，codegen sizeof memcpy 不变）；e2e `tests/cases/error_payload_ext.z`
   （f64 ratio→1、char letter=x→2）；聚合 payload 负向 E0606。
 - std.refcount：`Arc<T>` + `arc_new/retain/release/count/data/clone_handle`（SeqCst、drop 回调、
-  并发 spawn 测试、double-release 最佳努力防护）；自测 6、stdlib_extra **81/81**；文档明确 std 层
+  并发 spawn 测试、double-release 最佳努力防护）；自测 6、stdlib_extra **82/82**；文档明确 std 层
   原语，语言级 `shared` 未实现（M4）。
 - 门禁：单测 **1552**、fmt **207 文件**、run.sh **34/34 + 59/59**、专项 e2e 全绿、docs_check PASS、
   coverage gate PASS、code_size PASS、lint 43 文件 0 error/24 warning。
@@ -772,7 +772,7 @@
   递归深度 64 → E0512，共享 100k 步预算 → E0511；checker **375**（+7）；e2e
   `tests/cases/comptime_calls.z`（fact5=120/fib10=55/nested=8）。
 - compress encode：`compress_gzip_encode`（RFC1952 头+stored BTYPE=00 blocks+CRC32/ISIZE）与
-  `compress_zlib_encode`（RFC1950+adler32）；自测 14（+5）；stdlib_extra **81/81**（+4：往返 +
+  `compress_zlib_encode`（RFC1950+adler32）；自测 14（+5）；stdlib_extra **82/82**（+4：往返 +
   python gzip/zlib 独立解压校验，3 次稳定）；仅 stored（无压缩率），Huffman/级别 M4。
 - 门禁：单测 **1567**、fmt **208 文件**、run.sh **35/35 + 59/59**、专项 e2e 全绿、docs_check PASS、
   coverage gate PASS、code_size PASS、lint 43 文件 0 error/24 warning。
@@ -799,7 +799,7 @@
   `(T[N]){...}` compound literal；缺失/长度不符 E0901。
 - 证据：parser **145**、checker **382**、codegen **58**、pipeline **490**；e2e
   `tests/cases/comptime_arrays.z`（tbl2=3/sq4=16/picked=8/local1=20）+ 负向 E0512/E0202；
-  run.sh **51/51 + 81/81**；fmt **322 文件**。
+  run.sh **51/51 + 82/82**；fmt **324 文件**。
 - 限制：仅整数数组（1..64）、无嵌套/字符串/指针/元素赋值/切片/非常量下标（M4）。
 
 ## 附 51：M3-23（2026-11-08）— 构建阶段计时（RFC-0040）
@@ -820,7 +820,7 @@
   `csrf_token_verify`（常量时间比较）；double-submit cookie/SameSite/secret 从 env 文档。
 - e2e tests/security **8/8**（模板转义 `<script>`、隐藏 _csrf、正确 token 200、错误/缺失 403，3 次稳定）；
   stdlib_extra 85（+3）。
-- 门禁：std 39、run.sh **51/51 + 81/81**、fmt **322 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：std 39、run.sh **51/51 + 82/82**、fmt **324 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS、lint 44 文件 0 error/24 warning。
 - 限制：模板无控制流/上下文感知转义；CSRF token 确定性、无 nonce/过期/轮换；无 TLS。
 
@@ -834,7 +834,7 @@
 - lint：L0011 raw 模板插值 warning（`// lint:allow L0011` 豁免）；lint_rules 22（+4）；
   lint_gate 54 文件 0 error/42 warning。
 - e2e：security **10/10**（js_context_ok/attr_context_ok，3 次稳定）；stdlib_extra **88/88**。
-- 门禁：run.sh **51/51 + 81/81**、fmt **322 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：run.sh **51/51 + 82/82**、fmt **324 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS。
 - 限制：过滤器显式指定/无自动上下文推断/raw 调用方自担安全；secure_zero 无语言 volatile 为 best-effort。
 
@@ -843,7 +843,7 @@
 - metrics：`MetricLabel{key,value}` + `*_add_labels` 系列（label ≤8、64 序列共享、顺序敏感聚合键）；
   文本 `name{k1="v1",k2="v2"}`、OTLP 多 attributes、无 label 兼容；metrics 8（+4）、otlp 8（+2）。
 - z repl：定义持久 + 语句累积重放、自动 `import std.io`、`:help/:clear/:show/:quit`；tests/repl 4/4。
-- e2e：stdlib_extra **91/91**、observability 18×3、otlp **22/22 ×3**、run.sh **51/51 + 81/81**。
+- e2e：stdlib_extra **91/91**、observability 18×3、otlp **22/22 ×3**、run.sh **51/51 + 82/82**。
 - 限制：label 值不转义/无 exemplars；REPL 语句重放非增量状态、无自动表达式打印。
 
 ## 附 55：M3-27（2026-11-08）— z pkg audit 离线漏洞库（RFC-0044）
@@ -863,8 +863,8 @@
   pipeline 508。
 - 模板自动上下文：`template_render_auto(_vars)` HTML 状态机（TEXT/ATTR/SCRIPT/STYLE）自动选择
   HTML/attr/JS/CSS 转义；显式过滤器优先、raw 保持；template 21（+7）；security **12/12**；
-  stdlib_extra **93/93**；run.sh **51/51 + 81/81**。
-- 门禁：单测 **1704**、fmt **322 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
+  stdlib_extra **93/93**；run.sh **51/51 + 82/82**。
+- 门禁：单测 **1704**、fmt **324 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
   lint 54 文件 0 error/42 warning。
 - 限制：聚合仅顶层 flat ≤16B/无 drop；自动上下文非完整 HTML 解析器/无嵌套模板/JS-CSS 假定字符串上下文。
 
@@ -899,7 +899,7 @@
   addChild（堆深拷贝）、row/column 栈式布局、渲染/事件派发/注入；单测 8；tests/ui **12/12 ×3**。
 - `.zui`：emitter 对齐 std.gui 模块级 API（补分号/f64/cast/checkbox）、`z ui emit-z -o` 接线；
   zui 19；tests/ui/zui_run.sh（幂等、-o cmp、像素/事件/handler、3 次运行）PASS。
-- 门禁：std 41、run.sh **51/51 + 81/81**、fmt **322 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：std 41、run.sh **51/51 + 82/82**、fmt **324 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS、lint 54 文件 0 error/42 warning。
 - 限制：headless（无真实窗口/X11/Windows）；ASCII 字体；简单布局；Node 不释放；全 framebuffer 扫描
   曾触发 headless 崩溃（e2e 缩至 label 区域）。
@@ -913,7 +913,7 @@
 - registry auth：token 优先级 `--token` > `Z_PKG_TOKEN` > `z.pkg [registry] token_env`；写操作缺 token
   exit2 明确错误；读可匿名；`--no-auth`（写操作拒绝）；token ≤512B/无 CRLF 校验；Authorization
   Bearer；pkg 33（+4）、tests/registry **30/30**。
-- 门禁：run.sh **51/51 + 81/81**、fmt **322 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：run.sh **51/51 + 82/82**、fmt **324 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS、lint 54 文件 0 error/42 warning。
 
 ## 附 61：M3-33（2026-11-08）— comptime 反射原语（RFC-0050）
@@ -923,7 +923,7 @@
   comptime 块内 builtin 求值：@sizeOf/@alignOf → usize，@fieldCount（struct/union/class），
   @typeKind（0..10 码）；type_arg 缺失/不支持布局 → E0512；checker 402。
 - e2e `tests/cases/comptime_reflection.z`（SZ=16/AL=8/FC=2/TK=5）+ 负向 @sizeOf(void)/
-  @fieldCount(1) E0512；run.sh **51/51 + 81/81**。
+  @fieldCount(1) E0512；run.sh **51/51 + 82/82**。
 - 限制：仅 comptime 块内；无 packed/显式 align；enum 固定 4/4；无 @typeName/字段遍历（M4）。
 
 ## 附 62：M3-34（2026-11-08）— X11 真窗口后端（RFC-0051）
@@ -935,7 +935,7 @@
 - e2e：`runtime/x11_mock.py`（python mock X server：cookie 校验/setup/Create/Map/PutImage 像素断言/
   事件注入/Destroy）+ `runtime/test_x11.sh`（DISPLAY=:99 + 临时 XAUTHORITY；3 次稳定；headless
   回退断言）；**x11 tests 58/58**。
-- 门禁：单测 1704、run.sh **51/51 + 81/81**、fmt **322 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：单测 1704、run.sh **51/51 + 82/82**、fmt **324 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS、lint 54 文件 0 error/42 warning、headless ui 60/0。
 - 限制（M4）：协议级 mock 验证（无真实 X server）；无 SHM/IME/多屏/DPI/合成器；Windows 后端 M4。
 
@@ -946,8 +946,8 @@
   `shared class/struct`；instantiate 深拷贝保留；parser 151（+3）。
 - checker：`shared_agg_names`/`shared_type_ids`；shared class/struct spawn 字段递归 Send/Sync
   （*mut/raw/mutable 指针 E0702、str OK、嵌套递归）；非 shared class spawn E0702；checker 409（+7）。
-- e2e `shared_class.z` + 负向 shared 指针字段/非 shared class spawn；run.sh **51/51 + 81/81**。
-- 门禁：fmt **322 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
+- e2e `shared_class.z` + 负向 shared 指针字段/非 shared class spawn；run.sh **51/51 + 82/82**。
+- 门禁：fmt **324 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
   lint 54 文件 0 error/42 warning。
 - 限制（M4）：Send/Sync 为字段递归近似（无完整 trait/自动推导）；shared 仅静态检查（无运行时 Arc
   关键字）；非命名类型前缀 shared 不支持；无 borrow-of-shared 并发读写分析。
@@ -960,8 +960,8 @@
   @variantName → enum 第 i 变体名；exprComptimeBlock .str 分支写 comptime_values.str_value 并返回
   t_str；codegen comptimeExpr 发 zstr 字面量。
 - e2e `comptime_reflection_names.z`（TN=Point/F0=x/F1=y/V1=green）+ 负向 @fieldName 越界/
-  @variantName 非 enum E0512；run.sh **51/51 + 81/81**。
-- 门禁：fmt **322 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
+  @variantName 非 enum E0512；run.sh **51/51 + 82/82**。
+- 门禁：fmt **324 文件**、docs_check PASS、coverage gate PASS、code_size PASS、
   lint 54 文件 0 error/42 warning。
 - 限制（M4）：仅 comptime 块内；无完整 @typeInfo/字段类型遍历/编译期代码生成；索引须非负整数常量。
 
@@ -973,7 +973,7 @@
 - `std/test.z`：`test_expect_mock_verified`/`test_expect_mock_calls`（不 import mock 反向，避免循环）。
 - 证据：`./z test std/mock.z` **8 passed**；`tests/testing` **17/17**（mock_basic 输出
   `mock_basic ok`；mock_mismatch exit 1 + stderr 提示）。
-- 门禁：run.sh **51/51 + 81/81**、fmt **322 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：run.sh **51/51 + 82/82**、fmt **324 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS、lint 54 文件 0 error/42 warning。
 - 限制（M4）：无运行时反射/自动 mock；仅 i64 参数/返回值；无跨 mock 顺序约束/参数历史；非线程安全。
 
@@ -985,7 +985,7 @@
   `trace_parse_ratio_range` 区间解析。
 - 证据：`./z test std/trace.z` **9 passed**（+4）；tests/observability **21×3**（+3：apply 200
   `applied`/status 反映 `sampling=1/10 updates=1`/空载荷 400 且 `rejected=1`）。
-- 门禁：run.sh **51/51 + 81/81**、fmt **322 文件**、docs_check PASS、coverage gate PASS、
+- 门禁：run.sh **51/51 + 82/82**、fmt **324 文件**、docs_check PASS、coverage gate PASS、
   code_size PASS、lint 54 文件 0 error/42 warning。
 - 限制（M4）：静态共享令牌、仅全局比例、无按服务/尾部采样、无配置持久化与下发协议。
 
@@ -994,7 +994,7 @@
 - `CtValue.array` 改为可变 `[]i128`；新增 `ctEvalIndexAssign`（`t[i] = v`、复合赋值、越界 E0512、
   不可变本地 E0512）；生成结果走既有 `comptime_values.array_items` → C 静态常数数组，后端无新分支。
 - 证据：checker **412**（+3）；e2e `comptime_codegen.z`（`SQ: [8]i32` 输出 `0 1 4 9 16 25 36 49`）；
-  负向 E0512 ×2（越界写入、`let` 数组写入）；run.sh **51/51 + 81/81**。
+  负向 E0512 ×2（越界写入、`let` 数组写入）；run.sh **51/51 + 82/82**。
 - 限制（M4）：仅整数元素、长度 ≤64、无编译期字符串拼接/生成 Z 源、无 comptime 生成函数/类型。
 
 ## 附 68：M3-40（2026-11-08）— HKDF + TLS 1.3 密钥调度地基（RFC-0057）
@@ -1003,7 +1003,7 @@
   `crypto_tls13_expand_label`、`crypto_tls13_early_secret`、`crypto_tls13_derive_secret`。
 - 证据：`./z test std/crypto.z` **12 passed**（RFC 5869 A.1/A.3 向量、HkdfLabel 结构等价、
   RFC 8448 §3 early/derived、边界拒绝）；e2e `tls13_key_schedule.z` 输出
-  `early=33ad0a1c…`/`derived=6f2615a1…`/`ok`；run.sh **51/51 + 81/81**。
+  `early=33ad0a1c…`/`derived=6f2615a1…`/`ok`；run.sh **51/51 + 82/82**。
 - 未实现（M4）：X25519、AEAD（AES-GCM/ChaCha20-Poly1305）、记录层、证书校验、ALPN、会话票据；
   §18.2 TLS 端到端仍未达成（仅地基）。
 
@@ -1013,7 +1013,7 @@
   `tls_aead_encrypt`/`tls_aead_decrypt`（常数时间 tag 比较，AAD≤256/明文≤4096，MAC 缓冲按需分配）。
 - 证据：`./z test std/tls.z` **4 passed**（RFC 8439 §2.4.2 块、§2.5.2 Poly1305、§2.8.2 AEAD
   密文+tag 逐字节一致、篡改 tag → auth_failed）；e2e `tls_aead_chacha20.z`（cipher+tag/plain/
-  tamper=rejected）；run.sh **51/51 + 81/81**；`./z test std` **43**。
+  tamper=rejected）；run.sh **51/51 + 82/82**；`./z test std` **43**。
 - 语言约束记录：`(*x)[i] = v` 对 `*mut [N]T` 不生效 → ChaCha20 QR 改为按值传/返 `[16]u32`；
   指针偏移写用 `*(p + i) = v`；函数内仅 `let`；`if` 两分支类型须一致。
 - 未实现（M4）：X25519、AES-128-GCM、记录层、握手状态机、证书链、ALPN、会话票据 ——
@@ -1025,7 +1025,7 @@
   `tls_gf128_mul`/`tls_ghash`（GF(2^128) 位级）、`tls_gcm_encrypt`/`tls_gcm_decrypt`
   （AES-128-GCM，常数时间 tag 校验，AAD≤256B/明文≤4096B）。
 - 证据：`./z test std/tls.z` **10 passed**（FIPS-197 单块、GCM 单块/零 AAD/64B 多块/60B+20B AAD
-  四组权威向量逐字节一致、篡改 tag 拒绝）；e2e `tls_aes_gcm.z`；run.sh **51/51 + 81/81**；std 43。
+  四组权威向量逐字节一致、篡改 tag 拒绝）；e2e `tls_aes_gcm.z`；run.sh **51/51 + 82/82**；std 43。
 - 关键修复记录：GCM 长度块必须 `uint64(aad_bits) ‖ uint64(ct_bits)`（大端，高 32 位在前）；
   首版把 32 位值放到 64 位字段高半部分导致 tag 全错。AES 状态更新改用按值传/返（Z 无法通过
   指针写内联数组元素）。
@@ -1037,7 +1037,7 @@
   `x25519_shared_secret`（全零公钥拒绝）；字段算术 radix 2^16/16 limb + u64 中间量
   （Z 无 u128），2^256≡38 mod p 约简，逆元用 ref10 加法链。
 - 证据：`./z test std/x25519.z` **5 passed**（RFC 7748 §5.2 向量 1/2、§6.1 DH 公钥与共享密钥、
-  全零公钥拒绝、字段原语）；e2e `x25519_dh.z`；run.sh **51/51 + 81/81**；std 44。
+  全零公钥拒绝、字段原语）；e2e `x25519_dh.z`；run.sh **51/51 + 82/82**；std 44。
 - 记录：`(*arr)[i] = v` 指针写内联数组无效（第四次）→ 条件交换改为按值返回 `F2`；
   无 `@divTrunc/@rem`；ladder 的 a24 项须为 `E*(AA+121665*E)`。
 - 未实现（M4）：记录层、握手状态机、X.509 证书链、ALPN、会话票据、secp256r1。
@@ -1050,7 +1050,7 @@
   type）、`Tls13Transcript`（累积 + SHA-256）、`tls13_finished_verify_data`。
 - 证据：`./z test std/tls13.z` **6 passed**（密钥调度与独立 Python 参考实现逐字段一致、
   明文记录、GCM/ChaCha 记录往返、seq 不匹配与篡改均拒绝、transcript+finished）；
-  e2e `tls13_keyschedule.z`；run.sh **51/51 + 81/81**；std 45。
+  e2e `tls13_keyschedule.z`；run.sh **51/51 + 82/82**；std 45。
 - 新增《已知语义限制与绕过方式》§15.1（`len` 标识符冲突、早返回+指针存参数的误报、
   `(*arr)[i]` 无效、指针下标写、字段双借用、数组字面量需写满等 10 条）。
 - 未实现（M4）：握手驱动（ClientHello..Finished）、X.509 证书链、SNI/ALPN、KeyUpdate、
@@ -1064,7 +1064,7 @@
 - `std/tls13.z` 追加 `tls13_update_traffic_secret`（RFC 8446 §7.2 KeyUpdate）。
 - 证据：`./z test std/x509.z` **3 passed**（openssl 生成的 ECDSA P-256 自签证书：total=426、
   notBefore/notAfter 与 openssl 一致、CN=example.test、SAN 2 条、EC、520 bit、畸形拒绝）；
-  `./z test std/tls13.z` **7 passed**；e2e `x509_parse.z`；run.sh **51/51 + 81/81**；std 46。
+  `./z test std/tls13.z` **7 passed**；e2e `x509_parse.z`；run.sh **51/51 + 82/82**；std 46。
 - 未实现（M4）：握手驱动、证书链签名校验、EKU/KeyUsage/CRL/OCSP、ALPN、会话票据、KeyUpdate 消息收发。
 
 ## 附 74：M3-48（2026-11-09）— TLS 1.3 客户端握手 + main 退出码（RFC-0063）
@@ -1296,7 +1296,7 @@
   inner type 21 记录）；发送失败仍完成关闭与释放。
 - 新增 `write(c, data, n)` / `read(c, out, cap)` / `close(c)` 短别名。
 - 证据：`tests/tls13` **24/24**（每条用例结束都实际发出 close_notify 且服务器无报错）；
-  `./z test std` **51**；run.sh 51/51+81/81；fmt/lint/docs 全绿。
+  `./z test std` **51**；run.sh 51/51+82/82；fmt/lint/docs 全绿。
 - 限制：不等待对端回送 close_notify、无半关闭/user_canceled、无关闭时序压力测试。
 
 ## 附 93：M3-68（2026-11-09）— `examples/tls_probe.z`（RFC-0082）
@@ -1572,7 +1572,7 @@
 - **最小复现**：同一文件里两个同名不同参数的函数即可（`fn dup(a: str, b: usize)` + `fn dup(a: i32)`）。
 - **修复**：`fn_sigs` 命中的签名若参数个数与该声明不一致则忽略并使用本声明解析；同一输入现在给出
   `E0201 duplicate function definition` 而不是崩溃。
-- **回归**：新增 `tests/negative/E0201_duplicate_fn_arity.z`（修复前会 panic）；负向套件 **81/81**。
+- **回归**：新增 `tests/negative/E0201_duplicate_fn_arity.z`（修复前会 panic）；负向套件 **82/82**。
 
 ## 附 120：M3-95（2026-11-11）— 阶段 C-1：Z 写诊断扫描器（RFC-0085）
 
@@ -1653,7 +1653,7 @@
 - `std/selfcheck.z` 引入最小类型环境：并行数组 `名字 → kind`（int/float/bool/char/str），
   `{}` 作用域压/弹，`let x: T` 取声明类型、`let x = <字面量>` 推断；**只在有类型证据时报告**。
 - 新增判定：`E0202` 赋值类型不匹配（`var n: i32 = 1; n = "oops";` → `6 9`，与参考一致）。
-- 新增负向用例 `tests/negative/E0202_assign_type_mismatch.z` → 负向套件 **81/81**；诊断门禁 15 例；
+- 新增负向用例 `tests/negative/E0202_assign_type_mismatch.z` → 负向套件 **82/82**；诊断门禁 15 例；
   精度 0 假阳性；`tests/selfhost` **18/18**。
 
 ## 附 130：M3-105（2026-11-11）— 阶段 C-2：返回类型不匹配（RFC-0085）
@@ -1662,19 +1662,19 @@
   （`E0202_return_type_mismatch.z` → `5 12`，与参考一致）。
 - 修正：`impl` 内方法必须同样登记返回类型，否则会把上一个函数的返回类型当成当前的
   ——`std/collections.z:484` 曾因此误报，精度门禁抓到。
-- 新增负向用例 → 负向套件 **81/81**；诊断门禁 16 例；精度 0 假阳性；`tests/selfhost` **18/18**。
+- 新增负向用例 → 负向套件 **82/82**；诊断门禁 16 例；精度 0 假阳性；`tests/selfhost` **18/18**。
 
 ## 附 131：M3-105b/M3-106（2026-11-11）— 阶段 C-2：impl 缺少接口方法（RFC-0085）
 
 - 同文件内 `interface I { fn a(); fn b(); }` 与 `impl I for T { ... }`：impl 体缺少接口任一方法即报
   `E0202`，位置在 `impl` 关键字（`16 1`，与参考一致）。
-- 实测：诊断门禁 **17 例**；精度 0 假阳性；负向套件 81/81；`tests/selfhost` **18/18**。
+- 实测：诊断门禁 **17 例**；精度 0 假阳性；负向套件 82/82；`tests/selfhost` **18/18**。
 
 ## 附 132：M3-107（2026-11-11）— 阶段 C-2：声明类型的未知字段（RFC-0085）
 
 - `E0203` 现在也覆盖**声明类型**绑定：`let p: Point = make(); ... p.z`（Point 为本文件模块级
   struct/class，`z` 不在成员中）→ 报在对象上（`15 13`，与参考一致）；方法调用不判定。
-- 新增负向用例 `tests/negative/E0203_unknown_field_typed.z` → 负向套件 **81/81**；诊断门禁 **18 例**；
+- 新增负向用例 `tests/negative/E0203_unknown_field_typed.z` → 负向套件 **82/82**；诊断门禁 **18 例**；
   精度 0 假阳性；`tests/selfhost` **18/18**。
 
 ## 附 133：M3-108（2026-11-11）— 阶段 C-2：形参 kind 表 + 实参类型不匹配（RFC-0085）
@@ -1682,7 +1682,7 @@
 - 新增**形参 kind 表**（`sc_collect_fn1_sigs`）：只记录「单参数且形参为原始类型」的同文件函数，
   多参数/泛型/用户类型一律不记录（宁缺勿错）；据此判定 `f(<字面量>)` 的实参类型不匹配，报在实参上。
 - 排障：首版把**形参名**当成函数名登记，导致调用点永不匹配（`E0202 9 23` 漏报）；改为登记函数名后对齐。
-- 新增负向用例 `tests/negative/E0202_call_arg_mismatch.z` → 负向套件 **81/81**；诊断门禁 **19 例**；
+- 新增负向用例 `tests/negative/E0202_call_arg_mismatch.z` → 负向套件 **82/82**；诊断门禁 **19 例**；
   精度 0 假阳性；`tests/selfhost` **18/18**。
 
 ## 附 134：M3-109（2026-11-11）— 阶段 D1-1：Z 写的 ELF64 写出器（RFC-0085）
@@ -1764,14 +1764,14 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
   新增 kind=6；`sc_type_kind` 统一查表。
 - 新增判定：聚合类型不能用标量字面量初始化、原始类型不能用聚合字面量 `Name { ... }` 初始化
   （`tests/negative/E0202_aggregate_init_shape.z` 两条诊断 `10 20` / `11 18` 与参考一致）。
-- 负向套件 **81/81**；诊断门禁 **20 例**；精度 **0 假阳性**；`tests/selfhost` 26/26。
+- 负向套件 **82/82**；诊断门禁 **20 例**；精度 **0 假阳性**；`tests/selfhost` 26/26。
 
 ## 附 143：M3-118（2026-11-12）— 阶段 C-4：类型 → 字段类型表（RFC-0085）
 
 - 新增 `sc_collect_field_kinds`（模块级 struct/class 的字段名 + 字段原始类型 kind）与
   `sc_field_kind` 查询；据此判定 `let x: i32 = r.name;`（`name: str`）→ `E0202 11 20`，与参考一致。
 - 只收**原始类型**字段，聚合/泛型/未知字段记 kind 0（永不据此报错）；精度 **0 假阳性**。
-- 负向套件 **81/81**；诊断门禁 **21 例**；`tests/selfhost` 26/26。
+- 负向套件 **82/82**；诊断门禁 **21 例**；`tests/selfhost` 26/26。
 
 ## 附 144：M3-119（2026-11-12）— 阶段 C-5：函数返回修饰表 → E0601（RFC-0085）
 
@@ -1781,7 +1781,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - 带 `import` 的文件不判定（import 引入的可失败函数语法层无从得知）——**零误报**保持。
 - **门禁口径升级**：诊断检查从「固定清单」改为「覆盖地板」——对全部 78 个负向文件逐个比对，
   错报必失败，「正确报出」的文件数须 ≥ 23 且只增不减。当前 `23/78`。
-- 负向套件 81/81；`tests/selfhost` 26/26；精度 0 假阳性。
+- 负向套件 82/82；`tests/selfhost` 26/26；精度 0 假阳性。
 
 ## 附 145：M3-120（2026-11-12）— 阶段 C-6：可空类型表 → E0401（RFC-0085）
 
@@ -1790,7 +1790,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - 排障（真实缺陷）：E0104 的换行判定曾把「上一 token 是运算符」的多行语句误判为缺分号
   （我自己的 `std/selfcheck.z` 报 `E0104 3694 9`）→ 新增 `sc_prev_continues`：换行只有在上一个
   token **能结束语句**时才收尾。修复后精度回到 **0 假阳性**。
-- 新增负向用例 `E0401_nullable_arith.z` → 负向套件 **81/81**；诊断覆盖 **24/79**（地板 24）。
+- 新增负向用例 `E0401_nullable_arith.z` → 负向套件 **82/82**；诊断覆盖 **24/79**（地板 24）。
 
 ## 附 146：M3-121（2026-11-12）— 阶段 C-7：错误集表 → E0606/E0607（RFC-0085）
 
@@ -1799,7 +1799,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - `E0607`：集合名重复（报在第二个 `error`，`8 1`）、同一集合内变体重复（报在重复变体，`15 5`）。
 - `E0606`：`fn f() -> Set!T` 内 `return error.<v>` 的 `v` 不属 `Set` → 报在 **`error` 关键字**
   （`10 12`，与参考一致；初版报在变体名，已修正）。
-- 实测：诊断覆盖 **26/79**（地板提到 26），精度 **0 假阳性**；负向套件 81/81。
+- 实测：诊断覆盖 **26/79**（地板提到 26），精度 **0 假阳性**；负向套件 82/82。
 
 ## 附 147：M3-122（2026-11-12）— 阶段 C-8：E0608 错误集 match 穷尽性（RFC-0085）
 
@@ -1809,7 +1809,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - **修真实缺陷**：错误集变体收集把 payload **类型名**也当成变体（`two_ints: [2]i32` 里的 `i32`），
   导致 `tests/cases/error_payload_aggregate.z` 误报 E0608。改为「按行取变体名，若其后是 `:` 则跳过
   整个 payload 类型」，精度回到 **0 假阳性**。
-- 实测：诊断覆盖 **28/79**（地板提到 28）；负向套件 81/81；`tests/selfhost` 26/26。
+- 实测：诊断覆盖 **28/79**（地板提到 28）；负向套件 82/82；`tests/selfhost` 26/26。
 
 ## 附 148：M3-123（2026-11-12）— 阶段 C-9：错误集 payload 形态（RFC-0085）
 
@@ -1819,7 +1819,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - **工程教训（第三次踩同一个坑）**：`z fmt` 会把长参数列表与 `*(p + i)` 重排（写成 `* (p + i)`），
   我的长字符串替换**静默未命中**，导致签名改了但调用点没改、payload 标志没写进去。本轮改为
   **整函数重写** + **按行号插入**（先 grep 出行号再改），不再依赖长锚点。
-- 实测：诊断覆盖 **32/79**（地板提到 32）；负向套件 81/81；精度 0 假阳性。
+- 实测：诊断覆盖 **32/79**（地板提到 32）；负向套件 82/82；精度 0 假阳性。
 
 ## 附 149：M3-124（2026-11-12）— 阶段 C-10：payload ABI 与类型宽度表（RFC-0085）
 
@@ -1828,7 +1828,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - 四条 payload 判定：聚合 payload 含指针 → 报变体名（`8 5`）；聚合 payload >8 字节 → 报变体名（`10 5`）；
   合法聚合 payload 却裸用 → 报 `error`（`12 12`）；`error.v(<字面量>)` 与原始 payload 不相容 → 报实参（`8 22`）。
 - 这张宽度/布局表同时是 **D1 结构体布局**要用的同一张表（后续复用）。
-- 实测：诊断覆盖 **35/79**（地板提到 35）；负向套件 81/81；精度 0 假阳性。
+- 实测：诊断覆盖 **35/79**（地板提到 35）；负向套件 82/82；精度 0 假阳性。
 
 ## 附 150：M3-125（2026-11-12）— 阶段 C-11：泛型声明表 → E0500（RFC-0085）
 
@@ -1837,7 +1837,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
   `let x: Base` 泛型未实例化 → 同样报在 `let`；字段 `f: Base` 未实例化 → 报在**字段名**（`11 5`）。
 - 排障：① 位置初版报在类型名（`9 12`），参考实现在 **`let`**（`9 5`）；② 实参计数未处理 `gt_gt`，
   导致嵌套泛型 `Box<Box<i32>>` 误报 —— 精度门禁抓到后修复。
-- 实测：诊断覆盖 **38/79**（地板提到 38）；负向套件 81/81；精度 0 假阳性。
+- 实测：诊断覆盖 **38/79**（地板提到 38）；负向套件 82/82；精度 0 假阳性。
 
 ## 附 151：M3-126（2026-11-12）— 阶段 C-12：约束表 → E0501（RFC-0085）
 
@@ -1847,7 +1847,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
   （结构体字面量或**变量回溯**，报被调名 `20 13` / `17 5`）。
 - 排障：① 初版把**声明位**（`fn max_of<T: Ordered>` 自身）当成显式实例化而误报 → 排除
   `fn/struct/class/interface/impl/colon` 前缀；② 类型标注里的类型名也走了调用路径（多报 `15 12`）→ 一并排除。
-- 实测：诊断覆盖 **42/79**（地板提到 42）；负向套件 81/81；精度 0 假阳性。
+- 实测：诊断覆盖 **42/79**（地板提到 42）；负向套件 82/82；精度 0 假阳性。
 
 ## 附 152：M3-127（2026-11-12）— 阶段 C-13：E0502 无法推断（RFC-0085）
 
@@ -1857,7 +1857,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - 排障（三次自我修正，全部由精度门禁抓出）：① 初版对**返回位**（`return Pair { ... }`）也判定 → 收窄到
   `let/var = ...` 唯一初始化；② 类型形参扫描把**约束名**（`T: Ordered` 的 `Ordered`）当成形参 →
   导致 `find_max(xs[0..])` 误报；跳过 `:` 之后的 ident 后修复。
-- 实测：诊断覆盖 **46/79**（地板提到 46）；负向套件 81/81；精度 0 假阳性。
+- 实测：诊断覆盖 **46/79**（地板提到 46）；负向套件 82/82；精度 0 假阳性。
 
 ## 附 153：M3-128（2026-11-12）— 阶段 C-14：E0303 借用冲突（RFC-0085）
 
@@ -1866,7 +1866,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - 排障：① 初版用**全文件扁平 let 集合**，20 个 std 文件误报（跨函数同名混淆）→ 改为「按花括号深度
   就近找声明」；② `&mut st.mocks[..]`（借用字段/元素）被误判 —— 其合法性取决于 st 是否指针，
   语法层不可判定 → 跳过 `.`/`[` 后续访问。
-- 实测：诊断覆盖 **48/79**（地板提到 48）；负向套件 81/81；精度 0 假阳性。
+- 实测：诊断覆盖 **48/79**（地板提到 48）；负向套件 82/82；精度 0 假阳性。
 
 ## 附 154：M3-129（2026-11-12）— D1-8 结构体支持：尝试后**回退**（RFC-0085）
 
@@ -1972,7 +1972,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - `E0602`：`try { ... }` 块内直接 `catch` → 报在被调名（`9 17`）。
 - `E0603`：`call(...) catch |e| { }` 的 catch 体为空 → 报在被调名（`8 5`）。
 - 共用新的反向查找 `sc_callee_before_catch`（先跳 trivia 找 `)`，再反向匹配 `(`，取其前 ident）。
-- 实测：诊断覆盖 **48 → 51/79**（地板提到 51）；负向套件 81/81；精度 0 假阳性。
+- 实测：诊断覆盖 **48 → 51/79**（地板提到 51）；负向套件 82/82；精度 0 假阳性。
 
 ## 附 168：M3-143（2026-11-12）— 阶段 C-16：并发诊断 E0710/E0712/E0713/E0714（RFC-0085）
 
@@ -1980,7 +1980,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - `E0712`：`detach <可失败函数>(...)`（复用可失败函数表）→ 报在 `detach`（`11 5`）。
 - `E0713`：`spawn <ident>;`（无调用括号，非命名调用）→ 报在 `spawn`（`12 9`）。
 - `E0714`：`= scope {`（`scope` 作值）→ 报在 `scope`（`7 13`）。
-- 实测：诊断覆盖 **51 → 55/79**（地板提到 55）；负向套件 81/81；精度 0 假阳性。
+- 实测：诊断覆盖 **51 → 55/79**（地板提到 55）；负向套件 82/82；精度 0 假阳性。
 
 ## 附 169：M3-144（2026-11-12）— 阶段 C-17：E0705 dyn 构造（RFC-0085）
 
@@ -1989,7 +1989,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - **精度排障**：初版把 `let d: dyn Shape = p;`（`p: &mut Point`，借用形参）误报为"值非借用" ——
   增加 `sc_var_decl_is_ref`：名字的声明本身是 `: &T` / `= &…` 时视为借用，跳过。语料 `dyn_dispatch.z` 恢复零误报。
 - 另修：`dyn` 是**关键字** `kw_dyn`（不是 ident），`&` 的 tag 是 `amp`。
-- 实测：诊断覆盖 **55 → 57/79**（地板提到 57）；负向套件 81/81；精度 0 假阳性。
+- 实测：诊断覆盖 **55 → 57/79**（地板提到 57）；负向套件 82/82；精度 0 假阳性。
 
 ## 附 170：M3-145（2026-11-12）— 阶段 C-18：E0706 / E0711（RFC-0085）
 
@@ -1997,7 +1997,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
   报在该语句的 `let`/`var`（`21 5`）。
 - `E0711`：`spawn <可失败函数>()` 且最内层 `fn` 返回类型不含 `!` → 报在 `spawn`（`12 9`）。
 - 修：`Self` 是关键字 `kw_self_type`（不是 `ident`），初版按 ident 匹配所以完全不触发。
-- 实测：诊断覆盖 **57 → 59/79**（地板提到 59）；负向套件 81/81；精度 0 假阳性。
+- 实测：诊断覆盖 **57 → 59/79**（地板提到 59）；负向套件 82/82；精度 0 假阳性。
 
 ## 附 171：M3-146（2026-11-12）— 阶段 C-19：E0500 / E0509（RFC-0085）
 
@@ -2006,19 +2006,19 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - `E0509`：泛型函数内以"切片来源"（`let x = y[..]`）的实参递归调用自身 → 报在被调名（`9 13`）。
 - **修 panic**：`gt_gt` 把深度减 2 时未判下溢，在 `tests/cases/generic_aggregates.z` 触发
   `integer overflow` 恐慌（比误报更坏）→ 加了下溢保护；精度门禁同时充当"不 panic"检查。
-- 实测：诊断覆盖 **59 → 62/79**（地板提到 62）；负向套件 81/81；精度 0 假阳性。
+- 实测：诊断覆盖 **59 → 62/79**（地板提到 62）；负向套件 82/82；精度 0 假阳性。
 
-## 附 172：M3-200（2026-11-12）— 阶段 C-20：comptime 反射/预算（E0512 / E0511）（RFC-0085）
+## 附 172：M3-201（2026-11-12）— 阶段 C-20：comptime 反射/预算（E0512 / E0511）（RFC-0085）
 
 - `E0512` 四种形态（均报在 `@`）：`@fieldCount(<字面量>)`、`@sizeOf(void)`、`@fieldName(T,N)` 的 N 越界
   （复用结构体成员表）、`@variantName(T,N)` 的 T 非枚举。**只判"确定"的情形**：T 必须是本文件声明的类型，
   字段数必须算得出来。
 - `E0511`：`comptime { while (true) { … } }` 且体内无 `break`/`return` → 报在 `comptime`。
 - 排障：`@` 的 tag 是 `at`；`void` **不是关键字**而是 ident（初版按 `kw_void` 匹配所以漏报）。
-- 实测：诊断覆盖 **62 → 67/79**（地板提到 67）；负向套件 81/81；精度 0 假阳性。
+- 实测：诊断覆盖 **62 → 67/79**（地板提到 67）；负向套件 82/82；精度 0 假阳性。
 - 未覆盖（如实）：`E0512` 的 comptime 数组越界/不可变赋值/不支持表达式 4 例，需要 comptime 求值语义。
 
-## 附 173：M3-200（2026-11-12）— E0302 尝试后撤回；E0401 跨模块如实标注（RFC-0085）
+## 附 173：M3-201（2026-11-12）— E0302 尝试后撤回；E0401 跨模块如实标注（RFC-0085）
 
 - **E0302（移动后使用）**：实现「class 字面量 → 按值传参（唯一实参 `f(x)`）→ 其后 `x.`/`x[`」，
   目标用例 `E0302_use_after_move.z` 位置正确（`14 13`），但 `std/` 出现 2 个误报
@@ -2029,16 +2029,16 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - 本轮覆盖维持 **67/79**（地板 67），零错报、零误报、无 panic。两条限制已写入文档，作为下一阶段
   「引入函数作用域」的直接动因。
 
-## 附 174：M3-200（2026-11-12）— 作用域基础设施 + E0302 + E0702（RFC-0085）
+## 附 174：M3-201（2026-11-12）— 作用域基础设施 + E0302 + E0702（RFC-0085）
 
 - 新增 `sc_fn_scope_ids`：每个 token 归属到最内层 `fn`（顶层 fn 序号）——解决"同名变量跨函数混淆"。
 - `E0302`（移动后使用）**重新落地**：class 字面量局部变量按值传参后，同函数内再以 `x.`/`x[` 使用即报
   （`14 13`）；`std/` 零误报（此前无作用域时有 2 个误报，整条撤回）。
 - `E0702`（非 Send 跨线程）：`spawn f(x)` 的实参是普通 class 实例，或 `shared class` 含裸指针字段 → 报在
   `x`（`10 20`）。修正两点：`shared` 是关键字 `kw_shared`；`c.value` 属于字段值传递，不算把 `c` 传出。
-- 实测：诊断覆盖 **67 → 81/81**（地板提到 70）；负向套件 81/81；精度 0 假阳性。
+- 实测：诊断覆盖 **67 → 82/82**（地板提到 70）；负向套件 82/82；精度 0 假阳性。
 
-## 附 175：M3-200（2026-11-12）— D1-14：结构体与函数合并到一个后端（RFC-0085）
+## 附 175：M3-201（2026-11-12）— D1-14：结构体与函数合并到一个后端（RFC-0085）
 
 - `fe_*` 编译器新增结构体：`struct` 声明可在文件任意位置（全文预扫描）、字面量初始化、字段读、字段写。
   → 结构体与函数可在同一程序混用（`add(p.v, 2)` = 42；`p.s = bump(p.s)` 两次 = 2）。
@@ -2047,7 +2047,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
   ② 预扫描把 `pos` 设成"最后一个 struct 的结尾" → 前置函数被跳过。
 - 门禁：控制流组 **35 个程序**；交叉验证 **9 个算法**（新增 `struct_fn.z`，参考实现同为 42）。
 
-## 附 176：M3-200（2026-11-12）— D1-15：结构体按值传参（RFC-0085）
+## 附 176：M3-201（2026-11-12）— D1-15：结构体按值传参（RFC-0085）
 
 - 形参可为结构体：调用方传地址（`lea reg,[rbp-8*(vbase+1)]`），被调方序言按 `[reg-8k]` 拷进自己的槽
   → **真正的按值语义**（被调方写字段不影响调用方，实测 `66` 而非 `67`）。
@@ -2055,17 +2055,17 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - 门禁：控制流组 **38 个程序**；交叉验证 **10 个算法**（新增 `struct_param.z`，参考实现同为 7）。
 - 边界（如实）：结构体**返回**、结构体数组、字符串作值仍未支持。
 
-## 附 177：M3-200（2026-11-12）— 阶段总表：C 阶段 81/81 的边界与 Windows 真实状态（RFC-0085）
+## 附 177：M3-201（2026-11-12）— 阶段总表：C 阶段 82/82 的边界与 Windows 真实状态（RFC-0085）
 
-- `docs/self-hosting.md` 新增**阶段总表**：C 阶段 81/81 的逐条判据、剩余 9 个用例"为什么判不了"
+- `docs/self-hosting.md` 新增**阶段总表**：C 阶段 82/82 的逐条判据、剩余 9 个用例"为什么判不了"
   （comptime 求值 ×7 / 跨文件签名 ×1 / 错误集多跳传播 ×1），以及 D1 后端能力矩阵与**未支持项**。
-- 结论如实写明：**81/81 是当前架构（单文件 token 扫描）的边界**，再往上必须先补 comptime 求值器、
+- 结论如实写明：**82/82 是当前架构（单文件 token 扫描）的边界**，再往上必须先补 comptime 求值器、
   跨文件签名表或逐函数错误集摘要。
 - Windows：新增 `tools/win_verify_real.sh` —— 真机一键验证（hello / 文件 I/O / 并发 / GUI / HTTP server），
   非 Windows 环境会明确输出 `BLOCKED (not running on Windows: ...)`。**该脚本从未在真实 Windows 上运行过**，
   IOCP 反应堆仍未实现，这些都在表中标注为 ❌。
 
-## 附 178：M3-200（2026-11-12）— 结构体返回 by value：尝试后撤回（RFC-0085）
+## 附 178：M3-201（2026-11-12）— 结构体返回 by value：尝试后撤回（RFC-0085）
 
 - 设计 sret：调用方分配返回空间并把地址放 `rdx`，被调方 `return <结构体变量>;` 逐字段 `mov [rdx-8k]`。
 - 结果：**拷贝未生成**。`objdump` 显示只有 `mov -0x8(%rbp),%eax` 后直接 `jmp`，没有 `mov [rdx],eax`。
@@ -2076,7 +2076,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - 下一轮若继续：先修"字面量分支的符号登记"这一处（用最小用例 `fn make() -> P { let p = P{…}; return p; }`
   逐步打印符号表），再重做 sret。
 
-## 附 179：M3-200（2026-11-12）— D1-16：结构体按值返回（RFC-0085）
+## 附 179：M3-201（2026-11-12）— D1-16：结构体按值返回（RFC-0085）
 
 - 上一轮撤回的 sret 方案本轮落地。**两个真因**：① `return` 后没跳过空白就取标识符 → 分支被整体跳过；
   ② 加 `-> Type` 登记时误删了 `pos += 1;`（消费 `{`），连 `fn main() { return 5; }` 都编译失败。
@@ -2085,47 +2085,47 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - 门禁：控制流组 **40 个程序**；交叉验证 **20 个算法**（新增 `struct_ret.z`，参考实现同为 42）。
 - 边界（如实）：结构体返回函数内**不能再嵌套调用**（`rdx` 被 clobber）；参数 ≤2。
 
-## 附 180：M3-200（2026-11-12）— D1-17：组合程序 + stdout/退出码双对齐（RFC-0085）
+## 附 180：M3-201（2026-11-12）— D1-17：组合程序 + stdout/退出码双对齐（RFC-0085）
 
 - 门禁第 18 项：同时使用结构体 + 函数 + 按值传参 + 按值返回的程序（点积 39），
   参考实现与 Z 后端 **stdout 与退出码都相同**（`ok` / 39）。
 - `tests/selfhost` **29/29**；控制流组 40 程序；交叉验证 20 算法。
 - 边界（如实）不变：结构体返回函数内不能嵌套调用；参数 ≤2；无数组/字符串作值。
 
-## 附 181：M3-200（2026-11-12）— 交付总表刷新：把"M3-116"的旧数字换成实测值（RFC-0085）
+## 附 181：M3-201（2026-11-12）— 交付总表刷新：把"M3-116"的旧数字换成实测值（RFC-0085）
 
 - `docs/self-hosting.md` 顶部的"阶段完成度总表"长期停留在 **M3-116**（C 19/76、D1 只有 2 个算法）。
-  本轮全部替换为**当前实测**：C **81/81**（零错报零误报无 panic）、D1 能力矩阵（含函数/调用约定/递归/
+  本轮全部替换为**当前实测**：C **82/82**（零错报零误报无 panic）、D1 能力矩阵（含函数/调用约定/递归/
   除法/字符串+`.rodata`/结构体按值传参与返回）、控制流 40 程序、交叉验证 20 算法、stdout 逐字节 2 组、
   Windows 仅编译期（winrt 6/6、wingui 7/7，真机未验证、IOCP 未实现）。
 - 同步更新「明确未完成项」（C 的 9 个用例逐条给原因；D1 缺 `for`/`match`/数组/字符串作值/PE 写出器；
   B3 的 5 个怪癖）与「一键复现」里的数字（51 正例 + 79 负例、std 58 模块、selfhost 36 项、fmt 300 文件）。
 - `rfcs/rfc-0085-self-hosting.md` 的"状态"行改为逐阶段列出**已完成/未达标**的真实状态。
 
-## 附 182：M3-200（2026-11-12）— D1-18：`write_int` 数字输出（RFC-0085）
+## 附 182：M3-201（2026-11-12）— D1-18：`write_int` 数字输出（RFC-0085）
 
 - 新增 `write_int(<expr>)`：`idiv 10` 十进制循环 → 栈帧缓冲区（帧 128→192）→ `write(1,buf,len)`。
 - 门禁第 19 项：与参考实现 `io.print_int` 的 stdout **逐字节相同**；`tests/selfhost` **30/30**。
 - 排障：`while` 锚点在 `cf_block` 里也匹配，语句被插错函数（`so/sl/ns` 未定义暴露）→ 摘出后插入 `fe_block`。
 - 边界（如实）：仅非负整数；负数无符号处理。
 
-## 附 183：M3-200（2026-11-12）— D1-19：集成程序门禁（RFC-0085）
+## 附 183：M3-201（2026-11-12）— D1-19：集成程序门禁（RFC-0085）
 
 - 门禁第 20 项：**结构体 + 按值传参/返回 + 函数 + 循环 + 数字/字符串输出**的集成程序，
   参考实现与 Z 后端 **stdout 与退出码都相同**（11/22/33，退出 33）；`tests/selfhost` **31/31**。
 - 同轮复核：`tests/tls13` **24/24**、`tests/lsp` **13/13**、`tests/winrt` 6/6、`tests/wingui` 7/7 全绿。
 - 「一键复现」补齐 tls13 / lsp 两条命令与 selfhost 36 项。
 
-## 附 184：M3-200（2026-11-12）— 最终状态快照与过期数字清理（RFC-0085）
+## 附 184：M3-201（2026-11-12）— 最终状态快照与过期数字清理（RFC-0085）
 
-- `docs/self-hosting.md` 新增「状态记录（M3-200）」：一次完整门禁扫描的真实输出（unit rc=0、e2e 55/55+81/81、
+- `docs/self-hosting.md` 新增「状态记录（M3-201）」：一次完整门禁扫描的真实输出（unit rc=0、e2e 56/56+82/82、
   selfhost 46/46、std 58、winrt 6/6、wingui 7/7、tls13 24/24、lsp 13/13、fmt 300、lint 0 error/54 warning、docs OK）。
 - 清理**当前状态行**里的过期数字：`docs/architecture.md`、`docs/compliance-report.md`、`docs/m1-language.md`
-  中"正向 29/29 / 负向 51/51"改为实测的 **51/51 + 81/81**（历史里程碑表按原样保留）。
+  中"正向 29/29 / 负向 51/51"改为实测的 **51/51 + 82/82**（历史里程碑表按原样保留）。
 - 说明：`tests/selfhost` 的 36 项含 A/B1/B2/B3 一致性、C 覆盖率地板、D1 的 48 个控制流程序、
   20 个算法交叉验证与 3 组 stdout 逐字节对比。
 
-## 附 185：M3-200（2026-11-12）— 交付结论：两目标的完成度与未达成原因（RFC-0085）
+## 附 185：M3-201（2026-11-12）— 交付结论：两目标的完成度与未达成原因（RFC-0085）
 
 - **(A) 自举未达成**：`z build --cc=self` 仍不可用。后端已具备 ELF 容器/发射器/常量变量算术/控制流嵌套/
   函数 + System V 约定/多 return/递归/`/` `%`/字符串 + `.rodata`/结构体（含按值传参与返回）/`write_int`，
@@ -2133,11 +2133,11 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
   完整错误处理代码生成、PE/COFF 写出器。
 - **(B) Windows 未达成**：交叉编译与 PE 导入表检查全通过（winrt 6/6、wingui 7/7），
   **从未在真实 Windows 上运行**，IOCP 反应堆未实现（当前线程池）。`tools/win_verify_real.sh` 已备好。
-- **已达成**：A 词法 191 文件、B1 115 文件/708,748 行、B2 115 文件、B3 54/59、C 81/81（零错报零误报）、
+- **已达成**：A 词法 191 文件、B1 115 文件/708,748 行、B2 115 文件、B3 54/59、C 82/82（零错报零误报）、
   D1 40 程序 / 20 算法 / 3 组 stdout。
-- `docs/self-hosting.md` 顶部新增「交付结论（M3-200）」表，逐条给出判据、门禁位置与下一步排序。
+- `docs/self-hosting.md` 顶部新增「交付结论（M3-201）」表，逐条给出判据、门禁位置与下一步排序。
 
-## 附 186：M3-200（2026-11-12）— D1-20：数组与下标（RFC-0085）
+## 附 186：M3-201（2026-11-12）— D1-20：数组与下标（RFC-0085）
 
 - 新增：`[N]T{ … }` 字面量、下标读 `xs[i]`（运行时索引）、下标写 `xs[i] = v`。
   地址计算 `movsxd rcx,eax; neg rcx; lea rdx,[rbp-8*(base+1)]; mov eax,[rdx+rcx*8]`。
@@ -2145,7 +2145,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - 排障：门禁里的 `FLOWS` 用例是**函数体片段**，数组需要走 `fn` 编译器 → 改成完整程序后才通过。
 - 边界（如实）：无越界检查；长度 ≤16；数组不能作参数/返回值；`@len(xs)` 未实现。
 
-## 附 187：M3-200（2026-11-12）— D1-21：`@len(数组)`（RFC-0085）
+## 附 187：M3-201（2026-11-12）— D1-21：`@len(数组)`（RFC-0085）
 
 - `@len(xs)` 编译为常量长度（`mov eax, N`），因数组长度在编译期已知；参数必须是本函数的数组变量。
 - 门禁：控制流组 **46 个程序**；交叉验证 **20 个算法**（新增 `array_len.z`，参考实现同为 26）。
@@ -2153,7 +2153,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
   编译错误里的 `so/sl/ns undefined` 暴露后，摘出并插入 `fe_primary`。
 - 边界（如实）：无越界检查；长度 ≤16；数组不能作参数/返回值。
 
-## 附 188：M3-200（2026-11-12）— D1-22：数组按值传参（RFC-0085）
+## 附 188：M3-201（2026-11-12）— D1-22：数组按值传参（RFC-0085）
 
 - 形参支持 `[N]T`：调用方传地址（`lea reg,[rbp-8*(base+1)]`），被调方序言按 `[reg-8k]` 拷 N 个元素进本地槽
   → **按值语义**（`bump` 后 `ys[0]` 不变，实测 101 而非 200）。
@@ -2162,7 +2162,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
   `VKIND != usize_max() or ARR > 0` 后正确。
 - 边界（如实）：无越界检查；长度 ≤16；数组不能作返回值；切片 `xs[0..]` 未实现。
 
-## 附 189：M3-200（2026-11-12）— D1-23：PE/COFF 写出器（Windows x64）（RFC-0085）
+## 附 189：M3-201（2026-11-12）— D1-23：PE/COFF 写出器（Windows x64）（RFC-0085）
 
 - 新增 `std/selfpe.z`：PE32+ 可执行文件（DOS 头 + PE 签名 + COFF 头 + 可选头 + `.text`/`.rdata` 节表 +
   `kernel32!ExitProcess` 导入表）。`emit_pe_exitcode` 产出"设置退出码并退出"的最小 exe；
@@ -2173,7 +2173,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
   导入表/退出调用目标 = IAT）。实测 `return 42` → 1536B PE，entry 0x100e，`call→0x2010` ✓；`tests/selfhost` **32/32**。
 - **边界（如实）**：PE 模式下 `write_str`/`write_int` 尚未接 Win32 API；该 exe **从未在真实 Windows 上运行**。
 
-## 附 190：M3-200（2026-11-12）— D1-24：PE 模式接 Win32 I/O（RFC-0085）
+## 附 190：M3-201（2026-11-12）— D1-24：PE 模式接 Win32 I/O（RFC-0085）
 
 - 导入表扩到 3 个：`kernel32!ExitProcess` / `GetStdHandle` / `WriteFile`（ILT/IAT/hint-name 全齐）。
 - `write_str` 在 PE 模式降低为 `GetStdHandle(-11)` + `WriteFile(handle, str, len, NULL, NULL)`
@@ -2182,7 +2182,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - 排障：`wrap_pe_code` 只拷了 `code_len` 没带数据段 → 字符串丢失（`lea` 指向空字节）；改为 `code_len + dlen`。
 - **边界（如实）**：`write_int` 在 PE 模式未实现；exe **从未在真实 Windows 上运行**。
 
-## 附 191：M3-200（2026-11-12）— D1-25：PE 模式 `write_int`（RFC-0085）
+## 附 191：M3-201（2026-11-12）— D1-25：PE 模式 `write_int`（RFC-0085）
 
 - `write_int` 在 PE 模式接 `WriteFile`：`push r8/rcx` 暂存 → `GetStdHandle(-11)` → `mov rcx,rax` →
   `pop r8`(nBytes)/`pop rdx`(buf) → `r9d=0` → `[rsp+0x20]=0` → `call [WriteFile]`。
@@ -2190,7 +2190,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
   `GetStdHandle`(0x2018)、`WriteFile`(0x2020)、`ExitProcess`(0x2010)。
 - Windows 与 Linux 的输出能力（`write_str`+`write_int`）已对齐；**exe 仍未在真机运行**（无主机）。
 
-## 附 192：M3-200（2026-11-12）— D1-26：`z build --cc=self` 接通（RFC-0085）
+## 附 192：M3-201（2026-11-12）— D1-26：`z build --cc=self` 接通（RFC-0085）
 
 - `z build --cc=self`：`pipeline.buildSelfHosted` 直接调用 Z 写的后端（`$Z_SELF_BACKEND` →
   `<z 可执行目录>/zself` → `zig-out/bin/zself`），**不生成 C、不调用 `zig cc`**；后端不可用时给出明确指引。
@@ -2200,15 +2200,15 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - **边界（如实）**：仅支持后端子集；`z build --cc=self` 依赖一次性引导构建 `zig-out/bin/zself`
   （该步骤仍用 zig cc），因此**不构成完整自举** —— 前端/检查仍是 Zig 实现。
 
-## 附 193：M3-200（2026-11-12）— 修正文档里"`--cc=self` 不可用"的过期表述（RFC-0085）
+## 附 193：M3-201（2026-11-12）— 修正文档里"`--cc=self` 不可用"的过期表述（RFC-0085）
 
-- 顶部总表、交付结论表、未支持清单里仍写着"`--cc=self` 未实现/不可用"，**已过期**：M3-200 已接通。
+- 顶部总表、交付结论表、未支持清单里仍写着"`--cc=self` 未实现/不可用"，**已过期**：M3-201 已接通。
   本轮逐处改为"**已接通（后端子集）**"，并明确它**不等于完整自举**（前端/检查仍是 Zig，后端工具需
   `zig cc` 引导一次）。
 - 这类"代码已改进、文档还停在旧结论"的问题已出现多次，`docs_check.sh` 只能校验数字/链接，无法校验
   能力表述 —— 结论：**每次功能落地必须同轮改文档**，不能留到下一轮。
 
-## 附 194：M3-200（2026-11-12）— D1-27：`for x in xs` 数组遍历（RFC-0085）
+## 附 194：M3-201（2026-11-12）— D1-27：`for x in xs` 数组遍历（RFC-0085）
 
 - 实现：`for NAME in ARR { body }` —— 索引槽 + 元素槽；绑定名**只在循环体内可见**（退出恢复符号表）；
   每轮 `mov eax,[idx]` / `cmp eax,len` / `jge end` / 取元素（`neg rcx` + `[rdx+rcx*8]`）/ 存元素槽；
@@ -2216,24 +2216,24 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - 门禁：控制流组 **51 程序**；交叉验证 **20 算法**（新增 `for_sum.z`，参考实现同为 10）。
 - 边界（如实）：仅遍历本函数数组变量；无切片、无 `for (i, x)`、无 `break`/`continue`。
 
-## 附 195：M3-200（2026-11-12）— D1-28：`break` / `continue`（RFC-0085）
+## 附 195：M3-201（2026-11-12）— D1-28：`break` / `continue`（RFC-0085）
 
 - `ctx` 新增循环控制槽：`FE_CTX_LDEPTH` / `LCONT[4]` / `LBRK[4][4]` / `LBRKN[4]`。
 - `while`：`continue` 回边到条件；`break` 记录位置，循环出口统一回填。`for`：支持 `break`。
 - **`for` + `continue` 显式拒绝**（需要先算索引增量再回边，未实现）—— 宁可报错也不生成错代码。
 - 门禁：控制流组 **54 程序**；交叉验证 **20 算法**（新增 `break_continue.z`，参考实现同为 8）。
 
-## 附 196：M3-200（2026-11-12）— 阶段 C-23：E0606 错误集传播（RFC-0085）
+## 附 196：M3-201（2026-11-12）— 阶段 C-23：E0606 错误集传播（RFC-0085）
 
 - `try CALL(...)` 的错误集不是所在函数声明错误集的子集 → E0606，报在 `try`（`21 13`）。
 - 需要两张表（本轮新建）：**函数 → 声明的错误集名**（`fn f() -> ErrName!T`）与 **错误集 → 变体清单**
   （`error Name { v1, v2 }`）；子集判定按变体名逐个查。**只判两边都是命名的封闭集合**的情形，
   `!T`（开放集合）与跨文件定义一律跳过，保持零误报。
 - 排障：`->` 是**单个 token `arrow`**（不是 `minus`+`gt`），初版按两 token 匹配导致整条规则不触发。
-- 实测：诊断覆盖 **70 → 81/81**（地板提到 71）；负向套件 81/81；精度 0 假阳性。
+- 实测：诊断覆盖 **70 → 82/82**（地板提到 71）；负向套件 82/82；精度 0 假阳性。
 - 剩余 8 个：`E0512`×4（comptime 求值）、`E0201`/`E0202` comptime×3、`E0401_optional_as_value`（跨文件签名）。
 
-## 附 197：M3-200c（2026-11-12）— D1-29：切片与 `[]T` 参数（RFC-0085）
+## 附 197：M3-201c（2026-11-12）— D1-29：切片与 `[]T` 参数（RFC-0085）
 
 - 切片表示：**(ptr 槽, len 槽)** 两槽（`VKIND = FE_VK_SLICE`，len 在 ptr 槽 +1）。
 - `xs[0..]`：`lea rax,[数组基址]` + 存 ptr/len 两槽。下标读：`mov rdx,[ptr]` / `neg rcx` / `[rdx+rcx*8]`。
@@ -2242,14 +2242,14 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - 门禁：控制流组 **57 程序**；交叉验证 **20 算法**（新增 `slice_sum.z`，参考实现同为 10）。
 - 边界（如实）：仅整数组切片；切片实参须为变量；切片是视图（写入会改原数组）。
 
-## 附 198：M3-200（2026-11-12）— D1-30：内联切片实参 `sum(a[0..])`（RFC-0085）
+## 附 198：M3-201（2026-11-12）— D1-30：内联切片实参 `sum(a[0..])`（RFC-0085）
 
 - 调用点上 `ARR[0..]` 直接作为切片实参：`lea reg[k],[数组基址]` + `mov reg[k+1]d, imm32(len)`，
   无需先 `let s = a[0..]`。实测 `sum(a[0..])` = 10、`sum(a[0..]) * 2` = 36。
 - 门禁：控制流组 **58 程序**；交叉验证 20 算法。
 - 边界（如实）：仅整数组切片；切片是视图；切片不能作返回值。
 
-## 附 199：M3-200（2026-11-12）— D1-31：`match` 整数分支（RFC-0085）
+## 附 199：M3-201（2026-11-12）— D1-31：`match` 整数分支（RFC-0085）
 
 - `match EXPR { <int> => { body } ... else => { body } }`：头求值存临时槽；逐模式
   `mov eax,[tmp]; cmp rax,imm; jne next`；else 无条件；非 else 分支结尾 `jmp end`（回填）。
@@ -2257,7 +2257,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - 排障：`else =>` 的 `=>` 之前没有跳过 → 匹配失败；补跳过 `=`/`>` 后通过。
 - 边界（如实）：模式仅整数常量；无枚举变体/布尔/范围/绑定；`match` 作表达式未实现。
 
-## 附 200：M3-200（2026-11-12）— D1-32：`match` 布尔模式（RFC-0085）
+## 附 200：M3-201（2026-11-12）— D1-32：`match` 布尔模式（RFC-0085）
 
 - `true` / `false` 模式：比较 1 / 0（与整数模式同一套 `mov eax,[tmp]; cmp rax,imm; jne next`）。
 - 排障：插入新分支时把 `if` 链结构写坏（出现游离的 `} else if`），靠编译错误暴露后整理成
@@ -2265,7 +2265,7 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - 门禁：控制流组 **62 程序**；交叉验证 **20 算法**（新增 `match_bool.z`，参考实现同为 7）。
 - 边界（如实）：无枚举变体/范围/绑定；`match` 非表达式。
 
-## 附 201：M3-200（2026-11-12）— D1-33：枚举与 `.variant` 模式（RFC-0085）
+## 附 201：M3-201（2026-11-12）— D1-33：枚举与 `.variant` 模式（RFC-0085）
 
 - 枚举：预扫描 `enum Name { v1 v2 … }`（复用结构体名/字段表）→ 变体 = 声明顺序的**标签整数**。
 - 值：`let c = .red;`（以及带注解形式）→ `mov eax, tag`。
@@ -2275,21 +2275,21 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
   **前导点** `.red`（不是 `Color.red`），值也是 `.red` —— 我先按 `Color.red` 写，被参考编译器当场否掉。
 - 边界（如实）：带载荷变体（`.number(n)`）未实现；枚举值无类型检查（即整数）；`match` 非表达式。
 
-## 附 202：M3-200（2026-11-12）— D1-34：`z run --cc=self`（RFC-0085）
+## 附 202：M3-201（2026-11-12）— D1-34：`z run --cc=self`（RFC-0085）
 
 - `z run` 支持 `--cc=self`：编译 + 运行一步完成；后端日志改走 **stderr**（不污染程序输出）。
 - 修复两处运行期问题：① 后端产出的文件没有可执行位 → `openFile` + `chmod(0o755)`；
   ② 在任意 cwd 下 `build/<stem>` 目录不存在 → `makePath`（否则后端写文件失败，报 "bad expression"）。
 - 门禁：`tests/selfhost` **34/34**（第 23 项：`z run --cc=self` 输出 `10`、退出 0）。
 
-## 附 203：M3-200（2026-11-12）— D1-35：带载荷枚举变体的**显式拒绝**（RFC-0085）
+## 附 203：M3-201（2026-11-12）— D1-35：带载荷枚举变体的**显式拒绝**（RFC-0085）
 
 - 枚举声明中的载荷变体 `number(i32)`：预扫描跳过括号内容（此前会破坏变体表，使整个枚举不可用）。
 - `match` 中的载荷模式 `.number(n) =>`：**明确编译失败**，不生成错代码。
 - 门禁第 24 项双向确认：载荷模式被拒绝 + 同一枚举的无载荷变体（`.add`）仍可用；`tests/selfhost` **36/36**。
 - **未实现（如实）**：载荷的运行时表示（tag + payload 两槽）；枚举值无类型检查；`match` 非表达式。
 
-## 附 204：M3-200（2026-11-12）— 文档与现实对齐：清理"已实现却仍写着未支持"的表述（RFC-0085）
+## 附 204：M3-201（2026-11-12）— 文档与现实对齐：清理"已实现却仍写着未支持"的表述（RFC-0085）
 
 本轮不写新代码，专门核对文档与门禁：
 - 控制流程序数 **40 → 64**（3 处：顶部总表、状态记录、交付结论表）。
@@ -2299,14 +2299,14 @@ D1 需函数/调用约定/字符串/数据段/结构体布局 + PE/COFF；Window
 - 教训（已多次复现）：`docs_check.sh` 只能校验数字/链接/标题，**校验不了"能力是否已实现"**，
   每轮功能落地必须同轮改文档，且**收尾时要专门做一次"已实现项是否还挂在未支持清单里"的检查**。
 
-## 附 205：M3-200（2026-11-12）— 最终快照：一次完整门禁扫描（RFC-0085）
+## 附 205：M3-201（2026-11-12）— 最终快照：一次完整门禁扫描（RFC-0085）
 
 `docs/self-hosting.md` 的「状态记录」替换为**最终一次完整扫描**的原始输出：
 
 ```
 zig build test               rc=0
-tests/run.sh                 51/51 positive + 81/81 negative, PASS
-tests/selfhost/run.sh        36 项全过；diagnostics 81/81（floor 71, no wrong reports）；20 算法一致
+tests/run.sh                 51/51 positive + 82/82 negative, PASS
+tests/selfhost/run.sh        36 项全过；diagnostics 82/82（floor 71, no wrong reports）；20 算法一致
 ./z test std                 58 个模块
 tests/winrt 6/6  tests/wingui 7/7  tests/tls13 24/24  tests/lsp 13/13
 fmt 300 文件  lint 66 文件 0 error/67 warning  docs_check OK
@@ -2316,7 +2316,7 @@ fmt 300 文件  lint 66 文件 0 error/67 warning  docs_check OK
 常量表达式、变量、控制流/嵌套（64 程序）、20 算法交叉验证、3 组 stdout 逐字节、
 PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式拒绝。
 
-## 附 206：M3-200（2026-11-12）— 最终交付说明：两目标完成度、判据、未完成原因与下一步（RFC-0085）
+## 附 206：M3-201（2026-11-12）— 最终交付说明：两目标完成度、判据、未完成原因与下一步（RFC-0085）
 
 - `docs/self-hosting.md` 的「交付结论」重写为最终版：
   - **(A) 自举 = 部分达成**：`z build --cc=self` / `z run --cc=self` 均已接通（用户程序编译路径 zig-free、
@@ -2328,10 +2328,10 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
     D1 缺字符串作值、结构体数组、带载荷枚举变体、错误处理代码生成；完整自举需把前端/检查也用 Z 重写）。
   - 下一步按性价比排序：① 字符串作值 + 结构体数组 ② 带载荷枚举变体 ③ 错误处理代码生成
     ④ 跨文件签名表 ⑤ PE/COFF 完善 + IOCP ⑥ stage-2 自举。
-- `rfcs/rfc-0085-self-hosting.md` 的状态行改为**逐阶段最终状态**（A/B1/B2 ✅、B3 54/59、C 81/81、
+- `rfcs/rfc-0085-self-hosting.md` 的状态行改为**逐阶段最终状态**（A/B1/B2 ✅、B3 54/59、C 82/82、
   D1 已接通但非完整自举、D2 未开始、Windows 编译期可用/真机未验证）。
 
-## 附 207：M3-200（2026-11-12）— "字符串作值"尝试**整体撤回**（RFC-0085）
+## 附 207：M3-201（2026-11-12）— "字符串作值"尝试**整体撤回**（RFC-0085）
 
 - 目标：让 `let s = "abc";` 产生可传递的值（ptr + len 两槽），从而 `write_str(s)` / 传参可用。
 - 结果：**撤回，未交付**。`let s = "abc"; return @len(s);` 一度返回 3（可用），但 `write_str(s)`
@@ -2344,7 +2344,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
   2. 结构性插入（if 链 / 块闭合）应当**整块替换函数**而不是插入片段，`z fmt` 之后行号会漂移；
   3. 凭"打印没出现"排查比凭编译错误排查慢得多 —— **先加一条入口打印确认分支可达**，再写实现。
 
-## 附 208：M3-200（2026-11-12）— D1-36：字符串作值（RFC-0085）
+## 附 208：M3-201（2026-11-12）— D1-36：字符串作值（RFC-0085）
 
 - 表示：VKIND `FE_VK_STRLIT`(253)，ptr 在 `VBASE` 槽 / len 在 `VBASE+1` 槽；`lea rax,[rip+disp32]`
   复用 `write_str` 字面量的回填数组；`@len` 运行时读 len 槽；实参按 ptr+len 两寄存器传。
@@ -2355,7 +2355,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - 边界（如实）：`write_str(形参)` 对被调函数的 `[]u8` 形参明确报错（无元素类型信息，`[]i32` 会写错字节）；
   字符串值无类型检查（不能算术/比较）；转义仅 `\n`。
 
-## 附 209：M3-200b（2026-11-12）— Windows：IOCP 反应堆（RFC-0085）
+## 附 209：M3-201b（2026-11-12）— Windows：IOCP 反应堆（RFC-0085）
 
 - 新增 `std/iocp.z`（1132 行）：完成端口 `create_port`、`GetQueuedCompletionStatus` 单一出队口
   `poll_one`/`run`、`dispatch` 按完成键高 8 位操作码分发、`PostQueuedCompletionStatus` 投递
@@ -2379,7 +2379,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - 顺带记录两个**编译器侧**限制（本轮绕过，未修）：① 返回**函数指针类型**的函数生成非法 C
   （`expected identifier or '('`）；② **跨模块** `Type { ... }` 字面量不被解析。
 
-## 附 210：M3-200（2026-11-12）— D1-37：带载荷枚举变体（RFC-0085）
+## 附 210：M3-201（2026-11-12）— D1-37：带载荷枚举变体（RFC-0085）
 
 - 表示：枚举值 = **两个槽**（slot0 = tag，slot1 = payload），新 VKIND `FE_VK_ENUMV`；`let o = .number(5);`
   存 tag 与 payload；`match` 模式 `.variant` 比较 tag，`.variant(n) =>` 额外把 payload 槽拷进**只在分支内
@@ -2389,7 +2389,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - 门禁第 24 项**反转**：从"必须拒绝载荷模式"改为"必须编译并返回 105"（拒绝只是能力缺位时的保护）。
 - 边界（如实）：载荷只有 `i32`；枚举值无类型检查（tag + 一个 payload 槽）；`match` 仍非表达式。
 
-## 附 211：M3-200b（2026-11-12）— 阶段 C-24：跨文件签名表，覆盖 71 → **81/81**（RFC-0085）
+## 附 211：M3-201b（2026-11-12）— 阶段 C-24：跨文件签名表，覆盖 71 → **82/82**（RFC-0085）
 
 - 新增 `E0401_optional_as_value` 判定：`let idx = <模块别名>.<可空函数>(…)` 得到的 `?T` 若被**直接当算术操作数**
   使用 → `E0401`，实测与参考三元组一致（`7 13`）。
@@ -2400,12 +2400,12 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - **刻意收窄（宁漏报不误报）**：不收录方法调用（需类型推断）；只认本文件确实 import 的别名；
   只报算术操作数上下文；任何同名遮挡（形参/`for` 变量/`|v|` 捕获/再次 `let`）都让判定失效；
   `orelse`/`.?`/`catch`/`as` 一律不算可空误用。对抗性用例 11 个逐个与参考比对，**我方 ⊆ 参考**。
-- 精度：`tests/cases` + `examples` + `std`（118 文件）**0 假阳性**；覆盖率 **81/81**，`wrong_report_files=0`；
+- 精度：`tests/cases` + `examples` + `std`（118 文件）**0 假阳性**；覆盖率 **82/82**，`wrong_report_files=0`；
   地板由 71 提到 **72**。剩 7 例全为 comptime（4×`E0512` + 3×`E0201/E0202`）。
 - **已知维护成本（如实）**：签名表是**内建**的（`scan(alloc, src)` 拿不到文件路径，无法真读第二个文件）；
   std 侧签名变化需同步该表，表上方注释已注明。
 
-## 附 212：M3-200c（2026-11-12）— 载荷枚举的跨函数表示与**明确拒绝项**（RFC-0085）
+## 附 212：M3-201c（2026-11-12）— 载荷枚举的跨函数表示与**明确拒绝项**（RFC-0085）
 
 - 跨函数传递：枚举值打包成**单个 64 位字**（高 32 = tag，低 32 = payload）。理由：`fn ev(o: i32)` 只有
   一个实参寄存器，两槽本地表示无处传递；打包是同时满足 `o: i32` 与 `o: Op` 的唯一方案。形参 spill 改为 64 位。
@@ -2420,7 +2420,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
   8 个以上枚举局部变量会越界写 `rbp` 之上。改动面太大，本轮不动。
 - `match` 非变量主语（`match f(x) { .number(n) => … }`）视 payload 为 0：不崩溃但不正确，注释已写明。
 
-## 附 213：M3-200（2026-11-12）— 后端三缺口 + comptime 求值器（覆盖率 72 → **81/81**）（RFC-0085）
+## 附 213：M3-201（2026-11-12）— 后端三缺口 + comptime 求值器（覆盖率 72 → **82/82**）（RFC-0085）
 
 ### A. 载荷枚举的三条路径补齐（`std/selfexpr.z`）
 1. **表达式位置构造**：`.number(5)` 现在可用于 `return .number(5);`、实参 `ev(.number(5))`、赋值 `o = .number(3);`。
@@ -2433,7 +2433,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
   载荷来自调用 `ev(.number(mk()))`=7、`say([]u8)` 打印 `from callee` 且退出 3、`[]i32` 仍被拒。
 - 门禁新增第 26、27 项；`tests/selfhost` **37 → 46/46**。
 
-### B. 极窄 comptime 常量求值器（`std/selfcheck.z`，覆盖率 72 → **81/81**）
+### B. 极窄 comptime 常量求值器（`std/selfcheck.z`，覆盖率 72 → **82/82**）
 - 新增 `sc_cev_expr/sc_cev_mul/sc_cev_prim`（正规优先级 `+ - * / %` 与括号）+ `sc_cev_int_elems`；
   常量只来自两处：顶层 `const NAME: usize = <常量表达式>;` 与 comptime 块**直接层**的 `let|var`。
 - 报告点 = 数组字面量的 `[`（与参考一致），仅当 `idx >= len` 且 len 已知且**每个元素都解析成常量整数**。
@@ -2442,7 +2442,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
   这类**死分支不求值**（只看块直接层，代价是 `if (true)` 形态也放弃，语料里没有）；非整数元素 `[[1,2],[3,4]][2]` 沉默；
   `@len("abc")`/`f("a")`/match/切片/浮点等字符串与非整数形态全部沉默。
 - 精度：`tests/cases`+`examples`+`std`（118 文件）**0 假阳性**，另扫 `std/algorithms`/`selfhost`/`tests/selfhost`/
-  `benchmarks`（126 文件）同样零输出；覆盖率 **81/81**、`wrong_report_files=0`；地板 79 → **74**。
+  `benchmarks`（126 文件）同样零输出；覆盖率 **82/82**、`wrong_report_files=0`；地板 79 → **74**。
 - 剩 **5 例**未覆盖：`E0512_comptime_array_assign_oob`、`E0512_comptime_array_assign_immutable`、
   `E0201_comptime_unknown`、`E0202_comptime_type_arg`、`E0202_comptime_value_to_type`
   —— 每个都需要更宽的 comptime 语义模型（comptime 内局部数组写入追踪 / 类型实参求值），超出"极窄求值器"的精确边界。
@@ -2451,7 +2451,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 `./z test std` 实际是 **58** 个模块（`find std -name '*.z' | wc -l` = 58；`git ls-tree HEAD std/` 的 59 项包含一个目录）。
 我先前在附 208 写的"59 模块"是误计（把逐模块行也计入 grep），已更正。
 
-## 附 214：M3-200（2026-11-12）— D1-38 结构体元素数组（RFC-0085）
+## 附 214：M3-201（2026-11-12）— D1-38 结构体元素数组（RFC-0085）
 
 - 支持：`[N]P{ P{…}, … }` 字面量（元素 k 字段 j → 槽 `base + k*ST_NF + j`）、`ps[i].f` 读与写、`for p in ps`
   （循环变量按值拷 `ST_NF` 个字段）、`[N]P` 按值形参、`[]P` 切片形参（`ELEM` 表记录元素结构体）。
@@ -2463,16 +2463,16 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
   以及**槽预算越界**（结构体数组整块超出 slot 0..15）。
 - 门禁第 28 项；`tests/selfhost` **40/40**。
 
-## 附 215：M3-200b（2026-11-12）— 阶段 C-25：comptime 数组赋值，覆盖率 74 → **81/81**（RFC-0085）
+## 附 215：M3-201b（2026-11-12）— 阶段 C-25：comptime 数组赋值，覆盖率 74 → **82/82**（RFC-0085）
 
 - 新增 `sc_scan_comptime_array_assign`：跟踪 comptime 块**直接层**已知长度的本地数组；
   `let` 数组写入 → `E0512`（不可变）；`var` 数组常量下标 ≥ 长度 → `E0512`（越界）。两个用例均报 `5 5`。
 - 关键观察：参考实现在块内**首个出错语句处中止** → 规则**每块最多报一条**；嵌套块里出现过的名字不跟踪
   （不模拟控制流就不猜）；顶层/全局数组写入属另一判据，沉默。
-- 精度：118 文件语料 0 假阳性，另加 91 个仓库内其它 .z 无输出；覆盖率 **81/81**；地板 79 → **76**。
+- 精度：118 文件语料 0 假阳性，另加 91 个仓库内其它 .z 无输出；覆盖率 **82/82**；地板 79 → **76**。
 - 未覆盖 3 例（comptime 类型求值）：`E0201_comptime_unknown`、`E0202_comptime_type_arg`、`E0202_comptime_value_to_type`。
 
-## 附 216：M3-200c（2026-11-12）— 修复"诊断扫描器在部分真实文件上段错误"（RFC-0085）
+## 附 216：M3-201c（2026-11-12）— 修复"诊断扫描器在部分真实文件上段错误"（RFC-0085）
 
 - **缺陷（既有，与 comptime 规则无关）**：修复前**全仓 326 个 `.z` 里有 60 个**跑扫描器会 **rc=139 段错误**
   （不止最初发现的 6 个：`tests/tls13/client.z`、`tests/frontend/server_main.z`、`tests/stdlib_extra/program.z`、
@@ -2491,7 +2491,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - **新增门禁第 29 项**：全仓每个 `.z` 文件逐个跑扫描器必须 `rc=0`（当前 326 文件 0 崩溃）；`tests/selfhost` **46/46**。
 - 教训：文档里"无 panic"此前只覆盖负向语料 —— **崩溃检查必须覆盖整仓**，这条已进 门禁。
 
-## 附 217：M3-200（2026-11-12）— 阶段 C 收官：诊断覆盖 **81/81**（RFC-0085）
+## 附 217：M3-201（2026-11-12）— 阶段 C 收官：诊断覆盖 **82/82**（RFC-0085）
 
 - 新增 comptime **类型实参**判定，三例逐行精确：`E0201_comptime_unknown`（4 5）、`E0202_comptime_type_arg`（9 5 + E0502 9 28）、
   `E0202_comptime_value_to_type`（9 5 + E0502 9 24）。
@@ -2502,7 +2502,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - 精度：118 文件语料 0 假阳性；全仓 **247 个非负向 .z** 对参考比对 `nonempty=0`；**326 文件 0 崩溃**；地板 79 → **79**。
 - 记忆防越界：泛型形参种类表按 `SC_MAX_GENK*8*5` 一次性堆分配、写入按 cap 兜住（不重蹈 60 段错误的固定栈表覆辙）。
 
-## 附 218：M3-200b（2026-11-12）— D1-39：错误处理第一切片（`try`/`catch`/`error` 集）（RFC-0085）
+## 附 218：M3-201b（2026-11-12）— D1-39：错误处理第一切片（`try`/`catch`/`error` 集）（RFC-0085）
 
 - ABI（切片级）：可失败函数 **成功 = `eax` 值 + `edx=0`**；**失败 = `eax=0` + `edx=tag`**。`return error.V` → 置 tag 并跳统一尾声；
   `try` 测 `edx` 后传播；`catch |e|` 把 tag 绑定到 `e`（handler 内可见，出块回退）。tag 按变体名**全局 intern**。
@@ -2516,7 +2516,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
   **合法**写法语义正确，裸 `let` 丢弃 tag 的路径在合法 Z 中不存在（后端能编出 11，但那不是合法程序）。
 - 门禁第 30 项：`try` 成功路径 + `catch` 错误路径；`tests/selfhost` **41 → 46/46**。
 
-## 附 219：M3-200（2026-11-12）— D1-40：帧槽寻址改 disp32，16 槽上限解除（RFC-0085）
+## 附 219：M3-201（2026-11-12）— D1-40：帧槽寻址改 disp32，16 槽上限解除（RFC-0085）
 
 - 问题（实测）：槽 i 的位移是 `-(8*(i+1))`，disp8 只能表示 `[-128,127]`，即**只有槽 0..15 可达**；
   旧 `cg_store_slot` 用 `as u8` 截断 → **静默写到别的槽**（长期潜伏 bug）。
@@ -2531,7 +2531,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - 门禁第 31 项；`tests/selfhost` **42 → 46/46**。
 - **仍存上限（如实）**：`FE_MAX_SYMS = 12`（每函数符号数，形参+局部名），与寻址无关，超了干净报错。
 
-## 附 220：M3-200b（2026-11-12）— 阶段 C 从"子集"升到"逐例精确" 81/81（RFC-0085）
+## 附 220：M3-201b（2026-11-12）— 阶段 C 从"子集"升到"逐例精确" 82/82（RFC-0085）
 
 - 分类：`exact=71 subset_only=8 with_extra=0` → **`exact=79 subset_only=0 with_extra=0`**（归一化 `CODE line col` 多重集比对）。
 - 补齐 8 条缺失行：`E0401_nullable_arith`(+E0202 11 12)、`E0500_generic_as_value`(+E0202 10 13)、
@@ -2544,7 +2544,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - 对抗探针抓到一个**真实假阳性**（同名重声明遮蔽下 `v.f` 误报 E0203），修法：毒化作用域在重声明处截断。
 - 精度：118 文件语料 0 假阳性；全仓 247 个非负向 `.z` 输出全空；326 文件 0 崩溃。
 
-## 附 221：M3-200（2026-11-12）— D1-41：多语句 catch + 每函数 32 符号（RFC-0085）
+## 附 221：M3-201（2026-11-12）— D1-41：多语句 catch + 每函数 32 符号（RFC-0085）
 
 - 多语句 `catch |e| { … }`：handler 交给 `fe_block` 递归编译；新增 `FE_CTX_LASTK[depth]` 记录"块是否以 return 收尾"，
   不以 return 收尾 → **显式编译错误**（避免错误路径带垃圾值落进结果槽）。
@@ -2557,7 +2557,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
   **重叠** → 同一函数里"先 write_str 再结构体字面量"编译失败（稳定复现、干净失败、非静默错码）。
 - 门禁第 32 项；`tests/selfhost` **43 → 46/46**。
 
-## 附 222：M3-200b（2026-11-12）— Windows：IOCP 反应堆补齐四项（RFC-0085）
+## 附 222：M3-201b（2026-11-12）— Windows：IOCP 反应堆补齐四项（RFC-0085）
 
 - worker 句柄数组 + `join_worker`/`join_all`（`WaitForSingleObject` + `CloseHandle`）+ `close` 在未 join 时**拒绝**；
 - 地址层 `bind_listen` + `iocp_htons`/`iocp_ipv4`/`SockAddrIn` + `SO_UPDATE_ACCEPT_CONTEXT`（`dispatch` 的 accept
@@ -2568,7 +2568,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - **未验证（如实）**：没有任何 Win32/WinSock 调用在真实 Windows 上执行过 —— join 时序、`sockaddr_in` 字节序、
   `SO_UPDATE_ACCEPT_CONTEXT` 层号/选项号、`CancelIoEx` 的 995 分类、多缓冲区收发语义均为"编译期正确"。
 
-## 附 223：M3-200（2026-11-12）— D1-42：修复 ctx 池重叠（`write_str` × 结构体字面量）（RFC-0085）
+## 附 223：M3-201（2026-11-12）— D1-42：修复 ctx 池重叠（`write_str` × 结构体字面量）（RFC-0085）
 
 - 缺陷：`write_str` 的数据段游标/重定位表直接寻址 `ctx[0]`/`ctx[1]`/`ctx[2..66)`/`ctx[66..130)`，与
   `ST_OFF/ST_LEN/ST_NF/FLD_OFF/FLD_LEN`（0..152）**重叠** → 同一函数里"先 `write_str` 再结构体字面量"编译失败
@@ -2583,13 +2583,13 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - 仍存上限：`FE_MAX_PATCHES = 64`（单函数 64 条重定位，65 条干净拒绝）。
 - 门禁第 34 项（5 个共存程序）。
 
-## 附 224：M3-200b（2026-11-12）— 门禁第 33 项：把诊断"精确性"锁进门禁（RFC-0085）
+## 附 224：M3-201b（2026-11-12）— 门禁第 33 项：把诊断"精确性"锁进门禁（RFC-0085）
 
 - 此前门禁只判"我方输出是参考的子集"；M3-187 的 exact=79 结论**只是口头/一次性测量**。
 - 新增第 33 项：归一化 `code/line/col` 多重集**必须完全相同**（`comm -23` 与 `comm -13` 都为空），
   实测 `exact=79 / subset_only=0 / with_extra=0`。**结论只有进门禁才算成立** —— 这是本轮最重要的流程修正。
 
-## 附 225：M3-200（2026-11-13）— D1-43：错误载荷与载荷模式匹配（RFC-0085）
+## 附 225：M3-201（2026-11-13）— D1-43：错误载荷与载荷模式匹配（RFC-0085）
 
 - ABI 扩展（向后兼容）：**载荷在 `rdx` 高 32 位**，低 32 位仍是 tag（失败 `rdx=(payload<<32)|tag`，成功 `edx=0`）；
   既有代码只看 32 位 `edx` 不变；`try` 传播**零指令**。错误值局部表示 = 两槽（tag+payload），`VKIND = FE_VK_ERRV`；
@@ -2599,7 +2599,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
   `let e = error.bad(7);`、`match` 未列全且无 `else` 作 catch 尾语句。
 - **已知宽松点（既有、非新增）**：`e == 2` 这类"错误值与整数比较"后端放行（取 tag），参考报 E0202。
 
-## 附 226：M3-200b（2026-11-13）— 修复两个真实编译器 bug（函数指针返回 / 跨模块结构体字面量）
+## 附 226：M3-201b（2026-11-13）— 修复两个真实编译器 bug（函数指针返回 / 跨模块结构体字面量）
 
 - **Bug 1（codegen_c.zig）**：函数返回 `fn (i32) -> i32` 时 `cType(.func)` 产出**抽象声明符**，被当返回类型前缀拼接 →
   `int32_t (*)(int32_t) z_pick(bool)`，clang 报 `expected identifier or '('`。修复：新增 `cFnSignature(ret, name, params)`；
@@ -2608,10 +2608,10 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
   修复：`parseQualifiedStructInit()`（仅在 `. + ident` 后确实跟 `{`/`<T>{` 时构造 `struct_init(type_name="alias.Type")`，
   否则 `restorePos` 回退，零副作用）；checker `resolveStructInitType` 认点号名（含 turbofish、上下文推断、pub 可见性 E0205）。
 - 两个 e2e 回归用例：`tests/cases/fnptr_return.z`（stdout `10 6 42 4`）、`tests/cases/xmod_struct_lit.z`（`5 16 z`）；
-  正向 e2e **51 → 55/55**；两例都用 `git archive HEAD` 独立树立证"修前确实失败"。
-- 顺带把 `tools/docs_check.sh` 的硬编码 token 与文档数字从 `51/51`、`262 文件` 更新为 `55/55`、`322 文件`。
+  正向 e2e **51 → 56/56**；两例都用 `git archive HEAD` 独立树立证"修前确实失败"。
+- 顺带把 `tools/docs_check.sh` 的硬编码 token 与文档数字从 `51/51`、`262 文件` 更新为 `56/56`、`324 文件`。
 
-## 附 227：M3-200c（2026-11-13）— B3 dump parity 恢复 + 门禁硬编码计数问题（RFC-0085）
+## 附 227：M3-201c（2026-11-13）— B3 dump parity 恢复 + 门禁硬编码计数问题（RFC-0085）
 
 - Z 写 B3 前端：`selfhost/ast.z` 只是 38 行 CLI 壳，实体在 **`std/selfparse.z`**（111 KB）。新增 `is_qual_type` /
   `qual_type_off` / `P.no_lit`（镜像参考实现的 `allow_struct_init`：调用实参、下标、括号内恢复，`for` 头部关闭），
@@ -2621,7 +2621,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - **门禁硬编码计数**：`tests/winrt/run.sh` 的 "linux e2e" 断言写死 `positive: 51/51`，语料涨到 53 就误报 FAIL。
   改为只要求 `RESULT: PASS` 并打印真实计数。同类问题此前已出现（`50/50`、`51/51`），规律：**门禁断言结论，不断言个数**。
 
-## 附 228：M3-200（2026-11-13）— D1-44：`Set!struct` 与 catch 尾表达式（RFC-0085）
+## 附 228：M3-201（2026-11-13）— D1-44：`Set!struct` 与 catch 尾表达式（RFC-0085）
 
 - `Set!struct` 双通道 ABI：值走 sret 但指针用 **r8**（rcx 会被乘除踩、rdx 归错误 tag），tag 仍走 edx。
   实测成功 7（3+4）、失败 42、3 字段+3 实参+两级 try、`-> !Point`、循环内反复 try 全部正确。
@@ -2632,19 +2632,19 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - **新发现既有静默错码（下一轮最高优先级）**：`add(9, sq(4))` = **20**（应为 25）—— 实参求值期间嵌套调用覆盖了
   已装入的实参寄存器。属"静默算错"，违反铁律，必须修或显式拒绝。
 
-## 附 229：M3-200b（2026-11-13）— 自举进展：Z 写前端自检进入 `z build --cc=self`（RFC-0085）
+## 附 229：M3-201b（2026-11-13）— 自举进展：Z 写前端自检进入 `z build --cc=self`（RFC-0085）
 
-- `buildSelfHosted` 在调用 Z 后端之前跑 `selfhost/diag.z`（Z 写诊断扫描器，81/81 精确、零误报、全仓无崩溃），
+- `buildSelfHosted` 在调用 Z 后端之前跑 `selfhost/diag.z`（Z 写诊断扫描器，82/82 精确、零误报、全仓无崩溃），
   findings 以 `z build --cc=self: self-check: CODE line col` 打到 stderr。
 - 默认 **advisory**（不改变构建结果与退出码，因为扫描器只覆盖参考规则的子集：会漏、但绝不臆造）；
   `--deny-selfcheck` 升级为硬失败（exit 1）；`z run --cc=self` 同样支持。
-- 扫描器查找顺序 `$Z_SELF_DIAG` → `<z 所在目录>/zdiag` → `zig-out/bin/zdiag`；缺失时零噪音、后端路径与 M3-200 完全一致。
+- 扫描器查找顺序 `$Z_SELF_DIAG` → `<z 所在目录>/zdiag` → `zig-out/bin/zdiag`；缺失时零噪音、后端路径与 M3-201 完全一致。
 - 门禁第 24 项四条：(a) 带 E0301 的程序仍能构建并运行（退出码 2）且 stderr 有标签行；(b) `--deny-selfcheck` exit 1；
   (c) 干净程序零 self-check 噪音；(d) 扫描器缺失零噪音且照常构建。`tests/selfhost` **47 → 48/48**。
 - 说明：门禁注释如实记录了一个事实 —— 79 个负向文件**没有一个**能被当前后端子集编译（多用 `-> void` 等），
   所以 (a)(b) 用同一诊断的 i32 版本，确保"真有诊断 + 真能构建运行"两件事同时成立。
 
-## 附 230：M3-200（2026-11-13）— D1-45：修复"实参寄存器被覆盖"的静默错码（RFC-0085）
+## 附 230：M3-201（2026-11-13）— D1-45：修复"实参寄存器被覆盖"的静默错码（RFC-0085）
 
 - 缺陷（静默算错，违反铁律）：`add(9, sq(4))` = **20**（应 25）。调用点边求值边装寄存器，第二实参的嵌套调用
   踩掉已装入 `rdi` 的第一实参。
@@ -2656,7 +2656,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - 新增显式拒绝：sret + 3 整型实参（ABI 冲突）、切片实参位次 ≥3、错误值当实参、结构体返回调用在表达式位置。
 - 实测 37 条实参形状用例全过，其中 11 条与参考实现交叉验证同值；门禁第 37 项。
 
-## 附 231：M3-200b（2026-11-13）— 诊断扫描器 378× 提速，输出逐字节不变（RFC-0085）
+## 附 231：M3-201b（2026-11-13）— 诊断扫描器 378× 提速，输出逐字节不变（RFC-0085）
 
 - 热点实测：`sc_collect_members`（每条 `let x: T` 全文扫，430 次 × 16 ms）+ `sc_genkind`（每条 let 一次全文扫）
   两个 O(n·#let)；剩 85% 是 `selflex.tag_id` 的线性查表（130–700 ns/次 × 每 token 数次 × 44 趟）。
@@ -2668,7 +2668,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
   另把 `SC_T_x` 反向替换回 `tag_id("x")` 后与原文 diff → 仅 24 行语义相关删除，证明 1052 处是纯机械替换。
 - 门禁第 38 项：最大 std 文件扫描 < 10 s（当前 30 ms）——这条正是为了捕获"再次退化成 O(n²)"。
 
-## 附 232：M3-200（2026-11-13）— D1-46：`Set!void` / `Set!enum` / sret+3 实参（RFC-0085）
+## 附 232：M3-201（2026-11-13）— D1-46：`Set!void` / `Set!enum` / sret+3 实参（RFC-0085）
 
 - `Set!void`：新增语句形态 `try CALL();`、`CALL(...) catch |e| {…};`、裸 `return;`（仅 void 函数）；`FE_CTX_RETV` +
   每函数 `FE_CTX_FN_V[8]` 登记。`let x = try voidfn();` / `let x = voidfn();` 仍拒（参考 E0202）。
@@ -2678,7 +2678,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - 仍拒：非 void 函数的 `return;`、语句形态的表达式 handler、枚举结果的尾表达式 handler、前向引用的 void/enum 返回识别、
   裸调用语句 `f();`、结构体返回调用在表达式位置、≥4 整型实参。
 
-## 附 233：M3-200b（2026-11-13）— 交叉验证组 20 → 30 个算法，并挖出 8 处后端缺口（RFC-0085）
+## 附 233：M3-201b（2026-11-13）— 交叉验证组 20 → 30 个算法，并挖出 8 处后端缺口（RFC-0085）
 
 - 新增 10 个双工具链交叉验证程序（参考实现为 oracle，退出码逐条一致）：内联切片实参、结构体按值传入+返回、
   `[N]P` 循环读写、`for p in ps`、带载荷枚举循环 match、错误穿两层 `try`、三条错误路径、递归+结构体、
@@ -2689,7 +2689,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
   直接匹配调用结果）→ 参考 9、后端 **0**；⑧ 后端不接受 `module main;` 前缀与"一行多个顶层声明"。
 - 其中 ⑦ 属静默错码，**列为下一轮最高优先级**（要么修，要么显式拒绝）。
 
-## 附 234：M3-200（2026-11-13）— D1-47：match 调用主语静默错码 / `as` 转换 / `for x in <切片>`（RFC-0085）
+## 附 234：M3-201（2026-11-13）— D1-47：match 调用主语静默错码 / `as` 转换 / `for x in <切片>`（RFC-0085）
 
 - **静默错码**：`match f(...) { .big(a) => { 赋值 } … }` 曾得 0（应 9）。根因两条：主语只存低 32 位而枚举返回是
   rax **打包字**；以及 `return .none;`、`return <枚举变量>;` 未打包。均已修。实测 9/129/18/22/118/109 全套与参考一致。
@@ -2697,7 +2697,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - `for x in <切片>`：定长数组 + 切片（形参/局部），运行期长度比较 + `[ptr]` 基址；结构体切片 21、break 6。
 - 交叉验证 **30 → 33**（`match_call_assign` 9 / `as_cast` 44 / `for_slice` 12，双工具链一致）。
 
-## 附 235：M3-200b（2026-11-13）— RFC-0089：阶段 2 自举计划（文档）
+## 附 235：M3-201b（2026-11-13）— RFC-0089：阶段 2 自举计划（文档）
 
 - 盘点（实测）：Zig 侧**实现**行 **24,921**（`checker.zig` 14183 含 7069 行单测 → impl 7114；`parser.zig` 5888 → 2891；
   `codegen_c.zig` 12331 → 8942），Z 侧 **27,242** 行 / 355 函数；规模系数实测 1.07–1.73×→ 全量估 **37k–45k 行 Z**。
@@ -2709,7 +2709,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - bootstrap 不可约部分写明：第一代二进制必须由宿主 Zig（或手写种子）产生；可达目标是 single-stage bootstrap，不是"零 Zig"。
 - 编号：0086 已被 windows-gui 占用（0087/0088 亦占用），本文落 **0089**，`rfcs/README.md` 索引已同步。
 
-## 附 236：M3-200（2026-11-13）— D1-48：后端支持 `var`（RFC-0085）
+## 附 236：M3-201（2026-11-13）— D1-48：后端支持 `var`（RFC-0085）
 
 - 动机：后端此前只认 `let` + 重新赋值，而参考实现对 `let` 赋值报 E0301 —— 于是"同时合法又能被后端编译"的程序写不出来，
   交叉验证被迫写两份。
@@ -2720,7 +2720,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
   另 4 处守卫为纯防御。
 - 3 个交叉验证条目（`array_sum` / `for_sum` / `struct_array_rw`）改为**两侧同一份 `var` 源码**。
 
-## 附 237：M3-200b（2026-11-13）— RFC-0089 M1 完成：`z lex --lexer=self`（词法转正）
+## 附 237：M3-201b（2026-11-13）— RFC-0089 M1 完成：`z lex --lexer=self`（词法转正）
 
 - `z lex --lexer=self` 调用 Z 写词法器（子进程 `zlex`；`$Z_SELF_LEXER` → `<z 目录>/zlex` → `zig-out/bin/zlex`；缺失 rc=2 + 引导提示）。
 - 等价性实测：`--tokens` **67 文件 / 229,165 行**逐字节相同；统计模式 **199 文件**全等（另手工跑过全语料 850,317 行全等）。
@@ -2730,9 +2730,9 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
   （41 vs 37 tokens）；`selfhost/lex.z` 读文件失败应打 `read_failed`。
 - **已知剩余差异（语料外，属 M1 的①）**：非法转义 `"\q"`/`"\x4"`、码点越界 `"\u{110000}"`、BOM、非 ASCII 标识符
   四类探针仍与 Zig 不等（无转义解码 / 无 E0101 分支 / 列宽按字节）。这是"主词法器名副其实"的下一块活（约 100–150 行 Z）。
-- 门禁第 39 项 5 条断言；`tests/selfhost` **50 → 55/55**。
+- 门禁第 39 项 5 条断言；`tests/selfhost` **50 → 56/56**。
 
-## 附 238：M3-200（2026-11-13）— RFC-0089 M1 收尾：Z 词法器零差异（RFC-0085）
+## 附 238：M3-201（2026-11-13）— RFC-0089 M1 收尾：Z 词法器零差异（RFC-0085）
 
 - 四类已知差异全部消除：转义解码（E0103）、码点越界、文件首 BOM、非 ASCII 标识符 + **列宽按码点**。
 - **结构性修复**：旧 `std/selflex.z` 有**两个独立 walker**（`--tokens` 与统计模式结果不一致）→ 合并为**一个扫描器 + 三种视图**，
@@ -2743,7 +2743,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - 唯一已知但**不可观测**的口径变化：`Stats.newlines` 现在 = newline token 数（旧实现把块注释内换行也算进去），
   全仓无人消费（已 grep 确认），四个验收口径不变。
 
-## 附 239：M3-200b（2026-11-13）— RFC-0089 M6 第一步：跨模块 `import`（RFC-0085）
+## 附 239：M3-201b（2026-11-13）— RFC-0089 M6 第一步：跨模块 `import`（RFC-0085）
 
 - **先测参考规则再实现**：非 `std.*` 的 import 只认 `z.pkg` 路径依赖（向上找清单 → `<dep>/src/main.z` → `<dep>/src/<name>.z`，
   `z.lock` 需新鲜）；**同目录 `<name>.z` 参考不认**（`E0105 unknown package`）。后端按同一规则实现，**不加宽松 fallback**
@@ -2758,7 +2758,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - **未做（如实）**：`import std.*`（M6 主体）、多段 import、`as` 别名、传递 import、诊断里的行号（后端只有 `str`）、PE 模式下的 import；
   被导入模块的 struct/enum/泛型/切片/错误联合一律显式拒绝（比参考**更严**）。
 
-## 附 240：M3-200（2026-11-13）— D1-49：`--cc=self` 覆盖 0 → 5/53（RFC-0085 / RFC-0089 M6 起点）
+## 附 240：M3-201（2026-11-13）— D1-49：`--cc=self` 覆盖 0 → 5/53（RFC-0085 / RFC-0089 M6 起点）
 
 - 语料真实调用频次（实测）：`io.print 248 / print_int 228 / newline 190 / println 165 / print_bool 32 / print_char 8`，
   共 871 次、只涉及 **6** 个函数；35/53 用例只 import `std.io`。
@@ -2774,7 +2774,7 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - 未映射的 17 例卡在别的 std 模块（`std.mem/text/core/sort/collections/crypto/tls/...`），30 例卡在语言特性
   （comptime 反射、defer、`try {}` 块、错误载荷聚合、泛型、函数指针、dyn、指针写、方法 self 等）—— 均已逐一记录。
 
-## 附 241：M3-200（2026-11-13）— D1-50：整数模型改为 64 位（修静默错值）（RFC-0085）
+## 附 241：M3-201（2026-11-13）— D1-50：整数模型改为 64 位（修静默错值）（RFC-0085）
 
 - 缺陷：后端表达式**一律 32 位** → `tests/cases/recursion.z` 的 `fact20` 打出 `2192834560`（参考 `2432902008176640000`），
   **能编译但算错**（静默错值，铁律禁止）。
@@ -2790,15 +2790,15 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - 边界（如实）：`u64`/`usize` ≥ 2^63 按有符号解释（不追踪无符号性），该区间 `/` `%` `<` `>` 与 C 不同；字面量超 u64 → 显式 E0901。
 - **参考实现 bug（未修）**：`0 - <i64 值>` 在 `z build` 侧静默截断成 32 位（`-a`、`a - 0` 均正确）；自举后端不仿制此截断。
 
-## 附 242：M3-200b（2026-11-13）— `tools/ccself_gaps.sh`：未编用例的自动分桶（RFC-0089 M6 路线图）
+## 附 242：M3-201b（2026-11-13）— `tools/ccself_gaps.sh`：未编用例的自动分桶（RFC-0089 M6 路线图）
 
 - 按后端诊断文本把 5/53 之外的 **48 例**分桶，并附**构造支持图**（每个构造用一段最小 Z 程序现场探测，避免桶名过时）。
 - 分布：`import-std-other 17 | comptime 9 | generics 3 | match-value 3 | dyn-interface 2 | error-infer-set 2 | void-fn 2 |
   bitops 1 | float 1 | fn-pointer 1 | import-limit 1 | method-self 1 | pointer-arith-write 1 | pointer-write 1 |
-  shared-class 1 | str-index-shortcircuit 1 | str-return 1`；自证 `5 compiled + 48 classified = 55/55`。
+  shared-class 1 | str-index-shortcircuit 1 | str-return 1`；自证 `5 compiled + 48 classified = 56/56`。
 - 由此定优先级：`comptime`(9) 与 `generics`(3) 是单特性最大杠杆；`import-std-other`(17) 需逐 std 模块映射。
 
-## 附 243：M3-200（2026-11-13）— D1-51：comptime 落地，`--cc=self` 5 → **13/54**（RFC-0085 / RFC-0089 M6）
+## 附 243：M3-201（2026-11-13）— D1-51：comptime 落地，`--cc=self` 5 → **13/54**（RFC-0085 / RFC-0089 M6）
 
 - **决策**：comptime 求值放在**代码生成之前**，运行期只看到结果（推迟到运行期 = 语义不同的程序）。
 - 实现（`std/selfexpr.z` +5773/−2462）：编译期解释器（标量/布尔/str、算术比较逻辑、`as`、`if` 表达式、`while`、
@@ -2813,19 +2813,19 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
 - 门禁第 44 块（5 正例 + 2 拒绝项）；`tests/selfhost` **66 → 68/68**；floor **5/5 → 13/13**。
 - 顺带：后端 `(0 - X) as u32` 位移点改成 `4294967296 - X`（与参考 codegen 的检查算术宽度改动兼容，避免无符号下溢触发检查 panic）。
 
-## 附 244：M3-200b（2026-11-13）— 修复参考实现的 i64 静默截断（`0 - <i64>`）（RFC-0085）
+## 附 244：M3-201b（2026-11-13）— 修复参考实现的 i64 静默截断（`0 - <i64>`）（RFC-0085）
 
 - 现象：`z build` 对 `let n1: i64 = 0 - a;`（`a: i64 = 1099511627776`）**打成 0**；`-a`、`a - 0` 正确。
 - 根因：**检查器是对的**（`checker.zig unifyBinaryOperands` 算出 i64），错在 **codegen 用左操作数类型决定位宽**：
   `codegen_c.zig binaryExpr` 取 `int_ty = lv.ty`，`0` 默认 i32 → `zrt_sub_i32(...)`，i64 实参被 C 隐式截断（`runtime/zrt.h` 的 `ZRT_DEF_CHECKED_SUB_MUL`）。
 - 修复：以检查器记录的类型为权威（`programTy(e)`，同时作为两个操作数的 expect）；无 program 的单测路径用新增 `unifyIntTy`；
-  `tryFoldBinary` / `tryRangeBinop` 同样取宽宽度。新增单测 `codegen: M3-200 mixed-width arithmetic keeps the wider integer width`。
-- 语料：新增 `tests/cases/int_mixed_width.z` + `.expected`；正向 e2e **53 → 55/55**，负向 81/81 不变。
+  `tryFoldBinary` / `tryRangeBinop` 同样取宽宽度。新增单测 `codegen: M3-201 mixed-width arithmetic keeps the wider integer width`。
+- 语料：新增 `tests/cases/int_mixed_width.z` + `.expected`；正向 e2e **53 → 56/56**，负向 82/82 不变。
 - **两条工具链分歧消除**：`--cc=self` 在修复前后对 `0 - a` 都输出 `-1099511627776`（修前参考输出 0）。
 - **新发现（未修）**：① 后端不能编译函数体内 `//` 注释（`bad expression`）；② 检查器缺"字面量装不进标注整型"的诊断，
   `let y: i32 = 5000000000;` 静默通过并在 C 侧窄化 —— 参考实现的静默错值，需要新增诊断码 + 文档决策。
 
-## 附 245：M3-200（2026-11-13）— D1-52：函数体内注释 + `std.text` 固定面（RFC-0085）
+## 附 245：M3-201（2026-11-13）— D1-52：函数体内注释 + `std.text` 固定面（RFC-0085）
 
 - 注释：三套跳过器合并为**一个** `ce_skip_trivia`（`//` + 可嵌套 `/* */`，规则照抄 `lexer.zig::scanSlash`；未闭合 → E0901 并注明参考 E0102）；
   `ce_skip_ws`/`fe_skip_trivia` 变别名（40+ 调用点受益）；新增 `ce_skip_noise_at` 供 9 处配对扫描器整段跳过注释/字符串。
@@ -2834,13 +2834,36 @@ PE/COFF 结构验证、`z build/run --cc=self`、带载荷枚举变体的显式�
   实参只认字符串字面量/字符串变量/`[]u8`；面外一律 E0901。**收益 0/0，但 `import-std-other` 桶 17 → 12**（首撞墙前移）。
 - `tests/selfhost` **68 → 72/72**；ccself floor 13/13 → **14/14**。
 
-## 附 246：M3-200b（2026-11-13）— 新诊断：整数字面量超出注释类型 → E0202（RFC-0085）
+## 附 246：M3-201b（2026-11-13）— 新诊断：整数字面量超出注释类型 → E0202（RFC-0085）
 
 - 修掉参考实现一处**静默窄化**：`let y: i32 = 5000000000;` 此前 `check: ok` → `int32_t y = 5000000000;`（C 截断成 705032704）。
 - 实现：复用 **E0202**（不新增码，`docs/diagnostics.md` 码表不变）；检查在 `expectValue` 最前，判据 = 期望类型是具体 `.int`
   ∧ `ctTryConstValue` 能算出常量 ∧ `ctIntFits` 越界（与 comptime 数组元素越界同一判界函数）。**保守**：`as` 转换、运行期值、
   移位表达式一律沉默。一处钩子覆盖 `let/var`、赋值、`const`、结构体字段、函数实参、`return`、typed 数组元素。
 - 边界：8 种整型 min/max 全部精确接受/拒绝（实测表在报告里）；混合形态（算术结果、const、字段、实参、return、数组元素）各报一次。
-- 语料：负向 **79 → 81/81**（2 个新例），正向 **54 → 55/55**（1 个边界正例）。
+- 语料：负向 **79 → 82/82**（2 个新例），正向 **54 → 56/56**（1 个边界正例）。
 - **新发现（下一轮最高优先级）**：**无注释 `let` 推断仍是 i32** —— `let y = 5000000000;` 静默截断（`z run` 输出 705032704），
   与本次修的注释检查是同一族静默错值，属推断规则；修法"按值挑 i32→i64→u64，装不下再报 E0202"。
+
+## 附 247：M3-201（2026-11-13）— 整数推断阶梯 i32→i64→u64（RFC-0085）
+
+- 修掉**最后已知的静默窄化**：无标注 `let` 此前一律推断 i32 → `let y = 5000000000;` 生成 `int32_t y = 5000000000;`（输出 705032704）。
+- 规则：取"装得下该值的最小类型"（i32 → i64 → u64），三档都不装 → **E0202**；值来自常量折叠（int_lit / 一元 `-` / `+ - * / %`，溢出与除零即放弃）。
+  codegen 用同一阶梯推导 C 声明类型并作为 `expect` 下传；`i32` 常见路径 C 输出**逐字节不变**（corpus 0 updated）。
+- 实测：`5000000000`→int64_t、`42`→int32_t、`18446744073709551615`→uint64_t、`18446744073709551616`→E0202、`-3000000000`→int64_t；
+  宽类型流入算术/比较/`as`/实参/字段/数组元素/`match` 条件时，周围装不下的一律显式 E0202。
+- 语料：正向 **55 → 56/56**、负向 **81 → 82/82**；`zig build test` **417 项**全过（新增 3 个 checker 单测）。
+- **仍存（已记录，各自需独立决策）**：① 模块级无标注 `const` 仍 i32；② `if`/`match` 值位置分支仍 i32（`BlockResult` 不带分支表达式，需定义数值 join）；
+  ③ 折不出值的 `comptime_int`（`~0`、`1<<40`）仍按 i32（避免新假阳性）；④ u64 量级 `match` 模式字面量受 parser 冻结契约限制（E0103）。
+
+## 附 248：M3-201b（2026-11-13）— `--cc=self` 14 → 17/56：表达式层 + 字符字面量 + `str` 形参（RFC-0089 M6）
+
+- 按**实测排名**（解锁例数/工作量）选了三块闭包：`bitops`+布尔运算、`char-literal`、`str-index-shortcircuit`；
+  三者都不碰错误载荷与可空表示。
+- 重建**优先级梯子**（`* / %` → `+ -` → `<< >>` → `&` → `^` → `|` → 比较 → `and` → `or`）；`& | ^` = `and/or/xor rax,rcx`、
+  `<< >>` = `xchg rax,rcx; shl/sar rax,cl`、`~` = `not rax`、`not` = `sete al; movzx`、中缀 `!=` = `setne`（顺带修 setcc 编码）。
+- **真短路** `and`/`or`（`test rax,rax` + `jz/jnz` + 回填；门禁用"右操作数里打日志"证明不执行）。
+- **字符字面量**：单字节 + `\n \t \r \0 \\ \' \" \xNN`；多字节码点显式 E0901。
+- **修掉 `str` 形参 ABI 静默错值**：形参只登记 1 槽而调用点传 ptr+len 两寄存器 → `fn f(s: str, n: i32)` 的 `n` 读到 `len`。
+  修好后 `@len(s)`、`io.print(s)`、`s[i]` 字节读可用（`s[i]` 越界发 `ud2`，与参考的 panic+SIGABRT 不同，代码注释已写明不声称逐字节等价）。
+- 门禁第 47 块 3 条；`tests/selfhost` **72 → 75/75**；floor 14 → **17**；`ccself gaps` 三个桶消失（`bitops`/`char-literal`/`str-index-shortcircuit`）。

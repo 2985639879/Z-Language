@@ -228,6 +228,16 @@ fn isizeTy() Ty {
     return Ty{ .int = .{ .bits = 64, .signed = true, .alias = "ptrdiff_t" } };
 }
 
+/// Unannotated integer inference ladder (mirrors `checker.inferIntBinding`):
+/// the smallest integer type that holds `v` — `int32_t`, else `int64_t`, else
+/// `uint64_t`; `null` when nothing fits (the checker reports E0202 first).
+fn intInferTy(v: i128) ?Ty {
+    if (v >= std.math.minInt(i32) and v <= std.math.maxInt(i32)) return i32Ty();
+    if (v >= std.math.minInt(i64) and v <= std.math.maxInt(i64)) return Ty{ .int = .{ .bits = 64, .signed = true } };
+    if (v >= 0 and v <= std.math.maxInt(u64)) return Ty{ .int = .{ .bits = 64, .signed = false } };
+    return null;
+}
+
 // ---------------------------------------------------------------------------
 // Semantic table entries
 // ---------------------------------------------------------------------------
@@ -1140,6 +1150,18 @@ const Self = struct {
         };
     }
 
+    /// True when the checker recorded `comptime_int` for this expression (an
+    /// all-literal expression it did not unify to a concrete integer type).
+    fn programTyIsComptimeInt(self: *Self, e: *const ast.Expr) bool {
+        const p = self.program orelse return false;
+        const id = p.typeOf(e);
+        if (id == types.unknown_type) return false;
+        return switch (p.types.get(id)) {
+            .comptime_int => true,
+            else => false,
+        };
+    }
+
     fn programTy(self: *Self, e: *const ast.Expr) ?Ty {
         const p = self.program orelse return null;
         const id = p.typeOf(e);
@@ -1915,6 +1937,75 @@ const Self = struct {
             },
             else => null,
         };
+    }
+
+    /// Fold an integer-literal expression (`int_lit`, unary `-`, `+ - * / %`)
+    /// to its value, with the same shapes and the same overflow/div-by-zero
+    /// give-ups as `checker.ctTryConstValue`. Used only to re-derive the
+    /// unannotated-`let` inference ladder, so codegen declares the same type
+    /// the checker inferred.
+    fn inferFoldInt(self: *Self, e: *const ast.Expr) ?i128 {
+        switch (e.*) {
+            .int_lit => |x| {
+                const cleaned = self.stripUnderscores(x.text) catch return null;
+                return std.fmt.parseInt(i128, cleaned, 0) catch null;
+            },
+            .unary => |u| {
+                if (u.op != .neg) return null;
+                const v = self.inferFoldInt(u.operand) orelse return null;
+                if (v == std.math.minInt(i128)) return null;
+                return -v;
+            },
+            .binary => |x| {
+                const a = self.inferFoldInt(x.lhs) orelse return null;
+                const b = self.inferFoldInt(x.rhs) orelse return null;
+                switch (x.op) {
+                    .add => {
+                        const o = @addWithOverflow(a, b);
+                        return if (o[1] != 0) null else o[0];
+                    },
+                    .sub => {
+                        const o = @subWithOverflow(a, b);
+                        return if (o[1] != 0) null else o[0];
+                    },
+                    .mul => {
+                        const o = @mulWithOverflow(a, b);
+                        return if (o[1] != 0) null else o[0];
+                    },
+                    .div => {
+                        if (b == 0) return null;
+                        return @divTrunc(a, b);
+                    },
+                    .mod => {
+                        if (b == 0) return null;
+                        return @rem(a, b);
+                    },
+                    else => return null,
+                }
+            },
+            // A statements-free block is its tail (`let x = { 5000000000 };`).
+            .block => |b| {
+                if (b.stmts.len != 0) return null;
+                const tail = b.tail orelse return null;
+                return self.inferFoldInt(tail);
+            },
+            .unsafe_block => |x| {
+                if (x.block.stmts.len != 0) return null;
+                const tail = x.block.tail orelse return null;
+                return self.inferFoldInt(tail);
+            },
+            else => return null,
+        }
+    }
+
+    /// The declared/C type of an unannotated `let` whose initializer the checker
+    /// typed `comptime_int` (i.e. exactly the bindings whose type came from the
+    /// inference ladder). `null` when nothing is known or nothing fits, leaving
+    /// the historical behaviour (the literal's own default) in place.
+    fn inferInitIntTy(self: *Self, init_e: *const ast.Expr) ?Ty {
+        if (!self.programTyIsComptimeInt(init_e)) return null;
+        const v = self.inferFoldInt(init_e) orelse return null;
+        return intInferTy(v);
     }
 
     fn lenBaseOf(self: *Self, e: *const ast.Expr) ?[]const u8 {
@@ -4862,7 +4953,7 @@ const Self = struct {
                 return self.callExpr(buf, e, x.callee, x.args);
             },
             .unary => |x| return self.unaryExpr(buf, x.op, x.operand, expect),
-            .binary => |x| return self.binaryExpr(buf, e, x.op, x.lhs, x.rhs),
+            .binary => |x| return self.binaryExpr(buf, e, x.op, x.lhs, x.rhs, expect),
             .struct_init => |x| return self.structInit(buf, e, expect, x.type_name, x.fields),
             .array_lit => |x| return self.arrayLit(buf, e, x.ty, x.elems),
             .enum_lit => |x| return self.enumLit(buf, e, x.name, x.payload, expect),
@@ -5550,7 +5641,7 @@ const Self = struct {
         };
     }
 
-    fn binaryExpr(self: *Self, buf: *Buf, e: *const ast.Expr, op: ast.BinaryOp, lhs: *const ast.Expr, rhs: *const ast.Expr) !Val {
+    fn binaryExpr(self: *Self, buf: *Buf, e: *const ast.Expr, op: ast.BinaryOp, lhs: *const ast.Expr, rhs: *const ast.Expr, expect: ?Ty) !Val {
         if (op == .and_ or op == .or_) {
             const lv = try self.expr(buf, lhs, Ty.bool_);
             // M3-132: the RHS is emitted into its own `if (...) { ... }` block, and that block may
@@ -5588,7 +5679,15 @@ const Self = struct {
         // helper's `int32_t` parameters truncated the 64-bit operand, so
         // `0 - 1099511627776` printed 0 while `-a` printed the right number.
         const declared = self.programTy(e);
-        const want: ?Ty = if (declared) |d| (if (isIntLike(d)) d else null) else null;
+        var want: ?Ty = if (declared) |d| (if (isIntLike(d)) d else null) else null;
+        if (self.programTyIsComptimeInt(e)) {
+            // The checker left this node at `comptime_int`: every operand is a
+            // literal, so the width comes from the context instead. The
+            // unannotated-`let` inference ladder hands one down
+            // (`let b = 3000000000 + 0;` is i64); without one the historical
+            // `i32` default stands.
+            want = if (expect) |x| (if (isIntLike(x)) x else null) else null;
+        }
         const lv = try self.expr(buf, lhs, want);
         const rv = try self.expr(buf, rhs, want orelse (if (isUnknown(lv.ty)) null else lv.ty));
         // §8.4.3.2: constant folding removes checked-arith calls at compile time.
@@ -7120,10 +7219,22 @@ const Self = struct {
                 }
                 const raw_local = raw_ty != null and self.arrayLocalCanBeRaw(s, x.name, raw_ty);
                 if (raw_local) ty = raw_ty.?;
+                // M3: an unannotated integer binding was inferred as the
+                // smallest type holding its value (i32/i64/u64). Declare the
+                // initializer with that type so C never narrows it; the `i32`
+                // case keeps the old "no expectation" path unchanged.
+                var infer_expect: ?Ty = null;
+                if (declared_ty == null and raw_ty == null) {
+                    if (x.init) |init_e| {
+                        if (self.inferInitIntTy(init_e)) |it| {
+                            if (!(it == .int and it.int.bits == 32 and it.int.signed)) infer_expect = it;
+                        }
+                    }
+                }
                 var initv: ?Val = null;
                 if (x.init) |init_e| {
                     if (raw_local and (init_e.* == .array_lit or init_e.* == .comptime_block)) self.raw_array_init = true;
-                    initv = try self.expr(buf, init_e, declared_ty orelse raw_ty);
+                    initv = try self.expr(buf, init_e, declared_ty orelse raw_ty orelse infer_expect);
                     self.raw_array_init = false;
                     if (isUnknown(ty)) ty = initv.?.ty;
                 }

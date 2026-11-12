@@ -1,0 +1,103 @@
+module main;
+
+import std.io;
+
+// 无类型标注的整数推断阶梯：装得下就取最小类型 —— i32，否则 i64，否则 u64。
+// 装不进 u64 的值必须报 E0202（见 tests/negative/E0202_int_infer_overflow.z）。
+// 本用例同时证明推断出的宽类型能正确流入后续代码：算术、比较、`as` 转换、
+// 函数实参（对照声明的形参类型）、结构体字段、数组元素、match/if 条件。
+
+struct Wide {
+    n: i64
+}
+
+fn take_i64(v: i64) -> i64 {
+    return v;
+}
+
+fn line(name: str, v: i64) -> void {
+    io.print(name);
+    io.print_int(v);
+    io.newline();
+}
+
+fn main() -> !void {
+    // 阶梯最低档：常见路径仍然是 i32。
+    let small = 42;
+    line("small=", small as i64);
+
+    // 超过 i32 上界 → i64。
+    let mid = 5000000000;
+    line("mid=", mid as i64);
+
+    // 负数：-5 仍 i32；-3000000000 超出 i32 下界 → i64。
+    let neg_small = -5;
+    line("neg_small=", neg_small as i64);
+    let neg_mid = -3000000000;
+    line("neg_mid=", neg_mid as i64);
+
+    // 阶梯边界：i32 上界本身仍是 i32，上界 +1 落到 i64。
+    let i32_max = 2147483647;
+    line("i32_max=", i32_max as i64);
+    let over_i32 = 2147483648;
+    line("over_i32=", over_i32);
+
+    // 阶梯上端：i64 上界 → i64，u64 上界 → u64。
+    let i64_max = 9223372036854775807;
+    line("i64_max=", i64_max);
+    let u64_max = 18446744073709551615;
+    io.print("u64_max=");
+    io.print_uint(u64_max);
+    io.newline();
+
+    // 算术：推断出的 i64 与另一个 i64 变量（类型必须一致，不能退回 i32）。
+    let addend: i64 = 1000000;
+    let sum = mid + addend;
+    line("sum=", sum);
+    // 算术：推断出的 i32 与 i32 变量（常见路径）。
+    let base: i32 = 7;
+    let small_sum = small + base;
+    line("small_sum=", small_sum as i64);
+
+    // 比较：i64 对字面量，u64 对字面量，负数分支条件。
+    io.print("cmp_mid=");
+    io.print_bool(mid > 4999999999);
+    io.newline();
+    io.print("cmp_u64=");
+    io.print_bool(u64_max > 9223372036854775807);
+    io.newline();
+    if (neg_mid < 0) {
+        io.print("cmp_neg=lt");
+    } else {
+        io.print("cmp_neg=ge");
+    }
+    io.newline();
+
+    // `as` 转换：宽化无损，窄化是用户显式意图。
+    line("cast_widen=", small as i64);
+    line("cast_narrow=", (mid as i32) as i64);
+
+    // 函数实参对照声明的形参类型（i64 形参接受 i64 实参）。
+    line("arg_i64=", take_i64(mid));
+
+    // 结构体字段（i64 字段接受 i64 值）。
+    let w = Wide { n: mid };
+    line("field=", w.n);
+
+    // 数组元素（i64 元素接受 i64 值）。
+    let arr = [2]i64{ mid, neg_mid };
+    line("arr0=", arr[0]);
+    line("arr1=", arr[1]);
+
+    // match 字面量模式必须与推断出的 i64 一致。
+    io.print("match=");
+    match mid {
+        5000000000 => {
+            io.print("hit");
+        }
+        else => {
+            io.print("miss");
+        }
+    }
+    io.newline();
+}

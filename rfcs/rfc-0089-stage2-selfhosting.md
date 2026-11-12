@@ -20,7 +20,7 @@
 | Z 侧四个库与 CLI 行数、函数个数 | `wc -l std/selflex.z std/selfparse.z std/selfcheck.z std/selfexpr.z std/selfelf.z std/selfpe.z`；`grep -c '^fn '` |
 | 语料规模 | `ls std/*.z std/algorithms/*.z examples/*.z tests/cases/*.z tests/negative/*.z \| wc -l` → 199；去掉 `tests/negative` → 120；`examples/*.z tests/cases/*.z` → 62 |
 | 自举门禁全部判据 | `bash tests/selfhost/run.sh` → `selfhost tests: 50 passed, 0 failed` |
-| 端到端 | `bash tests/run.sh` → `positive: 53/53 passed`、`negative: 81/81 passed`、`z test std: 58 passed`、`RESULT: PASS` |
+| 端到端 | `bash tests/run.sh` → `positive: 53/53 passed`、`negative: 82/82 passed`、`z test std: 58 passed`、`RESULT: PASS` |
 | 单测 | `zig build test` → exit 0；19 段 `All N tests passed`，求和 1795（`build.zig` 的 `test_modules` 18 个模块 + IDE 1 个） |
 | 格式化 / lint / 文档门禁 | `bash tools/fmt_check.sh` → `OK (315 files, ...)`；`bash tools/lint_gate.sh` → `files=67 errors=0 warnings=67`；`bash tools/docs_check.sh` → `RESULT: PASS` |
 | Z 后端对真实程序的覆盖率 | `for f in tests/cases/*.z; do ./zig-out/bin/z build --cc=self "$f" -o /tmp/x.bin; done` → **0/53** |
@@ -107,7 +107,7 @@ main.zig       total=1586   impl=1570  tests_loc=16    tests=2
 | #5 | UTF-8 列宽按码点 | 强 | — |
 | #7 | 120 个文件声明级 dump 逐字节相同 | 强（文本级） | dump 相等 ≠ AST 相等（dump 丢掉了不存在于 dump 的信息） |
 | #9 | 语句/表达式 dump **57/62** 相同（5 个参考实现怪癖） | 中 | 5 个文件仍未对齐；且仍是文本级 |
-| #10 + #34 | 79 个负向用例诊断 **81/81 逐例精确**、正例与 `std/` 零误报 | 强（多重集全等） | 只对**已经写进规则**的 30 个码成立；无类型/借用/单态化判定 |
+| #10 + #34 | 79 个负向用例诊断 **82/82 逐例精确**、正例与 `std/` 零误报 | 强（多重集全等） | 只对**已经写进规则**的 30 个码成立；无类型/借用/单态化判定 |
 | #10/#30/#38 | 扫描器全仓 `.z` 不崩、最大文件 31ms | 强（健壮性） | — |
 | #15 | 与参考实现在 **30 个算法**上结果一致 | 强（行为级） | 全是后端**子集内**的程序（见 §3.1） |
 | #17/#19/#20 | 3 组 stdout 逐字节（FizzBuzz / 数字输出 / 集成程序）；#21 PE 结构验证 | 强/中 | — |
@@ -283,7 +283,7 @@ RFC-0085 §2 的"~6k + ~20k + 8–12k + 15k+"量级与此一致，但本节的�
   - 120 个文件、842,411 行 token 流全等；
   - 5 个边界构造全等；
   - 词法负向用例（`tests/negative` 中 E01xx 的例）`code/line/col` 全等；
-  - `bash tests/run.sh` 仍 53/53 + 81/81。
+  - `bash tests/run.sh` 仍 53/53 + 82/82。
 - 主要风险：43 处 emit 的码位判定若有一处不同，负向用例的诊断行会整体偏移；
   转义解码的 UTF-8 边界（`\u{1F600}`）在 Z 里没有现成字符串构造工具。
 - 预估：200–400 行 Z + 一个 flag。
@@ -321,13 +321,13 @@ RFC-0085 §2 的"~6k + ~20k + 8–12k + 15k+"量级与此一致，但本节的�
 - **M3c 逐函数错误集摘要 + 传播不动点**：吃 `E0606_error_set_propagation`。
 - 门禁（今天失败）：`./zig-out/bin/z check --checker=self tests/negative/*.z`
   → 今天报 `z check: unknown option '--checker=self'`（rc=2）；也没有任何
-  "Z 检查器独立判定"的入口（现在的 81/81 是
+  "Z 检查器独立判定"的入口（现在的 82/82 是
   `selfhost/diag.z` 的**扫描器**在报，扫描器的输出被当作判据）。通过标准：
-  - `--checker=self` 在 79 例上 `code/line/col` 多重集全等（81/81）；
+  - `--checker=self` 在 79 例上 `code/line/col` 多重集全等（82/82）；
   - 在 53 个正例 + 全 `std/` 上零诊断（当前扫描器已做到零误报，不许退化）；
   - 扫描器路径保留为 advisory 自检（`--deny-selfcheck` 语义不变）。
 - 主要风险：M3a 需要 M2 的 AST（否则签名表还得靠正则）；M3b 的求值器必须**不**让
-  现有 81/81 的判定顺序变化（同一文件可能同时命中多条规则，行/列必须一致）。
+  现有 82/82 的判定顺序变化（同一文件可能同时命中多条规则，行/列必须一致）。
 
 ### M4：检查器主体（类型模型 + 借用状态机 + 单态化）——**一个大里程碑装不下**
 
@@ -462,7 +462,7 @@ Windows 侧的 stage-2 不在本 RFC 的门禁内（见 §7）。
 |---|---|---|
 | M1 | `./zig-out/bin/z lex --lexer=self --tokens <files>` + `tests/selfhost/lexer_primary.sh` | 199 文件统计全等、120 文件 token 流全等、5 边界全等、E01xx 例 `code/line/col` 全等 |
 | M2 | `./zig-out/bin/z ast --parser=self [--stmts] <files>`、`z ast --emit-ast=json` | 62/62 `--stmts` 全等、120/120 声明级全等、AST JSON 全等 |
-| M3 | `./zig-out/bin/z check --checker=self tests/negative/*.z` | 81/81 多重集全等 + 正例零误报 |
+| M3 | `./zig-out/bin/z check --checker=self tests/negative/*.z` | 82/82 多重集全等 + 正例零误报 |
 | M4 | `z check --checker=self --dump-program <files>` | 53 正例的 `types.Program` 摘要逐字段相同；E03xx/E05xx/E0510 负例全等 |
 | M5 | `./zig-out/bin/zd {check,build} ...` | 与 `z` 的 stdout/stderr/`--emit-c` 逐字节相同 |
 | M6 | `z build --cc=self tests/cases/*.z`、`z build --cc=self selfhost/calc.z` | 53/53（含显式排除清单）、0/6 → 6/6 |
@@ -472,10 +472,10 @@ Windows 侧的 stage-2 不在本 RFC 的门禁内（见 §7）。
 
 | 指标 | 今天的值 | 命令 |
 |---|---|---|
-| 负向诊断精确性 | **81/81 exact**，正例/`std/` 零误报 | `bash tests/selfhost/run.sh`（#10 地板 + #34 逐例精确） |
+| 负向诊断精确性 | **82/82 exact**，正例/`std/` 零误报 | `bash tests/selfhost/run.sh`（#10 地板 + #34 逐例精确） |
 | 后端交叉验证 | **30 个算法**与参考实现结果一致 | 同上（#15） |
 | 自举门禁总数 | **50 passed, 0 failed** | 同上 |
-| 端到端 | **53/53 + 81/81**，`z test std` 58 模块 | `bash tests/run.sh` |
+| 端到端 | **53/53 + 82/82**，`z test std` 58 模块 | `bash tests/run.sh` |
 | 单测 | `zig build test` exit 0（19 个 test binary、求和 1795） | `zig build test` |
 | 格式化 | **315 文件** canonical + idempotent + parseable | `bash tools/fmt_check.sh` |
 | lint | `files=67 errors=0 warnings=67`（errors 必须为 0） | `bash tools/lint_gate.sh` |
