@@ -1,0 +1,15 @@
+module main;
+
+// 参考实现版：结构体 + 函数混合（40 + 2 = 42 与两次 bump 累加），用于与 Z 后端交叉验证。
+struct S {
+    v: i32
+}
+
+fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+fn main() -> i32 {
+    var p: S = S { v: 40 };
+    return add(p.v, 2);
+}

@@ -30,7 +30,7 @@ sh tests/run.sh                     # 50 正例 + 76 负例
 bash tests/selfhost/run.sh          # 26 项：A/B1/B2/B3/C/D1 全部判据
 bash tests/winrt/run.sh             # Windows 运行时 6 项
 bash tests/wingui/run.sh            # Win32 GUI 7 项
-bash tools/fmt_check.sh             # 格式化 284 文件
+bash tools/fmt_check.sh             # 格式化 285 文件
 bash tools/lint_gate.sh             # lint 65 文件
 bash tools/docs_check.sh            # 文档一致性
 ```
