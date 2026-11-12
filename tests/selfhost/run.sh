@@ -398,6 +398,8 @@ struct S { a: i32 } let p = S { a: 0 }; let i = 0; while (i < 5) { if (i > 2) { 
 fn main() -> i32 { return 7; }|7
 fn f() -> i32 { return 42; } fn main() -> i32 { return f(); }|42
 fn add(a: i32, b: i32) -> i32 { return a + b; } fn main() -> i32 { return add(3, 4); }|7
+fn max2(a: i32, b: i32) -> i32 { if (a > b) { return a; } return b; } fn main() -> i32 { return max2(3, 9); }|9
+fn fib(n: i32) -> i32 { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); } fn main() -> i32 { return fib(7); }|13
 FLOWS
     if [ -z "$wfail" ]; then
         ok "control flow (while/assignment/comparison): $wcount programs evaluate correctly"
@@ -435,6 +437,7 @@ struct_acc|struct Acc { sum: i32 } let a = Acc { sum: 0 }; let i = 0; while (i <
 struct_if|struct Box2 { v: i32 } let b = Box2 { v: 9 }; if (b.v > 5) { b.v = b.v - 5; } else { b.v = b.v + 1; } return b.v;
 struct_nested|struct Acc { s: i32 } let a = Acc { s: 0 }; let i = 0; while (i < 3) { let j = 0; while (j < 2) { a.s = a.s + 1; j = j + 1; } i = i + 1; } return a.s;
 fn_calls|fn sq(x: i32) -> i32 { return x * x; } fn sum2(a: i32, b: i32) -> i32 { return sq(a) + sq(b); } fn main() -> i32 { return sum2(3, 4); }
+fn_fib|fn fib(n: i32) -> i32 { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); } fn main() -> i32 { return fib(10); }
 ALGOS
     if [ -z "$afail" ]; then
         ok "Z backend agrees with the reference compiler on $acount algorithm programs"

@@ -2789,11 +2789,13 @@ pub fn compile_fn_exit(out_path: str, src: str) -> usize {
         // 函数体
         var done = fe1();
         let pdone = (&mut done[0]) as *mut usize;
+        var rj = fe64();
+        var nrj: usize = 0;
         c = fe_block(code, c, src, &mut pos, &mut err, (&mut sym_off[0]) as *mut usize, (&mut sym_len
             [0]) as *mut usize, &mut nsym, (&mut f_off[0]) as *mut usize, (&mut f_len[0]) as *mut usize, (
             &mut f_start[0]) as *mut usize, (&mut f_nparams[0]) as *mut usize, nf, (&mut call_site[0])
             as *mut usize, (&mut call_to_off[0]) as *mut usize, (&mut call_to_len[0]) as *mut usize,
-            &mut ncall, 0, pdone);
+            &mut ncall, 0, pdone, (&mut rj[0]) as *mut usize, &mut nrj);
         if (err) {
             break;
         }
@@ -2801,11 +2803,23 @@ pub fn compile_fn_exit(out_path: str, src: str) -> usize {
         if (ce_peek(src, pos) == 125) {
             pos += 1;
         }
-        // 若函数体没有 return（理论上不该发生），补 eax=0 + 尾声
-        if (*(pdone) == 0) {
+        // 若函数体没有 return，补 eax=0
+        if (nrj == 0) {
             *(code + c) = 0xb8;
             put32le(code, c + 1, 0);
             c += 5;
+        }
+        // 统一尾声：leave; ret，并回填所有 return 跳转
+        let epi = c;
+        * (code + c) = 0xc9;
+        c += 1;
+        * (code + c) = 0xc3;
+        c += 1;
+        var rji: usize = 0;
+        while (rji < nrj) {
+            let site = *((&mut rj[0]) as *mut usize + rji);
+            put32le(code, site + 1, ((epi as i64) - ((site + 5) as i64)) as u32);
+            rji += 1;
         }
     }
     if (err or not found_main) {
@@ -2953,7 +2967,7 @@ fn fe_sym_find(so: *mut usize, sl: *mut usize, ns: usize, src: str, off: usize, 
 fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, depth:
-    usize, done: *mut usize) -> usize {
+    usize, done: *mut usize, rj: *mut usize, nrj: *mut usize) -> usize {
     var c = c0;
     if (depth > 8) {
         *err = true;
@@ -2978,13 +2992,17 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             if (ce_peek(src, *pos) == 59) {
                 *pos += 1;
             }
-            // 尾声：leave; ret
-            * (code + c) = 0xc9;
-            c += 1;
-            * (code + c) = 0xc3;
-            c += 1;
-            * done = 1;
-            return c;
+            // 跳到**统一尾声**（占位，稍后回填）——支持多个 return 与递归
+            if (*nrj >= 64) {
+                *err = true;
+                return c;
+            }
+            * (rj + *nrj) = c;
+            * nrj += 1;
+            * (code + c) = 0xe9;
+            put32le(code, c + 1, 0);
+            c += 5;
+            continue;
         }
         if (kw_at(src, *pos, "while")) {
             *pos += 5;
@@ -3022,7 +3040,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             }
             * pos += 1;
             c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
-                cto, ctl, nc, depth + 1, done);
+                cto, ctl, nc, depth + 1, done, rj, nrj);
             if (*err) {
                 return c;
             }
@@ -3069,7 +3087,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             }
             * pos += 1;
             c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
-                cto, ctl, nc, depth + 1, done);
+                cto, ctl, nc, depth + 1, done, rj, nrj);
             if (*err) {
                 return c;
             }
@@ -3091,7 +3109,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 }
                 * pos += 1;
                 c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
-                    cs, cto, ctl, nc, depth + 1, done);
+                    cs, cto, ctl, nc, depth + 1, done, rj, nrj);
                 if (*err) {
                     return c;
                 }
@@ -3212,7 +3230,7 @@ fn fe_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, 
             * (code + left) = 0x59;
             left += 1;
             * (code + left) = 0x39;
-            * (code + (left + 1)) = 0xc8; // cmp eax, ecx  → 左-右 需 ecx-eax
+            * (code + (left + 1)) = 0xc1; // cmp ecx, eax → 左 - 右
             left += 2;
             // 用 setcc 简化：setl/dl 等 → 直接生成 0/1
             * (code + left) = 0x0f;
