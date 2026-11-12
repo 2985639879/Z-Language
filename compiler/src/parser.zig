@@ -2233,7 +2233,42 @@ const Parser = struct {
         if (self.allow_struct_init and self.at(.l_brace) and self.looksLikeStructInit()) {
             return self.parseStructInit(spanOf(t), name, &.{});
         }
+        // `alias.Type { ... }` — struct literal whose type lives in another
+        // module (RFC-0008 imports). Restricted by `allow_struct_init`, exactly
+        // like the unqualified form above.
+        if (self.allow_struct_init and self.at(.dot)) {
+            if (try self.parseQualifiedStructInit(name, spanOf(t))) |lit| return lit;
+        }
         return self.mkExpr(.{ .ident = .{ .name = name, .span = spanOf(t) } });
+    }
+
+    /// Try `alias.Type { ... }` / `alias.Type<T> { ... }`, with the `.` right
+    /// after the just-consumed module alias current.
+    ///
+    /// Returns null and rewinds when this is not a struct literal (an ordinary
+    /// `alias.member` field access), so the caller builds the plain ident and
+    /// `parsePostfix` handles the `.` as usual.
+    fn parseQualifiedStructInit(self: *Parser, alias: []const u8, start: diag.Span) ParseError!?*ast.Expr {
+        if (self.peekRaw(1).tag != .ident) return null;
+        const cp = self.checkpoint();
+        self.bump(); // '.'
+        const type_part = self.advance().text;
+        if (self.at(.l_brace) and self.looksLikeStructInit()) {
+            const dotted = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ alias, type_part });
+            return try self.parseStructInit(start, dotted, &.{});
+        }
+        if (self.at(.lt) and self.turbofishKind() == .init) {
+            const type_args = self.parseTypeArgs() catch {
+                self.restorePos(cp);
+                return null;
+            };
+            if (self.at(.l_brace) and self.looksLikeStructInit()) {
+                const dotted = try std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ alias, type_part });
+                return try self.parseStructInit(start, dotted, type_args);
+            }
+        }
+        self.restorePos(cp);
+        return null;
     }
 
     /// `{` is already current. Distinguish `Type { field: ... }` from a block.

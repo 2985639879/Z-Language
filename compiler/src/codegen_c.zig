@@ -829,6 +829,26 @@ const Self = struct {
         };
     }
 
+    /// Full C function signature: `Ret name(params)`.
+    ///
+    /// A function type's C spelling (`cType`) is an *abstract* declarator —
+    /// `int32_t (*)(int32_t)` — which has no identifier slot. Emitting it in
+    /// return position yields `int32_t (*)(int32_t) z_pick(bool)` and the C
+    /// compiler rejects it ("expected identifier or '('"). The named
+    /// declarator must therefore wrap the whole signature:
+    /// `int32_t (*z_pick(bool))(int32_t)`.
+    fn cFnSignature(self: *Self, ret: Ty, c_name: []const u8, params: []const u8) anyerror![]const u8 {
+        return switch (ret) {
+            .func => |f| self.fmt("{s} (*{s}({s}))({s})", .{
+                try self.cType(f.ret.*),
+                c_name,
+                params,
+                try self.cParamTypes(f.params),
+            }),
+            else => self.fmt("{s} {s}({s})", .{ try self.cType(ret), c_name, params }),
+        };
+    }
+
     fn addUnit(self: *Self, name: []const u8, code: []const u8) !void {
         try self.units.append(code);
         try self.unit_names.put(try self.alloc.dupe(u8, name), {});
@@ -862,8 +882,10 @@ const Self = struct {
     fn ensureOptional(self: *Self, inner: *Ty) ![]const u8 {
         const name = try self.fmt("zo_{s}", .{try self.mangle(inner.*)});
         if (self.unit_names.contains(name)) return name;
-        const inner_c = try self.cType(inner.*);
-        const code = try self.fmt("typedef struct {{ bool has; {s} val; }} {s};", .{ inner_c, name });
+        // A function-typed payload needs declarator syntax (`T (*val)(...)`),
+        // not the abstract declarator `cType` returns.
+        const member = try self.cDeclarator(inner.*, "val");
+        const code = try self.fmt("typedef struct {{ bool has; {s}; }} {s};", .{ member, name });
         try self.addUnit(name, code);
         return name;
     }
@@ -879,8 +901,10 @@ const Self = struct {
     fn ensureErrUnion(self: *Self, inner: *Ty) ![]const u8 {
         const name = try self.fmt("ze_{s}", .{try self.mangle(inner.*)});
         if (self.unit_names.contains(name)) return name;
-        const inner_c = try self.cType(inner.*);
-        const code = try self.fmt("typedef struct {{ uint32_t err; _Alignas(8) uint8_t z_payload[16]; {s} val; }} {s};", .{ inner_c, name });
+        // A function-typed payload needs declarator syntax (`T (*val)(...)`),
+        // not the abstract declarator `cType` returns.
+        const member = try self.cDeclarator(inner.*, "val");
+        const code = try self.fmt("typedef struct {{ uint32_t err; _Alignas(8) uint8_t z_payload[16]; {s}; }} {s};", .{ member, name });
         try self.addUnit(name, code);
         return name;
     }
@@ -4311,12 +4335,12 @@ const Self = struct {
             try self.cov_fns.append(f);
             try self.cov_index.put(f.c_name, 0);
         }
-        const ret = try self.cType(f.ret);
         const params = try self.cParamList(f);
+        const sig = try self.cFnSignature(f.ret, f.c_name, params);
         const text = if (f.is_extern)
-            try self.fmt("extern {s} {s}({s});", .{ ret, f.c_name, params })
+            try self.fmt("extern {s};", .{sig})
         else
-            try self.fmt("{s} {s}({s});", .{ ret, f.c_name, params });
+            try self.fmt("{s};", .{sig});
         try self.protos.append(text);
     }
 
@@ -7586,9 +7610,10 @@ const Self = struct {
             },
             else => {
                 const cv = try self.coerce(v, self.fn_ret);
-                const rc = try self.cType(self.fn_ret);
                 const t = try self.tmp("z_rv");
-                try self.line(buf, "{s} {s} = {s};", .{ rc, t, cv.text });
+                // `cDeclarator`, not `cType`: a function-typed return value is
+                // spelled `T (*t)(args)` here, never the abstract `T (*)(args)`.
+                try self.line(buf, "{s} = {s};", .{ try self.cDeclarator(self.fn_ret, t), cv.text });
                 try self.emitDefersAll(buf);
                 try self.line(buf, "return {s};", .{t});
             },
@@ -7750,7 +7775,7 @@ const Self = struct {
         try self.line(&buf, "#line {d} \"{s}\"", .{ f.decl.span.line, f.module_path });
         const retc = try self.cType(f.ret);
         const params = try self.cParamList(f);
-        try self.line(&buf, "{s} {s}({s}) {{", .{ retc, f.c_name, params });
+        try self.line(&buf, "{s} {{", .{try self.cFnSignature(f.ret, f.c_name, params)});
         for (f.params) |p| {
             try self.registerLocal(p.name, p.cname, p.ty, false);
             // Unused parameters are a user-code concern (checker/lint); do not
@@ -7788,7 +7813,12 @@ const Self = struct {
                     try self.line(&buf, "return ({s}){{0}};", .{retc});
                 }
             },
-            else => try self.line(&buf, "return ({s}){{0}};", .{retc}),
+            else => |ret_ty| switch (ret_ty) {
+                // A compound literal cannot have function type; `0` is the null
+                // pointer constant, valid for any pointer return type.
+                .func => try self.line(&buf, "return 0;", .{}),
+                else => try self.line(&buf, "return ({s}){{0}};", .{retc}),
+            },
         }
         self.indent = 0;
         try self.line(&buf, "}}", .{});

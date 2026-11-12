@@ -2810,7 +2810,8 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
     if (FE_CTX_VBASE != FE_CTX_VKIND + FE_MAX_SYMS or FE_CTX_ARR != FE_CTX_VBASE + FE_MAX_SYMS
         or FE_CTX_U8SL != FE_CTX_ARR + FE_MAX_SYMS or FE_CTX_ELEM != FE_CTX_U8SL + FE_MAX_SYMS or
         FE_CTX_ENUMS < FE_CTX_ELEM + FE_MAX_SYMS or FE_CTX_E_T + FE_MAX_ERRORS > FE_CTX_E_N or
-        FE_CTX_FN_F + FE_MAX_FNS > FE_CTX_FN_N or FE_CTX_LASTK + 10 > FE_CTX_SIZE) {
+        FE_CTX_FN_F + FE_MAX_FNS > FE_CTX_FN_N or FE_CTX_LASTK + 10 > FE_CTX_SIZE or FE_CTX_E_PM !=
+        FE_CTX_LASTK + 10 or FE_CTX_POOL_END != FE_CTX_E_PM + 1) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -2824,9 +2825,9 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         FE_CTX_DATA_LEN < FE_CTX_ARR + FE_MAX_SYMS or FE_CTX_DATA_LEN < FE_CTX_U8SL + FE_MAX_SYMS or
         FE_CTX_DATA_LEN < FE_CTX_ELEM + FE_MAX_SYMS or FE_CTX_DATA_LEN < FE_CTX_ENUMS +
         FE_MAX_STRUCTS or FE_CTX_DATA_LEN < FE_CTX_E_T + FE_MAX_ERRORS or FE_CTX_DATA_LEN <
-        FE_CTX_FN_F + FE_MAX_FNS or FE_CTX_NPATCH != FE_CTX_DATA_LEN + 1 or FE_CTX_PATCH_SITES !=
-        FE_CTX_NPATCH + 1 or FE_CTX_PATCH_DATA != FE_CTX_PATCH_SITES + FE_MAX_PATCHES or
-        FE_CTX_PATCH_DATA + FE_MAX_PATCHES != FE_CTX_SIZE) {
+        FE_CTX_FN_F + FE_MAX_FNS or FE_CTX_E_PM + 1 > FE_CTX_DATA_LEN or FE_CTX_NPATCH !=
+        FE_CTX_DATA_LEN + 1 or FE_CTX_PATCH_SITES != FE_CTX_NPATCH + 1 or FE_CTX_PATCH_DATA !=
+        FE_CTX_PATCH_SITES + FE_MAX_PATCHES or FE_CTX_PATCH_DATA + FE_MAX_PATCHES != FE_CTX_SIZE) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -3741,7 +3742,8 @@ fn fe64() -> [64]usize {
 //   [400..408) FN_F     [FE_MAX_FNS]    返回是否可失败
 //   [408]      FN_N                     已登记函数个数
 //   [409..419) LASTK    [10]            每个块深度的"最后一条语句是 return"标志
-//   --- 以上是"定宽表区"，右端 = FE_CTX_POOL_END = 419 ---
+//   [419]      E_PM                     错误变体载荷位图（bit i = tag i 的变体有载荷）
+//   --- 以上是"定宽表区"，右端 = FE_CTX_POOL_END = 420 ---
 //   [424]      DATA_LEN                  write_str/字符串字面量的数据段游标（字节数）
 //   [425]      NPATCH                   已登记的重定位条数（≤ FE_MAX_PATCHES = 64）
 //   [426..490) PATCH_SITES [FE_MAX_PATCHES] 每条 `lea rsi/rdx/rax,[rip+disp32]` 的 disp 偏移
@@ -3801,7 +3803,12 @@ const FE_CTX_LASTK: usize = 409;
 /// 写坏结构体/字段名池。**这里的常量都写成字面量**：本工具链的 C99 代码生成不支持
 /// `const` 初始化器里再做常量算术，所以下面的 `compile_fn_core` 用运行期断言保证
 /// "字面量之间仍然满足布局等式"（改任何一格忘了同步另一格都会干净失败）。
-const FE_CTX_POOL_END: usize = 419;
+const FE_CTX_POOL_END: usize = 420;
+/// [1] 错误变体的**载荷位图**：bit i = 1 表示 tag 为 i 的变体声明了载荷
+/// （`error Set { bad: i32 }` 的 `bad`）。tag 是 1 基的（0 = 无错误），
+/// 所以 bit 0 永远为 0；FE_MAX_ERRORS = 8 → 一张字就够（bit 1..8）。
+/// 放在定宽表区的最后一格（419），仍然整体在 FE_CTX_DATA_LEN（424）之前。
+const FE_CTX_E_PM: usize = 419;
 /// write_str / 字符串字面量已写进数据段的字节数（= 下一个数据段空闲 offset）。
 const FE_CTX_DATA_LEN: usize = 424;
 /// 已登记的重定位条数（`lea ...,[rip+disp32]` 待回填的条数）。
@@ -3820,6 +3827,15 @@ const FE_VK_SLICE: usize = 254;
 const FE_VK_STRLIT: usize = 253;
 /// VKIND 取值：带载荷的枚举值（tag 在 VBASE 槽、payload 在 VBASE+1 槽）
 const FE_VK_ENUMV: usize = 252;
+/// VKIND 取值：`catch |e|` 绑定的**错误值**（tag 在 VBASE 槽、payload 在 VBASE+1 槽）。
+/// 槽布局与 FE_VK_ENUMV 相同（两槽），区别只在 `match e { .X … }` 的**模式名字空间**：
+/// 枚举值按 enum 池里的变体序号解析，错误值按 `error Set { … }` 登记的 tag 解析。
+const FE_VK_ERRV: usize = 251;
+/// 错误载荷通道（ABI 扩展，见 `fe_block` 里 `return error.X(载荷)` 处的大段注释）：
+/// 失败时 `rdx = (payload << 32) | tag` —— **低 32 位仍是原来的错误 tag**，
+/// 所以所有老代码（`test edx,edx` / `mov [rbp-slot],edx`）一字不改仍然正确；
+/// 载荷单独占高 32 位，`try` 传播时无需任何额外指令（rdx 原样带到统一尾声）。
+/// 读载荷：`mov rax,rdx; shr rax,32`。
 const FE_MAX_STRUCTS: usize = 8;
 const FE_MAX_FIELDS: usize = 8;
 const FE_MAX_ERRORS: usize = 8;
@@ -4625,6 +4641,31 @@ fn fe_ctx_find_error(ctx: *mut usize, src: str, off: usize, len: usize) -> usize
     return 0;
 }
 
+/// 标识符片段是否等于给定名字（长度也相等）。
+fn fe_ident_is(src: str, off: usize, len: usize, name: str) -> bool {
+    if (len != @len(name)) {
+        return false;
+    }
+    return kw_at(src, off, name);
+}
+
+/// 错误载荷类型是否可承载在本后端的载荷通道里。
+/// 载荷走 `rdx` 的**高 32 位**（一个 32 位字），所以只接受宽度 ≤ 4 字节的标量类型名；
+/// `i64`/`u64`/`usize`/结构体/枚举/切片/`str`/元组一律显式拒绝 —— 猜宽度就会静默生成错码
+/// （与 `write_str([]i32)` 的判据同源：只对宽度确定安全的形态开放）。
+fn fe_err_payload_ok(src: str, off: usize, len: usize) -> bool {
+    if (fe_ident_is(src, off, len, "i32") or fe_ident_is(src, off, len, "u32")) {
+        return true;
+    }
+    if (fe_ident_is(src, off, len, "i16") or fe_ident_is(src, off, len, "u16")) {
+        return true;
+    }
+    if (fe_ident_is(src, off, len, "i8") or fe_ident_is(src, off, len, "u8")) {
+        return true;
+    }
+    return fe_ident_is(src, off, len, "bool");
+}
+
 /// 预扫描顶层 `error NAME { v1, v2 }`：登记变体名与 tag（按出现顺序 1,2,3…，同名复用）。
 fn fe_ctx_scan_errors(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool) -> void {
     var scan: usize = 0;
@@ -4680,7 +4721,8 @@ fn fe_ctx_scan_errors(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool
             }
             * pos = va;
             // 变体名 → tag：已登记过（同名）就复用，否则分配下一个 tag
-            if (fe_ctx_find_error(ctx, src, vo, va - vo) == 0) {
+            var etg: usize = fe_ctx_find_error(ctx, src, vo, va - vo);
+            if (etg == 0) {
                 let n = *(ctx + FE_CTX_E_N);
                 if (n >= FE_MAX_ERRORS) {
                     *err = true;
@@ -4690,9 +4732,27 @@ fn fe_ctx_scan_errors(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool
                 * (ctx + FE_CTX_E_L + n) = va - vo;
                 * (ctx + FE_CTX_E_T + n) = n + 1;
                 * (ctx + FE_CTX_E_N) = n + 1;
+                etg = n + 1;
             }
             ce_skip_ws(src, pos);
-            // 带载荷的错误变体 `variant(T)`：载荷在本切片里显式拒绝
+            // 载荷声明 `variant: TYPE`（`error Code { bad: i32, worse }`）：登记到载荷位图
+            // FE_CTX_E_PM。类型必须是 ≤4 字节的标量（见 fe_err_payload_ok），其它显式拒绝。
+            if (ce_peek(src, *pos) == 58) {
+                *pos += 1;
+                ce_skip_ws(src, pos);
+                let pto = *pos;
+                * pos = sx_scan_ident(src, *pos);
+                if (*pos == pto or not fe_err_payload_ok(src, pto, *pos - pto)) {
+                    *err = true; // 载荷类型不受支持（如 i64 / 结构体 / 切片）
+                    return;
+                }
+                let bitv: usize = 1;
+                * (ctx + FE_CTX_E_PM) = *(ctx + FE_CTX_E_PM) |(bitv << etg);
+                // 多元组/数组载荷 `bad: (i32, i32)` / `bad: [2]i32`：上面按"类型名"扫描时
+                // 第一个字符不是标识符 → 已被 fe_err_payload_ok 前的检查拒绝。
+                ce_skip_ws(src, pos);
+            }
+            // 带载荷的错误变体 `variant(T)`：enum 风格的载荷语法在错误集声明里显式拒绝
             if (ce_peek(src, *pos) == 40) {
                 *err = true;
                 return;
@@ -4852,19 +4912,60 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     return c;
                 }
                 ce_skip_ws(src, pos);
+                // 载荷形态 `error.X(载荷)`：载荷先在 eax 里求值，随后与 tag 一起打包成
+                // `rdx = (载荷 << 32) | tag`（错误通道 ABI 见 FE_VK_ERRV 处注释）。
+                // 显式拒绝：给没有声明载荷的变体带载荷（参考实现 E0606）。
+                var has_pl = false;
                 if (ce_peek(src, *pos) == 40) {
-                    *err = true; // 带载荷的错误 `error.X(载荷)`：本切片显式拒绝
-                    return c;
+                    let bitv: usize = 1;
+                    if (((*(ctx + FE_CTX_E_PM) >> etag) & bitv) == 0) {
+                        *err = true; // `error.worse(7)`：worse 没有声明载荷
+                        return c;
+                    }
+                    * pos += 1;
+                    c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                        nf, cs, cto, ctl, nc, ctx);
+                    if (*err) {
+                        return c;
+                    }
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) != 41) {
+                        *err = true;
+                        return c;
+                    }
+                    * pos += 1;
+                    has_pl = true;
                 }
                 if (ce_peek(src, *pos) == 59) {
                     *pos += 1;
                 }
-                * (code + c) = 0x31; // xor eax,eax
-                * (code + (c + 1)) = 0xc0;
-                c += 2;
-                * (code + c) = 0xba; // mov edx, tag
-                put32le(code, c + 1, etag as u32);
-                c += 5;
+                if (has_pl) {
+                    *(code + c) = 0x89; // mov ecx,eax（载荷 → ecx）
+                    * (code + (c + 1)) = 0xc1;
+                    c += 2;
+                    * (code + c) = 0xba; // mov edx,tag（32 位写 → rdx 高 32 位清零）
+                    put32le(code, c + 1, etag as u32);
+                    c += 5;
+                    * (code + c) = 0x48; // shl rcx,32（载荷 → 高 32 位）
+                    * (code + (c + 1)) = 0xc1;
+                    * (code + (c + 2)) = 0xe1;
+                    * (code + (c + 3)) = 32;
+                    c += 4;
+                    * (code + c) = 0x48; // or rdx,rcx → rdx = (载荷 << 32) | tag
+                    * (code + (c + 1)) = 0x09;
+                    * (code + (c + 2)) = 0xca;
+                    c += 3;
+                    * (code + c) = 0x31; // xor eax,eax（错误路径没有值）
+                    * (code + (c + 1)) = 0xc0;
+                    c += 2;
+                } else {
+                    *(code + c) = 0x31; // xor eax,eax
+                    * (code + (c + 1)) = 0xc0;
+                    c += 2;
+                    * (code + c) = 0xba; // mov edx, tag
+                    put32le(code, c + 1, etag as u32);
+                    c += 5;
+                }
                 if (*nrj >= 64) {
                     *err = true;
                     return c;
@@ -5297,6 +5398,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             // 其它表达式 = 结果本身就是 tag（原行为）。
             let sidx = fe_subject_var(so, sl, *ns, src, pos, ctx);
             var packed_subj = false;
+            // 主语是 `catch |e|` 绑定的错误值（FE_VK_ERRV）时，模式名按错误 tag 名字空间解析
+            var err_subj = false;
             if (sidx == usize_max()) {
                 c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
                     cs, cto, ctl, nc, ctx);
@@ -5308,7 +5411,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             } else {
                 let svk = *(ctx + FE_CTX_VKIND + sidx);
                 let svb = *(ctx + FE_CTX_VBASE + sidx);
-                if (svk == FE_VK_ENUMV) {
+                if (svk == FE_VK_ERRV) {
+                    err_subj = true;
+                }
+                if (svk == FE_VK_ENUMV or svk == FE_VK_ERRV) {
                     c = cg_ld_eax(code, c, svb); // tag → tmp
                     c = cg_st_eax(code, c, tslot);
                     c = cg_ld_eax(code, c, svb + 1); // payload → tmp+1
@@ -5329,6 +5435,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             var jend = fe16();
             var nje: usize = 0;
             var saw_else = false;
+            // 终止性推导的累计量（见本 match 结尾的 LASTK 置位）
+            var all_ret9 = true; // 每个分支块都以 return 收尾
+            var arm_mask9: usize = 0; // 已列出的变体 tag 位图（bit i = 变体 i）
+            var narm9: usize = 0; // 分支个数
             while (not *err) {
                 ce_skip_ws(src, pos);
                 if (*pos >= @len(src)) {
@@ -5343,6 +5453,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 var jne_site: usize = usize_max();
                 var pbind_o: usize = 0;
                 var pbind_l: usize = 0;
+                var arm_is_var = false; // 本分支的模式是 `.变体`（枚举或错误变体）
+                var arm_tag: usize = 0; // 该变体的序号 / 错误 tag
                 if (kw_at(src, *pos, "true") or kw_at(src, *pos, "false")) {
                     // 布尔模式：`true` = 1，`false` = 0
                     let is_true = kw_at(src, *pos, "true");
@@ -5392,12 +5504,24 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         ce_skip_ws(src, pos);
                         let vo8 = *pos;
                         let va8 = sx_scan_ident(src, *pos);
-                        let vi8 = fe_variant_index(ctx, src, vo8, va8 - vo8);
+                        var vi8: usize = usize_max();
+                        if (err_subj) {
+                            // 错误值主语：模式名在 `error Set { … }` 的 tag 名字空间里解析
+                            // （不查 enum 池 —— 否则同名变体/枚举会串味，静默错分支）
+                            let tg8 = fe_ctx_find_error(ctx, src, vo8, va8 - vo8);
+                            if (tg8 != 0) {
+                                vi8 = tg8;
+                            }
+                        } else {
+                            vi8 = fe_variant_index(ctx, src, vo8, va8 - vo8);
+                        }
                         if (vi8 == usize_max()) {
                             *err = true;
                             return c;
                         }
                         pv9 = vi8;
+                        arm_is_var = true;
+                        arm_tag = vi8;
                         * pos = va8;
                         // 载荷绑定 `.variant(名字)`：payload 恒为 i32 → 单槽
                         if (ce_peek(src, *pos) == 40) {
@@ -5416,6 +5540,14 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             } else {
                                 *err = true;
                                 return c;
+                            }
+                            // `.变体(绑定)` 要求该错误变体**声明了载荷**（参考实现 E0606）
+                            if (err_subj) {
+                                let bitv8: usize = 1;
+                                if (((*(ctx + FE_CTX_E_PM) >> pv9) & bitv8) == 0) {
+                                    *err = true; // 无载荷变体不能带绑定（`.worse(v)`）
+                                    return c;
+                                }
                             }
                         }
                         is_dot_pat = true;
@@ -5534,6 +5666,16 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     *pos += 1;
                 }
                 * ns = ns_arm;
+                // 该分支是否一定带走控制流（分支块的最后一条语句是 return；嵌套 match 会把
+                // 同一事实递归地写进 FE_CTX_LASTK 的对应深度格）
+                if (*(ctx + FE_CTX_LASTK + depth + 1) != 1) {
+                    all_ret9 = false;
+                }
+                if (arm_is_var) {
+                    let bitvm: usize = 1;
+                    arm_mask9 = arm_mask9| (bitvm << arm_tag);
+                }
+                narm9 += 1;
                 if (not saw_else) {
                     if (nje >= 16) {
                         *err = true;
@@ -5554,6 +5696,24 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 let site = *((&mut jend[0]) as *mut usize + ji9);
                 put32le(code, site + 1, ((c as i64) - ((site + 5) as i64)) as u32);
                 ji9 += 1;
+            }
+            // 终止性推导：分支全部以 return 收尾、**并且**覆盖了所有可能的 tag（有 `else`
+            // 分支，或错误值主语把错误集里的变体全列了）时，把本 match 断言成"块的最后一条
+            // 语句带走控制流"——`catch |e| { match e { … } }` 的块 handler 必须以此收尾，
+            // 否则错误路径会带着垃圾结果掉进成功路径的汇合点（静默错值）。覆盖不全时保持
+            // 0（保守：显式拒绝，绝不猜）。
+            if (all_ret9 and narm9 > 0) {
+                var cov9 = saw_else;
+                if (not cov9 and err_subj) {
+                    let ntags9 = *(ctx + FE_CTX_E_N);
+                    let bitvc: usize = 1;
+                    if (ntags9 > 0 and ntags9 < 30) {
+                        cov9 = arm_mask9 == ((bitvc << (ntags9 + 1)) - 2);
+                    }
+                }
+                if (cov9) {
+                    *(ctx + FE_CTX_LASTK + depth) = 1;
+                }
             }
             continue;
         }
@@ -6901,8 +7061,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     }
                     * pos += 1;
                     ce_skip_ws(src, pos);
-                    // 槽预算：结果槽 + 绑定槽
-                    let cslot5 = cg_slot_take(ctx, 2);
+                    // 槽预算：结果槽 + 绑定槽（tag）+ 绑定的载荷槽
+                    let cslot5 = cg_slot_take(ctx, 3);
                     if (cslot5 == usize_max() or *ns + 2 > FE_MAX_SYMS) {
                         *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                         return c;
@@ -6931,12 +7091,24 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     put32le(code, c + 1, 0);
                     c += 5;
                     * (code + (jerr5 + 1)) = ((c as i64) - ((jerr5 + 2) as i64)) as u8;
-                    // 错误路径：绑定 `e` = 错误 tag（单槽标量，只在 handler 内可见）
-                    c = cg_st_edx(code, c, cslot5 + 1); // mov [rbp-绑定槽],edx
+                    // 错误路径：绑定 `e` = **错误值**（tag 槽 + payload 槽，两槽布局与枚举值
+                    // 完全相同，只在 handler 内可见）。tag 取 edx 低 32 位；payload 取错误通道
+                    // rdx 的高 32 位（见 FE_VK_ERRV / FE_CTX_E_PM 处注释）。
+                    c = cg_st_edx(code, c, cslot5 + 1); // mov [rbp-tag 槽],edx
+                    * (code + c) = 0x48; // mov rax,rdx
+                    * (code + (c + 1)) = 0x89;
+                    * (code + (c + 2)) = 0xd0;
+                    c += 3;
+                    * (code + c) = 0x48; // shr rax,32（载荷在高 32 位）
+                    * (code + (c + 1)) = 0xc1;
+                    * (code + (c + 2)) = 0xe8;
+                    * (code + (c + 3)) = 32;
+                    c += 4;
+                    c = cg_st_eax(code, c, cslot5 + 2); // mov [rbp-payload 槽],eax
                     let ns_save5 = *ns;
                     * (so + *ns) = ebo5;
                     * (sl + *ns) = ebl5;
-                    * (ctx + FE_CTX_VKIND + *ns) = usize_max();
+                    * (ctx + FE_CTX_VKIND + *ns) = FE_VK_ERRV;
                     * (ctx + FE_CTX_VBASE + *ns) = cslot5 + 1;
                     * (ctx + FE_CTX_ARR + *ns) = 0;
                     * ns += 1;

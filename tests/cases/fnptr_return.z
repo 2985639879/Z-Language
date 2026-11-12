@@ -1,0 +1,46 @@
+module main;
+
+import std.io;
+
+// M3-190 回归：返回**函数指针类型**的函数此前生成非法 C
+// （`int32_t (*)(int32_t) z_pick(bool a)`，clang 报 `expected identifier or '('`）。
+// 函数类型的 C 拼写是抽象声明符，必须把函数名写进最外层：
+// `int32_t (*z_pick(bool a))(int32_t)`。
+
+fn dbl(x: i32) -> i32 {
+    return x * 2;
+}
+
+fn inc(x: i32) -> i32 {
+    return x + 1;
+}
+
+fn pick(flag: bool) -> fn (i32) -> i32 {
+    if (flag) {
+        return dbl;
+    }
+    return inc;
+}
+
+fn apply(f: fn (i32) -> i32, x: i32) -> i32 {
+    return f(x);
+}
+
+struct Ops {
+    op: fn (i32) -> i32
+}
+
+fn main() -> i32 {
+    let f = pick(true);
+    io.print_int(f(5) as i64);
+    io.print(" ");
+    let g = pick(false);
+    io.print_int(g(5) as i64);
+    io.print(" ");
+    io.print_int(apply(dbl, 21) as i64);
+    io.print(" ");
+    let ops = Ops { op: inc };
+    io.print_int(ops.op(3) as i64);
+    io.println("");
+    return 0;
+}

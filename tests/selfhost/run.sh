@@ -865,6 +865,29 @@ caught"
     [ "$cw_ok" = "1" ] && ok "write_str coexists with struct literals / string values / slices / enums / try-catch (ctx pools disjoint)" || bad "ctx pool overlap" "see above"
 fi
 
+# 35) 错误载荷 + 载荷模式匹配（.bad(v) => …）
+if [ -x "$TMP/zcalc" ]; then
+    ep_ok=1
+    run_ep() {
+        rm -f "$TMP/ep.bin"; printf '%s\n' "$1" > "$TMP/ep.zsrc"
+        if ! "$TMP/zcalc" "$TMP/ep.bin" "@$TMP/ep.zsrc" >/dev/null 2>&1; then ep_ok=0; echo "  payload case: compile failed"; return; fi
+        chmod +x "$TMP/ep.bin" 2>/dev/null || true
+        "$TMP/ep.bin" >/dev/null 2>&1
+        [ "$?" = "$2" ] || { ep_ok=0; echo "  payload case want $2"; }
+    }
+    run_ep 'error Code { bad: i32, worse }
+fn fail() -> Code!i32 { return error.bad(7); }
+fn main() -> i32 { let r = fail() catch |e| { match e { .bad(v) => { return v + 100; } .worse => { return 9; } } }; return r; }' 107
+    [ "$ep_ok" = "1" ] && run_ep 'error Code { bad: i32, worse }
+fn inner(ok: bool) -> Code!i32 { if (ok) { return 3; } return error.bad(41); }
+fn outer(ok: bool) -> Code!i32 { let v = try inner(ok); return v + 1; }
+fn main() -> i32 { let r = outer(false) catch |e| { match e { .bad(v) => { return v * 2; } .worse => { return 9; } } }; return r; }' 82
+    [ "$ep_ok" = "1" ] && run_ep 'error Code { bad: i32, worse }
+fn f() -> Code!i32 { return error.worse; }
+fn main() -> i32 { let r = f() catch |e| { match e { .bad(v) => { return v; } .worse => { return 55; } } }; return r; }' 55
+    [ "$ep_ok" = "1" ] && ok "error payloads: .bad(v) pattern, payload through try, payload-free variant coexists" || bad "error payloads" "see above"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

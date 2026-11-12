@@ -74,8 +74,10 @@ else
 fi
 
 # 4) 同一份源码在 Linux 上仍全部可跑（回归保护）
-if sh tests/run.sh >"$TMP/run.log" 2>&1 && grep -q "positive: 51/51" "$TMP/run.log"; then
-    ok "linux e2e corpus still green (51/51)"
+# 不要硬编码正向用例数（语料会增长）：只要求 0 failed 且 RESULT: PASS
+if sh tests/run.sh >"$TMP/run.log" 2>&1 && grep -q "RESULT: PASS" "$TMP/run.log"; then
+    E2EN=$(grep -oE "positive: [0-9]+/[0-9]+" "$TMP/run.log" | head -1 | sed "s|positive: ||")
+    ok "linux e2e corpus still green (positive $E2EN, RESULT: PASS)"
 else
     bad "linux e2e corpus" "$(grep -E 'positive:|failed' "$TMP/run.log" | head -3)"
 fi

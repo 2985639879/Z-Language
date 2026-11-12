@@ -1,0 +1,24 @@
+module main;
+
+import std.io;
+import std.collections;
+import std.mock;
+
+// M3-190 回归：跨模块 `Type { ... }` 字面量此前在**解析**阶段被当成
+// `alias.member` 字段访问，报 `expected ';' after statement`；
+// 只有同文件声明的类型才能构造。现在模块别名限定的类型名可以直接构造：
+//   collections.Box<i32> { ... }   （泛型 + turbofish）
+//   mock.Expectation { ... }       （非泛型）
+
+fn main() -> i32 {
+    let boxed = collections.Box<i32> { value: 5 };
+    io.print_int(boxed.get() as i64);
+    io.print(" ");
+    let exp = mock.Expectation { arg: 7, ret: 9 };
+    io.print_int(exp.arg + exp.ret);
+    io.print(" ");
+    // 上下文类型（含实例化）仍可推断出省略类型实参的字面量。
+    let named: Box<str> = collections.Box { value: "z" };
+    io.println(named.value);
+    return 0;
+}

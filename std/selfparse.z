@@ -21,6 +21,9 @@ pub struct P {
     toks: *mut selflex.Tok
     n: usize
     i: usize
+    /// 与参考实现的 `allow_struct_init` 一致：`for ... in EXPR {` 头部里
+    /// `EXPR` 期间禁止把 `a.b { ... }` 当结构体字面量（那里的 `{` 是循环体）。
+    no_lit: bool
 }
 
 fn tag_at(p: *P, k: usize) -> usize {
@@ -769,7 +772,7 @@ pub fn dump(alloc_size: usize, src: str, path: str) -> i32 {
     var toks: *mut selflex.Tok = toks_raw as *mut selflex.Tok;
     var errs: usize = 0;
     let n = selflex.lex_into(src, toks, alloc_size, &mut errs);
-    var p = P { src: src, path: path, toks: toks, n: n, i: 0 };
+    var p = P { src: src, path: path, toks: toks, n: n, i: 0, no_lit: false };
     var mod_name: str = "";
     var is_unsafe = false;
     // 前导属性 `#![unsafe]` 等可能在 `module` 之前
@@ -3462,13 +3465,43 @@ fn angle_then_call(p: *mut P) -> bool {
     return false;
 }
 
+/// 结构体字面量的**类型路径**：`T` 或 `alias.T`（导入别名点一段）。
+///
+/// 与参考实现 `compiler/src/parser.zig::parseQualifiedStructInit` 一致：它只吃掉
+/// `IDENT . IDENT` 这一段点链，再要求 `{` / `<...>` + `{`；`a.b.c { }` 仍按字段访问处理。
+fn is_qual_type(a: *mut Arena, idx: usize) -> bool {
+    if (idx >= (*a).nn) {
+        return false;
+    }
+    let nd = node_get(a, idx);
+    if (nd.kind == K_ID) {
+        return true;
+    }
+    if (nd.kind != K_FL or nd.p0 >= (*a).nn) {
+        return false;
+    }
+    return node_get(a, nd.p0).kind == K_ID;
+}
+
+/// 类型路径在源码中的起始 offset：`T` 取自身；`alias.T` 取**最左**的 `alias`，
+/// 这样 `st(...)` dump 出来是 `st(alias.T,n)`（参考实现拼的是 `"{s}.{s}"`）。
+fn qual_type_off(a: *mut Arena, idx: usize) -> usize {
+    let nd = node_get(a, idx);
+    if (nd.kind == K_FL and nd.p0 < (*a).nn) {
+        return node_get(a, nd.p0).off;
+    }
+    return nd.off;
+}
+
 fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
     var cur = parse_primary(p, a);
-    // 结构体初始化：`Type{ field: expr, ... }`（`Type` 刚解析为 K_ID）
+    // 结构体初始化：`Type{ field: expr, ... }` / `alias.Type{ ... }`
+    // （`Type` 刚解析为 K_ID，或 `alias.Type` 解析成 `K_FL(id(alias),Type)`）
     skip_inline(p);
-    if (is_tok(p, "l_brace") and node_get(a, cur).kind == K_ID and (at_k(p, 1, "r_brace") or (
-        at_k(p, 1, "ident") and at_k(p, 2, "colon")))) {
-        let idn = node_get(a, cur);
+    if (is_tok(p, "l_brace") and not (*p).no_lit and is_qual_type(a, cur) and (at_k(p, 1,
+        "r_brace") or (at_k(p, 1, "ident") and at_k(p, 2, "colon")))) {
+        let tend = node_get(a, cur).off + node_get(a, cur).len;
+        let toff = qual_type_off(a, cur);
         (*p).i += 1;
         var fields: usize = 0;
         var depth: usize = 1;
@@ -3506,8 +3539,8 @@ fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
         }
         let sidx = node_new(a, K_ST);
         var snd = node_get(a, sidx);
-        snd.off = idn.off;
-        snd.len = idn.len;
+        snd.off = toff;
+        snd.len = tend - toff;
         snd.n = fields;
         node_set(a, sidx, snd);
         cur = sidx;
@@ -3521,9 +3554,12 @@ fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
             skip_inline(p);
             continue;
         }
-        if (t == selflex.tag_id("l_brace") and node_get(a, cur).kind == K_ID and (at_k(p, 1,
-            "r_brace") or (at_k(p, 1, "ident") and at_k(p, 2, "colon")))) {
-            let idn2 = node_get(a, cur);
+        // 结构体初始化（含 turbofish 之后）：`Type{ ... }` / `alias.Type<T>{ ... }`。
+        // 泛型实参在这里被跳过，dump 只保留类型路径（与参考实现的 `st(name,n)` 一致）。
+        if (t == selflex.tag_id("l_brace") and not (*p).no_lit and is_qual_type(a, cur) and (
+            at_k(p, 1, "r_brace") or (at_k(p, 1, "ident") and at_k(p, 2, "colon")))) {
+            let tend2 = node_get(a, cur).off + node_get(a, cur).len;
+            let toff2 = qual_type_off(a, cur);
             (*p).i += 1;
             var fields2: usize = 0;
             var depth2: usize = 1;
@@ -3561,8 +3597,8 @@ fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
             }
             let sidx2 = node_new(a, K_ST);
             var snd2 = node_get(a, sidx2);
-            snd2.off = idn2.off;
-            snd2.len = idn2.len;
+            snd2.off = toff2;
+            snd2.len = tend2 - toff2;
             snd2.n = fields2;
             node_set(a, sidx2, snd2);
             cur = sidx2;
@@ -3572,6 +3608,8 @@ fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
             (*p).i += 1;
             let kids_start = (*a).nk;
             var count: usize = 0;
+            let old_nl_args = (*p).no_lit;
+            (*p).no_lit = false;
             while (not is_eof(p)) {
                 skip_trivia(p);
                 if (is_tok(p, "r_paren")) {
@@ -3589,6 +3627,7 @@ fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
                 }
                 count += 1;
             }
+            (*p).no_lit = old_nl_args;
             let idx = node_new(a, K_CALL);
             var nd = node_get(a, idx);
             nd.p0 = cur;
@@ -3636,6 +3675,8 @@ fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
         if (t == selflex.tag_id("l_bracket")) {
             (*p).i += 1;
             skip_inline(p);
+            let old_nl_ix = (*p).no_lit;
+            (*p).no_lit = false;
             var startn: usize = 0;
             if (not is_tok(p, "dot_dot") and not is_tok(p, "r_bracket")) {
                 startn = parse_expr(p, a, 1) + 1;
@@ -3654,6 +3695,7 @@ fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
             if (is_tok(p, "r_bracket")) {
                 (*p).i += 1;
             }
+            (*p).no_lit = old_nl_ix;
             if (startn == 0 and endn == 0) {
                 // `xs[..]`
                 is_slice = true;
@@ -3883,7 +3925,10 @@ fn parse_primary(p: *mut P, a: *mut Arena) -> usize {
     }
     if (t == selflex.tag_id("l_paren")) {
         (*p).i += 1;
+        let old_nl_paren = (*p).no_lit;
+        (*p).no_lit = false;
         let inner = parse_expr(p, a, 1);
+        (*p).no_lit = old_nl_paren;
         if (is_tok(p, "r_paren")) {
             (*p).i += 1;
         }
@@ -4570,7 +4615,10 @@ fn dump_stmt2(p: *mut P, a: *mut Arena) -> void {
             }
             pr(binding);
             pr(" ");
+            let old_nolit = (*p).no_lit;
+            (*p).no_lit = true;
             let it = parse_expr(p, a, 1);
+            (*p).no_lit = old_nolit;
             print_node(p, a, it);
             skip_body(p);
             io.println("");
@@ -4588,7 +4636,10 @@ fn dump_stmt2(p: *mut P, a: *mut Arena) -> void {
             }
             pr(binding);
             pr(" ");
+            let old_nolit2 = (*p).no_lit;
+            (*p).no_lit = true;
             let it = parse_expr(p, a, 1);
+            (*p).no_lit = old_nolit2;
             print_node(p, a, it);
             if (is_tok(p, "r_paren")) {
                 (*p).i += 1;
@@ -4689,7 +4740,7 @@ pub fn dump_bodies(alloc_size: usize, src: str, path: str) -> i32 {
     };
     var errs: usize = 0;
     let n = selflex.lex_into(src, toks, alloc_size, &mut errs);
-    var p = P { src: src, path: path, toks: toks, n: n, i: 0 };
+    var p = P { src: src, path: path, toks: toks, n: n, i: 0, no_lit: false };
     var a = Arena {
         nodes: nodes_raw as *mut Node,
         nn: 0,

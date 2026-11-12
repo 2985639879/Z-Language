@@ -5735,7 +5735,12 @@ const Checker = struct {
         if (x.type_args.len > 0) {
             // RFC-0007: `Box<i32> { ... }` — explicit type arguments win; when a
             // context type is also present it must match.
-            ty = try self.instantiateGenericAggregate(x.type_name, x.type_args, x.span);
+            // `alias.Box<i32> { ... }` names a type from another module: the
+            // qualified resolver performs the same instantiation (+ visibility).
+            ty = if (std.mem.indexOfScalar(u8, x.type_name, '.')) |dot|
+                try self.resolveQualifiedType(x.type_name[0 .. dot], x.type_name[dot + 1 ..], x.type_args, x.span)
+            else
+                try self.instantiateGenericAggregate(x.type_name, x.type_args, x.span);
             if (ty == types.unknown_type) return types.unknown_type;
             if (expected) |exp| {
                 if (valueExpectedId(self, exp)) |ve| {
@@ -5787,22 +5792,46 @@ const Checker = struct {
         return coerced_to orelse ty;
     }
 
-    fn resolveStructInitType(self: *Checker, type_name: []const u8, expected: ?TypeId, span: Span) ?TypeId {
-        // `let b: Box<i32> = Box { ... }` — the expected type resolves the
-        // instantiation (RFC-0005 §"struct init"); explicit type args in the
-        // initializer are turbofish (M2-4).
-        if (expected) |exp| {
-            if (valueExpectedId(self, exp)) |ve| {
-                const t = self.ctx.get(ve);
-                if (tagOf(t) == .named) {
-                    const nm = t.named;
-                    if (std.mem.eql(u8, nm, type_name)) return ve; // ordinary aggregate
-                    if (nm.len > type_name.len and std.mem.startsWith(u8, nm, type_name) and nm[type_name.len] == '$') {
-                        return ve; // instantiated generic aggregate (mangled)
-                    }
-                }
-            }
+    /// `let b: Box<i32> = Box { ... }` — the expected type resolves the
+    /// instantiation (RFC-0005 §"struct init"); explicit type args in the
+    /// initializer are turbofish (M2-4). `bare` is the declared type name (never
+    /// module-qualified), because aggregate names carry no `.`.
+    fn structInitExpectedMatch(self: *Checker, expected: ?TypeId, bare: []const u8) ?TypeId {
+        const exp = expected orelse return null;
+        const ve = valueExpectedId(self, exp) orelse return null;
+        const t = self.ctx.get(ve);
+        if (tagOf(t) != .named) return null;
+        const nm = t.named;
+        if (std.mem.eql(u8, nm, bare)) return ve; // ordinary aggregate
+        if (nm.len > bare.len and std.mem.startsWith(u8, nm, bare) and nm[bare.len] == '$') {
+            return ve; // instantiated generic aggregate (mangled)
         }
+        return null;
+    }
+
+    fn resolveStructInitType(self: *Checker, type_name: []const u8, expected: ?TypeId, span: Span) ?TypeId {
+        // `alias.Type { ... }` — a struct literal naming a type imported from
+        // another module (RFC-0008). The parser keeps the dotted spelling; the
+        // module alias is resolved exactly like a dotted type annotation.
+        if (std.mem.indexOfScalar(u8, type_name, '.')) |dot| {
+            const alias = type_name[0..dot];
+            const member = type_name[dot + 1 ..];
+            if (self.structInitExpectedMatch(expected, member)) |ve| return ve;
+            if (self.prog.aggregates.contains(member)) {
+                if (self.isGenericTypeName(member)) {
+                    self.errf("E0502", span, "cannot infer the type arguments of generic aggregate '{s}'; add a type annotation like `let x: {s}<T> = {s} {{ ... }}`", .{ type_name, type_name, type_name }) catch {};
+                    return null;
+                }
+                const id = self.resolveQualifiedType(alias, member, &.{}, span) catch return null;
+                if (id == types.unknown_type) return null;
+                return id;
+            }
+            // Unknown member: let the qualified resolver report unknown module
+            // alias / unknown type / private type (E0201/E0205).
+            _ = self.resolveQualifiedType(alias, member, &.{}, span) catch {};
+            return null;
+        }
+        if (self.structInitExpectedMatch(expected, type_name)) |ve| return ve;
         if (self.prog.aggregates.contains(type_name)) {
             const agg = self.prog.aggregates.get(type_name).?;
             if (self.isGenericTypeName(type_name)) {

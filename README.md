@@ -1,9 +1,9 @@
-当前门禁：单测 **1704**、正向 e2e **51/51**、负向 e2e **79/79**、fmt **262 文件**（详见下方矩阵与 `docs/m1-report.md` §2）。
+当前门禁：单测 **1704**、正向 e2e **53/53**、负向 e2e **79/79**、fmt **305 文件**（详见下方矩阵与 `docs/m1-report.md` §2）。
 
-# Z 语言与工具链（M3-189）
+# Z 语言与工具链（M3-190）
 
 > 设计规范：[`language-spec/Z-Language-Spec-v8.0.md`](language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-189**（M1 = 可运行最小工具链，M2 = 语言/运行时/工具链/生态补齐）
+> 当前里程碑：**M3-190**（M1 = 可运行最小工具链，M2 = 语言/运行时/工具链/生态补齐）
 > 诚实状态矩阵：[`docs/spec-compliance.md`](docs/spec-compliance.md) · 交付报告：[`docs/m1-report.md`](docs/m1-report.md) ·
 > 最终合规结论：[`docs/compliance-report.md`](docs/compliance-report.md) · 文档总索引：[`docs/INDEX.md`](docs/INDEX.md)
 
@@ -49,7 +49,7 @@ zig build test                   # 编译器 + IDE 单测（IDE 走 ide/src/test
 | 单态化预算 + 代码体积门禁（§5.4） | ✅ | `--stats monomorph`、E0510；`benchmarks/code_size`（A 行/B 二进制） |
 | 结构化并发 v1（RFC-0009）：`scope`/`spawn`/`detach`/取消/`std.sync` | ✅ | runtime concurrency 274 checks；`tests/cases/concurrency.z` |
 | 有界通道与背压（RFC-0010）：`Channel<T>`/`select2_recv`/关闭 | ✅ | `tests/cases/channels.z`；3 次 sha256 一致 |
-| HTTP/1.1 服务端（RFC-0011）：keep-alive/chunked/路由/中间件/有界池 | ✅ | e2e 51/51 ×3；keep-alive p50 ~164µs |
+| HTTP/1.1 服务端（RFC-0011）：keep-alive/chunked/路由/中间件/有界池 | ✅ | e2e 53/53 ×3；keep-alive p50 ~164µs |
 | HTTP 客户端 + TCP 客户端（RFC-0016） | ✅ | net e2e 19/19；runtime net 47 checks |
 | WebSocket 服务端（RFC-0018，RFC 6455 子集） | ✅ | ws e2e 13/13（握手/Accept/masked 帧/ping-pong/close/超长拒绝） |
 | TCP 服务端 + FastCGI 响应端（RFC-0020） | ✅ | tcp 43 checks；fastcgi e2e 10/10 |
