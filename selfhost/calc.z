@@ -57,7 +57,12 @@ fn main() -> i32 {
         si += 1;
     }
     var n: usize = 0;
-    if (has_while) {
+    if (has_struct) {
+        n = selfexpr.compile_struct_exit(out, src);
+    }
+    if (has_struct and n > 0) {
+        // 已由结构体编译器完成
+    } else if (has_while) {
         n = selfexpr.compile_flow_exit(out, src);
     } else if (has_let) {
         n = selfexpr.compile_prog_exit(out, src);

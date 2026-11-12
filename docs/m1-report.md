@@ -946,136 +946,136 @@ libc `strstr` 同量级（0.89–0.93×）；长模式最优解 Boyer-Moore-Hors
   （PEM bundle 2 张；**真实系统 bundle 148 张全部解码**）。
 - 限制（M4）：不查 EKU/叶用途、无 CRL/OCSP/CT、仅 ECDSA-P256（RSA 根不可用）。
 
-## 4.83 M3-131 RSA 验签（RFC-0071）
+## 4.83 M3-132 RSA 验签（RFC-0071）
 
 - `std/rsa.z`：2048-bit 大整数 + 模幂 + PKCS#1 v1.5/SHA-256 验签；x509 按签名算法分派。
 - 证据：rsa **3 passed**（含 2048 位向量对 Python）、x509 **11 passed**（RSA 链）、tests/tls13 **15/15**
   （RSA 根签 ECDSA 叶 → chain=1 + HTTP 200）。
 - 限制（M4）：无 RSA-PSS（TLS1.3 RSA CV 必需）、无 secp384r1/SHA-1/384、无签名/解密。
 
-## 4.84 M3-131 TLS 1.3 RSA CertificateVerify 打通（RFC-0073）
+## 4.84 M3-132 TLS 1.3 RSA CertificateVerify 打通（RFC-0073）
 
 - 根因：CV 里先做 DER-ECDSA 签名解析，RSA-PSS（裸 256 字节）必然失败并提前 `return 0`；
   把 PSS 分支移到 DER 解析之前即可。
 - 证据：tests/tls13 **16/16**（新增全 RSA 路径：RSA CA + RSA 叶 → chain=1 + verify=1 + HTTP 200）。
 - 现状：ECDSA 与 RSA 服务器在钉住信任锚时都能完整校验。
 
-## 4.85 M3-131 叶证书 EKU/serverAuth（RFC-0074）
+## 4.85 M3-132 叶证书 EKU/serverAuth（RFC-0074）
 
 - `x509_allows_server_auth` + 客户端 `cert_eku`；严格模式新增 `cert_eku == 1` 条件。
 - 证据：x509 **12 passed**；tests/tls13 **18/18**（clientAuth-only 拒绝 / serverAuth 通过）。
 
-## 4.86 M3-131 TLS 1.3 KeyUpdate 收发（RFC-0075）
+## 4.86 M3-132 TLS 1.3 KeyUpdate 收发（RFC-0075）
 
 - 保存应用流量密钥 + 收发 KeyUpdate（前进密钥、重置序号）；修掉内层内容类型 23→22 的 bug。
 - 证据：tests/tls13 **19/19**（真实互操作，KeyUpdate 后仍 HTTP 200）。
 
-## 4.87 M3-131 HTTPS 客户端（RFC-0076）
+## 4.87 M3-132 HTTPS 客户端（RFC-0076）
 
 - `https_get*` 三个入口（系统 bundle / 显式信任锚），失败即报错不降级。
 - 证据：tests/tls13 **20/20**（真实 HTTPS GET → HTTP/1.0 200 ok）。
 
-## 4.88 M3-131 CRL 解析与离线吊销检查（RFC-0077）
+## 4.88 M3-132 CRL 解析与离线吊销检查（RFC-0077）
 
 - `std/crl.z` + `x509_serial_range` + `tls13_connect_trusted_crl`；修掉「CRL version 是裸 INTEGER」
   的解析错位 bug。
 - 证据：crl **1 passed**（真实 CRL，三态正确）；tests/tls13 **22/22**（吊销拒绝 / 未吊销通过）。
 
-## 4.89 M3-131 NameConstraints（RFC-0078）
+## 4.89 M3-132 NameConstraints（RFC-0078）
 
 - `x509_name_constraints_ok` + 链验证强制；修掉 IMPLICIT 标记与前导 '.' 两处解析错误。
 - 证据：x509 **13 passed**；tests/tls13 **23/23**（越界 SAN 被链验证拒绝）。
 
-## 4.90 M3-131 P-384 + SHA-384（RFC-0079）
+## 4.90 M3-132 P-384 + SHA-384（RFC-0079）
 
 - `std/p384.z`：12-limb 域算术 + SHA-384 + FIPS 186-4 验签；x509/TLS 接入 `ecdsa_secp384r1_sha384`。
 - 证据：2G/12345G 与 Python 逐字节一致；sha384("abc") 与 hashlib 一致；x509 **14 passed**；
   tests/tls13 **24/24**。
 
-## 4.91 M3-131 NameConstraints 全部 SAN（RFC-0080）
+## 4.91 M3-132 NameConstraints 全部 SAN（RFC-0080）
 
 - `x509_all_sans_allowed` + `issuer_accepts_all`：多 SAN 每个都查约束，修掉只查第一个的漏洞。
 - 证据：x509 **15 passed**（混合 SAN 用例）；tests/tls13 **24/24**。
 
-## 4.92 M3-131 close_notify + 连接 API（RFC-0081）
+## 4.92 M3-132 close_notify + 连接 API（RFC-0081）
 
 - 关闭前实际发送 close_notify（加密 alert 记录）；新增 `write/read/close` 别名。
 - 证据：tests/tls13 **24/24**；全量门禁绿。
 
-## 4.93 M3-131 TLS 探测示例（RFC-0082）
+## 4.93 M3-132 TLS 探测示例（RFC-0082）
 
 - `examples/tls_probe.z`：一条命令打印 TLS 协商结果与证书校验事实（含 close_notify）。
 - 证据：本地 openssl s_server 实测全部校验项为 1。
 
-## 4.94 M3-131 字段类型反射（RFC-0083）
+## 4.94 M3-132 字段类型反射（RFC-0083）
 
 - `@fieldTypeName` / `@fieldTypeKind`：comptime 枚举字段类型；`docs/m1-language.md` 更正过时描述。
-- 证据：run.sh **50/50**（新增 e2e）。
+- 证据：run.sh **51/51**（新增 e2e）。
 
-## 4.95 M3-131b `z lsp`（RFC-0084）
+## 4.95 M3-132b `z lsp`（RFC-0084）
 
 - 新模块 `compiler/src/lsp/main.zig`；`z lsp` 子命令；复用 IDE 分析器实现诊断推送与
   completion/hover/definition/formatting。
 - 证据：`tests/lsp` **13/13**（含「修好错误后诊断清空」回路）。
 
-## 4.96 M3-131 自举路线 + `z lex`（RFC-0085）
+## 4.96 M3-132 自举路线 + `z lex`（RFC-0085）
 
 - 用户要求「编译器用 Z 重写」→ 交付分阶段路线（docs/self-hosting.md）+ 对齐判据工具 `z lex`。
 - 现状如实：编译器仍为 Zig（约 56k 行），`z build` 仍调用 `zig cc`；阶段 A 的 Z 词法器本轮未完成即删除。
 
-## 4.97 M3-131 自举阶段 A 完成（RFC-0085）
+## 4.97 M3-132 自举阶段 A 完成（RFC-0085）
 
 - `std/selflex.z`（Z 写词法器）+ `selfhost/lex.z` + `tests/selfhost`：**7/7**，180 语料文件与参考
   实现逐文件一致（含错误计数），并纠正 3 处真实语义差异。
 - 现状如实：只做统计口径；token 流/AST/语义/后端未自举，`z build` 仍调用 `zig cc`。
 
-## 4.98 M3-131 自举阶段 B 第 1 步：Z 写 token 流（RFC-0085）
+## 4.98 M3-132 自举阶段 B 第 1 步：Z 写 token 流（RFC-0085）
 
 - `dump_tokens`：完整 token 流（tag/line/col/offset/len），与 `z lex --tokens` 一致。
 - 证据：`tests/selfhost` **9/9**——109 文件 / 644,625 行逐 token 一致；修掉 UTF-8 列宽差异。
 
-## 4.99 M3-131 阶段 B2 判据工具 `z ast`（RFC-0085）
+## 4.99 M3-132 阶段 B2 判据工具 `z ast`（RFC-0085）
 
 - `z ast`：参考实现的顶层声明 dump（含递归类型 shape），作为 B2 对齐判据。
 - 修掉 `z lex --tokens`/`z ast` 的 off-by-one（曾静默跳过第一个文件）；重验 109 文件 / 644,625 行一致。
 
-## 5.0 M3-131 阶段 B2 输入件：Z 侧 token 数组（RFC-0085）
+## 5.0 M3-132 阶段 B2 输入件：Z 侧 token 数组（RFC-0085）
 
 - `std/selflex.z`：`Tok` + `TAG_NAMES`（与 token.zig 枚举同序）+ `lex_into(...)`；parser 的直接输入。
 - 证据：tests/selfhost 10/10 全绿；`./z test std` 52。
 - 未完成：Z 版顶层 parser（初版语法受阻，已删除，未提交半成品）。
 
-## 5.1 M3-131 Windows 窗口程序（RFC-0086）
+## 5.1 M3-132 Windows 窗口程序（RFC-0086）
 
 - 新目标 `x86_64-windows-gnu` + `runtime/zrt_win.c`（含 Win32+GDI 的 `zrt_ui_*` 后端）。
 - 证据：`tests/wingui` **7/7**（PE32+、导入 USER32/GDI32/KERNEL32、14 个 API、Linux headless 运行）。
 
-## 5.2 M3-131 Windows 运行时补齐（RFC-0087）
+## 5.2 M3-132 Windows 运行时补齐（RFC-0087）
 
 - 新增：文件/环境/时钟/原子量/mutex/condvar/scope-spawn-cancel/channel/随机数/**WinSock TCP**。
 - 证据：`tests/winrt` **4/4**——59 个语料程序全部交叉编译到 Windows；TLS 客户端导入 WS2_32+bcrypt。
 
-## 5.3 M3-131 自举阶段 B2：Z 版声明级 parser（RFC-0085）
+## 5.3 M3-132 自举阶段 B2：Z 版声明级 parser（RFC-0085）
 
 - `std/selfparse.z` + `selfhost/ast.z`：与 `z ast` 同格式的声明级 dump。
 - 证据：`tests/selfhost` **12/12**——**112 个语料文件逐文件完全一致**；修掉死循环等三处真实缺陷。
 
-## 5.4 M3-131 Windows 服务端（RFC-0088）
+## 5.4 M3-132 Windows 服务端（RFC-0088）
 
 - `zrt_win_http.c`：HTTP/1.1 服务端（线程/连接）+ WebSocket（SHA-1/base64 自包含）。
 - 证据：`tests/winrt` **6/6**（服务端交叉编译 + `WS2_32.listen/accept` 导入）。
 
-## 5.5 M3-131 阶段 B3 判据工具（RFC-0085）
+## 5.5 M3-132 阶段 B3 判据工具（RFC-0085）
 
 - `z ast --stmts`：语句/表达式 S 表达式 dump（参考实现），作为 B3 对齐判据。
 - 证据：`tests/selfhost` **13/13**。Z 版语句 parser 未完成（需先建小型表达式 AST），半成品已删除。
 
-## 5.6 M3-131 阶段 B3 实现（进行中，RFC-0085）
+## 5.6 M3-132 阶段 B3 实现（进行中，RFC-0085）
 
 - Z 版表达式 AST + 语句/表达式 parser 落地；`selfhost/ast.z --stmts` 同格式。
 - 实测：59 文件里 19 个逐字节一致（40 个待修）；门禁仍只断言声明级 112 文件全等。
 
-## 5.7 M3-131 阶段 B3 覆盖面 19 → 34（RFC-0085）
+## 5.7 M3-132 阶段 B3 覆盖面 19 → 34（RFC-0085）
 
 - 修掉实参孩子节点全局栈交错的结构性 bug；补 `catch`/`orelse` 后缀、字符解码、`error.X`、泛型初始化。
 - 实测：59 文件中 **34 个逐字节一致**；门禁 selfhost 13/13。

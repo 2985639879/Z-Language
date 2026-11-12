@@ -5529,8 +5529,14 @@ const Self = struct {
     fn binaryExpr(self: *Self, buf: *Buf, op: ast.BinaryOp, lhs: *const ast.Expr, rhs: *const ast.Expr) !Val {
         if (op == .and_ or op == .or_) {
             const lv = try self.expr(buf, lhs, Ty.bool_);
+            // M3-132: the RHS is emitted into its own `if (...) { ... }` block, and that block may
+            // declare bounds-check temps (`z_ck*`). The dedupe cache is function-block scoped, so a
+            // temp declared inside this block must not be reused by a later sibling block - that
+            // produced C referencing an undeclared identifier. Clear the cache around the RHS.
+            self.check_cache.clearRetainingCapacity();
             var fresh = Buf.init(self.alloc);
             const rv = try self.expr(&fresh, rhs, Ty.bool_);
+            self.check_cache.clearRetainingCapacity();
             if (fresh.items.len == 0) {
                 const o: []const u8 = if (op == .and_) "&&" else "||";
                 return .{ .text = try self.fmt("(({s}) {s} ({s}))", .{ lv.text, o, rv.text }), .ty = Ty.bool_ };

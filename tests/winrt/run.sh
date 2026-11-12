@@ -63,8 +63,8 @@ else
 fi
 
 # 4) 同一份源码在 Linux 上仍全部可跑（回归保护）
-if sh tests/run.sh >"$TMP/run.log" 2>&1 && grep -q "positive: 50/50" "$TMP/run.log"; then
-    ok "linux e2e corpus still green (50/50)"
+if sh tests/run.sh >"$TMP/run.log" 2>&1 && grep -q "positive: 51/51" "$TMP/run.log"; then
+    ok "linux e2e corpus still green (51/51)"
 else
     bad "linux e2e corpus" "$(grep -E 'positive:|failed' "$TMP/run.log" | head -3)"
 fi
