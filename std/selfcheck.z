@@ -205,6 +205,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_comptime_array_len(toks, n, base);
     // --- 显式类型实参与期望类型冲突
     count += sc_scan_explicit_init_conflict(toks, n, base);
+    // --- 并发：spawn/detach/scope 规则
+    count += sc_scan_concurrency(toks, n, base);
     // --- 可空捕获 / try 内 catch / catch 吞错
     count += sc_scan_capture_non_optional(toks, n, base);
     count += sc_scan_catch_in_try(toks, n, base);
@@ -6303,6 +6305,119 @@ fn sc_scan_catch_swallow(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) ->
         }
         i += 1;
     }
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// C-16：并发诊断（语法层可判定）
+//   E0710 `spawn` 不在 `scope { }` 内     → 报在 `spawn`
+//   E0712 `detach <可失败函数>(...)`      → 报在 `detach`
+//   E0713 `spawn <名字>;`（非命名调用）   → 报在 `spawn`
+//   E0714 `scope` 作值（`= scope {`）      → 报在 `scope`
+// ---------------------------------------------------------------------------
+
+fn sc_scan_concurrency(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var count: usize = 0;
+    // 花括号深度
+    var depth_at = sc_zero_syms();
+    let p_d = (&mut depth_at[0]) as *mut usize;
+    var cur: usize = 0;
+    var di: usize = 0;
+    while (di < n and di < SC_MAX_SYMS) {
+        let td = sc_tk(toks, di);
+        if (td.tag == selflex.tag_id("r_brace")) {
+            if (cur > 0) {
+                cur -= 1;
+            }
+        }
+        * (p_d + di) = cur;
+        if (td.tag == selflex.tag_id("l_brace")) {
+            cur += 1;
+        }
+        di += 1;
+    }
+    // 可失败函数名（用于 E0712）
+    var fb_raw = @alloc(256 * 16) catch |e| {
+        return 0;
+    };
+    let fb: *mut str = fb_raw as *mut str;
+    let nfb = sc_collect_fallible_names(toks, n, src_base, fb, 256);
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_spawn")) {
+            // 是否在某个 `scope {` 内？
+            var inside_scope = false;
+            var q = i;
+            while (q > 0) {
+                q -= 1;
+                let tq = sc_tk(toks, q);
+                if (tq.tag == selflex.tag_id("kw_scope")) {
+                    // 该 scope 之后必须有 `{`，且我们的深度 >= 该 `{` 的深度
+                    var b = q + 1;
+                    while (b < n and sc_is_trivia(sc_tk(toks, b).tag)) {
+                        b += 1;
+                    }
+                    if (b < n and sc_tk(toks, b).tag == selflex.tag_id("l_brace") and *(p_d + i)
+                        >= *(p_d + b) + 1) {
+                        inside_scope = true;
+                        break;
+                    }
+                }
+            }
+            if (not inside_scope) {
+                sc_report("E0710", t.line, t.col);
+                count += 1;
+            } else {
+                // E0713：`spawn <ident>;`（没有调用括号）
+                var k = i + 1;
+                while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                    k += 1;
+                }
+                if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                    var nx = k + 1;
+                    while (nx < n and sc_is_trivia(sc_tk(toks, nx).tag)) {
+                        nx += 1;
+                    }
+                    if (nx < n and sc_tk(toks, nx).tag == selflex.tag_id("semicolon")) {
+                        sc_report("E0713", t.line, t.col);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        // E0712：detach <可失败函数>(...)
+        if (t.tag == selflex.tag_id("kw_detach")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                if (sc_has_name(fb, nfb, sc_name_at(src_base, sc_tk(toks, k)))) {
+                    sc_report("E0712", t.line, t.col);
+                    count += 1;
+                }
+            }
+        }
+        // E0714：`= scope {`（scope 作值）
+        if (t.tag == selflex.tag_id("kw_scope")) {
+            var pv = i;
+            while (pv > 0) {
+                pv -= 1;
+                let pt = sc_tk(toks, pv);
+                if (sc_is_trivia(pt.tag)) {
+                    continue;
+                }
+                if (pt.tag == selflex.tag_id("eq")) {
+                    sc_report("E0714", t.line, t.col);
+                    count += 1;
+                }
+                break;
+            }
+        }
+        i += 1;
+    }
+    @free(fb_raw, 256 * 16);
     return count;
 }
 
