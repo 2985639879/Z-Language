@@ -451,6 +451,25 @@ ALGOS
     fi
 fi
 
+# 16) 阶段 D1-12：**字符串字面量 + .rodata 数据段**（write_str → write(1,...) 系统调用）
+#     逐字节比较 stdout，比只比退出码更强。
+if [ -x "$TMP/zcalc" ]; then
+    SPROG='fn main() -> i32 { write_str("start\n"); let i = 0; while (i < 3) { if (i > 1) { write_str("big\n"); } else { write_str("small\n"); } i = i + 1; } return i; }'
+    if "$TMP/zcalc" "$TMP/z-str-bin" "$SPROG" >/dev/null 2>&1; then
+        chmod +x "$TMP/z-str-bin" 2>/dev/null || true
+        s_out=$("$TMP/z-str-bin" 2>/dev/null)
+        s_rc=$?
+        s_want=$(printf 'start\nsmall\nsmall\nbig')
+        if [ "$s_out" = "$s_want" ] && [ "$s_rc" = "3" ]; then
+            ok "string literals via .rodata: stdout matches byte for byte, exit 3"
+        else
+            bad "string literals via .rodata" "stdout=[$s_out] rc=$s_rc"
+        fi
+    else
+        bad "build string program" "compile failed"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
