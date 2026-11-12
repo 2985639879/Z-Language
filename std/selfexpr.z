@@ -386,6 +386,15 @@ fn cg_arg_reg(i: usize) -> u8 {
     return 2;
 }
 
+/// 把第 i 个整型实参寄存器（rdi/rsi/rdx）从帧槽**整字**取回（`mov reg,[rbp-8*(slot+1)]`）。
+/// 实参一律先求值进帧槽，`call` 指令之前才这样搬进寄存器：实参位置的嵌套调用就再也
+/// 覆盖不到已经装好的实参寄存器（见 fe_primary 的调用分支）。整字搬运对三种载荷都安全：
+/// 指针（切片 ptr、结构体地址的 lea）、枚举打包字（高 32 tag / 低 32 payload）、
+/// 以及标量（callee 序言做 64 位 spill，读值只取低 32 位）。
+fn cg_ld_argreg(code: *mut u8, c: usize, i: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, 0x48, 0x8b, cg_arg_reg(i), slot);
+}
+
 fn cg_ld_eax(code: *mut u8, c: usize, slot: usize) -> usize {
     return cg_fslot(code, c, 0, 0x8b, 0, slot); // mov eax,[rbp-slot]
 }
@@ -2828,7 +2837,9 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         FE_MAX_STRUCTS or FE_CTX_DATA_LEN < FE_CTX_E_T + FE_MAX_ERRORS or FE_CTX_DATA_LEN <
         FE_CTX_FN_F + FE_MAX_FNS or FE_CTX_E_PM + 1 > FE_CTX_DATA_LEN or FE_CTX_NPATCH !=
         FE_CTX_DATA_LEN + 1 or FE_CTX_PATCH_SITES != FE_CTX_NPATCH + 1 or FE_CTX_PATCH_DATA !=
-        FE_CTX_PATCH_SITES + FE_MAX_PATCHES or FE_CTX_PATCH_DATA + FE_MAX_PATCHES != FE_CTX_SIZE) {
+        FE_CTX_PATCH_SITES + FE_MAX_PATCHES or FE_CTX_PSRET != FE_CTX_PATCH_DATA + FE_MAX_PATCHES or
+        FE_CTX_PSREG != FE_CTX_PSRET + 1 or FE_CTX_CALLSRET != FE_CTX_PSREG + 1 or FE_CTX_CALLSRET +
+        FE_MAX_CALLS != FE_CTX_SIZE) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -3052,9 +3063,12 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         var fn_fall = false;
         * (ctx + FE_CTX_FALL) = 0;
         // 每函数重置：sret 指针槽（可失败结构体返回时由序言填）/ 尾表达式结果槽与深度
+        // / 调用点的"待用 sret 目标槽"（见 FE_CTX_PSRET）
         * (ctx + FE_CTX_SRET) = usize_max();
         * (ctx + FE_CTX_TAILK) = usize_max();
         * (ctx + FE_CTX_TAILD) = usize_max();
+        * (ctx + FE_CTX_PSRET) = usize_max();
+        * (ctx + FE_CTX_PSREG) = 1;
         if (kw_at(src, pos, "->") or ce_peek(src, pos) == 45) {
             if (ce_peek(src, pos) == 45) {
                 pos += 1;
@@ -3204,6 +3218,12 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         // 形参入槽：标量直接 spill；结构体形参寄存器里是地址，按 [reg-8k] 拷进本地槽
         * (ctx + FE_CTX_SLOT) = 0;
         var pidx: usize = 0;
+        // 形参 → 实参寄存器用**运行中的寄存器序号** preg，而不是形参下标 pidx：
+        // 切片形参占两个寄存器（ptr,len），所以它后面的形参必须整体后移一格。
+        // 调用方（fe_primary）本来就是按"寄存器计数"布局实参的（切片使 nargs += 2），
+        // 两边曾经各按一套算 —— `fn get(s: []i32, i: i32)` 的 `i` 在 callee 侧读 rsi
+        // （切片的 len）、在 caller 侧放 rdx，值静默错位（旧版还能踩到段错误）。
+        var preg: usize = 0;
         while (pidx < nsym) {
             let tyo2 = *((&mut sym_tyo[0]) as *mut usize + pidx);
             let tyl2 = *((&mut sym_tyl[0]) as *mut usize + pidx);
@@ -3222,9 +3242,9 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 * (ctx + FE_CTX_ELEM + pidx) = psi + 1;
                 * (code + c) = 0x48;
                 * (code + (c + 1)) = 0x89;
-                if (pidx == 0) {
+                if (preg == 0) {
                     *(code + (c + 2)) = 0xbd;
-                } else if (pidx == 1) {
+                } else if (preg == 1) {
                     *(code + (c + 2)) = 0xb5;
                 } else {
                     *(code + (c + 2)) = 0x95;
@@ -3233,9 +3253,9 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 c += 7;
                 * (code + c) = 0x48;
                 * (code + (c + 1)) = 0x89;
-                if (pidx == 0) {
+                if (preg == 0) {
                     *(code + (c + 2)) = 0xb5;
-                } else if (pidx == 1) {
+                } else if (preg == 1) {
                     *(code + (c + 2)) = 0x95;
                 } else {
                     *(code + (c + 2)) = 0x8d;
@@ -3252,9 +3272,9 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 * (ctx + FE_CTX_VBASE + pidx) = base;
                 * (code + c) = 0x48; // mov rax,reg
                 * (code + (c + 1)) = 0x89;
-                if (pidx == 0) {
+                if (preg == 0) {
                     *(code + (c + 2)) = 0xf8;
-                } else if (pidx == 1) {
+                } else if (preg == 1) {
                     *(code + (c + 2)) = 0xf0;
                 } else {
                     *(code + (c + 2)) = 0xd0;
@@ -3283,7 +3303,7 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 var fk2: usize = 0;
                 while (fk2 < nfp) {
                     // mov eax,[reg-8*fk2]：形参寄存器里是结构体地址（disp32，字段数不设上限）
-                    c = cg_mem32(code, c, 0, 0x8b, 0, cg_arg_reg(pidx), (0 - (fk2 * 8)) as u32);
+                    c = cg_mem32(code, c, 0, 0x8b, 0, cg_arg_reg(preg), (0 - (fk2 * 8)) as u32);
                     c = cg_st_eax(code, c, base + fk2); // mov [rbp-8*(base+fk2+1)],eax
                     fk2 += 1;
                 }
@@ -3297,9 +3317,9 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 * (ctx + FE_CTX_VBASE + pidx) = base;
                 * (code + c) = 0x48;
                 * (code + (c + 1)) = 0x89;
-                if (pidx == 0) {
+                if (preg == 0) {
                     *(code + (c + 2)) = 0xbd;
-                } else if (pidx == 1) {
+                } else if (preg == 1) {
                     *(code + (c + 2)) = 0xb5;
                 } else {
                     *(code + (c + 2)) = 0x95;
@@ -3308,9 +3328,9 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 c += 7;
                 * (code + c) = 0x48;
                 * (code + (c + 1)) = 0x89;
-                if (pidx == 0) {
+                if (preg == 0) {
                     *(code + (c + 2)) = 0xb5;
-                } else if (pidx == 1) {
+                } else if (preg == 1) {
                     *(code + (c + 2)) = 0x95;
                 } else {
                     *(code + (c + 2)) = 0x8d;
@@ -3346,7 +3366,7 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 var ak: usize = 0;
                 while (ak < ntot) {
                     // mov eax,[reg-8*ak]（形参寄存器里是数组地址）
-                    c = cg_mem32(code, c, 0, 0x8b, 0, cg_arg_reg(pidx), (0 - (ak * 8)) as u32);
+                    c = cg_mem32(code, c, 0, 0x8b, 0, cg_arg_reg(preg), (0 - (ak * 8)) as u32);
                     c = cg_st_eax(code, c, base + ak); // mov [rbp-8*(base+ak+1)],eax
                     ak += 1;
                 }
@@ -3358,8 +3378,13 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 * (ctx + FE_CTX_VKIND + pidx) = usize_max();
                 * (ctx + FE_CTX_VBASE + pidx) = base;
                 // 64 位 spill：保留实参寄存器的高 32 位（枚举值按"打包字"跨函数传递）
-                c = cg_fslot(code, c, 0x48, 0x89, cg_arg_reg(pidx), base);
+                c = cg_fslot(code, c, 0x48, 0x89, cg_arg_reg(preg), base);
             }
+            preg += if (arrv == FE_VK_SLICE) {
+                2
+            } else {
+                1
+            };
             pidx += 1;
         }
         // 可失败结构体返回（`Set!struct` / `!struct`）：**双通道 ABI**
@@ -3368,17 +3393,25 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         //     （成功 edx=0；失败 eax=0、edx 低 32 位 = tag、高 32 位 = 可选载荷）。
         //   * 序言把 r8 溢出到一个专用帧槽（FE_CTX_SRET）：函数体里的算术/调用会
         //     随意清掉 r8，`return <struct>` 出口再从槽里取回指针。
-        //   * 调用方（`let p = try f();`）在求值实参**之前** `lea r8,[…]`，与
-        //     既有非可失败路径 `lea rdx,[…]` 同一套时序（同一限制：实参里再有
-        //     函数调用会覆盖这个寄存器 —— 既有路径也一样）。
-        if (*(ctx + FE_CTX_FALL) != 0 and *(ctx + FE_CTX_RET) != usize_max()) {
+        //   * 调用方（`let p = try f();` / `catch` 形态）**不在求值实参之前**放寄存器：
+        //     它只把目标帧槽登记进 FE_CTX_PSRET/PSREG，由 `fe_primary` 在求值完全部
+        //     实参之后、`call` 指令之前紧贴地 `lea r8,[…]`（非可失败结构体返回同理由
+        //     `lea rdx,[…]` 走同一条路）。这样实参位置的嵌套调用覆盖不到 sret 指针。
+        //   非可失败的结构体返回（sret 指针在 rdx）同样要溢出：函数体里任何一次调用
+        //   （尤其 `let q = mk(...)` 的 sret `lea rdx`）都会把这个寄存器踩掉 —— 不溢出
+        //   的话 `return <struct>` 就照着一个垃圾地址写字段（静默错值，非段错误）。
+        if (*(ctx + FE_CTX_RET) != usize_max()) {
             let ss = cg_slot_take(ctx, 1);
             if (ss == usize_max()) {
                 err = true; // 槽预算越界（FE_MAX_SLOTS）
                 break;
             }
             * (ctx + FE_CTX_SRET) = ss;
-            c = cg_fslot(code, c, 0x4c, 0x89, 0, ss); // mov [rbp-sret 槽],r8
+            if (*(ctx + FE_CTX_FALL) != 0) {
+                c = cg_fslot(code, c, 0x4c, 0x89, 0, ss); // mov [rbp-sret 槽],r8
+            } else {
+                c = cg_fslot(code, c, 0x48, 0x89, 2, ss); // mov [rbp-sret 槽],rdx
+            }
         }
         // 函数体
         var done = fe1();
@@ -3472,6 +3505,15 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
             fi += 1;
         }
         if (tgt == usize_max()) {
+            @free(code_raw, 65536);
+            return 0;
+        }
+        // 结构体返回（sret）的调用点必须有调用方提供的目标空间（`lea rdx/r8`）。
+        // 前向引用时 `fe_primary` 那一刻认不出返回类型，这里用"全部函数都已登记"的
+        // 信息终审一次：漏了就干净失败 —— 绝不发一个 callee 往垃圾地址写结构体的调用。
+        let ret_r = *(ctx + FE_CTX_FN_R + fi);
+        if (ret_r != usize_max() and *(ctx + FE_CTX_ENUMS + ret_r) == 0 and *(ctx +
+            FE_CTX_CALLSRET + ci) == 0) {
             @free(code_raw, 65536);
             return 0;
         }
@@ -3793,7 +3835,10 @@ fn fe64() -> [64]usize {
 //   [425]      NPATCH                   已登记的重定位条数（≤ FE_MAX_PATCHES = 64）
 //   [426..490) PATCH_SITES [FE_MAX_PATCHES] 每条 `lea rsi/rdx/rax,[rip+disp32]` 的 disp 偏移
 //   [490..554) PATCH_DATA  [FE_MAX_PATCHES] 对应数据段偏移（回填时 target = code_len + doff）
-//   FE_CTX_SIZE = 554（必须等于 fe_ctx_zero() 的数组长度）
+//   [554]      PSRET                    本次调用待用的 sret 目标帧槽（usize_max = 不是）
+//   [555]      PSREG                    sret 指针进哪个寄存器：1 = rdx、2 = r8
+//   [556..620) CALLSRET  [FE_MAX_CALLS] 每个调用点是否已登记 sret 目标（回填阶段终审）
+//   FE_CTX_SIZE = 620（必须等于 fe_ctx_zero() 的数组长度）
 // 数据段游标/重定位表**必须待在 ctx 尾部**（> FE_CTX_POOL_END）：它们曾经直接寻址
 // `ctx[0]`/`ctx[1]`/`ctx[2..66)`/`ctx[66..130)`，与 ST_/FLD_ 池重叠 —— 同一函数里先 `write_str`
 // 再用结构体会读坏结构体表（干净编译失败，不是静默错码）。下面的布局自检会拦住这类改名回归。
@@ -3878,7 +3923,23 @@ const FE_CTX_PATCH_DATA: usize = 490;
 /// 单次 `compile_fn_core` 里数据段重定位的容量（每条字符串输出/字面量占一条）。
 /// 超了干净报错（`*err = true`），不越界写 ctx。
 const FE_MAX_PATCHES: usize = 64;
-const FE_CTX_SIZE: usize = 554;
+/// [554] **待用**的 sret 目标帧槽号（usize_max() = 本次调用不是"调用方提供 sret 空间"）。
+/// 结构体返回的调用点（`let p = f(...);`、`let p = try f(...);`、`catch` 形态）在求值
+/// 实参**之前**登记目标槽，`fe_primary` 在求值完全部实参之后、`call` 指令**之前**才发
+/// `lea rdx,[…]` / `lea r8,[…]`。这样实参位置的嵌套调用再怎么折腾 rdx/r8 也覆盖不到
+/// sret 指针（历史缺陷：指针先放进寄存器，实参里的调用把它踩掉 → 静默写错地址）。
+/// 由 `fe_primary` 取出后立刻清成 usize_max()，所以实参里的嵌套调用不会误用它。
+const FE_CTX_PSRET: usize = 554;
+/// [555] 上面那个 sret 指针该进哪个寄存器：1 = rdx（不可失败结构体返回的既有约定），
+/// 2 = r8（可失败结构体返回的双通道 ABI：rdx 被错误 tag 占用）。
+const FE_CTX_PSREG: usize = 555;
+/// [FE_MAX_CALLS] 每个调用点是否**已经**为结构体返回登记了 sret 目标槽
+/// （1 = 调用点发了 `lea rdx/r8`，0 = 没有）。`fe_primary` 记调用点时顺手写一格；
+/// 回填阶段（全部函数都已登记）终审：被调方是结构体返回而这里为 0 → 干净失败。
+/// 这一格专门拦"前向引用"：callee 定义在调用点后面时，`fe_primary` 那一刻还不知道
+/// 它返回结构体（FN 表里没有），若不终审就会发出"callee 往垃圾地址写结构体"的调用。
+const FE_CTX_CALLSRET: usize = 556;
+const FE_CTX_SIZE: usize = 620;
 /// VKIND 取值：切片（ptr 在 VBASE 槽、len 在 VBASE+1 槽）
 const FE_VK_SLICE: usize = 254;
 /// VKIND 取值：字符串字面量值（ptr 在 VBASE 槽、len 在 VBASE+1 槽，ptr 指向 .rodata）
@@ -4084,8 +4145,74 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [554]usize {
-    return [554]usize{
+fn fe_ctx_zero() -> [620]usize {
+    return [620]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -4845,6 +4972,26 @@ fn fe_fn_struct_ret(ctx: *mut usize, src: str, off: usize, len: usize) -> usize 
     return usize_max();
 }
 
+/// 函数名 → "返回类型是不是非枚举结构体"（sret 形态）：返回 struct 池下标 + 1，0 = 不是。
+/// 只用于调用点的**拒绝判据**（结构体返回的调用必须有调用方提供的 sret 空间）。
+/// 名字尚未登记（函数定义在后面）时返回 0 —— 与既有"前向引用的结构体返回不支持"一致。
+fn fe_fn_ret_struct1(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
+    let n = *(ctx + FE_CTX_FN_N);
+    var i: usize = 0;
+    while (i < n) {
+        if (*(ctx + FE_CTX_FN_L + i) == len and str_eq_at(src, *(ctx + FE_CTX_FN_O + i), off,
+            len)) {
+            let r = *(ctx + FE_CTX_FN_R + i);
+            if (r != usize_max() and *(ctx + FE_CTX_ENUMS + r) == 0) {
+                return r + 1;
+            }
+            return 0;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
 /// 函数名 → 可失败标记：1 = 可失败（返回 `Set!T`/`!T`），2 = 已知但不可失败，
 /// 0 = 未知（可能定义在后面；调用点回填时才解析，按可失败处理）。
 fn fe_fn_fallible(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
@@ -4964,6 +5111,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         // "最后一条语句"标志：在**块终止判定之后**、语句开头清 0，`return` 分支置 1、
         // 尾表达式分支置 2（见 FE_CTX_LASTK）。放在 `}` 判定之前会把最后一条语句的标志擦掉。
         * (ctx + FE_CTX_LASTK + depth) = 0;
+        // 语句开头清"待用 sret 目标"：结构体返回的调用点只在本条语句里登记它，
+        // 一条语句用完即弃 —— 任何走错分支的残留都不能影响下一条语句的调用。
+        * (ctx + FE_CTX_PSRET) = usize_max();
         if (kw_at(src, *pos, "return")) {
             *pos += 6;
             // 本条语句是 `return`（三种返回形态都算）：块 handler 靠这个事实确认块以 return 收尾
@@ -5063,9 +5213,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             }
             // 结构体返回：`return <结构体变量>;` → 拷到 sret 指针
             //   * 不可失败函数：sret 指针由调用方放在 rdx（既有约定，不动）。
-            //   * 可失败函数（`Set!struct`）：rdx 是错误 tag 通道，指针改走 r8 →
-            //     序言已把它溢出到 FE_CTX_SRET 槽；这里取回指针做字段拷贝，
+            //   * 可失败函数（`Set!struct`）：rdx 是错误 tag 通道，指针改走 r8，
             //     拷完再把 edx 清零（成功 = 没有错误）。
+            //   * 两种形态的指针都由**序言溢出到 FE_CTX_SRET 槽**，这里统一取回：
+            //     函数体里任何一次调用都可能覆盖 rdx/r8。
             let retsi = *(ctx + FE_CTX_RET);
             if (retsi != usize_max() and sc_tk_start(src, *pos)) {
                 let ro = *pos;
@@ -5077,14 +5228,14 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     let rbase = *(ctx + FE_CTX_VBASE + rsym);
                     let rnf = *(ctx + FE_CTX_ST_NF + retsi);
                     var rk: usize = 0;
-                    if (*(ctx + FE_CTX_FALL) != 0) {
-                        let srst = *(ctx + FE_CTX_SRET);
-                        if (srst == usize_max()) {
-                            *err = true; // 不应发生：可失败结构体返回的序言必定分配了 sret 槽
-                            return c;
-                        }
-                        c = cg_ld_rdx(code, c, srst); // mov rdx,[rbp-sret 槽]
+                    // sret 指针两种形态（可失败 → 序言溢出的是 r8、不可失败 → rdx）都统一
+                    // 从 FE_CTX_SRET 槽取回：函数体里任何一次调用都可能覆盖那个寄存器。
+                    let srst = *(ctx + FE_CTX_SRET);
+                    if (srst == usize_max()) {
+                        *err = true; // 不应发生：结构体返回的序言必定分配了 sret 槽
+                        return c;
                     }
+                    c = cg_ld_rdx(code, c, srst); // mov rdx,[rbp-sret 槽]
                     while (rk < rnf) {
                         c = cg_ld_eax(code, c, rbase + rk); // mov eax,[rbp-8*(rbase+rk+1)]
                         // mov [rdx-8*rk],eax（sret 指针 + disp32）
@@ -6776,7 +6927,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (ctx + FE_CTX_VKIND + idx3) = retid;
                         * (ctx + FE_CTX_VBASE + idx3) = base3;
                         * ns += 1;
-                        c = cg_lea_rdx(code, c, base3); // lea rdx,[rbp-8*(base3+1)]
+                        // sret 指针**不在这里**进寄存器：实参里若还有调用，那个调用会把 rdx
+                        // 覆盖掉（结构体就写到垃圾地址上）。这里只登记目标槽，由 fe_primary
+                        // 在求值完所有实参之后、`call` 之前紧贴地 `lea rdx,[…]`。
+                        * (ctx + FE_CTX_PSRET) = base3;
+                        * (ctx + FE_CTX_PSREG) = 1;
                         * pos = co;
                         c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
                             f_np, nf, cs, cto, ctl, nc, ctx);
@@ -7125,7 +7280,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             * (ctx + FE_CTX_VBASE + *ns) = sbase5;
                             * (ctx + FE_CTX_ARR + *ns) = 0;
                             * ns += 1;
-                            c = cg_fslot(code, c, 0x4c, 0x8d, 0, sbase5); // lea r8,[rbp-8*(sbase5+1)]
+                            // sret 指针改成"登记目标槽"：由 fe_primary 在 `call` 前紧贴地
+                            // `lea r8,[…]`（实参里的嵌套调用会清掉 r8，见 FE_CTX_PSRET）。
+                            * (ctx + FE_CTX_PSRET) = sbase5;
+                            * (ctx + FE_CTX_PSREG) = 2;
                             * pos = call_o;
                             c = fe_primary(code, c, src, pos, err, so, sl, ns, f_off, f_len,
                                 f_start, f_np, nf, cs, cto, ctl, nc, ctx);
@@ -7217,7 +7375,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (ctx + FE_CTX_VBASE + *ns) = sbase5;
                         * (ctx + FE_CTX_ARR + *ns) = 0;
                         * ns += 1;
-                        c = cg_fslot(code, c, 0x4c, 0x8d, 0, sbase5); // lea r8,[rbp-8*(sbase5+1)]
+                        // 同上：sret 指针由 fe_primary 在 `call` 前紧贴地 `lea r8,[…]`
+                        * (ctx + FE_CTX_PSRET) = sbase5;
+                        * (ctx + FE_CTX_PSREG) = 2;
                     }
                     * pos = call_o;
                     c = fe_primary(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
@@ -7829,8 +7989,32 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             return c0 + 5;
         }
         if (ce_peek(src, *pos) == 40) {
-            // 调用：先求参（最多 3 个），再 call 占位
+            // 调用：**先把每个实参求值进帧槽**（从左到右），全部求完再紧贴 `call`
+            // 把槽搬进 rdi/rsi/rdx（sret 指针同样在 `call` 前才 lea）。
+            // 为什么必须这样：实参位置的嵌套调用会覆盖已经装好的实参寄存器
+            // （历史缺陷 `add(9, sq(4))` 得 20 而不是 25 —— rdi 先装了 9，`sq(4)` 的
+            // 调用把 rdi 写成 4）。槽池 3 个（实参寄存器最多 3 个；切片实参占 ptr/len
+            // 两格）；池子取不到时显式报错，绝不发错位移。池子在本条 `call` 之后释放，
+            // 兄弟调用之间复用，不会把 FE_MAX_SLOTS 一点点吃掉。
             *pos += 1;
+            let abase = cg_slot_take(ctx, 3);
+            if (abase == usize_max()) {
+                *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                return c0;
+            }
+            // 本次调用自己的 sret 目标（结构体返回的调用点在求值实参**之前**登记）。
+            // 取走后立刻清空：实参里的嵌套调用看不到它，就不会抢在错误的 `call` 前 lea。
+            let psret = *(ctx + FE_CTX_PSRET);
+            let psreg = *(ctx + FE_CTX_PSREG);
+            * (ctx + FE_CTX_PSRET) = usize_max();
+            // 结构体返回（sret）的被调方必须由调用方提供目标空间：语句形态（`let p = f();`、
+            // `let p = try f();`、`catch` 形态）会把目标槽登记进 FE_CTX_PSRET。
+            // 表达式位置（`f().x`、`add(mk(1,2), 3)`）没有目标槽 → 显式拒绝：
+            // 否则 callee 会照着 rdx/r8 里的垃圾地址写结构体（旧版是段错误/静默错值）。
+            if (psret == usize_max() and fe_fn_ret_struct1(ctx, src, no, nl) != 0) {
+                *err = true;
+                return c0;
+            }
             var nargs: usize = 0;
             var c = c0;
             var arg_regs = fe8();
@@ -7844,8 +8028,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     *pos += 1;
                     continue;
                 }
-                // 内联整数组切片实参 `ARR[0..]`：ptr(lea) → reg[k]，len(imm) → reg[k+1]
-                if (sc_tk_start(src, *pos) and nargs <= 1) {
+                // 内联整数组切片实参 `ARR[0..]`：ptr(lea) → 实参槽 k，len(imm) → 实参槽 k+1
+                if (sc_tk_start(src, *pos)) {
                     let io8 = *pos;
                     let ia8 = sx_scan_ident(src, io8);
                     let il8 = ia8 - io8;
@@ -7872,25 +8056,20 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                                     ir8 += 1;
                                     let isym8 = fe_sym_find(so, sl, *ns, src, io8, il8);
                                     if (isym8 != usize_max() and *(ctx + FE_CTX_ARR + isym8) > 0) {
+                                        if (nargs > 1) {
+                                            // 切片实参要占**两个**实参寄存器（ptr,len）：
+                                            // 只有前两位放得下（rdi/rsi 或 rsi/rdx）→ 显式拒绝
+                                            *err = true;
+                                            return c;
+                                        }
                                         let ibase8 = *(ctx + FE_CTX_VBASE + isym8);
                                         let ilen8 = *(ctx + FE_CTX_ARR + isym8);
-                                        * (code + c) = 0x48; // lea reg[k],[rbp-8*(base+1)]
-                                        * (code + (c + 1)) = 0x8d;
-                                        if (nargs == 0) {
-                                            *(code + (c + 2)) = 0xbd; // rdi
-                                        } else {
-                                            *(code + (c + 2)) = 0xb5;
-                                        }
-                                        put32le(code, c + 3, (0 - ((ibase8 + 1) * 8)) as u32);
-                                        c += 7;
-                                        // mov reg[k+1]d, imm32(len)
-                                        if (nargs == 0) {
-                                            *(code + c) = 0xbe; // esi
-                                        } else {
-                                            *(code + c) = 0xba; // edx
-                                        }
-                                        put32le(code, c + 1, ilen8 as u32);
-                                        c += 5;
+                                        // lea rax,[rbp-8*(base+1)] → 实参槽 k（切片指针，整字）
+                                        c = cg_fslot(code, c, 0x48, 0x8d, 0, ibase8);
+                                        c = cg_st_rax(code, c, abase + nargs);
+                                        // mov dword [rbp-实参槽 k+1], imm32(len)
+                                        c = cg_st_dword_imm(code, c, abase + nargs + 1, ilen8 as
+                                            u32);
                                         * pos = ir8;
                                         ce_skip_ws(src, pos);
                                         if (ce_peek(src, *pos) == 44) {
@@ -7904,36 +8083,27 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         }
                     }
                 }
-                // 切片变量实参：ptr → reg[k]，len → reg[k+1]
+                // 切片变量实参：ptr → 实参槽 k，len → 实参槽 k+1
                 // （字符串字面量值同构：ptr 槽 + len 槽，按同样两寄存器传）
-                if (sc_tk_start(src, *pos) and nargs <= 1) {
+                if (sc_tk_start(src, *pos)) {
                     let so8 = *pos;
                     let sa8 = sx_scan_ident(src, so8);
                     let sl8 = sa8 - so8;
                     let ssym8 = fe_sym_find(so, sl, *ns, src, so8, sl8);
                     if (ssym8 != usize_max() and (*(ctx + FE_CTX_VKIND + ssym8) == FE_VK_SLICE
                         or *(ctx + FE_CTX_VKIND + ssym8) == FE_VK_STRLIT)) {
+                        if (nargs > 1) {
+                            // 切片实参占两个实参寄存器，只有前两位放得下 → 显式拒绝
+                            // （绝不让它掉进下面的"结构体按地址传"分支：那会传 &ptr 槽）
+                            *err = true;
+                            return c;
+                        }
                         let ps8 = *(ctx + FE_CTX_VBASE + ssym8);
-                        // mov reg[nargs], [rbp-ptr]
-                        * (code + c) = 0x48;
-                        * (code + (c + 1)) = 0x8b;
-                        if (nargs == 0) {
-                            *(code + (c + 2)) = 0xbd;
-                        } else {
-                            *(code + (c + 2)) = 0xb5;
-                        }
-                        put32le(code, c + 3, (0 - ((ps8 + 1) * 8)) as u32);
-                        c += 7;
-                        // mov reg[nargs+1], [rbp-len]
-                        * (code + c) = 0x48;
-                        * (code + (c + 1)) = 0x8b;
-                        if (nargs == 0) {
-                            *(code + (c + 2)) = 0xb5;
-                        } else {
-                            *(code + (c + 2)) = 0x95;
-                        }
-                        put32le(code, c + 3, (0 - ((ps8 + 2) * 8)) as u32);
-                        c += 7;
+                        // ptr → 实参槽 k（整字），len → 实参槽 k+1
+                        c = cg_ld_rax(code, c, ps8); // mov rax,[rbp-ptr]
+                        c = cg_st_rax(code, c, abase + nargs);
+                        c = cg_ld_eax(code, c, ps8 + 1); // mov eax,[rbp-len]
+                        c = cg_st_eax(code, c, abase + nargs + 1);
                         * pos = sa8;
                         // 跳过 `,` 或 `)` 的通用处理
                         ce_skip_ws(src, pos);
@@ -7994,16 +8164,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         * (code + (c + 1)) = 0x09;
                         * (code + (c + 2)) = 0xc8;
                         c += 3;
-                        * (code + c) = 0x48; // mov reg[nargs],rax
-                        * (code + (c + 1)) = 0x89;
-                        if (nargs == 0) {
-                            *(code + (c + 2)) = 0xc7; // rdi
-                        } else if (nargs == 1) {
-                            *(code + (c + 2)) = 0xc6; // rsi
-                        } else {
-                            *(code + (c + 2)) = 0xc2; // rdx
-                        }
-                        c += 3;
+                        c = cg_st_rax(code, c, abase + nargs); // 打包字 → 实参槽
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 44) {
                             *pos += 1;
@@ -8043,15 +8204,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                             * (code + (c + 1)) = 0x09;
                             * (code + (c + 2)) = 0xc8;
                             c += 3;
-                            * (code + c) = 0x48; // mov reg[nargs],rax
-                            * (code + (c + 1)) = 0x89;
-                            * (code + (c + 2)) = 0xc7;
-                            if (nargs == 1) {
-                                *(code + (c + 2)) = 0xc6;
-                            } else if (nargs == 2) {
-                                *(code + (c + 2)) = 0xc2;
-                            }
-                            c += 3;
+                            c = cg_st_rax(code, c, abase + nargs); // 打包字 → 实参槽
                             * pos = ea;
                             ce_skip_ws(src, pos);
                             if (ce_peek(src, *pos) == 44) {
@@ -8069,9 +8222,17 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     let aa = sx_scan_ident(src, ao);
                     let al = aa - ao;
                     let asym = fe_sym_find(so, sl, *ns, src, ao, al);
-                    if (asym != usize_max() and *(ctx + FE_CTX_VKIND + asym) != FE_VK_ENUMV and (
-                        *(ctx + FE_CTX_VKIND + asym) != usize_max() or *(ctx + FE_CTX_ARR + asym) >
-                        0) and nargs < 3) {
+                    // 切片 / 字符串字面量 / 错误值都**不是**结构体值：它们的首槽不是
+                    // 结构体字段基址（切片首槽是 ptr、错误值首槽是 tag），按"结构体地址"
+                    // 传就是静默错值。切片走上面的两寄存器分支，错误值显式拒绝。
+                    if (asym != usize_max() and *(ctx + FE_CTX_VKIND + asym) == FE_VK_ERRV) {
+                        *err = true;
+                        return c;
+                    }
+                    if (asym != usize_max() and *(ctx + FE_CTX_VKIND + asym) != FE_VK_ENUMV and
+                        *(ctx + FE_CTX_VKIND + asym) != FE_VK_SLICE and *(ctx + FE_CTX_VKIND + asym)
+                        != FE_VK_STRLIT and (*(ctx + FE_CTX_VKIND + asym) != usize_max() or *(ctx +
+                        FE_CTX_ARR + asym) > 0) and nargs < 3) {
                         var aq = aa;
                         while (aq < @len(src) and (src[aq] == 32 or src[aq] == 9 or is_line_end(
                             src[aq]))) {
@@ -8079,8 +8240,9 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         }
                         if (aq >= @len(src) or (src[aq] != 46 and src[aq] != 91)) {
                             let vbase2 = *(ctx + FE_CTX_VBASE + asym);
-                            // lea reg[nargs],[rbp-8*(vbase2+1)]（disp32）
-                            c = cg_fslot(code, c, 0x48, 0x8d, cg_arg_reg(nargs), vbase2);
+                            // lea rax,[rbp-8*(vbase2+1)] → 实参槽（结构体按地址传，整字）
+                            c = cg_fslot(code, c, 0x48, 0x8d, 0, vbase2);
+                            c = cg_st_rax(code, c, abase + nargs);
                             * pos = aa;
                             passed_struct = true;
                         }
@@ -8096,25 +8258,48 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         *err = true;
                         return c;
                     }
-                    // 结果 eax → rdi/rsi/rdx
-                    if (nargs == 0) {
-                        *(code + c) = 0x89;
-                        * (code + (c + 1)) = 0xc7;
-                    } else if (nargs == 1) {
-                        *(code + c) = 0x89;
-                        * (code + (c + 1)) = 0xc6;
-                    } else {
-                        *(code + c) = 0x89;
-                        * (code + (c + 1)) = 0xc2;
-                    }
-                    c += 2;
+                    // 结果 eax → 实参槽（整字存；标量只有低 32 位有意义，callee 只读低 32）
+                    c = cg_st_rax(code, c, abase + nargs);
                 }
                 nargs += 1;
+            }
+            // 实参全部求值完毕（实参位置的嵌套调用都已结束）→ **紧贴 `call`** 把帧槽搬进
+            // rdi/rsi/rdx。这一步之后到 `call` 之间不再生成任何可能覆盖实参寄存器的指令。
+            var akr: usize = 0;
+            while (akr < nargs) {
+                c = cg_ld_argreg(code, c, akr, abase + akr); // mov reg[k],[rbp-实参槽]
+                akr += 1;
+            }
+            // sret 指针（结构体返回的调用方空间）同样在这里才 lea：
+            // r8 = 可失败结构体返回（双通道 ABI），rdx = 不可失败结构体返回（既有约定）。
+            if (psret != usize_max()) {
+                if (psreg == 2) {
+                    c = cg_fslot(code, c, 0x4c, 0x8d, 0, psret); // lea r8,[rbp-8*(psret+1)]
+                } else if (nargs >= 3) {
+                    // sret 指针走 rdx，而第 3 个整型实参也占 rdx：这个 ABI 组合无法同时满足
+                    // → 显式拒绝（绝不发"指针被实参覆盖"的静默错码）。
+                    *err = true;
+                    return c;
+                } else {
+                    c = cg_lea_rdx(code, c, psret); // lea rdx,[rbp-8*(psret+1)]
+                }
+            }
+            // 实参槽到此无主（值已经在寄存器里）：把水位退回池底，兄弟调用可以复用，
+            // 否则整个函数的多处调用会把 FE_MAX_SLOTS 一点点吃光。
+            if (not cg_slot_mark(ctx, abase)) {
+                *err = true; // 不应发生：abase 必定 ≤ FE_MAX_SLOTS-3
+                return c;
             }
             if (*nc >= FE_MAX_CALLS) {
                 *err = true;
                 return c;
             }
+            // 记下"本调用点有没有为结构体返回登记 sret 目标"（回填阶段终审用）
+            * (ctx + FE_CTX_CALLSRET + *nc) = if (psret != usize_max()) {
+                1
+            } else {
+                0
+            };
             * (cs + *nc) = c;
             * (cto + *nc) = no;
             * (ctl + *nc) = nl;

@@ -963,6 +963,39 @@ fn main() -> i32 { let r = f() catch |e| { match e { .bad(v) => { return v; } .w
     [ "$ep_ok" = "1" ] && ok "error payloads: .bad(v) pattern, payload through try, payload-free variant coexists" || bad "error payloads" "see above"
 fi
 
+# 37) 实参求值不覆盖实参寄存器（静默错码回归；M3-192 修）
+if [ -x "$TMP/zcalc" ]; then
+    af_ok=1
+    run_af() {
+        rm -f "$TMP/af.bin"
+        if ! "$TMP/zcalc" "$TMP/af.bin" "$1" >/dev/null 2>&1; then af_ok=0; echo "  argfix: compile failed"; return; fi
+        chmod +x "$TMP/af.bin" 2>/dev/null || true
+        "$TMP/af.bin" >/dev/null 2>&1
+        [ "$?" = "$2" ] || { af_ok=0; echo "  argfix: want $2"; }
+    }
+    run_af 'fn sq(x: i32) -> i32 { return x * x; } fn add(a: i32, b: i32) -> i32 { return a + b; } fn main() -> i32 { return add(9, sq(4)); }' 25
+    [ "$af_ok" = "1" ] && run_af 'fn g(x: i32) -> i32 { return x + 1; } fn h(x: i32) -> i32 { return x + 2; } fn k(x: i32) -> i32 { return x + 3; } fn f(a: i32, b: i32, c: i32) -> i32 { return a * 10 + b + c; } fn main() -> i32 { return f(g(1), h(2), k(3)); }' 30
+    [ "$af_ok" = "1" ] && run_af 'fn g(x: i32) -> i32 { return x + 1; } fn h(x: i32) -> i32 { return x + 2; } fn add(a: i32, b: i32) -> i32 { return a + b; } fn main() -> i32 { return add(g(h(1)), 2); }' 6
+    [ "$af_ok" = "1" ] && run_af 'fn inc(x: i32) -> i32 { return x + 1; } fn fact(n: i32) -> i32 { if (n <= 1) { return 1; } return n * fact(inc(n) - 2); } fn main() -> i32 { return fact(5); }' 120
+    [ "$af_ok" = "1" ] && ok "argument evaluation is slot-based: nested calls in every position no longer clobber arg registers" || bad "argument register clobber" "see above"
+fi
+
+# 38) 诊断扫描器在最大文件上必须"够快"（曾因 O(n^2) 达 10s，现在线性）
+if [ -x "$TMP/zdiag" ]; then
+    big=$(ls -S std/*.z 2>/dev/null | head -1)
+    if [ -n "$big" ]; then
+        t0=$(date +%s%N)
+        "$TMP/zdiag" "$big" >/dev/null 2>&1
+        t1=$(date +%s%N)
+        ms=$(( (t1 - t0) / 1000000 ))
+        if [ "$ms" -lt 10000 ]; then
+            ok "diagnostic scanner stays fast on the largest std file (${ms}ms on $(basename "$big"); bound 10000ms)"
+        else
+            bad "scanner performance" "${ms}ms on $(basename "$big") exceeds the 10000ms bound"
+        fi
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
