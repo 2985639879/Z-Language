@@ -379,7 +379,7 @@ const FE_MAX_SLOTS: usize = 240;
 
 /// 槽位移：两补码的 -(8*(slot+1))
 fn cg_fdisp(slot: usize) -> u32 {
-    return (0 - ((slot + 1) * 8)) as u32;
+    return (4294967296 - ((slot + 1) * 8)) as u32;
 }
 
 /// 发一条 `REX? op modrm disp32`（mod=10、reg=regf、base=base 寄存器号 0..7），
@@ -2880,7 +2880,13 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         FE_CTX_ENUMS < FE_CTX_ELEM + FE_MAX_SYMS or FE_CTX_E_T + FE_MAX_ERRORS > FE_CTX_E_N or
         FE_CTX_FN_F + FE_MAX_FNS > FE_CTX_FN_N or FE_CTX_LASTK + 10 > FE_CTX_SIZE or FE_CTX_E_PM !=
         FE_CTX_LASTK + 10 or FE_CTX_SRET != FE_CTX_POOL_END - 3 or FE_CTX_TAILK != FE_CTX_SRET + 1
-        or FE_CTX_TAILD != FE_CTX_TAILK + 1 or FE_CTX_POOL_END != FE_CTX_TAILD + 1) {
+        or FE_CTX_TAILD != FE_CTX_TAILK + 1 or FE_CTX_POOL_END != FE_CTX_TAILD + 1 or FE_CTX_FLD_TO
+        != FE_CTX_IOIMP + 1 or FE_CTX_FLD_TL != FE_CTX_FLD_TO + FE_MAX_STRUCTS * FE_MAX_FIELDS or
+        FE_CTX_K_OFF != FE_CTX_FLD_TL + FE_MAX_STRUCTS * FE_MAX_FIELDS or FE_CTX_K_LEN !=
+        FE_CTX_K_OFF + FE_MAX_CONSTS or FE_CTX_K_K != FE_CTX_K_LEN + FE_MAX_CONSTS or FE_CTX_K_V !=
+        FE_CTX_K_K + FE_MAX_CONSTS or FE_CTX_K_AB != FE_CTX_K_V + FE_MAX_CONSTS or FE_CTX_K_AL !=
+        FE_CTX_K_AB + FE_MAX_CONSTS or FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SIZE
+        != FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -2899,7 +2905,10 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         FE_CTX_PATCH_SITES + FE_MAX_PATCHES or FE_CTX_PSRET != FE_CTX_PATCH_DATA + FE_MAX_PATCHES or
         FE_CTX_PSREG != FE_CTX_PSRET + 1 or FE_CTX_CALLSRET != FE_CTX_PSREG + 1 or FE_CTX_FN_V !=
         FE_CTX_CALLSRET + FE_MAX_CALLS or FE_CTX_RETV != FE_CTX_FN_V + FE_MAX_FNS or FE_CTX_RETE !=
-        FE_CTX_RETV + 1 or FE_CTX_IOIMP != FE_CTX_RETE + 1 or FE_CTX_SIZE != FE_CTX_IOIMP + 1) {
+        FE_CTX_RETV + 1 or FE_CTX_IOIMP != FE_CTX_RETE + 1 or FE_CTX_FLD_TO != FE_CTX_IOIMP + 1 or
+        FE_CTX_FLD_TL != FE_CTX_FLD_TO + FE_MAX_STRUCTS * FE_MAX_FIELDS or FE_CTX_K_OFF !=
+        FE_CTX_FLD_TL + FE_MAX_STRUCTS * FE_MAX_FIELDS or FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR
+        != FE_CTX_SIZE) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -2910,6 +2919,10 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
     // 顶层 `error Set { v1, v2 }`：登记错误变体 → tag（切片 ABI：tag 在 edx，0 = 成功）
     var escan_pos: usize = 0;
     fe_ctx_scan_errors(ctx, src, &mut escan_pos, &mut sc_err);
+    // 顶层 `const NAME: T = <常量表达式>;`：**在任何函数代码生成之前**求值到 ctx 的常量表
+    // （引用点只发射字面量/槽；把求值推迟到运行期就等于"运行期算 comptime"）。
+    var kscan_pos: usize = 0;
+    fe_ctx_scan_consts(ctx, src, &mut kscan_pos, &mut sc_err);
     if (sc_err) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
@@ -3078,6 +3091,26 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
             }
             continue;
         }
+        // `const NAME: T = <常量表达式>;`：值已在预扫描里求好（见 fe_ctx_scan_consts），
+        // 这里只跳过声明本身。花括号深度跟踪是必需的：comptime 块里有 `;`。
+        if (kw_at(src, pos, "const")) {
+            var cd: usize = 0;
+            while (pos < @len(src)) {
+                let ch2 = ce_peek(src, pos);
+                if (ch2 == 123 or ch2 == 40 or ch2 == 91) {
+                    cd += 1;
+                } else if (ch2 == 125 or ch2 == 41 or ch2 == 93) {
+                    if (cd > 0) {
+                        cd -= 1;
+                    }
+                } else if (ch2 == 59 and cd == 0) {
+                    pos += 1;
+                    break;
+                }
+                pos += 1;
+            }
+            continue;
+        }
         if (not kw_at(src, pos, "fn")) {
             err = true;
             break;
@@ -3120,6 +3153,12 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
             if (ce_peek(src, pos) == 44) {
                 pos += 1;
                 continue;
+            }
+            if (ct_kw(src, pos, "comptime")) {
+                fe_diag("selfexpr", "error[E0901]: 形参 ", src, pos, 8,
+                    " 是 comptime 形参 —— --cc=self 不支持（comptime 值参数要按实参单态化：本后端不做泛型实例化，也不求值 comptime 形参）");
+                err = true;
+                break;
             }
             let po = pos;
             pos = sx_scan_ident(src, pos);
@@ -3449,7 +3488,7 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 } else {
                     *(code + (c + 2)) = 0x95;
                 }
-                put32le(code, c + 3, (0 - ((base + 1) * 8)) as u32);
+                put32le(code, c + 3, (4294967296 - ((base + 1) * 8)) as u32);
                 c += 7;
                 * (code + c) = 0x48;
                 * (code + (c + 1)) = 0x89;
@@ -3460,7 +3499,7 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 } else {
                     *(code + (c + 2)) = 0x8d;
                 }
-                put32le(code, c + 3, (0 - ((base + 2) * 8)) as u32);
+                put32le(code, c + 3, (4294967296 - ((base + 2) * 8)) as u32);
                 c += 7;
             } else if (psi != usize_max() and arrv == 0 and *(ctx + FE_CTX_ENUMS + psi) != 0) {
                 // 枚举类型形参：实参是打包字（高 32 = tag、低 32 = payload）→ 拆进两个槽
@@ -3507,8 +3546,8 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 var fk2: usize = 0;
                 while (fk2 < nfp) {
                     // mov rax,[reg-8*fk2]：形参寄存器里是结构体地址（disp32，字段数不设上限）
-                    c = cg_mem32(code, c, 0x48, 0x8b, 0, cg_arg_reg(preg), (0 - (fk2 * 8)) as
-                        u32);
+                    c = cg_mem32(code, c, 0x48, 0x8b, 0, cg_arg_reg(preg), (4294967296 - (fk2 *
+                        8)) as u32);
                     c = cg_st_q(code, c, base + fk2); // mov [rbp-8*(base+fk2+1)],rax
                     fk2 += 1;
                 }
@@ -3529,7 +3568,7 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 } else {
                     *(code + (c + 2)) = 0x95;
                 }
-                put32le(code, c + 3, (0 - ((base + 1) * 8)) as u32);
+                put32le(code, c + 3, (4294967296 - ((base + 1) * 8)) as u32);
                 c += 7;
                 * (code + c) = 0x48;
                 * (code + (c + 1)) = 0x89;
@@ -3540,7 +3579,7 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 } else {
                     *(code + (c + 2)) = 0x8d;
                 }
-                put32le(code, c + 3, (0 - ((base + 2) * 8)) as u32);
+                put32le(code, c + 3, (4294967296 - ((base + 2) * 8)) as u32);
                 c += 7;
             } else if (arrv > 0) {
                 // 数组形参：寄存器里是地址，按 [reg-8k] 拷 n 个元素进本地槽
@@ -3571,7 +3610,8 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 var ak: usize = 0;
                 while (ak < ntot) {
                     // mov rax,[reg-8*ak]（形参寄存器里是数组地址）
-                    c = cg_mem32(code, c, 0x48, 0x8b, 0, cg_arg_reg(preg), (0 - (ak * 8)) as u32);
+                    c = cg_mem32(code, c, 0x48, 0x8b, 0, cg_arg_reg(preg), (4294967296 - (ak * 8))
+                        as u32);
                     c = cg_st_q(code, c, base + ak); // mov [rbp-8*(base+ak+1)],rax
                     ak += 1;
                 }
@@ -4194,7 +4234,29 @@ const FE_CTX_RETE: usize = 669;
 /// 其它未定义标识符一样显式失败 —— 绝不把 `io` 错当成用户变量/枚举名。
 /// 由 `compile_fn_core` 在预扫描时按合并后的源码置位（合并阶段保留 `import` 行本身）。
 const FE_CTX_IOIMP: usize = 670;
-const FE_CTX_SIZE: usize = 671;
+/// [FE_MAX_STRUCTS*FE_MAX_FIELDS] 字段**类型文本**（src off）——comptime 反射
+/// （`@fieldTypeName` / `@fieldTypeKind` / `@sizeOf` / `@alignOf` 的类型布局）靠它取类型名。
+/// 预扫描 `struct` 时与字段名一起登记（只记 src 里的 off/len，不复制文本）。
+const FE_CTX_FLD_TO: usize = 671;
+/// [FE_MAX_STRUCTS*FE_MAX_FIELDS] 字段类型文本长度（同上）。
+const FE_CTX_FLD_TL: usize = 735;
+/// 顶层 `const NAME: T = <常量表达式>;` 表（comptime 常量求值的结果）。
+/// [FE_MAX_CONSTS] 名字（src off）/ 长度 / 种类 / 标量值 / 数组起点或 str off / 数组或 str 长度。
+/// 种类：0 = 空槽、1 = int/bool（K_V 是 i64 位模式）、3 = 定长数组（元素在 K_ELEM）、
+/// 4 = str（K_AB/K_AL 是 src 里的 off/len —— 引用点再把字节搬进数据段）。
+/// 常量在**代码生成之前**由 `fe_ctx_scan_consts` 一次求好，引用点只发射字面量/槽，
+/// 绝不把求值推迟到运行期（推迟就等于"运行期算 comptime"）。
+const FE_CTX_K_OFF: usize = 799;
+const FE_CTX_K_LEN: usize = 807;
+const FE_CTX_K_K: usize = 815;
+const FE_CTX_K_V: usize = 823;
+const FE_CTX_K_AB: usize = 831;
+const FE_CTX_K_AL: usize = 839;
+/// [FE_MAX_CONSTS*CT_MAX_ARR] 数组常量的元素（i64 位模式，一元素一槽）。
+const FE_CTX_K_ELEM: usize = 847;
+const FE_CTX_SIZE: usize = 975;
+/// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
+const FE_MAX_CONSTS: usize = 8;
 /// VKIND 取值：切片（ptr 在 VBASE 槽、len 在 VBASE+1 槽）
 const FE_VK_SLICE: usize = 254;
 /// VKIND 取值：字符串字面量值（ptr 在 VBASE 槽、len 在 VBASE+1 槽，ptr 指向 .rodata）
@@ -4253,6 +4315,22 @@ fn fe_ctx_find_field(ctx: *mut usize, si: usize, src: str, off: usize, len: usiz
     return usize_max();
 }
 
+/// 在顶层 `const` 常量表里按名字找（找不到 → usize_max()）。
+fn fe_ctx_find_const(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
+    var i: usize = 0;
+    while (i < FE_MAX_CONSTS) {
+        let l = *(ctx + FE_CTX_K_LEN + i);
+        if (l == 0) {
+            return usize_max();
+        }
+        if (l == len and str_eq_at(src, *(ctx + FE_CTX_K_OFF + i), off, len)) {
+            return i;
+        }
+        i += 1;
+    }
+    return usize_max();
+}
+
 /// 预扫描 `struct NAME { f: T ... }` 到池里。
 fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool) -> void {
     var scan: usize = 0;
@@ -4291,6 +4369,14 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
         * pos = sx_scan_ident(src, *pos);
         if (*pos == no) {
             *err = true;
+            return;
+        }
+        var gt = *pos;
+        ce_skip_ws(src, &mut gt);
+        if (gt < @len(src) and ce_peek(src, gt) == 60) {
+            fe_diag("selfexpr", "error[E0901]: 泛型 ", src, no, *pos - no,
+                " 不在 --cc=self 的支持范围内（`struct NAME<T, comptime N: usize>` 需要单态化：本后端不做泛型实例化，也不求值 comptime 形参）");
+            * err = true;
             return;
         }
         var si: usize = 0;
@@ -4362,28 +4448,21 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
                 return;
             }
             * pos += 1;
-            // 只吃一个类型
-            while (*pos < @len(src) and (ce_peek(src, *pos) == 32 or ce_peek(src, *pos) == 9)) {
-                *pos += 1;
-            }
-            while (*pos < @len(src) and (ce_peek(src, *pos) == 42 or ce_peek(src, *pos) == 38 or
-                ce_peek(src, *pos) == 63 or ce_peek(src, *pos) == 33)) {
-                *pos += 1;
-                while (*pos < @len(src) and (ce_peek(src, *pos) == 32 or ce_peek(src, *pos) == 9)) {
-                    *pos += 1;
-                }
-            }
-            * pos = sx_scan_ident(src, *pos);
-            while (*pos < @len(src) and (ce_peek(src, *pos) == 32 or ce_peek(src, *pos) == 9)) {
-                *pos += 1;
-            }
-            if (*pos < @len(src) and ce_peek(src, *pos) == 91) {
-                while (*pos < @len(src) and ce_peek(src, *pos) != 93) {
-                    *pos += 1;
-                }
-                if (*pos < @len(src)) {
-                    *pos += 1;
-                }
+            // 只吃一个类型，并把**类型文本的 off/len** 记下来（comptime 反射要用：
+            // `@fieldTypeName` 直接交这段文本、`@fieldTypeKind`/`@sizeOf`/`@alignOf`
+            // 按它判种类与布局）。类型形态走 ct_skip_ty（`[N]T` / `[]T` / `*T` / `&mut T` /
+            // `?T` / `!T` / 具名类型 + 泛型实参都认）—— 旧实现只扫"前缀 + 一个标识符 +
+            // 可选 `[..]`，`d: [4]u8` 这种数组字段会把 `u8` 当成下一个字段名而报错。
+            let ts0 = *pos;
+            ct_skip_ty(src, pos);
+            let ts1 = *pos;
+            if (nf < FE_MAX_FIELDS) {
+                *(ctx + FE_CTX_FLD_TO + si * FE_MAX_FIELDS + nf) = ts0;
+                * (ctx + FE_CTX_FLD_TL + si * FE_MAX_FIELDS + nf) = if (ts1 > ts0) {
+                    ts1 - ts0
+                } else {
+                    0
+                };
             }
             // 字段之间允许逗号：`struct P { x: i32, y: i32 }`（空格分隔也照旧支持）
             if (*pos < @len(src) and ce_peek(src, *pos) == 44) {
@@ -4400,8 +4479,312 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [671]usize {
-    return [671]usize{
+fn fe_ctx_zero() -> [975]usize {
+    return [975]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -5980,7 +6363,7 @@ fn fe_io_write_int(code: *mut u8, c0: usize) -> usize {
     * (code + c) = 0x4c;
     * (code + (c + 1)) = 0x8d;
     * (code + (c + 2)) = 0x85;
-    put32le(code, c + 3, 0 - (FE_FRAME - 64));
+    put32le(code, c + 3, 4294967296 - (FE_FRAME - 64));
     c += 7;
     * (code + c) = 0x41; // mov r10d,10（除数）
     * (code + (c + 1)) = 0xba;
@@ -6222,7 +6605,20 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             let vo = *pos;
             let va = sx_scan_ident(src, *pos);
             let vl = va - vo;
-            let sym = fe_sym_find(so, sl, *ns, src, vo, vl);
+            var sym = fe_sym_find(so, sl, *ns, src, vo, vl);
+            // comptime 常量字符串（`const TN: str = comptime { @typeName(Point) };`）：
+            // 这里是**唯一**能把它物化的表达式位置（要写数据段），物化成字符串值符号。
+            if (vl > 0 and sym == usize_max()) {
+                let ckio = fe_ctx_find_const(ctx, src, vo, vl);
+                if (ckio != usize_max() and *(ctx + FE_CTX_K_K + ckio) == CT_K_STR) {
+                    c = fe_str_sym(code, c, src, vo, vl, *(ctx + FE_CTX_K_AB + ckio), *(ctx +
+                        FE_CTX_K_AL + ckio), so, sl, ns, data, ctx, err);
+                    if (*err) {
+                        return c;
+                    }
+                    sym = *ns - 1;
+                }
+            }
             let okv = if (vl == 0 or sym == usize_max()) {
                 false
             } else if (*(ctx + FE_CTX_VKIND + sym) == FE_VK_STRLIT) {
@@ -6288,6 +6684,51 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
     fe_diag("selfexpr", "error[E0901]: `io.", src, fno, fnl,
         "` — --cc=self 的 std.io 内置映射只支持 print/println/newline/print_int/print_bool/print_char（它不是 std/io.z 的编译结果，不延伸到其它模块）");
     * err = true;
+    return c;
+}
+
+/// 把一段源码文本物化成**字符串值符号**（ptr 槽 + len 槽，ptr 指向数据段里的一份拷贝）：
+/// 与 `let s = "字面量";` 的物化同形 —— `io.print`/`io.println` 的实参路径和
+/// `for c in s` 都认这种符号。`noff/nlen` 是符号名，`voff/vlen` 是值（源文本里的那段）。
+fn fe_str_sym(code: *mut u8, c0: usize, src: str, noff: usize, nlen: usize, voff: usize, vlen:
+    usize, so: *mut usize, sl: *mut usize, ns: *mut usize, data: *mut u8, ctx: *mut usize, err: *mut bool) -> usize {
+    var c = c0;
+    if (vlen > 4294967295) {
+        *err = true; // 长度装不进 len 槽
+        return c;
+    }
+    let sb = cg_slot_take(ctx, 2);
+    if (sb == usize_max() or *ns >= FE_MAX_SYMS) {
+        *err = true;
+        return c;
+    }
+    let ds = fe_io_push(data, ctx, src, voff, vlen, err);
+    if (*err) {
+        return c;
+    }
+    * (code + c) = 0x48; // lea rax,[rip+disp32]（disp 稍后回填到数据段 ds）
+    * (code + (c + 1)) = 0x8d;
+    * (code + (c + 2)) = 0x05;
+    let site = c + 3;
+    put32le(code, site, 0);
+    c += 7;
+    if (*(ctx + FE_CTX_NPATCH) >= FE_MAX_PATCHES) {
+        *err = true;
+        return c;
+    }
+    * (ctx + FE_CTX_PATCH_SITES + *(ctx + FE_CTX_NPATCH)) = site;
+    * (ctx + FE_CTX_PATCH_DATA + *(ctx + FE_CTX_NPATCH)) = ds;
+    * (ctx + FE_CTX_NPATCH) = *(ctx + FE_CTX_NPATCH) + 1;
+    c = cg_st_rax(code, c, sb); // ptr → ptr 槽
+    c = cg_st_imm_q(code, c, sb + 1, vlen as u32); // len → len 槽
+    let sy = *ns;
+    * (so + sy) = noff;
+    * (sl + sy) = nlen;
+    * (ctx + FE_CTX_VKIND + sy) = FE_VK_SLICE;
+    * (ctx + FE_CTX_VBASE + sy) = sb;
+    * (ctx + FE_CTX_ARR + sy) = 0;
+    * (ctx + FE_CTX_U8SL + sy) = 1;
+    * ns += 1;
     return c;
 }
 
@@ -6488,7 +6929,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     while (rk < rnf) {
                         c = cg_ld_q(code, c, rbase + rk); // mov rax,[rbp-8*(rbase+rk+1)]
                         // mov [rdx-8*rk],rax（sret 指针 + disp32）
-                        c = cg_mem32(code, c, 0x48, 0x89, 0, 2, (0 - (rk * 8)) as u32);
+                        c = cg_mem32(code, c, 0x48, 0x89, 0, 2, (4294967296 - (rk * 8)) as u32);
                         rk += 1;
                     }
                     if (*(ctx + FE_CTX_FALL) != 0) {
@@ -6846,7 +7287,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * (code + c) = 0x4c;
             * (code + (c + 1)) = 0x8d;
             * (code + (c + 2)) = 0x85;
-            put32le(code, c + 3, 0 - (FE_FRAME - 32));
+            put32le(code, c + 3, 4294967296 - (FE_FRAME - 32));
             c += 7;
             // xor ecx,ecx
             * (code + c) = 0x31;
@@ -7504,7 +7945,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * (code + (c + 1)) = 0x8b;
                     * (code + (c + 2)) = 0x84;
                     * (code + (c + 3)) = 0xca;
-                    put32le(code, c + 4, (0 - (fj6 * 8)) as u32);
+                    put32le(code, c + 4, (4294967296 - (fj6 * 8)) as u32);
                     c += 8;
                 } else {
                     if (fj6 > 0) {
@@ -7759,6 +8200,113 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 jk += 1;
             }
             continue;
+        }
+        // `let NAME: T = comptime { … };` / `var NAME = comptime { … };`
+        // 编译期求值后按结果形态物化：标量 1 槽、定长数组 n 槽、str 2 槽（ptr + len）。
+        // 必须排在其它 `let` 形态之前：那些分支全都假定"初始化式是运行期表达式"，
+        // 而 `comptime { … }` 是编译期值（交给它们只会变成一句 `bad expression`）。
+        if (fe_kw_decl(src, *pos) != 0) {
+            let savec = *pos;
+            * pos += 3;
+            ce_skip_ws(src, pos);
+            let voc = *pos;
+            * pos = sx_scan_ident(src, *pos);
+            let vlc = *pos - voc;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 58) {
+                *pos += 1;
+                ct_skip_ty(src, pos);
+            }
+            var qc = *pos;
+            var hitc = false;
+            if (vlc > 0 and ce_peek(src, qc) == 61) {
+                qc += 1;
+                ce_skip_ws(src, &mut qc);
+                if (ct_kw(src, qc, "comptime")) {
+                    qc += 8;
+                    ce_skip_ws(src, &mut qc);
+                    hitc = true;
+                }
+            }
+            if (not hitc) {
+                *pos = savec;
+            } else {
+                var stb = ct_st_zero();
+                let stp = (&mut stb[0]) as *mut usize;
+                var envb = ct_e_zero();
+                var cres = ct_r_zero();
+                let crp = (&mut cres[0]) as *mut usize;
+                ct_reset(stp);
+                ct_block(ctx, src, &mut qc, stp, (&mut envb[0]) as *mut usize, crp, err);
+                if (*err) {
+                    fe_diag("selfexpr", "error[E0901]: `comptime` 块 ", src, voc, vlc,
+                        " 里的构造超出了 --cc=self 的编译期求值范围（只支持标量/布尔/定长数组的纯常量计算 + 纯标量函数调用 + 反射内建）");
+                    return c;
+                }
+                let vkc = *(crp + CT_RES_K);
+                if (*ns >= FE_MAX_SYMS) {
+                    *err = true;
+                    return c;
+                }
+                if (vkc == CT_K_INT or vkc == CT_K_BOOL) {
+                    let slotc = cg_slot_take(ctx, 1);
+                    if (slotc == usize_max()) {
+                        *err = true;
+                        return c;
+                    }
+                    c = cg_imm64(code, c, (*(crp + CT_RES_V)) as i64);
+                    c = cg_store_slot(code, c, slotc);
+                    let syc = *ns;
+                    * (so + syc) = voc;
+                    * (sl + syc) = vlc;
+                    * (ctx + FE_CTX_VKIND + syc) = usize_max();
+                    * (ctx + FE_CTX_VBASE + syc) = slotc;
+                    * (ctx + FE_CTX_ARR + syc) = 0;
+                    * ns += 1;
+                } else if (vkc == CT_K_ARR) {
+                    let n = *(crp + CT_RES_L);
+                    let base = cg_slot_take(ctx, n);
+                    if (base == usize_max()) {
+                        *err = true;
+                        return c;
+                    }
+                    var k: usize = 0;
+                    while (k < n) {
+                        let v = ct_pool_get(stp, *(crp + CT_RES_A) + k);
+                        if (v >= -2147483648 and v <= 2147483647) {
+                            c = cg_st_imm_q(code, c, base + k, v as u32);
+                        } else {
+                            c = cg_imm64(code, c, v);
+                            c = cg_st_rax(code, c, base + k);
+                        }
+                        k += 1;
+                    }
+                    let sya = *ns;
+                    * (so + sya) = voc;
+                    * (sl + sya) = vlc;
+                    * (ctx + FE_CTX_VKIND + sya) = usize_max();
+                    * (ctx + FE_CTX_VBASE + sya) = base;
+                    * (ctx + FE_CTX_ARR + sya) = n;
+                    * ns += 1;
+                } else if (vkc == CT_K_STR) {
+                    c = fe_str_sym(code, c, src, voc, vlc, *(crp + CT_RES_A), *(crp + CT_RES_L),
+                        so, sl, ns, data, ctx, err);
+                    if (*err) {
+                        return c;
+                    }
+                } else {
+                    fe_diag("selfexpr", "error[E0901]: `comptime` 块 ", src, voc, vlc,
+                        " 没有值（comptime 块必须以便于求值的尾表达式交出值）");
+                    * err = true;
+                    return c;
+                }
+                * pos = qc;
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 59) {
+                    *pos += 1;
+                }
+                continue;
+            }
         }
         // let NAME = "字面量" ;  （字符串值：ptr 在 VBASE 槽、len 在 VBASE+1 槽）
         if (fe_kw_decl(src, *pos) != 0) {
@@ -8273,7 +8821,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             * (code + (c + 2)) = 0xd9;
                             c += 3;
                             // lea rdx,[rbp-8*(base+1+字段号)]
-                            let bdisp = 0 - (((*(ctx + FE_CTX_VBASE + sym5)) + foe5 + 1) * 8);
+                            let bdisp = 4294967296 - (((*(ctx + FE_CTX_VBASE + sym5)) + foe5 + 1)
+                                * 8);
                             * (code + c) = 0x48;
                             * (code + (c + 1)) = 0x8d;
                             * (code + (c + 2)) = 0x95;
@@ -9916,6 +10465,34 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
     ce_skip_ws(src, pos);
+    // `comptime { … }`：**编译期**求值，这里只发射结果字面量（整数/布尔）。
+    // 数组值与 str 值不能经 eax 交出 —— 它们在 `const`/`let` 声明处有专门的物化路径
+    // （`fe_ctx_scan_consts` / fe_block 的 `let … = comptime` 分支），表达式位置显式拒绝。
+    if (ct_kw(src, *pos, "comptime")) {
+        var cq = *pos + 8;
+        ce_skip_ws(src, &mut cq);
+        var stb = ct_st_zero();
+        let stp = (&mut stb[0]) as *mut usize;
+        var envb = ct_e_zero();
+        var cres = ct_r_zero();
+        let crp = (&mut cres[0]) as *mut usize;
+        ct_reset(stp);
+        ct_block(ctx, src, &mut cq, stp, (&mut envb[0]) as *mut usize, crp, err);
+        if (*err) {
+            fe_diag("selfexpr", "error[E0901]: `comptime` 表达式 ", src, *pos, 8,
+                " 里的构造超出了 --cc=self 的编译期求值范围（只支持标量/布尔/定长数组的纯常量计算 + 纯标量函数调用 + 反射内建）");
+            return c0;
+        }
+        let vk = *(crp + CT_RES_K);
+        if (vk != CT_K_INT and vk != CT_K_BOOL) {
+            fe_diag("selfexpr", "error[E0901]: `comptime` 表达式 ", src, *pos, 8,
+                " 的值只能当整数/布尔常量用（数组/字符串值请在 `const`/`let` 声明处求值，那里会物化成帧槽）");
+            * err = true;
+            return c0;
+        }
+        * pos = cq;
+        return cg_imm64(code, c0, (*(crp + CT_RES_V)) as i64);
+    }
     let ch = ce_peek(src, *pos);
     // `@len(数组名)` → 常量长度
     if (ch == 64 and kw_at(src, *pos, "@len")) {
@@ -10422,6 +10999,76 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     return c0 + 5;
                 }
             }
+            // comptime 顶层常量（`const NAME: T = comptime { … };` 与普通标量 const）：
+            //   * 整数/布尔 → 直接发射字面量（不占帧槽）；
+            //   * 定长数组 → 元素灌进 n 个连续帧槽，紧接的 `NAME[<下标>]` 按整字读出一元素
+            //     （下标可以是运行期值：`while (i < 8) { SQ[i] }`）；
+            //   * str 值 → 表达式位置交不出（只有 io.print/println 的实参位置能物化），显式拒绝。
+            let cki = fe_ctx_find_const(ctx, src, no, nl);
+            if (cki != usize_max()) {
+                let ckk = *(ctx + FE_CTX_K_K + cki);
+                if (ckk == CT_K_INT or ckk == CT_K_BOOL) {
+                    return cg_imm64(code, c0, (*(ctx + FE_CTX_K_V + cki)) as i64);
+                }
+                if (ckk == CT_K_ARR) {
+                    let kn = *(ctx + FE_CTX_K_AL + cki);
+                    let kbase = cg_slot_take(ctx, kn);
+                    if (kbase == usize_max()) {
+                        *err = true; // 槽预算越界
+                        return c0;
+                    }
+                    var ck: usize = c0;
+                    var kk: usize = 0;
+                    while (kk < kn) {
+                        let kv = (*(ctx + FE_CTX_K_ELEM + cki * CT_MAX_ARR + kk)) as i64;
+                        if (kv >= -2147483648 and kv <= 2147483647) {
+                            ck = cg_st_imm_q(code, ck, kbase + kk, kv as u32);
+                        } else {
+                            ck = cg_imm64(code, ck, kv);
+                            ck = cg_st_rax(code, ck, kbase + kk);
+                        }
+                        kk += 1;
+                    }
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) != 91) {
+                        *err = true; // 常量数组整体当标量读：不支持
+                        return ck;
+                    }
+                    * pos += 1;
+                    var c2k = fe_expr(code, ck, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                        f_np, nf, cs, cto, ctl, nc, ctx);
+                    if (*err) {
+                        return c2k;
+                    }
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) != 93) {
+                        *err = true;
+                        return c2k;
+                    }
+                    * pos += 1;
+                    * (code + c2k) = 0x48; // mov rcx,rax（下标是 64 位值）
+                    * (code + (c2k + 1)) = 0x89;
+                    * (code + (c2k + 2)) = 0xc1;
+                    c2k += 3;
+                    * (code + c2k) = 0x48; // neg rcx
+                    * (code + (c2k + 1)) = 0xf7;
+                    * (code + (c2k + 2)) = 0xd9;
+                    c2k += 3;
+                    * (code + c2k) = 0x48; // lea rdx,[rbp-8*(元素基址+1)]
+                    * (code + (c2k + 1)) = 0x8d;
+                    * (code + (c2k + 2)) = 0x95;
+                    put32le(code, c2k + 3, (4294967296 - ((kbase + 1) * 8)) as u32);
+                    c2k += 7;
+                    * (code + c2k) = 0x48; // mov rax,[rdx+rcx*8]
+                    * (code + (c2k + 1)) = 0x8b;
+                    * (code + (c2k + 2)) = 0x04;
+                    * (code + (c2k + 3)) = 0xca;
+                    c2k += 4;
+                    return c2k;
+                }
+                fe_diag("selfexpr", "error[E0901]: comptime 常量 ", src, no, nl,
+                    " 是 str 值，表达式位置不支持（只有 `io.print`/`io.println` 的实参位置能把它物化成数据段字符串）");
+            }
             * err = true;
             return c0;
         }
@@ -10470,7 +11117,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             * (code + csl) = 0x48; // mov rdx,[rbp-ptr]
             * (code + (csl + 1)) = 0x8b;
             * (code + (csl + 2)) = 0x95;
-            put32le(code, csl + 3, (0 - ((slot + 1) * 8)) as u32);
+            put32le(code, csl + 3, (4294967296 - ((slot + 1) * 8)) as u32);
             csl += 7;
             * (code + csl) = 0x48; // mov rcx,rax（下标是 64 位值）
             * (code + (csl + 1)) = 0x89;
@@ -10494,7 +11141,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 * (code + (csl + 3)) = 0xca;
                 csl += 4;
                 // mov rax,[rdx-8*字段号]（disp32）
-                csl = cg_mem32(code, csl, 0x48, 0x8b, 0, 2, (0 - (fo1 * 8)) as u32);
+                csl = cg_mem32(code, csl, 0x48, 0x8b, 0, 2, (4294967296 - (fo1 * 8)) as u32);
                 return csl;
             }
             * (code + csl) = 0x48; // mov rax,[rdx+rcx*8]
@@ -10564,7 +11211,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             * (code + (c2 + 1)) = 0xf7;
             * (code + (c2 + 2)) = 0xd9;
             c2 += 3;
-            let bd = 0 - ((slot + fob + 1) * 8);
+            let bd = 4294967296 - ((slot + fob + 1) * 8);
             * (code + c2) = 0x48;
             * (code + (c2 + 1)) = 0x8d;
             * (code + (c2 + 2)) = 0x95;
@@ -11660,4 +12307,2323 @@ pub fn compile_fn_imports_exit(out_path: str, src: str, input_path: str) -> usiz
         return 0;
     }
     return compile_fn_core(out_path, merged, false);
+}
+
+// =============================================================================
+// comptime：编译期常量求值（RFC-0004 的 D1 切片）
+// =============================================================================
+//
+// 为什么要在后端里再写一个解释器：`comptime { … }` 的语义是"在**编译期**算出值，运行期
+// 只看到结果"。本后端是 Z 写的编译器，所以"编译期"就是它自己的进程 —— 求值方式是在
+// 源码文本上直接递归求值（不建 AST：表达式/语句的形状与 `fe_*` 一致，直接边走边算），
+// 结果按形态物化成**字面量 / 帧槽 / 数据段字符串**。绝不把 comptime 推迟到运行期：
+// 推迟就等于"运行期算 comptime"，那是静默不同的程序。
+//
+// 边界（如实，全部是显式 E0901，绝不静默产出不同的值）：
+//   * 求值：整数/布尔/`str` 字面量、`+ - * / %`、比较、`and`/`or`（短路）、一元 `-`/`!`、
+//     `if` 表达式、`while`、`let`/`var`/赋值/复合赋值、定长数组字面量（`[a, b]` 与
+//     `[N]T{…}` / `[_]T{…}`）与下标读写、`as` 标量转换、调用**纯标量函数**（含递归）、
+//     以及反射内建 `@sizeOf` `@alignOf` `@fieldCount` `@typeKind` `@typeName`
+//     `@fieldName` `@variantName` `@fieldTypeName` `@fieldTypeKind`。
+//   * 不求值（显式拒绝）：comptime 形参/泛型（`fn f(comptime n: usize)` /
+//     `Buf<T, comptime N>`）、指针/切片/浮点/枚举值/结构体值参与 comptime 计算、
+//     `for`/`match`/`defer`/`unsafe` 语句、带字段访问的值、`@len` 等其它内建。
+//   * 值域：64 位有符号（-2^63..2^63-1），`/` `%` 是**截断**（C 语义），与运行期一致；
+//     字面量超过 2^63-1 显式拒绝（绝不取模）。步数预算 CT_STEP_LIMIT、调用深度
+//     CT_MAX_FRAMES、数组元素个数 CT_MAX_ARR：超出即干净失败（不静默截断）。
+//   * 作用域：一次 comptime 块 = 一个变量帧；调用函数 = 新的变量帧（看不到调用者的局部，
+//     只额外看得到**源码顺序在前的**顶层 `const`，与参考实现的 const_scalars 策略一致）。
+
+/// comptime 定长数组的元素个数上限（`const NAME: [N]T = comptime { … };` 的 N）。
+const CT_MAX_ARR: usize = 16;
+/// 一个 comptime 变量帧的变量个数上限。
+const CT_MAX_VARS: usize = 16;
+/// comptime 函数调用嵌套深度上限（参考实现的 comptime_call_depth_limit 是 64；
+/// 这里更保守，超限是显式 E0901，不是静默截断）。
+const CT_MAX_FRAMES: usize = 16;
+/// 步数预算：参考实现另有精确预算，这里只保证"不无限循环"（超限 = 干净失败）。
+const CT_STEP_LIMIT: usize = 500000;
+/// 数组池（i64 槽）容量：所有 comptime 数组值都从这里切，一次求值独占。
+const CT_POOL: usize = 128;
+
+// 值种类（与 FE_CTX_K_K 的编码**一致**：常量表存的就是这里的码）
+const CT_K_VOID: usize = 0;
+const CT_K_INT: usize = 1;
+const CT_K_BOOL: usize = 2;
+const CT_K_ARR: usize = 3;
+const CT_K_STR: usize = 4;
+
+// 结果寄存器 res：[0] 种类 [1] 整数（i64 位模式）[2] 数组池起点 / str off [3] 长度
+const CT_RES_K: usize = 0;
+const CT_RES_V: usize = 1;
+const CT_RES_A: usize = 2;
+const CT_RES_L: usize = 3;
+
+// 解释器状态 st
+const CT_ST_STEP: usize = 0; // 已走步数
+const CT_ST_PC: usize = 1; // 数组池游标
+const CT_ST_RET: usize = 2; // 1 = 当前帧已执行 `return`（逐层展开）
+const CT_ST_TAIL: usize = 3; // 1 = 刚求值的是块尾表达式
+const CT_ST_DEPTH: usize = 4; // 调用深度
+const CT_ST_POOL: usize = 5; // [CT_POOL] i64 数组池
+const CT_ST_SIZE: usize = CT_ST_POOL + CT_POOL;
+
+// 变量帧 env
+const CT_E_N: usize = 0;
+const CT_E_OFF: usize = 1;
+const CT_E_LEN: usize = 1 + CT_MAX_VARS;
+const CT_E_K: usize = 1 + CT_MAX_VARS * 2;
+const CT_E_V: usize = 1 + CT_MAX_VARS * 3;
+const CT_E_A: usize = 1 + CT_MAX_VARS * 4;
+const CT_E_L: usize = 1 + CT_MAX_VARS * 5;
+const CT_E_M: usize = 1 + CT_MAX_VARS * 6;
+const CT_E_SIZE: usize = 1 + CT_MAX_VARS * 7;
+
+fn ct_st_zero() -> [133]usize {
+    return [133]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+}
+
+fn ct_e_zero() -> [113]usize {
+    return [113]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+}
+
+fn ct_r_zero() -> [4]usize {
+    return [4]usize{ 0, 0, 0, 0 };
+}
+
+fn ct_a_zero() -> [16]usize {
+    return [16]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+}
+
+/// 关键字匹配（**要求词边界**）：`kw_at` 是纯前缀匹配（`as` 会命中 `asc`），
+/// comptime 求值器里按关键字分派，必须再查一次后继不是标识符字符。
+fn ct_kw(src: str, pos: usize, kw: str) -> bool {
+    if (not kw_at(src, pos, kw)) {
+        return false;
+    }
+    let e = pos + @len(kw);
+    if (e < @len(src) and sc_tk_start(src, e)) {
+        return false;
+    }
+    return true;
+}
+
+fn ct_tick(st: *mut usize, err: *mut bool) -> void {
+    *(st + CT_ST_STEP) = *(st + CT_ST_STEP) + 1;
+    if (*(st + CT_ST_STEP) > CT_STEP_LIMIT) {
+        *err = true;
+    }
+}
+
+fn ct_res_set(res: *mut usize, k: usize, v: i64, a: usize, l: usize) -> void {
+    *(res + CT_RES_K) = k;
+    * (res + CT_RES_V) = v as usize;
+    * (res + CT_RES_A) = a;
+    * (res + CT_RES_L) = l;
+}
+
+fn ct_res_void(res: *mut usize) -> void {
+    ct_res_set(res, CT_K_VOID, 0, 0, 0);
+}
+
+fn ct_pool_take(st: *mut usize, n: usize) -> usize {
+    let p = *(st + CT_ST_PC);
+    if (n == 0 or p + n > CT_POOL) {
+        return usize_max();
+    }
+    * (st + CT_ST_PC) = p + n;
+    return p;
+}
+
+fn ct_pool_get(st: *mut usize, i: usize) -> i64 {
+    return (*(st + CT_ST_POOL + i)) as i64;
+}
+
+fn ct_pool_put(st: *mut usize, i: usize, v: i64) -> void {
+    *(st + CT_ST_POOL + i) = v as usize;
+}
+
+/// 变量帧里按名字找（同名时**最近的声明优先**，即从栈顶往回找）。
+fn ct_var_find(src: str, off: usize, len: usize, env: *mut usize) -> usize {
+    var i: usize = *(env + CT_E_N);
+    while (i > 0) {
+        i -= 1;
+        if (*(env + CT_E_LEN + i) == len and str_eq_at(src, *(env + CT_E_OFF + i), off, len)) {
+            return i;
+        }
+    }
+    return usize_max();
+}
+
+fn ct_var_push(src: str, off: usize, len: usize, env: *mut usize, k: usize, v: i64, a: usize, l:
+    usize, mut_ok: bool) -> bool {
+    let n = *(env + CT_E_N);
+    if (n >= CT_MAX_VARS) {
+        return false;
+    }
+    * (env + CT_E_OFF + n) = off;
+    * (env + CT_E_LEN + n) = len;
+    * (env + CT_E_K + n) = k;
+    * (env + CT_E_V + n) = v as usize;
+    * (env + CT_E_A + n) = a;
+    * (env + CT_E_L + n) = l;
+    * (env + CT_E_M + n) = if (mut_ok) {
+        1
+    } else {
+        0
+    };
+    * (env + CT_E_N) = n + 1;
+    return true;
+}
+
+fn ct_var_push_res(src: str, off: usize, len: usize, env: *mut usize, res: *mut usize, mut_ok:
+    bool) -> bool {
+    return ct_var_push(src, off, len, env, *(res + CT_RES_K), (*(res + CT_RES_V)) as i64, *(res
+        + CT_RES_A), *(res + CT_RES_L), mut_ok);
+}
+
+fn ct_var_load(env: *mut usize, i: usize, res: *mut usize) -> void {
+    ct_res_set(res, *(env + CT_E_K + i), (*(env + CT_E_V + i)) as i64, *(env + CT_E_A + i), *(
+        env + CT_E_L + i));
+}
+
+/// 跳过类型文本（`i32` / `[N]T` / `[]u8` / `*T` / `&mut T` / `?T` / `!T` / 具名类型 + 泛型实参）。
+fn ct_skip_ty(src: str, pos: *mut usize) -> void {
+    ce_skip_ws(src, pos);
+    var go = true;
+    while (go) {
+        ce_skip_ws(src, pos);
+        let ch = ce_peek(src, *pos);
+        if (ch == 42 or ch == 38 or ch == 63 or ch == 33) {
+            *pos += 1;
+            if (ct_kw(src, *pos, "mut")) {
+                *pos += 3;
+            } else if (ct_kw(src, *pos, "const")) {
+                *pos += 5;
+            }
+            continue;
+        }
+        if (ch == 91) {
+            var d: usize = 1;
+            * pos += 1;
+            while (*pos < @len(src) and d > 0) {
+                if (ce_peek(src, *pos) == 91) {
+                    d += 1;
+                } else if (ce_peek(src, *pos) == 93) {
+                    d -= 1;
+                }
+                * pos += 1;
+            }
+            continue;
+        }
+        go = false;
+    }
+    if (sc_tk_start(src, *pos)) {
+        *pos = sx_scan_ident(src, *pos);
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 60) {
+            var d2: usize = 0;
+            while (*pos < @len(src)) {
+                let c2 = ce_peek(src, *pos);
+                * pos += 1;
+                if (c2 == 60) {
+                    d2 += 1;
+                } else if (c2 == 62) {
+                    d2 -= 1;
+                    if (d2 == 0) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    ce_skip_ws(src, pos);
+}
+
+/// 从 `(` 之后（`from`）找配对的 `)`，返回它后面一位（找不到 → usize_max()）。
+fn ct_match_paren(src: str, from: usize) -> usize {
+    var d: usize = 1;
+    var p = from;
+    while (p < @len(src)) {
+        let ch = src[p];
+        if (ch == 34) {
+            p += 1;
+            while (p < @len(src) and src[p] != 34) {
+                if (src[p] == 92) {
+                    p += 1;
+                }
+                p += 1;
+            }
+            p += 1;
+            continue;
+        }
+        if (ch == 40) {
+            d += 1;
+            p += 1;
+            continue;
+        }
+        if (ch == 41) {
+            d -= 1;
+            p += 1;
+            if (d == 0) {
+                return p;
+            }
+            continue;
+        }
+        p += 1;
+    }
+    return usize_max();
+}
+
+/// 跳过一个平衡的 `{ … }` 块（`pos` 指向 `{`；结束时指向 `}` 之后）。
+fn ct_skip_block(src: str, pos: *mut usize) -> void {
+    if (ce_peek(src, *pos) != 123) {
+        return;
+    }
+    var d: usize = 1;
+    * pos += 1;
+    while (*pos < @len(src) and d > 0) {
+        let ch = src[*pos];
+        if (ch == 123) {
+            d += 1;
+        } else if (ch == 125) {
+            d -= 1;
+        } else if (ch == 34) {
+            *pos += 1;
+            while (*pos < @len(src) and src[*pos] != 34) {
+                if (src[*pos] == 92) {
+                    *pos += 1;
+                }
+                * pos += 1;
+            }
+        }
+        * pos += 1;
+    }
+}
+
+/// 跳过一整条 `if (…) { … } [else if (…) { … } | else { … }]`（`pos` 指向 `if`）。
+fn ct_skip_if(src: str, pos: *mut usize) -> void {
+    *pos += 2;
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) == 40) {
+        let e = ct_match_paren(src, *pos + 1);
+        if (e == usize_max()) {
+            *pos = @len(src);
+            return;
+        }
+        * pos = e;
+    }
+    ce_skip_ws(src, pos);
+    ct_skip_block(src, pos);
+    ce_skip_ws(src, pos);
+    if (ct_kw(src, *pos, "else")) {
+        *pos += 4;
+        ce_skip_ws(src, pos);
+        if (ct_kw(src, *pos, "if")) {
+            ct_skip_if(src, pos);
+        } else {
+            ct_skip_block(src, pos);
+        }
+    }
+}
+
+/// 找 `fn NAME` 的形参表 `(`（没有 → usize_max()）。整源扫描：常量可能引用**后面**定义的
+/// 函数（参考实现的 comptime 调用同样与声明顺序无关）。
+fn ct_find_fn(src: str, off: usize, len: usize) -> usize {
+    var p: usize = 0;
+    while (p < @len(src)) {
+        fe_skip_trivia(src, &mut p);
+        if (p >= @len(src)) {
+            return usize_max();
+        }
+        if (ct_kw(src, p, "fn")) {
+            var q = p + 2;
+            ce_skip_ws(src, &mut q);
+            let no = q;
+            q = sx_scan_ident(src, q);
+            if (q - no == len and str_eq_at(src, no, off, len)) {
+                var r = q;
+                ce_skip_ws(src, &mut r);
+                if (ce_peek(src, r) == 40) {
+                    return r;
+                }
+            }
+            p = q;
+            continue;
+        }
+        p += 1;
+    }
+    return usize_max();
+}
+
+/// 形参表 `(` 之后 → 函数体 `{` 的位置（找不到 → usize_max()）。
+fn ct_fn_body(src: str, paren: usize) -> usize {
+    let e = ct_match_paren(src, paren + 1);
+    if (e == usize_max()) {
+        return usize_max();
+    }
+    var p = e;
+    while (p < @len(src) and ce_peek(src, p) != 123) {
+        p += 1;
+    }
+    if (p >= @len(src)) {
+        return usize_max();
+    }
+    return p;
+}
+
+// --- 反射：类型布局与类型种类 -------------------------------------------------
+//
+// 布局与参考实现（compiler/src/checker.zig 的 typeLayout/namedTypeLayout）逐条对齐：
+// 整数 = 宽度/宽度、bool/char = 1/1、str = 16/8、指针/切片 = 8/8 或 16/8、枚举 = 4/4、
+// 数组 = N×元素（对齐取元素）、结构体 = 按声明顺序自然对齐（不重排），尾部补齐到自身对齐。
+
+fn ct_pack(sz: usize, al: usize) -> usize {
+    return (sz << 32) |(al & 4294967295);
+}
+
+fn ct_align_up(n: usize, a: usize) -> usize {
+    if (a <= 1) {
+        return n;
+    }
+    return ((n + a - 1) / a) * a;
+}
+
+fn ct_trim_span(src: str, off: *mut usize, len: *mut usize) -> void {
+    var o = *off;
+    var e = *off + *len;
+    while (o < e and (src[o] == 32 or src[o] == 9 or src[o] == 10 or src[o] == 13)) {
+        o += 1;
+    }
+    while (e > o and (src[e - 1] == 32 or src[e - 1] == 9 or src[e - 1] == 10 or src[e - 1] ==
+        13)) {
+        e -= 1;
+    }
+    * off = o;
+    * len = e - o;
+}
+
+/// `@typeKind` 的种类码（与参考实现 typeKindCode 一致）：
+/// 0 int、1 float、2 bool、3 char、4 str、5 struct、6 enum、7 array、8 指针/切片/fn、
+/// 9 interface/dyn、10 其它。
+fn ct_ty_kind(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
+    var o = off;
+    var l = len;
+    ct_trim_span(src, &mut o, &mut l);
+    if (l == 0) {
+        return 10;
+    }
+    let ch = src[o];
+    if (ch == 42 or ch == 38) {
+        return 8; // *T / &T
+    }
+    if (ch == 91) {
+        if (o + 1 < @len(src) and src[o + 1] == 93) {
+            return 8; // []T 切片
+        }
+        return 7; // [N]T
+    }
+    if (not sc_tk_start(src, o)) {
+        return 10;
+    }
+    if (fe_ident_is(src, o, l, "i8") or fe_ident_is(src, o, l, "u8") or fe_ident_is(src, o, l,
+        "i16") or fe_ident_is(src, o, l, "u16") or fe_ident_is(src, o, l, "i32") or fe_ident_is(src,
+        o, l, "u32") or fe_ident_is(src, o, l, "i64") or fe_ident_is(src, o, l, "u64") or
+        fe_ident_is(src, o, l, "isize") or fe_ident_is(src, o, l, "usize")) {
+        return 0;
+    }
+    if (fe_ident_is(src, o, l, "f32") or fe_ident_is(src, o, l, "f64")) {
+        return 1;
+    }
+    if (fe_ident_is(src, o, l, "bool")) {
+        return 2;
+    }
+    if (fe_ident_is(src, o, l, "char")) {
+        return 3;
+    }
+    if (fe_ident_is(src, o, l, "str")) {
+        return 4;
+    }
+    if (fe_ident_is(src, o, l, "fn")) {
+        return 8;
+    }
+    if (fe_ident_is(src, o, l, "dyn")) {
+        return 9;
+    }
+    let si = fe_ctx_find_struct(ctx, src, o, l);
+    if (si == usize_max()) {
+        return 10;
+    }
+    if (*(ctx + FE_CTX_ENUMS + si) != 0) {
+        return 6;
+    }
+    return 5;
+}
+
+/// 类型布局：返回 `(size << 32) | align`；不支持（void/可空/错误集/泛型/未知）→ usize_max()。
+fn ct_layout(ctx: *mut usize, src: str, off: usize, len: usize, depth: usize) -> usize {
+    if (depth > 8) {
+        return usize_max();
+    }
+    var o = off;
+    var l = len;
+    ct_trim_span(src, &mut o, &mut l);
+    if (l == 0) {
+        return usize_max();
+    }
+    var p = o;
+    let e = o + l;
+    let ch = src[p];
+    if (ch == 42 or ch == 38) {
+        return ct_pack(8, 8); // *T / &T
+    }
+    if (ch == 63 or ch == 33) {
+        return usize_max(); // ?T / !T：参考实现同样返回 null
+    }
+    if (ch == 91) {
+        p += 1;
+        var n: usize = 0;
+        var nd: usize = 0;
+        while (p < e and src[p] >= 48 and src[p] <= 57) {
+            n = (n * 10) + ((src[p] - 48) as usize);
+            p += 1;
+            nd += 1;
+        }
+        if (p < e and src[p] == 93) {
+            p += 1;
+        }
+        let sub = ct_layout(ctx, src, p, e - p, depth + 1);
+        if (sub == usize_max()) {
+            return usize_max();
+        }
+        let esz = sub >> 32;
+        let eal = sub & 4294967295;
+        if (nd == 0) {
+            return ct_pack(16, 8); // []T 切片：ptr + len
+        }
+        return ct_pack(n * esz, eal);
+    }
+    if (not sc_tk_start(src, p)) {
+        return usize_max();
+    }
+    let no = p;
+    p = sx_scan_ident(src, p);
+    let nl = p - no;
+    if (p != e) {
+        return usize_max(); // 类型文本还有尾巴（泛型实参等）→ 不做布局猜测
+    }
+    if (fe_ident_is(src, no, nl, "bool") or fe_ident_is(src, no, nl, "char") or fe_ident_is(src,
+        no, nl, "u8") or fe_ident_is(src, no, nl, "i8")) {
+        return ct_pack(1, 1);
+    }
+    if (fe_ident_is(src, no, nl, "u16") or fe_ident_is(src, no, nl, "i16")) {
+        return ct_pack(2, 2);
+    }
+    if (fe_ident_is(src, no, nl, "u32") or fe_ident_is(src, no, nl, "i32") or fe_ident_is(src,
+        no, nl, "f32")) {
+        return ct_pack(4, 4);
+    }
+    if (fe_ident_is(src, no, nl, "u64") or fe_ident_is(src, no, nl, "i64") or fe_ident_is(src,
+        no, nl, "usize") or fe_ident_is(src, no, nl, "isize") or fe_ident_is(src, no, nl, "f64")) {
+        return ct_pack(8, 8);
+    }
+    if (fe_ident_is(src, no, nl, "str")) {
+        return ct_pack(16, 8);
+    }
+    let si = fe_ctx_find_struct(ctx, src, no, nl);
+    if (si == usize_max()) {
+        return usize_max();
+    }
+    if (*(ctx + FE_CTX_ENUMS + si) != 0) {
+        return ct_pack(4, 4); // 枚举按 C int 布局
+    }
+    let nf = *(ctx + FE_CTX_ST_NF + si);
+    var tot: usize = 0;
+    var al: usize = 1;
+    var k: usize = 0;
+    while (k < nf) {
+        let toff = *(ctx + FE_CTX_FLD_TO + si * FE_MAX_FIELDS + k);
+        let tlen = *(ctx + FE_CTX_FLD_TL + si * FE_MAX_FIELDS + k);
+        let fl = ct_layout(ctx, src, toff, tlen, depth + 1);
+        if (fl == usize_max()) {
+            return usize_max();
+        }
+        let fsz = fl >> 32;
+        let fal = fl & 4294967295;
+        tot = ct_align_up(tot, fal);
+        tot += fsz;
+        if (fal > al) {
+            al = fal;
+        }
+        k += 1;
+    }
+    return ct_pack(ct_align_up(tot, al), al);
+}
+
+// --- 反射内建 ---------------------------------------------------------------
+
+/// 取内建的类型实参文本（*pos 指向 `(` 之后），停在顶层 `,` 或 `)`；
+/// 返回 `)` 的位置（多实参版：`p` 已越过那个 `,`）。
+fn ct_type_arg(src: str, pos: *mut usize, to: *mut usize, tl: *mut usize) -> usize {
+    let o = *pos;
+    var d: usize = 0;
+    var p = o;
+    var e = o;
+    var done = false;
+    while (p < @len(src)) {
+        let ch = src[p];
+        if (ch == 40 or ch == 60 or ch == 91) {
+            d += 1;
+            p += 1;
+            continue;
+        }
+        if (ch == 41) {
+            if (d == 0) {
+                e = p;
+                done = true;
+                break;
+            }
+            d -= 1;
+            p += 1;
+            continue;
+        }
+        if (ch == 62 or ch == 93) {
+            if (d > 0) {
+                d -= 1;
+            }
+            p += 1;
+            continue;
+        }
+        if (ch == 44 and d == 0) {
+            e = p;
+            p += 1;
+            done = true;
+            break;
+        }
+        p += 1;
+    }
+    if (not done) {
+        return usize_max();
+    }
+    * to = o;
+    * tl = e - o;
+    return p;
+}
+
+fn ct_builtin(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize, res:
+    *mut usize, err: *mut bool) -> void {
+    // *pos 指向 `@`
+    var is_size = false;
+    var is_align = false;
+    var is_fc = false;
+    var is_tk = false;
+    var is_tn = false;
+    var is_fn2 = false; // @fieldName
+    var is_vn = false; // @variantName
+    var is_ftn = false; // @fieldTypeName
+    var is_ftk = false; // @fieldTypeKind
+    var nlen: usize = 0;
+    if (ct_kw(src, *pos, "@sizeOf")) {
+        is_size = true;
+        nlen = 7;
+    } else if (ct_kw(src, *pos, "@alignOf")) {
+        is_align = true;
+        nlen = 8;
+    } else if (ct_kw(src, *pos, "@fieldCount")) {
+        is_fc = true;
+        nlen = 11;
+    } else if (ct_kw(src, *pos, "@typeKind")) {
+        is_tk = true;
+        nlen = 9;
+    } else if (ct_kw(src, *pos, "@typeName")) {
+        is_tn = true;
+        nlen = 9;
+    } else if (ct_kw(src, *pos, "@fieldName")) {
+        is_fn2 = true;
+        nlen = 10;
+    } else if (ct_kw(src, *pos, "@variantName")) {
+        is_vn = true;
+        nlen = 12;
+    } else if (ct_kw(src, *pos, "@fieldTypeName")) {
+        is_ftn = true;
+        nlen = 14;
+    } else if (ct_kw(src, *pos, "@fieldTypeKind")) {
+        is_ftk = true;
+        nlen = 14;
+    } else {
+        *err = true; // 其它内建：comptime 求值器不支持（显式拒绝）
+        return;
+    }
+    * pos += nlen;
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) != 40) {
+        *err = true;
+        return;
+    }
+    * pos += 1;
+    var to: usize = 0;
+    var tl: usize = 0;
+    let after = ct_type_arg(src, pos, &mut to, &mut tl);
+    if (after == usize_max()) {
+        *err = true;
+        return;
+    }
+    var o = to;
+    var l = tl;
+    ct_trim_span(src, &mut o, &mut l);
+    if (l == 0) {
+        *err = true;
+        return;
+    }
+    * pos = after;
+    // 单类型实参的内建在这里收尾（多实参的内建在下面自己收 `)`）
+    if (is_size or is_align or is_fc or is_tk or is_tn) {
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 41) {
+            *pos += 1;
+        } else {
+            *err = true;
+            return;
+        }
+    }
+    // 具名类型只接受"单个标识符"（结构体/枚举名）；内建类型按文本判定
+    var si = usize_max();
+    if (sc_tk_start(src, o)) {
+        var q = o;
+        q = sx_scan_ident(src, q);
+        if (q == o + l) {
+            si = fe_ctx_find_struct(ctx, src, o, l);
+        }
+    }
+    if (is_tk) {
+        ct_res_set(res, CT_K_INT, ct_ty_kind(ctx, src, o, l) as i64, 0, 0);
+        return;
+    }
+    if (is_tn) {
+        ct_res_set(res, CT_K_STR, 0, o, l);
+        return;
+    }
+    if (is_size or is_align) {
+        let lay = ct_layout(ctx, src, o, l, 0);
+        if (lay == usize_max()) {
+            *err = true; // 布局不支持（void/可空/错误集/泛型/未知）
+            return;
+        }
+        var vv: usize = lay & 4294967295;
+        if (is_size) {
+            vv = lay >> 32;
+        }
+        ct_res_set(res, CT_K_INT, vv as i64, 0, 0);
+        return;
+    }
+    if (is_fc) {
+        if (si == usize_max() or *(ctx + FE_CTX_ENUMS + si) != 0) {
+            *err = true; // @fieldCount 只对 struct/union/class 有意义
+            return;
+        }
+        ct_res_set(res, CT_K_INT, (*(ctx + FE_CTX_ST_NF + si)) as i64, 0, 0);
+        return;
+    }
+    // 余下四个都带一个下标实参
+    ce_skip_ws(src, pos);
+    var ires = ct_r_zero();
+    let irp = (&mut ires[0]) as *mut usize;
+    ct_logic(ctx, src, pos, st, env, irp, err);
+    if (*err) {
+        return;
+    }
+    if (*(irp + CT_RES_K) != CT_K_INT) {
+        *err = true;
+        return;
+    }
+    let iv = (*(irp + CT_RES_V)) as i64;
+    if (iv < 0) {
+        *err = true;
+        return;
+    }
+    let idx = iv as usize;
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) == 41) {
+        *pos += 1;
+    } else {
+        *err = true;
+        return;
+    }
+    if (is_fn2 or is_vn) {
+        if (si == usize_max()) {
+            *err = true;
+            return;
+        }
+        let isfld = is_fn2;
+        if (isfld and *(ctx + FE_CTX_ENUMS + si) != 0) {
+            *err = true;
+            return;
+        }
+        if (not isfld and *(ctx + FE_CTX_ENUMS + si) == 0) {
+            *err = true;
+            return;
+        }
+        let n2 = *(ctx + FE_CTX_ST_NF + si);
+        if (idx >= n2) {
+            *err = true; // 下标越界
+            return;
+        }
+        ct_res_set(res, CT_K_STR, 0, *(ctx + FE_CTX_FLD_OFF + si * FE_MAX_FIELDS + idx), *(ctx +
+            FE_CTX_FLD_LEN + si * FE_MAX_FIELDS + idx));
+        return;
+    }
+    // @fieldTypeName / @fieldTypeKind
+    if (si == usize_max() or *(ctx + FE_CTX_ENUMS + si) != 0) {
+        *err = true;
+        return;
+    }
+    let n3 = *(ctx + FE_CTX_ST_NF + si);
+    if (idx >= n3) {
+        *err = true;
+        return;
+    }
+    let fto = *(ctx + FE_CTX_FLD_TO + si * FE_MAX_FIELDS + idx);
+    let ftl = *(ctx + FE_CTX_FLD_TL + si * FE_MAX_FIELDS + idx);
+    var fo = fto;
+    var fl2 = ftl;
+    ct_trim_span(src, &mut fo, &mut fl2);
+    if (fl2 == 0) {
+        *err = true;
+        return;
+    }
+    if (is_ftn) {
+        ct_res_set(res, CT_K_STR, 0, fo, fl2);
+        return;
+    }
+    ct_res_set(res, CT_K_INT, ct_ty_kind(ctx, src, fo, fl2) as i64, 0, 0);
+}
+
+// --- 表达式 ------------------------------------------------------------------
+
+/// 表达式顶层：`and` / `or`（要求两侧都是 bool；结果就是布尔"与/或"）。
+/// 右值一律照常求值再与左值合并：Z 的赋值是**语句**不是表达式，而调用用的是自己的变量帧，
+/// 所以这里"短路"不短路对**可观察结果**没有差别（也不会有副作用被多执行一次）。
+fn ct_logic(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize, res: *mut usize,
+    err: *mut bool) -> void {
+    ct_cmp(ctx, src, pos, st, env, res, err);
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        var isand = false;
+        if (ct_kw(src, *pos, "and")) {
+            isand = true;
+        } else if (not ct_kw(src, *pos, "or")) {
+            break;
+        }
+        if (*(res + CT_RES_K) != CT_K_BOOL) {
+            *err = true;
+            return;
+        }
+        let lval = *(res + CT_RES_V) != 0;
+        * pos += if (isand) {
+            3
+        } else {
+            2
+        };
+        ct_cmp(ctx, src, pos, st, env, res, err);
+        if (*err) {
+            return;
+        }
+        if (*(res + CT_RES_K) != CT_K_BOOL) {
+            *err = true;
+            return;
+        }
+        let rval = *(res + CT_RES_V) != 0;
+        var rb: i64 = 0;
+        if (isand) {
+            if (lval and rval) {
+                rb = 1;
+            }
+        } else {
+            if (lval or rval) {
+                rb = 1;
+            }
+        }
+        ct_res_set(res, CT_K_BOOL, rb, 0, 0);
+    }
+}
+
+/// 比较层：结果恒为 bool（`==` / `!=` 对两个 bool 比较布尔值，其余要求整数）。
+fn ct_cmp(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize, res: *mut usize,
+    err: *mut bool) -> void {
+    ct_add(ctx, src, pos, st, env, res, err);
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        var op: usize = 0;
+        let ch = ce_peek(src, *pos);
+        if (ch == 60) {
+            op = 60;
+            * pos += 1;
+            if (ce_peek(src, *pos) == 61) {
+                op = 76; // <=
+                * pos += 1;
+            }
+        } else if (ch == 62) {
+            op = 62;
+            * pos += 1;
+            if (ce_peek(src, *pos) == 61) {
+                op = 71; // >=
+                * pos += 1;
+            }
+        } else if (ch == 61 and ce_peek(src, *pos + 1) == 61) {
+            op = 61; // ==
+            * pos += 2;
+        } else if (ch == 33 and ce_peek(src, *pos + 1) == 61) {
+            op = 33; // !=
+            * pos += 2;
+        } else {
+            break;
+        }
+        let lk = *(res + CT_RES_K);
+        let lv = (*(res + CT_RES_V)) as i64;
+        var rres = ct_r_zero();
+        let rp = (&mut rres[0]) as *mut usize;
+        ct_add(ctx, src, pos, st, env, rp, err);
+        if (*err) {
+            return;
+        }
+        let rk = *(rp + CT_RES_K);
+        let rv = (*(rp + CT_RES_V)) as i64;
+        if (op == 61 or op == 33) {
+            var eq = false;
+            if (lk == CT_K_BOOL and rk == CT_K_BOOL) {
+                eq = lv == rv;
+            } else if (lk == CT_K_INT and rk == CT_K_INT) {
+                eq = lv == rv;
+            } else {
+                *err = true;
+                return;
+            }
+            var ev: i64 = 0;
+            if (op == 61 and eq) {
+                ev = 1;
+            } else if (op == 33 and not eq) {
+                ev = 1;
+            }
+            ct_res_set(res, CT_K_BOOL, ev, 0, 0);
+            continue;
+        }
+        if (lk != CT_K_INT or rk != CT_K_INT) {
+            *err = true;
+            return;
+        }
+        var cv: i64 = 0;
+        if (op == 60 and lv < rv) {
+            cv = 1;
+        } else if (op == 76 and lv <= rv) {
+            cv = 1;
+        } else if (op == 62 and lv > rv) {
+            cv = 1;
+        } else if (op == 71 and lv >= rv) {
+            cv = 1;
+        }
+        ct_res_set(res, CT_K_BOOL, cv, 0, 0);
+    }
+}
+
+/// 加减层（整数）。
+fn ct_add(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize, res: *mut usize,
+    err: *mut bool) -> void {
+    ct_mul(ctx, src, pos, st, env, res, err);
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        let ch = ce_peek(src, *pos);
+        if (ch != 43 and ch != 45) {
+            break;
+        }
+        * pos += 1;
+        if (*(res + CT_RES_K) != CT_K_INT) {
+            *err = true;
+            return;
+        }
+        let lv = (*(res + CT_RES_V)) as i64;
+        var rres = ct_r_zero();
+        let rp = (&mut rres[0]) as *mut usize;
+        ct_mul(ctx, src, pos, st, env, rp, err);
+        if (*err) {
+            return;
+        }
+        if (*(rp + CT_RES_K) != CT_K_INT) {
+            *err = true;
+            return;
+        }
+        let rv = (*(rp + CT_RES_V)) as i64;
+        ct_res_set(res, CT_K_INT, if (ch == 43) {
+                lv + rv
+        } else {
+                lv - rv
+        }, 0, 0);
+    }
+}
+
+/// 乘除取模层（`/` `%` 是截断语义，除数 0 显式拒绝）。
+fn ct_mul(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize, res: *mut usize,
+    err: *mut bool) -> void {
+    ct_unary(ctx, src, pos, st, env, res, err);
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        let ch = ce_peek(src, *pos);
+        if (ch != 42 and ch != 47 and ch != 37) {
+            break;
+        }
+        * pos += 1;
+        if (*(res + CT_RES_K) != CT_K_INT) {
+            *err = true;
+            return;
+        }
+        let lv = (*(res + CT_RES_V)) as i64;
+        var rres = ct_r_zero();
+        let rp = (&mut rres[0]) as *mut usize;
+        ct_unary(ctx, src, pos, st, env, rp, err);
+        if (*err) {
+            return;
+        }
+        if (*(rp + CT_RES_K) != CT_K_INT) {
+            *err = true;
+            return;
+        }
+        let rv = (*(rp + CT_RES_V)) as i64;
+        if (ch == 42) {
+            ct_res_set(res, CT_K_INT, lv * rv, 0, 0);
+            continue;
+        }
+        if (rv == 0) {
+            *err = true; // 除零：参考实现同样报错
+            return;
+        }
+        ct_res_set(res, CT_K_INT, if (ch == 47) {
+                lv / rv
+        } else {
+                lv % rv
+        }, 0, 0);
+    }
+}
+
+/// 一元：`-` / `!` / `not`。
+fn ct_unary(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize, res: *mut usize,
+    err: *mut bool) -> void {
+    ce_skip_ws(src, pos);
+    let ch = ce_peek(src, *pos);
+    if (ch == 45) {
+        *pos += 1;
+        ct_unary(ctx, src, pos, st, env, res, err);
+        if (*err) {
+            return;
+        }
+        if (*(res + CT_RES_K) != CT_K_INT) {
+            *err = true;
+            return;
+        }
+        ct_res_set(res, CT_K_INT, 0 - ((*(res + CT_RES_V)) as i64), 0, 0);
+        return;
+    }
+    if (ch == 33 and ce_peek(src, *pos + 1) != 61) {
+        *pos += 1;
+        ct_unary(ctx, src, pos, st, env, res, err);
+        if (*err) {
+            return;
+        }
+        if (*(res + CT_RES_K) != CT_K_BOOL) {
+            *err = true;
+            return;
+        }
+        var nv: i64 = if (*(res + CT_RES_V) == 0) {
+            1
+        } else {
+            0
+        };
+        ct_res_set(res, CT_K_BOOL, nv, 0, 0);
+        return;
+    }
+    if (ct_kw(src, *pos, "not")) {
+        *pos += 3;
+        ct_unary(ctx, src, pos, st, env, res, err);
+        if (*err) {
+            return;
+        }
+        if (*(res + CT_RES_K) != CT_K_BOOL) {
+            *err = true;
+            return;
+        }
+        var nv: i64 = if (*(res + CT_RES_V) == 0) {
+            1
+        } else {
+            0
+        };
+        ct_res_set(res, CT_K_BOOL, nv, 0, 0);
+        return;
+    }
+    ct_post(ctx, src, pos, st, env, res, err);
+}
+
+/// 后缀：`下标` / `as T`。
+fn ct_post(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize, res: *mut usize,
+    err: *mut bool) -> void {
+    ct_primary(ctx, src, pos, st, env, res, err);
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        let ch = ce_peek(src, *pos);
+        if (ch == 91) {
+            *pos += 1;
+            var ires = ct_r_zero();
+            let irp = (&mut ires[0]) as *mut usize;
+            ct_logic(ctx, src, pos, st, env, irp, err);
+            if (*err) {
+                return;
+            }
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 93) {
+                *err = true;
+                return;
+            }
+            * pos += 1;
+            if (*(res + CT_RES_K) != CT_K_ARR or *(irp + CT_RES_K) != CT_K_INT) {
+                *err = true;
+                return;
+            }
+            let idx = (*(irp + CT_RES_V)) as i64;
+            let n = *(res + CT_RES_L);
+            if (idx < 0 or (idx as usize) >= n) {
+                *err = true; // 下标越界
+                return;
+            }
+            ct_res_set(res, CT_K_INT, ct_pool_get(st, *(res + CT_RES_A) + (idx as usize)), 0, 0);
+            continue;
+        }
+        if (ch == 46) {
+            *err = true; // `.字段`：comptime 不求值结构体/枚举值
+            return;
+        }
+        if (ct_kw(src, *pos, "as")) {
+            var q = *pos + 2;
+            ct_skip_ty(src, &mut q);
+            if (*(res + CT_RES_K) == CT_K_BOOL) {
+                ct_res_set(res, CT_K_INT, (*(res + CT_RES_V)) as i64, 0, 0);
+            }
+            if (*(res + CT_RES_K) != CT_K_INT) {
+                *err = true; // 数组/字符串的 `as` 不做（需要真的转换语义）
+                return;
+            }
+            * pos = q;
+            continue;
+        }
+        break;
+    }
+}
+
+fn ct_primary(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize, res:
+    *mut usize, err: *mut bool) -> void {
+    ce_skip_ws(src, pos);
+    let ch = ce_peek(src, *pos);
+    if (ch == 40) {
+        *pos += 1;
+        ct_logic(ctx, src, pos, st, env, res, err);
+        if (*err) {
+            return;
+        }
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 41) {
+            *pos += 1;
+        } else {
+            *err = true;
+        }
+        return;
+    }
+    if (ch >= 48 and ch <= 57) {
+        var v: i64 = 0;
+        var nd: usize = 0;
+        while (*pos < @len(src)) {
+            let c2 = ce_peek(src, *pos);
+            if (c2 == 95) {
+                *pos += 1;
+                continue;
+            }
+            if (c2 < 48 or c2 > 57) {
+                break;
+            }
+            let d = (c2 - 48) as i64;
+            // 溢出（> 2^63-1）显式拒绝，绝不取模
+            if (v > 922337203685477580) {
+                *err = true;
+                return;
+            }
+            if (v == 922337203685477580 and d > 7) {
+                *err = true;
+                return;
+            }
+            v = (v * 10) + d;
+            * pos += 1;
+            nd += 1;
+        }
+        if (nd == 0) {
+            *err = true;
+            return;
+        }
+        ct_res_set(res, CT_K_INT, v, 0, 0);
+        return;
+    }
+    if (ch == 34) {
+        // 字符串字面量：值是 src 里的一段（不反转义；反射内建产出的字符串同样只是 src 切片）
+        let o = *pos + 1;
+        var p2 = o;
+        while (p2 < @len(src) and src[p2] != 34) {
+            if (src[p2] == 92) {
+                p2 += 1;
+            }
+            p2 += 1;
+        }
+        if (p2 >= @len(src)) {
+            *err = true;
+            return;
+        }
+        * pos = p2 + 1;
+        ct_res_set(res, CT_K_STR, 0, o, p2 - o);
+        return;
+    }
+    if (ch == 91) {
+        ct_array_lit(ctx, src, pos, st, env, res, err);
+        return;
+    }
+    if (ch == 64) {
+        ct_builtin(ctx, src, pos, st, env, res, err);
+        return;
+    }
+    if (ch == 46) {
+        *err = true; // `.variant` 枚举值：comptime 不求值
+        return;
+    }
+    if (not sc_tk_start(src, *pos)) {
+        *err = true;
+        return;
+    }
+    let no = *pos;
+    * pos = sx_scan_ident(src, *pos);
+    let nl = *pos - no;
+    let afterid = *pos;
+    ce_skip_ws(src, pos);
+    if (fe_ident_is(src, no, nl, "true")) {
+        ct_res_set(res, CT_K_BOOL, 1, 0, 0);
+        return;
+    }
+    if (fe_ident_is(src, no, nl, "false")) {
+        ct_res_set(res, CT_K_BOOL, 0, 0, 0);
+        return;
+    }
+    if (fe_ident_is(src, no, nl, "comptime")) {
+        // 嵌套 comptime 块：同一个变量帧（外层 comptime 的局部可见）
+        ct_block(ctx, src, pos, st, env, res, err);
+        return;
+    }
+    if (fe_ident_is(src, no, nl, "if")) {
+        // `if` 作表达式（`let x = if (c) { 1 } else { 2 };`）：值 = 选中分支的值
+        *pos = no;
+        ct_if(ctx, src, pos, st, env, res, err);
+        return;
+    }
+    if (ce_peek(src, *pos) == 40) {
+        ct_call(ctx, src, pos, st, env, no, nl, res, err);
+        return;
+    }
+    if (ce_peek(src, afterid) == 60) {
+        *err = true; // 泛型实参（紧贴标识符的 `<`：`first<i32, 4>(…)`）
+        return;
+    }
+    let vi = ct_var_find(src, no, nl, env);
+    if (vi != usize_max()) {
+        ct_var_load(env, vi, res);
+        return;
+    }
+    let ki = fe_ctx_find_const(ctx, src, no, nl);
+    if (ki != usize_max() and ct_const_get(ctx, st, ki, res)) {
+        return;
+    }
+    * err = true; // 未定义的 comptime 标识符
+}
+
+/// 数组字面量：`[e0, e1, …]` / `[N]T{ e0, … }` / `[_]T{ e0, … }`（元素只支持整数/布尔）。
+fn ct_array_lit(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize, res
+    : *mut usize, err: *mut bool) -> void {
+    *pos += 1; // `[`
+    ce_skip_ws(src, pos);
+    var typed = false;
+    var expect_n: usize = 0;
+    if (ce_peek(src, *pos) == 95) {
+        typed = true;
+        * pos += 1;
+    } else if (ce_peek(src, *pos) >= 48 and ce_peek(src, *pos) <= 57) {
+        var q = *pos;
+        var n: usize = 0;
+        while (q < @len(src) and src[q] >= 48 and src[q] <= 57) {
+            n = (n * 10) + ((src[q] - 48) as usize);
+            q += 1;
+        }
+        if (ce_peek(src, q) == 93) {
+            typed = true;
+            expect_n = n;
+            * pos = q;
+        }
+    }
+    var term: u8 = 93;
+    if (typed) {
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 93) {
+            *pos += 1;
+        } else {
+            *err = true;
+            return;
+        }
+        ce_skip_ws(src, pos);
+        ct_skip_ty(src, pos);
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 123) {
+            *err = true;
+            return;
+        }
+        * pos += 1;
+        term = 125;
+    }
+    var tmp = ct_a_zero();
+    var cnt: usize = 0;
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == term) {
+            *pos += 1;
+            break;
+        }
+        if (ce_peek(src, *pos) == 44) {
+            *pos += 1;
+            continue;
+        }
+        if (cnt >= CT_MAX_ARR) {
+            *err = true; // 元素个数超 CT_MAX_ARR：显式拒绝（不截断）
+            return;
+        }
+        ct_logic(ctx, src, pos, st, env, res, err);
+        if (*err) {
+            return;
+        }
+        if (*(res + CT_RES_K) != CT_K_INT and *(res + CT_RES_K) != CT_K_BOOL) {
+            *err = true; // 数组元素必须是整数/布尔标量
+            return;
+        }
+        tmp[cnt] = *(res + CT_RES_V);
+        cnt += 1;
+    }
+    if (*err) {
+        return;
+    }
+    if (typed and expect_n != 0 and cnt != expect_n) {
+        *err = true;
+        return;
+    }
+    let pb = ct_pool_take(st, cnt);
+    if (pb == usize_max()) {
+        *err = true; // 数组池满
+        return;
+    }
+    var i: usize = 0;
+    while (i < cnt) {
+        ct_pool_put(st, pb + i, tmp[i] as i64);
+        i += 1;
+    }
+    ct_res_set(res, CT_K_ARR, 0, pb, cnt);
+}
+
+/// 读一个形参名（`p` 是形参表游标）。返回名字 off；`pl` 返回长度：
+/// 0 = 什么都没读（逗号 / 表尾 `)`）、usize_max() = 不支持的形参形态（`comptime` 形参）。
+fn ct_param_next(src: str, p: *mut usize, pl: *mut usize, ok: *mut bool) -> usize {
+    *pl = 0;
+    ce_skip_ws(src, p);
+    if (ce_peek(src, *p) == 41) {
+        *p += 1;
+        * ok = false;
+        return usize_max();
+    }
+    if (ce_peek(src, *p) == 44) {
+        *p += 1;
+        return usize_max();
+    }
+    if (ct_kw(src, *p, "comptime")) {
+        *pl = usize_max();
+        * ok = false;
+        return usize_max();
+    }
+    let po = *p;
+    * p = sx_scan_ident(src, *p);
+    let n = *p - po;
+    if (n == 0) {
+        *ok = false;
+        return usize_max();
+    }
+    ce_skip_ws(src, p);
+    if (ce_peek(src, *p) == 58) {
+        *p += 1;
+        ct_skip_ty(src, p);
+    }
+    * pl = n;
+    return po;
+}
+
+/// comptime 函数调用：实参先在**调用者帧**求值，再逐形参绑进新帧，然后求值函数体。
+fn ct_call(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize, no:
+    usize, nl: usize, res: *mut usize, err: *mut bool) -> void {
+    let dp = ct_find_fn(src, no, nl);
+    if (dp == usize_max()) {
+        *err = true; // 未定义函数（或不是 comptime 可调用的形态）
+        return;
+    }
+    var gp = dp + 1;
+    ce_skip_ws(src, &mut gp);
+    if (ce_peek(src, gp) == 60) {
+        *err = true; // 泛型函数：本后端不做单态化，显式拒绝
+        return;
+    }
+    let body = ct_fn_body(src, dp);
+    if (body == usize_max()) {
+        *err = true;
+        return;
+    }
+    if (*(st + CT_ST_DEPTH) >= CT_MAX_FRAMES) {
+        *err = true; // 调用深度超限
+        return;
+    }
+    * (st + CT_ST_DEPTH) = *(st + CT_ST_DEPTH) + 1;
+    var nenv = ct_e_zero();
+    let nenvp = (&mut nenv[0]) as *mut usize;
+    if (ce_peek(src, *pos) != 40) {
+        *err = true;
+        * (st + CT_ST_DEPTH) = *(st + CT_ST_DEPTH) - 1;
+        return;
+    }
+    * pos += 1;
+    var pp = dp + 1;
+    var okp = true;
+    while (not *err and okp) {
+        var pl: usize = 0;
+        let po = ct_param_next(src, &mut pp, &mut pl, &mut okp);
+        if (pl == usize_max()) {
+            *err = true; // comptime 形参
+            break;
+        }
+        if (not okp) {
+            break;
+        }
+        if (pl == 0) {
+            continue;
+        }
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 44) {
+            *pos += 1;
+        }
+        ct_logic(ctx, src, pos, st, env, res, err);
+        if (*err) {
+            break;
+        }
+        if (not ct_var_push_res(src, po, pl, nenvp, res, false)) {
+            *err = true;
+            break;
+        }
+    }
+    if (*err) {
+        *(st + CT_ST_DEPTH) = *(st + CT_ST_DEPTH) - 1;
+        return;
+    }
+    if (ce_peek(src, *pos) == 41) {
+        *pos += 1;
+    } else {
+        *err = true; // 实参与形参个数不一致
+        * (st + CT_ST_DEPTH) = *(st + CT_ST_DEPTH) - 1;
+        return;
+    }
+    var bodyp = body;
+    var cres = ct_r_zero();
+    let crp = (&mut cres[0]) as *mut usize;
+    * (st + CT_ST_RET) = 0;
+    ct_block(ctx, src, &mut bodyp, st, nenvp, crp, err);
+    * (st + CT_ST_RET) = 0;
+    * (st + CT_ST_DEPTH) = *(st + CT_ST_DEPTH) - 1;
+    if (*err) {
+        return;
+    }
+    ct_res_set(res, *(crp + CT_RES_K), (*(crp + CT_RES_V)) as i64, *(crp + CT_RES_A), *(crp +
+        CT_RES_L));
+}
+
+// --- 语句 --------------------------------------------------------------------
+
+/// 求值一个 `{ … }` 块：值 = 块尾表达式（或 `return` 的值）；`pos` 前进到 `}` 之后。
+fn ct_block(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize, res: *mut usize,
+    err: *mut bool) -> void {
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) != 123) {
+        *err = true;
+        return;
+    }
+    * pos += 1;
+    ct_res_void(res);
+    while (not *err) {
+        ct_tick(st, err);
+        if (*err) {
+            return;
+        }
+        ce_skip_ws(src, pos);
+        if (*pos >= @len(src)) {
+            *err = true;
+            return;
+        }
+        if (ce_peek(src, *pos) == 125) {
+            *pos += 1;
+            return;
+        }
+        ct_res_void(res);
+        * (st + CT_ST_TAIL) = 0;
+        ct_stmt(ctx, src, pos, st, env, res, err);
+        if (*err) {
+            return;
+        }
+        if (*(st + CT_ST_RET) != 0) {
+            return;
+        }
+        if (*(st + CT_ST_TAIL) != 0) {
+            *(st + CT_ST_TAIL) = 0;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 125) {
+                *err = true; // 尾表达式必须是块的最后一项
+                return;
+            }
+            * pos += 1;
+            return;
+        }
+    }
+}
+
+fn ct_stmt(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize, res: *mut usize,
+    err: *mut bool) -> void {
+    ce_skip_ws(src, pos);
+    if (ct_kw(src, *pos, "while")) {
+        ct_while(ctx, src, pos, st, env, res, err);
+        return;
+    }
+    if (ct_kw(src, *pos, "if")) {
+        ct_if(ctx, src, pos, st, env, res, err);
+        if (*err) {
+            return;
+        }
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 59) {
+            *pos += 1; // `if …;`：语句形态
+            ct_res_void(res);
+            return;
+        }
+        // 块的最后一项 → `if` 的值就是块的值（`comptime { if (c) { 1 } else { 2 } }`）；
+        // 否则它只是块状**语句**（Z 的块语句不需要 `;`），值丢弃。
+        if (ce_peek(src, *pos) == 125) {
+            *(st + CT_ST_TAIL) = 1;
+        }
+        return;
+    }
+    if (ct_kw(src, *pos, "return")) {
+        *pos += 6;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 59) {
+            *pos += 1;
+            ct_res_void(res);
+        } else {
+            ct_logic(ctx, src, pos, st, env, res, err);
+            if (*err) {
+                return;
+            }
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 59) {
+                *pos += 1;
+            }
+        }
+        * (st + CT_ST_RET) = 1;
+        return;
+    }
+    if (fe_kw_decl(src, *pos) != 0) {
+        ct_let(ctx, src, pos, st, env, res, err);
+        return;
+    }
+    // 赋值 / 下标赋值 / 表达式语句 / 块尾表达式
+    let gstart = *pos;
+    var handled = false;
+    let no = *pos;
+    let na = sx_scan_ident(src, *pos);
+    let nl = na - no;
+    if (nl > 0) {
+        *pos = na;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 91) {
+            ct_index_assign(ctx, src, pos, st, env, no, nl, res, err);
+            return;
+        }
+        var op: usize = 0;
+        if (ce_peek(src, *pos) == 61 and ce_peek(src, *pos + 1) != 61) {
+            op = 61;
+            * pos += 1;
+            handled = true;
+        } else if (ce_peek(src, *pos + 1) == 61 and (ce_peek(src, *pos) == 43 or ce_peek(src, *pos)
+            == 45 or ce_peek(src, *pos) == 42 or ce_peek(src, *pos) == 47 or ce_peek(src, *pos) ==
+            37)) {
+            op = ce_peek(src, *pos) as usize;
+            * pos += 2;
+            handled = true;
+        }
+        if (handled) {
+            ct_assign(ctx, src, pos, st, env, no, nl, op, res, err);
+            return;
+        }
+        * pos = gstart;
+    } else {
+        *pos = gstart;
+    }
+    ct_logic(ctx, src, pos, st, env, res, err);
+    if (*err) {
+        return;
+    }
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) == 59) {
+        *pos += 1;
+        ct_res_void(res); // 表达式语句：值丢弃
+        return;
+    }
+    * (st + CT_ST_TAIL) = 1;
+}
+
+fn ct_let(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize, res: *mut usize,
+    err: *mut bool) -> void {
+    let isv = ct_kw(src, *pos, "var");
+    * pos += 3;
+    ce_skip_ws(src, pos);
+    let no = *pos;
+    * pos = sx_scan_ident(src, *pos);
+    let nl = *pos - no;
+    if (nl == 0) {
+        *err = true;
+        return;
+    }
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) == 58) {
+        *pos += 1;
+        ct_skip_ty(src, pos);
+    }
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) != 61) {
+        *err = true;
+        return;
+    }
+    * pos += 1;
+    ct_logic(ctx, src, pos, st, env, res, err);
+    if (*err) {
+        return;
+    }
+    if (*(res + CT_RES_K) == CT_K_VOID) {
+        *err = true; // comptime 局部不能是 void
+        return;
+    }
+    if (not ct_var_push_res(src, no, nl, env, res, isv)) {
+        *err = true;
+        return;
+    }
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) == 59) {
+        *pos += 1;
+    }
+    ct_res_void(res);
+}
+
+fn ct_assign(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize, no:
+    usize, nl: usize, op: usize, res: *mut usize, err: *mut bool) -> void {
+    let vi = ct_var_find(src, no, nl, env);
+    if (vi == usize_max()) {
+        *err = true; // 赋值目标必须是已知的 comptime 局部
+        return;
+    }
+    if (*(env + CT_E_M + vi) == 0) {
+        *err = true; // 不可变（`let`）
+        return;
+    }
+    var rres = ct_r_zero();
+    let rp = (&mut rres[0]) as *mut usize;
+    ct_logic(ctx, src, pos, st, env, rp, err);
+    if (*err) {
+        return;
+    }
+    if (*(rp + CT_RES_K) == CT_K_VOID) {
+        *err = true;
+        return;
+    }
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) == 59) {
+        *pos += 1;
+    }
+    if (op == 61) {
+        *(env + CT_E_K + vi) = *(rp + CT_RES_K);
+        * (env + CT_E_V + vi) = *(rp + CT_RES_V);
+        * (env + CT_E_A + vi) = *(rp + CT_RES_A);
+        * (env + CT_E_L + vi) = *(rp + CT_RES_L);
+        return;
+    }
+    // 复合赋值只对标量整数开放（与运行期一致）
+    if (*(env + CT_E_K + vi) != CT_K_INT or *(rp + CT_RES_K) != CT_K_INT) {
+        *err = true;
+        return;
+    }
+    let a = (*(env + CT_E_V + vi)) as i64;
+    let b = (*(rp + CT_RES_V)) as i64;
+    var v: i64 = 0;
+    if (op == 43) {
+        v = a + b;
+    } else if (op == 45) {
+        v = a - b;
+    } else if (op == 42) {
+        v = a * b;
+    } else if (op == 47) {
+        if (b == 0) {
+            *err = true;
+            return;
+        }
+        v = a / b;
+    } else {
+        if (b == 0) {
+            *err = true;
+            return;
+        }
+        v = a % b;
+    }
+    * (env + CT_E_K + vi) = CT_K_INT;
+    * (env + CT_E_V + vi) = v as usize;
+    ct_res_void(res);
+}
+
+/// `t[i] = v` / `t[i] += v`：目标必须是 comptime 局部整数数组（`var`）。
+fn ct_index_assign(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize,
+    no: usize, nl: usize, res: *mut usize, err: *mut bool) -> void {
+    let vi = ct_var_find(src, no, nl, env);
+    if (vi == usize_max() or *(env + CT_E_M + vi) == 0 or *(env + CT_E_K + vi) != CT_K_ARR) {
+        *err = true;
+        return;
+    }
+    * pos += 1; // `[`
+    var ires = ct_r_zero();
+    let irp = (&mut ires[0]) as *mut usize;
+    ct_logic(ctx, src, pos, st, env, irp, err);
+    if (*err) {
+        return;
+    }
+    if (*(irp + CT_RES_K) != CT_K_INT) {
+        *err = true;
+        return;
+    }
+    let idx = (*(irp + CT_RES_V)) as i64;
+    let n = *(env + CT_E_L + vi);
+    if (idx < 0 or (idx as usize) >= n) {
+        *err = true; // 下标越界
+        return;
+    }
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) != 93) {
+        *err = true;
+        return;
+    }
+    * pos += 1;
+    ce_skip_ws(src, pos);
+    var op: usize = 0;
+    if (ce_peek(src, *pos) == 61 and ce_peek(src, *pos + 1) != 61) {
+        op = 61;
+        * pos += 1;
+    } else if (ce_peek(src, *pos + 1) == 61) {
+        op = ce_peek(src, *pos) as usize;
+        * pos += 2;
+    } else {
+        *err = true;
+        return;
+    }
+    var rres = ct_r_zero();
+    let rp = (&mut rres[0]) as *mut usize;
+    ct_logic(ctx, src, pos, st, env, rp, err);
+    if (*err) {
+        return;
+    }
+    if (*(rp + CT_RES_K) != CT_K_INT) {
+        *err = true;
+        return;
+    }
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) == 59) {
+        *pos += 1;
+    }
+    let base = *(env + CT_E_A + vi) + (idx as usize);
+    var v = (*(rp + CT_RES_V)) as i64;
+    if (op != 61) {
+        let old = ct_pool_get(st, base);
+        if (op == 43) {
+            v = old + v;
+        } else if (op == 45) {
+            v = old - v;
+        } else if (op == 42) {
+            v = old * v;
+        } else if (op == 47) {
+            if (v == 0) {
+                *err = true;
+                return;
+            }
+            v = old / v;
+        } else {
+            if (v == 0) {
+                *err = true;
+                return;
+            }
+            v = old % v;
+        }
+    }
+    ct_pool_put(st, base, v);
+    ct_res_void(res);
+}
+
+fn ct_if(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize, res: *mut usize,
+    err: *mut bool) -> void {
+    let ifpos = *pos;
+    * pos += 2;
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) != 40) {
+        *err = true;
+        return;
+    }
+    let cs = *pos + 1;
+    let ce2 = ct_match_paren(src, cs);
+    if (ce2 == usize_max()) {
+        *err = true;
+        return;
+    }
+    var cp = cs;
+    ct_logic(ctx, src, &mut cp, st, env, res, err);
+    if (*err) {
+        return;
+    }
+    if (*(res + CT_RES_K) != CT_K_BOOL) {
+        *err = true; // 条件必须是 comptime bool
+        return;
+    }
+    let cond = *(res + CT_RES_V) != 0;
+    var bp = ce2;
+    ce_skip_ws(src, &mut bp);
+    if (ce_peek(src, bp) != 123) {
+        *err = true;
+        return;
+    }
+    // 结构上先算出整条 `if`（含 else 链）的结束位置：只**求值**被选中的分支
+    var ep = ifpos;
+    ct_skip_if(src, &mut ep);
+    var bend = bp;
+    ct_skip_block(src, &mut bend);
+    var q = bend;
+    ce_skip_ws(src, &mut q);
+    var has_else = false;
+    var estart = q;
+    if (ct_kw(src, q, "else")) {
+        has_else = true;
+        estart = q + 4;
+        ce_skip_ws(src, &mut estart);
+    }
+    ct_res_void(res);
+    if (cond) {
+        var t = bp;
+        ct_block(ctx, src, &mut t, st, env, res, err);
+    } else if (has_else) {
+        if (ct_kw(src, estart, "if")) {
+            var t2 = estart;
+            ct_if(ctx, src, &mut t2, st, env, res, err);
+        } else {
+            var t3 = estart;
+            ct_block(ctx, src, &mut t3, st, env, res, err);
+        }
+    }
+    if (*err) {
+        return;
+    }
+    * pos = ep;
+}
+
+fn ct_while(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut usize, res: *mut usize,
+    err: *mut bool) -> void {
+    *pos += 5;
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) != 40) {
+        *err = true;
+        return;
+    }
+    let cs = *pos + 1;
+    let ce2 = ct_match_paren(src, cs);
+    if (ce2 == usize_max()) {
+        *err = true;
+        return;
+    }
+    var bp = ce2;
+    ce_skip_ws(src, &mut bp);
+    if (ce_peek(src, bp) != 123) {
+        *err = true;
+        return;
+    }
+    var bend = bp;
+    ct_skip_block(src, &mut bend);
+    while (not *err) {
+        ct_tick(st, err);
+        if (*err) {
+            return;
+        }
+        var cp = cs;
+        ct_logic(ctx, src, &mut cp, st, env, res, err);
+        if (*err) {
+            return;
+        }
+        if (*(res + CT_RES_K) != CT_K_BOOL) {
+            *err = true;
+            return;
+        }
+        if (*(res + CT_RES_V) == 0) {
+            break;
+        }
+        var t = bp;
+        ct_block(ctx, src, &mut t, st, env, res, err);
+        if (*err) {
+            return;
+        }
+        if (*(st + CT_ST_RET) != 0) {
+            return;
+        }
+    }
+    * pos = bend;
+    ct_res_void(res);
+}
+
+/// 求出顶层常量表里一条常量的值（数组常量在数组池里现拷一份，池满 = 干净失败）。
+fn ct_const_get(ctx: *mut usize, st: *mut usize, ki: usize, res: *mut usize) -> bool {
+    let k = *(ctx + FE_CTX_K_K + ki);
+    if (k == CT_K_INT or k == CT_K_BOOL) {
+        ct_res_set(res, k, (*(ctx + FE_CTX_K_V + ki)) as i64, 0, 0);
+        return true;
+    }
+    if (k == CT_K_STR) {
+        ct_res_set(res, CT_K_STR, 0, *(ctx + FE_CTX_K_AB + ki), *(ctx + FE_CTX_K_AL + ki));
+        return true;
+    }
+    if (k == CT_K_ARR) {
+        let n = *(ctx + FE_CTX_K_AL + ki);
+        let pb = ct_pool_take(st, n);
+        if (pb == usize_max()) {
+            return false;
+        }
+        var i: usize = 0;
+        while (i < n) {
+            ct_pool_put(st, pb + i, (*(ctx + FE_CTX_K_ELEM + ki * CT_MAX_ARR + i)) as i64);
+            i += 1;
+        }
+        ct_res_set(res, CT_K_ARR, 0, pb, n);
+        return true;
+    }
+    return false;
+}
+
+/// 重置一次求值的解释器状态（步数 / 数组池 / 返回标志 / 调用深度）。
+fn ct_reset(st: *mut usize) -> void {
+    *(st + CT_ST_STEP) = 0;
+    * (st + CT_ST_PC) = 0;
+    * (st + CT_ST_RET) = 0;
+    * (st + CT_ST_TAIL) = 0;
+    * (st + CT_ST_DEPTH) = 0;
+}
+
+/// 顶层 `const` 参考点：在**代码生成之前**把每个 `const` 求值并登记进 ctx 常量表。
+/// 常量的可见性 = 源码顺序在前的常量（与参考实现的 const_scalars 策略一致）。
+fn fe_ctx_scan_consts(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool) -> void {
+    var stb = ct_st_zero();
+    let stp = (&mut stb[0]) as *mut usize;
+    var envb = ct_e_zero();
+    let envp = (&mut envb[0]) as *mut usize;
+    var resb = ct_r_zero();
+    let resp = (&mut resb[0]) as *mut usize;
+    * pos = 0;
+    while (*pos < @len(src) and not *err) {
+        fe_skip_trivia(src, pos);
+        if (*pos >= @len(src)) {
+            return;
+        }
+        if (kw_at(src, *pos, "pub")) {
+            *pos += 3;
+            continue;
+        }
+        if (ct_kw(src, *pos, "const")) {
+            *pos += 5;
+            ce_skip_ws(src, pos);
+            let no = *pos;
+            * pos = sx_scan_ident(src, *pos);
+            let nl = *pos - no;
+            if (nl == 0) {
+                *err = true;
+                return;
+            }
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 58) {
+                *pos += 1;
+                ct_skip_ty(src, pos);
+            }
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 61) {
+                *err = true;
+                return;
+            }
+            * pos += 1;
+            ct_reset(stp);
+            * (envp + CT_E_N) = 0;
+            ct_res_void(resp);
+            ct_logic(ctx, src, pos, stp, envp, resp, err);
+            if (*err) {
+                fe_diag("selfexpr", "error[E0901]: comptime 常量 ", src, no, nl,
+                    " 的初始化式超出了 --cc=self 的编译期求值范围（只支持标量/定长数组/str 的纯常量计算）");
+                return;
+            }
+            if (*(stp + CT_ST_RET) != 0) {
+                *err = true;
+                return;
+            }
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 59) {
+                *pos += 1;
+            }
+            // 登记到常量表
+            var ki: usize = 0;
+            while (ki < FE_MAX_CONSTS) {
+                if (*(ctx + FE_CTX_K_LEN + ki) == 0) {
+                    break;
+                }
+                ki += 1;
+            }
+            if (ki >= FE_MAX_CONSTS) {
+                fe_diag("selfexpr", "error[E0901]: 顶层常量 ", src, no, nl,
+                    " 超出 --cc=self 的常量表容量（FE_MAX_CONSTS）");
+                * err = true;
+                return;
+            }
+            let vk = *(resp + CT_RES_K);
+            * (ctx + FE_CTX_K_OFF + ki) = no;
+            * (ctx + FE_CTX_K_LEN + ki) = nl;
+            * (ctx + FE_CTX_K_K + ki) = vk;
+            if (vk == CT_K_INT or vk == CT_K_BOOL) {
+                *(ctx + FE_CTX_K_V + ki) = *(resp + CT_RES_V);
+            } else if (vk == CT_K_STR) {
+                *(ctx + FE_CTX_K_AB + ki) = *(resp + CT_RES_A);
+                * (ctx + FE_CTX_K_AL + ki) = *(resp + CT_RES_L);
+            } else if (vk == CT_K_ARR) {
+                let n = *(resp + CT_RES_L);
+                if (n == 0 or n > CT_MAX_ARR) {
+                    fe_diag("selfexpr", "error[E0901]: comptime 常量 ", src, no, nl,
+                        " 是定长数组，元素个数超过 --cc=self 的上限（CT_MAX_ARR）");
+                    * err = true;
+                    return;
+                }
+                let pb = *(resp + CT_RES_A);
+                var i: usize = 0;
+                while (i < n) {
+                    *(ctx + FE_CTX_K_ELEM + ki * CT_MAX_ARR + i) = ct_pool_get(stp, pb + i) as usize;
+                    i += 1;
+                }
+                * (ctx + FE_CTX_K_AL + ki) = n;
+            } else {
+                fe_diag("selfexpr", "error[E0901]: comptime 常量 ", src, no, nl,
+                    " 的值是 void（comptime 块没有尾表达式）");
+                * err = true;
+                return;
+            }
+            continue;
+        }
+        // 其它顶层声明：跳到平衡的 `{ … }` 块之后，或到 `;` 之后
+        if (ce_peek(src, *pos) == 35) {
+            while (*pos < @len(src) and not is_line_end(src[*pos])) {
+                *pos += 1;
+            }
+            continue;
+        }
+        var moved = false;
+        while (*pos < @len(src)) {
+            let c2 = ce_peek(src, *pos);
+            if (c2 == 34) {
+                *pos += 1;
+                while (*pos < @len(src) and ce_peek(src, *pos) != 34) {
+                    *pos += 1;
+                }
+                if (*pos < @len(src)) {
+                    *pos += 1;
+                }
+                continue;
+            }
+            if (c2 == 123) {
+                ct_skip_block(src, pos);
+                moved = true;
+                break;
+            }
+            if (c2 == 59) {
+                *pos += 1;
+                moved = true;
+                break;
+            }
+            * pos += 1;
+        }
+        if (not moved) {
+            return;
+        }
+    }
 }

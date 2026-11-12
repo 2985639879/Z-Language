@@ -1786,6 +1786,351 @@ ZEOF
     fi
 fi
 
+# 44) **comptime 正确性门禁**（RFC-0004；`--cc=self` 在编译期求值，运行期只看到结果）
+#
+#     背景：Z 后端把 `comptime { … }` / 顶层 `const NAME: T = <常量表达式>;` 的求值放在**代码
+#     生成之前**（std/selfexpr.z 的 ct_* 解释器 + fe_ctx_scan_consts），引用点只发射字面量 /
+#     帧槽 / 数据段字符串。因此判据不能只看"能编"：
+#       ① 参考实现 `z build` 与 Z 后端 `zcalc` 都必须产出可执行文件；
+#       ② 两个二进制的 **stdout 逐字节相同** 且 **退出码相同**；
+#       ③ 期望值**钉住**（两边一起退化也会一致，所以必须钉），并且覆盖每条求值路径：
+#          标量块/外层 const 引用/`if` 尾表达式/循环+赋值、comptime 调纯函数（含递归）、
+#          定长数组常量（无类型与 typed 字面量、常量下标、运行期下标、`let … = comptime` 局部
+#          数组、`t[i] = …` 循环生成表）、反射（@sizeOf/@alignOf/@fieldCount/@typeKind/
+#          @typeName/@fieldName/@variantName/@fieldTypeName/@fieldTypeKind）；
+#       ④ **拒绝项必须是显式 E0901 且不产出二进制**：comptime 形参/泛型实参
+#          （`struct Buf<T, comptime N: usize>`）不做单态化 —— 静默编出一个忽略 N 的二进制
+#          是"能编但语义不同"，比编不过更糟。
+#     程序源码**就地生成**在 $TMP 里（不占仓库语料，不进 tests/cases/）。
+if [ -x "$TMP/zcalc" ]; then
+    CTG="$TMP/comptime"
+    mkdir -p "$CTG"
+    ctg_ok=1
+    ctg_msg=""
+    # $1 = 用例名 $2 = 源码文件 $3 = 必须出现的 stdout 片段（钉住的期望值）
+    ctg_case() {
+        ctg_name="$1"; ctg_src="$2"; ctg_pin="$3"
+        if ! "$Z" build "$ctg_src" -o "$CTG/$ctg_name.ref" >"$CTG/$ctg_name.reflog" 2>&1; then
+            ctg_ok=0; ctg_msg="$ctg_msg $ctg_name(reference-build)"; return
+        fi
+        if ! "$TMP/zcalc" "$CTG/$ctg_name.zbin" "@$ctg_src" >"$CTG/$ctg_name.clog" 2>&1; then
+            ctg_ok=0; ctg_msg="$ctg_msg $ctg_name(Z-build:$(tail -1 "$CTG/$ctg_name.clog"))"; return
+        fi
+        chmod +x "$CTG/$ctg_name.zbin" 2>/dev/null || true
+        "$CTG/$ctg_name.ref" >"$CTG/$ctg_name.ref.out" 2>/dev/null
+        ctg_rrc=$?
+        "$CTG/$ctg_name.zbin" >"$CTG/$ctg_name.z.out" 2>/dev/null
+        ctg_zrc=$?
+        if ! cmp -s "$CTG/$ctg_name.ref.out" "$CTG/$ctg_name.z.out"; then
+            ctg_ok=0; ctg_msg="$ctg_msg $ctg_name(stdout-diff:$(diff "$CTG/$ctg_name.ref.out" "$CTG/$ctg_name.z.out" | head -2 | tr '\n' ' '))"; return
+        fi
+        if [ "$ctg_rrc" != "$ctg_zrc" ]; then
+            ctg_ok=0; ctg_msg="$ctg_msg $ctg_name(rc ref=$ctg_rrc z=$ctg_zrc)"; return
+        fi
+        if [ -z "$ctg_pin" ] || ! grep -qF "$ctg_pin" "$CTG/$ctg_name.z.out"; then
+            ctg_ok=0; ctg_msg="$ctg_msg $ctg_name(pinned '$ctg_pin' missing)"; return
+        fi
+        : # 本用例通过
+    }
+    # $1 = 用例名 $2 = 源码文件 $3 = 诊断里必须出现的片段
+    ctg_refuse() {
+        ctg_name="$1"; ctg_src="$2"; ctg_pat="$3"
+        rm -f "$CTG/$ctg_name.zbin"
+        if "$TMP/zcalc" "$CTG/$ctg_name.zbin" "@$ctg_src" >"$CTG/$ctg_name.clog" 2>&1; then
+            ctg_ok=0; ctg_msg="$ctg_msg $ctg_name(silently-accepted)"; return
+        fi
+        if [ -e "$CTG/$ctg_name.zbin" ]; then
+            ctg_ok=0; ctg_msg="$ctg_msg $ctg_name(binary-emitted)"; return
+        fi
+        if ! grep -q "E0901" "$CTG/$ctg_name.clog" || ! grep -qF "$ctg_pat" "$CTG/$ctg_name.clog"; then
+            ctg_ok=0; ctg_msg="$ctg_msg $ctg_name(not-an-explicit-refusal)"; return
+        fi
+        : # 本用例通过
+    }
+    # (a) 标量 comptime：块尾表达式 / 外层 const 引用 / `if` 尾表达式 / 循环 + 赋值 / 布尔
+    cat > "$CTG/scalar.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+const N: usize = 3;
+const M: usize = comptime {
+    N * 2
+};
+const FLAG: bool = comptime {
+    N > 0
+};
+const SQ: i32 = comptime {
+    let a = 3;
+    let b = 4;
+    a * a + b * b
+};
+
+fn pick(which: i32) -> i32 {
+    if (which == 0) {
+        return comptime {
+            var i = 0;
+            var acc = 0;
+            while (i < 4) {
+                acc = acc + i;
+                i = i + 1;
+            }
+            acc
+        };
+    }
+    return comptime {
+        1 + 2 * 3
+    };
+}
+
+fn main() -> i32 {
+    io.print("M=");
+    io.print_int(M as i64);
+    io.print(" flag=");
+    io.print_bool(FLAG);
+    io.print(" sq=");
+    io.print_int(SQ as i64);
+    io.print(" pick0=");
+    io.print_int(pick(0) as i64);
+    io.print(" pick1=");
+    io.print_int(pick(1) as i64);
+    io.println("");
+    let local: i32 = comptime {
+        if (5 == 5) {
+            20
+        } else {
+            -20
+        }
+    };
+    io.print("local=");
+    io.print_int(local as i64);
+    io.println("");
+    return 0;
+}
+ZEOF
+    ctg_case scalar "$CTG/scalar.z" "sq=25 pick0=6 pick1=7"
+    # (b) comptime 调**纯标量函数**（含递归、含 return、含 if 语句）
+    cat > "$CTG/calls.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+const FACT5: i32 = comptime {
+    factorial(5)
+};
+const FIB10: i32 = comptime {
+    fib(10)
+};
+const NESTED: i32 = comptime {
+    fib(3) + factorial(3)
+};
+
+fn factorial(n: i32) -> i32 {
+    if (n <= 1) {
+        return 1;
+    }
+    return n * factorial(n - 1);
+}
+
+fn fib(n: i32) -> i32 {
+    if (n < 2) {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() -> i32 {
+    io.print_int(FACT5 as i64);
+    io.print(" ");
+    io.print_int(FIB10 as i64);
+    io.print(" ");
+    io.print_int(NESTED as i64);
+    io.println("");
+    return 0;
+}
+ZEOF
+    ctg_case calls "$CTG/calls.z" "120 55 8"
+    # (c) comptime 定长数组：无类型/typed 字面量、常量下标、`let … = comptime` 局部数组、
+    #     `t[i] = …` 循环生成的查找表 + **运行期下标**读
+    cat > "$CTG/arrays.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+const TBL: [4]i32 = comptime {
+    [1, 2, 3, 4]
+};
+const SQUARES: [5]i32 = comptime {
+    [5]i32{ 0, 1, 4, 9, 16 }
+};
+const SQ: [8]i32 = comptime {
+    var t = [0, 0, 0, 0, 0, 0, 0, 0];
+    var i = 0;
+    while (i < 8) {
+        t[i] = i * i;
+        i = i + 1;
+    }
+    t
+};
+const PICKED: i32 = comptime {
+    [7, 8, 9][1]
+};
+
+fn main() -> i32 {
+    let local: [3]i32 = comptime {
+        [10, 20, 30]
+    };
+    io.print_int(TBL[2] as i64);
+    io.print(" ");
+    io.print_int(SQUARES[4] as i64);
+    io.print(" ");
+    io.print_int(PICKED as i64);
+    io.print(" ");
+    io.print_int(local[1] as i64);
+    io.print(" ");
+    var i: usize = 0;
+    while (i < 8) {
+        io.print_int(SQ[i] as i64);
+        i = i + 1;
+    }
+    io.println("");
+    return 0;
+}
+ZEOF
+    ctg_case arrays "$CTG/arrays.z" "3 16 8 20 014916253649"
+    # (d) comptime 反射（数值族）：@sizeOf / @alignOf / @fieldCount / @typeKind
+    #     （Pair = { Point{a: i32, b: i32}, i64 } → size 16 / align 8 / 2 字段 / kind 5 = struct）
+    cat > "$CTG/reflect_num.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Point {
+    x: i32
+    y: i32
+}
+
+struct Pair {
+    a: Point
+    b: i64
+}
+
+const SZ: usize = comptime {
+    @sizeOf(Pair)
+};
+const AL: usize = comptime {
+    @alignOf(Pair)
+};
+const FC: usize = comptime {
+    @fieldCount(Pair)
+};
+const TK: i32 = comptime {
+    @typeKind(Pair)
+};
+
+fn main() -> i32 {
+    io.print_int(SZ as i64);
+    io.print(" ");
+    io.print_int(AL as i64);
+    io.print(" ");
+    io.print_int(FC as i64);
+    io.print(" ");
+    io.print_int(TK as i64);
+    io.println("");
+    return 0;
+}
+ZEOF
+    ctg_case reflect_num "$CTG/reflect_num.z" "16 8 2 5"
+    # (e) comptime 反射（字符串族）：@typeName / @fieldName / @variantName /
+    #     @fieldTypeName / @fieldTypeKind（str 常量 -> 数据段 -> io.print）
+    cat > "$CTG/reflect_str.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Point {
+    x: i32
+    y: i32
+}
+
+enum Color {
+    red
+    green
+    blue
+}
+
+struct Mixed {
+    a: i32
+    b: str
+}
+
+const TN: str = comptime {
+    @typeName(Point)
+};
+const F0: str = comptime {
+    @fieldName(Point, 0)
+};
+const V1: str = comptime {
+    @variantName(Color, 1)
+};
+const K1: i32 = comptime {
+    @fieldTypeKind(Mixed, 1)
+};
+const N0: str = comptime {
+    @fieldTypeName(Mixed, 0)
+};
+
+fn main() -> i32 {
+    io.print(TN);
+    io.print(" ");
+    io.print(F0);
+    io.print(" ");
+    io.print(V1);
+    io.print(" ");
+    io.print_int(K1 as i64);
+    io.print(" ");
+    io.println(N0);
+    return 0;
+}
+ZEOF
+    ctg_case reflect_str "$CTG/reflect_str.z" "Point x green 4 i32"
+    # (f) 拒绝项：泛型 + comptime 形参（`struct Buf<T, comptime N: usize>`）必须显式 E0901
+    #     且**不产出二进制**（编出来会忽略 N → 语义不同，比编不过更糟）
+    cat > "$CTG/genparam.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Buf<T, comptime N: usize> {
+    data: [N]T
+}
+
+fn main() -> i32 {
+    return 0;
+}
+ZEOF
+    ctg_refuse genparam "$CTG/genparam.z" "comptime 形参"
+    # (g) 拒绝项：comptime 块的值在**表达式位置**是数组（只能物化成帧槽，不能经 eax 交出）
+    cat > "$CTG/expr_arr.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    return (comptime {
+        [1, 2, 3]
+    })[0];
+}
+ZEOF
+    ctg_refuse expr_arr "$CTG/expr_arr.z" "comptime"
+    if [ "$ctg_ok" = "1" ]; then
+        ok "comptime: 5 programs (scalar block + outer const + if-tail + loop/assign, pure-fn calls with recursion, fixed-size arrays + runtime index + let-comptime local, numeric reflection, string reflection) print byte-identical stdout to the reference"
+        ok "comptime refusals are explicit E0901 with no binary (generic/comptime-parameter struct, array-valued comptime block in expression position)"
+    else
+        bad "comptime gate" "$ctg_msg"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

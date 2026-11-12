@@ -1,0 +1,85 @@
+module main;
+
+import std.io;
+
+// 混合位宽算术回归（M3-198）：字面量在左侧、i64 在右侧时也必须按 i64 求值。
+// `0 - a` 曾经按左操作数的 i32 生成 zrt_sub_i32(0, a)，把 64 位值静默截断成
+// 32 位（输出 0），而 `-a` 与 `a - 0` 都是对的。这里三条拼写必须一致。
+fn main() -> !void {
+    let a: i64 = 1099511627776;
+
+    let n1: i64 = 0 - a;
+    let n2: i64 = -a;
+    let n4: i64 = a - 0;
+
+    io.print("n1=");
+    io.print_int(n1);
+    io.newline();
+
+    io.print("n2=");
+    io.print_int(n2);
+    io.newline();
+
+    io.print("n4=");
+    io.print_int(n4);
+    io.newline();
+
+    // 可变操作数：走带溢出检查的 i64 辅助函数（zrt_sub_i64），
+    // 位宽同样不能退化成 i32。
+    var m: i64 = 1099511627776;
+    io.print("m1=");
+    io.print_int(0 - m);
+    io.newline();
+
+    io.print("m2=");
+    io.print_int(1 - m);
+    io.newline();
+
+    // 乘法/除法：字面量在左侧。
+    io.print("mul=");
+    io.print_int(3 * a);
+    io.newline();
+
+    io.print("div=");
+    io.print_int(0 - a / 2);
+    io.newline();
+
+    // u8 与 i64 混合（显式窄化后宽化到 i64）。
+    let u: u8 = 200;
+    io.print("u8=");
+    io.print_int(0 - (u as i64));
+    io.newline();
+
+    // 混合比较。
+    if ((0 - a) == n2) {
+        io.print("cmp-eq=true");
+        io.newline();
+    } else {
+        io.print("cmp-eq=false");
+        io.newline();
+    }
+
+    if (0 < a) {
+        io.print("cmp-lt=true");
+        io.newline();
+    } else {
+        io.print("cmp-lt=false");
+        io.newline();
+    }
+
+    if (0 > a) {
+        io.print("cmp-gt=true");
+        io.newline();
+    } else {
+        io.print("cmp-gt=false");
+        io.newline();
+    }
+
+    if ((u as i64) < a) {
+        io.print("cmp-u8=true");
+        io.newline();
+    } else {
+        io.print("cmp-u8=false");
+        io.newline();
+    }
+}

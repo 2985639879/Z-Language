@@ -4599,7 +4599,7 @@ const Self = struct {
         const b = rv.known orelse return null;
         const lty_int = isIntLike(lv.ty);
         if (!lty_int and !isIntLike(rv.ty)) return null;
-        const int_ty: Ty = if (isIntLike(lv.ty)) lv.ty else rv.ty;
+        const int_ty: Ty = unifyIntTy(lv.ty, rv.ty) orelse (if (isIntLike(lv.ty)) lv.ty else rv.ty);
         // Comparisons fold to bool without touching checked arithmetic.
         switch (op) {
             .eq, .ne, .lt, .le, .gt, .ge => {
@@ -4862,7 +4862,7 @@ const Self = struct {
                 return self.callExpr(buf, e, x.callee, x.args);
             },
             .unary => |x| return self.unaryExpr(buf, x.op, x.operand, expect),
-            .binary => |x| return self.binaryExpr(buf, x.op, x.lhs, x.rhs),
+            .binary => |x| return self.binaryExpr(buf, e, x.op, x.lhs, x.rhs),
             .struct_init => |x| return self.structInit(buf, e, expect, x.type_name, x.fields),
             .array_lit => |x| return self.arrayLit(buf, e, x.ty, x.elems),
             .enum_lit => |x| return self.enumLit(buf, e, x.name, x.payload, expect),
@@ -5474,7 +5474,7 @@ const Self = struct {
         const ahi = lv.rmax orelse return null;
         const blo = rv.rmin orelse return null;
         const bhi = rv.rmax orelse return null;
-        const int_ty: Ty = if (isIntLike(lv.ty)) lv.ty else if (isIntLike(rv.ty)) rv.ty else return null;
+        const int_ty: Ty = unifyIntTy(lv.ty, rv.ty) orelse (if (isIntLike(lv.ty)) lv.ty else if (isIntLike(rv.ty)) rv.ty else return null);
         // Identity simplifications that remove a checked helper entirely.
         switch (op) {
             .mod => {
@@ -5550,7 +5550,7 @@ const Self = struct {
         };
     }
 
-    fn binaryExpr(self: *Self, buf: *Buf, op: ast.BinaryOp, lhs: *const ast.Expr, rhs: *const ast.Expr) !Val {
+    fn binaryExpr(self: *Self, buf: *Buf, e: *const ast.Expr, op: ast.BinaryOp, lhs: *const ast.Expr, rhs: *const ast.Expr) !Val {
         if (op == .and_ or op == .or_) {
             const lv = try self.expr(buf, lhs, Ty.bool_);
             // M3-132: the RHS is emitted into its own `if (...) { ... }` block, and that block may
@@ -5579,8 +5579,18 @@ const Self = struct {
             try self.line(buf, "}}", .{});
             return .{ .text = t, .ty = Ty.bool_ };
         }
-        const lv = try self.expr(buf, lhs, null);
-        const rv = try self.expr(buf, rhs, if (isUnknown(lv.ty)) null else lv.ty);
+        // §8.3 arithmetic typing: the checker already unified the operand types
+        // for this node (`0 - a` with `a: i64` is i64 — a comptime literal
+        // adopts the concrete operand type), so its recorded type is
+        // authoritative for choosing the checked-arith helper width. Deciding
+        // that width from the LEFT operand alone silently narrowed mixed-width
+        // arithmetic to i32: `0 - a` emitted `zrt_sub_i32(0, a)` and the
+        // helper's `int32_t` parameters truncated the 64-bit operand, so
+        // `0 - 1099511627776` printed 0 while `-a` printed the right number.
+        const declared = self.programTy(e);
+        const want: ?Ty = if (declared) |d| (if (isIntLike(d)) d else null) else null;
+        const lv = try self.expr(buf, lhs, want);
+        const rv = try self.expr(buf, rhs, want orelse (if (isUnknown(lv.ty)) null else lv.ty));
         // §8.4.3.2: constant folding removes checked-arith calls at compile time.
         if (try self.tryFoldBinary(op, lv, rv)) |folded| return folded;
         if (try self.tryRangeBinop(op, lv, rv)) |ranged| return ranged;
@@ -5601,7 +5611,9 @@ const Self = struct {
                 return .{ .text = try self.fmt("(({s}).tag {s} ({s}).tag)", .{ lv.text, o, rv.text }), .ty = Ty.bool_ };
             }
         }
-        const int_ty: Ty = if (!isUnknown(lv.ty)) lv.ty else rv.ty;
+        // The checker-recorded type wins; without one, unify the operand types
+        // (`i32 x i64 -> i64`) instead of trusting the left operand.
+        const int_ty: Ty = want orelse (unifyIntTy(lv.ty, rv.ty) orelse (if (!isUnknown(lv.ty)) lv.ty else rv.ty));
         switch (op) {
             .add, .sub, .mul, .div, .mod => {
                 if (isIntLike(int_ty)) {
@@ -8199,6 +8211,28 @@ fn isFloatLike(t: Ty) bool {
         .float => true,
         else => false,
     };
+}
+
+/// Common integer type of two arithmetic operands: identical types stay put,
+/// otherwise the wider type wins (at equal width the signed one wins, so a
+/// `u32`/`i32` mix keeps overflow checks that can actually fire). Returns null
+/// unless BOTH sides are integer types — floats, pointers, aggregates and
+/// enums must keep the caller's own fallback.
+fn unifyIntTy(a: Ty, b: Ty) ?Ty {
+    if (!isIntLike(a) or !isIntLike(b)) return null;
+    const ai: ?Ty.IntTy = switch (a) {
+        .int => |i| i,
+        else => null,
+    };
+    const bi: ?Ty.IntTy = switch (b) {
+        .int => |i| i,
+        else => null,
+    };
+    if (ai == null) return b; // char_ widens to whatever the other side is
+    if (bi == null) return a;
+    if (ai.?.bits == bi.?.bits and ai.?.signed == bi.?.signed) return a;
+    if (ai.?.bits != bi.?.bits) return if (ai.?.bits > bi.?.bits) a else b;
+    return if (ai.?.signed) a else b;
 }
 
 fn isUnknown(t: Ty) bool {
@@ -12328,4 +12362,36 @@ test "codegen: M3-28 fixed array payload construction/read" {
     try std.testing.expect(std.mem.indexOf(u8, c, "_Static_assert(sizeof(za4_int32_t) <= 16u") != null);
     try std.testing.expect(std.mem.indexOf(u8, c, "sizeof(za4_int32_t)") != null);
     try t.compileRun(c, "33");
+}
+
+test "codegen: M3-198 mixed-width arithmetic keeps the wider integer width" {
+    // `i32 x i64 -> i64`; the left operand must not decide the helper width.
+    const i64ty = Ty{ .int = .{ .bits = 64, .signed = true } };
+    const u8ty = Ty{ .int = .{ .bits = 8, .signed = false } };
+    try std.testing.expectEqual(@as(?Ty, i64ty), unifyIntTy(i32Ty(), i64ty));
+    try std.testing.expectEqual(@as(?Ty, i64ty), unifyIntTy(i64ty, i32Ty()));
+    try std.testing.expectEqual(@as(?Ty, i64ty), unifyIntTy(u8ty, i64ty));
+    try std.testing.expectEqual(@as(?Ty, i32Ty()), unifyIntTy(u8ty, i32Ty()));
+    // Non-integer sides keep the caller's fallback (floats, pointers, bools).
+    try std.testing.expect(unifyIntTy(i32Ty(), Ty.str) == null);
+    try std.testing.expect(unifyIntTy(Ty.bool_, i32Ty()) == null);
+
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    const i64t = t.namedTy("i64");
+    // fn literal_minus(a: i64) -> i64 { let x: i64 = 0 - a; return x; }
+    const f = t.fnDeclPtr("literal_minus", &[_]ast.Param{.{ .name = "a", .ty = i64t, .span = .{} }}, i64t, t.block(&[_]*ast.Stmt{
+        t.letStmt("x", i64t, t.binary(.sub, t.intLit("0"), t.ident("a")), false),
+        t.retStmt(t.ident("x")),
+    }, null), &[_][]const u8{});
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, t.errUnionTy(t.namedTy("void")), t.block(&[_]*ast.Stmt{}, null), &[_][]const u8{});
+    const c = try t.emitProgram(t.file(&[_]ast.Item{
+        .{ .fn_decl = f },
+        .{ .fn_decl = main },
+    }));
+    const r = testRegion(c, "int64_t z_literal_minus(int64_t a) {") orelse return error.TestUnexpectedResult;
+    // 0 - a is i64: the 32-bit helper used to truncate `a` to int32_t.
+    try std.testing.expect(std.mem.indexOf(u8, r, "zrt_sub_i32(") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r, "zrt_sub_i64(0, a)") != null);
 }

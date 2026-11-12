@@ -1,6 +1,6 @@
-# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-198）
+# Z 语言工具链 — 最终合规报告（v8.0 子集实现，M3-199）
 
-- 日期：2026-11-09（M3-198）
+- 日期：2026-11-09（M3-199）
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（1362 行 v8.0）
 - 代码基线：本仓库 `main`（提交历史见 `git log`；每个里程碑均有独立提交）
 - 验证平台：**Linux x86_64**（musl 静态链接，Zig 0.14.1 + `zig cc`，无第三方依赖）
@@ -22,8 +22,8 @@
 |---|---|---|
 | 编译器构建 | `zig build --prefix ./zig-out` | ✅ `zig-out/bin/z` |
 | 编译器单测 | `zig build test` | ✅ **1399 项**，exit 0 |
-| 端到端 | `sh tests/run.sh` | ✅ **正向 53/53 + 负向 79/79**，stdout 与 `.expected` 逐字节一致 |
-| 端到端（负向） | `sh tests/run.sh` | ✅ **53/53**，exit 1 + 预期诊断码 |
+| 端到端 | `sh tests/run.sh` | ✅ **正向 54/54 + 负向 79/79**，stdout 与 `.expected` 逐字节一致 |
+| 端到端（负向） | `sh tests/run.sh` | ✅ **54/54**，exit 1 + 预期诊断码 |
 | 标准库/HTTP/可观测/测试框架/包管理 e2e | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh`、`tests/pkg_run.sh` | ✅ HTTP 40×3、obs 18×3、testing 11/11、stdlib_extra 29/29、fastcgi 10/10、otlp 13/13、registry 26/26、ws 13/13、net 19/19、pkg 14/14 |
 | 格式化门禁 | `bash tools/fmt_check.sh` | ✅ 190 文件 canonical + 幂等 + **format→parse** |
 | 运行时 C（-Werror） | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | ✅ 0 warning |
@@ -61,13 +61,13 @@
 | M2-22 | §8.4 方法学 v4（循环形态对齐+taskset+3×21 轮）：hotspot 达标；k_sieve 归因生成 C 结构 | safety-checks §12–13 |
 | M2-23 | 注册表 HTTP/JSON 协议 + ed25519 签名（RFC-0017） | `tests/registry` 26/26（M2-26 后含 yank） |
 | M2-24 | WebSocket 服务端（RFC 6455 子集，RFC-0018） | `tests/ws` 13/13 |
-| M2-25 | 泛型 interface/impl/dyn（RFC-0019） | `tests/cases/generic_interfaces.z`；29/29 + 53/53 |
+| M2-25 | 泛型 interface/impl/dyn（RFC-0019） | `tests/cases/generic_interfaces.z`；29/29 + 54/54 |
 | M2-26 | TCP/FastCGI、快照测试、yank/deprecate、OTLP traces（RFC-0020） | fastcgi 10/10、otlp 13/13、testing 11/11、registry 26/26 |
 | M2-27 | UTF-8 最小支持 + C10K 探针（RFC-0021） | stdlib_extra 29/29；C10K 探针诚实未达标 |
 | M3-1 | std.crypto/cli/mem-collections + http_ext 语义层 + `z bench/doc/fix`/`z build -g`（RFC-0022） | stdlib_extra 49/49、http_ext 3/3(42 断言)、tools 11/11 |
 | M3-2 | epoll HTTP reactor（1000 并发 keep-alive）+ 裸指针/Send-Sync + 限流/池/Secrets + §18 Lint（RFC-0023） | epoll 36/0、http 40×3、stdlib_extra 49/49、lint 7/7 |
 | M3-3 | fuzz/diff/fixture + std.frontend + E0501 约束 + z fmt 配置 + EPOLLOUT 响应队列（RFC-0024） | testing 14/14、frontend 17/17、checker 331、tools 25/25 |
-| M3-4 | 覆盖率插桩 + z coverage report + 分配门禁 + Zig std 基线 + serialize/i18n（RFC-0025） | coverage 8/8、alloc PASS、Z/Zig 短模式 9.3–12.1×、stdlib_extra 53/53 |
+| M3-4 | 覆盖率插桩 + z coverage report + 分配门禁 + Zig std 基线 + serialize/i18n（RFC-0025） | coverage 8/8、alloc PASS、Z/Zig 短模式 9.3–12.1×、stdlib_extra 54/54 |
 | M3-5 | CI 门禁补齐（等价/双模式/注册表/Lint/高并发）+ edition + 多 reactor（RFC-0026） | equiv 5/5、dual 5/5、registry 24/24、lint 0 error、gate PASS、multi 65/0 |
 | M3-6 | 行级覆盖率 + §6.6 错误 Lint + SHA-1/Base64/URL/RFC3339（RFC-0027） | coverage 10/10、lint 13 测试、stdlib_extra 79/79 |
 | M3-7 | 分支覆盖率 + OTLP 日志/文件 sink + L0006；§8.4.2 达标 | coverage 13/13、otlp_logs 10/10、safety avg +0.61% |
@@ -125,7 +125,7 @@
 |---|---|---|
 | §4.2 Drop 自动调用 | ⛔ M3 | 规范 §4.2.5 禁止隐式析构，只提供显式 `defer x.drop();`（符合规范） |
 | §5.2 `comptime N: usize` 值参数 | ✅ | **M2-19（RFC-0015）**：`Buf<T, comptime N: usize>`、`[N]T`、显式值实参、两实例/@sizeOf、负向 5 组；值实参仅 usize 字面量且不可推断（M3 可扩展） |
-| §5.2 泛型 interface / 泛型 impl | ✅ | **M2-25（RFC-0019）**：`interface Container<T>`、`impl Container<i32> for Box<i32>`、`dyn Container<i32>` 实例 vtable（两 T 实例独立、e2e 29/29+53/53）；interface 方法自身类型参数/关联类型 = M3 |
+| §5.2 泛型 interface / 泛型 impl | ✅ | **M2-25（RFC-0019）**：`interface Container<T>`、`impl Container<i32> for Box<i32>`、`dyn Container<i32>` 实例 vtable（两 T 实例独立、e2e 29/29+54/54）；interface 方法自身类型参数/关联类型 = M3 |
 | §4.1 裸指针/`*const T` 语义、slice 可变写穿、类字段指针算术 | 🟡 | **M3-2 隐式裸指针转换（&→*、&mut→*mut、*mut→*、只读写 E0202）+ Send/Sync E0702**；slice 写穿/类字段指针算术/`shared` 引用计数未实现（M4） |
 | §7 函数值/闭包 | 🟡 | 函数指针（命名自由函数）与间接调用已支持；闭包/捕获/方法值 ⛔ M3 |
 | §10.7 OTLP/OTel 导出 | 🟡 | M2-21 OTLP/HTTP JSON 指标导出（counter sum + histogram，`/v1/metrics`）+ M2-26 trace 导出（64 span 环形缓冲，`/v1/traces`，traceId/spanId/status，e2e 13/13）；protobuf/gRPC/TLS、父子 span、labels、重试/批量/压缩 = M3 |
@@ -238,7 +238,7 @@ bash benchmarks/http/run.sh           # HTTP 基准
   9. **§17 LSP/DAP/preview**（profile/repl/doc 已实现）；**§19.1 fuzz 覆盖率引导**；
   10. **§10.7 按服务/尾部采样、审计存储**；**§18 完整 HTML 解析、语言级 volatile、
       CSRF nonce 轮换**；**超范围**：macOS 打包、WASM 后端、官方公共注册表。
-- **门禁现状**：单测 **1704**（17 模块计数之和）、e2e **51/51 + 79/79**、fmt **318 文件**、
+- **门禁现状**：单测 **1704**（17 模块计数之和）、e2e **51/51 + 79/79**、fmt **319 文件**、
   docs_check/code_size（评审基线）/coverage gate/lint（54 文件 0 error/47 warning）/平台矩阵/
   跨构建 6/6/算法注册表/高并发/C10K quick/ws_client/http_gzip/fastcgi mpx/http2 17/17/
   x11 mock 58/58/security/repl/mock/tls-key-schedule 等全绿。
