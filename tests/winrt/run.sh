@@ -9,8 +9,14 @@
 #   3) TLS/HTTPS 客户端示例的 PE 导入 WS2_32（WinSock）与 bcrypt（系统 CSPRNG）；
 #   4) `std/iocp.z`（Windows IOCP 反应堆）的夹具能交叉编译，且 PE 导入 kernel32 的
 #      IOCP 三件套（CreateIoCompletionPort / GetQueuedCompletionStatus /
-#      PostQueuedCompletionStatus）与 WS2_32 的重叠 I/O 入口（WSARecv / WSASend / accept）。
-#      **注意**：这一条只证明「编得过、连得上真 API」，不证明能在 Windows 上跑通
+#      PostQueuedCompletionStatus）+ 完成结果封装（GetOverlappedResult / CancelIoEx）
+#      + worker join（WaitForSingleObject），以及 WS2_32 的重叠 I/O / 地址层入口
+#      （WSARecv / WSASend / accept / bind / setsockopt）。
+#      **诚实性说明**：其中只有 GetOverlappedResult / CancelIoEx 是夹具独有的（zrt 基线
+#      不导入，用同工具链编出的 GUI 程序导入表反证）；bind / setsockopt /
+#      WaitForSingleObject 因为 zrt 自己也导入，断言只是「必要条件」，不能单独证明是
+#      夹具在调用它们 —— 写在这里，免得把门禁读得太强。
+#      **注意**：以上 IOCP 条目只证明「编得过、连得上真 API」，不证明能在 Windows 上跑通
 #      （仓库没有 Windows 机器；见 std/iocp.z 文件头的「平台边界」）。
 set -u
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd) || exit 2
@@ -117,6 +123,24 @@ if [ "$iocp_ok" -eq 1 ]; then
         ok "IOCP fixtures import kernel32 IOCP trio + WS2_32 WSARecv/WSASend/accept"
     else
         bad "IOCP PE imports" "$(grep -E '^(DLL|API (CreateIoCompletionPort|GetQueuedCompletionStatus|PostQueuedCompletionStatus|WSARecv|WSASend|accept))' "$TMP/iocp_imports.txt" | head -8)"
+    fi
+fi
+
+# 7) IOCP 补齐的入口：完成结果查询 / 取消 + 地址层 + worker join 的导入表断言
+if [ "$iocp_ok" -eq 1 ]; then
+    result_missing=""
+    for sym in GetOverlappedResult CancelIoEx bind setsockopt WaitForSingleObject; do
+        grep -qx "API $sym" "$TMP/iocp_imports.txt" || result_missing="$result_missing $sym"
+    done
+    if [ -n "$result_missing" ]; then
+        bad "IOCP result/address/join imports" "missing:$result_missing"
+    elif [ -f "$TMP/gui_imports.txt" ] \
+         && { grep -qx "API GetOverlappedResult" "$TMP/gui_imports.txt" \
+              || grep -qx "API CancelIoEx" "$TMP/gui_imports.txt"; }; then
+        # GUI 程序（不碰 IOCP）也导入了它们 => 断言不再能区分「夹具在调用」，门禁失效
+        bad "IOCP result APIs are not fixture-specific" "$(grep -E '^API (GetOverlappedResult|CancelIoEx)' "$TMP/gui_imports.txt")"
+    else
+        ok "IOCP fixtures import GetOverlappedResult/CancelIoEx (fixture-only) + bind/setsockopt/WaitForSingleObject"
     fi
 fi
 

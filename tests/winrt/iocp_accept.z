@@ -1,23 +1,30 @@
 #![unsafe]
 
-//! IOCP 反应堆编译夹具 #2：accept / 重叠收发入口（**只交叉编译，不执行**）。
+//! IOCP 反应堆编译夹具 #2：地址层 + accept / 重叠收发 / 结果查询（**只交叉编译，不执行**）。
 //!
 //! ```text
 //! ./z build tests/winrt/iocp_accept.z -o /tmp/iocp_accept.exe --target x86_64-windows-gnu
 //! ```
 //!
-//! 这个夹具把「接受连接」的两条路径都编一遍，并让 PE 导入表里出现
-//! `accept`（WS2_32，回退路径）与 `WSARecv`/`WSASend`（WS2_32，重叠 I/O），
-//! 以及 `LoadLibraryA`/`GetProcAddress`（`mswsock!AcceptEx` 的运行时解析）：
+//! 这个夹具把「准备一个能用的监听 socket → 接受连接 → 收发 → 查询/取消」整条链编一遍，
+//! 并让 PE 导入表里出现：`bind` / `setsockopt` / `listen` / `accept` / `WSARecv` /
+//! `WSASend`（WS2_32）、`GetOverlappedResult` / `CancelIoEx`（kernel32）、
+//! `LoadLibraryA` / `GetProcAddress`（`mswsock!AcceptEx` 的运行时解析）：
 //!
-//! 1. `submit_accept`：`AcceptEx` 运行时解析路径（当前链接行没有 `-lmswsock`，
-//!    解析不到时返回 -1，并计入 `errors`）；
-//! 2. `submit_accept_blocking`：阻塞 `accept()` + `PostQueuedCompletionStatus`
-//!    桥接的**单线程回退**路径（文档化兜底，真机上这条能跑）。
+//! 1. **地址层**：`new_tcp_socket` + `bind_listen`（默认 `INADDR_ANY:0`，端口交给内核挑），
+//!    以及自由函数形式 `iocp_bind_listen(...)`；
+//! 2. `submit_accept`：`AcceptEx` 运行时解析路径（当前链接行没有 `-lmswsock`，
+//!    解析不到时返回 -1，并计入 `errors`）；提交成功后槽位被登记，`OP_ACCEPT` 完成项
+//!    出队时自动套 `SO_UPDATE_ACCEPT_CONTEXT`；
+//! 3. `submit_accept_blocking`：阻塞 `accept()` + 上下文套用 +
+//!    `PostQueuedCompletionStatus` 桥接的**单线程回退**路径；
+//! 4. **scatter/gather**：3 个 `WSABUF` 一次提交（`submit_recv_bufs` /
+//!    `submit_send_bufs`）；
+//! 5. **结果查询 / 取消**：`poll_result_socket`（`GetOverlappedResult`）与
+//!    `cancel_socket`（`CancelIoEx`）。
 //!
-//! 夹具里没有 `bind`/`setsockopt`：地址准备由调用方做，`std.iocp` 只负责把已有
-//! socket 挂到端口上并提交重叠操作。所以下面用的是占位 SOCKET（`INVALID_SOCKET`），
-//! 在真机上这些提交会失败——**这正是「没在 Windows 上跑过」的证据，不是可用示例**。
+//! **这些代码在真 Windows 上的行为全部未验证**（仓库没有 Windows 机器）：分支里打印的
+//! 都是「编译期拼得出这个调用」，不是「这条路径跑通了」。
 
 import std.iocp;
 import std.io;
@@ -25,6 +32,8 @@ import std.io;
 // ---------------------------------------------------------------------------
 // 平台绑定：Win32 / WinSock extern 声明（同 iocp_reactor.z；每个夹具各自声明，
 // 因为 Z 的 import 只支持 std.* 与 z.pkg 里的包，不能 import 同目录夹具）
+// 链接行由 compiler/src/pipeline.zig 的 windows 分支提供：
+//   -lkernel32 -lws2_32 -luser32 -lgdi32 -lbcrypt   （**没有** -lmswsock）
 // ---------------------------------------------------------------------------
 
 extern fn CreateIoCompletionPort(handle: *mut u8, existing: *mut u8, key: usize, threads: u32) -> *mut u8;
@@ -55,9 +64,13 @@ extern fn socket(af: i32, kind: i32, proto: i32) -> usize;
 
 extern fn closesocket(s: usize) -> i32;
 
+extern fn bind(s: usize, addr: *mut u8, len: i32) -> i32;
+
 extern fn listen(s: usize, backlog: i32) -> i32;
 
 extern fn accept(s: usize, addr: *mut u8, len: *mut i32) -> usize;
+
+extern fn setsockopt(s: usize, level: i32, opt: i32, val: *mut u8, len: i32) -> i32;
 
 extern fn WSARecv(s: usize, bufs: *mut u8, count: u32, got: *mut u32, flags: *mut u32, ov: *mut u8,
     routine: *mut u8) -> i32;
@@ -66,6 +79,12 @@ extern fn WSASend(s: usize, bufs: *mut u8, count: u32, sent: *mut u32, flags: u3
     routine: *mut u8) -> i32;
 
 extern fn WSAGetLastError() -> i32;
+
+extern fn WaitForSingleObject(h: *mut u8, ms: u32) -> u32;
+
+extern fn GetOverlappedResult(h: *mut u8, ov: *mut u8, got: *mut u32, wait_flag: i32) -> i32;
+
+extern fn CancelIoEx(h: *mut u8, ov: *mut u8) -> i32;
 
 /// 把 `std.iocp` 的签名表接上真 Windows 符号（同 iocp_reactor.z）。
 fn win32_api() -> iocp.WinApi {
@@ -88,6 +107,11 @@ fn win32_api() -> iocp.WinApi {
     api.recv = WSARecv;
     api.send = WSASend;
     api.sock_error = WSAGetLastError;
+    api.wait_single = WaitForSingleObject;
+    api.overlapped_result = GetOverlappedResult;
+    api.cancel_io = CancelIoEx;
+    api.sock_bind = bind;
+    api.sock_setopt = setsockopt;
     return api;
 }
 
@@ -124,21 +148,43 @@ fn main() -> i32 {
         return 1;
     }
     reactor.set_handler(on_completion);
-    // 占位 SOCKET：本仓库的 std.iocp 不含地址层（bind 由调用方负责）
-    let listen_sock = iocp.iocp_invalid_socket();
+
+    // 1) 地址层：new_tcp_socket + bind_listen（INADDR_ANY:0 → 端口由内核挑）
+    var listen_sock = iocp.iocp_invalid_socket();
+    let srv = reactor.new_tcp_socket();
+    if (srv != iocp.iocp_invalid_socket()) {
+        let bound = reactor.bind_listen(srv, iocp.INADDR_ANY, 0, 16);
+        if (bound) {
+            listen_sock = srv;
+        } else {
+            io.println("bind_listen failed");
+            reactor.close_socket(srv);
+        }
+    }
+    // 自由函数形式（与成员方法同一条路径，`iocp_bind_listen` 是任务约定的名字）
+    let probe = reactor.new_tcp_socket();
+    if (probe != iocp.iocp_invalid_socket()) {
+        let ok_free = iocp.iocp_bind_listen((&mut reactor) as *mut iocp.Reactor, probe, iocp.
+            iocp_ipv4(127, 0, 0, 1), 0, 8);
+        if (not ok_free) {
+            io.println("iocp_bind_listen failed");
+        }
+        reactor.close_socket(probe);
+    }
+
+    // 2) AcceptEx 路径：监听 socket 上提交一个接受请求（槽位 id = 1）
     var ov_accept = iocp.iocp_overlapped_new();
     var ov_recv = iocp.iocp_overlapped_new();
     var ov_send = iocp.iocp_overlapped_new();
-    // 1 KiB 收发 / AcceptEx 地址缓冲
     let buf = @alloc(1024) catch |e| {
+        reactor.wsa_cleanup();
         reactor.close();
         return 4;
     };
     defer @free(buf, 1024);
     let buf_ptr = buf as *mut u8;
-    // 1) AcceptEx 路径（mswsock 运行时解析；当前链接行解析不到 → -1）
-    let rc_ex = reactor.submit_accept(listen_sock, iocp.iocp_invalid_socket(), buf_ptr, 1024, &mut ov_accept,
-        1,);
+    let client_sock = reactor.new_tcp_socket();
+    let rc_ex = reactor.submit_accept(listen_sock, client_sock, buf_ptr, 1024, &mut ov_accept, 1);
     if (rc_ex >= 0) {
         io.println("AcceptEx submitted");
     } else if (reactor.accept_ex_available()) {
@@ -146,31 +192,58 @@ fn main() -> i32 {
     } else {
         io.println("AcceptEx unavailable, use blocking fallback");
     }
-    // 2) 回退路径：阻塞 accept + PostQueuedCompletionStatus 桥接
+
+    // 3) 回退路径：阻塞 accept + SO_UPDATE_ACCEPT_CONTEXT + PostQueuedCompletionStatus
     let client = reactor.submit_accept_blocking(listen_sock, 2);
     if (client != iocp.iocp_invalid_socket()) {
-        // 3) 重叠收发入口
-        let rc_r = reactor.submit_recv(client, buf_ptr, 512, &mut ov_recv, 3);
-        let rc_s = reactor.submit_send(client, buf_ptr, 4, &mut ov_send, 4);
+        // 4) scatter/gather：3 个 WSABUF 一次提交（数组由 iocp_wsabuf_set 逐槽填写，
+        //    因为跨模块的 [3]iocp.WsaBuf{...} 数组字面量不被解析）
+        let wb_bytes = @sizeOf(iocp.WsaBuf) * 3;
+        let wb_raw = @alloc(wb_bytes) catch |e| {
+            reactor.wsa_cleanup();
+            reactor.close();
+            return 5;
+        };
+        defer @free(wb_raw, wb_bytes);
+        let bufs = wb_raw as *mut iocp.WsaBuf;
+        iocp.iocp_wsabuf_set(bufs, 0, 256, buf_ptr);
+        iocp.iocp_wsabuf_set(bufs, 1, 256, buf_ptr);
+        iocp.iocp_wsabuf_set(bufs, 2, 128, buf_ptr);
+        let rc_r = reactor.submit_recv_bufs(client, bufs, 3, &mut ov_recv, 3);
+        let rc_s = reactor.submit_send_bufs(client, bufs, 3, &mut ov_send, 4);
         if (rc_r < 0 or rc_s < 0) {
-            io.println("overlapped submit failed");
+            io.println("scatter/gather submit failed");
         }
+        // 单缓冲区入口（count = 1 的包装）也编一遍
+        let rc_r1 = reactor.submit_recv(client, buf_ptr, 512, &mut ov_recv, 5);
+        if (rc_r1 < 0) {
+            io.println("single-buffer recv submit failed");
+        }
+        // 5) 完成结果查询 / 取消
+        let got = reactor.poll_result_socket(client, &mut ov_recv, false);
+        if (got < 0) {
+            io.println("GetOverlappedResult failed");
+        }
+        let cancelled = reactor.cancel_socket(client, &mut ov_send);
+        if (not cancelled) {
+            io.println("CancelIoEx failed");
+        }
+        io.println("accepted socket ready");
     }
-    // 4) TCP socket + listen 便利方法（真机上必须先 bind，这里只验证链接）
-    let srv = reactor.new_tcp_socket();
-    if (srv != iocp.iocp_invalid_socket()) {
-        let ok = reactor.listen(srv, 16);
-        if (not ok) {
-            io.println("listen failed (expected: no bind)");
-        }
-        let closed = reactor.close_socket(srv);
+
+    // 6) 单线程 worker 循环 + 干净关闭握手（没有 start_worker，所以无需 join）
+    let drained = reactor.run(1000, 1);
+    reactor.stop();
+    let contexts = reactor.total_accept_contexts();
+    if (contexts > 0) {
+        io.println("SO_UPDATE_ACCEPT_CONTEXT applied");
+    }
+    if (listen_sock != iocp.iocp_invalid_socket()) {
+        let closed = reactor.close_socket(listen_sock);
         if (not closed) {
             io.println("closesocket failed");
         }
     }
-    // 5) 单线程 worker 循环 + 干净关闭握手
-    let drained = reactor.run(1000, 1);
-    reactor.stop();
     let clean = reactor.wsa_cleanup();
     if (clean != 0) {
         io.println("WSACleanup failed");

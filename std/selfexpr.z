@@ -2761,9 +2761,12 @@ const FE_MAX_FNS: usize = 8;
 const FE_MAX_CALLS: usize = 64;
 /// 每个函数的符号（形参 + 局部变量名）上限。这是**符号表**容量，与槽寻址无关：
 /// 槽寻址已全部改成 disp32（见 FE_MAX_SLOTS = 240 = 240 个槽），所以"占多少槽"
-/// 不再是瓶颈；但 ctx 的 per-符号池（VKIND/VBASE/ARR…）只有这么多格，
-/// 超过就 `*err = true` 干净报错（绝不越界写 ctx）。
-const FE_MAX_SYMS: usize = 12;
+/// 不再是瓶颈；但 ctx 的 per-符号池（VKIND/VBASE/ARR/U8SL/ELEM）与名字数组
+/// （sym_off/sym_len/sym_tyo/sym_tyl/sym_arr）都按这个数定宽，
+/// 超过就 `*err = true` 干净报错（绝不越界写 ctx）。改这个值必须同时改：
+/// 本常量、ctx 布局（FE_CTX_* 自 152 起的五张 per-符号表与 FE_CTX_SIZE）、
+/// fe_ctx_zero() 的数组长度、fe32()（名字数组长度）。
+const FE_MAX_SYMS: usize = 32;
 
 /// PE（Windows x64）模式：把同一份源码编成 `.exe`（入口 = main，出口 = ExitProcess）。
 /// 边界（如实）：PE 模式下 `write_str`/`write_int` 会编译失败（尚未接 WriteFile），
@@ -2798,6 +2801,17 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
     let data: *mut u8 = data_raw as *mut u8;
     var ctx_buf = fe_ctx_zero();
     let ctx: *mut usize = (&mut ctx_buf[0]) as *mut usize;
+    // ctx 布局自检（全是编译期常量不变量）：五张 per-符号表必须首尾相接、每张都装得下
+    // FE_MAX_SYMS 个符号，其余定宽表也不能压到下一张表上。放宽 FE_MAX_SYMS 却忘了改布局
+    // 时**立刻干净失败**（返回 0），绝不越界写 ctx —— 上一轮 60 个段错误正是这一类。
+    if (FE_CTX_VBASE != FE_CTX_VKIND + FE_MAX_SYMS or FE_CTX_ARR != FE_CTX_VBASE + FE_MAX_SYMS
+        or FE_CTX_U8SL != FE_CTX_ARR + FE_MAX_SYMS or FE_CTX_ELEM != FE_CTX_U8SL + FE_MAX_SYMS or
+        FE_CTX_ENUMS < FE_CTX_ELEM + FE_MAX_SYMS or FE_CTX_E_T + FE_MAX_ERRORS > FE_CTX_E_N or
+        FE_CTX_FN_F + FE_MAX_FNS > FE_CTX_FN_N or FE_CTX_LASTK + 10 > FE_CTX_SIZE) {
+        @free(data_raw, 8192);
+        @free(code_raw, 65536);
+        return 0;
+    }
     var sc_err = false;
     var scan_pos: usize = 0;
     fe_ctx_scan_structs(ctx, src, &mut scan_pos, &mut sc_err);
@@ -2890,11 +2904,11 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         }
         pos += 1;
         // 形参名
-        var sym_off = fe12();
-        var sym_len = fe12();
-        var sym_tyo = fe12();
-        var sym_tyl = fe12();
-        var sym_arr = fe12();
+        var sym_off = fe32();
+        var sym_len = fe32();
+        var sym_tyo = fe32();
+        var sym_tyl = fe32();
+        var sym_arr = fe32();
         var nsym: usize = 0;
         // ctx 缓冲跨函数复用 → 先清空 `[]u8` / 切片结构体元素标志
         var zf: usize = 0;
@@ -3575,8 +3589,42 @@ fn fe8() -> [8]usize {
     return [8]usize{ 0, 0, 0, 0, 0, 0, 0, 0 };
 }
 
-fn fe12() -> [12]usize {
-    return [12]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+/// [FE_MAX_SYMS] 个 0：函数符号表的名字/类型/数组长度数组（off/len/tyo/tyl/arr）都用它。
+fn fe32() -> [32]usize {
+    return [32]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
 }
 
 fn fe64() -> [64]usize {
@@ -3648,52 +3696,83 @@ fn fe64() -> [64]usize {
     };
 }
 
-// 结构体池（供 fe_* 使用）：[0..8) st_off [8..16) st_len [16..24) st_nf
-//                        [24..88) fld_off [88..152) fld_len [152..168) v_kind [168..184) v_base [184] slot
+// 符号/结构体/错误池（供 fe_* 使用）。**单位是 usize 格（每格 8 字节）**：`ctx + N` 是第 N 格。
+// 每段右端开区间；per-符号表都按 FE_MAX_SYMS 定宽（改上限 = 改这里 + FE_CTX_SIZE + fe_ctx_zero）。
+//   [0..8)     ST_OFF   [FE_MAX_STRUCTS]                   结构体名 off
+//   [8..16)    ST_LEN   [FE_MAX_STRUCTS]                   结构体名 len
+//   [16..24)   ST_NF    [FE_MAX_STRUCTS]                   字段数
+//   [24..88)   FLD_OFF  [FE_MAX_STRUCTS * FE_MAX_FIELDS]
+//   [88..152)  FLD_LEN  [FE_MAX_STRUCTS * FE_MAX_FIELDS]
+//   [152..184) VKIND    [FE_MAX_SYMS]  每个符号的值种类（结构体下标 / 切片 / 字符串字面量 / 枚举值）
+//   [184..216) VBASE    [FE_MAX_SYMS]  每个符号的基槽号
+//   [216..248) ARR      [FE_MAX_SYMS]  每个符号的数组长度（0 = 不是数组）
+//   [248..280) U8SL     [FE_MAX_SYMS]  每个符号是否是 `[]u8` 切片形参
+//   [280..312) ELEM     [FE_MAX_SYMS]  切片元素结构体下标 + 1（0 = 元素不是结构体）
+//   [312..320) ENUMS    [FE_MAX_STRUCTS]  struct 池条目是否为 enum
+//   [320..328) E_O      [FE_MAX_ERRORS] 错误变体名 off
+//   [328..336) E_L      [FE_MAX_ERRORS] 错误变体名 len
+//   [336..344) E_T      [FE_MAX_ERRORS] 错误变体 tag
+//   [344] E_N  [345] FALL  [346] SLOT  [347] RET  [348] PE  [349] MAIN  [350] LDEPTH
+//   [352..356) LCONT    [4]             每层 continue 目标（代码偏移）
+//   [356..372) LBRK     [4 * 4]         每层 break 待回填位置
+//   [372..376) LBRKN    [4]             每层 break 计数
+//   [376..384) FN_O     [FE_MAX_FNS]    函数名 off
+//   [384..392) FN_L     [FE_MAX_FNS]    函数名 len
+//   [392..400) FN_R     [FE_MAX_FNS]    返回类型池下标
+//   [400..408) FN_F     [FE_MAX_FNS]    返回是否可失败
+//   [408]      FN_N                     已登记函数个数
+//   [409..419) LASTK    [10]            每个块深度的"最后一条语句是 return"标志
+//   FE_CTX_SIZE = 424（必须等于 fe_ctx_zero() 的数组长度）
+// 注意（历史遗留，未在本轮改动）：write_str 的数据段游标/重定位表用 `ctx[0]`、`ctx[1]`、
+// `ctx[2..66)`、`ctx[66..130)` 直接寻址，与 ST_/FLD_ 池重叠 —— 同一函数里先 `write_str` 再
+// 用结构体会读坏结构体表（干净编译失败，不是静默错码）。
 const FE_CTX_ST_OFF: usize = 0;
 const FE_CTX_ST_LEN: usize = 8;
 const FE_CTX_ST_NF: usize = 16;
 const FE_CTX_FLD_OFF: usize = 24;
 const FE_CTX_FLD_LEN: usize = 88;
 const FE_CTX_VKIND: usize = 152;
-const FE_CTX_VBASE: usize = 168;
-const FE_CTX_SLOT: usize = 184;
-const FE_CTX_RET: usize = 191;
-const FE_CTX_FN_O: usize = 192;
-const FE_CTX_FN_L: usize = 200;
-const FE_CTX_FN_R: usize = 208;
-const FE_CTX_FN_N: usize = 216;
-const FE_CTX_PE: usize = 232;
-const FE_CTX_MAIN: usize = 233;
-const FE_CTX_LDEPTH: usize = 234; // 当前循环嵌套深度
-const FE_CTX_LCONT: usize = 236; // [4] 每层 continue 目标（代码偏移）
-const FE_CTX_LBRK: usize = 240; // [4][4] 每层 break 待回填位置
-const FE_CTX_LBRKN: usize = 250; // [4] 每层 break 计数
-const FE_CTX_SIZE: usize = 384;
-/// [16] 每个符号的数组长度（0 = 不是数组）。放在 ctx 尾部：旧版把它挤在 [224..232)，
-/// 符号下标 ≥ 8 就会读到 PE/MAIN 等字段，于是第 10 个局部变量被误判成
-/// "数组整体当标量读"而编译失败（这也是"12 个 let 局部"过不去的第二个坑）。
-const FE_CTX_ARR: usize = 328;
-/// [8] 每个 struct 池条目是否为 enum（1 = enum，0 = struct）
-const FE_CTX_ENUMS: usize = 256;
-/// [12] 每个符号是否是 `[]u8` 切片形参（1 = 是）。只有元素宽度为 1 字节的切片才允许
+const FE_CTX_VBASE: usize = 184;
+const FE_CTX_ARR: usize = 216;
+/// 每个符号是否是 `[]u8` 切片形参（1 = 是）。只有元素宽度为 1 字节的切片才允许
 /// `write_str` 按字节写出；`[]i32` 等仍显式报错（猜测宽度会生成错误代码）。
-const FE_CTX_U8SL: usize = 264;
-/// [12] 每个符号的"切片元素结构体下标 + 1"（0 = 元素不是结构体）。
-/// 结构体数组的元素类型下标直接放在 FE_CTX_VKIND（0..7 与标量共用），而切片只有
+const FE_CTX_U8SL: usize = 248;
+/// 每个符号的"切片元素结构体下标 + 1"（0 = 元素不是结构体）。
+/// 结构体数组的元素类型下标直接放在 FE_CTX_VKIND（与标量共用），而切片只有
 /// ptr/len 两槽、没有地方放元素类型，所以单独用这块。
-const FE_CTX_ELEM: usize = 276;
-/// [8] 错误变体的名字 off / len / tag（`error Set { a, b }` 预扫描登记）。
+const FE_CTX_ELEM: usize = 280;
+/// 每个 struct 池条目是否为 enum（1 = enum，0 = struct）
+const FE_CTX_ENUMS: usize = 312;
+/// 错误变体的名字 off / len / tag（`error Set { a, b }` 预扫描登记）。
 /// tag ≥ 1（0 表示"没有错误"），按变体名全局 intern：同名变体共享一个 tag。
-const FE_CTX_E_O: usize = 288;
-const FE_CTX_E_L: usize = 296;
-const FE_CTX_E_T: usize = 304;
+const FE_CTX_E_O: usize = 320;
+const FE_CTX_E_L: usize = 328;
+const FE_CTX_E_T: usize = 336;
 /// 已登记的错误变体个数
-const FE_CTX_E_N: usize = 312;
+const FE_CTX_E_N: usize = 344;
 /// 当前函数是否可失败（返回 `Set!T` / `!T`）：`try` 与 `return error.X` 只能出现在里面。
-const FE_CTX_FALL: usize = 313;
-/// [8] 每个函数的返回是否可失败（1 = 可失败），供调用点判断 `try`/`catch` 的操作数
-const FE_CTX_FN_F: usize = 314;
+const FE_CTX_FALL: usize = 345;
+/// 槽水位（下一个空闲帧槽号）
+const FE_CTX_SLOT: usize = 346;
+/// 结构体返回类型的 struct 池下标（usize_max() = 不是结构体返回）
+const FE_CTX_RET: usize = 347;
+const FE_CTX_PE: usize = 348;
+const FE_CTX_MAIN: usize = 349;
+const FE_CTX_LDEPTH: usize = 350; // 当前循环嵌套深度
+const FE_CTX_LCONT: usize = 352; // [4] 每层 continue 目标（代码偏移）
+const FE_CTX_LBRK: usize = 356; // [4][4] 每层 break 待回填位置
+const FE_CTX_LBRKN: usize = 372; // [4] 每层 break 计数
+const FE_CTX_FN_O: usize = 376;
+const FE_CTX_FN_L: usize = 384;
+const FE_CTX_FN_R: usize = 392;
+/// [FE_MAX_FNS] 每个函数的返回是否可失败（1 = 可失败），供调用点判断 `try`/`catch` 的操作数
+const FE_CTX_FN_F: usize = 400;
+const FE_CTX_FN_N: usize = 408;
+/// [10] 每个**块深度**的"最后一条语句是不是 `return`"标志（1 = 是）。`fe_block` 在每个语句
+/// 开头清 0、在 `return` 分支置 1；块 handler（`catch |e| { … }`）用它确认块以 `return`
+/// 收尾 —— 否则错误路径会带着垃圾 eax 落进结果槽（静默错值）。按深度分格，嵌套块不串味。
+const FE_CTX_LASTK: usize = 409;
+const FE_CTX_SIZE: usize = 424;
 /// VKIND 取值：切片（ptr 在 VBASE 槽、len 在 VBASE+1 槽）
 const FE_VK_SLICE: usize = 254;
 /// VKIND 取值：字符串字面量值（ptr 在 VBASE 槽、len 在 VBASE+1 槽，ptr 指向 .rodata）
@@ -3890,8 +3969,48 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [384]usize {
-    return [384]usize{
+fn fe_ctx_zero() -> [424]usize {
+    return [424]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -4527,8 +4646,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         if (ce_peek(src, *pos) == 125) {
             return c;
         }
+        // "最后一条语句"标志：在**块终止判定之后**、语句开头清 0，`return` 分支再置 1
+        // （见 FE_CTX_LASTK）。放在 `}` 判定之前会把最后一条语句的标志擦掉。
+        * (ctx + FE_CTX_LASTK + depth) = 0;
         if (kw_at(src, *pos, "return")) {
             *pos += 6;
+            // 本条语句是 `return`（三种返回形态都算）：块 handler 靠这个事实确认块以 return 收尾
+            * (ctx + FE_CTX_LASTK + depth) = 1;
             ce_skip_ws(src, pos);
             // 错误处理切片：`return error.VARIANT;` —— 可失败函数把错误 tag 放进 edx
             // （eax = 0：错误路径没有值），然后跳到**统一尾声**把错误交给调用方。
@@ -6646,52 +6770,43 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * (ctx + FE_CTX_ARR + *ns) = 0;
                     * ns += 1;
                     if (ce_peek(src, *pos) == 123) {
-                        // handler 块：本切片只接受 `{ return <expr>; }`（单条 return）
+                        // handler 块：**任意语句序列**，最后一条语句必须是 `return <expr>;`
+                        // —— handler 里的 `return` 就是**所在函数的返回**（与普通 return 一样跳
+                        // 统一尾声），所以块 handler 不用"末尾值"回报结果槽。
+                        // 显式拒绝（`*err = true`，绝不生成半对代码）：
+                        //   * 块的最后一条语句不是 `return`（以 `if`/`let` 收尾，或空块）
+                        //   * 参考实现允许的"尾表达式"型 handler（`catch |e| { log(); 7 }`）：
+                        //     fe_block 只认语句，尾表达式没有语句形态，会在这里干净报错。
                         *pos += 1;
-                        ce_skip_ws(src, pos);
-                        if (not fe_kw(src, *pos, "return")) {
-                            *err = true;
-                            return c;
-                        }
-                        * pos += 6;
-                        ce_skip_ws(src, pos);
-                        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
-                            f_np, nf, cs, cto, ctl, nc, ctx);
+                        c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                            f_np, nf, cs, cto, ctl, nc, depth + 1, done, rj, nrj, data, ctx);
                         if (*err) {
                             return c;
                         }
-                        // handler 的 `return` 就是所在函数的返回 → 与 return 语句一样跳尾声
-                        if (*(ctx + FE_CTX_FALL) != 0) {
-                            *(code + c) = 0x31; // xor edx,edx（成功返回：tag = 0）
-                            * (code + (c + 1)) = 0xd2;
-                            c += 2;
+                        if (*(ctx + FE_CTX_LASTK + depth + 1) != 1) {
+                            *err = true; // 块 handler 必须以 `return` 收尾（否则错误路径会落空）
+                            return c;
                         }
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) != 125) {
+                            *err = true;
+                            return c;
+                        }
+                        * pos += 1;
+                        // handler 的 return 已经把控制流带走：这里只回填成功路径的出口
+                        * ns = ns_save5;
+                        put32le(code, jend5 + 1, ((c as i64) - ((jend5 + 5) as i64)) as u32);
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
                             *pos += 1;
                         }
-                        ce_skip_ws(src, pos);
-                        if (ce_peek(src, *pos) != 125) {
-                            *err = true; // handler 块里多于一条语句：显式拒绝
-                            return c;
-                        }
-                        * pos += 1;
-                        if (*nrj >= 64) {
-                            *err = true;
-                            return c;
-                        }
-                        * (rj + *nrj) = c;
-                        * nrj += 1;
-                        * (code + c) = 0xe9;
-                        put32le(code, c + 1, 0);
-                        c += 5;
-                    } else {
-                        // handler 表达式：值留在 eax
-                        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
-                            f_np, nf, cs, cto, ctl, nc, ctx);
-                        if (*err) {
-                            return c;
-                        }
+                        continue;
+                    }
+                    // handler 表达式：值留在 eax
+                    c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                        nf, cs, cto, ctl, nc, ctx);
+                    if (*err) {
+                        return c;
                     }
                     c = cg_store_slot(code, c, cslot5); // handler 的值 → 结果槽
                     * ns = ns_save5;

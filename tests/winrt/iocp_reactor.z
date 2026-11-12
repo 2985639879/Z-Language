@@ -12,9 +12,13 @@
 //! 的 `extern fn` 注入：先取 `iocp.iocp_winapi_stub()` 再逐字段改写成真符号。
 //!
 //! 在 Windows 上的语义是：建一个 4 worker 的完成端口，登记 handler，
-//! 用 `PostQueuedCompletionStatus` 投递 8 个回调项，取够 8 个后 `stop` + `close`。
+//! 用 `PostQueuedCompletionStatus` 投递 8 个回调项，取够 8 个；然后用
+//! `CreateThread` 起 2 个真 worker（`start_worker`）、再投 4 个回调项、
+//! `stop` 做停止握手，并用 `WaitForSingleObject` 逐个 `join_all` 回收线程句柄，
+//! 最后 `close`（有未 join 的 worker 时 `close` 会拒绝，所以 join 必须在前面）。
 //! 仓库里没有 Windows 机器，所以「跑起来对不对」从未被验证——只验证它能编成 PE32+
-//! 并且导入表里确实有 kernel32 的 IOCP 三件套与 WS2_32 的重叠 I/O 入口。
+//! 并且导入表里确实有 kernel32 的 IOCP 三件套、`WaitForSingleObject` 与 WS2_32 的
+//! 重叠 I/O 入口。
 
 import std.iocp;
 import std.io;
@@ -65,6 +69,16 @@ extern fn WSASend(s: usize, bufs: *mut u8, count: u32, sent: *mut u32, flags: u3
 
 extern fn WSAGetLastError() -> i32;
 
+extern fn WaitForSingleObject(h: *mut u8, ms: u32) -> u32;
+
+extern fn GetOverlappedResult(h: *mut u8, ov: *mut u8, got: *mut u32, wait_flag: i32) -> i32;
+
+extern fn CancelIoEx(h: *mut u8, ov: *mut u8) -> i32;
+
+extern fn bind(s: usize, addr: *mut u8, len: i32) -> i32;
+
+extern fn setsockopt(s: usize, level: i32, opt: i32, val: *mut u8, len: i32) -> i32;
+
 /// 把 `std.iocp` 的签名表接上真 Windows 符号。
 ///
 /// 逐个字段赋值是必须的：Z 不支持 `Type { ... }` 的跨模块字面量构造
@@ -89,6 +103,11 @@ fn win32_api() -> iocp.WinApi {
     api.recv = WSARecv;
     api.send = WSASend;
     api.sock_error = WSAGetLastError;
+    api.wait_single = WaitForSingleObject;
+    api.overlapped_result = GetOverlappedResult;
+    api.cancel_io = CancelIoEx;
+    api.sock_bind = bind;
+    api.sock_setopt = setsockopt;
     return api;
 }
 
@@ -139,7 +158,36 @@ fn main() -> i32 {
     }
     // 取够 8 个完成项就退出（真机上这就是 worker 循环；`max_completions` 只给测试用）
     let n = reactor.run(iocp.INFINITE, 8);
+    // 真 worker 线程：起 2 个，投 4 个回调项，stop 握手后用 WaitForSingleObject join
+    if (not reactor.start_worker()) {
+        io.println("CreateThread failed");
+        reactor.close();
+        return 6;
+    }
+    if (not reactor.start_worker()) {
+        io.println("CreateThread failed");
+        reactor.close();
+        return 6;
+    }
+    var j: usize = 0;
+    while (j < 4) {
+        if (not reactor.post_callback(100 + j)) {
+            io.println("post to worker failed");
+        }
+        j += 1;
+    }
     reactor.stop();
+    // 每个 worker 各取一个 OP_STOP 后从 run 循环退出；这里等它们真的结束
+    let joined = reactor.join_all(5000);
+    if (joined < 2) {
+        io.println("worker join timed out or failed");
+        reactor.stop();
+    }
+    if (reactor.live_workers() != 0) {
+        // 还有线程没回收：close 会拒绝，先如实报错
+        io.println("workers still live, close is refused");
+        return 7;
+    }
     let clean = reactor.wsa_cleanup();
     if (clean != 0) {
         io.println("WSACleanup failed");

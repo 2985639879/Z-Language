@@ -808,6 +808,24 @@ if [ -x "$TMP/zcalc" ]; then
     [ "$sl_ok" = "1" ] && ok "frame slots no longer capped at 16: 12 locals, 8 enum locals, [12]P struct array" || bad "frame slot capacity" "see above"
 fi
 
+# 32) 错误处理：多语句 catch handler + 每函数符号数上限 12 → 32
+if [ -x "$TMP/zcalc" ]; then
+    eh2_ok=1
+    run_eh2() {
+        rm -f "$TMP/eh2.bin"; printf '%s\n' "$1" > "$TMP/eh2.zsrc"
+        if ! "$TMP/zcalc" "$TMP/eh2.bin" "@$TMP/eh2.zsrc" >/dev/null 2>&1; then eh2_ok=0; echo "  eh2: compile failed"; return; fi
+        chmod +x "$TMP/eh2.bin" 2>/dev/null || true
+        out=$("$TMP/eh2.bin" 2>/dev/null); rc=$?
+        [ "$rc" = "$2" ] || { eh2_ok=0; echo "  eh2 want rc=$2"; }
+        [ "$out" = "$3" ] || { eh2_ok=0; echo "  eh2 want out=[$3]"; }
+    }
+    run_eh2 'error FileError { not_found  permission_denied }
+fn maybe(ok: bool) -> FileError!i32 { if (ok) { return 1; } return error.not_found; }
+fn main() -> i32 { let v = maybe(false) catch |e| { write_str("failed\n"); let w = 7; return w; }; return v; }' 7 "failed"
+    [ "$eh2_ok" = "1" ] && run_eh2 'fn main() -> i32 { let v0=1; let v1=2; let v2=3; let v3=4; let v4=5; let v5=6; let v6=7; let v7=8; let v8=9; let v9=10; let v10=11; let v11=12; let v12=13; let v13=14; let v14=15; let v15=16; let v16=17; let v17=18; let v18=19; let v19=20; return v0+v1+v2+v3+v4+v5+v6+v7+v8+v9+v10+v11+v12+v13+v14+v15+v16+v17+v18+v19; }' 210 ""
+    [ "$eh2_ok" = "1" ] && ok "error handling: multi-statement catch handler; 20 locals per function (FE_MAX_SYMS 32)" || bad "error handling extras" "see above"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
