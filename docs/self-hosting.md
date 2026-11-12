@@ -90,6 +90,51 @@ bash tools/docs_check.sh            # 文档一致性
   的自测，再切主链路）。
 - 规模估计：~6k 行 Z，需要 Z 侧先补齐「泛型 + 变体 + 指针运算」等自身表达力。
 
+### 阶段总表（M3-152，如实结论）
+
+**C 阶段：诊断覆盖 70/79（89%），零错报、零误报、无 panic。**
+覆盖的判定一律是"单文件 token 流可判定"；剩余 9 个用例的缺口**不是没写完，而是当前架构判不了**：
+
+| 未覆盖用例 | 需要的判定能力 | 为什么当前做不到 |
+|---|---|---|
+| `E0512_comptime_array_oob` | comptime 求值：常量数组索引越界 | 要把 `[1,2,3][5]` 真算出来；token 扫描不知数组长度语义 |
+| `E0512_comptime_array_assign_oob` | 同上 + 可变性 | 同上 |
+| `E0512_comptime_array_assign_immutable` | comptime 内对 `let` 数组赋值 | 要区分 comptime 作用域里的可变性 |
+| `E0512_comptime_unsupported` | 判断表达式在 comptime 不受支持 | 需要"求值器支持面"模型 |
+| `E0201_comptime_unknown` | 求值时发现未知符号 | 求值 + 符号表结合 |
+| `E0202_comptime_type_arg` | 求值时的类型实参检查 | 同上 |
+| `E0202_comptime_value_to_type` | 值/类型混用 | 同上 |
+| `E0401_optional_as_value` | `text.find(...)` 返回 `?usize` | **跨文件**签名；本文件只有 `import std.text` |
+| `E0606_error_set_propagation` | 错误集沿调用链多跳传播 | 需要逐函数错误集摘要 + 传播不动点 |
+
+**结论**：再往上必须先做一项基础设施 ——（a）comptime 求值器（可吃 7 个）；（b）跨文件符号/签名表
+（可吃 `E0401` 与部分 `E0201/E0202`）；（c）逐函数错误集摘要（`E0606`）。
+这些都不是"再加一条局部规则"，所以 70/79 是**当前架构的边界**，不是偷懒。
+
+**D1 阶段：Z 后端能力（全部有门禁）**
+
+| 能力 | 判据 |
+|---|---|
+| ELF64 容器 + 参数化发射器 | 自举门禁 #1–#2 |
+| 常量/变量/算术（含 `/` `%`） | 控制流组 38 程序 |
+| `while` / `if-else` / 任意嵌套 | 同上（递归 `fe_block`，深度上限 8） |
+| 函数 + System V 约定（`rdi/rsi/rdx` → `eax`） | 交叉验证 10 算法 |
+| 多 return / 递归（fib(10)=55） | 交叉验证 `fn_fib.z` |
+| 字符串字面量 + `.rodata`（`write_str`） | **stdout 逐字节**对比（FizzBuzz 15 行） |
+| 结构体：声明/字面量/字段读写/按值传参 | 控制流组 + `struct_param.z` |
+| 未支持 | 结构体返回、数组、字符串作值、结构体数组、`z build --cc=self` |
+
+**B 目标（Windows）状态（如实）**
+
+| 项目 | 状态 |
+|---|---|
+| 交叉编译（`--target x86_64-windows-gnu`） | ✅ 全语料通过（`tests/winrt` 6/6） |
+| PE 导入表（USER32/GDI32/WS2_32/bcrypt） | ✅ 通过 |
+| GUI 后端（wingui） | ✅ 构建期 7/7，**无真机截图验证** |
+| WinRT 客户端/服务端 | ✅ 构建期 6/6，**无真机运行验证** |
+| IOCP 反应堆 | ❌ 未实现（当前线程池） |
+| 真机验证 | ❌ **从未执行**；新增 `tools/win_verify_real.sh`（非 Windows 会报 `BLOCKED`） |
+
 ### 阶段 C：Z 写的语义检查器
 - 最大的一块（14k 行 Zig → 预计 20k+ 行 Z）：类型推断、所有权/借用、错误集、泛型单态化、
   comptime。建议先把「诊断码 + 期望着行为」固化成测试语料（现有 `tests/negative/` 71 例即基础）。
