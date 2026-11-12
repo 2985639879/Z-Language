@@ -205,6 +205,9 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_comptime_array_len(toks, n, base);
     // --- 显式类型实参与期望类型冲突
     count += sc_scan_explicit_init_conflict(toks, n, base);
+    // --- 错误集：重复集合名/变体、以及不属于声明集的 error.<v>
+    count += sc_scan_error_set_dups(toks, n, base);
+    count += sc_scan_bad_error_variant(toks, n, base);
     // --- 可空值当作算术操作数（仅同文件、无 import）
     if (sc_has_import(toks, n) == false) {
         var nf_raw = @alloc(256 * 16) catch |e| {
@@ -3765,6 +3768,290 @@ fn sc_scan_nullable_as_value(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
         i += 1;
     }
     return count;
+}
+
+// ---------------------------------------------------------------------------
+// C-7：**错误集表**：同文件 `error Name { v1, v2 }` 的集合名 + 变体名；
+// 以及 `fn f(...) -> Set!T` 的函数→错误集映射。据此判定
+//   * E0607 集合名重复 / 同一集合内变体重复 / 与函数名冲突
+//   * E0606 `return error.<v>` 的 v 不属于该函数声明的错误集
+// ---------------------------------------------------------------------------
+
+const SC_MAX_ERRS: usize = 512;
+
+fn sc_collect_error_sets(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, so: *mut usize, sl
+    : *mut usize, vo: *mut usize, vl: *mut usize, cap: usize) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (sc_word_is(toks, i, src_base, "error")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let st = sc_tk(toks, k);
+                var m = k + 1;
+                while (m < n and sc_tk(toks, m).tag != selflex.tag_id("l_brace")) {
+                    m += 1;
+                }
+                if (m < n) {
+                    var d: usize = 1;
+                    m += 1;
+                    while (m < n and d > 0) {
+                        let tm = sc_tk(toks, m);
+                        if (tm.tag == selflex.tag_id("l_brace")) {
+                            d += 1;
+                            m += 1;
+                            continue;
+                        }
+                        if (tm.tag == selflex.tag_id("r_brace")) {
+                            d -= 1;
+                            m += 1;
+                            continue;
+                        }
+                        // 变体：`name` 或 `name: Type`（d == 1）
+                        if (d == 1 and tm.tag == selflex.tag_id("ident") and count < cap) {
+                            var prev_dot = false;
+                            var p = m;
+                            while (p > 0) {
+                                p -= 1;
+                                let pt = sc_tk(toks, p);
+                                if (sc_is_trivia(pt.tag)) {
+                                    continue;
+                                }
+                                if (pt.tag == selflex.tag_id("dot") or pt.tag == selflex.tag_id(
+                                    "colon")) {
+                                    prev_dot = true;
+                                }
+                                break;
+                            }
+                            if (not prev_dot) {
+                                *(so + count) = st.off;
+                                * (sl + count) = st.len;
+                                * (vo + count) = tm.off;
+                                * (vl + count) = tm.len;
+                                count += 1;
+                            }
+                        }
+                        m += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+/// E0607：集合名重复（报在第二个 `error` 关键字）与同一集合内变体重复（报在重复变体）。
+fn sc_scan_error_set_dups(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var so = sc_zero_syms();
+    var sl = sc_zero_syms();
+    var vo = sc_zero_syms();
+    var vl = sc_zero_syms();
+    let count = sc_collect_error_sets(toks, n, src_base, (&mut so[0]) as *mut usize, (&mut sl[0])
+        as *mut usize, (&mut vo[0]) as *mut usize, (&mut vl[0]) as *mut usize, SC_MAX_ERRS);
+    if (count == 0) {
+        return 0;
+    }
+    var out: usize = 0;
+    let p_so = (&mut so[0]) as *mut usize;
+    let p_sl = (&mut sl[0]) as *mut usize;
+    let p_vo = (&mut vo[0]) as *mut usize;
+    let p_vl = (&mut vl[0]) as *mut usize;
+    // 集合名重复：靠 `error` 关键字位置判定（同一集合的变体共享集合名，需去重后比较）
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (sc_word_is(toks, i, src_base, "error")) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == selflex.tag_id("ident")) {
+                let nm = sc_name_at(src_base, sc_tk(toks, k));
+                // 之前是否已有同名集合（看 `error` 关键字出现次数）
+                var seen = 0;
+                var q: usize = 0;
+                while (q < i) {
+                    let tq = sc_tk(toks, q);
+                    if (sc_word_is(toks, q, src_base, "error")) {
+                        var kq = q + 1;
+                        while (kq < n and sc_is_trivia(sc_tk(toks, kq).tag)) {
+                            kq += 1;
+                        }
+                        if (kq < n and sc_tk(toks, kq).tag == selflex.tag_id("ident") and text.
+                            eql(sc_name_at(src_base, sc_tk(toks, kq)), nm)) {
+                            seen += 1;
+                        }
+                    }
+                    q += 1;
+                }
+                if (seen > 0) {
+                    sc_report("E0607", t.line, t.col);
+                    out += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    // 同一集合内变体重复
+    var a: usize = 0;
+    while (a < count) {
+        var b: usize = a + 1;
+        while (b < count) {
+            let same_set = (*(p_sl + a) == *(p_sl + b)) and blk_eq(src_base, *(p_so + a), *(p_vo
+                + a) * 0 + *(p_so + b), *(p_sl + a));
+            if (same_set) {
+                let la = *(p_vl + a);
+                let lb = *(p_vl + b);
+                if (la == lb) {
+                    var same = true;
+                    var c: usize = 0;
+                    while (c < la) {
+                        if (*(src_base + *(p_vo + a) + c) != *(src_base + *(p_vo + b) + c)) {
+                            same = false;
+                            break;
+                        }
+                        c += 1;
+                    }
+                    if (same) {
+                        // 报在第二个同名变体
+                        var ti: usize = 0;
+                        var found = false;
+                        while (ti < n and not found) {
+                            let tti = sc_tk(toks, ti);
+                            if (tti.off == *(p_vo + b) and tti.len == lb) {
+                                sc_report("E0607", tti.line, tti.col);
+                                out += 1;
+                                found = true;
+                            }
+                            ti += 1;
+                        }
+                    }
+                }
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    return out;
+}
+
+fn blk_eq(src_base: *mut u8, ao: usize, bo: usize, len: usize) -> bool {
+    var k: usize = 0;
+    while (k < len) {
+        if (*(src_base + ao + k) != *(src_base + bo + k)) {
+            return false;
+        }
+        k += 1;
+    }
+    return true;
+}
+
+/// E0606：`return error.<v>;` 的 v 不在该函数声明的错误集里。
+fn sc_scan_bad_error_variant(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var so = sc_zero_syms();
+    var sl = sc_zero_syms();
+    var vo = sc_zero_syms();
+    var vl = sc_zero_syms();
+    let nv = sc_collect_error_sets(toks, n, src_base, (&mut so[0]) as *mut usize, (&mut sl[0])
+        as *mut usize, (&mut vo[0]) as *mut usize, (&mut vl[0]) as *mut usize, SC_MAX_ERRS);
+    if (nv == 0) {
+        return 0;
+    }
+    var count: usize = 0;
+    var i: usize = 0;
+    // 当前函数的错误集名（跟随最近的 `fn ... -> Set!T`）
+    var cur_set_off: usize = 0;
+    var cur_set_len: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == selflex.tag_id("kw_fn")) {
+            cur_set_off = 0;
+            cur_set_len = 0;
+            var m = i + 1;
+            var arrow = usize_max();
+            var guard: usize = 0;
+            while (m < n and guard < 128) {
+                guard += 1;
+                let tm = sc_tk(toks, m);
+                if (tm.tag == selflex.tag_id("arrow")) {
+                    arrow = m;
+                    break;
+                }
+                if (tm.tag == selflex.tag_id("l_brace") or tm.tag == selflex.tag_id("semicolon")) {
+                    break;
+                }
+                m += 1;
+            }
+            if (arrow != usize_max() and arrow + 1 < n) {
+                var r1 = arrow + 1;
+                while (r1 < n and sc_is_trivia(sc_tk(toks, r1).tag)) {
+                    r1 += 1;
+                }
+                // `Set!T`
+                if (r1 + 1 < n and sc_tk(toks, r1).tag == selflex.tag_id("ident") and sc_tk(toks,
+                    r1 + 1).tag == selflex.tag_id("bang")) {
+                    let st = sc_tk(toks, r1);
+                    cur_set_off = st.off;
+                    cur_set_len = st.len;
+                }
+            }
+        }
+        // `error.<variant>`
+        if (sc_word_is(toks, i, src_base, "error") and cur_set_len > 0) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k + 1 < n and sc_tk(toks, k).tag == selflex.tag_id("dot") and sc_tk(toks, k + 1)
+                .tag == selflex.tag_id("ident")) {
+                let vt = sc_tk(toks, k + 1);
+                // 该变体是否属于 cur_set
+                var ok = false;
+                var a: usize = 0;
+                let p_so = (&mut so[0]) as *mut usize;
+                let p_sl = (&mut sl[0]) as *mut usize;
+                let p_vo = (&mut vo[0]) as *mut usize;
+                let p_vl = (&mut vl[0]) as *mut usize;
+                while (a < nv) {
+                    if (*(p_sl + a) == cur_set_len and blk_eq(src_base, *(p_so + a), cur_set_off,
+                        cur_set_len) and *(p_vl + a) == vt.len) {
+                        if (blk_eq(src_base, *(p_vo + a), vt.off, vt.len)) {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    a += 1;
+                }
+                if (not ok) {
+                    // 报在 `error` 关键字上（与参考实现一致）
+                    sc_report("E0606", t.line, t.col);
+                    count += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn sc_word_is(toks: *mut selflex.Tok, i: usize, src_base: *mut u8, w: str) -> bool {
+    let t = *((toks + i));
+    if (t.tag != selflex.tag_id("ident") or t.len != @len(w)) {
+        return false;
+    }
+    var k: usize = 0;
+    while (k < @len(w)) {
+        if (*(src_base + t.off + k) != w[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    return true;
 }
 
 fn sc_is_stmt_start(t: usize) -> bool {
