@@ -1,0 +1,8 @@
+module main;
+
+// M3-194 回归：整数 `as` 转换（截断/符号扩展，C 语义）→ 300 as u8 = 44。
+fn main() -> i32 {
+    let n = 300;
+    let b = n as u8;
+    return b as i32;
+}

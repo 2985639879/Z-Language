@@ -1,0 +1,28 @@
+module main;
+
+// M3-194 回归：**直接 match 调用结果 + 臂里做赋值**（此前后端能编译但静默算错：参考 9、后端 0）。
+// 参考侧必须用 `var`（`let` 赋值是 E0301）；后端侧不支持 `var`，表内用 `let` + 重新赋值，语义等价。
+enum Cls {
+    big(i32)
+    none
+}
+
+fn cls(n: i32) -> Cls {
+    if (n > 5) {
+        return .big(n);
+    }
+    return .none;
+}
+
+fn main() -> i32 {
+    var s: i32 = 0;
+    match cls(9) {
+        .big(a) => {
+            s = a;
+        }
+        .none => {
+            s = 100;
+        }
+    }
+    return s;
+}

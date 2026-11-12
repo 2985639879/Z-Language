@@ -498,6 +498,12 @@ slice_inline|fn sum(xs: []i32) -> i32 { let i = 0; let s = 0; while (i < @len(xs
 struct_pass_ret|struct P { x: i32  y: i32 } fn shift(p: P, d: i32) -> P { let q = P { x: p.x + d, y: p.y + d }; return q; } fn main() -> i32 { let a = P { x: 1, y: 2 }; let b = shift(a, 10); let c = shift(b, 20); return b.x + b.y + c.x + c.y; }
 # struct_array_rw：[N]P 字面量 + 循环内 ps[i].f 读改写（元素寻址 × 元素宽度）→ 30
 struct_array_rw|struct P { x: i32  y: i32 } fn main() -> i32 { let ps = [3]P{ P { x: 1, y: 2 }, P { x: 3, y: 4 }, P { x: 5, y: 6 } }; let i = 0; while (i < 3) { ps[i].x = ps[i].x * 2 + ps[i].y; i = i + 1; } return ps[0].x + ps[1].x + ps[2].x; }
+# match_call_assign：**直接 match 调用结果 + 臂里做赋值**（M3-194 修掉的静默错码）→ 9
+match_call_assign|enum Cls { big(i32) none } fn cls(n: i32) -> Cls { if (n > 5) { return .big(n); } return .none; } fn main() -> i32 { let s = 0; match cls(9) { .big(a) => { s = a; } .none => { s = 100; } } return s; }
+# as_cast：整数 as 转换（截断/符号扩展，C 语义）→ 44
+as_cast|fn main() -> i32 { let n = 300; let b = n as u8; return b as i32; }
+# for_slice：**for x in <切片>**（[]i32 形参）→ 10
+for_slice|fn sum(xs: []i32) -> i32 { let s = 0; for x in xs { s = s + x; } return s; } fn main() -> i32 { let a = [5]i32{ 1, 2, 3, 4 }; return sum(a[0..]) + 2; }
 # struct_array_iter：for p in ps（迭代元素是结构体，绑定后读两个字段）→ 110
 struct_array_iter|struct P { x: i32  y: i32 } fn main() -> i32 { let ps = [4]P{ P { x: 1, y: 10 }, P { x: 2, y: 20 }, P { x: 3, y: 30 }, P { x: 4, y: 40 } }; let s = 0; for p in ps { s = s + p.x + p.y; } return s; }
 # enum_payload_loop：带载荷枚举在循环里构造 .number(i*10)，match 绑定载荷 n；同枚举的无载荷变体 .add 共存 → 164
@@ -514,17 +520,18 @@ str_len|fn main() -> i32 { let s = "hello"; let t = "abc\n"; let u = "中文"; l
 integration_flow|error Bad { empty: i32 } struct Item { id: i32  qty: i32 } enum Res { none big(i32) } fn total(items: []Item) -> i32 { let i = 0; let s = 0; while (i < @len(items)) { s = s + items[i].qty; i = i + 1; } return s; } fn classify(id: i32, qty: i32) -> Res { if (qty > 2) { return .big(id); } return .none; } fn score(items: []Item) -> Bad!i32 { let t = total(items); if (t == 0) { return error.empty(t); } let i = 0; let s = t; while (i < @len(items)) { let id = items[i].id; let q = items[i].qty; let r = classify(id, q); match r { .big(a) => { s = s + a * 10; } .none => { s = s + 1; } } i = i + 1; } return s; } fn one(items: []Item) -> i32 { let v = score(items) catch |e| { match e { .empty(x) => { return x + 90; } } }; return v; } fn main() -> i32 { let items = [3]Item{ Item { id: 1, qty: 5 }, Item { id: 2, qty: 1 }, Item { id: 3, qty: 4 } }; let blank = [1]Item{ Item { id: 9, qty: 0 } }; return one(items[0..]) + one(blank[0..]); }
 # NOTE 本表**没有**覆盖、且后端目前会拒绝/算错的形状（均可复现：参考实现正常构建并给出退出码，
 #      后端 `selfhost/calc.z` 拒绝。括号里是参考实现的退出码）：
-#   (a) `x as i64` 等 as 强制转换 —— 后端 `calc: bad expression`（参考 5）；
+#   ~~(a) `x as i64` 等 as 强制转换~~ —— **M3-194 已支持**（整数类型，C 语义；浮点显式拒绝），见 ALGOS 的 as_cast；
+
 #   (b) 直接对字符串字面量取长度 `@len("xy")` —— 后端 `calc: bad expression`（先 let 绑定则可用；参考 2）；
 #   (c) 结构体数组**整元素**作值：`let e = ps[1];`、`f(ps[1])` —— 后端 `calc: bad expression`
 #       （只有 `ps[i].f` 字段投影可用）（参考 7 / 3）；
 #   (d) 切片形参元素的字段直接作实参：`f(ps[i].x)` —— 后端 `calc: bad expression`
 #       （先 `let x = ps[i].x;` 再传则可用）（参考 3）；
-#   (e) `for x in <切片>`（形参或局部切片）—— 后端只支持 for-in 定长数组（参考 6）；
+#   ~~(e) `for x in <切片>`（形参或局部切片）~~ —— **M3-194 已支持**（定长数组 + 切片），见 ALGOS 的 for_slice；
 #   (f) 递归函数**同时**有结构体形参和结构体返回 —— 后端 `calc: bad expression`（参考 10）；
-#   (g) `match f(...) { .big(a) => { 赋值语句; } ... }`（直接匹配调用结果 + 非 return 的臂）——
-#       后端能编译但**静默算错**（臂里的赋值丢失/载荷读成 0；参考 9，后端 0）。
-#       必须先 `let r = f(...); match r {...}`——integration_flow 就是这么写的。
+#   ~~(g) `match f(...) { .big(a) => { 赋值语句; } ... }`~~ —— **M3-194 已修**（主语是被调方的打包字，
+#       修前静默算错：参考 9、后端 0），见 ALGOS 的 match_call_assign。修后还必须先 `let r = f(...)` 的写法
+#       也已同时正确（两种形态都有门禁）。
 ALGOS
     if [ -z "$afail" ]; then
         ok "Z backend agrees with the reference compiler on $acount algorithm programs"

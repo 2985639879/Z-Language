@@ -2839,8 +2839,8 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         FE_CTX_DATA_LEN + 1 or FE_CTX_PATCH_SITES != FE_CTX_NPATCH + 1 or FE_CTX_PATCH_DATA !=
         FE_CTX_PATCH_SITES + FE_MAX_PATCHES or FE_CTX_PSRET != FE_CTX_PATCH_DATA + FE_MAX_PATCHES or
         FE_CTX_PSREG != FE_CTX_PSRET + 1 or FE_CTX_CALLSRET != FE_CTX_PSREG + 1 or FE_CTX_FN_V !=
-        FE_CTX_CALLSRET + FE_MAX_CALLS or FE_CTX_RETV != FE_CTX_FN_V + FE_MAX_FNS or FE_CTX_SIZE !=
-        FE_CTX_RETV + 1) {
+        FE_CTX_CALLSRET + FE_MAX_CALLS or FE_CTX_RETV != FE_CTX_FN_V + FE_MAX_FNS or FE_CTX_RETE !=
+        FE_CTX_RETV + 1 or FE_CTX_SIZE != FE_CTX_RETE + 1) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -3187,6 +3187,14 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         * (ctx + FE_CTX_RET) = ret_si;
         * (ctx + FE_CTX_RETV) = if (ret_void) {
             1
+        } else {
+            0
+        };
+        // 枚举返回标记（枚举池下标 + 1，0 = 不是枚举返回）：`return` 处据此保证交给调用方的
+        // 是**打包字**（见 FE_CTX_RETE 的说明）
+        * (ctx + FE_CTX_RETE) = if (ret_ty != usize_max() and *(ctx + FE_CTX_ENUMS + ret_ty) !=
+            0) {
+            ret_ty + 1
         } else {
             0
         };
@@ -3998,7 +4006,13 @@ const FE_CTX_FN_V: usize = 620;
 /// [628] 当前函数的返回类型是不是 void（1 = 是）。裸 `return;`（`Set!void` / `-> void`）
 /// 只在这里合法；非 void 函数里的 `return;` 显式拒绝（参考实现同样报错）。
 const FE_CTX_RETV: usize = 628;
-const FE_CTX_SIZE: usize = 629;
+/// [629] 当前函数的返回类型是**枚举**时的枚举池下标 + 1（0 = 不是枚举返回）。
+/// 枚举值跨函数按**打包字**传递（高 32 = 变体序号、低 32 = 载荷），所以 `return` 处必须
+/// 保证 rax 是这个形态：带载荷的 `.variant(x)` 在 fe_primary 里已打包，而**无载荷**变体
+/// `.variant`（表达式位置只给 tag）与**枚举变量**（本地表示是 tag/payload 两槽）都要在
+/// 这里补打包。历史缺陷：不补的话调用方把 tag/载荷读反 → `match` 静默选中错误分支。
+const FE_CTX_RETE: usize = 629;
+const FE_CTX_SIZE: usize = 630;
 /// VKIND 取值：切片（ptr 在 VBASE 槽、len 在 VBASE+1 槽）
 const FE_VK_SLICE: usize = 254;
 /// VKIND 取值：字符串字面量值（ptr 在 VBASE 槽、len 在 VBASE+1 槽，ptr 指向 .rodata）
@@ -4204,8 +4218,9 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [629]usize {
-    return [629]usize{
+fn fe_ctx_zero() -> [630]usize {
+    return [630]usize{
+        0,
         0,
         0,
         0,
@@ -5202,6 +5217,55 @@ fn fe_subject_var(so: *mut usize, sl: *mut usize, ns: usize, src: str, pos: *mut
     return sym;
 }
 
+/// `match` 主语（`pos` 未改动）若是 `IDENT ( … )` 调用形状，判定被调方的返回形态：
+///   0 = 不是调用形状，或已知被调方返回**非枚举**标量（值在 eax，按原路径处理）
+///   1 = 已知被调方返回**不可失败枚举**（值 = rax 里的打包字：高 32 变体序号 / 低 32 载荷）
+///   2 = 调用形状但被调方尚未登记（无从判断返回形态）
+///   3 = 已知被调方返回**可失败枚举**（值在 rax、错误 tag 另走 edx：语句级 match 主语
+///       拿不到错误通道，错误会被静默吞掉）
+/// 调用点只对 1 走"打包主语"路径，2/3 显式拒绝（宁可报错，绝不按标量猜）。
+fn fe_subject_call_kind(ctx: *mut usize, src: str, pos0: usize) -> usize {
+    var pos = pos0;
+    while (pos < @len(src) and (src[pos] == 32 or src[pos] == 9 or is_line_end(src[pos]))) {
+        pos += 1;
+    }
+    // `match (cls(9)) { … }`：与 fe_subject_var 一致，允许**一层**括号（主语的值形态不变）。
+    if (pos < @len(src) and src[pos] == 40) {
+        pos += 1;
+        while (pos < @len(src) and (src[pos] == 32 or src[pos] == 9 or is_line_end(src[pos]))) {
+            pos += 1;
+        }
+    }
+    let ia = sx_scan_ident(src, pos);
+    if (ia == pos) {
+        return 0;
+    }
+    var p = ia;
+    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    if (p >= @len(src) or src[p] != 40) {
+        return 0;
+    }
+    let nl = ia - pos;
+    let n = *(ctx + FE_CTX_FN_N);
+    var i: usize = 0;
+    while (i < n) {
+        if (*(ctx + FE_CTX_FN_L + i) == nl and str_eq_at(src, *(ctx + FE_CTX_FN_O + i), pos, nl)) {
+            let r = *(ctx + FE_CTX_FN_R + i);
+            if (r == usize_max() or *(ctx + FE_CTX_ENUMS + r) == 0) {
+                return 0; // 返回标量 / void：值在 eax，原路径
+            }
+            if (*(ctx + FE_CTX_FN_F + i) != 0) {
+                return 3; // 可失败枚举返回：错误 tag 走 edx，主语看不见
+            }
+            return 1;
+        }
+        i += 1;
+    }
+    return 2;
+}
+
 /// 语句块（递归）。
 fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
@@ -5409,10 +5473,71 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     continue;
                 }
             }
-            c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
-                cto, ctl, nc, ctx);
-            if (*err) {
-                return c;
+            // `return <枚举值>;`：返回类型是枚举（FE_CTX_RETE != 0）时，值必须以**打包字**
+            // （高 32 = 变体序号、低 32 = 载荷）交出。两种形态要在这里补齐：
+            //   * `return .variant;`（无载荷）：fe_expr 给的是 eax = 变体序号 → 再 `shl rax,32`
+            //     （载荷 = 0）。带载荷的 `.variant(x)` 在 fe_primary 里已经打包，不用补。
+            //   * `return 枚举变量;`：本地表示是 tag/payload 两槽（fe_expr 只读 tag）→ 直接打包。
+            // 不补的后果（历史缺陷）：调用方按打包字解读，把 tag/载荷读反 → `match` 静默选错分支。
+            var packv9 = false;
+            var evb9: usize = 0;
+            if (*(ctx + FE_CTX_RETE) != 0) {
+                var lp9 = *pos;
+                ce_skip_ws(src, &mut lp9);
+                if (ce_peek(src, lp9) == 46) {
+                    lp9 += 1;
+                    ce_skip_ws(src, &mut lp9);
+                    let va9 = sx_scan_ident(src, lp9);
+                    if (va9 > lp9) {
+                        var qv9 = va9;
+                        ce_skip_ws(src, &mut qv9);
+                        if (qv9 >= @len(src) or src[qv9] != 40) {
+                            packv9 = true;
+                        }
+                    }
+                } else {
+                    let io9 = lp9;
+                    let ia9 = sx_scan_ident(src, lp9);
+                    if (ia9 > io9) {
+                        let sy9 = fe_sym_find(so, sl, *ns, src, io9, ia9 - io9);
+                        // 只有"变量就是整个返回表达式"（后面紧跟 `;` 或块尾 `}`）才走这条捷径，
+                        // `return r + 1;` 之类仍交给 fe_expr（不为打包捷径吞掉后续 token）
+                        var qe9 = ia9;
+                        ce_skip_ws(src, &mut qe9);
+                        let ends9 = qe9 >= @len(src) or src[qe9] == 59 or src[qe9] == 125;
+                        if (ends9 and sy9 != usize_max() and *(ctx + FE_CTX_VKIND + sy9) ==
+                            FE_VK_ENUMV) {
+                            evb9 = *(ctx + FE_CTX_VBASE + sy9) + 1; // payload 槽
+                            * pos = ia9;
+                        }
+                    }
+                }
+            }
+            if (evb9 != 0) {
+                c = cg_ld_eax(code, c, evb9); // 载荷 → eax
+                c = cg_ld_ecx(code, c, evb9 - 1); // tag → ecx
+                * (code + c) = 0x48; // shl rcx,32（tag → 高 32 位）
+                * (code + (c + 1)) = 0xc1;
+                * (code + (c + 2)) = 0xe1;
+                * (code + (c + 3)) = 32;
+                c += 4;
+                * (code + c) = 0x48; // or rax,rcx → (tag << 32) | 载荷
+                * (code + (c + 1)) = 0x09;
+                * (code + (c + 2)) = 0xc8;
+                c += 3;
+            } else {
+                c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
+                    cs, cto, ctl, nc, ctx);
+                if (*err) {
+                    return c;
+                }
+                if (packv9) {
+                    *(code + c) = 0x48; // shl rax,32（无载荷变体：序号进高 32 位，载荷 = 0）
+                    * (code + (c + 1)) = 0xc1;
+                    * (code + (c + 2)) = 0xe0;
+                    * (code + (c + 3)) = 32;
+                    c += 4;
+                }
             }
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) == 59) {
@@ -5798,13 +5923,31 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             // 主语是 `catch |e|` 绑定的错误值（FE_VK_ERRV）时，模式名按错误 tag 名字空间解析
             var err_subj = false;
             if (sidx == usize_max()) {
+                // 主语是**调用结果**时必须区分返回形态：返回枚举的被调方把值按跨函数打包字
+                // （高 32 = 变体序号、低 32 = 载荷）放在 rax 里。若把它当 32 位标量存，tag 槽
+                // 里装的是**载荷**——`match cls(9) { .big(a) => { s = a; } … }` 于是全不匹配
+                // （静默算出 0，参考实现是 9）。这里整字存进临时槽并按"打包主语"比较 tag。
+                let sck = fe_subject_call_kind(ctx, src, *pos);
+                if (sck >= 2) {
+                    // 2 = 调用形状但被调方尚未登记（无从判断返回形态）、3 = 可失败枚举返回
+                    // （值在 rax、错误 tag 另走 edx，语句级 match 主语看不到错误通道）：
+                    // 都显式拒绝，绝不按标量猜（猜错就是静默错误变体）。
+                    *err = true;
+                    return c;
+                }
                 c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
                     cs, cto, ctl, nc, ctx);
                 if (*err) {
                     return c;
                 }
-                c = cg_st_eax(code, c, tslot); // mov [rbp-tmp],eax（tag）
-                c = cg_st_dword_imm(code, c, tslot + 1, 0); // mov dword [rbp-tmp+1],0（无载荷）
+                if (sck == 1) {
+                    packed_subj = true;
+                    c = cg_st_rax(code, c, tslot); // mov [rbp-tmp],rax（打包字整字存）
+                    c = cg_st_eax(code, c, tslot + 1); // 载荷 = 低 32 位（eax 仍是它）
+                } else {
+                    c = cg_st_eax(code, c, tslot); // mov [rbp-tmp],eax（tag）
+                    c = cg_st_dword_imm(code, c, tslot + 1, 0); // mov dword [rbp-tmp+1],0（无载荷）
+                }
             } else {
                 let svk = *(ctx + FE_CTX_VKIND + sidx);
                 let svb = *(ctx + FE_CTX_VBASE + sidx);
@@ -6134,8 +6277,21 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = aa6;
             ce_skip_ws(src, pos);
             let asym6 = fe_sym_find(so, sl, *ns, src, ao6, al6);
-            if (nl6 == 0 or asym6 == usize_max() or *(ctx + FE_CTX_ARR + asym6) == 0 or ce_peek(
-                src, *pos) != 123) {
+            var avk6: usize = usize_max();
+            var alen6: usize = 0;
+            var abase6: usize = 0;
+            var isl6 = false; // 遍历对象是切片（`[]T` 形参 / `let sl = a[0..]`）
+            if (asym6 != usize_max()) {
+                avk6 = *(ctx + FE_CTX_VKIND + asym6);
+                alen6 = *(ctx + FE_CTX_ARR + asym6);
+                abase6 = *(ctx + FE_CTX_VBASE + asym6);
+                isl6 = (avk6 == FE_VK_SLICE);
+            }
+            // 可遍历的形状只有两种：**定长数组变量**（ARR > 0，元素在编译期已知的帧槽里）
+            // 与**切片**（ptr + len 两槽：`[]T` 形参、`let sl = a[0..]` 的局部切片）——
+            // 后者长度是运行期值，循环条件按 len 槽比较。其它形状显式拒绝。
+            if (nl6 == 0 or asym6 == usize_max() or (alen6 == 0 and not isl6) or ce_peek(src, *pos)
+                != 123) {
                 *err = true;
                 return c;
             }
@@ -6145,17 +6301,27 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 * (ctx + FE_CTX_LBRKN + ld6) = 0;
                 * (ctx + FE_CTX_LDEPTH) = ld6 + 1;
             }
-            let alen6 = *(ctx + FE_CTX_ARR + asym6);
-            let abase6 = *(ctx + FE_CTX_VBASE + asym6);
-            // 元素类型：结构体数组的元素占 nfe6 个槽（循环变量按值拷 nfe6 个字段）
-            let avk6 = *(ctx + FE_CTX_VKIND + asym6);
+            // 元素类型：结构体元素占 nfe6 个槽（循环变量按值拷 nfe6 个字段）；evk6 = 循环变量
+            // 自己的 VKIND（结构体下标 / usize_max() = 标量）。切片的结构体元素类型记在
+            // FE_CTX_ELEM（+1，0 = 标量元素）。
             var nfe6: usize = 1;
-            if (avk6 == FE_VK_ENUMV) {
-                *err = true; // 枚举元素数组不支持
-                return c;
-            }
-            if (avk6 != usize_max()) {
-                nfe6 = *(ctx + FE_CTX_ST_NF + avk6);
+            var evk6: usize = avk6;
+            if (isl6) {
+                let el6 = *(ctx + FE_CTX_ELEM + asym6);
+                if (el6 > 0) {
+                    nfe6 = *(ctx + FE_CTX_ST_NF + (el6 - 1));
+                    evk6 = el6 - 1;
+                } else {
+                    evk6 = usize_max();
+                }
+            } else {
+                if (avk6 == FE_VK_ENUMV) {
+                    *err = true; // 枚举元素数组不支持
+                    return c;
+                }
+                if (avk6 != usize_max()) {
+                    nfe6 = *(ctx + FE_CTX_ST_NF + avk6);
+                }
             }
             // 分配：元素槽（绑定 NAME）+ 索引槽
             let elem6 = cg_slot_take(ctx, nfe6);
@@ -6172,7 +6338,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             let nidx6 = *ns;
             * (so + nidx6) = no6;
             * (sl + nidx6) = nl6;
-            * (ctx + FE_CTX_VKIND + nidx6) = avk6;
+            * (ctx + FE_CTX_VKIND + nidx6) = evk6;
             * (ctx + FE_CTX_VBASE + nidx6) = elem6;
             * (ctx + FE_CTX_ARR + nidx6) = 0;
             * ns += 1;
@@ -6180,17 +6346,25 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             // 索引 = 0
             c = cg_st_dword_imm(code, c, ind6, 0); // mov dword [rbp-idx],0
             let ltop6 = c;
-            // 载入索引 → eax，比较 len
+            // 载入索引 → eax，比较 len（定长数组 = 编译期常量；切片 = 运行期 len 槽）
             c = cg_ld_eax(code, c, ind6); // mov eax,[rbp-idx]
-            * (code + c) = 0x3d; // cmp eax, imm32
-            put32le(code, c + 1, alen6 as u32);
-            c += 5;
+            if (isl6) {
+                c = cg_ld_ecx(code, c, abase6 + 1); // mov ecx,[rbp-len]
+                * (code + c) = 0x39; // cmp eax, ecx
+                * (code + (c + 1)) = 0xc8;
+                c += 2;
+            } else {
+                *(code + c) = 0x3d; // cmp eax, imm32
+                put32le(code, c + 1, alen6 as u32);
+                c += 5;
+            }
             let jend6 = c;
             * (code + c) = 0x0f;
             * (code + (c + 1)) = 0x8d; // jge
             put32le(code, c + 2, 0);
             c += 6;
-            // 元素 = arr[索引]：rcx = -idx*元素槽数 ; rdx = &slot[abase] ; 逐字段拷进元素槽
+            // 元素 = ARR[索引]：rcx = -idx*元素槽数 ; rdx = &slot[abase]（数组）或 ptr 槽（切片）；
+            // 逐字段拷进元素槽
             c = cg_ld_eax(code, c, ind6); // mov eax,[rbp-idx]
             * (code + c) = 0x48; // movsxd rcx,eax
             * (code + (c + 1)) = 0x63;
@@ -6207,20 +6381,33 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * (code + (c + 1)) = 0xf7;
             * (code + (c + 2)) = 0xd9;
             c += 3;
-            c = cg_lea_rdx(code, c, abase6); // lea rdx,[rbp-8*(abase6+1)]
+            if (isl6) {
+                c = cg_fslot(code, c, 0x48, 0x8b, 2, abase6); // mov rdx,[rbp-ptr]
+            } else {
+                c = cg_lea_rdx(code, c, abase6); // lea rdx,[rbp-8*(abase6+1)]
+            }
             var fj6: usize = 0;
             while (fj6 < nfe6) {
-                if (fj6 > 0) {
-                    *(code + c) = 0x48; // lea rcx,[rcx-1]（下一个字段：向低地址走一格）
-                    * (code + (c + 1)) = 0x8d;
-                    * (code + (c + 2)) = 0x49;
-                    * (code + (c + 3)) = 0xff;
-                    c += 4;
+                if (isl6) {
+                    // mov eax,[rdx+rcx*8-8*字段号]（切片的元素按元素步长从 ptr 向低地址走）
+                    *(code + c) = 0x8b;
+                    * (code + (c + 1)) = 0x84;
+                    * (code + (c + 2)) = 0xca;
+                    put32le(code, c + 3, (0 - (fj6 * 8)) as u32);
+                    c += 7;
+                } else {
+                    if (fj6 > 0) {
+                        *(code + c) = 0x48; // lea rcx,[rcx-1]（下一个字段：向低地址走一格）
+                        * (code + (c + 1)) = 0x8d;
+                        * (code + (c + 2)) = 0x49;
+                        * (code + (c + 3)) = 0xff;
+                        c += 4;
+                    }
+                    * (code + c) = 0x8b; // mov eax,[rdx+rcx*8]
+                    * (code + (c + 1)) = 0x04;
+                    * (code + (c + 2)) = 0xca;
+                    c += 3;
                 }
-                * (code + c) = 0x8b; // mov eax,[rdx+rcx*8]
-                * (code + (c + 1)) = 0x04;
-                * (code + (c + 2)) = 0xca;
-                c += 3;
                 c = cg_st_eax(code, c, elem6 + fj6); // mov [rbp-elem],eax
                 fj6 += 1;
             }
@@ -8333,20 +8520,152 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
     return left;
 }
 
+/// 整数类型名 → 类型码（宽度 << 1 | 有符号位）：i8=17/u8=16、i16=33/u16=32、i32=65/u32=64、
+/// i64=129/u64=128、isize=129/usize=128。0 = **不是**后端支持的整数类型（含 `f32`/`f64`
+/// 等浮点类型）——调用方据此显式拒绝：浮点要求 IEEE 转换语义，本后端一个都没有，
+/// 绝不"按整数截断"糊过去。
+fn fe_ty_code(src: str, off: usize, len: usize) -> usize {
+    if (fe_ident_is(src, off, len, "i8")) {
+        return 17;
+    }
+    if (fe_ident_is(src, off, len, "u8")) {
+        return 16;
+    }
+    if (fe_ident_is(src, off, len, "i16")) {
+        return 33;
+    }
+    if (fe_ident_is(src, off, len, "u16")) {
+        return 32;
+    }
+    if (fe_ident_is(src, off, len, "i32")) {
+        return 65;
+    }
+    if (fe_ident_is(src, off, len, "u32")) {
+        return 64;
+    }
+    if (fe_ident_is(src, off, len, "i64")) {
+        return 129;
+    }
+    if (fe_ident_is(src, off, len, "u64")) {
+        return 128;
+    }
+    if (fe_ident_is(src, off, len, "isize")) {
+        return 129;
+    }
+    if (fe_ident_is(src, off, len, "usize")) {
+        return 128;
+    }
+    return 0;
+}
+
+/// 发一条 `as T` 的转换指令（值在 rax 里，结果也留在 rax）。
+/// 语义 = C 的整数转换：**截断**（取低 N 位）与**扩展**（按源的有符号性做符号/零扩展）。
+/// 后端标量按 32 位车道存储（槽读写 32 位、算术语义 32 位），所以：
+///   * 目标 64 位：源有符号 → `movsxd rax,eax`（符号扩展）；源无符号 → `mov eax,eax`（零扩展）；
+///     源本身已是 64 位 → 无指令。
+///   * 目标 32 位：`movsxd rax,eax`（有符号）/`mov eax,eax`（无符号）——截断 + 规范化高 32 位，
+///     供后续再扩展时使用。
+///   * 目标 16/8 位：`movsx`/`movzx` 从 ax/al 取（截断 + 按目标有符号性扩展）。
+/// `srck` = 当前值的已知类型码（0 = 未知，按 i32 有符号处理：字面量/变量/参数都是 i32 车道）。
+fn fe_emit_cast(code: *mut u8, c0: usize, dst: usize, srck: usize) -> usize {
+    let dw = dst >> 1;
+    let ds = dst & 1;
+    // 源类型未知（0）时按 i32 有符号处理：字面量 / 变量 / 参数都是 32 位车道上的值。
+    var sw: usize = 32;
+    var ss: usize = 1;
+    if (srck != 0) {
+        sw = srck >> 1;
+        ss = srck & 1;
+    }
+    var c = c0;
+    if (dw >= 64) {
+        if (sw >= 64) {
+            return c; // 已经是 64 位形态，转换无动作
+        }
+        if (ss != 0) {
+            *(code + c) = 0x48; // movsxd rax,eax（符号扩展 32 → 64）
+            * (code + (c + 1)) = 0x63;
+            * (code + (c + 2)) = 0xc0;
+            return c + 3;
+        }
+        * (code + c) = 0x89; // mov eax,eax（零扩展 32 → 64）
+        * (code + (c + 1)) = 0xc0;
+        return c + 2;
+    }
+    if (dw == 32) {
+        if (ds != 0) {
+            *(code + c) = 0x48; // movsxd rax,eax（截断到 32 位 + 符号规范化）
+            * (code + (c + 1)) = 0x63;
+            * (code + (c + 2)) = 0xc0;
+            return c + 3;
+        }
+        * (code + c) = 0x89; // mov eax,eax（截断到 32 位 + 零规范化）
+        * (code + (c + 1)) = 0xc0;
+        return c + 2;
+    }
+    * (code + c) = 0x48;
+    * (code + (c + 1)) = 0x0f;
+    if (dw == 16) {
+        // movsx rax,ax / movzx rax,ax
+        *(code + (c + 2)) = if (ds != 0) {
+            0xbf
+        } else {
+            0xb7
+        };
+        * (code + (c + 3)) = 0xc0;
+        return c + 4;
+    }
+    // movsx rax,al / movzx rax,al
+    * (code + (c + 2)) = if (ds != 0) {
+        0xbe
+    } else {
+        0xb6
+    };
+    * (code + (c + 3)) = 0xc0;
+    return c + 4;
+}
+
 fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
     ce_skip_ws(src, pos);
+    var c = c0;
     if (ce_peek(src, *pos) == 45) {
         *pos += 1;
-        var c = fe_unary(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
-            cs, cto, ctl, nc, ctx);
+        c = fe_unary(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+            cto, ctl, nc, ctx);
         * (code + c) = 0xf7;
         * (code + (c + 1)) = 0xd8;
-        return c + 2;
+        c += 2;
+    } else {
+        c = fe_primary(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+            cto, ctl, nc, ctx);
     }
-    return fe_primary(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
-        cto, ctl, nc, ctx);
+    if (*err) {
+        return c;
+    }
+    // `as T` 后缀链（`n as i64 as i32`）：链里每一步的"源类型"就是上一步的目标类型，
+    // 所以 `x as u8 as i64` 按 u8 → i64 做零扩展（C 语义），而不是回落到 i32 猜测。
+    var srck: usize = 0;
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        if (not fe_kw(src, *pos, "as")) {
+            break;
+        }
+        * pos += 2;
+        ce_skip_ws(src, pos);
+        let to = *pos;
+        * pos = sx_scan_ident(src, *pos);
+        let dl = *pos - to;
+        let dst = fe_ty_code(src, to, dl);
+        if (dl == 0 or dst == 0) {
+            *err = true; // 未知类型名 / 浮点类型 / 空类型：显式拒绝（不猜宽度、不编舍入）
+            return c;
+        }
+        c = fe_emit_cast(code, c, dst, srck);
+        srck = dst;
+    }
+    return c;
 }
 
 fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
