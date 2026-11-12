@@ -1,0 +1,25 @@
+module main;
+
+// 参考实现版：FizzBuzz 到 15（输出用 io.println）。
+import std.io;
+
+fn main() -> i32 {
+    var i: i32 = 1;
+    while (i <= 15) {
+        if (i % 15 == 0) {
+            io.println("FizzBuzz");
+        } else {
+            if (i % 3 == 0) {
+                io.println("Fizz");
+            } else {
+                if (i % 5 == 0) {
+                    io.println("Buzz");
+                } else {
+                    io.println("n");
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}

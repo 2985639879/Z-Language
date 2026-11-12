@@ -470,6 +470,24 @@ if [ -x "$TMP/zcalc" ]; then
     fi
 fi
 
+# 17) 阶段 D1-13：**同一算法两个编译器，stdout 逐字节相同**（目前最强的交叉验证形式）
+if [ -x "$TMP/zcalc" ]; then
+    FB_Z='fn main() -> i32 { let i = 1; while (i <= 15) { if (i % 15 == 0) { write_str("FizzBuzz\n"); } else { if (i % 3 == 0) { write_str("Fizz\n"); } else { if (i % 5 == 0) { write_str("Buzz\n"); } else { write_str("n\n"); } } } i = i + 1; } return 0; }'
+    if "$Z" build tests/selfhost/progs/fizzbuzz_out.z -o "$TMP/ref-fb" >/dev/null 2>&1 &&
+       "$TMP/zcalc" "$TMP/z-fb" "$FB_Z" >/dev/null 2>&1; then
+        chmod +x "$TMP/z-fb" 2>/dev/null || true
+        "$TMP/ref-fb" >"$TMP/fb_ref.txt" 2>/dev/null
+        "$TMP/z-fb" >"$TMP/fb_z.txt" 2>/dev/null
+        if cmp -s "$TMP/fb_ref.txt" "$TMP/fb_z.txt" && [ -s "$TMP/fb_z.txt" ]; then
+            ok "FizzBuzz: reference and Z-backend binaries print identical stdout ($(wc -l <"$TMP/fb_z.txt") lines)"
+        else
+            bad "FizzBuzz stdout mismatch" "diff: $(diff "$TMP/fb_ref.txt" "$TMP/fb_z.txt" | head -4)"
+        fi
+    else
+        bad "FizzBuzz build" "one of the compilers failed"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

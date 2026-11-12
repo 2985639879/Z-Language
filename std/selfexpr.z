@@ -3476,6 +3476,36 @@ fn fe_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, 
             left += 3;
             continue;
         }
+        if (ch == 61) {
+            // `==`（0/1 结果）：cmp ecx,eax + sete al + movzx eax,al
+            *pos += 1;
+            if (ce_peek(src, *pos) == 61) {
+                *pos += 1;
+            }
+            * (code + left) = 0x50;
+            left += 1;
+            let right = fe_mul(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                f_np, nf, cs, cto, ctl, nc);
+            if (*err) {
+                return right;
+            }
+            left = right;
+            * (code + left) = 0x59;
+            left += 1;
+            * (code + left) = 0x39;
+            * (code + (left + 1)) = 0xc1; // cmp ecx, eax
+            left += 2;
+            * (code + left) = 0x0f;
+            * (code + (left + 1)) = 0x94; // sete al
+            * (code + (left + 2)) = 0xc0;
+            left += 3;
+            * (code + left) = 0x0f;
+            * (code + (left + 1)) = 0xb6; // movzx eax, al
+            * (code + (left + 2)) = 0xc0;
+            left += 3;
+            continue;
+        }
+
         break;
     }
     return left;
