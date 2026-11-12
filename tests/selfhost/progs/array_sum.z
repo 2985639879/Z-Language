@@ -1,0 +1,13 @@
+module main;
+
+// 参考实现版：数组遍历求和（1+2+3+4+5 = 15），用于与 Z 后端的数组后端能力交叉验证。
+fn main() -> i32 {
+    let xs = [5]i32{ 1, 2, 3, 4, 5 };
+    var i: usize = 0;
+    var s: i32 = 0;
+    while (i < @len(xs)) {
+        s = s + xs[i];
+        i = i + 1;
+    }
+    return s;
+}

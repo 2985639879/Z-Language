@@ -3225,7 +3225,8 @@ const FE_CTX_FN_O: usize = 192;
 const FE_CTX_FN_L: usize = 200;
 const FE_CTX_FN_R: usize = 208;
 const FE_CTX_FN_N: usize = 216;
-const FE_CTX_SIZE: usize = 224;
+const FE_CTX_ARR: usize = 224;
+const FE_CTX_SIZE: usize = 256;
 const FE_MAX_STRUCTS: usize = 8;
 const FE_MAX_FIELDS: usize = 8;
 
@@ -3376,8 +3377,40 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [224]usize {
-    return [224]usize{
+fn fe_ctx_zero() -> [256]usize {
+    return [256]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -4054,6 +4087,156 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             }
             * pos = save;
         }
+        // let NAME = [N]T{ e0, e1, ... } ;  （数组字面量）
+        if (kw_at(src, *pos, "let")) {
+            let save4 = *pos;
+            * pos += 3;
+            ce_skip_ws(src, pos);
+            let vo4 = *pos;
+            * pos = sx_scan_ident(src, *pos);
+            let vl4 = *pos - vo4;
+            ce_skip_ws(src, pos);
+            if (vl4 > 0 and ce_peek(src, *pos) == 61) {
+                *pos += 1;
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 91) {
+                    *pos += 1;
+                    ce_skip_ws(src, pos);
+                    var n4: usize = 0;
+                    var got_n = false;
+                    while (*pos < @len(src) and ce_peek(src, *pos) >= 48 and ce_peek(src, *pos)
+                        <= 57) {
+                        n4 = (n4 * 10) + ((ce_peek(src, *pos) - 48) as usize);
+                        got_n = true;
+                        * pos += 1;
+                    }
+                    ce_skip_ws(src, pos);
+                    if (got_n and ce_peek(src, *pos) == 93) {
+                        *pos += 1;
+                        // 跳过元素类型
+                        ce_skip_ws(src, pos);
+                        * pos = sx_scan_ident(src, *pos);
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) == 123 and n4 > 0 and n4 <= 16) {
+                            *pos += 1;
+                            let base4 = *(ctx + FE_CTX_SLOT);
+                            * (ctx + FE_CTX_SLOT) = base4 + n4;
+                            if (*ns >= FE_MAX_SYMS) {
+                                *err = true;
+                                return c;
+                            }
+                            let idx4 = *ns;
+                            * (so + idx4) = vo4;
+                            * (sl + idx4) = vl4;
+                            * (ctx + FE_CTX_VKIND + idx4) = usize_max();
+                            * (ctx + FE_CTX_VBASE + idx4) = base4;
+                            * (ctx + FE_CTX_ARR + idx4) = n4;
+                            * ns += 1;
+                            var k4: usize = 0;
+                            while (not *err) {
+                                ce_skip_ws(src, pos);
+                                if (ce_peek(src, *pos) == 125) {
+                                    *pos += 1;
+                                    break;
+                                }
+                                c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len,
+                                    f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                if (*err) {
+                                    return c;
+                                }
+                                c = cg_store_slot(code, c, base4 + k4);
+                                k4 += 1;
+                                ce_skip_ws(src, pos);
+                                if (ce_peek(src, *pos) == 44) {
+                                    *pos += 1;
+                                }
+                            }
+                            ce_skip_ws(src, pos);
+                            if (ce_peek(src, *pos) == 59) {
+                                *pos += 1;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            * pos = save4;
+        }
+        // NAME[<idx>] = <expr> ;  （数组元素赋值）
+        if (not kw_at(src, *pos, "let")) {
+            let save5 = *pos;
+            let vo5 = *pos;
+            * pos = sx_scan_ident(src, *pos);
+            let vl5 = *pos - vo5;
+            ce_skip_ws(src, pos);
+            if (vl5 > 0 and ce_peek(src, *pos) == 91) {
+                let sym5 = fe_sym_find(so, sl, *ns, src, vo5, vl5);
+                if (sym5 != usize_max() and *(ctx + FE_CTX_ARR + sym5) > 0) {
+                    *pos += 1;
+                    // 值先算，压栈保存
+                    let c_save = c;
+                    // 先跳过索引求值位置：先求索引再求值会破坏顺序，这里采用"值优先"：
+                    // 索引表达式不含副作用（纯算术/变量），因此先求值的顺序可接受。
+                    var ipos = *pos;
+                    // 求索引
+                    c = fe_expr(code, c, src, &mut ipos, err, so, sl, ns, f_off, f_len, f_start,
+                        f_np, nf, cs, cto, ctl, nc, ctx);
+                    if (*err) {
+                        *pos = save5;
+                    } else {
+                        ce_skip_ws(src, &mut ipos);
+                        if (ce_peek(src, ipos) == 93) {
+                            ipos += 1;
+                            ce_skip_ws(src, &mut ipos);
+                            if (ce_peek(src, ipos) == 61) {
+                                ipos += 1;
+                                // 索引 → rcx（取负）
+                                * (code + c) = 0x48; // movsxd rcx,eax
+                                * (code + (c + 1)) = 0x63;
+                                * (code + (c + 2)) = 0xc8;
+                                c += 3;
+                                * (code + c) = 0x50; // push rax（占位无用，保持对齐简单）
+                                c += 1;
+                                * (code + c) = 0x48; // neg rcx
+                                * (code + (c + 1)) = 0xf7;
+                                * (code + (c + 2)) = 0xd9;
+                                c += 3;
+                                // lea rdx,[rbp-8*(base+1)]
+                                let bdisp = 0 - (((*(ctx + FE_CTX_VBASE + sym5)) + 1) * 8);
+                                * (code + c) = 0x48;
+                                * (code + (c + 1)) = 0x8d;
+                                * (code + (c + 2)) = 0x95;
+                                put32le(code, c + 3, bdisp as u32);
+                                c += 7;
+                                * (code + c) = 0x58; // pop rax（与上面的 push 配对，丢弃）
+                                c += 1;
+                                // 求值 → eax
+                                c = fe_expr(code, c, src, &mut ipos, err, so, sl, ns, f_off,
+                                    f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                if (*err) {
+                                    return c;
+                                }
+                                // mov [rdx+rcx*8], eax
+                                * (code + c) = 0x89;
+                                * (code + (c + 1)) = 0x04;
+                                * (code + (c + 2)) = 0xca;
+                                c += 3;
+                                * pos = ipos;
+                                ce_skip_ws(src, pos);
+                                if (ce_peek(src, *pos) == 59) {
+                                    *pos += 1;
+                                }
+                                continue;
+                            }
+                        }
+                        // 不是赋值：回退（数组读由 fe_primary 处理）
+                        c = c_save;
+                        * pos = save5;
+                    }
+                }
+            }
+            * pos = save5;
+        }
         // let NAME = FN ( ... ) ;  （函数返回结构体：调用方提供 sret 空间）
         if (kw_at(src, *pos, "let")) {
             let save3 = *pos;
@@ -4519,6 +4702,40 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         var pk2 = *pos;
         while (pk2 < @len(src) and (src[pk2] == 32 or src[pk2] == 9 or is_line_end(src[pk2]))) {
             pk2 += 1;
+        }
+        // 数组下标读取 `NAME[<idx>]`
+        let arrlen = *(ctx + FE_CTX_ARR + sym);
+        if (arrlen > 0 and pk2 < @len(src) and src[pk2] == 91) {
+            *pos = pk2 + 1;
+            var c2 = fe_expr(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                nf, cs, cto, ctl, nc, ctx);
+            if (*err) {
+                return c2;
+            }
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 93) {
+                *pos += 1;
+            }
+            // movsxd rcx,eax ; neg rcx ; lea rdx,[rbp-disp] ; mov eax,[rdx+rcx*8]
+            * (code + c2) = 0x48;
+            * (code + (c2 + 1)) = 0x63;
+            * (code + (c2 + 2)) = 0xc8;
+            c2 += 3;
+            * (code + c2) = 0x48;
+            * (code + (c2 + 1)) = 0xf7;
+            * (code + (c2 + 2)) = 0xd9;
+            c2 += 3;
+            let bd = 0 - ((slot + 1) * 8);
+            * (code + c2) = 0x48;
+            * (code + (c2 + 1)) = 0x8d;
+            * (code + (c2 + 2)) = 0x95;
+            put32le(code, c2 + 3, bd as u32);
+            c2 += 7;
+            * (code + c2) = 0x8b;
+            * (code + (c2 + 1)) = 0x04;
+            * (code + (c2 + 2)) = 0xca;
+            c2 += 3;
+            return c2;
         }
         if (pk2 < @len(src) and src[pk2] == 46) {
             let vkind = *(ctx + FE_CTX_VKIND + sym);
