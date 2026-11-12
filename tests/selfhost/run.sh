@@ -381,6 +381,8 @@ let x = 3; let r = 0; if (x > 5) { r = 1; } else { r = 9; } return r;|9
 let i = 0; let s = 0; while (i < 3) { let j = 0; while (j < 2) { s = s + 1; j = j + 1; } i = i + 1; } return s;|6
 let i = 0; let s = 0; while (i < 6) { if (i > 3) { s = s + 10; } else { s = s + 1; } i = i + 1; } return s;|24
 let n = 10; let s = 0; while (n > 0) { if (n > 5) { s = s + 2; } else { s = s + 3; } n = n - 1; } return s;|25
+struct S { a: i32 } let x = 5; return x;|5
+struct P { a: i32  b: i32 } let t = 7; while (t > 0) { t = t - 1; } return t;|0
 FLOWS
     if [ -z "$wfail" ]; then
         ok "control flow (while/assignment/comparison): $wcount programs evaluate correctly"

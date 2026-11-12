@@ -186,6 +186,7 @@ pub fn compile_prog_exit(out_path: str, src: str) -> usize {
     var n: usize = 0;
     var pos: usize = 0;
     var err: bool = false;
+    skip_struct_decls(src, &mut pos);
     var var_off = ce_zero_usize(); // 变量名字符串偏移
     var var_len = ce_zero_usize();
     var var_slot = ce_zero_usize();
@@ -550,6 +551,7 @@ pub fn compile_flow_exit(out_path: str, src: str) -> usize {
     var nvars: usize = 0;
     var pos: usize = 0;
     var err: bool = false;
+    skip_struct_decls(src, &mut pos);
     var code_raw = @alloc(65536) catch |e| {
         return 0;
     };
@@ -1182,6 +1184,34 @@ fn cf_expr(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs: *m
 fn cg_node2(code: *mut u8, c0: usize, kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs: *mut usize,
     node: usize) -> usize {
     return cg_node(code, c0, kinds, vals, lhs, rhs, node);
+}
+
+/// D1-8 步骤 1：跳过前导 `struct Name { ... }` 声明（字段暂不支持，但声明本身不应阻断编译）。
+fn skip_struct_decls(src: str, pos: *mut usize) -> void {
+    while (true) {
+        ce_skip_ws(src, pos);
+        if (not kw_at(src, *pos, "struct")) {
+            return;
+        }
+        * pos += 6;
+        while (*pos < @len(src) and ce_peek(src, *pos) != 123) {
+            *pos += 1;
+        }
+        if (*pos >= @len(src)) {
+            return;
+        }
+        * pos += 1;
+        var d: usize = 1;
+        while (*pos < @len(src) and d > 0) {
+            let ch = ce_peek(src, *pos);
+            if (ch == 123) {
+                d += 1;
+            } else if (ch == 125) {
+                d -= 1;
+            }
+            * pos += 1;
+        }
+    }
 }
 
 fn ce_zero_usize() -> [256]usize {
