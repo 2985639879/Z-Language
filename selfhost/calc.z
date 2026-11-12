@@ -17,9 +17,11 @@ fn main() -> i32 {
     let out = process.proc_arg(1);
     var src = process.proc_arg(2);
     // `@<path>` → 从文件读源码（供 `z build --cc=self` 调用）
+    // 路径同时交给后端：跨文件 `import` 要靠它向上找 `z.pkg`（参考实现的解析规则）。
+    var src_path = "";
     if (@len(src) > 1 and src[0] == 64) {
-        let path = src[1..];
-        src = fs.fs_read_file(path) catch |e| {
+        src_path = src[1..];
+        src = fs.fs_read_file(src_path) catch |e| {
             io.eprintln("calc: cannot read source file");
             return 2;
         };
@@ -80,15 +82,16 @@ fn main() -> i32 {
     // 输出路径以 `.exe` 结尾 → PE（Windows）模式
     var is_pe = false;
     if (@len(out) >= 4) {
-        if (out[@len(out) - 4] == 46 and out[@len(out) - 3] == 101 and out[@len(out) - 2] == 120 and
-            out[@len(out) - 1] == 101) {
+        if (out[@len(out) - 4] == 46 and out[@len(out) - 3] == 101 and out[@len(out) - 2] == 120
+            and out[@len(out) - 1] == 101) {
             is_pe = true;
         }
     }
     if (is_pe) {
         n = selfexpr.compile_pe_exit(out, src);
     } else if (has_fn) {
-        n = selfexpr.compile_fn_exit(out, src);
+        // 函数模式走**带 import 支持**的入口：先解析 `import` 并合并被导入模块，再编译。
+        n = selfexpr.compile_fn_imports_exit(out, src, src_path);
     }
     if (n == 0 and has_struct) {
         n = selfexpr.compile_struct_exit(out, src);

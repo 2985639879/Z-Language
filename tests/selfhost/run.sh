@@ -1168,6 +1168,321 @@ else
     bad "z lex --lexer=self gate" "$TMP/zlex missing (step 1 failed)"
 fi
 
+# 40) RFC-0089 M1 收尾：四个**曾经不一致**的词法细节，现在必须与 Zig 词法器逐字节一致。
+#
+#     (a) 字符串转义**合法性校验**：`\q` / `\x4` 各算一条 E0103，且错误恢复位置决定后续
+#         token 的 offset/col（镜像 lexer.zig:97-194 `decodeEscape` + 386-416 `scanString`）；
+#     (b) 码点超范围 `\u{110000}` → 一条 E0103（镜像 lexer.zig:175-179：> 0x10FFFF 或落代理区）；
+#     (c) 文件首 BOM（U+FEFF）→ 一条 E0101，并且要复现参考实现 `scanNonAscii` 的"过度前进"
+#         （lexer.zig:551-567 先算码点字节数 n，再执行 n 次 bump，于是 `module` 只剩 `dule`、
+#         首 token 的 offset=5 col=4）——这是 oracle 的可观测行为，必须照抄；
+#     (d) 非 ASCII 标识符 `let 中 = 1;` → 一条 E0101，且列宽按**码点**推进（lexer.zig:264-281
+#         `bump`：3 字节的中文只让 col +1），后续 `1` 的 col 必须是 9 而不是 11。
+#
+#     每个探针断言三件事：① `--lexer=self --tokens` 与 Zig 词法器逐字节相同；
+#     ② 统计模式（`toks=` + `errors=`）逐字节相同；③ 关键期望被**钉住**（errors 条数、
+#     首个 token 的 line/col/offset）——只比"两边一致"是不够的：两边一起退化也会一致。
+#     探针源码用 heredoc/printf 就地生成（与本脚本其它段落同风格），不依赖仓库里的固定文件。
+if [ -x "$TMP/zlex" ]; then
+    LP="$TMP/lexprobes"
+    mkdir -p "$LP"
+    cat > "$LP/esc.z" <<'ZEOF'
+let s = "\q\x4";
+ZEOF
+    cat > "$LP/cp.z" <<'ZEOF'
+let s = "\u{110000}";
+ZEOF
+    printf '\357\273\277module main;\nlet x = 1;\n' > "$LP/bom.z"
+    cat > "$LP/nonascii.z" <<'ZEOF'
+let 中 = 1;
+ZEOF
+    cat > "$LP/escok.z" <<'ZEOF'
+module main;
+fn f() -> i32 { let s = "\u{4e2d}\u{1F600}\x41\t\n\\\"\0"; let c = '\x41'; return 0; }
+ZEOF
+    # $1=探针名 $2=--tokens 期望行（含 errors=）$3=必须出现的 token 行 $4=统计模式期望行
+    lp_probe() {
+        lp_name="$1"; lp_want_tok="$2"; lp_want_one="$3"; lp_want_st="$4"
+        lp_f="$LP/$lp_name.z"
+        "$Z" lex --tokens "$lp_f" > "$LP/r_tok.txt" 2>&1
+        env Z_SELF_LEXER="$TMP/zlex" "$Z" lex --lexer=self --tokens "$lp_f" > "$LP/z_tok.txt" 2>&1
+        "$Z" lex "$lp_f" > "$LP/r_st.txt" 2>&1
+        env Z_SELF_LEXER="$TMP/zlex" "$Z" lex --lexer=self "$lp_f" > "$LP/z_st.txt" 2>&1
+        if ! cmp -s "$LP/r_tok.txt" "$LP/z_tok.txt"; then
+            bad "lex probe $lp_name (--tokens parity)" "$(diff "$LP/r_tok.txt" "$LP/z_tok.txt" | head -10)"
+            return 1
+        fi
+        if ! cmp -s "$LP/r_st.txt" "$LP/z_st.txt"; then
+            bad "lex probe $lp_name (statistics parity)" "$(diff "$LP/r_st.txt" "$LP/z_st.txt" | head -10)"
+            return 1
+        fi
+        if ! grep -qF "$lp_want_tok" "$LP/r_tok.txt"; then
+            bad "lex probe $lp_name (pinned tokens)" "missing '$lp_want_tok' in: $(head -2 "$LP/r_tok.txt")"
+            return 1
+        fi
+        if ! grep -qF "$lp_want_one" "$LP/r_tok.txt"; then
+            bad "lex probe $lp_name (pinned token position)" "missing '$lp_want_one' in: $(head -4 "$LP/r_tok.txt")"
+            return 1
+        fi
+        if ! grep -qF "$lp_want_st" "$LP/r_st.txt"; then
+            bad "lex probe $lp_name (pinned statistics)" "missing '$lp_want_st' in: $(head -2 "$LP/r_st.txt")"
+            return 1
+        fi
+        ok "lex probe $lp_name: --lexer=self == Zig lexer, pinned ($lp_want_st)"
+        return 0
+    }
+    lp_probe esc     "tokens=6 errors=2"  "string_lit 1 9 8 7"     "esc.z toks=5 errors=2"
+    lp_probe cp      "tokens=6 errors=1"  "string_lit 1 9 8 12"    "cp.z toks=5 errors=1"
+    lp_probe bom     "tokens=10 errors=1" "ident 1 4 5 4"          "bom.z toks=8 errors=1"
+    lp_probe nonascii "tokens=4 errors=1" "int_lit 1 9 10 1"       "nonascii.z toks=3 errors=1"
+    lp_probe escok   "tokens=26 errors=0" "string_lit 2 25 37 33"  "escok.z toks=24 errors=0"
+else
+    bad "z lex lexical-edge gate" "$TMP/zlex missing (step 1 failed)"
+fi
+
+# 41) RFC-0089 M6 第一堵墙的第一步：`z build --cc=self` 的**跨文件 `import`**（第一切片）。
+#
+#     参考实现（`z build`，pipeline.zig:403 `dependencyImportPath`）对非 `std.*` 的 import
+#     只认**清单里的路径依赖**：从输入文件的目录向上找最近的 `z.pkg`，`import <name>;` →
+#     `<dep>/src/main.z`，没有则 `<dep>/src/<name>.z`（`z.lock` 必须新鲜）。Z 后端
+#     （std/selfexpr.z 的 `fe_merge_imports`）镜像同一套规则：解析 → 读模块文件 → 校验
+#     "只有 `pub fn` + 标量形参/标量返回" → 把模块源码并进主源码再走既有函数表/回填。
+#
+#     判据：① 两文件程序（triple/off）退出码**与参考实现相同**（22）；
+#           ② 三函数 helper（base 调 scale）也一致（12）；
+#           ③ 越界形态**显式失败且不出二进制**：结构体返回 / 切片形参 / 非 `pub` / 缺模块文件；
+#           ④ 后端用**本树现场构建**的 $TMP/zself（不是 zig-out/bin/zself），
+#              所以门禁跑的是当前工作区的 selfexpr.z/calc.z。
+if "$Z" build selfhost/calc.z -o "$TMP/zself" >"$TMP/zself.log" 2>&1; then
+    IP="$TMP/importproj"
+    ip_mkproj() {
+        ip_d="$1"
+        rm -rf "$ip_d"
+        mkdir -p "$ip_d/app/src" "$ip_d/helper/src"
+        cat > "$ip_d/app/z.pkg" <<'ZEOF'
+[package]
+name = "app"
+version = "0.1.0"
+edition = "z2026"
+description = "two-file cc=self gate"
+license = "MIT"
+
+[dependencies]
+helper = { path = "../helper", version = "^0.1.0" }
+ZEOF
+        cat > "$ip_d/helper/z.pkg" <<'ZEOF'
+[package]
+name = "helper"
+version = "0.1.0"
+edition = "z2026"
+description = "helper module"
+license = "MIT"
+ZEOF
+    }
+    # 参考实现：`z build`（前端 loader + zig cc）
+    ip_ref() {
+        ( cd "$1/app" && "$Z" build src/main.z -o "$1/r.bin" >/dev/null 2>&1 ) || return 1
+        "$1/r.bin" >/dev/null 2>&1
+        echo $?
+    }
+    # Z 后端：`z build --cc=self`（PATH 里没有 zig，也没有 C 生成）
+    ip_self() {
+        ( cd "$1/app" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self src/main.z -o "$1/s.bin" >/dev/null 2>&1 ) || return 1
+        chmod +x "$1/s.bin" 2>/dev/null || true
+        "$1/s.bin" >/dev/null 2>&1
+        echo $?
+    }
+    # 越界形态：必须**编译失败且不产出二进制**
+    ip_expect_fail() {
+        ip_n="$1"; ip_d="$2"
+        rm -f "$ip_d/s.bin"
+        if ( cd "$ip_d/app" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self src/main.z -o "$ip_d/s.bin" >"$ip_d/err.txt" 2>&1 ); then
+            ip_why="build unexpectedly succeeded"
+        elif [ -e "$ip_d/s.bin" ]; then
+            ip_why="binary was produced anyway"
+        else
+            ip_ok=1
+            for ip_pat in $ip_need; do
+                grep -qF "$ip_pat" "$ip_d/err.txt" || { ip_ok=0; ip_why="missing diagnostic '$ip_pat'"; }
+            done
+            if [ "$ip_ok" = "1" ]; then
+                return 0
+            fi
+        fi
+        ip_badmsg="$ip_badmsg; $ip_n: $ip_why"
+        return 1
+    }
+    ip_badmsg=""
+    ip_fail=0
+
+    # (a) 两文件：helper 的 triple/off，main 求和 → 22
+    ip_mkproj "$IP"
+    cat > "$IP/helper/src/helper.z" <<'ZEOF'
+module helper;
+
+pub fn triple(x: i32) -> i32 {
+    return x * 3;
+}
+
+pub fn off() -> i32 {
+    return 7;
+}
+ZEOF
+    cat > "$IP/app/src/main.z" <<'ZEOF'
+module main;
+
+import helper;
+
+fn main() -> i32 {
+    return triple(5) + off();
+}
+ZEOF
+    ( cd "$IP/app" && "$Z" pkg update >/dev/null 2>&1 )
+    ip_r=$(ip_ref "$IP"); ip_s=$(ip_self "$IP")
+    if [ "$ip_r" = "22" ] && [ "$ip_s" = "22" ]; then
+        ok "z build --cc=self: two-file import (z.pkg path dependency) exits 22, same as the reference"
+    else
+        ip_fail=1; ip_badmsg="$ip_badmsg; two-file: ref=$ip_r self=$ip_s"
+    fi
+
+    # (b) 三函数 helper，其中 base() 调 scale() → 12
+    IP2="$TMP/importproj2"
+    ip_mkproj "$IP2"
+    cat > "$IP2/helper/src/helper.z" <<'ZEOF'
+module helper;
+
+pub fn scale(x: i32) -> i32 {
+    return x * 3;
+}
+
+pub fn base() -> i32 {
+    return scale(2) + 1;
+}
+
+pub fn total(x: i32) -> i32 {
+    return base() + x;
+}
+ZEOF
+    cat > "$IP2/app/src/main.z" <<'ZEOF'
+module main;
+
+import helper;
+
+fn main() -> i32 {
+    return total(5);
+}
+ZEOF
+    ( cd "$IP2/app" && "$Z" pkg update >/dev/null 2>&1 )
+    ip_r2=$(ip_ref "$IP2"); ip_s2=$(ip_self "$IP2")
+    if [ "$ip_r2" = "12" ] && [ "$ip_s2" = "12" ]; then
+        ok "z build --cc=self: three-function helper with an intra-module call exits 12, same as the reference"
+    else
+        ip_fail=1; ip_badmsg="$ip_badmsg; three-fn: ref=$ip_r2 self=$ip_s2"
+    fi
+
+    # (c) 结构体返回的 helper：显式拒绝（参考实现能编，这里越界）
+    IP3="$TMP/importproj3"
+    ip_mkproj "$IP3"
+    cat > "$IP3/helper/src/helper.z" <<'ZEOF'
+module helper;
+
+pub struct P {
+    x: i32
+    y: i32
+}
+
+pub fn mk(a: i32) -> P {
+    return P{ x: a, y: a + 1 };
+}
+ZEOF
+    cat > "$IP3/app/src/main.z" <<'ZEOF'
+module main;
+
+import helper;
+
+fn main() -> i32 {
+    let p = mk(3);
+    return p.x + p.y;
+}
+ZEOF
+    ( cd "$IP3/app" && "$Z" pkg update >/dev/null 2>&1 )
+    ip_need="E0901"
+    ip_expect_fail "struct-returning helper" "$IP3" || ip_fail=1
+
+    # (d) 切片形参的 helper：显式拒绝
+    IP4="$TMP/importproj4"
+    ip_mkproj "$IP4"
+    cat > "$IP4/helper/src/helper.z" <<'ZEOF'
+module helper;
+
+pub fn sum2(xs: []i32) -> i32 {
+    return xs[0] + xs[1];
+}
+ZEOF
+    cat > "$IP4/app/src/main.z" <<'ZEOF'
+module main;
+
+import helper;
+
+fn main() -> i32 {
+    let xs = [2]i32{ 4, 5 };
+    return sum2(xs[0..]);
+}
+ZEOF
+    ( cd "$IP4/app" && "$Z" pkg update >/dev/null 2>&1 )
+    ip_need="E0901"
+    ip_expect_fail "helper with a slice parameter" "$IP4" || ip_fail=1
+
+    # (e) 非 `pub` 的函数：显式拒绝
+    IP5="$TMP/importproj5"
+    ip_mkproj "$IP5"
+    cat > "$IP5/helper/src/helper.z" <<'ZEOF'
+module helper;
+
+fn triple(x: i32) -> i32 {
+    return x * 3;
+}
+ZEOF
+    cat > "$IP5/app/src/main.z" <<'ZEOF'
+module main;
+
+import helper;
+
+fn main() -> i32 {
+    return triple(5);
+}
+ZEOF
+    ( cd "$IP5/app" && "$Z" pkg update >/dev/null 2>&1 )
+    ip_need="not \`pub\`"
+    ip_expect_fail "non-pub imported function" "$IP5" || ip_fail=1
+
+    # (f) 清单声明了依赖但模块文件不存在：显式拒绝
+    IP6="$TMP/importproj6"
+    ip_mkproj "$IP6"
+    cat > "$IP6/app/src/main.z" <<'ZEOF'
+module main;
+
+import helper;
+
+fn main() -> i32 {
+    return 22;
+}
+ZEOF
+    ( cd "$IP6/app" && "$Z" pkg update >/dev/null 2>&1 )
+    ip_need="E0105"
+    ip_expect_fail "missing module file" "$IP6" || ip_fail=1
+
+    if [ "$ip_fail" = "0" ]; then
+        ok "z build --cc=self: import refusals are explicit (struct return / slice param / non-pub / missing file, no binary)"
+    else
+        bad "z build --cc=self import refusals" "$ip_badmsg"
+    fi
+else
+    bad "z build --cc=self import gate" "$(tail -6 "$TMP/zself.log")"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

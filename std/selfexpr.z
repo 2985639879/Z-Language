@@ -7,6 +7,9 @@
 //!
 //! 边界（如实）：只有整数常量表达式；没有变量、函数、控制流、类型。
 
+import std.fs;
+import std.io;
+import std.obs_rt;
 import std.selfelf;
 import std.selfpe;
 
@@ -2766,7 +2769,7 @@ fn sx_primary(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs:
 //   限制（如实）：参数/局部/返回值只有 i32，无递归深度保护，无指针/字符串/结构体。
 // ---------------------------------------------------------------------------
 
-const FE_MAX_FNS: usize = 8;
+const FE_MAX_FNS: usize = 16;
 const FE_MAX_CALLS: usize = 64;
 /// 每个函数的符号（形参 + 局部变量名）上限。这是**符号表**容量，与槽寻址无关：
 /// 槽寻址已全部改成 disp32（见 FE_MAX_SLOTS = 240 = 240 个槽），所以"占多少槽"
@@ -2790,10 +2793,10 @@ pub fn compile_fn_exit(out_path: str, src: str) -> usize {
 
 fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
     // 函数表：名字 off/len、代码起点、参数个数；调用点：位置 + 目标名
-    var f_off = fe8();
-    var f_len = fe8();
-    var f_start = fe8();
-    var f_nparams = fe8();
+    var f_off = fe16();
+    var f_len = fe16();
+    var f_start = fe16();
+    var f_nparams = fe16();
     var nf: usize = 0;
     var call_site = fe64();
     var call_to_off = fe64();
@@ -2887,9 +2890,44 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
     // 2) 逐个函数（从头开始；循环内会跳过 struct 声明）
     pos = 0;
     while (not err) {
-        ce_skip_ws(src, &mut pos);
+        // 顶层声明之间跳过注释（`fe_skip_trivia` 只在这里用；语句/表达式仍走 ce_skip_ws）
+        fe_skip_trivia(src, &mut pos);
         if (pos >= @len(src)) {
             break;
+        }
+        // `#![unsafe]` / `#[attr]`：整行属性 `#![unsafe]` 不产生代码
+        if (ce_peek(src, pos) == 35) {
+            while (pos < @len(src) and not is_line_end(src[pos])) {
+                pos += 1;
+            }
+            continue;
+        }
+        // `module <name>;`：模块名由 `import` 决定（参考实现同此：模块文件里的 `module` 行可省略），
+        // 这里只跳过 —— 源码合并后每个文件都可能带一行。
+        if (kw_at(src, pos, "module")) {
+            while (pos < @len(src) and ce_peek(src, pos) != 59) {
+                pos += 1;
+            }
+            if (pos < @len(src)) {
+                pos += 1;
+            }
+            continue;
+        }
+        // `import …;`：跨文件解析已由 `fe_merge_imports` 完成（导入的源码已拼在本源码前面），
+        // 这里只跳过声明本身。
+        if (kw_at(src, pos, "import")) {
+            while (pos < @len(src) and ce_peek(src, pos) != 59) {
+                pos += 1;
+            }
+            if (pos < @len(src)) {
+                pos += 1;
+            }
+            continue;
+        }
+        // `pub fn`：导出标记对代码生成没有影响（跨模块可见性在合并阶段已校验）
+        if (kw_at(src, pos, "pub")) {
+            pos += 3;
+            fe_skip_trivia(src, &mut pos);
         }
         if (kw_at(src, pos, "struct") or kw_at(src, pos, "enum") or kw_at(src, pos, "error")) {
             // 跳过 struct/enum/error 声明（已在预扫描登记）
@@ -3206,7 +3244,7 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         pos += 1;
         // 登记到函数表（调用点据此判断"结构体返回"还是"枚举返回"）
         let fnn2 = *(ctx + FE_CTX_FN_N);
-        if (fnn2 < 8) {
+        if (fnn2 < FE_MAX_FNS) {
             *(ctx + FE_CTX_FN_O + fnn2) = no;
             * (ctx + FE_CTX_FN_L + fnn2) = nl;
             * (ctx + FE_CTX_FN_R + fnn2) = ret_ty;
@@ -3876,28 +3914,29 @@ fn fe64() -> [64]usize {
 //   [352..356) LCONT    [4]             每层 continue 目标（代码偏移）
 //   [356..372) LBRK     [4 * 4]         每层 break 待回填位置
 //   [372..376) LBRKN    [4]             每层 break 计数
-//   [376..384) FN_O     [FE_MAX_FNS]    函数名 off
-//   [384..392) FN_L     [FE_MAX_FNS]    函数名 len
-//   [392..400) FN_R     [FE_MAX_FNS]    返回类型池下标
-//   [400..408) FN_F     [FE_MAX_FNS]    返回是否可失败
-//   [408]      FN_N                     已登记函数个数
-//   [409..419) LASTK    [10]            每个块深度的"最后一条语句"标志（1 = return，2 = 尾表达式）
-//   [419]      E_PM                     错误变体载荷位图（bit i = tag i 的变体有载荷）
-//   [420]      SRET                     可失败结构体返回的 sret 指针帧槽（usize_max = 不是）
-//   [421]      TAILK                    catch 块 handler 尾表达式结果槽（usize_max = 关）
-//   [422]      TAILD                    允许尾表达式的块深度（usize_max = 关）
-//   --- 以上是"定宽表区"，右端 = FE_CTX_POOL_END = 423 ---
-//   [424]      DATA_LEN                  write_str/字符串字面量的数据段游标（字节数）
-//   [425]      NPATCH                   已登记的重定位条数（≤ FE_MAX_PATCHES = 64）
-//   [426..490) PATCH_SITES [FE_MAX_PATCHES] 每条 `lea rsi/rdx/rax,[rip+disp32]` 的 disp 偏移
-//   [490..554) PATCH_DATA  [FE_MAX_PATCHES] 对应数据段偏移（回填时 target = code_len + doff）
-//   [554]      PSRET                    本次调用待用的 sret 目标帧槽（usize_max = 不是）
-//   [555]      PSREG                    sret 指针通道：1 = rdx（3 个整型实参时改 r9）、2 = r8
-//   [556..620) CALLSRET  [FE_MAX_CALLS] 每个调用点是否已登记 sret 目标（回填阶段终审）
-//   [620..628) FN_V      [FE_MAX_FNS]   每个函数的返回类型是不是 void
+//   [376..392) FN_O     [FE_MAX_FNS]    函数名 off
+//   [392..408) FN_L     [FE_MAX_FNS]    函数名 len
+//   [408..424) FN_R     [FE_MAX_FNS]    返回类型池下标
+//   [424..440) FN_F     [FE_MAX_FNS]    返回是否可失败
+//   [440]      FN_N                     已登记函数个数
+//   [441..451) LASTK    [10]            每个块深度的"最后一条语句"标志（1 = return，2 = 尾表达式）
+//   [451]      E_PM                     错误变体载荷位图（bit i = tag i 的变体有载荷）
+//   [452]      SRET                     可失败结构体返回的 sret 指针帧槽（usize_max = 不是）
+//   [453]      TAILK                    catch 块 handler 尾表达式结果槽（usize_max = 关）
+//   [454]      TAILD                    允许尾表达式的块深度（usize_max = 关）
+//   --- 以上是"定宽表区"，右端 = FE_CTX_POOL_END = 455 ---
+//   [456]      DATA_LEN                  write_str/字符串字面量的数据段游标（字节数）
+//   [457]      NPATCH                   已登记的重定位条数（≤ FE_MAX_PATCHES = 64）
+//   [458..522) PATCH_SITES [FE_MAX_PATCHES] 每条 `lea rsi/rdx/rax,[rip+disp32]` 的 disp 偏移
+//   [522..586) PATCH_DATA  [FE_MAX_PATCHES] 对应数据段偏移（回填时 target = code_len + doff）
+//   [586]      PSRET                    本次调用待用的 sret 目标帧槽（usize_max = 不是）
+//   [587]      PSREG                    sret 指针通道：1 = rdx（3 个整型实参时改 r9）、2 = r8
+//   [588..652) CALLSRET  [FE_MAX_CALLS] 每个调用点是否已登记 sret 目标（回填阶段终审）
+//   [652..668) FN_V      [FE_MAX_FNS]   每个函数的返回类型是不是 void
 //                                       （`-> void` / `Set!void` / `!void`；1 = 是）
-//   [628]      RETV                     当前函数的返回类型是不是 void（1 = 是）
-//   FE_CTX_SIZE = 629（必须等于 fe_ctx_zero() 的数组长度）
+//   [668]      RETV                     当前函数的返回类型是不是 void（1 = 是）
+//   [669]      RETE                     枚举返回（枚举池下标 + 1，0 = 不是）
+//   FE_CTX_SIZE = 670（必须等于 fe_ctx_zero() 的数组长度）
 // 数据段游标/重定位表**必须待在 ctx 尾部**（> FE_CTX_POOL_END）：它们曾经直接寻址
 // `ctx[0]`/`ctx[1]`/`ctx[2..66)`/`ctx[66..130)`，与 ST_/FLD_ 池重叠 —— 同一函数里先 `write_str`
 // 再用结构体会读坏结构体表（干净编译失败，不是静默错码）。下面的布局自检会拦住这类改名回归。
@@ -3938,47 +3977,47 @@ const FE_CTX_LCONT: usize = 352; // [4] 每层 continue 目标（代码偏移）
 const FE_CTX_LBRK: usize = 356; // [4][4] 每层 break 待回填位置
 const FE_CTX_LBRKN: usize = 372; // [4] 每层 break 计数
 const FE_CTX_FN_O: usize = 376;
-const FE_CTX_FN_L: usize = 384;
-const FE_CTX_FN_R: usize = 392;
+const FE_CTX_FN_L: usize = 392;
+const FE_CTX_FN_R: usize = 408;
 /// [FE_MAX_FNS] 每个函数的返回是否可失败（1 = 可失败），供调用点判断 `try`/`catch` 的操作数
-const FE_CTX_FN_F: usize = 400;
-const FE_CTX_FN_N: usize = 408;
+const FE_CTX_FN_F: usize = 424;
+const FE_CTX_FN_N: usize = 440;
 /// [10] 每个**块深度**的"最后一条语句"标志：1 = 是 `return`，2 = 是**尾表达式**
 /// （`catch |e| { write_str("x"); 7 }` 的 `7`），0 = 既不是 return 也不是尾表达式。
 /// `fe_block` 在每个语句开头清 0、在 `return` 分支置 1、在尾表达式分支置 2；
 /// 块 handler（`catch |e| { … }`）用它确认"块以 return 收尾**或者**以尾表达式交出值"——
 /// 否则错误路径会带着垃圾 eax 落进结果槽（静默错值）。按深度分格，嵌套块不串味。
-const FE_CTX_LASTK: usize = 409;
+const FE_CTX_LASTK: usize = 441;
 /// 定宽表区（结构体/字段/错误/函数/循环/LASTK/SRET/TAILK 等所有"直接寻址"的表）的右端
 /// （开区间）= FE_CTX_TAILD + 1。数据段游标与重定位表必须整体待在这条线之后，否则
 /// write_str 会写坏结构体/字段名池。**这里的常量都写成字面量**：本工具链的 C99 代码生成
 /// 不支持 `const` 初始化器里再做常量算术，所以下面的 `compile_fn_core` 用运行期断言
 /// 保证"字面量之间仍然满足布局等式"（改任何一格忘了同步另一格都会干净失败）。
-const FE_CTX_POOL_END: usize = 423;
+const FE_CTX_POOL_END: usize = 455;
 /// [1] 错误变体的**载荷位图**：bit i = 1 表示 tag 为 i 的变体声明了载荷
 /// （`error Set { bad: i32 }` 的 `bad`）。tag 是 1 基的（0 = 无错误），
 /// 所以 bit 0 永远为 0；FE_MAX_ERRORS = 8 → 一张字就够（bit 1..8）。
 /// 放在定宽表区的最后一格（419），仍然整体在 FE_CTX_DATA_LEN（424）之前。
-const FE_CTX_E_PM: usize = 419;
+const FE_CTX_E_PM: usize = 451;
 /// [420] 可失败函数返回结构体（`Set!struct` / `!struct`）时，sret 指针的帧槽号。
 /// 指针由调用方放进 **r8**（rdx 被错误 tag 通道占用），序言把它溢出到这个槽，
 /// `return <struct>` 出口再取回。usize_max() = 本函数不是"可失败结构体返回"。
-const FE_CTX_SRET: usize = 420;
+const FE_CTX_SRET: usize = 452;
 /// [421] `catch |e| { … }` 块 handler 的**尾表达式结果槽**：块的最后一条"语句"若是表达式，
 /// 它的值写进这个槽，成为 catch 的结果。usize_max() = 当前不在 handler 块里（禁尾表达式）。
-const FE_CTX_TAILK: usize = 421;
+const FE_CTX_TAILK: usize = 453;
 /// [422] 允许尾表达式的**块深度**（handler 块的深度）。只有 `depth == FE_CTX_TAILD` 的块
 /// 才把"解析不出语句"的位置当尾表达式，因此 handler 内部的 `if`/`while` 子块不会
 /// 误吃尾表达式。usize_max() = 关。
-const FE_CTX_TAILD: usize = 422;
+const FE_CTX_TAILD: usize = 454;
 /// write_str / 字符串字面量已写进数据段的字节数（= 下一个数据段空闲 offset）。
-const FE_CTX_DATA_LEN: usize = 424;
+const FE_CTX_DATA_LEN: usize = 456;
 /// 已登记的重定位条数（`lea ...,[rip+disp32]` 待回填的条数）。
-const FE_CTX_NPATCH: usize = 425;
+const FE_CTX_NPATCH: usize = 457;
 /// [FE_MAX_PATCHES] 每条待回填 `lea` 的 disp32 在代码里的位置（426..490）。
-const FE_CTX_PATCH_SITES: usize = 426;
+const FE_CTX_PATCH_SITES: usize = 458;
 /// [FE_MAX_PATCHES] 与 FE_CTX_PATCH_SITES 一一对应的数据段偏移（490..554）。
-const FE_CTX_PATCH_DATA: usize = 490;
+const FE_CTX_PATCH_DATA: usize = 522;
 /// 单次 `compile_fn_core` 里数据段重定位的容量（每条字符串输出/字面量占一条）。
 /// 超了干净报错（`*err = true`），不越界写 ctx。
 const FE_MAX_PATCHES: usize = 64;
@@ -3988,31 +4027,31 @@ const FE_MAX_PATCHES: usize = 64;
 /// `lea rdx,[…]` / `lea r8,[…]`。这样实参位置的嵌套调用再怎么折腾 rdx/r8 也覆盖不到
 /// sret 指针（历史缺陷：指针先放进寄存器，实参里的调用把它踩掉 → 静默写错地址）。
 /// 由 `fe_primary` 取出后立刻清成 usize_max()，所以实参里的嵌套调用不会误用它。
-const FE_CTX_PSRET: usize = 554;
+const FE_CTX_PSRET: usize = 586;
 /// [555] 上面那个 sret 指针该走哪个寄存器通道：1 = 不可失败结构体返回（**rdx**，
 /// 调用点用满三个整型实参寄存器时改走 **r9**，见下面的大段 ABI 注释），
 /// 2 = 可失败结构体返回（**r8**：rdx 被错误 tag 通道占用）。
-const FE_CTX_PSREG: usize = 555;
+const FE_CTX_PSREG: usize = 587;
 /// [FE_MAX_CALLS] 每个调用点是否**已经**为结构体返回登记了 sret 目标槽
 /// （1 = 调用点发了 `lea rdx/r8`，0 = 没有）。`fe_primary` 记调用点时顺手写一格；
 /// 回填阶段（全部函数都已登记）终审：被调方是结构体返回而这里为 0 → 干净失败。
 /// 这一格专门拦"前向引用"：callee 定义在调用点后面时，`fe_primary` 那一刻还不知道
 /// 它返回结构体（FN 表里没有），若不终审就会发出"callee 往垃圾地址写结构体"的调用。
-const FE_CTX_CALLSRET: usize = 556;
+const FE_CTX_CALLSRET: usize = 588;
 /// [FE_MAX_FNS] 每个函数的返回类型是不是 void（`-> void` / `Set!void` / `!void`，1 = 是）。
 /// 调用点靠它拦"给 void 结果绑定名字"（`let x = try voidfn();` → 参考实现 E0202）：
 /// void 结果没有值，绑定的 eax 是垃圾。`try`/`catch` 的**语句形态**则专门为它而存在。
-const FE_CTX_FN_V: usize = 620;
+const FE_CTX_FN_V: usize = 652;
 /// [628] 当前函数的返回类型是不是 void（1 = 是）。裸 `return;`（`Set!void` / `-> void`）
 /// 只在这里合法；非 void 函数里的 `return;` 显式拒绝（参考实现同样报错）。
-const FE_CTX_RETV: usize = 628;
+const FE_CTX_RETV: usize = 668;
 /// [629] 当前函数的返回类型是**枚举**时的枚举池下标 + 1（0 = 不是枚举返回）。
 /// 枚举值跨函数按**打包字**传递（高 32 = 变体序号、低 32 = 载荷），所以 `return` 处必须
 /// 保证 rax 是这个形态：带载荷的 `.variant(x)` 在 fe_primary 里已打包，而**无载荷**变体
 /// `.variant`（表达式位置只给 tag）与**枚举变量**（本地表示是 tag/payload 两槽）都要在
 /// 这里补打包。历史缺陷：不补的话调用方把 tag/载荷读反 → `match` 静默选中错误分支。
-const FE_CTX_RETE: usize = 629;
-const FE_CTX_SIZE: usize = 630;
+const FE_CTX_RETE: usize = 669;
+const FE_CTX_SIZE: usize = 670;
 /// VKIND 取值：切片（ptr 在 VBASE 槽、len 在 VBASE+1 槽）
 const FE_VK_SLICE: usize = 254;
 /// VKIND 取值：字符串字面量值（ptr 在 VBASE 槽、len 在 VBASE+1 槽，ptr 指向 .rodata）
@@ -4218,8 +4257,48 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [630]usize {
-    return [630]usize{
+fn fe_ctx_zero() -> [670]usize {
+    return [670]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -9398,4 +9477,1032 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
     * (code + c0) = 0xb8;
     put32le(code, c0 + 1, v);
     return c0 + 5;
+}
+
+// ---------------------------------------------------------------------------
+// D1-11：跨文件 `import`（第一切片：一个主文件 + 本地模块文件）
+//
+// **参考实现怎么解析 import**（compiler/src/pipeline.zig:403 `dependencyImportPath`）——本切片
+// 镜像同一套规则，所以"正确"= 与参考一致：
+//   * 非 `std.*` 的 import 只认 **`z.pkg` 清单里的路径依赖**：从输入文件的目录向上找最近的
+//     `z.pkg`，在 `[dependencies]` 里找 `<name> = { path = "…" }`；
+//   * `import <name>;`（单段名）→ `<dep.root>/src/main.z`，不存在则 `<dep.root>/src/<name>.z`；
+//   * 多段名 `import pkg.mod;` → `<dep.root>/src/mod.z`（**本切片不支持，显式拒绝**）；
+//   * 参考还要求 `z.lock` 新鲜 —— `--cc=self` 不经过前端 loader（pipeline.zig:1138
+//     `buildSelfHosted` 只把 `@<input>` 交给后端），所以本切片**不校验锁文件**。
+// 因此"两个文件同目录 + `import helper;`"在两条工具链上都报 E0105（参考的原文见下面
+// `fe_resolve_import` 的诊断串）。
+//
+// **支持面（本切片）**：被导入模块里只有 `pub fn`，形参与返回都是标量
+// （i8/i16/i32/i64/u8/u16/u32/u64/usize/isize/bool/f32/f64/char）。
+// 超出即显式报错（`E0901`），绝不静默生成半对代码：struct/enum/`error Set`/`pub const`/
+// impl/方法（`self: &T`）/泛型/切片·数组·指针·引用形参/错误联合（`!T`）/非 `pub` 的函数/
+// `-> void`/在被导入模块里定义 `main`/跨模块重名。
+// **不承诺**：被导入模块内部的递归（合并成一棵函数表后"看起来"可用，但没有专门验证）、
+// 被导入模块回调主模块的函数、`import std.*`、多段/别名 import、PE（`--cc=self` 出 `.exe`）模式。
+//
+// 实现方式：把被导入模块的源码**并入**主文件源码（`module`/`import`/`pub` 由顶层循环跳过），
+// 于是"名字解析"完全复用既有的一张函数表 + 末尾回填，不需要第二套链接逻辑。
+// ---------------------------------------------------------------------------
+
+/// 一次编译最多接受几个 `import`（每个 import 对应一个模块文件）。
+const FE_MAX_IMPORTS: usize = 4;
+/// 合并后的源码上限（字节）：主文件 + 所有被导入模块必须装得下。
+const FE_MAX_SRC: usize = 65536;
+/// 路径缓冲上限（项目目录 + 依赖相对路径 + `/src/<name>.z`）。
+const FE_MAX_PATH: usize = 4096;
+/// 单条诊断消息 / 模块名缓冲上限。
+const FE_MAX_MSG: usize = 1024;
+
+/// 跳过**顶层声明之间**的 trivia：空白、行注释 `//`、块注释 `/* */`。
+/// 顶层声明前的注释必须跳过（`// helper.z` 这种文件头注释很常见）；语句里的注释仍由
+/// `fe_block` 自己的分支处理，表达式解析继续用 `ce_skip_ws`（不动既有语义）。
+fn fe_skip_trivia(src: str, pos: *mut usize) -> void {
+    var p = *pos;
+    while (p < @len(src)) {
+        let ch = src[p];
+        if (ch == 32 or ch == 9 or is_line_end(ch)) {
+            p += 1;
+            continue;
+        }
+        if (ch == 47 and p + 1 < @len(src) and src[p + 1] == 47) {
+            while (p < @len(src) and not is_line_end(src[p])) {
+                p += 1;
+            }
+            continue;
+        }
+        if (ch == 47 and p + 1 < @len(src) and src[p + 1] == 42) {
+            p += 2;
+            while (p + 1 < @len(src)) {
+                if (src[p] == 42 and src[p + 1] == 47) {
+                    p += 2;
+                    break;
+                }
+                p += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    * pos = p;
+}
+
+/// `src[off..off+len]` 是否等于字面量 `lit`（越界一律 false）。
+fn fe_slice_is(src: str, off: usize, len: usize, lit: str) -> bool {
+    if (off + len > @len(src) or @len(lit) != len) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < len) {
+        if (src[off + i] != lit[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// 跨缓冲比较：`a[ao..ao+len]` 是否等于 `b[bo..bo+len]`（两段来自不同 `str` 时用）。
+fn fe_cross_eq(a: str, ao: usize, b: str, bo: usize, len: usize) -> bool {
+    if (ao + len > @len(a) or bo + len > @len(b)) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < len) {
+        if (a[ao + i] != b[bo + i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// 本切片允许的"标量"类型名（被导入函数的形参/返回类型只认这些）。
+fn fe_is_scalar_ty(src: str, off: usize, len: usize) -> bool {
+    if (len == 0) {
+        return false;
+    }
+    if (fe_slice_is(src, off, len, "i8") or fe_slice_is(src, off, len, "i16") or fe_slice_is(src,
+        off, len, "i32") or fe_slice_is(src, off, len, "i64") or fe_slice_is(src, off, len, "u8") or
+        fe_slice_is(src, off, len, "u16") or fe_slice_is(src, off, len, "u32") or fe_slice_is(src,
+        off, len, "u64") or fe_slice_is(src, off, len, "usize") or fe_slice_is(src, off, len,
+        "isize") or fe_slice_is(src, off, len, "bool") or fe_slice_is(src, off, len, "f32") or
+        fe_slice_is(src, off, len, "f64") or fe_slice_is(src, off, len, "char")) {
+        return true;
+    }
+    return false;
+}
+
+/// 把 `src[off..off+len]` 追加进字节缓冲 `pb`（已有 `n` 字节），返回新的长度。
+/// 容量由调用方保证（内部不检查）。
+fn fe_pb_push(pb: *mut u8, n: usize, src: str, off: usize, len: usize) -> usize {
+    var i: usize = 0;
+    while (i < len) {
+        *(pb + n + i) = src[off + i];
+        i += 1;
+    }
+    return n + len;
+}
+
+/// 打一条诊断：`<file>: <head><源码片段><tail>` + 换行。`file` 为空时不加文件名前缀。
+/// 片段是 `src[off..off+len]`；用 `zrt_str_make` 直接做视图，不复制源码。
+fn fe_diag(file: str, head: str, src: str, off: usize, len: usize, tail: str) -> void {
+    var mb_raw = @alloc(FE_MAX_MSG) catch |e| {
+        io.eprintln(head);
+        return;
+    };
+    let buf: *mut u8 = mb_raw as *mut u8;
+    var n: usize = 0;
+    if (@len(file) > 0) {
+        n = fe_pb_push(buf, n, file, 0, @len(file));
+        n = fe_pb_push(buf, n, ": ", 0, 2);
+    }
+    n = fe_pb_push(buf, n, head, 0, @len(head));
+    if (len > 0 and off < @len(src)) {
+        let cap = if (off + len > @len(src)) {
+            @len(src) - off
+        } else {
+            len
+        };
+        n = fe_pb_push(buf, n, src, off, cap);
+    }
+    n = fe_pb_push(buf, n, tail, 0, @len(tail));
+    io.eprintln(obs_rt.zrt_str_make(buf, n));
+    @free(mb_raw, FE_MAX_MSG);
+}
+
+/// 在 `path` 的目录链上找最近的 `z.pkg`（先输入文件所在目录，再逐级向上，最后当前目录）。
+/// 找到时把**项目目录**的长度写进 `*dirlen`（`path[0..*dirlen]`；0 = 当前目录），返回 true。
+fn fe_find_project_dir(path: str, pb: *mut u8, dirlen: *mut usize) -> bool {
+    // 目录前缀 = 最后一个 '/' 之前的部分（没有 '/' → 当前目录）
+    var dl: usize = usize_max();
+    var i: usize = 0;
+    while (i < @len(path)) {
+        if (path[i] == 47) {
+            dl = i;
+        }
+        i += 1;
+    }
+    var has = true;
+    if (dl == usize_max()) {
+        has = false;
+        dl = 0;
+    }
+    while (true) {
+        var n: usize = 0;
+        if (has and dl > 0) {
+            n = fe_pb_push(pb, n, path, 0, dl);
+            n = fe_pb_push(pb, n, "/", 0, 1);
+        }
+        n = fe_pb_push(pb, n, "z.pkg", 0, 5);
+        if (fs.fs_exists(obs_rt.zrt_str_make(pb, n))) {
+            *dirlen = if (has) {
+                dl
+            } else {
+                0
+            };
+            return true;
+        }
+        if (not has or dl == 0) {
+            return false;
+        }
+        // 去掉目录的最后一段
+        var j: usize = dl;
+        var k: usize = usize_max();
+        while (j > 0) {
+            j -= 1;
+            if (path[j] == 47) {
+                k = j;
+                break;
+            }
+        }
+        if (k == usize_max()) {
+            has = false;
+            dl = 0;
+        } else {
+            dl = k;
+        }
+    }
+    return false; // 不可达：上面的循环只在 return 处退出
+}
+
+/// 在清单文本的 `[dependencies]` 段里找 `<name> = { path = "…" }`。
+/// 返回值：1 = 找到路径依赖（相对路径写进 `pb`，长度写进 `*outlen`）；
+/// 2 = 有这个依赖但不是 path 依赖（注册表/版本形态，本切片不支持）；0 = 没有这个依赖。
+fn fe_manifest_dep(pkg: str, name: str, pb: *mut u8, outlen: *mut usize) -> usize {
+    var pos: usize = 0;
+    var in_deps = false;
+    while (pos < @len(pkg)) {
+        let ls = pos;
+        var le = pos;
+        while (le < @len(pkg) and not is_line_end(pkg[le])) {
+            le += 1;
+        }
+        pos = le + 1;
+        // 行尾空白/CR 不算内容（手工写的清单常见）
+        while (le > ls and (pkg[le - 1] == 32 or pkg[le - 1] == 9 or pkg[le - 1] == 13)) {
+            le -= 1;
+        }
+        var a = ls;
+        while (a < le and (pkg[a] == 32 or pkg[a] == 9)) {
+            a += 1;
+        }
+        if (a >= le or pkg[a] == 35) {
+            continue; // 空行 / 注释
+        }
+        if (pkg[a] == 91) {
+            in_deps = fe_slice_is(pkg, a, le - a, "[dependencies]");
+            continue;
+        }
+        if (not in_deps) {
+            continue;
+        }
+        let keya = a;
+        var keye = a;
+        while (keye < le and pkg[keye] != 32 and pkg[keye] != 9 and pkg[keye] != 61) {
+            keye += 1;
+        }
+        if (not fe_slice_is(pkg, keya, keye - keya, name)) {
+            continue;
+        }
+        var e = keye;
+        while (e < le and (pkg[e] == 32 or pkg[e] == 9)) {
+            e += 1;
+        }
+        if (e >= le or pkg[e] != 61) {
+            continue;
+        }
+        e += 1;
+        while (e < le and (pkg[e] == 32 or pkg[e] == 9)) {
+            e += 1;
+        }
+        if (e >= le) {
+            return 2;
+        }
+        if (pkg[e] == 34) {
+            return 2; // `name = "1.2.3"`：注册表依赖
+        }
+        if (pkg[e] != 123) {
+            return 2;
+        }
+        e += 1;
+        // 内联表里找 `path = "…"`
+        while (e < le) {
+            while (e < le and (pkg[e] == 32 or pkg[e] == 9 or pkg[e] == 44)) {
+                e += 1;
+            }
+            if (e >= le or pkg[e] == 125) {
+                break;
+            }
+            let ta = e;
+            while (e < le and pkg[e] != 32 and pkg[e] != 9 and pkg[e] != 61 and pkg[e] != 44 and
+                pkg[e] != 125) {
+                e += 1;
+            }
+            let tl = e - ta;
+            if (tl == 0) {
+                e += 1;
+                continue;
+            }
+            while (e < le and (pkg[e] == 32 or pkg[e] == 9)) {
+                e += 1;
+            }
+            if (e >= le) {
+                break;
+            }
+            if (pkg[e] != 61) {
+                continue; // 例如 `level = "A"` 这种我们已经读过的键值对里的尾巴
+            }
+            e += 1;
+            while (e < le and (pkg[e] == 32 or pkg[e] == 9)) {
+                e += 1;
+            }
+            if (e < le and pkg[e] == 34) {
+                e += 1;
+                let va = e;
+                while (e < le and pkg[e] != 34) {
+                    e += 1;
+                }
+                if (tl == 4 and fe_slice_is(pkg, ta, 4, "path")) {
+                    *outlen = fe_pb_push(pb, 0, pkg, va, e - va);
+                    return 1;
+                }
+                if (e < le) {
+                    e += 1; // 闭合引号
+                }
+                continue;
+            }
+            // 非字符串值（数组/数字）：跳到下一个 ',' 或 '}'
+            while (e < le and pkg[e] != 44 and pkg[e] != 125) {
+                e += 1;
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+/// 解析 `import <name>;` → 模块文件路径。`input_path` 是主文件路径（`@<path>` 里的那个）。
+/// 规则镜像参考实现（见本节大段注释）。成功时把路径写进 `pb`、长度写进 `*outlen`。
+/// 失败返回 false，且**已经打印**一条与参考措辞对齐的 E0105 诊断。
+fn fe_resolve_import(input_path: str, name: str, pb: *mut u8, outlen: *mut usize) -> bool {
+    if (@len(input_path) == 0) {
+        fe_diag("selfexpr", "error[E0105]: cannot resolve import '", name, 0, @len(name),
+            "': the source came from an inline string, so there is no directory to look for z.pkg in");
+        return false;
+    }
+    var db_raw = @alloc(FE_MAX_PATH) catch |e| {
+        return false;
+    };
+    let db: *mut u8 = db_raw as *mut u8;
+    var dlen: usize = 0;
+    if (not fe_find_project_dir(input_path, db, &mut dlen)) {
+        fe_diag("selfexpr", "error[E0105]: cannot resolve import '", name, 0, @len(name),
+            "': no z.pkg found above the input file (the reference toolchain needs a manifest with [dependencies])");
+        @free(db_raw, FE_MAX_PATH);
+        return false;
+    }
+    // 读清单
+    var n: usize = 0;
+    if (dlen > 0) {
+        n = fe_pb_push(db, n, input_path, 0, dlen);
+        n = fe_pb_push(db, n, "/", 0, 1);
+    }
+    n = fe_pb_push(db, n, "z.pkg", 0, 5);
+    let pkg = fs.fs_read_file(obs_rt.zrt_str_make(db, n)) catch |e| {
+        fe_diag("selfexpr", "error[E0105]: cannot resolve import '", name, 0, @len(name),
+            "': z.pkg is not readable");
+        @free(db_raw, FE_MAX_PATH);
+        return false;
+    };
+    var rb_raw = @alloc(FE_MAX_PATH) catch |e| {
+        @free(db_raw, FE_MAX_PATH);
+        return false;
+    };
+    let rb: *mut u8 = rb_raw as *mut u8;
+    var rlen: usize = 0;
+    let dr = fe_manifest_dep(pkg, name, rb, &mut rlen);
+    if (dr == 0) {
+        fe_diag("selfexpr", "error[E0105]: cannot resolve import '", name, 0, @len(name),
+            "': unknown package (declare it in z.pkg [dependencies] and run `z pkg update`)");
+        @free(rb_raw, FE_MAX_PATH);
+        @free(db_raw, FE_MAX_PATH);
+        return false;
+    }
+    if (dr == 2) {
+        fe_diag("selfexpr", "error[E0901]: cannot resolve import '", name, 0, @len(name),
+            "': the dependency is not a `path` dependency (only `{ path = \"…\" }` is supported by --cc=self in this slice)");
+        @free(rb_raw, FE_MAX_PATH);
+        @free(db_raw, FE_MAX_PATH);
+        return false;
+    }
+    // 候选 1：<dir>/<rel>/src/main.z
+    var k: usize = 0;
+    if (dlen > 0) {
+        k = fe_pb_push(pb, k, input_path, 0, dlen);
+        k = fe_pb_push(pb, k, "/", 0, 1);
+    }
+    k = fe_pb_push(pb, k, obs_rt.zrt_str_make(rb, rlen), 0, rlen);
+    let k1 = fe_pb_push(pb, k, "/src/main.z", 0, 11);
+    if (fs.fs_exists(obs_rt.zrt_str_make(pb, k1))) {
+        *outlen = k1;
+        @free(rb_raw, FE_MAX_PATH);
+        @free(db_raw, FE_MAX_PATH);
+        return true;
+    }
+    // 候选 2：<dir>/<rel>/src/<name>.z
+    var k2 = fe_pb_push(pb, k, "/src/", 0, 5);
+    k2 = fe_pb_push(pb, k2, name, 0, @len(name));
+    k2 = fe_pb_push(pb, k2, ".z", 0, 2);
+    if (fs.fs_exists(obs_rt.zrt_str_make(pb, k2))) {
+        *outlen = k2;
+        @free(rb_raw, FE_MAX_PATH);
+        @free(db_raw, FE_MAX_PATH);
+        return true;
+    }
+    fe_diag("selfexpr", "error[E0105]: cannot resolve import '", name, 0, @len(name),
+        "': neither <dep>/src/main.z nor <dep>/src/<name>.z exists");
+    @free(rb_raw, FE_MAX_PATH);
+    @free(db_raw, FE_MAX_PATH);
+    return false;
+}
+
+/// 校验一个被导入模块的源码：只允许 `pub fn`（标量形参 + 标量返回）。
+/// 失败时打印显式诊断并返回 false —— **绝不**把超出范围的东西静默塞进函数表。
+fn fe_check_import_module(fname: str, text: str) -> bool {
+    var p: usize = 0;
+    var nfn: usize = 0;
+    while (true) {
+        fe_skip_trivia(text, &mut p);
+        if (p >= @len(text)) {
+            return true;
+        }
+        // `#![unsafe]` / `#[attr]`：整行跳过
+        if (text[p] == 35) {
+            while (p < @len(text) and not is_line_end(text[p])) {
+                p += 1;
+            }
+            continue;
+        }
+        if (kw_at(text, p, "module")) {
+            while (p < @len(text) and text[p] != 59) {
+                p += 1;
+            }
+            if (p < @len(text)) {
+                p += 1;
+            }
+            continue;
+        }
+        if (kw_at(text, p, "import")) {
+            fe_diag(fname,
+                "error[E0901]: imports inside an imported module are out of scope in this slice — only the main file may `import` (no transitive imports yet), got `",
+                text, p, 6, "`");
+            return false;
+        }
+        if (not kw_at(text, p, "pub")) {
+            if (kw_at(text, p, "fn")) {
+                fe_diag(fname,
+                    "error[E0901]: imported function is not `pub` — this slice requires every function in an imported module to be `pub fn` (the reference reports E0205 when it is called from another module)",
+                    text, 0, 0, "");
+                return false;
+            }
+            let ke = sx_scan_ident(text, p);
+            fe_diag(fname,
+                "error[E0901]: unsupported top-level item in an imported module — this slice only accepts `pub fn` with scalar params/return (struct/enum/error Set/pub const/impl/methods/generics/slices/error unions are out of scope) ('",
+                text, p, ke - p, "')");
+            return false;
+        }
+        p += 3;
+        fe_skip_trivia(text, &mut p);
+        if (not kw_at(text, p, "fn")) {
+            let ke2 = sx_scan_ident(text, p);
+            fe_diag(fname,
+                "error[E0901]: unsupported top-level item in an imported module — this slice only accepts `pub fn` with scalar params/return ('",
+                text, p, ke2 - p, "')");
+            return false;
+        }
+        p += 2;
+        fe_skip_trivia(text, &mut p);
+        let no = p;
+        p = sx_scan_ident(text, p);
+        let nl = p - no;
+        if (nl == 0) {
+            fe_diag(fname, "error[E0901]: expected a function name after `pub fn`", text, 0, 0,
+                "");
+            return false;
+        }
+        if (fe_slice_is(text, no, nl, "main")) {
+            fe_diag(fname,
+                "error[E0901]: an imported module must not define `main` (the entry point has to come from the main file) ('",
+                text, no, nl, "')");
+            return false;
+        }
+        if (nfn >= FE_MAX_FNS) {
+            fe_diag(fname, "error[E0901]: too many imported functions (FE_MAX_FNS) ('", text, no,
+                nl, "')");
+            return false;
+        }
+        nfn += 1;
+        fe_skip_trivia(text, &mut p);
+        if (p >= @len(text) or text[p] != 40) {
+            fe_diag(fname, "error[E0901]: expected `(` after the function name", text, 0, 0, "");
+            return false;
+        }
+        p += 1;
+        // 形参：`name: TYPE`（TYPE 必须是标量）
+        while (true) {
+            fe_skip_trivia(text, &mut p);
+            if (p >= @len(text)) {
+                fe_diag(fname, "error[E0901]: unterminated parameter list", text, 0, 0, "");
+                return false;
+            }
+            if (text[p] == 41) {
+                p += 1;
+                break;
+            }
+            if (text[p] == 44) {
+                p += 1;
+                continue;
+            }
+            let po = p;
+            p = sx_scan_ident(text, p);
+            if (p == po) {
+                fe_diag(fname, "error[E0901]: expected a parameter name", text, 0, 0, "");
+                return false;
+            }
+            fe_skip_trivia(text, &mut p);
+            if (p >= @len(text) or text[p] != 58) {
+                fe_diag(fname, "error[E0901]: expected `:` after the parameter name", text, 0, 0,
+                    "");
+                return false;
+            }
+            p += 1;
+            fe_skip_trivia(text, &mut p);
+            if (p >= @len(text)) {
+                fe_diag(fname, "error[E0901]: expected a parameter type", text, 0, 0, "");
+                return false;
+            }
+            if (text[p] == 91 or text[p] == 38 or text[p] == 42 or text[p] == 33 or text[p] ==
+                63) {
+                fe_diag(fname,
+                    "error[E0901]: unsupported parameter type — slices ([]T), arrays, pointers (*T), references (&T/&mut T), optionals and error unions are out of scope; only scalar parameters are supported",
+                    text, 0, 0, "");
+                return false;
+            }
+            let tyo = p;
+            p = sx_scan_ident(text, p);
+            let tyl = p - tyo;
+            if (tyl == 0 or not fe_is_scalar_ty(text, tyo, tyl)) {
+                fe_diag(fname,
+                    "error[E0901]: unsupported parameter type — only scalar types (i8..i64/u8..u64/usize/isize/bool/f32/f64/char) are supported in this slice ('",
+                    text, tyo, tyl, "')");
+                return false;
+            }
+            fe_skip_trivia(text, &mut p);
+            if (p < @len(text) and text[p] == 60) {
+                fe_diag(fname,
+                    "error[E0901]: generic functions (fn f<T>(...)) are out of scope in this slice",
+                    text, 0, 0, "");
+                return false;
+            }
+            while (p < @len(text) and text[p] != 44 and text[p] != 41) {
+                p += 1;
+            }
+        }
+        // 返回类型：必须是 `-> <标量>`
+        fe_skip_trivia(text, &mut p);
+        if (p >= @len(text) or text[p] != 45) {
+            fe_diag(fname,
+                "error[E0901]: missing `-> T` — this slice supports only functions with a scalar return type",
+                text, 0, 0, "");
+            return false;
+        }
+        p += 1;
+        if (p < @len(text) and text[p] == 62) {
+            p += 1;
+        }
+        fe_skip_trivia(text, &mut p);
+        if (p >= @len(text)) {
+            fe_diag(fname, "error[E0901]: expected a return type", text, 0, 0, "");
+            return false;
+        }
+        if (text[p] == 33 or text[p] == 91 or text[p] == 38 or text[p] == 42 or text[p] == 63) {
+            fe_diag(fname,
+                "error[E0901]: unsupported return type — error unions (`!T`), slices, pointers, references and optionals are out of scope; only scalar returns are supported",
+                text, 0, 0, "");
+            return false;
+        }
+        let rto = p;
+        p = sx_scan_ident(text, p);
+        let rtl = p - rto;
+        if (rtl == 0 or not fe_is_scalar_ty(text, rto, rtl)) {
+            if (fe_slice_is(text, rto, rtl, "void")) {
+                fe_diag(fname,
+                    "error[E0901]: `-> void` helper functions are out of scope in this slice (only scalar returns) ('",
+                    text, rto, rtl, "')");
+            } else {
+                fe_diag(fname,
+                    "error[E0901]: unsupported return type — only scalar types (i8..i64/u8..u64/usize/isize/bool/f32/f64/char) are supported in this slice ('",
+                    text, rto, rtl, "')");
+            }
+            return false;
+        }
+        // 函数体：跳过配对的 `{ … }`（跳过行注释与字符串字面量，避免被 `"}"` 骗）
+        fe_skip_trivia(text, &mut p);
+        if (p >= @len(text) or text[p] != 123) {
+            fe_diag(fname, "error[E0901]: expected `{` to open the function body", text, 0, 0,
+                "");
+            return false;
+        }
+        var d: usize = 1;
+        p += 1;
+        while (p < @len(text) and d > 0) {
+            let ch2 = text[p];
+            if (ch2 == 47 and p + 1 < @len(text) and text[p + 1] == 47) {
+                while (p < @len(text) and not is_line_end(text[p])) {
+                    p += 1;
+                }
+                continue;
+            }
+            if (ch2 == 34) {
+                p += 1;
+                while (p < @len(text) and text[p] != 34) {
+                    p += 1;
+                }
+                if (p < @len(text)) {
+                    p += 1;
+                }
+                continue;
+            }
+            if (ch2 == 123) {
+                d += 1;
+            } else if (ch2 == 125) {
+                d -= 1;
+            }
+            p += 1;
+        }
+        if (d != 0) {
+            fe_diag(fname, "error[E0901]: unterminated function body", text, 0, 0, "");
+            return false;
+        }
+    }
+    return true; // 不可达：上面的循环只在 return 处退出
+}
+
+/// 合并后的源码里**不允许重名函数**（跨模块重名的解析规则属于后续切片）：
+/// 按同一套顶层跳过规则扫一遍 `fn` 名字，发现第二次出现即显式拒绝。
+fn fe_dup_check(src: str, ok: *mut bool) -> void {
+    var doff = fe16();
+    var dlen = fe16();
+    var nm: usize = 0;
+    var p: usize = 0;
+    while (true) {
+        fe_skip_trivia(src, &mut p);
+        if (p >= @len(src)) {
+            return;
+        }
+        if (src[p] == 35) {
+            while (p < @len(src) and not is_line_end(src[p])) {
+                p += 1;
+            }
+            continue;
+        }
+        if (kw_at(src, p, "module") or kw_at(src, p, "import")) {
+            while (p < @len(src) and src[p] != 59) {
+                p += 1;
+            }
+            if (p < @len(src)) {
+                p += 1;
+            }
+            continue;
+        }
+        if (kw_at(src, p, "pub")) {
+            p += 3;
+            fe_skip_trivia(src, &mut p);
+        }
+        if (kw_at(src, p, "struct") or kw_at(src, p, "enum") or kw_at(src, p, "error")) {
+            while (p < @len(src) and src[p] != 123) {
+                p += 1;
+            }
+            var ds: usize = 0;
+            while (p < @len(src)) {
+                if (src[p] == 123) {
+                    ds += 1;
+                } else if (src[p] == 125) {
+                    ds -= 1;
+                    if (ds == 0) {
+                        p += 1;
+                        break;
+                    }
+                }
+                p += 1;
+            }
+            continue;
+        }
+        if (not kw_at(src, p, "fn")) {
+            return; // 认不出的顶层项：交给下游报错，不在这里重复诊断
+        }
+        p += 2;
+        fe_skip_trivia(src, &mut p);
+        let no = p;
+        p = sx_scan_ident(src, p);
+        let nl = p - no;
+        if (nl == 0) {
+            return;
+        }
+        var i: usize = 0;
+        while (i < nm) {
+            if (*((&mut dlen[0]) as *mut usize + i) == nl and str_eq_at(src, *((&mut doff[0]) as
+                *mut usize + i), no, nl)) {
+                fe_diag("selfexpr", "error[E0901]: duplicate function name '", src, no, nl,
+                    "': the same name is already declared in another module (cross-module overload resolution is out of scope in this slice)");
+                * ok = false;
+                return;
+            }
+            i += 1;
+        }
+        if (nm < FE_MAX_FNS) {
+            *((&mut doff[0]) as *mut usize + nm) = no;
+            * ((&mut dlen[0]) as *mut usize + nm) = nl;
+            nm += 1;
+        }
+        while (p < @len(src) and src[p] != 123) {
+            p += 1;
+        }
+        var db: usize = 0;
+        while (p < @len(src)) {
+            let bc = src[p];
+            if (bc == 34) {
+                // 字符串字面量：整段跳过（体内可能有 `{`/`}` 文本）
+                p += 1;
+                while (p < @len(src)) {
+                    if (src[p] == 92 and p + 1 < @len(src)) {
+                        p += 2;
+                        continue;
+                    }
+                    if (src[p] == 34) {
+                        p += 1;
+                        break;
+                    }
+                    p += 1;
+                }
+                continue;
+            }
+            if (bc == 47 and p + 1 < @len(src) and src[p + 1] == 47) {
+                while (p < @len(src) and not is_line_end(src[p])) {
+                    p += 1;
+                }
+                continue;
+            }
+            if (bc == 123) {
+                db += 1;
+            } else if (bc == 125) {
+                db -= 1;
+                if (db == 0) {
+                    p += 1;
+                    break;
+                }
+            }
+            p += 1;
+        }
+    }
+}
+
+/// 把主文件 `import` 的本地模块源码**并入**主文件源码，返回合并后的 `str`。
+/// 没有任何 `import` 时**原样返回 `src`**（单文件程序的行为逐字节不变）。
+/// 失败返回 "" 且把 `*ok` 置 false（诊断已打印）。
+fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
+    *ok = true;
+    var nimp: usize = 0;
+    // 1) 先数一遍 import（行首 `import `），没有就直接返回原源码
+    var scan: usize = 0;
+    while (scan < @len(src)) {
+        let ls = scan;
+        var le = scan;
+        while (le < @len(src) and not is_line_end(src[le])) {
+            le += 1;
+        }
+        scan = le + 1;
+        var a = ls;
+        while (a < le and (src[a] == 32 or src[a] == 9)) {
+            a += 1;
+        }
+        if (a + 7 > le or not kw_at(src, a, "import")) {
+            continue;
+        }
+        if (src[a + 6] != 32 and src[a + 6] != 9) {
+            continue;
+        }
+        nimp += 1;
+    }
+    if (nimp == 0) {
+        return src;
+    }
+    if (nimp > FE_MAX_IMPORTS) {
+        io.eprintln("selfexpr: error[E0901]: too many `import` declarations (FE_MAX_IMPORTS)");
+        * ok = false;
+        return "";
+    }
+    var buf_raw = @alloc(FE_MAX_SRC) catch |e| {
+        *ok = false;
+        return "";
+    };
+    let buf: *mut u8 = buf_raw as *mut u8;
+    var tot: usize = 0;
+    // 被导入模块的名字（供"限定调用改写"用：`helper.triple(...)` → `triple(...)`）
+    var narea_raw = @alloc(FE_MAX_MSG) catch |e| {
+        *ok = false;
+        @free(buf_raw, FE_MAX_SRC);
+        return "";
+    };
+    let narea: *mut u8 = narea_raw as *mut u8;
+    var narea_len: usize = 0;
+    var imoff = fe16();
+    var imlen = fe16();
+    var imn: usize = 0;
+    // 2) 逐个 import：解析 → 读文件 → 校验 → 拼到前面
+    scan = 0;
+    while (scan < @len(src)) {
+        let ls2 = scan;
+        var le2 = scan;
+        while (le2 < @len(src) and not is_line_end(src[le2])) {
+            le2 += 1;
+        }
+        scan = le2 + 1;
+        var a2 = ls2;
+        while (a2 < le2 and (src[a2] == 32 or src[a2] == 9)) {
+            a2 += 1;
+        }
+        if (a2 + 7 > le2 or not kw_at(src, a2, "import")) {
+            continue;
+        }
+        if (src[a2 + 6] != 32 and src[a2 + 6] != 9) {
+            continue;
+        }
+        var q = a2 + 6;
+        while (q < le2 and (src[q] == 32 or src[q] == 9)) {
+            q += 1;
+        }
+        let no = q;
+        while (q < le2 and src[q] != 59 and src[q] != 32 and src[q] != 9) {
+            q += 1;
+        }
+        let nlen = q - no;
+        if (nlen == 0) {
+            io.eprintln("selfexpr: error[E0901]: malformed `import` (expected a module name)");
+            * ok = false;
+            @free(narea_raw, FE_MAX_MSG);
+            @free(buf_raw, FE_MAX_SRC);
+            return "";
+        }
+        // 名字先复制进一个小缓冲，做成 str 视图（后面查清单/报错都要用）
+        var nb_raw = @alloc(FE_MAX_MSG) catch |e| {
+            *ok = false;
+            @free(narea_raw, FE_MAX_MSG);
+            @free(buf_raw, FE_MAX_SRC);
+            return "";
+        };
+        let nb_p: *mut u8 = nb_raw as *mut u8;
+        let nb_len = fe_pb_push(nb_p, 0, src, no, nlen);
+        let name = obs_rt.zrt_str_make(nb_p, nb_len);
+        // 多段 / std / 别名：显式拒绝
+        var has_dot = false;
+        var di: usize = 0;
+        while (di < nlen) {
+            if (src[no + di] == 46) {
+                has_dot = true;
+            }
+            di += 1;
+        }
+        if (has_dot) {
+            if (nlen > 4 and fe_slice_is(src, no, 4, "std.")) {
+                fe_diag("selfexpr", "error[E0901]: `import ", src, no, nlen,
+                    "` — standard-library imports are not supported by --cc=self yet (RFC-0089 M6 wall #1)");
+            } else {
+                fe_diag("selfexpr", "error[E0901]: `import ", src, no, nlen,
+                    "` — multi-segment (pkg.module) imports are out of scope in this slice (only single-segment local modules)");
+            }
+            * ok = false;
+            @free(narea_raw, FE_MAX_MSG);
+            @free(buf_raw, FE_MAX_SRC);
+            return "";
+        }
+        // `as` 别名
+        var r = q;
+        while (r < le2 and (src[r] == 32 or src[r] == 9)) {
+            r += 1;
+        }
+        if (r + 2 <= le2 and kw_at(src, r, "as")) {
+            fe_diag("selfexpr",
+                "error[E0901]: `import ... as ...` aliases are out of scope in this slice ('", name,
+                0, @len(name), "')");
+            * ok = false;
+            @free(narea_raw, FE_MAX_MSG);
+            @free(buf_raw, FE_MAX_SRC);
+            return "";
+        }
+        if (imn < FE_MAX_IMPORTS) {
+            *((&mut imoff[0]) as *mut usize + imn) = narea_len;
+            * ((&mut imlen[0]) as *mut usize + imn) = nlen;
+            narea_len = fe_pb_push(narea, narea_len, src, no, nlen);
+            imn += 1;
+        }
+        var pb_raw = @alloc(FE_MAX_PATH) catch |e| {
+            *ok = false;
+            @free(narea_raw, FE_MAX_MSG);
+            @free(buf_raw, FE_MAX_SRC);
+            return "";
+        };
+        let pb_p: *mut u8 = pb_raw as *mut u8;
+        var plen: usize = 0;
+        if (not fe_resolve_import(input_path, name, pb_p, &mut plen)) {
+            *ok = false;
+            @free(narea_raw, FE_MAX_MSG);
+            @free(buf_raw, FE_MAX_SRC);
+            return "";
+        }
+        let text = fs.fs_read_file(obs_rt.zrt_str_make(pb_p, plen)) catch |e| {
+            fe_diag("selfexpr", "error[E0105]: cannot read imported module '", name, 0, @len(
+                name), "'");
+            * ok = false;
+            @free(narea_raw, FE_MAX_MSG);
+            @free(buf_raw, FE_MAX_SRC);
+            return "";
+        };
+        if (not fe_check_import_module(name, text)) {
+            *ok = false;
+            @free(narea_raw, FE_MAX_MSG);
+            @free(buf_raw, FE_MAX_SRC);
+            return "";
+        }
+        if (tot + @len(text) + 1 > FE_MAX_SRC) {
+            fe_diag("selfexpr",
+                "error[E0901]: merged source exceeds FE_MAX_SRC while importing '", name, 0, @len(
+                name), "'");
+            * ok = false;
+            @free(narea_raw, FE_MAX_MSG);
+            @free(buf_raw, FE_MAX_SRC);
+            return "";
+        }
+        tot = fe_pb_push(buf, tot, text, 0, @len(text));
+        * (buf + tot) = 10;
+        tot += 1;
+        @free(nb_raw, FE_MAX_MSG);
+        @free(pb_raw, FE_MAX_PATH);
+    }
+    // 3) 主文件源码接在后面，**同时把限定调用改写成裸名**。
+    //    参考实现里 `import helper;` 引入的是命名空间：`helper.triple(5)` 与 `triple(5)` 都指向
+    //    同一个导出函数。本后端的调用解析只认裸名，所以合并时把已知模块名的前缀
+    //    （`<模块名>.`）去掉 —— 判据：标识符边界 + 紧跟 `.` + 后面是标识符开头。
+    //    （因此模块名在主文件里等价于保留前缀，与参考实现的命名空间语义一致。）
+    if (tot + @len(src) + 1 > FE_MAX_SRC) {
+        io.eprintln("selfexpr: error[E0901]: merged source exceeds FE_MAX_SRC");
+        * ok = false;
+        @free(narea_raw, FE_MAX_MSG);
+        @free(buf_raw, FE_MAX_SRC);
+        return "";
+    }
+    let names = obs_rt.zrt_str_make(narea, narea_len);
+    var si: usize = 0;
+    var prev_id = false;
+    while (si < @len(src)) {
+        let ch3 = src[si];
+        // 字符串字面量原样拷贝：里面的 `helper.x` 文本不该被当成限定调用改写
+        if (ch3 == 34) {
+            *(buf + tot) = ch3;
+            tot += 1;
+            si += 1;
+            while (si < @len(src)) {
+                let c4 = src[si];
+                * (buf + tot) = c4;
+                tot += 1;
+                si += 1;
+                if (c4 == 92 and si < @len(src)) {
+                    *(buf + tot) = src[si];
+                    tot += 1;
+                    si += 1;
+                    continue;
+                }
+                if (c4 == 34) {
+                    break;
+                }
+            }
+            prev_id = false;
+            continue;
+        }
+        let is_id = (ch3 >= 97 and ch3 <= 122) or (ch3 >= 65 and ch3 <= 90) or ch3 == 95;
+        if (not is_id or prev_id) {
+            *(buf + tot) = ch3;
+            tot += 1;
+            si += 1;
+            prev_id = is_id;
+            continue;
+        }
+        let ido = si;
+        si = sx_scan_ident(src, si);
+        let idl = si - ido;
+        var hit = false;
+        var hi: usize = 0;
+        while (hi < imn) {
+            if (*((&mut imlen[0]) as *mut usize + hi) == idl and fe_cross_eq(names, *((&mut imoff
+                [0]) as *mut usize + hi), src, ido, idl)) {
+                hit = true;
+            }
+            hi += 1;
+        }
+        if (hit and si + 1 < @len(src) and src[si] == 46) {
+            let nx = src[si + 1];
+            let nx_id = (nx >= 97 and nx <= 122) or (nx >= 65 and nx <= 90) or nx == 95;
+            if (nx_id) {
+                si += 1; // 丢掉 `<模块名>.`
+                prev_id = false;
+                continue;
+            }
+        }
+        tot = fe_pb_push(buf, tot, src, ido, idl);
+        prev_id = true;
+    }
+    * (buf + tot) = 10;
+    tot += 1;
+    let merged = obs_rt.zrt_str_make(buf, tot);
+    // 4) 跨模块重名终审
+    fe_dup_check(merged, ok);
+    if (not *ok) {
+        @free(narea_raw, FE_MAX_MSG);
+        @free(buf_raw, FE_MAX_SRC);
+        return "";
+    }
+    @free(narea_raw, FE_MAX_MSG);
+    return merged;
+}
+
+/// 带 `import` 支持的函数模式入口：先合并被导入模块的源码，再走既有的 `compile_fn_core`。
+/// `input_path` 是主文件路径（来自 `z build --cc=self` 的 `@<path>`），内联源码传 ""。
+pub fn compile_fn_imports_exit(out_path: str, src: str, input_path: str) -> usize {
+    var ok: bool = false;
+    let merged = fe_merge_imports(src, input_path, &mut ok);
+    if (not ok) {
+        return 0;
+    }
+    return compile_fn_core(out_path, merged, false);
 }
