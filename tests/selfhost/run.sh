@@ -434,6 +434,8 @@ fn main() -> i32 { let x = 3; match (x) { 1 => { write_int(1); } else => { write
 fn cls(n: i32) -> i32 { match n { 0 => { return 10; } 1 => { return 20; } else => { return 30; } } } fn main() -> i32 { return cls(0) + cls(1) + cls(9); }|60
 fn bl(b: i32) -> i32 { match b { true => { return 7; } false => { return 0; } } } fn main() -> i32 { return bl(1) + bl(0); }|7
 fn main() -> i32 { let x = 0; match x { 1 => { write_int(1); } 0 => { write_int(9); } else => { write_int(2); } } return 0; }|0
+enum Color { red green blue } fn lbl(c: i32) -> i32 { match c { .red => { return 10; } .green => { return 20; } else => { return 30; } } } fn main() -> i32 { let a = .red; let b = .green; let d = .blue; return lbl(a) + lbl(b) + lbl(d); }|60
+enum Color { red green blue } fn main() -> i32 { let c = Color.blue; return c; }|2
 FLOWS
     if [ -z "$wfail" ]; then
         ok "control flow (while/assignment/comparison): $wcount programs evaluate correctly"
@@ -484,6 +486,7 @@ break_continue|fn main() -> i32 { let i = 0; let s = 0; while (i < 10) { i = i +
 slice_sum|fn sum(xs: []i32) -> i32 { let i = 0; let s = 0; while (i < @len(xs)) { s = s + xs[i]; i = i + 1; } return s; } fn main() -> i32 { let a = [4]i32{ 1, 2, 3, 4 }; let sl = a[0..]; return sum(sl); }
 match_sum|fn cls(n: i32) -> i32 { match n { 0 => { return 10; } 1 => { return 20; } else => { return 30; } } } fn main() -> i32 { return cls(0) + cls(1) + cls(9); }
 match_bool|fn bl(b: i32) -> i32 { match b { true => { return 7; } false => { return 0; } } } fn main() -> i32 { return bl(1) + bl(0); }
+match_enum|enum Color { red green blue } fn lbl(c: i32) -> i32 { match c { .red => { return 10; } .green => { return 20; } else => { return 30; } } } fn main() -> i32 { let a = .red; let b = .green; let d = .blue; return lbl(a) + lbl(b) + lbl(d); }
 ALGOS
     if [ -z "$afail" ]; then
         ok "Z backend agrees with the reference compiler on $acount algorithm programs"

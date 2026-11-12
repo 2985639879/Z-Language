@@ -2707,9 +2707,13 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         if (pos >= @len(src)) {
             break;
         }
-        if (kw_at(src, pos, "struct")) {
-            // 跳过结构体声明（已在预扫描登记）
-            pos += 6;
+        if (kw_at(src, pos, "struct") or kw_at(src, pos, "enum")) {
+            // 跳过 struct/enum 声明（已在预扫描登记）
+            if (kw_at(src, pos, "struct")) {
+                pos += 6;
+            } else {
+                pos += 4;
+            }
             while (pos < @len(src) and ce_peek(src, pos) != 123) {
                 pos += 1;
             }
@@ -3416,7 +3420,8 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
         if (scan >= @len(src)) {
             return;
         }
-        if (not kw_at(src, scan, "struct")) {
+        let is_enum = kw_at(src, scan, "enum");
+        if (not kw_at(src, scan, "struct") and not is_enum) {
             // 跳过当前 token（顶层只找 struct）
             if (ce_peek(src, scan) == 123) {
                 var d: usize = 1;
@@ -3435,7 +3440,11 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
             continue;
         }
         * pos = scan;
-        * pos += 6;
+        if (is_enum) {
+            *pos += 4;
+        } else {
+            *pos += 6;
+        }
         ce_skip_ws(src, pos);
         let no = *pos;
         * pos = sx_scan_ident(src, *pos);
@@ -3477,6 +3486,18 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
             }
             * pos = fa;
             ce_skip_ws(src, pos);
+            if (is_enum) {
+                // 枚举变体：只有名字（可带逗号）
+                if (nf < FE_MAX_FIELDS) {
+                    *(ctx + FE_CTX_FLD_OFF + si * FE_MAX_FIELDS + nf) = fo;
+                    * (ctx + FE_CTX_FLD_LEN + si * FE_MAX_FIELDS + nf) = fa - fo;
+                    nf += 1;
+                }
+                if (ce_peek(src, *pos) == 44) {
+                    *pos += 1;
+                }
+                continue;
+            }
             if (ce_peek(src, *pos) != 58) {
                 *err = true;
                 return;
@@ -4219,9 +4240,72 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         *pos += 1;
                     }
                 } else {
-                    // 整数常量模式
+                    // 前导点模式 `.variant`（Z 的 match 形态）→ 在所有已登记的枚举里找该变体
                     var pv9: usize = 0;
+                    var is_dot_pat = false;
+                    if (ce_peek(src, *pos) == 46) {
+                        *pos += 1;
+                        ce_skip_ws(src, pos);
+                        let vo8 = *pos;
+                        let va8 = sx_scan_ident(src, *pos);
+                        let vl8 = va8 - vo8;
+                        var found8 = false;
+                        var si8: usize = 0;
+                        while (si8 < FE_MAX_STRUCTS) {
+                            if (*(ctx + FE_CTX_ST_LEN + si8) == 0) {
+                                break;
+                            }
+                            let fi8 = fe_ctx_find_field(ctx, si8, src, vo8, vl8);
+                            if (fi8 != usize_max()) {
+                                pv9 = fi8;
+                                found8 = true;
+                                break;
+                            }
+                            si8 += 1;
+                        }
+                        if (not found8) {
+                            *err = true;
+                            return c;
+                        }
+                        * pos = va8;
+                        is_dot_pat = true;
+                    }
                     var neg9 = false;
+                    var is_ec = false;
+                    if (is_dot_pat) {
+                        neg9 = false;
+                    }
+                    if (not (ce_peek(src, *pos) >= 48 and ce_peek(src, *pos) <= 57) and ce_peek(
+                        src, *pos) != 45) {
+                        let eo9 = *pos;
+                        let ea9 = sx_scan_ident(src, *pos);
+                        let el9 = ea9 - eo9;
+                        var eq9 = ea9;
+                        while (eq9 < @len(src) and (src[eq9] == 32 or src[eq9] == 9)) {
+                            eq9 += 1;
+                        }
+                        if (el9 > 0 and eq9 < @len(src) and src[eq9] == 46) {
+                            let esi9 = fe_ctx_find_struct(ctx, src, eo9, el9);
+                            if (esi9 == usize_max()) {
+                                *err = true;
+                                return c;
+                            }
+                            var vk9 = eq9 + 1;
+                            while (vk9 < @len(src) and (src[vk9] == 32 or src[vk9] == 9)) {
+                                vk9 += 1;
+                            }
+                            let vo9 = vk9;
+                            let va9 = sx_scan_ident(src, vk9);
+                            let fi9 = fe_ctx_find_field(ctx, esi9, src, vo9, va9 - vo9);
+                            if (fi9 == usize_max()) {
+                                *err = true;
+                                return c;
+                            }
+                            pv9 = fi9;
+                            * pos = va9;
+                            is_ec = true;
+                        }
+                    }
                     if (ce_peek(src, *pos) == 45) {
                         neg9 = true;
                         * pos += 1;
@@ -5303,6 +5387,35 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         * err = true;
         return c0;
     }
+    // `.variant` → 枚举常量（在所有已登记枚举里找该变体）
+    if (ch == 46) {
+        *pos += 1;
+        ce_skip_ws(src, pos);
+        let dv_o = *pos;
+        let dv_a = sx_scan_ident(src, *pos);
+        let dv_l = dv_a - dv_o;
+        var dsi: usize = 0;
+        var dfi: usize = usize_max();
+        while (dsi < FE_MAX_STRUCTS) {
+            if (*(ctx + FE_CTX_ST_LEN + dsi) == 0) {
+                break;
+            }
+            let dfnd = fe_ctx_find_field(ctx, dsi, src, dv_o, dv_l);
+            if (dfnd != usize_max()) {
+                dfi = dfnd;
+                break;
+            }
+            dsi += 1;
+        }
+        if (dfi == usize_max()) {
+            *err = true;
+            return c0;
+        }
+        * pos = dv_a;
+        * (code + c0) = 0xb8;
+        put32le(code, c0 + 1, dfi as u32);
+        return c0 + 5;
+    }
     if (ch == 40) {
         *pos += 1;
         var c = fe_expr(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
@@ -5504,10 +5617,35 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             put32le(code, c + 1, 0);
             return c + 5;
         }
-        // 变量（可能是结构体：后跟 `.字段`）
+        // 变量（可能是结构体：后跟 `.字段`）；不是变量时尝试**枚举常量** `Enum.variant`
         let sym = fe_sym_find(so, sl, *ns, src, no, nl);
         if (sym == usize_max()) {
-            *err = true;
+            var ek = *pos;
+            while (ek < @len(src) and (src[ek] == 32 or src[ek] == 9 or is_line_end(src[ek]))) {
+                ek += 1;
+            }
+            if (ek < @len(src) and src[ek] == 46) {
+                let esi = fe_ctx_find_struct(ctx, src, no, nl);
+                if (esi != usize_max()) {
+                    var vk = ek + 1;
+                    while (vk < @len(src) and (src[vk] == 32 or src[vk] == 9 or is_line_end(src[
+                        vk]))) {
+                        vk += 1;
+                    }
+                    let vo = vk;
+                    let va = sx_scan_ident(src, vk);
+                    let fi = fe_ctx_find_field(ctx, esi, src, vo, va - vo);
+                    if (fi == usize_max()) {
+                        *err = true;
+                        return c0;
+                    }
+                    * pos = va;
+                    * (code + c0) = 0xb8; // mov eax, tag
+                    put32le(code, c0 + 1, fi as u32);
+                    return c0 + 5;
+                }
+            }
+            * err = true;
             return c0;
         }
         var slot = *(ctx + FE_CTX_VBASE + sym);

@@ -1,0 +1,29 @@
+module main;
+
+// 参考实现版：枚举变体 match（.red/.green/.blue；10+20+30 = 60），用于与 Z 后端交叉验证。
+enum Color {
+    red
+    green
+    blue
+}
+
+fn lbl(c: Color) -> i32 {
+    match c {
+        .red => {
+            return 10;
+        }
+        .green => {
+            return 20;
+        }
+        else => {
+            return 30;
+        }
+    }
+}
+
+fn main() -> i32 {
+    let a: Color = .red;
+    let b: Color = .green;
+    let c: Color = .blue;
+    return lbl(a) + lbl(b) + lbl(c);
+}
