@@ -47,11 +47,15 @@ extern fn CloseHandle(h: *mut u8) -> i32;
 
 extern fn GetLastError() -> u32;
 
-extern fn GetModuleHandleA(name: str) -> *mut u8;
+// 三个 `LPCSTR` 入口：**形参必须是裸指针，不是 Z 的 `str`**（`str` 是两字 / 16 字节
+// 聚合，MS x64 ABI 按引用传递，Win32 侧收到的是结构体地址而不是字符指针）。
+// 转换点见 `std/iocp.z` 的 `iocp_cstr`，惯用法是取字面量首字节地址
+// `(&s[0]) as *mut u8`（`.rdata` 里的字面量自带结尾 0）。
+extern fn GetModuleHandleA(name: *mut u8) -> *mut u8;
 
-extern fn LoadLibraryA(name: str) -> *mut u8;
+extern fn LoadLibraryA(name: *mut u8) -> *mut u8;
 
-extern fn GetProcAddress(mod: *mut u8, name: str) -> *mut u8;
+extern fn GetProcAddress(mod: *mut u8, name: *mut u8) -> *mut u8;
 
 extern fn CreateThread(attrs: *mut u8, stack: usize, start: fn (*mut u8) -> u32, arg: *mut u8,
     flags: u32, id: *mut u32) -> *mut u8;

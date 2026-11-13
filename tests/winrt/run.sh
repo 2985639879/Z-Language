@@ -12,12 +12,19 @@
 #      PostQueuedCompletionStatus）+ 完成结果封装（GetOverlappedResult / CancelIoEx）
 #      + worker join（WaitForSingleObject），以及 WS2_32 的重叠 I/O / 地址层入口
 #      （WSARecv / WSASend / accept / bind / setsockopt）。
+#      另有一条 **ABI 断言**（7b）：`GetModuleHandleA` / `LoadLibraryA` /
+#      `GetProcAddress` 的字符串形参在生成的 C 里必须是 `uint8_t*`（Win32 的 `LPCSTR`），
+#      **不能**是 Z 的 `zstr`（两个字 / 16 字节聚合 → MS x64 按引用传递 → 真机上
+#      Win32 收到的是结构体地址，`AcceptEx` 永远解析不到）。
 #      **诚实性说明**：其中只有 GetOverlappedResult / CancelIoEx 是夹具独有的（zrt 基线
 #      不导入，用同工具链编出的 GUI 程序导入表反证）；bind / setsockopt /
 #      WaitForSingleObject 因为 zrt 自己也导入，断言只是「必要条件」，不能单独证明是
-#      夹具在调用它们 —— 写在这里，免得把门禁读得太强。
-#      **注意**：以上 IOCP 条目只证明「编得过、连得上真 API」，不证明能在 Windows 上跑通
-#      （仓库没有 Windows 机器；见 std/iocp.z 文件头的「平台边界」）。
+#      夹具在调用它们 —— 写在这里，免得把门禁读得太强。7b 同理：LoadLibraryA /
+#      GetProcAddress 不在 zrt 基线里，GetModuleHandleA 在（zrt 自己就要它），
+#      所以后者的导入表那一半只是必要条件，真正有区分力的是生成 C 的形参形状。
+#      **注意**：以上 IOCP 条目只证明「编得过、连得上真 API、签名是 Win32 的形状」，
+#      不证明能在 Windows 上跑通（仓库没有 Windows 机器；见 std/iocp.z 文件头的
+#      「平台边界」）。
 #   5) **新语言特性在 Windows 目标上的落地**（`tests/winrt/features_*.z`，共 4 个夹具）：
 #      `defer`（块 + 语句形态，其中 defer 体里发真 Win32 调用）、`comptime` 块 +
 #      编译期反射（@sizeOf/@alignOf/@fieldCount/@typeKind）、可选值 `?T`
@@ -163,6 +170,42 @@ if [ "$iocp_ok" -eq 1 ]; then
         bad "IOCP result APIs are not fixture-specific" "$(grep -E '^API (GetOverlappedResult|CancelIoEx)' "$TMP/gui_imports.txt")"
     else
         ok "IOCP fixtures import GetOverlappedResult/CancelIoEx (fixture-only) + bind/setsockopt/WaitForSingleObject"
+    fi
+fi
+
+# 7b) ABI：`std/iocp.z` 的 WinApi 表里三个 `LPCSTR` 入口必须是**裸指针**形参。
+#     判据用**生成的 C**（`--keep-c`，在临时目录里编，不写仓库的 build/）：
+#       extern uint8_t* LoadLibraryA(uint8_t* name);          ← 现在（= LPCSTR，一个字）
+#       extern uint8_t* LoadLibraryA(zstr name);             ← 修之前（两字聚合，按引用传）
+#     三条正向断言 + 一条反向断言（一旦退回 zstr 形态，门禁立刻红）。
+if [ "$iocp_ok" -eq 1 ] && [ -f "$TMP/iocp_accept.exe" ]; then
+    mkdir -p "$TMP/abi"
+    if ( cd "$TMP/abi" && "$Z" build "$ROOT/tests/winrt/iocp_accept.z" -o "$TMP/abi/iocp_accept.exe" \
+            --target x86_64-windows-gnu --keep-c >"$TMP/abi/build.log" 2>&1 ) \
+       && [ -f "$TMP/abi/build/iocp_accept.c" ]; then
+        ABIC="$TMP/abi/build/iocp_accept.c"
+        abi_bad=""
+        for decl in "extern uint8_t* GetModuleHandleA(uint8_t* name);" \
+                    "extern uint8_t* LoadLibraryA(uint8_t* name);" \
+                    "extern uint8_t* GetProcAddress(uint8_t* mod, uint8_t* name);"; do
+            grep -Fqx "$decl" "$ABIC" || abi_bad="$abi_bad [missing: $decl]"
+        done
+        # 反向：三个入口的形参一旦退回 Z 的 str（C 里是 zstr），就是 ABI 回归
+        if grep -Eq '(GetModuleHandleA|LoadLibraryA|GetProcAddress)\(zstr' "$ABIC"; then
+            abi_bad="$abi_bad [zstr-by-value: $(grep -E '(GetModuleHandleA|LoadLibraryA|GetProcAddress)\(zstr' "$ABIC" | head -3 | tr '\n' ' ')]"
+        fi
+        # 调用点同理：`get_proc` 的实参必须是 uint8_t*，不能是结构体地址
+        grep -Fq 'uint8_t* (*gp)(uint8_t*, uint8_t*)' "$ABIC" || abi_bad="$abi_bad [get_proc call site is not (uint8_t*, uint8_t*)]"
+        for sym in GetModuleHandleA LoadLibraryA GetProcAddress; do
+            grep -qx "API $sym" "$TMP/iocp_imports.txt" || abi_bad="$abi_bad [not imported: $sym]"
+        done
+        if [ -z "$abi_bad" ]; then
+            ok "IOCP LPCSTR params are bare char* in the generated C (not two-word zstr): GetModuleHandleA/LoadLibraryA/GetProcAddress(uint8_t*)"
+        else
+            bad "IOCP LPCSTR ABI (generated C)" "$abi_bad"
+        fi
+    else
+        bad "IOCP LPCSTR ABI: could not keep generated C" "$(tail -5 "$TMP/abi/build.log")"
     fi
 fi
 

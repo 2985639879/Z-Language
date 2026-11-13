@@ -4205,6 +4205,292 @@ if [ -x "$TMP/zcalc" ]; then
     fi
 fi
 
+# 55) **错误通道"落到末尾" / `try { … }` 块 / 错误值重抛 / 裸指针写门禁**
+#
+#     背景（三处真实缺陷，全部是"能编能跑但算错"）：
+#     ① **可失败函数落到函数体末尾**（隐式 `return;`）以前只在"函数体里一个 `return` 都没有"
+#        时才发射 `xor edx,edx`。于是 `fn f(a) -> !void { if (a == 0) { return error.bad; }
+#        io.println("ok"); }` 的成功路径把 rdx 的残留（`io.println` 用它当长度寄存器 = 3）
+#        交给调用方 → `f(1) catch |e| …` 走**错误**分支（参考实现不走）。
+#     ② `return <catch 绑定>;`（把错误值原样重抛）以前掉进通用 `return <expr>` 路径：只把
+#        tag 装进 eax、再把 edx 清零 → 调用方读到"成功 + 值 = tag"（`forward_err=1` 而不是
+#        `-1`，退出码还是 0）。
+#     ③ `try { … }` 块不在后端固定面里，于是块内未处理的可失败调用让整个文件 "bad expression"。
+#
+#     判据：① 每个程序参考实现与 Z 后端都产出可执行文件；② stdout 逐字节相同 + 退出码相同；
+#     ③ 期望值**钉住**（两边一起退化也会"一致"，所以必须钉具体输出）；
+#     ④ 指针解引用**读**必须是一句点名构造的 E0901（且不产出二进制），不是 "bad expression"。
+if [ -x "$TMP/zcalc" ]; then
+    EP="$TMP/errptr"
+    mkdir -p "$EP"
+    ep_ok=1
+    ep_msg=""
+    ep_case() { # $1 = 名字 $2 = 源码 $3 = 必须出现的 stdout 片段
+        ep_name="$1"; ep_src="$2"; ep_pin="$3"
+        if ! "$Z" build "$ep_src" -o "$EP/$ep_name.ref" >"$EP/$ep_name.reflog" 2>&1; then
+            ep_ok=0; ep_msg="$ep_msg $ep_name(reference-build:$(tail -1 "$EP/$ep_name.reflog"))"; return
+        fi
+        if ! "$TMP/zcalc" "$EP/$ep_name.zbin" "@$ep_src" >"$EP/$ep_name.clog" 2>&1; then
+            ep_ok=0; ep_msg="$ep_msg $ep_name(Z-build:$(tail -1 "$EP/$ep_name.clog"))"; return
+        fi
+        chmod +x "$EP/$ep_name.zbin" 2>/dev/null || true
+        "$EP/$ep_name.ref" >"$EP/$ep_name.ref.out" 2>/dev/null
+        ep_rrc=$?
+        "$EP/$ep_name.zbin" >"$EP/$ep_name.z.out" 2>/dev/null
+        ep_zrc=$?
+        if ! cmp -s "$EP/$ep_name.ref.out" "$EP/$ep_name.z.out"; then
+            ep_ok=0; ep_msg="$ep_msg $ep_name(stdout-diff:$(diff "$EP/$ep_name.ref.out" "$EP/$ep_name.z.out" | head -2 | tr '\n' ' '))"; return
+        fi
+        if [ "$ep_rrc" != "$ep_zrc" ]; then
+            ep_ok=0; ep_msg="$ep_msg $ep_name(rc ref=$ep_rrc z=$ep_zrc)"; return
+        fi
+        if ! grep -qF -e "$ep_pin" "$EP/$ep_name.z.out"; then
+            ep_ok=0; ep_msg="$ep_msg $ep_name(pin missing: $ep_pin)"; return
+        fi
+        :
+    }
+    # (a) 可失败函数落到末尾 = 成功（不能带出假 tag）；对照：真错误仍然传播
+    cat > "$EP/fallthrough.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn f(a: i32) -> !void {
+    if (a == 0) {
+        return error.bad;
+    }
+    io.println("ok");
+}
+
+fn g(a: i32) -> !i32 {
+    if (a == 0) {
+        return error.bad;
+    }
+    return a * 2;
+}
+
+fn main() -> !void {
+    f(1) catch |e| {
+        io.println("f-wrong-error-branch");
+    };
+    f(0) catch |e| {
+        io.println("f-caught");
+    };
+    let q = g(0) catch |e| {
+        io.println("g-caught");
+        return;
+    };
+    io.print("g=");
+    io.print_int(q as i64);
+    io.newline();
+    io.println("end");
+}
+ZEOF
+    ep_case fallthrough "$EP/fallthrough.z" "ok"
+    # (b) `try { … }` 块：块内未处理的可失败调用向外传播（含载荷），成功路径继续
+    #     参考实现要求非 void 被调方的 catch handler 交出值或 return，所以 handler 末尾 `return;`。
+    cat > "$EP/tryblock.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+error Small {
+    bad: i32
+    worse
+}
+
+fn safe_div(a: i32, b: i32) -> Small!i32 {
+    if (b == 0) {
+        return error.bad(77);
+    }
+    return a / b;
+}
+
+fn flow(a: i32, b: i32) -> Small!i32 {
+    try {
+        let x = safe_div(a, b);
+        let y = safe_div(x, 2);
+        io.print("block=");
+        io.print_int(y as i64);
+        io.newline();
+    }
+    return 0;
+}
+
+fn main() -> !void {
+    let q1 = flow(100, 5) catch |e| {
+        match e {
+            .bad(code) => {
+                io.print("caught-payload=");
+                io.print_int(code as i64);
+                io.newline();
+            }
+            .worse => {
+                io.println("caught-worse");
+            }
+        }
+        return;
+    };
+    io.print("ok=");
+    io.print_int(q1 as i64);
+    io.newline();
+    let q2 = flow(100, 0) catch |e| {
+        match e {
+            .bad(code) => {
+                io.print("caught-payload=");
+                io.print_int(code as i64);
+                io.newline();
+            }
+            .worse => {
+                io.println("caught-worse");
+            }
+        }
+        return;
+    };
+    io.print("ok2=");
+    io.print_int(q2 as i64);
+    io.newline();
+}
+ZEOF
+    ep_case tryblock "$EP/tryblock.z" "caught-payload=77"
+    # (c) `return <catch 绑定>;` 把错误值原样重抛（tag 不能当返回值）
+    cat > "$EP/reraise.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn safe_div(a: i32, b: i32) -> !i32 {
+    if (b == 0) {
+        return error.divide_by_zero;
+    }
+    return a / b;
+}
+
+fn forward(a: i32, b: i32) -> !i32 {
+    let q = safe_div(a, b) catch |e| {
+        return e;
+    };
+    return q;
+}
+
+fn forward_or(a: i32, b: i32, d: i32) -> i32 {
+    let q = forward(a, b) catch |e| {
+        return d;
+    };
+    return q;
+}
+
+fn main() -> i32 {
+    io.print_int(forward_or(9, 3, -1) as i64);
+    io.newline();
+    io.print_int(forward_or(9, 0, -1) as i64);
+    io.newline();
+    io.print_int(forward_or(9, 0, -7) as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    ep_case reraise "$EP/reraise.z" "-7"
+    # (d) 裸指针**写**：帧槽地址模型（`*P = v;` / `*(P + k) = v;` / `(*P)[i] = v;` / `(*P).f = v;`）
+    cat > "$EP/ptrstore.z" <<'ZEOF'
+#![unsafe]
+module main;
+
+import std.io;
+
+struct Pair {
+    x: i32
+    y: i32
+}
+
+fn fill(flag: bool, v: u8, out: *mut u8) -> i32 {
+    if (flag) {
+        *(out + 0) = 1;
+    }
+    * (out + 1) = v;
+    return 0;
+}
+
+fn fill_array(p: *mut [4]u8) -> void {
+    (*p)[0] = 7;
+    (*p)[1] = 8;
+    (*p)[3] = 9;
+}
+
+fn fill_pair(p: *mut Pair) -> void {
+    (*p).x = 5;
+    (*p).y = 6;
+}
+
+fn main() -> i32 {
+    var buf: [4]u8 = [4]u8{ 0, 0, 0, 0 };
+    let p = (&mut buf[0]) as *mut u8;
+    let _r = fill(true, 9, p);
+    io.print_int(buf[0] as i64);
+    io.print(" ");
+    io.print_int(buf[1] as i64);
+    io.println("");
+    var buf2: [4]u8 = [4]u8{ 0, 0, 0, 0 };
+    let p2 = (&mut buf2[0]) as *mut u8;
+    let _r2 = fill(false, 7, p2);
+    io.print_int(buf2[0] as i64);
+    io.print(" ");
+    io.print_int(buf2[1] as i64);
+    io.println("");
+    var a: [4]u8 = [4]u8{ 0, 0, 0, 0 };
+    fill_array((&mut a[0]) as *mut [4]u8);
+    io.print_int(a[0] as i64);
+    io.print_int(a[1] as i64);
+    io.print_int(a[2] as i64);
+    io.print_int(a[3] as i64);
+    io.println("");
+    var q = Pair { x: 0, y: 0 };
+    fill_pair((&mut q) as *mut Pair);
+    io.print_int(q.x as i64);
+    io.print_int(q.y as i64);
+    io.println("");
+    var single: i32 = 1;
+    let sp = (&mut single) as *mut i32;
+    *sp = 42;
+    io.print_int(single as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    ep_case ptrstore "$EP/ptrstore.z" "7809"
+    # (e) 指针解引用**读**：必须是点名的 E0901（不是 "bad expression"），且不产出二进制
+    cat > "$EP/ptrread.z" <<'ZEOF'
+#![unsafe]
+module main;
+
+import std.io;
+
+fn pick(p: *mut i32) -> i32 {
+    return *p;
+}
+
+fn main() -> i32 {
+    var v: i32 = 7;
+    let p = (&mut v) as *mut i32;
+    io.print_int(pick(p) as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    if "$TMP/zcalc" "$EP/ptrread.zbin" "@$EP/ptrread.z" >"$EP/ptrread.clog" 2>&1; then
+        ep_ok=0; ep_msg="$ep_msg ptrread(pointer-deref-read was accepted; it is outside the fixed surface)"
+    elif ! grep -q "E0901" "$EP/ptrread.clog" || ! grep -qF "指针解引用读" "$EP/ptrread.clog"; then
+        ep_ok=0; ep_msg="$ep_msg ptrread(not-an-explicit-refusal:$(head -1 "$EP/ptrread.clog"))"
+    elif [ -x "$EP/ptrread.zbin" ]; then
+        ep_ok=0; ep_msg="$ep_msg ptrread(a binary was emitted for a refused construct)"
+    fi
+    if [ "$ep_ok" = "1" ]; then
+        ok 'error channel + raw pointers: fallible fall-through is a success (no leaked rdx tag), `return <catch binding>` re-raises the error value, `try { … }` blocks propagate with payload, and the raw-pointer write surface (`*P = v;` / `*(P + k) = v;` / `(*P)[i] = v;` / `(*P).f = v;` over `&x` / `&a[i]` / `&s.f` frame addresses) matches the reference byte for byte (deref *read* is an explicit E0901)'
+    else
+        bad "error channel / raw pointer gate" "$ep_msg"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

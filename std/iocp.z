@@ -52,9 +52,10 @@
 //! `handler: fn (&Request, &mut Response) -> void` 完全同一机制），真正的符号由
 //! **平台绑定**注入 —— 仓库里目前就是下面的交叉编译夹具：
 //!
-//! * `tests/winrt/iocp_reactor.z`：`extern fn CreateIoCompletionPort` 等声明 +
-//!   `WinApi { create_port: CreateIoCompletionPort, ... }` 表，并覆盖
-//!   `start_worker` → `stop` → `join_all`；
+//! * `tests/winrt/iocp_reactor.z`：`extern fn CreateIoCompletionPort` 等声明 + 从
+//!   `iocp_winapi_stub()` 起步**逐字段赋值**（`var api = iocp_winapi_stub();
+//!   api.create_port = CreateIoCompletionPort; ...` —— Z 不支持跨模块的
+//!   `WinApi { ... }` 字面量构造，已实测），并覆盖 `start_worker` → `stop` → `join_all`；
 //! * `tests/winrt/iocp_accept.z`：同上，覆盖地址层（`bind` + `setsockopt`）、
 //!   accept / 重叠收发 / scatter-gather 入口、`GetOverlappedResult`、`CancelIoEx`。
 //!
@@ -70,12 +71,14 @@
 //!    出现 `CreateIoCompletionPort` / `GetQueuedCompletionStatus` /
 //!    `PostQueuedCompletionStatus` / `WaitForSingleObject` / `GetOverlappedResult` /
 //!    `CancelIoEx`（kernel32）与 `WSARecv` / `WSASend` / `accept` / `bind` /
-//!    `setsockopt`（WS2_32）；
+//!    `setsockopt`（WS2_32）；同一门禁还用 `--keep-c` 的**生成 C** 断言三个 `LPCSTR`
+//!    入口的形参是 `uint8_t*`（见下面第 3 条），静态形状错就红；
 //! 2. **主机执行**（`z test std`，Linux）：只跑纯 Z 逻辑的那些 `#[test]`
 //!    （完成键编解码、`dispatch` 计数、`OP_STOP` 语义、`OVERLAPPED` 字段回环、
 //!    worker 句柄数组与 join 的成败两条路径、accept 槽位与 `SO_UPDATE_ACCEPT_CONTEXT`
 //!    的调用点、`sockaddr_in` 布局与 `htons`、`poll_result`/`cancel` 的返回值透传、
-//!    scatter-gather 的 `WSABUF` 数组与 `count == 0` 拒绝），
+//!    scatter-gather 的 `WSABUF` 数组与 `count == 0` 拒绝、[`iocp_cstr`] 真的把字面量
+//!    转成 NUL 结尾的 `char*`），
 //!    用的是 Z 写的**全 stub API 表**（`iocp_winapi_stub()` / `stub_*`），
 //!    不是真 Windows 调用。
 //!
@@ -88,16 +91,30 @@
 //!    `SO_UPDATE_ACCEPT_CONTEXT` 被抄成 `0x7009`（同头里的 `SO_MAXDG`），已改成
 //!    `0x700B` —— 这类「抄错一个数字」的错误是真机上 `setsockopt` 直接返回
 //!    `WSAENOPROTOOPT` 的形态，静态检查抓不到，只能逐条对头文件；
-//! 2. [`Overlapped`] 的 x64 布局（8+8+4+4+8 = 32 字节）只按 Win32 头文件手抄，
-//!    没有运行时 sizeof 断言（跨平台二进制里也没法断言）；[`SockAddrIn`] 的 16 字节
-//!    布局同理（主机侧只有 `@sizeOf(SockAddrIn) == 16` 的断言，不是 Windows 上的）；
+//! 2. [`Overlapped`] 的 x64 布局（8+8+4+4+8 = 32 字节）只按 Win32 头文件手抄；
+//!    主机侧（Linux x86_64）**有** `@sizeOf(Overlapped) == 32` 的断言，但它断的是
+//!    Linux x86_64 的布局，不是 MS x64 的 sizeof（跨平台二进制里也没法断言）；
+//!    [`SockAddrIn`] 的 16 字节布局同理（主机侧只有 `@sizeOf(SockAddrIn) == 16`，
+//!    不是 Windows 上的）；
 //! 3. `AcceptEx` 走 `GetModuleHandleA` / `LoadLibraryA` + `GetProcAddress` 动态解析
 //!    （**不用 `-lmswsock`**：Windows 链接行不含它，直接 `extern fn AcceptEx` 会
-//!    被 lld 报 undefined symbol，已实测）。RFC-0011 函数指针调用约定未运行时验证；
-//!    **而且这条路径在真机上还有第二个问题**：三个字符串参数用的是 Z 的 `str`
-//!    （两字胖指针），与 Win32 的 `LPCSTR` 不等价，见「已知缺口」第 7 条 ——
-//!    所以 `accept_ex_raw()` 大概率解析不到 `mswsock!AcceptEx`，实际会走
-//!    `submit_accept_blocking` 的阻塞回退；
+//!    被 lld 报 undefined symbol，已实测）。没跑过的是**运行期**那一半：RFC-0011
+//!    函数指针的调用约定、解析出来的 `FARPROC` 转成 `fn (...)` 再调用。
+//!    **签名这一层已经是真的 Win32 签名**：三个字符串实参在 Win32 侧是 `LPCSTR`，
+//!    表里因此声明成 `*mut u8`（一个字），而不是 Z 的 `str`（两字 / 16 字节聚合）。
+//!    这不是风格问题：MS x64 ABI 对 16 字节聚合**按引用**传递，所以 `fn (str)` 的
+//!    实现到真机上会在 RCX 里收到**指向栈上临时结构体的指针**，`accept_ex_raw()`
+//!    因此必然解析不到 `mswsock!AcceptEx`、静默退化到 `submit_accept_blocking` 的
+//!    阻塞回退（等价 C 是 `extern uint8_t* LoadLibraryA(zstr);`，`zig cc -target
+//!    x86_64-windows-gnu -S` 实测的调用点是 `leaq -40(%rbp),%rcx; callq
+//!    LoadLibraryA` —— 递进 RCX 的是**结构体地址**）。
+//!    现在字面量经 [`iocp_cstr`] 取 NUL 结尾的 `char*`，生成的 C 里是
+//!    `extern uint8_t* LoadLibraryA(uint8_t* name);` /
+//!    `uint8_t* (*gp)(uint8_t*, uint8_t*) = ...; gp(mod, name)`，
+//!    同一工具链编出来的调用点是 `leaq .L.str(%rip),%rcx; callq LoadLibraryA`
+//!    —— RCX 就是**字符指针本身**。这个形状由 `tests/winrt/run.sh` 的 7b 断言钉住
+//!    （退回 `zstr` 门禁立刻红），而且绑定侧写回 `str` 会被前端以
+//!    E0202 直接拒绝（实测：`api.get_module = GetModuleHandleA;` 两侧函数类型不等）；
 //! 4. 多线程 worker（[`Reactor.start_worker`] / [`iocp_worker_entry`] /
 //!    [`Reactor.join_worker`] / [`Reactor.join_all`]）：线程创建、`OP_STOP` 停止握手、
 //!    `WaitForSingleObject` 等待、多个 worker 抢同一端口的并发行为都没跑过
@@ -108,9 +125,24 @@
 //!    夹具里有真 socket 的准备代码，却**没有一个在 Windows 上执行过**。
 //!
 //! 换句话说：**这是真反应堆（真队列结构、真派发逻辑、真 API 表），但没有任何一句
-//! Windows 调用执行过**；而且表里的字符串参数与 Win32 的 `LPCSTR` 不等价（已知缺口 7），
-//! 所以「真 API 签名」这句话对那三个字段不成立。真机验收需要一个 Windows runner
-//! 跑回环 socket。
+//! Windows 调用执行过**。表里的签名（含那三个 `LPCSTR` 实参）现在按 Win32 头 /
+//! MS x64 ABI 对齐了，但「签名对」不等于「跑得通」：真机验收仍需要一个 Windows
+//! runner 跑回环 socket。
+//!
+//! **本轮之后仍然「只编译、从未执行」的部分**（逐条对着代码）：
+//!
+//! * 全部 23 个 `WinApi` 字段指向的真实 Win32 / WinSock 函数（一次都没被调用过）；
+//! * `accept_ex_raw()` 的整条动态解析链（`GetModuleHandleA` → `LoadLibraryA` →
+//!   `GetProcAddress`）以及把 `FARPROC` 当 `fn (...)` 调用的那一步；
+//! * 所有 `submit_*`（`WSARecv` / `WSASend` / `AcceptEx` / 阻塞 `accept` 回退）与
+//!   地址层（`bind` / `listen` / `setsockopt`）；
+//! * `CreateThread` + `WaitForSingleObject` + `CloseHandle` 组成的 worker 生命周期；
+//! * `GetQueuedCompletionStatus` / `PostQueuedCompletionStatus` 的真实队列行为
+//!   （主机测试里这是 stub，`poll_one` 永远读到 `WAIT_TIMEOUT`）。
+//!
+//! 反过来，**本轮之后有静态证据的**是：签名与 Win32 头一致（上述 7b 断言 + 编译期
+//! 类型绑定，退回 `str` 会被 E0202 直接拒绝）、逻辑在 Linux 上以 stub 表跑通
+//! （`z test std` 的 17 个 `#[test]`）、PE 导入表里有那些符号。
 //!
 //! # 用法（只交叉编译，不执行）
 //!
@@ -122,6 +154,12 @@
 //!
 //! 下面每一条都对着**代码**逐条核对过（不是对着愿望）：成立与否、证据在哪、以及
 //! 核对中新发现的缺口都写在这里。**已经修掉的问题不留在缺口表里**，只在原处留一句。
+//!
+//! 按这条规矩，上一版的第 7 条（[`WinApi.get_module`] / [`WinApi.load_library`] /
+//! [`WinApi.get_proc`] 的字符串形参是 Z 的 `str` 而不是 Win32 的 `LPCSTR`，真机上
+//! 必解析不到 `mswsock!AcceptEx`）**已经修掉，因此不在下表**：三个字段现在是
+//! `*mut u8`，字面量经 [`iocp_cstr`] 转换；判据与历史留在「平台边界」第 3 条、
+//! [`iocp_cstr`] 的文档和 `tests/winrt/run.sh` 的 7b 断言里。
 //!
 //! 1. **`stop` 的停止握手按端口并发上限投递 —— 仍然成立。** `Reactor.stop` 里的
 //!    `while (i < self.workers)` 投递 `workers` 个 `OP_STOP`，而 `workers` 是
@@ -157,27 +195,6 @@
 //! 6. **`poll_result` / `cancel` 的错误码只有一份 —— 仍然成立。** `win_error` 是一个
 //!    `AtomicI32`，多线程共用；不是「每线程」的错误上下文，跨线程诊断需要调用方自己带。
 //!    `join_worker` 也会往里写（见 [`Reactor.last_win_error`] 的文档）。
-//! 7. **签名表里的字符串参数不是 Win32 的 `LPCSTR` —— 原文档完全没有这一条，
-//!    是本次核对里最要紧的发现。** [`WinApi.get_module`] / [`WinApi.load_library`] /
-//!    [`WinApi.get_proc`] 的形参是 Z 的 `str`
-//!    （`struct { const uint8_t* ptr; size_t len }`，两个字），Win32 要的是 NUL 结尾的
-//!    `char*`。MS x64 ABI 对 16 字节聚合**按引用**传递，所以夹具里的
-//!    `extern fn LoadLibraryA(name: str)` 到真机上收到的是**指向栈上临时结构体的
-//!    指针**，不是字符指针。等价 C 声明用同一工具链
-//!    （`zig cc -target x86_64-windows-gnu -S`）编出来是
-//!
-//!    ```c
-//!    typedef struct { const uint8_t* ptr; size_t len; } zstr;
-//!    extern uint8_t* LoadLibraryA(zstr);
-//!    uint8_t* g(void) { return LoadLibraryA((zstr){ (const uint8_t*)"k", 1 }); }
-//!    /* 汇编：movq %rax,-32(%rbp); movq $1,-24(%rbp); leaq -32(%rbp),%rdx; callq LoadLibraryA */
-//!    ```
-//!
-//!    即 RCX 拿到的是结构体地址。于是 `accept_ex_raw` 在真机上**必然**解析失败
-//!    → `submit_accept` 返回 -1 → 退化到 `submit_accept_blocking`。
-//!    绑定侧的修法（`tests/winrt/features_*.z` 就是这么写的）：字符串参数声明成
-//!    `*mut u8`，用 `(&"literal"[0]) as *mut u8` 取 NUL 结尾的 `char*`。
-//!    改 [`WinApi`] 表本身的字段类型属于**接口变更**（牵动所有注入点），本次没动。
 
 import std.sync;
 
@@ -256,7 +273,7 @@ pub const SOL_SOCKET: i32 = 0xFFFF;
 /// 值取自随工具链发布的 MinGW 头（`winsock.h` / `mswsock.h`：`0x700B`）。
 /// 本文件早先写成 `0x7009` —— 同一个头里那是 `SO_MAXDG`（最大数据报尺寸），真机上
 /// `setsockopt` 会直接以 `WSAENOPROTOOPT` 失败。这是本模块唯一一处「照着文档抄错
-/// 数字」的缺陷，已按头文件改正（见模块头「已知缺口」最后一条）。
+/// 数字」的缺陷，已按头文件改正（见模块头「平台边界」第 1 条）。
 pub const SO_UPDATE_ACCEPT_CONTEXT: i32 = 0x700B;
 
 /// `WaitForSingleObject` 的「已信号」返回值（`WAIT_OBJECT_0`）。
@@ -365,7 +382,8 @@ pub struct WsaBuf {
 /// `OVERLAPPED`（`ULONG_PTR Internal; ULONG_PTR InternalHigh; DWORD Offset;
 /// DWORD OffsetHigh; HANDLE hEvent;`）。
 ///
-/// x64 布局 8+8+4+4+8 = 32 字节。**没有运行时 sizeof 断言**（见模块头「平台边界」）。
+/// x64 布局 8+8+4+4+8 = 32 字节。主机侧有 `@sizeOf(Overlapped) == 32` 的断言，但那
+/// 断的是 Linux x86_64 的布局，**不是 MS x64 的 sizeof**（见模块头「平台边界」第 2 条）。
 pub struct Overlapped {
     internal: usize
     internal_high: usize
@@ -463,6 +481,30 @@ pub fn iocp_overlapped_progress(ov: &Overlapped) -> u32 {
 // 4. Win32 / WinSock API 签名表（由平台绑定注入真符号）
 // ---------------------------------------------------------------------------
 
+/// Z 字符串 → Win32 的 `LPCSTR`（NUL 结尾的 `char*`）。
+///
+/// **为什么不能直接把 `str` 传给 Win32 入口**：Z 的 `str` 是
+/// `struct { const uint8_t* ptr; size_t len; }`（两个字 / 16 字节聚合），MS x64 ABI 对
+/// 16 字节聚合**按引用**传递 —— 真机上 `LoadLibraryA(name)` 会在 RCX 里收到**指向栈上
+/// 临时结构体的指针**，而不是字符指针。所以 [`WinApi.get_module`] /
+/// [`WinApi.load_library`] / [`WinApi.get_proc`] 的字符串形参一律是 `*mut u8`，
+/// 调用方必须先做这一步转换（`tests/winrt/features_*.z` / 本文件的 `accept_ex_raw`
+/// 用同一个惯用法）。
+///
+/// 惯用法就是「取字符串首字节的地址」：`(&s[0]) as *mut u8`。为什么它是对的：
+/// 1. Z 字符串字面量在生成的 C 里是 C 字符串字面量（`(zstr){ (const uint8_t*)"mswsock.dll", 11 }`），
+///    `.rdata` 里自带结尾的 `0`；
+/// 2. 因此「首字节地址」是一个合法的 NUL 结尾 `char*`，长度字 `len` 被彻底丢掉
+///    —— 这正是 Win32 要的形状（Win32 不认长度，只认 `\0`）。
+///
+/// **前提**（调用方必须自己保证）：`s` 的底层缓冲必须以 `0` 结尾**并且**活到系统调用
+/// 返回。本文件只对字面量用它；对 `text.concat` 之类算出来的 `str` 直接用它是错的
+/// （没有结尾 0），那种情况必须自己分配 `len + 1` 字节并写 0。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_cstr(s: str) -> *mut u8 {
+    return (&s[0]) as *mut u8;
+}
+
 /// 反应堆依赖的全部 Win32 / WinSock 签名（手抄自 MinGW 头文件）。
 ///
 /// 每个字段都是 RFC-0011 函数指针；真符号由平台绑定（`tests/winrt/iocp_*.z` 里的
@@ -496,15 +538,21 @@ pub fn iocp_overlapped_progress(ov: &Overlapped) -> u32 {
 /// * `sock_bind` → `bind(SOCKET, const struct sockaddr*, int) -> int`
 /// * `sock_setopt` → `setsockopt(SOCKET, int, int, const char*, int) -> int`
 ///   （`SO_UPDATE_ACCEPT_CONTEXT` 走它）
+///
+/// **字符串形参的形状是本接口的要害**：`LPCSTR` 对应的字段类型是 `*mut u8`（一个字），
+/// 这是 Win32 的真签名。不能用 Z 的 `str`（两字 / 16 字节聚合）—— MS x64 ABI 对
+/// 16 字节聚合按**引用**传递，真机上 Win32 收到的是结构体地址而不是字符指针
+/// （`accept_ex_raw` 因此永远解析不到 `mswsock!AcceptEx`）。字面量用 [`iocp_cstr`]
+/// 转成 NUL 结尾的 `char*`；把字段类型写回 `str` 会在注入点被 E0202 直接拒绝。
 pub class WinApi {
     create_port: fn (*mut u8, *mut u8, usize, u32) -> *mut u8
     get_queued: fn (*mut u8, *mut u32, *mut usize, *mut *mut u8, u32) -> i32
     post_queued: fn (*mut u8, u32, usize, *mut u8) -> i32
     close_handle: fn (*mut u8) -> i32
     last_error: fn () -> u32
-    get_module: fn (str) -> *mut u8
-    load_library: fn (str) -> *mut u8
-    get_proc: fn (*mut u8, str) -> *mut u8
+    get_module: fn (*mut u8) -> *mut u8
+    load_library: fn (*mut u8) -> *mut u8
+    get_proc: fn (*mut u8, *mut u8) -> *mut u8
     create_thread: fn (*mut u8, usize, fn (*mut u8) -> u32, *mut u8, u32, *mut u32) -> *mut u8
     wsa_start: fn (u16, *mut u8) -> i32
     wsa_stop: fn () -> i32
@@ -1044,17 +1092,21 @@ pub class Reactor {
     ///
     /// 复杂度 O(1)；分配：无。
     pub fn accept_ex_raw(self: &mut Reactor) -> *mut u8 {
+        // 两个字面量经 iocp_cstr 变成 NUL 结尾的 `LPCSTR`（见该函数的文档：
+        // 直接把 `str` 传给 Win32 入口会让对方收到结构体地址）。
+        let dll = iocp_cstr("mswsock.dll");
         let gm = self.api.get_module;
-        var mod = gm("mswsock.dll");
+        var mod = gm(dll);
         if ((mod as usize) == 0) {
             let ll = self.api.load_library;
-            mod = ll("mswsock.dll");
+            mod = ll(dll);
         }
         if ((mod as usize) == 0) {
             return iocp_null_handle();
         }
+        let name = iocp_cstr("AcceptEx");
         let gp = self.api.get_proc;
-        let p = gp(mod, "AcceptEx");
+        let p = gp(mod, name);
         if ((p as usize) == 0) {
             return iocp_null_handle();
         }
@@ -1407,15 +1459,15 @@ fn stub_last_error() -> u32 {
     return WAIT_TIMEOUT;
 }
 
-fn stub_get_module(name: str) -> *mut u8 {
+fn stub_get_module(name: *mut u8) -> *mut u8 {
     return iocp_null_handle();
 }
 
-fn stub_load_library(name: str) -> *mut u8 {
+fn stub_load_library(name: *mut u8) -> *mut u8 {
     return iocp_null_handle();
 }
 
-fn stub_get_proc(mod: *mut u8, name: str) -> *mut u8 {
+fn stub_get_proc(mod: *mut u8, name: *mut u8) -> *mut u8 {
     return iocp_null_handle();
 }
 
@@ -1705,6 +1757,36 @@ fn test_overlapped_layout() -> !void {
     iocp_overlapped_set_progress(&mut ov, 777);
     if (iocp_overlapped_progress(&ov) != 777) {
         return error.overlapped_progress_mismatch;
+    }
+    return;
+}
+
+/// `iocp_cstr` 的 ABI 判据：返回的是**一个字**的 `char*`（不是两字 `str`），
+/// 且指向的字面量自带结尾 `0` —— 这正是 `LPCSTR` 需要的形状。
+#[test]
+fn test_cstr_abi_pointer() -> !void {
+    if (@sizeOf(*mut u8) != 8 or @sizeOf(str) != 16) {
+        return error.cstr_width_mismatch;
+    }
+    let p = iocp_cstr("mswsock.dll");
+    if ((p as usize) == 0) {
+        return error.cstr_null;
+    }
+    // 12 字节字面量："mswsock.dll" 长 11，第 12 个字节是结尾 0。
+    if ((*p) != 0x6D) {
+        return error.cstr_first_byte_mismatch;
+    }
+    let last = unsafe {
+        *(p + 10)
+    };
+    if (last != 0x6C) {
+        return error.cstr_last_byte_mismatch;
+    }
+    let term = unsafe {
+        *(p + 11)
+    };
+    if (term != 0) {
+        return error.cstr_not_nul_terminated;
     }
     return;
 }

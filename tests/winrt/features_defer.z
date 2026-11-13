@@ -30,7 +30,7 @@ import std.io;
 // `str` 在 Z 的 C ABI 里是 `struct { const uint8_t* ptr; size_t len; }`（两字），
 // MS x64 ABI 对 16 字节聚合按**引用**传递，Win32 侧收到的会是指向栈上临时结构体的
 // 指针，不是字符串指针。`std/iocp.z` 的 `WinApi` 表里 `get_module` / `load_library` /
-// `get_proc` 就是 `fn (str) -> ...` 形态，见该文件头「已知缺口」最后一条。
+// `get_proc` **已按 `LPCSTR` 声明成 `*mut u8`**（M3-205 修），本文件下面的用法与之一致。
 // ---------------------------------------------------------------------------
 
 extern fn MessageBoxA(hwnd: *mut u8, text: *mut u8, caption: *mut u8, kind: u32) -> i32;
