@@ -4918,6 +4918,24 @@ const FE_VK_OPTL: usize = 250;
 /// 裸用（`let q = p;` / `p == q` / `p + 1`）放不进一个寄存器 → 显式 E0901
 /// （fe_primary 里点名，绝不把地址当值发出去）。
 const FE_VK_REF: usize = 249;
+/// VKIND 取值：**堆指针**（`mem.heap_alloc` 返回的 `![*]u8` / `[*]u8` / `*mut u8`）。
+///
+/// 与上面"裸指针（帧槽地址模型）"的那一族**必须分开**：那一族的地址指向**帧槽**
+/// （`lea rax,[rbp-8*(slot+1)]`），于是"元素步长 = 一格 = 8 字节"，`*(P + k) = v`
+/// 落在 `base - 8k`。而堆指针指向 mmap 出来的一段**字节**缓冲区（`[*]u8` 的元素宽度
+/// 就是 1 字节），两者的地址算术/解引用语义**不同**。把堆地址当帧槽地址用，`*(p + 1)`
+/// 会写到 `p - 8`（越界写 + 静默错值）。
+///
+/// 所以堆指针单独标一个 VKIND，表示"槽里装的是一个**字节缓冲区**的地址"：
+///   * 允许：`p as usize` / `p as *mut u8` 一类转换（64 位地址，无动作）、`p == 0` 判空、
+///     作为实参传给 `mem.heap_free(p, n)` 或用户函数、`let q = p;`（VKIND 复制，见
+///     fe_block 的 let 绑定处）；
+///   * 拒绝（显式 E0901 点名，绝不按帧槽模型发出错地址）：`*p = v` / `*(p + k) = v`
+///     （fe_ptr_store）、`p.f` / `p[i]`（fe_primary）、`&p`（fe_addr_of）、当方法接收者。
+///     "按字节解引用"要另一套发射（byte load/store + 元素宽度 1），本切片没有语料需求，
+///     故一律拒绝而不是发一条会算错的值。
+/// 槽布局：**一格**（VBASE），槽里整字装那个地址。
+const FE_VK_HPTR: usize = 248;
 /// 错误载荷通道（ABI 扩展，见 `fe_block` 里 `return error.X(载荷)` 处的大段注释）：
 /// 失败时 `rdx = (payload << 32) | tag` —— **低 32 位仍是原来的错误 tag**，
 /// 所以所有老代码（`test edx,edx` / `mov [rbp-slot],edx`）一字不改仍然正确；
@@ -9233,7 +9251,7 @@ fn fe_if_is_block_tail(src: str, pos: usize) -> bool {
 // **这不是 `std/core.z` / `std/mem.z` 的编译结果**（如实声明）：这两个模块的源码不是
 // "scalar-only pub fn" 的集合（core 有 f64 家族、mem 有 `Arena` class / `[*]u8` 指针 /
 // `@alloc`），--cc=self 一条都表示不了。这里改成一份**固定面（fixed surface）**的内置映射，
-// 每个函数手写发射机器码，逐条对照 std/core.z 的实现：
+// 每个函数手写发射机器码，逐条对照 std/core.z / std/mem.z 的实现：
 //
 //   core.min_i32/min_i64(a, b)   → a < b ? a : b        （std/core.z:12/57）
 //   core.max_i32/max_i64(a, b)   → a > b ? a : b        （std/core.z:21/66）
@@ -9242,16 +9260,28 @@ fn fe_if_is_block_tail(src: str, pos: usize) -> bool {
 //                                → x < lo ? lo : (x > hi ? hi : x)  （std/core.z:41/86，
 //                                  注意两个比较都用**原始 x**，lo > hi 时结果与链式 max/min 不同）
 //   mem.align_up(n, a)           → rem = n % a; rem == 0 ? n : n + (a - rem)  （std/mem.z:121）
+//   mem.heap_alloc(n)            → 成功：非空指针（错误 tag = 0）；失败：null + out_of_memory
+//                                  （std/mem.z:132 的 `@alloc(n)` = `zrt_alloc`，见
+//                                  runtime/zrt.c:200；本后端发 `mmap` 系统调用，见 fe_mem_alloc）
+//   mem.heap_free(p, n)          → `munmap(p, n)`（p == 0 不发系统调用，与 `zrt_free` 的早退
+//                                  一致；std/mem.z:139 的 `@free(p, n)` = runtime/zrt.c:229）
 //
 // 判据：整数模型的 64 位有符号比较（见文件头）对 `i8..i64/u8..u32` 的**值域内**输入与
 // 参考实现逐个分支等价；`-2^31` / `-2^63` 取负仍是同一个位模式（与 i32/i64 的回绕一致）。
+// 堆路径的判据是"两条工具链跑同一个程序，stdout 逐字节相同 + 退出码相同"
+// （tests/cases/arena.z 与 tests/selfhost/run.sh 第 48 块的堆用例）：指针的**值**不打印，
+// 只打印 `p as usize != 0` 这类可观察量。
 //
 // **固定面的边界（超出即显式 E0901，绝不静默产出不同结果）**：
 //   * `core.clamp_f64` / `core.abs_f64` 以及 core 的 f64 家族：--cc=self 没有浮点表示
 //     （连 `2.5` 这种字面量都拒绝），**按函数名点名拒绝**；
-//   * `mem.heap_alloc` / `mem.heap_free`：要 `![*]u8`、`[*]u8` 与堆分配器 —— 本后端只发
-//     裸 ELF、没有 libc/`@alloc`，**按函数名点名拒绝**（`unsafe { p as usize }` 这种
-//     指针转换也一样没有表示）；
+//   * mem 的其余名字（`Arena` 一族 `arena_init`、`secure_zero`、`secure_zero_str` …）：
+//     **按函数名点名拒绝**（它们要 class 方法 / `[*]u8` 解引用 / `@alloc` 的完整语义）；
+//   * `mem.heap_alloc` 返回的堆指针**只当字节缓冲区的地址值用**：`p as usize` / `p as *mut u8`
+//     （无动作）、判空比较、传给 `mem.heap_free` 与用户函数。**解引用写**（`*p = v`）、
+//     成员/下标（`p.f` / `p[i]`）、取地址（`&p`）一律显式 E0901 点名 —— 本后端的
+//     `*P` / `P[i]` 发射是「帧槽地址模型」（8 字节一格），对字节缓冲区会读写**错的地址**，
+//     一律拒绝而不是发一条会算错的值（见 FE_VK_HPTR）；
 //   * 其余任何名字：显式 E0901 并点出完整函数名。
 // ---------------------------------------------------------------------------
 
@@ -9441,7 +9471,61 @@ fn fe_core_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
     return c;
 }
 
-/// 表达式位置的 `mem.<fn>(…)`：固定面见本节顶部（只有 `align_up`）。
+/// `mem.<fn>` 的固定面分类：1 = align_up、2 = heap_alloc（**可失败**）、3 = heap_free（void）、
+/// 0 = 不认识。必须**整名**匹配（`align_up` / `heap_alloc` / `heap_free`）。
+fn fe_mem_kind(src: str, fno: usize, fnl: usize) -> usize {
+    if (fnl == 8 and fe_slice_is(src, fno, 8, "align_up")) {
+        return 1;
+    }
+    if (fnl == 10 and fe_slice_is(src, fno, 10, "heap_alloc")) {
+        return 2;
+    }
+    if (fnl == 9 and fe_slice_is(src, fno, 9, "heap_free")) {
+        return 3;
+    }
+    return 0;
+}
+
+/// `mem.<fn>(` 的前瞻（`off` 在 `mem` 上）：0 = 不是这个形状（或 `mem` 是本函数的局部
+/// 符号/形参、或主文件没有 `import std.mem;`）；1/2/3 = `fe_mem_kind`（align_up /
+/// heap_alloc（可失败）/ heap_free（void））；4 = 形状对但函数不在固定面（交给
+/// fe_mem_expr 按函数名点名拒绝）。
+/// 语句层（`mem.heap_free(p, n);`）、`let … catch` 的可失败性判定都用它 ——
+/// 一处判据，不会出现"语句认、表达式不认"的两套形状。
+fn fe_mem_probe(src: str, off: usize, so: *mut usize, sl: *mut usize, ns: usize) -> usize {
+    var fo: usize = 0;
+    var fl: usize = 0;
+    var p = off;
+    if (not fe_mod_open(src, &mut p, "mem", &mut fo, &mut fl)) {
+        return 0;
+    }
+    if (fe_sym_find(so, sl, ns, src, off, 3) != usize_max()) {
+        return 0;
+    }
+    if (not fe_has_import(src, "std.mem")) {
+        return 0;
+    }
+    let k = fe_mem_kind(src, fo, fl);
+    if (k == 0) {
+        return 4;
+    }
+    return k;
+}
+
+/// `mem.<fn>(…)` 调用表达式的**终点**（`)` 之后），`usize_max()` = 不是这个形状。
+/// `fe_call_end` 只认 `IDENT(`，不认 `模块.函数(`，所以 `let p = mem.heap_alloc(n) catch …`
+/// 这类写法需要这条前瞻才能认出 "call + catch" 的形状。
+fn fe_mem_call_end(src: str, off: usize) -> usize {
+    var fo: usize = 0;
+    var fl: usize = 0;
+    var p = off;
+    if (not fe_mod_open(src, &mut p, "mem", &mut fo, &mut fl)) {
+        return usize_max();
+    }
+    return fe_call_end(src, fo);
+}
+
+/// 表达式位置的 `mem.<fn>(…)`：固定面见本节顶部（align_up / heap_alloc / heap_free）。
 fn fe_mem_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
@@ -9452,34 +9536,55 @@ fn fe_mem_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
         *err = true;
         return c;
     }
+    let kind = fe_mem_kind(src, fno, fnl);
     if (*(ctx + FE_CTX_PE) == 1) {
-        fe_diag("selfexpr", "error[E0901]: `mem.", src, fno, fnl,
-            "` — std.mem 内置映射只实现了 ELF 路径（PE 未接）");
-        * err = true;
-        return c;
-    }
-    if (not (fnl == 8 and fe_slice_is(src, fno, 8, "align_up"))) {
-        if (fnl == 10 and (fe_slice_is(src, fno, 10, "heap_alloc") or fe_slice_is(src, fno, 9,
-            "heap_free"))) {
+        // PE（`.exe` 输出）路径：这套内置映射只接了 ELF。堆路径尤其没有对应物 ——
+        // `mmap` / `munmap`（系统调用号 9 / 11）是 Linux 的裸系统调用，Windows 上要么走
+        // `VirtualAlloc` / `VirtualFree`（本后端没接），要么走 CRT（本后端没有 libc）。
+        // 所以这里**按构造点名拒绝**，绝不发 Linux syscall 进 PE 产物。
+        if (kind == 2 or kind == 3) {
             fe_diag("selfexpr", "error[E0901]: `mem.", src, fno, fnl,
-                "` — 它要 `![*]u8` / `[*]u8` 与堆分配器（`@alloc`），而 --cc=self 只发裸 ELF、没有 libc / 运行时分配器，也没有指针类型；按函数名拒绝（`unsafe { p as usize }` 这类指针转换同样没有表示）");
+                "` — 内存申请/释放在 ELF 路径上是对 `mmap` / `munmap`（系统调用号 9 / 11）的直接 syscall，PE（Windows）侧没有这条裸系统调用通道（`VirtualAlloc` / `VirtualFree` 未接、也没有 libc），所以显式拒绝，绝不把 Linux syscall 发进 .exe");
         } else {
             fe_diag("selfexpr", "error[E0901]: `mem.", src, fno, fnl,
-                "` — 不在 --cc=self 的 std.mem 内置映射的固定面里（只有 align_up；这不是 std/mem.z 的编译结果）");
+                "` — std.mem 内置映射只实现了 ELF 路径（PE 未接）");
         }
         * err = true;
         return c;
+    }
+    if (kind == 0) {
+        fe_diag("selfexpr", "error[E0901]: `mem.", src, fno, fnl,
+            "` — 不在 --cc=self 的 std.mem 内置映射的固定面里（只有 align_up / heap_alloc / heap_free；这不是 std/mem.z 的编译结果）");
+        * err = true;
+        return c;
+    }
+    var nargs: usize = 2;
+    if (kind == 2) {
+        nargs = 1; // `heap_alloc(n)` 只有一个实参
     }
     let ab = cg_slot_take(ctx, 2);
     if (ab == usize_max()) {
         *err = true;
         return c;
     }
-    c = fe_cm_args(code, c, src, pos, 2, ab, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
-        cs, cto, ctl, nc, ctx);
+    c = fe_cm_args(code, c, src, pos, nargs, ab, err, so, sl, ns, f_off, f_len, f_start, f_np,
+        nf, cs, cto, ctl, nc, ctx);
     if (*err) {
         return c;
     }
+    if (kind == 1) {
+        return fe_mem_align_up(code, c, ab, ctx, err);
+    }
+    if (kind == 2) {
+        return fe_mem_alloc(code, c, ab, ctx, err);
+    }
+    return fe_mem_free(code, c, ab, ctx, err);
+}
+
+/// `mem.align_up(n, a)`：两个实参已经在 `ab` / `ab+1` 帧槽里（整字），结果回 rax。
+/// 发射 `rem = n % a; (rem == 0) ? n : n + (a - rem)`（逐条对照 std/mem.z:121）。
+fn fe_mem_align_up(code: *mut u8, c0: usize, ab: usize, ctx: *mut usize, err: *mut bool) -> usize {
+    var c = c0;
     // rem = n % a（无符号 div）→ rax = (rem == 0) ? n : n + (a - rem)
     c = cg_ld_q(code, c, ab); // mov rax,[rbp-n]
     * (code + c) = 0x49; // mov r8,rax（保存 n）
@@ -9504,6 +9609,132 @@ fn fe_mem_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
     * (code + (c + 2)) = 0x45;
     * (code + (c + 3)) = 0xc1;
     c += 4;
+    if (not cg_slot_mark(ctx, ab)) {
+        *err = true;
+        return c;
+    }
+    return c;
+}
+
+/// `mem.heap_alloc(n)`：实参（`n`）已在 `ab` 帧槽里，结果 **值在 rax、错误 tag 在 edx**
+/// （0 = 成功；失败 = `ZRT_ERR_OUT_OF_MEMORY` 的位模式），与其它可失败调用的 ABI 一致。
+///
+/// 语义对照（参考实现：`heap_alloc(n)` = `@alloc(n)` = `zrt_alloc(n)` =
+/// `aligned_alloc(16, max(zrt_round_up(n), ZRT_ALIGN))`，runtime/zrt.c:200）：
+///   * 成功返回**非空**指针（16 字节对齐），失败返回空 + 错误 tag —— 两者的成功/失败
+///     分工与本发射一致；
+///   * `n == 0`：参考实现把长度抬到 16 再分配，**照样返回非空指针**。所以这里也把
+///     长度 0 抬成 1（`mmap` 长度 0 = EINVAL，会错误地走失败路径）；
+///   * 对齐：`mmap` 返回**页对齐**地址（4096），满足 16 字节要求且更严格；
+///   * 清零：参考实现的 `aligned_alloc` **不保证清零**；匿名私有映射的页由内核清零。
+///     也就是说本实现"读未写过的字节得 0"是参考实现**未定义**行为的一个特例 ——
+///     对任何有定义的程序逐值相同（语料里没有任何用例读未初始化的堆字节）。
+///
+/// 发射（Linux x86_64 系统调用号 9 = `mmap`）：
+///   `mmap(NULL, max(n,1), PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)`
+///   → rax = 地址 或 -errno。`-4095..-1` 视为失败（内核 `IS_ERR_VALUE` 判据）。
+fn fe_mem_alloc(code: *mut u8, c0: usize, ab: usize, ctx: *mut usize, err: *mut bool) -> usize {
+    var c = c0;
+    c = cg_ld_rsi(code, c, ab); // mov rsi,[rbp-n]（长度）
+    * (code + c) = 0x48; // test rsi,rsi
+    * (code + (c + 1)) = 0x85;
+    * (code + (c + 2)) = 0xf6;
+    c += 3;
+    * (code + c) = 0x75; // jnz +5（n != 0 就用原长度）
+    * (code + (c + 1)) = 5;
+    c += 2;
+    * (code + c) = 0xbe; // mov esi,1（n == 0 → 1，见上面"语义对照"）
+    put32le(code, c + 1, 1);
+    c += 5;
+    * (code + c) = 0xb8; // mov eax,9（SYS_mmap）
+    put32le(code, c + 1, 9);
+    c += 5;
+    * (code + c) = 0xbf; // mov edi,0（addr = NULL：内核挑地址）
+    put32le(code, c + 1, 0);
+    c += 5;
+    * (code + c) = 0xba; // mov edx,3（PROT_READ|PROT_WRITE）
+    put32le(code, c + 1, 3);
+    c += 5;
+    * (code + c) = 0x41; // mov r10d,0x22（MAP_PRIVATE(2)|MAP_ANONYMOUS(0x20)）
+    * (code + (c + 1)) = 0xba;
+    put32le(code, c + 2, 0x22);
+    c += 6;
+    * (code + c) = 0x49; // mov r8,-1（fd = -1；imm32 符号扩展 → 0xFFFFFFFFFFFFFFFF）
+    * (code + (c + 1)) = 0xc7;
+    * (code + (c + 2)) = 0xc0;
+    put32le(code, c + 3, 0xffffffff);
+    c += 7;
+    * (code + c) = 0x45; // xor r9d,r9d（offset = 0）
+    * (code + (c + 1)) = 0x31;
+    * (code + (c + 2)) = 0xc9;
+    c += 3;
+    c = cg_b2(code, c, 0x0f, 0x05); // syscall → rax = 地址 / -errno
+    * (code + c) = 0x48; // cmp rax,-4096（unsigned above = 出错）
+    * (code + (c + 1)) = 0x3d;
+    put32le(code, c + 2, 0xfffff000);
+    c += 6;
+    * (code + c) = 0x77; // ja 失败路径（rel8 回填）
+    let ja_err = c + 1;
+    * (code + (c + 1)) = 0;
+    c += 2;
+    * (code + c) = 0x31; // xor edx,edx（成功：错误 tag = 0）
+    * (code + (c + 1)) = 0xd2;
+    c += 2;
+    * (code + c) = 0xe9; // jmp 汇合（成功路径直接带 rax 出去）
+    let j_done = c + 1;
+    put32le(code, c + 1, 0);
+    c += 5;
+    * (code + ja_err) = ((c as i64) - ((ja_err + 1) as i64)) as u8;
+    * (code + c) = 0x31; // xor eax,eax（失败：空指针，与 zrt_alloc 返回 NULL 一致）
+    * (code + (c + 1)) = 0xc0;
+    c += 2;
+    * (code + c) = 0xba; // mov edx,0xFFFF0001（ZRT_ERR_OUT_OF_MEMORY，runtime/zrt.h:225）
+    put32le(code, c + 1, 0xffff0001);
+    c += 5;
+    put32le(code, j_done, ((c as i64) - ((j_done + 4) as i64)) as u32);
+    if (not cg_slot_mark(ctx, ab)) {
+        *err = true;
+        return c;
+    }
+    return c;
+}
+
+/// `mem.heap_free(p, n)`：实参已在 `ab`（`p`）/ `ab+1`（`n`）帧槽里；返回 void。
+///
+/// 语义对照（参考实现：`heap_free(p, n)` = `@free(p, n)` = `zrt_free(p, n)`，
+/// runtime/zrt.c:229）：`p == NULL` **直接返回**（不碰分配器），否则释放。
+/// 本发射：`munmap(p, max(n,1))`，`p == 0` 时**不发**系统调用（与 `zrt_free` 的早退
+/// 逐语义相同）；`n == 0` 抬成 1（`munmap` 长度 0 = EINVAL，而参考实现会真的释放）。
+/// `munmap` 只要求地址页对齐（mmap 给的正是页对齐地址），长度会向上取整到页。
+/// 释放长度与申请长度**不一致**时的行为差异（与参考实现同类）：参考实现的 `free(p)`
+/// 忽略 n、整块归还；这里按 n 向上取整到页归还 —— n 比申请的小只会多留一页（泄漏），
+/// 比申请的大才可能多归还。std/mem.z:137 已声明"`p` 与 `n` 必须与分配时完全一致
+/// （大小不匹配是未定义行为）"，所以这落在两者共同的未定义域里。
+fn fe_mem_free(code: *mut u8, c0: usize, ab: usize, ctx: *mut usize, err: *mut bool) -> usize {
+    var c = c0;
+    c = cg_ld_rdi(code, c, ab); // mov rdi,[rbp-p]（地址）
+    c = cg_ld_rsi(code, c, ab + 1); // mov rsi,[rbp-n]（长度）
+    * (code + c) = 0xb8; // mov eax,11（SYS_munmap）
+    put32le(code, c + 1, 11);
+    c += 5;
+    * (code + c) = 0x48; // test rdi,rdi
+    * (code + (c + 1)) = 0x85;
+    * (code + (c + 2)) = 0xff;
+    c += 3;
+    * (code + c) = 0x74; // jz 结束（p == NULL：与 zrt_free 的早退一致）
+    * (code + (c + 1)) = 12;
+    c += 2;
+    * (code + c) = 0x48; // test rsi,rsi
+    * (code + (c + 1)) = 0x85;
+    * (code + (c + 2)) = 0xf6;
+    c += 3;
+    * (code + c) = 0x75; // jnz +5（n != 0 就用原长度）
+    * (code + (c + 1)) = 5;
+    c += 2;
+    * (code + c) = 0xbe; // mov esi,1（n == 0 → 1）
+    put32le(code, c + 1, 1);
+    c += 5;
+    c = cg_b2(code, c, 0x0f, 0x05); // syscall
     if (not cg_slot_mark(ctx, ab)) {
         *err = true;
         return c;
@@ -9568,6 +9799,11 @@ fn fe_defer_emit(code: *mut u8, c0: usize, src: str, off: usize, end: usize, err
 //   * 指针当普通标量用：传参、`as usize`（读出来是地址值）。
 // 不支持（E0901 点名）：解引用**读**（`let v = *P;` / `(*P).f` 出现在表达式位置）、
 // `&` 后面不是左值、`&` 一个切片/字符串/错误/枚举/可空值（它们的首槽不是元素基址）。
+//
+// **堆指针是另一族**（`mem.heap_alloc` 的返回值，VKIND = FE_VK_HPTR，见那一节的注释）：
+// 它指向 mmap 出来的**字节缓冲区**（元素宽度 1），套进上面这套"元素步长 = 一格"的模型
+// 会读写错地址，所以堆指针只当"地址值"用（`p as usize` / 判空 / 传参与 `mem.heap_free`），
+// `*p = v`、`p.f`、`p[i]`、`&p` 一律显式 E0901。
 // ---------------------------------------------------------------------------
 
 /// `&…` 的地址求值：进入时 `pos` 在 `&` **之后**（可选的 `mut` 也由这里吃掉）。
@@ -9605,6 +9841,12 @@ fn fe_addr_of(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         // 当成 `&&T` 交出去（那在 callee 里会被当成 `T*` 用，静默错值）。
         fe_diag("selfexpr", "error[E0901]: 对引用形参取地址（`&", src, no, nl,
             "`）：--cc=self 的 `&T` 已经是一个地址槽（参考实现的 `T*`），没有第二层引用（`&&T`）的表示");
+        * err = true;
+        return c;
+    }
+    if (vk == FE_VK_HPTR) {
+        fe_diag("selfexpr", "error[E0901]: 对堆指针取地址（`&", src, no, nl,
+            "`）：--cc=self 的 `mem.heap_alloc` 指针已经是字节缓冲区地址，`&p` 得到的是**槽的地址**（参考实现里是 `[*]u8*`），本后端没有第二层指针的表示");
         * err = true;
         return c;
     }
@@ -9785,6 +10027,12 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             return c;
         }
         let pvk = *(ctx + FE_CTX_VKIND + psym);
+        if (pvk == FE_VK_HPTR) {
+            fe_diag("selfexpr", "error[E0901]: 解引用**堆指针**写（`(*", src, po, pl,
+                "…)`）：--cc=self 的 `mem.heap_alloc` 指针是**字节缓冲区**地址，`*P = v` 在本后端按「帧槽地址模型」发射（8 字节一格、偏移 base-8k）—— 对堆指针会写到 `p-8k`（越界写 + 静默错值），所以显式拒绝；堆指针目前只支持 `p as usize`、判空、传给 `mem.heap_free` 与用户函数");
+            * err = true;
+            return c;
+        }
         if (pvk != usize_max() or *(ctx + FE_CTX_ARR + psym) != 0) {
             fe_diag("selfexpr", "error[E0901]: `(*", src, po, pl,
                 "`：被解引用的名字不是标量（切片/结构体/数组/枚举值都不是指针；--cc=self 的指针是 64 位帧槽地址，只有一个槽）");
@@ -9926,6 +10174,12 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         return c;
     }
     let pvk2 = *(ctx + FE_CTX_VKIND + psym2);
+    if (pvk2 == FE_VK_HPTR) {
+        fe_diag("selfexpr", "error[E0901]: 解引用**堆指针**写（`*(", src, po2, pl2,
+            "…) = v`）：--cc=self 的 `mem.heap_alloc` 指针是字节缓冲区地址（元素宽度 1 字节），而 `*P = v` 走的是「帧槽地址模型」（8 字节一格、偏移 base-8k）—— 对堆指针会写到 `p-8k`（越界写 + 静默错值），所以显式拒绝；堆指针目前只支持 `p as usize`、判空、传给 `mem.heap_free` 与用户函数");
+        * err = true;
+        return c;
+    }
     if (pvk2 != usize_max() or *(ctx + FE_CTX_ARR + psym2) != 0) {
         fe_diag("selfexpr", "error[E0901]: `*(", src, po2, pl2, "…)`：被解引用的名字不是标量（不是指针）");
         * err = true;
@@ -10123,6 +10377,83 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 *pos += 1;
             }
             continue;
+        }
+        // `mem.<fn>(…)` 作为**独立语句**（`mem.heap_free(p, 64);` / `mem.align_up(1, 2);`），
+        // 以及 `try mem.heap_alloc(n);` 的前缀形态：
+        // `fe_mem_expr` 只被 fe_primary 的表达式位置调用，而语句位置在 fe_block 的
+        // `let NAME = expr` 分支就会被「名字后面不是 `=`」打回去（旧版一律 "bad expression"）。
+        // 判据与表达式位置**同一个**（fe_mem_probe：形状 + `import std.mem;` + `mem` 不是
+        // 局部符号），所以不会出现"语句认、表达式不认"的两套形状。
+        // 显式拒绝（绝不发半对的代码）：
+        //   * `mem.heap_alloc(…)` 作为裸语句：结果与错误 tag 都被丢弃（可失败调用的错误
+        //     会无声消失 = 与参考实现算得不一样）——要写 `try mem.heap_alloc(n);`
+        //     （可失败函数里）或 `let p = … catch |e| { … };`；
+        //   * `try mem.heap_free(…)` / `try mem.align_up(…)`：没有错误通道，`try` 无意义；
+        //   * 非可失败函数里的 `try mem.heap_alloc(…)`：没有地方传播（参考实现 E0601）。
+        if (ce_peek(src, *pos) == 109 or fe_kw(src, *pos, "try")) {
+            var smpo = *pos;
+            var strial = false;
+            if (fe_kw(src, smpo, "try")) {
+                strial = true;
+                smpo += 3;
+                ce_skip_ws(src, &mut smpo);
+            }
+            let smp = fe_mem_probe(src, smpo, so, sl, *ns);
+            if (smp != 0) {
+                if (strial) {
+                    if (smp != 2) {
+                        fe_diag("selfexpr", "error[E0901]: `try mem.", src, smpo + 4, 0,
+                            "…(…)` —— std.mem 固定面里只有 `heap_alloc` 有错误通道（`heap_free` 返回 void、`align_up` 是纯函数），`try` 在这里无意义，删掉它");
+                        * err = true;
+                        return c;
+                    }
+                    if (*(ctx + FE_CTX_FALL) == 0) {
+                        fe_diag("selfexpr", "error[E0901]: `try mem.heap_alloc(…)`", src, *pos,
+                            0,
+                            " 出现在**不可失败**函数里：没有地方传播错误（参考实现 E0601）—— 要么写成 `let p = mem.heap_alloc(n) catch |e| { … };` 就地处理，要么把所在函数的返回类型改成 `!T`");
+                        * err = true;
+                        return c;
+                    }
+                } else if (smp == 2) {
+                    fe_diag("selfexpr", "error[E0901]: `mem.heap_alloc(…)` 作为一条独立语句 ", src, *pos,
+                        0,
+                        "：--cc=self 的可失败调用必须消费错误通道（`let p = mem.heap_alloc(n) catch |e| { … };` 或 `try mem.heap_alloc(n);` 放在可失败函数里）；写成语句会把 `ZRT_ERR_OUT_OF_MEMORY` 静默丢掉，与参考实现算得不一样");
+                    * err = true;
+                    return c;
+                }
+                * pos = smpo;
+                c = fe_mem_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                    nf, cs, cto, ctl, nc, ctx);
+                if (*err) {
+                    return c;
+                }
+                if (strial) {
+                    // `try` 的成功/失败分流：与 `try f();` 的语句形态逐字节同形
+                    // （成功 edx == 0 继续；失败把 edx 原样交给统一尾声，含载荷）。
+                    *(code + c) = 0x85; // test edx,edx
+                    * (code + (c + 1)) = 0xd2;
+                    c += 2;
+                    let jokm = c;
+                    * (code + c) = 0x74; // je 成功（值被丢弃）
+                    * (code + (c + 1)) = 0;
+                    c += 2;
+                    if (*nrj >= 64) {
+                        *err = true;
+                        return c;
+                    }
+                    * (rj + *nrj) = c;
+                    * nrj += 1;
+                    * (code + c) = 0xe9; // jmp 统一尾声（edx 里已是 tag/载荷）
+                    put32le(code, c + 1, 0);
+                    c += 5;
+                    * (code + (jokm + 1)) = ((c as i64) - ((jokm + 2) as i64)) as u8;
+                }
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 59) {
+                    *pos += 1;
+                }
+                continue;
+            }
         }
         // `defer <stmt>;` —— **函数体顶层**的延迟执行：函数退出时按 **LIFO** 运行。
         // 这里只**登记**语句的源码片段（不做任何代码发射），由 compile_fn_core 在统一
@@ -13361,8 +13692,16 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     ce_skip_ws(src, &mut tp5);
                     call_o = tp5;
                     call_e = fe_call_end(src, tp5);
+                    if (call_e == usize_max()) {
+                        // `try mem.heap_alloc(n);` 这类**内置映射**调用（`模块.函数(` 形状）
+                        call_e = fe_mem_call_end(src, tp5);
+                    }
                 } else {
                     call_e = fe_call_end(src, ep5);
+                    if (call_e == usize_max()) {
+                        // `let p = mem.heap_alloc(n) catch |e| …` 的第一半个形状
+                        call_e = fe_mem_call_end(src, ep5);
+                    }
                     if (call_e != usize_max()) {
                         var cp5 = call_e;
                         while (cp5 < @len(src) and (src[cp5] == 32 or src[cp5] == 9 or
@@ -13374,6 +13713,16 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         }
                     }
                 }
+                // 被调方是不是 `mem.<fn>(…)` 内置映射（0 = 不是）。1 = align_up、
+                // 2 = heap_alloc（**可失败**，错误 tag 由 fe_mem_alloc 置进 edx）、
+                // 3 = heap_free（void、不可失败）、4 = 形状对但不在固定面（后面报 E0901）。
+                // 判据与 fe_mem_expr / 语句层同一个（fe_mem_probe）—— 内置映射不在
+                // FE_CTX_FN_* 的函数池里，`fe_fn_fallible` 对 "mem" 只会回答"未登记"，
+                // 不补这一条的话 `let p = mem.heap_alloc(n) catch |e| …` 会被当成前向引用拒绝。
+                var memp5: usize = 0;
+                if (call_e != usize_max() and call_o < call_e) {
+                    memp5 = fe_mem_probe(src, call_o, so, sl, *ns);
+                }
                 // `try { … }` 块里的 `let NAME = <可失败调用>;` 语义等同 `let NAME = try …;`
                 // （块内未处理的错误一律向本函数传播）。只在被调方**已登记且确实可失败**
                 // 时升级成 try：`fe_fn_fallible == 0`（未登记/前向引用）时不动它，让原来的
@@ -13381,7 +13730,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 if (not is_try5 and not has_catch5 and *(ctx + FE_CTX_INTRY) != 0 and call_e !=
                     usize_max() and call_o < call_e) {
                     let na5 = sx_scan_ident(src, call_o);
-                    if (fe_fn_fallible(ctx, src, call_o, na5 - call_o) == 1) {
+                    if (memp5 == 2 or fe_fn_fallible(ctx, src, call_o, na5 - call_o) == 1) {
                         is_try5 = true;
                     }
                 }
@@ -13391,11 +13740,20 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         return c;
                     }
                     let ca5 = sx_scan_ident(src, call_o);
-                    if (fe_fn_fallible(ctx, src, call_o, ca5 - call_o) == 2) {
+                    if (memp5 == 3 or memp5 == 1) {
+                        // `mem.heap_free` / `mem.align_up` 在 --cc=self 里都没有错误通道：
+                        // `try` / `catch` 无意义（参考实现同样拒绝）。
+                        fe_diag("selfexpr", "error[E0901]: `try`/`catch` 的被调方 `mem.`", src,
+                            call_o + 4, 0,
+                            "…` 是不可失败的内置映射（std.mem 固定面里只有 `heap_alloc` 走错误通道）—— `try`/`catch` 在这里无意义，删掉它");
+                        * err = true;
+                        return c;
+                    }
+                    if (memp5 == 0 and fe_fn_fallible(ctx, src, call_o, ca5 - call_o) == 2) {
                         *err = true; // 已知被调方不可失败：`try`/`catch` 无意义，显式拒绝
                         return c;
                     }
-                    if (fe_fn_fallible(ctx, src, call_o, ca5 - call_o) == 0) {
+                    if (memp5 == 0 and fe_fn_fallible(ctx, src, call_o, ca5 - call_o) == 0) {
                         fe_diag("selfexpr", "error[E0901]: `try`/`catch` 的被调方 `", src, call_o,
                             ca5 - call_o,
                             "` 在本处**尚未登记**（前向引用）：可失败性未知，--cc=self 不靠猜生成错误通道（猜「不可失败」会把残留 edx 当错误 tag，猜「可失败」会把真错误吞掉）；请把被调方的声明提前到调用之前");
@@ -13406,7 +13764,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         *err = true; // 非可失败函数里 `try`：没有地方传播，显式拒绝
                         return c;
                     }
-                    if (fe_fn_void(ctx, src, call_o, ca5 - call_o) == 1) {
+                    if (memp5 == 0 and fe_fn_void(ctx, src, call_o, ca5 - call_o) == 1) {
                         // 被调方返回 void（`Set!void` / `!void`）：没有值可以绑给名字 ——
                         // 参考实现 E0202「cannot bind a value of type 'void'」。
                         // 对应的合法写法是**语句形态**（`try f();` / `f() catch |e| { … };`）。
@@ -13559,7 +13917,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (code + (jok5 + 1)) = ((c as i64) - ((jok5 + 2) as i64)) as u8;
                         * (so + *ns) = vo5;
                         * (sl + *ns) = vl5;
-                        * (ctx + FE_CTX_VKIND + *ns) = usize_max();
+                        // `try mem.heap_alloc(n);` 绑定的名字同样是**堆指针**（FE_VK_HPTR）。
+                        * (ctx + FE_CTX_VKIND + *ns) = if (memp5 == 2) {
+                            FE_VK_HPTR
+                        } else {
+                            usize_max()
+                        };
                         * (ctx + FE_CTX_VBASE + *ns) = bslot5;
                         * (ctx + FE_CTX_ARR + *ns) = 0;
                         * ns += 1;
@@ -13813,7 +14176,15 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (sl + cs5) = vl5;
                         * ns += 1;
                     }
-                    * (ctx + FE_CTX_VKIND + cs5) = usize_max();
+                    // 结果变量的形态：`mem.heap_alloc(…)` 的结果是**堆指针**
+                    // （FE_VK_HPTR：槽里装 mmap 出来的字节缓冲区地址），其它被调方的标量
+                    // 结果仍是普通标量槽。两者都是"一格、槽里整字装值"，差别只在后续
+                    // 能不能按「帧槽地址模型」解引用（见 FE_VK_HPTR 处注释）。
+                    * (ctx + FE_CTX_VKIND + cs5) = if (memp5 == 2) {
+                        FE_VK_HPTR
+                    } else {
+                        usize_max()
+                    };
                     * (ctx + FE_CTX_VBASE + cs5) = cslot5;
                     * (ctx + FE_CTX_ARR + cs5) = 0;
                     * (code + c) = 0x85; // test edx,edx
@@ -14427,6 +14798,26 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 return c;
             }
         }
+        // **堆指针（FE_VK_HPTR）的绑定传播**：`let q = p;`（p 是 `mem.heap_alloc` 的返回值）
+        // 之后 q 必须也是堆指针。不传播的话 q 退回"普通标量"，`*q = v` 就会按
+        // 「帧槽地址模型」发 `mov [q-8k],v`（越界写 + 静默错值）。只在**初始化式就是那个
+        // 标识符本身**（没有 `.`/`[` 后缀、没有运算符）时传播 —— 有后缀的形态由
+        // fe_primary 对 FE_VK_HPTR 显式拒绝或按值处理，与这里无关。
+        var init_hptr = false;
+        if (not opt_ann and cop == 0) {
+            var hq = wstart;
+            ce_skip_ws(src, &mut hq);
+            let ho = hq;
+            let ha = sx_scan_ident(src, hq);
+            let hl = ha - ho;
+            if (hl > 0) {
+                let hs = fe_sym_find(so, sl, *ns, src, ho, hl);
+                if (hs != usize_max() and *(ctx + FE_CTX_VKIND + hs) == FE_VK_HPTR and ha == *
+                    pos) {
+                    init_hptr = true;
+                }
+            }
+        }
         var sym: usize = fe_sym_find(so, sl, *ns, src, vo, vl);
         if (sym == usize_max()) {
             if (not is_let or fe_sym_full(*ns)) {
@@ -14447,6 +14838,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * (sl + sym) = vl;
             * (ctx + FE_CTX_VKIND + sym) = if (opt_ann) {
                 FE_VK_OPTL
+            } else if (init_hptr) {
+                FE_VK_HPTR
             } else {
                 usize_max()
             };
@@ -15292,11 +15685,102 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
     return c;
 }
 
+/// `unsafe { … }` 作为表达式的**形状预检**（`bo` 指向 `{`）：1 = 单表达式（可以按
+/// "求值那个表达式"发射）、2 = 块里有语句（`;` 或语句关键字开头）、0 = 花括号不配对。
+/// 存在的理由：fe_primary 里没有块深度，无法用 fe_block 的 TAILK 通道把"块尾值"落到
+/// 结果槽；所以先把"多语句"这种注定做不到的形态**点名拒绝**，而不是让它落到
+/// 第一条语句上（`let y = 1;` 里的 `let` 会被当成未定义符号 → 用户只看到
+/// 一句通用的 `bad expression`）。
+fn fe_unsafe_shape(src: str, bo: usize) -> usize {
+    let be = fe_skip_pair(src, bo, 123, 125);
+    if (be == usize_max()) {
+        return 0;
+    }
+    var p = bo + 1;
+    var d: usize = 0;
+    while (p + 1 < be) {
+        let nz = ce_skip_noise_at(src, p);
+        if (nz != p) {
+            p = nz; // 字符串/注释整段跳过（`";"` 里的 `;` 不算语句）
+            continue;
+        }
+        let ch = src[p];
+        if (ch == 40 or ch == 91 or ch == 123) {
+            d += 1;
+        } else if (ch == 41 or ch == 93 or ch == 125) {
+            if (d > 0) {
+                d -= 1;
+            }
+        } else if (ch == 59 and d == 0) {
+            return 2; // 深度 0 的 `;` = 语句分隔
+        }
+        p += 1;
+    }
+    var q = bo + 1;
+    ce_skip_ws(src, &mut q);
+    if (fe_kw_decl(src, q) != 0 or fe_kw(src, q, "return") or fe_kw(src, q, "if") or fe_kw(src,
+        q, "while") or fe_kw(src, q, "for") or fe_kw(src, q, "match") or fe_kw(src, q, "defer") or
+        fe_kw(src, q, "try") or fe_kw(src, q, "unsafe")) {
+        return 2; // 块以语句开头（块尾值不在第一个位置）
+    }
+    return 1;
+}
+
 fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
     ce_skip_ws(src, pos);
-    // `comptime { … }`：**编译期**求值，这里只发射结果字面量（整数/布尔）。
+    // `unsafe { <expr> }` 作为**表达式**：值就是块尾那个表达式的值。
+    //
+    // 语义边界（为什么这样是精确的）：参考实现里 `unsafe { … }` 只放松借用检查，
+    // 对生成的代码**没有任何影响** —— 块的值就是尾表达式的值（compiler/src/codegen_c.zig
+    // 把 `unsafeBlock` 当普通块发射）。所以"求值那个表达式并把它的值留在 rax"与参考
+    // 逐值相同，不需要任何额外表示。
+    //
+    // 固定面：**单个表达式**（`unsafe { p as usize }`）。块里有语句序列（`let`/多次调用/
+    // 以 `if` 收尾…）时要"块尾值落到同一结果槽"，那需要 fe_block 的 TAILK 通道，而
+    // fe_primary 拿不到块深度（那是 fe_block 的参数）→ 这里显式 E0901 点名，
+    // 绝不把"第一条语句的值"当整个块的值交出去（那是静默错值）。
+    if (fe_kw(src, *pos, "unsafe")) {
+        let uo = *pos;
+        var uq = *pos + 6;
+        ce_skip_ws(src, &mut uq);
+        if (ce_peek(src, uq) != 123) {
+            fe_diag("selfexpr", "error[E0901]: `unsafe`", src, uo, 0,
+                " 之后期望 `{`（--cc=self 只认 `unsafe { <表达式> }` 的表达式形态）");
+            * err = true;
+            return c0;
+        }
+        uq += 1;
+        let ush = fe_unsafe_shape(src, uq - 1);
+        if (ush == 0) {
+            fe_diag("selfexpr", "error[E0901]: `unsafe { … }`", src, uo, 0,
+                " 的花括号不配对（参考实现报 E0104）；--cc=self 不支持这种源码");
+            * err = true;
+            return c0;
+        }
+        if (ush == 2) {
+            fe_diag("selfexpr", "error[E0901]: `unsafe { … }`", src, uo, 0,
+                " 作为表达式时，块里只支持**一个表达式**（`unsafe { p as usize }`）：多语句（`;`）/ 以 `let`、`return`、`if`、`match`、`try`、`defer` 开头的块需要「块尾值落到结果槽」的那套机制（fe_block 的 TAILK 通道，fe_primary 拿不到块深度），本切片不做 —— 请把语句搬到块外，或先 `let` 绑一个临时变量");
+            * err = true;
+            return c0;
+        }
+        var c = fe_expr(code, c0, src, &mut uq, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
+            cs, cto, ctl, nc, ctx);
+        if (*err) {
+            return c;
+        }
+        ce_skip_ws(src, &mut uq);
+        if (ce_peek(src, uq) != 125) {
+            fe_diag("selfexpr", "error[E0901]: `unsafe { … }`", src, uo, 0,
+                " 作为表达式时，块里只支持**一个表达式**（`unsafe { p as usize }`）：多语句/以 `if`、`let`、调用语句收尾的块需要块尾值落到结果槽的那套机制（fe_block 的 TAILK 通道），本切片不做 —— 请把语句搬到块外，或用 `let` 先绑一个临时变量");
+            * err = true;
+            return c;
+        }
+        uq += 1;
+        * pos = uq;
+        return c;
+    }
     // 数组值与 str 值不能经 eax 交出 —— 它们在 `const`/`let` 声明处有专门的物化路径
     // （`fe_ctx_scan_consts` / fe_block 的 `let … = comptime` 分支），表达式位置显式拒绝。
     // 表达式位置的 `match`（`return match x { … };` / `let v = match x { … };`）：
@@ -16038,11 +16522,29 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                             passed_struct = true;
                         }
                     }
+                    // **堆指针实参**（`f(p)` 里 p 来自 `mem.heap_alloc`）：传的是**槽里的
+                    // 地址值本身**（参考实现里 p 已经是字节缓冲区指针）。绝不能掉进下面
+                    // "结构体按地址传"的分支：那里发 `lea rax,[rbp-指针槽]`（地址的地址），
+                    // callee 拿到的就不是那块缓冲区了 —— 静默错值。
+                    if (asym != usize_max() and *(ctx + FE_CTX_VKIND + asym) == FE_VK_HPTR and
+                        nargs < FE_MAX_ARGS) {
+                        var hqa = aa;
+                        while (hqa < @len(src) and (src[hqa] == 32 or src[hqa] == 9 or
+                            is_line_end(src[hqa]))) {
+                            hqa += 1;
+                        }
+                        if (hqa >= @len(src) or (src[hqa] != 46 and src[hqa] != 91)) {
+                            c = cg_ld_rax(code, c, *(ctx + FE_CTX_VBASE + asym)); // mov rax,[指针槽]
+                            c = cg_st_rax(code, c, abase + nargs); // 地址值 → 实参槽
+                            * pos = aa;
+                            passed_struct = true;
+                        }
+                    }
                     if (asym != usize_max() and *(ctx + FE_CTX_VKIND + asym) != FE_VK_ENUMV and
                         *(ctx + FE_CTX_VKIND + asym) != FE_VK_SLICE and *(ctx + FE_CTX_VKIND + asym)
-                        != FE_VK_STRLIT and *(ctx + FE_CTX_VKIND + asym) != FE_VK_REF and (*(ctx +
-                        FE_CTX_VKIND + asym) != usize_max() or *(ctx + FE_CTX_ARR + asym) > 0) and
-                        nargs < FE_MAX_ARGS) {
+                        != FE_VK_STRLIT and *(ctx + FE_CTX_VKIND + asym) != FE_VK_REF and *(ctx +
+                        FE_CTX_VKIND + asym) != FE_VK_HPTR and (*(ctx + FE_CTX_VKIND + asym) !=
+                        usize_max() or *(ctx + FE_CTX_ARR + asym) > 0) and nargs < FE_MAX_ARGS) {
                         var aq = aa;
                         while (aq < @len(src) and (src[aq] == 32 or src[aq] == 9 or is_line_end(
                             src[aq]))) {
@@ -16438,6 +16940,20 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             * (code + (c2 + 3)) = 0xca;
             c2 += 4;
             return c2;
+        }
+        // **堆指针**（`mem.heap_alloc` 的返回值，FE_VK_HPTR）：槽里装的是 mmap 出来的
+        // **字节缓冲区**地址（`[*]u8` / `*mut u8`，元素宽度 1）。本后端既有的 `*P` / `p[i]`
+        // 发射是"帧槽地址模型"（元素步长 = 一格 = 8 字节、按 `base - 8k` 算偏移）——
+        // 把堆地址塞进那套模型就是**读写错地址**（静默错值 + 越界写），所以这里只放行
+        // "当地址值用"：`p as usize`、`p == 0` 判空、传给 `mem.heap_free` / 用户函数。
+        if (*(ctx + FE_CTX_VKIND + sym) == FE_VK_HPTR) {
+            if (pk2 < @len(src) and (src[pk2] == 46 or src[pk2] == 91)) {
+                fe_diag("selfexpr", "error[E0901]: 堆指针 `", src, no, nl,
+                    "` 的成员/下标访问：--cc=self 的 `mem.heap_alloc` 指针是**字节缓冲区**地址（`[*]u8` 的元素宽度是 1 字节），而本后端的 `*P` / `P[i]` 发射走的是「帧槽地址模型」（元素步长 = 一格 = 8 字节、偏移按 base-8k 算）—— 两者混用会读写错地址（越界写 + 静默错值），所以显式拒绝；指针目前只支持 `p as usize`（取地址值）、判空、传给 `mem.heap_free` 与用户函数");
+                * err = true;
+                return c0;
+            }
+            return cg_ld_q(code, c0, slot); // mov rax,[rbp-指针槽]（地址值原样交出）
         }
         // `NAME.?`（可空解包）与"可空值当标量用"的显式拒绝。
         // `?T` 是两槽值（tag + payload，见 FE_VK_OPTL）：读它必须明确选一个 lane ——

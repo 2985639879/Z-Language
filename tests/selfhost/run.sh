@@ -3256,8 +3256,10 @@ fi
 #       ⑥ `import std.core;` / `import std.mem;` 的**固定面**：core 的整数 min/max/abs/clamp
 #          （i32/i64）与 mem.align_up；
 #       ⑦ 面外函数**必须**是显式 E0901 且不产出二进制（按函数名拒绝）：`core.clamp_f64`
-#          （没有 f64 表示）、`mem.heap_alloc`（没有指针/分配器）、块内 `defer`
-#          （没有块级出口）。
+#          （没有 f64 表示）、`mem.arena_init`（`Arena` class / `@alloc` 家族不在固定面里）、
+#          块内 `defer`（没有块级出口）。
+#          注：`mem.heap_alloc` 曾经是这条判据的例子，现在**能编**（mmap 直接 syscall），
+#          它的正/负判据搬到了第 62 块（堆路径门禁）。
 if [ -x "$TMP/zcalc" ]; then
     VG="$TMP/valgate"
     mkdir -p "$VG"
@@ -3502,7 +3504,7 @@ import std.io;
 import std.mem;
 
 fn main() -> !void {
-    let p = mem.heap_alloc(64) catch |e| {
+    let a = mem.arena_init(64) catch |e| {
         return;
     };
     io.println("x");
@@ -3531,7 +3533,7 @@ ZEOF
     vg_case bigmatch "$VG/bigmatch.zsrc"
     vg_case coremem "$VG/coremem.zsrc"
     vg_refuse rf_core_f64 "$VG/rf_core_f64.zsrc" "clamp_f64"
-    vg_refuse rf_mem_alloc "$VG/rf_mem_alloc.zsrc" "heap_alloc"
+    vg_refuse rf_mem_alloc "$VG/rf_mem_alloc.zsrc" "arena_init"
     vg_refuse rf_defer_block "$VG/rf_defer_block.zsrc" "defer"
 
     if [ "$vg_ok" = "1" ]; then
@@ -3541,7 +3543,7 @@ ZEOF
         ok "function-scope defer (LIFO, on return and on error exits, inferred error set) prints byte-identical stdout to the reference"
         ok "64-bit match literal patterns (incl. negative ones) and unsigned comparison in the u64 high half print byte-identical stdout to the reference"
         ok "std.core integer min/max/abs/clamp + std.mem.align_up print byte-identical stdout to the reference"
-        ok "core.clamp_f64 / mem.heap_alloc / block-level defer are explicit E0901 naming the construct, with no binary emitted"
+        ok "core.clamp_f64 / mem.arena_init / block-level defer are explicit E0901 naming the construct, with no binary emitted"
     else
         bad "value channel / statement layer / defer / std.core+std.mem gate" "$vg_msg"
     fi
@@ -5742,46 +5744,66 @@ ZEOF
     fi
 fi
 
-# 61) RFC-0089 M2 双层判据的另一半：**Z 侧** `zast --json-decls` 产出与参考 oracle
-#     同形状的**声明级** JSON（schema `z-ast-json/1` 的 `decls` 子集），于是 M2 的
-#     "比较数据结构而不是比较 dump 文本"在声明级已经成立。
-#     比对方式是**结构剪枝 + 逐叶子**：两侧都删掉 `at` / `parse` / `errors` / fn 的
-#     `body` / `const` 的 `value`（这三类 Z 侧还没建表，见 std/selfparse.z 的节注释），
-#     再把剩下的树摊平成 `路径 = 值` 序列（路径含数组下标）并**按顺序**逐条比对 ——
-#     因此键名、键序、数组长度、以及"空数组 vs 缺失键"都被校到。
-#     两条断言：
-#     (a) 语料 = tests/cases + examples 逐文件全等，且不低于**地板** `M2J_FLOOR`
-#         （只许涨，不许跌；当前实测 66/66 = 全语料）；
-#     (b) `--json-decls` 是**旁路**：同一个 zast 二进制加 `--stmts` / 裸跑的输出必须与
-#         参考逐字节一致，`--json-decls` 两次运行逐字节相同，选项拼错必须 rc=2
-#         且**不**被当文件路径（`--stmts` 也不许被误伤）。
+# 61) RFC-0089 M2 的**数据级**判据：Z 侧 JSON 与参考 oracle 同形状、同键序、同值。
+#     两层地板，都是"只许涨不许跌"的棘轮（当前实测都是满的）：
+#       (a) **声明级** `zast --json-decls`：schema `z-ast-json/1` + `subset:"decls"`，
+#           语料 = tests/cases + examples（66），地板 `M2J_FLOOR`；
+#       (b) **语句 / 表达式级** `zast --json-body`：同一份文档 + `subset:"bodies"`，
+#           fn 的 `body`（`stmts` / `tail` 与整棵表达式/模式树）也逐节点产出；
+#           地板 `M2JB_FLOOR`（66 语料）与 `M2JBS_FLOOR`（std/ 的 58 个文件）。
+#     比对方式是**结构剪枝 + 逐叶子**：两侧都删掉 `at` / `parse` / `errors` / const 的
+#     `value`，再把剩下的树摊平成 `路径 = 值` 序列（路径含数组下标）并**按顺序**逐条
+#     比对 —— 键名、键序、数组长度、以及"空数组 vs 缺失键"都被校到。
+#     为什么删 `at` 不会掩盖排版差异：`at` 是深度 1 的 child，"深度 <= 2 写一行"的判定
+#     在删掉它之后只有 2→1 的变化（两者都 <= 2），其余情况最大深度由别的 child 决定。
+#     仍然**不产出**（见 std/selfparse.z 的节注释，属 M2 剩余项）：`at`（span）、
+#     `parse`/`errors`（诊断计数）、`const.value`、多文件文档、错误恢复等价。
+#     旁路判据：(c) 同一二进制 `--stmts` / 裸跑的输出必须与参考逐字节一致，两份 JSON
+#     两次运行逐字节相同，选项拼错必须 rc=2 且**不**被当文件路径。
 M2J_FLOOR=66
+M2JB_FLOOR=66
+M2JBS_FLOOR=58
 M2J_FILES=$(ls tests/cases/*.z examples/*.z 2>/dev/null)
+M2J_STD=$(ls std/*.z 2>/dev/null)
 M2J_N=$(printf '%s\n' $M2J_FILES | wc -l)
+M2JS_N=$(printf '%s\n' $M2J_STD | wc -l)
 M2J_BIN="$TMP/zast"
 [ -x "$M2J_BIN" ] || M2J_BIN="$TMP/zast2"
 if [ ! -x "$M2J_BIN" ]; then
     bad "Z-side declaration JSON parity" "zast missing (steps 7/9 failed to build selfhost/ast.z)"
-    bad "--json-decls side-path / CLI hygiene" "zast missing"
+    bad "Z-side body JSON parity" "zast missing"
+    bad "--json-decls / --json-body side-path / CLI hygiene" "zast missing"
 else
     M2J_DIR="$TMP/m2json"
-    rm -rf "$M2J_DIR"; mkdir -p "$M2J_DIR"
+    M2JB_DIR="$TMP/m2jsonb"
+    M2JBS_DIR="$TMP/m2jsonbs"
+    rm -rf "$M2J_DIR" "$M2JB_DIR" "$M2JBS_DIR"
+    mkdir -p "$M2J_DIR" "$M2JB_DIR" "$M2JBS_DIR"
     "$Z" ast --emit-ast=json $M2J_FILES >"$M2J_DIR/ref.json" 2>/dev/null
+    "$Z" ast --emit-ast=json $M2J_STD >"$M2JB_DIR/refstd.json" 2>/dev/null
     m2j_crash=""
     for f in $M2J_FILES; do
         b=$(printf '%s' "$f" | tr '/' '_')
         "$M2J_BIN" --json-decls "$f" >"$M2J_DIR/$b" 2>/dev/null || m2j_crash="$m2j_crash $f"
+        "$M2J_BIN" --json-body "$f" >"$M2JB_DIR/$b" 2>/dev/null || m2j_crash="$m2j_crash $f"
     done
-    if python3 - "$M2J_DIR/ref.json" "$M2J_DIR" "$M2J_N" "$M2J_FLOOR" $M2J_FILES \
-         >"$TMP/m2json.log" 2>&1 <<'PY'
+    for f in $M2J_STD; do
+        b=$(printf '%s' "$f" | tr '/' '_')
+        "$M2J_BIN" --json-body "$f" >"$M2JBS_DIR/$b" 2>/dev/null || m2j_crash="$m2j_crash $f"
+    done
+    cat >"$TMP/m2json_cmp.py" <<'PY'
 import json, os, sys, re, collections
 
-ref_path, zdir = sys.argv[1], sys.argv[2]
-total, floor = int(sys.argv[3]), int(sys.argv[4])
+# usage: m2json_cmp.py <decls|bodies> <ref.json> <zdir> <floor> <file...>
+mode, ref_path, zdir = sys.argv[1], sys.argv[2], sys.argv[3]
+floor = int(sys.argv[4])
 files = sys.argv[5:]
 
-# 声明级切片的边界：Z 侧还没建表的东西（span / 诊断计数 / 函数体 / const 初值）
-DROP = {"at", "parse", "errors", "body"}
+# 剪枝：`at`（span）、`parse`/`errors`（诊断计数）；声明级另外剪掉 fn 的 `body`。
+# `const` 的 `value` 两层都不产出（M2 剩余项），所以两层都剪。
+DROP = {"at", "parse", "errors"}
+if mode == "decls":
+    DROP.add("body")
 
 
 def flat(node, path, out):
@@ -5818,7 +5840,7 @@ for p in files:
         continue
     doc = json.load(open(zp, encoding="ascii"))
     assert doc["schema"] == "z-ast-json/1", doc.get("schema")
-    assert doc["subset"] == "decls", doc.get("subset")
+    assert doc["subset"] == ("decls" if mode == "decls" else "bodies"), doc.get("subset")
     assert doc["files"][0]["path"] == p, (doc["files"][0]["path"], p)
     a, b = [], []
     flat(refs[p], "", a)
@@ -5838,7 +5860,8 @@ for p in files:
     for line in bad:
         diffs[re.sub(r"\[\d+\]", "[]", line.split(":", 1)[0])] += 1
 
-print("declaration-level JSON parity: %d/%d files identical (floor %d)" % (match, len(files), floor))
+label = "declaration-level" if mode == "decls" else "body-level"
+print("%s JSON parity: %d/%d files identical (floor %d)" % (label, match, len(files), floor))
 for p, bad in detail:
     print("  DIFF %s" % p)
     for line in bad[:6]:
@@ -5851,13 +5874,29 @@ if diffs:
         print("  %4d  %s" % (n, k))
 sys.exit(0 if match >= floor and match == len(files) else 1)
 PY
-    then
+    # (a) 声明级地板
+    if python3 "$TMP/m2json_cmp.py" decls "$M2J_DIR/ref.json" "$M2J_DIR" "$M2J_FLOOR" $M2J_FILES \
+         >"$TMP/m2json.log" 2>&1; then
         ok "Z-side declaration JSON == reference oracle on $M2J_N/$M2J_N files (schema z-ast-json/1 'decls' subset, floor $M2J_FLOOR; $(head -1 "$TMP/m2json.log"))"
     else
         bad "Z-side declaration JSON parity" "crashes:$m2j_crash" "$(head -24 "$TMP/m2json.log")"
     fi
+    # (b1) 语句/表达式级地板（66 语料）
+    if python3 "$TMP/m2json_cmp.py" bodies "$M2J_DIR/ref.json" "$M2JB_DIR" "$M2JB_FLOOR" $M2J_FILES \
+         >"$TMP/m2jsonb.log" 2>&1; then
+        ok "Z-side body JSON (stmts/tail/expr/pattern tree) == reference oracle on $M2J_N/$M2J_N files (schema z-ast-json/1 'bodies' subset, floor $M2JB_FLOOR; $(head -1 "$TMP/m2jsonb.log"))"
+    else
+        bad "Z-side body JSON parity (tests/cases + examples)" "crashes:$m2j_crash" "$(head -24 "$TMP/m2jsonb.log")"
+    fi
+    # (b2) 语句/表达式级地板（std/ 全部）
+    if python3 "$TMP/m2json_cmp.py" bodies "$M2JB_DIR/refstd.json" "$M2JBS_DIR" "$M2JBS_FLOOR" $M2J_STD \
+         >"$TMP/m2jsonbs.log" 2>&1; then
+        ok "Z-side body JSON == reference oracle on $M2JS_N/$M2JS_N std/ files (floor $M2JBS_FLOOR; $(head -1 "$TMP/m2jsonbs.log"))"
+    else
+        bad "Z-side body JSON parity (std/)" "crashes:$m2j_crash" "$(head -24 "$TMP/m2jsonbs.log")"
+    fi
 
-    # (b) 旁路不扰动：同一二进制、三条既有路径的字节必须与参考一致
+    # (c) 旁路不扰动：同一二进制、既有路径的字节必须与参考一致
     m2j_side=""
     for f in examples/structs.z tests/cases/enums.z; do
         "$M2J_BIN" --stmts "$f" >"$TMP/m2j_s1.txt" 2>/dev/null
@@ -5868,21 +5907,340 @@ PY
         cmp -s "$TMP/m2j_d1.txt" "$TMP/m2j_d2.txt" || m2j_side="$m2j_side decl-dump-drift:$f"
         "$M2J_BIN" --json-decls "$f" >"$TMP/m2j_j1.txt" 2>/dev/null
         "$M2J_BIN" --json-decls "$f" >"$TMP/m2j_j2.txt" 2>/dev/null
-        cmp -s "$TMP/m2j_j1.txt" "$TMP/m2j_j2.txt" || m2j_side="$m2j_side json-unstable:$f"
+        cmp -s "$TMP/m2j_j1.txt" "$TMP/m2j_j2.txt" || m2j_side="$m2j_side json-decls-unstable:$f"
+        "$M2J_BIN" --json-body "$f" >"$TMP/m2j_k1.txt" 2>/dev/null
+        "$M2J_BIN" --json-body "$f" >"$TMP/m2j_k2.txt" 2>/dev/null
+        cmp -s "$TMP/m2j_k1.txt" "$TMP/m2j_k2.txt" || m2j_side="$m2j_side json-body-unstable:$f"
     done
     "$M2J_BIN" --json-decls examples/hello.z >/dev/null 2>&1; m2j_rc1=$?
+    "$M2J_BIN" --json-body examples/hello.z >/dev/null 2>&1; m2j_rc4=$?
     "$M2J_BIN" --json-decl examples/hello.z >"$TMP/m2j_bad.txt" 2>&1; m2j_rc2=$?
+    "$M2J_BIN" --json-bod examples/hello.z >"$TMP/m2j_bad2.txt" 2>&1; m2j_rc5=$?
     "$M2J_BIN" --stmts examples/hello.z >/dev/null 2>&1; m2j_rc3=$?
     [ "$m2j_rc1" -eq 0 ] || m2j_side="$m2j_side json-decls-rc=$m2j_rc1"
+    [ "$m2j_rc4" -eq 0 ] || m2j_side="$m2j_side json-body-rc=$m2j_rc4"
     [ "$m2j_rc2" -eq 2 ] || m2j_side="$m2j_side typo-rc=$m2j_rc2"
+    [ "$m2j_rc5" -eq 2 ] || m2j_side="$m2j_side body-typo-rc=$m2j_rc5"
     [ "$m2j_rc3" -eq 0 ] || m2j_side="$m2j_side stmts-rc=$m2j_rc3"
     if grep -q "read_failed" "$TMP/m2j_bad.txt"; then
         m2j_side="$m2j_side typo-treated-as-path"
     fi
+    if grep -q "read_failed" "$TMP/m2j_bad2.txt"; then
+        m2j_side="$m2j_side body-typo-treated-as-path"
+    fi
     if [ -z "$m2j_side" ]; then
-        ok "--json-decls is a side path: --stmts / declaration dump stay byte-identical to the reference, JSON is stable across runs, and an unknown option is rejected (rc=2, never read as a path)"
+        ok "--json-decls / --json-body are side paths: --stmts and the plain declaration dump stay byte-identical to the reference, both JSON documents are stable across runs, and unknown options are rejected (rc=2, never read as a path)"
     else
-        bad "--json-decls side-path / CLI hygiene" "$m2j_side"
+        bad "--json-decls / --json-body side-path / CLI hygiene" "$m2j_side"
+    fi
+fi
+
+# 62) **堆路径门禁**：`mem.heap_alloc` / `mem.heap_free`（ELF 上 = `mmap` / `munmap` 裸系统调用）
+#     + `unsafe { <expr> }` 作为**表达式** + 堆指针（`![*]u8` / `[*]u8` / `*mut u8`）的值语义。
+#
+#     背景：`bash tools/ccself_gaps.sh` 的 `other:error-E0901-mem` 桶（tests/cases/arena.z）。
+#     之前 `mem.heap_alloc` 按函数名拒绝（"本后端只发裸 ELF、没有 libc/分配器、也没有指针"）。
+#     现在 ELF 路径直接发 `mmap(NULL, n, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS,
+#     -1, 0)`（系统调用号 9）与 `munmap(p, n)`（11），语义逐条对照 runtime/zrt.c 的
+#     `zrt_alloc` / `zrt_free`。本块的判据（①③④⑤⑥ 全部"显式失败且不出二进制"）：
+#       ① tests/cases/arena.z 走**用户路径**（`z build --cc=self`）：stdout 与 `z build`
+#          逐字节相同 + 退出码相同（对齐计算 + 堆申请/释放 + `unsafe { p as usize }`）；
+#       ② 堆指针的**可观察语义**（与参考实现逐字节比）：非空、两次分配的地址不同、
+#          16 字节对齐、`heap_alloc(0)` 也返回非空（参考实现把 0 字节请求抬到 16）、
+#          循环内申请/释放、把指针传给用户函数、`let q = p;` 复制后同一个地址；
+#       ③ 堆指针**不能**套进「帧槽地址模型」（元素步长 8 字节）：`*p = v`、`p[0]`、`&p`、
+#          `let q = p; *q = v` 必须按构造名显式 E0901 —— 否则会写到 `p-8k`（越界写 + 静默错值）；
+#       ④ `unsafe { … }` 作为表达式只支持**单个表达式**：块里有 `;` / 语句关键字 → E0901；
+#       ⑤ 可失败内置的错误通道必须被消费：裸 `mem.heap_alloc(n);` 语句、
+#          不可失败函数里的 `try mem.heap_alloc(n);`、`try mem.heap_free(…)` → 显式 E0901；
+#       ⑥ PE 模式（`.exe`）：内存相关内置一律显式 E0901（`mmap`/`munmap` 是 Linux 裸系统调用，
+#          Windows 侧 `VirtualAlloc`/`VirtualFree` 通道未接），绝不把 Linux syscall 发进 .exe。
+if [ -x "$TMP/zcalc" ]; then
+    HP="$TMP/heapptr"
+    mkdir -p "$HP"
+    hp_ok=1
+    hp_msg=""
+    # $1 = 用例名 $2 = 源文件：参考实现（z build）与后端（$TMP/zcalc）各建一次，比 stdout 字节 + 退出码
+    hp_case() {
+        hp_n="$1"; hp_s="$2"
+        if ! "$Z" build "$hp_s" -o "$HP/$hp_n.ref" >"$HP/$hp_n.reflog" 2>&1; then
+            hp_ok=0; hp_msg="$hp_msg $hp_n(reference-build)"; return
+        fi
+        if ! "$TMP/zcalc" "$HP/$hp_n.zbin" "@$hp_s" >"$HP/$hp_n.clog" 2>&1; then
+            hp_ok=0; hp_msg="$hp_msg $hp_n(Z-build:$(tail -1 "$HP/$hp_n.clog"))"; return
+        fi
+        chmod +x "$HP/$hp_n.zbin" 2>/dev/null || true
+        "$HP/$hp_n.ref" >"$HP/$hp_n.ref.out" 2>/dev/null
+        hp_rrc=$?
+        "$HP/$hp_n.zbin" >"$HP/$hp_n.z.out" 2>/dev/null
+        hp_zrc=$?
+        if ! cmp -s "$HP/$hp_n.ref.out" "$HP/$hp_n.z.out"; then
+            hp_ok=0; hp_msg="$hp_msg $hp_n(stdout-diff)"; return
+        fi
+        if [ "$hp_rrc" != "$hp_zrc" ]; then
+            hp_ok=0; hp_msg="$hp_msg $hp_n(rc ref=$hp_rrc z=$hp_zrc)"; return
+        fi
+    }
+    # $1 = 用例名 $2 = 源文件 $3 = 诊断里必须出现的片段（必须 E0901 且不产出二进制）
+    hp_refuse() {
+        hp_n="$1"; hp_s="$2"; hp_pat="$3"
+        rm -f "$HP/$hp_n.zbin"
+        if "$TMP/zcalc" "$HP/$hp_n.zbin" "@$hp_s" >"$HP/$hp_n.clog" 2>&1; then
+            hp_ok=0; hp_msg="$hp_msg $hp_n(silently-accepted)"; return
+        fi
+        if [ -e "$HP/$hp_n.zbin" ]; then
+            hp_ok=0; hp_msg="$hp_msg $hp_n(binary-emitted)"; return
+        fi
+        if ! grep -q "E0901" "$HP/$hp_n.clog" || ! grep -qF "$hp_pat" "$HP/$hp_n.clog"; then
+            hp_ok=0; hp_msg="$hp_msg $hp_n(not-an-explicit-refusal)"; return
+        fi
+    }
+    # (a) tests/cases/arena.z 走用户路径 `z build --cc=self`
+    rm -f "$HP/arena.zbin"
+    if "$Z" build tests/cases/arena.z -o "$HP/arena.ref" >"$HP/arena.reflog" 2>&1 &&
+        env Z_SELF_BACKEND="$TMP/zcalc" "$Z" build --cc=self tests/cases/arena.z -o "$HP/arena.zbin" >"$HP/arena.clog" 2>&1; then
+        chmod +x "$HP/arena.zbin" 2>/dev/null || true
+        "$HP/arena.ref" >"$HP/arena.ref.out" 2>/dev/null
+        hp_arc=$?
+        "$HP/arena.zbin" >"$HP/arena.z.out" 2>/dev/null
+        hp_azc=$?
+        if ! cmp -s "$HP/arena.ref.out" "$HP/arena.z.out"; then
+            hp_ok=0; hp_msg="$hp_msg arena(stdout-diff)"
+        elif [ "$hp_arc" != "$hp_azc" ]; then
+            hp_ok=0; hp_msg="$hp_msg arena(rc ref=$hp_arc z=$hp_azc)"
+        fi
+    else
+        hp_ok=0; hp_msg="$hp_msg arena(build)"
+    fi
+    # (b) 堆指针的可观察语义
+    cat > "$HP/heapsem.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+import std.mem;
+
+fn nonnull(p: [*]u8) -> bool {
+    let v = unsafe { p as usize };
+    return v != 0;
+}
+
+fn main() -> !void {
+    let a = mem.heap_alloc(0) catch |e| {
+        io.println("alloc0 failed");
+        return;
+    };
+    let b = mem.heap_alloc(1) catch |e| {
+        io.println("alloc1 failed");
+        return;
+    };
+    let c = mem.heap_alloc(4096) catch |e| {
+        io.println("alloc4096 failed");
+        return;
+    };
+    let x = unsafe { a as usize };
+    let y = unsafe { b as usize };
+    io.print("a_nonzero=");
+    io.print_bool(x != 0);
+    io.newline();
+    io.print("b_nonzero=");
+    io.print_bool(y != 0);
+    io.newline();
+    io.print("distinct=");
+    io.print_bool(x != y);
+    io.newline();
+    io.print("align16=");
+    io.print_bool((x % 16) == 0);
+    io.newline();
+    io.print("via_fn=");
+    io.print_bool(nonnull(c));
+    io.newline();
+    let q = a;
+    let xq = unsafe { q as usize };
+    io.print("copy_equal=");
+    io.print_bool(xq == x);
+    io.newline();
+    var i: usize = 0;
+    var count: usize = 0;
+    while (i < 4) {
+        let t = mem.heap_alloc(32) catch |e| {
+            io.println("loop fail");
+            return;
+        };
+        let tv = unsafe { t as usize };
+        if (tv != 0) {
+            count += 1;
+        }
+        mem.heap_free(t, 32);
+        i += 1;
+    }
+    io.print("loop_ok=");
+    io.print_int(count as i64);
+    io.newline();
+    mem.heap_free(b, 1);
+    mem.heap_free(c, 4096);
+    mem.heap_free(q, 0);
+    io.println("freed");
+}
+ZEOF
+    hp_case heapsem "$HP/heapsem.zsrc"
+    # (c) 堆指针不能套进「帧槽地址模型」（否则写到 p-8k：越界写 + 静默错值）
+    cat > "$HP/rf_deref.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+import std.mem;
+
+fn main() -> !void {
+    let p = mem.heap_alloc(8) catch |e| {
+        return;
+    };
+    *p = 1;
+    io.println("wrote");
+}
+ZEOF
+    cat > "$HP/rf_index.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+import std.mem;
+
+fn main() -> !void {
+    let p = mem.heap_alloc(8) catch |e| {
+        return;
+    };
+    let v = p[0];
+    io.print_int(v as i64);
+    io.newline();
+}
+ZEOF
+    cat > "$HP/rf_addrof.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+import std.mem;
+
+fn main() -> !void {
+    let p = mem.heap_alloc(8) catch |e| {
+        return;
+    };
+    let r = &p;
+    io.println("took address");
+}
+ZEOF
+    cat > "$HP/rf_copy.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+import std.mem;
+
+fn main() -> !void {
+    let p = mem.heap_alloc(8) catch |e| {
+        return;
+    };
+    let q = p;
+    *q = 1;
+    io.println("wrote via copy");
+}
+ZEOF
+    # (d) `unsafe { … }` 作为表达式只支持单个表达式
+    cat > "$HP/rf_unsafe_multi.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> !void {
+    let a = 7;
+    let x = unsafe {
+        let y = 1;
+        a + y
+    };
+    io.print_int(x as i64);
+    io.newline();
+}
+ZEOF
+    # (e) 可失败内置的错误通道必须被消费
+    cat > "$HP/rf_alloc_stmt.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+import std.mem;
+
+fn main() -> !void {
+    mem.heap_alloc(8);
+    io.println("forgot the error channel");
+}
+ZEOF
+    cat > "$HP/rf_try_infallible.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+import std.mem;
+
+fn helper() -> i32 {
+    try mem.heap_alloc(8);
+    return 0;
+}
+
+fn main() -> !void {
+    io.print_int(helper() as i64);
+    io.newline();
+}
+ZEOF
+    cat > "$HP/rf_try_free.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+import std.mem;
+
+fn main() -> !void {
+    let p = mem.heap_alloc(8) catch |e| {
+        return;
+    };
+    try mem.heap_free(p, 8);
+    io.println("no");
+}
+ZEOF
+    # (f) PE 模式：内存相关内置一律显式拒绝（`.exe` 输出 = PE 路径）
+    cat > "$HP/rf_pe_heap.zsrc" <<'ZEOF'
+module main;
+
+import std.mem;
+
+fn main() -> i32 {
+    let p = mem.heap_alloc(8) catch |e| {
+        return 1;
+    };
+    mem.heap_free(p, 8);
+    return 0;
+}
+ZEOF
+    hp_refuse rf_deref "$HP/rf_deref.zsrc" "解引用**堆指针**写"
+    hp_refuse rf_index "$HP/rf_index.zsrc" "堆指针"
+    hp_refuse rf_addrof "$HP/rf_addrof.zsrc" "对堆指针取地址"
+    hp_refuse rf_copy "$HP/rf_copy.zsrc" "解引用**堆指针**写"
+    hp_refuse rf_unsafe_multi "$HP/rf_unsafe_multi.zsrc" "只支持**一个表达式**"
+    hp_refuse rf_alloc_stmt "$HP/rf_alloc_stmt.zsrc" "独立语句"
+    hp_refuse rf_try_infallible "$HP/rf_try_infallible.zsrc" "不可失败"
+    hp_refuse rf_try_free "$HP/rf_try_free.zsrc" '只有 `heap_alloc` 有错误通道'
+
+    rm -f "$HP/rf_pe_heap.exe"
+    if "$TMP/zcalc" "$HP/rf_pe_heap.exe" "@$HP/rf_pe_heap.zsrc" >"$HP/rf_pe_heap.clog" 2>&1; then
+        hp_ok=0; hp_msg="$hp_msg rf_pe_heap(silently-accepted)"
+    elif [ -e "$HP/rf_pe_heap.exe" ]; then
+        hp_ok=0; hp_msg="$hp_msg rf_pe_heap(binary-emitted)"
+    elif ! grep -q "E0901" "$HP/rf_pe_heap.clog" || ! grep -qF "mmap" "$HP/rf_pe_heap.clog"; then
+        hp_ok=0; hp_msg="$hp_msg rf_pe_heap(not-an-explicit-PE-refusal)"
+    fi
+
+    if [ "$hp_ok" = "1" ]; then
+        ok "heap path: tests/cases/arena.z via z build --cc=self prints byte-identical stdout to the reference (align_up + heap_alloc/heap_free + unsafe { p as usize })"
+        ok "heap pointers: non-null, distinct, 16-byte aligned, heap_alloc(0) non-null, loop alloc/free, pointer argument and let-copy all byte-identical to the reference"
+        ok "heap pointers are refused outside the value position: *p / p[i] / &p / let q = p; *q are explicit E0901 with no binary (never p-8k)"
+        ok "unsafe { <expr> } as an expression takes one expression only; multi-statement blocks are explicit E0901"
+        ok "fallible builtins must consume the error channel: bare heap_alloc statement / try in an infallible fn / try on heap_free are explicit E0901"
+        ok "PE (.exe): mem.heap_alloc / heap_free are explicit E0901 naming mmap/munmap, with no binary emitted"
+    else
+        bad "heap path (mem.heap_alloc / heap_free / unsafe-expr / heap pointer) gate" "$hp_msg"
     fi
 fi
 
