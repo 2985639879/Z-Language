@@ -1,0 +1,106 @@
+#![unsafe]
+
+//! winrt 夹具：新语言特性在 **Windows 目标**上的落地 —— `defer`（块形态 + 表达式形态）
+//! + 64 位算术 + `as` 窄化 + 跨模块 import，且 defer 体里真的发一条 Win32 调用。
+//!
+//! ```text
+//! ./z build tests/winrt/features_defer.z -o /tmp/features_defer.exe --target x86_64-windows-gnu
+//! ```
+//!
+//! ## 判据（`tests/winrt/run.sh` 断言，见该脚本「新特性夹具」段）
+//!
+//! * 交叉编译通过（PE32+ x86-64）；
+//! * 导入表里有 `MessageBoxA` / `MessageBeep` / `GetTickCount64`，且这三个 API
+//!   **不在 zrt 基线**（同工具链编出的 GUI 程序不导入它们）——所以是夹具自己拉进来的；
+//! * `.text` 里存在指向 `MessageBeep` IAT 槽的 `call`：`MessageBeep` 只在 defer 体里
+//!   出现，这条断言证明「defer 体真的被发码」（不是被前端/后端吞掉）。
+//!
+//! ## 不证明什么（如实声明）
+//!
+//! `defer` 的执行**时机**（main 返回前执行、之后才由 zrt 调 `ExitProcess` 传退出码）
+//! 由主机侧 `tests/cases/defer.z` 在 Linux 上覆盖（`tests/run.sh`）。本仓库没有
+//! Windows 机器，所以这里只证明「编得过、连得上真 API、defer 体发码」。
+
+import std.io;
+
+// ---------------------------------------------------------------------------
+// 平台绑定：只用**签名精确**的 Win32 声明。
+//
+// 字符串参数必须是 `*mut u8`（NUL 结尾的 char*），**不能**写成 `str`：
+// `str` 在 Z 的 C ABI 里是 `struct { const uint8_t* ptr; size_t len; }`（两字），
+// MS x64 ABI 对 16 字节聚合按**引用**传递，Win32 侧收到的会是指向栈上临时结构体的
+// 指针，不是字符串指针。`std/iocp.z` 的 `WinApi` 表里 `get_module` / `load_library` /
+// `get_proc` 就是 `fn (str) -> ...` 形态，见该文件头「已知缺口」最后一条。
+// ---------------------------------------------------------------------------
+
+extern fn MessageBoxA(hwnd: *mut u8, text: *mut u8, caption: *mut u8, kind: u32) -> i32;
+
+extern fn MessageBeep(kind: u32) -> i32;
+
+extern fn GetTickCount64() -> u64;
+
+/// `MB_ICONINFORMATION` / `MB_ICONASTERISK`（同一个值，0x40）。
+const MB_ICONNOTE: u32 = 0x00000040;
+
+/// 空句柄（Z 没有字面量空指针，统一走这个函数）。
+fn null_handle() -> *mut u8 {
+    return (0 as usize) as *mut u8;
+}
+
+/// 指向 NUL 结尾字面量的 `char*`（字符串字面量在 .rdata 里自带结尾 0）。
+fn cstr_text() -> *mut u8 {
+    let s = "Z defer: teardown before ExitProcess";
+    return (&s[0]) as *mut u8;
+}
+
+/// 同上，标题串。
+fn cstr_caption() -> *mut u8 {
+    let s = "Z on Windows";
+    return (&s[0]) as *mut u8;
+}
+
+fn main() -> i32 {
+    // defer #1（defer 是栈：**最后**执行）：进程被 ExitProcess 拆掉之前的最后一条
+    // Windows 调用。MessageBeep 只在这个 defer 体里出现，run.sh 用它证明 defer 发码。
+    defer {
+        io.println("defer: beep before ExitProcess");
+        MessageBeep(MB_ICONNOTE);
+    }
+    // defer #2（先执行）：弹一个模态框，返回值参与下面算退出码。
+    defer {
+        let pressed = MessageBoxA(null_handle(), cstr_text(), cstr_caption(), MB_ICONNOTE);
+        io.print("defer: messagebox=");
+        io.print_int(pressed as i64);
+        io.println("");
+    }
+    // 64 位算术：u64 定时 + u64 累乘 + 左移，再做 `as` 窄化。
+    let start: u64 = GetTickCount64();
+    var acc: u64 = 1;
+    var i: u32 = 0;
+    while (i < 20) {
+        acc = acc * 3;
+        i = i + 1;
+    }
+    let stop: u64 = GetTickCount64();
+    let elapsed: u64 = stop - start;
+    let scaled: u64 = acc << 3;
+    let narrow: i32 = scaled as i32;
+    let elapsed_ms: i64 = elapsed as i64;
+    io.print("acc=");
+    io.print_int(acc as i64);
+    io.print(" scaled=");
+    io.print_int(scaled as i64);
+    io.print(" narrow=");
+    io.print_int(narrow as i64);
+    io.print(" elapsed_ms=");
+    io.print_int(elapsed_ms);
+    io.println("");
+    // 块尾 `if` 求值：退出码直接来自这个表达式。
+    let ok = elapsed_ms >= 0;
+    let code: i32 = if (ok) {
+        narrow - narrow
+    } else {
+        1
+    };
+    return code;
+}

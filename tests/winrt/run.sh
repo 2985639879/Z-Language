@@ -18,6 +18,26 @@
 #      夹具在调用它们 —— 写在这里，免得把门禁读得太强。
 #      **注意**：以上 IOCP 条目只证明「编得过、连得上真 API」，不证明能在 Windows 上跑通
 #      （仓库没有 Windows 机器；见 std/iocp.z 文件头的「平台边界」）。
+#   5) **新语言特性在 Windows 目标上的落地**（`tests/winrt/features_*.z`，共 4 个夹具）：
+#      `defer`（块 + 语句形态，其中 defer 体里发真 Win32 调用）、`comptime` 块 +
+#      编译期反射（@sizeOf/@alignOf/@fieldCount/@typeKind）、可选值 `?T`
+#      （`text.find` / `orelse` / `.?`）、带载荷的错误集（`catch |e|` + `match`）、
+#      块尾 `if` 值、64 位算术（u64 乘/移/比较）、字符字面量、`as` 窄化、`var`、
+#      跨模块 import。断言分三层：
+#        a) 4 个夹具都能交叉编译成 PE32+；
+#        b) 它们依赖的 Win32 API（MessageBoxA / MessageBeep / GetTickCount64 /
+#           GetACP / lstrlenA / GetSystemTimePreciseAsFileTime）**出现在导入表里，
+#           且不在 zrt 基线**（用同一个 `z build` 编出的 examples/hello.z 反证），
+#           所以断言不是空转 —— 是夹具自己把符号拉进来的；
+#        c) `features_defer.exe` 的 `.text` 里数得到指向 MessageBeep / MessageBoxA /
+#           GetTickCount64 的调用点（`pe_deep.py --iat-calls`，会跟过 mingw 的
+#           `jmp [rip+IAT]` 本地 thunk）：MessageBeep **只出现在 defer 体里**，
+#           它的调用点存在 = defer 体真的被发码。
+#   6) **PE 深度结构**（`tests/wingui/pe_deep.py` 的 D1..D4）对这 4 个夹具全部通过：
+#      导入目录在 `.rdata` 内 / IAT 槽指向合法 hint/name / 节映射自洽 / 入口是合法序言；
+#      并由 `--selftest` 在临时副本上篡改 5 处字节反证断言非空转。
+#      **诚实性说明**：以上全部是**静态**判据（本仓库没有 Windows 机器），只证明
+#      「编得过、连得上、PE 结构自洽」，不证明能在 Windows 上跑通。
 set -u
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd) || exit 2
 cd "$ROOT" || exit 2
@@ -143,6 +163,110 @@ if [ "$iocp_ok" -eq 1 ]; then
         bad "IOCP result APIs are not fixture-specific" "$(grep -E '^API (GetOverlappedResult|CancelIoEx)' "$TMP/gui_imports.txt")"
     else
         ok "IOCP fixtures import GetOverlappedResult/CancelIoEx (fixture-only) + bind/setsockopt/WaitForSingleObject"
+    fi
+fi
+
+# 8) 新语言特性在 Windows 目标上的落地（defer / comptime+反射 / ?T / 带载荷错误集 /
+#    块尾 if 值 / 64 位算术 / 字符字面量 / as 窄化 / var / 跨模块 import）
+FEAT_EXES=""
+feat_ok=1
+feat_n=0
+for f in tests/winrt/features_defer.z tests/winrt/features_comptime.z \
+    tests/winrt/features_optional.z tests/winrt/features_u64.z; do
+    feat_n=$((feat_n + 1))
+    base=$(basename "$f" .z)
+    if "$Z" build "$f" -o "$TMP/$base.exe" --target x86_64-windows-gnu >"$TMP/feat.log" 2>&1; then
+        FEAT_EXES="$FEAT_EXES $TMP/$base.exe"
+    else
+        feat_ok=0
+        bad "feature fixture cross-compile: $f" "$(tail -6 "$TMP/feat.log")"
+    fi
+done
+if [ "$feat_ok" -eq 1 ]; then
+    ok "$feat_n new-feature fixtures (defer / comptime+reflection / ?T / u64+char) cross-compile to x86_64-windows-gnu"
+fi
+
+# 8b) 这些夹具依赖的 Win32 API 真的进了导入表，而且**不在 zrt 基线**里
+#     （基线 = 同一个 `z build` 编出的 examples/hello.z），所以断言不是空转。
+if [ "$feat_ok" -eq 1 ]; then
+    : >"$TMP/base_imports.txt"
+    if "$Z" build examples/hello.z -o "$TMP/zrt_baseline.exe" --target x86_64-windows-gnu >"$TMP/base.log" 2>&1; then
+        python3 tests/wingui/pe_imports.py "$TMP/zrt_baseline.exe" >"$TMP/base_imports.txt" 2>/dev/null || true
+    fi
+    FEAT_IMPORTS="features_defer:MessageBoxA features_defer:MessageBeep features_defer:GetTickCount64
+    features_comptime:GetACP features_optional:lstrlenA
+    features_u64:GetSystemTimePreciseAsFileTime features_u64:GetTickCount64"
+    feat_missing=""
+    feat_baseline_hit=""
+    feat_checked=0
+    for pair in $FEAT_IMPORTS; do
+        exe="${pair%%:*}"
+        sym="${pair##*:}"
+        feat_checked=$((feat_checked + 1))
+        if [ ! -f "$TMP/$exe.exe" ]; then
+            feat_missing="$feat_missing $exe!$sym(no exe)"
+            continue
+        fi
+        if [ ! -f "$TMP/${exe}_imports.txt" ]; then
+            python3 tests/wingui/pe_imports.py "$TMP/$exe.exe" >"$TMP/${exe}_imports.txt" 2>/dev/null || true
+        fi
+        grep -qx "API $sym" "$TMP/${exe}_imports.txt" || feat_missing="$feat_missing $exe!$sym"
+        grep -qx "API $sym" "$TMP/base_imports.txt" && feat_baseline_hit="$feat_baseline_hit $sym"
+    done
+    if [ -n "$feat_missing" ]; then
+        bad "feature fixtures: Win32 API imports" "missing:$feat_missing"
+    elif [ -n "$feat_baseline_hit" ]; then
+        bad "feature fixture imports are not fixture-specific" "zrt baseline already imports:$feat_baseline_hit"
+    else
+        ok "feature fixtures import $feat_checked Win32 APIs, none of them in the zrt baseline (so the assertions are not vacuous)"
+    fi
+fi
+
+# 8c) defer 体真的发码：MessageBeep 只出现在 defer 体里，`.text` 里必须有一条指向它
+#     IAT 槽的调用点（pe_deep.py --iat-calls 会跟过 mingw/lld 的 `jmp [rip+IAT]` thunk）。
+if [ "$feat_ok" -eq 1 ] && [ -f "$TMP/features_defer.exe" ]; then
+    defer_bad=""
+    defer_counts=""
+    for spec in USER32.dll:MessageBeep:1 USER32.dll:MessageBoxA:1 KERNEL32.dll:GetTickCount64:2; do
+        dll="${spec%%:*}"
+        rest="${spec#*:}"
+        sym="${rest%%:*}"
+        min="${rest##*:}"
+        if ! out=$(python3 tests/wingui/pe_deep.py --iat-calls "$TMP/features_defer.exe" "$dll" "$sym" 2>&1); then
+            defer_bad="$defer_bad $sym(not imported)"
+            continue
+        fi
+        n=$(printf '%s\n' "$out" | sed -n 's/.*total=\([0-9]*\).*/\1/p')
+        defer_counts="$defer_counts $sym=${n:-0}"
+        [ "${n:-0}" -ge "$min" ] || defer_bad="$defer_bad $sym=${n:-0}(<$min)"
+    done
+    if [ -z "$defer_bad" ]; then
+        ok "defer bodies really emit their Win32 calls (call sites:$defer_counts)"
+    else
+        bad "defer fixture call sites" "$defer_bad"
+    fi
+fi
+
+# 8d) 4 个新夹具的 PE 深度结构（D1..D4），并用 --selftest 反证断言非空转
+if [ "$feat_ok" -eq 1 ]; then
+    deep_bad=""
+    for e in $FEAT_EXES; do
+        base=$(basename "$e" .exe)
+        if ! python3 tests/wingui/pe_deep.py "$e" >"$TMP/deep_$base.txt" 2>&1; then
+            deep_bad="$deep_bad $base"
+            sed 's/^/     /' "$TMP/deep_$base.txt"
+        fi
+    done
+    if [ -z "$deep_bad" ]; then
+        ok "$feat_n feature fixtures pass PE deep structure (import dir inside .rdata / IAT hint-name / section map / entry prologue)"
+    else
+        bad "feature fixtures PE deep structure" "$deep_bad"
+    fi
+    if python3 tests/wingui/pe_deep.py --selftest "$TMP/features_defer.exe" >"$TMP/feat_self.txt" 2>&1; then
+        sed 's/^/     /' "$TMP/feat_self.txt"
+        ok "PE deep assertions are not vacuous ($(tail -1 "$TMP/feat_self.txt"))"
+    else
+        bad "PE deep assertions are vacuous or a mutation was missed" "$(tail -8 "$TMP/feat_self.txt")"
     fi
 fi
 

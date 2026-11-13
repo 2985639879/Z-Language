@@ -82,23 +82,35 @@
 //! **从未在真实 Windows 上执行过任何一个 Win32/WinSock 调用**（仓库里没有 Windows
 //! 机器，也没有 Windows CI runner）。因此下面这些是「编译期正确、运行期未验证」：
 //!
-//! 1. 所有内核 API 的真实行为（参数宽度 / 返回码 / 错误码路径 / 错误码常量值）；
+//! 1. 所有内核 API 的真实行为（参数宽度 / 返回码 / 错误码路径）。
+//!    常量值本身已经**逐条比对随工具链发布的 MinGW 头**（`winerror.h` /
+//!    `winsock2.h` / `winsock.h` / `mswsock.h`），不是纯手抄：核对时发现
+//!    `SO_UPDATE_ACCEPT_CONTEXT` 被抄成 `0x7009`（同头里的 `SO_MAXDG`），已改成
+//!    `0x700B` —— 这类「抄错一个数字」的错误是真机上 `setsockopt` 直接返回
+//!    `WSAENOPROTOOPT` 的形态，静态检查抓不到，只能逐条对头文件；
 //! 2. [`Overlapped`] 的 x64 布局（8+8+4+4+8 = 32 字节）只按 Win32 头文件手抄，
 //!    没有运行时 sizeof 断言（跨平台二进制里也没法断言）；[`SockAddrIn`] 的 16 字节
 //!    布局同理（主机侧只有 `@sizeOf(SockAddrIn) == 16` 的断言，不是 Windows 上的）；
 //! 3. `AcceptEx` 走 `GetModuleHandleA` / `LoadLibraryA` + `GetProcAddress` 动态解析
 //!    （**不用 `-lmswsock`**：Windows 链接行不含它，直接 `extern fn AcceptEx` 会
 //!    被 lld 报 undefined symbol，已实测）。RFC-0011 函数指针调用约定未运行时验证；
+//!    **而且这条路径在真机上还有第二个问题**：三个字符串参数用的是 Z 的 `str`
+//!    （两字胖指针），与 Win32 的 `LPCSTR` 不等价，见「已知缺口」第 7 条 ——
+//!    所以 `accept_ex_raw()` 大概率解析不到 `mswsock!AcceptEx`，实际会走
+//!    `submit_accept_blocking` 的阻塞回退；
 //! 4. 多线程 worker（[`Reactor.start_worker`] / [`iocp_worker_entry`] /
 //!    [`Reactor.join_worker`] / [`Reactor.join_all`]）：线程创建、`OP_STOP` 停止握手、
 //!    `WaitForSingleObject` 等待、多个 worker 抢同一端口的并发行为都没跑过
 //!    （主机测试里的「线程句柄」是假句柄，`WaitForSingleObject` 是 Z 写的 stub）；
 //! 5. 所有 `submit_*` 提交路径与地址层：`sockaddr_in` 字节顺序、`SO_UPDATE_ACCEPT_CONTEXT`
-//!    的 `optlen`（`sizeof(SOCKET)` = 8）、`setsockopt` 的层级/选项号都是手抄值；
-//!    夹具里有真 socket 的准备代码，但**没有一个在 Windows 上执行过**。
+//!    的 `optlen`（`sizeof(SOCKET)` = 8）、`setsockopt` 的层级/选项号 —— 数值本身已按
+//!    第 1 条对过 MinGW 头（`SOL_SOCKET = 0xFFFF`、选项号 `0x700B`），但**行为**没人验过：
+//!    夹具里有真 socket 的准备代码，却**没有一个在 Windows 上执行过**。
 //!
-//! 换句话说：**这是真反应堆（真 API 签名、真队列结构、真派发逻辑），但没有一句
-//! Windows 调用执行过**。真机验收需要一个 Windows runner 跑回环 socket。
+//! 换句话说：**这是真反应堆（真队列结构、真派发逻辑、真 API 表），但没有任何一句
+//! Windows 调用执行过**；而且表里的字符串参数与 Win32 的 `LPCSTR` 不等价（已知缺口 7），
+//! 所以「真 API 签名」这句话对那三个字段不成立。真机验收需要一个 Windows runner
+//! 跑回环 socket。
 //!
 //! # 用法（只交叉编译，不执行）
 //!
@@ -108,22 +120,64 @@
 //!
 //! # 已知缺口（本文件当前真实状态；上面「平台边界」是验证边界，这里是功能边界）
 //!
-//! * **`stop` 的停止握手按端口并发上限投递**：`stop` 投递 `workers` 个 `OP_STOP`，
-//!   而 `workers` 是 `CreateIoCompletionPort` 的并发上限、不是实际线程数
-//!   （`start_worker` 可以起得比它多或少）；两者不一致时靠 `join_worker` 的超时
-//!   兜底，但没有「按实际线程数投递」的记账；
-//! * **worker 句柄数组与 accept 槽位表都是定长**（[`MAX_WORKERS`] = 16、
-//!   [`MAX_ACCEPT_SLOTS`] = 16）：没有动态扩容；超限时 `start_worker` /
-//!   `track_accept` 返回 false 并计入 `errors`（不静默丢线程、不静默漏上下文收尾）；
-//! * **没有定时器轮（timer wheel）**：超时直接交给内核 `dwMilliseconds`，
-//!   没有「同一端口上的定时任务队列」；
-//! * **没有 `WSAIoctl` / `AcceptEx` 地址缓冲解析**（`GetAcceptExSockaddrs` 未封装），
-//!   对端地址仍由调用方从 `buf` 自己解；
-//! * **没有 `DisconnectEx` / `TransmitFile` / 零拷贝路径**，也没有对
-//!   `cancel` 之后必然到达的 `ERROR_OPERATION_ABORTED`(995) 完成项做专门分类
-//!   （它按普通错误计入 `errors` 并照样派发给 handler）；
-//! * **`poll_result`/`cancel` 的错误码只有一份**（`win_error` 原子量，多线程共用）：
-//!   不是「每线程」的错误上下文，跨线程诊断需要调用方自己带。
+//! 下面每一条都对着**代码**逐条核对过（不是对着愿望）：成立与否、证据在哪、以及
+//! 核对中新发现的缺口都写在这里。**已经修掉的问题不留在缺口表里**，只在原处留一句。
+//!
+//! 1. **`stop` 的停止握手按端口并发上限投递 —— 仍然成立。** `Reactor.stop` 里的
+//!    `while (i < self.workers)` 投递 `workers` 个 `OP_STOP`，而 `workers` 是
+//!    `CreateIoCompletionPort` 的并发上限、不是实际线程数（`start_worker` 起多/起少
+//!    都不受它约束）；两者不一致时靠 `join_worker` 的超时兜底，没有「按实际线程数
+//!    投递」的记账。
+//!    **原文档漏了一半**：`workers == 0`（`iocp_reactor_new` 里写着「0 = 默认 = CPU
+//!    数」）时 `stop` **一个 `OP_STOP` 都不投** —— 真 worker 会一直阻塞在
+//!    `GetQueuedCompletionStatus` 上，只能靠 `join_worker(…, 毫秒)` 超时返回。
+//!    想让 `stop` 真能唤醒 worker，必须显式传非 0 的 `workers`
+//!    （`tests/winrt/iocp_reactor.z` 传 4）。
+//! 2. **worker 句柄数组与 accept 槽位表都是定长 —— 仍然成立，且比原文更严格。**
+//!    [`MAX_WORKERS`] = 16、[`MAX_ACCEPT_SLOTS`] = 16，没有动态扩容；超限时
+//!    `start_worker` / `track_accept` 返回 false 并计入 `errors`（不静默丢线程、
+//!    不静默漏上下文收尾）。**但数组本身写的是 `[16]` 字面量**（Z 里模块级 `const`
+//!    不能当数组长度：`E0201 unknown comptime parameter ... in array length`，已实测），
+//!    越界检查用的却是上面两个常量 —— 改常量而不改三个字面量就会越界写。
+//!    `test_mock_lifecycle` 里有一道漂移守卫钉住「常量 == 16」。
+//! 3. **没有定时器轮（timer wheel）—— 仍然成立。** 全文没有任何定时器/定时任务队列
+//!    代码；超时一律交给内核 `dwMilliseconds`（`poll_one` / `run` 的 `timeout_ms`）。
+//! 4. **没有 `WSAIoctl` / `AcceptEx` 地址缓冲解析 —— 仍然成立。**
+//!    `GetAcceptExSockaddrs` 未封装，对端地址仍由调用方从 `buf` 自己解。
+//!    **配套约束原文档写漏了 + 代码里有一处越界写**：`submit_accept` 传给 AcceptEx 的
+//!    `dwLocalAddressLength` / `dwRemoteAddressLength` 是 [`ACCEPT_ADDR_LEN`]（= 32），
+//!    而缓冲区下限 [`ACCEPT_ADDR_BUF_MIN`]（= 66）必须 ≥ `2 × ACCEPT_ADDR_LEN`。
+//!    此前两个实参硬写 `64, 64` 而检查只要 66 字节：调用方按文档传 66 字节就会被内核
+//!    越界写 62 字节。已改成用常量，并在 `test_bind_listen_and_addr` 里钉住这条不等式。
+//! 5. **没有 `DisconnectEx` / `TransmitFile` / 零拷贝路径，也没有专门分类
+//!    `ERROR_OPERATION_ABORTED`(995) —— 仍然成立。** `poll_one` 在
+//!    `GetQueuedCompletionStatus` 返回 0 且 `lpOverlapped != NULL` 时直接
+//!    `dispatch(key, 0, err)`：计一次 `errors`、照样调 handler，调用方只能从
+//!    `err == 995` 自己判断「这是我自己取消掉的」。
+//! 6. **`poll_result` / `cancel` 的错误码只有一份 —— 仍然成立。** `win_error` 是一个
+//!    `AtomicI32`，多线程共用；不是「每线程」的错误上下文，跨线程诊断需要调用方自己带。
+//!    `join_worker` 也会往里写（见 [`Reactor.last_win_error`] 的文档）。
+//! 7. **签名表里的字符串参数不是 Win32 的 `LPCSTR` —— 原文档完全没有这一条，
+//!    是本次核对里最要紧的发现。** [`WinApi.get_module`] / [`WinApi.load_library`] /
+//!    [`WinApi.get_proc`] 的形参是 Z 的 `str`
+//!    （`struct { const uint8_t* ptr; size_t len }`，两个字），Win32 要的是 NUL 结尾的
+//!    `char*`。MS x64 ABI 对 16 字节聚合**按引用**传递，所以夹具里的
+//!    `extern fn LoadLibraryA(name: str)` 到真机上收到的是**指向栈上临时结构体的
+//!    指针**，不是字符指针。等价 C 声明用同一工具链
+//!    （`zig cc -target x86_64-windows-gnu -S`）编出来是
+//!
+//!    ```c
+//!    typedef struct { const uint8_t* ptr; size_t len; } zstr;
+//!    extern uint8_t* LoadLibraryA(zstr);
+//!    uint8_t* g(void) { return LoadLibraryA((zstr){ (const uint8_t*)"k", 1 }); }
+//!    /* 汇编：movq %rax,-32(%rbp); movq $1,-24(%rbp); leaq -32(%rbp),%rdx; callq LoadLibraryA */
+//!    ```
+//!
+//!    即 RCX 拿到的是结构体地址。于是 `accept_ex_raw` 在真机上**必然**解析失败
+//!    → `submit_accept` 返回 -1 → 退化到 `submit_accept_blocking`。
+//!    绑定侧的修法（`tests/winrt/features_*.z` 就是这么写的）：字符串参数声明成
+//!    `*mut u8`，用 `(&"literal"[0]) as *mut u8` 取 NUL 结尾的 `char*`。
+//!    改 [`WinApi`] 表本身的字段类型属于**接口变更**（牵动所有注入点），本次没动。
 
 import std.sync;
 
@@ -158,11 +212,30 @@ pub const SOCK_STREAM: i32 = 1;
 /// `IPPROTO_TCP`
 pub const IPPROTO_TCP: i32 = 6;
 
-/// AcceptEx 要求的最小地址缓冲区：2 × (sockaddr(16) + sockaddr(16)) + 2 × sizeof(int)。
-pub const ACCEPT_ADDR_BUF_MIN: u32 = 66;
-
 /// `sockaddr_in`（`AF_INET` 地址结构）在 x64 / WinSock 上的字节宽度。
 pub const SOCKADDR_IN_LEN: u32 = 16;
+
+/// `AcceptEx` 的本地/远端地址长度实参（`dwLocalAddressLength` /
+/// `dwRemoteAddressLength`）：`sizeof(SOCKADDR_IN) + 16`（Win32 文档要求至少比
+/// `sockaddr` 大 16 字节，多出来的空间留给 `GetAcceptExSockaddrs` 解析）。
+///
+/// **这两个实参必须与 [`ACCEPT_ADDR_BUF_MIN`] 自洽**：内核会把「本地地址 + 远端地址」
+/// 各写 `ACCEPT_ADDR_LEN` 字节到调用方缓冲区里，缓冲区小于 `2 × ACCEPT_ADDR_LEN`
+/// 就是一次内核侧越界写。此前这里在两个 `submit_accept` 实参上硬写 64/64，而最小
+/// 缓冲区检查只要 66 字节 —— 调用方传 66 字节就会溢出 62 字节，已改成用本常量。
+pub const ACCEPT_ADDR_LEN: u32 = SOCKADDR_IN_LEN + 16;
+
+/// AcceptEx 要求的最小地址缓冲区：`2 × ACCEPT_ADDR_LEN + 2`（= 66）。
+///
+/// 2 字节余量是 Win32 文档给出的额外要求（`2 * (sizeof(SOCKADDR_IN) + 16) + 2`），
+/// 不是 `sizeof(int)`。
+///
+/// 写成 `comptime` 块是因为**模块级 const 的算术在 C 里会发成运行期辅助调用**
+/// （`zrt_mul_u32`/`zrt_add_u32`），不是 C 常量表达式 —— 直接写 `2 * A + 2` 会让
+/// `static const` 初始化报 "initializer element is not a compile-time constant"（已实测）。
+pub const ACCEPT_ADDR_BUF_MIN: u32 = comptime {
+    2 * ACCEPT_ADDR_LEN + 2
+};
 
 /// `setsockopt(SO_UPDATE_ACCEPT_CONTEXT, ...)` 的 `optlen`：等于 `sizeof(SOCKET)`，
 /// x64 上是 8（不是 `sockaddr` 的 16）。
@@ -179,7 +252,12 @@ pub const SOL_SOCKET: i32 = 0xFFFF;
 /// `AcceptEx` 接受的 socket 只有经过这一步才能当普通 socket 用
 /// （`getsockname`/`getpeername`/`WSARecv` 才会正常工作），是「接受的 socket 可用」
 /// 的必要条件；见 [`Reactor.apply_accept_context`]。
-pub const SO_UPDATE_ACCEPT_CONTEXT: i32 = 0x7009;
+///
+/// 值取自随工具链发布的 MinGW 头（`winsock.h` / `mswsock.h`：`0x700B`）。
+/// 本文件早先写成 `0x7009` —— 同一个头里那是 `SO_MAXDG`（最大数据报尺寸），真机上
+/// `setsockopt` 会直接以 `WSAENOPROTOOPT` 失败。这是本模块唯一一处「照着文档抄错
+/// 数字」的缺陷，已按头文件改正（见模块头「已知缺口」最后一条）。
+pub const SO_UPDATE_ACCEPT_CONTEXT: i32 = 0x700B;
 
 /// `WaitForSingleObject` 的「已信号」返回值（`WAIT_OBJECT_0`）。
 pub const WAIT_OBJECT_0: u32 = 0;
@@ -1069,7 +1147,9 @@ pub class Reactor {
     /// [`Reactor.submit_accept_blocking`]）。
     ///
     /// `buf`/`buf_len` 是 AcceptEx 要求的本地+远端地址缓冲区
-    /// （≥ [`ACCEPT_ADDR_BUF_MIN`] 字节）。
+    /// （≥ [`ACCEPT_ADDR_BUF_MIN`] 字节 = 66）。两个地址长度实参固定为
+    /// [`ACCEPT_ADDR_LEN`]（32），与 66 字节的最小缓冲自洽（见该常量注释：
+    /// 曾经在这里硬写 64/64，那样内核会往 66 字节缓冲里写 128 字节）。
     /// 复杂度 O(1)；分配：无（DLL 解析由系统缓存）。
     pub fn submit_accept(self: &mut Reactor, listen_sock: usize, client_sock: usize, buf: *mut u8,
         buf_len: u32, ov: *mut Overlapped, id: usize) -> i32 {
@@ -1077,7 +1157,7 @@ pub class Reactor {
             return -1;
         }
         if (buf_len < ACCEPT_ADDR_BUF_MIN) {
-            // AcceptEx 要求 ≥ 66 字节的地址缓冲（本地+远端两个 sockaddr）
+            // AcceptEx 要求 ≥ 66 字节的地址缓冲（本地+远端各 ACCEPT_ADDR_LEN，再加 2 字节余量）
             self.errors.add(1);
             return -1;
         }
@@ -1088,7 +1168,8 @@ pub class Reactor {
         }
         let f = raw as fn (usize, usize, *mut u8, u32, u32, u32, *mut u32, *mut u8) -> i32;
         var got: u32 = 0;
-        let rc = f(listen_sock, client_sock, buf, buf_len, 64, 64, &mut got, ov as *mut u8);
+        let rc = f(listen_sock, client_sock, buf, buf_len, ACCEPT_ADDR_LEN, ACCEPT_ADDR_LEN, &mut got,
+            ov as *mut u8);
         if (rc != 0) {
             // 同步完成：完成项照样会入队，上下文同样在派发路径上套
             self.track_accept(id, client_sock, listen_sock);
@@ -1631,6 +1712,13 @@ fn test_overlapped_layout() -> !void {
 /// 假 API 表能撑起一次完整的「建端口 → post → stop → close」。
 #[test]
 fn test_mock_lifecycle() -> !void {
+    // Z 的数组长度只能用字面量（模块级 const 不能当数组长度，E0201，已实测），
+    // 所以 `worker_handles` / `accept_socks` / `accept_listens` 是 `[16]` 字面量，
+    // 而越界检查用 MAX_WORKERS / MAX_ACCEPT_SLOTS。两者必须相等，这里钉住：
+    // 改了常量却忘了改数组字面量，就会在 start_worker / track_accept 里越界写。
+    if (MAX_WORKERS != 16 or MAX_ACCEPT_SLOTS != 16) {
+        return error.slot_capacity_drift;
+    }
     let api = iocp_winapi_stub();
     var r = iocp_reactor_new(api, 2);
     if (not r.valid()) {
@@ -1789,6 +1877,23 @@ fn test_accept_context_failure() -> !void {
 fn test_bind_listen_and_addr() -> !void {
     if (@sizeOf(SockAddrIn) != 16) {
         return error.sockaddr_in_size_mismatch;
+    }
+    // 手抄常量钉住：`SO_UPDATE_ACCEPT_CONTEXT` 的值必须与随工具链发布的 MinGW 头
+    // 一致（`winsock.h` / `mswsock.h` 都是 0x700B；曾经错抄成 0x7009 = SO_MAXDG，
+    // 真机上 `setsockopt` 会以 WSAENOPROTOOPT 失败）。
+    if (SO_UPDATE_ACCEPT_CONTEXT != 0x700B) {
+        return error.so_update_accept_context_wrong;
+    }
+    if (SOL_SOCKET != 0xFFFF) {
+        return error.sol_socket_wrong;
+    }
+    // AcceptEx 自洽：最小缓冲 = 本地 + 远端各 ACCEPT_ADDR_LEN，再加 2 字节余量。
+    // 两处只要有一处漂移（例如把 32 写回 64），调用方按文档传 66 字节就会被内核越界写。
+    if (ACCEPT_ADDR_LEN != SOCKADDR_IN_LEN + 16) {
+        return error.accept_addr_len_wrong;
+    }
+    if (ACCEPT_ADDR_BUF_MIN != 2 * ACCEPT_ADDR_LEN + 2 or ACCEPT_ADDR_BUF_MIN != 66) {
+        return error.accept_addr_buf_min_wrong;
     }
     if (iocp_htons(8080) != 0x901F) {
         return error.htons_mismatch;

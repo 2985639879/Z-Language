@@ -3676,6 +3676,535 @@ ZEOF
     fi
 fi
 
+# 51) **字符串转义解码 / `@len` 字节数门禁**（同一字面量在"打印"和"量长度"两条路上必须同长）
+#
+#     背景：`@len` 走 len 槽、io.* 走数据段，两条路各自解码。曾经有三份转义解码器
+#     （`let NAME = "…"` 内联一份只认 `\n` 的、`io.print("…")` 内联另一份、`fe_io_lit` 一份
+#     完整的），于是 `let a = "\x41"; @len(a)` 在自举后端得 3、参考实现得 1；
+#     `const S = "A\x42";` 更糟：自举后端把源码原文 `A\x42` 原样当字节存进数据段。
+#     现在只有一份解码器（`std/selfexpr.z::fe_str_body`），`let` / `io.*` / 实参 / `@len` /
+#     `const`/comptime 字符串全走它。
+#
+#     判据：① 转义矩阵（`\n \t \r \0 \\ \" \' \xNN \u{XXXX}` + 多字节 UTF-8）的 `@len`
+#     与打印字节与参考实现**逐字节相同**；② 非法转义显式 E0901 且不产出二进制。
+if [ -x "$TMP/zcalc" ]; then
+    ESC="$TMP/escgate"
+    mkdir -p "$ESC"
+    esc_ok=1
+    esc_msg=""
+    esc_case() { # $1 = 名字 $2 = 源码 $3 = 必须出现的 stdout 片段
+        esc_name="$1"; esc_src="$2"; esc_pin="$3"
+        if ! "$Z" build "$esc_src" -o "$ESC/$esc_name.ref" >"$ESC/$esc_name.reflog" 2>&1; then
+            esc_ok=0; esc_msg="$esc_msg $esc_name(reference-build)"; return
+        fi
+        if ! "$TMP/zcalc" "$ESC/$esc_name.zbin" "@$esc_src" >"$ESC/$esc_name.clog" 2>&1; then
+            esc_ok=0; esc_msg="$esc_msg $esc_name(Z-build:$(tail -1 "$ESC/$esc_name.clog"))"; return
+        fi
+        chmod +x "$ESC/$esc_name.zbin" 2>/dev/null || true
+        "$ESC/$esc_name.ref" >"$ESC/$esc_name.ref.out" 2>/dev/null
+        esc_rrc=$?
+        "$ESC/$esc_name.zbin" >"$ESC/$esc_name.z.out" 2>/dev/null
+        esc_zrc=$?
+        if ! cmp -s "$ESC/$esc_name.ref.out" "$ESC/$esc_name.z.out"; then
+            esc_ok=0; esc_msg="$esc_msg $esc_name(stdout-diff:$(diff "$ESC/$esc_name.ref.out" "$ESC/$esc_name.z.out" | head -2 | tr '\n' ' '))"; return
+        fi
+        if [ "$esc_rrc" != "$esc_zrc" ]; then
+            esc_ok=0; esc_msg="$esc_msg $esc_name(rc ref=$esc_rrc z=$esc_zrc)"; return
+        fi
+        if ! grep -qF "$esc_pin" "$ESC/$esc_name.z.out"; then
+            esc_ok=0; esc_msg="$esc_msg $esc_name(pin missing: $esc_pin)"; return
+        fi
+        :
+    }
+    esc_refuse() { # $1 = 名字 $2 = 源码 $3 = 诊断里必须出现的片段
+        esc_name="$1"; esc_src="$2"; esc_pat="$3"
+        rm -f "$ESC/$esc_name.zbin"
+        if "$TMP/zcalc" "$ESC/$esc_name.zbin" "@$esc_src" >"$ESC/$esc_name.clog" 2>&1; then
+            esc_ok=0; esc_msg="$esc_msg $esc_name(silently-accepted)"; return
+        fi
+        if [ -e "$ESC/$esc_name.zbin" ]; then
+            esc_ok=0; esc_msg="$esc_msg $esc_name(binary-emitted)"; return
+        fi
+        if ! grep -q "E0901" "$ESC/$esc_name.clog" || ! grep -qF "$esc_pat" "$ESC/$esc_name.clog"; then
+            esc_ok=0; esc_msg="$esc_msg $esc_name(not-an-explicit-refusal)"
+            return
+        fi
+        :
+    }
+    # (a) 转义矩阵：@len（变量形态与字面量形态）+ 打印字节
+    cat > "$ESC/matrix.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn show(name: str, n: i32) -> void {
+    io.print(name);
+    io.print_int(n as i64);
+    io.newline();
+}
+
+fn main() -> i32 {
+    let nl = "\n";
+    let tab = "\t";
+    let cr = "\r";
+    let nul = "\0";
+    let bs = "\\";
+    let dq = "\"";
+    let sq = "\'";
+    let h1 = "\x41";
+    let h2 = "A\x42";
+    let h3 = "\x41\x42";
+    let u1 = "\u{4e2d}";
+    let u2 = "\u{1F600}";
+    let raw = "中";
+    show("nl=", @len(nl) as i32);
+    show("tab=", @len(tab) as i32);
+    show("cr=", @len(cr) as i32);
+    show("nul=", @len(nul) as i32);
+    show("bs=", @len(bs) as i32);
+    show("dq=", @len(dq) as i32);
+    show("sq=", @len(sq) as i32);
+    show("hex1=", @len(h1) as i32);
+    show("hex2=", @len(h2) as i32);
+    show("hex3=", @len(h3) as i32);
+    show("u4e2d=", @len(u1) as i32);
+    show("u1f600=", @len(u2) as i32);
+    show("utf8=", @len(raw) as i32);
+    show("lit_hex=", @len("\x41") as i32);
+    show("lit_mix=", @len("A\x42") as i32);
+    show("lit_2hex=", @len("\x41\x42") as i32);
+    show("lit_u=", @len("\u{4e2d}") as i32);
+    show("lit_utf8=", @len("中") as i32);
+    io.println(h1);
+    io.println(h2);
+    io.println(h3);
+    io.println(u1);
+    io.println(u2);
+    io.println(raw);
+    io.println("\x41\x42");
+    io.print("bsout=");
+    io.println(bs);
+    return 0;
+}
+ZEOF
+    esc_case matrix "$ESC/matrix.z" "hex1=1"
+    # (b) `const` / comptime 字符串值也必须解码（fe_str_sym 曾经原样拷源码 span）
+    cat > "$ESC/conste.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+const S = "A\x42";
+const T = "\u{4e2d}";
+
+fn main() -> i32 {
+    io.println(S);
+    io.print_int(@len(S) as i64);
+    io.newline();
+    io.println(T);
+    io.print_int(@len(T) as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    esc_case conste "$ESC/conste.z" "AB"
+    # (c) 非法转义：显式 E0901，不产出二进制（参考实现对这三例都报 E0103）
+    cat > "$ESC/rf_esc_unknown.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    let s = "\q";
+    return 0;
+}
+ZEOF
+    esc_refuse rf_esc_unknown "$ESC/rf_esc_unknown.zsrc" "不解码的转义"
+    cat > "$ESC/rf_esc_shorthex.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    let s = "\x4";
+    return 0;
+}
+ZEOF
+    esc_refuse rf_esc_shorthex "$ESC/rf_esc_shorthex.zsrc" "两位十六进制"
+    cat > "$ESC/rf_esc_cp.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    let s = "\u{110000}";
+    return 0;
+}
+ZEOF
+    esc_refuse rf_esc_cp "$ESC/rf_esc_cp.zsrc" "Unicode 标量值"
+    if [ "$esc_ok" = "1" ]; then
+        ok 'string escapes: @len of backslash-n, backslash-t, backslash-r, backslash-0, backslash-backslash, escaped quote, \xNN, \u{XXXX} and multi-byte UTF-8 (variable and literal form) plus the printed bytes are byte-identical to the reference'
+        ok 'string escapes: const/comptime string values are decoded too (not the raw source span), and invalid escapes (\q, \x4, \u{110000}) are explicit E0901 with no binary'
+    else
+        bad "string escape / @len gate" "$esc_msg"
+    fi
+fi
+
+# 52) **`mut` 形参门禁**：结构体形参（copy-in，与参考一致）+ 切片形参元素写穿
+#
+#     背景：形参扫描只跳过了**冒号之后**的 `mut`（`p: mut T`，不是 Z 的写法），于是
+#     `fn bump(mut p: P)` 被登记成**两个**形参（名字 `mut` 无类型 + `p: P`）：
+#     调用点只传一个实参，callee 却从第二个实参寄存器取结构体地址 —— `bump(p)` 生成的
+#     二进制**段错误**（退出码 139），比"拒绝"更糟。同一错位让 `fn f(mut n: i32)` 静默
+#     读到垃圾（打印 0 而不是 5）。
+#
+#     语义以参考实现为准（本门禁直接用参考实现的产物做 byte-for-byte 判据）：
+#       * `mut p: P`（结构体）是**可变的局部副本** —— callee 里 5→6，调用者仍是 5；
+#         （"写穿"是错的：那会打印 6，参考实现打印 5）
+#       * `mut xs: []T`（切片）是引用语义 —— `xs[0] = 7` 写穿到调用者的数组。
+#     后者本轮才补上语句分支（`NAME[<idx>] = <expr>` 只认定长数组，切片直接 "bad expression"）。
+if [ -x "$TMP/zcalc" ]; then
+    MUT="$TMP/mutgate"
+    mkdir -p "$MUT"
+    mut_ok=1
+    mut_msg=""
+    mut_case() { # $1 = 名字 $2 = 源码 $3 = 必须出现的 stdout 片段
+        mut_name="$1"; mut_src="$2"; mut_pin="$3"
+        if ! "$Z" build "$mut_src" -o "$MUT/$mut_name.ref" >"$MUT/$mut_name.reflog" 2>&1; then
+            mut_ok=0; mut_msg="$mut_msg $mut_name(reference-build)"; return
+        fi
+        if ! "$TMP/zcalc" "$MUT/$mut_name.zbin" "@$mut_src" >"$MUT/$mut_name.clog" 2>&1; then
+            mut_ok=0; mut_msg="$mut_msg $mut_name(Z-build:$(tail -1 "$MUT/$mut_name.clog"))"; return
+        fi
+        chmod +x "$MUT/$mut_name.zbin" 2>/dev/null || true
+        "$MUT/$mut_name.ref" >"$MUT/$mut_name.ref.out" 2>/dev/null
+        mut_rrc=$?
+        "$MUT/$mut_name.zbin" >"$MUT/$mut_name.z.out" 2>/dev/null
+        mut_zrc=$?
+        if ! cmp -s "$MUT/$mut_name.ref.out" "$MUT/$mut_name.z.out"; then
+            mut_ok=0; mut_msg="$mut_msg $mut_name(stdout-diff:$(diff "$MUT/$mut_name.ref.out" "$MUT/$mut_name.z.out" | head -2 | tr '\n' ' '))"; return
+        fi
+        if [ "$mut_rrc" != "$mut_zrc" ]; then
+            mut_ok=0; mut_msg="$mut_msg $mut_name(rc ref=$mut_rrc z=$mut_zrc)"; return
+        fi
+        if ! grep -qF "$mut_pin" "$MUT/$mut_name.z.out"; then
+            mut_ok=0; mut_msg="$mut_msg $mut_name(pin missing: $mut_pin)"; return
+        fi
+        :
+    }
+    # (a) 交接报告里的原始复现器：曾经退出码 139（SIGSEGV）
+    cat > "$MUT/struct.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct P {
+    x: i32,
+}
+
+fn bump(mut p: P) -> void {
+    p.x = p.x + 1;
+}
+
+fn main() -> i32 {
+    var p = P { x: 5 };
+    bump(p);
+    io.print_int(p.x as i64);
+    io.newline();
+    return p.x;
+}
+ZEOF
+    mut_case struct "$MUT/struct.z" "5"
+    # (b) 同一个复现器但打印 callee 内部：证明 `mut` 形参在 callee 里可写（5 → 6），副本语义
+    cat > "$MUT/inside.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct P {
+    x: i32,
+    y: i32,
+}
+
+fn bump(mut p: P) -> void {
+    io.print("in=");
+    io.print_int(p.x as i64);
+    io.newline();
+    p.x = p.x + 1;
+    p.y = p.x * 2;
+    io.print("after=");
+    io.print_int(p.x as i64);
+    io.print(",");
+    io.print_int(p.y as i64);
+    io.newline();
+}
+
+fn main() -> i32 {
+    var p = P { x: 5, y: 0 };
+    bump(p);
+    io.print("out=");
+    io.print_int(p.x as i64);
+    io.print(",");
+    io.print_int(p.y as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    mut_case inside "$MUT/inside.z" "out=5,0"
+    # (c) 标量 `mut` 形参（旧版静默读垃圾：打印 0）
+    cat > "$MUT/scalar.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn bump(mut n: i32) -> void {
+    io.print_int(n as i64);
+    io.newline();
+    n = n + 10;
+    io.print_int(n as i64);
+    io.newline();
+}
+
+fn main() -> i32 {
+    var n: i32 = 5;
+    bump(n);
+    io.print_int(n as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    mut_case scalar "$MUT/scalar.z" "15"
+    # (d) `mut xs: []T` 元素写穿（曾经 "bad expression"）
+    cat > "$MUT/slice.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn fill(mut xs: []i32) -> void {
+    var i: usize = 0;
+    while (i < 3) {
+        xs[i] = xs[i] + 10;
+        i += 1;
+    }
+    xs[0] = 99;
+}
+
+fn main() -> i32 {
+    var a = [3]i32{ 1, 2, 3 };
+    fill(a[0..]);
+    io.print_int(a[0] as i64);
+    io.newline();
+    io.print_int(a[1] as i64);
+    io.newline();
+    io.print_int(a[2] as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    mut_case slice "$MUT/slice.z" "99"
+    if [ "$mut_ok" = "1" ]; then
+        ok '`mut` parameters: struct copy-in (`mut p: P` mutable inside, caller unchanged) and scalar `mut p: i32` run with byte-identical stdout + exit code (the struct case used to be a SIGSEGV, the scalar case silently read another register)'
+        ok '`mut xs: []T` slice parameters: `xs[i] = v` writes through to the caller array byte-identically to the reference (the statement form used to be rejected)'
+    else
+        bad "`mut` parameter gate" "$mut_msg"
+    fi
+fi
+
+# 53) **进制字面量门禁**：`0x` / `0b` / `0o`（+ `_` 分隔符）
+#
+#     背景：字面量解析只有一条十进制循环，`return 0xFF;` 于是落到 "bad expression" ——
+#     既不是"这个语法不支持"，也看不出错在哪。现在有一个解析器（`fe_int_lit`），
+#     十六/二/八进制与参考实现的数值一致；越界、前缀后没数字都是显式 E0901。
+if [ -x "$TMP/zcalc" ]; then
+    RAD="$TMP/radgate"
+    mkdir -p "$RAD"
+    rad_ok=1
+    rad_msg=""
+    rad_case() { # $1 = 名字 $2 = 源码 $3 = 必须出现的 stdout 片段
+        rad_name="$1"; rad_src="$2"; rad_pin="$3"
+        if ! "$Z" build "$rad_src" -o "$RAD/$rad_name.ref" >"$RAD/$rad_name.reflog" 2>&1; then
+            rad_ok=0; rad_msg="$rad_msg $rad_name(reference-build)"; return
+        fi
+        if ! "$TMP/zcalc" "$RAD/$rad_name.zbin" "@$rad_src" >"$RAD/$rad_name.clog" 2>&1; then
+            rad_ok=0; rad_msg="$rad_msg $rad_name(Z-build:$(tail -1 "$RAD/$rad_name.clog"))"; return
+        fi
+        chmod +x "$RAD/$rad_name.zbin" 2>/dev/null || true
+        "$RAD/$rad_name.ref" >"$RAD/$rad_name.ref.out" 2>/dev/null
+        rad_rrc=$?
+        "$RAD/$rad_name.zbin" >"$RAD/$rad_name.z.out" 2>/dev/null
+        rad_zrc=$?
+        if ! cmp -s "$RAD/$rad_name.ref.out" "$RAD/$rad_name.z.out"; then
+            rad_ok=0; rad_msg="$rad_msg $rad_name(stdout-diff:$(diff "$RAD/$rad_name.ref.out" "$RAD/$rad_name.z.out" | head -2 | tr '\n' ' '))"; return
+        fi
+        if [ "$rad_rrc" != "$rad_zrc" ]; then
+            rad_ok=0; rad_msg="$rad_msg $rad_name(rc ref=$rad_rrc z=$rad_zrc)"; return
+        fi
+        if ! grep -qF "$rad_pin" "$RAD/$rad_name.z.out"; then
+            rad_ok=0; rad_msg="$rad_msg $rad_name(pin missing: $rad_pin)"; return
+        fi
+        :
+    }
+    rad_refuse() { # $1 = 名字 $2 = 源码 $3 = 诊断里必须出现的片段
+        rad_name="$1"; rad_src="$2"; rad_pat="$3"
+        rm -f "$RAD/$rad_name.zbin"
+        if "$TMP/zcalc" "$RAD/$rad_name.zbin" "@$rad_src" >"$RAD/$rad_name.clog" 2>&1; then
+            rad_ok=0; rad_msg="$rad_msg $rad_name(silently-accepted)"; return
+        fi
+        if [ -e "$RAD/$rad_name.zbin" ]; then
+            rad_ok=0; rad_msg="$rad_msg $rad_name(binary-emitted)"; return
+        fi
+        if ! grep -q "E0901" "$RAD/$rad_name.clog" || ! grep -qF "$rad_pat" "$RAD/$rad_name.clog"; then
+            rad_ok=0; rad_msg="$rad_msg $rad_name(not-an-explicit-refusal)"
+            return
+        fi
+        :
+    }
+    cat > "$RAD/radix.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+const MASK = 0xFF00;
+
+fn main() -> i32 {
+    io.print_int(0xFF as i64);
+    io.newline();
+    io.print_int(0X10 as i64);
+    io.newline();
+    io.print_int(0b1010 as i64);
+    io.newline();
+    io.print_int(0B1111 as i64);
+    io.newline();
+    io.print_int(0o17 as i64);
+    io.newline();
+    io.print_int(0O777 as i64);
+    io.newline();
+    io.print_int(1_000 as i64);
+    io.newline();
+    io.print_int(0xDEAD_BEEF as i64);
+    io.newline();
+    io.print_int((MASK >> 8) as i64);
+    io.newline();
+    io.print_int((0xFF + 0b1) as i64);
+    io.newline();
+    io.print_int(0x7FFFFFFF as i64);
+    io.newline();
+    io.print_int(0xFFFFFFFF as i64);
+    io.newline();
+    let v = 0x1F;
+    io.print_int((v * 2) as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    rad_case radix "$RAD/radix.z" "3735928559"
+    cat > "$RAD/rf_nodigit.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    let b = 0x;
+    return 0;
+}
+ZEOF
+    rad_refuse rf_nodigit "$RAD/rf_nodigit.zsrc" "进制前缀后面没有任何数字"
+    cat > "$RAD/rf_ovf.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    let b = 0xFFFFFFFFFFFFFFFFFF;
+    return 0;
+}
+ZEOF
+    rad_refuse rf_ovf "$RAD/rf_ovf.zsrc" "超出 64 位无符号范围"
+    if [ "$rad_ok" = "1" ]; then
+        ok 'integer literals: 0x/0X, 0b/0B, 0o/0O and `_` separators produce the reference values (incl. 0xDEAD_BEEF, 0xFFFFFFFF) byte-identically'
+        ok 'integer literals: `0x` with no digits and a >u64 hex literal are explicit E0901 with no binary (the reference rejects both too)'
+    else
+        bad "integer literal (radix) gate" "$rad_msg"
+    fi
+fi
+
+# 54) **后端预算门禁**：超预算必须是"点名"的 E0901，不是一句 "bad expression"
+#
+#     背景：`FE_MAX_FNS`（16 函数）、帧槽（240 槽）、重定位表（64 条 `[rip+disp32]`）、
+#     数据段（8 KiB）、单函数符号表（32 名字）、机器码（48 KiB 上限 / 64 KiB 缓冲）这些
+#     定宽预算，超了以前只置 `err`，最后由 calc 打一句 "bad expression" —— 用户完全
+#     分不出"这个写法本后端不支持"和"这个程序比后端装得下的更大"。现在每条都点名
+#     预算名与上限，且**不产出二进制**。
+if [ -x "$TMP/zcalc" ]; then
+    BUD="$TMP/budgetgate"
+    mkdir -p "$BUD"
+    bud_ok=1
+    bud_msg=""
+    bud_refuse() { # $1 = 名字 $2 = 源码 $3 = 诊断里必须出现的片段
+        bud_name="$1"; bud_src="$2"; bud_pat="$3"
+        rm -f "$BUD/$bud_name.zbin"
+        if "$TMP/zcalc" "$BUD/$bud_name.zbin" "@$bud_src" >"$BUD/$bud_name.clog" 2>&1; then
+            bud_ok=0; bud_msg="$bud_msg $bud_name(silently-accepted)"; return
+        fi
+        if [ -e "$BUD/$bud_name.zbin" ]; then
+            bud_ok=0; bud_msg="$bud_msg $bud_name(binary-emitted)"; return
+        fi
+        if ! grep -q "E0901" "$BUD/$bud_name.clog" || ! grep -qF "$bud_pat" "$BUD/$bud_name.clog"; then
+            bud_ok=0; bud_msg="$bud_msg $bud_name(not-an-explicit-refusal:$(head -1 "$BUD/$bud_name.clog"))"
+            return
+        fi
+        :
+    }
+    # (a) 17 个函数 > FE_MAX_FNS
+    { echo 'module main;'; echo; echo 'import std.io;'; echo
+      i=0
+      while [ $i -lt 17 ]; do echo "fn f$i(n: i32) -> i32 { return n + $i; }"; i=$((i+1)); done
+      echo
+      echo 'fn main() -> i32 {'
+      echo '    io.print_int(f16(1) as i64);'
+      echo '    io.newline();'
+      echo '    return 0;'
+      echo '}'
+    } > "$BUD/fns.zsrc"
+    bud_refuse fns "$BUD/fns.zsrc" "FE_MAX_FNS"
+    # (b) 一元数组 130 + 130 个元素 > FE_MAX_SLOTS
+    {
+      echo 'module main;'; echo; echo 'import std.io;'; echo
+      echo 'fn main() -> i32 {'
+      vals=""
+      i=0
+      while [ $i -lt 130 ]; do
+        if [ -z "$vals" ]; then vals="$i"; else vals="$vals, $i"; fi
+        i=$((i+1))
+      done
+      echo "    let big1 = [130]i32{ $vals };"
+      echo "    let big2 = [130]i32{ $vals };"
+      echo '    io.print_int((big1[0] + big2[0]) as i64);'
+      echo '    io.newline();'
+      echo '    return 0;'
+      echo '}'
+    } > "$BUD/slots.zsrc"
+    bud_refuse slots "$BUD/slots.zsrc" "FE_MAX_SLOTS"
+    # (c) 80 个字符串字面量 > FE_MAX_PATCHES
+    {
+      echo 'module main;'; echo; echo 'import std.io;'; echo
+      echo 'fn main() -> i32 {'
+      i=0
+      while [ $i -lt 80 ]; do
+        echo "    io.println(\"lit$i\");"
+        i=$((i+1))
+      done
+      echo '    return 0;'
+      echo '}'
+    } > "$BUD/patches.zsrc"
+    bud_refuse patches "$BUD/patches.zsrc" "FE_MAX_PATCHES"
+    if [ "$bud_ok" = "1" ]; then
+        ok 'backend budgets: exceeding FE_MAX_FNS (16 functions), FE_MAX_SLOTS (240 frame slots) or FE_MAX_PATCHES (64 [rip+disp32] relocations) is an explicit E0901 naming the budget and its limit, with no binary emitted (used to be a bare "bad expression")'
+    else
+        bad "backend budget gate" "$bud_msg"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

@@ -1,0 +1,91 @@
+#![unsafe]
+
+//! winrt 夹具：**64 位算术 + 字符字面量 + `as` 转换**在 Windows 目标上，且把算出来的
+//! 64 位值真的写进 kernel32 的 `GetSystemTimePreciseAsFileTime`（out 参数是 `*mut u64`）。
+//!
+//! ```text
+//! ./z build tests/winrt/features_u64.z -o /tmp/features_u64.exe --target x86_64-windows-gnu
+//! ```
+//!
+//! ## 判据（`tests/winrt/run.sh` 断言）
+//!
+//! * 交叉编译通过（PE32+ x86-64）；
+//! * 导入表里有 `GetSystemTimePreciseAsFileTime` 与 `GetTickCount64`，两者都**不在
+//!   zrt 基线**（同工具链编出的 GUI 程序只导入 `GetSystemTimeAsFileTime`，
+//!   没有 Precise 版本），所以是夹具自己拉进来的。
+//!
+//! ## 本夹具要点
+//!
+//! 64 位乘法 / 左移 / 右移 / 无符号比较 / 跨 32 位边界的截断（`as i32` / `as u32`），
+//! 字符字面量（`'a'`、`'Z'`、`'\n'`、`'\x41'`）参与算术，`usize`/`u64`/`i64` 互转。
+
+import std.io;
+
+extern fn GetTickCount64() -> u64;
+
+extern fn GetSystemTimePreciseAsFileTime(out: *mut u64) -> void;
+
+/// `FILETIME` 的 100ns 计数：u64 全部字宽都要参与运算。
+fn filetime_ticks() -> u64 {
+    var ft: u64 = 0;
+    GetSystemTimePreciseAsFileTime(&mut ft);
+    return ft;
+}
+
+fn main() -> i32 {
+    // 64 位源：两路真 API。
+    let ticks: u64 = GetTickCount64();
+    let ft: u64 = filetime_ticks();
+    // 64 位算术：乘法、左移、右移都在满字宽上做（不是 32 位截断）。
+    let wide: u64 = ticks * 1000003;
+    let shifted: u64 = wide << 5;
+    let back: u64 = shifted >> 5;
+    let diff: u64 = back - wide;
+    // 字符字面量参战：`char` 是独立基础类型（不能 `as` 成整数），所以只做比较 +
+    // 打印 + 计数；'Z' / '\x41' / '\n' 三种写法都要过前端和 Windows 后端。
+    let letter: char = 'Z';
+    let hexed: char = '\x41';
+    let nl: char = '\n';
+    let lower: char = 'a';
+    var hits: u32 = 0;
+    if (letter == 'Z') {
+        hits += 1;
+    }
+    if (hexed == 'A') {
+        hits += 1;
+    }
+    if (nl == '\n') {
+        hits += 1;
+    }
+    if (lower != 'b') {
+        hits += 1;
+    }
+    io.print_char(letter);
+    io.print_char(hexed);
+    io.print_char(nl);
+    // `as` 窄化：高位必须被截掉（64 -> 32 -> 8）。
+    let narrowed: i32 = shifted as i32;
+    let byte: u32 = (shifted as u32) as u8 as u32;
+    let ft_high: u32 = (ft >> 32) as u32;
+    io.print("ticks=");
+    io.print_int(ticks as i64);
+    io.print(" diff=");
+    io.print_int(diff as i64);
+    io.print(" hits=");
+    io.print_int(hits as i64);
+    io.print(" narrowed=");
+    io.print_int(narrowed as i64);
+    io.print(" byte=");
+    io.print_int(byte as i64);
+    io.print(" ft_hi=");
+    io.print_int(ft_high as i64);
+    io.println("");
+    // 块尾 `if` 值：64 位无符号比较决定退出码。
+    let sane: bool = diff == 0 and ft > 0 and hits == 4;
+    let code: i32 = if (sane) {
+        0
+    } else {
+        1
+    };
+    return code;
+}

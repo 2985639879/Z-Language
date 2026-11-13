@@ -1,0 +1,118 @@
+#![unsafe]
+
+//! winrt 夹具：可选值 `?T`（`text.find`）+ `orelse` + 错误载荷（`catch |e|` +
+//! `match` 变体模式）+ 块尾 `if` 值 + `var`，在 **Windows 目标**上调用 `lstrlenA`。
+//!
+//! ```text
+//! ./z build tests/winrt/features_optional.z -o /tmp/features_optional.exe --target x86_64-windows-gnu
+//! ```
+//!
+//! ## 判据（`tests/winrt/run.sh` 断言）
+//!
+//! * 交叉编译通过（PE32+ x86-64）；
+//! * 导入表里有 `lstrlenA`（**不在 zrt 基线**）——可选值分支里算出来的长度真的交给
+//!   了 kernel32 的 `lstrlenA`，不是纯粹的死代码。
+//!
+//! ## 本夹具要点
+//!
+//! `text.find` 返回 `?usize`：一条路径走 `if |idx|`，一条走 `orelse`，一条走 `.?`；
+//! 错误集 `ProbeError` 带 `i32` 载荷，用 `catch |err|` + `match` 解包后参与退出码；
+//! 退出码本身来自块尾 `if` 表达式。
+
+import std.io;
+import std.text;
+
+extern fn lstrlenA(s: *mut u8) -> i32;
+
+/// 带载荷的具体错误集：长度超限时把实际长度带出来。
+error ProbeError {
+    no_marker
+    too_long: i32
+}
+
+/// 指向 NUL 结尾字面量的 `char*`（Win32 侧要的是 char*，不是 Z 的 `str` 胖指针）。
+fn cstr_probe() -> *mut u8 {
+    let s = "Z winrt optional probe";
+    return (&s[0]) as *mut u8;
+}
+
+/// 用 `lstrlenA` 量长度；超过上限就把长度装进错误载荷返回。
+fn measure(limit: i32) -> ProbeError!i32 {
+    let n = lstrlenA(cstr_probe());
+    if (n > limit) {
+        return error.too_long(n);
+    }
+    return n;
+}
+
+/// 可选值：`text.find` 找不到时返回 `error.no_marker`（把 `?T` 与 `!T` 接起来）。
+fn marker_index(hay: str, needle: str) -> ProbeError!usize {
+    let at = text.find(hay, needle);
+    if (at) |idx| {
+        return idx;
+    }
+    return error.no_marker;
+}
+
+fn main() -> i32 {
+    let hay = "Z winrt optional probe";
+    // 1) 可选值 + if-let。
+    let found = text.find(hay, "winrt");
+    var where: i32 = -1;
+    if (found) |idx| {
+        where = idx as i32;
+        io.print("found at ");
+        io.print_int(where as i64);
+        io.println("");
+    } else {
+        io.println("found none");
+    }
+    // 2) orelse 兜底值。
+    let missing = text.find(hay, "zzz");
+    let fallback: usize = missing orelse 4096;
+    // 3) 强制解包（有值的那一条）。
+    let forced: usize = found.?;
+    io.print("fallback=");
+    io.print_int(fallback as i64);
+    io.print(" forced=");
+    io.print_int(forced as i64);
+    io.println("");
+    // 4) 错误载荷 + match 解包：限制放得很小，走 too_long 分支把真长度带出来。
+    let n: i32 = measure(8) catch |err| {
+        return match err {
+            .too_long(len) => {
+                io.print("too_long=");
+                io.print_int(len as i64);
+                io.println("");
+                3
+            }
+            .no_marker => {
+                4
+            }
+        };
+    };
+    // 5) 可选值转发成错误集（?T 与 !T 混合路径）。
+    let idx2: usize = marker_index(hay, "probe") catch |e| {
+        return match e {
+            .too_long(len) => {
+                let v = len;
+                v
+            }
+            .no_marker => {
+                5
+            }
+        };
+    };
+    io.print("measure=");
+    io.print_int(n as i64);
+    io.print(" marker=");
+    io.print_int(idx2 as i64);
+    io.println("");
+    // 6) 块尾 if 值决定退出码。
+    let code: i32 = if (where > 0 and n == 3 and idx2 > 0) {
+        0
+    } else {
+        1
+    };
+    return code;
+}

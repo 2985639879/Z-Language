@@ -1,0 +1,101 @@
+#![unsafe]
+
+//! winrt 夹具：`comptime`（块 + 编译期反射）在 **Windows 目标**上驱动一次真实计算。
+//!
+//! ```text
+//! ./z build tests/winrt/features_comptime.z -o /tmp/features_comptime.exe --target x86_64-windows-gnu
+//! ```
+//!
+//! ## 判据（`tests/winrt/run.sh` 断言）
+//!
+//! * 交叉编译通过（PE32+ x86-64）；
+//! * 导入表里有 `GetACP`（**不在 zrt 基线**：同工具链编出的 GUI 程序不导入它），
+//!   说明编译期算出来的数字确实被喂给了真的 kernel32 调用；
+//! * `Sleep` 的参数来自 `comptime` 块 —— 这条只能当「必要条件」（zrt 自己也导入
+//!   `Sleep`），写在这里免得把门禁读得太强。
+//!
+//! ## 本夹具要点
+//!
+//! `@sizeOf` / `@alignOf` / `@fieldCount` / `@typeKind` 是编译期反射，算出来的值
+//! 参与**运行期**判断（`slack` 减法 + 退出码），所以一旦反射算错，退出码路径就变；
+//! `comptime` 块里的 `while` 累加结果被当成 `Sleep` 的实参。
+
+import std.io;
+
+/// 反射目标：字段对齐是 8（u64），所以 @sizeOf 应为 24。
+struct Probe {
+    tag: u32
+    value: u64
+}
+
+extern fn GetACP() -> u32;
+
+extern fn Sleep(ms: u32) -> void;
+
+/// 编译期 `@sizeOf(Probe)`。
+const PROBE_SIZE: usize = comptime {
+    @sizeOf(Probe)
+};
+
+/// 编译期 `@alignOf(Probe)`。
+const PROBE_ALIGN: usize = comptime {
+    @alignOf(Probe)
+};
+
+/// 编译期 `@fieldCount(Probe)`。
+const PROBE_FIELDS: i32 = comptime {
+    @fieldCount(Probe)
+};
+
+/// 编译期 `@typeKind(Probe)`（结构体 kind，见 tests/cases/comptime_reflection.z）。
+const PROBE_KIND: i32 = comptime {
+    @typeKind(Probe)
+};
+
+/// 编译期块里的循环：把 0..4 加起来（= 6），结果当 `Sleep` 的毫秒数。
+const NAP_MS: u32 = comptime {
+    var n = 0;
+    var acc = 0;
+    while (n < 4) {
+        acc = acc + n;
+        n = n + 1;
+    }
+    acc
+};
+
+/// 运行期比较：只认常见代码页（Win32 的 `GetACP` 返回值）。
+fn code_page_known(cp: u32) -> bool {
+    return cp == 65001 or cp == 936 or cp == 1252 or cp == 437;
+}
+
+fn main() -> i32 {
+    // 编译期算出来的毫秒数进真 API（参数宽度 u32 必须精确）。
+    Sleep(NAP_MS);
+    let cp: u32 = GetACP();
+    // 反射结果参与运行期减法：@sizeOf - @alignOf - 2 * @fieldCount = 24 - 8 - 4 = 12。
+    let size: usize = PROBE_SIZE;
+    let align: usize = PROBE_ALIGN;
+    let fields: usize = PROBE_FIELDS as usize;
+    let slack: usize = size - align - fields * 2;
+    io.print("acp=");
+    io.print_int(cp as i64);
+    io.print(" size=");
+    io.print_int(size as i64);
+    io.print(" align=");
+    io.print_int(align as i64);
+    io.print(" fields=");
+    io.print_int(fields as i64);
+    io.print(" kind=");
+    io.print_int(PROBE_KIND as i64);
+    io.print(" slack=");
+    io.print_int(slack as i64);
+    io.println("");
+    // 块尾 `if` 值 + comptime 常量共同决定退出码。
+    let sane = slack == 12;
+    let code: i32 = if (sane and code_page_known(cp)) {
+        0
+    } else {
+        1
+    };
+    return code;
+}

@@ -84,7 +84,7 @@ pub fn compile_expr_exit(out_path: str, src: str) -> usize {
 //! 现算，跳过式实现不会让行号漂移（这也是这里不做"预处理去注释"的原因）。
 //!
 //! 一个 `//` 或 `/*` 只要落在**字符串字面量内部**就是普通字符：字符串内容由各处的
-//! 直读扫描器（`fe_io_lit`、`fe_primary` 的字符串分支等）按 `"`…`"` 原样取走，从不经过
+//! 直读扫描器（`fe_str_lit`、`fe_primary` 的字符串分支等）按 `"`…`"` 原样取走，从不经过
 //! 这里 —— 所以 `io.print("http://x /* y */")` 的输出就是字面内容。
 
 /// 跳过一个块注释：进入时 `*pos` 指向 `/*` 的第一个字节；退出时 `*pos` 移过配对的 `*/`。
@@ -490,6 +490,9 @@ const FE_FRAME: u32 = 2048;
 /// 槽预算：槽 i 占 [rbp-8*(i+1)]，帧底部 16 字节留给 write_int 的十进制缓冲区，
 /// 因此 8*FE_MAX_SLOTS + 16 <= FE_FRAME（1920 + 16 <= 2048）。
 const FE_MAX_SLOTS: usize = 240;
+/// 单函数机器码预算（字节）：`compile_fn_core` 的代码缓冲是 64 KiB，这里留 16 KiB 余量，
+/// 超过就显式 E0901（见 `fe_block` 逐语句的预算检查）。**不是**代码缓冲的真实尺寸。
+const FE_CODE_CAP: usize = 49152;
 
 /// 槽位移：两补码的 -(8*(slot+1))
 fn cg_fdisp(slot: usize) -> u32 {
@@ -625,22 +628,57 @@ fn cg_imm64(code: *mut u8, c0: usize, v: i64) -> usize {
     return c0 + 10;
 }
 
-/// 申请 n 个连续帧槽：成功返回基槽号；超出槽预算返回 usize_max()（调用方必须显式报错）。
+/// 帧槽预算用尽时**点名**（E0901）。没有源码位置可用（`cg_slot_*` 只拿得到 ctx），
+/// 所以不打片段 —— 消息本身已足够区分"这个函数太长，本后端的定宽帧装不下"和
+/// "这个写法不支持"。旧版两个 slot 助手只返回失败，最后统一变成 calc 的一句
+/// "bad expression"，用户完全看不出是预算问题。
+fn fe_budget_slots() -> void {
+    fe_diag("selfexpr",
+        "error[E0901]: 单个函数的帧槽预算 FE_MAX_SLOTS（=240 个 8 字节槽）用尽：这不是语言不支持，而是 --cc=self 的后端把每个局部变量/临时值都放在定宽帧里，函数体太长（局部变量、字符串值、结构体副本、枚举值各占若干槽）就装不下；把函数拆小即可",
+        "", 0, 0, "");
+}
+
+/// 申请 n 个连续帧槽：成功返回基槽号；超出槽预算返回 usize_max()（并在返回前报 E0901）。
 fn cg_slot_take(ctx: *mut usize, n: usize) -> usize {
     let base = *(ctx + FE_CTX_SLOT);
     if (n == 0 or base + n > FE_MAX_SLOTS) {
+        fe_budget_slots();
         return usize_max();
     }
     * (ctx + FE_CTX_SLOT) = base + n;
     return base;
 }
 
-/// 抬起槽水位到 top 并校验预算：超出返回 false（调用方必须显式报错，绝不发错位移）。
+/// 抬起槽水位到 top 并校验预算：超出返回 false（并在返回前报 E0901，绝不发错位移）。
 fn cg_slot_mark(ctx: *mut usize, top: usize) -> bool {
     if (top > FE_MAX_SLOTS) {
+        fe_budget_slots();
         return false;
     }
     * (ctx + FE_CTX_SLOT) = top;
+    return true;
+}
+
+/// 重定位（patch）表是否已满：满了返回 true 并报 E0901（调用方负责 `*err = true`）。
+/// 每条形如 `lea rax/rsi/rdx,[rip+disp32]` 的数据段引用占一格，上限 FE_MAX_PATCHES。
+fn fe_patch_full(ctx: *mut usize) -> bool {
+    if (*(ctx + FE_CTX_NPATCH) < FE_MAX_PATCHES) {
+        return false;
+    }
+    fe_diag("selfexpr",
+        "error[E0901]: 重定位表预算 FE_MAX_PATCHES（=64 条 `[rip+disp32]` 数据段引用）用尽：字符串字面量 / `io.*` 输出点太多，本后端的定宽重定位表装不下（拆函数或减少字面量个数）",
+        "", 0, 0, "");
+    return true;
+}
+
+/// 本函数符号表是否已满：满了返回 true 并报 E0901（调用方负责 `*err = true`）。
+fn fe_sym_full(ns: usize) -> bool {
+    if (ns < FE_MAX_SYMS) {
+        return false;
+    }
+    fe_diag("selfexpr",
+        "error[E0901]: 单函数符号表预算 FE_MAX_SYMS（=32 个名字，含形参、局部变量、临时字符串/枚举值）用尽：本后端的定宽符号表装不下（把函数拆小，或减少同函数里的局部变量）",
+        "", 0, 0, "");
     return true;
 }
 
@@ -3099,7 +3137,7 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         c += 6;
         var entry_msg_err = false;
         let entry_msg = fe_io_push(data, ctx, "z: uncaught error\n", 0, 18, &mut entry_msg_err);
-        if (entry_msg_err or *(ctx + FE_CTX_NPATCH) >= FE_MAX_PATCHES) {
+        if (entry_msg_err or fe_patch_full(ctx)) {
             @free(data_raw, 8192);
             @free(code_raw, 65536);
             return 0;
@@ -3271,7 +3309,15 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         let no = pos;
         pos = sx_scan_ident(src, pos);
         let nl = pos - no;
-        if (nl == 0 or nf >= FE_MAX_FNS) {
+        if (nl == 0) {
+            err = true;
+            break;
+        }
+        // 函数表预算：**显式点名**（旧版只置 err，用户看到的是 calc 的 "bad expression"，
+        // 分不出"这后端不支持某个写法"和"这个程序比后端能装下的更大"）。
+        if (nf >= FE_MAX_FNS) {
+            fe_diag("selfexpr", "error[E0901]: 函数 ", src, no, nl,
+                " 超出了 --cc=self 的函数表预算 FE_MAX_FNS（=16 个函数/次编译，含被 import 并入的模块）：这不是语言不支持，而是本后端的定宽表装不下；把文件按功能拆成多个模块，或减少函数个数");
             err = true;
             break;
         }
@@ -3310,6 +3356,23 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                     " 是 comptime 形参 —— --cc=self 不支持（comptime 值参数要按实参单态化：本后端不做泛型实例化，也不求值 comptime 形参）");
                 err = true;
                 break;
+            }
+            // `mut NAME: T` / `mut xs: []T` —— **`mut` 在名字之前**（Z 的形参语法）。
+            //
+            // 历史（本轮修的缺陷）：这里只跳过了**冒号之后**的 `mut`（`p: mut T`，那不是 Z
+            // 的写法），所以 `fn bump(mut p: P)` 被当成**两个**形参：名字 `mut`（无类型，
+            // 占一个标量槽）+ `p: P`（结构体，占 nf 个槽）。调用点按 `bump(p)` 只传了**一个**
+            // 实参，callee 序言却从第二个实参寄存器取结构体地址 —— 读到的是垃圾地址，
+            // 一碰 `p.x` 就 SIGSEGV（比"拒绝"更糟：一个段错误的二进制）。
+            //
+            // 语义对齐参考实现（实测 `./z build` 的同一个复现器）：`mut` 形参是**可变的局部
+            // 副本** —— `fn bump(mut p: P) { p.x = p.x + 1; }` 在 callee 里看到 5→6，调用者的
+            // `p.x` 仍是 5。也就是 copy-in / 不 copy-out。后端的结构体形参序言本来就是
+            // "把字段拷进帧槽"，正是这套语义，所以这里只需把 `mut` 跳过、**形参个数对齐**。
+            // （切片不同：`mut xs: []i32` 的元素写穿到调用者，见下面的切片元素赋值分支。）
+            if (fe_kw(src, pos, "mut")) {
+                pos += 3;
+                ce_skip_ws(src, &mut pos);
             }
             let po = pos;
             pos = sx_scan_ident(src, pos);
@@ -6897,10 +6960,18 @@ fn fe_io_probe(src: str, off: usize, so: *mut usize, sl: *mut usize, ns: usize) 
     return fe_sym_find(so, sl, ns, src, off, 2) == usize_max();
 }
 
-/// 数据段追加一个字节（容量由 FE_DATA_CAP 把关，超了干净失败）。
+/// 数据段预算用尽：显式 E0901 点名（旧版只置 err，用户只看到 "bad expression"）。
+fn fe_budget_data() -> void {
+    fe_diag("selfexpr",
+        "error[E0901]: 字符串数据段预算 FE_DATA_CAP（=8192 字节）用尽：--cc=self 把程序里所有字符串字面量/输出文本放在定长数据段里，总量超了就装不下（减少字面量，或把输出拆到多个编译单元）",
+        "", 0, 0, "");
+}
+
+/// 数据段追加一个字节（容量由 FE_DATA_CAP 把关，超了干净失败并点名）。
 fn fe_io_putc(data: *mut u8, dstart: usize, n: usize, ch: u8, err: *mut bool) -> usize {
     if (dstart + n >= FE_DATA_CAP) {
-        *err = true;
+        fe_budget_data();
+        * err = true;
         return n;
     }
     * (data + dstart + n) = ch;
@@ -6942,18 +7013,153 @@ fn fe_hexval(ch: u8) -> u32 {
     return 16;
 }
 
-/// 把 `*pos` 处的字符串字面量解码进数据段，返回数据段偏移，字节数写进 `*dl`。
-/// 转义解码：`\n` `\t` `\r` `\0` `\\` `\"` `\'` `\xNN` `\u{XXXX}`（其它一律显式 E0901：
-/// 把 `\t` 静默写成 `t` 就是错输出，宁可编译失败）。
-fn fe_io_lit(data: *mut u8, ctx: *mut usize, src: str, pos: *mut usize, dl: *mut usize, err: *mut bool) -> usize {
-    let dstart = *(ctx + FE_CTX_DATA_LEN);
+/// **唯一的**整数字面量解析器：十进制 / `0x`·`0X`（十六进制）/ `0b`·`0B`（二进制）/
+/// `0o`·`0O`（八进制），允许 `_` 作位分隔符。成功返回 true，把值写进 `*out`、`*pos` 移过字面量；
+/// 失败返回 false（值越界 / 前缀后没有数字），**已经在失败处报 E0901 点名**，调用方只需 `*err = true`。
+///
+/// 判据来自参考实现：进制前缀与 C 一致（`compiler/src/lexer.zig` 的数字扫描），`_` 只是排版
+/// 分隔符，值必须落在 u64 内（`checker.checkIntConstFits` 的字面量范围检查之外还有一条：
+/// 字面量本身不能超过 u64）。本轮之前 `return 0xFF;` 在 --cc=self 里只是 "bad expression"，
+/// 连"不支持这个语法"和"你写错了"都分不出来。
+///
+/// 越界判据**不用除法、也不跟 2^64-1 直接比**：
+///   * `v > lim`（lim = floor((2^64-1)/base)）先挡掉绝大多数；
+///   * 再用"回绕检测" `v2 < v` 挡最后一位的残余（`...619` 这种：乘完不溢出、加完溢出）；
+///   * 关键：`v` 在每次迭代开头都 ≤ lim < 2^63，`v2` 溢出后是小数，所以这些比较**按有符号
+///     也算得对** —— 自举后端（`--cc=self`）的 u64 比较只有标注 u64 的符号才用无符号 setcc，
+///     复合表达式的中间值是按有符号比的（见文件头的整数模型），这里把值域压在 2^63 以内
+///     就绕开了这条边界。
+fn fe_int_lit(src: str, pos: *mut usize, out: *mut u64) -> bool {
+    var p = *pos;
+    var base: u64 = 10;
+    if (p + 1 < @len(src) and src[p] == 48) {
+        let c1 = src[p + 1];
+        if (c1 == 120 or c1 == 88) {
+            base = 16;
+            p += 2;
+        } else if (c1 == 98 or c1 == 66) {
+            base = 2;
+            p += 2;
+        } else if (c1 == 111 or c1 == 79) {
+            base = 8;
+            p += 2;
+        }
+    }
+    var lim: u64 = 1844674407370955161;
+    if (base == 16) {
+        lim = 1152921504606846975;
+    } else if (base == 8) {
+        lim = 2305843009213693951;
+    } else if (base == 2) {
+        lim = 9223372036854775807;
+    }
+    var v: u64 = 0;
+    var nd: usize = 0;
+    var ovf = false;
+    while (p < @len(src)) {
+        let ch = src[p];
+        var d: u64 = 64; // 64 = "不是本进制的数字"
+        if (base == 16) {
+            let hv = fe_hexval(ch);
+            if (hv <= 15) {
+                d = hv as u64;
+            }
+        } else if (base == 8) {
+            if (ch >= 48 and ch <= 55) {
+                d = (ch - 48) as u64;
+            }
+        } else if (base == 2) {
+            if (ch == 48 or ch == 49) {
+                d = (ch - 48) as u64;
+            }
+        } else if (ch >= 48 and ch <= 57) {
+            d = (ch - 48) as u64;
+        }
+        if (d > 63) {
+            if (ch == 95) {
+                // `_` 位分隔符
+                p += 1;
+                continue;
+            }
+            break;
+        }
+        if (v > lim) {
+            ovf = true;
+        } else {
+            let v2 = (v * base) + d;
+            if (v2 < v) {
+                ovf = true;
+            } else {
+                v = v2;
+            }
+        }
+        nd += 1;
+        p += 1;
+    }
+    let lo = *pos;
+    if (nd == 0) {
+        fe_diag("selfexpr", "error[E0901]: 整数字面量 ", src, lo, p - lo,
+            " 的进制前缀后面没有任何数字（--cc=self 支持 `0x`/`0b`/`0o` 前缀，但必须至少一位数字）");
+        return false;
+    }
+    if (ovf) {
+        fe_diag("selfexpr", "error[E0901]: 整数字面量 ", src, lo, p - lo,
+            " 超出 64 位无符号范围（--cc=self 的整数模型是 64 位，超出的字面量显式拒绝，绝不静默取模）");
+        return false;
+    }
+    * pos = p;
+    * out = v;
+    return true;
+}
+
+/// **唯一的**字符串字面量解码器（`@len` / `let NAME = "…"` / `io.*` / 实参位置全走这里）。
+///
+/// 把 `*pos` 处的字符串字面量（进入时指向开引号 `"`）解码进数据段，返回数据段偏移，
+/// 解码后的**字节数**写进 `*dl`，并把 `*pos` 移过闭引号。
+///
+/// 转义解码：`\n` `\t` `\r` `\0` `\\` `\"` `\'` `\xNN`（恰好两位十六进制）`\u{XXXX}`
+/// （1~6 位十六进制 → UTF-8），其它一律显式 E0901。判据来自参考实现
+/// `lexer.zig::decodeEscape`：把 `\t` 静默写成 `t`、或把 `\x41` 当三个源码字符数长度，
+/// 都是**静默错值**，宁可编译失败。
+///
+/// 历史（本轮修的缺陷）：`let NAME = "…"` 与 `io.*` 的实参位置曾经各自内联了一份
+/// "只认 `\n`"的循环，于是 `@len("\x41")` 在自举后端得 3、参考实现在 1 —— 同一个
+/// 字面量在"打印"和"量长度"两条路上字节数不同。现在三处（含 `@len`）共用本函数。
+fn fe_str_lit(data: *mut u8, ctx: *mut usize, src: str, pos: *mut usize, dl: *mut usize, err: *mut bool) -> usize {
     if (ce_peek(src, *pos) != 34) {
         *err = true;
         return 0;
     }
     * pos += 1;
+    let dstart = fe_str_body(data, ctx, src, pos, @len(src), dl, err);
+    if (*err) {
+        return dstart;
+    }
+    if (ce_peek(src, *pos) != 34) {
+        *err = true; // 未闭合字面量
+        return dstart;
+    }
+    * pos += 1;
+    return dstart;
+}
+
+/// 解码一段字符串**体**进数据段（不碰引号）：`*pos` 指向第一个内容字节，遇到未转义的
+/// `"` 就停（**不吃掉**它，由调用方消费），返回数据段偏移、解码后字节数写进 `*dl`。
+///
+/// 两个入口共用它：`fe_str_lit`（源码里的 `"…"`，包括 `let` / `io.*` / 实参 / `@len`）与
+/// `fe_str_sym`（comptime / `const` 字符串值：手上只有体的一段 span，没有引号）。
+/// 这正是"计算字符串长度的所有路径必须同一套解码"的落点 —— 分开写就会出现
+/// `@len(S)` 与 `io.println(S)` 对同一个 `const` 字符串给出不同字节数。
+fn fe_str_body(data: *mut u8, ctx: *mut usize, src: str, pos: *mut usize, end: usize, dl: *mut usize,
+    err: *mut bool) -> usize {
+    let dstart = *(ctx + FE_CTX_DATA_LEN);
     var n: usize = 0;
-    while (*pos < @len(src) and ce_peek(src, *pos) != 34) {
+    let stop = if (end > @len(src)) {
+        @len(src)
+    } else {
+        end
+    };
+    while (*pos < stop and ce_peek(src, *pos) != 34) {
         let ch = ce_peek(src, *pos);
         if (ch != 92) {
             n = fe_io_putc(data, dstart, n, ch, err);
@@ -6985,8 +7191,8 @@ fn fe_io_lit(data: *mut u8, ctx: *mut usize, src: str, pos: *mut usize, dl: *mut
                 let h2 = fe_hexval(ce_peek(src, *pos));
                 * pos += 1;
                 if (h1 > 15 or h2 > 15) {
-                    fe_diag("selfexpr", "error[E0901]: `io.*` 的字符串字面量里有非法 `\\x` 转义", src, eo, 1,
-                        "");
+                    fe_diag("selfexpr", "error[E0901]: 字符串字面量里的 `\\x` 转义不是两位十六进制：`\\", src, eo,
+                        1, "`（`\\x` 必须恰好两位十六进制）");
                     * err = true;
                     return 0;
                 }
@@ -6995,7 +7201,7 @@ fn fe_io_lit(data: *mut u8, ctx: *mut usize, src: str, pos: *mut usize, dl: *mut
                 // `\u{XXXX}`：一到六位十六进制 → UTF-8
                 *pos += 1;
                 if (ce_peek(src, *pos) != 123) {
-                    fe_diag("selfexpr", "error[E0901]: `io.*` 的 `\\u` 转义必须是 `\\u{XXXX}`", src,
+                    fe_diag("selfexpr", "error[E0901]: 字符串字面量里的 `\\u` 转义必须是 `\\u{XXXX}`", src,
                         eo, 1, "");
                     * err = true;
                     return 0;
@@ -7006,7 +7212,7 @@ fn fe_io_lit(data: *mut u8, ctx: *mut usize, src: str, pos: *mut usize, dl: *mut
                 while (*pos < @len(src) and ce_peek(src, *pos) != 125) {
                     let hv = fe_hexval(ce_peek(src, *pos));
                     if (hv > 15 or nd >= 6) {
-                        fe_diag("selfexpr", "error[E0901]: `io.*` 的 `\\u{…}` 转义里有非法十六进制位", src,
+                        fe_diag("selfexpr", "error[E0901]: 字符串字面量里的 `\\u{…}` 转义有非法十六进制位", src,
                             eo, 1, "");
                         * err = true;
                         return 0;
@@ -7016,14 +7222,22 @@ fn fe_io_lit(data: *mut u8, ctx: *mut usize, src: str, pos: *mut usize, dl: *mut
                     * pos += 1;
                 }
                 if (nd == 0 or ce_peek(src, *pos) != 125) {
-                    fe_diag("selfexpr", "error[E0901]: `io.*` 的 `\\u{…}` 转义未闭合", src, eo, 1, "");
+                    fe_diag("selfexpr", "error[E0901]: 字符串字面量里的 `\\u{…}` 转义未闭合", src, eo, 1, "");
                     * err = true;
                     return 0;
                 }
                 * pos += 1;
+                // 码点值域与参考实现同一条判据（`lexer.zig::decodeEscape`）：> U+10FFFF 或
+                // 代理区都无法编码成合法 UTF-8 → 参考实现报 E0103，这里显式 E0901 拒绝。
+                if (cp > 1114111 or (cp >= 55296 and cp <= 57343)) {
+                    fe_diag("selfexpr", "error[E0901]: 字符串字面量里的 `\\u{…}` 码点不是合法 Unicode 标量值：`\\",
+                        src, eo, 1, "`（需 ≤ U+10FFFF 且不在代理区 D800..DFFF）");
+                    * err = true;
+                    return 0;
+                }
                 n = fe_io_put_utf8(data, dstart, n, cp, err);
             } else {
-                fe_diag("selfexpr", "error[E0901]: `io.*` 的字符串字面量里有本后端不解码的转义：`\\", src, eo, 1,
+                fe_diag("selfexpr", "error[E0901]: 字符串字面量里有本后端不解码的转义：`\\", src, eo, 1,
                     "`（支持 \\n \\t \\r \\0 \\\\ \\\" \\' \\xNN \\u{XXXX}）");
                 * err = true;
                 return 0;
@@ -7033,11 +7247,6 @@ fn fe_io_lit(data: *mut u8, ctx: *mut usize, src: str, pos: *mut usize, dl: *mut
             return 0;
         }
     }
-    if (ce_peek(src, *pos) != 34) {
-        *err = true; // 未闭合字面量
-        return 0;
-    }
-    * pos += 1;
     * (ctx + FE_CTX_DATA_LEN) = dstart + n;
     * dl = n;
     return dstart;
@@ -7047,7 +7256,8 @@ fn fe_io_lit(data: *mut u8, ctx: *mut usize, src: str, pos: *mut usize, dl: *mut
 fn fe_io_push(data: *mut u8, ctx: *mut usize, src: str, off: usize, len: usize, err: *mut bool) -> usize {
     let dstart = *(ctx + FE_CTX_DATA_LEN);
     if (dstart + len > FE_DATA_CAP) {
-        *err = true;
+        fe_budget_data();
+        * err = true;
         return 0;
     }
     var i: usize = 0;
@@ -7081,7 +7291,7 @@ fn fe_io_write_data_fd(code: *mut u8, c0: usize, ctx: *mut usize, dstart: usize,
     let site = c + 3;
     put32le(code, site, 0);
     c += 7;
-    if (*(ctx + FE_CTX_NPATCH) >= FE_MAX_PATCHES) {
+    if (fe_patch_full(ctx)) {
         *err = true;
         return c;
     }
@@ -7272,7 +7482,7 @@ fn fe_io_write_bool(code: *mut u8, c0: usize, ctx: *mut usize, data: *mut u8, er
     let site_t = c + 3;
     put32le(code, site_t, 0);
     c += 7;
-    if (*(ctx + FE_CTX_NPATCH) >= FE_MAX_PATCHES) {
+    if (fe_patch_full(ctx)) {
         *err = true;
         return c;
     }
@@ -7294,7 +7504,7 @@ fn fe_io_write_bool(code: *mut u8, c0: usize, ctx: *mut usize, data: *mut u8, er
     let site_f = c + 3;
     put32le(code, site_f, 0);
     c += 7;
-    if (*(ctx + FE_CTX_NPATCH) >= FE_MAX_PATCHES) {
+    if (fe_patch_full(ctx)) {
         *err = true;
         return c;
     }
@@ -7397,7 +7607,7 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         if (ce_peek(src, *pos) == 34) {
             // 字符串字面量：直接进数据段
             var dl: usize = 0;
-            let dstart = fe_io_lit(data, ctx, src, pos, &mut dl, err);
+            let dstart = fe_str_lit(data, ctx, src, pos, &mut dl, err);
             if (*err) {
                 return c;
             }
@@ -7506,16 +7716,23 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
 fn fe_str_sym(code: *mut u8, c0: usize, src: str, noff: usize, nlen: usize, voff: usize, vlen:
     usize, so: *mut usize, sl: *mut usize, ns: *mut usize, data: *mut u8, ctx: *mut usize, err: *mut bool) -> usize {
     var c = c0;
+    var vdec = vlen; // 解码后可能变短（`\xNN` 4 → 1），len 槽要写解码后的字节数
     if (vlen > 4294967295) {
         *err = true; // 长度装不进 len 槽
         return c;
     }
     let sb = cg_slot_take(ctx, 2);
-    if (sb == usize_max() or *ns >= FE_MAX_SYMS) {
+    if (sb == usize_max() or fe_sym_full(*ns)) {
         *err = true;
         return c;
     }
-    let ds = fe_io_push(data, ctx, src, voff, vlen, err);
+    // 字节进数据段：**必须解码转义**（走唯一的 fe_str_body），不能拿源码原文拷。
+    // 历史（本轮修的缺陷）：这里从前是 `fe_io_push(data, ctx, src, voff, vlen, err)` ——
+    // 原样拷源码 span，于是 `const S = "A\x42";` 在自举后端里是 5 个字节 `A\x42`，
+    // `io.println(S)` 打出字面量的**源码文本**、`@len(S)` 得 5；参考实现是两个字节
+    // `AB`、`@len` = 2。同一个 const 字符串在"打印"和"量长度"两条路上不一致。
+    var vp = voff;
+    let ds = fe_str_body(data, ctx, src, &mut vp, voff + vlen, &mut vdec, err);
     if (*err) {
         return c;
     }
@@ -7525,7 +7742,7 @@ fn fe_str_sym(code: *mut u8, c0: usize, src: str, noff: usize, nlen: usize, voff
     let site = c + 3;
     put32le(code, site, 0);
     c += 7;
-    if (*(ctx + FE_CTX_NPATCH) >= FE_MAX_PATCHES) {
+    if (fe_patch_full(ctx)) {
         *err = true;
         return c;
     }
@@ -7533,7 +7750,7 @@ fn fe_str_sym(code: *mut u8, c0: usize, src: str, noff: usize, nlen: usize, voff
     * (ctx + FE_CTX_PATCH_DATA + *(ctx + FE_CTX_NPATCH)) = ds;
     * (ctx + FE_CTX_NPATCH) = *(ctx + FE_CTX_NPATCH) + 1;
     c = cg_st_rax(code, c, sb); // ptr → ptr 槽
-    c = cg_st_imm_q(code, c, sb + 1, vlen as u32); // len → len 槽
+    c = cg_st_imm_q(code, c, sb + 1, vdec as u32); // len → len 槽
     let sy = *ns;
     * (so + sy) = noff;
     * (sl + sy) = nlen;
@@ -7936,11 +8153,11 @@ fn fe_text_strarg(code: *mut u8, c0: usize, src: str, pos: *mut usize, slot: usi
     if (ce_peek(src, *pos) == 34) {
         // 字符串字面量：字节进数据段，`lea rax,[rip+disp32]` + 重定位（与 fe_str_sym 同形）
         var dl: usize = 0;
-        let ds = fe_io_lit(data, ctx, src, pos, &mut dl, err);
+        let ds = fe_str_lit(data, ctx, src, pos, &mut dl, err);
         if (*err) {
             return c;
         }
-        if (*(ctx + FE_CTX_NPATCH) >= FE_MAX_PATCHES) {
+        if (fe_patch_full(ctx)) {
             *err = true;
             return c;
         }
@@ -8587,6 +8804,18 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
     // 陈旧 1（→ 空 handler 被静默接受，错误路径带着垃圾值落进结果槽）。
     * (ctx + FE_CTX_LASTK + depth) = 0;
     while (not *err) {
+        // **代码缓冲预算**：`compile_fn_core` 只给整个程序开了 64 KiB 的机器码缓冲，而这条
+        // 循环是唯一逐语句推进 `c` 的地方 —— 放在这里就挡住了"函数体大到把缓冲写穿"
+        // 这一类（写穿 = 静默内存破坏，比"拒绝"糟得多）。判据留了 16 KiB 余量
+        // （上限 FE_CODE_CAP = 48 KiB，缓冲 64 KiB）：一条语句/一个表达式不可能发出 16 KiB。
+        // 到达上限时**显式 E0901 点名**，绝不输出半个程序。
+        if (c >= FE_CODE_CAP) {
+            fe_diag("selfexpr",
+                "error[E0901]: 单个函数的机器码预算 FE_CODE_CAP（=48 KiB，缓冲共 64 KiB）即将用尽：--cc=self 一次编译把整个程序的代码放在一块定长缓冲里，函数体太长就装不下（把它拆成几个小函数）",
+                "", 0, 0, "");
+            * err = true;
+            return c;
+        }
         // 语句之间的 trivia（空白 + `//` 行注释 + 可嵌套的 `/* */` 块注释）。
         // **这里是本题（注释支持）的主修复点**：在这之前这一行是 `ce_skip_ws`，而
         // `ce_skip_ws` 只吃空白 —— 函数体里第一条 `// 注释` 就让整个块解析失败，
@@ -9072,31 +9301,15 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 *err = true;
                 return c;
             }
-            * pos += 1;
-            // 字符串内容 → 数据段
-            let dstart = *(ctx + FE_CTX_DATA_LEN);
+            // 字符串内容 → 数据段（**统一走 fe_str_lit**：旧版这里内联的"只认 \n"循环
+            // 把 `\x41` 存成三个字节 `x41`（吃掉反斜杠、把 `x` 当成转义字符本身），于是
+            // `io.print("\x41")` 写出 3 个字节而参考实现写 1 个 —— 同一个字面量在
+            // "打印"和"量长度"两条路上字节数不同，正是本轮要消灭的静默错值）
             var dl: usize = 0;
-            while (*pos < @len(src) and ce_peek(src, *pos) != 34) {
-                if (ce_peek(src, *pos) == 92 and *pos + 1 < @len(src)) {
-                    // 简单转义：\n
-                    *pos += 1;
-                    if (ce_peek(src, *pos) == 110) {
-                        *(data + dstart + dl) = 10;
-                    } else {
-                        *(data + dstart + dl) = ce_peek(src, *pos);
-                    }
-                    dl += 1;
-                    * pos += 1;
-                    continue;
-                }
-                * (data + dstart + dl) = ce_peek(src, *pos);
-                dl += 1;
-                * pos += 1;
+            let dstart = fe_str_lit(data, ctx, src, pos, &mut dl, err);
+            if (*err) {
+                return c;
             }
-            if (ce_peek(src, *pos) == 34) {
-                *pos += 1;
-            }
-            * (ctx + FE_CTX_DATA_LEN) = dstart + dl;
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) == 41) {
                 *pos += 1;
@@ -9129,7 +9342,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 let site = c + 3;
                 put32le(code, site, 0);
                 c += 7;
-                if (*(ctx + FE_CTX_NPATCH) >= FE_MAX_PATCHES) {
+                if (fe_patch_full(ctx)) {
                     *err = true;
                     return c;
                 }
@@ -9179,7 +9392,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             let site = c + 3;
             put32le(code, site, 0);
             c += 7;
-            if (*(ctx + FE_CTX_NPATCH) >= FE_MAX_PATCHES) {
+            if (fe_patch_full(ctx)) {
                 *err = true;
                 return c;
             }
@@ -9636,7 +9849,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     c += 6;
                     // 载荷绑定：payload 临时槽 → 新槽（登记成普通标量符号）
                     if (pbind_l > 0) {
-                        if (*ns >= FE_MAX_SYMS) {
+                        if (fe_sym_full(*ns)) {
                             *err = true;
                             return c;
                         }
@@ -9747,12 +9960,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 // `"`，所以它绝不会被名字查找命中（循环变量随后自己登记同名符号）。
                 let lit_o6 = *pos;
                 var dl6: usize = 0;
-                let ds6 = fe_io_lit(data, ctx, src, pos, &mut dl6, err);
+                let ds6 = fe_str_lit(data, ctx, src, pos, &mut dl6, err);
                 if (*err) {
                     return c;
                 }
                 let sb6 = cg_slot_take(ctx, 2);
-                if (sb6 == usize_max() or *ns >= FE_MAX_SYMS) {
+                if (sb6 == usize_max() or fe_sym_full(*ns)) {
                     *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                     return c;
                 }
@@ -9763,7 +9976,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 let lif_site6 = c + 3;
                 put32le(code, lif_site6, 0);
                 c += 7;
-                if (*(ctx + FE_CTX_NPATCH) >= FE_MAX_PATCHES) {
+                if (fe_patch_full(ctx)) {
                     *err = true;
                     return c;
                 }
@@ -9842,7 +10055,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 *err = true;
                 return c;
             }
-            if (*ns >= FE_MAX_SYMS) {
+            if (fe_sym_full(*ns)) {
                 *err = true;
                 return c;
             }
@@ -10105,7 +10318,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             let bo1 = *pos;
             * pos = sx_scan_ident(src, *pos);
             let bl1 = *pos - bo1;
-            if (bl1 == 0 or *ns >= FE_MAX_SYMS) {
+            if (bl1 == 0 or fe_sym_full(*ns)) {
                 *err = true;
                 return c;
             }
@@ -10386,7 +10599,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     return c;
                 }
                 let vkc = *(crp + CT_RES_K);
-                if (*ns >= FE_MAX_SYMS) {
+                if (fe_sym_full(*ns)) {
                     *err = true;
                     return c;
                 }
@@ -10465,31 +10678,16 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 *pos += 1;
                 ce_skip_ws(src, pos);
                 if (ce_peek(src, *pos) == 34) {
-                    *pos += 1;
-                    // 字符串内容 → 数据段
-                    let dstart = *(ctx + FE_CTX_DATA_LEN);
+                    // 字符串内容 → 数据段（**统一走 fe_str_lit**）。旧版这里内联了第二份
+                    // "只认 \n"的解码：`let a = "\x41";` 存下的其实是三个字节 `x41`，
+                    // 于是 `@len` 对 `"\x41"` / `"A\x42"` / `"\x41\x42"` 得到 3 / 4 / 6，
+                    // 参考实现是 1 / 2 / 2 —— 静默错值。现在与 io.* 、@len 共用同一个解码器。
                     var dl: usize = 0;
-                    while (*pos < @len(src) and ce_peek(src, *pos) != 34) {
-                        if (ce_peek(src, *pos) == 92 and *pos + 1 < @len(src)) {
-                            *pos += 1;
-                            if (ce_peek(src, *pos) == 110) {
-                                *(data + dstart + dl) = 10;
-                            } else {
-                                *(data + dstart + dl) = ce_peek(src, *pos);
-                            }
-                            dl += 1;
-                            * pos += 1;
-                            continue;
-                        }
-                        * (data + dstart + dl) = ce_peek(src, *pos);
-                        dl += 1;
-                        * pos += 1;
+                    let dstart = fe_str_lit(data, ctx, src, pos, &mut dl, err);
+                    if (*err) {
+                        return c;
                     }
-                    if (ce_peek(src, *pos) == 34) {
-                        *pos += 1;
-                    }
-                    * (ctx + FE_CTX_DATA_LEN) = dstart + dl;
-                    if (*ns >= FE_MAX_SYMS) {
+                    if (fe_sym_full(*ns)) {
                         *err = true;
                         return c;
                     }
@@ -10511,7 +10709,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     let ssite = c + 3;
                     put32le(code, ssite, 0);
                     c += 7;
-                    if (*(ctx + FE_CTX_NPATCH) >= FE_MAX_PATCHES) {
+                    if (fe_patch_full(ctx)) {
                         *err = true;
                         return c;
                     }
@@ -10557,7 +10755,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             *err = true; // 槽预算越界（FE_MAX_SLOTS）
                             return c;
                         }
-                        if (*ns >= FE_MAX_SYMS) {
+                        if (fe_sym_full(*ns)) {
                             *err = true;
                             return c;
                         }
@@ -10637,7 +10835,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             11 and fe_slice_is(src, fno_o, 11, "find_scalar")) or (fnl_o == 8 and
                             fe_slice_is(src, fno_o, 8, "index_of"));
                         if (is_find) {
-                            if (*ns >= FE_MAX_SYMS) {
+                            if (fe_sym_full(*ns)) {
                                 *err = true;
                                 return c;
                             }
@@ -10744,7 +10942,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                     let abase7 = *(ctx + FE_CTX_VBASE + asym7);
                                     let alen7 = *(ctx + FE_CTX_ARR + asym7);
                                     let pslot7 = cg_slot_take(ctx, 2);
-                                    if (pslot7 == usize_max() or *ns >= FE_MAX_SYMS) {
+                                    if (pslot7 == usize_max() or fe_sym_full(*ns)) {
                                         *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                                         return c;
                                     }
@@ -10859,7 +11057,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                     *err = true;
                                     return c;
                                 }
-                                if (*ns >= FE_MAX_SYMS) {
+                                if (fe_sym_full(*ns)) {
                                     *err = true;
                                     return c;
                                 }
@@ -10939,7 +11137,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             }
                             * pos += 1;
                             let base4 = cg_slot_take(ctx, n4);
-                            if (base4 == usize_max() or *ns >= FE_MAX_SYMS) {
+                            if (base4 == usize_max() or fe_sym_full(*ns)) {
                                 *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                                 return c;
                             }
@@ -11093,6 +11291,126 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         c = c_save;
                         * pos = save5;
                     }
+                } else if (sym5 != usize_max() and *(ctx + FE_CTX_VKIND + sym5) == FE_VK_SLICE
+                    and *(ctx + FE_CTX_U8SL + sym5) == 0) {
+                    // NAME[<idx>] = <expr> ;  —— **切片元素写**（`mut xs: []T` 形参）
+                    //
+                    // 历史（本轮修的缺陷）：切片形参只登记了"读"（fe_primary 的切片下标
+                    // 分支），元素写在这里没有分支，于是 `mut xs: []i32` 里的 `xs[0] = 7;`
+                    // 落到"bad expression"（显式失败），而参考实现写穿到调用者的数组、
+                    // 打出 7 —— 至少不是静默错值，但整条 `mut` 切片路径不可用。
+                    //
+                    // 语义：切片形参的 ptr 指向**元素 0 的帧槽**、元素按 `nfsl` 个 8 字节槽
+                    // 排布（与 fe_primary 的切片下标读、调用点的 `a[0..]` 三个发射点同一套
+                    // 布局）。所以这里地址算式与读路径逐字节镜像，只是最后 `mov [rdx],rax`：
+                    // 写穿到同一块内存 = 与参考实现一致（`mut` 切片是引用语义）。
+                    //
+                    // 拒绝面：`[]u8` 元素写（字节步长，本后端的槽布局不成立）、`str`
+                    // （不可变）、以及"`[]S` 元素不带 `.字段`"（结构体整个元素放不进 rax）。
+                    let c_save_sl = c;
+                    var ipos5 = *pos + 1; // 过 '['
+                    c = fe_expr(code, c, src, &mut ipos5, err, so, sl, ns, f_off, f_len, f_start,
+                        f_np, nf, cs, cto, ctl, nc, ctx);
+                    if (*err) {
+                        *err = false;
+                        c = c_save_sl;
+                        * pos = save5;
+                    } else {
+                        ce_skip_ws(src, &mut ipos5);
+                        var nfsl: usize = 1;
+                        var fosl: usize = 0;
+                        var can5 = true;
+                        let elemsl = *(ctx + FE_CTX_ELEM + sym5);
+                        if (elemsl > 0) {
+                            nfsl = *(ctx + FE_CTX_ST_NF + (elemsl - 1));
+                            if (ce_peek(src, ipos5) == 46) {
+                                ipos5 += 1;
+                                ce_skip_ws(src, &mut ipos5);
+                                let fosl_o = ipos5;
+                                ipos5 = sx_scan_ident(src, ipos5);
+                                let fis = fe_ctx_find_field(ctx, elemsl - 1, src, fosl_o, ipos5
+                                    - fosl_o);
+                                if (fis == usize_max()) {
+                                    can5 = false;
+                                } else {
+                                    fosl = fis;
+                                }
+                            } else {
+                                can5 = false; // 整个结构体元素放不进 rax
+                            }
+                        }
+                        var is_eq5 = false;
+                        if (can5 and ce_peek(src, ipos5) == 93) {
+                            ipos5 += 1;
+                            ce_skip_ws(src, &mut ipos5);
+                            is_eq5 = ce_peek(src, ipos5) == 61;
+                        }
+                        if (is_eq5) {
+                            ipos5 += 1;
+                            // mov rdx,[rbp-ptr 槽]
+                            * (code + c) = 0x48;
+                            * (code + (c + 1)) = 0x8b;
+                            * (code + (c + 2)) = 0x95;
+                            put32le(code, c + 3, (4294967296 - (((*(ctx + FE_CTX_VBASE + sym5))
+                                + 1) * 8)) as u32);
+                            c += 7;
+                            * (code + c) = 0x48; // mov rcx,rax（下标是 64 位值）
+                            * (code + (c + 1)) = 0x89;
+                            * (code + (c + 2)) = 0xc1;
+                            c += 3;
+                            if (nfsl != 1) {
+                                *(code + c) = 0x48; // imul rcx,rcx,nfsl
+                                * (code + (c + 1)) = 0x6b;
+                                * (code + (c + 2)) = 0xc9;
+                                * (code + (c + 3)) = nfsl as u8;
+                                c += 4;
+                            }
+                            * (code + c) = 0x48; // neg rcx
+                            * (code + (c + 1)) = 0xf7;
+                            * (code + (c + 2)) = 0xd9;
+                            c += 3;
+                            * (code + c) = 0x48; // lea rdx,[rdx+rcx*8]
+                            * (code + (c + 1)) = 0x8d;
+                            * (code + (c + 2)) = 0x14;
+                            * (code + (c + 3)) = 0xca;
+                            c += 4;
+                            if (fosl != 0) {
+                                // lea rdx,[rdx-8*字段号]
+                                c = cg_mem32(code, c, 0x48, 0x8d, 2, 2, (4294967296 - (fosl * 8))
+                                    as u32);
+                            }
+                            * (code + c) = 0x52; // push rdx（值表达式可能用到 rcx/rdx）
+                            c += 1;
+                            c = fe_expr(code, c, src, &mut ipos5, err, so, sl, ns, f_off, f_len,
+                                f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                            if (*err) {
+                                return c;
+                            }
+                            * (code + c) = 0x5a; // pop rdx
+                            c += 1;
+                            * (code + c) = 0x48; // mov [rdx],rax（写穿到调用者的元素）
+                            * (code + (c + 1)) = 0x89;
+                            * (code + (c + 2)) = 0x02;
+                            c += 3;
+                            * pos = ipos5;
+                            ce_skip_ws(src, pos);
+                            if (ce_peek(src, *pos) == 59) {
+                                *pos += 1;
+                            }
+                            continue;
+                        }
+                        // 不是赋值，或者形态不支持 → 显式 E0901 点名（不猜布局）
+                        if (can5) {
+                            // 不是赋值：回退（切片读由 fe_primary 处理）
+                            c = c_save_sl;
+                            * pos = save5;
+                        } else {
+                            fe_diag("selfexpr", "error[E0901]: 切片元素赋值 ", src, vo5, vl5 + 1,
+                                "：--cc=self 只支持标量元素（`[]i32` 等）或 `[]S` 的单个字段 `s[i].f = …`（整个结构体元素放不进一个寄存器；`[]u8` 的字节步长与帧槽布局不同）");
+                            * err = true;
+                            return c;
+                        }
+                    }
                 }
             }
             * pos = save5;
@@ -11165,7 +11483,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         // 枚举值返回：callee 在 rax 里给打包字（高 32 = tag、低 32 = payload）
                         // → 拆进变量的两槽（tag 槽 + payload 槽）
                         let be3 = cg_slot_take(ctx, 2);
-                        if (be3 == usize_max() or *ns >= FE_MAX_SYMS) {
+                        if (be3 == usize_max() or fe_sym_full(*ns)) {
                             *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                             return c;
                         }
@@ -11205,7 +11523,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     if (plain3 and retid != usize_max()) {
                         let nf3 = *(ctx + FE_CTX_ST_NF + retid);
                         let base3 = cg_slot_take(ctx, nf3);
-                        if (base3 == usize_max() or *ns >= FE_MAX_SYMS) {
+                        if (base3 == usize_max() or fe_sym_full(*ns)) {
                             *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                             return c;
                         }
@@ -11330,7 +11648,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             // 无载荷变体：payload 槽清零
                             c = cg_st_imm_q(code, c, basee + 1, 0);
                         }
-                        if (*ns >= FE_MAX_SYMS) {
+                        if (fe_sym_full(*ns)) {
                             *err = true;
                             return c;
                         }
@@ -11361,7 +11679,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     if (cdsym != usize_max() and *(ctx + FE_CTX_VKIND + cdsym) == FE_VK_ENUMV
                         and (cdq >= @len(src) or src[cdq] == 59)) {
                         let sbase2 = *(ctx + FE_CTX_VBASE + cdsym);
-                        if (*ns >= FE_MAX_SYMS) {
+                        if (fe_sym_full(*ns)) {
                             *err = true;
                             return c;
                         }
@@ -11564,7 +11882,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             // 失败路径直接把 rdx 里的 tag 交给统一尾声（原样传播，含载荷）。
                             let nfs5 = *(ctx + FE_CTX_ST_NF + cret5);
                             let sbase5 = cg_slot_take(ctx, nfs5);
-                            if (sbase5 == usize_max() or *ns >= FE_MAX_SYMS) {
+                            if (sbase5 == usize_max() or fe_sym_full(*ns)) {
                                 *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                                 return c;
                             }
@@ -11614,7 +11932,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             // 成功：把 rax 拆进变量的两槽（tag 槽 + payload 槽，FE_VK_ENUMV
                             // 的本地表示）；失败：edx 原样交给统一尾声（含载荷）。
                             let be5 = cg_slot_take(ctx, 2);
-                            if (be5 == usize_max() or *ns >= FE_MAX_SYMS) {
+                            if (be5 == usize_max() or fe_sym_full(*ns)) {
                                 *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                                 return c;
                             }
@@ -11669,7 +11987,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             continue;
                         }
                         let bslot5 = cg_slot_take(ctx, 1);
-                        if (bslot5 == usize_max() or *ns >= FE_MAX_SYMS) {
+                        if (bslot5 == usize_max() or fe_sym_full(*ns)) {
                             *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                             return c;
                         }
@@ -11720,7 +12038,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         // 地址放进 r8（不是 rdx —— rdx 是错误 tag 通道）。
                         let nfs5 = *(ctx + FE_CTX_ST_NF + cret5);
                         sbase5 = cg_slot_take(ctx, nfs5);
-                        if (sbase5 == usize_max() or *ns >= FE_MAX_SYMS) {
+                        if (sbase5 == usize_max() or fe_sym_full(*ns)) {
                             *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                             return c;
                         }
@@ -11774,7 +12092,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         // handler 块必须以 `return` 收尾：尾表达式的值是一个"结构体结果"，
                         // 放不进 eax，所以这里**不打开**尾表达式通道（FE_CTX_TAILK 保持关）。
                         let eslot5 = cg_slot_take(ctx, 2); // 绑定 e：tag 槽 + payload 槽
-                        if (eslot5 == usize_max() or *ns >= FE_MAX_SYMS) {
+                        if (eslot5 == usize_max() or fe_sym_full(*ns)) {
                             *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                             return c;
                         }
@@ -12134,7 +12452,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     let vd9 = fe_fn_void(ctx, src, co9, cl9);
                     // 槽：结果槽（被丢弃，尾表达式写这里）+ 绑定 e 的 tag/payload 两槽
                     let csl9 = cg_slot_take(ctx, 3);
-                    if (csl9 == usize_max() or *ns >= FE_MAX_SYMS) {
+                    if (csl9 == usize_max() or fe_sym_full(*ns)) {
                         *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                         return c;
                     }
@@ -12405,7 +12723,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         }
         var sym: usize = fe_sym_find(so, sl, *ns, src, vo, vl);
         if (sym == usize_max()) {
-            if (not is_let or *ns >= FE_MAX_SYMS) {
+            if (not is_let or fe_sym_full(*ns)) {
                 *err = true;
                 return c;
             }
@@ -13254,13 +13572,34 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         return cg_imm64(code, c0, (*(crp + CT_RES_V)) as i64);
     }
     let ch = ce_peek(src, *pos);
-    // `@len(数组名)` → 常量长度
+    // `@len(数组名)` / `@len(字符串字面量)` / `@len(字符串值)` → 常量长度
     if (ch == 64 and kw_at(src, *pos, "@len")) {
         *pos += 4;
         ce_skip_ws(src, pos);
         if (ce_peek(src, *pos) == 40) {
             *pos += 1;
             ce_skip_ws(src, pos);
+            // `@len("…")`：**解码后**的字节数（与参考实现一致：`@len("\x41")` = 1，不是 3）。
+            // 走唯一的 `fe_str_lit`，解码完把数据段游标退回去 —— 这里只要长度，字面量本身
+            // 不产生任何机器码，留着字节只会白占数据段（后续字面量会覆盖同一段空间）。
+            if (ce_peek(src, *pos) == 34) {
+                let dsav = *(ctx + FE_CTX_DATA_LEN);
+                let data = (*(ctx + FE_CTX_DATA_PTR)) as *mut u8;
+                var dl: usize = 0;
+                let _ = fe_str_lit(data, ctx, src, pos, &mut dl, err);
+                if (*err) {
+                    return c0;
+                }
+                * (ctx + FE_CTX_DATA_LEN) = dsav;
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) != 41) {
+                    fe_diag("selfexpr", "error[E0901]: `@len` 的参数 ", src, *pos, 0, " 之后期望 `)`");
+                    * err = true;
+                    return c0;
+                }
+                * pos += 1;
+                return cg_imm64(code, c0, dl as i64);
+            }
             let lo = *pos;
             let la = sx_scan_ident(src, *pos);
             let ll = la - lo;
@@ -13530,7 +13869,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         return c;
                     }
                     var dl9: usize = 0;
-                    let ds9 = fe_io_lit((*(ctx + FE_CTX_DATA_PTR)) as *mut u8, ctx, src, pos, &mut dl9,
+                    let ds9 = fe_str_lit((*(ctx + FE_CTX_DATA_PTR)) as *mut u8, ctx, src, pos, &mut dl9,
                         err);
                     if (*err) {
                         return c;
@@ -13541,7 +13880,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     let st9 = c + 3;
                     put32le(code, st9, 0);
                     c += 7;
-                    if (*(ctx + FE_CTX_NPATCH) >= FE_MAX_PATCHES) {
+                    if (fe_patch_full(ctx)) {
                         *err = true;
                         return c;
                     }
@@ -14197,17 +14536,13 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         *err = true;
         return c0;
     }
-    // 整数字面量按 **64 位** 解析（直到 u64 上限；再大就显式拒绝，绝不静默取模）：
+    // 整数字面量按 **64 位** 解析（直到 u64 上限；再大就显式拒绝，绝不静默取模）。
+    // 进制前缀 `0x`/`0b`/`0o` 与 `_` 分隔符都在 `fe_int_lit` 里（唯一的字面量解析器，
+    // comptime 求值器也用它）。这里不再自带一套十进制循环：两套计数一定会走偏。
     var v: u64 = 0;
-    while (ce_peek(src, *pos) >= 48 and ce_peek(src, *pos) <= 57) {
-        if (v > 1844674407370955161) {
-            fe_diag("selfexpr", "error[E0901]: integer literal at ", src, *pos, 1,
-                " — 超出 64 位无符号范围（--cc=self 的整数模型是 64 位，不支持更宽的字面量）");
-            * err = true;
-            return c0;
-        }
-        v = (v * 10) + ((ce_peek(src, *pos) - 48) as u64);
-        * pos += 1;
+    if (not fe_int_lit(src, pos, &mut v)) {
+        *err = true;
+        return c0;
     }
     return cg_imm64(code, c0, v as i64);
 }
@@ -16601,36 +16936,26 @@ fn ct_primary(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *
         return;
     }
     if (ch >= 48 and ch <= 57) {
-        var v: i64 = 0;
-        var nd: usize = 0;
-        while (*pos < @len(src)) {
-            let c2 = ce_peek(src, *pos);
-            if (c2 == 95) {
-                *pos += 1;
-                continue;
-            }
-            if (c2 < 48 or c2 > 57) {
-                break;
-            }
-            let d = (c2 - 48) as i64;
-            // 溢出（> 2^63-1）显式拒绝，绝不取模
-            if (v > 922337203685477580) {
-                *err = true;
-                return;
-            }
-            if (v == 922337203685477580 and d > 7) {
-                *err = true;
-                return;
-            }
-            v = (v * 10) + d;
-            * pos += 1;
-            nd += 1;
-        }
-        if (nd == 0) {
+        // 整数字面量：与运行期位置共用**唯一**的解析器 `fe_int_lit`（十进制 + `0x`/`0b`/`0o`
+        // + `_` 分隔符）。历史：这里自带一套只认十进制的循环，于是 `const MASK = 0xFF00;`
+        // 在 comptime 里被读成 `0`、后面的 `xFF00` 被当成"下一段文本"跳过 —— 常量静默变成 0
+        // （比"不支持"糟得多：`MASK >> 8` 打出 0 而不是 255）。
+        var v: u64 = 0;
+        if (not fe_int_lit(src, pos, &mut v)) {
             *err = true;
             return;
         }
-        ct_res_set(res, CT_K_INT, v, 0, 0);
+        // comptime 的值域是 i64（`CT_RES_V`）。判据用"转成 i64 后是否为负"而不是
+        // `v > 2^63-1`：自举后端里 u64 与复合表达式的比较按有符号比（见文件头整数模型），
+        // 拿 2^63 当界会漏判高半区。同一宽度上的 `as i64` 只是位模式转换，符号位就是判据。
+        let sv = v as i64;
+        if (sv < 0) {
+            fe_diag("selfexpr", "error[E0901]: comptime 整数字面量 ", src, *pos, 0,
+                " 超出 i64 范围（--cc=self 的编译期求值只有 i64：超过 2^63-1 的常量请改成运行期的字面量或 `as u64`）");
+            * err = true;
+            return;
+        }
+        ct_res_set(res, CT_K_INT, sv, 0, 0);
         return;
     }
     if (ch == 34) {
