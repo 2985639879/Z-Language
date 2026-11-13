@@ -1,0 +1,19 @@
+module main;
+
+// 无类型标注的模块级整数 const：推断阶梯（i32 → i64 → u64）走到底也装不下
+// 时必须报 E0202，绝不能让 C 后端把它写成 `int32_t` 静默截断。
+// 阶梯内可接受的值见 tests/cases/const_int_infer_ladder.z。
+const OVER_I128 = 99999999999999999999; // 远大于 u64 上界 18446744073709551615
+const UNDER_I128 = -99999999999999999999; // 远小于 i64 下界
+
+// 推断出的宽类型不能悄悄塞进更窄的上下文：这里 const 是 i64，形参是 i32，
+// 应当报 E0202（而不是按 i32 截断后放行）。
+const TOO_WIDE_FOR_I32 = 5000000000;
+
+fn take_i32(v: i32) -> i32 {
+    return v;
+}
+
+fn main() -> i32 {
+    return take_i32(TOO_WIDE_FOR_I32);
+}

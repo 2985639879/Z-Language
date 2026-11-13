@@ -1,4 +1,4 @@
-# Z 工具链架构（M3-201）
+# Z 工具链架构（M3-202）
 
 > 规范依据：§1（产品目标）、§6（错误处理）、§7（Zig 引用与按需引用）、
 > §8.3（编译器自身算法）、§9（内存）、§12（双后端）、§21（仓库结构）。
@@ -116,7 +116,7 @@
 | 层 | 入口 | 说明 |
 |---|---|---|
 | 单元 | `zig build test` | **1288 项**（11 个 test binary），exit 0 |
-| 端到端 | `./z test tests/cases` + `tests/run.sh` | stdout 与 `.expected` 逐字节比对；**正向 56/56 + 负向 82/82** |
+| 端到端 | `./z test tests/cases` + `tests/run.sh` | stdout 与 `.expected` 逐字节比对；**正向 57/57 + 负向 83/83** |
 | 负向 | `tests/run.sh` | 断言退出码 1 + 预期诊断码出现；**51/51** |
 | 语言/库专项 | `tests/{http,observability,testing,stdlib_extra,fastcgi,otlp,registry,ws,net}/run.sh` | 40×3 / 18×3 / 11 / 29 / 10 / 13 / 26 / 13 / 19 |
 | 包管理 | `tests/pkg_run.sh`、`tests/registry/run.sh` | 离线 14/14；注册表 26/26（loopback，含签名/yank/篡改） |

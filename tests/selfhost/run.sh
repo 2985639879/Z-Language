@@ -2302,7 +2302,7 @@ ZEOF
         cms_ok=0; cms_msg="$cms_msg unterminated(reference-accepts-it)"
     fi
     if [ "$cms_ok" = "1" ]; then
-        ok "comments: 4 programs (`//` at the top of a body, between statements / in parens / before `}` / at EOF, nested block comment, comment text inside string literals, comments inside struct/enum/error declarations and array literals) print byte-identical stdout to the reference"
+        ok 'comments: 4 programs (`//` at the top of a body, between statements / in parens / before `}` / at EOF, nested block comment, comment text inside string literals, comments inside struct/enum/error declarations and array literals) print byte-identical stdout to the reference'
         ok "unterminated block comment is refused explicitly (E0901, no binary; the reference reports E0102)"
     else
         bad "comments gate" "$cms_msg"
@@ -2720,6 +2720,315 @@ ZEOF
         ok "multi-byte char literals ('é' / '\\u{4e2d}') are explicit E0901 with no binary emitted"
     else
         bad "operator / char / str-param gate" "$opg_msg"
+    fi
+fi
+
+# 48) **`--cc=self` 的取值通道 / 语句层 / 函数尾值 / defer / std.core+std.mem 固定面门禁**
+#
+#     背景（`bash tools/ccself_gaps.sh` 逐个用例量出来的）：`void-fn` 桶（`defer` /
+#     `int_infer_ladder` / `int_literal_bounds` / `semicolons` 四个用例）的根因不是一个构造
+#     而是**一串**，本块的每条判据都钉住其中一条（每一条都**逐字节**比 stdout + 比退出码，
+#     参考实现是 `z build`）：
+#       ① `io.print_uint(u64)`：无符号十进制（`18446744073709551615` 必须是 20 位数字，
+#         绝不按有符号打成 `-1`）；同时钉住 `let _ = <表达式>;`（丢弃初始化式）；
+#       ② **语句形态的用户函数调用**（`f();`）+ **字符串字面量实参**给 `str` 形参
+#          （占 ptr/len 两个实参寄存器）—— 之前裸 `demo_block();` 直接 "bad expression"；
+#       ③ **块尾 `if` 作为函数返回值**（每个分支以值收尾、必须有 else）；
+#       ④ 函数体顶层 **`defer`**：LIFO 顺序、`return` 出口、错误出口（错误集**推断**：
+#          `-> !void` 函数里 `return error.demo_failure;` 不需要 `error Set` 声明）；
+#       ⑤ 64 位**字面量** `match` 模式（`cmp rax,imm32` 会把模式截断 → 永远不中）与
+#          u64 高半区（≥2^63）的**无符号**比较（有符号比会得 false）；
+#       ⑥ `import std.core;` / `import std.mem;` 的**固定面**：core 的整数 min/max/abs/clamp
+#          （i32/i64）与 mem.align_up；
+#       ⑦ 面外函数**必须**是显式 E0901 且不产出二进制（按函数名拒绝）：`core.clamp_f64`
+#          （没有 f64 表示）、`mem.heap_alloc`（没有指针/分配器）、块内 `defer`
+#          （没有块级出口）。
+if [ -x "$TMP/zcalc" ]; then
+    VG="$TMP/valgate"
+    mkdir -p "$VG"
+    vg_ok=1
+    vg_msg=""
+    # $1 = 用例名 $2 = 源码文件：参考实现与后端各建一次，比 stdout 字节 + 退出码
+    vg_case() {
+        vg_name="$1"; vg_src="$2"
+        if ! "$Z" build "$vg_src" -o "$VG/$vg_name.ref" >"$VG/$vg_name.reflog" 2>&1; then
+            vg_ok=0; vg_msg="$vg_msg $vg_name(reference-build)"; return
+        fi
+        if ! "$TMP/zcalc" "$VG/$vg_name.zbin" "@$vg_src" >"$VG/$vg_name.clog" 2>&1; then
+            vg_ok=0; vg_msg="$vg_msg $vg_name(Z-build:$(tail -1 "$VG/$vg_name.clog"))"; return
+        fi
+        chmod +x "$VG/$vg_name.zbin" 2>/dev/null || true
+        "$VG/$vg_name.ref" >"$VG/$vg_name.ref.out" 2>/dev/null
+        vg_rrc=$?
+        "$VG/$vg_name.zbin" >"$VG/$vg_name.z.out" 2>/dev/null
+        vg_zrc=$?
+        if ! cmp -s "$VG/$vg_name.ref.out" "$VG/$vg_name.z.out"; then
+            vg_ok=0; vg_msg="$vg_msg $vg_name(stdout-diff:$(diff "$VG/$vg_name.ref.out" "$VG/$vg_name.z.out" | head -2 | tr '\n' ' '))"; return
+        fi
+        if [ "$vg_rrc" != "$vg_zrc" ]; then
+            vg_ok=0; vg_msg="$vg_msg $vg_name(rc ref=$vg_rrc z=$vg_zrc)"; return
+        fi
+        :
+    }
+    # $1 = 用例名 $2 = 源码文件 $3 = 诊断里必须出现的片段（必须 E0901 且不产出二进制）
+    vg_refuse() {
+        vg_name="$1"; vg_src="$2"; vg_pat="$3"
+        rm -f "$VG/$vg_name.zbin"
+        if "$TMP/zcalc" "$VG/$vg_name.zbin" "@$vg_src" >"$VG/$vg_name.clog" 2>&1; then
+            vg_ok=0; vg_msg="$vg_msg $vg_name(silently-accepted)"; return
+        fi
+        if [ -e "$VG/$vg_name.zbin" ]; then
+            vg_ok=0; vg_msg="$vg_msg $vg_name(binary-emitted)"; return
+        fi
+        if ! grep -q "E0901" "$VG/$vg_name.clog" || ! grep -qF "$vg_pat" "$VG/$vg_name.clog"; then
+            vg_ok=0; vg_msg="$vg_msg $vg_name(not-an-explicit-refusal)"; return
+        fi
+        :
+    }
+    # (a) io.print_uint + `let _ = …;` 丢弃
+    cat > "$VG/pubuint.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> !void {
+    let u64_lo: u64 = 0;
+    let u64_hi: u64 = 18446744073709551615;
+    let i64_lo: i64 = -9223372036854775808;
+    let _ = 5000000000;
+    io.print("lo=");
+    io.print_uint(u64_lo);
+    io.newline();
+    io.print("hi=");
+    io.print_uint(u64_hi);
+    io.newline();
+    io.print("mid=");
+    io.print_uint(9223372036854775808);
+    io.newline();
+    io.print("signed=");
+    io.print_int(i64_lo);
+    io.newline();
+}
+ZEOF
+    # (b) 语句形态的用户函数调用 + 字符串字面量实参
+    cat > "$VG/stmtcall.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn line(name: str, v: i64) -> void {
+    io.print(name);
+    io.print_int(v);
+    io.newline();
+}
+
+fn double(v: i64) -> i64 {
+    return v * 2;
+}
+
+fn main() -> !void {
+    line("a=", 7);
+    line("b=", 5000000000);
+    double(21);
+    io.println("done");
+}
+ZEOF
+    # (c) 块尾 `if` 作为函数返回值
+    cat > "$VG/tailif.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn sign(x: i32) -> i32 {
+    if (x > 0) {
+        1
+    } else if (x < 0) {
+        -1
+    } else {
+        0
+    }
+}
+
+fn main() -> !void {
+    io.print_int(sign(5) as i64);
+    io.newline();
+    io.print_int(sign(-5) as i64);
+    io.newline();
+    io.print_int(sign(0) as i64);
+    io.newline();
+}
+ZEOF
+    # (d) 函数体顶层 defer：LIFO / return 出口 / 错误出口（错误集推断）
+    cat > "$VG/deferz.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn block_demo() -> void {
+    defer io.println("defer A");
+    defer io.println("defer B");
+    io.println("body");
+}
+
+fn ret_demo() -> void {
+    defer io.println("defer return");
+    io.println("before return");
+    return;
+}
+
+fn err_demo() -> !void {
+    defer io.println("defer error");
+    return error.demo_failure;
+}
+
+fn main() -> !void {
+    block_demo();
+    ret_demo();
+    err_demo() catch |e| {
+        io.println("caught");
+    };
+    io.println("end");
+}
+ZEOF
+    # (e) 64 位 match 字面量模式 + u64 高半区无符号比较
+    cat > "$VG/bigmatch.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> !void {
+    let mid = 5000000000;
+    match mid {
+        5000000000 => {
+            io.println("hit");
+        }
+        else => {
+            io.println("miss");
+        }
+    }
+    let u64_max = 18446744073709551615;
+    io.print("gt=");
+    io.print_bool(u64_max > 9223372036854775807);
+    io.newline();
+    let s: i32 = 7;
+    io.print("slt=");
+    io.print_bool(s < 0);
+    io.newline();
+    let neg = -3000000000;
+    match neg {
+        -3000000000 => {
+            io.println("hitneg");
+        }
+        else => {
+            io.println("missneg");
+        }
+    }
+    let small = -3;
+    match small {
+        -3 => {
+            io.println("hit3");
+        }
+        else => {
+            io.println("miss3");
+        }
+    }
+}
+ZEOF
+    # (f) std.core 整数固定面 + std.mem.align_up
+    cat > "$VG/coremem.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+import std.core;
+import std.mem;
+
+fn main() -> !void {
+    io.print_int(core.min_i32(3, 7) as i64);
+    io.newline();
+    io.print_int(core.max_i32(3, 7) as i64);
+    io.newline();
+    io.print_int(core.abs_i32(-9) as i64);
+    io.newline();
+    io.print_int(core.clamp_i32(15, 0, 10) as i64);
+    io.newline();
+    io.print_int(core.clamp_i32(-5, 0, 10) as i64);
+    io.newline();
+    io.print_int(core.min_i64(1234567890123, 1234567890122) as i64);
+    io.newline();
+    io.print_int(core.max_i64(1234567890123, 1234567890122) as i64);
+    io.newline();
+    io.print_int(core.abs_i64(-5000000000) as i64);
+    io.newline();
+    io.print_int(core.clamp_i64(100, 0, 50) as i64);
+    io.newline();
+    io.print_int(mem.align_up(20, 16) as i64);
+    io.newline();
+    io.print_int(mem.align_up(16, 16) as i64);
+    io.newline();
+    io.print_int(mem.align_up(1, 3) as i64);
+    io.newline();
+}
+ZEOF
+    # (g) 面外形状：按函数名显式拒绝、不产出二进制
+    cat > "$VG/rf_core_f64.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+import std.core;
+
+fn main() -> !void {
+    io.print_int(core.clamp_f64(2.5, 0.0, 1.0) as i64);
+}
+ZEOF
+    cat > "$VG/rf_mem_alloc.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+import std.mem;
+
+fn main() -> !void {
+    let p = mem.heap_alloc(64) catch |e| {
+        return;
+    };
+    io.println("x");
+}
+ZEOF
+    cat > "$VG/rf_defer_block.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn f(c: bool) -> void {
+    if (c) {
+        defer io.println("defer in block");
+        io.println("body");
+    }
+}
+
+fn main() -> !void {
+    f(true);
+}
+ZEOF
+    vg_case pubuint "$VG/pubuint.zsrc"
+    vg_case stmtcall "$VG/stmtcall.zsrc"
+    vg_case tailif "$VG/tailif.zsrc"
+    vg_case deferz "$VG/deferz.zsrc"
+    vg_case bigmatch "$VG/bigmatch.zsrc"
+    vg_case coremem "$VG/coremem.zsrc"
+    vg_refuse rf_core_f64 "$VG/rf_core_f64.zsrc" "clamp_f64"
+    vg_refuse rf_mem_alloc "$VG/rf_mem_alloc.zsrc" "heap_alloc"
+    vg_refuse rf_defer_block "$VG/rf_defer_block.zsrc" "defer"
+
+    if [ "$vg_ok" = "1" ]; then
+        ok "value channel: io.print_uint (unsigned 64-bit decimal) + let _ = <expr>; discard print byte-identical stdout to the reference"
+        ok "statement-form user calls (f();) + string-literal arguments to str parameters (ptr/len) print byte-identical stdout to the reference"
+        ok "block-tail if as a function return value prints byte-identical stdout to the reference"
+        ok "function-scope defer (LIFO, on return and on error exits, inferred error set) prints byte-identical stdout to the reference"
+        ok "64-bit match literal patterns (incl. negative ones) and unsigned comparison in the u64 high half print byte-identical stdout to the reference"
+        ok "std.core integer min/max/abs/clamp + std.mem.align_up print byte-identical stdout to the reference"
+        ok "core.clamp_f64 / mem.heap_alloc / block-level defer are explicit E0901 naming the construct, with no binary emitted"
+    else
+        bad "value channel / statement layer / defer / std.core+std.mem gate" "$vg_msg"
     fi
 fi
 

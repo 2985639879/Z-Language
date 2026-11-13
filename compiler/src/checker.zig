@@ -1945,9 +1945,13 @@ const Checker = struct {
     fn expectValue(self: *Checker, e: ?*const ast.Expr, actual: TypeId, expected: TypeId, span: Span) !TypeId {
         if (expected == types.unknown_type or actual == types.unknown_type) return actual;
         // An integer constant that does not fit the annotated type would be
-        // silently narrowed by the C backend, so reject it here (E0202).
-        if (e) |ex| try self.checkIntConstFits(ex, expected);
+        // silently narrowed by the C backend, so reject it here (E0202). When
+        // that fires for two integer types the value diagnostic below already
+        // says everything, so the generic "expected .. found .." is skipped.
+        var int_const_reported = false;
+        if (e) |ex| int_const_reported = try self.checkIntConstFits(ex, expected);
         if (actual == expected) return actual;
+        if (int_const_reported and tagOf(self.ctx.get(actual)) == .int and tagOf(self.ctx.get(expected)) == .int) return actual;
         // RFC-0009 E0714: `scope { ... }` has type void and cannot be used as a value.
         if (e) |ex| {
             if (isScopeExpr(ex) and !self.isVoidLike(expected)) {
@@ -2059,19 +2063,22 @@ const Checker = struct {
     /// only when the expected type is a concrete integer type. So
     /// `let y = 5000000000;` (inferred) and `let y: i32 = 5000000000 as i32;`
     /// (explicit truncation) stay legal.
-    fn checkIntConstFits(self: *Checker, e: *const ast.Expr, expected: TypeId) !void {
-        const exp = self.valueExpected(expected) orelse return;
+    /// Returns true when it reported, so `expectValue` can skip the generic
+    /// "expected 'i32', found 'i64'" duplicate for the same mistake.
+    fn checkIntConstFits(self: *Checker, e: *const ast.Expr, expected: TypeId) !bool {
+        const exp = self.valueExpected(expected) orelse return false;
         const et = self.ctx.get(exp);
-        if (tagOf(et) != .int) return;
-        const cv = self.ctTryConstValue(e) orelse return;
-        if (cv != .int) return;
+        if (tagOf(et) != .int) return false;
+        const cv = self.ctTryConstValue(e) orelse return false;
+        if (cv != .int) return false;
         const v = cv.int;
-        if (self.ctIntFits(exp, v)) return;
+        if (self.ctIntFits(exp, v)) return false;
         const bits: u32 = et.int.bits;
-        if (bits == 0 or bits >= 128) return; // unknown width: stay silent
+        if (bits == 0 or bits >= 128) return false; // unknown width: stay silent
         const lo: i128 = if (et.int.signed) -(@as(i128, 1) << @intCast(bits - 1)) else 0;
         const hi: i128 = if (et.int.signed) (@as(i128, 1) << @intCast(bits - 1)) - 1 else (@as(i128, 1) << @intCast(bits)) - 1;
         try self.errf("E0202", ast.exprSpan(e), "integer value {d} does not fit in type '{s}' (range {d}..{d}); use an explicit `as` cast or a wider type", .{ v, self.describe(exp), lo, hi });
+        return true;
     }
 
     /// Unannotated integer inference ladder (M3): the smallest type that holds
@@ -2092,11 +2099,18 @@ const Checker = struct {
     /// expression) keeps the historical `i32` default: there is no value to
     /// compare against, and widening it blindly would reject programs that
     /// mix the binding with `i32` values.
-    fn inferIntBinding(self: *Checker, init: *const ast.Expr, span: Span, name: []const u8) !TypeId {
+    fn inferIntBinding(self: *Checker, init: *const ast.Expr, span: Span, name: []const u8, kind: []const u8) !TypeId {
         const cv = self.ctTryInferValue(init) orelse return self.t_i32;
         if (cv != .int) return self.t_i32;
-        if (self.intInferTyFor(cv.int)) |t| return t;
-        try self.errf("E0202", span, "integer value {d} does not fit in any inferred type ('i32', 'i64', 'u64'); annotate '{s}' explicitly or use a smaller value", .{ cv.int, name });
+        return self.inferIntTyForValue(cv.int, span, try std.fmt.allocPrint(self.alloc, "{s} '{s}'", .{ kind, name }));
+    }
+
+    /// Shared tail of the ladder: map a folded integer value to `i32`/`i64`/
+    /// `u64`, or report E0202 when no inferred type can hold it. `subject` names
+    /// the declaration in the diagnostic ("binding 'x'" / "const 'N'").
+    fn inferIntTyForValue(self: *Checker, v: i128, span: Span, subject: []const u8) !TypeId {
+        if (self.intInferTyFor(v)) |t| return t;
+        try self.errf("E0202", span, "integer value {d} does not fit in any inferred type ('i32', 'i64', 'u64'); annotate {s} explicitly or use a smaller value", .{ v, subject });
         return types.unknown_type;
     }
 
@@ -2812,7 +2826,12 @@ const Checker = struct {
                     try self.errf("E0202", decl.span, "cannot infer the type of const '{s}' from `null`; add a type annotation", .{decl.name});
                     vt = types.unknown_type;
                 }
-                if (tagOf(self.ctx.get(vt)) == .comptime_int) vt = self.t_i32;
+                // M3: an unannotated module-level integer const infers the
+                // smallest integer type that holds its value — the same ladder
+                // as `let` (i32 -> i64 -> u64, else E0202). Without this the
+                // emitted `static const int32_t zconst_.. = 5000000000;` is
+                // narrowed silently by the C compiler.
+                if (tagOf(self.ctx.get(vt)) == .comptime_int) vt = try self.inferIntBinding(decl.value, decl.span, decl.name, "const");
                 if (tagOf(self.ctx.get(vt)) == .comptime_float) vt = self.t_f64;
                 ty = vt;
             }
@@ -3491,7 +3510,7 @@ const Checker = struct {
                 }
                 // M3: an unannotated integer binding infers the smallest type
                 // that holds the value (i32 / i64 / u64), not a blanket i32.
-                if (tagOf(self.ctx.get(vt)) == .comptime_int) vt = try self.inferIntBinding(init, span, x.name);
+                if (tagOf(self.ctx.get(vt)) == .comptime_int) vt = try self.inferIntBinding(init, span, x.name, "binding");
                 if (tagOf(self.ctx.get(vt)) == .comptime_float) vt = self.t_f64;
                 binding_ty = vt;
                 try self.consumeValue(init, vt, ast.exprSpan(init));
@@ -11324,6 +11343,115 @@ test "E0202 unannotated integer inference overflow" {
     const diags = try runChecked(&arena, &file);
     try expectCodeCount(&diags, "E0202", 1);
     try expectDiagContains(&diags, "E0202", "does not fit in any inferred type");
+}
+
+test "positive: unannotated module const inference ladder (i32/i64/u64)" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\fn take_i32(v: i32) -> i32 {
+        \\    return v;
+        \\}
+        \\
+        \\fn take_i64(v: i64) -> i64 {
+        \\    return v;
+        \\}
+        \\
+        \\fn take_u64(v: u64) -> u64 {
+        \\    return v;
+        \\}
+        \\
+        \\const SMALL = 42;
+        \\const MID = 5000000000;
+        \\const NEG = -3000000000;
+        \\const TOP = 18446744073709551615;
+        \\const I32_MAX = 2147483647;
+        \\const OVER_I32 = 2147483648;
+        \\const TYPED: i64 = 5;
+        \\
+        \\fn main() -> !void {
+        \\    take_i32(SMALL);
+        \\    take_i32(I32_MAX);
+        \\    take_i64(MID);
+        \\    take_i64(NEG);
+        \\    take_i64(OVER_I32);
+        \\    take_u64(TOP);
+        \\    take_i64(TYPED);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    var ctx = try types.TypeCtx.init(a);
+    defer ctx.deinit();
+    var diags = diag.DiagBag.init(a);
+    var prog = try check(a, &ctx, &file, &diags);
+    defer prog.deinit();
+    try expectClean(&diags);
+    // The ladder: smallest type that holds the value, exactly like `let`.
+    try testing.expectEqualStrings("i32", ctx.describe(prog.consts.get("SMALL").?.ty));
+    try testing.expectEqualStrings("i64", ctx.describe(prog.consts.get("MID").?.ty));
+    try testing.expectEqualStrings("i64", ctx.describe(prog.consts.get("NEG").?.ty));
+    try testing.expectEqualStrings("u64", ctx.describe(prog.consts.get("TOP").?.ty));
+    // Ladder boundary: the i32 max stays i32, one more falls to i64.
+    try testing.expectEqualStrings("i32", ctx.describe(prog.consts.get("I32_MAX").?.ty));
+    try testing.expectEqualStrings("i64", ctx.describe(prog.consts.get("OVER_I32").?.ty));
+    // An annotated const keeps its annotation.
+    try testing.expectEqualStrings("i64", ctx.describe(prog.consts.get("TYPED").?.ty));
+}
+
+test "E0202 unannotated module const inference overflow" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const TOO = 99999999999999999999;
+        \\const NEG_TOO = -99999999999999999999;
+        \\
+        \\fn main() -> !void {
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    try expectCodeCount(&diags, "E0202", 2);
+    try expectDiagContains(&diags, "E0202", "annotate const 'TOO' explicitly");
+    try expectDiagContains(&diags, "E0202", "annotate const 'NEG_TOO' explicitly");
+}
+
+test "E0202 inferred i64 const does not flow into an i32 parameter" {
+    const parser = @import("parser.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\module main;
+        \\
+        \\const MID = 5000000000;
+        \\
+        \\fn take_i32(v: i32) -> i32 {
+        \\    return v;
+        \\}
+        \\
+        \\fn main() -> !void {
+        \\    take_i32(MID);
+        \\}
+    ;
+    var parse_diags = diag.DiagBag.init(a);
+    var file = try parser.parseFile(a, source, &parse_diags);
+    try expectClean(&parse_diags);
+    const diags = try runChecked(&arena, &file);
+    // One precise E0202 (the value diagnostic); no duplicate "expected i32" line.
+    try expectCodeCount(&diags, "E0202", 1);
+    try expectDiagContains(&diags, "E0202", "does not fit in type 'i32'");
 }
 
 

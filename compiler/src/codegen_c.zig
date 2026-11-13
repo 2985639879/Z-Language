@@ -1361,9 +1361,37 @@ const Self = struct {
         return en;
     }
 
+    /// M3: an unannotated module-level `const` has no syntactic type, so the
+    /// backend used to leave `ConstInfoC.ty` null and fall back to the
+    /// initializer expression's own type. For an integer const that default is
+    /// the narrowing one: `const BIG = 5000000000;` became
+    /// `static const int32_t big_BIG = 5000000000;` and C truncated it silently.
+    /// Take the type the checker inferred instead (the i32 -> i64 -> u64 ladder
+    /// in `checker.checkConsts`). Only concrete integer types are taken over:
+    /// every other unannotated const keeps the previous `null` behaviour.
+    fn inferredConstIntTy(self: *Self, cd: *const ast.ConstDecl) ?Ty {
+        const p = self.program orelse return null;
+        const ci = p.consts.get(cd.name) orelse return null;
+        if (ci.ty == types.unknown_type) return null;
+        // Require the checker to have seen a bare `comptime_int` initializer:
+        // that is exactly the case the ladder rewrites, and it keeps this path
+        // away from consts whose type comes from a name/aggregate/etc.
+        const init_ty = p.typeOf(cd.value);
+        if (init_ty == types.unknown_type) return null;
+        switch (p.types.get(init_ty)) {
+            .comptime_int => {},
+            else => return null,
+        }
+        switch (p.types.get(ci.ty)) {
+            .int => {},
+            else => return null,
+        }
+        return self.tyFromTypeId(ci.ty) catch null;
+    }
+
     fn addConst(self: *Self, m: ModuleInput, cd: *const ast.ConstDecl) !void {
         const info = try self.alloc.create(ConstInfoC);
-        const ty: ?Ty = if (cd.ty) |tr| try self.tyFromRef(tr) else null;
+        const ty: ?Ty = if (cd.ty) |tr| try self.tyFromRef(tr) else self.inferredConstIntTy(cd);
         info.* = .{
             .decl = cd,
             .module = m.name,
@@ -12413,6 +12441,31 @@ test "codegen: M3-22 comptime array global const -> static const array" {
     const f = try t.comptimeArrayProgram(&[_]i128{ 1, 2, 3, 4 }, true, 4);
     const c = try t.emitProgramWithProgram(f.file, f.prog);
     try std.testing.expect(std.mem.indexOf(u8, c, "static const int32_t zconst_main_TBL[4] = {1, 2, 3, 4};") != null);
+}
+
+test "codegen: unannotated int const takes the checker-inferred 64-bit type" {
+    var t: TestBuilder = undefined;
+    t.init();
+    defer t.deinit();
+    var ctx = try types.TypeCtx.init(t.alloc);
+    var prog = types.Program.init(t.alloc, &ctx);
+    const i64_id = try ctx.add(.{ .int = .{ .bits = 64, .signed = true } });
+    const cint_id = try ctx.add(.comptime_int);
+    const big = t.intLit("5000000000");
+    const cd = try t.alloc.create(ast.ConstDecl);
+    cd.* = .{ .name = "BIG", .ty = null, .value = big, .span = .{} };
+    const main = t.fnDeclPtr("main", &[_]ast.Param{}, null, t.block(t.arenaStmts(&[_]*ast.Stmt{}), null), &[_][]const u8{});
+    const f = t.file(t.arenaItems(&[_]ast.Item{
+        .{ .const_decl = cd },
+        .{ .fn_decl = main },
+    }));
+    // Exactly what `checker.checkConsts` records for `const BIG = 5000000000;`
+    // after the inference ladder: bare `comptime_int` initializer, `i64` const.
+    try prog.expr_types.put(big, cint_id);
+    try prog.consts.put("BIG", .{ .name = "BIG", .ty = i64_id });
+    const c = try t.emitProgramWithProgram(f, &prog);
+    try std.testing.expect(std.mem.indexOf(u8, c, "static const int64_t zconst_main_BIG = 5000000000;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "static const int32_t zconst_main_BIG") == null);
 }
 
 test "codegen: M3-22 comptime array local -> compound literal raw array" {

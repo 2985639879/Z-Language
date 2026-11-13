@@ -1,0 +1,7 @@
+# E0202：无类型标注的模块级整数 const 推断阶梯走到底也装不下。
+E0202
+does not fit in any inferred type ('i32', 'i64', 'u64')
+annotate const 'OVER_I128' explicitly
+annotate const 'UNDER_I128' explicitly
+# 推断出的 i64 const 塞进 i32 形参：报 E0202，不按 i32 截断放行。
+does not fit in type 'i32'
