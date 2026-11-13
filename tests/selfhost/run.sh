@@ -1659,6 +1659,283 @@ else
     bad "z build --cc=self import gate" "$(tail -6 "$TMP/zself.log")"
 fi
 
+# 41b) `import std.sort` 的**真源码合并** + 第 4 个整型实参寄存器 + 语句形态前向调用。
+#
+#     背景（测量结论，见 RFC-0089 M6 的 std 模块清单）：std.io/text/core/mem 都是**固定面**
+#     内置映射（后端手写发射，不是 std/*.z 的编译结果）。`std.sort` 是**唯一**能真编译源码
+#     的一块 —— `std/sort.z` 只用"切片 + 整数 + while/if"，后端本来就表示得了，于是
+#     `import std.sort;` 走的是**合并源码**这条路（fe_merge_imports → fe_check_std_sort 的
+#     固定面校验），`sort.sort_i32/heap_sort/insertion_sort/is_sorted` 就是参考实现同一份
+#     算法的逐字节编译结果，而不是"另写一个排序"。
+#
+#     为了让 `std/sort.z` 真能编译，这一轮补了三处后端能力，本块的每个用例都在钉住它们：
+#       ① **4 个整型实参寄存器**（rdi/rsi/rdx/rcx）：切片 `[]T` 与 `str` 各占两个，
+#          所以 `fn show(items: []i32, label: str)`（4 个寄存器）与
+#          `fn sift_down(items: []i32, start: usize, end: usize)` 这类形状以前一律编不过；
+#          第 5 个实参必须**显式 E0901**（不出二进制），绝不静默错位。
+#       ② **语句形态的前向调用**：`heap_sort` 调后面才声明的 `sift_down`。发射时被调方还没
+#          登记 → 按"不可失败 + 非结构体返回"发射，并把调用点标记待终审；回填阶段发现被调方
+#          其实可失败 / 返回结构体 → 显式 E0901（绝不发"丢掉错误 tag"或"往垃圾地址写结构体"
+#          的调用）。
+#       ③ 形参的 **ARR 定宽表复位**：`fn first() { var arr = [3]i32{…}; }` 之后的
+#          `fn take(y: i32)` 里 `y` 曾继承上一個函数同下标符号的 ARR = 3，读 `y` 直接命中
+#          "数组整体不能当标量值读取"（整个文件 bad expression）。
+#
+#     判据：① 四例程序的 stdout **逐字节**与退出码都与参考实现（`z build`）相同；
+#           ② 四例越界形态**显式 E0901 且不出二进制**；
+#           ③ 用的是第 41 块在**本树现场构建**的 $TMP/zself（跑的就是当前工作区的
+#              std/selfexpr.z / selfhost/calc.z），不是 zig-out/bin/zself。
+#     `import std.sort` 的路径规则：`<root>/std/sort.z`，`<root>` = 输入文件上方最近的
+#     z.pkg 所在目录（与参考实现 compiler/src/pipeline.zig:634 的 findStdRoot 同一套：
+#     $Z_STD_DIR → <root>/std → ./std；本后端不读环境变量，只走 <root>/std）。
+#     所以本块在临时目录里造一个"项目"：z.pkg + std/sort.z（**复制**仓库里那一份）。
+if [ -x "$TMP/zself" ] || "$Z" build selfhost/calc.z -o "$TMP/zself" >"$TMP/zself_41b.log" 2>&1; then
+    SD="$TMP/stdproj"
+    rm -rf "$SD"
+    mkdir -p "$SD/std"
+    cp std/sort.z "$SD/std/sort.z"
+    cat > "$SD/z.pkg" <<'ZEOF'
+[package]
+name = "stdprobe"
+version = "0.1.0"
+edition = "z2026"
+description = "cc=self std.sort gate"
+license = "MIT"
+
+[dependencies]
+ZEOF
+    sd_case() { # $1 = 名字 $2 = 源文件名（在 $SD 下） $3 = 必须出现的 stdout 片段
+        sd_n="$1"; sd_f="$2"; sd_pin="$3"
+        if ! ( cd "$SD" && "$Z" build "$sd_f" -o "$SD/$sd_n.ref" ) >"$SD/$sd_n.reflog" 2>&1; then
+            sd_fail=1; sd_msg="$sd_msg; $sd_n(reference-build:$(tail -1 "$SD/$sd_n.reflog"))"; return
+        fi
+        if ! ( cd "$SD" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self "$sd_f" -o "$SD/$sd_n.zbin" ) >"$SD/$sd_n.zlog" 2>&1; then
+            sd_fail=1; sd_msg="$sd_msg; $sd_n(Z-build:$(tail -1 "$SD/$sd_n.zlog"))"; return
+        fi
+        chmod +x "$SD/$sd_n.zbin" 2>/dev/null || true
+        "$SD/$sd_n.ref" >"$SD/$sd_n.rout" 2>/dev/null; sd_rrc=$?
+        "$SD/$sd_n.zbin" >"$SD/$sd_n.zout" 2>/dev/null; sd_zrc=$?
+        if ! cmp -s "$SD/$sd_n.rout" "$SD/$sd_n.zout"; then
+            sd_fail=1; sd_msg="$sd_msg; $sd_n(stdout-diff:$(diff "$SD/$sd_n.rout" "$SD/$sd_n.zout" | head -2 | tr '\n' ' '))"; return
+        fi
+        if [ "$sd_rrc" != "$sd_zrc" ]; then
+            sd_fail=1; sd_msg="$sd_msg; $sd_n(rc ref=$sd_rrc z=$sd_zrc)"; return
+        fi
+        if ! grep -qF -e "$sd_pin" "$SD/$sd_n.zout"; then
+            sd_fail=1; sd_msg="$sd_msg; $sd_n(pin missing: $sd_pin)"; return
+        fi
+        :
+    }
+    sd_refuse() { # $1 = 名字 $2 = 源文件名 $3 = 诊断里必须出现的片段
+        sd_rn="$1"; sd_rf="$2"; sd_rp="$3"
+        rm -f "$SD/$sd_rn.zbin"
+        if ( cd "$SD" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self "$sd_rf" -o "$SD/$sd_rn.zbin" ) >"$SD/$sd_rn.log" 2>&1; then
+            sd_fail=1; sd_msg="$sd_msg; $sd_rn(build unexpectedly succeeded)"; return
+        fi
+        if [ -e "$SD/$sd_rn.zbin" ]; then
+            sd_fail=1; sd_msg="$sd_msg; $sd_rn(binary produced anyway)"; return
+        fi
+        if ! grep -qF -e "$sd_rp" "$SD/$sd_rn.log"; then
+            sd_fail=1; sd_msg="$sd_msg; $sd_rn(missing diagnostic '$sd_rp')"; return
+        fi
+        :
+    }
+    sd_fail=0
+    sd_msg=""
+
+    # (a) std.sort 的四个 API + 4 个整型实参的辅助函数（slice + str）：stdout 逐字节一致
+    cat > "$SD/sortall.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.sort;
+
+fn show(items: []i32, label: str) -> void {
+    io.print(label);
+    io.print(":");
+    var i: usize = 0;
+    while (i < @len(items)) {
+        io.print(" ");
+        io.print_int(items[i] as i64);
+        i += 1;
+    }
+    io.newline();
+}
+
+fn main() -> !void {
+    var xs = [8]i32{ 5, 2, 9, 1, 7, 3, 8, 4 };
+    show(xs[0..], "before");
+    sort.sort_i32(xs[0..]);
+    show(xs[0..], "sorted");
+    io.print_bool(sort.is_sorted(xs[0..]));
+    io.newline();
+    var ys = [8]i32{ 5, 2, 9, 1, 7, 3, 8, 4 };
+    sort.heap_sort(ys[0..]);
+    show(ys[0..], "heap");
+    var small = [3]i32{ 3, 1, 2 };
+    sort.insertion_sort(small[0..]);
+    show(small[0..], "small");
+    io.print_bool(sort.is_sorted(small[0..]));
+    io.newline();
+}
+ZEOF
+    sd_case sortall sortall.z "sorted: 1 2 3 4 5 7 8 9"
+
+    # (b) 语句形态的**前向调用** + 切片形参后跟两个标量（4 个实参寄存器）+ 切片元素做实参
+    cat > "$SD/fwd.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn caller(mut items: []i32) -> void {
+    bump(items, 0, 100);
+    tally(items[1], items[2]);
+}
+
+fn main() -> !void {
+    var xs = [3]i32{ 5, 2, 9 };
+    caller(xs[0..]);
+    io.print_int(xs[0] as i64);
+    io.print(" ");
+    io.println("done");
+}
+
+fn bump(mut items: []i32, start: usize, k: i32) -> void {
+    items[start] = items[start] + k;
+}
+
+fn tally(a: i32, b: i32) -> void {
+    io.print_int((a + b) as i64);
+    io.print(" ");
+}
+ZEOF
+    sd_case fwd fwd.z "105 done"
+
+    # (c) 形参 ARR 复位：数组声明所在函数之后的标量形参不能被当成数组整体
+    cat > "$SD/arrparam.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn first() -> void {
+    var arr = [3]i32{ 1, 2, 3 };
+    io.print_int(arr[0] as i64);
+    io.print(" ");
+}
+
+fn main() -> !void {
+    first();
+    take(42);
+}
+
+fn take(y: i32) -> void {
+    io.print_int(y as i64);
+    io.newline();
+}
+ZEOF
+    sd_case arrparam arrparam.z "1 42"
+
+    # (d) 第 5 个整型实参：显式 E0901 点名（不出二进制）
+    cat > "$SD/rargs5.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn five(a: i32, b: i32, c: i32, d: i32, e: i32) -> void {
+    io.print_int((a + b + c + d + e) as i64);
+    io.newline();
+}
+
+fn main() -> !void {
+    five(1, 2, 3, 4, 5);
+}
+ZEOF
+    sd_refuse rargs5 rargs5.z "超过 4 个整型实参寄存器"
+
+    # (e) 前向调用的被调方其实**可失败**：回填终审必须拒绝（否则错误 tag 被静默丢掉）
+    cat > "$SD/rfwd_fall.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn caller() -> void {
+    risky();
+}
+
+fn main() -> !void {
+    caller();
+    io.println("end");
+}
+
+fn risky() -> !void {
+    io.println("risky");
+}
+ZEOF
+    sd_refuse rfwd_fall rfwd_fall.z "前向调用"
+
+    # (f) 前向调用的被调方返回**结构体**：回填终审必须拒绝（否则 callee 往垃圾地址写）
+    cat > "$SD/rfwd_struct.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn caller() -> void {
+    mk(3, 4);
+}
+
+fn main() -> !void {
+    caller();
+    io.println("end");
+}
+
+fn mk(a: i32, b: i32) -> Point {
+    var p: Point = Point { x: a, y: b };
+    return p;
+}
+ZEOF
+    sd_refuse rfwd_struct rfwd_struct.z "返回**结构体**"
+
+    # (g) `catch` / `try` 的被调方是前向引用：可失败性未知 → 显式拒绝（不靠猜生成错误通道）
+    cat > "$SD/rfwd_catch.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn f() -> i32 {
+    let v = g() catch |e| {
+        return 7;
+    };
+    return v;
+}
+
+fn main() -> !void {
+    io.print_int(f() as i64);
+    io.newline();
+}
+
+fn g() -> i32 {
+    return 5;
+}
+ZEOF
+    sd_refuse rfwd_catch rfwd_catch.z "尚未登记"
+
+    if [ "$sd_fail" = "0" ]; then
+        ok "import std.sort is a real source merge (sort.z compiled by this backend): sort_i32/heap_sort/insertion_sort/is_sorted + 4 integer argument registers + statement-form forward calls print byte-identical stdout to the reference (3 programs)"
+        ok "std.sort surface refusals are explicit E0901 with no binary (5th integer argument, forward callee that is fallible, forward callee returning a struct, try/catch on an unregistered callee)"
+    else
+        bad "z build --cc=self std.sort / 4-arg ABI / forward-call gate" "$sd_msg"
+    fi
+else
+    bad "z build --cc=self std.sort gate" "$(tail -6 "$TMP/zself_41b.log")"
+fi
+
 # 42) `z build --cc=self` 的**覆盖度下限门禁**（tools/ccself_report.sh + tests/selfhost/ccself_floor.txt）
 #
 #     动机：自举后端能编 `tests/cases/*.z` 的**几个**，此前**没有任何门禁跟踪**（第 41 块只覆盖
@@ -5462,6 +5739,150 @@ ZEOF
         ok "method-self refusals are explicit E0901 with no binary (\`&i32\`, foreign-method receiver, \`let r = &x\` receiver, struct-copy field access)"
     else
         bad "references / method-self gate" "$mrs_msg"
+    fi
+fi
+
+# 61) RFC-0089 M2 双层判据的另一半：**Z 侧** `zast --json-decls` 产出与参考 oracle
+#     同形状的**声明级** JSON（schema `z-ast-json/1` 的 `decls` 子集），于是 M2 的
+#     "比较数据结构而不是比较 dump 文本"在声明级已经成立。
+#     比对方式是**结构剪枝 + 逐叶子**：两侧都删掉 `at` / `parse` / `errors` / fn 的
+#     `body` / `const` 的 `value`（这三类 Z 侧还没建表，见 std/selfparse.z 的节注释），
+#     再把剩下的树摊平成 `路径 = 值` 序列（路径含数组下标）并**按顺序**逐条比对 ——
+#     因此键名、键序、数组长度、以及"空数组 vs 缺失键"都被校到。
+#     两条断言：
+#     (a) 语料 = tests/cases + examples 逐文件全等，且不低于**地板** `M2J_FLOOR`
+#         （只许涨，不许跌；当前实测 66/66 = 全语料）；
+#     (b) `--json-decls` 是**旁路**：同一个 zast 二进制加 `--stmts` / 裸跑的输出必须与
+#         参考逐字节一致，`--json-decls` 两次运行逐字节相同，选项拼错必须 rc=2
+#         且**不**被当文件路径（`--stmts` 也不许被误伤）。
+M2J_FLOOR=66
+M2J_FILES=$(ls tests/cases/*.z examples/*.z 2>/dev/null)
+M2J_N=$(printf '%s\n' $M2J_FILES | wc -l)
+M2J_BIN="$TMP/zast"
+[ -x "$M2J_BIN" ] || M2J_BIN="$TMP/zast2"
+if [ ! -x "$M2J_BIN" ]; then
+    bad "Z-side declaration JSON parity" "zast missing (steps 7/9 failed to build selfhost/ast.z)"
+    bad "--json-decls side-path / CLI hygiene" "zast missing"
+else
+    M2J_DIR="$TMP/m2json"
+    rm -rf "$M2J_DIR"; mkdir -p "$M2J_DIR"
+    "$Z" ast --emit-ast=json $M2J_FILES >"$M2J_DIR/ref.json" 2>/dev/null
+    m2j_crash=""
+    for f in $M2J_FILES; do
+        b=$(printf '%s' "$f" | tr '/' '_')
+        "$M2J_BIN" --json-decls "$f" >"$M2J_DIR/$b" 2>/dev/null || m2j_crash="$m2j_crash $f"
+    done
+    if python3 - "$M2J_DIR/ref.json" "$M2J_DIR" "$M2J_N" "$M2J_FLOOR" $M2J_FILES \
+         >"$TMP/m2json.log" 2>&1 <<'PY'
+import json, os, sys, re, collections
+
+ref_path, zdir = sys.argv[1], sys.argv[2]
+total, floor = int(sys.argv[3]), int(sys.argv[4])
+files = sys.argv[5:]
+
+# 声明级切片的边界：Z 侧还没建表的东西（span / 诊断计数 / 函数体 / const 初值）
+DROP = {"at", "parse", "errors", "body"}
+
+
+def flat(node, path, out):
+    """剪枝后的树 -> (路径, 标量) 序列；路径带数组下标，顺序即文档顺序。"""
+    if isinstance(node, dict):
+        kind = node.get("k")
+        if not node:
+            out.append((path, "<empty>"))
+            return
+        for k, v in node.items():
+            if k in DROP:
+                continue
+            if k == "value" and kind == "const":
+                continue
+            flat(v, path + "." + k if path else k, out)
+    elif isinstance(node, list):
+        if not node:
+            out.append((path, "<empty>"))
+            return
+        for i, v in enumerate(node):
+            flat(v, "%s[%d]" % (path, i), out)
+    else:
+        out.append((path, node))
+
+
+refs = {f["path"]: f for f in json.load(open(ref_path, encoding="ascii"))["files"]}
+match = 0
+diffs = collections.Counter()
+detail = []
+for p in files:
+    zp = os.path.join(zdir, p.replace("/", "_"))
+    if not os.path.exists(zp) or os.path.getsize(zp) == 0:
+        detail.append((p, ["<no/empty Z output>"]))
+        continue
+    doc = json.load(open(zp, encoding="ascii"))
+    assert doc["schema"] == "z-ast-json/1", doc.get("schema")
+    assert doc["subset"] == "decls", doc.get("subset")
+    assert doc["files"][0]["path"] == p, (doc["files"][0]["path"], p)
+    a, b = [], []
+    flat(refs[p], "", a)
+    flat(doc["files"][0], "", b)
+    if a == b:
+        match += 1
+        continue
+    da, db = dict(a), dict(b)
+    bad = []
+    for k in dict.fromkeys([k for k, _ in a] + [k for k, _ in b]):
+        va, vb = da.get(k, "<missing>"), db.get(k, "<missing>")
+        if va != vb:
+            bad.append("%s: ref=%r z=%r" % (k, va, vb))
+    if not bad:  # 叶子完全一样、只是顺序不同
+        bad.append("<same leaves, different order>")
+    detail.append((p, bad))
+    for line in bad:
+        diffs[re.sub(r"\[\d+\]", "[]", line.split(":", 1)[0])] += 1
+
+print("declaration-level JSON parity: %d/%d files identical (floor %d)" % (match, len(files), floor))
+for p, bad in detail:
+    print("  DIFF %s" % p)
+    for line in bad[:6]:
+        print("     " + line)
+    if len(bad) > 6:
+        print("     ... %d more" % (len(bad) - 6))
+if diffs:
+    print("  distinct differing paths:")
+    for k, n in diffs.most_common():
+        print("  %4d  %s" % (n, k))
+sys.exit(0 if match >= floor and match == len(files) else 1)
+PY
+    then
+        ok "Z-side declaration JSON == reference oracle on $M2J_N/$M2J_N files (schema z-ast-json/1 'decls' subset, floor $M2J_FLOOR; $(head -1 "$TMP/m2json.log"))"
+    else
+        bad "Z-side declaration JSON parity" "crashes:$m2j_crash" "$(head -24 "$TMP/m2json.log")"
+    fi
+
+    # (b) 旁路不扰动：同一二进制、三条既有路径的字节必须与参考一致
+    m2j_side=""
+    for f in examples/structs.z tests/cases/enums.z; do
+        "$M2J_BIN" --stmts "$f" >"$TMP/m2j_s1.txt" 2>/dev/null
+        "$Z" ast --stmts "$f" >"$TMP/m2j_s2.txt" 2>/dev/null
+        cmp -s "$TMP/m2j_s1.txt" "$TMP/m2j_s2.txt" || m2j_side="$m2j_side stmts-drift:$f"
+        "$M2J_BIN" "$f" >"$TMP/m2j_d1.txt" 2>/dev/null
+        "$Z" ast "$f" >"$TMP/m2j_d2.txt" 2>/dev/null
+        cmp -s "$TMP/m2j_d1.txt" "$TMP/m2j_d2.txt" || m2j_side="$m2j_side decl-dump-drift:$f"
+        "$M2J_BIN" --json-decls "$f" >"$TMP/m2j_j1.txt" 2>/dev/null
+        "$M2J_BIN" --json-decls "$f" >"$TMP/m2j_j2.txt" 2>/dev/null
+        cmp -s "$TMP/m2j_j1.txt" "$TMP/m2j_j2.txt" || m2j_side="$m2j_side json-unstable:$f"
+    done
+    "$M2J_BIN" --json-decls examples/hello.z >/dev/null 2>&1; m2j_rc1=$?
+    "$M2J_BIN" --json-decl examples/hello.z >"$TMP/m2j_bad.txt" 2>&1; m2j_rc2=$?
+    "$M2J_BIN" --stmts examples/hello.z >/dev/null 2>&1; m2j_rc3=$?
+    [ "$m2j_rc1" -eq 0 ] || m2j_side="$m2j_side json-decls-rc=$m2j_rc1"
+    [ "$m2j_rc2" -eq 2 ] || m2j_side="$m2j_side typo-rc=$m2j_rc2"
+    [ "$m2j_rc3" -eq 0 ] || m2j_side="$m2j_side stmts-rc=$m2j_rc3"
+    if grep -q "read_failed" "$TMP/m2j_bad.txt"; then
+        m2j_side="$m2j_side typo-treated-as-path"
+    fi
+    if [ -z "$m2j_side" ]; then
+        ok "--json-decls is a side path: --stmts / declaration dump stay byte-identical to the reference, JSON is stable across runs, and an unknown option is rejected (rc=2, never read as a path)"
+    else
+        bad "--json-decls side-path / CLI hygiene" "$m2j_side"
     fi
 fi
 

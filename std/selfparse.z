@@ -5011,3 +5011,1463 @@ fn skip_type(p: *mut P) -> void {
         (*p).i += 1;
     }
 }
+
+// ---------------------------------------------------------------------------
+// RFC-0089 M2：**声明级**规范化 JSON（schema `z-ast-json/1` 的 `decls` 子集）
+// ---------------------------------------------------------------------------
+//
+// 参考侧的 oracle 是 `z ast --emit-ast=json`（compiler/src/main.zig：`jsonFileObject`
+// 往下那一族 emitter）：一份 `{"schema":"z-ast-json/1","files":[...]}` 文档，键序固定、
+// 每个键**永远存在**（缺失写 `null`/`[]`/`false`）、字符串纯 ASCII。
+//
+// 本节实现其中**声明级**的那一片：
+//   <file>  = {path, module, unsafe, imports:[{module,alias}], items:[<item>]}
+//   <item>  = fn{...} / struct|class|union{...} / enum / interface / impl / const / error_set
+//            （`generics` / `params` / `ret` / `fields` / `variants` / `methods` 与
+//             `ast.zig` 的字段名一一对应，所以映射是机械的）
+//   <type>  = `ast.TypeRef` 的 15 个 tag，含 `shared` 与函数参数类型（参考实现
+//             的文本 dump 用 `shapeOfType` 丢掉了这两样，JSON 不丢）
+//
+// **不**产出（与参考实现的差集，也是本切片的边界）：
+//   * `at`（`diag.Span`：行/列/字节长度；Z 侧还没建 span 表）；
+//   * `parse` / `errors`（Z 侧没有诊断计数）；
+//   * fn 的 `body`、`const` 的 `value`（表达式级 AST，属 B3 那一半）。
+// 门禁因此按"结构剪枝"对齐：两侧都删掉上述键，再**逐叶子**（含键序与数组下标）比对。
+//
+// 输出规则与参考实现逐条一致（见 main.zig 的 CANONICAL RULES）：
+//   1. 键序 = 下面 `jadd_kv` 的调用次序（只有链表，没有哈希表，不可能乱序）；
+//   2. 键永远存在；3. kind 用 `k`；4. 缩进 2 空格 / 一层一行 / `": "` / 末尾一个换行，
+//   且**只有一条排版规则**：嵌套深度 <= 2 的值写成一行（空容器与标量深度为 0）；
+//   5. 字符串纯 ASCII：`"`/`\` 转义、0x20..0x7E 原样、其余每字节 `\u00XX`。
+//
+// 数据结构：与 B3 的 `Node/Arena` 同形的**值表**（`JNode` + 兄弟链表），
+// 因为"排成一行的判据"要先知道整棵子树的深度 —— 直接流式打印做不到，必须先建树。
+
+const J_OBJ: usize = 1;
+const J_ARR: usize = 2;
+const J_STR: usize = 3;
+const J_INT: usize = 4;
+const J_BOOL: usize = 5;
+const J_NULL: usize = 6;
+const J_MEM: usize = 7;
+
+const MAX_JN: usize = 65536;
+const J_BUFCAP: usize = 32768;
+
+/// 一个 JSON 值。`0` 号槽是哨兵（表示"空"），所以任何索引为 0 都当作 `null`。
+struct JNode {
+    kind: usize
+    /// 首/末子节点（`J_OBJ` 的子是 `J_MEM`，`J_ARR` 的子是值），兄弟链表。
+    head: usize
+    last: usize
+    next: usize
+    /// `J_INT`/`J_BOOL` 的标量值，或 `J_MEM` 的值节点。
+    ival: usize
+    /// `J_STR` 的字符串，或 `J_MEM` 的键。
+    s: str
+}
+
+/// 值表 + 拼接名字（`dyn X`、`a.b.c`）用的字节缓冲。
+struct JArena {
+    nodes: *mut JNode
+    nn: usize
+    buf: *mut u8
+    nb: usize
+}
+
+fn jnew(a: *mut JArena, kind: usize) -> usize {
+    let idx = (*a).nn;
+    if (idx >= MAX_JN) {
+        return 0;
+    }
+    * (((*a).nodes + idx)) = JNode {
+        kind: kind,
+        head: 0,
+        last: 0,
+        next: 0,
+        ival: 0,
+        s: ""
+    };
+    (*a).nn += 1;
+    return idx;
+}
+
+fn jget(a: *mut JArena, idx: usize) -> JNode {
+    if (idx == 0 or idx >= (*a).nn) {
+        return JNode { kind: J_NULL, head: 0, last: 0, next: 0, ival: 0, s: "" };
+    }
+    return *(((*a).nodes + idx));
+}
+
+fn jset(a: *mut JArena, idx: usize, nd: JNode) -> void {
+    if (idx != 0 and idx < MAX_JN) {
+        *(((*a).nodes + idx)) = nd;
+    }
+}
+
+fn jstr(a: *mut JArena, s: str) -> usize {
+    let idx = jnew(a, J_STR);
+    var nd = jget(a, idx);
+    nd.s = s;
+    jset(a, idx, nd);
+    return idx;
+}
+
+fn jint(a: *mut JArena, v: usize) -> usize {
+    let idx = jnew(a, J_INT);
+    var nd = jget(a, idx);
+    nd.ival = v;
+    jset(a, idx, nd);
+    return idx;
+}
+
+fn jbool(a: *mut JArena, v: bool) -> usize {
+    let idx = jnew(a, J_BOOL);
+    var nd = jget(a, idx);
+    if (v) {
+        nd.ival = 1;
+    }
+    jset(a, idx, nd);
+    return idx;
+}
+
+fn jnull(a: *mut JArena) -> usize {
+    return jnew(a, J_NULL);
+}
+
+fn jarr_new(a: *mut JArena) -> usize {
+    return jnew(a, J_ARR);
+}
+
+fn jobj_new(a: *mut JArena) -> usize {
+    return jnew(a, J_OBJ);
+}
+
+fn jarr_add(a: *mut JArena, arr: usize, v: usize) -> void {
+    if (arr == 0 or v == 0) {
+        return;
+    }
+    var nd = jget(a, arr);
+    if (nd.head == 0) {
+        nd.head = v;
+        nd.last = v;
+        jset(a, arr, nd);
+        return;
+    }
+    var tail = jget(a, nd.last);
+    tail.next = v;
+    jset(a, nd.last, tail);
+    nd.last = v;
+    jset(a, arr, nd);
+}
+
+/// 追加一个对象成员（键序 = 调用次序）。
+fn jadd_kv(a: *mut JArena, o: usize, key: str, val: usize) -> void {
+    if (o == 0 or val == 0) {
+        return;
+    }
+    let m = jnew(a, J_MEM);
+    var md = jget(a, m);
+    md.s = key;
+    md.ival = val;
+    jset(a, m, md);
+    jarr_add(a, o, m);
+}
+
+fn jd_vis(a: *mut JArena, is_pub: bool) -> usize {
+    if (is_pub) {
+        return jstr(a, "pub");
+    }
+    return jstr(a, "priv");
+}
+
+// ---- 拼接名字 ------------------------------------------------------------
+
+fn jbuf_push(a: *mut JArena, b: u8) -> void {
+    if ((*a).nb < J_BUFCAP) {
+        *(((*a).buf + (*a).nb)) = b;
+        (*a).nb += 1;
+    }
+}
+
+fn jbuf_take(a: *mut JArena, start: usize) -> str {
+    return selflex.substr_ptr((*a).buf, start, (*a).nb);
+}
+
+fn jbuf_push_str(a: *mut JArena, s: str) -> void {
+    var k: usize = 0;
+    while (k < @len(s)) {
+        jbuf_push(a, s[k]);
+        k += 1;
+    }
+}
+
+// ---- 数值字面量 ----------------------------------------------------------
+
+/// `int_lit` 的文本 -> 值（十进制 / `0x` / `0b` / `0o`，允许 `_` 分隔）。
+/// 与参考实现 `parseUIntLiteral` 的 `numericText` 同规则。
+fn jd_uint_text(s: str) -> usize {
+    var base: usize = 10;
+    var i: usize = 0;
+    if (@len(s) >= 2 and s[0] == 48) {
+        if (s[1] == 120 or s[1] == 88) {
+            base = 16;
+            i = 2;
+        } else if (s[1] == 98 or s[1] == 66) {
+            base = 2;
+            i = 2;
+        } else if (s[1] == 111 or s[1] == 79) {
+            base = 8;
+            i = 2;
+        }
+    }
+    var v: usize = 0;
+    while (i < @len(s)) {
+        let c = s[i];
+        var d: usize = 0;
+        if (c == 95) {
+            i += 1;
+            continue;
+        }
+        if (c >= 48 and c <= 57) {
+            d = (c - 48) as usize;
+        } else if (c >= 97 and c <= 102) {
+            d = (c - 97 + 10) as usize;
+        } else if (c >= 65 and c <= 70) {
+            d = (c - 65 + 10) as usize;
+        } else {
+            i += 1;
+            continue;
+        }
+        v = v * base + d;
+        i += 1;
+    }
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// 类型 -> JSON（`ast.TypeRef` 的全部 tag；键序见文件头）
+// ---------------------------------------------------------------------------
+
+fn jd_named(a: *mut JArena, name: str, is_shared: bool, args: usize) -> usize {
+    let o = jobj_new(a);
+    jadd_kv(a, o, "t", jstr(a, "named"));
+    jadd_kv(a, o, "name", jstr(a, name));
+    jadd_kv(a, o, "shared", jbool(a, is_shared));
+    jadd_kv(a, o, "args", args);
+    return o;
+}
+
+fn jd_unary_type(a: *mut JArena, tag: str, key: str, child: usize) -> usize {
+    let o = jobj_new(a);
+    jadd_kv(a, o, "t", jstr(a, tag));
+    jadd_kv(a, o, key, child);
+    return o;
+}
+
+/// `shared Foo` 已经把 child 建好了：只把它的 `shared` 改成 true（参考实现同样
+/// 只对 `.named` 生效，其它形态原样返回）。
+fn jd_mark_shared(a: *mut JArena, o: usize) -> void {
+    let nd = jget(a, o);
+    if (nd.kind != J_OBJ) {
+        return;
+    }
+    var c = nd.head;
+    while (c != 0) {
+        let m = jget(a, c);
+        if (text.eql(m.s, "shared")) {
+            var v = jget(a, m.ival);
+            v.kind = J_BOOL;
+            v.ival = 1;
+            jset(a, m.ival, v);
+        }
+        c = m.next;
+    }
+}
+
+/// `<type args>`：`<i32, 4>`（整数字面量是 `int_lit` 值参数）。
+fn jd_type_args(p: *mut P, a: *mut JArena) -> usize {
+    let arr = jarr_new(a);
+    if (not is_tok(p, "lt")) {
+        return arr;
+    }
+    (*p).i += 1;
+    while (not is_eof(p)) {
+        skip_trivia(p);
+        if (is_tok(p, "gt")) {
+            (*p).i += 1;
+            return arr;
+        }
+        if (is_tok(p, "gt_gt")) {
+            // `>>` 是两个 `>`：就地改写成 `gt` 且不前进，由外层再消费一次。
+            var tk = *(((*p).toks + (*p).i));
+            tk.tag = selflex.tag_id("gt");
+            * (((*p).toks + (*p).i)) = tk;
+            return arr;
+        }
+        let before = (*p).i;
+        if (is_tok(p, "int_lit")) {
+            // 整数字面量类型实参（`Buf<4, i32>`）是 `.int_lit` 类型节点
+            let lit = jobj_new(a);
+            jadd_kv(a, lit, "t", jstr(a, "int_lit"));
+            jadd_kv(a, lit, "value", jint(a, jd_uint_text(text_at(p, 0))));
+            jarr_add(a, arr, lit);
+            (*p).i += 1;
+        } else if (is_tok(p, "comma")) {
+            (*p).i += 1;
+            continue;
+        } else {
+            jarr_add(a, arr, jd_type(p, a));
+        }
+        if ((*p).i == before) {
+            (*p).i += 1;
+        }
+        skip_trivia(p);
+        if (is_tok(p, "comma")) {
+            (*p).i += 1;
+            continue;
+        }
+    }
+    return arr;
+}
+
+/// `a.b.c`（模块限定名）——拼进 arena 缓冲，返回 `J_STR`。
+fn jd_dotted(p: *mut P, a: *mut JArena) -> usize {
+    let start = (*a).nb;
+    var guard: usize = 0;
+    while (not is_eof(p) and guard < 4096) {
+        guard += 1;
+        let t = tag_at(p, 0);
+        if (t == selflex.tag_id("ident")) {
+            jbuf_push_str(a, text_at(p, 0));
+            (*p).i += 1;
+            continue;
+        }
+        if (t == selflex.tag_id("dot") and at_k(p, 1, "ident")) {
+            jbuf_push(a, 46);
+            (*p).i += 1;
+            continue;
+        }
+        break;
+    }
+    return jstr(a, jbuf_take(a, start));
+}
+
+/// 类型：`ast.TypeRef` 的 15 个 tag。类型出现在"换行是 trivia"的位置
+/// （参数表/字段/泛型实参），所以这里跳过**换行**——参考实现的 `nl_trivia` 同样如此。
+fn jd_type(p: *mut P, a: *mut JArena) -> usize {
+    skip_trivia(p);
+    let t = tag_at(p, 0);
+    if (t == selflex.tag_id("l_bracket")) {
+        (*p).i += 1;
+        skip_trivia(p);
+        if (is_tok(p, "star")) {
+            (*p).i += 1;
+            if (is_tok(p, "r_bracket")) {
+                (*p).i += 1;
+            }
+            return jd_unary_type(a, "many_ptr", "elem", jd_type(p, a));
+        }
+        if (is_tok(p, "int_lit")) {
+            let len = jd_uint_text(text_at(p, 0));
+            (*p).i += 1;
+            if (is_tok(p, "r_bracket")) {
+                (*p).i += 1;
+            }
+            let elem = jd_type(p, a);
+            let o = jobj_new(a);
+            jadd_kv(a, o, "t", jstr(a, "array"));
+            jadd_kv(a, o, "len", jint(a, len));
+            jadd_kv(a, o, "elem", elem);
+            return o;
+        }
+        if (is_tok(p, "r_bracket")) {
+            (*p).i += 1;
+            return jd_unary_type(a, "slice", "elem", jd_type(p, a));
+        }
+        if (is_tok(p, "ident")) {
+            let w = text_at(p, 0);
+            var inferred = false;
+            if (@len(w) == 1 and w[0] == 95) {
+                inferred = true;
+            }
+            (*p).i += 1;
+            if (is_tok(p, "r_bracket")) {
+                (*p).i += 1;
+            }
+            if (inferred) {
+                return jd_unary_type(a, "inferred_array", "elem", jd_type(p, a));
+            }
+            let elem = jd_type(p, a);
+            let o = jobj_new(a);
+            jadd_kv(a, o, "t", jstr(a, "array_param"));
+            jadd_kv(a, o, "name", jstr(a, w));
+            jadd_kv(a, o, "elem", elem);
+            return o;
+        }
+        // 兜底：无法识别的 `[...]`，按 slice 处理并继续推进
+        (*p).i += 1;
+        return jd_unary_type(a, "slice", "elem", jd_type(p, a));
+    }
+    if (t == selflex.tag_id("question")) {
+        (*p).i += 1;
+        return jd_unary_type(a, "optional", "elem", jd_type(p, a));
+    }
+    if (t == selflex.tag_id("bang")) {
+        (*p).i += 1;
+        return jd_unary_type(a, "error_union", "elem", jd_type(p, a));
+    }
+    if (t == selflex.tag_id("amp") or t == selflex.tag_id("star")) {
+        let is_ptr = t == selflex.tag_id("amp");
+        (*p).i += 1;
+        skip_trivia(p);
+        var is_mut = false;
+        if (is_tok(p, "kw_mut")) {
+            is_mut = true;
+            (*p).i += 1;
+        }
+        let child = jd_type(p, a);
+        let o = jobj_new(a);
+        if (is_ptr) {
+            jadd_kv(a, o, "t", jstr(a, "ptr"));
+        } else {
+            jadd_kv(a, o, "t", jstr(a, "raw_ptr"));
+        }
+        jadd_kv(a, o, "mut", jbool(a, is_mut));
+        jadd_kv(a, o, "child", child);
+        return o;
+    }
+    if (t == selflex.tag_id("kw_fn")) {
+        (*p).i += 1;
+        skip_trivia(p);
+        let params = jarr_new(a);
+        if (is_tok(p, "l_paren")) {
+            (*p).i += 1;
+            while (not is_eof(p)) {
+                skip_trivia(p);
+                if (is_tok(p, "r_paren")) {
+                    (*p).i += 1;
+                    break;
+                }
+                let before = (*p).i;
+                jarr_add(a, params, jd_type(p, a));
+                if ((*p).i == before) {
+                    (*p).i += 1;
+                }
+                skip_trivia(p);
+                if (is_tok(p, "comma")) {
+                    (*p).i += 1;
+                    continue;
+                }
+                if (is_tok(p, "r_paren")) {
+                    (*p).i += 1;
+                    break;
+                }
+                break;
+            }
+        }
+        var ret = jnull(a);
+        skip_trivia(p);
+        if (is_tok(p, "arrow")) {
+            (*p).i += 1;
+            ret = jd_type(p, a);
+        }
+        let o = jobj_new(a);
+        jadd_kv(a, o, "t", jstr(a, "func"));
+        jadd_kv(a, o, "params", params);
+        jadd_kv(a, o, "ret", ret);
+        return o;
+    }
+    if (t == selflex.tag_id("kw_shared")) {
+        let nxt = tag_at(p, 1);
+        if (nxt == selflex.tag_id("ident") or nxt == selflex.tag_id("kw_self_type") or nxt ==
+            selflex.tag_id("kw_dyn")) {
+            (*p).i += 1;
+            let child = jd_type(p, a);
+            jd_mark_shared(a, child);
+            return child;
+        }
+        (*p).i += 1;
+        return jd_named(a, "shared", false, jarr_new(a));
+    }
+    if (t == selflex.tag_id("kw_self_type")) {
+        (*p).i += 1;
+        return jd_named(a, "Self", false, jarr_new(a));
+    }
+    if (t == selflex.tag_id("kw_dyn")) {
+        // `dyn Shape` / `dyn Container<i32>`：名字带 `dyn ` 前缀、类型实参照带。
+        (*p).i += 1;
+        skip_trivia(p);
+        let start = (*a).nb;
+        jbuf_push_str(a, "dyn ");
+        if (is_tok(p, "ident")) {
+            jbuf_push_str(a, text_at(p, 0));
+            (*p).i += 1;
+            while (is_tok(p, "dot") and at_k(p, 1, "ident")) {
+                jbuf_push(a, 46);
+                (*p).i += 1;
+                jbuf_push_str(a, text_at(p, 0));
+                (*p).i += 1;
+            }
+        }
+        let name = jbuf_take(a, start);
+        var args = jarr_new(a);
+        skip_trivia(p);
+        if (is_tok(p, "lt")) {
+            args = jd_type_args(p, a);
+        }
+        let o = jobj_new(a);
+        jadd_kv(a, o, "t", jstr(a, "named"));
+        jadd_kv(a, o, "name", jstr(a, name));
+        jadd_kv(a, o, "shared", jbool(a, false));
+        jadd_kv(a, o, "args", args);
+        return o;
+    }
+    if (t == selflex.tag_id("ident")) {
+        let name = jd_dotted(p, a);
+        skip_trivia(p);
+        if (is_tok(p, "bang")) {
+            // `Set!T`：具体错误集并（RFC-0002）
+            (*p).i += 1;
+            let payload = jd_type(p, a);
+            let o = jobj_new(a);
+            jadd_kv(a, o, "t", jstr(a, "error_set"));
+            jadd_kv(a, o, "set", name);
+            jadd_kv(a, o, "payload", payload);
+            return o;
+        }
+        var args = jarr_new(a);
+        if (is_tok(p, "lt")) {
+            args = jd_type_args(p, a);
+        }
+        let o = jobj_new(a);
+        jadd_kv(a, o, "t", jstr(a, "named"));
+        jadd_kv(a, o, "name", name);
+        jadd_kv(a, o, "shared", jbool(a, false));
+        jadd_kv(a, o, "args", args);
+        return o;
+    }
+    // 兜底：不是一个类型的起点。消费一个 token（保证外层推进），写一个空 named。
+    if (not is_eof(p)) {
+        (*p).i += 1;
+    }
+    return jd_named(a, "", false, jarr_new(a));
+}
+
+// ---------------------------------------------------------------------------
+// 泛型参数表 / 形参表 / 函数声明
+// ---------------------------------------------------------------------------
+
+fn jd_generics(p: *mut P, a: *mut JArena) -> usize {
+    let arr = jarr_new(a);
+    if (not is_tok(p, "lt")) {
+        return arr;
+    }
+    (*p).i += 1;
+    while (not is_eof(p)) {
+        skip_trivia(p);
+        if (is_tok(p, "gt")) {
+            (*p).i += 1;
+            return arr;
+        }
+        if (is_tok(p, "gt_gt")) {
+            var tk = *(((*p).toks + (*p).i));
+            tk.tag = selflex.tag_id("gt");
+            * (((*p).toks + (*p).i)) = tk;
+            return arr;
+        }
+        let before = (*p).i;
+        var is_comptime = false;
+        if (is_tok(p, "kw_comptime")) {
+            is_comptime = true;
+            (*p).i += 1;
+            skip_trivia(p);
+        }
+        var name: str = "";
+        if (is_tok(p, "ident")) {
+            name = text_at(p, 0);
+            (*p).i += 1;
+        }
+        let constraints = jarr_new(a);
+        skip_trivia(p);
+        if (is_tok(p, "colon")) {
+            (*p).i += 1;
+            skip_trivia(p);
+            while (is_tok(p, "ident")) {
+                jarr_add(a, constraints, jstr(a, text_at(p, 0)));
+                (*p).i += 1;
+                skip_trivia(p);
+                if (is_tok(p, "plus")) {
+                    (*p).i += 1;
+                    skip_trivia(p);
+                    continue;
+                }
+                break;
+            }
+        }
+        let o = jobj_new(a);
+        jadd_kv(a, o, "name", jstr(a, name));
+        jadd_kv(a, o, "comptime", jbool(a, is_comptime));
+        jadd_kv(a, o, "constraints", constraints);
+        jarr_add(a, arr, o);
+        if ((*p).i == before) {
+            (*p).i += 1;
+        }
+        skip_trivia(p);
+        if (is_tok(p, "comma")) {
+            (*p).i += 1;
+            continue;
+        }
+    }
+    return arr;
+}
+
+fn jd_params(p: *mut P, a: *mut JArena) -> usize {
+    let arr = jarr_new(a);
+    if (not is_tok(p, "l_paren")) {
+        return arr;
+    }
+    (*p).i += 1;
+    while (not is_eof(p)) {
+        skip_trivia(p);
+        if (is_tok(p, "r_paren")) {
+            (*p).i += 1;
+            return arr;
+        }
+        let before = (*p).i;
+        var is_mut = false;
+        if (is_tok(p, "kw_mut")) {
+            is_mut = true;
+            (*p).i += 1;
+            skip_trivia(p);
+        }
+        var is_self = false;
+        var name: str = "";
+        if (is_tok(p, "kw_self")) {
+            is_self = true;
+            name = "self";
+            (*p).i += 1;
+        } else if (is_tok(p, "ident")) {
+            name = text_at(p, 0);
+            (*p).i += 1;
+        }
+        skip_trivia(p);
+        var ty = jnull(a);
+        if (is_tok(p, "colon")) {
+            (*p).i += 1;
+            ty = jd_type(p, a);
+        }
+        let o = jobj_new(a);
+        jadd_kv(a, o, "name", jstr(a, name));
+        jadd_kv(a, o, "ty", ty);
+        jadd_kv(a, o, "mut", jbool(a, is_mut));
+        jadd_kv(a, o, "self", jbool(a, is_self));
+        jarr_add(a, arr, o);
+        if ((*p).i == before) {
+            (*p).i += 1;
+        }
+        skip_trivia(p);
+        if (is_tok(p, "comma")) {
+            (*p).i += 1;
+            continue;
+        }
+        if (is_tok(p, "r_paren")) {
+            (*p).i += 1;
+            return arr;
+        }
+        // 不是 `,` 也不是 `)`：交给外层（不猜）
+        return arr;
+    }
+    return arr;
+}
+
+/// 当前 token 是 `kw_fn`。函数体（`{...}`）直接跳过：`body` 不在声明级切片里。
+fn jd_fn(p: *mut P, a: *mut JArena, is_pub: bool, is_extern: bool, attrs: usize) -> usize {
+    (*p).i += 1;
+    skip_trivia(p);
+    var name: str = "";
+    if (is_tok(p, "ident")) {
+        name = text_at(p, 0);
+        (*p).i += 1;
+    }
+    skip_trivia(p);
+    let generics = jd_generics(p, a);
+    skip_trivia(p);
+    let params = jd_params(p, a);
+    skip_trivia(p);
+    var ret = jnull(a);
+    if (is_tok(p, "arrow")) {
+        (*p).i += 1;
+        ret = jd_type(p, a);
+    }
+    let o = jobj_new(a);
+    jadd_kv(a, o, "k", jstr(a, "fn"));
+    jadd_kv(a, o, "name", jstr(a, name));
+    jadd_kv(a, o, "vis", jd_vis(a, is_pub));
+    jadd_kv(a, o, "extern", jbool(a, is_extern));
+    jadd_kv(a, o, "attrs", attrs);
+    jadd_kv(a, o, "generics", generics);
+    jadd_kv(a, o, "params", params);
+    jadd_kv(a, o, "ret", ret);
+    skip_trivia(p);
+    if (is_tok(p, "l_brace")) {
+        skip_balanced(p);
+    }
+    return o;
+}
+
+// ---------------------------------------------------------------------------
+// 其它 item
+// ---------------------------------------------------------------------------
+
+/// `{ method* }`（interface / impl）——方法体内含函数体，交给 `jd_fn` 跳过。
+fn jd_method_block(p: *mut P, a: *mut JArena, force_pub: bool) -> usize {
+    let methods = jarr_new(a);
+    if (not is_tok(p, "l_brace")) {
+        return methods;
+    }
+    (*p).i += 1;
+    while (not is_eof(p)) {
+        skip_trivia(p);
+        if (is_tok(p, "r_brace")) {
+            (*p).i += 1;
+            return methods;
+        }
+        if (is_tok(p, "semicolon") or is_tok(p, "comma")) {
+            (*p).i += 1;
+            continue;
+        }
+        let before = (*p).i;
+        var member_pub = force_pub;
+        if (is_tok(p, "kw_pub")) {
+            member_pub = true;
+            (*p).i += 1;
+            skip_trivia(p);
+        }
+        if (is_tok(p, "kw_fn")) {
+            jarr_add(a, methods, jd_fn(p, a, member_pub, false, jarr_new(a)));
+        }
+        if ((*p).i == before) {
+            (*p).i += 1;
+        }
+    }
+    return methods;
+}
+
+fn jd_struct(p: *mut P, a: *mut JArena, is_pub: bool, is_shared: bool) -> usize {
+    let kind_id = tag_at(p, 0);
+    var kind_name = "struct";
+    if (kind_id == selflex.tag_id("kw_class")) {
+        kind_name = "class";
+    }
+    (*p).i += 1;
+    skip_trivia(p);
+    var name: str = "";
+    if (is_tok(p, "ident")) {
+        name = text_at(p, 0);
+        (*p).i += 1;
+    }
+    skip_trivia(p);
+    let generics = jd_generics(p, a);
+    let fields = jarr_new(a);
+    let methods = jarr_new(a);
+    skip_trivia(p);
+    if (is_tok(p, "l_brace")) {
+        (*p).i += 1;
+        while (not is_eof(p)) {
+            skip_trivia(p);
+            if (is_tok(p, "r_brace")) {
+                (*p).i += 1;
+                break;
+            }
+            if (is_tok(p, "semicolon") or is_tok(p, "comma")) {
+                (*p).i += 1;
+                continue;
+            }
+            let before = (*p).i;
+            var member_pub = false;
+            if (is_tok(p, "kw_pub")) {
+                member_pub = true;
+                (*p).i += 1;
+                skip_trivia(p);
+            }
+            if (is_tok(p, "kw_fn")) {
+                jarr_add(a, methods, jd_fn(p, a, member_pub, false, jarr_new(a)));
+            } else if (is_tok(p, "ident")) {
+                let fname = text_at(p, 0);
+                (*p).i += 1;
+                skip_trivia(p);
+                var ty = jnull(a);
+                if (is_tok(p, "colon")) {
+                    (*p).i += 1;
+                    ty = jd_type(p, a);
+                }
+                let fo = jobj_new(a);
+                jadd_kv(a, fo, "name", jstr(a, fname));
+                jadd_kv(a, fo, "ty", ty);
+                jadd_kv(a, fo, "vis", jd_vis(a, member_pub));
+                jarr_add(a, fields, fo);
+            }
+            if ((*p).i == before) {
+                (*p).i += 1;
+            }
+        }
+    }
+    let o = jobj_new(a);
+    jadd_kv(a, o, "k", jstr(a, kind_name));
+    jadd_kv(a, o, "name", jstr(a, name));
+    jadd_kv(a, o, "vis", jd_vis(a, is_pub));
+    jadd_kv(a, o, "shared", jbool(a, is_shared));
+    jadd_kv(a, o, "generics", generics);
+    jadd_kv(a, o, "fields", fields);
+    jadd_kv(a, o, "methods", methods);
+    return o;
+}
+
+fn jd_enum(p: *mut P, a: *mut JArena, is_pub: bool) -> usize {
+    (*p).i += 1;
+    skip_trivia(p);
+    var name: str = "";
+    if (is_tok(p, "ident")) {
+        name = text_at(p, 0);
+        (*p).i += 1;
+    }
+    skip_trivia(p);
+    let generics = jd_generics(p, a);
+    let variants = jarr_new(a);
+    skip_trivia(p);
+    if (is_tok(p, "l_brace")) {
+        (*p).i += 1;
+        while (not is_eof(p)) {
+            skip_trivia(p);
+            if (is_tok(p, "r_brace")) {
+                (*p).i += 1;
+                break;
+            }
+            if (is_tok(p, "comma") or is_tok(p, "semicolon")) {
+                (*p).i += 1;
+                continue;
+            }
+            if (not is_tok(p, "ident")) {
+                (*p).i += 1;
+                continue;
+            }
+            let vname = text_at(p, 0);
+            (*p).i += 1;
+            var payload = jnull(a);
+            skip_inline(p);
+            if (is_tok(p, "l_paren")) {
+                (*p).i += 1;
+                payload = jd_type(p, a);
+                skip_inline(p);
+                if (is_tok(p, "r_paren")) {
+                    (*p).i += 1;
+                }
+            }
+            let vo = jobj_new(a);
+            jadd_kv(a, vo, "name", jstr(a, vname));
+            jadd_kv(a, vo, "payload", payload);
+            jarr_add(a, variants, vo);
+        }
+    }
+    let o = jobj_new(a);
+    jadd_kv(a, o, "k", jstr(a, "enum"));
+    jadd_kv(a, o, "name", jstr(a, name));
+    jadd_kv(a, o, "vis", jd_vis(a, is_pub));
+    jadd_kv(a, o, "generics", generics);
+    jadd_kv(a, o, "variants", variants);
+    return o;
+}
+
+fn jd_interface(p: *mut P, a: *mut JArena, is_pub: bool) -> usize {
+    (*p).i += 1;
+    skip_trivia(p);
+    var name: str = "";
+    if (is_tok(p, "ident")) {
+        name = text_at(p, 0);
+        (*p).i += 1;
+    }
+    skip_trivia(p);
+    let generics = jd_generics(p, a);
+    skip_trivia(p);
+    let methods = jd_method_block(p, a, true);
+    let o = jobj_new(a);
+    jadd_kv(a, o, "k", jstr(a, "interface"));
+    jadd_kv(a, o, "name", jstr(a, name));
+    jadd_kv(a, o, "vis", jd_vis(a, is_pub));
+    jadd_kv(a, o, "generics", generics);
+    jadd_kv(a, o, "methods", methods);
+    return o;
+}
+
+fn jd_impl(p: *mut P, a: *mut JArena) -> usize {
+    (*p).i += 1;
+    skip_trivia(p);
+    var iface: str = "";
+    if (is_tok(p, "ident")) {
+        iface = text_at(p, 0);
+        (*p).i += 1;
+    }
+    skip_inline(p);
+    var iface_args = jarr_new(a);
+    if (is_tok(p, "lt")) {
+        iface_args = jd_type_args(p, a);
+    }
+    skip_trivia(p);
+    if (is_tok(p, "kw_for")) {
+        (*p).i += 1;
+    }
+    skip_trivia(p);
+    var target: str = "";
+    if (is_tok(p, "ident")) {
+        target = text_at(p, 0);
+        (*p).i += 1;
+    }
+    skip_inline(p);
+    var target_args = jarr_new(a);
+    if (is_tok(p, "lt")) {
+        target_args = jd_type_args(p, a);
+    }
+    skip_trivia(p);
+    let methods = jd_method_block(p, a, true);
+    let o = jobj_new(a);
+    jadd_kv(a, o, "k", jstr(a, "impl"));
+    jadd_kv(a, o, "interface", jstr(a, iface));
+    jadd_kv(a, o, "iface_args", iface_args);
+    jadd_kv(a, o, "target", jstr(a, target));
+    jadd_kv(a, o, "target_args", target_args);
+    jadd_kv(a, o, "methods", methods);
+    return o;
+}
+
+/// 跳到 `;`（深度 0）或未配对 `}`：`const` 的初值/未知声明体。
+fn jd_skip_value(p: *mut P) -> void {
+    var depth: usize = 0;
+    while (not is_eof(p)) {
+        let t = tag_at(p, 0);
+        if (t == selflex.tag_id("l_paren") or t == selflex.tag_id("l_bracket") or t == selflex.
+            tag_id("l_brace")) {
+            depth += 1;
+            (*p).i += 1;
+            continue;
+        }
+        if (t == selflex.tag_id("r_paren") or t == selflex.tag_id("r_bracket") or t == selflex.
+            tag_id("r_brace")) {
+            if (depth == 0) {
+                return;
+            }
+            depth -= 1;
+            (*p).i += 1;
+            continue;
+        }
+        if (t == selflex.tag_id("semicolon") and depth == 0) {
+            (*p).i += 1;
+            return;
+        }
+        (*p).i += 1;
+    }
+}
+
+fn jd_const(p: *mut P, a: *mut JArena, is_pub: bool) -> usize {
+    (*p).i += 1;
+    skip_trivia(p);
+    var name: str = "";
+    if (is_tok(p, "ident")) {
+        name = text_at(p, 0);
+        (*p).i += 1;
+    }
+    skip_trivia(p);
+    var ty = jnull(a);
+    if (is_tok(p, "colon")) {
+        (*p).i += 1;
+        ty = jd_type(p, a);
+    }
+    jd_skip_value(p);
+    let o = jobj_new(a);
+    jadd_kv(a, o, "k", jstr(a, "const"));
+    jadd_kv(a, o, "name", jstr(a, name));
+    jadd_kv(a, o, "vis", jd_vis(a, is_pub));
+    jadd_kv(a, o, "ty", ty);
+    return o;
+}
+
+/// `error Name { v1, v2: i32 }`（`error` 是上下文关键字，不是 token）。
+fn jd_is_errset_head(p: *mut P) -> bool {
+    if (not is_tok(p, "ident")) {
+        return false;
+    }
+    if (not text.eql(text_at(p, 0), "error")) {
+        return false;
+    }
+    var n: usize = 1;
+    while (at_k(p, n, "newline")) {
+        n += 1;
+    }
+    if (not at_k(p, n, "ident")) {
+        return false;
+    }
+    n += 1;
+    while (at_k(p, n, "newline")) {
+        n += 1;
+    }
+    return at_k(p, n, "l_brace");
+}
+
+fn jd_errset(p: *mut P, a: *mut JArena, is_pub: bool) -> usize {
+    (*p).i += 1;
+    skip_trivia(p);
+    var name: str = "";
+    if (is_tok(p, "ident")) {
+        name = text_at(p, 0);
+        (*p).i += 1;
+    }
+    let variants = jarr_new(a);
+    skip_trivia(p);
+    if (is_tok(p, "l_brace")) {
+        (*p).i += 1;
+        while (not is_eof(p)) {
+            skip_trivia(p);
+            if (is_tok(p, "r_brace")) {
+                (*p).i += 1;
+                break;
+            }
+            if (is_tok(p, "comma") or is_tok(p, "semicolon")) {
+                (*p).i += 1;
+                continue;
+            }
+            if (not is_tok(p, "ident")) {
+                (*p).i += 1;
+                continue;
+            }
+            let vname = text_at(p, 0);
+            (*p).i += 1;
+            var payload = jnull(a);
+            skip_inline(p);
+            if (is_tok(p, "colon")) {
+                (*p).i += 1;
+                payload = jd_type(p, a);
+            }
+            let vo = jobj_new(a);
+            jadd_kv(a, vo, "name", jstr(a, vname));
+            jadd_kv(a, vo, "payload", payload);
+            jarr_add(a, variants, vo);
+        }
+    }
+    let o = jobj_new(a);
+    jadd_kv(a, o, "k", jstr(a, "error_set"));
+    jadd_kv(a, o, "name", jstr(a, name));
+    jadd_kv(a, o, "vis", jd_vis(a, is_pub));
+    jadd_kv(a, o, "variants", variants);
+    return o;
+}
+
+/// `#[test]` -> `["test"]`（属性参数一律忽略，与参考实现一致）。
+fn jd_attrs(p: *mut P, a: *mut JArena) -> usize {
+    let arr = jarr_new(a);
+    while (not is_eof(p)) {
+        skip_trivia(p);
+        if (not is_tok(p, "hash")) {
+            return arr;
+        }
+        if (not at_k(p, 1, "l_bracket")) {
+            return arr;
+        }
+        (*p).i += 2;
+        skip_trivia(p);
+        let t = tag_at(p, 0);
+        if (t == selflex.tag_id("ident") or is_keyword_id(t)) {
+            jarr_add(a, arr, jstr(a, text_at(p, 0)));
+            (*p).i += 1;
+        }
+        var depth: usize = 1;
+        while (not is_eof(p) and depth > 0) {
+            let tt = tag_at(p, 0);
+            if (tt == selflex.tag_id("l_bracket")) {
+                depth += 1;
+            } else if (tt == selflex.tag_id("r_bracket")) {
+                depth -= 1;
+            }
+            (*p).i += 1;
+        }
+    }
+    return arr;
+}
+
+/// `#[...]` 的名字可以是关键字（参考实现用 `t.tag.isKeyword()`）。
+fn is_keyword_id(t: usize) -> bool {
+    return t >= 5 and t < 50;
+}
+
+// ---------------------------------------------------------------------------
+// 打印（唯一的排版规则：深度 <= 2 写一行）
+// ---------------------------------------------------------------------------
+
+fn jd_put_byte(b: u8) -> void {
+    var tmp: [1]u8 = [1]u8{ 0 };
+    tmp[0] = b;
+    let base = (&mut tmp[0]) as *mut u8;
+    io.print(selflex.substr_ptr(base, 0, 1));
+}
+
+fn jd_hexch(v: u8) -> u8 {
+    let digits = "0123456789abcdef";
+    return digits[v as usize];
+}
+
+fn jd_print_str(s: str) -> void {
+    io.print("\"");
+    var i: usize = 0;
+    var run: usize = 0;
+    while (i < @len(s)) {
+        let c = s[i];
+        if (c == 34 or c == 92 or c < 32 or c > 126) {
+            if (i > run) {
+                io.print(s[run..i]);
+            }
+            if (c == 34) {
+                io.print("\\\"");
+            } else if (c == 92) {
+                io.print("\\\\");
+            } else {
+                io.print("\\u00");
+                jd_put_byte(jd_hexch(c / 16));
+                jd_put_byte(jd_hexch(c % 16));
+            }
+            run = i + 1;
+        }
+        i += 1;
+    }
+    if (@len(s) > run) {
+        io.print(s[run..@len(s)]);
+    }
+    io.print("\"");
+}
+
+fn jd_indent(depth: usize) -> void {
+    var i: usize = 0;
+    while (i < depth) {
+        io.print("  ");
+        i += 1;
+    }
+}
+
+/// 深度是否超过 `limit`（空容器与标量都是 0，容器是 1 + 最深成员）。
+fn jd_deeper(a: *mut JArena, idx: usize, limit: usize) -> bool {
+    let nd = jget(a, idx);
+    if (nd.kind != J_OBJ and nd.kind != J_ARR) {
+        return false;
+    }
+    if (nd.head == 0) {
+        return false;
+    }
+    if (limit == 0) {
+        return true;
+    }
+    var c = nd.head;
+    while (c != 0) {
+        let ch = jget(a, c);
+        var v = c;
+        if (nd.kind == J_OBJ) {
+            v = ch.ival;
+        }
+        if (jd_deeper(a, v, limit - 1)) {
+            return true;
+        }
+        c = ch.next;
+    }
+    return false;
+}
+
+fn jd_flat(a: *mut JArena, idx: usize) -> bool {
+    return not jd_deeper(a, idx, 2);
+}
+
+fn jd_print(a: *mut JArena, idx: usize, depth: usize) -> void {
+    let nd = jget(a, idx);
+    if (nd.kind == J_STR) {
+        jd_print_str(nd.s);
+        return;
+    }
+    if (nd.kind == J_INT) {
+        io.print_uint(nd.ival as u64);
+        return;
+    }
+    if (nd.kind == J_BOOL) {
+        if (nd.ival != 0) {
+            io.print("true");
+        } else {
+            io.print("false");
+        }
+        return;
+    }
+    if (nd.kind != J_OBJ and nd.kind != J_ARR) {
+        io.print("null");
+        return;
+    }
+    let is_obj = nd.kind == J_OBJ;
+    if (nd.head == 0) {
+        if (is_obj) {
+            io.print("{}");
+        } else {
+            io.print("[]");
+        }
+        return;
+    }
+    if (jd_flat(a, idx)) {
+        if (is_obj) {
+            io.print("{");
+        } else {
+            io.print("[");
+        }
+        var c = nd.head;
+        var first = true;
+        while (c != 0) {
+            var v = c;
+            if (is_obj) {
+                let m = jget(a, c);
+                if (not first) {
+                    io.print(", ");
+                }
+                jd_print_str(m.s);
+                io.print(": ");
+                v = m.ival;
+            } else if (not first) {
+                io.print(", ");
+            }
+            first = false;
+            jd_print(a, v, depth);
+            let cur = jget(a, c);
+            c = cur.next;
+        }
+        if (is_obj) {
+            io.print("}");
+        } else {
+            io.print("]");
+        }
+        return;
+    }
+    if (is_obj) {
+        io.print("{\n");
+    } else {
+        io.print("[\n");
+    }
+    var c2 = nd.head;
+    while (c2 != 0) {
+        jd_indent(depth + 1);
+        var v2 = c2;
+        if (is_obj) {
+            let m2 = jget(a, c2);
+            jd_print_str(m2.s);
+            io.print(": ");
+            v2 = m2.ival;
+        }
+        jd_print(a, v2, depth + 1);
+        let cur2 = jget(a, c2);
+        c2 = cur2.next;
+        if (c2 != 0) {
+            io.print(",");
+        }
+        io.newline();
+    }
+    jd_indent(depth);
+    if (is_obj) {
+        io.print("}");
+    } else {
+        io.print("]");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 驱动：一份文件 -> 一份 `{"schema","subset","files":[<file>]}` 文档
+// ---------------------------------------------------------------------------
+
+/// 解析并打印**声明级** JSON。返回 0（成功）或负的错误数。
+pub fn json_decls(alloc_size: usize, src: str, path: str) -> i32 {
+    var toks_raw = @alloc(alloc_size * 32) catch |e| {
+        return -1;
+    };
+    var toks: *mut selflex.Tok = toks_raw as *mut selflex.Tok;
+    var errs: usize = 0;
+    let n = selflex.lex_into(src, toks, alloc_size, &mut errs);
+    var nodes_raw = @alloc(MAX_JN * 64) catch |e| {
+        @free(toks_raw, alloc_size * 32);
+        return -1;
+    };
+    var buf_raw = @alloc(J_BUFCAP) catch |e| {
+        @free(nodes_raw, MAX_JN * 64);
+        @free(toks_raw, alloc_size * 32);
+        return -1;
+    };
+    // `nn` 从 1 开始：0 号槽是"空"哨兵（任何索引 0 都当 `null`）
+    var a0 = JArena {
+        nodes: nodes_raw as *mut JNode,
+        nn: 1,
+        buf: buf_raw as *mut u8,
+        nb: 0
+    };
+    let a = &mut a0;
+    var p0 = P { src: src, path: path, toks: toks, n: n, i: 0, no_lit: false };
+    let p = &mut p0;
+
+    // 文件属性 `#![unsafe]`：只有**含 `unsafe`** 才置位（参考实现逐 token 判断）。
+    var is_unsafe = false;
+    skip_trivia(p);
+    while (is_tok(p, "hash")) {
+        if (not at_k(p, 1, "bang")) {
+            break;
+        }
+        if (not at_k(p, 2, "l_bracket")) {
+            break;
+        }
+        var depth: usize = 0;
+        while (not is_eof(p)) {
+            let tt = tag_at(p, 0);
+            if (tt == selflex.tag_id("l_bracket")) {
+                depth += 1;
+                (*p).i += 1;
+                continue;
+            }
+            if (tt == selflex.tag_id("r_bracket")) {
+                depth -= 1;
+                (*p).i += 1;
+                if (depth == 0) {
+                    break;
+                }
+                continue;
+            }
+            if (tt == selflex.tag_id("kw_unsafe")) {
+                is_unsafe = true;
+            } else if (tt == selflex.tag_id("ident") and text.eql(text_at(p, 0), "unsafe")) {
+                is_unsafe = true;
+            }
+            (*p).i += 1;
+        }
+        skip_trivia(p);
+    }
+
+    var mod_name = jstr(a, "");
+    let imports = jarr_new(a);
+    let items = jarr_new(a);
+    while (not is_eof(p)) {
+        skip_trivia(p);
+        if (is_eof(p)) {
+            break;
+        }
+        let attrs = jd_attrs(p, a);
+        skip_trivia(p);
+        if (is_eof(p)) {
+            break;
+        }
+        let t = tag_at(p, 0);
+        if (t == selflex.tag_id("kw_module")) {
+            (*p).i += 1;
+            skip_trivia(p);
+            mod_name = jd_dotted(p, a);
+            skip_inline(p);
+            if (is_tok(p, "semicolon")) {
+                (*p).i += 1;
+            }
+            continue;
+        }
+        if (t == selflex.tag_id("kw_import")) {
+            (*p).i += 1;
+            skip_trivia(p);
+            let m = jd_dotted(p, a);
+            skip_trivia(p);
+            var alias = jnull(a);
+            if (is_tok(p, "kw_as")) {
+                (*p).i += 1;
+                skip_trivia(p);
+                if (is_tok(p, "ident")) {
+                    alias = jstr(a, text_at(p, 0));
+                    (*p).i += 1;
+                }
+            }
+            let io_ = jobj_new(a);
+            jadd_kv(a, io_, "module", m);
+            jadd_kv(a, io_, "alias", alias);
+            jarr_add(a, imports, io_);
+            skip_inline(p);
+            if (is_tok(p, "semicolon")) {
+                (*p).i += 1;
+            }
+            continue;
+        }
+        var is_pub = false;
+        if (t == selflex.tag_id("kw_pub")) {
+            is_pub = true;
+            (*p).i += 1;
+            skip_trivia(p);
+        }
+        var is_extern = false;
+        if (is_tok(p, "kw_extern")) {
+            is_extern = true;
+            (*p).i += 1;
+            skip_trivia(p);
+        }
+        var is_shared = false;
+        if (is_tok(p, "kw_shared")) {
+            let nxt = tag_at(p, 1);
+            if (nxt == selflex.tag_id("kw_class") or nxt == selflex.tag_id("kw_struct")) {
+                is_shared = true;
+                (*p).i += 1;
+                skip_trivia(p);
+            }
+        }
+        if (is_eof(p)) {
+            break;
+        }
+        let before = (*p).i;
+        let t2 = tag_at(p, 0);
+        var item: usize = 0;
+        if (t2 == selflex.tag_id("kw_fn")) {
+            item = jd_fn(p, a, is_pub, is_extern, attrs);
+        } else if (t2 == selflex.tag_id("kw_struct") or t2 == selflex.tag_id("kw_class")) {
+            item = jd_struct(p, a, is_pub, is_shared);
+        } else if (t2 == selflex.tag_id("kw_enum")) {
+            item = jd_enum(p, a, is_pub);
+        } else if (t2 == selflex.tag_id("kw_interface")) {
+            item = jd_interface(p, a, is_pub);
+        } else if (t2 == selflex.tag_id("kw_impl")) {
+            item = jd_impl(p, a);
+        } else if (t2 == selflex.tag_id("kw_const")) {
+            // 注意：顶层 `var` **不是**合法 item（参考实现报 E0104 后跳过），所以这里
+            // 只认 `const`；`var` 交给下面的 `skip_item`，两边的 item 下标才对齐。
+            item = jd_const(p, a, is_pub);
+        } else if (jd_is_errset_head(p)) {
+            item = jd_errset(p, a, is_pub);
+        } else {
+            skip_item(p);
+        }
+        if (item != 0) {
+            jarr_add(a, items, item);
+        }
+        if ((*p).i == before) {
+            (*p).i += 1;
+        }
+        skip_trivia(p);
+        if (is_tok(p, "semicolon")) {
+            (*p).i += 1;
+        }
+    }
+
+    let file_obj = jobj_new(a);
+    jadd_kv(a, file_obj, "path", jstr(a, path));
+    jadd_kv(a, file_obj, "module", mod_name);
+    jadd_kv(a, file_obj, "unsafe", jbool(a, is_unsafe));
+    jadd_kv(a, file_obj, "imports", imports);
+    jadd_kv(a, file_obj, "items", items);
+    let files = jarr_new(a);
+    jarr_add(a, files, file_obj);
+    let root = jobj_new(a);
+    jadd_kv(a, root, "schema", jstr(a, "z-ast-json/1"));
+    jadd_kv(a, root, "subset", jstr(a, "decls"));
+    jadd_kv(a, root, "files", files);
+    jd_print(a, root, 0);
+    io.newline();
+
+    @free(buf_raw, J_BUFCAP);
+    @free(nodes_raw, MAX_JN * 64);
+    @free(toks_raw, alloc_size * 32);
+    return 0 - (errs as i32);
+}
