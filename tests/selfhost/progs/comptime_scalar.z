@@ -1,0 +1,39 @@
+module main;
+
+// 参考实现版：**comptime 块**（块尾表达式 / 引用外层 const / 循环 + 赋值 / 布尔），
+// 运行期只看到常量结果：1 + 6 + 25 + 10 + 7 = 49。
+const N: usize = 3;
+const M: usize = comptime {
+    N * 2
+};
+const FLAG: bool = comptime {
+    N > 0
+};
+const SQ: i32 = comptime {
+    let a = 3;
+    let b = 4;
+    a * a + b * b
+};
+const LOOP: i32 = comptime {
+    var i = 0;
+    var acc = 0;
+    while (i < 5) {
+        acc = acc + i;
+        i = i + 1;
+    }
+    acc
+};
+
+fn main() -> i32 {
+    var score: i32 = 0;
+    if (FLAG) {
+        score = score + 1;
+    }
+    score = score + (M as i32) + SQ;
+    score = score + LOOP;
+    let lit: i32 = comptime {
+        1 + 2 * 3
+    };
+    score = score + lit;
+    return score;
+}

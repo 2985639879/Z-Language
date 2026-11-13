@@ -1,0 +1,15 @@
+module main;
+
+// 参考实现版：**var 声明 + as 截断链**（i64 → u8 / u32 → i32 → u16 → u8）。
+// 70000 as u8 = 112；70000 as u16 = 4464；4464 - 4100 = 364 → -364 as u8 = 148 → 112 + 148 - 160 = 100。
+fn main() -> i32 {
+    var a: i64 = 70000;
+    var b: u8 = a as u8;
+    var c: u32 = a as u32;
+    var d: i32 = c as i32;
+    var e: u16 = d as u16;
+    var f: i32 = (e as i32) - 4100;
+    var g: i32 = 0 - f;
+    var h: i32 = g as u8 as i32;
+    return (b as i32) + h - 160;
+}

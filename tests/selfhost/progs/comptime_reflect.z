@@ -1,0 +1,55 @@
+module main;
+
+import std.io;
+
+// 参考实现版：**comptime 反射**。
+// 数值族（决定退出码）：Pair{Point{i32,i32}, i64} → @sizeOf 16 / @alignOf 8 / @fieldCount 2 /
+// @typeKind 5（struct）→ 16 + 8 + 2 + 5 = 31。
+// 字符串族（打印，stdout 逐字节比对）：@typeName(Point) = "Point"、@fieldName(Point,1) = "y"、
+// @variantName(Color,2) = "blue" → "Point y blue"。
+struct Point {
+    x: i32
+    y: i32
+}
+
+struct Pair {
+    a: Point
+    b: i64
+}
+
+enum Color {
+    red
+    green
+    blue
+}
+
+const SZ: usize = comptime {
+    @sizeOf(Pair)
+};
+const AL: usize = comptime {
+    @alignOf(Pair)
+};
+const FC: usize = comptime {
+    @fieldCount(Pair)
+};
+const TK: i32 = comptime {
+    @typeKind(Pair)
+};
+const TN: str = comptime {
+    @typeName(Point)
+};
+const F1: str = comptime {
+    @fieldName(Point, 1)
+};
+const V2: str = comptime {
+    @variantName(Color, 2)
+};
+
+fn main() -> i32 {
+    io.print(TN);
+    io.print(" ");
+    io.print(F1);
+    io.print(" ");
+    io.println(V2);
+    return (SZ as i32) + (AL as i32) + (FC as i32) + TK;
+}

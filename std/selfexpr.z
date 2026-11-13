@@ -23,9 +23,13 @@
 //!   错误通道 rdx 是 `(payload<<32)|tag`。拆车道时 payload 必须先 `movsxd rax,eax`
 //!   （i32 → 64 位精确值），pack 回去时先 `mov eax,eax`（只留低 32 位）—— 少了这一步，
 //!   负载荷的符号位会污染 tag。
-//! * 已知边界（如实，不是截断）：`u64`/`usize` 里 **≥ 2^63** 的值按有符号解释，所以
-//!   该区间的 `/` `%` `<` `>` 与 C 的无符号语义不同（后端不追踪表达式的有无符号性；
-//!   这与旧 32 位模型对 `u32` ≥ 2^31 的边界同构）。值域 = -2^63..2^63-1 精确。
+//! * **有符号性（`u64`/`usize` 的比较）**：后端不做类型推导，只按**文本判据**识别"这个
+//!   操作数的类型本身就是无符号 64 位"——`u64`/`usize` 形参、`: u64`/`: usize` 标注绑定的
+//!   `let`、字面量本身超 i64、尾随 `as u64`/`as usize`、以及声明类型是 `u64`/`usize` 的
+//!   结构体字段；命中就把 `<` `<=` `>` `>=` 换成无符号 `setcc`（`b/be/a/ae`），见
+//!   FE_CTX_U64W / fe_operand_is_wide。**仍按有符号比较**的形态（已知边界，如实）：复合
+//!   表达式的中间结果（`x as u64 + 1`、`xs[i]`、函数返回值）、`/` `%`（除模仍是 64 位
+//!   有符号 `idiv`）。值域 = -2^63..2^63-1 精确。
 //! ---------------------------------------------------------------------------
 
 import std.fs;
@@ -3329,6 +3333,16 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                     pos += 3;
                     ce_skip_ws(src, &mut pos);
                 }
+                // `?T` 形参：可空值的**两槽**布局只在本函数内成立（tag 槽 + payload 槽），
+                // 跨函数传需要一套新的实参 ABI。本切片不做 → 显式 E0901 点名（绝不静默
+                // 把 tag 当值传过去）。
+                if (ce_peek(src, pos) == 63) {
+                    fe_diag("selfexpr",
+                        "error[E0901]: 函数的形参类型是可空（`?T`）：--cc=self 的 `?T` 只在**本函数内**流转（两槽表示），跨函数传可空值需要另一套实参 ABI，本切片显式不支持",
+                        src, pos, 0, "");
+                    err = true;
+                    break;
+                }
                 // 切片形参 `[]T`：占两个寄存器（ptr, len）
                 if (ce_peek(src, pos) == 91) {
                     var rp = pos + 1;
@@ -3443,6 +3457,15 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
         * (ctx + FE_CTX_DEF_SAV) = usize_max();
         // 错误集形态每函数重置：默认"声明"（`Set!T`），`-> !T` 分支再置 1（见 FE_CTX_EINF）
         * (ctx + FE_CTX_EINF) = 0;
+        // `FE_CTX_U64W`（"该符号的值可能 ≥ 2^63 → 比较用无符号 setcc"）也是每函数重置的：
+        // 符号下标（形参 + let）在每个函数里都从 0 重新编号，而这张表**只置位不清零** ——
+        // 不清就会把上一个函数里某个宽值符号的标记静默继承到这一个函数的同下标符号上
+        // （有符号的负值被按无符号比：静默错值，正是这一轮要消灭的那类 bug）。
+        var uw: usize = 0;
+        while (uw < FE_MAX_SYMS) {
+            *(ctx + FE_CTX_U64W + uw) = 0;
+            uw += 1;
+        }
         if (kw_at(src, pos, "->") or ce_peek(src, pos) == 45) {
             if (ce_peek(src, pos) == 45) {
                 pos += 1;
@@ -3451,6 +3474,16 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 pos += 1;
             }
             ce_skip_ws(src, &mut pos);
+            if (ce_peek(src, pos) == 63) {
+                // `-> ?T`：可空值只在**本函数内**是两槽值，跨函数返回需要另一套返回 ABI
+                // （tag 通道除了 eax 的值、edx 的错误 tag 还有第三个通道）。本切片不做 →
+                // 显式 E0901 点名，绝不把 tag 或 payload 之一当返回值发出去。
+                fe_diag("selfexpr",
+                    "error[E0901]: 函数的返回类型是可空（`?T`）：--cc=self 的 `?T` 只在**本函数内**流转（两槽表示），跨函数返回可空值需要另一套返回 ABI，本切片显式不支持",
+                    src, pos, 0, "");
+                err = true;
+                break;
+            }
             if (ce_peek(src, pos) == 33) {
                 // `-> !T`：错误集是**推断**的（参考实现给未声明错误集的函数推断错误集）
                 fn_fall = true;
@@ -3801,6 +3834,15 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 * (ctx + FE_CTX_VBASE + pidx) = base;
                 // 64 位 spill：保留实参寄存器的高 32 位（枚举值按"打包字"跨函数传递）
                 c = cg_fslot(code, c, 0x48, 0x89, cg_arg_reg(preg), base);
+                // `u64` / `usize` 形参：形参的值本身就可能 ≥ 2^63（i64 装不下），比较必须按
+                // **无符号**做（`fn gt0(u: u64) -> bool { return u > 0; }` 对 u64 最大值要得
+                // true，见 FE_CTX_U64W）。标记在**序言**里按形参类型置位，于是它随实参一起
+                // 传进来 —— 上游是字面量、`as u64` 还是别的函数的返回值都不影响。
+                // 只认**标量**形参：切片 `[]u64` / 结构体的字段类型各自有自己的路径，且
+                // `[]u64` 的 sym_tyo 记的是**元素**类型（数组/切片声明不是 u64 单值）。
+                if (fe_ident_is(src, tyo2, tyl2, "u64") or fe_ident_is(src, tyo2, tyl2, "usize")) {
+                    *(ctx + FE_CTX_U64W + pidx) = 1;
+                }
             }
             preg += if (arrv == FE_VK_SLICE) {
                 2
@@ -4525,6 +4567,10 @@ const FE_VK_ENUMV: usize = 252;
 /// 槽布局与 FE_VK_ENUMV 相同（两槽），区别只在 `match e { .X … }` 的**模式名字空间**：
 /// 枚举值按 enum 池里的变体序号解析，错误值按 `error Set { … }` 登记的 tag 解析。
 const FE_VK_ERRV: usize = 251;
+/// VKIND 取值：**可空值** `?T`（tag 在 VBASE 槽 = 0 null / 1 some、payload 在 VBASE+1 槽）。
+/// 与 FE_VK_ENUMV 同一种"两槽"形态；只在**本函数**内流转（跨函数传 `?T` 显式拒绝），
+/// 所以 payload 是完整 64 位，不做打包字的 32 位截断。见 fe_text_find_opt / fe_optional_unwrap。
+const FE_VK_OPTL: usize = 250;
 /// 错误载荷通道（ABI 扩展，见 `fe_block` 里 `return error.X(载荷)` 处的大段注释）：
 /// 失败时 `rdx = (payload << 32) | tag` —— **低 32 位仍是原来的错误 tag**，
 /// 所以所有老代码（`test edx,edx` / `mov [rbp-slot],edx`）一字不改仍然正确；
@@ -6171,9 +6217,124 @@ fn fe_lit_is_wide(src: str, from: usize, to: usize) -> bool {
     return false; // 恰好 9223372036854775807：装得进 i64
 }
 
-/// 表达式片段 `src[from..to)`（去掉首尾空白后）**恰好是一个大于 i64 上界的十进制字面量**
-/// 吗？只有这一种形态会给符号打上 FE_CTX_U64W 标记（一眼可判，不需要数据流分析）。
-fn fe_span_is_bare_wide_lit(src: str, from: usize, to: usize) -> bool {
+/// 片段 `src[p..e)` 是否被一对**匹配的**外层括号完整包住（`(a) + b` 不是：括号在片段
+/// 中间就闭合了）。用于让 `(u as u64) > 0` 与 `u as u64 > 0` 走同一判据 —— 括号既不
+/// 改值也不改比较的符号性。
+fn fe_span_paren_wraps(src: str, p: usize, e: usize) -> bool {
+    if (e <= p + 1 or src[p] != 40) {
+        return false;
+    }
+    var i = p;
+    var d: usize = 0;
+    while (i < e) {
+        let ch = src[i];
+        if (ch == 34) {
+            // 字符串字面量整段跳过（里面的括号不计深度）
+            i += 1;
+            while (i < e and src[i] != 34) {
+                if (src[i] == 92) {
+                    i += 1;
+                }
+                i += 1;
+            }
+        } else if (ch == 40 or ch == 91 or ch == 123) {
+            d += 1;
+        } else if (ch == 41 or ch == 93 or ch == 125) {
+            if (d == 0) {
+                return false;
+            }
+            d -= 1;
+            if (d == 0) {
+                return i + 1 == e; // 外层括号恰好在片段末尾闭合
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// 片段 `src[p..e)` 的**尾部**是不是一个 `as T` 转换（`as` 之后恰好是目标类型标识符、
+/// 后面再没有别的记号 —— `x as u64 + 1` 的尾部是 `1`，不是转换）。返回：
+///   1 = 目标是 `u64`/`usize`（无符号 64 位：值按 u64 比较）
+///   2 = 有尾随 `as T`，但 T 不是 `u64`/`usize`（`as i64`/`as u32`…：有符号或窄值）
+///   0 = 没有尾随 `as`
+fn fe_span_tail_cast(src: str, p: usize, e: usize) -> usize {
+    var q = e;
+    while (q > p and (src[q - 1] == 32 or src[q - 1] == 9 or is_line_end(src[q - 1]))) {
+        q -= 1;
+    }
+    let te = q;
+    while (q > p and ((src[q - 1] >= 97 and src[q - 1] <= 122) or (src[q - 1] >= 65 and src[q -
+        1] <= 90) or (src[q - 1] >= 48 and src[q - 1] <= 57) or src[q - 1] == 95)) {
+        q -= 1;
+    }
+    let to2 = q;
+    if (te == to2) {
+        return 0;
+    }
+    var w = to2;
+    while (w > p and (src[w - 1] == 32 or src[w - 1] == 9 or is_line_end(src[w - 1]))) {
+        w -= 1;
+    }
+    if (w < p + 2 or src[w - 2] != 97 or src[w - 1] != 115) {
+        // 'a' 's'
+        return 0;
+    }
+    if (w >= p + 3 and ((src[w - 3] >= 97 and src[w - 3] <= 122) or (src[w - 3] >= 65 and src[w
+        - 3] <= 90) or (src[w - 3] >= 48 and src[w - 3] <= 57) or src[w - 3] == 95)) {
+        return 0; // `xas u64` 之类：`as` 不是独立关键字
+    }
+    if (fe_ident_is(src, to2, te - to2, "u64") or fe_ident_is(src, to2, te - to2, "usize")) {
+        return 1;
+    }
+    return 2;
+}
+
+/// `base.field`（`base` = `src[bo..ba)`，整段到 `fe` 结束）的**字段声明类型**是不是
+/// `u64`/`usize`。结构体字段与形参/`let` 一样，槽里存的是全 64 位值，所以字段类型一旦
+/// 是 u64，它的比较就必须按无符号做。基名必须解析到**已登记的结构体值**（标量/切片/
+/// 枚举值/`str` 都不是字段访问）；嵌套字段（`p.a.b`）、下标基（`xs[0].f`）和后面还有
+/// 运算符的形态一律不认 —— 保守回落到历史的有符号比较，不猜。
+fn fe_field_is_wide(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: *mut usize, bo:
+    usize, ba: usize, fe: usize) -> bool {
+    var p = ba;
+    while (p < fe and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    if (p >= fe or src[p] != 46) {
+        return false;
+    }
+    p += 1;
+    while (p < fe and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    let q = sx_scan_ident(src, p);
+    if (q == p or q != fe) {
+        return false; // `p.a.b` / `p.f + 1` / `xs[0].f`：不是"一个字段读完就结束"
+    }
+    let sym = fe_sym_find(so, sl, ns, src, bo, ba - bo);
+    if (sym == usize_max()) {
+        return false;
+    }
+    let vk = *(ctx + FE_CTX_VKIND + sym);
+    if (vk >= FE_MAX_STRUCTS) {
+        return false; // 标量（usize_max）/ 切片 / 枚举值 / str：不是结构体
+    }
+    let fi = fe_ctx_find_field(ctx, vk, src, p, q - p);
+    if (fi == usize_max()) {
+        return false;
+    }
+    let tyo = *(ctx + FE_CTX_FLD_TO + vk * FE_MAX_FIELDS + fi);
+    let tyl = *(ctx + FE_CTX_FLD_TL + vk * FE_MAX_FIELDS + fi);
+    return fe_ty_is_u64(src, tyo, tyo + tyl);
+}
+
+/// 一段**类型文本** `src[from..to)` 是不是就是裸类型名 `u64` / `usize`。
+/// 类型文本的两端都带空白（`ct_skip_ty` 以 `ce_skip_ws` 开头、结尾也吞空白；
+/// 结构体字段的类型片段起点在 `:` 之后），所以必须先 trim，再要求"扫完整个标识符
+/// 就结束" —— 于是 `?u64` / `[4]u64` / `u64!` 之类的复合类型一律不认（保守回落到
+/// 历史的有符号比较，不猜宽度）。
+fn fe_ty_is_u64(src: str, from: usize, to: usize) -> bool {
     var p = from;
     while (p < to and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
         p += 1;
@@ -6182,23 +6343,23 @@ fn fe_span_is_bare_wide_lit(src: str, from: usize, to: usize) -> bool {
     while (e > p and (src[e - 1] == 32 or src[e - 1] == 9 or is_line_end(src[e - 1]))) {
         e -= 1;
     }
-    if (p >= e or src[p] < 48 or src[p] > 57) {
+    let q = sx_scan_ident(src, p);
+    if (q == p or q != e) {
         return false;
     }
-    var q = p;
-    while (q < e and src[q] >= 48 and src[q] <= 57) {
-        q += 1;
-    }
-    if (q != e) {
-        return false; // 字面量之后还有别的记号（`5000000000 + 1` / `.0`）：不是裸字面量
-    }
-    return fe_lit_is_wide(src, p, q);
+    return fe_ident_is(src, p, q - p, "u64") or fe_ident_is(src, p, q - p, "usize");
 }
 
 /// 比较运算的一个操作数（片段 `src[from..to)`）是否**可能落在 u64 高半区**（≥ 2^63）。
-/// 认两种形态：裸十进制字面量本身超 i64（fe_lit_is_wide）、裸符号带 FE_CTX_U64W 标记。
-/// 其它形态（复合表达式、字段、下标、未知符号）一律按"不是"处理 —— 那与历史行为一致
-/// （有符号 64 位比较），不会让已通过的用例改行为。
+/// 认这些形态（都是"类型本身就是无符号 64 位"的判据，不是值域分析）：
+///   * 裸十进制字面量本身超 i64（fe_lit_is_wide）；
+///   * 裸符号带 FE_CTX_U64W 标记（u64/usize 形参、绑定了宽值的 `let`、`as u64` 的结果）；
+///   * 尾部 `as u64` / `as usize`（`n as u64 > 0`：i64 的 -1 转成 u64 后是最大值）；
+///   * `base.field`，字段声明类型是 `u64`/`usize`（fe_field_is_wide）；
+///   * 以上任意形态外面套**匹配的外层括号**（`(u as u64) > 0`）。
+/// 其它形态（复合表达式、下标、未知符号、`as i64`）一律按"不是"处理 —— 那与历史行为一致
+/// （有符号 64 位比较），不会让已通过的用例改行为。**已知边界**：`x as u64 + 1`、`xs[i]`
+/// 这类复合形态仍按有符号比较（判据只看片段文本的形状，不做表达式类型推导）。
 fn fe_operand_is_wide(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: *mut usize, from
     : usize, to: usize) -> bool {
     var p = from;
@@ -6209,8 +6370,24 @@ fn fe_operand_is_wide(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: 
     while (e > p and (src[e - 1] == 32 or src[e - 1] == 9 or is_line_end(src[e - 1]))) {
         e -= 1;
     }
+    var peel: usize = 0;
+    while (peel < 8 and p < e and fe_span_paren_wraps(src, p, e)) {
+        p += 1;
+        e -= 1;
+        while (p < e and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+            p += 1;
+        }
+        while (e > p and (src[e - 1] == 32 or src[e - 1] == 9 or is_line_end(src[e - 1]))) {
+            e -= 1;
+        }
+        peel += 1;
+    }
     if (p >= e) {
         return false;
+    }
+    let tk = fe_span_tail_cast(src, p, e);
+    if (tk != 0) {
+        return tk == 1;
     }
     let ch = src[p];
     if (ch >= 48 and ch <= 57) {
@@ -6226,7 +6403,7 @@ fn fe_operand_is_wide(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: 
     if ((ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or ch == 95) {
         let a = sx_scan_ident(src, p);
         if (a != e) {
-            return false; // `x.f` / `x[i]` / `x + 1` 之类：不是裸符号
+            return fe_field_is_wide(src, so, sl, ns, ctx, p, a, e); // `x.f` 或不是裸符号
         }
         let sym = fe_sym_find(so, sl, ns, src, p, e - p);
         if (sym == usize_max()) {
@@ -6235,6 +6412,56 @@ fn fe_operand_is_wide(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: 
         return *(ctx + FE_CTX_U64W + sym) != 0;
     }
     return false;
+}
+
+/// `let`/`var` 声明处的类型标注（`src[from..to)` = `fe_skip_type_annot` 覆盖的整段）
+/// 是否就是 `: u64` / `: usize`。标注是**裸类型名**才认（`[3]u64` / `?u64` 等不认）。
+fn fe_annot_is_u64(src: str, from: usize, to: usize) -> bool {
+    var p = from;
+    while (p < to and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    if (p >= to or src[p] != 58) {
+        return false;
+    }
+    return fe_ty_is_u64(src, p + 1, to);
+}
+
+/// `let`/`var` 声明处的类型标注（`src[from..to)` = `fe_skip_type_annot` 覆盖的整段）
+/// 是不是**可空** `: ?T`。是则返回 true，并把"内层类型是 `u64`/`usize`"写进 `*wide`
+/// （payload 是完整 64 位 —— 比较要按无符号做，见 FE_CTX_U64W）。
+/// 只认 `? <一个标量类型名>`：`?[]u8` / `??T` / `&?T` 之类不认（保守，调用方当非可空处理）。
+fn fe_annot_is_opt(src: str, from: usize, to: usize, wide: *mut bool) -> bool {
+    var p = from;
+    while (p < to and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    if (p >= to or src[p] != 58) {
+        return false;
+    }
+    p += 1;
+    while (p < to and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    if (p >= to or src[p] != 63) {
+        return false;
+    }
+    p += 1;
+    if (fe_ty_is_u64(src, p, to)) {
+        *wide = true;
+        return true;
+    }
+    var e = to;
+    while (e > p and (src[e - 1] == 32 or src[e - 1] == 9 or is_line_end(src[e - 1]))) {
+        e -= 1;
+    }
+    let q = sx_scan_ident(src, p);
+    if (q == p or q != e) {
+        return false;
+    }
+    // 内层必须是本后端认识的标量类型名（`fe_ty_code` 非 0 即是；浮点/未知一律不认）
+    * (wide) = false;
+    return fe_ty_code(src, p, q - p) != 0;
 }
 
 /// 类型名是不是就是 `void`（长度 4、逐字符）。`void` 不是 struct/enum 池条目，所以
@@ -6834,12 +7061,19 @@ fn fe_io_push(data: *mut u8, ctx: *mut usize, src: str, off: usize, len: usize, 
 
 /// `std.io` 内置：把数据段 `[dstart, dstart+dl)` 写给 fd 1（`write(2)` + 重定位登记）。
 fn fe_io_write_data(code: *mut u8, c0: usize, ctx: *mut usize, dstart: usize, dl: usize, err: *mut bool) -> usize {
+    return fe_io_write_data_fd(code, c0, ctx, dstart, dl, 1, err);
+}
+
+/// 同上，但 fd 由调用方给定（1 = stdout，2 = stderr：`?T` 解包失败的 panic 用 fd 2，
+/// 与参考实现 `zrt_panic` 的 `fputs(prefix, stderr)` 对齐）。
+fn fe_io_write_data_fd(code: *mut u8, c0: usize, ctx: *mut usize, dstart: usize, dl: usize, fd:
+    usize, err: *mut bool) -> usize {
     var c = c0;
     * (code + c) = 0xb8; // mov eax,1（SYS_write）
     put32le(code, c + 1, 1);
     c += 5;
-    * (code + c) = 0xbf; // mov edi,1（stdout）
-    put32le(code, c + 1, 1);
+    * (code + c) = 0xbf; // mov edi,fd
+    put32le(code, c + 1, fd as u32);
     c += 5;
     * (code + c) = 0x48; // lea rsi,[rip+disp32]（disp 稍后回填到数据段 dstart）
     * (code + (c + 1)) = 0x8d;
@@ -7336,9 +7570,12 @@ fn fe_str_sym(code: *mut u8, c0: usize, src: str, noff: usize, nlen: usize, voff
 //   * 实参只认**字符串字面量**、**字符串值变量**（`let s = "…";`）与 **`[]u8` 变量**
 //     （三者在本后端里都是"ptr 槽 + len 槽"）。其它形状（拼接表达式、结构体字段、
 //     其它函数调用的返回值）显式拒绝 —— 拒绝的理由写在 `fe_text_strarg` 的诊断里。
-//   * `text.find` / `find_naive` / `find_scalar` / `find_from` / `index_of` 返回
-//     `?usize`（可空）：`--cc=self` 没有 `?T` 的表示（可空是 E0401 家族的地盘），
-//     显式 E0901 并点出函数名（绝不返回一个"看起来能用"的 usize）。
+//   * `text.find` / `find_naive` / `find_scalar` / `index_of` 返回 `?usize`（可空）：
+//     `--cc=self` 现在**有** `?T` 的两槽表示（FE_VK_OPTL），但只在**语句形态**
+//     `let x = text.find(hay, needle);` 上生产（见 fe_block 的那条分支 + fe_text_find_opt）。
+//     其它位置（实参 / 条件 / 返回值 / 结构体字段）仍然显式 E0901 —— `?T` 不跨函数传。
+//     `text.find_from(hay, needle, start)` 有第三个 `usize` 实参，本切片**不**映射，
+//     同样显式 E0901 并点出函数名。
 //   * `text.text_utf8_*` / `text_is_ascii` / `text_count_codepoint` 等 codepoint/`u32`/
 //     出参形状不在本切片的面里 → 显式 E0901 并点出函数名。
 //   * 只在**表达式位置**映射（std.text 全是纯函数，有返回值；语句位置调用被丢弃的结果
@@ -7350,10 +7587,12 @@ fn fe_str_sym(code: *mut u8, c0: usize, src: str, noff: usize, nlen: usize, voff
 // 为什么值得映射它（诚实说明）：`bash tools/ccself_gaps.sh` 里 `import-std-other` 是最大
 // 的桶（17 个用例），而 `std.text` 出现在其中 6 个用例里（与 `std.obs_rt` 并列第一；
 // obs_rt 是 `extern` 运行时 ABI（墙钟/PRNG），无法在这一层做到"逐字节相同"）。
-// 但是：**本映射现在解锁 0 个用例** —— 那 6 个 std.text 用例各自还撞着别的墙
+// 历史账（写在这层映射刚落地时，如实保留）：那 6 个 std.text 用例当时各自还撞着别的墙
 // （`chars` 要字符字面量、`optionals`/`test_attributes`/`text_search` 要 `?T`、
-// `generic_interfaces` 要泛型/接口、`stdlib_api` 撞 import 条数上限）。如实记账，
-// 不拿"模块映射了"冒充"用例过了"。
+// `generic_interfaces` 要泛型/接口、`stdlib_api` 撞 import 条数上限），所以**当时解锁 0 个**。
+// `?T` 切片落地后，`optionals` / `test_attributes` / `text_search` 三个用例已翻绿
+// （`text.find` 家族 + `if (x) |v|` + `orelse` + `.?` + `?T` 提升）；其余三个仍有各自的墙。
+// 现状一律用 `bash tools/ccself_report.sh --quiet` 现测，不抄这里的数字。
 // ---------------------------------------------------------------------------
 
 /// `import std.text;` 是否出现在（合并后的）源码里 —— 与 `fe_has_std_io` 同一种判定。
@@ -7502,6 +7741,189 @@ fn fe_text_count_byte(code: *mut u8, c0: usize, sb: usize) -> usize {
     c = cg_b3(code, c, 0x48, 0xff, 0xc0); // inc rax
     c = cg_b3(code, c, 0x48, 0xff, 0xc1); // inc rcx
     return cg_b2(code, c, 0xeb, 0xe9); // jmp L (-23)
+}
+
+// ---------------------------------------------------------------------------
+// `?T`（可空）：**两槽**表示 + 三个消费形态（`if (x) |v|` / `x orelse y` / `x.?`）
+//
+// 表示（与 FE_VK_ENUMV 同一种"两槽"形态，VKIND 用 FE_VK_OPTL 区分）：
+//   [VBASE]     = tag：0 = null、1 = some（干净的 64 位值）
+//   [VBASE + 1] = payload：some 时是被包裹的值（干净的 64 位值）
+// 与枚举跨函数传递的"打包字"不同：`?T` 只在**本函数**里流转（跨函数传递不支持，
+// 见下面 fe_text_expr 的拒绝），所以不需要把 tag/payload 挤进一个 64 位字 ——
+// 也就没有 32 位载荷截断这个坑（`?u64` 的 payload 是完整 64 位）。
+//
+// 三个消费形态的语义严格照参考实现（compiler/src/codegen_c.zig 的 orelseExpr /
+// unwrapExpr / if 表达式）：
+//   * `if (x) |v| { A } else { B }`：tag != 0 → v = payload，跑 A；否则跑 B。
+//   * `x orelse y`：tag != 0 → payload；否则 y（**惰性**：y 只在 null 时求值）。
+//   * `x.?`：tag != 0 → payload；否则 `zrt_panic("null unwrap")`。
+// 其它形态（把 `?T` 当标量用、跨函数传、放进结构体字段、算术运算…）一律显式 E0901 ——
+// 绝不把 tag 或 payload 之一当值发出去。
+// ---------------------------------------------------------------------------
+
+/// `?T` 解包失败（tag == 0）时的**运行时**行为：与参考实现的 `zrt_panic("null unwrap")`
+/// 逐字节同形 —— stderr 写 `z panic: null unwrap\n`，然后 `abort()`（SIGABRT → 退出码 134）。
+/// 这里直接发三条原始 syscall（不链接 libc）：write(2) → getpid → kill(pid, SIGABRT)。
+fn fe_panic_null_unwrap(code: *mut u8, c0: usize, ctx: *mut usize, err: *mut bool) -> usize {
+    let data: *mut u8 = (*(ctx + FE_CTX_DATA_PTR)) as *mut u8;
+    let msg = "z panic: null unwrap\n";
+    let ds = fe_io_push(data, ctx, msg, 0, 21, err);
+    if (*err) {
+        return c0;
+    }
+    var c = fe_io_write_data_fd(code, c0, ctx, ds, 21, 2, err);
+    if (*err) {
+        return c;
+    }
+    c = cg_b5(code, c, 0xb8, 39, 0, 0, 0); // mov eax,39（SYS_getpid）
+    c = cg_b2(code, c, 0x0f, 0x05); // syscall → rax = pid
+    c = cg_b2(code, c, 0x89, 0xc7); // mov edi,eax（pid）
+    c = cg_b5(code, c, 0xbe, 6, 0, 0, 0); // mov esi,6（SIGABRT）
+    c = cg_b5(code, c, 0xb8, 62, 0, 0, 0); // mov eax,62（SYS_kill）
+    c = cg_b2(code, c, 0x0f, 0x05); // syscall
+    return cg_b2(code, c, 0x0f, 0x0b); // ud2（kill 正常不返回；万一返回就显式陷阱）
+}
+
+/// `NAME.?`：tag 槽 = `slot`、payload 槽 = `slot + 1`。结果（payload）留在 rax；
+/// tag == 0 时先走 `fe_panic_null_unwrap`（与参考实现同一行为：panic 不返回）。
+fn fe_optional_unwrap(code: *mut u8, c0: usize, slot: usize, ctx: *mut usize, err: *mut bool) -> usize {
+    var c = cg_ld_q(code, c0, slot); // rax = tag
+    c = cg_test_rax(code, c); // test rax,rax
+    let jz = c;
+    * (code + c) = 0x0f; // jnz rel32（some → 跳过 panic，直接取 payload；null → 落进 panic）
+    * (code + (c + 1)) = 0x85;
+    put32le(code, c + 2, 0);
+    c += 6;
+    c = fe_panic_null_unwrap(code, c, ctx, err);
+    if (*err) {
+        return c;
+    }
+    cg_patch_rel32(code, jz + 2, c);
+    return cg_ld_q(code, c, slot + 1); // rax = payload
+}
+
+/// `text.find` / `text.find_naive` / `text.find_scalar` / `text.index_of`（都返回 `?usize`）
+/// 的内置映射。槽布局（调用方已物化）：`sb` = hay.ptr、`sb+1` = hay.len、
+/// `sb+2` = needle.ptr、`sb+3` = needle.len。结果：tag → 帧槽 `ts`、payload（下标）→ `ps`，
+/// 同时把 payload 留在 rax（调用点照常能读值）。
+///
+/// 语义与 runtime 内核 `zrt_str_find_naive_at(start = 0)`（runtime/zrt.c:437）逐字节一致：
+///   * `nlen == 0` → 命中下标 0（空 needle 在开头命中，`text.find(hay, "")` 是 0 不是 null）；
+///   * `nlen > hlen` → null；
+///   * 否则在 `[0, hlen - nlen]` 上逐个下标试：首字节相同且 `memcmp` 相同者胜出（首个）。
+/// 三个函数共**一段**发射代码：std/text.z 的 `find`（SIMD 内核）、`find_naive`（runtime
+/// 朴素内核）与 `find_scalar`（纯 Z 标量实现）在语义上完全等价（同文件注释与 runtime
+/// 差分测试都这么声明），差别只在实现路径，所以结果集完全相同。
+///
+/// 寄存器：r10 = hay.ptr、r11 = needle.ptr、r8 = needle.len、r9 = hlen - nlen（last）、
+/// rdx = 当前下标 i；rax/rcx/rdi/rsi 是 `repe cmpsb` 与首字节检查的临时。
+/// 跳转全部是 rel32（标签 7 个，跳转 8 条），末尾统一回填。
+fn fe_text_find_opt(code: *mut u8, c0: usize, sb: usize, ts: usize, ps: usize) -> usize {
+    var lb = fe8(); // 标签位置：0 = L0 / 1 = LNULL / 2 = LAT / 3 = LSET1 /
+    // 4 = LLOOP / 5 = LNEXT / 6 = LEND
+    var js = fe16(); // 待回填的 disp32 位置
+    var jl = fe16(); // 与 js 一一对应的目标标签号
+    let lp = (&mut lb[0]) as *mut usize;
+    let jsp = (&mut js[0]) as *mut usize;
+    let jlp = (&mut jl[0]) as *mut usize;
+    var nj: usize = 0;
+    var c = c0;
+    // r10 = hay.ptr / r11 = needle.ptr / r8 = needle.len / r9 = hlen
+    c = cg_ld_q(code, c, sb); // rax = hay.ptr
+    c = cg_b3(code, c, 0x49, 0x89, 0xc2); // mov r10,rax
+    c = cg_ld_q(code, c, sb + 2); // rax = needle.ptr
+    c = cg_b3(code, c, 0x49, 0x89, 0xc3); // mov r11,rax
+    c = cg_ld_r8(code, c, sb + 3); // r8 = needle.len
+    c = cg_ld_q(code, c, sb + 1); // rax = hay.len
+    c = cg_b3(code, c, 0x49, 0x89, 0xc1); // mov r9,rax
+    c = cg_b3(code, c, 0x4d, 0x85, 0xc0); // test r8,r8
+    * (code + c) = 0x0f; // jz L0（空 needle → 命中 0）
+    * (code + (c + 1)) = 0x84;
+    put32le(code, c + 2, 0);
+    * (jsp + nj) = c + 2;
+    * (jlp + nj) = 0;
+    nj += 1;
+    c += 6;
+    c = cg_b3(code, c, 0x4d, 0x39, 0xc8); // cmp r8,r9（needle.len vs hlen）
+    * (code + c) = 0x0f; // ja LNULL（needle 比 hay 长）
+    * (code + (c + 1)) = 0x87;
+    put32le(code, c + 2, 0);
+    * (jsp + nj) = c + 2;
+    * (jlp + nj) = 1;
+    nj += 1;
+    c += 6;
+    c = cg_b3(code, c, 0x4d, 0x29, 0xc1); // sub r9,r8（r9 = last）
+    c = cg_b3(code, c, 0x48, 0x31, 0xd2); // xor rdx,rdx（i = 0）
+    * (lp + 4) = c; // LLOOP:
+    c = cg_b3(code, c, 0x4c, 0x39, 0xca); // cmp rdx,r9
+    * (code + c) = 0x0f; // ja LNULL（i > last）
+    * (code + (c + 1)) = 0x87;
+    put32le(code, c + 2, 0);
+    * (jsp + nj) = c + 2;
+    * (jlp + nj) = 1;
+    nj += 1;
+    c += 6;
+    c = cg_b5(code, c, 0x41, 0x0f, 0xb6, 0x04, 0x12); // movzx eax,byte [r10+rdx]（SIB: idx=rdx(010) base=r10(010) + REX.B）
+    c = cg_b3(code, c, 0x41, 0x3a, 0x03); // cmp al,byte [r11]
+    * (code + c) = 0x0f; // jne LNEXT
+    * (code + (c + 1)) = 0x85;
+    put32le(code, c + 2, 0);
+    * (jsp + nj) = c + 2;
+    * (jlp + nj) = 5;
+    nj += 1;
+    c += 6;
+    c = cg_b3(code, c, 0x4c, 0x89, 0xd7); // mov rdi,r10
+    c = cg_b3(code, c, 0x48, 0x01, 0xd7); // add rdi,rdx（比较起点 = hay.ptr + i）
+    c = cg_b3(code, c, 0x4c, 0x89, 0xde); // mov rsi,r11
+    c = cg_b3(code, c, 0x4c, 0x89, 0xc1); // mov rcx,r8（比较 nlen 字节）
+    c = cg_b2(code, c, 0xf3, 0xa6); // repe cmpsb
+    * (code + c) = 0x0f; // je LAT（整段相同 → 命中 i）
+    * (code + (c + 1)) = 0x84;
+    put32le(code, c + 2, 0);
+    * (jsp + nj) = c + 2;
+    * (jlp + nj) = 2;
+    nj += 1;
+    c += 6;
+    * (lp + 5) = c; // LNEXT:
+    c = cg_b3(code, c, 0x48, 0xff, 0xc2); // inc rdx
+    * (code + c) = 0xe9; // jmp LLOOP
+    put32le(code, c + 1, 0);
+    * (jsp + nj) = c + 1;
+    * (jlp + nj) = 4;
+    nj += 1;
+    c += 5;
+    * (lp + 2) = c; // LAT:
+    c = cg_fslot(code, c, 0x48, 0x89, 2, ps); // mov [ps],rdx（payload = 下标）
+    c = cg_b3(code, c, 0x48, 0x89, 0xd0); // mov rax,rdx（值也留在 rax）
+    * (code + c) = 0xe9; // jmp LSET1
+    put32le(code, c + 1, 0);
+    * (jsp + nj) = c + 1;
+    * (jlp + nj) = 3;
+    nj += 1;
+    c += 5;
+    * (lp + 0) = c; // L0:
+    c = cg_st_imm_q(code, c, ps, 0); // payload = 0
+    c = cg_b2(code, c, 0x31, 0xc0); // xor eax,eax
+    * (lp + 3) = c; // LSET1:
+    c = cg_st_imm_q(code, c, ts, 1); // tag = 1（some）
+    * (code + c) = 0xe9; // jmp LEND
+    put32le(code, c + 1, 0);
+    * (jsp + nj) = c + 1;
+    * (jlp + nj) = 6;
+    nj += 1;
+    c += 5;
+    * (lp + 1) = c; // LNULL:
+    c = cg_st_imm_q(code, c, ps, 0); // payload = 0（null 时无意义，但写干净值）
+    c = cg_b2(code, c, 0x31, 0xc0); // xor eax,eax
+    c = cg_st_imm_q(code, c, ts, 0); // tag = 0（null）
+    * (lp + 6) = c; // LEND:
+    var k: usize = 0;
+    while (k < nj) {
+        cg_patch_rel32(code, *(jsp + k), *(lp + *(jlp + k)));
+        k += 1;
+    }
+    return c;
 }
 
 /// 把 std.text 的**字符串实参**物化到两个帧槽（ptr → `slot`、len → `slot+1`）。
@@ -7694,13 +8116,17 @@ fn fe_text_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         cg_slot_mark(ctx, sb);
         return c;
     }
-    // (d) 固定面之外：显式拒绝（可空家族单独点名：它们不是"忘了实现"，是本后端没有 `?T`）
+    // (d) 固定面之外：显式拒绝。可空家族单独点名 —— 它们**有**表示，但只在语句形态
+    //     `let x = text.find(hay, needle);` 上生产（那条形态在 fe_block 里直接拦下，
+    //     根本不进本函数）；能走到这里说明是可空值出现在**表达式位置**。
     if ((fnl == 4 and fe_slice_is(src, fno, 4, "find")) or (fnl == 10 and fe_slice_is(src, fno,
-        10, "find_naive")) or (fnl == 11 and fe_slice_is(src, fno, 11, "find_scalar")) or (fnl == 9
-        and fe_slice_is(src, fno, 9, "find_from")) or (fnl == 8 and fe_slice_is(src, fno, 8,
-        "index_of"))) {
+        10, "find_naive")) or (fnl == 11 and fe_slice_is(src, fno, 11, "find_scalar")) or (fnl == 8
+        and fe_slice_is(src, fno, 8, "index_of"))) {
         fe_diag("selfexpr", "error[E0901]: `text.", src, fno, fnl,
-            "` — 它返回 `?usize`（可空）：--cc=self 没有 `?T` 的表示（可空是 E0401 家族的地盘），所以 std.text 内置映射显式不提供它（绝不返回一个看着能用的 usize）");
+            "` 返回 `?usize`（可空）：--cc=self 的 `?T` 只支持**语句形态** `let x = text.find(hay, needle);`（两槽表示 + `if (x) |v|` / `x orelse y` / `x.?` 三种消费），可空值出现在表达式位置（实参 / 条件 / 返回值）一律显式拒绝 —— 绝不把 tag 或 payload 之一当值");
+    } else if (fnl == 9 and fe_slice_is(src, fno, 9, "find_from")) {
+        fe_diag("selfexpr", "error[E0901]: `text.", src, fno, fnl,
+            "` — 它的第三个实参是 `start: usize`：--cc=self 的 std.text 内置映射只映射两个字符串实参的形态（find / find_naive / find_scalar / index_of），绝不猜第三个参数");
     } else {
         fe_diag("selfexpr", "error[E0901]: `text.", src, fno, fnl,
             "` — 不在 --cc=self 的 std.text 内置映射的固定面里（只有 ascii_lower_byte / ascii_upper_byte / eql / starts_with / ends_with / count_byte；这不是 std/text.z 的编译结果，不延伸到 utf8/codepoint/出参形状）");
@@ -7733,6 +8159,52 @@ fn fe_skip_pair(src: str, p0: usize, open: u8, close: u8) -> usize {
         p += 1;
     }
     return usize_max(); // 括号不配对（参考实现 E0104/E0102 的领域）：拒绝
+}
+
+/// `from` 处是不是**可空存在判定**形态 `if ( <ident> ) | <ident> | {`（`?T` 的
+/// "if |v| 解包"语法）。纯前瞻：不产生代码、不动 ctx、不改 pos。
+/// 条件必须是**一个裸符号**（`?T` 值不跨函数、也不是表达式中间值）；两个 `|` 之间必须
+/// 恰有一个标识符（`||` 之类不是这个形态）。
+fn fe_optif_shape(src: str, from: usize) -> bool {
+    var p = from;
+    if (not kw_at(src, p, "if")) {
+        return false;
+    }
+    p += 2;
+    ce_skip_ws(src, &mut p);
+    if (p >= @len(src) or src[p] != 40) {
+        return false;
+    }
+    p += 1;
+    ce_skip_ws(src, &mut p);
+    let a = sx_scan_ident(src, p);
+    if (a == p) {
+        return false;
+    }
+    p = a;
+    ce_skip_ws(src, &mut p);
+    if (p >= @len(src) or src[p] != 41) {
+        return false;
+    }
+    p += 1;
+    ce_skip_ws(src, &mut p);
+    if (p >= @len(src) or src[p] != 124) {
+        return false;
+    }
+    p += 1;
+    ce_skip_ws(src, &mut p);
+    let b = sx_scan_ident(src, p);
+    if (b == p) {
+        return false;
+    }
+    p = b;
+    ce_skip_ws(src, &mut p);
+    if (p >= @len(src) or src[p] != 124) {
+        return false;
+    }
+    p += 1;
+    ce_skip_ws(src, &mut p);
+    return p < @len(src) and src[p] == 123;
 }
 
 /// 从 `if` 起点 `from` 起跳过整条 `if / else if / else` 链，返回链之后的位置。
@@ -9596,6 +10068,128 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             }
             continue;
         }
+        // `if (opt) |v| { … } else { … }` —— `?T` 的第一个消费形态（存在判定 + 载荷绑定）。
+        // 语义 = 参考实现的 `if (x) |v|`：tag != 0 → v = payload，跑 then；否则跑 else
+        // （没有 else 就什么都不跑）。主语必须是**本函数内的可空值**（FE_VK_OPTL）：
+        // 非可空值 / 未知符号 / 跨函数 `?T` 一律显式 E0901（与参考实现的 E0402 同源）。
+        if (kw_at(src, *pos, "if") and fe_optif_shape(src, *pos)) {
+            *pos += 2;
+            ce_skip_ws(src, pos);
+            * pos += 1; // '('
+            ce_skip_ws(src, pos);
+            let so1 = *pos;
+            * pos = sx_scan_ident(src, *pos);
+            let sl1 = *pos - so1;
+            let ssym = fe_sym_find(so, sl, *ns, src, so1, sl1);
+            if (ssym == usize_max() or *(ctx + FE_CTX_VKIND + ssym) != FE_VK_OPTL) {
+                fe_diag("selfexpr", "error[E0901]: `if (", src, so1, sl1,
+                    ") |v|` 的主语必须是本函数内的可空值（`?T`）：--cc=self 的 `?T` 不跨函数传递，也不对非可空值开放 `if |v|`（参考实现是 E0402）");
+                * err = true;
+                return c;
+            }
+            let obase = *(ctx + FE_CTX_VBASE + ssym);
+            let owide = *(ctx + FE_CTX_U64W + ssym);
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 41) {
+                *err = true;
+                return c;
+            }
+            * pos += 1;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 124) {
+                *err = true;
+                return c;
+            }
+            * pos += 1;
+            ce_skip_ws(src, pos);
+            let bo1 = *pos;
+            * pos = sx_scan_ident(src, *pos);
+            let bl1 = *pos - bo1;
+            if (bl1 == 0 or *ns >= FE_MAX_SYMS) {
+                *err = true;
+                return c;
+            }
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 124) {
+                *err = true;
+                return c;
+            }
+            * pos += 1;
+            // tag == 0 → 跳到 else（有 else）或链尾（没有 else）
+            c = cg_ld_q(code, c, obase); // rax = tag
+            c = cg_test_rax(code, c); // test rax,rax
+            let ojf = c;
+            * (code + c) = 0x0f;
+            * (code + (c + 1)) = 0x84;
+            put32le(code, c + 2, 0);
+            c += 6;
+            // 绑定：payload → 一**个新槽**（不做别名：块内可能重新赋值 / 有循环，
+            // 别名会让 payload 槽被写坏）
+            let bslot = cg_slot_take(ctx, 1);
+            if (bslot == usize_max()) {
+                *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                return c;
+            }
+            c = cg_ld_q(code, c, obase + 1); // rax = payload
+            c = cg_st_q(code, c, bslot); // → 绑定槽
+            var bsym = fe_sym_find(so, sl, *ns, src, bo1, bl1);
+            if (bsym == usize_max()) {
+                bsym = *ns;
+                * (so + bsym) = bo1;
+                * (sl + bsym) = bl1;
+                * ns += 1;
+            }
+            * (ctx + FE_CTX_VKIND + bsym) = usize_max();
+            * (ctx + FE_CTX_VBASE + bsym) = bslot;
+            * (ctx + FE_CTX_ARR + bsym) = 0;
+            * (ctx + FE_CTX_U8SL + bsym) = 0;
+            * (ctx + FE_CTX_ELEM + bsym) = 0;
+            // 绑定值的符号性与主语一致：`?u64` / `?usize` 的 payload 是完整 64 位 → 无符号比较
+            * (ctx + FE_CTX_U64W + bsym) = owide;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 123) {
+                *err = true;
+                return c;
+            }
+            * pos += 1;
+            c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+                cto, ctl, nc, depth + 1, done, rj, nrj, data, ctx);
+            if (*err) {
+                return c;
+            }
+            if (ce_peek(src, *pos) == 125) {
+                *pos += 1;
+            }
+            ce_skip_ws(src, pos);
+            if (kw_at(src, *pos, "else")) {
+                *pos += 4;
+                ce_skip_ws(src, pos);
+                let ojend = c;
+                * (code + c) = 0xe9; // jmp Lend
+                put32le(code, c + 1, 0);
+                c += 5;
+                put32le(code, ojf + 2, ((c as i64) - ((ojf + 6) as i64)) as u32); // ojf → else 块
+                if (ce_peek(src, *pos) != 123) {
+                    fe_diag("selfexpr", "error[E0901]: `if (x) |v|` 的 `else` 分支", src, *pos, 1,
+                        " 必须是块 `{ … }`（`else if` 链在这个形态里不支持）");
+                    * err = true;
+                    return c;
+                }
+                * pos += 1;
+                c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
+                    cs, cto, ctl, nc, depth + 1, done, rj, nrj, data, ctx);
+                if (*err) {
+                    return c;
+                }
+                if (ce_peek(src, *pos) == 125) {
+                    *pos += 1;
+                }
+                cg_patch_rel32(code, ojend + 1, c); // Lend:
+            } else {
+                put32le(code, ojf + 2, ((c as i64) - ((ojf + 6) as i64)) as u32); // 没有 else：直接落到链尾
+            }
+            continue;
+        }
         if (kw_at(src, *pos, "if")) {
             // `if` / `else if` 链：`else if (c) { … }` 在参考实现里就是"else 分支里再嵌一个
             // if"，这里按同一条件编译 —— 但**不递归**（`depth` 不涨），而是把链上的每个
@@ -10013,6 +10607,98 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 }
             }
             * pos = save;
+        }
+        // `let NAME = text.find(hay, needle);`（含 find_naive / find_scalar / index_of）
+        // —— `?usize` 的**唯一**生产形态。`?T` 在本后端是两槽值（FE_VK_OPTL，见那一段
+        // 注释），只能在**本函数**内流转，所以只在这条语句形态里生产：内置映射先把
+        // hay/needle 物化进 4 个实参槽，再发一段朴素搜索（语义 = runtime 内核
+        // `zrt_str_find_naive_at`），tag/payload 直接写进新符号的两槽。
+        // 非 let 位置（实参 / 条件 / 返回值 / 结构体字段…）仍然显式 E0901 ——
+        // 跨函数传 `?T` 需要另一套 ABI，本切片不做。
+        if (fe_kw_decl(src, *pos) != 0) {
+            let saveo = *pos;
+            * pos += 3;
+            ce_skip_ws(src, pos);
+            let voo = *pos;
+            * pos = sx_scan_ident(src, *pos);
+            let vlo = *pos - voo;
+            if (vlo > 0) {
+                ce_skip_ws(src, pos);
+                fe_skip_type_annot(src, pos);
+                if (ce_peek(src, *pos) == 61) {
+                    *pos += 1;
+                    ce_skip_ws(src, pos);
+                    var fno_o: usize = 0;
+                    var fnl_o: usize = 0;
+                    let after_mod = *pos;
+                    if (fe_mod_open(src, pos, "text", &mut fno_o, &mut fnl_o)) {
+                        let is_find = (fnl_o == 4 and fe_slice_is(src, fno_o, 4, "find")) or (
+                            fnl_o == 10 and fe_slice_is(src, fno_o, 10, "find_naive")) or (fnl_o ==
+                            11 and fe_slice_is(src, fno_o, 11, "find_scalar")) or (fnl_o == 8 and
+                            fe_slice_is(src, fno_o, 8, "index_of"));
+                        if (is_find) {
+                            if (*ns >= FE_MAX_SYMS) {
+                                *err = true;
+                                return c;
+                            }
+                            let baseo = cg_slot_take(ctx, 2); // tag + payload
+                            let sbo = cg_slot_take(ctx, 4); // hay.ptr/len + needle.ptr/len
+                            if (baseo == usize_max() or sbo == usize_max()) {
+                                *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                                return c;
+                            }
+                            c = fe_text_strarg(code, c, src, pos, sbo, fno_o, fnl_o, so, sl, ns,
+                                ctx, err);
+                            if (*err) {
+                                return c;
+                            }
+                            ce_skip_ws(src, pos);
+                            if (ce_peek(src, *pos) != 44) {
+                                fe_diag("selfexpr", "error[E0901]: `text.", src, fno_o, fnl_o,
+                                    "` — 内置映射要两个字符串实参（hay, needle），逗号分隔");
+                                * err = true;
+                                return c;
+                            }
+                            * pos += 1;
+                            c = fe_text_strarg(code, c, src, pos, sbo + 2, fno_o, fnl_o, so, sl,
+                                ns, ctx, err);
+                            if (*err) {
+                                return c;
+                            }
+                            ce_skip_ws(src, pos);
+                            if (ce_peek(src, *pos) != 41) {
+                                *err = true;
+                                return c;
+                            }
+                            * pos += 1;
+                            c = fe_text_find_opt(code, c, sbo, baseo, baseo + 1);
+                            if (not cg_slot_mark(ctx, sbo)) {
+                                *err = true;
+                                return c;
+                            }
+                            let symo = *ns;
+                            * (so + symo) = voo;
+                            * (sl + symo) = vlo;
+                            * (ctx + FE_CTX_VKIND + symo) = FE_VK_OPTL;
+                            * (ctx + FE_CTX_VBASE + symo) = baseo;
+                            * (ctx + FE_CTX_ARR + symo) = 0;
+                            * (ctx + FE_CTX_U8SL + symo) = 0;
+                            * (ctx + FE_CTX_ELEM + symo) = 0;
+                            // payload 是**字节下标**（< @len(hay)，恒小于 2^63），有符号比较就是
+                            // 精确比较，所以不打 FE_CTX_U64W 标记（它不是"任意 u64 值"）。
+                            * (ctx + FE_CTX_U64W + symo) = 0;
+                            * ns += 1;
+                            ce_skip_ws(src, pos);
+                            if (ce_peek(src, *pos) == 59) {
+                                *pos += 1;
+                            }
+                            continue;
+                        }
+                        * pos = after_mod; // 不是 find 家族：交回下面既有分支
+                    }
+                }
+            }
+            * pos = saveo;
         }
         // let NAME = ARR[0..];  （整数组切片 → ptr+len 两槽）
         if (fe_kw_decl(src, *pos) != 0) {
@@ -11624,8 +12310,18 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             ce_skip_ws(src, pos);
         }
         // 类型标注 `: TYPE`（`var s: i32 = 0;` / `var xs: [3]i32 = …`）：只跳过标注，
-        // 值与槽布局仍由初始化表达式决定（与无标注声明生成同一份代码）。
+        // 值与槽布局仍由初始化表达式决定（与无标注声明生成同一份代码）。标注的
+        // **文本片段**要留下来：`: u64` / `: usize` 是"这个符号的值可能 ≥ 2^63"的
+        // 直接证据（见 FE_CTX_U64W 与 fe_annot_is_u64），不看它就只能靠初始化式猜。
+        let ann_o = *pos;
         fe_skip_type_annot(src, pos);
+        let ann_e = *pos;
+        // 标注是不是**可空**（`: ?T`）：是则这条声明产生一个 `?T` 值（tag = 1、payload = 值，
+        // 即参考实现的"T 提升到 ?T"），占**两槽**（FE_VK_OPTL）。`?u64` / `?usize` 的 payload
+        // 仍是完整 64 位 → 记进 FE_CTX_U64W（比较按无符号），与 `let x: u64 = …` 同源。
+        var opt_ann = false;
+        var opt_ann_wide = false;
+        opt_ann = fe_annot_is_opt(src, ann_o, ann_e, &mut opt_ann_wide);
         // **尾表达式**：`catch |e| { write_str("x"); 7 }` 里的 `7` —— handler 块里"解析不出
         // 赋值语句"的位置按表达式求值，值写进结果槽（FE_CTX_TAILK），块到此结束；结果槽的值
         // 就是整个 catch 表达式的值。只在 handler 块的深度上开放（FE_CTX_TAILD），
@@ -11713,7 +12409,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 *err = true;
                 return c;
             }
-            let slot = cg_slot_take(ctx, 1);
+            let slot = if (opt_ann) {
+                cg_slot_take(ctx, 2) // tag + payload
+            } else {
+                cg_slot_take(ctx, 1)
+            };
             if (slot == usize_max()) {
                 *err = true; // 槽预算越界（FE_MAX_SLOTS）：显式拒绝，绝不发错位移
                 return c;
@@ -11721,16 +12421,49 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             sym = *ns;
             * (so + sym) = vo;
             * (sl + sym) = vl;
-            * (ctx + FE_CTX_VKIND + sym) = usize_max();
+            * (ctx + FE_CTX_VKIND + sym) = if (opt_ann) {
+                FE_VK_OPTL
+            } else {
+                usize_max()
+            };
             * (ctx + FE_CTX_VBASE + sym) = slot;
+            * (ctx + FE_CTX_U64W + sym) = if (opt_ann and opt_ann_wide) {
+                1
+            } else {
+                0
+            };
             * ns += 1;
+        } else if (opt_ann and *(ctx + FE_CTX_VKIND + sym) != FE_VK_OPTL) {
+            // `x: ?T = …` 但 x 已存在且不是可空值：类型不一致（参考实现 E0202 的领域）→ 显式拒绝
+            fe_diag("selfexpr", "error[E0901]: 赋值目标 `", src, vo, vl,
+                "` 与 `?T` 标注不一致（该名字已被登记为非可空值）");
+            * err = true;
+            return c;
+        } else if (not opt_ann and *(ctx + FE_CTX_VKIND + sym) == FE_VK_OPTL) {
+            fe_diag("selfexpr", "error[E0901]: 把标量赋给可空值 `", src, vo, vl,
+                "`：--cc=self 只支持 `let x: ?T = <标量>` 的**声明**形态（提升），不支持给 `?T` 变量再赋值");
+            * err = true;
+            return c;
         }
-        c = cg_store_slot(code, c, *(ctx + FE_CTX_VBASE + sym));
-        // 大字面量绑定（`let x = 18446744073709551615;` / `let x: u64 = 18446744073709551615;`）：
-        // 值落在 u64 高半区 → 给符号打标记，`fe_cmp` 对它用**无符号**比较（见 FE_CTX_U64W）。
-        // 只认"初始化式就是一个裸十进制字面量"：复合赋值与赋值语句不参与（那是旧值的重写，
-        // 标记属于"这个符号的值可能 ≥ 2^63"这一事实，赋值后仍成立，故只在声明处置位）。
-        if (is_let and cop == 0 and fe_span_is_bare_wide_lit(src, wstart, *pos)) {
+        if (opt_ann) {
+            // 提升：payload ← rax，tag ← 1（some）
+            let b_opt = *(ctx + FE_CTX_VBASE + sym);
+            c = cg_store_slot(code, c, b_opt + 1);
+            c = cg_st_imm_q(code, c, b_opt, 1);
+        } else {
+            c = cg_store_slot(code, c, *(ctx + FE_CTX_VBASE + sym));
+        }
+        // 宽值绑定（`let x = 18446744073709551615;` / `let x: u64 = …;` / `let v = u;`）：
+        // 值可能落在 u64 高半区 → 给符号打标记，`fe_cmp` 对它用**无符号**比较（见 FE_CTX_U64W）。
+        // 三条判据（任一成立即标记，都是"类型/值本身就是 u64"的证据，不是值域推测）：
+        //   1. 类型标注就是 `: u64` / `: usize`；
+        //   2. 初始化式是裸宽字面量（fe_lit_is_wide）；
+        //   3. 初始化式本身就是宽值（fe_operand_is_wide：带标记的符号 / `as u64` / u64 字段）
+        //      —— 这一条是**传播**，少了它 `let v = u;`（u 为 u64 形参）之后 v 又回到有符号比较。
+        // 复合赋值与赋值语句不参与置位（那是旧值重写；标记一旦置上就表示"该符号的值可能 ≥ 2^63"，
+        // 赋值后仍成立），故只在声明处判定。
+        if (is_let and cop == 0 and not opt_ann and (fe_annot_is_u64(src, ann_o, ann_e) or
+            fe_operand_is_wide(src, so, sl, *ns, ctx, wstart, *pos))) {
             *(ctx + FE_CTX_U64W + sym) = 1;
         }
         ce_skip_ws(src, pos);
@@ -11745,8 +12478,61 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
 fn fe_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
-    return fe_or(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
+    return fe_orelse(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+        cto, ctl, nc, ctx);
+}
+
+/// `x orelse y`（比 `or` 更松、右结合）：`?T` 的第二个消费形态。
+/// 语义 = 参考实现 `orelseExpr`（compiler/src/codegen_c.zig:6433）：tag != 0 → payload；
+/// 否则 y，且 y **惰性**（只在 null 时求值）。左操作数只认**本函数内的可空符号**
+/// （`?T` 值不跨函数、也不作为表达式中间值），其它形态显式 E0901 —— 不做猜测。
+fn fe_orelse(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    ce_skip_ws(src, pos);
+    let vo = *pos;
+    let va = sx_scan_ident(src, *pos);
+    var q = va;
+    ce_skip_ws(src, &mut q);
+    if (va > vo and kw_at(src, q, "orelse")) {
+        let sym = fe_sym_find(so, sl, *ns, src, vo, va - vo);
+        if (sym != usize_max() and *(ctx + FE_CTX_VKIND + sym) == FE_VK_OPTL) {
+            let baseo = *(ctx + FE_CTX_VBASE + sym);
+            * pos = q + 6;
+            var c = cg_ld_q(code, c0, baseo); // rax = tag
+            c = cg_test_rax(code, c); // test rax,rax
+            let jf = c;
+            * (code + c) = 0x0f; // jz Lfallback（null → 求值 fallback）
+            * (code + (c + 1)) = 0x84;
+            put32le(code, c + 2, 0);
+            c += 6;
+            c = cg_ld_q(code, c, baseo + 1); // rax = payload（some）
+            let jend = c;
+            * (code + c) = 0xe9; // jmp Lend
+            put32le(code, c + 1, 0);
+            c += 5;
+            cg_patch_rel32(code, jf + 2, c); // Lfallback:
+            c = fe_orelse(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
+                cs, cto, ctl, nc, ctx);
+            if (*err) {
+                return c;
+            }
+            cg_patch_rel32(code, jend + 1, c); // Lend:
+            return c;
+        }
+    }
+    let c = fe_or(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
         ctl, nc, ctx);
+    if (not *err) {
+        var q2 = *pos;
+        ce_skip_ws(src, &mut q2);
+        if (kw_at(src, q2, "orelse")) {
+            fe_diag("selfexpr", "error[E0901]: `orelse` 的左操作数 ", src, vo, va - vo,
+                " 不是本函数内的可空值（`?T`）：--cc=self 只支持 `符号 orelse 表达式`（`?T` 不跨函数传、也不作为表达式中间值）");
+            * err = true;
+        }
+    }
+    return c;
 }
 
 // ---------------------------------------------------------------------------
@@ -13364,6 +14150,21 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             * (code + (c2 + 3)) = 0xca;
             c2 += 4;
             return c2;
+        }
+        // `NAME.?`（可空解包）与"可空值当标量用"的显式拒绝。
+        // `?T` 是两槽值（tag + payload，见 FE_VK_OPTL）：读它必须明确选一个 lane ——
+        // 只有 `.?` 在这里开放（值 = payload，null 时 panic）；`if (x) |v|` / `x orelse y`
+        // 各有自己的语句/表达式路径（fe_block / fe_orelse）。其它任何位置（实参、算术、
+        // print_*、比较…）都显式 E0901：绝不把 tag 或 payload 之一当值发出去。
+        if (*(ctx + FE_CTX_VKIND + sym) == FE_VK_OPTL) {
+            if (pk2 + 1 < @len(src) and src[pk2] == 46 and src[pk2 + 1] == 63) {
+                *pos = pk2 + 2;
+                return fe_optional_unwrap(code, c0, slot, ctx, err);
+            }
+            fe_diag("selfexpr", "error[E0901]: 可空值 `", src, no, nl,
+                "` 在这个位置没有解包：--cc=self 的 `?T` 只有三种消费形态（`if (x) |v| { … }` / `x orelse y` / `x.?`），其它位置一律显式拒绝（绝不把 tag 或 payload 之一当值）");
+            * err = true;
+            return c0;
         }
         if (pk2 < @len(src) and src[pk2] == 46) {
             let vkind = *(ctx + FE_CTX_VKIND + sym);

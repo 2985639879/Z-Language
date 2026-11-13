@@ -1,0 +1,22 @@
+module main;
+
+import std.io;
+
+// 参考实现版：**函数体顶层 defer 的 LIFO 回放**（3 条 defer → 打印 3 2 1，退出码 10）。
+// stdout 顺序由 run.sh 的 "defer 顺序" 门禁逐字节比对（参考实现 vs Z 后端）。
+fn note(tag: i32) -> void {
+    io.print("note ");
+    io.print_int(tag as i64);
+    io.newline();
+}
+
+fn work(seed: i32) -> i32 {
+    defer note(1);
+    defer note(2);
+    defer note(3);
+    return seed * 2;
+}
+
+fn main() -> i32 {
+    return work(5);
+}

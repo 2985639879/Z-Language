@@ -1,0 +1,14 @@
+module main;
+
+// 参考实现版：**字符串值 + @len**（转义 \t \n \" 与 3 字节 UTF-8 中文，空串）。
+// 8 + 5 + 9 + 0 + 9 = 31。
+fn main() -> i32 {
+    let a = "tab\there";
+    let b = "line\n";
+    let c = "中文字";
+    let d = "";
+    let e = "quote\"end";
+    var total: usize = @len(a) + @len(b) + @len(c) + @len(d);
+    total = total + @len(e);
+    return total as i32;
+}

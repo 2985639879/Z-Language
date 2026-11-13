@@ -1,0 +1,24 @@
+module main;
+
+// 参考实现版：字符字面量 'Z' / '\t' / '\x41' / '\n' 与字符比较 → 4 + 3 + 2 + 1 = 10。
+// （Z 的 `char` 不能 `as i32`，所以只能靠比较/匹配把它变成整数，见 classify。）
+fn classify(c: char) -> i32 {
+    if (c == 'Z') {
+        return 4;
+    }
+    if (c == '\t') {
+        return 3;
+    }
+    if (c == '\x41') {
+        return 2;
+    }
+    return 1;
+}
+
+fn main() -> i32 {
+    let a = 'Z';
+    let b = '\t';
+    let d = '\x41';
+    let e = '\n';
+    return classify(a) + classify(b) + classify(d) + classify(e);
+}

@@ -1,0 +1,30 @@
+module main;
+
+// 参考实现版：`and` / `or` **短路求值**（守卫写法：短路坏掉就会 100/0 崩掉 → 退出码不同）
+// + `not` + `!=`。check(0) = 2（短路跳过除法）、check(10) = 1 → 21；
+// check2(0) = 4（`or` 左真即停）、check2(10) = 4 → 44；21 + 44 = 65。
+fn check(n: i32) -> i32 {
+    if (n != 0 and 100 / n > 5) {
+        return 1;
+    }
+    return 2;
+}
+
+fn check2(n: i32) -> i32 {
+    if (n == 0 or 100 / n > 5) {
+        return 4;
+    }
+    return 5;
+}
+
+fn main() -> i32 {
+    let guard = check(0) * 10 + check(10);
+    let guard2 = check2(0) * 10 + check2(10);
+    if (not (guard == 21)) {
+        return 98;
+    }
+    if (not (guard2 == 44)) {
+        return 97;
+    }
+    return guard + guard2;
+}

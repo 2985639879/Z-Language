@@ -1,0 +1,17 @@
+module main;
+
+import std.io;
+
+// 参考实现版：**io.print_uint**（u64 无符号打印，含 > 2^32 的高半区值）。
+// 打印 45e8 / 15e8 / 60e8；退出码取 (a + b) % 251 = 214，与 Z 后端交叉验证。
+fn main() -> i32 {
+    let a: u64 = 3000000000;
+    let b: u64 = 1500000000;
+    io.print_uint(a + b);
+    io.newline();
+    io.print_uint(a - b);
+    io.newline();
+    io.print_uint(a * 2);
+    io.newline();
+    return ((a + b) % 251) as i32;
+}

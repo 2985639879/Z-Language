@@ -1,0 +1,23 @@
+module main;
+
+import std.io;
+
+// 参考实现版：**defer 在早返回出口仍然执行**（`return` 之前登记的 defer 必须重放）。
+// work(2) 走 `return 42;` 的早出口，退栈前打印 "note 7"；退出码 42。
+fn note(tag: i32) -> void {
+    io.print("note ");
+    io.print_int(tag as i64);
+    io.newline();
+}
+
+fn work(k: i32) -> i32 {
+    defer note(7);
+    if (k > 0) {
+        return 40 + k;
+    }
+    return 1;
+}
+
+fn main() -> i32 {
+    return work(2);
+}

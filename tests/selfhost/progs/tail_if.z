@@ -1,0 +1,16 @@
+module main;
+
+// 参考实现版：**块尾 `if` 作为函数返回值**（函数体没有 `return`，末尾是 if/else 表达式）。
+fn grade(n: i32) -> i32 {
+    if (n > 80) {
+        10
+    } else if (n > 50) {
+        5
+    } else {
+        1
+    }
+}
+
+fn main() -> i32 {
+    return grade(90) + grade(60) + grade(10);
+}

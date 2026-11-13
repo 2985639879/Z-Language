@@ -518,6 +518,43 @@ struct_recur|struct Acc { s: i32  k: i32 } fn step(acc: Acc, n: i32) -> Acc { le
 str_len|fn main() -> i32 { let s = "hello"; let t = "abc\n"; let u = "中文"; let total = @len(s) + @len(t) + @len(u); total = total + @len(s); return total; }
 # integration_flow：集成 —— []Item 切片形参 + [N]Item 结构体数组 + 载荷枚举 match + Bad!i32 catch 载荷匹配 → 141
 integration_flow|error Bad { empty: i32 } struct Item { id: i32  qty: i32 } enum Res { none big(i32) } fn total(items: []Item) -> i32 { let i = 0; let s = 0; while (i < @len(items)) { s = s + items[i].qty; i = i + 1; } return s; } fn classify(id: i32, qty: i32) -> Res { if (qty > 2) { return .big(id); } return .none; } fn score(items: []Item) -> Bad!i32 { let t = total(items); if (t == 0) { return error.empty(t); } let i = 0; let s = t; while (i < @len(items)) { let id = items[i].id; let q = items[i].qty; let r = classify(id, q); match r { .big(a) => { s = s + a * 10; } .none => { s = s + 1; } } i = i + 1; } return s; } fn one(items: []Item) -> i32 { let v = score(items) catch |e| { match e { .empty(x) => { return x + 90; } } }; return v; } fn main() -> i32 { let items = [3]Item{ Item { id: 1, qty: 5 }, Item { id: 2, qty: 1 }, Item { id: 3, qty: 4 } }; let blank = [1]Item{ Item { id: 9, qty: 0 } }; return one(items[0..]) + one(blank[0..]); }
+# --- 扩充（30 → 46）：钉住后端**近期新增**的能力 ---
+#   defer（顶层 / LIFO 回放 / 早返回出口）、块尾 `if` 作返回值、io.print_uint、字符字面量、
+#   位运算与短路布尔层、64 位算术端到端、comptime 块与反射、`as` 链 + `var`、字符串值 @len。
+#   跨文件 `import`（z.pkg 路径依赖）放不进本表（表把参考侧写死成 progs/<name>.z，而 progs/ 里
+#   放 z.pkg 会让该目录下**所有**参考构建都要求 z.lock），改由后面的 15c 单独交叉验证。
+# defer_lifo：函数体顶层 **defer 的 LIFO 回放**（note 1/2/3 → 打印 3 2 1，退出 10）。
+#   stdout 顺序另由 15b 逐字节比对（比只比退出码更强）。
+defer_lifo|import std.io; fn note(tag: i32) -> void { io.print("note "); io.print_int(tag as i64); io.newline(); } fn work(seed: i32) -> i32 { defer note(1); defer note(2); defer note(3); return seed * 2; } fn main() -> i32 { return work(5); }
+# defer_early：**defer 在早返回出口仍执行**（defer 登记在 `return 42;` 之前 → 退栈前打印 "note 7"）→ 42
+defer_early|import std.io; fn note(tag: i32) -> void { io.print("note "); io.print_int(tag as i64); io.newline(); } fn work(k: i32) -> i32 { defer note(7); if (k > 0) { return 40 + k; } return 1; } fn main() -> i32 { return work(2); }
+# tail_if：**块尾 `if` 作函数返回值**（函数体没有 `return`，末尾是 if / else if / else 表达式）→ 16
+tail_if|fn grade(n: i32) -> i32 { if (n > 80) { 10 } else if (n > 50) { 5 } else { 1 } } fn main() -> i32 { return grade(90) + grade(60) + grade(10); }
+# char_literals：字符字面量 'Z' / '\t' / '\x41' / '\n' 与 **char 比较**（char 不能 as i32，只能比较）→ 10
+char_literals|fn classify(c: char) -> i32 { if (c == 'Z') { return 4; } if (c == '\t') { return 3; } if (c == '\x41') { return 2; } return 1; } fn main() -> i32 { let a = 'Z'; let b = '\t'; let d = '\x41'; let e = '\n'; return classify(a) + classify(b) + classify(d) + classify(e); }
+# print_uint：**io.print_uint** 打 u64 高半区（45e8 / 15e8 / 60e8），退出码 (a+b) % 251 = 214；
+#   stdout 另由 15b 逐字节比对。
+print_uint|import std.io; fn main() -> i32 { let a: u64 = 3000000000; let b: u64 = 1500000000; io.print_uint(a + b); io.newline(); io.print_uint(a - b); io.newline(); io.print_uint(a * 2); io.newline(); return ((a + b) % 251) as i32; }
+# bit_ops：位运算层 `& | ^ << >> ~` + `!=`（15&60=12 →|17=29 →^31=2 →<<3=16 →>>1=8；~5&255=250 → 8+15=23）→ 23
+#   注：字面量必须用十进制 —— 后端的十六进制字面量（`0xFF`）目前直接 `calc: bad expression`（见 NOTE (h)）。
+bit_ops|fn main() -> i32 { var x = 15 & 60; x = x | 17; x = x ^ 31; x = x << 3; x = x >> 1; let m = ~5 & 255; if (x != 8) { return 99; } return x + (m >> 4); }
+# bit_shift：**64 位移位形态**（1 << 40 超 2^32，右移 33 位 = 128）+ 1<<4 / 255>>3 / ~0 → 182
+bit_shift|fn main() -> i32 { let one: u64 = 1; let sh: u64 = one << 40; let hi: i32 = (sh >> 33) as i32; let x: i32 = 1 << 4; let y: i32 = 255 >> 3; let z: i32 = ~0; return hi + x + y + (z & 1) * 7; }
+# bool_short：`and` / `or` **短路求值**（守卫写法 `n != 0 and 100 / n > 5`：短路坏掉就 100/0 崩掉，
+#   退出码立刻不同）+ `not` + `!=` → 21 + 44 = 65
+bool_short|fn check(n: i32) -> i32 { if (n != 0 and 100 / n > 5) { return 1; } return 2; } fn check2(n: i32) -> i32 { if (n == 0 or 100 / n > 5) { return 4; } return 5; } fn main() -> i32 { let guard = check(0) * 10 + check(10); let guard2 = check2(0) * 10 + check2(10); if (not (guard == 21)) { return 98; } if (not (guard2 == 44)) { return 97; } return guard + guard2; }
+# wide64：**64 位算术端到端**（u64 8e9 加/除/比较、i64 -5e9 / 1e9、fact(20) 超 2^32）→ 10
+wide64|fn fact(n: u64) -> u64 { if (n <= 1) { return 1; } return n * fact(n - 1); } fn main() -> i32 { let a: u64 = 4000000000; let b: u64 = 4000000000; let sum: u64 = a + b; let half: u64 = sum / 2; let neg: i64 = 0 - 5000000000; let q: i64 = neg / 1000000000; let f: u64 = fact(20); let big: u64 = f / 1000000000000000000; var score: i32 = 0; if (sum > 4294967296) { score = score + 1; } if (half == a) { score = score + 2; } score = score + (q as i32) + 10; score = score + (big as i32); return score; }
+# var_as：**`var` 声明 + `as` 截断链**（i64 → u8 / u32 → i32 → u16 → u8；70000 as u16 = 4464）→ 100
+var_as|fn main() -> i32 { var a: i64 = 70000; var b: u8 = a as u8; var c: u32 = a as u32; var d: i32 = c as i32; var e: u16 = d as u16; var f: i32 = (e as i32) - 4100; var g: i32 = 0 - f; var h: i32 = g as u8 as i32; return (b as i32) + h - 160; }
+# str_escape_len：**字符串值 + @len**（\t \n \" 转义、3 字节 UTF-8、空串）→ 8+5+9+0+9 = 31
+#   注：字符串里的十六进制转义（`"\x41"`）后端**不解码**（@len 算成 3），见 NOTE (i)。
+str_escape_len|fn main() -> i32 { let a = "tab\there"; let b = "line\n"; let c = "中文字"; let d = ""; let e = "quote\"end"; var total: usize = @len(a) + @len(b) + @len(c) + @len(d); total = total + @len(e); return total as i32; }
+# comptime_scalar：**comptime 块**（块尾表达式 / 引用外层 const / 循环 + 赋值 / 条件 / 局部 `let x = comptime`）→ 49
+comptime_scalar|const N: usize = 3; const M: usize = comptime { N * 2 }; const FLAG: bool = comptime { N > 0 }; const SQ: i32 = comptime { let a = 3; let b = 4; a * a + b * b }; const LOOP: i32 = comptime { var i = 0; var acc = 0; while (i < 5) { acc = acc + i; i = i + 1; } acc }; fn main() -> i32 { var score: i32 = 0; if (FLAG) { score = score + 1; } score = score + (M as i32) + SQ; score = score + LOOP; let lit: i32 = comptime { 1 + 2 * 3 }; score = score + lit; return score; }
+# comptime_reflect：**comptime 反射**——数值族（@sizeOf 16 + @alignOf 8 + @fieldCount 2 + @typeKind 5 = 31）
+#   决定退出码；字符串族 @typeName/@fieldName/@variantName 打印 "Point y blue"（15b 逐字节比对）。
+comptime_reflect|import std.io; struct Point { x: i32  y: i32 } struct Pair { a: Point  b: i64 } enum Color { red green blue } const SZ: usize = comptime { @sizeOf(Pair) }; const AL: usize = comptime { @alignOf(Pair) }; const FC: usize = comptime { @fieldCount(Pair) }; const TK: i32 = comptime { @typeKind(Pair) }; const TN: str = comptime { @typeName(Point) }; const F1: str = comptime { @fieldName(Point, 1) }; const V2: str = comptime { @variantName(Color, 2) }; fn main() -> i32 { io.print(TN); io.print(" "); io.print(F1); io.print(" "); io.println(V2); return (SZ as i32) + (AL as i32) + (FC as i32) + TK; }
 # NOTE 本表**没有**覆盖、且后端目前会拒绝/算错的形状（均可复现：参考实现正常构建并给出退出码，
 #      后端 `selfhost/calc.z` 拒绝。括号里是参考实现的退出码）：
 #   ~~(a) `x as i64` 等 as 强制转换~~ —— **M3-194 已支持**（整数类型，C 语义；浮点显式拒绝），见 ALGOS 的 as_cast；
@@ -532,11 +569,136 @@ integration_flow|error Bad { empty: i32 } struct Item { id: i32  qty: i32 } enum
 #   ~~(g) `match f(...) { .big(a) => { 赋值语句; } ... }`~~ —— **M3-194 已修**（主语是被调方的打包字，
 #       修前静默算错：参考 9、后端 0），见 ALGOS 的 match_call_assign。修后还必须先 `let r = f(...)` 的写法
 #       也已同时正确（两种形态都有门禁）。
+#   (h) **十六进制整数字面量** `0xFF`（以及 `let m = 5 & 0xFF;` 这类掩码写法）—— 后端
+#       `calc: bad expression`（无 E0901 说明）。bit_ops / bit_shift 因此全用十进制字面量（参考 255）；
+#   (i) **字符串里的十六进制转义** `"\x41"`：后端编译通过但 **@len 算错**（`"\x41"` → 3、`"A\x42"` → 4、
+#       `"\x41\x42"` → 6；参考实现是 1 / 2 / 2）—— *静默算错*，所以 str_escape_len 只用 \t \n \"；
+#   (j) **`mut` 结构体形参** `fn bump(mut p: P)`：后端**编译通过却产出会段错误的二进制**
+#       （`z build` → 参考 5；后端 → 139 segfault）—— 比拒绝更糟，属于必须修的后端缺陷；
+#   (k) `mut` 切片形参写穿 `fn w(mut xs: []i32) { xs[0] = ...; }` —— 后端 `calc: bad expression`
+#       （所以 defer 条目只能 defer `io.*` / 用户函数调用，不能用 defer 做赋值，参考 3）；
+#   (l) `@len` 作用于 **str 常量**（`const S: str = "hello"; let s = S; @len(s)`）—— 后端显式拒绝
+#       `E0901: comptime 常量 S 是 str 值，表达式位置不支持（只有 io.print/io.println 的实参位置
+#       能把它物化成数据段字符串）`（参考 5）。(b) 的同族；comptime_reflect 的字符串族因此只打印、
+#       不用 @len 进退出码。
 ALGOS
     if [ -z "$afail" ]; then
         ok "Z backend agrees with the reference compiler on $acount algorithm programs"
     else
         bad "Z backend vs reference" "$afail"
+    fi
+fi
+
+# 15b) ALGOS 的**加强版比对**：对上一步里"两侧都能产出相同 stdout"的条目再比一遍 stdout（逐字节）。
+#      主表历史上只比退出码（后端专有的 write_int/write_str 在参考实现里不存在），但 defer 的
+#      **LIFO 顺序**、io.print_uint 的十进制形态、反射的字符串族只体现在 stdout 上，退出码看不出。
+#      这里的 zprog 用 sed 从上面的 ALGOS 表里就地取出（单一真源，避免两份副本漂移）。
+if [ -x "$TMP/zcalc" ]; then
+    sfail=""
+    scount=0
+    for sname in defer_lifo defer_early print_uint comptime_reflect; do
+        scount=$((scount + 1))
+        sprg=$(sed -n "/^$sname|/s/^[^|]*|//p" tests/selfhost/run.sh | head -1)
+        if [ -z "$sprg" ]; then
+            sfail="$sfail {$sname: no-zprog}"
+            continue
+        fi
+        if ! "$Z" build "tests/selfhost/progs/$sname.z" -o "$TMP/sref-$sname" >/dev/null 2>&1; then
+            sfail="$sfail {$sname: ref-build}"
+            continue
+        fi
+        if ! "$TMP/zcalc" "$TMP/sz-$sname" "$sprg" >/dev/null 2>&1; then
+            sfail="$sfail {$sname: zback-build}"
+            continue
+        fi
+        chmod +x "$TMP/sz-$sname" 2>/dev/null || true
+        "$TMP/sref-$sname" >"$TMP/sref-$sname.out" 2>/dev/null
+        "$TMP/sz-$sname" >"$TMP/sz-$sname.out" 2>/dev/null
+        if ! cmp -s "$TMP/sref-$sname.out" "$TMP/sz-$sname.out"; then
+            sfail="$sfail {$sname: stdout: $(tr '\n' '/' <"$TMP/sref-$sname.out") vs $(tr '\n' '/' <"$TMP/sz-$sname.out")}"
+        fi
+    done
+    if [ -z "$sfail" ]; then
+        ok "Z backend stdout is byte-identical to the reference on $scount output-visible programs (defer LIFO order, print_uint, reflection names)"
+    else
+        bad "Z backend stdout vs reference" "$sfail"
+    fi
+fi
+
+# 15c) 跨文件 **`import` via `z.pkg` 路径依赖**的交叉验证（ALGOS 表放不下，原因见上面注释）。
+#      现场建一个两包工程：参考实现 `z build src/main.z`、Z 后端 `calc @<同一文件>` 各编一份，
+#      退出码必须相同（后端要与参考实现走同一套 "向上找最近的 z.pkg → <dep>/src/main.z" 规则）。
+if [ -x "$TMP/zcalc" ]; then
+    IAZ="$TMP/import-algos"
+    rm -rf "$IAZ"
+    mkdir -p "$IAZ/app/src" "$IAZ/helper/src"
+    cat > "$IAZ/app/z.pkg" <<'ZEOF'
+[package]
+name = "app"
+version = "0.1.0"
+edition = "z2026"
+description = "ALGOS cross-file import gate"
+license = "MIT"
+
+[dependencies]
+helper = { path = "../helper", version = "^0.1.0" }
+ZEOF
+    cat > "$IAZ/helper/z.pkg" <<'ZEOF'
+[package]
+name = "helper"
+version = "0.1.0"
+edition = "z2026"
+description = "helper module"
+license = "MIT"
+ZEOF
+    cat > "$IAZ/helper/src/helper.z" <<'ZEOF'
+module helper;
+
+pub fn clamp_byte(x: i32) -> i32 {
+    if (x < 0) {
+        return 0;
+    }
+    if (x > 255) {
+        return 255;
+    }
+    return x;
+}
+
+pub fn checksum3(a: i32, b: i32, c: i32) -> i32 {
+    return (a * 7 + b * 11 + c * 13) % 251;
+}
+ZEOF
+    cat > "$IAZ/app/src/main.z" <<'ZEOF'
+module main;
+
+import helper;
+
+fn main() -> i32 {
+    var h = 0;
+    var i = 0;
+    while (i < 200) {
+        h = checksum3(h, i, clamp_byte(i * 3));
+        i = i + 1;
+    }
+    return h;
+}
+ZEOF
+    ( cd "$IAZ/app" && "$Z" pkg update >/dev/null 2>&1 )
+    ia_r="?"
+    if ( cd "$IAZ/app" && "$Z" build src/main.z -o "$IAZ/r.bin" >/dev/null 2>&1 ); then
+        "$IAZ/r.bin" >/dev/null 2>&1
+        ia_r=$?
+    fi
+    ia_s="?"
+    if "$TMP/zcalc" "$IAZ/s.bin" "@$IAZ/app/src/main.z" >/dev/null 2>&1; then
+        chmod +x "$IAZ/s.bin" 2>/dev/null || true
+        "$IAZ/s.bin" >/dev/null 2>&1
+        ia_s=$?
+    fi
+    if [ "$ia_r" != "?" ] && [ "$ia_s" != "?" ] && [ "$ia_r" = "$ia_s" ]; then
+        ok "cross-file import (z.pkg path dependency): app+helper exits $ia_s, same as the reference"
+    else
+        bad "cross-file import (z.pkg path dependency)" "{ref=$ia_r zback=$ia_s}"
     fi
 fi
 
@@ -2321,10 +2483,13 @@ fi
 #       ① 面内 6 个函数（ascii_lower_byte / ascii_upper_byte / eql / starts_with /
 #          ends_with / count_byte）在**字面量与变量两种实参**上，stdout 逐字节等于参考实现
 #         且退出码相同（含空串、长度不等、后缀/前缀错位这些边界）；
-#       ② 面外调用**必须是显式 E0901 且不产出二进制**：`?usize` 家族（find/index_of…）、
+#       ② 面外调用**必须是显式 E0901 且不产出二进制**：`find_from`（三个实参）、
 #          utf8/codepoint 家族、以及非字符串实参。
-#       注：本映射**当前解锁 0 个 tests/cases 用例**（那 6 个 std.text 用例各自还撞着
-#       字符字面量 / `?T` / 泛型 / import 条数上限）—— 门禁只钉"映射本身正确"。
+#       注：`?usize` 家族（find / find_naive / find_scalar / index_of）在本轮 `?T` 切片之后
+#       **已支持** `let x = text.find(hay, needle);` 形态（门禁 50 钉它）；表达式位置仍然
+#       显式 E0901，本节的"面外"用例因此改为 `find_from` 与表达式位置的 `find`。
+#       那 6 个 std.text 用例里 3 个（optionals / test_attributes / text_search）已翻绿，
+#       其余仍撞各自的墙（字符字面量 / 泛型 / import 条数上限）。
 if [ -x "$TMP/zcalc" ]; then
     TXG="$TMP/stdtext"
     mkdir -p "$TXG"
@@ -2444,7 +2609,7 @@ fn main() -> i32 {
 ZEOF
     txg_case vars "$TXG/vars.z" "false"
 
-    # (c) 面外：`?usize` 家族必须点名（可空是 E0401 家族，不是"忘了实现"）
+    # (c) 面外：`find_from`（三个实参）与表达式位置的 `find` 都必须点名
     cat > "$TXG/find.z" <<'ZEOF'
 module main;
 
@@ -2452,13 +2617,28 @@ import std.io;
 import std.text;
 
 fn main() -> i32 {
-    let p = text.find("abcabc", "bca");
+    let p = text.find_from("abcabc", "bca", 0);
     io.print_int(1);
     io.newline();
     return 0;
 }
 ZEOF
-    txg_refuse find "$TXG/find.z" "\`text.find\` — 它返回 \`?usize\`"
+    txg_refuse find "$TXG/find.z" "find_from"
+    cat > "$TXG/findexpr.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.text;
+
+fn main() -> i32 {
+    if (text.find("abcabc", "bca") == 1) {
+        io.print_int(1);
+        io.newline();
+    }
+    return 0;
+}
+ZEOF
+    txg_refuse findexpr "$TXG/findexpr.z" "语句形态"
 
     # (d) 面外：utf8/codepoint 家族
     cat > "$TXG/utf8.z" <<'ZEOF'
@@ -3029,6 +3209,470 @@ ZEOF
         ok "core.clamp_f64 / mem.heap_alloc / block-level defer are explicit E0901 naming the construct, with no binary emitted"
     else
         bad "value channel / statement layer / defer / std.core+std.mem gate" "$vg_msg"
+    fi
+fi
+
+
+# 49) **`u64` 参数 / 无符号比较门禁**（交接项：`let x = <大字面量>` 之外的第二条进入路径）
+#
+#     背景（真实缺陷）：上一轮的 FE_CTX_U64W 只覆盖 `let x = <超 i64 的字面量>`。同一个
+#     u64 值一旦**经形参**（`fn gt0(u: u64) -> bool { return u > 0; }`）进来，后端就退回
+#     64 位**有符号** `setcc`：`gt0(18446744073709551615)` 打成 `false`（参考实现 `true`）。
+#     `as u64` 转换、声明类型是 u64 的结构体字段两条路径同样漏。
+#     修法：序言按形参类型置 FE_CTX_U64W 并在每函数开头清表；`fe_operand_is_wide` 认
+#     `as u64` / `u64` 字段 / 外层括号；`let` 绑定按标注 + 传播置位（见 std/selfexpr.z）。
+#
+#     判据：① 参考实现与 Z 后端都产出可执行文件；② stdout 逐字节相同 + 退出码相同；
+#     ③ 期望值**钉住**（2^63 两侧各取一点，只看"两边一致"不够：两边一起退化也会一致）；
+#     ④ 有符号值必须仍然按有符号比（`signed_param(-1)` = false 等），防"一律改成无符号"。
+if [ -x "$TMP/zcalc" ]; then
+    U64P="$TMP/u64p"
+    mkdir -p "$U64P"
+    u64p_ok=1
+    u64p_msg=""
+    u64p_case() { # $1 = 名字 $2 = 源码 $3 = 必须出现的 stdout 片段
+        u64p_name="$1"; u64p_src="$2"; u64p_pin="$3"
+        if ! "$Z" build "$u64p_src" -o "$U64P/$u64p_name.ref" >"$U64P/$u64p_name.reflog" 2>&1; then
+            u64p_ok=0; u64p_msg="$u64p_msg $u64p_name(reference-build)"; return
+        fi
+        if ! "$TMP/zcalc" "$U64P/$u64p_name.zbin" "@$u64p_src" >"$U64P/$u64p_name.clog" 2>&1; then
+            u64p_ok=0; u64p_msg="$u64p_msg $u64p_name(Z-build:$(tail -1 "$U64P/$u64p_name.clog"))"; return
+        fi
+        chmod +x "$U64P/$u64p_name.zbin" 2>/dev/null || true
+        "$U64P/$u64p_name.ref" >"$U64P/$u64p_name.ref.out" 2>/dev/null
+        u64p_rrc=$?
+        "$U64P/$u64p_name.zbin" >"$U64P/$u64p_name.z.out" 2>/dev/null
+        u64p_zrc=$?
+        if ! cmp -s "$U64P/$u64p_name.ref.out" "$U64P/$u64p_name.z.out"; then
+            u64p_ok=0; u64p_msg="$u64p_msg $u64p_name(stdout-diff:$(diff "$U64P/$u64p_name.ref.out" "$U64P/$u64p_name.z.out" | head -2 | tr '\n' ' '))"; return
+        fi
+        if [ "$u64p_rrc" != "$u64p_zrc" ]; then
+            u64p_ok=0; u64p_msg="$u64p_msg $u64p_name(rc ref=$u64p_rrc z=$u64p_zrc)"; return
+        fi
+        if ! grep -qF "$u64p_pin" "$U64P/$u64p_name.z.out"; then
+            u64p_ok=0; u64p_msg="$u64p_msg $u64p_name(pin missing: $u64p_pin)"; return
+        fi
+        :
+    }
+    # (a) u64 形参：2^63 两侧 + 与另一形参比 + usize 形参
+    cat > "$U64P/param.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn gt0(u: u64) -> bool {
+    return u > 0;
+}
+
+fn lt0(u: u64) -> bool {
+    return u < 0;
+}
+
+fn gt_big(u: u64) -> bool {
+    return u > 9223372036854775807;
+}
+
+fn cmp2(u: u64, v: u64) -> bool {
+    return u > v;
+}
+
+fn sz_cmp(n: usize) -> bool {
+    return n > 9223372036854775807;
+}
+
+fn main() -> !void {
+    let hi: u64 = 18446744073709551615;
+    let edge: u64 = 9223372036854775808;
+    let below: u64 = 9223372036854775807;
+    io.print("gt0_hi=");
+    io.print_bool(gt0(hi));
+    io.newline();
+    io.print("gt0_edge=");
+    io.print_bool(gt0(edge));
+    io.newline();
+    io.print("gt0_below=");
+    io.print_bool(gt0(below));
+    io.newline();
+    io.print("lt0_hi=");
+    io.print_bool(lt0(hi));
+    io.newline();
+    io.print("gt_big_hi=");
+    io.print_bool(gt_big(hi));
+    io.newline();
+    io.print("cmp2_hi_edge=");
+    io.print_bool(cmp2(hi, edge));
+    io.newline();
+    io.print("cmp2_below_edge=");
+    io.print_bool(cmp2(below, edge));
+    io.newline();
+    io.print("sz_cmp_hi=");
+    io.print_bool(sz_cmp(hi));
+    io.newline();
+}
+ZEOF
+    u64p_case param "$U64P/param.z" "gt0_hi=true"
+    # (b) u64 结构体字段 + 字段对字段
+    cat > "$U64P/field.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Box {
+    big: u64,
+    small: u64,
+    neg: i64,
+}
+
+fn field_gt(b: Box) -> bool {
+    return b.big > 0;
+}
+
+fn field_cmp(b: Box) -> bool {
+    return b.big > b.small;
+}
+
+fn field_neg(b: Box) -> bool {
+    return b.neg > 0;
+}
+
+fn main() -> !void {
+    let b: Box = Box { big: 18446744073709551615, small: 5, neg: 0 - 1 };
+    io.print("field_gt=");
+    io.print_bool(field_gt(b));
+    io.newline();
+    io.print("field_cmp=");
+    io.print_bool(field_cmp(b));
+    io.newline();
+    io.print("field_neg=");
+    io.print_bool(field_neg(b));
+    io.newline();
+}
+ZEOF
+    u64p_case field "$U64P/field.z" "field_cmp=true"
+    # (c) `as u64` / `let` 传播 / 括号 + 有符号侧不许被"一律无符号"污染
+    cat > "$U64P/cast.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn via_cast(u: u64) -> bool {
+    return u as u64 > 0;
+}
+
+fn via_paren(u: u64) -> bool {
+    return (u as u64) > 0;
+}
+
+fn via_let(u: u64) -> bool {
+    let v = u;
+    return v > 0;
+}
+
+fn via_annot(x: i64) -> bool {
+    let v: u64 = x as u64;
+    return v > 0;
+}
+
+fn signed_param(n: i64) -> bool {
+    return n > 0;
+}
+
+fn signed_local() -> bool {
+    let n: i64 = 0 - 1;
+    return n > 0;
+}
+
+fn main() -> !void {
+    let hi: u64 = 18446744073709551615;
+    io.print("via_cast=");
+    io.print_bool(via_cast(hi));
+    io.newline();
+    io.print("via_paren=");
+    io.print_bool(via_paren(hi));
+    io.newline();
+    io.print("via_let=");
+    io.print_bool(via_let(hi));
+    io.newline();
+    io.print("via_annot=");
+    io.print_bool(via_annot(0 - 1));
+    io.newline();
+    io.print("signed_param=");
+    io.print_bool(signed_param(0 - 1));
+    io.newline();
+    io.print("signed_local=");
+    io.print_bool(signed_local());
+    io.newline();
+}
+ZEOF
+    u64p_case cast "$U64P/cast.z" "via_annot=true"
+    # 钉住"有符号侧没被污染"：这两个值必须分别是 false / false
+    if [ "$u64p_ok" = "1" ]; then
+        if ! grep -qx "signed_param=false" "$U64P/cast.z.out" || ! grep -qx "signed_local=false" "$U64P/cast.z.out"; then
+            u64p_ok=0; u64p_msg="$u64p_msg signed-side-polluted"
+        fi
+    fi
+    if [ "$u64p_ok" = "1" ]; then
+        ok "u64 through parameters / struct fields / as-casts: 3 programs (2^63 both sides, param-vs-param, usize param, u64 field, field-vs-field, as/let/paren propagation, signed side untouched) print byte-identical stdout to the reference"
+    else
+        bad "u64 parameter / unsigned comparison gate" "$u64p_msg"
+    fi
+fi
+
+# 50) **`?T`（可空）门禁**：两槽表示 + 三种消费形态 + 提升
+#
+#     背景：`bash tools/ccself_gaps.sh` 里 `optionals` / `test_attributes` / `text_search` 三个
+#     用例都卡在同一堵墙：`text.find` 返回 `?usize`，而后端没有 `?T` 的表示（显式 E0901）。
+#     本切片落地了**两槽**表示（tag 槽 + payload 槽，VKIND = FE_VK_OPTL）与三个消费形态：
+#     `if (x) |v| { … } else { … }`、`x orelse y`（惰性）、`x.?`（null → 与参考实现同形的
+#     `z panic: null unwrap` + SIGABRT）；生产形态只有 `let x = text.find(hay, needle);`
+#     与 `let x: ?T = <标量>;`（提升）。
+#
+#     判据：① 参考实现与 Z 后端都产出可执行文件；② stdout 逐字节相同 + 退出码相同；
+#     ③ 期望值钉住（命中/未命中/空 needle 三种搜索路径 + 三个等价的 find 内核）；
+#     ④ 越界形态必须显式 E0901 且**不产出二进制**（跨函数 `?T` 返回/形参、可空值当标量用、
+#        `find` 出现在表达式位置、`find_from`、`orelse` 左操作数不是可空符号）。
+if [ -x "$TMP/zcalc" ]; then
+    OPT="$TMP/optgate"
+    mkdir -p "$OPT"
+    opt_ok=1
+    opt_msg=""
+    opt_case() { # $1 = 名字 $2 = 源码 $3 = 必须出现的 stdout 片段
+        opt_name="$1"; opt_src="$2"; opt_pin="$3"
+        if ! "$Z" build "$opt_src" -o "$OPT/$opt_name.ref" >"$OPT/$opt_name.reflog" 2>&1; then
+            opt_ok=0; opt_msg="$opt_msg $opt_name(reference-build)"; return
+        fi
+        if ! "$TMP/zcalc" "$OPT/$opt_name.zbin" "@$opt_src" >"$OPT/$opt_name.clog" 2>&1; then
+            opt_ok=0; opt_msg="$opt_msg $opt_name(Z-build:$(tail -1 "$OPT/$opt_name.clog"))"; return
+        fi
+        chmod +x "$OPT/$opt_name.zbin" 2>/dev/null || true
+        "$OPT/$opt_name.ref" >"$OPT/$opt_name.ref.out" 2>/dev/null
+        opt_rrc=$?
+        "$OPT/$opt_name.zbin" >"$OPT/$opt_name.z.out" 2>/dev/null
+        opt_zrc=$?
+        if ! cmp -s "$OPT/$opt_name.ref.out" "$OPT/$opt_name.z.out"; then
+            opt_ok=0; opt_msg="$opt_msg $opt_name(stdout-diff:$(diff "$OPT/$opt_name.ref.out" "$OPT/$opt_name.z.out" | head -2 | tr '\n' ' '))"; return
+        fi
+        if [ "$opt_rrc" != "$opt_zrc" ]; then
+            opt_ok=0; opt_msg="$opt_msg $opt_name(rc ref=$opt_rrc z=$opt_zrc)"; return
+        fi
+        if ! grep -qF "$opt_pin" "$OPT/$opt_name.z.out"; then
+            opt_ok=0; opt_msg="$opt_msg $opt_name(pin missing: $opt_pin)"; return
+        fi
+        :
+    }
+    opt_refuse() { # $1 = 名字 $2 = 源码 $3 = 诊断里必须出现的片段
+        opt_name="$1"; opt_src="$2"; opt_pat="$3"
+        rm -f "$OPT/$opt_name.zbin"
+        if "$TMP/zcalc" "$OPT/$opt_name.zbin" "@$opt_src" >"$OPT/$opt_name.clog" 2>&1; then
+            opt_ok=0; opt_msg="$opt_msg $opt_name(silently-accepted)"; return
+        fi
+        if [ -e "$OPT/$opt_name.zbin" ]; then
+            opt_ok=0; opt_msg="$opt_msg $opt_name(binary-emitted)"; return
+        fi
+        if ! grep -q "E0901" "$OPT/$opt_name.clog" || ! grep -qF "$opt_pat" "$OPT/$opt_name.clog"; then
+            opt_ok=0; opt_msg="$opt_msg $opt_name(not-an-explicit-refusal)"
+            return
+        fi
+        :
+    }
+    # (a) `text.find` 命中 / 未命中 / 空 needle + `if |v|` / else / orelse / .? / `?i32` 提升
+    cat > "$OPT/opt.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.text;
+
+fn main() -> !void {
+    let hay = "hello world";
+    let found = text.find(hay, "world");
+    if (found) |idx| {
+        io.print("found=");
+        io.print_int(idx as i64);
+        io.newline();
+    } else {
+        io.println("found=none");
+    }
+    let missing = text.find(hay, "zzz");
+    if (missing) |idx| {
+        io.println("missing=some");
+    } else {
+        io.println("missing=none");
+    }
+    let dflt = missing orelse 999;
+    io.print("orelse=");
+    io.print_int(dflt as i64);
+    io.newline();
+    let forced = found.?;
+    io.print("unwrap=");
+    io.print_int(forced as i64);
+    io.newline();
+    let empty = text.find(hay, "");
+    if (empty) |idx| {
+        io.print("empty=");
+        io.print_int(idx as i64);
+        io.newline();
+    }
+    let promoted: ?i32 = 42;
+    if (promoted) |v| {
+        io.print("promoted=");
+        io.print_int(v as i64);
+        io.newline();
+    }
+}
+ZEOF
+    opt_case opt "$OPT/opt.z" "empty=0"
+    # (b) 三个搜索内核（find / find_naive / find_scalar）与 index_of 结果必须相同
+    cat > "$OPT/kernels.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.text;
+
+fn main() -> !void {
+    let hay = "the quick brown fox jumps over the lazy dog";
+    let a = text.find(hay, "fox");
+    if (a) |i| {
+        io.print("find=");
+        io.print_int(i as i64);
+        io.newline();
+    }
+    let b = text.find_naive(hay, "fox");
+    if (b) |i| {
+        io.print("naive=");
+        io.print_int(i as i64);
+        io.newline();
+    }
+    let c = text.find_scalar(hay, "fox");
+    if (c) |i| {
+        io.print("scalar=");
+        io.print_int(i as i64);
+        io.newline();
+    }
+    let d = text.index_of(hay, "fox");
+    if (d) |i| {
+        io.print("index_of=");
+        io.print_int(i as i64);
+        io.newline();
+    }
+    let e = text.find_scalar(hay, "cat");
+    if (e) |i| {
+        io.println("cat=some");
+    } else {
+        io.println("cat=none");
+    }
+}
+ZEOF
+    opt_case kernels "$OPT/kernels.z" "find=16"
+    # (c) `?u64` 载荷仍按无符号比（`?T` 与 FE_CTX_U64W 的交叉点）
+    cat > "$OPT/optu64.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> !void {
+    let big: ?u64 = 18446744073709551615;
+    if (big) |v| {
+        io.print("big_gt0=");
+        io.print_bool(v > 0);
+        io.newline();
+        io.print("big=");
+        io.print_uint(v);
+        io.newline();
+    } else {
+        io.println("big=none");
+    }
+}
+ZEOF
+    opt_case optu64 "$OPT/optu64.z" "big_gt0=true"
+    # (d) 越界形态：显式 E0901 且不产出二进制
+    cat > "$OPT/rf_opt_scalar.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+import std.text;
+
+fn main() -> !void {
+    let found = text.find("abc", "b");
+    io.print_int(found as i64);
+    io.newline();
+}
+ZEOF
+    opt_refuse rf_opt_scalar "$OPT/rf_opt_scalar.zsrc" "可空值"
+    cat > "$OPT/rf_opt_ret.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn maybe(n: i32) -> ?usize {
+    if (n > 0) {
+        return 1;
+    }
+    return null;
+}
+
+fn main() -> !void {
+    io.print_int((maybe(1) orelse 0) as i64);
+    io.newline();
+}
+ZEOF
+    opt_refuse rf_opt_ret "$OPT/rf_opt_ret.zsrc" "返回类型"
+    cat > "$OPT/rf_opt_param.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn take(x: ?usize) -> i32 {
+    return 1;
+}
+
+fn main() -> !void {
+    io.print_int(take(1) as i64);
+    io.newline();
+}
+ZEOF
+    opt_refuse rf_opt_param "$OPT/rf_opt_param.zsrc" "形参"
+    cat > "$OPT/rf_find_expr.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+import std.text;
+
+fn main() -> !void {
+    io.print_bool(text.find("abc", "b") == 1);
+    io.newline();
+}
+ZEOF
+    opt_refuse rf_find_expr "$OPT/rf_find_expr.zsrc" "语句形态"
+    cat > "$OPT/rf_find_from.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+import std.text;
+
+fn main() -> !void {
+    let x = text.find_from("abc", "b", 0);
+    io.print_bool(x);
+    io.newline();
+}
+ZEOF
+    opt_refuse rf_find_from "$OPT/rf_find_from.zsrc" "find_from"
+    cat > "$OPT/rf_orelse.zsrc" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> !void {
+    let y = 5 orelse 9;
+    io.print_int(y as i64);
+    io.newline();
+}
+ZEOF
+    opt_refuse rf_orelse "$OPT/rf_orelse.zsrc" "orelse"
+    if [ "$opt_ok" = "1" ]; then
+        ok '?T at two slots: text.find/find_naive/find_scalar/index_of + if (x) |v| + orelse + .? + ?T promotion (incl. ?u64 payload compared unsigned) print byte-identical stdout to the reference'
+        ok '?T out-of-scope forms (cross-function return/parameter, optional used as a scalar, find in expression position, find_from, orelse on a non-optional) are explicit E0901 with no binary emitted'
+    else
+        bad "`?T` (optional) gate" "$opt_msg"
     fi
 fi
 

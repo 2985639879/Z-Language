@@ -1,0 +1,31 @@
+module main;
+
+// 参考实现版：**64 位算术端到端**（u64 高半区加/除/比较、i64 负数除法、fact(20) 超 2^32）。
+// fact(20) = 2432902008176640000，/10^18 = 2；a+b = 8e9 > 2^32，/2 == a。
+fn fact(n: u64) -> u64 {
+    if (n <= 1) {
+        return 1;
+    }
+    return n * fact(n - 1);
+}
+
+fn main() -> i32 {
+    let a: u64 = 4000000000;
+    let b: u64 = 4000000000;
+    let sum: u64 = a + b;
+    let half: u64 = sum / 2;
+    let neg: i64 = 0 - 5000000000;
+    let q: i64 = neg / 1000000000;
+    let f: u64 = fact(20);
+    let big: u64 = f / 1000000000000000000;
+    var score: i32 = 0;
+    if (sum > 4294967296) {
+        score = score + 1;
+    }
+    if (half == a) {
+        score = score + 2;
+    }
+    score = score + (q as i32) + 10;
+    score = score + (big as i32);
+    return score;
+}
