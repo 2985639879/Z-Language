@@ -1,24 +1,51 @@
 module main;
 
-// 阶段 B2 CLI：用 **Z 版 parser** 输出与 `z ast` 同格式的顶层声明 dump。
+// 阶段 B2/B3 CLI：用 **Z 版 parser** 输出与 `z ast` / `z ast --stmts` 同格式的 dump。
 //
-//   ./z run selfhost/ast.z <file...>
+//   ./z run selfhost/ast.z <file...>            # 声明级 dump（对应 `z ast`）
+//   ./z run selfhost/ast.z --stmts <file...>    # 语句/表达式 dump（对应 `z ast --stmts`）
+//
+// 这是 `z ast --parser=self`（RFC-0089 M2）驱动的那个可执行文件：CLI 先定位 `zast`
+// （$Z_SELF_PARSER → <z 目录>/zast → zig-out/bin/zast），再把它与参考实现的 dump 逐字节比对，
+// **只有全等才输出**。因此本文件必须严格拒绝不认识的前置选项 —— 否则 `--parser=self`
+// 这类参数会被这里误当成 `--stmts`（旧版只看前两个字节 `--`）：
 
 import std.fs;
 import std.io;
 import std.process;
 import std.selfparse;
 
+// 只认 `--stmts` 这一个前置选项（'--' = 45/45，'stmts' = 115/116/109/116/115）。
+fn is_stmts_flag(a: str) -> bool {
+    if (@len(a) != 7) {
+        return false;
+    }
+    if (a[0] != 45 or a[1] != 45) {
+        return false;
+    }
+    return a[2] == 115 and a[3] == 116 and a[4] == 109 and a[5] == 116 and a[6] == 115;
+}
+
+fn is_option(a: str) -> bool {
+    return @len(a) >= 2 and a[0] == 45 and a[1] == 45;
+}
+
 fn main() -> i32 {
-    let first = process.proc_arg(1);
+    let argc = process.proc_argc();
     var want_stmts = false;
     var base: usize = 1;
-    if (@len(first) >= 2 and first[0] == 45 and first[1] == 45) {
-        want_stmts = true;
-        base = 2;
+    if (argc >= 2) {
+        let first = process.proc_arg(1);
+        if (is_stmts_flag(first)) {
+            want_stmts = true;
+            base = 2;
+        } else if (is_option(first)) {
+            io.eprintln("zast: unknown option (only --stmts is accepted)");
+            io.eprintln("  usage: zast [--stmts] <file...>");
+            return 2;
+        }
     }
     var idx: usize = base;
-    let argc = process.proc_argc();
     while (idx < argc) {
         let path = process.proc_arg(idx);
         let src = fs.fs_read_file(path) catch |e| {

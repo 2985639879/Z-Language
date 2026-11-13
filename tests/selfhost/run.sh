@@ -555,6 +555,15 @@ comptime_scalar|const N: usize = 3; const M: usize = comptime { N * 2 }; const F
 # comptime_reflect：**comptime 反射**——数值族（@sizeOf 16 + @alignOf 8 + @fieldCount 2 + @typeKind 5 = 31）
 #   决定退出码；字符串族 @typeName/@fieldName/@variantName 打印 "Point y blue"（15b 逐字节比对）。
 comptime_reflect|import std.io; struct Point { x: i32  y: i32 } struct Pair { a: Point  b: i64 } enum Color { red green blue } const SZ: usize = comptime { @sizeOf(Pair) }; const AL: usize = comptime { @alignOf(Pair) }; const FC: usize = comptime { @fieldCount(Pair) }; const TK: i32 = comptime { @typeKind(Pair) }; const TN: str = comptime { @typeName(Point) }; const F1: str = comptime { @fieldName(Point, 1) }; const V2: str = comptime { @variantName(Color, 2) }; fn main() -> i32 { io.print(TN); io.print(" "); io.print(F1); io.print(" "); io.println(V2); return (SZ as i32) + (AL as i32) + (FC as i32) + TK; }
+# --- 扩充（46 → 48）：`-> str` 的两字返回 + 顶层 const 池容量 / 宽整数常量 ---
+#   `-> str`（本轮）：函数的返回类型是 `str` 时，出口把字符串值当作**两个机器字**交给调用方
+#   （rax = ptr、rdx = len）。退出码 43 = @len("zero")*10 + @len("hi\n") = 4*10+3 —— len 通道
+#   （rdx）一旦错位退出码立刻不同；stdout 另由 15b 逐字节比对。
+str_ret|import std.io; fn label(n: i32) -> str { match n { 0 => { return "zero"; } 1 => { return "one"; } else => { return "many"; } } } fn greet() -> str { return "hi\n"; } fn main() -> i32 { io.println(label(0)); io.println(label(1)); io.println(label(7)); io.print(greet()); return (@len(label(0)) * 10 + @len(greet())) as i32; }
+#   顶层 const 池：12 条 const（旧上限 FE_MAX_CONSTS = 8 会在第 9 条拒绝）+ 宽整数常量
+#   18446744073709551615 + comptime `as` 截断（5000000000 as i32 = 705032704）。
+#   退出码 55 = 1+2+…+10；stdout 两行十进制由 15b 逐字节比对。
+const_pool_wide|import std.io; const C0 = 1; const C1 = 2; const C2 = 3; const C3 = 4; const C4 = 5; const C5 = 6; const C6 = 7; const C7 = 8; const C8 = 9; const C9 = 10; const UMAX = 18446744073709551615; const TRUNC: i32 = 5000000000 as i32; fn main() -> i32 { io.print_uint(UMAX); io.newline(); io.print_int(TRUNC as i64); io.newline(); return (C0 + C1 + C2 + C3 + C4 + C5 + C6 + C7 + C8 + C9) as i32; }
 # NOTE 本表**没有**覆盖、且后端目前会拒绝/算错的形状（均可复现：参考实现正常构建并给出退出码，
 #      后端 `selfhost/calc.z` 拒绝。括号里是参考实现的退出码）：
 #   ~~(a) `x as i64` 等 as 强制转换~~ —— **M3-194 已支持**（整数类型，C 语义；浮点显式拒绝），见 ALGOS 的 as_cast；
@@ -596,7 +605,7 @@ fi
 if [ -x "$TMP/zcalc" ]; then
     sfail=""
     scount=0
-    for sname in defer_lifo defer_early print_uint comptime_reflect; do
+    for sname in defer_lifo defer_early print_uint comptime_reflect str_ret const_pool_wide; do
         scount=$((scount + 1))
         sprg=$(sed -n "/^$sname|/s/^[^|]*|//p" tests/selfhost/run.sh | head -1)
         if [ -z "$sprg" ]; then
@@ -619,7 +628,7 @@ if [ -x "$TMP/zcalc" ]; then
         fi
     done
     if [ -z "$sfail" ]; then
-        ok "Z backend stdout is byte-identical to the reference on $scount output-visible programs (defer LIFO order, print_uint, reflection names)"
+        ok "Z backend stdout is byte-identical to the reference on $scount output-visible programs (defer LIFO order, print_uint, reflection names, \`-> str\` return values, wide-u64 consts)"
     else
         bad "Z backend stdout vs reference" "$sfail"
     fi
@@ -1276,20 +1285,25 @@ if [ -x "$TMP/zlex" ]; then
     fi
 
     # (b) 未知/非法选项必须是错误（rc=2），且不得退化成"当成文件名"
+    # 注：`--parser=self` 自 RFC-0089 M2 起是**合法**选项（见第 56 项），所以这里用
+    # `--parser=bogus`（非法取值）与 `--nonsense`（不认识的选项）来钉住"选项必须被消费"。
     lx_ok=1; lx_why=""
     "$Z" lex --lexer=bogus examples/hello.z >"$TMP/lx_b1.txt" 2>&1; lx_rc1=$?
     "$Z" lex --nonsense examples/hello.z >"$TMP/lx_b2.txt" 2>&1; lx_rc2=$?
-    "$Z" ast --parser=self examples/hello.z >"$TMP/lx_b3.txt" 2>&1; lx_rc3=$?
+    "$Z" ast --parser=bogus examples/hello.z >"$TMP/lx_b3.txt" 2>&1; lx_rc3=$?
     "$Z" lex --lexer=self --nonsense examples/hello.z >"$TMP/lx_b4.txt" 2>&1; lx_rc4=$?
+    "$Z" ast --parser=self --nonsense examples/hello.z >"$TMP/lx_b5.txt" 2>&1; lx_rc5=$?
     [ "$lx_rc1" -eq 2 ] || { lx_ok=0; lx_why="$lx_why lex-invalid-lexer-rc=$lx_rc1"; }
     [ "$lx_rc2" -eq 2 ] || { lx_ok=0; lx_why="$lx_why lex-unknown-rc=$lx_rc2"; }
-    [ "$lx_rc3" -eq 2 ] || { lx_ok=0; lx_why="$lx_why ast-unknown-rc=$lx_rc3"; }
+    [ "$lx_rc3" -eq 2 ] || { lx_ok=0; lx_why="$lx_why ast-invalid-parser-rc=$lx_rc3"; }
     [ "$lx_rc4" -eq 2 ] || { lx_ok=0; lx_why="$lx_why lex-self-unknown-rc=$lx_rc4"; }
+    [ "$lx_rc5" -eq 2 ] || { lx_ok=0; lx_why="$lx_why ast-self-unknown-rc=$lx_rc5"; }
     grep -q "invalid --lexer value 'bogus'" "$TMP/lx_b1.txt" || { lx_ok=0; lx_why="$lx_why no-invalid-lexer-msg"; }
     grep -q "unknown option '--nonsense'" "$TMP/lx_b2.txt" || { lx_ok=0; lx_why="$lx_why no-unknown-option-msg"; }
-    grep -q "unknown option '--parser=self'" "$TMP/lx_b3.txt" || { lx_ok=0; lx_why="$lx_why no-ast-unknown-msg"; }
+    grep -q "invalid --parser value 'bogus'" "$TMP/lx_b3.txt" || { lx_ok=0; lx_why="$lx_why no-invalid-parser-msg"; }
+    grep -q "unknown option '--nonsense'" "$TMP/lx_b5.txt" || { lx_ok=0; lx_why="$lx_why no-ast-self-unknown-msg"; }
     # RFC-0089 §4 的原始 bug 形态：选项被当成路径（`--xxx toks=0 errors=1` / `read_failed`）且 rc=0
-    for bf in "$TMP/lx_b1.txt" "$TMP/lx_b2.txt" "$TMP/lx_b3.txt" "$TMP/lx_b4.txt"; do
+    for bf in "$TMP/lx_b1.txt" "$TMP/lx_b2.txt" "$TMP/lx_b3.txt" "$TMP/lx_b4.txt" "$TMP/lx_b5.txt"; do
         if grep -q -e "toks=" -e "read_failed" "$bf"; then
             lx_ok=0; lx_why="$lx_why silent-option-as-path($(basename "$bf"))"
         fi
@@ -2285,9 +2299,53 @@ fn main() -> i32 {
 }
 ZEOF
     ctg_refuse expr_arr "$CTG/expr_arr.z" "comptime"
+    # (h) **宽整数常量 + comptime `as` 截断**（本轮修掉的一个静默错值 + 一个真实墙）。
+    #     * `const TRUNC: i32 = 5000000000 as i32;` —— comptime 里的 `as` 从前只把类型名
+    #       **跳过去**、值原样保留，于是打印 5000000000（参考实现按 i32 截断成 705032704），
+    #       退出码看不出来：这是"能编但算得不一样"。这里把它钉进 stdout。
+    #     * `const BIG = 18446744073709551615;` —— 值 ≥ 2^63（参考实现推断成 `u64`）。
+    #       后端按"位模式 + 宽值种类"搬运它（`io.print_uint` 打出无符号十进制）。
+    cat > "$CTG/wide_const.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+const TRUNC: i32 = 5000000000 as i32;
+const BIG = 18446744073709551615;
+
+fn main() -> i32 {
+    io.print_int(TRUNC as i64);
+    io.print(" ");
+    io.print_uint(BIG);
+    io.newline();
+    return 0;
+}
+ZEOF
+    ctg_case wide_const "$CTG/wide_const.z" "705032704 18446744073709551615"
+    # (i) 拒绝项：宽整数常量**参与 comptime 算术**必须显式 E0901 且不产出二进制。
+    #     comptime 的值域只有 i64（`CT_RES_V`），把 u64 值放进去就会按有符号算
+    #     （`BIG / 2` 会得 0 而不是参考实现的 9223372036854775807）—— 那是算得不一样。
+    #     参考实现能编（退出码 0，打印 9223372036854775807），后端显式拒绝。
+    cat > "$CTG/wide_arith.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+const BIG = 18446744073709551615;
+const HALF = comptime {
+    BIG / 2
+};
+
+fn main() -> i32 {
+    io.print_uint(HALF as u64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    ctg_refuse wide_arith "$CTG/wide_arith.z" "宽整数常量"
     if [ "$ctg_ok" = "1" ]; then
-        ok "comptime: 5 programs (scalar block + outer const + if-tail + loop/assign, pure-fn calls with recursion, fixed-size arrays + runtime index + let-comptime local, numeric reflection, string reflection) print byte-identical stdout to the reference"
-        ok "comptime refusals are explicit E0901 with no binary (generic/comptime-parameter struct, array-valued comptime block in expression position)"
+        ok "comptime: 6 programs (scalar block + outer const + if-tail + loop/assign, pure-fn calls with recursion, fixed-size arrays + runtime index + let-comptime local, numeric reflection, string reflection, wide u64 const + comptime \`as\` truncation) print byte-identical stdout to the reference"
+        ok "comptime refusals are explicit E0901 with no binary (generic/comptime-parameter struct, array-valued comptime block in expression position, wide u64 const in comptime arithmetic)"
     else
         bad "comptime gate" "$ctg_msg"
     fi
@@ -4488,6 +4546,441 @@ ZEOF
         ok 'error channel + raw pointers: fallible fall-through is a success (no leaked rdx tag), `return <catch binding>` re-raises the error value, `try { … }` blocks propagate with payload, and the raw-pointer write surface (`*P = v;` / `*(P + k) = v;` / `(*P)[i] = v;` / `(*P).f = v;` over `&x` / `&a[i]` / `&s.f` frame addresses) matches the reference byte for byte (deref *read* is an explicit E0901)'
     else
         bad "error channel / raw pointer gate" "$ep_msg"
+    fi
+fi
+
+# 56) RFC-0089 M2「语法分析器可调用」：**Z 语法分析器成为用户可调用的 parser**
+#
+#     `z ast --parser=self` 走 Z 写的语句/表达式 parser（`std/selfparse.z` 的 CLI
+#     `selfhost/ast.z`），`z ast --parser=zig`（默认）保留 Zig 参考实现作为 oracle。定位约定与
+#     `--lexer=self`（$Z_SELF_LEXER）、`--cc=self`（$Z_SELF_BACKEND）完全一致：
+#         $Z_SELF_PARSER → <z 可执行文件目录>/zast → zig-out/bin/zast
+#     一次性引导构建：`z build selfhost/ast.z -o zig-out/bin/zast`。
+#     这里用第 7 步刚构建出来的 `$TMP/zast`（`Z_SELF_PARSER=$TMP/zast`），所以门禁**不依赖**
+#     zig-out 里有没有预构建产物，换台机器也能跑。
+#
+#     **诚实性判据（本项的核心）**：Z parser 今天仍然只打印 dump、不建 AST 表，而且**并非处处对齐**。
+#     `--parser=self` 因此不是"直接转发"，而是**旁路双跑**：CLI 先跑 Z parser，把它的 dump 与参考
+#     实现的 dump 逐字节比对，**每个文件都全等才输出**；任何差异都是响亮失败（rc=1 + 文件 +
+#     首个差异行 + 说明），用户永远不会拿到"看起来合理但不同"的 AST。
+#
+#     判据：
+#     (a) 已经对齐的语料上 `--parser=self --stmts` == `z ast --stmts` 逐字节
+#         （第 9 项那 66 个文件减去 5 个 KNOWN_DIFF = 61 个，计数必须等于 61/61）；
+#         声明级（不带 --stmts）在 124 个语料文件上同样全等（今天 124/124，不许退化）。
+#     (b) 5 个已知参考怪癖文件必须**响亮失败**：rc=1、stdout 一个字节都不打印、stderr 有
+#         "REFUSING" + 首个差异行（静默输出不同的 dump 正是本项要禁止的行为）。
+#     (c) `zast` 缺失时必须**报错**（rc=2 + 引导构建提示），不能静默降级到参考实现。
+#     (d) 普通 `z ast` 行为不变：等于 `--parser=zig`，且完全不读 zast（Z_SELF_PARSER 指向
+#         不存在的路径也照常工作），dump 内容仍是参考实现的那一份。
+M2AST="$TMP/zast"
+[ -x "$M2AST" ] || M2AST="$TMP/zast2"
+if [ -x "$M2AST" ]; then
+    # (a1) 语句/表达式 dump：已对齐的文件必须逐字节相同
+    M2FILES=$(ls tests/cases/*.z examples/*.z 2>/dev/null)
+    M2TOT=$(printf '%s\n' $M2FILES | wc -l)
+    M2EXP=$((M2TOT - 5))
+    m2match=0; m2bad=""
+    for f in $M2FILES; do
+        base=$(basename "$f")
+        case " $KNOWN_DIFF " in *" $base "*) continue;; esac
+        env Z_SELF_PARSER="$M2AST" "$Z" ast --parser=self --stmts "$f" >"$TMP/m2a.out" 2>"$TMP/m2a.err"; m2rc=$?
+        "$Z" ast --stmts "$f" >"$TMP/m2b.out" 2>&1
+        if [ "$m2rc" -eq 0 ] && [ ! -s "$TMP/m2a.err" ] && cmp -s "$TMP/m2a.out" "$TMP/m2b.out"; then
+            m2match=$((m2match+1))
+        else
+            m2bad="$m2bad $base(rc=$m2rc)"
+        fi
+    done
+    if [ -z "$m2bad" ] && [ "$m2match" -eq "$M2EXP" ]; then
+        ok "z ast --parser=self --stmts == z ast --stmts on $m2match/$M2EXP parity files (5 KNOWN_DIFF excluded, see below)"
+    else
+        bad "z ast --parser=self --stmts parity" "matched=$m2match/$M2EXP diffs:$m2bad"
+    fi
+
+    # (a2) 声明级 dump：全量语料（含 std/）不许退化
+    M2DFILES=$(ls std/*.z std/algorithms/*.z examples/*.z tests/cases/*.z 2>/dev/null)
+    M2DTOT=$(printf '%s\n' $M2DFILES | wc -l)
+    m2dmatch=0; m2dbad=""
+    for f in $M2DFILES; do
+        env Z_SELF_PARSER="$M2AST" "$Z" ast --parser=self "$f" >"$TMP/m2d.out" 2>"$TMP/m2d.err"; m2drc=$?
+        "$Z" ast "$f" >"$TMP/m2dr.out" 2>&1
+        if [ "$m2drc" -eq 0 ] && [ ! -s "$TMP/m2d.err" ] && cmp -s "$TMP/m2d.out" "$TMP/m2dr.out"; then
+            m2dmatch=$((m2dmatch+1))
+        else
+            m2dbad="$m2dbad $(basename "$f")(rc=$m2drc)"
+        fi
+    done
+    if [ -z "$m2dbad" ] && [ "$m2dmatch" -eq "$M2DTOT" ]; then
+        ok "z ast --parser=self (declarations) == z ast on all $M2DTOT corpus files"
+    else
+        bad "z ast --parser=self declaration parity" "matched=$m2dmatch/$M2DTOT diffs:$m2dbad"
+    fi
+
+    # (b) 5 个已知参考怪癖文件：必须**响亮失败**，不得打印"看起来合理但不同"的 dump
+    m2q_ok=1; m2q_why=""; m2q_seen=0
+    for b in $KNOWN_DIFF; do
+        f="tests/cases/$b"
+        m2q_seen=$((m2q_seen+1))
+        env Z_SELF_PARSER="$M2AST" "$Z" ast --parser=self --stmts "$f" >"$TMP/m2q.out" 2>"$TMP/m2q.err"; m2qrc=$?
+        [ "$m2qrc" -eq 1 ] || { m2q_ok=0; m2q_why="$m2q_why $b(rc=$m2qrc)"; }
+        [ -s "$TMP/m2q.out" ] && { m2q_ok=0; m2q_why="$m2q_why $b(printed-a-dump)"; }
+        grep -q "REFUSING to print an AST dump that differs" "$TMP/m2q.err" || { m2q_ok=0; m2q_why="$m2q_why $b(no-refusal-msg)"; }
+        grep -q "first difference at dump line" "$TMP/m2q.err" || { m2q_ok=0; m2q_why="$m2q_why $b(no-first-diff)"; }
+        grep -q "$b" "$TMP/m2q.err" || { m2q_ok=0; m2q_why="$m2q_why $b(file-not-named)"; }
+    done
+    if [ "$m2q_ok" = "1" ] && [ "$m2q_seen" -eq 5 ]; then
+        ok "the 5 known reference quirks ($KNOWN_DIFF) fail loudly: rc=1, empty stdout, REFUSING + first differing line on stderr"
+    else
+        bad "known-quirk loud refusal" "seen=$m2q_seen:$m2q_why"
+    fi
+
+    # (c) Z parser 缺失时必须报错（rc=2 + 引导构建提示），不能静默降级
+    env Z_SELF_PARSER="$TMP/no-such-zast" "$Z" ast --parser=self examples/hello.z >"$TMP/m2miss.txt" 2>&1; m2mrc=$?
+    if [ "$m2mrc" -eq 2 ] && grep -q "Z-written parser is not available" "$TMP/m2miss.txt" \
+       && grep -q "z build selfhost/ast.z -o zig-out/bin/zast" "$TMP/m2miss.txt" \
+       && ! grep -q "module=" "$TMP/m2miss.txt"; then
+        ok "z ast --parser=self diagnoses a missing Z parser (rc=2 + bootstrap hint, no fallback dump)"
+    else
+        bad "missing Z parser diagnosis" "rc=$m2mrc $(head -3 "$TMP/m2miss.txt")"
+    fi
+
+    # (d) 普通 `z ast` 行为不变：等于 `--parser=zig`，且不读 zast
+    "$Z" ast examples/structs.z >"$TMP/m2plain.txt" 2>&1; m2prc=$?
+    "$Z" ast --parser=zig examples/structs.z >"$TMP/m2zig.txt" 2>&1
+    env Z_SELF_PARSER="$TMP/no-such-zast" "$Z" ast examples/structs.z >"$TMP/m2plain2.txt" 2>&1; m2prc2=$?
+    "$Z" ast --stmts examples/structs.z >"$TMP/m2plain3.txt" 2>&1
+    m2p_ok=1; m2p_why=""
+    [ "$m2prc" -eq 0 ] || { m2p_ok=0; m2p_why="$m2p_why plain-rc=$m2prc"; }
+    [ "$m2prc2" -eq 0 ] || { m2p_ok=0; m2p_why="$m2p_why plain-without-zast-rc=$m2prc2"; }
+    cmp -s "$TMP/m2plain.txt" "$TMP/m2zig.txt" || { m2p_ok=0; m2p_why="$m2p_why plain!=--parser=zig"; }
+    cmp -s "$TMP/m2plain.txt" "$TMP/m2plain2.txt" || { m2p_ok=0; m2p_why="$m2p_why plain-consulted-zast"; }
+    grep -q "examples/structs.z module=main unsafe=0 imports=1 fns=1 structs=2" "$TMP/m2plain.txt" || { m2p_ok=0; m2p_why="$m2p_why plain-dump-changed"; }
+    grep -q "examples/structs.z body main stmts=10" "$TMP/m2plain3.txt" || { m2p_ok=0; m2p_why="$m2p_why plain--stmts-changed"; }
+    if [ "$m2p_ok" = "1" ]; then
+        ok "plain z ast unchanged: identical to --parser=zig, never invokes zast, dump content pinned"
+    else
+        bad "plain z ast regression" "$m2p_why"
+    fi
+else
+    bad "z ast --parser=self gate" "$TMP/zast missing (step 7 failed)"
+fi
+
+# 57) **`-> str` 返回值门禁**（字符串值的**两字返回**：rax = ptr、rdx = len）
+#
+#     背景：字符串值在 --cc=self 里是**两格**（ptr 槽 + len 槽），而 `fe_primary`/`fe_expr`
+#     的表达通道只有 rax 一个出口。本轮的约定是：不可失败函数返回 `str` 时，出口把
+#     **rdx 当第二个字**（len），调用点为它准备两格目标槽（FE_CTX_SPEND），`fe_primary`
+#     在 `call` 之后紧贴地把 rax/rdx 溢出进去。选 rdx 的唯一理由是"不可失败函数的 rdx
+#     本来是空闲的"——错误 tag 通道只在 `Set!T`/`!T` 里有意义。
+#
+#     判据（每个正向用例三件事都成立）：
+#       ① 参考实现 `z build` 与 Z 后端都产出可执行文件；
+#       ② 两个二进制的 stdout **逐字节相同** 且退出码相同；
+#       ③ 期望值**钉住**（只比"两边一致"不够：两边一起错也会一致）。
+#     拒绝项（参考实现能编、后端做不到的形状）必须是**显式 E0901** 且**不产出二进制**：
+#       * `-> !str` / `Set!str`：rdx 要同时装错误 tag 和 len，没有第三个通道；
+#       * `-> []T` / `-> [N]T`：切片/数组值还要带**元素步长**，返回通道不够；
+#       * `fn main() -> str`：入口桩只把 eax 当退出码；
+#       * 返回 `str` 的调用出现在**拿不到两格目标槽**的位置（实参 / 表达式内部）：
+#         放过它只能交出 ptr，len 静默丢失。
+if [ -x "$TMP/zcalc" ]; then
+    SRS="$TMP/strret"
+    mkdir -p "$SRS"
+    srs_ok=1
+    srs_msg=""
+    # $1 = 用例名 $2 = 源码文件 $3 = 必须出现的 stdout 整段（钉住，\n 分隔）
+    srs_case() {
+        srs_name="$1"; srs_src="$2"; srs_pin="$3"
+        if ! "$Z" build "$srs_src" -o "$SRS/$srs_name.ref" >"$SRS/$srs_name.reflog" 2>&1; then
+            srs_ok=0; srs_msg="$srs_msg $srs_name(reference-build)"; return
+        fi
+        if ! "$TMP/zcalc" "$SRS/$srs_name.zbin" "@$srs_src" >"$SRS/$srs_name.clog" 2>&1; then
+            srs_ok=0; srs_msg="$srs_msg $srs_name(Z-build:$(tail -1 "$SRS/$srs_name.clog"))"; return
+        fi
+        chmod +x "$SRS/$srs_name.zbin" 2>/dev/null || true
+        "$SRS/$srs_name.ref" >"$SRS/$srs_name.ref.out" 2>/dev/null
+        srs_rrc=$?
+        "$SRS/$srs_name.zbin" >"$SRS/$srs_name.z.out" 2>/dev/null
+        srs_zrc=$?
+        if ! cmp -s "$SRS/$srs_name.ref.out" "$SRS/$srs_name.z.out"; then
+            srs_ok=0; srs_msg="$srs_msg $srs_name(stdout-diff:$(diff "$SRS/$srs_name.ref.out" "$SRS/$srs_name.z.out" | head -4 | tr '\n' ' '))"; return
+        fi
+        if [ "$srs_rrc" != "$srs_zrc" ]; then
+            srs_ok=0; srs_msg="$srs_msg $srs_name(rc ref=$srs_rrc z=$srs_zrc)"; return
+        fi
+        if [ -n "$srs_pin" ] && [ "$(cat "$SRS/$srs_name.z.out")" != "$srs_pin" ]; then
+            srs_ok=0; srs_msg="$srs_msg $srs_name(pinned-output-mismatch)"; return
+        fi
+        : # 本用例通过
+    }
+    # $1 = 用例名 $2 = 源码文件 $3 = 诊断里必须出现的片段
+    srs_refuse() {
+        srs_name="$1"; srs_src="$2"; srs_pat="$3"
+        rm -f "$SRS/$srs_name.zbin"
+        if "$TMP/zcalc" "$SRS/$srs_name.zbin" "@$srs_src" >"$SRS/$srs_name.clog" 2>&1; then
+            srs_ok=0; srs_msg="$srs_msg $srs_name(silently-accepted)"; return
+        fi
+        if [ -e "$SRS/$srs_name.zbin" ]; then
+            srs_ok=0; srs_msg="$srs_msg $srs_name(binary-emitted)"; return
+        fi
+        if ! grep -q "E0901" "$SRS/$srs_name.clog" || ! grep -qF "$srs_pat" "$SRS/$srs_name.clog"; then
+            srs_ok=0; srs_msg="$srs_msg $srs_name(not-an-explicit-refusal)"; return
+        fi
+        : # 本用例通过
+    }
+    # (a) 四种消费位置一次钉住：`io.println(<调用>)` / `io.print(<调用>)` / `@len(<调用>)` /
+    #     `let s = <调用>;` 之后对 s 的 `io.print` / `@len` / `s[i]`（字节视图下标）。
+    #     `relay` 钉"`return <调用>`"（把调用结果原样交回），`pick` 钉"`return <变量>`"。
+    cat > "$SRS/shapes.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn label(n: i32) -> str {
+    match n {
+        0 => {
+            return "zero";
+        }
+        1 => {
+            return "one";
+        }
+        else => {
+            return "many";
+        }
+    }
+}
+
+fn relay(n: i32) -> str {
+    return label(n);
+}
+
+fn pick(n: i32) -> str {
+    let s = label(n);
+    return s;
+}
+
+fn main() -> i32 {
+    io.println(label(0));
+    io.println(relay(1));
+    io.println(pick(9));
+    let s = label(1);
+    io.print(s);
+    io.newline();
+    io.print_int(@len(s) as i64);
+    io.newline();
+    io.print_int(s[0] as i64);
+    io.newline();
+    return (@len(s) * 10 + @len(relay(0))) as i32;
+}
+ZEOF
+    srs_case shapes "$SRS/shapes.z" "zero
+one
+many
+one
+3
+111"
+    # (b) 返回值的**非 ASCII 字节数与转义**：`-> str` 回来的字面量必须与 `let s = "…"` 物化
+    #     出来的字符串值同形（同一个 fe_str_body 解码器），所以 @len 是**解码后**的字节数。
+    cat > "$SRS/bytes.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn tab() -> str {
+    return "a\tb";
+}
+
+fn wide() -> str {
+    return "中文字";
+}
+
+fn main() -> i32 {
+    io.println(tab());
+    io.println(wide());
+    io.print_int(@len(tab()) as i64);
+    io.print(" ");
+    io.print_int(@len(wide()) as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    srs_case bytes "$SRS/bytes.z" "a	b
+中文字
+3 9"
+    # (c) 返回 `str` 的函数在**循环 / 条件分支**里被反复调用（多出口 + 每次调用都用不同的
+    #     目标槽）：漏了"每次 call 之后溢出"就会读到上一次的值。
+    cat > "$SRS/loop.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn word(i: i32) -> str {
+    if (i == 0) {
+        return "aa";
+    }
+    if (i == 1) {
+        return "bbbb";
+    }
+    return "cccccc";
+}
+
+fn main() -> i32 {
+    var i: i32 = 0;
+    var total: i32 = 0;
+    while (i < 3) {
+        let w = word(i);
+        io.println(w);
+        total = total + (@len(w) as i32);
+        i = i + 1;
+    }
+    io.print_int(total as i64);
+    io.newline();
+    return total;
+}
+ZEOF
+    srs_case loop "$SRS/loop.z" "aa
+bbbb
+cccccc
+12"
+    # (d) 拒绝项：`-> !str`（rdx 同时要装错误 tag 与 len）—— 参考实现能编。
+    cat > "$SRS/fallible.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn f(ok: bool) -> !str {
+    if (ok) {
+        return "yes";
+    }
+    return error.bad;
+}
+
+fn main() -> !void {
+    let s = try f(true);
+    io.println(s);
+}
+ZEOF
+    srs_refuse fallible "$SRS/fallible.z" "可失败字符串"
+    # (e) 拒绝项：`-> []T`（切片值还要带元素步长）—— 参考实现能编。
+    cat > "$SRS/sliceret.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn f() -> []i32 {
+    let a = [3]i32{ 1, 2, 3 };
+    return a[0..];
+}
+
+fn main() -> !void {
+    let s = f();
+    io.print_int(s[1] as i64);
+    io.newline();
+}
+ZEOF
+    srs_refuse sliceret "$SRS/sliceret.z" "切片/定长数组"
+    # (f) 拒绝项：返回 `str` 的调用作**实参**（没有两格目标槽）—— 参考实现能编（退出码 4）。
+    cat > "$SRS/asarg.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn f() -> str {
+    return "abcd";
+}
+
+fn h(s: str) -> i32 {
+    return @len(s) as i32;
+}
+
+fn main() -> i32 {
+    return h(f());
+}
+ZEOF
+    srs_refuse asarg "$SRS/asarg.z" "拿不到两格目标槽"
+    # (g) 拒绝项：`fn main() -> str`（入口桩只把 eax 当退出码）—— 参考实现能编（退出码 0）。
+    cat > "$SRS/mainret.z" <<'ZEOF'
+module main;
+
+fn main() -> str {
+    return "x";
+}
+ZEOF
+    srs_refuse mainret "$SRS/mainret.z" "\`main\` 的返回类型"
+    if [ "$srs_ok" = "1" ]; then
+        ok "\`-> str\` return values: 3 programs (all four consumption positions + byte-views + loop/multi-exit) print byte-identical stdout with the same exit code as the reference"
+        ok "\`-> str\` refusals are explicit E0901 with no binary (\`-> !str\`, \`-> []T\`, str call as an argument, \`main() -> str\`)"
+    else
+        bad "-> str return gate" "$srs_msg"
+    fi
+fi
+
+# 58) **浮点拒绝门禁**（`tests/cases/core_math.z` 的两个 f64 行）
+#
+#     背景：`--cc=self` 的整数模型是 64 位整数（见 std/selfexpr.z 文件头），**没有浮点表示**：
+#     没有 f32/f64 的帧槽/寄存器，也没有 IEEE-754 的算术、比较、舍入与打印。所以
+#     `core.clamp_f64` / `core.abs_f64` 只能拒绝 —— 用整数近似一个浮点函数是**静默错值**
+#     （`core.abs_f64(-3.5) as i64`、`core.clamp_f64(2.5, 0.0, 1.0) as i64` 都会被算成别的东西）。
+#
+#     判据：
+#       ① `tests/cases/core_math.z` 去掉那两行 f64 之后，两条工具链的 stdout **逐字节相同**、
+#          退出码相同 —— 这条钉住"该用例的墙就是那两行，别的都已经是支持面"；
+#       ② 原文件必须被**显式 E0901 点名**（`core.clamp_f64`）且不产出二进制；
+#       ③ 浮点字面量本身也必须点名（`1.5`）—— 从前它只落一句通用的 `calc: bad expression`。
+if [ -x "$TMP/zcalc" ]; then
+    FLS="$TMP/floatrefuse"
+    mkdir -p "$FLS"
+    fls_ok=1
+    fls_msg=""
+    # ① 去掉 f64 两行后：参考实现与后端一致（且钉住输出）
+    grep -v 'clamp_f64\|abs_f64' tests/cases/core_math.z > "$FLS/core_math_nof.z"
+    if ! "$Z" build "$FLS/core_math_nof.z" -o "$FLS/nof.ref" >"$FLS/nof.reflog" 2>&1; then
+        fls_ok=0; fls_msg="$fls_msg nof64(reference-build)"
+    elif ! "$TMP/zcalc" "$FLS/nof.zbin" "@$FLS/core_math_nof.z" >"$FLS/nof.clog" 2>&1; then
+        fls_ok=0; fls_msg="$fls_msg nof64(Z-build:$(tail -1 "$FLS/nof.clog"))"
+    else
+        chmod +x "$FLS/nof.zbin" 2>/dev/null || true
+        "$FLS/nof.ref" >"$FLS/nof.ref.out" 2>/dev/null; fls_rrc=$?
+        "$FLS/nof.zbin" >"$FLS/nof.z.out" 2>/dev/null; fls_zrc=$?
+        cmp -s "$FLS/nof.ref.out" "$FLS/nof.z.out" || { fls_ok=0; fls_msg="$fls_msg nof64(stdout-diff)"; }
+        [ "$fls_rrc" = "$fls_zrc" ] || { fls_ok=0; fls_msg="$fls_msg nof64(rc ref=$fls_rrc z=$fls_zrc)"; }
+        # 钉住：整型族那 10 行必须全部一致且非空（防止"两边都空"这种假通过）
+        grep -q "^3$" "$FLS/nof.z.out" || { fls_ok=0; fls_msg="$fls_msg nof64(pinned '3' missing)"; }
+        grep -q "^1234567890122$" "$FLS/nof.z.out" || { fls_ok=0; fls_msg="$fls_msg nof64(pinned i64 row missing)"; }
+    fi
+    # ② 原用例：显式 E0901 点名 core.clamp_f64，且不产出二进制
+    rm -f "$FLS/core_math.zbin"
+    if "$TMP/zcalc" "$FLS/core_math.zbin" "@tests/cases/core_math.z" >"$FLS/core_math.clog" 2>&1; then
+        fls_ok=0; fls_msg="$fls_msg core_math(silently-accepted)"
+    elif [ -e "$FLS/core_math.zbin" ]; then
+        fls_ok=0; fls_msg="$fls_msg core_math(binary-emitted)"
+    elif ! grep -q "E0901" "$FLS/core_math.clog" || ! grep -qF "clamp_f64" "$FLS/core_math.clog"; then
+        fls_ok=0; fls_msg="$fls_msg core_math(not-an-explicit-refusal)"
+    fi
+    # ③ 浮点字面量：显式 E0901 点名，不产出二进制
+    cat > "$FLS/lit.z" <<'ZEOF'
+module main;
+
+fn main() -> i32 {
+    let x: f64 = 1.5;
+    let y = x * 2.0;
+    return 0;
+}
+ZEOF
+    rm -f "$FLS/lit.zbin"
+    if "$TMP/zcalc" "$FLS/lit.zbin" "@$FLS/lit.z" >"$FLS/lit.clog" 2>&1; then
+        fls_ok=0; fls_msg="$fls_msg float-literal(silently-accepted)"
+    elif [ -e "$FLS/lit.zbin" ]; then
+        fls_ok=0; fls_msg="$FLS/lit(binary-emitted)"
+    elif ! grep -q "E0901" "$FLS/lit.clog" || ! grep -qF "浮点字面量" "$FLS/lit.clog"; then
+        fls_ok=0; fls_msg="$fls_msg float-literal(not-an-explicit-refusal)"
+    fi
+    if [ "$fls_ok" = "1" ]; then
+        ok "core_math with its two f64 lines removed is byte-identical on both toolchains (the f64 helpers are the only wall)"
+        ok "floats are refused by name, never approximated: core.clamp_f64 and float literals are explicit E0901 with no binary"
+    else
+        bad "float refusal gate" "$fls_msg"
     fi
 fi
 

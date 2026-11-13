@@ -1,0 +1,34 @@
+module main;
+
+import std.io;
+
+// 参考实现版：**顶层 const 池的容量 + 宽整数常量 + comptime `as` 截断**。
+//
+//   * 12 条顶层 const —— 后端定宽池 `FE_MAX_CONSTS` 从 8 抬到 16 才装得下（旧上限下后端在
+//     第 9 条 `E0901: 顶层常量 … 超出 --cc=self 的常量表容量（FE_MAX_CONSTS）` 拒绝）；
+//   * `UMAX` 是 18446744073709551615 —— 参考实现按推断阶梯定成 `u64`，这里只**搬运**它
+//     （`io.print_uint` 走无符号十进制），钉住"宽常量的位模式逐位精确"；
+//   * `TRUNC` 是 `5000000000 as i32` —— comptime 里的 `as` 必须真的**截断**
+//     （5000000000 → 705032704）。这里钉住一个曾经存在过的静默错值：comptime 的 `as`
+//     从前只跳过类型名、值原样保留，打印出 5000000000，退出码却看不出差别。
+// 退出码 55 = 1+2+…+10；stdout 由 run.sh 的 15b 逐字节比对（两行十进制）。
+const C0 = 1;
+const C1 = 2;
+const C2 = 3;
+const C3 = 4;
+const C4 = 5;
+const C5 = 6;
+const C6 = 7;
+const C7 = 8;
+const C8 = 9;
+const C9 = 10;
+const UMAX = 18446744073709551615;
+const TRUNC: i32 = 5000000000 as i32;
+
+fn main() -> i32 {
+    io.print_uint(UMAX);
+    io.newline();
+    io.print_int(TRUNC as i64);
+    io.newline();
+    return (C0 + C1 + C2 + C3 + C4 + C5 + C6 + C7 + C8 + C9) as i32;
+}

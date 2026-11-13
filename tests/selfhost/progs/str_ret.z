@@ -1,0 +1,33 @@
+module main;
+
+import std.io;
+
+// 参考实现版：**函数返回 `str`**（`-> str` 的两字返回：ptr + len）。
+// 三种消费位置各钉一次：`io.println(<调用>)`（整串写出 + 换行）、`io.print(<调用>)`、
+// `@len(<调用>)`（只取 len 那一路）。退出码 43 = @len("zero")*10 + @len("hi\n") = 4*10 + 3，
+// 所以 len 通道（rdx）一旦错位，退出码立刻不同；stdout 另由 run.sh 的 15b 逐字节比对。
+fn label(n: i32) -> str {
+    match n {
+        0 => {
+            return "zero";
+        }
+        1 => {
+            return "one";
+        }
+        else => {
+            return "many";
+        }
+    }
+}
+
+fn greet() -> str {
+    return "hi\n";
+}
+
+fn main() -> i32 {
+    io.println(label(0));
+    io.println(label(1));
+    io.println(label(7));
+    io.print(greet());
+    return (@len(label(0)) * 10 + @len(greet())) as i32;
+}

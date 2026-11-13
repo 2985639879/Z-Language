@@ -68,6 +68,9 @@ const usage_text =
     \\    lsp [--root DIR]       Language Server Protocol server on stdio
     \\    lex [--tokens] [--lexer=zig|self] <file...>  token stats / token stream
     \\                          (--lexer=zig = reference lexer, default; --lexer=self = std/selflex.z)
+    \\    ast [--stmts] [--parser=zig|self] <file...>  parser dump (declarations / statements+exprs)
+    \\                          (--parser=zig = reference parser, default; --parser=self =
+    \\                           std/selfparse.z, which refuses to print any unverified dump)
     \\    ui <dump|emit-z> <file.zui>  inspect .zui compile-time transforms
     \\    version               print toolchain version info
     \\    help                  show this help
@@ -908,8 +911,10 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
         };
     }
 
-    // `z ast [--stmts] <file...>` — parser dump (self-hosting parity oracles: B2 declarations,
-    // B3 statements). Options are parsed (unknown ones are an error, see runAst).
+    // `z ast [--stmts] [--parser=zig|self] <file...>` — parser dump (self-hosting parity
+    // oracles: B2 declarations, B3 statements). Options are parsed (unknown ones are an error,
+    // see runAst). `--parser=self` runs the Z-written parser (std/selfparse.z via selfhost/ast.z)
+    // behind a byte-for-byte parity guard (RFC-0089 M2).
     if (std.mem.eql(u8, cmd, "ast")) {
         return runAst(alloc, rest, stdout, stderr);
     }
@@ -966,7 +971,9 @@ const lex_usage =
     "    (--lexer=zig = reference lexer, default; --lexer=self = std/selflex.z)\n";
 
 const ast_usage =
-    "  usage: z ast [--stmts] <file...>\n";
+    "  usage: z ast [--stmts] [--parser=zig|self] <file...>\n" ++
+    "    (--parser=zig = reference parser, default; --parser=self = std/selfparse.z, which\n" ++
+    "     refuses to print any dump it cannot verify byte-for-byte against `z ast`)\n";
 
 fn isOption(a: []const u8) bool {
     return a.len > 1 and a[0] == '-';
@@ -1118,10 +1125,12 @@ fn lexWithSelfLexer(
     };
 }
 
-/// `z ast [--stmts] <file...>` — top-level declaration dump (stage B2) or statement/expression
-/// dump (stage B3) from the reference parser. Unknown options are an error (RFC-0089 §4).
+/// `z ast [--stmts] [--parser=zig|self] <file...>` — top-level declaration dump (stage B2) or
+/// statement/expression dump (stage B3) from the reference parser, or from the Z-written parser
+/// (`--parser=self`, behind a parity guard). Unknown options are an error (RFC-0089 §4).
 fn runAst(alloc: std.mem.Allocator, rest: []const []const u8, stdout: anytype, stderr: anytype) !u8 {
     var stmts = false;
+    var use_self = false;
     var files = std.ArrayList([]const u8).init(alloc);
     defer files.deinit();
     var end_of_opts = false;
@@ -1130,6 +1139,17 @@ fn runAst(alloc: std.mem.Allocator, rest: []const []const u8, stdout: anytype, s
             end_of_opts = true;
         } else if (!end_of_opts and std.mem.eql(u8, a, "--stmts")) {
             stmts = true;
+        } else if (!end_of_opts and std.mem.startsWith(u8, a, "--parser=")) {
+            const v = a["--parser=".len..];
+            if (std.mem.eql(u8, v, "zig")) {
+                use_self = false;
+            } else if (std.mem.eql(u8, v, "self")) {
+                use_self = true;
+            } else {
+                try stderr.print("z ast: invalid --parser value '{s}' (expected zig|self)\n", .{v});
+                try stderr.writeAll(ast_usage);
+                return 2;
+            }
         } else if (!end_of_opts and isOption(a)) {
             try stderr.print("z ast: unknown option '{s}'\n", .{a});
             try stderr.writeAll(ast_usage);
@@ -1143,29 +1163,192 @@ fn runAst(alloc: std.mem.Allocator, rest: []const []const u8, stdout: anytype, s
         try stderr.writeAll(ast_usage);
         return 2;
     }
+    if (use_self) return astWithSelfParser(alloc, stmts, files.items, stdout, stderr);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     for (files.items) |path| {
-        const src = std.fs.cwd().readFileAlloc(arena_state.allocator(), path, 64 * 1024 * 1024) catch {
-            try stdout.print("{s} read_failed\n", .{path});
-            continue;
-        };
-        var bag = diag.DiagBag.init(arena_state.allocator());
-        var file = parser.parseFile(arena_state.allocator(), src, &bag) catch {
-            if (stmts) {
-                try stdout.print("{s} parse_failed\n", .{path});
-            } else {
-                try stdout.print("{s} parse_failed errors={d}\n", .{ path, bag.error_count });
-            }
-            continue;
-        };
-        if (stmts) {
-            try dumpBodies(arena_state.allocator(), stdout, path, &file);
-        } else {
-            try dumpAstFile(arena_state.allocator(), stdout, path, &file);
-        }
+        try stdout.writeAll(try referenceDump(arena_state.allocator(), path, stmts));
     }
     return 0;
+}
+
+/// The reference (Zig) parser's dump for one file: **exactly** the bytes `z ast <file>` prints.
+///
+/// Both the plain path and the `--parser=self` parity guard go through this one function, so the
+/// oracle used by the guard can never drift from the oracle a user sees (RFC-0089 M2).
+fn referenceDump(alloc: std.mem.Allocator, path: []const u8, stmts: bool) ![]const u8 {
+    var buf = std.ArrayList(u8).init(alloc);
+    const w = buf.writer();
+    const src = std.fs.cwd().readFileAlloc(alloc, path, 64 * 1024 * 1024) catch {
+        try w.print("{s} read_failed\n", .{path});
+        return buf.toOwnedSlice();
+    };
+    var bag = diag.DiagBag.init(alloc);
+    var file = parser.parseFile(alloc, src, &bag) catch {
+        if (stmts) {
+            try w.print("{s} parse_failed\n", .{path});
+        } else {
+            try w.print("{s} parse_failed errors={d}\n", .{ path, bag.error_count });
+        }
+        return buf.toOwnedSlice();
+    };
+    if (stmts) {
+        try dumpBodies(alloc, w, path, &file);
+    } else {
+        try dumpAstFile(alloc, w, path, &file);
+    }
+    return buf.toOwnedSlice();
+}
+
+const SelfParserRun = struct {
+    dump: []const u8,
+    err: []const u8,
+};
+
+/// `z ast --parser=self`: run the **Z-written** parser (`std/selfparse.z` via `selfhost/ast.z`) and
+/// print its dump only after it has been verified byte-for-byte against the reference parser.
+///
+/// Mechanism (identical to `z lex --lexer=self`, see `lexWithSelfLexer`): the Z parser is a
+/// **separate executable**, located `$Z_SELF_PARSER` → `<z executable dir>/zast` → `zig-out/bin/zast`,
+/// built once with `z build selfhost/ast.z -o zig-out/bin/zast`. There is **no silent fallback**: a
+/// missing binary is a hard error (rc=2) with the bootstrap hint.
+///
+/// Honesty property (RFC-0089 M2, the crucial design decision): the Z parser still prints a dump
+/// rather than building a real AST table, and it is **not** at parity everywhere — 5 corpus files
+/// diverge from `z ast` because of a reference-implementation quirk (`as`/`catch` precedence across
+/// a line break inside a call's parenthesised argument list), and whole classes of larger inputs
+/// differ for other reasons. A user must never receive a plausible-but-different AST, so this runs
+/// both parsers, compares all dumps first, and prints **nothing** unless every file matched. A
+/// divergence is a loud failure (rc=1) naming the file and the first differing dump line.
+fn astWithSelfParser(
+    alloc: std.mem.Allocator,
+    stmts: bool,
+    files: []const []const u8,
+    stdout: anytype,
+    stderr: anytype,
+) !u8 {
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var zast_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var cli: []const u8 = "zig-out/bin/zast";
+    if (std.posix.getenv("Z_SELF_PARSER")) |envp| {
+        if (envp.len > 0) cli = envp;
+    } else if (std.fs.selfExeDirPath(&dir_buf)) |dir| {
+        cli = std.fmt.bufPrint(&zast_buf, "{s}/zast", .{dir}) catch "zig-out/bin/zast";
+    } else |_| {}
+    std.fs.cwd().access(cli, .{}) catch {
+        try stderr.print(
+            "z ast --parser=self: the Z-written parser is not available at '{s}'.\n" ++
+                "  build it once with: z build selfhost/ast.z -o zig-out/bin/zast\n" ++
+                "  (or set Z_SELF_PARSER to an existing zast binary)\n",
+            .{cli},
+        );
+        return 2;
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Phase 1 — verify every input before printing anything (no partial, unverified dumps).
+    var runs = std.ArrayList(SelfParserRun).init(arena);
+    for (files) |path| {
+        const reference = try referenceDump(arena, path, stmts);
+        var argv = std.ArrayList([]const u8).init(arena);
+        try argv.append(cli);
+        if (stmts) try argv.append("--stmts");
+        try argv.append(path);
+        const res = std.process.Child.run(.{
+            .allocator = arena,
+            .argv = argv.items,
+            .max_output_bytes = 64 * 1024 * 1024,
+        }) catch |e| {
+            try stderr.print("z ast --parser=self: could not run '{s}': {s}\n", .{ cli, @errorName(e) });
+            return 2;
+        };
+        const rc: i32 = switch (res.term) {
+            .Exited => |c| c,
+            else => -1,
+        };
+        if (rc != 0) {
+            try stderr.print(
+                "z ast --parser=self: the Z-written parser failed on '{s}' (exit {d})\n",
+                .{ path, rc },
+            );
+            if (res.stderr.len > 0) try stderr.writeAll(res.stderr);
+            return 2;
+        }
+        if (!std.mem.eql(u8, reference, res.stdout)) {
+            try reportAstDivergence(stderr, path, cli, stmts, reference, res.stdout);
+            return 1;
+        }
+        try runs.append(.{ .dump = res.stdout, .err = res.stderr });
+    }
+
+    // Phase 2 — every dump matched the reference byte-for-byte: emit them in input order.
+    for (runs.items) |r| {
+        try stdout.writeAll(r.dump);
+        if (r.err.len > 0) try stderr.writeAll(r.err);
+    }
+    return 0;
+}
+
+/// Loud refusal for `z ast --parser=self`: the Z parser's dump differs from the reference's, so no
+/// dump is printed at all (a wrong-but-plausible AST is worse than an error).
+fn reportAstDivergence(
+    stderr: anytype,
+    path: []const u8,
+    cli: []const u8,
+    stmts: bool,
+    reference: []const u8,
+    got: []const u8,
+) !void {
+    var ref_lines = std.mem.splitScalar(u8, reference, '\n');
+    var got_lines = std.mem.splitScalar(u8, got, '\n');
+    var n: usize = 1;
+    var ref_first: []const u8 = "";
+    var got_first: []const u8 = "";
+    var where: usize = 0;
+    while (true) : (n += 1) {
+        const r = ref_lines.next();
+        const g = got_lines.next();
+        if (r == null and g == null) break;
+        if (r == null or g == null or !std.mem.eql(u8, r.?, g.?)) {
+            where = n;
+            ref_first = r orelse "<end of dump>";
+            got_first = g orelse "<end of dump>";
+            break;
+        }
+    }
+    try stderr.print(
+        "z ast --parser=self: REFUSING to print an AST dump that differs from `z ast`.\n" ++
+            "  file: {s}{s}\n" ++
+            "  Z-written parser: {s}{s}\n" ++
+            "  reference parser: z ast{s}\n" ++
+            "  first difference at dump line {d}:\n" ++
+            "    reference: {s}\n" ++
+            "    self     : {s}\n" ++
+            "  The Z parser (std/selfparse.z) is a dump-only side-by-side prototype until the RFC-0089\n" ++
+            "  M2 AST-table work lands, and it is NOT at parity on every input. The 5 known-divergence\n" ++
+            "  corpus files (`as`/`catch` precedence across a line break inside a call's argument list)\n" ++
+            "  are tracked as KNOWN_DIFF in tests/selfhost/run.sh; other inputs may differ too.\n" ++
+            "  Use plain `z ast` (the reference parser) for this file. `--parser=self` never prints a\n" ++
+            "  dump it could not verify against the reference.\n",
+        .{
+            path,
+            if (stmts) " (--stmts)" else "",
+            cli,
+            if (stmts) " --stmts" else "",
+            if (stmts) " --stmts" else "",
+            where,
+            clipDumpLine(ref_first),
+            clipDumpLine(got_first),
+        },
+    );
+}
+
+/// Dump lines can be thousands of bytes long; keep the refusal message readable.
+fn clipDumpLine(s: []const u8) []const u8 {
+    return if (s.len > 160) s[0..160] else s;
 }
 
 // ---------------------------------------------------------------------------
