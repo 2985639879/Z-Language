@@ -3005,7 +3005,15 @@ pub fn compile_fn_exit(out_path: str, src: str) -> usize {
     return compile_fn_core(out_path, src, false);
 }
 
-fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
+fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
+    // **结构体方法**先搬成顶层自由函数（见 `fe_desugar_methods` 处的大段说明）。
+    // 没有任何方法时 `fe_desugar_methods` **原样返回** src0（不复制一个字节），所以
+    // 其余所有程序的行为与搬迁前逐字节相同。
+    var ds_ok: bool = true;
+    let src = fe_desugar_methods(src0, &mut ds_ok);
+    if (not ds_ok) {
+        return 0;
+    }
     // 函数表：名字 off/len、代码起点、参数个数；调用点：位置 + 目标名
     var f_off = fe16();
     var f_len = fe16();
@@ -3390,6 +3398,13 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
             * ((&mut sym_off[0]) as *mut usize + nsym) = po;
             * ((&mut sym_len[0]) as *mut usize + nsym) = pl2;
             nsym += 1;
+            // VKIND 是**跨函数复用**的定宽表（只有 ELEM/U8SL 每函数清零）。形参必须先
+            // 归一到"未设置"，否则上一个函数同下标符号的形态会漏进来 —— 实测：
+            // `fn read_ref(p: &Box)` 之后的 `fn copy_param(mut p: Box)` 里 `p` 的
+            // VKIND 还是 FE_VK_REF（249），`p.n = …` 就会按"引用字段写"发射，而
+            // ELEM 已被清零 → 字段号算不出来（旧实现里这条是显式拒绝，不是错值，
+            // 但同样编不过）。序言会按形参类型重新写这一格。
+            * (ctx + FE_CTX_VKIND + nsym - 1) = usize_max();
             // 记录形参类型名（供结构体按值传参使用），并跳过类型
             * ((&mut sym_tyo[0]) as *mut usize + nsym - 1) = 0;
             * ((&mut sym_tyl[0]) as *mut usize + nsym - 1) = 0;
@@ -3401,6 +3416,47 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
                 if (kw_at(src, pos, "mut")) {
                     pos += 3;
                     ce_skip_ws(src, &mut pos);
+                }
+                // **引用形参** `&T` / `&mut T`（`T` = struct 名）：照参考实现编译成"地址"。
+                //
+                // ABI：实参寄存器里是 `&被引用对象第一个字段` 的地址（参考实现的 `z_T*`），
+                // 形参只占**一个**寄存器/一个帧槽（整字 spill），字段访问按
+                // `[地址-8*字段号]` 读/写（见 FE_VK_REF 处的注释）。被引用结构体的池下标
+                // 记在 FE_CTX_ELEM（+1），符号的 sym_tyo 保持 0 —— 否则它会掉进下面
+                // "结构体按值传参"的分支（那会把字段拷成副本，语义就变成 copy-in 了）。
+                //
+                // 只认 struct：`&i32`（标量引用）、`&[N]T`、`&Self` 都不在本切片里 → 点名拒绝。
+                // 也不收 `?&T` / `[]&T` 这些组合（上面的分支各自先拒）。
+                if (ce_peek(src, pos) == 38) {
+                    pos += 1;
+                    ce_skip_ws(src, &mut pos);
+                    if (kw_at(src, pos, "mut")) {
+                        pos += 3;
+                    } else if (kw_at(src, pos, "const")) {
+                        pos += 5;
+                    }
+                    ce_skip_ws(src, &mut pos);
+                    let rtyo = pos;
+                    pos = sx_scan_ident(src, pos);
+                    let rtyl = pos - rtyo;
+                    let rref = if (rtyl > 0) {
+                        fe_ctx_find_struct(ctx, src, rtyo, rtyl)
+                    } else {
+                        usize_max()
+                    };
+                    if (rref == usize_max() or *(ctx + FE_CTX_ENUMS + rref) != 0) {
+                        fe_diag("selfexpr", "error[E0901]: 引用形参 `&", src, rtyo, rtyl,
+                            "`：--cc=self 的引用形参只支持**指向 struct 的引用**（参考实现的 `T*`）；标量引用 `&i32`、枚举引用、切片/数组引用与 `&Self` 都显式拒绝（结构体下标要按字段走，猜错步长就是静默错值）");
+                        err = true;
+                        break;
+                    }
+                    * (ctx + FE_CTX_VKIND + nsym - 1) = FE_VK_REF;
+                    * (ctx + FE_CTX_ELEM + nsym - 1) = rref + 1;
+                    while (pos < @len(src) and ce_peek(src, pos) != 44 and ce_peek(src, pos) !=
+                        41) {
+                        pos += 1;
+                    }
+                    continue;
                 }
                 // `?T` 形参：可空值的**两槽**布局只在本函数内成立（tag 槽 + payload 槽），
                 // 跨函数传需要一套新的实参 ABI。本切片不做 → 显式 E0901 点名（绝不静默
@@ -3825,7 +3881,19 @@ fn compile_fn_core(out_path: str, src: str, pe_mode: bool) -> usize {
             let psi = fe_ctx_find_struct(ctx, src, tyo2, tyl2);
             let arrv = *((&mut sym_arr[0]) as *mut usize + pidx);
             let base = *(ctx + FE_CTX_SLOT);
-            if (psi != usize_max() and arrv == FE_VK_SLICE) {
+            if (*(ctx + FE_CTX_VKIND + pidx) == FE_VK_REF) {
+                // **引用形参** `&T`：实参寄存器里是**被引用对象的地址**（参考实现的 `T*`）
+                // → 只占**一个**槽，整字 spill（不拷任何字段：拷字段就是把引用变成副本）。
+                // 字段访问由 fe_primary / fe_block 的"引用字段读/写"分支按 `[地址-8*字段号]`
+                // 现算 —— 也就是**写穿**（live）。结构体按值形参是 copy-in 副本（下面的
+                // 分支），两者语义不同，绝不能混用同一段发射代码。
+                if (not cg_slot_mark(ctx, base + 1)) {
+                    err = true;
+                    break;
+                }
+                * (ctx + FE_CTX_VBASE + pidx) = base;
+                c = cg_fslot(code, c, 0x48, 0x89, cg_arg_reg(preg), base); // mov [rbp-槽],reg
+            } else if (psi != usize_max() and arrv == FE_VK_SLICE) {
                 // 结构体元素切片形参 `[]S`：ptr → VBASE 槽、len → VBASE+1 槽；
                 // 元素类型下标另存 FE_CTX_ELEM（+1，0 = 非结构体元素），供 `sl[i].f` 算步长。
                 if (not cg_slot_mark(ctx, base + 2)) {
@@ -4792,6 +4860,21 @@ const FE_VK_ERRV: usize = 251;
 /// 与 FE_VK_ENUMV 同一种"两槽"形态；只在**本函数**内流转（跨函数传 `?T` 显式拒绝），
 /// 所以 payload 是完整 64 位，不做打包字的 32 位截断。见 fe_text_find_opt / fe_optional_unwrap。
 const FE_VK_OPTL: usize = 250;
+/// VKIND 取值：**引用形参** `&T` / `&mut T`（`T` = 本后端认识的 struct）。
+///
+/// 参考实现把 `&T` 编译成 `T*`：形参里是**被引用对象的地址**，字段访问写成
+/// `((self)->f)`，方法调用写成 `f(&recv, …)`。--cc=self 的模型与它同构：
+///   * 符号只占**一个**帧槽（VBASE），槽里装那个地址（`lea`/实参寄存器整字进来）；
+///   * 被引用结构体的池下标存在 **FE_CTX_ELEM**（+1，0 = 不认识）—— 这一格对
+///     "不是切片"的符号本来是空的（每个函数开头清零），所以不必新增整张定宽表
+///     （新增表要同时改两处 ctx 自检链 + fe_ctx_zero，是本文件最贵的改动）；
+///   * 字段读 `p.f` = `mov rax,[槽]; mov rax,[rax-8*字段号]`，字段写
+///     `p.f = v` = `mov rcx,[槽]; mov [rcx-8*字段号],rax` —— **写穿**（live），
+///     不是副本（对比：结构体 `mut` 形参是 copy-in 副本，见形参扫描处的注释）；
+///   * 字段步长是"槽"（8 字节），与 FE_VK_* 其它形态、`fe_addr_of` 的帧槽地址模型一致。
+/// 裸用（`let q = p;` / `p == q` / `p + 1`）放不进一个寄存器 → 显式 E0901
+/// （fe_primary 里点名，绝不把地址当值发出去）。
+const FE_VK_REF: usize = 249;
 /// 错误载荷通道（ABI 扩展，见 `fe_block` 里 `return error.X(载荷)` 处的大段注释）：
 /// 失败时 `rdx = (payload << 32) | tag` —— **低 32 位仍是原来的错误 tag**，
 /// 所以所有老代码（`test edx,edx` / `mov [rbp-slot],edx`）一字不改仍然正确；
@@ -6516,6 +6599,68 @@ fn fe_fn_fallible(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
     return 0;
 }
 
+/// 函数名 → 它的第 1 个形参是不是 `self: &S`（S = 本后端认识的 struct）：
+/// 返回 **S 的池下标 + 1**（0 = 判不出来 / 不是这个形态）。
+///
+/// 只用于**方法调用**的接收者类型核对。方法调用按名字接到同名的顶层函数上，如果接收者
+/// 的结构体与方法的 `self: &S` 不是同一个，字段偏移完全不同 —— 那会**静默算错**
+/// （拿 A 的槽当 B 的字段读）。前端会拒这种程序，但本后端不做类型检查，所以宁可在这里
+/// 拒绝一次：判不出来（0）同样拒绝，绝不"按名字对上就当类型对上"。
+fn fe_fn_self_struct(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
+    let n = *(ctx + FE_CTX_FN_N);
+    var i: usize = 0;
+    while (i < n) {
+        if (*(ctx + FE_CTX_FN_L + i) == len and str_eq_at(src, *(ctx + FE_CTX_FN_O + i), off,
+            len)) {
+            var p = *(ctx + FE_CTX_FN_O + i) + len;
+            ce_skip_ws(src, &mut p);
+            if (p >= @len(src) or src[p] != 40) {
+                return 0; // 不是 `fn NAME(` 形状
+            }
+            p += 1;
+            ce_skip_ws(src, &mut p);
+            let so = p;
+            p = sx_scan_ident(src, p);
+            if (not fe_ident_is(src, so, p - so, "self")) {
+                return 0; // 第 1 个形参不是 `self`
+            }
+            ce_skip_ws(src, &mut p);
+            if (p >= @len(src) or src[p] != 58) {
+                return 0;
+            }
+            p += 1;
+            ce_skip_ws(src, &mut p);
+            if (kw_at(src, p, "mut")) {
+                p += 3;
+            }
+            ce_skip_ws(src, &mut p);
+            if (p >= @len(src) or src[p] != 38) {
+                return 0; // 不是 `&S`（值接收者/`*S`/`Self` 都不在固定面里）
+            }
+            p += 1;
+            ce_skip_ws(src, &mut p);
+            if (kw_at(src, p, "mut")) {
+                p += 3;
+            } else if (kw_at(src, p, "const")) {
+                p += 5;
+            }
+            ce_skip_ws(src, &mut p);
+            let to = p;
+            p = sx_scan_ident(src, p);
+            if (p == to) {
+                return 0;
+            }
+            let psi = fe_ctx_find_struct(ctx, src, to, p - to);
+            if (psi == usize_max() or *(ctx + FE_CTX_ENUMS + psi) != 0) {
+                return 0;
+            }
+            return psi + 1;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
 /// 被调方第 `k` 个形参（0 起）是不是 **`str`**：1 = 是、2 = 已登记但**不是** `str`（含"第 k 个
 /// 形参不存在"）、0 = 被调方尚未登记（前向引用，无从判断）。
 ///
@@ -6996,6 +7141,31 @@ fn fe_call_end(src: str, pos0: usize) -> usize {
             }
         }
         p += 1;
+    }
+    return usize_max();
+}
+
+/// `IDENT . IDENT (` 的前瞻：返回 `(` 的位置（`usize_max()` = 不是这个形态）。
+/// 只用于**语句形态的方法调用**（`x.m(…);`）：表达式位置的方法调用由 `fe_primary`
+/// 自己的检测负责，两处用同一个形状判据（都是"符号点号符号括号"）。
+fn fe_meth_call_at(src: str, p0: usize) -> usize {
+    if (not sc_tk_start(src, p0)) {
+        return usize_max();
+    }
+    var p = sx_scan_ident(src, p0);
+    ce_skip_ws(src, &mut p);
+    if (p >= @len(src) or src[p] != 46) {
+        return usize_max();
+    }
+    p += 1;
+    ce_skip_ws(src, &mut p);
+    if (not sc_tk_start(src, p)) {
+        return usize_max();
+    }
+    p = sx_scan_ident(src, p);
+    ce_skip_ws(src, &mut p);
+    if (p < @len(src) and src[p] == 40) {
+        return p;
     }
     return usize_max();
 }
@@ -9386,6 +9556,15 @@ fn fe_addr_of(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         return c;
     }
     let vk = *(ctx + FE_CTX_VKIND + sym);
+    if (vk == FE_VK_REF) {
+        // `&p`（p 已经是 `&T`）：参考实现里这是 `&&T`，本切片的引用模型只有**一层**
+        // 地址（槽里装地址），再取一层就没有表示 → 点名拒绝，绝不把 `地址槽的地址`
+        // 当成 `&&T` 交出去（那在 callee 里会被当成 `T*` 用，静默错值）。
+        fe_diag("selfexpr", "error[E0901]: 对引用形参取地址（`&", src, no, nl,
+            "`）：--cc=self 的 `&T` 已经是一个地址槽（参考实现的 `T*`），没有第二层引用（`&&T`）的表示");
+        * err = true;
+        return c;
+    }
     if (vk == FE_VK_SLICE or vk == FE_VK_STRLIT or vk == FE_VK_ERRV or vk == FE_VK_ENUMV or vk
         == FE_VK_OPTL) {
         fe_diag("selfexpr", "error[E0901]: 对切片/字符串/错误值/枚举值/可空值取地址（`&", src, no, nl,
@@ -12638,13 +12817,41 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 while (cq < @len(src) and (src[cq] == 32 or src[cq] == 9 or is_line_end(src[cq]))) {
                     cq += 1;
                 }
+                // **方法调用**形态 `let d = recv.m(…);`：被调方是 `.` 之后的名字（参考实现
+                // 的 `z_S_m(&recv, …)`）。这里把被调方归一到 (callee_o, callee_l)，并把 `cq`
+                // 停在方法实参表的 `(` 上 —— 于是下面"返回形态 / sret 空间 / void / 可失败"
+                // 那套判据对方法调用与自由函数调用走**同一条**代码路径（一处判据，
+                // 不会一半对一半错）。真正的代码仍由 `fe_primary` 发（`*pos = co`）。
+                var callee_o = co;
+                var callee_l = cl;
+                var mcall3 = false;
+                if (cl > 0 and cq < @len(src) and src[cq] == 46) {
+                    var mq = cq + 1;
+                    while (mq < @len(src) and (src[mq] == 32 or src[mq] == 9 or is_line_end(src[
+                        mq]))) {
+                        mq += 1;
+                    }
+                    let mo = mq;
+                    let ma = sx_scan_ident(src, mq);
+                    var mq2 = ma;
+                    while (mq2 < @len(src) and (src[mq2] == 32 or src[mq2] == 9 or is_line_end(
+                        src[mq2]))) {
+                        mq2 += 1;
+                    }
+                    if (ma > mo and mq2 < @len(src) and src[mq2] == 40) {
+                        callee_o = mo;
+                        callee_l = ma - mo;
+                        cq = mq2;
+                        mcall3 = true;
+                    }
+                }
                 if (cl > 0 and cq < @len(src) and src[cq] == 40) {
                     let fcnt = *(ctx + FE_CTX_FN_N);
                     var fi3: usize = 0;
                     var retid: usize = usize_max();
                     while (fi3 < fcnt) {
-                        if (*(ctx + FE_CTX_FN_L + fi3) == cl and str_eq_at(src, *(ctx +
-                            FE_CTX_FN_O + fi3), co, cl)) {
+                        if (*(ctx + FE_CTX_FN_L + fi3) == callee_l and str_eq_at(src, *(ctx +
+                            FE_CTX_FN_O + fi3), callee_o, callee_l)) {
                             retid = *(ctx + FE_CTX_FN_R + fi3);
                             break;
                         }
@@ -12655,7 +12862,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     // 它会自己准备 sret 空间并把指针放进 r8。`try` 形态根本进不来
                     // （`try` 后面不是 `(`）。
                     var plain3 = true;
-                    let ce3 = fe_call_end(src, co);
+                    // 方法调用的"调用结尾"就是方法实参表的配对 `)`（`fe_call_end` 只认
+                    // `IDENT (…)` 形态，看不了解 `.` 之后的名字）。
+                    let ce3 = if (mcall3) {
+                        fe_skip_pair(src, cq, 40, 41)
+                    } else {
+                        fe_call_end(src, co)
+                    };
                     if (ce3 == usize_max()) {
                         plain3 = false;
                     } else {
@@ -12810,6 +13023,37 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         return c;
                     }
                     let vkind1 = *(ctx + FE_CTX_VKIND + sym1);
+                    if (vkind1 == FE_VK_REF) {
+                        // `p.f = v`（p 是 `&T`/`&mut T` 形参）：**写穿**到被引用对象。
+                        // 顺序：先求值 v（可能含调用，会清掉 rcx）→ `mov rcx,[地址槽]`
+                        // → `mov [rcx-8*字段号],rax`。方向与 fe_addr_of 一致：帧槽号越大
+                        // 地址越低，所以字段 k 在 `基址 - 8k`。
+                        let sref1 = *(ctx + FE_CTX_ELEM + sym1);
+                        let fi1r = if (sref1 == 0) {
+                            usize_max()
+                        } else {
+                            fe_ctx_find_field(ctx, sref1 - 1, src, fo1, fl1)
+                        };
+                        if (fi1r == usize_max()) {
+                            fe_diag("selfexpr", "error[E0901]: 引用 `", src, vo1, vl1,
+                                "` 的成员赋值：--cc=self 的引用形参只能写**被引用结构体的字段**（`p.f = v`）；字段名不在该结构体里时显式拒绝（绝不按槽号猜偏移）");
+                            * err = true;
+                            return c;
+                        }
+                        * pos += 1;
+                        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                            f_np, nf, cs, cto, ctl, nc, ctx);
+                        if (*err) {
+                            return c;
+                        }
+                        c = cg_ld_q_cx(code, c, *(ctx + FE_CTX_VBASE + sym1)); // mov rcx,[地址槽]
+                        c = cg_mem32(code, c, 0x48, 0x89, 0, 1, (4294967296 - (fi1r * 8)) as u32);
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) == 59) {
+                            *pos += 1;
+                        }
+                        continue;
+                    }
                     if (vkind1 == usize_max() or vkind1 == FE_VK_ENUMV) {
                         *err = true;
                         return c;
@@ -13936,6 +14180,62 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     put32le(code, c + 1, 0);
                     c += 5;
                     * (code + (jok4 + 1)) = ((c as i64) - ((jok4 + 2) as i64)) as u8;
+                }
+                continue; // 值（rax）被丢弃：参考实现的表达式语句同样不保留它
+            }
+        }
+        // `recv.method(args…);` —— **语句形态的方法调用**（返回值被丢弃）。
+        // 参考实现允许把方法调用写成独立语句（`c.add(1);`），返回值丢弃。
+        // 纪律与上面的自由函数语句形态**完全一致**：被调方必须**已登记且不可失败**
+        // （可失败的方法调用丢掉 edx 里的错误 tag 就是"算得不一样"；方法已被
+        // fe_desugar_methods 搬到源码最前面，所以"未登记"这里等价于"这个方法不存在"）。
+        if (fe_meth_call_at(src, *pos) != usize_max()) {
+            let mth_p = *pos;
+            let mth_ro = *pos;
+            let mth_ra = sx_scan_ident(src, mth_ro);
+            let mth_sym = fe_sym_find(so, sl, *ns, src, mth_ro, mth_ra - mth_ro);
+            if (mth_sym != usize_max()) {
+                var mth_q = mth_ra;
+                ce_skip_ws(src, &mut mth_q);
+                mth_q += 1; // `.`
+                ce_skip_ws(src, &mut mth_q);
+                let mth_mo = mth_q;
+                let mth_ma = sx_scan_ident(src, mth_q);
+                let mth_ml = mth_ma - mth_mo;
+                if (fe_fn_fallible(ctx, src, mth_mo, mth_ml) != 2) {
+                    fe_diag("selfexpr", "error[E0901]: 语句形态的方法调用 `", src, mth_mo, mth_ml,
+                        "(…)`：--cc=self 的语句形态只支持**不可失败**的方法（返回值被丢弃的同时，可失败调用的错误 tag 也会被丢掉 = 算得不一样）；可失败的方法请写成 `try x.m();` / `x.m() catch |e| { … };`，或把结果绑定到变量");
+                    * err = true;
+                    return c;
+                }
+                // 结构体返回（sret）：值被丢弃 → 本次调用专用的临时目标槽
+                // （与上面的自由函数语句形态同一做法：PSRET 登记，fe_primary 在 `call`
+                // 之前紧贴 lea rdx）。
+                let mth_sret = fe_fn_ret_struct1(ctx, src, mth_mo, mth_ml);
+                var mth_sb: usize = usize_max();
+                if (mth_sret != 0) {
+                    let mth_nf = *(ctx + FE_CTX_ST_NF + (mth_sret - 1));
+                    mth_sb = cg_slot_take(ctx, mth_nf);
+                    if (mth_sb == usize_max()) {
+                        *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                        return c;
+                    }
+                    * (ctx + FE_CTX_PSRET) = mth_sb;
+                    * (ctx + FE_CTX_PSREG) = 1;
+                }
+                * pos = mth_p;
+                c = fe_primary(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                    nf, cs, cto, ctl, nc, ctx);
+                if (*err) {
+                    return c;
+                }
+                if (mth_sb != usize_max() and not cg_slot_mark(ctx, mth_sb)) {
+                    *err = true;
+                    return c;
+                }
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 59) {
+                    *pos += 1;
                 }
                 continue; // 值（rax）被丢弃：参考实现的表达式语句同样不保留它
             }
@@ -15138,6 +15438,13 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         let nl = after - no;
         * pos = after;
         ce_skip_ws(src, pos);
+        // 被调方名字（形状同 `no`/`nl`，但是 `var`）：方法调用 `recv.m(…)` 里被调方是
+        // `.` 之后的 `m`，直接调用时就是 `no` 本身。下面调用分支的所有查找（返回形态、
+        // 形参 ABI、回填目标名）都读 `cno`/`cnl` —— 只有一处判据，不会一半方法一半自由函数。
+        var cno = no;
+        var cnl = nl;
+        // 方法调用的**接收者**符号号（usize_max() = 不是方法调用）。见下面 `recv` 分支。
+        var mrecv = usize_max();
         // 布尔字面量 `true` / `false`（值 1 / 0）：错误处理切片的实参与条件都用得上
         if (nl == 4 and kw_at(src, no, "true")) {
             *(code + c0) = 0xb8;
@@ -15222,6 +15529,74 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     f_np, nf, cs, cto, ctl, nc, ctx);
             }
         }
+        // **方法调用** `recv.m(args…)`（参考实现把它编译成 `z_S_m(&recv, args…)`）。
+        //
+        // 判据（全部来自本函数的符号表，绝不猜）：
+        //   * `recv` 必须是**本函数里的符号**；
+        //   * 接收者形态决定第一个实参：
+        //       - 结构体值变量（VKIND = struct 池下标）→ `lea rax,[rbp-字段 0 槽]`（取地址），
+        //         与参考实现的 `f(&(x))` 逐语义相同；
+        //       - `&T` / `&mut T` 引用形参（VKIND = FE_VK_REF）→ `mov rax,[地址槽]`
+        //         （参考实现里它本来就是 `T*`，直接传那个指针）；
+        //       - 其它（标量 / 枚举值 / 切片 / 数组 / 把 `&x` 存进 `let` 得到的地址值）→
+        //         显式 E0901。绝不能"按槽号当结构体"发 lea：那是把别的槽当字段读（静默错值）。
+        //   * 被调方 = `.` 之后的标识符。方法已被 `fe_desugar_methods` 搬成同名顶层函数，
+        //     所以这里只要把被调方名字改成 `m`，后面那份**唯一的**调用代码就把接收者当
+        //     第 1 个实参、用户实参从第 2 个开始排 —— 实参 ABI / 回填全部复用。
+        //   * 方法接收者本身是 `self`（`self.other(…)`）时同样命中：`self` 是 FE_VK_REF 形参。
+        if (ce_peek(src, *pos) == 46) {
+            var mq = *pos + 1;
+            while (mq < @len(src) and (src[mq] == 32 or src[mq] == 9 or is_line_end(src[mq]))) {
+                mq += 1;
+            }
+            let mo = mq;
+            let ma = sx_scan_ident(src, mq);
+            let ml = ma - mo;
+            var mq2 = ma;
+            while (mq2 < @len(src) and (src[mq2] == 32 or src[mq2] == 9 or is_line_end(src[mq2]))) {
+                mq2 += 1;
+            }
+            if (ml > 0 and mq2 < @len(src) and src[mq2] == 40) {
+                let rsym = fe_sym_find(so, sl, *ns, src, no, nl);
+                var rbad = true;
+                // 接收者的**结构体池下标**（两种形态都归一到它，供类型核对）
+                var rstr = usize_max();
+                if (rsym != usize_max()) {
+                    let rvk = *(ctx + FE_CTX_VKIND + rsym);
+                    let rarr = *(ctx + FE_CTX_ARR + rsym);
+                    if (rvk == FE_VK_REF) {
+                        let relem = *(ctx + FE_CTX_ELEM + rsym);
+                        if (relem != 0) {
+                            rstr = relem - 1;
+                            rbad = false;
+                        }
+                    } else if (rvk != usize_max() and rvk != FE_VK_ENUMV and rarr == 0) {
+                        rstr = rvk;
+                        rbad = false;
+                    }
+                }
+                if (rbad) {
+                    fe_diag("selfexpr", "error[E0901]: 方法调用 `", src, no, nl,
+                        ".m(…)` 的接收者：--cc=self 只支持**本函数里的结构体值变量**与 `&T`/`&mut T` **引用形参**作接收者（结构体值 → 取地址；引用 → 直接传那个指针）。标量/枚举值/切片/定长数组，以及把 `&x` 存进 `let` 得到的地址值（本后端不跟踪 pointee 类型）一律显式拒绝，绝不按槽号猜字段偏移");
+                    * err = true;
+                    return c0;
+                }
+                // **接收者类型核对**：被调方第 1 个形参必须是 `self: &S`，且 S 就是接收者的
+                // 结构体。对不上（或判不出来）就拒绝 —— 这一条挡住"按名字接到别的结构体的
+                // 同名方法"：两者的字段偏移不同，读下去就是静默错值。
+                let mself = fe_fn_self_struct(ctx, src, mo, ml);
+                if (mself == 0 or rstr == usize_max() or mself - 1 != rstr) {
+                    fe_diag("selfexpr", "error[E0901]: 方法调用 `", src, no, nl,
+                        ".m(…)`：接收者的结构体与方法第 1 个形参 `self: &S` 对不上（或被调方不是 `self: &S` 的形态）：--cc=self 的字段访问按结构体的槽序号算偏移，接收者类型不对就是**静默错值**，所以这里拒绝；请确认方法确实定义在接收者的结构体里");
+                    * err = true;
+                    return c0;
+                }
+                mrecv = rsym;
+                cno = mo;
+                cnl = ml;
+                * pos = mq2; // 停在 `(` 上：下面的调用分支直接接着吃实参
+            }
+        }
         if (ce_peek(src, *pos) == 40) {
             // 调用：**先把每个实参求值进帧槽**（从左到右），全部求完再紧贴 `call`
             // 把槽搬进 rdi/rsi/rdx（sret 指针同样在 `call` 前才 lea）。
@@ -15249,8 +15624,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // 被调方返回 `str` 但我们没有两格目标：**显式拒绝**。放过它的话调用方只能看到
             // rax（ptr），len 留在 rdx 里没人接（rdx 在不可失败函数里是死值）——
             // 那是静默交出半截字符串，比拒绝糟得多。
-            if (pstr == usize_max() and fe_fn_ret_str1(ctx, src, no, nl) != 0) {
-                fe_diag("selfexpr", "error[E0901]: 返回 `str` 的函数的调用 ", src, no, nl,
+            if (pstr == usize_max() and fe_fn_ret_str1(ctx, src, cno, cnl) != 0) {
+                fe_diag("selfexpr", "error[E0901]: 返回 `str` 的函数的调用 ", src, cno, cnl,
                     " 出现在**拿不到两格目标槽**的位置（表达式内部 / 实参 / 直接当语句）：--cc=self 的字符串值是 ptr+len 两个机器字，只有 `let s = f();`、`io.print/println(f())`、`@len(f())`、`return f();`（在 `-> str` 函数里）这四种位置会为它准备两格；请先 `let s = f();` 再使用");
                 * err = true;
                 return c0;
@@ -15259,7 +15634,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // `let p = try f();`、`catch` 形态）会把目标槽登记进 FE_CTX_PSRET。
             // 表达式位置（`f().x`、`add(mk(1,2), 3)`）没有目标槽 → 显式拒绝：
             // 否则 callee 会照着 rdx/r8 里的垃圾地址写结构体（旧版是段错误/静默错值）。
-            if (psret == usize_max() and fe_fn_ret_struct1(ctx, src, no, nl) != 0) {
+            if (psret == usize_max() and fe_fn_ret_struct1(ctx, src, cno, cnl) != 0) {
                 *err = true;
                 return c0;
             }
@@ -15269,6 +15644,21 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             var nparg: usize = 0;
             var c = c0;
             var arg_regs = fe8();
+            // **方法调用**：接收者是第 1 个实参（参考实现的 `z_S_m(&recv, …)`）。
+            // 结构体值变量 → `lea rax,[rbp-字段 0 槽]`（= 取地址，与 `f(&x)` 同形）；
+            // `&T` 引用形参 → `mov rax,[地址槽]`（那个值本来就是被引用对象的地址）。
+            // 接收者地址不涉及任何调用，所以在这里（实参槽池刚取到、还没进入实参循环时）
+            // 直接发指令是安全的：后面每个实参的求值都不会覆盖 `abase` 槽里的东西。
+            if (mrecv != usize_max()) {
+                if (*(ctx + FE_CTX_VKIND + mrecv) == FE_VK_REF) {
+                    c = cg_ld_rax(code, c, *(ctx + FE_CTX_VBASE + mrecv)); // mov rax,[地址槽]
+                } else {
+                    c = cg_fslot(code, c, 0x48, 0x8d, 0, *(ctx + FE_CTX_VBASE + mrecv));
+                }
+                c = cg_st_rax(code, c, abase); // 接收者地址 → 实参槽 0
+                nargs = 1;
+                nparg = 1; // 第 1 个形参是 `self`：用户实参从形参序号 1 开始
+            }
             while (not *err) {
                 ce_skip_ws(src, pos);
                 if (ce_peek(src, *pos) == 41) {
@@ -15286,8 +15676,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 // 形参确实是 `str` 才这样传；否则显式 E0901 —— 绝不把 ptr/len 塞进单个实参
                 // 寄存器（那会让 callee 读到垃圾 len，甚至后面的实参整体错位）。
                 if (ce_peek(src, *pos) == 34) {
-                    if (fe_fn_param_is_str(ctx, src, no, nl, nparg) != 1) {
-                        fe_diag("selfexpr", "error[E0901]: `", src, no, nl,
+                    if (fe_fn_param_is_str(ctx, src, cno, cnl, nparg) != 1) {
+                        fe_diag("selfexpr", "error[E0901]: `", src, cno, cnl,
                             "` 的字符串字面量实参只支持被调方**已登记且该位置形参是 `str`** 的情形（被调方须在本函数之前定义，`str` 形参占 ptr/len 两个实参寄存器）；其它形态显式拒绝，绝不把 ptr/len 塞进一个寄存器通道");
                         * err = true;
                         return c;
@@ -15533,10 +15923,29 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         *err = true;
                         return c;
                     }
+                    // **引用实参**（`f(p)` 里 p 是 `&T` 形参）：传的是**槽里的地址**本身
+                    // （参考实现的 `f(p)`，C 里 p 已经是 `T*`）。绝不能掉进下面"结构体按
+                    // 地址传"的分支：那里发的是 `lea rax,[rbp-地址槽]`（地址的地址），
+                    // callee 拿到后按字段偏移读，读到的是**槽里的字节**——静默错值。
+                    if (asym != usize_max() and *(ctx + FE_CTX_VKIND + asym) == FE_VK_REF and
+                        nargs < 3) {
+                        var rqa = aa;
+                        while (rqa < @len(src) and (src[rqa] == 32 or src[rqa] == 9 or
+                            is_line_end(src[rqa]))) {
+                            rqa += 1;
+                        }
+                        if (rqa >= @len(src) or (src[rqa] != 46 and src[rqa] != 91)) {
+                            c = cg_ld_rax(code, c, *(ctx + FE_CTX_VBASE + asym)); // mov rax,[地址槽]
+                            c = cg_st_rax(code, c, abase + nargs); // 地址 → 实参槽
+                            * pos = aa;
+                            passed_struct = true;
+                        }
+                    }
                     if (asym != usize_max() and *(ctx + FE_CTX_VKIND + asym) != FE_VK_ENUMV and
                         *(ctx + FE_CTX_VKIND + asym) != FE_VK_SLICE and *(ctx + FE_CTX_VKIND + asym)
-                        != FE_VK_STRLIT and (*(ctx + FE_CTX_VKIND + asym) != usize_max() or *(ctx +
-                        FE_CTX_ARR + asym) > 0) and nargs < 3) {
+                        != FE_VK_STRLIT and *(ctx + FE_CTX_VKIND + asym) != FE_VK_REF and (*(ctx +
+                        FE_CTX_VKIND + asym) != usize_max() or *(ctx + FE_CTX_ARR + asym) > 0) and
+                        nargs < 3) {
                         var aq = aa;
                         while (aq < @len(src) and (src[aq] == 32 or src[aq] == 9 or is_line_end(
                             src[aq]))) {
@@ -15610,8 +16019,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 0
             };
             * (cs + *nc) = c;
-            * (cto + *nc) = no;
-            * (ctl + *nc) = nl;
+            * (cto + *nc) = cno;
+            * (ctl + *nc) = cnl;
             * nc += 1;
             * (code + c) = 0xe8;
             put32le(code, c + 1, 0);
@@ -15945,10 +16354,50 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             * err = true;
             return c0;
         }
+        // **引用形参的字段读** `p.f`（p 是 `&T` / `&mut T` 形参）：见 FE_VK_REF 处注释。
+        // 地址在 VBASE 槽里 → `mov rax,[槽]` 拿到基址，再 `mov rax,[rax-8*字段号]`。
+        // 这是**写穿视图**：读到的就是被引用对象当前的字段值（不是开函数时的副本）。
+        if (*(ctx + FE_CTX_VKIND + sym) == FE_VK_REF) {
+            if (pk2 < @len(src) and src[pk2] == 46) {
+                var rq = pk2 + 1;
+                while (rq < @len(src) and (src[rq] == 32 or src[rq] == 9 or is_line_end(src[rq]))) {
+                    rq += 1;
+                }
+                let roff = rq;
+                let raft = sx_scan_ident(src, rq);
+                let rlen = raft - roff;
+                let sref = *(ctx + FE_CTX_ELEM + sym);
+                let rfld = if (rlen == 0 or sref == 0) {
+                    usize_max()
+                } else {
+                    fe_ctx_find_field(ctx, sref - 1, src, roff, rlen)
+                };
+                if (rfld == usize_max()) {
+                    fe_diag("selfexpr", "error[E0901]: 引用 `", src, no, nl,
+                        "` 的成员访问：--cc=self 的引用形参只能按**被引用结构体的字段**读/写（`p.f`）；字段名不在该结构体里、或写成方法之外的形态，一律显式拒绝（绝不按槽号猜偏移）");
+                    * err = true;
+                    return c0;
+                }
+                * pos = raft;
+                let crf = cg_ld_rax(code, c0, slot); // mov rax,[rbp-地址槽]
+                return cg_mem32(code, crf, 0x48, 0x8b, 0, 0, (4294967296 - (rfld * 8)) as u32);
+            }
+            // 裸引用（`let q = p;` / `p == q` / `p + 1` / 传参以外的任何取值位置）：
+            // 整个结构体放不进一个寄存器，本切片也没有 `*p` 解引用读 → 点名拒绝。
+            fe_diag("selfexpr", "error[E0901]: 引用形参 `", src, no, nl,
+                "` 被当成值使用：--cc=self 的引用是一个 64 位地址槽（参考实现的 `T*`），只能做字段访问 `p.f`、作为 `&T` 实参、或作方法调用的接收者 `p.m(…)`；整个结构体的拷贝/比较/算术都不在固定面里");
+            * err = true;
+            return c0;
+        }
         if (pk2 < @len(src) and src[pk2] == 46) {
             let vkind = *(ctx + FE_CTX_VKIND + sym);
             if (vkind == usize_max() or vkind == FE_VK_ENUMV or arrlen > 0) {
-                *err = true; // 数组不是结构体值：`arr.f`（未写下标）显式拒绝
+                // 标量/数组/枚举值后面跟 `.`：不是结构体字段。以前这里只置 err（用户看到
+                // 一句通用的 "bad expression"），现在点名——尤其是"把 `&p` 存进 let 之后
+                // 再用 `r.f`"这种形态（后端的 let 只是个标量槽，没有 pointee 类型）。
+                fe_diag("selfexpr", "error[E0901]: `", src, no, nl,
+                    "` 之后的 `.` 成员访问：--cc=self 的字段访问只支持**结构体值变量**与 `&T`/`&mut T` **引用形参**。这个符号在形态表里不是结构体值：标量、把 `&x` 存进 `let` 得到的地址值（pointee 类型本后端不跟踪）、`let q = s;` 结构体拷贝得到的副本（同样不跟踪结构体类型）、枚举值、定长数组整体 —— 一律显式拒绝，绝不按槽号猜字段偏移");
+                * err = true;
                 return c0;
             }
             var fq = pk2 + 1;
@@ -17009,6 +17458,332 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
     }
     @free(narea_raw, FE_MAX_MSG);
     return merged;
+}
+
+// ---------------------------------------------------------------------------
+// 结构体**方法**：`struct S { f: T … fn m(self: &S, …) -> R { … } }`
+//
+// 参考实现把每个方法编译成一个顶层函数 `z_S_m(z_S* self, …)`，调用 `x.m(a)` 编译成
+// `z_S_m(&x, a)`（`x` 是结构体值 → 取地址；`x` 已经是 `T*` → 直接传那个指针）。
+// --cc=self 用**源码级搬运**达到同一形状，不引入第二套代码生成：
+//
+//   1. 顶层预扫描：把每个 `struct` 体里**深度 1** 的 `fn …` 整段（含函数体）记下来
+//      —— 方法名 + 要去掉的字节区间；
+//   2. 新源码 = 这些方法段**原封不动**（名字不改）+ 原源码去掉这些区间。方法于是
+//      变成普通顶层函数：`self: &S` 走引用形参那条路（FE_VK_REF），调用点的实参 ABI /
+//      回填 / 序言 / 结构体池全部复用既有代码，没有第二条发射路径要保持同步；
+//   3. 重名（两个方法同名，或方法名与顶层自由函数同名）**显式拒绝**：方法调用按名字
+//      解析函数表，重名会让某个调用静默接到错的那一个。
+//
+// 为什么方法段放在**新源码最前面**：函数表按源码顺序登记，`fe_fn_fallible` /
+// `fe_fn_ret_struct1` / `fe_fn_param_is_str` 对"还没登记的函数"只能回答"不知道"，
+// 而实参 ABI 判不出来就必须拒绝。放在最前面 = 方法总在用户代码之前登记。
+// `module` / `import` / `const` / `struct` 都是顶层循环里**跳过**的声明，位置与语义无关。
+//
+// 判据（"方法" vs 字段类型里的 `fn`）：深度 1 的 `fn` 之后**紧跟标识符**（方法名）才是
+// 方法；`op: fn(i32) -> i32` 这种函数指针字段类型紧跟 `(`，不属于这里（那条路本来就在
+// 形参扫描处显式拒绝）。
+//
+// 边界（如实）：`impl … for …` 块里的方法**不搬**（那是 dyn 分发的领域，本切片不支持，
+// 顶层循环照旧拒绝 `impl`）；`shared class` 同理。搬运只做"整段移动"，**不改一个字节**，
+// 所以方法体里的任何语法都与它作为自由函数时逐字节相同。
+// ---------------------------------------------------------------------------
+
+/// 一次编译最多搬运多少个结构体方法（超出即显式 E0901，**绝不**静默丢方法）。
+const FE_MAX_METHODS: usize = 16;
+/// 顶层自由函数名登记上限（只用于"方法名 vs 自由函数名"的重名检查）。
+const FE_MAX_FNAMES: usize = 32;
+
+/// 结构扫描的噪声跳过：在 `ce_skip_noise_at`（字符串 / 行注释 / 可嵌套块注释）之上补
+/// **字符字面量**。扫描只关心花括号配对，而 `'{'` 里的花括号不是结构 —— 不跳过它就会把
+/// 方法体的配对切错（切错的下场是把方法体的一部分当顶层代码编译，静默错值）。
+fn fe_mx_noise(src: str, p: usize) -> usize {
+    if (p < @len(src) and src[p] == 39) {
+        var q = p + 1;
+        while (q < @len(src)) {
+            if (src[q] == 92 and q + 1 < @len(src)) {
+                q += 2;
+                continue;
+            }
+            if (src[q] == 39) {
+                return q + 1;
+            }
+            if (is_line_end(src[q])) {
+                return q; // 未闭合的字符字面量：不吞换行，交给下游解析失败（拒绝）
+            }
+            q += 1;
+        }
+        return q;
+    }
+    return ce_skip_noise_at(src, p);
+}
+
+/// 扫一个 `struct` 体（`body_open` 指向 `{`），把**深度 1** 的 `fn` 方法段登记进
+/// ms0/ms1（要搬走的字节区间）、mno/mnl（方法名 off/len），返回体闭合 `}` **之后**的位置。
+///
+/// 认不出 / 花括号不配对 → usize_max()；方法数超预算 → `*full = true` 并返回 usize_max()
+/// （两种都由调用方**拒绝**，不猜、不丢）。
+fn fe_mx_struct_body(src: str, body_open: usize, ms0: *mut usize, ms1: *mut usize, mno: *mut usize,
+    mnl: *mut usize, nm: *mut usize, full: *mut bool) -> usize {
+    var i = body_open + 1;
+    var depth: usize = 1;
+    var pending_pub = usize_max(); // 方法前的 `pub`（`pub fn m(…)`）：一起搬走
+    while (i < @len(src)) {
+        let nz = fe_mx_noise(src, i);
+        if (nz != i) {
+            i = nz;
+            continue;
+        }
+        let ch = src[i];
+        if (ch == 123) {
+            depth += 1;
+            pending_pub = usize_max();
+            i += 1;
+            continue;
+        }
+        if (ch == 125) {
+            depth -= 1;
+            i += 1;
+            if (depth == 0) {
+                return i;
+            }
+            pending_pub = usize_max();
+            continue;
+        }
+        if (sc_tk_start(src, i)) {
+            let no = i;
+            let na = sx_scan_ident(src, i);
+            let nl = na - no;
+            if (depth == 1 and nl == 3 and fe_ident_is(src, no, nl, "pub")) {
+                pending_pub = no;
+                i = na;
+                continue;
+            }
+            if (depth == 1 and nl == 2 and fe_ident_is(src, no, nl, "fn")) {
+                var q = na;
+                ce_skip_ws(src, &mut q);
+                if (sc_tk_start(src, q)) {
+                    // 方法名
+                    let mo = q;
+                    let ma = sx_scan_ident(src, q);
+                    let ml = ma - mo;
+                    // 方法体：签名之后第一个 `{` 起配对
+                    var b = ma;
+                    while (b < @len(src) and src[b] != 123 and src[b] != 59) {
+                        let nb = fe_mx_noise(src, b);
+                        if (nb != b) {
+                            b = nb;
+                            continue;
+                        }
+                        b += 1;
+                    }
+                    if (b < @len(src) and src[b] == 123) {
+                        let e = fe_skip_pair(src, b, 123, 125);
+                        if (e == usize_max()) {
+                            return usize_max();
+                        }
+                        if (*nm >= FE_MAX_METHODS) {
+                            *full = true;
+                            return usize_max();
+                        }
+                        * (ms0 + *nm) = if (pending_pub != usize_max()) {
+                            pending_pub
+                        } else {
+                            no
+                        };
+                        * (ms1 + *nm) = e;
+                        * (mno + *nm) = mo;
+                        * (mnl + *nm) = ml;
+                        * nm += 1;
+                        i = e;
+                        pending_pub = usize_max();
+                        continue;
+                    }
+                }
+            }
+            i = na;
+            pending_pub = usize_max();
+            continue;
+        }
+        // 空白**不清** `pending_pub`：`pub` 与它后面的 `fn` 之间只隔着空白
+        // （清掉的话 `pub fn m(…)` 里的 `pub` 会留在结构体体里，被当成字段名）。
+        if (ch == 32 or ch == 9 or ch == 10 or ch == 13) {
+            i += 1;
+            continue;
+        }
+        pending_pub = usize_max();
+        i += 1;
+    }
+    return usize_max();
+}
+
+/// 把结构体方法搬到新源码的最前面，返回新源码（没有方法时**原样返回 src**，零成本）。
+/// 失败（重名 / 超预算 / 括号不配对 / 缓冲区不够）→ 打印 E0901、`*ok = false`、返回 ""。
+fn fe_desugar_methods(src: str, ok: *mut bool) -> str {
+    var ms0 = fe16();
+    var ms1 = fe16();
+    var mno = fe16();
+    var mnl = fe16();
+    var nm: usize = 0;
+    var fno = fe32();
+    var fnl = fe32();
+    var nf: usize = 0;
+    var full = false;
+    // 1) 顶层预扫描：自由函数名（重名检查）+ 各 struct 体的方法段
+    var i: usize = 0;
+    while (i < @len(src)) {
+        let nz = fe_mx_noise(src, i);
+        if (nz != i) {
+            i = nz;
+            continue;
+        }
+        if (sc_tk_start(src, i)) {
+            let no = i;
+            let na = sx_scan_ident(src, i);
+            let nl = na - no;
+            let is_struct = nl == 6 and fe_ident_is(src, no, nl, "struct");
+            let is_fn = nl == 2 and fe_ident_is(src, no, nl, "fn");
+            if (is_fn) {
+                var q = na;
+                ce_skip_ws(src, &mut q);
+                if (sc_tk_start(src, q) and nf < FE_MAX_FNAMES) {
+                    let fo = q;
+                    let fa = sx_scan_ident(src, q);
+                    * ((&mut fno[0]) as *mut usize + nf) = fo;
+                    * ((&mut fnl[0]) as *mut usize + nf) = fa - fo;
+                    nf += 1;
+                }
+                // 跳过函数体（字符串/注释/字符字面量整段跳过）
+                var b = na;
+                while (b < @len(src) and src[b] != 123 and src[b] != 59) {
+                    let nb = fe_mx_noise(src, b);
+                    if (nb != b) {
+                        b = nb;
+                        continue;
+                    }
+                    b += 1;
+                }
+                if (b < @len(src) and src[b] == 123) {
+                    let e = fe_skip_pair(src, b, 123, 125);
+                    if (e == usize_max()) {
+                        *ok = false;
+                        return "";
+                    }
+                    i = e;
+                    continue;
+                }
+                i = b + 1;
+                continue;
+            }
+            if (is_struct) {
+                var b = na;
+                while (b < @len(src) and src[b] != 123 and src[b] != 59) {
+                    let nb = fe_mx_noise(src, b);
+                    if (nb != b) {
+                        b = nb;
+                        continue;
+                    }
+                    b += 1;
+                }
+                if (b >= @len(src) or src[b] != 123) {
+                    i = b + 1; // `struct S;`（不应出现）：跳过
+                    continue;
+                }
+                let e = fe_mx_struct_body(src, b, (&mut ms0[0]) as *mut usize, (&mut ms1[0]) as
+                    *mut usize, (&mut mno[0]) as *mut usize, (&mut mnl[0]) as *mut usize, &mut nm, &mut full);
+                if (full) {
+                    fe_diag("selfexpr",
+                        "error[E0901]: 结构体方法数超出 --cc=self 的预算 FE_MAX_METHODS（=16 个方法/次编译）：这不是语言不支持，而是本后端一次搬运的方法段放在定宽表里；把方法拆到多个结构体/模块，或减少方法个数",
+                        src, no, nl, "");
+                    * ok = false;
+                    return "";
+                }
+                if (e == usize_max()) {
+                    *ok = false; // 花括号不配对：交给下游拒绝（不搬半个方法）
+                    return "";
+                }
+                i = e;
+                continue;
+            }
+            i = na;
+            continue;
+        }
+        i += 1;
+    }
+    if (nm == 0) {
+        return src;
+    }
+    // 2) 重名检查：方法 vs 方法、方法 vs 顶层自由函数
+    var k: usize = 0;
+    while (k < nm) {
+        let ko = *((&mut mno[0]) as *mut usize + k);
+        let kl = *((&mut mnl[0]) as *mut usize + k);
+        var j: usize = 0;
+        while (j < k) {
+            if (*((&mut mnl[0]) as *mut usize + j) == kl and str_eq_at(src, *((&mut mno[0]) as *mut usize
+                + j), ko, kl)) {
+                fe_diag("selfexpr", "error[E0901]: 结构体方法 `", src, ko, kl,
+                    "` 在不止一个结构体里同名：--cc=self 把方法搬成顶层函数、方法调用按**名字**解析函数表，重名会让某个调用静默接到错的那一个；请给其中一个改名");
+                * ok = false;
+                return "";
+            }
+            j += 1;
+        }
+        j = 0;
+        while (j < nf) {
+            if (*((&mut fnl[0]) as *mut usize + j) == kl and str_eq_at(src, *((&mut fno[0]) as *mut usize
+                + j), ko, kl)) {
+                fe_diag("selfexpr", "error[E0901]: 结构体方法 `", src, ko, kl,
+                    "` 与同名的**顶层函数**冲突：--cc=self 把方法搬成顶层函数、方法调用按**名字**解析函数表，重名会让其中一处的调用静默接到错的那一个；请给其中一个改名");
+                * ok = false;
+                return "";
+            }
+            j += 1;
+        }
+        k += 1;
+    }
+    // 3) 生成新源码：方法段在前（原样），其后是去掉方法段的原源码
+    var buf_raw = @alloc(FE_MAX_SRC) catch |e| {
+        *ok = false;
+        return "";
+    };
+    let buf: *mut u8 = buf_raw as *mut u8;
+    var tot: usize = 0;
+    var mi: usize = 0;
+    while (mi < nm) {
+        let m0 = *((&mut ms0[0]) as *mut usize + mi);
+        let m1 = *((&mut ms1[0]) as *mut usize + mi);
+        if (m1 > @len(src) or m1 < m0 or tot + (m1 - m0) + 2 > FE_MAX_SRC) {
+            @free(buf_raw, FE_MAX_SRC);
+            * ok = false;
+            return "";
+        }
+        tot = fe_pb_push(buf, tot, "\n", 0, 1);
+        tot = fe_pb_push(buf, tot, src, m0, m1 - m0);
+        tot = fe_pb_push(buf, tot, "\n", 0, 1);
+        mi += 1;
+    }
+    var a: usize = 0;
+    mi = 0;
+    while (a < @len(src)) {
+        if (mi < nm and a == *((&mut ms0[0]) as *mut usize + mi)) {
+            a = *((&mut ms1[0]) as *mut usize + mi);
+            mi += 1;
+            continue;
+        }
+        if (tot + 1 > FE_MAX_SRC) {
+            @free(buf_raw, FE_MAX_SRC);
+            * ok = false;
+            return "";
+        }
+        * (buf + tot) = src[a];
+        tot += 1;
+        a += 1;
+    }
+    // `obs_rt.zrt_str_make` 是**借用视图**（不拷贝，见 runtime/zrt.h 的 zstr_make），
+    // 所以这块缓冲**不能**在这里释放：返回值指着它。与 `fe_merge_imports` 同一做法
+    // （一次编译泄漏一块 64 KiB，进程随即退出）。
+    return obs_rt.zrt_str_make(buf, tot);
 }
 
 /// 带 `import` 支持的函数模式入口：先合并被导入模块的源码，再走既有的 `compile_fn_core`。

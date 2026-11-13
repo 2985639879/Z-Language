@@ -68,9 +68,11 @@ const usage_text =
     \\    lsp [--root DIR]       Language Server Protocol server on stdio
     \\    lex [--tokens] [--lexer=zig|self] <file...>  token stats / token stream
     \\                          (--lexer=zig = reference lexer, default; --lexer=self = std/selflex.z)
-    \\    ast [--stmts] [--parser=zig|self] <file...>  parser dump (declarations / statements+exprs)
+    \\    ast [--stmts] [--emit-ast=json] [--parser=zig|self] <file...>  parser dump / AST JSON
     \\                          (--parser=zig = reference parser, default; --parser=self =
     \\                           std/selfparse.z, which refuses to print any unverified dump)
+    \\                          (--emit-ast=json = canonical reference-AST JSON, RFC-0089 M2
+    \\                           oracle; reference-only, mutually exclusive with --stmts)
     \\    ui <dump|emit-z> <file.zui>  inspect .zui compile-time transforms
     \\    version               print toolchain version info
     \\    help                  show this help
@@ -194,7 +196,6 @@ fn dumpAstFile(alloc: std.mem.Allocator, writer: anytype, path: []const u8, file
         }
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Stage B3 oracle: canonical statement/expression dump (`z ast --stmts <file>`).
@@ -371,6 +372,873 @@ fn dumpBodies(alloc: std.mem.Allocator, w: anytype, path: []const u8, file: *con
             else => {},
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// RFC-0089 M2 oracle: canonical AST as JSON (`z ast --emit-ast=json <file...>`).
+//
+// WHY: `z ast [--stmts]` prints a *text* dump, so the only thing a gate can compare is
+// bytes of text produced by the reference printer. RFC-0089 M2 wants the Z-written
+// parser to become the primary parser behind a gate that compares **data structures**,
+// and lists "no `--emit-ast=json` double-run" as a remaining gap. This subcommand is the
+// reference half of that gate: it serialises the reference AST (`ast.zig`, the frozen
+// contract) as one canonical JSON document, so a future Z-side emitter can print the
+// same document and a gate can compare JSON trees instead of dump lines.
+//
+// DOCUMENT SHAPE — schema id `z-ast-json/1`, one invocation = one JSON document:
+//
+//   {"schema": "z-ast-json/1",
+//    "files": [<file>, ...]}
+//
+//   <file>   = {"path": <argv path, echoed verbatim>, "parse": "ok"|"failed"|"read_failed",
+//               "errors": <n>, "module": <str>, "unsafe": <bool>, "at": <span>,
+//               "imports": [<import>, ...], "items": [<item>, ...]}
+//   <span>   = [line, col, len] — 1-based line/col, len in **bytes** (that is exactly
+//              `diag.Span`, the only position the AST carries; no byte offset exists).
+//   <import> = {"module", "alias"|null, "at"}
+//
+// CANONICAL RULES (a second implementation must follow every one of them):
+//  1. Every object lists its keys in the **fixed order** written by the emitters below;
+//     no output order comes from a hash map (only `std.json.ObjectMap`, an insertion-
+//     ordered array hash map, is used as a builder, so hashing cannot reorder anything).
+//  2. Every key is **always present**: an absent optional is `null`, an absent list is
+//     `[]`, an absent flag is `false`. There is no "omit the default" rule to get wrong.
+//  3. A node's kind is `"k"`, the `ast.zig` union tag, except where the Zig tag has a
+//     trailing underscore or reads badly in JSON: `.self_ref`→"self", `.try_expr`→"try",
+//     `.catch_expr`→"catch", `.orelse_expr`→"orelse", `.unwrap`→"unwrap",
+//     `.comptime_block`→"comptime", `.unsafe_block`→"unsafe", `.scope_block`→"scope",
+//     `.struct_`→"struct", `.union_`→"union", `.and_`/`.or_`→"and"/"or".
+//  4. Layout: 2 spaces of indentation per level, one member/element per line, `": "`
+//     after a key, `,` between members, one trailing newline at end of document. A value
+//     stays on **one line** iff its nesting depth is <= 2, where an empty container and a
+//     scalar both have depth 0 and a container has depth 1 + its deepest member (so
+//     `<span>` = [l, c, n] and a leaf node / plain `named` type are inline; anything
+//     holding a list or a deeper child breaks). That is the *only* formatting rule.
+//  5. Strings are pure ASCII: `"` and `\` are backslash-escaped, printable ASCII
+//     (0x20..0x7E) is literal, **every other byte** becomes `\u00XX`. So a literal that
+//     holds non-UTF-8 bytes (`"\xFF"`) still yields valid JSON; decode byte-for-byte
+//     with latin-1 to recover the exact bytes.
+//  6. Nothing environmental: no timestamps, no absolute paths (the path is echoed
+//     exactly as typed), no version/commit, no cache state. Two runs on the same file
+//     are byte-identical by construction (every loop is over a slice, in source order).
+//
+// DELIBERATELY OMITTED (so nobody mistakes this oracle for "everything"):
+//  * resolved type ids, inference results, symbol tables, call→FnDecl links: those are
+//    `checker.zig` side tables, and `ast.zig` is unannotated by design. The oracle is
+//    *parser* output only; the checker is not run.
+//  * spans of punctuation / intermediate tokens: only the span each AST node already
+//    carries (`ast.exprSpan`/`stmtSpan`/`itemSpan`) is emitted.
+//  * byte offsets: `diag.Span` has line/col/len only; an offset is derivable from
+//    (line, col) plus the source text, and inventing one would not be comparable.
+//  * comments and all other trivia: formatting is not AST.
+//  * diagnostics: only their **count** (`"errors"`), never messages/spans. Negative-case
+//    diagnostics already have their own gate (`z check` + `tests/selfhost/run.sh` §10/§34).
+//
+// PER-NODE FIELDS (exact key order; nested nodes are marked e/obj/block/s/b):
+//   expr:  int_lit|float_lit {k,text,at} · string_lit {k,bytes,text,at} · char_lit {k,value,at}
+//          bool_lit {k,value,at} · null_lit|self {k,at} · ident {k,name,at}
+//          field {k,name,obj,at} · index {k,obj,index,at} · slice_expr {k,obj,start,end,at}
+//          call {k,callee,type_args,args,at} · unary {k,op,e,at} · binary {k,op,lhs,rhs,at}
+//          struct_init {k,type,type_args,fields,at} · array_lit {k,ty,elems,at}
+//          enum_lit {k,name,payload,at} · cast {k,e,ty,at} · try {k,e,at}
+//          try_block {k,error_set,block,at} · catch {k,e,bind,handler,at}
+//          orelse {k,e,fallback,at} · unwrap {k,e,at} · builtin {k,name,type_arg,args,at}
+//          if {k,branches,else,at} · match {k,subject,arms,at}
+//          comptime|unsafe|scope|block {k,block,at}
+//   stmt:  let {k,name,var,ty,init,at} · expr {k,e,at} · assign {k,op,target,value,at}
+//          return {k,e,at} · break|continue {k,at} · defer {k,s,at} · while {k,cond,body,at}
+//          for {k,bind,iter,body,at} · block {k,b,at} · spawn {k,detach,e,at}
+//   item:  fn {k,name,vis,extern,attrs,generics,params,ret,body,at}
+//          struct|class|union {k,name,vis,shared,generics,fields,methods,at}
+//          enum {k,name,vis,generics,variants,at} · interface {k,name,vis,generics,methods,at}
+//          impl {k,interface,iface_args,target,target_args,methods,at}
+//          const {k,name,vis,ty,value,at} · error_set {k,name,vis,variants,at}
+//   type:  named {t,name,shared,args} · int_lit {t,value} · array_param {t,name,elem}
+//          slice|many_ptr|inferred_array|optional|error_union {t,elem} · array {t,len,elem}
+//          error_set {t,set,payload} · ptr|raw_ptr {t,mut,child} · func {t,params,ret}
+//
+// WHAT THE Z SIDE WOULD STILL NEED: an AST *table* in `std/selfparse.z` (nodes + kids,
+// the `Node/Arena` shape already used by `selfhost/ast.z`), plus two pure printers — a
+// type reference printer (the 15 `TypeRef` tags, `shared`, func params) and this exact
+// node/field/order/layout printer. Every field name below is chosen to be the AST field
+// name in `ast.zig`, so the mapping is mechanical rather than a second design.
+// ---------------------------------------------------------------------------
+
+const json_schema = "z-ast-json/1";
+
+const JsonValue = std.json.Value;
+
+const JObj = struct {
+    map: std.json.ObjectMap,
+
+    fn init(alloc: std.mem.Allocator) JObj {
+        return .{ .map = std.json.ObjectMap.init(alloc) };
+    }
+    fn put(self: *JObj, key: []const u8, val: JsonValue) !void {
+        try self.map.put(key, val);
+    }
+    fn finish(self: JObj) JsonValue {
+        return .{ .object = self.map };
+    }
+};
+
+fn jvStr(s: []const u8) JsonValue {
+    return .{ .string = s };
+}
+fn jvOptStr(s: ?[]const u8) JsonValue {
+    return if (s) |v| .{ .string = v } else .null;
+}
+fn jvBool(b: bool) JsonValue {
+    return .{ .bool = b };
+}
+fn jvNull() JsonValue {
+    return .null;
+}
+fn jvU64(alloc: std.mem.Allocator, n: u64) !JsonValue {
+    // JSON numbers are signed 64-bit here; anything wider is emitted as a raw number
+    // string so `u64` array lengths / literals stay exact.
+    if (n <= std.math.maxInt(i64)) return .{ .integer = @intCast(n) };
+    return .{ .number_string = try std.fmt.allocPrint(alloc, "{d}", .{n}) };
+}
+fn jvEmptyArray(alloc: std.mem.Allocator) JsonValue {
+    return .{ .array = std.json.Array.init(alloc) };
+}
+fn jvSpanRaw(alloc: std.mem.Allocator, line: u32, col: u32, len: u32) !JsonValue {
+    var arr = std.json.Array.init(alloc);
+    try arr.append(.{ .integer = @intCast(line) });
+    try arr.append(.{ .integer = @intCast(col) });
+    try arr.append(.{ .integer = @intCast(len) });
+    return .{ .array = arr };
+}
+fn jvSpan(alloc: std.mem.Allocator, sp: diag.Span) !JsonValue {
+    return jvSpanRaw(alloc, sp.line, sp.col, sp.len);
+}
+fn jvStrList(alloc: std.mem.Allocator, xs: []const []const u8) !JsonValue {
+    var arr = std.json.Array.init(alloc);
+    for (xs) |x| try arr.append(jvStr(x));
+    return .{ .array = arr };
+}
+fn jvTypeList(alloc: std.mem.Allocator, xs: []const *ast.TypeRef) anyerror!JsonValue {
+    var arr = std.json.Array.init(alloc);
+    for (xs) |x| try arr.append(try jsonType(alloc, x));
+    return .{ .array = arr };
+}
+
+/// `<TypeRef>` — all 15 tags of `ast.TypeRef`, full fidelity (the text dump's
+/// `shapeOfType` drops `shared` and function param types; JSON does not).
+fn jsonType(alloc: std.mem.Allocator, t: *const ast.TypeRef) anyerror!JsonValue {
+    var o = JObj.init(alloc);
+    switch (t.*) {
+        .named => |n| {
+            try o.put("t", jvStr("named"));
+            try o.put("name", jvStr(n.name));
+            try o.put("shared", jvBool(n.shared));
+            try o.put("args", try jvTypeList(alloc, n.args));
+        },
+        .int_lit => |v| {
+            try o.put("t", jvStr("int_lit"));
+            try o.put("value", try jvU64(alloc, v));
+        },
+        .array_param => |a| {
+            try o.put("t", jvStr("array_param"));
+            try o.put("name", jvStr(a.name));
+            try o.put("elem", try jsonType(alloc, a.elem));
+        },
+        .slice => |e| {
+            try o.put("t", jvStr("slice"));
+            try o.put("elem", try jsonType(alloc, e));
+        },
+        .many_ptr => |e| {
+            try o.put("t", jvStr("many_ptr"));
+            try o.put("elem", try jsonType(alloc, e));
+        },
+        .array => |a| {
+            try o.put("t", jvStr("array"));
+            try o.put("len", try jvU64(alloc, a.len));
+            try o.put("elem", try jsonType(alloc, a.elem));
+        },
+        .inferred_array => |e| {
+            try o.put("t", jvStr("inferred_array"));
+            try o.put("elem", try jsonType(alloc, e));
+        },
+        .optional => |e| {
+            try o.put("t", jvStr("optional"));
+            try o.put("elem", try jsonType(alloc, e));
+        },
+        .error_union => |e| {
+            try o.put("t", jvStr("error_union"));
+            try o.put("elem", try jsonType(alloc, e));
+        },
+        .error_set_union => |e| {
+            try o.put("t", jvStr("error_set"));
+            try o.put("set", jvStr(e.set));
+            try o.put("payload", try jsonType(alloc, e.payload));
+        },
+        .ptr => |p| {
+            try o.put("t", jvStr("ptr"));
+            try o.put("mut", jvBool(p.mutable));
+            try o.put("child", try jsonType(alloc, p.child));
+        },
+        .raw_ptr => |p| {
+            try o.put("t", jvStr("raw_ptr"));
+            try o.put("mut", jvBool(p.mutable));
+            try o.put("child", try jsonType(alloc, p.child));
+        },
+        .func => |f| {
+            try o.put("t", jvStr("func"));
+            try o.put("params", try jvTypeList(alloc, f.params));
+            try o.put("ret", if (f.ret) |r| try jsonType(alloc, r) else jvNull());
+        },
+    }
+    return o.finish();
+}
+
+fn jsonExprList(alloc: std.mem.Allocator, xs: []const *ast.Expr) anyerror!JsonValue {
+    var arr = std.json.Array.init(alloc);
+    for (xs) |x| try arr.append(try jsonExpr(alloc, x));
+    return .{ .array = arr };
+}
+
+/// `<expr>` — key order: `k`, scalars (name/op/text/...), children in source order, `at`.
+fn jsonExpr(alloc: std.mem.Allocator, e: *const ast.Expr) anyerror!JsonValue {
+    var o = JObj.init(alloc);
+    switch (e.*) {
+        .int_lit => |x| {
+            try o.put("k", jvStr("int_lit"));
+            try o.put("text", jvStr(x.text));
+        },
+        .float_lit => |x| {
+            try o.put("k", jvStr("float_lit"));
+            try o.put("text", jvStr(x.text));
+        },
+        .string_lit => |x| {
+            try o.put("k", jvStr("string_lit"));
+            try o.put("bytes", try jvU64(alloc, x.text.len));
+            try o.put("text", jvStr(x.text));
+        },
+        .char_lit => |x| {
+            try o.put("k", jvStr("char_lit"));
+            try o.put("value", try jvU64(alloc, x.value));
+        },
+        .bool_lit => |x| {
+            try o.put("k", jvStr("bool_lit"));
+            try o.put("value", jvBool(x.value));
+        },
+        .null_lit => {
+            try o.put("k", jvStr("null_lit"));
+        },
+        .ident => |x| {
+            try o.put("k", jvStr("ident"));
+            try o.put("name", jvStr(x.name));
+        },
+        .self_ref => {
+            try o.put("k", jvStr("self"));
+        },
+        .field => |x| {
+            try o.put("k", jvStr("field"));
+            try o.put("name", jvStr(x.name));
+            try o.put("obj", try jsonExpr(alloc, x.obj));
+        },
+        .index => |x| {
+            try o.put("k", jvStr("index"));
+            try o.put("obj", try jsonExpr(alloc, x.obj));
+            try o.put("index", try jsonExpr(alloc, x.index));
+        },
+        .slice_expr => |x| {
+            try o.put("k", jvStr("slice_expr"));
+            try o.put("obj", try jsonExpr(alloc, x.obj));
+            try o.put("start", if (x.start) |v| try jsonExpr(alloc, v) else jvNull());
+            try o.put("end", if (x.end) |v| try jsonExpr(alloc, v) else jvNull());
+        },
+        .call => |x| {
+            try o.put("k", jvStr("call"));
+            try o.put("callee", try jsonExpr(alloc, x.callee));
+            try o.put("type_args", try jvTypeList(alloc, x.type_args));
+            try o.put("args", try jsonExprList(alloc, x.args));
+        },
+        .unary => |x| {
+            try o.put("k", jvStr("unary"));
+            try o.put("op", jvStr(jsonUnaryOp(x.op)));
+            try o.put("e", try jsonExpr(alloc, x.operand));
+        },
+        .binary => |x| {
+            try o.put("k", jvStr("binary"));
+            try o.put("op", jvStr(jsonBinaryOp(x.op)));
+            try o.put("lhs", try jsonExpr(alloc, x.lhs));
+            try o.put("rhs", try jsonExpr(alloc, x.rhs));
+        },
+        .struct_init => |x| {
+            try o.put("k", jvStr("struct_init"));
+            try o.put("type", jvStr(x.type_name));
+            try o.put("type_args", try jvTypeList(alloc, x.type_args));
+            var flds = std.json.Array.init(alloc);
+            for (x.fields) |f| {
+                var fo = JObj.init(alloc);
+                try fo.put("name", jvStr(f.name));
+                try fo.put("value", try jsonExpr(alloc, f.value));
+                try fo.put("at", try jvSpan(alloc, f.span));
+                try flds.append(fo.finish());
+            }
+            try o.put("fields", .{ .array = flds });
+        },
+        .array_lit => |x| {
+            try o.put("k", jvStr("array_lit"));
+            try o.put("ty", if (x.ty) |t| try jsonType(alloc, t) else jvNull());
+            try o.put("elems", try jsonExprList(alloc, x.elems));
+        },
+        .enum_lit => |x| {
+            try o.put("k", jvStr("enum_lit"));
+            try o.put("name", jvStr(x.name));
+            try o.put("payload", if (x.payload) |v| try jsonExpr(alloc, v) else jvNull());
+        },
+        .cast => |x| {
+            try o.put("k", jvStr("cast"));
+            try o.put("e", try jsonExpr(alloc, x.operand));
+            try o.put("ty", try jsonType(alloc, x.ty));
+        },
+        .try_expr => |x| {
+            try o.put("k", jvStr("try"));
+            try o.put("e", try jsonExpr(alloc, x.operand));
+        },
+        .try_block => |x| {
+            try o.put("k", jvStr("try_block"));
+            try o.put("error_set", jvOptStr(x.error_set));
+            try o.put("block", try jsonBlock(alloc, x.block));
+        },
+        .catch_expr => |x| {
+            try o.put("k", jvStr("catch"));
+            try o.put("e", try jsonExpr(alloc, x.operand));
+            try o.put("bind", jvOptStr(x.binding));
+            try o.put("handler", try jsonExpr(alloc, x.handler));
+        },
+        .orelse_expr => |x| {
+            try o.put("k", jvStr("orelse"));
+            try o.put("e", try jsonExpr(alloc, x.operand));
+            try o.put("fallback", try jsonExpr(alloc, x.fallback));
+        },
+        .unwrap => |x| {
+            try o.put("k", jvStr("unwrap"));
+            try o.put("e", try jsonExpr(alloc, x.operand));
+        },
+        .builtin => |x| {
+            try o.put("k", jvStr("builtin"));
+            try o.put("name", jvStr(x.name));
+            try o.put("type_arg", if (x.type_arg) |t| try jsonType(alloc, t) else jvNull());
+            try o.put("args", try jsonExprList(alloc, x.args));
+        },
+        .if_expr => |x| {
+            try o.put("k", jvStr("if"));
+            var brs = std.json.Array.init(alloc);
+            for (x.branches) |b| {
+                var bo = JObj.init(alloc);
+                try bo.put("cond", try jsonExpr(alloc, b.cond));
+                try bo.put("capture", jvOptStr(b.capture));
+                try bo.put("then", try jsonBlock(alloc, b.then));
+                try brs.append(bo.finish());
+            }
+            try o.put("branches", .{ .array = brs });
+            try o.put("else", if (x.else_block) |b| try jsonBlock(alloc, b) else jvNull());
+        },
+        .match_expr => |x| {
+            try o.put("k", jvStr("match"));
+            try o.put("subject", try jsonExpr(alloc, x.subject));
+            var arms = std.json.Array.init(alloc);
+            for (x.arms) |a| {
+                var ao = JObj.init(alloc);
+                try ao.put("pat", try jsonPattern(alloc, a.pattern));
+                try ao.put("body", try jsonBlock(alloc, a.body));
+                try arms.append(ao.finish());
+            }
+            try o.put("arms", .{ .array = arms });
+        },
+        .comptime_block => |x| {
+            try o.put("k", jvStr("comptime"));
+            try o.put("block", try jsonBlock(alloc, x.block));
+        },
+        .block => |x| {
+            try o.put("k", jvStr("block"));
+            try o.put("block", try jsonBlock(alloc, x));
+        },
+        .unsafe_block => |x| {
+            try o.put("k", jvStr("unsafe"));
+            try o.put("block", try jsonBlock(alloc, x.block));
+        },
+        .scope_block => |x| {
+            try o.put("k", jvStr("scope"));
+            try o.put("block", try jsonBlock(alloc, x.body));
+        },
+    }
+    try o.put("at", try jvSpan(alloc, ast.exprSpan(e)));
+    return o.finish();
+}
+
+fn jsonUnaryOp(op: ast.UnaryOp) []const u8 {
+    return switch (op) {
+        .neg => "neg",
+        .not => "not",
+        .bit_not => "bit_not",
+        .deref => "deref",
+        .addr_of => "addr_of",
+        .addr_of_mut => "addr_of_mut",
+    };
+}
+fn jsonBinaryOp(op: ast.BinaryOp) []const u8 {
+    return switch (op) {
+        .and_ => "and",
+        .or_ => "or",
+        .bit_and => "bit_and",
+        .bit_or => "bit_or",
+        .bit_xor => "bit_xor",
+        .add => "add",
+        .sub => "sub",
+        .mul => "mul",
+        .div => "div",
+        .mod => "mod",
+        .eq => "eq",
+        .ne => "ne",
+        .lt => "lt",
+        .le => "le",
+        .gt => "gt",
+        .ge => "ge",
+        .shl => "shl",
+        .shr => "shr",
+    };
+}
+fn jsonAssignOp(op: ast.AssignOp) []const u8 {
+    return switch (op) {
+        .assign => "assign",
+        .add => "add",
+        .sub => "sub",
+        .mul => "mul",
+        .div => "div",
+        .mod => "mod",
+        .bit_and => "bit_and",
+        .bit_or => "bit_or",
+        .bit_xor => "bit_xor",
+        .shl => "shl",
+        .shr => "shr",
+    };
+}
+
+fn jsonPattern(alloc: std.mem.Allocator, p: ast.Pattern) anyerror!JsonValue {
+    var o = JObj.init(alloc);
+    switch (p) {
+        .variant => |x| {
+            try o.put("k", jvStr("variant"));
+            try o.put("name", jvStr(x.name));
+            try o.put("bind", jvOptStr(x.binding));
+        },
+        .bind => |x| {
+            try o.put("k", jvStr("bind"));
+            try o.put("name", jvStr(x.name));
+        },
+        .int_lit => |x| {
+            try o.put("k", jvStr("int_lit"));
+            try o.put("value", .{ .integer = x.value });
+        },
+        .bool_lit => |x| {
+            try o.put("k", jvStr("bool_lit"));
+            try o.put("value", jvBool(x.value));
+        },
+        .string_lit => |x| {
+            try o.put("k", jvStr("string_lit"));
+            try o.put("text", jvStr(x.text));
+        },
+        .wildcard => {
+            try o.put("k", jvStr("wildcard"));
+        },
+    }
+    const sp: diag.Span = switch (p) {
+        .variant => |x| x.span,
+        .bind => |x| x.span,
+        .int_lit => |x| x.span,
+        .bool_lit => |x| x.span,
+        .string_lit => |x| x.span,
+        .wildcard => |x| x.span,
+    };
+    try o.put("at", try jvSpan(alloc, sp));
+    return o.finish();
+}
+
+/// `<block>` — `{"stmts": [...], "tail": <expr>|null, "at": <span>}`.
+fn jsonBlock(alloc: std.mem.Allocator, b: *const ast.Block) anyerror!JsonValue {
+    var o = JObj.init(alloc);
+    var stmts = std.json.Array.init(alloc);
+    for (b.stmts) |s| try stmts.append(try jsonStmt(alloc, s));
+    try o.put("stmts", .{ .array = stmts });
+    try o.put("tail", if (b.tail) |t| try jsonExpr(alloc, t) else jvNull());
+    try o.put("at", try jvSpan(alloc, b.span));
+    return o.finish();
+}
+
+/// `<stmt>` — key order: `k`, scalars, children, `at`.
+fn jsonStmt(alloc: std.mem.Allocator, s: *const ast.Stmt) anyerror!JsonValue {
+    var o = JObj.init(alloc);
+    switch (s.*) {
+        .let_decl => |x| {
+            try o.put("k", jvStr("let"));
+            try o.put("name", jvStr(x.name));
+            try o.put("var", jvBool(x.is_var));
+            try o.put("ty", if (x.ty) |t| try jsonType(alloc, t) else jvNull());
+            try o.put("init", if (x.init) |e| try jsonExpr(alloc, e) else jvNull());
+        },
+        .expr_stmt => |x| {
+            try o.put("k", jvStr("expr"));
+            try o.put("e", try jsonExpr(alloc, x.expr));
+        },
+        .assign => |x| {
+            try o.put("k", jvStr("assign"));
+            try o.put("op", jvStr(jsonAssignOp(x.op)));
+            try o.put("target", try jsonExpr(alloc, x.target));
+            try o.put("value", try jsonExpr(alloc, x.value));
+        },
+        .return_stmt => |x| {
+            try o.put("k", jvStr("return"));
+            try o.put("e", if (x.value) |e| try jsonExpr(alloc, e) else jvNull());
+        },
+        .break_stmt => {
+            try o.put("k", jvStr("break"));
+        },
+        .continue_stmt => {
+            try o.put("k", jvStr("continue"));
+        },
+        .defer_stmt => |x| {
+            try o.put("k", jvStr("defer"));
+            try o.put("s", try jsonStmt(alloc, x.body));
+        },
+        .while_stmt => |x| {
+            try o.put("k", jvStr("while"));
+            try o.put("cond", try jsonExpr(alloc, x.cond));
+            try o.put("body", try jsonBlock(alloc, x.body));
+        },
+        .for_stmt => |x| {
+            try o.put("k", jvStr("for"));
+            try o.put("bind", jvStr(x.binding));
+            try o.put("iter", try jsonExpr(alloc, x.iter));
+            try o.put("body", try jsonBlock(alloc, x.body));
+        },
+        .block_stmt => |x| {
+            try o.put("k", jvStr("block"));
+            try o.put("b", try jsonBlock(alloc, x.block));
+        },
+        .spawn_stmt => |x| {
+            try o.put("k", jvStr("spawn"));
+            try o.put("detach", jvBool(x.detach));
+            try o.put("e", try jsonExpr(alloc, x.callee));
+        },
+    }
+    try o.put("at", try jvSpan(alloc, ast.stmtSpan(s)));
+    return o.finish();
+}
+
+fn jsonGenerics(alloc: std.mem.Allocator, gs: []const ast.GenericParam) !JsonValue {
+    var arr = std.json.Array.init(alloc);
+    for (gs) |g| {
+        var o = JObj.init(alloc);
+        try o.put("name", jvStr(g.name));
+        try o.put("comptime", jvBool(g.is_comptime));
+        try o.put("constraints", try jvStrList(alloc, g.constraints));
+        try arr.append(o.finish());
+    }
+    return .{ .array = arr };
+}
+
+fn jsonFnDecl(alloc: std.mem.Allocator, f: *const ast.FnDecl) anyerror!JsonValue {
+    var o = JObj.init(alloc);
+    try o.put("k", jvStr("fn"));
+    try o.put("name", jvStr(f.name));
+    try o.put("vis", jvStr(if (f.visibility == .public) "pub" else "priv"));
+    try o.put("extern", jvBool(f.is_extern));
+    try o.put("attrs", try jvStrList(alloc, f.attrs));
+    try o.put("generics", try jsonGenerics(alloc, f.generics));
+    var params = std.json.Array.init(alloc);
+    for (f.params) |p| {
+        var po = JObj.init(alloc);
+        try po.put("name", jvStr(p.name));
+        try po.put("ty", try jsonType(alloc, p.ty));
+        try po.put("mut", jvBool(p.is_mut));
+        try po.put("self", jvBool(p.is_self));
+        try po.put("at", try jvSpan(alloc, p.span));
+        try params.append(po.finish());
+    }
+    try o.put("params", .{ .array = params });
+    try o.put("ret", if (f.ret) |r| try jsonType(alloc, r) else jvNull());
+    try o.put("body", if (f.body) |b| try jsonBlock(alloc, b) else jvNull());
+    try o.put("at", try jvSpan(alloc, f.span));
+    return o.finish();
+}
+
+fn jsonFnDeclList(alloc: std.mem.Allocator, fns: []const *ast.FnDecl) anyerror!JsonValue {
+    var arr = std.json.Array.init(alloc);
+    for (fns) |f| try arr.append(try jsonFnDecl(alloc, f));
+    return .{ .array = arr };
+}
+
+/// `<item>` — module-level declarations. Methods of structs/interfaces/impls are nested
+/// inside their owner (key `methods`), mirroring `ast.zig` exactly.
+fn jsonItem(alloc: std.mem.Allocator, it: ast.Item) anyerror!JsonValue {
+    var o = JObj.init(alloc);
+    switch (it) {
+        .fn_decl => |f| return jsonFnDecl(alloc, f),
+        .struct_decl => |s| {
+            try o.put("k", jvStr(switch (s.kind) {
+                .struct_ => "struct",
+                .class => "class",
+                .union_ => "union",
+            }));
+            try o.put("name", jvStr(s.name));
+            try o.put("vis", jvStr(if (s.visibility == .public) "pub" else "priv"));
+            try o.put("shared", jvBool(s.is_shared));
+            try o.put("generics", try jsonGenerics(alloc, s.generics));
+            var flds = std.json.Array.init(alloc);
+            for (s.fields) |f| {
+                var fo = JObj.init(alloc);
+                try fo.put("name", jvStr(f.name));
+                try fo.put("ty", try jsonType(alloc, f.ty));
+                try fo.put("vis", jvStr(if (f.visibility == .public) "pub" else "priv"));
+                try fo.put("at", try jvSpan(alloc, f.span));
+                try flds.append(fo.finish());
+            }
+            try o.put("fields", .{ .array = flds });
+            try o.put("methods", try jsonFnDeclList(alloc, s.methods));
+        },
+        .enum_decl => |e| {
+            try o.put("k", jvStr("enum"));
+            try o.put("name", jvStr(e.name));
+            try o.put("vis", jvStr(if (e.visibility == .public) "pub" else "priv"));
+            try o.put("generics", try jsonGenerics(alloc, e.generics));
+            var vs = std.json.Array.init(alloc);
+            for (e.variants) |v| {
+                var vo = JObj.init(alloc);
+                try vo.put("name", jvStr(v.name));
+                try vo.put("payload", if (v.payload) |t| try jsonType(alloc, t) else jvNull());
+                try vo.put("at", try jvSpan(alloc, v.span));
+                try vs.append(vo.finish());
+            }
+            try o.put("variants", .{ .array = vs });
+        },
+        .interface_decl => |i| {
+            try o.put("k", jvStr("interface"));
+            try o.put("name", jvStr(i.name));
+            try o.put("vis", jvStr(if (i.visibility == .public) "pub" else "priv"));
+            try o.put("generics", try jsonGenerics(alloc, i.generics));
+            try o.put("methods", try jsonFnDeclList(alloc, i.methods));
+        },
+        .impl_decl => |i| {
+            try o.put("k", jvStr("impl"));
+            try o.put("interface", jvStr(i.interface));
+            try o.put("iface_args", try jvTypeList(alloc, i.interface_args));
+            try o.put("target", jvStr(i.target));
+            try o.put("target_args", try jvTypeList(alloc, i.target_args));
+            try o.put("methods", try jsonFnDeclList(alloc, i.methods));
+        },
+        .const_decl => |c| {
+            try o.put("k", jvStr("const"));
+            try o.put("name", jvStr(c.name));
+            try o.put("vis", jvStr(if (c.visibility == .public) "pub" else "priv"));
+            try o.put("ty", if (c.ty) |t| try jsonType(alloc, t) else jvNull());
+            try o.put("value", try jsonExpr(alloc, c.value));
+        },
+        .error_set_decl => |e| {
+            try o.put("k", jvStr("error_set"));
+            try o.put("name", jvStr(e.name));
+            try o.put("vis", jvStr(if (e.visibility == .public) "pub" else "priv"));
+            var vs = std.json.Array.init(alloc);
+            for (e.variants) |v| {
+                var vo = JObj.init(alloc);
+                try vo.put("name", jvStr(v.name));
+                try vo.put("payload", if (v.payload) |t| try jsonType(alloc, t) else jvNull());
+                try vo.put("at", try jvSpan(alloc, v.span));
+                try vs.append(vo.finish());
+            }
+            try o.put("variants", .{ .array = vs });
+        },
+    }
+    try o.put("at", try jvSpan(alloc, ast.itemSpan(&it)));
+    return o.finish();
+}
+
+/// One `<file>` object. `parse` records the outcome instead of failing the whole
+/// document, so a gate can still parse the JSON for a file the reference parser rejects
+/// (`"failed"` + `"errors": n`, empty `items`), exactly like `z ast` prints
+/// `<path> parse_failed` and exits 0.
+fn jsonFileObject(alloc: std.mem.Allocator, path: []const u8) anyerror!JsonValue {
+    var o = JObj.init(alloc);
+    try o.put("path", jvStr(path));
+
+    const src = std.fs.cwd().readFileAlloc(alloc, path, 64 * 1024 * 1024) catch {
+        try o.put("parse", jvStr("read_failed"));
+        try o.put("errors", .{ .integer = 0 });
+        try o.put("module", jvStr(""));
+        try o.put("unsafe", jvBool(false));
+        try o.put("at", try jvSpanRaw(alloc, 0, 0, 0));
+        try o.put("imports", jvEmptyArray(alloc));
+        try o.put("items", jvEmptyArray(alloc));
+        return o.finish();
+    };
+
+    var bag = diag.DiagBag.init(alloc);
+    const file = parser.parseFile(alloc, src, &bag) catch {
+        try o.put("parse", jvStr("failed"));
+        try o.put("errors", .{ .integer = @intCast(bag.error_count) });
+        try o.put("module", jvStr(""));
+        try o.put("unsafe", jvBool(false));
+        try o.put("at", try jvSpanRaw(alloc, 0, 0, 0));
+        try o.put("imports", jvEmptyArray(alloc));
+        try o.put("items", jvEmptyArray(alloc));
+        return o.finish();
+    };
+
+    try o.put("parse", jvStr("ok"));
+    try o.put("errors", .{ .integer = @intCast(bag.error_count) });
+    try o.put("module", jvStr(file.module));
+    try o.put("unsafe", jvBool(file.is_unsafe));
+    try o.put("at", try jvSpan(alloc, file.span));
+    var imports = std.json.Array.init(alloc);
+    for (file.imports) |im| {
+        var io_ = JObj.init(alloc);
+        try io_.put("module", jvStr(im.module));
+        try io_.put("alias", jvOptStr(im.alias));
+        try io_.put("at", try jvSpan(alloc, im.span));
+        try imports.append(io_.finish());
+    }
+    try o.put("imports", .{ .array = imports });
+    var items = std.json.Array.init(alloc);
+    for (file.items) |it| try items.append(try jsonItem(alloc, it));
+    try o.put("items", .{ .array = items });
+    return o.finish();
+}
+
+/// True when `v` nests deeper than `limit` (empty containers count as depth 0, scalars as
+/// depth 0, a container as 1 + its deepest member). Short-circuits, so a big subtree costs
+/// at most `limit + 1` levels of walking.
+fn jsonDeeperThan(v: JsonValue, limit: usize) bool {
+    switch (v) {
+        .array => |a| {
+            if (a.items.len == 0) return false;
+            if (limit == 0) return true;
+            for (a.items) |it| if (jsonDeeperThan(it, limit - 1)) return true;
+            return false;
+        },
+        .object => |o| {
+            if (o.count() == 0) return false;
+            if (limit == 0) return true;
+            var it = o.iterator();
+            while (it.next()) |entry| if (jsonDeeperThan(entry.value_ptr.*, limit - 1)) return true;
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// The one formatting rule: a value stays on one line iff its nesting depth is <= 2
+/// (so `<span>`, a leaf node like `ident`/`int_lit`, and a plain `named` type are inline,
+/// while anything holding a list or a deeper child is broken one member per line).
+fn jsonIsFlat(v: JsonValue) bool {
+    return !jsonDeeperThan(v, 2);
+}
+
+/// Pure-ASCII JSON string: `"`/`\` escaped, 0x20..0x7E literal, every other byte `\u00XX`.
+fn writeJsonString(w: anytype, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| {
+        if (c == '"') {
+            try w.writeAll("\\\"");
+        } else if (c == '\\') {
+            try w.writeAll("\\\\");
+        } else if (c >= 0x20 and c <= 0x7e) {
+            try w.writeByte(c);
+        } else {
+            try w.print("\\u00{x:0>2}", .{c});
+        }
+    }
+    try w.writeByte('"');
+}
+
+fn jsonIndent(w: anytype, depth: usize) !void {
+    var i: usize = 0;
+    while (i < depth) : (i += 1) try w.writeAll("  ");
+}
+
+fn writeJsonValue(w: anytype, v: JsonValue, depth: usize) anyerror!void {
+    switch (v) {
+        .null => try w.writeAll("null"),
+        .bool => |b| try w.writeAll(if (b) "true" else "false"),
+        .integer => |n| try w.print("{d}", .{n}),
+        .float => |f| try w.print("{d}", .{f}),
+        .number_string => |s| try w.writeAll(s),
+        .string => |s| try writeJsonString(w, s),
+        .array => |a| {
+            if (a.items.len == 0) {
+                try w.writeAll("[]");
+                return;
+            }
+            if (jsonIsFlat(v)) {
+                try w.writeByte('[');
+                for (a.items, 0..) |it, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try writeJsonValue(w, it, depth);
+                }
+                try w.writeByte(']');
+                return;
+            }
+            try w.writeAll("[\n");
+            for (a.items, 0..) |it, i| {
+                try jsonIndent(w, depth + 1);
+                try writeJsonValue(w, it, depth + 1);
+                if (i + 1 < a.items.len) try w.writeByte(',');
+                try w.writeByte('\n');
+            }
+            try jsonIndent(w, depth);
+            try w.writeByte(']');
+        },
+        .object => |o| {
+            if (o.count() == 0) {
+                try w.writeAll("{}");
+                return;
+            }
+            if (jsonIsFlat(v)) {
+                try w.writeByte('{');
+                var i: usize = 0;
+                var it = o.iterator();
+                while (it.next()) |entry| : (i += 1) {
+                    if (i > 0) try w.writeAll(", ");
+                    try writeJsonString(w, entry.key_ptr.*);
+                    try w.writeAll(": ");
+                    try writeJsonValue(w, entry.value_ptr.*, depth);
+                }
+                try w.writeByte('}');
+                return;
+            }
+            try w.writeAll("{\n");
+            var idx: usize = 0;
+            var it = o.iterator();
+            while (it.next()) |entry| : (idx += 1) {
+                try jsonIndent(w, depth + 1);
+                try writeJsonString(w, entry.key_ptr.*);
+                try w.writeAll(": ");
+                try writeJsonValue(w, entry.value_ptr.*, depth + 1);
+                if (idx + 1 < o.count()) try w.writeByte(',');
+                try w.writeByte('\n');
+            }
+            try jsonIndent(w, depth);
+            try w.writeByte('}');
+        },
+    }
+}
+
+/// The whole `z ast --emit-ast=json` document for all input files (one JSON document,
+/// so `json.load` sees a single value no matter how many files were passed).
+fn referenceJsonDump(alloc: std.mem.Allocator, files: []const []const u8) anyerror![]const u8 {
+    var root = JObj.init(alloc);
+    try root.put("schema", jvStr(json_schema));
+    var arr = std.json.Array.init(alloc);
+    for (files) |path| try arr.append(try jsonFileObject(alloc, path));
+    try root.put("files", .{ .array = arr });
+    var buf = std.ArrayList(u8).init(alloc);
+    try writeJsonValue(buf.writer(), root.finish(), 0);
+    try buf.append('\n');
+    return buf.toOwnedSlice();
 }
 
 fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
@@ -971,9 +1839,13 @@ const lex_usage =
     "    (--lexer=zig = reference lexer, default; --lexer=self = std/selflex.z)\n";
 
 const ast_usage =
-    "  usage: z ast [--stmts] [--parser=zig|self] <file...>\n" ++
+    "  usage: z ast [--stmts] [--emit-ast=json] [--parser=zig|self] <file...>\n" ++
     "    (--parser=zig = reference parser, default; --parser=self = std/selfparse.z, which\n" ++
-    "     refuses to print any dump it cannot verify byte-for-byte against `z ast`)\n";
+    "     refuses to print any dump it cannot verify byte-for-byte against `z ast`)\n" ++
+    "    (--stmts = stage-B3 statement/expression text dump; --emit-ast=json = the whole\n" ++
+    "     reference AST as one canonical JSON document — the RFC-0089 M2 data-structure\n" ++
+    "     oracle. They are mutually exclusive, and --emit-ast=json is reference-only:\n" ++
+    "     --parser=self has no AST table yet and is rejected rather than ignored)\n";
 
 fn isOption(a: []const u8) bool {
     return a.len > 1 and a[0] == '-';
@@ -1125,12 +1997,15 @@ fn lexWithSelfLexer(
     };
 }
 
-/// `z ast [--stmts] [--parser=zig|self] <file...>` — top-level declaration dump (stage B2) or
-/// statement/expression dump (stage B3) from the reference parser, or from the Z-written parser
-/// (`--parser=self`, behind a parity guard). Unknown options are an error (RFC-0089 §4).
+/// `z ast [--stmts] [--emit-ast=json] [--parser=zig|self] <file...>` — top-level declaration
+/// dump (stage B2), statement/expression dump (stage B3), or the whole reference AST as
+/// canonical JSON (the RFC-0089 M2 data-structure oracle) from the reference parser, or from
+/// the Z-written parser (`--parser=self`, behind a parity guard; text only). Unknown options
+/// are an error (RFC-0089 §4).
 fn runAst(alloc: std.mem.Allocator, rest: []const []const u8, stdout: anytype, stderr: anytype) !u8 {
     var stmts = false;
     var use_self = false;
+    var emit_json = false;
     var files = std.ArrayList([]const u8).init(alloc);
     defer files.deinit();
     var end_of_opts = false;
@@ -1139,6 +2014,19 @@ fn runAst(alloc: std.mem.Allocator, rest: []const []const u8, stdout: anytype, s
             end_of_opts = true;
         } else if (!end_of_opts and std.mem.eql(u8, a, "--stmts")) {
             stmts = true;
+        } else if (!end_of_opts and std.mem.startsWith(u8, a, "--emit-ast=")) {
+            const v = a["--emit-ast=".len..];
+            if (std.mem.eql(u8, v, "json")) {
+                emit_json = true;
+            } else {
+                try stderr.print(
+                    "z ast: invalid --emit-ast value '{s}' (expected 'json'; the plain text dump is\n" ++
+                        "  the default and needs no flag)\n",
+                    .{v},
+                );
+                try stderr.writeAll(ast_usage);
+                return 2;
+            }
         } else if (!end_of_opts and std.mem.startsWith(u8, a, "--parser=")) {
             const v = a["--parser=".len..];
             if (std.mem.eql(u8, v, "zig")) {
@@ -1158,10 +2046,40 @@ fn runAst(alloc: std.mem.Allocator, rest: []const []const u8, stdout: anytype, s
             try files.append(a);
         }
     }
+    if (emit_json and stmts) {
+        try stderr.writeAll(
+            "z ast: `--emit-ast=json` and `--stmts` are mutually exclusive.\n" ++
+                "  --stmts keeps printing its stage-B3 statement/expression text dump (unchanged —\n" ++
+                "  existing self-hosting gates compare it byte-for-byte); --emit-ast=json prints the\n" ++
+                "  whole reference AST as one canonical JSON document instead. Pick one.\n",
+        );
+        try stderr.writeAll(ast_usage);
+        return 2;
+    }
+    if (emit_json and use_self) {
+        // RFC-0089 M2: refuse loudly instead of silently ignoring the combination — a user who
+        // asked for a data-structure oracle must not receive a text dump (or nothing).
+        try stderr.writeAll(
+            "z ast: `--parser=self` cannot emit JSON yet, so `--parser=self --emit-ast=json` is\n" ++
+                "  rejected rather than silently downgraded.\n" ++
+                "  The Z-written parser (std/selfparse.z) still prints an S-expression dump: it has no\n" ++
+                "  AST-table representation (no File/FnDecl/Stmt/Expr mapping), so there is nothing to\n" ++
+                "  serialise. The JSON oracle is reference-only until that M2 work lands.\n" ++
+                "  Use `z ast --emit-ast=json` (reference parser) for the oracle, and\n" ++
+                "  `z ast --parser=self` (without --emit-ast) for the guarded text parity run.\n",
+        );
+        return 2;
+    }
     if (files.items.len == 0) {
         try stderr.writeAll("z ast: no input files\n");
         try stderr.writeAll(ast_usage);
         return 2;
+    }
+    if (emit_json) {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        try stdout.writeAll(try referenceJsonDump(arena_state.allocator(), files.items));
+        return 0;
     }
     if (use_self) return astWithSelfParser(alloc, stmts, files.items, stdout, stderr);
     var arena_state = std.heap.ArenaAllocator.init(alloc);

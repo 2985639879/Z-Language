@@ -4984,6 +4984,487 @@ ZEOF
     fi
 fi
 
+# 59) RFC-0089 M2 缺口收尾：`z ast --emit-ast=json`（参考实现 AST 的**规范化 JSON oracle**）
+#     M2 要的判据是"比较数据结构"，而不是比较 dump 文本；这一节钉住**参考侧**半边：
+#     Z 侧 emitter 落地后，只要逐字节产出这份 JSON 就能进入数据级比对（而不是文本级）。
+#     四条断言：
+#     (a) 同一批文件跑两次**逐字节相同**（无时间戳、无绝对路径、无 map 顺序、无格式抖动）；
+#     (b) 是**合法 JSON**（python3 json.load），且规范成立：schema 标识、文件数、每个
+#         object 的键名与**键序**固定、每个节点的位置三元组齐全、路径保持命令行原样（相对路径）；
+#     (c) **内容**断言（防止 emitter 退化成 `{}`）：examples/structs.z 必须是
+#         2 结构体 + 1 顶层函数（结构体里共 2 个方法）、main 体 10 条语句、
+#         第 1 条是 `var counter = Counter { value: 0 }`、第 5 条是 `io.print_int(counter.value as i64)`
+#         （call→cast→named i64，且 cast 的位置是 [30,18,20]）；
+#     (d) `--stmts` 的文本输出**未被** `--emit-ast=json` 改动（钉住 golden），并且两套 oracle
+#         对**每个顶层函数体**给出的语句条数必须一致（JSON 的 stmts 长度 == 文本的 stmts=N）。
+AJ_FILES=$(ls examples/*.z tests/cases/*.z 2>/dev/null)
+AJ_N=$(printf '%s\n' $AJ_FILES | wc -l)
+if "$Z" ast --emit-ast=json $AJ_FILES >"$TMP/aj1.json" 2>"$TMP/aj1.err" \
+   && "$Z" ast --emit-ast=json $AJ_FILES >"$TMP/aj2.json" 2>"$TMP/aj2.err" \
+   && [ -s "$TMP/aj1.json" ] && cmp -s "$TMP/aj1.json" "$TMP/aj2.json"; then
+    ok "z ast --emit-ast=json is byte-identical across two runs on $AJ_N files ($(wc -c <"$TMP/aj1.json") bytes, no timestamps/paths/map order)"
+else
+    bad "z ast --emit-ast=json stability" "$(diff "$TMP/aj1.json" "$TMP/aj2.json" 2>&1 | head -6)" "$(head -3 "$TMP/aj1.err")"
+fi
+
+if python3 - "$TMP/aj1.json" "$AJ_N" >"$TMP/ajcheck.log" 2>&1 <<'PY'
+import json, sys
+
+doc = json.load(open(sys.argv[1], encoding="ascii"))          # 纯 ASCII：非 ASCII 字节必须是 \u00XX
+n_files = int(sys.argv[2])
+assert doc["schema"] == "z-ast-json/1", doc["schema"]
+assert list(doc.keys()) == ["schema", "files"], list(doc.keys())
+assert len(doc["files"]) == n_files, (len(doc["files"]), n_files)
+
+FILE_KEYS = ["path", "parse", "errors", "module", "unsafe", "at",
+             "imports", "items"]
+SPAN = lambda v: isinstance(v, list) and len(v) == 3 and all(
+    isinstance(x, int) and x >= 0 for x in v)
+nodes = 0
+
+def walk(v):
+    global nodes
+    if isinstance(v, dict):
+        if "k" in v:                                          # 每个 AST 节点
+            nodes += 1
+            assert "at" in v and SPAN(v["at"]), v.get("k")
+        for x in v.values():
+            walk(x)
+    elif isinstance(v, list):
+        for x in v:
+            walk(x)
+
+for f in doc["files"]:
+    assert list(f.keys()) == FILE_KEYS, list(f.keys())         # 键名 + 键序固定
+    assert f["parse"] in ("ok", "failed", "read_failed"), f["parse"]
+    assert not f["path"].startswith("/"), f["path"]            # 绝不出现绝对路径
+    assert isinstance(f["errors"], int)
+    for im in f["imports"]:
+        assert list(im.keys()) == ["module", "alias", "at"], list(im.keys())
+    for it in f["items"]:
+        assert isinstance(it.get("k"), str)
+        walk(it)
+
+assert nodes > 50000, nodes                                    # 内容非空（不是一堆 {}）
+print("schema/files/nodes ok:", n_files, "files", nodes, "ast nodes")
+PY
+then
+    ok "z ast --emit-ast=json is valid JSON and satisfies the canonical schema ($(tail -1 "$TMP/ajcheck.log"))"
+else
+    bad "z ast --emit-ast=json is valid JSON" "$(tail -6 "$TMP/ajcheck.log")"
+fi
+
+"$Z" ast --emit-ast=json examples/structs.z >"$TMP/aj_structs.json" 2>"$TMP/aj_structs.err"
+if python3 - "$TMP/aj_structs.json" >"$TMP/ajstructs.log" 2>&1 <<'PY'
+import json, sys
+
+doc = json.load(open(sys.argv[1], encoding="ascii"))
+assert len(doc["files"]) == 1
+f = doc["files"][0]
+assert (f["path"], f["parse"], f["errors"], f["module"]) == ("examples/structs.z", "ok", 0, "main")
+items = f["items"]
+assert [i["k"] for i in items] == ["struct", "struct", "fn"], [i["k"] for i in items]
+assert [i["name"] for i in items] == ["Point", "Counter", "main"]
+# struct Point: 2 字段 f64；struct Counter: 1 字段 i32 + 方法 add(&mut self, i32)
+point, counter, main = items
+assert [x["name"] for x in point["fields"]] == ["x", "y"]
+assert [x["ty"] for x in point["fields"]] == [
+    {"t": "named", "name": "f64", "shared": False, "args": []}] * 2
+assert [(m["k"], m["name"]) for m in point["methods"]] == [("fn", "norm2")]
+assert [x["ty"]["name"] for x in counter["fields"]] == ["i32"]
+assert [(m["k"], m["name"], [p["name"] for p in m["params"]]) for m in counter["methods"]] == [
+    ("fn", "add", ["self", "n"])]
+assert counter["methods"][0]["params"][0]["ty"] == {
+    "t": "ptr", "mut": True,
+    "child": {"t": "named", "name": "Counter", "shared": False, "args": []}}
+# 顶层 main：10 条语句（与 `z ast --stmts` 的 `body main stmts=10` 同一事实）
+assert main["ret"] == {"t": "error_union",
+                       "elem": {"t": "named", "name": "void", "shared": False, "args": []}}
+assert main["body"]["tail"] is None
+stmts = main["body"]["stmts"]
+assert len(stmts) == 10, len(stmts)
+# 第 1 条：var counter = Counter { value: 0 };
+s0 = stmts[0]
+assert (s0["k"], s0["name"], s0["var"], s0["ty"]) == ("let", "counter", True, None)
+assert s0["init"]["k"] == "struct_init" and s0["init"]["type"] == "Counter"
+assert [x["name"] for x in s0["init"]["fields"]] == ["value"]
+assert s0["init"]["fields"][0]["value"] == {"k": "int_lit", "text": "0", "at": [26, 36, 1]}
+# 第 5 条：io.print_int(counter.value as i64) —— 调用 → 强制转换 → 具名类型 + 真实位置
+print_int = stmts[4]["e"]
+assert print_int["k"] == "call"
+assert (print_int["callee"]["k"], print_int["callee"]["name"]) == ("field", "print_int")
+assert print_int["callee"]["obj"] == {"k": "ident", "name": "io", "at": [30, 5, 2]}
+arg = print_int["args"][0]
+assert arg["k"] == "cast", arg["k"]
+assert arg["ty"] == {"t": "named", "name": "i64", "shared": False, "args": []}
+assert (arg["e"]["k"], arg["e"]["name"]) == ("field", "value")
+assert (arg["e"]["obj"]["k"], arg["e"]["obj"]["name"]) == ("ident", "counter")
+assert arg["at"] == [30, 18, 20], arg["at"]                        # 位置不是被清零的占位
+print("structs.z: 2 structs + %d methods, main stmts=%d, print_int(cast(field(counter,value),i64))@[30,18,20]" % (
+    len(point["methods"]) + len(counter["methods"]), len(stmts)))
+PY
+then
+    ok "z ast --emit-ast=json carries the real tree ($(tail -1 "$TMP/ajstructs.log"))"
+else
+    bad "z ast --emit-ast=json content" "$(tail -6 "$TMP/ajstructs.log")"
+fi
+
+cat >"$TMP/aj_stmts_golden.txt" <<'ZEOF'
+examples/structs.z body main stmts=10
+  let counter var - st(Counter,1)
+  expr call(fl(id(counter),add),int(2))
+  expr call(fl(id(counter),add),int(3))
+  expr call(fl(id(io),print),str(10))
+  expr call(fl(id(io),print_int),cast(fl(id(counter),value),named:i64))
+  expr call(fl(id(io),newline))
+  let p cst - st(Point,2)
+  expr call(fl(id(io),print),str(8))
+  expr call(fl(id(io),print_int),cast(call(fl(id(p),norm2)),named:i64))
+  expr call(fl(id(io),newline))
+ZEOF
+"$Z" ast --stmts examples/structs.z >"$TMP/aj_stmts.txt" 2>&1
+"$Z" ast --stmts $AJ_FILES >"$TMP/aj_stmts_all.txt" 2>&1
+if cmp -s "$TMP/aj_stmts.txt" "$TMP/aj_stmts_golden.txt" \
+   && python3 - "$TMP/aj1.json" "$TMP/aj_stmts_all.txt" >"$TMP/ajstmts.log" 2>&1 <<'PY'
+import json, re, sys
+
+doc = json.load(open(sys.argv[1], encoding="ascii"))
+want = sorted((f["path"], it["name"], len(it["body"]["stmts"]))
+              for f in doc["files"] for it in f["items"]
+              if it["k"] == "fn" and it["body"] is not None)
+got = []
+for line in open(sys.argv[2], encoding="utf-8", errors="replace"):
+    m = re.match(r"^(\S+) body (\S+) stmts=(\d+)$", line.rstrip("\n"))
+    if m:
+        got.append((m.group(1), m.group(2), int(m.group(3))))
+assert want == sorted(got), sorted(set(want) ^ set(got))[:6]
+print("--stmts golden pinned; %d function bodies agree with the JSON statement counts" % len(want))
+PY
+then
+    ok "z ast --stmts text output is unchanged ($(tail -1 "$TMP/ajstmts.log"))"
+else
+    bad "z ast --stmts unchanged / count parity with JSON" \
+        "$(diff "$TMP/aj_stmts.txt" "$TMP/aj_stmts_golden.txt" | head -6)" "$(tail -4 "$TMP/ajstmts.log")"
+fi
+
+# 60) **引用（`&T` / `&mut T` 形参、`&x` 实参）与方法调用 `x.m(…)` 门禁**
+#
+#     背景：方法 `fn m(self: &S, …)` 在参考实现里编译成顶层函数 `z_S_m(z_S* self, …)`，
+#     调用 `x.m(a)` 编译成 `z_S_m(&x, a)`。--cc=self 用**源码级搬运**到达同一形状
+#     （std/selfexpr.z 的 fe_desugar_methods：方法段原样搬到源码最前面，名字不改），
+#     于是 `self: &S` 就走"引用形参"那条路：VKIND = FE_VK_REF，符号只占**一个**槽，
+#     槽里装被引用对象的**帧槽地址**（参考实现的 `T*`），字段读/写按 `[地址-8*字段号]`
+#     **每次现算** —— 所以是**写穿视图**，不是开函数时的副本。
+#
+#     **引用 vs 副本（这条门禁钉住的语义表，逐行都有证据）**
+#       | 形态                              | 语义                    | 证据（用例里的可观测值）        |
+#       | `fn f(p: &S)` / `fn f(p: &mut S)`  | **引用**（写穿、live）   | write_ref 之后 read_ref 立刻是 42 |
+#       | `x.m(…)`，接收者是结构体值变量      | **引用**（取地址）       | counter 0 → +1 → +2 → 13        |
+#       | `&x` / `&mut x` 实参                | **引用**（取地址）       | 同上；`let r = &b;` 之后传 r 也一样 |
+#       | `fn f(mut p: S)` 结构体按值形参      | **副本**（copy-in，不 copy-out） | 里面 +100 → 101，调用者仍是 1 |
+#       | `let q = s;` 结构体拷贝             | 副本；本切片**不支持**它的字段访问 | 显式 E0901（不产出二进制） |
+#     判据（每个正向用例三件事都成立）：
+#       ① 参考实现 `z build` 与 Z 后端（本树现构建的 `$TMP/zcalc`）都产出可执行文件；
+#       ② 两个二进制的 stdout **逐字节相同** 且退出码相同；
+#       ③ 期望值**钉住**（"两边一起错"也会一致，所以只比一致是不够的）；
+#     拒绝项（参考实现能编、后端做不到的形状）必须是**显式 E0901** 且**不产出二进制**：
+#       * `&i32`（标量引用）：引用模型只有"指向 struct、按字段偏移访问"这一种；
+#       * 接收者与方法 `self: &S` 的结构体对不上（按名字接到别人的方法 → 字段偏移不同）；
+#       * 接收者是把 `&x` 存进 `let` 得到的地址值（本后端不跟踪 pointee 类型）；
+#       * 语句形态丢弃**可失败**方法的返回值（错误 tag 会被静默丢掉）。
+if [ -x "$TMP/zcalc" ]; then
+    MRS="$TMP/methodself"
+    mkdir -p "$MRS"
+    mrs_ok=1
+    mrs_msg=""
+    # $1 = 用例名 $2 = 源码 $3 = 必须出现的 stdout 整段（钉住，\n 分隔）
+    mrs_case() {
+        mrs_name="$1"; mrs_src="$2"; mrs_pin="$3"
+        if ! "$Z" build "$mrs_src" -o "$MRS/$mrs_name.ref" >"$MRS/$mrs_name.reflog" 2>&1; then
+            mrs_ok=0; mrs_msg="$mrs_msg $mrs_name(reference-build)"; return
+        fi
+        if ! "$TMP/zcalc" "$MRS/$mrs_name.zbin" "@$mrs_src" >"$MRS/$mrs_name.clog" 2>&1; then
+            mrs_ok=0; mrs_msg="$mrs_msg $mrs_name(Z-build:$(tail -1 "$MRS/$mrs_name.clog"))"; return
+        fi
+        chmod +x "$MRS/$mrs_name.zbin" 2>/dev/null || true
+        "$MRS/$mrs_name.ref" >"$MRS/$mrs_name.ref.out" 2>/dev/null
+        mrs_rrc=$?
+        "$MRS/$mrs_name.zbin" >"$MRS/$mrs_name.z.out" 2>/dev/null
+        mrs_zrc=$?
+        if ! cmp -s "$MRS/$mrs_name.ref.out" "$MRS/$mrs_name.z.out"; then
+            mrs_ok=0
+            mrs_msg="$mrs_msg $mrs_name(stdout-diff:$(diff "$MRS/$mrs_name.ref.out" "$MRS/$mrs_name.z.out" | head -4 | tr '\n' ' '))"
+            return
+        fi
+        if [ "$mrs_rrc" != "$mrs_zrc" ]; then
+            mrs_ok=0; mrs_msg="$mrs_msg $mrs_name(rc ref=$mrs_rrc z=$mrs_zrc)"; return
+        fi
+        if [ -n "$mrs_pin" ] && [ "$(cat "$MRS/$mrs_name.z.out")" != "$mrs_pin" ]; then
+            mrs_ok=0; mrs_msg="$mrs_msg $mrs_name(pinned-output-mismatch)"; return
+        fi
+        : # 本用例通过
+    }
+    # $1 = 用例名 $2 = 源码 $3 = 诊断里必须出现的片段
+    mrs_refuse() {
+        mrs_name="$1"; mrs_src="$2"; mrs_pat="$3"
+        rm -f "$MRS/$mrs_name.zbin"
+        if "$TMP/zcalc" "$MRS/$mrs_name.zbin" "@$mrs_src" >"$MRS/$mrs_name.clog" 2>&1; then
+            mrs_ok=0; mrs_msg="$mrs_msg $mrs_name(silently-accepted)"; return
+        fi
+        if [ -e "$MRS/$mrs_name.zbin" ]; then
+            mrs_ok=0; mrs_msg="$mrs_msg $mrs_name(binary-emitted)"; return
+        fi
+        if ! grep -q "E0901" "$MRS/$mrs_name.clog" || ! grep -qF "$mrs_pat" "$MRS/$mrs_name.clog"; then
+            mrs_ok=0; mrs_msg="$mrs_msg $mrs_name(not-an-explicit-refusal)"; return
+        fi
+        : # 本用例通过
+    }
+    # (a) 语义表：引用=写穿 / 结构体 mut 形参=副本 / 方法调用=对接收者取地址
+    cat > "$MRS/shapes.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Counter {
+    value: i32
+
+    fn add(self: &mut Counter, n: i32) -> void {
+        self.value = self.value + n;
+    }
+
+    fn add_twice(self: &mut Counter, n: i32) -> void {
+        self.add(n);
+        self.add(n);
+    }
+
+    fn get(self: &Counter) -> i32 {
+        return self.value;
+    }
+}
+
+struct Box {
+    n: i32
+}
+
+fn read_ref(p: &Box) -> i32 {
+    return p.n;
+}
+
+fn write_ref(p: &mut Box, v: i32) -> void {
+    p.n = v;
+}
+
+fn copy_param(mut p: Box) -> i32 {
+    p.n = p.n + 100;
+    return p.n;
+}
+
+fn main() -> !void {
+    var c = Counter { value: 0 };
+    c.add(1);
+    c.add_twice(1);
+    io.print_int(c.get() as i64);
+    io.newline();
+    c.add_twice(5);
+    io.print_int(c.get() as i64);
+    io.newline();
+    var b = Box { n: 1 };
+    io.print_int(read_ref(&b) as i64);
+    io.newline();
+    write_ref(&mut b, 42);
+    io.print_int(read_ref(&b) as i64);
+    io.newline();
+    let r = &b;
+    io.print_int(read_ref(r) as i64);
+    io.newline();
+    var cp = Box { n: 1 };
+    io.print_int(copy_param(cp) as i64);
+    io.newline();
+    io.print_int(cp.n as i64);
+    io.newline();
+}
+ZEOF
+    mrs_case shapes "$MRS/shapes.z" "3
+13
+1
+42
+42
+101
+1"
+    # (b) 方法调用出现在**表达式**里（算术、条件、打印实参）而不是独立语句
+    cat > "$MRS/exprs.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Counter {
+    value: i32
+
+    fn add(self: &mut Counter, n: i32) -> void {
+        self.value = self.value + n;
+    }
+
+    fn get(self: &Counter) -> i32 {
+        return self.value;
+    }
+}
+
+fn main() -> !void {
+    var c = Counter { value: 2 };
+    io.print_int((c.get() * 3) as i64);
+    io.newline();
+    if (c.get() == 2) {
+        io.println("two");
+    } else {
+        io.println("other");
+    }
+    c.add(2);
+    io.print_int((c.get() - 1) as i64);
+    io.newline();
+    io.print_int(c.get() as i64);
+    io.newline();
+    var w = Counter { value: 0 };
+    while (w.get() < 5) {
+        w.add(2);
+    }
+    io.print_int(w.get() as i64);
+    io.newline();
+}
+ZEOF
+    mrs_case exprs "$MRS/exprs.z" "6
+two
+3
+4
+6"
+    # (b2) 方法返回**结构体**（sret）与方法收 `str` 形参：接收者占第 1 个实参寄存器、
+    #      方法返回的 sret 指针仍在 rdx（callee 侧 preg=2 < 3），两条约定必须同时对。
+    cat > "$MRS/returns.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct D {
+    t: i32
+}
+
+struct C {
+    v: i32
+
+    fn mk(self: &C, k: i32) -> D {
+        let d = D { t: self.v + k };
+        return d;
+    }
+
+    fn show(self: &C, s: str) -> i32 {
+        return @len(s) as i32 + self.v;
+    }
+}
+
+fn main() -> !void {
+    var c = C { v: 5 };
+    let d = c.mk(2);
+    io.print_int(d.t as i64);
+    io.newline();
+    io.print_int(c.show("abcd") as i64);
+    io.newline();
+}
+ZEOF
+    mrs_case returns "$MRS/returns.z" "7
+9"
+    # (c) 语料用例 `tests/cases/structs.z`（method-self 那一桶的唯一用例）
+    mrs_case corpus_structs tests/cases/structs.z "0
+1
+3
+6
+7
+14"
+    # (d) 拒绝项：`&i32`（标量引用）
+    cat > "$MRS/intref.z" <<'ZEOF'
+module main;
+
+fn bump(p: &i32) -> void {
+    return;
+}
+
+fn main() -> i32 {
+    var v = 1;
+    bump(&v);
+    return v;
+}
+ZEOF
+    mrs_refuse intref "$MRS/intref.z" "指向 struct 的引用"
+    # (e) 拒绝项：接收者结构体与方法的 `self: &S` 对不上（参考实现本身也拒绝这种程序，
+    #     但后端不做类型检查 —— 按名字接到别人的方法就是字段偏移错位 = 静默错值）
+    cat > "$MRS/foreign.z" <<'ZEOF'
+module main;
+
+struct A {
+    x: i32
+}
+
+struct B {
+    p: i32
+    q: i32
+
+    fn m(self: &B) -> i32 {
+        return self.q;
+    }
+}
+
+fn main() -> i32 {
+    let a = A { x: 7 };
+    return a.m();
+}
+ZEOF
+    mrs_refuse foreign "$MRS/foreign.z" "self: &S"
+    # (f) 拒绝项：接收者是 `let r = &x;` 得到的地址值（pointee 类型不跟踪）
+    cat > "$MRS/letrecv.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct C {
+    v: i32
+
+    fn get(self: &C) -> i32 {
+        return self.v;
+    }
+}
+
+fn main() -> !void {
+    let c = C { v: 4 };
+    let r = &c;
+    io.print_int(r.get() as i64);
+    io.newline();
+}
+ZEOF
+    mrs_refuse letrecv "$MRS/letrecv.z" "的接收者"
+    # (g) 拒绝项：`let q = s;`（结构体拷贝）之后的字段访问（副本不跟踪结构体类型）
+    cat > "$MRS/copilet.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Box {
+    n: i32
+}
+
+fn main() -> !void {
+    let b = Box { n: 42 };
+    let q = b;
+    io.print_int(q.n as i64);
+    io.newline();
+}
+ZEOF
+    mrs_refuse copilet "$MRS/copilet.z" "成员访问"
+    if [ "$mrs_ok" = "1" ]; then
+        ok "references (\`&T\`/\`&mut T\` params, \`&x\` args) and method calls \`x.m(…)\` print byte-identical stdout with the same exit code as the reference (0→3→13, write-through 1→42, copy-param 101 vs caller 1)"
+        ok "method-self refusals are explicit E0901 with no binary (\`&i32\`, foreign-method receiver, \`let r = &x\` receiver, struct-copy field access)"
+    else
+        bad "references / method-self gate" "$mrs_msg"
+    fi
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
