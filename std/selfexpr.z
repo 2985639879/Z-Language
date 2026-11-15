@@ -4097,6 +4097,20 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             let tyl2 = *((&mut sym_tyl[0]) as *mut usize + pidx);
             let psi = fe_ctx_find_struct(ctx, src, tyo2, tyl2);
             let arrv = *((&mut sym_arr[0]) as *mut usize + pidx);
+            // **形参的声明宽度**（`fn add(a: i32, b: i32)` 里的 `a + b` 要按 i32 判溢出）。
+            // 之前形参不登记宽度，所以"函数体内算完直接返回/打印"的溢出永远检查不到 ——
+            // 差分测试的 `g_enumpay_006.z` 就是这么漏的（那一例还差 match 绑定的宽度）。
+            var ty_p = tyo2;
+            var ty_e = tyo2 + tyl2;
+            while (ty_p < ty_e and fe_is_space_byte(src[ty_p])) {
+                ty_p += 1;
+            }
+            while (ty_e > ty_p and fe_is_space_byte(src[ty_e - 1])) {
+                ty_e -= 1;
+            }
+            if (ty_e > ty_p) {
+                *(ctx + FE_CTX_SW + pidx) = fe_ty_code(src, ty_p, ty_e - ty_p);
+            }
             let base = *(ctx + FE_CTX_SLOT);
             // 实参寄存器上限：第 FE_MAX_ARGS 个及以后**显式拒绝**。r8 是"可失败结构体返回"的
             // sret 通道、r9 是"三个实参用满时的 sret"通道，再往下没有空闲寄存器 —— 硬塞就是

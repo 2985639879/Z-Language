@@ -6626,6 +6626,40 @@ else
     bad "mid-expression narrow check: backend missing"
 fi
 
+# 70) **形参宽度**：`fn add(a: i32, b: i32) { return a + b; }` —— 形参的声明宽度现在登记进
+#     `FE_CTX_SW`，所以函数体里"算完直接返回"的溢出也能按宽度检查（此前只有 let/赋值点有宽度）。
+echo "== 70) parameter widths feed the overflow checks =="
+if [ -x "$TMP/zself" ]; then
+    PWSRC="$TMP/trap_param.z"
+    cat > "$PWSRC" <<'PWEOF'
+module main;
+import std.io;
+fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+fn main() -> !void {
+    io.print_int(add(2147483647, 100) as i64);
+    io.newline();
+}
+PWEOF
+    rm -f "$TMP/pw_ref.bin" "$TMP/pw_self.bin"
+    if ./zig-out/bin/z build "$PWSRC" -o "$TMP/pw_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$PWSRC" -o "$TMP/pw_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/pw_ref.bin" "$TMP/pw_self.bin" 2>/dev/null
+        ("$TMP/pw_ref.bin" >"$TMP/pw_ref.out" 2>/dev/null); PW_REF=$?
+        ("$TMP/pw_self.bin" >"$TMP/pw_self.out" 2>/dev/null); PW_SELF=$?
+        if [ "$PW_REF" = "134" ] && [ "$PW_SELF" = "134" ] && cmp -s "$TMP/pw_ref.out" "$TMP/pw_self.out"; then
+            ok "parameter widths drive the overflow check: i32 a+b overflow in the callee -> rc 134 both"
+        else
+            bad "parameter-width overflow mismatch (ref rc=$PW_REF self rc=$PW_SELF)"
+        fi
+    else
+        bad "parameter-width overflow: build failed"
+    fi
+else
+    bad "parameter-width overflow: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
