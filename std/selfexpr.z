@@ -3260,7 +3260,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         != FE_CTX_K_OFF + FE_MAX_CONSTS or FE_CTX_K_K != FE_CTX_K_LEN + FE_MAX_CONSTS or FE_CTX_K_V
         != FE_CTX_K_K + FE_MAX_CONSTS or FE_CTX_K_AB != FE_CTX_K_V + FE_MAX_CONSTS or FE_CTX_K_AL !=
         FE_CTX_K_AB + FE_MAX_CONSTS or FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SW !=
-        FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR or FE_CTX_SIZE != FE_CTX_SW + FE_MAX_SYMS) {
+        FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR or FE_CTX_SIZE != FE_CTX_OVF_SITES + FE_MAX_OVF) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -3289,7 +3289,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_K_K != FE_CTX_K_LEN + FE_MAX_CONSTS or FE_CTX_K_V != FE_CTX_K_K + FE_MAX_CONSTS or
         FE_CTX_K_AB != FE_CTX_K_V + FE_MAX_CONSTS or FE_CTX_K_AL != FE_CTX_K_AB + FE_MAX_CONSTS or
         FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SW != FE_CTX_K_ELEM + FE_MAX_CONSTS *
-        CT_MAX_ARR or FE_CTX_SIZE != FE_CTX_SW + FE_MAX_SYMS) {
+        CT_MAX_ARR or FE_CTX_SIZE != FE_CTX_OVF_SITES + FE_MAX_OVF) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -3807,6 +3807,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         // `defer` 的登记表也是每函数重置的（函数体顶层 `defer <stmt>;`，见 FE_CTX_DEFER）
         * (ctx + FE_CTX_DEF_N) = 0;
         * (ctx + FE_CTX_DEF_SAV) = usize_max();
+        // 溢出检查站点表每函数重置（站点下标每函数从 0 开始）
+        * (ctx + FE_CTX_OVF_N) = 0;
         // 错误集形态每函数重置：默认"声明"（`Set!T`），`-> !T` 分支再置 1（见 FE_CTX_EINF）
         * (ctx + FE_CTX_EINF) = 0;
         // `FE_CTX_U64W`（"该符号的值可能 ≥ 2^63 → 比较用无符号 setcc"）也是每函数重置的：
@@ -4438,6 +4440,25 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             put32le(code, site + 1, ((epi_target as i64) - ((site + 5) as i64)) as u32);
             rji += 1;
         }
+        // **整数溢出陷阱体**（每函数一份，放在 `ret` 之后，正常执行流不会落进来）。
+        // 所有 `jo` 站点回填到它：参考实现溢出时 stderr 一行 + rc=134，这里同形。
+        if (*(ctx + FE_CTX_OVF_N) > 0 and not pe_mode) {
+            let trap_start = c;
+            var of_err: bool = false;
+            let ovmsg = fe_data_text(data, ctx, "z panic: integer overflow\n", &mut of_err);
+            if (not of_err) {
+                c = cg_panic_seq(code, c, ctx, ovmsg, 26, &mut of_err);
+            }
+            if (of_err) {
+                err = true;
+            }
+            var oi: usize = 0;
+            while (oi < *(ctx + FE_CTX_OVF_N)) {
+                let osite = *(ctx + FE_CTX_OVF_SITES + oi);
+                put32le(code, osite, ((trap_start as i64) - ((osite + 4) as i64)) as u32);
+                oi += 1;
+            }
+        }
     }
     if (err or not found_main) {
         @free(code_raw, 65536);
@@ -5061,7 +5082,17 @@ const FE_CTX_K_ELEM: usize = 957;
 /// 只在**符号登记处**写（`let/var` 标注、形参、返回类型），并**每函数清零**
 /// （跨函数复用定宽表踩过坑：VKIND/ARR 都因此加过复位）。
 const FE_CTX_SW: usize = 1213;
-const FE_CTX_SIZE: usize = 1213 + FE_MAX_SYMS;
+/// 一次函数里能登记多少个"整数溢出检查"站点（`jno rel32` 的位置）。超了就是显式 E0901
+/// （绝不静默漏掉检查）。48 个对语料足够，而每个站点只占 6 字节 —— 陷阱体每函数只有一份。
+const FE_MAX_OVF: usize = 48;
+///
+/// **用字面量而不是表达式**：C99 后端的 `const` 初始化式必须是编译期常量，而它对
+/// 常量算术会发射 `zrt_add_u64(...)` 函数调用 → clang 报 "initializer element is not a
+/// compile-time constant"。所以这几个值写死，彼此的相等关系由 `compile_fn_core` 里的
+/// 布局自检（运行期断言）保证。
+const FE_CTX_OVF_N: usize = 1245;
+const FE_CTX_OVF_SITES: usize = 1246;
+const FE_CTX_SIZE: usize = 1294;
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
 const FE_MAX_DEFERS: usize = 4;
 /// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
@@ -5343,8 +5374,57 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [1245]usize {
-    return [1245]usize{
+fn fe_ctx_zero() -> [1294]usize {
+    return [1294]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -15600,6 +15680,8 @@ fn fe_shift(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
 fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    ce_skip_ws(src, pos);
+    var lstart = *pos; // 左操作数起点（判"宽无符号"用）
     var left = fe_mul(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
         cto, ctl, nc, ctx);
     while (not *err) {
@@ -15608,7 +15690,9 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
         if (ch != 43 and ch != 45) {
             break;
         }
+        let lend = *pos; // 左操作数结束
         * pos += 1;
+        let rstart = *pos; // 右操作数起点
         * (code + left) = 0x50; // push rax（左）
         left += 1;
         let right = fe_mul(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
@@ -15619,12 +15703,25 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
         left = right;
         * (code + left) = 0x59; // pop rcx（左）
         left += 1;
+        // 符号性：任一操作数是"无符号 64 位"形态（`u64`/`usize` 标注、宽字面量、`as u64`、
+        // u64 字段 —— 与 `fe_cmp`/`/` `%` 同一判据）→ 溢出用**进位**判（`jc`），否则 `jo`。
+        let awide = fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend) or fe_operand_is_wide(
+            src, so, sl, *ns, ctx, rstart, *pos);
         if (ch == 43) {
             left = cg_b3(code, left, 0x48, 0x01, 0xc8); // add rax,rcx
+            left = cg_ovf_jno(code, left, ctx, awide, err);
+            if (*err) {
+                return left;
+            }
         } else {
             left = cg_b3(code, left, 0x48, 0x29, 0xc1); // sub rcx,rax（左 - 右）
+            left = cg_ovf_jno(code, left, ctx, awide, err); // mov 不改标志位，检查紧跟 sub
+            if (*err) {
+                return left;
+            }
             left = cg_b3(code, left, 0x48, 0x89, 0xc8); // mov rax,rcx
         }
+        lstart = rstart; // 链式 `a + b + c`：下一轮的左操作数是这一轮的右操作数
     }
     return left;
 }
@@ -15783,6 +15880,37 @@ fn cg_wcheck_signed(code: *mut u8, c0: usize, ctx: *mut usize, wcode: usize, err
     return cg_panic_seq(code, c, ctx, msg, 26, err);
 }
 
+/// 64 位**整数溢出检查**站点：在算术指令之后发 `jo rel32`（**溢出就跳**陷阱），
+/// 把 rel32 的位置登记进 `FE_CTX_OVF_SITES`；**每函数末尾**只发一份陷阱体，再把所有站点回填到它。
+///
+/// 为什么不在每个站点内联 38 字节陷阱：一个函数里算术点可能几十个，内联会撞
+/// `FE_CODE_CAP`（48 KiB）。站点各 6 字节 + 每函数一份陷阱体，代价与检查点数成正比但不放大。
+/// 站位数超过 `FE_MAX_OVF` 时**显式 E0901**（绝不静默漏掉某个检查）。
+fn cg_ovf_jno(code: *mut u8, c0: usize, ctx: *mut usize, unsigned: bool, err: *mut bool) -> usize {
+    var c = c0;
+    let nsit = *(ctx + FE_CTX_OVF_N);
+    if (nsit >= FE_MAX_OVF) {
+        fe_diag("selfexpr", "error[E0901]: 整数溢出检查站点预算 FE_MAX_OVF", "", 0, 0,
+            " 用尽（一个函数里超过 48 处算术）：--cc=self 的陷阱站点表是定宽的，把函数拆小即可");
+        * err = true;
+        return c;
+    }
+    * (code + c) = 0x0f; // rel32 条件跳转（**溢出就跳到**函数末尾的陷阱体）
+    // 有符号用 `jo`（OF），无符号用 `jc`（CF）：u64 的"溢出"是进位，OF 与它无关 ——
+    // 差分会抓：`u64 a=4294967295; u64 b=2^63-1; a+b` 在参考里是**合法**的
+    // 9223372041149743102（u64 加法没绕回），若一律发 `jo` 就在这里**假陷阱**。
+    * (code + (c + 1)) = if (unsigned) {
+        0x82
+    } else {
+        0x80
+    };
+    put32le(code, c + 2, 0);
+    * (ctx + FE_CTX_OVF_SITES + nsit) = c + 2;
+    * (ctx + FE_CTX_OVF_N) = nsit + 1;
+    c += 6;
+    return c;
+}
+
 fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
@@ -15866,6 +15994,7 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             * (code + left) = 0x50;
             left += 1;
             let rstart = *pos;
+            let mul_lwide = fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend);
             let right = fe_unary(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start,
                 f_np, nf, cs, cto, ctl, nc, ctx);
             if (*err) {
@@ -15879,6 +16008,11 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             * (code + (left + 2)) = 0xaf;
             * (code + (left + 3)) = 0xc1;
             left += 4;
+            let mul_wide = mul_lwide or fe_operand_is_wide(src, so, sl, *ns, ctx, rstart, *pos);
+            left = cg_ovf_jno(code, left, ctx, mul_wide, err); // 乘法溢出同样陷阱
+            if (*err) {
+                return left;
+            }
             continue;
         }
         break;

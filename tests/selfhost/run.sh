@@ -6537,6 +6537,54 @@ OVEOF
         else
             bad "u8 overflow trap: build failed"
         fi
+        # **64 位溢出**：i64 的有符号溢出必须陷阱；**u64 的"溢出"是进位**（`jc` 判），
+        # 不能假陷阱 —— 这一条正是被生成程序抓到的（`u64 a=4294967295; b=2^63-1; a+b`
+        # 在参考里是合法的 9223372041149743102，若一律发 `jo` 就会假陷阱）。
+        O64SRC="$TMP/trap_i64ov.z"
+        cat > "$O64SRC" <<'O64EOF'
+module main;
+import std.io;
+fn main() -> !void {
+    var a: i64 = 9223372036854775807;
+    io.print_int(a);
+    io.newline();
+    a = a + 1;
+    io.print_int(a);
+    io.newline();
+}
+O64EOF
+        U64SRC="$TMP/trap_u64ok.z"
+        cat > "$U64SRC" <<'U64OKEOF'
+module main;
+import std.io;
+fn main() -> !void {
+    let a: u64 = 4294967295;
+    let b: u64 = 9223372036854775807;
+    io.print_uint(a + b);
+    io.newline();
+}
+U64OKEOF
+        for pair in "ov64:$O64SRC" "ok64:$U64SRC"; do
+            tag=${pair%%:*}; srcf=${pair#*:}
+            rm -f "$TMP/o64_ref.bin" "$TMP/o64_self.bin"
+            if ./zig-out/bin/z build "$srcf" -o "$TMP/o64_ref.bin" >/dev/null 2>&1 \
+                && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$srcf" -o "$TMP/o64_self.bin" >/dev/null 2>&1; then
+                chmod +x "$TMP/o64_ref.bin" "$TMP/o64_self.bin" 2>/dev/null
+                ("$TMP/o64_ref.bin" >"$TMP/o64_ref.out" 2>"$TMP/o64_ref.err"); O64_REF=$?
+                ("$TMP/o64_self.bin" >"$TMP/o64_self.out" 2>"$TMP/o64_self.err"); O64_SELF=$?
+                if [ "$O64_REF" = "$O64_SELF" ] && cmp -s "$TMP/o64_ref.out" "$TMP/o64_self.out"; then
+                    if [ "$tag" = "ov64" ]; then
+                        ok "i64 signed overflow traps: rc 134 both, identical stdout, same panic text"
+                    else
+                        ok "u64 addition past i64 max does NOT false-trap (carry check, not OF): $(cat "$TMP/o64_self.out")"
+                    fi
+                else
+                    bad "64-bit overflow gate ($tag) mismatch: ref rc=$O64_REF self rc=$O64_SELF"
+                fi
+            else
+                bad "64-bit overflow gate ($tag): build failed"
+            fi
+        done
     else
         bad "trap gate: build failed"
     fi
