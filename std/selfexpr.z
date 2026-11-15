@@ -15494,6 +15494,28 @@ fn fe_shift(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         * (code + left) = 0x59; // pop rcx（左）
         left += 1;
         left = cg_b2(code, left, 0x48, 0x91); // xchg rax,rcx → rax = 左、rcx = 移位量
+        // **移位量越界守卫**：参考实现对每个宽度都检查 `s >= 位宽` 并 `zrt_panic_arithmetic
+        // ("shift amount out of range")`（stderr + 退出码 134）；x86 的 `shl rax,cl` 只取低 6 位
+        // （64 → 0、72 → 8），会**静默算出另一个值**。这里按 **64 位车道**发守卫：
+        // `cmp rcx,64; jb +38; <陷阱>`。窄宽度（i32 的 s ∈ [32,63]）仍与参考不同 —— 后端没有
+        // 类型信息，判不出宽度；这一点写进文件头的"已知边界"。
+        * (code + left) = 0x48; // cmp rcx,64
+        * (code + (left + 1)) = 0x83;
+        * (code + (left + 2)) = 0xf9;
+        * (code + (left + 3)) = 0x40;
+        left += 4;
+        * (code + left) = 0x72; // jb +38（落进下面的陷阱序列才处理越界）
+        * (code + (left + 1)) = 0x26;
+        left += 2;
+        let smsg = fe_data_text((*(ctx + FE_CTX_DATA_PTR)) as *mut u8, ctx,
+            "z panic: shift amount out of range\n", err);
+        if (*err) {
+            return left;
+        }
+        left = cg_panic_seq(code, left, ctx, smsg, 36, err);
+        if (*err) {
+            return left;
+        }
         if (ch == 60) {
             left = cg_b3(code, left, 0x48, 0xd3, 0xe0); // shl rax,cl
         } else if (fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend)) {
@@ -15540,6 +15562,66 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
     return left;
 }
 
+/// 陷阱序列（内联）：把数据段里 `ds`（长度 `len`）的字节写到 **stderr**，然后 `exit(134)`。
+///
+/// 为什么内联而不是共享桩：本后端单遍顺序发码，桩的偏移要到末尾才知道；内联只有 38 字节，
+/// 而需要它的点很少（除零/移位越界）。跳转也不需要回填 —— 调用方用 `jnz +38` 直接越过它。
+///
+/// **可观察行为对齐参考实现**：`zrt_panic` 也是往 stderr 写一行、退出码 134（见 runtime/zrt.c）。
+/// 数据段引用走既有重定位表（`FE_CTX_PATCH_SITES/DATA`），因此消息字节只在数据段里存一份。
+fn cg_panic_seq(code: *mut u8, c0: usize, ctx: *mut usize, ds: usize, len: usize, err: *mut bool) -> usize {
+    var c = c0;
+    * (code + c) = 0x48; // lea rsi,[rip+disp32]
+    * (code + (c + 1)) = 0x8d;
+    * (code + (c + 2)) = 0x35;
+    let site = c + 3;
+    put32le(code, site, 0);
+    c += 7;
+    if (fe_patch_full(ctx)) {
+        *err = true;
+        return c;
+    }
+    * (ctx + FE_CTX_PATCH_SITES + *(ctx + FE_CTX_NPATCH)) = site;
+    * (ctx + FE_CTX_PATCH_DATA + *(ctx + FE_CTX_NPATCH)) = ds;
+    * (ctx + FE_CTX_NPATCH) = *(ctx + FE_CTX_NPATCH) + 1;
+    * (code + c) = 0xba; // mov edx, len
+    put32le(code, c + 1, len as u32);
+    c += 5;
+    * (code + c) = 0xbf; // mov edi, 2（stderr）
+    put32le(code, c + 1, 2);
+    c += 5;
+    * (code + c) = 0xb8; // mov eax, 1（write）
+    put32le(code, c + 1, 1);
+    c += 5;
+    * (code + c) = 0x0f; // syscall
+    * (code + (c + 1)) = 0x05;
+    c += 2;
+    * (code + c) = 0xbf; // mov edi, 134（与参考 zrt_panic 的退出码一致）
+    put32le(code, c + 1, 134);
+    c += 5;
+    * (code + c) = 0xb8; // mov eax, 231（exit_group）
+    put32le(code, c + 1, 231);
+    c += 5;
+    * (code + c) = 0x0f; // syscall
+    * (code + (c + 1)) = 0x05;
+    c += 2;
+    * (code + c) = 0x0f; // ud2（兜底：绝不让执行流落到这里之后）
+    * (code + (c + 1)) = 0x0b;
+    c += 2;
+    return c;
+}
+
+/// 把一段**固定文本**写进数据段，返回 (偏移, 长度)。用于陷阱消息（只写一次，可复用）。
+fn fe_data_text(data: *mut u8, ctx: *mut usize, msg: str, err: *mut bool) -> usize {
+    let dstart = *(ctx + FE_CTX_DATA_LEN);
+    var n: usize = 0;
+    while (n < @len(msg) and not *err) {
+        n = fe_io_putc(data, dstart, n, msg[n], err);
+    }
+    * (ctx + FE_CTX_DATA_LEN) = dstart + n;
+    return dstart;
+}
+
 fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
@@ -15578,6 +15660,25 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             * (code + left) = 0x48; // xchg rax, rcx → rax=左, rcx=右
             * (code + (left + 1)) = 0x91;
             left += 2;
+            // **除零守卫**：参考实现的 `/` `%` 在除数为 0 时 `zrt_panic_arithmetic("division by zero")`
+            // → stderr 一行 + 退出码 134；而裸 `div`/`idiv` 会触发 #DE → SIGFPE(136)，
+            // 那与参考不一致（差分测试的生成程序里 `x % 0` 形状就撞到过）。这里显式陷阱。
+            * (code + left) = 0x48; // test rcx,rcx
+            * (code + (left + 1)) = 0x85;
+            * (code + (left + 2)) = 0xc9;
+            left += 3;
+            * (code + left) = 0x75; // jnz +38（跳过下面 38 字节的陷阱序列）
+            * (code + (left + 1)) = 0x26;
+            left += 2;
+            let dmsg = fe_data_text((*(ctx + FE_CTX_DATA_PTR)) as *mut u8, ctx,
+                "z panic: division by zero\n", err);
+            if (*err) {
+                return left;
+            }
+            left = cg_panic_seq(code, left, ctx, dmsg, 26, err);
+            if (*err) {
+                return left;
+            }
             if (lwide or rwide) {
                 *(code + left) = 0x31; // xor edx,edx（无符号除法的"高半"= 0）
                 * (code + (left + 1)) = 0xd2;

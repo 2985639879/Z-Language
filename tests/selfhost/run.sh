@@ -6401,6 +6401,86 @@ else
     bad "trap-divergence gate: one of the two tool chains failed to build the probe"
 fi
 
+# 68) **陷阱对齐**：除零 与 移位量越界。
+#     参考实现（`zrt_panic_arithmetic`）对这两类都是"stderr 一行 + 退出码 134"；
+#     而裸 `div`/`idiv` 会 #DE（SIGFPE 136）、`shl rax,cl` 只取低 6 位（64→0）—— 两者都会
+#     **与参考不同**（后一种还是静默错值）。M3-217 给这两处发了显式陷阱序列：
+#     `test rcx,rcx; jnz +38; <写 stderr + exit 134>`，因此现在三条工具链的可观察行为一致。
+#     判据：stdout 逐字节相同、stderr 都含同一句 panic、退出码都 134。
+echo "== 68) traps: division by zero and shift amount match the reference =="
+if [ -x "$TMP/zself" ]; then
+    DZSRC="$TMP/trap_div.z"
+    cat > "$DZSRC" <<'DZEOF'
+module main;
+import std.io;
+fn g(a: i64, b: i64) -> i64 {
+    return a / b;
+}
+fn sh(a: i64, n: i64) -> i64 {
+    return a << n;
+}
+fn main() -> !void {
+    io.print_int(g(48, 6));
+    io.newline();
+    io.print_int(sh(1, 4));
+    io.newline();
+    io.print_int(sh(1, 70));
+    io.newline();
+}
+DZEOF
+    rm -f "$TMP/trap_div_ref.bin" "$TMP/trap_div_self.bin"
+    if ./zig-out/bin/z build "$DZSRC" -o "$TMP/trap_div_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$DZSRC" -o "$TMP/trap_div_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/trap_div_ref.bin" "$TMP/trap_div_self.bin" 2>/dev/null
+        ("$TMP/trap_div_ref.bin" >"$TMP/dz_ref.out" 2>"$TMP/dz_ref.err"); DZ_REF=$?
+        ("$TMP/trap_div_self.bin" >"$TMP/dz_self.out" 2>"$TMP/dz_self.err"); DZ_SELF=$?
+        if [ "$DZ_REF" = "134" ] && [ "$DZ_SELF" = "134" ] \
+            && cmp -s "$TMP/dz_ref.out" "$TMP/dz_self.out" \
+            && grep -q "shift amount out of range" "$TMP/dz_ref.err" \
+            && grep -q "shift amount out of range" "$TMP/dz_self.err"; then
+            ok "traps agree: shift amount out of range (rc 134 both, identical stdout, same panic text)"
+        else
+            bad "trap mismatch (ref rc=$DZ_REF self rc=$DZ_SELF; ref_err='$(head -1 "$TMP/dz_ref.err")' self_err='$(head -1 "$TMP/dz_self.err")')"
+        fi
+        # 除零单独一例（放在前面会先 panic，所以分开跑）
+        DZ2SRC="$TMP/trap_divz.z"
+        cat > "$DZ2SRC" <<'DZ2EOF'
+module main;
+import std.io;
+fn g(a: i64, b: i64) -> i64 {
+    return a % b;
+}
+fn main() -> !void {
+    io.print_int(g(48, 5));
+    io.newline();
+    io.print_int(g(48, 0));
+    io.newline();
+}
+DZ2EOF
+        rm -f "$TMP/dz2_ref.bin" "$TMP/dz2_self.bin"
+        if ./zig-out/bin/z build "$DZ2SRC" -o "$TMP/dz2_ref.bin" >/dev/null 2>&1 \
+            && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$DZ2SRC" -o "$TMP/dz2_self.bin" >/dev/null 2>&1; then
+            chmod +x "$TMP/dz2_ref.bin" "$TMP/dz2_self.bin" 2>/dev/null
+            ("$TMP/dz2_ref.bin" >"$TMP/dz2_ref.out" 2>"$TMP/dz2_ref.err"); DZ2_REF=$?
+            ("$TMP/dz2_self.bin" >"$TMP/dz2_self.out" 2>"$TMP/dz2_self.err"); DZ2_SELF=$?
+            if [ "$DZ2_REF" = "134" ] && [ "$DZ2_SELF" = "134" ] \
+                && cmp -s "$TMP/dz2_ref.out" "$TMP/dz2_self.out" \
+                && grep -q "by zero" "$TMP/dz2_ref.err" \
+                && grep -q "by zero" "$TMP/dz2_self.err"; then
+                ok "traps agree: remainder by zero (rc 134 both, identical stdout, same panic text)"
+            else
+                bad "div-by-zero trap mismatch (ref rc=$DZ2_REF self rc=$DZ2_SELF)"
+            fi
+        else
+            bad "div-by-zero trap: build failed"
+        fi
+    else
+        bad "trap gate: build failed"
+    fi
+else
+    bad "trap gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
