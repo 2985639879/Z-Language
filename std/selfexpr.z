@@ -15707,19 +15707,38 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
         // u64 字段 —— 与 `fe_cmp`/`/` `%` 同一判据）→ 溢出用**进位**判（`jc`），否则 `jo`。
         let awide = fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend) or fe_operand_is_wide(
             src, so, sl, *ns, ctx, rstart, *pos);
+        // 中间表达式的**窄宽度**检查（两个操作数宽度码相同且窄时才做；判不出就不检查）
+        let lwc = fe_operand_wcode(src, so, sl, *ns, ctx, lstart, lend);
+        let rwc = fe_operand_wcode(src, so, sl, *ns, ctx, rstart, *pos);
+        var mwc: usize = 0;
+        if (lwc != 0 and lwc == rwc) {
+            mwc = lwc;
+        }
         if (ch == 43) {
             left = cg_b3(code, left, 0x48, 0x01, 0xc8); // add rax,rcx
+            left = cg_mid_wcheck(code, left, ctx, mwc, err);
+            if (*err) {
+                return left;
+            }
             left = cg_ovf_jno(code, left, ctx, awide, err);
             if (*err) {
                 return left;
             }
         } else {
             left = cg_b3(code, left, 0x48, 0x29, 0xc1); // sub rcx,rax（左 - 右）
-            left = cg_ovf_jno(code, left, ctx, awide, err); // mov 不改标志位，检查紧跟 sub
+            // **检查必须放在 `mov rax,rcx` 之后**：范围检查要用 rcx 当暂存
+            // （`mov rcx,rax; shl; sar`），插在中间会把差值改坏 —— 这正是差分测试当场抓到的
+            // 静默错值（`sub=-40` 变成 `-49`）。`jo` 要在 `sub` 之后立刻读标志位，
+            // 而 `mov` 不改标志位，所以"先 jo、再搬值、最后范围检查"是安全顺序。
+            left = cg_ovf_jno(code, left, ctx, awide, err);
             if (*err) {
                 return left;
             }
             left = cg_b3(code, left, 0x48, 0x89, 0xc8); // mov rax,rcx
+            left = cg_mid_wcheck(code, left, ctx, mwc, err);
+            if (*err) {
+                return left;
+            }
         }
         lstart = rstart; // 链式 `a + b + c`：下一轮的左操作数是这一轮的右操作数
     }
@@ -15886,29 +15905,142 @@ fn cg_wcheck_signed(code: *mut u8, c0: usize, ctx: *mut usize, wcode: usize, err
 /// 为什么不在每个站点内联 38 字节陷阱：一个函数里算术点可能几十个，内联会撞
 /// `FE_CODE_CAP`（48 KiB）。站点各 6 字节 + 每函数一份陷阱体，代价与检查点数成正比但不放大。
 /// 站位数超过 `FE_MAX_OVF` 时**显式 E0901**（绝不静默漏掉某个检查）。
-fn cg_ovf_jno(code: *mut u8, c0: usize, ctx: *mut usize, unsigned: bool, err: *mut bool) -> usize {
+/// **中间表达式**的窄宽度检查：两个操作数的声明宽度码相同且窄（u8/u16/u32/i8/i16/i32）时，
+/// 在算术指令之后按该宽度判越界并跳陷阱（与存储点那套同一判据，只是位置提前）。
+///
+/// 为什么需要：`p("eval=", tag + payload)` 这种"算完直接打印"的路径没有存储点，
+/// 只在存储点检查就会漏（差分测试的 `g_enumpay_006.z` 就是这样漏的）。
+/// 操作数宽度靠 `fe_operand_wcode`（裸标识符查符号表的声明宽度、`X as T` 取 T）；
+/// **判不出来就不检查**（绝不猜宽度）。
+fn cg_mid_wcheck(code: *mut u8, c0: usize, ctx: *mut usize, wc: usize, err: *mut bool) -> usize {
+    if (wc != 16 and wc != 32 and wc != 64 and wc != 17 and wc != 33 and wc != 65) {
+        return c0;
+    }
+    var c = c0;
+    let signed = (wc % 2) == 1;
+    if (signed) {
+        var sh: u8 = 32;
+        if (wc == 17) {
+            sh = 56;
+        } else if (wc == 33) {
+            sh = 48;
+        }
+        * (code + c) = 0x48; // mov rcx,rax
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xc1;
+        c += 3;
+        * (code + c) = 0x48; // shl rcx,64-w
+        * (code + (c + 1)) = 0xc1;
+        * (code + (c + 2)) = 0xe1;
+        * (code + (c + 3)) = sh;
+        c += 4;
+        * (code + c) = 0x48; // sar rcx,64-w
+        * (code + (c + 1)) = 0xc1;
+        * (code + (c + 2)) = 0xf9;
+        * (code + (c + 3)) = sh;
+        c += 4;
+        * (code + c) = 0x48; // cmp rcx,rax
+        * (code + (c + 1)) = 0x39;
+        * (code + (c + 2)) = 0xc1;
+        c += 3;
+        return cg_ovf_site(code, c, ctx, 0x85, err); // jne → 陷阱（装不下）
+    }
+    if (wc == 64) {
+        *(code + c) = 0x48; // mov rcx,rax
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xc1;
+        c += 3;
+        * (code + c) = 0x48; // shr rcx,32
+        * (code + (c + 1)) = 0xc1;
+        * (code + (c + 2)) = 0xe9;
+        * (code + (c + 3)) = 0x20;
+        c += 4;
+        return cg_ovf_site(code, c, ctx, 0x85, err); // jne（高半非 0）→ 陷阱
+    }
+    var limit: u32 = 65536;
+    if (wc == 16) {
+        limit = 256;
+    }
+    * (code + c) = 0x48; // cmp rax, limit
+    * (code + (c + 1)) = 0x3d;
+    put32le(code, c + 2, limit);
+    c += 6;
+    return cg_ovf_site(code, c, ctx, 0x83, err); // jae → 陷阱（≥ 上限）
+}
+
+fn cg_ovf_site(code: *mut u8, c0: usize, ctx: *mut usize, cond: u8, err: *mut bool) -> usize {
     var c = c0;
     let nsit = *(ctx + FE_CTX_OVF_N);
     if (nsit >= FE_MAX_OVF) {
         fe_diag("selfexpr", "error[E0901]: 整数溢出检查站点预算 FE_MAX_OVF", "", 0, 0,
-            " 用尽（一个函数里超过 48 处算术）：--cc=self 的陷阱站点表是定宽的，把函数拆小即可");
+            " 用尽（一个函数里超过 48 处整数检查）：--cc=self 的陷阱站点表是定宽的，把函数拆小即可");
         * err = true;
         return c;
     }
-    * (code + c) = 0x0f; // rel32 条件跳转（**溢出就跳到**函数末尾的陷阱体）
-    // 有符号用 `jo`（OF），无符号用 `jc`（CF）：u64 的"溢出"是进位，OF 与它无关 ——
-    // 差分会抓：`u64 a=4294967295; u64 b=2^63-1; a+b` 在参考里是**合法**的
-    // 9223372041149743102（u64 加法没绕回），若一律发 `jo` 就在这里**假陷阱**。
-    * (code + (c + 1)) = if (unsigned) {
-        0x82
-    } else {
-        0x80
-    };
+    * (code + c) = 0x0f; // jcc rel32（条件成立 → 跳到函数末尾的陷阱体）
+    * (code + (c + 1)) = cond;
     put32le(code, c + 2, 0);
     * (ctx + FE_CTX_OVF_SITES + nsit) = c + 2;
     * (ctx + FE_CTX_OVF_N) = nsit + 1;
     c += 6;
     return c;
+}
+
+/// 操作数片段的**声明宽度码**（`fe_ty_code`）：裸标识符查符号表，`X as <类型>` 取那个类型。
+/// 其它形态（字面量、调用、复合表达式）返回 0 = 未知 —— **不猜**。
+/// 用途：中间表达式按窄宽度检查（`tag + payload` 这种"算完直接打印"的路径也能陷阱）。
+fn fe_operand_wcode(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: *mut usize, from:
+    usize, to: usize) -> usize {
+    var p = from;
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    var e = to;
+    while (e > p and fe_is_space_byte(src[e - 1])) {
+        e -= 1;
+    }
+    if (e <= p) {
+        return 0;
+    }
+    let q = sx_scan_ident(src, p);
+    if (q == p) {
+        return 0;
+    }
+    if (q == e) {
+        let sym = fe_sym_find(so, sl, ns, src, p, q - p);
+        if (sym == usize_max()) {
+            return 0;
+        }
+        return *(ctx + FE_CTX_SW + sym);
+    }
+    // `X as T`：只看"最后一个 as 之后"的类型名
+    var r = q;
+    while (r < e and fe_is_space_byte(src[r])) {
+        r += 1;
+    }
+    if (r + 2 <= e and src[r] == 97 and src[r + 1] == 115) {
+        r += 2;
+        while (r < e and fe_is_space_byte(src[r])) {
+            r += 1;
+        }
+        let t2 = sx_scan_ident(src, r);
+        if (t2 > r and t2 == e) {
+            return fe_ty_code(src, r, t2 - r);
+        }
+    }
+    return 0;
+}
+
+fn cg_ovf_jno(code: *mut u8, c0: usize, ctx: *mut usize, unsigned: bool, err: *mut bool) -> usize {
+    // 有符号用 `jo`（OF），无符号用 `jc`（CF）：u64 的"溢出"是进位，OF 与它无关 ——
+    // 差分会抓：`u64 a=4294967295; u64 b=2^63-1; a+b` 在参考里是**合法**的
+    // 9223372041149743102，若一律发 `jo` 就在这里**假陷阱**。
+    let cond: u8 = if (unsigned) {
+        0x82
+    } else {
+        0x80
+    };
+    return cg_ovf_site(code, c0, ctx, cond, err);
 }
 
 fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,

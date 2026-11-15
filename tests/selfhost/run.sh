@@ -6592,6 +6592,40 @@ else
     bad "trap gate: backend missing"
 fi
 
+# 69) **中间表达式的窄宽度检查**（没有存储点的路径）：`(x + y)` 直接作实参打印。
+#     两个操作数都是带标注的符号（`let x: i32`）→ 宽度码相同 → 按 32 位判越界。
+#     剩余边界（形参 / match 绑定的宽度）记在 docs/self-hosting.md 里。
+echo "== 69) mid-expression narrow overflow =="
+if [ -x "$TMP/zself" ]; then
+    MIDSRC="$TMP/trap_mid.z"
+    cat > "$MIDSRC" <<'MIDEOF'
+module main;
+import std.io;
+fn main() -> !void {
+    let x: i32 = 2147483647;
+    let y: i32 = 100;
+    io.print_int((x + y) as i64);
+    io.newline();
+}
+MIDEOF
+    rm -f "$TMP/mid_ref.bin" "$TMP/mid_self.bin"
+    if ./zig-out/bin/z build "$MIDSRC" -o "$TMP/mid_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$MIDSRC" -o "$TMP/mid_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/mid_ref.bin" "$TMP/mid_self.bin" 2>/dev/null
+        ("$TMP/mid_ref.bin" >"$TMP/mid_ref.out" 2>/dev/null); MID_REF=$?
+        ("$TMP/mid_self.bin" >"$TMP/mid_self.out" 2>/dev/null); MID_SELF=$?
+        if [ "$MID_REF" = "134" ] && [ "$MID_SELF" = "134" ] && cmp -s "$TMP/mid_ref.out" "$TMP/mid_self.out"; then
+            ok "mid-expression narrow overflow traps too: (i32 x + i32 y) -> rc 134 both, no store needed"
+        else
+            bad "mid-expression narrow check mismatch (ref rc=$MID_REF self rc=$MID_SELF)"
+        fi
+    else
+        bad "mid-expression narrow check: build failed"
+    fi
+else
+    bad "mid-expression narrow check: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
