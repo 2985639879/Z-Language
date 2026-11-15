@@ -6363,6 +6363,44 @@ else
     bad "generated diff: generator or backend unavailable"
 fi
 
+# 67) **已知语义差异的钉子**：溢出/除零**陷阱**。
+#     参考实现的默认构建是 ReleaseSafe 等价（规范 §13.4：溢出/边界/空指针检查默认开启）：
+#     整数溢出走 `zrt_panic_overflow` → stderr `z panic: integer overflow`、**退出码 134**。
+#     `--cc=self` 的后端**没有**这些陷阱（一律按 64 位算，溢出就是绕回），所以"会在参考侧
+#     触发陷阱"的程序在自举产物里会算出**不同的值**（`u8` 的 255+1 → 参考 panic，自举打 256）。
+#     这是**已知差异**，不是静默 bug —— 语料与生成器都构造成不触发陷阱，所以两边一致。
+#     本块把这个差异**钉住**：如果哪天后端实现了陷阱，这条会失败，提醒把文档与本块一起改。
+#     （做法沿用 KNOWN_DIFF 的判据：把"当前已知的不同"写成断言，防止它悄悄扩大或悄悄消失。）
+echo "== 67) known divergence: overflow traps are not implemented =="
+TRAPSRC="$TMP/trap_overflow.z"
+cat > "$TRAPSRC" <<'TRAPEOF'
+module main;
+import std.io;
+fn f(p: u8) -> u8 {
+    return p + 1;
+}
+fn main() -> !void {
+    io.print_int(f(255) as i64);
+}
+TRAPEOF
+rm -f "$TMP/trap_ref.bin" "$TMP/trap_self.bin"
+if ./zig-out/bin/z build "$TRAPSRC" -o "$TMP/trap_ref.bin" >/dev/null 2>&1 \
+    && [ -x "$TMP/zself" ] \
+    && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TRAPSRC" -o "$TMP/trap_self.bin" >/dev/null 2>&1; then
+    chmod +x "$TMP/trap_ref.bin" "$TMP/trap_self.bin" 2>/dev/null
+    ("$TMP/trap_ref.bin" >"$TMP/trap_ref.out" 2>"$TMP/trap_ref.err"); TRAP_REF=$?
+    ("$TMP/trap_self.bin" >"$TMP/trap_self.out" 2>/dev/null); TRAP_SELF=$?
+    if [ "$TRAP_REF" = "134" ] && [ "$TRAP_SELF" = "0" ] && [ "$(cat "$TMP/trap_self.out")" = "256" ]; then
+        ok "known divergence pinned: reference traps on u8 overflow (rc 134, 'z panic: integer overflow'), --cc=self computes 256 (rc 0) — traps are not implemented yet"
+    elif [ "$TRAP_REF" = "0" ] && [ "$TRAP_SELF" = "0" ] && [ "$(cat "$TMP/trap_ref.out")" = "$(cat "$TMP/trap_self.out")" ]; then
+        bad "the divergence is GONE (both agree now) — overflow traps may have been implemented: update this gate and docs/self-hosting.md"
+    else
+        bad "unexpected trap behaviour (ref rc=$TRAP_REF self rc=$TRAP_SELF self_out='$(cat "$TMP/trap_self.out")')"
+    fi
+else
+    bad "trap-divergence gate: one of the two tool chains failed to build the probe"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
