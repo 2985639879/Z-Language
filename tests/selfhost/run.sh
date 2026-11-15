@@ -6319,6 +6319,20 @@ else
     bad "u64 ops: backend missing"
 fi
 
+# 65) **性能基线门禁**：`tools/perf_report.sh --check` 量 lex / check / build 的耗时并与
+#     上限比较（上限 = 实测值 × 约 2，专门抓**数量级**回归：例如某处误加了 O(n²)）。
+#     不卡百分点的原因写在脚本头注释里 —— 负载机上卡百分点必然假失败。
+#     当前实测（std/selfexpr.z，877944 字节）：lex_zig 54ms / lex_self 13ms /
+#     check 271ms / build_c 438ms / build_self 82ms。
+#     两个对比结论（如实记录，不是营销）：Z 写词法器比 Zig 词法器快约 4 倍；
+#     `--cc=self` 比 `zig cc` 路径快约 5 倍。
+echo "== 65) performance baseline (no order-of-magnitude regressions) =="
+if PERF_OUT=$(bash tools/perf_report.sh --check 2>&1); then
+    ok "performance within bounds ($(printf '%s\n' "$PERF_OUT" | grep -E '^perf: lex_zig=' | tail -1))"
+else
+    bad "performance regression: $(printf '%s\n' "$PERF_OUT" | grep -E '^FAIL|^perf: lex_zig=' | tr '\n' ' ')"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

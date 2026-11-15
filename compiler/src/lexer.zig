@@ -240,9 +240,15 @@ const Lexer = struct {
     diags: *diag.DiagBag,
 
     fn init(alloc: std.mem.Allocator, src: []const u8, diags: *diag.DiagBag) Lexer {
+        var toks = std.ArrayList(token.Token).init(alloc);
+        // 预留 token 容量：平均每个 token 约 5 字节源码（标识符/字面量/标点混排），
+        // 下限 64。这样大文件不再经历十几次"翻倍 + 整体拷贝"（878 KB 的
+        // std/selfexpr.z 约 18 万个 token、每 token 40 字节 ≈ 7 MB）。
+        // 预留在失败时**不是错误**：容量只是提示，`append` 仍会按需增长。
+        toks.ensureTotalCapacity(src.len / 5 + 64) catch {};
         return .{
             .src = src,
-            .toks = std.ArrayList(token.Token).init(alloc),
+            .toks = toks,
             .diags = diags,
         };
     }
