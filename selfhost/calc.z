@@ -26,6 +26,13 @@ fn main() -> i32 {
             return 2;
         };
     }
+    // **不支持形状的点名拒绝**：泛型 / `dyn` / `interface`+`impl` / `shared class` / 函数指针类型。
+    // 过去这些只会掉到下面各条编译路径里失败，最后由兜底打一句 `calc: bad expression`
+    // —— 拒绝**没有具名诊断码**，用户分不清"语言不支持"和"后端写错了"。
+    // 现在在分派之前就点名拒绝并直接返回 2，诊断只有一条。
+    if (selfexpr.refuse_unsupported_shape(src)) {
+        return 2;
+    }
     // 含 `let`/`return` 的源码走小程序编译器，否则按单一表达式处理
     // 含 `while` → 控制流编译器；含 `let` → 顺序语句编译器；否则按单一表达式处理
     var has_while = false;

@@ -6244,6 +6244,81 @@ ZEOF
     fi
 fi
 
+# 63) **差分测试门禁**：`tools/ccself_diff.sh` 把每个语料/夹具程序用两条工具链各编一次，
+#     比 stdout 逐字节 + 退出码，并分成四类：identical / differs（编出来但行为不同 =
+#     静默错值）/ refused（**具名** E0901）/ refused-unnamed（拒绝但没有具名码）。
+#     判据：`differs` 必须是 **0**（含 refused-unnamed）—— 这就是"宁可不报，不可误报"的机器化。
+#     这一块的由来：差分测试抓到了一个**静默错值**（u64 高半区的 `>>` `/` `%` 曾一律按有符号发
+#     `sar`/`idiv`，参考实现按操作数类型走无符号），并抓到 4 个"只报 bad expression"的未具名拒绝
+#     （generics / dyn / fnptr / shared class），后者已改成点名的 E0901。
+echo "== 63) differential testing: no silent wrong values, no unnamed refusals =="
+if [ -x "$TMP/zself" ] || [ -x ./zig-out/bin/zself ]; then
+    DIFF_BACKEND="$TMP/zself"
+    [ -x "$DIFF_BACKEND" ] || DIFF_BACKEND=./zig-out/bin/zself
+    if DIFF_OUT=$(timeout 2400 bash tools/ccself_diff.sh --backend "$DIFF_BACKEND" --quiet 2>&1); then
+        DIFF_LINE=$(printf '%s\n' "$DIFF_OUT" | grep -E '^ccself-diff: identical [0-9]+, differs [0-9]+, refused [0-9]+, skipped [0-9]+$' | tail -1)
+        DIFF_UNNAMED=$(printf '%s\n' "$DIFF_OUT" | grep -E '^ccself-diff: refused-unnamed [0-9]+' | tail -1 | grep -oE '[0-9]+' | head -1)
+        DIFF_IDENT=$(printf '%s\n' "$DIFF_LINE" | grep -oE 'identical [0-9]+' | grep -oE '[0-9]+')
+        DIFF_DIFFERS=$(printf '%s\n' "$DIFF_LINE" | grep -oE 'differs [0-9]+' | grep -oE '[0-9]+')
+        DIFF_REFUSED=$(printf '%s\n' "$DIFF_LINE" | grep -oE 'refused [0-9]+' | grep -oE '[0-9]+')
+        if [ -n "$DIFF_LINE" ] && [ "${DIFF_DIFFERS:-1}" = "0" ] && [ "${DIFF_UNNAMED:-1}" = "0" ]; then
+            ok "differential testing: $DIFF_IDENT identical, 0 differs (incl. 0 unnamed refusals), $DIFF_REFUSED named E0901 refusals"
+        else
+            bad "differential testing found silent wrong values or unnamed refusals: ${DIFF_LINE:-<no summary>} / ${DIFF_UNNAMED:-?} unnamed"
+        fi
+    else
+        bad "differential testing could not run (tools/ccself_diff.sh exited non-zero)"
+    fi
+else
+    bad "differential testing: no backend available to compare"
+fi
+
+# 64) **无符号 64 位算术门禁**（差分测试抓到的静默错值的永久钉子）：
+#     `u64` 高半区（≥2^63）的 `>>` `/` `%` 必须按**无符号**语义（`shr` / `div`），
+#     而有符号 `i64` 的 `>>` 必须是算术右移（`sar`，-8 >> 1 = -4）。
+#     过去一律发 `sar`/`cqo; idiv`：`u64_max >> 3` 会得到 u64_max（把符号位带下来）。
+echo "== 64) unsigned 64-bit shift/div/mod vs signed >> =="
+U64SRC="$TMP/u64_ops.z"
+cat > "$U64SRC" <<'U64EOF'
+module main;
+import std.io;
+fn main() -> !void {
+    let a: u64 = 18446744073709551615;
+    io.print_int((a >> 3) as i64);
+    io.newline();
+    io.print_int((a / 3) as i64);
+    io.newline();
+    io.print_int((a % 3) as i64);
+    io.newline();
+    let b: i64 = 0 - 8;
+    io.print_int(b >> 1);
+    io.newline();
+}
+U64EOF
+if [ -x "$TMP/zself" ]; then
+    rm -f "$TMP/u64_ref.bin" "$TMP/u64_self.bin"
+    if ./zig-out/bin/z build "$U64SRC" -o "$TMP/u64_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$U64SRC" -o "$TMP/u64_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/u64_ref.bin" "$TMP/u64_self.bin" 2>/dev/null
+        "$TMP/u64_ref.bin" > "$TMP/u64_ref.txt" 2>&1; REF_RC=$?
+        "$TMP/u64_self.bin" > "$TMP/u64_self.txt" 2>&1; SELF_RC=$?
+        EXPECT="2305843009213693951
+6148914691236517205
+0
+-4"
+        if [ "$REF_RC" = "$SELF_RC" ] && cmp -s "$TMP/u64_ref.txt" "$TMP/u64_self.txt" \
+            && [ "$(cat "$TMP/u64_self.txt")" = "$EXPECT" ]; then
+            ok "u64 high-half >> / % / / use unsigned semantics and i64 >> stays arithmetic (values pinned)"
+        else
+            bad "u64 shift/div mismatch (ref rc=$REF_RC self rc=$SELF_RC, expected '$EXPECT', got '$(cat "$TMP/u64_self.txt")')"
+        fi
+    else
+        bad "u64 ops: one of the two tool chains failed to build"
+    fi
+else
+    bad "u64 ops: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

@@ -318,6 +318,9 @@ const K_VAR: usize = 6;
 
 /// 编译小程序：返回写入字节数，失败返回 0。
 pub fn compile_prog_exit(out_path: str, src: str) -> usize {
+    if (fe_refuse_unsupported(src)) {
+        return 0;
+    }
     var kinds = ce_zero_usize();
     var vals = ce_zero_i64();
     var lhs = ce_zero_usize();
@@ -3032,10 +3035,176 @@ pub fn compile_fn_exit(out_path: str, src: str) -> usize {
     return compile_fn_core(out_path, src, false);
 }
 
+/// 是不是标识符字节（ASCII 字母 / 数字 / `_`）。
+fn fe_is_ident_byte(b: u8) -> bool {
+    if (b >= 65 and b <= 90) {
+        return true;
+    }
+    if (b >= 97 and b <= 122) {
+        return true;
+    }
+    if (b >= 48 and b <= 57) {
+        return true;
+    }
+    if (b == 95) {
+        return true;
+    }
+    return false;
+}
+
+/// 是不是空白字节（含换行）。
+fn fe_is_space_byte(b: u8) -> bool {
+    if (b == 32 or b == 9 or b == 10 or b == 13) {
+        return true;
+    }
+    return false;
+}
+
+/// `pos` 处是否是一个**完整关键字**：字面相同、且前后都不是标识符字节。
+/// （`kw_at` 只做前缀比较，`xinterface` 会被误判成关键字，所以这里加边界。）
+fn fe_kw_word(src: str, pos: usize, kw: str) -> bool {
+    if (not kw_at(src, pos, kw)) {
+        return false;
+    }
+    if (pos > 0 and fe_is_ident_byte(src[pos - 1])) {
+        return false;
+    }
+    let e = pos + @len(kw);
+    if (e < @len(src) and fe_is_ident_byte(src[e])) {
+        return false;
+    }
+    return true;
+}
+
+/// 预扫描：找第一个**本后端不支持**的形状，返回其偏移；找不到返回 `@len(src)`。
+///
+/// 为什么要这一步：`generics` / `dyn_dispatch` / `fnptr_return` / `shared_class` 这类程序
+/// 过去只得到一句 `calc: bad expression` —— **拒绝但没有具名诊断码**，用户无法区分
+/// "语言不支持" 与 "后端写错了"。差分测试工具 `tools/ccself_diff.sh` 把这种情形单独分类为
+/// `refused-unnamed`（计进缺陷），本轮据此把它们全部改成点名的 E0901。
+///
+/// 判据（都在源码文本上扫，跳过注释/字符串/字符字面量，所以注释里写 `interface` 不算）：
+///   * `interface` / `impl` —— trait object、`dyn` 分发的声明；
+///   * `shared` / `class` —— `shared class` 与 class 语法；
+///   * `dyn` —— 类型位置上的 `dyn Shape`；
+///   * `struct N<` / `enum N<` / `fn n<` —— 泛型声明与泛型函数（含 `<T: Bound>` 约束形态）；
+///   * `fn (` —— 函数指针类型（`fn main(` 中间有名字，不会命中）。
+fn fe_unsupported_at(src: str) -> usize {
+    let n = @len(src);
+    var pos: usize = 0;
+    while (pos < n) {
+        let nz = ce_skip_noise_at(src, pos);
+        if (nz != pos) {
+            pos = nz;
+            continue;
+        }
+        if (fe_kw_word(src, pos, "interface") or fe_kw_word(src, pos, "impl")) {
+            return pos;
+        }
+        if (fe_kw_word(src, pos, "shared") or fe_kw_word(src, pos, "class")) {
+            return pos;
+        }
+        if (fe_kw_word(src, pos, "dyn")) {
+            return pos;
+        }
+        if (fe_kw_word(src, pos, "fn")) {
+            // 关键字 → 空白 → **名字** → 空白 → `<`（泛型）；`fn (` 是函数指针类型。
+            var p = pos;
+            while (p < n and fe_is_ident_byte(src[p])) {
+                p += 1; // 跳过关键字本身
+            }
+            while (p < n and fe_is_space_byte(src[p])) {
+                p += 1;
+            }
+            if (fe_kw_word(src, pos, "fn") and p < n and src[p] == 40) {
+                return pos; // `fn (` = 函数指针类型
+            }
+            while (p < n and fe_is_ident_byte(src[p])) {
+                p += 1; // 跳过被声明的名字
+            }
+            while (p < n and fe_is_space_byte(src[p])) {
+                p += 1;
+            }
+            if (p < n and src[p] == 60) {
+                return pos; // `struct N<` / `fn n<` / `enum N<`
+            }
+        }
+        pos += 1;
+    }
+    return n;
+}
+
+/// 把 `fe_unsupported_at` 命中的形状渲染成一句点名说明。
+fn fe_unsupported_what(src: str, at: usize) -> str {
+    if (fe_kw_word(src, at, "interface") or fe_kw_word(src, at, "impl")) {
+        return " interface / impl 声明（trait object、`dyn` 动态分发）：--cc=self 不支持接口与 impl 块，调用点是静态派发的普通函数调用";
+    }
+    if (fe_kw_word(src, at, "shared")) {
+        return " `shared` 声明（`shared class` / 共享所有权类型）：--cc=self 不支持共享所有权与引用计数";
+    }
+    if (fe_kw_word(src, at, "class")) {
+        return " `class` 声明：--cc=self 不支持 class 语法（用 `struct` + 方法，或自由函数）";
+    }
+    if (fe_kw_word(src, at, "dyn")) {
+        return " `dyn` 类型（动态分发的 trait object）：--cc=self 不支持 dyn，接口方法必须静态解析";
+    }
+    return " 泛型或函数指针形状（`struct N<T>` / `fn n<T>` / `fn (…) -> …`）：--cc=self 不做单态化、也没有函数指针类型表示；请改用非泛型写法或显式 `match` 派发";
+}
+
+/// 预扫描 + 点名拒绝。返回 true = 已拒绝（调用方应立即返回 0，不产出二进制）。
+fn fe_refuse_unsupported(src: str) -> bool {
+    let n = @len(src);
+    let at = fe_unsupported_at(src);
+    if (at >= n) {
+        return false;
+    }
+    fe_diag("selfexpr", "error[E0901]: ", src, at, fe_unsupported_kwlen(src, at),
+        fe_unsupported_what(src, at));
+    return true;
+}
+
+/// 命名拒绝的**公开**入口：只做"预扫描 + 点名"，不编译。
+/// `selfhost/calc.z` 在读源码后立刻调用它，命中就 `return 2` —— 这样诊断只有一条，
+/// 不会被 calc 的兜底 `calc: bad expression` 混进来（那是"未具名拒绝"，正是我们要消灭的）。
+pub fn refuse_unsupported_shape(src: str) -> bool {
+    return fe_refuse_unsupported(src);
+}
+
+/// 命中关键字的长度（诊断里高亮那一段用）。
+fn fe_unsupported_kwlen(src: str, at: usize) -> usize {
+    if (fe_kw_word(src, at, "interface")) {
+        return 9;
+    }
+    if (fe_kw_word(src, at, "impl")) {
+        return 4;
+    }
+    if (fe_kw_word(src, at, "shared")) {
+        return 6;
+    }
+    if (fe_kw_word(src, at, "class")) {
+        return 5;
+    }
+    if (fe_kw_word(src, at, "dyn")) {
+        return 3;
+    }
+    if (fe_kw_word(src, at, "struct")) {
+        return 6;
+    }
+    if (fe_kw_word(src, at, "enum")) {
+        return 4;
+    }
+    return 2;
+}
+
 fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     // **结构体方法**先搬成顶层自由函数（见 `fe_desugar_methods` 处的大段说明）。
     // 没有任何方法时 `fe_desugar_methods` **原样返回** src0（不复制一个字节），所以
     // 其余所有程序的行为与搬迁前逐字节相同。
+    // 先做"不支持形状"的点名预扫描：在**原始源码**上判断，偏移才对得上用户的文件
+    // （`fe_desugar_methods` 之后偏移整体变化，诊断里的位置就没意义了）。
+    if (fe_refuse_unsupported(src0)) {
+        return 0;
+    }
     var ds_ok: bool = true;
     let src = fe_desugar_methods(src0, &mut ds_ok);
     if (not ds_ok) {
@@ -15240,15 +15409,24 @@ fn fe_band(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, 
 }
 
 /// `<<` / `>>`：移位数必须在 cl，所以左值先 `xchg` 回 rax。
-/// `>>` 发 `sar`（算术右移）：与文件头「整数模型」一致 —— 值按有符号解释，
-/// `u64 ≥ 2^63` 的区间是已声明的边界（与 `/` `%` 的边界同源）。
+/// `>>` 的**符号性**：左操作数是"类型本身就是无符号 64 位"的形态（`u64`/`usize` 标注绑定、
+/// 宽字面量、尾随 `as u64`、u64 字段 —— 判据与 `fe_cmp` 共用 `fe_operand_is_wide`）时发
+/// **逻辑右移 `shr`**；其余发算术右移 `sar`。
+///
+/// 历史（本轮差分测试抓到的静默错值）：`>>` 以前**一律**发 `sar`，于是
+/// `let a: u64 = 18446744073709551615; a >> 3` 在参考实现里是 2305843009213693951，
+/// 在 --cc=self 里是 18446744073709551615（把最高位的 1 带下来，当符号位做了算术右移）。
+/// 参考实现的 `>>` 是按**操作数类型**的：无符号高位补 0。所以这里必须分开，不能按有符号糊。
 fn fe_shift(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    ce_skip_ws(src, pos);
+    var lstart = *pos; // 本轮左操作数的源码起点（判"宽无符号"用）
     var left = fe_add(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
         cto, ctl, nc, ctx);
     while (not *err) {
         ce_skip_ws(src, pos);
+        let lend = *pos; // 左操作数结束 = 运算符起点
         let ch = ce_peek(src, *pos);
         if ((ch != 60 and ch != 62) or ce_peek(src, *pos + 1) != ch) {
             break;
@@ -15256,6 +15434,7 @@ fn fe_shift(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         * pos += 2;
         * (code + left) = 0x50; // push rax（左）
         left += 1;
+        let rstart = *pos; // 右操作数（移位量）起点
         let right = fe_add(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
             nf, cs, cto, ctl, nc, ctx);
         if (*err) {
@@ -15267,9 +15446,13 @@ fn fe_shift(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         left = cg_b2(code, left, 0x48, 0x91); // xchg rax,rcx → rax = 左、rcx = 移位量
         if (ch == 60) {
             left = cg_b3(code, left, 0x48, 0xd3, 0xe0); // shl rax,cl
+        } else if (fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend)) {
+            // 无符号 64 位（u64/usize 高半区）→ 逻辑右移，高位补 0
+            left = cg_b3(code, left, 0x48, 0xd3, 0xe8); // shr rax,cl
         } else {
             left = cg_b3(code, left, 0x48, 0xd3, 0xf8); // sar rax,cl
         }
+        lstart = rstart; // 链式 `a >> 1 >> 2`：下一轮的左操作数是这一轮的右操作数
     }
     return left;
 }
@@ -15310,40 +15493,59 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
 fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    ce_skip_ws(src, pos);
+    var lstart = *pos; // 本轮左操作数的源码起点（判"宽无符号"用，见下）
     var left = fe_unary(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
         cto, ctl, nc, ctx);
     while (not *err) {
         ce_skip_ws(src, pos);
+        let lend = *pos; // 左操作数结束 = 运算符起点
         if (ce_peek(src, *pos) == 47 or ce_peek(src, *pos) == 37) {
-            // `/` 或 `%`：idiv（被除数 edx:eax，除数 ecx；余数在 edx）
+            // `/` 或 `%`：被除数 rdx:rax、除数 rcx；余数在 rdx。
+            //
+            // **符号性**（本轮差分测试抓到的静默错值）：以前一律 `cqo; idiv rcx`（有符号）。
+            // `let a: u64 = 18446744073709551615; a / 3` 在参考实现里是
+            // 6148914691236517205，在 --cc=self 里是 0（把 a 当 -1 做有符号除法）；
+            // `a % 7` 是 1 vs 18446744073709551615。参考实现的 `/` `%` 跟着**操作数类型**
+            // 走，所以任一操作数是"无符号 64 位"形态（判据与 `fe_cmp` 同一套
+            // `fe_operand_is_wide`）就发无符号 `div`：先 `xor edx,edx`（余数寄存器清零 =
+            // 零扩展被除数）再 `div rcx`。其余仍按有符号 `cqo; idiv rcx`。
             let is_mod = ce_peek(src, *pos) == 37;
             * pos += 1;
             * (code + left) = 0x50; // push rax（左）
             left += 1;
+            let rstart = *pos; // 右操作数起点
             let right = fe_unary(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start,
                 f_np, nf, cs, cto, ctl, nc, ctx);
             if (*err) {
                 return right;
             }
             left = right;
+            let rwide = fe_operand_is_wide(src, so, sl, *ns, ctx, rstart, *pos);
+            let lwide = fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend);
             * (code + left) = 0x59; // pop rcx（左 → rcx）
             left += 1;
             * (code + left) = 0x48; // xchg rax, rcx → rax=左, rcx=右
             * (code + (left + 1)) = 0x91;
             left += 2;
-            * (code + left) = 0x48; // cqo
-            * (code + (left + 1)) = 0x99;
-            left += 2;
-            * (code + left) = 0x48; // idiv rcx
-            * (code + (left + 1)) = 0xf7;
-            * (code + (left + 2)) = 0xf9;
-            left += 3;
+            if (lwide or rwide) {
+                *(code + left) = 0x31; // xor edx,edx（无符号除法的"高半"= 0）
+                * (code + (left + 1)) = 0xd2;
+                left += 2;
+                left = cg_b3(code, left, 0x48, 0xf7, 0xf1); // div rcx
+            } else {
+                *(code + left) = 0x48; // cqo
+                * (code + (left + 1)) = 0x99;
+                left += 2;
+                left = cg_b3(code, left, 0x48, 0xf7, 0xf9); // idiv rcx
+            }
             if (is_mod) {
                 *(code + left) = 0x48; // mov rax, rdx
                 * (code + (left + 1)) = 0x89;
                 * (code + (left + 2)) = 0xd0;
                 left += 3;
             }
+            lstart = rstart; // 链式 `a / 3 % 7`：下一轮的左操作数是这一轮的右操作数
             continue;
         }
 
@@ -15351,6 +15553,7 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             *pos += 1;
             * (code + left) = 0x50;
             left += 1;
+            let rstart = *pos;
             let right = fe_unary(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start,
                 f_np, nf, cs, cto, ctl, nc, ctx);
             if (*err) {
