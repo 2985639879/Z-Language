@@ -450,8 +450,18 @@ pub fn compile_prog_exit(out_path: str, src: str) -> usize {
     return total;
 }
 
+/// `pos` 处是不是一个**完整关键字**：字面相同，且**前后都不是标识符字节**。
+///
+/// 边界检查是必须的，不是洁癖：以前这里是纯前缀比较，于是**名字里含关键字的标识符**
+/// 会被当成关键字 —— 例如 `fn my_struct(x: i32)` 里的 `my_struct` 让"预扫描 struct 声明"
+/// 在偏移 3 处命中 `struct`，随后把 `(x: i32)` 当成结构体体去解析，整个编译失败，
+/// 用户只看到 `calc: bad expression`（**未具名拒绝**）。参考实现当然能编这种名字。
+/// 差分测试的生成程序里 `bump_struct` 就踩中了这条（6 个 mutparam 用例集体失败）。
 fn kw_at(src: str, pos: usize, kw: str) -> bool {
     if (pos + @len(kw) > @len(src)) {
+        return false;
+    }
+    if (pos > 0 and fe_is_ident_byte(src[pos - 1])) {
         return false;
     }
     var i: usize = 0;
@@ -460,6 +470,10 @@ fn kw_at(src: str, pos: usize, kw: str) -> bool {
             return false;
         }
         i += 1;
+    }
+    let e = pos + @len(kw);
+    if (e < @len(src) and fe_is_ident_byte(src[e])) {
+        return false;
     }
     return true;
 }
@@ -3063,17 +3077,8 @@ fn fe_is_space_byte(b: u8) -> bool {
 /// `pos` 处是否是一个**完整关键字**：字面相同、且前后都不是标识符字节。
 /// （`kw_at` 只做前缀比较，`xinterface` 会被误判成关键字，所以这里加边界。）
 fn fe_kw_word(src: str, pos: usize, kw: str) -> bool {
-    if (not kw_at(src, pos, kw)) {
-        return false;
-    }
-    if (pos > 0 and fe_is_ident_byte(src[pos - 1])) {
-        return false;
-    }
-    let e = pos + @len(kw);
-    if (e < @len(src) and fe_is_ident_byte(src[e])) {
-        return false;
-    }
-    return true;
+    // 边界检查已经并入 `kw_at` 本身（见那里的注释），这里只是别名。
+    return kw_at(src, pos, kw);
 }
 
 /// 预扫描：找第一个**本后端不支持**的形状，返回其偏移；找不到返回 `@len(src)`。
@@ -12714,6 +12719,23 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                 return c;
                             }
                             * pos += 1;
+                            // 嵌套结构体字面量 `Outer { b: Inner { … } }`：字段值本身是结构体字面量时
+                            // 本后端不发射（嵌套字段的布局/偏移没实现）。以前掉到 calc 的
+                            // "bad expression"（**未具名拒绝**），差分测试的生成程序把它挖出来。
+                            var nvp = *pos;
+                            ce_skip_ws(src, &mut nvp);
+                            if (nvp < @len(src) and fe_is_ident_byte(src[nvp])) {
+                                let nv0 = nvp;
+                                nvp = sx_scan_ident(src, nvp);
+                                ce_skip_ws(src, &mut nvp);
+                                if (nvp > nv0 and ce_peek(src, nvp) == 123) {
+                                    fe_diag("selfexpr", "error[E0901]: 嵌套结构体字面量", src, *pos, nvp
+                                        - *pos + 1,
+                                        " — --cc=self 不支持把结构体字面量当作另一个结构体的字段值（嵌套字段的布局/偏移没有实现）；先 `let inner = Inner { … };` 再用变量初始化该字段");
+                                    * err = true;
+                                    return c;
+                                }
+                            }
                             c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len,
                                 f_start, f_np, nf, cs, cto, ctl, nc, ctx);
                             if (*err) {

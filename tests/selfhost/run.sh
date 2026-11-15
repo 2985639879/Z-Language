@@ -6338,9 +6338,10 @@ fi
 #     再用 `tools/ccself_diff.sh` 跑差分。两条判据：
 #       (a) **不许有真正的行为差异**：`differs` 必须等于 `refused-unnamed`（即每一例 "differs"
 #           都只是"拒绝但没具名"，而不是"编出来算错了"）；
-#       (b) `refused-unnamed` 是**只能降不能升**的棘轮：本轮实测 7（`mut` 结构体形参的字段赋值、
-#           嵌套结构体字段 `o.b.v`），上限钉在 7；每修掉一类就把这个数字调小。
-#     这一块已经把 13 个未具名拒绝压到 7（裸块语句 `{ … }` 已改点名）。
+#       (b) `refused-unnamed` 是**只能降不能升**的棘轮：实测 **1**（`o.b.v` 嵌套结构体字段**读取**；
+#           嵌套字面量已改点名），上限钉在 1；每修掉一类就把这个数字调小。
+#     历史：13 → 7（裸块语句 `{ … }` 点名）→ 1（`kw_at` 补标识符边界：名字里含 `struct` 之类
+#     关键字的标识符（`bump_struct` / `my_struct`）以前会被当成关键字，整份源码编译失败）。
 echo "== 66) generated-program differential testing =="
 GEN_DIR="$TMP/genadv"
 if python3 tests/selfhost/gen_selfexpr_adversarial.py -n 6 --seed 19 --out "$GEN_DIR" --check --jobs 4 >/dev/null 2>&1 \
@@ -6350,7 +6351,7 @@ if python3 tests/selfhost/gen_selfexpr_adversarial.py -n 6 --seed 19 --out "$GEN
     GEN_UNNAMED=$(printf '%s\n' "$GEN_OUT" | grep -oE 'refused-unnamed [0-9]+' | head -1 | grep -oE '[0-9]+')
     GEN_DIFFERS=$(printf '%s\n' "$GEN_LINE" | grep -oE 'differs [0-9]+' | grep -oE '[0-9]+')
     GEN_IDENT=$(printf '%s\n' "$GEN_LINE" | grep -oE 'identical [0-9]+' | grep -oE '[0-9]+')
-    GEN_MAX_UNNAMED=7
+    GEN_MAX_UNNAMED=1
     if [ -n "$GEN_LINE" ] && [ "${GEN_DIFFERS:-x}" = "${GEN_UNNAMED:-y}" ] && [ "${GEN_UNNAMED:-99}" -le "$GEN_MAX_UNNAMED" ]; then
         ok "generated diff: $GEN_IDENT identical, 0 silent mismatches (differs == unnamed refusals), $GEN_UNNAMED unnamed <= $GEN_MAX_UNNAMED (ratchet)"
     else
