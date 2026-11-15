@@ -6333,6 +6333,33 @@ else
     bad "performance regression: $(printf '%s\n' "$PERF_OUT" | grep -E '^FAIL|^perf: lex_zig=' | tr '\n' ' ')"
 fi
 
+# 66) **生成程序差分门禁**（比语料更狠：形状是程序化生成的，覆盖各族的边界组合）
+#     `tests/selfhost/gen_selfexpr_adversarial.py` 按固定种子造**合法** Z 程序（19 族 × 6），
+#     再用 `tools/ccself_diff.sh` 跑差分。两条判据：
+#       (a) **不许有真正的行为差异**：`differs` 必须等于 `refused-unnamed`（即每一例 "differs"
+#           都只是"拒绝但没具名"，而不是"编出来算错了"）；
+#       (b) `refused-unnamed` 是**只能降不能升**的棘轮：本轮实测 7（`mut` 结构体形参的字段赋值、
+#           嵌套结构体字段 `o.b.v`），上限钉在 7；每修掉一类就把这个数字调小。
+#     这一块已经把 13 个未具名拒绝压到 7（裸块语句 `{ … }` 已改点名）。
+echo "== 66) generated-program differential testing =="
+GEN_DIR="$TMP/genadv"
+if python3 tests/selfhost/gen_selfexpr_adversarial.py -n 6 --seed 19 --out "$GEN_DIR" --check --jobs 4 >/dev/null 2>&1 \
+    && [ -x "$TMP/zself" ]; then
+    GEN_OUT=$(timeout 2400 bash tools/ccself_diff.sh --backend "$TMP/zself" --quiet "$GEN_DIR" 2>&1 || true)
+    GEN_LINE=$(printf '%s\n' "$GEN_OUT" | grep -E '^ccself-diff: identical [0-9]+, differs [0-9]+, refused [0-9]+, skipped [0-9]+$' | tail -1)
+    GEN_UNNAMED=$(printf '%s\n' "$GEN_OUT" | grep -oE 'refused-unnamed [0-9]+' | head -1 | grep -oE '[0-9]+')
+    GEN_DIFFERS=$(printf '%s\n' "$GEN_LINE" | grep -oE 'differs [0-9]+' | grep -oE '[0-9]+')
+    GEN_IDENT=$(printf '%s\n' "$GEN_LINE" | grep -oE 'identical [0-9]+' | grep -oE '[0-9]+')
+    GEN_MAX_UNNAMED=7
+    if [ -n "$GEN_LINE" ] && [ "${GEN_DIFFERS:-x}" = "${GEN_UNNAMED:-y}" ] && [ "${GEN_UNNAMED:-99}" -le "$GEN_MAX_UNNAMED" ]; then
+        ok "generated diff: $GEN_IDENT identical, 0 silent mismatches (differs == unnamed refusals), $GEN_UNNAMED unnamed <= $GEN_MAX_UNNAMED (ratchet)"
+    else
+        bad "generated diff: silent mismatch or unnamed ratchet broken (${GEN_LINE:-<no summary>} / unnamed ${GEN_UNNAMED:-?} > ${GEN_MAX_UNNAMED})"
+    fi
+else
+    bad "generated diff: generator or backend unavailable"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

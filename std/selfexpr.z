@@ -10526,6 +10526,16 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         if (ce_peek(src, *pos) == 125) {
             return c;
         }
+        // 裸块语句 `{ … }`：本后端不支持（块级作用域没有独立出口）。
+        // 以前这里没人管，会一路掉到 calc 的兜底 "bad expression" —— **未具名拒绝**，
+        // 用户分不清"语言不支持"与"后端坏了"。差分测试用生成程序（`defer` / `mut` 族里
+        // 带嵌套块的那些）把这一类挖出来，这里补上点名。
+        if (ce_peek(src, *pos) == 123) {
+            fe_diag("selfexpr", "error[E0901]: 裸块语句", src, *pos, 1,
+                " — --cc=self 不支持把 `{ … }` 单独作为语句（块级作用域没有独立出口，块内声明与块内 defer 的语义做不到）；把块内语句展开到当前层，或提成一个函数");
+            * err = true;
+            return c;
+        }
         // "最后一条语句"标志：在**块终止判定之后**、语句开头清 0，`return` 分支置 1、
         // 尾表达式分支置 2（见 FE_CTX_LASTK）。放在 `}` 判定之前会把最后一条语句的标志擦掉。
         * (ctx + FE_CTX_LASTK + depth) = 0;

@@ -88,6 +88,13 @@ cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT HUP INT TERM
 
 # --- bootstrap：后端必须由**本树**构建（不是 zig-out/bin/zself 那种可能过期的二进制） --------
+if [ -n "$BACKEND" ]; then
+    # 绝对化：用例会在自己的临时目录里 cd 之后调用后端，相对路径届时失效。
+    case "$BACKEND" in
+        /*) : ;;
+        *) BACKEND="$PWD/$BACKEND" ;;
+    esac
+fi
 if [ -z "$BACKEND" ]; then
     if ! timeout "${Z_SELF_BUILD_TIMEOUT:-120}" "$Z" build selfhost/calc.z -o "$TMP/zself" >"$TMP/backend.log" 2>&1 ||
         [ ! -x "$TMP/zself" ]; then
