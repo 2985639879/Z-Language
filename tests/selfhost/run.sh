@@ -6363,45 +6363,73 @@ else
     bad "generated diff: generator or backend unavailable"
 fi
 
-# 67) **已知语义差异的钉子**：溢出/除零**陷阱**。
-#     参考实现的默认构建是 ReleaseSafe 等价（规范 §13.4：溢出/边界/空指针检查默认开启）：
-#     整数溢出走 `zrt_panic_overflow` → stderr `z panic: integer overflow`、**退出码 134**。
-#     `--cc=self` 的后端**没有**这些陷阱（一律按 64 位算，溢出就是绕回），所以"会在参考侧
-#     触发陷阱"的程序在自举产物里会算出**不同的值**（`u8` 的 255+1 → 参考 panic，自举打 256）。
-#     现状（M3-219）：**无符号窄型已补齐**（u8/u16/u32 在存储点按声明宽度检查，陷阱与参考一致）；
-#     **有符号窄型**（i8/i16/i32）仍不同 —— 要两次比较 + 两个陷阱体，尚未实现。
-#     本块钉住"仍然不同的那一类"（i32），防止它悄悄扩大或悄悄消失：实现后本块会失败，
-#     提醒把文档与本块一起改。
-echo "== 67) known divergence: overflow traps are not implemented =="
-TRAPSRC="$TMP/trap_overflow.z"
-cat > "$TRAPSRC" <<'TRAPEOF'
+# 67) **有符号窄型溢出**（本轮补齐）：参考对 i8/i16/i32 的 checked 算术溢出 → `z panic:
+#     integer overflow` + rc=134；本后端在**存储点**按声明宽度判"能否从 w 位符号扩展回来"
+#     （`mov rcx,rax; shl rcx,64-w; sar rcx,64-w; cmp rcx,rax; je ok` —— 只用 rcx，不动 rax）。
+#     判据：越界时 stdout 相同（空）、stderr 同一句、退出码都 134；**范围内**的值不被改坏。
+echo "== 67) signed narrow overflow: matches the reference, and in-range values are untouched =="
+SIOV="$TMP/trap_i32ov.z"
+cat > "$SIOV" <<'SIOVEOF'
 module main;
 import std.io;
-fn f(p: u8) -> u8 {
-    return p + 1;
-}
 fn main() -> !void {
     var b: i32 = 2147483647;
     b = b + 1;
     io.print_int(b as i64);
+    io.newline();
 }
-TRAPEOF
-rm -f "$TMP/trap_ref.bin" "$TMP/trap_self.bin"
-if ./zig-out/bin/z build "$TRAPSRC" -o "$TMP/trap_ref.bin" >/dev/null 2>&1 \
-    && [ -x "$TMP/zself" ] \
-    && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TRAPSRC" -o "$TMP/trap_self.bin" >/dev/null 2>&1; then
-    chmod +x "$TMP/trap_ref.bin" "$TMP/trap_self.bin" 2>/dev/null
-    ("$TMP/trap_ref.bin" >"$TMP/trap_ref.out" 2>"$TMP/trap_ref.err"); TRAP_REF=$?
-    ("$TMP/trap_self.bin" >"$TMP/trap_self.out" 2>/dev/null); TRAP_SELF=$?
-    if [ "$TRAP_REF" = "134" ] && [ "$TRAP_SELF" = "0" ] && [ "$(cat "$TMP/trap_self.out")" = "2147483648" ]; then
-        ok "known divergence pinned: reference traps on SIGNED i32 overflow (rc 134), --cc=self prints 2147483648 (rc 0) — signed narrow checks are not implemented yet (unsigned u8/u16/u32 are)"
-    elif [ "$TRAP_REF" = "0" ] && [ "$TRAP_SELF" = "0" ] && [ "$(cat "$TMP/trap_ref.out")" = "$(cat "$TMP/trap_self.out")" ]; then
-        bad "the divergence is GONE (both agree now) — overflow traps may have been implemented: update this gate and docs/self-hosting.md"
-    else
-        bad "unexpected trap behaviour (ref rc=$TRAP_REF self rc=$TRAP_SELF self_out='$(cat "$TMP/trap_self.out")')"
-    fi
+SIOVEOF
+SIOK="$TMP/trap_i32ok.z"
+cat > "$SIOK" <<'SIOKEOF'
+module main;
+import std.io;
+fn main() -> !void {
+    var b: i32 = 0 - 5;
+    b = b - 3;
+    io.print_int(b as i64);
+    io.newline();
+    var c: i8 = 127;
+    c = c - 1;
+    io.print_int(c as i64);
+    io.newline();
+}
+SIOKEOF
+if [ -x "$TMP/zself" ]; then
+    SIO_FAIL=0
+    for pair in "ov:$SIOV" "ok:$SIOK"; do
+        tag=${pair%%:*}
+        srcf=${pair#*:}
+        rm -f "$TMP/sio_ref.bin" "$TMP/sio_self.bin"
+        if ./zig-out/bin/z build "$srcf" -o "$TMP/sio_ref.bin" >/dev/null 2>&1 \
+            && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$srcf" -o "$TMP/sio_self.bin" >/dev/null 2>&1; then
+            chmod +x "$TMP/sio_ref.bin" "$TMP/sio_self.bin" 2>/dev/null
+            ("$TMP/sio_ref.bin" >"$TMP/sio_ref.out" 2>"$TMP/sio_ref.err"); SIO_REF=$?
+            ("$TMP/sio_self.bin" >"$TMP/sio_self.out" 2>"$TMP/sio_self.err"); SIO_SELF=$?
+            if [ "$tag" = "ov" ]; then
+                if [ "$SIO_REF" = "134" ] && [ "$SIO_SELF" = "134" ] && cmp -s "$TMP/sio_ref.out" "$TMP/sio_self.out" \
+                    && grep -q "integer overflow" "$TMP/sio_self.err"; then
+                    ok "signed narrow overflow traps: i32 2147483647+1 -> rc 134 both, same panic text"
+                else
+                    bad "signed i32 overflow mismatch (ref rc=$SIO_REF self rc=$SIO_SELF self_out='$(cat "$TMP/sio_self.out" | tr '\n' ' ')')"
+                    SIO_FAIL=1
+                fi
+            else
+                if [ "$SIO_REF" = "0" ] && [ "$SIO_SELF" = "0" ] && cmp -s "$TMP/sio_ref.out" "$TMP/sio_self.out" \
+                    && [ "$(cat "$TMP/sio_self.out" | tr '\n' ' ')" = "-8 126 " ]; then
+                    ok "signed narrow in-range values are untouched: -8 / 126 (byte-identical to the reference)"
+                else
+                    bad "signed narrow in-range mismatch (self_out='$(cat "$TMP/sio_self.out" | tr '\n' ' ')' expected '-8 126 ')"
+                    SIO_FAIL=1
+                fi
+            fi
+        else
+            bad "signed narrow gate ($tag): build failed"
+            SIO_FAIL=1
+        fi
+    done
+    [ "$SIO_FAIL" = "0" ] || true
 else
-    bad "trap-divergence gate: one of the two tool chains failed to build the probe"
+    bad "signed narrow gate: backend missing"
 fi
 
 # 68) **陷阱对齐**：除零 与 移位量越界。

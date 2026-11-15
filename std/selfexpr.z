@@ -15135,6 +15135,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             } else if (sym != usize_max()) {
                 wcode = *(ctx + FE_CTX_SW + sym);
             }
+            c = cg_wcheck_signed(code, c, ctx, wcode, err);
+            if (*err) {
+                return c;
+            }
             c = cg_wcheck_unsigned(code, c, ctx, wcode, err);
             if (*err) {
                 return c;
@@ -15723,6 +15727,54 @@ fn cg_wcheck_unsigned(code: *mut u8, c0: usize, ctx: *mut usize, wcode: usize, e
         * (code + (c + 1)) = 0x26;
         c += 2;
     }
+    let msg = fe_data_text((*(ctx + FE_CTX_DATA_PTR)) as *mut u8, ctx,
+        "z panic: integer overflow\n", err);
+    if (*err) {
+        return c;
+    }
+    return cg_panic_seq(code, c, ctx, msg, 26, err);
+}
+
+/// **有符号窄整型**的范围检查（存储点）：参考实现的 checked 算术对 i8/i16/i32 同样在
+/// 溢出时 `z panic: integer overflow` + rc=134。
+///
+/// 判据：**值能否从 w 位符号扩展回来**。把 rax 复制到 rcx，左移 `64-w` 再算术右移 `64-w`
+/// （= 截断到 w 位并符号扩展），与 rax 比较相等 ⇒ 装得下：
+///   `mov rcx,rax; shl rcx,64-w; sar rcx,64-w; cmp rcx,rax; je ok`
+/// **只用 rcx，不动 rax** —— 第一版用了 `add rax,bias`，把值改坏了（自举侧把 `-8` 打成
+/// `4294967288`，是标准库意义上最糟的那种 bug：检查本身成了错值来源）。
+fn cg_wcheck_signed(code: *mut u8, c0: usize, ctx: *mut usize, wcode: usize, err: *mut bool) -> usize {
+    if (wcode != 17 and wcode != 33 and wcode != 65) {
+        return c0;
+    }
+    var sh: u8 = 32;
+    if (wcode == 17) {
+        sh = 56;
+    } else if (wcode == 33) {
+        sh = 48;
+    }
+    var c = c0;
+    * (code + c) = 0x48; // mov rcx,rax
+    * (code + (c + 1)) = 0x89;
+    * (code + (c + 2)) = 0xc1;
+    c += 3;
+    * (code + c) = 0x48; // shl rcx,64-w
+    * (code + (c + 1)) = 0xc1;
+    * (code + (c + 2)) = 0xe1;
+    * (code + (c + 3)) = sh;
+    c += 4;
+    * (code + c) = 0x48; // sar rcx,64-w
+    * (code + (c + 1)) = 0xc1;
+    * (code + (c + 2)) = 0xf9;
+    * (code + (c + 3)) = sh;
+    c += 4;
+    * (code + c) = 0x48; // cmp rcx,rax
+    * (code + (c + 1)) = 0x39;
+    * (code + (c + 2)) = 0xc1;
+    c += 3;
+    * (code + c) = 0x74; // je +38（装得下 → 跳过陷阱）
+    * (code + (c + 1)) = 0x26;
+    c += 2;
     let msg = fe_data_text((*(ctx + FE_CTX_DATA_PTR)) as *mut u8, ctx,
         "z panic: integer overflow\n", err);
     if (*err) {
