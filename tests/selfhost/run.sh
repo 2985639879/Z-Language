@@ -6344,7 +6344,7 @@ fi
 #     → **0**（嵌套结构体字面量 + 嵌套结构体字段都点名；后者顺带堵掉"`o.b` 被当标量静默接受"的假接受）。
 echo "== 66) generated-program differential testing =="
 GEN_DIR="$TMP/genadv"
-if python3 tests/selfhost/gen_selfexpr_adversarial.py -n 6 --seed 19 --out "$GEN_DIR" --check --jobs 4 >/dev/null 2>&1 \
+if python3 tests/selfhost/gen_selfexpr_adversarial.py -n 6 --seed 23 --out "$GEN_DIR" --check --jobs 4 >/dev/null 2>&1 \
     && [ -x "$TMP/zself" ]; then
     GEN_OUT=$(timeout 2400 bash tools/ccself_diff.sh --backend "$TMP/zself" --quiet "$GEN_DIR" 2>&1 || true)
     GEN_LINE=$(printf '%s\n' "$GEN_OUT" | grep -E '^ccself-diff: identical [0-9]+, differs [0-9]+, refused [0-9]+, skipped [0-9]+$' | tail -1)
@@ -6352,8 +6352,10 @@ if python3 tests/selfhost/gen_selfexpr_adversarial.py -n 6 --seed 19 --out "$GEN
     GEN_DIFFERS=$(printf '%s\n' "$GEN_LINE" | grep -oE 'differs [0-9]+' | grep -oE '[0-9]+')
     GEN_IDENT=$(printf '%s\n' "$GEN_LINE" | grep -oE 'identical [0-9]+' | grep -oE '[0-9]+')
     GEN_MAX_UNNAMED=0
-    if [ -n "$GEN_LINE" ] && [ "${GEN_DIFFERS:-x}" = "${GEN_UNNAMED:-y}" ] && [ "${GEN_UNNAMED:-99}" -le "$GEN_MAX_UNNAMED" ]; then
-        ok "generated diff: $GEN_IDENT identical, 0 silent mismatches (differs == unnamed refusals), $GEN_UNNAMED unnamed <= $GEN_MAX_UNNAMED (ratchet)"
+    # identical 也是棘轮（只许涨）：新增族之后实测 112；调小等于承认"少编了几个"。
+    GEN_MIN_IDENT=112
+    if [ -n "$GEN_LINE" ] && [ "${GEN_DIFFERS:-x}" = "${GEN_UNNAMED:-y}" ] && [ "${GEN_UNNAMED:-99}" -le "$GEN_MAX_UNNAMED" ] && [ "${GEN_IDENT:-0}" -ge "$GEN_MIN_IDENT" ]; then
+        ok "generated diff: $GEN_IDENT identical (floor $GEN_MIN_IDENT), 0 silent mismatches (differs == unnamed refusals), $GEN_UNNAMED unnamed <= $GEN_MAX_UNNAMED (ratchet)"
     else
         bad "generated diff: silent mismatch or unnamed ratchet broken (${GEN_LINE:-<no summary>} / unnamed ${GEN_UNNAMED:-?} > ${GEN_MAX_UNNAMED})"
     fi

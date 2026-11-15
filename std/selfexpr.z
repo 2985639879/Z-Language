@@ -10734,6 +10734,24 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             // 本条语句是 `return`（三种返回形态都算）：块 handler 靠这个事实确认块以 return 收尾
             * (ctx + FE_CTX_LASTK + depth) = 1;
             ce_skip_ws(src, pos);
+            // `return S { … };`（**结构体字面量直接作返回值**）：本后端不发这条路径
+            // （sret 目标槽要先按字段逐个写，字面量分支只覆盖 `let x = S { … }`）。
+            // 以前它掉到 calc 的兜底 `bad expression`（**未具名拒绝**）—— 差分测试的生成
+            // 程序（struct 族里 `fn mk(k: i32) -> S { return S { … }; }`）把它挖出来。
+            if (ce_peek(src, *pos) >= 65 and ce_peek(src, *pos) <= 122) {
+                var rp = *pos;
+                let ro = rp;
+                rp = sx_scan_ident(src, rp);
+                let rl = rp - ro;
+                ce_skip_ws(src, &mut rp);
+                if (rl > 0 and ce_peek(src, rp) == 123 and fe_ctx_find_struct(ctx, src, ro, rl)
+                    != usize_max()) {
+                    fe_diag("selfexpr", "error[E0901]: 结构体字面量直接作返回值 ", src, ro, rl,
+                        "：--cc=self 的 sret 返回要先拿到目标槽再按字段写，而结构体字面量目前只在 `let x = S { … };` / 实参位置发射；先 `let t = S { … };` 再 `return t;`");
+                    * err = true;
+                    return c;
+                }
+            }
             // `return;`（裸返回）：只在返回 void 的函数里合法 ——
             // `-> void` / `Set!void` / `!void`（FE_CTX_RETV = 1）。值恒为 0（eax = 0）；
             // 可失败函数同时把错误 tag 清零（edx = 0 = 成功），然后跳统一尾声。

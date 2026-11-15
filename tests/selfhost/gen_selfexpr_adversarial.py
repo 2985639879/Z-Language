@@ -599,6 +599,103 @@ def fam_heap(rng, i):
     return "heap", src
 
 
+def fam_kwname(rng, i):
+    """**名字里含关键字子串**的标识符（`my_struct` / `interface_count` / `classify` / `shared_v`
+    / `dyn_count` / `fnord` / `errorish` / `impl_x`）。
+    这一类曾经整份源码编译失败：`kw_at` 是纯前缀比较，`my_struct` 里的 `struct` 被当成关键字，
+    "预扫描 struct 声明"把后面的 `(x: i32)` 当结构体体解析 → `calc: bad expression`（M3-213 修）。
+    这一族是那条修复的**持续回归保护**，也顺带覆盖"关键字作为更长标识符的前缀/后缀"两种位置。
+    """
+    names = ["my_struct", "struct_count", "interface_x", "impl_y", "classify", "shared_v",
+             "dyn_count", "fnord", "errorish", "module_info", "import_wrap", "returner",
+             "whileish", "iffy", "matcher", "constable"]
+    rng.shuffle(names)
+    picked = names[:3]
+    k = rng.randint(1, 9)
+    body = []
+    for nm in picked:
+        body.append(f"fn {nm}(x: i32) -> i32 {{\n    return x + {k};\n}}\n")
+    calls = "".join(f'    p("{nm}=", {nm}({rng.randint(0, 20)}) as i64);\n' for nm in picked)
+    src = (HEAD + HELPERS + "".join(body) + "fn main() -> !void {\n" + calls + "}\n")
+    return "kwname", src
+
+
+def fam_deepexpr(rng, i):
+    """深层括号 + 混合运算符：优先级与结合性（`& | ^ << >>` 与 `+ - * / %` 的层次）。"""
+    a = rng.randint(1, 40)
+    b = rng.randint(1, 9)
+    c = rng.randint(1, 9)
+    d = rng.randint(1, 9)
+    exprs = [
+        f"(({a} + {b}) * {c} - {d})",
+        f"({a} | {b}) & ({c} ^ {d})",
+        f"(({a} << {b % 4}) >> {c % 3})",
+        f"({a} + {b} * {c} - {d} / {b})",
+        f"((({a} - {b}) * ({c} + {d})) % 97)",
+        f"({a} * ({b} + ({c} * ({d} + 1))))",
+    ]
+    body = "".join(f'    p("e{idx}=", {e} as i64);\n' for idx, e in enumerate(exprs))
+    src = HEAD + HELPERS + "fn main() -> !void {\n" + body + "}\n"
+    return "deepexpr", src
+
+
+def fam_u64ops(rng, i):
+    """**u64 高半区**的 `>> / % / <` 经形参、字段、`as` 传递（M3-210 修的静默错值的回归保护：
+    以前一律按有符号发 `sar`/`cqo; idiv`，`u64_max >> 3` 会得到 u64_max）。"""
+    v = rng.choice([18446744073709551615, 9223372036854775808, 9223372036854775809,
+                    18446744073709551000])
+    k = rng.choice([1, 3, 7, 17])
+    src = (HEAD + HELPERS +
+           "struct Big {\n    w: u64\n}\n\n"
+           "fn shr3(u: u64, n: u64) -> u64 {\n    return u >> n;\n}\n\n"
+           "fn gt0(u: u64) -> bool {\n    return u > 0;\n}\n\n"
+           "fn main() -> !void {\n"
+           f"    let a: u64 = {v};\n"
+           f'    pu("shr=", a >> {k});\n'
+           f'    pu("div=", a / {k});\n'
+           f'    pu("mod=", a % {k});\n'
+           f'    pu("viaparam=", shr3(a, {k}));\n'
+           '    pb("gt0=", gt0(a));\n'
+           f'    pb("ltself=", a < {v});\n'
+           f"    var b: Big = Big {{ w: {v} }};\n"
+           '    pb("field_gt=", b.w > 0);\n'
+           f'    pu("field_shr=", b.w >> {k});\n'
+           '    let c = a as u64;\n'
+           '    pb("cast_gt=", c > 0);\n'
+           "}\n")
+    return "u64ops", src
+
+
+def fam_errprop(rng, i):
+    """`return try f();` 链 + 载荷透传（错误通道最易错的地方）。"""
+    code = rng.randint(1, 200)
+    depth = rng.randint(2, 4)
+    body = []
+    for d in range(depth, 0, -1):
+        inner = f"try_l{d + 1}" if d < depth else "leaf"
+        body.append(
+            f"fn try_l{d}(x: i32) -> E!i32 {{\n"
+            f"    let v = {inner}(x) catch |e| {{\n        return e;\n    }};\n"
+            f"    return v + {d};\n"
+            "}\n\n")
+    body.append(
+        "fn leaf(x: i32) -> E!i32 {\n"
+        f"    if (x % 2 == 0) {{\n        return error.too_big({code});\n    }}\n"
+        "    return x;\n}\n\n")
+    src = (HEAD + "error E {\n    too_big: i32\n    empty\n}\n\n" + HELPERS +
+           "".join(body) +
+           "fn main() -> !void {\n"
+           "    let a = try_l1(7) catch |e| {\n        io.println(\"err\");\n        return;\n    };\n"
+           '    p("ok=", a as i64);\n'
+           "    let b = try_l1(8) catch |e| {\n        match e {\n"
+           '            .too_big(v) => {\n                p("payload=", v as i64);\n            }\n'
+           '            .empty => {\n                io.println("empty");\n            }\n'
+           "        }\n        return;\n    };\n"
+           '    p("unreachable=", b as i64);\n'
+           "}\n")
+    return "errprop", src
+
+
 FAMILIES = {
     "arith": fam_arith,
     "wide": fam_wide,
@@ -619,6 +716,10 @@ FAMILIES = {
     "method": fam_method,
     "mutparam": fam_mutparam,
     "heap": fam_heap,
+    "kwname": fam_kwname,
+    "deepexpr": fam_deepexpr,
+    "u64ops": fam_u64ops,
+    "errprop": fam_errprop,
 }
 
 
