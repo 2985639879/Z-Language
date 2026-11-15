@@ -17263,6 +17263,28 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 *err = true;
                 return c0;
             }
+            // **字段本身是结构体**：本后端的布局是"一字段一格"，内层字段的槽数/偏移不计入。
+            // 于是 `o.b` 会读到内层结构的**第一格**（假接受：参考实现拒绝"把结构体当标量"，
+            // 而 `o.b.v` 又定位不到）。以前 `o.b.v` 只得到 `calc: bad expression`（未具名），
+            // 差分测试的生成程序把它挖出来。这里在**使用点**点名拒绝 —— 只在声明处拒绝会把
+            // 大量"声明了嵌套结构体但只读外层字段"的合法程序一起枪毙（实测：语料里就有）。
+            let tf0 = *(ctx + FE_CTX_FLD_TO + vkind * FE_MAX_FIELDS + fi2);
+            let tf1 = *(ctx + FE_CTX_FLD_TO + vkind * FE_MAX_FIELDS + fi2) + *(ctx +
+                FE_CTX_FLD_TL + vkind * FE_MAX_FIELDS + fi2);
+            var tp = tf0;
+            while (tp < tf1 and fe_is_space_byte(src[tp])) {
+                tp += 1;
+            }
+            var tq = tf1;
+            while (tq > tp and fe_is_space_byte(src[tq - 1])) {
+                tq -= 1;
+            }
+            if (tq > tp and fe_ctx_find_struct(ctx, src, tp, tq - tp) != usize_max()) {
+                fe_diag("selfexpr", "error[E0901]: 嵌套结构体字段 ", src, foff, flen2,
+                    "：--cc=self 的结构体布局是一字段一格，字段本身是结构体时内层字段的槽数与偏移不计入 —— `o.b` 会被当标量读、`o.b.v` 定位不到；把内层结构体的字段摊平到外层，或拆成两个独立变量");
+                * err = true;
+                return c0;
+            }
             slot = slot + fi2;
             * pos = fafter;
         }
