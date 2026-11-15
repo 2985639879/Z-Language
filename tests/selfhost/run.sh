@@ -6368,9 +6368,10 @@ fi
 #     整数溢出走 `zrt_panic_overflow` → stderr `z panic: integer overflow`、**退出码 134**。
 #     `--cc=self` 的后端**没有**这些陷阱（一律按 64 位算，溢出就是绕回），所以"会在参考侧
 #     触发陷阱"的程序在自举产物里会算出**不同的值**（`u8` 的 255+1 → 参考 panic，自举打 256）。
-#     这是**已知差异**，不是静默 bug —— 语料与生成器都构造成不触发陷阱，所以两边一致。
-#     本块把这个差异**钉住**：如果哪天后端实现了陷阱，这条会失败，提醒把文档与本块一起改。
-#     （做法沿用 KNOWN_DIFF 的判据：把"当前已知的不同"写成断言，防止它悄悄扩大或悄悄消失。）
+#     现状（M3-219）：**无符号窄型已补齐**（u8/u16/u32 在存储点按声明宽度检查，陷阱与参考一致）；
+#     **有符号窄型**（i8/i16/i32）仍不同 —— 要两次比较 + 两个陷阱体，尚未实现。
+#     本块钉住"仍然不同的那一类"（i32），防止它悄悄扩大或悄悄消失：实现后本块会失败，
+#     提醒把文档与本块一起改。
 echo "== 67) known divergence: overflow traps are not implemented =="
 TRAPSRC="$TMP/trap_overflow.z"
 cat > "$TRAPSRC" <<'TRAPEOF'
@@ -6380,7 +6381,9 @@ fn f(p: u8) -> u8 {
     return p + 1;
 }
 fn main() -> !void {
-    io.print_int(f(255) as i64);
+    var b: i32 = 2147483647;
+    b = b + 1;
+    io.print_int(b as i64);
 }
 TRAPEOF
 rm -f "$TMP/trap_ref.bin" "$TMP/trap_self.bin"
@@ -6390,8 +6393,8 @@ if ./zig-out/bin/z build "$TRAPSRC" -o "$TMP/trap_ref.bin" >/dev/null 2>&1 \
     chmod +x "$TMP/trap_ref.bin" "$TMP/trap_self.bin" 2>/dev/null
     ("$TMP/trap_ref.bin" >"$TMP/trap_ref.out" 2>"$TMP/trap_ref.err"); TRAP_REF=$?
     ("$TMP/trap_self.bin" >"$TMP/trap_self.out" 2>/dev/null); TRAP_SELF=$?
-    if [ "$TRAP_REF" = "134" ] && [ "$TRAP_SELF" = "0" ] && [ "$(cat "$TMP/trap_self.out")" = "256" ]; then
-        ok "known divergence pinned: reference traps on u8 overflow (rc 134, 'z panic: integer overflow'), --cc=self computes 256 (rc 0) — traps are not implemented yet"
+    if [ "$TRAP_REF" = "134" ] && [ "$TRAP_SELF" = "0" ] && [ "$(cat "$TMP/trap_self.out")" = "2147483648" ]; then
+        ok "known divergence pinned: reference traps on SIGNED i32 overflow (rc 134), --cc=self prints 2147483648 (rc 0) — signed narrow checks are not implemented yet (unsigned u8/u16/u32 are)"
     elif [ "$TRAP_REF" = "0" ] && [ "$TRAP_SELF" = "0" ] && [ "$(cat "$TMP/trap_ref.out")" = "$(cat "$TMP/trap_self.out")" ]; then
         bad "the divergence is GONE (both agree now) — overflow traps may have been implemented: update this gate and docs/self-hosting.md"
     else
@@ -6473,6 +6476,38 @@ DZ2EOF
             fi
         else
             bad "div-by-zero trap: build failed"
+        fi
+        # **无符号窄型溢出**：M3-219 起在存储点按声明宽度检查 → 与参考一致（rc 134 + 同一句 panic + 相同 stdout）
+        OVSRC="$TMP/trap_u8ov.z"
+        cat > "$OVSRC" <<'OVEOF'
+module main;
+import std.io;
+fn main() -> !void {
+    var s: u8 = 0;
+    s = s + 250;
+    io.print_int(s as i64);
+    io.newline();
+    s = s + 10;
+    io.print_int(s as i64);
+    io.newline();
+}
+OVEOF
+        rm -f "$TMP/ov_ref.bin" "$TMP/ov_self.bin"
+        if ./zig-out/bin/z build "$OVSRC" -o "$TMP/ov_ref.bin" >/dev/null 2>&1 \
+            && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$OVSRC" -o "$TMP/ov_self.bin" >/dev/null 2>&1; then
+            chmod +x "$TMP/ov_ref.bin" "$TMP/ov_self.bin" 2>/dev/null
+            ("$TMP/ov_ref.bin" >"$TMP/ov_ref.out" 2>"$TMP/ov_ref.err"); OV_REF=$?
+            ("$TMP/ov_self.bin" >"$TMP/ov_self.out" 2>"$TMP/ov_self.err"); OV_SELF=$?
+            if [ "$OV_REF" = "134" ] && [ "$OV_SELF" = "134" ] \
+                && cmp -s "$TMP/ov_ref.out" "$TMP/ov_self.out" \
+                && grep -q "integer overflow" "$TMP/ov_ref.err" \
+                && grep -q "integer overflow" "$TMP/ov_self.err"; then
+                ok "traps agree: u8 overflow (rc 134 both, identical stdout, same panic text)"
+            else
+                bad "u8 overflow trap mismatch (ref rc=$OV_REF self rc=$OV_SELF self_out='$(cat "$TMP/ov_self.out" | tr '\n' ' ')' self_err='$(head -1 "$TMP/ov_self.err")')"
+            fi
+        else
+            bad "u8 overflow trap: build failed"
         fi
     else
         bad "trap gate: build failed"

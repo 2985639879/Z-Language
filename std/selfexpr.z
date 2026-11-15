@@ -3259,8 +3259,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_FN_S != FE_CTX_RETS + 1 or FE_CTX_K_OFF != FE_CTX_FN_S + FE_MAX_FNS or FE_CTX_K_LEN
         != FE_CTX_K_OFF + FE_MAX_CONSTS or FE_CTX_K_K != FE_CTX_K_LEN + FE_MAX_CONSTS or FE_CTX_K_V
         != FE_CTX_K_K + FE_MAX_CONSTS or FE_CTX_K_AB != FE_CTX_K_V + FE_MAX_CONSTS or FE_CTX_K_AL !=
-        FE_CTX_K_AB + FE_MAX_CONSTS or FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SIZE
-        != FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR) {
+        FE_CTX_K_AB + FE_MAX_CONSTS or FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SW !=
+        FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR or FE_CTX_SIZE != FE_CTX_SW + FE_MAX_SYMS) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -3288,8 +3288,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_K_OFF != FE_CTX_FN_S + FE_MAX_FNS or FE_CTX_K_LEN != FE_CTX_K_OFF + FE_MAX_CONSTS or
         FE_CTX_K_K != FE_CTX_K_LEN + FE_MAX_CONSTS or FE_CTX_K_V != FE_CTX_K_K + FE_MAX_CONSTS or
         FE_CTX_K_AB != FE_CTX_K_V + FE_MAX_CONSTS or FE_CTX_K_AL != FE_CTX_K_AB + FE_MAX_CONSTS or
-        FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SIZE != FE_CTX_K_ELEM + FE_MAX_CONSTS
-        * CT_MAX_ARR) {
+        FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SW != FE_CTX_K_ELEM + FE_MAX_CONSTS *
+        CT_MAX_ARR or FE_CTX_SIZE != FE_CTX_SW + FE_MAX_SYMS) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -3816,6 +3816,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         var uw: usize = 0;
         while (uw < FE_MAX_SYMS) {
             *(ctx + FE_CTX_U64W + uw) = 0;
+            // `FE_CTX_SW`（声明宽度码）同理每函数清零：符号下标每函数从 0 重编号，
+            // 不清就会把上一个函数的宽度继承到本函数的同下标符号上（→ 发错范围检查）。
+            * (ctx + FE_CTX_SW + uw) = 0;
             uw += 1;
         }
         if (kw_at(src, pos, "->") or ce_peek(src, pos) == 45) {
@@ -5050,7 +5053,15 @@ const FE_CTX_K_AB: usize = 925;
 const FE_CTX_K_AL: usize = 941;
 /// [FE_MAX_CONSTS*CT_MAX_ARR] 数组常量的元素（i64 位模式，一元素一槽）。
 const FE_CTX_K_ELEM: usize = 957;
-const FE_CTX_SIZE: usize = 1213;
+/// 每个符号的**声明宽度码**（`fe_ty_code`：(宽 << 1) | 符号位；0 = 未知/非整型）。
+///
+/// 存在的唯一理由：参考实现按**声明宽度**做 checked 算术（`zrt_add_u8` … 溢出 →
+/// `z panic: integer overflow`、退出码 134），而本后端的值一律 64 位 —— 没有这张表就永远
+/// 发不出"按宽度的范围检查"（M3-216 起记录的差异，M3-217 只补了除零/移位）。
+/// 只在**符号登记处**写（`let/var` 标注、形参、返回类型），并**每函数清零**
+/// （跨函数复用定宽表踩过坑：VKIND/ARR 都因此加过复位）。
+const FE_CTX_SW: usize = 1213;
+const FE_CTX_SIZE: usize = 1213 + FE_MAX_SYMS;
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
 const FE_MAX_DEFERS: usize = 4;
 /// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
@@ -5332,8 +5343,40 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [1213]usize {
-    return [1213]usize{
+fn fe_ctx_zero() -> [1245]usize {
+    return [1245]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -15081,6 +15124,26 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * err = true;
             return c;
         }
+        // **窄无符号范围检查**（规范 §13.4）：值还在 rax里、尚未写回 —— 声明宽度是
+        // 窄无符号（u8/u16/u32）时按宽度判越界并陷阱（与参考的 `zrt_add_u8` 等同一可观察行为：
+        // stderr 一行 + 退出码 134）。宽度来源：本次声明的标注（`let x: u8 = …`）优先，
+        // 赋值语句用符号登记时记下的宽度（FE_CTX_SW）。
+        if (not opt_ann) {
+            var wcode: usize = 0;
+            if (is_let and ann_e > ann_o) {
+                wcode = fe_annot_ty_code(src, ann_o, ann_e);
+            } else if (sym != usize_max()) {
+                wcode = *(ctx + FE_CTX_SW + sym);
+            }
+            c = cg_wcheck_unsigned(code, c, ctx, wcode, err);
+            if (*err) {
+                return c;
+            }
+            // 登记（赋值语句沿用既有宽度，这里只在声明处写；非整型写 0 = 不检查）
+            if (is_let and sym != usize_max()) {
+                *(ctx + FE_CTX_SW + sym) = wcode;
+            }
+        }
         if (opt_ann) {
             // 提升：payload ← rax，tag ← 1（some）
             let b_opt = *(ctx + FE_CTX_VBASE + sym);
@@ -15622,6 +15685,52 @@ fn fe_data_text(data: *mut u8, ctx: *mut usize, msg: str, err: *mut bool) -> usi
     return dstart;
 }
 
+/// **无符号窄整型**的范围检查（存储点）：参考实现对每个宽度做 checked 算术
+/// （溢出 → `z panic: integer overflow`、退出码 134）；本后端的值是 64 位，
+/// 所以在"值写回符号"这一处按**声明宽度**检查装不装得下。
+///
+/// 只做无符号（u8=16 / u16=32 / u32=64 的宽度码）：一次比较就够。有符号窄型要两次比较
+/// + 两个陷阱体（代码量翻倍），留待下一轮；宽度未知（0）或非窄型不动作。
+fn cg_wcheck_unsigned(code: *mut u8, c0: usize, ctx: *mut usize, wcode: usize, err: *mut bool) -> usize {
+    if (wcode != 16 and wcode != 32 and wcode != 64) {
+        return c0;
+    }
+    var c = c0;
+    if (wcode == 64) {
+        // u32：值必须落在这 32 位内 → `mov rcx,rax; shr rcx,32; jz ok`
+        *(code + c) = 0x48; // mov rcx,rax
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xc1;
+        c += 3;
+        * (code + c) = 0x48; // shr rcx,32
+        * (code + (c + 1)) = 0xc1;
+        * (code + (c + 2)) = 0xe9;
+        * (code + (c + 3)) = 0x20;
+        c += 4;
+        * (code + c) = 0x74; // jz +38（装得下 → 跳过陷阱）
+        * (code + (c + 1)) = 0x26;
+        c += 2;
+    } else {
+        var limit: u32 = 65536;
+        if (wcode == 16) {
+            limit = 256;
+        }
+        * (code + c) = 0x48; // cmp rax, limit
+        * (code + (c + 1)) = 0x3d;
+        put32le(code, c + 2, limit);
+        c += 6;
+        * (code + c) = 0x72; // jb +38（无符号小于上限 → 跳过陷阱）
+        * (code + (c + 1)) = 0x26;
+        c += 2;
+    }
+    let msg = fe_data_text((*(ctx + FE_CTX_DATA_PTR)) as *mut u8, ctx,
+        "z panic: integer overflow\n", err);
+    if (*err) {
+        return c;
+    }
+    return cg_panic_seq(code, c, ctx, msg, 26, err);
+}
+
 fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
@@ -15729,6 +15838,30 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
 /// i64=129/u64=128、isize=129/usize=128。0 = **不是**后端支持的整数类型（含 `f32`/`f64`
 /// 等浮点类型）——调用方据此显式拒绝：浮点要求 IEEE 转换语义，本后端一个都没有，
 /// 绝不"按整数截断"糊过去。
+/// 类型标注 span（`: T`，由 `fe_skip_type_annot` 给出）→ **宽度码**（`fe_ty_code`）。
+/// 先跳 `:` 与空白、再去掉尾部空白 —— `fe_ty_code` 要求精确的标识符长度。
+fn fe_annot_ty_code(src: str, from: usize, to: usize) -> usize {
+    var p = from;
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    if (p >= to or src[p] != 58) {
+        return 0;
+    }
+    p += 1;
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    var e = to;
+    while (e > p and fe_is_space_byte(src[e - 1])) {
+        e -= 1;
+    }
+    if (e <= p) {
+        return 0;
+    }
+    return fe_ty_code(src, p, e - p);
+}
+
 fn fe_ty_code(src: str, off: usize, len: usize) -> usize {
     if (fe_ident_is(src, off, len, "i8")) {
         return 17;
