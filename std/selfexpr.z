@@ -16072,19 +16072,63 @@ fn fe_operand_wcode(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: *m
         }
         return *(ctx + FE_CTX_SW + sym);
     }
-    // `X as T`：只看"最后一个 as 之后"的类型名
+    // `x.f`（结构体字段读）：字段的类型文本就在 FE_CTX_FLD_TO/FLD_TL 里，
+    // 所以 `o.n + 1`（n 是 i32 字段）也能按 i32 判溢出。
     var r = q;
     while (r < e and fe_is_space_byte(src[r])) {
         r += 1;
     }
-    if (r + 2 <= e and src[r] == 97 and src[r + 1] == 115) {
-        r += 2;
-        while (r < e and fe_is_space_byte(src[r])) {
-            r += 1;
+    if (r < e and src[r] == 46) {
+        let fstart = r + 1;
+        let fend = sx_scan_ident(src, fstart);
+        if (fend > fstart and fend == e) {
+            let sym2 = fe_sym_find(so, sl, ns, src, p, q - p);
+            if (sym2 == usize_max()) {
+                return 0;
+            }
+            let vk2 = *(ctx + FE_CTX_VKIND + sym2);
+            if (vk2 >= FE_MAX_STRUCTS) {
+                return 0; // 不是结构体（标量/切片/枚举值/str）
+            }
+            let fi2 = fe_ctx_find_field(ctx, vk2, src, fstart, fend - fstart);
+            if (fi2 == usize_max()) {
+                return 0;
+            }
+            let tyo2 = *(ctx + FE_CTX_FLD_TO + vk2 * FE_MAX_FIELDS + fi2);
+            let tyl2 = *(ctx + FE_CTX_FLD_TL + vk2 * FE_MAX_FIELDS + fi2);
+            if (tyl2 == 0) {
+                return 0;
+            }
+            // 字段的类型片段两端都带空白（见 FLD_TO/FLD_TL 的说明）→ 必须 trim，
+            // 否则 `fe_ty_code` 的"整个标识符"判据不成立，宽度恒为 0（这坑踩过一次）。
+            var fto = tyo2;
+            var fte = tyo2 + tyl2;
+            while (fto < fte and fe_is_space_byte(src[fto])) {
+                fto += 1;
+            }
+            while (fte > fto and fe_is_space_byte(src[fte - 1])) {
+                fte -= 1;
+            }
+            if (fte <= fto) {
+                return 0;
+            }
+            return fe_ty_code(src, fto, fte - fto);
         }
-        let t2 = sx_scan_ident(src, r);
-        if (t2 > r and t2 == e) {
-            return fe_ty_code(src, r, t2 - r);
+        return 0;
+    }
+    // `X as T`：只看"最后一个 as 之后"的类型名
+    var r2 = q;
+    while (r2 < e and fe_is_space_byte(src[r2])) {
+        r2 += 1;
+    }
+    if (r2 + 2 <= e and src[r2] == 97 and src[r2 + 1] == 115) {
+        var r3 = r2 + 2;
+        while (r3 < e and fe_is_space_byte(src[r3])) {
+            r3 += 1;
+        }
+        let t2 = sx_scan_ident(src, r3);
+        if (t2 > r3 and t2 == e) {
+            return fe_ty_code(src, r3, t2 - r3);
         }
     }
     return 0;

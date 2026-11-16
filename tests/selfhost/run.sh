@@ -6772,6 +6772,43 @@ else
     bad "optional payload width: backend missing"
 fi
 
+# 73) **结构体字段的宽度**：字段的类型文本本来就在 `FE_CTX_FLD_TO/FLD_TL` 里，所以
+#     `p.x + p.y`（两个 i32 字段）也能按 i32 判溢出。**踩过的坑**：字段类型片段两端带空白，
+#     不 trim 的话 `fe_ty_code` 的"整个标识符"判据不成立、宽度恒为 0（检查静默不生效）。
+echo "== 73) struct field types feed the overflow checks =="
+if [ -x "$TMP/zself" ]; then
+    FLDSRC="$TMP/trap_field.z"
+    cat > "$FLDSRC" <<'FLDEOF'
+module main;
+import std.io;
+struct Pair {
+    x: i32
+    y: i32
+}
+fn main() -> !void {
+    let p = Pair { x: 2147483647, y: 1 };
+    io.print_int((p.x + p.y) as i64);
+    io.newline();
+}
+FLDEOF
+    rm -f "$TMP/fld_ref.bin" "$TMP/fld_self.bin"
+    if ./zig-out/bin/z build "$FLDSRC" -o "$TMP/fld_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FLDSRC" -o "$TMP/fld_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/fld_ref.bin" "$TMP/fld_self.bin" 2>/dev/null
+        ("$TMP/fld_ref.bin" >"$TMP/fld_ref.out" 2>/dev/null); FLD_REF=$?
+        ("$TMP/fld_self.bin" >"$TMP/fld_self.out" 2>/dev/null); FLD_SELF=$?
+        if [ "$FLD_REF" = "134" ] && [ "$FLD_SELF" = "134" ] && cmp -s "$TMP/fld_ref.out" "$TMP/fld_self.out"; then
+            ok "struct field width (i32): p.x + p.y overflow -> rc 134 both"
+        else
+            bad "struct field width mismatch (ref rc=$FLD_REF self rc=$FLD_SELF self_out='$(cat "$TMP/fld_self.out" | tr '\n' ' ')')"
+        fi
+    else
+        bad "struct field width: build failed"
+    fi
+else
+    bad "struct field width: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
