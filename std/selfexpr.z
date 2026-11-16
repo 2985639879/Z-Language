@@ -3260,7 +3260,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         != FE_CTX_K_OFF + FE_MAX_CONSTS or FE_CTX_K_K != FE_CTX_K_LEN + FE_MAX_CONSTS or FE_CTX_K_V
         != FE_CTX_K_K + FE_MAX_CONSTS or FE_CTX_K_AB != FE_CTX_K_V + FE_MAX_CONSTS or FE_CTX_K_AL !=
         FE_CTX_K_AB + FE_MAX_CONSTS or FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SW !=
-        FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR or FE_CTX_SIZE != FE_CTX_OVF_SITES + FE_MAX_OVF) {
+        FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR or FE_CTX_ETO != FE_CTX_OVF_SITES + FE_MAX_OVF or
+        FE_CTX_ETL != FE_CTX_ETO + FE_MAX_SYMS or FE_CTX_SIZE != FE_CTX_ETL + FE_MAX_SYMS) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -3289,7 +3290,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_K_K != FE_CTX_K_LEN + FE_MAX_CONSTS or FE_CTX_K_V != FE_CTX_K_K + FE_MAX_CONSTS or
         FE_CTX_K_AB != FE_CTX_K_V + FE_MAX_CONSTS or FE_CTX_K_AL != FE_CTX_K_AB + FE_MAX_CONSTS or
         FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SW != FE_CTX_K_ELEM + FE_MAX_CONSTS *
-        CT_MAX_ARR or FE_CTX_SIZE != FE_CTX_OVF_SITES + FE_MAX_OVF) {
+        CT_MAX_ARR or FE_CTX_ETO != FE_CTX_OVF_SITES + FE_MAX_OVF or FE_CTX_ETL != FE_CTX_ETO +
+        FE_MAX_SYMS or FE_CTX_SIZE != FE_CTX_ETL + FE_MAX_SYMS) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -4110,6 +4112,13 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             }
             if (ty_e > ty_p) {
                 *(ctx + FE_CTX_SW + pidx) = fe_ty_code(src, ty_p, ty_e - ty_p);
+                // 切片/数组形参的元素类型片段：`fn sum(xs: []i32)` 里的 `for x in xs`
+                var eto_p: usize = 0;
+                var etl_p: usize = 0;
+                if (fe_elem_ty_span(src, ty_p, ty_e, &mut eto_p, &mut etl_p)) {
+                    *(ctx + FE_CTX_ETO + pidx) = eto_p;
+                    * (ctx + FE_CTX_ETL + pidx) = etl_p;
+                }
             }
             let base = *(ctx + FE_CTX_SLOT);
             // 实参寄存器上限：第 FE_MAX_ARGS 个及以后**显式拒绝**。r8 是"可失败结构体返回"的
@@ -5106,7 +5115,14 @@ const FE_MAX_OVF: usize = 48;
 /// 布局自检（运行期断言）保证。
 const FE_CTX_OVF_N: usize = 1245;
 const FE_CTX_OVF_SITES: usize = 1246;
-const FE_CTX_SIZE: usize = 1294;
+/// 每个符号的**元素类型文本**（偏移/长度）：`let xs: [3]i32` / `[]i32` 形参里的 `i32`。
+///
+/// 为什么单开一张表：`for x in xs` 的循环变量宽度就是这个元素类型的宽度，而本后端原先
+/// 只记了数组长度（`FE_CTX_ARR`）、u8 切片标记（`FE_CTX_U8SL`）、结构体元素下标
+/// （`FE_CTX_ELEM`），**没有任何地方写着"元素是 i32"** —— 于是 `x + 1` 的窄型溢出漏检。
+const FE_CTX_ETO: usize = 1294;
+const FE_CTX_ETL: usize = 1326;
+const FE_CTX_SIZE: usize = 1358;
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
 const FE_MAX_DEFERS: usize = 4;
 /// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
@@ -5388,8 +5404,72 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [1294]usize {
-    return [1294]usize{
+fn fe_ctx_zero() -> [1358]usize {
+    return [1358]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -7410,6 +7490,93 @@ fn fe_annot_opt_wcode(src: str, from: usize, to: usize) -> usize {
         return 0;
     }
     return fe_ty_code(src, p, e - p);
+}
+
+/// 从 `[N]T` / `[]T` 的类型文本里取出**元素类型片段**（`T`）。
+/// 不认识（不是数组/切片、括号没闭合、元素类型为空）返回 false —— 不猜。
+/// 用途：`for x in xs` 的循环变量宽度 = 元素类型的宽度。
+/// 数组**字面量** `[N]T{ … }` / `[_]T{ … }` 的元素类型片段：`[` `]` 之后的那个标识符，
+/// 且其后（跳过空白）必须是 `{`。用于**没有类型标注**的 `let xs = [5]i32{…}`。
+fn fe_arrlit_elem_span(src: str, from: usize, to: usize, eo: *mut usize, el: *mut usize) -> bool {
+    var p = from;
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    if (p >= to or src[p] != 91) {
+        return false;
+    }
+    var depth: usize = 0;
+    var q = p;
+    while (q < to) {
+        if (src[q] == 91) {
+            depth += 1;
+        } else if (src[q] == 93) {
+            depth -= 1;
+            if (depth == 0) {
+                break;
+            }
+        }
+        q += 1;
+    }
+    if (q >= to) {
+        return false;
+    }
+    var r = q + 1;
+    while (r < to and fe_is_space_byte(src[r])) {
+        r += 1;
+    }
+    let tstart = r;
+    let tend = sx_scan_ident(src, r);
+    if (tend == tstart) {
+        return false;
+    }
+    var u = tend;
+    while (u < to and fe_is_space_byte(src[u])) {
+        u += 1;
+    }
+    if (u >= to or src[u] != 123) {
+        return false; // 后面不是 `{` → 不是数组字面量（可能是类型标注里的 `[N]T`）
+    }
+    * eo = tstart;
+    * el = tend - tstart;
+    return true;
+}
+
+fn fe_elem_ty_span(src: str, from: usize, to: usize, eo: *mut usize, el: *mut usize) -> bool {
+    var p = from;
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    if (p >= to or src[p] != 91) {
+        return false; // 首字符不是 `[`
+    }
+    var depth: usize = 0;
+    var q = p;
+    while (q < to) {
+        if (src[q] == 91) {
+            depth += 1;
+        } else if (src[q] == 93) {
+            depth -= 1;
+            if (depth == 0) {
+                break;
+            }
+        }
+        q += 1;
+    }
+    if (q >= to) {
+        return false; // `]` 没闭合
+    }
+    let e2 = q + 1;
+    var ee = to;
+    while (ee > e2 and fe_is_space_byte(src[ee - 1])) {
+        ee -= 1;
+    }
+    if (ee <= e2) {
+        return false;
+    }
+    * eo = e2;
+    * el = ee - e2;
+    return true;
 }
 
 fn fe_annot_is_opt(src: str, from: usize, to: usize, wide: *mut bool) -> bool {
@@ -12192,6 +12359,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * (ctx + FE_CTX_VKIND + nidx6) = evk6;
             * (ctx + FE_CTX_VBASE + nidx6) = elem6;
             * (ctx + FE_CTX_ARR + nidx6) = 0;
+            // **循环变量的宽度 = 元素类型的宽度**（`for x in xs`，xs 是 `[]i32` → x 是 i32）：
+            // 元素类型片段存在 ETO/ETL 里（由 `let` 标注 / 形参登记）。取不到就不登记（不猜）。
+            if (asym6 != usize_max() and *(ctx + FE_CTX_ETL + asym6) > 0) {
+                let eo6 = *(ctx + FE_CTX_ETO + asym6);
+                let el6b = *(ctx + FE_CTX_ETL + asym6);
+                * (ctx + FE_CTX_SW + nidx6) = fe_ty_code(src, eo6, el6b);
+            }
             * ns += 1;
             * pos += 1; // `{`
             // 索引 = 0
@@ -13294,6 +13468,14 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             * (ctx + FE_CTX_VKIND + idx4) = usize_max();
                             * (ctx + FE_CTX_VBASE + idx4) = base4;
                             * (ctx + FE_CTX_ARR + idx4) = n4;
+                            // **元素类型片段**（`[N]T` 里的 `T`，上面已经扫出来了）：`for x in xs`
+                            // 的循环变量宽度靠它。数组字面量走的是这个**早于通用绑定块**的分支，
+                            // 所以登记必须放在这里 —— 放在通用块里永远不会执行（踩过一次）。
+                            if (tel4 > 0) {
+                                *(ctx + FE_CTX_ETO + idx4) = teo4;
+                                * (ctx + FE_CTX_ETL + idx4) = tel4;
+                                * (ctx + FE_CTX_SW + idx4) = 0; // 数组本身不是整型标量
+                            }
                             * ns += 1;
                             var k4: usize = 0;
                             while (not *err) {
@@ -15246,6 +15428,14 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             if (opt_ann) {
                 *(ctx + FE_CTX_SW + sym) = fe_annot_opt_wcode(src, ann_o, ann_e);
             }
+            // 数组/切片的**元素类型片段**（`[3]i32` / `[]i32` 里的 `i32`）：`for x in xs`
+            // 的循环变量宽度靠它（原来没有任何地方记"元素是 i32"）。
+            var eto: usize = 0;
+            var etl: usize = 0;
+            if (fe_elem_ty_span(src, ann_o, ann_e, &mut eto, &mut etl)) {
+                *(ctx + FE_CTX_ETO + sym) = eto;
+                * (ctx + FE_CTX_ETL + sym) = etl;
+            }
             * ns += 1;
         } else if (opt_ann and *(ctx + FE_CTX_VKIND + sym) != FE_VK_OPTL) {
             // `x: ?T = …` 但 x 已存在且不是可空值：类型不一致（参考实现 E0202 的领域）→ 显式拒绝
@@ -15281,6 +15471,16 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             // 登记（赋值语句沿用既有宽度，这里只在声明处写；非整型写 0 = 不检查）
             if (is_let and sym != usize_max()) {
                 *(ctx + FE_CTX_SW + sym) = wcode;
+                // **没有类型标注**的数组字面量（`let xs = [5]i32{…}`）：元素类型内联在字面量里，
+                // 登记它的片段，`for x in xs` 的循环变量才有宽度。
+                if (ann_e <= ann_o) {
+                    var eo3: usize = 0;
+                    var el3: usize = 0;
+                    if (fe_arrlit_elem_span(src, wstart, *pos, &mut eo3, &mut el3)) {
+                        *(ctx + FE_CTX_ETO + sym) = eo3;
+                        * (ctx + FE_CTX_ETL + sym) = el3;
+                    }
+                }
             }
         }
         if (opt_ann) {

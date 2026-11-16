@@ -6809,6 +6809,42 @@ else
     bad "struct field width: backend missing"
 fi
 
+# 74) **`for` 循环变量的宽度**：`for x in xs`（`xs` 是 `[N]i32` 或 `[]i32`）里的 `x` 宽度 =
+#     元素类型宽度。元素类型片段由 `let` 标注 / 形参 / 数组字面量三处登记进 `FE_CTX_ETO/ETL`。
+#     **踩过的坑**：数组字面量走的是**早于通用绑定块**的分支，登记写在通用块里就永远不执行
+#     （表现为"宽度恒为 0、检查静默不生效"）—— 所以本门禁断言运行行为而不是"有没有加代码"。
+echo "== 74) for-loop variables inherit the element width =="
+if [ -x "$TMP/zself" ]; then
+    FORSRC="$TMP/trap_forvar.z"
+    cat > "$FORSRC" <<'FOREOF'
+module main;
+import std.io;
+fn main() -> !void {
+    let xs = [3]i32{10, 20, 30};
+    for x in xs {
+        io.print_int((x + 2147483647) as i64);
+        io.newline();
+    }
+}
+FOREOF
+    rm -f "$TMP/for_ref.bin" "$TMP/for_self.bin"
+    if ./zig-out/bin/z build "$FORSRC" -o "$TMP/for_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FORSRC" -o "$TMP/for_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/for_ref.bin" "$TMP/for_self.bin" 2>/dev/null
+        ("$TMP/for_ref.bin" >"$TMP/for_ref.out" 2>/dev/null); FOR_REF=$?
+        ("$TMP/for_self.bin" >"$TMP/for_self.out" 2>/dev/null); FOR_SELF=$?
+        if [ "$FOR_REF" = "134" ] && [ "$FOR_SELF" = "134" ] && cmp -s "$TMP/for_ref.out" "$TMP/for_self.out"; then
+            ok "for-loop variable width (i32 elements): x + 2147483647 traps -> rc 134 both"
+        else
+            bad "for-loop variable width mismatch (ref rc=$FOR_REF self rc=$FOR_SELF self_out='$(cat "$TMP/for_self.out" | tr '\n' ' ')')"
+        fi
+    else
+        bad "for-loop variable width: build failed"
+    fi
+else
+    bad "for-loop variable width: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
