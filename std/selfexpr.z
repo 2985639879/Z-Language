@@ -12408,7 +12408,15 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             if (asym6 != usize_max() and *(ctx + FE_CTX_ETL + asym6) > 0) {
                 let eo6 = *(ctx + FE_CTX_ETO + asym6);
                 let el6b = *(ctx + FE_CTX_ETL + asym6);
-                * (ctx + FE_CTX_SW + nidx6) = fe_ty_code(src, eo6, el6b);
+                let wc6 = fe_ty_code(src, eo6, el6b);
+                * (ctx + FE_CTX_SW + nidx6) = wc6;
+                // 元素是**无符号 64 位**（u64/usize）→ 循环变量也打宽值标记：
+                // 比较用无符号 setcc、加法的"溢出"是**进位**（`jc`）而非有符号 OF。
+                // 漏了这一条，`for x in [1]u64{18446744073709551615}` 的 `x + 1` 就不会陷阱
+                // （`jo` 对 u64 永远不成立）—— 矩阵里的 `m_elem_u64_ov` 正是这一格。
+                if (wc6 == 128) {
+                    *(ctx + FE_CTX_U64W + nidx6) = 1;
+                }
             }
             * ns += 1;
             * pos += 1; // `{`
@@ -16019,11 +16027,15 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
         }
         if (ch == 43) {
             left = cg_b3(code, left, 0x48, 0x01, 0xc8); // add rax,rcx
-            left = cg_mid_wcheck(code, left, ctx, mwc, err);
+            // **`jo`/`jc` 必须紧跟算术指令**：它们读的是 `add` 留下的标志位，而
+            // `cg_mid_wcheck` 里的 `cmp` 会**改掉 CF** —— 顺序颠倒时 `jc` 读到的是
+            // `cmp rax,256` 的进位，`u8 245+5`（=250，完全合法）被**假陷阱**。
+            // 这是本项目第三次"检查之间互相踩标志位"，顺序纪律写在这里。
+            left = cg_ovf_jno(code, left, ctx, awide, err);
             if (*err) {
                 return left;
             }
-            left = cg_ovf_jno(code, left, ctx, awide, err);
+            left = cg_mid_wcheck(code, left, ctx, mwc, err);
             if (*err) {
                 return left;
             }

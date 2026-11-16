@@ -6905,6 +6905,26 @@ else
     bad "return-width gate: backend missing"
 fi
 
+# 76) **§13.4 溢出检查的回归矩阵**（机器化，不靠手写）：`tests/selfhost/overflow_matrix.py`
+#     按「9 个位置 × 8 个宽度/符号性 × (溢出 / 范围内)」造 130 个程序，两侧各跑一遍，
+#     只比**可观察行为**：
+#       * 溢出格：两侧都必须 rc=134；
+#       * 范围内格：两侧都必须 rc=0 且 stdout **逐字节相同**。
+#     这条门禁存在的理由：本后端的"声明宽度"是**位置敏感**的证据（let 标注 / 形参 / 字段 /
+#     循环变量 / 返回值 / 中间表达式各走不同路径），手写门禁漏过三次（"加了检查但检查不执行"），
+#     矩阵把它变成一句话就能复跑的判据。
+echo "== 76) overflow regression matrix: 9 positions x 8 widths x overflow/in-range =="
+if [ -x "$TMP/zself" ]; then
+    if OVFM_OUT=$(python3 tests/selfhost/overflow_matrix.py --backend "$TMP/zself" \
+        --z ./zig-out/bin/z --out "$TMP/ovfmat" 2>&1); then
+        ok "overflow matrix: $(printf '%s\n' "$OVFM_OUT" | grep -E '^overflow-matrix: [0-9]+/' | tail -1 | sed 's/^overflow-matrix: //')"
+    else
+        bad "overflow matrix: $(printf '%s\n' "$OVFM_OUT" | grep -E '^overflow-matrix:' | tr '\n' ' ')"
+    fi
+else
+    bad "overflow matrix: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
