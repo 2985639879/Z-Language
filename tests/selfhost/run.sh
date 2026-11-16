@@ -6845,6 +6845,66 @@ else
     bad "for-loop variable width: backend missing"
 fi
 
+# 75) **跨函数的窄型返回值**：`fn big() -> i32 { … }` 之后 `big() + 100` 要按 i32 判溢出。
+#     返回宽度登记在 `FE_CTX_FN_W`（每个函数一格）。**同时**钉住反方向的假陷阱：
+#     `fn wid() -> u64` 的 `wid() + 4294967295` 在参考里是**合法**的 9223372041149743102，
+#     而 `jo` 判的是**有符号 OF** —— 不认"调用返回无符号"就会在这里假陷阱（本轮踩过）。
+echo "== 75) narrow return values crossing a function boundary =="
+if [ -x "$TMP/zself" ]; then
+    RWSRC="$TMP/trap_retw.z"
+    cat > "$RWSRC" <<'RWEOF'
+module main;
+import std.io;
+fn big() -> i32 {
+    return 2147483647;
+}
+fn main() -> !void {
+    io.print_int((big() + 100) as i64);
+    io.newline();
+}
+RWEOF
+    RWOK="$TMP/trap_retok.z"
+    cat > "$RWOK" <<'RWOKEOF'
+module main;
+import std.io;
+fn small() -> i32 {
+    return 5;
+}
+fn wid() -> u64 {
+    return 9223372036854775807;
+}
+fn main() -> !void {
+    io.print_int((small() + 5) as i64);
+    io.newline();
+    io.print_uint(wid() + 4294967295);
+    io.newline();
+}
+RWOKEOF
+    for pair in "ov:$RWSRC" "ok:$RWOK"; do
+        tag=${pair%%:*}; srcf=${pair#*:}
+        rm -f "$TMP/rw_ref.bin" "$TMP/rw_self.bin"
+        if ./zig-out/bin/z build "$srcf" -o "$TMP/rw_ref.bin" >/dev/null 2>&1 \
+            && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$srcf" -o "$TMP/rw_self.bin" >/dev/null 2>&1; then
+            chmod +x "$TMP/rw_ref.bin" "$TMP/rw_self.bin" 2>/dev/null
+            ("$TMP/rw_ref.bin" >"$TMP/rw_ref.out" 2>/dev/null); RW_REF=$?
+            ("$TMP/rw_self.bin" >"$TMP/rw_self.out" 2>/dev/null); RW_SELF=$?
+            if [ "$RW_REF" = "$RW_SELF" ] && cmp -s "$TMP/rw_ref.out" "$TMP/rw_self.out"; then
+                if [ "$tag" = "ov" ]; then
+                    ok "narrow return width (i32): big() + 100 traps -> rc 134 both"
+                else
+                    ok "u64 return does NOT false-trap: small()+5 and wid()+4294967295 exact ($(cat "$TMP/rw_self.out" | tr '\n' ' '))"
+                fi
+            else
+                bad "return-width gate ($tag) mismatch: ref rc=$RW_REF self rc=$RW_SELF self_out='$(cat "$TMP/rw_self.out" | tr '\n' ' ')'"
+            fi
+        else
+            bad "return-width gate ($tag): build failed"
+        fi
+    done
+else
+    bad "return-width gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

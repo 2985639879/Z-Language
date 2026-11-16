@@ -3261,7 +3261,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         != FE_CTX_K_K + FE_MAX_CONSTS or FE_CTX_K_AB != FE_CTX_K_V + FE_MAX_CONSTS or FE_CTX_K_AL !=
         FE_CTX_K_AB + FE_MAX_CONSTS or FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SW !=
         FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR or FE_CTX_ETO != FE_CTX_OVF_SITES + FE_MAX_OVF or
-        FE_CTX_ETL != FE_CTX_ETO + FE_MAX_SYMS or FE_CTX_SIZE != FE_CTX_ETL + FE_MAX_SYMS) {
+        FE_CTX_ETL != FE_CTX_ETO + FE_MAX_SYMS or FE_CTX_FN_W != FE_CTX_ETL + FE_MAX_SYMS or
+        FE_CTX_SIZE != FE_CTX_FN_W + FE_MAX_FNS) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -3291,7 +3292,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_K_AB != FE_CTX_K_V + FE_MAX_CONSTS or FE_CTX_K_AL != FE_CTX_K_AB + FE_MAX_CONSTS or
         FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SW != FE_CTX_K_ELEM + FE_MAX_CONSTS *
         CT_MAX_ARR or FE_CTX_ETO != FE_CTX_OVF_SITES + FE_MAX_OVF or FE_CTX_ETL != FE_CTX_ETO +
-        FE_MAX_SYMS or FE_CTX_SIZE != FE_CTX_ETL + FE_MAX_SYMS) {
+        FE_MAX_SYMS or FE_CTX_FN_W != FE_CTX_ETL + FE_MAX_SYMS or FE_CTX_SIZE != FE_CTX_FN_W +
+        FE_MAX_FNS) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -3792,6 +3794,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         var ret_ty: usize = usize_max();
         var fn_fall = false;
         var ret_void = false;
+        // 返回类型的**宽度码**（`-> i32` → 65）：登记进 FE_CTX_FN_W，供调用点的窄型溢出检查用
+        var ret_wcode: usize = 0;
         // 返回类型是不是 `str`（两字返回：rax = ptr、rdx = len，见 fe_str_expr 上面的注释）。
         // **只有不可失败函数可以**：`Set!str` / `!str` 里 rdx 已经是错误 tag 通道，
         // 第二个值通道不存在 —— 那一种组合在下面两处**点名叫停**。
@@ -3896,6 +3900,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 }
                 let rta2 = sx_scan_ident(src, pos);
                 if (rta2 > rto2) {
+                    ret_wcode = fe_ty_code(src, rto2, rta2 - rto2);
                     // `-> void`：值恒为 0（eax），裸 `return;` 在这里合法；`void` 不是
                     // struct/enum 池条目，所以必须单独认，否则 `-> void` 函数体里的
                     // `return;` 会被当成"返回表达式"而解析失败。
@@ -4047,6 +4052,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             } else {
                 0
             };
+            * (ctx + FE_CTX_FN_W + fnn2) = ret_wcode; // 调用点的窄型溢出检查靠它
             // 返回 `str`（两字返回 rax:rdx）：调用点靠这一格决定"这个调用要两格目标槽"，
             // 没有目标就显式拒绝（否则只拿到 ptr，len 静默丢失）。
             * (ctx + FE_CTX_FN_S + fnn2) = if (rets) {
@@ -5122,7 +5128,12 @@ const FE_CTX_OVF_SITES: usize = 1246;
 /// （`FE_CTX_ELEM`），**没有任何地方写着"元素是 i32"** —— 于是 `x + 1` 的窄型溢出漏检。
 const FE_CTX_ETO: usize = 1294;
 const FE_CTX_ETL: usize = 1326;
-const FE_CTX_SIZE: usize = 1358;
+/// 每个函数的**返回宽度码**（`fe_ty_code`；0 = 非整型/未知）。
+///
+/// 为什么需要：调用点拿到的是 rax 里的一个 64 位值，**不知道被调方声明的是 i32 还是 i64**，
+/// 于是 `f() + 1`（f 返回 i32）中间表达式的窄型溢出检查不到。这张表补上这一格。
+const FE_CTX_FN_W: usize = 1358;
+const FE_CTX_SIZE: usize = 1374;
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
 const FE_MAX_DEFERS: usize = 4;
 /// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
@@ -5404,8 +5415,24 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [1358]usize {
-    return [1358]usize{
+fn fe_ctx_zero() -> [1374]usize {
+    return [1374]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -7427,6 +7454,23 @@ fn fe_operand_is_wide(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: 
     if ((ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or ch == 95) {
         let a = sx_scan_ident(src, p);
         if (a != e) {
+            // `f(…)` 调用：返回类型是**无符号**（u8/u16/u32/u64）时，调用结果与其它无符号
+            // 值同权 —— 比较按无符号、加法的"溢出"是进位（`jc`）而不是有符号 OF（`jo`）。
+            // 不认这一条就会**假陷阱**：`fn wid() -> u64 { … }` 的 `wid() + 4294967295`
+            // 在参考里合法（9223372041149743102），这里曾按有符号判溢出。
+            if (src[a] == 40 and src[e - 1] == 41) {
+                let nf3 = *(ctx + FE_CTX_FN_N);
+                var j3: usize = 0;
+                while (j3 < nf3) {
+                    if (*(ctx + FE_CTX_FN_L + j3) == a - p and str_eq_at(src, *(ctx +
+                        FE_CTX_FN_O + j3), p, a - p)) {
+                        let w3 = *(ctx + FE_CTX_FN_W + j3);
+                        return w3 == 16 or w3 == 32 or w3 == 64 or w3 == 128;
+                    }
+                    j3 += 1;
+                }
+                return false; // 前向调用 / 未知：保守按有符号（与历史行为一致）
+            }
             return fe_field_is_wide(src, so, sl, ns, ctx, p, a, e); // `x.f` 或不是裸符号
         }
         let sym = fe_sym_find(so, sl, ns, src, p, e - p);
@@ -16277,6 +16321,21 @@ fn fe_operand_wcode(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: *m
     var r = q;
     while (r < e and fe_is_space_byte(src[r])) {
         r += 1;
+    }
+    // `f(…)`（函数调用）：返回值的宽度就是被调方声明的返回类型宽度（FE_CTX_FN_W）。
+    // 查不到（前向调用 / 非整型返回）就返回 0 = **不检查** —— 这个方向是安全的：
+    // 少一次检查不会假陷阱，而猜宽度会。
+    if (r < e and src[r] == 40 and src[e - 1] == 41) {
+        let nf2 = *(ctx + FE_CTX_FN_N);
+        var j2: usize = 0;
+        while (j2 < nf2) {
+            if (*(ctx + FE_CTX_FN_L + j2) == q - p and str_eq_at(src, *(ctx + FE_CTX_FN_O + j2),
+                p, q - p)) {
+                return *(ctx + FE_CTX_FN_W + j2);
+            }
+            j2 += 1;
+        }
+        return 0;
     }
     if (r < e and src[r] == 46) {
         let fstart = r + 1;
