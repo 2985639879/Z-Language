@@ -6334,7 +6334,7 @@ else
 fi
 
 # 66) **生成程序差分门禁**（比语料更狠：形状是程序化生成的，覆盖各族的边界组合）
-#     `tests/selfhost/gen_selfexpr_adversarial.py` 按固定种子造**合法** Z 程序（19 族 × 6），
+#     `tests/selfhost/gen_selfexpr_adversarial.py` 按固定种子造**合法** Z 程序（23 族 × 8 = 184 例），
 #     再用 `tools/ccself_diff.sh` 跑差分。两条判据：
 #       (a) **不许有真正的行为差异**：`differs` 必须等于 `refused-unnamed`（即每一例 "differs"
 #           都只是"拒绝但没具名"，而不是"编出来算错了"）；
@@ -6344,7 +6344,7 @@ fi
 #     → **0**（嵌套结构体字面量 + 嵌套结构体字段都点名；后者顺带堵掉"`o.b` 被当标量静默接受"的假接受）。
 echo "== 66) generated-program differential testing =="
 GEN_DIR="$TMP/genadv"
-if python3 tests/selfhost/gen_selfexpr_adversarial.py -n 6 --seed 23 --out "$GEN_DIR" --check --jobs 4 >/dev/null 2>&1 \
+if python3 tests/selfhost/gen_selfexpr_adversarial.py -n 8 --seed 23 --out "$GEN_DIR" --check --jobs 4 >/dev/null 2>&1 \
     && [ -x "$TMP/zself" ]; then
     GEN_OUT=$(timeout 2400 bash tools/ccself_diff.sh --backend "$TMP/zself" --quiet "$GEN_DIR" 2>&1 || true)
     GEN_LINE=$(printf '%s\n' "$GEN_OUT" | grep -E '^ccself-diff: identical [0-9]+, differs [0-9]+, refused [0-9]+, skipped [0-9]+$' | tail -1)
@@ -6352,8 +6352,10 @@ if python3 tests/selfhost/gen_selfexpr_adversarial.py -n 6 --seed 23 --out "$GEN
     GEN_DIFFERS=$(printf '%s\n' "$GEN_LINE" | grep -oE 'differs [0-9]+' | grep -oE '[0-9]+')
     GEN_IDENT=$(printf '%s\n' "$GEN_LINE" | grep -oE 'identical [0-9]+' | grep -oE '[0-9]+')
     GEN_MAX_UNNAMED=0
-    # identical 也是棘轮（只许涨）：新增族之后实测 112；调小等于承认"少编了几个"。
-    GEN_MIN_IDENT=112
+    # identical 也是棘轮（只许涨）：23 族 × 8 = 184 例时实测 **149**（M3-224 把 match 绑定的宽度
+    # 补上之后，seed-37 那套 184 例的 `differs` 也从 1 归零；这套 184 例同样 0 differs）。
+    # 调小等于承认"少编了几个"，必须先在 PR 里说明原因。
+    GEN_MIN_IDENT=149
     if [ -n "$GEN_LINE" ] && [ "${GEN_DIFFERS:-x}" = "${GEN_UNNAMED:-y}" ] && [ "${GEN_UNNAMED:-99}" -le "$GEN_MAX_UNNAMED" ] && [ "${GEN_IDENT:-0}" -ge "$GEN_MIN_IDENT" ]; then
         ok "generated diff: $GEN_IDENT identical (floor $GEN_MIN_IDENT), 0 silent mismatches (differs == unnamed refusals), $GEN_UNNAMED unnamed <= $GEN_MAX_UNNAMED (ratchet)"
     else
@@ -6658,6 +6660,53 @@ PWEOF
     fi
 else
     bad "parameter-width overflow: backend missing"
+fi
+
+# 71) **match 绑定的宽度**：枚举载荷在打包字里只占低 32 位（按 i32 符号扩展），所以
+#     `match .number(n) => { … a + n … }` 里的 `n` 必须按 i32 判溢出。此前该绑定不登记宽度，
+#     于是"算完直接打印"的溢出静默绕回（差分测试的 g_enumpay_006.z 就是这么漏的，现已归零）。
+echo "== 71) match payload bindings carry their declared width (i32) =="
+if [ -x "$TMP/zself" ]; then
+    MPSRC="$TMP/trap_matchpay.z"
+    cat > "$MPSRC" <<'MPEOF'
+module main;
+import std.io;
+enum Op {
+    add,
+    number(i32),
+}
+fn bump(op: Op, a: i32) -> i32 {
+    match op {
+        .add => {
+            return a;
+        }
+        .number(n) => {
+            return a + n;
+        }
+    }
+}
+fn main() -> !void {
+    let op: Op = .number(100);
+    io.print_int(bump(op, 2147483647) as i64);
+    io.newline();
+}
+MPEOF
+    rm -f "$TMP/mp_ref.bin" "$TMP/mp_self.bin"
+    if ./zig-out/bin/z build "$MPSRC" -o "$TMP/mp_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$MPSRC" -o "$TMP/mp_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/mp_ref.bin" "$TMP/mp_self.bin" 2>/dev/null
+        ("$TMP/mp_ref.bin" >"$TMP/mp_ref.out" 2>/dev/null); MP_REF=$?
+        ("$TMP/mp_self.bin" >"$TMP/mp_self.out" 2>/dev/null); MP_SELF=$?
+        if [ "$MP_REF" = "134" ] && [ "$MP_SELF" = "134" ] && cmp -s "$TMP/mp_ref.out" "$TMP/mp_self.out"; then
+            ok "match payload binding width (i32): a + n overflow inside the arm -> rc 134 both"
+        else
+            bad "match payload width mismatch (ref rc=$MP_REF self rc=$MP_SELF self_out='$(cat "$TMP/mp_self.out" | tr '\n' ' ')')"
+        fi
+    else
+        bad "match payload width: build failed"
+    fi
+else
+    bad "match payload width: backend missing"
 fi
 
 echo

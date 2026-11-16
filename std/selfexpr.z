@@ -11957,6 +11957,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (ctx + FE_CTX_VKIND + *ns) = usize_max();
                         * (ctx + FE_CTX_VBASE + *ns) = pslot9;
                         * (ctx + FE_CTX_ARR + *ns) = 0;
+                        // **枚举载荷的声明宽度就是 i32**（打包字低 32 位，按 i32 符号扩展 ——
+                        // 见形参入槽那段的 `movsxd rax,eax`）。登记它，`match .number(n) => a + n`
+                        // 里的溢出才能按 32 位检查（此前这类绑定没有宽度，溢出静默绕回）。
+                        * (ctx + FE_CTX_SW + *ns) = 65;
                         * ns += 1;
                         c = cg_ld_q(code, c, tslot + 1); // mov rax,[rbp-payload 临时槽]
                         c = cg_st_q(code, c, pslot9); // mov [rbp-绑定槽],rax
