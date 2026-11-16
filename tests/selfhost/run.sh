@@ -6709,6 +6709,69 @@ else
     bad "match payload width: backend missing"
 fi
 
+# 72) **可空载荷绑定的宽度**：`let x: ?i32 = 2147483647;` 之后 `if (x) |v|` 的 `v` 必须按 i32
+#     判溢出（载荷就是 T 的值，宽度跟着 T 走）。附带一条**纯字面量跟随对端宽度**的判据：
+#     `v + 100` 里的 `100` 没有自己的宽度，参考实现的 peer type resolution 会把它定成 i32。
+echo "== 72) optional payload bindings inherit the payload width =="
+if [ -x "$TMP/zself" ]; then
+    OPSRC="$TMP/trap_optpay.z"
+    cat > "$OPSRC" <<'OPEOF'
+module main;
+import std.io;
+fn main() -> !void {
+    let x: ?i32 = 2147483647;
+    if (x) |v| {
+        io.print_int((v + 100) as i64);
+        io.newline();
+    } else {
+        io.print_int(0);
+        io.newline();
+    }
+}
+OPEOF
+    rm -f "$TMP/op_ref.bin" "$TMP/op_self.bin"
+    if ./zig-out/bin/z build "$OPSRC" -o "$TMP/op_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$OPSRC" -o "$TMP/op_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/op_ref.bin" "$TMP/op_self.bin" 2>/dev/null
+        ("$TMP/op_ref.bin" >"$TMP/op_ref.out" 2>/dev/null); OP_REF=$?
+        ("$TMP/op_self.bin" >"$TMP/op_self.out" 2>/dev/null); OP_SELF=$?
+        if [ "$OP_REF" = "134" ] && [ "$OP_SELF" = "134" ] && cmp -s "$TMP/op_ref.out" "$TMP/op_self.out"; then
+            ok "optional payload width (i32): v + 100 inside |v| traps -> rc 134 both; a bare literal follows the peer width"
+        else
+            bad "optional payload width mismatch (ref rc=$OP_REF self rc=$OP_SELF self_out='$(cat "$TMP/op_self.out" | tr '\n' ' ')')"
+        fi
+    else
+        bad "optional payload width: build failed"
+    fi
+    # `-> ?T` 仍是**具名拒绝**（另一套返回 ABI），这里把拒绝本身钉住：绝不静默编出错值。
+    OPTRSRC="$TMP/trap_optret.z"
+    cat > "$OPTRSRC" <<'OPREOF'
+module main;
+import std.io;
+fn find(n: i32) -> ?i32 {
+    if (n > 0) {
+        return n;
+    }
+    return null;
+}
+fn main() -> !void {
+    io.print_int(0);
+    io.newline();
+}
+OPREOF
+    if OUT_OPT=$(Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$OPTRSRC" -o "$TMP/optret.bin" 2>&1); then
+        bad "-> ?T should still be refused by --cc=self (it silently compiled)"
+    else
+        if printf '%s' "$OUT_OPT" | grep -q "E0901"; then
+            ok "-> ?T is still an explicitly named refusal (E0901), never silently wrong"
+        else
+            bad "-> ?T refusal lost its E0901 name: $(printf '%s' "$OUT_OPT" | head -1)"
+        fi
+    fi
+else
+    bad "optional payload width: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

@@ -7383,6 +7383,35 @@ fn fe_annot_is_u64(src: str, from: usize, to: usize) -> bool {
 /// 是不是**可空** `: ?T`。是则返回 true，并把"内层类型是 `u64`/`usize`"写进 `*wide`
 /// （payload 是完整 64 位 —— 比较要按无符号做，见 FE_CTX_U64W）。
 /// 只认 `? <一个标量类型名>`：`?[]u8` / `??T` / `&?T` 之类不认（保守，调用方当非可空处理）。
+/// `?T` 标注的**载荷宽度码**（`fe_ty_code`）：跳过 `:` 与 `?` 后取内层类型名。
+/// 用途：`let x: ?i32 = …` 之后 `if (x) |v|` 的绑定 `v` 必须按 i32 判溢出 ——
+/// 载荷就是 T 的值，宽度跟着 T 走。不是 `?整型` 一律返回 0（不猜）。
+fn fe_annot_opt_wcode(src: str, from: usize, to: usize) -> usize {
+    var p = from;
+    while (p < to and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    if (p >= to or src[p] != 58) {
+        return 0;
+    }
+    p += 1;
+    while (p < to and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    if (p >= to or src[p] != 63) {
+        return 0;
+    }
+    p += 1;
+    var e = to;
+    while (e > p and (src[e - 1] == 32 or src[e - 1] == 9 or is_line_end(src[e - 1]))) {
+        e -= 1;
+    }
+    if (e <= p) {
+        return 0;
+    }
+    return fe_ty_code(src, p, e - p);
+}
+
 fn fe_annot_is_opt(src: str, from: usize, to: usize, wide: *mut bool) -> bool {
     var p = from;
     while (p < to and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
@@ -12457,6 +12486,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * (ctx + FE_CTX_ELEM + bsym) = 0;
             // 绑定值的符号性与主语一致：`?u64` / `?usize` 的 payload 是完整 64 位 → 无符号比较
             * (ctx + FE_CTX_U64W + bsym) = owide;
+            // **绑定值继承主语的载荷宽度**（`let x: ?i32` → `|v|` 的 v 也是 i32）：
+            // 不继承的话 `v + 1` 的窄型溢出就静默绕回（与 match 绑定同一类缺口）。
+            * (ctx + FE_CTX_SW + bsym) = *(ctx + FE_CTX_SW + ssym);
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) != 123) {
                 *err = true;
@@ -15209,6 +15241,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             } else {
                 0
             };
+            // 可空声明的**载荷宽度**（`?i32` → 65）：`if (x) |v|` 的绑定会继承它，
+            // 于是 `v + 1` 在窄型上溢出时也会陷阱（此前这类绑定完全没有宽度）。
+            if (opt_ann) {
+                *(ctx + FE_CTX_SW + sym) = fe_annot_opt_wcode(src, ann_o, ann_e);
+            }
             * ns += 1;
         } else if (opt_ann and *(ctx + FE_CTX_VKIND + sym) != FE_VK_OPTL) {
             // `x: ?T = …` 但 x 已存在且不是可空值：类型不一致（参考实现 E0202 的领域）→ 显式拒绝
@@ -15731,6 +15768,10 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
         var mwc: usize = 0;
         if (lwc != 0 and lwc == rwc) {
             mwc = lwc;
+        } else if (lwc != 0 and fe_operand_is_int_lit(src, rstart, *pos)) {
+            mwc = lwc; // 字面量跟随对端的声明宽度（参考实现的 peer type resolution）
+        } else if (rwc != 0 and fe_operand_is_int_lit(src, lstart, lend)) {
+            mwc = rwc;
         }
         if (ch == 43) {
             left = cg_b3(code, left, 0x48, 0x01, 0xc8); // add rax,rcx
@@ -16047,6 +16088,32 @@ fn fe_operand_wcode(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: *m
         }
     }
     return 0;
+}
+
+/// 操作数片段是不是**纯十进制字面量**（`100` / `7` / `0`）。用于"对端宽度已知"时的
+/// 同型判定：`v + 100`（v 是 i32）里字面量没有自己的宽度，但参考实现的 peer type
+/// resolution 会把它定成 i32，所以按另一侧的宽度检查是对的。
+/// 只认纯数字：`0 - 5`（减法表达式）、`-v`（一元负）、`x.f`（字段）都不算。
+fn fe_operand_is_int_lit(src: str, from: usize, to: usize) -> bool {
+    var p = from;
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    var e = to;
+    while (e > p and fe_is_space_byte(src[e - 1])) {
+        e -= 1;
+    }
+    if (e <= p) {
+        return false;
+    }
+    var i = p;
+    while (i < e) {
+        if (src[i] < 48 or src[i] > 57) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
 }
 
 fn cg_ovf_jno(code: *mut u8, c0: usize, ctx: *mut usize, unsigned: bool, err: *mut bool) -> usize {
