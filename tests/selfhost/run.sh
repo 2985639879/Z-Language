@@ -7840,6 +7840,53 @@ else
     bad "Arena boundary gate: backend missing"
 fi
 
+# 92) **PE（`.exe`）入口的形状必须点名**：Windows 的退出码来自 `main` 的返回值。
+#     实测：`fn main() -> !void` 走 `.exe` 输出时以前是**零诊断失败**（同样的源码在 ELF 下正常），
+#     而 `fn main() -> i32` 能正常出 PE。现在前者具名拒绝，后者仍必须产出 PE。
+echo "== 92) PE entry: void main is refused BY NAME, int main still produces a .exe =="
+if [ -x "$TMP/zself" ]; then
+    PED="$TMP/pe_entry"
+    mkdir -p "$PED"
+    cat > "$PED/void_main.z" <<'PE1EOF'
+module main;
+import std.io;
+fn main() -> !void {
+    io.println("hi");
+}
+PE1EOF
+    cat > "$PED/int_main.z" <<'PE2EOF'
+fn main() -> i32 {
+    write_str("hi");
+    return 7;
+}
+PE2EOF
+    PE_FAIL=0
+    rm -f "$PED/void_main.exe"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$PED/void_main.z" -o "$PED/void_main.exe" >"$PED/void_main.log" 2>&1; then
+        bad "PE entry: a void main produced a .exe (the exit code would be garbage)"
+        PE_FAIL=1
+    elif [ -e "$PED/void_main.exe" ]; then
+        bad "PE entry: a .exe was emitted anyway"
+        PE_FAIL=1
+    elif ! grep -q "E0901" "$PED/void_main.log"; then
+        bad "PE entry: void main was refused WITHOUT a name (this used to be the case)"
+        PE_FAIL=1
+    fi
+    rm -f "$PED/int_main.exe"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$PED/int_main.z" -o "$PED/int_main.exe" >"$PED/int_main.log" 2>&1 \
+        && [ -s "$PED/int_main.exe" ]; then
+        :
+    else
+        bad "PE entry: an int main no longer produces a .exe"
+        PE_FAIL=1
+    fi
+    if [ "$PE_FAIL" = "0" ]; then
+        ok "PE entry: \`fn main() -> !void\` is refused by name while \`fn main() -> i32\` still yields a .exe (this void case used to fail with zero diagnostics)"
+    fi
+else
+    bad "PE entry gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
