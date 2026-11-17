@@ -19119,6 +19119,19 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             }
             return cg_ld_q(code, c0, slot); // mov rax,[rbp-指针槽]（地址值原样交出）
         }
+        // **Arena 句柄**（`mem.arena_init` 的返回值，FE_VK_ARENA）：句柄不是标量 ——
+        // 它只有一个合法用法：5 个固定面方法（capacity / used_bytes / alloc / reset / deinit）。
+        // 方法调用在上面的 `IDENT . NAME (` 分支里已经处理并提前返回，所以**走到这里**
+        // 就说明它被当标量用了（`a as i64` / `print_int(a)` / `a == b` / `a.f`）。
+        // 参考实现同样拒绝（`error[E0202]: cannot cast 'Arena' to 'i64'`）。
+        // 以前这里会**静默接受**并交出槽里的块指针（实测：`io.print_int(a as i64)` 编出二进制，
+        // 而参考拒绝）—— 那是"接受非法程序"，必须点名。
+        if (*(ctx + FE_CTX_VKIND + sym) == FE_VK_ARENA) {
+            fe_diag("selfexpr", "error[E0901]: Arena 句柄 `", src, no, nl,
+                "` 被当成标量/地址值使用：--cc=self 的 `std.mem.Arena` 句柄只有 5 个固定面方法（`capacity()` / `used_bytes()` / `alloc(n)` / `reset()` / `deinit()`，RFC-0091），不能 `as` 成整数、不能参与比较或算术、也不能读成员；参考实现同样拒绝（`E0202: cannot cast 'Arena' to …`）");
+            * err = true;
+            return c0;
+        }
         // `NAME.?`（可空解包）与"可空值当标量用"的显式拒绝。
         // `?T` 是两槽值（tag + payload，见 FE_VK_OPTL）：读它必须明确选一个 lane ——
         // 只有 `.?` 在这里开放（值 = payload，null 时 panic）；`if (x) |v|` / `x orelse y`

@@ -7779,6 +7779,67 @@ else
     bad "Arena gate: backend missing"
 fi
 
+# 91) **Arena 的边界必须点名**（RFC-0091 §6）：句柄不是标量，方法面只有 5 个。
+#     实测发现过一个**静默接受**：`io.print_int(a as i64)` 能编出二进制，而参考实现拒绝
+#     （`E0202: cannot cast 'Arena' to 'i64'`）—— 那是"接受非法程序"，必须点名。
+echo "== 91) Arena handles refuse scalar use and unknown methods BY NAME =="
+if [ -x "$TMP/zself" ]; then
+    ARA="$TMP/arena_boundary"
+    mkdir -p "$ARA"
+    cat > "$ARA/asint.z" <<'AR1EOF'
+module main;
+import std.io;
+import std.mem;
+fn main() -> !void {
+    var a = mem.arena_init(64) catch |e| { return; };
+    io.print_int(a as i64);
+    io.newline();
+}
+AR1EOF
+    cat > "$ARA/grow.z" <<'AR2EOF'
+module main;
+import std.io;
+import std.mem;
+fn main() -> !void {
+    var a = mem.arena_init(64) catch |e| { println_placeholder(); };
+}
+fn println_placeholder() -> void {}
+AR2EOF
+    # `grow` 用最简单的形状：方法不存在 → 必须具名拒绝（不需要 catch 体合法）
+    cat > "$ARA/grow.z" <<'AR3EOF'
+module main;
+import std.io;
+import std.mem;
+fn main() -> !void {
+    var a = mem.arena_init(64) catch |e| {
+        io.println("x");
+        return;
+    };
+    a.grow(16);
+}
+AR3EOF
+    AB_FAIL=0
+    for f in "$ARA"/asint.z "$ARA"/grow.z; do
+        n=$(basename "$f" .z)
+        rm -f "$ARA/$n.bin"
+        if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$f" -o "$ARA/$n.bin" >"$ARA/$n.log" 2>&1; then
+            bad "Arena boundary ($n): it was ACCEPTED, but the reference rejects it"
+            AB_FAIL=1
+        elif [ -e "$ARA/$n.bin" ]; then
+            bad "Arena boundary ($n): a binary was emitted anyway"
+            AB_FAIL=1
+        elif ! grep -qE "E0901|error\[E0[0-9]{3}\]" "$ARA/$n.log"; then
+            bad "Arena boundary ($n): refused without a name"
+            AB_FAIL=1
+        fi
+    done
+    if [ "$AB_FAIL" = "0" ]; then
+        ok "Arena handle used as a scalar (\`a as i64\`) and an unknown method (\`a.grow(16)\`) are both refused BY NAME - the reference rejects them too (E0202) and this backend used to accept the cast silently"
+    fi
+else
+    bad "Arena boundary gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
