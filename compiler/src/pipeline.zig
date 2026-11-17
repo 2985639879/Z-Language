@@ -1170,7 +1170,11 @@ fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
     // 前端诊断必须与参考一致。否则"参考拒绝、这里静默编出来"就是最坏的一类不一致 ——
     // 例如 `let a: i32 = 4611686018427387903;` 参考报 E0202，而这里曾经照样编出二进制。
     // 顺序：先跑前端（便宜、且失败要早失败），再跑后端。
-    {
+    // **可关**：`Z_NO_FRONTEND_CHECK=1` 跳过这道参考前端前置检查（**只为速度**）。
+    // 代价是全球通用的那类不一致没人替你看了：*参考拒绝、这里却编出二进制*。
+    // 实测（std/selfexpr.z，954 KB）：开着 367 ms，关掉 ~110 ms —— 检查本身约 255 ms，
+    // 这就是"安全 vs 快"的明码标价，不隐藏、也不默认关。
+    if (std.posix.getenv("Z_NO_FRONTEND_CHECK") == null) {
         const root = try findRoot(alloc);
         const dep_roots = try resolveDependencyRoots(alloc, opts.input, null);
         _ = compileUnit(alloc, root, opts.input, dep_roots, null) catch |e| {
