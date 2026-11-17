@@ -3106,6 +3106,21 @@ fn fe_unsupported_at(src: str) -> usize {
         if (fe_kw_word(src, pos, "interface") or fe_kw_word(src, pos, "impl")) {
             return pos;
         }
+        // `extern fn NAME(…)`（外部/FFI 声明）：本后端没有外部符号表、也不会链 libc/Win32，
+        // 所以只能点名拒绝。以前它落到 `calc: no output produced` —— **零诊断**
+        // （实测 `examples/win32_probe.z` 就是这种情况）。
+        if (fe_kw_word(src, pos, "extern")) {
+            var pe = pos;
+            while (pe < n and fe_is_ident_byte(src[pe])) {
+                pe += 1;
+            }
+            while (pe < n and fe_is_space_byte(src[pe])) {
+                pe += 1;
+            }
+            if (pe < n and fe_kw_word(src, pe, "fn")) {
+                return pos;
+            }
+        }
         if (fe_kw_word(src, pos, "shared") or fe_kw_word(src, pos, "class")) {
             return pos;
         }
@@ -3141,6 +3156,9 @@ fn fe_unsupported_at(src: str) -> usize {
 
 /// 把 `fe_unsupported_at` 命中的形状渲染成一句点名说明。
 fn fe_unsupported_what(src: str, at: usize) -> str {
+    if (fe_kw_word(src, at, "extern")) {
+        return " `extern fn` 声明（外部 / FFI 符号）：--cc=self 没有外部符号表，也不会链接 libc/Win32 —— `z build --cc=self` 只产出**自包含**可执行文件（系统调用直连）。请改成用 `std.io`/`std.text` 等内置面，或用参考后端（`z build`）编译 FFI 程序";
+    }
     if (fe_kw_word(src, at, "interface") or fe_kw_word(src, at, "impl")) {
         return " interface / impl 声明（trait object、`dyn` 动态分发）：--cc=self 不支持接口与 impl 块，调用点是静态派发的普通函数调用";
     }
@@ -3177,6 +3195,9 @@ pub fn refuse_unsupported_shape(src: str) -> bool {
 
 /// 命中关键字的长度（诊断里高亮那一段用）。
 fn fe_unsupported_kwlen(src: str, at: usize) -> usize {
+    if (fe_kw_word(src, at, "extern")) {
+        return 6;
+    }
     if (fe_kw_word(src, at, "interface")) {
         return 9;
     }

@@ -7448,6 +7448,30 @@ else
     bad "text.find-in-expression gate: backend missing"
 fi
 
+# 84) **`examples/` 的"绝不静默"扫描**：语料与生成套件之外还有一个没人守的目录。
+#     规则只有一条：`--cc=self` 对每个例子**要么编出来，要么具名拒绝**（E0xxx），
+#     绝不允许"零诊断失败"。实测这条规则此前**不成立** —— `examples/win32_probe.z`
+#     用 `extern fn` 声明，后端静默失败（M3-244 补上具名 E0901）。
+echo "== 84) every example either compiles or is refused BY NAME =="
+if [ -x "$TMP/zself" ]; then
+    EX_FAIL=0
+    EX_N=0
+    for f in "$ROOT"/examples/*.z; do
+        EX_N=$((EX_N + 1))
+        ( cd "$ROOT" && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$f" -o "$TMP/ex84.bin" ) >"$TMP/ex84.log" 2>&1
+        if [ "$?" != "0" ] && ! grep -qE "error\[E0[0-9]{3}\]|E0[0-9]{3}:" "$TMP/ex84.log"; then
+            bad "example $(basename "$f") fails with NO diagnostic (never silent)"
+            EX_FAIL=1
+        fi
+        rm -f "$TMP/ex84.bin"
+    done
+    if [ "$EX_FAIL" = "0" ]; then
+        ok "all $EX_N examples either compile with --cc=self or are refused by a named diagnostic (E0xxx)"
+    fi
+else
+    bad "examples sweep: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
