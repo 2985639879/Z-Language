@@ -13310,9 +13310,19 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             * (ctx + FE_CTX_U64W + symo) = 0;
                             * ns += 1;
                             ce_skip_ws(src, pos);
-                            if (ce_peek(src, *pos) == 59) {
-                                *pos += 1;
+                            // **语句必须到此结束**：本形态是"两槽绑定"整条消费掉的
+                            // `let x = text.find(...);`。后面若还接东西（`orelse` / 算术 /
+                            // 实参…）就是**可空值出现在表达式位置**，本后端不支持 ——
+                            // 以前这里"吃掉分号就 continue"，把 ` orelse 0;` 留给下一轮语句，
+                            // 结果整份源码只得到一句 `calc: no output produced`，
+                            // **零诊断**（差分工具记作 refused-unnamed）。现在点名。
+                            if (ce_peek(src, *pos) != 59) {
+                                fe_diag("selfexpr", "error[E0901]: `text.", src, fno_o, fnl_o,
+                                    "` 的可空结果后面还接了别的东西：--cc=self 只支持**整条声明语句** `let x = text.find(hay, needle);`（两槽表示），之后用 `if (x) |v| { … }` / `x orelse 表达式` / `x.?` 三种**语句/表达式**形态消费；把调用先绑到一个名字再消费，别把它接在表达式里");
+                                * err = true;
+                                return c;
                             }
+                            * pos += 1;
                             continue;
                         }
                         * pos = after_mod; // 不是 find 家族：交回下面既有分支

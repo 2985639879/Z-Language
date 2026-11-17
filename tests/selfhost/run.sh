@@ -7272,6 +7272,68 @@ else
     bad "named-refusal gate: backend missing"
 fi
 
+# 83) **`text.find` 家族的可空结果不许出现在表达式里，而且**要点名**。
+#     `let f = text.index_of(hay, "b") orelse 0;` 以前是"两槽绑定吃掉分号就 continue"，
+#     把 ` orelse 0;` 留给下一轮语句 ⇒ 整份源码只有一句 `calc: no output produced`、
+#     **零诊断**（差分工具记作 refused-unnamed）。这不是能力问题，是**没说话**的问题。
+echo "== 83) a text.find-family result used inside an expression is refused BY NAME =="
+if [ -x "$TMP/zself" ]; then
+    TFSRC="$TMP/textfind_expr.z"
+    cat > "$TFSRC" <<'TFEOF'
+module main;
+import std.io;
+import std.text;
+fn main() -> !void {
+    let hay = "abc";
+    let f = text.index_of(hay, "b") orelse 0;
+    io.print_int(f as i64);
+    io.newline();
+}
+TFEOF
+    rm -f "$TMP/textfind_expr.bin"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TFSRC" -o "$TMP/textfind_expr.bin" >"$TMP/textfind_expr.log" 2>&1; then
+        bad "text.find result in an expression compiled, but this backend should refuse it"
+    elif [ ! -e "$TMP/textfind_expr.bin" ] && grep -q "E0901" "$TMP/textfind_expr.log"; then
+        ok "text.find-family result inside an expression is refused by name (E0901), never silently"
+    else
+        bad "text.find-in-expression refusal is not named: $(head -2 "$TMP/textfind_expr.log" | tr '\n' ' ')"
+    fi
+    # 正确形态仍然要能编：先绑名字再消费
+    TOKSRC="$TMP/textfind_ok.z"
+    cat > "$TOKSRC" <<'TOKEOF'
+module main;
+import std.io;
+import std.text;
+fn main() -> !void {
+    let hay = "abc";
+    let hit = text.find(hay, "b");
+    if (hit) |i| {
+        io.print_int(i as i64);
+        io.newline();
+    } else {
+        io.print_int(0 - 1);
+        io.newline();
+    }
+}
+TOKEOF
+    rm -f "$TMP/textfind_ok.ref" "$TMP/textfind_ok.self"
+    if ./zig-out/bin/z build "$TOKSRC" -o "$TMP/textfind_ok.ref" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TOKSRC" -o "$TMP/textfind_ok.self" >/dev/null 2>&1; then
+        chmod +x "$TMP/textfind_ok.ref" "$TMP/textfind_ok.self" 2>/dev/null
+        "$TMP/textfind_ok.ref" >"$TMP/textfind_ok.refout" 2>/dev/null
+        "$TMP/textfind_ok.self" >"$TMP/textfind_ok.selfout" 2>/dev/null
+        if cmp -s "$TMP/textfind_ok.refout" "$TMP/textfind_ok.selfout"; then
+            ok "the supported shape (bind then \`if (hit) |i|\`) still matches the reference byte for byte"
+        else
+            bad "supported text.find shape diverged: ref='$(cat "$TMP/textfind_ok.refout" | tr '\n' ' ')' self='$(cat "$TMP/textfind_ok.selfout" | tr '\n' ' ')'"
+        fi
+    else
+        bad "supported text.find shape no longer builds"
+    fi
+else
+    bad "text.find-in-expression gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
