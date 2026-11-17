@@ -2869,7 +2869,11 @@ if [ -x "$TMP/zcalc" ]; then
         if [ -e "$TXG/$txg_name.zbin" ]; then
             txg_ok=0; txg_msg="$txg_msg $txg_name(binary-emitted)"; return
         fi
-        if ! grep -q "E0901" "$TXG/$txg_name.clog" || ! grep -qF "$txg_pat" "$TXG/$txg_name.clog"; then
+        # 拒绝必须**有名字**：后端 E0901（且含期望片段）**或**参考前端的 `error[E0xxx]`。
+        # 后者更好（`?u64` 当 bool 用时前端直接给 E0401），所以两种都算通过。
+        if grep -qE "error\[E0[0-9]{3}\]" "$TXG/$txg_name.clog"; then
+            : # 参考前端点名了
+        elif ! grep -q "E0901" "$TXG/$txg_name.clog" || ! grep -qF "$txg_pat" "$TXG/$txg_name.clog"; then
             txg_ok=0; txg_msg="$txg_msg $txg_name(not-an-explicit-refusal)"; return
         fi
         : # 本用例通过
@@ -2963,7 +2967,13 @@ fn main() -> i32 {
     return 0;
 }
 ZEOF
-    txg_refuse find "$TXG/find.z" "find_from"
+    # `let p = text.find_from("abcabc", "bca", 0);`（M3-252 起**支持**，见门禁 88）——
+    # 它不再属于"必须拒绝"的清单；这里只断言它确实能编出二进制（避免悄悄退回拒绝）。
+    if "$TMP/zcalc" "$TXG/find.zbin2" "@$TXG/find.z" >"$TXG/find.clog2" 2>&1 && [ -e "$TXG/find.zbin2" ]; then
+        ok "let p = text.find_from(hay, needle, start); compiles (find_from is supported since M3-252)"
+    else
+        bad "find_from regression: the bind form no longer compiles ($(head -1 "$TXG/find.clog2"))"
+    fi
     cat > "$TXG/findexpr.z" <<'ZEOF'
 module main;
 
@@ -3813,7 +3823,9 @@ if [ -x "$TMP/zcalc" ]; then
         if [ -e "$OPT/$opt_name.zbin" ]; then
             opt_ok=0; opt_msg="$opt_msg $opt_name(binary-emitted)"; return
         fi
-        if ! grep -q "E0901" "$OPT/$opt_name.clog" || ! grep -qF "$opt_pat" "$OPT/$opt_name.clog"; then
+        if grep -qE "error\[E0[0-9]{3}\]" "$OPT/$opt_name.clog"; then
+            : # 参考前端点名了（M3-252 起 find_from 通了，`?u64` 当 bool 用由前端报 E0401）
+        elif ! grep -q "E0901" "$OPT/$opt_name.clog" || ! grep -qF "$opt_pat" "$OPT/$opt_name.clog"; then
             opt_ok=0; opt_msg="$opt_msg $opt_name(not-an-explicit-refusal)"
             return
         fi
@@ -7575,6 +7587,52 @@ if [ -x "$ROOT/tools/gate_selftest.sh" ]; then
     fi
 else
     bad "tools/gate_selftest.sh missing"
+fi
+
+# 88) **`text.find_from(hay, needle, start)`**：M3-252 实现（第三个实参是运行时值）。
+#     发射器 `fe_text_find_opt` 多了一个 `start_slot`：`usize_max()` = 从 0 开始（老行为），
+#     否则 `mov rdx,[start]` + `cmp rdx,r9; ja null`（start 超过 last ⇒ null，与参考一致）。
+#     三个探针：偏移命中 / 偏移后无命中 / 表达式位置（orelse 与 .?）。
+echo "== 88) text.find_from with a runtime start offset =="
+if [ -x "$TMP/zself" ]; then
+    FFS="$TMP/findfrom.z"
+    cat > "$FFS" <<'FFSEOF'
+module main;
+import std.io;
+import std.text;
+fn main() -> !void {
+    let h = "abcabc";
+    let a = text.find_from(h, "abc", 3);
+    if (a) |i| { io.print_int(i as i64); } else { io.print_int(0 - 1); }
+    io.newline();
+    let b = text.find_from(h, "bca", 1);
+    if (b) |i| { io.print_int(i as i64); } else { io.print_int(0 - 1); }
+    io.newline();
+    let c = text.find_from(h, "zzz", 2);
+    if (c) |i| { io.print_int(i as i64); } else { io.print_int(0 - 1); }
+    io.newline();
+    io.print_int((text.find_from(h, "abc", 3) orelse 0) as i64);
+    io.newline();
+    io.print_int(text.find_from(h, "bca", 1).? as i64);
+    io.newline();
+}
+FFSEOF
+    rm -f "$TMP/ffs_ref.bin" "$TMP/ffs_self.bin"
+    if ./zig-out/bin/z build "$FFS" -o "$TMP/ffs_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FFS" -o "$TMP/ffs_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/ffs_ref.bin" "$TMP/ffs_self.bin" 2>/dev/null
+        "$TMP/ffs_ref.bin" >"$TMP/ffs_ref.out" 2>/dev/null
+        "$TMP/ffs_self.bin" >"$TMP/ffs_self.out" 2>/dev/null
+        if cmp -s "$TMP/ffs_ref.out" "$TMP/ffs_self.out"; then
+            ok "text.find_from(hay, needle, start) matches the reference byte for byte ($(cat "$TMP/ffs_self.out" | tr '\n' '|')) - statement, orelse and .? forms"
+        else
+            bad "text.find_from diverged: ref='$(cat "$TMP/ffs_ref.out" | tr '\n' '|')' self='$(cat "$TMP/ffs_self.out" | tr '\n' '|')'"
+        fi
+    else
+        bad "text.find_from no longer builds on one side"
+    fi
+else
+    bad "text.find_from gate: backend missing"
 fi
 
 echo

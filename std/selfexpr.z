@@ -9389,7 +9389,10 @@ fn fe_optional_unwrap(code: *mut u8, c0: usize, slot: usize, ctx: *mut usize, er
 /// 寄存器：r10 = hay.ptr、r11 = needle.ptr、r8 = needle.len、r9 = hlen - nlen（last）、
 /// rdx = 当前下标 i；rax/rcx/rdi/rsi 是 `repe cmpsb` 与首字节检查的临时。
 /// 跳转全部是 rel32（标签 7 个，跳转 8 条），末尾统一回填。
-fn fe_text_find_opt(code: *mut u8, c0: usize, sb: usize, ts: usize, ps: usize) -> usize {
+/// `text.find` 家族的核心发射器：在 (hay.ptr, hay.len) 里找 (needle.ptr, needle.len)。
+/// `start_slot`：`usize_max()` = 从 0 开始（`find` / `find_naive` / `find_scalar` / `index_of`）；
+/// 否则是"起始下标所在的帧槽"（`find_from` 的第三个实参，运行时值）。
+fn fe_text_find_opt(code: *mut u8, c0: usize, sb: usize, ts: usize, ps: usize, start_slot: usize) -> usize {
     var lb = fe8(); // 标签位置：0 = L0 / 1 = LNULL / 2 = LAT / 3 = LSET1 /
     // 4 = LLOOP / 5 = LNEXT / 6 = LEND
     var js = fe16(); // 待回填的 disp32 位置
@@ -9424,7 +9427,21 @@ fn fe_text_find_opt(code: *mut u8, c0: usize, sb: usize, ts: usize, ps: usize) -
     nj += 1;
     c += 6;
     c = cg_b3(code, c, 0x4d, 0x29, 0xc1); // sub r9,r8（r9 = last）
-    c = cg_b3(code, c, 0x48, 0x31, 0xd2); // xor rdx,rdx（i = 0）
+    if (start_slot == usize_max()) {
+        c = cg_b3(code, c, 0x48, 0x31, 0xd2); // xor rdx,rdx（i = 0）
+    } else {
+        // `find_from(hay, needle, start)`：i 从 start 开始，且 start > last 时直接 null
+        c = cg_ld_q(code, c, start_slot); // rax = start
+        c = cg_b3(code, c, 0x48, 0x89, 0xc2); // mov rdx,rax（i = start）
+        c = cg_b3(code, c, 0x4c, 0x39, 0xca); // cmp rdx,r9（i vs last）
+        * (code + c) = 0x0f; // ja LNULL（start 超过 last → null，与参考一致）
+        * (code + (c + 1)) = 0x87;
+        put32le(code, c + 2, 0);
+        * (jsp + nj) = c + 2;
+        * (jlp + nj) = 1;
+        nj += 1;
+        c += 6;
+    }
     * (lp + 4) = c; // LLOOP:
     c = cg_b3(code, c, 0x4c, 0x39, 0xca); // cmp rdx,r9
     * (code + c) = 0x0f; // ja LNULL（i > last）
@@ -9694,7 +9711,9 @@ fn fe_text_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
     //      以前这一整块直接具名拒绝（"可空值出现在表达式位置一律拒绝"），而参考支持。
     if ((fnl == 4 and fe_slice_is(src, fno, 4, "find")) or (fnl == 10 and fe_slice_is(src, fno,
         10, "find_naive")) or (fnl == 11 and fe_slice_is(src, fno, 11, "find_scalar")) or (fnl == 8
-        and fe_slice_is(src, fno, 8, "index_of"))) {
+        and fe_slice_is(src, fno, 8, "index_of")) or (fnl == 9 and fe_slice_is(src, fno, 9,
+        "find_from"))) {
+        let is_from2 = fnl == 9 and fe_slice_is(src, fno, 9, "find_from");
         {
             let ob = cg_slot_take(ctx, 2); // tag + payload
             let sbo2 = cg_slot_take(ctx, 4); // hay.ptr/len + needle.ptr/len
@@ -9719,13 +9738,37 @@ fn fe_text_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             if (*err) {
                 return c;
             }
+            // `find_from(hay, needle, start)`：第三个实参（整数表达式）→ 帧槽
+            var st2: usize = usize_max();
+            if (is_from2) {
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) != 44) {
+                    fe_diag("selfexpr", "error[E0901]: `text.", src, fno, fnl,
+                        "` — 内置映射要三个实参（hay, needle, start），逗号分隔");
+                    * err = true;
+                    return c;
+                }
+                * pos += 1;
+                ce_skip_ws(src, pos);
+                st2 = cg_slot_take(ctx, 1);
+                if (st2 == usize_max()) {
+                    *err = true;
+                    return c;
+                }
+                c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
+                    cs, cto, ctl, nc, ctx);
+                if (*err) {
+                    return c;
+                }
+                c = cg_store_slot(code, c, st2);
+            }
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) != 41) {
                 *err = true;
                 return c;
             }
             * pos += 1;
-            c = fe_text_find_opt(code, c, sbo2, ob, ob + 1);
+            c = fe_text_find_opt(code, c, sbo2, ob, ob + 1, st2);
             if (not cg_slot_mark(ctx, sbo2)) {
                 *err = true;
                 return c;
@@ -9805,8 +9848,10 @@ fn fe_text_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         fe_diag("selfexpr", "error[E0901]: `text.", src, fno, fnl,
             "` 返回 `?usize`（可空）：--cc=self 的 `?T` 只支持**语句形态** `let x = text.find(hay, needle);`（两槽表示 + `if (x) |v|` / `x orelse y` / `x.?` 三种消费），可空值出现在表达式位置（实参 / 条件 / 返回值）一律显式拒绝 —— 绝不把 tag 或 payload 之一当值");
     } else if (fnl == 9 and fe_slice_is(src, fno, 9, "find_from")) {
+        // `find_from` 的**可空结果**同样只能在"被消费"的位置出现（`orelse` / `.?` /
+        // 绑到名字）。走到这里说明它被当成裸标量用了 —— 消息与 find 家族保持一致。
         fe_diag("selfexpr", "error[E0901]: `text.", src, fno, fnl,
-            "` — 它的第三个实参是 `start: usize`：--cc=self 的 std.text 内置映射只映射两个字符串实参的形态（find / find_naive / find_scalar / index_of），绝不猜第三个参数");
+            "` 返回 `?usize`（可空）：可空值不能当标量用 —— 只能用 `orelse <表达式>` / `.?` 消费，或先绑到名字再 `if (x) |v|`；绝不把 tag 或 payload 之一当值");
     } else {
         fe_diag("selfexpr", "error[E0901]: `text.", src, fno, fnl,
             "` — 不在 --cc=self 的 std.text 内置映射的固定面里（只有 ascii_lower_byte / ascii_upper_byte / eql / starts_with / ends_with / count_byte；这不是 std/text.z 的编译结果，不延伸到 utf8/codepoint/出参形状）");
@@ -13469,10 +13514,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     var fnl_o: usize = 0;
                     let after_mod = *pos;
                     if (fe_mod_open(src, pos, "text", &mut fno_o, &mut fnl_o)) {
-                        let is_find = (fnl_o == 4 and fe_slice_is(src, fno_o, 4, "find")) or (
-                            fnl_o == 10 and fe_slice_is(src, fno_o, 10, "find_naive")) or (fnl_o ==
-                            11 and fe_slice_is(src, fno_o, 11, "find_scalar")) or (fnl_o == 8 and
-                            fe_slice_is(src, fno_o, 8, "index_of"));
+                        let is_from = fnl_o == 9 and fe_slice_is(src, fno_o, 9, "find_from");
+                        let is_find = is_from or (fnl_o == 4 and fe_slice_is(src, fno_o, 4,
+                            "find")) or (fnl_o == 10 and fe_slice_is(src, fno_o, 10, "find_naive")) or (
+                            fnl_o == 11 and fe_slice_is(src, fno_o, 11, "find_scalar")) or (fnl_o ==
+                            8 and fe_slice_is(src, fno_o, 8, "index_of"));
                         if (is_find) {
                             if (fe_sym_full(*ns)) {
                                 *err = true;
@@ -13502,13 +13548,37 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             if (*err) {
                                 return c;
                             }
+                            // `find_from(hay, needle, start)` 的第三个实参：整数表达式 → 帧槽
+                            var start_slot_o: usize = usize_max();
+                            if (is_from) {
+                                ce_skip_ws(src, pos);
+                                if (ce_peek(src, *pos) != 44) {
+                                    fe_diag("selfexpr", "error[E0901]: `text.", src, fno_o,
+                                        fnl_o, "` — 内置映射要三个实参（hay, needle, start），逗号分隔");
+                                    * err = true;
+                                    return c;
+                                }
+                                * pos += 1;
+                                ce_skip_ws(src, pos);
+                                start_slot_o = cg_slot_take(ctx, 1);
+                                if (start_slot_o == usize_max()) {
+                                    *err = true;
+                                    return c;
+                                }
+                                c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len,
+                                    f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                if (*err) {
+                                    return c;
+                                }
+                                c = cg_store_slot(code, c, start_slot_o);
+                            }
                             ce_skip_ws(src, pos);
                             if (ce_peek(src, *pos) != 41) {
                                 *err = true;
                                 return c;
                             }
                             * pos += 1;
-                            c = fe_text_find_opt(code, c, sbo, baseo, baseo + 1);
+                            c = fe_text_find_opt(code, c, sbo, baseo, baseo + 1, start_slot_o);
                             if (not cg_slot_mark(ctx, sbo)) {
                                 *err = true;
                                 return c;
