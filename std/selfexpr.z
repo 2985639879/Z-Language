@@ -9657,6 +9657,116 @@ fn fe_text_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         cg_slot_mark(ctx, sb);
         return c;
     }
+    // (c2) **表达式位置**消费可空家族：`(text.index_of(hay, needle) orelse <expr>)` /
+    //      `text.index_of(hay, needle).?` —— 出现在实参、条件、`as` 里面时走这里。
+    //      两槽结果落在临时槽里，随后与语句形态**同一套**语义：
+    //        orelse：tag!=0 取 payload、tag==0 求值右侧；
+    //        .?    ：tag==0 → `z panic: null unwrap`（rc 134，与参考同形）。
+    //      以前这一整块直接具名拒绝（"可空值出现在表达式位置一律拒绝"），而参考支持。
+    if ((fnl == 4 and fe_slice_is(src, fno, 4, "find")) or (fnl == 10 and fe_slice_is(src, fno,
+        10, "find_naive")) or (fnl == 11 and fe_slice_is(src, fno, 11, "find_scalar")) or (fnl == 8
+        and fe_slice_is(src, fno, 8, "index_of"))) {
+        {
+            let ob = cg_slot_take(ctx, 2); // tag + payload
+            let sbo2 = cg_slot_take(ctx, 4); // hay.ptr/len + needle.ptr/len
+            if (ob == usize_max() or sbo2 == usize_max()) {
+                *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                return c;
+            }
+            ce_skip_ws(src, pos);
+            c = fe_text_strarg(code, c, src, pos, sbo2, fno, fnl, so, sl, ns, ctx, err);
+            if (*err) {
+                return c;
+            }
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 44) {
+                fe_diag("selfexpr", "error[E0901]: `text.", src, fno, fnl,
+                    "` — 内置映射要两个字符串实参（hay, needle），逗号分隔");
+                * err = true;
+                return c;
+            }
+            * pos += 1;
+            c = fe_text_strarg(code, c, src, pos, sbo2 + 2, fno, fnl, so, sl, ns, ctx, err);
+            if (*err) {
+                return c;
+            }
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 41) {
+                *err = true;
+                return c;
+            }
+            * pos += 1;
+            c = fe_text_find_opt(code, c, sbo2, ob, ob + 1);
+            if (not cg_slot_mark(ctx, sbo2)) {
+                *err = true;
+                return c;
+            }
+            ce_skip_ws(src, pos);
+            // 没有任何消费形态（`f(text.index_of(…))` 这样直接当标量用）→ 具名拒绝。
+            if (not kw_at(src, *pos, "orelse") and not (ce_peek(src, *pos) == 46 and ce_peek(src,
+                *pos + 1) == 63)) {
+                fe_diag("selfexpr", "error[E0901]: `text.", src, fno, fnl,
+                    "` 返回 `?usize`（可空）：可空值不能当标量用 —— 只能用 `orelse <表达式>` / `.?` 消费，或先绑到名字再 `if (x) |v|`；绝不把 tag 或 payload 之一当值");
+                * err = true;
+                return c;
+            }
+            if (kw_at(src, *pos, "orelse")) {
+                *pos += 6;
+                ce_skip_ws(src, pos);
+                // payload 是 **u64 下标**：负字面量 fallback 参考前端报 E0202，这里点名拒绝
+                {
+                    var nq2 = *pos;
+                    if (ce_peek(src, nq2) == 48) {
+                        nq2 += 1;
+                        while (nq2 < @len(src) and fe_is_space_byte(src[nq2])) {
+                            nq2 += 1;
+                        }
+                        if (nq2 < @len(src) and src[nq2] == 45) {
+                            fe_diag("selfexpr", "error[E0901]: `text.", src, fno, fnl,
+                                "` 的 `orelse` 右侧是负数：该可空值的载荷是 **u64 下标**（参考前端报 E0202 \"does not fit in u64\"），本后端不做符号性检查，所以显式拒绝负字面量，绝不静默接受");
+                            * err = true;
+                            return c;
+                        }
+                    }
+                }
+                c = cg_ld_q(code, c, ob); // rax = tag
+                c = cg_test_rax(code, c); // test rax,rax
+                let jz2 = c;
+                * (code + c) = 0x0f; // jz Lfallback
+                * (code + (c + 1)) = 0x84;
+                put32le(code, c + 2, 0);
+                c += 6;
+                c = cg_ld_q(code, c, ob + 1); // rax = payload（some）
+                let jmp2 = c;
+                * (code + c) = 0xe9; // jmp Lend
+                put32le(code, c + 1, 0);
+                c += 5;
+                cg_patch_rel32(code, jz2 + 2, c); // Lfallback:
+                c = fe_orelse(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                    nf, cs, cto, ctl, nc, ctx);
+                if (*err) {
+                    return c;
+                }
+                cg_patch_rel32(code, jmp2 + 1, c); // Lend:
+                if (not cg_slot_mark(ctx, ob)) {
+                    *err = true;
+                    return c;
+                }
+                return c;
+            }
+            // `.?`
+            * pos += 2;
+            c = fe_optional_unwrap(code, c, ob, ctx, err);
+            if (*err) {
+                return c;
+            }
+            if (not cg_slot_mark(ctx, ob)) {
+                *err = true;
+                return c;
+            }
+            return c;
+        }
+    }
     // (d) 固定面之外：显式拒绝。可空家族单独点名 —— 它们**有**表示，但只在语句形态
     //     `let x = text.find(hay, needle);` 上生产（那条形态在 fe_block 里直接拦下，
     //     根本不进本函数）；能走到这里说明是可空值出现在**表达式位置**。

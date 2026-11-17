@@ -2978,7 +2978,9 @@ fn main() -> i32 {
     return 0;
 }
 ZEOF
-    txg_refuse findexpr "$TXG/findexpr.z" "语句形态"
+    # 措辞在 M3-243 变过（可空结果现在能在表达式位置被 orelse/.? 消费，
+    # 但"当标量用"仍然必须具名拒绝）→ 断言共同片段"可空"，而不是某一次的整句。
+    txg_refuse findexpr "$TXG/findexpr.z" "可空"
 
     # (d) 面外：utf8/codepoint 家族
     cat > "$TXG/utf8.z" <<'ZEOF'
@@ -3984,7 +3986,7 @@ fn main() -> !void {
     io.newline();
 }
 ZEOF
-    opt_refuse rf_find_expr "$OPT/rf_find_expr.zsrc" "语句形态"
+    opt_refuse rf_find_expr "$OPT/rf_find_expr.zsrc" "可空"
     cat > "$OPT/rf_find_from.zsrc" <<'ZEOF'
 module main;
 
@@ -7353,6 +7355,36 @@ TFUEOF
         fi
     else
         bad "text.find + .? no longer builds on one side"
+    fi
+    # (d) 表达式位置（实参 / `as` 里）：`(text.index_of(...) orelse <e>) as i64` 与
+    #     `text.index_of(...).? as i64` —— 参考支持，本轮补上。
+    cat > "$TMP/textfind_exprpos.z" <<'TEPEOF'
+module main;
+import std.io;
+import std.text;
+fn main() -> !void {
+    let hay = "abc";
+    io.print_int((text.index_of(hay, "b") orelse 0) as i64);
+    io.newline();
+    io.print_int((text.index_of(hay, "zz") orelse 0) as i64);
+    io.newline();
+    io.print_int(text.index_of(hay, "c").? as i64);
+    io.newline();
+}
+TEPEOF
+    rm -f "$TMP/tep_ref.bin" "$TMP/tep_self.bin"
+    if ./zig-out/bin/z build "$TMP/textfind_exprpos.z" -o "$TMP/tep_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/textfind_exprpos.z" -o "$TMP/tep_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/tep_ref.bin" "$TMP/tep_self.bin" 2>/dev/null
+        "$TMP/tep_ref.bin" >"$TMP/tep_ref.out" 2>/dev/null
+        "$TMP/tep_self.bin" >"$TMP/tep_self.out" 2>/dev/null
+        if cmp -s "$TMP/tep_ref.out" "$TMP/tep_self.out"; then
+            ok "text.find + orelse/.? works in EXPRESSION position too (argument / as): $(cat "$TMP/tep_self.out" | tr '\n' ' ')"
+        else
+            bad "expression-position text.find diverged: ref='$(cat "$TMP/tep_ref.out" | tr '\n' ' ')' self='$(cat "$TMP/tep_self.out" | tr '\n' ' ')'"
+        fi
+    else
+        bad "expression-position text.find no longer builds on one side"
     fi
     cat > "$TMP/textfind_unwrap_null.z" <<'TFN2EOF'
 module main;
