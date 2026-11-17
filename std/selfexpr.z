@@ -703,6 +703,17 @@ fn cg_slot_mark(ctx: *mut usize, top: usize) -> bool {
     return true;
 }
 
+/// **函数地址哨兵**（RFC-0090 步骤 1）：重定位表的 `PATCH_DATA` 槽平时存**数据段偏移**，
+/// 而"把一个顶层函数的名字当值用"需要把 `lea rax,[rip+disp32]` 指到**代码里那段函数的起点**。
+/// 为了**零 ctx 布局改动**，用哨兵把函数下标编码进同一个槽：
+///   `doff >= FE_PATCH_FN_MARK` ⇒ 函数下标 = `doff - FE_PATCH_FN_MARK`，目标 = `f_start[下标]`；
+///   否则（正常情况）目标 = `code_len + doff`（数据段）。
+/// 为什么安全：数据段偏移恒小于 FE_CODE_CAP（48 KiB），远小于 1<<40，二者不可能混淆；
+/// 而 `lea` 的 disp32 **字段位置** = 指令起点 + 3，回填时按 `site + 4` 计基准 —— 与
+/// `lea rax,[rip+disp32]`（7 字节指令）的 RIP 基准（起点 + 7）**恰好一致**，所以同一个
+/// 回填公式对"数据段 lea"与"函数地址 lea"都成立，无需第二张表。
+const FE_PATCH_FN_MARK: usize = 1099511627776; // 1 << 40
+
 /// 重定位（patch）表是否已满：满了返回 true 并报 E0901（调用方负责 `*err = true`）。
 /// 每条形如 `lea rax/rsi/rdx,[rip+disp32]` 的数据段引用占一格，上限 FE_MAX_PATCHES。
 fn fe_patch_full(ctx: *mut usize) -> bool {
@@ -4614,7 +4625,17 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     while (pi < npatch) {
         let site = *(ctx + FE_CTX_PATCH_SITES + pi);
         let doff = *(ctx + FE_CTX_PATCH_DATA + pi);
-        let target = code_len + doff;
+        // 哨兵：本槽指的是**函数起点**（RFC-0090 步骤 1），不是数据段偏移。
+        var target = code_len + doff;
+        if (doff >= FE_PATCH_FN_MARK) {
+            let fiv = doff - FE_PATCH_FN_MARK;
+            if (fiv < nf) {
+                target = *((&mut f_start[0]) as *mut usize + fiv);
+            } else {
+                @free(code_raw, 65536);
+                return 0; // 登记时已校验过下标，走到这里说明内部不一致
+            }
+        }
         put32le(code, site, ((target as i64) - ((site + 4) as i64)) as u32);
         pi += 1;
     }
