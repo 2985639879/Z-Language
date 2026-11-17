@@ -14,6 +14,7 @@
 """
 
 import argparse
+import concurrent.futures
 import os
 import subprocess
 import sys
@@ -32,6 +33,10 @@ WIDTHS = [
 
 # 位置 → 判定这一格是否支持该宽度的谓词（枚举载荷只有 i32）
 POSITIONS = ["let", "store", "param", "field", "elem", "ret", "mid", "opt", "match"]
+
+# 除 `+` 之外还支持"换成别的运算符"的位置：这四处把运算符维度也扫一遍
+MULTI_OP_POSITIONS = ["let", "param", "ret", "mid"]
+ARITH_OPS = ["+", "-", "*"]
 
 
 def limits(ty, bits, signed):
@@ -55,28 +60,36 @@ def printable(ty, bits, signed, expr):
     return "io.print_int((%s) as i64);\n    io.newline();" % expr
 
 
-def program(pos, ty, bits, signed, overflow):
-    """生成一格程序。overflow=True → 期望两侧 rc=134；False → 期望 rc=0 且 stdout 相同。"""
+def program(pos, ty, bits, signed, op, trap):
+    """生成一格程序。trap=True → 期望两侧 rc=134；False → 期望 rc=0 且 stdout 相同。"""
     mx, mn = limits(ty, bits, signed)
-    if overflow:
-        start, delta, op = mx, 1, "+"
+    if op == "+":
+        start, delta = (mx, 1) if trap else (mx - 10, 5)
+    elif op == "-":
+        start, delta = (mn, 1) if trap else (mn + 10, 5)
+    elif op == "*":
+        start, delta = (mx, 2) if trap else (mx // 2, 2)
+    elif op in ("/", "%"):
+        start, delta = (mx, 0) if trap else (mx, 2)
+    elif op in ("<<", ">>"):
+        start, delta = (1, bits) if trap else (1, 1)
     else:
-        # 范围内：从 max-10 开始加 5（signed/unsigned 都一样安全）
-        start, delta, op = mx - 10, 5, "+"
+        raise AssertionError(op)
     body = ""
+    expr = "a %s %s" % (op, lit(ty, bits, signed, delta))
     if pos == "let":
         body = (
             "    let a: %s = %s;\n"
-            "    let b: %s = a %s %d;\n"
-            "    %s\n" % (ty, lit(ty, bits, signed, start), ty, op, delta,
+            "    let b: %s = %s;\n"
+            "    %s\n" % (ty, lit(ty, bits, signed, start), ty, expr,
                           printable(ty, bits, signed, "b"))
         )
     elif pos == "store":
         body = (
             "    var a: %s = 0;\n"
             "    a = %s;\n"
-            "    a = a %s %d;\n"
-            "    %s\n" % (ty, lit(ty, bits, signed, start), op, delta,
+            "    a = %s;\n"
+            "    %s\n" % (ty, lit(ty, bits, signed, start), expr,
                           printable(ty, bits, signed, "a"))
         )
     elif pos == "param":
@@ -97,8 +110,8 @@ def program(pos, ty, bits, signed, overflow):
             "}\n" % (ty, ty)
         )
         body = (
-            "    let p = Box { x: %s, y: %d };\n"
-            "    %s\n" % (lit(ty, bits, signed, start), delta,
+            "    let p = Box { x: %s, y: %s };\n"
+            "    %s\n" % (lit(ty, bits, signed, start), lit(ty, bits, signed, delta),
                           printable(ty, bits, signed, "p.x %s p.y" % op))
         )
         return helper + "fn main() -> !void {\n" + body + "}\n"
@@ -108,17 +121,20 @@ def program(pos, ty, bits, signed, overflow):
             "    for x in xs {\n"
             "        %s\n"
             "    }\n" % (ty, lit(ty, bits, signed, start),
-                          printable(ty, bits, signed, "x %s %d" % (op, delta)))
+                          printable(ty, bits, signed,
+                                    "x %s %s" % (op, lit(ty, bits, signed, delta))))
         )
     elif pos == "ret":
         helper = "fn big() -> %s {\n    return %s;\n}\n" % (ty, lit(ty, bits, signed, start))
-        body = "    %s\n" % printable(ty, bits, signed, "big() %s %d" % (op, delta))
+        body = "    %s\n" % printable(ty, bits, signed,
+                                       "big() %s %s" % (op, lit(ty, bits, signed, delta)))
         return helper + "fn main() -> !void {\n" + body + "}\n"
     elif pos == "mid":
         body = (
             "    let a: %s = %s;\n"
-            "    let b: %s = %d;\n"
-            "    %s\n" % (ty, lit(ty, bits, signed, start), ty, delta,
+            "    let b: %s = %s;\n"
+            "    %s\n" % (ty, lit(ty, bits, signed, start), ty,
+                          lit(ty, bits, signed, delta),
                           printable(ty, bits, signed, "(a %s b)" % op))
         )
     elif pos == "opt":
@@ -130,7 +146,8 @@ def program(pos, ty, bits, signed, overflow):
             "        io.print_int(0);\n"
             "        io.newline();\n"
             "    }\n" % (ty, lit(ty, bits, signed, start),
-                          printable(ty, bits, signed, "v %s %d" % (op, delta)))
+                          printable(ty, bits, signed,
+                                    "v %s %s" % (op, lit(ty, bits, signed, delta))))
         )
     elif pos == "match":
         helper = (
@@ -150,9 +167,10 @@ def program(pos, ty, bits, signed, overflow):
             "}\n" % op
         )
         body = (
-            "    let op: Op = .num(%d);\n"
-            "    %s\n" % (delta, printable("i32", 32, True,
-                                          "bump(op, %s)" % lit("i32", 32, True, start)))
+            "    let op: Op = .num(%s);\n"
+            "    %s\n" % (lit("i32", 32, True, delta),
+                          printable("i32", 32, True,
+                                    "bump(op, %s)" % lit("i32", 32, True, start)))
         )
         return helper + "fn main() -> !void {\n" + body + "}\n"
     else:
@@ -164,13 +182,28 @@ HEADER = "module main;\nimport std.io;\n"
 
 
 def cases():
+    """三类格子，全部用同一条判据（可观察行为一致）：
+
+    1. **加法全扫**：9 个位置 × 8 个宽度/符号性 × (溢出/范围内)；
+    2. **运算符扫描**：4 个位置 × 8 个宽度 × (溢出/范围内) × {`-`, `*`}；
+    3. **除零 / 移位越界**：`/` `%` `<<` `>>` × 8 个宽度 × (陷阱/正常)。
+    """
     out = []
     for pos in POSITIONS:
         for ty, bits, signed in WIDTHS:
             if pos == "match" and ty != "i32":
                 continue  # 枚举载荷恒为 i32（打包字低 32 位）
             for overflow in (True, False):
-                out.append((pos, ty, bits, signed, overflow))
+                out.append((pos, ty, bits, signed, "+", overflow))
+    for pos in MULTI_OP_POSITIONS:
+        for op in ("-", "*"):
+            for ty, bits, signed in WIDTHS:
+                for overflow in (True, False):
+                    out.append((pos, ty, bits, signed, op, overflow))
+    for op in ("/", "%", "<<", ">>"):
+        for ty, bits, signed in WIDTHS:
+            for trap in (True, False):
+                out.append(("let", ty, bits, signed, op, trap))
     return out
 
 
@@ -193,13 +226,13 @@ def main():
     ap.add_argument("--z", default="./zig-out/bin/z", help="参考 CLI")
     ap.add_argument("--out", default="/tmp/ovf_matrix")
     ap.add_argument("--list", action="store_true")
-    ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--jobs", type=int, default=6)
     args = ap.parse_args()
 
     cs = cases()
     if args.list:
         for c in cs:
-            print("%-6s %-4s %-8s" % (c[0], c[1], "overflow" if c[4] else "in-range"))
+            print("%-3s %-6s %-4s %-8s" % (c[4], c[0], c[1], "trap" if c[5] else "in-range"))
         print("total %d" % len(cs))
         return 0
 
@@ -210,13 +243,14 @@ def main():
     env_self = dict(os.environ)
     env_self["Z_SELF_BACKEND"] = os.path.abspath(args.backend)
 
-    agree = 0
-    mism = []
-    for (pos, ty, bits, signed, overflow) in cs:
-        name = "m_%s_%s_%s" % (pos, ty, "ov" if overflow else "ok")
+    def one(c):
+        (pos, ty, bits, signed, op, trap) = c
+        opname = {"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "mod",
+                  "<<": "shl", ">>": "shr"}[op]
+        name = "m_%s_%s_%s_%s" % (opname, pos, ty, "trap" if trap else "ok")
         src = os.path.join(args.out, name + ".z")
         with open(src, "w") as f:
-            f.write(HEADER + program(pos, ty, bits, signed, overflow))
+            f.write(HEADER + program(pos, ty, bits, signed, op, trap))
         ref_bin = os.path.join(args.out, name + ".ref")
         self_bin = os.path.join(args.out, name + ".self")
         for b in (ref_bin, self_bin):
@@ -225,30 +259,32 @@ def main():
         r1 = run([args.z, "build", src, "-o", ref_bin])
         r2 = run([args.z, "build", "--cc=self", src, "-o", self_bin], env=env_self)
         if r1.returncode != 0 or r2.returncode != 0:
-            mism.append((name, "build failed (ref rc=%d self rc=%d)" % (r1.returncode,
-                                                                      r2.returncode)))
-            continue
+            return (name, "build failed (ref rc=%d self rc=%d)" % (r1.returncode,
+                                                                  r2.returncode), False)
         os.chmod(ref_bin, 0o755)
         os.chmod(self_bin, 0o755)
         pr = run([ref_bin])
         ps = run([self_bin])
         rr, rs = rc_of(pr), rc_of(ps)
         ok = rr == rs and pr.stdout == ps.stdout
-        want_rc = 134 if overflow else 0
+        want_rc = 134 if trap else 0
         if ok and rr == want_rc:
-            agree += 1
-        else:
-            mism.append(
-                (name,
-                 "ref rc=%d out=%r | self rc=%d out=%r (want rc=%d)"
-                 % (rr, pr.stdout[:60], rs, ps.stdout[:60], want_rc))
-            )
+            return (name, "", True)
+        return (name, "ref rc=%d out=%r | self rc=%d out=%r (want rc=%d)"
+                % (rr, pr.stdout[:60], rs, ps.stdout[:60], want_rc), False)
 
+    agree = 0
+    mism = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        for (name, why, good) in ex.map(one, cs):
+            if good:
+                agree += 1
+            else:
+                mism.append((name, why))
     total = len(cs)
     for name, why in mism[:20]:
         print("overflow-matrix: FAIL %-18s %s" % (name, why))
-    print("overflow-matrix: %d/%d agree (9 positions x 8 widths x overflow/in-range)" % (agree,
-                                                                                        total))
+    print("overflow-matrix: %d/%d agree (positions x widths x ops x trap/in-range)" % (agree, total))
     return 0 if agree == total else 1
 
 

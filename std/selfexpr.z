@@ -15950,13 +15950,24 @@ fn fe_shift(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         left = cg_b2(code, left, 0x48, 0x91); // xchg rax,rcx → rax = 左、rcx = 移位量
         // **移位量越界守卫**：参考实现对每个宽度都检查 `s >= 位宽` 并 `zrt_panic_arithmetic
         // ("shift amount out of range")`（stderr + 退出码 134）；x86 的 `shl rax,cl` 只取低 6 位
-        // （64 → 0、72 → 8），会**静默算出另一个值**。这里按 **64 位车道**发守卫：
-        // `cmp rcx,64; jb +38; <陷阱>`。窄宽度（i32 的 s ∈ [32,63]）仍与参考不同 —— 后端没有
-        // 类型信息，判不出宽度；这一点写进文件头的"已知边界"。
-        * (code + left) = 0x48; // cmp rcx,64
+        // （64 → 0、72 → 8），会**静默算出另一个值**。
+        //
+        // 上限取**左操作数的声明宽度**（`fe_operand_wcode`：裸符号的标注宽度 / `as T` / 字段 /
+        // 调用返回）：i8→8、i16→16、i32→32，其余（含判不出来）→64。
+        // 判不出来就按 64 —— 那是**放宽**，只会漏报不会误报，与"宁可不报"一致。
+        let wsh = fe_operand_wcode(src, so, sl, *ns, ctx, lstart, lend);
+        var shlim: u8 = 64;
+        if (wsh == 17 or wsh == 16) {
+            shlim = 8; // i8 / u8
+        } else if (wsh == 33 or wsh == 32) {
+            shlim = 16; // i16 / u16
+        } else if (wsh == 65 or wsh == 64) {
+            shlim = 32; // i32 / u32
+        }
+        * (code + left) = 0x48; // cmp rcx, shlim
         * (code + (left + 1)) = 0x83;
         * (code + (left + 2)) = 0xf9;
-        * (code + (left + 3)) = 0x40;
+        * (code + (left + 3)) = shlim;
         left += 4;
         * (code + left) = 0x72; // jb +38（落进下面的陷阱序列才处理越界）
         * (code + (left + 1)) = 0x26;
@@ -16533,18 +16544,57 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 return right;
             }
             left = right;
-            * (code + left) = 0x59;
+            * (code + left) = 0x59; // pop rcx（左）
             left += 1;
-            * (code + left) = 0x48; // imul rax, rcx
-            * (code + (left + 1)) = 0x0f;
-            * (code + (left + 2)) = 0xaf;
-            * (code + (left + 3)) = 0xc1;
-            left += 4;
             let mul_wide = mul_lwide or fe_operand_is_wide(src, so, sl, *ns, ctx, rstart, *pos);
-            left = cg_ovf_jno(code, left, ctx, mul_wide, err); // 乘法溢出同样陷阱
-            if (*err) {
-                return left;
+            // 乘法的"声明宽度"：与加法同一套证据（裸符号 / `as T` / 字段 / 调用返回 / 字面量跟随对端）
+            let mul_lwc = fe_operand_wcode(src, so, sl, *ns, ctx, lstart, lend);
+            let mul_rwc = fe_operand_wcode(src, so, sl, *ns, ctx, rstart, *pos);
+            var mul_wc: usize = 0;
+            if (mul_lwc != 0 and mul_lwc == mul_rwc) {
+                mul_wc = mul_lwc;
+            } else if (mul_lwc != 0 and fe_operand_is_int_lit(src, rstart, *pos)) {
+                mul_wc = mul_lwc;
+            } else if (mul_rwc != 0 and fe_operand_is_int_lit(src, lstart, lend)) {
+                mul_wc = mul_rwc;
             }
+            // **三种乘法，按宽度分派**（这是矩阵抓到的第三个真 bug：`imul` 的 CF/OF 只表示
+            // *有符号*溢出，所以 u64 的 `imul` 会**假陷阱**，而窄宽度要用**范围检查**）：
+            //   1. 窄宽度（u8/u16/u32/i8/i16/i32）：乘积的范围检查就够 —— `imul` 后
+            //      `cg_mid_wcheck` 按声明宽度判越界（`mul 255*2=510` 超出 u8 → 陷阱）；
+            //   2. 无符号 64 位：`mul rcx`（无符号 64×64→rdx:rax），CF = 高半非 0 = 溢出；
+            //      用 `imul` 则把 ≥2^63 的值当负数，**假陷阱**（矩阵的 `m_mul_ret_u64_ok`）；
+            //      rdx 在这里随便用：本后端的 `/` `%` 也用它，表达式内部 rdx 不是活跃值。
+            //   3. 其余（i64 / 判不出宽度）：`imul` + `jo`（有符号 OF 正是需要的）。
+            if (mul_wc == 16 or mul_wc == 32 or mul_wc == 64 or mul_wc == 17 or mul_wc == 33 or
+                mul_wc == 65) {
+                *(code + left) = 0x48; // imul rax, rcx
+                * (code + (left + 1)) = 0x0f;
+                * (code + (left + 2)) = 0xaf;
+                * (code + (left + 3)) = 0xc1;
+                left += 4;
+                left = cg_mid_wcheck(code, left, ctx, mul_wc, err);
+                if (*err) {
+                    return left;
+                }
+            } else if (mul_wide) {
+                left = cg_b3(code, left, 0x48, 0xf7, 0xe1); // mul rcx（无符号；高半在 rdx）
+                left = cg_ovf_jno(code, left, ctx, true, err); // jc：高半非 0 = 溢出
+                if (*err) {
+                    return left;
+                }
+            } else {
+                *(code + left) = 0x48; // imul rax, rcx
+                * (code + (left + 1)) = 0x0f;
+                * (code + (left + 2)) = 0xaf;
+                * (code + (left + 3)) = 0xc1;
+                left += 4;
+                left = cg_ovf_jno(code, left, ctx, false, err); // jo：有符号 OF
+                if (*err) {
+                    return left;
+                }
+            }
+            lstart = rstart;
             continue;
         }
         break;
