@@ -1,5 +1,5 @@
 
-## 阶段完成度总表（M3-236 终版，全部数字来自门禁实测）
+## 阶段完成度总表（M3-237 终版，全部数字来自门禁实测）
 
 | 阶段 | 判据（可复现） | 实测 | 状态 |
 |---|---|---|---|
@@ -15,7 +15,7 @@
 
 1. **C 阶段 9 个未覆盖用例**：7 个需要 **comptime 求值器**（常量数组越界、不可变赋值、不支持表达式、
    未知符号、类型实参），1 个需要**跨文件签名表**（`text.find` 返回 `?usize`），1 个需要**逐函数错误集摘要**
-   （`E0606` 多跳传播）。逐条原因见下方"阶段总表（M3-236）"。
+   （`E0606` 多跳传播）。逐条原因见下方"阶段总表（M3-237）"。
 2. **D1 剩余**：字符串作值、结构体数组、带载荷枚举变体（`.number(n)`）、完整错误处理代码生成；
    **PE/COFF 写出器已实现**（M3-164～166），但 `write_int`/`write_str` 之外尚未接更多 Win32 API。
    `z build/run --cc=self` 已接通但**只覆盖后端子集**；完整自举仍未达成。
@@ -40,7 +40,7 @@ bash tools/lint_gate.sh             # lint 65 文件
 bash tools/docs_check.sh            # 文档一致性
 ```
 
-## 交付结论（M3-236，最终版，如实）
+## 交付结论（M3-237，最终版，如实）
 
 ### 两条目标各自的完成度
 
@@ -64,7 +64,7 @@ bash tools/docs_check.sh            # 文档一致性
 
 ### 未完成项与原因（不做美化）
 
-1. **C 阶段 83/83 全覆盖**（此前剩 3 例 comptime 类型实参，M3-236 已补齐）：`E0512`×4 需要 **comptime 求值器**；`E0201`/`E0202` comptime×3 同前；
+1. **C 阶段 83/83 全覆盖**（此前剩 3 例 comptime 类型实参，M3-237 已补齐）：`E0512`×4 需要 **comptime 求值器**；`E0201`/`E0202` comptime×3 同前；
    `E0401_optional_as_value` 需要**跨文件签名表**（`text.find` 返回 `?usize`）。
    → **83/83（跨文件签名表落地后）**；剩 7 例全是 comptime 求值器问题，不是没写完。
 2. **D1 后端缺口**：字符串作值、结构体数组、**带载荷枚举变体**（`.number(n)`，目前显式拒绝）、
@@ -83,7 +83,7 @@ bash tools/docs_check.sh            # 文档一致性
 6. **stage-2 自举**：把前端/检查用 Z 重写，最终让 `zig cc` 完全退出工具链。
 
 
-## 状态记录（M3-236，最终快照：一次完整门禁扫描，无手工修数）
+## 状态记录（M3-237，最终快照：一次完整门禁扫描，无手工修数）
 
 ```
 zig build test               rc=0
@@ -160,7 +160,7 @@ tools/docs_check.sh          OK (files/links/numbers/RFC/coverage/diagnostics)
   的自测，再切主链路）。
 - 规模估计：~6k 行 Z，需要 Z 侧先补齐「泛型 + 变体 + 指针运算」等自身表达力。
 
-### 阶段总表（M3-236，如实结论）
+### 阶段总表（M3-237，如实结论）
 
 **C 阶段：诊断覆盖 83/83（90%），零错报、零误报、无 panic。**
 覆盖的判定一律是"单文件 token 流可判定"；剩余 9 个用例的缺口**不是没写完，而是当前架构判不了**：
@@ -245,7 +245,7 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 
 ---
 
-## 收官盘点：两项目标的**真实**状态（M3-236）
+## 收官盘点：两项目标的**真实**状态（M3-237）
 
 这一节点必须说清楚"哪条线到了哪里"，因为长期目标的两条硬门槛**都还没跨过**。
 
@@ -259,13 +259,29 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | D1 后端（`std/selfexpr.z`） | **可用子集** | `--cc=self` 在语料上 **32/57 与参考逐字节一致**；452 格溢出矩阵全绿；五套差分 `differs == 0`、`refused-unnamed == 0` |
 
 **因此"全语言覆盖"这一条没有达成**：`--cc=self` 仍是**明确划界的子集**，未覆盖的形状
-**全部具名拒绝**（E0901），不产出二进制、不静默算错值。缺口清单在
-[`docs/spec-compliance.md`](spec-compliance.md) 附录与本文各里程碑记录里逐条列明；主要几块：
+**全部具名拒绝**（E0901），不产出二进制、不静默算错值。
 
-- **嵌套结构体字段布局**（当前按"一字段一格"，嵌套字段在使用点具名拒绝）；
-- **`fn (...) -> T` 函数值/间接调用**（分析已完成、零 ctx 布局改动的切片方案已写好，未落地）；
-- **`?T` 的形参/返回值**（需要另一套两槽返回 ABI）、可选值拷贝、`null` 产生式；
-- **泛型/单态化、线程、crypto**（判定为超出本切片范围）。
+**缺口不是"感觉"，是机器分类出来的**（`bash tools/ccself_gaps.sh`，按"每个用例恰好归一个桶"记账）：
+57 个语料里 **32 个编出来、25 个被拒**，落在 **9 个桶**。下面这张表就是复跑该命令的输出摘要：
+
+| 桶 | 用例数 | 例子 | 真正卡住的是什么 |
+|---|---|---|---|
+| `import-std-other` | **9** | `channels` / `tls13_key_schedule` / `x509_parse` / `xmod_struct_lit` | `import std.crypto` / `std.sync` / `std.collections` / `std.obs_rt` 不在内置映射白名单里（`std.crypto` 需要真 AES-GCM/ChaCha20/X25519，判定超出本切片） |
+| `generics` | 5 | `generics` / `generic_aggregates` / `generic_enums` | 单态化未做 |
+| `match-value` | 4 | `error_payload` / `errorsets` | `match` 作值 + 错误载荷宽度 > 32 位（错误通道 `rdx = (载荷<<32)\|tag`） |
+| `dyn-interface` | 2 | `dyn_dispatch` / `generics_explicit` | trait object / `dyn` 未做 |
+| `float` | 1 | `error_payload_ext` | 无 `f64` 表示 |
+| `fn-pointer` | 1 | `fnptr_return` | 见 **RFC-0090**（施工图已就绪，未实现） |
+| `import-limit` | 1 | `stdlib_api` | `FE_MAX_IMPORTS` 预算（定宽表） |
+| `other:error-E0901-core` | 1 | `core_math` | `core.clamp_f64` 等 f64 家族 |
+| `shared-class` | 1 | `shared_class` | 共享所有权类型未做 |
+
+另有**非语料**的已知缺口（生成套件与探针发现的）：嵌套结构体字段布局（使用点具名拒绝）、
+`?T` 形参/返回值（需另一套两槽返回 ABI）、可选值拷贝 `let y = x`、`null` 产生式。
+
+**这张表的用法**：桶是按"最容易翻的一个"排序看的 —— `import-std-other` 里除 `std.crypto` 那几条外，
+`std.collections`（泛型 turbofish）与 `std.obs_rt` 实际被**别的**原因挡住（前者命中 generics），
+所以**下一块真正能独立推进的是 `fn-pointer`（RFC-0090）与嵌套结构体布局**。
 
 ### 目标 B：Windows 支持（真实机器验证 + IOCP 反应堆）
 
