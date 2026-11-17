@@ -4511,6 +4511,14 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         }
     }
     if (err or not found_main) {
+        // **没有 `main` 函数**：--cc=self 产出的永远是**自包含可执行文件**（入口桩 `call main`），
+        // 所以"库"或没有入口的模块编不出来。以前这条 `return 0` 是**零诊断**的
+        // （实测 `std/sort.z` 单独编译、以及任何无 main 的模块都是这样），
+        // 差分工具会把这种失败记作 refused-unnamed。现在点名。
+        if (not err and not found_main) {
+            fe_diag("selfexpr", "error[E0901]: 没有 `main` 函数", src, 0, 0,
+                "：--cc=self 产出的永远是**自包含可执行文件**（入口桩 `call main`），不编译「库」或没有入口的模块；请把要运行的部分写进 `fn main() -> !void`，库代码用 `import` 合并进有 main 的程序");
+        }
         @free(code_raw, 65536);
         return 0;
     }

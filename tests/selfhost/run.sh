@@ -7468,6 +7468,23 @@ if [ -x "$TMP/zself" ]; then
     if [ "$EX_FAIL" = "0" ]; then
         ok "all $EX_N examples either compile with --cc=self or are refused by a named diagnostic (E0xxx)"
     fi
+    # 同一套规则扫 `std/*.z`：标准库是**库**（没有 main），所以它们大多会被拒 ——
+    # 但必须**具名**拒绝。实测这里曾有一个零诊断的：`std/sort.z`（无 main ⇒ 后端静默返回 0，
+    # M3-245 补上"没有 main 函数"的具名拒绝）。只扫顶层 `std/*.z`（`std/algorithms/` 是注册表，跳过）。
+    SD_FAIL=0
+    SD_N=0
+    for f in "$ROOT"/std/*.z; do
+        SD_N=$((SD_N + 1))
+        ( cd "$ROOT" && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$f" -o "$TMP/sd84.bin" ) >"$TMP/sd84.log" 2>&1
+        if [ "$?" != "0" ] && ! grep -qE "error\[E0[0-9]{3}\]|E0[0-9]{3}:" "$TMP/sd84.log"; then
+            bad "std/$(basename "$f") fails with NO diagnostic (never silent)"
+            SD_FAIL=1
+        fi
+        rm -f "$TMP/sd84.bin"
+    done
+    if [ "$SD_FAIL" = "0" ]; then
+        ok "all $SD_N std/*.z modules are refused/composed with a NAMED diagnostic (a library has no main, and that is said out loud)"
+    fi
 else
     bad "examples sweep: backend missing"
 fi
