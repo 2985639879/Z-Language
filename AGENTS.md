@@ -5,7 +5,7 @@
 
 ## 0. 当前里程碑
 
-**当前：M3-233**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
+**当前：M3-234**（M1 = 可运行最小工具链已交付；M2 = 语言/运行时/工具链/生态补齐）。
 最终状态与未实现项以 [`docs/spec-compliance.md`](docs/spec-compliance.md)、
 [`docs/compliance-report.md`](docs/compliance-report.md) 为准；验收门禁见
 [`docs/m1-report.md`](docs/m1-report.md) §2，运行 `bash tools/docs_check.sh` 校验文档一致性。

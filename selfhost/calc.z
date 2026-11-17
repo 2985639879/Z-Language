@@ -114,7 +114,10 @@ fn main() -> i32 {
     }
 
     if (n == 0) {
-        io.eprintln("calc: bad expression");
+        // 统一兜底：具体原因由上面的**具名诊断**（`selfexpr: error[E09xx]: …`）给出；
+        // 这一句只是"这次编译没有产出"，不再冒充原因（历史上它就是全部的可见信息，
+        // 于是差分套件把这种拒绝记作 refused-unnamed）。
+        io.eprintln("calc: no output produced (see the named diagnostic above, if any)");
         return 2;
     }
     // 日志走 stderr，避免污染程序自身输出（z run --cc=self）

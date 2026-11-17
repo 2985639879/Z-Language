@@ -12290,6 +12290,16 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             var aa6 = ao6;
             var al6: usize = 0;
             var asym6: usize = usize_max();
+            if (ce_peek(src, *pos) == 91) {
+                // `for k in [2]i64{ … } { … }`（主语是**数组字面量**）：字面量没有落进
+                // 一个有名字的数组槽，`for` 的遍历需要对一个**已有槽基址**发循环。
+                // 以前是 `calc: bad expression`（refused-unnamed）；现在点名 ——
+                // 参考实现能编，所以这是"我们明确不做"的一项，必须具名。
+                fe_diag("selfexpr", "error[E0901]: `for` 的主语是**数组字面量**", src, *pos, 1,
+                    "：--cc=self 的 `for` 遍历需要一个已分配的数组/切片槽（`let xs = [N]T{…}; for x in xs`）；请先把字面量绑到 `let` 再遍历");
+                * err = true;
+                return c;
+            }
             if (ce_peek(src, *pos) == 34) {
                 // `for c in "hello" { … }`：字符串字面量主语 —— 字面量先落进数据段，再造一个
                 // **临时切片符号**（ptr 槽 + len 槽、元素宽度 1 字节），此后与
@@ -13446,6 +13456,16 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         *pos += 1;
                         // 取元素类型名（`[N]S` 且 S 为结构体 → 结构体数组字面量）
                         ce_skip_ws(src, pos);
+                        // `[N]?T{…}`：元素是**可空**（两槽）→ 元素步长不是 1 槽，本后端的
+                        // 数组布局是一元素一格，塞不下 tag+payload。必须在**取元素类型名之前**
+                        // 判断：`?` 不是标识符字符，`sx_scan_ident` 会原地不动、`tel4` 为 0，
+                        // 于是"事后检查"永远不触发（这一版我写错过一次，靠探针抓到）。
+                        if (ce_peek(src, *pos) == 63) {
+                            fe_diag("selfexpr", "error[E0901]: 可空元素数组 `[", src, *pos, 1,
+                                "…]?T{…}`：--cc=self 的 `?T` 是两槽表示（tag + payload），而数组是一元素一格；请改成 `[N]T` 加一个平行的 `[N]bool` 表示是否有效");
+                            * err = true;
+                            return c;
+                        }
                         let teo4 = *pos;
                         * pos = sx_scan_ident(src, *pos);
                         let tel4 = *pos - teo4;
@@ -15427,6 +15447,15 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             return c;
         }
         ce_skip_ws(src, pos);
+        // **`null` 初始化式**：本后端**没有 null 产生式**（`?T` 只有"从标量提升"这一种来源，
+        // 空值来自 `text.find` 之类的库函数返回）。以前这里一路走到 `fe_expr` 失败，
+        // 报的是 `calc: bad expression`（差分套件记作 refused-unnamed = 缺陷）。现在点名。
+        if (kw_at(src, *pos, "null")) {
+            fe_diag("selfexpr", "error[E0901]: `null` 初始化式", src, *pos, 4,
+                "：--cc=self 没有 null 产生式 —— `?T` 只能由**标量提升**（`let x: ?T = <标量>`）或库函数的可空返回（如 `text.find`）产生；请改用其中一个来源，或在语义上用 `has_x: bool` 表示空");
+            * err = true;
+            return c;
+        }
         let wstart = *pos; // 初始化式起点（判"裸大字面量绑定"用，见 FE_CTX_U64W）
         var ctmp: usize = usize_max();
         if (cop != 0) {

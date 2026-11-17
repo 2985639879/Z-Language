@@ -7016,7 +7016,7 @@ fi
 #     （代码地址）通道、也没有 `fn (…) -> …` 类型表示，所以这类程序只能**点名拒绝**。
 #     两个方向都要点名：**后向**（`fn dbl` 在前）与**前向**（`fn dbl` 在后）——
 #     按源码扫 `fn NAME(` 而不是查函数表，就是为了覆盖前向引用。
-echo "== 79) a function name in value position is a named E0901, never \`calc: bad expression\` =="
+echo "== 79) a function name in value position is a named E0901 (never a bare fallback) =="
 if [ -x "$TMP/zself" ]; then
     FV1="$TMP/fnval_back.z"
     cat > "$FV1" <<'FV1EOF'
@@ -7208,6 +7208,68 @@ OFEOF
     fi
 else
     bad "?T boundary gate: backend missing"
+fi
+
+# 82) **"只拒、不硬做"的形态必须**点名**（不许退化成 `calc: bad expression`）**。
+#     差分套件把没有具名诊断的拒绝记作 refused-unnamed（缺陷）。本后端明说不做的三件事：
+#       * `let x: ?T = null` —— 没有 null 产生式（`?T` 只能由标量提升或库函数返回产生）；
+#       * `[N]?T{…}` —— `?T` 两槽 vs 数组一元素一格；
+#       * `for k in [N]T{…}` —— 遍历需要已分配的槽，字面量没有名字。
+#     （参考实现这三样都能编，所以这是"我们明确不做"，必须具名。）
+echo "== 82) the shapes this backend refuses to do are refused BY NAME =="
+if [ -x "$TMP/zself" ]; then
+    NR="$TMP/namedrefuse"
+    mkdir -p "$NR"
+    cat > "$NR/null.z" <<'NR1EOF'
+module main;
+import std.io;
+fn main() -> !void {
+    let x: ?i64 = null;
+    if (x) |v| { io.print_int(v); } else { io.print_int(0); }
+    io.newline();
+}
+NR1EOF
+    cat > "$NR/optarr.z" <<'NR2EOF'
+module main;
+import std.io;
+fn main() -> !void {
+    let xs = [1]?i64{ 5 };
+    io.print_int(0);
+    io.newline();
+}
+NR2EOF
+    cat > "$NR/forlit.z" <<'NR3EOF'
+module main;
+import std.io;
+fn main() -> !void {
+    for k in [2]i64{7, 0 - 7} {
+        io.print_int(k);
+        io.newline();
+    }
+}
+NR3EOF
+    NR_FAIL=0
+    for f in "$NR"/null.z "$NR"/optarr.z "$NR"/forlit.z; do
+        n=$(basename "$f" .z)
+        rm -f "$NR/$n.bin"
+        if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$f" -o "$NR/$n.bin" >"$NR/$n.log" 2>&1; then
+            bad "named refusal ($n): it compiled, but this backend should refuse it"
+            NR_FAIL=1
+        elif [ -e "$NR/$n.bin" ]; then
+            bad "named refusal ($n): a binary was produced anyway"
+            NR_FAIL=1
+        elif grep -q "E0901" "$NR/$n.log"; then
+            :
+        else
+            bad "named refusal ($n) lacks a named diagnostic: $(head -2 "$NR/$n.log" | tr '\n' ' ')"
+            NR_FAIL=1
+        fi
+    done
+    if [ "$NR_FAIL" = "0" ]; then
+        ok "null initialisers, [N]?T arrays and for-over-array-literal are all refused by NAME (E0901), never a bare fallback"
+    fi
+else
+    bad "named-refusal gate: backend missing"
 fi
 
 echo
