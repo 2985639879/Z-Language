@@ -100,6 +100,7 @@
 | [0087](rfc-0087-windows-runtime-parity.md) | Windows 运行时补齐（文件/线程/channel/网络） | 已实现 | M3-77 |
 | [0088](rfc-0088-windows-server.md) | Windows 服务端（HTTP/1.1 + WebSocket） | 已实现 | M3-79 |
 | [0089](rfc-0089-stage2-selfhosting.md) | 阶段 2 自举（词法/语法/检查/驱动换成 Z）的计划与门禁 | 已接受（计划；阶段 2 未开始） | 计划中 |
+| [0090](rfc-0090-selfhost-fnptr.md) | 自举后端的函数值最小切片（`fn (…) -> T`）施工图：零 ctx 布局改动的 7 步、必守拒绝清单与门禁 | 已接受（方案已定；实现待进行） | 计划中 |
 | [0003](rfc-0003-error-payload.md) | 错误 payload | 已实现（M3-11，标量 ABI） | M3-11 |
 
 > 历史决议：docs/compliance-report.md §2–§5、docs/m1-report.md 附录；每个 RFC 文末有实现记录。

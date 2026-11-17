@@ -1,0 +1,99 @@
+# RFC-0090：自举后端的函数值最小切片（`fn (…) -> T`）
+
+- 状态：**已接受**（方案已定；实现待进行 —— 本文是施工图，不是完成报告）
+- 相关：RFC-0085（自举总纲）、RFC-0089（阶段 2）、`docs/self-hosting.md`
+
+## 1. 为什么需要这份 RFC
+
+`std/selfexpr.z` 目前对 `fn (…) -> T` **整体具名拒绝**（E0901），语料里受影响的至少有
+`tests/cases/fnptr_return.z` 与 `std/{fastcgi,http2,iocp}.z` 的 handler 字段。
+一次性做全（形参 / 字段 / 返回值 / 局部 / 数组元素）风险过大，所以本 RFC 把
+**最小可验证切片**固定下来，并明确"这个切片之外一律具名拒绝"。
+
+## 2. 语言面（以 `docs/m1-language.md` 为准）
+
+- 类型写作 `fn (T1, T2) -> R`（`docs/m1-language.md` §3 类型表、§10.6）。
+  `language-spec/Z-Language-Spec-v8.0.md` 本身**没有**函数类型产生式；规范侧只承认
+  §4.4 的 `dyn Interface` 间接调用。因此这是**实现子集**，不是规范强制项。
+- 值只来自**顶层具名函数**（无闭包、无捕获、无方法值）。
+
+## 3. 参考实现的可观察行为（实测，作为判据）
+
+```z
+module main;
+import std.io;
+fn dbl(x: i32) -> i32 { return x * 2; }
+fn apply(f: fn (i32) -> i32, x: i32) -> i32 { return f(x); }
+fn main() -> i32 { io.print_int(apply(dbl, 21) as i64); io.println(""); return 0; }
+```
+
+`./zig-out/bin/z build … && ./x` → `42`。生成的 C 是 `int32_t (*f)(int32_t)`，
+反汇编 `z_apply` = `mov %rdi,%rax; mov %esi,%edi; pop %rbp; jmp *%rax` ——
+**一个 8 字节字走普通实参寄存器**，间接转移一条指令。
+
+## 4. 最小切片（只做这些）
+
+1. **类型位置**：仅 `fn (i32) -> i32`，且**仅作函数形参类型**。
+   一个寄存器、普通标量 ABI、无 sret、无错误通道、无 `str`。
+2. **值位置**：顶层具名函数**仅可作为** fnptr 形参的实参；被指向的函数必须同样是
+   `fn (x: i32) -> i32`、不可失败、非 `void`/`str`/结构体，且**已登记**（只支持后向引用）。
+3. **调用位置**：fnptr 形参**只能按自己的名字直接调用**，参数**恰好 1 个**；结果在 rax。
+   允许把 fnptr 形参原样转交给另一个 fnptr 形参（`apply(f, 1)`）。
+4. **交付判据**：`apply(dbl, 21)` → `42`，与参考逐字节一致；
+   `tests/cases/fnptr_return.z` **保持拒绝**（它需要 `-> fn …` 与结构体字段），
+   所以差分门禁的计数不变。
+
+## 5. 施工图（全部在 `std/selfexpr.z`，**零 ctx 布局改动**）
+
+关键发现：**不需要新增 ctx 表**。代码地址可以复用既有的 32 位 rip 相对补丁表 ——
+补丁表当前存的偏移都 < 8192，所以用 `1 << 40` 作哨兵编码"函数下标"是无歧义的。
+
+| # | 改动 | 位置（按函数名定位，行号会漂） | 规模 | 风险 |
+|---|---|---|---|---|
+| 1 | 代码地址物化：发 `48 8D 05 disp32`（`lea rax,[rip+…]`，site = c+3，与数据段 `lea` 几何相同）；最终补丁循环里判 `doff >= FE_PATCH_FN_MARK` ⇒ `target = f_start[doff - MARK]`，否则 `code_len + doff` | `compile_fn_core` 的补丁回填循环；新增 `FE_PATCH_FN_MARK` 常量 + 一个 helper | ~20 行 | **安全** |
+| 2 | 形参类型接受：把 `fn (…) -> …` 的形状匹配器写出来（必须整体吃掉 `(…) -> T`；现有"跳到 `,`/`)`"的实现会停在内层 `)` 上） | 形参扫描（`fe_ctx_scan` 的形参循环） | ~45 行 + 15 | 中 |
+| 3 | 间接调用：被调方是**本函数 fnptr 形参**时，`mov rax,[rbp-8*(slot+1)]` + `FF D0`，并**跳过** `cs/cto/ctl/nc` 记录与 `FE_CTX_CALLSRET` 审计格 | 唯一的用户调用发射点（现状只此一处 `e8`） | ~35 行 | 安全 |
+| 4 | 实参分派：被调方第 k 个形参是 fnptr 且实参是裸标识符 ⇒ ① 顶层函数名 → `lea` + 补丁条目（校验签名）；② 本函数的 fnptr 形参 → 传它的槽值 | 实参循环（复用 REF/HPTR/struct 的既有分派套路）+ `fe_fn_param_is_fnptr` helper | ~40 + 35 行 | 中 |
+| 5 | **修 `fe_fn_param_is_str` 的形参走查器**（它按朴素"跳到 `,`"前进）：`fn g(f: fn (i32)->i32, s: str)` 会让它判 `s` 不是 str ⇒ 调用方传 1 个寄存器、callee 读 2 个 = **静默 ABI 错位** | 该 helper 的参数走查循环 | ~10 行 | **最高风险，必须先行修** |
+| 6 | 其余位置的具名拒绝：结构体字段、`let/var` 标注、返回类型（已具名）、`[]fn`/`?fn`/`*fn`/`&fn`、把 fnptr 当标量（`f as i64` 参考是 E0202） | 对应位置各一处 `fe_diag(… "E0901" …)` | ~40 行 | 必须 |
+| 7 | PE 模式（`.exe`）：函数值/间接调用一律先拒绝，直到验证过 | `selfpe` 分支 | ~8 行 | 建议 |
+
+## 6. 必须保持的拒绝清单（全部具名 E0901）
+
+- `fn (…)` 出现在形参以外任何类型位置；
+- 任何非 `fn (i32) -> i32` 的签名（0/2+ 参数、`-> void`、`-> str`、`-> S`、可失败、`&T`）；
+- 函数名出现在 fnptr 实参以外的值位置（`let g = dbl;` / `return dbl;` / 结构体字面量字段 / 数组元素）——
+  **这一条今天已经实现**（按源码扫 `fn NAME(`，前后向都点名），本切片不得让它退化成未具名；
+- fnptr 形参当标量用（`f as i64` / `f + 1` / `print_int(f)` / `f == g`）；
+- 前向引用（被指向的函数在调用点之后定义）；
+- 间接调用参数 ≠ 1、以及间接调用任何**不是**本函数 fnptr 形参的东西；
+- 闭包、匿名 `fn (…) { … }` 值、方法值、fnptr 数组/字段、泛型位置的 `fn`；
+- PE 模式（在验证前）。
+
+## 7. 门禁与回归
+
+新增门禁（`tests/selfhost/run.sh`）：
+1. `apply(dbl, 21)` → `42`，与参考 stdout/rc 逐字节一致；
+2. `tests/cases/fnptr_return.z` **仍然**是具名 E0901 且**不产出二进制**；
+3. 第 6 节每一条拒绝各一条断言（编出来 = FAIL / 有二进制 = FAIL / 没 E0901 = FAIL）；
+4. `str` 在 fnptr 形参**之后**的用例（第 5 项那个静默 ABI 陷阱的回归钉子）。
+
+必跑回归：
+
+```bash
+export PATH=/home/ZLanguage/.toolchain/bin:$PATH
+df -h /                       # 磁盘 >90% 会静默破坏 zig cache（踩过）
+zig build test
+bash tests/run.sh
+bash tests/selfhost/run.sh    # 含 452 格溢出矩阵
+bash tools/ccself_diff.sh --quiet --backend ./zig-out/bin/zself   # differs 0 / refused-unnamed 0
+Z_SELF_BACKEND=./zig-out/bin/zself bash tools/ccself_report.sh     # 32/57 不得下降
+bash tools/fmt_check.sh && bash tools/lint_gate.sh && bash tools/docs_check.sh
+./z test std
+```
+
+## 8. 现在的状态（诚实）
+
+- 该切片**尚未实现**。`fn (…)` 各位置仍整体具名拒绝；`let g = dbl;` 已具名拒绝（M3-233）。
+- 第 5 项的静默 ABI 陷阱**当前不存在**，因为 fnptr 形参还被拒绝 —— 一旦开始接受
+  fnptr 形参，它就会变成真 bug，所以施工顺序是 **5 → 1 → 2 → 3 → 4 → 6 → 7**。
