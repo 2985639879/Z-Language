@@ -7635,6 +7635,52 @@ else
     bad "text.find_from gate: backend missing"
 fi
 
+# 89) **产物性质**：`--cc=self` 出的是**自包含**可执行文件（无 libc、无解释器、系统调用直连）。
+#     这条一直写在 README 里当卖点，但此前**没有门禁**守着它。实测（tests/cases/hello.z）：
+#       自举后端 → 476 B、`file` 报 "statically linked"、`ldd` 报"不是动态可执行文件"；
+#       参考后端 → 1,797,808 B。相差约 3800 倍 —— 这就是"没有运行时"的具体形状。
+echo "== 89) --cc=self output is self-contained (statically linked, tiny, no interpreter) =="
+if [ -x "$TMP/zself" ]; then
+    SH_SRC="$ROOT/tests/cases/hello.z"
+    rm -f "$TMP/h89_self.bin" "$TMP/h89_ref.bin"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$SH_SRC" -o "$TMP/h89_self.bin" >/dev/null 2>&1 \
+        && ./zig-out/bin/z build "$SH_SRC" -o "$TMP/h89_ref.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/h89_self.bin" "$TMP/h89_ref.bin" 2>/dev/null
+        "$TMP/h89_self.bin" >"$TMP/h89_self.out" 2>/dev/null
+        "$TMP/h89_ref.bin" >"$TMP/h89_ref.out" 2>/dev/null
+        H89_SZ=$(stat -c%s "$TMP/h89_self.bin" 2>/dev/null || echo 0)
+        H89_RZ=$(stat -c%s "$TMP/h89_ref.bin" 2>/dev/null || echo 0)
+        H89_OK=1
+        if ! cmp -s "$TMP/h89_self.out" "$TMP/h89_ref.out"; then
+            bad "self-built binary output differs from the reference: '$(cat "$TMP/h89_self.out" | tr '\n' ' ')' vs '$(cat "$TMP/h89_ref.out" | tr '\n' ' ')'"
+            H89_OK=0
+        fi
+        if [ "$H89_SZ" -gt 65536 ]; then
+            bad "self-built binary is ${H89_SZ} B (> 64 KiB): it is supposed to have no runtime at all"
+            H89_OK=0
+        fi
+        if [ "$H89_RZ" -gt 0 ] && [ "$((H89_SZ * 10))" -ge "$H89_RZ" ]; then
+            bad "self-built binary (${H89_SZ} B) is not at least 10x smaller than the reference (${H89_RZ} B) - check for an accidentally linked runtime"
+            H89_OK=0
+        fi
+        if command -v file >/dev/null 2>&1; then
+            if file "$TMP/h89_self.bin" | grep -q "statically linked"; then
+                :
+            else
+                bad "self-built binary is not statically linked: $(file "$TMP/h89_self.bin")"
+                H89_OK=0
+            fi
+        fi
+        if [ "$H89_OK" = "1" ]; then
+            ok "--cc=self artifact: ${H89_SZ} B vs reference ${H89_RZ} B ($((H89_RZ / H89_SZ))x smaller), statically linked, same stdout - no libc, no interpreter"
+        fi
+    else
+        bad "self-contained-artifact gate: one of the two builds failed"
+    fi
+else
+    bad "self-contained-artifact gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
