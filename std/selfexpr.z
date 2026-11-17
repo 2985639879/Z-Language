@@ -12699,6 +12699,30 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             c = cg_ld_q(code, c, obase + 1); // rax = payload
             c = cg_st_q(code, c, bslot); // → 绑定槽
             var bsym = fe_sym_find(so, sl, *ns, src, bo1, bl1);
+            // **绑定的作用域**：`if (x) |v| { … }` 的 `v` 只在 then 块里可见。
+            // 以前这里无条件写 `VKIND/VBASE/SW/U64W`，于是**同名的外层符号被永久改掉**：
+            //   `let v: i64 = 100; let x: ?i64 = 5; if (x) |v| {} io.print_int(v);`
+            //   参考打印 100，本后端打印 5 —— 静默错值（最坏的一类）。
+            // 更糟的是 `else` 分支和块之后读到的是**未初始化的绑定槽**（实测 4195229）。
+            // 所以：先快照（若同名符号已存在），then 块结束后**恢复**；新符号则用长度 0
+            // 墓碑隐藏（`fe_sym_find` 按 `*(sl+i) == len` 匹配，0 长度的条目永不会被命中）。
+            let bsym_existed = bsym != usize_max();
+            var snap_vkind: usize = 0;
+            var snap_vbase: usize = 0;
+            var snap_arr: usize = 0;
+            var snap_u8sl: usize = 0;
+            var snap_elem: usize = 0;
+            var snap_u64w: usize = 0;
+            var snap_sw: usize = 0;
+            if (bsym_existed) {
+                snap_vkind = *(ctx + FE_CTX_VKIND + bsym);
+                snap_vbase = *(ctx + FE_CTX_VBASE + bsym);
+                snap_arr = *(ctx + FE_CTX_ARR + bsym);
+                snap_u8sl = *(ctx + FE_CTX_U8SL + bsym);
+                snap_elem = *(ctx + FE_CTX_ELEM + bsym);
+                snap_u64w = *(ctx + FE_CTX_U64W + bsym);
+                snap_sw = *(ctx + FE_CTX_SW + bsym);
+            }
             if (bsym == usize_max()) {
                 bsym = *ns;
                 * (so + bsym) = bo1;
@@ -12728,6 +12752,22 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             }
             if (ce_peek(src, *pos) == 125) {
                 *pos += 1;
+            }
+            // **作用域结束**：then 块编译完就恢复（`else` 与块之后必须看到原来的符号）。
+            if (bsym_existed) {
+                *(ctx + FE_CTX_VKIND + bsym) = snap_vkind;
+                * (ctx + FE_CTX_VBASE + bsym) = snap_vbase;
+                * (ctx + FE_CTX_ARR + bsym) = snap_arr;
+                * (ctx + FE_CTX_U8SL + bsym) = snap_u8sl;
+                * (ctx + FE_CTX_ELEM + bsym) = snap_elem;
+                * (ctx + FE_CTX_U64W + bsym) = snap_u64w;
+                * (ctx + FE_CTX_SW + bsym) = snap_sw;
+            } else {
+                *(sl + bsym) = 0; // 墓碑：这个名字在块外不可见
+            }
+            if (not cg_slot_mark(ctx, bslot)) {
+                *err = true;
+                return c;
             }
             ce_skip_ws(src, pos);
             if (kw_at(src, *pos, "else")) {
@@ -15505,6 +15545,21 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         // 窄无符号（u8/u16/u32）时按宽度判越界并陷阱（与参考的 `zrt_add_u8` 等同一可观察行为：
         // stderr 一行 + 退出码 134）。宽度来源：本次声明的标注（`let x: u8 = …`）优先，
         // 赋值语句用符号登记时记下的宽度（FE_CTX_SW）。
+        if (opt_ann) {
+            // **`?T` 提升的载荷也要按 T 的宽度检查**：`let x: ?i8 = 200;` 参考前端直接报
+            // E0202（字面量装不下 i8），本后端以前**照样把 200 存进 payload** 并打出来 ——
+            // 静默接受一个非法程序。这里在写 payload 之前按 T 的宽度判越界（越界 → 陷阱，
+            // 与既有的 checked 算术同一可观察行为），绝不静默。宽度取标注里的内层类型。
+            let owcode = fe_annot_opt_wcode(src, ann_o, ann_e);
+            c = cg_wcheck_signed(code, c, ctx, owcode, err);
+            if (*err) {
+                return c;
+            }
+            c = cg_wcheck_unsigned(code, c, ctx, owcode, err);
+            if (*err) {
+                return c;
+            }
+        }
         if (not opt_ann) {
             var wcode: usize = 0;
             if (is_let and ann_e > ann_o) {
@@ -16420,6 +16475,41 @@ fn fe_operand_wcode(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: *m
 /// 同型判定：`v + 100`（v 是 i32）里字面量没有自己的宽度，但参考实现的 peer type
 /// resolution 会把它定成 i32，所以按另一侧的宽度检查是对的。
 /// 只认纯数字：`0 - 5`（减法表达式）、`-v`（一元负）、`x.f`（字段）都不算。
+/// 源码里是否存在名为 `src[off..off+len)` 的**函数定义**（`fn NAME(`）。
+/// 为什么按源码扫而不是查函数表：函数表是**单遍增量**填的，前向引用（调用点在被调方之前）
+/// 查不到；而"函数名当值用"这类拒绝必须前后向都能点名，否则前向写法会退化成
+/// `calc: bad expression`（差分套件把那种叫 refused-unnamed，是本项目最讨厌的一类）。
+fn fe_src_has_fn_named(src: str, off: usize, len: usize) -> bool {
+    if (len == 0) {
+        return false;
+    }
+    var p: usize = 0;
+    while (p + 2 < @len(src)) {
+        // 找一个 `fn` 词（前一个字节不是标识符字符，后一个字节是空白）
+        if (src[p] == 102 and src[p + 1] == 110 and (p == 0 or not fe_is_ident_byte(src[p - 1]))) {
+            var q = p + 2;
+            if (q < @len(src) and fe_is_space_byte(src[q])) {
+                while (q < @len(src) and fe_is_space_byte(src[q])) {
+                    q += 1;
+                }
+                let no = q;
+                let na = sx_scan_ident(src, q);
+                if (na - no == len and str_eq_at(src, no, off, len)) {
+                    var r = na;
+                    while (r < @len(src) and fe_is_space_byte(src[r])) {
+                        r += 1;
+                    }
+                    if (r < @len(src) and src[r] == 40) {
+                        return true;
+                    }
+                }
+            }
+        }
+        p += 1;
+    }
+    return false;
+}
+
 fn fe_operand_is_int_lit(src: str, from: usize, to: usize) -> bool {
     var p = from;
     while (p < to and fe_is_space_byte(src[p])) {
@@ -17894,6 +17984,23 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         // 变量（可能是结构体：后跟 `.字段`）；不是变量时尝试**枚举常量** `Enum.variant`
         let sym = fe_sym_find(so, sl, *ns, src, no, nl);
         if (sym == usize_max()) {
+            // **函数名出现在值位置**（`let g = dbl;` / `return dbl;` / `Ops{ op: inc }`）：
+            // 以前这里一路走到最后变成 `calc: bad expression` —— 差分套件把没有具名诊断的
+            // 拒绝记为 refused-unnamed（缺陷）。现在**点名拒绝**：本后端没有函数值/间接调用。
+            {
+                var ek0 = *pos;
+                while (ek0 < @len(src) and fe_is_space_byte(src[ek0])) {
+                    ek0 += 1;
+                }
+                let followed_call = ek0 < @len(src) and src[ek0] == 40;
+                let followed_dot = ek0 < @len(src) and src[ek0] == 46;
+                if (not followed_call and not followed_dot and fe_src_has_fn_named(src, no, nl)) {
+                    fe_diag("selfexpr", "error[E0901]: 函数名 `", src, no, nl,
+                        "` 出现在**值位置**：--cc=self 没有函数值（代码地址）通道，也没有 `fn (…) -> …` 类型表示，所以函数名只能出现在调用位置 `name(…)`；请改成直接调用、或用一个整数标签 + `match`/`if` 派发");
+                    * err = true;
+                    return c0;
+                }
+            }
             var ek = *pos;
             while (ek < @len(src) and (src[ek] == 32 or src[ek] == 9 or is_line_end(src[ek]))) {
                 ek += 1;
@@ -18298,6 +18405,17 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             var tq = tf1;
             while (tq > tp and fe_is_space_byte(src[tq - 1])) {
                 tq -= 1;
+            }
+            // **字段本身是 `?T`**：本后端的 `?T` 是**两槽**（tag + payload），而结构体布局是
+            // 一字段一格 —— 于是 `s.x` 会读到 tag 槽（或 payload，取决于槽基址），
+            // 参考实现则直接报 `error[E0202]: cannot cast '?i64' to 'i64'`。
+            // 以前这里**静默接受**并打印出 payload（实测 `struct S { x: ?i64 }` + 3000000000
+            // 打印 3000000000 而参考拒绝编译）。在**使用点**点名拒绝。
+            if (tq > tp and src[tp] == 63) {
+                fe_diag("selfexpr", "error[E0901]: 结构体字段 ", src, foff, flen2,
+                    " 本身是 `?T`（可空）：--cc=self 的 `?T` 是两槽表示（tag + payload），而结构体布局是一字段一格 —— 读 `s.x` 会取到 tag 或 payload 之一，参考实现也拒绝把 `?T` 当标量用；请把可空值拆成 `x: T` + `has_x: bool` 两个字段");
+                * err = true;
+                return c0;
             }
             if (tq > tp and fe_ctx_find_struct(ctx, src, tp, tq - tp) != usize_max()) {
                 fe_diag("selfexpr", "error[E0901]: 嵌套结构体字段 ", src, foff, flen2,

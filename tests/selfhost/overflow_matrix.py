@@ -284,6 +284,13 @@ def main():
         rr, rs = rc_of(pr), rc_of(ps)
         ok = rr == rs and pr.stdout == ps.stdout
         want_rc = 134 if trap else 0
+        # **用完就删**：每格两个静态可执行文件约 1 MB，452 格全留着会吃掉近 1 GB ——
+        # 本机 /tmp 在根分区上，曾经把它跑到 100%（那次失败的真正原因是磁盘，不是代码）。
+        for b in (ref_bin, self_bin):
+            try:
+                os.unlink(b)
+            except OSError:
+                pass
         if ok and rr == want_rc:
             return (name, "", True)
         return (name, "ref rc=%d out=%r | self rc=%d out=%r (want rc=%d)"

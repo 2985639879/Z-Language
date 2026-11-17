@@ -7011,6 +7011,205 @@ else
     bad "--deny-frontend gate: backend missing"
 fi
 
+# 79) **函数名当值用 → 具名 E0901**（不许退化成 `calc: bad expression`）。
+#     差分套件把"没有具名诊断的拒绝"记为 refused-unnamed（缺陷）。本后端没有函数值
+#     （代码地址）通道、也没有 `fn (…) -> …` 类型表示，所以这类程序只能**点名拒绝**。
+#     两个方向都要点名：**后向**（`fn dbl` 在前）与**前向**（`fn dbl` 在后）——
+#     按源码扫 `fn NAME(` 而不是查函数表，就是为了覆盖前向引用。
+echo "== 79) a function name in value position is a named E0901, never \`calc: bad expression\` =="
+if [ -x "$TMP/zself" ]; then
+    FV1="$TMP/fnval_back.z"
+    cat > "$FV1" <<'FV1EOF'
+module main;
+import std.io;
+fn dbl(x: i32) -> i32 {
+    return x * 2;
+}
+fn main() -> !void {
+    let g = dbl;
+    io.print_int(0);
+    io.newline();
+}
+FV1EOF
+    FV2="$TMP/fnval_fwd.z"
+    cat > "$FV2" <<'FV2EOF'
+module main;
+import std.io;
+fn main() -> !void {
+    let g = later;
+    io.print_int(0);
+    io.newline();
+}
+fn later(x: i32) -> i32 {
+    return x + 1;
+}
+FV2EOF
+    FV_FAIL=0
+    for pair in "back:$FV1" "fwd:$FV2"; do
+        tag=${pair%%:*}; srcf=${pair#*:}
+        if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$srcf" -o "$TMP/fnv.bin" >"$TMP/fnv.log" 2>&1; then
+            bad "function-name-as-value ($tag) was compiled (it must be refused)"
+            FV_FAIL=1
+        elif grep -q "E0901" "$TMP/fnv.log" && grep -q "值位置" "$TMP/fnv.log"; then
+            :
+        else
+            bad "function-name-as-value ($tag) lacks a NAMED diagnostic: $(head -2 "$TMP/fnv.log" | tr '\n' ' ')"
+            FV_FAIL=1
+        fi
+    done
+    if [ "$FV_FAIL" = "0" ]; then
+        ok "function names used as values are refused by NAME (E0901) for both backward and forward references"
+    fi
+else
+    bad "function-name-as-value gate: backend missing"
+fi
+
+# 80) **`if (x) |v|` 绑定的作用域**：`v` 只在 then 块里可见。以前这里无条件改写同名外层符号的
+#     `VKIND/VBASE`（且从不恢复），于是
+#       `let v: i64 = 100; let x: ?i64 = 5; if (x) |v| {} io.print_int(v);`
+#     参考打印 100、本后端打印 5 —— **静默错值**（本项目最不能接受的一类）。
+#     更糟的是 `else` 与块之后读到**未初始化的绑定槽**（实测一个固定的垃圾值 4195229）。
+#     修法：then 块结束即**恢复快照**；新符号用长度 0 墓碑隐藏（`fe_sym_find` 按长度匹配）。
+#     本门禁跑 4 个变体：同名外层标量 / 遮蔽形参 / 嵌套同名 / 混类型（外层 u8 不能被 ?i64 载荷顶掉）。
+echo "== 80) the `if (x) |v|` binding is scoped: outer symbols survive the block =="
+if [ -x "$TMP/zself" ]; then
+    SCOPES="$TMP/optscope"
+    mkdir -p "$SCOPES"
+    cat > "$SCOPES/outer.z" <<'SC1EOF'
+module main;
+import std.io;
+fn main() -> !void {
+    let v: i64 = 100;
+    let x: ?i64 = 5;
+    if (x) |v| {}
+    io.print_int(v);
+    io.newline();
+}
+SC1EOF
+    cat > "$SCOPES/param.z" <<'SC2EOF'
+module main;
+import std.io;
+fn f(v: i64) -> void {
+    let x: ?i64 = 5;
+    if (x) |v| {
+        io.print_int(v);
+        io.newline();
+    }
+    io.print_int(v);
+    io.newline();
+}
+fn main() -> !void { f(77); }
+SC2EOF
+    cat > "$SCOPES/nested.z" <<'SC3EOF'
+module main;
+import std.io;
+fn main() -> !void {
+    let a: ?i64 = 5;
+    let b: ?i64 = 7;
+    if (a) |v| {
+        if (b) |v| {
+            io.print_int(v);
+            io.newline();
+        }
+        io.print_int(v);
+        io.newline();
+    }
+}
+SC3EOF
+    cat > "$SCOPES/mixed.z" <<'SC4EOF'
+module main;
+import std.io;
+fn main() -> !void {
+    let u: u8 = 200;
+    let x: ?i64 = 3000000000;
+    if (x) |u| {
+        io.print_int(u);
+        io.newline();
+    }
+    io.print_int(u as i64);
+    io.newline();
+}
+SC4EOF
+    SC_FAIL=0
+    for f in "$SCOPES"/outer.z "$SCOPES"/param.z "$SCOPES"/nested.z "$SCOPES"/mixed.z; do
+        n=$(basename "$f" .z)
+        rm -f "$SCOPES/$n.ref" "$SCOPES/$n.self"
+        if ./zig-out/bin/z build "$f" -o "$SCOPES/$n.ref" >/dev/null 2>&1 \
+            && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$f" -o "$SCOPES/$n.self" >/dev/null 2>&1; then
+            chmod +x "$SCOPES/$n.ref" "$SCOPES/$n.self" 2>/dev/null
+            "$SCOPES/$n.ref" >"$SCOPES/$n.refout" 2>/dev/null
+            "$SCOPES/$n.self" >"$SCOPES/$n.selfout" 2>/dev/null
+            if ! cmp -s "$SCOPES/$n.refout" "$SCOPES/$n.selfout"; then
+                bad "optional binding scope ($n): ref='$(cat "$SCOPES/$n.refout" | tr '\n' ' ')' self='$(cat "$SCOPES/$n.selfout" | tr '\n' ' ')'"
+                SC_FAIL=1
+            fi
+        else
+            bad "optional binding scope ($n): build failed"
+            SC_FAIL=1
+        fi
+    done
+    if [ "$SC_FAIL" = "0" ]; then
+        ok "optional binding is scoped: outer scalar / shadowed parameter / nested same name / mixed types all match the reference byte for byte"
+    fi
+else
+    bad "optional binding scope gate: backend missing"
+fi
+
+# 81) **`?T` 的两条"不许静默"边界**：
+#     (a) `let x: ?i8 = 200;` —— 参考前端报 E0202（字面量装不下 i8）；本后端以前把 200
+#         存进 payload 打出来。现在按 T 的宽度检查（越界 → 陷阱 rc=134）。
+#     (b) `struct S { x: ?i64 }` 然后 `s.x` —— 本后端 `?T` 是两槽、结构体是一字段一格，
+#         读出来会拿到 tag 或 payload 之一；以前**静默打印 payload**，现在点名 E0901。
+echo "== 81) ?T never silently accepts an out-of-range payload or a struct field =="
+if [ -x "$TMP/zself" ]; then
+    OVW="$TMP/optwidth.z"
+    cat > "$OVW" <<'OWEOF'
+module main;
+import std.io;
+fn main() -> !void {
+    let x: ?i8 = 200;
+    if (x) |p| {
+        io.print_int(p as i64);
+        io.newline();
+    }
+}
+OWEOF
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$OVW" -o "$TMP/optwidth.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/optwidth.bin" 2>/dev/null
+        "$TMP/optwidth.bin" >/dev/null 2>&1
+        if [ "$?" = "134" ]; then
+            ok "?i8 payload is width-checked: 200 traps instead of being stored and printed"
+        else
+            bad "?i8 out-of-range payload was accepted silently"
+        fi
+    else
+        ok "?i8 out-of-range payload is refused at build time"
+    fi
+    OVFL="$TMP/optfield.z"
+    cat > "$OVFL" <<'OFEOF'
+module main;
+import std.io;
+struct S {
+    x: ?i64
+}
+fn main() -> !void {
+    let s = S { x: 3000000000 };
+    io.print_int(s.x as i64);
+    io.newline();
+}
+OFEOF
+    rm -f "$TMP/optfield.bin"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$OVFL" -o "$TMP/optfield.bin" >"$TMP/optfield.log" 2>&1; then
+        bad "a ?T struct field was read as a scalar (it must be refused)"
+    elif [ ! -e "$TMP/optfield.bin" ] && grep -q "E0901" "$TMP/optfield.log"; then
+        ok "?T struct fields are refused by name (E0901), never read as a scalar"
+    else
+        bad "?T struct field refusal lost its name: $(head -2 "$TMP/optfield.log" | tr '\n' ' ')"
+    fi
+else
+    bad "?T boundary gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
