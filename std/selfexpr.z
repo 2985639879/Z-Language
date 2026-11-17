@@ -18527,13 +18527,13 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
 /// 一次编译最多接受几个 `import`（每个 import 对应一个模块文件）。
 /// 一条源码里允许的 `import` 条数上限（物理容量 16，见 `fe16()`）。
 ///
-/// **为什么仍是 4 而不是 8（实测，M3-238）**：`tests/cases/stdlib_api.z` 用 5 个 import，
-/// 看上去只要把预算提到 8 就能推进。实测提到 8 之后，它**没有变好**：编译仍然失败，而且
-/// **后端零诊断输出** —— 差分工具当场报 `refused-unnamed 1`（M3-238 的门禁 63 会因此变红）。
-/// 也就是说：预算**不是**真正的拦路石，真正的拦路石是 `mem.arena_init(64)`（跨模块 class
-/// 构造函数）这条**没有具名诊断**的失败路径。顺序必须先"把那条路径点名"，再谈抬预算。
-/// 这一条写在这里，是为了让下一个人不再重复"抬预算试试"这一轮。
-const FE_MAX_IMPORTS: usize = 4;
+/// **历史（两次实测，值得留档）**：M3-238 把 4 抬到 8 时，`tests/cases/stdlib_api.z` 变成
+/// **零诊断失败**（差分工具报 `refused-unnamed 1`），所以当时回退到 4 并写下"先点名再抬"。
+/// M3-239 用二分法找到那条零诊断路径（`let f = text.index_of(...) orelse 0;` —— 两槽绑定
+/// 分支吃掉分号就 `continue`）并给它加了具名 E0901；**现在再抬到 8 是安全的**：
+/// 同一个程序的拒绝变成具名的（先命中 `text.*` 形态、再命中 `mem.arena_init` 的固定面），
+/// `refused-unnamed` 保持 0。于是本常量按物理容量的 1/2 取值。
+const FE_MAX_IMPORTS: usize = 8;
 /// 合并后的源码上限（字节）：主文件 + 所有被导入模块必须装得下。
 const FE_MAX_SRC: usize = 65536;
 /// 路径缓冲上限（项目目录 + 依赖相对路径 + `/src/<name>.z`）。
