@@ -7564,6 +7564,19 @@ else
     bad "seed-41 gate: backend or python3 missing"
 fi
 
+# 87) **门禁自检**：证明"绝不静默"的**检测器**本身是活的（见 tools/gate_selftest.sh）。
+#     M3-249/250 的教训：门禁"在跑"不等于它"会查" —— perf 的上限判定曾因变量遮蔽从未执行。
+echo "== 87) the never-silent detector itself is alive (fake silent backend must trip it) =="
+if [ -x "$ROOT/tools/gate_selftest.sh" ]; then
+    if GS_OUT=$(bash "$ROOT/tools/gate_selftest.sh" 2>&1); then
+        ok "gate self-test: $(echo "$GS_OUT" | grep -c '^ok') checks - a zero-output backend trips the detector, a named one does not, and the real backend still compiles the probe"
+    else
+        bad "gate self-test failed: $(echo "$GS_OUT" | tr '\n' ' ')"
+    fi
+else
+    bad "tools/gate_selftest.sh missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
