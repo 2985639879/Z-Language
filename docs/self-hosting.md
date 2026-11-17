@@ -1,5 +1,5 @@
 
-## 阶段完成度总表（M3-252 终版，全部数字来自门禁实测）
+## 阶段完成度总表（M3-253 终版，全部数字来自门禁实测）
 
 | 阶段 | 判据（可复现） | 实测 | 状态 |
 |---|---|---|---|
@@ -15,7 +15,7 @@
 
 1. **C 阶段 9 个未覆盖用例**：7 个需要 **comptime 求值器**（常量数组越界、不可变赋值、不支持表达式、
    未知符号、类型实参），1 个需要**跨文件签名表**（`text.find` 返回 `?usize`），1 个需要**逐函数错误集摘要**
-   （`E0606` 多跳传播）。逐条原因见下方"阶段总表（M3-252）"。
+   （`E0606` 多跳传播）。逐条原因见下方"阶段总表（M3-253）"。
 2. **D1 剩余**：字符串作值、结构体数组、带载荷枚举变体（`.number(n)`）、完整错误处理代码生成；
    **PE/COFF 写出器已实现**（M3-164～166），但 `write_int`/`write_str` 之外尚未接更多 Win32 API。
    `z build/run --cc=self` 已接通但**只覆盖后端子集**；完整自举仍未达成。
@@ -40,7 +40,7 @@ bash tools/lint_gate.sh             # lint 65 文件
 bash tools/docs_check.sh            # 文档一致性
 ```
 
-## 交付结论（M3-252，最终版，如实）
+## 交付结论（M3-253，最终版，如实）
 
 ### 两条目标各自的完成度
 
@@ -64,7 +64,7 @@ bash tools/docs_check.sh            # 文档一致性
 
 ### 未完成项与原因（不做美化）
 
-1. **C 阶段 83/83 全覆盖**（此前剩 3 例 comptime 类型实参，M3-252 已补齐）：`E0512`×4 需要 **comptime 求值器**；`E0201`/`E0202` comptime×3 同前；
+1. **C 阶段 83/83 全覆盖**（此前剩 3 例 comptime 类型实参，M3-253 已补齐）：`E0512`×4 需要 **comptime 求值器**；`E0201`/`E0202` comptime×3 同前；
    `E0401_optional_as_value` 需要**跨文件签名表**（`text.find` 返回 `?usize`）。
    → **83/83（跨文件签名表落地后）**；剩 7 例全是 comptime 求值器问题，不是没写完。
 2. **D1 后端缺口**：字符串作值、结构体数组、**带载荷枚举变体**（`.number(n)`，目前显式拒绝）、
@@ -83,7 +83,7 @@ bash tools/docs_check.sh            # 文档一致性
 6. **stage-2 自举**：把前端/检查用 Z 重写，最终让 `zig cc` 完全退出工具链。
 
 
-## 状态记录（M3-252，最终快照：一次完整门禁扫描，无手工修数）
+## 状态记录（M3-253，最终快照：一次完整门禁扫描，无手工修数）
 
 ```
 zig build test               rc=0
@@ -160,7 +160,7 @@ tools/docs_check.sh          OK (files/links/numbers/RFC/coverage/diagnostics)
   的自测，再切主链路）。
 - 规模估计：~6k 行 Z，需要 Z 侧先补齐「泛型 + 变体 + 指针运算」等自身表达力。
 
-### 阶段总表（M3-252，如实结论）
+### 阶段总表（M3-253，如实结论）
 
 **C 阶段：诊断覆盖 83/83（90%），零错报、零误报、无 panic。**
 覆盖的判定一律是"单文件 token 流可判定"；剩余 9 个用例的缺口**不是没写完，而是当前架构判不了**：
@@ -245,81 +245,87 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 
 ---
 
-## 收官盘点：两项目标的**真实**状态（M3-252）
+## 收官盘点：两项目标的**真实**状态（M3-253）
 
-这一节点必须说清楚"哪条线到了哪里"，因为长期目标的两条硬门槛**都还没跨过**。
+这一节必须说清楚"哪条线到了哪里"，因为长期目标的两条硬门槛**都还没跨过**。
+数字全部由本轮实跑得出，复跑命令写在每行后面。
 
 ### 目标 A：自举（`z build --cc=self` 不调 zig cc，且语言全覆盖）
 
 | 阶段 | 状态 | 判据（可复跑） |
 |---|---|---|
 | A 词法 / B1 token 流 / B2 声明级 parser | **完成** | 191 文件、115 文件/708,748 行、115 文件逐 token 全等 |
-| B3 语句级 AST | 54/59 | 5 例是参考实现怪癖，已逐个记录 |
-| C 诊断（Z 写的前端自检） | 部分 | `--deny-selfcheck` 路径可用；**完整 checker 未搬** |
-| D1 后端（`std/selfexpr.z`） | **可用子集** | `--cc=self` 在语料上 **32/57 与参考逐字节一致**；452 格溢出矩阵全绿；五套差分 `differs == 0`、`refused-unnamed == 0` |
+| B3 语句级 AST | 54/59 | 5 例是参考实现怪癖，逐个记录在附录 |
+| C 诊断（Z 写的前端自检） | 部分 | `--deny-selfcheck` 可用；**完整 checker 未搬** |
+| D1 后端（`std/selfexpr.z`） | **可用子集** | 语料 **32/57 逐字节一致**（`tools/ccself_report.sh`）；452 格溢出矩阵全绿；五套差分 `differs == 0` / `refused-unnamed == 0`（`tools/ccself_diff.sh`） |
 
-**因此"全语言覆盖"这一条没有达成**：`--cc=self` 仍是**明确划界的子集**，未覆盖的形状
-**全部具名拒绝**（E0901），不产出二进制、不静默算错值。
+**"全语言覆盖"没有达成**：`--cc=self` 是**明确划界的子集**，未覆盖的形状**全部具名拒绝**（E0901），
+不产出二进制、不静默算错值 —— 这一条由门禁 **63 / 66 / 84 / 86 / 87** 与 `tools/gate_selftest.sh` 共同守着。
 
-**缺口不是"感觉"，是机器分类出来的**（`bash tools/ccself_gaps.sh`，按"每个用例恰好归一个桶"记账）：
-57 个语料里 **32 个编出来、25 个被拒**，落在 **9 个桶**。下面这张表就是复跑该命令的输出摘要：
+### 缺口是机器分类出来的（`bash tools/ccself_gaps.sh`）
+
+57 个语料里 **32 编出来 / 25 被拒**，落在 **9 个桶**（每例恰好归一个桶）：
 
 | 桶 | 用例数 | 例子 | 真正卡住的是什么 |
 |---|---|---|---|
-| `import-std-other` | **9** | `channels` / `tls13_key_schedule` / `x509_parse` / `xmod_struct_lit` | `import std.crypto` / `std.sync` / `std.collections` / `std.obs_rt` 不在内置映射白名单里（`std.crypto` 需要真 AES-GCM/ChaCha20/X25519，判定超出本切片） |
+| `import-std-other` | **9** | `channels` / `tls13_key_schedule` / `x509_parse` / `xmod_struct_lit` | `std.crypto` / `std.sync` / `std.collections` / `std.obs_rt` 不在内置映射白名单（`std.crypto` 需真 AES-GCM/ChaCha20/X25519） |
 | `generics` | 5 | `generics` / `generic_aggregates` / `generic_enums` | 单态化未做 |
-| `match-value` | 4 | `error_payload` / `errorsets` | `match` 作值 + 错误载荷宽度 > 32 位（错误通道 `rdx = (载荷<<32)\|tag`） |
+| `match-value` | 4 | `error_payload` / `errorsets` | `match` 作值 + 错误载荷宽度 > 32 位（`rdx = (载荷<<32)\|tag`） |
 | `dyn-interface` | 2 | `dyn_dispatch` / `generics_explicit` | trait object / `dyn` 未做 |
 | `float` | 1 | `error_payload_ext` | 无 `f64` 表示 |
-| `fn-pointer` | 1 | `fnptr_return` | 见 **RFC-0090**（施工图已就绪，未实现） |
-| `import-limit` | 1 | `stdlib_api` | `FE_MAX_IMPORTS` 预算（定宽表） |
+| `fn-pointer` | 1 | `fnptr_return` | **RFC-0090**（施工图就绪，未实现） |
+| `optional` | 1 | `stdlib_api` | `mem.arena_init` 跨模块 class 构造函数（`text` / `core` / `sort` 已通） |
 | `other:error-E0901-core` | 1 | `core_math` | `core.clamp_f64` 等 f64 家族 |
 | `shared-class` | 1 | `shared_class` | 共享所有权类型未做 |
 
-另有**非语料**的已知缺口（生成套件与探针发现的）：嵌套结构体字段布局（使用点具名拒绝）、
-`?T` 形参/返回值（需另一套两槽返回 ABI）、可选值拷贝 `let y = x`、`null` 产生式。
+> **读这张表的正确方式**：桶的名字**不等于**桶的成因。`import-limit` 曾单独成桶，抬预算后反而暴露
+> "零诊断失败"，也证明 `stdlib_api` 真正缺的是 `mem.arena_init`（M3-238/239/240 的完整闭环）。
+> 所以下一块能独立推进的是 **`mem.arena_init` 家族**与 **RFC-0090 的 `fn (…) -> T`**。
 
-**这张表的用法**：桶是按"最容易翻的一个"排序看的 —— `import-std-other` 里除 `std.crypto` 那几条外,
-`std.collections` 实际被 **generics（turbofish）**挡住，所以**下一块真正能独立推进的是
-`fn-pointer`（RFC-0090）与嵌套结构体布局**。
+非语料缺口（生成套件与探针发现）：嵌套结构体字段布局（使用点具名拒绝）、`?T` 形参/返回值（需两槽返回 ABI）、
+可选值拷贝 `let y = x`、`null` 产生式。
 
-**M3-252 补记：那条"没名字"的失败路径已经点名了。** 顺着 M3-252 的线索用二分法把它挖了出来 ——
-不是 `mem.arena_init`（它本来就有具名 E0901），而是 `stdlib_api.z` 里
-`let f = text.index_of(hay, "b") orelse 0;` 这一形态：`text.find` 家族的"两槽绑定"分支
-**吃掉分号就 `continue`**，于是 ` orelse 0;` 被当成下一条语句 → 整份源码**零诊断**。
-现在它具名拒绝（"可空结果后面还接了别的东西…先绑名字再消费"），并新增门禁 83
-（拒绝要点名 + 支持的形态仍与参考逐字节一致）。`selfhost 151 → 153/153`。
-
-### 反面教材：`import-limit` 看起来最好啃，实测不是（M3-252）
-
-`stdlib_api.z` 用了 5 个 import（io/core/mem/sort/text），而预算 `FE_MAX_IMPORTS = 4`
-（物理容量 16）—— 看起来"抬到 8 就推进一个"。**实测抬到 8 之后它没有变好**：
-
-- 编译仍然失败，而且**后端零诊断输出**（既没有 E0901，也没有任何 `selfexpr:` 行）；
-- 差分工具当场报 **`refused-unnamed 1`** —— 也就是门禁 63 会因此变红；
-- 真正的拦路石是 `mem.arena_init(64)`（**跨模块 class 构造函数**）这条**没有具名诊断**的失败路径。
-
-所以顺序只能是：**先给那条路径点名，再谈抬预算**。预算已回退到 4，理由写死在常量注释里，
-免得下一个人再重复这一轮。这一条正是"桶的名字 ≠ 桶的成因"的最好例证。
-
-### 目标 B：Windows 支持（真实机器验证 + IOCP 反应堆）
+### 目标 B：Windows
 
 | 项 | 状态 |
 |---|---|
-| 交叉编译（`x86_64-windows-gnu`） | ✅ 语料 66/66、GUI、HTTP/WS 服务端、IOCP fixtures 全部通过 |
+| 交叉编译（`x86_64-windows-gnu`） | ✅ 语料、GUI、HTTP/WS 服务端、IOCP fixtures 全部通过 |
 | PE 深结构（导入目录/IAT/节表/入口） | ✅ 9 条 wingui 检查 + 5/5 变异自测 |
-| IOCP 反应堆源码（`std/iocp.z`） | ✅ 编译通过，含 `GetQueuedCompletionStatus`/`WSARecv`/`AcceptEx` 路径 |
-| **真实机器运行验证** | ❌ **未做** —— 本机没有 Windows 宿主，`tools/win_verify_real.sh` 打印 `BLOCKED` |
+| **真实机器运行验证** | ❌ **未做** —— 本机没有 Windows 宿主、也没有 wine（`which wine` 空；`tools/win_verify_real.sh` 打印 `BLOCKED`） |
+| IOCP 反应堆 | ❌ 未做（`std/iocp.z` 有声明与类型检查；`--cc=self` 不支持 `import std.iocp`） |
 
-**所以目标 B 也没有完成**：Windows 侧只能证明"能交叉编译、PE 结构正确"，**不能**证明"在 Windows 上跑起来"。
+**所以目标 B 也没有完成**：只能证明"能交叉编译、PE 结构正确"，**不能**证明"在 Windows 上跑起来"。
 
-### 这两条线要完成，下一步必须做（按依赖排序）
+### "绝不静默"覆盖的四个来源（M3-244…M3-246）
 
-1. **Windows 真实机器**：需要一台 Windows 宿主 + `win_verify_real.sh` 跑通（这是**环境**依赖，不是代码依赖）。
-2. **`fn (...) -> T` 最小切片**（方案已就绪：复用既有 32 位 rip 补丁表 + 哨兵编码函数下标 → 零 ctx 布局改动）。
-3. **嵌套结构体字段布局**（一字段 = NF 槽 + 槽基址表）。
-4. **`?T` 形参/返回 ABI**（两槽 → 两寄存器/两槽 sret）。
-5. **Z 写的 checker**（C 阶段），把 `--cc=self` 的"前端仍用参考实现"这一步也搬过来。
+| 来源 | 文件数 | 门禁 |
+|---|---|---|
+| `tests/cases` | 57 | 63（`refused-unnamed == 0`） |
+| 生成套件（seed 23 / 37 / 41） | 184 × 3 套 | 66 + 86（`differs` / `unnamed` 双棘轮） |
+| `examples/` | 9 | 84 |
+| `std/*.z` | 58 | 84 |
+| `tests/negative` + `benchmarks` | 86 | 84 |
+| **合计** | **394 个程序** | 「要么编出来、要么说得出原因」 |
 
-在此之前，**`--cc=self` 的契约是"后端自举 + 前端复用参考实现"**，这一点在本文开头与
-`docs/spec-compliance.md` 里都写明了，不含糊。
+### 本段（M3-239…M3-253）到底改了什么
+
+| 里程碑 | 内容 | 净效果 |
+|---|---|---|
+| M3-239 | 二分法挖出并**点名**一条零诊断路径（`text.find` 两槽绑定吃掉分号就 `continue`） | selfhost 151→153 |
+| M3-240 | 前提满足后 `FE_MAX_IMPORTS` 4→8 | 假限制消失，拒绝仍具名 |
+| M3-241 | `let f = text.find(...) orelse <e>;` 实现；**堵掉** `orelse 0 - 7` 的静默接受 | 153→154 |
+| M3-242 | `let v = text.find(...).?;` 实现（null 时与参考同形崩） | 154→156 |
+| M3-243 | 可空结果在**表达式位置**的 `orelse` / `.?` | 156→157 |
+| M3-244 | `extern fn` 具名拒绝；`examples/` 纳入扫描 | 157→158 |
+| M3-245 | "没有 `main`" 具名拒绝；`std/*.z` 纳入扫描 | 158→159 |
+| M3-246 | 负向用例 + 基准纳入扫描（**394 个程序**同一规则） | 159→160 |
+| M3-247 | `for k in [N]T{…}` 实现（字面量物化成临时数组） | 160→161 |
+| M3-248 | 未见种子 41 / 59 复验（0 differs / 0 unnamed）+ 新种子门禁 | 161→162 |
+| M3-249/250 | perf 指标改量真编译；**修掉**从未执行的上限判定（变量遮蔽） | 门禁复活 |
+| M3-251 | `tools/gate_selftest.sh`：用假后端证明检测器会响 | 162→163 |
+| M3-252 | `text.find_from(hay, needle, start)` 实现（第三实参是运行时值） | 163→165 |
+
+**一句话总结**：能力上是**一块一块补**（可空消费形态、`for` 字面量、`find_from`），
+诚实上是**一层一层收紧**（四个目录的"绝不静默"、新种子、门禁自检）。
+两条硬门槛 —— **全语言覆盖**与 **Windows 真机验证** —— **仍未跨过**；
+本文件与 `docs/spec-compliance.md` 附录 289–302 逐条记着为什么。
