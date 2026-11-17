@@ -13297,6 +13297,84 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                 *err = true;
                                 return c;
                             }
+                            ce_skip_ws(src, pos);
+                            // **`let f = text.index_of(…) orelse <表达式>;`**（可空结果直接消费）：
+                            // 两槽结果已经在 (baseo, baseo+1) 里，就地判 tag：
+                            //   tag != 0 → payload（some）；tag == 0 → 求值右侧（null 分支）。
+                            // 结果是一个**标量**，所以绑到 1 槽的普通符号上（不是 OPTL）。
+                            // 这一形态以前整条被拒（"可空结果后面还接了别的东西"），
+                            // 而参考实现本来就支持 —— 现在补上，并且**只补这一种**：
+                            // 左侧必须是 text.find 家族的调用（唯一有这个表示的内建来源）。
+                            if (kw_at(src, *pos, "orelse")) {
+                                *pos += 6;
+                                ce_skip_ws(src, pos);
+                                // `text.find` 家族的 payload 是 **u64 下标**，右侧必须非负。
+                                // 参考前端对 `orelse 0 - 7` 报 E0202（"-7 does not fit in
+                                // u64"）；本后端不追符号性就会**接受一个非法程序**（实测过）。
+                                // 点名拒绝负字面量这一最常见形态，绝不静默接受。
+                                {
+                                    var nq = *pos;
+                                    if (ce_peek(src, nq) == 48) {
+                                        nq += 1;
+                                        while (nq < @len(src) and fe_is_space_byte(src[nq])) {
+                                            nq += 1;
+                                        }
+                                        if (nq < @len(src) and src[nq] == 45) {
+                                            fe_diag("selfexpr", "error[E0901]: `text.", src,
+                                                fno_o, fnl_o,
+                                                "` 的 `orelse` 右侧是负数：该可空值的载荷是 **u64 下标**（参考前端报 E0202 \"does not fit in u64\"），本后端不做符号性检查，所以显式拒绝负字面量，绝不静默接受");
+                                            * err = true;
+                                            return c;
+                                        }
+                                    }
+                                }
+                                let rslot = cg_slot_take(ctx, 1);
+                                if (rslot == usize_max() or fe_sym_full(*ns)) {
+                                    *err = true; // 槽预算 / 符号表满
+                                    return c;
+                                }
+                                c = cg_ld_q(code, c, baseo); // rax = tag
+                                c = cg_test_rax(code, c); // test rax,rax
+                                let jnf = c;
+                                * (code + c) = 0x0f; // jz Lfallback（null → 求值右侧）
+                                * (code + (c + 1)) = 0x84;
+                                put32le(code, c + 2, 0);
+                                c += 6;
+                                c = cg_ld_q(code, c, baseo + 1); // rax = payload（some）
+                                c = cg_store_slot(code, c, rslot);
+                                let jne = c;
+                                * (code + c) = 0xe9; // jmp Lend
+                                put32le(code, c + 1, 0);
+                                c += 5;
+                                cg_patch_rel32(code, jnf + 2, c); // Lfallback:
+                                c = fe_orelse(code, c, src, pos, err, so, sl, ns, f_off, f_len,
+                                    f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                if (*err) {
+                                    return c;
+                                }
+                                c = cg_store_slot(code, c, rslot);
+                                cg_patch_rel32(code, jne + 1, c); // Lend:
+                                let symr = *ns;
+                                * (so + symr) = voo;
+                                * (sl + symr) = vlo;
+                                * (ctx + FE_CTX_VKIND + symr) = usize_max();
+                                * (ctx + FE_CTX_VBASE + symr) = rslot;
+                                * (ctx + FE_CTX_ARR + symr) = 0;
+                                * (ctx + FE_CTX_U8SL + symr) = 0;
+                                * (ctx + FE_CTX_ELEM + symr) = 0;
+                                * (ctx + FE_CTX_U64W + symr) = 0;
+                                * ns += 1;
+                                ce_skip_ws(src, pos);
+                                if (ce_peek(src, *pos) != 59) {
+                                    fe_diag("selfexpr", "error[E0901]: `text.", src, fno_o,
+                                        fnl_o,
+                                        "` 的 `orelse` 结果后面还接了别的东西：--cc=self 只支持整条声明语句 `let f = text.find(...) orelse <表达式>;`");
+                                    * err = true;
+                                    return c;
+                                }
+                                * pos += 1;
+                                continue;
+                            }
                             let symo = *ns;
                             * (so + symo) = voo;
                             * (sl + symo) = vlo;

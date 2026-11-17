@@ -7290,13 +7290,42 @@ fn main() -> !void {
     io.newline();
 }
 TFEOF
-    rm -f "$TMP/textfind_expr.bin"
-    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TFSRC" -o "$TMP/textfind_expr.bin" >"$TMP/textfind_expr.log" 2>&1; then
-        bad "text.find result in an expression compiled, but this backend should refuse it"
-    elif [ ! -e "$TMP/textfind_expr.bin" ] && grep -q "E0901" "$TMP/textfind_expr.log"; then
-        ok "text.find-family result inside an expression is refused by name (E0901), never silently"
+    # (a) `orelse` 直接接在 `text.find` 家族调用上：**现在支持**（参考也支持），
+    #     结果是一个标量（语义 = some ? payload : 右侧表达式）。与参考逐字节比。
+    rm -f "$TMP/tfo_ref.bin" "$TMP/tfo_self.bin"
+    if ./zig-out/bin/z build "$TFSRC" -o "$TMP/tfo_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TFSRC" -o "$TMP/tfo_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/tfo_ref.bin" "$TMP/tfo_self.bin" 2>/dev/null
+        "$TMP/tfo_ref.bin" >"$TMP/tfo_ref.out" 2>/dev/null
+        "$TMP/tfo_self.bin" >"$TMP/tfo_self.out" 2>/dev/null
+        if cmp -s "$TMP/tfo_ref.out" "$TMP/tfo_self.out"; then
+            ok "\`let f = text.find(...) orelse <expr>;\` is supported and matches the reference byte for byte ($(cat "$TMP/tfo_self.out" | tr '\n' ' '))"
+        else
+            bad "text.find + orelse diverged: ref='$(cat "$TMP/tfo_ref.out" | tr '\n' ' ')' self='$(cat "$TMP/tfo_self.out" | tr '\n' ' ')'"
+        fi
     else
-        bad "text.find-in-expression refusal is not named: $(head -2 "$TMP/textfind_expr.log" | tr '\n' ' ')"
+        bad "text.find + orelse no longer builds on one side"
+    fi
+    # (b) 负数 fallback：载荷是 u64 下标，参考前端报 E0202 —— 本后端必须**点名**拒绝，
+    #     绝不静默接受一个非法程序（实测过：以前它照样算出 -7）。
+    rm -f "$TMP/tfn.bin"
+    cat > "$TMP/textfind_neg.z" <<'TFNEOF'
+module main;
+import std.io;
+import std.text;
+fn main() -> !void {
+    let hay = "abc";
+    let g = text.index_of(hay, "zz") orelse 0 - 7;
+    io.print_int(g as i64);
+    io.newline();
+}
+TFNEOF
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/textfind_neg.z" -o "$TMP/tfn.bin" >"$TMP/tfn.log" 2>&1; then
+        bad "negative orelse fallback on a u64 payload was accepted (the reference rejects it)"
+    elif [ ! -e "$TMP/tfn.bin" ] && grep -q "E0901" "$TMP/tfn.log"; then
+        ok "a negative \`orelse\` fallback for a u64 payload is refused by name, never silently accepted"
+    else
+        bad "negative orelse fallback refusal is not named"
     fi
     # 正确形态仍然要能编：先绑名字再消费
     TOKSRC="$TMP/textfind_ok.z"
