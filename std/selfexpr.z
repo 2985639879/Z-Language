@@ -7235,6 +7235,35 @@ fn fe_fn_param_is_str(ctx: *mut usize, src: str, off: usize, len: usize, k: usiz
                     };
                 }
                 idx += 1;
+                // **`fn (…) -> T` 这种类型里含括号**：朴素的"跳到 `,` 或 `)`"会停在内层 `)` 上，
+                // 于是**后面所有形参集体错位** —— `fn g(f: fn (i32) -> i32, s: str)` 会让
+                // `s` 被当成非 str（调用方只传 1 个寄存器、callee 读 2 个 = 静默 ABI 错位）。
+                // 这里按括号配平跳过 `(…)`，再跳过 `-> R`。RFC-0090 步骤 5。
+                if (to < @len(src) and fe_ident_is(src, to, ta - to, "fn")) {
+                    p = ta;
+                    ce_skip_ws(src, &mut p);
+                    if (p < @len(src) and src[p] == 40) {
+                        var dep: usize = 0;
+                        while (p < @len(src)) {
+                            if (src[p] == 40) {
+                                dep += 1;
+                            } else if (src[p] == 41) {
+                                dep -= 1;
+                                if (dep == 0) {
+                                    p += 1;
+                                    break;
+                                }
+                            }
+                            p += 1;
+                        }
+                        ce_skip_ws(src, &mut p);
+                        if (p + 1 < @len(src) and src[p] == 45 and src[p + 1] == 62) {
+                            p += 2;
+                            ce_skip_ws(src, &mut p);
+                            p = sx_scan_ident(src, p); // 返回类型（本切片只允许 i32）
+                        }
+                    }
+                }
                 // 跳到本形参的结尾（`,` 或 `)`）：`[3]i32` / `*mut u8` 之类的类型文本一并跳过
                 while (p < @len(src) and src[p] != 44 and src[p] != 41) {
                     p += 1;
