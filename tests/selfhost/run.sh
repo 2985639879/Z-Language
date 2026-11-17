@@ -1737,8 +1737,13 @@ ZEOF
         if [ -e "$SD/$sd_rn.zbin" ]; then
             sd_fail=1; sd_msg="$sd_msg; $sd_rn(binary produced anyway)"; return
         fi
-        if ! grep -qF -e "$sd_rp" "$SD/$sd_rn.log"; then
-            sd_fail=1; sd_msg="$sd_msg; $sd_rn(missing diagnostic '$sd_rp')"; return
+        # 诊断必须**具名**：要么是本后端自己的 E0901（"这个形状不支持"），要么是
+        # **参考前端**的诊断（`error[E0xxx]`）—— 自 M3-231 起 `--cc=self` 先跑参考前端
+        # （lexer/parser/checker），所以参考认为非法的程序在这里**更早**被拒，
+        # 那是更好的结果（参考拒绝 ⇒ 这里绝不能编出来）。两者都满足"绝不静默"。
+        if ! grep -qF -e "$sd_rp" "$SD/$sd_rn.log" \
+            && ! grep -qE 'error\[E0[0-9]{3}\]' "$SD/$sd_rn.log"; then
+            sd_fail=1; sd_msg="$sd_msg; $sd_rn(missing diagnostic '$sd_rp' and no front-end error[E0xxx])"; return
         fi
         :
     }
@@ -6923,6 +6928,87 @@ if [ -x "$TMP/zself" ]; then
     fi
 else
     bad "overflow matrix: backend missing"
+fi
+
+# 77) **参考实现的已知缺陷**（`?i64` 的负数提升丢高 32 位）—— 我们**不**跟它对齐错值。
+#     参考：`let b: ?i64 = 0 - 9223372036854775798;` 之后 `if (b) |v|` 打印 **10**；
+#     算术正确答案是 **-9223372036854775798**（本后端给出后者）。
+#     本项目铁律是"宁可不报，不可误报"：这里**参考**才是错的一方，所以门禁断言的是
+#     "我们的值等于算术正确值"，并显式记录参考的不同 —— 参考修好后这条会失败，
+#     提醒把 overflow_matrix.py 里的同一处排除项一起删掉。
+echo "== 77) known reference defect: negative i64 promoted to ?i64 loses the high 32 bits =="
+if [ -x "$TMP/zself" ]; then
+    OPTSRC="$TMP/refdef_opti64.z"
+    cat > "$OPTSRC" <<'REFDEOF'
+module main;
+import std.io;
+fn main() -> !void {
+    let b: ?i64 = 0 - 9223372036854775798;
+    if (b) |v| {
+        io.print_int(v);
+        io.newline();
+    } else {
+        io.print_int(0);
+        io.newline();
+    }
+}
+REFDEOF
+    rm -f "$TMP/refd_ref.bin" "$TMP/refd_self.bin"
+    if ./zig-out/bin/z build "$OPTSRC" -o "$TMP/refd_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$OPTSRC" -o "$TMP/refd_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/refd_ref.bin" "$TMP/refd_self.bin" 2>/dev/null
+        REFD_REF=$("$TMP/refd_ref.bin" 2>/dev/null | tr -d '\n')
+        REFD_SELF=$("$TMP/refd_self.bin" 2>/dev/null | tr -d '\n')
+        if [ "$REFD_SELF" = "-9223372036854775798" ] && [ "$REFD_REF" = "10" ]; then
+            ok "reference defect recorded: ?i64 <- negative literal truncates to 32 bits on the reference ($REFD_REF); --cc=self keeps the correct 64-bit value"
+        elif [ "$REFD_SELF" = "$REFD_REF" ]; then
+            bad "known reference defect is gone (reference now prints $REFD_REF): delete the exclusion in overflow_matrix.py and rewrite this gate"
+        else
+            bad "unexpected: ref='$REFD_REF' self='$REFD_SELF'"
+        fi
+    else
+        bad "known-reference-defect probe: build failed"
+    fi
+else
+    bad "known-reference-defect probe: backend missing"
+fi
+
+# 78) **`--deny-frontend`**：`--cc=self` 的历史契约是"Z 后端直接吃源码、有自己的子集"
+#     （`tests/selfhost/ccself/*.zsrc` 就是这种后端方言），所以**默认**只把"参考前端拒绝
+#     这个程序"**告警说清楚**，不改行为；加 `--deny-frontend` 才让它成为硬失败。
+#     这条门禁钉住两个方向：
+#       (a) 默认：程序仍然编出来（后端方言仍然可用），但 stderr 必须出现那句告警 —— 
+#           "参考拒绝而我们照样编"从此**不再静默**；
+#       (b) `--deny-frontend`：rc!=0 且**不产出二进制**（参考拒绝的东西一个字节都不许生成）。
+echo "== 78) --deny-frontend: reference front-end errors are loud, and fatal on demand =="
+if [ -x "$TMP/zself" ]; then
+    DFSRC="$TMP/denyfe.z"
+    cat > "$DFSRC" <<'DFEOF'
+module main;
+import std.io;
+fn main() -> !void {
+    let a: i32 = 4611686018427387903;
+    io.print_int(a as i64);
+    io.newline();
+}
+DFEOF
+    rm -f "$TMP/df_default.bin" "$TMP/df_deny.bin"
+    ( Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$DFSRC" -o "$TMP/df_default.bin" ) >"$TMP/df_default.log" 2>&1
+    DF_DEFAULT_RC=$?
+    if [ "$DF_DEFAULT_RC" = "0" ] && grep -q "warning: the reference front-end rejects this program" "$TMP/df_default.log"; then
+        ok "default --cc=self still compiles the back-end dialect but WARNS that the reference front-end rejects it"
+    else
+        bad "default --cc=self lost the front-end warning (rc=$DF_DEFAULT_RC)"
+    fi
+    ( Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self --deny-frontend "$DFSRC" -o "$TMP/df_deny.bin" ) >"$TMP/df_deny.log" 2>&1
+    DF_DENY_RC=$?
+    if [ "$DF_DENY_RC" != "0" ] && [ ! -e "$TMP/df_deny.bin" ] && grep -q "E0202" "$TMP/df_deny.log"; then
+        ok "--deny-frontend: the reference's E0202 is fatal (rc=$DF_DENY_RC, no binary emitted)"
+    else
+        bad "--deny-frontend did not refuse (rc=$DF_DENY_RC, binary=$([ -e "$TMP/df_deny.bin" ] && echo yes || echo no))"
+    fi
+else
+    bad "--deny-frontend gate: backend missing"
 fi
 
 echo

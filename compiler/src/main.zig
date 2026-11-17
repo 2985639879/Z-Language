@@ -87,6 +87,7 @@ const usage_text =
     \\    --keep-c              keep the generated C file next to the binary
     \\    --cc=self             compile through the Z-written backend (no C, no zig cc)
     \\    --deny-selfcheck      with --cc=self: make Z front-end self-check findings fatal
+    \\    --deny-frontend       with --cc=self: make reference front-end (lex/parse/check) errors fatal
     \\    --coverage            function-level coverage instrumentation (build/test)
     \\    --edition <e>         language edition override (z2026|z2028)
     \\    -g, --debug-info      emit DWARF v5 debug info (release builds)
@@ -1367,6 +1368,8 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
             } else if (std.mem.eql(u8, a, "--cc=self")) {
                 // 自举后端：不生成 C、不调用 zig cc
                 opts.cc_self = true;
+            } else if (std.mem.eql(u8, a, "--deny-frontend")) {
+                opts.deny_frontend = true;
             } else if (std.mem.eql(u8, a, "--deny-selfcheck")) {
                 // 与 --cc=self 同一路径：把 Z 写的前端自检 findings 升级为硬失败。
                 opts.deny_selfcheck = true;
@@ -1439,6 +1442,10 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
         if (!have_input) {
             try stderr.writeAll("z build: missing input file\n");
             return 2;
+        }
+        if (opts.deny_frontend and !opts.cc_self) {
+            try stderr.writeAll("z build: --deny-frontend requires --cc=self (only the self-hosted path consults the reference front-end)\n");
+            return error.BadArgs;
         }
         if (opts.deny_selfcheck and !opts.cc_self) {
             // 自检只在自举前端路径上跑；静默忽略一个"严格模式"开关是不诚实的。

@@ -42,6 +42,11 @@ pub const BuildOptions = struct {
     /// 改为调用 **Z 写的后端**（`zig-out/bin/zself`，由 `selfhost/calc.z` 构建）
     /// 直接产出可执行文件。仅支持后端已实现的子集（见 docs/self-hosting.md）。
     cc_self: bool = false,
+    /// `z build --cc=self --deny-frontend`：把**参考前端**（lexer/parser/checker）的错误
+    /// 升级为硬失败。默认是**告警**——`--cc=self` 的历史契约是"Z 后端直接吃源码、
+    /// 有自己的可接受子集"（`tests/selfhost/ccself/*.zsrc` 就是这种后端方言），
+    /// 所以默认不改行为，只把"参考拒绝而我们照样编"这件事**说出来**，不再静默。
+    deny_frontend: bool = false,
     /// `z build --cc=self --deny-selfcheck`：把 Z 写的前端自检（`selfhost/diag.z`）
     /// 的 findings 从"建议"升级为硬失败。默认只是 warning，因为扫描器只覆盖
     /// 诊断码的一个子集（见 docs/self-hosting.md）。
@@ -1161,6 +1166,30 @@ fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
             "  (that bootstrap step still uses zig cc; compiling YOUR program does not)\n", .{backend});
         return error.CompileFailed;
     };
+    // **参考前端先行**（lexer/parser/checker，不生成 C）：`--cc=self` 只替换**后端**，
+    // 前端诊断必须与参考一致。否则"参考拒绝、这里静默编出来"就是最坏的一类不一致 ——
+    // 例如 `let a: i32 = 4611686018427387903;` 参考报 E0202，而这里曾经照样编出二进制。
+    // 顺序：先跑前端（便宜、且失败要早失败），再跑后端。
+    {
+        const root = try findRoot(alloc);
+        const dep_roots = try resolveDependencyRoots(alloc, opts.input, null);
+        _ = compileUnit(alloc, root, opts.input, dep_roots, null) catch |e| {
+            if (e != error.CompileFailed) return e;
+            if (opts.deny_frontend) {
+                std.debug.print(
+                    "z build --cc=self --deny-frontend: the reference front-end rejected this program\n" ++
+                    "  (diagnostics above). --cc=self swaps the BACK-END only; with --deny-frontend the\n" ++
+                    "  reference lexer/parser/checker are authoritative, so nothing that the reference\n" ++
+                    "  rejects can be built here.\n", .{});
+                return error.CompileFailed;
+            }
+            std.debug.print(
+                "z build --cc=self: warning: the reference front-end rejects this program (diagnostics\n" ++
+                "  above), but the Z backend will still try. This is the historical `--cc=self` contract:\n" ++
+                "  the Z backend consumes source directly and has its own accepted subset. Pass\n" ++
+                "  --deny-frontend to make reference front-end errors fatal (recommended for new code).\n", .{});
+        };
+    }
     // Z 前端自检（advisory，除非 --deny-selfcheck）：见 selfCheck 的注释。
     // 放在**调用后端之前**：① `--deny-selfcheck` 在花掉后端工作之前就失败；
     // ② 建议行属于"分析阶段"，不会和后面的后端进度/日志输出交错。

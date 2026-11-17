@@ -34,8 +34,9 @@ WIDTHS = [
 # 位置 → 判定这一格是否支持该宽度的谓词（枚举载荷只有 i32）
 POSITIONS = ["let", "store", "param", "field", "elem", "ret", "mid", "opt", "match"]
 
-# 除 `+` 之外还支持"换成别的运算符"的位置：这四处把运算符维度也扫一遍
-MULTI_OP_POSITIONS = ["let", "param", "ret", "mid"]
+# `-` `*` 与 `+` 走**同一批位置**（9 个）—— 位置 × 运算符的**交叉**才是真覆盖：
+# 同一个 `-`，来自形参、字段、循环变量、返回值时各自走不同的宽度证据路径。
+MULTI_OP_POSITIONS = POSITIONS
 ARITH_OPS = ["+", "-", "*"]
 
 
@@ -181,11 +182,22 @@ def program(pos, ty, bits, signed, op, trap):
 HEADER = "module main;\nimport std.io;\n"
 
 
+# **参考实现的已知缺陷 → 排除的格子**（不是我们的 bug，也不能靠"对齐错值"掩盖）
+#
+#   `let b: ?i64 = 0 - 9223372036854775798; if (b) |v| { … }`：参考实现把**负**的 i64
+#   字面量表达式提升成 `?i64` 时**丢掉高 32 位**（打印 10 而不是 -9223372036854775798），
+#   正数没事（`?i64 = 70000000000` 正常）。我们保持完整 64 位（算术正确）。
+#   最小复现与判据写在 tests/selfhost/run.sh 的门禁 77 里；参考修好后那条门禁会失败，
+#   提醒把这个排除项删掉。
+def known_reference_defect(pos, op, ty):
+    return pos == "opt" and op == "-" and ty == "i64"
+
+
 def cases():
     """三类格子，全部用同一条判据（可观察行为一致）：
 
     1. **加法全扫**：9 个位置 × 8 个宽度/符号性 × (溢出/范围内)；
-    2. **运算符扫描**：4 个位置 × 8 个宽度 × (溢出/范围内) × {`-`, `*`}；
+    2. **运算符交叉**：9 个位置 × 8 个宽度 × (溢出/范围内) × {`-`, `*`}；
     3. **除零 / 移位越界**：`/` `%` `<<` `>>` × 8 个宽度 × (陷阱/正常)。
     """
     out = []
@@ -198,6 +210,10 @@ def cases():
     for pos in MULTI_OP_POSITIONS:
         for op in ("-", "*"):
             for ty, bits, signed in WIDTHS:
+                if pos == "match" and ty != "i32":
+                    continue  # 枚举载荷恒为 i32：这一位置的"声明宽度"永远是 32 位有符号
+                if known_reference_defect(pos, op, ty):
+                    continue
                 for overflow in (True, False):
                     out.append((pos, ty, bits, signed, op, overflow))
     for op in ("/", "%", "<<", ">>"):
