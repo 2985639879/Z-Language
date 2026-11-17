@@ -7819,7 +7819,30 @@ fn main() -> !void {
 }
 AR3EOF
     AB_FAIL=0
-    for f in "$ARA"/asint.z "$ARA"/grow.z; do
+    # ③ 句柄当实参传出（参考：`E0202: expected 'u64', found 'Arena'`）—— 实测曾被静默接受。
+    cat > "$ARA/asarg.z" <<'AR4EOF'
+module main;
+import std.io;
+import std.mem;
+fn take(a: usize) -> void { io.println("t"); }
+fn main() -> !void {
+    var a = mem.arena_init(64) catch |e| { io.println("e"); return; };
+    take(a);
+}
+AR4EOF
+    # ④ `for k in [N]T{…}` 元素个数不符（参考：`E0202: array literal has 1 element(s)`）——
+    #    实测曾是**零诊断失败**。
+    cat > "$ARA/forcount.z" <<'AR5EOF'
+module main;
+import std.io;
+fn main() -> !void {
+    for k in [2]i64{1} {
+        io.print_int(k);
+    }
+    io.newline();
+}
+AR5EOF
+    for f in "$ARA"/asint.z "$ARA"/grow.z "$ARA"/asarg.z "$ARA"/forcount.z; do
         n=$(basename "$f" .z)
         rm -f "$ARA/$n.bin"
         if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$f" -o "$ARA/$n.bin" >"$ARA/$n.log" 2>&1; then
@@ -7834,7 +7857,7 @@ AR3EOF
         fi
     done
     if [ "$AB_FAIL" = "0" ]; then
-        ok "Arena handle used as a scalar (\`a as i64\`) and an unknown method (\`a.grow(16)\`) are both refused BY NAME - the reference rejects them too (E0202) and this backend used to accept the cast silently"
+        ok "Arena/value boundaries refused BY NAME: \`a as i64\`, \`a.grow(16)\`, \`take(a)\` (handle passed out) and \`for k in [2]i64{1}\` (element count) - the reference rejects all four (E0202) and two of them used to slip through"
     fi
 else
     bad "Arena boundary gate: backend missing"

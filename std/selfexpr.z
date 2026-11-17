@@ -12721,7 +12721,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 }
                 ce_skip_ws(src, pos);
                 if (ce_peek(src, *pos) != 125) {
-                    *err = true; // 元素个数与 `[N]` 不一致
+                    // 元素个数与 `[N]` 不一致：参考前端报
+                    // `E0202: array literal has N element(s) but type '[N]T' expects N`。
+                    // 以前这里是裸 `*err = true` = **零诊断失败**（实测
+                    // `for k in [2]i64{1}` 只得到兜底那句话）。
+                    fe_diag("selfexpr", "error[E0901]: `for` 主语数组字面量 `", src, lto6, ltl6,
+                        "` 的元素个数与 `[N]` 不一致：参考前端报 `E0202: array literal has N element(s)` —— 本后端显式拒绝，绝不按少的个数静默遍历");
+                    * err = true;
                     return c;
                 }
                 * pos += 1;
@@ -18691,6 +18697,20 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                             nparg += 1;
                             continue;
                         }
+                    }
+                }
+                // **Arena 句柄作实参**：句柄不能当标量/地址值传出（参考实现：
+                // `error[E0202]: expected 'u64', found 'Arena'`）。以前这里会静默把块指针
+                // 按整型传出去 —— 那是"接受非法程序"（实测 `take(a)` 编出二进制而参考拒绝）。
+                if (sc_tk_start(src, *pos)) {
+                    let ao_a = *pos;
+                    let aa_a = sx_scan_ident(src, ao_a);
+                    let as_a = fe_sym_find(so, sl, *ns, src, ao_a, aa_a - ao_a);
+                    if (as_a != usize_max() and *(ctx + FE_CTX_VKIND + as_a) == FE_VK_ARENA) {
+                        fe_diag("selfexpr", "error[E0901]: Arena 句柄 `", src, ao_a, aa_a - ao_a,
+                            "` 被当成实参传出：--cc=self 的 `std.mem.Arena` 句柄只能在**本函数内**用那 5 个固定面方法（RFC-0091），不跨函数传；参考实现同样拒绝（`E0202: expected …, found 'Arena'`）");
+                        * err = true;
+                        return c;
                     }
                 }
                 // 结构体变量实参：传地址（callee 按值拷进自己的槽）
