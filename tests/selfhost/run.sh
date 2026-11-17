@@ -7485,6 +7485,23 @@ if [ -x "$TMP/zself" ]; then
     if [ "$SD_FAIL" = "0" ]; then
         ok "all $SD_N std/*.z modules are refused/composed with a NAMED diagnostic (a library has no main, and that is said out loud)"
     fi
+    # 把同一条规则扩到**仓库里剩下的全部 .z**：负向用例（本来就该失败）与 benchmarks。
+    # 它们"失败"是预期行为，但**必须具名** —— 否则用户看不出是自己的代码错还是后端不支持。
+    NB_FAIL=0
+    NB_N=0
+    for f in "$ROOT"/tests/negative/*.z "$ROOT"/benchmarks/*/*.z; do
+        [ -e "$f" ] || continue
+        NB_N=$((NB_N + 1))
+        ( cd "$ROOT" && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$f" -o "$TMP/nb84.bin" ) >"$TMP/nb84.log" 2>&1
+        if [ "$?" != "0" ] && ! grep -qE "error\[E0[0-9]{3}\]|E0[0-9]{3}:" "$TMP/nb84.log"; then
+            bad "$(basename "$(dirname "$f")")/$(basename "$f") fails with NO diagnostic (never silent)"
+            NB_FAIL=1
+        fi
+        rm -f "$TMP/nb84.bin"
+    done
+    if [ "$NB_FAIL" = "0" ]; then
+        ok "all $NB_N negative-test and benchmark programs are also refused with a NAMED diagnostic — the 'never silent' rule now covers every .z file in the repo"
+    fi
 else
     bad "examples sweep: backend missing"
 fi
