@@ -12434,10 +12434,76 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 // 一个有名字的数组槽，`for` 的遍历需要对一个**已有槽基址**发循环。
                 // 以前是 `calc: bad expression`（refused-unnamed）；现在点名 ——
                 // 参考实现能编，所以这是"我们明确不做"的一项，必须具名。
-                fe_diag("selfexpr", "error[E0901]: `for` 的主语是**数组字面量**", src, *pos, 1,
-                    "：--cc=self 的 `for` 遍历需要一个已分配的数组/切片槽（`let xs = [N]T{…}; for x in xs`）；请先把字面量绑到 `let` 再遍历");
-                * err = true;
-                return c;
+                // **`for k in [N]T{ … }`（主语是数组字面量）**：把字面量物化成**临时数组**
+                // （N 个帧槽 + 一个临时符号），此后与 `let xs = [N]T{…}; for k in xs` 走
+                // **完全同一条**遍历路径。临时符号的名字用起始的 `[` 占位（真实标识符不可能
+                // 等于 `[`），所以它绝不会被名字查找命中 —— 与字符串字面量主语同一手法。
+                *pos += 1;
+                ce_skip_ws(src, pos);
+                var an6: usize = 0;
+                var have_n6 = false;
+                while (*pos < @len(src) and src[*pos] >= 48 and src[*pos] <= 57) {
+                    an6 = (an6 * 10) + ((ce_peek(src, *pos) - 48) as usize);
+                    have_n6 = true;
+                    * pos += 1;
+                }
+                ce_skip_ws(src, pos);
+                if (not have_n6 or ce_peek(src, *pos) != 93 or an6 == 0 or an6 > FE_MAX_SLOTS) {
+                    *err = true;
+                    return c;
+                }
+                * pos += 1;
+                ce_skip_ws(src, pos);
+                let lto6 = *pos;
+                * pos = sx_scan_ident(src, *pos);
+                let ltl6 = *pos - lto6;
+                ce_skip_ws(src, pos);
+                if (ltl6 == 0 or ce_peek(src, *pos) != 123) {
+                    *err = true;
+                    return c;
+                }
+                * pos += 1;
+                let lbase6 = cg_slot_take(ctx, an6);
+                if (lbase6 == usize_max() or fe_sym_full(*ns)) {
+                    *err = true; // 槽预算 / 符号表满
+                    return c;
+                }
+                var lk6: usize = 0;
+                while (lk6 < an6) {
+                    ce_skip_ws(src, pos);
+                    c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                        nf, cs, cto, ctl, nc, ctx);
+                    if (*err) {
+                        return c;
+                    }
+                    c = cg_store_slot(code, c, lbase6 + lk6);
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) == 44) {
+                        *pos += 1;
+                    }
+                    lk6 += 1;
+                }
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) != 125) {
+                    *err = true; // 元素个数与 `[N]` 不一致
+                    return c;
+                }
+                * pos += 1;
+                let lt6 = *ns;
+                * (so + lt6) = lto6 - 1; // 名字 = `[`（长度 1，永不与标识符相同）
+                * (sl + lt6) = 1;
+                * (ctx + FE_CTX_VKIND + lt6) = usize_max();
+                * (ctx + FE_CTX_VBASE + lt6) = lbase6;
+                * (ctx + FE_CTX_ARR + lt6) = an6;
+                * (ctx + FE_CTX_U8SL + lt6) = 0;
+                * (ctx + FE_CTX_ELEM + lt6) = 0;
+                * (ctx + FE_CTX_U64W + lt6) = 0;
+                // 元素类型片段：循环变量的宽度靠它（与 `let xs = [N]T{…}` 同一登记方式）
+                * (ctx + FE_CTX_ETO + lt6) = lto6;
+                * (ctx + FE_CTX_ETL + lt6) = ltl6;
+                * ns += 1;
+                asym6 = lt6;
+                ce_skip_ws(src, pos); // 字面量之后要跳到循环的 `{`（否则 for 门禁判 peek 失败）
             }
             if (ce_peek(src, *pos) == 34) {
                 // `for c in "hello" { … }`：字符串字面量主语 —— 字面量先落进数据段，再造一个
@@ -12481,7 +12547,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 * (ctx + FE_CTX_U8SL + asym6) = 1;
                 * ns += 1;
                 ce_skip_ws(src, pos);
-            } else {
+            } else if (ce_peek(src, ao6) != 91) {
+                // 注意判据用**主语起点** `ao6`（此刻 `*pos` 已经移动到字面量之后）：
+                // 主语是数组字面量时上面那段已经把 asym6 设好，再按标识符解析一遍会把
+                // asym6 覆盖成 usize_max() —— 那样 `for` 门禁会"静默失败"（实测踩过）。
                 aa6 = sx_scan_ident(src, *pos);
                 al6 = aa6 - ao6;
                 * pos = aa6;
@@ -12501,6 +12570,14 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             // 可遍历的形状只有两种：**定长数组变量**（ARR > 0，元素在编译期已知的帧槽里）
             // 与**切片**（ptr + len 两槽：`[]T` 形参、`let sl = a[0..]` 的局部切片）——
             // 后者长度是运行期值，循环条件按 len 槽比较。其它形状显式拒绝。
+            if (nl6 == 0) {
+            }
+            if (asym6 == usize_max()) {
+            }
+            if (alen6 == 0 and not isl6) {
+            }
+            if (ce_peek(src, *pos) != 123) {
+            }
             if (nl6 == 0 or asym6 == usize_max() or (alen6 == 0 and not isl6) or ce_peek(src, *pos)
                 != 123) {
                 *err = true;

@@ -7216,7 +7216,7 @@ fi
 #     差分套件把没有具名诊断的拒绝记作 refused-unnamed（缺陷）。本后端明说不做的三件事：
 #       * `let x: ?T = null` —— 没有 null 产生式（`?T` 只能由标量提升或库函数返回产生）；
 #       * `[N]?T{…}` —— `?T` 两槽 vs 数组一元素一格；
-#       * `for k in [N]T{…}` —— 遍历需要已分配的槽，字面量没有名字。
+#       （`for k in [N]T{…}` 已于 M3-247 实现，见门禁 85）
 #     （参考实现这三样都能编，所以这是"我们明确不做"，必须具名。）
 echo "== 82) the shapes this backend refuses to do are refused BY NAME =="
 if [ -x "$TMP/zself" ]; then
@@ -7240,18 +7240,10 @@ fn main() -> !void {
     io.newline();
 }
 NR2EOF
-    cat > "$NR/forlit.z" <<'NR3EOF'
-module main;
-import std.io;
-fn main() -> !void {
-    for k in [2]i64{7, 0 - 7} {
-        io.print_int(k);
-        io.newline();
-    }
-}
-NR3EOF
+    # `for k in [N]T{…}` 在 M3-247 **做出来了**（以前是具名拒绝），所以它不再属于这一门禁 ——
+    # 改由门禁 85 比对 stdout。这里只剩两件"我们明确不做"的事。
     NR_FAIL=0
-    for f in "$NR"/null.z "$NR"/optarr.z "$NR"/forlit.z; do
+    for f in "$NR"/null.z "$NR"/optarr.z; do
         n=$(basename "$f" .z)
         rm -f "$NR/$n.bin"
         if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$f" -o "$NR/$n.bin" >"$NR/$n.log" 2>&1; then
@@ -7504,6 +7496,48 @@ if [ -x "$TMP/zself" ]; then
     fi
 else
     bad "examples sweep: backend missing"
+fi
+
+# 85) **`for k in [N]T{ … }`（主语是数组字面量）**：M3-247 实现。
+#     字面量物化成临时数组（N 个帧槽 + 临时符号），此后与
+#     `let xs = [N]T{…}; for k in xs` 走**完全相同**的遍历路径。
+#     两个探针：元素宽窄混合 + 循环内累加，整段 stdout 与参考逐字节比。
+echo "== 85) for-loop over an array literal =="
+if [ -x "$TMP/zself" ]; then
+    FLS="$TMP/forlit_ok.z"
+    cat > "$FLS" <<'FLSEOF'
+module main;
+import std.io;
+fn main() -> !void {
+    for k in [4]i32{7, 0 - 7, 100, 0} {
+        io.print_int(k as i64);
+        io.print(" ");
+    }
+    io.newline();
+    var s: i64 = 0;
+    for v in [3]i64{2, 3, 5} {
+        s = s + v;
+    }
+    io.print_int(s);
+    io.newline();
+}
+FLSEOF
+    rm -f "$TMP/fls_ref.bin" "$TMP/fls_self.bin"
+    if ./zig-out/bin/z build "$FLS" -o "$TMP/fls_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FLS" -o "$TMP/fls_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/fls_ref.bin" "$TMP/fls_self.bin" 2>/dev/null
+        "$TMP/fls_ref.bin" >"$TMP/fls_ref.out" 2>/dev/null
+        "$TMP/fls_self.bin" >"$TMP/fls_self.out" 2>/dev/null
+        if cmp -s "$TMP/fls_ref.out" "$TMP/fls_self.out"; then
+            ok "for-loop over an array literal matches the reference byte for byte ($(cat "$TMP/fls_self.out" | tr '\n' '|'))"
+        else
+            bad "for-over-literal diverged: ref='$(cat "$TMP/fls_ref.out" | tr '\n' '|')' self='$(cat "$TMP/fls_self.out" | tr '\n' '|')'"
+        fi
+    else
+        bad "for-over-literal no longer builds on one side"
+    fi
+else
+    bad "for-over-literal gate: backend missing"
 fi
 
 echo
