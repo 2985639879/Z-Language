@@ -5221,6 +5221,11 @@ const FE_VK_REF: usize = 249;
 ///     "按字节解引用"要另一套发射（byte load/store + 元素宽度 1），本切片没有语料需求，
 ///     故一律拒绝而不是发一条会算错的值。
 /// 槽布局：**一格**（VBASE），槽里整字装那个地址。
+/// **Arena 句柄**（`mem.arena_init` 的返回值，RFC-0091）：槽里装 mmap 出来的**块指针**，
+/// 块布局 = [0]=数据区基址、[8]=容量、[16]=已用字节；数据区从块 + 24 开始。
+/// 与 `FE_VK_HPTR` 的区别只在后续能调哪些方法（`arena.capacity()` 等 5 个）。
+const FE_VK_ARENA: usize = 247;
+
 const FE_VK_HPTR: usize = 248;
 /// 错误载荷通道（ABI 扩展，见 `fe_block` 里 `return error.X(载荷)` 处的大段注释）：
 /// 失败时 `rdx = (payload << 32) | tag` —— **低 32 位仍是原来的错误 tag**，
@@ -10218,6 +10223,9 @@ fn fe_mem_kind(src: str, fno: usize, fnl: usize) -> usize {
     if (fnl == 9 and fe_slice_is(src, fno, 9, "heap_free")) {
         return 3;
     }
+    if (fnl == 10 and fe_slice_is(src, fno, 10, "arena_init")) {
+        return 5; // 可失败，返回 Arena 句柄（RFC-0091）
+    }
     return 0;
 }
 
@@ -10245,6 +10253,46 @@ fn fe_mem_probe(src: str, off: usize, so: *mut usize, sl: *mut usize, ns: usize)
         return 4;
     }
     return k;
+}
+
+/// `<arena>.alloc(…)` 调用表达式的**终点**（`)` 之后），`usize_max()` = 不是这个形状。
+/// `fe_call_end` 只认 `IDENT(`，不认 `IDENT.方法(`；而 `arena.alloc(k) catch |e| {…}`
+/// 必须先被认成"可失败调用"才能进 catch 路径（RFC-0091）。判据只有一条：
+/// 点号前的标识符必须是本函数里的 **Arena 句柄**（FE_VK_ARENA），不会误伤结构体方法。
+fn fe_arena_alloc_end(src: str, off: usize, so: *mut usize, sl: *mut usize, ns: usize, ctx: *mut usize) -> usize {
+    var q = off;
+    let a1 = sx_scan_ident(src, q);
+    if (a1 == off) {
+        return usize_max();
+    }
+    let sym = fe_sym_find(so, sl, ns, src, off, a1 - off);
+    if (sym == usize_max() or *(ctx + FE_CTX_VKIND + sym) != FE_VK_ARENA) {
+        return usize_max();
+    }
+    q = a1;
+    while (q < @len(src) and (src[q] == 32 or src[q] == 9 or is_line_end(src[q]))) {
+        q += 1;
+    }
+    if (q >= @len(src) or src[q] != 46) {
+        return usize_max();
+    }
+    q += 1;
+    while (q < @len(src) and (src[q] == 32 or src[q] == 9 or is_line_end(src[q]))) {
+        q += 1;
+    }
+    let mo = q;
+    let ma = sx_scan_ident(src, q);
+    if (ma - mo != 5 or not fe_slice_is(src, mo, 5, "alloc")) {
+        return usize_max();
+    }
+    q = ma;
+    while (q < @len(src) and (src[q] == 32 or src[q] == 9 or is_line_end(src[q]))) {
+        q += 1;
+    }
+    if (q >= @len(src) or src[q] != 40) {
+        return usize_max();
+    }
+    return fe_call_end(src, mo); // `alloc(` 起点 → `)` 之后
 }
 
 /// `mem.<fn>(…)` 调用表达式的**终点**（`)` 之后），`usize_max()` = 不是这个形状。
@@ -10294,8 +10342,8 @@ fn fe_mem_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
         return c;
     }
     var nargs: usize = 2;
-    if (kind == 2) {
-        nargs = 1; // `heap_alloc(n)` 只有一个实参
+    if (kind == 2 or kind == 5) {
+        nargs = 1; // `heap_alloc(n)` / `arena_init(n)` 只有一个实参
     }
     let ab = cg_slot_take(ctx, 2);
     if (ab == usize_max()) {
@@ -10312,6 +10360,9 @@ fn fe_mem_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
     }
     if (kind == 2) {
         return fe_mem_alloc(code, c, ab, ctx, err);
+    }
+    if (kind == 5) {
+        return fe_mem_arena_init(code, c, ab, ctx, err);
     }
     return fe_mem_free(code, c, ab, ctx, err);
 }
@@ -10427,6 +10478,61 @@ fn fe_mem_alloc(code: *mut u8, c0: usize, ab: usize, ctx: *mut usize, err: *mut 
     put32le(code, c + 1, 0xffff0001);
     c += 5;
     put32le(code, j_done, ((c as i64) - ((j_done + 4) as i64)) as u32);
+    if (not cg_slot_mark(ctx, ab)) {
+        *err = true;
+        return c;
+    }
+    return c;
+}
+
+/// `mem.arena_init(cap)`（RFC-0091）：申请 `cap + 24` 字节，写成
+/// `[0]=数据区基址(块+24)、[8]=cap、[16]=used=0`，返回**块指针**（`rax`），
+/// 错误 tag 在 `rdx`（`fe_mem_alloc` 已经写好：成功 0 / 失败 out_of_memory）。
+///
+/// 为什么用一个 24 字节头而不是三格符号：符号**仍是一格标量**，
+/// 于是 `let/var`、赋值、按值传参全部零改动；头里的三个字用
+/// `mov rcx,[rax+8]` 这类一条指令就能读。
+fn fe_mem_arena_init(code: *mut u8, c0: usize, ab: usize, ctx: *mut usize, err: *mut bool) -> usize {
+    var c = c0;
+    // 先把 `cap` 备份到 `ab+1`（下面还要用），再把 `ab` 改成 `cap + 24` 去申请
+    c = cg_ld_q(code, c, ab); // mov rax,[rbp-cap]
+    c = cg_store_slot(code, c, ab + 1); // 备份 cap → [ab+1]
+    * (code + c) = 0x48; // add rax,24
+    * (code + (c + 1)) = 0x83;
+    * (code + (c + 2)) = 0xc0;
+    * (code + (c + 3)) = 24;
+    c += 4;
+    c = cg_store_slot(code, c, ab); // [ab] = cap+24（申请长度）
+    c = fe_mem_alloc(code, c, ab, ctx, err); // rax = 块 / rdx = 错误 tag
+    if (*err) {
+        return c;
+    }
+    // 头三字：base / cap / used。只用 rcx，**不碰 rdx**（错误 tag 还在里面）
+    * (code + c) = 0x48; // mov rcx,rax
+    * (code + (c + 1)) = 0x89;
+    * (code + (c + 2)) = 0xc1;
+    c += 3;
+    * (code + c) = 0x48; // add rcx,24
+    * (code + (c + 1)) = 0x83;
+    * (code + (c + 2)) = 0xc1;
+    * (code + (c + 3)) = 24;
+    c += 4;
+    * (code + c) = 0x48; // mov [rax+0],rcx（base）
+    * (code + (c + 1)) = 0x89;
+    * (code + (c + 2)) = 0x08;
+    c += 3;
+    c = cg_ld_q_cx(code, c, ab + 1); // rcx = cap（备份槽）
+    * (code + c) = 0x48; // mov [rax+8],rcx
+    * (code + (c + 1)) = 0x89;
+    * (code + (c + 2)) = 0x48;
+    * (code + (c + 3)) = 0x08;
+    c += 4;
+    * (code + c) = 0x48; // mov qword [rax+16],0（used）
+    * (code + (c + 1)) = 0xc7;
+    * (code + (c + 2)) = 0x40;
+    * (code + (c + 3)) = 16;
+    put32le(code, c + 4, 0);
+    c += 8;
     if (not cg_slot_mark(ctx, ab)) {
         *err = true;
         return c;
@@ -14793,11 +14899,19 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         // `try mem.heap_alloc(n);` 这类**内置映射**调用（`模块.函数(` 形状）
                         call_e = fe_mem_call_end(src, tp5);
                     }
+                    if (call_e == usize_max()) {
+                        // `try a.alloc(k);`（Arena 方法，RFC-0091）
+                        call_e = fe_arena_alloc_end(src, tp5, so, sl, *ns, ctx);
+                    }
                 } else {
                     call_e = fe_call_end(src, ep5);
                     if (call_e == usize_max()) {
                         // `let p = mem.heap_alloc(n) catch |e| …` 的第一半个形状
                         call_e = fe_mem_call_end(src, ep5);
+                    }
+                    if (call_e == usize_max()) {
+                        // `let p = a.alloc(k) catch |e| …`（Arena 方法，RFC-0091）
+                        call_e = fe_arena_alloc_end(src, ep5, so, sl, *ns, ctx);
                     }
                     if (call_e != usize_max()) {
                         var cp5 = call_e;
@@ -14820,6 +14934,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 if (call_e != usize_max() and call_o < call_e) {
                     memp5 = fe_mem_probe(src, call_o, so, sl, *ns);
                 }
+                // Arena 方法 `IDENT.alloc(…)`：可失败（错误 tag 由发射序列置进 edx）
+                var arena_p5: usize = 0;
+                if (memp5 == 0 and call_e != usize_max() and call_o < call_e and
+                    fe_arena_alloc_end(src, call_o, so, sl, *ns, ctx) != usize_max()) {
+                    arena_p5 = 1;
+                }
                 // `try { … }` 块里的 `let NAME = <可失败调用>;` 语义等同 `let NAME = try …;`
                 // （块内未处理的错误一律向本函数传播）。只在被调方**已登记且确实可失败**
                 // 时升级成 try：`fe_fn_fallible == 0`（未登记/前向引用）时不动它，让原来的
@@ -14827,7 +14947,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 if (not is_try5 and not has_catch5 and *(ctx + FE_CTX_INTRY) != 0 and call_e !=
                     usize_max() and call_o < call_e) {
                     let na5 = sx_scan_ident(src, call_o);
-                    if (memp5 == 2 or fe_fn_fallible(ctx, src, call_o, na5 - call_o) == 1) {
+                    if (memp5 == 2 or memp5 == 5 or arena_p5 == 1 or fe_fn_fallible(ctx, src,
+                        call_o, na5 - call_o) == 1) {
                         is_try5 = true;
                     }
                 }
@@ -14846,11 +14967,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * err = true;
                         return c;
                     }
-                    if (memp5 == 0 and fe_fn_fallible(ctx, src, call_o, ca5 - call_o) == 2) {
+                    if (memp5 == 0 and arena_p5 == 0 and fe_fn_fallible(ctx, src, call_o, ca5 -
+                        call_o) == 2) {
                         *err = true; // 已知被调方不可失败：`try`/`catch` 无意义，显式拒绝
                         return c;
                     }
-                    if (memp5 == 0 and fe_fn_fallible(ctx, src, call_o, ca5 - call_o) == 0) {
+                    if (memp5 == 0 and arena_p5 == 0 and fe_fn_fallible(ctx, src, call_o, ca5 -
+                        call_o) == 0) {
                         fe_diag("selfexpr", "error[E0901]: `try`/`catch` 的被调方 `", src, call_o,
                             ca5 - call_o,
                             "` 在本处**尚未登记**（前向引用）：可失败性未知，--cc=self 不靠猜生成错误通道（猜「不可失败」会把残留 edx 当错误 tag，猜「可失败」会把真错误吞掉）；请把被调方的声明提前到调用之前");
@@ -15279,6 +15402,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     // 能不能按「帧槽地址模型」解引用（见 FE_VK_HPTR 处注释）。
                     * (ctx + FE_CTX_VKIND + cs5) = if (memp5 == 2) {
                         FE_VK_HPTR
+                    } else if (memp5 == 5) {
+                        FE_VK_ARENA // `mem.arena_init` 的句柄（RFC-0091）
+                    } else if (arena_p5 == 1) {
+                        FE_VK_HPTR // `arena.alloc(k)` 的结果是裸字节指针
                     } else {
                         usize_max()
                     };
@@ -15740,6 +15867,21 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             let mth_ro = *pos;
             let mth_ra = sx_scan_ident(src, mth_ro);
             let mth_sym = fe_sym_find(so, sl, *ns, src, mth_ro, mth_ra - mth_ro);
+            if (mth_sym != usize_max() and *(ctx + FE_CTX_VKIND + mth_sym) == FE_VK_ARENA) {
+                // **Arena 方法作为独立语句**（`arena.reset();` / `arena.deinit();`，RFC-0091）：
+                // 走 fe_primary 的固定面发射，返回值丢弃。这几个方法都**不可失败**，
+                // 所以"丢 tag"的问题不存在（`alloc` 写在这里会照常被 catch 检查拦住）。
+                c = fe_primary(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                    nf, cs, cto, ctl, nc, ctx);
+                if (*err) {
+                    return c;
+                }
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 59) {
+                    *pos += 1;
+                }
+                continue;
+            }
             if (mth_sym != usize_max()) {
                 var mth_q = mth_ra;
                 ce_skip_ws(src, &mut mth_q);
@@ -17904,6 +18046,197 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 mq2 += 1;
             }
             if (ml > 0 and mq2 < @len(src) and src[mq2] == 40) {
+                // ===== Arena 方法（RFC-0091）=====
+                // 接收者是 `mem.arena_init` 的句柄（FE_VK_ARENA）时**不**走下面的结构体方法
+                // 脱糖路径：句柄不是结构体，方法是**固定面**的 5 个内建发射。
+                // 块布局：[0]=数据区基址、[8]=cap、[16]=used（见 fe_mem_arena_init）。
+                let asyma = fe_sym_find(so, sl, *ns, src, no, nl);
+                if (asyma != usize_max() and *(ctx + FE_CTX_VKIND + asyma) == FE_VK_ARENA) {
+                    let hbase_a = *(ctx + FE_CTX_VBASE + asyma);
+                    var ca = c0;
+                    * pos = mq2 + 1; // 跳过 `(`
+                    ce_skip_ws(src, pos);
+                    if (fe_slice_is(src, mo, ml, "capacity") or fe_slice_is(src, mo, ml,
+                        "used_bytes")) {
+                        if (ce_peek(src, *pos) != 41) {
+                            fe_diag("selfexpr", "error[E0901]: `arena.", src, mo, ml,
+                                "` 不带实参（固定面：capacity() / used_bytes() / reset() / deinit()）");
+                            * err = true;
+                            return ca;
+                        }
+                        * pos += 1;
+                        ca = cg_ld_q(code, ca, hbase_a); // rax = 句柄
+                        * (code + ca) = 0x48; // mov rax,[rax+8]（cap）/ [rax+16]（used）
+                        * (code + (ca + 1)) = 0x8b;
+                        * (code + (ca + 2)) = 0x40;
+                        var dcap_a: usize = 16;
+                        if (fe_slice_is(src, mo, ml, "capacity")) {
+                            dcap_a = 8;
+                        }
+                        * (code + (ca + 3)) = dcap_a as u8;
+                        ca += 4;
+                        return ca;
+                    }
+                    if (fe_slice_is(src, mo, ml, "reset")) {
+                        if (ce_peek(src, *pos) != 41) {
+                            fe_diag("selfexpr", "error[E0901]: `arena.reset` 不带实参", src, mo, ml,
+                                "");
+                            * err = true;
+                            return ca;
+                        }
+                        * pos += 1;
+                        ca = cg_ld_q(code, ca, hbase_a); // rax = 句柄
+                        * (code + ca) = 0x48; // mov qword [rax+16],0（used = 0）
+                        * (code + (ca + 1)) = 0xc7;
+                        * (code + (ca + 2)) = 0x40;
+                        * (code + (ca + 3)) = 16;
+                        put32le(code, ca + 4, 0);
+                        ca += 8;
+                        * (code + ca) = 0x31; // xor eax,eax（void → 值 0）
+                        * (code + (ca + 1)) = 0xc0;
+                        ca += 2;
+                        return ca;
+                    }
+                    if (fe_slice_is(src, mo, ml, "deinit")) {
+                        if (ce_peek(src, *pos) != 41) {
+                            fe_diag("selfexpr", "error[E0901]: `arena.deinit` 不带实参", src, mo, ml,
+                                "");
+                            * err = true;
+                            return ca;
+                        }
+                        * pos += 1;
+                        let abf = cg_slot_take(ctx, 2); // [abf]=块指针、[abf+1]=munmap 长度
+                        if (abf == usize_max()) {
+                            *err = true;
+                            return ca;
+                        }
+                        ca = cg_ld_q(code, ca, hbase_a); // rax = 句柄
+                        ca = cg_store_slot(code, ca, abf);
+                        * (code + ca) = 0x48; // mov rcx,[rax+8]（cap）
+                        * (code + (ca + 1)) = 0x8b;
+                        * (code + (ca + 2)) = 0x48;
+                        * (code + (ca + 3)) = 8;
+                        ca += 4;
+                        * (code + ca) = 0x48; // add rcx,24（块头也一起释放）
+                        * (code + (ca + 1)) = 0x83;
+                        * (code + (ca + 2)) = 0xc1;
+                        * (code + (ca + 3)) = 24;
+                        ca += 4;
+                        * (code + ca) = 0x48; // mov rax,rcx
+                        * (code + (ca + 1)) = 0x89;
+                        * (code + (ca + 2)) = 0xc8;
+                        ca += 3;
+                        ca = cg_store_slot(code, ca, abf + 1);
+                        ca = fe_mem_free(code, ca, abf, ctx, err);
+                        if (*err) {
+                            return ca;
+                        }
+                        * (code + ca) = 0x31; // xor eax,eax（void → 值 0）
+                        * (code + (ca + 1)) = 0xc0;
+                        ca += 2;
+                        return ca;
+                    }
+                    if (fe_slice_is(src, mo, ml, "alloc")) {
+                        let aba = cg_slot_take(ctx, 2); // [aba] = k
+                        if (aba == usize_max()) {
+                            *err = true;
+                            return ca;
+                        }
+                        ca = fe_expr(code, ca, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                            f_np, nf, cs, cto, ctl, nc, ctx);
+                        if (*err) {
+                            return ca;
+                        }
+                        ca = cg_store_slot(code, ca, aba);
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) != 41) {
+                            fe_diag("selfexpr", "error[E0901]: `arena.alloc` 只接受一个整数实参", src, mo,
+                                ml, "");
+                            * err = true;
+                            return ca;
+                        }
+                        * pos += 1;
+                        ca = cg_ld_q(code, ca, hbase_a); // rax = 句柄
+                        * (code + ca) = 0x49; // mov r10,rax
+                        * (code + (ca + 1)) = 0x89;
+                        * (code + (ca + 2)) = 0xc2;
+                        ca += 3;
+                        * (code + ca) = 0x49; // mov rcx,[r10+16]（used_before）
+                        * (code + (ca + 1)) = 0x8b;
+                        * (code + (ca + 2)) = 0x4a;
+                        * (code + (ca + 3)) = 16;
+                        ca += 4;
+                        ca = cg_ld_rsi(code, ca, aba); // rsi = k
+                        // **16 字节对齐**（实测参考：`alloc(8)` 让 used 从 0 变 16、
+                        // `alloc(20)` 再变 48 —— 即 size = align_up(k,16)）。
+                        // 不对齐就会与参考算出不同的 used_bytes（静默错值）。
+                        * (code + ca) = 0x48; // add rsi,15
+                        * (code + (ca + 1)) = 0x83;
+                        * (code + (ca + 2)) = 0xc6;
+                        * (code + (ca + 3)) = 15;
+                        ca += 4;
+                        * (code + ca) = 0x48; // and rsi,-16（imm8 0xF0 符号扩展）
+                        * (code + (ca + 1)) = 0x83;
+                        * (code + (ca + 2)) = 0xe6;
+                        * (code + (ca + 3)) = 0xf0;
+                        ca += 4;
+                        * (code + ca) = 0x48; // mov rax,rcx
+                        * (code + (ca + 1)) = 0x89;
+                        * (code + (ca + 2)) = 0xc8;
+                        ca += 3;
+                        * (code + ca) = 0x48; // add rax,rsi（need = used + k）
+                        * (code + (ca + 1)) = 0x01;
+                        * (code + (ca + 2)) = 0xf0;
+                        ca += 3;
+                        * (code + ca) = 0x49; // cmp rax,[r10+8]（need vs cap，**无符号**）
+                        * (code + (ca + 1)) = 0x3b;
+                        * (code + (ca + 2)) = 0x42;
+                        * (code + (ca + 3)) = 8;
+                        ca += 4;
+                        * (code + ca) = 0x0f; // ja Lerr
+                        * (code + (ca + 1)) = 0x87;
+                        put32le(code, ca + 2, 0);
+                        let ja_l = ca + 2;
+                        ca += 6;
+                        * (code + ca) = 0x49; // mov [r10+16],rax（used = need）
+                        * (code + (ca + 1)) = 0x89;
+                        * (code + (ca + 2)) = 0x42;
+                        * (code + (ca + 3)) = 16;
+                        ca += 4;
+                        * (code + ca) = 0x49; // mov rax,[r10]（数据区基址）
+                        * (code + (ca + 1)) = 0x8b;
+                        * (code + (ca + 2)) = 0x02;
+                        ca += 3;
+                        * (code + ca) = 0x48; // add rax,rcx（+ used_before）
+                        * (code + (ca + 1)) = 0x01;
+                        * (code + (ca + 2)) = 0xc8;
+                        ca += 3;
+                        * (code + ca) = 0x31; // xor edx,edx（成功：错误 tag = 0）
+                        * (code + (ca + 1)) = 0xd2;
+                        ca += 2;
+                        * (code + ca) = 0xe9; // jmp Ldone
+                        put32le(code, ca + 1, 0);
+                        let je_d = ca + 1;
+                        ca += 5;
+                        cg_patch_rel32(code, ja_l, ca); // Lerr:
+                        * (code + ca) = 0x31; // xor eax,eax（失败：空指针）
+                        * (code + (ca + 1)) = 0xc0;
+                        ca += 2;
+                        * (code + ca) = 0xba; // mov edx,0xFFFF0001（ZRT_ERR_OUT_OF_MEMORY）
+                        put32le(code, ca + 1, 0xffff0001);
+                        ca += 5;
+                        cg_patch_rel32(code, je_d, ca); // Ldone:
+                        if (not cg_slot_mark(ctx, aba)) {
+                            *err = true;
+                            return ca;
+                        }
+                        return ca;
+                    }
+                    fe_diag("selfexpr", "error[E0901]: `arena.", src, mo, ml,
+                        "` — --cc=self 的 std.mem.Arena 固定面只有 capacity() / used_bytes() / alloc(n) / reset() / deinit()（RFC-0091）；别的方法一律显式拒绝");
+                    * err = true;
+                    return ca;
+                }
                 let rsym = fe_sym_find(so, sl, *ns, src, no, nl);
                 var rbad = true;
                 // 接收者的**结构体池下标**（两种形态都归一到它，供类型核对）

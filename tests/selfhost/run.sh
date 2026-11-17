@@ -3273,7 +3273,7 @@ fi
 #       ⑥ `import std.core;` / `import std.mem;` 的**固定面**：core 的整数 min/max/abs/clamp
 #          （i32/i64）与 mem.align_up；
 #       ⑦ 面外函数**必须**是显式 E0901 且不产出二进制（按函数名拒绝）：`core.clamp_f64`
-#          （没有 f64 表示）、`mem.arena_init`（`Arena` class / `@alloc` 家族不在固定面里）、
+#          （没有 f64 表示）、~~`mem.arena_init`~~（**M3-256 起已实现**，见 RFC-0091 / 门禁 90）、
 #          块内 `defer`（没有块级出口）。
 #          注：`mem.heap_alloc` 曾经是这条判据的例子，现在**能编**（mmap 直接 syscall），
 #          它的正/负判据搬到了第 62 块（堆路径门禁）。
@@ -3550,7 +3550,14 @@ ZEOF
     vg_case bigmatch "$VG/bigmatch.zsrc"
     vg_case coremem "$VG/coremem.zsrc"
     vg_refuse rf_core_f64 "$VG/rf_core_f64.zsrc" "clamp_f64"
-    vg_refuse rf_mem_alloc "$VG/rf_mem_alloc.zsrc" "arena_init"
+    # `mem.arena_init(64) catch |e| { … };` 在 M3-256 **支持**了（RFC-0091），
+    # 不再属于"必须拒绝"清单 —— 改为断言它能编出产物（Arena 全面对齐由门禁 90 负责）。
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$VG/rf_mem_alloc.zsrc" -o "$VG/rf_mem_alloc.bin2" >"$VG/rf_mem_alloc.log2" 2>&1 \
+        && [ -e "$VG/rf_mem_alloc.bin2" ]; then
+        : # 通过：arena_init 已实现
+    else
+        vg_ok=0; vg_msg="$vg_msg rf_mem_alloc(no-longer-compiles)"
+    fi
     vg_refuse rf_defer_block "$VG/rf_defer_block.zsrc" "defer"
 
     if [ "$vg_ok" = "1" ]; then
@@ -3560,7 +3567,7 @@ ZEOF
         ok "function-scope defer (LIFO, on return and on error exits, inferred error set) prints byte-identical stdout to the reference"
         ok "64-bit match literal patterns (incl. negative ones) and unsigned comparison in the u64 high half print byte-identical stdout to the reference"
         ok "std.core integer min/max/abs/clamp + std.mem.align_up print byte-identical stdout to the reference"
-        ok "core.clamp_f64 / mem.arena_init / block-level defer are explicit E0901 naming the construct, with no binary emitted"
+        ok "core.clamp_f64 / block-level defer are explicit E0901 naming the construct, with no binary emitted (mem.arena_init is IMPLEMENTED since M3-256 - gate 90)"
     else
         bad "value channel / statement layer / defer / std.core+std.mem gate" "$vg_msg"
     fi
@@ -7679,6 +7686,97 @@ if [ -x "$TMP/zself" ]; then
     fi
 else
     bad "self-contained-artifact gate: backend missing"
+fi
+
+# 90) **`std.mem.Arena` 固定面**（RFC-0091 / M3-256）：构造 + 5 个方法。
+#     语义细节是**实测**出来的，不是猜的：`alloc(8)` 让 used 从 0 变 **16**、
+#     `alloc(20)` 再变 **48** —— 即 size = align_up(k, 16)。不对齐就会静默算出不同的 used_bytes。
+echo "== 90) std.mem.Arena fixed surface (init / capacity / alloc / used_bytes / reset / deinit) =="
+if [ -x "$TMP/zself" ]; then
+    ARS="$TMP/arena_surface.z"
+    cat > "$ARS" <<'ARSEOF'
+module main;
+import std.io;
+import std.mem;
+fn main() -> !void {
+    var a = mem.arena_init(64) catch |e| {
+        io.println("init failed");
+        return;
+    };
+    io.print("cap=");
+    io.print_int(a.capacity() as i64);
+    io.newline();
+    let p = a.alloc(8) catch |e| {
+        io.println("alloc1 failed");
+        return;
+    };
+    io.print("used1=");
+    io.print_int(a.used_bytes() as i64);
+    io.newline();
+    let q = a.alloc(20) catch |e| {
+        io.println("alloc2 failed");
+        return;
+    };
+    io.print("used2=");
+    io.print_int(a.used_bytes() as i64);
+    io.newline();
+    a.reset();
+    io.print("after_reset=");
+    io.print_int(a.used_bytes() as i64);
+    io.newline();
+    a.deinit();
+    io.println("done");
+}
+ARSEOF
+    rm -f "$TMP/ars_ref.bin" "$TMP/ars_self.bin"
+    if ./zig-out/bin/z build "$ARS" -o "$TMP/ars_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$ARS" -o "$TMP/ars_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/ars_ref.bin" "$TMP/ars_self.bin" 2>/dev/null
+        "$TMP/ars_ref.bin" >"$TMP/ars_ref.out" 2>/dev/null
+        "$TMP/ars_self.bin" >"$TMP/ars_self.out" 2>/dev/null
+        if cmp -s "$TMP/ars_ref.out" "$TMP/ars_self.out"; then
+            ok "std.mem.Arena matches the reference byte for byte ($(cat "$TMP/ars_self.out" | tr '\n' ' ')) - including 16-byte alignment of each allocation"
+        else
+            bad "Arena diverged: ref='$(cat "$TMP/ars_ref.out" | tr '\n' '|')' self='$(cat "$TMP/ars_self.out" | tr '\n' '|')'"
+        fi
+    else
+        bad "Arena surface no longer builds on one side"
+    fi
+    # 越界：`arena_init(8)` 后 `alloc(32)` 必须走 catch 分支（打印失败行），且与参考一致。
+    cat > "$TMP/arena_oom.z" <<'AOOEOF'
+module main;
+import std.io;
+import std.mem;
+fn main() -> !void {
+    var a = mem.arena_init(8) catch |e| {
+        io.println("init failed");
+        return;
+    };
+    let p = a.alloc(64) catch |e| {
+        io.println("alloc failed");
+        a.deinit();
+        return;
+    };
+    io.println("unexpected success");
+    a.deinit();
+}
+AOOEOF
+    rm -f "$TMP/aoo_ref.bin" "$TMP/aoo_self.bin"
+    if ./zig-out/bin/z build "$TMP/arena_oom.z" -o "$TMP/aoo_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/arena_oom.z" -o "$TMP/aoo_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/aoo_ref.bin" "$TMP/aoo_self.bin" 2>/dev/null
+        "$TMP/aoo_ref.bin" >"$TMP/aoo_ref.out" 2>/dev/null
+        "$TMP/aoo_self.bin" >"$TMP/aoo_self.out" 2>/dev/null
+        if cmp -s "$TMP/aoo_ref.out" "$TMP/aoo_self.out"; then
+            ok "arena.alloc over capacity takes the catch branch exactly like the reference ($(cat "$TMP/aoo_self.out" | tr '\n' ' '))"
+        else
+            bad "arena OOM diverged: ref='$(cat "$TMP/aoo_ref.out" | tr '\n' '|')' self='$(cat "$TMP/aoo_self.out" | tr '\n' '|')'"
+        fi
+    else
+        bad "arena OOM fixture no longer builds on one side"
+    fi
+else
+    bad "Arena gate: backend missing"
 fi
 
 echo
