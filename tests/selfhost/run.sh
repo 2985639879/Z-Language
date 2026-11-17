@@ -7327,6 +7327,59 @@ TFNEOF
     else
         bad "negative orelse fallback refusal is not named"
     fi
+    # (c) `.?` 直接接在 text.find 家族调用上：**现在支持**，且 null 时与参考同形
+    #     （`z panic: null unwrap` + rc 134）。
+    cat > "$TMP/textfind_unwrap.z" <<'TFUEOF'
+module main;
+import std.io;
+import std.text;
+fn main() -> !void {
+    let hay = "abc";
+    let v = text.index_of(hay, "b").?;
+    io.print_int(v as i64);
+    io.newline();
+}
+TFUEOF
+    rm -f "$TMP/tfu_ref.bin" "$TMP/tfu_self.bin"
+    if ./zig-out/bin/z build "$TMP/textfind_unwrap.z" -o "$TMP/tfu_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/textfind_unwrap.z" -o "$TMP/tfu_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/tfu_ref.bin" "$TMP/tfu_self.bin" 2>/dev/null
+        "$TMP/tfu_ref.bin" >"$TMP/tfu_ref.out" 2>/dev/null
+        "$TMP/tfu_self.bin" >"$TMP/tfu_self.out" 2>/dev/null
+        if cmp -s "$TMP/tfu_ref.out" "$TMP/tfu_self.out"; then
+            ok "\`let v = text.find(...).?;\` is supported and matches the reference byte for byte ($(cat "$TMP/tfu_self.out" | tr '\n' ' '))"
+        else
+            bad "text.find + .? diverged: ref='$(cat "$TMP/tfu_ref.out" | tr '\n' ' ')' self='$(cat "$TMP/tfu_self.out" | tr '\n' ' ')'"
+        fi
+    else
+        bad "text.find + .? no longer builds on one side"
+    fi
+    cat > "$TMP/textfind_unwrap_null.z" <<'TFN2EOF'
+module main;
+import std.io;
+import std.text;
+fn main() -> !void {
+    let hay = "abc";
+    let v = text.index_of(hay, "zz").?;
+    io.print_int(v as i64);
+    io.newline();
+}
+TFN2EOF
+    rm -f "$TMP/tfu2_ref.bin" "$TMP/tfu2_self.bin"
+    if ./zig-out/bin/z build "$TMP/textfind_unwrap_null.z" -o "$TMP/tfu2_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/textfind_unwrap_null.z" -o "$TMP/tfu2_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/tfu2_ref.bin" "$TMP/tfu2_self.bin" 2>/dev/null
+        ("$TMP/tfu2_ref.bin" >/dev/null 2>"$TMP/tfu2_ref.err"); TFU_REF=$?
+        ("$TMP/tfu2_self.bin" >/dev/null 2>"$TMP/tfu2_self.err"); TFU_SELF=$?
+        if [ "$TFU_REF" = "134" ] && [ "$TFU_SELF" = "134" ] \
+            && grep -q "null unwrap" "$TMP/tfu2_ref.err" && grep -q "null unwrap" "$TMP/tfu2_self.err"; then
+            ok "\`.?\` on a null text.find result panics like the reference: rc 134 both, same 'null unwrap' line"
+        else
+            bad "null unwrap mismatch (ref rc=$TFU_REF self rc=$TFU_SELF)"
+        fi
+    else
+        bad "null unwrap fixture no longer builds on one side"
+    fi
     # 正确形态仍然要能编：先绑名字再消费
     TOKSRC="$TMP/textfind_ok.z"
     cat > "$TOKSRC" <<'TOKEOF'

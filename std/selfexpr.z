@@ -13305,6 +13305,43 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             // 这一形态以前整条被拒（"可空结果后面还接了别的东西"），
                             // 而参考实现本来就支持 —— 现在补上，并且**只补这一种**：
                             // 左侧必须是 text.find 家族的调用（唯一有这个表示的内建来源）。
+                            // **`let v = text.index_of(…).?;`**（可空结果直接解包）：
+                            // 两槽结果已在 (baseo, baseo+1)，`fe_optional_unwrap` 就是本后端
+                            // 给局部 `?T` 符号用的那套（tag==0 → `z panic: null unwrap` + 134，
+                            // 与参考同形）。以前这一形态整体具名拒绝，而参考支持。
+                            if (ce_peek(src, *pos) == 46 and ce_peek(src, *pos + 1) == 63) {
+                                *pos += 2;
+                                let uslot = cg_slot_take(ctx, 1);
+                                if (uslot == usize_max() or fe_sym_full(*ns)) {
+                                    *err = true; // 槽预算 / 符号表满
+                                    return c;
+                                }
+                                c = fe_optional_unwrap(code, c, baseo, ctx, err);
+                                if (*err) {
+                                    return c;
+                                }
+                                c = cg_store_slot(code, c, uslot);
+                                let symu = *ns;
+                                * (so + symu) = voo;
+                                * (sl + symu) = vlo;
+                                * (ctx + FE_CTX_VKIND + symu) = usize_max();
+                                * (ctx + FE_CTX_VBASE + symu) = uslot;
+                                * (ctx + FE_CTX_ARR + symu) = 0;
+                                * (ctx + FE_CTX_U8SL + symu) = 0;
+                                * (ctx + FE_CTX_ELEM + symu) = 0;
+                                * (ctx + FE_CTX_U64W + symu) = 0;
+                                * ns += 1;
+                                ce_skip_ws(src, pos);
+                                if (ce_peek(src, *pos) != 59) {
+                                    fe_diag("selfexpr", "error[E0901]: `text.", src, fno_o,
+                                        fnl_o,
+                                        "` 的 `.?` 结果后面还接了别的东西：--cc=self 只支持整条声明语句 `let v = text.find(...).?;`");
+                                    * err = true;
+                                    return c;
+                                }
+                                * pos += 1;
+                                continue;
+                            }
                             if (kw_at(src, *pos, "orelse")) {
                                 *pos += 6;
                                 ce_skip_ws(src, pos);
