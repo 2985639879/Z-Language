@@ -7842,7 +7842,30 @@ fn main() -> !void {
     io.newline();
 }
 AR5EOF
-    for f in "$ARA"/asint.z "$ARA"/grow.z "$ARA"/asarg.z "$ARA"/forcount.z; do
+    # ⑤ `for k in [0]i64{}`（参考接受、循环 0 次；本后端要求长度 > 0 → 必须**点名**）
+    cat > "$ARA/forempty.z" <<'AR6EOF'
+module main;
+import std.io;
+fn main() -> !void {
+    for k in [0]i64{} {
+        io.print_int(k);
+    }
+    io.newline();
+}
+AR6EOF
+    # ⑥ `text.find_from(h, n, 0 - 1)`（start 是 u64，参考报 E0202；本后端曾静默接受）
+    cat > "$ARA/fnegstart.z" <<'AR7EOF'
+module main;
+import std.io;
+import std.text;
+fn main() -> !void {
+    let h = "abc";
+    let i = text.find_from(h, "b", 0 - 1);
+    if (i) |v| { io.print_int(v as i64); } else { io.print_int(0 - 1); }
+    io.newline();
+}
+AR7EOF
+    for f in "$ARA"/asint.z "$ARA"/grow.z "$ARA"/asarg.z "$ARA"/forcount.z "$ARA"/forempty.z "$ARA"/fnegstart.z; do
         n=$(basename "$f" .z)
         rm -f "$ARA/$n.bin"
         if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$f" -o "$ARA/$n.bin" >"$ARA/$n.log" 2>&1; then
@@ -7857,7 +7880,7 @@ AR5EOF
         fi
     done
     if [ "$AB_FAIL" = "0" ]; then
-        ok "Arena/value boundaries refused BY NAME: \`a as i64\`, \`a.grow(16)\`, \`take(a)\` (handle passed out) and \`for k in [2]i64{1}\` (element count) - the reference rejects all four (E0202) and two of them used to slip through"
+        ok "six boundaries refused BY NAME: \`a as i64\`, \`a.grow(16)\`, \`take(a)\`, \`for [2]i64{1}\` (count), \`for [0]i64{}\` (empty) and \`find_from(…, 0-1)\` (negative u64) - three of them used to slip through silently"
     fi
 else
     bad "Arena boundary gate: backend missing"

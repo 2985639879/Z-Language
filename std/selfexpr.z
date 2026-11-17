@@ -12685,7 +12685,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 }
                 ce_skip_ws(src, pos);
                 if (not have_n6 or ce_peek(src, *pos) != 93 or an6 == 0 or an6 > FE_MAX_SLOTS) {
-                    *err = true;
+                    // `[0]T{ }`：参考实现接受（循环 0 次）。本后端的定长数组遍历要求
+                    // `ARR > 0`，所以这个形状编不出来 —— 但**必须说话**（以前是零诊断失败，
+                    // 实测 `for k in [0]i64{}` 只得到兜底那句）。
+                    fe_diag("selfexpr", "error[E0901]: `for` 主语的数组字面量长度是 0 或解析不出", src, ao6, 1,
+                        "：--cc=self 的定长数组遍历要求长度 > 0（参考实现接受零长度、循环 0 次）；请改成不需要遍历的写法，或用 `if (false) { … }` 这类显式分支");
+                    * err = true;
                     return c;
                 }
                 * pos += 1;
@@ -13757,6 +13762,25 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                 }
                                 * pos += 1;
                                 ce_skip_ws(src, pos);
+                                // `start` 是 **u64**：`0 - 1` 在参考前端报 E0202
+                                // （"does not fit in u64"），而本后端会算成 2^64-1 并静默接受
+                                // （实测）。这里点名拒绝负字面量这一最常见形态。
+                                {
+                                    var nqf = *pos;
+                                    if (ce_peek(src, nqf) == 48) {
+                                        nqf += 1;
+                                        while (nqf < @len(src) and fe_is_space_byte(src[nqf])) {
+                                            nqf += 1;
+                                        }
+                                        if (nqf < @len(src) and src[nqf] == 45) {
+                                            fe_diag("selfexpr", "error[E0901]: `text.", src,
+                                                fno_o, fnl_o,
+                                                "` 的 `start` 实参是负数：该形参是 **u64**（参考前端报 E0202 \"does not fit in u64\"），本后端不做符号性检查，所以显式拒绝负字面量，绝不静默接受");
+                                            * err = true;
+                                            return c;
+                                        }
+                                    }
+                                }
                                 start_slot_o = cg_slot_take(ctx, 1);
                                 if (start_slot_o == usize_max()) {
                                     *err = true;
