@@ -7540,6 +7540,30 @@ else
     bad "for-over-literal gate: backend missing"
 fi
 
+# 86) **换一套种子再跑一遍生成套件**：固定种子（23/37）跑久了会"记住"它的组合。
+#     seed 41 / 59 实测：identical 149/0/35 与 148/0/36（differs 0、unnamed 0）——
+#     说明 M3-239…M3-247 这批修改**不是只对老种子有效**。这里把 seed 41 钉进门禁：
+#     断言 `differs == 0` 且 `refused-unnamed == 0`（identical 数不钉死，它会随能力变化）。
+echo "== 86) a fresh adversarial seed must also show zero differs / zero unnamed =="
+if [ -x "$TMP/zself" ] && command -v python3 >/dev/null 2>&1; then
+    SEED_DIR="$TMP/gen_seed41"
+    rm -rf "$SEED_DIR"
+    if python3 tests/selfhost/gen_selfexpr_adversarial.py -n 8 --seed 41 --out "$SEED_DIR" >/dev/null 2>&1; then
+        SD_OUT=$(bash tools/ccself_diff.sh --backend "$TMP/zself" --quiet "$SEED_DIR" 2>&1 | tail -2)
+        echo "$SD_OUT"
+        if echo "$SD_OUT" | grep -q "differs 0," && echo "$SD_OUT" | grep -q "refused-unnamed 0"; then
+            ok "seed 41 (184 programs): $(echo "$SD_OUT" | head -1 | sed 's/ccself-diff: //') - no silently wrong and no unnamed refusal"
+        else
+            bad "seed 41 shows a regression: $(echo "$SD_OUT" | tr '\n' ' ')"
+        fi
+        rm -rf "$SEED_DIR"
+    else
+        bad "seed-41 generator failed"
+    fi
+else
+    bad "seed-41 gate: backend or python3 missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
