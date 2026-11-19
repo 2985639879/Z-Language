@@ -151,3 +151,27 @@ bash tools/fmt_check.sh && bash tools/lint_gate.sh && bash tools/docs_check.sh
    但这样形参解析点根本到不了，所以实际只能是方案 1。
 
 已回退到 `e90cfb2`（语料 33/57、`differs 0`、`unnamed 0`、selfhost 170/170）。
+
+## 10. 下一块：`-> fn (i32) -> i32` 返回类型 + 结构体 fn 字段（把 `fnptr_return.z` 翻掉）
+
+最小切片（M3-267）已交付：形参 + 顶层函数名实参 + `call rax`。`tests/cases/fnptr_return.z`
+还需要三样，缺一不可（所以单独实现其中一样**不会**改变语料计数）：
+
+1. **`fn pick(flag: bool) -> fn (i32) -> i32`** —— 返回代码地址。
+   * 预扫描：`fn (…)` 目前只在**形参表内**放行（`fe_in_param_list`）→ 还要允许 `-> fn (i32) -> i32`。
+   * 签名扫描：跳过该类型文本，`ret_ty` 保持 `usize_max()`（它就是标量 rax），
+     把返回宽度码 `FE_CTX_FN_W` 记成 **200**（`fe_ty_code` 永远不产生 200，无歧义）。
+2. **`return dbl;` / `return inc;`** —— `return` 处把一个顶层函数名物化成地址。
+   **已知阻塞点**：`return` 在 `fe_block` 里处理，那里**拿不到"当前函数"的下标**，
+   所以读不到本函数的 `FE_CTX_FN_W`。两条出路：
+   （a）加一个 ctx 槽记"当前函数下标"（要同时改**两条**布局自检链，风险中等但一次到位）；
+   （b）`return` 处若表达式是**顶层函数名**且本函数返回类型是 `fn (…)`（需要 (a) 的信息），
+       否则具名拒绝 —— 也就是说 (b) 依赖 (a)。**建议走 (a)**。
+3. **`struct Ops { op: fn (i32) -> i32 }` + `Ops { op: inc }` + `ops.op(3)`** —— 字段里存代码地址：
+   结构体字面量的字段值 = 顶层函数名 → `lea` + 哨兵补丁（与实参路径同一套）；
+   字段调用 `ops.op(3)` → 读字段槽 → `call rax`（与 SW==200 的本地符号同一套发射）。
+4. **`let f = pick(true);`** —— 被调方返回 fn 值时，把 `f` 的 `SW` 记成 200
+   （调用点读 `FE_CTX_FN_W + 被调方下标 == 200` 即可，无需新表）。
+
+**验收线**：`fnptr_return.z` 从具名拒绝变成**逐字节一致**（语料 33/57 → 34/57），
+且 `differs 0 / refused-unnamed 0` 不变；切片外形状（`-> fn () -> i32`、`[]fn`、`?fn`、`*fn`）仍具名拒绝。
