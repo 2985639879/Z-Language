@@ -1,4 +1,4 @@
-# 文档总索引（M3-267）
+# 文档总索引（M3-273）
 
 > 所有文档以**真实实现状态**为准；未实现/未达标项在对应文档显式标注，不夸大。
 
@@ -25,6 +25,7 @@
 | [`diagnostics.md`](diagnostics.md) | 诊断码目录（E01–E09、L0xxx）+ 约定 + 负向覆盖说明 |
 | [`language-abi.md`](language-abi.md) | 值表示、vtable 布局（含泛型 interface 实例）、运行时 extern API/错误码段 |
 | [`packages.md`](packages.md) | `z pkg`：清单/锁文件/离线命令/注册表协议/ed25519 签名/yank/cache |
+| [`selfexpr-ctx.md`](selfexpr-ctx.md) | `--cc=self` 后端的 **ctx 布局与复位边界**：每函数复位清单、两趟结构、`sym_arr` 的取值域陷阱（改后端前必读） |
 | [`safety-checks.md`](safety-checks.md) | §8.4 安全检查消除模型、消融、测量方法学 v2/v3/v4 与数据（§1–§12） |
 | [`../adr/`](../adr/) | ADR-0001 工具链锁定、0002 C99 后端、0003 M1 范围、0004 `;` 语句 |
 | [`../rfcs/`](../rfcs/) | RFC 目录与索引（RFC-0001..0021，均含实现记录/状态） |
