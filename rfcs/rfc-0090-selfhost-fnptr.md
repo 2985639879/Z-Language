@@ -240,3 +240,27 @@ bash tools/fmt_check.sh && bash tools/lint_gate.sh && bash tools/docs_check.sh
 **不要**再试 ctx 里的临时标记位 —— 已被证明跨趟即失效。
 
 已回退到 `a0c7d06`（语料 33/57、differs 0、unnamed 0、selfhost 172/172）。
+
+### 第六次尝试（M3-272）：标记**置位是对的、但在函数体内部又被清掉**
+
+按第五次的结论改用"源码判定 + 代码生成趟置位"：新增
+`fe_fn_returns_fnptr(src, off, len)`（扫源码找 `fn NAME ( … ) -> R`，判 R 是否以 `fn` 开头），
+在**函数体发射前**置 `FE_CTX_RETF`。打点显示：
+
+```
+[dbg] RETF set 0     ← dbl（返回 i32）
+[dbg] RETF set 1     ← pick（返回 fn (i32) -> i32）  ✔ 判定正确
+<随后 pick 函数体里 `return dbl;` 处读 RETF 仍是 0，落到具名拒绝>
+```
+
+⇒ **判定函数本身是对的**（`fe_fn_returns_fnptr` 值得保留），问题变成：
+**函数体发射过程中 `FE_CTX_RETF` 被谁清成 0 了**。下一步就在 `fe_block`/`fe_stmt` 里找
+"每语句/每块的 per-function ctx 复位"（很可能存在一处把所有 per-function 标记刷一遍的代码，
+新版 `RETF` 槽不在它的白名单里，于是被某个**相邻表的越界写**或整体清除波及）。
+**调试起点**：在 `return` 分支入口无条件打印 `RETF`，再在 `fe_block` 入口打印，二者的差就是
+被清掉的位置。
+
+至此已 6 次尝试。前 5 次是"判定/时机"问题，这次是"判定对了但值被中途清掉" —— 每次都在缩小范围。
+**诚实记录**：`-> fn` 返回类型在当前架构下比预想难，因为 per-function ctx 的"复位边界"没有文档化。
+建议下一个会话先补一件事：**把 per-function ctx 复位点写清楚**（哪些槽每函数复位、在哪一行），
+再动这块。
