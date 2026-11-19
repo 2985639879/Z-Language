@@ -264,3 +264,19 @@ bash tools/fmt_check.sh && bash tools/lint_gate.sh && bash tools/docs_check.sh
 **诚实记录**：`-> fn` 返回类型在当前架构下比预想难，因为 per-function ctx 的"复位边界"没有文档化。
 建议下一个会话先补一件事：**把 per-function ctx 复位点写清楚**（哪些槽每函数复位、在哪一行），
 再动这块。
+
+### 第七次尝试（M3-274）：**成功** —— 放弃 ctx 标记，改问源码
+
+M3-273 的文档把规则写清楚了（"由签名文本决定的每函数状态，要么跨趟持久、要么在代码生成趟按源码重算"），
+照着这条规则一次就通了：
+
+- `fe_enclosing_fn_returns_fnptr(src, at)`：从文件头走到 `at`，按括号深度维护"当前所在函数"的签名信息
+  （`fn NAME ( … ) -> R {` 进入，函数体闭合时清掉），回答"`at` 所在函数是否返回 `fn (…)`"。
+  只在"函数名出现在值位置"这一个罕见分支调用 ⇒ O(文件长度) 完全可接受。
+- 预扫描双位置放行 + 签名扫描 `ret_wcode = 200` + `return <顶层函数名>` 发 `lea` + 哨兵补丁。
+
+**实测**：`pick(true) → dbl`、`pick(false) → inc`，经 `apply(a, 21)` / `apply(b, 41)` 输出 `42 / 42`，
+与参考**逐字节一致**（门禁 94）。`selfhost 172 → 174`。
+
+**仍然拒绝（具名）**：结构体字段 `op: fn (i32) -> i32`（`Ops { op: inc }` / `ops.op(3)`）——
+`Tests/cases/fnptr_return.z` 就差这一项，翻转它是下一步。

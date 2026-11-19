@@ -7991,6 +7991,62 @@ else
     bad "fn-pointer gate: backend missing"
 fi
 
+# 94) **函数返回函数值**（RFC-0090 §10）：`fn pick(flag: bool) -> fn (i32) -> i32` 里
+#     `return dbl;` 物化代码地址；调用方 `let f = pick(true);` 再把它当实参传下去。
+#     这是"地址要能穿过返回值"的证据：两个分支返回两个不同的函数，输出必须与参考逐字节一致。
+echo "== 94) function returning a function value, then passed on =="
+if [ -x "$TMP/zself" ]; then
+    FRS="$TMP/fnret.z"
+    cat > "$FRS" <<'FRSEOF'
+module main;
+import std.io;
+fn dbl(x: i32) -> i32 { return x * 2; }
+fn inc(x: i32) -> i32 { return x + 1; }
+fn pick(flag: bool) -> fn (i32) -> i32 {
+    if (flag) {
+        return dbl;
+    }
+    return inc;
+}
+fn apply(f: fn (i32) -> i32, x: i32) -> i32 { return f(x); }
+fn main() -> i32 {
+    let a = pick(true);
+    io.print_int(apply(a, 21) as i64);
+    io.newline();
+    let b = pick(false);
+    io.print_int(apply(b, 41) as i64);
+    io.newline();
+    return 0;
+}
+FRSEOF
+    rm -f "$TMP/fnr_ref.bin" "$TMP/fnr_self.bin"
+    if ./zig-out/bin/z build "$FRS" -o "$TMP/fnr_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FRS" -o "$TMP/fnr_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/fnr_ref.bin" "$TMP/fnr_self.bin" 2>/dev/null
+        "$TMP/fnr_ref.bin" >"$TMP/fnr_ref.out" 2>/dev/null
+        "$TMP/fnr_self.bin" >"$TMP/fnr_self.out" 2>/dev/null
+        if cmp -s "$TMP/fnr_ref.out" "$TMP/fnr_self.out"; then
+            ok "returning a function value and passing it on matches the reference byte for byte ($(tr '\n' ' ' < "$TMP/fnr_self.out"))"
+        else
+            bad "fn-value return diverged: ref='$(tr '\n' '|' < "$TMP/fnr_ref.out")' self='$(tr '\n' '|' < "$TMP/fnr_self.out")'"
+        fi
+    else
+        bad "fn-value return no longer builds on one side"
+    fi
+    # 边界：结构体字段里的 fn 类型**仍然具名拒绝**（不在本切片内，绝不静默）。
+    printf 'module main;\nstruct Ops {\n    op: fn (i32) -> i32\n}\nfn inc(x: i32) -> i32 { return x + 1; }\nfn main() -> i32 {\n    let o = Ops { op: inc };\n    return o.op(1);\n}\n' > "$TMP/fnfield.z"
+    rm -f "$TMP/fnfield.bin"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/fnfield.z" -o "$TMP/fnfield.bin" >"$TMP/fnfield.log" 2>&1; then
+        bad "fn-typed struct field compiled - it is outside the slice and must refuse by name"
+    elif grep -qE "E0901|error\[E0[0-9]{3}\]" "$TMP/fnfield.log"; then
+        ok "fn-typed struct field is still refused BY NAME (outside the RFC-0090 slice)"
+    else
+        bad "fn-typed struct field refused without a name"
+    fi
+else
+    bad "fn-value return gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

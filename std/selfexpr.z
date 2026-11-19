@@ -3153,7 +3153,17 @@ fn fe_unsupported_at(src: str) -> usize {
                 // 形参表之外（返回类型 `-> fn (…)`、结构体字段 `f: fn (…)`、`[]fn` 等）
                 // 一律照旧具名拒绝 —— 那些位置的 ABI 本切片不做，放行会掉成静默失败
                 // （实测：放行后 `tests/cases/fnptr_return.z` 变成未具名拒绝）。
-                if (fe_in_param_list(src, pos)) {
+                var after_arrow = false;
+                {
+                    var bq = pos;
+                    while (bq > 0 and fe_is_space_byte(src[bq - 1])) {
+                        bq -= 1;
+                    }
+                    if (bq >= 2 and src[bq - 1] == 62 and src[bq - 2] == 45) {
+                        after_arrow = true;
+                    }
+                }
+                if (after_arrow or fe_in_param_list(src, pos)) {
                     var pa = p + 1;
                     var ok2 = false;
                     while (pa < n and fe_is_space_byte(src[pa])) {
@@ -3296,6 +3306,98 @@ fn fe_toplevel_fn_index(src: str, f_off: *mut usize, f_len: *mut usize, nf: usiz
         i += 1;
     }
     return usize_max();
+}
+
+/// **位置 `at` 所在的那个函数**的返回类型是不是 `fn (…)`（RFC-0090 §10）。
+/// 为什么不读 ctx：每函数标记在函数体发射期间会被清掉/覆盖（M3-272 实测），
+/// 而"我正处在哪个函数里"这件事**只有源码能权威回答**。这里从文件头走到 `at`，
+/// 按括号深度维护"当前所在函数"的签名信息；只在"函数名出现在值位置"分支调用（罕见），
+/// 所以 O(文件长度) 的代价可以接受。
+fn fe_enclosing_fn_returns_fnptr(src: str, at: usize) -> bool {
+    var i: usize = 0;
+    var n: usize = @len(src);
+    if (at < n) {
+        n = at;
+    }
+    var dep: usize = 0;
+    var cand: bool = false;
+    var cand_dep: usize = usize_max();
+    while (i < n) {
+        if (fe_kw_word(src, i, "fn")) {
+            var q = i + 2;
+            while (q < n and fe_is_space_byte(src[q])) {
+                q += 1;
+            }
+            let no2 = q;
+            q = sx_scan_ident(src, q);
+            if (q > no2) {
+                while (q < n and fe_is_space_byte(src[q])) {
+                    q += 1;
+                }
+                if (q < n and src[q] == 40) {
+                    // 跳过形参表
+                    var d2: usize = 0;
+                    while (q < n) {
+                        if (src[q] == 40) {
+                            d2 += 1;
+                        } else if (src[q] == 41) {
+                            d2 -= 1;
+                            if (d2 == 0) {
+                                q += 1;
+                                break;
+                            }
+                        }
+                        q += 1;
+                    }
+                    var rfn = false;
+                    while (q < n and fe_is_space_byte(src[q])) {
+                        q += 1;
+                    }
+                    if (q + 1 < n and src[q] == 45 and src[q + 1] == 62) {
+                        q += 2;
+                        while (q < n and fe_is_space_byte(src[q])) {
+                            q += 1;
+                        }
+                        while (q < n and (src[q] == 33 or src[q] == 63)) {
+                            q += 1;
+                            while (q < n and fe_is_space_byte(src[q])) {
+                                q += 1;
+                            }
+                        }
+                        rfn = fe_ident_is(src, q, 2, "fn");
+                    }
+                    // 找到函数体的 `{`
+                    while (q < n and src[q] != 123) {
+                        q += 1;
+                    }
+                    if (q < n) {
+                        cand = rfn;
+                        cand_dep = dep;
+                        i = q;
+                        dep += 1;
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if (src[i] == 123) {
+            dep += 1;
+        } else if (src[i] == 125) {
+            if (dep > 0) {
+                dep -= 1;
+            }
+            if (cand_dep != usize_max() and dep == cand_dep) {
+                // 本函数的函数体结束：清掉"当前函数"信息
+                cand = false;
+                cand_dep = usize_max();
+            }
+        }
+        i += 1;
+    }
+    return cand;
 }
 
 /// `at` 是否位于某个**函数形参表**的括号层之内（`fn NAME ( … here … )`）。
@@ -4185,11 +4287,13 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                         ret_void = true;
                     }
                     if (fe_ident_is(src, rto2, rta2 - rto2, "fn")) {
-                        fe_diag("selfexpr", "error[E0901]: 函数的返回类型是函数指针（`-> ", src, rto2, rta2 -
-                            rto2,
-                            " (…) -> …`）：--cc=self 没有函数值（代码地址）通道，`return <函数名>;` 无处可发；请改成返回一个整数标签，由调用方 `if`/`switch` 分派");
-                        err = true;
-                        break;
+                        // **返回函数值**（RFC-0090 §10）：值是 rax 里的代码地址（标量），
+                        // `ret_ty` 保持 usize_max()，不进 sret/枚举分支。形状由预扫描把关。
+                        ret_wcode = 200;
+                        pos = rta2;
+                        while (pos < @len(src) and ce_peek(src, pos) != 123) {
+                            pos += 1;
+                        }
                     }
                     // `-> str`：字符串值 = **两个机器字**（rax = ptr、rdx = len）。
                     // rdx 在**不可失败**函数里本来是空闲的（错误 tag 通道只在 FALL=1 的函数里
@@ -19219,6 +19323,29 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 let followed_call = ek0 < @len(src) and src[ek0] == 40;
                 let followed_dot = ek0 < @len(src) and src[ek0] == 46;
                 if (not followed_call and not followed_dot and fe_src_has_fn_named(src, no, nl)) {
+                    // **所在函数返回函数值** ⇒ 这个函数名就是一枚代码地址。
+                    if (fe_enclosing_fn_returns_fnptr(src, no)) {
+                        let fni2 = fe_toplevel_fn_index(src, f_off, f_len, nf, no, nl);
+                        if (fni2 == usize_max()) {
+                            fe_diag("selfexpr", "error[E0901]: 返回函数值的函数里引用了 `", src, no, nl,
+                                "` —— 只支持**已声明的顶层函数**（前向引用/局部名不可）");
+                            * err = true;
+                            return c0;
+                        }
+                        if (fe_patch_full(ctx)) {
+                            *err = true;
+                            return c0;
+                        }
+                        * (code + c0) = 0x48; // lea rax,[rip+disp32]
+                        * (code + (c0 + 1)) = 0x8d;
+                        * (code + (c0 + 2)) = 0x05;
+                        put32le(code, c0 + 3, 0);
+                        * (ctx + FE_CTX_PATCH_SITES + *(ctx + FE_CTX_NPATCH)) = c0 + 3;
+                        * (ctx + FE_CTX_PATCH_DATA + *(ctx + FE_CTX_NPATCH)) = FE_PATCH_FN_MARK + fni2;
+                        * (ctx + FE_CTX_NPATCH) = *(ctx + FE_CTX_NPATCH) + 1;
+                        * pos = no + nl;
+                        return c0 + 7;
+                    }
                     fe_diag("selfexpr", "error[E0901]: 函数名 `", src, no, nl,
                         "` 出现在**值位置**：--cc=self 没有函数值（代码地址）通道，也没有 `fn (…) -> …` 类型表示，所以函数名只能出现在调用位置 `name(…)`；请改成直接调用、或用一个整数标签 + `match`/`if` 派发");
                     * err = true;
