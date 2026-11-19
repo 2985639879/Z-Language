@@ -7933,6 +7933,64 @@ else
     bad "PE entry gate: backend missing"
 fi
 
+# 93) **函数指针最小切片**（RFC-0090）：`fn (i32) -> i32` 形参 + 顶层函数名作实参 +
+#     按名字间接调用（`mov rax,[槽]; call rax`）。代码地址走"补丁表哨兵"（零 ctx 布局改动）。
+#     两个探针：一个函数 / 两个不同函数（证明确实是**运行期调用**而不是被内联成直接调用）。
+echo "== 93) fn-pointer minimal slice: fn (i32) -> i32 parameter, called through =="
+if [ -x "$TMP/zself" ]; then
+    FPS="$TMP/fnptr_slice.z"
+    cat > "$FPS" <<'FPSEOF'
+module main;
+import std.io;
+fn dbl(x: i32) -> i32 { return x * 2; }
+fn inc(x: i32) -> i32 { return x + 1; }
+fn apply(f: fn (i32) -> i32, v: i32) -> i32 { return f(v); }
+fn main() -> i32 {
+    io.print_int(apply(dbl, 21) as i64);
+    io.newline();
+    io.print_int(apply(inc, 41) as i64);
+    io.newline();
+    return 0;
+}
+FPSEOF
+    rm -f "$TMP/fps_ref.bin" "$TMP/fps_self.bin"
+    if ./zig-out/bin/z build "$FPS" -o "$TMP/fps_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FPS" -o "$TMP/fps_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/fps_ref.bin" "$TMP/fps_self.bin" 2>/dev/null
+        "$TMP/fps_ref.bin" >"$TMP/fps_ref.out" 2>/dev/null
+        "$TMP/fps_self.bin" >"$TMP/fps_self.out" 2>/dev/null
+        if cmp -s "$TMP/fps_ref.out" "$TMP/fps_self.out"; then
+            ok "fn (i32) -> i32 parameter called through a value matches the reference byte for byte ($(cat "$TMP/fps_self.out" | tr '\n' ' '))"
+        else
+            bad "fn-pointer slice diverged: ref='$(cat "$TMP/fps_ref.out" | tr '\n' '|')' self='$(cat "$TMP/fps_self.out" | tr '\n' '|')'"
+        fi
+    else
+        bad "fn-pointer slice no longer builds on one side"
+    fi
+    # 边界：其它签名必须**具名**拒绝（0 / 2+ 参数、`-> void`），不能静默。
+    FPB="$TMP/fnptr_bad"
+    mkdir -p "$FPB"
+    printf 'module main;\nfn g(f: fn () -> i32) -> i32 { return 0; }\nfn main() -> i32 { return 0; }\n' > "$FPB/zero.z"
+    printf 'module main;\nfn g(f: fn (i32, i32) -> i32) -> i32 { return 0; }\nfn main() -> i32 { return 0; }\n' > "$FPB/two.z"
+    FR_FAIL=0
+    for f in "$FPB"/zero.z "$FPB"/two.z; do
+        n=$(basename "$f" .z)
+        rm -f "$FPB/$n.bin"
+        if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$f" -o "$FPB/$n.bin" >"$FPB/$n.log" 2>&1; then
+            bad "fn-pointer boundary ($n): accepted a signature outside the slice"
+            FR_FAIL=1
+        elif ! grep -qE "E0901|error\[E0[0-9]{3}\]" "$FPB/$n.log"; then
+            bad "fn-pointer boundary ($n): refused without a name"
+            FR_FAIL=1
+        fi
+    done
+    if [ "$FR_FAIL" = "0" ]; then
+        ok "fn-pointer signatures outside the slice (0 params, 2 params) are refused BY NAME"
+    fi
+else
+    bad "fn-pointer gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
