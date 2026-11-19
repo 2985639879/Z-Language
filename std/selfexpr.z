@@ -18799,6 +18799,19 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 *err = true;
                 return c0;
             }
+            // 被调方是**本函数里的变量**（不是顶层函数，也不是 `fn (…)` 形参）⇒ 具名拒绝。
+            // 以前这里会一路走到回填阶段、找不到目标就 `return 0`，变成"calc: no output
+            // produced"这种**未具名拒绝**（违反"绝不静默"）。函数指针切片只覆盖：
+            // 形参按名调用（`SW == 200`）、顶层函数名作实参、`return <函数名>`。
+            {
+                let lv = fe_sym_find(so, sl, *ns, src, cno, cnl);
+                if (lv != usize_max() and *(ctx + FE_CTX_SW + lv) != 200) {
+                    fe_diag("selfexpr", "error[E0901]: `", src, cno, cnl,
+                        "` 是本函数里的**变量**，不是顶层函数 —— --cc=self 不支持「调用变量里存的代码地址」（函数指针切片只覆盖：`fn (…)` 形参按名调用、顶层函数名作实参、`return <函数名>`）；请直接调用具体函数名");
+                    * err = true;
+                    return c0;
+                }
+            }
             var nargs: usize = 0;
             // 形参序号（0 起，**每个实参 +1**，与 nargs 的"实参寄存器数"不同：一个切片/str
             // 实参占两格但只算一个形参）—— 只用于查被调方第 k 个形参的类型。

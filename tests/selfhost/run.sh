@@ -8043,6 +8043,16 @@ FRSEOF
     else
         bad "fn-typed struct field refused without a name"
     fi
+    # 边界：**调用变量里存的代码地址**（`let g = pick(true); g(5)`）不在切片内，必须具名拒绝。
+    printf 'module main;\nfn dbl(x: i32) -> i32 { return x * 2; }\nfn pick(f: bool) -> fn (i32) -> i32 { return dbl; }\nfn main() -> i32 {\n    let g = pick(true);\n    return g(5);\n}\n' > "$TMP/fnvar.z"
+    rm -f "$TMP/fnvar.bin"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/fnvar.z" -o "$TMP/fnvar.bin" >"$TMP/fnvar.log" 2>&1; then
+        bad "calling a code address held in a VARIABLE compiled - outside the slice, must refuse by name"
+    elif grep -qE "E0901|error\[E0[0-9]{3}\]" "$TMP/fnvar.log"; then
+        ok "calling a code address held in a variable is refused BY NAME (slice covers parameters, arguments and returns only)"
+    else
+        bad "calling a code address held in a variable refused WITHOUT a name"
+    fi
 else
     bad "fn-value return gate: backend missing"
 fi
