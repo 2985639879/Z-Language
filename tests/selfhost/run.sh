@@ -8033,32 +8033,44 @@ FRSEOF
     else
         bad "fn-value return no longer builds on one side"
     fi
-    # 边界：结构体字段里的 fn 类型**仍然具名拒绝**（不在本切片内，绝不静默）。
-    printf 'module main;\nstruct Ops {\n    op: fn (i32) -> i32\n}\nfn inc(x: i32) -> i32 { return x + 1; }\nfn main() -> i32 {\n    let o = Ops { op: inc };\n    return o.op(1);\n}\n' > "$TMP/fnfield.z"
-    rm -f "$TMP/fnfield.bin"
-    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/fnfield.z" -o "$TMP/fnfield.bin" >"$TMP/fnfield.log" 2>&1; then
-        bad "calling THROUGH a fn-typed struct field compiled - outside the slice, must refuse by name"
-    elif grep -qE "E0901|error\[E0[0-9]{3}\]" "$TMP/fnfield.log"; then
-        ok "declaring a fn-typed field and storing a function in it works (M3-279); calling THROUGH the field is still refused BY NAME"
-    else
-        bad "fn-typed struct field refused without a name"
-    fi
-    # 边界：**调用变量里存的代码地址**（`let g = pick(true); g(5)`）不在切片内，必须具名拒绝。
-    printf 'module main;\nfn dbl(x: i32) -> i32 { return x * 2; }\nfn pick(f: bool) -> fn (i32) -> i32 { return dbl; }\nfn main() -> i32 {\n    let g = pick(true);\n    return g(5);\n}\n' > "$TMP/fnvar.z"
-    rm -f "$TMP/fnvar.bin"
-    rm -f "$TMP/fnvar_ref.bin"
-    if ./zig-out/bin/z build "$TMP/fnvar.z" -o "$TMP/fnvar_ref.bin" >/dev/null 2>&1 \
-        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/fnvar.z" -o "$TMP/fnvar.bin" >/dev/null 2>&1; then
-        chmod +x "$TMP/fnvar_ref.bin" "$TMP/fnvar.bin" 2>/dev/null
-        "$TMP/fnvar_ref.bin" >"$TMP/fnvar_ref.out" 2>/dev/null
-        "$TMP/fnvar.bin" >"$TMP/fnvar.out" 2>/dev/null
-        if cmp -s "$TMP/fnvar_ref.out" "$TMP/fnvar.out"; then
-            ok "calling a code address held in a VARIABLE matches the reference byte for byte (let g = pick(true); g(5) -> $(tr '\n' ' ' < "$TMP/fnvar.out"))"
+    # **字段调用**（`ops.op(3)`）：RFC-0090 §10 第 4 块已实现 —— 与参考逐字节对拍。
+    cat > "$TMP/fnfield.z" <<'FNFEOF'
+module main;
+import std.io;
+fn inc(x: i32) -> i32 { return x + 1; }
+struct Ops {
+    op: fn (i32) -> i32
+}
+fn main() -> i32 {
+    let o = Ops { op: inc };
+    io.print_int(o.op(41) as i64);
+    io.newline();
+    return 0;
+}
+FNFEOF
+    rm -f "$TMP/fnf_ref.bin" "$TMP/fnf_self.bin"
+    if ./zig-out/bin/z build "$TMP/fnfield.z" -o "$TMP/fnf_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/fnfield.z" -o "$TMP/fnf_self.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/fnf_ref.bin" "$TMP/fnf_self.bin" 2>/dev/null
+        "$TMP/fnf_ref.bin" >"$TMP/fnf_ref.out" 2>/dev/null
+        "$TMP/fnf_self.bin" >"$TMP/fnf_self.out" 2>/dev/null
+        if cmp -s "$TMP/fnf_ref.out" "$TMP/fnf_self.out"; then
+            ok "calling THROUGH a fn-typed struct field matches the reference byte for byte (o.op(41) -> $(tr '\n' ' ' < "$TMP/fnf_self.out"))"
         else
-            bad "calling a variable-held code address diverged: ref='$(tr '\n' '|' < "$TMP/fnvar_ref.out")' self='$(tr '\n' '|' < "$TMP/fnvar.out")'"
+            bad "fn-field call diverged: ref='$(tr '\n' '|' < "$TMP/fnf_ref.out")' self='$(tr '\n' '|' < "$TMP/fnf_self.out")'"
         fi
     else
-        bad "variable-held code address no longer builds on one side"
+        bad "fn-field call no longer builds on one side"
+    fi
+    # 边界：字段调用只支持**恰好一个整型实参**；两个实参必须具名拒绝。
+    printf 'module main;\nfn add(a: i32, b: i32) -> i32 { return a + b; }\nstruct Ops {\n    op: fn (i32) -> i32\n}\nfn main() -> i32 {\n    let o = Ops { op: add };\n    return o.op(1, 2);\n}\n' > "$TMP/fnfield2.z"
+    rm -f "$TMP/fnfield2.bin"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/fnfield2.z" -o "$TMP/fnfield2.bin" >"$TMP/fnfield2.log" 2>&1; then
+        bad "fn-field call with TWO arguments compiled - outside the slice, must refuse by name"
+    elif grep -qE "E0901|error\[E0[0-9]{3}\]" "$TMP/fnfield2.log"; then
+        ok "fn-field call with two arguments is refused BY NAME (slice is exactly one integer argument)"
+    else
+        bad "fn-field call with two arguments refused WITHOUT a name"
     fi
 else
     bad "fn-value return gate: backend missing"

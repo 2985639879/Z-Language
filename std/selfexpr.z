@@ -18943,6 +18943,54 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 // **接收者类型核对**：被调方第 1 个形参必须是 `self: &S`，且 S 就是接收者的
                 // 结构体。对不上（或判不出来）就拒绝 —— 这一条挡住"按名字接到别的结构体的
                 // 同名方法"：两者的字段偏移不同，读下去就是静默错值。
+                // **字段是函数值**（RFC-0090 §10）：`ops.op(3)` —— 字段槽里存的是代码地址，
+                // 直接 `mov rax,[字段槽]; call rax`。注意**不能**走方法调用：那条路会把接收者
+                // 当第 1 个实参塞进 rdi，而这里第 1 个实参就是真正的实参。
+                // 只支持**恰好一个整型实参、无结构体/字符串返回**（最小切片）。
+                if (rstr != usize_max()) {
+                    let mfi2 = fe_ctx_find_field(ctx, rstr, src, mo, ml);
+                    if (mfi2 != usize_max() and mfi2 < FE_MAX_FIELDS) {
+                        var mft = *(ctx + FE_CTX_FLD_TO + rstr * FE_MAX_FIELDS + mfi2);
+                        ce_skip_ws(src, &mut mft);
+                        if (fe_ident_is(src, mft, 2, "fn")) {
+                            var ap = mq2;
+                            ce_skip_ws(src, &mut ap);
+                            if (ce_peek(src, ap) != 40) {
+                                fe_diag("selfexpr", "error[E0901]: 字段调用 `", src, mo, ml,
+                                    "` 的实参表：--cc=self 只支持 `recv.field(x)` 形态");
+                                * err = true;
+                                return c0;
+                            }
+                            ap += 1;
+                            ce_skip_ws(src, &mut ap);
+                            var cc2 = fe_expr(code, c0, src, &mut ap, err, so, sl, ns, f_off,
+                                f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                            if (*err) {
+                                return c0;
+                            }
+                            // 实参在 rax → rdi（先搬走，再取代码地址，顺序不能反）
+                            * (code + cc2) = 0x48;
+                            * (code + (cc2 + 1)) = 0x89;
+                            * (code + (cc2 + 2)) = 0xc7;
+                            cc2 += 3;
+                            cc2 = cg_ld_q(code, cc2, *(ctx + FE_CTX_VBASE + rsym) + mfi2);
+                            * (code + cc2) = 0xff; // call rax
+                            * (code + (cc2 + 1)) = 0xd0;
+                            cc2 += 2;
+                            ce_skip_ws(src, &mut ap);
+                            if (ce_peek(src, ap) == 41) {
+                                ap += 1;
+                            } else {
+                                fe_diag("selfexpr", "error[E0901]: 字段调用 `", src, mo, ml,
+                                    "` 只支持**恰好一个整型实参**（RFC-0090 最小切片）");
+                                * err = true;
+                                return c0;
+                            }
+                            * pos = ap;
+                            return cc2;
+                        }
+                    }
+                }
                 let mself = fe_fn_self_struct(ctx, src, mo, ml);
                 if (mself == 0 or rstr == usize_max() or mself - 1 != rstr) {
                     fe_diag("selfexpr", "error[E0901]: 方法调用 `", src, no, nl,
