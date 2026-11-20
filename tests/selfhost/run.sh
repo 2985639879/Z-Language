@@ -8037,21 +8037,28 @@ FRSEOF
     printf 'module main;\nstruct Ops {\n    op: fn (i32) -> i32\n}\nfn inc(x: i32) -> i32 { return x + 1; }\nfn main() -> i32 {\n    let o = Ops { op: inc };\n    return o.op(1);\n}\n' > "$TMP/fnfield.z"
     rm -f "$TMP/fnfield.bin"
     if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/fnfield.z" -o "$TMP/fnfield.bin" >"$TMP/fnfield.log" 2>&1; then
-        bad "fn-typed struct field compiled - it is outside the slice and must refuse by name"
+        bad "calling THROUGH a fn-typed struct field compiled - outside the slice, must refuse by name"
     elif grep -qE "E0901|error\[E0[0-9]{3}\]" "$TMP/fnfield.log"; then
-        ok "fn-typed struct field is still refused BY NAME (outside the RFC-0090 slice)"
+        ok "declaring a fn-typed field and storing a function in it works (M3-279); calling THROUGH the field is still refused BY NAME"
     else
         bad "fn-typed struct field refused without a name"
     fi
     # 边界：**调用变量里存的代码地址**（`let g = pick(true); g(5)`）不在切片内，必须具名拒绝。
     printf 'module main;\nfn dbl(x: i32) -> i32 { return x * 2; }\nfn pick(f: bool) -> fn (i32) -> i32 { return dbl; }\nfn main() -> i32 {\n    let g = pick(true);\n    return g(5);\n}\n' > "$TMP/fnvar.z"
     rm -f "$TMP/fnvar.bin"
-    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/fnvar.z" -o "$TMP/fnvar.bin" >"$TMP/fnvar.log" 2>&1; then
-        bad "calling a code address held in a VARIABLE compiled - outside the slice, must refuse by name"
-    elif grep -qE "E0901|error\[E0[0-9]{3}\]" "$TMP/fnvar.log"; then
-        ok "calling a code address held in a variable is refused BY NAME (slice covers parameters, arguments and returns only)"
+    rm -f "$TMP/fnvar_ref.bin"
+    if ./zig-out/bin/z build "$TMP/fnvar.z" -o "$TMP/fnvar_ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/fnvar.z" -o "$TMP/fnvar.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/fnvar_ref.bin" "$TMP/fnvar.bin" 2>/dev/null
+        "$TMP/fnvar_ref.bin" >"$TMP/fnvar_ref.out" 2>/dev/null
+        "$TMP/fnvar.bin" >"$TMP/fnvar.out" 2>/dev/null
+        if cmp -s "$TMP/fnvar_ref.out" "$TMP/fnvar.out"; then
+            ok "calling a code address held in a VARIABLE matches the reference byte for byte (let g = pick(true); g(5) -> $(tr '\n' ' ' < "$TMP/fnvar.out"))"
+        else
+            bad "calling a variable-held code address diverged: ref='$(tr '\n' '|' < "$TMP/fnvar_ref.out")' self='$(tr '\n' '|' < "$TMP/fnvar.out")'"
+        fi
     else
-        bad "calling a code address held in a variable refused WITHOUT a name"
+        bad "variable-held code address no longer builds on one side"
     fi
 else
     bad "fn-value return gate: backend missing"
