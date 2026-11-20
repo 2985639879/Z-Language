@@ -3885,15 +3885,32 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         c += 2;
         put32le(code, entry_okjmp, ((c as i64) - ((entry_okjmp + 4) as i64)) as u32);
     }
-    * (code + c) = 0x89; // mov edi,eax（成功：退出码 = main 的返回值）
-    * (code + (c + 1)) = 0xc7;
-    c += 2;
-    * (code + c) = 0xb8;
-    put32le(code, c + 1, 60);
-    c += 5;
-    * (code + c) = 0x0f;
-    * (code + (c + 1)) = 0x05;
-    c += 2;
+    if (pe_mode) {
+        // **PE 的入口尾巴**（M3-287）：`mov ecx,eax; call [ExitProcess]; int3`。
+        // 以前这里不区分模式，一律发 Linux 的 `mov edi,eax; mov eax,60; syscall` ——
+        // 在 Windows 上 `syscall` 不是合法指令，那条路只能靠"每个函数自己 ExitProcess"
+        // 掩盖（而那正是上面修掉的 bug）。现在退出只在这里发生一次。
+        *(code + c) = 0x89; // mov ecx,eax
+        * (code + (c + 1)) = 0xc1;
+        c += 2;
+        * (code + c) = 0xff; // call qword ptr [rip+disp32]（ExitProcess）
+        * (code + (c + 1)) = 0x15;
+        let next_rva2: i64 = (0x1000 + (c + 6)) as i64;
+        put32le(code, c + 2, ((selfpe.PE_IAT_RVA as i64) - next_rva2) as u32);
+        c += 6;
+        * (code + c) = 0xcc; // int3（不可达）
+        c += 1;
+    } else {
+        *(code + c) = 0x89; // mov edi,eax（成功：退出码 = main 的返回值）
+        * (code + (c + 1)) = 0xc7;
+        c += 2;
+        * (code + c) = 0xb8;
+        put32le(code, c + 1, 60);
+        c += 5;
+        * (code + c) = 0x0f;
+        * (code + (c + 1)) = 0x05;
+        c += 2;
+    }
     // 入口调用目标是 `main`
     var pos: usize = 0;
     var err: bool = false;
@@ -4992,23 +5009,15 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             c = cg_ld_rdx(code, c, dsv + 1); // mov rdx,[rbp-槽+1]（恢复错误 tag）
         }
         let epi = c;
-        if (pe_mode) {
-            *(code + c) = 0x89; // mov ecx,eax
-            * (code + (c + 1)) = 0xc1;
-            c += 2;
-            * (code + c) = 0xff; // call qword ptr [rip+disp32]
-            * (code + (c + 1)) = 0x15;
-            let next_rva: i64 = (0x1000 + (c + 6)) as i64;
-            put32le(code, c + 2, ((selfpe.PE_IAT_RVA as i64) - next_rva) as u32);
-            c += 6;
-            * (code + c) = 0xcc;
-            c += 1;
-        } else {
-            *(code + c) = 0xc9;
-            c += 1;
-            * (code + c) = 0xc3;
-            c += 1;
-        }
+        // **函数尾声：两种模式下都是 `leave; ret`**（M3-287）。以前 PE 模式在这里发
+        // `mov ecx,eax; call [ExitProcess]; int3` —— 等于**每个函数都直接结束进程**，
+        // 于是"被调方的返回值永远回不到调用方"，凡是"调用结果参与后续计算 / 递归"的程序
+        // 全部算错（真机实测：`let x = g(5); return 77` 退出码是 6 而不是 77）。
+        // 进程退出只归**入口桩**管（见下面的入口尾巴，PE 用 `ExitProcess`）。
+        * (code + c) = 0xc9; // leave
+        c += 1;
+        * (code + c) = 0xc3; // ret
+        c += 1;
         // `return` 跳到 **defer 块起点**（有 defer 时）—— 这样 defer 在每条出口上都跑一次；
         // 没有 defer 时仍然直接跳 `epi`（leave;ret），与历史行为逐字节一致。
         let epi_target = if (has_defer) {

@@ -8109,6 +8109,42 @@ else
     bad "PE overflow gate: backend missing"
 fi
 
+# 96) **PE 函数尾声必须是 `leave; ret`，进程退出只归入口桩**（M3-287，真机 bug）
+#     以前 PE 模式把**每个函数**的尾声都发成 `mov ecx,eax; call [ExitProcess]`，
+#     等于"被调方直接结束进程"⇒ 调用结果永远回不到调用方（递归、`let x = f(); return 77`
+#     全都算错）。真机实测：`let x = g(5); return 77` 曾返回 6。
+#     静态判据：两个函数的 PE 里 `89 c1 ff 15`（mov ecx,eax; call [..]）只能出现 **1 次**（入口桩），
+#     而 `c9 c3`（leave; ret）必须出现 **2 次**（两个函数的尾声）。
+echo "== 96) PE function epilogue is leave;ret - only the entry stub exits the process =="
+if [ -x "$TMP/zself" ]; then
+    EPI="$TMP/epi_pe.z"
+    cat > "$EPI" <<'EPIEOF'
+module main;
+fn g(n: i32) -> i32 {
+    return n + 1;
+}
+fn main() -> i32 {
+    let x: i32 = g(5);
+    return 77;
+}
+EPIEOF
+    rm -f "$TMP/epi_pe.exe"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$EPI" -o "$TMP/epi_pe.exe" >"$TMP/epi_pe.log" 2>&1; then
+        HEX=$(od -An -tx1 -v "$TMP/epi_pe.exe" | tr -d ' \n')
+        EXITS=$(printf '%s' "$HEX" | grep -o "89c1ff15" | wc -l | tr -d ' ')
+        RETURNS=$(printf '%s' "$HEX" | grep -o "c9c3" | wc -l | tr -d ' ')
+        if [ "$EXITS" = "1" ] && [ "$RETURNS" -ge 2 ]; then
+            ok "PE epilogue: leave;ret in every function ($RETURNS sites) and exactly one process exit in the entry stub"
+        else
+            bad "PE epilogue" "process-exits=$EXITS (want 1) leave-ret=$RETURNS (want >=2) - a function is exiting the process instead of returning"
+        fi
+    else
+        bad "PE epilogue probe build" "$(tail -2 "$TMP/epi_pe.log")"
+    fi
+else
+    bad "PE epilogue gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
