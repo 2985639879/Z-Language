@@ -5024,12 +5024,30 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         }
         // **整数溢出陷阱体**（每函数一份，放在 `ret` 之后，正常执行流不会落进来）。
         // 所有 `jo` 站点回填到它：参考实现溢出时 stderr 一行 + rc=134，这里同形。
-        if (*(ctx + FE_CTX_OVF_N) > 0 and not pe_mode) {
+        if (*(ctx + FE_CTX_OVF_N) > 0) {
             let trap_start = c;
             var of_err: bool = false;
-            let ovmsg = fe_data_text(data, ctx, "z panic: integer overflow\n", &mut of_err);
-            if (not of_err) {
-                c = cg_panic_seq(code, c, ctx, ovmsg, 26, &mut of_err);
+            if (pe_mode) {
+                // **PE 的溢出陷阱体**（M3-285）：以前这一整块被 `and not pe_mode` 跳过，于是所有
+                // `jo` 站点**从不回填** —— 字节是 `0f 80 00 00 00 00`（跳 0 = 什么都不跳），
+                // 也就是**PE 产物里整数溢出检查全是空操作**：本应 panic 的程序被静默放过。
+                // 真机实测（Windows x64）确认了这个字节形态，与参考实现（rc=134）不一致。
+                // 现在改成 Windows 的做法：`mov ecx,134; call [ExitProcess]`，与参考的退出码一致。
+                *(code + c) = 0xb9; // mov ecx,134
+                put32le(code, c + 1, 134);
+                c += 5;
+                * (code + c) = 0xff; // call [rip+ExitProcess]
+                * (code + (c + 1)) = 0x15;
+                put32le(code, c + 2, ((selfpe.PE_IAT_RVA as i64) - ((0x1000 + (c + 6)) as i64))
+                    as u32);
+                c += 6;
+                * (code + c) = 0xcc; // int3（不可达兜底：ExitProcess 之后不该落进来）
+                c += 1;
+            } else {
+                let ovmsg = fe_data_text(data, ctx, "z panic: integer overflow\n", &mut of_err);
+                if (not of_err) {
+                    c = cg_panic_seq(code, c, ctx, ovmsg, 26, &mut of_err);
+                }
             }
             if (of_err) {
                 err = true;

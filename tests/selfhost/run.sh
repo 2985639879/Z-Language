@@ -8076,6 +8076,39 @@ else
     bad "fn-value return gate: backend missing"
 fi
 
+# 95) **PE 溢出检查必须真的被回填**（M3-285）：真机（Windows x64）实测发现，PE 模式此前把
+#     溢出陷阱体整段跳过（`and not pe_mode`），于是所有 `jo` 站点留着 `0f 80 00 00 00 00`
+#     —— **跳 0 = 什么都不跳**，等于把整数溢出检查静默关掉（参考实现此时 rc=134）。
+#     这里做**静态**校验（任何平台都能跑）：编一个含溢出检查的 PE，断言
+#       ① 不存在未回填的 `0f 80 00 00 00 00`；
+#       ② 陷阱体里有 `mov ecx,134` + `call [ExitProcess]`（与参考退出码一致）。
+echo "== 95) PE overflow trap is actually back-patched (real-machine bug M3-285) =="
+if [ -x "$TMP/zself" ]; then
+    OVF="$TMP/ovf_pe.z"
+    cat > "$OVF" <<'OVFEOF'
+module main;
+fn main() -> i32 {
+    let a: i32 = 2147483647;
+    let b: i32 = a + 1;
+    return b;
+}
+OVFEOF
+    rm -f "$TMP/ovf_pe.exe"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$OVF" -o "$TMP/ovf_pe.exe" >"$TMP/ovf_pe.log" 2>&1; then
+        UNPATCHED=$(od -An -tx1 -v "$TMP/ovf_pe.exe" | tr -d ' \n' | grep -c "0f8000000000" || true)
+        HAS_TRAP=$(od -An -tx1 -v "$TMP/ovf_pe.exe" | tr -d ' \n' | grep -c "b986000000ff15" || true)
+        if [ "$UNPATCHED" = "0" ] && [ "$HAS_TRAP" -ge 1 ]; then
+            ok "PE overflow: every jo site is back-patched and the trap is mov ecx,134 + call [ExitProcess]"
+        else
+            bad "PE overflow trap" "unpatched-jo=$UNPATCHED trap-present=$HAS_TRAP (reference exits 134 on overflow)"
+        fi
+    else
+        bad "PE overflow probe build" "$(tail -2 "$TMP/ovf_pe.log")"
+    fi
+else
+    bad "PE overflow gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
