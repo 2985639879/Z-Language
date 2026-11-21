@@ -4020,3 +4020,17 @@ f(5) 递归阶乘                    → 120  （修复前 1）
   正向覆盖移到门禁 104。
 - **实测**：`tests/selfhost/run.sh` **191 passed, 0 failed**；语料仍 38/57（本轮是地基）；
   `ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；单测 1811 rc=0；fmt 345 文件。
+
+## 附 334：M3-288（2026-11-21）— 函数指针在**真机 PE** 上验通（基址不同，补丁解析正确）
+
+- **为什么必须真机验**：函数值是一枚**代码地址**（`lea rax,[rip+disp32]` + `FE_PATCH_FN_MARK` 重定位补丁），
+  补丁在回填阶段解析成 `基址 + 代码偏移`。ELF 基址 0x400000、PE ImageBase **0x140000000** —— 解析错
+  在 Linux 上完全看不出来（ELF 侧全绿），只有真机跑 PE 才会算错。
+- **实测（真实 Windows x64）**：探针覆盖 ①`let f: fn (i32) -> i32 = dbl;` + 间接调用、②结构体字段的
+  函数指针（字面量初始化）、③经字段调用（1 与 2 个实参）、④字段重新赋值。真机输出
+  `42 / 41 / 100`、退出码 **7**，与 ELF 产物**逐字节一致**。
+- **PE 结构自检**：`.text` 里 `0f 05`（syscall）= **0**、`call [rip]`（Win32 IAT）= 17、
+  `call rax`（间接调用）= 4、`lea rip`（代码地址）= 4 —— 间接调用与地址物化都真的进了 PE。
+- **工具固化**：`tools/win_verify_pe_output.sh` 现在带**两个**探针（`io.*` 与函数指针），
+  `--want` 侧多产出 `want_fn.txt` / `winprobe_fn.exe`，`--check` 侧两个都逐字节比对（含退出码）；
+  `.text` 零 syscall 的自检同时覆盖两个 PE。本轮 `--check` 报 **PASS**。

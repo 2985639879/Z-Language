@@ -68,24 +68,76 @@ if [ "$MODE" = "--want" ]; then
     if ! "$Z" build --cc=self "$SRC" -o "$W/winprobe.exe" --target x86_64-windows-gnu >"$W/pe.log" 2>&1; then
         echo "win_verify_pe_output: FAIL (PE build)"; tail -5 "$W/pe.log"; exit 1
     fi
+    # 第二个探针：**函数指针**（代码地址 = `lea rax,[rip+disp32]` + 重定位补丁、间接调用
+    # `call rax`、结构体字段里的函数指针 + 经字段调用）。PE 的 ImageBase 与 ELF 不同，
+    # 补丁解析错就会在真机上算错 —— 这一条只有真机能验。
+    cat > "$W/winprobe_fn.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn dbl(x: i32) -> i32 {
+    return x * 2;
+}
+
+fn inc(x: i32) -> i32 {
+    return x + 1;
+}
+
+fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+struct Api {
+    unary: fn (i32) -> i32
+    binary: fn (i32, i32) -> i32
+}
+
+fn apply(api: Api, a: i32, b: i32) -> i32 {
+    return api.unary(a) + api.binary(a, b);
+}
+
+fn main() -> i32 {
+    let f: fn (i32) -> i32 = dbl;
+    io.print_int(f(21) as i64);
+    io.newline();
+    var api: Api = Api { unary: inc, binary: add };
+    io.print_int(apply(api, 10, 20) as i64);
+    io.newline();
+    api.unary = dbl;
+    io.print_int(api.unary(50) as i64);
+    io.newline();
+    return 7;
+}
+ZEOF
+    if ! "$Z" build --cc=self "$W/winprobe_fn.z" -o "$W/winprobe_fn.exe" --target x86_64-windows-gnu >"$W/pefn.log" 2>&1; then
+        echo "win_verify_pe_output: FAIL (fn-pointer PE build)"; tail -5 "$W/pefn.log"; exit 1
+    fi
+    "$Z" build "$W/winprobe_fn.z" -o "$W/winprobe_fn.elf" >>"$W/pefn.log" 2>&1 || {
+        echo "win_verify_pe_output: FAIL (fn-pointer ELF build)"; tail -5 "$W/pefn.log"; exit 1
+    }
+    chmod +x "$W/winprobe_fn.elf" 2>/dev/null || true
+    "$W/winprobe_fn.elf" >"$W/want_fn.txt" 2>&1
+    echo $? >"$W/want_fn.rc"
     # 结构自检：PE .text 里不能出现 Linux 的 syscall（0f 05）
-    python3 - "$W/winprobe.exe" <<'PYEOF' || exit 1
+    python3 - "$W/winprobe.exe" "$W/winprobe_fn.exe" <<'PYEOF' || exit 1
 import sys, struct, re
-d = open(sys.argv[1], 'rb').read()
-if d[:2] != b'MZ' or d[0x40:0x44] != b'PE\0\0':
-    print('win_verify_pe_output: FAIL (no MZ/PE signature)'); raise SystemExit(1)
-nsec = struct.unpack_from('<H', d, 0x46)[0]
-sh = 0x148
-for i in range(nsec):
-    o = sh + i * 40
-    name = d[o:o+8].rstrip(b'\0').decode(errors='replace')
-    vsz, va, rsz, roff = struct.unpack_from('<IIII', d, o + 8)
-    if name == '.text':
-        text = d[roff:roff + rsz]
-        n = len(re.findall(b'\x0f\x05', text))
-        if n:
-            print('win_verify_pe_output: FAIL (%d syscall bytes leaked into PE .text)' % n)
-            raise SystemExit(1)
+for path in sys.argv[1:]:
+    d = open(path, 'rb').read()
+    if d[:2] != b'MZ' or d[0x40:0x44] != b'PE\0\0':
+        print('win_verify_pe_output: FAIL (no MZ/PE signature in %s)' % path); raise SystemExit(1)
+    nsec = struct.unpack_from('<H', d, 0x46)[0]
+    sh = 0x148
+    for i in range(nsec):
+        o = sh + i * 40
+        name = d[o:o+8].rstrip(b'\0').decode(errors='replace')
+        vsz, va, rsz, roff = struct.unpack_from('<IIII', d, o + 8)
+        if name == '.text':
+            text = d[roff:roff + rsz]
+            n = len(re.findall(b'\x0f\x05', text))
+            if n:
+                print('win_verify_pe_output: FAIL (%d syscall bytes leaked into %s .text)' % (n, path))
+                raise SystemExit(1)
 PYEOF
     echo "win_verify_pe_output: want.txt written ($(wc -c <"$W/want.txt") bytes), expected exit $(cat "$W/want.rc")"
     echo "win_verify_pe_output: PE = $W/winprobe.exe ($(wc -c <"$W/winprobe.exe") bytes), .text has zero syscalls"
@@ -118,9 +170,29 @@ if ! cmp -s "$W/want.txt" "$W/got.norm"; then
     echo "--- got ----"; cat "$W/got.norm"
     exit 1
 fi
+# 第二个探针（函数指针）
+if [ -f "$W/want_fn.txt" ]; then
+    if [ ! -f "$W/got_fn.txt" ]; then
+        echo "win_verify_pe_output: BLOCKED (no got_fn.txt; run winprobe_fn.exe on the real machine too)"
+        exit 2
+    fi
+    sed -e 's/\r$//' "$W/got_fn.txt" >"$W/got_fn.norm"
+    if ! cmp -s "$W/want_fn.txt" "$W/got_fn.norm"; then
+        echo "win_verify_pe_output: FAIL (fn-pointer stdout differs)"
+        echo "--- want ---"; cat "$W/want_fn.txt"
+        echo "--- got ----"; cat "$W/got_fn.norm"
+        exit 1
+    fi
+    WANT_FN_RC=$(cat "$W/want_fn.rc" 2>/dev/null)
+    GOT_FN_RC=$(cat "$W/got_fn.rc" 2>/dev/null)
+    if [ -n "${GOT_FN_RC:-}" ] && [ "$WANT_FN_RC" != "$GOT_FN_RC" ]; then
+        echo "win_verify_pe_output: FAIL (fn-pointer exit code $GOT_FN_RC vs expected $WANT_FN_RC)"; exit 1
+    fi
+fi
+
 WANT_RC=$(cat "$W/want.rc" 2>/dev/null)
 GOT_RC=$(cat "$W/got.rc" 2>/dev/null)
 if [ -n "${GOT_RC:-}" ] && [ "$WANT_RC" != "$GOT_RC" ]; then
     echo "win_verify_pe_output: FAIL (exit code $GOT_RC vs expected $WANT_RC)"; exit 1
 fi
-echo "win_verify_pe_output: PASS (PE stdout byte-identical to ELF, exit ${GOT_RC:-$WANT_RC})"
+echo "win_verify_pe_output: PASS (PE stdout byte-identical to ELF for io.* and fn pointers, exit ${GOT_RC:-$WANT_RC})"
