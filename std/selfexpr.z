@@ -3185,37 +3185,14 @@ fn fe_unsupported_at(src: str) -> usize {
                 // 变量登记 `SW == 200`，调用点走"间接调用"分支。签名仍只认
                 // 恰好 `fn (i32) -> i32`（其它形状的 ABI 本切片不做，放行会掉成静默失败）。
                 if (after_arrow or after_colon or fe_in_param_list(src, pos)) {
-                    var pa = p + 1;
-                    var ok2 = false;
-                    while (pa < n and fe_is_space_byte(src[pa])) {
-                        pa += 1;
-                    }
-                    let q0 = pa;
-                    pa = sx_scan_ident(src, pa);
-                    let q1 = pa;
-                    while (pa < n and fe_is_space_byte(src[pa])) {
-                        pa += 1;
-                    }
-                    if (q1 > q0 and fe_ident_is(src, q0, q1 - q0, "i32") and pa < n and src[pa]
-                        == 41) {
-                        pa += 1;
-                        while (pa < n and fe_is_space_byte(src[pa])) {
-                            pa += 1;
-                        }
-                        if (pa + 1 < n and src[pa] == 45 and src[pa + 1] == 62) {
-                            pa += 2;
-                            while (pa < n and fe_is_space_byte(src[pa])) {
-                                pa += 1;
-                            }
-                            let r0 = pa;
-                            pa = sx_scan_ident(src, pa);
-                            if (pa > r0 and fe_ident_is(src, r0, pa - r0, "i32")) {
-                                ok2 = true;
-                            }
-                        }
-                    }
-                    if (ok2) {
-                        pos = pa;
+                    // `fn (T1, T2, …) -> R`：**0..4 个标量形参 + 标量返回**放行
+                    // （M3-288）。实参寄存器是 rdi/rsi/rdx/rcx，间接调用分支也只支持这么多个；
+                    // 超过 4 个要栈传参（另一套 ABI），非标量形参/返回（`str`/切片/结构体）
+                    // 要额外通道 —— 都在这里具名拒绝，绝不放行成静默失败。
+                    // 注意：这里的 `p` 指向 `(`，`pos` 才指向 `fn` 关键字（上面跳过关键字时移动过）
+                    let fp = fe_fnptr_sig_ok(src, pos, n);
+                    if (fp != usize_max()) {
+                        pos = fp;
                         continue;
                     }
                 }
@@ -3641,7 +3618,13 @@ fn fe_unsupported_what(src: str, at: usize) -> str {
     if (fe_kw_word(src, at, "dyn")) {
         return " `dyn` 类型（动态分发的 trait object）：--cc=self 不支持 dyn，接口方法必须静态解析";
     }
-    return " 泛型或函数指针形状（`struct N<T>` / `fn n<T>` / `fn (…) -> …`）：--cc=self 不做单态化、也没有函数指针类型表示；请改用非泛型写法或显式 `match` 派发";
+    // 注意：函数指针**类型**现在已经支持（`fn (i32) -> i32`，0..4 个标量形参 + 标量返回，
+    // 可作形参 / `let` 标注 / 结构体字段），所以这句话**不能**再说"没有函数指针类型表示"
+    // —— 诊断说错话和静默失败一样糟糕。剩下的拒绝是更具体的几条形状限制。
+    if (fe_kw_word(src, at, "fn")) {
+        return " 函数指针类型的形状：--cc=self 只支持 `fn (T1, …, Tn) -> R`，其中 **0..4 个标量形参**（i8..u32 / u64 / i64 / usize / bool）与**标量返回**；5 个及以上形参需要栈传参 ABI，`str` / 切片 / 结构体形参或返回需要额外通道，泛型 `fn n<T>` 需要单态化 —— 这三类显式不做";
+    }
+    return " 泛型形状（`struct N<T>` / `fn n<T>` / `enum N<T>` / `impl<T>`）：--cc=self 不做单态化；请改用非泛型写法或显式 `match` 派发";
 }
 
 /// 预扫描 + 点名拒绝。返回 true = 已拒绝（调用方应立即返回 0，不产出二进制）。
@@ -8723,6 +8706,104 @@ fn fe_elem_ty_span(src: str, from: usize, to: usize, eo: *mut usize, el: *mut us
 /// 标注文本是不是**函数指针类型** `fn (…) -> …`（M3-288）。
 /// 只判形状：去掉两端空白与 `:` 后必须以 `fn` 开头、紧跟 `(`。签名细节由
 /// `fe_unsupported_at` 的预扫描把关（只认 `fn (i32) -> i32`），这里不重复。
+/// `fn (T1, …, Tn) -> R` 的**形状校验**：`at` 指向 `fn` 关键字。
+/// 放行条件（M3-288 的函数指针切片）：形参 **0..4 个**、每个都是标量类型名、
+/// 返回也是标量类型名。返回**结束位置**（已跳过整个类型），不合规返回 `usize_max()`。
+fn fe_fnptr_sig_ok(src: str, at: usize, n: usize) -> usize {
+    if (not fe_kw_word(src, at, "fn")) {
+        return usize_max();
+    }
+    var p = at + 2;
+    while (p < n and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    if (p >= n or src[p] != 40) {
+        return usize_max();
+    }
+    p += 1;
+    var np: usize = 0;
+    while (true) {
+        while (p < n and fe_is_space_byte(src[p])) {
+            p += 1;
+        }
+        if (p < n and src[p] == 41) {
+            p += 1;
+            break;
+        }
+        let t0 = p;
+        p = sx_scan_ident(src, p);
+        if (p == t0) {
+            return usize_max(); // 不是裸类型名（`[]T` / `*T` / `&T` / 结构体名都不在这个切片里）
+        }
+        let pkp = fe_err_payload_kind(src, t0, p - t0);
+        if (pkp != 1 and pkp != 2) {
+            return usize_max(); // 非标量（`str` 的 kind 是 3，同样要排除；结构体/切片是 0）
+        }
+        np += 1;
+        if (np > 4) {
+            return usize_max(); // 超过 4 个 → 要栈传参 ABI
+        }
+        while (p < n and fe_is_space_byte(src[p])) {
+            p += 1;
+        }
+        if (p < n and src[p] == 44) {
+            p += 1;
+            continue;
+        }
+    }
+    while (p < n and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    if (p + 1 >= n or src[p] != 45 or src[p + 1] != 62) {
+        return usize_max(); // 没有 `-> R`
+    }
+    p += 2;
+    while (p < n and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    let r0 = p;
+    p = sx_scan_ident(src, p);
+    var pkr: usize = 0;
+    if (p > r0) {
+        pkr = fe_err_payload_kind(src, r0, p - r0);
+    }
+    if (pkr != 1 and pkr != 2) {
+        return usize_max(); // 返回类型必须是标量（`str` 是 kind 3，也要排除）
+    }
+    return p;
+}
+
+/// 统计 `fn (…) -> …` 标注里的**形参个数**（`fe_annot_is_fnptr` 为真时才调用）。
+/// 用于"标注描述的形参个数 == 目标函数的形参个数"这条检查。
+fn fe_fnptr_num_params(src: str, ann_o: usize, ann_e: usize) -> usize {
+    var p = ann_o;
+    while (p < ann_e and (fe_is_space_byte(src[p]) or src[p] == 58)) {
+        p += 1;
+    }
+    if (not fe_kw_word(src, p, "fn")) {
+        return usize_max();
+    }
+    let end = fe_fnptr_sig_ok(src, p, @len(src));
+    if (end == usize_max()) {
+        return usize_max();
+    }
+    var q = p + 2;
+    var np: usize = 0;
+    // 数形参：括号里逗号分隔的裸类型名
+    while (q < end and src[q] != 41) {
+        if (fe_is_ident_byte(src[q])) {
+            let t0 = q;
+            q = sx_scan_ident(src, q);
+            if (q > t0) {
+                np += 1;
+                continue;
+            }
+        }
+        q += 1;
+    }
+    return np;
+}
+
 fn fe_annot_is_fnptr(src: str, ann_o: usize, ann_e: usize) -> bool {
     var p = ann_o;
     while (p < ann_e and (fe_is_space_byte(src[p]) or src[p] == 58)) {
@@ -17561,9 +17642,19 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 // 不查的话 `let g: fn (i32) -> i32 = add3;`（add3 有 3 个形参）会编出来，
                 // 调用 `g(7)` 只摆 1 个寄存器、被调方读另外两个形参寄存器里的垃圾 ——
                 // 静默错值。参考实现在这里报 E0202（实测）。
-                if (fni3 != usize_max() and *(f_np + fni3) != 1) {
+                // 标注描述的**形参个数**必须与目标函数一致（`fn (i32, i32) -> i32 = add3`）。
+                // 不查的话调用点只摆标注里那些实参寄存器，被调方读其余形参寄存器里的垃圾
+                // —— 静默错值（参考实现在这里报 E0202）。
+                let want_np = fe_fnptr_num_params(src, ann_o, ann_e);
+                if (want_np == usize_max()) {
                     fe_diag("selfexpr", "error[E0901]: `let ", src, vo, vl,
-                        ": fn (i32) -> i32` 的右值形参个数必须为 1：`fn (…)` 类型在这个切片里只描述**一个整型形参**，而该函数声明的形参个数与之不符（参考实现报 E0202）");
+                        ": fn (…) -> …` 的类型标注解析失败（只支持 0..4 个标量形参 + 标量返回）");
+                    * err = true;
+                    return c;
+                }
+                if (fni3 != usize_max() and *(f_np + fni3) != want_np) {
+                    fe_diag("selfexpr", "error[E0901]: `let `", src, vo, vl,
+                        "`: fn (…) -> …` 的右值形参个数必须与类型标注一致（标注描述的个数与函数声明不符，参考实现报 E0202）");
                     * err = true;
                     return c;
                 }
@@ -19938,30 +20029,64 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                                 return c0;
                             }
                             ap += 1;
-                            ce_skip_ws(src, &mut ap);
-                            var cc2 = fe_expr(code, c0, src, &mut ap, err, so, sl, ns, f_off,
-                                f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
-                            if (*err) {
+                            // **0..4 个整型实参**（M3-288 放宽）：与普通调用同一条规矩 ——
+                            // 实参**先逐个求值进帧槽**（从左到右），全部求完再紧贴 `call`
+                            // 搬进 rdi/rsi/rdx/rcx。不能边求值边装寄存器：实参位置的嵌套
+                            // 调用会覆盖已经装好的实参寄存器（历史缺陷 `add(9, sq(4))`）。
+                            let aba2 = cg_slot_take(ctx, FE_MAX_ARGS);
+                            if (aba2 == usize_max()) {
+                                *err = true; // cg_slot_take 已具名
                                 return c0;
                             }
-                            // 实参在 rax → rdi（先搬走，再取代码地址，顺序不能反）
-                            * (code + cc2) = 0x48;
-                            * (code + (cc2 + 1)) = 0x89;
-                            * (code + (cc2 + 2)) = 0xc7;
-                            cc2 += 3;
+                            var na2: usize = 0;
+                            var cc2 = c0;
+                            while (true) {
+                                ce_skip_ws(src, &mut ap);
+                                if (ce_peek(src, ap) == 41) {
+                                    ap += 1;
+                                    break;
+                                }
+                                if (na2 >= FE_MAX_ARGS) {
+                                    fe_diag("selfexpr", "error[E0901]: 字段调用 `", src, mo, ml,
+                                        "` 的实参超过 4 个整型实参寄存器（rdi/rsi/rdx/rcx）—— --cc=self 没有第 5 个实参寄存器");
+                                    * err = true;
+                                    return c0;
+                                }
+                                cc2 = fe_expr(code, cc2, src, &mut ap, err, so, sl, ns, f_off,
+                                    f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                if (*err) {
+                                    return c0;
+                                }
+                                cc2 = cg_st_rax(code, cc2, aba2 + na2);
+                                na2 += 1;
+                                ce_skip_ws(src, &mut ap);
+                                if (ce_peek(src, ap) == 44) {
+                                    ap += 1;
+                                    continue;
+                                }
+                                if (ce_peek(src, ap) == 41) {
+                                    ap += 1;
+                                    break;
+                                }
+                                fe_diag("selfexpr", "error[E0901]: 字段调用 `", src, mo, ml,
+                                    "` 的实参表：--cc=self 只支持 `recv.field(a, b, …)` 形态");
+                                * err = true;
+                                return c0;
+                            }
+                            var ak2: usize = 0;
+                            while (ak2 < na2) {
+                                cc2 = cg_ld_argreg(code, cc2, ak2, aba2 + ak2);
+                                ak2 += 1;
+                            }
+                            if (not cg_slot_mark(ctx, aba2)) {
+                                *err = true;
+                                return c0;
+                            }
+                            // 代码地址最后取（`mov rax,[rbp-字段槽]` 不碰实参寄存器）
                             cc2 = cg_ld_q(code, cc2, *(ctx + FE_CTX_VBASE + rsym) + mfi2);
                             * (code + cc2) = 0xff; // call rax
                             * (code + (cc2 + 1)) = 0xd0;
                             cc2 += 2;
-                            ce_skip_ws(src, &mut ap);
-                            if (ce_peek(src, ap) == 41) {
-                                ap += 1;
-                            } else {
-                                fe_diag("selfexpr", "error[E0901]: 字段调用 `", src, mo, ml,
-                                    "` 只支持**恰好一个整型实参**（RFC-0090 最小切片）");
-                                * err = true;
-                                return c0;
-                            }
                             * pos = ap;
                             return cc2;
                         }
@@ -20587,10 +20712,30 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         * pos = no + nl;
                         return c0 + 7;
                     }
-                    fe_diag("selfexpr", "error[E0901]: 函数名 `", src, no, nl,
-                        "` 出现在**值位置**：--cc=self 没有函数值（代码地址）通道，也没有 `fn (…) -> …` 类型表示，所以函数名只能出现在调用位置 `name(…)`；请改成直接调用、或用一个整数标签 + `match`/`if` 派发");
-                    * err = true;
-                    return c0;
+                    // 顶层函数名出现在**值位置**（`let g = dbl;` / `S { f: dbl }` /
+                    // `api.f = inc;`）：发一枚**代码地址**（lea rax,[rip+disp32] + 重定位补丁）。
+                    // 类型正确性由前端保证（`fn (…)` 值只能存进 fn 类型的位置），
+                    // 后端只负责"这个名字是一枚地址"这件事。
+                    let fni5 = fe_toplevel_fn_index(src, f_off, f_len, nf, no, nl);
+                    if (fni5 == usize_max()) {
+                        fe_diag("selfexpr", "error[E0901]: 函数名 `", src, no, nl,
+                            "` 出现在**值位置**：--cc=self 只支持**已声明的顶层函数**的代码地址（前向引用 / 局部名 / `extern fn` 都不行）");
+                        * err = true;
+                        return c0;
+                    }
+                    if (fe_patch_full(ctx)) {
+                        *err = true;
+                        return c0;
+                    }
+                    * (code + c0) = 0x48; // lea rax,[rip+disp32]（代码地址，回填阶段补）
+                    * (code + (c0 + 1)) = 0x8d;
+                    * (code + (c0 + 2)) = 0x05;
+                    put32le(code, c0 + 3, 0);
+                    * (ctx + FE_CTX_PATCH_SITES + *(ctx + FE_CTX_NPATCH)) = c0 + 3;
+                    * (ctx + FE_CTX_PATCH_DATA + *(ctx + FE_CTX_NPATCH)) = FE_PATCH_FN_MARK + fni5;
+                    * (ctx + FE_CTX_NPATCH) = *(ctx + FE_CTX_NPATCH) + 1;
+                    * pos = no + nl;
+                    return c0 + 7;
                 }
             }
             var ek = *pos;

@@ -89,7 +89,7 @@ bash tools/win_verify_pe_output.sh --want   # 真机 PE 输出回归（前半程
 ```
 zig build test               rc=0（编译器 18 个 test binary 1708 项 + IDE 103 项 = 1811）
 tests/run.sh                 positive: 57/57 passed,  negative: 83/83 passed,  RESULT: PASS
-tests/selfhost/run.sh        190 passed, 0 failed
+tests/selfhost/run.sh        191 passed, 0 failed
 tools/ccself_report.sh       ccself: compiles 38/57, identical 38/57
 tools/ccself_diff.sh         identical 90, differs 0, refused 19, refused-unnamed 0
 ./z test std                 58 passed
@@ -345,6 +345,7 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | M3-256 | **`std.mem.Arena` 实现**（init + 5 方法，16 字节对齐实测对齐参考）→ 语料 **32/57 → 33/57** | 166→168 |
 | M3-284/285/286/287 | **真机 Windows 抓出的 2 个真 bug**：函数尾声误发 `ExitProcess`、PE 下溢出检查被静默禁用（详见上文真机章节） | 175→177 |
 | M3-288 | **拒绝必须具名（第二批）**：`struct`/`enum` 池（8）、错误变体 tag 表（8）与**两处 ctx 布局断言**的静默 `*err = true` 现在都带 E0901 说明（预算类诊断写明「这是定宽预算，不是语言不支持」）；门禁 100 用「9 个 struct」「9 个错误变体名」把预算拒绝钉成具名 | 183→184 |
+| M3-288 | **函数指针作结构体字段**（IOCP `WinApi` 形状）：字面量/赋值/经字段调用（0..4 实参）全部与参考一致；类型放宽到 `fn (T…) -> R`（≤4 标量形参）；诊断自纠 + 两条过期门禁更新 | 190→191 |
 | M3-288 | **函数指针值**：`let f: fn (i32) -> i32 = 顶层函数名;`（代码地址 + 重定位补丁）与间接调用实参放宽到 0..4 —— IOCP `WinApi` 注入表的第一块地基；门禁 103 = 1 正向 + 3 具名拒绝 | 188→190 |
 | M3-288 | **结构体 / 定长数组载荷**：2 词载荷（2 字段结构体 / `[2]T`）走 `r11`/`r10`，字面量按**字段名**映射、顺序可换；`error_payload_aggregate.z` 翻掉 → 语料 **37/57 → 38/57**；门禁 102 = 2 正向 + 4 具名拒绝（3 字段结构体 / `[3]T` / `[2]f64` / 变量载荷） | 186→188 |
 | M3-288 | **`defer` 保住错误载荷**：保存槽 2→4 格，序幕/尾声各加 r11/r10 存取。修掉一个**已上线**的静默错值（带 defer 的函数抛 `str`/`u64` 载荷时 ptr 变野指针、i32 载荷 77→582）；门禁 98 新增 `a4_defer` 探针 | 186 不变 |

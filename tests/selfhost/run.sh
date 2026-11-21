@@ -7054,12 +7054,11 @@ else
     bad "--deny-frontend gate: backend missing"
 fi
 
-# 79) **函数名当值用 → 具名 E0901**（不许退化成 `calc: bad expression`）。
-#     差分套件把"没有具名诊断的拒绝"记为 refused-unnamed（缺陷）。本后端没有函数值
-#     （代码地址）通道、也没有 `fn (…) -> …` 类型表示，所以这类程序只能**点名拒绝**。
-#     两个方向都要点名：**后向**（`fn dbl` 在前）与**前向**（`fn dbl` 在后）——
-#     按源码扫 `fn NAME(` 而不是查函数表，就是为了覆盖前向引用。
-echo "== 79) a function name in value position is a named E0901 (never a bare fallback) =="
+# 79) **函数名当值用**：后向引用**已经支持**（发代码地址），前向引用与"调用未标注变量"必须点名
+#     （M3-288 起：`let g = dbl;` 合法 —— 函数值是一枚代码地址；但**调用**它需要 `fn (…)` 标注
+#      才能进入间接调用分支，否则必须具名拒绝而不是静默错值）。
+#     差分套件把"没有具名诊断的拒绝"记为 refused-unnamed（缺陷），所以这几条都必须点名。
+echo "== 79) a function name in value position: backward ref works, forward ref and untyped call stay named =="
 if [ -x "$TMP/zself" ]; then
     FV1="$TMP/fnval_back.z"
     cat > "$FV1" <<'FV1EOF'
@@ -7070,7 +7069,8 @@ fn dbl(x: i32) -> i32 {
 }
 fn main() -> !void {
     let g = dbl;
-    io.print_int(0);
+    let h: fn (i32) -> i32 = dbl;
+    io.print_int(h(21) as i64);
     io.newline();
 }
 FV1EOF
@@ -7087,21 +7087,55 @@ fn later(x: i32) -> i32 {
     return x + 1;
 }
 FV2EOF
+    FV3="$TMP/fnval_call.z"
+    cat > "$FV3" <<'FV3EOF'
+module main;
+import std.io;
+fn dbl(x: i32) -> i32 {
+    return x * 2;
+}
+fn main() -> !void {
+    let g = dbl;
+    io.print_int(g(5) as i64);
+    io.newline();
+}
+FV3EOF
     FV_FAIL=0
-    for pair in "back:$FV1" "fwd:$FV2"; do
-        tag=${pair%%:*}; srcf=${pair#*:}
-        if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$srcf" -o "$TMP/fnv.bin" >"$TMP/fnv.log" 2>&1; then
-            bad "function-name-as-value ($tag) was compiled (it must be refused)"
-            FV_FAIL=1
-        elif grep -q "E0901" "$TMP/fnv.log" && grep -q "值位置" "$TMP/fnv.log"; then
-            :
-        else
-            bad "function-name-as-value ($tag) lacks a NAMED diagnostic: $(head -2 "$TMP/fnv.log" | tr '\n' ' ')"
+    # (i) 后向引用 + 带标注的间接调用：必须**编得出来**且与参考逐字节一致
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FV1" -o "$TMP/fnv1.bin" >"$TMP/fnv1.log" 2>&1         && ./zig-out/bin/z build "$FV1" -o "$TMP/fnvr1.bin" >/dev/null 2>&1; then
+        chmod +x "$TMP/fnv1.bin" "$TMP/fnvr1.bin" 2>/dev/null
+        ( "$TMP/fnv1.bin" >"$TMP/fnv1.out" 2>&1 )
+        ( "$TMP/fnvr1.bin" >"$TMP/fnvr1.out" 2>&1 )
+        if ! cmp -s "$TMP/fnv1.out" "$TMP/fnvr1.out"; then
+            bad "function-name-as-value (back) differs from the reference: $(tr '\n' ' ' <"$TMP/fnv1.out") vs $(tr '\n' ' ' <"$TMP/fnvr1.out")"
             FV_FAIL=1
         fi
-    done
+    else
+        bad "function-name-as-value (back) must compile now (fn value = code address): $(head -2 "$TMP/fnv1.log" | tr '\n' ' ')"
+        FV_FAIL=1
+    fi
+    # (ii) 前向引用：必须具名拒绝
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FV2" -o "$TMP/fnv.bin" >"$TMP/fnv.log" 2>&1; then
+        bad "function-name-as-value (fwd) was compiled (it must be refused)"
+        FV_FAIL=1
+    elif grep -q "E0901" "$TMP/fnv.log" && grep -q "值位置" "$TMP/fnv.log"; then
+        :
+    else
+        bad "function-name-as-value (fwd) lacks a NAMED diagnostic: $(head -2 "$TMP/fnv.log" | tr '\n' ' ')"
+        FV_FAIL=1
+    fi
+    # (iii) 调用**没有 fn 标注**的变量：必须具名拒绝（不许静默按直接调用处理）
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FV3" -o "$TMP/fnv3.bin" >"$TMP/fnv3.log" 2>&1; then
+        bad "calling an untyped fn-value variable was compiled (it must be refused by name)"
+        FV_FAIL=1
+    elif grep -q "E0901" "$TMP/fnv3.log"; then
+        :
+    else
+        bad "calling an untyped fn-value variable lacks a NAMED diagnostic: $(head -2 "$TMP/fnv3.log" | tr '\n' ' ')"
+        FV_FAIL=1
+    fi
     if [ "$FV_FAIL" = "0" ]; then
-        ok "function names used as values are refused by NAME (E0901) for both backward and forward references"
+        ok "function names as values: backward refs work (code address + typed indirect call), forward refs and untyped calls are refused BY NAME (E0901)"
     fi
 else
     bad "function-name-as-value gate: backend missing"
@@ -8084,16 +8118,9 @@ FNFEOF
     else
         bad "fn-field call no longer builds on one side"
     fi
-    # 边界：字段调用只支持**恰好一个整型实参**；两个实参必须具名拒绝。
-    printf 'module main;\nfn add(a: i32, b: i32) -> i32 { return a + b; }\nstruct Ops {\n    op: fn (i32) -> i32\n}\nfn main() -> i32 {\n    let o = Ops { op: add };\n    return o.op(1, 2);\n}\n' > "$TMP/fnfield2.z"
-    rm -f "$TMP/fnfield2.bin"
-    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/fnfield2.z" -o "$TMP/fnfield2.bin" >"$TMP/fnfield2.log" 2>&1; then
-        bad "fn-field call with TWO arguments compiled - outside the slice, must refuse by name"
-    elif grep -qE "E0901|error\[E0[0-9]{3}\]" "$TMP/fnfield2.log"; then
-        ok "fn-field call with two arguments is refused BY NAME (slice is exactly one integer argument)"
-    else
-        bad "fn-field call with two arguments refused WITHOUT a name"
-    fi
+    # 边界（M3-288 起）：字段调用的实参上限是 **4 个整型实参**（rdi/rsi/rdx/rcx）；
+    # 更宽的形态（5 个形参的函数指针类型）在**类型处**具名拒绝 —— 见门禁 104 的 b1。
+    # 原来的"两个实参必须拒绝"已过期：两实参的字段调用现在与参考逐字节一致（门禁 104 a1）。
 else
     bad "fn-value return gate: backend missing"
 fi
@@ -9752,6 +9779,181 @@ ZEOF
     fi
 else
     bad "fn-pointer gate: backend missing"
+fi
+
+
+# 104) **函数指针作为结构体字段**（IOCP `WinApi` 注入表的形状，M3-288）
+#
+#     `std.iocp` 把 Win32 符号注入成 `struct WinApi { create_port: fn (…) -> …, … }`，
+#     然后 `api.create_port = CreateIoCompletionPort;` 逐字段赋值、`api.create_port(…)` 调用。
+#     这一块把那条形状打通：结构体字面量里的函数值、字段赋值、经字段的间接调用（0..4 实参）。
+#
+#     判据：
+#       (a) 正向：1 实参与 2 实参的函数指针字段（字面量初始化 / 重新赋值 / 结构体作形参
+#           传进另一个函数再从字段调用）与参考**逐字节 + 退出码**一致；
+#       (b) 反向：函数指针类型的形状边界必须具名 —— 5 个形参（要栈传参 ABI）、
+#           非标量形参（`str`）都在类型处具名拒绝；右值是**前向引用**函数名时同样具名。
+if [ -x "$TMP/zself" ]; then
+    FL="$TMP/fnfield"
+    rm -rf "$FL"; mkdir -p "$FL"
+    fl_bad=0; fl_msg=""
+    fl_same() {
+        rm -f "$FL/$1.rbin" "$FL/$1.sbin"
+        if ! ( cd "$FL" && "$Z" build "$2" -o "$FL/$1.rbin" ) >"$FL/$1.rlog" 2>&1; then
+            fl_bad=1; fl_msg="$fl_msg; $1(reference build failed)"; return
+        fi
+        if ! ( cd "$FL" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self "$2" -o "$FL/$1.sbin" ) >"$FL/$1.slog" 2>&1; then
+            fl_bad=1
+            fl_msg="$fl_msg; $1(--cc=self refused: $(grep -m1 -E 'error\[|selfexpr' "$FL/$1.slog"))"
+            return
+        fi
+        chmod +x "$FL/$1.rbin" "$FL/$1.sbin" 2>/dev/null || true
+        ( "$FL/$1.rbin" >"$FL/$1.r.out" 2>&1 ); fl_rr=$?
+        ( "$FL/$1.sbin" >"$FL/$1.s.out" 2>&1 ); fl_sr=$?
+        if [ "$fl_rr" != "$fl_sr" ]; then
+            fl_bad=1; fl_msg="$fl_msg; $1(exit $fl_rr vs $fl_sr)"; return
+        fi
+        if ! cmp -s "$FL/$1.r.out" "$FL/$1.s.out"; then
+            fl_bad=1
+            fl_msg="$fl_msg; $1(stdout differs: ref=[$(tr '\n' ' ' <"$FL/$1.r.out" | head -c 100)] cc=[$(tr '\n' ' ' <"$FL/$1.s.out" | head -c 100)])"
+            return
+        fi
+    }
+    fl_refuse() {
+        rm -f "$FL/$1.sbin"
+        if ( cd "$FL" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self "$2" -o "$FL/$1.sbin" ) >"$FL/$1.nlog" 2>&1; then
+            fl_bad=1; fl_msg="$fl_msg; $1(build unexpectedly succeeded)"; return
+        fi
+        if [ -e "$FL/$1.sbin" ]; then
+            fl_bad=1; fl_msg="$fl_msg; $1(binary produced anyway)"; return
+        fi
+        if ! grep -qF "$3" "$FL/$1.nlog"; then
+            fl_bad=1; fl_msg="$fl_msg; $1(missing named diagnostic '$3')"; return
+        fi
+    }
+
+    cat > "$FL/a1_table.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn dbl(x: i32) -> i32 {
+    return x * 2;
+}
+
+fn inc(x: i32) -> i32 {
+    return x + 1;
+}
+
+fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+fn mul(a: i32, b: i32) -> i32 {
+    return a * b;
+}
+
+struct Api {
+    unary: fn (i32) -> i32
+    binary: fn (i32, i32) -> i32
+    tag: i32
+}
+
+fn apply_unary(api: Api, v: i32) -> i32 {
+    return api.unary(v);
+}
+
+fn apply_binary(api: Api, a: i32, b: i32) -> i32 {
+    return api.binary(a, b);
+}
+
+fn main() -> !void {
+    var api: Api = Api { unary: dbl, binary: add, tag: 9 };
+    io.print_int(api.unary(5) as i64);
+    io.newline();
+    io.print_int(apply_unary(api, 6) as i64);
+    io.newline();
+    io.print_int(api.binary(3, 4) as i64);
+    io.newline();
+    io.print_int(apply_binary(api, 10, 20) as i64);
+    io.newline();
+    api.unary = inc;
+    api.binary = mul;
+    io.print_int(api.unary(41) as i64);
+    io.newline();
+    io.print_int(api.binary(5, 6) as i64);
+    io.newline();
+    io.print_int(api.tag as i64);
+    io.newline();
+}
+ZEOF
+    fl_same a1_table a1_table.z
+
+    # 反向 ①：5 个形参的函数指针类型（需要栈传参 ABI）
+    cat > "$FL/b1_five.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Wide {
+    f: fn (i32, i32, i32, i32, i32) -> i32
+}
+
+fn main() -> !void {
+    io.println("ok");
+}
+ZEOF
+    fl_refuse b1_five b1_five.z "函数指针类型的形状"
+
+    # 反向 ②：非标量形参（`str`）
+    cat > "$FL/b2_str.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct S {
+    f: fn (str) -> i32
+}
+
+fn main() -> !void {
+    io.println("ok");
+}
+ZEOF
+    fl_refuse b2_str b2_str.z "函数指针类型的形状"
+
+    # 反向 ③：字段值来自**前向引用**的函数名
+    cat > "$FL/b3_fwd.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Api {
+    f: fn (i32) -> i32
+    tag: i32
+}
+
+fn main() -> !void {
+    var api: Api = Api { f: later, tag: 1 };
+    io.print_int(api.f(5) as i64);
+    io.newline();
+}
+
+fn later(x: i32) -> i32 {
+    return x + 1;
+}
+ZEOF
+    fl_refuse b3_fwd b3_fwd.z "只支持**已声明的顶层函数**"
+
+    if [ "$fl_bad" = "0" ]; then
+        ok "fn-pointer struct fields: literal init, field reassignment and calls through a field (0..4 int args, structs passed by value) all match the reference byte for byte - this is the WinApi injection-table shape IOCP needs"
+        ok "fn-pointer type-shape boundaries are named refusals with no binary (5 params needs a stack-argument ABI, non-scalar params, forward-referenced fn value)"
+    else
+        bad "z build --cc=self fn-pointer-field gate" "$fl_msg"
+    fi
+else
+    bad "fn-pointer-field gate: backend missing"
 fi
 
 echo
