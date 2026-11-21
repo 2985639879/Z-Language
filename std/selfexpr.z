@@ -7571,6 +7571,11 @@ fn fe_err_payload_kind(src: str, off: usize, len: usize) -> usize {
         src, off, len, "usize")) {
         return 2;
     }
+    // `str` 载荷（非拥有 16 字节视图）：ptr 走 r11、len 走 r10（两个寄存器，不落内存）。
+    // 装得下的前提是"抛出后到接住前没有用户代码"—— 那段只有 `leave; ret` 与 `jmp 尾声`。
+    if (fe_ident_is(src, off, len, "str")) {
+        return 3;
+    }
     return 0;
 }
 
@@ -12247,6 +12252,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 // `rdx = (载荷 << 32) | tag`（错误通道 ABI 见 FE_VK_ERRV 处注释）。
                 // 显式拒绝：给没有声明载荷的变体带载荷（参考实现 E0606）。
                 var has_pl = false;
+                var pstr_slot: usize = 0; // `str` 载荷物化后的槽基址（ptr 在 base、len 在 base+1）
                 if (ce_peek(src, *pos) == 40) {
                     let bitv: usize = 1;
                     if (((*(ctx + FE_CTX_E_PM) >> etag) & bitv) == 0) {
@@ -12254,10 +12260,23 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         return c;
                     }
                     * pos += 1;
-                    c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
-                        nf, cs, cto, ctl, nc, ctx);
-                    if (*err) {
-                        return c;
+                    if (*(ctx + FE_CTX_E_PW + etag) == 3) {
+                        // `str` 载荷：走**字符串值**那套统一判据物化到两格（ptr/len），
+                        // 只认"字符串字面量 / 字符串值变量 / 返回 str 的调用"三种形态，
+                        // 与 `io.print` / `@len` / `return` 用的是同一份判据。
+                        var psc9: usize = 0;
+                        pstr_slot = fe_str_expr(code, c, &mut psc9, src, pos, err, so, sl, ns,
+                            f_off, f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                        if (*err) {
+                            return c;
+                        }
+                        c = psc9;
+                    } else {
+                        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                            f_np, nf, cs, cto, ctl, nc, ctx);
+                        if (*err) {
+                            return c;
+                        }
                     }
                     ce_skip_ws(src, pos);
                     if (ce_peek(src, *pos) != 41) {
@@ -12274,7 +12293,17 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     // **宽载荷（64 位）**塞不进 `rdx = (载荷 << 32) | tag`（低 32 位是 tag），
                     // 截断就是静默错值。宽载荷完整放 `r11`、`rdx` 只带 tag；窄载荷在下面
                     // **镜像**成同一形态，所以接错方只有一种读法（`mov rax,r11`）。
-                    if (*(ctx + FE_CTX_E_PW + etag) == 2) {
+                    if (*(ctx + FE_CTX_E_PW + etag) == 3) {
+                        // `str` 载荷：ptr → r11、len → r10（两个寄存器，见 fe_err_payload_kind）。
+                        c = cg_fslot(code, c, 0x4c, 0x8b, 3, pstr_slot); // mov r11,[rbp-ptr 槽]
+                        c = cg_fslot(code, c, 0x4c, 0x8b, 2, pstr_slot + 1); // mov r10,[rbp-len 槽]
+                        * (code + c) = 0xba; // mov edx,tag（32 位写 → rdx 高 32 位清零）
+                        put32le(code, c + 1, etag as u32);
+                        c += 5;
+                        * (code + c) = 0x31; // xor eax,eax（错误路径没有值）
+                        * (code + (c + 1)) = 0xc0;
+                        c += 2;
+                    } else if (*(ctx + FE_CTX_E_PW + etag) == 2) {
                         *(code + c) = 0x49; // mov r11,rax（完整 64 位载荷）
                         * (code + (c + 1)) = 0x89;
                         * (code + (c + 2)) = 0xc3;
@@ -12425,6 +12454,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (code + c) = 0x49; // mov r11,rcx（载荷镜像：接错方统一从 r11 取；
                         * (code + (c + 1)) = 0x89; //   槽里已是 64 位形态，窄的也按 i32 扩展过）
                         * (code + (c + 2)) = 0xcb;
+                        c += 3;
+                        // `str` 载荷的 len 也要一起带走（r10），否则 `return e;` 之后
+                        // 接错方拿到的 len 是垃圾 —— 打印长度就是错的（静默）。
+                        c = cg_ld_q(code, c, re_b + 2);
+                        * (code + c) = 0x49; // mov r10,rax
+                        * (code + (c + 1)) = 0x89;
+                        * (code + (c + 2)) = 0xc2;
                         c += 3;
                         * (code + c) = 0x48; // shl rcx,32（载荷 → 高 32 位）
                         * (code + (c + 1)) = 0xc1;
@@ -12965,7 +13001,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         if (kw_at(src, *pos, "match")) {
             *pos += 5;
             // 临时槽：tag 在 tslot、payload 在 tslot+1
-            let tslot = cg_slot_take(ctx, 2);
+            let tslot = cg_slot_take(ctx, 3);
             if (tslot == usize_max()) {
                 *err = true; // 槽预算越界（FE_MAX_SLOTS）：显式拒绝
                 return c;
@@ -13016,7 +13052,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 if (svk == FE_VK_ENUMV or svk == FE_VK_ERRV) {
                     c = cg_ld_q(code, c, svb); // tag → tmp
                     c = cg_st_q(code, c, tslot);
-                    c = cg_ld_q(code, c, svb + 1); // payload → tmp+1
+                    c = cg_ld_q(code, c, svb + 1); // payload（下面统一存 tmp+1）
                 } else {
                     packed_subj = true;
                     c = cg_ld_rax(code, c, svb); // mov rax,[rbp-变量槽]（整个打包字）
@@ -13027,6 +13063,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     c += 3;
                 }
                 c = cg_st_q(code, c, tslot + 1); // payload → tmp+1
+                // `str` 载荷的 len → tmp+2。**必须放在 payload 落槽之后**：这里共用 rax，
+                // 放前面会把 payload 槽写成 len（M3-288 实测：写反后所有标量载荷变成 0）。
+                // 枚举值 / 窄宽的标量载荷没有这一格，读到的旧值没人用。
+                c = cg_ld_q(code, c, svb + 2);
+                c = cg_st_q(code, c, tslot + 2);
             }
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) != 123) {
@@ -13259,14 +13300,25 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             *err = true;
                             return c;
                         }
-                        let pslot9 = cg_slot_take(ctx, 1);
+                        // `str` 载荷的绑定占**两槽**（ptr + len）并按字符串值登记形态，
+                        // 否则 `io.println(msg)` / `@len(msg)` 会把它当标量拒掉。
+                        let pstr9 = err_subj and *(ctx + FE_CTX_E_PW + arm_tag) == 3;
+                        let pslot9 = cg_slot_take(ctx, if (pstr9) {
+                                2
+                        } else {
+                                1
+                        });
                         if (pslot9 == usize_max()) {
                             *err = true; // 槽预算越界（FE_MAX_SLOTS）
                             return c;
                         }
                         * (so + *ns) = pbind_o;
                         * (sl + *ns) = pbind_l;
-                        * (ctx + FE_CTX_VKIND + *ns) = usize_max();
+                        * (ctx + FE_CTX_VKIND + *ns) = if (pstr9) {
+                            FE_VK_STRLIT
+                        } else {
+                            usize_max()
+                        };
                         * (ctx + FE_CTX_VBASE + *ns) = pslot9;
                         * (ctx + FE_CTX_ARR + *ns) = 0;
                         // **枚举载荷的声明宽度就是 i32**（打包字低 32 位，按 i32 符号扩展 ——
@@ -13282,6 +13334,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * ns += 1;
                         c = cg_ld_q(code, c, tslot + 1); // mov rax,[rbp-payload 临时槽]
                         c = cg_st_q(code, c, pslot9); // mov [rbp-绑定槽],rax
+                        if (pstr9) {
+                            c = cg_ld_q(code, c, tslot + 2); // mov rax,[rbp-len 临时槽]
+                            c = cg_st_q(code, c, pslot9 + 1); // mov [rbp-绑定 len 槽],rax
+                        }
                     }
                 }
                 ce_skip_ws(src, pos);
@@ -16123,7 +16179,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         // 绑定 `e` 的 tag / payload 两槽，然后跑 handler 块。
                         // handler 块必须以 `return` 收尾：尾表达式的值是一个"结构体结果"，
                         // 放不进 eax，所以这里**不打开**尾表达式通道（FE_CTX_TAILK 保持关）。
-                        let eslot5 = cg_slot_take(ctx, 2); // 绑定 e：tag 槽 + payload 槽
+                        let eslot5 = cg_slot_take(ctx, 3); // 绑定 e：tag 槽 + payload 槽 + `str` 载荷的 len 槽
                         if (eslot5 == usize_max() or fe_sym_full(*ns)) {
                             *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                             return c;
@@ -16151,16 +16207,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (code + c) = 0x4c; // mov rax,r11（载荷统一从 r11 取：窄载荷在抛点已按
                         * (code + (c + 1)) = 0x89; //   i32 符号扩展镜像过去，宽载荷是完整 64 位）
                         * (code + (c + 2)) = 0xd8;
-                        c += 3;
-                        * (code + (c + 1)) = 0xc1;
-                        * (code + (c + 2)) = 0xe8;
-                        * (code + (c + 3)) = 32;
-                        c += 4;
-                        * (code + c) = 0x48; // movsxd rax,eax（错误载荷是 i32：按符号扩展）
-                        * (code + (c + 1)) = 0x63;
-                        * (code + (c + 2)) = 0xc0;
-                        c += 3;
+                        c += 3; // 载荷已在 r11（抛点已按 i32 符号扩展 / 或完整 64 位），此处不再变换
                         c = cg_st_q(code, c, eslot5 + 1); // mov [rbp-payload 槽],rax
+                        // `str` 载荷的 len 走 r10（见 fe_err_payload_kind 的 kind 3）：标量载荷时
+                        // 这只是把 r10 的旧值存进一个没人读的格子，无害。
+                        c = cg_fslot(code, c, 0x4c, 0x89, 2, eslot5 + 2); // mov [rbp-len 槽],r10
                         if (ce_peek(src, *pos) != 123) {
                             *err = true; // 结构体结果的 catch 只支持"以 return 收尾"的块 handler
                             return c;
@@ -16196,7 +16247,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         // handler 块必须以 `return` 收尾：尾表达式的值是一个枚举值（跨函数形态
                         // 是"打包字"），而变量是两槽表示 —— 这里不做这条隐式转换，显式拒绝
                         // （FE_CTX_TAILK 保持关）。
-                        let cel5 = cg_slot_take(ctx, 4); // 结果 tag/payload + 绑定 tag/payload
+                        let cel5 = cg_slot_take(ctx, 5); // 结果 tag/payload + 绑定 tag/payload/len
                         if (cel5 == usize_max() or *ns + 1 > FE_MAX_SYMS) {
                             *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                             return c;
@@ -16244,16 +16295,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (code + c) = 0x4c; // mov rax,r11（载荷统一从 r11 取）
                         * (code + (c + 1)) = 0x89;
                         * (code + (c + 2)) = 0xd8;
-                        c += 3;
-                        * (code + (c + 1)) = 0xc1;
-                        * (code + (c + 2)) = 0xe8;
-                        * (code + (c + 3)) = 32;
-                        c += 4;
-                        * (code + c) = 0x48; // movsxd rax,eax（错误载荷是 i32：按符号扩展）
-                        * (code + (c + 1)) = 0x63;
-                        * (code + (c + 2)) = 0xc0;
-                        c += 3;
+                        c += 3; // 载荷已在 r11（抛点已按 i32 符号扩展 / 或完整 64 位），此处不再变换
                         c = cg_st_q(code, c, cel5 + 3); // mov [rbp-payload 槽],rax
+                        c = cg_fslot(code, c, 0x4c, 0x89, 2, cel5 + 4); // mov [rbp-len 槽],r10
                         let nseE5 = *ns;
                         * (so + *ns) = ebo5;
                         * (sl + *ns) = ebl5;
@@ -16289,8 +16333,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         }
                         continue;
                     }
-                    // 槽预算：结果槽 + 绑定槽（tag）+ 绑定的载荷槽
-                    let cslot5 = cg_slot_take(ctx, 3);
+                    // 槽预算：结果槽 + 绑定槽（tag）+ 绑定的载荷槽 + `str` 载荷的 len 槽
+                    let cslot5 = cg_slot_take(ctx, 4);
                     if (cslot5 == usize_max() or *ns + 2 > FE_MAX_SYMS) {
                         *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                         return c;
@@ -16340,6 +16384,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * (code + (c + 2)) = 0xd8; //   这里**不能**再做 movsxd，否则宽载荷低位会被截断）
                     c += 3;
                     c = cg_st_q(code, c, cslot5 + 2); // mov [rbp-payload 槽],rax
+                    c = cg_fslot(code, c, 0x4c, 0x89, 2, cslot5 + 3); // mov [rbp-len 槽],r10
                     let ns_save5 = *ns;
                     * (so + *ns) = ebo5;
                     * (sl + *ns) = ebl5;
@@ -16553,7 +16598,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     // 被调方返回 void？void → handler 可以是纯语句序列；非 void → 必须收尾
                     let vd9 = fe_fn_void(ctx, src, co9, cl9);
                     // 槽：结果槽（被丢弃，尾表达式写这里）+ 绑定 e 的 tag/payload 两槽
-                    let csl9 = cg_slot_take(ctx, 3);
+                    // 结果槽 + 绑定槽（tag）+ 载荷槽 + `str` 载荷的 len 槽
+                    let csl9 = cg_slot_take(ctx, 4);
                     if (csl9 == usize_max() or fe_sym_full(*ns)) {
                         *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                         return c;
@@ -16613,6 +16659,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * (code + (c + 2)) = 0xd8; //   这里**不能**再做 movsxd，否则宽载荷低位会被截断）
                     c += 3;
                     c = cg_st_q(code, c, csl9 + 2); // mov [rbp-payload 槽],rax
+                    c = cg_fslot(code, c, 0x4c, 0x89, 2, csl9 + 3); // mov [rbp-len 槽],r10
                     let ns_s9 = *ns;
                     * (so + *ns) = ebo9;
                     * (sl + *ns) = ebl9;

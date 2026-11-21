@@ -8436,8 +8436,9 @@ fi
 #           一条**更狠**的探针 —— 载荷值 `0x1_0000_0001 = 4294967297` 必须原样打印出来
 #           （截断成 1 就是静默错值：那正是"载荷塞进 rdx 高 32 位"会犯的错），
 #           同时校验负的 i32 载荷仍按符号扩展、`try` 一跳传播不丢载荷。
-#       (b) 反向：`str` / 结构体 / `f64` 载荷必须**具名 E0901 且不产二进制**
-#           （它们需要可写暂存区，本后端暂无 —— 见 docs/selfexpr-error-payload.md）。
+#       (b) 反向：结构体 / `f64` 载荷必须**具名 E0901 且不产二进制**
+#           （结构体需要可写暂存区，本后端暂无；`f64` 归 float 桶 —— 见
+#           docs/selfexpr-error-payload.md）。`str` 载荷已支持，正向覆盖在门禁 99。
 if [ -x "$TMP/zself" ]; then
     WP="$TMP/widepayload"
     rm -rf "$WP"; mkdir -p "$WP"
@@ -8559,30 +8560,6 @@ fn main() -> !void {
 ZEOF
     wp_same a2_wide a2_wide.z
 
-    # (b1) `str` 载荷：需要可写暂存区 → 具名拒绝
-    cat > "$WP/b1_str.z" <<'ZEOF'
-module main;
-
-import std.io;
-
-error E {
-    msg: str
-}
-
-fn f() -> E!i32 {
-    return error.msg("boom");
-}
-
-fn main() -> !void {
-    let v = f() catch |e| {
-        return;
-    };
-    io.print_int(v as i64);
-    io.newline();
-}
-ZEOF
-    wp_refuse b1_str b1_str.z "只支持标量载荷"
-
     # (b2) 结构体载荷：同上
     cat > "$WP/b2_struct.z" <<'ZEOF'
 module main;
@@ -8638,12 +8615,224 @@ ZEOF
 
     if [ "$wp_bad" = "0" ]; then
         ok "wide error payloads: u64 survives the error channel intact (4294967297 round-trips, not truncated to 1), negative i32 payloads still sign-extend, try propagation keeps the payload - all byte-identical to the reference"
-        ok "wide-payload surface refusals are explicit E0901 with no binary (str / struct / f64 payloads need a writable scratch area this backend does not have yet)"
+        ok "wide-payload surface refusals are explicit E0901 with no binary (struct payloads need a writable scratch area this backend does not have yet; f64 belongs to the float bucket)"
     else
         bad "z build --cc=self wide-error-payload gate" "$wp_msg"
     fi
 else
     bad "wide-error-payload gate: backend missing"
+fi
+
+
+# 99) **`str` 载荷 + catch 的两条回归路径**（M3-288）
+#
+#     判据：
+#       (a) `str` 载荷（ptr 走 r11、len 走 r10）必须与参考逐字节一致，**包括**：
+#           字符串内容、`@len`、`return e;` 重抛之后外层还能拿到正确的 len；
+#       (b) **可失败结构体返回 + catch** 与 **可失败枚举返回 + catch** 这两条路径
+#           各自跑一遍（它们的取值路径与标量 catch 不同，历史上曾因"改了注释行忘了同步
+#           操作数字节"而**静默产出一段垃圾指令**，而当时没有任何门禁覆盖它们 ——
+#           `minpay` 那种标量探针也发现不了，是靠反汇编才定位的）。
+if [ -x "$TMP/zself" ]; then
+    SP="$TMP/strpayload"
+    rm -rf "$SP"; mkdir -p "$SP"
+    sp_bad=0; sp_msg=""
+    sp_same() { # $1 = 名字 $2 = 源文件名
+        rm -f "$SP/$1.rbin" "$SP/$1.sbin"
+        if ! ( cd "$SP" && "$Z" build "$2" -o "$SP/$1.rbin" ) >"$SP/$1.rlog" 2>&1; then
+            sp_bad=1; sp_msg="$sp_msg; $1(reference build failed)"; return
+        fi
+        if ! ( cd "$SP" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self "$2" -o "$SP/$1.sbin" ) >"$SP/$1.slog" 2>&1; then
+            sp_bad=1
+            sp_msg="$sp_msg; $1(--cc=self refused: $(grep -m1 -E 'error\[|selfexpr' "$SP/$1.slog"))"
+            return
+        fi
+        chmod +x "$SP/$1.rbin" "$SP/$1.sbin" 2>/dev/null || true
+        ( "$SP/$1.rbin" >"$SP/$1.r.out" 2>&1 ); sp_rr=$?
+        ( "$SP/$1.sbin" >"$SP/$1.s.out" 2>&1 ); sp_sr=$?
+        if [ "$sp_rr" != "$sp_sr" ]; then
+            sp_bad=1; sp_msg="$sp_msg; $1(exit $sp_rr vs $sp_sr)"; return
+        fi
+        if ! cmp -s "$SP/$1.r.out" "$SP/$1.s.out"; then
+            sp_bad=1
+            sp_msg="$sp_msg; $1(stdout differs: ref=[$(tr '\n' ' ' <"$SP/$1.r.out" | head -c 120)] cc=[$(tr '\n' ' ' <"$SP/$1.s.out" | head -c 120)])"
+            return
+        fi
+    }
+
+    # (a1) 语料里的 str 载荷用例
+    cp "$ROOT/tests/cases/error_payload_void.z" "$SP/a1_corpus.z"
+    sp_same a1_corpus a1_corpus.z
+
+    # (a2) str 载荷：内容 + @len + `return e;` 重抛后外层仍拿得到 len
+    cat > "$SP/a2_str.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+error E {
+    text: str
+    num: i32
+    none
+}
+
+fn boom(k: i32) -> E!i32 {
+    if (k == 1) {
+        return error.text("hello");
+    }
+    if (k == 2) {
+        return error.num(-5);
+    }
+    return 42;
+}
+
+fn relay(k: i32) -> E!i32 {
+    return try boom(k);
+}
+
+fn mid(k: i32) -> E!i32 {
+    let v = relay(k) catch |e| {
+        return e;
+    };
+    return v;
+}
+
+fn run(k: i32) -> i32 {
+    let v = mid(k) catch |err| {
+        return match err {
+            .text(m) => {
+                io.print(m);
+                io.print("|");
+                io.print_int(@len(m) as i64);
+                io.newline();
+                1
+            }
+            .num(n) => {
+                n
+            }
+            .none => {
+                -1
+            }
+        };
+    };
+    return v + 100;
+}
+
+fn main() -> !void {
+    io.print_int(run(1) as i64);
+    io.newline();
+    io.print_int(run(2) as i64);
+    io.newline();
+    io.print_int(run(3) as i64);
+    io.newline();
+}
+ZEOF
+    sp_same a2_str a2_str.z
+
+    # (b1) 可失败**结构体**返回 + catch（这条路径的取值布局与标量 catch 不同）
+    cat > "$SP/b1_struct.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+error E {
+    bad: i32
+}
+
+struct P {
+    x: i32,
+    y: i32,
+}
+
+fn mk(k: i32) -> E!P {
+    if (k == 0) {
+        return error.bad(7);
+    }
+    let p: P = P { x: k, y: k * 2 };
+    return p;
+}
+
+fn use_it(k: i32) -> i32 {
+    let p = mk(k) catch |e| {
+        return match e {
+            .bad(c) => {
+                -c
+            }
+        };
+    };
+    return p.x + p.y;
+}
+
+fn main() -> !void {
+    io.print_int(use_it(3) as i64);
+    io.newline();
+    io.print_int(use_it(0) as i64);
+    io.newline();
+}
+ZEOF
+    sp_same b1_struct b1_struct.z
+
+    # (b2) 可失败**枚举**返回 + catch（同上，另一条布局）
+    cat > "$SP/b2_enum.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+error E {
+    bad: i32
+}
+
+enum Color {
+    red
+    green
+}
+
+fn pick(k: i32) -> E!Color {
+    if (k == 0) {
+        return error.bad(9);
+    }
+    return .green;
+}
+
+fn use_it(k: i32) -> i32 {
+    let c = pick(k) catch |e| {
+        return match e {
+            .bad(v) => {
+                -v
+            }
+        };
+    };
+    return match c {
+        .red => {
+            1
+        }
+        .green => {
+            2
+        }
+        else => {
+            0
+        }
+    };
+}
+
+fn main() -> !void {
+    io.print_int(use_it(1) as i64);
+    io.newline();
+    io.print_int(use_it(0) as i64);
+    io.newline();
+}
+ZEOF
+    sp_same b2_enum b2_enum.z
+
+    if [ "$sp_bad" = "0" ]; then
+        ok "str error payloads: ptr/len cross the error channel (r11/r10) intact - content, @len and a 'return e;' rethrow all byte-identical to the reference"
+        ok "catch on fallible struct-return and enum-return calls is byte-identical to the reference (two distinct slot layouts that no gate covered before)"
+    else
+        bad "z build --cc=self str-payload / catch-layout gate" "$sp_msg"
+    fi
+else
+    bad "str-payload gate: backend missing"
 fi
 
 echo

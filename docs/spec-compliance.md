@@ -3800,3 +3800,20 @@ f(5) 递归阶乘                    → 120  （修复前 1）
 - **落地时踩的坑（已记入文档）**：`compile_fn_core` 里有两份**逐字重复**的 ctx 布局断言链，
   只同步一份会导致**静默** `return 0`（连 `hello.z` 都编不出来、且没有任何诊断）；
   教训是"同一事实有两份判据"的老问题，另记一条可观测性缺陷。
+
+## 附 324：M3-288（2026-11-21）— `str` 错误载荷落地，语料 36/57 → **37/57**
+
+- **能力**：`error E { msg: str }` 的载荷可用。ptr 走 **`r11`**、len 走 **`r10`**；
+  `catch` 绑定扩到 3 槽（tag/payload/len），`match` 的 `.variant(bind)` 对 `str` 载荷占两槽并按
+  字符串值登记形态（`VKIND = FE_VK_STRLIT`），因此 `io.print(msg)`、`@len(msg)` 直接可用；
+  `return e;` 重抛补 len 镜像，外层仍拿得到正确长度。
+- **纪律教训（已写入 `docs/selfexpr-error-payload.md` §8.2）**：这个文件的机器码是逐字节手写的，
+  文本替换若只覆盖到 `shr` 的前缀行、把操作数行留在原地，就会在产物里插入孤儿字节并把指令流错位 ——
+  上一轮改「载荷从 r11 取」时正是这样，且**当时没有任何门禁覆盖**那两条路径（可失败结构体/枚举返回 + catch）。
+  本轮靠反汇编定位（`dd skip=120` + `objdump -D -b binary`），门禁 99 现已把这两条布局钉死。
+- **门禁 99**：① 语料 `error_payload_void.z` 逐字节一致；② `str` 载荷的内容 / `@len` / 重抛后长度；
+  ③ **可失败结构体返回 + catch**；④ **可失败枚举返回 + catch**。
+- **实测**：`ccself_report` compiles/identical **37/57**（原 36）；`ccself_diff` identical **89** /
+  differs **0** / refused 20 / refused-unnamed **0**；`tests/selfhost/run.sh` **183 passed, 0 failed**；
+  下限 36 → **37**。
+- **剩**：结构体载荷（1 例）需要**可写暂存区**；`f64` 载荷归 `float` 桶。
