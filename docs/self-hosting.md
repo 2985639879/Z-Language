@@ -412,6 +412,9 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
    （M3-276 实测会把具名拒绝掉成未具名拒绝）；四块原子改动见
    [`../rfcs/rfc-0090-selfhost-fnptr.md`](../rfcs/rfc-0090-selfhost-fnptr.md) §10。
 3. **Windows**：真机执行（M3-282…287）与 **PE 输出通道**（M3-288）都已打通；剩下的是 **IOCP 反应堆**。
+4. **栈传参 ABI（≥5 实参）**：施工图见 [`docs/stack-args-abi.md`](stack-args-abi.md)。
+   它同时是 **目标 A 真自举** 的硬门槛 —— `std/selfexpr.z` 的内部函数普遍有 10~20 个形参，
+   而 `--cc=self` 现在拒收 >4 实参，所以"用 `--cc=self` 编译后端自己"目前不可能（后端是用参考后端编出来的）。
 
 ### 方法学留档（这段最重要的资产）
 
