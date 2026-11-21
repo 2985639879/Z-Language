@@ -8835,6 +8835,86 @@ else
     bad "str-payload gate: backend missing"
 fi
 
+
+# 100) **预算类拒绝必须具名**（M3-288）：拒绝的另一面是"说得出原因"
+#
+#     `struct`/`enum` 池（FE_MAX_STRUCTS = 8）与错误变体 tag 表（FE_MAX_ERRORS = 8）以前
+#     只 `*err = true`，用户看到的是 `calc: no output produced (see the named diagnostic
+#     above, if any)` 而**上面什么都没有**。这两条是**用户可达**的：参考实现能编 9 个 struct
+#     的程序，本后端预算只有 8 —— 拒绝是对的，但必须说得出是**预算**，否则用户只会以为编译器坏了。
+#     （同一批还修了 ctx 布局断言的两处静默 `return 0`：那种只会在**后端自身有缺陷**时触发，
+#      没法用程序触发，所以这里不设探针，但代码里必须有名字。）
+if [ -x "$TMP/zself" ]; then
+    NM="$TMP/budgetnames"
+    rm -rf "$NM"; mkdir -p "$NM"
+    nm_bad=0; nm_msg=""
+    nm_refuse() { # $1 = 名字 $2 = 源文件 $3 = 诊断里必须出现的片段
+        rm -f "$NM/$1.sbin"
+        if ( cd "$NM" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self "$2" -o "$NM/$1.sbin" ) >"$NM/$1.log" 2>&1; then
+            nm_bad=1; nm_msg="$nm_msg; $1(build unexpectedly succeeded)"; return
+        fi
+        if [ -e "$NM/$1.sbin" ]; then
+            nm_bad=1; nm_msg="$nm_msg; $1(binary produced anyway)"; return
+        fi
+        if ! grep -qF "$3" "$NM/$1.log"; then
+            nm_bad=1
+            nm_msg="$nm_msg; $1(missing named diagnostic '$3'; log tail: $(tail -3 "$NM/$1.log" | tr '\n' ' '))"
+            return
+        fi
+    }
+
+    # (a) 9 个 struct：超出 FE_MAX_STRUCTS(=8) 的定宽类型池
+    {
+        echo "module main;"
+        echo
+        echo "import std.io;"
+        echo
+        nm_i=0
+        while [ "$nm_i" -lt 9 ]; do
+            echo "struct S$nm_i {"
+            echo "    a: i32,"
+            echo "}"
+            echo
+            nm_i=$((nm_i + 1))
+        done
+        echo "fn main() -> !void {"
+        echo "    let s: S0 = S0 { a: 1 };"
+        echo "    io.print_int(s.a as i64);"
+        echo "    io.newline();"
+        echo "}"
+    } > "$NM/a_structs.z"
+    nm_refuse a_structs a_structs.z "声明个数预算 FE_MAX_STRUCTS"
+
+    # (b) 9 个不同错误变体名：超出 FE_MAX_ERRORS(=8) 的 tag 表
+    {
+        echo "module main;"
+        echo
+        echo "import std.io;"
+        echo
+        nm_i=0
+        while [ "$nm_i" -lt 9 ]; do
+            echo "error E$nm_i {"
+            echo "    v$nm_i"
+            echo "}"
+            echo
+            nm_i=$((nm_i + 1))
+        done
+        echo "fn main() -> !void {"
+        echo "    io.println(\"ok\");"
+        echo "}"
+    } > "$NM/b_errors.z"
+    nm_refuse b_errors b_errors.z "错误变体名预算 FE_MAX_ERRORS"
+
+    if [ "$nm_bad" = "0" ]; then
+        ok "budget refusals are named, not silent: over FE_MAX_STRUCTS (9 structs) and over FE_MAX_ERRORS (9 error variant names) each report a named E0901 that says it is a BUDGET, with no binary emitted"
+    else
+        bad "named-budget-refusal gate" "$nm_msg"
+    fi
+else
+    bad "named-budget-refusal gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

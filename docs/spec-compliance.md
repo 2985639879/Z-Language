@@ -3817,3 +3817,20 @@ f(5) 递归阶乘                    → 120  （修复前 1）
   differs **0** / refused 20 / refused-unnamed **0**；`tests/selfhost/run.sh` **183 passed, 0 failed**；
   下限 36 → **37**。
 - **剩**：结构体载荷（1 例）需要**可写暂存区**；`f64` 载荷归 `float` 桶。
+
+## 附 325：M3-288（2026-11-21）— 预算类拒绝与内部不变量断言**具名化**（"绝不静默"补口）
+
+- **问题**：这些路径以前只 `*err = true`，用户看到的是
+  `calc: no output produced (see the named diagnostic above, if any)` —— 而上面**什么都没有**。
+  其中两条是**用户可达**的：`struct`/`enum` 池（`FE_MAX_STRUCTS = 8`）与错误变体 tag 表
+  （`FE_MAX_ERRORS = 8`，按变体名全局 intern）。参考实现能编 9 个 struct 的程序，
+  本后端预算只有 8 —— 拒绝是对的，但**必须说得出是预算**，否则用户只会以为编译器坏了。
+- **改动**：新增 `fe_name_it(head, tail)` 统一出口；给
+  ① `struct`/`enum` 声明个数预算、② 错误变体名预算、③ `struct`/`enum` 缺名字、
+  ④ 错误集缺变体名、⑤ **两处 ctx 布局断言**（per-符号表链 / 数据区重叠链）补具名诊断。
+  布局断言那句明确写"这是后端自身的缺陷，不是你的程序有问题"，并指向 `zig build test`。
+- **门禁 100**：9 个 struct、9 个错误变体名 → 各自**具名 E0901 且零二进制**，
+  且诊断里必须出现"预算 FE_MAX_STRUCTS" / "预算 FE_MAX_ERRORS"。
+- **不可测的部分（如实记）**：ctx 布局断言只有在**后端自身有缺陷**时才触发，程序触发不了，
+  所以没有探针 —— 但代码里必须有名字（M3-288 我本人就是被它的沉默卡住过十分钟）。
+- **实测**：`tests/selfhost/run.sh` **184 passed, 0 failed**；语料覆盖不变（37/57）。

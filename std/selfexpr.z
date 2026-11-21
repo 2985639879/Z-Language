@@ -682,6 +682,13 @@ fn fe_budget_slots() -> void {
         "", 0, 0, "");
 }
 
+/// **静默路径的具名化**（M3-288）：预算/内部不变量失败以前只 `*err = true`，用户看到的是
+/// `calc: no output produced (see the named diagnostic above, if any)` 而上面**什么都没有**。
+/// 铁律"宁可不报，不可误报"的另一面是：**失败也必须说得出来**（说得出原因才能改程序）。
+fn fe_name_it(head: str, tail: str) -> void {
+    fe_diag("selfexpr", head, "", 0, 0, tail);
+}
+
 /// 申请 n 个连续帧槽：成功返回基槽号；超出槽预算返回 usize_max()（并在返回前报 E0901）。
 fn cg_slot_take(ctx: *mut usize, n: usize) -> usize {
     let base = *(ctx + FE_CTX_SLOT);
@@ -3744,6 +3751,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR or FE_CTX_ETO != FE_CTX_OVF_SITES + FE_MAX_OVF or
         FE_CTX_ETL != FE_CTX_ETO + FE_MAX_SYMS or FE_CTX_FN_W != FE_CTX_ETL + FE_MAX_SYMS or
         FE_CTX_E_PW != FE_CTX_FN_W + FE_MAX_FNS or FE_CTX_SIZE != FE_CTX_E_PW + FE_MAX_ERRORS) {
+        fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
+            "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -3775,6 +3784,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         CT_MAX_ARR or FE_CTX_ETO != FE_CTX_OVF_SITES + FE_MAX_OVF or FE_CTX_ETL != FE_CTX_ETO +
         FE_MAX_SYMS or FE_CTX_FN_W != FE_CTX_ETL + FE_MAX_SYMS or FE_CTX_E_PW != FE_CTX_FN_W +
         FE_MAX_FNS or FE_CTX_SIZE != FE_CTX_E_PW + FE_MAX_ERRORS) {
+        fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：数据段/重定位区必须整体落在定宽表区之后）",
+            "：这是**后端自身的缺陷**（插表/抬上限时漏了同步常量），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -5957,7 +5968,9 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
         let no = *pos;
         * pos = sx_scan_ident(src, *pos);
         if (*pos == no) {
-            *err = true;
+            fe_name_it("error[E0901]: `struct` / `enum` 声明缺少名字",
+                "：--cc=self 需要按名字登记类型（参考实现在这里报 E0104；两边都是拒绝，但这里必须说得出原因）");
+            * err = true;
             return;
         }
         var gt = *pos;
@@ -5976,7 +5989,9 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
             si += 1;
         }
         if (si >= FE_MAX_STRUCTS) {
-            *err = true;
+            fe_name_it("error[E0901]: `struct` / `enum` 声明个数预算 FE_MAX_STRUCTS（=8）用尽",
+                "：--cc=self 的类型池是定宽的 8 格（每个 struct/enum 各占一格）；把程序拆成多个文件用 `import` 引入，或合并/减少类型声明数。不是语言不支持，是后端的定宽预算");
+            * err = true;
             return;
         }
         * (ctx + FE_CTX_ST_OFF + si) = no;
@@ -7639,7 +7654,9 @@ fn fe_ctx_scan_errors(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool
             let vo = *pos;
             let va = sx_scan_ident(src, *pos);
             if (va == vo) {
-                *err = true;
+                fe_name_it("error[E0901]: `error Set { … }` 里缺少变体名",
+                    "：--cc=self 按变体名登记 tag（参考实现在这里报 E0104）");
+                * err = true;
                 return;
             }
             * pos = va;
@@ -7648,7 +7665,10 @@ fn fe_ctx_scan_errors(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool
             if (etg == 0) {
                 let n = *(ctx + FE_CTX_E_N);
                 if (n >= FE_MAX_ERRORS) {
-                    *err = true;
+                    // 变体名是**全局** intern 的（同名复用），所以这条预算按"不同名字的个数"算。
+                    fe_name_it("error[E0901]: 错误变体名预算 FE_MAX_ERRORS（=8 个不同的变体名）用尽",
+                        "：--cc=self 的错误 tag 表是定宽的 8 格，且按变体名全局 intern（同名共享 tag）；减少不同变体名的个数，或把错误集拆到别的程序里。不是语言不支持");
+                    * err = true;
                     return;
                 }
                 * (ctx + FE_CTX_E_O + n) = vo;

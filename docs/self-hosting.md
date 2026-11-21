@@ -88,7 +88,7 @@ bash tools/docs_check.sh            # 文档一致性
 ```
 zig build test               rc=0（编译器 18 个 test binary 1708 项 + IDE 103 项 = 1811）
 tests/run.sh                 positive: 57/57 passed,  negative: 83/83 passed,  RESULT: PASS
-tests/selfhost/run.sh        183 passed, 0 failed
+tests/selfhost/run.sh        184 passed, 0 failed
 tools/ccself_report.sh       ccself: compiles 37/57, identical 37/57
 tools/ccself_diff.sh         identical 89, differs 0, refused 20, refused-unnamed 0
 ./z test std                 58 passed
@@ -343,6 +343,7 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | M3-255 | **RFC-0091**：`std.mem.Arena` 切片施工图（24 字节头 + 一格句柄 + 5 方法，约 230 行、零 ctx 布局改动） | 文档 |
 | M3-256 | **`std.mem.Arena` 实现**（init + 5 方法，16 字节对齐实测对齐参考）→ 语料 **32/57 → 33/57** | 166→168 |
 | M3-284/285/286/287 | **真机 Windows 抓出的 2 个真 bug**：函数尾声误发 `ExitProcess`、PE 下溢出检查被静默禁用（详见上文真机章节） | 175→177 |
+| M3-288 | **拒绝必须具名（第二批）**：`struct`/`enum` 池（8）、错误变体 tag 表（8）与**两处 ctx 布局断言**的静默 `*err = true` 现在都带 E0901 说明（预算类诊断写明「这是定宽预算，不是语言不支持」）；门禁 100 用「9 个 struct」「9 个错误变体名」把预算拒绝钉成具名 | 183→184 |
 | M3-288 | **`str` 载荷**：ptr→`r11`、len→`r10`；`catch` 绑定扩到 3 槽、`match` arm 绑定按字符串值登记（`io.print`/`@len` 可用）⇒ `error_payload_void.z` 翻掉 → 语料 **36/57 → 37/57**；门禁 99 同时钉住「可失败结构体/枚举返回 + catch」两条此前「无门禁覆盖」的槽布局 | 181→183 |
 | M3-288 | **错误载荷宽度**：`u64`/`i64`/`usize` 载荷走 **`r11`** 通道完整通过（门禁实证 `4294967297` 原样回来，不是截断成 1），窄载荷镜像成同一形态 ⇒ `error_payload.z` 翻掉 → 语料 **35/57 → 36/57**；门禁 98 = 2 条正向 + 3 条具名拒绝 | 179→181 |
 | M3-288 | **`match` 作值**：`return match SUBJ { … };` 落地（arm 尾值经既有 `TAILK`/`LASTK` 通道写结果槽，再走与 `return <值>` **共享**的收尾），`errorsets.z` 翻掉 → 语料 **34/57 → 35/57**；门禁 97 = 4 条正向逐字节对比 + 3 条具名拒绝 | 177→179 |
