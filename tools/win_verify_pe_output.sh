@@ -39,6 +39,15 @@ cat > "$SRC" <<'ZEOF'
 module main;
 
 import std.io;
+import std.text;
+import std.core;
+
+fn flag(b: bool) -> i32 {
+    if (b) {
+        return 1;
+    }
+    return 0;
+}
 
 fn main() -> i32 {
     io.print("winprobe");
@@ -53,6 +62,9 @@ fn main() -> i32 {
     io.newline();
     io.print_char('P');
     io.print_char('C');
+    io.newline();
+    io.print_int(flag(text.eql("abc", "abd")) as i64);
+    io.print_int(core.max_i32(3, 9) as i64);
     io.newline();
     io.println("end");
     return 3;
