@@ -385,8 +385,9 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 
 ### 下一轮的唯一入口（已钉死，不需要重新调研）
 
-1. **`match` 作值（4 例，最便宜的桶）** → 表达式位置给 `match` 分配结果槽，每个 arm 求值后写槽 + 跳汇合；
-   本后端已有跳转/槽/语句级 `match` 可复用。首条实测诊断见下文「剩余 6 个桶的精确诊断」。
+1. **`match` 作值（`errorsets.z`，最便宜的桶）** → 施工图已钉死：
+   [`selfexpr-match-value.md`](selfexpr-match-value.md)（把 380 行语句级 `match` 抽成
+   `fe_match_stmt(vslot)`，arm 块用既有 `TAILK`/`LASTK` 通道写结果槽；附四条边界探针）。
 2. **`error-payload`（4 例）** → 载荷 > 32 位要**第二条通道**（`rdx` 已被 tag 占用），非平凡。
 3. **`generics`（5 例）** → 需要单态化，量最大的一块。
 4. **`fn-pointer` 的历史坑**（已翻，但别重犯）：不做**接收者类型跟踪**就**不要**放宽预扫描
