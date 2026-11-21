@@ -3759,3 +3759,25 @@ f(5) 递归阶乘                    → 120  （修复前 1）
 ```
 **静态门禁 96**：两个函数的 PE 里 `89 c1 ff 15`（进程退出）只能出现 **1 次**（入口桩），
 `c9 c3`（`leave; ret`）必须 **≥2 次**。`selfhost 176 → 177/177`。
+
+## 附 322：M3-288（2026-11-21）— `match` 作值落地，语料 34/57 → **35/57**（设计记录见 `docs/selfexpr-match-value.md`）
+
+- **能力**：`return match SUBJ { … };`（arm 交出值的形态）在 `--cc=self` 下可用。arm 的尾表达式经
+  既有的 `TAILK`/`TAILD` 通道写进一个结果槽，随后走与 `return <值>` **共享**的收尾
+  （`fe_emit_ret_value`），因此可失败函数的 `edx` 清零、`jmp 尾声` 回填点只有一份实现。
+- **实现要点**：**没有**把语句级 match 的 380 行搬成独立函数 —— `return` 与 `match` 同处
+  `fe_block` 的语句循环，用一个局部变量（`mvslot`/`mvbase`）就能把"待补返回"传过去，
+  零 ctx 布局改动。落地记录：`docs/selfexpr-match-value.md` §7。
+- **两条实测事实（决定设计，不是猜）**：① 参考实现对"一个 arm 都不匹配"**确定性地交出 0**
+  （脏栈复测仍是 0）⇒ 结果槽先清零与参考同形，**不能**用 panic 兜底；② 错误集不穷尽会被
+  **前端**以 `E0608` 拦住 ⇒ 错误值主语 + 无 `else` 的未命中路径不可达，陷阱只作兜底。
+- **门禁**：`tests/selfhost/run.sh` 第 97 块 = 4 条正向（标量+else / 错误集穷尽 / 可失败 `!T` /
+  非穷尽标量）逐字节 + 退出码对比，3 条反向（`let v = match …;`、str 返回、arm 不交值）
+  必须具名 E0901 且不产二进制。`ccself_floor.txt` 两个下限 34 → **35**。
+- **实测**：`ccself_report` compiles/identical **35/57**（原 34/34）；
+  `ccself_diff` identical **87** / differs **0** / refused 22 / refused-unnamed **0**；
+  `tests/selfhost/run.sh` **179 passed, 0 failed**。
+- **仍未支持（具名）**：嵌套值位置（`let v = match …;`、`io.print_int(match …)`）、
+  str / 结构体 / 枚举返回类型的 `return match`。
+- **已知文档缺陷（如实记）**：本文件附录 173–321 的里程碑号全被早期一轮批量改名写成 `M3-287`
+  （149 条），真号以 `git log` 为准；同批错误已在 `docs/self-hosting.md` 修正 15 行。

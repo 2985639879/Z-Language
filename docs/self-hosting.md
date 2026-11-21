@@ -88,9 +88,9 @@ bash tools/docs_check.sh            # 文档一致性
 ```
 zig build test               rc=0（编译器 18 个 test binary 1708 项 + IDE 103 项 = 1811）
 tests/run.sh                 positive: 57/57 passed,  negative: 83/83 passed,  RESULT: PASS
-tests/selfhost/run.sh        177 passed, 0 failed
-tools/ccself_report.sh       ccself: compiles 34/57, identical 34/57
-tools/ccself_diff.sh         identical 83, differs 0, refused 26, refused-unnamed 0
+tests/selfhost/run.sh        179 passed, 0 failed
+tools/ccself_report.sh       ccself: compiles 35/57, identical 35/57
+tools/ccself_diff.sh         identical 87, differs 0, refused 22, refused-unnamed 0
 ./z test std                 58 passed
 tools/fmt_check.sh           OK (345 files, canonical + idempotent + parseable)
 tools/lint_gate.sh           files=67 errors=0 warnings=67
@@ -259,20 +259,21 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | A 词法 / B1 token 流 / B2 声明级 parser | **完成** | 191 文件、115 文件/708,748 行、115 文件逐 token 全等 |
 | B3 语句级 AST | 54/59 | 5 例是参考实现怪癖，逐个记录在附录 |
 | C 诊断（Z 写的前端自检） | 部分 | `--deny-selfcheck` 可用；**完整 checker 未搬** |
-| D1 后端（`std/selfexpr.z`） | **可用子集** | 语料 **34/57 逐字节一致**（`tools/ccself_report.sh`）；452 格溢出矩阵全绿；五套差分 `differs == 0` / `refused-unnamed == 0`（`tools/ccself_diff.sh`） |
+| D1 后端（`std/selfexpr.z`） | **可用子集** | 语料 **35/57 逐字节一致**（`tools/ccself_report.sh`）；452 格溢出矩阵全绿；五套差分 `differs == 0` / `refused-unnamed == 0`（`tools/ccself_diff.sh`） |
 
 **"全语言覆盖"没有达成**：`--cc=self` 是**明确划界的子集**，未覆盖的形状**全部具名拒绝**（E0901），
 不产出二进制、不静默算错值 —— 这一条由门禁 **63 / 66 / 84 / 86 / 87** 与 `tools/gate_selftest.sh` 共同守着。
 
 ### 缺口是机器分类出来的（`bash tools/ccself_gaps.sh`）
 
-57 个语料里 **34 编出来 / 23 被拒**，落在 **8 个桶**（每例恰好归一个桶；`optional` 桶已于 M3-256 翻掉）：
+57 个语料里 **35 编出来 / 22 被拒**，落在 **8 个桶**（每例恰好归一个桶；`optional` 桶 M3-256 翻掉，`match-value` 桶 M3-288 清空）：
 
 | 桶 | 用例数 | 例子 | 真正卡住的是什么 |
 |---|---|---|---|
 | `import-std-other` | **9** | `channels` / `tls13_key_schedule` / `x509_parse` / `xmod_struct_lit` | `std.crypto` / `std.sync` / `std.collections` / `std.obs_rt` 不在内置映射白名单（`std.crypto` 需真 AES-GCM/ChaCha20/X25519） |
 | `generics` | 5 | `generics` / `generic_aggregates` / `generic_enums` | 单态化未做 |
-| `match-value` | 4 | `error_payload` / `errorsets` | `match` 作值 + 错误载荷宽度 > 32 位（`rdx = (载荷<<32)\|tag`） |
+| `error-payload` | 3 | `error_payload` / `error_payload_void` / `error_payload_aggregate` | 错误载荷 > 32 位（`rdx = (载荷<<32)\|tag`，高 32 位已被 tag 通道占用）。机器分桶里它们是三格 `other:error-E0901-{u64,str,Code}`（诊断随载荷类型不同），成因是同一件 |
+| ~~`match-value`~~ | **0** | ~~`errorsets`~~ | **已清空（M3-288）**：`return match …;` 落地，`errorsets.z` 与参考逐字节一致 |
 | `dyn-interface` | 2 | `dyn_dispatch` / `generics_explicit` | trait object / `dyn` 未做 |
 | `float` | 1 | `error_payload_ext` | 无 `f64` 表示 |
 | `fn-pointer` | **0** | ~~`fnptr_return`~~ | **已翻转**（M3-267 形参 + 函数名实参 + `call rax`；M3-279 结构体 fn 字段；M3-280 整体翻掉）；`-> fn …` 返回类型仍具名拒绝 |
@@ -342,6 +343,7 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | M3-255 | **RFC-0091**：`std.mem.Arena` 切片施工图（24 字节头 + 一格句柄 + 5 方法，约 230 行、零 ctx 布局改动） | 文档 |
 | M3-256 | **`std.mem.Arena` 实现**（init + 5 方法，16 字节对齐实测对齐参考）→ 语料 **32/57 → 33/57** | 166→168 |
 | M3-284/285/286/287 | **真机 Windows 抓出的 2 个真 bug**：函数尾声误发 `ExitProcess`、PE 下溢出检查被静默禁用（详见上文真机章节） | 175→177 |
+| M3-288 | **`match` 作值**：`return match SUBJ { … };` 落地（arm 尾值经既有 `TAILK`/`LASTK` 通道写结果槽，再走与 `return <值>` **共享**的收尾），`errorsets.z` 翻掉 → 语料 **34/57 → 35/57**；门禁 97 = 4 条正向逐字节对比 + 3 条具名拒绝 | 177→179 |
 | M3-288 | **磁盘泄漏**：`zig build test` 的 `/tmp/zcg_test_*`（实测曾累积 2736 个）改为 `defer` 删除 + 进程内首次清扫 >1h 的陈旧目录；`tests/selfhost/run.sh` 目录名带 PID（死 PID 毫秒回收）+ 旧命名按 `-mmin +60` 兜底 | 177 不变 |
 
 **一句话总结**：能力上是**一块一块补**（可空消费形态、`for` 字面量、`find_from`），
@@ -362,7 +364,7 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | `--cc=self` 后端**能自行发射 ELF/PE**，不依赖 `zig cc` | ✅ 交付 | `tools/ccself_diff.sh`：identical 83 / differs 0 / refused-unnamed 0 |
 | 语料覆盖（`tests/cases` 里参考实现能编、本后端也能编且**逐字节一致**） | **34/57** | `tools/ccself_report.sh` |
 | selfhost 门禁数量 | **177/177** | `tests/selfhost/run.sh` |
-| 剩余 23 例 / 7 个非空桶 | `import-std-other 9 · generics 5 · match-value 4 · dyn-interface 2 · float 1 · other:error-E0901-core 1 · shared-class 1`（`fn-pointer`、`optional` 已清零） | 每条都是**具名** E0901 |
+| 剩余 22 例 / 8 个非空桶 | `import-std-other 9 · generics 5 · dyn-interface 2 · float 1 · error-payload 3（机器分桶为 u64/str/Code 三格）· core 1 · shared-class 1`（`fn-pointer`、`optional`、`match-value` 已清零） | 每条都是**具名** E0901 |
 
 **"全语言覆盖"未达成**，因此目标 A 不能声称完成。当前已实现的语言切片（函数/递归、结构体、数组、
 控制流、字符串与数据段、错误处理、`?T` 局部、枚举、Arena、**函数值（形参/实参/返回值）**）是**真实可用**的，
@@ -385,9 +387,11 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 
 ### 下一轮的唯一入口（已钉死，不需要重新调研）
 
-1. **`match` 作值（`errorsets.z`，最便宜的桶）** → 施工图已钉死：
-   [`selfexpr-match-value.md`](selfexpr-match-value.md)（把 380 行语句级 `match` 抽成
-   `fe_match_stmt(vslot)`，arm 块用既有 `TAILK`/`LASTK` 通道写结果槽；附四条边界探针）。
+1. **`match` 作值 —— 已落地（M3-288）**：`return match SUBJ { … };` 与参考**逐字节一致**，
+   `errorsets.z` 翻成 35/57。实现比施工图更小：**没有**搬那 380 行，而是用 `fe_block` 的
+   局部变量在同一语句循环里传"待补返回"，外加两个共享小函数
+   （`fe_emit_ret_value` / `fe_match_miss_trap`）。落地记录见
+   [`selfexpr-match-value.md`](selfexpr-match-value.md) §7。
 2. **`error-payload`（4 例）** → 载荷 > 32 位要**第二条通道**（`rdx` 已被 tag 占用），非平凡。
 3. **`generics`（5 例）** → 需要单态化，量最大的一块。
 4. **`fn-pointer` 的历史坑**（已翻，但别重犯）：不做**接收者类型跟踪**就**不要**放宽预扫描
@@ -403,6 +407,12 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
   直接换来第七次成功。
 - **新能力必须自带边界探针**：累计抓到 **8 个**静默/非法接受类缺陷，全部已修并各有门禁钉住。
 
+> **已知文档缺陷（如实标注，尚未修）**：`docs/spec-compliance.md` 的附录 173–321 共
+> **149 条**的里程碑号全是 `M3-287` —— 更早一轮"全局把 M3-xxx 换成 M3-287"的残留
+> （同一类错误我本轮在 `self-hosting.md` 里修掉了 15 行）。**真号以 `git log` 为准**
+> （例：附录 304 记录的 Arena 实现其实是 M3-256）。逐条改需要把 149 条与提交一一对照，
+> 本轮不动它；但在对照完之前，不拿这些号当"当时是第几轮"的依据。
+
 ## 剩余 6 个桶的**精确诊断**（M3-281 实测，每条都是一次编译的真实首条诊断）
 
 > 下面每条都是 `z build --cc=self <case>` 打出的**首条具名拒绝**，不是猜测。下一轮从这里直接开工。
@@ -410,14 +420,14 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | 桶 | 例数 | 首条诊断（原文摘录） | 需要的工程 |
 |---|---|---|---|
 | `error-payload` | 4 | 「错误载荷的类型 `str` / `u64` / `f64`：错误通道是 `rdx = (载荷 << 32) \| tag`，载荷只有**高 32 位**可用（只接受 i8/u8/i32/u32）」 | 载荷超过 32 位 ⇒ 需要**第二条通道**（rdx 已被 tag 占用）；或把大载荷改成"指针 + 运行时对象"。**非平凡** |
-| `match-value` | 4（含 `errorsets.z`） | 「`match` 作值（表达式位置）：--cc=self 只支持把 `match` 当**语句**用」 | 在表达式位置给 `match` 分配**结果槽**，每个 arm 求值后写槽 + 跳汇合；**本后端已有跳转/槽/语句级 match，可复用** → 这是**最便宜的一个桶** |
+| ~~`match-value`~~ | **0** | ~~`errorsets.z`~~ | **已清空（M3-288）**；剩余 3 例（`u64`/`str`/`Code` 载荷）归到 `error-payload`，卡的是错误通道宽度而不是 `match` |
 | `generics` | 5 | 「fn 泛型或函数指针形状（`struct N<T>` / `fn n<T>` …）」 | 单态化器：类型参数替换 + 实例表 + 深度/预算限制。**最大的一块** |
 | `dyn-interface` | 1 | 接口不可 dyn（vtable） | vtable 布局 + 动态派发 |
 | `shared-class` | 1 | 引用计数类的所有权规则 | 引用计数 + `share`/`weak` 语义 |
 | `core-math`（float） | 1 | `core.clamp_f64` 等 f64 内建 | f64 值模型 + SSE 发射 |
 | 其它 | 4 | `comptime_params` / `channels` / `concurrency` / `xmod_struct_lit` | 各自独立特性 |
 
-**建议顺序**：`match-value`（最便宜、可复用现有跳转/槽）→ `error-payload`（设计第二条通道）→ `float` →
+**建议顺序**：`error-payload`（设计第二条通道；`match` 作值已在 M3-288 落地）→ `float` →
 `generics`（单独一个里程碑）→ `dyn` → `shared-class` → 并发三件套。
 
 ## 真机（Windows x64）验证：**首次执行就在递归上失败**（M3-282；后收敛为 2 个真 bug，见本节末表）

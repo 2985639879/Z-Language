@@ -11796,6 +11796,62 @@ fn fe_ctx_find_field_any(ctx: *mut usize, src: str, off: usize, len: usize) -> u
 }
 
 /// 语句块（递归）。
+/// 返回值的**统一收尾**：值已经在 rax 里（`return <值>` 与 `return match …` 两条路径共用）。
+///   ① 可失败函数：成功返回时错误 tag = 0（`xor edx,edx`），值留在 rax；
+///   ② 登记一条 `jmp 统一尾声` 的回填点（支持多 return 与递归）。
+/// 抽成函数的原因：`return match … { … }` 的值必须走**完全相同**的收尾；这段抄第二遍，
+/// 就会有一份先过期（本文件的历史缺陷几乎都是"同一事实有两份判据"造成的）。
+fn fe_emit_ret_value(code: *mut u8, c0: usize, ctx: *mut usize, rj: *mut usize, nrj: *mut usize,
+    err: *mut bool) -> usize {
+    var c = c0;
+    if (*(ctx + FE_CTX_FALL) != 0) {
+        *(code + c) = 0x31; // xor edx,edx（成功返回：没有错误）
+        * (code + (c + 1)) = 0xd2;
+        c += 2;
+    }
+    if (*nrj >= 64) {
+        *err = true; // 返回点表满：显式拒绝
+        return c;
+    }
+    * (rj + *nrj) = c;
+    * nrj += 1;
+    * (code + c) = 0xe9; // jmp 统一尾声（稍后回填）
+    put32le(code, c + 1, 0);
+    return c + 5;
+}
+
+/// `match` 作值时的**未命中陷阱**：所有 arm 都测试失败就直接 panic —— 绝不带着**未初始化**的
+/// 结果槽往下走（那会静默算出垃圾值，正是本仓库铁律禁止的一类）。
+/// 为什么必须留这个陷阱：本后端的错误变体是**按变体名全局 intern、不校验错误集归属**
+/// （见 `fe_err_tag_here` 的说明），所以"具体错误集被各 arm 列全"这件事**本后端证明不了**。
+/// 参考实现在前端已经做过穷尽性检查（`z build --cc=self` 先跑前端，前端错误会先拦住），
+/// 因此合规程序永远落不到这段；一旦落进来，必须**响亮地死**（stderr 一行 + rc=134）。
+fn fe_match_miss_trap(code: *mut u8, c0: usize, data: *mut u8, ctx: *mut usize, err: *mut bool) -> usize {
+    var c = c0;
+    if (*(ctx + FE_CTX_PE) == 1) {
+        // PE：与溢出陷阱体同一形态（rc=134）。**不能**用下面那段 syscall 序列 —— 在 Windows
+        // 上 `syscall` 不是 write/exit，会产出"看起来编出来了、真机行为完全不对"的产物。
+        *(code + c) = 0xb9; // mov ecx,134
+        put32le(code, c + 1, 134);
+        c += 5;
+        * (code + c) = 0xff; // call [rip+ExitProcess]
+        * (code + (c + 1)) = 0x15;
+        put32le(code, c + 2, ((selfpe.PE_IAT_RVA as i64) - ((0x1000 + (c + 6)) as i64)) as u32);
+        c += 6;
+        * (code + c) = 0xcc; // int3（兜底：ExitProcess 之后不该落进来）
+        c += 1;
+        return c;
+    }
+    let msg = "z panic: match had no matching arm\n";
+    var terr: bool = false;
+    let ds = fe_data_text(data, ctx, msg, &mut terr);
+    if (terr) {
+        *err = true;
+        return c;
+    }
+    return cg_panic_seq(code, c, ctx, ds, @len(msg), err);
+}
+
 fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, depth:
@@ -11809,6 +11865,14 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
     // 一条语句都不走循环体，若不清就会读到上一个函数/上一个块在同一深度留下的
     // 陈旧 1（→ 空 handler 被静默接受，错误路径带着垃圾值落进结果槽）。
     * (ctx + FE_CTX_LASTK + depth) = 0;
+    // `return match … ;`（**match 作值**）的待补返回：`return` 分支只登记"这次 match 的值要
+    // 返回"，把 `match` 关键字留给语句循环里的 match 分支去编（**同一份**模式匹配代码），
+    // 那个分支编完再回到"值已在 rax"的统一收尾。两个分支在同一条语句循环里，所以用本块的
+    // 局部变量传递即可 —— 不需要动 ctx 布局，也不需要第二个模式匹配实现。
+    //   mvslot = 结果槽号（usize_max() = 本块当前没有待补的 match 值）
+    //   mvbase = 取槽之前的槽水位（match 结束后回退，臂内临时槽随作用域一起回收）
+    var mvslot: usize = usize_max();
+    var mvbase: usize = 0;
     while (not *err) {
         // **代码缓冲预算**：`compile_fn_core` 只给整个程序开了 64 KiB 的机器码缓冲，而这条
         // 循环是唯一逐语句推进 `c` 的地方 —— 放在这里就挡住了"函数体大到把缓冲写穿"
@@ -12044,6 +12108,35 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             // 本条语句是 `return`（三种返回形态都算）：块 handler 靠这个事实确认块以 return 收尾
             * (ctx + FE_CTX_LASTK + depth) = 1;
             ce_skip_ws(src, pos);
+            // `return match SUBJ { … };` —— **表达式位置的 match 作值**。分配一个结果槽，
+            // 交给下面 match 语句分支的**同一份**派发代码去编（它看到 mvslot 就打开 arm 的
+            // 尾值通道），编完由那个分支读槽 + 走 `fe_emit_ret_value` 的统一收尾。
+            // 显式拒绝（绝不猜）：str / 结构体 / 枚举返回类型下 arm 的值不是一个标量。
+            if (kw_at(src, *pos, "match")) {
+                if (*(ctx + FE_CTX_RETS) != 0 or *(ctx + FE_CTX_RET) != usize_max() or *(ctx +
+                    FE_CTX_RETE) != 0) {
+                    fe_diag("selfexpr", "error[E0901]: `return match …`", src, *pos, 5,
+                        "：--cc=self 只支持把 `match` 的值按**标量**返回；返回类型是 str / 结构体 / 枚举时，请在每个 arm 里直接 `return`（或用 `let` 绑一个临时变量）");
+                    * err = true;
+                    return c;
+                }
+                if (mvslot != usize_max()) {
+                    *err = true; // 不应发生（防御）：上一个 match 值没清，绝不静默继续
+                    return c;
+                }
+                mvbase = *(ctx + FE_CTX_SLOT);
+                let mvs = cg_slot_take(ctx, 1);
+                if (mvs == usize_max()) {
+                    *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                    return c;
+                }
+                // **结果槽先清零**：参考实现在"所有 arm 都不匹配"时交出 **0**
+                // （实测：把栈弄脏后再走未命中路径，参考仍是 0，不是垃圾值）。
+                // 所以这里必须与它同形 —— 清零是"与参考行为等价"，不是猜。
+                c = cg_st_imm_q(code, c, mvs, 0);
+                mvslot = mvs;
+                continue; // 语句循环会看到 `match`，由 match 分支编它
+            }
             // `return S { … };`（**结构体字面量直接作返回值**）：本后端不发这条路径
             // （sret 目标槽要先按字段逐个写，字面量分支只覆盖 `let x = S { … }`）。
             // 以前它掉到 calc 的兜底 `bad expression`（**未具名拒绝**）—— 差分测试的生成
@@ -12465,22 +12558,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             if (ce_peek(src, *pos) == 59) {
                 *pos += 1;
             }
-            // 可失败函数：成功返回时错误 tag = 0（清零 edx），值留在 eax
-            if (*(ctx + FE_CTX_FALL) != 0) {
-                *(code + c) = 0x31;
-                * (code + (c + 1)) = 0xd2;
-                c += 2;
-            }
-            // 跳到**统一尾声**（占位，稍后回填）——支持多个 return 与递归
-            if (*nrj >= 64) {
-                *err = true;
+            // 值已在 rax：走**共享**的返回值收尾（可失败函数清 edx + 登记 jmp 尾声回填点）。
+            // 与 `return match …` 用同一个函数，免得两份收尾先过期一份。
+            c = fe_emit_ret_value(code, c, ctx, rj, nrj, err);
+            if (*err) {
                 return c;
             }
-            * (rj + *nrj) = c;
-            * nrj += 1;
-            * (code + c) = 0xe9;
-            put32le(code, c + 1, 0);
-            c += 5;
             continue;
         }
         if (kw_at(src, *pos, "write_str")) {
@@ -13144,12 +13227,31 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     *err = true;
                     return c;
                 }
+                let arm_o = *pos;
                 * pos += 1;
+                // `match` 作值：arm 块的尾表达式要写进结果槽（与 `if` 作值完全同一套
+                // TAILK/TAILD 通道）。语句位置的 match（mvslot == usize_max()）行为不变。
+                let ptk9 = *(ctx + FE_CTX_TAILK);
+                let ptd9 = *(ctx + FE_CTX_TAILD);
+                if (mvslot != usize_max()) {
+                    *(ctx + FE_CTX_TAILK) = mvslot;
+                    * (ctx + FE_CTX_TAILD) = depth + 1;
+                }
                 c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
                     cs, cto, ctl, nc, depth + 1, done, rj, nrj, data, ctx);
                 if (*err) {
                     return c;
                 }
+                // 值完整性：每个 arm 要么以 return 收尾（LASTK 1），要么把尾值写进结果槽
+                // （LASTK 2）；0 = 什么值都没交出来 ⇒ 具名拒绝（绝不读未初始化的槽）。
+                if (mvslot != usize_max() and *(ctx + FE_CTX_LASTK + depth + 1) == 0) {
+                    fe_diag("selfexpr", "error[E0901]: `return match …` 的 arm ", src, arm_o, 1,
+                        "：这个 arm 既没有尾表达式也没有 `return`，match 的值不完整 —— 每个 arm 都必须交出一个值");
+                    * err = true;
+                    return c;
+                }
+                * (ctx + FE_CTX_TAILK) = ptk9;
+                * (ctx + FE_CTX_TAILD) = ptd9;
                 if (ce_peek(src, *pos) == 125) {
                     *pos += 1;
                 }
@@ -13179,6 +13281,22 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     put32le(code, jne_site + 2, ((c as i64) - ((jne_site + 6) as i64)) as u32);
                 }
             }
+            // **未命中陷阱**（只对"`match` 作值 + 错误值主语 + 没有 `else`"的形态）：所有 arm 的
+            // "测试失败"都在这里汇合。顺序很关键 —— 陷阱必须发在下面回填 arm 的 `jmp` **之前**：
+            // 这样"列全了"的 arm 跳**过**陷阱，而"一个都没匹配"落**在**陷阱上。
+            // 为什么只收这个形态：
+            //   * 错误值主语 + 无 else ⇒ 前端已按**错误集**做了穷尽检查（实测
+            //     `error E1 { a b }` 少列 `b` 会被前端报 E0608），所以这段**不可达**，
+            //     它只是"万一前端没拦住就响亮地死"的兜底；
+            //   * 标量主语 + 无 else ⇒ 参考实现**接受**这种程序，且未命中确定性地交出 0
+            //     （见结果槽清零处），所以这里**不能** panic —— panic 就与参考行为不一致了；
+            //   * 有 else ⇒ else 臂直接落到汇合点，不需要陷阱。
+            if (mvslot != usize_max() and err_subj and not saw_else) {
+                c = fe_match_miss_trap(code, c, data, ctx, err);
+                if (*err) {
+                    return c;
+                }
+            }
             var ji9: usize = 0;
             while (ji9 < nje) {
                 let site = *((&mut jend[0]) as *mut usize + ji9);
@@ -13201,6 +13319,29 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 }
                 if (cov9) {
                     *(ctx + FE_CTX_LASTK + depth) = 1;
+                }
+            }
+            // `match` 作值：arm 的尾值已经在结果槽里 → 读进 rax，走与 `return <值>`**完全相同**
+            // 的收尾（可失败函数清 edx、登记 jmp 尾声回填点）。因此这条 match 一定带走控制流，
+            // 对本块置 LASTK = 1（`catch |e| { return match e { … }; }` 的 handler 靠它确认收尾）。
+            if (mvslot != usize_max()) {
+                c = cg_ld_q(code, c, mvslot); // mov rax,[rbp-结果槽]
+                c = fe_emit_ret_value(code, c, ctx, rj, nrj, err);
+                if (*err) {
+                    return c;
+                }
+                * (ctx + FE_CTX_LASTK + depth) = 1;
+                if (not cg_slot_mark(ctx, mvbase)) {
+                    *err = true;
+                    return c;
+                }
+                mvslot = usize_max();
+                // `return match … ;` 的**语句分号**：match 本身是 block-like 语句（不需要 `;`），
+                // 但 `return` 语句要求它。以前这里不留神就会让分号落到语句循环里，而循环
+                // **没有**"空语句"分支 —— 直接 *err（静默失败，不是具名拒绝）。吃掉它。
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 59) {
+                    *pos += 1;
                 }
             }
             continue;
@@ -18421,8 +18562,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
     // 块尾表达式都落到同一个结果槽"那套机制，本切片没有 → 点名拒绝。
     // 以前这里沉默地落到 "bad expression"，分桶工具只能看到一句通用拒绝。
     if (kw_at(src, *pos, "match")) {
-        fe_diag("selfexpr", "error[E0901]: `match` 作值（表达式位置）", src, *pos, 5,
-            "：--cc=self 只支持把 `match` 当**语句**用；要拿值请在每个 arm 里 `return`，或先 `let` 绑定再在 arm 里赋值");
+        fe_diag("selfexpr", "error[E0901]: `match` 作值（嵌套表达式位置）", src, *pos, 5,
+            "：--cc=self 支持 `match` 作**语句**、以及整条 `return match …;`（arm 交出值）；`io.print_int(match …) `、`let v = match …;` 这类**嵌套**值位置仍不支持 —— 请先把 match 的结果用 `return` 交出，或改成语句 + 在 arm 里赋值");
         * err = true;
         return c0;
     }

@@ -178,3 +178,56 @@ if (vslot != usize_max()) {
 错误通道是 `rdx = (载荷 << 32) | tag`，载荷只剩高 32 位。可能需要第二条通道
 （`r8`/`r9` 或"载荷指针 + 运行时对象"），要动**所有**错误传播点，风险高于本切片，
 所以排在 `match` 作值之后。
+
+## 7. 落地记录（M3-288）：实际改法比本施工图更小
+
+写这份施工图时我判断"要把 12826–13207 那 380 行搬成 `fe_match_stmt(vslot)`"。真正动手时
+发现了一条更小的路，**已按更小的那条落地**，这里如实记下差异，免得后面的人照着 §1–§4 去搬那 380 行。
+
+### 7.1 关键观察：`return` 与 `match` 在同一条语句循环里
+
+`fe_block` 是个普通函数，`return` 分支和 `match` 分支都在它的 `while (not *err)` 语句循环里。
+所以"`return` 看到 `match` 之后，把 `match` 交给 match 分支去编、编完再回到返回收尾"这件事，
+**只需要一个本块的局部变量**就能传递，不需要把 380 行搬出函数，也不需要 ctx 加槽
+（`FE_CTX_INTRY` 当年就是为同类问题动了布局表的空隙，这里连这点代价都省了）。
+
+### 7.2 实际改动（`std/selfexpr.z`，净 +140 行左右）
+
+1. **两个共享小函数**
+   - `fe_emit_ret_value(...)`：值已在 rax 时的统一收尾（可失败函数 `xor edx,edx` + 登记 `jmp 尾声`
+     的回填点）。原来这段在通用 `return <expr>` 路径里，现在**两处共用**（`return <值>` 与
+     `return match …`），杜绝"两份收尾先过期一份"。
+   - `fe_match_miss_trap(...)`：未命中陷阱（ELF 走 `cg_panic_seq`，PE 走 `ExitProcess(134)`）。
+2. **`fe_block` 两个局部变量**：`mvslot`（待补的 match 结果槽，`usize_max()` = 无）、
+   `mvbase`（取槽前的槽水位，match 结束后回退）。
+3. **`return` 分支**：`return` 之后若紧跟 `match` → 取一个槽、**先清零**、记进 `mvslot`、
+   `continue` 把 `match` 交给 match 分支。拒绝：str / 结构体 / 枚举返回类型（具名 E0901）。
+4. **match 语句分支**：`mvslot` 有效时，每个 arm 块前设 `TAILK/TAILD`（与 `if` 作值同一套通道）、
+   块后按 `LASTK` 判"arm 有没有交出值"（0 ⇒ 具名拒绝）；末尾读槽 → `fe_emit_ret_value` →
+   本块置 `LASTK = 1`（`catch |e| { return match e { … }; }` 的 handler 靠它确认收尾）→ 回退槽水位。
+5. **语句分号**：`match` 是 block-like 语句（不吃 `;`），但 `return match … ;` 的 `;` 必须由这里吃掉
+   —— 语句循环**没有**"空语句"分支，漏吃就是静默 `*err`（不是具名拒绝）。这是落地时抓到的第一个坑。
+
+### 7.3 与参考实现对齐的两条实测事实（不是猜）
+
+| 事实 | 怎么测出来的 | 对实现的约束 |
+|---|---|---|
+| **未命中交出 0**（确定性，不是脏栈巧合） | `return match x { 0=>{1000} 1=>{2000} }` 传 7，先把栈弄脏（`dirty(1234)` 写多个局部）再跑，参考仍打印 `0` | 结果槽**先清零**；这一段**不能**用 panic 兜底，否则与参考行为不一致 |
+| **错误集不穷尽会被前端拦住** | `error E1 { a b }` 只列 `.a` → 前端报 `E0608 ... missing error(s) b` | 错误值主语 + 无 `else` ⇒ 未命中路径**不可达**，陷阱只作"前端没拦住就响亮地死"的兜底 |
+
+所以陷阱只收"错误值主语 + 无 else"这一格；标量主语 + 无 else 走"清零 = 与参考同形"。
+
+### 7.4 落地后的门禁（真跑数字）
+
+- `tools/ccself_report.sh`：**compiles 35/57, identical 35/57**（原 34）。
+- `tools/ccself_diff.sh`：**identical 87, differs 0, refused 22, refused-unnamed 0**（原 83/0/26/0）。
+- `tests/selfhost/run.sh` 第 97 块：4 条正向（标量+else / 错误集穷尽 / 可失败 `!T` / 非穷尽标量）
+  与参考**逐字节 + 退出码**一致；3 条反向（`let v = match …;`、str 返回、arm 不交值）
+  必须**具名 E0901 且不产二进制**。
+- `tests/selfhost/ccself_floor.txt` 两个下限一起抬到 **35**。
+
+### 7.5 仍然不支持（具名拒绝，不是沉默）
+
+- `let v = match …;`、`io.print_int(match …)` 等**嵌套值位置**（`fe_primary` 那条路，具名 E0901）。
+- str / 结构体 / 枚举返回类型的 `return match`。
+- 若哪天要支持上面两条，正确做法仍是"把值落到槽里再取"，而不是在 `fe_primary` 里再写一套模式匹配。

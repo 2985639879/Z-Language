@@ -8167,6 +8167,267 @@ else
     bad "PE epilogue gate: backend missing"
 fi
 
+
+# 97) **`match` 作值**（M3-288）：`return match SUBJ { … };` —— arm 交出值的形态。
+#
+#     判据（两部分，缺一不可）：
+#       (a) 正向：四条 `return match` 程序必须与参考实现 **stdout 逐字节相同 且 退出码相同**：
+#           else 补齐的标量 / 错误集穷尽（前端 E0608 保证穷尽）/ 可失败函数 `!T` / **非穷尽标量**。
+#           最后一条是关键：参考实现对"一个 arm 都不匹配"**确定性交出 0**（脏栈实测仍是 0），
+#           本后端用"结果槽清零"与它同形；用 panic 兜底会与参考**行为不一致**，门禁钉住这一点。
+#       (b) 反向：三条不支持的形状必须**具名 E0901 且不产二进制**：
+#           `let v = match …;`（嵌套值位置）、`str` 返回类型、arm 块没交出值。
+if [ -x "$TMP/zself" ]; then
+    MV="$TMP/matchvalue"
+    rm -rf "$MV"; mkdir -p "$MV"
+    mv_bad=0; mv_msg=""
+    mv_same() { # $1 = 名字 $2 = 源文件名（相对 $MV）
+        rm -f "$MV/$1.rbin" "$MV/$1.sbin"
+        if ! ( cd "$MV" && "$Z" build "$2" -o "$MV/$1.rbin" ) >"$MV/$1.rlog" 2>&1; then
+            mv_bad=1; mv_msg="$mv_msg; $1(reference build failed)"; return
+        fi
+        if ! ( cd "$MV" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self "$2" -o "$MV/$1.sbin" ) >"$MV/$1.slog" 2>&1; then
+            mv_bad=1
+            mv_msg="$mv_msg; $1(--cc=self refused: $(grep -m1 -E 'error\[|selfexpr' "$MV/$1.slog"))"
+            return
+        fi
+        chmod +x "$MV/$1.rbin" "$MV/$1.sbin" 2>/dev/null || true
+        ( "$MV/$1.rbin" >"$MV/$1.r.out" 2>&1 ); mv_rr=$?
+        ( "$MV/$1.sbin" >"$MV/$1.s.out" 2>&1 ); mv_sr=$?
+        if [ "$mv_rr" != "$mv_sr" ]; then
+            mv_bad=1; mv_msg="$mv_msg; $1(exit $mv_rr vs $mv_sr)"; return
+        fi
+        if ! cmp -s "$MV/$1.r.out" "$MV/$1.s.out"; then
+            mv_bad=1
+            mv_msg="$mv_msg; $1(stdout differs: ref=[$(tr '\n' ' ' <"$MV/$1.r.out" | head -c 120)] cc=[$(tr '\n' ' ' <"$MV/$1.s.out" | head -c 120)])"
+            return
+        fi
+    }
+    mv_refuse() { # $1 = 名字 $2 = 源文件名 $3 = 诊断里必须出现的片段
+        rm -f "$MV/$1.sbin"
+        if ( cd "$MV" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self "$2" -o "$MV/$1.sbin" ) >"$MV/$1.nlog" 2>&1; then
+            mv_bad=1; mv_msg="$mv_msg; $1(build unexpectedly succeeded)"; return
+        fi
+        if [ -e "$MV/$1.sbin" ]; then
+            mv_bad=1; mv_msg="$mv_msg; $1(binary produced anyway)"; return
+        fi
+        if ! grep -qF "$3" "$MV/$1.nlog"; then
+            mv_bad=1; mv_msg="$mv_msg; $1(missing named diagnostic '$3')"; return
+        fi
+    }
+
+    # (a1) 标量 + else
+    cat > "$MV/a1_else.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn pick(x: i32) -> i32 {
+    return match x {
+        0 => {
+            7
+        }
+        else => {
+            9
+        }
+    };
+}
+
+fn main() -> !void {
+    io.print_int(pick(0) as i64);
+    io.newline();
+    io.print_int(pick(5) as i64);
+    io.newline();
+}
+ZEOF
+    mv_same a1_else a1_else.z
+
+    # (a2) 具体错误集穷尽（无 else）：前端 E0608 保证穷尽，后端靠"未命中陷阱"兜底
+    cat > "$MV/a2_errset.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+error E1 {
+    a
+    b
+}
+
+fn g(x: i32) -> E1!i32 {
+    if (x == 0) {
+        return error.a;
+    }
+    return error.b;
+}
+
+fn code(x: i32) -> i32 {
+    let v = g(x) catch |err| {
+        return match err {
+            .a => {
+                1
+            }
+            .b => {
+                2
+            }
+        };
+    };
+    return v;
+}
+
+fn main() -> !void {
+    io.print_int(code(0) as i64);
+    io.newline();
+    io.print_int(code(3) as i64);
+    io.newline();
+}
+ZEOF
+    mv_same a2_errset a2_errset.z
+
+    # (a3) 可失败函数里 `return match`（成功路径必须清 edx）
+    cat > "$MV/a3_fallible.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn g(x: i32) -> !i32 {
+    return match x {
+        0 => {
+            11
+        }
+        else => {
+            22
+        }
+    };
+}
+
+fn main() -> !void {
+    let v = g(0) catch |e| {
+        io.println("boom");
+        return;
+    };
+    io.print_int(v as i64);
+    io.newline();
+    let w = g(9) catch |e| {
+        io.println("boom2");
+        return;
+    };
+    io.print_int(w as i64);
+    io.newline();
+}
+ZEOF
+    mv_same a3_fallible a3_fallible.z
+
+    # (a4) 非穷尽标量（无 else）：参考对未命中交出 0，后端必须同形（不是 panic）
+    cat > "$MV/a4_nonexh.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn f(x: i32) -> i32 {
+    return match x {
+        0 => {
+            1
+        }
+        1 => {
+            2
+        }
+    };
+}
+
+fn main() -> !void {
+    io.print_int(f(0) as i64);
+    io.newline();
+    io.print_int(f(7) as i64);
+    io.newline();
+}
+ZEOF
+    mv_same a4_nonexh a4_nonexh.z
+
+    # (b1) `let v = match …;`：嵌套值位置，具名拒绝
+    cat > "$MV/b1_let.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn f(x: i32) -> i32 {
+    let v = match x {
+        0 => {
+            7
+        }
+        else => {
+            9
+        }
+    };
+    return v;
+}
+
+fn main() -> !void {
+    io.print_int(f(0) as i64);
+    io.newline();
+}
+ZEOF
+    mv_refuse b1_let b1_let.z "嵌套表达式位置"
+
+    # (b2) `str` 返回类型：arm 的值不是标量，具名拒绝
+    cat > "$MV/b2_str.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn f(x: i32) -> str {
+    return match x {
+        0 => {
+            "a"
+        }
+        else => {
+            "bb"
+        }
+    };
+}
+
+fn main() -> !void {
+    io.print(f(0));
+    io.newline();
+}
+ZEOF
+    mv_refuse b2_str b2_str.z "按**标量**返回"
+
+    # (b3) arm 块没交出值：具名拒绝（绝不读未初始化的结果槽）
+    cat > "$MV/b3_noval.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn f(x: i32) -> i32 {
+    return match x {
+        0 => {
+            let q: i32 = 1;
+        }
+        else => {
+            9
+        }
+    };
+}
+
+fn main() -> !void {
+    io.print_int(f(0) as i64);
+    io.newline();
+}
+ZEOF
+    mv_refuse b3_noval b3_noval.z "match 的值不完整"
+
+    if [ "$mv_bad" = "0" ]; then
+        ok "match as a value: \`return match … { … };\` is byte-identical to the reference on 4 shapes (scalar+else, exhaustive error set, fallible !T, non-exhaustive scalar -> 0 like the reference)"
+        ok "match-as-value surface refusals are explicit E0901 with no binary (nested value position \`let v = match\`, str return type, arm that yields no value)"
+    else
+        bad "z build --cc=self match-as-value gate" "$mv_msg"
+    fi
+else
+    bad "match-as-value gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

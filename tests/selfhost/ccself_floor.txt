@@ -25,8 +25,13 @@
 # 不拿 4 去当基线——那个 4 是别人改动进行中的瞬时值。两个数都只许涨：std 切片收尾后由 Lead 重新测量并抬高。
 # 注意：`bash tools/ccself_report.sh` 独立跑时用 zig-out/bin/zself；那个二进制若比源码旧，报表会偏低
 # （脚本会打 STALE 警告）。门禁不受影响：它每次都用本树现场构建的后端。
-34
-34
+35
+35
 #
 # M3-256（RFC-0091 落地）：`std.mem.Arena` 实现后 `stdlib_api.z` 从"具名拒绝"变成
 # "逐字节一致"，两个下限一起抬到 34。复跑：bash tools/ccself_report.sh --quiet。
+#
+# M3-288（`match` 作值）：`errorsets.z` 从"具名拒绝"变成"逐字节一致"，两个下限一起抬到 35
+# （实测：tools/ccself_report.sh --quiet → compiles 35/57, identical 35/57；
+#  tools/ccself_diff.sh → identical 87, differs 0, refused 22, refused-unnamed 0）。
+# 门禁 97 块另外把 4 条正向 + 3 条具名拒绝钉住。复跑：bash tools/ccself_report.sh --quiet。
