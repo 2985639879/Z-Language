@@ -1,8 +1,8 @@
-# M1 → M3-1 交付报告 — 可运行的 Z 工具链
+# M1 → M3-288 交付报告 — 可运行的 Z 工具链
 
 - 日期：2026-11-06
 - 规范基线：[`language-spec/Z-Language-Spec-v8.0.md`](../language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-- 当前里程碑：**M2-27**（M1 可运行工具链已交付；语言子集/实现状态见 [`m1-language.md`](m1-language.md) 与 [`spec-compliance.md`](spec-compliance.md)）
+- 当前里程碑：**M3-288**（M1 可运行工具链已交付；语言子集/实现状态见 [`m1-language.md`](m1-language.md) 与 [`spec-compliance.md`](spec-compliance.md)）
 - M1.1 变更：语句分隔符改为必须的 `;`（[RFC-0001](../rfcs/rfc-0001-semicolon-statements.md)、[ADR-0004](../adr/0004-semicolon-statements.md)）
 - M2-1 变更：具体错误集 `error Set { ... }` / `Set!T` / 穷尽性检查（[RFC-0002](../rfcs/rfc-0002-concrete-error-sets.md)）
 - M2-2 变更：泛型函数完整单态化 + 去重（[RFC-0004](../rfcs/rfc-0004-generic-monomorphization.md)）
@@ -46,7 +46,7 @@
 | 门禁 | 命令 | 结果 |
 |---|---|---|
 | 编译器构建 | `zig build` | OK，`zig-out/bin/z` |
-| 编译器单元测试 | `zig build test` | **1704 项通过**（11 个 test binary，exit 0） |
+| 编译器单元测试 | `zig build test` | **1708 项通过**（编译器 18 个 test binary + IDE 103 = 1811，exit 0） |
 | 运行时 C 编译 | `zig cc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/zrt.c` | 0 warning / 0 error |
 | 运行时差分 | `runtime/test_zrt.c` | 533 checks, 0 failures |
 | 运行时并发/通道/OS | `runtime/test_zrt_concurrency.c` | 274 checks, 0 failures |

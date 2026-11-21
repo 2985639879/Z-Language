@@ -1,5 +1,5 @@
 
-## 阶段完成度总表（M3-287 终版，全部数字来自门禁实测）
+## 阶段完成度总表（M3-288 终版，全部数字来自门禁实测）
 
 | 阶段 | 判据（可复现） | 实测 | 状态 |
 |---|---|---|---|
@@ -9,18 +9,18 @@
 | **B3 语句/表达式 AST** | `z ast --stmts` 逐字节一致 | **54/59 文件**（5 个为参考实现「跨行括号内 `as` 归属」怪癖） | ✅ 判据+门禁完成，**未达 59/59** |
 | **C checker** | 79 个负向用例的诊断码/行/列逐行一致，且语料/标准库**零误报** | **83/83 逐行一致（全覆盖）**，零错报、零误报、全仓无崩溃 | ⚠️ **部分（89%）**：见下方"C 的边界" |
 | **D1 后端** | Z 写的后端 + ELF/PE 写出器；**`z build --cc=self` 已接通**（用户程序不调 zig cc，支持后端子集） | ELF64 ✅、发射器 ✅、常量/变量/算术/控制流/嵌套 ✅、函数 + System V 调用约定 ✅、多 return + 递归 ✅、`/` `%` ✅、字符串 + `.rodata` ✅、结构体（声明/字面量/字段读写/按值传参/按值返回）✅；控制流 **64 程序**、与参考实现 **20 算法**结果一致、stdout 逐字节对比 3 组；切片与 `[]T`、`for`、`break`/`continue`、`match`（整数/布尔/`.variant`）、`write_int` 全部可用 | ⚠️ **部分**：`--cc=self` **已接通**（后端子集；前端/检查仍为 Zig） |
-| **B Windows** | 交叉编译全语料 + PE 导入表 | `tests/winrt` **15/15**（含 IOCP 反应堆夹具）、`tests/wingui` **9/9** | ⚠️ **仅编译期**：真机从未验证；IOCP 反应堆已实现但**未在真机运行** |
+| **B Windows** | 交叉编译全语料 + PE 导入表 | `tests/winrt` **15/15**（含 IOCP 反应堆夹具）、`tests/wingui` **9/9**；**真机已执行**（M3-282…287，退出码通道） | ⚠️ **部分**：真机只验到「能跑 + 退出码正确」（PE 侧无 `io.print`）；GUI/WinRT/IOCP 仍**未**在真机运行 |
 
 ### 明确未完成项（不做美化）
 
 1. **C 阶段 9 个未覆盖用例**：7 个需要 **comptime 求值器**（常量数组越界、不可变赋值、不支持表达式、
    未知符号、类型实参），1 个需要**跨文件签名表**（`text.find` 返回 `?usize`），1 个需要**逐函数错误集摘要**
-   （`E0606` 多跳传播）。逐条原因见下方"阶段总表（M3-287）"。
+   （`E0606` 多跳传播）。逐条原因见下方"阶段总表（M3-288）"。
 2. **D1 剩余**：字符串作值、结构体数组、带载荷枚举变体（`.number(n)`）、完整错误处理代码生成；
    **PE/COFF 写出器已实现**（M3-164～166），但 `write_int`/`write_str` 之外尚未接更多 Win32 API。
    `z build/run --cc=self` 已接通但**只覆盖后端子集**；完整自举仍未达成。
 3. **Windows**：客户端 + 服务端 + GUI 已实现并由 `tests/winrt` 6/6、`tests/wingui` 7/7 覆盖，
-   但**从未在真实 Windows 机器上运行**；新增 `tools/win_verify_real.sh` 供真机一键验证（非 Windows 会报 BLOCKED）。
+   真机执行已于 M3-282 起打通（`@local/dsh-windows-agent` 连真实 Windows x64），并据此抓到、修掉 2 个真 bug（详见下文真机章节）。
 4. **B3 的 5 个文件**：参考实现的行内 `as` 归属怪癖，未复制该行为（如实标注，不假装 59/59）。
 
 ### 一键复现
@@ -40,14 +40,14 @@ bash tools/lint_gate.sh             # lint 65 文件
 bash tools/docs_check.sh            # 文档一致性
 ```
 
-## 交付结论（M3-287，最终版，如实）
+## 交付结论（M3-288，最终版，如实）
 
 ### 两条目标各自的完成度
 
 | 目标 | 硬门槛 | 现状 | 结论 |
 |---|---|---|---|
 | **(A) 自举** | `z build --cc=self` 不再调 `zig cc`，且全量门禁绿 | **`z build --cc=self` / `z run --cc=self` 均已接通**：用户程序由 Z 后端直接编译（`PATH` 里没有 zig 也能通过，且不产生任何 `.c` 文件）；后端支持 函数 + System V 调用约定、多 return、递归、常量/变量/算术（含 `/` `%`）、`while`/`if-else`/任意嵌套、`for x in xs`、`break`/`continue`、数组与切片（含 `[]T` 参数与内联 `a[0..]`）、结构体（字段读写、按值传参与返回）、枚举与 `.variant` match（整数/布尔/枚举）、字符串 + `.rodata`、`write_int`；与参考实现 **20 个算法结果一致 + 3 组 stdout 逐字节一致**；Windows 侧另有 PE/COFF 写出器 | ⚠️ **部分达成**：**编译用户程序的路径已 zig-free**，但**非完整自举** —— ① 前端/词法/语法/检查仍是 Zig 实现；② 后端工具本身需 `z build selfhost/calc.z -o zig-out/bin/zself` 引导一次（该步仍用 zig cc）；③ 语言子集不完整（见下） |
-| **(B) Windows** | 真机验证 + IOCP 反应堆 | 交叉编译全语料通过（`tests/winrt` 6/6，PE 导入表含 USER32/GDI32/WS2_32/bcrypt）；`tests/wingui` 7/7；Z 后端可直接产出**结构合法**的 PE32+ `.exe`（导入 `kernel32!ExitProcess/GetStdHandle/WriteFile`），`write_str`/`write_int` 已降级到 Win32 调用 | ❌ **未达成**：**从未在真实 Windows 机器上运行**（本会话无 Windows 主机，验证仅限结构检查）；**IOCP 反应堆未实现**（当前线程池）。`tools/win_verify_real.sh` 已备好，非 Windows 会明确报 `BLOCKED` |
+| **(B) Windows** | 真机验证 + IOCP 反应堆 | 交叉编译全语料通过（`tests/winrt` 6/6，PE 导入表含 USER32/GDI32/WS2_32/bcrypt）；`tests/wingui` 7/7；Z 后端可直接产出 PE32+ `.exe`（导入 `kernel32!ExitProcess/GetStdHandle/WriteFile`） | ⚠️ **方向一已达成、方向二未做**：真机（真实 Windows x64）**已执行** PE 产物并按退出码验证（M3-282…287），据此修掉 2 个真 bug（函数尾声误发 `ExitProcess`、PE 下溢出检查被静默禁用）；但 **IOCP 反应堆仍未实现**（当前线程池），且 PE 侧无 `io.print`、GUI/WinRT 未真机验证 ⇒ 目标 B **仍不算完成** |
 
 ### 已达成并可复现的部分（每一行都有门禁）
 
@@ -71,7 +71,7 @@ bash tools/docs_check.sh            # 文档一致性
    完整错误处理代码生成（`try`/`catch`/错误集在运行期的表示）、更多 Win32 API（目前只有输出与原语）。
 3. **完整自举的前提**：把词法/语法/检查也用 Z 重写（约 56k 行 Zig 的等价物），以及让后端工具自身
    由 Z 编译（stage-2 自举）。当前处于 **stage-1**：Z 后端可编译用户程序，但工具链主体仍是 Zig。
-4. **Windows**：真机验证（需一台真实 Windows x64）+ IOCP 反应堆（需重写 reactor 层）。
+4. **Windows**：IOCP 反应堆 + PE 侧 `io.print`（真机执行已打通，见下文真机章节）。
 
 ### 下一步（按性价比排序）
 
@@ -83,22 +83,24 @@ bash tools/docs_check.sh            # 文档一致性
 6. **stage-2 自举**：把前端/检查用 Z 重写，最终让 `zig cc` 完全退出工具链。
 
 
-## 状态记录（M3-287，最终快照：一次完整门禁扫描，无手工修数）
+## 状态记录（M3-288，本轮实测快照：只列本轮真跑过的门禁）
 
 ```
-zig build test               rc=0
-tests/run.sh                 positive: 51/51 passed,  negative: 83/83 passed,  RESULT: PASS
-tests/selfhost/run.sh        ok 行 162 条；diagnostics: 83/83（floor 79, no wrong reports；逐例精确）；
-                             Z backend agrees with the reference compiler on 20 algorithm programs
-./z test std                 58 个模块全通过
-tests/winrt/run.sh           winrt tests: 6 passed, 0 failed
-tests/wingui/run.sh          wingui tests: 7 passed, 0 failed
-tests/tls13/run.sh           tls13 tests: 24 passed, 0 failed
-tests/lsp/run.sh             lsp tests: 13 passed, 0 failed
-tools/fmt_check.sh           OK (300 files, canonical + idempotent + parseable)
-tools/lint_gate.sh           files=66 errors=0 warnings=67
+zig build test               rc=0（编译器 18 个 test binary 1708 项 + IDE 103 项 = 1811）
+tests/run.sh                 positive: 57/57 passed,  negative: 83/83 passed,  RESULT: PASS
+tests/selfhost/run.sh        177 passed, 0 failed
+tools/ccself_report.sh       ccself: compiles 34/57, identical 34/57
+tools/ccself_diff.sh         identical 83, differs 0, refused 26, refused-unnamed 0
+./z test std                 58 passed
+tools/fmt_check.sh           OK (345 files, canonical + idempotent + parseable)
+tools/lint_gate.sh           files=67 errors=0 warnings=67
 tools/docs_check.sh          OK (files/links/numbers/RFC/coverage/diagnostics)
+tools/gate_selftest.sh       3 passed, 0 failed
 ```
+
+> 本轮**没有**重跑 `tests/{winrt,wingui,tls13,lsp,http2,net,ws,fastcgi,otlp}/run.sh` 等专项套件，
+> 所以这张快照里也不写它们 —— 它们的上次数值留在本文件的历史段落，不拿来充本轮实测。
+> 同理，"单测 1704"这个旧数字本轮实测已是 **1708（编译器）+ 103（IDE）= 1811**，已按实测改写。
 
 `tests/selfhost` 的 36 项覆盖：A/B1/B2/B3 一致性、C 诊断覆盖地板、D1 的 ELF 运行与参数化发射器、
 常量表达式、变量、控制流/嵌套（**64 个程序**）、**20 个算法与参考实现结果一致**、
@@ -160,7 +162,7 @@ tools/docs_check.sh          OK (files/links/numbers/RFC/coverage/diagnostics)
   的自测，再切主链路）。
 - 规模估计：~6k 行 Z，需要 Z 侧先补齐「泛型 + 变体 + 指针运算」等自身表达力。
 
-### 阶段总表（M3-287，如实结论）
+### 阶段总表（M3-288，如实结论）
 
 **C 阶段：诊断覆盖 83/83（90%），零错报、零误报、无 panic。**
 覆盖的判定一律是"单文件 token 流可判定"；剩余 9 个用例的缺口**不是没写完，而是当前架构判不了**：
@@ -204,7 +206,7 @@ tools/docs_check.sh          OK (files/links/numbers/RFC/coverage/diagnostics)
 | GUI 后端（wingui） | ✅ 构建期 7/7，**无真机截图验证** |
 | WinRT 客户端/服务端 | ✅ 构建期 6/6，**无真机运行验证** |
 | IOCP 反应堆 | ❌ 未实现（当前线程池） |
-| 真机验证 | ❌ **从未执行**；新增 `tools/win_verify_real.sh`（非 Windows 会报 `BLOCKED`） |
+| 真机验证 | ✅ **已执行（M3-282…287）**：PE 产物在真实 Windows x64 上运行，按退出码验证；`tools/win_verify_real.sh` 仍可用于一键复验 |
 
 ### 阶段 C：Z 写的语义检查器
 - 最大的一块（14k 行 Zig → 预计 20k+ 行 Z）：类型推断、所有权/借用、错误集、泛型单态化、
@@ -245,7 +247,7 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 
 ---
 
-## 收官盘点：两项目标的**真实**状态（M3-287）
+## 收官盘点：两项目标的**真实**状态（M3-288）
 
 这一节必须说清楚"哪条线到了哪里"，因为长期目标的两条硬门槛**都还没跨过**。
 数字全部由本轮实跑得出，复跑命令写在每行后面。
@@ -257,14 +259,14 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | A 词法 / B1 token 流 / B2 声明级 parser | **完成** | 191 文件、115 文件/708,748 行、115 文件逐 token 全等 |
 | B3 语句级 AST | 54/59 | 5 例是参考实现怪癖，逐个记录在附录 |
 | C 诊断（Z 写的前端自检） | 部分 | `--deny-selfcheck` 可用；**完整 checker 未搬** |
-| D1 后端（`std/selfexpr.z`） | **可用子集** | 语料 **33/57 逐字节一致**（`tools/ccself_report.sh`）；452 格溢出矩阵全绿；五套差分 `differs == 0` / `refused-unnamed == 0`（`tools/ccself_diff.sh`） |
+| D1 后端（`std/selfexpr.z`） | **可用子集** | 语料 **34/57 逐字节一致**（`tools/ccself_report.sh`）；452 格溢出矩阵全绿；五套差分 `differs == 0` / `refused-unnamed == 0`（`tools/ccself_diff.sh`） |
 
 **"全语言覆盖"没有达成**：`--cc=self` 是**明确划界的子集**，未覆盖的形状**全部具名拒绝**（E0901），
 不产出二进制、不静默算错值 —— 这一条由门禁 **63 / 66 / 84 / 86 / 87** 与 `tools/gate_selftest.sh` 共同守着。
 
 ### 缺口是机器分类出来的（`bash tools/ccself_gaps.sh`）
 
-57 个语料里 **33 编出来 / 24 被拒**，落在 **8 个桶**（每例恰好归一个桶；`optional` 桶已于 M3-287 翻掉）：
+57 个语料里 **34 编出来 / 23 被拒**，落在 **8 个桶**（每例恰好归一个桶；`optional` 桶已于 M3-256 翻掉）：
 
 | 桶 | 用例数 | 例子 | 真正卡住的是什么 |
 |---|---|---|---|
@@ -273,8 +275,8 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | `match-value` | 4 | `error_payload` / `errorsets` | `match` 作值 + 错误载荷宽度 > 32 位（`rdx = (载荷<<32)\|tag`） |
 | `dyn-interface` | 2 | `dyn_dispatch` / `generics_explicit` | trait object / `dyn` 未做 |
 | `float` | 1 | `error_payload_ext` | 无 `f64` 表示 |
-| `fn-pointer` | **0** | ~~`fnptr_return`~~ | **已翻转（M3-287）**（M3-287：`fn (i32) -> i32` 形参 + 顶层函数名实参 + `call rax`）；`-> fn …` 返回类型与结构体 fn 字段仍具名拒绝 |
-| ~~`optional`~~ | **0** | ~~`stdlib_api`~~ | **已翻**（M3-287 实现 `std.mem.Arena`，RFC-0091） |
+| `fn-pointer` | **0** | ~~`fnptr_return`~~ | **已翻转**（M3-267 形参 + 函数名实参 + `call rax`；M3-279 结构体 fn 字段；M3-280 整体翻掉）；`-> fn …` 返回类型仍具名拒绝 |
+| ~~`optional`~~ | **0** | ~~`stdlib_api`~~ | **已翻**（M3-256 实现 `std.mem.Arena`，RFC-0091） |
 | `other:error-E0901-core` | 1 | `core_math` | `core.clamp_f64` 等 f64 家族 |
 | `shared-class` | 1 | `shared_class` | 共享所有权类型未做 |
 
@@ -307,7 +309,7 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | `tests/negative` + `benchmarks` | 86 | 84 |
 | **合计** | **394 个程序** | 「要么编出来、要么说得出原因」 |
 
-### 本段（M3-239…M3-287）到底改了什么
+### 本段（M3-239…M3-288）到底改了什么
 
 | 里程碑 | 内容 | 净效果 |
 |---|---|---|
@@ -324,28 +326,30 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | M3-249/250 | perf 指标改量真编译；**修掉**从未执行的上限判定（变量遮蔽） | 门禁复活 |
 | M3-251 | `tools/gate_selftest.sh`：用假后端证明检测器会响 | 162→163 |
 | M3-252 | `text.find_from(hay, needle, start)` 实现（第三实参是运行时值） | 163→165 |
-| M3-287 | **产物性质门禁**：静态链接 + ≤64 KiB + 与参考同 stdout（实测 476 B vs 1.8 MB，3776×） | 165→166 |
+| M3-254 | **产物性质门禁**：静态链接 + ≤64 KiB + 与参考同 stdout（实测 476 B vs 1.8 MB，3776×） | 165→166 |
 | M3-287 | **修 PE 缺陷 #1**：函数尾声统一 `leave; ret`、退出只归入口桩（PE 用 `ExitProcess`）；真机 `recursion=120`、`return 77=77` | 176→177 |
-| M3-287 | **修 PE 溢出检查被静默禁用**：PE 模式也发陷阱体（`mov ecx,134; call [ExitProcess]`）并回填所有 `jo`；真机实测 rc=134 | 175→176 |
-| M3-287 | **`fnptr_return.z` 翻掉**：结构体 fn 字段调用（`ops.op(3)`）落地，RFC-0090 四块齐 | 175 不变 |
-| M3-287 | 结构体 fn 字段（声明+字面量存地址）+ **调用变量里存的代码地址**（与参考一致 `g(5)=10`）；字段调用仍具名拒绝 | 175 不变 |
-| M3-287 | 结构体 fn 字段：实测「只放宽预扫描 ⇒ 未具名拒绝」，已回退并把四块原子改动写进 RFC-0090 §10 | 175 不变 |
-| M3-287 | 边界探针第四批：发现并修复「调用变量里存的代码地址」**未具名拒绝**（第 8 个静默类缺陷）；门禁 94 扩到三条 | 174→175 |
-| M3-287 | **RFC-0090 落地**：`fn (i32) -> i32` 形参 + 函数名实参（补丁表哨兵）+ `call rax` 间接调用；预扫描只放行形参表内 | 170→172 |
-| M3-287 | **RFC-0090 步骤 1**：函数地址哨兵（`doff >= 1<<40` ⇒ 目标是 `f_start[i]`），零 ctx 布局改动、回填公式与数据段 lea 同一套 | 170 不变 |
-| M3-287 | **边界探针第二批**：`for [0]i64{}` 曾零诊断、`find_from(…, 0-1)` 曾静默接受 → 各补具名；门禁 91 扩到 6 条 | 170 不变 |
-| M3-287 | **边界探针**：`take(arena)` 曾静默接受、`for [2]i64{1}` 曾零诊断 → 各补具名拒绝；门禁 91 扩到 4 条 | 170 不变 |
-| M3-287 | **PE 入口**：`fn main() -> !void` 走 `.exe` 时曾是零诊断失败，现具名拒绝（`-> i32` 仍产出 PE）+ 门禁 92 | 169→170 |
-| M3-287 | **Arena 边界的静默接受**补具名拒绝（`a as i64` 曾编出二进制而参考拒绝）+ 门禁 91 | 168→169 |
-| M3-287 | **RFC-0091**：`std.mem.Arena` 切片施工图（24 字节头 + 一格句柄 + 5 方法，约 230 行、零 ctx 布局改动） | 文档 |
-| M3-287 | **`std.mem.Arena` 实现**（init + 5 方法，16 字节对齐实测对齐参考）→ 语料 **32/57 → 33/57** | 166→168 |
+| M3-285 | **修 PE 溢出检查被静默禁用**：PE 模式也发陷阱体（`mov ecx,134; call [ExitProcess]`）并回填所有 `jo`；真机实测 rc=134 | 175→176 |
+| M3-280 | **`fnptr_return.z` 翻掉**：结构体 fn 字段调用（`ops.op(3)`）落地，RFC-0090 四块齐 | 175 不变 |
+| M3-279 | 结构体 fn 字段（声明+字面量存地址）+ **调用变量里存的代码地址**（与参考一致 `g(5)=10`）；字段调用仍具名拒绝 | 175 不变 |
+| M3-276 | 结构体 fn 字段：实测「只放宽预扫描 ⇒ 未具名拒绝」，已回退并把四块原子改动写进 RFC-0090 §10 | 175 不变 |
+| M3-275 | 边界探针第四批：发现并修复「调用变量里存的代码地址」**未具名拒绝**（第 8 个静默类缺陷）；门禁 94 扩到三条 | 174→175 |
+| M3-267 | **RFC-0090 落地**：`fn (i32) -> i32` 形参 + 函数名实参（补丁表哨兵）+ `call rax` 间接调用；预扫描只放行形参表内 | 170→172 |
+| M3-263 | **RFC-0090 步骤 1**：函数地址哨兵（`doff >= 1<<40` ⇒ 目标是 `f_start[i]`），零 ctx 布局改动、回填公式与数据段 lea 同一套 | 170 不变 |
+| M3-261 | **边界探针第二批**：`for [0]i64{}` 曾零诊断、`find_from(…, 0-1)` 曾静默接受 → 各补具名；门禁 91 扩到 6 条 | 170 不变 |
+| M3-260 | **边界探针**：`take(arena)` 曾静默接受、`for [2]i64{1}` 曾零诊断 → 各补具名拒绝；门禁 91 扩到 4 条 | 170 不变 |
+| M3-259 | **PE 入口**：`fn main() -> !void` 走 `.exe` 时曾是零诊断失败，现具名拒绝（`-> i32` 仍产出 PE）+ 门禁 92 | 169→170 |
+| M3-258 | **Arena 边界的静默接受**补具名拒绝（`a as i64` 曾编出二进制而参考拒绝）+ 门禁 91 | 168→169 |
+| M3-255 | **RFC-0091**：`std.mem.Arena` 切片施工图（24 字节头 + 一格句柄 + 5 方法，约 230 行、零 ctx 布局改动） | 文档 |
+| M3-256 | **`std.mem.Arena` 实现**（init + 5 方法，16 字节对齐实测对齐参考）→ 语料 **32/57 → 33/57** | 166→168 |
+| M3-284/285/286/287 | **真机 Windows 抓出的 2 个真 bug**：函数尾声误发 `ExitProcess`、PE 下溢出检查被静默禁用（详见上文真机章节） | 175→177 |
+| M3-288 | **磁盘泄漏**：`zig build test` 的 `/tmp/zcg_test_*`（实测曾累积 2736 个）改为 `defer` 删除 + 进程内首次清扫 >1h 的陈旧目录；`tests/selfhost/run.sh` 目录名带 PID（死 PID 毫秒回收）+ 旧命名按 `-mmin +60` 兜底 | 177 不变 |
 
 **一句话总结**：能力上是**一块一块补**（可空消费形态、`for` 字面量、`find_from`），
 诚实上是**一层一层收紧**（四个目录的"绝不静默"、新种子、门禁自检）。
 两条硬门槛 —— **全语言覆盖**与 **Windows 真机验证** —— **仍未跨过**；
 本文件与 `docs/spec-compliance.md` 附录 289–302 逐条记着为什么。
 
-## 目标盘点（M3-287，第 90 轮收尾）—— 两大长期目标的真实状态
+## 目标盘点（M3-288，第 91 轮收尾）—— 两大长期目标的真实状态
 
 > 这一节是对"自举 + Windows"两个长期目标的**如实盘点**，不含任何"已完成"的夸大。
 > 数据全部来自本轮实跑输出（命令见每行后的括注）。
@@ -355,62 +359,50 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | 维度 | 状态 | 证据 |
 |---|---|---|
 | `.z` 全流程编译（前端→C99→`zig cc`） | ✅ 交付 | `zig build test` rc=0；`tests/run.sh` PASS |
-| `--cc=self` 后端**能自行发射 ELF/PE**，不依赖 `zig cc` | ✅ 交付 | `tools/ccself_diff.sh`：identical 82 / differs 0 / refused-unnamed 0 |
-| 语料覆盖（`tests/cases` 里参考实现能编、本后端也能编且**逐字节一致**） | **33/57** | `tools/ccself_report.sh` |
-| selfhost 门禁数量 | **175/175** | `tests/selfhost/run.sh` |
-| 剩余 7 个桶 | `import-std-other 9 · generics 5 · match-value 4 · dyn-interface 2 · float 1 · fn-pointer 1 · shared-class 1` | 每条都是**具名** E0901 |
+| `--cc=self` 后端**能自行发射 ELF/PE**，不依赖 `zig cc` | ✅ 交付 | `tools/ccself_diff.sh`：identical 83 / differs 0 / refused-unnamed 0 |
+| 语料覆盖（`tests/cases` 里参考实现能编、本后端也能编且**逐字节一致**） | **34/57** | `tools/ccself_report.sh` |
+| selfhost 门禁数量 | **177/177** | `tests/selfhost/run.sh` |
+| 剩余 23 例 / 7 个非空桶 | `import-std-other 9 · generics 5 · match-value 4 · dyn-interface 2 · float 1 · other:error-E0901-core 1 · shared-class 1`（`fn-pointer`、`optional` 已清零） | 每条都是**具名** E0901 |
 
 **"全语言覆盖"未达成**，因此目标 A 不能声称完成。当前已实现的语言切片（函数/递归、结构体、数组、
 控制流、字符串与数据段、错误处理、`?T` 局部、枚举、Arena、**函数值（形参/实参/返回值）**）是**真实可用**的，
-并且"绝不静默"这条铁律由 175 条门禁 + 掠过的 394 个程序守着。
+并且"绝不静默"这条铁律由 177 条门禁 + 掠过的 394 个程序守着。
 
-### (B) Windows 支持：**部分交付，真机验证被环境阻塞**
+### (B) Windows 支持：**部分交付（真机已打通，IOCP 未做）**
 
 | 项 | 状态 |
 |---|---|
 | `tests/winrt/run.sh` | ✅ 15/15 |
 | `tests/wingui/run.sh` | ✅ 9/9 |
-| **真实 Windows 机器验证** | ❌ **BLOCKED**：本环境无 Windows 宿主、无 wine；`tools/win_verify_real.sh` 打印 `BLOCKED` |
+| **真实 Windows 机器验证** | ✅ **已执行**（M3-282…287）：经 `@local/dsh-windows-agent` 连真实 Windows x64 主机，HTTP 传 PE + 读退出码；抓到 2 个真 bug 并已修。限制：只有退出码通道（PE 无 `io.print`），GUI/WinRT 未在真机验证 |
 | IOCP 反应堆 | ❌ 未实现 |
 
-### 本轮（M3-287）实测门禁
+### 本轮（M3-288）实测门禁
 
-```text
-zig build test                 rc=0
-tests/run.sh                   RESULT: PASS
-tests/selfhost/run.sh          175 passed, 0 failed
-tools/ccself_report.sh         compiles 33/57, identical 33/57
-tools/ccself_diff.sh           identical 82, differs 0, refused-unnamed 0
-./z test std                   58 passed
-tests/tls13/run.sh             ok (https_get_with_trust 200)
-tests/lsp/run.sh               13 passed, 0 failed
-tests/winrt/run.sh             15 passed, 0 failed
-tests/wingui/run.sh            9 passed, 0 failed
-tools/fmt_check.sh             OK (345 files)
-tools/lint_gate.sh             files=67 errors=0 warnings=67
-tools/docs_check.sh            OK
-tools/gate_selftest.sh         3 passed, 0 failed
-tools/perf_report.sh --check   within bounds
-```
+数字只有一份：见上文「状态记录（M3-288，本轮实测快照）」的代码块。同一批数字在文件里抄两遍，
+迟早有一遍过期 —— 这一节以前正是这样过期的（写着 `175 passed` / `51/51` / `300 files`，
+而当时实测已是 177 / 57/57 / 345）。
 
 ### 下一轮的唯一入口（已钉死，不需要重新调研）
 
-1. **结构体 fn 字段** → 把 `fnptr_return.z` 翻成 34/57。四块原子改动见
-   [`../rfcs/rfc-0090-selfhost-fnptr.md`](../rfcs/rfc-0090-selfhost-fnptr.md) §10
-   （预扫描字段位置、字段扫描登记 1 槽、字面量物化地址、字段调用 `call rax`），
-   外加**接收者类型跟踪的窄链**；不做跟踪就**不要**放宽预扫描（M3-287 实测会掉成未具名拒绝）。
-2. **`match` 作值（4 例）**，再接下来是 `generic`（5 例，需要单态化）。
-3. **Windows**：需要一台真机或 wine 才能推进；在此之前 `tools/win_verify_real.sh` 会一直打印 `BLOCKED`。
+1. **`match` 作值（4 例，最便宜的桶）** → 表达式位置给 `match` 分配结果槽，每个 arm 求值后写槽 + 跳汇合；
+   本后端已有跳转/槽/语句级 `match` 可复用。首条实测诊断见下文「剩余 6 个桶的精确诊断」。
+2. **`error-payload`（4 例）** → 载荷 > 32 位要**第二条通道**（`rdx` 已被 tag 占用），非平凡。
+3. **`generics`（5 例）** → 需要单态化，量最大的一块。
+4. **`fn-pointer` 的历史坑**（已翻，但别重犯）：不做**接收者类型跟踪**就**不要**放宽预扫描
+   （M3-276 实测会把具名拒绝掉成未具名拒绝）；四块原子改动见
+   [`../rfcs/rfc-0090-selfhost-fnptr.md`](../rfcs/rfc-0090-selfhost-fnptr.md) §10。
+3. **Windows**：真机执行已打通（M3-282…287）；剩下的是 **IOCP 反应堆**与 **PE 侧 `io.print`**（没有输出通道，真机探针只能用退出码）。
 
 ### 方法学留档（这段最重要的资产）
 
-- **绝不用宽松换功能**：三次"只放宽闸门"的尝试（M3-264、M3-266、M3-287）都把**具名拒绝**换成了**沉默**，
+- **绝不用宽松换功能**：三次"只放宽闸门"的尝试（M3-264、M3-266、M3-276）都把**具名拒绝**换成了**沉默**，
   全部被门禁/探针当场抓住并回退。预扫描的具名闸门在本后端里是**承重墙**。
 - **先写文档再动代码**：六次尝试后写下的 [`selfexpr-ctx.md`](selfexpr-ctx.md)（ctx 复位边界 + 两趟结构）
   直接换来第七次成功。
 - **新能力必须自带边界探针**：累计抓到 **8 个**静默/非法接受类缺陷，全部已修并各有门禁钉住。
 
-## 剩余 6 个桶的**精确诊断**（M3-287 实测，每条都是一次编译的真实首条诊断）
+## 剩余 6 个桶的**精确诊断**（M3-281 实测，每条都是一次编译的真实首条诊断）
 
 > 下面每条都是 `z build --cc=self <case>` 打出的**首条具名拒绝**，不是猜测。下一轮从这里直接开工。
 
@@ -427,7 +419,7 @@ tools/perf_report.sh --check   within bounds
 **建议顺序**：`match-value`（最便宜、可复用现有跳转/槽）→ `error-payload`（设计第二条通道）→ `float` →
 `generics`（单独一个里程碑）→ `dyn` → `shared-class` → 并发三件套。
 
-## 真机（Windows x64）验证：**首次执行，发现 1 个真 bug**（M3-287）
+## 真机（Windows x64）验证：**首次执行就在递归上失败**（M3-282；后收敛为 2 个真 bug，见本节末表）
 
 **不再是 BLOCKED。** 通过 `@local/dsh-windows-agent` 插件连到一台**真实 Windows x64 机器**
 （`my-win-pc`，`Fs.List`/`Fs.Write`/`Process.Start` 均可用），把 `--cc=self` 产出的 **PE32+** 传过去执行，
@@ -468,7 +460,7 @@ powershell -NoProfile -Command "$p=(Start-Process -FilePath probe.exe -PassThru 
 定位建议：比较 PE 与 ELF 两条路径的 `main` 入口桩与函数尾声（`ret` 前的 `mov eax,…` / 栈帧恢复），
 以及递归调用点前的**实参寄存器保存**；先用 `f(2)` 打印中间值缩小到"第几次递归开始错"。
 
-### 真机 bug 的二分结果（M3-287）：**PE 上"调用之后写的局部变量读出来是 0"**
+### 真机 bug 的二分结果（M3-283）：**PE 上"调用之后写的局部变量读出来是 0"**
 
 在真机上跑 7 个隔离探针（每个都与 `--cc=self` 的 ELF 产物对照，只靠退出码）：
 
@@ -497,7 +489,7 @@ powershell -NoProfile -Command "$p=(Start-Process -FilePath probe.exe -PassThru 
 
 > 注：这是**交叉编译 + 导入表静态检查永远发现不了**的一类 bug —— 真机验证的价值在此。
 
-### 真机 bug 的第二条线索（M3-287）：**PE 模式根本不回填溢出检查的 `jo`**
+### 真机 bug 的第二条线索（M3-284）：**PE 模式根本不回填溢出检查的 `jo`**
 
 把同一个程序分别编成 ELF 与 PE，定位 `push rbp;mov rbp,rsp;sub rsp,2048` 之后逐字节对比，发现 `g` 里有 45 处差异，
 典型一处：
@@ -525,12 +517,12 @@ if (*(ctx + FE_CTX_OVF_N) > 0 and not pe_mode) {   // ← PE 模式整段跳过
 | # | 现象 | 位置 | 性质 |
 |---|---|---|---|
 | 1 | 调用之后写的局部变量读成 0（递归因此返回 base case） | **真因：PE 函数尾声是 `mov ecx,eax; call [ExitProcess]`** ⇒ 每个函数都在结束进程 | ✅ **M3-287 已修复**（真机 recursion=120） |
-| 2 | 溢出检查的 `jo` 未回填 ⇒ 检查被静默禁用 | `std/selfexpr.z:5028` `and not pe_mode` | ✅ **M3-287 已修复**（真机 rc=134） |
+| 2 | 溢出检查的 `jo` 未回填 ⇒ 检查被静默禁用 | `std/selfexpr.z:5028` `and not pe_mode` | ✅ **M3-285 已修复**（真机 rc=134） |
 
 **修复优先级**：#2 **明确、单点、可立刻修**（PE 模式把陷阱体改成 `ExitProcess(134)`，或至少在 PE 下
 把 `jo` 站点回填到"退出 134"的桩）；#1 需要继续二分（下一步：在 `let y = 12;` 处打印 `y` 的槽号并核对 PE 分支）。
 
-### PE 缺陷 #1 的进一步收敛（M3-287）：**函数里有调用 ⇒ 第二个局部变量与第一个别名**
+### PE 缺陷 #1 的进一步收敛（M3-286）：**函数里有调用 ⇒ 第二个局部变量与第一个别名**
 
 真机探针（全部与 ELF 对拍、只靠退出码）：
 

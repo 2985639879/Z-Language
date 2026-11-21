@@ -1,9 +1,9 @@
-当前门禁：单测 **1704**、正向 e2e **57/57**、负向 e2e **83/83**、fmt **345 文件**（详见下方矩阵与 `docs/m1-report.md` §2）。
+当前门禁：单测 **1708**（编译器 18 个 test binary；IDE 另 103，合计 1811）、正向 e2e **57/57**、负向 e2e **83/83**、fmt **345 文件**（详见下方矩阵与 `docs/m1-report.md` §2）。
 
-# Z 语言与工具链（M3-287）
+# Z 语言与工具链（M3-288）
 
 > 设计规范：[`language-spec/Z-Language-Spec-v8.0.md`](language-spec/Z-Language-Spec-v8.0.md)（v8.0，团队执行版）
-> 当前里程碑：**M3-287**（M1 = 可运行最小工具链，M2 = 语言/运行时/工具链/生态补齐）
+> 当前里程碑：**M3-288**（M1 = 可运行最小工具链，M2 = 语言/运行时/工具链/生态补齐）
 > 诚实状态矩阵：[`docs/spec-compliance.md`](docs/spec-compliance.md) · 交付报告：[`docs/m1-report.md`](docs/m1-report.md) ·
 > 最终合规结论：[`docs/compliance-report.md`](docs/compliance-report.md) · 文档总索引：[`docs/INDEX.md`](docs/INDEX.md)
 
@@ -72,7 +72,7 @@ zig build test                   # 编译器 + IDE 单测（IDE 走 ide/src/test
 
 | 门禁 | 命令 | 当前结果 |
 |---|---|---|
-| 编译器 + IDE 单测 | `zig build test` | **1704 + IDE 自有套件**，exit 0（IDE 走 `ide/src/test_root.zig`） |
+| 编译器 + IDE 单测 | `zig build test` | **1708 + IDE 103 = 1811**，exit 0（19 个 test binary；IDE 走 `ide/src/test_root.zig`） |
 | IDE 冒烟（无窗口） | `bash tests/ide/smoke.sh` | 独立 `zide --selftest` 8/8 + 深浅主题 PNG 尺寸/魔数断言，exit 0 |
 | 正向 e2e | `sh tests/run.sh` | **32/32**（stdout 逐字节比对） |
 | 负向 e2e | `sh tests/run.sh` | **59/59**（exit 1 + 预期诊断码） |
