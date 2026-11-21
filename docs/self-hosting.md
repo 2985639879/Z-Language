@@ -89,7 +89,7 @@ bash tools/win_verify_pe_output.sh --want   # 真机 PE 输出回归（前半程
 ```
 zig build test               rc=0（编译器 18 个 test binary 1708 项 + IDE 103 项 = 1811）
 tests/run.sh                 positive: 57/57 passed,  negative: 83/83 passed,  RESULT: PASS
-tests/selfhost/run.sh        191 passed, 0 failed
+tests/selfhost/run.sh        193 passed, 0 failed
 tools/ccself_report.sh       ccself: compiles 38/57, identical 38/57
 tools/ccself_diff.sh         identical 90, differs 0, refused 19, refused-unnamed 0
 ./z test std                 58 passed
@@ -97,6 +97,9 @@ tools/fmt_check.sh           OK (345 files, canonical + idempotent + parseable)
 tools/lint_gate.sh           files=67 errors=0 warnings=67
 tools/docs_check.sh          OK (files/links/numbers/RFC/coverage/diagnostics)
 tools/gate_selftest.sh       3 passed, 0 failed
+# 真机（真实 Windows x64，经 windows agent）
+bash tools/win_verify_pe_output.sh --want   # 双探针：io.*（含 print_char/text/core）+ 函数指针（含 &mut 接收者）
+bash tools/win_verify_pe_output.sh --check  # 两份 PE 的 stdout/退出码与 ELF 逐字节比对 -> PASS
 ```
 
 > 本轮**没有**重跑 `tests/{winrt,wingui,tls13,lsp,http2,net,ws,fastcgi,otlp}/run.sh` 等专项套件，
