@@ -5000,6 +5000,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             }
             c = cg_st_rax(code, c, dsv); // mov [rbp-槽],rax（返回值）
             c = cg_fslot(code, c, 0x48, 0x89, 2, dsv + 1); // mov [rbp-槽+1],rdx（错误 tag）
+            c = cg_fslot(code, c, 0x4c, 0x89, 3, dsv + 2); // mov [rbp-槽+2],r11（载荷字 0）
+            c = cg_fslot(code, c, 0x4c, 0x89, 2, dsv + 3); // mov [rbp-槽+3],r10（载荷字 1）
             var di: usize = *(ctx + FE_CTX_DEF_N);
             while (di > 0) {
                 di -= 1; // LIFO：后登记的先运行
@@ -5016,6 +5018,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             if (err) {
                 break;
             }
+            c = cg_fslot(code, c, 0x4c, 0x8b, 3, dsv + 2); // mov r11,[rbp-槽+2]（恢复载荷字 0）
+            c = cg_fslot(code, c, 0x4c, 0x8b, 2, dsv + 3); // mov r10,[rbp-槽+3]（恢复载荷字 1）
             c = cg_ld_q(code, c, dsv); // mov rax,[rbp-槽]（恢复返回值）
             c = cg_ld_rdx(code, c, dsv + 1); // mov rdx,[rbp-槽+1]（恢复错误 tag）
         }
@@ -12321,7 +12325,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * (ctx + FE_CTX_DEFER + dnn * 2 + 1) = de9;
             * (ctx + FE_CTX_DEF_N) = dnn + 1;
             if (*(ctx + FE_CTX_DEF_SAV) == usize_max()) {
-                let dsv = cg_slot_take(ctx, 2);
+                // 4 格：rax（返回值）、rdx（错误 tag）、**r11/r10（错误载荷的两个字）**。
+                // 最后两格是 M3-288 补的：`str` 载荷（ptr/len）与 64 位载荷都放在 r11/r10，
+                // 而 defer 体里的 `io.*`（PE 句柄停 r11、十进制 `div r10`）与 `text.*`（r11 累加）
+                // 会随手把它们清掉 —— 只保存 rax/rdx 时，带 defer 的函数抛 str 载荷会**静默错值**
+                // （实测：载荷 ptr 变野指针、i32 载荷 77 变成 582）。
+                let dsv = cg_slot_take(ctx, 4);
                 if (dsv == usize_max()) {
                     *err = true; // 槽预算越界（FE_MAX_SLOTS）
                     return c;

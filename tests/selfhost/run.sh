@@ -8632,6 +8632,72 @@ fn main() -> !void {
 ZEOF
     wp_same a3_eight a3_eight.z
 
+    # (a4) **`defer` 必须保住错误载荷的两个字（r11/r10）**
+    #      defer 比尾声早跑，而 defer 体里的 `io.*`（PE 句柄停 r11、十进制 div r10）与 `text.*`
+    #      （r11 累加）会随手清掉这两个寄存器。只保存 rax/rdx 时，带 defer 的函数抛 `str` 载荷
+    #      会**静默错值**：实测 ptr 变野指针（打印空）、i32 载荷 77 变成 582（M3-288）。
+    cat > "$WP/a4_defer.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+error E {
+    text: str
+    num: i32
+    big: u64
+}
+
+fn with_defer(k: i32) -> E!i32 {
+    defer io.println("deferred");
+    if (k == 1) {
+        return error.text("payload");
+    }
+    if (k == 2) {
+        return error.num(77);
+    }
+    if (k == 3) {
+        return error.big(4294967297);
+    }
+    return 5;
+}
+
+fn run(k: i32) -> i32 {
+    let v = with_defer(k) catch |err| {
+        return match err {
+            .text(m) => {
+                io.print("got:");
+                io.print(m);
+                io.print("|");
+                io.print_int(@len(m) as i64);
+                io.newline();
+                1
+            }
+            .num(n) => {
+                n
+            }
+            .big(b) => {
+                io.print_int(b as i64);
+                io.newline();
+                2
+            }
+        };
+    };
+    return v;
+}
+
+fn main() -> !void {
+    io.print_int(run(1) as i64);
+    io.newline();
+    io.print_int(run(2) as i64);
+    io.newline();
+    io.print_int(run(3) as i64);
+    io.newline();
+    io.print_int(run(4) as i64);
+    io.newline();
+}
+ZEOF
+    wp_same a4_defer a4_defer.z
+
     # (b2) 结构体载荷：同上
     cat > "$WP/b2_struct.z" <<'ZEOF'
 module main;
