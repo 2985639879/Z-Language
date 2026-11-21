@@ -10936,12 +10936,10 @@ fn fe_text_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         *err = true; // 调用方只在形状匹配后才进来
         return c;
     }
-    if (*(ctx + FE_CTX_PE) == 1) {
-        fe_diag("selfexpr", "error[E0901]: `text.", src, fno, fnl,
-            "` — std.text 内置映射只实现了 ELF 路径（PE 的 WriteFile 通道未接）");
-        * err = true;
-        return c;
-    }
+    // **PE 也可以**（M3-288）：`text.*` 的内置映射是**纯计算**（比较/查找/裁剪/编码转换，
+    // 全部在寄存器与数据段里做，没有任何系统调用），与输出通道无关 —— 所以同一份机器码
+    // 在 ELF 与 PE 上都成立。以前这里整段拒绝是"PE 未接输出通道"时期的保守做法。
+    // 判据见门禁 105：PE 产物 `.text` 里 `0f 05` 必须仍为 0，且真机输出与 ELF 逐字节一致。
     // (a) 单参数纯整数：ascii_lower_byte / ascii_upper_byte
     if (fnl == 16 and (fe_slice_is(src, fno, 16, "ascii_lower_byte") or fe_slice_is(src, fno, 16,
         "ascii_upper_byte"))) {

@@ -4154,3 +4154,20 @@ differs 0 / refused 19 / refused-unnamed 0；单测 1811 rc=0；fmt 345 文件�
   `defer`、第 5 位含嵌套调用、对齐、以及"后端自编进到下一道具名拒绝"这个里程碑），
   以及按危险度排序的 5 条已知风险（对齐 / 半开状态 / sret 的 rdx 冲突 / 结构体按值上栈 / 自举自检）。
 - **没有动代码**：本轮只做复核与设计，避免在会话尾段仓促改 ABI —— 那属于"用放宽换功能"的近邻错误。
+
+## 附 340：M3-288（2026-11-21）— `std.text` 内建在 PE 上可用（纯计算，零系统调用）
+
+- **以前为什么拒**：`text.*` 的内置映射整段按"PE 未接输出通道"拒绝，属保守做法。
+- **本轮实测判定**：`text.*` 的发射器里**没有任何 `syscall`**（`0f 05` 出现点全部落在
+  `fe_io_*` 的输出/退出路径，`fe_text_expr` 之后一个都没有）—— 比较 / 查找 / 裁剪 / 编码转换
+  全在寄存器与数据段里做，与输出通道无关。所以**同一份机器码在 ELF 与 PE 上都成立**。
+- **实测（三条一致）**：探针 `text.eql("abc","abc")` / `text.eql("abc","abd")` / `@len("hello")` /
+  `text.ascii_upper_byte(97)`：
+  参考 ELF → `1 0 5 65`、退出码 4；`--cc=self` ELF → 完全相同；**真实 Windows x64 的 PE**
+  → `1 0 5 65`、退出码 4（逐字节一致）。
+- **门禁 105**：ELF 与参考逐字节比对 + PE 结构自检（`.text` 里 `0f 05` = 0 且 `call [rip]` ≥ 2）。
+- **意义**：PE 侧的"语言能力"不再只有输出 —— 字符串比较/查找现在也能用，
+  IOCP 的协议层（解析 HTTP 头之类）在 PE 上写起来才现实。
+
+**实测**：`tests/selfhost/run.sh` **192 passed, 0 failed**；语料 38/57；`ccself_diff` identical 90 /
+differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件；docs_check PASS。

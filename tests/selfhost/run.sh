@@ -10140,6 +10140,93 @@ else
     bad "fn-pointer-field gate: backend missing"
 fi
 
+
+# 105) **`text.*` 在 PE 上可用**（M3-288）
+#
+#     `text.*` 的内置映射是**纯计算**（比较 / 查找 / 裁剪 / 编码转换），没有任何系统调用，
+#     所以同一份机器码在 ELF 与 PE 上都成立 —— 以前整段拒绝是"PE 未接输出通道"时期的保守做法。
+#     判据：① `--cc=self` 的 ELF 产物与参考逐字节一致；② PE 产物 `.text` 里 `0f 05` 仍为 0、
+#     且 `call [rip]`（WriteFile 通道）存在；③ 真机输出与 ELF 一致（由 tools/win_verify_pe_output.sh 覆盖）。
+if [ -x "$TMP/zself" ]; then
+    TX="$TMP/textpe"
+    rm -rf "$TX"; mkdir -p "$TX"
+    cat > "$TX/a1_text.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.text;
+
+fn flag(b: bool) -> i32 {
+    if (b) {
+        return 1;
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    io.print_int(flag(text.eql("abc", "abc")) as i64);
+    io.newline();
+    io.print_int(flag(text.eql("abc", "abd")) as i64);
+    io.newline();
+    io.print_int(@len("hello") as i64);
+    io.newline();
+    io.print_int(text.ascii_upper_byte(97) as i64);
+    io.newline();
+    return 4;
+}
+ZEOF
+    tx_bad=0; tx_msg=""
+    # ① ELF：与参考逐字节一致
+    if ./zig-out/bin/z build "$TX/a1_text.z" -o "$TX/r.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TX/a1_text.z" -o "$TX/s.bin" >"$TX/s.log" 2>&1; then
+        chmod +x "$TX/r.bin" "$TX/s.bin" 2>/dev/null
+        ( "$TX/r.bin" >"$TX/r.out" 2>&1 ); tx_rr=$?
+        ( "$TX/s.bin" >"$TX/s.out" 2>&1 ); tx_sr=$?
+        if [ "$tx_rr" != "$tx_sr" ] || ! cmp -s "$TX/r.out" "$TX/s.out"; then
+            tx_bad=1; tx_msg="$tx_msg; ELF ref=[$(tr '\n' ' ' <"$TX/r.out")] cc=[$(tr '\n' ' ' <"$TX/s.out")] rc $tx_rr/$tx_sr"
+        fi
+    else
+        tx_bad=1; tx_msg="$tx_msg; ELF build failed: $(tail -2 "$TX/s.log" | tr '\n' ' ')"
+    fi
+    # ② PE：结构自检（零 syscall + WriteFile 通道在）
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TX/a1_text.z" -o "$TX/a1_text.exe" --target x86_64-windows-gnu >"$TX/pe.log" 2>&1; then
+        TX_OUT=$(python3 - "$TX/a1_text.exe" <<'PYEOF'
+import sys, struct, re
+d = open(sys.argv[1], 'rb').read()
+nsec = struct.unpack_from('<H', d, 0x46)[0]
+sh = 0x148
+for i in range(nsec):
+    o = sh + i * 40
+    if d[o:o+8].rstrip(b'\0') == b'.text':
+        vsz, va, rsz, roff = struct.unpack_from('<IIII', d, o + 8)
+        text = d[roff:roff + rsz]
+        n = len(re.findall(re.escape(b'\x0f\x05'), text))
+        c = len(re.findall(re.escape(b'\xff\x15'), text))
+        if n:
+            print('BAD syscall x%d' % n)
+        elif c < 2:
+            print('BAD only %d call[rip] sites' % c)
+        else:
+            print('OK')
+        break
+PYEOF
+)
+        case "$TX_OUT" in
+            OK*) : ;;
+            *) tx_bad=1; tx_msg="$tx_msg; PE structure: $TX_OUT" ;;
+        esac
+    else
+        tx_bad=1; tx_msg="$tx_msg; PE build failed: $(tail -2 "$TX/pe.log" | tr '\n' ' ')"
+    fi
+    if [ "$tx_bad" = "0" ]; then
+        ok "std.text builtins work on PE too (pure computation, zero syscalls): ELF output matches the reference byte for byte and the .exe keeps its WriteFile channel"
+    else
+        bad "z build --cc=self text-on-PE gate" "$tx_msg"
+    fi
+else
+    bad "text-on-PE gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
