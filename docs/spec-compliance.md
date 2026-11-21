@@ -4088,3 +4088,24 @@ differs 0 / refused 19 / refused-unnamed 0；单测 1811 rc=0；fmt 345 文件�
 
 **实测**：`tests/selfhost/run.sh` **191 passed, 0 failed**；语料 38/57；`ccself_diff` identical 90 /
 differs 0 / refused 19 / refused-unnamed 0；单测 1811 rc=0；fmt 345 文件；docs_check PASS。
+
+## 附 337：M3-288（2026-11-21）— PE 侧 `io.print_char` 接通（单字节放在**影子空间之外**）
+
+- **以前为什么拒**：PE 调 Win32 前必须留 32 字节影子空间、且第 5 个参数要摆在 `[rsp+0x20]`，
+  "那个字节放哪儿"没排 —— 所以具名拒绝。
+- **现在的解法**：字节落在 **`[rsp+0x28]`**：那是第 6 个参数槽，`WriteFile` 只读前 5 个参数、
+  被调方也不会写它 ⇒ 安全。序列是
+  `sub rsp,0x30`（0x30 是 16 的倍数，保住对齐）→ `mov [rsp+0x28],al`（**先落栈**：
+  `GetStdHandle` 会清 rax）→ `GetStdHandle(-11)` → `lea rdx,[rsp+0x28]` → `mov r8d,1`
+  → 共用写尾巴（`mov rcx,r11; xor r9d,r9d; [rsp+0x20]=0; call [WriteFile]`）→ `add rsp,0x30`。
+- **真机实测（真实 Windows x64）**：`io.print_char('O') / ('K') / print_int(42)` 输出
+  `OK / 42`、退出码 5，与 ELF 产物**逐字节一致**。真机回归脚本的两个探针都加了 print_char，
+  `--check` 报 **PASS**（`winprobe / 42 / -7 / 18446744073709551615 / false / PC / end`，退出码 3）。
+- **门禁 101 结构性判据**：PE `.text` 里 syscall = 0，且 `sub rsp,0x30` / `mov [rsp+0x28],al` /
+  `lea rdx,[rsp+0x28]` 各自出现次数 ≥ 2 —— 这条钉住"字节确实落在影子空间之外"，
+  放错位置（比如 `[rsp]`）会被 `WriteFile` 的影子空间覆盖，**结构检查看不出来、只有真机会露馅**。
+- **PE 侧 stdout 固定面现在是完整的**：`print / println / newline / print_int / print_uint /
+  print_bool / print_char`。
+
+**实测**：`tests/selfhost/run.sh` **191 passed, 0 failed**；语料 38/57；`ccself_diff` identical 90 /
+differs 0 / refused 19 / refused-unnamed 0；单测 1811 rc=0；fmt 345 文件；docs_check PASS。

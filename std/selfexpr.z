@@ -10015,8 +10015,42 @@ fn fe_io_write_bool(code: *mut u8, c0: usize, ctx: *mut usize, data: *mut u8, er
 
 /// `std.io` 内置：写一个字节（`char` 的低 8 位；与运行时 `zrt_print_ch` = `fputc` 一致）。
 /// 用 16 字节的临时栈区（保持 16 字节对齐），不占帧槽。
-fn fe_io_write_char(code: *mut u8, c0: usize) -> usize {
+fn fe_io_write_char(code: *mut u8, c0: usize, ctx: *mut usize) -> usize {
     var c = c0;
+    if (*(ctx + FE_CTX_PE) == 1) {
+        // PE：把那个字节写到**影子空间之外**再 WriteFile。
+        // `GetStdHandle` 与 `WriteFile` 都会用到 [rsp .. rsp+0x20) 这 32 字节影子空间
+        // （`WriteFile` 的第 5 个参数就摆在 [rsp+0x20]），所以字节放在 **`[rsp+0x28]`**
+        // —— 那是第 6 个参数槽，只有 5 个参数的 WriteFile 不会读它，被调方也不会写它。
+        // `sub rsp,0x30` 同时把 16 字节对齐保住（0x30 是 16 的倍数）。
+        *(code + c) = 0x48; // sub rsp,0x30
+        * (code + (c + 1)) = 0x83;
+        * (code + (c + 2)) = 0xec;
+        * (code + (c + 3)) = 0x30;
+        c += 4;
+        * (code + c) = 0x88; // mov [rsp+0x28],al（先把字节落栈：GetStdHandle 会清 rax）
+        * (code + (c + 1)) = 0x44;
+        * (code + (c + 2)) = 0x24;
+        * (code + (c + 3)) = 0x28;
+        c += 4;
+        c = fe_pe_handle(code, c, 1); // mov ecx,-11; call [GetStdHandle]; mov r11,rax
+        * (code + c) = 0x48; // lea rdx,[rsp+0x28]（缓冲区 = 那个字节）
+        * (code + (c + 1)) = 0x8d;
+        * (code + (c + 2)) = 0x54;
+        * (code + (c + 3)) = 0x24;
+        * (code + (c + 4)) = 0x28;
+        c += 5;
+        * (code + c) = 0x41; // mov r8d,1（要写的字节数）
+        * (code + (c + 1)) = 0xb8;
+        put32le(code, c + 2, 1);
+        c += 6;
+        c = fe_pe_write_tail(code, c); // mov rcx,r11; xor r9d,r9d; [rsp+0x20]=0; call [WriteFile]
+        * (code + c) = 0x48; // add rsp,0x30
+        * (code + (c + 1)) = 0x83;
+        * (code + (c + 2)) = 0xc4;
+        * (code + (c + 3)) = 0x30;
+        return c + 4;
+    }
     * (code + c) = 0x48; // sub rsp,16
     * (code + (c + 1)) = 0x83;
     * (code + (c + 2)) = 0xec;
@@ -10077,15 +10111,8 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
     // `io.print_int` / `io.print_uint` / `io.print_bool` 现在都走 `GetStdHandle` + `WriteFile`
     // （见 fe_pe_handle / fe_pe_write_tail）。以前这里整段拒绝，于是 PE 产物**没有任何输出通道**，
     // 真机验证只能靠退出码。
-    // 仍具名拒绝：`io.print_char` —— 它要把单字节放在一个"影子空间之外"的擦写位上，
-    // 而 PE 调用前必须留 32 字节影子空间 + 第 5 参数在 [rsp+0x20]，这块布局还没排。
-    if (*(ctx + FE_CTX_PE) == 1 and fnl == 10 and fe_slice_is(src, fno, 10, "print_char")) {
-        fe_diag("selfexpr", "error[E0901]: `io.print_char` — PE 的 WriteFile 通道尚未接这个函数", src, fno,
-            fnl,
-            "：单字符要一个「影子空间之外」的擦写位（PE 调用前必须留 32 字节影子空间、第 5 个参数在 [rsp+0x20]），这块布局还没排；ELF 路径已支持。改用 io.print 打印一个字符即可");
-        * err = true;
-        return c;
-    }
+    // `io.print_char` 已于 M3-288 接通 PE：字节落在 `[rsp+0x28]`（影子空间之外、第 6 个
+    // 参数槽），见 fe_io_write_char 的 PE 分支。这里不再拒绝。
     let is_print = if (fnl == 5) {
         fe_slice_is(src, fno, 5, "print")
     } else {
@@ -10231,7 +10258,7 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         if (fe_slice_is(src, fno, 10, "print_bool")) {
             return fe_io_write_bool(code, c, ctx, data, err);
         }
-        return fe_io_write_char(code, c);
+        return fe_io_write_char(code, c, ctx);
     }
     // 其它 std.io 函数：显式点名拒绝（绝不静默产出错输出）
     fe_diag("selfexpr", "error[E0901]: `io.", src, fno, fnl,

@@ -51,6 +51,9 @@ fn main() -> i32 {
     io.newline();
     io.print_bool(1 == 0);
     io.newline();
+    io.print_char('P');
+    io.print_char('C');
+    io.newline();
     io.println("end");
     return 3;
 }

@@ -9089,6 +9089,9 @@ fn main() -> i32 {
     io.newline();
     io.print_bool(1 == 1);
     io.newline();
+    io.print_char('A');
+    io.print_char('B');
+    io.newline();
     io.println("done");
     return 7;
 }
@@ -9125,6 +9128,13 @@ if nsec != 2: problems.append('sections=%d' % nsec)
 if va != 0x1000 or rsz != 0x1000: problems.append('.text va=0x%x rawsize=0x%x' % (va, rsz))
 if rva != 0x2000: problems.append('.rdata va=0x%x' % rva)
 if syscalls != 0: problems.append('syscall(0f 05) x%d leaked into PE .text' % syscalls)
+# `io.print_char` 的 PE 形态：`sub rsp,0x30` + 字节落 `[rsp+0x28]`（**影子空间之外**，
+# WriteFile 只读 5 个参数、被调方也不会写第 6 个参数槽）+ `lea rdx,[rsp+0x28]`。
+pc_sub = len(re.findall(re.escape(b'\x48\x83\xec\x30'), text))
+pc_store = len(re.findall(re.escape(b'\x88\x44\x24\x28'), text))
+pc_lea = len(re.findall(re.escape(b'\x48\x8d\x54\x24\x28'), text))
+if not (pc_sub >= 2 and pc_store >= 2 and pc_lea >= 2):
+    problems.append('print_char PE shape missing (sub=%d store=%d lea=%d)' % (pc_sub, pc_store, pc_lea))
 if callrips < 4: problems.append('only %d call[rip] sites' % callrips)
 if problems:
     print('BAD ' + '; '.join(problems))
@@ -9166,7 +9176,7 @@ PYEOF
     fi
 
     if [ "$pb_bad" = "0" ]; then
-        ok "PE stdout channel: print/println/newline/print_int/print_uint/print_bool build a real PE32+ with ZERO syscalls in .text and GetStdHandle/WriteFile call sites (verified executing on a real Windows x64 in this round)"
+        ok "PE stdout channel: print/println/newline/print_int/print_uint/print_bool/print_char build a real PE32+ with ZERO syscalls in .text, GetStdHandle/WriteFile call sites, and the print_char byte parked at [rsp+0x28] outside the shadow space (verified executing on a real Windows x64)"
         ok "PE .text capacity (PE_TEXT_CAP) overrun is a NAMED refusal with no binary (the old path returned 0 silently)"
     else
         bad "z build --cc=self PE stdout gate" "$pb_msg"
