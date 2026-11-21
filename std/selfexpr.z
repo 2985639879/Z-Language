@@ -5189,6 +5189,17 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     }
     var total: usize = 0;
     if (pe_mode) {
+        // PE 的 .text 是一页（RVA 0x1000..0x2000），代码 + 数据段都必须装进去。
+        // 超限必须**具名**拒绝：以前 wrap_pe_code 只是静默返回 0，用户看到
+        // "no output produced" 却没有任何诊断（M3-288 接 io.print 时实测撞上）。
+        if (code_len + dlen > selfpe.PE_TEXT_CAP) {
+            fe_diag("selfexpr",
+                "error[E0901]: PE（.exe）的 .text 容量 PE_TEXT_CAP（=3840 字节：一页，RVA 0x1000..0x2000）用尽", "",
+                0, 0,
+                "：--cc=self 把整个程序的代码与字符串数据段都放进同一页 .text（.rdata 的导入表固定占 0x2000 那一页）；把程序拆成几个小函数或减少字符串/输出点即可。这不是语言不支持");
+            err = true;
+            return 0;
+        }
         total = selfpe.wrap_pe_code(out_path, code, code_len + dlen, *(ctx + FE_CTX_MAIN));
     } else {
         total = selfelf.wrap_code(out_path, code, code_len + dlen);
@@ -9167,6 +9178,28 @@ fn fe_io_write_data(code: *mut u8, c0: usize, ctx: *mut usize, dstart: usize, dl
 fn fe_io_write_data_fd(code: *mut u8, c0: usize, ctx: *mut usize, dstart: usize, dl: usize, fd:
     usize, err: *mut bool) -> usize {
     var c = c0;
+    if (*(ctx + FE_CTX_PE) == 1) {
+        // PE：句柄 → r11；数据段指针 → rdx（走既有 [rip+disp32] 重定位表）；长度 → r8d。
+        c = fe_pe_handle(code, c, fd);
+        * (code + c) = 0x48; // lea rdx,[rip+disp32]（disp 稍后回填到数据段 dstart）
+        * (code + (c + 1)) = 0x8d;
+        * (code + (c + 2)) = 0x15;
+        let psite = c + 3;
+        put32le(code, psite, 0);
+        c += 7;
+        if (fe_patch_full(ctx)) {
+            *err = true;
+            return c;
+        }
+        * (ctx + FE_CTX_PATCH_SITES + *(ctx + FE_CTX_NPATCH)) = psite;
+        * (ctx + FE_CTX_PATCH_DATA + *(ctx + FE_CTX_NPATCH)) = dstart;
+        * (ctx + FE_CTX_NPATCH) = *(ctx + FE_CTX_NPATCH) + 1;
+        * (code + c) = 0x41; // mov r8d,dl（长度）
+        * (code + (c + 1)) = 0xb8;
+        put32le(code, c + 2, dl as u32);
+        c += 6;
+        return fe_pe_write_tail(code, c);
+    }
     * (code + c) = 0xb8; // mov eax,1（SYS_write）
     put32le(code, c + 1, 1);
     c += 5;
@@ -9194,9 +9227,71 @@ fn fe_io_write_data_fd(code: *mut u8, c0: usize, ctx: *mut usize, dstart: usize,
     return c + 2;
 }
 
-/// `std.io` 内置：把 `(ptr 槽 ps, len 槽 ps+1)` 指向的字节写给 fd 1。
-fn fe_io_write_slots(code: *mut u8, c0: usize, ps: usize) -> usize {
+/// **PE 通道**（goal B）第一步：`GetStdHandle(-11 / -12)` 把句柄停进 **r11**。
+/// 为什么是 r11：十进制/字符转换用的是 rax/rcx/rdx/r8/r9/r10，r11 全程空闲；
+/// 而 Windows 调用的前四个参数是 rcx/rdx/r8/r9，句柄必须在**参数摆好之前**先拿到。
+fn fe_pe_handle(code: *mut u8, c0: usize, fd: usize) -> usize {
     var c = c0;
+    var hc: u32 = 0xfffffff4; // STD_ERROR_HANDLE = -12
+    if (fd == 1) {
+        hc = 0xfffffff5; // STD_OUTPUT_HANDLE = -11
+    }
+    * (code + c) = 0xb9; // mov ecx, -11 / -12
+    put32le(code, c + 1, hc);
+    c += 5;
+    * (code + c) = 0xff; // call [rip + GetStdHandle]
+    * (code + (c + 1)) = 0x15;
+    put32le(code, c + 2, ((selfpe.PE_IAT_GETSTD as i64) - ((0x1000 + (c + 6)) as i64)) as u32);
+    c += 6;
+    * (code + c) = 0x49; // mov r11, rax（句柄暂存）
+    * (code + (c + 1)) = 0x89;
+    * (code + (c + 2)) = 0xc3;
+    return c + 3;
+}
+
+/// **PE 通道**收尾：约定 rdx = 缓冲区、r8d = 长度；这里补 `rcx = r11`（句柄）、
+/// `r9 = NULL`（已写字数不需要）与 `[rsp+0x20] = 0`（lpOverlapped —— 第 5 个参数
+/// 按 Windows x64 约定落在**影子空间之后**，不写就是垃圾指针），然后 `call [WriteFile]`。
+fn fe_pe_write_tail(code: *mut u8, c0: usize) -> usize {
+    var c = c0;
+    * (code + c) = 0x4c; // mov rcx, r11
+    * (code + (c + 1)) = 0x89;
+    * (code + (c + 2)) = 0xd9;
+    c += 3;
+    * (code + c) = 0x45; // xor r9d, r9d（lpNumberOfBytesWritten = NULL）
+    * (code + (c + 1)) = 0x31;
+    * (code + (c + 2)) = 0xc9;
+    c += 3;
+    * (code + c) = 0x48; // mov qword [rsp+0x20], 0（lpOverlapped = NULL）
+    * (code + (c + 1)) = 0xc7;
+    * (code + (c + 2)) = 0x44;
+    * (code + (c + 3)) = 0x24;
+    * (code + (c + 4)) = 0x20;
+    * (code + (c + 5)) = 0;
+    * (code + (c + 6)) = 0;
+    * (code + (c + 7)) = 0;
+    * (code + (c + 8)) = 0;
+    c += 9;
+    * (code + c) = 0xff; // call [rip + WriteFile]
+    * (code + (c + 1)) = 0x15;
+    put32le(code, c + 2, ((selfpe.PE_IAT_WRITEFILE as i64) - ((0x1000 + (c + 6)) as i64)) as u32);
+    return c + 6;
+}
+
+/// PE：按帧槽写出（ptr 槽 ps、len 槽 ps+1）。
+fn fe_pe_write_slots(code: *mut u8, c0: usize, ps: usize) -> usize {
+    var c = fe_pe_handle(code, c0, 1);
+    c = cg_ld_rdx(code, c, ps); // mov rdx,[rbp-ptr]
+    c = cg_ld_r8d(code, c, ps + 1); // mov r8d,[rbp-len]
+    return fe_pe_write_tail(code, c);
+}
+
+/// `std.io` 内置：把 `(ptr 槽 ps, len 槽 ps+1)` 指向的字节写给 fd 1。
+fn fe_io_write_slots(code: *mut u8, c0: usize, ctx: *mut usize, ps: usize) -> usize {
+    var c = c0;
+    if (*(ctx + FE_CTX_PE) == 1) {
+        return fe_pe_write_slots(code, c, ps); // PE：GetStdHandle + WriteFile
+    }
     * (code + c) = 0xbf; // mov edi,1
     put32le(code, c + 1, 1);
     c += 5;
@@ -9219,8 +9314,21 @@ fn fe_io_write_slots(code: *mut u8, c0: usize, ps: usize) -> usize {
 /// 有符号打印的值域是 -2^63..2^63-1 的精确十进制。负号也进同一个缓冲区
 /// （`dec r8; mov [r8],'-'`），所以一次 `write` 就够；缓冲区从 rbp-(FE_FRAME-64) 向下
 /// 写最多 21 字节（20 位数字 + 负号）。
-fn fe_io_write_dec(code: *mut u8, c0: usize, sgn: bool) -> usize {
+fn fe_io_write_dec(code: *mut u8, c0: usize, ctx: *mut usize, sgn: bool) -> usize {
     var c = c0;
+    if (*(ctx + FE_CTX_PE) == 1) {
+        // PE：句柄必须**先**拿到并停进 r11，而 GetStdHandle 是调用、会毁 rax 里的待打印值
+        // ⇒ 先把值 push 两次（第二次只为保持 16 字节对齐），取完句柄再 pop 回来。
+        *(code + c) = 0x50; // push rax（保存待打印值）
+        c += 1;
+        * (code + c) = 0x50; // push rax（对齐）
+        c += 1;
+        c = fe_pe_handle(code, c, 1);
+        * (code + c) = 0x58; // pop rax
+        c += 1;
+        * (code + c) = 0x58; // pop rax（值回到 rax）
+        c += 1;
+    }
     // 值已经在 rax 里是**完整 64 位**数（整数模型见文件头）：不需要任何提升。
     var jns1: usize = 0;
     if (sgn) {
@@ -9317,6 +9425,19 @@ fn fe_io_write_dec(code: *mut u8, c0: usize, sgn: bool) -> usize {
         c += 2;
         put32le(code, jz2, ((c as i64) - ((jz2 + 4) as i64)) as u32);
     }
+    if (*(ctx + FE_CTX_PE) == 1) {
+        // PE：先把"缓冲区/长度"摆成 Windows 约定的 rdx/r8d（缓冲区在 r8、长度在 ecx），
+        // 再交给 fe_pe_write_tail 补句柄与 lpOverlapped。
+        *(code + c) = 0x4c; // mov rdx, r8（缓冲区）
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xc2;
+        c += 3;
+        * (code + c) = 0x41; // mov r8d, ecx（长度）
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xc8;
+        c += 3;
+        return fe_pe_write_tail(code, c);
+    }
     * (code + c) = 0x89; // mov edx,ecx（长度）
     * (code + (c + 1)) = 0xca;
     c += 2;
@@ -9336,15 +9457,15 @@ fn fe_io_write_dec(code: *mut u8, c0: usize, sgn: bool) -> usize {
 }
 
 /// `io.print_int(i64)`：**有符号** 64 位十进制（判符号 + 取绝对值 + 十进制展开）。
-fn fe_io_write_int(code: *mut u8, c0: usize) -> usize {
-    return fe_io_write_dec(code, c0, true);
+fn fe_io_write_int(code: *mut u8, c0: usize, ctx: *mut usize) -> usize {
+    return fe_io_write_dec(code, c0, ctx, true);
 }
 
 /// `io.print_uint(u64)`：**无符号** 64 位十进制（同一段十进制展开，只是不判符号、不写负号）。
 /// 与运行时 `@print_u`（`zrt_print_u`）一致：`18446744073709551615` → 20 位数字，
 /// 绝不按有符号打印成 `-1`（那是 `io.print_int` 的行为，两者是不同的函数）。
-fn fe_io_write_uint(code: *mut u8, c0: usize) -> usize {
-    return fe_io_write_dec(code, c0, false);
+fn fe_io_write_uint(code: *mut u8, c0: usize, ctx: *mut usize) -> usize {
+    return fe_io_write_dec(code, c0, ctx, false);
 }
 
 /// `std.io` 内置：eax != 0 → 写 "true"，否则 "false"（`io.print_bool`）。
@@ -9355,6 +9476,10 @@ fn fe_io_write_bool(code: *mut u8, c0: usize, ctx: *mut usize, data: *mut u8, er
         return c0;
     }
     var c = c0;
+    if (*(ctx + FE_CTX_PE) == 1) {
+        // PE：句柄先拿到 r11（`test rax,rax` 不会碰 r11），两个分支只摆 rdx/r8d。
+        c = fe_pe_handle(code, c, 1);
+    }
     * (code + c) = 0x48; // test rax,rax（64 位）
     * (code + (c + 1)) = 0x85;
     * (code + (c + 2)) = 0xc0;
@@ -9364,9 +9489,13 @@ fn fe_io_write_bool(code: *mut u8, c0: usize, ctx: *mut usize, data: *mut u8, er
     let jz = c + 2;
     put32le(code, jz, 0);
     c += 6;
-    * (code + c) = 0x48; // lea rsi,[rip+disp32] → "true"
+    * (code + c) = 0x48; // lea rsi/rdx,[rip+disp32] → "true"（PE 用 rdx，ELF 用 rsi）
     * (code + (c + 1)) = 0x8d;
-    * (code + (c + 2)) = 0x35;
+    * (code + (c + 2)) = if (*(ctx + FE_CTX_PE) == 1) {
+        0x15
+    } else {
+        0x35
+    };
     let site_t = c + 3;
     put32le(code, site_t, 0);
     c += 7;
@@ -9377,18 +9506,29 @@ fn fe_io_write_bool(code: *mut u8, c0: usize, ctx: *mut usize, data: *mut u8, er
     * (ctx + FE_CTX_PATCH_SITES + *(ctx + FE_CTX_NPATCH)) = site_t;
     * (ctx + FE_CTX_PATCH_DATA + *(ctx + FE_CTX_NPATCH)) = dtrue;
     * (ctx + FE_CTX_NPATCH) = *(ctx + FE_CTX_NPATCH) + 1;
-    * (code + c) = 0xba; // mov edx,4
-    put32le(code, c + 1, 4);
-    c += 5;
+    if (*(ctx + FE_CTX_PE) == 1) {
+        *(code + c) = 0x41; // mov r8d,4
+        * (code + (c + 1)) = 0xb8;
+        put32le(code, c + 2, 4);
+        c += 6;
+    } else {
+        *(code + c) = 0xba; // mov edx,4
+        put32le(code, c + 1, 4);
+        c += 5;
+    }
     * (code + c) = 0xe9; // jmp Lend
     * (code + (c + 1)) = 0;
     let jmp_end = c + 1;
     put32le(code, jmp_end, 0);
     c += 5;
     put32le(code, jz, ((c as i64) - ((jz + 4) as i64)) as u32);
-    * (code + c) = 0x48; // lea rsi,[rip+disp32] → "false"
+    * (code + c) = 0x48; // lea rsi/rdx,[rip+disp32] → "false"
     * (code + (c + 1)) = 0x8d;
-    * (code + (c + 2)) = 0x35;
+    * (code + (c + 2)) = if (*(ctx + FE_CTX_PE) == 1) {
+        0x15
+    } else {
+        0x35
+    };
     let site_f = c + 3;
     put32le(code, site_f, 0);
     c += 7;
@@ -9399,6 +9539,14 @@ fn fe_io_write_bool(code: *mut u8, c0: usize, ctx: *mut usize, data: *mut u8, er
     * (ctx + FE_CTX_PATCH_SITES + *(ctx + FE_CTX_NPATCH)) = site_f;
     * (ctx + FE_CTX_PATCH_DATA + *(ctx + FE_CTX_NPATCH)) = dfalse;
     * (ctx + FE_CTX_NPATCH) = *(ctx + FE_CTX_NPATCH) + 1;
+    if (*(ctx + FE_CTX_PE) == 1) {
+        *(code + c) = 0x41; // mov r8d,5
+        * (code + (c + 1)) = 0xb8;
+        put32le(code, c + 2, 5);
+        c += 6;
+        put32le(code, jmp_end, ((c as i64) - ((jmp_end + 4) as i64)) as u32);
+        return fe_pe_write_tail(code, c);
+    }
     * (code + c) = 0xba; // mov edx,5
     put32le(code, c + 1, 5);
     c += 5;
@@ -9474,9 +9622,16 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         return c;
     }
     // PE 路径：WriteFile 通道没有接到这套内置映射上 → 显式拒绝（绝不发 Linux syscall）
-    if (*(ctx + FE_CTX_PE) == 1) {
-        fe_diag("selfexpr", "error[E0901]: `io.", src, fno, fnl,
-            "` — std.io 内置映射只实现了 ELF 路径（PE 的 WriteFile 通道未接）");
+    // **PE 通道**（goal B，M3-288）：`io.print` / `io.println` / `io.newline` /
+    // `io.print_int` / `io.print_uint` / `io.print_bool` 现在都走 `GetStdHandle` + `WriteFile`
+    // （见 fe_pe_handle / fe_pe_write_tail）。以前这里整段拒绝，于是 PE 产物**没有任何输出通道**，
+    // 真机验证只能靠退出码。
+    // 仍具名拒绝：`io.print_char` —— 它要把单字节放在一个"影子空间之外"的擦写位上，
+    // 而 PE 调用前必须留 32 字节影子空间 + 第 5 参数在 [rsp+0x20]，这块布局还没排。
+    if (*(ctx + FE_CTX_PE) == 1 and fnl == 10 and fe_slice_is(src, fno, 10, "print_char")) {
+        fe_diag("selfexpr", "error[E0901]: `io.print_char` — PE 的 WriteFile 通道尚未接这个函数", src, fno,
+            fnl,
+            "：单字符要一个「影子空间之外」的擦写位（PE 调用前必须留 32 字节影子空间、第 5 个参数在 [rsp+0x20]），这块布局还没排；ELF 路径已支持。改用 io.print 打印一个字符即可");
         * err = true;
         return c;
     }
@@ -9534,7 +9689,7 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 if (*err) {
                     return c;
                 }
-                c = fe_io_write_slots(code, c, psb);
+                c = fe_io_write_slots(code, c, ctx, psb);
                 if (is_println) {
                     let nlo2 = fe_io_push(data, ctx, "\n", 0, 1, err);
                     if (*err) {
@@ -9581,7 +9736,7 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             if (*err) {
                 return c;
             }
-            c = fe_io_write_slots(code, c, ps);
+            c = fe_io_write_slots(code, c, ctx, ps);
         }
         if (is_println) {
             let nlo = fe_io_push(data, ctx, "\n", 0, 1, err);
@@ -9617,10 +9772,10 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             return c;
         }
         if (fnl == 9) {
-            return fe_io_write_int(code, c);
+            return fe_io_write_int(code, c, ctx);
         }
         if (fe_slice_is(src, fno, 10, "print_uint")) {
-            return fe_io_write_uint(code, c);
+            return fe_io_write_uint(code, c, ctx);
         }
         if (fe_slice_is(src, fno, 10, "print_bool")) {
             return fe_io_write_bool(code, c, ctx, data, err);
@@ -12894,7 +13049,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 *pos += 1;
             }
             if (*(ctx + FE_CTX_PE) == 0) {
-                c = fe_io_write_int(code, c); // 64 位有符号十进制 + write(1, 栈缓冲, 长度)
+                c = fe_io_write_int(code, c, ctx); // 64 位有符号十进制 + write(1, 栈缓冲, 长度)
                 continue;
             }
             // ---- PE 模式：GetStdHandle/WriteFile 通道（没有 io 内置映射，自有循环）----

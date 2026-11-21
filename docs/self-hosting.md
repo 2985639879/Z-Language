@@ -9,7 +9,7 @@
 | **B3 语句/表达式 AST** | `z ast --stmts` 逐字节一致 | **54/59 文件**（5 个为参考实现「跨行括号内 `as` 归属」怪癖） | ✅ 判据+门禁完成，**未达 59/59** |
 | **C checker** | 79 个负向用例的诊断码/行/列逐行一致，且语料/标准库**零误报** | **83/83 逐行一致（全覆盖）**，零错报、零误报、全仓无崩溃 | ⚠️ **部分（89%）**：见下方"C 的边界" |
 | **D1 后端** | Z 写的后端 + ELF/PE 写出器；**`z build --cc=self` 已接通**（用户程序不调 zig cc，支持后端子集） | ELF64 ✅、发射器 ✅、常量/变量/算术/控制流/嵌套 ✅、函数 + System V 调用约定 ✅、多 return + 递归 ✅、`/` `%` ✅、字符串 + `.rodata` ✅、结构体（声明/字面量/字段读写/按值传参/按值返回）✅；控制流 **64 程序**、与参考实现 **20 算法**结果一致、stdout 逐字节对比 3 组；切片与 `[]T`、`for`、`break`/`continue`、`match`（整数/布尔/`.variant`）、`write_int` 全部可用 | ⚠️ **部分**：`--cc=self` **已接通**（后端子集；前端/检查仍为 Zig） |
-| **B Windows** | 交叉编译全语料 + PE 导入表 | `tests/winrt` **15/15**（含 IOCP 反应堆夹具）、`tests/wingui` **9/9**；**真机已执行**（M3-282…287，退出码通道） | ⚠️ **部分**：真机只验到「能跑 + 退出码正确」（PE 侧无 `io.print`）；GUI/WinRT/IOCP 仍**未**在真机运行 |
+| **B Windows** | 交叉编译全语料 + PE 导入表 | `tests/winrt` **15/15**（含 IOCP 反应堆夹具）、`tests/wingui` **9/9**；**真机已执行**（M3-282…287 退出码；**M3-288 起有 stdout**） | ⚠️ **部分**：真机已验「能跑 + 退出码 + `io.print` 输出与 ELF 逐字节一致」；GUI/WinRT/IOCP 仍**未**在真机运行 |
 
 ### 明确未完成项（不做美化）
 
@@ -47,7 +47,7 @@ bash tools/docs_check.sh            # 文档一致性
 | 目标 | 硬门槛 | 现状 | 结论 |
 |---|---|---|---|
 | **(A) 自举** | `z build --cc=self` 不再调 `zig cc`，且全量门禁绿 | **`z build --cc=self` / `z run --cc=self` 均已接通**：用户程序由 Z 后端直接编译（`PATH` 里没有 zig 也能通过，且不产生任何 `.c` 文件）；后端支持 函数 + System V 调用约定、多 return、递归、常量/变量/算术（含 `/` `%`）、`while`/`if-else`/任意嵌套、`for x in xs`、`break`/`continue`、数组与切片（含 `[]T` 参数与内联 `a[0..]`）、结构体（字段读写、按值传参与返回）、枚举与 `.variant` match（整数/布尔/枚举）、字符串 + `.rodata`、`write_int`；与参考实现 **20 个算法结果一致 + 3 组 stdout 逐字节一致**；Windows 侧另有 PE/COFF 写出器 | ⚠️ **部分达成**：**编译用户程序的路径已 zig-free**，但**非完整自举** —— ① 前端/词法/语法/检查仍是 Zig 实现；② 后端工具本身需 `z build selfhost/calc.z -o zig-out/bin/zself` 引导一次（该步仍用 zig cc）；③ 语言子集不完整（见下） |
-| **(B) Windows** | 真机验证 + IOCP 反应堆 | 交叉编译全语料通过（`tests/winrt` 6/6，PE 导入表含 USER32/GDI32/WS2_32/bcrypt）；`tests/wingui` 7/7；Z 后端可直接产出 PE32+ `.exe`（导入 `kernel32!ExitProcess/GetStdHandle/WriteFile`） | ⚠️ **方向一已达成、方向二未做**：真机（真实 Windows x64）**已执行** PE 产物并按退出码验证（M3-282…287），据此修掉 2 个真 bug（函数尾声误发 `ExitProcess`、PE 下溢出检查被静默禁用）；但 **IOCP 反应堆仍未实现**（当前线程池），且 PE 侧无 `io.print`、GUI/WinRT 未真机验证 ⇒ 目标 B **仍不算完成** |
+| **(B) Windows** | 真机验证 + IOCP 反应堆 | 交叉编译全语料通过（`tests/winrt` 6/6，PE 导入表含 USER32/GDI32/WS2_32/bcrypt）；`tests/wingui` 7/7；Z 后端可直接产出 PE32+ `.exe`（导入 `kernel32!ExitProcess/GetStdHandle/WriteFile`） | ⚠️ **方向一已达成、方向二未做**：真机（真实 Windows x64）**已执行** PE 产物并按退出码验证（M3-282…287），据此修掉 2 个真 bug（函数尾声误发 `ExitProcess`、PE 下溢出检查被静默禁用）；但 **IOCP 反应堆仍未实现**（当前线程池），GUI/WinRT 未真机验证 ⇒ 目标 B **仍不算完成**（PE 侧 `io.print` 已于 M3-288 接通并在真机验到输出）|
 
 ### 已达成并可复现的部分（每一行都有门禁）
 
@@ -71,7 +71,7 @@ bash tools/docs_check.sh            # 文档一致性
    完整错误处理代码生成（`try`/`catch`/错误集在运行期的表示）、更多 Win32 API（目前只有输出与原语）。
 3. **完整自举的前提**：把词法/语法/检查也用 Z 重写（约 56k 行 Zig 的等价物），以及让后端工具自身
    由 Z 编译（stage-2 自举）。当前处于 **stage-1**：Z 后端可编译用户程序，但工具链主体仍是 Zig。
-4. **Windows**：IOCP 反应堆 + PE 侧 `io.print`（真机执行已打通，见下文真机章节）。
+4. **Windows**：IOCP 反应堆（真机执行与 PE 输出通道均已打通，见下文真机章节）。
 
 ### 下一步（按性价比排序）
 
@@ -88,7 +88,7 @@ bash tools/docs_check.sh            # 文档一致性
 ```
 zig build test               rc=0（编译器 18 个 test binary 1708 项 + IDE 103 项 = 1811）
 tests/run.sh                 positive: 57/57 passed,  negative: 83/83 passed,  RESULT: PASS
-tests/selfhost/run.sh        184 passed, 0 failed
+tests/selfhost/run.sh        186 passed, 0 failed
 tools/ccself_report.sh       ccself: compiles 37/57, identical 37/57
 tools/ccself_diff.sh         identical 89, differs 0, refused 20, refused-unnamed 0
 ./z test std                 58 passed
@@ -344,6 +344,7 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | M3-256 | **`std.mem.Arena` 实现**（init + 5 方法，16 字节对齐实测对齐参考）→ 语料 **32/57 → 33/57** | 166→168 |
 | M3-284/285/286/287 | **真机 Windows 抓出的 2 个真 bug**：函数尾声误发 `ExitProcess`、PE 下溢出检查被静默禁用（详见上文真机章节） | 175→177 |
 | M3-288 | **拒绝必须具名（第二批）**：`struct`/`enum` 池（8）、错误变体 tag 表（8）与**两处 ctx 布局断言**的静默 `*err = true` 现在都带 E0901 说明（预算类诊断写明「这是定宽预算，不是语言不支持」）；门禁 100 用「9 个 struct」「9 个错误变体名」把预算拒绝钉成具名 | 183→184 |
+| M3-288 | **PE 输出通道（goal B）**：`io.print/println/newline/print_int/print_uint/print_bool` 走 `GetStdHandle`+`WriteFile`；`.text` 从 512B 扩到**一页**（RVA 0x1000..0x2000，`.rdata`/IAT 的 RVA 一个字没改）；超容量**具名**拒绝；**真机实测输出与 ELF 逐字节一致** | 184→186 |
 | M3-288 | **`str` 载荷**：ptr→`r11`、len→`r10`；`catch` 绑定扩到 3 槽、`match` arm 绑定按字符串值登记（`io.print`/`@len` 可用）⇒ `error_payload_void.z` 翻掉 → 语料 **36/57 → 37/57**；门禁 99 同时钉住「可失败结构体/枚举返回 + catch」两条此前「无门禁覆盖」的槽布局 | 181→183 |
 | M3-288 | **错误载荷宽度**：`u64`/`i64`/`usize` 载荷走 **`r11`** 通道完整通过（门禁实证 `4294967297` 原样回来，不是截断成 1），窄载荷镜像成同一形态 ⇒ `error_payload.z` 翻掉 → 语料 **35/57 → 36/57**；门禁 98 = 2 条正向 + 3 条具名拒绝 | 179→181 |
 | M3-288 | **`match` 作值**：`return match SUBJ { … };` 落地（arm 尾值经既有 `TAILK`/`LASTK` 通道写结果槽，再走与 `return <值>` **共享**的收尾），`errorsets.z` 翻掉 → 语料 **34/57 → 35/57**；门禁 97 = 4 条正向逐字节对比 + 3 条具名拒绝 | 177→179 |
@@ -379,7 +380,7 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 |---|---|
 | `tests/winrt/run.sh` | ✅ 15/15 |
 | `tests/wingui/run.sh` | ✅ 9/9 |
-| **真实 Windows 机器验证** | ✅ **已执行**（M3-282…287）：经 `@local/dsh-windows-agent` 连真实 Windows x64 主机，HTTP 传 PE + 读退出码；抓到 2 个真 bug 并已修。限制：只有退出码通道（PE 无 `io.print`），GUI/WinRT 未在真机验证 |
+| **真实 Windows 机器验证** | ✅ **已执行**（M3-282…287 退出码；**M3-288 起 stdout**）：经 `@local/dsh-windows-agent` 连真实 Windows x64 主机，HTTP 传 PE + 执行；抓到 2 个真 bug 并已修。M3-288 起 `io.print/print_int/print_uint/print_bool` 在真机输出与 ELF **逐字节一致**（含 `18446744073709551615`）。仍限制：GUI/WinRT 未在真机验证 |
 | IOCP 反应堆 | ❌ 未实现 |
 
 ### 本轮（M3-288）实测门禁
@@ -402,7 +403,7 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 4. **`fn-pointer` 的历史坑**（已翻，但别重犯）：不做**接收者类型跟踪**就**不要**放宽预扫描
    （M3-276 实测会把具名拒绝掉成未具名拒绝）；四块原子改动见
    [`../rfcs/rfc-0090-selfhost-fnptr.md`](../rfcs/rfc-0090-selfhost-fnptr.md) §10。
-3. **Windows**：真机执行已打通（M3-282…287）；剩下的是 **IOCP 反应堆**与 **PE 侧 `io.print`**（没有输出通道，真机探针只能用退出码）。
+3. **Windows**：真机执行（M3-282…287）与 **PE 输出通道**（M3-288）都已打通；剩下的是 **IOCP 反应堆**。
 
 ### 方法学留档（这段最重要的资产）
 

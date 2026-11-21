@@ -3834,3 +3834,26 @@ f(5) 递归阶乘                    → 120  （修复前 1）
 - **不可测的部分（如实记）**：ctx 布局断言只有在**后端自身有缺陷**时才触发，程序触发不了，
   所以没有探针 —— 但代码里必须有名字（M3-288 我本人就是被它的沉默卡住过十分钟）。
 - **实测**：`tests/selfhost/run.sh` **184 passed, 0 failed**；语料覆盖不变（37/57）。
+
+## 附 326：M3-288（2026-11-21）— **PE 侧 `io.print` 通道接通**（goal B），真机输出与 ELF 逐字节一致
+
+- **能力**：`--cc=self --target x86_64-windows-gnu` 下 `io.print` / `io.println` / `io.newline` /
+  `io.print_int` / `io.print_uint` / `io.print_bool` 全部可用，走 `GetStdHandle(-11)` + `WriteFile`
+  （rcx=hFile、rdx=buffer、r8d=len、r9=NULL、`[rsp+0x20]`=NULL —— 第 5 个参数在影子空间之后）。
+  句柄停在 **r11**（十进制/字符转换全程不碰它）。`io.print_char` 仍**具名拒绝**（需要一个
+  "影子空间之外"的擦写位，布局未排）。
+- **容器**：PE 的 `.text` 从 **512 B 扩到一页**（RVA 0x1000..0x2000），`.rdata` 仍在 RVA 0x2000，
+  所以 `PE_IAT_RVA/GETSTD/WRITEFILE`（0x2010/0x2018/0x2020）与所有 `call [rip+disp]` 的算法
+  **一个字都不用改**。超容量（`PE_TEXT_CAP` = 3840）现在是**具名**拒绝 —— 以前 `wrap_pe_code`
+  只是静默返回 0（用户看到 "no output produced" 且零诊断）。
+- **真机实测（本轮，真实 Windows x64）**：`--cc=self` 产出的 5 KB PE 下载后在真机执行，输出
+  `hello-pe / 42 / -7 / 18446744073709551615 / true / done`、退出码 7 —— 与同一程序的 ELF 产物
+  **逐字节一致**（含 u64 上限，说明宽载荷通道在 Windows 上也正确）。
+- **本轮抓到的真 bug（结构检查发现不了的那一类）**：`io.print_bool` 的发射器仍是 **ELF-only**
+  （`lea rsi` + `syscall`），在 PE 下**静默输出空行**。编译成功、PE 结构合法、`file` 认得出，
+  只有真机跑一遍才看得见。已改成 PE 分支，并把门禁 101 的判据定成
+  **「PE `.text` 里 `0f 05`（syscall）出现必须为 0」** —— 这条判据就是为这一类准备的。
+- **门禁 101**：六种 io 输出的 PE 必须编得出、syscall = 0、`call [rip]` ≥ 4、两节结构正确；
+  `PE_TEXT_CAP` 超限必须具名拒绝且零二进制。
+- **实测**：`tests/selfhost/run.sh` **186 passed, 0 failed**；`tests/wingui` **9/9**；
+  语料覆盖不变（37/57，PE 支持不改 ELF 语料）。

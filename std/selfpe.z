@@ -10,9 +10,14 @@
 //! 布局（固定，便于计算）：
 //!   文件偏移 0x000 DOS 头（64B，e_lfanew=0x40）
 //!            0x040 "PE\0\0" + COFF 头(20) + 可选头(240) + 2 个节头(80) = 到 0x198
-//!            0x200 .text  原始数据（512B），RVA 0x1000
-//!            0x400 .rdata 导入表（512B），RVA 0x2000
+//!            0x200 .text  原始数据（**4096B**，RVA 0x1000）—— 代码 + 数据段（字符串）都放这里
+//!            0x1200 .rdata 导入表（512B），RVA 0x2000
 //!   镜像大小 0x3000（头 0x1000 + text 0x1000 + rdata 0x1000）
+//!
+//! **为什么 .text 从 512B 涨到 4096B（M3-288）**：接了 `io.print`/`print_int` 之后，
+//! 一个只有 3 条 `print_int` 的程序代码+数据就超过 512B —— 而超限时**旧代码只是静默返回 0**
+//! （用户看到 "no output produced" 且没有任何诊断）。.text 现在占满 RVA 0x1000..0x2000 这一页，
+//! `.rdata` 的 RVA 仍是 0x2000，所以 `PE_IAT_*` 常量与所有 `call [rip+disp]` 的算法**一个字都不用改**。
 
 import std.fs;
 
@@ -20,13 +25,15 @@ const PE_IMAGE_BASE: u64 = 0x140000000;
 const PE_TEXT_RVA: u32 = 0x1000;
 const PE_RDATA_RVA: u32 = 0x2000;
 const PE_TEXT_OFF: usize = 0x200;
-const PE_RDATA_OFF: usize = 0x400;
-const PE_HANDLERS_END: usize = 0x400;
+/// .text 的容量（= 一页；RVA 0x1000..0x2000）。代码 + 数据段都必须装进这里。
+pub const PE_TEXT_CAP: usize = 0xF00;
+const PE_RDATA_OFF: usize = 0x1200;
+const PE_HANDLERS_END: usize = 0x1200;
 /// PE 模式下 IAT[0]（ExitProcess）的 RVA —— 代码生成器用它算 `call [rip+disp]`。
 pub const PE_IAT_RVA: u32 = 0x2010; // ExitProcess
 pub const PE_IAT_GETSTD: u32 = 0x2018; // GetStdHandle
 pub const PE_IAT_WRITEFILE: u32 = 0x2020; // WriteFile
-const PE_TOTAL: usize = 0x600;
+const PE_TOTAL: usize = 0x1400;
 
 fn pe_put16(buf: *mut u8, off: usize, v: u16) -> void {
     *(buf + off) = (v & 0xFF) as u8;
@@ -57,8 +64,8 @@ fn pe_put_bytes(buf: *mut u8, off: usize, s: str) -> usize {
 /// 把**已有代码**包成 PE32+ 可执行文件（代码放在 .text，从 RVA 0x1000 起；≤512 字节）。
 /// 调用者负责在代码末尾放出 `mov ecx,eax; call [rip+IAT]; int3` 的退出序列。
 pub fn wrap_pe_code(out_path: str, code: *mut u8, clen: usize, entry_off: usize) -> usize {
-    if (clen == 0 or clen > 0x200) {
-        return 0;
+    if (clen == 0 or clen > PE_TEXT_CAP) {
+        return 0; // 调用方必须先按 PE_TEXT_CAP 判超限并**具名**拒绝（见 selfexpr 的 PE 分支）
     }
     var buf_raw = @alloc(PE_TOTAL + 16) catch |e| {
         return 0;
@@ -139,7 +146,7 @@ fn pe_write_headers(buf: *mut u8) -> void {
     let oh: usize = 0x58;
     pe_put16(buf, oh + 0, 0x20B); // Magic = PE32+
     * (buf + oh + 2) = 1; // MajorLinkerVersion
-    pe_put32(buf, oh + 4, 0x200); // SizeOfCode
+    pe_put32(buf, oh + 4, 0x1000); // SizeOfCode
     pe_put32(buf, oh + 8, 0x200); // SizeOfInitializedData
     pe_put32(buf, oh + 16, PE_TEXT_RVA); // AddressOfEntryPoint
     pe_put32(buf, oh + 20, PE_TEXT_RVA); // BaseOfCode
@@ -166,9 +173,9 @@ fn pe_write_headers(buf: *mut u8) -> void {
     let sh: usize = 0x148;
     // .text
     var dummy1 = pe_put_bytes(buf, sh, ".text");
-    pe_put32(buf, sh + 8, 0x20); // VirtualSize
+    pe_put32(buf, sh + 8, 0x1000); // VirtualSize
     pe_put32(buf, sh + 12, PE_TEXT_RVA); // VirtualAddress
-    pe_put32(buf, sh + 16, 0x200); // SizeOfRawData
+    pe_put32(buf, sh + 16, 0x1000); // SizeOfRawData
     pe_put32(buf, sh + 20, PE_TEXT_OFF as u32); // PointerToRawData
     pe_put32(buf, sh + 36, 0x60000020); // CODE|EXECUTE|READ
     // .rdata

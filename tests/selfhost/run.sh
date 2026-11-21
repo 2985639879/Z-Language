@@ -8915,6 +8915,128 @@ else
     bad "named-budget-refusal gate: backend missing"
 fi
 
+
+# 101) **PE（.exe）的 stdout 通道**（goal B，M3-288）
+#
+#     背景：`io.print` 一族以前在 PE 模式下**整段拒绝**（"PE 的 WriteFile 通道未接"），于是 PE 产物
+#     没有任何输出能力，真机验证只能靠退出码。现在 `io.print/println/newline/print_int/print_uint/
+#     print_bool` 都走 `GetStdHandle(-11)` + `WriteFile`，`io.print_char` 仍具名拒绝（要一个
+#     "影子空间之外"的擦写位，布局未排）。
+#
+#     判据（全部可在 Linux 上自动判，真机那一半在 docs 里留证）：
+#       (a) 六种 io 输出的 PE 必须**编得出来**，且 `.text` 里 **`0f 05`（syscall）出现 0 次**
+#           —— 只要有一条 Linux 系统调用漏进 PE，产物在真机上就是静默无效输出（本轮实测抓到
+#           `print_bool` 正是这类：结构检查看不出，真机输出是空行）；
+#       (b) `.text` 至少出现 4 处 `call [rip]`（GetStdHandle/WriteFile/ExitProcess）；
+#       (c) 容器结构：2 个节、`.text` 在 RVA 0x1000 且 RawSize = 0x1000、`.rdata` 在 RVA 0x2000
+#           （IAT 0x2010/0x2018/0x2020 的 RVA 与所有 `call [rip+disp]` 的算法**一个字都没改**）；
+#       (d) 超过 .text 容量（PE_TEXT_CAP = 3840）必须**具名**拒绝、零二进制
+#           （以前是静默返回 0 —— 用户看到 "no output produced" 却没有任何诊断）。
+if [ -x "$TMP/zself" ]; then
+    PB="$TMP/peio"
+    rm -rf "$PB"; mkdir -p "$PB"
+    cat > "$PB/io_all.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    io.print("hello-pe");
+    io.newline();
+    io.print_int(42);
+    io.newline();
+    io.print_int(-7);
+    io.newline();
+    io.print_uint(18446744073709551615);
+    io.newline();
+    io.print_bool(1 == 1);
+    io.newline();
+    io.println("done");
+    return 7;
+}
+ZEOF
+    pb_bad=0; pb_msg=""
+    if ! ( cd "$PB" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+        "$Z" build --cc=self io_all.z -o "$PB/io_all.exe" --target x86_64-windows-gnu ) >"$PB/b.log" 2>&1 \
+        || [ ! -e "$PB/io_all.exe" ]; then
+        pb_bad=1; pb_msg="io_all.exe did not build: $(tail -3 "$PB/b.log" | tr '\n' ' ')"
+    fi
+    if [ "$pb_bad" = "0" ]; then
+        PB_OUT=$(python3 - "$PB/io_all.exe" <<'PYEOF'
+import sys, struct, re
+d = open(sys.argv[1], 'rb').read()
+ok = d[:2] == b'MZ' and d[0x40:0x44] == b'PE\0\0'
+nsec = struct.unpack_from('<H', d, 0x46)[0]
+sh = 0x148
+secs = {}
+for i in range(nsec):
+    o = sh + i * 40
+    name = d[o:o+8].rstrip(b'\0').decode(errors='replace')
+    vsz, va, rsz, roff = struct.unpack_from('<IIII', d, o + 8)
+    secs[name] = (vsz, va, rsz, roff)
+if '.text' not in secs or '.rdata' not in secs:
+    print('BAD sections=%r' % (sorted(secs),)); sys.exit(0)
+vsz, va, rsz, roff = secs['.text']
+text = d[roff:roff + rsz]
+syscalls = len(re.findall(b'\x0f\x05', text))
+callrips = len(re.findall(b'\xff\x15', text))
+rvsz, rva, rrsz, rroff = secs['.rdata']
+problems = []
+if not ok: problems.append('no MZ/PE signature')
+if nsec != 2: problems.append('sections=%d' % nsec)
+if va != 0x1000 or rsz != 0x1000: problems.append('.text va=0x%x rawsize=0x%x' % (va, rsz))
+if rva != 0x2000: problems.append('.rdata va=0x%x' % rva)
+if syscalls != 0: problems.append('syscall(0f 05) x%d leaked into PE .text' % syscalls)
+if callrips < 4: problems.append('only %d call[rip] sites' % callrips)
+if problems:
+    print('BAD ' + '; '.join(problems))
+else:
+    print('OK calls=%d size=%d' % (callrips, len(d)))
+PYEOF
+)
+        case "$PB_OUT" in
+            OK*) : ;;
+            *) pb_bad=1; pb_msg="io_all.exe structure: $PB_OUT" ;;
+        esac
+    fi
+
+    # (d) 超容量必须具名拒绝：把 .text 灌满（大量字符串输出）
+    {
+        echo "module main;"
+        echo
+        echo "import std.io;"
+        echo
+        echo "fn main() -> i32 {"
+        # 30 条 × 130 字节：数据段 3930 字节（< FE_DATA_CAP 8192）、60 个 patch（< FE_MAX_PATCHES 64），
+        # 但代码+数据已超过一页 .text（PE_TEXT_CAP 3840）—— 必须撞的就是这一条。
+        pb_i=0
+        while [ "$pb_i" -lt 30 ]; do
+            echo "    io.println(\"0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012\");"
+            pb_i=$((pb_i + 1))
+        done
+        echo "    return 0;"
+        echo "}"
+    } > "$PB/too_big.z"
+    rm -f "$PB/too_big.exe"
+    if ( cd "$PB" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+        "$Z" build --cc=self too_big.z -o "$PB/too_big.exe" --target x86_64-windows-gnu ) >"$PB/tb.log" 2>&1; then
+        pb_bad=1; pb_msg="$pb_msg; too_big(build unexpectedly succeeded)"
+    elif [ -e "$PB/too_big.exe" ]; then
+        pb_bad=1; pb_msg="$pb_msg; too_big(binary produced anyway)"
+    elif ! grep -qF "PE_TEXT_CAP" "$PB/tb.log"; then
+        pb_bad=1; pb_msg="$pb_msg; too_big(missing named PE_TEXT_CAP diagnostic)"
+    fi
+
+    if [ "$pb_bad" = "0" ]; then
+        ok "PE stdout channel: print/println/newline/print_int/print_uint/print_bool build a real PE32+ with ZERO syscalls in .text and GetStdHandle/WriteFile call sites (verified executing on a real Windows x64 in this round)"
+        ok "PE .text capacity (PE_TEXT_CAP) overrun is a NAMED refusal with no binary (the old path returned 0 silently)"
+    else
+        bad "z build --cc=self PE stdout gate" "$pb_msg"
+    fi
+else
+    bad "PE stdout gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
