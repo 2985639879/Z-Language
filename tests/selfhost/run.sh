@@ -8428,6 +8428,224 @@ else
     bad "match-as-value gate: backend missing"
 fi
 
+
+# 98) **错误载荷的宽度**（M3-288）：`u64`/`i64`/`usize` 载荷必须**完整 64 位**通过错误通道。
+#
+#     判据：
+#       (a) 正向：`error_payload.z`（语料里的 `retry_after: u64`）与参考逐字节一致；本块另加
+#           一条**更狠**的探针 —— 载荷值 `0x1_0000_0001 = 4294967297` 必须原样打印出来
+#           （截断成 1 就是静默错值：那正是"载荷塞进 rdx 高 32 位"会犯的错），
+#           同时校验负的 i32 载荷仍按符号扩展、`try` 一跳传播不丢载荷。
+#       (b) 反向：`str` / 结构体 / `f64` 载荷必须**具名 E0901 且不产二进制**
+#           （它们需要可写暂存区，本后端暂无 —— 见 docs/selfexpr-error-payload.md）。
+if [ -x "$TMP/zself" ]; then
+    WP="$TMP/widepayload"
+    rm -rf "$WP"; mkdir -p "$WP"
+    wp_bad=0; wp_msg=""
+    wp_same() { # $1 = 名字 $2 = 源文件名
+        rm -f "$WP/$1.rbin" "$WP/$1.sbin"
+        if ! ( cd "$WP" && "$Z" build "$2" -o "$WP/$1.rbin" ) >"$WP/$1.rlog" 2>&1; then
+            wp_bad=1; wp_msg="$wp_msg; $1(reference build failed)"; return
+        fi
+        if ! ( cd "$WP" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self "$2" -o "$WP/$1.sbin" ) >"$WP/$1.slog" 2>&1; then
+            wp_bad=1
+            wp_msg="$wp_msg; $1(--cc=self refused: $(grep -m1 -E 'error\[|selfexpr' "$WP/$1.slog"))"
+            return
+        fi
+        chmod +x "$WP/$1.rbin" "$WP/$1.sbin" 2>/dev/null || true
+        ( "$WP/$1.rbin" >"$WP/$1.r.out" 2>&1 ); wp_rr=$?
+        ( "$WP/$1.sbin" >"$WP/$1.s.out" 2>&1 ); wp_sr=$?
+        if [ "$wp_rr" != "$wp_sr" ]; then
+            wp_bad=1; wp_msg="$wp_msg; $1(exit $wp_rr vs $wp_sr)"; return
+        fi
+        if ! cmp -s "$WP/$1.r.out" "$WP/$1.s.out"; then
+            wp_bad=1
+            wp_msg="$wp_msg; $1(stdout differs: ref=[$(tr '\n' ' ' <"$WP/$1.r.out" | head -c 120)] cc=[$(tr '\n' ' ' <"$WP/$1.s.out" | head -c 120)])"
+            return
+        fi
+    }
+    wp_refuse() { # $1 = 名字 $2 = 源文件名 $3 = 诊断里必须出现的片段
+        rm -f "$WP/$1.sbin"
+        if ( cd "$WP" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self "$2" -o "$WP/$1.sbin" ) >"$WP/$1.nlog" 2>&1; then
+            wp_bad=1; wp_msg="$wp_msg; $1(build unexpectedly succeeded)"; return
+        fi
+        if [ -e "$WP/$1.sbin" ]; then
+            wp_bad=1; wp_msg="$wp_msg; $1(binary produced anyway)"; return
+        fi
+        if ! grep -qF "$3" "$WP/$1.nlog"; then
+            wp_bad=1; wp_msg="$wp_msg; $1(missing named diagnostic '$3')"; return
+        fi
+    }
+
+    # (a1) 语料里的 u64 载荷用例
+    cp "$ROOT/tests/cases/error_payload.z" "$WP/a1_corpus.z"
+    wp_same a1_corpus a1_corpus.z
+
+    # (a2) 载荷 > 2^32 必须原样回来（+ 负 i32 载荷按符号扩展 + try 一跳传播）
+    cat > "$WP/a2_wide.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+error Big {
+    huge: u64
+    small: i32
+    none
+}
+
+fn throw_it(k: i32) -> Big!i32 {
+    if (k == 1) {
+        return error.huge(4294967297);
+    }
+    if (k == 2) {
+        return error.small(-7);
+    }
+    if (k == 3) {
+        return error.none;
+    }
+    return 5;
+}
+
+fn via(k: i32) -> Big!i32 {
+    return try throw_it(k);
+}
+
+fn huge_val(k: i32) -> u64 {
+    let v = via(k) catch |err| {
+        return match err {
+            .huge(x) => {
+                x
+            }
+            .small(y) => {
+                0
+            }
+            .none => {
+                0
+            }
+        };
+    };
+    return v as u64;
+}
+
+fn small_val(k: i32) -> i32 {
+    let v = via(k) catch |err| {
+        return match err {
+            .huge(x) => {
+                1
+            }
+            .small(y) => {
+                y
+            }
+            .none => {
+                0
+            }
+        };
+    };
+    return v;
+}
+
+fn main() -> !void {
+    io.print_int(huge_val(1) as i64);
+    io.newline();
+    io.print_int(huge_val(9) as i64);
+    io.newline();
+    io.print_int(small_val(2) as i64);
+    io.newline();
+    io.print_int(small_val(9) as i64);
+    io.newline();
+}
+ZEOF
+    wp_same a2_wide a2_wide.z
+
+    # (b1) `str` 载荷：需要可写暂存区 → 具名拒绝
+    cat > "$WP/b1_str.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+error E {
+    msg: str
+}
+
+fn f() -> E!i32 {
+    return error.msg("boom");
+}
+
+fn main() -> !void {
+    let v = f() catch |e| {
+        return;
+    };
+    io.print_int(v as i64);
+    io.newline();
+}
+ZEOF
+    wp_refuse b1_str b1_str.z "只支持标量载荷"
+
+    # (b2) 结构体载荷：同上
+    cat > "$WP/b2_struct.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Code {
+    a: i32,
+    b: i32,
+}
+
+error E {
+    bad: Code
+}
+
+fn f() -> E!i32 {
+    return 1;
+}
+
+fn main() -> !void {
+    let v = f() catch |e| {
+        return;
+    };
+    io.print_int(v as i64);
+    io.newline();
+}
+ZEOF
+    wp_refuse b2_struct b2_struct.z "只支持标量载荷"
+
+    # (b3) `f64` 载荷：浮点整体未做 → 具名拒绝
+    cat > "$WP/b3_f64.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+error E {
+    ratio: f64
+}
+
+fn f() -> E!i32 {
+    return 1;
+}
+
+fn main() -> !void {
+    let v = f() catch |e| {
+        return;
+    };
+    io.print_int(v as i64);
+    io.newline();
+}
+ZEOF
+    wp_refuse b3_f64 b3_f64.z "只支持标量载荷"
+
+    if [ "$wp_bad" = "0" ]; then
+        ok "wide error payloads: u64 survives the error channel intact (4294967297 round-trips, not truncated to 1), negative i32 payloads still sign-extend, try propagation keeps the payload - all byte-identical to the reference"
+        ok "wide-payload surface refusals are explicit E0901 with no binary (str / struct / f64 payloads need a writable scratch area this backend does not have yet)"
+    else
+        bad "z build --cc=self wide-error-payload gate" "$wp_msg"
+    fi
+else
+    bad "wide-error-payload gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

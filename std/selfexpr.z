@@ -3743,7 +3743,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_K_AB + FE_MAX_CONSTS or FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SW !=
         FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR or FE_CTX_ETO != FE_CTX_OVF_SITES + FE_MAX_OVF or
         FE_CTX_ETL != FE_CTX_ETO + FE_MAX_SYMS or FE_CTX_FN_W != FE_CTX_ETL + FE_MAX_SYMS or
-        FE_CTX_SIZE != FE_CTX_FN_W + FE_MAX_FNS) {
+        FE_CTX_E_PW != FE_CTX_FN_W + FE_MAX_FNS or FE_CTX_SIZE != FE_CTX_E_PW + FE_MAX_ERRORS) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -3773,8 +3773,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_K_AB != FE_CTX_K_V + FE_MAX_CONSTS or FE_CTX_K_AL != FE_CTX_K_AB + FE_MAX_CONSTS or
         FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SW != FE_CTX_K_ELEM + FE_MAX_CONSTS *
         CT_MAX_ARR or FE_CTX_ETO != FE_CTX_OVF_SITES + FE_MAX_OVF or FE_CTX_ETL != FE_CTX_ETO +
-        FE_MAX_SYMS or FE_CTX_FN_W != FE_CTX_ETL + FE_MAX_SYMS or FE_CTX_SIZE != FE_CTX_FN_W +
-        FE_MAX_FNS) {
+        FE_MAX_SYMS or FE_CTX_FN_W != FE_CTX_ETL + FE_MAX_SYMS or FE_CTX_E_PW != FE_CTX_FN_W +
+        FE_MAX_FNS or FE_CTX_SIZE != FE_CTX_E_PW + FE_MAX_ERRORS) {
         @free(data_raw, 8192);
         @free(code_raw, 65536);
         return 0;
@@ -5776,7 +5776,12 @@ const FE_CTX_ETL: usize = 1326;
 /// 为什么需要：调用点拿到的是 rax 里的一个 64 位值，**不知道被调方声明的是 i32 还是 i64**，
 /// 于是 `f() + 1`（f 返回 i32）中间表达式的窄型溢出检查不到。这张表补上这一格。
 const FE_CTX_FN_W: usize = 1358;
-const FE_CTX_SIZE: usize = 1374;
+/// `[FE_MAX_ERRORS]` 每个错误变体的**载荷种类**（0 = 无载荷，1 = ≤32 位，2 = 64 位）。
+/// 为什么要这张表：`FE_CTX_E_PM` 只有"有/无载荷"一位，分不出宽度；而宽度同时决定
+/// ① 抛点把载荷放 `rdx` 高 32 位还是 `r11`，② `match` arm 绑定按 i32 还是 64 位做运算。
+/// 放在定宽表区最右端（`FN_W` 之后）：只改 FE_CTX_SIZE 与一条断言，不用平移其它表。
+const FE_CTX_E_PW: usize = 1374;
+const FE_CTX_SIZE: usize = 1382;
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
 const FE_MAX_DEFERS: usize = 4;
 /// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
@@ -6063,8 +6068,16 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [1374]usize {
-    return [1374]usize{
+fn fe_ctx_zero() -> [1382]usize {
+    return [1382]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -7532,16 +7545,33 @@ fn fe_ident_is(src: str, off: usize, len: usize, name: str) -> bool {
 /// `i64`/`u64`/`usize`/结构体/枚举/切片/`str`/元组一律显式拒绝 —— 猜宽度就会静默生成错码
 /// （与 `write_str([]i32)` 的判据同源：只对宽度确定安全的形态开放）。
 fn fe_err_payload_ok(src: str, off: usize, len: usize) -> bool {
+    return fe_err_payload_kind(src, off, len) != 0;
+}
+
+/// 错误载荷的**种类**（决定抛点放到哪个通道、绑定按多宽算）：
+///   0 = 本后端不支持（结构体 / 定长数组 / `str` / 切片 / 未知名字）
+///   1 = 窄：≤32 位标量（i8/u8/i16/u16/i32/u32/bool）→ `rdx = (载荷 << 32) | tag`
+///   2 = 宽：64 位标量（u64/i64/usize）→ 载荷完整放 **r11**，`rdx` 只带 tag
+/// 为什么必须区分：窄载荷只剩 32 位可用（低 32 位是 tag，且靠 `test edx,edx` 判成功）；
+/// 64 位载荷塞不进去，截断会**静默算错值**（`0x1_0000_0001` 变成 1）—— 铁律禁止。
+fn fe_err_payload_kind(src: str, off: usize, len: usize) -> usize {
     if (fe_ident_is(src, off, len, "i32") or fe_ident_is(src, off, len, "u32")) {
-        return true;
+        return 1;
     }
     if (fe_ident_is(src, off, len, "i16") or fe_ident_is(src, off, len, "u16")) {
-        return true;
+        return 1;
     }
     if (fe_ident_is(src, off, len, "i8") or fe_ident_is(src, off, len, "u8")) {
-        return true;
+        return 1;
     }
-    return fe_ident_is(src, off, len, "bool");
+    if (fe_ident_is(src, off, len, "bool")) {
+        return 1;
+    }
+    if (fe_ident_is(src, off, len, "u64") or fe_ident_is(src, off, len, "i64") or fe_ident_is(
+        src, off, len, "usize")) {
+        return 2;
+    }
+    return 0;
 }
 
 /// 预扫描顶层 `error NAME { v1, v2 }`：登记变体名与 tag（按出现顺序 1,2,3…，同名复用）。
@@ -7634,7 +7664,8 @@ fn fe_ctx_scan_errors(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool
                     *err = true;
                     return;
                 }
-                if (not fe_err_payload_ok(src, pto, *pos - pto)) {
+                let pk0 = fe_err_payload_kind(src, pto, *pos - pto);
+                if (pk0 == 0) {
                     // 载荷宽度是不可绕过的 ABI 事实：错误通道是 `rdx = (载荷 << 32) | tag`，
                     // 载荷只占**高 32 位**（低 32 位是 tag，且要靠 `test edx,edx` 判成功）。
                     // 64 位载荷（u64/i64/usize）、结构体、定长数组与 `str`（16 字节视图）
@@ -7642,12 +7673,13 @@ fn fe_ctx_scan_errors(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool
                     // 点名拒绝（以前这里只打一句通用 "bad expression"，分桶工具看不出
                     // tests/cases 里 4 个 match/载荷用例其实卡在同一条 ABI 事实上）。
                     fe_diag("selfexpr", "error[E0901]: 错误载荷的类型 `", src, pto, *pos - pto,
-                        "`：错误通道是 `rdx = (载荷 << 32) | tag`，载荷只有**高 32 位**可用（只接受 i8/u8/i16/u16/i32/u32/bool）。64 位载荷（u64/i64/usize）、结构体、定长数组与 `str` 载荷要求把错误通道扩成第三个值通道 —— 那是另一套错误 ABI，本切片显式不做");
+                        "`：--cc=self 只支持标量载荷 —— ≤32 位（i8/u8/i16/u16/i32/u32/bool）走 `rdx = (载荷 << 32) | tag`，64 位（u64/i64/usize）走 `r11`；结构体 / 定长数组 / `str` 载荷需要可写暂存区（本后端暂无），显式不做");
                     * err = true; // 载荷类型不受支持（如 i64 / 结构体 / 切片）
                     return;
                 }
                 let bitv: usize = 1;
                 * (ctx + FE_CTX_E_PM) = *(ctx + FE_CTX_E_PM) |(bitv << etg);
+                * (ctx + FE_CTX_E_PW + etg) = pk0;
                 // 多元组/数组载荷 `bad: (i32, i32)` / `bad: [2]i32`：上面按"类型名"扫描时
                 // 第一个字符不是标识符 → 已被 fe_err_payload_ok 前的检查拒绝。
                 ce_skip_ws(src, pos);
@@ -12239,24 +12271,44 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     *pos += 1;
                 }
                 if (has_pl) {
-                    *(code + c) = 0x89; // mov ecx,eax（载荷 → ecx）
-                    * (code + (c + 1)) = 0xc1;
-                    c += 2;
-                    * (code + c) = 0xba; // mov edx,tag（32 位写 → rdx 高 32 位清零）
-                    put32le(code, c + 1, etag as u32);
-                    c += 5;
-                    * (code + c) = 0x48; // shl rcx,32（载荷 → 高 32 位）
-                    * (code + (c + 1)) = 0xc1;
-                    * (code + (c + 2)) = 0xe1;
-                    * (code + (c + 3)) = 32;
-                    c += 4;
-                    * (code + c) = 0x48; // or rdx,rcx → rdx = (载荷 << 32) | tag
-                    * (code + (c + 1)) = 0x09;
-                    * (code + (c + 2)) = 0xca;
-                    c += 3;
-                    * (code + c) = 0x31; // xor eax,eax（错误路径没有值）
-                    * (code + (c + 1)) = 0xc0;
-                    c += 2;
+                    // **宽载荷（64 位）**塞不进 `rdx = (载荷 << 32) | tag`（低 32 位是 tag），
+                    // 截断就是静默错值。宽载荷完整放 `r11`、`rdx` 只带 tag；窄载荷在下面
+                    // **镜像**成同一形态，所以接错方只有一种读法（`mov rax,r11`）。
+                    if (*(ctx + FE_CTX_E_PW + etag) == 2) {
+                        *(code + c) = 0x49; // mov r11,rax（完整 64 位载荷）
+                        * (code + (c + 1)) = 0x89;
+                        * (code + (c + 2)) = 0xc3;
+                        c += 3;
+                        * (code + c) = 0xba; // mov edx,tag
+                        put32le(code, c + 1, etag as u32);
+                        c += 5;
+                        * (code + c) = 0x31; // xor eax,eax（错误路径没有值）
+                        * (code + (c + 1)) = 0xc0;
+                        c += 2;
+                    } else {
+                        *(code + c) = 0x89; // mov ecx,eax（载荷 → ecx）
+                        * (code + (c + 1)) = 0xc1;
+                        c += 2;
+                        * (code + c) = 0x4c; // movsxd r11,ecx（窄载荷的 64 位镜像，语义与旧的
+                        * (code + (c + 1)) = 0x63; //   `shr rax,32; movsxd rax,eax` 相同：按 i32 符号扩展）
+                        * (code + (c + 2)) = 0xd9;
+                        c += 3;
+                        * (code + c) = 0xba; // mov edx,tag（32 位写 → rdx 高 32 位清零）
+                        put32le(code, c + 1, etag as u32);
+                        c += 5;
+                        * (code + c) = 0x48; // shl rcx,32（载荷 → 高 32 位）
+                        * (code + (c + 1)) = 0xc1;
+                        * (code + (c + 2)) = 0xe1;
+                        * (code + (c + 3)) = 32;
+                        c += 4;
+                        * (code + c) = 0x48; // or rdx,rcx → rdx = (载荷 << 32) | tag
+                        * (code + (c + 1)) = 0x09;
+                        * (code + (c + 2)) = 0xca;
+                        c += 3;
+                        * (code + c) = 0x31; // xor eax,eax（错误路径没有值）
+                        * (code + (c + 1)) = 0xc0;
+                        c += 2;
+                    }
                 } else {
                     *(code + c) = 0x31; // xor eax,eax
                     * (code + (c + 1)) = 0xc0;
@@ -12370,6 +12422,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     if (re_q >= @len(src) or src[re_q] == 59 or src[re_q] == 125) {
                         let re_b = *(ctx + FE_CTX_VBASE + re_sym);
                         c = cg_ld_q_cx(code, c, re_b + 1); // mov rcx,[rbp-payload 槽]
+                        * (code + c) = 0x49; // mov r11,rcx（载荷镜像：接错方统一从 r11 取；
+                        * (code + (c + 1)) = 0x89; //   槽里已是 64 位形态，窄的也按 i32 扩展过）
+                        * (code + (c + 2)) = 0xcb;
+                        c += 3;
                         * (code + c) = 0x48; // shl rcx,32（载荷 → 高 32 位）
                         * (code + (c + 1)) = 0xc1;
                         * (code + (c + 2)) = 0xe1;
@@ -13216,7 +13272,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         // **枚举载荷的声明宽度就是 i32**（打包字低 32 位，按 i32 符号扩展 ——
                         // 见形参入槽那段的 `movsxd rax,eax`）。登记它，`match .number(n) => a + n`
                         // 里的溢出才能按 32 位检查（此前这类绑定没有宽度，溢出静默绕回）。
-                        * (ctx + FE_CTX_SW + *ns) = 65;
+                        // 绑定宽度跟着**变体的载荷种类**走：窄载荷 i32（65 = 有宽度、位宽 32）、
+                        // 宽载荷 64。登记错就会让 `ms > 0` 这类比较按 32 位做（静默算错）。
+                        if (err_subj and *(ctx + FE_CTX_E_PW + arm_tag) == 2) {
+                            *(ctx + FE_CTX_SW + *ns) = 64;
+                        } else {
+                            *(ctx + FE_CTX_SW + *ns) = 65;
+                        }
                         * ns += 1;
                         c = cg_ld_q(code, c, tslot + 1); // mov rax,[rbp-payload 临时槽]
                         c = cg_st_q(code, c, pslot9); // mov [rbp-绑定槽],rax
@@ -16086,11 +16148,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         c += 5;
                         * (code + (jerrs5 + 1)) = ((c as i64) - ((jerrs5 + 2) as i64)) as u8;
                         c = cg_st_tag(code, c, eslot5); // 低 32 位 = tag（整字存干净的 64 位 tag）
-                        * (code + c) = 0x48; // mov rax,rdx
-                        * (code + (c + 1)) = 0x89;
-                        * (code + (c + 2)) = 0xd0;
+                        * (code + c) = 0x4c; // mov rax,r11（载荷统一从 r11 取：窄载荷在抛点已按
+                        * (code + (c + 1)) = 0x89; //   i32 符号扩展镜像过去，宽载荷是完整 64 位）
+                        * (code + (c + 2)) = 0xd8;
                         c += 3;
-                        * (code + c) = 0x48; // shr rax,32（载荷在高 32 位）
                         * (code + (c + 1)) = 0xc1;
                         * (code + (c + 2)) = 0xe8;
                         * (code + (c + 3)) = 32;
@@ -16180,11 +16241,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (code + (jerre5 + 1)) = ((c as i64) - ((jerre5 + 2) as i64)) as u8;
                         // 错误路径：绑定 e = 错误值（tag 槽 + payload 槽）
                         c = cg_st_tag(code, c, cel5 + 2); // 低 32 位 = tag（整字存干净的 64 位 tag）
-                        * (code + c) = 0x48; // mov rax,rdx
+                        * (code + c) = 0x4c; // mov rax,r11（载荷统一从 r11 取）
                         * (code + (c + 1)) = 0x89;
-                        * (code + (c + 2)) = 0xd0;
+                        * (code + (c + 2)) = 0xd8;
                         c += 3;
-                        * (code + c) = 0x48; // shr rax,32（载荷）
                         * (code + (c + 1)) = 0xc1;
                         * (code + (c + 2)) = 0xe8;
                         * (code + (c + 3)) = 32;
@@ -16275,18 +16335,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     // 完全相同，只在 handler 内可见）。tag 取 edx 低 32 位；payload 取错误通道
                     // rdx 的高 32 位（见 FE_VK_ERRV / FE_CTX_E_PM 处注释）。
                     c = cg_st_tag(code, c, cslot5 + 1); // 低 32 位 = tag（整字存干净的 64 位 tag）
-                    * (code + c) = 0x48; // mov rax,rdx
-                    * (code + (c + 1)) = 0x89;
-                    * (code + (c + 2)) = 0xd0;
-                    c += 3;
-                    * (code + c) = 0x48; // shr rax,32（载荷在高 32 位）
-                    * (code + (c + 1)) = 0xc1;
-                    * (code + (c + 2)) = 0xe8;
-                    * (code + (c + 3)) = 32;
-                    c += 4;
-                    * (code + c) = 0x48; // movsxd rax,eax（错误载荷是 i32：按符号扩展）
-                    * (code + (c + 1)) = 0x63;
-                    * (code + (c + 2)) = 0xc0;
+                    * (code + c) = 0x4c; // mov rax,r11（载荷统一从 r11 取：窄载荷在抛点已按
+                    * (code + (c + 1)) = 0x89; //   i32 符号扩展镜像过去，宽载荷是完整 64 位 ——
+                    * (code + (c + 2)) = 0xd8; //   这里**不能**再做 movsxd，否则宽载荷低位会被截断）
                     c += 3;
                     c = cg_st_q(code, c, cslot5 + 2); // mov [rbp-payload 槽],rax
                     let ns_save5 = *ns;
@@ -16557,18 +16608,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * (code + (jerr9 + 1)) = ((c as i64) - ((jerr9 + 2) as i64)) as u8;
                     // 错误路径：绑定 e = 错误值（tag 槽 + payload 槽，同 `let … catch` 形态）
                     c = cg_st_tag(code, c, csl9 + 1); // 低 32 位 = tag（整字存干净的 64 位 tag）
-                    * (code + c) = 0x48; // mov rax,rdx
-                    * (code + (c + 1)) = 0x89;
-                    * (code + (c + 2)) = 0xd0;
-                    c += 3;
-                    * (code + c) = 0x48; // shr rax,32（载荷在高 32 位）
-                    * (code + (c + 1)) = 0xc1;
-                    * (code + (c + 2)) = 0xe8;
-                    * (code + (c + 3)) = 32;
-                    c += 4;
-                    * (code + c) = 0x48; // movsxd rax,eax（错误载荷是 i32：按符号扩展）
-                    * (code + (c + 1)) = 0x63;
-                    * (code + (c + 2)) = 0xc0;
+                    * (code + c) = 0x4c; // mov rax,r11（载荷统一从 r11 取：窄载荷在抛点已按
+                    * (code + (c + 1)) = 0x89; //   i32 符号扩展镜像过去，宽载荷是完整 64 位 ——
+                    * (code + (c + 2)) = 0xd8; //   这里**不能**再做 movsxd，否则宽载荷低位会被截断）
                     c += 3;
                     c = cg_st_q(code, c, csl9 + 2); // mov [rbp-payload 槽],rax
                     let ns_s9 = *ns;
