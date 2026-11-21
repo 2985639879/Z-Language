@@ -7642,8 +7642,64 @@ fn fe_agg_payload(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
     kind: usize, arg: usize) -> usize {
     var c = c0;
     var seen: usize = 0; // 已赋值的字（bitmask），用于查缺字段
+    // **两个字先落临时槽，全部求值完成后再搬进 r11/r10**：
+    // 字段/元素表达式里可以出现任意调用（`io.*` 用 r11 停句柄、`div r10`；`text.*` 用 r11 累加），
+    // 那些调用会**踩掉**先放好的字 —— 直接放进寄存器是静默错值（实测：`Code{kind:7,
+    // detail:clob()+9}` 参考 83、本后端 23；逆序字段退化成踩 word1）。
+    // kind 3（str）在同一函数里就是这么做的：先物化到槽，最后才 mov r11/r10。
+    let wsl = cg_slot_take(ctx, 2);
+    if (wsl == usize_max()) {
+        *err = true; // cg_slot_take 内部已具名（FE_MAX_SLOTS）
+        return c;
+    }
+    // ── 变量形态（两种 kind 共用）：`let c: Code = …; return error.bad(c);` ────────────
+    // 聚合值的两个字就在它的连续槽 `VBASE` / `VBASE+1` 里，直接搬到 r11/r10。
+    // 判据：这里是一个**标识符**，且它**后面不是 `{`**（否则是字面量 `S { … }`）。
+    let vo0 = *pos;
+    let ve0 = sx_scan_ident(src, vo0);
+    if (ve0 > vo0) {
+        var pv0 = ve0;
+        while (pv0 < @len(src) and (src[pv0] == 32 or src[pv0] == 9 or is_line_end(src[pv0]))) {
+            pv0 += 1;
+        }
+        if (pv0 >= @len(src) or src[pv0] != 123) {
+            let sym0 = fe_sym_find(so, sl, *ns, src, vo0, ve0 - vo0);
+            if (sym0 == usize_max()) {
+                fe_diag("selfexpr", "error[E0901]: 错误载荷的值 `", src, vo0, ve0 - vo0,
+                    "` 是未声明的符号（参考实现 E0201）");
+                * err = true;
+                return c;
+            }
+            let vk0 = *(ctx + FE_CTX_VKIND + sym0);
+            let arr0 = *(ctx + FE_CTX_ARR + sym0);
+            let ok0 = if (kind == 4) {
+                vk0 == arg and arr0 == 0 // 结构体变量：池下标要对得上
+            } else {
+                vk0 == usize_max() and arr0 == arg // 标量数组变量：元素个数要对得上
+            };
+            if (not ok0) {
+                fe_diag("selfexpr", "error[E0901]: 错误载荷的值 `", src, vo0, ve0 - vo0,
+                    "` 是聚合变量，但形状与变体声明的载荷不一致（结构体要看池下标、数组要看元素个数）；另外**嵌套**结构体/结构体数组的载荷本后端也不支持");
+                * err = true;
+                return c;
+            }
+            let vb0 = *(ctx + FE_CTX_VBASE + sym0);
+            c = cg_ld_q(code, c, vb0); // mov rax,[rbp-word0 槽]
+            * (code + c) = 0x49; // mov r11,rax
+            * (code + (c + 1)) = 0x89;
+            * (code + (c + 2)) = 0xc3;
+            c += 3;
+            c = cg_ld_q(code, c, vb0 + 1); // mov rax,[rbp-word1 槽]
+            * (code + c) = 0x49; // mov r10,rax
+            * (code + (c + 1)) = 0x89;
+            * (code + (c + 2)) = 0xc2;
+            c += 3;
+            * pos = ve0;
+            return c;
+        }
+    }
     if (kind == 4) {
-        // `S { f0: e0, f1: e1 }`
+        // 字面量形态 `S { f0: e0, f1: e1 }`
         let so0 = *pos;
         * pos = sx_scan_ident(src, *pos);
         if (*pos == so0) {
@@ -7694,17 +7750,7 @@ fn fe_agg_payload(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             if (*err) {
                 return c;
             }
-            if (fi0 == 0) {
-                *(code + c) = 0x49; // mov r11,rax（word0）
-                * (code + (c + 1)) = 0x89;
-                * (code + (c + 2)) = 0xc3;
-                c += 3;
-            } else {
-                *(code + c) = 0x49; // mov r10,rax（word1）
-                * (code + (c + 1)) = 0x89;
-                * (code + (c + 2)) = 0xc2;
-                c += 3;
-            }
+            c = cg_st_q(code, c, wsl + fi0); // word{fi0} → 临时槽（此时不动 r11/r10）
             let bitf: usize = 1;
             seen = seen| (bitf << fi0);
             ce_skip_ws(src, pos);
@@ -7727,6 +7773,16 @@ fn fe_agg_payload(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             * err = true;
             return c;
         }
+        c = cg_ld_q(code, c, wsl); // mov rax,[word0 槽]
+        * (code + c) = 0x49; // mov r11,rax
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xc3;
+        c += 3;
+        c = cg_ld_q(code, c, wsl + 1); // mov rax,[word1 槽]
+        * (code + c) = 0x49; // mov r10,rax
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xc2;
+        c += 3;
         return c;
     }
     // kind == 5：`[2]T{ e0, e1 }`
@@ -7769,17 +7825,7 @@ fn fe_agg_payload(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
         if (*err) {
             return c;
         }
-        if (ei0 == 0) {
-            *(code + c) = 0x49; // mov r11,rax（元素 0）
-            * (code + (c + 1)) = 0x89;
-            * (code + (c + 2)) = 0xc3;
-            c += 3;
-        } else {
-            *(code + c) = 0x49; // mov r10,rax（元素 1）
-            * (code + (c + 1)) = 0x89;
-            * (code + (c + 2)) = 0xc2;
-            c += 3;
-        }
+        c = cg_st_q(code, c, wsl + ei0); // 元素{ei0} → 临时槽（此时不动 r11/r10）
         ei0 += 1;
         if (ei0 > 2) {
             fe_name_it("error[E0901]: 定长数组载荷的字面量元素超过 2 个", "：声明处已限 `[2]T`（载荷走 r11/r10）");
@@ -7803,6 +7849,16 @@ fn fe_agg_payload(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
         * err = true;
         return c;
     }
+    c = cg_ld_q(code, c, wsl); // mov rax,[元素 0 槽]
+    * (code + c) = 0x49; // mov r11,rax
+    * (code + (c + 1)) = 0x89;
+    * (code + (c + 2)) = 0xc3;
+    c += 3;
+    c = cg_ld_q(code, c, wsl + 1); // mov rax,[元素 1 槽]
+    * (code + c) = 0x49; // mov r10,rax
+    * (code + (c + 1)) = 0x89;
+    * (code + (c + 2)) = 0xc2;
+    c += 3;
     return c;
 }
 
@@ -7945,6 +8001,14 @@ fn fe_ctx_scan_errors(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool
                         return;
                     }
                     pk0 = fe_err_payload_kind(src, pto, *pos - pto);
+                    if (pk0 == 1 or pk0 == 2) {
+                        // 窄/宽标量载荷：把**类型码**（`fe_ty_code`：位宽×2 | 有符号位）存进
+                        // `arg`。抛出方要用它决定 64 位镜像是 `movsxd`（有符号）还是零扩展
+                        // （无符号）；臂绑定要用它登记宽度与符号性（`SW`）。
+                        // 不记符号性的后果是**静默错值**：u32 载荷 4000000000 会被
+                        // `movsxd` 变成 -294967296（M3-288 子任务审计实测 p3/p4）。
+                        parg0 = fe_ty_code(src, pto, *pos - pto);
+                    }
                     if (pk0 == 0) {
                         // 不是标量名：看看是不是**结构体**载荷（每个字段 1 槽，2 字段走 r11/r10）
                         let si0 = fe_ctx_find_struct(ctx, src, pto, *pos - pto);
@@ -12594,7 +12658,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             }
             let dnn = *(ctx + FE_CTX_DEF_N);
             if (dnn >= FE_MAX_DEFERS) {
-                *err = true; // 条数超限
+                fe_name_it("error[E0901]: 单函数 defer 条数预算 FE_MAX_DEFERS（=4）用尽",
+                    "：--cc=self 在函数尾声按 LIFO 逐条重放 defer，登记表是定宽的；把几条 defer 合并成一个调用即可");
+                * err = true; // 条数超限
                 return c;
             }
             * (ctx + FE_CTX_DEFER + dnn * 2) = dso;
@@ -12765,7 +12831,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     }
                     ce_skip_ws(src, pos);
                     if (ce_peek(src, *pos) != 41) {
-                        *err = true;
+                        // 载荷只认“值形态”：字面量 / 变量 / 已知 str 表达式。
+                        // `c.f` / `a[i]` / `f()` / `x as T` 这类**后置运算**会在这里被挡住，
+                        // 以前是裸 `*err`（用户只看到 "no output produced"，零诊断）。
+                        fe_diag("selfexpr", "error[E0901]: 错误载荷的值后面还有内容（`", src, *pos, 1,
+                            "`）：--cc=self 的载荷只认 字面量 / 变量 / 字符串值表达式；`c.f` / `a[i]` / `f()` / `x as T` 这类形态请先用 `let` 落成变量再传");
+                        * err = true;
                         return c;
                     }
                     * pos += 1;
@@ -12812,22 +12883,38 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         *(code + c) = 0x89; // mov ecx,eax（载荷 → ecx）
                         * (code + (c + 1)) = 0xc1;
                         c += 2;
-                        * (code + c) = 0x4c; // movsxd r11,ecx（窄载荷的 64 位镜像，语义与旧的
-                        * (code + (c + 1)) = 0x63; //   `shr rax,32; movsxd rax,eax` 相同：按 i32 符号扩展）
-                        * (code + (c + 2)) = 0xd9;
-                        c += 3;
+                        let tc1 = fe_pw_arg(*(ctx + FE_CTX_E_PW + etag));
+                        let sgn1 = (tc1 & 1) == 1; // 奇数 = 有符号（见 fe_ty_code）
+                        if (not sgn1) {
+                            // 无符号窄载荷 ≥ 2^31：零扩展，绝不能 movsxd（会把 u32 变成负数）
+                            *(code + c) = 0x41; // mov r11d,ecx（32 位写 → r11 高 32 位清零）
+                            * (code + (c + 1)) = 0x89;
+                            * (code + (c + 2)) = 0xcb;
+                            c += 3;
+                        } else {
+                            *(code + c) = 0x4c; // movsxd r11,ecx（窄载荷的 64 位镜像，语义与旧的
+                            * (code + (c + 1)) = 0x63; //   `shr rax,32; movsxd rax,eax` 相同：按 i32 符号扩展）
+                            * (code + (c + 2)) = 0xd9;
+                            c += 3;
+                        }
+                        // **tag 与清零对两种符号性都一样**：这两行必须放在 if/else 之外。
+                        // （曾经放进有符号分支里 —— 无符号载荷于是根本没写错误 tag，调用方
+                        // 看到 rdx == 0 就当成功，整个 catch/match 静默不执行，实测 p3/p4/u2。）
                         * (code + c) = 0xba; // mov edx,tag（32 位写 → rdx 高 32 位清零）
                         put32le(code, c + 1, etag as u32);
                         c += 5;
-                        * (code + c) = 0x48; // shl rcx,32（载荷 → 高 32 位）
-                        * (code + (c + 1)) = 0xc1;
-                        * (code + (c + 2)) = 0xe1;
-                        * (code + (c + 3)) = 32;
-                        c += 4;
-                        * (code + c) = 0x48; // or rdx,rcx → rdx = (载荷 << 32) | tag
-                        * (code + (c + 1)) = 0x09;
-                        * (code + (c + 2)) = 0xca;
-                        c += 3;
+                        if (sgn1) {
+                            // 有符号窄载荷：镜像同时留在 rdx 高 32 位（标量 ABI 的历史形态）
+                            *(code + c) = 0x48; // shl rcx,32（载荷 → 高 32 位）
+                            * (code + (c + 1)) = 0xc1;
+                            * (code + (c + 2)) = 0xe1;
+                            * (code + (c + 3)) = 32;
+                            c += 4;
+                            * (code + c) = 0x48; // or rdx,rcx → rdx = (载荷 << 32) | tag
+                            * (code + (c + 1)) = 0x09;
+                            * (code + (c + 2)) = 0xca;
+                            c += 3;
+                        }
                         * (code + c) = 0x31; // xor eax,eax（错误路径没有值）
                         * (code + (c + 1)) = 0xc0;
                         c += 2;
@@ -13837,13 +13924,16 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             // `str` / 结构体 / 数组载荷的绑定**不是整型标量**：宽度登记 0
                             // （否则会按某个位宽去做溢出检查，静默算错）。
                             *(ctx + FE_CTX_SW + *ns) = 0;
-                        } else if (pk9 == 2) {
-                            *(ctx + FE_CTX_SW + *ns) = 64;
+                        } else if (pk9 == 1 or pk9 == 2) {
+                            // 用**声明处的类型码**（`fe_ty_code`：位宽×2 | 有符号位）：
+                            // i32 → 65、u32 → 64、i64 → 129、u64/usize → 128。
+                            // 以前这里硬写 65 / 64：u32 载荷会被当成 i32（比较变有符号）、
+                            // u64 载荷会被当成 u32（位宽错）—— 都是静默错值。
+                            *(ctx + FE_CTX_SW + *ns) = fe_pw_arg(*(ctx + FE_CTX_E_PW + arm_tag));
                         } else {
-                            // kind 1（窄错误载荷）**以及枚举载荷**（非错误主语时 pk9 == 0，
-                            // 枚举载荷的声明宽度就是 i32）→ 65 = 有宽度、位宽 32。
-                            // 这里曾经写成 "else → 0"，把**枚举**载荷绑定的宽度清零，
-                            // 于是 `match .number(n) => n + 1` 的溢出检查失效（门禁 72/73 当场抓到）。
+                            // 枚举载荷（非错误主语时 pk9 == 0）：声明宽度就是 i32 → 65。
+                            // 这里曾经写成 "else → 0"，把枚举载荷绑定的宽度清零，
+                            // 于是 `match .number(n) => n + 1` 的溢出检查失效（门禁 72/73 抓到）。
                             *(ctx + FE_CTX_SW + *ns) = 65;
                         }
                         * ns += 1;

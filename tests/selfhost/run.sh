@@ -9152,8 +9152,8 @@ fi
 #       (a) 正向：`error_payload_aggregate.z`（结构体载荷 + `[2]i32` 载荷）与参考逐字节一致；
 #           另加一条探针确认字面量里的**字段顺序可换**（按字段名映射到槽位，不是按书写顺序）；
 #       (b) 反向：目前不支持的三类形状必须**具名 E0901 且不产二进制**：
-#           3 字段结构体、`[3]i32`（超过 2 个词）、`[2]f64`（元素不是标量）、
-#           以及"载荷写成**变量**"（需要先物化到槽再搬，本切片不做）。
+#           3 字段结构体、`[3]i32`（超过 2 个词）、`[2]f64`（元素不是标量）。
+#           （"载荷写成变量"原本也在这张拒单上，M3-288 已支持 —— 正向覆盖是 a3。）
 #     为什么只支持 2 个词：`leave` 会销毁被调帧（不能传指针），r8/r9 是 sret 通道、
 #     rcx/rdx/rsi/rdi 是实参通道 —— 只有 r11/r10 在"抛出 → 接住"之间是空的。
 if [ -x "$TMP/zself" ]; then
@@ -9247,6 +9247,284 @@ fn main() -> !void {
 ZEOF
     ag_same a2_order a2_order.z
 
+    # (a3) **变量形态**：`let c: Code = …; return error.bad(c);`（两个字从 VBASE/VBASE+1 搬到 r11/r10）
+    cat > "$AG/a3_var.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Code {
+    kind: i32
+    detail: i32
+}
+
+error F {
+    bad: Code
+    two: [2]i32
+}
+
+fn thr(k: i32) -> F!i32 {
+    let c: Code = Code { kind: 7, detail: 9 };
+    let a: [2]i32 = [2]i32{ 11, 22 };
+    if (k == 1) {
+        return error.bad(c);
+    }
+    return error.two(a);
+}
+
+fn run(k: i32) -> i32 {
+    let v = thr(k) catch |err| {
+        return match err {
+            .bad(c) => {
+                c.kind * 10 + c.detail
+            }
+            .two(a) => {
+                a[0] + a[1]
+            }
+        };
+    };
+    return v;
+}
+
+fn main() -> !void {
+    io.print_int(run(1) as i64);
+    io.newline();
+    io.print_int(run(2) as i64);
+    io.newline();
+}
+ZEOF
+    ag_same a3_var a3_var.z
+
+    # (a4) **字要落到临时槽再搬 r11/r10**：字段/元素表达式里的调用会踩 r11/r10
+    #      （`text.*` 用 r11 累加、`io.*` 用 r11 停 PE 句柄 + `div r10`）。
+    #      直接放进寄存器是静默错值：实测 `Code{kind:7, detail:clob()+9}` 参考 83、本后端 23。
+    cat > "$AG/a4_clobber.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.text;
+
+struct Code {
+    kind: i32
+    detail: i32
+}
+
+error Failure {
+    bad: Code
+    two_ints: [2]i32
+}
+
+fn clob(s: str) -> i32 {
+    if (text.eql(s, "abc")) {
+        return 3;
+    }
+    return 4;
+}
+
+fn f1() -> Failure!i32 {
+    return error.bad(Code { kind: 7, detail: clob("xyz") + 9 });
+}
+
+fn f2() -> Failure!i32 {
+    return error.two_ints([2]i32{ 11, clob("xyz") + 22 });
+}
+
+fn r1() -> i32 {
+    let v = f1() catch |err| {
+        return match err {
+            .bad(c) => {
+                c.kind * 10 + c.detail
+            }
+            .two_ints(_a) => {
+                -1
+            }
+        };
+    };
+    return v;
+}
+
+fn r2() -> i32 {
+    let v = f2() catch |err| {
+        return match err {
+            .bad(_c) => {
+                -1
+            }
+            .two_ints(a) => {
+                a[0] * 100 + a[1]
+            }
+        };
+    };
+    return v;
+}
+
+fn main() -> !void {
+    io.print_int(r1() as i64);
+    io.newline();
+    io.print_int(r2() as i64);
+    io.newline();
+}
+ZEOF
+    ag_same a4_clobber a4_clobber.z
+
+    # (a5) **载荷的符号性与位宽**：u32 载荷 ≥ 2^31 必须零扩展（`movsxd` 会变负数），
+    #      u64 / i64 / u8 各自按自己的类型做比较与打印。
+    cat > "$AG/a5_unsigned.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+error F {
+    u: u64
+    i: i64
+    s: u8
+    b: u32
+}
+
+fn fu() -> F!i32 {
+    return error.u(18446744073709551615);
+}
+
+fn fi() -> F!i32 {
+    return error.i(-5);
+}
+
+fn fs() -> F!i32 {
+    return error.s(200);
+}
+
+fn fb() -> F!i32 {
+    return error.b(4000000000);
+}
+
+fn ru() -> i32 {
+    let v = fu() catch |e| {
+        return match e {
+            .u(n) => {
+                if (n > 18446744073709551614) {
+                    1
+                } else {
+                    0
+                }
+            }
+            .i(n) => {
+                2
+            }
+            .s(n) => {
+                3
+            }
+            .b(n) => {
+                4
+            }
+        };
+    };
+    return v;
+}
+
+fn ri() -> i32 {
+    let v = fi() catch |e| {
+        return match e {
+            .u(n) => {
+                2
+            }
+            .i(n) => {
+                if (n < 0) {
+                    10
+                } else {
+                    20
+                }
+            }
+            .s(n) => {
+                3
+            }
+            .b(n) => {
+                4
+            }
+        };
+    };
+    return v;
+}
+
+fn rs() -> i32 {
+    let v = fs() catch |e| {
+        return match e {
+            .u(n) => {
+                2
+            }
+            .i(n) => {
+                3
+            }
+            .s(n) => {
+                n as i32
+            }
+            .b(n) => {
+                4
+            }
+        };
+    };
+    return v;
+}
+
+fn rb() -> i32 {
+    let v = fb() catch |e| {
+        return match e {
+            .u(n) => {
+                2
+            }
+            .i(n) => {
+                3
+            }
+            .s(n) => {
+                4
+            }
+            .b(n) => {
+                if (n > 1000) {
+                    io.print_int(n as i64);
+                    io.newline();
+                    55
+                } else {
+                    66
+                }
+            }
+        };
+    };
+    return v;
+}
+
+fn main() -> !void {
+    io.print_int(ru() as i64);
+    io.newline();
+    io.print_int(ri() as i64);
+    io.newline();
+    io.print_int(rs() as i64);
+    io.newline();
+    io.print_int(rb() as i64);
+    io.newline();
+}
+ZEOF
+    ag_same a5_unsigned a5_unsigned.z
+
+    # (b5) defer 条数超过 FE_MAX_DEFERS（=4）：必须**具名**拒绝（以前是零诊断）
+    cat > "$AG/b5_defer_budget.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn f() -> i32 {
+    defer io.println("d1");
+    defer io.println("d2");
+    defer io.println("d3");
+    defer io.println("d4");
+    defer io.println("d5");
+    return 5;
+}
+
+fn main() -> !void {
+    io.print_int(f() as i64);
+    io.newline();
+}
+ZEOF
+    ag_refuse b5_defer_budget b5_defer_budget.z "defer 条数预算 FE_MAX_DEFERS"
+
     # (b1) 3 字段结构体载荷：具名拒绝（载荷只有两个机器字）
     cat > "$AG/b1_three.z" <<'ZEOF'
 module main;
@@ -9313,39 +9591,9 @@ fn main() -> !void {
 ZEOF
     ag_refuse b3_f64_arr b3_f64_arr.z "元素类型必须是**标量**"
 
-    # (b4) 载荷写成变量：需要先物化到槽再搬，本切片不做
-    cat > "$AG/b4_var.z" <<'ZEOF'
-module main;
-
-import std.io;
-
-struct Code {
-    kind: i32
-    detail: i32
-}
-
-error F {
-    bad: Code
-}
-
-fn thr() -> F!i32 {
-    let c: Code = Code { kind: 1, detail: 2 };
-    return error.bad(c);
-}
-
-fn main() -> !void {
-    let v = thr() catch |e| {
-        return;
-    };
-    io.print_int(v as i64);
-    io.newline();
-}
-ZEOF
-    ag_refuse b4_var b4_var.z "只支持**结构体字面量**"
-
     if [ "$ag_bad" = "0" ]; then
         ok "aggregate error payloads: a 2-field struct and a [2]T array ride r11/r10 and are byte-identical to the reference (field order in the literal may be swapped - mapping is by field name)"
-        ok "aggregate payload surface refusals are explicit E0901 with no binary (3-field struct, [3]T, [2]f64, payload written as a variable)"
+        ok "aggregate payload surface refusals are explicit E0901 with no binary (3-field struct, [3]T, [2]f64)"
     else
         bad "z build --cc=self aggregate-payload gate" "$ag_msg"
     fi
