@@ -8436,9 +8436,8 @@ fi
 #           一条**更狠**的探针 —— 载荷值 `0x1_0000_0001 = 4294967297` 必须原样打印出来
 #           （截断成 1 就是静默错值：那正是"载荷塞进 rdx 高 32 位"会犯的错），
 #           同时校验负的 i32 载荷仍按符号扩展、`try` 一跳传播不丢载荷。
-#       (b) 反向：结构体 / `f64` 载荷必须**具名 E0901 且不产二进制**
-#           （结构体需要可写暂存区，本后端暂无；`f64` 归 float 桶 —— 见
-#           docs/selfexpr-error-payload.md）。`str` 载荷已支持，正向覆盖在门禁 99。
+#       (b) 反向：`f64` 载荷必须**具名 E0901 且不产二进制**（浮点整体未做，归 float 桶）。
+#           `str` 载荷的正向覆盖在门禁 99，结构体/数组载荷的正向覆盖在门禁 102。
 if [ -x "$TMP/zself" ]; then
     WP="$TMP/widepayload"
     rm -rf "$WP"; mkdir -p "$WP"
@@ -8698,35 +8697,6 @@ fn main() -> !void {
 ZEOF
     wp_same a4_defer a4_defer.z
 
-    # (b2) 结构体载荷：同上
-    cat > "$WP/b2_struct.z" <<'ZEOF'
-module main;
-
-import std.io;
-
-struct Code {
-    a: i32,
-    b: i32,
-}
-
-error E {
-    bad: Code
-}
-
-fn f() -> E!i32 {
-    return 1;
-}
-
-fn main() -> !void {
-    let v = f() catch |e| {
-        return;
-    };
-    io.print_int(v as i64);
-    io.newline();
-}
-ZEOF
-    wp_refuse b2_struct b2_struct.z "只支持标量载荷"
-
     # (b3) `f64` 载荷：浮点整体未做 → 具名拒绝
     cat > "$WP/b3_f64.z" <<'ZEOF'
 module main;
@@ -8753,7 +8723,7 @@ ZEOF
 
     if [ "$wp_bad" = "0" ]; then
         ok "wide error payloads: u64 survives the error channel intact (4294967297 round-trips, not truncated to 1), negative i32 payloads still sign-extend, try propagation keeps the payload - all byte-identical to the reference"
-        ok "wide-payload surface refusals are explicit E0901 with no binary (struct payloads need a writable scratch area this backend does not have yet; f64 belongs to the float bucket)"
+        ok "wide-payload surface refusals are explicit E0901 with no binary (f64 payloads belong to the float bucket; struct payloads are supported now, see block 102)"
     else
         bad "z build --cc=self wide-error-payload gate" "$wp_msg"
     fi
@@ -9173,6 +9143,214 @@ PYEOF
     fi
 else
     bad "PE stdout gate: backend missing"
+fi
+
+
+# 102) **结构体 / 定长数组错误载荷**（M3-288）：两个机器字的载荷走 r11/r10
+#
+#     判据：
+#       (a) 正向：`error_payload_aggregate.z`（结构体载荷 + `[2]i32` 载荷）与参考逐字节一致；
+#           另加一条探针确认字面量里的**字段顺序可换**（按字段名映射到槽位，不是按书写顺序）；
+#       (b) 反向：目前不支持的三类形状必须**具名 E0901 且不产二进制**：
+#           3 字段结构体、`[3]i32`（超过 2 个词）、`[2]f64`（元素不是标量）、
+#           以及"载荷写成**变量**"（需要先物化到槽再搬，本切片不做）。
+#     为什么只支持 2 个词：`leave` 会销毁被调帧（不能传指针），r8/r9 是 sret 通道、
+#     rcx/rdx/rsi/rdi 是实参通道 —— 只有 r11/r10 在"抛出 → 接住"之间是空的。
+if [ -x "$TMP/zself" ]; then
+    AG="$TMP/aggpayload"
+    rm -rf "$AG"; mkdir -p "$AG"
+    ag_bad=0; ag_msg=""
+    ag_same() { # $1 = 名字 $2 = 源文件名
+        rm -f "$AG/$1.rbin" "$AG/$1.sbin"
+        if ! ( cd "$AG" && "$Z" build "$2" -o "$AG/$1.rbin" ) >"$AG/$1.rlog" 2>&1; then
+            ag_bad=1; ag_msg="$ag_msg; $1(reference build failed)"; return
+        fi
+        if ! ( cd "$AG" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self "$2" -o "$AG/$1.sbin" ) >"$AG/$1.slog" 2>&1; then
+            ag_bad=1
+            ag_msg="$ag_msg; $1(--cc=self refused: $(grep -m1 -E 'error\[|selfexpr' "$AG/$1.slog"))"
+            return
+        fi
+        chmod +x "$AG/$1.rbin" "$AG/$1.sbin" 2>/dev/null || true
+        ( "$AG/$1.rbin" >"$AG/$1.r.out" 2>&1 ); ag_rr=$?
+        ( "$AG/$1.sbin" >"$AG/$1.s.out" 2>&1 ); ag_sr=$?
+        if [ "$ag_rr" != "$ag_sr" ]; then
+            ag_bad=1; ag_msg="$ag_msg; $1(exit $ag_rr vs $ag_sr)"; return
+        fi
+        if ! cmp -s "$AG/$1.r.out" "$AG/$1.s.out"; then
+            ag_bad=1
+            ag_msg="$ag_msg; $1(stdout differs: ref=[$(tr '\n' ' ' <"$AG/$1.r.out" | head -c 100)] cc=[$(tr '\n' ' ' <"$AG/$1.s.out" | head -c 100)])"
+            return
+        fi
+    }
+    ag_refuse() { # $1 = 名字 $2 = 源文件名 $3 = 诊断片段
+        rm -f "$AG/$1.sbin"
+        if ( cd "$AG" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self "$2" -o "$AG/$1.sbin" ) >"$AG/$1.nlog" 2>&1; then
+            ag_bad=1; ag_msg="$ag_msg; $1(build unexpectedly succeeded)"; return
+        fi
+        if [ -e "$AG/$1.sbin" ]; then
+            ag_bad=1; ag_msg="$ag_msg; $1(binary produced anyway)"; return
+        fi
+        if ! grep -qF "$3" "$AG/$1.nlog"; then
+            ag_bad=1; ag_msg="$ag_msg; $1(missing named diagnostic '$3')"; return
+        fi
+    }
+
+    # (a1) 语料用例
+    cp "$ROOT/tests/cases/error_payload_aggregate.z" "$AG/a1_corpus.z"
+    ag_same a1_corpus a1_corpus.z
+
+    # (a2) 字面量字段顺序可换（按字段名映射）
+    cat > "$AG/a2_order.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Code {
+    kind: i32
+    detail: i32
+}
+
+error F {
+    bad: Code
+    two: [2]i32
+}
+
+fn thr(k: i32) -> F!i32 {
+    if (k == 1) {
+        return error.bad(Code { detail: 9, kind: 7 });
+    }
+    return error.two([2]i32{ 11, 22 });
+}
+
+fn run(k: i32) -> i32 {
+    let v = thr(k) catch |err| {
+        return match err {
+            .bad(c) => {
+                c.kind * 10 + c.detail
+            }
+            .two(a) => {
+                a[0] + a[1]
+            }
+        };
+    };
+    return v + 100;
+}
+
+fn main() -> !void {
+    io.print_int(run(1) as i64);
+    io.newline();
+    io.print_int(run(2) as i64);
+    io.newline();
+}
+ZEOF
+    ag_same a2_order a2_order.z
+
+    # (b1) 3 字段结构体载荷：具名拒绝（载荷只有两个机器字）
+    cat > "$AG/b1_three.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Wide {
+    a: i32
+    b: i32
+    c: i32
+}
+
+error F {
+    wide: Wide
+}
+
+fn f() -> F!i32 {
+    return 1;
+}
+
+fn main() -> !void {
+    io.println("ok");
+}
+ZEOF
+    ag_refuse b1_three b1_three.z "只支持 **2 个字段**的结构体载荷"
+
+    # (b2) `[3]i32`：超过两个词
+    cat > "$AG/b2_three_arr.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+error F {
+    arr: [3]i32
+}
+
+fn f() -> F!i32 {
+    return 1;
+}
+
+fn main() -> !void {
+    io.println("ok");
+}
+ZEOF
+    ag_refuse b2_three_arr b2_three_arr.z "只支持 **2 个元素**"
+
+    # (b3) `[2]f64`：元素不是标量
+    cat > "$AG/b3_f64_arr.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+error F {
+    arr: [2]f64
+}
+
+fn f() -> F!i32 {
+    return 1;
+}
+
+fn main() -> !void {
+    io.println("ok");
+}
+ZEOF
+    ag_refuse b3_f64_arr b3_f64_arr.z "元素类型必须是**标量**"
+
+    # (b4) 载荷写成变量：需要先物化到槽再搬，本切片不做
+    cat > "$AG/b4_var.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Code {
+    kind: i32
+    detail: i32
+}
+
+error F {
+    bad: Code
+}
+
+fn thr() -> F!i32 {
+    let c: Code = Code { kind: 1, detail: 2 };
+    return error.bad(c);
+}
+
+fn main() -> !void {
+    let v = thr() catch |e| {
+        return;
+    };
+    io.print_int(v as i64);
+    io.newline();
+}
+ZEOF
+    ag_refuse b4_var b4_var.z "只支持**结构体字面量**"
+
+    if [ "$ag_bad" = "0" ]; then
+        ok "aggregate error payloads: a 2-field struct and a [2]T array ride r11/r10 and are byte-identical to the reference (field order in the literal may be swapped - mapping is by field name)"
+        ok "aggregate payload surface refusals are explicit E0901 with no binary (3-field struct, [3]T, [2]f64, payload written as a variable)"
+    else
+        bad "z build --cc=self aggregate-payload gate" "$ag_msg"
+    fi
+else
+    bad "aggregate-payload gate: backend missing"
 fi
 
 echo

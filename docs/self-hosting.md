@@ -89,9 +89,9 @@ bash tools/win_verify_pe_output.sh --want   # 真机 PE 输出回归（前半程
 ```
 zig build test               rc=0（编译器 18 个 test binary 1708 项 + IDE 103 项 = 1811）
 tests/run.sh                 positive: 57/57 passed,  negative: 83/83 passed,  RESULT: PASS
-tests/selfhost/run.sh        186 passed, 0 failed
-tools/ccself_report.sh       ccself: compiles 37/57, identical 37/57
-tools/ccself_diff.sh         identical 89, differs 0, refused 20, refused-unnamed 0
+tests/selfhost/run.sh        188 passed, 0 failed
+tools/ccself_report.sh       ccself: compiles 38/57, identical 38/57
+tools/ccself_diff.sh         identical 90, differs 0, refused 19, refused-unnamed 0
 ./z test std                 58 passed
 tools/fmt_check.sh           OK (345 files, canonical + idempotent + parseable)
 tools/lint_gate.sh           files=67 errors=0 warnings=67
@@ -260,20 +260,20 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | A 词法 / B1 token 流 / B2 声明级 parser | **完成** | 191 文件、115 文件/708,748 行、115 文件逐 token 全等 |
 | B3 语句级 AST | 54/59 | 5 例是参考实现怪癖，逐个记录在附录 |
 | C 诊断（Z 写的前端自检） | 部分 | `--deny-selfcheck` 可用；**完整 checker 未搬** |
-| D1 后端（`std/selfexpr.z`） | **可用子集** | 语料 **37/57 逐字节一致**（`tools/ccself_report.sh`）；452 格溢出矩阵全绿；五套差分 `differs == 0` / `refused-unnamed == 0`（`tools/ccself_diff.sh`） |
+| D1 后端（`std/selfexpr.z`） | **可用子集** | 语料 **38/57 逐字节一致**（`tools/ccself_report.sh`）；452 格溢出矩阵全绿；五套差分 `differs == 0` / `refused-unnamed == 0`（`tools/ccself_diff.sh`） |
 
 **"全语言覆盖"没有达成**：`--cc=self` 是**明确划界的子集**，未覆盖的形状**全部具名拒绝**（E0901），
 不产出二进制、不静默算错值 —— 这一条由门禁 **63 / 66 / 84 / 86 / 87** 与 `tools/gate_selftest.sh` 共同守着。
 
 ### 缺口是机器分类出来的（`bash tools/ccself_gaps.sh`）
 
-57 个语料里 **37 编出来 / 20 被拒**，落在 **8 个桶**（每例恰好归一个桶；`optional` M3-256；`match-value`、`error-payload:u64`、`error-payload:str` 均已于 M3-288 清空）：
+57 个语料里 **38 编出来 / 19 被拒**，落在 **7 个桶**（每例恰好归一个桶；`optional` M3-256；`match-value`、`error-payload:u64/str/结构体` 均已于 M3-288 清空）：
 
 | 桶 | 用例数 | 例子 | 真正卡住的是什么 |
 |---|---|---|---|
 | `import-std-other` | **9** | `channels` / `tls13_key_schedule` / `x509_parse` / `xmod_struct_lit` | `std.crypto` / `std.sync` / `std.collections` / `std.obs_rt` 不在内置映射白名单（`std.crypto` 需真 AES-GCM/ChaCha20/X25519） |
 | `generics` | 5 | `generics` / `generic_aggregates` / `generic_enums` | 单态化未做 |
-| `error-payload` | **1** | `error_payload_aggregate`（结构体载荷） | 需要**可写暂存区**（ELF 现在只有一个 `PF_R\|PF_X` 的 `PT_LOAD`，写不了）。`u64` 走 `r11`、`str` 走 `r11`+`r10`，均已于 M3-288 落地；`f64` 归 `float` 桶 |
+| ~~`error-payload`~~ | **0** | ~~`error_payload_aggregate`~~ | **已清空（M3-288）**：2 词载荷（2 字段结构体 / `[2]T`）走 `r11`/`r10`，与参考逐字节一致；3 词及以上仍具名拒绝 |
 | ~~`match-value`~~ | **0** | ~~`errorsets`~~ | **已清空（M3-288）**：`return match …;` 落地，`errorsets.z` 与参考逐字节一致 |
 | `dyn-interface` | 2 | `dyn_dispatch` / `generics_explicit` | trait object / `dyn` 未做 |
 | `float` | 1 | `error_payload_ext` | 无 `f64` 表示 |
@@ -345,6 +345,7 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | M3-256 | **`std.mem.Arena` 实现**（init + 5 方法，16 字节对齐实测对齐参考）→ 语料 **32/57 → 33/57** | 166→168 |
 | M3-284/285/286/287 | **真机 Windows 抓出的 2 个真 bug**：函数尾声误发 `ExitProcess`、PE 下溢出检查被静默禁用（详见上文真机章节） | 175→177 |
 | M3-288 | **拒绝必须具名（第二批）**：`struct`/`enum` 池（8）、错误变体 tag 表（8）与**两处 ctx 布局断言**的静默 `*err = true` 现在都带 E0901 说明（预算类诊断写明「这是定宽预算，不是语言不支持」）；门禁 100 用「9 个 struct」「9 个错误变体名」把预算拒绝钉成具名 | 183→184 |
+| M3-288 | **结构体 / 定长数组载荷**：2 词载荷（2 字段结构体 / `[2]T`）走 `r11`/`r10`，字面量按**字段名**映射、顺序可换；`error_payload_aggregate.z` 翻掉 → 语料 **37/57 → 38/57**；门禁 102 = 2 正向 + 4 具名拒绝（3 字段结构体 / `[3]T` / `[2]f64` / 变量载荷） | 186→188 |
 | M3-288 | **`defer` 保住错误载荷**：保存槽 2→4 格，序幕/尾声各加 r11/r10 存取。修掉一个**已上线**的静默错值（带 defer 的函数抛 `str`/`u64` 载荷时 ptr 变野指针、i32 载荷 77→582）；门禁 98 新增 `a4_defer` 探针 | 186 不变 |
 | M3-288 | **真机 PE 输出回归脚本**：`tools/win_verify_pe_output.sh --want/--check`（ELF 期望值 + PE 结构自检[.text 零 syscall] + 真机输出逐字节比对）；用它抓到 `print_bool` 在 PE 上**永远打印 true**（`GetStdHandle` 覆盖了 rax 里的布尔值）—— 结构检查完全看不出的那类 | 186 不变 |
 | M3-288 | **PE 输出通道（goal B）**：`io.print/println/newline/print_int/print_uint/print_bool` 走 `GetStdHandle`+`WriteFile`；`.text` 从 512B 扩到**一页**（RVA 0x1000..0x2000，`.rdata`/IAT 的 RVA 一个字没改）；超容量**具名**拒绝；**真机实测输出与 ELF 逐字节一致** | 184→186 |
@@ -371,7 +372,7 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | `--cc=self` 后端**能自行发射 ELF/PE**，不依赖 `zig cc` | ✅ 交付 | `tools/ccself_diff.sh`：identical 83 / differs 0 / refused-unnamed 0 |
 | 语料覆盖（`tests/cases` 里参考实现能编、本后端也能编且**逐字节一致**） | **34/57** | `tools/ccself_report.sh` |
 | selfhost 门禁数量 | **177/177** | `tests/selfhost/run.sh` |
-| 剩余 20 例 / 8 个非空桶 | `import-std-other 9 · generics 5 · dyn-interface 2 · float 1 · error-payload 1（结构体）· core 1 · shared-class 1`（`fn-pointer`、`optional`、`match-value`、`payload:u64`、`payload:str` 已清零） | 每条都是**具名** E0901 |
+| 剩余 19 例 / 7 个非空桶 | `import-std-other 9 · generics 5 · dyn-interface 2 · float 1 · core 1 · shared-class 1`（`fn-pointer`、`optional`、`match-value`、`payload:u64/str/结构体` 已清零） | 每条都是**具名** E0901 |
 
 **"全语言覆盖"未达成**，因此目标 A 不能声称完成。当前已实现的语言切片（函数/递归、结构体、数组、
 控制流、字符串与数据段、错误处理、`?T` 局部、枚举、Arena、**函数值（形参/实参/返回值）**）是**真实可用**的，
