@@ -4171,3 +4171,15 @@ differs 0 / refused 19 / refused-unnamed 0；单测 1811 rc=0；fmt 345 文件�
 
 **实测**：`tests/selfhost/run.sh` **192 passed, 0 failed**；语料 38/57；`ccself_diff` identical 90 /
 differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件；docs_check PASS。
+
+## 附 341：M3-288（2026-11-21）— `std.core` 整数内建在 PE 上可用（与 `text.*` 同一类）
+
+- **判定**：`core.*`（整数 `max/min/abs/clamp`）的发射器里**没有系统调用**，是纯计算 ⇒ 同一份机器码
+  两个目标都成立。以前整段拒绝是"PE 未接输出通道"时期的保守做法。
+- **三方实测一致**：`core.max_i32(3,9)` / `min_i32(3,9)` / `abs_i32(-7)` / `clamp_i32(15,0,10)` →
+  参考 ELF `9 3 7 10`（退出码 6）、`--cc=self` ELF 相同、**真实 Windows x64 PE** `9 3 7 10`（退出码 6）。
+- **门禁 106**：ELF 与参考逐字节 + PE 零 syscall/保留 WriteFile 通道的双重自检。
+- **仍未支持**：`core.clamp_f64`（浮点整体未做，归 float 桶）—— 它的具名诊断保留。
+
+**实测**：`tests/selfhost/run.sh` **193 passed, 0 failed**；语料 38/57；`ccself_diff` identical 90 /
+differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件；docs_check PASS。

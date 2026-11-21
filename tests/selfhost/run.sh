@@ -10227,6 +10227,75 @@ else
     bad "text-on-PE gate: backend missing"
 fi
 
+
+# 106) **`core.*`（整数 min/max/abs/clamp）在 PE 上可用**（M3-288）
+#      与 `text.*` 同一类：内建映射是纯计算、发射器里没有系统调用。`core.clamp_f64` 仍归 float 桶。
+if [ -x "$TMP/zself" ]; then
+    CR="$TMP/corepe"
+    rm -rf "$CR"; mkdir -p "$CR"
+    cat > "$CR/a1_core.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.core;
+
+fn main() -> i32 {
+    io.print_int(core.max_i32(3, 9) as i64);
+    io.newline();
+    io.print_int(core.min_i32(3, 9) as i64);
+    io.newline();
+    io.print_int(core.abs_i32(-7) as i64);
+    io.newline();
+    io.print_int(core.clamp_i32(15, 0, 10) as i64);
+    io.newline();
+    return 6;
+}
+ZEOF
+    cr_bad=0; cr_msg=""
+    if ./zig-out/bin/z build "$CR/a1_core.z" -o "$CR/r.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$CR/a1_core.z" -o "$CR/s.bin" >"$CR/s.log" 2>&1; then
+        chmod +x "$CR/r.bin" "$CR/s.bin" 2>/dev/null
+        ( "$CR/r.bin" >"$CR/r.out" 2>&1 ); cr_rr=$?
+        ( "$CR/s.bin" >"$CR/s.out" 2>&1 ); cr_sr=$?
+        if [ "$cr_rr" != "$cr_sr" ] || ! cmp -s "$CR/r.out" "$CR/s.out"; then
+            cr_bad=1; cr_msg="$cr_msg; ELF ref=[$(tr '\n' ' ' <"$CR/r.out")] cc=[$(tr '\n' ' ' <"$CR/s.out")] rc $cr_rr/$cr_sr"
+        fi
+    else
+        cr_bad=1; cr_msg="$cr_msg; ELF build failed: $(tail -2 "$CR/s.log" | tr '\n' ' ')"
+    fi
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$CR/a1_core.z" -o "$CR/a1_core.exe" --target x86_64-windows-gnu >"$CR/pe.log" 2>&1; then
+        CR_OUT=$(python3 - "$CR/a1_core.exe" <<'PYEOF'
+import sys, struct, re
+d = open(sys.argv[1], 'rb').read()
+nsec = struct.unpack_from('<H', d, 0x46)[0]
+sh = 0x148
+for i in range(nsec):
+    o = sh + i * 40
+    if d[o:o+8].rstrip(b'\0') == b'.text':
+        vsz, va, rsz, roff = struct.unpack_from('<IIII', d, o + 8)
+        text = d[roff:roff + rsz]
+        n = len(re.findall(re.escape(b'\x0f\x05'), text))
+        c = len(re.findall(re.escape(b'\xff\x15'), text))
+        print('BAD syscall x%d' % n if n else ('BAD only %d call[rip]' % c if c < 2 else 'OK'))
+        break
+PYEOF
+)
+        case "$CR_OUT" in
+            OK*) : ;;
+            *) cr_bad=1; cr_msg="$cr_msg; PE structure: $CR_OUT" ;;
+        esac
+    else
+        cr_bad=1; cr_msg="$cr_msg; PE build failed: $(tail -2 "$CR/pe.log" | tr '\n' ' ')"
+    fi
+    if [ "$cr_bad" = "0" ]; then
+        ok "std.core integer builtins (max/min/abs/clamp) work on PE too, with the reference output and zero syscalls (clamp_f64 stays in the float bucket)"
+    else
+        bad "z build --cc=self core-on-PE gate" "$cr_msg"
+    fi
+else
+    bad "core-on-PE gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

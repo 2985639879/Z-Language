@@ -11471,12 +11471,9 @@ fn fe_core_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         *err = true; // 调用方只在形状匹配后才进来
         return c;
     }
-    if (*(ctx + FE_CTX_PE) == 1) {
-        fe_diag("selfexpr", "error[E0901]: `core.", src, fno, fnl,
-            "` — std.core 内置映射只实现了 ELF 路径（PE 未接）");
-        * err = true;
-        return c;
-    }
+    // **PE 也可以**（M3-288）：`core.*`（整数 min/max/abs/clamp）同样是**纯计算**，
+    // 发射器里没有任何系统调用 —— 与 `text.*` 同一类，见门禁 105/106。
+    // 仍然只在 ELF 侧具名拒绝的是 `core.clamp_f64`（浮点整体未做，归 float 桶）。
     let kind = fe_core_kind(src, fno, fnl);
     if (kind == 0) {
         // 浮点家族单独点名（--cc=self 没有 f64 表示），其余按"不在固定面"拒绝
