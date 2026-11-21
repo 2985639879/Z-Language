@@ -419,9 +419,25 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
    （M3-276 实测会把具名拒绝掉成未具名拒绝）；四块原子改动见
    [`../rfcs/rfc-0090-selfhost-fnptr.md`](../rfcs/rfc-0090-selfhost-fnptr.md) §10。
 3. **Windows**：真机执行（M3-282…287）与 **PE 输出通道**（M3-288）都已打通；剩下的是 **IOCP 反应堆**。
-4. **栈传参 ABI（≥5 实参）**：施工图见 [`docs/stack-args-abi.md`](stack-args-abi.md)。
-   它同时是 **目标 A 真自举** 的硬门槛 —— `std/selfexpr.z` 的内部函数普遍有 10~20 个形参，
-   而 `--cc=self` 现在拒收 >4 实参，所以"用 `--cc=self` 编译后端自己"目前不可能（后端是用参考后端编出来的）。
+4. **栈传参 ABI（≥5 实参）**：✅ **已落地（M3-288）**，记录见 [`docs/stack-args-abi.md`](stack-args-abi.md)。
+   现在支持 4 寄存器 + 4 栈实参（上限 8），5/6/8 实参、5 实参 × 结构体返回、5 实参递归
+   都与参考逐字节一致；第 9 个实参具名拒绝。
+
+### 真自举的依赖链（M3-288 测量，按"谁卡住谁"排序）
+
+`--cc=self std/selfexpr.z` 现在的**第一个**阻塞点是 `import std.fs`，而它下面还压着两条更底层的依赖 ——
+顺序不能反，因为后者是前者的前提：
+
+| 步 | 缺口 | 为什么是它 | 验收探针（必须自带） |
+|---|---|---|---|
+| 1 | **可写段** | 现在 ELF 只有一个 `PF_R\|PF_X` 的 `PT_LOAD`（PE 只有 `.text` R\|X + `.rdata` R）—— 没有任何可写内存。分配器、`fs_read_file` 的缓冲区、结构体暂存区**全都压在它上面** | 写一个字节再读回；ELF/PE 各一份；真机 PE 必须验（段属性错 = 加载期就崩） |
+| 2 | **分配器** | `fs_read_file` 返回 `FsError!str`，读到的字节要放进可写内存。BSS/静态区 + bump 指针即可（不需要 free） | 连续分配不重叠、越界时**具名拒绝**（不许静默） |
+| 3 | **文件系统调用** | `fs.fs_exists` / `fs.fs_read_file` / `fs.fs_write_file` → `access`/`open`+`read`+`close`/`open`+`write`+`close`（PE 侧 `GetFileAttributesA`/`CreateFileA`+`ReadFile`/`WriteFile`+`CloseHandle`，后者要新 IAT 条目） | 读自己写出的文件、比对内容与长度；错误路径（文件不存在）要与参考同样的错误 tag |
+| 4 | 模块合并 | `std.fs`（134 行）真实源码合并；`std.sort` 已有先例 | 合并后语料/门禁全绿，且 `--cc=self std/selfexpr.z` 进到**下一道**具名拒绝 |
+| 5 | 单态化 | 语料 4 例 + 若干 std 模块 | 逐例翻桶 |
+
+**关键结论**：第 1 步（可写段）是所有后续步骤的地基，且**两个目标共用** —— IOCP 的
+`OVERLAPPED` 结构同样需要可写内存。所以下一轮应从这里开始，而不是从 `std.fs` 表面入手。
 
 ### 方法学留档（这段最重要的资产）
 

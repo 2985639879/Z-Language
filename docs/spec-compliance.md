@@ -4220,3 +4220,17 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件；docs_check PASS。
   门禁 107 钉住：必须被拒绝、零二进制，且诊断**必须同时含"文件系统调用"与"分配器"**。
 - **实测**：`tests/selfhost/run.sh` **194 passed, 0 failed**；语料 38/57；`ccself_diff` identical 90 /
   differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
+
+## 附 344：M3-288（2026-11-21）— 真自举的依赖链测量（可写段 → 分配器 → 文件系统 → 模块合并 → 单态化）
+
+- **为什么写这条**：`import std.fs` 看起来是"下一个阻塞点"，但往下挖一层会发现它自己也被卡住 ——
+  `fs_read_file` 返回 `FsError!str`，读到的字节必须放进**可写内存**，而本后端的 ELF 只有一个
+  `PF_R|PF_X` 的 `PT_LOAD`（PE 只有 `.text` R|X 与 `.rdata` R），**没有任何可写段**。
+- **依赖链（顺序不可颠倒）**：① 可写段 → ② 分配器（BSS + bump，不需要 free）→
+  ③ 文件系统调用（`access`/`open`+`read`+`close`/`open`+`write`+`close`；PE 侧要新增
+  `GetFileAttributesA`/`CreateFileA`/`ReadFile`/`CloseHandle` 的 IAT 条目）→ ④ 模块合并 → ⑤ 单态化。
+- **共用性**：第 ① 步同时是 **IOCP 的地基** —— `OVERLAPPED` 结构必须有可写内存。
+  所以"可写段"是唯一同时推进两个目标的下一步（与栈传参 ABI 同类）。
+- **每步的验收探针**已写进 `docs/self-hosting.md` 的依赖链表（写一个字节再读回、连续分配不重叠、
+  文件读回内容与长度比对、错误路径的 tag 与参考一致、合并后进到下一道具名拒绝）。
+- **本轮不动代码**：这是路线图与测量，避免在预算不足时开新战场。
