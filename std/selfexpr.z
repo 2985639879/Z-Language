@@ -8746,10 +8746,16 @@ fn fe_fnptr_sig_ok(src: str, at: usize, n: usize) -> usize {
         while (p < n and fe_is_space_byte(src[p])) {
             p += 1;
         }
+        // 形参类型后面**必须**紧跟 `,` 或 `)`：否则 `fn (i64 i64) -> i64`（缺逗号）会被
+        // 数成 2 个形参并放行 —— 参考实现在那里报 E0104，我们放行就是"接受非法程序"（审计 t14）。
         if (p < n and src[p] == 44) {
             p += 1;
             continue;
         }
+        if (p < n and src[p] == 41) {
+            continue; // 交给循环顶部的 `)` 分支收尾
+        }
+        return usize_max();
     }
     while (p < n and fe_is_space_byte(src[p])) {
         p += 1;
@@ -8802,6 +8808,21 @@ fn fe_fnptr_num_params(src: str, ann_o: usize, ann_e: usize) -> usize {
         q += 1;
     }
     return np;
+}
+
+/// 函数指针值只能指向**返回标量**的函数（M3-288 审计）。
+/// 理由：间接调用点是 `mov rax,[槽]; call rax`，调用方在编译期不知道被调方是谁 ——
+/// 结构体返回要 sret 指针（退化成写 rdx 里的垃圾地址）、`-> str` 要两个返回通道，
+/// 两者都不可能在被调方未知时正确摆好。所以在这里（**绑定处**）就把"指向返回
+/// 结构体 / `str` 的函数"具名拒绝，而不是等到调用点静默错值。
+fn fe_fnptr_target_ok(ctx: *mut usize, src: str, no: usize, nl: usize) -> bool {
+    if (fe_fn_ret_struct1(ctx, src, no, nl) != 0) {
+        return false; // 返回结构体 → 需要 sret 指针，调用点不可能预先摆好
+    }
+    if (fe_fn_ret_str1(ctx, src, no, nl) != 0) {
+        return false; // 返回 `str` → 需要两个返回通道，同上
+    }
+    return true;
 }
 
 fn fe_annot_is_fnptr(src: str, ann_o: usize, ann_e: usize) -> bool {
@@ -17658,6 +17679,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * err = true;
                     return c;
                 }
+                if (fni3 != usize_max() and not fe_fnptr_target_ok(ctx, src, rn0, rn1 - rn0)) {
+                    fe_diag("selfexpr", "error[E0901]: `let ", src, vo, vl,
+                        ": fn (…) -> …` 的右值：--cc=self 的函数指针值只能指向**返回标量**的函数 —— 间接调用点是 `mov rax,[槽]; call rax`，调用方在编译期不知道被调方是谁，结构体返回要 sret 指针、`-> str` 要两个返回通道，都无法预先摆好（会静默错值/崩溃）");
+                    * err = true;
+                    return c;
+                }
                 if (fni3 == usize_max()) {
                     fe_diag("selfexpr", "error[E0901]: `let ", src, vo, vl,
                         ": fn (…) -> …` 的右值只支持**已声明的顶层函数名**（前向引用与局部名不可；`extern fn` 也不可）");
@@ -20082,8 +20109,19 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                                 *err = true;
                                 return c0;
                             }
-                            // 代码地址最后取（`mov rax,[rbp-字段槽]` 不碰实参寄存器）
-                            cc2 = cg_ld_q(code, cc2, *(ctx + FE_CTX_VBASE + rsym) + mfi2);
+                            // 代码地址最后取（不碰实参寄存器）。
+                            // **接收者是引用形参（`&T`/`&mut T`）时必须先解引用**：那种槽里
+                            // 存的是 pointee 的**地址**，直接 `+mfi2` 会读到相邻符号的帧槽
+                            // —— 轻则崩溃、重则静默调到别的函数（M3-288 子任务审计实测：
+                            // `fn run(api: &mut Api, v)` 里 `api.c(v)` 参考 11、本后端 20，退出码都是 0）。
+                            // 读路径（成员读）与写路径（成员赋值）本来就有这个分支，只有调用漏了。
+                            if (*(ctx + FE_CTX_VKIND + rsym) == FE_VK_REF) {
+                                cc2 = cg_ld_rax(code, cc2, *(ctx + FE_CTX_VBASE + rsym)); // mov rax,[rbp-地址槽]
+                                cc2 = cg_mem32(code, cc2, 0x48, 0x8b, 0, 0, (4294967296 - (mfi2
+                                    * 8)) as u32); // mov rax,[rax-8*字段]
+                            } else {
+                                cc2 = cg_ld_q(code, cc2, *(ctx + FE_CTX_VBASE + rsym) + mfi2); // mov rax,[rbp-字段槽]
+                            }
                             * (code + cc2) = 0xff; // call rax
                             * (code + (cc2 + 1)) = 0xd0;
                             cc2 += 2;
@@ -20720,6 +20758,12 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     if (fni5 == usize_max()) {
                         fe_diag("selfexpr", "error[E0901]: 函数名 `", src, no, nl,
                             "` 出现在**值位置**：--cc=self 只支持**已声明的顶层函数**的代码地址（前向引用 / 局部名 / `extern fn` 都不行）");
+                        * err = true;
+                        return c0;
+                    }
+                    if (not fe_fnptr_target_ok(ctx, src, no, nl)) {
+                        fe_diag("selfexpr", "error[E0901]: 函数名 `", src, no, nl,
+                            "` 作值时：--cc=self 的函数指针值只能指向**返回标量**的函数（结构体返回要 sret 指针、`-> str` 要两个返回通道，调用点预先摆不好 ⇒ 静默错值/崩溃）");
                         * err = true;
                         return c0;
                     }

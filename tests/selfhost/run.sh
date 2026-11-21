@@ -9891,6 +9891,115 @@ fn main() -> !void {
 ZEOF
     fl_same a1_table a1_table.z
 
+    # (a2) **经 `&mut` / `&` 引用形参做字段调用** —— 那种槽里存的是 pointee 地址，
+    #      必须两次解引用（地址槽 → 结构体 → 字段）。缺这一步会读到**相邻符号的帧槽**：
+    #      实测 `fn run(api: &mut Api, v)` 里 `api.c(v)` 参考 11、本后端 20（退出码都是 0），
+    #      另外两种形态直接段错误。（M3-288 审计发现；读/写路径本来就有这个分支，只有调用漏了。）
+    cat > "$FL/a2_refcall.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Api {
+    a: fn (i32) -> i32
+    b: fn (i32) -> i32
+    c: fn (i32) -> i32
+}
+
+fn inc(x: i32) -> i32 {
+    return x + 1;
+}
+
+fn dbl(x: i32) -> i32 {
+    return x * 2;
+}
+
+fn run_mut(api: &mut Api, v: i32) -> i32 {
+    let h: fn (i32) -> i32 = dbl;
+    return api.c(v);
+}
+
+fn run_ref(api: &Api, v: i32) -> i32 {
+    return api.a(v) + api.b(v);
+}
+
+fn main() -> !void {
+    var x: Api = Api { a: inc, b: dbl, c: inc };
+    io.print_int(run_mut(&mut x, 10) as i64);
+    io.newline();
+    io.print_int(run_ref(&x, 5) as i64);
+    io.newline();
+}
+ZEOF
+    fl_same a2_refcall a2_refcall.z
+
+    # (a3) 间接调用 0 实参与 4 实参（边界）
+    cat > "$FL/a3_arity0_4.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn zero() -> i32 {
+    return 7;
+}
+
+fn four(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    return a * 1000 + b * 100 + c * 10 + d;
+}
+
+fn main() -> !void {
+    let z: fn () -> i32 = zero;
+    let q: fn (i32, i32, i32, i32) -> i32 = four;
+    io.print_int(z() as i64);
+    io.newline();
+    io.print_int(q(1, 2, 3, 4) as i64);
+    io.newline();
+}
+ZEOF
+    fl_same a3_arity0_4 a3_arity0_4.z
+
+    # 反向 ⓪：函数指针值指向**返回结构体**的函数 —— 调用点无法摆 sret。
+    # 注：这种程序**前端**先报 E0202（`fn (...) -> P` 与 `fn (...) -> i32` 不符），所以这里
+    # 接受两种具名诊断之一；关键是 **不能产出二进制**（`--cc=self` 默认不过前端门，
+    # 后端若放行就会生成静默错值的产物 —— 那一条由 fl_refuse 的"binary produced anyway"挡住）。
+    cat > "$FL/b0_aggret.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct P {
+    x: i32
+    y: i32
+}
+
+fn mk() -> P {
+    return P { x: 4, y: 8 };
+}
+
+fn main() -> !void {
+    let f: fn (i32) -> i32 = mk;
+    io.print_int(f(5) as i64);
+    io.newline();
+}
+ZEOF
+    fl_refuse b0_aggret b0_aggret.z "E0202"
+
+    # 反向 ⓪2：`fn (i64 i64) -> i64`（缺逗号）—— 参考报 E0104，必须具名拒绝而不是数成 2 个形参
+    cat > "$FL/b0b_comma.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct S {
+    f: fn (i64 i64) -> i64
+}
+
+fn main() -> !void {
+    io.println("ok");
+}
+ZEOF
+    fl_refuse b0b_comma b0b_comma.z "函数指针类型的形状"
+
     # 反向 ①：5 个形参的函数指针类型（需要栈传参 ABI）
     cat > "$FL/b1_five.z" <<'ZEOF'
 module main;
