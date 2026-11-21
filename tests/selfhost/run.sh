@@ -1864,7 +1864,35 @@ fn take(y: i32) -> void {
 ZEOF
     sd_case arrparam arrparam.z "1 42"
 
-    # (d) 第 5 个整型实参：显式 E0901 点名（不出二进制）
+    # (d) 第 5 个整型实参：**M3-288 起已支持**（4 寄存器 + 4 栈），必须与参考逐字节一致；
+    #     新的边界挪到第 9 个实参（见下面的 rargs9）。
+    cat > "$SD/rargs5ok.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn five(a: i32, b: i32, c: i32, d: i32, e: i32) -> i32 {
+    return a * 10000 + b * 1000 + c * 100 + d * 10 + e;
+}
+
+fn six(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 {
+    return a + b + c + d + e + f;
+}
+
+fn eight(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) -> i32 {
+    return a + b + c + d + e * 10 + f * 100 + g * 1000 + h * 10000;
+}
+
+fn main() -> !void {
+    io.print_int(five(1, 2, 3, 4, 5) as i64);
+    io.print(" ");
+    io.print_int(six(10, 20, 30, 40, 50, 60) as i64);
+    io.print(" ");
+    io.print_int(eight(1, 2, 3, 4, 5, 6, 7, 8) as i64);
+    io.newline();
+}
+ZEOF
+    sd_case rargs5ok rargs5ok.z "12345 210 87660"
     cat > "$SD/rargs5.z" <<'ZEOF'
 module main;
 
@@ -1879,7 +1907,22 @@ fn main() -> !void {
     five(1, 2, 3, 4, 5);
 }
 ZEOF
-    sd_refuse rargs5 rargs5.z "超过 4 个整型实参寄存器"
+    # 新的边界：第 9 个实参（4 寄存器 + 4 栈 = 8 上限）必须具名拒绝、零二进制
+    cat > "$SD/rargs9.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn nine(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: i32) -> i32 {
+    return a + i;
+}
+
+fn main() -> !void {
+    io.print_int(nine(1, 2, 3, 4, 5, 6, 7, 8, 9) as i64);
+    io.newline();
+}
+ZEOF
+    sd_refuse rargs9 rargs9.z "实参上限"
 
     # (e) 前向调用的被调方其实**可失败**：回填终审必须拒绝（否则错误 tag 被静默丢掉）
     cat > "$SD/rfwd_fall.z" <<'ZEOF'

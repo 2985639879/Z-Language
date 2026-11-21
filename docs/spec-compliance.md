@@ -4183,3 +4183,27 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件；docs_check PASS。
 
 **实测**：`tests/selfhost/run.sh` **193 passed, 0 failed**；语料 38/57；`ccself_diff` identical 90 /
 differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件；docs_check PASS。
+
+## 附 342：M3-288（2026-11-21）— **栈传参 ABI 落地**：5..8 个实参可用，`--cc=self` 不再卡在 4 个
+
+- **能力**：直接调用支持 **4 个寄存器实参（rdi/rsi/rdx/rcx）+ 4 个栈实参**，上限 8。
+  * 调用方：`sub rsp,K`（K 取 16 的倍数，保住"call 处 rsp 16 对齐"这条全后端依赖的约定）
+    → 从帧槽 `mov rax,[槽]` → `mov [rsp+8*(i-4)],rax` → `call` → 紧贴 `add rsp,K`；
+  * 被调方：序言从 `[rbp+16+8*(preg-4)]` 读回存槽（`[rbp]`=旧 rbp、`[rbp+8]`=返回地址）；
+  * 常量拆开：`FE_MAX_REGS = 4`（寄存器）、`FE_MAX_ARGS = 8`（含栈），槽池上限随之一致。
+- **边界（实测，全部与参考逐字节 + 退出码一致）**：
+  实参 5/6/8 个；**5 实参 × 结构体返回（sret × 栈实参同时出现）**；**5 实参递归**；
+  实参位置含表达式（`five(1+1, 2*2, …)`）。
+- **具名拒绝**：第 **9** 个实参（超上限，零二进制）；**第 5 个及以后的非标量形参**
+  （切片 / `str` / 结构体按值 / 引用形参要多个寄存器槽或特殊搬运，跨"寄存器/栈"边界会让两侧
+  算法分叉 —— 在**序言里**统一具名拒绝）；间接调用与字段调用仍限 ≤4（未验，显式拒绝）。
+- **落地时踩的坑（已修并留注）**：栈形参的读回最初写成 `cg_mem32(..., regf=0, base=0, disp)`——
+  `base=0` 是 **rax**，于是变成 `mov rax,[rax+disp]` 野指针，运行时段错误。`[rbp+disp32]`
+  必须 `base=5`（rbp）。这正是"结构检查看不出、只有跑起来才炸"的那类。
+- **里程碑**：`z build --cc=self std/selfexpr.z` 的**下一个**阻塞点已不是实参个数，
+  而是 **`import std.fs`**（模块合并）—— 也就是说"后端自编"在实参 ABI 这一层已经打通。
+- **过期门禁更新（不放宽）**：门禁 66 里"第 5 个实参必须拒绝"的探针已过期，改成
+  ① 5/6/8 实参必须与参考逐字节一致（`rargs5ok`），② 新边界第 9 个实参必须具名拒绝（`rargs9`）。
+
+**实测**：`tests/selfhost/run.sh` **193 passed, 0 failed**；语料 38/57（本轮是 ABI 地基，不翻用例）；
+`ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；单测 1811 rc=0；fmt 345 文件。

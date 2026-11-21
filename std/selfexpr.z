@@ -541,7 +541,11 @@ fn cg_fslot(code: *mut u8, c: usize, rex: u8, op: u8, regf: u8, slot: usize) -> 
 /// 第 5 个及以后的整型实参**显式 E0901**（`fe_primary` 的实参循环处），绝不静默错位：
 /// r8 是"可失败结构体返回"的 sret 通道、r9 是"三个实参用满时的 sret"通道，
 /// 再往下没有空闲寄存器了。
-const FE_MAX_ARGS: usize = 4;
+/// 整型实参寄存器个数（rdi/rsi/rdx/rcx）。r8/r9 是 sret 通道，不能挪作实参。
+const FE_MAX_REGS: usize = 4;
+/// 实参上限 = 4 个寄存器 + 4 个**栈实参**（M3-288 起的栈传参 ABI）。
+/// 槽池也用它做上限，所以两处天然一致。
+const FE_MAX_ARGS: usize = 8;
 
 /// 第 i 个整型实参寄存器（rdi / rsi / rdx / rcx）的寄存器号。
 /// i >= FE_MAX_ARGS 的调用点/形参处一律先被显式拒绝（这里返回 rcx 只是兜底，
@@ -4682,9 +4686,20 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             // 这里兜住"callee 形参比调用点多"的畸形源码。两个方向必须同时拒绝。
             if (preg >= FE_MAX_ARGS) {
                 fe_diag("selfexpr", "error[E0901]: `", src, no, nl,
-                    "` 的形参超过 4 个整型实参寄存器（rdi/rsi/rdx/rcx；切片 `[]T` 与 `str` 形参各占两个）—— --cc=self 没有第 5 个实参寄存器（r8/r9 是结构体返回的 sret 通道）");
+                    "` 的形参超过实参上限（4 个寄存器 rdi/rsi/rdx/rcx + 4 个栈形参 = 8；切片 `[]T` 与 `str` 形参各占两个寄存器槽）—— 更宽的形参表需要另一套 ABI");
                 err = true;
                 break;
+            }
+            // **栈形参只支持标量**（占一个字）：切片 / `str` / 结构体按值 / 引用形参要么占
+            // 多个寄存器槽、要么要特殊搬运，跨"寄存器 / 栈"边界会让调用方与被调方对位置的
+            // 算法分叉（静默错位）。这一条把它们在**序言里**统一具名拒绝。
+            if (preg >= FE_MAX_REGS) {
+                if (*(ctx + FE_CTX_VKIND + pidx) == FE_VK_REF or psi != usize_max() or arrv != 0) {
+                    fe_diag("selfexpr", "error[E0901]: `", src, no, nl,
+                        "` 的第 5 个及以后的形参：--cc=self 的栈传参只支持**标量**形参（切片 / `str` / 结构体按值 / 引用形参要多个寄存器槽或特殊搬运），显式拒绝");
+                    err = true;
+                    break;
+                }
             }
             if (*(ctx + FE_CTX_VKIND + pidx) == FE_VK_REF) {
                 // **引用形参** `&T`：实参寄存器里是**被引用对象的地址**（参考实现的 `T*`）
@@ -4841,8 +4856,16 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 }
                 * (ctx + FE_CTX_VKIND + pidx) = usize_max();
                 * (ctx + FE_CTX_VBASE + pidx) = base;
-                // 64 位 spill：保留实参寄存器的高 32 位（枚举值按"打包字"跨函数传递）
-                c = cg_fslot(code, c, 0x48, 0x89, cg_arg_reg(preg), base);
+                // 64 位 spill：保留实参寄存器的高 32 位（枚举值按"打包字"跨函数传递）。
+                // **栈形参**（第 5..8 个，M3-288）：值在 `[rbp+16+8*(preg-4)]`
+                // （`[rbp]`=旧 rbp、`[rbp+8]`=返回地址、`[rbp+16]`=第一个栈实参）。
+                if (preg >= FE_MAX_REGS) {
+                    c = cg_mem32(code, c, 0x48, 0x8b, 0, 5, (16 + (preg - FE_MAX_REGS) * 8) as
+                        u32); // mov rax,[rbp+disp32]（base=5=rbp）
+                    c = cg_st_rax(code, c, base); // mov [rbp-槽],rax
+                } else {
+                    c = cg_fslot(code, c, 0x48, 0x89, cg_arg_reg(preg), base);
+                }
                 // `u64` / `usize` 形参：形参的值本身就可能 ≥ 2^63（i64 装不下），比较必须按
                 // **无符号**做（`fn gt0(u: u64) -> bool { return u > 0; }` 对 u64 最大值要得
                 // true，见 FE_CTX_U64W）。标记在**序言**里按形参类型置位，于是它随实参一起
@@ -20639,9 +20662,39 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // 实参全部求值完毕（实参位置的嵌套调用都已结束）→ **紧贴 `call`** 把帧槽搬进
             // rdi/rsi/rdx/rcx。这一步之后到 `call` 之间不再生成任何可能覆盖实参寄存器的指令。
             var akr: usize = 0;
-            while (akr < nargs) {
+            while (akr < nargs and akr < FE_MAX_REGS) {
                 c = cg_ld_argreg(code, c, akr, abase + akr); // mov reg[k],[rbp-实参槽]
                 akr += 1;
+            }
+            // **栈实参**（第 5..8 个，M3-288）：先 `sub rsp, K`（K 是 16 的倍数，保住
+            // "call 处 rsp 16 对齐"这条整个后端都依赖的约定），再从帧槽把值搬到
+            // `[rsp+8*(i-4)]`。被调方在序言里从 `[rbp+16+8*(i-4)]` 读回（`[rbp+8]` 是返回地址）。
+            // 只放**标量**：切片/`str` 实参各占两个寄存器槽，跨"寄存器/栈"边界会让两侧
+            // 对位置的算法分叉 —— 那种形态显式拒绝（见下面的检查）。
+            var stk_n: usize = 0;
+            var stk_k: usize = 0;
+            if (nargs > FE_MAX_REGS) {
+                stk_n = nargs - FE_MAX_REGS;
+                stk_k = stk_n * 8;
+                if (stk_n % 2 == 1) {
+                    stk_k += 8; // 补齐到 16 的倍数：call 处 rsp 必须 16 对齐
+                }
+                * (code + c) = 0x48; // sub rsp,K
+                * (code + (c + 1)) = 0x83;
+                * (code + (c + 2)) = 0xec;
+                * (code + (c + 3)) = stk_k as u8;
+                c += 4;
+                var si2: usize = 0;
+                while (si2 < stk_n) {
+                    c = cg_ld_q(code, c, abase + FE_MAX_REGS + si2); // mov rax,[rbp-实参槽]
+                    * (code + c) = 0x48; // mov [rsp+8*si2],rax
+                    * (code + (c + 1)) = 0x89;
+                    * (code + (c + 2)) = 0x44;
+                    * (code + (c + 3)) = 0x24;
+                    * (code + (c + 4)) = (si2 * 8) as u8;
+                    c += 5;
+                    si2 += 1;
+                }
             }
             // sret 指针（结构体返回的调用方空间）同样在这里才 lea。**结构体返回的 sret 约定**：
             //   * 可失败结构体返回（`Set!struct` / `!struct`）：指针走 **r8**，因为 rdx 已经
@@ -20708,6 +20761,14 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             * (code + c) = 0xe8;
             put32le(code, c + 1, 0);
             c += 5;
+            if (stk_k > 0) {
+                // 紧贴 call 之后恢复栈（rax 里的返回值不受影响）
+                *(code + c) = 0x48; // add rsp,K
+                * (code + (c + 1)) = 0x83;
+                * (code + (c + 2)) = 0xc4;
+                * (code + (c + 3)) = stk_k as u8;
+                c += 4;
+            }
             // `-> str` 的返回值：`call` 之后**紧贴地**把两个字溢出进调用方给的两格
             // （rax = ptr → ptr 槽、rdx = len → len 槽）。这之后 rdx 的值就没人依赖了，
             // 所以哪条指令先写无关紧要；这里不 clobber rax，`fe_primary` 的其余约定不变。
