@@ -392,7 +392,9 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
    局部变量在同一语句循环里传"待补返回"，外加两个共享小函数
    （`fe_emit_ret_value` / `fe_match_miss_trap`）。落地记录见
    [`selfexpr-match-value.md`](selfexpr-match-value.md) §7。
-2. **`error-payload`（4 例）** → 载荷 > 32 位要**第二条通道**（`rdx` 已被 tag 占用），非平凡。
+2. **`error-payload`（3 例）** → 施工图：[`selfexpr-error-payload.md`](selfexpr-error-payload.md)。
+   待做的三件：per-variant 载荷布局表（`FE_CTX_E_PM` 只有位图）、抛/接/绑定宽度、
+   `str`/结构体载荷需要的**可写暂存区**（ELF 今天只有一个 `PF_R|PF_X` 的 `PT_LOAD`，写不了）。
 3. **`generics`（5 例）** → 需要单态化，量最大的一块。
 4. **`fn-pointer` 的历史坑**（已翻，但别重犯）：不做**接收者类型跟踪**就**不要**放宽预扫描
    （M3-276 实测会把具名拒绝掉成未具名拒绝）；四块原子改动见
@@ -419,7 +421,7 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 
 | 桶 | 例数 | 首条诊断（原文摘录） | 需要的工程 |
 |---|---|---|---|
-| `error-payload` | 4 | 「错误载荷的类型 `str` / `u64` / `f64`：错误通道是 `rdx = (载荷 << 32) \| tag`，载荷只有**高 32 位**可用（只接受 i8/u8/i32/u32）」 | 载荷超过 32 位 ⇒ 需要**第二条通道**（rdx 已被 tag 占用）；或把大载荷改成"指针 + 运行时对象"。**非平凡** |
+| `error-payload` | 3 | 「错误载荷的类型 `str` / `u64` / `Code`：错误通道是 `rdx = (载荷 << 32) \| tag`，载荷只有**高 32 位**可用」 | 载荷 > 32 位 ⇒ 第二条通道或可写暂存区；施工图见 [`selfexpr-error-payload.md`](selfexpr-error-payload.md) |
 | ~~`match-value`~~ | **0** | ~~`errorsets.z`~~ | **已清空（M3-288）**；剩余 3 例（`u64`/`str`/`Code` 载荷）归到 `error-payload`，卡的是错误通道宽度而不是 `match` |
 | `generics` | 5 | 「fn 泛型或函数指针形状（`struct N<T>` / `fn n<T>` …）」 | 单态化器：类型参数替换 + 实例表 + 深度/预算限制。**最大的一块** |
 | `dyn-interface` | 1 | 接口不可 dyn（vtable） | vtable 布局 + 动态派发 |

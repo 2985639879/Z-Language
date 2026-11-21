@@ -26,6 +26,7 @@
 | [`language-abi.md`](language-abi.md) | 值表示、vtable 布局（含泛型 interface 实例）、运行时 extern API/错误码段 |
 | [`packages.md`](packages.md) | `z pkg`：清单/锁文件/离线命令/注册表协议/ed25519 签名/yank/cache |
 | [`selfexpr-ctx.md`](selfexpr-ctx.md) | `--cc=self` 后端的 **ctx 布局与复位边界**：每函数复位清单、两趟结构、`sym_arr` 的取值域陷阱（改后端前必读） |
+| [`selfexpr-error-payload.md`](selfexpr-error-payload.md) | 错误载荷 > 32 位的施工图：3 个用例各缺什么、为什么不能截断、寄存器对 vs 可写暂存区（ELF 现在只有一个 `PF_R\|PF_X` 的 `PT_LOAD`，写不了）、per-variant 布局表与 ctx 定宽区的整体后移清单（改后端前必读） |
 | [`selfexpr-match-value.md`](selfexpr-match-value.md) | `match` 作值的施工图：为什么 `fe_primary` 编不了、如何把 380 行语句级 match 抽成 `fe_match_stmt(vslot)`、`TAILK`/`LASTK` 契约与四条边界探针（改后端前必读） |
 | [`safety-checks.md`](safety-checks.md) | §8.4 安全检查消除模型、消融、测量方法学 v2/v3/v4 与数据（§1–§12） |
 | [`../adr/`](../adr/) | ADR-0001 工具链锁定、0002 C99 后端、0003 M1 范围、0004 `;` 语句 |
