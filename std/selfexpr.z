@@ -22496,8 +22496,15 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 if (std_sort == 1) {
                     // std.sort：源码已经合并完（见上面那段），这里没有别的检查要做
                 } else {
-                    fe_diag("selfexpr", "error[E0901]: `import ", src, no, nlen,
-                        "` — only `import std.io;` / `std.text;` / `std.core;` / `std.mem;` (builtin shims with a fixed surface) and `import std.sort;` (real source merge) are mapped by --cc=self; other standard-library imports are still unsupported (RFC-0089 M6 wall #1)");
+                    // 诊断要**说清缺什么**，不能只丢一句"不支持"：不同模块的缺口完全不同，
+                    // 一条笼统的话会让人以为它们是同一件事（M3-288 自举路线测量后改写）。
+                    if (nlen >= 6 and fe_slice_is(src, no, 6, "std.fs")) {
+                        fe_diag("selfexpr", "error[E0901]: `import ", src, no, nlen,
+                            "` —— `std.fs` 在 --cc=self 上还差两块：① 文件系统调用（open/read/write/close，要像 `io.*` 那样直连系统调用）；② `fs_read_file` 返回 `FsError!str`，需要**分配器**把读到的字节放进可写内存（本后端还没有堆）。这两块都没做，所以显式拒绝（RFC-0089 M6第 1 堵墙）");
+                    } else {
+                        fe_diag("selfexpr", "error[E0901]: `import ", src, no, nlen,
+                            "` — only `import std.io;` / `std.text;` / `std.core;` / `std.mem;` (builtin shims with a fixed surface) and `import std.sort;` (real source merge) are mapped by --cc=self; other standard-library imports are still unsupported (RFC-0089 M6 wall #1)");
+                    }
                     * ok = false;
                     @free(narea_raw, FE_MAX_MSG);
                     @free(buf_raw, FE_MAX_SRC);

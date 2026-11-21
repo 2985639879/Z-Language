@@ -4207,3 +4207,16 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件；docs_check PASS。
 
 **实测**：`tests/selfhost/run.sh` **193 passed, 0 failed**；语料 38/57（本轮是 ABI 地基，不翻用例）；
 `ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；单测 1811 rc=0；fmt 345 文件。
+
+## 附 343：M3-288（2026-11-21）— `import std.fs` 的拒绝改成"说出两块具体缺口"
+
+- **测量**（自举路线）：`z build --cc=self std/selfexpr.z` 在栈传参打通后的**下一个**阻塞点就是
+  `import std.fs`。后端自己用 `fs.fs_exists`(4 处) 与 `fs.fs_read_file`(3 处)，
+  写出产物则走 `selfelf.z`/`selfpe.z` 里的 `fs.fs_write_file`。
+- **缺口不是一句"标准库不支持"**：`std/fs.z` 只有 134 行、4 个 `extern fn`，真正缺的是
+  ① **文件系统调用**（open/read/write/close，要像 `io.*` 那样直连系统调用）；
+  ② **分配器** —— `fs_read_file` 返回 `FsError!str`，读到的字节得放进**可写内存**，而本后端还没有堆。
+- **改动**：`import` 拒绝按模块分流，`std.fs` 那条现在点名这两块；其它模块仍是原来的通稿。
+  门禁 107 钉住：必须被拒绝、零二进制，且诊断**必须同时含"文件系统调用"与"分配器"**。
+- **实测**：`tests/selfhost/run.sh` **194 passed, 0 failed**；语料 38/57；`ccself_diff` identical 90 /
+  differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。

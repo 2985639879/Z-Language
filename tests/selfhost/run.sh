@@ -10339,6 +10339,26 @@ else
     bad "core-on-PE gate: backend missing"
 fi
 
+
+# 107) **`import std.fs` 的诊断必须说清缺什么**（M3-288）
+#      自举路线上它是下一个阻塞点，但缺口是两块具体的东西（文件系统调用 + 分配器），
+#      不是"标准库不支持"这一句通稿。诊断说错话和静默失败一样糟，这条把它钉住。
+if [ -x "$TMP/zself" ]; then
+    printf 'module main;\nimport std.fs;\nfn main() -> !void { }\n' > "$TMP/impfs.z"
+    rm -f "$TMP/impfs.bin"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/impfs.z" -o "$TMP/impfs.bin" >"$TMP/impfs.log" 2>&1; then
+        bad "import std.fs must be refused (it is not merged yet)"
+    elif [ -e "$TMP/impfs.bin" ]; then
+        bad "import std.fs refused but still produced a binary"
+    elif ! grep -qF "文件系统调用" "$TMP/impfs.log" || ! grep -qF "分配器" "$TMP/impfs.log"; then
+        bad "import std.fs refusal does not name the two real gaps: $(head -2 "$TMP/impfs.log" | tr '\n' ' ')"
+    else
+        ok "import std.fs is refused BY NAME with the two actual gaps (file syscalls and an allocator for fs_read_file's str return), not a generic 'unsupported'"
+    fi
+else
+    bad "import std.fs diagnostic gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
