@@ -13,7 +13,29 @@ if [ ! -x "$Z" ]; then
     echo "selfhost tests: BLOCKED (zig-out/bin/z missing; run: zig build --prefix ./zig-out)"
     exit 2
 fi
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/z-selfhost.XXXXXX") || exit 2
+# **kill -9 挡不住 `trap`**：SIGKILL 不给进程任何执行机会，所以"本轮自己清"永远覆盖不了被杀的情况，
+# 只能靠**后继运行**回收。策略（快慢两条）：
+#   ① 目录名带 PID：`/tmp/z-selfhost.<pid>.XXXXXX`。启动时若那个 PID 已不存在 → 立刻删（毫秒级回收，
+#      不用等）；
+#   ② 兼容旧命名的 `z-selfhost.XXXXXX` 与编译器的 `zcg_test_*`：按 `-mmin +60` 兜底（并发跑的
+#      另一份不可能超过 60 分钟，所以不会误删）。
+for d in "${TMPDIR:-/tmp}"/z-selfhost.* "${TMPDIR:-/tmp}"/zcg_test_*; do
+    [ -d "$d" ] || continue
+    base=${d##*/}
+    pid=${base#z-selfhost.}
+    pid=${pid%%.*}
+    case "$pid" in
+        ''|*[!0-9]*) pid=0 ;;
+    esac
+    if [ "$pid" -gt 0 ] 2>/dev/null; then
+        kill -0 "$pid" 2>/dev/null && continue   # 那个进程还活着 → 不动
+        rm -rf "$d" 2>/dev/null || true
+        continue
+    fi
+    # 无 PID 的（旧命名 / zcg_test_*）：超过 60 分钟才删
+    find "$d" -maxdepth 0 -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+done
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/z-selfhost.$$.XXXXXX") || exit 2
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT HUP INT TERM
 

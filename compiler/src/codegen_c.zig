@@ -9052,12 +9052,45 @@ const TestBuilder = struct {
         try self.compileRunFilesExpect(c_source, expected_stdout, &.{}, 0, run_args);
     }
 
+    /// 清掉**上一轮被 kill -9 杀掉**时留下的 `/tmp/zcg_test_*`（只删 1 小时以前的，
+    /// 避免误删并发测试正在用的目录）。每个测试进程只扫一次。
+    fn sweepStaleZcgDirs(alloc: std.mem.Allocator) void {
+        _ = alloc;
+        const S = struct {
+            var done: bool = false;
+        };
+        if (S.done) return;
+        S.done = true;
+        var dir = std.fs.openDirAbsolute("/tmp", .{ .iterate = true }) catch return;
+        defer dir.close();
+        var it = dir.iterate();
+        const now_ns: i128 = std.time.nanoTimestamp();
+        const cutoff_ns: i128 = 3600 * std.time.ns_per_s;
+        while (it.next() catch null) |ent| {
+            if (ent.kind != .directory) continue;
+            if (!std.mem.startsWith(u8, ent.name, "zcg_test_")) continue;
+            const stamp_s = ent.name["zcg_test_".len..];
+            const stamp = std.fmt.parseInt(i128, stamp_s, 10) catch continue;
+            if (now_ns - stamp < cutoff_ns) continue; // 可能是正在跑的，留着
+            var path_buf: [256]u8 = undefined;
+            const path = std.fmt.bufPrint(&path_buf, "/tmp/{s}", .{ent.name}) catch continue;
+            std.fs.deleteTreeAbsolute(path) catch {};
+        }
+    }
+
     fn compileRunFilesExpect(self: *TestBuilder, c_source: []const u8, expected_stdout: []const u8, extra_sources: []const []const u8, expected_exit: u8, run_args: []const []const u8) !void {
         std.fs.cwd().access("runtime/zrt.c", .{}) catch return error.SkipZigTest;
         const zig = self.findZig() orelse return error.SkipZigTest;
+        // 临时目录**必须真的被删掉**：这里是 `zig build test` 里编译并运行生成 C 的地方，
+        // 每次调用建一个 `/tmp/zcg_test_<纳秒戳>`。以前完全没有清理逻辑 —— 反复跑测试会在
+        // /tmp 里累积成千上万个目录（实测 2736 个、约 1 GB）。两件事一起做：
+        //   ① `defer` 删除本目录：正常返回、出错、`return error...` 都会走到（kill -9 除外）；
+        //   ② 进程内**首次**进入时扫掉上一轮 kill -9 留下的陈旧目录（超过 1 小时的）。
+        sweepStaleZcgDirs(self.alloc);
         const stamp = std.time.nanoTimestamp();
         const dir = try std.fmt.allocPrint(self.alloc, "/tmp/zcg_test_{d}", .{stamp});
         try std.fs.makeDirAbsolute(dir);
+        defer std.fs.deleteTreeAbsolute(dir) catch {}; // ① 本目录：任何非 SIGKILL 退出都会删
         const c_path = try std.fmt.allocPrint(self.alloc, "{s}/program.c", .{dir});
         {
             var f = try std.fs.createFileAbsolute(c_path, .{});
