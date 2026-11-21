@@ -6,10 +6,14 @@
 #       z build examples/hello.z -o hello.exe
 #       sh tools/win_verify_real.sh            （在 Git Bash / MSYS2 / WSL 中均可）
 #
-#   **重要（如实说明）**：本脚本从未在真实 Windows 机器上执行过。
-#   仓库内的 tests/winrt 与 tests/wingui 只做**交叉编译 + PE 导入表静态检查**，
-#   不等于运行时验证。在没有真机的情况下，Windows 支持属于"编译期可用、
-#   运行时未验证"。此脚本的目的就是让真机验证可一键完成，并把结果如实记录。
+#   **重要（如实说明，M3-288 更新）**：真机验证现已是常态，但**走的是另一条路** ——
+#   `tools/win_verify_pe_output.sh`（在 Linux 侧编 ELF+PE、经 windows agent 把 .exe 送过去执行、
+#   再把真机 stdout/退出码与 ELF **逐字节**比对）；那条路每一轮都在跑并报 PASS
+#   （覆盖 io.* 含 print_char / std.text / std.core、函数指针含 &mut 接收者）。
+#
+#   而**本脚本自身**（在 Windows 机器上的 MSYS/Git-Bash 里就地跑）**仍然从未被执行过** ——
+#   不要因为仓库里已有真机结论，就误以为这条路径也被验证了。
+#   在它首次真机跑通之前，请把它当成"未验证的工具"，以 win_verify_pe_output.sh 为准。
 # ---------------------------------------------------------------------------
 set -u
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit 2
