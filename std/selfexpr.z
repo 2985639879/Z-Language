@@ -3180,8 +3180,11 @@ fn fe_unsupported_at(src: str) -> usize {
                         after_colon = true;
                     }
                 }
-                if (after_arrow or (after_colon and fe_in_struct_body(src, pos)) or
-                    fe_in_param_list(src, pos)) {
+                // `let f: fn (i32) -> i32 = dbl;`（M3-288）：`:` 之后的 fn 指针**标注**
+                // 现在也放行 —— 值是一枚代码地址（`lea rax,[rip+disp32]` + 重定位补丁），
+                // 变量登记 `SW == 200`，调用点走"间接调用"分支。签名仍只认
+                // 恰好 `fn (i32) -> i32`（其它形状的 ABI 本切片不做，放行会掉成静默失败）。
+                if (after_arrow or after_colon or fe_in_param_list(src, pos)) {
                     var pa = p + 1;
                     var ok2 = false;
                     while (pa < n and fe_is_space_byte(src[pa])) {
@@ -8715,6 +8718,24 @@ fn fe_elem_ty_span(src: str, from: usize, to: usize, eo: *mut usize, el: *mut us
     * eo = e2;
     * el = ee - e2;
     return true;
+}
+
+/// 标注文本是不是**函数指针类型** `fn (…) -> …`（M3-288）。
+/// 只判形状：去掉两端空白与 `:` 后必须以 `fn` 开头、紧跟 `(`。签名细节由
+/// `fe_unsupported_at` 的预扫描把关（只认 `fn (i32) -> i32`），这里不重复。
+fn fe_annot_is_fnptr(src: str, ann_o: usize, ann_e: usize) -> bool {
+    var p = ann_o;
+    while (p < ann_e and (fe_is_space_byte(src[p]) or src[p] == 58)) {
+        p += 1;
+    }
+    if (not fe_kw_word(src, p, "fn")) {
+        return false;
+    }
+    var q = p + 2;
+    while (q < ann_e and fe_is_space_byte(src[q])) {
+        q += 1;
+    }
+    return q < ann_e and src[q] == 40;
 }
 
 fn fe_annot_is_opt(src: str, from: usize, to: usize, wide: *mut bool) -> bool {
@@ -17497,6 +17518,99 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         var opt_ann = false;
         var opt_ann_wide = false;
         opt_ann = fe_annot_is_opt(src, ann_o, ann_e, &mut opt_ann_wide);
+        // **`let f: fn (i32) -> i32 = 顶层函数名;`**（M3-288）
+        //   值 = 一枚**代码地址**（`lea rax,[rip+disp32]` + `FE_PATCH_FN_MARK` 重定位补丁），
+        //   占一槽；符号登记 `SW = 200`，于是调用点的"间接调用"分支认得它。
+        //   只认"右值是**一个**顶层函数名"（`dud` 更复杂的形态 —— 三元、调用返回的函数值、
+        //   结构体字段里的函数指针 —— 本切片显式不做）。
+        if (is_let and vl > 0 and ann_e > ann_o and fe_annot_is_fnptr(src, ann_o, ann_e)) {
+            // `fe_skip_type_annot` 只吃到 `fn (i32` 的 `)` 前（它不认 `-> T` 的返回段），
+            // 所以这里**自己**从当前位置扫到 `=`，再取右值。
+            var rp0 = *pos;
+            var pd0: usize = 0;
+            while (rp0 < @len(src)) {
+                let ch0 = src[rp0];
+                if (ch0 == 40) {
+                    pd0 += 1;
+                } else if (ch0 == 41) {
+                    if (pd0 > 0) {
+                        pd0 -= 1;
+                    }
+                } else if (ch0 == 61 and pd0 == 0) {
+                    break;
+                } else if (ch0 == 59 and pd0 == 0) {
+                    break;
+                }
+                rp0 += 1;
+            }
+            if (rp0 < @len(src) and src[rp0] == 61) {
+                rp0 += 1;
+                while (rp0 < @len(src) and fe_is_space_byte(src[rp0])) {
+                    rp0 += 1;
+                }
+            }
+            let rn0 = rp0;
+            let rn1 = sx_scan_ident(src, rp0);
+            var after = rn1;
+            while (after < @len(src) and fe_is_space_byte(src[after])) {
+                after += 1;
+            }
+            if (rn1 > rn0 and after < @len(src) and src[after] == 59) {
+                let fni3 = fe_toplevel_fn_index(src, f_off, f_len, nf, rn0, rn1 - rn0);
+                // **形参个数必须与类型描述一致**：`fn (i32) -> i32` 只描述**一个**整型形参。
+                // 不查的话 `let g: fn (i32) -> i32 = add3;`（add3 有 3 个形参）会编出来，
+                // 调用 `g(7)` 只摆 1 个寄存器、被调方读另外两个形参寄存器里的垃圾 ——
+                // 静默错值。参考实现在这里报 E0202（实测）。
+                if (fni3 != usize_max() and *(f_np + fni3) != 1) {
+                    fe_diag("selfexpr", "error[E0901]: `let ", src, vo, vl,
+                        ": fn (i32) -> i32` 的右值形参个数必须为 1：`fn (…)` 类型在这个切片里只描述**一个整型形参**，而该函数声明的形参个数与之不符（参考实现报 E0202）");
+                    * err = true;
+                    return c;
+                }
+                if (fni3 == usize_max()) {
+                    fe_diag("selfexpr", "error[E0901]: `let ", src, vo, vl,
+                        ": fn (…) -> …` 的右值只支持**已声明的顶层函数名**（前向引用与局部名不可；`extern fn` 也不可）");
+                    * err = true;
+                    return c;
+                }
+                if (fe_patch_full(ctx)) {
+                    *err = true;
+                    return c;
+                }
+                let fslot = cg_slot_take(ctx, 1);
+                if (fslot == usize_max()) {
+                    *err = true; // cg_slot_take 已具名
+                    return c;
+                }
+                * (code + c) = 0x48; // lea rax,[rip+disp32]（代码地址，回填阶段补）
+                * (code + (c + 1)) = 0x8d;
+                * (code + (c + 2)) = 0x05;
+                put32le(code, c + 3, 0);
+                * (ctx + FE_CTX_PATCH_SITES + *(ctx + FE_CTX_NPATCH)) = c + 3;
+                * (ctx + FE_CTX_PATCH_DATA + *(ctx + FE_CTX_NPATCH)) = FE_PATCH_FN_MARK + fni3;
+                * (ctx + FE_CTX_NPATCH) = *(ctx + FE_CTX_NPATCH) + 1;
+                c += 7;
+                c = cg_st_rax(code, c, fslot); // 值 → 槽
+                if (fe_sym_full(*ns)) {
+                    *err = true;
+                    return c;
+                }
+                * (so + *ns) = vo;
+                * (sl + *ns) = vl;
+                * (ctx + FE_CTX_VKIND + *ns) = usize_max();
+                * (ctx + FE_CTX_VBASE + *ns) = fslot;
+                * (ctx + FE_CTX_ARR + *ns) = 0;
+                * (ctx + FE_CTX_SW + *ns) = 200; // 200 = 函数指针值（调用点据此走间接调用）
+                * ns += 1;
+                * pos = after + 1; // 吃掉 `;`
+                continue;
+            }
+            // 右值不是"单个顶层函数名"：**具名拒绝**（绝不落到通用路径的静默失败）。
+            fe_diag("selfexpr", "error[E0901]: `let ", src, vo, vl,
+                ": fn (…) -> …` 的右值：--cc=self 的函数指针值只支持**一个顶层函数名**（`let f: fn (i32) -> i32 = dbl;`）；条件/三元/调用返回的函数值、结构体字段里的函数指针、`extern fn` 都不在本切片内");
+            * err = true;
+            return c;
+        }
         // **尾表达式**：`catch |e| { write_str("x"); 7 }` 里的 `7` —— handler 块里"解析不出
         // 赋值语句"的位置按表达式求值，值写进结果槽（FE_CTX_TAILK），块到此结束；结果槽的值
         // 就是整个 catch 表达式的值。只在 handler 块的深度上开放（FE_CTX_TAILD），
@@ -20394,9 +20508,12 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 let fsym = fe_sym_find(so, sl, *ns, src, cno, cnl);
                 if (fsym != usize_max() and (*(ctx + FE_CTX_SW + fsym) == 200 or
                     fe_local_is_fn_value(src, cno, cnl))) {
-                    if (nargs != 1 or psret != usize_max() or pstr != usize_max()) {
+                    // 实参**已经**在 rdi/rsi/rdx/rcx 里（上面的 `cg_ld_argreg` 循环刚摆好），
+                    // 所以整型实参 0..4 个都走同一条路；只有 sret / `-> str` 这两条
+                    // 额外的返回通道不做（它们的 ABI 与直接调用共享，本切片显式拒绝）。
+                    if (nargs > 4 or psret != usize_max() or pstr != usize_max()) {
                         fe_diag("selfexpr", "error[E0901]: 间接调用 `", src, cno, cnl,
-                            "`：--cc=self 的函数指针切片只支持**恰好一个整型实参、无结构体返回、无 `-> str`**（RFC-0090 最小切片）");
+                            "`：--cc=self 的函数指针切片只支持**整型实参（≤4 个）、无结构体返回、无 `-> str`**（RFC-0090 最小切片）");
                         * err = true;
                         return c;
                     }

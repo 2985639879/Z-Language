@@ -9601,6 +9601,159 @@ else
     bad "aggregate-payload gate: backend missing"
 fi
 
+
+# 103) **函数指针值（`let f: fn (i32) -> i32 = 顶层函数名;`）+ 间接调用**（M3-288）
+#
+#     背景：RFC-0090 的最小切片只允许函数指针出现在**形参**位置，且间接调用只允许
+#     **恰好 1 个整型实参**。`std.iocp` 的 `WinApi` 注入表（`api.create_port =
+#     CreateIoCompletionPort;`）正是"函数值 + 间接调用"，所以这里把 let 绑定补上，
+#     并把间接调用的实参放宽到 0..4 个（实参寄存器在进入该分支前已经摆好，无需额外 ABI）。
+#
+#     判据：
+#       (a) 正向：`let f: fn (i32) -> i32 = dbl;` 之后 `f(5)` 与直接调用**逐字节一致**；
+#           形参位置的函数指针（既有路径）同样一致；
+#       (b) 反向（必须具名 E0901 且零二进制）：
+#           ① 右值是**前向引用**（函数声明在 let 之后）—— 本切片只认已扫描到的顶层函数；
+#           ② 右值形参个数 ≠ 1（`fn (i32) -> i32 = add3`）—— 只摆一个寄存器会让被调方
+#              读到垃圾（参考实现报 E0202）；
+#           ③ 右值是 `let g = add3;`（**没有 fn 类型标注**）—— 函数名出现在值位置仍具名拒绝。
+if [ -x "$TMP/zself" ]; then
+    FN="$TMP/fnptr"
+    rm -rf "$FN"; mkdir -p "$FN"
+    fn_bad=0; fn_msg=""
+    fn_same() {
+        rm -f "$FN/$1.rbin" "$FN/$1.sbin"
+        if ! ( cd "$FN" && "$Z" build "$2" -o "$FN/$1.rbin" ) >"$FN/$1.rlog" 2>&1; then
+            fn_bad=1; fn_msg="$fn_msg; $1(reference build failed)"; return
+        fi
+        if ! ( cd "$FN" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self "$2" -o "$FN/$1.sbin" ) >"$FN/$1.slog" 2>&1; then
+            fn_bad=1
+            fn_msg="$fn_msg; $1(--cc=self refused: $(grep -m1 -E 'error\[|selfexpr' "$FN/$1.slog"))"
+            return
+        fi
+        chmod +x "$FN/$1.rbin" "$FN/$1.sbin" 2>/dev/null || true
+        ( "$FN/$1.rbin" >"$FN/$1.r.out" 2>&1 ); fn_rr=$?
+        ( "$FN/$1.sbin" >"$FN/$1.s.out" 2>&1 ); fn_sr=$?
+        if [ "$fn_rr" != "$fn_sr" ]; then
+            fn_bad=1; fn_msg="$fn_msg; $1(exit $fn_rr vs $fn_sr)"; return
+        fi
+        if ! cmp -s "$FN/$1.r.out" "$FN/$1.s.out"; then
+            fn_bad=1
+            fn_msg="$fn_msg; $1(stdout differs: ref=[$(tr '\n' ' ' <"$FN/$1.r.out" | head -c 100)] cc=[$(tr '\n' ' ' <"$FN/$1.s.out" | head -c 100)])"
+            return
+        fi
+    }
+    fn_refuse() {
+        rm -f "$FN/$1.sbin"
+        if ( cd "$FN" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self "$2" -o "$FN/$1.sbin" ) >"$FN/$1.nlog" 2>&1; then
+            fn_bad=1; fn_msg="$fn_msg; $1(build unexpectedly succeeded)"; return
+        fi
+        if [ -e "$FN/$1.sbin" ]; then
+            fn_bad=1; fn_msg="$fn_msg; $1(binary produced anyway)"; return
+        fi
+        if ! grep -qF "$3" "$FN/$1.nlog"; then
+            fn_bad=1; fn_msg="$fn_msg; $1(missing named diagnostic '$3')"; return
+        fi
+    }
+
+    cat > "$FN/a1_let.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn dbl(x: i32) -> i32 {
+    return x * 2;
+}
+
+fn inc(x: i32) -> i32 {
+    return x + 1;
+}
+
+fn apply(p: fn (i32) -> i32, v: i32) -> i32 {
+    return p(v);
+}
+
+fn main() -> !void {
+    let f: fn (i32) -> i32 = dbl;
+    let g: fn (i32) -> i32 = inc;
+    io.print_int(f(5) as i64);
+    io.newline();
+    io.print_int(g(41) as i64);
+    io.newline();
+    io.print_int(apply(f, 10) as i64);
+    io.newline();
+    io.print_int(apply(g, 10) as i64);
+    io.newline();
+}
+ZEOF
+    fn_same a1_let a1_let.z
+
+    # ① 前向引用：函数声明在 let 之后
+    cat > "$FN/b1_fwd.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> !void {
+    let f: fn (i32) -> i32 = dbl;
+    io.print_int(f(5) as i64);
+    io.newline();
+}
+
+fn dbl(x: i32) -> i32 {
+    return x * 2;
+}
+ZEOF
+    fn_refuse b1_fwd b1_fwd.z "只支持**已声明的顶层函数名**"
+
+    # ② 形参个数不符
+    cat > "$FN/b2_arity.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn add3(a: i32, b: i32, c: i32) -> i32 {
+    return a + b + c;
+}
+
+fn main() -> !void {
+    let g: fn (i32) -> i32 = add3;
+    io.print_int(g(7) as i64);
+    io.newline();
+}
+ZEOF
+    fn_refuse b2_arity b2_arity.z "形参个数"
+
+    # ③ 没有 fn 类型标注的 `let g = add3;`
+    cat > "$FN/b3_untyped.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn dbl(x: i32) -> i32 {
+    return x * 2;
+}
+
+fn main() -> !void {
+    let g = dbl;
+    io.print_int(g(5) as i64);
+    io.newline();
+}
+ZEOF
+    fn_refuse b3_untyped b3_untyped.z "函数名"
+
+    if [ "$fn_bad" = "0" ]; then
+        ok "function pointers: a let-bound fn value (lea + reloc patch) is callable indirectly and matches the reference byte for byte, alongside the existing fn-pointer parameter path"
+        ok "function-pointer surface refusals are explicit E0901 with no binary (forward reference, arity mismatch, untyped fn value)"
+    else
+        bad "z build --cc=self fn-pointer gate" "$fn_msg"
+    fi
+else
+    bad "fn-pointer gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
