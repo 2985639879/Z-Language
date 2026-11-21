@@ -3622,7 +3622,21 @@ fn fe_unsupported_what(src: str, at: usize) -> str {
     // 可作形参 / `let` 标注 / 结构体字段），所以这句话**不能**再说"没有函数指针类型表示"
     // —— 诊断说错话和静默失败一样糟糕。剩下的拒绝是更具体的几条形状限制。
     if (fe_kw_word(src, at, "fn")) {
-        return " 函数指针类型的形状：--cc=self 只支持 `fn (T1, …, Tn) -> R`，其中 **0..4 个标量形参**（i8..u32 / u64 / i64 / usize / bool）与**标量返回**；5 个及以上形参需要栈传参 ABI，`str` / 切片 / 结构体形参或返回需要额外通道，泛型 `fn n<T>` 需要单态化 —— 这三类显式不做";
+        // **必须区分两种 `fn`**：`fn name<T>(…)` 是**泛型函数**（要单态化），
+        // `fn (…) -> …` 才是**函数指针类型**。混为一谈就是误报 —— 上一版把泛型函数
+        // 说成"函数指针形状不支持"，而函数指针类型其实早就支持了（M3-288 自测发现）。
+        let nn = @len(src);
+        var q0 = at;
+        while (q0 < nn and fe_is_ident_byte(src[q0])) {
+            q0 += 1; // 跳过 `fn` 关键字
+        }
+        while (q0 < nn and fe_is_space_byte(src[q0])) {
+            q0 += 1;
+        }
+        if (q0 < nn and src[q0] == 40) {
+            return " 函数指针类型的形状：--cc=self 只支持 `fn (T1, …, Tn) -> R`，其中 **0..4 个标量形参**（i8..u32 / u64 / i64 / usize / bool）与**标量返回**；5 个及以上形参需要栈传参 ABI，`str` / 切片 / 结构体形参或返回需要额外通道 —— 这几类显式不做";
+        }
+        return " 泛型函数（`fn name<T>(…)`）：--cc=self 不做单态化 —— 泛型函数要为每组类型实参各生成一份代码，本后端没有实例化表；请改用非泛型写法（或用 `struct` + 显式 `match` 派发）";
     }
     return " 泛型形状（`struct N<T>` / `fn n<T>` / `enum N<T>` / `impl<T>`）：--cc=self 不做单态化；请改用非泛型写法或显式 `match` 派发";
 }

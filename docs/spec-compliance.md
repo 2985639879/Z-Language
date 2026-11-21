@@ -4109,3 +4109,30 @@ differs 0 / refused 19 / refused-unnamed 0；单测 1811 rc=0；fmt 345 文件�
 
 **实测**：`tests/selfhost/run.sh` **191 passed, 0 failed**；语料 38/57；`ccself_diff` identical 90 /
 differs 0 / refused 19 / refused-unnamed 0；单测 1811 rc=0；fmt 345 文件；docs_check PASS。
+
+## 附 338：M3-288（2026-11-21）— 真机验"引用形参的字段调用"；修正一处**诊断张冠李戴**
+
+- **真机验证**：把上轮修的 P0（经 `&mut Api` 引用形参做字段调用要两次解引用）加进
+  `tools/win_verify_pe_output.sh` 的函数指针探针。真实 Windows x64 输出
+  `42 / 41 / 100 / 60`（最后一行是 `apply_mut(&mut api, 30)` → `dbl(30)`）、退出码 7，
+  与 ELF **逐字节一致**；`--check` 报 PASS。
+  这条正是"修前会读到相邻符号帧槽"的那段代码在 PE 上的同一份机器码 —— 现在两侧都对。
+- **诊断修正（误报也是缺陷）**：上一轮我把 `fe_unsupported_what` 的 `fn` 分支统一改成"函数指针类型的形状"，
+  于是**泛型函数** `fn id<T>(x: T) -> T` 也被说成"函数指针类型不支持"——而函数指针类型其实早已支持。
+  现在按 `fn` 后面的字符分流：`fn (` → 函数指针形状说明；`fn name<` → **泛型/单态化**说明。
+  实测三个 generics 用例的诊断现在分别是"泛型函数（`fn name<T>`）：不做单态化"（此前全是错的）。
+  门禁 104 新增探针 `b4_generic`：泛型函数必须被拒绝、且诊断**必须含"单态化"、不得含"函数指针类型的形状"**。
+- **剩余 19 例的精确分桶（本轮复核）**：
+
+  | 阻塞点 | 例数 | 用例 |
+  |---|---|---|
+  | 泛型/单态化 | 3 | `generics`、`generic_aggregates`、`comptime_params` |
+  | 泛型枚举（`struct NAME<T, comptime N>`） | 1 | `generic_enums` |
+  | `interface` / `impl`（dyn 分发） | 3 | `dyn_dispatch`、`generic_interfaces`、`generics_explicit` |
+  | `shared` 共享所有权 | 1 | `shared_class` |
+  | `f64`（浮点） | 2 | `core_math`（`clamp_f64`）、`error_payload_ext`（`f64` 载荷） |
+  | `import std.sync`（并发） | 2 | `channels`、`concurrency` |
+  | `import std.crypto` | 4 | `tls13_key_schedule`、`tls13_keyschedule`、`tls_aead_chacha20`、`tls_aes_gcm` |
+  | `import std.obs_rt` / `std.collections` | 2 | `x509_parse`、`xmod_struct_lit` |
+
+  结论：**没有"顺手能翻"的用例了** —— 每一桶都要一整块能力（单态化 / 接口分发 / 浮点 / 并发 + 5 个 std 模块的合并）。

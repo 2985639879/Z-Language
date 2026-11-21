@@ -100,6 +100,13 @@ fn apply(api: Api, a: i32, b: i32) -> i32 {
     return api.unary(a) + api.binary(a, b);
 }
 
+// 经 **`&mut` 引用形参**做字段调用：那种槽里存的是 pointee 地址，必须两次解引用。
+// 这条以前读过相邻符号的帧槽（参考 11、本后端 20，退出码都是 0）—— 只有真机能验到位。
+fn apply_mut(api: &mut Api, v: i32) -> i32 {
+    let h: fn (i32) -> i32 = dbl;
+    return api.unary(v);
+}
+
 fn main() -> i32 {
     let f: fn (i32) -> i32 = dbl;
     io.print_int(f(21) as i64);
@@ -109,6 +116,8 @@ fn main() -> i32 {
     io.newline();
     api.unary = dbl;
     io.print_int(api.unary(50) as i64);
+    io.newline();
+    io.print_int(apply_mut(&mut api, 30) as i64);
     io.newline();
     return 7;
 }

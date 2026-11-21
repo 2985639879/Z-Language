@@ -10102,6 +10102,34 @@ fn later(x: i32) -> i32 {
 ZEOF
     fl_refuse b3_fwd b3_fwd.z "只支持**已声明的顶层函数**"
 
+    # 反向 ④：**泛型函数**必须被说成"泛型/单态化"，不能说成"函数指针类型"（诊断不许张冠李戴）。
+    #        `fn name<T>(…)` 与 `fn (…) -> …` 在源码里都以 `fn` 开头，早先的判别把前者也说成
+    #        函数指针形状 —— 而函数指针类型其实早就支持了（M3-288 自测发现）。
+    cat > "$FL/b4_generic.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn id<T>(x: T) -> T {
+    return x;
+}
+
+fn main() -> void {
+    io.print_int(id(7) as i64);
+}
+ZEOF
+    rm -f "$FL/b4_generic.sbin"
+    if ( cd "$FL" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+        "$Z" build --cc=self b4_generic.z -o "$FL/b4_generic.sbin" ) >"$FL/b4_generic.nlog" 2>&1; then
+        fl_bad=1; fl_msg="$fl_msg; b4_generic(build unexpectedly succeeded)"
+    elif [ -e "$FL/b4_generic.sbin" ]; then
+        fl_bad=1; fl_msg="$fl_msg; b4_generic(binary produced anyway)"
+    elif ! grep -qF "单态化" "$FL/b4_generic.nlog"; then
+        fl_bad=1; fl_msg="$fl_msg; b4_generic(missing '单态化' in the diagnostic)"
+    elif grep -qF "函数指针类型的形状" "$FL/b4_generic.nlog"; then
+        fl_bad=1; fl_msg="$fl_msg; b4_generic(misreported a generic fn as a fn-POINTER shape)"
+    fi
+
     if [ "$fl_bad" = "0" ]; then
         ok "fn-pointer struct fields: literal init, field reassignment and calls through a field (0..4 int args, structs passed by value) all match the reference byte for byte - this is the WinApi injection-table shape IOCP needs"
         ok "fn-pointer type-shape boundaries are named refusals with no binary (5 params needs a stack-argument ABI, non-scalar params, forward-referenced fn value)"
