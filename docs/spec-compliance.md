@@ -4234,3 +4234,19 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件；docs_check PASS。
 - **每步的验收探针**已写进 `docs/self-hosting.md` 的依赖链表（写一个字节再读回、连续分配不重叠、
   文件读回内容与长度比对、错误路径的 tag 与参考一致、合并后进到下一道具名拒绝）。
 - **本轮不动代码**：这是路线图与测量，避免在预算不足时开新战场。
+
+## 附 345：M3-288（2026-11-21）— 更正上一条路线判断：**不需要可写段，分配器已经有了**
+
+- 上一条把真自举的依赖链写成"可写段 → 分配器 → 文件系统 → …"。**读代码后更正前两步**：
+  * `mem.heap_alloc` 在 ELF 侧**直接发 `mmap`（系统调用 9）**，`heap_free` 发 `munmap` ——
+    拿到的就是可写内存，**与段属性无关**。所以"必须先有可写段"是错的；
+  * PE 侧 `heap_alloc`/`heap_free` 按构造**具名拒绝**（Windows 没有裸 `mmap`，`VirtualAlloc` 未接）。
+- **更正后的下一堵墙**：`std.fs` 本身，而且应当做成**内置固定面**（按函数名映射系统调用），
+  **不要**合并 `std/fs.z` 源码 —— 那 134 行会带回 `extern fn` 与 `zrt_str_make` 等整套运行时依赖。
+  只差三个函数：`fs_exists`（`access`）、`fs_read_file`（`open`+`read`+`close`，缓冲区用 `mmap`）、
+  `fs_write_file`（`open`+`write`+`close`）；PE 侧对应 `GetFileAttributesA`/`CreateFileA`+
+  `ReadFile`/`WriteFile`+`CloseHandle`，并给 `.rdata` 加 IAT 条目（`selfpe.z` 常量表同步）。
+- **对目标 B 的连带结论**：IOCP 的 `OVERLAPPED` 不缺可写内存（同样用 `heap_alloc`），但**PE 侧要先接
+  `VirtualAlloc`**，否则 IOCP 在 PE 上仍卡在"没有分配器"这条具名拒绝上。
+- **教训**：路线图也必须"先测量再写"。上一版把两件已有的事（`mmap` 分配器）当成缺口，
+  会让下一轮去做一件本来不需要做的事。

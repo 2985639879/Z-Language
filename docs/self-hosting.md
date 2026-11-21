@@ -430,14 +430,24 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 
 | 步 | 缺口 | 为什么是它 | 验收探针（必须自带） |
 |---|---|---|---|
-| 1 | **可写段** | 现在 ELF 只有一个 `PF_R\|PF_X` 的 `PT_LOAD`（PE 只有 `.text` R\|X + `.rdata` R）—— 没有任何可写内存。分配器、`fs_read_file` 的缓冲区、结构体暂存区**全都压在它上面** | 写一个字节再读回；ELF/PE 各一份；真机 PE 必须验（段属性错 = 加载期就崩） |
-| 2 | **分配器** | `fs_read_file` 返回 `FsError!str`，读到的字节要放进可写内存。BSS/静态区 + bump 指针即可（不需要 free） | 连续分配不重叠、越界时**具名拒绝**（不许静默） |
+| ~~1~~ | ~~可写段~~ | **不需要**（M3-288 更正）：`mem.heap_alloc` 在 ELF 上直接发 `mmap`（系统调用 9），
+拿到的就是**可写内存**，不依赖任何段属性。原先以为"必须有可写段才能分配"是错的 | — |
+| ~~2~~ | ~~分配器~~ | **已经有了**：ELF 侧 `mem.heap_alloc`/`heap_free` = `mmap`/`munmap`（PE 侧按构造具名拒绝：
+Windows 没有裸 `mmap`，`VirtualAlloc` 未接） | 已有门禁（第 48 块堆用例 + arena 语料） |
 | 3 | **文件系统调用** | `fs.fs_exists` / `fs.fs_read_file` / `fs.fs_write_file` → `access`/`open`+`read`+`close`/`open`+`write`+`close`（PE 侧 `GetFileAttributesA`/`CreateFileA`+`ReadFile`/`WriteFile`+`CloseHandle`，后者要新 IAT 条目） | 读自己写出的文件、比对内容与长度；错误路径（文件不存在）要与参考同样的错误 tag |
 | 4 | 模块合并 | `std.fs`（134 行）真实源码合并；`std.sort` 已有先例 | 合并后语料/门禁全绿，且 `--cc=self std/selfexpr.z` 进到**下一道**具名拒绝 |
 | 5 | 单态化 | 语料 4 例 + 若干 std 模块 | 逐例翻桶 |
 
-**关键结论**：第 1 步（可写段）是所有后续步骤的地基，且**两个目标共用** —— IOCP 的
-`OVERLAPPED` 结构同样需要可写内存。所以下一轮应从这里开始，而不是从 `std.fs` 表面入手。
+**关键结论（已更正）**：真自举的下一堵墙**就是 `std.fs` 本身**，而且它应该在
+**内置固定面**里实现（像 `io.*` / `text.*` / `core.*` / `mem.*` 那样按函数名映射到系统调用），
+**不要**去合并 `std/fs.z` 的源码 —— 那 134 行会带回 `extern fn` 与 `zrt_str_make` 等一整套运行时依赖。
+
+具体只差三个函数：`fs_exists`（`access`）、`fs_read_file`（`open`+`read`+`close`，缓冲区用已有的
+`mmap`）、`fs_write_file`（`open`+`write`+`close`）。PE 侧对应 `GetFileAttributesA`/`CreateFileA`+
+`ReadFile`/`WriteFile`+`CloseHandle`，需要给 `.rdata` 加 IAT 条目（`selfpe.z` 的常量表要一起改）。
+
+IOCP 的 `OVERLAPPED` 也不缺可写内存 —— 同上，用 `mem.heap_alloc` 即可（**前提是 PE 侧接上
+`VirtualAlloc`**，否则 IOCP 在 PE 上仍会卡在这条具名拒绝上）。
 
 ### 方法学留档（这段最重要的资产）
 
