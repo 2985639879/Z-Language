@@ -4250,50 +4250,18 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                         * ((&mut sym_tyl[0]) as *mut usize + nsym - 1) = pos - tao;
                     }
                 } else if (fe_ident_is(src, pos, 2, "fn")) {
-                    // **函数指针形参**（RFC-0090 最小切片）：恰好 `fn (i32) -> i32`。
-                    // 标记走 `SW = 200`（序言里按类型文本判定），**不碰 sym_arr**
-                    // —— sym_arr 的取值会被序言当结构体池下标解释，塞自定义 VKIND 会越界。
-                    var fp = pos + 2;
-                    while (fp < @len(src) and (src[fp] == 32 or src[fp] == 9)) {
-                        fp += 1;
-                    }
-                    var fn_ok = false;
-                    if (fp < @len(src) and src[fp] == 40) {
-                        fp += 1;
-                        while (fp < @len(src) and (src[fp] == 32 or src[fp] == 9)) {
-                            fp += 1;
-                        }
-                        let q0 = fp;
-                        fp = sx_scan_ident(src, fp);
-                        let q1 = fp;
-                        while (fp < @len(src) and (src[fp] == 32 or src[fp] == 9)) {
-                            fp += 1;
-                        }
-                        if (q1 > q0 and fe_ident_is(src, q0, q1 - q0, "i32") and fp < @len(src)
-                            and src[fp] == 41) {
-                            fp += 1;
-                            while (fp < @len(src) and (src[fp] == 32 or src[fp] == 9)) {
-                                fp += 1;
-                            }
-                            if (fp + 1 < @len(src) and src[fp] == 45 and src[fp + 1] == 62) {
-                                fp += 2;
-                                while (fp < @len(src) and (src[fp] == 32 or src[fp] == 9)) {
-                                    fp += 1;
-                                }
-                                let r0 = fp;
-                                fp = sx_scan_ident(src, fp);
-                                if (fp > r0 and fe_ident_is(src, r0, fp - r0, "i32")) {
-                                    fn_ok = true;
-                                }
-                            }
-                        }
-                    }
-                    if (not fn_ok) {
+                    // **函数指针形参**：与变量位置**同一套形状校验**（M3-288 统一）。
+                    // 以前这里手写子解析、只认字面 `fn (i32) -> i32`，于是"支持 0..4 标量形参"
+                    // 只对 `let` 变量成立、对形参不成立（`fn (i64) -> i64` 形参被拒，
+                    // 而同样签名的变量能过）—— 两处不一致本身就是缺陷。
+                    let fpe = fe_fnptr_sig_ok(src, pos, @len(src));
+                    if (fpe == usize_max()) {
                         fe_diag("selfexpr", "error[E0901]: 函数指针类型的形参 `", src, pos, 2,
-                            " (…) -> …`：--cc=self 只接受**恰好** `fn (i32) -> i32` 作形参（RFC-0090 最小切片）；其它签名显式拒绝，绝不猜");
+                            " (…) -> …`：--cc=self 只支持 `fn (T1, …, Tn) -> R`（**0..4 个标量形参 + 标量返回**）；5 个及以上要栈传参 ABI，`str` / 切片 / 结构体形参或返回要额外通道，泛型签名要单态化 —— 这三类显式拒绝，绝不猜");
                         err = true;
                         break;
                     }
+                    let fp = fpe;
                     * ((&mut sym_tyo[0]) as *mut usize + nsym - 1) = pos;
                     * ((&mut sym_tyl[0]) as *mut usize + nsym - 1) = fp - pos;
                     pos = fp;

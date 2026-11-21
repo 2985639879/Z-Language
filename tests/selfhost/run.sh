@@ -8023,13 +8023,16 @@ FPSEOF
     else
         bad "fn-pointer slice no longer builds on one side"
     fi
-    # 边界：其它签名必须**具名**拒绝（0 / 2+ 参数、`-> void`），不能静默。
+    # 边界：**超出切片**的签名必须具名拒绝，不能静默。
+    # M3-288 起 0/1/2 个标量形参都已支持（见门禁 103 的 a2、104 的 a3），所以边界往上挪：
+    # 5 个形参（>4 要栈传参 ABI）、`str` 形参（要额外通道）、`-> void` 返回（不是标量）。
     FPB="$TMP/fnptr_bad"
     mkdir -p "$FPB"
-    printf 'module main;\nfn g(f: fn () -> i32) -> i32 { return 0; }\nfn main() -> i32 { return 0; }\n' > "$FPB/zero.z"
-    printf 'module main;\nfn g(f: fn (i32, i32) -> i32) -> i32 { return 0; }\nfn main() -> i32 { return 0; }\n' > "$FPB/two.z"
+    printf 'module main;\nfn g(f: fn (i32, i32, i32, i32, i32) -> i32) -> i32 { return 0; }\nfn main() -> i32 { return 0; }\n' > "$FPB/five.z"
+    printf 'module main;\nfn g(f: fn (str) -> i32) -> i32 { return 0; }\nfn main() -> i32 { return 0; }\n' > "$FPB/strp.z"
+    printf 'module main;\nfn g(f: fn (i32) -> void) -> i32 { return 0; }\nfn main() -> i32 { return 0; }\n' > "$FPB/voidr.z"
     FR_FAIL=0
-    for f in "$FPB"/zero.z "$FPB"/two.z; do
+    for f in "$FPB"/five.z "$FPB"/strp.z "$FPB"/voidr.z; do
         n=$(basename "$f" .z)
         rm -f "$FPB/$n.bin"
         if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$f" -o "$FPB/$n.bin" >"$FPB/$n.log" 2>&1; then
@@ -8041,7 +8044,7 @@ FPSEOF
         fi
     done
     if [ "$FR_FAIL" = "0" ]; then
-        ok "fn-pointer signatures outside the slice (0 params, 2 params) are refused BY NAME"
+        ok "fn-pointer signatures outside the slice (5 params, str param, void return) are refused BY NAME"
     fi
 else
     bad "fn-pointer gate: backend missing"
@@ -9716,6 +9719,40 @@ fn main() -> !void {
 }
 ZEOF
     fn_same a1_let a1_let.z
+
+    # (a2) **形参位置的函数指针**：与变量位置同一套形状（`fn (T1, …, Tn) -> R`，0..4 标量形参）。
+    #      以前形参只认字面 `fn (i32) -> i32`，同样签名的变量却能过 —— 两处不一致本身就是缺陷
+    #      （审计 t15/t27：`fn (i64) -> i64` 形参被具名拒绝）。
+    cat > "$FN/a2_param.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn dbl(x: i64) -> i64 {
+    return x * 2;
+}
+
+fn add2(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+fn apply64(p: fn (i64) -> i64, v: i64) -> i64 {
+    return p(v);
+}
+
+fn apply2(p: fn (i64, i64) -> i64, a: i64, b: i64) -> i64 {
+    return p(a, b);
+}
+
+fn main() -> i32 {
+    io.print_int(apply64(dbl, 21) as i64);
+    io.newline();
+    io.print_int(apply2(add2, 5, 6) as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    fn_same a2_param a2_param.z
 
     # ① 前向引用：函数声明在 let 之后
     cat > "$FN/b1_fwd.z" <<'ZEOF'
