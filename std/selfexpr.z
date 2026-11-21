@@ -3750,7 +3750,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_K_AB + FE_MAX_CONSTS or FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SW !=
         FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR or FE_CTX_ETO != FE_CTX_OVF_SITES + FE_MAX_OVF or
         FE_CTX_ETL != FE_CTX_ETO + FE_MAX_SYMS or FE_CTX_FN_W != FE_CTX_ETL + FE_MAX_SYMS or
-        FE_CTX_E_PW != FE_CTX_FN_W + FE_MAX_FNS or FE_CTX_SIZE != FE_CTX_E_PW + FE_MAX_ERRORS) {
+        FE_CTX_E_PW != FE_CTX_FN_W + FE_MAX_FNS or FE_CTX_SIZE != FE_CTX_E_PW + FE_CTX_E_PW_N) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
             "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         @free(data_raw, 8192);
@@ -3783,7 +3783,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SW != FE_CTX_K_ELEM + FE_MAX_CONSTS *
         CT_MAX_ARR or FE_CTX_ETO != FE_CTX_OVF_SITES + FE_MAX_OVF or FE_CTX_ETL != FE_CTX_ETO +
         FE_MAX_SYMS or FE_CTX_FN_W != FE_CTX_ETL + FE_MAX_SYMS or FE_CTX_E_PW != FE_CTX_FN_W +
-        FE_MAX_FNS or FE_CTX_SIZE != FE_CTX_E_PW + FE_MAX_ERRORS) {
+        FE_MAX_FNS or FE_CTX_SIZE != FE_CTX_E_PW + FE_CTX_E_PW_N) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：数据段/重定位区必须整体落在定宽表区之后）",
             "：这是**后端自身的缺陷**（插表/抬上限时漏了同步常量），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         @free(data_raw, 8192);
@@ -5803,7 +5803,11 @@ const FE_CTX_FN_W: usize = 1358;
 /// ① 抛点把载荷放 `rdx` 高 32 位还是 `r11`，② `match` arm 绑定按 i32 还是 64 位做运算。
 /// 放在定宽表区最右端（`FN_W` 之后）：只改 FE_CTX_SIZE 与一条断言，不用平移其它表。
 const FE_CTX_E_PW: usize = 1374;
-const FE_CTX_SIZE: usize = 1382;
+/// **必须比 FE_MAX_ERRORS 多一格**：错误 tag 是 **1 基**（`fe_ctx_scan_errors` 里 `etg = n + 1`，
+/// 0 = "没有错误"），而这张表是用 `ctx[E_PW + tag]` 直接寻址的 —— 只给 8 格时 **tag 8 会写到
+/// 表尾之后一格**（越界写进 ctx_buf 之外，恰好没炸而已，M3-288 由子任务审计发现）。
+const FE_CTX_E_PW_N: usize = FE_MAX_ERRORS + 1;
+const FE_CTX_SIZE: usize = 1383;
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
 const FE_MAX_DEFERS: usize = 4;
 /// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
@@ -6094,8 +6098,9 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
     }
 }
 
-fn fe_ctx_zero() -> [1382]usize {
-    return [1382]usize{
+fn fe_ctx_zero() -> [1383]usize {
+    return [1383]usize{
+        0,
         0,
         0,
         0,
@@ -9477,8 +9482,19 @@ fn fe_io_write_bool(code: *mut u8, c0: usize, ctx: *mut usize, data: *mut u8, er
     }
     var c = c0;
     if (*(ctx + FE_CTX_PE) == 1) {
-        // PE：句柄先拿到 r11（`test rax,rax` 不会碰 r11），两个分支只摆 rdx/r8d。
+        // PE：句柄先拿到 r11（两个分支只摆 rdx/r8d）。**但 `GetStdHandle` 是调用，返回句柄走 rax**
+        // —— 布尔值就在 rax 里，不保护它的话 `test rax,rax` 看到的是句柄（永远非 0）⇒
+        // **永远打印 "true"**。这在结构检查里完全看不出来（字节合法、无 syscall），
+        // 只有真机跑 `io.print_bool(1 == 0)` 才暴露（M3-288 实测）。
+        *(code + c) = 0x50; // push rax（保存布尔值）
+        c += 1;
+        * (code + c) = 0x50; // push rax（第二次只为保持 16 字节对齐）
+        c += 1;
         c = fe_pe_handle(code, c, 1);
+        * (code + c) = 0x58; // pop rax
+        c += 1;
+        * (code + c) = 0x58; // pop rax（布尔值回到 rax）
+        c += 1;
     }
     * (code + c) = 0x48; // test rax,rax（64 位）
     * (code + (c + 1)) = 0x85;

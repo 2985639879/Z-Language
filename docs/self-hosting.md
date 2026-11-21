@@ -38,6 +38,7 @@ bash tests/wingui/run.sh            # Win32 GUI 7 项
 bash tools/fmt_check.sh             # 格式化 300 文件
 bash tools/lint_gate.sh             # lint 65 文件
 bash tools/docs_check.sh            # 文档一致性
+bash tools/win_verify_pe_output.sh --want   # 真机 PE 输出回归（前半程：编 ELF+PE、跑 ELF、起下载服务）
 ```
 
 ## 交付结论（M3-288，最终版，如实）
@@ -344,6 +345,7 @@ zig build && zig build test            # 现行 Zig 版编译器（唯一可用�
 | M3-256 | **`std.mem.Arena` 实现**（init + 5 方法，16 字节对齐实测对齐参考）→ 语料 **32/57 → 33/57** | 166→168 |
 | M3-284/285/286/287 | **真机 Windows 抓出的 2 个真 bug**：函数尾声误发 `ExitProcess`、PE 下溢出检查被静默禁用（详见上文真机章节） | 175→177 |
 | M3-288 | **拒绝必须具名（第二批）**：`struct`/`enum` 池（8）、错误变体 tag 表（8）与**两处 ctx 布局断言**的静默 `*err = true` 现在都带 E0901 说明（预算类诊断写明「这是定宽预算，不是语言不支持」）；门禁 100 用「9 个 struct」「9 个错误变体名」把预算拒绝钉成具名 | 183→184 |
+| M3-288 | **真机 PE 输出回归脚本**：`tools/win_verify_pe_output.sh --want/--check`（ELF 期望值 + PE 结构自检[.text 零 syscall] + 真机输出逐字节比对）；用它抓到 `print_bool` 在 PE 上**永远打印 true**（`GetStdHandle` 覆盖了 rax 里的布尔值）—— 结构检查完全看不出的那类 | 186 不变 |
 | M3-288 | **PE 输出通道（goal B）**：`io.print/println/newline/print_int/print_uint/print_bool` 走 `GetStdHandle`+`WriteFile`；`.text` 从 512B 扩到**一页**（RVA 0x1000..0x2000，`.rdata`/IAT 的 RVA 一个字没改）；超容量**具名**拒绝；**真机实测输出与 ELF 逐字节一致** | 184→186 |
 | M3-288 | **`str` 载荷**：ptr→`r11`、len→`r10`；`catch` 绑定扩到 3 槽、`match` arm 绑定按字符串值登记（`io.print`/`@len` 可用）⇒ `error_payload_void.z` 翻掉 → 语料 **36/57 → 37/57**；门禁 99 同时钉住「可失败结构体/枚举返回 + catch」两条此前「无门禁覆盖」的槽布局 | 181→183 |
 | M3-288 | **错误载荷宽度**：`u64`/`i64`/`usize` 载荷走 **`r11`** 通道完整通过（门禁实证 `4294967297` 原样回来，不是截断成 1），窄载荷镜像成同一形态 ⇒ `error_payload.z` 翻掉 → 语料 **35/57 → 36/57**；门禁 98 = 2 条正向 + 3 条具名拒绝 | 179→181 |

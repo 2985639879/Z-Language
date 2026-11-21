@@ -8560,6 +8560,78 @@ fn main() -> !void {
 ZEOF
     wp_same a2_wide a2_wide.z
 
+    # (a3) 八个载荷变体：**tag 是 1 基的**，`FE_CTX_E_PW` 必须按 `FE_MAX_ERRORS + 1` 给格子
+    #      —— 只给 8 格时 tag 8 会写到表尾之后一格（越界写，恰好没炸而已；M3-288 由子任务审计发现）。
+    #      这条探针同时钉住"第 8 个变体的载荷能正确取回"。
+    cat > "$WP/a3_eight.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+error E {
+    v1: i32
+    v2: i32
+    v3: i32
+    v4: i32
+    v5: i32
+    v6: i32
+    v7: i32
+    v8: i32
+}
+
+fn f(k: i32) -> E!i32 {
+    if (k == 8) {
+        return error.v8(88);
+    }
+    if (k == 1) {
+        return error.v1(11);
+    }
+    return 0;
+}
+
+fn run(k: i32) -> i32 {
+    let v = f(k) catch |err| {
+        return match err {
+            .v1(a) => {
+                a
+            }
+            .v2(a) => {
+                a
+            }
+            .v3(a) => {
+                a
+            }
+            .v4(a) => {
+                a
+            }
+            .v5(a) => {
+                a
+            }
+            .v6(a) => {
+                a
+            }
+            .v7(a) => {
+                a
+            }
+            .v8(a) => {
+                a
+            }
+        };
+    };
+    return v;
+}
+
+fn main() -> !void {
+    io.print_int(run(8) as i64);
+    io.newline();
+    io.print_int(run(1) as i64);
+    io.newline();
+    io.print_int(run(9) as i64);
+    io.newline();
+}
+ZEOF
+    wp_same a3_eight a3_eight.z
+
     # (b2) 结构体载荷：同上
     cat > "$WP/b2_struct.z" <<'ZEOF'
 module main;
