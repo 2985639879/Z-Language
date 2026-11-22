@@ -460,7 +460,15 @@ IOCP 的 `OVERLAPPED` 也不缺可写内存 —— 同上，用 `mem.heap_alloc`
 ⇒ 上一轮那次"无诊断"更可能是**前端诊断被我自己的 grep 漏掉**（只搜了 `selfexpr: error`），
 而不是后端静默。下一轮复现时**把整份日志打出来**再判断，别只 grep 一种前缀。
 
-**根因已定位（M3-288 第二次尝试）**：`fs_write_file` 返回 `FsError!void`，所以它**只能**写成
+**根因已彻底定位（M3-288 第三次尝试，加了临时标记逐段追）**：语句+catch 的 `fs.` 调用现在能进入
+`fe_fs_expr`、三个实参都能正确解析、发射也跑完了 —— 卡在**最后一步**：
+`catch |e| { … }` 的 **handler 块**被通用语句路径当成"裸块语句"拒绝
+（`裸块语句{ — --cc=self 不支持把 { … } 单独作为语句`）。
+也就是说 handler 的发射同样只服务 `mem.`/arena 形状。
+⇒ 下一轮的最小改动不是 fs 发射器，而是**把 handler 块的发射抽出来给 `fs.` 也用**
+（`fs_write_file` 的字节发射本身已经验证过能解析到 `DBG-FS-ARGS-DONE`）。
+
+**根因（M3-288 第二次尝试的记录）**：`fs_write_file` 返回 `FsError!void`，所以它**只能**写成
 "语句 + `catch`"（`let v = … catch` 被前端拒绝：cannot bind a value of type 'void'）。
 而**"可失败调用语句 + catch" 这条路径只认 `mem.` / arena 句柄的调用**
 （`fe_mem_call_end` / `fe_arena_alloc_end`）—— `fs.` 的调用落进去就是**零诊断的静默失败**。
