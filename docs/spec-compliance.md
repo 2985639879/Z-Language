@@ -4388,3 +4388,22 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
 
 **实测**：`tests/selfhost/run.sh` **200 passed, 0 failed**（新增块 115）；语料 38/57，
 `ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
+
+## 附 354：M3-288（2026-11-23）— `fs_read_file` 可用（自举读源码的那条路）
+
+- **能力**：`fs.fs_read_file(path: str) -> FsError!str`（ELF）
+  = `open(O_RDONLY)` → `lseek(END)` 取长度 → `lseek(SET)` → `mmap(len+1)` → `read` → `close`；
+  返回 **ptr 在 rax、len 在 r11、tag 在 edx**。错误映射与 `std/fs.z` 一致：
+  `ENOENT→not_found(1)`、`EACCES→denied(2)`、`>16 MiB→too_large(4)`、其余 `io(3)`。
+- **实测**：普通文件 `@len` = 11 且内容 `hello-read` 与参考逐字节一致；空文件 `@len` = 0；
+  不存在的文件被 `catch` 捕获、退出码一致。
+- **踩到的真 bug（靠反汇编定位）**：两格溢出最初放在 `mov r11,[size]` **之前**，
+  存进去的是**旧 r11** —— 表现为 `@len` 恒为 `582`（内容却是对的，所以很容易漏）。
+  反汇编 `4001f4: mov %r11,-0x10(%rbp)` 紧跟 `4001fb: mov -0x40(%rbp),%r11` 就是证据。
+- **另一处结构性发现**：内置 `fs.*` 在 `fe_primary` 里是**提前返回**的，走不到用户函数那条
+  "call 之后溢出 rax/rdx"的代码 ⇒ 必须由 `fe_fs_expr` 自己按 `FE_CTX_SPEND` 溢出。
+- **门禁**：116 新增（普通/空/缺失三种文件）；107 按新契约改写（现在只剩 `fs_size` /
+  `fs_write_file` 在导入处具名拒绝）。
+
+**实测**：`tests/selfhost/run.sh` **201 passed, 0 failed**；语料 38/57，
+`ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。

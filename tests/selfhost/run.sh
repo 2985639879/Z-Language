@@ -10371,7 +10371,9 @@ if [ -x "$TMP/zself" ]; then
     # 但用到固定面之外的函数（`fs_write_file` / `fs_read_file` / `fs_size`）必须**在导入处就具名拒绝**。
     # 为什么在这里拒绝而不是代码生成处：`fs.fs_write_file(...) catch |e| {…}` 走的是"可失败调用语句"
     # 那条路（只认 mem/arena），落进去会是**零诊断**的静默失败（实测 `std/selfelf.z` 就是这样）。
-    printf 'module main;\nimport std.io;\nimport std.fs;\nfn main() -> !void {\n    let s = fs.fs_read_file("/tmp/x") catch |e| {\n        return;\n    };\n    io.print_int(@len(s) as i64);\n}\n' > "$TMP/impfs.z"
+    # 契约（M3-288）：`std.fs` 现在允许 `fs_exists` 与 `fs_read_file`；只剩 `fs_size` / `fs_write_file`
+    # 未接，用到它们在**导入处**具名拒绝。
+    printf 'module main;\nimport std.io;\nimport std.fs;\nfn main() -> !void {\n    let n = fs.fs_size("/tmp/x") catch |e| {\n        return;\n    };\n    io.print_int(n as i64);\n}\n' > "$TMP/impfs.z"
     rm -f "$TMP/impfs.bin"
     if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/impfs.z" -o "$TMP/impfs.bin" >"$TMP/impfs.log" 2>&1; then
         bad "std.fs import-with-write must be refused (write_file is not wired yet)"
@@ -10716,6 +10718,67 @@ ZEOF
     fi
 else
     bad "fallible-str gate: backend missing"
+fi
+
+
+# 116) **`fs_read_file` 可用**（M3-288，自举读源码的那条路）：open+lseek+mmap+read+close，
+#      返回 `FsError!str`（ptr 在 rax、len 在 r11、tag 在 edx）。
+#      判据：(a) 读一个已知内容的文件：@len 与内容与参考逐字节一致；
+#            (b) 不存在的文件 → catch 被触发、退出码一致；
+#            (c) 空文件 → @len == 0（边界）。
+if [ -x "$TMP/zself" ]; then
+    FR="$TMP/fsread"
+    rm -rf "$FR"; mkdir -p "$FR"
+    printf 'hello-read\n' > "$FR/in.txt"
+    : > "$FR/empty.txt"
+    cat > "$FR/r.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.fs;
+
+fn main() -> i32 {
+    let s = fs.fs_read_file(INPATH) catch |e| {
+        io.println("err-in");
+        return 91;
+    };
+    io.print_int(@len(s) as i64);
+    io.print(" ");
+    io.print(s);
+    let z = fs.fs_read_file(EMPTYPATH) catch |e| {
+        io.println("err-empty");
+        return 92;
+    };
+    io.print_int(@len(z) as i64);
+    io.newline();
+    let t = fs.fs_read_file("/nonexistent-z-file.txt") catch |e| {
+        io.println("caught");
+        return 93;
+    };
+    io.print_int(@len(t) as i64);
+    return 0;
+}
+ZEOF
+    sed "s|INPATH|\"$FR/in.txt\"|; s|EMPTYPATH|\"$FR/empty.txt\"|" "$FR/r.z" > "$FR/r2.z"
+    fr_bad=0; fr_msg=""
+    if ./zig-out/bin/z build "$FR/r2.z" -o "$FR/ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FR/r2.z" -o "$FR/self.bin" >"$FR/self.log" 2>&1; then
+        chmod +x "$FR/ref.bin" "$FR/self.bin" 2>/dev/null
+        "$FR/ref.bin" >"$FR/ref.out" 2>&1; fr_rr=$?
+        "$FR/self.bin" >"$FR/self.out" 2>&1; fr_sr=$?
+        if [ "$fr_rr" != "$fr_sr" ] || ! cmp -s "$FR/ref.out" "$FR/self.out"; then
+            fr_bad=1; fr_msg="ref=[$(tr '\n' '/' < "$FR/ref.out")]/$fr_rr self=[$(tr '\n' '/' < "$FR/self.out")]/$fr_sr"
+        fi
+    else
+        fr_bad=1; fr_msg="build failed: $(tail -2 "$FR/self.log" | tr '\n' ' ')"
+    fi
+    if [ "$fr_bad" = "0" ]; then
+        ok "fs_read_file works: length and bytes match the reference for a normal and an empty file, and a missing file is caught with the same exit code"
+    else
+        bad "fs_read_file gate" "$fr_msg"
+    fi
+else
+    bad "fs_read_file gate: backend missing"
 fi
 
 echo

@@ -11828,6 +11828,290 @@ fn fe_fs_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         }
         return c;
     }
+    if (fnl == 12 and fe_slice_is(src, fno, 12, "fs_read_file")) {
+        // `fs_read_file(path: str) -> FsError!str`（M3-288）
+        //   ELF：open(O_RDONLY) → lseek(END) 取长度 → lseek(SET) → mmap(len+1) → read → close
+        //   错误映射与 std/fs.z 一致：ENOENT→not_found(1)、EACCES→denied(2)、
+        //   超过 16 MiB→too_large(4)、其余→io(3)。
+        //   返回 ABI：ptr 在 rax、len 在 **r11**、tag 在 edx（成功 edx=0）。
+        var psc8: usize = 0;
+        let ps8 = fe_str_expr(code, c, &mut psc8, src, pos, err, so, sl, ns, f_off, f_len,
+            f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+        if (*err) {
+            return c;
+        }
+        c = psc8;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 41) {
+            fe_name_it("error[E0901]: `fs_read_file` 的实参表", "：只接受一个 `str` 路径实参");
+            * err = true;
+            return c;
+        }
+        * pos += 1;
+        let k8 = cg_slot_take(ctx, 4); // 0=fd 1=size 2=buf 3=栈分配量
+        if (k8 == usize_max()) {
+            *err = true;
+            return c;
+        }
+        // 路径拷到栈上并补 NUL
+        c = cg_ld_q(code, c, ps8 + 1);
+        * (code + c) = 0x48;
+        * (code + (c + 1)) = 0x83;
+        * (code + (c + 2)) = 0xc0;
+        * (code + (c + 3)) = 32;
+        c += 4;
+        * (code + c) = 0x48;
+        * (code + (c + 1)) = 0x83;
+        * (code + (c + 2)) = 0xe0;
+        * (code + (c + 3)) = 0xf0;
+        c += 4;
+        c = cg_st_rax(code, c, k8 + 3);
+        * (code + c) = 0x48; // sub rsp,rax
+        * (code + (c + 1)) = 0x29;
+        * (code + (c + 2)) = 0xc4;
+        c += 3;
+        c = cg_fslot(code, c, 0x48, 0x8b, 6, ps8); // mov rsi,[ptr]
+        * (code + c) = 0x48; // mov rdi,rsp
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xe7;
+        c += 3;
+        c = cg_fslot(code, c, 0x48, 0x8b, 1, ps8 + 1); // mov rcx,[len]
+        * (code + c) = 0xf3; // rep movsb
+        * (code + (c + 1)) = 0xa4;
+        c += 2;
+        * (code + c) = 0xc6; // mov byte [rdi],0
+        * (code + (c + 1)) = 0x07;
+        * (code + (c + 2)) = 0x00;
+        c += 3;
+        * (code + c) = 0x48; // mov rdi,rsp
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xe7;
+        c += 3;
+        * (code + c) = 0x31; // xor esi,esi（O_RDONLY）
+        * (code + (c + 1)) = 0xf6;
+        c += 2;
+        * (code + c) = 0xb8; // mov eax,2（SYS_open）
+        put32le(code, c + 1, 2);
+        c += 5;
+        * (code + c) = 0x0f; // syscall
+        * (code + (c + 1)) = 0x05;
+        c += 2;
+        c = cg_st_rax(code, c, k8); // fd
+        c = cg_ld_q(code, c, k8 + 3); // 分配量
+        * (code + c) = 0x48; // add rsp,rax
+        * (code + (c + 1)) = 0x01;
+        * (code + (c + 2)) = 0xc4;
+        c += 3;
+        c = cg_ld_q(code, c, k8); // fd
+        * (code + c) = 0x48; // test rax,rax
+        * (code + (c + 1)) = 0x85;
+        * (code + (c + 2)) = 0xc0;
+        c += 3;
+        * (code + c) = 0x0f; // js Lerr
+        * (code + (c + 1)) = 0x88;
+        let je8 = c + 2;
+        put32le(code, je8, 0);
+        c += 6;
+        // size = lseek(fd, 0, SEEK_END)
+        c = cg_fslot(code, c, 0x48, 0x8b, 7, k8); // mov rdi,[fd]
+        * (code + c) = 0x31; // xor esi,esi
+        * (code + (c + 1)) = 0xf6;
+        c += 2;
+        * (code + c) = 0xba; // mov edx,2
+        put32le(code, c + 1, 2);
+        c += 5;
+        * (code + c) = 0xb8; // mov eax,8（SYS_lseek）
+        put32le(code, c + 1, 8);
+        c += 5;
+        * (code + c) = 0x0f; // syscall
+        * (code + (c + 1)) = 0x05;
+        c += 2;
+        c = cg_st_rax(code, c, k8 + 1); // size
+        // size > 16 MiB → too_large(4)
+        * (code + c) = 0x48; // cmp rax,16777216
+        * (code + (c + 1)) = 0x3d;
+        put32le(code, c + 2, 16777216);
+        c += 6;
+        * (code + c) = 0x0f; // ja Ltoo
+        * (code + (c + 1)) = 0x87;
+        let jl8 = c + 2;
+        put32le(code, jl8, 0);
+        c += 6;
+        // lseek(fd, 0, SEEK_SET)
+        c = cg_fslot(code, c, 0x48, 0x8b, 7, k8); // mov rdi,[fd]
+        * (code + c) = 0x31; // xor esi,esi
+        * (code + (c + 1)) = 0xf6;
+        c += 2;
+        * (code + c) = 0x31; // xor edx,edx
+        * (code + (c + 1)) = 0xd2;
+        c += 2;
+        * (code + c) = 0xb8; // mov eax,8
+        put32le(code, c + 1, 8);
+        c += 5;
+        * (code + c) = 0x0f; // syscall
+        * (code + (c + 1)) = 0x05;
+        c += 2;
+        // buf = mmap(0, size+1, 3, 0x22, -1, 0)
+        * (code + c) = 0x31; // xor edi,edi
+        * (code + (c + 1)) = 0xff;
+        c += 2;
+        c = cg_fslot(code, c, 0x48, 0x8b, 6, k8 + 1); // mov rsi,[size]
+        * (code + c) = 0x48; // inc rsi
+        * (code + (c + 1)) = 0xff;
+        * (code + (c + 2)) = 0xc6;
+        c += 3;
+        * (code + c) = 0xba; // mov edx,3（PROT_READ|PROT_WRITE）
+        put32le(code, c + 1, 3);
+        c += 5;
+        * (code + c) = 0x41; // mov r10d,0x22（MAP_PRIVATE|MAP_ANONYMOUS）
+        * (code + (c + 1)) = 0xba;
+        put32le(code, c + 2, 34);
+        c += 6;
+        * (code + c) = 0x49; // mov r8,-1
+        * (code + (c + 1)) = 0xc7;
+        * (code + (c + 2)) = 0xc0;
+        put32le(code, c + 3, 4294967295);
+        c += 7;
+        * (code + c) = 0x45; // xor r9d,r9d
+        * (code + (c + 1)) = 0x31;
+        * (code + (c + 2)) = 0xc9;
+        c += 3;
+        * (code + c) = 0xb8; // mov eax,9（SYS_mmap）
+        put32le(code, c + 1, 9);
+        c += 5;
+        * (code + c) = 0x0f; // syscall
+        * (code + (c + 1)) = 0x05;
+        c += 2;
+        c = cg_st_rax(code, c, k8 + 2); // buf
+        * (code + c) = 0x48; // test rax,rax
+        * (code + (c + 1)) = 0x85;
+        * (code + (c + 2)) = 0xc0;
+        c += 3;
+        * (code + c) = 0x0f; // js Lerr
+        * (code + (c + 1)) = 0x88;
+        let je8b = c + 2;
+        put32le(code, je8b, 0);
+        c += 6;
+        // read(fd, buf, size)
+        c = cg_fslot(code, c, 0x48, 0x8b, 7, k8); // mov rdi,[fd]
+        c = cg_fslot(code, c, 0x48, 0x8b, 6, k8 + 2); // mov rsi,[buf]
+        c = cg_fslot(code, c, 0x48, 0x8b, 2, k8 + 1); // mov rdx,[size]
+        * (code + c) = 0x31; // xor eax,eax（SYS_read）
+        * (code + (c + 1)) = 0xc0;
+        c += 2;
+        * (code + c) = 0x0f; // syscall
+        * (code + (c + 1)) = 0x05;
+        c += 2;
+        c = cg_st_rax(code, c, k8 + 3); // nread（复用槽）
+        // close(fd)
+        c = cg_fslot(code, c, 0x48, 0x8b, 7, k8); // mov rdi,[fd]
+        * (code + c) = 0xb8; // mov eax,3（SYS_close）
+        put32le(code, c + 1, 3);
+        c += 5;
+        * (code + c) = 0x0f; // syscall
+        * (code + (c + 1)) = 0x05;
+        c += 2;
+        // nread != size → io
+        c = cg_ld_q(code, c, k8 + 3);
+        * (code + c) = 0x48; // cmp rax,[size]
+        * (code + (c + 1)) = 0x3b;
+        * (code + (c + 2)) = 0x85;
+        put32le(code, c + 3, (4294967296 - ((k8 + 1 + 1) * 8)) as u32);
+        c += 7;
+        * (code + c) = 0x0f; // jne Lerr
+        * (code + (c + 1)) = 0x85;
+        let je8c = c + 2;
+        put32le(code, je8c, 0);
+        c += 6;
+        // 成功：rax=buf、r11=size、edx=0
+        c = cg_ld_q(code, c, k8 + 2);
+        // 调用方给了两格目标（`FE_CTX_SPEND`）就**紧贴地**溢出：内置 `fs.*` 在 fe_primary 里
+        // 是提前返回的，走不到用户函数那条溢出代码，所以必须自己写。
+
+        * (code + c) = 0x4c; // mov r11,[size]
+        * (code + (c + 1)) = 0x8b;
+        * (code + (c + 2)) = 0x9d;
+        put32le(code, c + 3, (4294967296 - ((k8 + 1 + 1) * 8)) as u32);
+        c += 7;
+        * (code + c) = 0x31; // xor edx,edx
+        * (code + (c + 1)) = 0xd2;
+        c += 2;
+        // **r11 装好之后**再溢出（之前放在 `mov r11,[size]` 之前，存的是旧 r11 —— 实测 @len
+        // 恒为 582 那个垃圾值）。内置 `fs.*` 在 fe_primary 里提前返回，走不到用户函数那条
+        // 溢出代码，所以这里必须自己写。
+        {
+            let sp8 = *(ctx + FE_CTX_SPEND);
+            if (sp8 != usize_max()) {
+                *(code + c) = 0x48; // mov [ptr 槽],rax
+                * (code + (c + 1)) = 0x89;
+                * (code + (c + 2)) = 0x85;
+                put32le(code, c + 3, (4294967296 - ((sp8 + 1) * 8)) as u32);
+                c += 7;
+                * (code + c) = 0x4c; // mov [len 槽],r11
+                * (code + (c + 1)) = 0x89;
+                * (code + (c + 2)) = 0x9d;
+                put32le(code, c + 3, (4294967296 - ((sp8 + 1 + 1) * 8)) as u32);
+                c += 7;
+            }
+        }
+        * (code + c) = 0xe9; // jmp Lend
+        * (code + (c + 1)) = 0;
+        let jend8 = c + 1;
+        put32le(code, jend8, 0);
+        c += 5;
+        // Ltoo：too_large(4)
+        put32le(code, jl8, ((c as i64) - ((jl8 + 4) as i64)) as u32);
+        * (code + c) = 0xba; // mov edx,4
+        put32le(code, c + 1, 4);
+        c += 5;
+        * (code + c) = 0x31; // xor eax,eax
+        * (code + (c + 1)) = 0xc0;
+        c += 2;
+        * (code + c) = 0xe9; // jmp Lend
+        * (code + (c + 1)) = 0;
+        let jend8b = c + 1;
+        put32le(code, jend8b, 0);
+        c += 5;
+        // Lerr
+        put32le(code, je8, ((c as i64) - ((je8 + 4) as i64)) as u32);
+        put32le(code, je8b, ((c as i64) - ((je8b + 4) as i64)) as u32);
+        put32le(code, je8c, ((c as i64) - ((je8c + 4) as i64)) as u32);
+        * (code + c) = 0xba; // mov edx,3（io）
+        put32le(code, c + 1, 3);
+        c += 5;
+        * (code + c) = 0x48; // cmp rax,-2（ENOENT）
+        * (code + (c + 1)) = 0x83;
+        * (code + (c + 2)) = 0xf8;
+        * (code + (c + 3)) = 0xfe;
+        c += 4;
+        * (code + c) = 0x75; // jne +7
+        * (code + (c + 1)) = 7;
+        c += 2;
+        * (code + c) = 0xba; // mov edx,1（not_found）
+        put32le(code, c + 1, 1);
+        c += 5;
+        * (code + c) = 0x48; // cmp rax,-13（EACCES）
+        * (code + (c + 1)) = 0x83;
+        * (code + (c + 2)) = 0xf8;
+        * (code + (c + 3)) = 0xf3;
+        c += 4;
+        * (code + c) = 0x75; // jne +7
+        * (code + (c + 1)) = 7;
+        c += 2;
+        * (code + c) = 0xba; // mov edx,2（denied）
+        put32le(code, c + 1, 2);
+        c += 5;
+        * (code + c) = 0x31; // xor eax,eax
+        * (code + (c + 1)) = 0xc0;
+        c += 2;
+        put32le(code, jend8, ((c as i64) - ((jend8 + 4) as i64)) as u32);
+        put32le(code, jend8b, ((c as i64) - ((jend8b + 4) as i64)) as u32);
+        if (not cg_slot_mark(ctx, k8)) {
+            *err = true;
+            return c;
+        }
+        return c;
+    }
     fe_diag("selfexpr", "error[E0901]: `fs.", src, fno, fnl,
         "` — std.fs 的固定面目前只有 `fs_exists(path: str) -> bool`（`fs_read_file` / `fs_write_file` 还未接：前者要 `open`+`read`+`close`，缓冲区用 `mem.heap_alloc` 的 `mmap`；后者要 `open`+`write`+`close`）");
     * err = true;
@@ -17181,13 +17465,16 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * err = true;
                         return c;
                     }
-                    if (memp5 == 0 and arena_p5 == 0 and fe_fn_fallible(ctx, src, call_o, ca5 -
-                        call_o) == 2) {
+                    // 内置模块 `fs.*`（fs_read_file 可失败）不在用户函数表里，下面的
+                    // `fe_fn_fallible` 查不到它 ⇒ 先认模块名，不要误判成"前向引用"。
+                    let isfs5 = ca5 - call_o == 2 and fe_slice_is(src, call_o, 2, "fs");
+                    if (not isfs5 and memp5 == 0 and arena_p5 == 0 and fe_fn_fallible(ctx, src,
+                        call_o, ca5 - call_o) == 2) {
                         *err = true; // 已知被调方不可失败：`try`/`catch` 无意义，显式拒绝
                         return c;
                     }
-                    if (memp5 == 0 and arena_p5 == 0 and fe_fn_fallible(ctx, src, call_o, ca5 -
-                        call_o) == 0) {
+                    if (not isfs5 and memp5 == 0 and arena_p5 == 0 and fe_fn_fallible(ctx, src,
+                        call_o, ca5 - call_o) == 0) {
                         fe_diag("selfexpr", "error[E0901]: `try`/`catch` 的被调方 `", src, call_o,
                             ca5 - call_o,
                             "` 在本处**尚未登记**（前向引用）：可失败性未知，--cc=self 不靠猜生成错误通道（猜「不可失败」会把残留 edx 当错误 tag，猜「可失败」会把真错误吞掉）；请把被调方的声明提前到调用之前");
@@ -17386,11 +17673,26 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     // （ptr 在 rax、len 在 **r11**、edx 是错误 tag）。这里在 `call` **之前**就
                     // 拿好两格并把基槽登记进 `FE_CTX_SPEND`，让 `fe_primary` 在 `call` 之后
                     // 紧贴地溢出 rax/r11（它已按被调方是否可失败选对寄存器）。
-                    let isstr5 = fe_fn_ret_str1(ctx, src, call_o, ca5 - call_o) != 0;
+                    // `fs.fs_read_file(...)` 返回 `FsError!str` —— 内置面不在用户函数表里，
+                    // 所以要按"模块名 + 函数名"识别成 str 返回（否则结果会被当成标量）。
+                    var fsread5 = false;
+                    if (isfs5) {
+                        var fq9 = ca5;
+                        ce_skip_ws(src, &mut fq9);
+                        if (ce_peek(src, fq9) == 46) {
+                            fq9 += 1;
+                            ce_skip_ws(src, &mut fq9);
+                            let fqo9 = fq9;
+                            let fqe9 = sx_scan_ident(src, fq9);
+                            fsread5 = fqe9 - fqo9 == 12 and fe_slice_is(src, fqo9, 12,
+                                "fs_read_file");
+                        }
+                    }
+                    let isstr5 = fe_fn_ret_str1(ctx, src, call_o, ca5 - call_o) != 0 or fsread5;
                     var str5: usize = usize_max();
                     var sprev5: usize = usize_max();
                     if (isstr5) {
-                        str5 = cg_slot_take(ctx, 2);
+                        str5 = cg_slot_take(ctx, 4); // [ptr,len] + catch 绑定的 [tag,payload]
                         if (str5 == usize_max()) {
                             *err = true;
                             return c;
@@ -17616,7 +17918,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         continue;
                     }
                     // 槽预算：结果槽 + 绑定槽（tag）+ 绑定的载荷槽 + `str` 载荷的 len 槽
-                    let cslot5 = cg_slot_take(ctx, 4);
+                    // 字符串结果的两格在 `call` 之前就占好了（FE_CTX_SPEND），直接沿用，
+                    // 不再拷贝 —— 少一次搬动就少一处可能对不齐的槽。
+                    let cslot5 = if (isstr5) {
+                        str5
+                    } else {
+                        cg_slot_take(ctx, 4)
+                    };
                     if (cslot5 == usize_max() or *ns + 2 > FE_MAX_SYMS) {
                         *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                         return c;
@@ -17653,15 +17961,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * (code + c) = 0x75; // jne 错误路径（rel8 回填）
                     * (code + (c + 1)) = 0;
                     c += 2;
-                    if (isstr5) {
-                        // 两格字符串：ptr 与 len 都搬到结果变量（结果槽 0/1）
-                        c = cg_ld_q(code, c, str5);
-                        c = cg_store_slot(code, c, cslot5);
-                        c = cg_ld_q(code, c, str5 + 1);
-                        c = cg_store_slot(code, c, cslot5 + 1);
-                    } else {
+                    if (not isstr5) {
                         c = cg_store_slot(code, c, cslot5); // 成功：值 → 结果槽
                     }
+                    // 字符串：ptr/len 已由 callee 紧贴 `call` 溢出进 str5/str5+1（= 结果槽 0/1）
                     let jend5 = c;
                     * (code + c) = 0xe9; // jmp 结束
                     put32le(code, c + 1, 0);
@@ -21410,7 +21713,10 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // 所以哪条指令先写无关紧要；这里不 clobber rax，`fe_primary` 的其余约定不变。
             if (pstr != usize_max()) {
                 c = cg_st_rax(code, c, pstr); // mov [rbp-ptr 槽],rax
-                if (fe_fn_fallible(ctx, src, cno, cnl) == 1) {
+                // 内置 `fs.fs_read_file` 也是"可失败 str"（callee 名是模块名 `fs`，
+                // 用户函数表里查不到），所以这里同时认模块名。
+                if (fe_fn_fallible(ctx, src, cno, cnl) == 1 or (cnl == 2 and fe_slice_is(src,
+                    cno, 2, "fs"))) {
                     // **可失败 `!str`**：len 在 **r11**（rdx 是错误 tag）
                     c = cg_fslot(code, c, 0x4c, 0x89, 3, pstr + 1); // mov [rbp-len 槽],r11
                 } else {
@@ -23227,9 +23533,9 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 // 那条路（只认 mem/arena），落进去会是**零诊断**的静默失败
                 // （实测：`std/selfelf.z` 就因此变成 "fails with NO diagnostic"）。
                 if (fe_src_has_word(src, "fs.fs_write_file") or fe_src_has_word(src,
-                    "fs.fs_read_file") or fe_src_has_word(src, "fs.fs_size")) {
+                    "fs.fs_size")) {
                     fe_diag("selfexpr", "error[E0901]: `import ", src, no, nlen,
-                        "` —— `std.fs` 的固定面目前只有 `fs_exists(path: str) -> bool`（直连 `access`）；`fs_read_file`（要 `open`+`read`+`close`，缓冲区用 `mem.heap_alloc` 的 `mmap`）、`fs_write_file`（`open`+`write`+`close`）、`fs_size`（`stat`）**尚未接入**，所以显式拒绝");
+                        "` —— `std.fs` 的固定面目前是 `fs_exists`（`access`）与 `fs_read_file`（open+lseek+mmap+read+close）；`fs_write_file` 与 `fs_size`（`stat`）尚未接入，所以显式拒绝");
                     * ok = false;
                     @free(narea_raw, FE_MAX_MSG);
                     @free(buf_raw, FE_MAX_SRC);
