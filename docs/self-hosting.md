@@ -450,7 +450,17 @@ Windows 没有裸 `mmap`，`VirtualAlloc` 未接） | 已有门禁（第 48 块�
 IOCP 的 `OVERLAPPED` 也不缺可写内存 —— 同上，用 `mem.heap_alloc` 即可（**前提是 PE 侧接上
 `VirtualAlloc`**，否则 IOCP 在 PE 上仍会卡在这条具名拒绝上）。
 
-**`fs_write_file` 的失败尝试（M3-288，已回退，勿重复踩）**：按 `open`→`write`→`close` 发射、
+**`fs_write_file` 的失败尝试（M3-288，已回退）—— 分析已修正**：
+上一版笔记说"零诊断的静默失败"，后续实测**不能这么断言**。复测确认了两件相关事实：
+① `let t: i32 = match e { … }`（catch 里的**嵌套** `match` 作值）是**具名**拒绝
+（`match` 作值（嵌套表达式位置）），不是静默；
+② 参考实现在**推断错误集**上做 `match` 会报 E0608（要求 `else` 分支，M2-1 证明不了穷尽），
+而 `FsError` 这种**具名错误集**可以穷尽 —— 所以 `fs_write_file(...) catch |e| { return match e {…}; }`
+在参考侧是合法的（实测参考跑出 `ok 1 err 1` 并写出 `ABC\n`）。
+⇒ 上一轮那次"无诊断"更可能是**前端诊断被我自己的 grep 漏掉**（只搜了 `selfexpr: error`），
+而不是后端静默。下一轮复现时**把整份日志打出来**再判断，别只 grep 一种前缀。
+
+原笔记（保留上下文）：按 `open`→`write`→`close` 发射、
 并按 `ENOENT→not_found` / `EACCES→denied` / 其余 `io` 映射错误 tag 的实现在**成功路径上是对的**，
 但与 `match e { … }`（在 `catch` 里把 FsError 映射成整数）配合时出现**零诊断的静默失败**，
 本会话预算不足以定位。下一轮动手前先做两件事：
