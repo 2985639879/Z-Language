@@ -644,6 +644,9 @@ ELF/PE 各打一次，看槽号从哪一步开始分叉。
 
 ```text
 tests/selfhost/run.sh        197 passed, 0 failed
+tests/wingui/run.sh          9 passed, 0 failed      （PE 侧 GUI 导入表 + 交叉编译）
+tests/winrt/run.sh          15 passed, 0 failed      （含 IOCP 夹具与 TLS 导入表）
+tools/check_platform_matrix.sh  198/198 (full)
 tools/ccself_report.sh       compiles 38/57, identical 38/57
 tools/ccself_diff.sh         identical 90, differs 0, refused 19, refused-unnamed 0
 zig build test               1811 rc=0
