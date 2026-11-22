@@ -4357,3 +4357,20 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
 
 **实测**：`tests/selfhost/run.sh` **199 passed, 0 failed**；语料 38/57，
 `ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
+
+## 附 352：M3-288（2026-11-23）— `!str` 返回 ABI 的 callee 侧（len 走 r11）+ 三处静默拒绝具名
+
+- **ABI 扩展**：`fn f() -> E!str` 现在在**被调方**成立 —— 返回值是两个机器字
+  **ptr 在 rax、len 在 r11**，`edx` 留给错误 tag（成功清零）。原来 `-> str` 用 rdx 放 len，
+  与可失败函数的 tag 通道冲突，因此整条被拒绝（`std.fs.fs_read_file` 正是这个形状，卡住自举）。
+- **调用方尚未接通**（两格目标槽 FE_CTX_SPEND 在 `try` / `catch` 路径上都还没登记）⇒
+  `let s = f() catch …`、`try f()`、`return f() catch …` 三种形态**全部具名拒绝**，
+  并说清"值是两个机器字、len 在 r11、这条路径没准备两格目标"。**绝不静默**：
+  实测这三种形态改前都是零诊断失败。
+- 顺带把两处 `*err = true`（无诊断）改成具名：非可失败函数里的 `try`、以及 `let` 绑定的
+  前向引用判定之外的 reject 面。
+- **下一步**：把两格目标（ptr/len）接到 `try`/`catch` 两条路径（`let NAME = CALL() catch` 与
+  `return CALL() catch`），随后 `std.fs` 的 `fs_read_file` 才能实现。
+
+**实测**：`tests/selfhost/run.sh` **199 passed, 0 failed**；语料 38/57，
+`ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。

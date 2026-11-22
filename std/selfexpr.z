@@ -4480,13 +4480,10 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                     // **语句形态**（`try f();` / `f() catch |e| { … };`），没有可绑定的结果。
                     ret_void = true;
                 } else if (fe_ident_is(src, pvo, pva - pvo, "str")) {
-                    // `-> !str`：rdx 既是错误 tag 通道（成功 edx = 0）又要放 len —— **真实冲突**，
-                    // 没有第三个通道。点名叫停（绝不只交出 ptr、把 len 丢掉）。
-                    fe_diag("selfexpr", "error[E0901]: 函数的返回类型是可失败字符串（`-> !", src, pvo, pva -
-                        pvo,
-                        "`）：--cc=self 的 `-> str` 用 **rdx 放 len**，而可失败函数的 rdx 已经是错误 tag 通道（成功 edx = 0、失败 edx 低 32 = tag / 高 32 = 载荷）—— 同一寄存器要装两个东西，没有第三个返回值通道；请改成不可失败的 `-> str`，或用出参/返回结果枚举");
-                    err = true;
-                    break;
+                    // **`-> !str`（可失败字符串）**：ptr 在 rax、len 在 **r11**、错误 tag 在 edx
+                    // （成功 edx = 0）。r11 只是返回值通道，不参与错误载荷（那个走 rdx 的高 32 位
+                    // 与 r11/r10 只在**抛出点**用于载荷，返回路径上不冲突）。
+                    rets = true;
                 } else {
                     let fsi = fe_ctx_find_struct(ctx, src, pvo, pva - pvo);
                     if (fsi != usize_max()) {
@@ -4591,12 +4588,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                             // `Set!void`：同 `!void` —— 没有值可回传，只有语句形态
                             ret_void = true;
                         } else if (fe_ident_is(src, pvo2, pva2 - pvo2, "str")) {
-                            // `Set!str`：同 `!str` —— rdx 同时要放 len 和错误 tag，真实冲突。
-                            fe_diag("selfexpr", "error[E0901]: 函数的返回类型是可失败字符串（`-> ", src, pvo2,
-                                pva2 - pvo2,
-                                "!str`）：--cc=self 的 `-> str` 用 **rdx 放 len**，而可失败函数的 rdx 已经是错误 tag 通道；没有第三个返回值通道 —— 请改成不可失败的 `-> str`，或用出参/返回结果枚举");
-                            err = true;
-                            break;
+                            // `Set!str`：同 `!str` —— ptr 在 rax、len 在 r11、tag 在 edx。
+                            rets = true;
                         } else {
                             let fsi2 = fe_ctx_find_struct(ctx, src, pvo2, pva2 - pvo2);
                             if (fsi2 != usize_max()) {
@@ -13270,6 +13263,26 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 mvslot = mvs;
                 continue; // 语句循环会看到 `match`，由 match 分支编它
             }
+            // **可失败 `!str` 调用的 `return … catch`**：两格目标（ptr + len）这条路径没有准备
+            // ⇒ **具名拒绝**，绝不静默（M3-288 实测：以前是零诊断失败）。
+            if (sc_tk_start(src, *pos)) {
+                let rc6 = fe_call_end(src, *pos);
+                if (rc6 != usize_max()) {
+                    var rq6 = rc6;
+                    ce_skip_ws(src, &mut rq6);
+                    let ro6 = *pos;
+                    let ra6 = sx_scan_ident(src, ro6);
+                    if (fe_kw(src, rq6, "catch") and ra6 > ro6 and fe_fn_ret_str1(ctx, src, ro6,
+                        ra6 - ro6) != 0 and fe_fn_fallible(ctx, src, ro6, ra6 - ro6) == 1) {
+                        fe_diag("selfexpr",
+                            "error[E0901]: `return` 一个可失败字符串调用（`-> !str`）再 `catch` `", src, ro6, ra6
+                            - ro6,
+                            "`：值是两个机器字（ptr 在 rax、len 在 **r11**、edx 是错误 tag），这条 `return … catch` 路径没有为它准备两格目标槽 —— 请先 `let s = … catch` 之外改用不可失败 `-> str`，或改成返回错误枚举/出参");
+                        * err = true;
+                        return c;
+                    }
+                }
+            }
             // `return S { … };`（**结构体字面量直接作返回值**）：本后端不发这条路径
             // （sret 目标槽要先按字段逐个写，字面量分支只覆盖 `let x = S { … }`）。
             // 以前它掉到 calc 的兜底 `bad expression`（**未具名拒绝**）—— 差分测试的生成
@@ -13643,7 +13656,20 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 }
                 c = rsc;
                 c = cg_ld_q(code, c, rsb); // mov rax,[rbp-ptr 槽]
-                c = cg_ld_rdx(code, c, rsb + 1); // mov rdx,[rbp-len 槽]
+                if (*(ctx + FE_CTX_FALL) != 0) {
+                    // **可失败 `!str`**：rdx 是错误 tag 通道 ⇒ len 走 **r11**
+                    // （成功时 edx 必须为 0，所以先清 tag 再装 len）
+                    *(code + c) = 0x4c; // mov r11,[rbp-len 槽]
+                    * (code + (c + 1)) = 0x8b;
+                    * (code + (c + 2)) = 0x9d;
+                    put32le(code, c + 3, (4294967296 - ((rsb + 1 + 1) * 8)) as u32);
+                    c += 7;
+                    * (code + c) = 0x31; // xor edx,edx（成功）
+                    * (code + (c + 1)) = 0xd2;
+                    c += 2;
+                } else {
+                    c = cg_ld_rdx(code, c, rsb + 1); // mov rdx,[rbp-len 槽]
+                }
                 ce_skip_ws(src, pos);
                 if (ce_peek(src, *pos) == 59) {
                     *pos += 1;
@@ -17169,7 +17195,20 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         return c;
                     }
                     if (is_try5 and *(ctx + FE_CTX_FALL) == 0) {
-                        *err = true; // 非可失败函数里 `try`：没有地方传播，显式拒绝
+                        fe_diag("selfexpr", "error[E0901]: 不可失败函数里的 `try` `", src, call_o, ca5 -
+                            call_o,
+                            "`：`try` 要把错误向外传播，而本函数没有错误通道（返回类型不是 `!T`）—— 请改成 `catch` 就地处理，或把本函数的返回类型改成 `!T`");
+                        * err = true;
+                        return c;
+                    }
+                    // **可失败 `!str` 调用的两格目标**（ptr 在 rax、len 在 r11）：`try` 形态同样
+                    // 需要一个两格目标槽，这条路径没准备 ⇒ **具名拒绝**，绝不静默（M3-288）。
+                    if (memp5 == 0 and arena_p5 == 0 and fe_fn_ret_str1(ctx, src, call_o, ca5 -
+                        call_o) != 0 and fe_fn_fallible(ctx, src, call_o, ca5 - call_o) == 1) {
+                        fe_diag("selfexpr", "error[E0901]: 可失败字符串返回（`-> !str`）的调用 `", src,
+                            call_o, ca5 - call_o,
+                            "`：值是两个机器字（ptr 在 rax、len 在 **r11**，edx 是错误 tag），而 `try`/`catch` 这条路径目前没有为它准备两格目标槽 —— 改成不可失败 `-> str`，或改成返回错误枚举/出参");
+                        * err = true;
                         return c;
                     }
                     if (memp5 == 0 and fe_fn_void(ctx, src, call_o, ca5 - call_o) == 1) {
@@ -17342,6 +17381,17 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         continue;
                     }
                     // --- `let NAME = CALL(...) catch |e| ... ;` ---
+                    // **可失败 `!str` 调用的两格目标**：值 = ptr(rax) + len(**r11**)，需要一个
+                    // 两格目标槽；这条路径目前只登记了结构体 sret（FE_CTX_PSRET），字符串的两格
+                    // 目标（FE_CTX_SPEND）还没在这里接上 ⇒ **具名拒绝**，绝不静默（M3-288）。
+                    if (fe_fn_ret_str1(ctx, src, call_o, ca5 - call_o) != 0 and fe_fn_fallible(
+                        ctx, src, call_o, ca5 - call_o) == 1) {
+                        fe_diag("selfexpr", "error[E0901]: 可失败字符串返回（`-> !str`）的调用 `", src,
+                            call_o, ca5 - call_o,
+                            "`：值是两个机器字（ptr 在 rax、len 在 **r11**，edx 是错误 tag），而这条 `catch` 路径目前没有为它准备两格目标槽 —— 先把结果改成不可失败 `-> str`，或改成返回错误枚举/出参");
+                        * err = true;
+                        return c;
+                    }
                     let cret5 = fe_fn_struct_ret(ctx, src, call_o, ca5 - call_o);
                     var sbase5: usize = usize_max();
                     if (cret5 != usize_max()) {
