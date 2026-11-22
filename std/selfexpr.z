@@ -15604,6 +15604,49 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     }
                 }
             }
+            // **非 `[0..]` 的切片形态**：`let t = s[1..]` / `let t = a[i..j]` / `let t = a[..n]`
+            // 以前从这里掉出去 → **零诊断失败**（实测 `let t = s[1..];` 就是这样）。
+            // --cc=self 目前只做**整数组切片** `ARR[0..]`（ptr+len 两槽），其它一律具名拒绝。
+            if (ce_peek(src, save7) != 0) {
+                var rq7 = save7 + 3;
+                ce_skip_ws(src, &mut rq7);
+                let ro7 = rq7;
+                let re7 = sx_scan_ident(src, rq7);
+                var rk7 = re7;
+                while (rk7 < @len(src) and (src[rk7] == 32 or src[rk7] == 9 or is_line_end(src[
+                    rk7]))) {
+                    rk7 += 1;
+                }
+                if (re7 > ro7 and rk7 < @len(src) and src[rk7] == 61) {
+                    rk7 += 1;
+                    ce_skip_ws(src, &mut rk7);
+                    let so7 = rk7;
+                    let se7 = sx_scan_ident(src, rk7);
+                    var sk7 = se7;
+                    while (sk7 < @len(src) and (src[sk7] == 32 or src[sk7] == 9)) {
+                        sk7 += 1;
+                    }
+                    if (se7 > so7 and sk7 < @len(src) and src[sk7] == 91) {
+                        // `ID[…]`：**只有出现 `..` 才是切片**（`[i]` 是普通下标，放行给下面的路径）
+                        var dj7 = sk7 + 1;
+                        var has_dd: bool = false;
+                        while (dj7 + 1 < @len(src) and src[dj7] != 93) {
+                            if (src[dj7] == 46 and src[dj7 + 1] == 46) {
+                                has_dd = true;
+                                break;
+                            }
+                            dj7 += 1;
+                        }
+                        if (has_dd) {
+                            fe_diag("selfexpr", "error[E0901]: 切片初始化式 `", src, so7, dj7 + 2 -
+                                so7,
+                                "…`：--cc=self 只支持**整数组切片** `ARR[0..]`（`let s2 = arr[0..];`）；`[a..]` / `[..b]` / `[a..b]` 这类**部分切片**还没有按 ptr+len 生成 —— 显式拒绝，绝不按无效切片算下去");
+                            * err = true;
+                            return c;
+                        }
+                    }
+                }
+            }
             * pos = save7;
         }
         // let NAME = [N]T{ e0, e1, ... } ;  （数组字面量）
