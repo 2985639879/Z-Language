@@ -4271,3 +4271,19 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件；docs_check PASS。
 
 **实测**：`tests/selfhost/run.sh` **195 passed, 0 failed**；语料 38/57；`ccself_diff` identical 90 /
 differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
+
+## 附 347：M3-288（2026-11-22）— 堵掉"模块限定调用的语句形态 catch"这条静默路径
+
+- **两轮卡点的真根因（本轮定位并修复）**：`fs_write_file` 返回 `FsError!void` ⇒ 只能写成
+  **"语句 + `catch`"**（`let v = … catch` 被前端拒绝：`cannot bind a value of type 'void'`）。
+  而 `fe_call_end` **只认 `ident(`**，`fs.fs_write_file(…)` 连"语句 + catch"这条分支都进不去，
+  整条语句落到通用路径 —— **零诊断**失败。前两轮我分别误判为"寄存器/求值问题"与"静默发射 bug"，
+  实际是**解析层就没进对分支**。
+- **修法**：① `fe_call_end` 认识**模块限定调用**（恰好一个点 + 第二个标识符）；
+  ② 语句+catch 分支对 `fs.` **具名拒绝**，说清"`void` 返回只能作语句 + catch，而这条路径还只认
+  `mem.` / arena 的调用形状"。`mem.heap_alloc(...) catch` 等既有形态不受影响（`mem` 是独立标识符）。
+- **顺带确认一个既有静默缺口（未修，记录在案）**：`let p = mem.heap_alloc(8) catch |e| { return 1; };`
+  在变更前后**都是零诊断失败**（用 `git stash` 对照验证，非本轮引入）。
+- **门禁 109**：语句形态的 `fs.` 调用必须**具名**拒绝、零二进制。
+
+**实测**：`tests/selfhost/run.sh` **196 passed, 0 failed**；语料 38/57；fmt 345 文件；docs_check PASS。

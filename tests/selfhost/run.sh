@@ -10437,6 +10437,28 @@ else
     bad "fs gate: backend missing"
 fi
 
+
+# 109) **语句形态的 `fs.` 可失败调用必须具名拒绝**（M3-288）
+#     根因记录：`fs_write_file` 返回 `FsError!void` ⇒ 只能写成"语句 + catch"；
+#     而 `fe_call_end` 原先只认 `ident(`，`fs.fs_write_file(…)` 连那条分支都进不去，
+#     整条语句落到通用路径**零诊断**失败（两轮都卡在这里）。现在：① `fe_call_end` 认
+#     "模块限定调用"（恰好一个点）；② 语句+catch 对 `fs.` **具名拒绝**，说明它还没接上。
+if [ -x "$TMP/zself" ]; then
+    printf 'module main;\nimport std.io;\nimport std.fs;\nfn main() -> !void {\n    var b: [2]u8 = [2]u8{ 65, 10 };\n    fs.fs_write_file("/tmp/x", (&mut b[0]) as *mut u8, 2) catch |e| {\n        return;\n    };\n}\n' > "$TMP/fsstmt.z"
+    rm -f "$TMP/fsstmt.bin"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/fsstmt.z" -o "$TMP/fsstmt.bin" >"$TMP/fsstmt.log" 2>&1; then
+        bad "statement-form fs call must be refused (write_file is not wired yet)"
+    elif [ -e "$TMP/fsstmt.bin" ]; then
+        bad "statement-form fs call refused but produced a binary"
+    elif ! grep -q "E0901" "$TMP/fsstmt.log"; then
+        bad "statement-form fs call refused WITHOUT a named diagnostic (silent!): $(head -2 "$TMP/fsstmt.log" | tr '\n' ' ')"
+    else
+        ok "a statement-form fs call (the only legal shape for a void fallible) is refused BY NAME, never silently"
+    fi
+else
+    bad "statement-form fs gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

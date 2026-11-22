@@ -8935,6 +8935,19 @@ fn fe_call_end(src: str, pos0: usize) -> usize {
     }
     var p = ia;
     ce_skip_ws(src, &mut p);
+    // **模块限定调用** `fs.fs_write_file(…)`：允许**恰好一个**点 + 第二个标识符。
+    // 不加这一条时 `fs.` 调用连"语句 + catch"分支都进不去（`fe_call_end` 返回 usize_max），
+    // 于是整条语句落到通用路径**零诊断**失败（M3-288 实测：`fs_write_file` 的静默根因）。
+    if (p < @len(src) and src[p] == 46) {
+        p += 1;
+        ce_skip_ws(src, &mut p);
+        let ia2 = sx_scan_ident(src, p);
+        if (ia2 == p) {
+            return usize_max();
+        }
+        p = ia2;
+        ce_skip_ws(src, &mut p);
+    }
     if (p >= @len(src) or src[p] != 40) {
         return usize_max();
     }
@@ -17490,6 +17503,15 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     let co9 = *pos;
                     let ca9 = sx_scan_ident(src, co9);
                     let cl9 = ca9 - co9;
+                    // `fs.<fn>(…) catch |e| {…}` 作语句：`fs_write_file` 返回 `void`，**只能**这么写，
+                    // 但语句+catch 这条路径目前只认 `mem.` / arena 句柄的调用形状 —— 具名拒绝，
+                    // 绝不静默（M3-288：这正是 `fs_write_file` 两轮静默失败的根因）。
+                    if (cl9 == 2 and fe_slice_is(src, co9, 2, "fs")) {
+                        fe_diag("selfexpr", "error[E0901]: 语句形态的 `fs.` 可失败调用（`", src, co9, 2,
+                            "…(…) catch` 这种写法）：`std.fs` 的固定面目前只有 `fs_exists(path: str) -> bool`（非可失败、可用表达式位置）；`fs_write_file` 返回 `FsError!void` ⇒ **只能**作语句 + `catch`，而「语句 + catch」这条路还只认 `mem.` / arena 的调用形状 —— 所以显式拒绝，等它接上");
+                        * err = true;
+                        return c;
+                    }
                     if (fe_fn_fallible(ctx, src, co9, cl9) == 2) {
                         *err = true; // 已知被调方不可失败：`catch` 无意义
                         return c;
