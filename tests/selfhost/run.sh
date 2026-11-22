@@ -6305,10 +6305,22 @@ fn main() -> i32 {
     return 0;
 }
 ZEOF
-    hp_refuse rf_deref "$HP/rf_deref.zsrc" "解引用**堆指针**写"
-    hp_refuse rf_index "$HP/rf_index.zsrc" "堆指针"
+    # `*p = v`（无下标）：参考侧合法；本后端要求写成 `*(p + 0) = v` —— **具名**拒绝（不放宽、不静默）
+    hp_refuse rf_deref "$HP/rf_deref.zsrc" "只支持 \`*(p + i) = v\`"
+    # `p[0]` 现在是**支持**的（字节加载，M3-288）→ 改成正向：与参考逐字节一致
+    if ./zig-out/bin/z build "$HP/rf_index.zsrc" -o "$HP/rfi.ref" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$HP/rf_index.zsrc" -o "$HP/rfi.self" >"$HP/rfi.log" 2>&1; then
+        chmod +x "$HP/rfi.ref" "$HP/rfi.self" 2>/dev/null
+        "$HP/rfi.ref" >"$HP/rfi.rout" 2>&1; rir=$?
+        "$HP/rfi.self" >"$HP/rfi.sout" 2>&1; ris=$?
+        if [ "$rir" != "$ris" ] || ! cmp -s "$HP/rfi.rout" "$HP/rfi.sout"; then
+            hp_fail=1; hp_msg="$hp_msg; rf_index(ref=[$(cat "$HP/rfi.rout")] self=[$(cat "$HP/rfi.sout")])"
+        fi
+    else
+        hp_fail=1; hp_msg="$hp_msg; rf_index(build failed: $(tail -1 "$HP/rfi.log"))"
+    fi
     hp_refuse rf_addrof "$HP/rf_addrof.zsrc" "对堆指针取地址"
-    hp_refuse rf_copy "$HP/rf_copy.zsrc" "解引用**堆指针**写"
+    hp_refuse rf_copy "$HP/rf_copy.zsrc" "只支持 \`*(p + i) = v\`"
     hp_refuse rf_unsafe_multi "$HP/rf_unsafe_multi.zsrc" "只支持**一个表达式**"
     hp_refuse rf_alloc_stmt "$HP/rf_alloc_stmt.zsrc" "独立语句"
     hp_refuse rf_try_infallible "$HP/rf_try_infallible.zsrc" "不可失败"
@@ -10478,6 +10490,87 @@ if [ -x "$TMP/zself" ]; then
     fi
 else
     bad "null-in-expression gate: backend missing"
+fi
+
+
+# 111) **堆指针的字节读写**（`*(p + i) = v` / `*(p + i)`，M3-288）
+#      这是自举的核心原语：`std/selfelf.z` / `std/selfpe.z` 通篇 `*(code + c) = 0xb8`。
+#      判据：
+#        (a) 正向 —— 写 0/65/66/255 再读回、**运行期下标**（循环写入后累加）都要与参考逐字节一致；
+#        (b) 边界 —— 255 必须是**无符号字节**（不能被当成 -1）；
+#        (c) 反向 —— 负偏移（`*(p - 1)`）必须具名拒绝、零二进制。
+if [ -x "$TMP/zself" ]; then
+    HP="$TMP/heap2"
+    rm -rf "$HP"; mkdir -p "$HP"
+    cat > "$HP/hb.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.mem;
+
+fn main() -> i32 {
+    var p = mem.heap_alloc(16) catch |e| {
+        return 1;
+    };
+    *(p + 0) = 0;
+    *(p + 1) = 65;
+    *(p + 2) = 255;
+    let a = *(p + 0);
+    let b = *(p + 1);
+    let c = *(p + 2);
+    io.print_int(a as i64);
+    io.print(" ");
+    io.print_int(b as i64);
+    io.print(" ");
+    io.print_int(c as i64);
+    io.print(" ");
+    // 运行期下标：写 8 个字节（值 = 下标 * 3），再累加读回
+    var k: usize = 0;
+    while (k < 8) {
+        *(p + k) = (k * 3) as u8;
+        k += 1;
+    }
+    var sum: i64 = 0;
+    k = 0;
+    while (k < 8) {
+        sum += (*(p + k)) as i64;
+        k += 1;
+    }
+    io.print_int(sum);
+    io.newline();
+    mem.heap_free(p, 16);
+    return 0;
+}
+ZEOF
+    hb_bad=0; hb_msg=""
+    if ./zig-out/bin/z build "$HP/hb.z" -o "$HP/r.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$HP/hb.z" -o "$HP/s.bin" >"$HP/s.log" 2>&1; then
+        chmod +x "$HP/r.bin" "$HP/s.bin" 2>/dev/null
+        "$HP/r.bin" >"$HP/r.out" 2>&1; hb_rr=$?
+        "$HP/s.bin" >"$HP/s.out" 2>&1; hb_sr=$?
+        if [ "$hb_rr" != "$hb_sr" ] || ! cmp -s "$HP/r.out" "$HP/s.out"; then
+            hb_bad=1; hb_msg="ref=[$(cat "$HP/r.out")] cc=[$(cat "$HP/s.out")] rc $hb_rr/$hb_sr"
+        fi
+    else
+        hb_bad=1; hb_msg="build failed: $(tail -2 "$HP/s.log" | tr '\n' ' ')"
+    fi
+    # 反向：负偏移必须具名拒绝
+    printf 'module main;\nimport std.io;\nimport std.mem;\nfn main() -> i32 {\n    var p = mem.heap_alloc(8) catch |e| {\n        return 1;\n    };\n    *(p - 1) = 7;\n    return 0;\n}\n' > "$HP/hneg.z"
+    rm -f "$HP/hneg.bin"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$HP/hneg.z" -o "$HP/hneg.bin" >"$HP/hneg.log" 2>&1; then
+        hb_bad=1; hb_msg="$hb_msg; negative offset accepted"
+    elif [ -e "$HP/hneg.bin" ]; then
+        hb_bad=1; hb_msg="$hb_msg; negative offset refused but binary produced"
+    elif ! grep -q "E0901" "$HP/hneg.log"; then
+        hb_bad=1; hb_msg="$hb_msg; negative offset refused WITHOUT a name"
+    fi
+    if [ "$hb_bad" = "0" ]; then
+        ok "heap pointers have byte load/store: values 0/65/255 and a runtime-index loop match the reference byte for byte; a negative offset is a named refusal"
+    else
+        bad "heap byte load/store gate" "$hb_msg"
+    fi
+else
+    bad "heap byte gate: backend missing"
 fi
 
 echo

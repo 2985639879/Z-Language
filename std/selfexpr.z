@@ -12544,6 +12544,72 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
     }
     let pvk2 = *(ctx + FE_CTX_VKIND + psym2);
     if (pvk2 == FE_VK_HPTR) {
+        // **字节写 `*(p + i) = v`**（M3-288）：堆指针指向的是**字节缓冲区**（元素宽度 1），
+        // 所以发 `mov [rcx+rdx], al` —— 与参考实现的 `[*]u8` 逐字节一致。
+        // 这是自举的核心原语：`std/selfelf.z` / `std/selfpe.z` 通篇 `*(code + c) = 0xb8`。
+        let bslot3 = cg_slot_take(ctx, 3);
+        if (bslot3 == usize_max()) {
+            *err = true;
+            return c;
+        }
+        var q3 = cq;
+        ce_skip_ws(src, &mut q3);
+        if (ce_peek(src, q3) != 43) {
+            fe_diag("selfexpr", "error[E0901]: 堆指针写 `*(", src, po2, pl2,
+                "…)`：--cc=self 的堆指针写只支持 `*(p + i) = v`（i 可为表达式），不支持负偏移或其它地址表达式");
+            * err = true;
+            return c;
+        }
+        q3 += 1;
+        ce_skip_ws(src, &mut q3);
+        var c3 = cg_ld_rax(code, c, *(ctx + FE_CTX_VBASE + psym2)); // 基址
+        c3 = cg_st_rax(code, c3, bslot3);
+        c3 = fe_expr(code, c3, src, &mut q3, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
+            cs, cto, ctl, nc, ctx); // 下标 → rax
+        if (*err) {
+            return c3;
+        }
+        c3 = cg_st_rax(code, c3, bslot3 + 1);
+        ce_skip_ws(src, &mut q3);
+        if (ce_peek(src, q3) != 41) {
+            fe_diag("selfexpr", "error[E0901]: 堆指针写 `*(", src, po2, pl2,
+                "…)`：`*(p + i)` 的下标表达式之后必须是 `)`");
+            * err = true;
+            return c3;
+        }
+        q3 += 1;
+        ce_skip_ws(src, &mut q3);
+        if (ce_peek(src, q3) != 61) {
+            fe_diag("selfexpr", "error[E0901]: 堆指针写 `*(", src, po2, pl2,
+                "…)`：形式必须是 `*(p + i) = v;`");
+            * err = true;
+            return c3;
+        }
+        q3 += 1;
+        ce_skip_ws(src, &mut q3);
+        c3 = fe_expr(code, c3, src, &mut q3, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
+            cs, cto, ctl, nc, ctx); // 值 → rax（低 8 位就是那个字节）
+        if (*err) {
+            return c3;
+        }
+        c3 = cg_ld_q_cx(code, c3, bslot3); // rcx = 基址
+        c3 = cg_fslot(code, c3, 0x48, 0x8b, 2, bslot3 + 1); // mov rdx,[下标槽]
+        * (code + c3) = 0x88; // mov [rcx+rdx], al（字节写）
+        * (code + (c3 + 1)) = 0x04;
+        * (code + (c3 + 2)) = 0x11;
+        c3 += 3;
+        ce_skip_ws(src, &mut q3);
+        if (ce_peek(src, q3) == 59) {
+            q3 += 1;
+        }
+        * pos = q3;
+        if (not cg_slot_mark(ctx, bslot3)) {
+            *err = true;
+            return c3;
+        }
+        return c3;
+    }
+    if (pvk2 == FE_VK_HPTR) {
         fe_diag("selfexpr", "error[E0901]: 解引用**堆指针**写（`*(", src, po2, pl2,
             "…) = v`）：--cc=self 的 `mem.heap_alloc` 指针是字节缓冲区地址（元素宽度 1 字节），而 `*P = v` 走的是「帧槽地址模型」（8 字节一格、偏移 base-8k）—— 对堆指针会写到 `p-8k`（越界写 + 静默错值），所以显式拒绝；堆指针目前只支持 `p as usize`、判空、传给 `mem.heap_free` 与用户函数");
         * err = true;
@@ -19512,6 +19578,60 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         *pos += 1;
         c = fe_addr_of(code, c, src, pos, err, so, sl, ns, ctx);
     } else if (ce_peek(src, *pos) == 42) {
+        // **堆指针字节读 `*(p + i)`**（M3-288）：元素宽度 1 字节，
+        // 发 `movzx eax, byte [rcx+rax]`。自举必需（`std/selfelf.z` 读 `*(data + k)`）。
+        var dq: usize = *pos + 1;
+        ce_skip_ws(src, &mut dq);
+        if (ce_peek(src, dq) == 40) {
+            dq += 1;
+            ce_skip_ws(src, &mut dq);
+            let dp_off = dq;
+            let dp_end = sx_scan_ident(src, dq);
+            let dp_len = dp_end - dp_off;
+            if (dp_len > 0) {
+                let dpsym = fe_sym_find(so, sl, *ns, src, dp_off, dp_len);
+                if (dpsym != usize_max() and *(ctx + FE_CTX_VKIND + dpsym) == FE_VK_HPTR) {
+                    var dq2 = dp_end;
+                    ce_skip_ws(src, &mut dq2);
+                    if (ce_peek(src, dq2) == 43) {
+                        dq2 += 1;
+                        ce_skip_ws(src, &mut dq2);
+                        let lslot4 = cg_slot_take(ctx, 2);
+                        if (lslot4 == usize_max()) {
+                            *err = true;
+                            return c;
+                        }
+                        c = cg_ld_rax(code, c, *(ctx + FE_CTX_VBASE + dpsym)); // 基址
+                        c = cg_st_rax(code, c, lslot4);
+                        c = fe_expr(code, c, src, &mut dq2, err, so, sl, ns, f_off, f_len,
+                            f_start, f_np, nf, cs, cto, ctl, nc, ctx); // 下标 → rax
+                        if (*err) {
+                            return c;
+                        }
+                        c = cg_ld_q_cx(code, c, lslot4); // rcx = 基址
+                        * (code + c) = 0x0f; // movzx eax, byte [rcx+rax]
+                        * (code + (c + 1)) = 0xb6;
+                        * (code + (c + 2)) = 0x04;
+                        * (code + (c + 3)) = 0x01;
+                        c += 4;
+                        ce_skip_ws(src, &mut dq2);
+                        if (ce_peek(src, dq2) != 41) {
+                            fe_diag("selfexpr", "error[E0901]: 堆指针读 `*(", src, dp_off, dp_len,
+                                " + i)`：下标表达式之后必须是 `)`");
+                            * err = true;
+                            return c;
+                        }
+                        dq2 += 1;
+                        * pos = dq2;
+                        if (not cg_slot_mark(ctx, lslot4)) {
+                            *err = true;
+                            return c;
+                        }
+                        return c;
+                    }
+                }
+            }
+        }
         // `*P` 解引用**读**：不在固定面里 → 显式 E0901 点名（而不是落到下面 fe_primary 的
         // 通用 "bad expression"，那样没人知道是哪种构造被拒）。
         fe_diag("selfexpr", "error[E0901]: 指针解引用读（`*", src, *pos, 1,
@@ -21351,6 +21471,46 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         // 把堆地址塞进那套模型就是**读写错地址**（静默错值 + 越界写），所以这里只放行
         // "当地址值用"：`p as usize`、`p == 0` 判空、传给 `mem.heap_free` / 用户函数。
         if (*(ctx + FE_CTX_VKIND + sym) == FE_VK_HPTR) {
+            // **字节加载 `p[i]`**（M3-288）：`mem.heap_alloc` 的指针是**字节缓冲区**
+            // （元素宽度 1），所以这里发 `movzx eax, byte [rax+rcx]` —— 与参考的
+            // `[*]u8[i]` 逐字节一致。这条原语也是自举硬需求
+            // （`std/selfelf.z` / `std/selfpe.z` 通篇 `*(code + c)` / `data[dstart+n]`）。
+            if (pk2 < @len(src) and src[pk2] == 91) {
+                var q2: usize = pk2 + 1;
+                ce_skip_ws(src, &mut q2);
+                let nslot = cg_slot_take(ctx, 2);
+                if (nslot == usize_max()) {
+                    *err = true;
+                    return c0;
+                }
+                var c2 = cg_ld_rax(code, c0, slot); // base
+                c2 = cg_st_rax(code, c2, nslot); // 存 base（求下标要用 rax）
+                c2 = fe_expr(code, c2, src, &mut q2, err, so, sl, ns, f_off, f_len, f_start,
+                    f_np, nf, cs, cto, ctl, nc, ctx);
+                if (*err) {
+                    return c2;
+                }
+                c2 = cg_ld_q_cx(code, c2, nslot); // rcx = base
+                * (code + c2) = 0x0f; // movzx eax, byte [rcx+rax]（元素宽度 1 字节）
+                * (code + (c2 + 1)) = 0xb6;
+                * (code + (c2 + 2)) = 0x04;
+                * (code + (c2 + 3)) = 0x01;
+                c2 += 4;
+                ce_skip_ws(src, &mut q2);
+                if (ce_peek(src, q2) != 93) {
+                    fe_diag("selfexpr", "error[E0901]: 堆指针下标 `", src, no, nl,
+                        "…`：--cc=self 只支持单下标 `p[i]`（无切片、无多维）");
+                    * err = true;
+                    return c2;
+                }
+                q2 += 1;
+                * pos = q2;
+                if (not cg_slot_mark(ctx, nslot)) {
+                    *err = true;
+                    return c2;
+                }
+                return c2;
+            }
             if (pk2 < @len(src) and (src[pk2] == 46 or src[pk2] == 91)) {
                 fe_diag("selfexpr", "error[E0901]: 堆指针 `", src, no, nl,
                     "` 的成员/下标访问：--cc=self 的 `mem.heap_alloc` 指针是**字节缓冲区**地址（`[*]u8` 的元素宽度是 1 字节），而本后端的 `*P` / `P[i]` 发射走的是「帧槽地址模型」（元素步长 = 一格 = 8 字节、偏移按 base-8k 算）—— 两者混用会读写错地址（越界写 + 静默错值），所以显式拒绝；指针目前只支持 `p as usize`（取地址值）、判空、传给 `mem.heap_free` 与用户函数");
