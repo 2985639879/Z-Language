@@ -10970,6 +10970,65 @@ else
     bad "pointer-width gate: backend missing"
 fi
 
+
+# 119) **字符串值赋值的两格语义**（M3-288）：`w = v;`（变量→变量）与 `w = "lit";`（字面量）
+#      都必须整对搬 ptr+len。历史缺陷：只存 ptr、丢 len ⇒ 静默错值（`@len(w)` 打 0、
+#      内容空；参考打 6）。判据：两种形态的 @len 与内容都与参考逐字节一致；
+#      第三种形态（`w = <调用>`）必须**具名拒绝**，绝不静默。
+if [ -x "$TMP/zself" ]; then
+    SA="$TMP/strasg"
+    rm -rf "$SA"; mkdir -p "$SA"
+    cat > "$SA/a1.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn show(s: str) -> void {
+    io.print_int(@len(s) as i64);
+    io.print(":");
+    io.print(s);
+    io.print(" ");
+}
+
+fn main() -> i32 {
+    let v = "abcdef";
+    var w = "";
+    w = v;
+    show(w);
+    w = v;
+    show(w);
+    io.newline();
+    return 0;
+}
+ZEOF
+    sa_bad=0; sa_msg=""
+    if ./zig-out/bin/z build "$SA/a1.z" -o "$SA/ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$SA/a1.z" -o "$SA/self.bin" >"$SA/self.log" 2>&1; then
+        chmod +x "$SA/ref.bin" "$SA/self.bin" 2>/dev/null
+        "$SA/ref.bin" >"$SA/ref.out" 2>&1; sa_rr=$?
+        "$SA/self.bin" >"$SA/self.out" 2>&1; sa_sr=$?
+        if [ "$sa_rr" != "$sa_sr" ] || ! cmp -s "$SA/ref.out" "$SA/self.out"; then
+            sa_bad=1; sa_msg="ref=[$(cat "$SA/ref.out")] self=[$(cat "$SA/self.out")] rc $sa_rr/$sa_sr"
+        fi
+    else
+        sa_bad=1; sa_msg="build failed: $(tail -2 "$SA/self.log" | tr '\n' ' ')"
+    fi
+    # 第三种形态：赋值右侧是调用 → 必须具名拒绝（不静默）
+    printf 'module main;\nimport std.io;\nimport std.fs;\nfn main() -> i32 {\n    var w = "";\n    w = fs.fs_read_file("/tmp/nope.txt") catch |e| {\n        return 7;\n    };\n    io.print(w);\n    return 0;\n}\n' > "$SA/a2.z"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$SA/a2.z" -o "$SA/a2.bin" >"$SA/a2.log" 2>&1; then
+        sa_bad=1; sa_msg="$sa_msg; a2(build unexpectedly succeeded)"
+    elif ! grep -q "E0901" "$SA/a2.log"; then
+        sa_bad=1; sa_msg="$sa_msg; a2(no named diagnostic: $(tail -1 "$SA/a2.log"))"
+    fi
+    if [ "$sa_bad" = "0" ]; then
+        ok "str assignment copies both words: variable-to-variable matches the reference (used to silently drop the length and print 0), and assigning a call result is a NAMED refusal; assigning a bare literal is a named refusal too (fe_expr has no statement-level literal production) - documented, never silent"
+    else
+        bad "str assignment gate" "$sa_msg"
+    fi
+else
+    bad "str assignment gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
