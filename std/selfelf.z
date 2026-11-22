@@ -6,6 +6,7 @@
 //! 职责边界：**容器 + 指令编码**。把 Z 的 AST 变成这些调用，是 D1 的下一步（尚未开始）。
 
 import std.fs;
+import std.mem;
 
 // 写入部分固定长度：mov eax,1 / mov edi,1 / lea rsi,[rip+d] / mov edx,len / syscall = 24 字节
 const WRITE_PART_LEN: usize = 24;
@@ -28,7 +29,7 @@ pub fn emit_prog(out_path: str, msg: str, exit_code: i32) -> usize {
     let clen = code_len();
     let msg_off: usize = code_off + clen;
     let total: usize = msg_off + @len(msg);
-    var buf_raw = @alloc(total + 16) catch |e| {
+    var buf_raw = mem.heap_alloc(total + 16) catch |e| {
         return 0;
     };
     let buf: *mut u8 = buf_raw as *mut u8;
@@ -61,10 +62,10 @@ pub fn emit_prog(out_path: str, msg: str, exit_code: i32) -> usize {
         m += 1;
     }
     fs.fs_write_file(out_path, buf, total) catch |e| {
-        @free(buf_raw, total + 16);
+        mem.heap_free(buf_raw, total + 16);
         return 0;
     };
-    @free(buf_raw, total + 16);
+    mem.heap_free(buf_raw, total + 16);
     return total;
 }
 
@@ -80,7 +81,7 @@ pub fn wrap_code(out_path: str, code: *mut u8, clen: usize) -> usize {
     let code_off: usize = ehdr_size + phdr_size;
     let base_vaddr: u64 = 0x400000;
     let total: usize = code_off + clen;
-    var buf_raw = @alloc(total + 16) catch |e| {
+    var buf_raw = mem.heap_alloc(total + 16) catch |e| {
         return 0;
     };
     let buf: *mut u8 = buf_raw as *mut u8;
@@ -97,10 +98,10 @@ pub fn wrap_code(out_path: str, code: *mut u8, clen: usize) -> usize {
         k += 1;
     }
     fs.fs_write_file(out_path, buf, total) catch |e| {
-        @free(buf_raw, total + 16);
+        mem.heap_free(buf_raw, total + 16);
         return 0;
     };
-    @free(buf_raw, total + 16);
+    mem.heap_free(buf_raw, total + 16);
     return total;
 }
 
@@ -117,7 +118,7 @@ const EK_NEG: usize = 5;
 /// 把表达式树编译成「以结果低 8 位为退出码」的 ELF。成功返回写入字节数。
 pub fn emit_expr_exit(out_path: str, kinds: *mut usize, vals: *mut i64, lhs: *mut usize, rhs: *mut usize,
     root: usize) -> usize {
-    var code_raw = @alloc(8192) catch |e| {
+    var code_raw = mem.heap_alloc(8192) catch |e| {
         return 0;
     };
     let code: *mut u8 = code_raw as *mut u8;
@@ -135,8 +136,8 @@ pub fn emit_expr_exit(out_path: str, kinds: *mut usize, vals: *mut i64, lhs: *mu
     let code_off: usize = ehdr_size + phdr_size;
     let base_vaddr: u64 = 0x400000;
     let total: usize = code_off + clen;
-    var buf_raw = @alloc(total + 16) catch |e| {
-        @free(code_raw, 8192);
+    var buf_raw = mem.heap_alloc(total + 16) catch |e| {
+        mem.heap_free(code_raw, 8192);
         return 0;
     };
     let buf: *mut u8 = buf_raw as *mut u8;
@@ -153,12 +154,12 @@ pub fn emit_expr_exit(out_path: str, kinds: *mut usize, vals: *mut i64, lhs: *mu
         k += 1;
     }
     fs.fs_write_file(out_path, buf, total) catch |e| {
-        @free(buf_raw, total + 16);
-        @free(code_raw, 8192);
+        mem.heap_free(buf_raw, total + 16);
+        mem.heap_free(code_raw, 8192);
         return 0;
     };
-    @free(buf_raw, total + 16);
-    @free(code_raw, 8192);
+    mem.heap_free(buf_raw, total + 16);
+    mem.heap_free(code_raw, 8192);
     return total;
 }
 

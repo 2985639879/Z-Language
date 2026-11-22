@@ -10420,19 +10420,25 @@ if [ -x "$TMP/zself" ]; then
     # 那条路（只认 mem/arena），落进去会是**零诊断**的静默失败（实测 `std/selfelf.z` 就是这样）。
     # 契约（M3-288）：`std.fs` 现在允许 `fs_exists` 与 `fs_read_file`；只剩 `fs_size` / `fs_write_file`
     # 未接，用到它们在**导入处**具名拒绝。
-    printf 'module main;\nimport std.io;\nimport std.fs;\nfn main() -> !void {\n    var b: [4]u8 = [4]u8{ 65, 66, 67, 10 };\n    let p = (&mut b[0]) as *mut u8;\n    fs.fs_write_file("/tmp/x", p, 4) catch |e| {\n        return;\n    };\n}\n' > "$TMP/impfs.z"
-    rm -f "$TMP/impfs.bin"
+    # 契约（M3-288 第 13 轮）：`fs_write_file` 已**放行** —— 静默点定位为 `@alloc`/`@free`
+    # 无产生式，且 `std/selfelf.z`/`selfpe.z` 的分配已改写成 `mem.heap_alloc`。
+    # 所以这条从"必须拒绝"改成"必须写出正确的字节"（真正的能力，不是拒绝）。
+    printf 'module main;\nimport std.io;\nimport std.fs;\nfn main() -> !void {\n    var b: [4]u8 = [4]u8{ 65, 66, 67, 10 };\n    let p = (&mut b[0]) as *mut u8;\n    fs.fs_write_file("/tmp/z_impfs_out.txt", p, 4) catch |e| {\n        io.println("err");\n        return;\n    };\n    if (fs.fs_exists("/tmp/z_impfs_out.txt")) {\n        let back = fs.fs_read_file("/tmp/z_impfs_out.txt") catch |e| {\n            io.println("rerr");\n            return;\n        };\n        io.print_int(@len(back) as i64);\n        io.print(" ");\n        io.print(back);\n    }\n}\n' > "$TMP/impfs.z"
+    rm -f "$TMP/impfs.bin" /tmp/z_impfs_out.txt
     if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/impfs.z" -o "$TMP/impfs.bin" >"$TMP/impfs.log" 2>&1; then
-        bad "std.fs import-with-write must be refused (write_file is not wired yet)"
-    elif [ -e "$TMP/impfs.bin" ]; then
-        bad "import std.fs refused but still produced a binary"
-    elif ! grep -qF "fs_exists" "$TMP/impfs.log" || ! grep -qF "fs_write_file" "$TMP/impfs.log"; then
-        bad "std.fs surface refusal does not name the supported surface and the missing functions: $(head -2 "$TMP/impfs.log" | tr '\n' ' ')"
+        chmod +x "$TMP/impfs.bin" 2>/dev/null
+        rm -f /tmp/z_impfs_out.txt
+        "$TMP/impfs.bin" > "$TMP/impfs.out" 2>&1
+        if [ "$(cat "$TMP/impfs.out")" = "4 ABC" ]; then
+            ok "import std.fs + fs_write_file writes the exact bytes and reads them back (4 ABC), the full write path the self-hosting backend needs"
+        else
+            bad "std.fs write path" "output=$(cat "$TMP/impfs.out" | tr '\n' ' ')"
+        fi
     else
-        ok "std.fs is importable (fixed surface: fs_exists) and any use outside that surface is refused BY NAME at the import, never silently"
+        bad "std.fs write path: build failed" "$(tail -2 "$TMP/impfs.log" | tr '\n' ' ')"
     fi
 else
-    bad "import std.fs diagnostic gate: backend missing"
+    bad "std.fs write path: backend missing"
 fi
 
 

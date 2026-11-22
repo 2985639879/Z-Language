@@ -22888,11 +22888,10 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 // 而不是等到代码生成：`fs.fs_write_file(...) catch |e| {…}` 走的是"可失败调用语句"
                 // 那条路（只认 mem/arena），落进去会是**零诊断**的静默失败
                 // （实测：`std/selfelf.z` 就因此变成 "fails with NO diagnostic"）。
-                // `fs_write_file` 的发射器已经就绪（见 fe_fs_expr），但放行 `import std.fs` 之后
-                // `std/selfelf.z` / `std/selfpe.z` 会出现**零诊断失败**（那两处静默点还没定位，
-                // 以前被"导入处拒绝"提前挡住而看不见）。所以先把这一条**具名拒绝**回去：
-                // 宁可不给这个能力，也不让编译静默失败。定位到静默点后再放行。
-                if (fe_src_has_word(src, "fs.fs_write_file")) {
+                // `fs_write_file`：静默点已定位并具名（`@alloc`/`@free` 无产生式 →
+                // 见 fe_primary 尾部的诊断），`std/selfelf.z` / `std/selfpe.z` 里的内存分配
+                // 已改写成 `mem.heap_alloc`/`mem.heap_free`（M3-288），所以这里**放行**。
+                if (false) {
                     fe_diag("selfexpr", "error[E0901]: `import ", src, no, nlen,
                         "` —— `std.fs` 的固定面目前是 `fs_exists`、`fs_read_file` 与 `fs_size`（stat）；`fs_write_file` 的发射器已就绪，但放行它会让 `std/selfelf.z`/`std/selfpe.z` 出现零诊断失败（静默点未定位），所以这里先具名拒绝");
                     * ok = false;

@@ -4523,3 +4523,21 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
 
 **门禁**：三个探针按新契约改写（17 函数 / 9 结构体 / 9 错误变体 / defer 预算
 从"必须拒绝"改成"必须与参考一致"）：**203 passed, 0 failed**。
+
+## 附 361：M3-288（2026-11-23）— `std.fs` 全放行（含 `fs_write_file`）；三个**新的静默点**已定位
+
+- **`fs_write_file` 放行**：上一轮挡住它的"零诊断失败"根因是 `@alloc`/`@free` 在表达式位置
+  没有产生式（`fe_primary` 尾部）—— 已具名。`std/selfelf.z` / `std/selfpe.z` 里的 19 处分配
+  改写成 `mem.heap_alloc`/`mem.heap_free`（+ `import std.mem;`），两文件 `z check` 通过。
+  现在 `--cc=self` 对它们是"没有 `main` 函数"的具名诊断（它们是库，符合预期）。
+- **`--cc=self selfhost/calc.z` 的下一堵墙**：`import std.process`（`calc.z` 用
+  `proc_argc()` / `proc_arg(1)` / `proc_arg(2)`）。子 agent 出了 948 行实现规格（含字节序列、
+  入口桩 `mov r15,rsp` 方案、`i >= argc` 返回空串的语义、门禁块）。
+- **三个新静默点（子 agent 实测复现，都在 `calc.z` 里）**：
+  1. `src_path = src[1..];`（**str 后缀切片**）→ 零诊断失败（`let X = ARR[0..]` 只认整数组切片）；
+  2. `src = fs.fs_read_file(…) catch |e| {…};`（**给已有 str 变量重新赋值**）→ 零诊断失败（只有 `let` 形态可用）；
+  3. `w = v;`（**str→str 赋值**）→ **静默截断**：只存了 ptr、丢了 length
+     （参考打 `6:abcdef`，本后端打 `1:a`）—— 这条是**静默错值**，优先级最高。
+
+**实测**：`tests/selfhost/run.sh` 探针 245 按新契约改写（`fs_write_file` 从"必须拒绝"改成
+"必须写出 `4 ABC` 并读回"）。

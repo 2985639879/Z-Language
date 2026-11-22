@@ -20,6 +20,7 @@
 //! `.rdata` 的 RVA 仍是 0x2000，所以 `PE_IAT_*` 常量与所有 `call [rip+disp]` 的算法**一个字都不用改**。
 
 import std.fs;
+import std.mem;
 
 const PE_IMAGE_BASE: u64 = 0x140000000;
 const PE_TEXT_RVA: u32 = 0x1000;
@@ -67,7 +68,7 @@ pub fn wrap_pe_code(out_path: str, code: *mut u8, clen: usize, entry_off: usize)
     if (clen == 0 or clen > PE_TEXT_CAP) {
         return 0; // 调用方必须先按 PE_TEXT_CAP 判超限并**具名**拒绝（见 selfexpr 的 PE 分支）
     }
-    var buf_raw = @alloc(PE_TOTAL + 16) catch |e| {
+    var buf_raw = mem.heap_alloc(PE_TOTAL + 16) catch |e| {
         return 0;
     };
     let buf: *mut u8 = buf_raw as *mut u8;
@@ -86,16 +87,16 @@ pub fn wrap_pe_code(out_path: str, code: *mut u8, clen: usize, entry_off: usize)
     }
     pe_write_rdata(buf);
     fs.fs_write_file(out_path, buf, PE_TOTAL) catch |e| {
-        @free(buf_raw, PE_TOTAL + 16);
+        mem.heap_free(buf_raw, PE_TOTAL + 16);
         return 0;
     };
-    @free(buf_raw, PE_TOTAL + 16);
+    mem.heap_free(buf_raw, PE_TOTAL + 16);
     return PE_TOTAL;
 }
 
 /// 生成 PE32+ 可执行文件：`ExitProcess(exit_code)`。成功返回写入字节数，失败 0。
 pub fn emit_pe_exitcode(out_path: str, exit_code: u32) -> usize {
-    var buf_raw = @alloc(PE_TOTAL + 16) catch |e| {
+    var buf_raw = mem.heap_alloc(PE_TOTAL + 16) catch |e| {
         return 0;
     };
     let buf: *mut u8 = buf_raw as *mut u8;
@@ -120,10 +121,10 @@ pub fn emit_pe_exitcode(out_path: str, exit_code: u32) -> usize {
     c += 6;
     * (buf + c) = 0xCC;
     fs.fs_write_file(out_path, buf, PE_TOTAL) catch |e| {
-        @free(buf_raw, PE_TOTAL + 16);
+        mem.heap_free(buf_raw, PE_TOTAL + 16);
         return 0;
     };
-    @free(buf_raw, PE_TOTAL + 16);
+    mem.heap_free(buf_raw, PE_TOTAL + 16);
     return PE_TOTAL;
 }
 
