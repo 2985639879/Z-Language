@@ -4625,7 +4625,19 @@ if [ -x "$TMP/zcalc" ]; then
       echo '    return 0;'
       echo '}'
     } > "$BUD/patches.zsrc"
-    bud_refuse patches "$BUD/patches.zsrc" "FE_MAX_PATCHES"
+    # 契约变更（M3-288）：`FE_MAX_PATCHES` 从 64 提到 **16384**（自举需要上千个回填点），
+    # 所以 80 个字符串字面量**不再是**超预算 —— 改成正向：必须与参考逐字节一致。
+    if ./zig-out/bin/z build "$BUD/patches.zsrc" -o "$BUD/patches.ref" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$BUD/patches.zsrc" -o "$BUD/patches.self" >"$BUD/patches.log" 2>&1; then
+        chmod +x "$BUD/patches.ref" "$BUD/patches.self" 2>/dev/null
+        "$BUD/patches.ref" >"$BUD/patches.rout" 2>&1
+        "$BUD/patches.self" >"$BUD/patches.sout" 2>&1
+        if ! cmp -s "$BUD/patches.rout" "$BUD/patches.sout"; then
+            bud_ok=0; bud_msg="$bud_msg patches(80 relocations now exceed nothing but output differs)"
+        fi
+    else
+        bud_ok=0; bud_msg="$bud_msg patches(build failed: $(tail -1 "$BUD/patches.log"))"
+    fi
     if [ "$bud_ok" = "1" ]; then
         ok 'backend budgets: exceeding FE_MAX_FNS (16 functions), FE_MAX_SLOTS (240 frame slots) or FE_MAX_PATCHES (64 [rip+disp32] relocations) is an explicit E0901 naming the budget and its limit, with no binary emitted (used to be a bare "bad expression")'
     else

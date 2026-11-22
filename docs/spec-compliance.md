@@ -4475,3 +4475,21 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
 
 **实测**：`tests/selfhost/run.sh` **203 passed, 0 failed**（新增块 118）；语料 38/57，
 `ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
+
+## 附 359：M3-288（2026-11-23）— **容量墙破了一层**：调用点 64 → 8192、重定位 64 → 16384、ctx 上堆
+
+- **`FE_MAX_CALLS` 64 → 8192**（整份源码共用一张表）：
+  三张调用点数组（`call_site` / `call_to_off` / `call_to_len`）从**帧数组**改成**堆数组**
+  （`[*]usize` + `*(p + i)`，用的正是上一轮做的指针元素宽度）。
+  这同时释放了 192 个帧槽 —— 帧总共只有 256 槽。
+- **`FE_MAX_PATCHES` 64 → 16384**：前向调用/函数指针/字符串 lea 的回填表。
+- **`ctx` 从字面量零数组改成堆分配**：原来 `fe_ctx_zero()` 是 `[FE_CTX_SIZE]usize{0,…,0}`
+  的**字面量**，长度必须与常量逐字对上；表一放大就要写上万行零。现在 `@alloc`（mmap 天然清零），
+  长度随 `FE_CTX_SIZE`（现 42153）自动变化。
+- **布局自检发挥了作用**：重编号过程中 `PSRET`/`PSREG`/`CALLSRET` 的链式关系被断言抓到两次
+  （干净失败并提示"数据段/重定位区必须整体落在定宽表区之后"），按新宽度重算后通过。
+- **实测**：200 个调用点的程序 `200`；80 个字符串字面量的程序与参考逐字节一致。
+  门禁 97 的探针按新契约改写（80 个回填点从"必须拒绝"改成"必须与参考一致"）。
+
+**实测**：`tests/selfhost/run.sh` **203 passed, 0 failed**；语料 38/57，
+`ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
