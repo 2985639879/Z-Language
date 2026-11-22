@@ -450,6 +450,15 @@ Windows 没有裸 `mmap`，`VirtualAlloc` 未接） | 已有门禁（第 48 块�
 IOCP 的 `OVERLAPPED` 也不缺可写内存 —— 同上，用 `mem.heap_alloc` 即可（**前提是 PE 侧接上
 `VirtualAlloc`**，否则 IOCP 在 PE 上仍会卡在这条具名拒绝上）。
 
+**`fs_write_file` 的失败尝试（M3-288，已回退，勿重复踩）**：按 `open`→`write`→`close` 发射、
+并按 `ENOENT→not_found` / `EACCES→denied` / 其余 `io` 映射错误 tag 的实现在**成功路径上是对的**，
+但与 `match e { … }`（在 `catch` 里把 FsError 映射成整数）配合时出现**零诊断的静默失败**，
+本会话预算不足以定位。下一轮动手前先做两件事：
+① 在 `fe_fs_expr` 里把所有 `*err = true` 换成**具名**诊断（本会话在聚合载荷上就是这么找到根因的）；
+② 先单独验 `catch |e| { io.print_int(…) }` 这种形态（不带 `match`），确认是"catch 里 match"
+还是"多实参求值"导致的失败。参考实现侧也要注意：`error set` **不能当值类型**，
+`fn code_of(e: FsError)` 这种写法参考会报 E0607。
+
 **实现 `fs.fs_exists` 前必须知道的一个细节（M3-288 测量）**：数据段里的字符串字面量
 **没有 NUL 结尾**（`fe_str_body` 只写字面量本身的字节），而 `access`/`CreateFileA` 要的是
 **C 字符串**。所以实现时要先把 `path`（ptr+len）**拷到栈上并补一个 0 字节**再调系统调用 ——
