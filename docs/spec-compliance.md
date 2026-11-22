@@ -4374,3 +4374,17 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
 
 **实测**：`tests/selfhost/run.sh` **199 passed, 0 failed**；语料 38/57，
 `ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
+
+## 附 353：M3-288（2026-11-23）— `-> E!str` 全链路可用（callee + `let … catch`）
+
+- **ABI**：ptr 在 `rax`、len 在 **`r11`**、错误 tag 在 `edx`（成功清零）。
+- **callee**：`return "…"` 时按是否可失败选择 r11 / rdx。
+- **caller**：`let s = f() catch |e| {…}` 现在成立 —— 在 `call` **之前**取两格并登记
+  `FE_CTX_SPEND`，`fe_primary` 在 `call` 之后紧贴地溢出 `rax`/`r11`（它按被调方是否可失败
+  选对寄存器），成功路径再把两格搬进结果变量（`VKIND = FE_VK_STRLIT`）。
+- **实测**：成功路径 `@len` = 7、内容 `hello-z` 与参考一致；错误路径退出码 92 一致。
+- **仍具名拒绝**：`try f()`（两格目标还没接到 try 路径），诊断里点名 **r11**。
+- **下一步**：`try` 路径同上接法 → 然后 `std.fs.fs_read_file` 可直接用这个形状。
+
+**实测**：`tests/selfhost/run.sh` **200 passed, 0 failed**（新增块 115）；语料 38/57，
+`ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。

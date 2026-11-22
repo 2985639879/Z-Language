@@ -10644,6 +10644,80 @@ else
 fi
 
 
+
+# 115) **可失败字符串返回（`-> E!str`）**（M3-288）：ptr 在 rax、len 在 **r11**、edx 是错误 tag。
+#      以前这个形状整条被拒（rdx 同时要装 len 和 tag）；现在 callee 与 `let … catch` 都接通。
+#      判据：(a) 成功路径的 @len 与内容与参考一致；(b) 错误路径的退出码一致；
+#            (c) `try f()` 形态仍**具名拒绝**（两格目标还没接到 try）。
+if [ -x "$TMP/zself" ]; then
+    SF="$TMP/strfall"
+    rm -rf "$SF"; mkdir -p "$SF"
+    cat > "$SF/f.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+error FsError {
+    not_found
+    denied
+    io
+    too_large
+}
+
+fn readit(ok: bool) -> FsError!str {
+    if (ok) {
+        return "hello-z";
+    }
+    return error.denied;
+}
+
+fn main() -> i32 {
+    let s = readit(true) catch |e| {
+        return 91;
+    };
+    io.print_int(@len(s) as i64);
+    io.print(" ");
+    io.print(s);
+    io.newline();
+    let t = readit(false) catch |e| {
+        io.println("caught");
+        return 92;
+    };
+    io.print_int(@len(t) as i64);
+    return 0;
+}
+ZEOF
+    sf_bad=0; sf_msg=""
+    if ./zig-out/bin/z build "$SF/f.z" -o "$SF/r.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$SF/f.z" -o "$SF/s.bin" >"$SF/s.log" 2>&1; then
+        chmod +x "$SF/r.bin" "$SF/s.bin" 2>/dev/null
+        "$SF/r.bin" >"$SF/r.out" 2>&1; sf_rr=$?
+        "$SF/s.bin" >"$SF/s.out" 2>&1; sf_sr=$?
+        if [ "$sf_rr" != "$sf_sr" ] || ! cmp -s "$SF/r.out" "$SF/s.out"; then
+            sf_bad=1; sf_msg="ref=[$(cat "$SF/r.out")]/$sf_rr self=[$(cat "$SF/s.out")]/$sf_sr"
+        fi
+    else
+        sf_bad=1; sf_msg="build failed: $(tail -2 "$SF/s.log" | tr '\n' ' ')"
+    fi
+    # (c) `try f()` 形态：具名拒绝
+    printf 'module main;\nimport std.io;\nerror E {\n    bad\n}\nfn f() -> E!str {\n    return "y";\n}\nfn g() -> E!i32 {\n    let s = try f();\n    return @len(s) as i32;\n}\nfn main() -> i32 {\n    return g() catch |e| {\n        1\n    };\n}\n' > "$SF/try.z"
+    rm -f "$SF/try.bin"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$SF/try.z" -o "$SF/try.bin" >"$SF/try.log" 2>&1; then
+        sf_bad=1; sf_msg="$sf_msg; try-form accepted"
+    elif [ -e "$SF/try.bin" ]; then
+        sf_bad=1; sf_msg="$sf_msg; try-form refused but binary produced"
+    elif ! grep -q "r11" "$SF/try.log"; then
+        sf_bad=1; sf_msg="$sf_msg; try-form refusal does not name r11: $(head -1 "$SF/try.log")"
+    fi
+    if [ "$sf_bad" = "0" ]; then
+        ok "fallible str returns (-> E!str) work through let…catch: length in r11, content and exit codes match the reference, and the try form is still a named refusal"
+    else
+        bad "fallible-str gate" "$sf_msg"
+    fi
+else
+    bad "fallible-str gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

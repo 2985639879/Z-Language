@@ -17203,8 +17203,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     }
                     // **可失败 `!str` 调用的两格目标**（ptr 在 rax、len 在 r11）：`try` 形态同样
                     // 需要一个两格目标槽，这条路径没准备 ⇒ **具名拒绝**，绝不静默（M3-288）。
-                    if (memp5 == 0 and arena_p5 == 0 and fe_fn_ret_str1(ctx, src, call_o, ca5 -
-                        call_o) != 0 and fe_fn_fallible(ctx, src, call_o, ca5 - call_o) == 1) {
+                    if (is_try5 and memp5 == 0 and arena_p5 == 0 and fe_fn_ret_str1(ctx, src,
+                        call_o, ca5 - call_o) != 0 and fe_fn_fallible(ctx, src, call_o, ca5 - call_o)
+                        == 1) {
                         fe_diag("selfexpr", "error[E0901]: 可失败字符串返回（`-> !str`）的调用 `", src,
                             call_o, ca5 - call_o,
                             "`：值是两个机器字（ptr 在 rax、len 在 **r11**，edx 是错误 tag），而 `try`/`catch` 这条路径目前没有为它准备两格目标槽 —— 改成不可失败 `-> str`，或改成返回错误枚举/出参");
@@ -17381,16 +17382,21 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         continue;
                     }
                     // --- `let NAME = CALL(...) catch |e| ... ;` ---
-                    // **可失败 `!str` 调用的两格目标**：值 = ptr(rax) + len(**r11**)，需要一个
-                    // 两格目标槽；这条路径目前只登记了结构体 sret（FE_CTX_PSRET），字符串的两格
-                    // 目标（FE_CTX_SPEND）还没在这里接上 ⇒ **具名拒绝**，绝不静默（M3-288）。
-                    if (fe_fn_ret_str1(ctx, src, call_o, ca5 - call_o) != 0 and fe_fn_fallible(
-                        ctx, src, call_o, ca5 - call_o) == 1) {
-                        fe_diag("selfexpr", "error[E0901]: 可失败字符串返回（`-> !str`）的调用 `", src,
-                            call_o, ca5 - call_o,
-                            "`：值是两个机器字（ptr 在 rax、len 在 **r11**，edx 是错误 tag），而这条 `catch` 路径目前没有为它准备两格目标槽 —— 先把结果改成不可失败 `-> str`，或改成返回错误枚举/出参");
-                        * err = true;
-                        return c;
+                    // **可失败 `!str` 调用的两格目标**（M3-288）：值是两个机器字
+                    // （ptr 在 rax、len 在 **r11**、edx 是错误 tag）。这里在 `call` **之前**就
+                    // 拿好两格并把基槽登记进 `FE_CTX_SPEND`，让 `fe_primary` 在 `call` 之后
+                    // 紧贴地溢出 rax/r11（它已按被调方是否可失败选对寄存器）。
+                    let isstr5 = fe_fn_ret_str1(ctx, src, call_o, ca5 - call_o) != 0;
+                    var str5: usize = usize_max();
+                    var sprev5: usize = usize_max();
+                    if (isstr5) {
+                        str5 = cg_slot_take(ctx, 2);
+                        if (str5 == usize_max()) {
+                            *err = true;
+                            return c;
+                        }
+                        sprev5 = *(ctx + FE_CTX_SPEND);
+                        * (ctx + FE_CTX_SPEND) = str5;
                     }
                     let cret5 = fe_fn_struct_ret(ctx, src, call_o, ca5 - call_o);
                     var sbase5: usize = usize_max();
@@ -17416,6 +17422,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * pos = call_o;
                     c = fe_primary(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
                         f_np, nf, cs, cto, ctl, nc, ctx);
+                    if (isstr5) {
+                        *(ctx + FE_CTX_SPEND) = sprev5;
+                    }
                     if (*err) {
                         return c;
                     }
@@ -17624,7 +17633,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     // （FE_VK_HPTR：槽里装 mmap 出来的字节缓冲区地址），其它被调方的标量
                     // 结果仍是普通标量槽。两者都是"一格、槽里整字装值"，差别只在后续
                     // 能不能按「帧槽地址模型」解引用（见 FE_VK_HPTR 处注释）。
-                    * (ctx + FE_CTX_VKIND + cs5) = if (memp5 == 2) {
+                    * (ctx + FE_CTX_VKIND + cs5) = if (isstr5) {
+                        FE_VK_STRLIT // 字符串值：ptr 槽 + len 槽（两格）
+                    } else if (memp5 == 2) {
                         FE_VK_HPTR
                     } else if (memp5 == 5) {
                         FE_VK_ARENA // `mem.arena_init` 的句柄（RFC-0091）
@@ -17642,7 +17653,15 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * (code + c) = 0x75; // jne 错误路径（rel8 回填）
                     * (code + (c + 1)) = 0;
                     c += 2;
-                    c = cg_store_slot(code, c, cslot5); // 成功：值 → 结果槽
+                    if (isstr5) {
+                        // 两格字符串：ptr 与 len 都搬到结果变量（结果槽 0/1）
+                        c = cg_ld_q(code, c, str5);
+                        c = cg_store_slot(code, c, cslot5);
+                        c = cg_ld_q(code, c, str5 + 1);
+                        c = cg_store_slot(code, c, cslot5 + 1);
+                    } else {
+                        c = cg_store_slot(code, c, cslot5); // 成功：值 → 结果槽
+                    }
                     let jend5 = c;
                     * (code + c) = 0xe9; // jmp 结束
                     put32le(code, c + 1, 0);
@@ -21391,7 +21410,12 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // 所以哪条指令先写无关紧要；这里不 clobber rax，`fe_primary` 的其余约定不变。
             if (pstr != usize_max()) {
                 c = cg_st_rax(code, c, pstr); // mov [rbp-ptr 槽],rax
-                c = cg_fslot(code, c, 0x48, 0x89, 2, pstr + 1); // mov [rbp-len 槽],rdx
+                if (fe_fn_fallible(ctx, src, cno, cnl) == 1) {
+                    // **可失败 `!str`**：len 在 **r11**（rdx 是错误 tag）
+                    c = cg_fslot(code, c, 0x4c, 0x89, 3, pstr + 1); // mov [rbp-len 槽],r11
+                } else {
+                    c = cg_fslot(code, c, 0x48, 0x89, 2, pstr + 1); // mov [rbp-len 槽],rdx
+                }
             }
             return c;
         }
