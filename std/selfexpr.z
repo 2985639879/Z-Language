@@ -19629,6 +19629,15 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
     ce_skip_ws(src, pos);
+    // **`null` 出现在表达式位置**（M3-288）：本后端没有 null 产生式，以前这里一路走到
+    // "bad expression"——**零诊断**（实测 `if (p == null)` 就是静默失败，而参考实现正常）。
+    // 具名拒绝并给出可执行的替代写法。
+    if (kw_at(src, *pos, "null")) {
+        fe_diag("selfexpr", "error[E0901]: `", src, *pos, 4,
+            "` 出现在表达式位置：--cc=self 没有 null 产生式（`?T` 只由**标量提升**或库函数的可空返回产生）。判「是不是空指针」请写成 `(p as usize) == 0`；判可空值请用 `if (x) |v| { … } else { … }`");
+        * err = true;
+        return c0;
+    }
     // `unsafe { <expr> }` 作为**表达式**：值就是块尾那个表达式的值。
     //
     // 语义边界（为什么这样是精确的）：参考实现里 `unsafe { … }` 只放松借用检查，

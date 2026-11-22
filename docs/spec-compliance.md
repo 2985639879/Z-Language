@@ -4287,3 +4287,16 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
 - **门禁 109**：语句形态的 `fs.` 调用必须**具名**拒绝、零二进制。
 
 **实测**：`tests/selfhost/run.sh` **196 passed, 0 failed**；语料 38/57；fmt 345 文件；docs_check PASS。
+
+## 附 348：M3-288（2026-11-22）— 堵掉 `null` 在表达式位置的**既有静默**缺口
+
+- **发现路径**：追 `fs_write_file` 的静默失败时，顺手复现出一个**与 fs 无关的既有缺口**：
+  `if (p == null)`（`p` 是 `mem.heap_alloc` 的结果）在参考实现里正常跑出 `not-null`，
+  而 `--cc=self` **零诊断**失败。用 `git stash` 对照重建后端，确认**不是**当轮改动引入。
+- **根因**：`fe_primary` 没有 `null` 产生式，`null` 出现在表达式位置时一路走到 "bad expression"
+  且**没有任何诊断**（只有 `let x = null` 那条初始化式有具名拒绝）。
+- **修法**：在 `fe_primary` 入口具名拒绝，并给出**可执行替代**：
+  判空指针写 `(p as usize) == 0`（实测可用），判可空值用 `if (x) |v| { … } else { … }`。
+- **门禁 110**：必须被拒绝、零二进制、诊断里必须含 `E0901` 与 `as usize`（替代写法）。
+
+**实测**：`tests/selfhost/run.sh` **197 passed, 0 failed**；语料 38/57；fmt 345 文件；docs_check PASS。

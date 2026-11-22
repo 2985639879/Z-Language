@@ -10459,6 +10459,27 @@ else
     bad "statement-form fs gate: backend missing"
 fi
 
+
+# 110) **`null` 出现在表达式位置必须具名拒绝**（M3-288）
+#     实测：`if (p == null)`（`p` 是 `mem.heap_alloc` 的结果）在参考实现里正常跑
+#     （`not-null`），而 --cc=self 以前是**零诊断**失败 —— 本会话用 git stash 对照确认是既有缺口。
+#     现在具名拒绝并给出可执行替代：`(p as usize) == 0`。
+if [ -x "$TMP/zself" ]; then
+    printf 'module main;\nimport std.io;\nimport std.mem;\nfn main() -> i32 {\n    let p = mem.heap_alloc(8) catch |e| {\n        return 1;\n    };\n    if (p == null) {\n        return 2;\n    }\n    io.println("ok");\n    return 0;\n}\n' > "$TMP/nullexpr.z"
+    rm -f "$TMP/nullexpr.bin"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/nullexpr.z" -o "$TMP/nullexpr.bin" >"$TMP/nullexpr.log" 2>&1; then
+        bad "null in expression position was accepted (it must be refused by name)"
+    elif [ -e "$TMP/nullexpr.bin" ]; then
+        bad "null-in-expression refused but produced a binary"
+    elif ! grep -q "E0901" "$TMP/nullexpr.log" || ! grep -q "as usize" "$TMP/nullexpr.log"; then
+        bad "null-in-expression refusal is not named or gives no alternative: $(head -2 "$TMP/nullexpr.log" | tr '\n' ' ')"
+    else
+        ok "null in expression position (e.g. `if (p == null)`) is refused BY NAME with a workable alternative ((p as usize) == 0), never silently"
+    fi
+else
+    bad "null-in-expression gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
