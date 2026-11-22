@@ -460,6 +460,15 @@ IOCP 的 `OVERLAPPED` 也不缺可写内存 —— 同上，用 `mem.heap_alloc`
 ⇒ 上一轮那次"无诊断"更可能是**前端诊断被我自己的 grep 漏掉**（只搜了 `selfexpr: error`），
 而不是后端静默。下一轮复现时**把整份日志打出来**再判断，别只 grep 一种前缀。
 
+**根因已定位（M3-288 第二次尝试）**：`fs_write_file` 返回 `FsError!void`，所以它**只能**写成
+"语句 + `catch`"（`let v = … catch` 被前端拒绝：cannot bind a value of type 'void'）。
+而**"可失败调用语句 + catch" 这条路径只认 `mem.` / arena 句柄的调用**
+（`fe_mem_call_end` / `fe_arena_alloc_end`）—— `fs.` 的调用落进去就是**零诊断的静默失败**。
+⇒ 下一轮的正确顺序是：
+① 先把 `fe_mem_call_end` 一类识别器扩到 `fs.`（或让语句路径对未识别的模块调用**具名拒绝**）；
+② 再打开 `fs_write_file` 的导入放行；
+③ 探针用"语句 + catch"，错误 tag 用 `return match e {…}`（**不**用嵌套 `let t = match`）。
+
 原笔记（保留上下文）：按 `open`→`write`→`close` 发射、
 并按 `ENOENT→not_found` / `EACCES→denied` / 其余 `io` 映射错误 tag 的实现在**成功路径上是对的**，
 但与 `match e { … }`（在 `catch` 里把 FsError 映射成整数）配合时出现**零诊断的静默失败**，
