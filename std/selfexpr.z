@@ -11576,6 +11576,156 @@ fn fe_core_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
     return c;
 }
 
+/// 源码里是否出现某个子串（只用于**提前具名拒绝**：例如 `std.fs` 固定面之外的函数名）。
+/// 这是保守判据：命中就拒绝，不会因为误命中而放过错误程序。
+fn fe_src_has_word(src: str, w: str) -> bool {
+    let n = @len(src);
+    let wl = @len(w);
+    if (wl == 0 or wl > n) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + wl <= n) {
+        var k: usize = 0;
+        var all = true;
+        while (k < wl) {
+            if (src[i + k] != w[k]) {
+                all = false;
+                break;
+            }
+            k += 1;
+        }
+        if (all) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// `fs.<fn>(…)`（M3-288）—— std.fs 的**内置固定面**（不合并 `std/fs.z` 源码）。
+///
+/// 只映射自举真正需要的函数，先做 `fs_exists`：
+///   `fs.fs_exists(path: str) -> bool` → `access(path, F_OK)`（系统调用 21）
+///
+/// **为什么必须先拷到栈上再补 0**：数据段里的字符串字面量**没有 NUL 结尾**
+/// （`fe_str_body` 只写字面量的字节），而 `access` 要的是 C 字符串。直接把数据段地址
+/// 传进去，系统调用会把字面量**后面那些字节**当成路径的一部分 —— **静默检查错误的文件**，
+/// 而不是报错。所以：`sub rsp, round16(len+32)` → `rep movsb` 拷 len 字节 → 写 0 →
+/// 用 rsp 作参数 → 恢复 rsp。分配量存在帧槽里（syscall 会清 rcx/r11，不能放寄存器）。
+///
+/// **PE 侧**：Windows 没有裸 `mmap`/`access`，`GetFileAttributesA` 等要新增 IAT 条目 ——
+/// 未接，所以按构造**具名拒绝**，绝不把 Linux syscall 发进 .exe。
+fn fe_fs_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    var c = c0;
+    var fno: usize = 0;
+    var fnl: usize = 0;
+    if (not fe_mod_open(src, pos, "fs", &mut fno, &mut fnl)) {
+        *err = true; // 调用方只在形状匹配后才进来
+        return c;
+    }
+    if (*(ctx + FE_CTX_PE) == 1) {
+        fe_diag("selfexpr", "error[E0901]: `fs.", src, fno, fnl,
+            "` — std.fs 的内置映射只实现了 ELF 路径（文件系统调用直连 `access`/`open`/`read`/`write`/`close`）；PE 侧要用 `GetFileAttributesA` / `CreateFileA`+`ReadFile`+`WriteFile`+`CloseHandle`，这些 IAT 条目还没接 —— 显式拒绝，绝不把 Linux syscall 发进 .exe");
+        * err = true;
+        return c;
+    }
+    if (fnl == 9 and fe_slice_is(src, fno, 9, "fs_exists")) {
+        // 参数：`str` 路径 → 物化到两格（ptr 在 pslot、len 在 pslot+1）
+        var psc: usize = 0;
+        let pslot = fe_str_expr(code, c, &mut psc, src, pos, err, so, sl, ns, f_off, f_len,
+            f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+        if (*err) {
+            return c;
+        }
+        c = psc;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 41) {
+            *err = true; // 参考实现在这里报 E0104（多实参）
+            return c;
+        }
+        * pos += 1;
+        // 两个 scratch 槽：0 = 本次分配量（syscall 会清 rcx/r11，只能落帧槽）、1 = 结果
+        let ks = cg_slot_take(ctx, 2);
+        if (ks == usize_max()) {
+            *err = true; // cg_slot_take 已具名
+            return c;
+        }
+        c = cg_ld_q(code, c, pslot + 1); // mov rax,[len 槽]
+        * (code + c) = 0x48; // add rax,32（16 字节余量 + NUL + 对齐余量）
+        * (code + (c + 1)) = 0x83;
+        * (code + (c + 2)) = 0xc0;
+        * (code + (c + 3)) = 32;
+        c += 4;
+        * (code + c) = 0x48; // and rax,-16（16 字节对齐）
+        * (code + (c + 1)) = 0x83;
+        * (code + (c + 2)) = 0xe0;
+        * (code + (c + 3)) = 0xf0;
+        c += 4;
+        c = cg_st_rax(code, c, ks); // 存分配量
+        * (code + c) = 0x48; // sub rsp,rax
+        * (code + (c + 1)) = 0x29;
+        * (code + (c + 2)) = 0xc4;
+        c += 3;
+        c = cg_fslot(code, c, 0x48, 0x8b, 6, pslot); // mov rsi,[ptr 槽]
+        * (code + c) = 0x48; // mov rdi,rsp
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xe7;
+        c += 3;
+        c = cg_fslot(code, c, 0x48, 0x8b, 1, pslot + 1); // mov rcx,[len 槽]
+        * (code + c) = 0xf3; // rep movsb（rsi→rdi，rcx 字节；结束后 rdi = rsp+len）
+        * (code + (c + 1)) = 0xa4;
+        c += 2;
+        * (code + c) = 0xc6; // mov byte [rdi],0（补 C 字符串的 NUL）
+        * (code + (c + 1)) = 0x07;
+        * (code + (c + 2)) = 0x00;
+        c += 3;
+        * (code + c) = 0x48; // mov rdi,rsp（path 参数）
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xe7;
+        c += 3;
+        * (code + c) = 0x31; // xor esi,esi（mode = F_OK）
+        * (code + (c + 1)) = 0xf6;
+        c += 2;
+        * (code + c) = 0xb8; // mov eax,21（SYS_access）
+        put32le(code, c + 1, 21);
+        c += 5;
+        * (code + c) = 0x0f; // syscall
+        * (code + (c + 1)) = 0x05;
+        c += 2;
+        * (code + c) = 0x48; // test rax,rax
+        * (code + (c + 1)) = 0x85;
+        * (code + (c + 2)) = 0xc0;
+        c += 3;
+        * (code + c) = 0x0f; // sete al
+        * (code + (c + 1)) = 0x94;
+        * (code + (c + 2)) = 0xc0;
+        c += 3;
+        * (code + c) = 0x0f; // movzx eax,al（bool 只有 0/1，绝不带出 rax 的高位）
+        * (code + (c + 1)) = 0xb6;
+        * (code + (c + 2)) = 0xc0;
+        c += 3;
+        c = cg_st_rax(code, c, ks + 1); // 结果先落槽（下一步要清 rax 取分配量）
+        c = cg_ld_q(code, c, ks); // mov rax,[分配量]
+        * (code + c) = 0x48; // add rsp,rax
+        * (code + (c + 1)) = 0x01;
+        * (code + (c + 2)) = 0xc4;
+        c += 3;
+        c = cg_ld_q(code, c, ks + 1); // mov rax,[结果]
+        if (not cg_slot_mark(ctx, ks)) {
+            *err = true;
+            return c;
+        }
+        return c;
+    }
+    fe_diag("selfexpr", "error[E0901]: `fs.", src, fno, fnl,
+        "` — std.fs 的固定面目前只有 `fs_exists(path: str) -> bool`（`fs_read_file` / `fs_write_file` 还未接：前者要 `open`+`read`+`close`，缓冲区用 `mem.heap_alloc` 的 `mmap`；后者要 `open`+`write`+`close`）");
+    * err = true;
+    return c;
+}
+
 /// `mem.<fn>` 的固定面分类：1 = align_up、2 = heap_alloc（**可失败**）、3 = heap_free（void）、
 /// 0 = 不认识。必须**整名**匹配（`align_up` / `heap_alloc` / `heap_free`）。
 fn fe_mem_kind(src: str, fno: usize, fnl: usize) -> usize {
@@ -19800,6 +19950,21 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     f_np, nf, cs, cto, ctl, nc, ctx);
             }
         }
+        // `fs.<fn>(…)` 出现在**表达式位置**（M3-288）：--cc=self 的 std.fs 内置映射。
+        if (nl == 2 and fe_slice_is(src, no, 2, "fs") and *pos < @len(src) and src[*pos] == 46) {
+            var fq = *pos + 1;
+            ce_skip_ws(src, &mut fq);
+            let ffo = fq;
+            let ffa = sx_scan_ident(src, fq);
+            var fq2 = ffa;
+            ce_skip_ws(src, &mut fq2);
+            if (ffa > ffo and fq2 < @len(src) and src[fq2] == 40 and fe_has_import(src, "std.fs")
+                and fe_sym_find(so, sl, *ns, src, no, 2) == usize_max()) {
+                *pos = no;
+                return fe_fs_expr(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                    f_np, nf, cs, cto, ctl, nc, ctx);
+            }
+        }
         // `text.<fn>(…)` 出现在**表达式位置**：--cc=self 的 std.text 内置映射
         // （固定面见 `fe_text_expr` 上方的大段说明）。`text` 是局部符号时让位给用户变量。
         if (nl == 4 and fe_slice_is(src, no, 4, "text") and *pos < @len(src) and src[*pos] == 46) {
@@ -22489,6 +22654,26 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 continue;
             }
             if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.mem")) {
+                @free(nb_raw, FE_MAX_MSG);
+                continue;
+            }
+            // `import std.fs;`（M3-288）：同样是**固定面内置映射**，不合并 std/fs.z 的源码 ——
+            // 那 134 行会带回 `extern fn` 与 `zrt_str_make` 等整套 C 运行时依赖，而自举路径
+            // 根本没有运行时。这里只映射自举真正需要的三个函数（见 fe_fs_expr）。
+            if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.fs")) {
+                // 固定面目前只有 `fs_exists`。另外两个函数**在这里就具名拒绝**，
+                // 而不是等到代码生成：`fs.fs_write_file(...) catch |e| {…}` 走的是"可失败调用语句"
+                // 那条路（只认 mem/arena），落进去会是**零诊断**的静默失败
+                // （实测：`std/selfelf.z` 就因此变成 "fails with NO diagnostic"）。
+                if (fe_src_has_word(src, "fs.fs_write_file") or fe_src_has_word(src,
+                    "fs.fs_read_file") or fe_src_has_word(src, "fs.fs_size")) {
+                    fe_diag("selfexpr", "error[E0901]: `import ", src, no, nlen,
+                        "` —— `std.fs` 的固定面目前只有 `fs_exists(path: str) -> bool`（直连 `access`）；`fs_read_file`（要 `open`+`read`+`close`，缓冲区用 `mem.heap_alloc` 的 `mmap`）、`fs_write_file`（`open`+`write`+`close`）、`fs_size`（`stat`）**尚未接入**，所以显式拒绝");
+                    * ok = false;
+                    @free(narea_raw, FE_MAX_MSG);
+                    @free(buf_raw, FE_MAX_SRC);
+                    return "";
+                }
                 @free(nb_raw, FE_MAX_MSG);
                 continue;
             }

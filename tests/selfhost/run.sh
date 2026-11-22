@@ -10344,19 +10344,97 @@ fi
 #      自举路线上它是下一个阻塞点，但缺口是两块具体的东西（文件系统调用 + 分配器），
 #      不是"标准库不支持"这一句通稿。诊断说错话和静默失败一样糟，这条把它钉住。
 if [ -x "$TMP/zself" ]; then
-    printf 'module main;\nimport std.fs;\nfn main() -> !void { }\n' > "$TMP/impfs.z"
+    # 契约（M3-288 变更）：`import std.fs` 现在**允许**（固定面 = `fs_exists`），
+    # 但用到固定面之外的函数（`fs_write_file` / `fs_read_file` / `fs_size`）必须**在导入处就具名拒绝**。
+    # 为什么在这里拒绝而不是代码生成处：`fs.fs_write_file(...) catch |e| {…}` 走的是"可失败调用语句"
+    # 那条路（只认 mem/arena），落进去会是**零诊断**的静默失败（实测 `std/selfelf.z` 就是这样）。
+    printf 'module main;\nimport std.io;\nimport std.fs;\nfn main() -> !void {\n    let s = fs.fs_read_file("/tmp/x") catch |e| {\n        return;\n    };\n    io.print_int(@len(s) as i64);\n}\n' > "$TMP/impfs.z"
     rm -f "$TMP/impfs.bin"
     if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/impfs.z" -o "$TMP/impfs.bin" >"$TMP/impfs.log" 2>&1; then
-        bad "import std.fs must be refused (it is not merged yet)"
+        bad "std.fs import-with-write must be refused (write_file is not wired yet)"
     elif [ -e "$TMP/impfs.bin" ]; then
         bad "import std.fs refused but still produced a binary"
-    elif ! grep -qF "文件系统调用" "$TMP/impfs.log" || ! grep -qF "分配器" "$TMP/impfs.log"; then
-        bad "import std.fs refusal does not name the two real gaps: $(head -2 "$TMP/impfs.log" | tr '\n' ' ')"
+    elif ! grep -qF "fs_exists" "$TMP/impfs.log" || ! grep -qF "尚未接入" "$TMP/impfs.log"; then
+        bad "std.fs surface refusal does not name the supported surface and the missing functions: $(head -2 "$TMP/impfs.log" | tr '\n' ' ')"
     else
-        ok "import std.fs is refused BY NAME with the two actual gaps (file syscalls and an allocator for fs_read_file's str return), not a generic 'unsupported'"
+        ok "std.fs is importable (fixed surface: fs_exists) and any use outside that surface is refused BY NAME at the import, never silently"
     fi
 else
     bad "import std.fs diagnostic gate: backend missing"
+fi
+
+
+# 108) **`std.fs` 内置面：`fs.fs_exists`**（M3-288，自举依赖链的第一块）
+#
+#     判据：
+#       (a) 正向：字面量路径 / 变量路径 / 形参传进来的路径 / `/` / 不存在的路径 —— 五种形态
+#           与参考**逐字节 + 退出码**一致（含一条 200 字节的长路径，压一压"动态栈分配"）；
+#       (b) 反向：PE 必须**具名拒绝且零二进制**（Windows 没有裸 `access`，IAT 条目未接）。
+if [ -x "$TMP/zself" ]; then
+    FS="$TMP/fspe"
+    rm -rf "$FS"; mkdir -p "$FS"
+    cat > "$FS/a1_fs.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.fs;
+
+fn flag(b: bool) -> i32 {
+    if (b) {
+        return 1;
+    }
+    return 0;
+}
+
+fn check(p: str) -> i32 {
+    return flag(fs.fs_exists(p));
+}
+
+fn main() -> i32 {
+    let p: str = "/home/ZLanguage/README.md";
+    io.print_int(check(p) as i64);
+    io.print(" ");
+    io.print_int(flag(fs.fs_exists("/home/ZLanguage/README.md")) as i64);
+    io.print(" ");
+    io.print_int(flag(fs.fs_exists("/")) as i64);
+    io.print(" ");
+    io.print_int(flag(fs.fs_exists("relative-nonexistent-xyz")) as i64);
+    io.print(" ");
+    let longp: str = "/home/ZLanguage/0123456789012345678901234567890123456789012345678901234567890123456789";
+    let r5 = check(longp);
+    io.print_int(r5 as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    fs_bad=0; fs_msg=""
+    if ./zig-out/bin/z build "$FS/a1_fs.z" -o "$FS/r.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FS/a1_fs.z" -o "$FS/s.bin" >"$FS/s.log" 2>&1; then
+        chmod +x "$FS/r.bin" "$FS/s.bin" 2>/dev/null
+        ( cd /home/ZLanguage && "$FS/r.bin" >"$FS/r.out" 2>&1 ); fs_rr=$?
+        ( cd /home/ZLanguage && "$FS/s.bin" >"$FS/s.out" 2>&1 ); fs_sr=$?
+        if [ "$fs_rr" != "$fs_sr" ] || ! cmp -s "$FS/r.out" "$FS/s.out"; then
+            fs_bad=1; fs_msg="$fs_msg; fs_exists ref=[$(cat "$FS/r.out")] cc=[$(cat "$FS/s.out")] rc $fs_rr/$fs_sr"
+        fi
+    else
+        fs_bad=1; fs_msg="$fs_msg; ELF build failed: $(tail -2 "$FS/s.log" | tr '\n' ' ')"
+    fi
+    # 反向：PE 具名拒绝、零二进制
+    rm -f "$FS/a1_fs.exe"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FS/a1_fs.z" -o "$FS/a1_fs.exe" --target x86_64-windows-gnu >"$FS/pe.log" 2>&1; then
+        fs_bad=1; fs_msg="$fs_msg; PE build unexpectedly succeeded"
+    elif [ -e "$FS/a1_fs.exe" ]; then
+        fs_bad=1; fs_msg="$fs_msg; PE refused but produced a binary"
+    elif ! grep -qF "IAT" "$FS/pe.log"; then
+        fs_bad=1; fs_msg="$fs_msg; PE refusal does not name the missing IAT entries: $(head -2 "$FS/pe.log" | tr '\n' ' ')"
+    fi
+    if [ "$fs_bad" = "0" ]; then
+        ok "std.fs fs_exists works on ELF (literal / variable / parameter / root / missing / 200-byte path all match the reference byte for byte) and is a named PE refusal"
+    else
+        bad "z build --cc=self fs_exists gate" "$fs_msg"
+    fi
+else
+    bad "fs gate: backend missing"
 fi
 
 echo

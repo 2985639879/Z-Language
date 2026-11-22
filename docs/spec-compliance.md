@@ -4250,3 +4250,24 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件；docs_check PASS。
   `VirtualAlloc`**，否则 IOCP 在 PE 上仍卡在"没有分配器"这条具名拒绝上。
 - **教训**：路线图也必须"先测量再写"。上一版把两件已有的事（`mmap` 分配器）当成缺口，
   会让下一轮去做一件本来不需要做的事。
+
+## 附 346：M3-288（2026-11-22）— `std.fs` 内置面第一块：`fs.fs_exists` 可用（ELF），PE 具名拒绝
+
+- **能力**：`fs.fs_exists(path: str) -> bool` 直连 `access(path, F_OK)`（系统调用 21）。
+  **实测**：字面量 / 变量 / 形参 / `/` / 不存在 / 长路径 六种形态，与参考**逐字节 + 退出码一致**。
+- **关键实现细节（上一轮记录的陷阱）**：数据段字符串**没有 NUL 结尾**，所以先把
+  `len+32` 按 16 对齐后 `sub rsp,rax` → `rep movsb` 拷 len 字节 → `mov byte [rdi],0` 补 NUL →
+  用 `rsp` 作参数 → `add rsp,[分配量槽]`。分配量必须落**帧槽**（syscall 会清 rcx/r11，寄存器存不住）。
+- **PE 侧**：Windows 没有裸 `access`，`GetFileAttributesA` 等 IAT 条目未接 ⇒ **具名拒绝、零二进制**。
+- **固定面边界**：`fs_read_file` / `fs_write_file` / `fs_size` 均未接，且**在导入处就具名拒绝**——
+  原因见下条。
+- **本轮抓到的一个真问题**：把 `import std.fs` 放行之后，`std/selfelf.z`（它用
+  `fs.fs_write_file(...) catch |e| {…}`）变成 **"fails with NO diagnostic"** —— 因为这种
+  "可失败调用语句 + catch" 只认 `mem.` / arena，`fs.` 落进去走的是**零诊断**的静默失败。
+  修法：在**导入处**扫描源码里是否出现 `fs_read_file`/`fs_write_file`/`fs_size`，命中就具名拒绝。
+  这正是"宁可不报，不可误报"要求的顺序：**先把静默路径堵上，再放行新能力**。
+- **门禁**：108 正向（六形态逐字节 + PE 具名拒绝）；107 按新契约改写（`std.fs` 可导入，
+  但固定面之外必须具名拒绝）。
+
+**实测**：`tests/selfhost/run.sh` **195 passed, 0 failed**；语料 38/57；`ccself_diff` identical 90 /
+differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
