@@ -461,6 +461,16 @@ IOCP 的 `OVERLAPPED` 也不缺可写内存 —— 同上，用 `mem.heap_alloc`
 ⇒ 上一轮那次"无诊断"更可能是**前端诊断被我自己的 grep 漏掉**（只搜了 `selfexpr: error`），
 而不是后端静默。下一轮复现时**把整份日志打出来**再判断，别只 grep 一种前缀。
 
+**第五次尝试（M3-288）：`fs_write_file` 端到端通了，但被 `*mut u8` 形参卡住**。
+在堆指针字节读写（附 349）落地之后，`fs_write_file(path, p as *mut u8, 4)` **真正写出文件**
+（`ABC\n` 与参考逐字节相同、stdout 与退出码相同、"目录不存在"错误路径也被 catch 到）。
+但把 `import std.fs` 放行之后，`std/selfelf.z` 变成 **"fails with NO diagnostic"** ——
+它的 `put16(buf: *mut u8, off, v)` 里是 `*(buf + off) = v`，**穿过 `*mut u8` 形参的字节写**
+在 `--cc=self` 上是**零诊断**失败。我试过把 `*mut u8` / `[*]u8` 形参的 VKIND 记成
+`FE_VK_HPTR`（让字节语义也能作用到形参）——不够，静默仍在，说明还有别的一处。
+⇒ 下一轮的顺序：**先**给这个形状加具名诊断（找静默点：`*(p + i) = v` 的形参版本），
+**再**接 `fs_write_file`。为守住"绝不静默"，本轮把 fs 接线撤回了。
+
 **结论（M3-288 第四次尝试，终于把整条链走完）**：`fs_write_file` **结构上已经能跑** ——
 语句+catch、三个实参、发射全部通过（临时标记验证到 `DBG-FS-ARGS-DONE`，最小探针输出 `done`）。
 真正缺的是**给它装内容的能力**：
