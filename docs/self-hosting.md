@@ -490,6 +490,24 @@ IOCP 的 `OVERLAPPED` 也不缺可写内存 —— 同上，用 `mem.heap_alloc`
 
 
 
+
+### 容量墙第 2 批：布局重编号**已自动化**，但堆表改造踩到静默点（M3-288 第 12 轮）
+
+- **布局重编号不必再手工**：`tools/ctx_relayout.py` 把 `std/selfexpr.z` 里那两条 ctx 布局断言
+  解析成方程、迭代求解，把所有 `FE_CTX_*` 偏移重算到自洽（本次把
+  `FE_MAX_FNS 16→512`、`SYMS 32→256`、`STRUCTS 8→32`、`ERRORS 8→16` 一次算完，
+  `FE_CTX_SIZE` 1383→43103，两条断言全部成立，`z check` 通过）。
+- **但把 `f_off/f_len/f_start/f_nparams`（4 张 FNS 宽）与
+  `sym_off/sym_len/sym_tyo/sym_tyl/sym_arr`（5 张 SYMS 宽）搬上堆之后，
+  后端对一个 hello 程序**静默失败**（rc=2，"no output produced"，无诊断）。
+  已回退到已验证状态（203/0）。
+- **下一轮的第一步**：二分定位那个静默点。可疑方向（按可能性排序）：
+  1. 这些表是**每函数**分配的（`compile_fn_core` 里 5 次 `@alloc`），若某处只初始化了
+     `0..nsym` 而读到了更大下标，就会拿到未初始化值（mmap 是清零的，所以更像"写越界"）；
+  2. 还有若干 `fe8()/fe16()` 帧数组（`lb` / `js` / `jl` / `doend` / `args` 等）**没有**跟着
+     `FE_MAX_FNS`/`FE_MAX_SYMS` 一起放宽，某个下标现在超了它自己的宽度；
+  3. `sym_off` 等指针现在来自堆，若有代码按"帧槽地址"语义传它们（`&mut X[0]` 的残留）会算错。
+
 ### 容量墙进度（M3-288 第 11 轮）
 
 | 表 | 旧上限 | 现上限 | 做法 |
