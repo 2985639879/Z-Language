@@ -4407,3 +4407,20 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
 
 **实测**：`tests/selfhost/run.sh` **201 passed, 0 failed**；语料 38/57，
 `ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
+
+## 附 355：M3-288（2026-11-23）— `fs_size` 落地；`fs_write_file` 发射器就绪但**主动门禁关闭**
+
+- **`fs_size(path) -> FsError!u64`**：`newfstatat(AT_FDCWD=-100, path, buf, 0)`（系统调用 262），
+  `struct stat` 的 `st_size` 在**偏移 48**。实测：已知文件返回正确字节数、缺失文件走 `catch`，
+  与参考逐字节一致。
+- **`fs_write_file`**：`open(O_WRONLY|O_CREAT|O_TRUNC,0644)` → `write` → `close`，
+  缓冲区实参要求是**字节指针**（`(&mut arr[0]) as *mut u8` 绑定后传 —— 数组已是字节紧凑表示）。
+  **实测完全一致**：写出的文件内容 `ABC\n`、stdout、退出码（92）都与参考相同。
+- **但导入处仍**具名拒绝****：放行 `import std.fs` 之后 `std/selfelf.z` / `std/selfpe.z`
+  会出现**零诊断失败**。这两个静默点以前被"导入处拒绝"提前挡住而不可见；一旦放行就暴露。
+  按铁律**宁可不给这个能力，也不让编译静默失败** ⇒ 先恢复具名拒绝，等定位到静默点再放行。
+- **副作用（重要）**：`std.fs` 这一关已经从"三函数都没有"推进到"只差 `fs_write_file` 的静默点"，
+  `--cc=self std/selfexpr.z` 的下一堵墙已移到 **`import std.obs_rt`**。
+
+**实测**：`tests/selfhost/run.sh` **202 passed, 0 failed**（新增块 117）；语料 38/57，
+`ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。

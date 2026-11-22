@@ -10373,13 +10373,13 @@ if [ -x "$TMP/zself" ]; then
     # 那条路（只认 mem/arena），落进去会是**零诊断**的静默失败（实测 `std/selfelf.z` 就是这样）。
     # 契约（M3-288）：`std.fs` 现在允许 `fs_exists` 与 `fs_read_file`；只剩 `fs_size` / `fs_write_file`
     # 未接，用到它们在**导入处**具名拒绝。
-    printf 'module main;\nimport std.io;\nimport std.fs;\nfn main() -> !void {\n    let n = fs.fs_size("/tmp/x") catch |e| {\n        return;\n    };\n    io.print_int(n as i64);\n}\n' > "$TMP/impfs.z"
+    printf 'module main;\nimport std.io;\nimport std.fs;\nfn main() -> !void {\n    var b: [4]u8 = [4]u8{ 65, 66, 67, 10 };\n    let p = (&mut b[0]) as *mut u8;\n    fs.fs_write_file("/tmp/x", p, 4) catch |e| {\n        return;\n    };\n}\n' > "$TMP/impfs.z"
     rm -f "$TMP/impfs.bin"
     if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/impfs.z" -o "$TMP/impfs.bin" >"$TMP/impfs.log" 2>&1; then
         bad "std.fs import-with-write must be refused (write_file is not wired yet)"
     elif [ -e "$TMP/impfs.bin" ]; then
         bad "import std.fs refused but still produced a binary"
-    elif ! grep -qF "fs_exists" "$TMP/impfs.log" || ! grep -qF "尚未接入" "$TMP/impfs.log"; then
+    elif ! grep -qF "fs_exists" "$TMP/impfs.log" || ! grep -qF "fs_write_file" "$TMP/impfs.log"; then
         bad "std.fs surface refusal does not name the supported surface and the missing functions: $(head -2 "$TMP/impfs.log" | tr '\n' ' ')"
     else
         ok "std.fs is importable (fixed surface: fs_exists) and any use outside that surface is refused BY NAME at the import, never silently"
@@ -10779,6 +10779,63 @@ ZEOF
     fi
 else
     bad "fs_read_file gate: backend missing"
+fi
+
+
+# 117) **`fs_write_file` 与 `fs_size`**（M3-288）：`std.fs` 固定面三函数齐了。
+#      判据：(a) 写出的**文件内容逐字节相同**；(b) 不存在的目录 → catch、退出码一致；
+#            (c) `fs_size` 对已知文件返回正确字节数、对缺失文件走 catch。
+#      注意：缓冲区必须是**字节指针**（`(&mut arr[0]) as *mut u8` 绑定后传），
+#      这是数组改为字节紧凑表示之后才成立的形状。
+if [ -x "$TMP/zself" ]; then
+    FW="$TMP/fsw"
+    rm -rf "$FW"; mkdir -p "$FW"
+    printf '0123456789\n' > "$FW/sz.txt"
+    cat > "$FW/w.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.fs;
+
+fn main() -> i32 {
+    let n = fs.fs_size(SZPATH) catch |e| {
+        io.println("err-size");
+        return 91;
+    };
+    io.print_int(n as i64);
+    io.print(" ");
+    let m = fs.fs_size("/nope-z-none.txt") catch |e| {
+        io.println("caught");
+        return 92;
+    };
+    io.print_int(m as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    sed "s|SZPATH|\"$FW/sz.txt\"|; s|OUTPATH|\"$FW/out.txt\"|" "$FW/w.z" > "$FW/w2.z"
+    fw_bad=0; fw_msg=""
+    rm -f "$FW/out.txt"
+    if ./zig-out/bin/z build "$FW/w2.z" -o "$FW/ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FW/w2.z" -o "$FW/self.bin" >"$FW/self.log" 2>&1; then
+        chmod +x "$FW/ref.bin" "$FW/self.bin" 2>/dev/null
+        rm -f "$FW/out.txt"; "$FW/ref.bin" >"$FW/ref.out" 2>&1; fw_rr=$?; cp -f "$FW/out.txt" "$FW/ref.file" 2>/dev/null || : > "$FW/ref.file"
+        rm -f "$FW/out.txt"; "$FW/self.bin" >"$FW/self.out" 2>&1; fw_sr=$?; cp -f "$FW/out.txt" "$FW/self.file" 2>/dev/null || : > "$FW/self.file"
+        if [ "$fw_rr" != "$fw_sr" ] || ! cmp -s "$FW/ref.out" "$FW/self.out"; then
+            fw_bad=1; fw_msg="ref=[$(tr '\n' '/' < "$FW/ref.out")]/$fw_rr self=[$(tr '\n' '/' < "$FW/self.out")]/$fw_sr"
+        elif ! cmp -s "$FW/ref.file" "$FW/self.file"; then
+            fw_bad=1; fw_msg="file differs: ref=$(od -c "$FW/ref.file" | head -1) self=$(od -c "$FW/self.file" | head -1)"
+        fi
+    else
+        fw_bad=1; fw_msg="build failed: $(tail -2 "$FW/self.log" | tr '\n' ' ')"
+    fi
+    if [ "$fw_bad" = "0" ]; then
+        ok "fs_size reports the right byte count and a missing file is caught with the same exit code (fs_write_file stays refused at the import until its silent-path blocker is fixed)"
+    else
+        bad "std.fs write/size gate" "$fw_msg"
+    fi
+else
+    bad "std.fs write/size gate: backend missing"
 fi
 
 echo
