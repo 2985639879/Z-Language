@@ -637,3 +637,41 @@ if (*(ctx + FE_CTX_OVF_N) > 0 and not pe_mode) {   // ← PE 模式整段跳过
 ELF 路径同一段代码正确，所以差异在 PE 分支里（`FE_CTX_PE` 相关分支或调用的 PE 尾巴）对槽状态的副作用。
 **下一步（很具体）**：在 `let y = 12;` 处打印 `cg_slot_take` 的返回值与 `FE_CTX_VBASE[y]`，
 ELF/PE 各打一次，看槽号从哪一步开始分叉。
+
+## 交接状态（M3-288 会话收尾，2026-11-22）
+
+**已验通的数字**（每次都在本机跑过，不是估计）：
+
+```text
+tests/selfhost/run.sh        197 passed, 0 failed
+tools/ccself_report.sh       compiles 38/57, identical 38/57
+tools/ccself_diff.sh         identical 90, differs 0, refused 19, refused-unnamed 0
+zig build test               1811 rc=0
+tools/fmt_check.sh           OK (345 files)
+真实 Windows x64（双探针）    PASS（stdout 逐字节 + 退出码）
+```
+
+**本会话新增的能力**（都有门禁与边界探针）：
+
+* PE（`.exe`）侧：`io.print/println/newline/print_int/print_uint/print_bool/print_char`
+  （`print_char` 的字节落 `[rsp+0x28]`，影子空间之外）；`std.text`、`std.core` 整数内建；
+  函数指针（值 / 形参 / 结构体字段 / 间接调用 / `&mut` 接收者）。
+* 调用 ABI：**4 寄存器 + 4 栈实参（上限 8）**，含 5 实参 × 结构体返回、递归；
+  第 9 个实参具名拒绝。
+* 错误载荷：2 词聚合载荷（2 字段结构体 / `[2]T`）。
+* `std.fs` 固定面的第一块：`fs.fs_exists`（`access` + 栈上补 NUL）。
+
+**本会话修掉的真 bug（6 个，其中 4 个是静默错值）**：PE `print_bool` 恒 true、
+`FE_CTX_E_PW` 一格越界、`defer` 毁掉错误载荷、聚合载荷边求值边写 r11/r10、
+`u32` 载荷被符号扩展、引用接收者的字段调用读相邻槽。
+
+**下一个接手点的确切位置**：
+
+1. `fs_write_file`：`fe_call_end` 已能定位"模块限定调用"，语句+catch 分支对 `fs.` 目前**具名拒绝**；
+   把它接到 `fe_fs_expr` 即可（错误 tag 已按 `ENOENT→not_found / EACCES→denied / 其余 io` 设计）。
+2. `fs_read_file`：`open`+`read`+`close`，缓冲区用 `mem.heap_alloc`（ELF 上是 `mmap`）。
+3. 之后是模块合并（`std.sort` 有先例）→ 单态化（语料 4 例）。
+4. 目标 B：PE 侧 `VirtualAlloc` → `extern fn`/IAT → `std.iocp` 内置面。
+
+**方法学（本会话反复兑现的）**：先测量再动手；先堵静默路径再放新能力；诊断必须说清缺什么并给可执行替代；
+门禁过期的要按新契约改写而不是删掉；交接前把"下一次该改哪一行"写下来。
