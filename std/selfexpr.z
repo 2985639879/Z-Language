@@ -21397,13 +21397,23 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         }
         // 数组下标读取 `NAME[<idx>]`（结构体数组必须再取 `.字段`）
         let arrlen = *(ctx + FE_CTX_ARR + sym);
+        // **对非数组值取下标**：以前落到通用路径，**零诊断**失败（子 agent 审计 S3 实测：
+        // `fn rd(buf: *mut u8, o: usize)` 里 `buf[o]` 就是这样）。现在具名。
+        if (arrlen == 0 and pk2 < @len(src) and src[pk2] == 91) {
+            fe_diag("selfexpr", "error[E0901]: 对**非数组值**取下标 `", src, no, nl,
+                "…`：--cc=self 里 `NAME[i]` 只支持**定长数组**与**堆指针**（`mem.heap_alloc`）；标量/切片/结构体不能直接取下标（切片请用 `[]T` 形参并按下标读，指针请先用 `mem.heap_alloc` 得到的变量）");
+            * err = true;
+            return c0;
+        }
         if (arrlen > 0 and pk2 < @len(src) and src[pk2] == 91) {
             let vkb = *(ctx + FE_CTX_VKIND + sym);
             var nfb: usize = 1;
             var fob: usize = 0;
             if (vkb != usize_max()) {
                 if (vkb == FE_VK_ENUMV) {
-                    *err = true; // 枚举元素数组不支持
+                    fe_diag("selfexpr", "error[E0901]: 枚举元素数组的下标读取 `", src, no, nl,
+                        "…`：--cc=self 的枚举值是「打包字」（tag + 载荷两槽），数组下标只支持标量元素与结构体元素");
+                    * err = true;
                     return c0;
                 }
                 nfb = *(ctx + FE_CTX_ST_NF + vkb);
