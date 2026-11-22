@@ -10322,14 +10322,27 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             } else {
                 *(ctx + FE_CTX_VKIND + sym) == FE_VK_SLICE and *(ctx + FE_CTX_U8SL + sym) == 1
             };
-            if (not okv) {
-                fe_diag("selfexpr", "error[E0901]: `io.", src, fno, fnl,
-                    "` 的实参在 --cc=self 的 std.io 内置映射里只支持字符串字面量、字符串值变量或 `[]u8` 变量");
-                * err = true;
-                return c;
+            // 不是简单字符串变量时，退到 `fe_str_expr`：它认识字面量、字符串变量、
+            // 返回 `str` 的调用，以及 `obs_rt.zrt_str_make(p, n)`（M3-288 新增）——
+            // 自举必需，`selfexpr.z` 里 15 处 `io.eprintln(obs_rt.zrt_str_make(buf, n))`。
+            var ps: usize = usize_max();
+            if (okv) {
+                ps = *(ctx + FE_CTX_VBASE + sym);
+                * pos = va;
+            } else {
+                *pos = vo;
+                var sce9: usize = 0;
+                ps = fe_str_expr(code, c, &mut sce9, src, pos, err, so, sl, ns, f_off, f_len,
+                    f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                if (*err) {
+                    return c;
+                }
+                c = sce9;
+                if (ps == usize_max()) {
+                    *err = true;
+                    return c;
+                }
             }
-            let ps = *(ctx + FE_CTX_VBASE + sym);
-            * pos = va;
             fe_io_close(src, pos, err);
             if (*err) {
                 return c;
@@ -10538,6 +10551,62 @@ fn fe_str_expr(code: *mut u8, c0: usize, cend: *mut usize, src: str, pos: *mut u
         let va = sx_scan_ident(src, *pos);
         let vl = va - vo;
         var cq = va;
+        // **`obs_rt.zrt_str_make(p, n)`**（M3-288）：把 (ptr, len) 物化成两格字符串值。
+        // 自举必需 —— `std/selfexpr.z` 里 15 处用它把缓冲区拼成 `str`。语义就是"两格"，
+        // 所以这里分配两格、分别存 ptr 与 len，返回基槽号。
+        if (vl == 6 and fe_slice_is(src, vo, 6, "obs_rt")) {
+            var oq = cq;
+            ce_skip_ws(src, &mut oq);
+            if (ce_peek(src, oq) == 46) {
+                oq += 1;
+                ce_skip_ws(src, &mut oq);
+                let oo = oq;
+                let oe = sx_scan_ident(src, oq);
+                if (oe - oo == 12 and fe_slice_is(src, oo, 12, "zrt_str_make")) {
+                    oq = oe;
+                    ce_skip_ws(src, &mut oq);
+                    if (ce_peek(src, oq) == 40) {
+                        oq += 1;
+                        let osb = cg_slot_take(ctx, 2);
+                        if (osb == usize_max()) {
+                            *err = true;
+                            return usize_max();
+                        }
+                        var oc = fe_expr(code, c0, src, &mut oq, err, so, sl, ns, f_off, f_len,
+                            f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                        if (*err) {
+                            return usize_max();
+                        }
+                        oc = cg_store_slot(code, oc, osb); // ptr
+                        ce_skip_ws(src, &mut oq);
+                        if (ce_peek(src, oq) != 44) {
+                            fe_name_it("error[E0901]: `obs_rt.zrt_str_make` 的实参表",
+                                "：形状必须是 `obs_rt.zrt_str_make(ptr, len)`");
+                            * err = true;
+                            return usize_max();
+                        }
+                        oq += 1;
+                        oc = fe_expr(code, oc, src, &mut oq, err, so, sl, ns, f_off, f_len,
+                            f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                        if (*err) {
+                            return usize_max();
+                        }
+                        oc = cg_store_slot(code, oc, osb + 1); // len
+                        ce_skip_ws(src, &mut oq);
+                        if (ce_peek(src, oq) != 41) {
+                            fe_name_it("error[E0901]: `obs_rt.zrt_str_make` 的实参表",
+                                "：形状必须是 `obs_rt.zrt_str_make(ptr, len)`");
+                            * err = true;
+                            return usize_max();
+                        }
+                        oq += 1;
+                        * pos = oq;
+                        * cend = oc;
+                        return osb;
+                    }
+                }
+            }
+        }
         ce_skip_ws(src, &mut cq);
         if (vl > 0 and cq < @len(src) and src[cq] == 40 and fe_fn_ret_str1(ctx, src, vo, vl) !=
             0) {
@@ -17317,7 +17386,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     // `let x = voidfn();` 参考实现是 E0202（use the expression as a statement）。
                     // 不拒绝的话会把 eax 里的垃圾绑给 x（静默错值）。
                     if (plain3 and *(ctx + FE_CTX_FN_V + fi3) != 0) {
-                        *err = true;
+                        fe_diag("selfexpr", "error[E0901]: `", src, callee_o, callee_l,
+                            "` 返回 `void`，而这里把它当**值**绑定（`let`/`var NAME = …`）：--cc=self 的调用要么丢弃返回值（语句形态 `f(…);`），要么返回一个标量（参考实现同样拒绝，E0202）");
+                        * err = true;
                         return c;
                     }
                     if (plain3 and retid != usize_max() and *(ctx + FE_CTX_ENUMS + retid) != 0) {
@@ -22033,7 +22104,9 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 }
             }
             if (*nc >= FE_MAX_CALLS) {
-                *err = true;
+                fe_name_it("error[E0901]: 调用点预算 FE_MAX_CALLS（=64 个调用点/整份源码）用尽",
+                    "：--cc=self 的调用点表（位置 / 目标名 / 回填终审标记）是定宽的，整份源码共用一张；这不是语言不支持而是后端容量 —— 把程序拆成更小的文件，或减少调用点");
+                * err = true;
                 return c;
             }
             // 记下"本调用点有没有为结构体返回登记 sret 目标"（回填阶段终审用）
@@ -22673,7 +22746,19 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         return cg_ld_q(code, c0, slot); // mov rax,[rbp-8*(slot+1)]（disp32）
     }
     if (ch < 48 or ch > 57) {
-        *err = true;
+        // **绝不静默**（M3-288，子 agent 实测）：`@alloc` / `@free` 等内建在表达式位置
+        // 没有产生式（只实现了 `@len`），以前这里裸 `*err = true` —— 整份 `std/selfelf.z`
+        // / `std/selfpe.z` 就是这样"零诊断失败"的。
+        if (ch == 64) {
+            let aq = *pos + 1;
+            let aa = sx_scan_ident(src, aq);
+            fe_diag("selfexpr", "error[E0901]: `@` 内建 ", src, *pos, aa - *pos,
+                " 在 --cc=self 的表达式位置没有产生式（只实现了 `@len`）：`@alloc(n)` 的固定面等价物是 `mem.heap_alloc(n)`、`@free(p, n)` 是 `mem.heap_free(p, n)`（都要先 `import std.mem;`）");
+        } else {
+            fe_diag("selfexpr", "error[E0901]: 表达式起点 ", src, *pos, 1,
+                " 在 --cc=self 没有产生式（只认 数字 / 字符串 / 标识符 / `@len` / `(` / `-` / `not` / `&` / `*` / `unsafe { … }` / `comptime`）");
+        }
+        * err = true;
         return c0;
     }
     // 整数字面量按 **64 位** 解析（直到 u64 上限；再大就显式拒绝，绝不静默取模）。
@@ -23872,6 +23957,19 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
             if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.mem")) {
                 @free(nb_raw, FE_MAX_MSG);
                 continue;
+            }
+            // `import std.obs_rt;`（M3-288）：固定面 = `zrt_str_make(ptr, len)`（见 fe_str_expr
+            // 里那条分支）。它是自举必需的最小面：`selfexpr.z` 用 15 处把缓冲区拼成 `str`。
+            // `std.obs_rt`：**固定面已就绪**（`zrt_str_make(ptr,len)`，见 fe_str_expr），但放行导入后
+            // `std/serialize.z` 会出现**零诊断失败**（静默点未定位，以前被导入处拒绝挡住）。
+            // 按铁律：先具名拒绝，等静默点定位后再放行。
+            if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.obs_rt")) {
+                fe_diag("selfexpr", "error[E0901]: `import ", src, no, nlen,
+                    "` —— `std.obs_rt` 的固定面（`zrt_str_make(ptr, len)`）已实现，但放行它会暴露 `std/serialize.z` 的零诊断失败（静默点未定位），所以这里先具名拒绝");
+                * ok = false;
+                @free(narea_raw, FE_MAX_MSG);
+                @free(buf_raw, FE_MAX_SRC);
+                return "";
             }
             // `import std.fs;`（M3-288）：同样是**固定面内置映射**，不合并 std/fs.z 的源码 ——
             // 那 134 行会带回 `extern fn` 与 `zrt_str_make` 等整套 C 运行时依赖，而自举路径

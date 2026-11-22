@@ -4424,3 +4424,23 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
 
 **实测**：`tests/selfhost/run.sh` **202 passed, 0 failed**（新增块 117）；语料 38/57，
 `ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
+
+## 附 356：M3-288（2026-11-23）— `obs_rt.zrt_str_make` 内置面 + 三处静默拒绝具名（子 agent 审计）
+
+- **新增固定面**：`obs_rt.zrt_str_make(ptr, len)` —— 把 (ptr, len) 物化成**两格字符串值**，
+  实现在 `fe_str_expr` 里（自举必需：`std/selfexpr.z` 用它 15 处把缓冲区拼成 `str`）。
+  实测 `io.print(obs_rt.zrt_str_make(p, 3))` 输出 `hi`，与参考一致。
+- **`io.print` 放宽**：以前只认"字符串字面量 / 字符串值变量 / `[]u8` 变量"，现在退到 `fe_str_expr`，
+  因此任意字符串值表达式都可用。
+- **三处静默拒绝具名**（子 agent 用"给每个裸 `*err = true` 插唯一标记"的办法定位，303 个点）：
+  1. `fe_primary` 尾部：`@alloc` / `@free` 等内建在表达式位置**没有产生式**（只实现了 `@len`）——
+     这正是 `std/selfelf.z` / `std/selfpe.z` **零诊断失败**的根因；现在诊断直接给出等价写法
+     （`mem.heap_alloc` / `mem.heap_free`）。
+  2. **调用点预算 `FE_MAX_CALLS = 64`（整份源码共用一张表）**：以前超限是静默失败；
+     现在具名。⚠️ 这条对自举是**真墙**：`std/selfpe.z` 约 87 个调用点、`selfelf.z` 约 85 个。
+  3. `let v = <void 函数调用>()`：绑定 void 返回值以前静默，现在具名（参考实现是 E0202）。
+- **`std.obs_rt` 的导入仍具名拒绝**：放行后 `std/serialize.z` 出现零诊断失败（静默点未定位）。
+  等那一处定位后再打开。
+
+**实测**：`tests/selfhost/run.sh` **202 passed, 0 failed**；语料 38/57，
+`ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。

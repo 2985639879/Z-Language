@@ -487,6 +487,16 @@ IOCP 的 `OVERLAPPED` 也不缺可写内存 —— 同上，用 `mem.heap_alloc`
 **已知的连带效应**：`if_then_ptr_store.z`（把 `&buf[0]` 传给 `*mut u8` 形参）只有在
 **数组字节紧凑 + 形参字节寻址**同时成立时才与参考一致（`1 9`）—— 两者必须一起改，不能只改一半。
 
+
+### 自举剩余墙（M3-288 第 8 轮，含子 agent 实测结论）
+
+| 墙 | 证据 | 代价 |
+|---|---|---|
+| `fs_write_file` 放行 → `selfelf/selfpe` 静默 | 定位到 `@alloc`/`@free` 无产生式（`fe_primary` 尾部裸 `*err = true`） | 已具名；**放行还需 `@alloc` 支持**（要教 `catch` 形状识别器、`fe_call_end`、语句-catch 三处认第二种拼写），或把两个 std 文件里的 13 处改写成 `mem.heap_alloc`/`heap_free`（参考侧等价，已验证可过） |
+| **`FE_MAX_CALLS = 64` / 整份源码** | 65 个调用点必静默失败（已具名），`selfpe.z` ≈87、`selfelf.z` ≈85 | 提额要改 ctx 布局（`FE_CTX_SIZE` 1383 及之后全部重编号 + `fe64()`→`fe256()`），**不便宜**；布局自检会在出错时响亮报错 |
+| `*(lhs + node)` 读 | `selfelf.z` 的 `emit_node` 里；已是具名拒绝 | 支持"指针读"在表达式位置（帧槽模型 vs 字节模型要分清） |
+| `std/serialize.z` 静默 | 放行 `std.obs_rt` 后出现，未定位 | 未测 |
+
 **子 agent 审计（M3-288，带反汇编证据）—— 形参字节写的真根因与表示法矛盾**：
 ① `*mut u8` / `[*]u8` 形参**从未**被登记为 `FE_VK_HPTR`（全仓库 HPTR 写入点只有 5 处，全是局部变量），
    序言兜底分支又无条件写 `usize_max()` ⇒ callee 里 `*(buf + off) = v` 静默落到「帧槽地址模型」：
