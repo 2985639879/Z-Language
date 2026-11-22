@@ -6305,8 +6305,20 @@ fn main() -> i32 {
     return 0;
 }
 ZEOF
-    # `*p = v`（无下标）：参考侧合法；本后端要求写成 `*(p + 0) = v` —— **具名**拒绝（不放宽、不静默）
-    hp_refuse rf_deref "$HP/rf_deref.zsrc" "只支持 \`*(p + i) = v\`"
+    # `*p = v`（无下标）与 `let q = p; *q = v;` 现在**支持**了（字节写，M3-288）→ 改成正向比对
+    for pn in rf_deref rf_copy; do
+        if ./zig-out/bin/z build "$HP/$pn.zsrc" -o "$HP/$pn.zref" >/dev/null 2>&1 \
+            && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$HP/$pn.zsrc" -o "$HP/$pn.zself" >"$HP/$pn.zlog" 2>&1; then
+            chmod +x "$HP/$pn.zref" "$HP/$pn.zself" 2>/dev/null
+            "$HP/$pn.zref" >"$HP/$pn.zrout" 2>&1; hp_r1=$?
+            "$HP/$pn.zself" >"$HP/$pn.zsout" 2>&1; hp_r2=$?
+            if [ "$hp_r1" != "$hp_r2" ] || ! cmp -s "$HP/$pn.zrout" "$HP/$pn.zsout"; then
+                hp_fail=1; hp_msg="$hp_msg; $pn(ref=[$(cat "$HP/$pn.zrout")] self=[$(cat "$HP/$pn.zsout")])"
+            fi
+        else
+            hp_fail=1; hp_msg="$hp_msg; $pn(build failed: $(tail -1 "$HP/$pn.zlog"))"
+        fi
+    done
     # `p[0]` 现在是**支持**的（字节加载，M3-288）→ 改成正向：与参考逐字节一致
     if ./zig-out/bin/z build "$HP/rf_index.zsrc" -o "$HP/rfi.ref" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$HP/rf_index.zsrc" -o "$HP/rfi.self" >"$HP/rfi.log" 2>&1; then
@@ -6320,7 +6332,6 @@ ZEOF
         hp_fail=1; hp_msg="$hp_msg; rf_index(build failed: $(tail -1 "$HP/rfi.log"))"
     fi
     hp_refuse rf_addrof "$HP/rf_addrof.zsrc" "对堆指针取地址"
-    hp_refuse rf_copy "$HP/rf_copy.zsrc" "只支持 \`*(p + i) = v\`"
     hp_refuse rf_unsafe_multi "$HP/rf_unsafe_multi.zsrc" "只支持**一个表达式**"
     hp_refuse rf_alloc_stmt "$HP/rf_alloc_stmt.zsrc" "独立语句"
     hp_refuse rf_try_infallible "$HP/rf_try_infallible.zsrc" "不可失败"

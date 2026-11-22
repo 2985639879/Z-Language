@@ -4334,3 +4334,26 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
 
 **实测**：`tests/selfhost/run.sh` **199 passed, 0 failed**；语料 38/57，
 `ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
+
+## 附 351：M3-288（2026-11-23）— **`[N]u8` 改为字节紧凑表示**；`*mut u8` 只有一个含义
+
+- **动机**：`--cc=self` 原来把 `[N]u8` 表示成 **N 个 8 字节帧槽**，于是同一个 `*mut u8`
+  背后可能是"真字节缓冲（`mem.heap_alloc`）"或"8 字节一格数组"，编译期无法区分：
+  把形参改成字节语义就会打坏 `if_then_ptr_store.z`，不改又让 `std/selfelf.z` 的
+  `*(buf + off) = 0xb8` 写错地址。**根因是表示法**，所以改表示法。
+- **做法**：`[N]u8` 分配 `ceil(N/8)` 个槽，`VBASE` 指向**最后一个槽**（最低地址）——
+  于是既有"从 VBASE 取地址"的代码自动得到**字节原点**，字节向上紧凑排列。
+  复用 `FE_CTX_U8SL` 作为"元素宽度 1 字节"标记（它本来就是 u8 标记）。
+- **改到的发射点**（全部按字节）：数组字面量逐元素存储、`arr[i]` 读（`movzx eax,byte`）、
+  `arr[i] = v` 写（`mov [rdx+rcx],al`）、`&arr[i]`（`+i`，不再 `-8*i`）、
+  `for x in arr` 的元素加载、`(*p)[i] = v`（`*mut [N]u8` 形参）、以及形参字节寻址
+  （`*mut u8` / `[*]u8` 形参登记成 `FE_VK_HPTR`，序言不再覆盖）。
+- **连带放开**：`*p = v`（下标 0）现在支持（参考侧本来就合法）。
+- **实测**：`if_then_ptr_store.z` **`1 9 / 0 7`** 与参考一致（此前 `1 0 / 0 0`）；
+  `ptr_aggregate_store.z` **`7809 / 56`** 一致（此前 `7000 / 56`）；
+  对抗种子 41：**identical 157 / differs 0**（改动前 155 / 2，两个 `for x in [N]u8` 程序崩）。
+- **门禁 118 的两条探针按新契约改写**（`rf_deref`/`rf_copy` 从"必须拒绝"翻成"必须与参考一致"），
+  `rf_index` 也已改为正向；新增守卫修正：`p[i]`（堆指针）不再被"非数组取下标"守卫挡住。
+
+**实测**：`tests/selfhost/run.sh` **199 passed, 0 failed**；语料 38/57，
+`ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。

@@ -4243,6 +4243,79 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                         continue;
                     }
                 }
+                // **字节指针形参** `[*]u8` / `*mut u8`（M3-288）：VKIND = FE_VK_HPTR ⇒
+                // `*(p + i) = v` / `*(p + i)` / `p[i]` 在 callee 里也是**字节**语义。
+                // `[N]u8` 数组已是字节紧凑表示，所以 `&buf[0] as *mut u8` 传进来就是真字节指针。
+                if (ce_peek(src, pos) == 42 or ce_peek(src, pos) == 91) {
+                    var zp = pos;
+                    var is_ptr8: bool = false;
+                    if (ce_peek(src, zp) == 42) {
+                        zp += 1;
+                        ce_skip_ws(src, &mut zp);
+                        if (kw_at(src, zp, "mut")) {
+                            zp += 3;
+                            ce_skip_ws(src, &mut zp);
+                            if (zp + 2 <= @len(src) and src[zp] == 117 and src[zp + 1] == 56) {
+                                zp += 2;
+                                is_ptr8 = true;
+                            }
+                        }
+                    } else if (ce_peek(src, zp) == 91) {
+                        zp += 1;
+                        ce_skip_ws(src, &mut zp);
+                        if (ce_peek(src, zp) == 42) {
+                            zp += 1;
+                            ce_skip_ws(src, &mut zp);
+                            if (ce_peek(src, zp) == 93) {
+                                zp += 1;
+                                ce_skip_ws(src, &mut zp);
+                                if (zp + 2 <= @len(src) and src[zp] == 117 and src[zp + 1] == 56) {
+                                    zp += 2;
+                                    is_ptr8 = true;
+                                }
+                            }
+                        }
+                    }
+                    if (not is_ptr8 and ce_peek(src, pos) == 42) {
+                        // `*mut [N]u8`：指向**字节数组**的指针（`(*p)[i]` 按字节）
+                        var zq = pos + 1;
+                        ce_skip_ws(src, &mut zq);
+                        if (kw_at(src, zq, "mut")) {
+                            zq += 3;
+                            ce_skip_ws(src, &mut zq);
+                        }
+                        if (ce_peek(src, zq) == 91) {
+                            zq += 1;
+                            while (zq < @len(src) and ce_peek(src, zq) >= 48 and ce_peek(src, zq)
+                                <= 57) {
+                                zq += 1;
+                            }
+                            if (ce_peek(src, zq) == 93) {
+                                zq += 1;
+                                ce_skip_ws(src, &mut zq);
+                                if (zq + 2 <= @len(src) and src[zq] == 117 and src[zq + 1] == 56) {
+                                    zq += 2;
+                                    * (ctx + FE_CTX_U8SL + nsym - 1) = 1;
+                                    pos = zq;
+                                    while (pos < @len(src) and ce_peek(src, pos) != 44 and
+                                        ce_peek(src, pos) != 41) {
+                                        pos += 1;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if (is_ptr8) {
+                        *(ctx + FE_CTX_VKIND + nsym - 1) = FE_VK_HPTR;
+                        pos = zp;
+                        while (pos < @len(src) and ce_peek(src, pos) != 44 and ce_peek(src, pos)
+                            != 41) {
+                            pos += 1;
+                        }
+                        continue;
+                    }
+                }
                 // 数组形参 `[N]T`
                 if (ce_peek(src, pos) == 91) {
                     pos += 1;
@@ -4854,7 +4927,11 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                     err = true;
                     break;
                 }
-                * (ctx + FE_CTX_VKIND + pidx) = usize_max();
+                // 不覆盖扫描端已登记的 `FE_VK_HPTR`（`*mut u8` / `[*]u8` 形参）：字节读写
+                // 路径以 VKIND==HPTR 为门禁，覆盖掉就只能退回帧槽模型（写 base-8*i、8 字节宽）。
+                if (*(ctx + FE_CTX_VKIND + pidx) != FE_VK_HPTR) {
+                    *(ctx + FE_CTX_VKIND + pidx) = usize_max();
+                }
                 * (ctx + FE_CTX_VBASE + pidx) = base;
                 // 64 位 spill：保留实参寄存器的高 32 位（枚举值按"打包字"跨函数传递）。
                 // **栈形参**（第 5..8 个，M3-288）：值在 `[rbp+16+8*(preg-4)]`
@@ -11589,6 +11666,31 @@ fn fe_core_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
     return c;
 }
 
+/// `[a,b)` 区间内是否出现子串 `w`（用于判"初始化式是不是到 `*mut u8` / `[*]u8` 的转换"）。
+fn fe_has_substr(src: str, a: usize, b: usize, w: str) -> bool {
+    let wl = @len(w);
+    if (wl == 0 or a >= b) {
+        return false;
+    }
+    var i: usize = a;
+    while (i + wl <= b and i + wl <= @len(src)) {
+        var k: usize = 0;
+        var all = true;
+        while (k < wl) {
+            if (src[i + k] != w[k]) {
+                all = false;
+                break;
+            }
+            k += 1;
+        }
+        if (all) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
 /// 源码里是否出现某个子串（只用于**提前具名拒绝**：例如 `std.fs` 固定面之外的函数名）。
 /// 这是保守判据：命中就拒绝，不会因为误命中而放过错误程序。
 fn fe_src_has_word(src: str, w: str) -> bool {
@@ -12227,6 +12329,9 @@ fn fe_addr_of(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         return c;
     }
     let base = *(ctx + FE_CTX_VBASE + sym);
+    // **`[N]u8` 的取地址**（字节紧凑）：base 已指向**最后一个槽** ⇒ `lea` 出来就是**字节原点**，
+    // 于是 `&buf[i]` = 原点 + i（`+`，不是槽模型里的 `-8*i`）。
+    let u8a6 = *(ctx + FE_CTX_U8SL + sym) == 1 and *(ctx + FE_CTX_ARR + sym) > 0;
     c = cg_lea_rax(code, c, base); // lea rax,[rbp-8*(base+1)]
     var off: usize = usize_max(); // 以"格"为单位的偏移；usize_max() = 由运行期下标决定
     var islot: usize = usize_max(); // 运行期下标的槽号
@@ -12292,23 +12397,37 @@ fn fe_addr_of(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         off = fi;
     }
     if (off != usize_max() and off > 0) {
-        // **方向**：帧槽号越大地址越低（槽 k 在 rbp-8*(k+1)），所以"第 off 个元素"
-        // 是 base - 8*off，不是 +。写成 + 就是往 saved rbp 上写（静默错值 + 段错误）。
-        *(code + c) = 0x48; // sub rax, 8*off
-        * (code + (c + 1)) = 0x2d;
-        put32le(code, c + 2, ((off * 8) as i64) as u32);
-        c += 6;
+        if (u8a6) {
+            *(code + c) = 0x48; // add rax, off（字节数组：元素 i 在 原点 + i）
+            * (code + (c + 1)) = 0x05;
+            put32le(code, c + 2, (off as i64) as u32);
+            c += 6;
+        } else {
+            // **方向**：帧槽号越大地址越低（槽 k 在 rbp-8*(k+1)），所以"第 off 个元素"
+            // 是 base - 8*off，不是 +。写成 + 就是往 saved rbp 上写（静默错值 + 段错误）。
+            *(code + c) = 0x48; // sub rax, 8*off
+            * (code + (c + 1)) = 0x2d;
+            put32le(code, c + 2, ((off * 8) as i64) as u32);
+            c += 6;
+        }
     } else if (islot != usize_max()) {
         c = cg_ld_q_cx(code, c, islot); // mov rcx,[rbp-下标槽]
-        * (code + c) = 0x48; // neg rcx（槽号增大的方向 = 地址减小）
-        * (code + (c + 1)) = 0xf7;
-        * (code + (c + 2)) = 0xd9;
-        c += 3;
-        * (code + c) = 0x48; // lea rax,[rax+rcx*8]（下标单位 = 一格 = 8 字节）
-        * (code + (c + 1)) = 0x8d;
-        * (code + (c + 2)) = 0x04;
-        * (code + (c + 3)) = 0xc8;
-        c += 4;
+        if (u8a6) {
+            *(code + c) = 0x48; // add rax,rcx（字节数组：下标单位 = 1 字节）
+            * (code + (c + 1)) = 0x01;
+            * (code + (c + 2)) = 0xc8;
+            c += 3;
+        } else {
+            *(code + c) = 0x48; // neg rcx（槽号增大的方向 = 地址减小）
+            * (code + (c + 1)) = 0xf7;
+            * (code + (c + 2)) = 0xd9;
+            c += 3;
+            * (code + c) = 0x48; // lea rax,[rax+rcx*8]（下标单位 = 一格 = 8 字节）
+            * (code + (c + 1)) = 0x8d;
+            * (code + (c + 2)) = 0x04;
+            * (code + (c + 3)) = 0xc8;
+            c += 4;
+        }
     }
     return c;
 }
@@ -12397,9 +12516,47 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         }
         let pvk = *(ctx + FE_CTX_VKIND + psym);
         if (pvk == FE_VK_HPTR) {
-            fe_diag("selfexpr", "error[E0901]: 解引用**堆指针**写（`(*", src, po, pl,
-                "…)`）：--cc=self 的 `mem.heap_alloc` 指针是**字节缓冲区**地址，`*P = v` 在本后端按「帧槽地址模型」发射（8 字节一格、偏移 base-8k）—— 对堆指针会写到 `p-8k`（越界写 + 静默错值），所以显式拒绝；堆指针目前只支持 `p as usize`、判空、传给 `mem.heap_free` 与用户函数");
-            * err = true;
+            // **字节写 `*p = v` / `(*p) = v`**（下标 0，元素宽度 1 字节）：M3-288。
+            // 堆缓冲与 `[N]u8` 数组现在都是字节紧凑的，`*mut u8` 只有一个含义。
+            var q6 = cq;
+            ce_skip_ws(src, &mut q6);
+            if (ce_peek(src, q6) == 41) {
+                q6 += 1; // `)`（带括号的形态）
+                ce_skip_ws(src, &mut q6);
+            }
+            if (ce_peek(src, q6) != 61) {
+                fe_diag("selfexpr", "error[E0901]: 堆指针写 `*", src, po, pl,
+                    "`：--cc=self 只支持 `*p = v;` 与 `*(p + i) = v;`（i 为表达式）");
+                * err = true;
+                return c;
+            }
+            q6 += 1;
+            ce_skip_ws(src, &mut q6);
+            let bs6 = cg_slot_take(ctx, 1);
+            if (bs6 == usize_max()) {
+                *err = true;
+                return c;
+            }
+            c = cg_ld_rax(code, c, *(ctx + FE_CTX_VBASE + psym));
+            c = cg_st_rax(code, c, bs6);
+            c = fe_expr(code, c, src, &mut q6, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
+                cs, cto, ctl, nc, ctx);
+            if (*err) {
+                return c;
+            }
+            c = cg_ld_q_cx(code, c, bs6); // rcx = 基址
+            * (code + c) = 0x88; // mov [rcx],al（字节写）
+            * (code + (c + 1)) = 0x01;
+            c += 2;
+            * pos = q6;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 59) {
+                *pos += 1;
+            }
+            if (not cg_slot_mark(ctx, bs6)) {
+                *err = true;
+                return c;
+            }
             return c;
         }
         if (pvk != usize_max() or *(ctx + FE_CTX_ARR + psym) != 0) {
@@ -12486,8 +12643,21 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             *err = true;
             return c;
         }
+        // **指向字节数组的指针**（`*mut [N]u8`，U8SL=1）：元素宽度 1 字节，地址 = 原点 + i
+        let u8p2 = *(ctx + FE_CTX_U8SL + psym) == 1;
         c = cg_ld_rax(code, c, pbase); // mov rax,[rbp-指针槽]
-        if (off > 0) {
+        if (u8p2 and off != usize_max() and off > 0) {
+            *(code + c) = 0x48; // add rax, off
+            * (code + (c + 1)) = 0x05;
+            put32le(code, c + 2, (off as i64) as u32);
+            c += 6;
+        } else if (u8p2 and islot != usize_max()) {
+            c = cg_ld_q_cx(code, c, islot); // mov rcx,[rbp-下标槽]
+            * (code + c) = 0x48; // add rax,rcx（字节步长）
+            * (code + (c + 1)) = 0x01;
+            * (code + (c + 2)) = 0xc8;
+            c += 3;
+        } else if (off > 0) {
             *(code + c) = 0x48; // sub rax, 8*off（槽号增大 = 地址减小）
             * (code + (c + 1)) = 0x2d;
             put32le(code, c + 2, ((off * 8) as i64) as u32);
@@ -12511,7 +12681,13 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             return c;
         }
         c = cg_ld_q_cx(code, c, aslot); // mov rcx,[rbp-地址槽]
-        c = cg_mem32(code, c, 0x48, 0x89, 0, 1, 0); // mov [rcx+0],rax
+        if (u8p2) {
+            *(code + c) = 0x88; // mov [rcx],al（字节写）
+            * (code + (c + 1)) = 0x01;
+            c += 2;
+        } else {
+            c = cg_mem32(code, c, 0x48, 0x89, 0, 1, 0); // mov [rcx+0],rax
+        }
         if (not cg_slot_mark(ctx, aslot)) {
             *err = true;
             return c;
@@ -12554,31 +12730,30 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         }
         var q3 = cq;
         ce_skip_ws(src, &mut q3);
-        if (ce_peek(src, q3) != 43) {
-            fe_diag("selfexpr", "error[E0901]: 堆指针写 `*(", src, po2, pl2,
-                "…)`：--cc=self 的堆指针写只支持 `*(p + i) = v`（i 可为表达式），不支持负偏移或其它地址表达式");
-            * err = true;
-            return c;
-        }
-        q3 += 1;
-        ce_skip_ws(src, &mut q3);
         var c3 = cg_ld_rax(code, c, *(ctx + FE_CTX_VBASE + psym2)); // 基址
         c3 = cg_st_rax(code, c3, bslot3);
-        c3 = fe_expr(code, c3, src, &mut q3, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
-            cs, cto, ctl, nc, ctx); // 下标 → rax
-        if (*err) {
-            return c3;
+        if (ce_peek(src, q3) == 43) {
+            q3 += 1;
+            ce_skip_ws(src, &mut q3);
+            c3 = fe_expr(code, c3, src, &mut q3, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                nf, cs, cto, ctl, nc, ctx); // 下标 → rax
+            if (*err) {
+                return c3;
+            }
+            c3 = cg_st_rax(code, c3, bslot3 + 1);
+        } else {
+            // `*p = v`：等价 `*(p + 0) = v`（下标 0）
+            *(code + c3) = 0x31; // xor eax,eax
+            * (code + (c3 + 1)) = 0xc0;
+            c3 += 2;
+            c3 = cg_st_rax(code, c3, bslot3 + 1);
         }
-        c3 = cg_st_rax(code, c3, bslot3 + 1);
         ce_skip_ws(src, &mut q3);
-        if (ce_peek(src, q3) != 41) {
-            fe_diag("selfexpr", "error[E0901]: 堆指针写 `*(", src, po2, pl2,
-                "…)`：`*(p + i)` 的下标表达式之后必须是 `)`");
-            * err = true;
-            return c3;
+        // `)` 可省：`*p = v`（下标当 0 处理）与 `*(p + i) = v` 两种形态都接受
+        if (ce_peek(src, q3) == 41) {
+            q3 += 1;
+            ce_skip_ws(src, &mut q3);
         }
-        q3 += 1;
-        ce_skip_ws(src, &mut q3);
         if (ce_peek(src, q3) != 61) {
             fe_diag("selfexpr", "error[E0901]: 堆指针写 `*(", src, po2, pl2,
                 "…)`：形式必须是 `*(p + i) = v;`");
@@ -14642,6 +14817,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             // FE_CTX_ELEM（+1，0 = 标量元素）。
             var nfe6: usize = 1;
             var evk6: usize = avk6;
+            // **`[N]u8` 字节数组**：元素宽度 1 字节，`ox` 的 abase6 已指向**最后一个槽**
+            // ⇒ `lea rdx,[rbp-8*(abase6+1)]` 就是字节原点，只需跳过 `neg` 并用字节加载。
+            let byte6 = *(ctx + FE_CTX_U8SL + asym6) == 1 and *(ctx + FE_CTX_ARR + asym6) > 0 and not isl6;
             if (isl6) {
                 let el6 = *(ctx + FE_CTX_ELEM + asym6);
                 if (el6 > 0) {
@@ -14731,10 +14909,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 * (code + (c + 3)) = nfe6 as u8;
                 c += 4;
             }
-            * (code + c) = 0x48; // neg rcx
-            * (code + (c + 1)) = 0xf7;
-            * (code + (c + 2)) = 0xd9;
-            c += 3;
+            if (not byte6) {
+                *(code + c) = 0x48; // neg rcx
+                * (code + (c + 1)) = 0xf7;
+                * (code + (c + 2)) = 0xd9;
+                c += 3;
+            }
             if (isl6) {
                 c = cg_fslot(code, c, 0x48, 0x8b, 2, abase6); // mov rdx,[rbp-ptr]
             } else {
@@ -14750,6 +14930,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * (code + (c + 3)) = 0xca;
                     put32le(code, c + 4, (4294967296 - (fj6 * 8)) as u32);
                     c += 8;
+                } else if (byte6) {
+                    *(code + c) = 0x0f; // movzx eax,byte [rdx+rcx]
+                    * (code + (c + 1)) = 0xb6;
+                    * (code + (c + 2)) = 0x04;
+                    * (code + (c + 3)) = 0x0a;
+                    c += 4;
                 } else {
                     if (fj6 > 0) {
                         *(code + c) = 0x48; // lea rcx,[rcx-1]（下一个字段：向低地址走一格）
@@ -16035,7 +16221,17 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                 continue;
                             }
                             * pos += 1;
-                            let base4 = cg_slot_take(ctx, n4);
+                            // **`[N]u8` 字节紧凑**（M3-288）：元素宽度 1 字节，与参考一致。
+                            // 槽布局技巧：`VBASE` 指向**最后一个槽**（最低地址），于是"从 VBASE 取地址"
+                            // 的既有代码自动得到**字节原点**，字节从原点向上递增到 `rbp-8*base4`。
+                            // 这样 `&buf[0] as *mut u8` 才是**真字节指针**，`*mut u8` 只有一个含义。
+                            let u8a4 = tel4 == 2 and src[teo4] == 117 and src[teo4 + 1] == 56;
+                            let msl4 = if (u8a4) {
+                                (n4 + 7) / 8
+                            } else {
+                                n4
+                            };
+                            let base4 = cg_slot_take(ctx, msl4);
                             if (base4 == usize_max() or fe_sym_full(*ns)) {
                                 *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
                                 return c;
@@ -16044,8 +16240,15 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             * (so + idx4) = vo4;
                             * (sl + idx4) = vl4;
                             * (ctx + FE_CTX_VKIND + idx4) = usize_max();
-                            * (ctx + FE_CTX_VBASE + idx4) = base4;
+                            * (ctx + FE_CTX_VBASE + idx4) = if (u8a4) {
+                                base4 + msl4 - 1
+                            } else {
+                                base4
+                            };
                             * (ctx + FE_CTX_ARR + idx4) = n4;
+                            if (u8a4) {
+                                *(ctx + FE_CTX_U8SL + idx4) = 1; // 元素宽度 1 字节（复用 u8 标记）
+                            }
                             // **元素类型片段**（`[N]T` 里的 `T`，上面已经扫出来了）：`for x in xs`
                             // 的循环变量宽度靠它。数组字面量走的是这个**早于通用绑定块**的分支，
                             // 所以登记必须放在这里 —— 放在通用块里永远不会执行（踩过一次）。
@@ -16067,7 +16270,16 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                 if (*err) {
                                     return c;
                                 }
-                                c = cg_store_slot(code, c, base4 + k4);
+                                if (u8a4) {
+                                    // mov [rbp+disp],al（disp = -(8*(base4+msl4)) + k4）
+                                    *(code + c) = 0x88;
+                                    * (code + (c + 1)) = 0x85;
+                                    put32le(code, c + 2, ((4294967296 - ((base4 + msl4) * 8)) +
+                                        k4) as u32);
+                                    c += 6;
+                                } else {
+                                    c = cg_store_slot(code, c, base4 + k4);
+                                }
                                 k4 += 1;
                                 ce_skip_ws(src, pos);
                                 if (ce_peek(src, *pos) == 44) {
@@ -16097,6 +16309,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 if (sym5 != usize_max() and *(ctx + FE_CTX_ARR + sym5) > 0) {
                     // 元素类型：结构体数组的元素占 nfe5 个槽，赋值必须带 `.字段`
                     let svk5 = *(ctx + FE_CTX_VKIND + sym5);
+                    // `[N]u8`（字节紧凑）：元素宽度 1 字节，地址 = 字节原点 + i
+                    let byte5 = *(ctx + FE_CTX_U8SL + sym5) == 1 and svk5 == usize_max();
                     var nfe5: usize = 1;
                     if (svk5 == FE_VK_ENUMV) {
                         *err = true; // 枚举元素数组不支持
@@ -16148,45 +16362,70 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             * (code + (c + 1)) = 0x89;
                             * (code + (c + 2)) = 0xc1;
                             c += 3;
-                            if (nfe5 != 1) {
-                                *(code + c) = 0x48; // imul rcx,rcx,nfe5
-                                * (code + (c + 1)) = 0x6b;
-                                * (code + (c + 2)) = 0xc9;
-                                * (code + (c + 3)) = nfe5 as u8;
+                            if (byte5) {
+                                // 字节数组：rdx = 字节原点（VBASE 指向最后一个槽）
+                                let bd5 = 4294967296 - ((*(ctx + FE_CTX_VBASE + sym5) + 1) * 8);
+                                * (code + c) = 0x48; // lea rdx,[rbp+disp]
+                                * (code + (c + 1)) = 0x8d;
+                                * (code + (c + 2)) = 0x95;
+                                put32le(code, c + 3, bd5 as u32);
+                                c += 7;
+                                * (code + c) = 0x52; // push rdx（原点）
+                                c += 1;
+                                * (code + c) = 0x51; // push rcx（下标）
+                                c += 1;
+                            } else {
+                                if (nfe5 != 1) {
+                                    *(code + c) = 0x48; // imul rcx,rcx,nfe5
+                                    * (code + (c + 1)) = 0x6b;
+                                    * (code + (c + 2)) = 0xc9;
+                                    * (code + (c + 3)) = nfe5 as u8;
+                                    c += 4;
+                                }
+                                * (code + c) = 0x48; // neg rcx
+                                * (code + (c + 1)) = 0xf7;
+                                * (code + (c + 2)) = 0xd9;
+                                c += 3;
+                                // lea rdx,[rbp-8*(base+1+字段号)]
+                                let bdisp = 4294967296 - (((*(ctx + FE_CTX_VBASE + sym5)) + foe5
+                                    + 1) * 8);
+                                * (code + c) = 0x48;
+                                * (code + (c + 1)) = 0x8d;
+                                * (code + (c + 2)) = 0x95;
+                                put32le(code, c + 3, bdisp as u32);
+                                c += 7;
+                                * (code + c) = 0x48; // lea rdx,[rdx+rcx*8]
+                                * (code + (c + 1)) = 0x8d;
+                                * (code + (c + 2)) = 0x14;
+                                * (code + (c + 3)) = 0xca;
                                 c += 4;
+                                // 目标地址入栈：值表达式可能用到 rcx/rdx（乘法、比较、除法、调用）
+                                * (code + c) = 0x52; // push rdx
+                                c += 1;
                             }
-                            * (code + c) = 0x48; // neg rcx
-                            * (code + (c + 1)) = 0xf7;
-                            * (code + (c + 2)) = 0xd9;
-                            c += 3;
-                            // lea rdx,[rbp-8*(base+1+字段号)]
-                            let bdisp = 4294967296 - (((*(ctx + FE_CTX_VBASE + sym5)) + foe5 + 1)
-                                * 8);
-                            * (code + c) = 0x48;
-                            * (code + (c + 1)) = 0x8d;
-                            * (code + (c + 2)) = 0x95;
-                            put32le(code, c + 3, bdisp as u32);
-                            c += 7;
-                            * (code + c) = 0x48; // lea rdx,[rdx+rcx*8]
-                            * (code + (c + 1)) = 0x8d;
-                            * (code + (c + 2)) = 0x14;
-                            * (code + (c + 3)) = 0xca;
-                            c += 4;
-                            // 目标地址入栈：值表达式可能用到 rcx/rdx（乘法、比较、除法、调用）
-                            * (code + c) = 0x52; // push rdx
-                            c += 1;
                             // 求值 → eax
                             c = fe_expr(code, c, src, &mut ipos, err, so, sl, ns, f_off, f_len,
                                 f_start, f_np, nf, cs, cto, ctl, nc, ctx);
                             if (*err) {
                                 return c;
                             }
-                            * (code + c) = 0x5a; // pop rdx
-                            c += 1;
-                            * (code + c) = 0x48; // mov [rdx],rax
-                            * (code + (c + 1)) = 0x89;
-                            * (code + (c + 2)) = 0x02;
-                            c += 3;
+                            if (byte5) {
+                                *(code + c) = 0x59; // pop rcx（下标）
+                                c += 1;
+                                * (code + c) = 0x5a; // pop rdx（原点）
+                                c += 1;
+                                * (code + c) = 0x88; // mov [rdx+rcx],al（字节写）
+                                * (code + (c + 1)) = 0x04;
+                                * (code + (c + 2)) = 0x0a;
+                                c += 3;
+                            } else {
+                                *(code + c) = 0x5a; // pop rdx
+                                c += 1;
+                                * (code + c) = 0x48; // mov [rdx],rax
+                                * (code + (c + 1)) = 0x89;
+                                * (code + (c + 2)) = 0x02;
+                                c += 3;
+                            }
                             * pos = ipos;
                             ce_skip_ws(src, pos);
                             if (ce_peek(src, *pos) == 59) {
@@ -18102,6 +18341,15 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     pos) {
                     init_hptr = true;
                 }
+            }
+        }
+        // **到字节指针的转换**（M3-288）：`let p = (&mut buf[0]) as *mut u8;` 之后 p 必须按
+        // **字节**寻址。数组已经是字节紧凑表示（`[N]u8`），所以 `&buf[0]` 就是真字节地址；
+        // 不把 p 标成 HPTR 的话，`*(p + 1) = v` 会走「帧槽地址模型」写 `p-8`（静默错值）。
+        if (not opt_ann and cop == 0 and not init_hptr) {
+            if (fe_has_substr(src, wstart, *pos, "as *mut u8") or fe_has_substr(src, wstart, *pos,
+                "as [*]u8")) {
+                init_hptr = true;
             }
         }
         var sym: usize = fe_sym_find(so, sl, *ns, src, vo, vl);
@@ -21399,11 +21647,46 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         let arrlen = *(ctx + FE_CTX_ARR + sym);
         // **对非数组值取下标**：以前落到通用路径，**零诊断**失败（子 agent 审计 S3 实测：
         // `fn rd(buf: *mut u8, o: usize)` 里 `buf[o]` 就是这样）。现在具名。
-        if (arrlen == 0 and pk2 < @len(src) and src[pk2] == 91) {
+        if (arrlen == 0 and pk2 < @len(src) and src[pk2] == 91 and *(ctx + FE_CTX_VKIND + sym)
+            != FE_VK_HPTR) {
             fe_diag("selfexpr", "error[E0901]: 对**非数组值**取下标 `", src, no, nl,
                 "…`：--cc=self 里 `NAME[i]` 只支持**定长数组**与**堆指针**（`mem.heap_alloc`）；标量/切片/结构体不能直接取下标（切片请用 `[]T` 形参并按下标读，指针请先用 `mem.heap_alloc` 得到的变量）");
             * err = true;
             return c0;
+        }
+        // **`[N]u8` 的下标读**（字节紧凑）：地址 = 字节原点 + i，`movzx eax,byte`
+        if (arrlen > 0 and pk2 < @len(src) and src[pk2] == 91 and *(ctx + FE_CTX_U8SL + sym) ==
+            1) {
+            let vbb = *(ctx + FE_CTX_VBASE + sym); // 指向最后一个槽 = 字节原点
+            * pos = pk2 + 1;
+            var cb = fe_expr(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                nf, cs, cto, ctl, nc, ctx);
+            if (*err) {
+                return cb;
+            }
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 93) {
+                fe_diag("selfexpr", "error[E0901]: 字节数组下标 `", src, no, nl,
+                    "…`：`]` 前必须是单个标量下标表达式");
+                * err = true;
+                return cb;
+            }
+            * pos += 1;
+            * (code + cb) = 0x48; // mov rcx,rax（下标）
+            * (code + (cb + 1)) = 0x89;
+            * (code + (cb + 2)) = 0xc1;
+            cb += 3;
+            * (code + cb) = 0x48; // lea rdx,[rbp+disp]（字节原点）
+            * (code + (cb + 1)) = 0x8d;
+            * (code + (cb + 2)) = 0x95;
+            put32le(code, cb + 3, (4294967296 - ((vbb + 1) * 8)) as u32);
+            cb += 7;
+            * (code + cb) = 0x0f; // movzx eax,byte [rdx+rcx]
+            * (code + (cb + 1)) = 0xb6;
+            * (code + (cb + 2)) = 0x04;
+            * (code + (cb + 3)) = 0x0a;
+            cb += 4;
+            return cb;
         }
         if (arrlen > 0 and pk2 < @len(src) and src[pk2] == 91) {
             let vkb = *(ctx + FE_CTX_VKIND + sym);
