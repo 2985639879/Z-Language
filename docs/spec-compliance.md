@@ -4493,3 +4493,33 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
 
 **实测**：`tests/selfhost/run.sh` **203 passed, 0 failed**；语料 38/57，
 `ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
+
+## 附 360：M3-288（2026-11-23）— **容量墙第二层破了**（函数/符号/结构体/错误/溢出站点/常量/defer/函数名表）
+
+| 表 | 旧 | 现 | 依据（实测） |
+|---|---|---|---|
+| `FE_MAX_FNS` | 16 | **1024** | `std/selfexpr.z` 有 **335 个函数** |
+| `FE_MAX_SYMS` | 32 | **256** | 每函数局部量/形参 |
+| `FE_MAX_STRUCTS` | 8 | **32** | — |
+| `FE_MAX_ERRORS` | 8 | **16** | — |
+| `FE_MAX_OVF` | 48 | **8192** | 整数溢出检查站点（`a+b` 这类每次一个） |
+| `FE_MAX_CONSTS` | 16 | **512** | comptime 常量表 |
+| `FE_MAX_DEFERS` | 4 | **64** | — |
+| `FE_MAX_FNAMES` | 32 | **1024** | 方法/自由函数重名检测表 |
+
+`ctx` 随之 42153 → **71294** 格（570 KB，堆）。这些宽度对应的帧数组
+（`f_off/f_len/f_start/f_nparams`、`sym_off/sym_len/sym_tyo/sym_tyl/sym_arr`、
+`doff/dlen`、`fno/fnl`）全部搬上堆。
+
+**上一轮"静默失败"的真因（子 agent + ASan 查实，值得记下来）**：
+`tools/ctx_relayout.py` 原先用"解布局断言"的写法，但**那两条运行时断言只描述了一部分表**；
+求解器把 8 个表跨度算成互相重叠，并让 `FE_CTX_SIZE`（43103）小于 `FE_CTX_DATA_PTR`（43455）。
+ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte region`
+（首次写就在 `* (ctx + FE_CTX_DATA_PTR) = data as usize;`）。现在工具改成**按表宽度有序累加**
+的描述式走法，并在文件头写明"不要回到解断言的写法"。
+
+**实测**（`zself` 直接跑）：`sm`=42、`sym40`（40 个局部量）=780、`f300`（300 个函数）=299、
+`many`（200 个调用点）=200 —— 全部与参考一致；旧状态下这些都是具名的预算拒绝。
+
+**门禁**：三个探针按新契约改写（17 函数 / 9 结构体 / 9 错误变体 / defer 预算
+从"必须拒绝"改成"必须与参考一致"）：**203 passed, 0 failed**。

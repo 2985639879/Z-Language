@@ -4594,7 +4594,16 @@ if [ -x "$TMP/zcalc" ]; then
       echo '    return 0;'
       echo '}'
     } > "$BUD/fns.zsrc"
-    bud_refuse fns "$BUD/fns.zsrc" "FE_MAX_FNS"
+    # 契约变更（M3-288）：`FE_MAX_FNS` 16 → **1024**（自举实测 335 个函数），17 个函数必须能编译。
+    if ./zig-out/bin/z build "$BUD/fns.zsrc" -o "$BUD/fns.ref" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$BUD/fns.zsrc" -o "$BUD/fns.self" >"$BUD/fns.clog" 2>&1; then
+        chmod +x "$BUD/fns.ref" "$BUD/fns.self" 2>/dev/null
+        "$BUD/fns.ref" >"$BUD/fns.rout" 2>&1
+        "$BUD/fns.self" >"$BUD/fns.sout" 2>&1
+        cmp -s "$BUD/fns.rout" "$BUD/fns.sout" || { bud_ok=0; bud_msg="$bud_msg fns(output differs)"; }
+    else
+        bud_ok=0; bud_msg="$bud_msg fns(build failed: $(tail -1 "$BUD/fns.clog"))"
+    fi
     # (b) 一元数组 130 + 130 个元素 > FE_MAX_SLOTS
     {
       echo 'module main;'; echo; echo 'import std.io;'; echo
@@ -9100,7 +9109,16 @@ if [ -x "$TMP/zself" ]; then
         echo "    io.newline();"
         echo "}"
     } > "$NM/a_structs.z"
-    nm_refuse a_structs a_structs.z "声明个数预算 FE_MAX_STRUCTS"
+    # 契约变更（M3-288）：`FE_MAX_STRUCTS` 8 → 32、`FE_MAX_ERRORS` 8 → 16，9 个不再超预算。
+    if ./zig-out/bin/z build "$NM/a_structs.z" -o "$NM/a_structs.ref" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$NM/a_structs.z" -o "$NM/a_structs.self" >"$NM/a_structs.log" 2>&1; then
+        chmod +x "$NM/a_structs.ref" "$NM/a_structs.self" 2>/dev/null
+        "$NM/a_structs.ref" >"$NM/a_structs.rout" 2>&1
+        "$NM/a_structs.self" >"$NM/a_structs.sout" 2>&1
+        cmp -s "$NM/a_structs.rout" "$NM/a_structs.sout" || { nm_ok=0; nm_msg="$nm_msg; a_structs(output differs)"; }
+    else
+        nm_ok=0; nm_msg="$nm_msg; a_structs(build failed: $(tail -1 "$NM/a_structs.log"))"
+    fi
 
     # (b) 9 个不同错误变体名：超出 FE_MAX_ERRORS(=8) 的 tag 表
     {
@@ -9120,7 +9138,15 @@ if [ -x "$TMP/zself" ]; then
         echo "    io.println(\"ok\");"
         echo "}"
     } > "$NM/b_errors.z"
-    nm_refuse b_errors b_errors.z "错误变体名预算 FE_MAX_ERRORS"
+    if ./zig-out/bin/z build "$NM/b_errors.z" -o "$NM/b_errors.ref" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$NM/b_errors.z" -o "$NM/b_errors.self" >"$NM/b_errors.log" 2>&1; then
+        chmod +x "$NM/b_errors.ref" "$NM/b_errors.self" 2>/dev/null
+        "$NM/b_errors.ref" >"$NM/b_errors.rout" 2>&1
+        "$NM/b_errors.self" >"$NM/b_errors.sout" 2>&1
+        cmp -s "$NM/b_errors.rout" "$NM/b_errors.sout" || { nm_ok=0; nm_msg="$nm_msg; b_errors(output differs)"; }
+    else
+        nm_ok=0; nm_msg="$nm_msg; b_errors(build failed: $(tail -1 "$NM/b_errors.log"))"
+    fi
 
     if [ "$nm_bad" = "0" ]; then
         ok "budget refusals are named, not silent: over FE_MAX_STRUCTS (9 structs) and over FE_MAX_ERRORS (9 error variant names) each report a named E0901 that says it is a BUDGET, with no binary emitted"
@@ -9641,7 +9667,16 @@ fn main() -> !void {
     io.newline();
 }
 ZEOF
-    ag_refuse b5_defer_budget b5_defer_budget.z "defer 条数预算 FE_MAX_DEFERS"
+    # 契约变更（M3-288）：`FE_MAX_DEFERS` 4 → 64，这条不再超预算 → 必须编译且输出一致。
+    if ./zig-out/bin/z build "$AG/b5_defer_budget.z" -o "$AG/b5_defer_budget.ref" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$AG/b5_defer_budget.z" -o "$AG/b5_defer_budget.self" >"$AG/b5_defer_budget.log" 2>&1; then
+        chmod +x "$AG/b5_defer_budget.ref" "$AG/b5_defer_budget.self" 2>/dev/null
+        "$AG/b5_defer_budget.ref" >"$AG/b5_defer_budget.rout" 2>&1
+        "$AG/b5_defer_budget.self" >"$AG/b5_defer_budget.sout" 2>&1
+        cmp -s "$AG/b5_defer_budget.rout" "$AG/b5_defer_budget.sout" || { ag_ok=0; ag_msg="$ag_msg; b5_defer_budget(output differs)"; }
+    else
+        ag_ok=0; ag_msg="$ag_msg; b5_defer_budget(build failed: $(tail -1 "$AG/b5_defer_budget.log"))"
+    fi
 
     # (b1) 3 字段结构体载荷：具名拒绝（载荷只有两个机器字）
     cat > "$AG/b1_three.z" <<'ZEOF'

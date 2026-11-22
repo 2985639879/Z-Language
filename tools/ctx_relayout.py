@@ -1,70 +1,63 @@
 #!/usr/bin/env python3
-"""改动 `FE_MAX_*` 上限后，按 ctx 布局断言**自动重算** `FE_CTX_*` 偏移。
+"""改动 `FE_MAX_*` 上限后，按**表宽度有序走**重算 `FE_CTX_*` 偏移。
 
 用法：
-    python3 tools/ctx_relayout.py                 # 用内置的 NEW 宽度
-    python3 tools/ctx_relayout.py FE_MAX_FNS=512  # 只改某一项
+    python3 tools/ctx_relayout.py <输入 selfexpr.z> <输出 selfexpr.z>
+    宽度在脚本顶部 `NEW` 里改（未列出的沿用文件里的现值）。
 
-原理：`std/selfexpr.z` 里那两条布局断言（"per-符号表首尾相接"/"数据段与重定位区
-必须落在定宽表区之后"）本身就是这套布局的**唯一权威描述**。本脚本把它们解析成方程，
-反复"解一条、改一个常量"，直到所有等式成立；最后由 `z check` + 运行时断言二次把关。
+⚠️ **不要**改成"解布局断言"的写法。M3-288 第 12 轮试过：那两条运行时断言只覆盖了一部分
+表，求解器会把 8 个表跨度（ST_OFF/ST_LEN/ST_NF、FLD_OFF/FLD_LEN、E_O/E_L/E_T、
+FN_O/FN_L/FN_R/FN_F、SW→OVF_N→OVF_SITES）算成互相重叠，并让 `FE_CTX_SIZE` 小于
+`FE_CTX_DATA_PTR` —— 结果是 ctx 堆块被写穿（ASan 抓到 `write of size 8, 2808 bytes
+after a 344832-byte region`），表现为**静默失败**（rc=2 无诊断，或 SIGSEGV，取决于分配器运气）。
+本脚本是"按声明顺序、逐表累加"的描述式走法，不存在那个自由度。
 
-为什么需要它：这些偏移是 70+ 个字面量常量，手工重编号极易漏（M3-288 里漏过
-`PSRET/PSREG/CALLSRET` 的链式关系，被运行时断言抓到两次）。
+调用方仍需复核：`z check std/selfexpr.z` + 重建后端 + 跑 `tests/selfhost/run.sh`。
 """
-import io,re,sys
-P='/home/ZLanguage/std/selfexpr.z'
-t=io.open(P,encoding='utf-8').read()
-# 新宽度
+import re,io,sys
+SRC,DST=sys.argv[1],sys.argv[2]
 NEW={'FE_MAX_FNS':512,'FE_MAX_SYMS':256,'FE_MAX_STRUCTS':32,'FE_MAX_ERRORS':16}
+t=io.open(SRC,encoding='utf-8').read()
 for k,v in NEW.items():
     t=re.sub(r'const %s: usize = \d+;'%k,'const %s: usize = %d;'%(k,v),t)
-def consts(txt):
-    c={}
-    for m in re.finditer(r'const (FE_[A-Z_0-9]+|CT_MAX_ARR): usize = (\d+);', txt):
-        c[m.group(1)]=int(m.group(2))
-    c['FE_CTX_E_PW_N']=eval(re.search(r'const FE_CTX_E_PW_N: usize = ([^;]+);',txt).group(1),{},c)
-    return c
-# 收集条件
-def conds(txt):
-    out=[]
-    for start in ['if (FE_CTX_VBASE != FE_CTX_VKIND + FE_MAX_SYMS','if (FE_CTX_DATA_LEN < FE_CTX_POOL_END']:
-        i=txt.index(start); j=txt.index(') {',i)
-        out += [x.strip() for x in txt[i+4:j].replace('\n',' ').split(' or ')]
-    return out
-for _ in range(40):
-    c=consts(t); changed=False
-    for cond in conds(t):
-        try:
-            ok = not eval(cond,{},c)
-        except Exception:
-            continue
-        if ok: continue
-        m=re.match(r'(FE_CTX_[A-Z_0-9]+) != (.+)$',cond)
-        if m:
-            tgt=m.group(1); val=int(eval(m.group(2),{},c))
-            t=re.sub(r'const %s: usize = \d+;'%tgt,'const %s: usize = %d;'%(tgt,val),t)
-            changed=True; continue
-        m=re.match(r'(FE_CTX_[A-Z_0-9]+) < (.+)$',cond)
-        if m:
-            tgt=m.group(1); val=int(eval(m.group(2),{},c))
-            t=re.sub(r'const %s: usize = \d+;'%tgt,'const %s: usize = %d;'%(tgt,val),t)
-            changed=True; continue
-        m=re.match(r'(FE_CTX_[A-Z_0-9]+) \+ (\d+) > (FE_CTX_[A-Z_0-9]+)$',cond)
-        if m:
-            tgt=m.group(3); val=int(eval(m.group(1),{},c))+int(m.group(2))
-            t=re.sub(r'const %s: usize = \d+;'%tgt,'const %s: usize = %d;'%(tgt,val),t)
-            changed=True; continue
-        print("UNHANDLED:",cond)
-    if not changed: break
-c=consts(t)
-bad=[cond for cond in conds(t) if (lambda: (lambda r: r)(False))() ]
-bad=[]
-for cond in conds(t):
-    try:
-        if eval(cond,{},c): bad.append(cond)
-    except Exception as e: bad.append(cond+' <ERR>')
-print("剩余断言失败:", len(bad))
-for b in bad[:6]: print("  ",b)
-print("SIZE =", c['FE_CTX_SIZE'], " ctx bytes =", c['FE_CTX_SIZE']*8)
-io.open(P,'w',encoding='utf-8').write(t)
+def cget(txt,name):
+    m=re.search(r'const %s: usize = (\d+);'%name,txt); return int(m.group(1))
+FNS=cget(t,'FE_MAX_FNS'); SYMS=cget(t,'FE_MAX_SYMS'); STS=cget(t,'FE_MAX_STRUCTS'); ERR=cget(t,'FE_MAX_ERRORS')
+FLD=cget(t,'FE_MAX_FIELDS'); CONSTS=cget(t,'FE_MAX_CONSTS'); CTA=cget(t,'CT_MAX_ARR')
+DEF=cget(t,'FE_MAX_DEFERS'); PATCHES=cget(t,'FE_MAX_PATCHES'); CALLS=cget(t,'FE_MAX_CALLS'); OVF=cget(t,'FE_MAX_OVF')
+# ordered (name,width)
+lay=[('FE_CTX_ST_OFF',STS),('FE_CTX_ST_LEN',STS),('FE_CTX_ST_NF',STS),
+     ('FE_CTX_FLD_OFF',STS*FLD),('FE_CTX_FLD_LEN',STS*FLD),
+     ('FE_CTX_VKIND',SYMS),('FE_CTX_VBASE',SYMS),('FE_CTX_ARR',SYMS),('FE_CTX_U8SL',SYMS),('FE_CTX_ELEM',SYMS),
+     ('FE_CTX_ENUMS',STS),
+     ('FE_CTX_E_O',ERR),('FE_CTX_E_L',ERR),('FE_CTX_E_T',ERR),('FE_CTX_E_N',1),
+     ('FE_CTX_FALL',1),('FE_CTX_SLOT',1),('FE_CTX_RET',1),('FE_CTX_PE',1),('FE_CTX_MAIN',1),('FE_CTX_LDEPTH',1),
+     ('FE_CTX_INTRY',1),('FE_CTX_LCONT',4),('FE_CTX_LBRK',16),('FE_CTX_LBRKN',4),
+     ('FE_CTX_FN_O',FNS),('FE_CTX_FN_L',FNS),('FE_CTX_FN_R',FNS),('FE_CTX_FN_F',FNS),('FE_CTX_FN_N',1),
+     ('FE_CTX_LASTK',10),('FE_CTX_E_PM',1),('FE_CTX_SRET',1),('FE_CTX_TAILK',1),('FE_CTX_TAILD',1),
+     ('FE_CTX_POOL_END',0),      # right edge of fixed-table area
+     ('FE_CTX_DATA_LEN',1),('FE_CTX_NPATCH',1),('FE_CTX_PATCH_SITES',PATCHES),('FE_CTX_PATCH_DATA',PATCHES),
+     ('FE_CTX_PSRET',1),('FE_CTX_PSREG',1),('FE_CTX_CALLSRET',CALLS),
+     ('FE_CTX_FN_V',FNS),('FE_CTX_RETV',1),('FE_CTX_RETE',1),('FE_CTX_IOIMP',1),
+     ('FE_CTX_FLD_TO',STS*FLD),('FE_CTX_FLD_TL',STS*FLD),
+     ('FE_CTX_DATA_PTR',1),('FE_CTX_U64W',SYMS),('FE_CTX_DEFER',2*DEF),
+     ('FE_CTX_DEF_N',1),('FE_CTX_DEF_SAV',1),('FE_CTX_EINF',1),('FE_CTX_SPEND',1),('FE_CTX_RETS',1),
+     ('FE_CTX_FN_S',FNS),
+     ('FE_CTX_K_OFF',CONSTS),('FE_CTX_K_LEN',CONSTS),('FE_CTX_K_K',CONSTS),('FE_CTX_K_V',CONSTS),
+     ('FE_CTX_K_AB',CONSTS),('FE_CTX_K_AL',CONSTS),('FE_CTX_K_ELEM',CONSTS*CTA),
+     ('FE_CTX_SW',SYMS),
+     ('FE_CTX_OVF_N',1),('FE_CTX_OVF_SITES',OVF),
+     ('FE_CTX_ETO',SYMS),('FE_CTX_ETL',SYMS),('FE_CTX_FN_W',FNS),
+     ('FE_CTX_E_PW',ERR+1)]
+off={}; cur=0
+for name,w in lay:
+    off[name]=cur
+    if name=='FE_CTX_POOL_END': continue   # its value == cur (right edge)
+    cur+=w
+off['FE_CTX_SIZE']=cur
+for name,_ in lay+[('FE_CTX_SIZE',0)]:
+    t=re.sub(r'const %s: usize = \d+;'%name,'const %s: usize = %d;'%(name,off[name]),t)
+io.open(DST,'w',encoding='utf-8').write(t)
+print("POOL_END",off['FE_CTX_POOL_END'],"SIZE",off['FE_CTX_SIZE'],"ctx bytes",off['FE_CTX_SIZE']*8)
+for k in ['FE_CTX_ST_OFF','FE_CTX_VKIND','FE_CTX_E_O','FE_CTX_E_N','FE_CTX_FN_O','FE_CTX_FN_N','FE_CTX_LASTK','FE_CTX_DATA_LEN','FE_CTX_PATCH_DATA','FE_CTX_CALLSRET','FE_CTX_FN_V','FE_CTX_FLD_TO','FE_CTX_DATA_PTR','FE_CTX_U64W','FE_CTX_DEFER','FE_CTX_FN_S','FE_CTX_K_OFF','FE_CTX_K_ELEM','FE_CTX_SW','FE_CTX_OVF_N','FE_CTX_OVF_SITES','FE_CTX_ETO','FE_CTX_ETL','FE_CTX_FN_W','FE_CTX_E_PW','FE_CTX_SIZE']:
+    print(f"  {k:22s} {off[k]}")
