@@ -10573,6 +10573,66 @@ else
     bad "heap byte gate: backend missing"
 fi
 
+
+# 113) **实参位置的 `as` 转换（源是堆指针）**（M3-288）
+#      以前 `f(p as usize)` / `f(p as *mut u8)` 是**零诊断**失败：实参预扫的"堆指针快路"
+#      只检查下一个 token 不是 `.`/`[`，于是它只吃掉 `p`，把 `as usize` 留给实参表收尾 → 静默。
+#      现在快路要求后面紧跟 `,` 或 `)`，于是 cast 会走通用 fe_expr 路径。
+#      判据：print_int(p as usize) 与参考**同值**（地址值不可比，所以比"非零"与两条路径一致）。
+if [ -x "$TMP/zself" ]; then
+    CA="$TMP/castarg"
+    rm -rf "$CA"; mkdir -p "$CA"
+    cat > "$CA/ca.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.mem;
+
+fn take(x: usize) -> i64 {
+    if (x != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    var p = mem.heap_alloc(8) catch |e| {
+        return 1;
+    };
+    io.print_int(take(p as usize));
+    io.print(" ");
+    var q: *mut u8 = p as *mut u8;
+    io.print_int(take(q as usize));
+    io.print(" ");
+    *(p + 0) = 70;
+    io.print_int((*(p + 0)) as i64);
+    io.newline();
+    mem.heap_free(p, 8);
+    return 0;
+}
+ZEOF
+    ca_bad=0; ca_msg=""
+    if ./zig-out/bin/z build "$CA/ca.z" -o "$CA/r.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$CA/ca.z" -o "$CA/s.bin" >"$CA/s.log" 2>&1; then
+        chmod +x "$CA/r.bin" "$CA/s.bin" 2>/dev/null
+        "$CA/r.bin" >"$CA/r.out" 2>&1; ca_rr=$?
+        "$CA/s.bin" >"$CA/s.out" 2>&1; ca_sr=$?
+        if [ "$ca_rr" != "$ca_sr" ] || ! cmp -s "$CA/r.out" "$CA/s.out"; then
+            ca_bad=1; ca_msg="ref=[$(cat "$CA/r.out")] self=[$(cat "$CA/s.out")] rc $ca_rr/$ca_sr"
+        fi
+    else
+        ca_bad=1; ca_msg="build failed: $(tail -2 "$CA/s.log" | tr '\n' ' ')"
+    fi
+    if [ "$ca_bad" = "0" ]; then
+        ok "a cast in an argument position (f(p as usize) / f(q as usize)) now compiles and matches the reference - it used to fail with no diagnostic"
+    else
+        bad "cast-in-argument gate" "$ca_msg"
+    fi
+else
+    bad "cast-in-argument gate: backend missing"
+fi
+
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

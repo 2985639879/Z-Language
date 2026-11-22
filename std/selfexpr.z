@@ -20930,7 +20930,10 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                             is_line_end(src[hqa]))) {
                             hqa += 1;
                         }
-                        if (hqa >= @len(src) or (src[hqa] != 46 and src[hqa] != 91)) {
+                        // 只吃**裸标识符实参**：后面必须紧跟 `,` 或 `)`。
+                        // 以前只排除了 `.`/`[`，于是 `f(p as usize)` 里这条快路只吃掉 `p`，
+                        // 把 `as usize` 留给了实参表收尾 → **零诊断**失败（M3-288 实测）。
+                        if (hqa < @len(src) and (src[hqa] == 44 or src[hqa] == 41)) {
                             c = cg_ld_rax(code, c, *(ctx + FE_CTX_VBASE + asym)); // mov rax,[指针槽]
                             c = cg_st_rax(code, c, abase + nargs); // 地址值 → 实参槽
                             * pos = aa;
@@ -20947,7 +20950,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                             src[aq]))) {
                             aq += 1;
                         }
-                        if (aq >= @len(src) or (src[aq] != 46 and src[aq] != 91)) {
+                        if (aq < @len(src) and (src[aq] == 44 or src[aq] == 41)) {
                             let vbase2 = *(ctx + FE_CTX_VBASE + asym);
                             // lea rax,[rbp-8*(vbase2+1)] → 实参槽（结构体按地址传，整字）
                             c = cg_fslot(code, c, 0x48, 0x8d, 0, vbase2);

@@ -4318,3 +4318,19 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
 
 **实测**：`tests/selfhost/run.sh` **198 passed, 0 failed**；语料 38/57（本轮是原语，不翻用例）；
 `ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
+
+## 附 350：M3-288（2026-11-22）— 实参位置的 `as` 转换（源为堆指针）不再静默失败
+
+- **症状**：`f(p as usize)` / `f(p as *mut u8)`（`p` 来自 `mem.heap_alloc`）**零诊断**失败；
+  而 `f((p as usize))`（加括号）与 `let v = p as usize; f(v);`（先绑定）都正常。
+- **根因**：用户调用的实参预扫里有两条"快路"（堆指针快路、结构体按地址传快路），
+  判据只排除了下一个 token 是 `.` 或 `[`，**没有排除 `as`** —— 于是快路只吃掉标识符 `p`，
+  把 `as usize` 留给实参表收尾，那里只接受 `,` / `)`，于是 `*err = true` 且**没有任何诊断**。
+- **修法**：两条快路都改成"只有实参**恰好是裸标识符**（后面紧跟 `,` 或 `)`）才走快路"，
+  其余交给通用 `fe_expr`（它本来就能处理 `as` 链）。
+- **实测**：`take(p as usize)`、`take(p as *mut u8)`、`take(q as usize)`（q 是 `*mut u8` 变量）
+  全部通过并与参考同值（`1 1 70`）。
+- **门禁 113**：新增。
+
+**实测**：`tests/selfhost/run.sh` **199 passed, 0 failed**；语料 38/57，
+`ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
