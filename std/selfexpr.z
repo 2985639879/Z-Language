@@ -4248,17 +4248,21 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 // `[N]u8` 数组已是字节紧凑表示，所以 `&buf[0] as *mut u8` 传进来就是真字节指针。
                 if (ce_peek(src, pos) == 42 or ce_peek(src, pos) == 91) {
                     var zp = pos;
-                    var is_ptr8: bool = false;
+                    var pw2: usize = 0; // 指针元素宽度（1/2/4/8）
                     if (ce_peek(src, zp) == 42) {
                         zp += 1;
                         ce_skip_ws(src, &mut zp);
                         if (kw_at(src, zp, "mut")) {
                             zp += 3;
-                            ce_skip_ws(src, &mut zp);
-                            if (zp + 2 <= @len(src) and src[zp] == 117 and src[zp + 1] == 56) {
-                                zp += 2;
-                                is_ptr8 = true;
-                            }
+                        } else if (kw_at(src, zp, "const")) {
+                            zp += 5;
+                        }
+                        ce_skip_ws(src, &mut zp);
+                        let eo4 = zp;
+                        let ee4 = sx_scan_ident(src, zp);
+                        pw2 = fe_ty_width(src, eo4, ee4 - eo4);
+                        if (pw2 != 0) {
+                            zp = ee4;
                         }
                     } else if (ce_peek(src, zp) == 91) {
                         zp += 1;
@@ -4266,17 +4270,23 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                         if (ce_peek(src, zp) == 42) {
                             zp += 1;
                             ce_skip_ws(src, &mut zp);
+                            if (kw_at(src, zp, "const")) {
+                                zp += 5;
+                                ce_skip_ws(src, &mut zp);
+                            }
                             if (ce_peek(src, zp) == 93) {
                                 zp += 1;
                                 ce_skip_ws(src, &mut zp);
-                                if (zp + 2 <= @len(src) and src[zp] == 117 and src[zp + 1] == 56) {
-                                    zp += 2;
-                                    is_ptr8 = true;
+                                let eo5 = zp;
+                                let ee5 = sx_scan_ident(src, zp);
+                                pw2 = fe_ty_width(src, eo5, ee5 - eo5);
+                                if (pw2 != 0) {
+                                    zp = ee5;
                                 }
                             }
                         }
                     }
-                    if (not is_ptr8 and ce_peek(src, pos) == 42) {
+                    if (pw2 == 0 and ce_peek(src, pos) == 42) {
                         // `*mut [N]u8`：指向**字节数组**的指针（`(*p)[i]` 按字节）
                         var zq = pos + 1;
                         ce_skip_ws(src, &mut zq);
@@ -4306,8 +4316,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                             }
                         }
                     }
-                    if (is_ptr8) {
+                    if (pw2 > 0) {
                         *(ctx + FE_CTX_VKIND + nsym - 1) = FE_VK_HPTR;
+                        * (ctx + FE_CTX_ELEM + nsym - 1) = pw2;
                         pos = zp;
                         while (pos < @len(src) and ce_peek(src, pos) != 44 and ce_peek(src, pos)
                             != 41) {
@@ -11728,6 +11739,114 @@ fn fe_core_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
     return c;
 }
 
+/// `[a,b)` 里有没有 `as *T` / `as [*]T` 形态的转换；有就返回元素宽度，没有返回 0。
+fn fe_cast_width_in(src: str, a: usize, b: usize) -> usize {
+    var i: usize = a;
+    while (i + 3 <= b) {
+        if (src[i] == 97 and src[i + 1] == 115 and src[i + 2] == 32) {
+            var q = i + 3;
+            while (q < b and (src[q] == 32 or src[q] == 9 or is_line_end(src[q]))) {
+                q += 1;
+            }
+            var isp = false;
+            if (q < b and src[q] == 42) {
+                q += 1;
+                isp = true;
+            } else if (q < b and src[q] == 91) {
+                q += 1;
+                while (q < b and (src[q] == 32 or src[q] == 9 or is_line_end(src[q]))) {
+                    q += 1;
+                }
+                if (q < b and src[q] == 42) {
+                    q += 1;
+                    while (q < b and (src[q] == 32 or src[q] == 9 or is_line_end(src[q]))) {
+                        q += 1;
+                    }
+                    if (q < b and src[q] == 93) {
+                        q += 1;
+                        isp = true;
+                    }
+                }
+            }
+            if (isp) {
+                while (q < b and (src[q] == 32 or src[q] == 9 or is_line_end(src[q]))) {
+                    q += 1;
+                }
+                if (q + 3 <= b and src[q] == 109 and src[q + 1] == 117 and src[q + 2] == 116) {
+                    q += 3; // `mut`
+                } else if (q + 5 <= b and src[q] == 99 and src[q + 1] == 111 and src[q + 2] ==
+                    110 and src[q + 3] == 115 and src[q + 4] == 116) {
+                    q += 5; // `const`
+                }
+                while (q < b and (src[q] == 32 or src[q] == 9 or is_line_end(src[q]))) {
+                    q += 1;
+                }
+                let to3 = q;
+                let te3 = sx_scan_ident(src, q);
+                let w3 = fe_ty_width(src, to3, te3 - to3);
+                if (w3 != 0) {
+                    return w3;
+                }
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+/// 堆指针符号的**元素宽度**（1/2/4/8）。未登记 → 1（`*mut u8` 的历史语义）。
+fn fe_ptr_w(ctx: *mut usize, sym: usize) -> usize {
+    let w = *(ctx + FE_CTX_ELEM + sym);
+    if (w == 2 or w == 4 or w == 8) {
+        return w;
+    }
+    return 1;
+}
+
+/// 指针元素宽度（字节）1/2/4/8：按类型名文本判定。认不出 → 0（调用方具名拒绝）。
+fn fe_ty_width(src: str, o: usize, l: usize) -> usize {
+    if (l == 2) {
+        if (src[o] == 117 and src[o + 1] == 56) {
+            return 1; // u8
+        }
+        if (src[o] == 105 and src[o + 1] == 56) {
+            return 1; // i8
+        }
+        if (src[o] == 117 and src[o + 1] == 50) {
+            return 2; // u2…（不会出现）
+        }
+    }
+    if (l == 3) {
+        if (src[o] == 117 and src[o + 1] == 49 and src[o + 2] == 54) {
+            return 2; // u16
+        }
+        if (src[o] == 105 and src[o + 1] == 49 and src[o + 2] == 54) {
+            return 2; // i16
+        }
+        if (src[o] == 117 and src[o + 1] == 51 and src[o + 2] == 50) {
+            return 4; // u32
+        }
+        if (src[o] == 105 and src[o + 1] == 51 and src[o + 2] == 50) {
+            return 4; // i32
+        }
+        if (src[o] == 117 and src[o + 1] == 54 and src[o + 2] == 52) {
+            return 8; // u64
+        }
+        if (src[o] == 105 and src[o + 1] == 54 and src[o + 2] == 52) {
+            return 8; // i64
+        }
+    }
+    if (l == 5 and src[o] == 117 and src[o + 1] == 115 and src[o + 2] == 105 and src[o + 3] ==
+        122 and src[o + 4] == 101) {
+        return 8; // usize
+    }
+    if (l == 4 and src[o] == 117 and src[o + 1] == 115 and src[o + 2] == 105 and src[o + 3] ==
+        122) {
+        return 8; // usiz（不会出现）
+    }
+    return 0;
+}
+
 /// `[a,b)` 区间内是否出现子串 `w`（用于判"初始化式是不是到 `*mut u8` / `[*]u8` 的转换"）。
 fn fe_has_substr(src: str, a: usize, b: usize, w: str) -> bool {
     let wl = @len(w);
@@ -13241,10 +13360,27 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             if (*err) {
                 return c;
             }
+            let pwd6 = fe_ptr_w(ctx, psym);
             c = cg_ld_q_cx(code, c, bs6); // rcx = 基址
-            * (code + c) = 0x88; // mov [rcx],al（字节写）
-            * (code + (c + 1)) = 0x01;
-            c += 2;
+            if (pwd6 == 2) {
+                *(code + c) = 0x66; // mov [rcx],ax
+                * (code + (c + 1)) = 0x89;
+                * (code + (c + 2)) = 0x01;
+                c += 3;
+            } else if (pwd6 == 4) {
+                *(code + c) = 0x89; // mov [rcx],eax
+                * (code + (c + 1)) = 0x01;
+                c += 2;
+            } else if (pwd6 == 8) {
+                *(code + c) = 0x48; // mov [rcx],rax
+                * (code + (c + 1)) = 0x89;
+                * (code + (c + 2)) = 0x01;
+                c += 3;
+            } else {
+                *(code + c) = 0x88; // mov [rcx],al（字节写）
+                * (code + (c + 1)) = 0x01;
+                c += 2;
+            }
             * pos = q6;
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) == 59) {
@@ -13464,12 +13600,51 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         if (*err) {
             return c3;
         }
+        let pwd = fe_ptr_w(ctx, psym2);
         c3 = cg_ld_q_cx(code, c3, bslot3); // rcx = 基址
         c3 = cg_fslot(code, c3, 0x48, 0x8b, 2, bslot3 + 1); // mov rdx,[下标槽]
-        * (code + c3) = 0x88; // mov [rcx+rdx], al（字节写）
-        * (code + (c3 + 1)) = 0x04;
-        * (code + (c3 + 2)) = 0x11;
-        c3 += 3;
+        if (pwd == 2) {
+            *(code + c3) = 0x48; // shl rdx,1
+            * (code + (c3 + 1)) = 0xc1;
+            * (code + (c3 + 2)) = 0xe2;
+            * (code + (c3 + 3)) = 1;
+            c3 += 4;
+        } else if (pwd == 4) {
+            *(code + c3) = 0x48; // shl rdx,2
+            * (code + (c3 + 1)) = 0xc1;
+            * (code + (c3 + 2)) = 0xe2;
+            * (code + (c3 + 3)) = 2;
+            c3 += 4;
+        } else if (pwd == 8) {
+            *(code + c3) = 0x48; // shl rdx,3
+            * (code + (c3 + 1)) = 0xc1;
+            * (code + (c3 + 2)) = 0xe2;
+            * (code + (c3 + 3)) = 3;
+            c3 += 4;
+        }
+        if (pwd == 2) {
+            *(code + c3) = 0x66; // mov [rcx+rdx],ax
+            * (code + (c3 + 1)) = 0x89;
+            * (code + (c3 + 2)) = 0x04;
+            * (code + (c3 + 3)) = 0x11;
+            c3 += 4;
+        } else if (pwd == 4) {
+            *(code + c3) = 0x89; // mov [rcx+rdx],eax
+            * (code + (c3 + 1)) = 0x04;
+            * (code + (c3 + 2)) = 0x11;
+            c3 += 3;
+        } else if (pwd == 8) {
+            *(code + c3) = 0x48; // mov [rcx+rdx],rax
+            * (code + (c3 + 1)) = 0x89;
+            * (code + (c3 + 2)) = 0x04;
+            * (code + (c3 + 3)) = 0x11;
+            c3 += 4;
+        } else {
+            *(code + c3) = 0x88; // mov [rcx+rdx],al（字节写）
+            * (code + (c3 + 1)) = 0x04;
+            * (code + (c3 + 2)) = 0x11;
+            c3 += 3;
+        }
         ce_skip_ws(src, &mut q3);
         if (ce_peek(src, q3) == 59) {
             q3 += 1;
@@ -19138,10 +19313,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         // **到字节指针的转换**（M3-288）：`let p = (&mut buf[0]) as *mut u8;` 之后 p 必须按
         // **字节**寻址。数组已经是字节紧凑表示（`[N]u8`），所以 `&buf[0]` 就是真字节地址；
         // 不把 p 标成 HPTR 的话，`*(p + 1) = v` 会走「帧槽地址模型」写 `p-8`（静默错值）。
+        var init_w: usize = 1; // 初始化式若是指针转换，这里是元素宽度
         if (not opt_ann and cop == 0 and not init_hptr) {
-            if (fe_has_substr(src, wstart, *pos, "as *mut u8") or fe_has_substr(src, wstart, *pos,
-                "as [*]u8")) {
+            let cw0 = fe_cast_width_in(src, wstart, *pos);
+            if (cw0 != 0) {
                 init_hptr = true;
+                init_w = cw0;
             }
         }
         var sym: usize = fe_sym_find(so, sl, *ns, src, vo, vl);
@@ -19162,6 +19339,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             sym = *ns;
             * (so + sym) = vo;
             * (sl + sym) = vl;
+            if (init_hptr) {
+                *(ctx + FE_CTX_ELEM + sym) = init_w;
+            }
             * (ctx + FE_CTX_VKIND + sym) = if (opt_ann) {
                 FE_VK_OPTL
             } else if (init_hptr) {
@@ -20648,12 +20828,52 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         if (*err) {
                             return c;
                         }
+                        let pwl = fe_ptr_w(ctx, dpsym); // 指针元素宽度
+                        // 下标 → 字节偏移（按元素宽度缩放）
+                        if (pwl == 2) {
+                            *(code + c) = 0x48; // shl rax,1
+                            * (code + (c + 1)) = 0xc1;
+                            * (code + (c + 2)) = 0xe0;
+                            * (code + (c + 3)) = 1;
+                            c += 4;
+                        } else if (pwl == 4) {
+                            *(code + c) = 0x48; // shl rax,2
+                            * (code + (c + 1)) = 0xc1;
+                            * (code + (c + 2)) = 0xe0;
+                            * (code + (c + 3)) = 2;
+                            c += 4;
+                        } else if (pwl == 8) {
+                            *(code + c) = 0x48; // shl rax,3
+                            * (code + (c + 1)) = 0xc1;
+                            * (code + (c + 2)) = 0xe0;
+                            * (code + (c + 3)) = 3;
+                            c += 4;
+                        }
                         c = cg_ld_q_cx(code, c, lslot4); // rcx = 基址
-                        * (code + c) = 0x0f; // movzx eax, byte [rcx+rax]
-                        * (code + (c + 1)) = 0xb6;
-                        * (code + (c + 2)) = 0x04;
-                        * (code + (c + 3)) = 0x01;
-                        c += 4;
+                        if (pwl == 2) {
+                            *(code + c) = 0x0f; // movzx eax, word [rcx+rax]
+                            * (code + (c + 1)) = 0xb7;
+                            * (code + (c + 2)) = 0x04;
+                            * (code + (c + 3)) = 0x01;
+                            c += 4;
+                        } else if (pwl == 4) {
+                            *(code + c) = 0x8b; // mov eax,[rcx+rax]（零扩展到 64）
+                            * (code + (c + 1)) = 0x04;
+                            * (code + (c + 2)) = 0x01;
+                            c += 3;
+                        } else if (pwl == 8) {
+                            *(code + c) = 0x48; // mov rax,[rcx+rax]
+                            * (code + (c + 1)) = 0x8b;
+                            * (code + (c + 2)) = 0x04;
+                            * (code + (c + 3)) = 0x01;
+                            c += 4;
+                        } else {
+                            *(code + c) = 0x0f; // movzx eax, byte [rcx+rax]
+                            * (code + (c + 1)) = 0xb6;
+                            * (code + (c + 2)) = 0x04;
+                            * (code + (c + 3)) = 0x01;
+                            c += 4;
+                        }
                         ce_skip_ws(src, &mut dq2);
                         if (ce_peek(src, dq2) != 41) {
                             fe_diag("selfexpr", "error[E0901]: 堆指针读 `*(", src, dp_off, dp_len,
@@ -20763,9 +20983,9 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 * err = true;
                 return c;
             }
-            if (not (el2 == 2 and src[eo2] == 117 and src[eo2 + 1] == 56)) {
+            if (fe_ty_width(src, eo2, el2) == 0) {
                 fe_diag("selfexpr", "error[E0901]: `as [*]", src, eo2, el2,
-                    "`：--cc=self 的指针**按字节寻址**（元素宽度 1），宽元素指针（`[*]usize` / `[*]i32` …）还没有按元素步长缩放 —— 显式拒绝，绝不按字节算出错地址；请改用 `[]T` 切片或逐个元素访问");
+                    "`：元素类型名不认识（--cc=self 认 u8/i8/u16/i16/u32/i32/u64/i64/usize）");
                 * err = true;
                 return c;
             }

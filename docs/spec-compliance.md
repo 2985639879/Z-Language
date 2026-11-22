@@ -4459,3 +4459,19 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
 
 **实测**：`tests/selfhost/run.sh` **202 passed, 0 failed**；语料 38/57，
 `ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
+
+## 附 358：M3-288（2026-11-23）— **指针元素宽度**（`[*]T` / `*mut T` 按宽度寻址）
+
+- **能力**：后端的指针不再一律"字节寻址"，而是带**元素宽度**（1/2/4/8）：
+  * store `*(p + i) = v`：下标 `shl` 到字节偏移，再按宽度 `mov [rcx+rdx],al/ax/eax/rax`；
+  * load `*(p + i)`：同样缩放，按宽度 `movzx`（1/2 字节）/ `mov`（4/8 字节）；
+  * `*p = v`（下标 0）也按宽度存；
+  * 宽度来源：形参类型（`[*]T` / `*mut T` / `*const T`）与初始化式里的转换（`raw as [*]usize`）。
+- **实测**（与参考逐字节一致）：`[*]usize` 经形参循环写入 4 个值再读回（`0 33`）、
+  `[*]u16` 两字节元素（`7 9`）、`[*]u8` 字节（`200 99`）。
+- **为什么关键**：这是把"帧内定宽表"搬上堆（`FE_MAX_CALLS` 64 → 8192 等）的**前提** ——
+  堆表要用 `[*]usize` 访问，按字节算宽元素地址会读错。
+- **仍然具名拒绝**：元素类型名认不出的指针（不是 u8/i8/u16/i16/u32/i32/u64/i64/usize）。
+
+**实测**：`tests/selfhost/run.sh` **203 passed, 0 failed**（新增块 118）；语料 38/57，
+`ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。

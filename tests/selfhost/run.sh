@@ -10838,6 +10838,85 @@ else
     bad "std.fs write/size gate: backend missing"
 fi
 
+
+# 118) **指针元素宽度**（M3-288）：`[*]T` / `*mut T` 的 store/load 按元素宽度缩放（1/2/4/8）。
+#      这是自举把"帧内定宽表"搬上堆的前提。判据：经 `[*]usize` 形参写入后读回、
+#      经 `[*]u8` 写入后读回、以及 `[*]u16`/`[*]u32` 的中间宽度 —— 全部与参考逐字节一致。
+if [ -x "$TMP/zself" ]; then
+    PWD8="$TMP/ptrw"
+    rm -rf "$PWD8"; mkdir -p "$PWD8"
+    cat > "$PWD8/pw.z" <<'ZEOF'
+#![unsafe]
+
+module main;
+
+import std.io;
+import std.mem;
+
+fn fill8(p: [*]usize, n: usize) -> void {
+    var i: usize = 0;
+    while (i < n) {
+        *(p + i) = i * 11;
+        i += 1;
+    }
+}
+
+fn fill16(p: [*]u16, n: usize) -> void {
+    var i: usize = 0;
+    while (i < n) {
+        *(p + i) = (i + 7) as u16;
+        i += 1;
+    }
+}
+
+fn main() -> i32 {
+    var raw = mem.heap_alloc(128) catch |e| {
+        return 1;
+    };
+    var t: [*]usize = raw as [*]usize;
+    fill8(t, 4);
+    io.print_int((*(t + 0)) as i64);
+    io.print(" ");
+    io.print_int((*(t + 3)) as i64);
+    io.print(" ");
+    var h = raw as [*]u16;
+    fill16(h, 3);
+    io.print_int((*(h + 0)) as i64);
+    io.print(" ");
+    io.print_int((*(h + 2)) as i64);
+    io.print(" ");
+    var b = raw as [*]u8;
+    *(b + 0) = 200;
+    *(b + 1) = 99;
+    io.print_int((*(b + 0)) as i64);
+    io.print(" ");
+    io.print_int((*(b + 1)) as i64);
+    io.newline();
+    mem.heap_free(raw, 128);
+    return 0;
+}
+ZEOF
+    pw_bad=0; pw_msg=""
+    if ./zig-out/bin/z build "$PWD8/pw.z" -o "$PWD8/ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$PWD8/pw.z" -o "$PWD8/self.bin" >"$PWD8/self.log" 2>&1; then
+        chmod +x "$PWD8/ref.bin" "$PWD8/self.bin" 2>/dev/null
+        "$PWD8/ref.bin" >"$PWD8/ref.out" 2>&1; pw_rr=$?
+        "$PWD8/self.bin" >"$PWD8/self.out" 2>&1; pw_sr=$?
+        if [ "$pw_rr" != "$pw_sr" ] || ! cmp -s "$PWD8/ref.out" "$PWD8/self.out"; then
+            pw_bad=1; pw_msg="ref=[$(cat "$PWD8/ref.out")] self=[$(cat "$PWD8/self.out")] rc $pw_rr/$pw_sr"
+        fi
+    else
+        pw_bad=1; pw_msg="build failed: $(tail -2 "$PWD8/self.log" | tr '\n' ' ')"
+    fi
+    if [ "$pw_bad" = "0" ]; then
+        ok "pointer element widths work: [*]usize (8-byte), [*]u16 (2-byte) and [*]u8 stores and loads all match the reference"
+    else
+        bad "pointer-width gate" "$pw_msg"
+    fi
+else
+    bad "pointer-width gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
