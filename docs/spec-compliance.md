@@ -4444,3 +4444,18 @@ differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
 
 **实测**：`tests/selfhost/run.sh` **202 passed, 0 failed**；语料 38/57，
 `ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。
+
+## 附 357：M3-288（2026-11-23）— `as [*]T` 转换补齐 + 自举容量墙的实测数字
+
+- **补齐**：`as [*]T`（多元素指针转换）以前在类型链里**没有分支**，落到一句裸 `*err = true` ——
+  **零诊断**（实测 `raw as [*]usize` 就是这样）。现在：`[*]u8` 与 `*mut u8` 同义、可用；
+  元素宽于 1 字节的（`[*]usize` 等）**具名拒绝**（本后端指针按字节寻址，按字节算宽元素地址
+  会读错——绝不静默）。类型链末尾那句裸 `*err` 也一并改成具名。
+- **实测**：`var t = raw as [*]u8; *(t + 3) = 55;` 读回 `55`，与参考一致。
+- **自举容量墙（关键数字）**：`std/selfexpr.z` 有 **≈6201 个调用点**，而 `FE_MAX_CALLS = 64`
+  （且**整份源码共用一张表**）；函数上限 16、结构体/字段/错误各 8。更麻烦的是这些表在**帧**里
+  还有镜像数组（`fe64()`×3 + `fe16()`×4 = 256 槽 = 整个 2048 字节帧）。⇒ 提额不是改常量，
+  而是要把表搬上**堆**并按需增长。已写进 `docs/self-hosting.md` 的施工顺序。
+
+**实测**：`tests/selfhost/run.sh` **202 passed, 0 failed**；语料 38/57，
+`ccself_diff` identical 90 / differs 0 / refused 19 / refused-unnamed 0；fmt 345 文件。

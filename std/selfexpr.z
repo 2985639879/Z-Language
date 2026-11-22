@@ -20733,9 +20733,50 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos = pe;
             dl = pe - to;
             dst = 128; // 指针 = 64 位无符号值
+        } else if (dl == 0 and ce_peek(src, to) == 91) {
+            // **`as [*]T`**（多元素指针转换，M3-288）：以前这里没有任何分支，
+            // 落到下面那句裸 `*err = true` —— **零诊断**（实测 `raw as [*]usize` 就是这样）。
+            // 现在：`[*]u8` 与 `*mut u8` 同义（字节指针）；元素宽于 1 字节的
+            // （`[*]usize` 等）本后端**按字节寻址**表达不了，具名拒绝。
+            var bq = to + 1;
+            ce_skip_ws(src, &mut bq);
+            if (ce_peek(src, bq) != 42) {
+                fe_diag("selfexpr", "error[E0901]: `as [", src, bq, 1, "`：只认 `[*]T`（多元素指针）形式");
+                * err = true;
+                return c;
+            }
+            bq += 1;
+            ce_skip_ws(src, &mut bq);
+            if (ce_peek(src, bq) != 93) {
+                fe_diag("selfexpr", "error[E0901]: `as [*", src, bq, 1,
+                    "`：只认 `[*]T`（不定长），定长数组指针请写 `*[N]T`");
+                * err = true;
+                return c;
+            }
+            bq += 1;
+            ce_skip_ws(src, &mut bq);
+            let eo2 = bq;
+            let ee2 = sx_scan_ident(src, bq);
+            let el2 = ee2 - eo2;
+            if (el2 == 0) {
+                fe_diag("selfexpr", "error[E0901]: `as [*]", src, bq, 1, "`：缺少元素类型名");
+                * err = true;
+                return c;
+            }
+            if (not (el2 == 2 and src[eo2] == 117 and src[eo2 + 1] == 56)) {
+                fe_diag("selfexpr", "error[E0901]: `as [*]", src, eo2, el2,
+                    "`：--cc=self 的指针**按字节寻址**（元素宽度 1），宽元素指针（`[*]usize` / `[*]i32` …）还没有按元素步长缩放 —— 显式拒绝，绝不按字节算出错地址；请改用 `[]T` 切片或逐个元素访问");
+                * err = true;
+                return c;
+            }
+            * pos = ee2;
+            dl = ee2 - to;
+            dst = 128;
         }
         if (dl == 0 or dst == 0) {
-            *err = true; // 未知类型名 / 浮点类型 / 空类型：显式拒绝（不猜宽度、不编舍入）
+            fe_diag("selfexpr", "error[E0901]: `as ", src, to, 1,
+                "…`：目标类型名未知（--cc=self 认标量类型、`*T` / `*mut T` / `*const T` / `*[N]T` / `[*]u8`）");
+            * err = true; // 未知类型名 / 浮点类型 / 空类型：显式拒绝（不猜宽度、不编舍入）
             return c;
         }
         c = fe_emit_cast(code, c, dst, srck);
