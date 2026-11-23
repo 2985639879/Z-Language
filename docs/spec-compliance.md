@@ -4768,3 +4768,17 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
   —— 后端要求被调方"已登记且该位置形参是 `str`"，而 `kw_at` 定义在调用点之后。
 
 **实测**：`tests/selfhost/run.sh` **206 passed, 0 failed**。
+
+## 附 376：M3-288（2026-11-23）— **前向调用的 `str` 字面量实参**可用
+
+- **能力**：`later("hi")` 这样"函数定义在调用点之后、实参是字符串字面量"的形态现在可用。
+  以前 `fe_fn_param_is_str` 只查**已登记**的函数表，前向调用查不到 → 具名拒绝。
+- **修法**：新增 `fe_find_fn_def(src, off, len)` —— 在源码里找 `fn NAME(` 的**定义处**
+  （`fn` 关键字 + 名字相同 + 后面是 `(`），`fe_fn_param_is_str` 查表失败时回退到它；
+  仍找不到才返回 0（调用方继续具名拒绝，绝不猜）。
+- **实测**：`fn main() { io.print_int(later("hi")); } fn later(s: str) -> usize { … }` → `2`，
+  与参考一致。
+- **下一堵墙**：自举编译又落回**静默**失败（只触发兜底诊断）—— 说明我的改动让编译推进到了
+  新的构造，那处尚未具名。已交给子 agent 用"每函数标记 + 导出合并源码"继续定位。
+
+**实测**：`tests/selfhost/run.sh` **206 passed, 0 failed**。

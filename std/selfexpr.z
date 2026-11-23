@@ -6966,15 +6966,54 @@ fn fe_fn_self_struct(ctx: *mut usize, src: str, off: usize, len: usize) -> usize
 /// 在源码里的形参表（函数名之后紧跟 `(`，形参是 `NAME: TYPE`）—— 这是调用点唯一能看到的
 /// 形参类型信息（ctx 里只有返回类型表，没有形参类型表）。
 /// 绝不靠猜：认不出（0）或不是 `str`（2）时调用点一律显式拒绝。
+/// 在源码里找 `fn NAME(` 的**定义处**，返回名字偏移（找不到 → usize_max()）。
+/// 用于**前向调用**：函数定义在调用点之后时，FN 表里还没有它（M3-288）。
+fn fe_find_fn_def(src: str, off: usize, len: usize) -> usize {
+    if (len == 0) {
+        return usize_max();
+    }
+    var q: usize = 0;
+    while (q + 2 < @len(src)) {
+        if (kw_at(src, q, "fn")) {
+            var r = q + 2;
+            ce_skip_ws(src, &mut r);
+            if (r + len <= @len(src) and str_eq_at(src, r, off, len)) {
+                var s2 = r + len;
+                while (s2 < @len(src) and (src[s2] == 32 or src[s2] == 9 or is_line_end(src[s2]))) {
+                    s2 += 1;
+                }
+                if (s2 < @len(src) and src[s2] == 40) {
+                    return r;
+                }
+            }
+        }
+        q += 1;
+    }
+    return usize_max();
+}
+
 fn fe_fn_param_is_str(ctx: *mut usize, src: str, off: usize, len: usize, k: usize) -> usize {
     let n = *(ctx + FE_CTX_FN_N);
     var i: usize = 0;
+    var fdef: usize = usize_max();
     while (i < n) {
         if (*(ctx + FE_CTX_FN_L + i) == len and str_eq_at(src, *(ctx + FE_CTX_FN_O + i), off,
             len)) {
-            // 形参表在**定义处**（FE_CTX_FN_O，函数表里记的名字偏移）之后，不是调用点之后：
-            // `off` 是调用点上那次名字出现的位置（两者文本相同、位置不同）。
-            var p = *(ctx + FE_CTX_FN_O + i) + len;
+            fdef = *(ctx + FE_CTX_FN_O + i);
+        }
+        i += 1;
+    }
+    if (fdef == usize_max()) {
+        // **前向调用**（M3-288）：定义在调用点之后 → FN 表里还没有它，
+        // 直接回到源码里找 `fn NAME(` 的定义处。
+        fdef = fe_find_fn_def(src, off, len);
+        if (fdef == usize_max()) {
+            return 0; // 找不到定义：按"不是 str"处理（调用方继续具名拒绝）
+        }
+    }
+    {
+        if (true) {
+            var p = fdef + len;
             ce_skip_ws(src, &mut p);
             if (p >= @len(src) or src[p] != 40) {
                 return 2; // 不是 `fn NAME(` 形状（不应发生）：按"不是 str"处理
@@ -7054,7 +7093,6 @@ fn fe_fn_param_is_str(ctx: *mut usize, src: str, off: usize, len: usize, k: usiz
             }
             return 2;
         }
-        i += 1;
     }
     return 0;
 }
