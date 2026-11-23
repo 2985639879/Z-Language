@@ -9315,13 +9315,18 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     sym = *ns - 1;
                 }
             }
-            let okv = if (vl == 0 or sym == usize_max()) {
-                false
+            // 等价改写（不用 if 作值）：分支里的"解引用读 + `==`"尾表达式
+            // 在 `--cc=self` 的 if-作值通道里会被读成 `= `（赋值），这里改成显式赋值。
+            var okv = false;
+            if (vl == 0 or sym == usize_max()) {
+                okv = false;
             } else if (*(ctx + FE_CTX_VKIND + sym) == FE_VK_STRLIT) {
-                true
+                okv = true;
             } else {
-                *(ctx + FE_CTX_VKIND + sym) == FE_VK_SLICE and *(ctx + FE_CTX_U8SL + sym) == 1
-            };
+                let k_vk = *(ctx + FE_CTX_VKIND + sym);
+                let k_u8 = *(ctx + FE_CTX_U8SL + sym);
+                okv = k_vk == FE_VK_SLICE and k_u8 == 1;
+            }
             // 不是简单字符串变量时，退到 `fe_str_expr`：它认识字面量、字符串变量、
             // 返回 `str` 的调用，以及 `obs_rt.zrt_str_make(p, n)`（M3-288 新增）——
             // 自举必需，`selfexpr.z` 里 15 处 `io.eprintln(obs_rt.zrt_str_make(buf, n))`。
@@ -9369,9 +9374,14 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         }
         return fe_io_write_data_fd(code, c, ctx, nlo, 1, io_efd, err);
     }
-    if ((fnl == 9 and fe_slice_is(src, fno, 9, "print_int")) or (fnl == 10 and fe_slice_is(src,
-        fno, 10, "print_uint")) or (fnl == 10 and fe_slice_is(src, fno, 10, "print_bool")) or (fnl
-        == 10 and fe_slice_is(src, fno, 10, "print_char"))) {
+    // 拆成短行局部布尔：`z fmt` 会把长 `or` 链折成 `(fnl` / `== 10 …` 两行，
+    // 而 `--cc=self` 的表达式解析在这个折行位置会提前收手、语句层随后看到 `==`。
+    // 语义完全等价，且每行都短到 fmt 不会再折在 `==` 前。
+    let io_pi = fnl == 9 and fe_slice_is(src, fno, 9, "print_int");
+    let io_pu = fnl == 10 and fe_slice_is(src, fno, 10, "print_uint");
+    let io_pb = fnl == 10 and fe_slice_is(src, fno, 10, "print_bool");
+    let io_pc = fnl == 10 and fe_slice_is(src, fno, 10, "print_char");
+    if (io_pi or io_pu or io_pb or io_pc) {
         ce_skip_ws(src, pos);
         c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
             ctl, nc, ctx);
@@ -12536,11 +12546,24 @@ fn fe_addr_of(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
 /// `q` 处是不是一个赋值运算符：`=` 或复合赋值 `<op>=`（`+ - * / %`）。
 /// 指针语句 `*P …` 只认这两种；两者都要在**认领阶段**先判一遍，否则 `*P += 1;`
 /// 会被 fe_ptr_store 原样放行给通用语句分支 —— 那里语句不以标识符开头，**零诊断**失败。
+/// **赋值运算符**（`=` / `+=` …）而非相等比较（`==`）—— M3-288 本轮：
+/// 以前这里把 `src[q] == 61` 直接当赋值，于是 `vk0 == arg` 在**语句/尾值位置**被读成
+/// `vk0 = (= arg)`，`fe_expr` 在第二个 `=` 上失败（"表达式起点 ="）。
+fn fe_is_assign_assign(src: str, q: usize) -> bool {
+    if (q >= @len(src) or src[q] != 61) {
+        return false;
+    }
+    if (q + 1 < @len(src) and src[q + 1] == 61) {
+        return false; // `==`：相等比较，不是赋值
+    }
+    return true;
+}
+
 fn fe_ptr_assign_op_at(src: str, q: usize) -> bool {
     if (q >= @len(src)) {
         return false;
     }
-    if (src[q] == 61) {
+    if (fe_is_assign_assign(src, q)) {
         return true;
     }
     if (q + 1 < @len(src) and src[q + 1] == 61) {
@@ -13818,6 +13841,29 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 c = cg_st_imm_q(code, c, mvs, 0);
                 mvslot = mvs;
                 continue; // 语句循环会看到 `match`，由 match 分支编它
+            }
+            // **`return if … ;`**（M3-288 本轮）：if 链作**返回值**。以前值解析直接用
+            // `fe_expr`，而它没有 if 作值这条通道 ⇒ `return if (…) { 1 } else { 0 };`
+            // 被吃掉一半、分派器停在 `} else {`（静默；自举的 `fe_fn_fallible` 正是这条）。
+            // 这里复用 `fe_ptr_value`（内部走唯一的 if 链发射器 `fe_if_chain`），值读回
+            // rax 之后照旧走共享收尾 `fe_emit_ret_value`（可失败函数清 edx + 登记 jmp）。
+            // 只对**标量返回**开放：str / 结构体（sret）/ 枚举变体有各自的收尾形态。
+            if (kw_at(src, *pos, "if") and *(ctx + FE_CTX_RETE) == 0 and *(ctx + FE_CTX_RET) ==
+                usize_max() and *(ctx + FE_CTX_RETS) == 0) {
+                c = fe_ptr_value(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                    nf, cs, cto, ctl, nc, depth, done, rj, nrj, data, ctx);
+                if (*err) {
+                    return c;
+                }
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 59) {
+                    *pos += 1;
+                }
+                c = fe_emit_ret_value(code, c, ctx, rj, nrj, err);
+                if (*err) {
+                    return c;
+                }
+                continue;
             }
             // **可失败 `!str` 调用的 `return … catch`**：两格目标（ptr + len）这条路径没有准备
             // ⇒ **具名拒绝**，绝不静默（M3-288 实测：以前是零诊断失败）。
@@ -19184,7 +19230,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         // 就是整个 catch 表达式的值。只在 handler 块的深度上开放（FE_CTX_TAILD），
         // 且 `let …` 不参与（`let` 后面没有 `=` 是错误，不是尾表达式）。
         if (not is_let and *(ctx + FE_CTX_TAILK) != usize_max() and *(ctx + FE_CTX_TAILD) ==
-            depth and (vl == 0 or ce_peek(src, *pos) != 61)) {
+            depth and (vl == 0 or not fe_is_assign_assign(src, *pos))) {
             *pos = gstart;
             let ctail = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
                 nf, cs, cto, ctl, nc, ctx);
@@ -19218,7 +19264,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         // 复合赋值只在"左值就是一个标量变量的一个槽"时开放：结构体/切片/枚举/数组
         // 元素/字段都不是单槽（先算旧值再写回会静默错位）→ 显式 E0901，绝不猜。
         var cop: u8 = 0;
-        if (ce_peek(src, *pos) == 61) {
+        if (fe_is_assign_assign(src, *pos)) {
             *pos += 1;
         } else if (*pos + 1 < @len(src) and src[*pos + 1] == 61 and (ce_peek(src, *pos) == 43 or
             ce_peek(src, *pos) == 45 or ce_peek(src, *pos) == 42 or ce_peek(src, *pos) == 47 or
@@ -23576,6 +23622,14 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             fe_diag("selfexpr", "error[E0901]: `@` 内建 ", src, *pos, aa - *pos,
                 " 在 --cc=self 的表达式位置没有产生式（只实现了 `@len`）：`mem.heap_alloc(n)` 的固定面等价物是 `mem.heap_alloc(n)`、`mem.heap_free(p, n)` 是 `mem.heap_free(p, n)`（都要先 `import std.mem;`）");
         } else {
+            // `=` 落在操作数位置：几乎总是 `==` 少写了一个（或赋值写进了值位置）——
+            // 这条曾经是"表达式起点 =" 的裸消息，看不出是哪种构造。
+            if (ce_peek(src, *pos) == 61) {
+                fe_diag("selfexpr", "error[E0901]: 操作数位置出现了 `=`: ", src, *pos, 2,
+                    "：--cc=self 的赋值只作为**独立语句**（`x = v;`）；这里要么是把 `==` 写成了 `=`，要么是把赋值写进了值/尾值位置，要么是 `!=`/`<=`/`>=` 被拆开了");
+                * err = true;
+                return c0;
+            }
             fe_diag("selfexpr", "error[E0901]: 表达式起点 ", src, *pos, 1,
                 " 在 --cc=self 没有产生式（只认 数字 / 字符串 / 标识符 / `@len` / `(` / `-` / `not` / `&` / `*` / `unsafe { … }` / `comptime`）");
         }
