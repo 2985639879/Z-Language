@@ -5061,3 +5061,18 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
 - **当前墙**：`fe_block` 里某处块正常收尾后、**调用方**没接住（最后三条语句是
   `c = fe_expr(…)` / `if (*err) {` / `return c;`，随后 `}` 关闭块即中止）。
 - **门禁**：**208 passed, 0 failed**。
+
+## 附 393：M3-288（2026-11-23）— **返回点表只有 64 格**（静默）；`fe_block` 继续推进
+
+- **真因（子 agent 测出来的数）**：`return` 语句要在"返回点表"里登记一个 `jmp`，而表只有
+  **64** 格，15 处 `if (*nrj >= 64) { *err = true; return c; }` **零诊断**。
+  而 `fe_block` 一个函数就有 **311 个 `return`** —— 第 65 个直接掀桌，于是 `fe_block` →
+  `fe_if_chain` → `compile_fn_core` 一路 unwound，只剩一条兜底诊断。
+- **修法**：`FE_MAX_RETS = 512`，表**移到堆上**（`mem.heap_alloc(FE_MAX_RETS * 8)`，4 KiB，
+  失败具名），帧峰值仍是 1817/3072 —— 这正是"写入调用方存储而不是继续加帧"的路线。
+  15 处全部改成**具名**拒绝（"返回点表已满（FE_MAX_RETS = 512）"）。
+- **括号形态的 if 链** `*pos += (if (c) { 4 } else { 5 });`：`fe_ptr_value` 加了一个纯前瞻，
+  认"括号里正好包一条完整 if 链"，走同一个发射器，再要求并吃掉 `)`。实测 `1415` = 参考。
+- 又清掉三处 `if` 作实参 / 复合指针写（绑局部或改下标），`fe_block` 从第 ~10 480 条语句推进到
+  更深，当前墙是一片 `let NAME = process.proc_arg(i)` 预探区域。
+- **门禁**：**208 passed, 0 failed**；parity 0 差异。

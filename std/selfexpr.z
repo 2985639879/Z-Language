@@ -551,6 +551,11 @@ fn cg_fslot(code: *mut u8, c: usize, rex: u8, op: u8, regf: u8, slot: usize) -> 
 /// r8 是"可失败结构体返回"的 sret 通道、r9 是"三个实参用满时的 sret"通道，
 /// 再往下没有空闲寄存器了。
 /// 整型实参寄存器个数（rdi/rsi/rdx/rcx）。r8/r9 是 sret 通道，不能挪作实参。
+/// **返回点表容量**（M3-288 本轮）：每个 `return` 都要在函数尾声回填一条 `jmp`，
+/// 这张表以前是 64 格的帧数组 —— `fe_block` 自己有 **311** 条 `return`，第 65 条就让
+/// 整个函数**无诊断**失败（`*err = true` 一行，没有 E09xx；用户只看到 no output）。
+/// 现在：①表放**堆**上（不吃帧槽，帧峰值不变）；②容量 512；③越界**具名**。
+const FE_MAX_RETS: usize = 512;
 const FE_MAX_REGS: usize = 4;
 /// 实参上限 = 4 个寄存器 + 4 个**栈实参**（M3-288 起的栈传参 ABI）。
 /// 槽池也用它做上限，所以两处天然一致。
@@ -5184,12 +5189,20 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         // 函数体
         var done = fe1();
         let pdone = (&mut done[0]) as *mut usize;
-        var rj = fe64();
+        // **返回点表改放堆上**（M3-288 本轮）：以前是 `fe64()` 帧数组 —— 容量 64，
+        // `fe_block` 自己就有 311 条 `return`。放堆上既不涨帧（峰值 1817/3072 不变），
+        // 也不再有"改大常量就要加帧"的纠结。
+        let rj_raw = mem.heap_alloc(FE_MAX_RETS * 8) catch |e| {
+            fe_diag("selfexpr", "error[E0901]: 返回点表（", "", 0, 0, "512 格 / 4 KiB）分配失败：堆内存不足");
+            err = true;
+            break;
+        };
+        let prj: *mut usize = rj_raw as *mut usize;
         var nrj: usize = 0;
         c = fe_block(code, c, src, &mut pos, &mut err, sym_off as *mut usize, sym_len as *mut usize,
             &mut nsym, f_off as *mut usize, f_len as *mut usize, f_start as *mut usize, f_nparams as
             *mut usize, nf, call_site as *mut usize, call_to_off as *mut usize, call_to_len as *mut usize,
-            &mut ncall, 0, pdone, (&mut rj[0]) as *mut usize, &mut nrj, data, ctx);
+            &mut ncall, 0, pdone, prj, &mut nrj, data, ctx);
         if (err) {
             // **静默点具名化（本轮新增）**：函数体发射器只置 err 不报 E09xx 时，
             // 用户看到的是 `calc: no output produced`，维护者只能靠重编译插桩定位。
@@ -5297,7 +5310,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         while (rji < nrj) {
             // 指针子表达式先绑成局部变量（`*((&mut rj[0]) as … + i)` 这种
             // "复合指针表达式 + 偏移"的读在 `--cc=self` 里没有产生式）。
-            let rjv = (&mut rj[0]) as *mut usize;
+            let rjv = prj; // 表已改放堆上（见上），这里直接就是 `*mut usize`
             let site = *(rjv + rji);
             put32le(code, site + 1, ((epi_target as i64) - ((site + 5) as i64)) as u32);
             rji += 1;
@@ -12587,6 +12600,28 @@ fn fe_ptr_value(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, depth:
     usize, done: *mut usize, rj: *mut usize, nrj: *mut usize, data: *mut u8, ctx: *mut usize) -> usize {
+    // **括号形态** `x = (if (c) { a } else { b });`（M3-288 本轮）：值位置上的 if 链
+    // 经常被写成括号表达式（`*pos += (if (is_true) { 4 } else { 5 });`）。
+    // 用 `fe_if_chain_end` **纯前瞻**确认"`( if … )` 正好括住一条完整的 if 链"，
+    // 是的话就把 `(` 跳过、按同一条 if 链通道编、最后吃掉 `)`。
+    var paren = false;
+    var q0 = *pos;
+    ce_skip_ws(src, &mut q0);
+    if (ce_peek(src, q0) == 40) {
+        var q1 = q0 + 1;
+        ce_skip_ws(src, &mut q1);
+        if (kw_at(src, q1, "if")) {
+            let qe = fe_if_chain_end(src, q1);
+            if (qe != usize_max()) {
+                var q2 = qe;
+                ce_skip_ws(src, &mut q2);
+                if (ce_peek(src, q2) == 41) {
+                    paren = true;
+                    * pos = q1;
+                }
+            }
+        }
+    }
     if (not kw_at(src, *pos, "if")) {
         return fe_expr(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
             cto, ctl, nc, ctx);
@@ -12609,6 +12644,16 @@ fn fe_ptr_value(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
     if (not cg_slot_mark(ctx, vs)) {
         *err = true;
         return c;
+    }
+    if (paren) {
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 41) {
+            fe_diag("selfexpr", "error[E0901]: `(if …` 之后必须是 `)`", src, *pos, 1,
+                "：--cc=self 的括号形 if 值只支持 `( if … )` 正好括住整条链");
+            * err = true;
+            return c;
+        }
+        * pos += 1;
     }
     return c;
 }
@@ -13278,8 +13323,10 @@ fn fe_emit_ret_value(code: *mut u8, c0: usize, ctx: *mut usize, rj: *mut usize, 
         * (code + (c + 1)) = 0xd2;
         c += 2;
     }
-    if (*nrj >= 64) {
-        *err = true; // 返回点表满：显式拒绝
+    if (*nrj >= FE_MAX_RETS) {
+        fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0, 0,
+            "：这个函数的 `return` 太多，尾声回填表装不下 —— 以前这里只置 err、**没有诊断**");
+        * err = true;
         return c;
     }
     * (rj + *nrj) = c;
@@ -13697,8 +13744,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * (code + c) = 0x74; // je 成功（值被丢弃）
                     * (code + (c + 1)) = 0;
                     c += 2;
-                    if (*nrj >= 64) {
-                        *err = true;
+                    if (*nrj >= FE_MAX_RETS) {
+                        fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0, 0,
+                            "：这个函数的 `return` 太多，尾声回填表装不下 —— 以前这里只置 err、**没有诊断**");
+                        * err = true;
                         return c;
                     }
                     * (rj + *nrj) = c;
@@ -13925,8 +13974,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * (code + (c + 1)) = 0xd2;
                     c += 2;
                 }
-                if (*nrj >= 64) {
-                    *err = true;
+                if (*nrj >= FE_MAX_RETS) {
+                    fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0, 0,
+                        "：这个函数的 `return` 太多，尾声回填表装不下 —— 以前这里只置 err、**没有诊断**");
+                    * err = true;
                     return c;
                 }
                 * (rj + *nrj) = c;
@@ -14100,8 +14151,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     put32le(code, c + 1, etag as u32);
                     c += 5;
                 }
-                if (*nrj >= 64) {
-                    *err = true;
+                if (*nrj >= FE_MAX_RETS) {
+                    fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0, 0,
+                        "：这个函数的 `return` 太多，尾声回填表装不下 —— 以前这里只置 err、**没有诊断**");
+                    * err = true;
                     return c;
                 }
                 * (rj + *nrj) = c;
@@ -14163,8 +14216,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 * (code + c) = 0x74; // je 成功出口（rel8 回填）
                 * (code + (c + 1)) = 0;
                 c += 2;
-                if (*nrj >= 64) {
-                    *err = true;
+                if (*nrj >= FE_MAX_RETS) {
+                    fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0, 0,
+                        "：这个函数的 `return` 太多，尾声回填表装不下 —— 以前这里只置 err、**没有诊断**");
+                    * err = true;
                     return c;
                 }
                 * (rj + *nrj) = c;
@@ -14173,8 +14228,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 put32le(code, c + 1, 0);
                 c += 5;
                 * (code + (jot + 1)) = ((c as i64) - ((jot + 2) as i64)) as u8;
-                if (*nrj >= 64) {
-                    *err = true;
+                if (*nrj >= FE_MAX_RETS) {
+                    fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0, 0,
+                        "：这个函数的 `return` 太多，尾声回填表装不下 —— 以前这里只置 err、**没有诊断**");
+                    * err = true;
                     return c;
                 }
                 * (rj + *nrj) = c;
@@ -14234,8 +14291,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         if (ce_peek(src, *pos) == 59) {
                             *pos += 1;
                         }
-                        if (*nrj >= 64) {
-                            *err = true;
+                        if (*nrj >= FE_MAX_RETS) {
+                            fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0,
+                                0, "：这个函数的 `return` 太多，尾声回填表装不下 —— 以前这里只置 err、**没有诊断**");
+                            * err = true;
                             return c;
                         }
                         * (rj + *nrj) = c;
@@ -14280,8 +14339,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 if (ce_peek(src, *pos) == 59) {
                     *pos += 1;
                 }
-                if (*nrj >= 64) {
-                    *err = true;
+                if (*nrj >= FE_MAX_RETS) {
+                    fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0, 0,
+                        "：这个函数的 `return` 太多，尾声回填表装不下 —— 以前这里只置 err、**没有诊断**");
+                    * err = true;
                     return c;
                 }
                 * (rj + *nrj) = c;
@@ -14402,8 +14463,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 if (ce_peek(src, *pos) == 59) {
                     *pos += 1;
                 }
-                if (*nrj >= 64) {
-                    *err = true;
+                if (*nrj >= FE_MAX_RETS) {
+                    fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0, 0,
+                        "：这个函数的 `return` 太多，尾声回填表装不下 —— 以前这里只置 err、**没有诊断**");
+                    * err = true;
                     return c;
                 }
                 * (rj + *nrj) = c;
@@ -14454,8 +14517,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     if (ce_peek(src, *pos) == 59) {
                         *pos += 1;
                     }
-                    if (*nrj >= 64) {
-                        *err = true;
+                    if (*nrj >= FE_MAX_RETS) {
+                        fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0, 0,
+                            "：这个函数的 `return` 太多，尾声回填表装不下 —— 以前这里只置 err、**没有诊断**");
+                        * err = true;
                         return c;
                     }
                     * (rj + *nrj) = c;
@@ -14990,11 +15055,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 if (kw_at(src, *pos, "true") or kw_at(src, *pos, "false")) {
                     // 布尔模式：`true` = 1，`false` = 0
                     let is_true = kw_at(src, *pos, "true");
-                    * pos += (if (is_true) {
-                            4
+                    // 实参/操作数位置的 if 链没有通道（fe_primary 缺 depth/rj），绑局部。
+                    let tplen: usize = if (is_true) {
+                        4
                     } else {
-                            5
-                    });
+                        5
+                    };
+                    * pos += tplen;
                     ce_skip_ws(src, pos);
                     if (ce_peek(src, *pos) == 61) {
                         *pos += 1;
@@ -15006,11 +15073,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     c = cg_ld_q(code, c, tslot); // mov rax,[rbp-tmp]（tag）
                     * (code + c) = 0x48;
                     * (code + (c + 1)) = 0x3d;
-                    put32le(code, c + 2, (if (is_true) {
-                            1
+                    let tptag: u32 = if (is_true) {
+                        1
                     } else {
-                            0
-                    }));
+                        0
+                    };
+                    put32le(code, c + 2, tptag);
                     c += 6;
                     jne_site = c;
                     * (code + c) = 0x0f;
@@ -15201,11 +15269,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             pk9 = fe_pw_kind(*(ctx + FE_CTX_E_PW + arm_tag));
                         }
                         let ptwo9 = pk9 == 3 or pk9 == 4 or pk9 == 5;
-                        let pslot9 = cg_slot_take(ctx, if (ptwo9) {
-                                2
+                        let pn9: usize = if (ptwo9) {
+                            2
                         } else {
-                                1
-                        });
+                            1
+                        };
+                        let pslot9 = cg_slot_take(ctx, pn9);
                         if (pslot9 == usize_max()) {
                             *err = true; // 槽预算越界（FE_MAX_SLOTS）
                             return c;
@@ -15302,7 +15371,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         *err = true;
                         return c;
                     }
-                    * ((&mut jend[0]) as *mut usize + nje) = c;
+                    jend[nje] = c; // 下标（帧数组递减布局由编译器寻址）
                     nje += 1;
                     * (code + c) = 0xe9;
                     put32le(code, c + 1, 0);
@@ -15330,7 +15399,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             }
             var ji9: usize = 0;
             while (ji9 < nje) {
-                let site = *((&mut jend[0]) as *mut usize + ji9);
+                let site = jend[ji9];
                 put32le(code, site + 1, ((c as i64) - ((site + 5) as i64)) as u32);
                 ji9 += 1;
             }
@@ -18151,8 +18220,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             * (code + c) = 0x74; // je 成功路径
                             * (code + (c + 1)) = 0;
                             c += 2;
-                            if (*nrj >= 64) {
-                                *err = true;
+                            if (*nrj >= FE_MAX_RETS) {
+                                fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）",
+                                    "", 0, 0, "：这个函数的 `return` 太多，尾声回填表装不下 —— 以前这里只置 err、**没有诊断**");
+                                * err = true;
                                 return c;
                             }
                             * (rj + *nrj) = c;
@@ -18191,8 +18262,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             * (code + c) = 0x74; // je 成功路径（rel8 回填）
                             * (code + (c + 1)) = 0;
                             c += 2;
-                            if (*nrj >= 64) {
-                                *err = true;
+                            if (*nrj >= FE_MAX_RETS) {
+                                fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）",
+                                    "", 0, 0, "：这个函数的 `return` 太多，尾声回填表装不下 —— 以前这里只置 err、**没有诊断**");
+                                * err = true;
                                 return c;
                             }
                             * (rj + *nrj) = c;
@@ -18249,8 +18322,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (code + c) = 0x31; // xor eax,eax（错误路径：没有值）
                         * (code + (c + 1)) = 0xc0;
                         c += 2;
-                        if (*nrj >= 64) {
-                            *err = true;
+                        if (*nrj >= FE_MAX_RETS) {
+                            fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0,
+                                0, "：这个函数的 `return` 太多，尾声回填表装不下 —— 以前这里只置 err、**没有诊断**");
+                            * err = true;
                             return c;
                         }
                         * (rj + *nrj) = c;
@@ -18780,8 +18855,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 * (code + c) = 0x74; // je 成功（值被丢弃，什么都不做）
                 * (code + (c + 1)) = 0;
                 c += 2;
-                if (*nrj >= 64) {
-                    *err = true;
+                if (*nrj >= FE_MAX_RETS) {
+                    fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0, 0,
+                        "：这个函数的 `return` 太多，尾声回填表装不下 —— 以前这里只置 err、**没有诊断**");
+                    * err = true;
                     return c;
                 }
                 * (rj + *nrj) = c;
@@ -19007,8 +19084,10 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * (code + c) = 0x74; // je 成功（值被丢弃）
                     * (code + (c + 1)) = 0;
                     c += 2;
-                    if (*nrj >= 64) {
-                        *err = true;
+                    if (*nrj >= FE_MAX_RETS) {
+                        fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0, 0,
+                            "：这个函数的 `return` 太多，尾声回填表装不下 —— 以前这里只置 err、**没有诊断**");
+                        * err = true;
                         return c;
                     }
                     * (rj + *nrj) = c;
@@ -23626,6 +23705,16 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             fe_diag("selfexpr", "error[E0901]: `@` 内建 ", src, *pos, aa - *pos,
                 " 在 --cc=self 的表达式位置没有产生式（只实现了 `@len`）：`mem.heap_alloc(n)` 的固定面等价物是 `mem.heap_alloc(n)`、`mem.heap_free(p, n)` 是 `mem.heap_free(p, n)`（都要先 `import std.mem;`）");
         } else {
+            // `if` 出现在**纯表达式位置**（实参 / 下标 / 二元操作数 / 括号里）：
+            // 这条通道还没接 —— `fe_if_chain` 需要 depth / done / rj / nrj / data，
+            // 而 `fe_primary` 的签名里没有它们（系统性扫尾的成本见本轮报告）。
+            // 至少**具名**：以前这里是通用的"表达式起点 i"，看不出是 if 值。
+            if (kw_at(src, *pos, "if")) {
+                fe_diag("selfexpr", "error[E0901]: `if` 链作**表达式**（实参 / 下标 / 操作数）", src, *pos, 2,
+                    "：--cc=self 的 `if` 作值只支持 语句位置、赋值右值（`let` / `=` / `+=` / 指针写 / `return` / 括号形态 `( if … )`）；这里请先 `let v = if … ;` 再用 `v`");
+                * err = true;
+                return c0;
+            }
             // `=` 落在操作数位置：几乎总是 `==` 少写了一个（或赋值写进了值位置）——
             // 这条曾经是"表达式起点 =" 的裸消息，看不出是哪种构造。
             if (ce_peek(src, *pos) == 61) {
