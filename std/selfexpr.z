@@ -5198,11 +5198,12 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             // "哪个函数的哪个位置"—— 绝不能声称"没有具名原因"。
             fe_diag("selfexpr", "error[E0901]: 函数 `", src, no, nl,
                 "` 的身体生成中止（定位用；若上面已有具名 E09xx，则以那条为原因 —— 一条都没有时才是后端自身的观察缺口，请连下面这行一起报给工具链维护者）");
-            fe_name_it("  中断处附近: ", if (pos >= 8 and pos + 24 <= @len(src)) {
-                    src[pos - 8..pos + 24]
-            } else {
-                    src[pos..]
-            });
+            // 注意：`--cc=self` 的**调用实参**位置还没有 if-作值通道（参数表里没有
+            // depth/rj，接不了那份 if 链发射器），所以这里先把窗口算进局部变量。
+            // 源码窗口暂时不打：`src[lo..hi]`（变量边界的字符串切片）在 `--cc=self`
+            // 里还没有产生式（`..` 被当成成员访问）。函数名 + 兜底诊断已经足够定位，
+            // 窗口等切片支持补齐后再加回来。
+            fe_name_it("  中断处附近: ", "(窗口暂未输出)");
             break;
         }
         ce_skip_ws(src, &mut pos);
@@ -5294,7 +5295,10 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         };
         var rji: usize = 0;
         while (rji < nrj) {
-            let site = *((&mut rj[0]) as *mut usize + rji);
+            // 指针子表达式先绑成局部变量（`*((&mut rj[0]) as … + i)` 这种
+            // "复合指针表达式 + 偏移"的读在 `--cc=self` 里没有产生式）。
+            let rjv = (&mut rj[0]) as *mut usize;
+            let site = *(rjv + rji);
             put32le(code, site + 1, ((epi_target as i64) - ((site + 5) as i64)) as u32);
             rji += 1;
         }
@@ -19299,7 +19303,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         let wstart = *pos; // 初始化式起点（判"裸大字面量绑定"用，见 FE_CTX_U64W）
         // `v += <叶子>`：右操作数只碰 rax，所以旧值可以直接 `mov rcx,rax` 留着 ——
         // 不必先写进临时槽再读回来（那就是一次"存了立刻取"的纯浪费）。
-        let cop_rleaf = cop != 0 and fe_leaf_ahead(src, so, sl, *ns, ctx, *pos);
+        // `x += if …;`：if 链**不是叶子**（它自己会用槽、会碰 rcx）→ 关掉叶子快路径。
+        let cop_rleaf = cop != 0 and not kw_at(src, *pos, "if") and fe_leaf_ahead(src, so, sl, *ns,
+            ctx, *pos);
         var ctmp: usize = usize_max();
         if (cop != 0) {
             let olds = if (is_let) {
@@ -19332,8 +19338,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 c = cg_st_q(code, c, ctmp); // → 临时槽
             }
         }
-        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
-            ctl, nc, ctx);
+        // 右值可以是 `if` / `else if` 链（`preg += if (c) { 2 } else { 1 };`）——
+        // 与指针写语句共用 `fe_ptr_value`（它内部复用唯一的 if 链发射器 fe_if_chain，
+        // 其它表达式原样走 fe_expr）。以前这里直接 fe_expr ⇒ if 链被吃掉一半，
+        // 分派器停在 `} else {`（静默；自举的 `preg += if (arrv == …) { 2 } else { 1 };`
+        // 正是这条）。
+        c = fe_ptr_value(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+            cto, ctl, nc, depth, done, rj, nrj, data, ctx);
         if (*err) {
             return c;
         }
@@ -19375,10 +19386,20 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         // 不把 p 标成 HPTR 的话，`*(p + 1) = v` 会走「帧槽地址模型」写 `p-8`（静默错值）。
         var init_w: usize = 1; // 初始化式若是指针转换，这里是元素宽度
         if (not opt_ann and cop == 0 and not init_hptr) {
-            let cw0 = fe_cast_width_in(src, wstart, *pos);
-            if (cw0 != 0) {
-                init_hptr = true;
-                init_w = cw0;
+            // **解引用读不是指针转换**（M3-288 本轮）：`let v = *(p as *mut usize + i);`
+            // 的结果是**元素值**，不是指针。以前 `fe_cast_width_in` 只要看到初始化式里
+            // 出现 `as *mut T` 就把 v 标成 FE_VK_HPTR（元素宽度 T），于是 `v += 1` 被
+            // 当成"指针复合赋值"拒绝、`v` 拿去当指针用 —— 自举的
+            // `let tyo2 = *(sym_tyo as *mut usize + pidx); var ty_p = tyo2; ty_p += 1;`
+            // 正是这条。判据：初始化式**以 `*` 开头**就是解引用读，跳过指针标注。
+            var ws0 = wstart;
+            ce_skip_ws(src, &mut ws0);
+            if (ce_peek(src, ws0) != 42) {
+                let cw0 = fe_cast_width_in(src, wstart, *pos);
+                if (cw0 != 0) {
+                    init_hptr = true;
+                    init_w = cw0;
+                }
             }
         }
         // **类型标注写着指针 → 按"堆指针 + 元素宽度"登记**（M3-288 本轮）：
@@ -21226,18 +21247,27 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             // **`*(P)` 括号形态**（M3-288）：`*(done) == 0` 里的读。
             var had_paren = false;
             var paren_end = usize_max();
+            // **`*(P …)` 的 `)` 在偏移表达式之后**（M3-288 本轮）：`*(sym_tyo as *mut usize
+            // + pidx)` 这类形状里，`(` 后面是"名字 + as/+ 而**不是**`名字 )`"。以前只在
+            // "名字紧跟 `)`"时把 `dq3` 挪到名字上，其它情况 `dq3` 停在 `(` 上 ⇒
+            // `sx_scan_ident` 扫不出名字 ⇒ 整个分支被跳过、落到下面的"不支持"拒绝
+            // （`*(P + i)` 读因此一直不生效）。现在：遇到 `(` 就先挪到名字上；
+            // 名字后不是 `)` 就记 `need_close`，由偏移解析完之后消费 `)`。
+            var need_close = false;
             if (ce_peek(src, dq3) == 40) {
                 var pq3 = dq3 + 1;
                 ce_skip_ws(src, &mut pq3);
                 let po3 = pq3;
                 let pe3 = sx_scan_ident(src, pq3);
                 if (pe3 > po3) {
+                    dq3 = po3;
                     var pr3 = pe3;
                     ce_skip_ws(src, &mut pr3);
                     if (pr3 < @len(src) and src[pr3] == 41) {
                         had_paren = true;
                         paren_end = pr3 + 1;
-                        dq3 = po3;
+                    } else {
+                        need_close = true; // `*(P …)`：`)` 在下标之后
                     }
                 }
             }
@@ -21281,24 +21311,31 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             if (*err) {
                                 return c;
                             }
-                            if (pw3 == 8) {
+                            if (*(ctx + FE_CTX_VKIND + dsym) == FE_VK_HPTR and pw3 == 8) {
                                 *(code + c) = 0x48; // shl rax,3
                                 * (code + (c + 1)) = 0xc1;
                                 * (code + (c + 2)) = 0xe0;
                                 * (code + (c + 3)) = 3;
                                 c += 4;
-                            } else if (pw3 == 4) {
+                            } else if (*(ctx + FE_CTX_VKIND + dsym) == FE_VK_HPTR and pw3 == 4) {
                                 *(code + c) = 0x48; // shl rax,2
                                 * (code + (c + 1)) = 0xc1;
                                 * (code + (c + 2)) = 0xe0;
                                 * (code + (c + 3)) = 2;
                                 c += 4;
-                            } else if (pw3 == 2) {
+                            } else if (*(ctx + FE_CTX_VKIND + dsym) == FE_VK_HPTR and pw3 == 2) {
                                 *(code + c) = 0x48; // shl rax,1
                                 * (code + (c + 1)) = 0xc1;
                                 * (code + (c + 2)) = 0xe0;
                                 * (code + (c + 3)) = 1;
                                 c += 4;
+                            } else if (*(ctx + FE_CTX_VKIND + dsym) != FE_VK_HPTR) {
+                                // **帧槽指针：降序 8 字节槽**（`base - 8*i`）。堆指针是升序的，
+                                // 两个模型绝不能混 —— 混了就是静默错值（写路径同一个判据）。
+                                *(code + c) = 0x48; // neg rax
+                                * (code + (c + 1)) = 0xf7;
+                                * (code + (c + 2)) = 0xd8;
+                                c += 3;
                             }
                             * (code + c) = 0x48; // add rax,rcx → 地址
                             * (code + (c + 1)) = 0x01;
@@ -21306,6 +21343,19 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             c += 3;
                             * pos = os3;
                             aft3 = os3;
+                            if (need_close) {
+                                var cq3 = os3;
+                                ce_skip_ws(src, &mut cq3);
+                                if (ce_peek(src, cq3) != 41) {
+                                    fe_diag("selfexpr", "error[E0901]: `*(P …` 的下标之后必须是 `)`: ",
+                                        src, cq3, 1,
+                                        " --cc=self 的指针解引用读只支持 `*P` / `*(P)` / `*(P + i)` / `*(P as *mut T + i)`（`p[i]` 请用下标形态）");
+                                    * err = true;
+                                    return c;
+                                }
+                                cq3 += 1;
+                                * pos = cq3;
+                            }
                         }
                     }
                     if (*(ctx + FE_CTX_VKIND + dsym) == FE_VK_HPTR and pw3 == 1) {

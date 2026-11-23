@@ -5008,3 +5008,23 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
   解引用读分支，但**尚未生效**（`*(sym_tyo as *mut usize + pidx)` 仍走具名拒绝）—— 说明还有
   一处前置判据没放开，已交给子 agent 继续。
 - **门禁**：**208 passed, 0 failed**。
+
+## 附 390：M3-288（2026-11-23）— `*(P + i)` **读**打通；`compile_fn_core` 身体可编译
+
+- **`*(P + i)` 读（真因是我漏了一个 `(`）**：我上一轮加的偏移读**根本没进**——括号探测只在
+  `*(P)`（名字后紧跟 `)`）时把 `dq3` 移到名字上；`*(P as T + i)` 名字后是 `as`，`had_paren`
+  保持 false、`dq3` 停在 `(`，`sx_scan_ident` 返回空，整段被跳过 ⇒ 落到具名拒绝。
+  修法：有 `(` 就前移到名字；若名字后不是 `)`，记 `need_close`，在偏移表达式之后再吃 `)`。
+- **两种指针模型各自一套地址算法**（不是第三套）：`FE_VK_HPTR`（堆）→ `shl rax,{3,2,1}` +
+  `add rax,rcx`（**升序、按宽度**）；其他（帧槽）→ `neg rax` + `add rax,rcx`（**递减 8 字节槽**）。
+  实测：`*(p as *mut usize + 0/1)` → `11022`、`*(p + 1)` → `11022`、`*(p)`/`*p` → `33033`、
+  `[*]u16` → `400`、帧指针 → `77077`，全部 = 参考。
+- **顺带修的两个相邻缺陷**：`let v = *(p as *mut T + i);` 曾被误标成 `HPTR`（`fe_cast_width_in`
+  只要initializer 里出现 `as *mut T` 就算），现在**跳过以 `*` 开头的 initializer**；
+  赋值右值（`x = if …` / `x += if …`）也走同一个 `fe_ptr_value`，并关掉 `if` 右值时的
+  叶子快路径（if 链会踩 rcx）。
+- **`compile_fn_core` 现在能编译通过了**（自举里最大的一个函数）。推进过程中按"等价改写"
+  处理了三处 `--cc=self` 尚无产生式的写法：诊断里的 `if` 作实参、表达式切片边界
+  `src[a-8..b+24]`、`*((&mut rj[0]) as *mut T + i)`。
+- **新墙（具名）**：`fe_agg_payload` 里"表达式起点 `=`"。
+- **门禁**：**208 passed, 0 failed**。
