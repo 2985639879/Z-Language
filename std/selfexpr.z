@@ -510,7 +510,11 @@ const FE_FRAME: u32 = 2048;
 const FE_MAX_SLOTS: usize = 240;
 /// 单函数机器码预算（字节）：`compile_fn_core` 的代码缓冲是 64 KiB，这里留 16 KiB 余量，
 /// 超过就显式 E0901（见 `fe_block` 逐语句的预算检查）。**不是**代码缓冲的真实尺寸。
-const FE_CODE_CAP: usize = 49152;
+/// 单个函数的机器码预算，用同一块**全程序**代码缓冲（`FE_CODE_BUF` 字节）。
+/// 自举实测：合并后的 26k 行程序远超 48 KiB —— M3-288 把缓冲提到 **8 MiB**、预算 **7.5 MiB**。
+const FE_CODE_CAP: usize = 7864320;
+/// 代码缓冲总大小（`mem.heap_alloc`/`heap_free` 的唯一来源，必须与 FE_CODE_CAP 成对改）。
+const FE_CODE_BUF: usize = 8388608;
 
 /// 槽位移：两补码的 -(8*(slot+1))
 fn cg_fdisp(slot: usize) -> u32 {
@@ -971,7 +975,7 @@ pub fn compile_flow_exit(out_path: str, src: str) -> usize {
     var pos: usize = 0;
     var err: bool = false;
     skip_struct_decls(src, &mut pos);
-    var code_raw = mem.heap_alloc(65536) catch| e | {
+    var code_raw = mem.heap_alloc(FE_CODE_BUF) catch| e | {
         return 0;
     };
     let code: *mut u8 = code_raw as *mut u8;
@@ -999,7 +1003,7 @@ pub fn compile_flow_exit(out_path: str, src: str) -> usize {
     c = cf_block(code, c, src, &mut pos, p_k, p_v, p_l, p_r, &mut n, &mut err, p_vo, p_vl, &mut nvars,
         done, 0);
     if (err or *(done) == 0) {
-        mem.heap_free(code_raw, 65536);
+        mem.heap_free(code_raw, FE_CODE_BUF);
         return 0;
     }
     // 退出序列
@@ -1013,7 +1017,7 @@ pub fn compile_flow_exit(out_path: str, src: str) -> usize {
     * (code + (c + 1)) = 0x05;
     c += 2;
     let total = selfelf.wrap_code(out_path, code, c);
-    mem.heap_free(code_raw, 65536);
+    mem.heap_free(code_raw, FE_CODE_BUF);
     return total;
 }
 
@@ -2271,7 +2275,7 @@ pub fn compile_struct_exit(out_path: str, src: str) -> usize {
     var rhs = ce_zero_usize();
     var n: usize = 0;
     var err: bool = false;
-    var code_raw = mem.heap_alloc(65536) catch |e| {
+    var code_raw = mem.heap_alloc(FE_CODE_BUF) catch |e| {
         return 0;
     };
     let code: *mut u8 = code_raw as *mut u8;
@@ -2306,11 +2310,11 @@ pub fn compile_struct_exit(out_path: str, src: str) -> usize {
     c = sx_block(code, c, src, &mut pos, pk, pv, pl, pr, &mut n, &mut err, p_vo, p_vl, p_vb,
         p_vs, &mut nv, p_fo, p_fl, p_sn, p_so, p_sl, &mut nslots, done, 0);
     if (err or *(done) == 0) {
-        mem.heap_free(code_raw, 65536);
+        mem.heap_free(code_raw, FE_CODE_BUF);
         return 0;
     }
     let total = selfelf.wrap_code(out_path, code, c);
-    mem.heap_free(code_raw, 65536);
+    mem.heap_free(code_raw, FE_CODE_BUF);
     return total;
 }
 
@@ -3740,12 +3744,12 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     var call_to_off: [*]usize = call_to_off_raw as [*]usize;
     var call_to_len: [*]usize = call_to_len_raw as [*]usize;
     var ncall: usize = 0;
-    var code_raw = mem.heap_alloc(65536) catch |e| {
+    var code_raw = mem.heap_alloc(FE_CODE_BUF) catch |e| {
         return 0;
     };
     let code: *mut u8 = code_raw as *mut u8;
     var data_raw = mem.heap_alloc(FE_DATA_CAP) catch |e| {
-        mem.heap_free(code_raw, 65536);
+        mem.heap_free(code_raw, FE_CODE_BUF);
         return 0;
     };
     let data: *mut u8 = data_raw as *mut u8;
@@ -3779,11 +3783,12 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_ETL != FE_CTX_ETO + FE_MAX_SYMS or FE_CTX_FN_W != FE_CTX_ETL + FE_MAX_SYMS or
         FE_CTX_E_PW != FE_CTX_FN_W + FE_MAX_FNS or FE_CTX_LCONT2 != FE_CTX_E_PW + FE_CTX_E_PW_N or
         FE_CTX_LBRK2 != FE_CTX_LCONT2 + FE_LDEPTH_MAX or FE_CTX_LBRKN2 != FE_CTX_LBRK2 +
-        FE_LDEPTH_MAX * FE_LBRK_STRIDE or FE_CTX_SIZE != FE_CTX_LBRKN2 + FE_LDEPTH_MAX) {
+        FE_LDEPTH_MAX * FE_LBRK_STRIDE or FE_CTX_RETA != FE_CTX_LBRKN2 + FE_LDEPTH_MAX or
+        FE_CTX_RETU != FE_CTX_RETA + 1 or FE_CTX_SIZE != FE_CTX_RETU + 1) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
             "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
-        mem.heap_free(code_raw, 65536);
+        mem.heap_free(code_raw, FE_CODE_BUF);
         return 0;
     }
     // 数据段/重定位区 vs 每张定宽表/池：逐段断言"数据区起点 >= 该表右端"，任何重叠都干净失败。
@@ -3814,11 +3819,12 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_MAX_SYMS or FE_CTX_FN_W != FE_CTX_ETL + FE_MAX_SYMS or FE_CTX_E_PW != FE_CTX_FN_W +
         FE_MAX_FNS or FE_CTX_LCONT2 != FE_CTX_E_PW + FE_CTX_E_PW_N or FE_CTX_LBRK2 != FE_CTX_LCONT2
         + FE_LDEPTH_MAX or FE_CTX_LBRKN2 != FE_CTX_LBRK2 + FE_LDEPTH_MAX * FE_LBRK_STRIDE or
-        FE_CTX_SIZE != FE_CTX_LBRKN2 + FE_LDEPTH_MAX) {
+        FE_CTX_RETA != FE_CTX_LBRKN2 + FE_LDEPTH_MAX or FE_CTX_RETU != FE_CTX_RETA + 1 or
+        FE_CTX_SIZE != FE_CTX_RETU + 1) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：数据段/重定位区必须整体落在定宽表区之后）",
             "：这是**后端自身的缺陷**（插表/抬上限时漏了同步常量），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
-        mem.heap_free(code_raw, 65536);
+        mem.heap_free(code_raw, FE_CODE_BUF);
         return 0;
     }
     var sc_err = false;
@@ -3833,7 +3839,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     fe_ctx_scan_consts(ctx, src, &mut kscan_pos, &mut sc_err);
     if (sc_err) {
         mem.heap_free(data_raw, 8192);
-        mem.heap_free(code_raw, 65536);
+        mem.heap_free(code_raw, FE_CODE_BUF);
         return 0;
     }
     * (ctx + FE_CTX_SLOT) = 0;
@@ -3850,7 +3856,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         fe_diag("selfexpr", "error[E0901]: PE（`.exe`）入口要求 `fn main() -> i32`", src, 0, 0,
             "：Windows 的进程退出码来自 `main` 的返回值（PE 尾巴是 `mov ecx,eax` + `ExitProcess`），而本程序的 `main` 没有整型返回值（`-> !void` / `-> void`）—— 请改成 `fn main() -> i32 { …; return 0; }`；ELF 路径没有这个限制");
         mem.heap_free(data_raw, 8192);
-        mem.heap_free(code_raw, 65536);
+        mem.heap_free(code_raw, FE_CODE_BUF);
         return 0;
     }
     * (ctx + FE_CTX_MAIN) = 0;
@@ -3903,7 +3909,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         let entry_msg = fe_io_push(data, ctx, "z: uncaught error\n", 0, 18, &mut entry_msg_err);
         if (entry_msg_err or fe_patch_full(ctx)) {
             mem.heap_free(data_raw, 8192);
-            mem.heap_free(code_raw, 65536);
+            mem.heap_free(code_raw, FE_CODE_BUF);
             return 0;
         }
         * (code + c) = 0xb8; // mov eax,1（SYS_write）
@@ -4479,6 +4485,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         * (ctx + FE_CTX_TAILD) = usize_max();
         * (ctx + FE_CTX_PSRET) = usize_max();
         * (ctx + FE_CTX_PSREG) = 1;
+        // 定长数组返回长度（`-> [N]T`）与"是不是 [N]u8"也是每函数重置的（见 FE_CTX_RETA）
+        * (ctx + FE_CTX_RETA) = usize_max();
+        * (ctx + FE_CTX_RETU) = 0;
         // `-> str` 的"待用字符串值目标槽"也是每函数重置的（登记/取走都在同一个函数内配对）
         * (ctx + FE_CTX_SPEND) = usize_max();
         // `defer` 的登记表也是每函数重置的（函数体顶层 `defer <stmt>;`，见 FE_CTX_DEFER）
@@ -4500,6 +4509,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             * (ctx + FE_CTX_SW + uw) = 0;
             uw += 1;
         }
+        var arr_end8: usize = 0;
+        var arr_u8: bool = false;
+        var arr_eo8: usize = 0;
         if (kw_at(src, pos, "->") or ce_peek(src, pos) == 45) {
             if (ce_peek(src, pos) == 45) {
                 pos += 1;
@@ -4552,6 +4564,44 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                     }
                 }
                 pos = pva;
+            } else if (ce_peek(src, pos) == 91 and pos + 1 < @len(src) and src[pos + 1] == 42) {
+                // **`-> [*]T`（many-item 指针）**：值是**一个地址**，与 `-> *mut T` 是同一种
+                // 标量 → 走普通 rax 通道，不需要 sret（`fe_ctx_zero() -> [*]usize` 就是这种）。
+                pos += 2;
+                if (ce_peek(src, pos) == 93) {
+                    pos += 1;
+                }
+                ce_skip_ws(src, &mut pos);
+                let ea8c = sx_scan_ident(src, pos);
+                if (ea8c == pos) {
+                    fe_diag("selfexpr", "error[E0901]: 返回类型 `-> [*]` 缺少元素类型：", src, pos, 6,
+                        " --cc=self 的 `[*]T` 指针返回要写出元素类型（`[*]usize` / `[*]u8` …），否则无法确定指针步长");
+                    err = true;
+                    break;
+                }
+                pos = ea8c;
+            } else if (ce_peek(src, pos) == 91 and fe_arr_type_at(src, pos, &mut arr_end8, &mut arr_u8,
+                &mut arr_eo8) != usize_max()) {
+                // 元素是**结构体**：每元素占 ST_NF 格，与"每元素一格"的数组返回拷贝不是
+                // 同一种步长 → 具名拒绝（否则调用方会按 1 格/元素去接）。
+                if (fe_ctx_find_struct(ctx, src, arr_eo8, arr_end8 - arr_eo8) != usize_max()) {
+                    fe_diag("selfexpr", "error[E0901]: 返回类型 `-> [", src, pos + 1, arr_end8 - pos
+                        - 1,
+                        "`：--cc=self 的定长数组返回只支持**标量元素**（每元素占一格）；结构体元素每格 ST_NF 个槽，返回拷贝要另一套步长，本切片显式不做；请改返回标量/单个结构体/`str`，或把数组写进出参");
+                    err = true;
+                    break;
+                }
+                // **`-> [N]T` 定长数组返回**（M3-288）：值走 sret 通道 —— 调用方准备 N 格、
+                // 指针按结构体返回那一套寄存器约定（rdx / r9 / 可失败时 r8），序言把它溢出到
+                // FE_CTX_SRET，`return` 出口把元素写到 `[ptr - 8*k]`。
+                // 长度是静态的，所以 ctx 里只需要一个数字（FE_CTX_RETA）。
+                * (ctx + FE_CTX_RETA) = fe_arr_type_at(src, pos, &mut arr_end8, &mut arr_u8, &mut arr_eo8);
+                * (ctx + FE_CTX_RETU) = if (arr_u8) {
+                    1
+                } else {
+                    0
+                };
+                pos = arr_end8;
             } else {
                 let rto2 = pos;
                 // `-> []T`（切片）/ `-> [N]T`（定长数组）：值放不进单个寄存器通道，而且
@@ -4561,8 +4611,25 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 // expression` 上，用户看不出是返回类型的问题。现在点名拒绝。
                 // （`-> str` 已支持：字符串是**字节**视图、步长恒为 1，所以没有这个问题。）
                 if (ce_peek(src, rto2) == 91) {
-                    fe_diag("selfexpr", "error[E0901]: 函数的返回类型是切片/定长数组（`-> [", src, rto2 + 1, 0,
-                        "…`）：--cc=self 的返回值通道只有 rax（以及 `-> str` 的 rdx = len），而切片/数组值要 ptr+len+**元素步长**三样东西一起交给调用方，本切片没有这条 ABI；请改成返回标量/枚举/结构体/`str`，或把结果写进出参");
+                    // 细分一：`[N]T` 形状**认**，但 N 超过了单函数帧槽预算 → 说清是预算。
+                    var dp8 = rto2 + 1;
+                    var dn8: usize = 0;
+                    var dh8 = false;
+                    while (dp8 < @len(src) and src[dp8] >= 48 and src[dp8] <= 57) {
+                        dn8 = (dn8 * 10) + ((src[dp8] - 48) as usize);
+                        dp8 += 1;
+                        dh8 = true;
+                    }
+                    if (dh8 and dp8 < @len(src) and src[dp8] == 93) {
+                        fe_diag("selfexpr", "error[E0901]: 返回类型 `-> [", src, rto2 + 1, dp8 -
+                            rto2 - 1,
+                            "`：元素个数超过**单函数帧槽预算** FE_MAX_SLOTS（=240 格）—— 定长数组的本地表示是每元素一格（`[N]u8` 是每 8 个元素一格），装不进帧就发不出拷贝；把数组改小，或改用出参/`mem.heap_alloc` 堆缓冲（本切片的 sret 目标空间就在调用方的帧里）");
+                        err = true;
+                        break;
+                    }
+                    // 细分二：形状本身不支持。逐条点名原因，不再用一句"切片/定长数组"糊过去。
+                    fe_diag("selfexpr", "error[E0901]: 返回类型 `-> [", src, rto2, 0,
+                        "…`：--cc=self 对**定长数组返回**只支持 `-> [N]T`，其中 N 是十进制字面量、T 是 **8 字节标量**（usize/i64/i32/u64/i64…）。下面三类显式不做：`-> []T`（切片值要 ptr+len+**元素步长**三样，没有这条 ABI）、`-> [N]u8`（`[N]u8` 是**字节紧凑**布局，8 个元素挤一格、步长 1，与数组返回的 8 字节槽拷贝不一致）、结构体元素数组（每元素占 ST_NF 个槽）。请改返回标量/枚举/结构体/`str`，或把缓冲区写进出参");
                     err = true;
                     break;
                 }
@@ -5058,7 +5125,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         //   第 4 个实参寄存器是 rcx（FE_MAX_ARGS = 4），rcx 同样不在 sret 通道里；第 5 个
         //   及以后在 `fe_primary` 的实参循环与本节开头的 preg 上限处**显式拒绝**，
         //   所以不需要 r10/r11。错误 tag 通道（edx）与 r8/r9 双通道都未受影响。
-        if (*(ctx + FE_CTX_RET) != usize_max()) {
+        // 结构体返回（FE_CTX_RET = struct 池下标）与**定长数组返回**（FE_CTX_RETA = N）
+        // 共用同一条 sret 通道：两者都要把调用方给的指针溢出到一个帧槽。
+        if (*(ctx + FE_CTX_RET) != usize_max() or *(ctx + FE_CTX_RETA) != usize_max()) {
             let ss = cg_slot_take(ctx, 1);
             if (ss == usize_max()) {
                 err = true; // 槽预算越界（FE_MAX_SLOTS）
@@ -5234,7 +5303,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             fe_name_it("error[E0901]: 函数体代码生成失败（见上面的 E09xx；若上面一条都没有，就是后端静默点）",
                 "：这条是**兜底**，不是原因本身 —— 原因在上面第一条 `error[E09xx]` 里。**一条都没有**时才是后端自身的静默点（某个发射器只置 err 不报 E09xx），请把这段源码报给工具链维护者");
         }
-        mem.heap_free(code_raw, 65536);
+        mem.heap_free(code_raw, FE_CODE_BUF);
         return 0;
     }
     // 3) 回填调用：入口 → main，以及每个 call 点
@@ -5251,7 +5320,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         fi += 1;
     }
     if (not mfound) {
-        mem.heap_free(code_raw, 65536);
+        mem.heap_free(code_raw, FE_CODE_BUF);
         return 0;
     }
     put32le(code, entry_call + 1, ((mt as i64) - ((entry_call + 5) as i64)) as u32);
@@ -5278,7 +5347,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             fi += 1;
         }
         if (tgt == usize_max()) {
-            mem.heap_free(code_raw, 65536);
+            mem.heap_free(code_raw, FE_CODE_BUF);
             return 0;
         }
         // 结构体返回（sret）的调用点必须有调用方提供的目标空间（`lea rdx/r8`）。
@@ -5292,14 +5361,14 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 fe_diag("selfexpr", "error[E0901]: 语句形态的前向调用 `", src, to, tl,
                     "` —— 它在被调方声明之前就出现了，而回填阶段发现被调方返回**结构体**（需要调用方提供 sret 目标空间）：请把被调方声明提前到调用之前");
             }
-            mem.heap_free(code_raw, 65536);
+            mem.heap_free(code_raw, FE_CODE_BUF);
             return 0;
         }
         if (csm == 2 and *(ctx + FE_CTX_FN_F + fi) != 0) {
             // 语句形态的前向调用，但被调方其实是**可失败**的：错误 tag 会被丢掉 = 算得不一样
             fe_diag("selfexpr", "error[E0901]: 语句形态的前向调用 `", src, to, tl,
                 "` —— 它在被调方声明之前就出现了，而回填阶段发现被调方是**可失败**函数（`Set!T` / `!T`）：请写成 `try f();` / `f() catch |e| { … };`，或把被调方的声明提前到调用之前");
-            mem.heap_free(code_raw, 65536);
+            mem.heap_free(code_raw, FE_CODE_BUF);
             return 0;
         }
         put32le(code, site + 1, ((tgt as i64) - ((site + 5) as i64)) as u32);
@@ -5325,7 +5394,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             if (fiv < nf) {
                 target = *(f_start as *mut usize + fiv);
             } else {
-                mem.heap_free(code_raw, 65536);
+                mem.heap_free(code_raw, FE_CODE_BUF);
                 return 0; // 登记时已校验过下标，走到这里说明内部不一致
             }
         }
@@ -5350,7 +5419,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         total = selfelf.wrap_code(out_path, code, code_len + dlen);
     }
     mem.heap_free(data_raw, 8192);
-    mem.heap_free(code_raw, 65536);
+    mem.heap_free(code_raw, FE_CODE_BUF);
     return total;
 }
 
@@ -5974,7 +6043,19 @@ const FE_LBRK_STRIDE: usize = 32;
 const FE_CTX_LCONT2: usize = 71294;
 const FE_CTX_LBRK2: usize = 71303;
 const FE_CTX_LBRKN2: usize = 71591;
-const FE_CTX_SIZE: usize = 71600;
+/// **当前函数的定长数组返回长度**（`-> [N]T`；usize_max = 不是数组返回）。
+/// 数组返回走**和结构体返回同一条 sret 通道**（调用方准备空间、指针寄存器按同一套
+/// rdx/r9/r8 判据、序言溢出到 FE_CTX_SRET），区别只有两处：
+///   * 没有"字段表"——长度 N 是静态的，所以这里只要一个数字；
+///   * 元素写的是 `[ptr - 8*k]`（元素 0 在 ptr，与本地数组的**降序**槽布局一致）。
+/// 追加在 ctx 尾部（不动既有编号，避免再算一遍 70 多个 FE_CTX_*）。
+const FE_CTX_RETA: usize = 71600;
+/// 当前函数的定长数组返回是不是 **`[N]u8`（字节紧凑）**：1 = 是。
+/// `[N]u8` 的本地表示是"8 个元素挤一格、步长 1、字节向上"（见 `[N]u8` 下标读的注释），
+/// 与 8 字节槽数组（步长 8、元素 0 在最高地址）**布局不同**，所以返回拷贝要按字节做。
+/// 目标空间的"原点"两种情况都等于 `rbp-8*(VBASE+1)`，只是推进方向相反。
+const FE_CTX_RETU: usize = 71601;
+const FE_CTX_SIZE: usize = 71602;
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
 const FE_MAX_DEFERS: usize = 64;
 /// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
@@ -7023,6 +7104,95 @@ fn fe_find_fn_def(src: str, off: usize, len: usize) -> usize {
         q += 1;
     }
     return usize_max();
+}
+
+/// `q` 处是不是 `[N]T`（定长数组类型，元素是 **8 字节标量**）？
+/// 是 → 返回 N，并把"类型之后"的位置写进 `*end`；否则返回 usize_max()（**不动** `*end`）。
+/// **纯前瞻**：不动 pos、不报诊断、不碰 ctx —— 三处调用（返回类型、`return` 的元素表、
+/// 调用点判据）共用同一份判据，不会各自认一半。
+/// 只接受 8 字节标量元素：`u8` 是**字节紧凑**布局（8 个元素挤一格、步长 1）、结构体元素
+/// 每格 ST_NF 个槽、`str`/切片是两格值 —— 这三种都没有数组返回的 sret 拷贝通道，
+/// 由调用点**具名拒绝**（这里只回答"不是我能处理的定长数组类型"）。
+fn fe_arr_type_at(src: str, q: usize, end: *mut usize, isu8: *mut bool, eoff: *mut usize) -> usize {
+    if (q >= @len(src) or src[q] != 91) {
+        return usize_max();
+    }
+    var p = q + 1;
+    var n: usize = 0;
+    var has: bool = false;
+    while (p < @len(src) and src[p] >= 48 and src[p] <= 57) {
+        n = (n * 10) + ((src[p] - 48) as usize);
+        p += 1;
+        has = true;
+    }
+    if (not has or p >= @len(src) or src[p] != 93) {
+        return usize_max();
+    }
+    p += 1;
+    while (p < @len(src) and (src[p] == 32 or src[p] == 9)) {
+        p += 1;
+    }
+    let eo = p;
+    let ea = sx_scan_ident(src, p);
+    if (ea == eo) {
+        return usize_max();
+    }
+    if (fe_ident_is(src, eo, ea - eo, "str")) {
+        return usize_max();
+    }
+    * isu8 = fe_ident_is(src, eo, ea - eo, "u8");
+    * eoff = eo;
+    if (n == 0) {
+        return usize_max();
+    }
+    // 判据是**槽数**不是元素个数：`[N]u8` 是字节紧凑（每 8 个元素一格）。
+    let need = if (*isu8) {
+        (n + 7) / 8
+    } else {
+        n
+    };
+    if (need > FE_MAX_SLOTS) {
+        return usize_max();
+    }
+    * end = ea;
+    return n;
+}
+
+/// 被调方是不是**定长数组返回**（`-> [N]T`）：返回 N；否则 usize_max()。
+/// 为什么不查函数表：数组返回不登记在 FN_* 里（FN_R 是 struct 池下标），而自举里被调方
+/// 常常定义在**调用点之后**（`compile_prog_exit` 调 `ce_zero_usize`）→ 扫源码定义。
+fn fe_fn_ret_array(src: str, off: usize, len: usize, isu8: *mut bool) -> usize {
+    let d = fe_find_fn_def(src, off, len);
+    if (d == usize_max()) {
+        return usize_max();
+    }
+    var p = d + len;
+    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    p = fe_skip_pair(src, p, 40, 41);
+    if (p == usize_max()) {
+        return usize_max();
+    }
+    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    if (p + 1 >= @len(src) or src[p] != 45 or src[p + 1] != 62) {
+        return usize_max();
+    }
+    p += 2;
+    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    // 可失败数组返回（`Set![N]T` / `![N]T`）不支持：失败时调用方的目标空间里是半截数据。
+    // 这里直接回答"不是"（由 callee 端的签名处**具名拒绝**说明原因），调用点就不会
+    // 当作可绑定的数组值处理。
+    if (p < @len(src) and src[p] == 33) {
+        return usize_max();
+    }
+    var e: usize = 0;
+    var eo: usize = 0;
+    return fe_arr_type_at(src, p, &mut e, isu8, &mut eo);
 }
 
 fn fe_fn_param_is_str(ctx: *mut usize, src: str, off: usize, len: usize, k: usize) -> usize {
@@ -13805,6 +13975,128 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 c += 5;
                 continue;
             }
+            // **定长数组返回**（`return [N]T{…};` / `return <同长度数组变量>;`，M3-288）
+            //   与结构体返回**同一条** sret 通道：调用方准备 N 格，指针由序言溢出到
+            //   FE_CTX_SRET，这里取回后把元素写到 `[ptr - 8*k]` —— 元素 0 在 ptr，
+            //   与本地数组的**降序**槽布局（`[rbp-8*(base+k+1)]`）完全一致，所以拷贝
+            //   保持顺序、不需要反转。
+            //   元素表达式可能是字面量，也可能是算术/常量引用，因此逐元素走 `fe_expr`
+            //   （rax = 元素值），**每次存之前重新装 rdx** —— fe_expr 里的调用会清掉 rdx。
+            let retn = *(ctx + FE_CTX_RETA);
+            if (retn != usize_max()) {
+                let srstn = *(ctx + FE_CTX_SRET);
+                if (srstn == usize_max()) {
+                    *err = true; // 不应发生：数组返回的序言必定分配了 sret 槽
+                    return c;
+                }
+                var qn = *pos;
+                ce_skip_ws(src, &mut qn);
+                var writ9 = false;
+                // (a) 元素表 `[N]T{ e0, e1, … }`
+                if (ce_peek(src, qn) == 91) {
+                    while (qn < @len(src) and src[qn] != 93) {
+                        qn += 1;
+                    }
+                    if (qn < @len(src)) {
+                        qn += 1;
+                    }
+                    while (qn < @len(src) and (src[qn] == 32 or src[qn] == 9 or is_line_end(src[
+                        qn]))) {
+                        qn += 1;
+                    }
+                    let en9 = sx_scan_ident(src, qn);
+                    qn = en9;
+                    while (qn < @len(src) and (src[qn] == 32 or src[qn] == 9 or is_line_end(src[
+                        qn]))) {
+                        qn += 1;
+                    }
+                    if (qn < @len(src) and src[qn] == 123) {
+                        qn += 1;
+                        let by9 = *(ctx + FE_CTX_RETU) != 0;
+                        var kn: usize = 0;
+                        while (kn < retn) {
+                            c = fe_expr(code, c, src, &mut qn, err, so, sl, ns, f_off, f_len,
+                                f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                            if (*err) {
+                                return c;
+                            }
+                            c = cg_ld_rdx(code, c, srstn); // rdx = 目标原点（元素 0）
+                            if (by9) {
+                                c = cg_mem32(code, c, 0, 0x88, 0, 2, kn as u32); // mov [rdx+k],al
+                            } else {
+                                c = cg_mem32(code, c, 0x48, 0x89, 0, 2, (4294967296 - (kn * 8))
+                                    as u32); // mov [rdx-8*k],rax
+                            }
+                            kn += 1;
+                            ce_skip_ws(src, &mut qn);
+                            if (ce_peek(src, qn) == 44) {
+                                qn += 1;
+                            }
+                        }
+                        ce_skip_ws(src, &mut qn);
+                        if (ce_peek(src, qn) == 125) {
+                            qn += 1;
+                        }
+                        writ9 = true;
+                    }
+                }
+                // (b) 整段拷一个同长度的本地数组变量
+                if (not writ9 and sc_tk_start(src, qn)) {
+                    let ro9 = qn;
+                    let ra9 = sx_scan_ident(src, qn);
+                    let rsy9 = fe_sym_find(so, sl, *ns, src, ro9, ra9 - ro9);
+                    if (rsy9 != usize_max() and *(ctx + FE_CTX_ARR + rsy9) == retn) {
+                        let rb9 = *(ctx + FE_CTX_VBASE + rsy9);
+                        var kk9: usize = 0;
+                        if (*(ctx + FE_CTX_RETU) != 0) {
+                            // `[N]u8`：源字节原点 = rbp-8*(VBASE+1)（字节向上），逐字节拷
+                            c = cg_lea_rax(code, c, rb9); // lea rax,[rbp-8*(VBASE+1)]
+                            c = cg_ld_rdx(code, c, srstn); // rdx = 目标字节原点
+                            while (kk9 < retn) {
+                                c = cg_mem32(code, c, 0, 0x8a, 1, 0, kk9 as u32); // mov cl,[rax+k]
+                                c = cg_mem32(code, c, 0, 0x88, 1, 2, kk9 as u32); // mov [rdx+k],cl
+                                kk9 += 1;
+                            }
+                        } else {
+                            c = cg_ld_rdx(code, c, srstn);
+                            while (kk9 < retn) {
+                                c = cg_ld_q(code, c, rb9 + kk9); // rax = 本地元素 k
+                                c = cg_mem32(code, c, 0x48, 0x89, 0, 2, (4294967296 - (kk9 * 8))
+                                    as u32);
+                                kk9 += 1;
+                            }
+                        }
+                        qn = ra9;
+                        writ9 = true;
+                    }
+                }
+                if (not writ9) {
+                    fe_diag("selfexpr", "error[E0901]: `-> [", src, *pos, 12,
+                        "…` 函数的 `return`：--cc=self 的定长数组返回只支持两种形态 —— `return [N]T{ 元素… };`（元素个数必须等于 N）与 `return <同长度的本地数组变量>;`；其它表达式（调用结果 / 切片 / 结构体数组）请先绑到本地数组再返回，或改返回标量");
+                    * err = true;
+                    return c;
+                }
+                if (*(ctx + FE_CTX_FALL) != 0) {
+                    *(code + c) = 0x31; // xor edx,edx（成功：错误 tag = 0）
+                    * (code + (c + 1)) = 0xd2;
+                    c += 2;
+                }
+                * pos = qn;
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 59) {
+                    *pos += 1;
+                }
+                if (*nrj >= 64) {
+                    *err = true;
+                    return c;
+                }
+                * (rj + *nrj) = c;
+                * nrj += 1;
+                * (code + c) = 0xe9; // jmp 统一尾声
+                put32le(code, c + 1, 0);
+                c += 5;
+                continue;
+            }
             // 结构体返回：`return <结构体变量>;` → 拷到 sret 指针
             //   * 不可失败函数：sret 指针由调用方放在 rdx（既有约定，不动）。
             //   * 可失败函数（`Set!struct`）：rdx 是错误 tag 通道，指针改走 r8，
@@ -16936,6 +17228,66 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (code + (c + 2)) = 0xc0;
                         c += 3;
                         c = cg_st_q(code, c, be3 + 1); // mov [rbp-payload 槽],rax
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) == 59) {
+                            *pos += 1;
+                        }
+                        continue;
+                    }
+                    // **被调方返回定长数组**（`-> [N]T`，M3-288）：在调用方分配 N 格，
+                    // 把元素 0 的地址（原点）登记进 FE_CTX_PSRET —— 与结构体 sret **完全
+                    // 同一套纪律**：`fe_primary` 在求值完全部实参、`call` 之前紧贴地
+                    // `lea rdx,[…]`（实参里的嵌套调用因此覆盖不到指针）。
+                    // 被调方可能在**本调用点之后**定义（自举里到处都是），所以用源码扫描
+                    // （fe_fn_ret_array）而不是函数表。
+                    var fnarr_u8: bool = false;
+                    let fnarr3 = if (plain3) {
+                        fe_fn_ret_array(src, callee_o, callee_l, &mut fnarr_u8)
+                    } else {
+                        usize_max()
+                    };
+                    if (plain3 and fnarr3 != usize_max()) {
+                        // `[N]u8` 是**字节紧凑**：要 ceil(N/8) 格，VBASE 指向**最后一格**
+                        // （字节原点 = rbp-8*(VBASE+1)，字节向上长）；其余元素 8 字节一格的
+                        // 数组要 N 格、VBASE = 第 0 格（元素 k 在 rbp-8*(VBASE+k+1)，向下长）。
+                        let nslot3 = if (fnarr_u8) {
+                            (fnarr3 + 7) / 8
+                        } else {
+                            fnarr3
+                        };
+                        let ab3a = cg_slot_take(ctx, nslot3);
+                        if (ab3a == usize_max() or fe_sym_full(*ns)) {
+                            *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
+                            return c;
+                        }
+                        let vb3a = if (fnarr_u8) {
+                            ab3a + nslot3 - 1
+                        } else {
+                            ab3a
+                        };
+                        let ai3 = *ns;
+                        * (so + ai3) = vo3;
+                        * (sl + ai3) = vl3;
+                        * (ctx + FE_CTX_VKIND + ai3) = usize_max(); // 标量元素
+                        * (ctx + FE_CTX_VBASE + ai3) = vb3a;
+                        * (ctx + FE_CTX_ARR + ai3) = fnarr3;
+                        * (ctx + FE_CTX_U8SL + ai3) = if (fnarr_u8) {
+                            1
+                        } else {
+                            0
+                        };
+                        * (ctx + FE_CTX_ELEM + ai3) = 0;
+                        * (ctx + FE_CTX_U64W + ai3) = 0;
+                        * (ctx + FE_CTX_SW + ai3) = 0;
+                        * ns += 1;
+                        * (ctx + FE_CTX_PSRET) = vb3a;
+                        * (ctx + FE_CTX_PSREG) = 1;
+                        * pos = co;
+                        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                            f_np, nf, cs, cto, ctl, nc, ctx);
+                        if (*err) {
+                            return c;
+                        }
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
                             *pos += 1;
@@ -21345,6 +21697,17 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // 否则 callee 会照着 rdx/r8 里的垃圾地址写结构体（旧版是段错误/静默错值）。
             if (psret == usize_max() and fe_fn_ret_struct1(ctx, src, cno, cnl) != 0) {
                 *err = true;
+                return c0;
+            }
+            // 定长数组返回走**同一条** sret 通道，所以同样必须有调用方提供的目标空间；
+            // 表达式位置（`f()[0]`、`g(f())`、直接当语句）没有 → 具名拒绝，绝不
+            // 让 callee 照着 rdx 里的垃圾地址写 N 个元素。
+            var pguard_u8: bool = false;
+            if (psret == usize_max() and fe_fn_ret_array(src, cno, cnl, &mut pguard_u8) !=
+                usize_max()) {
+                fe_diag("selfexpr", "error[E0901]: 返回定长数组的函数的调用 ", src, cno, cnl,
+                    " 出现在**拿不到目标空间**的位置（表达式内部 / 实参 / 直接当语句）：--cc=self 的 `-> [N]T` 用 sret 通道（调用方准备 N 格、callee 把元素写进去），只有 `let/var NAME = f();` 这一种形态会准备空间；请先绑定到变量再使用");
+                * err = true;
                 return c0;
             }
             // 被调方是**本函数里的变量**（不是顶层函数，也不是 `fn (…)` 形参）⇒ 具名拒绝。

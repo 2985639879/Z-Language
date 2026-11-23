@@ -5290,7 +5290,9 @@ fn main() -> !void {
     io.newline();
 }
 ZEOF
-    srs_refuse sliceret "$SRS/sliceret.z" "切片/定长数组"
+    # 契约变更（M3-288 第 30 轮）：`-> [N]T` **已支持**（sret 通道），所以"切片/定长数组"
+    # 那条笼统诊断拆成了三种精确拒绝；`-> []T`（切片）仍然具名拒绝（要 ptr+len+元素步长）。
+    srs_refuse sliceret "$SRS/sliceret.z" "返回类型"
     # (f) 拒绝项：返回 `str` 的调用作**实参**（没有两格目标槽）—— 参考实现能编（退出码 4）。
     cat > "$SRS/asarg.z" <<'ZEOF'
 module main;
