@@ -11472,6 +11472,52 @@ else
     bad "deref-read precedence gate: backend missing"
 fi
 
+
+# 126) **自举阶段二（部分）**：用**我们自己构建出的后端**（stage-2 引导二进制）去编一个
+#      含模块常量的程序，必须产出可运行二进制且输出与参考一致。
+#      M3-288 第 61 轮：常量路径曾因"三次数组按值返回 + 取地址"崩溃（rc=139）；
+#      改用堆上临时区后可用。**这是 workaround**，根因（该形状的 codegen）仍在追。
+if [ -x "$TMP/zself" ]; then
+    S2="$TMP/stage2"
+    rm -rf "$S2"; mkdir -p "$S2"
+    cat > "$S2/c.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+const C0: usize = 7;
+
+fn main() -> i32 {
+    io.print_int(C0 as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    s2_bad=0; s2_msg=""
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self selfhost/calc.z -o "$S2/boot.bin" >"$S2/b1.log" 2>&1 \
+        && chmod +x "$S2/boot.bin" 2>/dev/null \
+        && "$S2/boot.bin" "$S2/prog.bin" "@$S2/c.z" >"$S2/b2.log" 2>&1 \
+        && chmod +x "$S2/prog.bin" 2>/dev/null; then
+        if ./zig-out/bin/z build "$S2/c.z" -o "$S2/ref.bin" >/dev/null 2>&1; then
+            chmod +x "$S2/ref.bin" 2>/dev/null
+            "$S2/ref.bin" >"$S2/ref.out" 2>&1
+            "$S2/prog.bin" >"$S2/prog.out" 2>&1
+            cmp -s "$S2/ref.out" "$S2/prog.out" || { s2_bad=1; s2_msg="ref=[$(cat "$S2/ref.out")] stage2=[$(cat "$S2/prog.out")]"; }
+        else
+            s2_bad=1; s2_msg="reference build failed"
+        fi
+    else
+        s2_bad=1; s2_msg="stage-2 failed: $(grep -m1 'selfexpr: error' "$S2/b2.log" | cut -c1-120)"
+    fi
+    if [ "$s2_bad" = "0" ]; then
+        ok "stage 2: a bootstrap binary built by our own backend compiles a program with a module const and matches the reference"
+    else
+        bad "stage 2 (const program)" "$s2_msg"
+    fi
+else
+    bad "stage 2 gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

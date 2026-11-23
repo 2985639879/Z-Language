@@ -5247,9 +5247,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 "` 的身体生成中止（定位用；若上面已有具名 E09xx，则以那条为原因 —— 一条都没有时才是后端自身的观察缺口，请连下面这行一起报给工具链维护者）");
             // 注意：`--cc=self` 的**调用实参**位置还没有 if-作值通道（参数表里没有
             // depth/rj，接不了那份 if 链发射器），所以这里先把窗口算进局部变量。
-            // 源码窗口暂时不打：`src[lo..hi]`（变量边界的字符串切片）在 `--cc=self`
-            // 里还没有产生式（`..` 被当成成员访问）。函数名 + 兜底诊断已经足够定位，
-            // 窗口等切片支持补齐后再加回来。
+            // 源码窗口仍打不出来：`src` 是 `str` **形参**，而 `--cc=self` 还不支持
+            // `str` 形参的部分切片（待补的 `str[lo..hi]` 缺口）。函数名 + 兜底诊断 + 下面
+            // 逐步具名化的静默点已经足够定位。
             fe_name_it("  中断处附近: ", "(窗口暂未输出)");
             break;
         }
@@ -26028,6 +26028,7 @@ const CT_RES_K: usize = 0;
 const CT_RES_V: usize = 1;
 const CT_RES_A: usize = 2;
 const CT_RES_L: usize = 3;
+const CT_RES_SIZE: usize = 4;
 
 // 解释器状态 st
 const CT_ST_STEP: usize = 0; // 已走步数
@@ -28227,12 +28228,37 @@ fn ct_reset(st: *mut usize) -> void {
 /// 顶层 `const` 参考点：在**代码生成之前**把每个 `const` 求值并登记进 ctx 常量表。
 /// 常量的可见性 = 源码顺序在前的常量（与参考实现的 const_scalars 策略一致）。
 fn fe_ctx_scan_consts(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool) -> void {
-    var stb = ct_st_zero();
-    let stp = (&mut stb[0]) as *mut usize;
-    var envb = ct_e_zero();
-    let envp = (&mut envb[0]) as *mut usize;
-    var resb = ct_r_zero();
-    let resp = (&mut resb[0]) as *mut usize;
+    // TEST: 三块 comptime scratch 改放**堆**（不再用"返回数组 → 局部 → 取首地址"这套形态）。
+    var st_raw = mem.heap_alloc(CT_ST_SIZE * 8) catch| e | {
+        *err = true;
+        return;
+    };
+    let stp: *mut usize = st_raw as *mut usize;
+    var env_raw = mem.heap_alloc(CT_E_SIZE * 8) catch |e| {
+        *err = true;
+        return;
+    };
+    let envp: *mut usize = env_raw as *mut usize;
+    var res_raw = mem.heap_alloc(CT_RES_SIZE * 8) catch |e| {
+        *err = true;
+        return;
+    };
+    let resp: *mut usize = res_raw as *mut usize;
+    var zz: usize = 0;
+    while (zz < CT_ST_SIZE) {
+        *(stp + zz) = 0;
+        zz += 1;
+    }
+    zz = 0;
+    while (zz < CT_E_SIZE) {
+        *(envp + zz) = 0;
+        zz += 1;
+    }
+    zz = 0;
+    while (zz < CT_RES_SIZE) {
+        *(resp + zz) = 0;
+        zz += 1;
+    }
     * pos = 0;
     while (*pos < @len(src) and not *err) {
         fe_skip_trivia(src, pos);
