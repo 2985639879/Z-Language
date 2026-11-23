@@ -9576,6 +9576,54 @@ fn fe_str_lea(code: *mut u8, c0: usize, ctx: *mut usize, ds: usize, err: *mut bo
     return c;
 }
 
+/// 实参位置上的**字符串物化表达式**（M3-288 本轮）：`obs_rt.zrt_str_make(p, n)` /
+/// `process.proc_arg(i)`，以及**返回 `str` 的用户函数调用**（`fe_std_sort_fn_name(i)`）。
+/// 它们都不是"普通表达式"：`fe_expr` 会把 `obs_rt.x(...)` 当**方法调用**解析，而接收者是
+/// **模块名**（不是局部符号）⇒ 撞上"方法调用接收者"拒绝；返回 str 的调用则拿不到两格目标槽。
+/// 判据只看形状：`<模块名>.<内置名>`（模块名不是本函数局部符号），或 `<已知函数>(`（返回 str）。
+fn fe_str_expr_probe(ctx: *mut usize, src: str, so: *mut usize, sl: *mut usize, ns: usize, p:
+    usize) -> bool {
+    let o = p;
+    let e = sx_scan_ident(src, p);
+    let ln = e - o;
+    if (ln == 0) {
+        return false;
+    }
+    let isloc = fe_sym_find(so, sl, ns, src, o, ln) != usize_max();
+    if (not isloc) {
+        var rf = e;
+        ce_skip_ws(src, &mut rf);
+        // 注意 `fe_fn_ret_str1` 的"不是 str"哨兵是 **0**（就是 `FN_S` 槽的初值），
+        // 不是 `usize_max()` —— 写成 `!= usize_max()` 会把**每个**已登记函数都当成
+        // 返回 str（实测：`cg_fdisp(off)` 被当成 str 实参，接着 fe_str_expr 报
+        // "只认三种字符串值"，整条链在 `cg_fslot` 断掉）。
+        if (rf < @len(src) and src[rf] == 40 and fe_fn_ret_str1(ctx, src, o, ln) != 0) {
+            return true;
+        }
+    }
+    if (isloc) {
+        return false; // 局部符号（`p.x` 之类）→ 不是模块名
+    }
+    var q = e;
+    ce_skip_ws(src, &mut q);
+    if (q >= @len(src) or src[q] != 46) {
+        return false;
+    }
+    q += 1;
+    ce_skip_ws(src, &mut q);
+    let mo = q;
+    let me = sx_scan_ident(src, q);
+    if (ln == 6 and fe_slice_is(src, o, 6, "obs_rt") and me - mo == 12 and fe_slice_is(src, mo,
+        12, "zrt_str_make")) {
+        return true;
+    }
+    if (ln == 7 and fe_slice_is(src, o, 7, "process") and me - mo == 8 and fe_slice_is(src, mo,
+        8, "proc_arg")) {
+        return true;
+    }
+    return false;
+}
+
 /// 求值一个**字符串值表达式**，物化到两格帧槽（ptr 槽 + len 槽）。
 /// 返回值 = 基槽号；usize_max() = 形态不支持（已置 `*err` 并点名）。新的代码游标写进 `*cend`。
 ///
@@ -21405,6 +21453,60 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     }
                 }
             }
+            // **`*((&mut arr[0]) as *mut T + i)` 读**（M3-288）：括号里的**指针表达式**。
+            // 帧数组是递减布局 ⇒ 地址 = base − 8*i（与写路径的帧模型一致）；
+            // 这里只接"最后一个顶层 `+` 之后是下标"的形态，其余保持具名拒绝。
+            if (not had_paren and ce_peek(src, dq3) == 40) {
+                var pq5 = dq3 + 1;
+                ce_skip_ws(src, &mut pq5);
+                c = fe_expr(code, c, src, &mut pq5, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                    nf, cs, cto, ctl, nc, ctx); // 指针表达式 → rax
+                if (*err) {
+                    return c;
+                }
+                ce_skip_ws(src, &mut pq5);
+                if (ce_peek(src, pq5) == 43) {
+                    *(code + c) = 0x48; // mov rcx,rax（基址）
+                    * (code + (c + 1)) = 0x89;
+                    * (code + (c + 2)) = 0xc1;
+                    c += 3;
+                    pq5 += 1;
+                    ce_skip_ws(src, &mut pq5);
+                    c = fe_expr(code, c, src, &mut pq5, err, so, sl, ns, f_off, f_len, f_start,
+                        f_np, nf, cs, cto, ctl, nc, ctx); // 下标 → rax
+                    if (*err) {
+                        return c;
+                    }
+                    * (code + c) = 0x48; // neg rax
+                    * (code + (c + 1)) = 0xf7;
+                    * (code + (c + 2)) = 0xd8;
+                    c += 3;
+                    * (code + c) = 0x48; // shl rax,3（8 字节槽）
+                    * (code + (c + 1)) = 0xc1;
+                    * (code + (c + 2)) = 0xe0;
+                    * (code + (c + 3)) = 3;
+                    c += 4;
+                    * (code + c) = 0x48; // add rax,rcx
+                    * (code + (c + 1)) = 0x01;
+                    * (code + (c + 2)) = 0xc8;
+                    c += 3;
+                }
+                ce_skip_ws(src, &mut pq5);
+                if (ce_peek(src, pq5) == 41) {
+                    pq5 += 1;
+                } else {
+                    fe_diag("selfexpr", "error[E0901]: `*(", src, dq3, 1,
+                        "…)` 的括号未闭合（表达式位置的括号指针读）");
+                    * err = true;
+                    return c;
+                }
+                * pos = pq5;
+                * (code + c) = 0x48; // mov rax,[rax]（8 字节槽读）
+                * (code + (c + 1)) = 0x8b;
+                * (code + (c + 2)) = 0x00;
+                c += 3;
+                return c;
+            }
             let do3 = dq3;
             let de3 = sx_scan_ident(src, dq3);
             if (de3 > do3) {
@@ -22683,6 +22785,40 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         nparg += 1;
                         continue;
                     }
+                }
+                // **字符串物化表达式作 str 实参**（M3-288 本轮）：
+                // `fe_pb_push(pb, k, obs_rt.zrt_str_make(rb, rlen), 0, rlen)`、
+                // `fe_ident_is(src, off, len, fe_std_sort_fn_name(i))`。
+                // 语义与"str 变量实参"完全同构 —— 先物化到两格，再把 ptr、len 装进两个实参槽。
+                if (fe_str_expr_probe(ctx, src, so, sl, *ns, *pos)) {
+                    if (nargs > FE_MAX_ARGS - 2) {
+                        fe_diag("selfexpr", "error[E0901]: `", src, cno, cnl,
+                            "` 的 `str` 实参（`obs_rt.zrt_str_make` / `process.proc_arg` / 返回 `str` 的调用）落在第 4 个整型实参寄存器之后 —— 它要 ptr+len **两个**连续寄存器，而 --cc=self 只有 rdi/rsi/rdx/rcx 四个（两寄存器实参只能放在前三个形参位置）");
+                        * err = true;
+                        return c;
+                    }
+                    var sce8: usize = 0;
+                    let psb8 = fe_str_expr(code, c, &mut sce8, src, pos, err, so, sl, ns, f_off,
+                        f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                    if (*err) {
+                        return c;
+                    }
+                    c = sce8;
+                    c = cg_ld_rax(code, c, psb8); // ptr → 实参槽 k
+                    c = cg_st_rax(code, c, abase + nargs);
+                    c = cg_ld_q(code, c, psb8 + 1); // len → 实参槽 k+1
+                    c = cg_st_q(code, c, abase + nargs + 1);
+                    if (not cg_slot_mark(ctx, psb8)) {
+                        *err = true;
+                        return c;
+                    }
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) == 44) {
+                        *pos += 1;
+                    }
+                    nargs += 2;
+                    nparg += 1;
+                    continue;
                 }
                 // 内联枚举值实参 `.variant(载荷)`：载荷求值结果留在 eax，随即打包成 64 位字
                 // （高 32 = tag、低 32 = payload）放进实参寄存器 reg[nargs]。
@@ -24636,12 +24772,12 @@ fn fe_check_std_sort(text: str) -> bool {
                 "` 不在 --cc=self 的 std.sort 固定面里（只承认 insertion_sort / heap_sort / sift_down / sort_i32 / is_sorted）");
             return false;
         }
-        if (*((&mut seen[0]) as *mut usize + fi2) != 0) {
+        if (seen[fi2] != 0) {
             fe_diag("std.sort", "error[E0901]: std/sort.z 里 `", text, no2, nl2,
                 "` 声明了两次 ——  --cc=self 不支持重载/重复声明");
             return false;
         }
-        * ((&mut seen[0]) as *mut usize + fi2) = 1;
+        seen[fi2] = 1;
         nfn += 1;
         // 函数体：跳过配对的 `{ … }`（字符串/注释走 ce_skip_noise_at，`"}"` 骗不到配对）
         while (p < @len(text) and text[p] != 123) {
@@ -24679,7 +24815,7 @@ fn fe_check_std_sort(text: str) -> bool {
     // 固定面终审：5 个函数一个不少、常量恰好 1 个
     var k: usize = 0;
     while (k < FE_STD_SORT_FNS) {
-        if (*((&mut seen[0]) as *mut usize + k) == 0) {
+        if (seen[k] == 0) {
             fe_diag("std.sort", "error[E0901]: std/sort.z 缺少固定面里的函数 `", fe_std_sort_fn_name(k),
                 0, @len(fe_std_sort_fn_name(k)),
                 "` —— --cc=self 的 std.sort 固定面是「这 5 个函数 + INSERTION_THRESHOLD」（缺了就说明参考实现变了，必须先重新验证后端）");
@@ -24754,11 +24890,11 @@ fn fe_pb_push_dq(buf: *mut u8, tot0: usize, text: str, name: str) -> usize {
         if (at_bound) {
             var dq: usize = 0;
             while (dq < 2) {
-                let other: str = if (dq == 0) {
-                    "selfelf"
-                } else {
-                    "selfpe"
-                };
+                // 分支尾是字符串字面量：if-作值通道还没接这个形态，改成显式赋值。
+                var other: str = "selfpe";
+                if (dq == 0) {
+                    other = "selfelf";
+                }
                 dq += 1;
                 let ol = @len(other);
                 if (i + ol + 1 <= @len(text) and text[i + ol] == 46 and fe_slice_is(text, i, ol,
@@ -24958,8 +25094,8 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 // 限定符只登记**模块段**（`sort`）：源码里写的是 `sort.sort_i32(…)`，
                 // 不是 `std.sort.sort_i32(…)`。本地模块 import 登记整名，这里只截掉 `std.`。
                 if (imn < FE_MAX_IMPORTS) {
-                    *((&mut imoff[0]) as *mut usize + imn) = narea_len;
-                    * ((&mut imlen[0]) as *mut usize + imn) = nlen - 4;
+                    imoff[imn] = narea_len;
+                    imlen[imn] = nlen - 4;
                     narea_len = fe_pb_push(narea, narea_len, src, no + 4, nlen - 4);
                     imn += 1;
                 }
@@ -25005,7 +25141,8 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                     mem.heap_free(buf_raw, FE_MAX_SRC);
                     return "";
                 }
-                tot = fe_pb_push_dq(buf, tot, stext, src[no + 4..no + nlen]);
+                let nm5 = src[no + 4..no + nlen]; // 切片先绑（实参位置还没有切片通道）
+                tot = fe_pb_push_dq(buf, tot, stext, nm5);
                 * (buf + tot) = 10;
                 tot += 1;
                 mem.heap_free(spb_raw, FE_MAX_PATH);
@@ -25044,8 +25181,8 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
             // `std.selfpe`（PE 包装）都要**真的合并源码**并按限定符调用。
             if (std_sort == 0 and nlen > 9 and fe_slice_is(src, no, 9, "std.selfe")) {
                 if (imn < FE_MAX_IMPORTS) {
-                    *((&mut imoff[0]) as *mut usize + imn) = narea_len;
-                    * ((&mut imlen[0]) as *mut usize + imn) = nlen - 4;
+                    imoff[imn] = narea_len;
+                    imlen[imn] = nlen - 4;
                     narea_len = fe_pb_push(narea, narea_len, src, no + 4, nlen - 4);
                     imn += 1;
                 }
@@ -25057,7 +25194,8 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 };
                 let spb_p: *mut u8 = spb_raw as *mut u8;
                 var splen: usize = 0;
-                if (not fe_resolve_std_module(input_path, src[no + 4..no + nlen], spb_p, &mut splen)) {
+                let nm6 = src[no + 4..no + nlen];
+                if (not fe_resolve_std_module(input_path, nm6, spb_p, &mut splen)) {
                     *ok = false;
                     mem.heap_free(spb_raw, FE_MAX_PATH);
                     mem.heap_free(narea_raw, FE_MAX_MSG);
@@ -25083,7 +25221,8 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                     mem.heap_free(buf_raw, FE_MAX_SRC);
                     return "";
                 }
-                tot = fe_pb_push_dq(buf, tot, stext, src[no + 4..no + nlen]);
+                let nm5 = src[no + 4..no + nlen]; // 切片先绑（实参位置还没有切片通道）
+                tot = fe_pb_push_dq(buf, tot, stext, nm5);
                 * (buf + tot) = 10;
                 tot += 1;
                 mem.heap_free(spb_raw, FE_MAX_PATH);
@@ -25109,8 +25248,8 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                         continue;
                     }
                     if (imn < FE_MAX_IMPORTS) {
-                        *((&mut imoff[0]) as *mut usize + imn) = narea_len;
-                        * ((&mut imlen[0]) as *mut usize + imn) = @len(dep);
+                        imoff[imn] = narea_len;
+                        imlen[imn] = @len(dep);
                         narea_len = fe_pb_push(narea, narea_len, dep, 0, @len(dep));
                         imn += 1;
                     }
@@ -25229,8 +25368,8 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
             continue;
         }
         if (imn < FE_MAX_IMPORTS) {
-            *((&mut imoff[0]) as *mut usize + imn) = narea_len;
-            * ((&mut imlen[0]) as *mut usize + imn) = nlen;
+            imoff[imn] = narea_len;
+            imlen[imn] = nlen;
             narea_len = fe_pb_push(narea, narea_len, src, no, nlen);
             imn += 1;
         }
@@ -25331,8 +25470,8 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
         var hit = false;
         var hi: usize = 0;
         while (hi < imn) {
-            if (*((&mut imlen[0]) as *mut usize + hi) == idl and fe_cross_eq(names, *((&mut imoff
-                [0]) as *mut usize + hi), src, ido, idl)) {
+            if (imlen[hi] == idl and fe_cross_eq(names, *((&mut imoff[0]) as *mut usize + hi),
+                src, ido, idl)) {
                 hit = true;
             }
             hi += 1;
@@ -25626,12 +25765,11 @@ fn fe_desugar_methods(src: str, ok: *mut bool) -> str {
     // 2) 重名检查：方法 vs 方法、方法 vs 顶层自由函数
     var k: usize = 0;
     while (k < nm) {
-        let ko = *((&mut mno[0]) as *mut usize + k);
-        let kl = *((&mut mnl[0]) as *mut usize + k);
+        let ko = mno[k];
+        let kl = mnl[k];
         var j: usize = 0;
         while (j < k) {
-            if (*((&mut mnl[0]) as *mut usize + j) == kl and str_eq_at(src, *((&mut mno[0]) as *mut usize
-                + j), ko, kl)) {
+            if (mnl[j] == kl and str_eq_at(src, *((&mut mno[0]) as *mut usize + j), ko, kl)) {
                 fe_diag("selfexpr", "error[E0901]: 结构体方法 `", src, ko, kl,
                     "` 在不止一个结构体里同名：--cc=self 把方法搬成顶层函数、方法调用按**名字**解析函数表，重名会让某个调用静默接到错的那一个；请给其中一个改名");
                 * ok = false;

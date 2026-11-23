@@ -5321,7 +5321,21 @@ fn main() -> i32 {
     return h(f());
 }
 ZEOF
-    srs_refuse asarg "$SRS/asarg.z" "拿不到两格目标槽"
+    # 契约变更（M3-288 第 49 轮）：`str` 返回的调用**可以**作实参了 —— 实参循环新增
+    # 分支，经 `fe_str_expr` 物化到两格再把 ptr/len 装进两个连续实参槽。改成正向比对。
+    if ./zig-out/bin/z build "$SRS/asarg.z" -o "$SRS/asarg.ref" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$SRS/asarg.z" -o "$SRS/asarg.self" >"$SRS/asarg.log" 2>&1; then
+        chmod +x "$SRS/asarg.ref" "$SRS/asarg.self" 2>/dev/null
+        "$SRS/asarg.ref" >"$SRS/asarg.ro" 2>&1; a_rr=$?
+        "$SRS/asarg.self" >"$SRS/asarg.so" 2>&1; a_sr=$?
+        if [ "$a_rr" != "$a_sr" ] || ! cmp -s "$SRS/asarg.ro" "$SRS/asarg.so"; then
+            bad "str-return as argument" "ref=[$(cat "$SRS/asarg.ro")]/$a_rr self=[$(cat "$SRS/asarg.so")]/$a_sr"
+        else
+            ok "a str-returning call is accepted as an argument and matches the reference"
+        fi
+    else
+        bad "str-return as argument" "build failed: $(tail -1 "$SRS/asarg.log")"
+    fi
     # (g) 拒绝项：`fn main() -> str`（入口桩只把 eax 当退出码）—— 参考实现能编（退出码 0）。
     cat > "$SRS/mainret.z" <<'ZEOF'
 module main;
