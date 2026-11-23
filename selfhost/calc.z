@@ -20,7 +20,10 @@ fn main() -> i32 {
     // 路径同时交给后端：跨文件 `import` 要靠它向上找 `z.pkg`（参考实现的解析规则）。
     var src_path = "";
     if (@len(src) > 1 and src[0] == 64) {
-        src_path = src[1..];
+        // `--cc=self` 的赋值通道不接部分切片（两格 ptr+len 只走 `let` 路径）：
+        // 先 `let` 绑定再整对拷（`w = v;` 已支持两格拷贝）。
+        let sp_tmp = src[1..];
+        src_path = sp_tmp;
         // 用 `let` 形态而不是"赋值 + catch"：`--cc=self` 的两格结果通道只接
         // `let NAME = <可失败调用> catch …`（赋值形态是**具名拒绝**，不静默）。
         // 语义完全等价：先绑定再赋给 `src`。

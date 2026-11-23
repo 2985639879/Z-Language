@@ -4643,3 +4643,24 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
 - **当前状态（实测）**：`--cc=self selfhost/calc.z` 已越过导入、`io.eprintln`、数据段容量三关，
   现在停在编译后端自身时的一次**零诊断失败**（只有 `calc: no output produced`）。
   这是下一轮要抓的静默点（用"给每个裸 `*err` 插唯一标记"的办法，子 agent 之前用过）。
+
+## 附 369：M3-288（2026-11-23）— 自举的零诊断点已具名；真正拦路石是 **>4 实参 ABI**
+
+- **具名化（实测复现 → 修复 → 复验）**：
+  * `std/selfexpr.z:21752`（字符串值下标只认单个标量下标的失败分支）与 `21924`（定长数组同类）
+    以前是**裸 `*err = true`** → 现在有 `fe_diag`，并给出可操作替代
+    （`let tmp = s[a..]; w = tmp;`）。
+  * `compile_fn_core` 末尾加了**兜底**：`err` 为真而上面一条诊断都没有时，至少说明
+    "函数体代码生成失败"，不再只剩 `calc: no output produced`。
+  * 独立复现器：`p = src[1..];`（**赋值形态**的部分切片）10 行 → 现在给出具名 E0901。
+- **`selfhost/calc.z` 三行等价改写**：`src_path = src[1..]` → `let sp_tmp = src[1..]; src_path = sp_tmp;`
+  （赋值通道不接部分切片，`let` 通道接；`w = v;` 整对拷已支持）。语义已验证一致。
+- **`FE_MAX_SRC` 64 KiB → 4 MiB**：后端源码实测 **1,182,128 字节**，旧上限差 18 倍。
+- **关键发现（纠正我上一轮的判断）**：`import std.selfexpr` **并不合并任何源码** ——
+  合并循环把它当固定面模块直接 `continue` 了。所以那 26k 行从未进入代码生成器，
+  失败全部发生在 `calc.z` 的 `main` 里。
+- **路线图（全部实测）**：合并 std.selfexpr（65 行实验补丁已验证）→ comptime 常量算术（9 处）
+  → **>4 整型实参 ABI（127 / 339 个函数，最坏 23 个参数）** ← 真正的拦路石
+  → `FE_CODE_CAP`。详见 `docs/self-hosting.md`。
+
+**实测**：`tests/selfhost/run.sh` **205 passed, 0 failed**。

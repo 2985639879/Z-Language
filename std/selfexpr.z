@@ -5195,6 +5195,12 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         if (not err and not found_main) {
             fe_diag("selfexpr", "error[E0901]: 没有 `main` 函数", src, 0, 0,
                 "：--cc=self 产出的永远是**自包含可执行文件**（入口桩 `call main`），不编译「库」或没有入口的模块；请把要运行的部分写进 `fn main() -> !void`，库代码用 `import` 合并进有 main 的程序");
+        } else if (err) {
+            // **兜底具名（M3-288 自查）**：`err` 由某个函数体发射器置起、却没有留下具名诊断时，
+            // 这里以前**什么都不打** —— 用户只看到 `calc: no output produced`。现在兜住：
+            // 只要走到这条 `return 0` 且 `err` 为真、上面又没有诊断，就至少说清"是哪个阶段"。
+            fe_name_it("error[E0901]: 函数体代码生成失败（见上面的 E09xx；若上面一条都没有，就是后端静默点）",
+                "：这条是**兜底**，不是原因本身 —— 原因在上面第一条 `error[E09xx]` 里。**一条都没有**时才是后端自身的静默点（某个发射器只置 err 不报 E09xx），请把这段源码报给工具链维护者");
         }
         @free(code_raw, 65536);
         return 0;
@@ -21749,7 +21755,14 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             }
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) != 93) {
-                *err = true;
+                // **静默点（M3-288 自查）**：这个分支是"字符串值按字节取下标"，只认单个
+                // 标量下标。`s[a..]` / `s[..b]` / `s[a..b]` 是**部分切片**，走的是
+                // `fe_block` 的 `let` 专用路径；在**赋值语句**（`w = s[1..];`）里没人接住，
+                // 表达式解析器读完 `1` 看到 `.` 就在这里干净失败 —— 以前**零诊断**，
+                // 用户只看到 `calc: no output produced`。
+                fe_diag("selfexpr", "error[E0901]: 字符串值下标 `", src, no, nl,
+                    "…`：`]` 前必须是**单个标量下标表达式**。这里出现的 `.` 通常来自部分切片 `s[a..]`/`s[..b]`/`s[a..b]` —— 它在 `let NAME = s[a..];` 里支持，但在**赋值语句**（`w = s[1..];`）里还没有接两格（ptr+len）通道；请改成 `let tmp = s[a..]; w = tmp;`（`w = tmp;` 的整对拷已支持）");
+                * err = true;
                 return cbs;
             }
             * pos += 1;
@@ -21922,7 +21935,11 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             }
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) != 93) {
-                *err = true;
+                // **静默点（M3-288 自查）**：与上面字符串值下标同族 —— 定长数组的
+                // `a[i]` 只认单个标量下标；`a[a..b]` 这类部分切片在赋值/表达式位置没人接住。
+                fe_diag("selfexpr", "error[E0901]: 定长数组下标 `", src, no, nl,
+                    "…`：`]` 前必须是**单个标量下标表达式**（部分切片 `a[i..j]` 只支持 `let NAME = a[..];` 的整数组切片与 str/[]u8 切片，定长数组的部分切片按元素宽度缩放还没做）");
+                * err = true;
                 return c2;
             }
             * pos += 1;
@@ -22232,7 +22249,9 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
 /// `refused-unnamed` 保持 0。于是本常量按物理容量的 1/2 取值。
 const FE_MAX_IMPORTS: usize = 8;
 /// 合并后的源码上限（字节）：主文件 + 所有被导入模块必须装得下。
-const FE_MAX_SRC: usize = 65536;
+/// 合并后源码缓冲区上限。自举实测：`std/selfexpr.z` **1,182,128 字节**（1.13 MiB），
+/// 旧的 64 KiB 差 18 倍 —— M3-288 提到 **4 MiB**（留出合并 std/* 的余量）。
+const FE_MAX_SRC: usize = 4194304;
 /// 路径缓冲上限（项目目录 + 依赖相对路径 + `/src/<name>.z`）。
 const FE_MAX_PATH: usize = 4096;
 /// 单条诊断消息 / 模块名缓冲上限。
