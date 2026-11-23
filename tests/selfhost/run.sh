@@ -11424,6 +11424,54 @@ else
     bad "self-hosting stage 1: backend missing"
 fi
 
+
+# 125) **解引用读的优先级**：`*p + 1` 必须是 `(*p) + 1`，不是 `*(p + 1)`。
+#      M3-288 第 56 轮实测：本后端曾把后者当前者，于是 `p[0]=9; p[1]=70; (*p + 1)`
+#      打 70（参考 10）—— **静默错值**，影响任何 `*p + k` / `*p as T` 的用户程序。
+if [ -x "$TMP/zself" ]; then
+    DP="$TMP/derefprec"
+    rm -rf "$DP"; mkdir -p "$DP"
+    cat > "$DP/a1.z" <<'ZEOF'
+#![unsafe]
+
+module main;
+
+import std.io;
+import std.mem;
+
+fn main() -> i32 {
+    let raw = mem.heap_alloc(64) catch |e| {
+        return 1;
+    };
+    let p: [*]usize = raw as [*]usize;
+    *(p + 0) = 9;
+    *(p + 1) = 70;
+    io.print_int((*p + 1) as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    dp_bad=0; dp_msg=""
+    if ./zig-out/bin/z build "$DP/a1.z" -o "$DP/ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$DP/a1.z" -o "$DP/self.bin" >"$DP/self.log" 2>&1; then
+        chmod +x "$DP/ref.bin" "$DP/self.bin" 2>/dev/null
+        "$DP/ref.bin" >"$DP/ref.out" 2>&1; dp_rr=$?
+        "$DP/self.bin" >"$DP/self.out" 2>&1; dp_sr=$?
+        if [ "$dp_rr" != "$dp_sr" ] || ! cmp -s "$DP/ref.out" "$DP/self.out"; then
+            dp_bad=1; dp_msg="ref=[$(cat "$DP/ref.out")]/$dp_rr self=[$(cat "$DP/self.out")]/$dp_sr"
+        fi
+    else
+        dp_bad=1; dp_msg="build failed: $(tail -1 "$DP/self.log")"
+    fi
+    if [ "$dp_bad" = "0" ]; then
+        ok "deref-read precedence: `*p + 1` is (*p)+1, not *(p+1) - matches the reference (this was a silent wrong value)"
+    else
+        bad "deref-read precedence" "$dp_msg"
+    fi
+else
+    bad "deref-read precedence gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
