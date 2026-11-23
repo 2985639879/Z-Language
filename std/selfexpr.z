@@ -10458,6 +10458,42 @@ fn fe_text_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
 }
 
 /// `src[p]` 是 `open` 时返回**配对 `close` 之后**的位置（字符串/注释整段跳过）；不配对 → usize_max()。
+/// `open` 处是 `{`（或别的开括号）：该块的**最后一条语句**是不是 `break;` / `continue;`？
+/// 这类收尾**不写结果、也不再往下走**（把控制流带去循环出口/下一轮），所以在
+/// `let NAME = CALL(…) catch |e| { break; }` 里是合法的 handler 收尾：成功路径已经把
+/// 被调方的值写进结果槽，错误路径根本走不到"读结果"的地方（参考实现同样接受，
+/// 实测 `z build` 输出与本节语义一致）。
+/// **纯前瞻**：只读源码，不动 pos、不报诊断、不碰 ctx。
+fn fe_blk_diverges(src: str, open: usize) -> bool {
+    let e = fe_skip_pair(src, open, 123, 125);
+    if (e == usize_max()) {
+        return false; // 括号不配对：交给调用方原有的拒绝路径
+    }
+    var p = e - 2; // 配对的 `}` 在 `e - 1`；从它**前面**一个字节开始往回走
+    var guard: usize = 0;
+    while (p > open and guard < 8192) {
+        guard += 1;
+        let ch = src[p];
+        if (ch == 32 or ch == 9 or ch == 10 or ch == 13 or ch == 59) {
+            p -= 1;
+            continue;
+        }
+        break;
+    }
+    if (p <= open or p >= e) {
+        return false;
+    }
+    var q = p;
+    while (q > open and fe_is_ident_byte(src[q - 1])) {
+        q -= 1;
+    }
+    let wl = p - q + 1;
+    if (fe_slice_is(src, q, wl, "break") or fe_slice_is(src, q, wl, "continue")) {
+        return true;
+    }
+    return false;
+}
+
 fn fe_skip_pair(src: str, p0: usize, open: u8, close: u8) -> usize {
     var p = p0;
     if (p >= @len(src) or src[p] != open) {
@@ -12806,6 +12842,24 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         return c;
     }
     cq = pa2;
+    // **`*(p as *mut T + i) = v;`（M3-288）**：指针子表达式里的 `as` 转换。
+    // 转换前后都是同一个指针、宽度不变（`pwd` 仍由变量自己的 `ELEM` 决定），
+    // 所以这里**只跳过标注文本**：从 `as` 一直跳到 `+` / `)` / `,` / `;` / `=` 之前。
+    {
+        var asc3 = cq;
+        ce_skip_ws(src, &mut asc3);
+        if (kw_at(src, asc3, "as")) {
+            asc3 += 2;
+            while (asc3 < @len(src) and src[asc3] != 43 and src[asc3] != 41 and src[asc3] != 44
+                and src[asc3] != 59 and src[asc3] != 61) {
+                asc3 += 1;
+            }
+            while (asc3 > cq and (src[asc3 - 1] == 32 or src[asc3 - 1] == 9)) {
+                asc3 -= 1;
+            }
+            cq = asc3;
+        }
+    }
     let psym2 = fe_sym_find(so, sl, *ns, src, po2, pl2);
     if (psym2 == usize_max()) {
         fe_diag("selfexpr", "error[E0901]: `*(", src, po2, pl2,
@@ -12837,6 +12891,29 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
                 return c3;
             }
             c3 = cg_st_rax(code, c3, bslot3 + 1);
+            // **链式 `+ off`（M3-288）**：`*(ctx + A + i) = v` 也是"基址 + 偏移和"。
+            // 每个后续 `+ <expr>` 累加进同一个下标槽（后端自己大量用三下标形态）。
+            while (not *err) {
+                var q4 = q3;
+                ce_skip_ws(src, &mut q4);
+                if (ce_peek(src, q4) != 43 or (q4 + 1 < @len(src) and src[q4 + 1] == 61)) {
+                    break;
+                }
+                q4 += 1;
+                ce_skip_ws(src, &mut q4);
+                c3 = fe_expr(code, c3, src, &mut q4, err, so, sl, ns, f_off, f_len, f_start,
+                    f_np, nf, cs, cto, ctl, nc, ctx); // 下一项 → rax
+                if (*err) {
+                    return c3;
+                }
+                c3 = cg_ld_q_cx(code, c3, bslot3 + 1); // mov rcx,[下标槽]
+                * (code + c3) = 0x48;
+                * (code + (c3 + 1)) = 0x01;
+                * (code + (c3 + 2)) = 0xc8; // add rax,rcx
+                c3 += 3;
+                c3 = cg_st_rax(code, c3, bslot3 + 1);
+                q3 = q4;
+            }
         } else {
             // `*p = v`：等价 `*(p + 0) = v`（下标 0）
             *(code + c3) = 0x31; // xor eax,eax
@@ -18205,14 +18282,20 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             *err = true; // 结构体结果的 catch 只支持"以 return 收尾"的块 handler
                             return c;
                         }
+                        let hbS5 = *pos;
                         * pos += 1;
                         c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
                             f_np, nf, cs, cto, ctl, nc, depth + 1, done, rj, nrj, data, ctx);
                         if (*err) {
                             return c;
                         }
-                        if (*(ctx + FE_CTX_LASTK + depth + 1) != 1) {
-                            *err = true; // 必须以 `return` 收尾（尾表达式的值不是结构体）
+                        if (*(ctx + FE_CTX_LASTK + depth + 1) != 1 and not fe_blk_diverges(src,
+                            hbS5)) {
+                            // 结构体结果的 handler 必须 `return`（尾表达式的值不是结构体），
+                            // 或者用 `break`/`continue` 把控制流带走 —— 具名拒绝其余形态。
+                            fe_diag("selfexpr", "error[E0901]: 结构体结果的 `catch |", src, ebo5, ebl5,
+                                "| { … }` handler 必须以 `return` 收尾或 `break`/`continue`（尾表达式的值不是结构体）：--cc=self 的 sret 通道没有「handler 交出整个结构体」的形态，请把 handler 改成 `return …;`");
+                            * err = true;
                             return c;
                         }
                         ce_skip_ws(src, pos);
@@ -18298,14 +18381,18 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             *err = true; // 枚举结果的 catch 只支持"以 return 收尾"的块 handler
                             return c;
                         }
+                        let hbE5 = *pos;
                         * pos += 1;
                         c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
                             f_np, nf, cs, cto, ctl, nc, depth + 1, done, rj, nrj, data, ctx);
                         if (*err) {
                             return c;
                         }
-                        if (*(ctx + FE_CTX_LASTK + depth + 1) != 1) {
-                            *err = true; // 必须以 `return` 收尾（尾表达式的值不是两槽枚举）
+                        if (*(ctx + FE_CTX_LASTK + depth + 1) != 1 and not fe_blk_diverges(src,
+                            hbE5)) {
+                            fe_diag("selfexpr", "error[E0901]: 枚举结果的 `catch |", src, ebo5, ebl5,
+                                "| { … }` handler 必须以 `return` 收尾或 `break`/`continue`（尾表达式的值不是两槽枚举）：--cc=self 的 handler 交不出整个枚举值，请改成 `return …;`");
+                            * err = true;
                             return c;
                         }
                         ce_skip_ws(src, pos);
@@ -18402,7 +18489,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         //   * 块以 `if`/`let`/空块收尾（既不是 return 也不是尾表达式）
                         // 尾表达式通道只在"本块深度"打开（FE_CTX_TAILD），所以 handler 内部的
                         // `if`/`while` 子块不会误吃尾表达式。
-                        *pos += 1;
+                        let hb5 = *pos; // handler 块的 `{` 位置（判"以 break/continue 收尾"用）
+                        * pos += 1;
                         let ptailk = *(ctx + FE_CTX_TAILK);
                         let ptaild = *(ctx + FE_CTX_TAILD);
                         * (ctx + FE_CTX_TAILK) = cslot5;
@@ -18414,8 +18502,14 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         if (*err) {
                             return c;
                         }
-                        if (*(ctx + FE_CTX_LASTK + depth + 1) == 0) {
-                            *err = true; // 既不以 `return` 收尾、也没有尾表达式 → 干净报错
+                        if (*(ctx + FE_CTX_LASTK + depth + 1) == 0 and not fe_blk_diverges(src,
+                            hb5)) {
+                            // 三种合法收尾：`return …;`（LASTK = 1）、尾表达式（LASTK = 2）、
+                            // 以及 `break;` / `continue;`（把控制流带走，结果槽只由成功路径写）。
+                            // 都不是 → **具名**拒绝（参考实现是 `expected '<T>', found 'void'`）。
+                            fe_diag("selfexpr", "error[E0901]: `catch |", src, ebo5, ebl5,
+                                "| { … }` 的 handler 既没有 `return`、没有尾表达式、也没有 `break`/`continue`（块是 `void`）：--cc=self 的 `let/var NAME = CALL(…) catch |e| { … };` 要求 handler 交出被调方返回类型的值，或者干脆用 `return`/`break`/`continue` 把控制流带走；给 handler 补一条尾表达式或改用 `return`（参考实现同样拒绝这种 `void` handler）");
+                            * err = true;
                             return c;
                         }
                         ce_skip_ws(src, pos);

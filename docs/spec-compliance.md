@@ -4923,3 +4923,21 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
   （`var p = alloc(...) catch |e| { err = true; break; };`）—— 处理器不写结果槽。
 
 **实测**：`tests/selfhost/run.sh` **208 passed, 0 failed**；`z ast` vs `--parser=self` 一致。
+
+## 附 385：M3-288（2026-11-23）— `catch` 发散处理器；`as` 转换与链式偏移的堆指针写
+
+- **声明形态 `catch` 的处理器可以用 `break`/`continue` 发散**（不写结果槽）：
+  实现是**纯前瞻** `fe_blk_diverges(src, open)`（配对括号 + 回看最后一个标识符），
+  **不加 ctx 格子** —— 否则会给 `if`-作值的 `LASTK` 通道带来静默放宽。
+  三个取值 handler 站点（标量 / 结构体 / 枚举）从"只接受 return/尾表达式"变成
+  "return / 尾表达式 / 发散"三种，其余一律**具名**拒绝（措辞对齐参考的
+  `expected 'u64', found 'void'`）。实测：`{ break; }` → `0`；`{ continue; }` → `484`
+  逐字节一致；无产出无发散 → 具名 E0901。
+- **`*(p as *mut T + i) = v;`**：指针子表达式里的 `as` 转换 —— 转换前后宽度不变，
+  只跳过标注文本。实测 `42` = 参考。
+- **`*(base + A + i) = v;`（链式偏移）**：每个后续 `+ <expr>` 累加进同一个下标槽
+  （`add rax,rcx`）。后端自己大量用三下标形态。
+- **下一堵墙（已具名）**：`compile_fn_core` 里某处语句被识别成"以 `) = 0;` 开头" ——
+  说明前一条语句被消费过头，需要定位具体形态。
+
+**实测**：`tests/selfhost/run.sh` **208 passed, 0 failed**。
