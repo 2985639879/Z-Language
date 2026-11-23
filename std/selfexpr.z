@@ -10808,11 +10808,13 @@ fn fe_core_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         c = cg_ld_q(code, c, ab); // mov rax,[rbp-a]
         c = cg_ld_q_cx(code, c, ab + 1); // mov rcx,[rbp-b]
         c = cg_b3(code, c, 0x48, 0x39, 0xc8); // cmp rax,rcx
-        c = cg_cmov_rcx(code, c, if (kind == 1) {
-                0x4f
+        // 实参位置没有 if-作值通道（fe_primary 的形参表里没有 depth/rj），先绑局部。
+        let cmcc: u8 = if (kind == 1) {
+            0x4f
         } else {
-                0x4c
-        }); // cmovg rax,rcx / cmovl rax,rcx
+            0x4c
+        };
+        c = cg_cmov_rcx(code, c, cmcc); // cmovg rax,rcx / cmovl rax,rcx
     } else if (kind == 3) {
         // abs：rcx = -x；x < 0 时取 rcx（`test rax,rax` + `cmovs`）
         c = cg_ld_q(code, c, ab); // mov rax,[rbp-x]
@@ -13445,7 +13447,9 @@ fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
         }
         * (code + c) = 0xe9;
         put32le(code, c + 1, 0);
-        * ((&mut jends[0]) as *mut usize + njend) = c + 1;
+        // 用**数组下标**而不是指针算术：帧数组是递减布局，取地址成 `[*]T` 再 `+k`
+        // 会按升序走（已知缺陷），下标赋值则由编译器按正确布局寻址。
+        jends[njend] = c + 1;
         njend += 1;
         c += 5;
         put32le(code, jelse + 2, ((c as i64) - ((jelse + 6) as i64)) as u32);
@@ -13482,7 +13486,7 @@ fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
     }
     var jk: usize = 0;
     while (jk < njend) {
-        let site = *((&mut jends[0]) as *mut usize + jk);
+        let site = jends[jk];
         put32le(code, site, ((c as i64) - ((site + 4) as i64)) as u32);
         jk += 1;
     }

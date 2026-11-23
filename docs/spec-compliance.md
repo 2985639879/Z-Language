@@ -5046,3 +5046,18 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
   **`fe_io_stmt` 现在能编译**。
 - **新墙（具名）**：`fe_core_expr` 里"表达式起点 `{`"。
 - **门禁**：**208 passed, 0 failed**。
+
+## 附 392：M3-288（2026-11-23）— `fe_core_expr` / `fe_if_chain` 打通；两条测量心得
+
+- **`if` 作实参**（`fe_core_expr` 的 `cg_cmov_rcx(code, c, if (kind == 1) { 0x4f } else { 0x4c })`）：
+  实参位置没有 if-作值通道（`fe_primary` 的形参表里没有 depth/rj），先绑局部再传。
+- **`fe_if_chain` 的跳转待回填表**原来写成 `* ((&mut jends[0]) as *mut usize + njend) = c + 1;`：
+  改成**数组下标** `jends[njend] = c + 1;` —— 帧数组是递减布局，取地址成 `[*]T` 再 `+k`
+  会按升序走（已知缺陷），下标赋值则由编译器按正确布局寻址。**这一条是"用正确抽象而不是绕开"**。
+- **两条测量心得**（都踩过）：
+  1. 追踪标记必须放在**发射器**里（`fe_block` 等），放到**目标源码**里只有被编译程序运行时才打印；
+  2. 用 `fe_diag("…", "STB|", src, *pos, 40, "")` 作为临时标记能直接打印**源码窗口**，
+     比 `fe_name_it` + 切片可靠（`src[a..b]` 变量切片在 `--cc=self` 里还不支持）。
+- **当前墙**：`fe_block` 里某处块正常收尾后、**调用方**没接住（最后三条语句是
+  `c = fe_expr(…)` / `if (*err) {` / `return c;`，随后 `}` 关闭块即中止）。
+- **门禁**：**208 passed, 0 failed**。
