@@ -28250,7 +28250,11 @@ fn fe_ctx_scan_consts(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool
             * pos = sx_scan_ident(src, *pos);
             let nl = *pos - no;
             if (nl == 0) {
-                *err = true;
+                // **具名（M3-288）**：以前这里只置 err、没有诊断 —— 名字都没扫出来时
+                // 用户只看到兜底，不知道是常量声明被谁吃了。
+                fe_diag("selfexpr", "error[E0901]: comptime 常量名扫描失败（`const` 之后没有标识符）", src, *pos,
+                    1, "");
+                * err = true;
                 return;
             }
             ce_skip_ws(src, pos);
@@ -28260,7 +28264,8 @@ fn fe_ctx_scan_consts(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool
             }
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) != 61) {
-                *err = true;
+                fe_diag("selfexpr", "error[E0901]: comptime 常量声明缺 `=`", src, *pos, 1, "");
+                * err = true;
                 return;
             }
             * pos += 1;
