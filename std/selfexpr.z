@@ -4893,6 +4893,36 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             while (ty_e > ty_p and fe_is_space_byte(src[ty_e - 1])) {
                 ty_e -= 1;
             }
+            // **指针形参的元素宽度（M3-288）**：`fe_ptr_w` 读 `FE_CTX_ELEM`，而它以前只为
+            // **切片**形参、以及带 `[*]T`/`*mut T` **标注的声明**登记过 —— 指针形参漏了。
+            // 后果：`*(p + i)` 按 **1 字节**缩放。自举实测：返回点表元素 338 被截成 82，
+            // 于是回填写到 83 处、把 `mov rax,[rbp-8]` 改成了跳转位移 ⇒ 自举产物算错。
+            var eo2 = ty_p;
+            var is_ptr2 = false;
+            if (ty_p + 2 < ty_e and src[ty_p] == 91 and src[ty_p + 1] == 42 and src[ty_p + 2] == 93) {
+                eo2 = ty_p + 3; // `[*]T`
+                is_ptr2 = true;
+            } else if (ty_p + 1 < ty_e and src[ty_p] == 42) {
+                var q2 = ty_p + 1;
+                ce_skip_ws(src, &mut q2);
+                if (kw_at(src, q2, "mut")) {
+                    q2 += 3;
+                    ce_skip_ws(src, &mut q2);
+                    eo2 = q2;
+                    is_ptr2 = true;
+                } else if (kw_at(src, q2, "const")) {
+                    q2 += 5;
+                    ce_skip_ws(src, &mut q2);
+                    eo2 = q2;
+                    is_ptr2 = true;
+                }
+            }
+            if (is_ptr2 and eo2 < ty_e) {
+                let wl2 = fe_ty_width(src, eo2, ty_e - eo2);
+                if (wl2 > 0) {
+                    * (ctx + FE_CTX_ELEM + pidx) = wl2;
+                }
+            }
             if (ty_e > ty_p) {
                 // 函数指针形参：类型文本以 `fn` 开头 ⇒ 专用宽度码 200（RFC-0090）。
                 // 用 SW 而不是 sym_arr：sym_arr 的取值会被序言当**结构体池下标**解释。
@@ -5313,8 +5343,11 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         while (rji < nrj) {
             // 指针子表达式先绑成局部变量（`*((&mut rj[0]) as … + i)` 这种
             // "复合指针表达式 + 偏移"的读在 `--cc=self` 里没有产生式）。
-            let rjv = prj; // 表已改放堆上（见上），这里直接就是 `*mut usize`
-            let site = *(rjv + rji);
+            // **直接用形参 `prj`**：`let rjv = prj;` 这种"指针变量→变量"的声明**不传播**
+            // 元素宽度（`FE_CTX_ELEM` 只在形参扫描和带 `[*]T`/`*mut T` 标注的声明处登记），
+            // 于是 `*(rjv + i)` 按 **1 字节**缩放 —— 自举实测：返回点 338 被截成 82，
+            // 回填写到 83 处、把 `mov rax,[rbp-8]` 改成了跳转位移 ⇒ 自举产物算错。
+            let site = *(prj + rji);
             put32le(code, site + 1, ((epi_target as i64) - ((site + 5) as i64)) as u32);
             rji += 1;
         }
