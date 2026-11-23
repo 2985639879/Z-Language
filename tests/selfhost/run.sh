@@ -11075,14 +11075,40 @@ ZEOF
     else
         pr_bad=1; pr_msg="build failed: $(tail -2 "$PR/self.log" | tr '\n' ' ')"
     fi
-    printf 'module main;\nimport std.io;\nimport std.process;\nfn main() -> i32 {\n    let a = process.proc_arg(1);\n    io.print(a);\n    return 0;\n}\n' > "$PR/a2.z"
-    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$PR/a2.z" -o "$PR/a2.bin" >"$PR/a2.log" 2>&1; then
-        pr_bad=1; pr_msg="$pr_msg; a2(build unexpectedly succeeded)"
-    elif ! grep -q "proc_arg" "$PR/a2.log"; then
-        pr_bad=1; pr_msg="$pr_msg; a2(diagnostic does not name proc_arg: $(tail -1 "$PR/a2.log"))"
+    # `proc_arg(i)` 的 let 绑定形态：必须与参考逐字节一致（越界得到空串）
+    cat > "$PR/a2.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.process;
+
+fn main() -> i32 {
+    let a = process.proc_arg(1);
+    io.print_int(@len(a) as i64);
+    io.print(":");
+    io.print(a);
+    io.print(" ");
+    let b = process.proc_arg(200);
+    io.print_int(@len(b) as i64);
+    io.print(":");
+    io.print(b);
+    io.newline();
+    return 0;
+}
+ZEOF
+    if ./zig-out/bin/z build "$PR/a2.z" -o "$PR/a2.ref" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$PR/a2.z" -o "$PR/a2.bin" >"$PR/a2.log" 2>&1; then
+        chmod +x "$PR/a2.ref" "$PR/a2.bin" 2>/dev/null
+        "$PR/a2.ref" ALPHA BETA >"$PR/a2.rout" 2>&1; pr_rr=$?
+        "$PR/a2.bin" ALPHA BETA >"$PR/a2.sout" 2>&1; pr_sr=$?
+        if [ "$pr_rr" != "$pr_sr" ] || ! cmp -s "$PR/a2.rout" "$PR/a2.sout"; then
+            pr_bad=1; pr_msg="$pr_msg; a2 ref=[$(cat "$PR/a2.rout")]/$pr_rr self=[$(cat "$PR/a2.sout")]/$pr_sr"
+        fi
+    else
+        pr_bad=1; pr_msg="$pr_msg; a2(build failed: $(tail -1 "$PR/a2.log"))"
     fi
     if [ "$pr_bad" = "0" ]; then
-        ok "std.process proc_argc() matches the reference for 0, 1 and 3 arguments (argc comes from the entry stub's saved rsp), and proc_arg in value position is a precise named refusal"
+        ok "std.process works: proc_argc() matches the reference for 0/1/3 arguments and proc_arg(i) matches for an in-range and an out-of-range index (both come from the entry stub's saved rsp, with argv addressed by lea r15+8)"
     else
         bad "std.process gate" "$pr_msg"
     fi

@@ -11475,8 +11475,12 @@ fn fe_proc_arg(code: *mut u8, c0: usize, dst: usize, src: str, pos: *mut usize, 
     put32le(code, jmp_site, 0);
     c += 5;
     let lok = c;
-    * (code + c) = 0x49; // mov rdx,[r15+8]（argv）
-    * (code + (c + 1)) = 0x8b;
+    // **`lea rdx,[r15+8]`**（不是 `mov`）：内核栈布局是 `[rsp]=argc`、`[rsp+8]=argv[0]`、
+    // `[rsp+16]=argv[1]`……所以 **argv 数组的基址是 `r15+8` 这个地址本身**，
+    // 而 `[r15+8]` 的**值**只是 argv[0] 那个字符串指针。写成 `mov` 会拿 argv[0] 当数组去索引 ——
+    // 实测就是段错误（rc=139），反汇编看指令全是"对的"，错在语义。
+    * (code + c) = 0x49; // lea rdx,[r15+8]
+    * (code + (c + 1)) = 0x8d;
     * (code + (c + 2)) = 0x57;
     * (code + (c + 3)) = 0x08;
     c += 4;
@@ -15288,6 +15292,65 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 }
                 continue;
             }
+        }
+        // let NAME = process.proc_arg(i) ;  （M3-288，调试中）
+        if (fe_kw_decl(src, *pos) != 0) {
+            let savep = *pos;
+            var pp = *pos + 3;
+            ce_skip_ws(src, &mut pp);
+            let vop = pp;
+            let vap = sx_scan_ident(src, pp);
+            let vlp = vap - vop;
+            var qp = vap;
+            ce_skip_ws(src, &mut qp);
+            fe_skip_type_annot(src, &mut qp);
+            ce_skip_ws(src, &mut qp);
+            if (vlp > 0 and qp < @len(src) and src[qp] == 61) {
+                qp += 1;
+                ce_skip_ws(src, &mut qp);
+                if (fe_proc_probe(src, qp, so, sl, *ns) == 2) {
+                    var rp = qp + 7;
+                    ce_skip_ws(src, &mut rp);
+                    if (rp < @len(src) and src[rp] == 46) {
+                        rp += 1;
+                    }
+                    ce_skip_ws(src, &mut rp);
+                    if (rp + 8 <= @len(src) and fe_slice_is(src, rp, 8, "proc_arg")) {
+                        rp += 8;
+                    }
+                    ce_skip_ws(src, &mut rp);
+                    if (rp < @len(src) and src[rp] == 40) {
+                        rp += 1;
+                    }
+                    if (fe_sym_full(*ns)) {
+                        *err = true;
+                        return c;
+                    }
+                    let pbase = cg_slot_take(ctx, 2);
+                    if (pbase == usize_max()) {
+                        *err = true;
+                        return c;
+                    }
+                    * (so + *ns) = vop;
+                    * (sl + *ns) = vlp;
+                    * (ctx + FE_CTX_VKIND + *ns) = FE_VK_STRLIT;
+                    * (ctx + FE_CTX_VBASE + *ns) = pbase;
+                    * (ctx + FE_CTX_ARR + *ns) = 0;
+                    * ns += 1;
+                    c = fe_proc_arg(code, c, pbase, src, &mut rp, err, so, sl, ns, f_off, f_len,
+                        f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                    if (*err) {
+                        return c;
+                    }
+                    * pos = rp;
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) == 59) {
+                        *pos += 1;
+                    }
+                    continue;
+                }
+            }
+            * pos = savep;
         }
         // let NAME = "字面量" ;  （字符串值：ptr 在 VBASE 槽、len 在 VBASE+1 槽）
         if (fe_kw_decl(src, *pos) != 0) {

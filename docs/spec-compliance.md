@@ -4603,3 +4603,16 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
   "它给 ptr+len 两个机器字，而表达式通道只有一个 rax 出口"）。
 
 **门禁**：新增块 120（三种 argc + proc_arg 的具名拒绝）：**205 passed, 0 failed**。
+
+## 附 366：M3-288（2026-11-23）— `process.proc_arg(i)` 可用（`mov`/`lea` 一字之差）
+
+- **根因（上一轮那 3 分钟段错误的真身）**：读 argv 基址时我发了
+  `mov rdx,[r15+8]`，而内核栈布局是 `[rsp]=argc`、`[rsp+8]=argv[0]`、`[rsp+16]=argv[1]`……
+  ⇒ **argv 数组的基址是 `r15+8` 这个地址本身**，`[r15+8]` 的**值**只是 argv[0] 的字符串指针。
+  写成 `mov` 等于拿 argv[0] 当数组去索引 → 段错误。正解是 **`lea rdx,[r15+8]`**（`49 8d 57 08`）。
+  **反汇编看指令"全对"，错在语义** —— 这是本轮最值钱的一条教训。
+- **能力**：`let a = process.proc_arg(i);` 现在与参考逐字节一致：
+  在范围内给 `5:ALPHA`，越界 `i=200` 给空串（`0:`，与 `runtime/zrt.c` 一致，不是未定义）。
+- **门禁**：块 120 从"拒绝形态"升级为**正向**（0/1/3 个 argc + 范围内/越界两种 proc_arg）。
+
+**实测**：`tests/selfhost/run.sh` **205 passed, 0 failed**。
