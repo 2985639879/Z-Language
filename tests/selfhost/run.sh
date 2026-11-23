@@ -1922,7 +1922,19 @@ fn main() -> !void {
     io.newline();
 }
 ZEOF
-    sd_refuse rargs9 rargs9.z "实参上限"
+    # 契约变更（M3-288 第 23 轮）：`FE_MAX_ARGS` 8 → **32**（自举最坏函数 23 个形参），
+    # 所以"9 个实参"不再是超预算 —— 改成正向：必须与参考逐字节一致。
+    if ./zig-out/bin/z build "$SD/rargs9.z" -o "$SD/rargs9.ref" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$SD/rargs9.z" -o "$SD/rargs9.bin" >"$SD/rargs9.log" 2>&1; then
+        chmod +x "$SD/rargs9.ref" "$SD/rargs9.bin" 2>/dev/null
+        "$SD/rargs9.ref" >"$SD/rargs9.rout" 2>&1
+        "$SD/rargs9.bin" >"$SD/rargs9.sout" 2>&1
+        if ! cmp -s "$SD/rargs9.rout" "$SD/rargs9.sout"; then
+            sd_ok=0; sd_msg="$sd_msg; rargs9(output differs: ref=[$(cat "$SD/rargs9.rout")] self=[$(cat "$SD/rargs9.sout")])"
+        fi
+    else
+        sd_ok=0; sd_msg="$sd_msg; rargs9(build failed: $(tail -1 "$SD/rargs9.log"))"
+    fi
 
     # (e) 前向调用的被调方其实**可失败**：回填终审必须拒绝（否则错误 tag 被静默丢掉）
     cat > "$SD/rfwd_fall.z" <<'ZEOF'

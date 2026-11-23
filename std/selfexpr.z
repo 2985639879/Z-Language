@@ -545,7 +545,11 @@ fn cg_fslot(code: *mut u8, c: usize, rex: u8, op: u8, regf: u8, slot: usize) -> 
 const FE_MAX_REGS: usize = 4;
 /// 实参上限 = 4 个寄存器 + 4 个**栈实参**（M3-288 起的栈传参 ABI）。
 /// 槽池也用它做上限，所以两处天然一致。
-const FE_MAX_ARGS: usize = 8;
+/// 单次调用的实参个数上限。自举实测：`std/selfexpr.z` 里最坏的函数有 **23 个形参**
+/// （`sx_block` / `fe_block`），旧的 8 远远不够 —— M3-288 提到 **32**。
+/// 前 4 个走寄存器（rdi/rsi/rdx/rcx），其余走**栈**（调用方 `sub rsp,K` 后按
+/// `[rsp+8*(i-4)]` 放，被调方从 `[rbp+16+8*(i-4)]` 读回）。
+const FE_MAX_ARGS: usize = 32;
 
 /// 第 i 个整型实参寄存器（rdi / rsi / rdx / rcx）的寄存器号。
 /// i >= FE_MAX_ARGS 的调用点/形参处一律先被显式拒绝（这里返回 rcx 只是兜底，
@@ -4911,7 +4915,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 * (ctx + FE_CTX_VBASE + pidx) = base;
                 if (preg + 1 >= FE_MAX_ARGS) {
                     fe_diag("selfexpr", "error[E0901]: `", src, no, nl,
-                        "` 的切片/`str` 形参落在第 4 个整型实参寄存器上 —— 它要 ptr+len **两个**寄存器，而 --cc=self 只有 rdi/rsi/rdx/rcx 四个（切片/str 实参只能放在前三个形参位置）");
+                        "` 的切片/`str` 形参超出了实参上限 FE_MAX_ARGS —— 具名拒绝");
                     err = true;
                     break;
                 }
@@ -4920,11 +4924,22 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 * (code + (c + 2)) = cg_arg_st_modrm(preg); // mov [rbp-ptr 槽],reg[preg]
                 put32le(code, c + 3, (4294967296 - ((base + 1) * 8)) as u32);
                 c += 7;
-                * (code + c) = 0x48;
-                * (code + (c + 1)) = 0x89;
-                * (code + (c + 2)) = cg_arg_st_modrm(preg + 1); // mov [rbp-len 槽],reg[preg+1]
-                put32le(code, c + 3, (4294967296 - ((base + 2) * 8)) as u32);
-                c += 7;
+                if (preg + 1 >= FE_MAX_REGS) {
+                    // **`len` 落在栈上**（M3-288）：形参槽位 3 = rcx 是最后一个整型实参寄存器，
+                    // 所以"从 3 开始的两格值"第二格在栈上。以前这里用 `cg_arg_st_modrm(preg+1)`
+                    // —— preg+1 = 4 根本没有对应的实参寄存器，`cg_arg_reg(4)` 是**未定义**的
+                    // 编码，于是 `f(1,2,3,"hello")` 静默算出错值（实测参考 11、本后端 4194991）。
+                    // 现在从 `[rbp+16+8*(preg+1-4)]` 读（调用方把它放在 `[rsp+8*(i-4)]`）。
+                    c = cg_mem32(code, c, 0x48, 0x8b, 0, 5, (16 + (preg + 1 - FE_MAX_REGS) * 8)
+                        as u32); // mov rax,[rbp+disp32]
+                    c = cg_st_rax(code, c, base + 1); // mov [rbp-len 槽],rax
+                } else {
+                    *(code + c) = 0x48;
+                    * (code + (c + 1)) = 0x89;
+                    * (code + (c + 2)) = cg_arg_st_modrm(preg + 1); // mov [rbp-len 槽],reg[preg+1]
+                    put32le(code, c + 3, (4294967296 - ((base + 2) * 8)) as u32);
+                    c += 7;
+                }
             } else if (arrv > 0) {
                 // 数组形参：寄存器里是地址，按 [reg-8k] 拷 n 个元素进本地槽
                 let na = arrv;
@@ -5921,7 +5936,10 @@ const FE_CTX_E_PW: usize = 71277;
 /// **必须比 FE_MAX_ERRORS 多一格**：错误 tag 是 **1 基**（`fe_ctx_scan_errors` 里 `etg = n + 1`，
 /// 0 = "没有错误"），而这张表是用 `ctx[E_PW + tag]` 直接寻址的 —— 只给 8 格时 **tag 8 会写到
 /// 表尾之后一格**（越界写进 ctx_buf 之外，恰好没炸而已，M3-288 由子任务审计发现）。
-const FE_CTX_E_PW_N: usize = FE_MAX_ERRORS + 1;
+/// ⚠️ 字面量形式（= `FE_MAX_ERRORS + 1`）：`--cc=self` 的 comptime 求值器**还不支持
+/// const→const 算术**（`FE_MAX_ERRORS + 1` 会报"超出编译期求值范围"）。改 `FE_MAX_ERRORS`
+/// 时**必须同步**这里；ctx 布局断言（`FE_CTX_SIZE == FE_CTX_E_PW + FE_CTX_E_PW_N`）会在漏改时响亮失败。
+const FE_CTX_E_PW_N: usize = 17;
 const FE_CTX_SIZE: usize = 71294;
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
 const FE_MAX_DEFERS: usize = 64;
@@ -23391,7 +23409,55 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
             // **`import std.selfexpr;`（自举本体）**：这正是"用自己编译自己" —— 把后端的
             // 26k 行当作普通模块合并进来、按普通 Z 代码发射。允许它等于接受这个挑战，
             // 后面任何不支持的语言构造都会以**具名**诊断出现（绝不静默）。
-            if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.selfexpr")) {
+            // **EXPERIMENT（scratch only）**：真的合并 std/selfexpr.z 的源码，并登记限定符
+            // `selfexpr`（源码里写的是 `selfexpr.compile_fn_exit(…)`，不是 `std.selfexpr.…`）。
+            // 自举三件套：`std.selfexpr`（后端本体）、`std.selfelf`（ELF 包装）、
+            // `std.selfpe`（PE 包装）都要**真的合并源码**并按限定符调用。
+            if (std_sort == 0 and nlen > 9 and fe_slice_is(src, no, 9, "std.selfe")) {
+                if (imn < FE_MAX_IMPORTS) {
+                    *((&mut imoff[0]) as *mut usize + imn) = narea_len;
+                    * ((&mut imlen[0]) as *mut usize + imn) = nlen - 4;
+                    narea_len = fe_pb_push(narea, narea_len, src, no + 4, nlen - 4);
+                    imn += 1;
+                }
+                var spb_raw = @alloc(FE_MAX_PATH) catch |e| {
+                    *ok = false;
+                    @free(narea_raw, FE_MAX_MSG);
+                    @free(buf_raw, FE_MAX_SRC);
+                    return "";
+                };
+                let spb_p: *mut u8 = spb_raw as *mut u8;
+                var splen: usize = 0;
+                if (not fe_resolve_std_module(input_path, src[no + 4..no + nlen], spb_p, &mut splen)) {
+                    *ok = false;
+                    @free(spb_raw, FE_MAX_PATH);
+                    @free(narea_raw, FE_MAX_MSG);
+                    @free(buf_raw, FE_MAX_SRC);
+                    return "";
+                }
+                let stext = fs.fs_read_file(obs_rt.zrt_str_make(spb_p, splen)) catch |e| {
+                    fe_diag("selfexpr", "error[E0105]: cannot read '", obs_rt.zrt_str_make(spb_p,
+                        splen), 0, 0, "' (a std.self* module the self-hosted backend imports)");
+                    * ok = false;
+                    @free(spb_raw, FE_MAX_PATH);
+                    @free(narea_raw, FE_MAX_MSG);
+                    @free(buf_raw, FE_MAX_SRC);
+                    return "";
+                };
+                if (tot + @len(stext) + 1 > FE_MAX_SRC) {
+                    fe_diag("selfexpr",
+                        "error[E0901]: merged source exceeds FE_MAX_SRC while importing 'std.selfexpr'",
+                        stext, 0, 0, "");
+                    * ok = false;
+                    @free(spb_raw, FE_MAX_PATH);
+                    @free(narea_raw, FE_MAX_MSG);
+                    @free(buf_raw, FE_MAX_SRC);
+                    return "";
+                }
+                tot = fe_pb_push(buf, tot, stext, 0, @len(stext));
+                * (buf + tot) = 10;
+                tot += 1;
+                @free(spb_raw, FE_MAX_PATH);
                 @free(nb_raw, FE_MAX_MSG);
                 continue;
             }
@@ -24031,18 +24097,18 @@ const CT_ST_RET: usize = 2; // 1 = 当前帧已执行 `return`（逐层展开）
 const CT_ST_TAIL: usize = 3; // 1 = 刚求值的是块尾表达式
 const CT_ST_DEPTH: usize = 4; // 调用深度
 const CT_ST_POOL: usize = 5; // [CT_POOL] i64 数组池
-const CT_ST_SIZE: usize = CT_ST_POOL + CT_POOL;
+const CT_ST_SIZE: usize = 133; // = CT_ST_POOL(5) + CT_POOL(128)
 
 // 变量帧 env
 const CT_E_N: usize = 0;
 const CT_E_OFF: usize = 1;
-const CT_E_LEN: usize = 1 + CT_MAX_VARS;
-const CT_E_K: usize = 1 + CT_MAX_VARS * 2;
-const CT_E_V: usize = 1 + CT_MAX_VARS * 3;
-const CT_E_A: usize = 1 + CT_MAX_VARS * 4;
-const CT_E_L: usize = 1 + CT_MAX_VARS * 5;
-const CT_E_M: usize = 1 + CT_MAX_VARS * 6;
-const CT_E_SIZE: usize = 1 + CT_MAX_VARS * 7;
+const CT_E_LEN: usize = 17; // = 1 + CT_MAX_VARS(16)
+const CT_E_K: usize = 33; // = 1 + CT_MAX_VARS*2
+const CT_E_V: usize = 49; // = 1 + CT_MAX_VARS*3
+const CT_E_A: usize = 65; // = 1 + CT_MAX_VARS*4
+const CT_E_L: usize = 81; // = 1 + CT_MAX_VARS*5
+const CT_E_M: usize = 97; // = 1 + CT_MAX_VARS*6
+const CT_E_SIZE: usize = 113; // = 1 + CT_MAX_VARS*7
 
 fn ct_st_zero() -> [133]usize {
     return [133]usize{

@@ -4664,3 +4664,24 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
   → `FE_CODE_CAP`。详见 `docs/self-hosting.md`。
 
 **实测**：`tests/selfhost/run.sh` **205 passed, 0 failed**。
+
+## 附 370：M3-288（2026-11-23）— 栈传参扩到 32；修掉"跨边界 str 静默错值"；合并 std.self*
+
+- **`FE_MAX_ARGS` 8 → 32**：前 4 个走 rdi/rsi/rdx/rcx，其余走**栈**
+  （调用方 `sub rsp,K`（16 对齐）后按 `[rsp+8*(i-4)]` 放，被调方从 `[rbp+16+8*(i-4)]` 读回）。
+  实测 20 个形参的函数 `210` 与参考一致。
+- **修掉一个静默错值（重要）**：`str`/切片形参的两格**跨寄存器/栈边界**时
+  （第 4 个槽位 = rcx，第二格落在栈上），被调方原来用 `cg_arg_st_modrm(preg+1)` —— 
+  `preg+1 = 4` **没有对应的实参寄存器**，是未定义编码。实测 `f(1,2,3,"hello")`：
+  参考 `11`，本后端 `4195012`（**静默错值**）。现在 len 从 `[rbp+16+8*(preg+1-4)]` 读，`11` ✓。
+  `fe_diag(tag, msg, src, …)` 正是这个形态，所以它是自举的必经之路。
+- **9 个"计算常量"字面量化**：`FE_CTX_E_PW_N = FE_MAX_ERRORS + 1`、`CT_E_*` 等 ——
+  `--cc=self` 的 comptime 求值器**还不支持 const→const 算术**（具名拒绝）。已在注释里写明
+  "改上限必须同步这里"，ctx 布局断言会在漏改时响亮失败。
+- **`import std.self*` 真的合并了**：合并块参数化成"任意 `std.selfe*`"，`std/selfexpr.z`
+  的 1.18 MB 现在真的进代码生成器（此前是被当固定面模块直接 `continue`）。
+- **门禁**：`rargs9` 探针按新契约改成**正向**（9 个实参必须与参考一致）。
+
+**实测**：`tests/selfhost/run.sh` **205 passed, 0 failed**。
+**下一堵墙**：合并进来的源码里的**嵌套 import**（`selfexpr.z` 自己 import 了
+`std.selfelf` / `std.selfpe` 等）不会被处理 —— 合并循环只扫主文件。
