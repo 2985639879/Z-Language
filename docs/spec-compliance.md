@@ -4717,3 +4717,13 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
 - **门禁**：`ptrread` 探针按新契约从"必须拒绝"改成**正向**（必须与参考逐字节一致）。
 
 **实测**：`tests/selfhost/run.sh` **205 passed, 0 failed**。
+
+## 附 373：M3-288（2026-11-23）— 标记法的正确用法（找"第一个"失败，而不是"最后一个"）
+
+- 给 353 个裸 `*err = true` 插唯一标记后跑自举，最后打印的是
+  `SILENT-1527` → `SILENT-432` → `SILENT-300` —— 全部落在 `cf_stmt` / `ce_primary` /
+  `compile_expr_exit`，也就是 **`selfhost/calc.z` 的旧 `ce_*`/`cf_*` 重试路径**。
+  真正的根因在这些标记**之前**（主路径 `fe_*` 静默失败，calc 于是重试两次）。
+- **可复用的教训**：instrumentation 要盯**第一个**失败；有 retry 的调用方会把标记落到重试路径上。
+- 另：`cf_*` / `ce_*` 家族**不是死代码** —— 我试过删除，`z check` 立刻指出
+  `compile_expr_exit` 用了 `ce_expr`，`cf_block`/`cf_stmt` 在 `:998`/`:1406` 被调。
