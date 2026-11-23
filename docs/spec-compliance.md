@@ -4727,3 +4727,21 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
 - **可复用的教训**：instrumentation 要盯**第一个**失败；有 retry 的调用方会把标记落到重试路径上。
 - 另：`cf_*` / `ce_*` 家族**不是死代码** —— 我试过删除，`z check` 立刻指出
   `compile_expr_exit` 用了 `ce_expr`，`cf_block`/`cf_stmt` 在 `:998`/`:1406` 被调。
+
+## 附 374：M3-288（2026-11-23）— **指针复合赋值 `*P += v`** 可用（自举正文 272 处）
+
+- **根因（子 agent 用"每函数一个标记 + 导出合并源码"定位，0.605 s 一次）**：`*P += v;` 这条
+  **指针复合赋值**根本没被认领 —— `fe_ptr_store` 的认领检查只认 `*NAME =`，于是 `*P += v`
+  一路落到 `fe_block` 的通用兜底（`std/selfexpr.z:18352` 裸 `*err = true`），**零诊断**。
+  `std/selfexpr.z` 里这种写法有 **272 处**，所以它是自举的第一个真拦路石。
+- **修法**：新增 `fe_ptr_assign_op_at`（认 `=` 与 `<op>=`），两处认领检查都用它；
+  堆指针（`FE_VK_HPTR`）与帧槽两条路径都做**按宽度**的 read-modify-write
+  （`movzx/mov` 读 → `fe_emit_binop` → 既有 store）；`*(p+i)` 的偏移分支排除 `+=`。
+  同时把两处静默兜底（`:18352`、`:12377`）改成**具名** E0901。
+- **实测**：`fn f(pos: *mut usize) -> usize { *pos += 1; return *pos; }` → `66`（n=65）✓；
+  `*pos -= 1` → 64 ✓。
+- **下一堵墙（已具名）**：`if` 表达式作 `let`/`var` 初始化式
+  （`let kind = if (ch == 43) { K_ADD } else { K_SUB };`，`std/selfexpr.z:245-249`）——
+  初始化式解析器把 `{` 交给块语句编译器，报"裸块语句 `{`"。
+
+**实测**：`tests/selfhost/run.sh` **205 passed, 0 failed**。

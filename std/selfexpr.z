@@ -12162,6 +12162,23 @@ fn fe_addr_of(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
 /// 不动，让 fe_block 继续走别的分支）；解析到一半发现语形不对则 `*err = true`。
 /// 地址先算进 rax、再落到一个临时帧槽，然后求右值（右值本身可能就是一次调用，
 /// 会把 rax/rcx 全清掉），最后 `mov [rcx],rax` —— 绝不在寄存器里"拿着地址求右值"。
+/// `q` 处是不是一个赋值运算符：`=` 或复合赋值 `<op>=`（`+ - * / %`）。
+/// 指针语句 `*P …` 只认这两种；两者都要在**认领阶段**先判一遍，否则 `*P += 1;`
+/// 会被 fe_ptr_store 原样放行给通用语句分支 —— 那里语句不以标识符开头，**零诊断**失败。
+fn fe_ptr_assign_op_at(src: str, q: usize) -> bool {
+    if (q >= @len(src)) {
+        return false;
+    }
+    if (src[q] == 61) {
+        return true;
+    }
+    if (q + 1 < @len(src) and src[q + 1] == 61) {
+        let ch = src[q];
+        return ch == 43 or ch == 45 or ch == 42 or ch == 47 or ch == 37;
+    }
+    return false;
+}
+
 fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
@@ -12179,7 +12196,7 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             }
             var tp = sx_scan_ident(src, p);
             ce_skip_ws(src, &mut tp);
-            if (ce_peek(src, tp) != 61) {
+            if (not fe_ptr_assign_op_at(src, tp)) {
                 return usize_max();
             }
         }
@@ -12201,10 +12218,10 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         if (ce_peek(src, q) != 41) {
             return usize_max();
         }
-        // `(*NAME)…` 认领：后面必须是 `[` 或 `.` 或 `=`
+        // `(*NAME)…` 认领：后面必须是 `[` 或 `.` 或赋值运算符（`=` / `<op>=`）
         var w = q + 1;
         ce_skip_ws(src, &mut w);
-        if (ce_peek(src, w) != 91 and ce_peek(src, w) != 46 and ce_peek(src, w) != 61) {
+        if (ce_peek(src, w) != 91 and ce_peek(src, w) != 46 and not fe_ptr_assign_op_at(src, w)) {
             return usize_max();
         }
     } else {
@@ -12215,6 +12232,7 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
     var pbase: usize = usize_max(); // 指针变量的槽号
     var off: usize = 0; // 静态偏移（格）
     var islot: usize = usize_max(); // 运行期下标槽
+    var pcop: u8 = 0; // 0 = 普通赋值 `=`；否则是复合赋值运算符（`+ - * / %`）
     var has_ptr = false;
     if (ce_peek(src, cq) == 42) {
         cq += 1;
@@ -12375,7 +12393,11 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         }
         ce_skip_ws(src, &mut cq);
         if (ce_peek(src, cq) != 61) {
-            *err = true;
+            // **静默点（M3-288 自查）**：`(*P)[i] …` / `(*P).f …` 之后必须是 `=`；
+            // 复合赋值（`(*P).f += 1`）在这条路径上还没有接两格，先点名。
+            fe_diag("selfexpr", "error[E0901]: `(*P)…` 之后不是 `=`: ", src, cq, 8,
+                "：--cc=self 的 `(*P)[i] = v;` / `(*P).f = v;` 只支持**普通赋值**（`*P += v;` 支持，`(*P).f += v;` 还没接）");
+            * err = true;
             return c;
         }
         cq += 1;
@@ -12474,7 +12496,8 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         ce_skip_ws(src, &mut q3);
         var c3 = cg_ld_rax(code, c, *(ctx + FE_CTX_VBASE + psym2)); // 基址
         c3 = cg_st_rax(code, c3, bslot3);
-        if (ce_peek(src, q3) == 43) {
+        // `*p += v;`：`+` 后面紧跟 `=` 是**复合赋值**，不是 `*(p + i)` 的下标
+        if (ce_peek(src, q3) == 43 and not (q3 + 1 < @len(src) and src[q3 + 1] == 61)) {
             q3 += 1;
             ce_skip_ws(src, &mut q3);
             c3 = fe_expr(code, c3, src, &mut q3, err, so, sl, ns, f_off, f_len, f_start, f_np,
@@ -12496,13 +12519,20 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             q3 += 1;
             ce_skip_ws(src, &mut q3);
         }
-        if (ce_peek(src, q3) != 61) {
+        var pcop3: u8 = 0;
+        if (ce_peek(src, q3) == 61) {
+            q3 += 1;
+        } else if (ce_peek(src, q3) == 43 or ce_peek(src, q3) == 45 or ce_peek(src, q3) == 42 or
+            ce_peek(src, q3) == 47 or ce_peek(src, q3) == 37) {
+            // `*p <op>= v;`（M3-288）：读旧值 → 同一个运算符 → 写回（宽度按 pwd）
+            pcop3 = ce_peek(src, q3);
+            q3 += 2;
+        } else {
             fe_diag("selfexpr", "error[E0901]: 堆指针写 `*(", src, po2, pl2,
-                "…)`：形式必须是 `*(p + i) = v;`");
+                "…)`：形式必须是 `*(p + i) = v;` / `*(p + i) <op>= v;`");
             * err = true;
             return c3;
         }
-        q3 += 1;
         ce_skip_ws(src, &mut q3);
         c3 = fe_expr(code, c3, src, &mut q3, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
             cs, cto, ctl, nc, ctx); // 值 → rax（低 8 位就是那个字节）
@@ -12510,6 +12540,43 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             return c3;
         }
         let pwd = fe_ptr_w(ctx, psym2);
+        if (pcop3 != 0) {
+            // 复合赋值：地址 = base + index*width（rcx），旧值按宽度读进 rcx（左），
+            // 右值已在 rax（fe_expr 的约定）→ fe_emit_binop 直接把结果留在 rax，
+            // 之后的 store 序列照原样（它会重新装 rcx/rdx，再写 [rcx+rdx]）。
+            c3 = cg_ld_q_cx(code, c3, bslot3); // rcx = 基址
+            c3 = cg_fslot(code, c3, 0x48, 0x8b, 2, bslot3 + 1); // rdx = 下标
+            if (pwd == 2) {
+                *(code + c3) = 0x48; // shl rdx,1
+                * (code + (c3 + 1)) = 0xc1;
+                * (code + (c3 + 2)) = 0xe2;
+                * (code + (c3 + 3)) = 1;
+                c3 += 4;
+            } else if (pwd == 4) {
+                *(code + c3) = 0x48; // shl rdx,2
+                * (code + (c3 + 1)) = 0xc1;
+                * (code + (c3 + 2)) = 0xe2;
+                * (code + (c3 + 3)) = 2;
+                c3 += 4;
+            } else if (pwd == 8) {
+                *(code + c3) = 0x48; // shl rdx,3
+                * (code + (c3 + 1)) = 0xc1;
+                * (code + (c3 + 2)) = 0xe2;
+                * (code + (c3 + 3)) = 3;
+                c3 += 4;
+            }
+            c3 = cg_b3(code, c3, 0x48, 0x01, 0xd1); // add rcx,rdx → rcx = 地址
+            if (pwd == 1) {
+                c3 = cg_b3(code, c3, 0x0f, 0xb6, 0x09); // movzx ecx, byte [rcx]
+            } else if (pwd == 2) {
+                c3 = cg_b3(code, c3, 0x0f, 0xb7, 0x09); // movzx ecx, word [rcx]
+            } else if (pwd == 4) {
+                c3 = cg_b3(code, c3, 0x8b, 0x09, 0x90); // mov ecx,[rcx]（+nop 补齐三字节）
+            } else {
+                c3 = cg_b3(code, c3, 0x48, 0x8b, 0x09); // mov rcx,[rcx]
+            }
+            c3 = fe_emit_binop(code, c3, pcop3); // rax = 旧 op 右
+        }
         c3 = cg_ld_q_cx(code, c3, bslot3); // rcx = 基址
         c3 = cg_fslot(code, c3, 0x48, 0x8b, 2, bslot3 + 1); // mov rdx,[下标槽]
         if (pwd == 2) {
@@ -12578,8 +12645,8 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
     }
     pbase = *(ctx + FE_CTX_VBASE + psym2);
     ce_skip_ws(src, &mut cq);
-    if (ce_peek(src, cq) == 43) {
-        // `P + k`
+    if (ce_peek(src, cq) == 43 and not (cq + 1 < @len(src) and src[cq + 1] == 61)) {
+        // `P + k`（`+=` 是复合赋值，不是偏移 —— 必须排除，否则 `*P += 1` 会被当成 `*(P + <expr>)`）
         cq += 1;
         ce_skip_ws(src, &mut cq);
         if (ce_peek(src, cq) >= 48 and ce_peek(src, cq) <= 57) {
@@ -12611,13 +12678,19 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         cq += 1; // `)`（带括号的形态）
         ce_skip_ws(src, &mut cq);
     }
-    if (ce_peek(src, cq) != 61) {
-        fe_diag("selfexpr", "error[E0901]: `*(P…)` 之后不是 `=`: ", src, cq, 1,
-            " --cc=self 的指针语句只支持**写**（`*P = v;`）；解引用**读**（`let v = *P;`）与复合赋值不在固定面里");
+    if (ce_peek(src, cq) == 61) {
+        cq += 1;
+    } else if (ce_peek(src, cq) == 43 or ce_peek(src, cq) == 45 or ce_peek(src, cq) == 42 or
+        ce_peek(src, cq) == 47 or ce_peek(src, cq) == 37) {
+        // `*P += v;` 等复合赋值（M3-288）：先读旧值再按同一个运算符写回。
+        pcop = ce_peek(src, cq);
+        cq += 2;
+    } else {
+        fe_diag("selfexpr", "error[E0901]: `*(P…)` 之后不是赋值运算符: ", src, cq, 1,
+            " --cc=self 的指针语句只支持**写**（`*P = v;` / `*P += v;` 等复合赋值）；解引用**读**（`let v = *P;`）不在固定面里");
         * err = true;
         return c;
     }
-    cq += 1;
     ce_skip_ws(src, &mut cq);
     let aslot2 = cg_slot_take(ctx, 1);
     if (aslot2 == usize_max()) {
@@ -12647,6 +12720,19 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         ctl, nc, ctx);
     if (*err) {
         return c;
+    }
+    if (pcop != 0) {
+        // `*P <op>= v`：右值在 rax（fe_expr 的约定）、地址在 aslot2。
+        //   mov rdx,rax        （右值暂存）
+        //   mov rcx,[aslot2]   （地址）
+        //   mov rcx,[rcx]      （旧值 → 左）
+        //   mov rax,rdx        （右）
+        //   fe_emit_binop      （左 rcx op 右 rax → 结果 rax；与普通复合赋值同一份发射）
+        c = cg_b3(code, c, 0x48, 0x89, 0xc2);
+        c = cg_ld_q_cx(code, c, aslot2);
+        c = cg_b3(code, c, 0x48, 0x8b, 0x09);
+        c = cg_b3(code, c, 0x48, 0x89, 0xd0);
+        c = fe_emit_binop(code, c, pcop);
     }
     c = cg_ld_q_cx(code, c, aslot2); // mov rcx,[rbp-地址槽]
     c = cg_mem32(code, c, 0x48, 0x89, 0, 1, 0); // mov [rcx+0],rax
@@ -18349,7 +18435,14 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             return c;
         }
         if (vl == 0) {
-            *err = true;
+            // **静默点（M3-288 自查）**：语句不以标识符开头，且上面的专用前缀分支
+            // （裸指针写 `*P …`、`try`、可失败调用语句、方法调用…）都没认领它。
+            // 以前这里只置 err —— 用户只看到 `calc: no output produced`，
+            // 完全不知道是哪种语句形态被拒。典型情形：`*P += 1;`（指针复合赋值）
+            // 在 fe_ptr_store 的认领阶段被放行（它只认 `*P = …`），于是掉到这里。
+            fe_diag("selfexpr", "error[E0901]: 不支持的语句形态（以非标识符开头）: ", src, *pos, 12,
+                "：--cc=self 的语句必须以标识符（`let`/`var`/`return`/名字赋值/调用）或已支持的专用前缀（`*P = v;`、`try`、块）开头；`*P += v;` 这类指针复合赋值在旧版会被 fe_ptr_store 放行后落到这里（现已支持），其它形态请改写");
+            * err = true;
             return c;
         }
         // `NAME = expr` / `NAME <op>= expr`（复合赋值 `+=` `-=` `*=` `/=` `%=`）。
@@ -20065,27 +20158,27 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 var aft3 = de3;
                 ce_skip_ws(src, &mut aft3);
                 // 只有"整个操作数就是这一个符号"才走这里（`*p.f` / `*p[i]` 另说）
-                if (dsym != usize_max() and (aft3 >= @len(src) or (src[aft3] != 46 and src[aft3] !=
-                    91))) {
-                    * pos = aft3;
+                if (dsym != usize_max() and (aft3 >= @len(src) or (src[aft3] != 46 and src[aft3]
+                    != 91))) {
+                    *pos = aft3;
                     c = cg_ld_q(code, c, *(ctx + FE_CTX_VBASE + dsym)); // rax = 指针值
                     let pw3 = fe_ptr_w(ctx, dsym);
                     if (*(ctx + FE_CTX_VKIND + dsym) == FE_VK_HPTR and pw3 == 1) {
-                        * (code + c) = 0x0f; // movzx eax, byte [rax]
+                        *(code + c) = 0x0f; // movzx eax, byte [rax]
                         * (code + (c + 1)) = 0xb6;
                         * (code + (c + 2)) = 0x00;
                         c += 3;
                     } else if (*(ctx + FE_CTX_VKIND + dsym) == FE_VK_HPTR and pw3 == 2) {
-                        * (code + c) = 0x0f; // movzx eax, word [rax]
+                        *(code + c) = 0x0f; // movzx eax, word [rax]
                         * (code + (c + 1)) = 0xb7;
                         * (code + (c + 2)) = 0x00;
                         c += 3;
                     } else if (*(ctx + FE_CTX_VKIND + dsym) == FE_VK_HPTR and pw3 == 4) {
-                        * (code + c) = 0x8b; // mov eax, [rax]（零扩展）
+                        *(code + c) = 0x8b; // mov eax, [rax]（零扩展）
                         * (code + (c + 1)) = 0x00;
                         c += 2;
                     } else {
-                        * (code + c) = 0x48; // mov rax, [rax]（8 字节槽 / 宽元素/帧槽地址）
+                        *(code + c) = 0x48; // mov rax, [rax]（8 字节槽 / 宽元素/帧槽地址）
                         * (code + (c + 1)) = 0x8b;
                         * (code + (c + 2)) = 0x00;
                         c += 3;
