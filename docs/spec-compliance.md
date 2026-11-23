@@ -4685,3 +4685,22 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
 **实测**：`tests/selfhost/run.sh` **205 passed, 0 failed**。
 **下一堵墙**：合并进来的源码里的**嵌套 import**（`selfexpr.z` 自己 import 了
 `std.selfelf` / `std.selfpe` 等）不会被处理 —— 合并循环只扫主文件。
+
+## 附 371：M3-288（2026-11-23）— 自举真正开始编译后端正文；下一堵墙是"解引用读"
+
+- **嵌套 import 合并**：合并 `std.selfexpr` 之后，再扫一遍**刚合并的文本**，把
+  `std.selfelf` / `std.selfpe` 也合并进来（只做一层就够：它们只 import 固定面模块）。
+  新增 helper `fe_std_self_text`（解析 + 读源码）。
+- **合并文本的限定符剥离**：主源码的限定符改写循环**只扫主文件**，所以合并进来的正文里
+  `selfelf.emit_prog(…)` 从来没被改写。新增 `fe_pb_push_dq`：推送时剥掉 `模块.` 前缀，
+  并且**三个自举前缀互剥**（`selfexpr.z` 的正文里会调 `selfelf.` / `selfpe.`）——
+  字符串字面量与行注释整段照抄，前缀前要求标识符边界。
+- **里程碑式的实测**：`--cc=self selfhost/calc.z` 现在**真的在编译后端自己的 26k 行**，
+  并且这样报错：
+  `error[E0901]: 指针解引用读（`*pos + 2`）在**表达式位置**…`
+  —— 也就是**解引用读 `*P` 在表达式位置还不支持**，而 `std/selfexpr.z` 里用了几十处
+  （`var p = *pos + 2;`）。这是下一堵墙，形态明确、语义简单（帧槽模型下就是 `mov rax,[rax]`）。
+- **诊断加宽**：该条 E0901 原来只带 1 个字符（`.`），现在带 18 个字符，能直接看出是哪个构造
+  —— 这次就是靠它一眼定位到 `*pos + 2`。
+
+**实测**：`tests/selfhost/run.sh` **205 passed, 0 failed**。

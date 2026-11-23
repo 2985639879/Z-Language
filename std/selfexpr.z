@@ -20053,7 +20053,7 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         }
         // `*P` 解引用**读**：不在固定面里 → 显式 E0901 点名（而不是落到下面 fe_primary 的
         // 通用 "bad expression"，那样没人知道是哪种构造被拒）。
-        fe_diag("selfexpr", "error[E0901]: 指针解引用读（`*", src, *pos, 1,
+        fe_diag("selfexpr", "error[E0901]: 指针解引用读（`", src, *pos, 18,
             "…`）在**表达式位置**：--cc=self 的裸指针切片只支持**写**（`*P = v;` / `(*P)[i] = v;` / `(*P).f = v;` 作为独立语句）；读要先绑定成变量再取，或改写成 `let v = …;` 之外的形式");
         * err = true;
         return c;
@@ -23171,6 +23171,107 @@ fn fe_check_std_sort(text: str) -> bool {
 /// `<root>` 与本地模块 import **同一套**发现规则（从输入文件目录向上找 z.pkg，见
 /// fe_find_project_dir）；参考实现的 `findStdRoot`（compiler/src/pipeline.zig:634）也一样
 /// （`$Z_STD_DIR` → `<root>/std` → `./std`），本后端不读环境变量，只走 `<root>/std`。
+/// 读出标准库模块 `std/<name>.z` 的源码（自举合并用）。失败 → `*ok = false` + 空串。
+/// 把 `text` 追加进 `buf`，同时**去掉 `name.` 前缀**（合并进来的模块源码里写的是
+/// `selfelf.emit_prog(...)`；主源码的限定符改写只扫主文件，所以合并文本要在这里处理）。
+/// 字符串字面量 / 行注释整段照抄，`name` 前面必须是标识符边界，避免误伤 `xselfexpr.`。
+fn fe_pb_push_dq(buf: *mut u8, tot0: usize, text: str, name: str) -> usize {
+    var tot = tot0;
+    let nl = @len(name);
+    var i: usize = 0;
+    while (i < @len(text)) {
+        let ch = text[i];
+        if (ch == 34) {
+            *(buf + tot) = ch;
+            tot += 1;
+            i += 1;
+            while (i < @len(text)) {
+                let c2 = text[i];
+                * (buf + tot) = c2;
+                tot += 1;
+                i += 1;
+                if (c2 == 92 and i < @len(text)) {
+                    *(buf + tot) = text[i];
+                    tot += 1;
+                    i += 1;
+                    continue;
+                }
+                if (c2 == 34) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if (ch == 47 and i + 1 < @len(text) and text[i + 1] == 47) {
+            while (i < @len(text) and not is_line_end(text[i])) {
+                *(buf + tot) = text[i];
+                tot += 1;
+                i += 1;
+            }
+            continue;
+        }
+        var at_bound: bool = i == 0;
+        if (i > 0) {
+            let pc = text[i - 1];
+            at_bound = not ((pc >= 97 and pc <= 122) or (pc >= 65 and pc <= 90) or (pc >= 48 and
+                pc <= 57) or pc == 95);
+        }
+        if (at_bound and nl > 0 and i + nl + 1 <= @len(text) and text[i + nl] == 46 and
+            fe_slice_is(text, i, nl, name)) {
+            i += nl + 1; // 去掉 `name.`
+            continue;
+        }
+        // **自举三件套的限定符互引**：`std/selfexpr.z` 的正文里会调 `selfelf.emit_prog(…)` /
+        // `selfpe.wrap_pe_code(…)`，所以合并**任何**一个自举模块时都要把三个前缀都剥掉。
+        if (at_bound) {
+            var dq: usize = 0;
+            while (dq < 2) {
+                let other: str = if (dq == 0) {
+                    "selfelf"
+                } else {
+                    "selfpe"
+                };
+                dq += 1;
+                let ol = @len(other);
+                if (i + ol + 1 <= @len(text) and text[i + ol] == 46 and fe_slice_is(text, i, ol,
+                    other) and not fe_slice_is(text, i, ol, name)) {
+                    i += ol + 1;
+                    at_bound = false;
+                    break;
+                }
+            }
+            if (not at_bound) {
+                continue;
+            }
+        }
+        * (buf + tot) = ch;
+        tot += 1;
+        i += 1;
+    }
+    return tot;
+}
+
+fn fe_std_self_text(input_path: str, name: str, ok: *mut bool) -> str {
+    var spb_raw = @alloc(FE_MAX_PATH) catch |e| {
+        *ok = false;
+        return "";
+    };
+    let spb_p: *mut u8 = spb_raw as *mut u8;
+    var splen: usize = 0;
+    if (not fe_resolve_std_module(input_path, name, spb_p, &mut splen)) {
+        *ok = false;
+        @free(spb_raw, FE_MAX_PATH);
+        return "";
+    }
+    let stext = fs.fs_read_file(obs_rt.zrt_str_make(spb_p, splen)) catch |e| {
+        *ok = false;
+        @free(spb_raw, FE_MAX_PATH);
+        return "";
+    };
+    @free(spb_raw, FE_MAX_PATH);
+    return stext;
+}
+
 fn fe_resolve_std_module(input_path: str, modname: str, pb: *mut u8, outlen: *mut usize) -> bool {
     if (@len(input_path) == 0) {
         fe_diag("selfexpr", "error[E0105]: cannot resolve `import std.", modname, 0, @len(
@@ -23376,7 +23477,7 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                     @free(buf_raw, FE_MAX_SRC);
                     return "";
                 }
-                tot = fe_pb_push(buf, tot, stext, 0, @len(stext));
+                tot = fe_pb_push_dq(buf, tot, stext, src[no + 4..no + nlen]);
                 * (buf + tot) = 10;
                 tot += 1;
                 @free(spb_raw, FE_MAX_PATH);
@@ -23454,11 +23555,60 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                     @free(buf_raw, FE_MAX_SRC);
                     return "";
                 }
-                tot = fe_pb_push(buf, tot, stext, 0, @len(stext));
+                tot = fe_pb_push_dq(buf, tot, stext, src[no + 4..no + nlen]);
                 * (buf + tot) = 10;
                 tot += 1;
                 @free(spb_raw, FE_MAX_PATH);
                 @free(nb_raw, FE_MAX_MSG);
+                // **嵌套 import**（M3-288）：合并进来的源码自己也 import 了别的模块。
+                // 主循环只扫主文件，所以这里对**刚合并的文本**再查一遍。只做一层是够的：
+                // `std/selfexpr.z` 依赖 `std.selfelf` / `std.selfpe`，而这两个只 import 固定面
+                // 模块（std.fs / std.mem / std.obs_rt），不需要继续往下。
+                var dk: usize = 0;
+                while (dk < 2) {
+                    let dep: str = if (dk == 0) {
+                        "selfelf"
+                    } else {
+                        "selfpe"
+                    };
+                    let depfull: str = if (dk == 0) {
+                        "std.selfelf"
+                    } else {
+                        "std.selfpe"
+                    };
+                    dk += 1;
+                    if (not fe_has_import(stext, depfull)) {
+                        continue;
+                    }
+                    if (imn < FE_MAX_IMPORTS) {
+                        *((&mut imoff[0]) as *mut usize + imn) = narea_len;
+                        * ((&mut imlen[0]) as *mut usize + imn) = @len(dep);
+                        narea_len = fe_pb_push(narea, narea_len, dep, 0, @len(dep));
+                        imn += 1;
+                    }
+                    var dok: bool = true;
+                    let dtext = fe_std_self_text(input_path, dep, &mut dok);
+                    if (not dok) {
+                        fe_diag("selfexpr", "error[E0105]: cannot read a std.self* module", src,
+                            0, 0, " that the self-hosted backend imports");
+                        * ok = false;
+                        @free(narea_raw, FE_MAX_MSG);
+                        @free(buf_raw, FE_MAX_SRC);
+                        return "";
+                    }
+                    if (tot + @len(dtext) + 1 > FE_MAX_SRC) {
+                        fe_diag("selfexpr",
+                            "error[E0901]: merged source exceeds FE_MAX_SRC while importing a dependency",
+                            src, 0, 0, "");
+                        * ok = false;
+                        @free(narea_raw, FE_MAX_MSG);
+                        @free(buf_raw, FE_MAX_SRC);
+                        return "";
+                    }
+                    tot = fe_pb_push_dq(buf, tot, dtext, dep);
+                    * (buf + tot) = 10;
+                    tot += 1;
+                }
                 continue;
             }
             if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.core")) {
