@@ -23131,20 +23131,48 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 if (stk_n % 2 == 1) {
                     stk_k += 8; // 补齐到 16 的倍数：call 处 rsp 必须 16 对齐
                 }
-                * (code + c) = 0x48; // sub rsp,K
-                * (code + (c + 1)) = 0x83;
-                * (code + (c + 2)) = 0xec;
-                * (code + (c + 3)) = stk_k as u8;
-                c += 4;
+                // **编码宽度**（M3-288 本轮，自举第 2 阶段的根因）：
+                // `48 83 EC ib` 的立即数是**符号扩展的 imm8**（-128..127）！`stk_k > 127`
+                // 时 `as u8` 会被当成负数 ⇒ `sub rsp,-96` 实际是 `add rsp,96`，实参不但
+                // 没进栈、还写坏了调用方自己的帧（段错误或被调方读到 0）。
+                // 20 个以上的实参槽（= 16 个以上栈实参，K ≥ 128）就踩这条 —— `fe_block`
+                // 有 **24** 个形参，于是"自己编出来的编译器一编译真程序就段错误"。
+                // 超出 imm8 时改用 `48 81 EC id`（imm32）。
+                if (stk_k <= 127) {
+                    *(code + c) = 0x48; // sub rsp,imm8
+                    * (code + (c + 1)) = 0x83;
+                    * (code + (c + 2)) = 0xec;
+                    * (code + (c + 3)) = stk_k as u8;
+                    c += 4;
+                } else {
+                    *(code + c) = 0x48; // sub rsp,imm32
+                    * (code + (c + 1)) = 0x81;
+                    * (code + (c + 2)) = 0xec;
+                    put32le(code, c + 3, stk_k as u32);
+                    c += 7;
+                }
                 var si2: usize = 0;
                 while (si2 < stk_n) {
                     c = cg_ld_q(code, c, abase + FE_MAX_REGS + si2); // mov rax,[rbp-实参槽]
-                    * (code + c) = 0x48; // mov [rsp+8*si2],rax
-                    * (code + (c + 1)) = 0x89;
-                    * (code + (c + 2)) = 0x44;
-                    * (code + (c + 3)) = 0x24;
-                    * (code + (c + 4)) = (si2 * 8) as u8;
-                    c += 5;
+                    // **同上：`mov [rsp+disp8]` 的 disp8 也是符号扩展的**。`si2*8 > 127`
+                    // （第 17 个及以后的栈实参）以前被写成负数位移 ⇒ 实参写到 `rsp-0x80`
+                    // 一带，被调方在 `[rbp+16+…]` 读到的是别的栈内容（实测读回 0）。
+                    // 超过 127 改用 SIB + disp32 形态 `48 89 84 24 id`。
+                    if (si2 * 8 <= 127) {
+                        *(code + c) = 0x48; // mov [rsp+disp8],rax
+                        * (code + (c + 1)) = 0x89;
+                        * (code + (c + 2)) = 0x44;
+                        * (code + (c + 3)) = 0x24;
+                        * (code + (c + 4)) = (si2 * 8) as u8;
+                        c += 5;
+                    } else {
+                        *(code + c) = 0x48; // mov [rsp+disp32],rax
+                        * (code + (c + 1)) = 0x89;
+                        * (code + (c + 2)) = 0x84;
+                        * (code + (c + 3)) = 0x24;
+                        put32le(code, c + 4, (si2 * 8) as u32);
+                        c += 8;
+                    }
                     si2 += 1;
                 }
             }
@@ -23217,11 +23245,20 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             c += 5;
             if (stk_k > 0) {
                 // 紧贴 call 之后恢复栈（rax 里的返回值不受影响）
-                *(code + c) = 0x48; // add rsp,K
-                * (code + (c + 1)) = 0x83;
-                * (code + (c + 2)) = 0xc4;
-                * (code + (c + 3)) = stk_k as u8;
-                c += 4;
+                // 同上：imm8 是符号扩展的，K > 127 必须用 imm32（与 `sub rsp` 同一判据）。
+                if (stk_k <= 127) {
+                    *(code + c) = 0x48; // add rsp,imm8
+                    * (code + (c + 1)) = 0x83;
+                    * (code + (c + 2)) = 0xc4;
+                    * (code + (c + 3)) = stk_k as u8;
+                    c += 4;
+                } else {
+                    *(code + c) = 0x48; // add rsp,imm32
+                    * (code + (c + 1)) = 0x81;
+                    * (code + (c + 2)) = 0xc4;
+                    put32le(code, c + 3, stk_k as u32);
+                    c += 7;
+                }
             }
             // `-> str` 的返回值：`call` 之后**紧贴地**把两个字溢出进调用方给的两格
             // （rax = ptr → ptr 槽、rdx = len → len 槽）。这之后 rdx 的值就没人依赖了，
