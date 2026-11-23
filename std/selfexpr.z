@@ -3777,7 +3777,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_K_AB + FE_MAX_CONSTS or FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SW !=
         FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR or FE_CTX_ETO != FE_CTX_OVF_SITES + FE_MAX_OVF or
         FE_CTX_ETL != FE_CTX_ETO + FE_MAX_SYMS or FE_CTX_FN_W != FE_CTX_ETL + FE_MAX_SYMS or
-        FE_CTX_E_PW != FE_CTX_FN_W + FE_MAX_FNS or FE_CTX_SIZE != FE_CTX_E_PW + FE_CTX_E_PW_N) {
+        FE_CTX_E_PW != FE_CTX_FN_W + FE_MAX_FNS or FE_CTX_LCONT2 != FE_CTX_E_PW + FE_CTX_E_PW_N or
+        FE_CTX_LBRK2 != FE_CTX_LCONT2 + FE_LDEPTH_MAX or FE_CTX_LBRKN2 != FE_CTX_LBRK2 +
+        FE_LDEPTH_MAX * FE_LBRK_STRIDE or FE_CTX_SIZE != FE_CTX_LBRKN2 + FE_LDEPTH_MAX) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
             "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -3810,7 +3812,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SW != FE_CTX_K_ELEM + FE_MAX_CONSTS *
         CT_MAX_ARR or FE_CTX_ETO != FE_CTX_OVF_SITES + FE_MAX_OVF or FE_CTX_ETL != FE_CTX_ETO +
         FE_MAX_SYMS or FE_CTX_FN_W != FE_CTX_ETL + FE_MAX_SYMS or FE_CTX_E_PW != FE_CTX_FN_W +
-        FE_MAX_FNS or FE_CTX_SIZE != FE_CTX_E_PW + FE_CTX_E_PW_N) {
+        FE_MAX_FNS or FE_CTX_LCONT2 != FE_CTX_E_PW + FE_CTX_E_PW_N or FE_CTX_LBRK2 != FE_CTX_LCONT2
+        + FE_LDEPTH_MAX or FE_CTX_LBRKN2 != FE_CTX_LBRK2 + FE_LDEPTH_MAX * FE_LBRK_STRIDE or
+        FE_CTX_SIZE != FE_CTX_LBRKN2 + FE_LDEPTH_MAX) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：数据段/重定位区必须整体落在定宽表区之后）",
             "：这是**后端自身的缺陷**（插表/抬上限时漏了同步常量），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -4809,7 +4813,12 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             // 多个寄存器槽、要么要特殊搬运，跨"寄存器 / 栈"边界会让调用方与被调方对位置的
             // 算法分叉（静默错位）。这一条把它们在**序言里**统一具名拒绝。
             if (preg >= FE_MAX_REGS) {
-                if (*(ctx + FE_CTX_VKIND + pidx) == FE_VK_REF or psi != usize_max() or arrv != 0) {
+                // **切片/`str` 在栈位置是允许的**（M3-288）：两个字分别落在相邻两个栈槽，
+                // 调用方（`sub rsp,K` + 逐槽拷贝）与被调方（`[rbp+16+8*(i-4)]`）用的是同一套
+                // 布局，不存在"寄存器/栈边界"错位。自举必需：`fe_diag(a,b,c,d,e,extra: str)`
+                // 的第 6 个形参就是它。
+                if (*(sym_arr as *mut usize + pidx) != FE_VK_SLICE and (*(ctx + FE_CTX_VKIND +
+                    pidx) == FE_VK_REF or psi != usize_max() or arrv != 0)) {
                     fe_diag("selfexpr", "error[E0901]: `", src, no, nl,
                         "` 的第 5 个及以后的形参：--cc=self 的栈传参只支持**标量**形参（切片 / `str` / 结构体按值 / 引用形参要多个寄存器槽或特殊搬运），显式拒绝");
                     err = true;
@@ -4920,11 +4929,18 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                     err = true;
                     break;
                 }
-                * (code + c) = 0x48;
-                * (code + (c + 1)) = 0x89;
-                * (code + (c + 2)) = cg_arg_st_modrm(preg); // mov [rbp-ptr 槽],reg[preg]
-                put32le(code, c + 3, (4294967296 - ((base + 1) * 8)) as u32);
-                c += 7;
+                if (preg >= FE_MAX_REGS) {
+                    // **整个两字值都在栈上**（M3-288）：ptr 从 `[rbp+16+8*(preg-4)]` 读。
+                    c = cg_mem32(code, c, 0x48, 0x8b, 0, 5, (16 + (preg - FE_MAX_REGS) * 8) as
+                        u32);
+                    c = cg_st_rax(code, c, base); // ptr 槽
+                } else {
+                    *(code + c) = 0x48;
+                    * (code + (c + 1)) = 0x89;
+                    * (code + (c + 2)) = cg_arg_st_modrm(preg); // mov [rbp-ptr 槽],reg[preg]
+                    put32le(code, c + 3, (4294967296 - ((base + 1) * 8)) as u32);
+                    c += 7;
+                }
                 if (preg + 1 >= FE_MAX_REGS) {
                     // **`len` 落在栈上**（M3-288）：形参槽位 3 = rcx 是最后一个整型实参寄存器，
                     // 所以"从 3 开始的两格值"第二格在栈上。以前这里用 `cg_arg_st_modrm(preg+1)`
@@ -5941,7 +5957,24 @@ const FE_CTX_E_PW: usize = 71277;
 /// const→const 算术**（`FE_MAX_ERRORS + 1` 会报"超出编译期求值范围"）。改 `FE_MAX_ERRORS`
 /// 时**必须同步**这里；ctx 布局断言（`FE_CTX_SIZE == FE_CTX_E_PW + FE_CTX_E_PW_N`）会在漏改时响亮失败。
 const FE_CTX_E_PW_N: usize = 17;
-const FE_CTX_SIZE: usize = 71294;
+/// **循环记账表**（M3-288 追加在 ctx 尾部）。
+/// 背景：`FE_CTX_LCONT` / `FE_CTX_LBRK` / `FE_CTX_LBRKN`（1976/1980/1996）挤在定宽表区里，
+/// **深度维只有 4**、**每层 break 只有 4 格**：
+///   * 一个循环里第 5 条 `break` → `bn2 >= 4` → `*err = true`，**零诊断**（自举实测：
+///     `compile_prog_exit` 的 while 里正好 6 条 break，于是整个自举跑到这里就静默失败）；
+///   * `fe_block` 允许 `depth <= 8`，深度 ≥ 4 的循环也会越界写。
+/// 处理：在 ctx **尾部**追加三张够用的表（偏移是新字面量，不动定宽表区的既有编号，
+/// 免得再算一遍 70 多个 FE_CTX_*）；旧的三格保持原样（16 格浪费，可接受的代价）。
+///   [FE_CTX_LCONT2 .. +FE_LDEPTH_MAX)                  每层 continue 目标
+///   [FE_CTX_LBRK2  .. +FE_LDEPTH_MAX*FE_LBRK_STRIDE)    每层最多 FE_LBRK_STRIDE 处待回填 break
+///   [FE_CTX_LBRKN2 .. +FE_LDEPTH_MAX)                  每层 break 计数
+/// 越界一律**具名**拒绝（见 break / while / for 三处）。
+const FE_LDEPTH_MAX: usize = 9;
+const FE_LBRK_STRIDE: usize = 32;
+const FE_CTX_LCONT2: usize = 71294;
+const FE_CTX_LBRK2: usize = 71303;
+const FE_CTX_LBRKN2: usize = 71591;
+const FE_CTX_SIZE: usize = 71600;
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
 const FE_MAX_DEFERS: usize = 64;
 /// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
@@ -14921,8 +14954,14 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             }
             let ld6 = *(ctx + FE_CTX_LDEPTH);
             if (ld6 < 4) {
-                *(ctx + FE_CTX_LCONT + ld6) = usize_max(); // for 暂不支持 continue
-                * (ctx + FE_CTX_LBRKN + ld6) = 0;
+                *(ctx + FE_CTX_LCONT2 + ld6) = usize_max(); // for 暂不支持 continue
+                * (ctx + FE_CTX_LBRKN2 + ld6) = 0;
+                if (ld6 + 1 >= FE_LDEPTH_MAX) {
+                    fe_diag("selfexpr", "error[E0901]: 循环嵌套深度超过 ", src, *pos, 5,
+                        "（FE_LDEPTH_MAX = 9 层）：--cc=self 的 break/continue 记账表按深度分格，超了就装不下；把内层循环提成函数");
+                    * err = true;
+                    return c;
+                }
                 * (ctx + FE_CTX_LDEPTH) = ld6 + 1;
             }
             // 元素类型：结构体元素占 nfe6 个槽（循环变量按值拷 nfe6 个字段）；evk6 = 循环变量
@@ -15085,8 +15124,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             if (ld6 < 4) {
                 *(ctx + FE_CTX_LDEPTH) = ld6;
                 var bk6: usize = 0;
-                while (bk6 < *(ctx + FE_CTX_LBRKN + ld6)) {
-                    let site6 = *(ctx + FE_CTX_LBRK + ld6 * 4 + bk6);
+                while (bk6 < *(ctx + FE_CTX_LBRKN2 + ld6)) {
+                    let site6 = *(ctx + FE_CTX_LBRK2 + ld6 * FE_LBRK_STRIDE + bk6);
                     put32le(code, site6 + 1, ((c as i64) - ((site6 + 5) as i64)) as u32);
                     bk6 += 1;
                 }
@@ -15108,13 +15147,24 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 return c;
             }
             let dep2 = ld2 - 1;
-            let bn2 = *(ctx + FE_CTX_LBRKN + dep2);
-            if (bn2 >= 4) {
-                *err = true;
+            if (dep2 >= FE_LDEPTH_MAX) {
+                // **静默点（M3-288 自查）**：循环嵌套深度超过记账表
+                fe_diag("selfexpr", "error[E0901]: 循环嵌套深度超过 ", src, *pos, 5,
+                    "（FE_LDEPTH_MAX = 9 层）：--cc=self 的 break/continue 记账表按深度分格，超了就装不下；把内层循环提成函数");
+                * err = true;
                 return c;
             }
-            * (ctx + FE_CTX_LBRK + dep2 * 4 + bn2) = c;
-            * (ctx + FE_CTX_LBRKN + dep2) = bn2 + 1;
+            let bn2 = *(ctx + FE_CTX_LBRKN2 + dep2);
+            if (bn2 >= FE_LBRK_STRIDE) {
+                // **静默点（M3-288 自查）**：以前这里是 `bn2 >= 4 → *err = true`，**没有任何诊断**
+                // —— 一个循环里第 5 条 `break` 就让整个编译静默失败（自举就卡在这条）。
+                fe_diag("selfexpr", "error[E0901]: 同一个循环里的 `break` 超过 ", src, *pos, 5,
+                    " 条（FE_LBRK_STRIDE = 32 个待回填位置）：--cc=self 把每个 break 的 jmp 偏移攒起来统一回填，超了就装不下；把循环拆小，或用 `if cond { break; }` 合并出口");
+                * err = true;
+                return c;
+            }
+            * (ctx + FE_CTX_LBRK2 + dep2 * FE_LBRK_STRIDE + bn2) = c;
+            * (ctx + FE_CTX_LBRKN2 + dep2) = bn2 + 1;
             * (code + c) = 0xe9;
             put32le(code, c + 1, 0);
             c += 5;
@@ -15131,7 +15181,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 *err = true;
                 return c;
             }
-            let tgt = *(ctx + FE_CTX_LCONT + ld3 - 1);
+            let tgt = *(ctx + FE_CTX_LCONT2 + ld3 - 1);
             if (tgt == usize_max()) {
                 *err = true; // `for` 循环暂不支持 continue（如实拒绝，不静默生成错代码）
                 return c;
@@ -15152,8 +15202,14 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             * pos += 1;
             let ld = *(ctx + FE_CTX_LDEPTH);
             if (ld < 4) {
-                *(ctx + FE_CTX_LCONT + ld) = c;
-                * (ctx + FE_CTX_LBRKN + ld) = 0;
+                *(ctx + FE_CTX_LCONT2 + ld) = c;
+                * (ctx + FE_CTX_LBRKN2 + ld) = 0;
+                if (ld + 1 >= FE_LDEPTH_MAX) {
+                    fe_diag("selfexpr", "error[E0901]: 循环嵌套深度超过 ", src, *pos, 5,
+                        "（FE_LDEPTH_MAX = 9 层）：--cc=self 的 break/continue 记账表按深度分格，超了就装不下；把内层循环提成函数");
+                    * err = true;
+                    return c;
+                }
                 * (ctx + FE_CTX_LDEPTH) = ld + 1;
             }
             let check_pos = c;
@@ -15199,8 +15255,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             if (ld < 4) {
                 *(ctx + FE_CTX_LDEPTH) = ld;
                 var bk: usize = 0;
-                while (bk < *(ctx + FE_CTX_LBRKN + ld)) {
-                    let site = *(ctx + FE_CTX_LBRK + ld * 4 + bk);
+                while (bk < *(ctx + FE_CTX_LBRKN2 + ld)) {
+                    let site = *(ctx + FE_CTX_LBRK2 + ld * FE_LBRK_STRIDE + bk);
                     put32le(code, site + 1, ((c as i64) - ((site + 5) as i64)) as u32);
                     bk += 1;
                 }
@@ -20281,6 +20337,24 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         {
             var dq3 = *pos + 1;
             ce_skip_ws(src, &mut dq3);
+            // **`*(P)` 括号形态**（M3-288）：`*(done) == 0` 里的读。
+            var had_paren = false;
+            var paren_end = usize_max();
+            if (ce_peek(src, dq3) == 40) {
+                var pq3 = dq3 + 1;
+                ce_skip_ws(src, &mut pq3);
+                let po3 = pq3;
+                let pe3 = sx_scan_ident(src, pq3);
+                if (pe3 > po3) {
+                    var pr3 = pe3;
+                    ce_skip_ws(src, &mut pr3);
+                    if (pr3 < @len(src) and src[pr3] == 41) {
+                        had_paren = true;
+                        paren_end = pr3 + 1;
+                        dq3 = po3;
+                    }
+                }
+            }
             let do3 = dq3;
             let de3 = sx_scan_ident(src, dq3);
             if (de3 > do3) {
@@ -20290,7 +20364,11 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 // 只有"整个操作数就是这一个符号"才走这里（`*p.f` / `*p[i]` 另说）
                 if (dsym != usize_max() and (aft3 >= @len(src) or (src[aft3] != 46 and src[aft3]
                     != 91))) {
-                    *pos = aft3;
+                    *pos = if (had_paren) {
+                        paren_end
+                    } else {
+                        aft3
+                    };
                     c = cg_ld_q(code, c, *(ctx + FE_CTX_VBASE + dsym)); // rax = 指针值
                     let pw3 = fe_ptr_w(ctx, dsym);
                     if (*(ctx + FE_CTX_VKIND + dsym) == FE_VK_HPTR and pw3 == 1) {

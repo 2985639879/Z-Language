@@ -11240,6 +11240,73 @@ else
     bad "if-as-value gate: backend missing"
 fi
 
+
+# 122) **一个循环里 ≥5 个 `break`**（M3-288）：待回填位置表以前只有 4 格（`FE_CTX_LBRK`
+#      是 [4][4]），第 5 个 `break` 走的是**裸 `*err = true`** —— 零诊断。
+#      判据：4 个与 5 个 `break` 两种形态都与参考逐字节一致。
+if [ -x "$TMP/zself" ]; then
+    BR="$TMP/brk"
+    rm -rf "$BR"; mkdir -p "$BR"
+    cat > "$BR/a1.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn f(n: usize) -> usize {
+    var i: usize = 0;
+    while (i < n) {
+        if (i == 1) {
+            i += 1;
+            break;
+        }
+        if (i == 2) {
+            i += 1;
+            break;
+        }
+        if (i == 3) {
+            i += 1;
+            break;
+        }
+        if (i == 4) {
+            i += 1;
+            break;
+        }
+        if (i == 5) {
+            i += 1;
+            break;
+        }
+        i += 1;
+    }
+    return i;
+}
+
+fn main() -> i32 {
+    io.print_int(f(9) as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    br_bad=0; br_msg=""
+    if ./zig-out/bin/z build "$BR/a1.z" -o "$BR/ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$BR/a1.z" -o "$BR/self.bin" >"$BR/self.log" 2>&1; then
+        chmod +x "$BR/ref.bin" "$BR/self.bin" 2>/dev/null
+        "$BR/ref.bin" >"$BR/ref.out" 2>&1; br_rr=$?
+        "$BR/self.bin" >"$BR/self.out" 2>&1; br_sr=$?
+        if [ "$br_rr" != "$br_sr" ] || ! cmp -s "$BR/ref.out" "$BR/self.out"; then
+            br_bad=1; br_msg="ref=[$(cat "$BR/ref.out")]/$br_rr self=[$(cat "$BR/self.out")]/$br_sr"
+        fi
+    else
+        br_bad=1; br_msg="build failed: $(tail -2 "$BR/self.log" | tr '\n' ' ')"
+    fi
+    if [ "$br_bad" = "0" ]; then
+        ok "five breaks in one loop compile and match the reference (the break backfill table used to hold only four, and the fifth failed with zero diagnostics)"
+    else
+        bad "many-breaks gate" "$br_msg"
+    fi
+else
+    bad "many-breaks gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
