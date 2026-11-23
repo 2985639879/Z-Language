@@ -16,7 +16,7 @@ after a 344832-byte region`），表现为**静默失败**（rc=2 无诊断，�
 """
 import re,io,sys
 SRC,DST=sys.argv[1],sys.argv[2]
-NEW={'FE_MAX_FNS':512,'FE_MAX_SYMS':256,'FE_MAX_STRUCTS':32,'FE_MAX_ERRORS':16}
+NEW={'FE_MAX_FNS':1024,'FE_MAX_SYMS':512,'FE_MAX_STRUCTS':32,'FE_MAX_ERRORS':16}
 t=io.open(SRC,encoding='utf-8').read()
 for k,v in NEW.items():
     t=re.sub(r'const %s: usize = \d+;'%k,'const %s: usize = %d;'%(k,v),t)
@@ -25,6 +25,7 @@ def cget(txt,name):
 FNS=cget(t,'FE_MAX_FNS'); SYMS=cget(t,'FE_MAX_SYMS'); STS=cget(t,'FE_MAX_STRUCTS'); ERR=cget(t,'FE_MAX_ERRORS')
 FLD=cget(t,'FE_MAX_FIELDS'); CONSTS=cget(t,'FE_MAX_CONSTS'); CTA=cget(t,'CT_MAX_ARR')
 DEF=cget(t,'FE_MAX_DEFERS'); PATCHES=cget(t,'FE_MAX_PATCHES'); CALLS=cget(t,'FE_MAX_CALLS'); OVF=cget(t,'FE_MAX_OVF')
+LDEPTH=cget(t,'FE_LDEPTH_MAX'); LSTRIDE=cget(t,'FE_LBRK_STRIDE')
 # ordered (name,width)
 lay=[('FE_CTX_ST_OFF',STS),('FE_CTX_ST_LEN',STS),('FE_CTX_ST_NF',STS),
      ('FE_CTX_FLD_OFF',STS*FLD),('FE_CTX_FLD_LEN',STS*FLD),
@@ -34,7 +35,7 @@ lay=[('FE_CTX_ST_OFF',STS),('FE_CTX_ST_LEN',STS),('FE_CTX_ST_NF',STS),
      ('FE_CTX_FALL',1),('FE_CTX_SLOT',1),('FE_CTX_RET',1),('FE_CTX_PE',1),('FE_CTX_MAIN',1),('FE_CTX_LDEPTH',1),
      ('FE_CTX_INTRY',1),('FE_CTX_LCONT',4),('FE_CTX_LBRK',16),('FE_CTX_LBRKN',4),
      ('FE_CTX_FN_O',FNS),('FE_CTX_FN_L',FNS),('FE_CTX_FN_R',FNS),('FE_CTX_FN_F',FNS),('FE_CTX_FN_N',1),
-     ('FE_CTX_LASTK',10),('FE_CTX_E_PM',1),('FE_CTX_SRET',1),('FE_CTX_TAILK',1),('FE_CTX_TAILD',1),
+     ('FE_CTX_LASTK',LDEPTH+1),('FE_CTX_E_PM',1),('FE_CTX_SRET',1),('FE_CTX_TAILK',1),('FE_CTX_TAILD',1),
      ('FE_CTX_POOL_END',0),      # right edge of fixed-table area
      ('FE_CTX_DATA_LEN',1),('FE_CTX_NPATCH',1),('FE_CTX_PATCH_SITES',PATCHES),('FE_CTX_PATCH_DATA',PATCHES),
      ('FE_CTX_PSRET',1),('FE_CTX_PSREG',1),('FE_CTX_CALLSRET',CALLS),
@@ -48,7 +49,12 @@ lay=[('FE_CTX_ST_OFF',STS),('FE_CTX_ST_LEN',STS),('FE_CTX_ST_NF',STS),
      ('FE_CTX_SW',SYMS),
      ('FE_CTX_OVF_N',1),('FE_CTX_OVF_SITES',OVF),
      ('FE_CTX_ETO',SYMS),('FE_CTX_ETL',SYMS),('FE_CTX_FN_W',FNS),
-     ('FE_CTX_E_PW',ERR+1)]
+     ('FE_CTX_E_PW',ERR+1),
+     # M3-288 第 6 轮加进来、脚本一直没跟上的五张表（顺序照布局断言）：
+     # LCONT2 = E_PW + E_PW_N；LBRK2 = LCONT2 + LDEPTH；LBRKN2 = LBRK2 + LDEPTH*STRIDE；
+     # RETA = LBRKN2 + LDEPTH；RETU = RETA + 1；SIZE = RETU + 1
+     ('FE_CTX_LCONT2',LDEPTH),('FE_CTX_LBRK2',LDEPTH*LSTRIDE),('FE_CTX_LBRKN2',LDEPTH),
+     ('FE_CTX_RETA',1),('FE_CTX_RETU',1)]
 off={}; cur=0
 for name,w in lay:
     off[name]=cur

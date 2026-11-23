@@ -760,8 +760,10 @@ fn fe_sym_full(ns: usize) -> bool {
     if (ns < FE_MAX_SYMS) {
         return false;
     }
+    // 消息里**不再写死数字**（历史缺陷：这里一直印 "=32"，而常量早已是 256 ——
+    // 维护者按 32 去拆函数，白忙）。数值以 `const FE_MAX_SYMS` 为准。
     fe_diag("selfexpr",
-        "error[E0901]: 单函数符号表预算 FE_MAX_SYMS（=32 个名字，含形参、局部变量、临时字符串/枚举值）用尽：本后端的定宽符号表装不下（把函数拆小，或减少同函数里的局部变量）",
+        "error[E0901]: 单函数符号表预算 FE_MAX_SYMS 用尽：本后端的定宽符号表装不下（含形参、局部变量、临时字符串/枚举值 —— 见 `const FE_MAX_SYMS`；把函数拆小，或减少同函数里的局部变量）",
         "", 0, 0, "");
     return true;
 }
@@ -3078,7 +3080,7 @@ const FE_MAX_CALLS: usize = 8192;
 /// 超过就 `*err = true` 干净报错（绝不越界写 ctx）。改这个值必须同时改：
 /// 本常量、ctx 布局（FE_CTX_* 自 152 起的五张 per-符号表与 FE_CTX_SIZE）、
 /// fe_ctx_zero() 的数组长度、fe32()（名字数组长度）。
-const FE_MAX_SYMS: usize = 256;
+const FE_MAX_SYMS: usize = 512;
 
 /// PE（Windows x64）模式：把同一份源码编成 `.exe`（入口 = main，出口 = ExitProcess）。
 /// 边界（如实）：PE 模式下 `write_str`/`write_int` 会编译失败（尚未接 WriteFile），
@@ -3779,24 +3781,25 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     if (FE_CTX_VBASE != FE_CTX_VKIND + FE_MAX_SYMS or FE_CTX_ARR != FE_CTX_VBASE + FE_MAX_SYMS
         or FE_CTX_U8SL != FE_CTX_ARR + FE_MAX_SYMS or FE_CTX_ELEM != FE_CTX_U8SL + FE_MAX_SYMS or
         FE_CTX_ENUMS < FE_CTX_ELEM + FE_MAX_SYMS or FE_CTX_E_T + FE_MAX_ERRORS > FE_CTX_E_N or
-        FE_CTX_FN_F + FE_MAX_FNS > FE_CTX_FN_N or FE_CTX_LASTK + 10 > FE_CTX_SIZE or FE_CTX_E_PM !=
-        FE_CTX_LASTK + 10 or FE_CTX_SRET != FE_CTX_POOL_END - 3 or FE_CTX_TAILK != FE_CTX_SRET + 1
-        or FE_CTX_TAILD != FE_CTX_TAILK + 1 or FE_CTX_POOL_END != FE_CTX_TAILD + 1 or FE_CTX_FLD_TO
-        != FE_CTX_IOIMP + 1 or FE_CTX_FLD_TL != FE_CTX_FLD_TO + FE_MAX_STRUCTS * FE_MAX_FIELDS or
-        FE_CTX_DATA_PTR != FE_CTX_FLD_TL + FE_MAX_STRUCTS * FE_MAX_FIELDS or FE_CTX_U64W !=
-        FE_CTX_DATA_PTR + 1 or FE_CTX_DEFER != FE_CTX_U64W + FE_MAX_SYMS or FE_CTX_DEF_N !=
-        FE_CTX_DEFER + FE_MAX_DEFERS * 2 or FE_CTX_DEF_SAV != FE_CTX_DEF_N + 1 or FE_CTX_EINF !=
-        FE_CTX_DEF_SAV + 1 or FE_CTX_SPEND != FE_CTX_EINF + 1 or FE_CTX_RETS != FE_CTX_SPEND + 1 or
-        FE_CTX_FN_S != FE_CTX_RETS + 1 or FE_CTX_K_OFF != FE_CTX_FN_S + FE_MAX_FNS or FE_CTX_K_LEN
-        != FE_CTX_K_OFF + FE_MAX_CONSTS or FE_CTX_K_K != FE_CTX_K_LEN + FE_MAX_CONSTS or FE_CTX_K_V
-        != FE_CTX_K_K + FE_MAX_CONSTS or FE_CTX_K_AB != FE_CTX_K_V + FE_MAX_CONSTS or FE_CTX_K_AL !=
-        FE_CTX_K_AB + FE_MAX_CONSTS or FE_CTX_K_ELEM != FE_CTX_K_AL + FE_MAX_CONSTS or FE_CTX_SW !=
-        FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR or FE_CTX_ETO != FE_CTX_OVF_SITES + FE_MAX_OVF or
-        FE_CTX_ETL != FE_CTX_ETO + FE_MAX_SYMS or FE_CTX_FN_W != FE_CTX_ETL + FE_MAX_SYMS or
-        FE_CTX_E_PW != FE_CTX_FN_W + FE_MAX_FNS or FE_CTX_LCONT2 != FE_CTX_E_PW + FE_CTX_E_PW_N or
-        FE_CTX_LBRK2 != FE_CTX_LCONT2 + FE_LDEPTH_MAX or FE_CTX_LBRKN2 != FE_CTX_LBRK2 +
-        FE_LDEPTH_MAX * FE_LBRK_STRIDE or FE_CTX_RETA != FE_CTX_LBRKN2 + FE_LDEPTH_MAX or
-        FE_CTX_RETU != FE_CTX_RETA + 1 or FE_CTX_SIZE != FE_CTX_RETU + 1) {
+        FE_CTX_FN_F + FE_MAX_FNS > FE_CTX_FN_N or FE_CTX_LASTK + FE_LDEPTH_MAX + 1 > FE_CTX_SIZE or
+        FE_CTX_E_PM != FE_CTX_LASTK + FE_LDEPTH_MAX + 1 or FE_CTX_SRET != FE_CTX_POOL_END - 3 or FE_CTX_TAILK !=
+        FE_CTX_SRET + 1 or FE_CTX_TAILD != FE_CTX_TAILK + 1 or FE_CTX_POOL_END != FE_CTX_TAILD + 1
+        or FE_CTX_FLD_TO != FE_CTX_IOIMP + 1 or FE_CTX_FLD_TL != FE_CTX_FLD_TO + FE_MAX_STRUCTS *
+        FE_MAX_FIELDS or FE_CTX_DATA_PTR != FE_CTX_FLD_TL + FE_MAX_STRUCTS * FE_MAX_FIELDS or
+        FE_CTX_U64W != FE_CTX_DATA_PTR + 1 or FE_CTX_DEFER != FE_CTX_U64W + FE_MAX_SYMS or
+        FE_CTX_DEF_N != FE_CTX_DEFER + FE_MAX_DEFERS * 2 or FE_CTX_DEF_SAV != FE_CTX_DEF_N + 1 or
+        FE_CTX_EINF != FE_CTX_DEF_SAV + 1 or FE_CTX_SPEND != FE_CTX_EINF + 1 or FE_CTX_RETS !=
+        FE_CTX_SPEND + 1 or FE_CTX_FN_S != FE_CTX_RETS + 1 or FE_CTX_K_OFF != FE_CTX_FN_S +
+        FE_MAX_FNS or FE_CTX_K_LEN != FE_CTX_K_OFF + FE_MAX_CONSTS or FE_CTX_K_K != FE_CTX_K_LEN +
+        FE_MAX_CONSTS or FE_CTX_K_V != FE_CTX_K_K + FE_MAX_CONSTS or FE_CTX_K_AB != FE_CTX_K_V +
+        FE_MAX_CONSTS or FE_CTX_K_AL != FE_CTX_K_AB + FE_MAX_CONSTS or FE_CTX_K_ELEM != FE_CTX_K_AL
+        + FE_MAX_CONSTS or FE_CTX_SW != FE_CTX_K_ELEM + FE_MAX_CONSTS * CT_MAX_ARR or FE_CTX_ETO !=
+        FE_CTX_OVF_SITES + FE_MAX_OVF or FE_CTX_ETL != FE_CTX_ETO + FE_MAX_SYMS or FE_CTX_FN_W !=
+        FE_CTX_ETL + FE_MAX_SYMS or FE_CTX_E_PW != FE_CTX_FN_W + FE_MAX_FNS or FE_CTX_LCONT2 !=
+        FE_CTX_E_PW + FE_CTX_E_PW_N or FE_CTX_LBRK2 != FE_CTX_LCONT2 + FE_LDEPTH_MAX or
+        FE_CTX_LBRKN2 != FE_CTX_LBRK2 + FE_LDEPTH_MAX * FE_LBRK_STRIDE or FE_CTX_RETA !=
+        FE_CTX_LBRKN2 + FE_LDEPTH_MAX or FE_CTX_RETU != FE_CTX_RETA + 1 or FE_CTX_SIZE !=
+        FE_CTX_RETU + 1) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
             "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -5844,33 +5847,33 @@ const FE_CTX_ST_NF: usize = 64;
 const FE_CTX_FLD_OFF: usize = 96;
 const FE_CTX_FLD_LEN: usize = 352;
 const FE_CTX_VKIND: usize = 608;
-const FE_CTX_VBASE: usize = 864;
-const FE_CTX_ARR: usize = 1120;
+const FE_CTX_VBASE: usize = 1120;
+const FE_CTX_ARR: usize = 1632;
 /// 每个符号是否是 `[]u8` 切片形参（1 = 是）。只有元素宽度为 1 字节的切片才允许
 /// `write_str` 按字节写出；`[]i32` 等仍显式报错（猜测宽度会生成错误代码）。
-const FE_CTX_U8SL: usize = 1376;
+const FE_CTX_U8SL: usize = 2144;
 /// 每个符号的"切片元素结构体下标 + 1"（0 = 元素不是结构体）。
 /// 结构体数组的元素类型下标直接放在 FE_CTX_VKIND（与标量共用），而切片只有
 /// ptr/len 两槽、没有地方放元素类型，所以单独用这块。
-const FE_CTX_ELEM: usize = 1632;
+const FE_CTX_ELEM: usize = 2656;
 /// 每个 struct 池条目是否为 enum（1 = enum，0 = struct）
-const FE_CTX_ENUMS: usize = 1888;
+const FE_CTX_ENUMS: usize = 3168;
 /// 错误变体的名字 off / len / tag（`error Set { a, b }` 预扫描登记）。
 /// tag ≥ 1（0 表示"没有错误"），按变体名全局 intern：同名变体共享一个 tag。
-const FE_CTX_E_O: usize = 1920;
-const FE_CTX_E_L: usize = 1936;
-const FE_CTX_E_T: usize = 1952;
+const FE_CTX_E_O: usize = 3200;
+const FE_CTX_E_L: usize = 3216;
+const FE_CTX_E_T: usize = 3232;
 /// 已登记的错误变体个数
-const FE_CTX_E_N: usize = 1968;
+const FE_CTX_E_N: usize = 3248;
 /// 当前函数是否可失败（返回 `Set!T` / `!T`）：`try` 与 `return error.X` 只能出现在里面。
-const FE_CTX_FALL: usize = 1969;
+const FE_CTX_FALL: usize = 3249;
 /// 槽水位（下一个空闲帧槽号）
-const FE_CTX_SLOT: usize = 1970;
+const FE_CTX_SLOT: usize = 3250;
 /// 结构体返回类型的 struct 池下标（usize_max() = 不是结构体返回）
-const FE_CTX_RET: usize = 1971;
-const FE_CTX_PE: usize = 1972;
-const FE_CTX_MAIN: usize = 1973;
-const FE_CTX_LDEPTH: usize = 1974; // 当前循环嵌套深度
+const FE_CTX_RET: usize = 3251;
+const FE_CTX_PE: usize = 3252;
+const FE_CTX_MAIN: usize = 3253;
+const FE_CTX_LDEPTH: usize = 3254; // 当前循环嵌套深度
 /// [351] 是否正在 `try { … }` 块**里面**编译（1 = 是，0 = 否）。这一格只影响两处调用发射点：
 /// `let NAME = <可失败调用>;` 与裸语句 `<可失败调用>();` —— 在 `try` 块里它们的语义分别是
 /// `let NAME = try …;` 与 `try …;`，即"失败就把 edx 里的 tag 原样交给统一尾声（含载荷）"。
@@ -5880,52 +5883,52 @@ const FE_CTX_LDEPTH: usize = 1974; // 当前循环嵌套深度
 /// FE_CTX_SIZE / fe_ctx_zero —— fe_ctx_zero 已经把整块清零。
 /// 显式拒绝（见 fe_block 的 `try {` 分支）：嵌套 `try` 块、不可失败函数里的 `try` 块、
 /// `try` 块的尾值形态（`let x = try { … };`）。
-const FE_CTX_INTRY: usize = 1975;
-const FE_CTX_LCONT: usize = 1976; // [4] 每层 continue 目标（代码偏移）
-const FE_CTX_LBRK: usize = 1980; // [4][4] 每层 break 待回填位置
-const FE_CTX_LBRKN: usize = 1996; // [4] 每层 break 计数
-const FE_CTX_FN_O: usize = 2000;
-const FE_CTX_FN_L: usize = 3024;
-const FE_CTX_FN_R: usize = 4048;
+const FE_CTX_INTRY: usize = 3255;
+const FE_CTX_LCONT: usize = 3256; // [4] 每层 continue 目标（代码偏移）
+const FE_CTX_LBRK: usize = 3260; // [4][4] 每层 break 待回填位置
+const FE_CTX_LBRKN: usize = 3276; // [4] 每层 break 计数
+const FE_CTX_FN_O: usize = 3280;
+const FE_CTX_FN_L: usize = 4304;
+const FE_CTX_FN_R: usize = 5328;
 /// [FE_MAX_FNS] 每个函数的返回是否可失败（1 = 可失败），供调用点判断 `try`/`catch` 的操作数
-const FE_CTX_FN_F: usize = 5072;
-const FE_CTX_FN_N: usize = 6096;
+const FE_CTX_FN_F: usize = 6352;
+const FE_CTX_FN_N: usize = 7376;
 /// [10] 每个**块深度**的"最后一条语句"标志：1 = 是 `return`，2 = 是**尾表达式**
 /// （`catch |e| { write_str("x"); 7 }` 的 `7`），0 = 既不是 return 也不是尾表达式。
 /// `fe_block` 在每个语句开头清 0、在 `return` 分支置 1、在尾表达式分支置 2；
 /// 块 handler（`catch |e| { … }`）用它确认"块以 return 收尾**或者**以尾表达式交出值"——
 /// 否则错误路径会带着垃圾 eax 落进结果槽（静默错值）。按深度分格，嵌套块不串味。
-const FE_CTX_LASTK: usize = 6097;
+const FE_CTX_LASTK: usize = 7377;
 /// 定宽表区（结构体/字段/错误/函数/循环/LASTK/SRET/TAILK 等所有"直接寻址"的表）的右端
 /// （开区间）= FE_CTX_TAILD + 1。数据段游标与重定位表必须整体待在这条线之后，否则
 /// write_str 会写坏结构体/字段名池。**这里的常量都写成字面量**：本工具链的 C99 代码生成
 /// 不支持 `const` 初始化器里再做常量算术，所以下面的 `compile_fn_core` 用运行期断言
 /// 保证"字面量之间仍然满足布局等式"（改任何一格忘了同步另一格都会干净失败）。
-const FE_CTX_POOL_END: usize = 6111;
+const FE_CTX_POOL_END: usize = 7394;
 /// [1] 错误变体的**载荷位图**：bit i = 1 表示 tag 为 i 的变体声明了载荷
 /// （`error Set { bad: i32 }` 的 `bad`）。tag 是 1 基的（0 = 无错误），
 /// 所以 bit 0 永远为 0；FE_MAX_ERRORS = 8 → 一张字就够（bit 1..8）。
 /// 放在定宽表区的最后一格（419），仍然整体在 FE_CTX_DATA_LEN（424）之前。
-const FE_CTX_E_PM: usize = 6107;
+const FE_CTX_E_PM: usize = 7390;
 /// [420] 可失败函数返回结构体（`Set!struct` / `!struct`）时，sret 指针的帧槽号。
 /// 指针由调用方放进 **r8**（rdx 被错误 tag 通道占用），序言把它溢出到这个槽，
 /// `return <struct>` 出口再取回。usize_max() = 本函数不是"可失败结构体返回"。
-const FE_CTX_SRET: usize = 6108;
+const FE_CTX_SRET: usize = 7391;
 /// [421] `catch |e| { … }` 块 handler 的**尾表达式结果槽**：块的最后一条"语句"若是表达式，
 /// 它的值写进这个槽，成为 catch 的结果。usize_max() = 当前不在 handler 块里（禁尾表达式）。
-const FE_CTX_TAILK: usize = 6109;
+const FE_CTX_TAILK: usize = 7392;
 /// [422] 允许尾表达式的**块深度**（handler 块的深度）。只有 `depth == FE_CTX_TAILD` 的块
 /// 才把"解析不出语句"的位置当尾表达式，因此 handler 内部的 `if`/`while` 子块不会
 /// 误吃尾表达式。usize_max() = 关。
-const FE_CTX_TAILD: usize = 6110;
+const FE_CTX_TAILD: usize = 7393;
 /// write_str / 字符串字面量已写进数据段的字节数（= 下一个数据段空闲 offset）。
-const FE_CTX_DATA_LEN: usize = 6111;
+const FE_CTX_DATA_LEN: usize = 7394;
 /// 已登记的重定位条数（`lea ...,[rip+disp32]` 待回填的条数）。
-const FE_CTX_NPATCH: usize = 6112;
+const FE_CTX_NPATCH: usize = 7395;
 /// [FE_MAX_PATCHES] 每条待回填 `lea` 的 disp32 在代码里的位置（426..490）。
-const FE_CTX_PATCH_SITES: usize = 6113;
+const FE_CTX_PATCH_SITES: usize = 7396;
 /// [FE_MAX_PATCHES] 与 FE_CTX_PATCH_SITES 一一对应的数据段偏移（490..554）。
-const FE_CTX_PATCH_DATA: usize = 22497;
+const FE_CTX_PATCH_DATA: usize = 23780;
 /// 单次 `compile_fn_core` 里数据段重定位的容量（每条字符串输出/字面量占一条）。
 /// 超了干净报错（`*err = true`），不越界写 ctx。
 /// 重定位表容量（每个 `[rip+disp32]` 回填点一格）。自举实测：`std/selfexpr.z` 有上千个
@@ -5937,41 +5940,41 @@ const FE_MAX_PATCHES: usize = 16384;
 /// `lea rdx,[…]` / `lea r8,[…]`。这样实参位置的嵌套调用再怎么折腾 rdx/r8 也覆盖不到
 /// sret 指针（历史缺陷：指针先放进寄存器，实参里的调用把它踩掉 → 静默写错地址）。
 /// 由 `fe_primary` 取出后立刻清成 usize_max()，所以实参里的嵌套调用不会误用它。
-const FE_CTX_PSRET: usize = 38881;
+const FE_CTX_PSRET: usize = 40164;
 /// [555] 上面那个 sret 指针该走哪个寄存器通道：1 = 不可失败结构体返回（**rdx**，
 /// 调用点用满三个整型实参寄存器时改走 **r9**，见下面的大段 ABI 注释），
 /// 2 = 可失败结构体返回（**r8**：rdx 被错误 tag 通道占用）。
-const FE_CTX_PSREG: usize = 38882;
+const FE_CTX_PSREG: usize = 40165;
 /// [FE_MAX_CALLS] 每个调用点是否**已经**为结构体返回登记了 sret 目标槽
 /// （1 = 调用点发了 `lea rdx/r8`，0 = 没有）。`fe_primary` 记调用点时顺手写一格；
 /// 回填阶段（全部函数都已登记）终审：被调方是结构体返回而这里为 0 → 干净失败。
 /// 这一格专门拦"前向引用"：callee 定义在调用点后面时，`fe_primary` 那一刻还不知道
 /// 它返回结构体（FN 表里没有），若不终审就会发出"callee 往垃圾地址写结构体"的调用。
-const FE_CTX_CALLSRET: usize = 38883;
+const FE_CTX_CALLSRET: usize = 40166;
 /// [FE_MAX_FNS] 每个函数的返回类型是不是 void（`-> void` / `Set!void` / `!void`，1 = 是）。
 /// 调用点靠它拦"给 void 结果绑定名字"（`let x = try voidfn();` → 参考实现 E0202）：
 /// void 结果没有值，绑定的 eax 是垃圾。`try`/`catch` 的**语句形态**则专门为它而存在。
-const FE_CTX_FN_V: usize = 47075;
+const FE_CTX_FN_V: usize = 48358;
 /// [628] 当前函数的返回类型是不是 void（1 = 是）。裸 `return;`（`Set!void` / `-> void`）
 /// 只在这里合法；非 void 函数里的 `return;` 显式拒绝（参考实现同样报错）。
-const FE_CTX_RETV: usize = 48099;
+const FE_CTX_RETV: usize = 49382;
 /// [629] 当前函数的返回类型是**枚举**时的枚举池下标 + 1（0 = 不是枚举返回）。
 /// 枚举值跨函数按**打包字**传递（高 32 = 变体序号、低 32 = 载荷），所以 `return` 处必须
 /// 保证 rax 是这个形态：带载荷的 `.variant(x)` 在 fe_primary 里已打包，而**无载荷**变体
 /// `.variant`（表达式位置只给 tag）与**枚举变量**（本地表示是 tag/payload 两槽）都要在
 /// 这里补打包。历史缺陷：不补的话调用方把 tag/载荷读反 → `match` 静默选中错误分支。
-const FE_CTX_RETE: usize = 48100;
+const FE_CTX_RETE: usize = 49383;
 /// [630] 主文件是否 `import std.io;`（1 = 是，0 = 否）。只有它为 1 时，`io.<fn>(…)`
 /// 才走本后端的 **std.io 内置映射**（见 `fe_io_*` 那一节的说明）；否则 `io.xxx` 与
 /// 其它未定义标识符一样显式失败 —— 绝不把 `io` 错当成用户变量/枚举名。
 /// 由 `compile_fn_core` 在预扫描时按合并后的源码置位（合并阶段保留 `import` 行本身）。
-const FE_CTX_IOIMP: usize = 48101;
+const FE_CTX_IOIMP: usize = 49384;
 /// [FE_MAX_STRUCTS*FE_MAX_FIELDS] 字段**类型文本**（src off）——comptime 反射
 /// （`@fieldTypeName` / `@fieldTypeKind` / `@sizeOf` / `@alignOf` 的类型布局）靠它取类型名。
 /// 预扫描 `struct` 时与字段名一起登记（只记 src 里的 off/len，不复制文本）。
-const FE_CTX_FLD_TO: usize = 48102;
+const FE_CTX_FLD_TO: usize = 49385;
 /// [FE_MAX_STRUCTS*FE_MAX_FIELDS] 字段类型文本长度（同上）。
-const FE_CTX_FLD_TL: usize = 48358;
+const FE_CTX_FLD_TL: usize = 49641;
 // --- ctx 尾部"可增长区"（799 起）-------------------------------------------------
 //
 // **为什么顶层 const 池在最末梢**：它是本文件里唯一"上限一变、整段宽度就变"的表
@@ -5991,7 +5994,7 @@ const FE_CTX_FLD_TL: usize = 48358;
 /// 一个 `data` 要改 40+ 个 `fe_expr/fe_mul/fe_unary/fe_primary` 调用点；而 ctx 本来就是
 /// 这套代码生成器的"当前编译状态"载体（槽水位、数据段游标、重定位表都在里面）。
 /// 目前只有 `fe_text_strarg`（std.text 内置映射的字符串字面量实参）读它。
-const FE_CTX_DATA_PTR: usize = 48614;
+const FE_CTX_DATA_PTR: usize = 49897;
 /// [FE_MAX_SYMS] 每个符号的值是否可能落在 **u64 高半区**（≥ 2^63，i64 装不下）：
 /// 1 = 是。判据只有一条 —— `let NAME = <十进制字面量>` 的字面量文本 > 2^63-1
 /// （见 fe_lit_is_wide）：那种值只可能是 u64/usize 类型，于是 `fe_cmp` 对它做
@@ -6000,20 +6003,20 @@ const FE_CTX_DATA_PTR: usize = 48614;
 /// 当有符号比会得 false（参考实现得 true）—— 那是**算得不一样**，不是拒绝。
 /// 不做传递（`let y = x;` 不继承标记）：认不出就按有符号比，与历史行为一致；
 /// 只有"直接由大字面量绑定"这种一眼可判的情形才升级成无符号比较。
-const FE_CTX_U64W: usize = 48615;
+const FE_CTX_U64W: usize = 49898;
 /// 函数体顶层 `defer <stmt>;` 记录下来的语句源码片段：每条两个格子（起点、终点）。
 /// **只支持函数体顶层**（`depth == 0`）—— 块内 `defer` 要在块退出时运行，本后端的
 /// "统一尾声"没有块级出口，所以那种形态显式 E0901（见 fe_block 的 defer 分支）。
-const FE_CTX_DEFER: usize = 48871;
+const FE_CTX_DEFER: usize = 50410;
 /// `defer` 已登记条数。
-const FE_CTX_DEF_N: usize = 48999;
+const FE_CTX_DEF_N: usize = 50538;
 /// 跑 defer 前后保存/恢复**返回值通道**的两个帧槽（rax = 值、rdx = 错误 tag）的起始槽号；
 /// `usize_max()` = 本函数没有 defer（或还没登记）。
-const FE_CTX_DEF_SAV: usize = 49000;
+const FE_CTX_DEF_SAV: usize = 50539;
 /// 当前函数的错误集是**推断**的（`-> !T`）还是**声明**的（`-> Set!T`）：1 = 推断。
 /// 推断时第一次出现的 `error.X` 变体就地登记一个新 tag（参考实现同样为未声明错误集的
 /// 函数推断错误集）；声明时未知变体仍然显式拒绝（参考实现 E0606/E0607 的领域）。
-const FE_CTX_EINF: usize = 49001;
+const FE_CTX_EINF: usize = 50540;
 /// 一次**字符串值**表达式的待用目标槽（usize_max() = 本次求值不产出字符串值）。
 ///
 /// `-> str` 的返回值是**两个机器字**（ptr 在 rax、len 在 rdx），而 `fe_primary` /
@@ -6026,29 +6029,29 @@ const FE_CTX_EINF: usize = 49001;
 /// 就是空闲的（错误 tag 通道只在 FALL=1 的函数里有意义），而 r8 已经被"可失败结构体
 /// 返回的 sret 指针"占着；借 rdx 是唯一不动既有 ABI 的选择，代价是"可失败 + 返回 str"
 /// 这一种组合没有第三个通道 → 显式 E0901（见返回类型解析处）。
-const FE_CTX_SPEND: usize = 49002;
+const FE_CTX_SPEND: usize = 50541;
 /// 当前函数的返回类型是不是 `str`（1 = 是）。`-> str` 的出口约定：**rax = ptr、
 /// rdx = len**（与 SysV 对 `struct {ptr,len}` 的两字返回一致，也与本后端
 /// "不可失败函数不用 rdx"的事实一致）。`return <字符串值>` 处据此发两个字的返回。
-const FE_CTX_RETS: usize = 49003;
+const FE_CTX_RETS: usize = 50542;
 /// [FE_MAX_FNS] 每个函数的返回类型是不是 `str`（1 = 是）。调用点靠它决定
 /// "这个调用产出的是一个**两格**字符串值"（必须先有 FE_CTX_SPEND 目标）；
 /// 没有目标就显式 E0901 —— 否则调用点只看到 rax（ptr），把 len 静默丢掉。
-const FE_CTX_FN_S: usize = 49004;
+const FE_CTX_FN_S: usize = 50543;
 /// 顶层 `const NAME: T = <常量表达式>;` 表（comptime 常量求值的结果）。
 /// [FE_MAX_CONSTS] 名字（src off）/ 长度 / 种类 / 标量值 / 数组起点或 str off / 数组或 str 长度。
 /// 种类：0 = 空槽、1 = int/bool（K_V 是 i64 位模式）、3 = 定长数组（元素在 K_ELEM）、
 /// 4 = str（K_AB/K_AL 是 src 里的 off/len —— 引用点再把字节搬进数据段）。
 /// 常量在**代码生成之前**由 `fe_ctx_scan_consts` 一次求好，引用点只发射字面量/槽，
 /// 绝不把求值推迟到运行期（推迟就等于"运行期算 comptime"）。
-const FE_CTX_K_OFF: usize = 50028;
-const FE_CTX_K_LEN: usize = 50540;
-const FE_CTX_K_K: usize = 51052;
-const FE_CTX_K_V: usize = 51564;
-const FE_CTX_K_AB: usize = 52076;
-const FE_CTX_K_AL: usize = 52588;
+const FE_CTX_K_OFF: usize = 51567;
+const FE_CTX_K_LEN: usize = 52079;
+const FE_CTX_K_K: usize = 52591;
+const FE_CTX_K_V: usize = 53103;
+const FE_CTX_K_AB: usize = 53615;
+const FE_CTX_K_AL: usize = 54127;
 /// [FE_MAX_CONSTS*CT_MAX_ARR] 数组常量的元素（i64 位模式，一元素一槽）。
-const FE_CTX_K_ELEM: usize = 53100;
+const FE_CTX_K_ELEM: usize = 54639;
 /// 每个符号的**声明宽度码**（`fe_ty_code`：(宽 << 1) | 符号位；0 = 未知/非整型）。
 ///
 /// 存在的唯一理由：参考实现按**声明宽度**做 checked 算术（`zrt_add_u8` … 溢出 →
@@ -6056,7 +6059,7 @@ const FE_CTX_K_ELEM: usize = 53100;
 /// 发不出"按宽度的范围检查"（M3-216 起记录的差异，M3-217 只补了除零/移位）。
 /// 只在**符号登记处**写（`let/var` 标注、形参、返回类型），并**每函数清零**
 /// （跨函数复用定宽表踩过坑：VKIND/ARR 都因此加过复位）。
-const FE_CTX_SW: usize = 61292;
+const FE_CTX_SW: usize = 62831;
 /// 一次函数里能登记多少个"整数溢出检查"站点（`jno rel32` 的位置）。超了就是显式 E0901
 /// （绝不静默漏掉检查）。48 个对语料足够，而每个站点只占 6 字节 —— 陷阱体每函数只有一份。
 const FE_MAX_OVF: usize = 8192;
@@ -6065,25 +6068,25 @@ const FE_MAX_OVF: usize = 8192;
 /// 常量算术会发射 `zrt_add_u64(...)` 函数调用 → clang 报 "initializer element is not a
 /// compile-time constant"。所以这几个值写死，彼此的相等关系由 `compile_fn_core` 里的
 /// 布局自检（运行期断言）保证。
-const FE_CTX_OVF_N: usize = 61548;
-const FE_CTX_OVF_SITES: usize = 61549;
+const FE_CTX_OVF_N: usize = 63343;
+const FE_CTX_OVF_SITES: usize = 63344;
 /// 每个符号的**元素类型文本**（偏移/长度）：`let xs: [3]i32` / `[]i32` 形参里的 `i32`。
 ///
 /// 为什么单开一张表：`for x in xs` 的循环变量宽度就是这个元素类型的宽度，而本后端原先
 /// 只记了数组长度（`FE_CTX_ARR`）、u8 切片标记（`FE_CTX_U8SL`）、结构体元素下标
 /// （`FE_CTX_ELEM`），**没有任何地方写着"元素是 i32"** —— 于是 `x + 1` 的窄型溢出漏检。
-const FE_CTX_ETO: usize = 69741;
-const FE_CTX_ETL: usize = 69997;
+const FE_CTX_ETO: usize = 71536;
+const FE_CTX_ETL: usize = 72048;
 /// 每个函数的**返回宽度码**（`fe_ty_code`；0 = 非整型/未知）。
 ///
 /// 为什么需要：调用点拿到的是 rax 里的一个 64 位值，**不知道被调方声明的是 i32 还是 i64**，
 /// 于是 `f() + 1`（f 返回 i32）中间表达式的窄型溢出检查不到。这张表补上这一格。
-const FE_CTX_FN_W: usize = 70253;
+const FE_CTX_FN_W: usize = 72560;
 /// `[FE_MAX_ERRORS]` 每个错误变体的**载荷种类**（0 = 无载荷，1 = ≤32 位，2 = 64 位）。
 /// 为什么要这张表：`FE_CTX_E_PM` 只有"有/无载荷"一位，分不出宽度；而宽度同时决定
 /// ① 抛点把载荷放 `rdx` 高 32 位还是 `r11`，② `match` arm 绑定按 i32 还是 64 位做运算。
 /// 放在定宽表区最右端（`FN_W` 之后）：只改 FE_CTX_SIZE 与一条断言，不用平移其它表。
-const FE_CTX_E_PW: usize = 71277;
+const FE_CTX_E_PW: usize = 73584;
 /// **必须比 FE_MAX_ERRORS 多一格**：错误 tag 是 **1 基**（`fe_ctx_scan_errors` 里 `etg = n + 1`，
 /// 0 = "没有错误"），而这张表是用 `ctx[E_PW + tag]` 直接寻址的 —— 只给 8 格时 **tag 8 会写到
 /// 表尾之后一格**（越界写进 ctx_buf 之外，恰好没炸而已，M3-288 由子任务审计发现）。
@@ -6103,24 +6106,24 @@ const FE_CTX_E_PW_N: usize = 17;
 ///   [FE_CTX_LBRK2  .. +FE_LDEPTH_MAX*FE_LBRK_STRIDE)    每层最多 FE_LBRK_STRIDE 处待回填 break
 ///   [FE_CTX_LBRKN2 .. +FE_LDEPTH_MAX)                  每层 break 计数
 /// 越界一律**具名**拒绝（见 break / while / for 三处）。
-const FE_LDEPTH_MAX: usize = 9;
+const FE_LDEPTH_MAX: usize = 12;
 const FE_LBRK_STRIDE: usize = 32;
-const FE_CTX_LCONT2: usize = 71294;
-const FE_CTX_LBRK2: usize = 71303;
-const FE_CTX_LBRKN2: usize = 71591;
+const FE_CTX_LCONT2: usize = 73601;
+const FE_CTX_LBRK2: usize = 73613;
+const FE_CTX_LBRKN2: usize = 73997;
 /// **当前函数的定长数组返回长度**（`-> [N]T`；usize_max = 不是数组返回）。
 /// 数组返回走**和结构体返回同一条 sret 通道**（调用方准备空间、指针寄存器按同一套
 /// rdx/r9/r8 判据、序言溢出到 FE_CTX_SRET），区别只有两处：
 ///   * 没有"字段表"——长度 N 是静态的，所以这里只要一个数字；
 ///   * 元素写的是 `[ptr - 8*k]`（元素 0 在 ptr，与本地数组的**降序**槽布局一致）。
 /// 追加在 ctx 尾部（不动既有编号，避免再算一遍 70 多个 FE_CTX_*）。
-const FE_CTX_RETA: usize = 71600;
+const FE_CTX_RETA: usize = 74009;
 /// 当前函数的定长数组返回是不是 **`[N]u8`（字节紧凑）**：1 = 是。
 /// `[N]u8` 的本地表示是"8 个元素挤一格、步长 1、字节向上"（见 `[N]u8` 下标读的注释），
 /// 与 8 字节槽数组（步长 8、元素 0 在最高地址）**布局不同**，所以返回拷贝要按字节做。
 /// 目标空间的"原点"两种情况都等于 `rbp-8*(VBASE+1)`，只是推进方向相反。
-const FE_CTX_RETU: usize = 71601;
-const FE_CTX_SIZE: usize = 71602;
+const FE_CTX_RETU: usize = 74010;
+const FE_CTX_SIZE: usize = 74011;
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
 const FE_MAX_DEFERS: usize = 64;
 /// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
@@ -13549,9 +13552,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, depth:
     usize, done: *mut usize, rj: *mut usize, nrj: *mut usize, data: *mut u8, ctx: *mut usize) -> usize {
     var c = c0;
-    if (depth > 9) {
+    if (depth > FE_LDEPTH_MAX) {
         // **具名拒绝（M3-288）**：以前这里是裸 `*err = true` —— 块嵌太深只留一条兜底诊断。
-        fe_diag("selfexpr", "error[E0901]: 块嵌套深度超过 9 层", src, *pos, 1,
+        fe_diag("selfexpr", "error[E0901]: 块嵌套深度超过 FE_LDEPTH_MAX 层", src, *pos, 1,
             "：--cc=self 的块作用域表按深度索引（FE_CTX_LASTK = 10 格，深度 0..9）。");
         * err = true;
         return c;

@@ -5076,3 +5076,20 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
 - 又清掉三处 `if` 作实参 / 复合指针写（绑局部或改下标），`fe_block` 从第 ~10 480 条语句推进到
   更深，当前墙是一片 `let NAME = process.proc_arg(i)` 预探区域。
 - **门禁**：**208 passed, 0 failed**；parity 0 差异。
+
+## 附 394：M3-288（2026-11-24）— 符号表 512、深度簇 12、relayout 工具修好
+
+- **符号表 256 满**（`fe_block` 6178 行需要 >256 个名字）：`FE_MAX_SYMS` → **512**。
+  **诊断里的数字是旧的**：消息写着"=32 个名字"，实际常量早就是 256 —— 这种**说谎的诊断**
+  比静默更难查（要 grep 原始 stderr）。现在消息直接引用常量名，不再写死数字。
+  回归：260 个局部变量的函数 → 参考 `304`、修后 `304`（之前拒绝）。
+- **块深度簇 9 → 12**：`FE_LDEPTH_MAX = 12`；`FE_CTX_LASTK` 宽度改为 `FE_LDEPTH_MAX + 1`；
+  两处断言（`LASTK + 10`）改成引用常量；块深度守卫 `depth > FE_LDEPTH_MAX`。
+  偏移全部由 `tools/ctx_relayout.py` **有序行走**重算，并且**后端启动时自校验**断言。
+- **工具本身曾是雷**：`tools/ctx_relayout.py` 的 `lay` 表停在 `FE_CTX_E_PW`，**不认识**
+  第 6 轮加的 5 张表（LCONT2/LBRK2/LBRKN2/RETA/RETU），会算出
+  `SIZE == E_PW + E_PW_N` → 后端启动断言直接炸。现在补齐这 5 张表（宽度
+  `LDEPTH` / `LDEPTH*STRIDE` / `LDEPTH` / 1 / 1），并从文件里**读取**
+  `FE_LDEPTH_MAX`/`FE_LBRK_STRIDE` 而不是写死；`LASTK` 宽度也参数化为 `LDEPTH+1`。
+- **门禁**：**208 passed, 0 failed**；`fib(32)` → `2178309` = 参考（帧/ctx 都正常）。
+- **当前墙（具名）**：`fe_block` 里字符串值下标 `src…`：`]` 前必须是单个标量下标表达式。
