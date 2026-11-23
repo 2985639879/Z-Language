@@ -21,10 +21,14 @@ fn main() -> i32 {
     var src_path = "";
     if (@len(src) > 1 and src[0] == 64) {
         src_path = src[1..];
-        src = fs.fs_read_file(src_path) catch |e| {
+        // 用 `let` 形态而不是"赋值 + catch"：`--cc=self` 的两格结果通道只接
+        // `let NAME = <可失败调用> catch …`（赋值形态是**具名拒绝**，不静默）。
+        // 语义完全等价：先绑定再赋给 `src`。
+        let src_tmp = fs.fs_read_file(src_path) catch |e| {
             io.eprintln("calc: cannot read source file");
             return 2;
         };
+        src = src_tmp;
     }
     // **不支持形状的点名拒绝**：泛型 / `dyn` / `interface`+`impl` / `shared class` / 函数指针类型。
     // 过去这些只会掉到下面各条编译路径里失败，最后由兜底打一句 `calc: bad expression`

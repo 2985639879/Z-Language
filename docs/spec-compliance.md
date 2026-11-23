@@ -4629,3 +4629,17 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
 - **门禁**：块 119 的 a3 从"必须拒绝"升级为**正向**（四种形态比对）。
 
 **实测**：`tests/selfhost/run.sh` **205 passed, 0 failed**。
+
+## 附 368：M3-288（2026-11-23）— `io.eprintln` 可用；自举尝试推进到"编译自己的 26k 行"
+
+- **`io.eprintln` / `io.eprint`（stderr）**：与 `println`/`print` 同形，只把 **fd 换成 2**
+  （复用 `fe_io_write_data_fd`）。`std/selfexpr.z` 自己用了 6 处诊断输出。
+  实测：`io.eprintln("to-stderr")` 进 stderr、`io.println` 进 stdout，互不串台。
+- **`import std.selfexpr` 放行**：这就是"用自己编译自己" —— 把后端 26k 行当普通模块合并。
+- **数据段容量 `FE_DATA_CAP` 8192 → 4 MiB**：后端自己有上千个字符串字面量，8 KiB 必然爆。
+- **`selfhost/calc.z` 的一处等价改写**：`src = fs.fs_read_file(...) catch {...}` 改成
+  `let tmp = ... catch {...}; src = tmp;` —— "赋值 + catch" 这个形态 `--cc=self` 是**具名拒绝**
+  （两格结果通道只接 `let` 形态），改写后两侧语义完全一致。
+- **当前状态（实测）**：`--cc=self selfhost/calc.z` 已越过导入、`io.eprintln`、数据段容量三关，
+  现在停在编译后端自身时的一次**零诊断失败**（只有 `calc: no output produced`）。
+  这是下一轮要抓的静默点（用"给每个裸 `*err` 插唯一标记"的办法，子 agent 之前用过）。

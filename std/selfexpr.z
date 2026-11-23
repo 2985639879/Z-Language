@@ -3739,7 +3739,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         return 0;
     };
     let code: *mut u8 = code_raw as *mut u8;
-    var data_raw = @alloc(8192) catch |e| {
+    var data_raw = @alloc(FE_DATA_CAP) catch |e| {
         @free(code_raw, 65536);
         return 0;
     };
@@ -8019,7 +8019,9 @@ fn fe_emit_binop(code: *mut u8, c0: usize, op: u8) -> usize {
 // ---------------------------------------------------------------------------
 
 /// 数据段容量（与 `compile_fn_core` 里 `@alloc(8192)` 的数据段缓冲一致）。
-const FE_DATA_CAP: usize = 8192;
+/// 字符串数据段容量。自举实测：`std/selfexpr.z` 本身有上千个字符串字面量（诊断信息、
+/// 关键字、"两格"注释里提到的名字…），8 KiB 远远不够 —— M3-288 提到 **4 MiB**。
+const FE_DATA_CAP: usize = 4194304;
 
 /// 源码里是否有 `import std.io;`（合并后主文件的 `import` 行仍在源码里）。
 fn fe_has_std_io(src: str) -> bool {
@@ -8899,13 +8901,27 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
     // 真机验证只能靠退出码。
     // `io.print_char` 已于 M3-288 接通 PE：字节落在 `[rsp+0x28]`（影子空间之外、第 6 个
     // 参数槽），见 fe_io_write_char 的 PE 分支。这里不再拒绝。
+    // **`io.eprintln` / `io.eprint`（M3-288，自举必需）**：与 println/print 同形，只是写
+    // **fd 2**（stderr）。`std/selfexpr.z` 自己用了 6 处。这里让 `is_println`/`is_print`
+    // 把 eprint 形态也算进来，下游的换行/字面量/符号三条路径全部复用，只把 fd 换掉。
+    let is_eprintln2 = fnl == 8 and fe_slice_is(src, fno, 8, "eprintln");
+    let is_eprint2 = fnl == 6 and fe_slice_is(src, fno, 6, "eprint");
+    let io_efd: usize = if (is_eprint2 or is_eprintln2) {
+        2
+    } else {
+        1
+    };
     let is_print = if (fnl == 5) {
         fe_slice_is(src, fno, 5, "print")
+    } else if (fnl == 6) {
+        is_eprint2
     } else {
         false
     };
     let is_println = if (fnl == 7) {
         fe_slice_is(src, fno, 7, "println")
+    } else if (fnl == 8) {
+        is_eprintln2
     } else {
         false
     };
@@ -8922,7 +8938,7 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             if (*err) {
                 return c;
             }
-            c = fe_io_write_data(code, c, ctx, dstart, dl, err);
+            c = fe_io_write_data_fd(code, c, ctx, dstart, dl, io_efd, err);
             if (*err) {
                 return c;
             }
@@ -8959,7 +8975,7 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     if (*err) {
                         return c;
                     }
-                    return fe_io_write_data(code, c, ctx, nlo2, 1, err);
+                    return fe_io_write_data_fd(code, c, ctx, nlo2, 1, io_efd, err);
                 }
                 return c;
             }
@@ -9020,7 +9036,7 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             if (*err) {
                 return c;
             }
-            c = fe_io_write_data(code, c, ctx, nlo, 1, err);
+            c = fe_io_write_data_fd(code, c, ctx, nlo, 1, io_efd, err);
         }
         return c;
     }
@@ -9033,7 +9049,7 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         if (*err) {
             return c;
         }
-        return fe_io_write_data(code, c, ctx, nlo, 1, err);
+        return fe_io_write_data_fd(code, c, ctx, nlo, 1, io_efd, err);
     }
     if ((fnl == 9 and fe_slice_is(src, fno, 9, "print_int")) or (fnl == 10 and fe_slice_is(src,
         fno, 10, "print_uint")) or (fnl == 10 and fe_slice_is(src, fno, 10, "print_bool")) or (fnl
@@ -23350,6 +23366,13 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
             // f64 家族与 mem 的 class/指针/`@alloc` 后端表示不了；改成 fe_core_expr /
             // fe_mem_expr 的**固定面**内置映射（函数级拒绝见那两节）。
             if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.process")) {
+                @free(nb_raw, FE_MAX_MSG);
+                continue;
+            }
+            // **`import std.selfexpr;`（自举本体）**：这正是"用自己编译自己" —— 把后端的
+            // 26k 行当作普通模块合并进来、按普通 Z 代码发射。允许它等于接受这个挑战，
+            // 后面任何不支持的语言构造都会以**具名**诊断出现（绝不静默）。
+            if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.selfexpr")) {
                 @free(nb_raw, FE_MAX_MSG);
                 continue;
             }
