@@ -13471,7 +13471,10 @@ fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
             ifval = true;
         }
     }
-    var jends = fe8();
+    // **`else if` 链段数上限**（M3-288 本轮）：`jends` 是定宽表，以前 8 段、越界**静默**
+    // （`*err = true` 一行、无诊断）。`ct_builtin` 的 `@len/@typeName/…/@fieldTypeKind`
+    // 一条链就有 9 段，正好撞上。现在 32 段 + 越界具名。
+    var jends = fe32();
     var njend: usize = 0;
     while (true) {
         *pos += 2;
@@ -13539,8 +13542,11 @@ fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
         }
         * pos += 4;
         // 这一段的 else 分支入口：先记一条 jend（跳到链末尾），再回填 jelse
-        if (njend >= 8) {
-            *err = true; // `else if` 链超过 8 段：显式拒绝
+        if (njend >= 32) {
+            fe_diag("selfexpr",
+                "error[E0901]: `else if` 链超过 32 段（FE_MAX_JENDS）：本后端把 `else if` 摊平成同一层的各段，jends 是定宽表 —— 以前越界只置 err、**没有诊断**（`ct_builtin` 的 9 段链就是这样静默失败的）",
+                src, *pos, 8, "");
+            * err = true;
             return c;
         }
         * (code + c) = 0xe9;
@@ -17775,6 +17781,38 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         isstr3 = fnsp3 != 0;
                     } else {
                         isstr3 = fe_fn_ret_str1(ctx, src, callee_o, callee_l) != 0;
+                    }
+                    // `let NAME = <str 物化表达式>;`（M3-288 本轮）：
+                    // `let name = obs_rt.zrt_str_make(nb_p, nb_len);` /
+                    // `process.proc_arg(i)` / 返回 `str` 的调用 —— 与"返回 str 的函数调用"
+                    // 同一条通道（两格 + VKIND = FE_VK_STRLIT），只是物化交给 `fe_str_expr`
+                    // （它认得这三种来源；`fe_expr` 会把 `obs_rt.x(...)` 当方法调用解析，
+                    // 接收者是模块名 ⇒ 撞"方法调用接收者"拒绝）。
+                    if (plain3 and not isstr3 and fe_str_expr_probe(ctx, src, so, sl, *ns, co)) {
+                        var sce3: usize = 0;
+                        let psb3 = fe_str_expr(code, c, &mut sce3, src, pos, err, so, sl, ns,
+                            f_off, f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                        if (*err) {
+                            return c;
+                        }
+                        c = sce3;
+                        if (fe_sym_full(*ns)) {
+                            *err = true;
+                            return c;
+                        }
+                        let si3b = *ns;
+                        * (so + si3b) = vo3;
+                        * (sl + si3b) = vl3;
+                        * (ctx + FE_CTX_VKIND + si3b) = FE_VK_STRLIT;
+                        * (ctx + FE_CTX_VBASE + si3b) = psb3;
+                        * (ctx + FE_CTX_ARR + si3b) = 0;
+                        * (ctx + FE_CTX_U8SL + si3b) = 1;
+                        * ns += 1;
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) == 59) {
+                            *pos += 1;
+                        }
+                        continue;
                     }
                     if (plain3 and isstr3) {
                         let sb3 = cg_slot_take(ctx, 2);
@@ -25235,16 +25273,17 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 // 模块（std.fs / std.mem / std.obs_rt），不需要继续往下。
                 var dk: usize = 0;
                 while (dk < 2) {
-                    let dep: str = if (dk == 0) {
-                        "selfelf"
-                    } else {
-                        "selfpe"
-                    };
-                    let depfull: str = if (dk == 0) {
-                        "std.selfelf"
-                    } else {
-                        "std.selfpe"
-                    };
+                    // `let NAME: str = if …` 还没有通道（`if` 作值只交出一个 8 字节字，
+                    // `str` 要两格）—— 换成"先绑默认值、变量对变量赋值"，语义完全相同。
+                    // 与 lead 的 `other = o0q;` 同一个写法（`str` ← `str` 变量的整对拷已支持）。
+                    var dep: str = "selfelf";
+                    var depfull: str = "std.selfelf";
+                    if (dk != 0) {
+                        let depb: str = "selfpe";
+                        dep = depb;
+                        let depfb: str = "std.selfpe";
+                        depfull = depfb;
+                    }
                     dk += 1;
                     if (not fe_has_import(stext, depfull)) {
                         continue;
@@ -27061,11 +27100,13 @@ fn ct_add(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut 
             return;
         }
         let rv = (*(rp + CT_RES_V)) as i64;
-        ct_res_set(res, CT_K_INT, if (ch == 43) {
-                lv + rv
+        // 实参位置没有 if-作值通道（fe_primary 缺 depth/rj），先绑局部。
+        let addv: i64 = if (ch == 43) {
+            lv + rv
         } else {
-                lv - rv
-        }, 0, 0);
+            lv - rv
+        };
+        ct_res_set(res, CT_K_INT, addv, 0, 0);
     }
 }
 
@@ -27104,11 +27145,12 @@ fn ct_mul(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env: *mut 
             *err = true; // 除零：参考实现同样报错
             return;
         }
-        ct_res_set(res, CT_K_INT, if (ch == 47) {
-                lv / rv
+        let mulv: i64 = if (ch == 47) {
+            lv / rv
         } else {
-                lv % rv
-        }, 0, 0);
+            lv % rv
+        };
+        ct_res_set(res, CT_K_INT, mulv, 0, 0);
     }
 }
 

@@ -5139,3 +5139,23 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
 - **当前墙（具名）**：`fe_merge_imports` 里又一处 `obs_rt.m(…)` 接收者形态（与已修的不是
   同一位置，说明该形态在**非实参**位置也存在）。
 - **门禁**：**209 passed, 0 failed**。
+
+## 附 398：M3-288（2026-11-24）— **自举阶段一达成**：`--cc=self selfhost/calc.z` 编译出后端自己
+
+- **里程碑**：`--cc=self selfhost/calc.z -o calc_boot` **成功**，产出 **1.36 MB 可执行文件**，
+  运行后正常回应 `usage:`。也就是说：**Z 写的后端，用自己的代码发射通道，编译出了自己**。
+  门禁新增块 124 把这条钉住（此后任何一轮退化都会被立刻抓住）。
+- **已知局限（诚实记录，不是静默错误）**：这个自举二进制**编译真实程序时段错误**
+  （`rc=139`）—— 经典的 "stage 2 崩溃"。这是下一阶段目标：让自举产物**功能正确**，
+  而不只是能构建。
+- 本轮为到达这里做的修复：
+  - **声明初始化器位置**的 `str` 物化（`let name = obs_rt.zrt_str_make(…)`）—— 第三种位置，
+    登记成 `FE_VK_STRLIT` + `VBASE` 指向物化的两格；
+  - **`fe_if_chain` 的 `jends` 只有 8 格且零诊断**（`ct_builtin` 的 9 个 `else if` 直接吃满）
+    → `fe32()` + **具名** `FE_MAX_JENDS`；
+  - `ct_add`/`ct_mul` 里 `if` 作实参 → 绑局部；
+  - 两处 `str` 值的 if 作值 → 显式赋值。
+- **子 agent 给的一条测量陷阱（重要）**：`zself <out> @<file>` 解析 `import std.*` 是**相对输入
+  文件**的，所以拿打补丁的 zself 去编**仓库里的** calc.z，实际编的是**未打补丁**的 std ——
+  必须用镜像工程（`tgt/` 里放改过的 std）才测得准。这也解释了此前个别"改了没效果"。
+- **门禁**：**210 passed, 0 failed**。

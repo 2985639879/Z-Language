@@ -11397,6 +11397,33 @@ else
     bad "array-return gate: backend missing"
 fi
 
+
+# 124) **自举（阶段一）**：`--cc=self selfhost/calc.z` 必须能**编译出后端自己**，
+#      产出的二进制必须可执行并回应 `usage:`。M3-288 第 51 轮首次达成。
+#      已知局限（单独探针记录，不在这里断言）：该自举二进制编译真实程序时段错误 ——
+#      这是"stage 2 崩溃"，属于下一阶段目标，**不是**静默错误。
+if [ -x "$TMP/zself" ]; then
+    SH="$TMP/selfhost_boot"
+    rm -rf "$SH"; mkdir -p "$SH"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self selfhost/calc.z -o "$SH/boot.bin" >"$SH/build.log" 2>&1; then
+        chmod +x "$SH/boot.bin" 2>/dev/null
+        if [ -x "$SH/boot.bin" ]; then
+            "$SH/boot.bin" >"$SH/usage.out" 2>&1
+            if grep -q "usage:" "$SH/usage.out"; then
+                ok "self-hosting stage 1: --cc=self compiles the backend itself, and the produced binary runs (bootstrap binary built and responds)"
+            else
+                bad "self-hosting stage 1" "bootstrap binary produced but did not print usage: $(head -2 "$SH/usage.out" | tr '\n' ' ')"
+            fi
+        else
+            bad "self-hosting stage 1" "no executable produced"
+        fi
+    else
+        bad "self-hosting stage 1 (--cc=self selfhost/calc.z)" "$(grep -m1 'selfexpr: error' "$SH/build.log" | cut -c1-160)"
+    fi
+else
+    bad "self-hosting stage 1: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
