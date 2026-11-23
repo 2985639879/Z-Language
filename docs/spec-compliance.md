@@ -4993,3 +4993,18 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
   0..9 可表达；布局断言 `FE_CTX_LASTK + 10 <= FE_CTX_SIZE` 仍成立）。这是自举正文撞到的真实墙。
 - **验证**：`z ast --emit-ast=json` vs `zast --json-body` 对 `std/selfexpr.z` **0 个 item 分叉**；
   门禁 **208 passed, 0 failed**。
+
+## 附 389：M3-288（2026-11-23）— 槽预算 3072；指针写右值可 `if` 链
+
+- **槽预算**：`FE_MAX_SLOTS` 2048 → **3072**、`FE_FRAME` 16384 → **24576**。子 agent 实测自举
+  的槽峰值 **1817/2048（余 11%）**，现在余 40%。递归（`fib(32)` → `2178309`）与算术循环
+  （`59999999`）都实测无碍 —— 24 KiB 帧在这个后端不是问题。
+- **指针写语句的右值可以是 `if` 链**（`*p = if (c) { 1 } else { 2 };`）：以前 `fe_expr` 没有
+  if-作值通道，store handler 吃掉 `*p =` 后把 `if …` 交给它，它返回时停在 `if` 前缀 ⇒ 语句
+  分发器看到 `} else {` ⇒ **静默失败**（我一度误读成"else 记账错"）。修法是**复用已有的那一份**
+  if 链发射器（`fe_if_chain` 的 `forced_rslot` 模式），不写第二套语义；HPTR 与帧槽两条值路径
+  都走同一个 `fe_ptr_value`。实测 `1` = 参考。
+- **`*(P + i)` 读**：已按写路径的同一套（基址 + 下标 × `pw3`）实现并接入 `fe_primary` 的
+  解引用读分支，但**尚未生效**（`*(sym_tyo as *mut usize + pidx)` 仍走具名拒绝）—— 说明还有
+  一处前置判据没放开，已交给子 agent 继续。
+- **门禁**：**208 passed, 0 failed**。

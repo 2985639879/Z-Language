@@ -505,13 +505,13 @@ fn put32le(buf: *mut u8, off: usize, v: u32) -> void {
 /// 倍数即可保证每个 `call` 之前 rsp 仍 16 对齐。（类型直接给 u32：它只用于 `sub rsp,imm32`）
 /// 帧大小（字节）= 槽数 × 8。**必须与 FE_MAX_SLOTS 成对改**（槽模型靠它寻址）；
 /// 1024 槽 = 8192 字节。改小会让"槽号超过帧"的代码静默踩栈。
-const FE_FRAME: u32 = 16384;
+const FE_FRAME: u32 = 24576;
 
 /// 槽预算：槽 i 占 [rbp-8*(i+1)]，帧底部 16 字节留给 write_int 的十进制缓冲区，
 /// 因此 8*FE_MAX_SLOTS + 16 <= FE_FRAME（1920 + 16 <= 2048）。
 /// 单函数帧槽上限。自举实测：`ce_zero_usize() -> [256]usize` 这类**零数组助手**要 256 格，
 /// 旧的 240 差一点 —— M3-288 提到 **1024**（与 FE_FRAME 成对改）。
-const FE_MAX_SLOTS: usize = 2048;
+const FE_MAX_SLOTS: usize = 3072;
 /// 单函数机器码预算（字节）：`compile_fn_core` 的代码缓冲是 64 KiB，这里留 16 KiB 余量，
 /// 超过就显式 E0901（见 `fe_block` 逐语句的预算检查）。**不是**代码缓冲的真实尺寸。
 /// 单个函数的机器码预算，用同一块**全程序**代码缓冲（`FE_CODE_BUF` 字节）。
@@ -12546,9 +12546,48 @@ fn fe_ptr_assign_op_at(src: str, q: usize) -> bool {
     return false;
 }
 
+/// **指针写语句的右值**（M3-288 本轮）：`*P = v;` 里的 `v` 可以是表达式，也可以是
+/// **`if` / `else if` 链**（参考实现里 `if` 是有值的表达式）：
+///   `* (ctx + X) = if (c) { 1 } else { 0 };`
+/// 以前这里直接走 `fe_expr`，而 `fe_expr` 没有 `if` 作值这条通道 ⇒ 语句被吃掉一半、
+/// 分派器最后停在 `} else {` 上（**静默**；自举的
+/// `* (ctx + FE_CTX_RETU) = if (arr_u8) { 1 } else { 0 };` 正是这条）。
+/// 这里复用**唯一的** if 链发射器 `fe_if_chain`（`forced_rslot` = 新建一格的临时槽），
+/// 链编完把值读回 rax —— 与 `let NAME = if …;` 走的是同一份判据，不会有两套语义。
+fn fe_ptr_value(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, depth:
+    usize, done: *mut usize, rj: *mut usize, nrj: *mut usize, data: *mut u8, ctx: *mut usize) -> usize {
+    if (not kw_at(src, *pos, "if")) {
+        return fe_expr(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+            cto, ctl, nc, ctx);
+    }
+    let vs = cg_slot_take(ctx, 1);
+    if (vs == usize_max()) {
+        *err = true;
+        return c0;
+    }
+    let savk = *(ctx + FE_CTX_TAILK);
+    let savd = *(ctx + FE_CTX_TAILD);
+    var c = fe_if_chain(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+        cto, ctl, nc, depth, done, rj, nrj, data, ctx, vs);
+    * (ctx + FE_CTX_TAILK) = savk;
+    * (ctx + FE_CTX_TAILD) = savd;
+    if (*err) {
+        return c;
+    }
+    c = cg_ld_q(code, c, vs); // mov rax,[rbp-结果槽]
+    if (not cg_slot_mark(ctx, vs)) {
+        *err = true;
+        return c;
+    }
+    return c;
+}
+
 fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
-    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize,
+    depth: usize, done: *mut usize, rj: *mut usize, nrj: *mut usize, data: *mut u8) -> usize {
     var p: usize = *pos;
     var c = c0;
     // ---- 形状识别：只有 `*` 开头，或 `(` `*` NAME `)` `[`/`.` 开头才认领 ----
@@ -12942,8 +12981,8 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             return c3;
         }
         ce_skip_ws(src, &mut q3);
-        c3 = fe_expr(code, c3, src, &mut q3, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
-            cs, cto, ctl, nc, ctx); // 值 → rax（低 8 位就是那个字节）
+        c3 = fe_ptr_value(code, c3, src, &mut q3, err, so, sl, ns, f_off, f_len, f_start, f_np,
+            nf, cs, cto, ctl, nc, depth, done, rj, nrj, data, ctx); // 值 → rax（低 8 位就是那个字节）
         if (*err) {
             return c3;
         }
@@ -13124,8 +13163,8 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         c += 4;
     }
     c = cg_st_rax(code, c, aslot2); // 地址 → 临时槽
-    c = fe_expr(code, c, src, &mut cq, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
-        ctl, nc, ctx);
+    c = fe_ptr_value(code, c, src, &mut cq, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+        cto, ctl, nc, depth, done, rj, nrj, data, ctx);
     if (*err) {
         return c;
     }
@@ -18600,7 +18639,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         // 于是 `(…)` 开头的其它语句照旧落到后面的通用分支。
         if (ce_peek(src, *pos) == 42 or ce_peek(src, *pos) == 40) {
             let psw = fe_ptr_store(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
-                f_np, nf, cs, cto, ctl, nc, ctx);
+                f_np, nf, cs, cto, ctl, nc, ctx, depth, done, rj, nrj, data);
             if (*err) {
                 return c;
             }
@@ -21218,6 +21257,57 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     };
                     c = cg_ld_q(code, c, *(ctx + FE_CTX_VBASE + dsym)); // rax = 指针值
                     let pw3 = fe_ptr_w(ctx, dsym);
+                    // **`*(P + i)` 读（M3-288）**：与**写**路径同一套地址算法 ——
+                    // 基址 + 下标 × 元素宽度（`pw3`）。`as *mut T` 只是标注文本，跳过。
+                    // 自举正文里 `*(sym_tyo as *mut usize + pidx)` 全靠这条。
+                    if (aft3 < @len(src) and (src[aft3] == 43 or kw_at(src, aft3, "as"))) {
+                        var os3 = aft3;
+                        if (kw_at(src, os3, "as")) {
+                            os3 += 2;
+                            while (os3 < @len(src) and src[os3] != 43 and src[os3] != 41 and src
+                                [os3] != 44 and src[os3] != 59) {
+                                os3 += 1;
+                            }
+                        }
+                        if (os3 < @len(src) and src[os3] == 43) {
+                            *(code + c) = 0x48;
+                            * (code + (c + 1)) = 0x89;
+                            * (code + (c + 2)) = 0xc1; // mov rcx,rax（基址）
+                            c += 3;
+                            os3 += 1;
+                            ce_skip_ws(src, &mut os3);
+                            c = fe_expr(code, c, src, &mut os3, err, so, sl, ns, f_off, f_len,
+                                f_start, f_np, nf, cs, cto, ctl, nc, ctx); // 下标 → rax
+                            if (*err) {
+                                return c;
+                            }
+                            if (pw3 == 8) {
+                                *(code + c) = 0x48; // shl rax,3
+                                * (code + (c + 1)) = 0xc1;
+                                * (code + (c + 2)) = 0xe0;
+                                * (code + (c + 3)) = 3;
+                                c += 4;
+                            } else if (pw3 == 4) {
+                                *(code + c) = 0x48; // shl rax,2
+                                * (code + (c + 1)) = 0xc1;
+                                * (code + (c + 2)) = 0xe0;
+                                * (code + (c + 3)) = 2;
+                                c += 4;
+                            } else if (pw3 == 2) {
+                                *(code + c) = 0x48; // shl rax,1
+                                * (code + (c + 1)) = 0xc1;
+                                * (code + (c + 2)) = 0xe0;
+                                * (code + (c + 3)) = 1;
+                                c += 4;
+                            }
+                            * (code + c) = 0x48; // add rax,rcx → 地址
+                            * (code + (c + 1)) = 0x01;
+                            * (code + (c + 2)) = 0xc8;
+                            c += 3;
+                            * pos = os3;
+                            aft3 = os3;
+                        }
+                    }
                     if (*(ctx + FE_CTX_VKIND + dsym) == FE_VK_HPTR and pw3 == 1) {
                         *(code + c) = 0x0f; // movzx eax, byte [rax]
                         * (code + (c + 1)) = 0xb6;
