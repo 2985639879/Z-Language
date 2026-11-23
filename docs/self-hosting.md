@@ -880,7 +880,14 @@ tools/fmt_check.sh           OK (345 files)
 `fe_ptr_store` 的认领检查只认 `*NAME =`，`*P += v` 落到 `fe_block` 兜底的裸 `*err = true`
 （`:18352`）—— 零诊断。已支持（按宽度 read-modify-write），两处静默兜底也已具名。
 
-#### 墙 #9（最新，已具名）：`if` 表达式作 `let` 初始化式
+#### 墙 #9（最新，已具名）：`if` 表达式作 `let` 初始化式 —— **已有半套机制**
+`let kind = if (c) { K_ADD } else { K_SUB };`（`std/selfexpr.z:245-249`）报"裸块语句 `{`"。
+**关键发现**：`fe_block` 里 `if` 作**值**的机制其实已经有了 —— 15162 那个分支带
+`ifval` / `rslot`，用 TAILK/TAILD 把两条臂的尾值写进结果槽，且 `else` 分支也做了
+"没有值 → 具名拒绝"。缺的是**`let NAME = if …` 的路由**：`let` 被更早的分支吃掉、
+`if (cond)` 当表达式求值后就剩一个 `{`，于是变成"裸块语句"。
+⇒ 下一轮的正确做法不是另写一套发射，而是**把 `let` 初始化式接到 15162 那条已有分支**
+（让它拿到 `rslot`），再补一条正向探针。
 `let kind = if (ch == 43) { K_ADD } else { K_SUB };`（`std/selfexpr.z:245-249`）→
 报"裸块语句 `{`"。需要给绑定路径加 `if` 表达式产生式（`jcc` + 两段发射进目标槽）。
 
