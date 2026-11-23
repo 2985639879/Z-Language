@@ -495,6 +495,24 @@ IOCP 的 `OVERLAPPED` 也不缺可写内存 —— 同上，用 `mem.heap_alloc`
 
 
 
+
+### 自举的第二道门：`--parser=self` 的 AST 一致性（第 31 轮实测到的一条硬约束）
+
+`tests/selfhost/run.sh` 有两条探针（12 / 101）比对 **Z 写的解析器**（`std/selfparse.z` →
+`zig-out/bin/zast`）与参考解析器对 **124 个文件（含 `std/selfexpr.z` 自己）**的 AST。
+`--parser=self` 在**不一致时拒绝输出**。
+
+**这条约束很硬**：任何改动 `std/selfexpr.z` 的补丁，如果用了 `std/selfparse.z` 还没对齐的
+语法形态，整条门禁就红。实测：性能补丁（叶子右操作数快路径）让 selfexpr.z 的 AST 与参考
+**不一致**（`zast` 只输出 13 行就拒绝），去掉补丁立即恢复 `AST SAME`。
+⇒ 性能补丁必须先确认 `--parser=self` 仍一致，或者把 `selfparse.z` 补齐。**这是跨模块耦合**，
+记在这里避免下次再踩。
+
+另外两条并发教训：
+* **不能并发跑 `z build`**：它们共用 Zig 缓存，会报 `z: C compilation failed` / `CacheCheckFailed`，
+  是假故障。子 agent 并行工作时必须各用各的镜像树（`Z_STD_DIR`）。
+* **不能并发跑 `tests/selfhost/run.sh`**：多个实例写同一个 `zig-out/gate.log`，读数会串。
+
 ### 性能基线（M3-288 第 29 轮，实测）
 
 `s = s + (i * 3) % 7` 循环 2000 万次，输出一致（`59999999`），**运行时间**：

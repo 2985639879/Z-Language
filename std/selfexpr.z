@@ -503,11 +503,15 @@ fn put32le(buf: *mut u8, off: usize, v: u32) -> void {
 
 /// 栈帧字节数。取 16 的倍数：入口 rsp%16=8，push rbp 后 rbp 16 对齐，帧大小是 16 的
 /// 倍数即可保证每个 `call` 之前 rsp 仍 16 对齐。（类型直接给 u32：它只用于 `sub rsp,imm32`）
-const FE_FRAME: u32 = 2048;
+/// 帧大小（字节）= 槽数 × 8。**必须与 FE_MAX_SLOTS 成对改**（槽模型靠它寻址）；
+/// 1024 槽 = 8192 字节。改小会让"槽号超过帧"的代码静默踩栈。
+const FE_FRAME: u32 = 16384;
 
 /// 槽预算：槽 i 占 [rbp-8*(i+1)]，帧底部 16 字节留给 write_int 的十进制缓冲区，
 /// 因此 8*FE_MAX_SLOTS + 16 <= FE_FRAME（1920 + 16 <= 2048）。
-const FE_MAX_SLOTS: usize = 240;
+/// 单函数帧槽上限。自举实测：`ce_zero_usize() -> [256]usize` 这类**零数组助手**要 256 格，
+/// 旧的 240 差一点 —— M3-288 提到 **1024**（与 FE_FRAME 成对改）。
+const FE_MAX_SLOTS: usize = 2048;
 /// 单函数机器码预算（字节）：`compile_fn_core` 的代码缓冲是 64 KiB，这里留 16 KiB 余量，
 /// 超过就显式 E0901（见 `fe_block` 逐语句的预算检查）。**不是**代码缓冲的真实尺寸。
 /// 单个函数的机器码预算，用同一块**全程序**代码缓冲（`FE_CODE_BUF` 字节）。
@@ -691,7 +695,7 @@ fn cg_imm64(code: *mut u8, c0: usize, v: i64) -> usize {
 /// "bad expression"，用户完全看不出是预算问题。
 fn fe_budget_slots() -> void {
     fe_diag("selfexpr",
-        "error[E0901]: 单个函数的帧槽预算 FE_MAX_SLOTS（=240 个 8 字节槽）用尽：这不是语言不支持，而是 --cc=self 的后端把每个局部变量/临时值都放在定宽帧里，函数体太长（局部变量、字符串值、结构体副本、枚举值各占若干槽）就装不下；把函数拆小即可",
+        "error[E0901]: 单个函数的帧槽预算 FE_MAX_SLOTS（上限见 FE_MAX_SLOTS，默认 2048 个 8 字节槽）用尽：这不是语言不支持，而是 --cc=self 的后端把每个局部变量/临时值都放在定宽帧里，函数体太长（局部变量、字符串值、结构体副本、枚举值各占若干槽）就装不下；把函数拆小即可",
         "", 0, 0, "");
 }
 

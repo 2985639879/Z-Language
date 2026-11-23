@@ -4633,7 +4633,17 @@ if [ -x "$TMP/zcalc" ]; then
       echo '    return 0;'
       echo '}'
     } > "$BUD/slots.zsrc"
-    bud_refuse slots "$BUD/slots.zsrc" "FE_MAX_SLOTS"
+    # 契约变更（M3-288 第 31 轮）：`FE_MAX_SLOTS` 240 → **2048**（自举的零数组助手要 256 格），
+    # 所以"130+130 个元素"不再超预算 → 改成正向：必须与参考逐字节一致。
+    if ./zig-out/bin/z build "$BUD/slots.zsrc" -o "$BUD/slots.ref" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$BUD/slots.zsrc" -o "$BUD/slots.self" >"$BUD/slots.clog" 2>&1; then
+        chmod +x "$BUD/slots.ref" "$BUD/slots.self" 2>/dev/null
+        "$BUD/slots.ref" >"$BUD/slots.rout" 2>&1
+        "$BUD/slots.self" >"$BUD/slots.sout" 2>&1
+        cmp -s "$BUD/slots.rout" "$BUD/slots.sout" || { bud_ok=0; bud_msg="$bud_msg slots(output differs)"; }
+    else
+        bud_ok=0; bud_msg="$bud_msg slots(build failed: $(tail -1 "$BUD/slots.clog"))"
+    fi
     # (c) 80 个字符串字面量 > FE_MAX_PATCHES
     {
       echo 'module main;'; echo; echo 'import std.io;'; echo
