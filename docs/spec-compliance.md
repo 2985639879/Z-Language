@@ -4797,3 +4797,14 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
 - **下一堵墙（已具名）**：`函数的返回类型是切片/定长数组` —— `-> []T` / `-> [N]T` 的返回通道。
 
 **实测**：`tests/selfhost/run.sh` **207 passed, 0 failed**。
+
+## 附 378：M3-288（2026-11-23）— 性能基线：`--cc=self` 目前比 C 通道慢 **约 9×**
+
+- 基准：`s = s + (i*3) % 7`，2000 万次迭代。输出一致（`59999999`），
+  参考 31 ms vs 自举通道 **283 ms**。
+- 反汇编证据（`perf1_self.bin`）：每个变量读写都过帧槽、每个二元运算的两个操作数
+  都用 `push rax … pop rcx`、受检算术（`mul`+`jb`）保留、`%` 走 `div`。
+- 优化方向已写进 `docs/self-hosting.md`（按性价比：(a) 叶子操作数免 push/pop →
+  (b) `v = v OP e` 就地更新 → (c) 窥孔折叠 → (d) 寄存器分配）。
+
+**实测**：`tests/selfhost/run.sh` 207 passed, 0 failed（本轮无功能改动，仅为基线）。
