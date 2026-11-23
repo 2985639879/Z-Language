@@ -500,7 +500,7 @@ IOCP 的 `OVERLAPPED` 也不缺可写内存 —— 同上，用 `mem.heap_alloc`
 | `w = v;` str→str 赋值 | ✅ **已修**（块 119）：整对拷 ptr+len |
 | `w = "字面量";` 语句位置 | ⛔ 具名拒绝（`fe_expr` 无语句级字面量产生式） |
 | `w = <调用>` 两格来源 | ⛔ 具名拒绝（表达式通道只有一个寄存器） |
-| `src_path = src[1..];` str 后缀切片 | ⛔ **零诊断**（待修） |
+| `src_path = src[1..];` str 后缀切片 | ✅ **可用**（块 119）：`s[a..]`/`s[..b]`/`s[a..b]` 全支持 |
 | `src = fs_read_file(…) catch {…};` 赋值形态 | ⛔ **零诊断**（只有 `let` 形态可用，待修） |
 | `process.proc_argc()` | ✅ **可用**（块 120）：argc 来自入口桩的 `mov r15,rsp` |
 | `process.proc_arg(i)` 的 str 两格 | ✅ **可用**（块 120）：根因是 `mov`/`lea` 一字之差 —— argv 基址是 `r15+8` 这个**地址**，`[r15+8]` 只是 argv[0] |

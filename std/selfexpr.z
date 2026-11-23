@@ -15922,11 +15922,124 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             dj7 += 1;
                         }
                         if (has_dd) {
-                            fe_diag("selfexpr", "error[E0901]: 切片初始化式 `", src, so7, dj7 + 2 -
-                                so7,
-                                "…`：--cc=self 只支持**整数组切片** `ARR[0..]`（`let s2 = arr[0..];`）；`[a..]` / `[..b]` / `[a..b]` 这类**部分切片**还没有按 ptr+len 生成 —— 显式拒绝，绝不按无效切片算下去");
-                            * err = true;
-                            return c;
+                            // **部分切片**（M3-288）：`s[a..]` / `s[..b]` / `s[a..b]`。
+                            // 字符串/切片是 (ptr,len) 两格 ⇒ ptr' = ptr + a、len' = end - a
+                            // （`end` 缺省取 len）。`a` / `b` 都用 fe_expr 求值到临时槽。
+                            let srcsym = fe_sym_find(so, sl, *ns, src, so7, se7 - so7);
+                            var ok_src: bool = false;
+                            if (srcsym != usize_max()) {
+                                let svk = *(ctx + FE_CTX_VKIND + srcsym);
+                                ok_src = svk == FE_VK_STRLIT or (svk == FE_VK_SLICE and *(ctx +
+                                    FE_CTX_U8SL + srcsym) == 1);
+                            }
+                            if (not ok_src) {
+                                fe_diag("selfexpr", "error[E0901]: 部分切片的来源 `", src, so7, se7 -
+                                    so7,
+                                    "`：--cc=self 只支持**字符串值**或 `[]u8` 切片变量的部分切片（两者都是 ptr+len 两格）；结构体数组/定长数组的部分切片还没有按元素宽度生成");
+                                * err = true;
+                                return c;
+                            }
+                            let sb7 = *(ctx + FE_CTX_VBASE + srcsym);
+                            var sp7 = sk7 + 1; // `[` 之后
+                            ce_skip_ws(src, &mut sp7);
+                            var hstart: bool = false;
+                            var tp7: usize = usize_max();
+                            if (sp7 + 1 < @len(src) and not (src[sp7] == 46 and src[sp7 + 1] ==
+                                46)) {
+                                // 起点表达式：先用**截断到 `..` 的视图**，否则 `n..` 里的 `.`
+                                // 会被表达式解析器当成成员访问（实测 `s[n..]` 就报这个）。
+                                // 偏移保持绝对，诊断位置不受影响。
+                                var dd7 = sp7;
+                                while (dd7 + 1 < @len(src) and src[dd7] != 93) {
+                                    if (src[dd7] == 46 and src[dd7 + 1] == 46) {
+                                        break;
+                                    }
+                                    dd7 += 1;
+                                }
+                                tp7 = cg_slot_take(ctx, 1);
+                                if (tp7 == usize_max()) {
+                                    *err = true;
+                                    return c;
+                                }
+                                c = fe_expr(code, c, src[0..dd7], &mut sp7, err, so, sl, ns,
+                                    f_off, f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                if (*err) {
+                                    return c;
+                                }
+                                c = cg_store_slot(code, c, tp7);
+                                hstart = true;
+                                ce_skip_ws(src, &mut sp7);
+                            }
+                            if (not (sp7 + 1 < @len(src) and src[sp7] == 46 and src[sp7 + 1] ==
+                                46)) {
+                                fe_diag("selfexpr", "error[E0901]: 部分切片缺 `..`（`", src, so7, se7
+                                    - so7, "`）");
+                                * err = true;
+                                return c;
+                            }
+                            sp7 += 2;
+                            ce_skip_ws(src, &mut sp7);
+                            let te7 = cg_slot_take(ctx, 1);
+                            if (te7 == usize_max()) {
+                                *err = true;
+                                return c;
+                            }
+                            var hend: bool = false;
+                            if (sp7 < @len(src) and src[sp7] != 93) {
+                                c = fe_expr(code, c, src, &mut sp7, err, so, sl, ns, f_off,
+                                    f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                if (*err) {
+                                    return c;
+                                }
+                                c = cg_store_slot(code, c, te7);
+                                hend = true;
+                                ce_skip_ws(src, &mut sp7);
+                            }
+                            if (sp7 < @len(src) and src[sp7] == 93) {
+                                sp7 += 1;
+                            } else {
+                                fe_diag("selfexpr", "error[E0901]: 部分切片缺 `]`（`", src, so7, se7 -
+                                    so7, "`）");
+                                * err = true;
+                                return c;
+                            }
+                            let np7 = cg_slot_take(ctx, 2);
+                            if (np7 == usize_max()) {
+                                *err = true;
+                                return c;
+                            }
+                            if (fe_sym_full(*ns)) {
+                                *err = true;
+                                return c;
+                            }
+                            * (so + *ns) = ro7;
+                            * (sl + *ns) = re7 - ro7;
+                            * (ctx + FE_CTX_VKIND + *ns) = FE_VK_STRLIT;
+                            * (ctx + FE_CTX_VBASE + *ns) = np7;
+                            * (ctx + FE_CTX_ARR + *ns) = 0;
+                            * ns += 1;
+                            // ptr' = ptr + a
+                            c = cg_ld_q(code, c, sb7);
+                            if (hstart) {
+                                c = cg_fslot(code, c, 0x48, 0x03, 0, tp7); // add rax,[a]
+                            }
+                            c = cg_store_slot(code, c, np7);
+                            // len' = (end 或 len) - a
+                            if (hend) {
+                                c = cg_ld_q(code, c, te7);
+                            } else {
+                                c = cg_ld_q(code, c, sb7 + 1);
+                            }
+                            if (hstart) {
+                                c = cg_fslot(code, c, 0x48, 0x2b, 0, tp7); // sub rax,[a]
+                            }
+                            c = cg_store_slot(code, c, np7 + 1);
+                            * pos = sp7;
+                            ce_skip_ws(src, pos);
+                            if (ce_peek(src, *pos) == 59) {
+                                *pos += 1;
+                            }
+                            continue;
                         }
                     }
                 }

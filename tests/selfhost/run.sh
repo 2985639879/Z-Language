@@ -11020,12 +11020,42 @@ ZEOF
     elif ! grep -q "E0901" "$SA/a2.log"; then
         sa_bad=1; sa_msg="$sa_msg; a2(no named diagnostic: $(tail -1 "$SA/a2.log"))"
     fi
-    # 第三种零诊断点：`let t = s[1..];`（部分切片）→ 必须具名拒绝
-    printf 'module main;\nimport std.io;\nfn main() -> i32 {\n    let s = "abcdef";\n    let t = s[1..];\n    io.print_int(@len(t) as i64);\n    io.print(t);\n    io.newline();\n    return 0;\n}\n' > "$SA/a3.z"
-    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$SA/a3.z" -o "$SA/a3.bin" >"$SA/a3.log" 2>&1; then
-        sa_bad=1; sa_msg="$sa_msg; a3(build unexpectedly succeeded)"
-    elif ! grep -q "E0901" "$SA/a3.log"; then
-        sa_bad=1; sa_msg="$sa_msg; a3(no named diagnostic: $(tail -1 "$SA/a3.log"))"
+    # 部分切片（M3-288 支持）：`s[a..]` / `s[..b]` / `s[a..b]` / 变量起点，全部与参考一致
+    cat > "$SA/a3.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn show(s: str) -> void {
+    io.print_int(@len(s) as i64);
+    io.print(":");
+    io.print(s);
+    io.print(" ");
+}
+
+fn main() -> i32 {
+    let s = "abcdefgh";
+    let a = s[1..];
+    show(a);
+    let b = s[..3];
+    show(b);
+    let c = s[2..5];
+    show(c);
+    let n: usize = 3;
+    let d = s[n..];
+    show(d);
+    io.newline();
+    return 0;
+}
+ZEOF
+    if ./zig-out/bin/z build "$SA/a3.z" -o "$SA/a3.ref" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$SA/a3.z" -o "$SA/a3.bin" >"$SA/a3.log" 2>&1; then
+        chmod +x "$SA/a3.ref" "$SA/a3.bin" 2>/dev/null
+        "$SA/a3.ref" >"$SA/a3.rout" 2>&1
+        "$SA/a3.bin" >"$SA/a3.sout" 2>&1
+        cmp -s "$SA/a3.rout" "$SA/a3.sout" || { sa_bad=1; sa_msg="$sa_msg; a3 ref=[$(cat "$SA/a3.rout")] self=[$(cat "$SA/a3.sout")]"; }
+    else
+        sa_bad=1; sa_msg="$sa_msg; a3(build failed: $(tail -1 "$SA/a3.log"))"
     fi
     if [ "$sa_bad" = "0" ]; then
         ok "str assignment copies both words: variable-to-variable matches the reference (used to silently drop the length and print 0), and assigning a call result is a NAMED refusal; assigning a bare literal is a named refusal too (fe_expr has no statement-level literal production) - documented, never silent"
