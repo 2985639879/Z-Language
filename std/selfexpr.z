@@ -13468,6 +13468,36 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         // 用带 `ok` 的形态：块注释未闭合（参考实现 E0102）在这里能点名拒绝。
         var tv_ok: bool = true;
         ce_skip_trivia(src, pos, &mut tv_ok);
+        // **尾位置上的"调用"语句**（M3-288）：`let r = if (c) { g(n) } else { g(9) };`
+        // 以前调用语句被当成普通语句发出去、返回值被丢弃，值位置的分支因此交不出值
+        // ⇒ **静默失败**。判据很窄：本块处在尾位置（TAILK 已设且 TAILD == depth）、
+        // 语句以标识符开头、那个名字**不是**局部符号（即是一条调用）、
+        // 且调用的 `)` 之后**紧跟 `}`**（它是块的最后一项、没有 `;`）。
+        if (*(ctx + FE_CTX_TAILK) != usize_max() and *(ctx + FE_CTX_TAILD) == depth and *pos < @
+            len(src)) {
+            let ic0 = src[*pos];
+            let idstart = ((ic0 >= 97 and ic0 <= 122) or (ic0 >= 65 and ic0 <= 90) or ic0 == 95);
+            if (idstart) {
+                let fce = fe_call_end(src, *pos);
+                if (fce != usize_max()) {
+                    var fca = fce;
+                    ce_skip_ws(src, &mut fca);
+                    if (fca < @len(src) and src[fca] == 125) {
+                        let fcs = fe_sym_find(so, sl, *ns, src, *pos, fce - *pos);
+                        if (fcs == usize_max()) {
+                            let ctail2 = fe_primary(code, c, src, pos, err, so, sl, ns, f_off,
+                                f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                            if (*err) {
+                                return ctail2;
+                            }
+                            c = cg_store_slot(code, ctail2, *(ctx + FE_CTX_TAILK));
+                            * (ctx + FE_CTX_LASTK + depth) = 2; // 2 = 以尾表达式交出值
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         if (not tv_ok) {
             fe_diag("selfexpr", "error[E0901]: ", src, *pos, 0,
                 "— `/*` 块注释到文件末尾仍未闭合（参考实现报 E0102）；--cc=self 不支持这种源码");
@@ -19308,6 +19338,56 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 init_w = cw0;
             }
         }
+        // **类型标注写着指针 → 按"堆指针 + 元素宽度"登记**（M3-288 本轮）：
+        // `var p: [*]usize = …;` / `var q: *mut u8 = …;` 的标注本身就是权威信息。
+        // 以前只有**初始化式里带转换**（`raw as [*]usize`）才靠 `fe_cast_width_in` 认出来；
+        // 初始化式是纯调用/形参（`var p: [*]usize = get();`）时 p 退化成普通标量，
+        // `*(p + 1) = v` 就去「帧槽地址模型」（降序、字节步长）→ 静默错值。
+        // 判据与形参那条（`pw2`）同一风格：`[*]T` / `[*]const T` / `*mut T` / `*const T`。
+        var ann_pw: usize = 0;
+        if (ann_e > ann_o) {
+            var ap = ann_o;
+            ce_skip_ws(src, &mut ap);
+            if (ce_peek(src, ap) == 58) {
+                ap += 1; // `:`
+                ce_skip_ws(src, &mut ap);
+                if (ce_peek(src, ap) == 91) {
+                    ap += 1; // `[`
+                    ce_skip_ws(src, &mut ap);
+                    if (ce_peek(src, ap) == 42) {
+                        ap += 1; // `*`
+                        ce_skip_ws(src, &mut ap);
+                        if (kw_at(src, ap, "const")) {
+                            ap += 5;
+                            ce_skip_ws(src, &mut ap);
+                        }
+                        if (ce_peek(src, ap) == 93) {
+                            ap += 1; // `]`
+                            ce_skip_ws(src, &mut ap);
+                            let eo9 = ap;
+                            let ea9 = sx_scan_ident(src, ap);
+                            ann_pw = fe_ty_width(src, eo9, ea9 - eo9);
+                        }
+                    }
+                } else if (ce_peek(src, ap) == 42) {
+                    ap += 1; // `*`
+                    ce_skip_ws(src, &mut ap);
+                    if (kw_at(src, ap, "mut")) {
+                        ap += 3;
+                    } else if (kw_at(src, ap, "const")) {
+                        ap += 5;
+                    }
+                    ce_skip_ws(src, &mut ap);
+                    let eo9 = ap;
+                    let ea9 = sx_scan_ident(src, ap);
+                    ann_pw = fe_ty_width(src, eo9, ea9 - eo9);
+                }
+            }
+        }
+        if (ann_pw != 0 and not opt_ann) {
+            init_hptr = true;
+            init_w = ann_pw;
+        }
         var sym: usize = fe_sym_find(so, sl, *ns, src, vo, vl);
         if (sym == usize_max()) {
             if (not is_let or fe_sym_full(*ns)) {
@@ -23161,11 +23241,36 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     return c2;
                 }
                 c2 = cg_ld_q_cx(code, c2, nslot); // rcx = base
-                * (code + c2) = 0x0f; // movzx eax, byte [rcx+rax]（元素宽度 1 字节）
-                * (code + (c2 + 1)) = 0xb6;
-                * (code + (c2 + 2)) = 0x04;
-                * (code + (c2 + 3)) = 0x01;
-                c2 += 4;
+                // **按元素宽度读**（M3-288 本轮）：这里原来硬编码 `movzx eax,byte [rcx+rax]`
+                // —— 写路径按 `fe_ptr_w` 缩放过（`shl rdx,3` 等），读路径却恒按 1 字节，
+                // 于是 `p: [*]usize` 的 `p[1]` 读到的是第 1 个**字节**（几乎总是 0）：
+                // 实测 `*(p+1)=22; print(p[1])` 在参考实现是 22，我们是 0。
+                // 宽度来自 `FE_CTX_ELEM`（由形参序言或声明标注登记）。
+                let pwr2 = fe_ptr_w(ctx, sym);
+                if (pwr2 == 8) {
+                    *(code + c2) = 0x48; // mov rax,[rcx+rax*8]
+                    * (code + (c2 + 1)) = 0x8b;
+                    * (code + (c2 + 2)) = 0x04;
+                    * (code + (c2 + 3)) = 0xc1;
+                    c2 += 4;
+                } else if (pwr2 == 4) {
+                    *(code + c2) = 0x8b; // mov eax,[rcx+rax*4]
+                    * (code + (c2 + 1)) = 0x04;
+                    * (code + (c2 + 2)) = 0x81;
+                    c2 += 3;
+                } else if (pwr2 == 2) {
+                    *(code + c2) = 0x0f; // movzx eax, word [rcx+rax*2]
+                    * (code + (c2 + 1)) = 0xb7;
+                    * (code + (c2 + 2)) = 0x04;
+                    * (code + (c2 + 3)) = 0x41;
+                    c2 += 4;
+                } else {
+                    *(code + c2) = 0x0f; // movzx eax, byte [rcx+rax]（元素宽度 1 字节）
+                    * (code + (c2 + 1)) = 0xb6;
+                    * (code + (c2 + 2)) = 0x04;
+                    * (code + (c2 + 3)) = 0x01;
+                    c2 += 4;
+                }
                 ce_skip_ws(src, &mut q2);
                 if (ce_peek(src, q2) != 93) {
                     fe_diag("selfexpr", "error[E0901]: 堆指针下标 `", src, no, nl,

@@ -4941,3 +4941,25 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
   说明前一条语句被消费过头，需要定位具体形态。
 
 **实测**：`tests/selfhost/run.sh` **208 passed, 0 failed**。
+
+## 附 386：M3-288（2026-11-23）— `[*]T` 指针读的**宽度**（静默丢写的真因）；if 作值的调用尾
+
+- **真因不是写、是读**：子 agent 用 instrumentation 纠正了我的诊断 ——
+  `var p: [*]usize = raw as [*]usize;` 的符号**已经**是 `HPTR/ELEM=8`（`fe_cast_width_in`
+  会扫 `as [*]T`），写路径也是正确的升序 + `shl 3`。真正的缺陷是**读** `p[i]` 的发射器
+  **硬编码 1 字节**（`movzx eax, byte [rcx+rax]`），没有步长也没有宽度：
+  `*(p+1)=22` 正确写进 `p+8`，而 `p[1]` 去读 `p+1` 那个字节（=0）⇒ 输出 `110`。
+  现在按 `pwd` 发射：`w=8 mov rax,[rcx+rax*8]` / `w=4 mov eax,[rcx+rax*4]` /
+  `w=2 movzx eax,word [rcx+rax*2]` / `w=1` 保持字节。实测 `1122`、`3000400`、`150000`、`709`
+  全部与参考一致。
+- 顺带补上**标注形态**的登记（`var p: [*]usize = getp(raw);` 没有 `as` 转换时以前不登记
+  `HPTR/ELEM`），实测 `11022` = 参考。
+- **`let NAME = if (c) { g(n) } else { g(9) };`**（值位置的 if 分支尾是**调用**）：以前调用语句
+  被当普通语句发出、返回值丢弃，分支交不出值 ⇒ 静默失败。现在在 `fe_block` 的语句循环里加
+  一个**窄判据**的钩子（尾位置 + 名字不是局部符号 + 调用 `)` 后紧跟 `}`）⇒ `6` = 参考。
+- **仍待修（已知静默错值，未放行）**：帧槽数组取地址成 `[*]T`（`&mut buf[0] as [*]usize`）
+  —— 帧数组是递减布局、堆指针是升序，**一个 bool 表达不了两种**。建议在 `&NAME[i]` 处
+  **具名拒绝**（`[N]u8` 字节紧凑、升序，保持合法）。
+- **门禁现状**：`207 passed, 1 failed` —— 失败项是 `Z-side body JSON parity (std/)`，
+  指向新增钩子改变了 `std/selfexpr.z` 的**语句级 JSON** 形状（声明级 parity 仍 **SAME**，513 行）。
+  下一轮先修这个探针/形状，再继续推进。
