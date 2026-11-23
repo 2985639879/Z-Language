@@ -24890,10 +24890,12 @@ fn fe_pb_push_dq(buf: *mut u8, tot0: usize, text: str, name: str) -> usize {
         if (at_bound) {
             var dq: usize = 0;
             while (dq < 2) {
-                // 分支尾是字符串字面量：if-作值通道还没接这个形态，改成显式赋值。
+                // `str` 变量 = **字面量** 还没通道（变量→变量是支持的），所以先把
+                // 两个字面量各自绑成变量，再用变量赋值选一个。
+                let o0q: str = "selfelf";
                 var other: str = "selfpe";
                 if (dq == 0) {
-                    other = "selfelf";
+                    other = o0q;
                 }
                 dq += 1;
                 let ol = @len(other);
