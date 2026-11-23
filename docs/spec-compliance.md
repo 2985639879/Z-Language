@@ -4745,3 +4745,26 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
   初始化式解析器把 `{` 交给块语句编译器，报"裸块语句 `{`"。
 
 **实测**：`tests/selfhost/run.sh` **205 passed, 0 failed**。
+
+## 附 375：M3-288（2026-11-23）— **`if` 作值**（let / 赋值 / else-if 链）+ `@alloc` 全改写
+
+- **`if` 表达式作值**：`let k = if (c) { A } else { B };`、`else if` 链、以及**赋值语句**
+  `w = if (…) { … } else { … };`。
+  **实现方式（关键）**：不是另写一套发射，而是把 `fe_block` 里**已有的** if 链分支
+  （带 `ifval`/`rslot`，用 TAILK/TAILD 把两条臂的尾值写进结果槽）**提取**成
+  `fe_if_chain(…, forced_rslot)`，语句形态传 `usize_max()`（行为零变化），绑定形态传目标槽。
+  同时把 `fe_if_chain` 里两处裸 `*err` 具名化。
+- **实测**：`let k = if (1 > 2) { 1 } else { 2 };` → 与参考逐字节一致；
+  `else if` 链 + 常量 + 赋值形态 → `1122229` 一致；门禁新增块 121（期望 `11/22/22/7`）。
+- **一次测量失误（记录）**：把 stdout+stderr 合并捕获时，两个探针"看起来不同"，
+  分开比 `2>&1` 与 `2>/dev/null` 后**完全相同** —— 合并捕获会按 flush 顺序交错，
+  不能用来判等价。**比对必须分开 stdout/stderr**。
+- **`@alloc`/`@free` 全改写**：后端自己的 **31 处 `@alloc` + 121 处 `@free`** 改成
+  `mem.heap_alloc` / `mem.heap_free`（+ `import std.mem;`）—— 因为 `@alloc` 在表达式位置
+  没有产生式，而自举要求后端能用自己支持的构造编译自己。
+  踩到的坑：判断"是否已有 `import std.mem;`"时被**注释里的同名字样**骗过，插入被跳过；
+  `z build` 立刻报 `unresolved identifier 'mem'`。改成按行插入后通过。
+- **下一堵墙（已具名）**：`kw_at(src, pos, "if")` 这类**给前向调用的函数传字符串字面量实参**
+  —— 后端要求被调方"已登记且该位置形参是 `str`"，而 `kw_at` 定义在调用点之后。
+
+**实测**：`tests/selfhost/run.sh` **206 passed, 0 failed**。

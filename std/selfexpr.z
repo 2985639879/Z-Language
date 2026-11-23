@@ -33,6 +33,7 @@
 //! ---------------------------------------------------------------------------
 
 import std.fs;
+import std.mem;
 import std.io;
 import std.obs_rt;
 import std.selfelf;
@@ -333,7 +334,7 @@ pub fn compile_prog_exit(out_path: str, src: str) -> usize {
     var var_len = ce_zero_usize();
     var var_slot = ce_zero_usize();
     var nvars: usize = 0;
-    var code_raw = @alloc(16384) catch |e| {
+    var code_raw = mem.heap_alloc(16384) catch |e| {
         return 0;
     };
     let code: *mut u8 = code_raw as *mut u8;
@@ -432,7 +433,7 @@ pub fn compile_prog_exit(out_path: str, src: str) -> usize {
         err = true;
     }
     if (err or not done) {
-        @free(code_raw, 16384);
+        mem.heap_free(code_raw, 16384);
         return 0;
     }
     // 退出：mov edi,eax / mov eax,60 / syscall
@@ -446,7 +447,7 @@ pub fn compile_prog_exit(out_path: str, src: str) -> usize {
     * (code + (c + 1)) = 0x05;
     c += 2;
     let total = selfelf.wrap_code(out_path, code, c);
-    @free(code_raw, 16384);
+    mem.heap_free(code_raw, 16384);
     return total;
 }
 
@@ -970,7 +971,7 @@ pub fn compile_flow_exit(out_path: str, src: str) -> usize {
     var pos: usize = 0;
     var err: bool = false;
     skip_struct_decls(src, &mut pos);
-    var code_raw = @alloc(65536) catch| e | {
+    var code_raw = mem.heap_alloc(65536) catch| e | {
         return 0;
     };
     let code: *mut u8 = code_raw as *mut u8;
@@ -998,7 +999,7 @@ pub fn compile_flow_exit(out_path: str, src: str) -> usize {
     c = cf_block(code, c, src, &mut pos, p_k, p_v, p_l, p_r, &mut n, &mut err, p_vo, p_vl, &mut nvars,
         done, 0);
     if (err or *(done) == 0) {
-        @free(code_raw, 65536);
+        mem.heap_free(code_raw, 65536);
         return 0;
     }
     // 退出序列
@@ -1012,7 +1013,7 @@ pub fn compile_flow_exit(out_path: str, src: str) -> usize {
     * (code + (c + 1)) = 0x05;
     c += 2;
     let total = selfelf.wrap_code(out_path, code, c);
-    @free(code_raw, 65536);
+    mem.heap_free(code_raw, 65536);
     return total;
 }
 
@@ -2270,7 +2271,7 @@ pub fn compile_struct_exit(out_path: str, src: str) -> usize {
     var rhs = ce_zero_usize();
     var n: usize = 0;
     var err: bool = false;
-    var code_raw = @alloc(65536) catch |e| {
+    var code_raw = mem.heap_alloc(65536) catch |e| {
         return 0;
     };
     let code: *mut u8 = code_raw as *mut u8;
@@ -2305,11 +2306,11 @@ pub fn compile_struct_exit(out_path: str, src: str) -> usize {
     c = sx_block(code, c, src, &mut pos, pk, pv, pl, pr, &mut n, &mut err, p_vo, p_vl, p_vb,
         p_vs, &mut nv, p_fo, p_fl, p_sn, p_so, p_sl, &mut nslots, done, 0);
     if (err or *(done) == 0) {
-        @free(code_raw, 65536);
+        mem.heap_free(code_raw, 65536);
         return 0;
     }
     let total = selfelf.wrap_code(out_path, code, c);
-    @free(code_raw, 65536);
+    mem.heap_free(code_raw, 65536);
     return total;
 }
 
@@ -3715,7 +3716,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     }
     // 函数表：名字 off/len、代码起点、参数个数；调用点：位置 + 目标名
     // f_* tables on the heap (frame is too small for FE_MAX_FNS-wide arrays).
-    var f_tab_raw = @alloc(FE_MAX_FNS * 8 * 4) catch |e| {
+    var f_tab_raw = mem.heap_alloc(FE_MAX_FNS * 8 * 4) catch |e| {
         return 0;
     };
     var f_off: [*]usize = f_tab_raw as [*]usize;
@@ -3726,25 +3727,25 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     // **调用点表搬到堆**（M3-288）：帧里放不下（FE_MAX_CALLS=8192 × 3 张 × 8 字节 = 192 KiB），
     // 而自举实测 `std/selfexpr.z` 有 ≈6201 个调用点，旧上限 64 差三个数量级。
     // 访问一律走 `*mut usize`（下面调用点的实参就是这样传的），所以数据在堆上对生成代码无影响。
-    var call_site_raw = @alloc(FE_MAX_CALLS * 8) catch |e| {
+    var call_site_raw = mem.heap_alloc(FE_MAX_CALLS * 8) catch |e| {
         return 0;
     };
-    var call_to_off_raw = @alloc(FE_MAX_CALLS * 8) catch |e| {
+    var call_to_off_raw = mem.heap_alloc(FE_MAX_CALLS * 8) catch |e| {
         return 0;
     };
-    var call_to_len_raw = @alloc(FE_MAX_CALLS * 8) catch |e| {
+    var call_to_len_raw = mem.heap_alloc(FE_MAX_CALLS * 8) catch |e| {
         return 0;
     };
     var call_site: [*]usize = call_site_raw as [*]usize;
     var call_to_off: [*]usize = call_to_off_raw as [*]usize;
     var call_to_len: [*]usize = call_to_len_raw as [*]usize;
     var ncall: usize = 0;
-    var code_raw = @alloc(65536) catch |e| {
+    var code_raw = mem.heap_alloc(65536) catch |e| {
         return 0;
     };
     let code: *mut u8 = code_raw as *mut u8;
-    var data_raw = @alloc(FE_DATA_CAP) catch |e| {
-        @free(code_raw, 65536);
+    var data_raw = mem.heap_alloc(FE_DATA_CAP) catch |e| {
+        mem.heap_free(code_raw, 65536);
         return 0;
     };
     let data: *mut u8 = data_raw as *mut u8;
@@ -3779,8 +3780,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_E_PW != FE_CTX_FN_W + FE_MAX_FNS or FE_CTX_SIZE != FE_CTX_E_PW + FE_CTX_E_PW_N) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
             "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
-        @free(data_raw, 8192);
-        @free(code_raw, 65536);
+        mem.heap_free(data_raw, 8192);
+        mem.heap_free(code_raw, 65536);
         return 0;
     }
     // 数据段/重定位区 vs 每张定宽表/池：逐段断言"数据区起点 >= 该表右端"，任何重叠都干净失败。
@@ -3812,8 +3813,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_MAX_FNS or FE_CTX_SIZE != FE_CTX_E_PW + FE_CTX_E_PW_N) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：数据段/重定位区必须整体落在定宽表区之后）",
             "：这是**后端自身的缺陷**（插表/抬上限时漏了同步常量），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
-        @free(data_raw, 8192);
-        @free(code_raw, 65536);
+        mem.heap_free(data_raw, 8192);
+        mem.heap_free(code_raw, 65536);
         return 0;
     }
     var sc_err = false;
@@ -3827,8 +3828,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     var kscan_pos: usize = 0;
     fe_ctx_scan_consts(ctx, src, &mut kscan_pos, &mut sc_err);
     if (sc_err) {
-        @free(data_raw, 8192);
-        @free(code_raw, 65536);
+        mem.heap_free(data_raw, 8192);
+        mem.heap_free(code_raw, 65536);
         return 0;
     }
     * (ctx + FE_CTX_SLOT) = 0;
@@ -3844,8 +3845,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     if (pe_mode and not fe_main_returns_int(src)) {
         fe_diag("selfexpr", "error[E0901]: PE（`.exe`）入口要求 `fn main() -> i32`", src, 0, 0,
             "：Windows 的进程退出码来自 `main` 的返回值（PE 尾巴是 `mov ecx,eax` + `ExitProcess`），而本程序的 `main` 没有整型返回值（`-> !void` / `-> void`）—— 请改成 `fn main() -> i32 { …; return 0; }`；ELF 路径没有这个限制");
-        @free(data_raw, 8192);
-        @free(code_raw, 65536);
+        mem.heap_free(data_raw, 8192);
+        mem.heap_free(code_raw, 65536);
         return 0;
     }
     * (ctx + FE_CTX_MAIN) = 0;
@@ -3897,8 +3898,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         var entry_msg_err = false;
         let entry_msg = fe_io_push(data, ctx, "z: uncaught error\n", 0, 18, &mut entry_msg_err);
         if (entry_msg_err or fe_patch_full(ctx)) {
-            @free(data_raw, 8192);
-            @free(code_raw, 65536);
+            mem.heap_free(data_raw, 8192);
+            mem.heap_free(code_raw, 65536);
             return 0;
         }
         * (code + c) = 0xb8; // mov eax,1（SYS_write）
@@ -4104,7 +4105,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         }
         pos += 1;
         // 形参名
-        var sym_tab_raw = @alloc(FE_MAX_SYMS * 8 * 5) catch |e| {
+        var sym_tab_raw = mem.heap_alloc(FE_MAX_SYMS * 8 * 5) catch |e| {
             err = true;
             break;
         };
@@ -5217,7 +5218,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             fe_name_it("error[E0901]: 函数体代码生成失败（见上面的 E09xx；若上面一条都没有，就是后端静默点）",
                 "：这条是**兜底**，不是原因本身 —— 原因在上面第一条 `error[E09xx]` 里。**一条都没有**时才是后端自身的静默点（某个发射器只置 err 不报 E09xx），请把这段源码报给工具链维护者");
         }
-        @free(code_raw, 65536);
+        mem.heap_free(code_raw, 65536);
         return 0;
     }
     // 3) 回填调用：入口 → main，以及每个 call 点
@@ -5234,7 +5235,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         fi += 1;
     }
     if (not mfound) {
-        @free(code_raw, 65536);
+        mem.heap_free(code_raw, 65536);
         return 0;
     }
     put32le(code, entry_call + 1, ((mt as i64) - ((entry_call + 5) as i64)) as u32);
@@ -5261,7 +5262,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             fi += 1;
         }
         if (tgt == usize_max()) {
-            @free(code_raw, 65536);
+            mem.heap_free(code_raw, 65536);
             return 0;
         }
         // 结构体返回（sret）的调用点必须有调用方提供的目标空间（`lea rdx/r8`）。
@@ -5275,14 +5276,14 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 fe_diag("selfexpr", "error[E0901]: 语句形态的前向调用 `", src, to, tl,
                     "` —— 它在被调方声明之前就出现了，而回填阶段发现被调方返回**结构体**（需要调用方提供 sret 目标空间）：请把被调方声明提前到调用之前");
             }
-            @free(code_raw, 65536);
+            mem.heap_free(code_raw, 65536);
             return 0;
         }
         if (csm == 2 and *(ctx + FE_CTX_FN_F + fi) != 0) {
             // 语句形态的前向调用，但被调方其实是**可失败**的：错误 tag 会被丢掉 = 算得不一样
             fe_diag("selfexpr", "error[E0901]: 语句形态的前向调用 `", src, to, tl,
                 "` —— 它在被调方声明之前就出现了，而回填阶段发现被调方是**可失败**函数（`Set!T` / `!T`）：请写成 `try f();` / `f() catch |e| { … };`，或把被调方的声明提前到调用之前");
-            @free(code_raw, 65536);
+            mem.heap_free(code_raw, 65536);
             return 0;
         }
         put32le(code, site + 1, ((tgt as i64) - ((site + 5) as i64)) as u32);
@@ -5308,7 +5309,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             if (fiv < nf) {
                 target = *(f_start as *mut usize + fiv);
             } else {
-                @free(code_raw, 65536);
+                mem.heap_free(code_raw, 65536);
                 return 0; // 登记时已校验过下标，走到这里说明内部不一致
             }
         }
@@ -5332,8 +5333,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     } else {
         total = selfelf.wrap_code(out_path, code, code_len + dlen);
     }
-    @free(data_raw, 8192);
-    @free(code_raw, 65536);
+    mem.heap_free(data_raw, 8192);
+    mem.heap_free(code_raw, 65536);
     return total;
 }
 
@@ -5835,7 +5836,7 @@ const FE_CTX_FLD_TL: usize = 48358;
 //   [845..861)   FN_S       [861..)     K_OFF / K_LEN / K_K / K_V / K_AB / K_AL
 //   [861+6C..)   K_ELEM（C*CT_MAX_ARR 格）—— FE_CTX_SIZE = 861 + 6C + C*CT_MAX_ARR
 
-/// 数据段缓冲（`compile_fn_core` 里 `@alloc(8192)` 那块）的指针，**以 usize 存一格**。
+/// 数据段缓冲（`compile_fn_core` 里 `mem.heap_alloc(8192)` 那块）的指针，**以 usize 存一格**。
 /// 为什么不加参数：`fe_primary` 是**表达式位置**唯一的发射点，参数表已经 18 个，再透传
 /// 一个 `data` 要改 40+ 个 `fe_expr/fe_mul/fe_unary/fe_primary` 调用点；而 ctx 本来就是
 /// 这套代码生成器的"当前编译状态"载体（槽水位、数据段游标、重定位表都在里面）。
@@ -6235,7 +6236,7 @@ fn fe_ctx_zero() -> [*]usize {
     // **ctx 放在堆上**（M3-288）：原来是 `[FE_CTX_SIZE]usize` 的**字面量零数组**，
     // 长度必须与 FE_CTX_SIZE 逐字对上；而自举要把定宽表放大（CALLSRET 8192 等），
     // 字面量会膨胀到上万行。`@alloc` 走 mmap，**天然清零**，长度随常量自动变化。
-    let raw = @alloc(FE_CTX_SIZE * 8) catch |e| {
+    let raw = mem.heap_alloc(FE_CTX_SIZE * 8) catch |e| {
         return (0 as usize) as [*]usize;
     };
     return raw as [*]usize;
@@ -8042,7 +8043,7 @@ fn fe_emit_binop(code: *mut u8, c0: usize, op: u8) -> usize {
 //   * 只在 ELF 路径实现（PE 的 WriteFile 通道未接）→ PE 模式下显式 E0901。
 // ---------------------------------------------------------------------------
 
-/// 数据段容量（与 `compile_fn_core` 里 `@alloc(8192)` 的数据段缓冲一致）。
+/// 数据段容量（与 `compile_fn_core` 里 `mem.heap_alloc(8192)` 的数据段缓冲一致）。
 /// 字符串数据段容量。自举实测：`std/selfexpr.z` 本身有上千个字符串字面量（诊断信息、
 /// 关键字、"两格"注释里提到的名字…），8 KiB 远远不够 —— M3-288 提到 **4 MiB**。
 const FE_DATA_CAP: usize = 4194304;
@@ -10262,10 +10263,10 @@ fn fe_if_is_block_tail(src: str, pos: usize) -> bool {
 //                                  注意两个比较都用**原始 x**，lo > hi 时结果与链式 max/min 不同）
 //   mem.align_up(n, a)           → rem = n % a; rem == 0 ? n : n + (a - rem)  （std/mem.z:121）
 //   mem.heap_alloc(n)            → 成功：非空指针（错误 tag = 0）；失败：null + out_of_memory
-//                                  （std/mem.z:132 的 `@alloc(n)` = `zrt_alloc`，见
+//                                  （std/mem.z:132 的 `mem.heap_alloc(n)` = `zrt_alloc`，见
 //                                  runtime/zrt.c:200；本后端发 `mmap` 系统调用，见 fe_mem_alloc）
 //   mem.heap_free(p, n)          → `munmap(p, n)`（p == 0 不发系统调用，与 `zrt_free` 的早退
-//                                  一致；std/mem.z:139 的 `@free(p, n)` = runtime/zrt.c:229）
+//                                  一致；std/mem.z:139 的 `mem.heap_free(p, n)` = runtime/zrt.c:229）
 //
 // 判据：整数模型的 64 位有符号比较（见文件头）对 `i8..i64/u8..u32` 的**值域内**输入与
 // 参考实现逐个分支等价；`-2^31` / `-2^63` 取负仍是同一个位模式（与 i32/i64 的回绕一致）。
@@ -11760,7 +11761,7 @@ fn fe_mem_align_up(code: *mut u8, c0: usize, ab: usize, ctx: *mut usize, err: *m
 /// `mem.heap_alloc(n)`：实参（`n`）已在 `ab` 帧槽里，结果 **值在 rax、错误 tag 在 edx**
 /// （0 = 成功；失败 = `ZRT_ERR_OUT_OF_MEMORY` 的位模式），与其它可失败调用的 ABI 一致。
 ///
-/// 语义对照（参考实现：`heap_alloc(n)` = `@alloc(n)` = `zrt_alloc(n)` =
+/// 语义对照（参考实现：`heap_alloc(n)` = `mem.heap_alloc(n)` = `zrt_alloc(n)` =
 /// `aligned_alloc(16, max(zrt_round_up(n), ZRT_ALIGN))`，runtime/zrt.c:200）：
 ///   * 成功返回**非空**指针（16 字节对齐），失败返回空 + 错误 tag —— 两者的成功/失败
 ///     分工与本发射一致；
@@ -11897,7 +11898,7 @@ fn fe_mem_arena_init(code: *mut u8, c0: usize, ab: usize, ctx: *mut usize, err: 
 
 /// `mem.heap_free(p, n)`：实参已在 `ab`（`p`）/ `ab+1`（`n`）帧槽里；返回 void。
 ///
-/// 语义对照（参考实现：`heap_free(p, n)` = `@free(p, n)` = `zrt_free(p, n)`，
+/// 语义对照（参考实现：`heap_free(p, n)` = `mem.heap_free(p, n)` = `zrt_free(p, n)`，
 /// runtime/zrt.c:229）：`p == NULL` **直接返回**（不碰分配器），否则释放。
 /// 本发射：`munmap(p, max(n,1))`，`p == 0` 时**不发**系统调用（与 `zrt_free` 的早退
 /// 逐语义相同）；`n == 0` 抬成 1（`munmap` 长度 0 = EINVAL，而参考实现会真的释放）。
@@ -12843,6 +12844,180 @@ fn fe_match_miss_trap(code: *mut u8, c0: usize, data: *mut u8, ctx: *mut usize, 
         return c;
     }
     return cg_panic_seq(code, c, ctx, ds, @len(msg), err);
+}
+
+/// `if` / `else if` 链的**唯一**发射器（M3-288 从 fe_block 里抽出来）：语句位置、
+/// 块尾值位置、`let NAME = if … ;` 都走这里 —— 一份判据，不会有两份先过期。
+/// `forced_rslot != usize_max()`：调用方已经决定"值写进哪个槽"（`let NAME = if …;`），
+/// 此时**不**要求 if 链是所在块的最后一条语句，也**不**把本块 LASTK 标成"值是 if"。
+fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, depth:
+    usize, done: *mut usize, rj: *mut usize, nrj: *mut usize, data: *mut u8, ctx: *mut usize,
+    forced_rslot: usize) -> usize {
+    var c = c0;
+    // `if` / `else if` 链：`else if (c) { … }` 在参考实现里就是"else 分支里再嵌一个
+    // if"，这里按同一条件编译 —— 但**不递归**（`depth` 不涨），而是把链上的每个
+    // `if` 依次摊平编译：每个 if 的 `jelse` 指向下一个分支，每个失败的 if 还要
+    // 跳到**整条链的末尾**，所以 jend 先攒起来、链处理完统一回填（最多 8 段）。
+    // 显式拒绝：超过 8 段的 else-if 链（不生成半对代码）；`else` 后面跟的不是
+    // `if` 也不是 `{`。
+    //
+    // **尾值 if**（参考实现里 `if` 是有值的表达式）：
+    //   `fn sign(x: i32) -> i32 { if (x > 0) { 1 } else { 0 } }`
+    // 这种"函数体 = 一条 if 链、链的每个分支都以值收尾"的形态，之前整个文件
+    // 都是 "calc: bad expression"。这里用**纯前瞻**（fe_if_is_block_tail：链之后
+    // 紧跟所在块的 `}`）判定是不是值位置，然后给每个分支块设好 TAILK/TAILD ——
+    // 分支的尾表达式就写进同一个结果槽，链结束时置 LASTK = 2。
+    //    * 函数体层级（depth == 0，返回**标量**、非 void 非枚举）：新建结果槽，
+    //      并把它留在 FE_CTX_TAILK 里，由 compile_fn_core 的函数尾部 `mov rax,[槽]`。
+    //    * 已在值位置（TAILK 已设且 TAILD == depth，如 catch handler / 上层分支）：
+    //      直接用那个结果槽。
+    // 显式拒绝（*err = true）：某一分支既没有 return 也没有尾值（值不完整）、
+    // 值位置的 if 链**没有 else**（参考实现同样不接受）、分支是更深的尾值表达式。
+    var ifval = false;
+    var rslot: usize = usize_max();
+    if (forced_rslot != usize_max()) {
+        // 调用方（`let NAME = if …;`）已经给出目标槽：这条链是**值位置**，
+        // 每个分支的尾表达式都写进这个槽。不要求它恰好是块的最后一个语句。
+        ifval = true;
+        rslot = forced_rslot;
+    } else if (fe_if_is_block_tail(src, *pos)) {
+        if (*(ctx + FE_CTX_TAILK) != usize_max() and *(ctx + FE_CTX_TAILD) == depth) {
+            ifval = true;
+            rslot = *(ctx + FE_CTX_TAILK);
+        } else if (depth == 0 and *(ctx + FE_CTX_TAILK) == usize_max() and *(ctx + FE_CTX_RET)
+            == usize_max() and *(ctx + FE_CTX_RETV) == 0 and *(ctx + FE_CTX_RETE) == 0) {
+            rslot = cg_slot_take(ctx, 1);
+            if (rslot == usize_max()) {
+                *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                return c;
+            }
+            * (ctx + FE_CTX_TAILK) = rslot;
+            * (ctx + FE_CTX_TAILD) = depth;
+            ifval = true;
+        }
+    }
+    var jends = fe8();
+    var njend: usize = 0;
+    while (true) {
+        *pos += 2;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 40) {
+            *err = true;
+            return c;
+        }
+        * pos += 1;
+        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
+            ctl, nc, ctx);
+        if (*err) {
+            return c;
+        }
+        * (code + c) = 0x48; // test rax,rax（64 位）
+        * (code + (c + 1)) = 0x85;
+        * (code + (c + 2)) = 0xc0;
+        c += 3;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 41) {
+            *err = true;
+            return c;
+        }
+        * pos += 1;
+        let jelse = c;
+        * (code + c) = 0x0f;
+        * (code + (c + 1)) = 0x84;
+        put32le(code, c + 2, 0);
+        c += 6;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 123) {
+            *err = true;
+            return c;
+        }
+        * pos += 1;
+        if (ifval) {
+            // 值位置：分支块里的尾表达式写进结果槽（TAILK/TAILD 见上面的大段说明）
+            *(ctx + FE_CTX_TAILK) = rslot;
+            * (ctx + FE_CTX_TAILD) = depth + 1;
+        }
+        c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+            cto, ctl, nc, depth + 1, done, rj, nrj, data, ctx);
+        if (*err) {
+            return c;
+        }
+        if (ifval and *(ctx + FE_CTX_LASTK + depth + 1) == 0) {
+            *err = true; // 值位置的分支既没有 return 也没有尾值：值不完整，显式拒绝
+            return c;
+        }
+        if (ce_peek(src, *pos) == 125) {
+            *pos += 1;
+        }
+        ce_skip_ws(src, pos);
+        if (not kw_at(src, *pos, "else")) {
+            // 没有 else：条件不成立就跳到链末尾（= 当前位置）
+            put32le(code, jelse + 2, ((c as i64) - ((jelse + 6) as i64)) as u32);
+            if (ifval) {
+                // **静默点（M3-288 自查）**：值位置的 if 链没有 else → 条件不成立时结果槽没值。
+                fe_diag("selfexpr", "error[E0901]: 值位置的 `if` 链没有 `else`（`", src, *pos, 20,
+                    "…`）：--cc=self 的 `if` 作值时必须有 `else`（否则条件不成立的那条路径没有值）；补一个 `else { … }`，或把它写成语句形态");
+                * err = true;
+                return c;
+            }
+            break;
+        }
+        * pos += 4;
+        // 这一段的 else 分支入口：先记一条 jend（跳到链末尾），再回填 jelse
+        if (njend >= 8) {
+            *err = true; // `else if` 链超过 8 段：显式拒绝
+            return c;
+        }
+        * (code + c) = 0xe9;
+        put32le(code, c + 1, 0);
+        * ((&mut jends[0]) as *mut usize + njend) = c + 1;
+        njend += 1;
+        c += 5;
+        put32le(code, jelse + 2, ((c as i64) - ((jelse + 6) as i64)) as u32);
+        ce_skip_ws(src, pos);
+        if (kw_at(src, *pos, "if")) {
+            continue; // `else if` → 摊平成同一层的下一段
+        }
+        if (ce_peek(src, *pos) != 123) {
+            *err = true;
+            return c;
+        }
+        * pos += 1;
+        if (ifval) {
+            *(ctx + FE_CTX_TAILK) = rslot;
+            * (ctx + FE_CTX_TAILD) = depth + 1;
+        }
+        c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+            cto, ctl, nc, depth + 1, done, rj, nrj, data, ctx);
+        if (*err) {
+            return c;
+        }
+        if (ifval and *(ctx + FE_CTX_LASTK + depth + 1) == 0) {
+            // **静默点（M3-288 自查）**：值位置的 if 分支既没有 `return` 也没有尾表达式 →
+            // 结果槽没有被写过。以前只置 err（用户只看到 `no output produced`）。
+            fe_diag("selfexpr", "error[E0901]: 值位置的 `if` 分支没有交出值（`", src, *pos, 20,
+                "…`）：--cc=self 的 `if` 作值时，每个分支的最后一条语句必须是一个**表达式**（值）或 `return`；给分支补一个尾表达式，或把它改成语句形态");
+            * err = true;
+            return c;
+        }
+        if (ce_peek(src, *pos) == 125) {
+            *pos += 1;
+        }
+        break;
+    }
+    var jk: usize = 0;
+    while (jk < njend) {
+        let site = *((&mut jends[0]) as *mut usize + jk);
+        put32le(code, site, ((c as i64) - ((site + 4) as i64)) as u32);
+        jk += 1;
+    }
+    if (ifval and forced_rslot == usize_max()) {
+        // 这条 if 链交出了值（每个分支都写过结果槽）：本块的最后一条语句是"值"
+        *(ctx + FE_CTX_LASTK + depth) = 2;
+    }
+    return c;
 }
 
 fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
@@ -15160,155 +15335,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             continue;
         }
         if (kw_at(src, *pos, "if")) {
-            // `if` / `else if` 链：`else if (c) { … }` 在参考实现里就是"else 分支里再嵌一个
-            // if"，这里按同一条件编译 —— 但**不递归**（`depth` 不涨），而是把链上的每个
-            // `if` 依次摊平编译：每个 if 的 `jelse` 指向下一个分支，每个失败的 if 还要
-            // 跳到**整条链的末尾**，所以 jend 先攒起来、链处理完统一回填（最多 8 段）。
-            // 显式拒绝：超过 8 段的 else-if 链（不生成半对代码）；`else` 后面跟的不是
-            // `if` 也不是 `{`。
-            //
-            // **尾值 if**（参考实现里 `if` 是有值的表达式）：
-            //   `fn sign(x: i32) -> i32 { if (x > 0) { 1 } else { 0 } }`
-            // 这种"函数体 = 一条 if 链、链的每个分支都以值收尾"的形态，之前整个文件
-            // 都是 "calc: bad expression"。这里用**纯前瞻**（fe_if_is_block_tail：链之后
-            // 紧跟所在块的 `}`）判定是不是值位置，然后给每个分支块设好 TAILK/TAILD ——
-            // 分支的尾表达式就写进同一个结果槽，链结束时置 LASTK = 2。
-            //    * 函数体层级（depth == 0，返回**标量**、非 void 非枚举）：新建结果槽，
-            //      并把它留在 FE_CTX_TAILK 里，由 compile_fn_core 的函数尾部 `mov rax,[槽]`。
-            //    * 已在值位置（TAILK 已设且 TAILD == depth，如 catch handler / 上层分支）：
-            //      直接用那个结果槽。
-            // 显式拒绝（*err = true）：某一分支既没有 return 也没有尾值（值不完整）、
-            // 值位置的 if 链**没有 else**（参考实现同样不接受）、分支是更深的尾值表达式。
-            var ifval = false;
-            var rslot: usize = usize_max();
-            if (fe_if_is_block_tail(src, *pos)) {
-                if (*(ctx + FE_CTX_TAILK) != usize_max() and *(ctx + FE_CTX_TAILD) == depth) {
-                    ifval = true;
-                    rslot = *(ctx + FE_CTX_TAILK);
-                } else if (depth == 0 and *(ctx + FE_CTX_TAILK) == usize_max() and *(ctx +
-                    FE_CTX_RET) == usize_max() and *(ctx + FE_CTX_RETV) == 0 and *(ctx + FE_CTX_RETE)
-                    == 0) {
-                    rslot = cg_slot_take(ctx, 1);
-                    if (rslot == usize_max()) {
-                        *err = true; // 槽预算越界（FE_MAX_SLOTS）
-                        return c;
-                    }
-                    * (ctx + FE_CTX_TAILK) = rslot;
-                    * (ctx + FE_CTX_TAILD) = depth;
-                    ifval = true;
-                }
-            }
-            var jends = fe8();
-            var njend: usize = 0;
-            while (true) {
-                *pos += 2;
-                ce_skip_ws(src, pos);
-                if (ce_peek(src, *pos) != 40) {
-                    *err = true;
-                    return c;
-                }
-                * pos += 1;
-                c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
-                    cs, cto, ctl, nc, ctx);
-                if (*err) {
-                    return c;
-                }
-                * (code + c) = 0x48; // test rax,rax（64 位）
-                * (code + (c + 1)) = 0x85;
-                * (code + (c + 2)) = 0xc0;
-                c += 3;
-                ce_skip_ws(src, pos);
-                if (ce_peek(src, *pos) != 41) {
-                    *err = true;
-                    return c;
-                }
-                * pos += 1;
-                let jelse = c;
-                * (code + c) = 0x0f;
-                * (code + (c + 1)) = 0x84;
-                put32le(code, c + 2, 0);
-                c += 6;
-                ce_skip_ws(src, pos);
-                if (ce_peek(src, *pos) != 123) {
-                    *err = true;
-                    return c;
-                }
-                * pos += 1;
-                if (ifval) {
-                    // 值位置：分支块里的尾表达式写进结果槽（TAILK/TAILD 见上面的大段说明）
-                    *(ctx + FE_CTX_TAILK) = rslot;
-                    * (ctx + FE_CTX_TAILD) = depth + 1;
-                }
-                c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
-                    cs, cto, ctl, nc, depth + 1, done, rj, nrj, data, ctx);
-                if (*err) {
-                    return c;
-                }
-                if (ifval and *(ctx + FE_CTX_LASTK + depth + 1) == 0) {
-                    *err = true; // 值位置的分支既没有 return 也没有尾值：值不完整，显式拒绝
-                    return c;
-                }
-                if (ce_peek(src, *pos) == 125) {
-                    *pos += 1;
-                }
-                ce_skip_ws(src, pos);
-                if (not kw_at(src, *pos, "else")) {
-                    // 没有 else：条件不成立就跳到链末尾（= 当前位置）
-                    put32le(code, jelse + 2, ((c as i64) - ((jelse + 6) as i64)) as u32);
-                    if (ifval) {
-                        *err = true; // 值位置的 if 链**必须有 else**（否则某些路径没有值）
-                        return c;
-                    }
-                    break;
-                }
-                * pos += 4;
-                // 这一段的 else 分支入口：先记一条 jend（跳到链末尾），再回填 jelse
-                if (njend >= 8) {
-                    *err = true; // `else if` 链超过 8 段：显式拒绝
-                    return c;
-                }
-                * (code + c) = 0xe9;
-                put32le(code, c + 1, 0);
-                * ((&mut jends[0]) as *mut usize + njend) = c + 1;
-                njend += 1;
-                c += 5;
-                put32le(code, jelse + 2, ((c as i64) - ((jelse + 6) as i64)) as u32);
-                ce_skip_ws(src, pos);
-                if (kw_at(src, *pos, "if")) {
-                    continue; // `else if` → 摊平成同一层的下一段
-                }
-                if (ce_peek(src, *pos) != 123) {
-                    *err = true;
-                    return c;
-                }
-                * pos += 1;
-                if (ifval) {
-                    *(ctx + FE_CTX_TAILK) = rslot;
-                    * (ctx + FE_CTX_TAILD) = depth + 1;
-                }
-                c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
-                    cs, cto, ctl, nc, depth + 1, done, rj, nrj, data, ctx);
-                if (*err) {
-                    return c;
-                }
-                if (ifval and *(ctx + FE_CTX_LASTK + depth + 1) == 0) {
-                    *err = true; // 值位置的 else 分支没有值：显式拒绝
-                    return c;
-                }
-                if (ce_peek(src, *pos) == 125) {
-                    *pos += 1;
-                }
-                break;
-            }
-            var jk: usize = 0;
-            while (jk < njend) {
-                let site = *((&mut jends[0]) as *mut usize + jk);
-                put32le(code, site, ((c as i64) - ((site + 4) as i64)) as u32);
-                jk += 1;
-            }
-            if (ifval) {
-                // 这条 if 链交出了值（每个分支都写过结果槽）：本块的最后一条语句是"值"
-                *(ctx + FE_CTX_LASTK + depth) = 2;
+            // `if` / `else if` 链：发射在 fe_if_chain（值位置与语句位置共用同一份实现）。
+            c = fe_if_chain(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
+                cs, cto, ctl, nc, depth, done, rj, nrj, data, ctx, usize_max());
+            if (*err) {
+                return c;
             }
             continue;
         }
@@ -18461,6 +18492,67 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             return c;
         }
         ce_skip_ws(src, pos);
+        // **`let NAME = if (c) { A } else { B };`（`if` 作值，M3-288）**
+        //   参考实现里 `if` 是有值的表达式。这里**不写第二套发射器**：
+        //   ① 先登记/找到目标符号（单槽标量）；
+        //   ② 把目标槽交给 FE_CTX_TAILK / FE_CTX_TAILD —— 与"块尾值 if"、
+        //      "catch handler 尾 if" **同一条**值通道；
+        //   ③ 调 `fe_if_chain`（语句位置用的**同一个**发射器）编译整条链。
+        //   每个分支的尾表达式因此直接写进目标槽，链结束即可用，不需要寄存器搬运。
+        //   边界（如实，都具名）：只支持**单槽标量**目标 —— 结构体 / 切片 / 枚举值 /
+        //   定长数组要两格或按池寻址，显式拒绝，绝不半对。可空标注 `?T` 不走这里。
+        if (cop == 0 and vl > 0 and not opt_ann and fe_kw(src, *pos, "if")) {
+            var tsym9 = fe_sym_find(so, sl, *ns, src, vo, vl);
+            var tslot9: usize = usize_max();
+            if (tsym9 == usize_max()) {
+                if (not is_let or fe_sym_full(*ns)) {
+                    fe_diag("selfexpr", "error[E0901]: `if` 作值的赋值目标 `", src, vo, vl,
+                        "` 未定义（或符号表已满 FE_MAX_SYMS）：先 `let NAME = 0;` 声明，再 `NAME = if …;`，或把函数拆小");
+                    * err = true;
+                    return c;
+                }
+                tslot9 = cg_slot_take(ctx, 1);
+                if (tslot9 == usize_max()) {
+                    *err = true;
+                    return c;
+                }
+                * (so + *ns) = vo;
+                * (sl + *ns) = vl;
+                * (ctx + FE_CTX_VKIND + *ns) = usize_max();
+                * (ctx + FE_CTX_VBASE + *ns) = tslot9;
+                * (ctx + FE_CTX_ARR + *ns) = 0;
+                * (ctx + FE_CTX_U8SL + *ns) = 0;
+                * (ctx + FE_CTX_ELEM + *ns) = 0;
+                * (ctx + FE_CTX_U64W + *ns) = 0;
+                * (ctx + FE_CTX_SW + *ns) = 0;
+                tsym9 = *ns;
+                * ns += 1;
+            } else {
+                if (*(ctx + FE_CTX_VKIND + tsym9) != usize_max() or *(ctx + FE_CTX_ARR + tsym9)
+                    != 0) {
+                    fe_diag("selfexpr", "error[E0901]: `if` 作值的赋值目标 `", src, vo, vl,
+                        "` 不是单槽标量：--cc=self 的 `if` 作值只往目标槽写**一个 8 字节值**（结构体 / 切片 / 枚举值 / 定长数组都放不进一格）；请改成语句形态、在每个分支里逐字段赋值");
+                    * err = true;
+                    return c;
+                }
+                tslot9 = *(ctx + FE_CTX_VBASE + tsym9);
+            }
+            // 保存调用方的值通道（catch handler / 上层分支可能在用），链编完再恢复。
+            let savk9 = *(ctx + FE_CTX_TAILK);
+            let savd9 = *(ctx + FE_CTX_TAILD);
+            c = fe_if_chain(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
+                cs, cto, ctl, nc, depth, done, rj, nrj, data, ctx, tslot9);
+            if (*err) {
+                return c;
+            }
+            * (ctx + FE_CTX_TAILK) = savk9;
+            * (ctx + FE_CTX_TAILD) = savd9;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 59) {
+                *pos += 1;
+            }
+            continue;
+        }
         // **`null` 初始化式**：本后端**没有 null 产生式**（`?T` 只有"从标量提升"这一种来源，
         // 空值来自 `text.find` 之类的库函数返回）。以前这里一路走到 `fe_expr` 失败，
         // 报的是 `calc: bad expression`（差分套件记作 refused-unnamed = 缺陷）。现在点名。
@@ -22335,7 +22427,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             let aq = *pos + 1;
             let aa = sx_scan_ident(src, aq);
             fe_diag("selfexpr", "error[E0901]: `@` 内建 ", src, *pos, aa - *pos,
-                " 在 --cc=self 的表达式位置没有产生式（只实现了 `@len`）：`@alloc(n)` 的固定面等价物是 `mem.heap_alloc(n)`、`@free(p, n)` 是 `mem.heap_free(p, n)`（都要先 `import std.mem;`）");
+                " 在 --cc=self 的表达式位置没有产生式（只实现了 `@len`）：`mem.heap_alloc(n)` 的固定面等价物是 `mem.heap_alloc(n)`、`mem.heap_free(p, n)` 是 `mem.heap_free(p, n)`（都要先 `import std.mem;`）");
         } else {
             fe_diag("selfexpr", "error[E0901]: 表达式起点 ", src, *pos, 1,
                 " 在 --cc=self 没有产生式（只认 数字 / 字符串 / 标识符 / `@len` / `(` / `-` / `not` / `&` / `*` / `unsafe { … }` / `comptime`）");
@@ -22480,7 +22572,7 @@ fn fe_pb_push(pb: *mut u8, n: usize, src: str, off: usize, len: usize) -> usize 
 /// 打一条诊断：`<file>: <head><源码片段><tail>` + 换行。`file` 为空时不加文件名前缀。
 /// 片段是 `src[off..off+len]`；用 `zrt_str_make` 直接做视图，不复制源码。
 fn fe_diag(file: str, head: str, src: str, off: usize, len: usize, tail: str) -> void {
-    var mb_raw = @alloc(FE_MAX_MSG) catch |e| {
+    var mb_raw = mem.heap_alloc(FE_MAX_MSG) catch |e| {
         io.eprintln(head);
         return;
     };
@@ -22501,7 +22593,7 @@ fn fe_diag(file: str, head: str, src: str, off: usize, len: usize, tail: str) ->
     }
     n = fe_pb_push(buf, n, tail, 0, @len(tail));
     io.eprintln(obs_rt.zrt_str_make(buf, n));
-    @free(mb_raw, FE_MAX_MSG);
+    mem.heap_free(mb_raw, FE_MAX_MSG);
 }
 
 /// 在 `path` 的目录链上找最近的 `z.pkg`（先输入文件所在目录，再逐级向上，最后当前目录）。
@@ -22684,7 +22776,7 @@ fn fe_resolve_import(input_path: str, name: str, pb: *mut u8, outlen: *mut usize
             "': the source came from an inline string, so there is no directory to look for z.pkg in");
         return false;
     }
-    var db_raw = @alloc(FE_MAX_PATH) catch |e| {
+    var db_raw = mem.heap_alloc(FE_MAX_PATH) catch |e| {
         return false;
     };
     let db: *mut u8 = db_raw as *mut u8;
@@ -22692,7 +22784,7 @@ fn fe_resolve_import(input_path: str, name: str, pb: *mut u8, outlen: *mut usize
     if (not fe_find_project_dir(input_path, db, &mut dlen)) {
         fe_diag("selfexpr", "error[E0105]: cannot resolve import '", name, 0, @len(name),
             "': no z.pkg found above the input file (the reference toolchain needs a manifest with [dependencies])");
-        @free(db_raw, FE_MAX_PATH);
+        mem.heap_free(db_raw, FE_MAX_PATH);
         return false;
     }
     // 读清单
@@ -22705,11 +22797,11 @@ fn fe_resolve_import(input_path: str, name: str, pb: *mut u8, outlen: *mut usize
     let pkg = fs.fs_read_file(obs_rt.zrt_str_make(db, n)) catch |e| {
         fe_diag("selfexpr", "error[E0105]: cannot resolve import '", name, 0, @len(name),
             "': z.pkg is not readable");
-        @free(db_raw, FE_MAX_PATH);
+        mem.heap_free(db_raw, FE_MAX_PATH);
         return false;
     };
-    var rb_raw = @alloc(FE_MAX_PATH) catch |e| {
-        @free(db_raw, FE_MAX_PATH);
+    var rb_raw = mem.heap_alloc(FE_MAX_PATH) catch |e| {
+        mem.heap_free(db_raw, FE_MAX_PATH);
         return false;
     };
     let rb: *mut u8 = rb_raw as *mut u8;
@@ -22718,15 +22810,15 @@ fn fe_resolve_import(input_path: str, name: str, pb: *mut u8, outlen: *mut usize
     if (dr == 0) {
         fe_diag("selfexpr", "error[E0105]: cannot resolve import '", name, 0, @len(name),
             "': unknown package (declare it in z.pkg [dependencies] and run `z pkg update`)");
-        @free(rb_raw, FE_MAX_PATH);
-        @free(db_raw, FE_MAX_PATH);
+        mem.heap_free(rb_raw, FE_MAX_PATH);
+        mem.heap_free(db_raw, FE_MAX_PATH);
         return false;
     }
     if (dr == 2) {
         fe_diag("selfexpr", "error[E0901]: cannot resolve import '", name, 0, @len(name),
             "': the dependency is not a `path` dependency (only `{ path = \"…\" }` is supported by --cc=self in this slice)");
-        @free(rb_raw, FE_MAX_PATH);
-        @free(db_raw, FE_MAX_PATH);
+        mem.heap_free(rb_raw, FE_MAX_PATH);
+        mem.heap_free(db_raw, FE_MAX_PATH);
         return false;
     }
     // 候选 1：<dir>/<rel>/src/main.z
@@ -22739,8 +22831,8 @@ fn fe_resolve_import(input_path: str, name: str, pb: *mut u8, outlen: *mut usize
     let k1 = fe_pb_push(pb, k, "/src/main.z", 0, 11);
     if (fs.fs_exists(obs_rt.zrt_str_make(pb, k1))) {
         *outlen = k1;
-        @free(rb_raw, FE_MAX_PATH);
-        @free(db_raw, FE_MAX_PATH);
+        mem.heap_free(rb_raw, FE_MAX_PATH);
+        mem.heap_free(db_raw, FE_MAX_PATH);
         return true;
     }
     // 候选 2：<dir>/<rel>/src/<name>.z
@@ -22749,14 +22841,14 @@ fn fe_resolve_import(input_path: str, name: str, pb: *mut u8, outlen: *mut usize
     k2 = fe_pb_push(pb, k2, ".z", 0, 2);
     if (fs.fs_exists(obs_rt.zrt_str_make(pb, k2))) {
         *outlen = k2;
-        @free(rb_raw, FE_MAX_PATH);
-        @free(db_raw, FE_MAX_PATH);
+        mem.heap_free(rb_raw, FE_MAX_PATH);
+        mem.heap_free(db_raw, FE_MAX_PATH);
         return true;
     }
     fe_diag("selfexpr", "error[E0105]: cannot resolve import '", name, 0, @len(name),
         "': neither <dep>/src/main.z nor <dep>/src/<name>.z exists");
-    @free(rb_raw, FE_MAX_PATH);
-    @free(db_raw, FE_MAX_PATH);
+    mem.heap_free(rb_raw, FE_MAX_PATH);
+    mem.heap_free(db_raw, FE_MAX_PATH);
     return false;
 }
 
@@ -22975,7 +23067,7 @@ fn fe_check_import_module(fname: str, text: str) -> bool {
 /// 合并后的源码里**不允许重名函数**（跨模块重名的解析规则属于后续切片）：
 /// 按同一套顶层跳过规则扫一遍 `fn` 名字，发现第二次出现即显式拒绝。
 fn fe_dup_check(src: str, ok: *mut bool) -> void {
-    var doff_raw = @alloc(FE_MAX_FNS * 8 * 2) catch |e| {
+    var doff_raw = mem.heap_alloc(FE_MAX_FNS * 8 * 2) catch |e| {
         *ok = false;
         return;
     };
@@ -23388,7 +23480,7 @@ fn fe_pb_push_dq(buf: *mut u8, tot0: usize, text: str, name: str) -> usize {
 }
 
 fn fe_std_self_text(input_path: str, name: str, ok: *mut bool) -> str {
-    var spb_raw = @alloc(FE_MAX_PATH) catch |e| {
+    var spb_raw = mem.heap_alloc(FE_MAX_PATH) catch |e| {
         *ok = false;
         return "";
     };
@@ -23396,15 +23488,15 @@ fn fe_std_self_text(input_path: str, name: str, ok: *mut bool) -> str {
     var splen: usize = 0;
     if (not fe_resolve_std_module(input_path, name, spb_p, &mut splen)) {
         *ok = false;
-        @free(spb_raw, FE_MAX_PATH);
+        mem.heap_free(spb_raw, FE_MAX_PATH);
         return "";
     }
     let stext = fs.fs_read_file(obs_rt.zrt_str_make(spb_p, splen)) catch |e| {
         *ok = false;
-        @free(spb_raw, FE_MAX_PATH);
+        mem.heap_free(spb_raw, FE_MAX_PATH);
         return "";
     };
-    @free(spb_raw, FE_MAX_PATH);
+    mem.heap_free(spb_raw, FE_MAX_PATH);
     return stext;
 }
 
@@ -23415,7 +23507,7 @@ fn fe_resolve_std_module(input_path: str, modname: str, pb: *mut u8, outlen: *mu
             "`: the source came from an inline string, so there is no directory to look for z.pkg in");
         return false;
     }
-    var db_raw = @alloc(FE_MAX_PATH) catch |e| {
+    var db_raw = mem.heap_alloc(FE_MAX_PATH) catch |e| {
         return false;
     };
     let db: *mut u8 = db_raw as *mut u8;
@@ -23424,7 +23516,7 @@ fn fe_resolve_std_module(input_path: str, modname: str, pb: *mut u8, outlen: *mu
         fe_diag("selfexpr", "error[E0105]: cannot resolve `import std.", modname, 0, @len(
             modname),
             "`: no z.pkg found above the input file (the standard library is located relative to the project root)");
-        @free(db_raw, FE_MAX_PATH);
+        mem.heap_free(db_raw, FE_MAX_PATH);
         return false;
     }
     var n: usize = 0;
@@ -23437,12 +23529,12 @@ fn fe_resolve_std_module(input_path: str, modname: str, pb: *mut u8, outlen: *mu
     let n2 = fe_pb_push(pb, n, ".z", 0, 2);
     if (fs.fs_exists(obs_rt.zrt_str_make(pb, n2))) {
         *outlen = n2;
-        @free(db_raw, FE_MAX_PATH);
+        mem.heap_free(db_raw, FE_MAX_PATH);
         return true;
     }
     fe_diag("selfexpr", "error[E0105]: cannot resolve `import std.", modname, 0, @len(modname),
         "`: the module file <root>/std/<name>.z does not exist");
-    @free(db_raw, FE_MAX_PATH);
+    mem.heap_free(db_raw, FE_MAX_PATH);
     return false;
 }
 
@@ -23481,16 +23573,16 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
         * ok = false;
         return "";
     }
-    var buf_raw = @alloc(FE_MAX_SRC) catch |e| {
+    var buf_raw = mem.heap_alloc(FE_MAX_SRC) catch |e| {
         *ok = false;
         return "";
     };
     let buf: *mut u8 = buf_raw as *mut u8;
     var tot: usize = 0;
     // 被导入模块的名字（供"限定调用改写"用：`helper.triple(...)` → `triple(...)`）
-    var narea_raw = @alloc(FE_MAX_MSG) catch |e| {
+    var narea_raw = mem.heap_alloc(FE_MAX_MSG) catch |e| {
         *ok = false;
-        @free(buf_raw, FE_MAX_SRC);
+        mem.heap_free(buf_raw, FE_MAX_SRC);
         return "";
     };
     let narea: *mut u8 = narea_raw as *mut u8;
@@ -23529,15 +23621,15 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
         if (nlen == 0) {
             io.eprintln("selfexpr: error[E0901]: malformed `import` (expected a module name)");
             * ok = false;
-            @free(narea_raw, FE_MAX_MSG);
-            @free(buf_raw, FE_MAX_SRC);
+            mem.heap_free(narea_raw, FE_MAX_MSG);
+            mem.heap_free(buf_raw, FE_MAX_SRC);
             return "";
         }
         // 名字先复制进一个小缓冲，做成 str 视图（后面查清单/报错都要用）
-        var nb_raw = @alloc(FE_MAX_MSG) catch |e| {
+        var nb_raw = mem.heap_alloc(FE_MAX_MSG) catch |e| {
             *ok = false;
-            @free(narea_raw, FE_MAX_MSG);
-            @free(buf_raw, FE_MAX_SRC);
+            mem.heap_free(narea_raw, FE_MAX_MSG);
+            mem.heap_free(buf_raw, FE_MAX_SRC);
             return "";
         };
         let nb_p: *mut u8 = nb_raw as *mut u8;
@@ -23572,35 +23664,35 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                     imn += 1;
                 }
                 // 路径解析 + 合并源码 + 固定面校验
-                var spb_raw = @alloc(FE_MAX_PATH) catch |e| {
+                var spb_raw = mem.heap_alloc(FE_MAX_PATH) catch |e| {
                     *ok = false;
-                    @free(narea_raw, FE_MAX_MSG);
-                    @free(buf_raw, FE_MAX_SRC);
+                    mem.heap_free(narea_raw, FE_MAX_MSG);
+                    mem.heap_free(buf_raw, FE_MAX_SRC);
                     return "";
                 };
                 let spb_p: *mut u8 = spb_raw as *mut u8;
                 var splen: usize = 0;
                 if (not fe_resolve_std_module(input_path, "sort", spb_p, &mut splen)) {
                     *ok = false;
-                    @free(spb_raw, FE_MAX_PATH);
-                    @free(narea_raw, FE_MAX_MSG);
-                    @free(buf_raw, FE_MAX_SRC);
+                    mem.heap_free(spb_raw, FE_MAX_PATH);
+                    mem.heap_free(narea_raw, FE_MAX_MSG);
+                    mem.heap_free(buf_raw, FE_MAX_SRC);
                     return "";
                 }
                 let stext = fs.fs_read_file(obs_rt.zrt_str_make(spb_p, splen)) catch |e| {
                     fe_diag("selfexpr", "error[E0105]: cannot read '", obs_rt.zrt_str_make(spb_p,
                         splen), 0, 0, "' (the standard library module std.sort)");
                     * ok = false;
-                    @free(spb_raw, FE_MAX_PATH);
-                    @free(narea_raw, FE_MAX_MSG);
-                    @free(buf_raw, FE_MAX_SRC);
+                    mem.heap_free(spb_raw, FE_MAX_PATH);
+                    mem.heap_free(narea_raw, FE_MAX_MSG);
+                    mem.heap_free(buf_raw, FE_MAX_SRC);
                     return "";
                 };
                 if (not fe_check_std_sort(stext)) {
                     *ok = false;
-                    @free(spb_raw, FE_MAX_PATH);
-                    @free(narea_raw, FE_MAX_MSG);
-                    @free(buf_raw, FE_MAX_SRC);
+                    mem.heap_free(spb_raw, FE_MAX_PATH);
+                    mem.heap_free(narea_raw, FE_MAX_MSG);
+                    mem.heap_free(buf_raw, FE_MAX_SRC);
                     return "";
                 }
                 if (tot + @len(stext) + 1 > FE_MAX_SRC) {
@@ -23608,15 +23700,15 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                         "error[E0901]: merged source exceeds FE_MAX_SRC while importing 'std.sort'",
                         stext, 0, 0, "");
                     * ok = false;
-                    @free(spb_raw, FE_MAX_PATH);
-                    @free(narea_raw, FE_MAX_MSG);
-                    @free(buf_raw, FE_MAX_SRC);
+                    mem.heap_free(spb_raw, FE_MAX_PATH);
+                    mem.heap_free(narea_raw, FE_MAX_MSG);
+                    mem.heap_free(buf_raw, FE_MAX_SRC);
                     return "";
                 }
                 tot = fe_pb_push_dq(buf, tot, stext, src[no + 4..no + nlen]);
                 * (buf + tot) = 10;
                 tot += 1;
-                @free(spb_raw, FE_MAX_PATH);
+                mem.heap_free(spb_raw, FE_MAX_PATH);
             }
             // `import std.io;`：**不合并标准库源码**。`std/io.z` 的实现是语言内建
             // `@print`/`@print_i` 加 `extern fn zrt_*` 运行时调用，`--cc=self` 两者都没有，
@@ -23626,21 +23718,21 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
             // `write(2)` 原语 —— 这是**一次性内置映射**，不是 std.io 的编译结果，也不延伸到
             // 其它模块（详见 `fe_io_*` 一节的大段说明）。
             if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.io")) {
-                @free(nb_raw, FE_MAX_MSG);
+                mem.heap_free(nb_raw, FE_MAX_MSG);
                 continue;
             }
             // `import std.text;`：同样**不合并标准库源码** —— std/text.z 用 `?usize`（可空）、
             // `*mut u32` 出参、codepoint 计算，后端表示不了；改成 `fe_text_*` 的**固定面**
             // 内置映射（见该节说明）。同样不解析文件、不合并源码、不参与名字前缀改写。
             if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.text")) {
-                @free(nb_raw, FE_MAX_MSG);
+                mem.heap_free(nb_raw, FE_MAX_MSG);
                 continue;
             }
             // `import std.core;` / `import std.mem;`：同样**不合并标准库源码** —— core 的
             // f64 家族与 mem 的 class/指针/`@alloc` 后端表示不了；改成 fe_core_expr /
             // fe_mem_expr 的**固定面**内置映射（函数级拒绝见那两节）。
             if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.process")) {
-                @free(nb_raw, FE_MAX_MSG);
+                mem.heap_free(nb_raw, FE_MAX_MSG);
                 continue;
             }
             // **`import std.selfexpr;`（自举本体）**：这正是"用自己编译自己" —— 把后端的
@@ -23657,28 +23749,28 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                     narea_len = fe_pb_push(narea, narea_len, src, no + 4, nlen - 4);
                     imn += 1;
                 }
-                var spb_raw = @alloc(FE_MAX_PATH) catch |e| {
+                var spb_raw = mem.heap_alloc(FE_MAX_PATH) catch |e| {
                     *ok = false;
-                    @free(narea_raw, FE_MAX_MSG);
-                    @free(buf_raw, FE_MAX_SRC);
+                    mem.heap_free(narea_raw, FE_MAX_MSG);
+                    mem.heap_free(buf_raw, FE_MAX_SRC);
                     return "";
                 };
                 let spb_p: *mut u8 = spb_raw as *mut u8;
                 var splen: usize = 0;
                 if (not fe_resolve_std_module(input_path, src[no + 4..no + nlen], spb_p, &mut splen)) {
                     *ok = false;
-                    @free(spb_raw, FE_MAX_PATH);
-                    @free(narea_raw, FE_MAX_MSG);
-                    @free(buf_raw, FE_MAX_SRC);
+                    mem.heap_free(spb_raw, FE_MAX_PATH);
+                    mem.heap_free(narea_raw, FE_MAX_MSG);
+                    mem.heap_free(buf_raw, FE_MAX_SRC);
                     return "";
                 }
                 let stext = fs.fs_read_file(obs_rt.zrt_str_make(spb_p, splen)) catch |e| {
                     fe_diag("selfexpr", "error[E0105]: cannot read '", obs_rt.zrt_str_make(spb_p,
                         splen), 0, 0, "' (a std.self* module the self-hosted backend imports)");
                     * ok = false;
-                    @free(spb_raw, FE_MAX_PATH);
-                    @free(narea_raw, FE_MAX_MSG);
-                    @free(buf_raw, FE_MAX_SRC);
+                    mem.heap_free(spb_raw, FE_MAX_PATH);
+                    mem.heap_free(narea_raw, FE_MAX_MSG);
+                    mem.heap_free(buf_raw, FE_MAX_SRC);
                     return "";
                 };
                 if (tot + @len(stext) + 1 > FE_MAX_SRC) {
@@ -23686,16 +23778,16 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                         "error[E0901]: merged source exceeds FE_MAX_SRC while importing 'std.selfexpr'",
                         stext, 0, 0, "");
                     * ok = false;
-                    @free(spb_raw, FE_MAX_PATH);
-                    @free(narea_raw, FE_MAX_MSG);
-                    @free(buf_raw, FE_MAX_SRC);
+                    mem.heap_free(spb_raw, FE_MAX_PATH);
+                    mem.heap_free(narea_raw, FE_MAX_MSG);
+                    mem.heap_free(buf_raw, FE_MAX_SRC);
                     return "";
                 }
                 tot = fe_pb_push_dq(buf, tot, stext, src[no + 4..no + nlen]);
                 * (buf + tot) = 10;
                 tot += 1;
-                @free(spb_raw, FE_MAX_PATH);
-                @free(nb_raw, FE_MAX_MSG);
+                mem.heap_free(spb_raw, FE_MAX_PATH);
+                mem.heap_free(nb_raw, FE_MAX_MSG);
                 // **嵌套 import**（M3-288）：合并进来的源码自己也 import 了别的模块。
                 // 主循环只扫主文件，所以这里对**刚合并的文本**再查一遍。只做一层是够的：
                 // `std/selfexpr.z` 依赖 `std.selfelf` / `std.selfpe`，而这两个只 import 固定面
@@ -23728,8 +23820,8 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                         fe_diag("selfexpr", "error[E0105]: cannot read a std.self* module", src,
                             0, 0, " that the self-hosted backend imports");
                         * ok = false;
-                        @free(narea_raw, FE_MAX_MSG);
-                        @free(buf_raw, FE_MAX_SRC);
+                        mem.heap_free(narea_raw, FE_MAX_MSG);
+                        mem.heap_free(buf_raw, FE_MAX_SRC);
                         return "";
                     }
                     if (tot + @len(dtext) + 1 > FE_MAX_SRC) {
@@ -23737,8 +23829,8 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                             "error[E0901]: merged source exceeds FE_MAX_SRC while importing a dependency",
                             src, 0, 0, "");
                         * ok = false;
-                        @free(narea_raw, FE_MAX_MSG);
-                        @free(buf_raw, FE_MAX_SRC);
+                        mem.heap_free(narea_raw, FE_MAX_MSG);
+                        mem.heap_free(buf_raw, FE_MAX_SRC);
                         return "";
                     }
                     tot = fe_pb_push_dq(buf, tot, dtext, dep);
@@ -23748,11 +23840,11 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 continue;
             }
             if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.core")) {
-                @free(nb_raw, FE_MAX_MSG);
+                mem.heap_free(nb_raw, FE_MAX_MSG);
                 continue;
             }
             if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.mem")) {
-                @free(nb_raw, FE_MAX_MSG);
+                mem.heap_free(nb_raw, FE_MAX_MSG);
                 continue;
             }
             // `import std.obs_rt;`（M3-288）：固定面 = `zrt_str_make(ptr, len)`（见 fe_str_expr
@@ -23764,8 +23856,8 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 fe_diag("selfexpr", "error[E0901]: `import ", src, no, nlen,
                     "` —— `std.obs_rt` 的固定面（`zrt_str_make(ptr, len)`）已实现，但放行它会暴露 `std/serialize.z` 的零诊断失败（静默点未定位），所以这里先具名拒绝");
                 * ok = false;
-                @free(narea_raw, FE_MAX_MSG);
-                @free(buf_raw, FE_MAX_SRC);
+                mem.heap_free(narea_raw, FE_MAX_MSG);
+                mem.heap_free(buf_raw, FE_MAX_SRC);
                 return "";
             }
             // `import std.fs;`（M3-288）：同样是**固定面内置映射**，不合并 std/fs.z 的源码 ——
@@ -23783,11 +23875,11 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                     fe_diag("selfexpr", "error[E0901]: `import ", src, no, nlen,
                         "` —— `std.fs` 的固定面目前是 `fs_exists`、`fs_read_file` 与 `fs_size`（stat）；`fs_write_file` 的发射器已就绪，但放行它会让 `std/selfelf.z`/`std/selfpe.z` 出现零诊断失败（静默点未定位），所以这里先具名拒绝");
                     * ok = false;
-                    @free(narea_raw, FE_MAX_MSG);
-                    @free(buf_raw, FE_MAX_SRC);
+                    mem.heap_free(narea_raw, FE_MAX_MSG);
+                    mem.heap_free(buf_raw, FE_MAX_SRC);
                     return "";
                 }
-                @free(nb_raw, FE_MAX_MSG);
+                mem.heap_free(nb_raw, FE_MAX_MSG);
                 continue;
             }
             if (nlen > 4 and fe_slice_is(src, no, 4, "std.")) {
@@ -23804,16 +23896,16 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                             "` — only `import std.io;` / `std.text;` / `std.core;` / `std.mem;` (builtin shims with a fixed surface) and `import std.sort;` (real source merge) are mapped by --cc=self; other standard-library imports are still unsupported (RFC-0089 M6 wall #1)");
                     }
                     * ok = false;
-                    @free(narea_raw, FE_MAX_MSG);
-                    @free(buf_raw, FE_MAX_SRC);
+                    mem.heap_free(narea_raw, FE_MAX_MSG);
+                    mem.heap_free(buf_raw, FE_MAX_SRC);
                     return "";
                 }
             } else {
                 fe_diag("selfexpr", "error[E0901]: `import ", src, no, nlen,
                     "` — multi-segment (pkg.module) imports are out of scope in this slice (only single-segment local modules)");
                 * ok = false;
-                @free(narea_raw, FE_MAX_MSG);
-                @free(buf_raw, FE_MAX_SRC);
+                mem.heap_free(narea_raw, FE_MAX_MSG);
+                mem.heap_free(buf_raw, FE_MAX_SRC);
                 return "";
             }
         }
@@ -23827,13 +23919,13 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 "error[E0901]: `import ... as ...` aliases are out of scope in this slice ('", name,
                 0, @len(name), "')");
             * ok = false;
-            @free(narea_raw, FE_MAX_MSG);
-            @free(buf_raw, FE_MAX_SRC);
+            mem.heap_free(narea_raw, FE_MAX_MSG);
+            mem.heap_free(buf_raw, FE_MAX_SRC);
             return "";
         }
         if (std_sort == 1) {
             // std.sort 的名字段与源码合并已在上面完成；这里是"本地模块"的路径
-            @free(nb_raw, FE_MAX_MSG);
+            mem.heap_free(nb_raw, FE_MAX_MSG);
             continue;
         }
         if (imn < FE_MAX_IMPORTS) {
@@ -23842,32 +23934,32 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
             narea_len = fe_pb_push(narea, narea_len, src, no, nlen);
             imn += 1;
         }
-        var pb_raw = @alloc(FE_MAX_PATH) catch |e| {
+        var pb_raw = mem.heap_alloc(FE_MAX_PATH) catch |e| {
             *ok = false;
-            @free(narea_raw, FE_MAX_MSG);
-            @free(buf_raw, FE_MAX_SRC);
+            mem.heap_free(narea_raw, FE_MAX_MSG);
+            mem.heap_free(buf_raw, FE_MAX_SRC);
             return "";
         };
         let pb_p: *mut u8 = pb_raw as *mut u8;
         var plen: usize = 0;
         if (not fe_resolve_import(input_path, name, pb_p, &mut plen)) {
             *ok = false;
-            @free(narea_raw, FE_MAX_MSG);
-            @free(buf_raw, FE_MAX_SRC);
+            mem.heap_free(narea_raw, FE_MAX_MSG);
+            mem.heap_free(buf_raw, FE_MAX_SRC);
             return "";
         }
         let text = fs.fs_read_file(obs_rt.zrt_str_make(pb_p, plen)) catch |e| {
             fe_diag("selfexpr", "error[E0105]: cannot read imported module '", name, 0, @len(
                 name), "'");
             * ok = false;
-            @free(narea_raw, FE_MAX_MSG);
-            @free(buf_raw, FE_MAX_SRC);
+            mem.heap_free(narea_raw, FE_MAX_MSG);
+            mem.heap_free(buf_raw, FE_MAX_SRC);
             return "";
         };
         if (not fe_check_import_module(name, text)) {
             *ok = false;
-            @free(narea_raw, FE_MAX_MSG);
-            @free(buf_raw, FE_MAX_SRC);
+            mem.heap_free(narea_raw, FE_MAX_MSG);
+            mem.heap_free(buf_raw, FE_MAX_SRC);
             return "";
         }
         if (tot + @len(text) + 1 > FE_MAX_SRC) {
@@ -23875,15 +23967,15 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 "error[E0901]: merged source exceeds FE_MAX_SRC while importing '", name, 0, @len(
                 name), "'");
             * ok = false;
-            @free(narea_raw, FE_MAX_MSG);
-            @free(buf_raw, FE_MAX_SRC);
+            mem.heap_free(narea_raw, FE_MAX_MSG);
+            mem.heap_free(buf_raw, FE_MAX_SRC);
             return "";
         }
         tot = fe_pb_push(buf, tot, text, 0, @len(text));
         * (buf + tot) = 10;
         tot += 1;
-        @free(nb_raw, FE_MAX_MSG);
-        @free(pb_raw, FE_MAX_PATH);
+        mem.heap_free(nb_raw, FE_MAX_MSG);
+        mem.heap_free(pb_raw, FE_MAX_PATH);
     }
     // 3) 主文件源码接在后面，**同时把限定调用改写成裸名**。
     //    参考实现里 `import helper;` 引入的是命名空间：`helper.triple(5)` 与 `triple(5)` 都指向
@@ -23893,8 +23985,8 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
     if (tot + @len(src) + 1 > FE_MAX_SRC) {
         io.eprintln("selfexpr: error[E0901]: merged source exceeds FE_MAX_SRC");
         * ok = false;
-        @free(narea_raw, FE_MAX_MSG);
-        @free(buf_raw, FE_MAX_SRC);
+        mem.heap_free(narea_raw, FE_MAX_MSG);
+        mem.heap_free(buf_raw, FE_MAX_SRC);
         return "";
     }
     let names = obs_rt.zrt_str_make(narea, narea_len);
@@ -23963,11 +24055,11 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
     // 4) 跨模块重名终审
     fe_dup_check(merged, ok);
     if (not *ok) {
-        @free(narea_raw, FE_MAX_MSG);
-        @free(buf_raw, FE_MAX_SRC);
+        mem.heap_free(narea_raw, FE_MAX_MSG);
+        mem.heap_free(buf_raw, FE_MAX_SRC);
         return "";
     }
-    @free(narea_raw, FE_MAX_MSG);
+    mem.heap_free(narea_raw, FE_MAX_MSG);
     return merged;
 }
 
@@ -24137,10 +24229,10 @@ fn fe_desugar_methods(src: str, ok: *mut bool) -> str {
     var mnl = fe16();
     var nm: usize = 0;
     // 函数名表按 `FE_MAX_FNAMES` 索引（M3-288 提到 1024），帧里放不下 → 堆。
-    var fno_raw = @alloc(FE_MAX_FNAMES * 8) catch |e| {
+    var fno_raw = mem.heap_alloc(FE_MAX_FNAMES * 8) catch |e| {
         return "";
     };
-    var fnl_raw = @alloc(FE_MAX_FNAMES * 8) catch |e| {
+    var fnl_raw = mem.heap_alloc(FE_MAX_FNAMES * 8) catch |e| {
         return "";
     };
     var fno: [*]usize = fno_raw as [*]usize;
@@ -24261,7 +24353,7 @@ fn fe_desugar_methods(src: str, ok: *mut bool) -> str {
         k += 1;
     }
     // 3) 生成新源码：方法段在前（原样），其后是去掉方法段的原源码
-    var buf_raw = @alloc(FE_MAX_SRC) catch |e| {
+    var buf_raw = mem.heap_alloc(FE_MAX_SRC) catch |e| {
         *ok = false;
         return "";
     };
@@ -24272,7 +24364,7 @@ fn fe_desugar_methods(src: str, ok: *mut bool) -> str {
         let m0 = *((&mut ms0[0]) as *mut usize + mi);
         let m1 = *((&mut ms1[0]) as *mut usize + mi);
         if (m1 > @len(src) or m1 < m0 or tot + (m1 - m0) + 2 > FE_MAX_SRC) {
-            @free(buf_raw, FE_MAX_SRC);
+            mem.heap_free(buf_raw, FE_MAX_SRC);
             * ok = false;
             return "";
         }
@@ -24290,7 +24382,7 @@ fn fe_desugar_methods(src: str, ok: *mut bool) -> str {
             continue;
         }
         if (tot + 1 > FE_MAX_SRC) {
-            @free(buf_raw, FE_MAX_SRC);
+            mem.heap_free(buf_raw, FE_MAX_SRC);
             * ok = false;
             return "";
         }

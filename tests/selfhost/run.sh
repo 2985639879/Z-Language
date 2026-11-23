@@ -11166,6 +11166,80 @@ else
     bad "std.process gate: backend missing"
 fi
 
+
+# 121) **`if` 表达式作值**（M3-288）：`let k = if (c) { A } else { B };`、
+#      `else if` 链、以及**赋值语句**形态 `w = if (…) { … } else { … };`。
+#      判据：与参考逐字节一致（参考期望 11 / 22 / 22 / 7）。
+if [ -x "$TMP/zself" ]; then
+    VG2="$TMP/ifval"
+    rm -rf "$VG2"; mkdir -p "$VG2"
+    cat > "$VG2/letif.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+const KA: usize = 11;
+const KB: usize = 22;
+const KC: usize = 33;
+
+fn pick(ch: u8) -> usize {
+    let kind = if (ch == 43) {
+        KA
+    } else {
+        KB
+    };
+    return kind;
+}
+
+fn pick3(ch: u8) -> usize {
+    let v = if (ch == 1) {
+        KA
+    } else if (ch == 2) {
+        KB
+    } else {
+        KC
+    };
+    return v;
+}
+
+fn main() -> !void {
+    var w: usize = 0;
+    w = if (pick(43) > pick(0)) {
+        7
+    } else {
+        9
+    };
+    io.print_int(pick(43) as i64);
+    io.newline();
+    io.print_int(pick(0) as i64);
+    io.newline();
+    io.print_int(pick3(2) as i64);
+    io.newline();
+    io.print_int(w as i64);
+    io.newline();
+}
+ZEOF
+    iv_bad=0; iv_msg=""
+    if ./zig-out/bin/z build "$VG2/letif.z" -o "$VG2/ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$VG2/letif.z" -o "$VG2/self.bin" >"$VG2/self.log" 2>&1; then
+        chmod +x "$VG2/ref.bin" "$VG2/self.bin" 2>/dev/null
+        "$VG2/ref.bin" >"$VG2/ref.out" 2>&1; iv_rr=$?
+        "$VG2/self.bin" >"$VG2/self.out" 2>&1; iv_sr=$?
+        if [ "$iv_rr" != "$iv_sr" ] || ! cmp -s "$VG2/ref.out" "$VG2/self.out"; then
+            iv_bad=1; iv_msg="ref=[$(tr '\n' '/' < "$VG2/ref.out")]/$iv_rr self=[$(tr '\n' '/' < "$VG2/self.out")]/$iv_sr"
+        fi
+    else
+        iv_bad=1; iv_msg="build failed: $(tail -2 "$VG2/self.log" | tr '\n' ' ')"
+    fi
+    if [ "$iv_bad" = "0" ]; then
+        ok "if as a value works in let bindings, else-if chains and assignment statements (11/22/22/7, byte-identical to the reference)"
+    else
+        bad "if-as-value gate" "$iv_msg"
+    fi
+else
+    bad "if-as-value gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
