@@ -4870,3 +4870,20 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
   E09xx 则以那条为原因"，不越权归因）。
 
 **实测**：`tests/selfhost/run.sh` **208 passed, 0 failed**；`repro_arr_slot.z` → `29` = 参考。
+
+## 附 382：M3-288（2026-11-23）— **裸块语句 `{ … }`** 可用；三处等价改写推进自举
+
+- **裸块语句**（纯作用域块，自举正文里到处都是 `{ var bq = pos; … }`）：
+  实现 = 保存"槽水位 + 符号数" → 递归 `fe_block(depth+1)` → 回退两者 ⇒ 块内声明的变量与
+  临时槽都不泄漏到外层。实测三种形态与参考一致（`{ }`→`5`、`{ var t: i32 = 1; }`→`5`、
+  `{ var t = a + 10; a = t; }`→`15`）。
+- **两个踩到的约定（值得记）**：`fe_block` **不消费**开头的 `{`（调用方吃）也**不消费**
+  结头的 `}`（调用方吃）。少任何一个都会让外层块提前结束 → **静默失败**（我各踩一次）。
+- **三处等价改写**（`--cc=self` 尚未支持的形态，两侧语义完全一致）：
+  1. `fe_diag(…, fe_unsupported_what(src, at))`（**str 返回的调用直接作实参**）→ 先 `let` 绑定；
+  2. / 3. `* (ctx + FE_CTX_PE) = if … { 1 } else { 0 };`（**指针写的 `if` 表达式右侧**）
+     → `let x: usize = if …; *ptr = x;`。
+- **下一堵墙（已具名 + 有窗口）**：`compile_fn_core` 体内某处 `… len(src)) { break; }` ——
+  静默失败（兜底的"函数体生成中止"打出了死亡点窗口）。
+
+**实测**：`tests/selfhost/run.sh` **208 passed, 0 failed**。

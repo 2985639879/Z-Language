@@ -3667,8 +3667,11 @@ fn fe_refuse_unsupported(src: str) -> bool {
     if (at >= n) {
         return false;
     }
-    fe_diag("selfexpr", "error[E0901]: ", src, at, fe_unsupported_kwlen(src, at),
-        fe_unsupported_what(src, at));
+    // `--cc=self` 的实参通道还接不了"返回 `str` 的调用直接作实参"（两格结果需要目标槽），
+    // 这里先各绑一次 —— 语义完全等价，且两侧实现都支持。
+    let wlen = fe_unsupported_kwlen(src, at);
+    let what = fe_unsupported_what(src, at);
+    fe_diag("selfexpr", "error[E0901]: ", src, at, wlen, what);
     return true;
 }
 
@@ -3847,11 +3850,12 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         return 0;
     }
     * (ctx + FE_CTX_SLOT) = 0;
-    * (ctx + FE_CTX_PE) = if (pe_mode) {
+    let pe_f: usize = if (pe_mode) {
         1
     } else {
         0
     };
+    * (ctx + FE_CTX_PE) = pe_f;
     // **PE 入口需要 `fn main() -> i32`**（返回值当进程退出码：PE 尾巴是 `mov ecx,eax; call
     // ExitProcess`）。`fn main() -> !void` 在 PE 模式下**没有返回值可取**，以前是
     // **零诊断失败**（实测 `z build --cc=self tests/cases/hello.z -o x.exe` 只得到兜底那句话，
@@ -3865,11 +3869,12 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     }
     * (ctx + FE_CTX_MAIN) = 0;
     // `import std.io;` 是否出现：置位后 `io.<fn>(…)` 才走 std.io 内置映射（见 fe_io_* 一节）。
-    * (ctx + FE_CTX_IOIMP) = if (fe_has_std_io(src)) {
+    let io_f: usize = if (fe_has_std_io(src)) {
         1
     } else {
         0
     };
+    * (ctx + FE_CTX_IOIMP) = io_f;
     var c: usize = 0;
     // 1) 入口：call main；可失败 main 的错误 tag（edx）非 0 → stderr 提示 + exit(1)；
     //    否则 exit(eax)。两种 main 共用**同一份定长入口**：
@@ -13356,10 +13361,33 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         // 用户分不清"语言不支持"与"后端坏了"。差分测试用生成程序（`defer` / `mut` 族里
         // 带嵌套块的那些）把这一类挖出来，这里补上点名。
         if (ce_peek(src, *pos) == 123) {
-            fe_diag("selfexpr", "error[E0901]: 裸块语句", src, *pos, 1,
-                " — --cc=self 不支持把 `{ … }` 单独作为语句（块级作用域没有独立出口，块内声明与块内 defer 的语义做不到）；把块内语句展开到当前层，或提成一个函数");
-            * err = true;
-            return c;
+            // **裸块语句 `{ … }`（M3-288）**：纯作用域块，没有独立出口。
+            // 实现 = 保存"槽水位 + 符号数"，递归 `fe_block` 编里面的语句，
+            // 结束后**回退**两者 —— 块里声明的变量和临时槽都不泄漏到外层。
+            // 自举正文里到处都是（`{ var bq = pos; … }` 这种只借用作用域的块）。
+            *pos += 1; // 吃掉 `{`（fe_block 的约定：进块时已在 `{` 之后）
+            let tpsc = *(ctx + FE_CTX_SLOT);
+            let nssc = *ns;
+            let ptdsc = *(ctx + FE_CTX_TAILD);
+            * (ctx + FE_CTX_TAILD) = depth + 1;
+            c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+                cto, ctl, nc, depth + 1, done, rj, nrj, data, ctx);
+            * (ctx + FE_CTX_TAILD) = ptdsc;
+            if (*err) {
+                return c;
+            }
+            // `fe_block` **不消费**结尾 `}`（约定与其它调用点一致：由调用方吃掉）
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 125) {
+                *pos += 1;
+            } else {
+                fe_diag("selfexpr", "error[E0901]: 裸块语句缺 `}`", src, *pos, 1, "");
+                * err = true;
+                return c;
+            }
+            * (ctx + FE_CTX_SLOT) = tpsc;
+            * ns = nssc;
+            continue;
         }
         // "最后一条语句"标志：在**块终止判定之后**、语句开头清 0，`return` 分支置 1、
         // 尾表达式分支置 2（见 FE_CTX_LASTK）。放在 `}` 判定之前会把最后一条语句的标志擦掉。
