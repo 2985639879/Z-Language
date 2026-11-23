@@ -4905,3 +4905,21 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
   删掉会静默错值。
 
 **实测**：`tests/selfhost/run.sh` **208 passed, 0 failed**；语料 identical 90 / differs 0 / unnamed 0。
+
+## 附 384：M3-288（2026-11-23）— 前向 `-> str` 绑定；循环深度表两个真缺陷
+
+- **前向 `-> str` 调用绑定**：`fe_fn_ret_str1` 只查**已登记**的函数表；当被调方定义在调用点
+  **之后**（如 `fe_desugar_methods` 在 24965 行，而 `compile_fn_core` 在 3714 行）时查不到，
+  于是 `let src = fe_desugar_methods(...)` 被登记成**一格标量**，`@len(src)` 随后落进静默失败。
+  实测复现器：两侧都 `5`（修好后）。**同一个文件里被调方在前面就一直好的那种不对称，就是 bug。**
+- **`if (ld < 4)` × 4 处（真缺陷，静默错码）**：循环深度 ≥4 时，循环发射器**静默跳过**登记
+  `continue` 目标、也不 push `LDEPTH` —— 该层的 `break` 被记进**外层**循环的列表、`continue`
+  跳到**外层**的目标，**静默生成错误代码**（不是拒绝）。表已经是 9 深，4 处统一改成
+  `FE_LDEPTH_MAX`（其上原有的 `ld+1 >= FE_LDEPTH_MAX` 具名拒绝保留）。
+- **`FE_CTX_LDEPTH` 从未按函数复位**（真缺陷）：任何让函数在 `ld > 0` 退出的路径，都会让
+  **下一个函数**的 `break`/`continue` 绑到不存在的外层循环。已加进每函数复位块。
+- 另把两处静默的 `@len` 拒绝点**具名**。
+- **下一堵墙（已具名）**：声明形态 `catch` 的处理器用 **`break`/`continue` 发散**
+  （`var p = alloc(...) catch |e| { err = true; break; };`）—— 处理器不写结果槽。
+
+**实测**：`tests/selfhost/run.sh` **208 passed, 0 failed**；`z ast` vs `--parser=self` 一致。

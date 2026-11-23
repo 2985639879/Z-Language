@@ -4506,6 +4506,12 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         * (ctx + FE_CTX_TAILD) = usize_max();
         * (ctx + FE_CTX_PSRET) = usize_max();
         * (ctx + FE_CTX_PSREG) = 1;
+        // **循环嵌套深度每函数重置**（M3-288 本轮）：`FE_CTX_LDEPTH` 以前**没有任何地方清零**
+        // —— 只在 while/for 里 save/restore。只要某条路径带着 ld > 0 退出函数（早退、出错、
+        // 深度 ≥ 4 时被 `if (ld < 4)` 跳过 restore），下一个函数就继承错误的深度：`break`
+        // 会绑到外层的循环出口、`continue` 会跳到外层的 continue 目标 —— **静默生成错代码**。
+        // 与 SRET/TAILK/PSRET 同一个位置、同一个理由。
+        * (ctx + FE_CTX_LDEPTH) = 0;
         // 定长数组返回长度（`-> [N]T`）与"是不是 [N]u8"也是每函数重置的（见 FE_CTX_RETA）
         * (ctx + FE_CTX_RETA) = usize_max();
         * (ctx + FE_CTX_RETU) = 0;
@@ -9474,6 +9480,47 @@ fn fe_fn_ret_str1(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
             return *(ctx + FE_CTX_FN_S + i);
         }
         i += 1;
+    }
+    // **前向调用（M3-288 本轮）**：被调方在调用点**之后**定义时它还不在 FN 表里。
+    // 以前这里直接返回 0 ⇒ `let s = f();`（`f -> str`）被当成**标量**绑定（一格、
+    // VKIND = 标量），于是 `@len(s)` 静默失败、后续 `s` 的一切用法都是垃圾值。
+    // 自举里 `compile_fn_core` 的 `let src = fe_desugar_methods(src0, …)`（`-> str`，
+    // 定义在文件后段）就是这条 —— 整条编译链此前死在一个 `@len(src)` 上。
+    // 回落到源码定义（与 fe_fn_param_is_str / fe_fn_ret_array 同一个判据）：
+    // 只认**不可失败**的 `-> str`（可失败 `Set!str` / `!str` 的值通道是双通道 ABI，
+    // 由 catch/try 分支专门处理；这里回答 0 保持原有行为）。
+    let d = fe_find_fn_def(src, off, len);
+    if (d == usize_max()) {
+        return 0;
+    }
+    var p = d + len;
+    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    p = fe_skip_pair(src, p, 40, 41);
+    if (p == usize_max()) {
+        return 0;
+    }
+    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    if (p + 1 >= @len(src) or src[p] != 45 or src[p + 1] != 62) {
+        return 0;
+    }
+    p += 2;
+    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    if (p < @len(src) and src[p] == 33) {
+        return 0; // `-> !str`：可失败，走双通道，不在这里认
+    }
+    let eo = p;
+    let ea = sx_scan_ident(src, p);
+    if (ea == eo) {
+        return 0;
+    }
+    if (fe_ident_is(src, eo, ea - eo, "str")) {
+        return 1;
     }
     return 0;
 }
@@ -15310,7 +15357,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 return c;
             }
             let ld6 = *(ctx + FE_CTX_LDEPTH);
-            if (ld6 < 4) {
+            if (ld6 < FE_LDEPTH_MAX) {
                 *(ctx + FE_CTX_LCONT2 + ld6) = usize_max(); // for 暂不支持 continue
                 * (ctx + FE_CTX_LBRKN2 + ld6) = 0;
                 if (ld6 + 1 >= FE_LDEPTH_MAX) {
@@ -15478,7 +15525,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             c += 5;
             put32le(code, jend6 + 2, ((c as i64) - ((jend6 + 6) as i64)) as u32);
             // 恢复符号表（NAME 只在循环体内可见）
-            if (ld6 < 4) {
+            if (ld6 < FE_LDEPTH_MAX) {
                 *(ctx + FE_CTX_LDEPTH) = ld6;
                 var bk6: usize = 0;
                 while (bk6 < *(ctx + FE_CTX_LBRKN2 + ld6)) {
@@ -15558,7 +15605,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             }
             * pos += 1;
             let ld = *(ctx + FE_CTX_LDEPTH);
-            if (ld < 4) {
+            if (ld < FE_LDEPTH_MAX) {
                 *(ctx + FE_CTX_LCONT2 + ld) = c;
                 * (ctx + FE_CTX_LBRKN2 + ld) = 0;
                 if (ld + 1 >= FE_LDEPTH_MAX) {
@@ -15609,7 +15656,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             put32le(code, c + 1, ((check_pos as i64) - ((c + 5) as i64)) as u32);
             c += 5;
             put32le(code, jout + 2, ((c as i64) - ((jout + 6) as i64)) as u32);
-            if (ld < 4) {
+            if (ld < FE_LDEPTH_MAX) {
                 *(ctx + FE_CTX_LDEPTH) = ld;
                 var bk: usize = 0;
                 while (bk < *(ctx + FE_CTX_LBRKN2 + ld)) {
@@ -17394,7 +17441,16 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     // 于是 `io.print(s)` / `@len(s)` / `s[i]` 按字节视图处理，
                     // 与 `let s = "…";` 物化出来的形态**完全相同**），再把目标槽登记进
                     // FE_CTX_SPEND，由 `fe_primary` 在 `call` 之后把 rax/rdx 溢出进来。
-                    if (plain3 and *(ctx + FE_CTX_FN_S + fi3) != 0) {
+                    // **前向定义的被调方也认**（M3-288 本轮）：FN 表里没有它（`fi3 == fcnt`）
+                    // 时回落到源码定义判据。以前只看表 ⇒ 前向 `-> str` 调用被当成标量绑定，
+                    // 后面的 `@len(s)` 静默失败（自举的 `let src = fe_desugar_methods(src0, …)`
+                    // 正是这一类：`fe_desugar_methods` 定义在 compile_fn_core 之后）。
+                    let isstr3 = if (fi3 < fcnt) {
+                        *(ctx + FE_CTX_FN_S + fi3) != 0
+                    } else {
+                        fe_fn_ret_str1(ctx, src, callee_o, callee_l) != 0
+                    };
+                    if (plain3 and isstr3) {
                         let sb3 = cg_slot_take(ctx, 2);
                         if (sb3 == usize_max() or fe_sym_full(*ns)) {
                             *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
@@ -21332,7 +21388,10 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 *pos += 1;
             }
             if (lsym == usize_max()) {
-                *err = true;
+                // **静默点（M3-288 自查）**：`@len(名字)` 里这个名字不在本函数符号表里。
+                fe_diag("selfexpr", "error[E0901]: `@len(", src, lo, ll,
+                    ")` 里的名字在本函数符号表里找不到：--cc=self 的 `@len` 只接受**本函数内**可见的 `str` / 切片 / 定长数组局部变量或形参；顶层常量/函数名要走别的形态");
+                * err = true;
                 return c0;
             }
             let lvk = *(ctx + FE_CTX_VKIND + lsym);
@@ -21341,7 +21400,12 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 return cg_ld_q(code, c0, lslot); // mov rax,[rbp-8*(lslot+1)]（len 槽）
             }
             if (*(ctx + FE_CTX_ARR + lsym) == 0) {
-                *err = true;
+                // **静默点（M3-288 本轮）**：`@len(s)` 里 `s` 既不是 str/切片，也不是数组。
+                // 自举实测：`let s = f();`（`f -> str`，**前向**定义）被当成标量绑定，
+                // 于是这里静默失败（只有兜底诊断）。现在点名，并说清最可能的原因。
+                fe_diag("selfexpr", "error[E0901]: `@len(", src, lo, ll,
+                    ")` 的参数不是 `str` / 切片 / 定长数组（它是标量）：`@len` 只对这三种取值。若它本应是字符串，检查给它赋值的被调函数是不是 `-> str`（前向定义也认；可失败的 `!str` 不认）");
+                * err = true;
                 return c0;
             }
             * (code + c0) = 0xb8;
