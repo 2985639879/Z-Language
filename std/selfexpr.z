@@ -13468,7 +13468,6 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         // 用带 `ok` 的形态：块注释未闭合（参考实现 E0102）在这里能点名拒绝。
         var tv_ok: bool = true;
         ce_skip_trivia(src, pos, &mut tv_ok);
-        // **尾位置上的"调用"语句**（M3-288）：`let r = if (c) { g(n) } else { g(9) };`
         // 以前调用语句被当成普通语句发出去、返回值被丢弃，值位置的分支因此交不出值
         // ⇒ **静默失败**。判据很窄：本块处在尾位置（TAILK 已设且 TAILD == depth）、
         // 语句以标识符开头、那个名字**不是**局部符号（即是一条调用）、

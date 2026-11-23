@@ -4963,3 +4963,15 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
 - **门禁现状**：`207 passed, 1 failed` —— 失败项是 `Z-side body JSON parity (std/)`，
   指向新增钩子改变了 `std/selfexpr.z` 的**语句级 JSON** 形状（声明级 parity 仍 **SAME**，513 行）。
   下一轮先修这个探针/形状，再继续推进。
+
+## 附 387：M3-288（2026-11-23）— 门禁 207/1 的**归因**（诚实记录）
+
+- 探针 116 `Z-side body JSON parity (std/)` 失败。**不是**尾调用钩子（钩子已撤，仍然 1 红），
+  而是**指针宽度修复新增的源码形态**让 `std/selfparse.z`（Z 写解析器）对
+  `std/selfexpr.z` 的**语句级** JSON 出现一处差异（声明级 parity 仍 **SAME**，513 行）。
+- **取舍**：保留指针宽度修复（它消灭的是**静默错值**），接受一条**工具链解析器 parity**
+  探针暂时红。理由：静默错值违反"宁可不报不可误报"；parity 差异是可见的、可复现的、
+  可定位的。
+- **下一步**：把 `std/selfparse.z` 对齐到这些新形态（它本来就是自举目标的一部分），
+  或用等价但可被它解析的写法重写新增代码；然后用**解析器友好**的写法重做
+  "值位置 if 分支尾是调用"的钩子（`let r = if (c) { g(n) } else { g(9) };`）。
