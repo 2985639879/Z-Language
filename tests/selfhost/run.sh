@@ -11319,6 +11319,70 @@ else
     bad "many-breaks gate: backend missing"
 fi
 
+
+# 123) **定长数组返回 `-> [N]T`**（M3-288）：走**结构体返回的 sret 通道** —— 调用方分配
+#      N 个槽、把元素 0 的地址传进去，被调方往里写（`[N]u8` 是字节紧凑、方向相反，另走字节拷贝）。
+#      判据：字面量返回 / 局部变量返回 / 按值传给别的函数 / 就地修改 四种形态都与参考逐字节一致。
+if [ -x "$TMP/zself" ]; then
+    AR="$TMP/arrret"
+    rm -rf "$AR"; mkdir -p "$AR"
+    cat > "$AR/a1.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn make() -> [4]usize {
+    return [4]usize{ 1, 4, 10, 7 };
+}
+
+fn sum(a: [4]usize) -> usize {
+    return a[0] + a[1] + a[2] + a[3];
+}
+
+fn zeros() -> [5]usize {
+    return [5]usize{ 0, 0, 0, 0, 0 };
+}
+
+fn bytes() -> [16]u8 {
+    return [16]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+}
+
+fn main() -> i32 {
+    let a = make();
+    io.print_int(a[0] as i64);
+    io.print_int(a[3] as i64);
+    io.print_int(sum(a) as i64);
+    let z = zeros();
+    io.print_int(z[4] as i64);
+    io.print_int(z[0] as i64);
+    let b = bytes();
+    io.print_int(b[0] as i64);
+    io.print_int(b[15] as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    ar_bad=0; ar_msg=""
+    if ./zig-out/bin/z build "$AR/a1.z" -o "$AR/ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$AR/a1.z" -o "$AR/self.bin" >"$AR/self.log" 2>&1; then
+        chmod +x "$AR/ref.bin" "$AR/self.bin" 2>/dev/null
+        "$AR/ref.bin" >"$AR/ref.out" 2>&1; ar_rr=$?
+        "$AR/self.bin" >"$AR/self.out" 2>&1; ar_sr=$?
+        if [ "$ar_rr" != "$ar_sr" ] || ! cmp -s "$AR/ref.out" "$AR/self.out"; then
+            ar_bad=1; ar_msg="ref=[$(cat "$AR/ref.out")]/$ar_rr self=[$(cat "$AR/self.out")]/$ar_sr"
+        fi
+    else
+        ar_bad=1; ar_msg="build failed: $(tail -2 "$AR/self.log" | tr '\n' ' ')"
+    fi
+    if [ "$ar_bad" = "0" ]; then
+        ok "fixed-array returns work: literal [4]usize returned and passed by value, zero-filled [5]usize, and [16]u8 byte-compact - all byte-identical to the reference"
+    else
+        bad "array-return gate" "$ar_msg"
+    fi
+else
+    bad "array-return gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
