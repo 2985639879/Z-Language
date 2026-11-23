@@ -19074,6 +19074,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             return c;
         }
         let wstart = *pos; // 初始化式起点（判"裸大字面量绑定"用，见 FE_CTX_U64W）
+        // `v += <叶子>`：右操作数只碰 rax，所以旧值可以直接 `mov rcx,rax` 留着 ——
+        // 不必先写进临时槽再读回来（那就是一次"存了立刻取"的纯浪费）。
+        let cop_rleaf = cop != 0 and fe_leaf_ahead(src, so, sl, *ns, ctx, *pos);
         var ctmp: usize = usize_max();
         if (cop != 0) {
             let olds = if (is_let) {
@@ -19088,13 +19091,23 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 * err = true;
                 return c;
             }
-            ctmp = cg_slot_take(ctx, 1);
-            if (ctmp == usize_max()) {
-                *err = true; // 槽预算越界（FE_MAX_SLOTS）
-                return c;
+            if (not cop_rleaf) {
+                ctmp = cg_slot_take(ctx, 1);
+                if (ctmp == usize_max()) {
+                    *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                    return c;
+                }
             }
             c = cg_ld_q(code, c, *(ctx + FE_CTX_VBASE + olds)); // 旧值 → rax
-            c = cg_st_q(code, c, ctmp); // → 临时槽
+            if (cop_rleaf) {
+                // mov rcx,rax：叶子右操作数只碰 rax，左值留在 rcx 里，省掉 push/pop 的内存往返 // 旧值 → rcx（叶子求值不会碰 rcx）
+                *(code + c) = 0x48;
+                * (code + (c + 1)) = 0x89;
+                * (code + (c + 2)) = 0xc1;
+                c += 3;
+            } else {
+                c = cg_st_q(code, c, ctmp); // → 临时槽
+            }
         }
         c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
             ctl, nc, ctx);
@@ -19103,9 +19116,13 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         }
         if (cop != 0) {
             // 与 fe_expr / fe_mul 同一约定：ecx = 左、eax = 右 → 结果回 eax
-            c = cg_ld_q_cx(code, c, ctmp); // 左操作数（旧值）→ rcx
+            if (not cop_rleaf) {
+                c = cg_ld_q_cx(code, c, ctmp); // 左操作数（旧值）→ rcx
+            }
             c = fe_emit_binop(code, c, cop);
-            if (not cg_slot_mark(ctx, ctmp)) {
+            // 叶子分支没取临时槽（ctmp 仍是 usize_max()）→ 不能拿它去 `cg_slot_mark`
+            // （那是"抬起槽水位"，越界值会被当成预算用尽而误报 E0901）。
+            if (not cop_rleaf and not cg_slot_mark(ctx, ctmp)) {
                 *err = true;
                 return c;
             }
@@ -19416,6 +19433,89 @@ fn cg_bool_imm(code: *mut u8, c: usize, v: u32) -> usize {
     return c + 5;
 }
 
+/// 右操作数是不是**叶子**（数字字面量 / 字符串字面量 / 裸标量符号）**并且整段右操作数就是它**。
+///
+/// 用途：二元运算的发射约定是"左操作数 `push rax` → 求右操作数 → `pop rcx`"，因为求右值
+/// 可能覆盖 rcx。叶子的求值只碰 rax（`mov eax,imm32` / `mov rax,[rbp-slot]` / `lea`），
+/// 所以左值可以直接留在 rcx 里（发一条 `mov rcx,rax`）→ 省掉 `push`/`pop` 的内存往返。
+///
+/// **判据是"整段右操作数就是这一个叶子"，不是"右操作数以叶子开头"**：`a + b * 2` 的右操作数
+/// 是 `b * 2`（`fe_mul` 会把 `*` 一起吃掉），只按 `b` 判断就会让 `b*2` 自己的 `push`/`pop`
+/// **覆盖 rcx** → 静默错值。所以叶子之后必须紧跟表达式终结符（`)` `]` `}` `;` `,` 或 EOF）；
+/// 判不准就返回 false —— 保守的方向是"少了优化"，绝不是"算错"。
+///
+/// 裸符号**只认普通单槽标量**（`FE_CTX_VKIND == usize_max()`）：枚举值 / 切片 / 字符串值 /
+/// `?T` / 引用 / Arena 句柄的读取路径各有额外的寄存器用法（见 `fe_primary` 的对应分支），
+/// 不在"只碰 rax"这套论证里，所以一律不认。
+fn fe_leaf_ahead(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: *mut usize, p0: usize) -> bool {
+    var p = p0;
+    ce_skip_ws(src, &mut p);
+    let ch = ce_peek(src, p);
+    if (ch == 0) {
+        return false;
+    }
+    if (ch >= 48 and ch <= 57) {
+        // 数字字面量（含后缀/base：`0xFF` `1_000` `1u64`）—— 把这个 token 一路吃到底
+        var q = p;
+        while (q < @len(src)) {
+            let d = src[q];
+            if ((d >= 48 and d <= 57) or (d >= 97 and d <= 122) or (d >= 65 and d <= 90) or d ==
+                95) {
+                q += 1;
+                continue;
+            }
+            break;
+        }
+        var e1 = q;
+        ce_skip_ws(src, &mut e1);
+        let t1 = ce_peek(src, e1);
+        return (t1 == 0 or t1 == 41 or t1 == 93 or t1 == 125 or t1 == 59 or t1 == 44);
+    }
+    if (ch == 34) {
+        // 字符串字面量：跳过转义，找到闭合引号（未闭合 → 不认）
+        var q = p + 1;
+        var closed = false;
+        while (q < @len(src)) {
+            let d = src[q];
+            if (d == 92) {
+                q += 2; // 反斜杠：连下一个字节一起跳
+                continue;
+            }
+            if (d == 34) {
+                q += 1;
+                closed = true;
+                break;
+            }
+            q += 1;
+        }
+        if (not closed) {
+            return false;
+        }
+        var e2 = q;
+        ce_skip_ws(src, &mut e2);
+        let t2 = ce_peek(src, e2);
+        return (t2 == 0 or t2 == 41 or t2 == 93 or t2 == 125 or t2 == 59 or t2 == 44);
+    }
+    if ((ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or ch == 95) {
+        let q = sx_scan_ident(src, p);
+        if (q == p) {
+            return false;
+        }
+        var e3 = q;
+        ce_skip_ws(src, &mut e3);
+        let t3 = ce_peek(src, e3);
+        if (not (t3 == 0 or t3 == 41 or t3 == 93 or t3 == 125 or t3 == 59 or t3 == 44)) {
+            return false;
+        }
+        let sym = fe_sym_find(so, sl, ns, src, p, q - p);
+        if (sym == usize_max()) {
+            return false;
+        }
+        return *(ctx + FE_CTX_VKIND + sym) == usize_max();
+    }
+    return false;
+}
+
 /// `or`（最低优先级，短路）。
 fn fe_or(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize, sl
     : *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np: *mut usize,
@@ -19537,8 +19637,18 @@ fn fe_cmp(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
         } else {
             break;
         }
-        * (code + left) = 0x50; // push rax（左）
-        left += 1;
+        // 右操作数是叶子（只碰 rax）→ 左值直接进 rcx，省掉 push/pop 的内存往返
+        let cmp_rleaf = fe_leaf_ahead(src, so, sl, *ns, ctx, *pos);
+        if (cmp_rleaf) {
+            // mov rcx,rax：叶子右操作数只碰 rax，左值留在 rcx 里，省掉 push/pop 的内存往返
+            *(code + left) = 0x48;
+            * (code + (left + 1)) = 0x89;
+            * (code + (left + 2)) = 0xc1;
+            left += 3;
+        } else {
+            *(code + left) = 0x50; // push rax（左）
+            left += 1;
+        }
         let rstart = *pos; // 右操作数起点
         let right = fe_bor(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
             nf, cs, cto, ctl, nc, ctx);
@@ -19561,8 +19671,10 @@ fn fe_cmp(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             }
         }
         lstart = rstart; // 下一轮（链式比较）的左操作数就是这一轮的右操作数
-        * (code + left) = 0x59; // pop rcx（左）
-        left += 1;
+        if (not cmp_rleaf) {
+            *(code + left) = 0x59; // pop rcx（左）
+            left += 1;
+        }
         left = cg_b3(code, left, 0x48, 0x39, 0xc1); // cmp rcx,rax（左 - 右，64 位）
         * (code + left) = 0x0f; // setcc al
         * (code + (left + 1)) = setcc;
@@ -19589,16 +19701,28 @@ fn fe_bor(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             return left;
         }
         * pos += 1;
-        * (code + left) = 0x50;
-        left += 1;
+        // 右操作数是叶子（只碰 rax）→ 左值直接进 rcx，省掉 push/pop 的内存往返
+        let or_rleaf = fe_leaf_ahead(src, so, sl, *ns, ctx, *pos);
+        if (or_rleaf) {
+            // mov rcx,rax：叶子右操作数只碰 rax，左值留在 rcx 里，省掉 push/pop 的内存往返
+            *(code + left) = 0x48;
+            * (code + (left + 1)) = 0x89;
+            * (code + (left + 2)) = 0xc1;
+            left += 3;
+        } else {
+            *(code + left) = 0x50; // push rax（左）
+            left += 1;
+        }
         let right = fe_bxor(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
             nf, cs, cto, ctl, nc, ctx);
         if (*err) {
             return right;
         }
         left = right;
-        * (code + left) = 0x59; // pop rcx
-        left += 1;
+        if (not or_rleaf) {
+            *(code + left) = 0x59; // pop rcx
+            left += 1;
+        }
         left = cg_b3(code, left, 0x48, 0x09, 0xc8); // or rax,rcx
     }
     return left;
@@ -19616,16 +19740,28 @@ fn fe_bxor(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, 
             break;
         }
         * pos += 1;
-        * (code + left) = 0x50;
-        left += 1;
+        // 右操作数是叶子（只碰 rax）→ 左值直接进 rcx，省掉 push/pop 的内存往返
+        let xor_rleaf = fe_leaf_ahead(src, so, sl, *ns, ctx, *pos);
+        if (xor_rleaf) {
+            // mov rcx,rax：叶子右操作数只碰 rax，左值留在 rcx 里，省掉 push/pop 的内存往返
+            *(code + left) = 0x48;
+            * (code + (left + 1)) = 0x89;
+            * (code + (left + 2)) = 0xc1;
+            left += 3;
+        } else {
+            *(code + left) = 0x50; // push rax（左）
+            left += 1;
+        }
         let right = fe_band(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
             nf, cs, cto, ctl, nc, ctx);
         if (*err) {
             return right;
         }
         left = right;
-        * (code + left) = 0x59; // pop rcx
-        left += 1;
+        if (not xor_rleaf) {
+            *(code + left) = 0x59; // pop rcx
+            left += 1;
+        }
         left = cg_b3(code, left, 0x48, 0x31, 0xc8); // xor rax,rcx
     }
     return left;
@@ -19647,16 +19783,28 @@ fn fe_band(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, 
             return left;
         }
         * pos += 1;
-        * (code + left) = 0x50;
-        left += 1;
+        // 右操作数是叶子（只碰 rax）→ 左值直接进 rcx，省掉 push/pop 的内存往返
+        let and_rleaf = fe_leaf_ahead(src, so, sl, *ns, ctx, *pos);
+        if (and_rleaf) {
+            // mov rcx,rax：叶子右操作数只碰 rax，左值留在 rcx 里，省掉 push/pop 的内存往返
+            *(code + left) = 0x48;
+            * (code + (left + 1)) = 0x89;
+            * (code + (left + 2)) = 0xc1;
+            left += 3;
+        } else {
+            *(code + left) = 0x50; // push rax（左）
+            left += 1;
+        }
         let right = fe_shift(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
             nf, cs, cto, ctl, nc, ctx);
         if (*err) {
             return right;
         }
         left = right;
-        * (code + left) = 0x59; // pop rcx
-        left += 1;
+        if (not and_rleaf) {
+            *(code + left) = 0x59; // pop rcx
+            left += 1;
+        }
         left = cg_b3(code, left, 0x48, 0x21, 0xc8); // and rax,rcx
     }
     return left;
@@ -19686,8 +19834,18 @@ fn fe_shift(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             break;
         }
         * pos += 2;
-        * (code + left) = 0x50; // push rax（左）
-        left += 1;
+        // 右操作数（移位量）是叶子 → 左值直接进 rcx，省掉 push/pop 的内存往返
+        let sh_rleaf = fe_leaf_ahead(src, so, sl, *ns, ctx, *pos);
+        if (sh_rleaf) {
+            // mov rcx,rax：叶子右操作数只碰 rax，左值留在 rcx 里，省掉 push/pop 的内存往返
+            *(code + left) = 0x48;
+            * (code + (left + 1)) = 0x89;
+            * (code + (left + 2)) = 0xc1;
+            left += 3;
+        } else {
+            *(code + left) = 0x50; // push rax（左）
+            left += 1;
+        }
         let rstart = *pos; // 右操作数（移位量）起点
         let right = fe_add(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
             nf, cs, cto, ctl, nc, ctx);
@@ -19695,8 +19853,10 @@ fn fe_shift(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             return right;
         }
         left = right;
-        * (code + left) = 0x59; // pop rcx（左）
-        left += 1;
+        if (not sh_rleaf) {
+            *(code + left) = 0x59; // pop rcx（左）
+            left += 1;
+        }
         left = cg_b2(code, left, 0x48, 0x91); // xchg rax,rcx → rax = 左、rcx = 移位量
         // **移位量越界守卫**：参考实现对每个宽度都检查 `s >= 位宽` 并 `zrt_panic_arithmetic
         // ("shift amount out of range")`（stderr + 退出码 134）；x86 的 `shl rax,cl` 只取低 6 位
@@ -19761,16 +19921,28 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
         let lend = *pos; // 左操作数结束
         * pos += 1;
         let rstart = *pos; // 右操作数起点
-        * (code + left) = 0x50; // push rax（左）
-        left += 1;
+        // 右操作数是叶子（只碰 rax）→ 左值直接进 rcx，省掉 push/pop 的内存往返
+        let add_rleaf = fe_leaf_ahead(src, so, sl, *ns, ctx, *pos);
+        if (add_rleaf) {
+            // mov rcx,rax：叶子右操作数只碰 rax，左值留在 rcx 里，省掉 push/pop 的内存往返
+            *(code + left) = 0x48;
+            * (code + (left + 1)) = 0x89;
+            * (code + (left + 2)) = 0xc1;
+            left += 3;
+        } else {
+            *(code + left) = 0x50; // push rax（左）
+            left += 1;
+        }
         let right = fe_mul(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
             nf, cs, cto, ctl, nc, ctx);
         if (*err) {
             return right;
         }
         left = right;
-        * (code + left) = 0x59; // pop rcx（左）
-        left += 1;
+        if (not add_rleaf) {
+            *(code + left) = 0x59; // pop rcx（左）
+            left += 1;
+        }
         // 符号性：任一操作数是"无符号 64 位"形态（`u64`/`usize` 标注、宽字面量、`as u64`、
         // u64 字段 —— 与 `fe_cmp`/`/` `%` 同一判据）→ 溢出用**进位**判（`jc`），否则 `jo`。
         let awide = fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend) or fe_operand_is_wide(
@@ -20261,8 +20433,18 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             // 零扩展被除数）再 `div rcx`。其余仍按有符号 `cqo; idiv rcx`。
             let is_mod = ce_peek(src, *pos) == 37;
             * pos += 1;
-            * (code + left) = 0x50; // push rax（左）
-            left += 1;
+            // 右操作数是叶子（只碰 rax）→ 左值直接进 rcx，省掉 push/pop 的内存往返
+            let md_rleaf = fe_leaf_ahead(src, so, sl, *ns, ctx, *pos);
+            if (md_rleaf) {
+                // mov rcx,rax：叶子右操作数只碰 rax，左值留在 rcx 里，省掉 push/pop 的内存往返
+                *(code + left) = 0x48;
+                * (code + (left + 1)) = 0x89;
+                * (code + (left + 2)) = 0xc1;
+                left += 3;
+            } else {
+                *(code + left) = 0x50; // push rax（左）
+                left += 1;
+            }
             let rstart = *pos; // 右操作数起点
             let right = fe_unary(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start,
                 f_np, nf, cs, cto, ctl, nc, ctx);
@@ -20272,8 +20454,10 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             left = right;
             let rwide = fe_operand_is_wide(src, so, sl, *ns, ctx, rstart, *pos);
             let lwide = fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend);
-            * (code + left) = 0x59; // pop rcx（左 → rcx）
-            left += 1;
+            if (not md_rleaf) {
+                *(code + left) = 0x59; // pop rcx（左 → rcx）
+                left += 1;
+            }
             * (code + left) = 0x48; // xchg rax, rcx → rax=左, rcx=右
             * (code + (left + 1)) = 0x91;
             left += 2;
@@ -20319,8 +20503,18 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
 
         if (ce_peek(src, *pos) == 42) {
             *pos += 1;
-            * (code + left) = 0x50;
-            left += 1;
+            // 右操作数是叶子（只碰 rax）→ 左值直接进 rcx，省掉 push/pop 的内存往返
+            let mul_rleaf = fe_leaf_ahead(src, so, sl, *ns, ctx, *pos);
+            if (mul_rleaf) {
+                // mov rcx,rax：叶子右操作数只碰 rax，左值留在 rcx 里，省掉 push/pop 的内存往返
+                *(code + left) = 0x48;
+                * (code + (left + 1)) = 0x89;
+                * (code + (left + 2)) = 0xc1;
+                left += 3;
+            } else {
+                *(code + left) = 0x50; // push rax（左）
+                left += 1;
+            }
             let rstart = *pos;
             let mul_lwide = fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend);
             let right = fe_unary(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start,
@@ -20329,8 +20523,10 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 return right;
             }
             left = right;
-            * (code + left) = 0x59; // pop rcx（左）
-            left += 1;
+            if (not mul_rleaf) {
+                *(code + left) = 0x59; // pop rcx（左）
+                left += 1;
+            }
             let mul_wide = mul_lwide or fe_operand_is_wide(src, so, sl, *ns, ctx, rstart, *pos);
             // 乘法的"声明宽度"：与加法同一套证据（裸符号 / `as T` / 字段 / 调用返回 / 字面量跟随对端）
             let mul_lwc = fe_operand_wcode(src, so, sl, *ns, ctx, lstart, lend);
