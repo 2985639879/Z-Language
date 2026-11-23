@@ -16,7 +16,7 @@ after a 344832-byte region`），表现为**静默失败**（rc=2 无诊断，�
 """
 import re,io,sys
 SRC,DST=sys.argv[1],sys.argv[2]
-NEW={'FE_MAX_FNS':1024,'FE_MAX_SYMS':512,'FE_MAX_STRUCTS':32,'FE_MAX_ERRORS':16}
+NEW={'FE_MAX_FNS':1024,'FE_MAX_SYMS':1024,'FE_MAX_STRUCTS':32,'FE_MAX_ERRORS':16}
 t=io.open(SRC,encoding='utf-8').read()
 for k,v in NEW.items():
     t=re.sub(r'const %s: usize = \d+;'%k,'const %s: usize = %d;'%(k,v),t)
