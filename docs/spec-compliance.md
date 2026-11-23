@@ -4587,3 +4587,19 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
   加一条"已知模块名"短路），然后再看 `fe_block` 里的 `let NAME = process.proc_arg(i)`
   绑定形态要不要单独接。
 - **实测**：`import std.process` 现在不再被导入处拒绝；门禁 **204 passed, 0 failed** 不变。
+
+## 附 365：M3-288（2026-11-23）— `process.proc_argc()` **可用**（argc 从入口桩的 r15 来）
+
+- **能力**：`import std.process;` + `process.proc_argc() -> usize`。入口桩在该 import 存在时
+  先发 `mov r15,rsp`（`49 89 e7`），argc 就是 `[r15]`；**没有该 import 时一个字节都不发**，
+  既有程序输出逐字节不变。
+- **两个实测坑（都不是"猜"能解决的）**：
+  1. **`proc_argc` 是 9 个字符**，我按规格写成 10 —— 名字长度不匹配 ⇒ `fe_proc_kind` 恒返回 0，
+     钩子走到了却派发不到。用"给每个分支插唯一标记"的办法两轮定位（`DBG-LEN9` 一出现就明白了）。
+  2. **`fe_proc_probe` 里不能做"模块名是否被局部符号遮蔽"的检查**：合并后的源码把模块名本身
+     登记成了符号，做遮蔽判断会**恒真**，把内置面整个挡掉（`std.io` 的内置映射同样只看导入标志）。
+- **实测**：`proc_argc()` 在 0 / 1 / 3 个参数下与参考逐字节一致（`0` / `1` / `3`）。
+- **仍未接**：`process.proc_arg(i)` 的 `str` 两格形态（值位置已改成**准确具名**拒绝：
+  "它给 ptr+len 两个机器字，而表达式通道只有一个 rax 出口"）。
+
+**门禁**：新增块 120（三种 argc + proc_arg 的具名拒绝）：**205 passed, 0 failed**。

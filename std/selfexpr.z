@@ -11349,7 +11349,7 @@ fn fe_fs_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
 
 /// `process.<fn>` 的固定面分类：1 = proc_argc、2 = proc_arg、3 = proc_exit、0 = 不认识。
 fn fe_proc_kind(src: str, fno: usize, fnl: usize) -> usize {
-    if (fnl == 10 and fe_slice_is(src, fno, 10, "proc_argc")) {
+    if (fnl == 9 and fe_slice_is(src, fno, 9, "proc_argc")) {
         return 1;
     }
     if (fnl == 8 and fe_slice_is(src, fno, 8, "proc_arg")) {
@@ -11369,9 +11369,9 @@ fn fe_proc_probe(src: str, off: usize, so: *mut usize, sl: *mut usize, ns: usize
     if (not fe_mod_open(src, &mut p, "process", &mut fo, &mut fl)) {
         return 0;
     }
-    if (fe_sym_find(so, sl, ns, src, off, 7) != usize_max()) {
-        return 0;
-    }
+    // 注意：**不做 `fe_sym_find(so, …, "process")` 的遮蔽检查** —— 模块名本身在合并后的
+    // 源码里是被登记成符号的，做遮蔽判断会恒为"有局部符号"从而把内置面整个挡掉
+    // （实测就是这个原因，钩子走到了却派发不到）。`std.io` 的内置映射同样只看导入标志。
     if (not fe_has_import(src, "std.process")) {
         return 0;
     }
@@ -11398,8 +11398,8 @@ fn fe_proc_argc_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *
         return c;
     }
     ce_skip_ws(src, &mut p);
-    if (p + 10 <= @len(src) and fe_slice_is(src, p, 10, "proc_argc")) {
-        p += 10;
+    if (p + 9 <= @len(src) and fe_slice_is(src, p, 9, "proc_argc")) {
+        p += 9;
     } else {
         *err = true;
         return c;
@@ -20365,9 +20365,16 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         // `process.proc_argc()`（表达式位置，M3-288）：值在 rax，**没有** edx 错误 tag。
         if (nl == 7 and fe_slice_is(src, no, 7, "process") and *pos < @len(src) and src[*pos] ==
             46) {
-            if (fe_proc_probe(src, no, so, sl, *ns) == 1) {
+            let pk9 = fe_proc_probe(src, no, so, sl, *ns);
+            if (pk9 == 1) {
                 *pos = no;
                 return fe_proc_argc_expr(code, c0, src, pos, err);
+            }
+            if (pk9 == 2) {
+                fe_diag("selfexpr", "error[E0901]: `process.", src, no + 8, 0,
+                    "proc_arg(i)` 在**值/表达式位置**：它给出的是 ptr+len **两个**机器字，而 --cc=self 的表达式通道只有一个 rax 出口。目前只有 `process.proc_argc()` 能在表达式位置求值；`proc_arg` 的两格绑定形态还没接（下一步做）");
+                * err = true;
+                return c0;
             }
         }
         if (nl == 4 and fe_slice_is(src, no, 4, "text") and *pos < @len(src) and src[*pos] == 46) {

@@ -11036,6 +11036,60 @@ else
     bad "str assignment gate: backend missing"
 fi
 
+
+# 120) **`import std.process`：`proc_argc()`**（M3-288，`selfhost/calc.z` 的最后一道 import 墙）
+#      入口桩在有该 import 时发 `mov r15,rsp`，把内核给的 argc/argv 留在 r15。
+#      判据：`proc_argc()` 在 0/1/3 个参数下都与参考一致；`proc_arg(i)` 的表达式位置是**准确具名**
+#      的拒绝（它给两个机器字，而表达式通道只有一个出口），不是含糊的"方法调用接收者"。
+if [ -x "$TMP/zself" ]; then
+    PR="$TMP/proc"
+    rm -rf "$PR"; mkdir -p "$PR"
+    cat > "$PR/a1.z" <<'ZEOF'
+module main;
+
+import std.io;
+import std.process;
+
+fn main() -> i32 {
+    io.print_int(process.proc_argc() as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    pr_bad=0; pr_msg=""
+    if ./zig-out/bin/z build "$PR/a1.z" -o "$PR/ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$PR/a1.z" -o "$PR/self.bin" >"$PR/self.log" 2>&1; then
+        chmod +x "$PR/ref.bin" "$PR/self.bin" 2>/dev/null
+        for nargs in 0 1 3; do
+            case $nargs in
+                0) set -- ;;
+                1) set -- ONE ;;
+                3) set -- ONE TWO THREE ;;
+            esac
+            "$PR/ref.bin" "$@" >"$PR/r.out" 2>&1; pr_rr=$?
+            "$PR/self.bin" "$@" >"$PR/s.out" 2>&1; pr_sr=$?
+            if [ "$pr_rr" != "$pr_sr" ] || ! cmp -s "$PR/r.out" "$PR/s.out"; then
+                pr_bad=1; pr_msg="$pr_msg argc/$nargs ref=[$(cat "$PR/r.out")]/$pr_rr self=[$(cat "$PR/s.out")]/$pr_sr"
+            fi
+        done
+    else
+        pr_bad=1; pr_msg="build failed: $(tail -2 "$PR/self.log" | tr '\n' ' ')"
+    fi
+    printf 'module main;\nimport std.io;\nimport std.process;\nfn main() -> i32 {\n    let a = process.proc_arg(1);\n    io.print(a);\n    return 0;\n}\n' > "$PR/a2.z"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$PR/a2.z" -o "$PR/a2.bin" >"$PR/a2.log" 2>&1; then
+        pr_bad=1; pr_msg="$pr_msg; a2(build unexpectedly succeeded)"
+    elif ! grep -q "proc_arg" "$PR/a2.log"; then
+        pr_bad=1; pr_msg="$pr_msg; a2(diagnostic does not name proc_arg: $(tail -1 "$PR/a2.log"))"
+    fi
+    if [ "$pr_bad" = "0" ]; then
+        ok "std.process proc_argc() matches the reference for 0, 1 and 3 arguments (argc comes from the entry stub's saved rsp), and proc_arg in value position is a precise named refusal"
+    else
+        bad "std.process gate" "$pr_msg"
+    fi
+else
+    bad "std.process gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

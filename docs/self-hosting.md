@@ -502,7 +502,8 @@ IOCP 的 `OVERLAPPED` 也不缺可写内存 —— 同上，用 `mem.heap_alloc`
 | `w = <调用>` 两格来源 | ⛔ 具名拒绝（表达式通道只有一个寄存器） |
 | `src_path = src[1..];` str 后缀切片 | ⛔ **零诊断**（待修） |
 | `src = fs_read_file(…) catch {…};` 赋值形态 | ⛔ **零诊断**（只有 `let` 形态可用，待修） |
-| `import std.process`（`proc_argc`/`proc_arg`） | ⛔ 具名拒绝；实现规格已备（948 行，含字节序列与门禁块） |
+| `process.proc_argc()` | ✅ **可用**（块 120）：argc 来自入口桩的 `mov r15,rsp` |
+| `process.proc_arg(i)` 的 str 两格 | ⛔ 准确具名拒绝（需要两格绑定通道） |
 
 ### 容量墙（M3-288 第 12 轮完成）
 
