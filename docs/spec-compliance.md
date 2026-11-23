@@ -4569,3 +4569,21 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
 - **实测**：`s[1..]` → 具名 E0901；`stra`（str 赋值）仍 `6:abcdef`；trivial 程序仍 `42`。
 
 **门禁**：块 119 追加该形态的反向检查：**204 passed, 0 failed**。
+
+## 附 364：M3-288（2026-11-23）— `std.process` 脚手架落地；卡在**派发顺序**
+
+- **已落地（都有门禁保护，不破坏既有行为）**：
+  * `fe_proc_kind` / `fe_proc_probe` / `fe_proc_argc_expr` / `fe_proc_arg` 四个发射器；
+  * 入口桩：`import std.process` 的程序在 `call main` **之前**发 `mov r15,rsp`（`49 89 e7`），
+    把内核给的 argc/argv 留在 r15（后端从不使用 r15）；**没有该 import 时一个字节都不发**，
+    既有程序输出逐字节不变；
+  * `import std.process` 加入允许列表；
+  * 三个钩子（`fe_primary` / `fe_str_expr` / 导入面）。
+- **卡点（实测，很重要）**：`process.proc_argc()` / `process.proc_arg(1)` 都还没到钩子，
+  就被 `fe_primary` **更早**的"方法调用 `recv.m(…)`"分支拦下，报
+  `方法调用 \`process.m(…)\` 的接收者…`。也就是说：派发顺序上方法调用检查在模块内置面
+  之前（`io`/`text` 那两个内置面之所以能生效，是因为它们的分支在**那个检查之前**）。
+- **下一轮的做法**：把 `process` 的派发**前移**到 io 分支同一层（或在该层给 `process`
+  加一条"已知模块名"短路），然后再看 `fe_block` 里的 `let NAME = process.proc_arg(i)`
+  绑定形态要不要单独接。
+- **实测**：`import std.process` 现在不再被导入处拒绝；门禁 **204 passed, 0 failed** 不变。

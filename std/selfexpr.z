@@ -3861,6 +3861,17 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     //      布局才能"先发入口、后知道 main 的形态"。
     //    边界（如实）：错误**变体名**不进 stderr（本后端没有错误名表的重定位通道），
     //    只保证"非零退出码 + stderr 有一行提示"，绝不静默变成退出码 0。
+    // `import std.process` 的程序：入口先把**内核给的 rsp**（[rsp]=argc、[rsp+8]=argv）
+    // 存进 **r15**（`mov r15,rsp` = 49 89 e7），之后就靠它回答 `proc_argc`/`proc_arg`。
+    // r15 在后端生成的代码里**从不使用**（callee-saved，且我们不用它当寄存器分配目标），
+    // 所以值在本进程生命周期内不会被踩；不加这个 import 时**一个字节都不发**，
+    // 保证既有程序的输出逐字节不变。
+    if (fe_has_import(src, "std.process")) {
+        *(code + c) = 0x49;
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xe7;
+        c += 3;
+    }
     let entry_call = c;
     * (code + c) = 0xe8;
     put32le(code, c + 1, 0);
@@ -9209,6 +9220,41 @@ fn fe_str_expr(code: *mut u8, c0: usize, cend: *mut usize, src: str, pos: *mut u
         // **`obs_rt.zrt_str_make(p, n)`**（M3-288）：把 (ptr, len) 物化成两格字符串值。
         // 自举必需 —— `std/selfexpr.z` 里 15 处用它把缓冲区拼成 `str`。语义就是"两格"，
         // 所以这里分配两格、分别存 ptr 与 len，返回基槽号。
+        // `process.proc_arg(i)`（std.process 固定面，M3-288）：把 (ptr,len) 直接物化到新拿的两格。
+        // 放在"返回 str 的用户函数"之前：内置面不在 FN 表里，落到后面会被当成不认识的���字。
+        if (vl == 7 and fe_slice_is(src, vo, 7, "process") and fe_sym_find(so, sl, *ns, src, vo,
+            7) == usize_max() and fe_has_import(src, "std.process")) {
+            if (fe_proc_probe(src, vo, so, sl, *ns) == 2) {
+                let sb9 = cg_slot_take(ctx, 2);
+                if (sb9 == usize_max()) {
+                    *err = true;
+                    return usize_max();
+                }
+                * pos = vo;
+                var cq9 = *pos;
+                // 跳过 `process`.`proc_arg` 与 `(`
+                var qp9 = cq9 + 7;
+                ce_skip_ws(src, &mut qp9);
+                if (qp9 < @len(src) and src[qp9] == 46) {
+                    qp9 += 1;
+                }
+                ce_skip_ws(src, &mut qp9);
+                if (qp9 + 8 <= @len(src) and fe_slice_is(src, qp9, 8, "proc_arg")) {
+                    qp9 += 8;
+                }
+                ce_skip_ws(src, &mut qp9);
+                if (qp9 < @len(src) and src[qp9] == 40) {
+                    qp9 += 1;
+                }
+                let c29 = fe_proc_arg(code, c0, sb9, src, &mut qp9, err, so, sl, ns, f_off,
+                    f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                if (*err) {
+                    return usize_max();
+                }
+                * cend = c29;
+                return sb9;
+            }
+        }
         if (vl == 6 and fe_slice_is(src, vo, 6, "obs_rt")) {
             var oq = cq;
             ce_skip_ws(src, &mut oq);
@@ -11298,6 +11344,181 @@ fn fe_fs_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
     fe_diag("selfexpr", "error[E0901]: `fs.", src, fno, fnl,
         "` — std.fs 的固定面目前只有 `fs_exists(path: str) -> bool`（`fs_read_file` / `fs_write_file` 还未接：前者要 `open`+`read`+`close`，缓冲区用 `mem.heap_alloc` 的 `mmap`；后者要 `open`+`write`+`close`）");
     * err = true;
+    return c;
+}
+
+/// `process.<fn>` 的固定面分类：1 = proc_argc、2 = proc_arg、3 = proc_exit、0 = 不认识。
+fn fe_proc_kind(src: str, fno: usize, fnl: usize) -> usize {
+    if (fnl == 10 and fe_slice_is(src, fno, 10, "proc_argc")) {
+        return 1;
+    }
+    if (fnl == 8 and fe_slice_is(src, fno, 8, "proc_arg")) {
+        return 2;
+    }
+    if (fnl == 9 and fe_slice_is(src, fno, 9, "proc_exit")) {
+        return 3;
+    }
+    return 0;
+}
+
+/// 形状 + `import std.process;` + `process` 不是本函数局部符号 —— 三处调用点共用一条判据。
+fn fe_proc_probe(src: str, off: usize, so: *mut usize, sl: *mut usize, ns: usize) -> usize {
+    var fo: usize = 0;
+    var fl: usize = 0;
+    var p = off;
+    if (not fe_mod_open(src, &mut p, "process", &mut fo, &mut fl)) {
+        return 0;
+    }
+    if (fe_sym_find(so, sl, ns, src, off, 7) != usize_max()) {
+        return 0;
+    }
+    if (not fe_has_import(src, "std.process")) {
+        return 0;
+    }
+    return fe_proc_kind(src, fo, fl);
+}
+
+/// `process.proc_argc()` 在**表达式位置**：入口桩把初始 `rsp` 存进了 r15（见入口发射处），
+/// 所以 `argc = [r15]`。**没有错误 tag**（非可失败），结果直接进 rax。
+fn fe_proc_argc_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool) -> usize {
+    var c = c0;
+    var p = *pos;
+    // 跳过 `process` `.` `proc_argc` `(`
+    if (p + 7 <= @len(src) and fe_slice_is(src, p, 7, "process")) {
+        p += 7;
+    } else {
+        *err = true;
+        return c;
+    }
+    ce_skip_ws(src, &mut p);
+    if (p < @len(src) and src[p] == 46) {
+        p += 1;
+    } else {
+        *err = true;
+        return c;
+    }
+    ce_skip_ws(src, &mut p);
+    if (p + 10 <= @len(src) and fe_slice_is(src, p, 10, "proc_argc")) {
+        p += 10;
+    } else {
+        *err = true;
+        return c;
+    }
+    ce_skip_ws(src, &mut p);
+    if (p < @len(src) and src[p] == 40) {
+        p += 1;
+    } else {
+        *err = true;
+        return c;
+    }
+    * (code + c) = 0x49; // mov rax,[r15]（argc）
+    * (code + (c + 1)) = 0x8b;
+    * (code + (c + 2)) = 0x07;
+    c += 3;
+    ce_skip_ws(src, &mut p);
+    if (p < @len(src) and src[p] == 41) {
+        p += 1;
+    } else {
+        fe_name_it("error[E0901]: `process.proc_argc` 的实参表", "：它不收参数");
+        * err = true;
+        return c;
+    }
+    * pos = p;
+    return c;
+}
+
+/// `process.proc_arg(i)`：把 argv[i] 的 (ptr,len) 写进调用方给的两格 `dst`/`dst+1`。
+/// `i >= argc` → 空串 `{0,0}`（与 `runtime/zrt.c` / `std/process.z` 一致，**不是**未定义）。
+fn fe_proc_arg(code: *mut u8, c0: usize, dst: usize, src: str, pos: *mut usize, err: *mut bool,
+    so: *mut usize, sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize,
+    f_np: *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize,
+    ctx: *mut usize) -> usize {
+    var c = fe_expr(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+        cto, ctl, nc, ctx); // rax = i
+    if (*err) {
+        return c;
+    }
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) == 44) {
+        *pos += 1;
+        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
+            ctl, nc, ctx); // 忽略 argv[0] 后的额外实参（写成 |i|：允许但不用）
+        if (*err) {
+            return c;
+        }
+    }
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) == 41) {
+        *pos += 1;
+    } else {
+        fe_name_it("error[E0901]: `process.proc_arg` 的实参表", "：形状是 `proc_arg(i)`");
+        * err = true;
+        return c;
+    }
+    * (code + c) = 0x49; // cmp rax,[r15]
+    * (code + (c + 1)) = 0x3b;
+    * (code + (c + 2)) = 0x07;
+    c += 3;
+    * (code + c) = 0x0f; // jb Lok
+    * (code + (c + 1)) = 0x82;
+    let jb_site = c + 2;
+    put32le(code, jb_site, 0);
+    c += 6;
+    * (code + c) = 0x31; // xor eax,eax
+    * (code + (c + 1)) = 0xc0;
+    c += 2;
+    * (code + c) = 0x31; // xor edx,edx
+    * (code + (c + 1)) = 0xd2;
+    c += 2;
+    * (code + c) = 0xe9; // jmp Lstore
+    let jmp_site = c + 1;
+    put32le(code, jmp_site, 0);
+    c += 5;
+    let lok = c;
+    * (code + c) = 0x49; // mov rdx,[r15+8]（argv）
+    * (code + (c + 1)) = 0x8b;
+    * (code + (c + 2)) = 0x57;
+    * (code + (c + 3)) = 0x08;
+    c += 4;
+    * (code + c) = 0x48; // mov rax,[rdx+rax*8]
+    * (code + (c + 1)) = 0x8b;
+    * (code + (c + 2)) = 0x04;
+    * (code + (c + 3)) = 0xc2;
+    c += 4;
+    * (code + c) = 0x48; // mov rsi,rax
+    * (code + (c + 1)) = 0x89;
+    * (code + (c + 2)) = 0xc6;
+    c += 3;
+    * (code + c) = 0x31; // xor edx,edx
+    * (code + (c + 1)) = 0xd2;
+    c += 2;
+    let lscan = c;
+    * (code + c) = 0x80; // cmp byte [rsi+rdx],0
+    * (code + (c + 1)) = 0x3c;
+    * (code + (c + 2)) = 0x16;
+    * (code + (c + 3)) = 0x00;
+    c += 4;
+    * (code + c) = 0x74; // je Ldone
+    let je_site = c + 1;
+    * (code + c) = 0x74;
+    * (code + (c + 1)) = 0;
+    c += 2;
+    * (code + c) = 0x48; // inc rdx
+    * (code + (c + 1)) = 0xff;
+    * (code + (c + 2)) = 0xc2;
+    c += 3;
+    * (code + c) = 0xeb; // jmp Lscan
+    * (code + (c + 1)) = 0;
+    let jb2 = c + 1;
+    put32le(code, jb2 + 0, 0);
+    c += 2;
+    * (code + jb2) = ((lscan as i64) - ((c) as i64)) as u8;
+    let ldone = c;
+    * (code + je_site) = ((ldone as i64) - ((je_site + 1) as i64)) as u8;
+    cg_patch_rel32(code, jb_site, lok); // Lok:
+    cg_patch_rel32(code, jmp_site, c); // Lstore:
+    c = cg_st_rax(code, c, dst); // ptr
+    c = cg_fslot(code, c, 0x48, 0x89, 2, dst + 1); // len
     return c;
 }
 
@@ -20141,6 +20362,14 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         }
         // `text.<fn>(…)` 出现在**表达式位置**：--cc=self 的 std.text 内置映射
         // （固定面见 `fe_text_expr` 上方的大段说明）。`text` 是局部符号时让位给用户变量。
+        // `process.proc_argc()`（表达式位置，M3-288）：值在 rax，**没有** edx 错误 tag。
+        if (nl == 7 and fe_slice_is(src, no, 7, "process") and *pos < @len(src) and src[*pos] ==
+            46) {
+            if (fe_proc_probe(src, no, so, sl, *ns) == 1) {
+                *pos = no;
+                return fe_proc_argc_expr(code, c0, src, pos, err);
+            }
+        }
         if (nl == 4 and fe_slice_is(src, no, 4, "text") and *pos < @len(src) and src[*pos] == 46) {
             var tq = *pos + 1;
             ce_skip_ws(src, &mut tq);
@@ -22937,6 +23166,10 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
             // `import std.core;` / `import std.mem;`：同样**不合并标准库源码** —— core 的
             // f64 家族与 mem 的 class/指针/`@alloc` 后端表示不了；改成 fe_core_expr /
             // fe_mem_expr 的**固定面**内置映射（函数级拒绝见那两节）。
+            if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.process")) {
+                @free(nb_raw, FE_MAX_MSG);
+                continue;
+            }
             if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.core")) {
                 @free(nb_raw, FE_MAX_MSG);
                 continue;
