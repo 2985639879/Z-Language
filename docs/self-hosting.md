@@ -503,7 +503,7 @@ IOCP 的 `OVERLAPPED` 也不缺可写内存 —— 同上，用 `mem.heap_alloc`
 | `src_path = src[1..];` str 后缀切片 | ⛔ **零诊断**（待修） |
 | `src = fs_read_file(…) catch {…};` 赋值形态 | ⛔ **零诊断**（只有 `let` 形态可用，待修） |
 | `process.proc_argc()` | ✅ **可用**（块 120）：argc 来自入口桩的 `mov r15,rsp` |
-| `process.proc_arg(i)` 的 str 两格 | ⛔ 准确具名拒绝（需要两格绑定通道） |
+| `process.proc_arg(i)` 的 str 两格 | ⛔ 准确具名拒绝。**试过并回退**：`let a = process.proc_arg(1);` 的钩子写好了、反汇编确认发射**完全正确**（cmp argv / strlen 循环 / 两格 store 都对），但程序在**存完之后**段错误（rc=139，无输出）—— 症状指向符号槽与函数返回值/临时槽的冲突（`cg_slot_take` 给出 slot 0），未定位 |
 
 ### 容量墙（M3-288 第 12 轮完成）
 
