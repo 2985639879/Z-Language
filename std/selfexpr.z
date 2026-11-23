@@ -13432,8 +13432,11 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, depth:
     usize, done: *mut usize, rj: *mut usize, nrj: *mut usize, data: *mut u8, ctx: *mut usize) -> usize {
     var c = c0;
-    if (depth > 8) {
-        *err = true;
+    if (depth > 9) {
+        // **具名拒绝（M3-288）**：以前这里是裸 `*err = true` —— 块嵌太深只留一条兜底诊断。
+        fe_diag("selfexpr", "error[E0901]: 块嵌套深度超过 9 层", src, *pos, 1,
+            "：--cc=self 的块作用域表按深度索引（FE_CTX_LASTK = 10 格，深度 0..9）。");
+        * err = true;
         return c;
     }
     // "最后一条语句"标志（FE_CTX_LASTK）**进入块时先清 0**：空块（`catch |e| { }`）
@@ -13468,12 +13471,14 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         // 用带 `ok` 的形态：块注释未闭合（参考实现 E0102）在这里能点名拒绝。
         var tv_ok: bool = true;
         ce_skip_trivia(src, pos, &mut tv_ok);
+        // **尾位置上的"调用"语句**（M3-288）：`let r = if (c) { g(n) } else { g(9) };`
         // 以前调用语句被当成普通语句发出去、返回值被丢弃，值位置的分支因此交不出值
-        // ⇒ **静默失败**。判据很窄：本块处在尾位置（TAILK 已设且 TAILD == depth）、
-        // 语句以标识符开头、那个名字**不是**局部符号（即是一条调用）、
-        // 且调用的 `)` 之后**紧跟 `}`**（它是块的最后一项、没有 `;`）。
-        if (*(ctx + FE_CTX_TAILK) != usize_max() and *(ctx + FE_CTX_TAILD) == depth and *pos < @
-            len(src)) {
+        // ⇒ 静默失败。判据很窄：本块处在尾位置（TAILK 已设且 TAILD == depth）、
+        // 语句以标识符开头、那个名字不是局部符号（即是一条调用）、
+        // 且调用的 `)` 之后紧跟 `}`（它是块的最后一项、没有 `;`）。
+        let nsrc = @len(src);
+        if (*(ctx + FE_CTX_TAILK) != usize_max() and *(ctx + FE_CTX_TAILD) == depth and *pos <
+            nsrc) {
             let ic0 = src[*pos];
             let idstart = ((ic0 >= 97 and ic0 <= 122) or (ic0 >= 65 and ic0 <= 90) or ic0 == 95);
             if (idstart) {
@@ -13481,7 +13486,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 if (fce != usize_max()) {
                     var fca = fce;
                     ce_skip_ws(src, &mut fca);
-                    if (fca < @len(src) and src[fca] == 125) {
+                    if (fca < nsrc and src[fca] == 125) {
                         let fcs = fe_sym_find(so, sl, *ns, src, *pos, fce - *pos);
                         if (fcs == usize_max()) {
                             let ctail2 = fe_primary(code, c, src, pos, err, so, sl, ns, f_off,

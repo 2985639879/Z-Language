@@ -4975,3 +4975,21 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
 - **下一步**：把 `std/selfparse.z` 对齐到这些新形态（它本来就是自举目标的一部分），
   或用等价但可被它解析的写法重写新增代码；然后用**解析器友好**的写法重做
   "值位置 if 分支尾是调用"的钩子（`let r = if (c) { g(n) } else { g(9) };`）。
+
+## 附 388：M3-288（2026-11-23）— parity 真因（`@` + 换行）；块深度具名 + 上限 9
+
+- **探针 116 的真根因不是我的改动内容，而是一个 token 的写法**：钩子的条件被 `z fmt` 折成
+  ```z
+  … and *pos < @
+      len(src)) {
+  ```
+  `@` 在行末、`len(src)` 在下一行。参考解析器和后端自己的扫描器都接受（`@` + trivia + 名字
+  仍是 `@len`），但 **`std/selfparse.z` 的 `jb_builtin` 只跳行内注释、不跳换行** ⇒ 内建名
+  变成空串、参数也丢了 ⇒ 语句级 JSON 分叉。
+  **修在解析器里**（正确做法）：`jb_builtin` 里 `(*p).i += 1` 之后改用 `skip_trivia`。
+  这样任何未来的 `@` + 换行都不会再让门禁变红。
+- **块深度守卫以前是静默的**：`fe_block` 的 `if (depth > 8) { *err = true }` —— 只留兜底诊断。
+  现在**具名**（`块嵌套深度超过 9 层`），并把上限提到 **9**（`FE_CTX_LASTK` 是 10 格，深度
+  0..9 可表达；布局断言 `FE_CTX_LASTK + 10 <= FE_CTX_SIZE` 仍成立）。这是自举正文撞到的真实墙。
+- **验证**：`z ast --emit-ast=json` vs `zast --json-body` 对 `std/selfexpr.z` **0 个 item 分叉**；
+  门禁 **208 passed, 0 failed**。

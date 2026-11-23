@@ -8082,7 +8082,13 @@ fn jb_ident(p: *mut P, a: *mut JArena) -> usize {
 /// `@name` / `@name(args)` / `@name(T, args)`。
 fn jb_builtin(p: *mut P, a: *mut JArena) -> usize {
     (*p).i += 1;
-    skip_inline(p);
+    // **`@` 与内置名之间允许 trivia**（M3-288 本轮；gate probe 116 的根因）：
+    // 参考实现（以及 `--cc=self` 自己的扫描器）允许 `@` 后换行/注释再写内置名 ——
+    // `@` 换行再 `len(src)` 依然是 `@len`。这里原来只 `skip_inline`（跳过注释、
+    // **不吃换行**），于是 `@` + 换行被解析成"名字为空的内置、参数被丢掉"，
+    // 语句级 JSON 与参考树分叉（std/selfexpr.z 里 `*pos < @` 换行 `len(src)` 那一处
+    // 就是导火索：125 018 条叶子对不上，probe 116 因此红）。
+    skip_trivia(p);
     var bname = "";
     if (is_tok(p, "ident")) {
         bname = text_at(p, 0);
