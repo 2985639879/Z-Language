@@ -20051,6 +20051,49 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 }
             }
         }
+        // **`*P` 解引用读（M3-288，自举必需）**：`var p = *pos + 2;` 这类写法 ——
+        // `std/selfexpr.z` 里几十处。语义按**值的形态**分两种：
+        //   * 普通标量槽（帧槽地址模型）：指针槽里存的就是槽地址 ⇒ `mov rax,[rax]`；
+        //   * `FE_VK_HPTR`（堆/字节指针）：按**元素宽度**读（`movzx` / `mov`）。
+        {
+            var dq3 = *pos + 1;
+            ce_skip_ws(src, &mut dq3);
+            let do3 = dq3;
+            let de3 = sx_scan_ident(src, dq3);
+            if (de3 > do3) {
+                let dsym = fe_sym_find(so, sl, *ns, src, do3, de3 - do3);
+                var aft3 = de3;
+                ce_skip_ws(src, &mut aft3);
+                // 只有"整个操作数就是这一个符号"才走这里（`*p.f` / `*p[i]` 另说）
+                if (dsym != usize_max() and (aft3 >= @len(src) or (src[aft3] != 46 and src[aft3] !=
+                    91))) {
+                    * pos = aft3;
+                    c = cg_ld_q(code, c, *(ctx + FE_CTX_VBASE + dsym)); // rax = 指针值
+                    let pw3 = fe_ptr_w(ctx, dsym);
+                    if (*(ctx + FE_CTX_VKIND + dsym) == FE_VK_HPTR and pw3 == 1) {
+                        * (code + c) = 0x0f; // movzx eax, byte [rax]
+                        * (code + (c + 1)) = 0xb6;
+                        * (code + (c + 2)) = 0x00;
+                        c += 3;
+                    } else if (*(ctx + FE_CTX_VKIND + dsym) == FE_VK_HPTR and pw3 == 2) {
+                        * (code + c) = 0x0f; // movzx eax, word [rax]
+                        * (code + (c + 1)) = 0xb7;
+                        * (code + (c + 2)) = 0x00;
+                        c += 3;
+                    } else if (*(ctx + FE_CTX_VKIND + dsym) == FE_VK_HPTR and pw3 == 4) {
+                        * (code + c) = 0x8b; // mov eax, [rax]（零扩展）
+                        * (code + (c + 1)) = 0x00;
+                        c += 2;
+                    } else {
+                        * (code + c) = 0x48; // mov rax, [rax]（8 字节槽 / 宽元素/帧槽地址）
+                        * (code + (c + 1)) = 0x8b;
+                        * (code + (c + 2)) = 0x00;
+                        c += 3;
+                    }
+                    return c;
+                }
+            }
+        }
         // `*P` 解引用**读**：不在固定面里 → 显式 E0901 点名（而不是落到下面 fe_primary 的
         // 通用 "bad expression"，那样没人知道是哪种构造被拒）。
         fe_diag("selfexpr", "error[E0901]: 指针解引用读（`", src, *pos, 18,

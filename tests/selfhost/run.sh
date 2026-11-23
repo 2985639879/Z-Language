@@ -4938,12 +4938,20 @@ fn main() -> i32 {
     return 0;
 }
 ZEOF
+    # 契约变更（M3-288 第 25 轮）：**解引用读 `*P` 已支持**（自举正文几十处 `*pos + 2`），
+    # 所以这条从"必须拒绝"改成"必须与参考逐字节一致"。
+    rm -f "$EP/ptrread.zbin"
     if "$TMP/zcalc" "$EP/ptrread.zbin" "@$EP/ptrread.z" >"$EP/ptrread.clog" 2>&1; then
-        ep_ok=0; ep_msg="$ep_msg ptrread(pointer-deref-read was accepted; it is outside the fixed surface)"
-    elif ! grep -q "E0901" "$EP/ptrread.clog" || ! grep -qF "指针解引用读" "$EP/ptrread.clog"; then
-        ep_ok=0; ep_msg="$ep_msg ptrread(not-an-explicit-refusal:$(head -1 "$EP/ptrread.clog"))"
-    elif [ -x "$EP/ptrread.zbin" ]; then
-        ep_ok=0; ep_msg="$ep_msg ptrread(a binary was emitted for a refused construct)"
+        chmod +x "$EP/ptrread.zbin" 2>/dev/null
+        ./zig-out/bin/z build "$EP/ptrread.z" -o "$EP/ptrread.ref" >/dev/null 2>&1
+        chmod +x "$EP/ptrread.ref" 2>/dev/null
+        "$EP/ptrread.ref" >"$EP/ptrread.rout" 2>&1
+        "$EP/ptrread.zbin" >"$EP/ptrread.sout" 2>&1
+        if ! cmp -s "$EP/ptrread.rout" "$EP/ptrread.sout"; then
+            ep_ok=0; ep_msg="$ep_msg ptrread(output differs: ref=[$(cat "$EP/ptrread.rout")] self=[$(cat "$EP/ptrread.sout")])"
+        fi
+    else
+        ep_ok=0; ep_msg="$ep_msg ptrread(build failed: $(tail -1 "$EP/ptrread.clog"))"
     fi
     if [ "$ep_ok" = "1" ]; then
         ok 'error channel + raw pointers: fallible fall-through is a success (no leaked rdx tag), `return <catch binding>` re-raises the error value, `try { … }` blocks propagate with payload, and the raw-pointer write surface (`*P = v;` / `*(P + k) = v;` / `(*P)[i] = v;` / `(*P).f = v;` over `&x` / `&a[i]` / `&s.f` frame addresses) matches the reference byte for byte (deref *read* is an explicit E0901)'

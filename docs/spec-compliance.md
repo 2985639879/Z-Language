@@ -4704,3 +4704,16 @@ ASan：`heap-buffer-overflow WRITE of size 8 … 2808 bytes after a 344832-byte 
   —— 这次就是靠它一眼定位到 `*pos + 2`。
 
 **实测**：`tests/selfhost/run.sh` **205 passed, 0 failed**。
+
+## 附 372：M3-288（2026-11-23）— **解引用读 `*P`**（表达式位置）可用
+
+- **能力**：`*P` 当**值**用（`var p = *pos + 2;`）。按值形态分两种：
+  * 普通标量槽（帧槽地址模型）→ `mov rax,[rax]`；
+  * `FE_VK_HPTR`（堆/字节指针）→ 按**元素宽度**读（`movzx eax,byte/word [rax]`、`mov eax,[rax]`、
+    `mov rax,[rax]`）。
+- **实测**：`var x: usize = 41; var p = &mut x; let v = *p + 1;` → `42`，与参考一致。
+- **意义**：这是自举正文里出现频率最高的"未支持构造"（`std/selfexpr.z` 几十处
+  `*pos + N`）。做完之后 `--cc=self selfhost/calc.z` 继续往下推进。
+- **门禁**：`ptrread` 探针按新契约从"必须拒绝"改成**正向**（必须与参考逐字节一致）。
+
+**实测**：`tests/selfhost/run.sh` **205 passed, 0 failed**。
