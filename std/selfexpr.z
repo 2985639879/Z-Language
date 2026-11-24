@@ -18753,7 +18753,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * pos += 5;
                     ce_skip_ws(src, pos);
                     if (ce_peek(src, *pos) != 124) {
-                        *err = true; // 本切片只支持带绑定 `catch |e|`
+                        // **具名化（M3-288）**：这条以前是裸 `*err = true` —— 不带绑定的
+                        // `expr catch { … }` 因此**静默中止**（整个函数只剩兜底诊断）。
+                        // 参考实现接受无绑定 catch，本切片只做了带绑定形态，所以至少要点名。
+                        fe_diag("selfexpr", "error[E0901]: 无绑定的 `catch { … }`: ", src, *pos, 1,
+                            " —— --cc=self 目前只支持带绑定形态 `expr catch |e| { … }`；无绑定 catch（错误被丢弃）还没有发射器，请先写成 `catch |e| { … }`（即使不用 `e`）");
+                        * err = true;
                         return c;
                     }
                     * pos += 1;
@@ -19253,7 +19258,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     * pos += 5;
                     ce_skip_ws(src, pos);
                     if (ce_peek(src, *pos) != 124) {
-                        *err = true; // 本切片只支持带绑定 `catch |e|`
+                        // **具名化（M3-288）**：这条以前是裸 `*err = true` —— 不带绑定的
+                        // `expr catch { … }` 因此**静默中止**（整个函数只剩兜底诊断）。
+                        // 参考实现接受无绑定 catch，本切片只做了带绑定形态，所以至少要点名。
+                        fe_diag("selfexpr", "error[E0901]: 无绑定的 `catch { … }`: ", src, *pos, 1,
+                            " —— --cc=self 目前只支持带绑定形态 `expr catch |e| { … }`；无绑定 catch（错误被丢弃）还没有发射器，请先写成 `catch |e| { … }`（即使不用 `e`）");
+                        * err = true;
                         return c;
                     }
                     * pos += 1;

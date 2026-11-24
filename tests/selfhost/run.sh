@@ -11736,6 +11736,50 @@ else
     bad "pointer-offset gate: backend missing"
 fi
 
+
+# 131) **未绑定 `catch { … }` 必须具名拒绝**（M3-288）：`expr catch |e| { … }` 支持，
+#      但 `expr catch { … }`（不带绑定）以前**静默中止**（只有兜底诊断）。现在必须给出
+#      具名 E0901 —— 这条探针钉住"拒绝要说话"，而不是钉住"拒绝"本身。
+if [ -x "$TMP/zself" ]; then
+    CB="$TMP/catchbind"
+    rm -rf "$CB"; mkdir -p "$CB"
+    cat > "$CB/a1.z" <<'ZEOF'
+#![unsafe]
+
+module main;
+
+import std.io;
+import std.mem;
+
+fn main() -> i32 {
+    let a = mem.heap_alloc(8208) catch {
+        return 1;
+    };
+    io.print_int(1);
+    io.newline();
+    return 0;
+}
+ZEOF
+    cb_bad=0; cb_msg=""
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$CB/a1.z" -o "$CB/self.bin" >"$CB/self.log" 2>&1; then
+        cb_bad=1; cb_msg="expected a refusal, but the backend built it (unbound catch may now be supported - update this probe and the docs)"
+    else
+        # 必须是**具名**拒绝：出现除两条兜底之外的 E09xx
+        named=$(grep -c 'selfexpr: error\[E09xx' "$CB/self.log" 2>/dev/null || true)
+        real=$(grep -a 'selfexpr: error\[E0901\]' "$CB/self.log" | grep -vc '身体生成中止\|函数体代码生成失败' || true)
+        if [ "${real:-0}" -lt 1 ]; then
+            cb_bad=1; cb_msg="refused silently: only the backstop diagnostics appeared"
+        fi
+    fi
+    if [ "$cb_bad" = "0" ]; then
+        ok "unbound \"catch { ... }\" is refused BY NAME (it used to abort with only the backstop diagnostics)"
+    else
+        bad "unbound catch refusal" "$cb_msg"
+    fi
+else
+    bad "unbound catch gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
