@@ -11464,7 +11464,7 @@ ZEOF
         dp_bad=1; dp_msg="build failed: $(tail -1 "$DP/self.log")"
     fi
     if [ "$dp_bad" = "0" ]; then
-        ok "deref-read precedence: `*p + 1` is (*p)+1, not *(p+1) - matches the reference (this was a silent wrong value)"
+        ok 'deref-read precedence: (*p + 1) is (*p)+1, not *(p+1) - matches the reference (this was a silent wrong value)'
     else
         bad "deref-read precedence" "$dp_msg"
     fi
