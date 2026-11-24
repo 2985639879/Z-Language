@@ -5461,6 +5461,12 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             fi += 1;
         }
         if (tgt == usize_max()) {
+            // **具名化（M3-288 第 113 轮）**：这条以前是**裸 `return 0`** —— 调用回填阶段
+            // 找不到被调方时整个编译只剩兜底诊断（`calc: no output produced`），
+            // driver 还会退到 `compile_struct_exit` 吐出一条**误导性**的 desugar 消息。
+            // 实测自举 stage-2 就因为 `ce_zero_usize` 没进函数表而停在这里。
+            fe_diag("selfexpr", "error[E0901]: 调用回填阶段找不到被调方函数 `", src, to, tl,
+                "` —— 被调方的声明没有登记进函数表（只有顶层 `fn` 进表；本函数内的变量、缺失的声明、或作用域把声明吞掉都会走到这里）。");
             mem.heap_free(code_raw, FE_CODE_BUF);
             return 0;
         }
