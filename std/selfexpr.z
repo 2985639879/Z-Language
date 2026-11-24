@@ -4112,6 +4112,14 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             continue;
         }
         if (not kw_at(src, pos, "fn")) {
+            // **顶层只认 fn / struct / enum / error / const**（`module`、`import`、`pub` 已在
+            // 上面各自处理掉）。走到这里说明遇到了别的顶层声明 —— 典型是顶层 `var`：
+            // `var g: [4]usize;`。参考前端对这种写法报 E0104（顶层声明必须是
+            // fn/struct/class/enum/interface/impl/const），而本后端以前**只置 err**：
+            // 用户看到的只有兜底那句「函数体代码生成失败」，完全不知道是顶层 var 被拒。
+            // 现在点名，并给出可用的替代写法（全局数组用 `const`）。
+            fe_diag("selfexpr", "error[E0901]: 顶层声明 ", src, pos, 8,
+                "：--cc=self 的顶层只接受 `fn` / `struct` / `enum` / `error` / `const`（`module`、`import`、`pub` 已在上文处理）；顶层 `var` / `let` 不是合法顶层声明（参考前端同样报 E0104）——全局变量的写法是 `const NAME: T = <常量表达式>;`（定长数组也可以：`const g: [4]usize = [4]usize{ 1, 2, 3, 4 };`）");
             err = true;
             break;
         }
@@ -7889,6 +7897,84 @@ fn fe_elem_ty_span(src: str, from: usize, to: usize, eo: *mut usize, el: *mut us
     * eo = e2;
     * el = ee - e2;
     return true;
+}
+
+/// 声明标注 `: [N]T` 里的**编译期长度 N**（`var a: [4]usize;` 这类无初始化式的定长数组
+/// 声明专用，M3-288 本轮）。同时交出元素类型 `T` 的源码片段（`eo` / `el`）。
+/// 返回 `usize_max()` = **不是**「`[N]T`、N 是十进制字面量」这种标注：
+///   * 没有冒号 / 冒号后不是 `[`（标量、结构体名、`fn (…)` …）；
+///   * `[]T`（切片）与 `[_]T`（长度待推断）—— 两者都没有编译期长度；
+///   * `]` 缺失、元素类型缺失。
+/// 长度按**饱和**处理（一旦超过 `FE_MAX_SLOTS` 就钉在 `FE_MAX_SLOTS + 1`）：
+/// 既能继续吃掉后面的数字（不做无意义的解析），又不会在超长数字上把 usize 算溢出
+/// —— 调用点据此给"超过帧槽预算"的具名拒绝，而不是悄悄当成"不是数组"。
+/// 元素类型本身（`u8` 字节紧凑 / 结构体 / 标量 / `?T`）由调用点判定，本函数不猜。
+fn fe_annot_arr_n(src: str, from: usize, to: usize, eo: *mut usize, el: *mut usize) -> usize {
+    var p = from;
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    if (p >= to or src[p] != 58) {
+        return usize_max(); // 没有 `:`
+    }
+    p += 1;
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    if (p >= to or src[p] != 91) {
+        return usize_max(); // 不是 `[`（标量 / 结构体名 / fn 类型标注）
+    }
+    p += 1;
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    var n: usize = 0;
+    var got = false;
+    while (p < to and src[p] >= 48 and src[p] <= 57) {
+        n = (n * 10) + ((src[p] - 48) as usize);
+        if (n > FE_MAX_SLOTS) {
+            n = FE_MAX_SLOTS + 1; // 饱和：只表示"超过帧槽预算"，不参与真实分配
+        }
+        got = true;
+        p += 1;
+    }
+    if (not got) {
+        return usize_max(); // `[]T` / `[_]T`：没有编译期长度
+    }
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    if (p >= to or src[p] != 93) {
+        return usize_max(); // `]` 缺失
+    }
+    p += 1;
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    if (p >= to) {
+        return usize_max(); // `[N]` 之后没有元素类型
+    }
+    * eo = p;
+    * el = to - p;
+    // 标注尾部可能夹着注释（`var a: [4]usize // 宽度注记` 换行再 `;`）：`fe_skip_type_annot`
+    // 是逐字节扫到 `;`/`=` 的，**不认注释**，于是注释文本也被算进了元素类型片段。在这里
+    // 遇到 `//` 或 `/*` 就截断（合法类型文本里不可能出现这两个字节序列），再去掉尾部空白
+    // —— 否则那条"元素类型不是单个类型名"的具名拒绝会把这种完全合法的声明误拒（实测踩过）。
+    var kz: usize = 0;
+    while (kz + 1 < *el) {
+        if (src[*eo + kz] == 47 and (src[*eo + kz + 1] == 47 or src[*eo + kz + 1] == 42)) {
+            *el = kz;
+            break;
+        }
+        kz += 1;
+    }
+    while (*el > 0 and fe_is_space_byte(src[*eo + *el - 1])) {
+        *el -= 1;
+    }
+    if (*el == 0) {
+        return usize_max();
+    }
+    return n;
 }
 
 /// 标注文本是不是**函数指针类型** `fn (…) -> …`（M3-288）。
@@ -19285,6 +19371,174 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 }
             }
             * pos = save7;
+        }
+        // **let NAME: [N]T ;（无初始化式的定长数组声明，M3-288 本轮）**
+        //
+        // 参考实现接受这种写法：局部定长数组在栈上被**清零**，此后 `a[i]` 的读与写都从 0
+        // 起步。本后端以前根本没有这条产生式 —— 类型标注被 `fe_skip_type_annot` 吃掉之后，
+        // `;` 落到下面通用赋值路径的 `NAME = …` 判据上失败，于是
+        // `var a: [4]usize;` 什么都不发（实测只剩兜底诊断，参考实现打印 7）。
+        //
+        // 登记形状与**带字面量初始化**的数组（`let xs = [4]usize{…}`）**完全一致**，差别只在
+        // 值的来处（那里逐元素写，这里整体清零）。因此下标读 `a[i]` / 下标写 `a[i] = v` /
+        // `@len(a)` / `for x in a` / `&a[0]` / 按值传参 这些既有路径**一处都不必改**就能用：
+        //   * 槽：标量元素 = N 个连续帧槽（元素 k 落 `FE_CTX_VBASE + k`，见 `fe_arr_slot`）；
+        //     结构体元素 = N × `ST_NF[S]` 个槽（元素 k 的字段 f 落 `VBASE + k*nf + f`）；
+        //     `[N]u8` = `ceil(N/8)` 个槽的**字节紧凑**布局，`VBASE` 指最后一格（= 字节原点）。
+        //   * `FE_CTX_ARR = N`：定长数组标记（下标/遍历/取址路径全靠它认形状）；
+        //   * `FE_CTX_VKIND`：标量元素 → `usize_max()`；结构体元素 → 结构体池下标
+        //     （与 `let ps = [N]S{…}` 同一套：`ps[i].f` 按池里的字段布局取）；
+        //   * `FE_CTX_ETO/ETL`：元素类型片段（`for x in a` 的循环变量宽度靠它）；
+        //   * `FE_CTX_SW = 0`：数组整体**不是**整型标量（不能按某个位宽做溢出检查）。
+        // 编不出的子形状**逐条点名**（绝不落回通用路径的静默失败）：`[]T` / `[_]T` 没有编译期
+        // 长度、长度 0、超过帧槽预算、`?T` 元素（两槽）、`str` 元素（两槽）、枚举元素
+        // （打包字）、复合元素类型（`[4][3]i32` / `[4]*u8`）、以及声明符后面的非 `;` 形态。
+        if (fe_kw_decl(src, *pos) != 0) {
+            let save4z = *pos;
+            * pos += 3;
+            ce_skip_ws(src, pos);
+            let vo4z = *pos;
+            * pos = sx_scan_ident(src, *pos);
+            let vl4z = *pos - vo4z;
+            let ann_o4z = *pos;
+            fe_skip_type_annot(src, pos);
+            let ann_e4z = *pos;
+            var eo4z: usize = 0;
+            var el4z: usize = 0;
+            let n4z = fe_annot_arr_n(src, ann_o4z, ann_e4z, &mut eo4z, &mut el4z);
+            // 标注是不是"数组形态"（冒号之后以 `[` 开头）：用来把 `[]T` / `[_]T` 这些
+            // **认得出是数组、但编不出**的形状点名，而不是让它们掉进通用路径静默失败。
+            var arrish4z = false;
+            var q4z = ann_o4z;
+            while (q4z < ann_e4z and fe_is_space_byte(src[q4z])) {
+                q4z += 1;
+            }
+            if (q4z < ann_e4z and src[q4z] == 58) {
+                q4z += 1;
+                while (q4z < ann_e4z and fe_is_space_byte(src[q4z])) {
+                    q4z += 1;
+                }
+            }
+            if (q4z < ann_e4z and src[q4z] == 91) {
+                arrish4z = true;
+            }
+            // 只认「标注是数组形态、且标注之后**没有 `=`**」这一种：带初始化式的形状
+            // （`= [N]T{…}` / `= 调用返回数组` / `= 切片 …`）一律交回下面的既有分支。
+            if (vl4z > 0 and arrish4z and ce_peek(src, *pos) != 61) {
+                if (ce_peek(src, *pos) != 59) {
+                    fe_diag("selfexpr", "error[E0901]: 定长数组声明 `", src, vo4z, vl4z,
+                        "` 的类型标注之后既不是 `=` 也不是 `;`：--cc=self 的一条声明只允许一个名字（`var a: [N]T;` / `var a: [N]T = …;`），多声明符 `var a: [N]T, b: i32;` 与其它后缀都不支持（参考前端同样按语法错误拒绝）");
+                    * err = true;
+                    return c;
+                }
+                if (n4z == usize_max()) {
+                    fe_diag("selfexpr", "error[E0901]: 无初始化式数组声明 `", src, vo4z, vl4z,
+                        "` 的类型标注里没有**编译期长度**：--cc=self 的帧槽数组按长度分配槽，`[]T`（切片）与 `[_]T`（长度待推断）都没有编译期长度可分配 —— 请写成 `var a: [N]T;`（N 为十进制字面量），或给切片一个初始化式（`var s: []T = <切片值>;`）");
+                    * err = true;
+                    return c;
+                }
+                if (n4z > FE_MAX_SLOTS) {
+                    fe_diag("selfexpr", "error[E0901]: 定长数组声明 `", src, vo4z, vl4z,
+                        "` 的长度超过单函数帧槽预算 FE_MAX_SLOTS（见该常量）：本后端的定长数组是「一元素一格」的帧槽表示，装不进帧就发不出清零；请把数组改小，或改用 `mem.heap_alloc` 的堆缓冲");
+                    * err = true;
+                    return c;
+                }
+                if (n4z == 0) {
+                    fe_diag("selfexpr", "error[E0901]: 定长数组声明 `", src, vo4z, vl4z,
+                        "` 的长度是 0：--cc=self 的定长数组要求 ARR > 0（下标/遍历路径都按它认形状），零长度数组没有可分配的槽；请给一个正长度，或把这段代码直接删掉（循环本来就跑 0 次）");
+                    * err = true;
+                    return c;
+                }
+                // 元素类型：`?T`（两槽）、`str`（两槽）、枚举（打包字）、复合类型都不在一元素一格的
+                // 布局里 → 逐条具名拒绝。
+                if (src[eo4z] == 63) {
+                    // `?`
+                    fe_diag("selfexpr", "error[E0901]: 可空元素数组声明 `", src, vo4z, vl4z,
+                        "`：--cc=self 的 `?T` 是两槽表示（tag + payload），而帧槽数组是「一元素一格」，装不下；请改成 `[N]T` 加一个平行的 `[N]bool` 表示是否有效");
+                    * err = true;
+                    return c;
+                }
+                let u8a4z = el4z == 2 and src[eo4z] == 117 and src[eo4z + 1] == 56; // `u8`
+                var nfe4z: usize = 1; // 每元素占几个槽
+                var vk4z: usize = usize_max(); // 符号形态：标量元素 = usize_max()
+                let esi4z = if (u8a4z) {
+                    usize_max()
+                } else {
+                    fe_ctx_find_struct(ctx, src, eo4z, el4z)
+                };
+                if (esi4z != usize_max()) {
+                    if (*(ctx + FE_CTX_ENUMS + esi4z) != 0) {
+                        fe_diag("selfexpr", "error[E0901]: 枚举元素数组声明 `", src, vo4z, vl4z,
+                            "`：--cc=self 的枚举值是「打包字」（tag + 载荷），数组下标只支持标量元素与结构体元素");
+                        * err = true;
+                        return c;
+                    }
+                    nfe4z = *(ctx + FE_CTX_ST_NF + esi4z);
+                    vk4z = esi4z;
+                    if (nfe4z == 0) {
+                        fe_diag("selfexpr", "error[E0901]: 结构体元素数组声明 `", src, vo4z, vl4z,
+                            "`：元素结构体在池里没有字段（空结构体），`ps[i].f` 没有字段布局可用");
+                        * err = true;
+                        return c;
+                    }
+                } else if (not u8a4z) {
+                    // 元素类型必须**就是一个类型名**：`[4][3]i32` / `[4]*u8` / `[4]&T` 这类复合
+                    // 元素类型没有「一元素一格」的布局，点名拒绝（不猜）。
+                    if (sx_scan_ident(src, eo4z) != eo4z + el4z) {
+                        fe_diag("selfexpr", "error[E0901]: 定长数组声明 `", src, vo4z, vl4z,
+                            "` 的元素类型不是单个类型名：--cc=self 的帧槽数组要求元素是**标量类型名或结构体名**（一格或 ST_NF 格），`[4][3]i32` / `[4]*u8` / `[4]&T` 这类复合元素没有对应布局");
+                        * err = true;
+                        return c;
+                    }
+                    if (el4z == 3 and src[eo4z] == 115 and src[eo4z + 1] == 116 and src[eo4z + 2]
+                        == 114) {
+                        fe_diag("selfexpr", "error[E0901]: `str` 元素数组声明 `", src, vo4z, vl4z,
+                            "`：--cc=self 的 `str` 是两槽值（ptr + len），而帧槽数组是「一元素一格」，装不下；请改用 `[N]usize` 存偏移，或把字符串放进下标平行的第二个数组");
+                        * err = true;
+                        return c;
+                    }
+                }
+                // 槽分配：`[N]u8` 是 `ceil(N/8)` 格（字节紧凑），其余是 N × 每元素槽数
+                let msl4z = if (u8a4z) {
+                    (n4z + 7) / 8
+                } else {
+                    n4z * nfe4z
+                };
+                let base4z = cg_slot_take(ctx, msl4z);
+                if (base4z == usize_max() or fe_sym_full(*ns)) {
+                    *err = true; // cg_slot_take / fe_sym_full 已具名
+                    return c;
+                }
+                // **清零**：参考实现的"无初始化式局部数组"读出 0；帧里的槽是上一个函数/上一次
+                // 调用的残值，不清零就是静默错值。长度在编译期已知 ⇒ 逐槽
+                // `mov qword [rbp-slot], 0`（定宽、无循环、无分支）。
+                var zk4z: usize = 0;
+                while (zk4z < msl4z) {
+                    c = cg_st_imm_q(code, c, base4z + zk4z, 0);
+                    zk4z += 1;
+                }
+                let idx4z = *ns;
+                * (so + idx4z) = vo4z;
+                * (sl + idx4z) = vl4z;
+                * (ctx + FE_CTX_VKIND + idx4z) = vk4z;
+                // `[N]u8` 的 VBASE 指**最后一格**（最低地址 = 字节原点），与数组字面量同一约定
+                * (ctx + FE_CTX_VBASE + idx4z) = if (u8a4z) {
+                    base4z + msl4z - 1
+                } else {
+                    base4z
+                };
+                * (ctx + FE_CTX_ARR + idx4z) = n4z;
+                if (u8a4z) {
+                    *(ctx + FE_CTX_U8SL + idx4z) = 1; // 元素宽度 1 字节（复用 u8 标记）
+                }
+                * (ctx + FE_CTX_ETO + idx4z) = eo4z;
+                * (ctx + FE_CTX_ETL + idx4z) = el4z;
+                * (ctx + FE_CTX_SW + idx4z) = 0; // 数组整体不是整型标量
+                * ns += 1;
+                * pos += 1; // `;`
+                continue;
+            }
+            * pos = save4z;
         }
         // let NAME = [N]T{ e0, e1, ... } ;  （数组字面量）
         //
