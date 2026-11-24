@@ -5705,3 +5705,26 @@ A 是把分歧"编码进 ABI"，B 是**消除分歧**。B 做完后：`argcast.d
   `codegen_c.zig:2192` 的 `staticRange` 在 i64 乘法上**自己 panic**。
 - **门禁**：**218 passed, 0 failed**（`ccself_diff` identical 90 / differs 0 / refused-unnamed 0；
   `zig build test` 170 全过）。
+
+## 附 427：M3-288（2026-11-24）— **回退 c0ec2a4**（性能补丁引入自举误编译）
+
+- **实测对照**（同一台机、同一份 `selfhost/calc.z`）：
+  | 后端 | 引导二进制 | stage-2 编 `calc.z` |
+  |---|---|---|
+  | `1abd0a9`（补丁前） | 构建 ✓ | **rc=2，具名拒绝**（`src[i]` 非数组下标） |
+  | `c0ec2a4`（性能补丁） | 构建 ✓（1.46 MB，编 `min1.z` 也正常） | **rc=139 段错误** |
+- **判定**：性能补丁把"具名拒绝"变成"段错误" ⇒ 它对 `std/selfexpr.z` 里某个函数**误编译**，
+  产出的引导二进制因此崩溃。**段错误比具名拒绝糟得多**，按项目铁律（宁可不报，不可误报）
+  **回退**：`std/selfexpr.z` 恢复为 `1abd0a9` 的版本。
+- **门禁为什么没抓到**：块 126 只用 stage-2 编一个 10 行常量程序，不覆盖"stage-2 编 `calc.z`"。
+  **需要新增一条探针**：stage-2 编 `calc.z` 的结果**必须是 rc=0 或 rc=2（具名拒绝）**，
+  **绝不能是 139/134**（崩溃）。这条探针不要求"能编完"（那是最后一公里），只要求"不崩"。
+- **给 regpromo2 的复现**：
+  ```
+  ./z build selfhost/calc.z -o /tmp/zc.bin      # 你们的补丁
+  /tmp/zc.bin /tmp/boot.bin @selfhost/calc.z    # → boot.bin（看起来正常，能编小程序）
+  /tmp/boot.bin /tmp/out.bin @selfhost/calc.z   # → rc=139（补丁前是 rc=2 具名拒绝）
+  ```
+- **再次踩到的磁盘假象（第三次）**：`/tmp` 满盘会让后端**写不出产物**（表现为"全部失败"）
+  或产出**截断的引导二进制**（启动即退、rc=0、什么都不做）。已把 `df -h /tmp` 列为每次测量的
+  第一步；本次清理后 `/tmp` 从 100% → 20%。

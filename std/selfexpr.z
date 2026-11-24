@@ -13929,7 +13929,7 @@ fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
 }
 
 // ---------------------------------------------------------------------------
-// **循环内的"变量进寄存器"（loop-local register promotion，M3-288 起；M3-289 扩宽）**
+// **循环内的"变量进寄存器"（第一个小步：loop-local register promotion）**
 //
 // 本后端**没有寄存器分配**：每个局部变量住在帧槽里，一次读是 `mov rax,[rbp-8k]`、
 // 一次写是 `mov [rbp-8k],rax`，一次二元运算还要 push/pop 往返一趟。于是
@@ -13938,21 +13938,9 @@ fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
 // 实现（C → clang，有寄存器分配）慢 5.5 倍的全部原因。
 //
 // 这一格只做**最有价值、也最容易审**的一段：一条 `while` 循环，如果它的条件与循环体
-// 只碰少数几个整数标量局部变量、每个变量只被最简单的赋值语句读写，就把它们在
+// 只碰少数几个 64 位标量局部变量、每个变量只被最简单的赋值语句读写，就把它们在
 // **循环的整个生命周期里**放进 callee-saved 寄存器（rbx/r12/r13/r14/r15），
 // 只在进/出循环时各读写帧槽一次。
-//
-// **M3-289 把宽度从"只放 i64"扩到四类**（i64/isize、i32、u32、u64/usize），
-// 并允许条件的一侧是**循环不变量标量**（例如 `while (i < n)` 的 n，进循环前读一次）。
-// 三类判据必须同源、不能错配 —— 错配就是静默错值：
-//   宽度类别 | 写回范围检查        | 比较       | `+ -` 溢出 | `*` 溢出 | `/ %`
-//   ---------|---------------------|------------|-----------|----------|--------
-//   i64      | 无                  | 有符号 jl… | jo        | imul+jo  | 魔数/sar
-//   i32      | 有（32 位符号扩展） | 有符号 jl… | jo+检查   | imul+检查| 魔数/sar
-//   u32      | 有（高 32 位为 0）  | 有符号 jl… | jo+检查   | imul+检查| 魔数/sar
-//   u64/usize| 无                  | 无符号 jb… | jc        | mul+jc   | div
-// u32 之所以能用有符号比较：u32 的槽里恒是 [0, 2^32) 的零扩展 64 位值，而 2^32-1 < 2^63，
-// 所以 64 位有符号比较与 32 位无符号比较逐例同解。
 //
 // 安全论证（改这里之前请先读完；任何一条不成立都必须"整段放弃"，不许半对）：
 //  1. **帧槽仍是唯一权威**：进循环 `mov reg,[slot]`，出循环 `mov [slot],reg`。循环之外
@@ -13966,33 +13954,21 @@ fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
 //  3. **先验证、后发射**：`rx_try_while` 第一段是**纯解析**（只读 src 与符号表，
 //     不改 pos、不改 ctx、不发一个字节）；解析全部通过后先算好预算（码长、溢出检查
 //     站点数），第二段才发码 —— 因此不存在"发了一半才发现不支持"，也就不需要回滚。
-//  4. **语义与既有实现逐条对齐**：所有检查站点都走同一张 FE_CTX_OVF_SITES 表与同一个
-//     陷阱体（`z panic: integer overflow` + 退出码 134，与参考一致）；判据按宽度类别分派
-//     （`jo` / `jc` / `mul+jc` / 按声明宽度范围检查），见 rx_ovf_j / rx_mul_chk /
-//     rx_wchk_reg 三处；`/ %` 只接 1..2^31-1 的正十进制字面量除数（复用 cg_div_const
-//     的强度削减，u64 另走无符号 div）；`NAME = <expr>` 的求值顺序与 fe_expr 一致。
-//     **一处刻意的、更好的差异**（如实记录）：既有**复合赋值**路径（`x += 1`）根本不发
-//     溢出检查（溢出时静默绕回，参考实现是 panic），本路径按参考语义陷阱 —— 见 rx_stmt。
-//  5. **窄值永远是规范值**（M3-289 的核心不变量）：i32/u32 的**每一次**写回都按声明宽度
-//     判越界（陷阱或通过，没有第三条路），所以槽与寄存器里永远只有符号扩展过的 i32 /
-//     零扩展过的 u32。于是：读的时候**不需要**再做任何符号/零扩展；64 位运算的结果与
-//     参考的 32 位车道运算逐位一致；`(a*b) - (a*b)` 这种"中间越界、结果不越界"的形态
-//     也在中间点就陷阱（与既有 cg_mid_wcheck 同一判据、同一迭代）。
-//  6. **宽度类别只由声明宽度决定**（FE_CTX_SW）：129→i64/isize、65→i32、64→u32、
-//     128→u64/usize；其余（SW == 0 的"无标注/非整型"、i8/i16/u8/u16、切片/指针/结构体）
-//     一律**不接** —— 无标注的可能是 bool/浮点/错误码，当整数做算术就是静默错值。
-//     同一个表达式里混宽度时：一侧是字面量 → 跟随对端（peer 规则，同 fe_operand_wcode）；
-//     两侧都窄且不同 → 不发宽度检查（同既有 mwc == 0）；有一侧是 u64 → 按 u64 判。
-//     （参考实现本身禁止不同数值类型的混合运算，E0202，所以后者是纯防御。）
+//  4. **语义与既有实现逐条对齐**：`+ - *` 仍发 `jo`（走同一张 FE_CTX_OVF_SITES 表与
+//     同一个陷阱体，退出码 134 与参考一致）；`/ %` 只接 1..2^31-1 的正十进制字面量
+//     除数（复用 cg_div_const，与既有强度削减同一条路径）；`NAME = <expr>` 的求值顺序
+//     与 fe_expr 一致。**一处刻意的、更好的差异**（如实记录）：既有复合赋值路径
+//     **不做**溢出检查（`x += 1` 溢出时静默绕回，参考实现是 panic），本路径按参考语义
+//     发 `jo` —— 见 rx_stmt。
+//  5. **类型只放行 i64**（宽度码 129）：窄类型（i8/i16/i32/u8/u16/u32）在既有实现里另有
+//     一套"按声明宽度判越界"的检查点，这里不复刻那套逻辑；u64/usize 的无符号比较与
+//     乘法检查也不是一套 —— 一律落到通用路径，宁可慢也不猜。
 //
-// 边界（如实）：只处理 `while`（`for` 不动）；条件只支持"叶子 关系符 叶子"，
-// 叶子 = 整数字面量或**本函数的整数单槽标量**（所以 `@len(xs)` 这种调用形态仍不接）；
-// 每个循环最多 5 个变量常驻寄存器（提升变量 + 循环不变量共用这 5 个）、16 条语句、
-// 24 个表达式节点。
+// 边界（如实）：只处理 `while`（`for` 不动）；条件只支持"叶子 关系符 叶子"；
+// 每个循环最多 5 个提升变量、16 条语句、24 个表达式节点。
 // ---------------------------------------------------------------------------
 
-/// 本优化最多常驻寄存器的变量数（= 可用的 callee-saved 寄存器个数）：
-/// 既包括被循环体写过的"提升变量"，也包括条件里那个只读的"循环不变量"。
+/// 本优化最多提升的变量数（= 可用的 callee-saved 寄存器个数）。
 const RX_MAX_VARS: usize = 5;
 /// 单个循环里最多解析的表达式节点数 / 语句条数（超出即放弃优化）。
 const RX_MAX_NODES: usize = 24;
@@ -14009,50 +13985,21 @@ const RX_W: usize = 120; // 变量节点的帧槽号
 const RX_ST: usize = 144; // 语句的目标变量下标
 const RX_SO: usize = 160; // 语句的运算符（0 = `=`，否则是 `+ - * / %` 的字节）
 const RX_SE: usize = 176; // 语句的右值表达式节点
-const RX_VS: usize = 192; // 常驻变量的帧槽号（[0, RX_VC) 是提升变量，其余是循环不变量）
+const RX_VS: usize = 192; // 提升变量的帧槽号
 const RX_VR: usize = 197; // 提升变量的寄存器号
 const RX_VM: usize = 202; // 提升变量的符号下标
 const RX_N: usize = 207; // 已用节点数
 const RX_SN: usize = 208; // 已用语句数
-const RX_VC: usize = 209; // 提升变量个数（**被循环体写过**的那些）
+const RX_VC: usize = 209; // 提升变量个数
 const RX_CL: usize = 210; // 条件的左叶子节点
 const RX_CR: usize = 211; // 条件的右叶子节点
 const RX_COP: usize = 212; // 条件的关系符（0 `<` 1 `<=` 2 `>` 3 `>=` 4 `==` 5 `!=`）
-// ---- M3-289 追加（刻意放在 213..：256 格的 arena 还有空位，不动既有编号）----
-const RX_WC: usize = 213; // [24] 每个表达式节点的**宽度类别**（RXW_*；字面量 = RXW_NONE）
-const RX_VW: usize = 237; // [5]  每个寄存器变量的宽度类别
-const RX_NV: usize = 242; // 常驻寄存器的变量**总数**（提升变量 + 循环不变量）
-const RX_CUW: usize = 243; // 循环条件是否按**无符号**比较（1 = 是）
 
 /// 表达式节点类型。
 const RXK_LIT: usize = 1; // 整数字面量
 const RXK_VAR: usize = 2; // 本函数标量变量
 const RXK_BIN: usize = 3; // 二元（+ - * / %）
 const RXK_NEG: usize = 4; // 一元负号
-
-// ---- 宽度类别（M3-289：把提升从"只放 i64"扩到 i32/u32/u64/usize）----
-//
-// 后端**没有类型推导**，也没有寄存器分配；这里只用**声明宽度码**（FE_CTX_SW）做分类，
-// 类别决定三件事：① 写回时要不要按宽度做范围检查；② 比较用有符号还是无符号 `jcc`；
-// ③ `+ - *` 的溢出现象是 `jo`（有符号 OF）还是 `jc`（进位/借位）。三件事必须**同一类**
-// 同源，任何一处错配都会变成静默错值（例如 u64 用 `jo` 判溢出 → 假陷阱；
-// u64 用 `jl` 比较 → 真静默错值）。
-//
-// 类别码（0 = 不参与提升）。刻意**不**包含 i8/i16/u8/u16：那几种宽度在既有实现里
-// 还有一套"车道宽度/字节数组紧凑存储"的差异（`[N]u8` 是字节紧凑的），本优化不复刻。
-const RXW_NONE: usize = 0;
-/// `i64` / `isize`：有符号 64 位，写回无范围检查，比较 `jl/jle/jg/jge`，溢出 `jo`。
-const RXW_I64: usize = 1;
-/// `i32`：有符号 32 位，**每次写回按 32 位符号扩展**判越界（越界 → 陷阱），比较有符号。
-const RXW_I32: usize = 2;
-/// `u32`：无符号 32 位，**每次写回按高 32 位为 0**判越界（越界 → 陷阱），比较有符号。
-///
-/// 为什么 u32 可以用**有符号**比较：u32 的槽里恒是 [0, 2^32) 的零扩展 64 位值，
-/// 而 2^32-1 < 2^63，所以在 64 位下"有符号比较"与"32 位无符号比较"逐例同解。
-const RXW_U32: usize = 3;
-/// `u64` / `usize`：无符号 64 位，写回无范围检查（整字即全范围），
-/// 比较必须 `jb/jbe/ja/jae`，`+ -` 溢出看**进位**（`jc`），`*` 溢出看 `mul` 的高半。
-const RXW_U64: usize = 4;
 
 /// IR 表的**单变量偏移**读写。
 ///
@@ -14133,14 +14080,8 @@ fn rx_rax_from(code: *mut u8, c: usize, reg: usize) -> usize {
 }
 
 /// `mov reg,rax`
-///
-/// **REX 位是 B 不是 R**（M3-289 修正）：`89 /r` 的 r/m 字段是**目标**，reg 字段是源（rax）。
-/// 目标寄存器号 ≥ 8（r12..r15）时扩展位必须置在 **REX.B**；这里原来写的是 REX.R，
-/// 于是 `mov r12,rax` 被编成 `mov rsp,r8` —— 只要循环里出现一条 `x = <表达式>` 且 x 落在
-/// 第二个及以后的提升变量上就会踩坏栈指针（旧判据只放 i64、语料一次都没触发，
-/// 所以一直没被抓到）。与 `rx_rax_from`（`mov rax,reg`，源在 reg 字段 → REX.R）互为镜像。
 fn rx_into_reg(code: *mut u8, c: usize, reg: usize) -> usize {
-    *(code + c) = rx_rex(reg, 1);
+    *(code + c) = rx_rex(reg, 4);
     * (code + (c + 1)) = 0x89;
     * (code + (c + 2)) = (0xc0 | (reg & 7)) as u8;
     return c + 3;
@@ -14364,189 +14305,6 @@ fn rx_cmp_mem_reg(code: *mut u8, c: usize, slot: usize, reg: usize) -> usize {
     return c + 7;
 }
 
-// ---- M3-289：按宽度类别的范围检查 / 无符号乘法 / 无符号除常数 ----
-
-/// `mov rcx,reg`（源在 reg 字段 → 扩展位是 REX.R）。
-fn rx_rcx_from(code: *mut u8, c: usize, reg: usize) -> usize {
-    *(code + c) = rx_rex(reg, 4);
-    * (code + (c + 1)) = 0x89;
-    * (code + (c + 2)) = (0xc0| ((reg & 7) * 8) |1) as u8;
-    return c + 3;
-}
-
-/// `cmp rcx,reg`（reg 在 reg 字段）。
-fn rx_cmp_rcx_reg(code: *mut u8, c: usize, reg: usize) -> usize {
-    *(code + c) = rx_rex(reg, 4);
-    * (code + (c + 1)) = 0x39;
-    * (code + (c + 2)) = (0xc0| ((reg & 7) * 8) |1) as u8;
-    return c + 3;
-}
-
-/// `shl/shr/sar rcx,32`（`ext`：0xe1 = shl、0xe9 = shr、0xf9 = sar）。
-fn rx_rcx_sh32(code: *mut u8, c: usize, ext: u8) -> usize {
-    *(code + c) = 0x48;
-    * (code + (c + 1)) = 0xc1;
-    * (code + (c + 2)) = ext;
-    * (code + (c + 3)) = 0x20;
-    return c + 4;
-}
-
-/// **按声明宽度的范围检查**（存点 / 中间点都走它）。只对 i32 / u32 有动作。
-///
-/// 语义 = 参考实现的 checked 算术：`i32` 乘法溢出、`u32` 加法越界都是
-/// `z panic: integer overflow` + 退出码 134。本后端的值一律 64 位，所以判据是
-/// "这个值装得回声明宽度吗"：
-///   * i32：`mov rcx,reg; shl rcx,32; sar rcx,32; cmp rcx,reg; jne 陷阱`
-///     （截断到 32 位再符号扩展 == 原值 ⇔ 落进 i32 的符号扩展表示）；
-///   * u32：`mov rcx,reg; shr rcx,32; jne 陷阱`（高 32 位必须为 0）。
-/// 只用 rcx 当暂存，**不碰 reg**（值仍留在原处继续用）。既有的 cg_wcheck_signed 用
-/// `add rax,bias` 当判据，第一版把它自己的值改坏了 —— 这里刻意不复制那种写法。
-///
-/// **这一步同时是窄类型正确性的不变量**：每次写回都通过检查，就保证了槽/寄存器里的
-/// 窄值永远是**规范化**的（i32 是符号扩展、u32 是零扩展），因此后续读它时不需要再做
-/// 任何符号/零扩展，64 位运算的结果也与参考的 32 位车道运算逐位一致。
-fn rx_wchk_reg(code: *mut u8, c0: usize, reg: usize, cls: usize, ctx: *mut usize, err: *mut bool) -> usize {
-    if (cls != RXW_I32 and cls != RXW_U32) {
-        return c0;
-    }
-    var c = c0;
-    c = rx_rcx_from(code, c, reg);
-    if (cls == RXW_I32) {
-        c = rx_rcx_sh32(code, c, 0xe1); // shl rcx,32
-        c = rx_rcx_sh32(code, c, 0xf9); // sar rcx,32
-        c = rx_cmp_rcx_reg(code, c, reg); // cmp rcx,reg
-    } else {
-        c = rx_rcx_sh32(code, c, 0xe9); // shr rcx,32
-    }
-    return cg_ovf_site(code, c, ctx, 0x85, err); // jne → 陷阱（装不下）
-}
-
-/// `+ -` 之后的溢出检查。类别 RXW_U64 → `jc`（进位/借位才是溢出），其余 → `jo`。
-/// 窄类型在 64 位下永远不置 OF（操作数都 ≤ 32 位、结果 ≤ 33 位），真正的窄型越界由
-/// 紧随其后的 rx_wchk_reg 抓 —— 两处都发（与 fe_add 一致），只是分工不同。
-fn rx_ovf_j(code: *mut u8, c0: usize, cls: usize, ctx: *mut usize, err: *mut bool) -> usize {
-    return cg_ovf_jno(code, c0, ctx, cls == RXW_U64, err);
-}
-
-/// 乘法之后的检查，**三种乘法三套判据**（与 fe_mul 的分派逐条对齐）：
-///   * 窄类型（i32/u32）：`imul` 的 OF 对 32 位操作数没有意义（64 位下永不置位），判据只能
-///     是**按声明宽度判越界** → 发范围检查、**不发** `jo`；
-///   * RXW_U64：调用方刚发过 `mul`（无符号 64×64）→ 这里发 `jc`（高半非 0）；
-///   * 其余（i64 / 判不出类别）：`jo`（有符号 OF）。
-/// `reg` 是**乘积所在**的寄存器（表达式通道约定在 rax = 0；`x *= e` 这类累积形态在目标
-/// 寄存器里）—— 窄类型的范围检查必须查那个寄存器，查错寄存器就是漏检（M3-289 实测：
-/// `x = x * 2` 里的检查查了 rax（= 字面量 2），于是 i32 乘法溢出**静默通过**）。
-fn rx_mul_chk(code: *mut u8, c0: usize, reg: usize, cls: usize, ctx: *mut usize, err: *mut bool) -> usize {
-    if (cls == RXW_I32 or cls == RXW_U32) {
-        return rx_wchk_reg(code, c0, reg, cls, ctx, err);
-    }
-    return cg_ovf_jno(code, c0, ctx, cls == RXW_U64, err);
-}
-
-/// `mul r/m64`：rdx:rax = rax × r/m，高半非 0 时 CF=OF=1。**无符号**乘法专用：
-/// `imul` 的 OF 是"有符号装不下"，对 u64 会**漏判** —— `(3<<62) * 2` 的有符号结果是
-/// -2^63（装得下，OF=0），而无符号真值是 2^64（必须陷阱）。
-fn rx_mul_reg(code: *mut u8, c: usize, reg: usize) -> usize {
-    *(code + c) = rx_rex(reg, 1); // r/m 字段 → REX.B
-    * (code + (c + 1)) = 0xf7;
-    * (code + (c + 2)) = (0xe0| (reg & 7)) as u8; // /4 = mul
-    return c + 3;
-}
-
-/// `reg = reg * rax`（无符号 64 位，rax 里是另一个操作数）。
-fn rx_umul_reg_rax(code: *mut u8, c0: usize, reg: usize, ctx: *mut usize, err: *mut bool) -> usize {
-    var c = c0;
-    c = rx_rcx_from(code, c, 0); // mov rcx,rax
-    c = rx_rax_from(code, c, reg); // mov rax,reg
-    c = rx_mul_reg(code, c, 1); // mul rcx
-    c = cg_ovf_jno(code, c, ctx, true, err); // jc → 陷阱（高半非 0）
-    if (*err) {
-        return c;
-    }
-    return rx_into_reg(code, c, reg); // mov reg,rax
-}
-
-/// `reg = reg * <字面量>`（无符号 64 位）。
-fn rx_umul_reg_imm(code: *mut u8, c0: usize, reg: usize, v: i64, ctx: *mut usize, err: *mut bool) -> usize {
-    var c = c0;
-    c = rx_rax_from(code, c, reg); // mov rax,reg
-    c = rx_reg_imm_mov(code, c, 1, v); // mov rcx,imm
-    c = rx_mul_reg(code, c, 1); // mul rcx
-    c = cg_ovf_jno(code, c, ctx, true, err);
-    if (*err) {
-        return c;
-    }
-    return rx_into_reg(code, c, reg);
-}
-
-/// 无符号整数常量除法：`rax = rax / d`（`is_mod` = false）或 `rax = rax % d`。
-/// 只给 RXW_U64（u64/usize）用 —— i64/i32/u32 的槽里恒是**非负或符号扩展**的值，
-/// 走 cg_div_const 的乘魔数就对得上。`d` 在验证期已确认是 1..2^31-1 的十进制字面量。
-///
-/// **为什么要分三段**（M3-289 第二轮：这里踩了"修一个、赔一个"的坑，如实记录）：
-///   * `d == 1`：`/` 是恒等、`%` 恒为 0，一条指令都不发；
-///   * `d == 2^k`：`x >> k` / `x & (d-1)` —— **对全 64 位无符号范围精确**，最便宜；
-///   * 其余：**先判 n < 2^63**。非负值的"有符号除法"与"无符号除法"逐例同解，所以快路径
-///     直接复用已经验证过的 `cg_div_const`（乘魔数 + 移位，~11 条无分支指令）；
-///     只有 n ≥ 2^63（usize 的高半区，真实循环里极少）才落到 `div`（30+ 拍、不可流水）。
-/// 第一版图省事，一律发 `xor edx,edx; div rcx` —— 语义对，但在 `s += (i*3) % 7`
-/// 这类**素数除数**的循环上从 74 ms 掉到 166 ms（硬件 div 的延迟是魔数乘法的 3 倍），
-/// 属于"拿一个基准换另一个基准"，不合格。判据必须又快又全。
-fn rx_udiv_const(code: *mut u8, c0: usize, d: usize, is_mod: bool, err: *mut bool) -> usize {
-    var c = c0;
-    if (d == 1) {
-        if (not is_mod) {
-            return c;
-        }
-        return cg_b3(code, c, 0x31, 0xc0, 0x90); // xor eax,eax（与 cg_div_const 同一形态）
-    }
-    if ((d & (d - 1)) == 0) {
-        // 2 的幂：无符号语义下精确（`/` 就是逻辑右移、`%` 就是取低位）
-        var k: usize = 0;
-        var t = d >> 1;
-        while (t != 0) {
-            k += 1;
-            t = t >> 1;
-        }
-        if (not is_mod) {
-            return cg_b4(code, c, 0x48, 0xc1, 0xe8, k as u8); // shr rax,k
-        }
-        return cg_and_imm(code, c, 0, d - 1); // and rax,d-1
-    }
-    // 一般除数：先判符号位（n < 2^63 → 快路径），高半区才用硬件 div。
-    * (code + c) = 0x48; // test rax,rax
-    * (code + (c + 1)) = 0x85;
-    * (code + (c + 2)) = 0xc0;
-    c += 3;
-    * (code + c) = 0x0f; // js rel32 → 慢路径（n ≥ 2^63）
-    * (code + (c + 1)) = 0x88;
-    put32le(code, c + 2, 0);
-    let jslow = c + 2;
-    c += 6;
-    c = cg_div_const(code, c, d, is_mod, err); // 快路径：有符号魔数（n ≥ 0 时与无符号同解）
-    if (*err) {
-        return c;
-    }
-    * (code + c) = 0xe9; // jmp rel32 → 汇合点
-    put32le(code, c + 1, 0);
-    let jdone = c + 1;
-    c += 5;
-    let slow = c;
-    c = rx_reg_imm_mov(code, c, 1, d as i64); // mov rcx,d
-    c = cg_b3(code, c, 0x31, 0xd2, 0x90); // xor edx,edx（零扩展被除数）
-    * (code + c) = 0x48; // div rcx（无符号；商在 rax、余数在 rdx）
-    * (code + (c + 1)) = 0xf7;
-    * (code + (c + 2)) = 0xf1;
-    c += 3;
-    if (is_mod) {
-        c = cg_b3(code, c, 0x48, 0x89, 0xd0); // mov rax,rdx（余数）
-    }
-    let done = c;
-    put32le(code, jslow, ((slow as i64) - ((jslow + 4) as i64)) as u32);
-    put32le(code, jdone, ((done as i64) - ((jdone + 4) as i64)) as u32);
-    return c;
-}
-
 /// 关系符交换（`a < b` ⇔ `b > a`）：左操作数是字面量时要把比较反过来。
 fn rx_swap_cop(cop: usize) -> usize {
     if (cop == 0) {
@@ -14606,131 +14364,6 @@ fn rx_neg_jcc(cop: usize) -> u8 {
     return 0x84;
 }
 
-/// **无符号**关系符的跳转码（底部条件成立 → 跳回循环体）：
-/// `<`→jb、`<=`→jbe、`>`→ja、`>=`→jae、`==`→je、`!=`→jne。
-/// u64/usize 的值可能 ≥ 2^63，用有符号 jl/jg 会把它们当负数（真静默错值）。
-fn rx_jcc_true_u(cop: usize) -> u8 {
-    if (cop == 0) {
-        return 0x82;
-    }
-    if (cop == 1) {
-        return 0x86;
-    }
-    if (cop == 2) {
-        return 0x87;
-    }
-    if (cop == 3) {
-        return 0x83;
-    }
-    if (cop == 4) {
-        return 0x84;
-    }
-    return 0x85;
-}
-
-/// **无符号**关系符的取反跳转（不成立 → 跳出循环）：
-/// `<`→jae、`<=`→ja、`>`→jbe、`>=`→jb、`==`→jne、`!=`→je。
-fn rx_neg_jcc_u(cop: usize) -> u8 {
-    if (cop == 0) {
-        return 0x83;
-    }
-    if (cop == 1) {
-        return 0x87;
-    }
-    if (cop == 2) {
-        return 0x86;
-    }
-    if (cop == 3) {
-        return 0x82;
-    }
-    if (cop == 4) {
-        return 0x85;
-    }
-    return 0x84;
-}
-
-/// 循环条件"成立 → 回边"的跳转码，按条件的符号性二选一。
-fn rx_cond_back_jcc(cop: usize, uns: usize) -> u8 {
-    if (uns != 0) {
-        return rx_jcc_true_u(cop);
-    }
-    return rx_jcc_true(cop);
-}
-
-/// 循环条件"不成立 → 出口"的跳转码，按条件的符号性二选一。
-fn rx_cond_exit_jcc(cop: usize, uns: usize) -> u8 {
-    if (uns != 0) {
-        return rx_neg_jcc_u(cop);
-    }
-    return rx_neg_jcc(cop);
-}
-
-/// 表达式节点的**宽度类别**（M3-289）。全部判据都用"类型/声明"本身，不做值域推测：
-///   * 本函数符号（VKIND == usize_max() = 单槽标量）、不是数组、没有元素类型；
-///   * 声明宽度码 SW：129 → i64/isize、65 → i32、64 → u32、128 → u64/usize；
-///   * SW == 129 但带 U64W 标记（值为 u64 语义）→ 不接（自相矛盾的组合，保守放弃）；
-///   * 其它（SW == 0 的"无标注/非整型"、i8/i16/u8/u16、切片、指针、结构体…）→ RXW_NONE。
-///
-/// 为什么 SW == 0 一律不接：无标注的符号可能是 bool、浮点、错误码……本后端对它们
-/// 没有宽度表；把它们当 64 位整数做算术会产出**静默错值**（这是本优化唯一不能容忍的失败形态）。
-fn rx_wclass(ctx: *mut usize, sym: usize) -> usize {
-    if (sym == usize_max()) {
-        return RXW_NONE;
-    }
-    if (*(ctx + FE_CTX_VKIND + sym) != usize_max() or *(ctx + FE_CTX_ARR + sym) != 0 or *(ctx +
-        FE_CTX_ELEM + sym) != 0) {
-        return RXW_NONE;
-    }
-    let sw = *(ctx + FE_CTX_SW + sym);
-    if (sw == 129) {
-        if (*(ctx + FE_CTX_U64W + sym) != 0) {
-            return RXW_NONE;
-        }
-        return RXW_I64;
-    }
-    if (sw == 65) {
-        return RXW_I32;
-    }
-    if (sw == 64) {
-        return RXW_U32;
-    }
-    if (sw == 128) {
-        return RXW_U64;
-    }
-    return RXW_NONE;
-}
-
-/// 一个二元节点的**运算宽度类别**（= 既有实现里 `mwc` / `awide` 那一套判据的等价物）：
-///   * 两侧都是字面量 → 0（不检查；参考里那是编译期常量算术）；
-///   * 一侧是字面量 → 跟随对端（peer resolution，与 fe_operand_wcode 的规则一致）；
-///   * 两侧同宽 → 该类；
-///   * 两侧不同宽但有一侧是 u64/usize → RXW_U64（既有实现的 `awide`：任一操作数是无符号
-///     64 位形态就用进位判溢出、按无符号比较）；
-///   * 其余混宽 → 0（**判不出来就不检查**：与既有实现 mwc == 0 的行为一致，
-///     绝不会因为"多检查一次"而在参考不陷阱的地方假陷阱）。
-fn rx_bin_class(st: *mut usize, l: usize, r: usize) -> usize {
-    let lk = rx_rd(st, RX_K + l);
-    let rk = rx_rd(st, RX_K + r);
-    if (lk == RXK_LIT and rk == RXK_LIT) {
-        return RXW_NONE;
-    }
-    let lc = rx_rd(st, RX_WC + l);
-    let rc = rx_rd(st, RX_WC + r);
-    if (lk == RXK_LIT) {
-        return rc;
-    }
-    if (rk == RXK_LIT) {
-        return lc;
-    }
-    if (lc == rc) {
-        return lc;
-    }
-    if (lc == RXW_U64 or rc == RXW_U64) {
-        return RXW_U64;
-    }
-    return RXW_NONE;
-}
-
 /// 十进制整数（不含符号与后缀）→ `*val`；返回新位置。失败时 `*ok = false`。
 fn rx_digits(src: str, p0: usize, val: *mut i64, ok: *mut bool) -> usize {
     var p = p0;
@@ -14775,15 +14408,10 @@ fn rx_new(st: *mut usize, kind: usize, aux: usize, lit: i64, w: usize, l: usize,
     return n;
 }
 
-/// 变量 `sym` 若在本循环被提升（或作为循环不变量常驻了某个寄存器），返回它的寄存器号；
-/// 否则 usize_max()（= 仍走帧槽）。
-///
-/// 查的是 RX_NV（**总数**）而不是 RX_VC（提升个数）：M3-289 起，循环条件里那个
-/// "循环不变量"也可以占一个空闲的 callee-saved 寄存器（见 rx_hoist_inv），
-/// 它和提升变量共用同一套 RX_VM/RX_VR 表，只是出循环时**不**写回帧槽。
+/// 变量 `sym` 若在本循环被提升，返回它的寄存器号；否则 usize_max()（= 仍走帧槽）。
 fn rx_var_reg_num(st: *mut usize, sym: usize) -> usize {
     var i: usize = 0;
-    let vn = rx_rd(st, RX_NV);
+    let vn = rx_rd(st, RX_VC);
     while (i < vn) {
         if (rx_rd(st, RX_VM + i) == sym) {
             return rx_rd(st, RX_VR + i);
@@ -14919,7 +14547,7 @@ fn rx_escapes(src: str, o: usize, l: usize) -> bool {
 
 /// 把一个"被写"的变量登记进提升表（已登记返回原下标）。不满足条件返回 usize_max()。
 /// 放行条件（全部成立才提升）：本函数的符号 / 单槽标量（VKIND = usize_max()）/
-/// 不是数组（ARR = 0）/ 宽度类别可分类（rx_wclass：i64、i32、u32、u64/usize）/
+/// 不是数组（ARR = 0）/ 声明宽度就是 i64（SW = 129）/ 不是 u64 宽值（U64W = 0）/
 /// 没有地址逃逸（rx_escapes）/ 提升表没满（≤ RX_MAX_VARS）。
 fn rx_promote(st: *mut usize, sym: usize, src: str, o: usize, l: usize, ctx: *mut usize, so: *mut usize,
     sl: *mut usize, ns: usize) -> usize {
@@ -14937,8 +14565,9 @@ fn rx_promote(st: *mut usize, sym: usize, src: str, o: usize, l: usize, ctx: *mu
     if (vn >= RX_MAX_VARS) {
         return usize_max();
     }
-    let cls = rx_wclass(ctx, sym);
-    if (cls == RXW_NONE) {
+    if (*(ctx + FE_CTX_VKIND + sym) != usize_max() or *(ctx + FE_CTX_ARR + sym) != 0 or *(ctx +
+        FE_CTX_SW + sym) != 129 or *(ctx + FE_CTX_U64W + sym) != 0 or *(ctx + FE_CTX_ELEM + sym) !=
+        0) {
         return usize_max();
     }
     if (rx_escapes(src, o, l)) {
@@ -14947,7 +14576,6 @@ fn rx_promote(st: *mut usize, sym: usize, src: str, o: usize, l: usize, ctx: *mu
     rx_wr(st, RX_VM + vn, sym);
     rx_wr(st, RX_VS + vn, *(ctx + FE_CTX_VBASE + sym));
     rx_wr(st, RX_VR + vn, rx_regnum(vn));
-    rx_wr(st, RX_VW + vn, cls);
     rx_wr(st, RX_VC, vn + 1);
     return vn;
 }
@@ -14970,13 +14598,11 @@ fn rx_e_add(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut us
         if (not *ok) {
             return usize_max();
         }
-        let nn = rx_new(st, RXK_BIN, ch as usize, 0, 0, n, r);
-        if (nn == usize_max()) {
+        n = rx_new(st, RXK_BIN, ch as usize, 0, 0, n, r);
+        if (n == usize_max()) {
             *ok = false;
             return usize_max();
         }
-        rx_wr(st, RX_WC + nn, rx_bin_class(st, n, r));
-        n = nn;
     }
     return usize_max(); // 不可达（上面的循环只经 return 退出）；前端需要这条兜底
 }
@@ -15012,13 +14638,11 @@ fn rx_e_mul(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut us
                 return usize_max();
             }
         }
-        let nn = rx_new(st, RXK_BIN, ch as usize, 0, 0, n, r);
-        if (nn == usize_max()) {
+        n = rx_new(st, RXK_BIN, ch as usize, 0, 0, n, r);
+        if (n == usize_max()) {
             *ok = false;
             return usize_max();
         }
-        rx_wr(st, RX_WC + nn, rx_bin_class(st, n, r));
-        n = nn;
     }
     return usize_max(); // 不可达（同上）：前端需要这条兜底
 }
@@ -15039,11 +14663,7 @@ fn rx_e_unary(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut 
             rx_wr(st, RX_V + n, (0 - v) as usize);
             return n;
         }
-        let nn = rx_new(st, RXK_NEG, 0, 0, 0, n, 0);
-        if (nn != usize_max()) {
-            rx_wr(st, RX_WC + nn, rx_rd(st, RX_WC + n)); // 一元负号不改宽度类别
-        }
-        return nn;
+        return rx_new(st, RXK_NEG, 0, 0, 0, n, 0);
     }
     return rx_e_prim(st, src, p, so, sl, ns, ctx, ok);
 }
@@ -15096,18 +14716,14 @@ fn rx_e_prim(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut u
         *ok = false;
         return usize_max();
     }
-    // 只放行"本函数的**整数**单槽标量"（i64/isize、i32、u32、u64/usize）：
-    // 切片/结构体/枚举/数组/可空/堆指针/无标注（宽度未知）一律出局 —— 见 rx_wclass。
-    let vcls = rx_wclass(ctx, sym);
-    if (vcls == RXW_NONE) {
+    // 只放行"本函数的 i64 单槽标量"：切片/结构体/枚举/数组/可空/堆指针一律出局
+    if (*(ctx + FE_CTX_VKIND + sym) != usize_max() or *(ctx + FE_CTX_ARR + sym) != 0 or *(ctx +
+        FE_CTX_SW + sym) != 129 or *(ctx + FE_CTX_U64W + sym) != 0 or *(ctx + FE_CTX_ELEM + sym) !=
+        0) {
         *ok = false;
         return usize_max();
     }
-    let vn2 = rx_new(st, RXK_VAR, sym, 0, *(ctx + FE_CTX_VBASE + sym), 0, 0);
-    if (vn2 != usize_max()) {
-        rx_wr(st, RX_WC + vn2, vcls);
-    }
-    return vn2;
+    return rx_new(st, RXK_VAR, sym, 0, *(ctx + FE_CTX_VBASE + sym), 0, 0);
 }
 
 /// 表达式的值 → rax（结果永远在 rax，与 fe_expr 的约定一致）。
@@ -15134,18 +14750,12 @@ fn rx_expr(code: *mut u8, c0: usize, st: *mut usize, n: usize, ctx: *mut usize, 
 }
 
 /// 二元运算 → rax。`+ *` 允许交换（右先算、左当操作数用）；`-` 单独一套；
-/// `/ %` 的除数在验证期已确认是 1..2^31-1 的字面量（`cg_div_const` / `rx_udiv_const`）。
-///
-/// **检查按节点的宽度类别分派**（逐条对齐 fe_add / fe_mul 的判据，判据是"类型/声明"本身）：
-///   * RXW_U64：`+ -` 之后 `jc`（进位/借位）；`*` 走 `mul` + `jc`；`/ %` 走无符号 `div`；
-///   * RXW_I32 / RXW_U32：`+ -` 之后 `jo` 再**按宽度范围检查**；`*` **只**做范围检查
-///     （与 fe_mul 的窄分支一致：`imul` 的 OF 对窄类型没有意义，范围才是判据）；
-///   * 其余（i64 / 判不出类别）：`imul`/`add`/`sub` + `jo`（有符号 OF）。
+/// `/ %` 的除数在验证期已确认是 1..2^31-1 的字面量，直接走 cg_div_const。
+/// 溢出检查与 fe_expr 对齐：`+ - *` 之后发 `jo`（有符号 OF）。
 fn rx_bin(code: *mut u8, c0: usize, st: *mut usize, n: usize, ctx: *mut usize, err: *mut bool) -> usize {
     let op = rx_rd(st, RX_A + n);
     let ln = rx_rd(st, RX_L + n);
     let rn = rx_rd(st, RX_R + n);
-    let cls = rx_rd(st, RX_WC + n); // 本节点的运算宽度类别（字面量对端已按 peer 规则折进来）
     var c = c0;
     if (op == 47 or op == 37) {
         let d = (rx_rd(st, RX_V + rn)) as i64;
@@ -15153,11 +14763,6 @@ fn rx_bin(code: *mut u8, c0: usize, st: *mut usize, n: usize, ctx: *mut usize, e
         if (*err) {
             return c;
         }
-        if (cls == RXW_U64) {
-            return rx_udiv_const(code, c, d as usize, op == 37, err);
-        }
-        // 窄类型不必额外判越界：除数是 1..2^31-1 的正数，`|商| <= |被除数|`，
-        // 被除数已经是规范值 → 商必然装得回同一宽度（参考的 32 位除法同理）。
         return cg_div_const(code, c, d as usize, op == 37, err);
     }
     let lk = rx_rd(st, RX_K + ln);
@@ -15165,14 +14770,13 @@ fn rx_bin(code: *mut u8, c0: usize, st: *mut usize, n: usize, ctx: *mut usize, e
     let simplel = (lk == RXK_VAR or lk == RXK_LIT);
     if (simplel) {
         // **乘法 + 字面量 + 左值在寄存器里**：三操作数 `imul rax,reg,imm32` 一条就够
-        // （`i * 3` 原来要 `mov eax,3; imul rax,r12` 两条）。**u64/usize 不走这条**：
-        // `imul` 的 OF 是"有符号装不下"，对无符号会漏判（见 rx_mul_reg 的说明）。
-        if (op == 42 and rk0 == RXK_LIT and lk == RXK_VAR and cls != RXW_U64) {
+        // （`i * 3` 原来要 `mov eax,3; imul rax,r12` 两条），OF 仍正常置位。
+        if (op == 42 and rk0 == RXK_LIT and lk == RXK_VAR) {
             let v = (rx_rd(st, RX_V + rn)) as i64;
             let reg = rx_var_reg_num(st, rx_rd(st, RX_A + ln));
             if (reg != usize_max() and v >= -2147483648 and v <= 2147483647) {
                 c = rx_imul_reg_imm(code, c, reg, v as u32);
-                return rx_mul_chk(code, c, 0, cls, ctx, err);
+                return cg_ovf_jno(code, c, ctx, false, err);
             }
         }
         c = rx_expr(code, c, st, rn, ctx, err); // 右 → rax
@@ -15192,29 +14796,9 @@ fn rx_bin(code: *mut u8, c0: usize, st: *mut usize, n: usize, ctx: *mut usize, e
                 }
             }
             c = cg_b3(code, c, 0x48, 0x29, 0xc8); // sub rax,rcx
-            c = rx_ovf_j(code, c, cls, ctx, err);
-            if (*err) {
-                return c;
-            }
-            return rx_wchk_reg(code, c, 0, cls, ctx, err);
+            return cg_ovf_jno(code, c, ctx, false, err);
         }
         let mul = (op == 42);
-        if (mul and cls == RXW_U64) {
-            // 无符号乘法：右值已在 rax → rcx，左值装回 rax，`mul rcx`（高半 → rdx）
-            c = rx_rcx_from(code, c, 0); // mov rcx,rax
-            if (lk == RXK_LIT) {
-                c = cg_imm64(code, c, (rx_rd(st, RX_V + ln)) as i64);
-            } else {
-                let reg = rx_var_reg_num(st, rx_rd(st, RX_A + ln));
-                if (reg != usize_max()) {
-                    c = rx_rax_from(code, c, reg);
-                } else {
-                    c = cg_ld_q(code, c, rx_rd(st, RX_W + ln));
-                }
-            }
-            c = rx_mul_reg(code, c, 1); // mul rcx
-            return rx_mul_chk(code, c, 0, cls, ctx, err);
-        }
         if (lk == RXK_LIT) {
             let v = (rx_rd(st, RX_V + ln)) as i64;
             if (v >= -2147483648 and v <= 2147483647) {
@@ -15236,15 +14820,7 @@ fn rx_bin(code: *mut u8, c0: usize, st: *mut usize, n: usize, ctx: *mut usize, e
                 c = rx_rax_op_mem(code, c, rx_rd(st, RX_W + ln), mul);
             }
         }
-        if (mul) {
-            // 窄类型的乘法检查就是"按宽度范围检查"，u64 已在上面单独走 mul，i64 走 jo
-            return rx_mul_chk(code, c, 0, cls, ctx, err);
-        }
-        c = rx_ovf_j(code, c, cls, ctx, err); // `+`：jo/jc 必须紧贴算术指令（读的是它的标志位）
-        if (*err) {
-            return c;
-        }
-        return rx_wchk_reg(code, c, 0, cls, ctx, err); // 再按宽度判越界（会改标志位，必须放最后）
+        return cg_ovf_jno(code, c, ctx, false, err);
     }
     // 通用形态（左子树不是叶子）：左 → rax、push、右 → rax、mov rcx,rax、pop rax
     c = rx_expr(code, c, st, ln, ctx, err);
@@ -15257,32 +14833,17 @@ fn rx_bin(code: *mut u8, c0: usize, st: *mut usize, n: usize, ctx: *mut usize, e
     if (*err) {
         return c;
     }
-    c = cg_b3(code, c, 0x48, 0x89, 0xc1); // mov rcx,rax（右操作数留在 rcx）
-    // **`pop rax` 是 0x58，不是 0x59**（M3-289 修正）：0x59 是 `pop rcx`，它会把刚存好的
-    // 右操作数覆盖成左操作数，于是 `sub rax,rcx` 算的是 `右 - 左`。实测：
-    // `s = (a + i) - 10`（左子树不是叶子 → 走这条通用路径）在 M3-288 里返回 5，
-    // 参考实现是 -5 —— 一个纯静默错值。乘/加是交换的，所以只有减法暴露出来。
-    * (code + c) = 0x58; // pop rax（左操作数）
+    c = cg_b3(code, c, 0x48, 0x89, 0xc1); // mov rcx,rax
+    * (code + c) = 0x59; // pop rax
     c += 1;
     if (op == 42) {
-        if (cls == RXW_U64) {
-            c = rx_mul_reg(code, c, 1); // mul rcx（无符号）
-        } else {
-            c = cg_b4(code, c, 0x48, 0x0f, 0xaf, 0xc1); // imul rax,rcx
-        }
-        // 乘法只有一处检查：窄类型 = 宽度范围检查、u64 = jc、i64 = jo（rx_mul_chk 分派）
-        return rx_mul_chk(code, c, 0, cls, ctx, err);
-    }
-    if (op == 45) {
+        c = cg_b4(code, c, 0x48, 0x0f, 0xaf, 0xc1); // imul rax,rcx
+    } else if (op == 45) {
         c = cg_b3(code, c, 0x48, 0x29, 0xc8); // sub rax,rcx
     } else {
         c = cg_b3(code, c, 0x48, 0x01, 0xc8); // add rax,rcx
     }
-    c = rx_ovf_j(code, c, cls, ctx, err);
-    if (*err) {
-        return c;
-    }
-    return rx_wchk_reg(code, c, 0, cls, ctx, err);
+    return cg_ovf_jno(code, c, ctx, false, err);
 }
 
 /// 条件比较：按 `左 <cop> 右` 发 `cmp`（供随后的 `jcc` 用）。两侧都是叶子。
@@ -15331,71 +14892,47 @@ fn rx_cmp(code: *mut u8, c0: usize, st: *mut usize, ln: usize, rn: usize, cop0: 
 }
 
 /// 一条语句：`NAME = <expr>;` 或 `NAME <op>= <expr>;`
-/// `/=` `%=` 的右值是验证期确认的字面量，直接 `mov rax,reg` + `cg_div_const` / `rx_udiv_const`。
-///
-/// **每一条路径都以"按目标变量宽度类别的范围检查"收尾**（rx_wchk_reg；i64/u64 是空操作）。
-/// 这个收尾就是窄类型的安全网：槽/寄存器里的窄值因此永远是规范值（i32 符号扩展、
-/// u32 零扩展），读的时候不需要再扩展；越界则在**写回的这一刻**陷阱 ——
-/// 与参考实现的 checked 算术在同一个迭代、同一条 stderr、同一个退出码 134。
+/// `/=` `%=` 的右值是验证期确认的字面量，直接 `mov rax,reg` + cg_div_const。
 fn rx_stmt(code: *mut u8, c0: usize, st: *mut usize, k: usize, ctx: *mut usize, err: *mut bool) -> usize {
     var c = c0;
     let vi = rx_rd(st, RX_ST + k);
     let reg = rx_rd(st, RX_VR + vi);
-    let cls = rx_rd(st, RX_VW + vi); // 目标变量的宽度类别：决定溢出判据与范围检查
     let op = rx_rd(st, RX_SO + k);
     let e = rx_rd(st, RX_SE + k);
     if (op == 47 or op == 37) {
         let d = (rx_rd(st, RX_V + e)) as i64;
         c = rx_rax_from(code, c, reg); // rax = 旧值
-        if (cls == RXW_U64) {
-            c = rx_udiv_const(code, c, d as usize, op == 37, err);
-        } else {
-            c = cg_div_const(code, c, d as usize, op == 37, err);
-        }
+        c = cg_div_const(code, c, d as usize, op == 37, err);
         if (*err) {
             return c;
         }
-        c = rx_into_reg(code, c, reg);
-        return rx_wchk_reg(code, c, reg, cls, ctx, err);
+        return rx_into_reg(code, c, reg);
     }
     // `NAME op= <小字面量>` → 一条 `add/sub reg,imm8/imm32`（`i += 1` 从两条变一条）
     if ((op == 43 or op == 45) and rx_rd(st, RX_K + e) == RXK_LIT) {
         let v = (rx_rd(st, RX_V + e)) as i64;
-        var fast: bool = false;
         if (v >= -128 and v <= 127) {
             c = rx_reg_imm8(code, c, reg, op, v as i32);
-            fast = true;
-        } else if (v >= -2147483648 and v <= 2147483647) {
-            c = rx_reg_imm32(code, c, reg, op, v as u32);
-            fast = true;
+            return cg_ovf_jno(code, c, ctx, false, err);
         }
-        if (fast) {
-            c = rx_ovf_j(code, c, cls, ctx, err); // 紧贴算术指令读标志位
-            if (*err) {
-                return c;
-            }
-            return rx_wchk_reg(code, c, reg, cls, ctx, err);
+        if (v >= -2147483648 and v <= 2147483647) {
+            c = rx_reg_imm32(code, c, reg, op, v as u32);
+            return cg_ovf_jno(code, c, ctx, false, err);
         }
     }
     if (op == 42 and rx_rd(st, RX_K + e) == RXK_LIT) {
         let v = (rx_rd(st, RX_V + e)) as i64;
         if (v == 1) {
-            return c; // `x *= 1` 无动作（值本来就是规范值，不需要再检查）
-        }
-        if (cls == RXW_U64) {
-            // 无符号乘法：`mul` 的进位才是判据（`imul` 的 OF 会漏判高半区）
-            return rx_umul_reg_imm(code, c, reg, v, ctx, err);
+            return c; // `x *= 1` 无动作
         }
         if (v >= -2147483648 and v <= 2147483647) {
             c = rx_imul_self_imm(code, c, reg, v as u32);
-            return rx_mul_chk(code, c, reg, cls, ctx, err); // 乘积在目标寄存器里
+            return cg_ovf_jno(code, c, ctx, false, err);
         }
     }
-    // `x = <字面量>` → 一条 `mov reg,imm32`（`mov eax,imm; mov reg,rax` 是两条）。
-    // 窄类型下"字面量装不下"在这里由范围检查抓（每个迭代都陷阱，与参考一致）。
+    // `x = <字面量>` → 一条 `mov reg,imm32`（`mov eax,imm; mov reg,rax` 是两条）
     if (op == 0 and rx_rd(st, RX_K + e) == RXK_LIT) {
-        c = rx_reg_imm_mov(code, c, reg, (rx_rd(st, RX_V + e)) as i64);
-        return rx_wchk_reg(code, c, reg, cls, ctx, err);
+        return rx_reg_imm_mov(code, c, reg, (rx_rd(st, RX_V + e)) as i64);
     }
     // `x = x <op> e`（目标出现在右值的一侧）→ 直接累积到 reg，省掉末尾那次 `mov`
     if (op == 0 and rx_rd(st, RX_K + e) == RXK_BIN) {
@@ -15412,42 +14949,12 @@ fn rx_stmt(code: *mut u8, c0: usize, st: *mut usize, k: usize, ctx: *mut usize, 
                 hit = bl; // `+` `*` 可交换；`-` 不行（`x = e - x` ≠ `x -= e`）
             }
             if (hit != usize_max()) {
-                // `x = x + <小字面量>`（最常见的 `i = i + 1`）：一条 `add/sub reg,imm` 就够，
-                // 不必先把 1 装进 rax 再 `add reg,rax`（旧形态每轮多 2 条指令）。
-                if ((bop == 43 or bop == 45) and rx_rd(st, RX_K + hit) == RXK_LIT) {
-                    let hv = (rx_rd(st, RX_V + hit)) as i64;
-                    var fast3: bool = false;
-                    if (hv >= -128 and hv <= 127) {
-                        c = rx_reg_imm8(code, c, reg, bop, hv as i32);
-                        fast3 = true;
-                    } else if (hv >= -2147483648 and hv <= 2147483647) {
-                        c = rx_reg_imm32(code, c, reg, bop, hv as u32);
-                        fast3 = true;
-                    }
-                    if (fast3) {
-                        c = rx_ovf_j(code, c, cls, ctx, err);
-                        if (*err) {
-                            return c;
-                        }
-                        return rx_wchk_reg(code, c, reg, cls, ctx, err);
-                    }
-                }
                 c = rx_expr(code, c, st, hit, ctx, err);
                 if (*err) {
                     return c;
                 }
-                if (bop == 42 and cls == RXW_U64) {
-                    return rx_umul_reg_rax(code, c, reg, ctx, err); // 含 jc 与写回
-                }
                 c = rx_reg_op_rax(code, c, reg, bop);
-                if (bop == 42) {
-                    return rx_mul_chk(code, c, reg, cls, ctx, err); // 乘积在目标寄存器里
-                }
-                c = rx_ovf_j(code, c, cls, ctx, err);
-                if (*err) {
-                    return c;
-                }
-                return rx_wchk_reg(code, c, reg, cls, ctx, err);
+                return cg_ovf_jno(code, c, ctx, false, err);
             }
         }
     }
@@ -15456,30 +14963,17 @@ fn rx_stmt(code: *mut u8, c0: usize, st: *mut usize, k: usize, ctx: *mut usize, 
         return c;
     }
     if (op == 0) {
-        c = rx_into_reg(code, c, reg); // `=`：直接写回寄存器
-        return rx_wchk_reg(code, c, reg, cls, ctx, err);
-    }
-    if (op == 42 and cls == RXW_U64) {
-        return rx_umul_reg_rax(code, c, reg, ctx, err); // 无符号 `*=`（含 jc 与写回）
+        // `=`：直接写回寄存器（i64 没有窄型范围检查）
+        return rx_into_reg(code, c, reg);
     }
     c = rx_reg_op_rax(code, c, reg, op);
-    // 溢出检查：与 fe_expr 的 `+ - *` 一致（有符号 `jo` / 无符号 `jc` / 窄宽度范围检查）。
-    // 注意这里比既有的**复合赋值**路径更严格：那条路径目前根本不发检查（静默绕回），
+    // 溢出检查：与 fe_expr 的 `+ - *` 一致（有符号 `jo`）。
+    // 注意这里比既有的**复合赋值**路径更严格：那条路径目前不发检查（静默绕回），
     // 而参考实现是 panic —— 本路径按参考语义陷阱（如实记录在文件顶部的说明里）。
-    if (op == 42) {
-        return rx_mul_chk(code, c, reg, cls, ctx, err); // 乘积在目标寄存器里
-    }
-    c = rx_ovf_j(code, c, cls, ctx, err);
-    if (*err) {
-        return c;
-    }
-    return rx_wchk_reg(code, c, reg, cls, ctx, err);
+    return cg_ovf_jno(code, c, ctx, false, err);
 }
 
-/// 数一数这条循环**最多**会新增几个溢出检查站点（供发射前做预算判断）。
-/// 刻意**上界**估计（宁可多算）：多算只是可能在表还有空位时放弃提升（安全方向），
-/// 少算则会发到一半撞上 FE_MAX_OVF —— 那条路径是显式 E0901，但会白白让一条本来能编的
-/// 循环失败，所以口径一律取"每个算术点都可能要两处检查（jo/jc + 宽度范围检查）"。
+/// 数一数这条循环会新增几个溢出检查站点（供发射前做预算判断）。
 fn rx_count_sites(st: *mut usize) -> usize {
     var n: usize = 0;
     var i: usize = 0;
@@ -15490,10 +14984,6 @@ fn rx_count_sites(st: *mut usize) -> usize {
             if (op == 43 or op == 45 or op == 42) {
                 n += 1;
             }
-            let wc = rx_rd(st, RX_WC + i);
-            if (wc == RXW_I32 or wc == RXW_U32) {
-                n += 1; // 中间点的宽度范围检查
-            }
         }
         i += 1;
     }
@@ -15501,47 +14991,12 @@ fn rx_count_sites(st: *mut usize) -> usize {
     let sn = rx_rd(st, RX_SN);
     while (i < sn) {
         let op2 = rx_rd(st, RX_SO + i);
-        if (op2 == 43 or op2 == 45 or op2 == 42 or op2 == 47 or op2 == 37) {
+        if (op2 == 43 or op2 == 45 or op2 == 42) {
             n += 1;
-        }
-        let vi = rx_rd(st, RX_ST + i);
-        let vc = rx_rd(st, RX_VW + vi);
-        if (vc == RXW_I32 or vc == RXW_U32) {
-            n += 1; // 存点的宽度范围检查
         }
         i += 1;
     }
     return n;
-}
-
-/// 把循环条件里的一个**循环不变量**搬进空闲的 callee-saved 寄存器（进循环前读一次）。
-///
-/// 为什么"读一次"是安全的：循环体里能执行的只有固定面内的赋值语句（没有调用、没有嵌套
-/// 控制流、没有 break/continue），而任何写都经过 rx_promote —— 被写过就会被提升成普通
-/// 寄存器变量（在 RX_VM 里查得到）。所以"没被提升"等价于"这一整段循环绝不会写它"，
-/// 一次读入与每次读帧槽**逐例同值**。寄存器不够（已用满 RX_MAX_VARS）时不搬，
-/// 退回"每次比较读帧槽"，结果同样正确，只是慢一点。
-fn rx_hoist_inv(st: *mut usize, node: usize, ctx: *mut usize) -> void {
-    if (rx_rd(st, RX_K + node) != RXK_VAR) {
-        return;
-    }
-    let sym = rx_rd(st, RX_A + node);
-    if (rx_var_reg_num(st, sym) != usize_max()) {
-        return; // 已经是提升变量，或者上一次 hoist 已经搬过
-    }
-    let cls = rx_wclass(ctx, sym);
-    if (cls == RXW_NONE) {
-        return;
-    }
-    let nv = rx_rd(st, RX_NV);
-    if (nv >= RX_MAX_VARS) {
-        return; // 没有空闲的 callee-saved 寄存器
-    }
-    rx_wr(st, RX_VM + nv, sym);
-    rx_wr(st, RX_VS + nv, *(ctx + FE_CTX_VBASE + sym));
-    rx_wr(st, RX_VR + nv, rx_regnum(nv));
-    rx_wr(st, RX_VW + nv, cls);
-    rx_wr(st, RX_NV, nv + 1);
 }
 
 /// **尝试**把一条 `while` 语句整段编成"变量常驻寄存器"的循环。
@@ -15610,14 +15065,6 @@ fn rx_try_while(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: *mut u
     if (rx_rd(st, RX_K + cl) == RXK_LIT and rx_rd(st, RX_K + cr) == RXK_LIT) {
         return false; // 常量条件（死循环/死代码）：不接
     }
-    // 条件的**符号性**（M3-289）：任一操作数是 u64/usize（RXW_U64）→ 比较必须按无符号
-    // 发 `jb/jbe/ja/jae`。判据与 fe_cmp 的 `fe_operand_is_wide` 同源（"类型本身是无符号
-    // 64 位"），不是值域推测：u64 的值可能 ≥ 2^63，用 `jl/jg` 会把它们当负数（静默错值）。
-    var cuw: usize = 0;
-    if (rx_rd(st, RX_WC + cl) == RXW_U64 or rx_rd(st, RX_WC + cr) == RXW_U64) {
-        cuw = 1;
-    }
-    rx_wr(st, RX_CUW, cuw);
     ce_skip_ws(src, &mut p);
     if (ce_peek(src, p) != 41) {
         return false;
@@ -15704,36 +15151,26 @@ fn rx_try_while(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: *mut u
     rx_wr(st, RX_CL, cl);
     rx_wr(st, RX_CR, cr);
     rx_wr(st, RX_COP, cop);
-    // 条件里的**循环不变量**（条件里读、循环体从不写的标量）搬进空闲寄存器：
-    // `while (i < n)` 里的 n 原来是每个迭代读一次帧槽，现在只在进循环前读一次。
-    rx_wr(st, RX_NV, rx_rd(st, RX_VC));
-    rx_hoist_inv(st, cl, ctx);
-    rx_hoist_inv(st, cr, ctx);
     // ---- 预算预判（发码阶段因此不会中途失败）----
     let vn = rx_rd(st, RX_VC);
-    let nv = rx_rd(st, RX_NV);
-    let nsites = rx_count_sites(st);
-    // 码长上界：prologue/epilogue + 每个语句 + 每个节点 + 每处检查站点。刻意取**宽**：
-    // 估大了只是可能在这里放弃提升（安全方向），估小了会写穿缓冲。
-    let need = 192 + nv * 32 + nst * 64 + rx_rd(st, RX_N) * 32 + nsites * 24;
+    let need = 96 + vn * 32 + nst * 160;
     if (c0 + need > FE_CODE_CAP) {
         return false; // 码长预算不够：让通用路径去报它自己的 E0901
     }
-    if (*(ctx + FE_CTX_OVF_N) + nsites > FE_MAX_OVF) {
+    if (*(ctx + FE_CTX_OVF_N) + rx_count_sites(st) > FE_MAX_OVF) {
         return false; // 溢出站点表不够
     }
     // ---- 第二段：发射 ----
     var c = c0;
-    let uns = rx_rd(st, RX_CUW);
     var k: usize = 0;
-    while (k < nv) {
+    while (k < vn) {
         // 1) 保存 callee-saved 寄存器（只压用到的）
         c = rx_push(code, c, rx_regnum(k));
         k += 1;
     }
     k = 0;
-    while (k < nv) {
-        // 2) 帧槽 → 寄存器（循环不变量在这里**只读一次**）
+    while (k < vn) {
+        // 2) 帧槽 → 寄存器
         c = rx_ld(code, c, rx_regnum(k), rx_rd(st, RX_VS + k));
         k += 1;
     }
@@ -15742,7 +15179,7 @@ fn rx_try_while(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: *mut u
     c = rx_cmp(code, c, st, cl, cr, cop);
     let jout = c;
     * (code + c) = 0x0f;
-    * (code + (c + 1)) = rx_cond_exit_jcc(cop, uns);
+    * (code + (c + 1)) = rx_neg_jcc(cop);
     put32le(code, c + 2, 0);
     c += 6;
     let lbody = c;
@@ -15760,7 +15197,7 @@ fn rx_try_while(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: *mut u
     // 5) 底部条件：成立就跳回循环体起点
     c = rx_cmp(code, c, st, cl, cr, cop);
     * (code + c) = 0x0f;
-    * (code + (c + 1)) = rx_cond_back_jcc(cop, uns);
+    * (code + (c + 1)) = rx_jcc_true(cop);
     put32le(code, c + 2, ((lbody as i64) - ((c + 6) as i64)) as u32);
     c += 6;
     put32le(code, jout + 2, ((c as i64) - ((jout + 6) as i64)) as u32); // 出口回填
@@ -15771,9 +15208,9 @@ fn rx_try_while(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: *mut u
         k += 1;
     }
     k = 0;
-    while (k < nv) {
+    while (k < vn) {
         // 7) 恢复 callee-saved 寄存器（与压栈顺序相反）
-        c = rx_pop(code, c, rx_regnum(nv - 1 - k));
+        c = rx_pop(code, c, rx_regnum(vn - 1 - k));
         k += 1;
     }
     * cp = c;
@@ -17606,7 +17043,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 }
                 if (arm_is_var) {
                     let bitvm: usize = 1;
-                    arm_mask9 = arm_mask9 | (bitvm << arm_tag);
+                    arm_mask9 = arm_mask9| (bitvm << arm_tag);
                 }
                 narm9 += 1;
                 if (not saw_else) {
