@@ -2722,7 +2722,12 @@ fn sx_simple(code: *mut u8, c0: usize, src: str, pos: *mut usize, pk: *mut usize
         }
         * pos = q2 + 1;
     } else {
-        *err = true;
+        // **具名化（M3-288 第 112 轮）**：以前这里是一处裸 `*err = true;`，
+        // 整个编译只剩兜底诊断（`calc: no output produced`、无具名 E09xx）。
+        // 实测自举 stage-2 就死在这里（`module main;` 头被当成语句）。
+        fe_diag("selfexpr", "error[E0901]: 方法脱糖（desugar）不认识的语句形态: ", src, *pos, 24,
+            " —— `sx_simple` 的兜底分支只处理 `NAME[i] = …` / `NAME.field = …` 这类赋值，`module …;` / `import …;` 声明头必须先被调用方跳过。");
+        * err = true;
         return c;
     }
     if (not found) {
@@ -6512,6 +6517,29 @@ fn fe_sym_find_lenable(ctx: *mut usize, so: *mut usize, sl: *mut usize, ns: usiz
         return last_ok;
     }
     return last_any;
+}
+
+/// 下标专用消歧（M3-288 第 112 轮）：`NAME[...]` 只对**定长数组**（`ARR != 0`）、
+/// **堆指针**（`VKIND == HPTR`）和 **`str`**（`VKIND == STRLIT`，按字节取）有意义 ⇒
+/// 同名符号有多行时优先选这三类（取最后一个）。没有匹配行返回 `usize_max()`，
+/// 调用方退回普通查找（拒绝照旧，绝不静默）。
+/// 为什么需要：后端源码里同名行会因泄漏/遮蔽叠加，普通查找可能选到标量行，
+/// 于是 `src[i]` 报"对**非数组值**取下标"——自举 stage-2 正停在这里。
+fn fe_sym_find_sub_idx(ctx: *mut usize, so: *mut usize, sl: *mut usize, ns: usize, src: str, off
+    : usize, len: usize) -> usize {
+    var last_ok: usize = usize_max();
+    var i: usize = 0;
+    while (i < ns) {
+        let ln_i = *(sl + i);
+        if ((ln_i == len or ln_i > 64) and str_eq_at(src, *(so + i), off, len)) {
+            let vk = *(ctx + FE_CTX_VKIND + i);
+            if (*(ctx + FE_CTX_ARR + i) != 0 or vk == FE_VK_HPTR or vk == FE_VK_STRLIT) {
+                last_ok = i;
+            }
+        }
+        i += 1;
+    }
+    return last_ok;
 }
 
 /// 在所有已登记枚举里找变体名，返回变体序号；找不到返回 usize_max()。
@@ -25841,7 +25869,18 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             return c;
         }
         // 变量（可能是结构体：后跟 `.字段`）；不是变量时尝试**枚举常量** `Enum.variant`
-        let sym = fe_sym_find(so, sl, *ns, src, no, nl);
+        var sym = fe_sym_find(so, sl, *ns, src, no, nl);
+        // **下标消歧**（M3-288 第 112 轮）：`NAME[...]` 时优先选"数组 / 堆指针 / `str`"
+        // 那一行 —— 同名行叠加时普通查找可能选到标量行，`src[i]` 就会被误判成
+        // "对非数组值取下标"（自举 stage-2 的墙）。找不到匹配行则保持原结果。
+        var pq2 = *pos;
+        ce_skip_ws(src, &mut pq2);
+        if (ce_peek(src, pq2) == 91) {
+            let alt2 = fe_sym_find_sub_idx(ctx, so, sl, *ns, src, no, nl);
+            if (alt2 != usize_max()) {
+                sym = alt2;
+            }
+        }
         if (sym == usize_max()) {
             // **函数名出现在值位置**（`let g = dbl;` / `return dbl;` / `Ops{ op: inc }`）：
             // 以前这里一路走到最后变成 `calc: bad expression` —— 差分套件把没有具名诊断的
