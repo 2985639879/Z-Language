@@ -25425,6 +25425,10 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 fe_diag("selfexpr", "error[E0901]: comptime 常量 ", src, no, nl,
                     " 是 str 值，表达式位置不支持（只有 `io.print`/`io.println` 的实参位置能把它物化成数据段字符串）");
             }
+            // **具名化（M3-288）**：以前这里是裸 `*err = true` —— 标识符既不在符号表、也不是
+            // comptime 常量时整个函数只剩兜底诊断。现在点名（自举 stage-2 的静默中止就是它）。
+            fe_diag("selfexpr", "error[E0901]: 表达式起点的标识符 ", src, no, nl,
+                " 既不是本函数的局部符号，也不是 comptime 常量（--cc=self 的表达式位置只认这两种；若它确实是本函数的变量，说明它在块退出时被作用域恢复丢掉了）");
             * err = true;
             return c0;
         }
