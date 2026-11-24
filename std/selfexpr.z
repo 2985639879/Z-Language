@@ -18459,6 +18459,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         fe_diag("selfexpr", "error[E0901]: `try`/`catch` 的被调方 `mem.`", src,
                             call_o + 4, 0,
                             "…` 是不可失败的内置映射（std.mem 固定面里只有 `heap_alloc` 走错误通道）—— `try`/`catch` 在这里无意义，删掉它");
+                        fe_diag("selfexpr", "error[E0901]: try/catch 分支拒绝（内部标记 C18462）", src, *pos,
+                            1, "");
                         * err = true;
                         return c;
                     }
@@ -18475,6 +18477,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         fe_diag("selfexpr", "error[E0901]: `try`/`catch` 的被调方 `", src, call_o,
                             ca5 - call_o,
                             "` 在本处**尚未登记**（前向引用）：可失败性未知，--cc=self 不靠猜生成错误通道（猜「不可失败」会把残留 edx 当错误 tag，猜「可失败」会把真错误吞掉）；请把被调方的声明提前到调用之前");
+                        fe_diag("selfexpr", "error[E0901]: try/catch 分支拒绝（内部标记 C18478）", src, *pos,
+                            1, "");
                         * err = true;
                         return c;
                     }
@@ -18482,6 +18486,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         fe_diag("selfexpr", "error[E0901]: 不可失败函数里的 `try` `", src, call_o, ca5 -
                             call_o,
                             "`：`try` 要把错误向外传播，而本函数没有错误通道（返回类型不是 `!T`）—— 请改成 `catch` 就地处理，或把本函数的返回类型改成 `!T`");
+                        fe_diag("selfexpr", "error[E0901]: try/catch 分支拒绝（内部标记 C18485）", src, *pos,
+                            1, "");
                         * err = true;
                         return c;
                     }
@@ -18493,6 +18499,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         fe_diag("selfexpr", "error[E0901]: 可失败字符串返回（`-> !str`）的调用 `", src,
                             call_o, ca5 - call_o,
                             "`：值是两个机器字（ptr 在 rax、len 在 **r11**，edx 是错误 tag），而 `try`/`catch` 这条路径目前没有为它准备两格目标槽 —— 改成不可失败 `-> str`，或改成返回错误枚举/出参");
+                        fe_diag("selfexpr", "error[E0901]: try/catch 分支拒绝（内部标记 C18496）", src, *pos,
+                            1, "");
                         * err = true;
                         return c;
                     }
@@ -18500,7 +18508,9 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         // 被调方返回 void（`Set!void` / `!void`）：没有值可以绑给名字 ——
                         // 参考实现 E0202「cannot bind a value of type 'void'」。
                         // 对应的合法写法是**语句形态**（`try f();` / `f() catch |e| { … };`）。
-                        *err = true;
+                        fe_diag("selfexpr", "error[E0901]: try/catch 分支拒绝（内部标记 C18503）", src, *pos,
+                            1, "");
+                        * err = true;
                         return c;
                     }
                     if (is_try5) {
@@ -18542,6 +18552,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             if (*nrj >= FE_MAX_RETS) {
                                 fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）",
                                     "", 0, 0, "：这个函数的 `return` 太多，尾声回填表装不下 —— 以前这里只置 err、**没有诊断**");
+                                fe_diag("selfexpr", "error[E0901]: try/catch 分支拒绝（内部标记 C18545）",
+                                    src, *pos, 1, "");
                                 * err = true;
                                 return c;
                             }
