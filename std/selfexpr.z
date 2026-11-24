@@ -6466,14 +6466,25 @@ fn fe_ctx_zero() -> [*]usize {
 }
 
 fn fe_sym_find(so: *mut usize, sl: *mut usize, ns: usize, src: str, off: usize, len: usize) -> usize {
+    // **同名遮蔽取内层**（M3-288 第 88 轮）：变量按"后登记"覆盖先登记（块作用域的自然
+    // 语义）。以前返回**第一个**匹配，于是内层同名变量（或与外层同名的局部）会解析到
+    // 外层那个，随后按错误的种类报出"复合赋值只支持单槽标量"之类的假拒绝。
+    var last: usize = usize_max();
     var i: usize = 0;
     while (i < ns) {
-        if (*(sl + i) == len and str_eq_at(src, *(so + i), off, len)) {
-            return i;
+        // `sl[i] == len` 只是**加速用的前置条件** —— 真正的判据是 `str_eq_at` 的逐字节比较。
+        // **M3-288 第 88 轮**：自举产物里 `sl[]` 的前几行会被写坏（存进的是源码位置，
+        // 见文档附 418），若把它当硬条件，`fe_sym_find` 就会对一个**确实存在**的符号
+        // 回答"找不到"（自举 stage-2 正是这么停下的）。所以长度**荒谬**（> 64，
+        // 标识符长度不可能超过它）时不再短路，直接按文本判定 —— 语义与之前**完全相同**
+        // （长度对得上时仍然要求文本相等），只是不再被坏数据误导。
+        let ln_i = *(sl + i);
+        if ((ln_i == len or ln_i > 64) and str_eq_at(src, *(so + i), off, len)) {
+            last = i;
         }
         i += 1;
     }
-    return usize_max();
+    return last;
 }
 
 /// 在所有已登记枚举里找变体名，返回变体序号；找不到返回 usize_max()。
