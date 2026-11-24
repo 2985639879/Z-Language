@@ -11509,7 +11509,17 @@ ZEOF
     else
         s2_bad=1; s2_msg="stage-2 failed: $(grep -m1 'selfexpr: error' "$S2/b2.log" | cut -c1-120)"
     fi
+    # **两条通道必须一致**（M3-288 第 76 轮）：`z build --cc=self` 与**手工直调**
+    # `zself out @src` 必须产出**逐字节相同**的引导二进制。直调被 `timeout` 截断时，
+    # 产物会"启动即退出、返回 0、什么都不做"，看起来像后端的静默 no-op —— 这条断言
+    # 把那种"测量假象"变成响亮的失败，而不是让人浪费一轮去查产品缺陷。
     if [ "$s2_bad" = "0" ]; then
+        if "$TMP/zself" "$S2/boot2.bin" "@$PWD/selfhost/calc.z" >"$S2/b3.log" 2>&1 \
+            && cmp -s "$S2/boot.bin" "$S2/boot2.bin"; then
+            ok "stage 2 channels agree: direct zself invocation and z build --cc=self produce byte-identical bootstrap binaries"
+        else
+            bad "stage 2 channels" "direct zself product differs from the z build --cc=self product (truncated build? see docs/self-hosting.md)"
+        fi
         ok "stage 2: a bootstrap binary built by our own backend compiles a program with a module const and matches the reference"
     else
         bad "stage 2 (const program)" "$s2_msg"
