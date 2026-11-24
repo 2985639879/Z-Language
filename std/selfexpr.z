@@ -12638,6 +12638,40 @@ fn fe_addr_of(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
     return c;
 }
 
+/// 初始化式是不是 `(&NAME[…]) as *mut T`（帧数组取址后转指针）？返回：
+///   0 = 不是；1 = 是，且 NAME 是**槽数组**（元素各占一个 8 字节槽、**递减**布局）；
+///   2 = 是，且 NAME 是**字节数组**（`[N]u8`，字节紧凑、升序）。
+fn fe_cast_frame_arr(src: str, a: usize, b: usize, so: *mut usize, sl: *mut usize, ns: usize,
+    ctx: *mut usize) -> usize {
+    var q = a;
+    ce_skip_ws(src, &mut q);
+    if (ce_peek(src, q) == 40) {
+        q += 1; // `(`
+        ce_skip_ws(src, &mut q);
+    }
+    if (q >= b or ce_peek(src, q) != 38) {
+        return 0;
+    }
+    q += 1; // `&`
+    if (kw_at(src, q, "mut")) {
+        q += 3;
+    }
+    ce_skip_ws(src, &mut q);
+    let o = q;
+    let e = sx_scan_ident(src, q);
+    if (e <= o) {
+        return 0;
+    }
+    let sym = fe_sym_find(so, sl, ns, src, o, e - o);
+    if (sym == usize_max() or *(ctx + FE_CTX_ARR + sym) == 0) {
+        return 0;
+    }
+    if (*(ctx + FE_CTX_U8SL + sym) == 1) {
+        return 2;
+    }
+    return 1;
+}
+
 /// 指针**写**语句：`*P = v;` / `* (P + k) = v;` / `(*P)[i] = v;` / `(*P).f = v;`。
 /// 返回新的代码偏移；**这条语句不是指针写**时原样返回 `usize_max()`（并保持 `*pos`
 /// 不动，让 fe_block 继续走别的分支）；解析到一半发现语形不对则 `*err = true`。
@@ -19651,8 +19685,28 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             if (ce_peek(src, ws0) != 42) {
                 let cw0 = fe_cast_width_in(src, wstart, *pos);
                 if (cw0 != 0) {
-                    init_hptr = true;
-                    init_w = cw0;
+                    // **帧数组取址不是堆指针**（M3-288 本轮，自举第 2 阶段那条静默错值的根因）：
+                    // `(&mut tbl[0]) as *mut usize`（tbl 是 `[N]usize`）里，地址是**递减**
+                    // 帧槽布局，而 `fe_cast_width_in` 只看 `as *mut T` 就把绑定标成
+                    // `FE_VK_HPTR`（**升序**、按宽度缩放）⇒ `*(p + 1)` 读到 base+8（相邻变量）。
+                    // 判据：来源是帧数组且**不是**字节数组（`[N]u8` 字节紧凑、地址升序，
+                    // 那种转换标 HPTR 才是对的）⇒ 保持"帧槽模型"（不标 HPTR）。
+                    // 元素宽度不是 8 的窄指针（`(&mut tbl[0]) as *mut u16`）显式拒绝：
+                    // 帧槽数组的元素在帧里各占 8 字节，按 2 字节步长访问必然错位。
+                    let fam0 = fe_cast_frame_arr(src, wstart, *pos, so, sl, *ns, ctx);
+                    if (fam0 == 1) {
+                        if (cw0 != 8) {
+                            fe_diag("selfexpr",
+                                "error[E0901]: 帧数组取址转窄指针 `(&NAME[i]) as *mut T`: ", src, wstart, *pos
+                                - wstart,
+                                "：帧槽数组的元素各占**一个 8 字节槽**（只有 `[N]u8` 是字节紧凑的），所以只能按 8 字节元素访问；把 T 换成 8 字节类型（`*mut usize` / `*mut u64`），或先用下标读进局部标量");
+                            * err = true;
+                            return c;
+                        }
+                    } else {
+                        init_hptr = true;
+                        init_w = cw0;
+                    }
                 }
             }
         }
@@ -21651,10 +21705,18 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             } else if (*(ctx + FE_CTX_VKIND + dsym) != FE_VK_HPTR) {
                                 // **帧槽指针：降序 8 字节槽**（`base - 8*i`）。堆指针是升序的，
                                 // 两个模型绝不能混 —— 混了就是静默错值（写路径同一个判据）。
+                                // **本轮补上缺失的 `shl rax,3`**：以前这里只有 `neg rax`，
+                                // 于是 `*(p + 1)` 算成 `base - 1`（差 7 字节）—— 与上面那条
+                                // 一起构成本轮那个静默错值。帧槽步长恒为 8 字节。
                                 *(code + c) = 0x48; // neg rax
                                 * (code + (c + 1)) = 0xf7;
                                 * (code + (c + 2)) = 0xd8;
                                 c += 3;
+                                * (code + c) = 0x48; // shl rax,3
+                                * (code + (c + 1)) = 0xc1;
+                                * (code + (c + 2)) = 0xe0;
+                                * (code + (c + 3)) = 3;
+                                c += 4;
                             }
                             * (code + c) = 0x48; // add rax,rcx → 地址
                             * (code + (c + 1)) = 0x01;

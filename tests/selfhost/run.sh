@@ -11518,6 +11518,55 @@ else
     bad "stage 2 gate: backend missing"
 fi
 
+
+# 127) **帧数组取地址成 `[*]T` 后的下标读**：`(&mut arr[0]) as *mut usize` 之后
+#      `*(p + 1)` 必须读到**元素 1**（帧里槽数组是**递减**布局：元素 k 在 rbp-8*(vbase+k+1)）。
+#      M3-288 第 63 轮实测：本后端曾把该指针判成"堆指针（升序）"，且 frame 分支漏了
+#      `shl rax,3` ⇒ `*(p+1)` 静默读到 0（影响**普通用户程序**，不只是自举）。
+if [ -x "$TMP/zself" ]; then
+    FA="$TMP/framearr"
+    rm -rf "$FA"; mkdir -p "$FA"
+    cat > "$FA/a1.z" <<'ZEOF'
+#![unsafe]
+
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    var tbl = [8]usize{ 11, 22, 33, 44, 55, 66, 77, 88 };
+    let p = (&mut tbl[0]) as *mut usize;
+    let a = *(p + 0);
+    let b = *(p + 1);
+    let c = *(p + 3);
+    io.print_int(a as i64);
+    io.print_int(b as i64);
+    io.print_int(c as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    fa_bad=0; fa_msg=""
+    if ./zig-out/bin/z build "$FA/a1.z" -o "$FA/ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FA/a1.z" -o "$FA/self.bin" >"$FA/self.log" 2>&1; then
+        chmod +x "$FA/ref.bin" "$FA/self.bin" 2>/dev/null
+        "$FA/ref.bin" >"$FA/ref.out" 2>&1; fa_rr=$?
+        "$FA/self.bin" >"$FA/self.out" 2>&1; fa_sr=$?
+        if [ "$fa_rr" != "$fa_sr" ] || ! cmp -s "$FA/ref.out" "$FA/self.out"; then
+            fa_bad=1; fa_msg="ref=[$(cat "$FA/ref.out")]/$fa_rr self=[$(cat "$FA/self.out")]/$fa_sr"
+        fi
+    else
+        fa_bad=1; fa_msg="build failed: $(tail -1 "$FA/self.log")"
+    fi
+    if [ "$fa_bad" = "0" ]; then
+        ok "frame-array pointer indexing: after (&mut tbl[0]) as *mut usize, *(p + k) reads element k (descending frame slots) and matches the reference"
+    else
+        bad "frame-array pointer indexing" "$fa_msg"
+    fi
+else
+    bad "frame-array pointer gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
