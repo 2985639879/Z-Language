@@ -1,0 +1,15 @@
+#![unsafe]
+module main;
+import std.io;
+fn main() -> i32 {
+    var a = [4]usize{ 1, 2, 3, 4 };
+    let p = (&mut a[0]) as *mut usize;
+    * p = 9;
+    * (p + 1) = 8;
+    * (p + 2) = 7;
+    io.print_int(a[0] as i64);
+    io.print_int(a[1] as i64);
+    io.print_int(a[2] as i64);
+    io.newline();
+    return 0;
+}

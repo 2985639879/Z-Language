@@ -1,0 +1,13 @@
+#![unsafe]
+module main;
+import std.io;
+fn main() -> i32 {
+    var b = [8]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    let q = (&mut b[0]) as *mut u8;
+    * q = 9;
+    * (q + 1) = 10;
+    io.print_int(b[0] as i64);
+    io.print_int(b[1] as i64);
+    io.newline();
+    return 0;
+}

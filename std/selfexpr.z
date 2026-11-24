@@ -13434,50 +13434,114 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             let ia4 = sx_scan_ident(src, cq);
             let il4 = ia4 - io4;
             cq = ia4;
-            if (il4 == 0) {
-                fe_diag("selfexpr", "error[E0901]: `*(P + ", src, cq, 1,
-                    "` 的偏移：--cc=self 只支持十进制字面量与标量变量偏移（单位 = 一格 = 8 字节）");
-                * err = true;
-                return c;
-            }
-            // **常量名作偏移**（M3-288）：`*(envp + CT_E_N) = 0;` —— 后端自己的源码大量使用。
-            // 标识符不是局部变量时先查 comptime 常量表，取到整数值就直接当字面量偏移；
-            // 不是常量才落到 `fe_addr_index_slot`（它负责具名拒绝其余形态）。
-            let csym2 = fe_sym_find(so, sl, *ns, src, io4, il4);
-            if (csym2 == usize_max()) {
-                let cki3 = fe_ctx_find_const(ctx, src, io4, il4);
-                if (cki3 != usize_max()) {
-                    let ckk3 = *(ctx + FE_CTX_K_K + cki3);
-                    if (ckk3 == CT_K_INT or ckk3 == CT_K_BOOL) {
-                        off = (*(ctx + FE_CTX_K_V + cki3)) as usize;
+            // **多偏移项 / 解引用偏移**（M3-288 第 90 轮，提前到 `il4 == 0` 之前）：
+            // `*(so + *ns) = v;` —— 偏移**以 `*` 开头**时 `sx_scan_ident` 什么也扫不到
+            // （`il4 == 0`），以前就直接具名拒绝；而后端自身源码大量用这种写法，
+            // 自举 stage-2 停在它上面。现在把**整个偏移表达式**交给 `fe_expr` 求值到
+            // 临时槽，再走既有的 `islot` 路径（下面的地址算法一行未改）。
+            var aft_k2 = cq;
+            ce_skip_ws(src, &mut aft_k2);
+            if (il4 == 0 or ce_peek(src, aft_k2) != 41) {
+                cq = io4 ^ 0; // 保持 io4 语义（偏移表达式起点）
+                let otmp0 = cg_slot_take(ctx, 1);
+                if (otmp0 == usize_max()) {
+                    *err = true;
+                    return c;
+                }
+                c = fe_expr(code, c, src, &mut cq, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                    nf, cs, cto, ctl, nc, ctx);
+                if (*err) {
+                    return c;
+                }
+                c = cg_st_q(code, c, otmp0);
+                islot = otmp0;
+                ce_skip_ws(src, &mut cq);
+                if (ce_peek(src, cq) == 41) {
+                    cq += 1;
+                } else {
+                    fe_diag("selfexpr", "error[E0901]: `*(P + <偏移表达式>)` 之后缺少 `)`", src, cq, 1,
+                        "");
+                    * err = true;
+                    return c;
+                }
+            } else {
+                if (il4 == 0) {
+                    fe_diag("selfexpr", "error[E0901]: `*(P + ", src, cq, 1,
+                        "` 的偏移：--cc=self 只支持十进制字面量与标量变量偏移（单位 = 一格 = 8 字节）");
+                    * err = true;
+                    return c;
+                }
+                // **常量名作偏移**（M3-288）：`*(envp + CT_E_N) = 0;` —— 后端自己的源码大量使用。
+                // 标识符不是局部变量时先查 comptime 常量表，取到整数值就直接当字面量偏移；
+                // 不是常量才落到 `fe_addr_index_slot`（它负责具名拒绝其余形态）。
+                // **多偏移项 / 解引用偏移**（M3-288 第 90 轮）：`*(ctx + FE_CTX_VKIND + *ns) = v;`
+                // 后端自身源码大量使用。以前只认"十进制字面量"或"单个标量变量"，
+                // 这类写法被具名拒绝、自举 stage-2 停在它上面。现在：标识符后面**不是** `)`
+                // 就把**整个偏移表达式**用 `fe_expr` 求值到临时槽，再走既有的 `islot` 路径
+                // （下面的地址算法一行未改，与单变量偏移完全同构）。
+                var aft_k = cq;
+                ce_skip_ws(src, &mut aft_k);
+                if (ce_peek(src, aft_k) != 41) {
+                    cq = io4; // 回到偏移表达式起点
+                    let otmp = cg_slot_take(ctx, 1);
+                    if (otmp == usize_max()) {
+                        *err = true;
+                        return c;
+                    }
+                    c = fe_expr(code, c, src, &mut cq, err, so, sl, ns, f_off, f_len, f_start,
+                        f_np, nf, cs, cto, ctl, nc, ctx);
+                    if (*err) {
+                        return c;
+                    }
+                    c = cg_st_q(code, c, otmp);
+                    islot = otmp;
+                    ce_skip_ws(src, &mut cq);
+                    if (ce_peek(src, cq) == 41) {
+                        cq += 1;
                     } else {
-                        fe_diag("selfexpr", "error[E0901]: `*(P + ", src, io4, il4,
-                            "` 的偏移是**非常量整数**的 comptime 常量（数组/字符串/结构体值不可作偏移）");
+                        fe_diag("selfexpr", "error[E0901]: `*(P + <偏移表达式>)` 之后缺少 `)`", src, cq,
+                            1, "");
                         * err = true;
                         return c;
                     }
                 } else {
-                    islot = fe_addr_index_slot(src, io4, il4, so, sl, *ns, ctx, err);
-                    if (*err) {
+                    let csym2 = fe_sym_find(so, sl, *ns, src, io4, il4);
+                    if (csym2 == usize_max()) {
+                        let cki3 = fe_ctx_find_const(ctx, src, io4, il4);
+                        if (cki3 != usize_max()) {
+                            let ckk3 = *(ctx + FE_CTX_K_K + cki3);
+                            if (ckk3 == CT_K_INT or ckk3 == CT_K_BOOL) {
+                                off = (*(ctx + FE_CTX_K_V + cki3)) as usize;
+                            } else {
+                                fe_diag("selfexpr", "error[E0901]: `*(P + ", src, io4, il4,
+                                    "` 的偏移是**非常量整数**的 comptime 常量（数组/字符串/结构体值不可作偏移）");
+                                * err = true;
+                                return c;
+                            }
+                        } else {
+                            islot = fe_addr_index_slot(src, io4, il4, so, sl, *ns, ctx, err);
+                            if (*err) {
+                                return c;
+                            }
+                        }
+                    } else {
+                        islot = fe_addr_index_slot(src, io4, il4, so, sl, *ns, ctx, err);
+                        if (*err) {
+                            return c;
+                        }
+                    }
+                    // **偏移必须是完整的**（M3-288 第 72 轮）：`+(P + i * 2)` 这种"标识符后面还有
+                    // 运算符"的形态以前被**静默截断**成 `i`，剩下的 `* 2)` 交给上层当乘法 ——
+                    // 生成程序直接段错误（实测 `*(p + i*2)` 参考输出 33、我们 rc=139）。
+                    // 这里要求偏移表达式之后**紧跟 `)`**，否则具名拒绝。
+                    ce_skip_ws(src, &mut cq);
+                    if (ce_peek(src, cq) != 41) {
+                        fe_diag("selfexpr", "error[E0901]: `*(P + <偏移>)` 的偏移只能是十进制字面量或单个标量变量",
+                            src, io4, il4, "`+` 右侧只支持一个完整的偏移项；复合表达式（如 `i * 2`）请先用 `let` 绑定成变量");
+                        * err = true;
                         return c;
                     }
                 }
-            } else {
-                islot = fe_addr_index_slot(src, io4, il4, so, sl, *ns, ctx, err);
-                if (*err) {
-                    return c;
-                }
-            }
-            // **偏移必须是完整的**（M3-288 第 72 轮）：`+(P + i * 2)` 这种"标识符后面还有
-            // 运算符"的形态以前被**静默截断**成 `i`，剩下的 `* 2)` 交给上层当乘法 ——
-            // 生成程序直接段错误（实测 `*(p + i*2)` 参考输出 33、我们 rc=139）。
-            // 这里要求偏移表达式之后**紧跟 `)`**，否则具名拒绝。
-            ce_skip_ws(src, &mut cq);
-            if (ce_peek(src, cq) != 41) {
-                fe_diag("selfexpr", "error[E0901]: `*(P + <偏移>)` 的偏移只能是十进制字面量或单个标量变量", src, io4,
-                    il4, "`+` 右侧只支持一个完整的偏移项；复合表达式（如 `i * 2`）请先用 `let` 绑定成变量");
-                * err = true;
-                return c;
             }
         }
         ce_skip_ws(src, &mut cq);

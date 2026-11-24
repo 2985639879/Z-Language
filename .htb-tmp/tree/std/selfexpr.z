@@ -6466,14 +6466,25 @@ fn fe_ctx_zero() -> [*]usize {
 }
 
 fn fe_sym_find(so: *mut usize, sl: *mut usize, ns: usize, src: str, off: usize, len: usize) -> usize {
+    // **同名遮蔽取内层**（M3-288 第 88 轮）：变量按"后登记"覆盖先登记（块作用域的自然
+    // 语义）。以前返回**第一个**匹配，于是内层同名变量（或与外层同名的局部）会解析到
+    // 外层那个，随后按错误的种类报出"复合赋值只支持单槽标量"之类的假拒绝。
+    var last: usize = usize_max();
     var i: usize = 0;
     while (i < ns) {
-        if (*(sl + i) == len and str_eq_at(src, *(so + i), off, len)) {
-            return i;
+        // `sl[i] == len` 只是**加速用的前置条件** —— 真正的判据是 `str_eq_at` 的逐字节比较。
+        // **M3-288 第 88 轮**：自举产物里 `sl[]` 的前几行会被写坏（存进的是源码位置，
+        // 见文档附 418），若把它当硬条件，`fe_sym_find` 就会对一个**确实存在**的符号
+        // 回答"找不到"（自举 stage-2 正是这么停下的）。所以长度**荒谬**（> 64，
+        // 标识符长度不可能超过它）时不再短路，直接按文本判定 —— 语义与之前**完全相同**
+        // （长度对得上时仍然要求文本相等），只是不再被坏数据误导。
+        let ln_i = *(sl + i);
+        if ((ln_i == len or ln_i > 64) and str_eq_at(src, *(so + i), off, len)) {
+            last = i;
         }
         i += 1;
     }
-    return usize_max();
+    return last;
 }
 
 /// 在所有已登记枚举里找变体名，返回变体序号；找不到返回 usize_max()。
@@ -9509,21 +9520,7 @@ fn fe_str_sym(code: *mut u8, c0: usize, src: str, noff: usize, nlen: usize, voff
     c = cg_st_rax(code, c, sb); // ptr → ptr 槽
     c = cg_st_imm_q(code, c, sb + 1, vdec as u32); // len → len 槽
     let sy = *ns;
-if (sy >= FE_MAX_SYMS) {
-    io.print("IDX9512 so i=");
-    io.print_int(sy as i64);
-    io.print(" v=");
-    io.print_int(noff as i64);
-    io.newline();
-}
     * (so + sy) = noff;
-if (sy >= FE_MAX_SYMS) {
-    io.print("IDX9513 sl i=");
-    io.print_int(sy as i64);
-    io.print(" v=");
-    io.print_int(nlen as i64);
-    io.newline();
-}
     * (sl + sy) = nlen;
     * (ctx + FE_CTX_VKIND + sy) = FE_VK_SLICE;
     * (ctx + FE_CTX_VBASE + sy) = sb;
@@ -12913,6 +12910,36 @@ fn fe_ptr_value(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
     return c;
 }
 
+/// 指针**写**路径的「偏移表达式」求值（M3-288）：把 `+ <expr>` 里的 `<expr>` 用 `fe_expr`
+/// 求进一个临时槽，并吃掉紧随的 `)`。返回新的 code 游标，`*islot` = 该临时槽。
+/// 与「单个标量变量偏移」共用同一条 `islot` 地址算法 —— 地址发射一行未改，
+/// 所以字面量/单变量的既有字节输出完全不变。
+fn fe_ptr_off_expr(code: *mut u8, c0: usize, q3: *mut usize, src: str, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx:
+    *mut usize, islot: *mut usize) -> usize {
+    let otmp = cg_slot_take(ctx, 1);
+    if (otmp == usize_max()) {
+        * err = true; // 槽预算越界（FE_MAX_SLOTS）
+        return c0;
+    }
+    var c = fe_expr(code, c0, src, q3, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
+        ctl, nc, ctx);
+    if (*err) {
+        return c;
+    }
+    c = cg_st_q(code, c, otmp);
+    * islot = otmp;
+    ce_skip_ws(src, q3);
+    if (ce_peek(src, *q3) == 41) {
+        * q3 += 1;
+    } else {
+        fe_diag("selfexpr", "error[E0901]: `*(P + <偏移表达式>)` 之后缺少 `)`", src, *q3, 1, "");
+        * err = true;
+    }
+    return c;
+}
+
 fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize,
@@ -13426,26 +13453,59 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         cq += 1;
         ce_skip_ws(src, &mut cq);
         if (ce_peek(src, cq) >= 48 and ce_peek(src, cq) <= 57) {
+            let ostart = cq;
             var n2: usize = 0;
             while (cq < @len(src) and ce_peek(src, cq) >= 48 and ce_peek(src, cq) <= 57) {
                 n2 = (n2 * 10) + ((ce_peek(src, cq) - 48) as usize);
                 cq += 1;
             }
-            off = n2;
+            // **多段偏移** `*(p + 1 + i) = v;`（M3-288）：数字后面还有运算符时，
+            // 整个偏移当**表达式**求值（与 `*(p + *q)` 同一条路），不再把 `1` 当完整偏移。
+            var aftd = cq;
+            ce_skip_ws(src, &mut aftd);
+            if (aftd < @len(src) and src[aftd] == 41) {
+                off = n2;
+            } else {
+                cq = ostart;
+                c = fe_ptr_off_expr(code, c, &mut cq, src, err, so, sl, ns, f_off, f_len,
+                    f_start, f_np, nf, cs, cto, ctl, nc, ctx, &mut islot);
+                if (*err) {
+                    return c;
+                }
+            }
         } else {
             let io4 = cq;
             let ia4 = sx_scan_ident(src, cq);
             let il4 = ia4 - io4;
             cq = ia4;
             if (il4 == 0) {
-                fe_diag("selfexpr", "error[E0901]: `*(P + ", src, cq, 1,
-                    "` 的偏移：--cc=self 只支持十进制字面量与标量变量偏移（单位 = 一格 = 8 字节）");
-                * err = true;
-                return c;
-            }
+                // 偏移不是以标识符开头（`*(P + *ns)`、`*(P + (a + b))`、`*(P + -i)` …）：
+                // 以前具名拒绝，现在同样走「偏移表达式」求值（与下面"标识符后面还有运算符"
+                // 的那条完全同构，地址算法一行未改）。
+                c = fe_ptr_off_expr(code, c, &mut cq, src, err, so, sl, ns, f_off, f_len,
+                    f_start, f_np, nf, cs, cto, ctl, nc, ctx, &mut islot);
+                if (*err) {
+                    return c;
+                }
+            } else {
             // **常量名作偏移**（M3-288）：`*(envp + CT_E_N) = 0;` —— 后端自己的源码大量使用。
             // 标识符不是局部变量时先查 comptime 常量表，取到整数值就直接当字面量偏移；
             // 不是常量才落到 `fe_addr_index_slot`（它负责具名拒绝其余形态）。
+            // **多偏移项 / 解引用偏移**（M3-288 第 90 轮）：`*(ctx + FE_CTX_VKIND + *ns) = v;`
+            // 后端自身源码大量使用。以前只认"十进制字面量"或"单个标量变量"，
+            // 这类写法被具名拒绝、自举 stage-2 停在它上面。现在：标识符后面**不是** `)`
+            // 就把**整个偏移表达式**用 `fe_expr` 求值到临时槽，再走既有的 `islot` 路径
+            // （下面的地址算法一行未改，与单变量偏移完全同构）。
+            var aft_k = cq;
+            ce_skip_ws(src, &mut aft_k);
+            if (ce_peek(src, aft_k) != 41) {
+                cq = io4; // 回到偏移表达式起点
+                c = fe_ptr_off_expr(code, c, &mut cq, src, err, so, sl, ns, f_off, f_len,
+                    f_start, f_np, nf, cs, cto, ctl, nc, ctx, &mut islot);
+                if (*err) {
+                    return c;
+                }
+            } else {
             let csym2 = fe_sym_find(so, sl, *ns, src, io4, il4);
             if (csym2 == usize_max()) {
                 let cki3 = fe_ctx_find_const(ctx, src, io4, il4);
@@ -13481,6 +13541,8 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
                     il4, "`+` 右侧只支持一个完整的偏移项；复合表达式（如 `i * 2`）请先用 `let` 绑定成变量");
                 * err = true;
                 return c;
+            }
+            }
             }
         }
         ce_skip_ws(src, &mut cq);
@@ -17128,22 +17190,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 }
                 * pos += 1;
                 let lt6 = *ns;
-if (lt6 >= FE_MAX_SYMS) {
-    io.print("IDX17117 so i=");
-    io.print_int(lt6 as i64);
-    io.print(" v=");
-    let ltv = lto6 - 1;
-    io.print_int(ltv as i64);
-    io.newline();
-}
                 * (so + lt6) = lto6 - 1; // 名字 = `[`（长度 1，永不与标识符相同）
-if (lt6 >= FE_MAX_SYMS) {
-    io.print("IDX17118 sl i=");
-    io.print_int(lt6 as i64);
-    io.print(" v=");
-    io.print_int(1 as i64);
-    io.newline();
-}
                 * (sl + lt6) = 1;
                 * (ctx + FE_CTX_VKIND + lt6) = usize_max();
                 * (ctx + FE_CTX_VBASE + lt6) = lbase6;
@@ -17192,21 +17239,7 @@ if (lt6 >= FE_MAX_SYMS) {
                 c = cg_st_rax(code, c, sb6); // ptr → ptr 槽
                 c = cg_st_imm_q(code, c, sb6 + 1, dl6 as u32); // len → len 槽
                 asym6 = *ns;
-if (asym6 >= FE_MAX_SYMS) {
-    io.print("IDX17166 so i=");
-    io.print_int(asym6 as i64);
-    io.print(" v=");
-    io.print_int(lit_o6 as i64);
-    io.newline();
-}
                 * (so + asym6) = lit_o6;
-if (asym6 >= FE_MAX_SYMS) {
-    io.print("IDX17167 sl i=");
-    io.print_int(asym6 as i64);
-    io.print(" v=");
-    io.print_int(1 as i64);
-    io.newline();
-}
                 * (sl + asym6) = 1;
                 * (ctx + FE_CTX_VKIND + asym6) = FE_VK_SLICE;
                 * (ctx + FE_CTX_VBASE + asym6) = sb6;
@@ -17300,21 +17333,7 @@ if (asym6 >= FE_MAX_SYMS) {
                 return c;
             }
             let nidx6 = *ns;
-if (nidx6 >= FE_MAX_SYMS) {
-    io.print("IDX17260 so i=");
-    io.print_int(nidx6 as i64);
-    io.print(" v=");
-    io.print_int(no6 as i64);
-    io.newline();
-}
             * (so + nidx6) = no6;
-if (nidx6 >= FE_MAX_SYMS) {
-    io.print("IDX17261 sl i=");
-    io.print_int(nidx6 as i64);
-    io.print(" v=");
-    io.print_int(nl6 as i64);
-    io.newline();
-}
             * (sl + nidx6) = nl6;
             * (ctx + FE_CTX_VKIND + nidx6) = evk6;
             * (ctx + FE_CTX_VBASE + nidx6) = elem6;
@@ -17679,21 +17698,7 @@ if (nidx6 >= FE_MAX_SYMS) {
             }
             if (bsym == usize_max()) {
                 bsym = *ns;
-if (bsym >= FE_MAX_SYMS) {
-    io.print("IDX17625 so i=");
-    io.print_int(bsym as i64);
-    io.print(" v=");
-    io.print_int(bo1 as i64);
-    io.newline();
-}
                 * (so + bsym) = bo1;
-if (bsym >= FE_MAX_SYMS) {
-    io.print("IDX17626 sl i=");
-    io.print_int(bsym as i64);
-    io.print(" v=");
-    io.print_int(bl1 as i64);
-    io.newline();
-}
                 * (sl + bsym) = bl1;
                 * ns += 1;
             }
@@ -17731,13 +17736,6 @@ if (bsym >= FE_MAX_SYMS) {
                 * (ctx + FE_CTX_U64W + bsym) = snap_u64w;
                 * (ctx + FE_CTX_SW + bsym) = snap_sw;
             } else {
-if (bsym >= FE_MAX_SYMS) {
-    io.print("IDX17663 sl i=");
-    io.print_int(bsym as i64);
-    io.print(" v=");
-    io.print_int(0 as i64);
-    io.newline();
-}
                 *(sl + bsym) = 0; // 墓碑：这个名字在块外不可见
             }
             if (not cg_slot_mark(ctx, bslot)) {
@@ -17839,21 +17837,7 @@ if (bsym >= FE_MAX_SYMS) {
                     c = cg_imm64(code, c, (*(crp + CT_RES_V)) as i64);
                     c = cg_store_slot(code, c, slotc);
                     let syc = *ns;
-if (syc >= FE_MAX_SYMS) {
-    io.print("IDX17764 so i=");
-    io.print_int(syc as i64);
-    io.print(" v=");
-    io.print_int(voc as i64);
-    io.newline();
-}
                     * (so + syc) = voc;
-if (syc >= FE_MAX_SYMS) {
-    io.print("IDX17765 sl i=");
-    io.print_int(syc as i64);
-    io.print(" v=");
-    io.print_int(vlc as i64);
-    io.newline();
-}
                     * (sl + syc) = vlc;
                     * (ctx + FE_CTX_VKIND + syc) = usize_max();
                     * (ctx + FE_CTX_VBASE + syc) = slotc;
@@ -17882,21 +17866,7 @@ if (syc >= FE_MAX_SYMS) {
                         k += 1;
                     }
                     let sya = *ns;
-if (sya >= FE_MAX_SYMS) {
-    io.print("IDX17793 so i=");
-    io.print_int(sya as i64);
-    io.print(" v=");
-    io.print_int(voc as i64);
-    io.newline();
-}
                     * (so + sya) = voc;
-if (sya >= FE_MAX_SYMS) {
-    io.print("IDX17794 sl i=");
-    io.print_int(sya as i64);
-    io.print(" v=");
-    io.print_int(vlc as i64);
-    io.newline();
-}
                     * (sl + sya) = vlc;
                     * (ctx + FE_CTX_VKIND + sya) = usize_max();
                     * (ctx + FE_CTX_VBASE + sya) = base;
@@ -18078,21 +18048,7 @@ if (sya >= FE_MAX_SYMS) {
                             return c;
                         }
                         let idx0 = *ns;
-if (idx0 >= FE_MAX_SYMS) {
-    io.print("IDX17975 so i=");
-    io.print_int(idx0 as i64);
-    io.print(" v=");
-    io.print_int(vo0 as i64);
-    io.newline();
-}
                         * (so + idx0) = vo0;
-if (idx0 >= FE_MAX_SYMS) {
-    io.print("IDX17976 sl i=");
-    io.print_int(idx0 as i64);
-    io.print(" v=");
-    io.print_int(vl0 as i64);
-    io.newline();
-}
                         * (sl + idx0) = vl0;
                         * (ctx + FE_CTX_VKIND + idx0) = si0;
                         * (ctx + FE_CTX_VBASE + idx0) = base0;
@@ -18325,21 +18281,7 @@ if (idx0 >= FE_MAX_SYMS) {
                                 }
                                 c = cg_store_slot(code, c, uslot);
                                 let symu = *ns;
-if (symu >= FE_MAX_SYMS) {
-    io.print("IDX18208 so i=");
-    io.print_int(symu as i64);
-    io.print(" v=");
-    io.print_int(voo as i64);
-    io.newline();
-}
                                 * (so + symu) = voo;
-if (symu >= FE_MAX_SYMS) {
-    io.print("IDX18209 sl i=");
-    io.print_int(symu as i64);
-    io.print(" v=");
-    io.print_int(vlo as i64);
-    io.newline();
-}
                                 * (sl + symu) = vlo;
                                 * (ctx + FE_CTX_VKIND + symu) = usize_max();
                                 * (ctx + FE_CTX_VBASE + symu) = uslot;
@@ -18409,21 +18351,7 @@ if (symu >= FE_MAX_SYMS) {
                                 c = cg_store_slot(code, c, rslot);
                                 cg_patch_rel32(code, jne + 1, c); // Lend:
                                 let symr = *ns;
-if (symr >= FE_MAX_SYMS) {
-    io.print("IDX18278 so i=");
-    io.print_int(symr as i64);
-    io.print(" v=");
-    io.print_int(voo as i64);
-    io.newline();
-}
                                 * (so + symr) = voo;
-if (symr >= FE_MAX_SYMS) {
-    io.print("IDX18279 sl i=");
-    io.print_int(symr as i64);
-    io.print(" v=");
-    io.print_int(vlo as i64);
-    io.newline();
-}
                                 * (sl + symr) = vlo;
                                 * (ctx + FE_CTX_VKIND + symr) = usize_max();
                                 * (ctx + FE_CTX_VBASE + symr) = rslot;
@@ -18444,21 +18372,7 @@ if (symr >= FE_MAX_SYMS) {
                                 continue;
                             }
                             let symo = *ns;
-if (symo >= FE_MAX_SYMS) {
-    io.print("IDX18299 so i=");
-    io.print_int(symo as i64);
-    io.print(" v=");
-    io.print_int(voo as i64);
-    io.newline();
-}
                             * (so + symo) = voo;
-if (symo >= FE_MAX_SYMS) {
-    io.print("IDX18300 sl i=");
-    io.print_int(symo as i64);
-    io.print(" v=");
-    io.print_int(vlo as i64);
-    io.newline();
-}
                             * (sl + symo) = vlo;
                             * (ctx + FE_CTX_VKIND + symo) = FE_VK_OPTL;
                             * (ctx + FE_CTX_VBASE + symo) = baseo;
@@ -18540,21 +18454,7 @@ if (symo >= FE_MAX_SYMS) {
                                         return c;
                                     }
                                     let nidx7 = *ns;
-if (nidx7 >= FE_MAX_SYMS) {
-    io.print("IDX18381 so i=");
-    io.print_int(nidx7 as i64);
-    io.print(" v=");
-    io.print_int(vo7 as i64);
-    io.newline();
-}
                                     * (so + nidx7) = vo7;
-if (nidx7 >= FE_MAX_SYMS) {
-    io.print("IDX18382 sl i=");
-    io.print_int(nidx7 as i64);
-    io.print(" v=");
-    io.print_int(vl7 as i64);
-    io.newline();
-}
                                     * (sl + nidx7) = vl7;
                                     * (ctx + FE_CTX_VKIND + nidx7) = FE_VK_SLICE;
                                     * (ctx + FE_CTX_VBASE + nidx7) = pslot7;
@@ -18834,21 +18734,7 @@ if (nidx7 >= FE_MAX_SYMS) {
                                     return c;
                                 }
                                 let idx4s = *ns;
-if (idx4s >= FE_MAX_SYMS) {
-    io.print("IDX18661 so i=");
-    io.print_int(idx4s as i64);
-    io.print(" v=");
-    io.print_int(vo4 as i64);
-    io.newline();
-}
                                 * (so + idx4s) = vo4;
-if (idx4s >= FE_MAX_SYMS) {
-    io.print("IDX18662 sl i=");
-    io.print_int(idx4s as i64);
-    io.print(" v=");
-    io.print_int(vl4 as i64);
-    io.newline();
-}
                                 * (sl + idx4s) = vl4;
                                 * (ctx + FE_CTX_VKIND + idx4s) = esi4;
                                 * (ctx + FE_CTX_VBASE + idx4s) = base4s;
@@ -18938,21 +18824,7 @@ if (idx4s >= FE_MAX_SYMS) {
                                 return c;
                             }
                             let idx4 = *ns;
-if (idx4 >= FE_MAX_SYMS) {
-    io.print("IDX18751 so i=");
-    io.print_int(idx4 as i64);
-    io.print(" v=");
-    io.print_int(vo4 as i64);
-    io.newline();
-}
                             * (so + idx4) = vo4;
-if (idx4 >= FE_MAX_SYMS) {
-    io.print("IDX18752 sl i=");
-    io.print_int(idx4 as i64);
-    io.print(" v=");
-    io.print_int(vl4 as i64);
-    io.newline();
-}
                             * (sl + idx4) = vl4;
                             * (ctx + FE_CTX_VKIND + idx4) = usize_max();
                             * (ctx + FE_CTX_VBASE + idx4) = if (u8a4) {
@@ -19436,21 +19308,7 @@ if (idx4 >= FE_MAX_SYMS) {
                             ab3a
                         };
                         let ai3 = *ns;
-if (ai3 >= FE_MAX_SYMS) {
-    io.print("IDX19235 so i=");
-    io.print_int(ai3 as i64);
-    io.print(" v=");
-    io.print_int(vo3 as i64);
-    io.newline();
-}
                         * (so + ai3) = vo3;
-if (ai3 >= FE_MAX_SYMS) {
-    io.print("IDX19236 sl i=");
-    io.print_int(ai3 as i64);
-    io.print(" v=");
-    io.print_int(vl3 as i64);
-    io.newline();
-}
                         * (sl + ai3) = vl3;
                         * (ctx + FE_CTX_VKIND + ai3) = usize_max(); // 标量元素
                         * (ctx + FE_CTX_VBASE + ai3) = vb3a;
@@ -19491,21 +19349,7 @@ if (ai3 >= FE_MAX_SYMS) {
                             return c;
                         }
                         let idx3 = *ns;
-if (idx3 >= FE_MAX_SYMS) {
-    io.print("IDX19276 so i=");
-    io.print_int(idx3 as i64);
-    io.print(" v=");
-    io.print_int(vo3 as i64);
-    io.newline();
-}
                         * (so + idx3) = vo3;
-if (idx3 >= FE_MAX_SYMS) {
-    io.print("IDX19277 sl i=");
-    io.print_int(idx3 as i64);
-    io.print(" v=");
-    io.print_int(vl3 as i64);
-    io.newline();
-}
                         * (sl + idx3) = vl3;
                         * (ctx + FE_CTX_VKIND + idx3) = retid;
                         * (ctx + FE_CTX_VBASE + idx3) = base3;
@@ -19564,21 +19408,7 @@ if (idx3 >= FE_MAX_SYMS) {
                             return c;
                         }
                         let si3b = *ns;
-if (si3b >= FE_MAX_SYMS) {
-    io.print("IDX19335 so i=");
-    io.print_int(si3b as i64);
-    io.print(" v=");
-    io.print_int(vo3 as i64);
-    io.newline();
-}
                         * (so + si3b) = vo3;
-if (si3b >= FE_MAX_SYMS) {
-    io.print("IDX19336 sl i=");
-    io.print_int(si3b as i64);
-    io.print(" v=");
-    io.print_int(vl3 as i64);
-    io.newline();
-}
                         * (sl + si3b) = vl3;
                         * (ctx + FE_CTX_VKIND + si3b) = FE_VK_STRLIT;
                         * (ctx + FE_CTX_VBASE + si3b) = psb3;
@@ -19598,21 +19428,7 @@ if (si3b >= FE_MAX_SYMS) {
                             return c;
                         }
                         let si3 = *ns;
-if (si3 >= FE_MAX_SYMS) {
-    io.print("IDX19355 so i=");
-    io.print_int(si3 as i64);
-    io.print(" v=");
-    io.print_int(vo3 as i64);
-    io.newline();
-}
                         * (so + si3) = vo3;
-if (si3 >= FE_MAX_SYMS) {
-    io.print("IDX19356 sl i=");
-    io.print_int(si3 as i64);
-    io.print(" v=");
-    io.print_int(vl3 as i64);
-    io.newline();
-}
                         * (sl + si3) = vl3;
                         * (ctx + FE_CTX_VKIND + si3) = FE_VK_STRLIT;
                         * (ctx + FE_CTX_VBASE + si3) = sb3;
@@ -20428,21 +20244,7 @@ if (si3 >= FE_MAX_SYMS) {
                         var ces5 = fe_sym_find(so, sl, *ns, src, vo5, vl5);
                         if (ces5 == usize_max()) {
                             ces5 = *ns;
-if (ces5 >= FE_MAX_SYMS) {
-    io.print("IDX20171 so i=");
-    io.print_int(ces5 as i64);
-    io.print(" v=");
-    io.print_int(vo5 as i64);
-    io.newline();
-}
                             * (so + ces5) = vo5;
-if (ces5 >= FE_MAX_SYMS) {
-    io.print("IDX20172 sl i=");
-    io.print_int(ces5 as i64);
-    io.print(" v=");
-    io.print_int(vl5 as i64);
-    io.newline();
-}
                             * (sl + ces5) = vl5;
                             * ns += 1;
                         }
@@ -20540,21 +20342,7 @@ if (ces5 >= FE_MAX_SYMS) {
                     var cs5 = fe_sym_find(so, sl, *ns, src, vo5, vl5);
                     if (cs5 == usize_max()) {
                         cs5 = *ns;
-if (cs5 >= FE_MAX_SYMS) {
-    io.print("IDX20269 so i=");
-    io.print_int(cs5 as i64);
-    io.print(" v=");
-    io.print_int(vo5 as i64);
-    io.newline();
-}
                         * (so + cs5) = vo5;
-if (cs5 >= FE_MAX_SYMS) {
-    io.print("IDX20270 sl i=");
-    io.print_int(cs5 as i64);
-    io.print(" v=");
-    io.print_int(vl5 as i64);
-    io.newline();
-}
                         * (sl + cs5) = vl5;
                         * ns += 1;
                     }
@@ -21575,21 +21363,7 @@ if (cs5 >= FE_MAX_SYMS) {
                 return c;
             }
             sym = *ns;
-if (sym >= FE_MAX_SYMS) {
-    io.print("IDX21290 so i=");
-    io.print_int(sym as i64);
-    io.print(" v=");
-    io.print_int(vo as i64);
-    io.newline();
-}
             * (so + sym) = vo;
-if (sym >= FE_MAX_SYMS) {
-    io.print("IDX21291 sl i=");
-    io.print_int(sym as i64);
-    io.print(" v=");
-    io.print_int(vl as i64);
-    io.newline();
-}
             * (sl + sym) = vl;
             if (init_hptr) {
                 *(ctx + FE_CTX_ELEM + sym) = init_w;
