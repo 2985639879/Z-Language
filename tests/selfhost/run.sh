@@ -11567,6 +11567,52 @@ else
     bad "frame-array pointer gate: backend missing"
 fi
 
+
+# 128) **空语句 `;`**：块语句（`for`/`if`/`while`）后多写一个 `;` 是常见手写习惯，
+#      参考实现接受（多余的分号就是一个空语句）。本后端曾把它当"不支持的语句形态"拒绝。
+if [ -x "$TMP/zself" ]; then
+    ES="$TMP/emptystmt"
+    rm -rf "$ES"; mkdir -p "$ES"
+    cat > "$ES/a1.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    var t: usize = 0;
+    var a = [3]usize{ 1, 2, 3 };
+    for x in a {
+        t += x;
+    };
+    if (t > 0) {
+        t += 10;
+    };
+    io.print_int(t as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    es_bad=0; es_msg=""
+    if ./zig-out/bin/z build "$ES/a1.z" -o "$ES/ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$ES/a1.z" -o "$ES/self.bin" >"$ES/self.log" 2>&1; then
+        chmod +x "$ES/ref.bin" "$ES/self.bin" 2>/dev/null
+        "$ES/ref.bin" >"$ES/ref.out" 2>&1; es_rr=$?
+        "$ES/self.bin" >"$ES/self.out" 2>&1; es_sr=$?
+        if [ "$es_rr" != "$es_sr" ] || ! cmp -s "$ES/ref.out" "$ES/self.out"; then
+            es_bad=1; es_msg="ref=[$(cat "$ES/ref.out")]/$es_rr self=[$(cat "$ES/self.out")]/$es_sr"
+        fi
+    else
+        es_bad=1; es_msg="build failed: $(grep -m1 'selfexpr: error' "$ES/self.log" | cut -c1-120)"
+    fi
+    if [ "$es_bad" = "0" ]; then
+        ok "empty statement: a stray `;` after a block statement is accepted and emits nothing (matches the reference)"
+    else
+        bad "empty statement" "$es_msg"
+    fi
+else
+    bad "empty statement gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
