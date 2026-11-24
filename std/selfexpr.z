@@ -3806,7 +3806,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_LCONT2 != FE_CTX_E_PW + FE_CTX_E_PW_N or FE_CTX_LBRK2 != FE_CTX_LCONT2 +
         FE_LDEPTH_MAX or FE_CTX_LBRKN2 != FE_CTX_LBRK2 + FE_LDEPTH_MAX * FE_LBRK_STRIDE or
         FE_CTX_RETA != FE_CTX_LBRKN2 + FE_LDEPTH_MAX or FE_CTX_RETU != FE_CTX_RETA + 1 or
-        FE_CTX_SIZE != FE_CTX_RETU + 1) {
+        FE_CTX_CDEPTH != FE_CTX_RETU + 1 or FE_CTX_CDONE != FE_CTX_CDEPTH + 1 or FE_CTX_CRJ !=
+        FE_CTX_CDONE + 1 or FE_CTX_CRJN != FE_CTX_CRJ + 1 or FE_CTX_SIZE != FE_CTX_CRJN + 1) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
             "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -3842,7 +3843,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_MAX_FNS or FE_CTX_LCONT2 != FE_CTX_E_PW + FE_CTX_E_PW_N or FE_CTX_LBRK2 != FE_CTX_LCONT2
         + FE_LDEPTH_MAX or FE_CTX_LBRKN2 != FE_CTX_LBRK2 + FE_LDEPTH_MAX * FE_LBRK_STRIDE or
         FE_CTX_RETA != FE_CTX_LBRKN2 + FE_LDEPTH_MAX or FE_CTX_RETU != FE_CTX_RETA + 1 or
-        FE_CTX_SIZE != FE_CTX_RETU + 1) {
+        FE_CTX_CDEPTH != FE_CTX_RETU + 1 or FE_CTX_CDONE != FE_CTX_CDEPTH + 1 or FE_CTX_CRJ !=
+        FE_CTX_CDONE + 1 or FE_CTX_CRJN != FE_CTX_CRJ + 1 or FE_CTX_SIZE != FE_CTX_CRJN + 1) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：数据段/重定位区必须整体落在定宽表区之后）",
             "：这是**后端自身的缺陷**（插表/抬上限时漏了同步常量），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -5247,6 +5249,14 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         };
         let prj: *mut usize = rj_raw as *mut usize;
         var nrj: usize = 0;
+        // **表达式位置的值 `if`（`fe_if_value_expr`）的函数体状态**（见 FE_CTX_CDONE 的说明）：
+        // `fe_if_chain` 要 done / rj / nrj / depth 四个通道，而表达式发射器拿不到它们。
+        // 这里在每个函数开头登记一次；`return` 落点照旧记进 `prj`/`nrj`、末尾统一回填。
+        // CDEPTH 由 `fe_block` 的包装层维护，初值 "不在块里"。
+        * (ctx + FE_CTX_CDONE) = pdone as usize;
+        * (ctx + FE_CTX_CRJ) = prj as usize;
+        * (ctx + FE_CTX_CRJN) = (&mut nrj) as usize;
+        * (ctx + FE_CTX_CDEPTH) = usize_max();
         c = fe_block(code, c, src, &mut pos, &mut err, sym_off as *mut usize, sym_len as *mut usize,
             &mut nsym, f_off as *mut usize, f_len as *mut usize, f_start as *mut usize, f_nparams as
             *mut usize, nf, call_site as *mut usize, call_to_off as *mut usize, call_to_len as *mut usize,
@@ -6183,7 +6193,30 @@ const FE_CTX_RETA: usize = 78617;
 /// 与 8 字节槽数组（步长 8、元素 0 在最高地址）**布局不同**，所以返回拷贝要按字节做。
 /// 目标空间的"原点"两种情况都等于 `rbp-8*(VBASE+1)`，只是推进方向相反。
 const FE_CTX_RETU: usize = 78618;
-const FE_CTX_SIZE: usize = 78619;
+/// **表达式位置的值 `if`（`fe_if_value_expr`）要用的四个"函数体状态"**。
+///
+/// `fe_if_chain`（唯一的 if 链发射器）的签名要 depth / done / rj / nrj / data 五个通道；
+/// 其中 `data` 早就在 ctx 里（FE_CTX_DATA_PTR），剩下四个本来是 `fe_block` 的**形参**，
+/// 而表达式发射器（`fe_primary` / `fe_expr`）拿不到它们 —— 这就是
+///     `io.print_int(if (v) { 1 } else { 0 });`
+/// 一直编不过的全部原因：`if` 在实参位置被当成"调用一个叫 `if` 的函数"（标识符后紧跟
+/// `(` 就是调用），`(v)` 被当实参表吃掉，剩下的 `{ 1 } else { 0 }` 再没有产生式。
+///
+/// 为什么放 ctx 而不是给 fe_expr/fe_primary 再加四个形参：那两族函数的参数表已经
+/// 18 个、调用点 40+ 处，逐个透传的改动面与出错面都远大于四个 ctx 格子；而 ctx 本来
+/// 就是"当前编译状态"的载体（槽水位、循环深度、LASTK、DATA_PTR 都在里面）。
+///
+/// 取值纪律（缺一不可，否则**具名拒绝**，绝不按 0 层深度发码 —— depth 决定 LASTK 的下标）：
+///   * CDEPTH = 当前**块深度**。由 `fe_block` 的包装层在进入时写、退出时恢复；
+///     初值 usize_max()（= 不在任何块里）。
+///   * CDONE  = 函数体的 `done` 指针（`return` 会把它置 1）。
+///   * CRJ    = 返回点表指针；CRJN = 返回点表计数器的指针。
+///     三个都由 `compile_fn_core` 在**每个函数**开头重新登记（`return` 记点、末尾统一回填）。
+const FE_CTX_CDEPTH: usize = 78619;
+const FE_CTX_CDONE: usize = 78620;
+const FE_CTX_CRJ: usize = 78621;
+const FE_CTX_CRJN: usize = 78622;
+const FE_CTX_SIZE: usize = 78623;
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
 const FE_MAX_DEFERS: usize = 64;
 /// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
@@ -13057,6 +13090,70 @@ fn fe_ptr_value(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
     return c;
 }
 
+/// **表达式位置的值 `if`**（实参 / 下标 / 二元操作数 / 嵌套条件）。
+///
+/// 缺陷（本函数修的就是它）：参考实现里 `if` 是**有值的表达式**，而 `--cc=self` 原来只有
+/// 三条值通道 —— 语句位置、`let`/赋值右值、指针写右值（`fe_ptr_value`）。**实参位置没有**：
+///
+///     io.print_int(if (v) { 1 } else { 0 });          // 参考实现打印 1
+///     io.print_int(if (k > 1) { 1 } else { 0 });      // 参考实现打印 1
+///
+/// 这两条在本后端以前**静默失败**（只有兜底 E0901，没有具名原因）。为什么静默：`if` 是
+/// 标识符形态，`fe_primary` 的标识符分支看到名字后面紧跟 `(` 就当**调用**（`if (v)` 被
+/// 当成"调用名为 if 的函数、实参 v"），实参表吃完之后停在 `{` 上，而 `{` 在表达式位置没有
+/// 产生式 ⇒ 只剩一句兜底。把它绑到变量（`let z = if … ;`）才走 `let` 那条通道，所以以前
+/// "绑到变量就好了"。
+///
+/// 修法：**复用唯一的 if 链发射器 `fe_if_chain`**（`forced_rslot` = 新建一格的临时槽，
+/// 与 `let NAME = if …;` / 指针写右值**同一份判据**，不另写一套），链编完把值读回 rax ——
+/// 这正是表达式通道的出口约定。
+///
+/// `fe_if_chain` 还要 depth / done / rj / nrj / data 五个通道，而本函数（和 fe_primary）
+/// 的形参表里只有 `data` 的等价物。其余四个从 ctx 取（FE_CTX_CDEPTH / CDONE / CRJ / CRJN，
+/// 见那里的说明）：CDEPTH 由 `fe_block` 包装层维护，另外三个由 `compile_fn_core` 每函数登记。
+/// **拿不到就具名拒绝** —— 绝不按"深度 0"发码：depth 决定 LASTK 的下标，猜错就是
+/// "分支的值写没写过"判错（静默错值或假拒绝）。
+fn fe_if_value_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    let dpr = *(ctx + FE_CTX_CDEPTH);
+    let donep = *(ctx + FE_CTX_CDONE);
+    let rjp = *(ctx + FE_CTX_CRJ);
+    let rjnp = *(ctx + FE_CTX_CRJN);
+    if (dpr == usize_max() or donep == 0 or rjp == 0 or rjnp == 0) {
+        fe_diag("selfexpr", "error[E0901]: `if` 作**表达式**（实参 / 下标 / 操作数）", src, *pos, 2,
+            "：--cc=self 的 `if` 作值走唯一的 if 链发射器，它需要「当前块深度 + 返回点表」四个通道（FE_CTX_CDEPTH / CDONE / CRJ / CRJN），而这四个此刻没有登记。这是**后端自身的观察缺口**（不是你的程序不支持 `if` 作值）—— 请把这句话连同源码报给工具链维护者");
+        * err = true;
+        return c0;
+    }
+    let vs = cg_slot_take(ctx, 1);
+    if (vs == usize_max()) {
+        fe_diag("selfexpr", "error[E0901]: `if` 作表达式时取不到结果槽（FE_MAX_SLOTS 用尽）", src, *pos, 2,
+            "：--cc=self 的帧槽是定宽预算；把函数拆小，或减少同函数里的局部变量/临时值");
+        * err = true;
+        return c0;
+    }
+    // TAILK/TAILD 是"块尾值"的通道：本函数自己给分支指定结果槽（`forced_rslot`），
+    // 所以进链前保存、出链后恢复 —— 包在外层的块（`let x = if …` 在某个分支里之类）
+    // 的尾值通道不受影响。与 `fe_ptr_value` 完全同一套纪律。
+    let savk = *(ctx + FE_CTX_TAILK);
+    let savd = *(ctx + FE_CTX_TAILD);
+    var c = fe_if_chain(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+        cto, ctl, nc, dpr, donep as *mut usize, rjp as *mut usize, rjnp as *mut usize, (*(ctx +
+        FE_CTX_DATA_PTR)) as *mut u8, ctx, vs);
+    * (ctx + FE_CTX_TAILK) = savk;
+    * (ctx + FE_CTX_TAILD) = savd;
+    if (*err) {
+        return c;
+    }
+    c = cg_ld_q(code, c, vs); // mov rax,[rbp-结果槽]（分支的尾值都写在这里）
+    if (not cg_slot_mark(ctx, vs)) {
+        *err = true;
+        return c;
+    }
+    return c;
+}
+
 fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize,
@@ -13968,7 +14065,14 @@ fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
             return c;
         }
         if (ifval and *(ctx + FE_CTX_LASTK + depth + 1) == 0) {
-            *err = true; // 值位置的分支既没有 return 也没有尾值：值不完整，显式拒绝
+            // **静默点具名化（本轮）**：这里以前只有一句 `*err = true` —— 值位置的 if 分支
+            // 既没有 `return` 也没有尾表达式时，用户只看到兜底 E0901（**静默**）。
+            // 下面 `else` 分支那一段早就具名了，但**第一个** `if (…) { … }` 分支走的是
+            // 这一条 —— 于是 `let x = if (c) { let t = 1; } else { 0 };` 这类最普通的
+            // 形态恰好落进无诊断的洞（本轮复现：u7/u8）。
+            fe_diag("selfexpr", "error[E0901]: 值位置的 `if` 分支没有交出值（`", src, *pos, 20,
+                "…`）：--cc=self 的 `if` 作值时，每个分支的最后一条语句必须是一个**表达式**（值）或 `return`；给分支补一个尾表达式，或把它改成语句形态");
+            * err = true;
             return c;
         }
         if (ce_peek(src, *pos) == 125) {
@@ -15920,7 +16024,26 @@ fn rx_try_while(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: *mut u
     return true;
 }
 
+/// 语句块发射器。**这一层只做一件事**：把"当前块深度"登记进 ctx（FE_CTX_CDEPTH），
+/// 编完（无论走哪条出口）恢复成进入前的值 —— 表达式位置的值 `if`（`fe_if_value_expr`）
+/// 要按**真实块深度**设置 LASTK/TAILD 的下标，而 `fe_primary` 拿不到 `depth` 这个形参。
+///
+/// 为什么用包装层而不是在 `fe_block_inner` 的每条 `return` 上各写一遍：它有三百多条
+/// `return`（含几十条错误出口），漏一条就是"深度恢复错"——那类缺陷上次让下一个函数继承
+/// 了错误的循环深度（静默生成错代码）。包装层只有一处写、一处恢复，漏不了。
 fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, depth:
+    usize, done: *mut usize, rj: *mut usize, nrj: *mut usize, data: *mut u8, ctx: *mut usize) -> usize {
+    let savd0 = *(ctx + FE_CTX_CDEPTH);
+    * (ctx + FE_CTX_CDEPTH) = depth;
+    let cdone = fe_block_inner(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+        nf, cs, cto, ctl, nc, depth, done, rj, nrj, data, ctx);
+    * (ctx + FE_CTX_CDEPTH) = savd0;
+    return cdone;
+}
+
+fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, depth:
     usize, done: *mut usize, rj: *mut usize, nrj: *mut usize, data: *mut u8, ctx: *mut usize) -> usize {
@@ -24713,6 +24836,17 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         * pos = uq;
         return c;
     }
+    // **`if` 作值**（实参 / 下标 / 二元操作数 / 嵌套条件）：走唯一的 if 链发射器
+    // （`fe_if_value_expr` → `fe_if_chain`），值留在 rax 里 —— 与 `let x = if …;` 同一份判据。
+    //
+    // 位置必须在**标识符分支之前**：`if` 是标识符形态，而"名字后面紧跟 `(`"在下面被当成
+    // **函数调用**（`if (v)` → "调用名为 if 的函数、实参 v"），实参表吃完停在 `{` 上，
+    // 表达式位置没有 `{` 的产生式 ⇒ 只剩一句兜底诊断（**静默**）。这正是
+    // `io.print_int(if (v) { 1 } else { 0 });` 以前失败的全部原因。
+    if (kw_at(src, *pos, "if")) {
+        return fe_if_value_expr(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+            nf, cs, cto, ctl, nc, ctx);
+    }
     // 数组值与 str 值不能经 eax 交出 —— 它们在 `const`/`let` 声明处有专门的物化路径
     // （`fe_ctx_scan_consts` / fe_block 的 `let … = comptime` 分支），表达式位置显式拒绝。
     // 表达式位置的 `match`（`return match x { … };` / `let v = match x { … };`）：
@@ -26770,16 +26904,9 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             fe_diag("selfexpr", "error[E0901]: `@` 内建 ", src, *pos, aa - *pos,
                 " 在 --cc=self 的表达式位置没有产生式（只实现了 `@len`）：`mem.heap_alloc(n)` 的固定面等价物是 `mem.heap_alloc(n)`、`mem.heap_free(p, n)` 是 `mem.heap_free(p, n)`（都要先 `import std.mem;`）");
         } else {
-            // `if` 出现在**纯表达式位置**（实参 / 下标 / 二元操作数 / 括号里）：
-            // 这条通道还没接 —— `fe_if_chain` 需要 depth / done / rj / nrj / data，
-            // 而 `fe_primary` 的签名里没有它们（系统性扫尾的成本见本轮报告）。
-            // 至少**具名**：以前这里是通用的"表达式起点 i"，看不出是 if 值。
-            if (kw_at(src, *pos, "if")) {
-                fe_diag("selfexpr", "error[E0901]: `if` 链作**表达式**（实参 / 下标 / 操作数）", src, *pos, 2,
-                    "：--cc=self 的 `if` 作值只支持 语句位置、赋值右值（`let` / `=` / `+=` / 指针写 / `return` / 括号形态 `( if … )`）；这里请先 `let v = if … ;` 再用 `v`");
-                * err = true;
-                return c0;
-            }
+            // 注：`if` 在表达式位置以前在这里**具名拒绝**（"`if` 链作表达式：请先 let 绑一个
+            // 变量"）。现在这条通道已经接上（见函数开头 `kw_at(src, *pos, "if")` 那一支 →
+            // `fe_if_value_expr`），所以这个位置不会再出现 `if`。
             // `=` 落在操作数位置：几乎总是 `==` 少写了一个（或赋值写进了值位置）——
             // 这条曾经是"表达式起点 =" 的裸消息，看不出是哪种构造。
             if (ce_peek(src, *pos) == 61) {
