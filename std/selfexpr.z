@@ -13826,6 +13826,1296 @@ fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
     return c;
 }
 
+// ---------------------------------------------------------------------------
+// **循环内的"变量进寄存器"（第一个小步：loop-local register promotion）**
+//
+// 本后端**没有寄存器分配**：每个局部变量住在帧槽里，一次读是 `mov rax,[rbp-8k]`、
+// 一次写是 `mov [rbp-8k],rax`，一次二元运算还要 push/pop 往返一趟。于是
+//     s = s + i * 3;
+// 的机器码里真正干活的只有 2 条指令，其余 12 条全是搬数据 —— 这是纯算术循环比参考
+// 实现（C → clang，有寄存器分配）慢 5.5 倍的全部原因。
+//
+// 这一格只做**最有价值、也最容易审**的一段：一条 `while` 循环，如果它的条件与循环体
+// 只碰少数几个 64 位标量局部变量、每个变量只被最简单的赋值语句读写，就把它们在
+// **循环的整个生命周期里**放进 callee-saved 寄存器（rbx/r12/r13/r14/r15），
+// 只在进/出循环时各读写帧槽一次。
+//
+// 安全论证（改这里之前请先读完；任何一条不成立都必须"整段放弃"，不许半对）：
+//  1. **帧槽仍是唯一权威**：进循环 `mov reg,[slot]`，出循环 `mov [slot],reg`。循环之外
+//     的一切（同名的其它使用点、取地址、下标、调用……）看到的仍是那个帧槽 —— 所以本
+//     优化对循环外的代码**零影响**，也就不需要全函数的活跃性/别名分析。
+//  2. **循环体里没有第三方能改槽**：固定面只接受 `NAME = <expr>;` 与 `NAME <op>= <expr>;`
+//     两种语句，表达式只由整数字面量、本函数标量、`+ - * / %`、括号、一元负号组成 ——
+//     没有调用（不压栈、不会被调方重入）、没有嵌套控制流、没有 break/continue/return
+//     （出口唯一，写回点唯一）、没有取地址、没有下标/字段。任何别的字节 → 解析失败
+//     → 回退通用路径。
+//  3. **先验证、后发射**：`rx_try_while` 第一段是**纯解析**（只读 src 与符号表，
+//     不改 pos、不改 ctx、不发一个字节）；解析全部通过后先算好预算（码长、溢出检查
+//     站点数），第二段才发码 —— 因此不存在"发了一半才发现不支持"，也就不需要回滚。
+//  4. **语义与既有实现逐条对齐**：`+ - *` 仍发 `jo`（走同一张 FE_CTX_OVF_SITES 表与
+//     同一个陷阱体，退出码 134 与参考一致）；`/ %` 只接 1..2^31-1 的正十进制字面量
+//     除数（复用 cg_div_const，与既有强度削减同一条路径）；`NAME = <expr>` 的求值顺序
+//     与 fe_expr 一致。**一处刻意的、更好的差异**（如实记录）：既有复合赋值路径
+//     **不做**溢出检查（`x += 1` 溢出时静默绕回，参考实现是 panic），本路径按参考语义
+//     发 `jo` —— 见 rx_stmt。
+//  5. **类型只放行 i64**（宽度码 129）：窄类型（i8/i16/i32/u8/u16/u32）在既有实现里另有
+//     一套"按声明宽度判越界"的检查点，这里不复刻那套逻辑；u64/usize 的无符号比较与
+//     乘法检查也不是一套 —— 一律落到通用路径，宁可慢也不猜。
+//
+// 边界（如实）：只处理 `while`（`for` 不动）；条件只支持"叶子 关系符 叶子"；
+// 每个循环最多 5 个提升变量、16 条语句、24 个表达式节点。
+// ---------------------------------------------------------------------------
+
+/// 本优化最多提升的变量数（= 可用的 callee-saved 寄存器个数）。
+const RX_MAX_VARS: usize = 5;
+/// 单个循环里最多解析的表达式节点数 / 语句条数（超出即放弃优化）。
+const RX_MAX_NODES: usize = 24;
+const RX_MAX_STMTS: usize = 16;
+
+// IR 表的布局：全部放在 rx_try_while 里那块 `ce_zero_usize()`（256 格）中。
+// 节点表是 6 张平行的 24 格数组；语句表 3 张 16 格数组；其余是几个标量。
+const RX_K: usize = 0; // 节点类型（RXK_*）
+const RX_A: usize = 24; // 节点附加：变量节点 = 符号下标，二元节点 = 运算符字节
+const RX_L: usize = 48; // 左子树
+const RX_R: usize = 72; // 右子树
+const RX_V: usize = 96; // 字面量值（i64 按位存进 usize：同宽转换，零指令）
+const RX_W: usize = 120; // 变量节点的帧槽号
+const RX_ST: usize = 144; // 语句的目标变量下标
+const RX_SO: usize = 160; // 语句的运算符（0 = `=`，否则是 `+ - * / %` 的字节）
+const RX_SE: usize = 176; // 语句的右值表达式节点
+const RX_VS: usize = 192; // 提升变量的帧槽号
+const RX_VR: usize = 197; // 提升变量的寄存器号
+const RX_VM: usize = 202; // 提升变量的符号下标
+const RX_N: usize = 207; // 已用节点数
+const RX_SN: usize = 208; // 已用语句数
+const RX_VC: usize = 209; // 提升变量个数
+const RX_CL: usize = 210; // 条件的左叶子节点
+const RX_CR: usize = 211; // 条件的右叶子节点
+const RX_COP: usize = 212; // 条件的关系符（0 `<` 1 `<=` 2 `>` 3 `>=` 4 `==` 5 `!=`）
+
+/// 表达式节点类型。
+const RXK_LIT: usize = 1; // 整数字面量
+const RXK_VAR: usize = 2; // 本函数标量变量
+const RXK_BIN: usize = 3; // 二元（+ - * / %）
+const RXK_NEG: usize = 4; // 一元负号
+
+/// IR 表的**单变量偏移**读写。
+///
+/// 为什么不直接写 `*(st + RX_K + n)`：`--cc=self`（本后端编译自己时）对
+/// "帧数组指针"的 `*(P + <偏移>)` 只支持**一个**偏移项（字面量 / 常量名 / 单个标量变量），
+/// 三下标形态只在**堆指针**（chained `+ off`）上支持。所以统一走这两个访问器：
+/// 偏移在参数里已经是一个标量，`*(st + off)` 就是被支持的单变量形态。
+fn rx_rd(st: *mut usize, off: usize) -> usize {
+    return *(st + off);
+}
+
+fn rx_wr(st: *mut usize, off: usize, v: usize) -> void {
+    *(st + off) = v;
+}
+
+/// 第 i 个提升变量放哪个 callee-saved 寄存器（x86 寄存器号）。
+fn rx_regnum(i: usize) -> usize {
+    if (i == 0) {
+        return 3; // rbx
+    }
+    if (i == 1) {
+        return 12; // r12
+    }
+    if (i == 2) {
+        return 13; // r13
+    }
+    if (i == 3) {
+        return 14; // r14
+    }
+    return 15; // r15
+}
+
+/// REX 前缀：W=1，扩展位（R=4 / B=1）只在寄存器号 ≥ 8 时置。
+fn rx_rex(reg: usize, extbit: usize) -> u8 {
+    var v: usize = 0x48;
+    if (reg >= 8) {
+        v = v | extbit;
+    }
+    return v as u8;
+}
+
+/// `mov reg,[rbp-8*(slot+1)]`
+fn rx_ld(code: *mut u8, c: usize, reg: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, rx_rex(reg, 4), 0x8b, (reg & 7) as u8, slot);
+}
+
+/// `mov [rbp-8*(slot+1)],reg`
+fn rx_st(code: *mut u8, c: usize, reg: usize, slot: usize) -> usize {
+    return cg_fslot(code, c, rx_rex(reg, 4), 0x89, (reg & 7) as u8, slot);
+}
+
+fn rx_push(code: *mut u8, c: usize, reg: usize) -> usize {
+    if (reg >= 8) {
+        *(code + c) = 0x41;
+        * (code + (c + 1)) = (0x50 + (reg - 8)) as u8;
+        return c + 2;
+    }
+    * (code + c) = (0x50 + reg) as u8;
+    return c + 1;
+}
+
+fn rx_pop(code: *mut u8, c: usize, reg: usize) -> usize {
+    if (reg >= 8) {
+        *(code + c) = 0x41;
+        * (code + (c + 1)) = (0x58 + (reg - 8)) as u8;
+        return c + 2;
+    }
+    * (code + c) = (0x58 + reg) as u8;
+    return c + 1;
+}
+
+/// `mov rax,reg`
+fn rx_rax_from(code: *mut u8, c: usize, reg: usize) -> usize {
+    *(code + c) = rx_rex(reg, 4);
+    * (code + (c + 1)) = 0x89;
+    * (code + (c + 2)) = (0xc0 | ((reg & 7) * 8)) as u8;
+    return c + 3;
+}
+
+/// `mov reg,rax`
+fn rx_into_reg(code: *mut u8, c: usize, reg: usize) -> usize {
+    *(code + c) = rx_rex(reg, 4);
+    * (code + (c + 1)) = 0x89;
+    * (code + (c + 2)) = (0xc0 | (reg & 7)) as u8;
+    return c + 3;
+}
+
+/// `add rax,reg` / `imul rax,reg`
+fn rx_rax_op_reg(code: *mut u8, c: usize, reg: usize, mul: bool) -> usize {
+    *(code + c) = rx_rex(reg, 1); // REX.B：reg 在 r/m 字段
+    if (mul) {
+        *(code + (c + 1)) = 0x0f;
+        * (code + (c + 2)) = 0xaf; // imul rax,r/m64：reg 字段 = 目标 = rax
+        * (code + (c + 3)) = (0xc0 | (reg & 7)) as u8;
+        return c + 4;
+    }
+    * (code + (c + 1)) = 0x03; // add rax,r/m64：reg 字段 = 目标 = rax
+    * (code + (c + 2)) = (0xc0 | (reg & 7)) as u8;
+    return c + 3;
+}
+
+/// `add rax,[rbp-slot]` / `imul rax,[rbp-slot]`
+fn rx_rax_op_mem(code: *mut u8, c: usize, slot: usize, mul: bool) -> usize {
+    *(code + c) = 0x48;
+    if (mul) {
+        *(code + (c + 1)) = 0x0f;
+        * (code + (c + 2)) = 0xaf;
+        * (code + (c + 3)) = 0x85; // mod=10 / reg=rax / rm=101(rbp)
+        put32le(code, c + 4, cg_fdisp(slot));
+        return c + 8;
+    }
+    * (code + (c + 1)) = 0x03;
+    * (code + (c + 2)) = 0x85;
+    put32le(code, c + 3, cg_fdisp(slot));
+    return c + 7;
+}
+
+/// `add rax,imm32` / `imul rax,rax,imm32`
+fn rx_rax_op_imm(code: *mut u8, c: usize, v: u32, mul: bool) -> usize {
+    *(code + c) = 0x48;
+    if (mul) {
+        *(code + (c + 1)) = 0x69; // imul r64, r/m64, imm32
+        * (code + (c + 2)) = 0xc0; // reg=rax / rm=rax
+        put32le(code, c + 3, v);
+        return c + 7;
+    }
+    * (code + (c + 1)) = 0x05; // add rax,imm32
+    put32le(code, c + 2, v);
+    return c + 6;
+}
+
+/// `add reg,rax` / `sub reg,rax` / `imul reg,rax`
+fn rx_reg_op_rax(code: *mut u8, c: usize, reg: usize, op: usize) -> usize {
+    if (op == 42) {
+        *(code + c) = rx_rex(reg, 4); // imul r64,r/m64：目标是 reg 字段
+        * (code + (c + 1)) = 0x0f;
+        * (code + (c + 2)) = 0xaf;
+        * (code + (c + 3)) = (0xc0 | ((reg & 7) * 8)) as u8;
+        return c + 4;
+    }
+    var opb: u8 = 0x01; // add r/m64,r64
+    if (op == 45) {
+        opb = 0x29; // sub r/m64,r64
+    }
+    * (code + c) = rx_rex(reg, 1); // REX.B：目标是 r/m 字段
+    * (code + (c + 1)) = opb;
+    * (code + (c + 2)) = (0xc0 | (reg & 7)) as u8;
+    return c + 3;
+}
+
+/// `add/sub r/m64,imm8`（imm8 符号扩展到 64 位；OF 正常置位）
+fn rx_reg_imm8(code: *mut u8, c: usize, reg: usize, op: usize, v: i32) -> usize {
+    var sfx: usize = 0; // 83 /0 = add，83 /5 = sub
+    if (op == 45) {
+        sfx = 5;
+    }
+    * (code + c) = rx_rex(reg, 1);
+    * (code + (c + 1)) = 0x83;
+    * (code + (c + 2)) = (0xc0 | (sfx * 8) |(reg & 7)) as u8;
+    * (code + (c + 3)) = (v as u8);
+    return c + 4;
+}
+
+/// `add/sub r/m64,imm32`
+fn rx_reg_imm32(code: *mut u8, c: usize, reg: usize, op: usize, v: u32) -> usize {
+    var sfx: usize = 0;
+    if (op == 45) {
+        sfx = 5;
+    }
+    * (code + c) = rx_rex(reg, 1);
+    * (code + (c + 1)) = 0x81;
+    * (code + (c + 2)) = (0xc0| (sfx * 8) |(reg & 7)) as u8;
+    put32le(code, c + 3, v);
+    return c + 7;
+}
+
+/// `imul rax,reg,imm32`（三操作数形式：一处载入都不用，OF 正常置位）
+fn rx_imul_reg_imm(code: *mut u8, c: usize, reg: usize, v: u32) -> usize {
+    *(code + c) = rx_rex(reg, 1);
+    if (v <= 127) {
+        // 6B /r ib = imul r64,r/m64,imm8（4 字节，最短形态）
+        *(code + (c + 1)) = 0x6b;
+        * (code + (c + 2)) = (0xc0| (reg & 7)) as u8;
+        * (code + (c + 3)) = (v as u8);
+        return c + 4;
+    }
+    * (code + (c + 1)) = 0x69; // 69 /r id = imul r64,r/m64,imm32：reg 字段 = 目标 = rax
+    * (code + (c + 2)) = (0xc0 | (reg & 7)) as u8;
+    put32le(code, c + 3, v);
+    return c + 7;
+}
+
+/// `imul reg,reg,imm32`（`x *= 3` 用三条变一条；OF 正常置位）
+fn rx_imul_self_imm(code: *mut u8, c: usize, reg: usize, v: u32) -> usize {
+    var rex: usize = 0x48;
+    if (reg >= 8) {
+        rex = rex | 5; // REX.R（目标在 reg 字段）+ REX.B（源在 r/m 字段）
+    }
+    * (code + c) = rex as u8;
+    if (v <= 127) {
+        *(code + (c + 1)) = 0x6b;
+        * (code + (c + 2)) = (0xc0 | ((reg & 7) * 8) |(reg & 7)) as u8;
+        * (code + (c + 3)) = (v as u8);
+        return c + 4;
+    }
+    * (code + (c + 1)) = 0x69;
+    * (code + (c + 2)) = (0xc0| ((reg & 7) * 8) |(reg & 7)) as u8;
+    put32le(code, c + 3, v);
+    return c + 7;
+}
+
+/// `mov reg,imm32`（符号扩展）/ `movabs reg,imm64`
+fn rx_reg_imm_mov(code: *mut u8, c: usize, reg: usize, v: i64) -> usize {
+    if (v >= -2147483648 and v <= 2147483647) {
+        *(code + c) = rx_rex(reg, 1);
+        * (code + (c + 1)) = 0xc7; // mov r/m64,imm32
+        * (code + (c + 2)) = (0xc0| (reg & 7)) as u8;
+        put32le(code, c + 3, v as u32);
+        return c + 7;
+    }
+    * (code + c) = rx_rex(reg, 1);
+    * (code + (c + 1)) = (0xb8 + (reg & 7)) as u8; // movabs r64,imm64
+    let u = v as u64;
+    put32le(code, c + 2, (u & 0xffffffff) as u32);
+    put32le(code, c + 6, ((u >> 32) & 0xffffffff) as u32);
+    return c + 10;
+}
+
+/// `neg rax`
+fn rx_neg_rax(code: *mut u8, c: usize) -> usize {
+    *(code + c) = 0x48;
+    * (code + (c + 1)) = 0xf7;
+    * (code + (c + 2)) = 0xd8;
+    return c + 3;
+}
+
+/// `cmp reg,imm32`（imm32 按符号扩展，调用方保证值在 i32 内）
+fn rx_cmp_reg_imm(code: *mut u8, c: usize, reg: usize, v: u32) -> usize {
+    *(code + c) = rx_rex(reg, 1);
+    * (code + (c + 1)) = 0x81;
+    * (code + (c + 2)) = (0xf8 | (reg & 7)) as u8; // /7
+    put32le(code, c + 3, v);
+    return c + 7;
+}
+
+/// `cmp qword [rbp-slot],imm32`
+fn rx_cmp_mem_imm(code: *mut u8, c: usize, slot: usize, v: u32) -> usize {
+    *(code + c) = 0x48;
+    * (code + (c + 1)) = 0x81;
+    * (code + (c + 2)) = 0xbd; // /7, mod=10, rm=101
+    put32le(code, c + 3, cg_fdisp(slot));
+    put32le(code, c + 7, v);
+    return c + 11;
+}
+
+/// `cmp reg,rax`
+fn rx_cmp_reg_rax(code: *mut u8, c: usize, reg: usize) -> usize {
+    *(code + c) = rx_rex(reg, 1);
+    * (code + (c + 1)) = 0x39;
+    * (code + (c + 2)) = (0xc0 | (reg & 7)) as u8;
+    return c + 3;
+}
+
+/// `cmp qword [rbp-slot],rax`
+fn rx_cmp_mem_rax(code: *mut u8, c: usize, slot: usize) -> usize {
+    *(code + c) = 0x48;
+    * (code + (c + 1)) = 0x39;
+    * (code + (c + 2)) = 0x85;
+    put32le(code, c + 3, cg_fdisp(slot));
+    return c + 7;
+}
+
+/// `cmp r1,r2`
+fn rx_cmp_reg_reg(code: *mut u8, c: usize, r1: usize, r2: usize) -> usize {
+    var rex: usize = 0x48;
+    if (r2 >= 8) {
+        rex = rex | 4; // REX.R：reg 字段
+    }
+    if (r1 >= 8) {
+        rex = rex | 1; // REX.B：r/m 字段
+    }
+    * (code + c) = rex as u8;
+    * (code + (c + 1)) = 0x39;
+    * (code + (c + 2)) = (0xc0 | ((r2 & 7) * 8) |(r1 & 7)) as u8;
+    return c + 3;
+}
+
+/// `cmp reg,[rbp-slot]`
+fn rx_cmp_reg_mem(code: *mut u8, c: usize, reg: usize, slot: usize) -> usize {
+    *(code + c) = rx_rex(reg, 4);
+    * (code + (c + 1)) = 0x3b; // cmp r64, r/m64
+    * (code + (c + 2)) = (0x80| ((reg & 7) * 8) |5) as u8;
+    put32le(code, c + 3, cg_fdisp(slot));
+    return c + 7;
+}
+
+/// `cmp [rbp-slot],reg`
+fn rx_cmp_mem_reg(code: *mut u8, c: usize, slot: usize, reg: usize) -> usize {
+    *(code + c) = rx_rex(reg, 4);
+    * (code + (c + 1)) = 0x39; // cmp r/m64, r64
+    * (code + (c + 2)) = (0x80| ((reg & 7) * 8) |5) as u8;
+    put32le(code, c + 3, cg_fdisp(slot));
+    return c + 7;
+}
+
+/// 关系符交换（`a < b` ⇔ `b > a`）：左操作数是字面量时要把比较反过来。
+fn rx_swap_cop(cop: usize) -> usize {
+    if (cop == 0) {
+        return 2;
+    }
+    if (cop == 1) {
+        return 3;
+    }
+    if (cop == 2) {
+        return 0;
+    }
+    if (cop == 3) {
+        return 1;
+    }
+    return cop; // == / != 对称
+}
+
+/// 关系符本身的跳转码（底部条件成立时跳回循环体）：
+/// `<`→jl、`<=`→jle、`>`→jg、`>=`→jge、`==`→je、`!=`→jne。
+fn rx_jcc_true(cop: usize) -> u8 {
+    if (cop == 0) {
+        return 0x8c;
+    }
+    if (cop == 1) {
+        return 0x8e;
+    }
+    if (cop == 2) {
+        return 0x8f;
+    }
+    if (cop == 3) {
+        return 0x8d;
+    }
+    if (cop == 4) {
+        return 0x84;
+    }
+    return 0x85;
+}
+
+/// 关系符的**取反**跳转（循环条件不成立时跳到出口）：
+/// `<`→jge、`<=`→jg、`>`→jle、`>=`→jl、`==`→jne、`!=`→je。
+fn rx_neg_jcc(cop: usize) -> u8 {
+    if (cop == 0) {
+        return 0x8d;
+    }
+    if (cop == 1) {
+        return 0x8f;
+    }
+    if (cop == 2) {
+        return 0x8e;
+    }
+    if (cop == 3) {
+        return 0x8c;
+    }
+    if (cop == 4) {
+        return 0x85;
+    }
+    return 0x84;
+}
+
+/// 十进制整数（不含符号与后缀）→ `*val`；返回新位置。失败时 `*ok = false`。
+fn rx_digits(src: str, p0: usize, val: *mut i64, ok: *mut bool) -> usize {
+    var p = p0;
+    var v: i64 = 0;
+    var nd: usize = 0;
+    while (p < @len(src) and src[p] >= 48 and src[p] <= 57) {
+        if (v > 922337203685477580) {
+            // 再来一位必然溢出 i64
+            *ok = false;
+            return p;
+        }
+        v = v * 10 + ((src[p] - 48) as i64);
+        if (v < 0) {
+            // 乘法/加法已经绕回去了
+            *ok = false;
+            return p;
+        }
+        nd += 1;
+        p += 1;
+    }
+    if (nd == 0) {
+        *ok = false;
+        return p0;
+    }
+    * val = v;
+    return p;
+}
+
+/// 新建一个 IR 节点；超出 RX_MAX_NODES 返回 usize_max()。
+fn rx_new(st: *mut usize, kind: usize, aux: usize, lit: i64, w: usize, l: usize, r: usize) -> usize {
+    let n = rx_rd(st, RX_N);
+    if (n >= RX_MAX_NODES) {
+        return usize_max();
+    }
+    rx_wr(st, RX_K + n, kind);
+    rx_wr(st, RX_A + n, aux);
+    rx_wr(st, RX_V + n, lit as usize);
+    rx_wr(st, RX_W + n, w);
+    rx_wr(st, RX_L + n, l);
+    rx_wr(st, RX_R + n, r);
+    rx_wr(st, RX_N, n + 1);
+    return n;
+}
+
+/// 变量 `sym` 若在本循环被提升，返回它的寄存器号；否则 usize_max()（= 仍走帧槽）。
+fn rx_var_reg_num(st: *mut usize, sym: usize) -> usize {
+    var i: usize = 0;
+    let vn = rx_rd(st, RX_VC);
+    while (i < vn) {
+        if (rx_rd(st, RX_VM + i) == sym) {
+            return rx_rd(st, RX_VR + i);
+        }
+        i += 1;
+    }
+    return usize_max();
+}
+
+/// `at` 所在**最外层花括号块**的 [起点, 终点)：先从 0 扫到 `at` 记住"深度 0→1"的 `{`，
+/// 再从这里扫到配对的 `}`。注释与字符串按 `ce_skip_noise_at` 跳过（否则里面的花括号
+/// 会把配对计数骗走）。找不到块时退化成整份源码。
+fn rx_fn_span(src: str, at: usize, s0: *mut usize, s1: *mut usize) -> void {
+    let n = @len(src);
+    var i: usize = 0;
+    var dep: usize = 0;
+    var start: usize = usize_max();
+    while (i < at and i < n) {
+        let nz = ce_skip_noise_at(src, i);
+        if (nz != i) {
+            i = nz;
+            continue;
+        }
+        if (src[i] == 123) {
+            if (dep == 0) {
+                start = i;
+            }
+            dep += 1;
+        } else if (src[i] == 125) {
+            if (dep > 0) {
+                dep -= 1;
+            }
+        }
+        i += 1;
+    }
+    if (start == usize_max()) {
+        *s0 = 0;
+        * s1 = n;
+        return;
+    }
+    * s0 = start;
+    var j = start;
+    var d2: usize = 0;
+    while (j < n) {
+        let nz2 = ce_skip_noise_at(src, j);
+        if (nz2 != j) {
+            j = nz2;
+            continue;
+        }
+        if (src[j] == 123) {
+            d2 += 1;
+        } else if (src[j] == 125) {
+            d2 -= 1;
+            if (d2 == 0) {
+                *s1 = j + 1;
+                return;
+            }
+        }
+        j += 1;
+    }
+    * s1 = n;
+}
+
+/// `i` 处是不是一个**完整**的同名标识符（前后都不是标识符字节）。
+fn rx_name_at(src: str, i: usize, o: usize, l: usize) -> bool {
+    if (i + l > @len(src)) {
+        return false;
+    }
+    if (i > 0 and fe_is_ident_byte(src[i - 1])) {
+        return false;
+    }
+    if (i + l < @len(src) and fe_is_ident_byte(src[i + l])) {
+        return false;
+    }
+    return str_eq_at(src, i, o, l);
+}
+
+/// 名字在 [s0,s1) 里是否出现"地址逃逸/别名"形状：紧邻 `&`（取地址，含 `&mut`/`&const`）、
+/// 或后面紧跟 `[`（下标基址）/ `.`（字段基址）/ `(`（调用目标）。
+/// 保守取向：命中就放弃提升（多放弃只是慢一点，误判是错值）。
+/// 注意**不**把前面紧邻的 `*` 算成逃逸：`a * x` 里的 `x` 前面也是 `*`，
+/// 而"解引用一个 i64 标量"在类型正确的程序里不可能出现（只有指针能解引用，
+/// 指针的宽度码不是 129，本来就进不了提升表）。
+fn rx_escapes(src: str, o: usize, l: usize) -> bool {
+    var s0: usize = 0;
+    var s1: usize = @len(src);
+    rx_fn_span(src, o, &mut s0, &mut s1);
+    var i = s0;
+    while (i < s1) {
+        let nz = ce_skip_noise_at(src, i);
+        if (nz != i) {
+            i = nz;
+            continue;
+        }
+        if (rx_name_at(src, i, o, l)) {
+            // 往前跳过空白与 `mut` / `const`，看是否紧邻 `&`
+            var q = i;
+            var guard: usize = 0;
+            while (guard < 3) {
+                while (q > s0 and fe_is_space_byte(src[q - 1])) {
+                    q -= 1;
+                }
+                if (q > s0 and src[q - 1] == 38) {
+                    return true;
+                }
+                if (q >= s0 + 3 and fe_ident_is(src, q - 3, 3, "mut")) {
+                    q -= 3;
+                    guard += 1;
+                    continue;
+                }
+                if (q >= s0 + 5 and fe_ident_is(src, q - 5, 5, "const")) {
+                    q -= 5;
+                    guard += 1;
+                    continue;
+                }
+                break;
+            }
+            // 往后跳过空白，看是否紧跟 `[` / `.` / `(`
+            var e = i + l;
+            while (e < s1 and fe_is_space_byte(src[e])) {
+                e += 1;
+            }
+            if (e < s1 and (src[e] == 91 or src[e] == 46 or src[e] == 40)) {
+                return true;
+            }
+            i += l;
+            continue;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// 把一个"被写"的变量登记进提升表（已登记返回原下标）。不满足条件返回 usize_max()。
+/// 放行条件（全部成立才提升）：本函数的符号 / 单槽标量（VKIND = usize_max()）/
+/// 不是数组（ARR = 0）/ 声明宽度就是 i64（SW = 129）/ 不是 u64 宽值（U64W = 0）/
+/// 没有地址逃逸（rx_escapes）/ 提升表没满（≤ RX_MAX_VARS）。
+fn rx_promote(st: *mut usize, sym: usize, src: str, o: usize, l: usize, ctx: *mut usize, so: *mut usize,
+    sl: *mut usize, ns: usize) -> usize {
+    if (sym == usize_max()) {
+        return usize_max();
+    }
+    var i: usize = 0;
+    let vn = rx_rd(st, RX_VC);
+    while (i < vn) {
+        if (rx_rd(st, RX_VM + i) == sym) {
+            return i;
+        }
+        i += 1;
+    }
+    if (vn >= RX_MAX_VARS) {
+        return usize_max();
+    }
+    if (*(ctx + FE_CTX_VKIND + sym) != usize_max() or *(ctx + FE_CTX_ARR + sym) != 0 or *(ctx +
+        FE_CTX_SW + sym) != 129 or *(ctx + FE_CTX_U64W + sym) != 0 or *(ctx + FE_CTX_ELEM + sym) !=
+        0) {
+        return usize_max();
+    }
+    if (rx_escapes(src, o, l)) {
+        return usize_max();
+    }
+    rx_wr(st, RX_VM + vn, sym);
+    rx_wr(st, RX_VS + vn, *(ctx + FE_CTX_VBASE + sym));
+    rx_wr(st, RX_VR + vn, rx_regnum(vn));
+    rx_wr(st, RX_VC, vn + 1);
+    return vn;
+}
+
+/// 表达式：`add := mul (('+'|'-') mul)*`
+fn rx_e_add(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut usize, ns: usize,
+    ctx: *mut usize, ok: *mut bool) -> usize {
+    var n = rx_e_mul(st, src, p, so, sl, ns, ctx, ok);
+    if (not *ok) {
+        return usize_max();
+    }
+    while (true) {
+        ce_skip_ws(src, p);
+        let ch = ce_peek(src, *p);
+        if (ch != 43 and ch != 45) {
+            return n;
+        }
+        * p += 1;
+        let r = rx_e_mul(st, src, p, so, sl, ns, ctx, ok);
+        if (not *ok) {
+            return usize_max();
+        }
+        n = rx_new(st, RXK_BIN, ch as usize, 0, 0, n, r);
+        if (n == usize_max()) {
+            *ok = false;
+            return usize_max();
+        }
+    }
+    return usize_max(); // 不可达（上面的循环只经 return 退出）；前端需要这条兜底
+}
+
+/// 表达式：`mul := unary (('*'|'/'|'%') unary)*`
+/// `%` 与 `/` 的**右操作数必须是 1..2^31-1 的正十进制字面量**（与 cg_div_const 的固定面
+/// 一致；别的形态落到通用路径去走 idiv，那里本来就支持）。
+fn rx_e_mul(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut usize, ns: usize,
+    ctx: *mut usize, ok: *mut bool) -> usize {
+    var n = rx_e_unary(st, src, p, so, sl, ns, ctx, ok);
+    if (not *ok) {
+        return usize_max();
+    }
+    while (true) {
+        ce_skip_ws(src, p);
+        let ch = ce_peek(src, *p);
+        if (ch != 42 and ch != 47 and ch != 37) {
+            return n;
+        }
+        * p += 1;
+        let r = rx_e_unary(st, src, p, so, sl, ns, ctx, ok);
+        if (not *ok) {
+            return usize_max();
+        }
+        if (ch == 47 or ch == 37) {
+            if (rx_rd(st, RX_K + r) != RXK_LIT) {
+                *ok = false;
+                return usize_max();
+            }
+            let d = (rx_rd(st, RX_V + r)) as i64;
+            if (d < 1 or d > 2147483647) {
+                *ok = false;
+                return usize_max();
+            }
+        }
+        n = rx_new(st, RXK_BIN, ch as usize, 0, 0, n, r);
+        if (n == usize_max()) {
+            *ok = false;
+            return usize_max();
+        }
+    }
+    return usize_max(); // 不可达（同上）：前端需要这条兜底
+}
+
+/// 表达式：`unary := '-' unary | '+' unary | primary`（负号直接折进字面量）
+fn rx_e_unary(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut usize, ns: usize,
+    ctx: *mut usize, ok: *mut bool) -> usize {
+    ce_skip_ws(src, p);
+    let ch = ce_peek(src, *p);
+    if (ch == 45 or ch == 43) {
+        *p += 1;
+        let n = rx_e_unary(st, src, p, so, sl, ns, ctx, ok);
+        if (not *ok or n == usize_max() or ch == 43) {
+            return n;
+        }
+        if (rx_rd(st, RX_K + n) == RXK_LIT) {
+            let v = (rx_rd(st, RX_V + n)) as i64;
+            rx_wr(st, RX_V + n, (0 - v) as usize);
+            return n;
+        }
+        return rx_new(st, RXK_NEG, 0, 0, 0, n, 0);
+    }
+    return rx_e_prim(st, src, p, so, sl, ns, ctx, ok);
+}
+
+/// 表达式：`primary := INT | IDENT | '(' add ')'`
+fn rx_e_prim(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut usize, ns: usize,
+    ctx: *mut usize, ok: *mut bool) -> usize {
+    ce_skip_ws(src, p);
+    let ch = ce_peek(src, *p);
+    if (ch == 40) {
+        // '('
+        *p += 1;
+        let n = rx_e_add(st, src, p, so, sl, ns, ctx, ok);
+        if (not *ok or n == usize_max()) {
+            *ok = false;
+            return usize_max();
+        }
+        ce_skip_ws(src, p);
+        if (ce_peek(src, *p) != 41) {
+            *ok = false;
+            return usize_max();
+        }
+        * p += 1;
+        return n;
+    }
+    if (ch >= 48 and ch <= 57) {
+        var v: i64 = 0;
+        let e = rx_digits(src, *p, &mut v, ok);
+        if (not *ok) {
+            return usize_max();
+        }
+        // 后缀/下划线分隔（`3u64`、`3_000`）一律不认：它们的语义不在这里复刻
+        if (fe_is_ident_byte(ce_peek(src, e))) {
+            *ok = false;
+            return usize_max();
+        }
+        * p = e;
+        return rx_new(st, RXK_LIT, 0, v, 0, 0, 0);
+    }
+    let o = *p;
+    let a = sx_scan_ident(src, *p);
+    if (a == o) {
+        *ok = false;
+        return usize_max();
+    }
+    * p = a;
+    let l = a - o;
+    let sym = fe_sym_find(so, sl, ns, src, o, l);
+    if (sym == usize_max()) {
+        *ok = false;
+        return usize_max();
+    }
+    // 只放行"本函数的 i64 单槽标量"：切片/结构体/枚举/数组/可空/堆指针一律出局
+    if (*(ctx + FE_CTX_VKIND + sym) != usize_max() or *(ctx + FE_CTX_ARR + sym) != 0 or *(ctx +
+        FE_CTX_SW + sym) != 129 or *(ctx + FE_CTX_U64W + sym) != 0 or *(ctx + FE_CTX_ELEM + sym) !=
+        0) {
+        *ok = false;
+        return usize_max();
+    }
+    return rx_new(st, RXK_VAR, sym, 0, *(ctx + FE_CTX_VBASE + sym), 0, 0);
+}
+
+/// 表达式的值 → rax（结果永远在 rax，与 fe_expr 的约定一致）。
+fn rx_expr(code: *mut u8, c0: usize, st: *mut usize, n: usize, ctx: *mut usize, err: *mut bool) -> usize {
+    let k = rx_rd(st, RX_K + n);
+    if (k == RXK_LIT) {
+        return cg_imm64(code, c0, (rx_rd(st, RX_V + n)) as i64);
+    }
+    if (k == RXK_VAR) {
+        let reg = rx_var_reg_num(st, rx_rd(st, RX_A + n));
+        if (reg != usize_max()) {
+            return rx_rax_from(code, c0, reg);
+        }
+        return cg_ld_q(code, c0, rx_rd(st, RX_W + n));
+    }
+    if (k == RXK_NEG) {
+        var c = rx_expr(code, c0, st, rx_rd(st, RX_L + n), ctx, err);
+        if (*err) {
+            return c;
+        }
+        return rx_neg_rax(code, c);
+    }
+    return rx_bin(code, c0, st, n, ctx, err);
+}
+
+/// 二元运算 → rax。`+ *` 允许交换（右先算、左当操作数用）；`-` 单独一套；
+/// `/ %` 的除数在验证期已确认是 1..2^31-1 的字面量，直接走 cg_div_const。
+/// 溢出检查与 fe_expr 对齐：`+ - *` 之后发 `jo`（有符号 OF）。
+fn rx_bin(code: *mut u8, c0: usize, st: *mut usize, n: usize, ctx: *mut usize, err: *mut bool) -> usize {
+    let op = rx_rd(st, RX_A + n);
+    let ln = rx_rd(st, RX_L + n);
+    let rn = rx_rd(st, RX_R + n);
+    var c = c0;
+    if (op == 47 or op == 37) {
+        let d = (rx_rd(st, RX_V + rn)) as i64;
+        c = rx_expr(code, c, st, ln, ctx, err);
+        if (*err) {
+            return c;
+        }
+        return cg_div_const(code, c, d as usize, op == 37, err);
+    }
+    let lk = rx_rd(st, RX_K + ln);
+    let rk0 = rx_rd(st, RX_K + rn);
+    let simplel = (lk == RXK_VAR or lk == RXK_LIT);
+    if (simplel) {
+        // **乘法 + 字面量 + 左值在寄存器里**：三操作数 `imul rax,reg,imm32` 一条就够
+        // （`i * 3` 原来要 `mov eax,3; imul rax,r12` 两条），OF 仍正常置位。
+        if (op == 42 and rk0 == RXK_LIT and lk == RXK_VAR) {
+            let v = (rx_rd(st, RX_V + rn)) as i64;
+            let reg = rx_var_reg_num(st, rx_rd(st, RX_A + ln));
+            if (reg != usize_max() and v >= -2147483648 and v <= 2147483647) {
+                c = rx_imul_reg_imm(code, c, reg, v as u32);
+                return cg_ovf_jno(code, c, ctx, false, err);
+            }
+        }
+        c = rx_expr(code, c, st, rn, ctx, err); // 右 → rax
+        if (*err) {
+            return c;
+        }
+        if (op == 45) {
+            c = cg_b3(code, c, 0x48, 0x89, 0xc1); // mov rcx,rax（右值先存起来）
+            if (lk == RXK_LIT) {
+                c = cg_imm64(code, c, (rx_rd(st, RX_V + ln)) as i64);
+            } else {
+                let reg = rx_var_reg_num(st, rx_rd(st, RX_A + ln));
+                if (reg != usize_max()) {
+                    c = rx_rax_from(code, c, reg);
+                } else {
+                    c = cg_ld_q(code, c, rx_rd(st, RX_W + ln));
+                }
+            }
+            c = cg_b3(code, c, 0x48, 0x29, 0xc8); // sub rax,rcx
+            return cg_ovf_jno(code, c, ctx, false, err);
+        }
+        let mul = (op == 42);
+        if (lk == RXK_LIT) {
+            let v = (rx_rd(st, RX_V + ln)) as i64;
+            if (v >= -2147483648 and v <= 2147483647) {
+                c = rx_rax_op_imm(code, c, v as u32, mul);
+            } else {
+                c = cg_b3(code, c, 0x48, 0x89, 0xc1); // mov rcx,rax
+                c = cg_imm64(code, c, v); // rax = 左字面量
+                if (mul) {
+                    c = cg_b4(code, c, 0x48, 0x0f, 0xaf, 0xc1); // imul rax,rcx
+                } else {
+                    c = cg_b3(code, c, 0x48, 0x01, 0xc8); // add rax,rcx
+                }
+            }
+        } else {
+            let reg = rx_var_reg_num(st, rx_rd(st, RX_A + ln));
+            if (reg != usize_max()) {
+                c = rx_rax_op_reg(code, c, reg, mul);
+            } else {
+                c = rx_rax_op_mem(code, c, rx_rd(st, RX_W + ln), mul);
+            }
+        }
+        return cg_ovf_jno(code, c, ctx, false, err);
+    }
+    // 通用形态（左子树不是叶子）：左 → rax、push、右 → rax、mov rcx,rax、pop rax
+    c = rx_expr(code, c, st, ln, ctx, err);
+    if (*err) {
+        return c;
+    }
+    * (code + c) = 0x50; // push rax
+    c += 1;
+    c = rx_expr(code, c, st, rn, ctx, err);
+    if (*err) {
+        return c;
+    }
+    c = cg_b3(code, c, 0x48, 0x89, 0xc1); // mov rcx,rax
+    * (code + c) = 0x59; // pop rax
+    c += 1;
+    if (op == 42) {
+        c = cg_b4(code, c, 0x48, 0x0f, 0xaf, 0xc1); // imul rax,rcx
+    } else if (op == 45) {
+        c = cg_b3(code, c, 0x48, 0x29, 0xc8); // sub rax,rcx
+    } else {
+        c = cg_b3(code, c, 0x48, 0x01, 0xc8); // add rax,rcx
+    }
+    return cg_ovf_jno(code, c, ctx, false, err);
+}
+
+/// 条件比较：按 `左 <cop> 右` 发 `cmp`（供随后的 `jcc` 用）。两侧都是叶子。
+fn rx_cmp(code: *mut u8, c0: usize, st: *mut usize, ln: usize, rn: usize, cop0: usize) -> usize {
+    var l = ln;
+    var r = rn;
+    var cop = cop0;
+    if (rx_rd(st, RX_K + l) == RXK_LIT and rx_rd(st, RX_K + r) != RXK_LIT) {
+        l = rn;
+        r = ln;
+        cop = rx_swap_cop(cop);
+    }
+    let lreg = rx_var_reg_num(st, rx_rd(st, RX_A + l));
+    let lslot = rx_rd(st, RX_W + l);
+    if (rx_rd(st, RX_K + r) == RXK_LIT) {
+        let v = (rx_rd(st, RX_V + r)) as i64;
+        if (v >= -2147483648 and v <= 2147483647) {
+            if (lreg != usize_max()) {
+                return rx_cmp_reg_imm(code, c0, lreg, v as u32);
+            }
+            return rx_cmp_mem_imm(code, c0, lslot, v as u32);
+        }
+        var c = cg_imm64(code, c0, v); // 大字面量：先装进 rax
+        if (lreg != usize_max()) {
+            return rx_cmp_reg_rax(code, c, lreg);
+        }
+        return rx_cmp_mem_rax(code, c, lslot);
+    }
+    let rreg = rx_var_reg_num(st, rx_rd(st, RX_A + r));
+    let rslot = rx_rd(st, RX_W + r);
+    if (lreg != usize_max() and rreg != usize_max()) {
+        return rx_cmp_reg_reg(code, c0, lreg, rreg);
+    }
+    if (lreg != usize_max()) {
+        if (rreg != usize_max()) {
+            return rx_cmp_reg_reg(code, c0, lreg, rreg);
+        }
+        return rx_cmp_reg_mem(code, c0, lreg, rslot);
+    }
+    if (rreg != usize_max()) {
+        return rx_cmp_mem_reg(code, c0, lslot, rreg);
+    }
+    // 槽 vs 槽：右值装进 rax 再比
+    var c2 = cg_ld_q(code, c0, rslot);
+    return rx_cmp_mem_rax(code, c2, lslot);
+}
+
+/// 一条语句：`NAME = <expr>;` 或 `NAME <op>= <expr>;`
+/// `/=` `%=` 的右值是验证期确认的字面量，直接 `mov rax,reg` + cg_div_const。
+fn rx_stmt(code: *mut u8, c0: usize, st: *mut usize, k: usize, ctx: *mut usize, err: *mut bool) -> usize {
+    var c = c0;
+    let vi = rx_rd(st, RX_ST + k);
+    let reg = rx_rd(st, RX_VR + vi);
+    let op = rx_rd(st, RX_SO + k);
+    let e = rx_rd(st, RX_SE + k);
+    if (op == 47 or op == 37) {
+        let d = (rx_rd(st, RX_V + e)) as i64;
+        c = rx_rax_from(code, c, reg); // rax = 旧值
+        c = cg_div_const(code, c, d as usize, op == 37, err);
+        if (*err) {
+            return c;
+        }
+        return rx_into_reg(code, c, reg);
+    }
+    // `NAME op= <小字面量>` → 一条 `add/sub reg,imm8/imm32`（`i += 1` 从两条变一条）
+    if ((op == 43 or op == 45) and rx_rd(st, RX_K + e) == RXK_LIT) {
+        let v = (rx_rd(st, RX_V + e)) as i64;
+        if (v >= -128 and v <= 127) {
+            c = rx_reg_imm8(code, c, reg, op, v as i32);
+            return cg_ovf_jno(code, c, ctx, false, err);
+        }
+        if (v >= -2147483648 and v <= 2147483647) {
+            c = rx_reg_imm32(code, c, reg, op, v as u32);
+            return cg_ovf_jno(code, c, ctx, false, err);
+        }
+    }
+    if (op == 42 and rx_rd(st, RX_K + e) == RXK_LIT) {
+        let v = (rx_rd(st, RX_V + e)) as i64;
+        if (v == 1) {
+            return c; // `x *= 1` 无动作
+        }
+        if (v >= -2147483648 and v <= 2147483647) {
+            c = rx_imul_self_imm(code, c, reg, v as u32);
+            return cg_ovf_jno(code, c, ctx, false, err);
+        }
+    }
+    // `x = <字面量>` → 一条 `mov reg,imm32`（`mov eax,imm; mov reg,rax` 是两条）
+    if (op == 0 and rx_rd(st, RX_K + e) == RXK_LIT) {
+        return rx_reg_imm_mov(code, c, reg, (rx_rd(st, RX_V + e)) as i64);
+    }
+    // `x = x <op> e`（目标出现在右值的一侧）→ 直接累积到 reg，省掉末尾那次 `mov`
+    if (op == 0 and rx_rd(st, RX_K + e) == RXK_BIN) {
+        let bop = rx_rd(st, RX_A + e);
+        if (bop == 43 or bop == 45 or bop == 42) {
+            let bl = rx_rd(st, RX_L + e);
+            let br = rx_rd(st, RX_R + e);
+            let tsym = rx_rd(st, RX_VM + vi);
+            var hit: usize = usize_max();
+            if (rx_rd(st, RX_K + bl) == RXK_VAR and rx_rd(st, RX_A + bl) == tsym) {
+                hit = br;
+            } else if (bop != 45 and rx_rd(st, RX_K + br) == RXK_VAR and rx_rd(st, RX_A + br) ==
+                tsym) {
+                hit = bl; // `+` `*` 可交换；`-` 不行（`x = e - x` ≠ `x -= e`）
+            }
+            if (hit != usize_max()) {
+                c = rx_expr(code, c, st, hit, ctx, err);
+                if (*err) {
+                    return c;
+                }
+                c = rx_reg_op_rax(code, c, reg, bop);
+                return cg_ovf_jno(code, c, ctx, false, err);
+            }
+        }
+    }
+    c = rx_expr(code, c, st, e, ctx, err);
+    if (*err) {
+        return c;
+    }
+    if (op == 0) {
+        // `=`：直接写回寄存器（i64 没有窄型范围检查）
+        return rx_into_reg(code, c, reg);
+    }
+    c = rx_reg_op_rax(code, c, reg, op);
+    // 溢出检查：与 fe_expr 的 `+ - *` 一致（有符号 `jo`）。
+    // 注意这里比既有的**复合赋值**路径更严格：那条路径目前不发检查（静默绕回），
+    // 而参考实现是 panic —— 本路径按参考语义陷阱（如实记录在文件顶部的说明里）。
+    return cg_ovf_jno(code, c, ctx, false, err);
+}
+
+/// 数一数这条循环会新增几个溢出检查站点（供发射前做预算判断）。
+fn rx_count_sites(st: *mut usize) -> usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    let nn = rx_rd(st, RX_N);
+    while (i < nn) {
+        if (rx_rd(st, RX_K + i) == RXK_BIN) {
+            let op = rx_rd(st, RX_A + i);
+            if (op == 43 or op == 45 or op == 42) {
+                n += 1;
+            }
+        }
+        i += 1;
+    }
+    i = 0;
+    let sn = rx_rd(st, RX_SN);
+    while (i < sn) {
+        let op2 = rx_rd(st, RX_SO + i);
+        if (op2 == 43 or op2 == 45 or op2 == 42) {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+/// **尝试**把一条 `while` 语句整段编成"变量常驻寄存器"的循环。
+///
+/// 返回 true = 已接手：`*cp` 是新的代码游标、`*posp` 是循环之后的源码位置
+/// （调用方直接 continue，**不要**再走通用路径）。
+/// 返回 false = 形态不在固定面内：**本函数没有副作用**（pos / 码游标 / 符号表 /
+/// 槽水位 / ctx 全没动），调用方必须原样走原来的通用 `while` 路径。
+/// 发射期若有预算类失败（理论上不会发生，见下面的预算预判），置 `*err` 并仍返回 true，
+/// 调用方据此中止（与其它发射器的约定一致）。
+fn rx_try_while(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: *mut usize, ctx: *mut usize,
+    so: *mut usize, sl: *mut usize, ns: usize, err: *mut bool) -> bool {
+    var p = *posp;
+    p += 5; // 吃掉 `while`
+    ce_skip_ws(src, &mut p);
+    if (ce_peek(src, p) != 40) {
+        return false;
+    }
+    p += 1;
+    var arena = ce_zero_usize();
+    let st = (&mut arena[0]) as *mut usize;
+    var ok: bool = true;
+    // ---- 第一段：纯解析（条件 + 循环体），一个字节都不发 ----
+    let cl = rx_e_add(st, src, &mut p, so, sl, ns, ctx, &mut ok);
+    if (not ok or cl == usize_max()) {
+        return false;
+    }
+    if (rx_rd(st, RX_K + cl) != RXK_LIT and rx_rd(st, RX_K + cl) != RXK_VAR) {
+        return false; // 条件左值不是叶子 → 不接
+    }
+    ce_skip_ws(src, &mut p);
+    var cop = usize_max();
+    var oplen: usize = 0;
+    let q1 = ce_peek(src, p);
+    let q2 = ce_peek(src, p + 1);
+    if (q1 == 60 and q2 == 61) {
+        cop = 1;
+        oplen = 2;
+    } else if (q1 == 62 and q2 == 61) {
+        cop = 3;
+        oplen = 2;
+    } else if (q1 == 61 and q2 == 61) {
+        cop = 4;
+        oplen = 2;
+    } else if (q1 == 33 and q2 == 61) {
+        cop = 5;
+        oplen = 2;
+    } else if (q1 == 60) {
+        cop = 0;
+        oplen = 1;
+    } else if (q1 == 62) {
+        cop = 2;
+        oplen = 1;
+    }
+    if (cop == usize_max()) {
+        return false;
+    }
+    p += oplen;
+    let cr = rx_e_add(st, src, &mut p, so, sl, ns, ctx, &mut ok);
+    if (not ok or cr == usize_max()) {
+        return false;
+    }
+    if (rx_rd(st, RX_K + cr) != RXK_LIT and rx_rd(st, RX_K + cr) != RXK_VAR) {
+        return false;
+    }
+    if (rx_rd(st, RX_K + cl) == RXK_LIT and rx_rd(st, RX_K + cr) == RXK_LIT) {
+        return false; // 常量条件（死循环/死代码）：不接
+    }
+    ce_skip_ws(src, &mut p);
+    if (ce_peek(src, p) != 41) {
+        return false;
+    }
+    p += 1;
+    ce_skip_ws(src, &mut p);
+    if (ce_peek(src, p) != 123) {
+        return false;
+    }
+    p += 1;
+    var nst: usize = 0;
+    while (true) {
+        ce_skip_ws(src, &mut p);
+        if (p >= @len(src)) {
+            return false;
+        }
+        if (ce_peek(src, p) == 125) {
+            // 循环体结束
+            p += 1;
+            break;
+        }
+        if (ce_peek(src, p) == 59) {
+            // 空语句 `;`
+            p += 1;
+            continue;
+        }
+        if (nst >= RX_MAX_STMTS) {
+            return false;
+        }
+        // 目标：标识符，且必须是可提升的 i64 标量
+        let o = p;
+        let a = sx_scan_ident(src, p);
+        if (a == o) {
+            return false;
+        }
+        p = a;
+        let l = a - o;
+        let sym = fe_sym_find(so, sl, ns, src, o, l);
+        let vi = rx_promote(st, sym, src, o, l, ctx, so, sl, ns);
+        if (vi == usize_max()) {
+            return false;
+        }
+        ce_skip_ws(src, &mut p);
+        var sop: usize = 0;
+        if (ce_peek(src, p) == 61) {
+            // '='
+            p += 1;
+        } else {
+            let och = ce_peek(src, p);
+            let neq = ce_peek(src, p + 1);
+            if (neq != 61 or (och != 43 and och != 45 and och != 42 and och != 47 and och != 37)) {
+                return false;
+            }
+            sop = och as usize;
+            p += 2;
+        }
+        ce_skip_ws(src, &mut p);
+        let e = rx_e_add(st, src, &mut p, so, sl, ns, ctx, &mut ok);
+        if (not ok or e == usize_max()) {
+            return false;
+        }
+        if (sop == 47 or sop == 37) {
+            // `/=` `%=`：右值必须是 1..2^31-1 的字面量（rx_e_mul 已按这个固定面检查过，
+            // 但这里要单独挡"右值是复合表达式"的形态）
+            if (rx_rd(st, RX_K + e) != RXK_LIT) {
+                return false;
+            }
+        }
+        ce_skip_ws(src, &mut p);
+        if (ce_peek(src, p) != 59) {
+            // ';'
+            return false;
+        }
+        p += 1;
+        rx_wr(st, RX_ST + nst, vi);
+        rx_wr(st, RX_SO + nst, sop);
+        rx_wr(st, RX_SE + nst, e);
+        nst += 1;
+    }
+    if (nst == 0 or rx_rd(st, RX_VC) == 0) {
+        return false; // 空循环体 / 一个变量都没提升：没有意义
+    }
+    rx_wr(st, RX_SN, nst);
+    rx_wr(st, RX_CL, cl);
+    rx_wr(st, RX_CR, cr);
+    rx_wr(st, RX_COP, cop);
+    // ---- 预算预判（发码阶段因此不会中途失败）----
+    let vn = rx_rd(st, RX_VC);
+    let need = 96 + vn * 32 + nst * 160;
+    if (c0 + need > FE_CODE_CAP) {
+        return false; // 码长预算不够：让通用路径去报它自己的 E0901
+    }
+    if (*(ctx + FE_CTX_OVF_N) + rx_count_sites(st) > FE_MAX_OVF) {
+        return false; // 溢出站点表不够
+    }
+    // ---- 第二段：发射 ----
+    var c = c0;
+    var k: usize = 0;
+    while (k < vn) {
+        // 1) 保存 callee-saved 寄存器（只压用到的）
+        c = rx_push(code, c, rx_regnum(k));
+        k += 1;
+    }
+    k = 0;
+    while (k < vn) {
+        // 2) 帧槽 → 寄存器
+        c = rx_ld(code, c, rx_regnum(k), rx_rd(st, RX_VS + k));
+        k += 1;
+    }
+    // 3) **旋转过的循环**（条件第一次在顶部、之后都在底部）：每轮只剩一条**条件跳转**
+    //    回边，省掉原来那条无条件 `jmp`（顶部 `cmp`+`jcc` 只走一次）。
+    c = rx_cmp(code, c, st, cl, cr, cop);
+    let jout = c;
+    * (code + c) = 0x0f;
+    * (code + (c + 1)) = rx_neg_jcc(cop);
+    put32le(code, c + 2, 0);
+    c += 6;
+    let lbody = c;
+    k = 0;
+    while (k < nst) {
+        // 4) 循环体
+        c = rx_stmt(code, c, st, k, ctx, err);
+        if (*err) {
+            *cp = c;
+            * posp = p;
+            return true;
+        }
+        k += 1;
+    }
+    // 5) 底部条件：成立就跳回循环体起点
+    c = rx_cmp(code, c, st, cl, cr, cop);
+    * (code + c) = 0x0f;
+    * (code + (c + 1)) = rx_jcc_true(cop);
+    put32le(code, c + 2, ((lbody as i64) - ((c + 6) as i64)) as u32);
+    c += 6;
+    put32le(code, jout + 2, ((c as i64) - ((jout + 6) as i64)) as u32); // 出口回填
+    k = 0;
+    while (k < vn) {
+        // 6) 寄存器 → 帧槽（写回）
+        c = rx_st(code, c, rx_regnum(k), rx_rd(st, RX_VS + k));
+        k += 1;
+    }
+    k = 0;
+    while (k < vn) {
+        // 7) 恢复 callee-saved 寄存器（与压栈顺序相反）
+        c = rx_pop(code, c, rx_regnum(vn - 1 - k));
+        k += 1;
+    }
+    * cp = c;
+    * posp = p;
+    return true;
+}
+
 fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, depth:
@@ -15651,7 +16941,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                 }
                 if (arm_is_var) {
                     let bitvm: usize = 1;
-                    arm_mask9 = arm_mask9 | (bitvm << arm_tag);
+                    arm_mask9 = arm_mask9| (bitvm << arm_tag);
                 }
                 narm9 += 1;
                 if (not saw_else) {
@@ -16158,7 +17448,20 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         }
 
         if (kw_at(src, *pos, "while")) {
-            *pos += 5;
+            // **先试"变量进寄存器"的循环**（小步优化，见 rx_try_while 一节）。
+            // 返回 true = 整段已接手（*pos 已越过 `}`、c 是本段末尾）；返回 false 时
+            // rx_try_while **什么都没动**（它的第一段是纯解析），原样走下面的通用路径。
+            var rxp = *pos;
+            var rxc = c;
+            if (rx_try_while(code, c, src, &mut rxp, &mut rxc, ctx, so, sl, *ns, err)) {
+                *pos = rxp;
+                c = rxc;
+                if (*err) {
+                    return c;
+                }
+                continue;
+            }
+            * pos += 5;
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) != 40) {
                 *err = true;
