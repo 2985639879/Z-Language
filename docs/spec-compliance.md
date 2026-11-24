@@ -5416,3 +5416,18 @@ A 是把分歧"编码进 ABI"，B 是**消除分歧**。B 做完后：`argcast.d
   "**`let NAME = <调用>`**"的声明不登记 `FE_VK_STRLIT`，于是 `@len(src)` / `src[a..b]`
   在后续位置会被拒 —— 就是队列里那条元数据传播缺口的具体现形。
 - **门禁**：**214 passed, 0 failed**（本轮为诊断性改动 + 注释，无行为变化）。
+
+## 附 413：M3-288（2026-11-24）— 多轮改动后的**无回归验证**
+
+在 20 多轮正确性改动（编码宽度、解引用读/写、优先级、帧数组指针、槽算术收敛、空语句…）之后，
+重跑两个**多轮未跑**的大套件，全部保持绿色：
+
+| 套件 | 结果 |
+|---|---|
+| `tools/ccself_diff.sh`（参考通道 vs `--cc=self`，逐程序比对 stdout+exit） | **identical 90, differs 0, refused 19, skipped 0, refused-unnamed 0** |
+| `tests/selfhost/overflow_matrix.py --backend zig-out/bin/zself` | **452/452 agree**（位置 × 宽度 × 运算 × 陷阱/在范围内） |
+| `tests/selfhost/run.sh` | **214 passed, 0 failed** |
+
+另：`let s = <返回 str 的调用>`（含 `&mut` 实参）实测**本来就正常**（`@len(s)` 两侧都得 `5`）——
+所以"元数据传播缺口"的真实范围比我第 70 轮推断的**更窄**：它不是 `let NAME = <调用>` 的通病，
+而是**中止路径上符号表被切换**这一结构问题的表现。已更正。
