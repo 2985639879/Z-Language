@@ -19803,6 +19803,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         // 其它表达式原样走 fe_expr）。以前这里直接 fe_expr ⇒ if 链被吃掉一半，
         // 分派器停在 `} else {`（静默；自举的 `preg += if (arrv == …) { 2 } else { 1 };`
         // 正是这条）。
+        let rstart8 = *pos; // 右值起点：下面判"是不是纯十进制字面量"
         c = fe_ptr_value(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
             cto, ctl, nc, depth, done, rj, nrj, data, ctx);
         if (*err) {
@@ -19813,7 +19814,32 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             if (not cop_rleaf) {
                 c = cg_ld_q_cx(code, c, ctmp); // 左操作数（旧值）→ rcx
             }
-            c = fe_emit_binop(code, c, cop);
+            // **复合赋值的常量除数削减（M3-288）**：`x /= 7`、`x %= 7` 以前只能 `idiv`
+            // （`fe_emit_binop` 拿不到右操作数文本）。这里在右值**就是**一个纯十进制
+            // 字面量、且左值不是宽无符号形态时，走与 `x / 7` 同一条"乘魔数+移位"路径：
+            // 约定是**被除数在 rax**，而复合赋值此刻是"旧值在 rcx、右值在 rax"，
+            // 所以先 `xchg rax,rcx` 交换，再调 `cg_div_const`（结果回 rax）。
+            var dc8: usize = 0;
+            var lit8: bool = false;
+            if (cop == 47 or cop == 37) {
+                if (fe_div_lit(src, rstart8, &mut dc8) != 0) {
+                    var pe8 = *pos;
+                    ce_skip_ws(src, &mut pe8);
+                    let ts8 = fe_sym_find(so, sl, *ns, src, vo, vl);
+                    if (pe8 == *pos and (ts8 == usize_max() or *(ctx + FE_CTX_U64W + ts8) == 0)) {
+                        lit8 = true;
+                    }
+                }
+            }
+            if (lit8) {
+                c = cg_b3(code, c, 0x48, 0x87, 0xc8); // xchg rax,rcx（rax=旧值）
+                c = cg_div_const(code, c, dc8, cop == 37, err);
+                if (*err) {
+                    return c;
+                }
+            } else {
+                c = fe_emit_binop(code, c, cop);
+            }
             // 叶子分支没取临时槽（ctmp 仍是 usize_max()）→ 不能拿它去 `cg_slot_mark`
             // （那是"抬起槽水位"，越界值会被当成预算用尽而误报 E0901）。
             if (not cop_rleaf and not cg_slot_mark(ctx, ctmp)) {
