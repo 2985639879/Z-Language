@@ -11675,6 +11675,57 @@ else
     bad "div matrix gate: backend missing"
 fi
 
+
+# 130) **解引用读的偏移可以是表达式**（M3-288 第 72 轮）：`*(p + i * 2)` 以前把基址放在
+#      rcx 里，而 `fe_expr` 会用 rcx 作暂存 ⇒ 基址被冲掉、生成程序**段错误**。
+#      现在基址存临时槽。字面量 / 单变量 / 二元表达式三种形态都必须与参考一致。
+if [ -x "$TMP/zself" ]; then
+    PO="$TMP/ptroff"
+    rm -rf "$PO"; mkdir -p "$PO"
+    cat > "$PO/a1.z" <<'ZEOF'
+#![unsafe]
+
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    var tbl = [8]usize{ 11, 22, 33, 44, 55, 66, 77, 88 };
+    let p = (&mut tbl[0]) as *mut usize;
+    let i: usize = 1;
+    let a = *(p + 2);
+    let b = *(p + i);
+    let c = *(p + i * 2);
+    let d = *(p + i + 1);
+    io.print_int(a as i64);
+    io.print_int(b as i64);
+    io.print_int(c as i64);
+    io.print_int(d as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    po_bad=0; po_msg=""
+    if ./zig-out/bin/z build "$PO/a1.z" -o "$PO/ref.bin" >/dev/null 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$PO/a1.z" -o "$PO/self.bin" >"$PO/self.log" 2>&1; then
+        chmod +x "$PO/ref.bin" "$PO/self.bin" 2>/dev/null
+        "$PO/ref.bin" >"$PO/ref.out" 2>&1; po_rr=$?
+        "$PO/self.bin" >"$PO/self.out" 2>&1; po_sr=$?
+        if [ "$po_rr" != "$po_sr" ] || ! cmp -s "$PO/ref.out" "$PO/self.out"; then
+            po_bad=1; po_msg="ref=[$(cat "$PO/ref.out")]/$po_rr self=[$(cat "$PO/self.out")]/$po_sr"
+        fi
+    else
+        po_bad=1; po_msg="build failed: $(grep -m1 'selfexpr: error' "$PO/self.log" | cut -c1-120)"
+    fi
+    if [ "$po_bad" = "0" ]; then
+        ok "pointer-deref read with an expression offset: *(p + i*2) and *(p + i + 1) match the reference (base was being clobbered in rcx)"
+    else
+        bad "pointer-deref read with an expression offset" "$po_msg"
+    fi
+else
+    bad "pointer-offset gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
