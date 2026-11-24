@@ -6487,6 +6487,33 @@ fn fe_sym_find(so: *mut usize, sl: *mut usize, ns: usize, src: str, off: usize, 
     return last;
 }
 
+/// 按**操作要求**消歧（M3-288 第 96 轮）：`@len(x)` 只对 `str` / 切片 / 定长数组有意义，
+/// 所以同名符号有多行时**优先选种类匹配的那一行**（取最后一个匹配）。后端源码大量依赖
+/// "块内声明在块外仍可见"（泄漏行），加上同名遮蔽后同名行可能有多个；普通查找会选到标量行，
+/// 于是 `@len(src)` 报"参数不是 str"（自举 stage-2 就停在这里）。若没有任何种类匹配的行，
+/// 就退回普通查找 —— 拒绝照旧，绝不静默。
+fn fe_sym_find_lenable(ctx: *mut usize, so: *mut usize, sl: *mut usize, ns: usize, src: str, off
+    : usize, len: usize) -> usize {
+    var last_ok: usize = usize_max();
+    var last_any: usize = usize_max();
+    var i: usize = 0;
+    while (i < ns) {
+        let ln_i = *(sl + i);
+        if ((ln_i == len or ln_i > 64) and str_eq_at(src, *(so + i), off, len)) {
+            last_any = i;
+            let vk = *(ctx + FE_CTX_VKIND + i);
+            if (vk == FE_VK_SLICE or vk == FE_VK_STRLIT or *(ctx + FE_CTX_ARR + i) != 0) {
+                last_ok = i;
+            }
+        }
+        i += 1;
+    }
+    if (last_ok != usize_max()) {
+        return last_ok;
+    }
+    return last_any;
+}
+
 /// 在所有已登记枚举里找变体名，返回变体序号；找不到返回 usize_max()。
 fn fe_variant_index(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
     var si: usize = 0;
@@ -23915,7 +23942,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             let lo = *pos;
             let la = sx_scan_ident(src, *pos);
             let ll = la - lo;
-            let lsym = fe_sym_find(so, sl, *ns, src, lo, ll);
+            let lsym = fe_sym_find_lenable(ctx, so, sl, *ns, src, lo, ll);
             * pos = la;
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) == 41) {
