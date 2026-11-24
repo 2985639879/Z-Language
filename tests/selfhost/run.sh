@@ -11780,6 +11780,35 @@ else
     bad "unbound catch gate: backend missing"
 fi
 
+
+# 132) **stage-2 编 `calc.z` 不许崩**（M3-288 第 101 轮的教训）：
+#      性能补丁曾让 stage-2 从"具名拒绝（rc=2）"变成**段错误（rc=139）**，而那时 218 项门禁
+#      全绿 —— 因为块 126 只用 stage-2 编一个 10 行小程序，从不要求它编 `calc.z`。
+#      这条探针**不要求编完**（那是最后一公里），只要求"**不崩**"：rc 必须是 0 或 2。
+if [ -x "$TMP/zself" ]; then
+    S3="$TMP/stage2calc"
+    rm -rf "$S3"; mkdir -p "$S3"
+    s3_bad=0; s3_msg=""
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self selfhost/calc.z -o "$S3/boot.bin" >"$S3/b1.log" 2>&1 \
+        && chmod +x "$S3/boot.bin" 2>/dev/null; then
+        timeout 900 "$S3/boot.bin" "$S3/out.bin" "@$PWD/selfhost/calc.z" >"$S3/b2.log" 2>&1
+        s3_rc=$?
+        case "$s3_rc" in
+            0|2) ;; # 0 = 编完了（最终目标）；2 = 具名拒绝（可接受的诚实状态）
+            *) s3_bad=1; s3_msg="stage-2 exited with rc=$s3_rc (0 and 2 are the only acceptable codes; a crash or a panic means the bootstrap was miscompiled)" ;;
+        esac
+    else
+        s3_bad=1; s3_msg="could not build the bootstrap: $(tail -2 "$S3/b1.log" | cut -c1-140)"
+    fi
+    if [ "$s3_bad" = "0" ]; then
+        ok "stage 2 compiling calc.z does not CRASH (rc is 0 or 2 - a named refusal is fine, a segfault or panic is not)"
+    else
+        bad "stage 2 does not crash on calc.z" "$s3_msg"
+    fi
+else
+    bad "stage-2 calc gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
