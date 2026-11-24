@@ -13455,6 +13455,17 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
                     return c;
                 }
             }
+            // **偏移必须是完整的**（M3-288 第 72 轮）：`+(P + i * 2)` 这种"标识符后面还有
+            // 运算符"的形态以前被**静默截断**成 `i`，剩下的 `* 2)` 交给上层当乘法 ——
+            // 生成程序直接段错误（实测 `*(p + i*2)` 参考输出 33、我们 rc=139）。
+            // 这里要求偏移表达式之后**紧跟 `)`**，否则具名拒绝。
+            ce_skip_ws(src, &mut cq);
+            if (ce_peek(src, cq) != 41) {
+                fe_diag("selfexpr", "error[E0901]: `*(P + <偏移>)` 的偏移只能是十进制字面量或单个标量变量", src, io4,
+                    il4, "`+` 右侧只支持一个完整的偏移项；复合表达式（如 `i * 2`）请先用 `let` 绑定成变量");
+                * err = true;
+                return c;
+            }
         }
         ce_skip_ws(src, &mut cq);
     }
@@ -21812,10 +21823,17 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             }
                         }
                         if (os3 < @len(src) and src[os3] == 43) {
-                            *(code + c) = 0x48;
-                            * (code + (c + 1)) = 0x89;
-                            * (code + (c + 2)) = 0xc1; // mov rcx,rax（基址）
-                            c += 3;
+                            // **基址必须存进临时槽**（M3-288 第 73 轮）：以前这里发
+                            // `mov rcx,rax` 把基址放在 rcx 里，但紧接着的 `fe_expr`
+                            // **会把 rcx 当暂存用** —— 于是偏移是**二元表达式**时基址被冲掉，
+                            // 生成程序直接段错误（实测 `*(p + i*2)` / `*(p + i + 1)`
+                            // 参考输出 33，我们 rc=139）。字面量/单变量不碰 rcx，所以以前没露。
+                            let bslot3 = cg_slot_take(ctx, 1);
+                            if (bslot3 == usize_max()) {
+                                *err = true;
+                                return c;
+                            }
+                            c = cg_st_q(code, c, bslot3); // 基址 → 临时槽
                             os3 += 1;
                             ce_skip_ws(src, &mut os3);
                             c = fe_expr(code, c, src, &mut os3, err, so, sl, ns, f_off, f_len,
@@ -21823,6 +21841,7 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             if (*err) {
                                 return c;
                             }
+                            c = cg_ld_q_cx(code, c, bslot3); // 基址 → rcx（取回）
                             if (*(ctx + FE_CTX_VKIND + dsym) == FE_VK_HPTR and pw3 == 8) {
                                 *(code + c) = 0x48; // shl rax,3
                                 * (code + (c + 1)) = 0xc1;
