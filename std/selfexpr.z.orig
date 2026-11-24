@@ -5127,10 +5127,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 * (ctx + FE_CTX_ARR + pidx) = na;
                 var ak: usize = 0;
                 while (ak < ntot) {
-                    // mov rax,[reg-8*ak]（形参寄存器里是数组地址）
-                    c = cg_mem32(code, c, 0x48, 0x8b, 0, cg_arg_reg(preg), (4294967296 - (ak * 8))
-                        as u32);
-                    c = cg_st_q(code, c, base + ak); // mov [rbp-8*(base+ak+1)],rax
+                    // 源偏移 / 目标槽号一律走 fe_arr_src_disp / fe_arr_blk（Step 2 在那里翻转）
+                    c = cg_mem32(code, c, 0x48, 0x8b, 0, cg_arg_reg(preg), fe_arr_src_disp(ak));
+                    c = cg_st_q(code, c, fe_arr_blk(base, ntot, ak));
                     ak += 1;
                 }
             } else {
@@ -5250,7 +5249,13 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             // 源码窗口仍打不出来：`src` 是 `str` **形参**，而 `--cc=self` 还不支持
             // `str` 形参的部分切片（待补的 `str[lo..hi]` 缺口）。函数名 + 兜底诊断 + 下面
             // 逐步具名化的静默点已经足够定位。
-            fe_name_it("  中断处附近: ", "(窗口暂未输出)");
+            // 源码窗口**暂不可用**（M3-288 第 70 轮实测）：这段代码在中止路径上，
+            // 而中止发生在**某个函数体发射失败之后** —— 那时符号表已经被切换成被发射
+            // 函数的表，`compile_fn_core` 自己的形参 `src0` / 局部 `src` 都查不到
+            // （`@len(src)` 报"名字在本函数符号表里找不到"，而同函数其它位置可用）。
+            // 要打窗口，得让"源码长度/基址"通过**不依赖符号表**的通道传进来
+            // （例如 ctx 里的一个字段），或者让中止路径先恢复外层符号表。
+            fe_name_it("  中断处附近: ", "(窗口暂未输出：中止路径上看不到外层符号表)");
             break;
         }
         ce_skip_ws(src, &mut pos);
@@ -12744,6 +12749,49 @@ fn fe_arr_ix(code: *mut u8, c0: usize, nf: usize) -> usize {
     return c;
 }
 
+/// 数组「元素 0」的**槽号**（地址原点，供 `lea` 取地址）：今天 = base；STEP 2 → base + (n-1)*nf。
+/// `n` 传 1 表示"不是数组"（结构体值按地址传）—— 两种布局下都等于 base，所以结构体实参
+/// 不受翻转影响。
+fn fe_arr_origin_slot(base: usize, n: usize, nf: usize) -> usize {
+    // STEP 2: return base + (n - 1) * nf;
+    return base;
+}
+
+/// 槽块线性复制（数组形参绑定 / sret 数组返回）：「地址升序第 k 个槽」↔ 本地槽号。
+fn fe_arr_blk(base: usize, ntot: usize, k: usize) -> usize {
+    // STEP 2: return base + (ntot - 1 - k);
+    return base + k;
+}
+
+/// 槽块线性复制的**源**相对偏移（字节；调用方按 `[reg+disp]` 用）。
+fn fe_arr_src_disp(k: usize) -> u32 {
+    // STEP 2: return (k * 8) as u32;
+    return (4294967296 - (k * 8)) as u32;
+}
+
+/// 帧槽指针的**元素偏移**（下标在 rax → 字节偏移）：今天 = 取负 + ×8（降序帧槽）；
+/// STEP 2 → 只 ×8（帧数组升序后，帧指针与堆指针的算术完全一致，模型分歧消失）。
+/// 注意这里**只**用于"指针 + 元素下标"；"槽号 → 地址"（`rbp-8*(slot+1)`）**不翻**。
+fn fe_ptr_off_rax(code: *mut u8, c0: usize) -> usize {
+    var c = c0;
+    * (code + c) = 0x48; // neg rax（STEP 2 删除）
+    * (code + (c + 1)) = 0xf7;
+    * (code + (c + 2)) = 0xd8;
+    c += 3;
+    * (code + c) = 0x48; // shl rax,3（帧槽步长恒为 8 字节）
+    * (code + (c + 1)) = 0xc1;
+    * (code + (c + 2)) = 0xe0;
+    * (code + (c + 3)) = 3;
+    c += 4;
+    return c;
+}
+
+/// sret 数组返回：元素 k 相对目标原点的字节偏移。
+fn fe_arr_sret_disp(k: usize, nf: usize) -> u32 {
+    // STEP 2: return (k * 8 * nf) as u32;
+    return (4294967296 - (k * 8 * nf)) as u32;
+}
+
 /// 指针**写**语句：`*P = v;` / `* (P + k) = v;` / `(*P)[i] = v;` / `(*P).f = v;`。
 /// 返回新的代码偏移；**这条语句不是指针写**时原样返回 `usize_max()`（并保持 `*pos`
 /// 不动，让 fe_block 继续走别的分支）；解析到一半发现语形不对则 `*err = true`。
@@ -13406,6 +13454,17 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
                 if (*err) {
                     return c;
                 }
+            }
+            // **偏移必须是完整的**（M3-288 第 72 轮）：`+(P + i * 2)` 这种"标识符后面还有
+            // 运算符"的形态以前被**静默截断**成 `i`，剩下的 `* 2)` 交给上层当乘法 ——
+            // 生成程序直接段错误（实测 `*(p + i*2)` 参考输出 33、我们 rc=139）。
+            // 这里要求偏移表达式之后**紧跟 `)`**，否则具名拒绝。
+            ce_skip_ws(src, &mut cq);
+            if (ce_peek(src, cq) != 41) {
+                fe_diag("selfexpr", "error[E0901]: `*(P + <偏移>)` 的偏移只能是十进制字面量或单个标量变量", src, io4,
+                    il4, "`+` 右侧只支持一个完整的偏移项；复合表达式（如 `i * 2`）请先用 `let` 绑定成变量");
+                * err = true;
+                return c;
             }
         }
         ce_skip_ws(src, &mut cq);
@@ -14629,8 +14688,7 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             if (by9) {
                                 c = cg_mem32(code, c, 0, 0x88, 0, 2, kn as u32); // mov [rdx+k],al
                             } else {
-                                c = cg_mem32(code, c, 0x48, 0x89, 0, 2, (4294967296 - (kn * 8))
-                                    as u32); // mov [rdx-8*k],rax
+                                c = cg_mem32(code, c, 0x48, 0x89, 0, 2, fe_arr_sret_disp(kn, 1)); // mov [rdx±8*k],rax
                             }
                             kn += 1;
                             ce_skip_ws(src, &mut qn);
@@ -17032,7 +17090,8 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                         * (ctx + FE_CTX_ELEM + nidx7) = avk7 + 1;
                                     }
                                     * ns += 1;
-                                    c = cg_lea_rax(code, c, abase7); // lea rax,[rbp-8*(abase+1)]
+                                    // 切片指针 = 元素 0 的地址（槽号走 fe_arr_origin_slot）
+                                    c = cg_lea_rax(code, c, fe_arr_origin_slot(abase7, alen7, 1));
                                     c = cg_st_rax(code, c, pslot7); // mov [rbp-8*(pslot+1)],rax
                                     // mov qword [rbp-8*(pslot+2)],len
                                     c = cg_st_imm_q(code, c, pslot7 + 1, alen7 as u32);
@@ -17882,7 +17941,12 @@ fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                         * (ctx + FE_CTX_U64W + ai3) = 0;
                         * (ctx + FE_CTX_SW + ai3) = 0;
                         * ns += 1;
-                        * (ctx + FE_CTX_PSRET) = vb3a;
+                        // sret 目标原点 = 元素 0 的槽号（`[N]u8` 保持字节原点）
+                        var psr3: usize = fe_arr_origin_slot(vb3a, fnarr3, 1);
+                        if (fnarr_u8) {
+                            psr3 = vb3a;
+                        }
+                        * (ctx + FE_CTX_PSRET) = psr3;
                         * (ctx + FE_CTX_PSREG) = 1;
                         * pos = co;
                         c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
@@ -21697,15 +21761,7 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                     if (*err) {
                         return c;
                     }
-                    * (code + c) = 0x48; // neg rax
-                    * (code + (c + 1)) = 0xf7;
-                    * (code + (c + 2)) = 0xd8;
-                    c += 3;
-                    * (code + c) = 0x48; // shl rax,3（8 字节槽）
-                    * (code + (c + 1)) = 0xc1;
-                    * (code + (c + 2)) = 0xe0;
-                    * (code + (c + 3)) = 3;
-                    c += 4;
+                    c = fe_ptr_off_rax(code, c); // 帧指针元素偏移（Step 2 在那里翻转）
                     * (code + c) = 0x48; // add rax,rcx
                     * (code + (c + 1)) = 0x01;
                     * (code + (c + 2)) = 0xc8;
@@ -21767,10 +21823,17 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             }
                         }
                         if (os3 < @len(src) and src[os3] == 43) {
-                            *(code + c) = 0x48;
-                            * (code + (c + 1)) = 0x89;
-                            * (code + (c + 2)) = 0xc1; // mov rcx,rax（基址）
-                            c += 3;
+                            // **基址必须存进临时槽**（M3-288 第 73 轮）：以前这里发
+                            // `mov rcx,rax` 把基址放在 rcx 里，但紧接着的 `fe_expr`
+                            // **会把 rcx 当暂存用** —— 于是偏移是**二元表达式**时基址被冲掉，
+                            // 生成程序直接段错误（实测 `*(p + i*2)` / `*(p + i + 1)`
+                            // 参考输出 33，我们 rc=139）。字面量/单变量不碰 rcx，所以以前没露。
+                            let bslot3 = cg_slot_take(ctx, 1);
+                            if (bslot3 == usize_max()) {
+                                *err = true;
+                                return c;
+                            }
+                            c = cg_st_q(code, c, bslot3); // 基址 → 临时槽
                             os3 += 1;
                             ce_skip_ws(src, &mut os3);
                             c = fe_expr(code, c, src, &mut os3, err, so, sl, ns, f_off, f_len,
@@ -21778,6 +21841,7 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                             if (*err) {
                                 return c;
                             }
+                            c = cg_ld_q_cx(code, c, bslot3); // 基址 → rcx（取回）
                             if (*(ctx + FE_CTX_VKIND + dsym) == FE_VK_HPTR and pw3 == 8) {
                                 *(code + c) = 0x48; // shl rax,3
                                 * (code + (c + 1)) = 0xc1;
@@ -21802,15 +21866,7 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
                                 // **本轮补上缺失的 `shl rax,3`**：以前这里只有 `neg rax`，
                                 // 于是 `*(p + 1)` 算成 `base - 1`（差 7 字节）—— 与上面那条
                                 // 一起构成本轮那个静默错值。帧槽步长恒为 8 字节。
-                                *(code + c) = 0x48; // neg rax
-                                * (code + (c + 1)) = 0xf7;
-                                * (code + (c + 2)) = 0xd8;
-                                c += 3;
-                                * (code + c) = 0x48; // shl rax,3
-                                * (code + (c + 1)) = 0xc1;
-                                * (code + (c + 2)) = 0xe0;
-                                * (code + (c + 3)) = 3;
-                                c += 4;
+                                c = fe_ptr_off_rax(code, c); // 帧指针元素偏移（Step 2 在那里翻转）
                             }
                             * (code + c) = 0x48; // add rax,rcx → 地址
                             * (code + (c + 1)) = 0x01;
@@ -23286,8 +23342,20 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         }
                         if (aq < @len(src) and (src[aq] == 44 or src[aq] == 41)) {
                             let vbase2 = *(ctx + FE_CTX_VBASE + asym);
-                            // lea rax,[rbp-8*(vbase2+1)] → 实参槽（结构体按地址传，整字）
-                            c = cg_fslot(code, c, 0x48, 0x8d, 0, vbase2);
+                            // 传的是**元素 0 的地址**：槽号走 fe_arr_origin_slot
+                            // （结构体值传 n=1 → 两种布局下都等于 vbase2）
+                            let an2 = *(ctx + FE_CTX_ARR + asym);
+                            var anf2: usize = 1;
+                            if (*(ctx + FE_CTX_VKIND + asym) != usize_max()) {
+                                anf2 = *(ctx + FE_CTX_ST_NF + *(ctx + FE_CTX_VKIND + asym));
+                            }
+                            // 注意：--cc=self 不支持把 `if` 当表达式/实参用，所以先落成临时变量
+                            var an2e: usize = 1;
+                            if (an2 > 0) {
+                                an2e = an2;
+                            }
+                            let aorg2 = fe_arr_origin_slot(vbase2, an2e, anf2);
+                            c = cg_fslot(code, c, 0x48, 0x8d, 0, aorg2);
                             c = cg_st_rax(code, c, abase + nargs);
                             * pos = aa;
                             passed_struct = true;

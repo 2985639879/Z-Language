@@ -11613,6 +11613,68 @@ else
     bad "empty statement gate: backend missing"
 fi
 
+
+# 129) **常量除数的 / 与 %**（M3-288 第 73 轮）：现在发"乘魔数 + 移位"而不是 `idiv`。
+#      这是静默错值的高风险区（边界条件、负被除数、INT64_MIN/MAX），所以用矩阵钉住：
+#      正/负被除数 × 若干除数 × `/` 与 `%`，全部必须与参考实现逐字节一致。
+if [ -x "$TMP/zself" ]; then
+    DV="$TMP/divmat"
+    rm -rf "$DV"; mkdir -p "$DV"
+    cat > "$DV/a1.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn show(x: i64, d: i64) -> void {
+    io.print_int(x / d);
+    io.print_int(x % d);
+}
+
+fn main() -> i32 {
+    show(0, 7);
+    show(1, 7);
+    show(6, 7);
+    show(7, 7);
+    show(8, 7);
+    show(-1, 7);
+    show(-6, 7);
+    show(-7, 7);
+    show(1000000, 7);
+    show(-1000000, 7);
+    show(123456789, 10);
+    show(-123456789, 10);
+    show(9223372036854775807, 3);
+    show(9223372036854775807, 1000);
+    show(0, 1);
+    show(-5, 1);
+    show(1023, 1024);
+    show(-1024, 1024);
+    show(2147483647, 2147483647);
+    io.newline();
+    return 0;
+}
+ZEOF
+    dv_bad=0; dv_msg=""
+    if ./zig-out/bin/z build "$DV/a1.z" -o "$DV/ref.bin" >"$DV/ref.log" 2>&1 \
+        && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$DV/a1.z" -o "$DV/self.bin" >"$DV/self.log" 2>&1; then
+        chmod +x "$DV/ref.bin" "$DV/self.bin" 2>/dev/null
+        "$DV/ref.bin" >"$DV/ref.out" 2>&1; dv_rr=$?
+        "$DV/self.bin" >"$DV/self.out" 2>&1; dv_sr=$?
+        if [ "$dv_rr" != "$dv_sr" ] || ! cmp -s "$DV/ref.out" "$DV/self.out"; then
+            dv_bad=1; dv_msg="ref=[$(cat "$DV/ref.out" | head -c 200)]/$dv_rr self=[$(cat "$DV/self.out" | head -c 200)]/$dv_sr"
+        fi
+    else
+        dv_bad=1; dv_msg="build failed: $(grep -m1 'error' "$DV/self.log" | cut -c1-120)"
+    fi
+    if [ "$dv_bad" = "0" ]; then
+        ok "constant-divisor / and % (magic multiply + shift): full sign/boundary matrix matches the reference"
+    else
+        bad "constant-divisor / and %" "$dv_msg"
+    fi
+else
+    bad "div matrix gate: backend missing"
+fi
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

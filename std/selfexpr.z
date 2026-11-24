@@ -27,9 +27,11 @@
 //!   操作数的类型本身就是无符号 64 位"——`u64`/`usize` 形参、`: u64`/`: usize` 标注绑定的
 //!   `let`、字面量本身超 i64、尾随 `as u64`/`as usize`、以及声明类型是 `u64`/`usize` 的
 //!   结构体字段；命中就把 `<` `<=` `>` `>=` 换成无符号 `setcc`（`b/be/a/ae`），见
-//!   FE_CTX_U64W / fe_operand_is_wide。**仍按有符号比较**的形态（已知边界，如实）：复合
-//!   表达式的中间结果（`x as u64 + 1`、`xs[i]`、函数返回值）、`/` `%`（除模仍是 64 位
-//!   有符号 `idiv`）。值域 = -2^63..2^63-1 精确。
+//!   FE_CTX_U64W / fe_operand_is_wide。`/` `%` 用同一套判据：命中宽形态发无符号 `div rcx`，
+//!   否则 `cqo; idiv rcx`；但**除数是 1..2^31-1 的纯十进制字面量**时两个运算符都改发
+//!   「乘魔数 + 移位」（11/16 条无分支指令，比 idiv 的 32-64 拍快得多，见 cg_div_const 一节）。
+//!   **仍按有符号比较**的形态（已知边界，如实）：复合表达式的中间结果（`x as u64 + 1`、
+//!   `xs[i]`、函数返回值）。值域 = -2^63..2^63-1 精确。
 //! ---------------------------------------------------------------------------
 
 import std.fs;
@@ -21171,6 +21173,245 @@ fn cg_ovf_jno(code: *mut u8, c0: usize, ctx: *mut usize, unsigned: bool, err: *m
     return cg_ovf_site(code, c0, ctx, cond, err);
 }
 
+// ---------------------------------------------------------------------------
+// **常量除数的强度削减**（M3-288）：`x / d`、`x % d`（d 是编译期字面量）→ 乘魔数 + 移位。
+//
+// 为什么：`cqo; idiv rcx` 的 64 位除法是 32-64 拍、且**不可流水**，是 `s = s + i*3 % 7`
+// 这类算术循环的绝对瓶颈（实测 --cc=self 比参考慢 9.8 倍）。而除数是常量时，商可以只用
+// 「乘 + 移位」算出来（Hacker's Delight 10-4 / Granlund-Montgomery / LLVM BuildSDIV），
+// 11 条无分支指令，乘法的延迟只有 3-4 拍。
+//
+// 数学（`x` 是 64 位有符号，d >= 1）：
+//   t = x >> 63        （算术右移：x<0 时全 1，否则全 0）
+//   u = (x ^ t) - t    （= |x|，对 INT64_MIN 也精确，因为全程按模 2^64 走）
+//   qa = (u * M) >> (64+s)   ← 无符号 64×64→128 乘法的**高半**再右移；qa = floor(|x|/d)
+//   q = (qa ^ t) - t   （符号还原：trunc(x/d) = sign(x)*floor(|x|/d)）
+//   r = x - q*d        （% 用这个恒等式：x = q*d + r，模 2^64 无溢出）
+//
+// 魔数 `(M, s)` 的唯一要求是「对全部 u <= 2^63 有 floor(u/d) == (u*M) >> (64+s)」，
+// 由 `cg_div_magic` 求（见那里的推导与两个边界条件）。
+//
+// **范围（这是本轮的硬边界，如实声明）**：
+//   * 削减：`1 <= d <= 2^31-1` 的**纯十进制字面量**除数，且左操作数**不是**宽无符号形态
+//     （`u64`/`usize` 语义要走无符号 `div`，不在这里削减）。
+//   * d = 1 → `/` 不发指令、`%` 发 `xor eax,eax`；d = 2^k → 偏置右移 / 左移回减。
+//   * 全部其它形态（`d == 0`、`d > 2^31-1`、`-d`、`(d)`、`3u64`、`0x10`、复合表达式、
+//     宽无符号左值）**原样走原来的 `cqo; idiv rcx` / `div rcx`** —— 慢一点，但值与参考
+//     实现逐字节一致。判据在 `fe_div_lit`（右操作数文本）+ `fe_operand_is_wide`（左值）。
+// ---------------------------------------------------------------------------
+
+/// `and r64, imm`（imm 0..127 用 imm8 形式，否则 imm32）。`regf` 是 modrm 的 **r/m 位**：
+/// 0 = rax、1 = rcx、2 = rdx。只用于 `d-1` 这类非负立即数。
+fn cg_and_imm(code: *mut u8, c: usize, regf: u8, v: usize) -> usize {
+    if (v <= 127) {
+        let k = cg_b3(code, c, 0x48, 0x83, 0xe0 | regf);
+        * (code + k) = v as u8;
+        return k + 1;
+    }
+    let k = cg_b3(code, c, 0x48, 0x81, 0xe0 | regf);
+    put32le(code, k, v as u32);
+    return k + 4;
+}
+
+/// 求无符号魔数：`(M, s)` 使得**对全部 u ∈ [0, 2^63]** 有 `floor(u/d) == (u*M) >> (64+s)`。
+/// 成功返回 true（并写 `*mo` / `*so`）；求不出来返回 false（调用方回落 idiv）。
+///
+/// 怎么来的（Hacker's Delight 10-8「magicu」的迭代式，改用 64 位可算的增量递推）：
+/// 取 `M_s = floor(2^(64+s)/d) + 1`，记 `e_s = M_s*d - 2^(64+s)` ∈ [1, d]。
+/// 则 `u*M_s/2^(64+s) = u/d + δ`，`δ = u*e_s/(d*2^(64+s)) > 0`，只要 δ 不越过下一个整数
+/// 就有 `floor(u/d + δ) = floor(u/d)`。**充分条件**（r = u mod d）：
+///     u*e_s < (d - r)*2^(64+s)      （r = 0 时右端 (d-r) = d，自动成立）
+/// 对 u <= 2^63-1 有 `e_s <= 2^(s+1)` 即够（松开到 (d-r) >= 1）；但 `u = 2^63`（就是
+/// `INT64_MIN` 的绝对值）只有一位余量，必须**单独按严格不等式**验：`e_s < (d - (2^63 mod d))*2^(s+1)`。
+/// 少了这一条，`INT64_MIN / 3` 会差 1（本轮实测踩到过，差分与参考对不上）。
+/// 递推：`2*e <= d` 时 `(M, e) → (2M, 2e)`，否则 `(2M-1, 2e-d)`；M 单调增，超过 2^63 再
+/// 翻倍就溢出 u64 → 放弃（回落 idiv）。
+fn cg_div_magic(d: usize, mo: *mut usize, so: *mut usize) -> bool {
+    let umax = usize_max();
+    let two63 = umax / 2 + 1; // 2^63
+    let one: usize = 1;
+    let a = umax / d; // d 非 2 的幂时 = floor(2^64/d)
+    let b = a * d; // <= 2^64-1，不会溢出
+    var e = d - ((umax - b) + 1); // e_0 = d - (2^64 mod d)，落在 1..d
+    var m = a + 1;
+    var s: usize = 0;
+    while (s <= 62) {
+        // s+1 > 32 时两条不等式都自动成立（e <= d < 2^31 < 2^(s+1)），不必也不该去移位
+        var ok = true;
+        if (s + 1 <= 32) {
+            ok = e <= (one << (s + 1));
+            if (ok) {
+                ok = e < ((d - (two63 % d)) << (s + 1));
+            }
+        }
+        if (ok) {
+            *mo = m;
+            * so = s;
+            return true;
+        }
+        if (m >= two63) {
+            return false; // 再翻倍会溢出 u64
+        }
+        if (2 * e <= d) {
+            m = 2 * m;
+            e = 2 * e;
+        } else {
+            m = 2 * m - 1;
+            e = 2 * e - d;
+        }
+        s += 1;
+    }
+    return false;
+}
+
+/// `src[p0..)` 从当前位置起是不是一个**纯十进制字面量**（只认 `[0-9]+`：不认 `0x10`、
+/// `3u64`、`-3`、`(3)`、`3.5`）且值落在 `1..2^31-1`？
+/// 是 → 返回字面量**结束位置**（调用方把 `*pos` 挪到这里）并把值写进 `*dv`；
+/// 不是 → 返回 0，调用方原样走 idiv。
+///
+/// 为什么要看字面量**后面的记号**：`x / 3u64`、`x / 3 as u8`、`x / 3.5` 里的 `3` 都不是
+/// 完整的右操作数，按 3 削减就是**静默错值**（`300 as u8` = 44 这种）。只认「操作数到此
+/// 为止」的记号（`)` `]` `}` `;` `,`、二元运算符、文件结尾），其余一律放弃削减。
+fn fe_div_lit(src: str, p0: usize, dv: *mut usize) -> usize {
+    var p = p0;
+    ce_skip_ws(src, &mut p);
+    var q = p;
+    var v: usize = 0;
+    while (q < @len(src)) {
+        let ch = src[q];
+        if (ch < 48 or ch > 57) {
+            break;
+        }
+        if (v > 214748364) {
+            // v*10 会越过 2^31-1：字面量太大 → 不削减
+            return 0;
+        }
+        v = v * 10 + (ch - 48) as usize;
+        if (v > 2147483647) {
+            return 0;
+        }
+        q += 1;
+    }
+    if (q == p or v == 0) {
+        // 没有数字，或者除数为 0（0 必须留给下面的除零守卫）
+        return 0;
+    }
+    var t = q;
+    ce_skip_ws(src, &mut t);
+    if (not fe_div_lit_end_ok(ce_peek(src, t))) {
+        return 0;
+    }
+    * dv = v;
+    return q;
+}
+
+/// 字面量之后的记号是否表示「右操作数到此为止」（见 `fe_div_lit` 的说明）。
+fn fe_div_lit_end_ok(t: u8) -> bool {
+    if (t == 0 or t == 41 or t == 93 or t == 125 or t == 59 or t == 44) {
+        return true; // EOF ) ] } ; ,
+    }
+    if (t == 43 or t == 45 or t == 42 or t == 47 or t == 37) {
+        return true; // + - * / %
+    }
+    if (t == 38 or t == 124 or t == 94) {
+        return true; // & | ^
+    }
+    if (t == 60 or t == 62 or t == 61 or t == 33) {
+        return true; // < > = !
+    }
+    if (t == 63 or t == 58) {
+        return true; // ? :
+    }
+    return false;
+}
+
+/// 发射 `rax = rax / d`（`is_mod` = false）或 `rax = rax % d`（`is_mod` = true）的乘魔数序列。
+/// 只在 `d ∈ [1, 2^31-1]` 时被调用（`fe_div_lit` 已经把范围卡死）。
+/// 寄存器账：rax = 被除数/结果，rcx = 符号掩码，rdx = |x| / 高半积 —— 都是本后端表达式
+/// 发射里公认的暂存（rdx 在表达式内部不是活跃值，`fe_mul` 的乘法分支也这么用）。
+fn cg_div_const(code: *mut u8, c0: usize, d: usize, is_mod: bool, err: *mut bool) -> usize {
+    var c = c0;
+    // d == 1：`x / 1` 就是 x（一条指令都不发）；`x % 1` 恒为 0。
+    if (d == 1) {
+        if (not is_mod) {
+            return c;
+        }
+        return cg_b3(code, c, 0x31, 0xc0, 0x90); // xor eax,eax（+nop 补齐三字节）
+    }
+    if ((d & (d - 1)) == 0) {
+        // 2 的幂：`/` = `(x + (x>>63 & d-1)) >> k`；`%` = `x - ((x + 偏置) >> k << k)`
+        var k: usize = 0;
+        var t = d >> 1;
+        while (t != 0) {
+            k += 1;
+            t = t >> 1;
+        }
+        c = cg_b3(code, c, 0x48, 0x89, 0xc2); // mov rdx,rax（保留被除数，% 要用）
+        c = cg_b4(code, c, 0x48, 0xc1, 0xfa, 0x3f); // sar rdx,63 → 符号掩码
+        c = cg_and_imm(code, c, 2, d - 1); // and rdx,d-1 → 偏置（x<0 时是 d-1）
+        if (not is_mod) {
+            c = cg_b3(code, c, 0x48, 0x01, 0xd0); // add rax,rdx
+            c = cg_b4(code, c, 0x48, 0xc1, 0xf8, k as u8); // sar rax,k → trunc(x/d)
+            return c;
+        }
+        c = cg_b3(code, c, 0x48, 0x89, 0xc1); // mov rcx,rax
+        c = cg_b3(code, c, 0x48, 0x01, 0xd1); // add rcx,rdx
+        c = cg_b4(code, c, 0x48, 0xc1, 0xf9, k as u8); // sar rcx,k → q
+        c = cg_b4(code, c, 0x48, 0xc1, 0xe1, k as u8); // shl rcx,k → q*d
+        c = cg_b3(code, c, 0x48, 0x29, 0xc8); // sub rax,rcx → x - q*d
+        return c;
+    }
+    // 一般情形：无符号魔数 + 符号还原
+    var mg: usize = 0;
+    var sh: usize = 0;
+    if (not cg_div_magic(d, &mut mg, &mut sh)) {
+        // 1..2^31-1 内必有魔数（已按两个边界条件验过）；走到这里说明内部不变量破了。
+        // 铁律：宁可**具名**报错，也绝不发一段可能与参考不一致的码。
+        fe_name_it(
+            "error[E0901]: 常量除数强度削减的内部不变量失效（算不出魔数）：这是后端缺陷，不是语言不支持；请把该除数报告给后端维护者，或改写除数让它不是常量", "");
+        * err = true;
+        return c;
+    }
+    if (is_mod) {
+        *(code + c) = 0x50; // push rax（余数要用被除数）
+        c += 1;
+    }
+    c = cg_b3(code, c, 0x48, 0x89, 0xc1); // mov rcx,rax
+    c = cg_b4(code, c, 0x48, 0xc1, 0xf9, 0x3f); // sar rcx,63 → 符号掩码 t
+    c = cg_b3(code, c, 0x48, 0x89, 0xc2); // mov rdx,rax
+    c = cg_b3(code, c, 0x48, 0x31, 0xca); // xor rdx,rcx
+    c = cg_b3(code, c, 0x48, 0x29, 0xca); // sub rdx,rcx → rdx = |x|
+    // 魔数**必须进 rax**：`mul rdx` 的隐式被乘数是 rax，rcx 要留给符号掩码。
+    if (mg <= 4294967295) {
+        *(code + c) = 0xb8; // mov eax,imm32（写 eax 即零扩展 → rax = 魔数）
+        put32le(code, c + 1, mg as u32);
+        c += 5;
+    } else {
+        *(code + c) = 0x48; // movabs rax,imm64
+        * (code + (c + 1)) = 0xb8;
+        put32le(code, c + 2, (mg & 0xffffffff) as u32);
+        put32le(code, c + 6, ((mg >> 32) & 0xffffffff) as u32);
+        c += 10;
+    }
+    c = cg_b3(code, c, 0x48, 0xf7, 0xe2); // mul rdx → rdx:rax = |x| * M（无符号 128 位）
+    c = cg_b3(code, c, 0x48, 0x89, 0xd0); // mov rax,rdx（取高半）
+    if (sh > 0) {
+        c = cg_b4(code, c, 0x48, 0xc1, 0xe8, sh as u8); // shr rax,s → floor(|x|/d)
+    }
+    c = cg_b3(code, c, 0x48, 0x31, 0xc8); // xor rax,rcx
+    c = cg_b3(code, c, 0x48, 0x29, 0xc8); // sub rax,rcx → q = trunc(x/d)
+    if (is_mod) {
+        *(code + c) = 0x5a; // pop rdx（被除数）
+        c += 1;
+        c = cg_b3(code, c, 0x48, 0x69, 0xc8); // imul rcx,rax,imm32
+        put32le(code, c, d as u32);
+        c += 4;
+        c = cg_b3(code, c, 0x48, 0x89, 0xd0); // mov rax,rdx
+        c = cg_b3(code, c, 0x48, 0x29, 0xc8); // sub rax,rcx → r = x - q*d
+    }
+    return c;
+}
+
 fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
@@ -21193,6 +21434,24 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             // 零扩展被除数）再 `div rcx`。其余仍按有符号 `cqo; idiv rcx`。
             let is_mod = ce_peek(src, *pos) == 37;
             * pos += 1;
+            // **常量除数 → 乘魔数 + 移位**（不再 `cqo; idiv`，见 cg_div_const 一节）。
+            // 只认**纯十进制字面量**除数（`fe_div_lit`）且左操作数不是宽无符号形态；
+            // 其余一切形态（0、超范围、`-d`、`(d)`、`3u64`、复合表达式、u64/usize 左值）
+            // 都原样落到下面的 idiv 路径 —— 宁可慢，不可错值。
+            if (not fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend)) {
+                let rstart0 = *pos; // 右操作数原文起点（链式运算下一轮的"左操作数"文本）
+                var dc: usize = 0;
+                let dend = fe_div_lit(src, rstart0, &mut dc);
+                if (dend > 0) {
+                    left = cg_div_const(code, left, dc, is_mod, err);
+                    if (*err) {
+                        return left;
+                    }
+                    * pos = dend;
+                    lstart = rstart0;
+                    continue;
+                }
+            }
             // 右操作数是叶子（只碰 rax）→ 左值直接进 rcx，省掉 push/pop 的内存往返
             let md_rleaf = fe_leaf_ahead(src, so, sl, *ns, ctx, *pos);
             if (md_rleaf) {
