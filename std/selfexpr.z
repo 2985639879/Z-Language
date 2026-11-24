@@ -13307,9 +13307,33 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
                 * err = true;
                 return c;
             }
-            islot = fe_addr_index_slot(src, io4, il4, so, sl, *ns, ctx, err);
-            if (*err) {
-                return c;
+            // **常量名作偏移**（M3-288）：`*(envp + CT_E_N) = 0;` —— 后端自己的源码大量使用。
+            // 标识符不是局部变量时先查 comptime 常量表，取到整数值就直接当字面量偏移；
+            // 不是常量才落到 `fe_addr_index_slot`（它负责具名拒绝其余形态）。
+            let csym2 = fe_sym_find(so, sl, *ns, src, io4, il4);
+            if (csym2 == usize_max()) {
+                let cki3 = fe_ctx_find_const(ctx, src, io4, il4);
+                if (cki3 != usize_max()) {
+                    let ckk3 = *(ctx + FE_CTX_K_K + cki3);
+                    if (ckk3 == CT_K_INT or ckk3 == CT_K_BOOL) {
+                        off = (*(ctx + FE_CTX_K_V + cki3)) as usize;
+                    } else {
+                        fe_diag("selfexpr", "error[E0901]: `*(P + ", src, io4, il4,
+                            "` 的偏移是**非常量整数**的 comptime 常量（数组/字符串/结构体值不可作偏移）");
+                        * err = true;
+                        return c;
+                    }
+                } else {
+                    islot = fe_addr_index_slot(src, io4, il4, so, sl, *ns, ctx, err);
+                    if (*err) {
+                        return c;
+                    }
+                }
+            } else {
+                islot = fe_addr_index_slot(src, io4, il4, so, sl, *ns, ctx, err);
+                if (*err) {
+                    return c;
+                }
             }
         }
         ce_skip_ws(src, &mut cq);
@@ -28291,6 +28315,10 @@ fn ct_reset(st: *mut usize) -> void {
 /// 常量的可见性 = 源码顺序在前的常量（与参考实现的 const_scalars 策略一致）。
 fn fe_ctx_scan_consts(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool) -> void {
     // TEST: 三块 comptime scratch 改放**堆**（不再用"返回数组 → 局部 → 取首地址"这套形态）。
+    // **堆上临时区（workaround，M3-288 第 61 轮）**：三块帧数组 + 取地址的形态在
+    // 自举产物里会崩（见附 403）。帧数组指针的模型/缩放 bug 已在第 63 轮修好，但
+    // **该形状仍有第二个未查明的 bug**（第 64 轮实测：改回帧数组仍 rc=139），
+    // 所以这里暂时留在堆上；代价是每次扫描漏 1 KB。撤销条件：三帧数组形态能过 stage-2。
     var st_raw = mem.heap_alloc(CT_ST_SIZE * 8) catch| e | {
         *err = true;
         return;
