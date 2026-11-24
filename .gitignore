@@ -16,3 +16,7 @@ coverage.info
 
 # 子 agent 的临时 rig（不得进入提交）
 .htb-tmp/
+
+# patch/fmt 残留
+*.orig
+*.rej
