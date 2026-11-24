@@ -1,0 +1,41 @@
+module main;
+
+// 阶段 D1 CLI：用 Z 写的 ELF 写出器产出静态可执行文件（不经过 zig cc）。
+//
+//   ./z run selfhost/elf.z <out-path> [exit-code] [message]
+
+import std.io;
+import std.process;
+import std.selfelf;
+
+fn main() -> i32 {
+    var out = "/tmp/z-elf-hello";
+    var code: i32 = 0;
+    var msg = "hello from z elf\n";
+    if (process.proc_argc() > 1) {
+        out = process.proc_arg(1);
+    }
+    if (process.proc_argc() > 2) {
+        // 退出码：只接受单个十进制数字（够门禁使用，避免引入字符串解析）
+        let a = process.proc_arg(2);
+        if (@len(a) == 1) {
+            let ch = a[0];
+            if (ch >= 48 and ch <= 57) {
+                code = (ch - 48) as i32;
+            }
+        }
+    }
+    if (process.proc_argc() > 3) {
+        msg = process.proc_arg(3);
+    }
+    let n = selfelf.emit_prog(out, msg, code);
+    if (n == 0) {
+        io.eprintln("elf: failed");
+        return 1;
+    }
+    io.print("wrote ");
+    io.print_int(n as i64);
+    io.print(" bytes to ");
+    io.println(out);
+    return 0;
+}

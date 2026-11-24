@@ -1,0 +1,217 @@
+#![unsafe]
+
+//! Z M2-9b 标准库：有界通道（RFC-0010 / 规范 §10.1.3、§10.4）。
+//!
+//! 语义：
+//! * **有界**（`channel_new<T>(cap)` 要求 cap ≥ 1）：满时 `send` 阻塞形成背压，
+//!   `try_send` 返回 `.would_block`；`recv` 在空通道阻塞，`try_recv` 返回 `.would_block`；
+//! * **关闭**（`close`）：之后 `send` 返回 `.closed`；`recv` 先排空缓冲再返回 `.closed`；
+//! * **取消**：阻塞的 send/recv/select2 在 scope 取消后返回 `.cancelled`（runtime 以
+//!   10ms 定时片轮询取消标志，取消延迟 ≤10ms，见 RFC-0010）；
+//! * **select2**：显式优先级——先 a 后 b，返回 0 表示 a、1 表示 b；
+//! * **所有权**：`send` 把值按字节复制进通道（非 Copy 值在调用点被移动），`recv` 返回
+//!   新值并把所有权交给接收方；通道**不做元素 Drop**（§4.2.5 无隐式析构），
+//!   含堆所有权的消息类型请配合显式 `defer` 释放（M3 提供显式 Owned<T> 消息类型）。
+//!
+//! 生命周期：`free` 前必须保证没有其他线程在 send/recv/select2 等待（单所有者；
+//! 通常在所有 producer/consumer 已 join 之后释放）。
+
+/// 通道运行时错误（具体错误集，调用方可用 match 穷尽）。
+///
+/// 注意（M2-10 / E0607 放宽）：错误变体名**按错误集唯一**，不同错误集的同名变体
+/// 共享全局错误码（`error Cancelled` 已在 std.concurrency 移除，`check_cancelled`
+/// 使用推断集）。本模块与 `std.http` 可在同一程序同时 import（顶层符号已加模块前缀）。
+error ChannelError {
+    closed
+    cancelled
+    would_block
+    invalid
+}
+
+// ---------------------------------------------------------------------------
+// runtime C ABI（名称/错误码与 runtime/zrt.h 对齐）
+// ---------------------------------------------------------------------------
+
+// runtime 返回 C `int`（高位置 1 的错误码），Z 侧按 u32 位型比较。
+pub const ZRT_ERR_CLOSED: u32 = 0xFFFF0005;
+pub const ZRT_ERR_CHAN_CANCELLED: u32 = 0xFFFF0002;
+pub const ZRT_ERR_WOULD_BLOCK: u32 = 0xFFFF0006;
+
+/// runtime 错误码匹配（把 i32 返回值按位型转 u32 比较，避免负数常量溢出）。
+pub fn chan_code_is(code: i32, want: u32) -> bool {
+    return (code as u32) == want;
+}
+
+pub extern fn zrt_chan_new(elem_size: usize, cap: usize) -> u64;
+pub extern fn zrt_chan_free(ch: u64) -> void;
+pub extern fn zrt_chan_send(ch: u64, elem: *mut u8) -> i32;
+pub extern fn zrt_chan_recv(ch: u64, out: *mut u8) -> i32;
+pub extern fn zrt_chan_try_send(ch: u64, elem: *mut u8) -> i32;
+pub extern fn zrt_chan_try_recv(ch: u64, out: *mut u8) -> i32;
+pub extern fn zrt_chan_close(ch: u64) -> void;
+pub extern fn zrt_chan_len(ch: u64) -> usize;
+pub extern fn zrt_chan_capacity(ch: u64) -> usize;
+pub extern fn zrt_chan_select2(a: u64, b: u64) -> i32;
+
+// ---------------------------------------------------------------------------
+// Channel<T>
+// ---------------------------------------------------------------------------
+
+/// 有界通道（不透明 runtime 句柄 + 容量；M2-9b 无元素自动 Drop）。
+pub class Channel<T> {
+    handle: u64
+    cap: usize
+
+    /// 阻塞发送。通道满时等待；关闭 → `.closed`；scope 取消 → `.cancelled`。
+    /// 复杂度 O(1) + 等待时间；分配：每次调用临时缓冲（@alloc/@free，元素大小）。
+    pub fn send(self: &Channel<T>, v: T) -> ChannelError!void {
+        let raw = @alloc(@sizeOf(T)) catch |e| {
+            return error.invalid;
+        };
+        defer @free(raw, @sizeOf(T));
+        let p: *mut T = raw as *mut T;
+        * p = v;
+        let code = zrt_chan_send(self.handle, raw as *mut u8);
+        if (code == 0) {
+            return;
+        }
+        if (chan_code_is(code, ZRT_ERR_CLOSED)) {
+            return error.closed;
+        }
+        if (chan_code_is(code, ZRT_ERR_CHAN_CANCELLED)) {
+            return error.cancelled;
+        }
+        return error.invalid;
+    }
+
+    /// 阻塞接收。通道空时等待；排空后关闭 → `.closed`；scope 取消 → `.cancelled`。
+    /// 返回值所有权交给接收方。
+    pub fn recv(self: &Channel<T>) -> ChannelError!T {
+        let raw = @alloc(@sizeOf(T)) catch |e| {
+            return error.invalid;
+        };
+        defer @free(raw, @sizeOf(T));
+        let code = zrt_chan_recv(self.handle, raw as *mut u8);
+        if (code == 0) {
+            let p: *mut T = raw as *mut T;
+            let v: T = *p;
+            return v;
+        }
+        if (chan_code_is(code, ZRT_ERR_CLOSED)) {
+            return error.closed;
+        }
+        if (chan_code_is(code, ZRT_ERR_CHAN_CANCELLED)) {
+            return error.cancelled;
+        }
+        return error.invalid;
+    }
+
+    /// 非阻塞发送：满 → `.would_block`；关闭 → `.closed`；取消 → `.cancelled`。
+    pub fn try_send(self: &Channel<T>, v: T) -> ChannelError!void {
+        let raw = @alloc(@sizeOf(T)) catch |e| {
+            return error.invalid;
+        };
+        defer @free(raw, @sizeOf(T));
+        let p: *mut T = raw as *mut T;
+        * p = v;
+        let code = zrt_chan_try_send(self.handle, raw as *mut u8);
+        if (code == 0) {
+            return;
+        }
+        if (chan_code_is(code, ZRT_ERR_WOULD_BLOCK)) {
+            return error.would_block;
+        }
+        if (chan_code_is(code, ZRT_ERR_CLOSED)) {
+            return error.closed;
+        }
+        if (chan_code_is(code, ZRT_ERR_CHAN_CANCELLED)) {
+            return error.cancelled;
+        }
+        return error.invalid;
+    }
+
+    /// 非阻塞接收：空 → `.would_block`；排空后关闭 → `.closed`。
+    pub fn try_recv(self: &Channel<T>) -> ChannelError!T {
+        let raw = @alloc(@sizeOf(T)) catch |e| {
+            return error.invalid;
+        };
+        defer @free(raw, @sizeOf(T));
+        let code = zrt_chan_try_recv(self.handle, raw as *mut u8);
+        if (code == 0) {
+            let p: *mut T = raw as *mut T;
+            let v: T = *p;
+            return v;
+        }
+        if (chan_code_is(code, ZRT_ERR_WOULD_BLOCK)) {
+            return error.would_block;
+        }
+        if (chan_code_is(code, ZRT_ERR_CLOSED)) {
+            return error.closed;
+        }
+        if (chan_code_is(code, ZRT_ERR_CHAN_CANCELLED)) {
+            return error.cancelled;
+        }
+        return error.invalid;
+    }
+
+    /// 关闭通道：之后 send → `.closed`；recv 排空缓冲后 `.closed`。幂等。
+    pub fn close(self: &Channel<T>) -> void {
+        zrt_chan_close(self.handle);
+    }
+
+    /// 当前缓冲元素数。
+    pub fn len(self: &Channel<T>) -> usize {
+        return zrt_chan_len(self.handle);
+    }
+
+    /// 容量（创建时指定，>0）。
+    pub fn capacity(self: &Channel<T>) -> usize {
+        return zrt_chan_capacity(self.handle);
+    }
+
+    /// 复制句柄别名（把同一 runtime 通道交给子任务/其他所有者）。
+    /// 句柄共享、**不增加引用计数**：`free` 只允许调用一次（由持有 alias 的各方约定）。
+    pub fn dup(self: &Channel<T>) -> Channel<T> {
+        return Channel<T> { handle: self.handle, cap: self.cap };
+    }
+
+    /// 释放 runtime 通道（调用方保证无并发使用者/等待者）。
+    pub fn free(self: &mut Channel<T>) -> void {
+        if (self.handle != 0) {
+            zrt_chan_free(self.handle);
+            self.handle = 0;
+        }
+    }
+}
+
+/// 创建容量为 `cap`（≥1）的有界通道；cap=0 或 runtime 分配失败 → `.invalid`。
+/// 复杂度 O(1)；分配：runtime 内部一次（缓冲 + 同步原语）。
+pub fn channel_new<T>(cap: usize) -> ChannelError!Channel<T> {
+    if (cap == 0) {
+        return error.invalid;
+    }
+    let h = zrt_chan_new(@sizeOf(T), cap);
+    if (h == 0) {
+        return error.invalid;
+    }
+    return Channel<T> { handle: h, cap: cap };
+}
+
+/// 多路等待：两个同类型通道同时可用时返回 **0（a 优先）**，否则 1（b）。
+/// 阻塞；关闭/取消返回对应错误。
+pub fn select2_recv<T>(a: &Channel<T>, b: &Channel<T>) -> ChannelError!u32 {
+    let code = zrt_chan_select2(a.handle, b.handle);
+    if (code == 0) {
+        return 0;
+    }
+    if (code == 1) {
+        return 1;
+    }
+    if (chan_code_is(code, ZRT_ERR_CLOSED)) {
+        return error.closed;
+    }
+    if (chan_code_is(code, ZRT_ERR_CHAN_CANCELLED)) {
+        return error.cancelled;
+    }
+    return error.invalid;
+}

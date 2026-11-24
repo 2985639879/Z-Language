@@ -1,0 +1,218 @@
+#![unsafe]
+
+//! Z 自举阶段 D1：**PE32+（Windows x64）可执行文件写出器**（第一阶段：结构 + ExitProcess 导入）。
+//!
+//! 职责边界（如实）：本模块只负责**容器**与一个最小导入表（`kernel32!ExitProcess`），
+//! 生成的是"设置退出码然后退出"的可执行文件。它**尚未**把完整的 Z 后端代码降级到 Win32 API
+//! （`WriteFile`/`GetStdHandle` 等），也**从未在真实 Windows 上运行过**——验证方式目前是
+//! 结构检查（MZ/PE 签名、机器类型、子系统、入口 RVA、导入表）。
+//!
+//! 布局（固定，便于计算）：
+//!   文件偏移 0x000 DOS 头（64B，e_lfanew=0x40）
+//!            0x040 "PE\0\0" + COFF 头(20) + 可选头(240) + 2 个节头(80) = 到 0x198
+//!            0x200 .text  原始数据（**4096B**，RVA 0x1000）—— 代码 + 数据段（字符串）都放这里
+//!            0x1200 .rdata 导入表（512B），RVA 0x2000
+//!   镜像大小 0x3000（头 0x1000 + text 0x1000 + rdata 0x1000）
+//!
+//! **为什么 .text 从 512B 涨到 4096B（M3-288）**：接了 `io.print`/`print_int` 之后，
+//! 一个只有 3 条 `print_int` 的程序代码+数据就超过 512B —— 而超限时**旧代码只是静默返回 0**
+//! （用户看到 "no output produced" 且没有任何诊断）。.text 现在占满 RVA 0x1000..0x2000 这一页，
+//! `.rdata` 的 RVA 仍是 0x2000，所以 `PE_IAT_*` 常量与所有 `call [rip+disp]` 的算法**一个字都不用改**。
+
+import std.fs;
+import std.mem;
+
+const PE_IMAGE_BASE: u64 = 0x140000000;
+const PE_TEXT_RVA: u32 = 0x1000;
+const PE_RDATA_RVA: u32 = 0x2000;
+const PE_TEXT_OFF: usize = 0x200;
+/// .text 的容量（= 一页；RVA 0x1000..0x2000）。代码 + 数据段都必须装进这里。
+pub const PE_TEXT_CAP: usize = 0xF00;
+const PE_RDATA_OFF: usize = 0x1200;
+const PE_HANDLERS_END: usize = 0x1200;
+/// PE 模式下 IAT[0]（ExitProcess）的 RVA —— 代码生成器用它算 `call [rip+disp]`。
+pub const PE_IAT_RVA: u32 = 0x2010; // ExitProcess
+pub const PE_IAT_GETSTD: u32 = 0x2018; // GetStdHandle
+pub const PE_IAT_WRITEFILE: u32 = 0x2020; // WriteFile
+const PE_TOTAL: usize = 0x1400;
+
+fn pe_put16(buf: *mut u8, off: usize, v: u16) -> void {
+    *(buf + off) = (v & 0xFF) as u8;
+    * (buf + (off + 1)) = ((v >> 8) & 0xFF) as u8;
+}
+
+fn pe_put32(buf: *mut u8, off: usize, v: u32) -> void {
+    *(buf + off) = (v & 0xFF) as u8;
+    * (buf + (off + 1)) = ((v >> 8) & 0xFF) as u8;
+    * (buf + (off + 2)) = ((v >> 16) & 0xFF) as u8;
+    * (buf + (off + 3)) = ((v >> 24) & 0xFF) as u8;
+}
+
+fn pe_put64(buf: *mut u8, off: usize, v: u64) -> void {
+    pe_put32(buf, off, (v & 0xFFFFFFFF) as u32);
+    pe_put32(buf, off + 4, ((v >> 32) & 0xFFFFFFFF) as u32);
+}
+
+fn pe_put_bytes(buf: *mut u8, off: usize, s: str) -> usize {
+    var i: usize = 0;
+    while (i < @len(s)) {
+        *(buf + off + i) = s[i];
+        i += 1;
+    }
+    return @len(s);
+}
+
+/// 把**已有代码**包成 PE32+ 可执行文件（代码放在 .text，从 RVA 0x1000 起；≤512 字节）。
+/// 调用者负责在代码末尾放出 `mov ecx,eax; call [rip+IAT]; int3` 的退出序列。
+pub fn wrap_pe_code(out_path: str, code: *mut u8, clen: usize, entry_off: usize) -> usize {
+    if (clen == 0 or clen > PE_TEXT_CAP) {
+        return 0; // 调用方必须先按 PE_TEXT_CAP 判超限并**具名**拒绝（见 selfexpr 的 PE 分支）
+    }
+    var buf_raw = mem.heap_alloc(PE_TOTAL + 16) catch |e| {
+        return 0;
+    };
+    let buf: *mut u8 = buf_raw as *mut u8;
+    var i: usize = 0;
+    while (i < PE_TOTAL + 16) {
+        *(buf + i) = 0;
+        i += 1;
+    }
+    pe_write_headers(buf);
+    // 入口点 = .text 起点 + entry_off
+    pe_put32(buf, 0x58 + 16, (PE_TEXT_RVA + (entry_off as u32)));
+    var k: usize = 0;
+    while (k < clen) {
+        *(buf + PE_TEXT_OFF + k) = *(code + k);
+        k += 1;
+    }
+    pe_write_rdata(buf);
+    fs.fs_write_file(out_path, buf, PE_TOTAL) catch |e| {
+        mem.heap_free(buf_raw, PE_TOTAL + 16);
+        return 0;
+    };
+    mem.heap_free(buf_raw, PE_TOTAL + 16);
+    return PE_TOTAL;
+}
+
+/// 生成 PE32+ 可执行文件：`ExitProcess(exit_code)`。成功返回写入字节数，失败 0。
+pub fn emit_pe_exitcode(out_path: str, exit_code: u32) -> usize {
+    var buf_raw = mem.heap_alloc(PE_TOTAL + 16) catch |e| {
+        return 0;
+    };
+    let buf: *mut u8 = buf_raw as *mut u8;
+    var i: usize = 0;
+    while (i < PE_TOTAL + 16) {
+        *(buf + i) = 0;
+        i += 1;
+    }
+    pe_write_headers(buf);
+    pe_write_rdata(buf);
+    // --- .text：mov ecx, exit_code; call [rip+IAT]; int3
+    var c: usize = PE_TEXT_OFF;
+    * (buf + c) = 0xB9; // mov ecx, imm32
+    pe_put32(buf, c + 1, exit_code);
+    c += 5;
+    * (buf + c) = 0xFF; // call qword ptr [rip+disp32]
+    * (buf + (c + 1)) = 0x15;
+    // 目标 = ImageBase + IAT[0] RVA；指令结束于 RVA 0x1000 + 11
+    let target_rva: i64 = (PE_RDATA_RVA + 0x10) as i64;
+    let next_rva: i64 = (PE_TEXT_RVA + 11) as i64;
+    pe_put32(buf, c + 2, (target_rva - next_rva) as u32);
+    c += 6;
+    * (buf + c) = 0xCC;
+    fs.fs_write_file(out_path, buf, PE_TOTAL) catch |e| {
+        mem.heap_free(buf_raw, PE_TOTAL + 16);
+        return 0;
+    };
+    mem.heap_free(buf_raw, PE_TOTAL + 16);
+    return PE_TOTAL;
+}
+
+/// 写 DOS/PE/COFF/可选头/节表（固定布局）。
+fn pe_write_headers(buf: *mut u8) -> void {
+    *(buf + 0) = 0x4D; // 'M'
+    * (buf + 1) = 0x5A; // 'Z'
+    pe_put32(buf, 0x3C, 0x40);
+    // --- PE 签名 + COFF 头（0x40）
+    * (buf + 0x40) = 0x50; // 'P'
+    * (buf + 0x41) = 0x45; // 'E'
+    pe_put16(buf, 0x44, 0x8664); // Machine = x86-64
+    pe_put16(buf, 0x46, 2); // NumberOfSections
+    pe_put32(buf, 0x48, 0); // TimeDateStamp
+    pe_put32(buf, 0x4C, 0); // PointerToSymbolTable
+    pe_put32(buf, 0x50, 0); // NumberOfSymbols
+    pe_put16(buf, 0x54, 0xF0); // SizeOfOptionalHeader = 240
+    pe_put16(buf, 0x56, 0x0022); // Characteristics = EXECUTABLE | LARGE_ADDRESS_AWARE
+    // --- 可选头（0x58，PE32+）
+    let oh: usize = 0x58;
+    pe_put16(buf, oh + 0, 0x20B); // Magic = PE32+
+    * (buf + oh + 2) = 1; // MajorLinkerVersion
+    pe_put32(buf, oh + 4, 0x1000); // SizeOfCode
+    pe_put32(buf, oh + 8, 0x200); // SizeOfInitializedData
+    pe_put32(buf, oh + 16, PE_TEXT_RVA); // AddressOfEntryPoint
+    pe_put32(buf, oh + 20, PE_TEXT_RVA); // BaseOfCode
+    pe_put64(buf, oh + 24, PE_IMAGE_BASE); // ImageBase
+    pe_put32(buf, oh + 32, 0x1000); // SectionAlignment
+    pe_put32(buf, oh + 36, 0x200); // FileAlignment
+    pe_put16(buf, oh + 40, 6); // MajorOperatingSystemVersion
+    pe_put16(buf, oh + 48, 6); // MajorSubsystemVersion
+    pe_put32(buf, oh + 56, 0x3000); // SizeOfImage
+    pe_put32(buf, oh + 60, 0x200); // SizeOfHeaders
+    pe_put16(buf, oh + 68, 3); // Subsystem = CONSOLE
+    pe_put64(buf, oh + 72, 0x100000); // SizeOfStackReserve
+    pe_put64(buf, oh + 80, 0x1000); // SizeOfStackCommit
+    pe_put64(buf, oh + 88, 0x100000); // SizeOfHeapReserve
+    pe_put64(buf, oh + 96, 0x1000); // SizeOfHeapCommit
+    pe_put32(buf, oh + 108, 16); // NumberOfRvaAndSizes
+    // 数据目录：1 = Import Table，12 = IAT
+    let dd: usize = oh + 112;
+    pe_put32(buf, dd + 8, PE_RDATA_RVA + 0xA0); // Import 目录 RVA
+    pe_put32(buf, dd + 12, 40); // Import 目录大小
+    pe_put32(buf, dd + 12 * 8, PE_RDATA_RVA + 0x10); // IAT RVA
+    pe_put32(buf, dd + 12 * 8 + 4, 16); // IAT 大小
+    // --- 节头（0x148）
+    let sh: usize = 0x148;
+    // .text
+    var dummy1 = pe_put_bytes(buf, sh, ".text");
+    pe_put32(buf, sh + 8, 0x1000); // VirtualSize
+    pe_put32(buf, sh + 12, PE_TEXT_RVA); // VirtualAddress
+    pe_put32(buf, sh + 16, 0x1000); // SizeOfRawData
+    pe_put32(buf, sh + 20, PE_TEXT_OFF as u32); // PointerToRawData
+    pe_put32(buf, sh + 36, 0x60000020); // CODE|EXECUTE|READ
+    // .rdata
+    let sh2: usize = sh + 40;
+    var dummy2 = pe_put_bytes(buf, sh2, ".rdata");
+    pe_put32(buf, sh2 + 8, 0xC8);
+    pe_put32(buf, sh2 + 12, PE_RDATA_RVA);
+    pe_put32(buf, sh2 + 16, 0x200);
+    pe_put32(buf, sh2 + 20, PE_RDATA_OFF as u32);
+    pe_put32(buf, sh2 + 36, 0x40000040); // INITIALIZED_DATA|READ
+}
+
+/// 写 .rdata：ILT / IAT / hint+name / DLL 名 / 导入描述符（ExitProcess、GetStdHandle、WriteFile）。
+fn pe_write_rdata(buf: *mut u8) -> void {
+    let r: usize = PE_RDATA_OFF;
+    // IAT：0x2010 ExitProcess / 0x2018 GetStdHandle / 0x2020 WriteFile
+    pe_put64(buf, r + 0x10, (PE_RDATA_RVA + 0x50) as u64);
+    pe_put64(buf, r + 0x18, (PE_RDATA_RVA + 0x60) as u64);
+    pe_put64(buf, r + 0x20, (PE_RDATA_RVA + 0x74) as u64);
+    pe_put64(buf, r + 0x28, 0);
+    // ILT：0x2030 / 0x2038 / 0x2040
+    pe_put64(buf, r + 0x30, (PE_RDATA_RVA + 0x50) as u64);
+    pe_put64(buf, r + 0x38, (PE_RDATA_RVA + 0x60) as u64);
+    pe_put64(buf, r + 0x40, (PE_RDATA_RVA + 0x74) as u64);
+    pe_put64(buf, r + 0x48, 0);
+    // hint + 名字
+    pe_put16(buf, r + 0x50, 0);
+    var d1 = pe_put_bytes(buf, r + 0x52, "ExitProcess");
+    pe_put16(buf, r + 0x60, 0);
+    var d2 = pe_put_bytes(buf, r + 0x62, "GetStdHandle");
+    pe_put16(buf, r + 0x74, 0);
+    var d3 = pe_put_bytes(buf, r + 0x76, "WriteFile");
+    var d4 = pe_put_bytes(buf, r + 0x88, "kernel32.dll");
+    // IMAGE_IMPORT_DESCRIPTOR
+    let d: usize = r + 0xA0;
+    pe_put32(buf, d + 0, PE_RDATA_RVA + 0x30);
+    pe_put32(buf, d + 12, PE_RDATA_RVA + 0x88);
+    pe_put32(buf, d + 16, PE_RDATA_RVA + 0x10);
+}

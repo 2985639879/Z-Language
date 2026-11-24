@@ -1,0 +1,1333 @@
+#![unsafe]
+
+//! Z 自举阶段 A：**用 Z 写的 Z 词法分析器**（逐 token 对齐 `compiler/src/lexer.zig`）。
+//!
+//! 目前以 `std.selflex` 模块形式发布（自举完成前，本地模块导入需声明 z.pkg 依赖，
+//! 因此先放在 std 下；自举成熟后迁到 compiler/）。
+//!
+//! 分词语义与参考实现一致：关键字集合、嵌套块注释、字符串/字符转义、数字（含 `_` 分隔、
+//! 十六进制、指数、类型后缀），多字符运算符最长匹配。
+//! 统计口径与 `z lex` 相同：**不计** newline 与三类注释，也不计 EOF。
+//!
+//! # 与参考实现（oracle）的对应关系
+//!
+//! 本文件是 `compiler/src/lexer.zig` 的逐行镜像。所有「为什么这样写」的判据都来自该文件，
+//! 下文每个函数都标注了对应的行号（`lexer.zig:NNN`），便于以后逐条 diff：
+//!
+//! | 本文件 | `compiler/src/lexer.zig` |
+//! |---|---|
+//! | `lx_bump` / `seq_len` | `Lexer.lx_bump` 264-281（按**码点**推进 `pos`，每码点 `col += 1`） |
+//! | `emit` / `put` | `Lexer.emit` 283-291（`text = src[start..pos]`，eof 不产出） |
+//! | `run_scan` | `Lexer.run` 305-333（空白集、newline token、分派顺序） |
+//! | `scan_slash` | `Lexer.scanSlash` 337-382（`//` / `///` / 嵌套 `/* */` / `/=` / `/`） |
+//! | `scan_string` | `Lexer.scanString` 386-416 |
+//! | `scan_char` | `Lexer.scanChar` 418-464 |
+//! | `scan_number` | `Lexer.scanNumber` 468-531（`0x/0b/0o` 基数、浮点、指数、尾随字母） |
+//! | `scan_ident` | `Lexer.scanIdent` 535-547 + `token.lookupIdent` |
+//! | `scan_non_ascii` | `Lexer.scanNonAscii` 551-567（E0101） |
+//! | `scan_punct` | `Lexer.scanPunct` 571-787 |
+//! | `decode_escape` | `decodeEscape` 97-194（转义合法性、`next` 落点、解码字节数） |
+//! | `hex_val` / `utf8_width` | `hexVal` 86-93 / `std.unicode.utf8CodepointSequenceLength` |
+//!
+//! 三条入口共用**同一个**扫描器（`scan_all`），区别只在视图：
+//!   * `dump_tokens`  —— `z lex --tokens` 的 token 流（含 newline 与注释）；
+//!   * `token_count`  —— 同一遍扫描的 token 总数（打印表头用）；
+//!   * `lex_count`    —— `z lex` 的统计口径（跳过 newline 与三类注释）；
+//!   * `lex_into`     —— 供 `std/selfparse.z`、`std/selfcheck.z` 使用的 token 数组。
+//!
+//! Z 写法约定（本项目实测有效的形态）：可写参数用 `*mut T`，写字段用 `(*p).f = v`，
+//! 同一函数里频繁访问的字段先取局部变量，避免借用冲突。
+
+import std.io;
+import std.obs_rt;
+import std.text;
+
+/// 词法统计结果。
+pub struct Stats {
+    toks: usize
+    newlines: usize
+    errors: usize
+}
+
+/// 词法器状态（保留旧的公开形态：`lexer_new` + `lex_count`）。
+pub struct Lexer {
+    src: str
+    pos: usize
+    toks: usize
+    newlines: usize
+    errors: usize
+}
+
+pub fn lexer_new(src: str) -> Lexer {
+    return Lexer { src: src, pos: 0, toks: 0, newlines: 0, errors: 0 };
+}
+
+// ---------------------------------------------------------------------------
+// 字符类判定（与 `std.ascii.*` 同口径）
+// ---------------------------------------------------------------------------
+
+fn is_digit(c: u8) -> bool {
+    return c >= 48 and c <= 57;
+}
+
+fn is_hex(c: u8) -> bool {
+    if (is_digit(c)) {
+        return true;
+    }
+    if (c >= 97 and c <= 102) {
+        return true;
+    }
+    return c >= 65 and c <= 70;
+}
+
+fn is_alpha(c: u8) -> bool {
+    if (c >= 97 and c <= 122) {
+        return true;
+    }
+    if (c >= 65 and c <= 90) {
+        return true;
+    }
+    return c == 95;
+}
+
+fn is_alnum(c: u8) -> bool {
+    return is_alpha(c) or is_digit(c);
+}
+
+/// 空白：`lexer.zig:309` 的 `' ', '\t', '\r', 0x0b, 0x0c`（`\n` 单独成 newline token）。
+fn is_space(c: u8) -> bool {
+    return c == 32 or c == 9 or c == 13 or c == 11 or c == 12;
+}
+
+const KWS: [46]str = [46]str{
+    "module",
+    "import",
+    "as",
+    "const",
+    "fn",
+    "pub",
+    "extern",
+    "struct",
+    "class",
+    "interface",
+    "impl",
+    "enum",
+    "let",
+    "var",
+    "mut",
+    "self",
+    "Self",
+    "if",
+    "else",
+    "while",
+    "for",
+    "in",
+    "match",
+    "return",
+    "break",
+    "continue",
+    "defer",
+    "try",
+    "catch",
+    "orelse",
+    "null",
+    "true",
+    "false",
+    "and",
+    "or",
+    "not",
+    "comptime",
+    "unsafe",
+    "async",
+    "await",
+    "scope",
+    "spawn",
+    "dyn",
+    "shared",
+    "detach",
+    "fn"
+};
+
+/// 关键字识别（结果为是否关键字，词法统计不区分）。
+pub fn is_keyword(word: str) -> bool {
+    var i: usize = 0;
+    while (i < 46) {
+        if (text.eql(word, KWS[i])) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// 取字节（越界返回 0）。
+fn at(src: str, p: usize) -> u8 {
+    if (p >= @len(src)) {
+        return 0;
+    }
+    return src[p];
+}
+
+// ---------------------------------------------------------------------------
+// token 表示 + tag id 常量
+//
+// `TAG_NAMES` 的顺序 = `compiler/src/token.zig` 的 `Tag` 枚举顺序，因此
+// `TAG_NAMES[id]` 就是 `--tokens` 要打印的 tag 名（`@tagName(t.tag)`）。
+// 扫描器内部一律用 id 传值（数组模式下直接写 id，打印模式下反查名字）。
+// ---------------------------------------------------------------------------
+
+/// 一个 token：tag id + 位置与文本区间（trivia 也在内，与参考实现一致）。
+pub struct Tok {
+    tag: usize
+    line: usize
+    col: usize
+    off: usize
+    len: usize
+}
+
+pub const TAG_COUNT: usize = 101;
+
+/// 未命中哨兵（真实 tag id 只到 100）。
+const T_NONE: usize = 1000000;
+
+// ---- 字面量与标识符 ----
+const T_INT_LIT: usize = 0;
+const T_FLOAT_LIT: usize = 1;
+const T_STRING_LIT: usize = 2;
+const T_CHAR_LIT: usize = 3;
+const T_IDENT: usize = 4;
+
+/// 关键字 id 起点：`T_KW_BASE + KW_TABLE 下标`（`KW_TABLE` 与 `kw_module..kw_detach` 同序）。
+const T_KW_BASE: usize = 5;
+
+// ---- trivia ----
+const T_NEWLINE: usize = 50;
+const T_LINE_COMMENT: usize = 51;
+const T_DOC_COMMENT: usize = 52;
+const T_BLOCK_COMMENT: usize = 53;
+
+// ---- 标点/运算符（与 `token.zig` 的 Tag 序号一致） ----
+const T_L_PAREN: usize = 54;
+const T_R_PAREN: usize = 55;
+const T_L_BRACE: usize = 56;
+const T_R_BRACE: usize = 57;
+const T_L_BRACKET: usize = 58;
+const T_R_BRACKET: usize = 59;
+const T_COMMA: usize = 60;
+const T_COLON: usize = 61;
+const T_SEMICOLON: usize = 62;
+const T_DOT: usize = 63;
+const T_DOT_DOT: usize = 64;
+const T_DOT_QUESTION: usize = 65;
+const T_QUESTION: usize = 66;
+const T_BANG: usize = 67;
+const T_PLUS: usize = 68;
+const T_MINUS: usize = 69;
+const T_STAR: usize = 70;
+const T_SLASH: usize = 71;
+const T_PERCENT: usize = 72;
+const T_AMP: usize = 73;
+const T_PIPE: usize = 74;
+const T_CARET: usize = 75;
+const T_TILDE: usize = 76;
+const T_EQ: usize = 77;
+const T_EQ_EQ: usize = 78;
+const T_BANG_EQ: usize = 79;
+const T_LT: usize = 80;
+const T_LT_EQ: usize = 81;
+const T_GT: usize = 82;
+const T_GT_EQ: usize = 83;
+const T_LT_LT: usize = 84;
+const T_GT_GT: usize = 85;
+const T_LT_LT_EQ: usize = 86;
+const T_GT_GT_EQ: usize = 87;
+const T_ARROW: usize = 88;
+const T_FAT_ARROW: usize = 89;
+const T_AT: usize = 90;
+const T_HASH: usize = 91;
+const T_PLUS_EQ: usize = 92;
+const T_MINUS_EQ: usize = 93;
+const T_STAR_EQ: usize = 94;
+const T_SLASH_EQ: usize = 95;
+const T_PERCENT_EQ: usize = 96;
+const T_AMP_EQ: usize = 97;
+const T_PIPE_EQ: usize = 98;
+const T_CARET_EQ: usize = 99;
+
+pub const TAG_NAMES: [101]str = [101]str{
+    "int_lit",
+    "float_lit",
+    "string_lit",
+    "char_lit",
+    "ident",
+    "kw_module",
+    "kw_import",
+    "kw_as",
+    "kw_const",
+    "kw_fn",
+    "kw_pub",
+    "kw_extern",
+    "kw_struct",
+    "kw_class",
+    "kw_interface",
+    "kw_impl",
+    "kw_enum",
+    "kw_let",
+    "kw_var",
+    "kw_mut",
+    "kw_self",
+    "kw_self_type",
+    "kw_if",
+    "kw_else",
+    "kw_while",
+    "kw_for",
+    "kw_in",
+    "kw_match",
+    "kw_return",
+    "kw_break",
+    "kw_continue",
+    "kw_defer",
+    "kw_try",
+    "kw_catch",
+    "kw_orelse",
+    "kw_null",
+    "kw_true",
+    "kw_false",
+    "kw_and",
+    "kw_or",
+    "kw_not",
+    "kw_comptime",
+    "kw_unsafe",
+    "kw_async",
+    "kw_await",
+    "kw_scope",
+    "kw_spawn",
+    "kw_dyn",
+    "kw_shared",
+    "kw_detach",
+    "newline",
+    "line_comment",
+    "doc_comment",
+    "block_comment",
+    "l_paren",
+    "r_paren",
+    "l_brace",
+    "r_brace",
+    "l_bracket",
+    "r_bracket",
+    "comma",
+    "colon",
+    "semicolon",
+    "dot",
+    "dot_dot",
+    "dot_question",
+    "question",
+    "bang",
+    "plus",
+    "minus",
+    "star",
+    "slash",
+    "percent",
+    "amp",
+    "pipe",
+    "caret",
+    "tilde",
+    "eq",
+    "eq_eq",
+    "bang_eq",
+    "lt",
+    "lt_eq",
+    "gt",
+    "gt_eq",
+    "lt_lt",
+    "gt_gt",
+    "lt_lt_eq",
+    "gt_gt_eq",
+    "arrow",
+    "fat_arrow",
+    "at",
+    "hash",
+    "plus_eq",
+    "minus_eq",
+    "star_eq",
+    "slash_eq",
+    "percent_eq",
+    "amp_eq",
+    "pipe_eq",
+    "caret_eq",
+    "eof"
+};
+
+// ---------------------------------------------------------------------------
+// 关键字表（id = T_KW_BASE + 下标）
+// ---------------------------------------------------------------------------
+
+/// 关键字 → tag 名（与 `compiler/src/token.zig` 的 `kw_*` 逐一对应，下标 i ⇒ id 5+i）。
+struct KwEntry {
+    word: str
+    tag: str
+}
+
+const KW_TABLE: [45]KwEntry = [45]KwEntry{
+    KwEntry { word: "module", tag: "kw_module" },
+    KwEntry { word: "import", tag: "kw_import" },
+    KwEntry { word: "as", tag: "kw_as" },
+    KwEntry { word: "const", tag: "kw_const" },
+    KwEntry { word: "fn", tag: "kw_fn" },
+    KwEntry { word: "pub", tag: "kw_pub" },
+    KwEntry { word: "extern", tag: "kw_extern" },
+    KwEntry { word: "struct", tag: "kw_struct" },
+    KwEntry { word: "class", tag: "kw_class" },
+    KwEntry { word: "interface", tag: "kw_interface" },
+    KwEntry { word: "impl", tag: "kw_impl" },
+    KwEntry { word: "enum", tag: "kw_enum" },
+    KwEntry { word: "let", tag: "kw_let" },
+    KwEntry { word: "var", tag: "kw_var" },
+    KwEntry { word: "mut", tag: "kw_mut" },
+    KwEntry { word: "self", tag: "kw_self" },
+    KwEntry { word: "Self", tag: "kw_self_type" },
+    KwEntry { word: "if", tag: "kw_if" },
+    KwEntry { word: "else", tag: "kw_else" },
+    KwEntry { word: "while", tag: "kw_while" },
+    KwEntry { word: "for", tag: "kw_for" },
+    KwEntry { word: "in", tag: "kw_in" },
+    KwEntry { word: "match", tag: "kw_match" },
+    KwEntry { word: "return", tag: "kw_return" },
+    KwEntry { word: "break", tag: "kw_break" },
+    KwEntry { word: "continue", tag: "kw_continue" },
+    KwEntry { word: "defer", tag: "kw_defer" },
+    KwEntry { word: "try", tag: "kw_try" },
+    KwEntry { word: "catch", tag: "kw_catch" },
+    KwEntry { word: "orelse", tag: "kw_orelse" },
+    KwEntry { word: "null", tag: "kw_null" },
+    KwEntry { word: "true", tag: "kw_true" },
+    KwEntry { word: "false", tag: "kw_false" },
+    KwEntry { word: "and", tag: "kw_and" },
+    KwEntry { word: "or", tag: "kw_or" },
+    KwEntry { word: "not", tag: "kw_not" },
+    KwEntry { word: "comptime", tag: "kw_comptime" },
+    KwEntry { word: "unsafe", tag: "kw_unsafe" },
+    KwEntry { word: "async", tag: "kw_async" },
+    KwEntry { word: "await", tag: "kw_await" },
+    KwEntry { word: "scope", tag: "kw_scope" },
+    KwEntry { word: "spawn", tag: "kw_spawn" },
+    KwEntry { word: "dyn", tag: "kw_dyn" },
+    KwEntry { word: "shared", tag: "kw_shared" },
+    KwEntry { word: "detach", tag: "kw_detach" }
+};
+
+/// 按源码区间识别关键字，返回 tag id（非关键字 `T_NONE`）。
+/// 对应 `token.lookupIdent`（`compiler/src/token.zig` 的 `keywords` 表）：
+/// 只对 ASCII 标识符做**全串**匹配，`Self`/`self` 区分大小写。
+fn kw_id(src: str, start: usize, end: usize) -> usize {
+    let wlen = end - start;
+    var i: usize = 0;
+    while (i < 45) {
+        let cand = KW_TABLE[i].word;
+        if (@len(cand) == wlen) {
+            var k: usize = 0;
+            var same = true;
+            while (k < wlen) {
+                if (at(src, start + k) != cand[k]) {
+                    same = false;
+                    break;
+                }
+                k += 1;
+            }
+            if (same) {
+                return T_KW_BASE + i;
+            }
+        }
+        i += 1;
+    }
+    return T_NONE;
+}
+
+pub fn tag_id(name: str) -> usize {
+    var i: usize = 0;
+    while (i < TAG_COUNT) {
+        if (text.eql(TAG_NAMES[i], name)) {
+            return i;
+        }
+        i += 1;
+    }
+    return TAG_COUNT;
+}
+
+/// 3 字符运算符 → tag id（`lexer.zig:737-746`、`758-767` 的 `<<=` / `>>=`）。
+fn op3_id(c0: u8, c1: u8, c2: u8) -> usize {
+    if (c0 == 60 and c1 == 60 and c2 == 61) {
+        return T_LT_LT_EQ;
+    }
+    if (c0 == 62 and c1 == 62 and c2 == 61) {
+        return T_GT_GT_EQ;
+    }
+    return T_NONE;
+}
+
+/// 2 字符运算符 → tag id（`lexer.zig:571-787 scanPunct` 的双字符分支）。
+fn operator_id(c0: u8, c1: u8) -> usize {
+    if (c0 == 61 and c1 == 61) {
+        return T_EQ_EQ;
+    }
+    if (c0 == 33 and c1 == 61) {
+        return T_BANG_EQ;
+    }
+    if (c0 == 60 and c1 == 61) {
+        return T_LT_EQ;
+    }
+    if (c0 == 62 and c1 == 61) {
+        return T_GT_EQ;
+    }
+    if (c0 == 60 and c1 == 60) {
+        return T_LT_LT;
+    }
+    if (c0 == 62 and c1 == 62) {
+        return T_GT_GT;
+    }
+    if (c0 == 45 and c1 == 62) {
+        return T_ARROW;
+    }
+    if (c0 == 61 and c1 == 62) {
+        return T_FAT_ARROW;
+    }
+    if (c0 == 46 and c1 == 46) {
+        return T_DOT_DOT;
+    }
+    if (c0 == 46 and c1 == 63) {
+        return T_DOT_QUESTION;
+    }
+    if (c0 == 43 and c1 == 61) {
+        return T_PLUS_EQ;
+    }
+    if (c0 == 45 and c1 == 61) {
+        return T_MINUS_EQ;
+    }
+    if (c0 == 42 and c1 == 61) {
+        return T_STAR_EQ;
+    }
+    if (c0 == 47 and c1 == 61) {
+        return T_SLASH_EQ;
+    }
+    if (c0 == 37 and c1 == 61) {
+        return T_PERCENT_EQ;
+    }
+    if (c0 == 38 and c1 == 61) {
+        return T_AMP_EQ;
+    }
+    if (c0 == 124 and c1 == 61) {
+        return T_PIPE_EQ;
+    }
+    if (c0 == 94 and c1 == 61) {
+        return T_CARET_EQ;
+    }
+    return T_NONE;
+}
+
+/// 1 字符运算符/标点 → tag id（`lexer.zig:571-787 scanPunct` 的单字符分支）。
+fn punct_id(c0: u8) -> usize {
+    if (c0 == 40) {
+        return T_L_PAREN;
+    }
+    if (c0 == 41) {
+        return T_R_PAREN;
+    }
+    if (c0 == 123) {
+        return T_L_BRACE;
+    }
+    if (c0 == 125) {
+        return T_R_BRACE;
+    }
+    if (c0 == 91) {
+        return T_L_BRACKET;
+    }
+    if (c0 == 93) {
+        return T_R_BRACKET;
+    }
+    if (c0 == 44) {
+        return T_COMMA;
+    }
+    if (c0 == 58) {
+        return T_COLON;
+    }
+    if (c0 == 59) {
+        return T_SEMICOLON;
+    }
+    if (c0 == 46) {
+        return T_DOT;
+    }
+    if (c0 == 63) {
+        return T_QUESTION;
+    }
+    if (c0 == 33) {
+        return T_BANG;
+    }
+    if (c0 == 43) {
+        return T_PLUS;
+    }
+    if (c0 == 45) {
+        return T_MINUS;
+    }
+    if (c0 == 42) {
+        return T_STAR;
+    }
+    if (c0 == 47) {
+        return T_SLASH;
+    }
+    if (c0 == 37) {
+        return T_PERCENT;
+    }
+    if (c0 == 38) {
+        return T_AMP;
+    }
+    if (c0 == 124) {
+        return T_PIPE;
+    }
+    if (c0 == 94) {
+        return T_CARET;
+    }
+    if (c0 == 126) {
+        return T_TILDE;
+    }
+    if (c0 == 61) {
+        return T_EQ;
+    }
+    if (c0 == 60) {
+        return T_LT;
+    }
+    if (c0 == 62) {
+        return T_GT;
+    }
+    if (c0 == 64) {
+        return T_AT;
+    }
+    if (c0 == 35) {
+        return T_HASH;
+    }
+    return T_NONE;
+}
+
+// ---------------------------------------------------------------------------
+// 扫描器：一次遍历，三种输出视图
+// ---------------------------------------------------------------------------
+
+/// 扫描器内部状态（与 `compiler/src/lexer.zig` 的 `Lexer` 字段一一对应）。
+struct Scan {
+    src: str
+    n: usize
+    p: usize
+    line: usize
+    col: usize
+    toks: usize
+    stat: usize
+    newlines: usize
+    errors: usize
+    quiet: bool
+    keep: bool
+    out: *mut Tok
+    cap: usize
+}
+
+/// 一次扫描的四个结果口径。
+struct ScanOut {
+    toks: usize
+    stat: usize
+    newlines: usize
+    errors: usize
+}
+
+fn put(out: *mut Tok, cap: usize, n: usize, tag: usize, line: usize, col: usize, off: usize, len
+    : usize) -> void {
+    if (n < cap) {
+        *((out + n)) = Tok { tag: tag, line: line, col: col, off: off, len: len };
+    }
+}
+
+/// 发出一个 token：打印视图 / 数组视图 / 两套计数一次完成。
+/// 与 `lexer.zig:283-291 Lexer.emit` 对齐——`text` 恒为 `src[start..pos]`，
+/// `line/col` 是 token **起始**位置，`offset` 是起始字节偏移。
+fn emit(sc: *mut Scan, tag: usize, start: usize, sl: usize, sc0: usize) -> void {
+    if (not (*sc).quiet) {
+        io.print(TAG_NAMES[tag]);
+        io.print(" ");
+        io.print_int(sl as i64);
+        io.print(" ");
+        io.print_int(sc0 as i64);
+        io.print(" ");
+        io.print_int(start as i64);
+        io.print(" ");
+        io.print_int(((*sc).p - start) as i64);
+        io.println("");
+    }
+    if ((*sc).keep) {
+        put((*sc).out, (*sc).cap, (*sc).toks, tag, sl, sc0, start, (*sc).p - start);
+    }
+    (*sc).toks = (*sc).toks + 1;
+    if (tag != T_NEWLINE and tag != T_LINE_COMMENT and tag != T_DOC_COMMENT and tag !=
+        T_BLOCK_COMMENT) {
+        (*sc).stat = (*sc).stat + 1;
+    }
+}
+
+/// UTF-8 起始字节的序列长度（`std.unicode.utf8ByteSequenceLength`）。
+/// 非法起始字节（0x80..0xBF、0xF8..0xFF）返回 0，对应 Zig 的 `error`。
+fn seq_len(c: u8) -> usize {
+    if (c < 128) {
+        return 1;
+    }
+    if (c >= 192 and c <= 223) {
+        return 2;
+    }
+    if (c >= 224 and c <= 239) {
+        return 3;
+    }
+    if (c >= 240 and c <= 247) {
+        return 4;
+    }
+    return 0;
+}
+
+/// 前进一个**码点**，同时维护 1-based `line/col`（`lexer.zig:264-281 Lexer.lx_bump`）。
+///
+/// 关键语义（列宽按码点算，不是按字节）：
+///   * `\n` → `line += 1`，`col = 1`；
+///   * ASCII → `pos += 1`，`col += 1`；
+///   * 其它 → `pos += 码点字节数`（越界时截到 `n`），`col += 1`。Zig 对非法起始字节
+///     走 `catch 1`，即按 1 字节前进。
+fn lx_bump(sc: *mut Scan) -> void {
+    if ((*sc).p >= (*sc).n) {
+        return;
+    }
+    let c = at((*sc).src, (*sc).p);
+    if (c == 10) {
+        (*sc).p = (*sc).p + 1;
+        (*sc).line = (*sc).line + 1;
+        (*sc).col = 1;
+        return;
+    }
+    if (c < 128) {
+        (*sc).p = (*sc).p + 1;
+        (*sc).col = (*sc).col + 1;
+        return;
+    }
+    var k = seq_len(c);
+    if (k == 0) {
+        k = 1;
+    }
+    if ((*sc).p + k >(*sc).n) {
+        k = (*sc).n - (*sc).p;
+    }
+    (*sc).p = (*sc).p + k;
+    (*sc).col = (*sc).col + 1;
+}
+
+/// 十六进制位的值（`lexer.zig:86-93 hexVal`；`?u8` 的 `null` 用 `is_hex` 判定）。
+fn hex_val(c: u8) -> usize {
+    if (c >= 48 and c <= 57) {
+        return (c - 48) as usize;
+    }
+    if (c >= 97 and c <= 102) {
+        return ((c - 97) + 10) as usize;
+    }
+    return ((c - 65) + 10) as usize;
+}
+
+/// 码点的 UTF-8 字节数（`std.unicode.utf8CodepointSequenceLength`），`\u{...}` 转义用。
+fn utf8_width(cp: usize) -> usize {
+    if (cp < 128) {
+        return 1;
+    }
+    if (cp < 2048) {
+        return 2;
+    }
+    if (cp < 65536) {
+        return 3;
+    }
+    if (cp < 1114112) {
+        return 4;
+    }
+    return 0;
+}
+
+/// 转义序列解码结果（`lexer.zig:79-84 decodeEscape 的 Decoded`）。
+///
+/// 本文件只需要「合法性 + 解码字节数 + 下一个位置」三件事：
+/// 词法器只做**校验**（正文解码由 parser 通过 `decodeStringLiteral` 完成），
+/// 因此不必保留 `bytes[4]`。
+struct Esc {
+    next: usize
+    valid: bool
+    len: usize
+}
+
+/// 解码 `src[i]` 处的转义（`lexer.zig:97-194 decodeEscape`，逐分支镜像 `next` 落点）。
+///
+/// `next` 的语义决定了**错误恢复**位置，也就是后面 token 的 offset/col：
+///   * 未知转义（`\q`）→ `i + 1`：只越过反斜杠本身；
+///   * `\x` + 非两位十六进制 → `i + 2`：越过 `\x`；
+///   * `\u` 后不是 `{` → `i + 2`；
+///   * `\u{...}` 形式不合法 → 跳到 `}` 之后（没有 `}` 则只越过 `\u`）；
+///   * 码点超范围（> 0x10FFFF）或落在代理区（0xD800..0xDFFF）→ 越过 `}`。
+fn decode_escape(src: str, i: usize) -> Esc {
+    let n = @len(src);
+    if (i + 1 >= n) {
+        return Esc { next: n, valid: false, len: 0 };
+    }
+    let c = at(src, i + 1);
+    if (c == 110 or c == 116 or c == 114 or c == 92 or c == 34 or c == 39 or c == 48) {
+        // \n \t \r \\ \" \' \0 —— 各解码为 1 字节
+        return Esc { next: i + 2, valid: true, len: 1 };
+    }
+    if (c == 120) {
+        // \xNN：必须恰好两位十六进制（`lexer.zig:141-154`）
+        if (i + 3 < n and is_hex(at(src, i + 2)) and is_hex(at(src, i + 3))) {
+            return Esc { next: i + 4, valid: true, len: 1 };
+        }
+        return Esc { next: i + 2, valid: false, len: 0 };
+    }
+    if (c == 117) {
+        // \u{H..}：1..6 位十六进制 + `}`（`lexer.zig:155-187`）
+        if (i + 2 >= n or at(src, i + 2) != 123) {
+            return Esc { next: i + 2, valid: false, len: 0 };
+        }
+        var j = i + 3;
+        var cp: usize = 0;
+        var digits: usize = 0;
+        while (j < n and digits < 6) {
+            if (not is_hex(at(src, j))) {
+                break;
+            }
+            cp = cp * 16 + hex_val(at(src, j));
+            digits += 1;
+            j += 1;
+        }
+        if (digits == 0 or j >= n or at(src, j) != 125) {
+            // 失败落点镜像 `lexer.zig:169-174`：有 `}` 就跳到它之后，否则只越过 `\u`
+            var next = i + 2;
+            var k = i + 2;
+            while (k < n) {
+                if (at(src, k) == 125) {
+                    next = k + 1;
+                    break;
+                }
+                k += 1;
+            }
+            return Esc { next: next, valid: false, len: 0 };
+        }
+        if (cp > 1114111) {
+            // > 0x10FFFF：超出 Unicode 码点范围（`lexer.zig:175-179`）
+            return Esc { next: j + 1, valid: false, len: 0 };
+        }
+        if (cp >= 55296 and cp <= 57343) {
+            // 0xD800..0xDFFF：UTF-8 不允许编码代理区码点（`lexer.zig:175-179`）
+            return Esc { next: j + 1, valid: false, len: 0 };
+        }
+        return Esc { next: j + 1, valid: true, len: utf8_width(cp) };
+    }
+    // 未知转义：无效，只越过反斜杠（`lexer.zig:188-191`）
+    return Esc { next: i + 1, valid: false, len: 0 };
+}
+
+/// `/` 分派：行注释 / 文档注释 / 嵌套块注释 / `/=` / `/`（`lexer.zig:337-382 scanSlash`）。
+///
+/// 块注释未闭合计一条 E0102，且注释 token 照常产出（错误恢复位置在文件尾）。
+fn scan_slash(sc: *mut Scan) -> void {
+    let src = (*sc).src;
+    let sl = (*sc).line;
+    let sc0 = (*sc).col;
+    let start = (*sc).p;
+    let next = at(src, start + 1);
+    if (next == 47) {
+        let is_doc = at(src, start + 2) == 47;
+        lx_bump(sc);
+        lx_bump(sc);
+        while ((*sc).p < (*sc).n and at(src, (*sc).p) != 10) {
+            lx_bump(sc);
+        }
+        if (is_doc) {
+            emit(sc, T_DOC_COMMENT, start, sl, sc0);
+        } else {
+            emit(sc, T_LINE_COMMENT, start, sl, sc0);
+        }
+        return;
+    }
+    if (next == 42) {
+        lx_bump(sc);
+        lx_bump(sc);
+        var depth: usize = 1;
+        while ((*sc).p < (*sc).n) {
+            if (at(src, (*sc).p) == 47 and at(src, (*sc).p + 1) == 42) {
+                lx_bump(sc);
+                lx_bump(sc);
+                depth += 1;
+                continue;
+            }
+            if (at(src, (*sc).p) == 42 and at(src, (*sc).p + 1) == 47) {
+                lx_bump(sc);
+                lx_bump(sc);
+                depth -= 1;
+                if (depth == 0) {
+                    break;
+                }
+                continue;
+            }
+            lx_bump(sc);
+        }
+        if (depth != 0) {
+            // E0102 unterminated block comment
+            (*sc).errors = (*sc).errors + 1;
+        }
+        emit(sc, T_BLOCK_COMMENT, start, sl, sc0);
+        return;
+    }
+    if (next == 61) {
+        lx_bump(sc);
+        lx_bump(sc);
+        emit(sc, T_SLASH_EQ, start, sl, sc0);
+        return;
+    }
+    lx_bump(sc);
+    emit(sc, T_SLASH, start, sl, sc0);
+}
+
+/// 字符串字面量（`lexer.zig:386-416 scanString`）。
+///
+/// 每条**非法转义**计一条 E0103，然后跳到 `decode_escape` 给的 `next`（`max(next, p+1)`）。
+/// 未闭合（遇 `\n` 或文件尾）计一条 E0102，token 仍然产出，文本止于错误位置。
+fn scan_string(sc: *mut Scan) -> void {
+    let src = (*sc).src;
+    let sl = (*sc).line;
+    let sc0 = (*sc).col;
+    let start = (*sc).p;
+    lx_bump(sc); // 开引号
+    while ((*sc).p < (*sc).n) {
+        let c = at(src, (*sc).p);
+        if (c == 34) {
+            lx_bump(sc);
+            emit(sc, T_STRING_LIT, start, sl, sc0);
+            return;
+        }
+        if (c == 10) {
+            // E0102 unterminated string literal
+            (*sc).errors = (*sc).errors + 1;
+            emit(sc, T_STRING_LIT, start, sl, sc0);
+            return;
+        }
+        if (c == 92) {
+            let d = decode_escape(src, (*sc).p);
+            if (not d.valid) {
+                // E0103 invalid escape sequence in string literal
+                (*sc).errors = (*sc).errors + 1;
+            }
+            var target = d.next;
+            if (target < (*sc).p + 1) {
+                target = (*sc).p + 1;
+            }
+            while ((*sc).p < target) {
+                lx_bump(sc);
+            }
+            continue;
+        }
+        lx_bump(sc);
+    }
+    // E0102 unterminated string literal（到文件尾）
+    (*sc).errors = (*sc).errors + 1;
+    emit(sc, T_STRING_LIT, start, sl, sc0);
+}
+
+/// 字符字面量（`lexer.zig:418-464 scanChar`）。
+///
+/// 与字符串的差别：`\u{...}` 这类解码出多字节的转义在字符字面量里**非法**
+/// （`d.len != 1` → E0103）；非 ASCII 直接字符也是 E0103；多余字符时吞到下一个 `'`。
+fn scan_char(sc: *mut Scan) -> void {
+    let src = (*sc).src;
+    let sl = (*sc).line;
+    let sc0 = (*sc).col;
+    let start = (*sc).p;
+    lx_bump(sc); // 开引号
+    if ((*sc).p >= (*sc).n or at(src, (*sc).p) == 10) {
+        // E0102 unterminated character literal
+        (*sc).errors = (*sc).errors + 1;
+        emit(sc, T_CHAR_LIT, start, sl, sc0);
+        return;
+    }
+    if (at(src, (*sc).p) == 39) {
+        // E0103 empty character literal
+        lx_bump(sc);
+        (*sc).errors = (*sc).errors + 1;
+        emit(sc, T_CHAR_LIT, start, sl, sc0);
+        return;
+    }
+    if (at(src, (*sc).p) == 92) {
+        let d = decode_escape(src, (*sc).p);
+        if (not d.valid) {
+            // E0103 invalid escape sequence in character literal
+            (*sc).errors = (*sc).errors + 1;
+        }
+        if (d.valid and d.len != 1) {
+            // E0103 character literal escape must decode to a single byte
+            (*sc).errors = (*sc).errors + 1;
+        }
+        var target = d.next;
+        if (target < (*sc).p + 1) {
+            target = (*sc).p + 1;
+        }
+        while ((*sc).p < target) {
+            lx_bump(sc);
+        }
+    } else {
+        if (at(src, (*sc).p) >= 128) {
+            // E0103 character literal must be a single-byte (ASCII) character
+            (*sc).errors = (*sc).errors + 1;
+        }
+        lx_bump(sc);
+    }
+    if ((*sc).p < (*sc).n and at(src, (*sc).p) == 39) {
+        lx_bump(sc);
+        emit(sc, T_CHAR_LIT, start, sl, sc0);
+        return;
+    }
+    if ((*sc).p >= (*sc).n or at(src, (*sc).p) == 10) {
+        // E0102 unterminated character literal
+        (*sc).errors = (*sc).errors + 1;
+        emit(sc, T_CHAR_LIT, start, sl, sc0);
+        return;
+    }
+    // E0103 character literal must contain exactly one character
+    (*sc).errors = (*sc).errors + 1;
+    while ((*sc).p < (*sc).n and at(src, (*sc).p) != 39 and at(src, (*sc).p) != 10) {
+        lx_bump(sc);
+    }
+    if ((*sc).p < (*sc).n and at(src, (*sc).p) == 39) {
+        lx_bump(sc);
+    }
+    emit(sc, T_CHAR_LIT, start, sl, sc0);
+}
+
+/// 数字字面量（`lexer.zig:468-531 scanNumber`）。
+///
+/// `0x` / `0b` / `0o` 三种基数（数字位数不足或越界数字各计一条 E0103）；
+/// 十进制浮点/指数；数字后紧跟字母或 `_` 时整段并入同一 token 并计一条 E0103。
+fn scan_number(sc: *mut Scan) -> void {
+    let src = (*sc).src;
+    let n = (*sc).n;
+    let sl = (*sc).line;
+    let sc0 = (*sc).col;
+    let start = (*sc).p;
+    if (at(src, start) == 48 and start + 1 < n) {
+        let b1 = at(src, start + 1);
+        var base: usize = 0;
+        if (b1 == 120 or b1 == 88) {
+            base = 16;
+        }
+        if (b1 == 98 or b1 == 66) {
+            base = 2;
+        }
+        if (b1 == 111 or b1 == 79) {
+            base = 8;
+        }
+        if (base != 0) {
+            lx_bump(sc);
+            lx_bump(sc);
+            var any = false;
+            var bad = false;
+            while ((*sc).p < n) {
+                let c = at(src, (*sc).p);
+                if (c == 95) {
+                    lx_bump(sc);
+                    continue;
+                }
+                if (is_alnum(c)) {
+                    if (not is_hex(c)) {
+                        bad = true;
+                    }
+                    if (is_hex(c) and hex_val(c) >= base) {
+                        bad = true;
+                    }
+                    any = true;
+                    lx_bump(sc);
+                    continue;
+                }
+                break;
+            }
+            if (not any) {
+                // E0103 integer literal has no digits after base prefix
+                (*sc).errors = (*sc).errors + 1;
+            }
+            if (any and bad) {
+                // E0103 invalid digit in base-N integer literal
+                (*sc).errors = (*sc).errors + 1;
+            }
+            emit(sc, T_INT_LIT, start, sl, sc0);
+            return;
+        }
+    }
+    var is_float = false;
+    while ((*sc).p < n and (is_digit(at(src, (*sc).p)) or at(src, (*sc).p) == 95)) {
+        lx_bump(sc);
+    }
+    if ((*sc).p < n and at(src, (*sc).p) == 46 and (*sc).p + 1 < n and is_digit(at(src, (*sc).p
+        + 1))) {
+        is_float = true;
+        lx_bump(sc);
+        while ((*sc).p < n and (is_digit(at(src, (*sc).p)) or at(src, (*sc).p) == 95)) {
+            lx_bump(sc);
+        }
+    }
+    if ((*sc).p < n and (at(src, (*sc).p) == 101 or at(src, (*sc).p) == 69)) {
+        var k: usize = 1;
+        if (at(src, (*sc).p + k) == 43 or at(src, (*sc).p + k) == 45) {
+            k += 1;
+        }
+        if (is_digit(at(src, (*sc).p + k))) {
+            is_float = true;
+            lx_bump(sc); // e/E
+            if (at(src, (*sc).p) == 43 or at(src, (*sc).p) == 45) {
+                lx_bump(sc);
+            }
+            while ((*sc).p < n and (is_digit(at(src, (*sc).p)) or at(src, (*sc).p) == 95)) {
+                lx_bump(sc);
+            }
+        }
+    }
+    if ((*sc).p < n and (is_alpha(at(src, (*sc).p)) or at(src, (*sc).p) == 95)) {
+        while ((*sc).p < n and (is_alnum(at(src, (*sc).p)) or at(src, (*sc).p) == 95)) {
+            lx_bump(sc);
+        }
+        // E0103 malformed numeric literal
+        (*sc).errors = (*sc).errors + 1;
+    }
+    if (is_float) {
+        emit(sc, T_FLOAT_LIT, start, sl, sc0);
+    } else {
+        emit(sc, T_INT_LIT, start, sl, sc0);
+    }
+}
+
+/// 标识符/关键字（`lexer.zig:535-547 scanIdent`；只吃 ASCII `[A-Za-z0-9_]`）。
+fn scan_ident(sc: *mut Scan) -> void {
+    let src = (*sc).src;
+    let n = (*sc).n;
+    let start = (*sc).p;
+    let sl = (*sc).line;
+    let sc0 = (*sc).col;
+    while ((*sc).p < n and is_alnum(at(src, (*sc).p))) {
+        lx_bump(sc);
+    }
+    let kt = kw_id(src, start, (*sc).p);
+    if (kt == T_NONE) {
+        emit(sc, T_IDENT, start, sl, sc0);
+    } else {
+        emit(sc, kt, start, sl, sc0);
+    }
+}
+
+/// 字面量/注释之外的非 ASCII 字节：一条 E0101（`lexer.zig:551-567 scanNonAscii`）。
+///
+/// 参考实现在这里有一处**过度前进**：它先算出 `n = 码点字节数`，然后执行 `n` 次
+/// `lx_bump()`（而不是一次），所以除首个码点外还会多吞掉 `n-1` 个后续字符。
+/// 这是 `z lex` 的可观测行为（BOM 文件里 `module` 会被吃掉两个字符变成 `dule`），
+/// 本实现逐字镜像，保证与 oracle 逐字节一致。
+///
+/// 三种情况的错误条数都恰好是 1（诊断码/文案不同：非法起始字节、非法 UTF-8 序列、
+/// 合法非 ASCII 出现在字面量之外），本文件只计数，因此不再区分。
+fn scan_non_ascii(sc: *mut Scan) -> void {
+    let src = (*sc).src;
+    let c = at(src, (*sc).p);
+    let k = seq_len(c);
+    if (k == 0) {
+        // E0101 invalid UTF-8 byte in source
+        (*sc).errors = (*sc).errors + 1;
+        lx_bump(sc);
+        return;
+    }
+    // E0101 invalid UTF-8 sequence / illegal non-ASCII character outside a literal or comment
+    (*sc).errors = (*sc).errors + 1;
+    var i: usize = 0;
+    while (i < k) {
+        lx_bump(sc);
+        i += 1;
+    }
+}
+
+/// 标点/运算符（`lexer.zig:571-787 scanPunct`，最长匹配 3 → 2 → 1）。
+/// 未知 ASCII 字符计一条 E0101 并跳过（不产出 token，与参考实现一致）。
+fn scan_punct(sc: *mut Scan) -> void {
+    let src = (*sc).src;
+    let sl = (*sc).line;
+    let sc0 = (*sc).col;
+    let start = (*sc).p;
+    let c0 = at(src, start);
+    let c1 = at(src, start + 1);
+    let c2 = at(src, start + 2);
+    let t3 = op3_id(c0, c1, c2);
+    if (t3 != T_NONE) {
+        lx_bump(sc);
+        lx_bump(sc);
+        lx_bump(sc);
+        emit(sc, t3, start, sl, sc0);
+        return;
+    }
+    let t2 = operator_id(c0, c1);
+    if (t2 != T_NONE) {
+        lx_bump(sc);
+        lx_bump(sc);
+        emit(sc, t2, start, sl, sc0);
+        return;
+    }
+    let t1 = punct_id(c0);
+    if (t1 != T_NONE) {
+        lx_bump(sc);
+        emit(sc, t1, start, sl, sc0);
+        return;
+    }
+    // E0101 illegal character
+    (*sc).errors = (*sc).errors + 1;
+    lx_bump(sc);
+}
+
+/// 主循环（`lexer.zig:305-333 Lexer.run`）。
+///
+/// 空白（含 `\r`、0x0b、0x0c）只前进不产出；`\n` 产出独立 newline token；
+/// 之后按 `/ " ' 数字 标识符 其它` 的顺序分派，与参考实现的 `switch` 顺序一致。
+fn run_scan(sc: *mut Scan) -> void {
+    let src = (*sc).src;
+    while ((*sc).p < (*sc).n) {
+        let c = at(src, (*sc).p);
+        if (c == 10) {
+            let sl = (*sc).line;
+            let sc0 = (*sc).col;
+            let start = (*sc).p;
+            lx_bump(sc);
+            emit(sc, T_NEWLINE, start, sl, sc0);
+            continue;
+        }
+        if (is_space(c)) {
+            lx_bump(sc);
+            continue;
+        }
+        if (c == 47) {
+            scan_slash(sc);
+            continue;
+        }
+        if (c == 34) {
+            scan_string(sc);
+            continue;
+        }
+        if (c == 39) {
+            scan_char(sc);
+            continue;
+        }
+        if (is_digit(c)) {
+            scan_number(sc);
+            continue;
+        }
+        if (is_alpha(c)) {
+            scan_ident(sc);
+            continue;
+        }
+        if (c < 128) {
+            scan_punct(sc);
+            continue;
+        }
+        scan_non_ascii(sc);
+    }
+}
+
+/// 一次完整扫描。`quiet` 为真时不打印；`cap > 0` 时把 token 写入 `out`。
+///
+/// 三个视图共用这一趟扫描，所以「token 流 / 统计条数 / parser 数组」不可能互相漂移。
+fn scan_all(src: str, quiet: bool, out: *mut Tok, cap: usize) -> ScanOut {
+    var st = Scan {
+        src: src,
+        n: @len(src),
+        p: 0,
+        line: 1,
+        col: 1,
+        toks: 0,
+        stat: 0,
+        newlines: 0,
+        errors: 0,
+        quiet: quiet,
+        keep: cap > 0,
+        out: out,
+        cap: cap
+    };
+    run_scan(&mut st);
+    return ScanOut {
+        toks: st.toks,
+        stat: st.stat,
+        newlines: st.newlines,
+        errors: st.errors
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 公开入口
+//
+// 注意：本文件不产出 eof token（参考实现会产出，但 `z lex --tokens` 打印时跳过它，
+// 统计也不计），因此 `toks` 恒等于参考实现的 `toks.len - 1`。
+// ---------------------------------------------------------------------------
+
+/// 完整 token 流打印（`z lex --tokens` 的正文）。
+/// 输出格式：`<tag> <line> <col> <offset> <len>`（1-based line/col，跳过 eof）。
+pub fn dump_tokens(src: str) -> Stats {
+    var buf: [1]Tok = [1]Tok{ Tok { tag: 0, line: 0, col: 0, off: 0, len: 0 } };
+    let r = scan_all(src, false, (&mut buf[0]) as *mut Tok, 0);
+    return Stats { toks: r.toks, newlines: r.newlines, errors: r.errors };
+}
+
+/// 只计数、不打印（用于 `--tokens` 表头的 token 数，口径同 `dump_tokens`）。
+pub fn token_count(src: str) -> Stats {
+    var buf: [1]Tok = [1]Tok{ Tok { tag: 0, line: 0, col: 0, off: 0, len: 0 } };
+    let r = scan_all(src, true, (&mut buf[0]) as *mut Tok, 0);
+    return Stats { toks: r.toks, newlines: r.newlines, errors: r.errors };
+}
+
+/// 统计口径（`z lex` 的 `toks=`）：**不计** newline 与三类注释，也不计 EOF。
+pub fn lex_count(src: str) -> Stats {
+    var buf: [1]Tok = [1]Tok{ Tok { tag: 0, line: 0, col: 0, off: 0, len: 0 } };
+    let r = scan_all(src, true, (&mut buf[0]) as *mut Tok, 0);
+    return Stats { toks: r.stat, newlines: r.newlines, errors: r.errors };
+}
+
+/// 把源码切成 token 数组，返回 token 数（不含 eof）。缓冲区不足时截断。
+/// 诊断条数（E01xx）通过 `errs` 回传（为 0 时不写，保持旧行为）。
+pub fn lex_into(src: str, out: *mut Tok, cap: usize, errs: *mut usize) -> usize {
+    let r = scan_all(src, true, out, cap);
+    if (r.errors > 0) {
+        (*errs) = r.errors;
+    }
+    return r.toks;
+}
+
+/// 旧的 `Lexer` 形态入口（内部已改为调用同一扫描器）。
+fn run(lx: *mut Lexer) -> void {
+    var buf: [1]Tok = [1]Tok{ Tok { tag: 0, line: 0, col: 0, off: 0, len: 0 } };
+    let r = scan_all((*lx).src, true, (&mut buf[0]) as *mut Tok, 0);
+    (*lx).pos = @len((*lx).src);
+    (*lx).toks = r.stat;
+    (*lx).newlines = r.newlines;
+    (*lx).errors = r.errors;
+}
+
+/// 便捷：token 是否等于某个 tag 名。
+pub fn is_tag(t: Tok, name: str) -> bool {
+    return t.tag == tag_id(name);
+}
+
+/// 便捷：token 文本。
+pub fn tok_text(mut src: str, t: Tok) -> str {
+    return substr(src, t.off, t.off + t.len);
+}
+
+/// 子串（共享底层缓冲）。
+/// 从原始基址取子串（避免 `mut s: str` 需要可变左值的限制）。
+pub fn substr_ptr(base: *mut u8, a: usize, b: usize) -> str {
+    return obs_rt.zrt_str_make(base + a, b - a);
+}
+
+pub fn substr(mut s: str, a: usize, b: usize) -> str {
+    let base = (&mut s[0]) as *mut u8;
+    return obs_rt.zrt_str_make(base + a, b - a);
+}

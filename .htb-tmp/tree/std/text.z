@@ -1,0 +1,714 @@
+#![unsafe]
+
+import std.obs_rt;
+
+//! Z M1 标准库：字节级文本搜索与比较。
+//!
+//! 设计（规范 §8.2 / §14）：
+//!  * 字节搜索与 Unicode 搜索分离（§8.2.5）：本模块只做 ASCII/字节级操作，
+//!    大小写折叠必须显式调用 `ascii_*` 系列。
+//!  * 热点路径零分配、零格式化（§8.2.1、§8.4.3）。
+//!  * 所有函数只读输入；线程安全：是。
+//!
+//! 搜索内核分层：
+//!  * `find` / `find_naive` 委托 C 运行时（SIMD 首尾字节扫描 / 朴素参考实现），
+//!    见 runtime/zrt.c；ABI 由 lead 与 backend 约定。
+//!  * `find_scalar` 是等价的纯 Z 参考实现，用于无 runtime 平台与差分测试。
+//!  * `find_from` 是带起点的纯 Z 实现（runtime 不提供 start 变体）。
+
+/// C 运行时 SIMD 子串搜索内核。
+/// 返回首个匹配的字节下标；未找到返回 -1（isize 哨兵，lead 2026-11-06 确认）。
+/// 复杂度：典型 O(n+m)，最坏 O(n*m)；分配：无；线程安全：是。
+extern fn zrt_str_find_simd(hay: str, needle: str) -> isize;
+
+/// C 运行时朴素子串搜索内核（差分测试用参考实现）。
+/// 语义与 `zrt_str_find_simd` 完全一致（空 needle 返回 0，未找到返回 -1）。
+/// 复杂度 O(n*m)；分配：无；线程安全：是。
+extern fn zrt_str_find_naive(hay: str, needle: str) -> isize;
+
+/// 在 `hay` 中查找 `needle` 首次出现的字节下标（SIMD 内核）。
+/// 参数约束：任意字节序列；不做 Unicode 规范化。
+/// 错误条件：无——空 needle 返回 0，needle 长于 hay 返回 null。
+/// 复杂度：典型 O(n+m)，最坏 O(n*m)；分配：无；线程安全：是。
+pub fn find(hay: str, needle: str) -> ?usize {
+    let r = zrt_str_find_simd(hay, needle);
+    if (r < 0) {
+        return null;
+    }
+    return r as usize;
+}
+
+/// 与 `find` 完全等价，但走 runtime 朴素内核（用于正确性差分与基准对照）。
+/// 复杂度 O(n*m)；分配：无；线程安全：是。
+pub fn find_naive(hay: str, needle: str) -> ?usize {
+    let r = zrt_str_find_naive(hay, needle);
+    if (r < 0) {
+        return null;
+    }
+    return r as usize;
+}
+
+/// 纯 Z 标量参考实现（不依赖 runtime），语义同 `find`。
+/// 复杂度：最坏 O(n*m)，无退化输入上限声明；分配：无；线程安全：是。
+/// 用途：差分测试基准实现，非热点路径（`non-optimized-path`，§2.4 例外条款）。
+pub fn find_scalar(hay: str, needle: str) -> ?usize {
+    let hlen = @len(hay);
+    let nlen = @len(needle);
+    if (nlen == 0) {
+        return 0 as usize;
+    }
+    if (nlen > hlen) {
+        return null;
+    }
+    var i: usize = 0;
+    while (i + nlen <= hlen) {
+        var j: usize = 0;
+        var matched = true;
+        while (j < nlen) {
+            if (hay[i + j] != needle[j]) {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if (matched) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// 从下标 `start` 起查找 `needle` 首次出现的位置。
+/// 参数约束：start <= @len(hay)，否则返回 null。
+/// 复杂度：最坏 O(n*m)；分配：无；线程安全：是。
+pub fn find_from(hay: str, needle: str, start: usize) -> ?usize {
+    let hlen = @len(hay);
+    let nlen = @len(needle);
+    if (start > hlen) {
+        return null;
+    }
+    if (nlen == 0) {
+        return start;
+    }
+    if (nlen > hlen - start) {
+        return null;
+    }
+    var i = start;
+    while (i + nlen <= hlen) {
+        var j: usize = 0;
+        var matched = true;
+        while (j < nlen) {
+            if (hay[i + j] != needle[j]) {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if (matched) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// `find` 的别名（SEMVER 稳定的可读名字）。
+/// 复杂度同 `find`；分配：无；线程安全：是。
+pub fn index_of(hay: str, needle: str) -> ?usize {
+    return find(hay, needle);
+}
+
+/// `hay` 是否以 `prefix` 开头（空 prefix 恒真）。
+/// 复杂度 O(@len(prefix))；分配：无；线程安全：是。
+pub fn starts_with(s: str, prefix: str) -> bool {
+    let plen = @len(prefix);
+    if (plen > @len(s)) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < plen) {
+        if (s[i] != prefix[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// `s` 是否以 `suffix` 结尾（空 suffix 恒真）。
+/// 复杂度 O(@len(suffix))；分配：无；线程安全：是。
+pub fn ends_with(s: str, suffix: str) -> bool {
+    let slen = @len(s);
+    let xlen = @len(suffix);
+    if (xlen > slen) {
+        return false;
+    }
+    let off = slen - xlen;
+    var i: usize = 0;
+    while (i < xlen) {
+        if (s[off + i] != suffix[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// 两个字节串是否逐字节相等（长度不同立即返回 false）。
+/// 复杂度 O(min(n,m))；分配：无；线程安全：是。
+pub fn eql(a: str, b: str) -> bool {
+    let n = @len(a);
+    if (n != @len(b)) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// 统计字节 `b` 在 `s` 中出现的次数。
+/// 复杂度 O(n)；分配：无；线程安全：是。
+pub fn count_byte(s: str, b: u8) -> usize {
+    let n = @len(s);
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        if (s[i] == b) {
+            count += 1;
+        }
+        i += 1;
+    }
+    return count;
+}
+
+/// ASCII 大写转小写；非 A-Z 字节原样返回。
+/// 复杂度 O(1)；分配：无；线程安全：是。
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 65 and b <= 90) {
+        return b + 32;
+    }
+    return b;
+}
+
+/// ASCII 小写转大写；非 a-z 字节原样返回。
+/// 复杂度 O(1)；分配：无；线程安全：是。
+pub fn ascii_upper_byte(b: u8) -> u8 {
+    if (b >= 97 and b <= 122) {
+        return b - 32;
+    }
+    return b;
+}
+
+// ---------------------------------------------------------------------------
+// stdlib 自测（`z test std`；不进入用户 API）
+// ---------------------------------------------------------------------------
+
+/// SIMD 内核与纯 Z 标量参考实现必须给出相同结果（§8.2.6 差分测试）。
+#[test]
+fn test_find_agrees_with_scalar() -> !void {
+    if (not same_find("hello world", "wor")) {
+        return error.text_test_failed;
+    }
+    if (not same_find("hello world", "hello")) {
+        return error.text_test_failed;
+    }
+    if (not same_find("hello world", "zzz")) {
+        return error.text_test_failed;
+    }
+    if (not same_find("hello world", "")) {
+        return error.text_test_failed;
+    }
+    if (not same_find("", "x")) {
+        return error.text_test_failed;
+    }
+    if (not same_find("aaaa", "aa")) {
+        return error.text_test_failed;
+    }
+    return;
+}
+
+/// 两个 find 入口是否一致（都用 ?usize 表示，逐分支比较避免依赖可选等值语法）。
+fn same_find(hay: str, needle: str) -> bool {
+    let a = find(hay, needle);
+    let b = find_scalar(hay, needle);
+    if (a) |pa| {
+        if (b) |pb| {
+            return pa == pb;
+        }
+        return false;
+    }
+    if (b) |pb| {
+        return false;
+    }
+    return true;
+}
+
+/// starts_with / ends_with 的边界（空串、全串、超长）。
+#[test]
+fn test_affix_boundaries() -> !void {
+    if (not starts_with("abc", "")) {
+        return error.text_test_failed;
+    }
+    if (not starts_with("abc", "abc")) {
+        return error.text_test_failed;
+    }
+    if (starts_with("abc", "abcd")) {
+        return error.text_test_failed;
+    }
+    if (not ends_with("abc", "")) {
+        return error.text_test_failed;
+    }
+    if (not ends_with("abc", "bc")) {
+        return error.text_test_failed;
+    }
+    if (ends_with("abc", "xbc")) {
+        return error.text_test_failed;
+    }
+    return;
+}
+
+/// find_from / count_byte / ascii 折叠的边界自测。
+#[test]
+fn test_find_from_and_count() -> !void {
+    let hay = "abcabc";
+    let a = find_from(hay, "abc", 1);
+    if (a) |pa| {
+        if (pa != 3) {
+            return error.text_test_failed;
+        }
+    } else {
+        return error.text_test_failed;
+    }
+    let b = find_from(hay, "abc", 4);
+    if (b) |pb| {
+        return error.text_test_failed;
+    }
+    if (count_byte(hay, 97) != 2) {
+        return error.text_test_failed;
+    }
+    if (ascii_lower_byte(65) != 97) {
+        return error.text_test_failed;
+    }
+    if (ascii_lower_byte(122) != 122) {
+        return error.text_test_failed;
+    }
+    if (ascii_upper_byte(97) != 65) {
+        return error.text_test_failed;
+    }
+    if (ascii_upper_byte(48) != 48) {
+        return error.text_test_failed;
+    }
+    return;
+}
+
+/// eql 的长度/内容边界。
+#[test]
+fn test_eql() -> !void {
+    if (not eql("", "")) {
+        return error.text_test_failed;
+    }
+    if (not eql("ab", "ab")) {
+        return error.text_test_failed;
+    }
+    if (eql("ab", "abc")) {
+        return error.text_test_failed;
+    }
+    if (eql("abc", "abd")) {
+        return error.text_test_failed;
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8（RFC 3629 最小支持，M2-27 §14.2）
+//
+// * `text_utf8_validate`：拒绝 overlong、surrogate（U+D800..DFFF）、>U+10FFFF、
+//   截断/非法 continuation；仅接受最短编码（RFC 3629）。
+// * `text_utf8_len`：codepoint 数；**非法输入返回 0**（明确语义；合法输入才计数）。
+// * `text_utf8_decode_at`：解码 off 处 codepoint 写入 *cp_out，返回字节长度；
+//   越界/非法返回 0（不写 cp_out）。
+// * `text_utf8_encode`：codepoint → UTF-8 写 buf（cap 不足/非法 cp 返回 0）。
+// * `text_utf8_next_boundary/prev_boundary`：按 codepoint 前进/后退；非法时 +1/-1 退化。
+// * `text_is_ascii`：全部字节 < 0x80。
+// * `text_count_codepoint`：扫描统计给定 codepoint 出现次数（简单逐 codepoint）。
+//
+// 限制（M3）：无 normalization（NFC/NFD）、无大小写/Unicode 属性/分词；不处理 BOM。
+
+fn text_utf8_is_cont(b: u8) -> bool {
+    return b >= 0x80 and b <= 0xBF;
+}
+
+fn text_utf8_decode(bytes: str, off: usize) -> Decoded {
+    let n = @len(bytes);
+    if (off >= n) {
+        return Decoded { cp: 0, len: 0 };
+    }
+    let b0 = bytes[off];
+    if (b0 < 0x80) {
+        return Decoded { cp: b0 as u32, len: 1 };
+    }
+    if (b0 >= 0xC2 and b0 <= 0xDF) {
+        if (off + 1 >= n) {
+            return Decoded { cp: 0, len: 0 };
+        }
+        let b1 = bytes[off + 1];
+        if (text_utf8_is_cont(b1)) {
+        } else {
+            return Decoded { cp: 0, len: 0 };
+        }
+        let cp = (((b0 & 0x1F) as u32) << 6) |((b1 & 0x3F) as u32);
+        return Decoded { cp: cp, len: 2 };
+    }
+    if (b0 == 0xE0) {
+        if (off + 2 >= n) {
+            return Decoded { cp: 0, len: 0 };
+        }
+        let b1 = bytes[off + 1];
+        let b2 = bytes[off + 2];
+        if (b1 >= 0xA0 and b1 <= 0xBF and text_utf8_is_cont(b2)) {
+        } else {
+            return Decoded { cp: 0, len: 0 };
+        }
+        let cp = (((b0 & 0x0F) as u32) << 12)| (((b1 & 0x3F) as u32) << 6) |((b2 & 0x3F) as u32);
+        return Decoded { cp: cp, len: 3 };
+    }
+    if (b0 == 0xED) {
+        if (off + 2 >= n) {
+            return Decoded { cp: 0, len: 0 };
+        }
+        let b1 = bytes[off + 1];
+        let b2 = bytes[off + 2];
+        if (b1 >= 0x80 and b1 <= 0x9F and text_utf8_is_cont(b2)) {
+        } else {
+            return Decoded { cp: 0, len: 0 };
+        }
+        let cp = (((b0 & 0x0F) as u32) << 12)| (((b1 & 0x3F) as u32) << 6) |((b2 & 0x3F) as u32);
+        return Decoded { cp: cp, len: 3 };
+    }
+    if (b0 >= 0xE1 and b0 <= 0xEF) {
+        if (off + 2 >= n) {
+            return Decoded { cp: 0, len: 0 };
+        }
+        let b1 = bytes[off + 1];
+        let b2 = bytes[off + 2];
+        if (text_utf8_is_cont(b1) and text_utf8_is_cont(b2)) {
+        } else {
+            return Decoded { cp: 0, len: 0 };
+        }
+        let cp = (((b0 & 0x0F) as u32) << 12)| (((b1 & 0x3F) as u32) << 6) |((b2 & 0x3F) as u32);
+        return Decoded { cp: cp, len: 3 };
+    }
+    if (b0 == 0xF0) {
+        if (off + 3 >= n) {
+            return Decoded { cp: 0, len: 0 };
+        }
+        let b1 = bytes[off + 1];
+        let b2 = bytes[off + 2];
+        let b3 = bytes[off + 3];
+        if (b1 >= 0x90 and b1 <= 0xBF and text_utf8_is_cont(b2) and text_utf8_is_cont(b3)) {
+        } else {
+            return Decoded { cp: 0, len: 0 };
+        }
+        let cp = (((b0 & 0x07) as u32) << 18)| (((b1 & 0x3F) as u32) << 12) |(((b2 & 0x3F) as
+            u32) << 6)| ((b3 & 0x3F) as u32);
+        return Decoded { cp: cp, len: 4 };
+    }
+    if (b0 >= 0xF1 and b0 <= 0xF3) {
+        if (off + 3 >= n) {
+            return Decoded { cp: 0, len: 0 };
+        }
+        let b1 = bytes[off + 1];
+        let b2 = bytes[off + 2];
+        let b3 = bytes[off + 3];
+        if (text_utf8_is_cont(b1) and text_utf8_is_cont(b2) and text_utf8_is_cont(b3)) {
+        } else {
+            return Decoded { cp: 0, len: 0 };
+        }
+        let cp = (((b0 & 0x07) as u32) << 18) |(((b1 & 0x3F) as u32) << 12)| (((b2 & 0x3F) as
+            u32) << 6) |((b3 & 0x3F) as u32);
+        return Decoded { cp: cp, len: 4 };
+    }
+    if (b0 == 0xF4) {
+        if (off + 3 >= n) {
+            return Decoded { cp: 0, len: 0 };
+        }
+        let b1 = bytes[off + 1];
+        let b2 = bytes[off + 2];
+        let b3 = bytes[off + 3];
+        if (b1 >= 0x80 and b1 <= 0x8F and text_utf8_is_cont(b2) and text_utf8_is_cont(b3)) {
+        } else {
+            return Decoded { cp: 0, len: 0 };
+        }
+        let cp = (((b0 & 0x07) as u32) << 18)| (((b1 & 0x3F) as u32) << 12) |(((b2 & 0x3F) as
+            u32) << 6)| ((b3 & 0x3F) as u32);
+        return Decoded { cp: cp, len: 4 };
+    }
+    return Decoded { cp: 0, len: 0 };
+}
+
+/// 解码结果（private）。
+struct Decoded {
+    cp: u32
+    len: usize
+}
+
+/// RFC 3629 校验（最短编码；拒绝 overlong/surrogate/>U+10FFFF/截断）。
+pub fn text_utf8_validate(bytes: str) -> bool {
+    let n = @len(bytes);
+    var i: usize = 0;
+    while (i < n) {
+        let d = text_utf8_decode(bytes, i);
+        if (d.len == 0) {
+            return false;
+        }
+        i += d.len;
+    }
+    return true;
+}
+
+/// codepoint 数量；**非法 UTF-8 输入返回 0**（合法输入才计数）。
+pub fn text_utf8_len(bytes: str) -> usize {
+    let n = @len(bytes);
+    var i: usize = 0;
+    var count: usize = 0;
+    while (i < n) {
+        let d = text_utf8_decode(bytes, i);
+        if (d.len == 0) {
+            return 0;
+        }
+        i += d.len;
+        count += 1;
+    }
+    return count;
+}
+
+/// 解码 `byte_off` 处 codepoint 写入 `cp_out`，返回字节长度（0=越界/非法）。
+pub fn text_utf8_decode_at(bytes: str, byte_off: usize, cp_out: *mut u32) -> usize {
+    let d = text_utf8_decode(bytes, byte_off);
+    if (d.len == 0) {
+        return 0;
+    }
+    var out: *mut u32 = cp_out;
+    * (out) = d.cp;
+    return d.len;
+}
+
+/// codepoint → UTF-8 写入 buf（cap 不足/非法 cp → 返回 0）。
+pub fn text_utf8_encode(cp: u32, buf: *mut u8, cap: usize) -> usize {
+    if (cp > 0x10FFFF) {
+        return 0;
+    }
+    if (cp >= 0xD800 and cp <= 0xDFFF) {
+        return 0;
+    }
+    if (cp < 0x80) {
+        if (cap < 1) {
+            return 0;
+        }
+        var out: *mut u8 = buf;
+        * (out) = cp as u8;
+        return 1;
+    }
+    if (cp < 0x800) {
+        if (cap < 2) {
+            return 0;
+        }
+        var out: *mut u8 = buf;
+        * (out) = (0xC0 | ((cp >> 6) & 0x1F)) as u8;
+        * (out + 1) = (0x80 | (cp & 0x3F)) as u8;
+        return 2;
+    }
+    if (cp < 0x10000) {
+        if (cap < 3) {
+            return 0;
+        }
+        var out: *mut u8 = buf;
+        * (out) = (0xE0 | ((cp >> 12) & 0x0F)) as u8;
+        * (out + 1) = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+        * (out + 2) = (0x80 | (cp & 0x3F)) as u8;
+        return 3;
+    }
+    if (cap < 4) {
+        return 0;
+    }
+    var out: *mut u8 = buf;
+    * (out) = (0xF0 | ((cp >> 18) & 0x07)) as u8;
+    * (out + 1) = (0x80 | ((cp >> 12) & 0x3F)) as u8;
+    * (out + 2) = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+    * (out + 3) = (0x80 | (cp & 0x3F)) as u8;
+    return 4;
+}
+
+/// 下一个 codepoint 边界（off 处非法/continuation → +1；到末尾返回 len）。
+pub fn text_utf8_next_boundary(bytes: str, off: usize) -> usize {
+    let n = @len(bytes);
+    if (off >= n) {
+        return n;
+    }
+    let d = text_utf8_decode(bytes, off);
+    if (d.len == 0) {
+        return off + 1;
+    }
+    return off + d.len;
+}
+
+/// 上一个 codepoint 边界（off<=0 → 0；非法时 -1 退化）。
+pub fn text_utf8_prev_boundary(bytes: str, off: usize) -> usize {
+    let n = @len(bytes);
+    if (off == 0) {
+        return 0;
+    }
+    var i = off;
+    if (i > n) {
+        i = n;
+    }
+    i -= 1;
+    while (i > 0 and text_utf8_is_cont(bytes[i])) {
+        i -= 1;
+    }
+    return i;
+}
+
+/// 全部字节为 ASCII（<0x80）。
+pub fn text_is_ascii(bytes: str) -> bool {
+    let n = @len(bytes);
+    var i: usize = 0;
+    while (i < n) {
+        if (bytes[i] < 0x80) {
+        } else {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// 统计给定 codepoint 出现次数（逐 codepoint 扫描；非法输入返回 0）。
+pub fn text_count_codepoint(bytes: str, cp: u32) -> usize {
+    let n = @len(bytes);
+    var i: usize = 0;
+    var count: usize = 0;
+    while (i < n) {
+        let d = text_utf8_decode(bytes, i);
+        if (d.len == 0) {
+            return 0;
+        }
+        if (d.cp == cp) {
+            count += 1;
+        }
+        i += d.len;
+    }
+    return count;
+}
+
+#[test]
+fn test_utf8_validate() -> !void {
+    let valid = "a\u{00E9}\u{20AC}\u{1F600}"; // a é € 😀
+    if (text_utf8_validate(valid)) {
+    } else {
+        return error.text_utf8_test_failed;
+    }
+    if (text_utf8_validate("")) {
+    } else {
+        return error.text_utf8_test_failed;
+    }
+    if (text_utf8_validate("\xC0\x80")) {
+        return error.text_utf8_test_failed;
+    }
+    if (text_utf8_validate("\xED\xA0\x80")) {
+        return error.text_utf8_test_failed;
+    }
+    if (text_utf8_validate("\xF5\x80\x80\x80")) {
+        return error.text_utf8_test_failed;
+    }
+    if (text_utf8_validate("\xE2\x82")) {
+        return error.text_utf8_test_failed;
+    }
+    if (text_utf8_validate("\x80")) {
+        return error.text_utf8_test_failed;
+    }
+    if (text_utf8_validate("\xC3\x28")) {
+        return error.text_utf8_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_utf8_boundaries_and_len() -> !void {
+    if (text_utf8_len("abc") == 3) {
+    } else {
+        return error.text_utf8_test_failed;
+    }
+    if (text_utf8_len("a\u{00E9}\u{20AC}\u{1F600}") == 4) {
+    } else {
+        return error.text_utf8_test_failed;
+    }
+    if (text_utf8_len("\xC0\x80") == 0) {
+    } else {
+        return error.text_utf8_test_failed;
+    }
+    var buf: [8]u8 = [8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    let cps: [7]u32 = [7]u32{ 0x7F, 0x80, 0x7FF, 0x800, 0xFFFF, 0x10000, 0x10FFFF };
+    var i: usize = 0;
+    while (i < 7) {
+        let n = text_utf8_encode(cps[i], (&mut buf[0]) as *mut u8, 8);
+        if (n == 0) {
+            return error.text_utf8_test_failed;
+        }
+        let view = obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, n);
+        if (text_utf8_validate(view)) {
+        } else {
+            return error.text_utf8_test_failed;
+        }
+        var cp: u32 = 0;
+        let dn = text_utf8_decode_at(view, 0, (&mut cp) as *mut u32);
+        if (dn != n or cp != cps[i]) {
+            return error.text_utf8_test_failed;
+        }
+        i += 1;
+    }
+    if (text_utf8_encode(0xD800, (&mut buf[0]) as *mut u8, 8) == 0) {
+    } else {
+        return error.text_utf8_test_failed;
+    }
+    if (text_utf8_encode(0x110000, (&mut buf[0]) as *mut u8, 8) == 0) {
+    } else {
+        return error.text_utf8_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_utf8_boundaries_ascii_count() -> !void {
+    let s = "a\u{00E9}\u{20AC}"; // a é € : offsets a=0..1, é=1..3, €=3..6
+    let b0 = text_utf8_next_boundary(s, 0);
+    let b1 = text_utf8_next_boundary(s, b0);
+    let b2 = text_utf8_next_boundary(s, b1);
+    if (b0 == 1 and b1 == 3 and b2 == 6 and text_utf8_next_boundary(s, 6) == 6) {
+    } else {
+        return error.text_utf8_test_failed;
+    }
+    if (text_utf8_prev_boundary(s, 6) == 3 and text_utf8_prev_boundary(s, 3) == 1 and
+        text_utf8_prev_boundary(s, 1) == 0) {
+    } else {
+        return error.text_utf8_test_failed;
+    }
+    if (text_is_ascii("hello") and text_is_ascii("")) {
+    } else {
+        return error.text_utf8_test_failed;
+    }
+    if (text_is_ascii("\xC3\xA9")) {
+        return error.text_utf8_test_failed;
+    }
+    if (text_count_codepoint("a\u{00E9}\u{00E9}b", 0xE9) == 2) {
+    } else {
+        return error.text_utf8_test_failed;
+    }
+    return;
+}

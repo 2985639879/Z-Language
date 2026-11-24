@@ -1,0 +1,58 @@
+//! Z M2-9a 标准库：协作式取消（RFC-0009 / 规范 §10.1.2）。
+//!
+//! 取消是**协作式**的：任务只在显式的取消点检查取消标志，运行时不会强制终止
+//! 线程。M2-9a 唯一取消点是 [`check_cancelled`]；不检查取消点的任务会继续运行，
+//! scope 退出时仍会 join（见 RFC-0009 §风险）。
+//!
+//! 线程模型：M2-9a 每个 `spawn`/`detach` 创建一个 OS 线程（非 §10.2 目标模型，
+//! M3 用异步运行时替换，语义不变）。
+
+/// 读取运行时取消标志：0 = 未取消；非零 = 取消错误码（runtime ABI）。
+extern fn zrt_check_cancelled() -> i32;
+
+/// 当前 OS 线程 id（仅用于日志/调试，不承诺跨平台语义）。
+extern fn zrt_thread_id() -> u64;
+
+/// 取消点：当前任务已被取消时返回 `error.cancelled`，否则正常返回。
+///
+/// 错误集由推断得到：变体 `cancelled` **全局只声明一次**（在 `std.channel` 的
+/// `ChannelError` 中；M2-1 要求错误变体名全局唯一，见 Lead 裁决 / E0607）。
+/// 调用方可以 `catch |e| { ... }` 或 `match` 处理 `.cancelled`。
+///
+/// 复杂度 O(1)；分配：无；线程安全：是（读取当前任务 TLS 取消标志）。
+pub fn check_cancelled() -> !void {
+    let code = zrt_check_cancelled();
+    if (code != 0) {
+        return error.cancelled;
+    }
+    return;
+}
+
+/// 返回当前线程 id（非零；具体数值由 OS 决定）。
+///
+/// 复杂度 O(1)；分配：无；线程安全：是。
+pub fn thread_id() -> u64 {
+    return zrt_thread_id();
+}
+
+// ---------------------------------------------------------------------------
+// stdlib 自测（`z test std`；不进入用户 API）
+// ---------------------------------------------------------------------------
+
+/// 主线程 id 非零。
+#[test]
+fn test_thread_id_nonzero() -> !void {
+    if (thread_id() == 0) {
+        return error.thread_id_test_failed;
+    }
+    return;
+}
+
+/// scope 外没有取消标志：check_cancelled() 正常返回。
+#[test]
+fn test_check_cancelled_without_scope() -> !void {
+    check_cancelled() catch |e| {
+        return e;
+    };
+    return;
+}

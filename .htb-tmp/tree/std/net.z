@@ -1,0 +1,144 @@
+#![unsafe]
+
+//! Z M2-21 标准库：TCP 客户端（阻塞、无 TLS；RFC-0012 §10.7.2 前置）。
+//!
+//! runtime `zrt_net_*`（task-76）：connect/send/recv/close/set_timeout；
+//! 错误码 `ZRT_ERR_NET_RESOLVE=-4006` / `CONNECT=-4007` / `IO=-4008`。
+//! `recv` 返回 0 表示 EOF（对端关闭）；send/recv 为阻塞（runtime 默认 5s 超时）。
+//!
+//! 限制（M2）：无 TLS、无 DNS 缓存、无异步 IO；timeout 当前由 runtime 以 IO 错误
+//! 返回（NetError.timeout 预留给后续区分）；仅 loopback 在 CI 中验证。
+
+error NetError {
+    resolve
+    connect
+    io
+    timeout
+    invalid
+}
+
+pub const NET_ERR_RESOLVE: i64 = -4006;
+pub const NET_ERR_CONNECT: i64 = -4007;
+pub const NET_ERR_IO: i64 = -4008;
+pub const NET_ERR_INVALID: i64 = -4009;
+
+pub extern fn zrt_net_connect(host: str, port: u16) -> i64;
+pub extern fn zrt_net_send(fd: i64, buf: *mut u8, len: usize) -> i64;
+pub extern fn zrt_net_recv(fd: i64, buf: *mut u8, cap: usize) -> i64;
+pub extern fn zrt_net_close(fd: i64) -> i32;
+extern fn zrt_net_set_timeout(fd: i64, ms: i32) -> i32;
+
+/// 错误码分类（纯逻辑，供自测/映射复用）。
+pub fn net_code_is_resolve(code: i64) -> bool {
+    return code == NET_ERR_RESOLVE;
+}
+
+pub fn net_code_is_connect(code: i64) -> bool {
+    return code == NET_ERR_CONNECT;
+}
+
+pub fn net_code_is_io(code: i64) -> bool {
+    return code == NET_ERR_IO;
+}
+
+pub fn net_code_is_invalid(code: i64) -> bool {
+    return code == NET_ERR_INVALID;
+}
+
+/// 已连接的 TCP 流（fd 句柄）。
+pub class TcpStream {
+    fd: i64
+
+    /// 发送全部字节（阻塞；成功返回写入字节数）。
+    pub fn send(self: &TcpStream, buf: *mut u8, len: usize) -> NetError!usize {
+        let n = zrt_net_send(self.fd, buf, len);
+        if (n >= 0) {
+            return n as usize;
+        }
+        if (net_code_is_resolve(n)) {
+            return error.resolve;
+        }
+        if (net_code_is_connect(n)) {
+            return error.connect;
+        }
+        if (net_code_is_invalid(n)) {
+            return error.invalid;
+        }
+        return error.io;
+    }
+
+    /// 接收最多 cap 字节（阻塞；返回 0 = EOF）。
+    pub fn recv(self: &TcpStream, buf: *mut u8, cap: usize) -> NetError!usize {
+        let n = zrt_net_recv(self.fd, buf, cap);
+        if (n >= 0) {
+            return n as usize;
+        }
+        if (net_code_is_resolve(n)) {
+            return error.resolve;
+        }
+        if (net_code_is_connect(n)) {
+            return error.connect;
+        }
+        if (net_code_is_invalid(n)) {
+            return error.invalid;
+        }
+        return error.io;
+    }
+
+    /// 设置收发超时（毫秒；0 = 立即返回）。失败 → error.io。
+    pub fn set_timeout(self: &TcpStream, ms: i32) -> NetError!void {
+        let rc = zrt_net_set_timeout(self.fd, ms);
+        if (rc == 0) {
+            return;
+        }
+        return error.io;
+    }
+
+    /// 关闭流（幂等；错误忽略）。
+    pub fn close(self: &TcpStream) -> void {
+        let rc = zrt_net_close(self.fd);
+    }
+}
+
+/// 从已连接的 raw fd 构造 TcpStream（M2-26 FastCGI accepted conn 等场景用）。
+pub fn net_stream_from_fd(fd: i64) -> TcpStream {
+    return TcpStream { fd: fd };
+}
+
+/// 连接 host:port（getaddrinfo + connect；阻塞，默认 5s 超时）。
+pub fn net_connect(host: str, port: u16) -> NetError!TcpStream {
+    let fd = zrt_net_connect(host, port);
+    if (fd >= 0) {
+        return TcpStream { fd: fd };
+    }
+    if (net_code_is_resolve(fd)) {
+        return error.resolve;
+    }
+    if (net_code_is_connect(fd)) {
+        return error.connect;
+    }
+    if (net_code_is_invalid(fd)) {
+        return error.invalid;
+    }
+    return error.io;
+}
+
+#[test]
+fn test_net_error_codes() -> !void {
+    if (net_code_is_resolve(NET_ERR_RESOLVE)) {
+    } else {
+        return error.net_test_failed;
+    }
+    if (net_code_is_connect(NET_ERR_CONNECT)) {
+    } else {
+        return error.net_test_failed;
+    }
+    if (net_code_is_io(NET_ERR_IO)) {
+    } else {
+        return error.net_test_failed;
+    }
+    if (net_code_is_io(NET_ERR_RESOLVE)) {
+        return error.net_test_failed;
+    }
+    return;
+}

@@ -1,0 +1,2103 @@
+#![unsafe]
+
+//! Z 标准库：Windows IOCP（I/O 完成端口）反应堆 —— 用 Z 实现的完成端口工作队列。
+//!
+//! # 这个模块是什么
+//!
+//! `std.net` / `runtime/zrt_win_http.c` 在 Windows 上是「每连接一个线程」的实现
+//! （见 `runtime/zrt_win_http.c` 文件头：IOCP 反应堆是独立工程）。本模块就是那个
+//! 独立工程在 **Z 侧**的最小实现：
+//!
+//! * **完成端口**：`create_port`（`CreateIoCompletionPort`）建端口并声明 worker
+//!   并发上限；`associate*` 把任一可复用内核句柄（socket / 文件 / 管道）挂到端口上
+//!   并登记一个 64 位完成键（completion key）；
+//! * **工作队列**：`GetQueuedCompletionStatus` 是唯一出队口（[`Reactor.poll_one`]），
+//!   取出的每个完成项经 [`Reactor.dispatch`] 按完成键**高位操作码**分类，再回调
+//!   Z 侧 handler 函数指针 `fn (usize, u32, u32) -> void`（完成键 / 字节数 / 错误码）。
+//!   这就是「handler 从 GetQueuedCompletionStatus 里被派发」的队列抽象；
+//! * **投递（post）**：`PostQueuedCompletionStatus` 让任意线程把计算型工作 / 跨线程
+//!   回调塞回同一个队列（[`Reactor.post`] / [`Reactor.post_callback`]），与真实 I/O
+//!   完成项一样按 FIFO 被 worker 取走；
+//! * **overlapped I/O 入口**：`submit_recv` / `submit_recv_bufs`（`WSARecv`，后者是
+//!   scatter/gather 的 1..n 个 `WSABUF`）、`submit_send` / `submit_send_bufs`
+//!   （`WSASend`）、`submit_accept`（`AcceptEx`，运行时从 `mswsock.dll` 解析）、
+//!   `submit_accept_blocking`（阻塞 `accept` + `PostQueuedCompletionStatus` 桥接）；
+//! * **地址层**：`bind_listen`（`iocp_bind_listen`）把 `sockaddr_in` 在栈上拼好、
+//!   `bind` + `listen` 一次做完；`apply_accept_context` 负责
+//!   `setsockopt(SO_UPDATE_ACCEPT_CONTEXT)` —— 这是「`AcceptEx` 接受的 socket 真能
+//!   收发」的必要收尾，`OP_ACCEPT` 完成项出队时由 [`Reactor.dispatch`] 自动套上；
+//! * **完成结果查询 / 取消**：`poll_result`（`GetOverlappedResult`）与 `cancel`
+//!   （`CancelIoEx`），失败错误码经 [`Reactor.last_win_error`] 取回；
+//! * **干净关闭**：`stop` 清运行标志并向端口投递 `workers` 个 `OP_STOP` 完成项，
+//!   使每个 worker 的 `run` 循环各取到一个后退出；`start_worker` 把线程句柄留在
+//!   句柄数组里，`join_worker` / `join_all` 用 `WaitForSingleObject` 等它们退出；
+//!   `close` 在还有未 join 的 worker 时**拒绝**关端口（见该方法文档）。
+//!
+//! # 为什么 Win32 符号是「注入的函数指针表」而不是 `extern fn`
+//!
+//! 契约上更自然的写法是直接
+//! `extern fn CreateIoCompletionPort(...)`，但 **std/ 下的 .z 文件在 Linux 主机上也
+//! 必须能链接**：`z test std`（`compiler/src/main.zig` 的 `cmdTest`）会把 `std/` 下
+//! 每个 `.z` 文件各自编成一个主机程序并运行；而 Windows 系统库只在
+//! `compiler/src/pipeline.zig` 的 windows target 分支里加（`-luser32 -lgdi32
+//! -lkernel32 -lbcrypt -lws2_32`）。实测把 `extern fn CreateIoCompletionPort` 放进
+//! std/ 会让 `z test std` 直接死在这条链接错误上：
+//!
+//! ```text
+//! ld.lld: error: undefined symbol: CreateIoCompletionPort
+//! >>> referenced by iocp.z:331 (std/iocp.z:331)
+//! ```
+//!
+//! 因此本模块只声明**签名表** [`WinApi`]（RFC-0011 函数指针字段，与 `std.http` 里
+//! `handler: fn (&Request, &mut Response) -> void` 完全同一机制），真正的符号由
+//! **平台绑定**注入 —— 仓库里目前就是下面的交叉编译夹具：
+//!
+//! * `tests/winrt/iocp_reactor.z`：`extern fn CreateIoCompletionPort` 等声明 + 从
+//!   `iocp_winapi_stub()` 起步**逐字段赋值**（`var api = iocp_winapi_stub();
+//!   api.create_port = CreateIoCompletionPort; ...` —— Z 不支持跨模块的
+//!   `WinApi { ... }` 字面量构造，已实测），并覆盖 `start_worker` → `stop` → `join_all`；
+//! * `tests/winrt/iocp_accept.z`：同上，覆盖地址层（`bind` + `setsockopt`）、
+//!   accept / 重叠收发 / scatter-gather 入口、`GetOverlappedResult`、`CancelIoEx`。
+//!
+//! 反应堆本身（端口创建、worker 循环、派发、投递、accept、join、关闭）**全部逻辑在
+//! Z 里**，只是符号解析被推迟到注入点。
+//!
+//! # 平台边界（**如实声明**）
+//!
+//! 本文件在两类验证下：
+//!
+//! 1. **交叉编译**（`tests/winrt/run.sh`）：两个夹具用
+//!    `z build <fixture> --target x86_64-windows-gnu` 编成 PE32+，并检查导入表里真的
+//!    出现 `CreateIoCompletionPort` / `GetQueuedCompletionStatus` /
+//!    `PostQueuedCompletionStatus` / `WaitForSingleObject` / `GetOverlappedResult` /
+//!    `CancelIoEx`（kernel32）与 `WSARecv` / `WSASend` / `accept` / `bind` /
+//!    `setsockopt`（WS2_32）；同一门禁还用 `--keep-c` 的**生成 C** 断言三个 `LPCSTR`
+//!    入口的形参是 `uint8_t*`（见下面第 3 条），静态形状错就红；
+//! 2. **主机执行**（`z test std`，Linux）：只跑纯 Z 逻辑的那些 `#[test]`
+//!    （完成键编解码、`dispatch` 计数、`OP_STOP` 语义、`OVERLAPPED` 字段回环、
+//!    worker 句柄数组与 join 的成败两条路径、accept 槽位与 `SO_UPDATE_ACCEPT_CONTEXT`
+//!    的调用点、`sockaddr_in` 布局与 `htons`、`poll_result`/`cancel` 的返回值透传、
+//!    scatter-gather 的 `WSABUF` 数组与 `count == 0` 拒绝、[`iocp_cstr`] 真的把字面量
+//!    转成 NUL 结尾的 `char*`），
+//!    用的是 Z 写的**全 stub API 表**（`iocp_winapi_stub()` / `stub_*`），
+//!    不是真 Windows 调用。
+//!
+//! **从未在真实 Windows 上执行过任何一个 Win32/WinSock 调用**（仓库里没有 Windows
+//! 机器，也没有 Windows CI runner）。因此下面这些是「编译期正确、运行期未验证」：
+//!
+//! 1. 所有内核 API 的真实行为（参数宽度 / 返回码 / 错误码路径）。
+//!    常量值本身已经**逐条比对随工具链发布的 MinGW 头**（`winerror.h` /
+//!    `winsock2.h` / `winsock.h` / `mswsock.h`），不是纯手抄：核对时发现
+//!    `SO_UPDATE_ACCEPT_CONTEXT` 被抄成 `0x7009`（同头里的 `SO_MAXDG`），已改成
+//!    `0x700B` —— 这类「抄错一个数字」的错误是真机上 `setsockopt` 直接返回
+//!    `WSAENOPROTOOPT` 的形态，静态检查抓不到，只能逐条对头文件；
+//! 2. [`Overlapped`] 的 x64 布局（8+8+4+4+8 = 32 字节）只按 Win32 头文件手抄；
+//!    主机侧（Linux x86_64）**有** `@sizeOf(Overlapped) == 32` 的断言，但它断的是
+//!    Linux x86_64 的布局，不是 MS x64 的 sizeof（跨平台二进制里也没法断言）；
+//!    [`SockAddrIn`] 的 16 字节布局同理（主机侧只有 `@sizeOf(SockAddrIn) == 16`，
+//!    不是 Windows 上的）；
+//! 3. `AcceptEx` 走 `GetModuleHandleA` / `LoadLibraryA` + `GetProcAddress` 动态解析
+//!    （**不用 `-lmswsock`**：Windows 链接行不含它，直接 `extern fn AcceptEx` 会
+//!    被 lld 报 undefined symbol，已实测）。没跑过的是**运行期**那一半：RFC-0011
+//!    函数指针的调用约定、解析出来的 `FARPROC` 转成 `fn (...)` 再调用。
+//!    **签名这一层已经是真的 Win32 签名**：三个字符串实参在 Win32 侧是 `LPCSTR`，
+//!    表里因此声明成 `*mut u8`（一个字），而不是 Z 的 `str`（两字 / 16 字节聚合）。
+//!    这不是风格问题：MS x64 ABI 对 16 字节聚合**按引用**传递，所以 `fn (str)` 的
+//!    实现到真机上会在 RCX 里收到**指向栈上临时结构体的指针**，`accept_ex_raw()`
+//!    因此必然解析不到 `mswsock!AcceptEx`、静默退化到 `submit_accept_blocking` 的
+//!    阻塞回退（等价 C 是 `extern uint8_t* LoadLibraryA(zstr);`，`zig cc -target
+//!    x86_64-windows-gnu -S` 实测的调用点是 `leaq -40(%rbp),%rcx; callq
+//!    LoadLibraryA` —— 递进 RCX 的是**结构体地址**）。
+//!    现在字面量经 [`iocp_cstr`] 取 NUL 结尾的 `char*`，生成的 C 里是
+//!    `extern uint8_t* LoadLibraryA(uint8_t* name);` /
+//!    `uint8_t* (*gp)(uint8_t*, uint8_t*) = ...; gp(mod, name)`，
+//!    同一工具链编出来的调用点是 `leaq .L.str(%rip),%rcx; callq LoadLibraryA`
+//!    —— RCX 就是**字符指针本身**。这个形状由 `tests/winrt/run.sh` 的 7b 断言钉住
+//!    （退回 `zstr` 门禁立刻红），而且绑定侧写回 `str` 会被前端以
+//!    E0202 直接拒绝（实测：`api.get_module = GetModuleHandleA;` 两侧函数类型不等）；
+//! 4. 多线程 worker（[`Reactor.start_worker`] / [`iocp_worker_entry`] /
+//!    [`Reactor.join_worker`] / [`Reactor.join_all`]）：线程创建、`OP_STOP` 停止握手、
+//!    `WaitForSingleObject` 等待、多个 worker 抢同一端口的并发行为都没跑过
+//!    （主机测试里的「线程句柄」是假句柄，`WaitForSingleObject` 是 Z 写的 stub）；
+//! 5. 所有 `submit_*` 提交路径与地址层：`sockaddr_in` 字节顺序、`SO_UPDATE_ACCEPT_CONTEXT`
+//!    的 `optlen`（`sizeof(SOCKET)` = 8）、`setsockopt` 的层级/选项号 —— 数值本身已按
+//!    第 1 条对过 MinGW 头（`SOL_SOCKET = 0xFFFF`、选项号 `0x700B`），但**行为**没人验过：
+//!    夹具里有真 socket 的准备代码，却**没有一个在 Windows 上执行过**。
+//!
+//! 换句话说：**这是真反应堆（真队列结构、真派发逻辑、真 API 表），但没有任何一句
+//! Windows 调用执行过**。表里的签名（含那三个 `LPCSTR` 实参）现在按 Win32 头 /
+//! MS x64 ABI 对齐了，但「签名对」不等于「跑得通」：真机验收仍需要一个 Windows
+//! runner 跑回环 socket。
+//!
+//! **本轮之后仍然「只编译、从未执行」的部分**（逐条对着代码）：
+//!
+//! * 全部 23 个 `WinApi` 字段指向的真实 Win32 / WinSock 函数（一次都没被调用过）；
+//! * `accept_ex_raw()` 的整条动态解析链（`GetModuleHandleA` → `LoadLibraryA` →
+//!   `GetProcAddress`）以及把 `FARPROC` 当 `fn (...)` 调用的那一步；
+//! * 所有 `submit_*`（`WSARecv` / `WSASend` / `AcceptEx` / 阻塞 `accept` 回退）与
+//!   地址层（`bind` / `listen` / `setsockopt`）；
+//! * `CreateThread` + `WaitForSingleObject` + `CloseHandle` 组成的 worker 生命周期；
+//! * `GetQueuedCompletionStatus` / `PostQueuedCompletionStatus` 的真实队列行为
+//!   （主机测试里这是 stub，`poll_one` 永远读到 `WAIT_TIMEOUT`）。
+//!
+//! 反过来，**本轮之后有静态证据的**是：签名与 Win32 头一致（上述 7b 断言 + 编译期
+//! 类型绑定，退回 `str` 会被 E0202 直接拒绝）、逻辑在 Linux 上以 stub 表跑通
+//! （`z test std` 的 17 个 `#[test]`）、PE 导入表里有那些符号。
+//!
+//! # 用法（只交叉编译，不执行）
+//!
+//! ```text
+//! ./z build tests/winrt/iocp_reactor.z -o /tmp/iocp.exe --target x86_64-windows-gnu
+//! ```
+//!
+//! # 已知缺口（本文件当前真实状态；上面「平台边界」是验证边界，这里是功能边界）
+//!
+//! 下面每一条都对着**代码**逐条核对过（不是对着愿望）：成立与否、证据在哪、以及
+//! 核对中新发现的缺口都写在这里。**已经修掉的问题不留在缺口表里**，只在原处留一句。
+//!
+//! 按这条规矩，上一版的第 7 条（[`WinApi.get_module`] / [`WinApi.load_library`] /
+//! [`WinApi.get_proc`] 的字符串形参是 Z 的 `str` 而不是 Win32 的 `LPCSTR`，真机上
+//! 必解析不到 `mswsock!AcceptEx`）**已经修掉，因此不在下表**：三个字段现在是
+//! `*mut u8`，字面量经 [`iocp_cstr`] 转换；判据与历史留在「平台边界」第 3 条、
+//! [`iocp_cstr`] 的文档和 `tests/winrt/run.sh` 的 7b 断言里。
+//!
+//! 1. **`stop` 的停止握手按端口并发上限投递 —— 仍然成立。** `Reactor.stop` 里的
+//!    `while (i < self.workers)` 投递 `workers` 个 `OP_STOP`，而 `workers` 是
+//!    `CreateIoCompletionPort` 的并发上限、不是实际线程数（`start_worker` 起多/起少
+//!    都不受它约束）；两者不一致时靠 `join_worker` 的超时兜底，没有「按实际线程数
+//!    投递」的记账。
+//!    **原文档漏了一半**：`workers == 0`（`iocp_reactor_new` 里写着「0 = 默认 = CPU
+//!    数」）时 `stop` **一个 `OP_STOP` 都不投** —— 真 worker 会一直阻塞在
+//!    `GetQueuedCompletionStatus` 上，只能靠 `join_worker(…, 毫秒)` 超时返回。
+//!    想让 `stop` 真能唤醒 worker，必须显式传非 0 的 `workers`
+//!    （`tests/winrt/iocp_reactor.z` 传 4）。
+//! 2. **worker 句柄数组与 accept 槽位表都是定长 —— 仍然成立，且比原文更严格。**
+//!    [`MAX_WORKERS`] = 16、[`MAX_ACCEPT_SLOTS`] = 16，没有动态扩容；超限时
+//!    `start_worker` / `track_accept` 返回 false 并计入 `errors`（不静默丢线程、
+//!    不静默漏上下文收尾）。**但数组本身写的是 `[16]` 字面量**（Z 里模块级 `const`
+//!    不能当数组长度：`E0201 unknown comptime parameter ... in array length`，已实测），
+//!    越界检查用的却是上面两个常量 —— 改常量而不改三个字面量就会越界写。
+//!    `test_mock_lifecycle` 里有一道漂移守卫钉住「常量 == 16」。
+//! 3. **没有定时器轮（timer wheel）—— 仍然成立。** 全文没有任何定时器/定时任务队列
+//!    代码；超时一律交给内核 `dwMilliseconds`（`poll_one` / `run` 的 `timeout_ms`）。
+//! 4. **没有 `WSAIoctl` / `AcceptEx` 地址缓冲解析 —— 仍然成立。**
+//!    `GetAcceptExSockaddrs` 未封装，对端地址仍由调用方从 `buf` 自己解。
+//!    **配套约束原文档写漏了 + 代码里有一处越界写**：`submit_accept` 传给 AcceptEx 的
+//!    `dwLocalAddressLength` / `dwRemoteAddressLength` 是 [`ACCEPT_ADDR_LEN`]（= 32），
+//!    而缓冲区下限 [`ACCEPT_ADDR_BUF_MIN`]（= 66）必须 ≥ `2 × ACCEPT_ADDR_LEN`。
+//!    此前两个实参硬写 `64, 64` 而检查只要 66 字节：调用方按文档传 66 字节就会被内核
+//!    越界写 62 字节。已改成用常量，并在 `test_bind_listen_and_addr` 里钉住这条不等式。
+//! 5. **没有 `DisconnectEx` / `TransmitFile` / 零拷贝路径，也没有专门分类
+//!    `ERROR_OPERATION_ABORTED`(995) —— 仍然成立。** `poll_one` 在
+//!    `GetQueuedCompletionStatus` 返回 0 且 `lpOverlapped != NULL` 时直接
+//!    `dispatch(key, 0, err)`：计一次 `errors`、照样调 handler，调用方只能从
+//!    `err == 995` 自己判断「这是我自己取消掉的」。
+//! 6. **`poll_result` / `cancel` 的错误码只有一份 —— 仍然成立。** `win_error` 是一个
+//!    `AtomicI32`，多线程共用；不是「每线程」的错误上下文，跨线程诊断需要调用方自己带。
+//!    `join_worker` 也会往里写（见 [`Reactor.last_win_error`] 的文档）。
+
+import std.sync;
+
+// ---------------------------------------------------------------------------
+// 1. Windows 常量（手抄自 Win32 / WinSock 头；标了未验证）
+// ---------------------------------------------------------------------------
+
+/// 无限等待（`GetQueuedCompletionStatus` 的 `dwMilliseconds`）。
+pub const INFINITE: u32 = 0xFFFFFFFF;
+
+/// `GetLastError()`：重叠操作已入队，完成后由端口报告（WS2_32 同样返回 997）。
+pub const ERROR_IO_PENDING: u32 = 997;
+
+/// `GetQueuedCompletionStatus` 超时返回的 `GetLastError()`。
+pub const WAIT_TIMEOUT: u32 = 258;
+
+/// 端口被 `CloseHandle` 关闭后，等待中的 worker 看到的错误码。
+pub const ERROR_ABANDONED_WAIT_0: u32 = 735;
+
+/// WS2_32 错误：重叠提交成功但尚未完成。
+pub const WSA_IO_PENDING: u32 = 997;
+
+/// Winsock 版本 2.2（`MAKEWORD(2, 2)`）。
+pub const WSA_VERSION: u16 = 0x0202;
+
+/// `AF_INET`
+pub const AF_INET: i32 = 2;
+
+/// `SOCK_STREAM`
+pub const SOCK_STREAM: i32 = 1;
+
+/// `IPPROTO_TCP`
+pub const IPPROTO_TCP: i32 = 6;
+
+/// `sockaddr_in`（`AF_INET` 地址结构）在 x64 / WinSock 上的字节宽度。
+pub const SOCKADDR_IN_LEN: u32 = 16;
+
+/// `AcceptEx` 的本地/远端地址长度实参（`dwLocalAddressLength` /
+/// `dwRemoteAddressLength`）：`sizeof(SOCKADDR_IN) + 16`（Win32 文档要求至少比
+/// `sockaddr` 大 16 字节，多出来的空间留给 `GetAcceptExSockaddrs` 解析）。
+///
+/// **这两个实参必须与 [`ACCEPT_ADDR_BUF_MIN`] 自洽**：内核会把「本地地址 + 远端地址」
+/// 各写 `ACCEPT_ADDR_LEN` 字节到调用方缓冲区里，缓冲区小于 `2 × ACCEPT_ADDR_LEN`
+/// 就是一次内核侧越界写。此前这里在两个 `submit_accept` 实参上硬写 64/64，而最小
+/// 缓冲区检查只要 66 字节 —— 调用方传 66 字节就会溢出 62 字节，已改成用本常量。
+pub const ACCEPT_ADDR_LEN: u32 = SOCKADDR_IN_LEN + 16;
+
+/// AcceptEx 要求的最小地址缓冲区：`2 × ACCEPT_ADDR_LEN + 2`（= 66）。
+///
+/// 2 字节余量是 Win32 文档给出的额外要求（`2 * (sizeof(SOCKADDR_IN) + 16) + 2`），
+/// 不是 `sizeof(int)`。
+///
+/// 写成 `comptime` 块是因为**模块级 const 的算术在 C 里会发成运行期辅助调用**
+/// （`zrt_mul_u32`/`zrt_add_u32`），不是 C 常量表达式 —— 直接写 `2 * A + 2` 会让
+/// `static const` 初始化报 "initializer element is not a compile-time constant"（已实测）。
+pub const ACCEPT_ADDR_BUF_MIN: u32 = comptime {
+    2 * ACCEPT_ADDR_LEN + 2
+};
+
+/// `setsockopt(SO_UPDATE_ACCEPT_CONTEXT, ...)` 的 `optlen`：等于 `sizeof(SOCKET)`，
+/// x64 上是 8（不是 `sockaddr` 的 16）。
+pub const SOCKET_VALUE_LEN: u32 = 8;
+
+/// `INADDR_ANY`（`0.0.0.0`，已是网络序）。
+pub const INADDR_ANY: u32 = 0;
+
+/// `setsockopt` 的层级参数：`SOL_SOCKET`。
+pub const SOL_SOCKET: i32 = 0xFFFF;
+
+/// `SO_UPDATE_ACCEPT_CONTEXT`（`setsockopt` 选项号；选项值 = **监听** socket 句柄）。
+///
+/// `AcceptEx` 接受的 socket 只有经过这一步才能当普通 socket 用
+/// （`getsockname`/`getpeername`/`WSARecv` 才会正常工作），是「接受的 socket 可用」
+/// 的必要条件；见 [`Reactor.apply_accept_context`]。
+///
+/// 值取自随工具链发布的 MinGW 头（`winsock.h` / `mswsock.h`：`0x700B`）。
+/// 本文件早先写成 `0x7009` —— 同一个头里那是 `SO_MAXDG`（最大数据报尺寸），真机上
+/// `setsockopt` 会直接以 `WSAENOPROTOOPT` 失败。这是本模块唯一一处「照着文档抄错
+/// 数字」的缺陷，已按头文件改正（见模块头「平台边界」第 1 条）。
+pub const SO_UPDATE_ACCEPT_CONTEXT: i32 = 0x700B;
+
+/// `WaitForSingleObject` 的「已信号」返回值（`WAIT_OBJECT_0`）。
+pub const WAIT_OBJECT_0: u32 = 0;
+
+/// `CancelIoEx` / `GetOverlappedResult` 在「该重叠操作已不存在」时的错误码。
+pub const ERROR_NOT_FOUND: u32 = 1168;
+
+/// worker 线程句柄数组容量（[`Reactor.start_worker`] 的同时存在上限）。
+///
+/// 定长而不是动态扩容：IOCP 的典型 worker 数是 2 × CPU 核数，16 个已经覆盖；
+/// 超限时 `start_worker` 返回 false 并计入 `errors`（不静默丢线程）。
+pub const MAX_WORKERS: usize = 16;
+
+/// accept 槽位数：`submit_accept` 的槽位 id 必须 `< MAX_ACCEPT_SLOTS` 才会被登记，
+/// 完成派发时据此套 `SO_UPDATE_ACCEPT_CONTEXT`。
+///
+/// 定长 16：足够一个 reactor 同时在飞的 16 个 `AcceptEx` 请求做上下文收尾；超限时
+/// [`Reactor.track_accept`] 返回 false 并计入 `errors`，调用方必须自己调
+/// [`Reactor.apply_accept_context`]（不会静默漏掉）。
+pub const MAX_ACCEPT_SLOTS: usize = 16;
+
+// ---------------------------------------------------------------------------
+// 2. 句柄 / 键工具（纯 Z，主机上也跑）
+// ---------------------------------------------------------------------------
+
+/// `usize` 的最大值（= `~0`）。
+///
+/// 用位移/加法拼出来而不是写 `0xFFFFFFFFFFFFFFFF` 字面量：后者会让 C 编译器报
+/// `-Wimplicitly-unsigned-literal`（生成代码里是 `18446744073709551615`）。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_usize_max() -> usize {
+    let half: usize = 0x7FFFFFFFFFFFFFFF;
+    let upper: usize = half + half;
+    return upper + 1;
+}
+
+/// 空句柄 / 空指针（Z 没有字面量空指针，统一走这个函数）。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_null_handle() -> *mut u8 {
+    return (0 as usize) as *mut u8;
+}
+
+/// `INVALID_HANDLE_VALUE`（`(HANDLE)-1`）：`CreateIoCompletionPort` 的第一个参数用
+/// 它表示「创建新端口」，而不是「把 handle 挂到已有端口」。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_invalid_handle() -> *mut u8 {
+    return iocp_usize_max() as *mut u8;
+}
+
+/// `INVALID_SOCKET`（`(SOCKET)(~0)`）。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_invalid_socket() -> usize {
+    return iocp_usize_max();
+}
+
+/// 操作码：由 `PostQueuedCompletionStatus` 投递的跨线程回调 / 计算任务。
+pub const OP_POST: usize = 1;
+
+/// 操作码：accept 完成（`AcceptEx` 或回退路径的桥接投递）。
+pub const OP_ACCEPT: usize = 2;
+
+/// 操作码：`WSARecv` 完成。
+pub const OP_RECV: usize = 3;
+
+/// 操作码：`WSASend` 完成。
+pub const OP_SEND: usize = 4;
+
+/// 操作码：关闭握手（`stop` 时按 worker 数投递）。
+pub const OP_STOP: usize = 5;
+
+/// 完成键里操作码的位移（高 8 位放操作码，低 56 位放槽位 id）。
+pub const KEY_SHIFT: usize = 56;
+
+/// 低 56 位掩码。
+pub const KEY_ID_MASK: usize = 0x00FFFFFFFFFFFFFF;
+
+/// 打包完成键：`(op << 56) | (id & 0x00FF_FFFF_FFFF_FFFF)`。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_key(op: usize, id: usize) -> usize {
+    return (op << KEY_SHIFT) |(id & KEY_ID_MASK);
+}
+
+/// 解出完成键里的操作码。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_key_op(key: usize) -> usize {
+    return key >> KEY_SHIFT;
+}
+
+/// 解出完成键里的槽位 id。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_key_id(key: usize) -> usize {
+    return key & KEY_ID_MASK;
+}
+
+// ---------------------------------------------------------------------------
+// 3. 原生结构（与 Win32 / WinSock 头文件逐字段对应）
+// ---------------------------------------------------------------------------
+
+/// `WSABUF`（`ULONG len; CHAR *buf;`）。x64 布局：4 字节 len + 4 字节填充 + 8 字节指针。
+pub struct WsaBuf {
+    len: u32
+    buf: *mut u8
+}
+
+/// `OVERLAPPED`（`ULONG_PTR Internal; ULONG_PTR InternalHigh; DWORD Offset;
+/// DWORD OffsetHigh; HANDLE hEvent;`）。
+///
+/// x64 布局 8+8+4+4+8 = 32 字节。主机侧有 `@sizeOf(Overlapped) == 32` 的断言，但那
+/// 断的是 Linux x86_64 的布局，**不是 MS x64 的 sizeof**（见模块头「平台边界」第 2 条）。
+pub struct Overlapped {
+    internal: usize
+    internal_high: usize
+    offset: u32
+    offset_high: u32
+    event: *mut u8
+}
+
+/// 构造零值 `OVERLAPPED`。复杂度 O(1)；分配：无。
+pub fn iocp_overlapped_new() -> Overlapped {
+    return Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        event: iocp_null_handle(),
+    };
+}
+
+/// 构造一个 `WSABUF`（避免调用方手写跨模块字面量：`iocp.WsaBuf { ... }` 不被解析）。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_wsabuf_new(len: u32, buf: *mut u8) -> WsaBuf {
+    return WsaBuf { len: len, buf: buf };
+}
+
+/// 往 `WSABUF` 数组的第 `index` 个槽写一个缓冲区 —— scatter/gather 的建数组入口。
+///
+/// 为什么需要它：跨模块的 `[2]iocp.WsaBuf{ ... }` 数组字面量不被解析（与
+/// `iocp.WsaBuf { ... }` 同一个已知解析限制），所以调用方先自己开一块
+/// `count * @sizeOf(WsaBuf)` 的内存，再逐个槽调用本函数填写。
+/// 复杂度 O(1)；分配：无（不检查 `index` 上界，由调用方保证）。
+pub fn iocp_wsabuf_set(bufs: *mut WsaBuf, index: usize, len: u32, buf: *mut u8) -> void {
+    let p = unsafe {
+        bufs + index
+    };
+    (*p).len = len;
+    (*p).buf = buf;
+    return;
+}
+
+/// `sockaddr_in`（`short sin_family; u_short sin_port; struct in_addr sin_addr;
+/// char sin_zero[8];`）—— `AF_INET` 的地址结构。
+///
+/// x64 布局 2+2+4+4+4 = 16 字节（= [`SOCKADDR_IN_LEN`]）；`sin_zero` 拆成两个 `u32`
+/// 只是为了保持「不用数组字面量」的既有风格。
+pub struct SockAddrIn {
+    family: u16
+    port: u16
+    addr: u32
+    zero_a: u32
+    zero_b: u32
+}
+
+/// 主机序端口 → 网络序（BSD 名字 `htons`；WinSock 里同名函数，这里自己做，
+/// 免得为一个两行转换再往 API 表里加一个指针）。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_htons(port: u16) -> u16 {
+    return ((port >> 8) & 0xFF)| ((port & 0xFF) << 8);
+}
+
+/// 四个八位组 → 网络序 `u32`：小端机器上按内存序拼，结果直接就是 `a.b.c.d`。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_ipv4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    return (a as u32) |((b as u32) << 8)| ((c as u32) << 16) |((d as u32) << 24);
+}
+
+/// 构造 `sockaddr_in`：`addr_be` 是**已网络序**的 IPv4 地址
+/// （[`iocp_ipv4`] 或 [`INADDR_ANY`]），`port` 用**主机序**（内部做 `htons`）。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_sockaddr_in(addr_be: u32, port: u16) -> SockAddrIn {
+    return SockAddrIn {
+        family: AF_INET as u16,
+        port: iocp_htons(port),
+        addr: addr_be,
+        zero_a: 0,
+        zero_b: 0,
+    };
+}
+
+/// 把一次完成的字节数写进 `OVERLAPPED.InternalHigh`（`GetOverlappedResult` 之外
+/// 记录进度的常见做法）。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_overlapped_set_progress(ov: *mut Overlapped, bytes: u32) -> void {
+    (*ov).internal_high = bytes as usize;
+    return;
+}
+
+/// 读回 `OVERLAPPED.InternalHigh` 记录的字节数。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_overlapped_progress(ov: &Overlapped) -> u32 {
+    return ov.internal_high as u32;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Win32 / WinSock API 签名表（由平台绑定注入真符号）
+// ---------------------------------------------------------------------------
+
+/// Z 字符串 → Win32 的 `LPCSTR`（NUL 结尾的 `char*`）。
+///
+/// **为什么不能直接把 `str` 传给 Win32 入口**：Z 的 `str` 是
+/// `struct { const uint8_t* ptr; size_t len; }`（两个字 / 16 字节聚合），MS x64 ABI 对
+/// 16 字节聚合**按引用**传递 —— 真机上 `LoadLibraryA(name)` 会在 RCX 里收到**指向栈上
+/// 临时结构体的指针**，而不是字符指针。所以 [`WinApi.get_module`] /
+/// [`WinApi.load_library`] / [`WinApi.get_proc`] 的字符串形参一律是 `*mut u8`，
+/// 调用方必须先做这一步转换（`tests/winrt/features_*.z` / 本文件的 `accept_ex_raw`
+/// 用同一个惯用法）。
+///
+/// 惯用法就是「取字符串首字节的地址」：`(&s[0]) as *mut u8`。为什么它是对的：
+/// 1. Z 字符串字面量在生成的 C 里是 C 字符串字面量（`(zstr){ (const uint8_t*)"mswsock.dll", 11 }`），
+///    `.rdata` 里自带结尾的 `0`；
+/// 2. 因此「首字节地址」是一个合法的 NUL 结尾 `char*`，长度字 `len` 被彻底丢掉
+///    —— 这正是 Win32 要的形状（Win32 不认长度，只认 `\0`）。
+///
+/// **前提**（调用方必须自己保证）：`s` 的底层缓冲必须以 `0` 结尾**并且**活到系统调用
+/// 返回。本文件只对字面量用它；对 `text.concat` 之类算出来的 `str` 直接用它是错的
+/// （没有结尾 0），那种情况必须自己分配 `len + 1` 字节并写 0。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_cstr(s: str) -> *mut u8 {
+    return (&s[0]) as *mut u8;
+}
+
+/// 反应堆依赖的全部 Win32 / WinSock 签名（手抄自 MinGW 头文件）。
+///
+/// 每个字段都是 RFC-0011 函数指针；真符号由平台绑定（`tests/winrt/iocp_*.z` 里的
+/// `extern fn ...`）注入，理由见模块头「为什么 Win32 符号是注入的函数指针表」。
+///
+/// 字段与 API 的对应：
+/// * `create_port` → `CreateIoCompletionPort(HANDLE, HANDLE, ULONG_PTR, DWORD) -> HANDLE`
+/// * `get_queued` → `GetQueuedCompletionStatus(HANDLE, LPDWORD, PULONG_PTR, LPOVERLAPPED*, DWORD) -> BOOL`
+/// * `post_queued` → `PostQueuedCompletionStatus(HANDLE, DWORD, ULONG_PTR, LPOVERLAPPED) -> BOOL`
+/// * `close_handle` → `CloseHandle(HANDLE) -> BOOL`
+/// * `last_error` → `GetLastError() -> DWORD`
+/// * `get_module` → `GetModuleHandleA(LPCSTR) -> HMODULE`
+/// * `load_library` → `LoadLibraryA(LPCSTR) -> HMODULE`
+/// * `get_proc` → `GetProcAddress(HMODULE, LPCSTR) -> FARPROC`
+/// * `create_thread` → `CreateThread(LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPDWORD) -> HANDLE`
+/// * `wsa_start` → `WSAStartup(WORD, LPWSADATA) -> int`
+/// * `wsa_stop` → `WSACleanup() -> int`
+/// * `sock_new` → `socket(int, int, int) -> SOCKET`
+/// * `sock_close` → `closesocket(SOCKET) -> int`
+/// * `sock_listen` → `listen(SOCKET, int) -> int`
+/// * `sock_accept` → `accept(SOCKET, struct sockaddr*, int*) -> SOCKET`
+/// * `recv` → `WSARecv(SOCKET, LPWSABUF, DWORD, LPDWORD, LPDWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE) -> int`
+///   （`LPWSABUF` 在表里写成不透明 `*mut u8`：`*mut WsaBuf` 跨模块注入时会触发
+///   E0901「function pointer signature is not C-ABI compatible」，已实测）
+/// * `send` → `WSASend(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE) -> int`
+/// * `sock_error` → `WSAGetLastError() -> int`
+/// * `wait_single` → `WaitForSingleObject(HANDLE, DWORD) -> DWORD`
+///   （`join_worker`/`join_all` 用它等 worker 退出）
+/// * `overlapped_result` → `GetOverlappedResult(HANDLE, LPOVERLAPPED, LPDWORD, BOOL) -> BOOL`
+/// * `cancel_io` → `CancelIoEx(HANDLE, LPOVERLAPPED) -> BOOL`
+/// * `sock_bind` → `bind(SOCKET, const struct sockaddr*, int) -> int`
+/// * `sock_setopt` → `setsockopt(SOCKET, int, int, const char*, int) -> int`
+///   （`SO_UPDATE_ACCEPT_CONTEXT` 走它）
+///
+/// **字符串形参的形状是本接口的要害**：`LPCSTR` 对应的字段类型是 `*mut u8`（一个字），
+/// 这是 Win32 的真签名。不能用 Z 的 `str`（两字 / 16 字节聚合）—— MS x64 ABI 对
+/// 16 字节聚合按**引用**传递，真机上 Win32 收到的是结构体地址而不是字符指针
+/// （`accept_ex_raw` 因此永远解析不到 `mswsock!AcceptEx`）。字面量用 [`iocp_cstr`]
+/// 转成 NUL 结尾的 `char*`；把字段类型写回 `str` 会在注入点被 E0202 直接拒绝。
+pub class WinApi {
+    create_port: fn (*mut u8, *mut u8, usize, u32) -> *mut u8
+    get_queued: fn (*mut u8, *mut u32, *mut usize, *mut *mut u8, u32) -> i32
+    post_queued: fn (*mut u8, u32, usize, *mut u8) -> i32
+    close_handle: fn (*mut u8) -> i32
+    last_error: fn () -> u32
+    get_module: fn (*mut u8) -> *mut u8
+    load_library: fn (*mut u8) -> *mut u8
+    get_proc: fn (*mut u8, *mut u8) -> *mut u8
+    create_thread: fn (*mut u8, usize, fn (*mut u8) -> u32, *mut u8, u32, *mut u32) -> *mut u8
+    wsa_start: fn (u16, *mut u8) -> i32
+    wsa_stop: fn () -> i32
+    sock_new: fn (i32, i32, i32) -> usize
+    sock_close: fn (usize) -> i32
+    sock_listen: fn (usize, i32) -> i32
+    sock_accept: fn (usize, *mut u8, *mut i32) -> usize
+    recv: fn (usize, *mut u8, u32, *mut u32, *mut u32, *mut u8, *mut u8) -> i32
+    send: fn (usize, *mut u8, u32, *mut u32, u32, *mut u8, *mut u8) -> i32
+    sock_error: fn () -> i32
+    wait_single: fn (*mut u8, u32) -> u32
+    overlapped_result: fn (*mut u8, *mut u8, *mut u32, i32) -> i32
+    cancel_io: fn (*mut u8, *mut u8) -> i32
+    sock_bind: fn (usize, *mut u8, i32) -> i32
+    sock_setopt: fn (usize, i32, i32, *mut u8, i32) -> i32
+}
+
+// ---------------------------------------------------------------------------
+// 5. 默认 handler
+// ---------------------------------------------------------------------------
+
+/// 默认完成 handler：什么也不做（未 `set_handler` 时完成项照样出队、计数，只是没有
+/// 业务回调）。复杂度 O(1)；分配：无。
+pub fn iocp_noop_handler(key: usize, bytes: u32, err: u32) -> void {
+    // 参数故意不用：完成项照样被 `dispatch` 计数，只是没有业务回调。
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// 6. 反应堆
+// ---------------------------------------------------------------------------
+
+/// IOCP 反应堆：一个完成端口句柄 + worker 并发度 + 派发计数 + 完成 handler。
+///
+/// 生命周期：`iocp_reactor_new(api, workers)` → `associate*` / `submit_*` / `post*`
+/// → `run`（或 `start_worker` 若干次）→ `stop` → `join_all` → `close`。
+/// （`close` 在还有未 join 的 worker 时会拒绝，见 [`Reactor.close`]。）
+pub class Reactor {
+    /// 完成端口句柄（`create_port` 返回；空 = 创建失败或已 close）。
+    port: *mut u8
+    /// 建端口时声明的并发 worker 上限（`NumberOfConcurrentThreads`）。
+    workers: u32
+    /// 运行标志：`stop` 置 0，`run` 循环据此退出。
+    running: AtomicI32
+    /// 已派发的完成项总数。
+    completions: AtomicI64
+    /// `post_queued` 成功次数。
+    posts: AtomicI64
+    /// accept 完成次数。
+    accepts: AtomicI64
+    /// recv 完成次数。
+    recvs: AtomicI64
+    /// send 完成次数。
+    sends: AtomicI64
+    /// 失败次数（建端口 / 关联 / 提交 / 出队错误）。
+    errors: AtomicI64
+    /// 完成 handler：`(完成键, 字节数, 错误码)`。
+    handler: fn (usize, u32, u32) -> void
+    /// 注入的 Win32 / WinSock 签名表。
+    api: WinApi
+    /// 已启动的 worker 线程**裸句柄值**（`0` = 槽位未用；`join_worker` 关完句柄后清空）。
+    ///
+    /// 句柄以 `usize` 存（与 [`Reactor.accept_socks`] 的槽位表对称）：HANDLE 是指针宽，
+    /// 只有出入 API 表的那一步才转回 `*mut u8`。
+    worker_handles: [16]usize
+    /// 仍在运行（尚未 join）的 worker 线程数。
+    worker_live: usize
+    /// accept 槽位：id → 已接受（client）socket，完成派发时套 `SO_UPDATE_ACCEPT_CONTEXT`。
+    accept_socks: [16]usize
+    /// accept 槽位：id → 监听（listen）socket，即 `setsockopt` 的选项值。
+    accept_listens: [16]usize
+    /// 成功套上 `SO_UPDATE_ACCEPT_CONTEXT` 的次数。
+    accept_contexts: AtomicI64
+    /// 最近一次封装调用（`poll_result` / `cancel` / 地址层）失败时的 Win32/WinSock
+    /// 错误码；0 = 无。
+    win_error: AtomicI32
+
+    /// 端口句柄非空即为「可用」（不区分「创建失败」与「已 close」）。
+    /// 复杂度 O(1)；分配：无；线程安全：是（只读）。
+    pub fn valid(self: &Reactor) -> bool {
+        return (self.port as usize) != 0;
+    }
+
+    /// 设置完成 handler（对之后出队的完成项生效）。
+    /// 复杂度 O(1)；分配：无；线程安全：否（需在 `run` 之前调用）。
+    pub fn set_handler(self: &mut Reactor, f: fn (usize, u32, u32) -> void) -> void {
+        self.handler = f;
+        return;
+    }
+
+    /// 当前是否仍在运行（`stop` 之后为 false）。
+    /// 复杂度 O(1)；分配：无；线程安全：是。
+    pub fn is_running(self: &Reactor) -> bool {
+        return self.running.load() != 0;
+    }
+
+    /// 初始化 Winsock 2.2（`WSAStartup`）；返回 0 表示成功。
+    /// 复杂度 O(1)；分配：512 字节临时缓冲（`WSADATA` 在 x64 上 408 字节）。
+    pub fn wsa_startup(self: &mut Reactor) -> i32 {
+        let raw = @alloc(512) catch| e | {
+            // 分配失败：Winsock 未初始化，按失败返回（错误细节由调用方日志处理）
+            return -1;
+        };
+        defer @free(raw, 512);
+        let f = self.api.wsa_start;
+        return f(WSA_VERSION, raw as *mut u8);
+    }
+
+    /// 清理 Winsock（与 [`Reactor.wsa_startup`] 配对）。
+    /// 复杂度 O(1)；分配：无。
+    pub fn wsa_cleanup(self: &mut Reactor) -> i32 {
+        let f = self.api.wsa_stop;
+        return f();
+    }
+
+    /// 把可复用句柄（socket / 文件 / 管道）关联到端口，登记完成键。
+    /// 复杂度 O(1)；分配：无。
+    pub fn associate(self: &mut Reactor, handle: *mut u8, key: usize) -> bool {
+        let f = self.api.create_port;
+        let port = f(handle, self.port, key, 0);
+        if ((port as usize) == 0) {
+            self.errors.add(1);
+            return false;
+        }
+        return true;
+    }
+
+    /// 同 [`Reactor.associate`]，入参是 SOCKET（UINT_PTR）。
+    /// 复杂度 O(1)；分配：无。
+    pub fn associate_socket(self: &mut Reactor, sock: usize, key: usize) -> bool {
+        return self.associate(sock as *mut u8, key);
+    }
+
+    /// 派发一个完成项：按完成键高位操作码分类 → 计数 → 回调 handler。
+    /// `OP_STOP` 额外把 `running` 置 0（干净关闭的握手点）。
+    ///
+    /// `OP_ACCEPT` 且 `err == 0` 时，若该槽位 id 被 [`Reactor.track_accept`] 登记过，
+    /// 会先对已接受的 socket 套 `SO_UPDATE_ACCEPT_CONTEXT`（见
+    /// [`Reactor.apply_accept_context`]）—— 也就是「accept 的完成处理路径」。
+    /// 复杂度 O(1)；分配：无；线程安全：是（计数为原子）。
+    pub fn dispatch(self: &mut Reactor, key: usize, bytes: u32, err: u32) -> void {
+        let op = iocp_key_op(key);
+        self.completions.add(1);
+        if (op == OP_STOP) {
+            self.running.store(0);
+        } else if (op == OP_ACCEPT) {
+            self.accepts.add(1);
+            if (err == 0) {
+                self.apply_tracked_accept(key);
+            }
+        } else if (op == OP_RECV) {
+            self.recvs.add(1);
+        } else if (op == OP_SEND) {
+            self.sends.add(1);
+        } else {
+            // OP_POST 与未知操作码：只计入 completions（回调仍然走 handler）
+        }
+        if (err != 0) {
+            self.errors.add(1);
+        }
+        self.handler(key, bytes, err);
+        return;
+    }
+
+    /// 出队并派发**一个**完成项（工作队列的唯一出队口）：
+    /// * `1`  = 取到一个完成项并已派发；
+    /// * `0`  = 超时（`WAIT_TIMEOUT`）；
+    /// * `-1` = 端口错误（`ERROR_ABANDONED_WAIT_0` 等，已计入 `errors`）。
+    ///
+    /// 复杂度 O(1)；分配：无；线程安全：是（多个 worker 可同时调用）。
+    pub fn poll_one(self: &mut Reactor, timeout_ms: u32) -> i32 {
+        var bytes: u32 = 0;
+        var key: usize = 0;
+        var ov: *mut u8 = iocp_null_handle();
+        let f = self.api.get_queued;
+        let ok = f(self.port, &mut bytes, &mut key, &mut ov, timeout_ms);
+        if (ok == 0) {
+            let err_f = self.api.last_error;
+            let err = err_f();
+            if ((ov as usize) == 0) {
+                if (err == WAIT_TIMEOUT) {
+                    return 0;
+                }
+                if (err == ERROR_ABANDONED_WAIT_0) {
+                    // 端口已被 close：worker 按「干净停止」退出，不算错误
+                    self.running.store(0);
+                    return -1;
+                }
+                self.errors.add(1);
+                return -1;
+            }
+            // 重叠操作失败但完成项仍有效（如 ERROR_OPERATION_ABORTED）：
+            // 此时 lpNumberOfBytesTransferred 未定义，把错误码作为 err 派发。
+            self.dispatch(key, 0, err);
+            return 1;
+        }
+        self.dispatch(key, bytes, 0);
+        return 1;
+    }
+
+    /// 取一次重叠操作的结果（`GetOverlappedResult` 封装）。
+    ///
+    /// * 返回值 `>= 0` = 本次传输字节数（`lpNumberOfBytesTransferred`）；
+    /// * 返回 `-1`  = 失败（已计入 `errors`，错误码用 [`Reactor.last_win_error`] 取回）。
+    ///
+    /// `wait` 为 true 时阻塞等待完成（内核等），false 时只做一次非阻塞查询
+    /// （未完成会得到 `ERROR_IO_INCOMPLETE`，同样按失败返回 -1）。
+    /// 复杂度 O(1)；分配：无；线程安全：是（每次调用独立）。
+    pub fn poll_result(self: &mut Reactor, handle: *mut u8, ov: *mut Overlapped, wait: bool) -> i32 {
+        var got: u32 = 0;
+        var wait_flag: i32 = 0;
+        if (wait) {
+            wait_flag = 1;
+        }
+        let f = self.api.overlapped_result;
+        let ok = f(handle, ov as *mut u8, &mut got, wait_flag);
+        if (ok == 0) {
+            let ef = self.api.last_error;
+            let err = ef();
+            self.win_error.store(err as i32);
+            self.errors.add(1);
+            return -1;
+        }
+        return got as i32;
+    }
+
+    /// 同 [`Reactor.poll_result`]，入参是 SOCKET（UINT_PTR）。
+    /// 复杂度 O(1)；分配：无。
+    pub fn poll_result_socket(self: &mut Reactor, sock: usize, ov: *mut Overlapped, wait: bool) -> i32 {
+        return self.poll_result(sock as *mut u8, ov, wait);
+    }
+
+    /// 取消一个重叠操作（`CancelIoEx` 封装）。
+    ///
+    /// 返回 true = 取消请求已提交（内核随后会以 `ERROR_OPERATION_ABORTED`(995) 把
+    /// 完成项投回端口）；false = 失败（已计入 `errors`）。
+    /// 「操作已经完成/不存在」（`ERROR_NOT_FOUND`(1168)）也按 false 返回，错误码留在
+    /// [`Reactor.last_win_error`] —— 这个区分交给调用方，本模块不静默当成成功。
+    /// 复杂度 O(1)；分配：无；线程安全：是。
+    pub fn cancel(self: &mut Reactor, handle: *mut u8, ov: *mut Overlapped) -> bool {
+        let f = self.api.cancel_io;
+        let ok = f(handle, ov as *mut u8);
+        if (ok == 0) {
+            let ef = self.api.last_error;
+            let err = ef();
+            self.win_error.store(err as i32);
+            self.errors.add(1);
+            return false;
+        }
+        return true;
+    }
+
+    /// 同 [`Reactor.cancel`]，入参是 SOCKET（UINT_PTR）。
+    /// 复杂度 O(1)；分配：无。
+    pub fn cancel_socket(self: &mut Reactor, sock: usize, ov: *mut Overlapped) -> bool {
+        return self.cancel(sock as *mut u8, ov);
+    }
+
+    /// 最近一次封装调用（`poll_result` / `cancel` / `join_worker` / 地址层）失败时的
+    /// Win32 / WinSock 错误码；`0` = 自上次清零以来没有失败。
+    /// 复杂度 O(1)；分配：无；线程安全：是。
+    pub fn last_win_error(self: &Reactor) -> u32 {
+        return self.win_error.load() as u32;
+    }
+
+    /// worker 主循环：反复 `poll_one` 直到 `stop`（或出队失败 / 达到 `max_completions`）。
+    ///
+    /// 每个线程各调一次即可实现真·多线程 IOCP worker；
+    /// `max_completions > 0` 只给测试用（取够 N 个就退出）。
+    /// 返回本线程派发的完成项数。
+    /// 复杂度 O(完成项数)；分配：无；线程安全：是（每个线程独立调用）。
+    pub fn run(self: &mut Reactor, timeout_ms: u32, max_completions: i64) -> i64 {
+        self.running.store(1);
+        var n: i64 = 0;
+        while (self.is_running()) {
+            let got = self.poll_one(timeout_ms);
+            if (got < 0) {
+                self.running.store(0);
+                break;
+            }
+            if (got == 1) {
+                n += 1;
+                if (max_completions > 0 and n >= max_completions) {
+                    self.running.store(0);
+                }
+            }
+        }
+        return n;
+    }
+
+    /// 投递一个人造完成项（跨线程回调 / 计算任务入口）。
+    /// 复杂度 O(1)；分配：无；线程安全：是。
+    pub fn post(self: &mut Reactor, key: usize, bytes: u32) -> bool {
+        let f = self.api.post_queued;
+        let rc = f(self.port, bytes, key, iocp_null_handle());
+        if (rc == 0) {
+            self.errors.add(1);
+            return false;
+        }
+        self.posts.add(1);
+        return true;
+    }
+
+    /// 投递一个「回调」完成项：完成键 = `OP_POST | tag`。
+    /// worker 出队后会用 `(key, 0, 0)` 调 handler；`tag` 用 [`iocp_key_id`] 取回。
+    /// 复杂度 O(1)；分配：无；线程安全：是。
+    pub fn post_callback(self: &mut Reactor, tag: usize) -> bool {
+        return self.post(iocp_key(OP_POST, tag), 0);
+    }
+
+    /// 干净关闭第一步：清运行标志，并按 worker 数投递 `OP_STOP`，
+    /// 使每个阻塞在 `GetQueuedCompletionStatus` 上的 worker 各取到一个后退出。
+    /// 复杂度 O(workers)；分配：无；线程安全：是。
+    pub fn stop(self: &mut Reactor) -> void {
+        self.running.store(0);
+        var i: u32 = 0;
+        while (i < self.workers) {
+            self.post(iocp_key(OP_STOP, i as usize), 0);
+            i += 1;
+        }
+        return;
+    }
+
+    /// 干净关闭第二步：关端口句柄。
+    ///
+    /// **拒绝**在还有未 join 的 worker 时关闭：`worker_live > 0` 时计入一次 `errors`
+    /// 并原样保留端口（返回后 [`Reactor.valid`] 仍为 true），调用方必须先
+    /// [`Reactor.join_all`]（或逐个 [`Reactor.join_worker`]）。
+    /// 这么做的理由：`close` 关掉端口会让仍在 `GetQueuedCompletionStatus` 上阻塞的
+    /// worker 拿到 `ERROR_ABANDONED_WAIT_0`，那是「泄漏 + 竞态」的经典形态，宁可拒绝。
+    /// 复杂度 O(1)；分配：无。
+    pub fn close(self: &mut Reactor) -> void {
+        if (self.worker_live > 0) {
+            // 还有 worker 没 join：拒绝关闭（端口保持有效，调用方 join 后再调一次）
+            self.errors.add(1);
+            return;
+        }
+        if ((self.port as usize) != 0) {
+            let f = self.api.close_handle;
+            let rc = f(self.port);
+            if (rc == 0) {
+                self.errors.add(1);
+            }
+            self.port = iocp_null_handle();
+        }
+        return;
+    }
+
+    /// 起一个 worker 线程（`CreateThread` + [`iocp_worker_entry`]），并把线程句柄
+    /// **留在句柄数组里**供 [`Reactor.join_worker`] / [`Reactor.join_all`] 等待。
+    ///
+    /// 返回 false 表示线程创建失败，或句柄数组已满（[`MAX_WORKERS`]）；两种情况下
+    /// 都计入一次 `errors`（数组满时不泄漏句柄：先 `CloseHandle` 再返回）。
+    /// 复杂度 O(MAX_WORKERS)；分配：无；线程安全：否（需在 `run` 之外调用）。
+    pub fn start_worker(self: &mut Reactor) -> bool {
+        if (self.worker_live >= MAX_WORKERS) {
+            self.errors.add(1);
+            return false;
+        }
+        var tid: u32 = 0;
+        let f = self.api.create_thread;
+        let arg = (self as *mut Reactor) as *mut u8;
+        let h = f(iocp_null_handle(), 0, iocp_worker_entry, arg, 0, &mut tid);
+        if ((h as usize) == 0) {
+            self.errors.add(1);
+            return false;
+        }
+        var i: usize = 0;
+        while (i < MAX_WORKERS) {
+            if (self.worker_handles[i] == 0) {
+                self.worker_handles[i] = h as usize;
+                self.worker_live += 1;
+                return true;
+            }
+            i += 1;
+        }
+        // 理论不可达（worker_live < MAX_WORKERS 已检查）：保守关句柄不泄漏线程，
+        // 并按「没存下 worker」计一次错（`CloseHandle` 自己失败再计一次）。
+        let cf = self.api.close_handle;
+        let rc = cf(h);
+        if (rc == 0) {
+            self.errors.add(1);
+        }
+        self.errors.add(1);
+        return false;
+    }
+
+    /// 等待并回收第 `index` 个 worker（`WaitForSingleObject` + `CloseHandle`）。
+    ///
+    /// `wait_ms` 用 [`INFINITE`] 表示一直等；超时（`WAIT_TIMEOUT`）时**不**关句柄、
+    /// 不腾槽位（线程还在跑），只计入一次 `errors` 并返回 false。
+    /// 返回 true 表示该槽位原本有一个 worker 并且已确认退出。
+    /// 复杂度 O(1)；分配：无；线程安全：否（需在 worker 退出路径之外调用）。
+    pub fn join_worker(self: &mut Reactor, index: usize, wait_ms: u32) -> bool {
+        if (index >= MAX_WORKERS) {
+            self.errors.add(1);
+            return false;
+        }
+        let h_raw = self.worker_handles[index];
+        if (h_raw == 0) {
+            // 空槽位：不是错误，只是没有可等的东西
+            return false;
+        }
+        let h = h_raw as *mut u8;
+        let wf = self.api.wait_single;
+        let rc = wf(h, wait_ms);
+        if (rc != WAIT_OBJECT_0) {
+            // 超时（258）或其他失败：线程可能还在跑，槽位与句柄都保留
+            self.win_error.store(rc as i32);
+            self.errors.add(1);
+            return false;
+        }
+        let cf = self.api.close_handle;
+        let crc = cf(h);
+        if (crc == 0) {
+            self.errors.add(1);
+        }
+        self.worker_handles[index] = 0;
+        self.worker_live -= 1;
+        return true;
+    }
+
+    /// 逐个回收全部 worker（[`Reactor.join_worker`] 的循环形式）。
+    /// 返回成功 join 的个数；有失败时 `errors` 已计数，调用方可继续重试。
+    /// 复杂度 O(MAX_WORKERS)；分配：无。
+    pub fn join_all(self: &mut Reactor, wait_ms: u32) -> i64 {
+        var joined: i64 = 0;
+        var i: usize = 0;
+        while (i < MAX_WORKERS) {
+            if (self.join_worker(i, wait_ms)) {
+                joined += 1;
+            }
+            i += 1;
+        }
+        return joined;
+    }
+
+    /// 仍在运行（未 join）的 worker 线程数。
+    /// 复杂度 O(1)；分配：无；线程安全：是（只读）。
+    pub fn live_workers(self: &Reactor) -> usize {
+        return self.worker_live;
+    }
+
+    /// 重叠接收（**单缓冲区**形式）：先把 socket 关联到端口，再提交 `WSARecv`。
+    ///
+    /// 返回：`0` = 同步完成（完成项仍会入队）；`1` = 已入队（`WSA_IO_PENDING`）；
+    /// `-1` = 提交失败（已计入 `errors`）。
+    ///
+    /// 多缓冲区（scatter/gather）用 [`Reactor.submit_recv_bufs`]；本方法只是
+    /// `count = 1` 的包装。注意 `wb` 是栈上的 `WSABUF`：内核在重叠操作完成前只读它，
+    /// 但调用方仍需保证自己那块**数据缓冲**活到完成项出队。
+    /// 复杂度 O(1)；分配：无。
+    pub fn submit_recv(self: &mut Reactor, sock: usize, buf: *mut u8, cap: u32, ov: *mut Overlapped,
+        id: usize) -> i32 {
+        var wb = iocp_wsabuf_new(cap, buf);
+        return self.submit_recv_bufs(sock, (&mut wb) as *mut WsaBuf, 1, ov, id);
+    }
+
+    /// 重叠接收（**scatter/gather**）：一次提交 `count` 个 `WSABUF`，
+    /// 内核按数组顺序填满（`WSARecv` 的 `lpBuffers`/`dwBufferCount`）。
+    ///
+    /// `bufs` 指向**连续**的 `count` 个 `WsaBuf`（`count * @sizeOf(WsaBuf)` 字节）；
+    /// 建数组用 [`iocp_wsabuf_set`]。`count == 0` 会被拒绝
+    /// （`WSARecv` 要求 `dwBufferCount >= 1`）。
+    /// 返回值同 [`Reactor.submit_recv`]。
+    /// 复杂度 O(1)；分配：无。
+    pub fn submit_recv_bufs(self: &mut Reactor, sock: usize, bufs: *mut WsaBuf, count: u32, ov:
+        *mut Overlapped, id: usize) -> i32 {
+        if (count == 0) {
+            // WSARecv 要求 dwBufferCount >= 1（0 会被内核以 WSAEINVAL 拒绝）
+            self.errors.add(1);
+            return -1;
+        }
+        if (not self.associate_socket(sock, iocp_key(OP_RECV, id))) {
+            return -1;
+        }
+        var got: u32 = 0;
+        var flags: u32 = 0;
+        let f = self.api.recv;
+        let rc = f(sock, bufs as *mut u8, count, &mut got, &mut flags, ov as *mut u8,
+            iocp_null_handle());
+        if (rc == 0) {
+            return 0;
+        }
+        let ef = self.api.sock_error;
+        let err = ef();
+        if ((err as u32) == WSA_IO_PENDING) {
+            return 1;
+        }
+        self.win_error.store(err);
+        self.errors.add(1);
+        return -1;
+    }
+
+    /// 重叠发送（**单缓冲区**形式）：与 [`Reactor.submit_recv`] 对称（`WSASend`）。
+    /// 多缓冲区用 [`Reactor.submit_send_bufs`]。
+    /// 复杂度 O(1)；分配：无。
+    pub fn submit_send(self: &mut Reactor, sock: usize, buf: *mut u8, len: u32, ov: *mut Overlapped,
+        id: usize) -> i32 {
+        var wb = iocp_wsabuf_new(len, buf);
+        return self.submit_send_bufs(sock, (&mut wb) as *mut WsaBuf, 1, ov, id);
+    }
+
+    /// 重叠发送（**scatter/gather**）：`WSASend` 的 `lpBuffers`/`dwBufferCount`。
+    /// 返回 `0` = 同步完成；`1` = `WSA_IO_PENDING`；`-1` = 失败。
+    /// 复杂度 O(1)；分配：无。
+    pub fn submit_send_bufs(self: &mut Reactor, sock: usize, bufs: *mut WsaBuf, count: u32, ov:
+        *mut Overlapped, id: usize) -> i32 {
+        if (count == 0) {
+            self.errors.add(1);
+            return -1;
+        }
+        if (not self.associate_socket(sock, iocp_key(OP_SEND, id))) {
+            return -1;
+        }
+        var sent: u32 = 0;
+        let f = self.api.send;
+        let rc = f(sock, bufs as *mut u8, count, &mut sent, 0, ov as *mut u8, iocp_null_handle());
+        if (rc == 0) {
+            return 0;
+        }
+        let ef = self.api.sock_error;
+        let err = ef();
+        if ((err as u32) == WSA_IO_PENDING) {
+            return 1;
+        }
+        self.win_error.store(err);
+        self.errors.add(1);
+        return -1;
+    }
+
+    /// 解析 `mswsock!AcceptEx` 的**裸地址**（FARPROC）：非 0 = 可用，0 = 不可用。
+    ///
+    /// 为什么返回 `*mut u8` 而不是函数指针类型：codegen 目前不能为「返回函数指针」
+    /// 生成合法 C（`z check` 过、`zig cc` 报 `expected identifier or '('`，已实测），
+    /// 因此这里返回整数地址，调用方用 `raw as fn (...) -> i32` 转成 RFC-0011 函数指针。
+    ///
+    /// 复杂度 O(1)；分配：无。
+    pub fn accept_ex_raw(self: &mut Reactor) -> *mut u8 {
+        // 两个字面量经 iocp_cstr 变成 NUL 结尾的 `LPCSTR`（见该函数的文档：
+        // 直接把 `str` 传给 Win32 入口会让对方收到结构体地址）。
+        let dll = iocp_cstr("mswsock.dll");
+        let gm = self.api.get_module;
+        var mod = gm(dll);
+        if ((mod as usize) == 0) {
+            let ll = self.api.load_library;
+            mod = ll(dll);
+        }
+        if ((mod as usize) == 0) {
+            return iocp_null_handle();
+        }
+        let name = iocp_cstr("AcceptEx");
+        let gp = self.api.get_proc;
+        let p = gp(mod, name);
+        if ((p as usize) == 0) {
+            return iocp_null_handle();
+        }
+        return p;
+    }
+
+    /// `mswsock!AcceptEx` 是否可用。
+    /// 复杂度 O(1)；分配：无。
+    pub fn accept_ex_available(self: &mut Reactor) -> bool {
+        let raw = self.accept_ex_raw();
+        return (raw as usize) != 0;
+    }
+
+    /// 对「刚接受的 socket」套 `SO_UPDATE_ACCEPT_CONTEXT`（选项值 = 监听 socket）。
+    ///
+    /// `AcceptEx` 接受出来的 socket 是与监听 socket 绑定上下文的，不套这一步的话
+    /// `getsockname` / `getpeername` 会失败，部分场景下重叠收发也不正常 —— 这是
+    /// 「接受的 socket 真的可用」的必要收尾动作。
+    ///
+    /// 返回 true = 已生效（`accept_contexts` 加一）；false = `setsockopt` 失败
+    /// （错误码留在 [`Reactor.last_win_error`]，已计入 `errors`）。
+    /// 复杂度 O(1)；分配：无（只把 `listen_sock` 的副本传给内核）。
+    pub fn apply_accept_context(self: &mut Reactor, accept_sock: usize, listen_sock: usize) -> bool {
+        var listen_copy = listen_sock;
+        let vp = ((&mut listen_copy) as *mut usize) as *mut u8;
+        let f = self.api.sock_setopt;
+        let rc = f(accept_sock, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, vp, SOCKET_VALUE_LEN as
+            i32);
+        if (rc != 0) {
+            let ef = self.api.sock_error;
+            let err = ef();
+            self.win_error.store(err);
+            self.errors.add(1);
+            return false;
+        }
+        self.accept_contexts.add(1);
+        return true;
+    }
+
+    /// 登记 accept 槽位：`id → (已接受 socket, 监听 socket)`。
+    ///
+    /// 登记之后，该 `id` 的 `OP_ACCEPT` 完成项出队（[`Reactor.dispatch`]）且
+    /// `err == 0` 时会**自动**套 `SO_UPDATE_ACCEPT_CONTEXT`（一次性，用完即清）。
+    /// `AcceptEx` 路径必须先登记（提交时那个 socket 还是空的）；阻塞 `accept`
+    /// 回退路径则在 [`Reactor.submit_accept_blocking`] 里当场套。
+    ///
+    /// `id >= MAX_ACCEPT_SLOTS` 时计入一次 `errors` 并返回 false。
+    /// 复杂度 O(1)；分配：无。
+    pub fn track_accept(self: &mut Reactor, id: usize, client_sock: usize, listen_sock: usize) -> bool {
+        if (id >= MAX_ACCEPT_SLOTS) {
+            self.errors.add(1);
+            return false;
+        }
+        self.accept_socks[id] = client_sock;
+        self.accept_listens[id] = listen_sock;
+        return true;
+    }
+
+    /// 完成派发路径上的「套 accept 上下文」步骤：按槽位 id 取出登记过的两个 socket，
+    /// 清空槽位后调 [`Reactor.apply_accept_context`]。未登记 / id 越界时什么都不做。
+    /// 复杂度 O(1)；分配：无。
+    fn apply_tracked_accept(self: &mut Reactor, key: usize) -> void {
+        let id = iocp_key_id(key);
+        if (id >= MAX_ACCEPT_SLOTS) {
+            return;
+        }
+        let client = self.accept_socks[id];
+        if (client == 0) {
+            // 未登记（例如阻塞回退路径已在提交侧套过）
+            return;
+        }
+        let listen_sock = self.accept_listens[id];
+        self.accept_socks[id] = 0;
+        self.accept_listens[id] = 0;
+        self.apply_accept_context(client, listen_sock);
+        return;
+    }
+
+    /// 成功套上 `SO_UPDATE_ACCEPT_CONTEXT` 的次数。
+    /// 复杂度 O(1)；分配：无；线程安全：是。
+    pub fn total_accept_contexts(self: &Reactor) -> i64 {
+        return self.accept_contexts.load();
+    }
+
+    /// `AcceptEx` 路径（**运行时动态绑定**）：把 `client_sock`（先 `socket()` 建好、
+    /// 未 connect）关联到端口后提交接受请求。
+    ///
+    /// 返回：`1` = 已入队（`ERROR_IO_PENDING`，最常见）；`0` = 同步完成；
+    /// `-1` = 失败或 `mswsock!AcceptEx` 解析不到（此时应退到
+    /// [`Reactor.submit_accept_blocking`]）。
+    ///
+    /// `buf`/`buf_len` 是 AcceptEx 要求的本地+远端地址缓冲区
+    /// （≥ [`ACCEPT_ADDR_BUF_MIN`] 字节 = 66）。两个地址长度实参固定为
+    /// [`ACCEPT_ADDR_LEN`]（32），与 66 字节的最小缓冲自洽（见该常量注释：
+    /// 曾经在这里硬写 64/64，那样内核会往 66 字节缓冲里写 128 字节）。
+    /// 复杂度 O(1)；分配：无（DLL 解析由系统缓存）。
+    pub fn submit_accept(self: &mut Reactor, listen_sock: usize, client_sock: usize, buf: *mut u8,
+        buf_len: u32, ov: *mut Overlapped, id: usize) -> i32 {
+        if (not self.associate_socket(client_sock, iocp_key(OP_ACCEPT, id))) {
+            return -1;
+        }
+        if (buf_len < ACCEPT_ADDR_BUF_MIN) {
+            // AcceptEx 要求 ≥ 66 字节的地址缓冲（本地+远端各 ACCEPT_ADDR_LEN，再加 2 字节余量）
+            self.errors.add(1);
+            return -1;
+        }
+        let raw = self.accept_ex_raw();
+        if ((raw as usize) == 0) {
+            self.errors.add(1);
+            return -1;
+        }
+        let f = raw as fn (usize, usize, *mut u8, u32, u32, u32, *mut u32, *mut u8) -> i32;
+        var got: u32 = 0;
+        let rc = f(listen_sock, client_sock, buf, buf_len, ACCEPT_ADDR_LEN, ACCEPT_ADDR_LEN, &mut got,
+            ov as *mut u8);
+        if (rc != 0) {
+            // 同步完成：完成项照样会入队，上下文同样在派发路径上套
+            self.track_accept(id, client_sock, listen_sock);
+            return 0;
+        }
+        let ef = self.api.last_error;
+        let err = ef();
+        if (err == ERROR_IO_PENDING) {
+            self.track_accept(id, client_sock, listen_sock);
+            return 1;
+        }
+        self.win_error.store(err as i32);
+        self.errors.add(1);
+        return -1;
+    }
+
+    /// `AcceptEx` 的**单线程回退**：阻塞 `accept()` 拿一个连接，套
+    /// `SO_UPDATE_ACCEPT_CONTEXT`，关联到端口，再用 `PostQueuedCompletionStatus`
+    /// 把它变成 `OP_ACCEPT` 完成项。
+    ///
+    /// 「阻塞」意味着它必须在专用线程（或主循环空闲时刻）调用；这就是模块头所说
+    /// 「文档化的单线程回退」—— 真反应堆仍照常承载后续 `WSARecv`/`WSASend` 完成项。
+    ///
+    /// 与 `AcceptEx` 路径的差别：`accept()` 返回时 socket 已经可用，所以上下文**当场**
+    /// 套（失败只是计入 `errors`，不阻断接受本身，见 [`Reactor.apply_accept_context`]）。
+    ///
+    /// 返回接受的 socket；失败返回 [`iocp_invalid_socket`]。
+    /// 复杂度 O(1)（阻塞）；分配：无。
+    pub fn submit_accept_blocking(self: &mut Reactor, listen_sock: usize, id: usize) -> usize {
+        let af = self.api.sock_accept;
+        let c = af(listen_sock, iocp_null_handle(), (0 as usize) as *mut i32);
+        if (c == iocp_invalid_socket()) {
+            let ef = self.api.sock_error;
+            let err = ef();
+            self.win_error.store(err);
+            self.errors.add(1);
+            return iocp_invalid_socket();
+        }
+        self.apply_accept_context(c, listen_sock);
+        let key = iocp_key(OP_ACCEPT, id);
+        if (not self.associate_socket(c, key)) {
+            let cf = self.api.sock_close;
+            let rc = cf(c);
+            if (rc != 0) {
+                self.errors.add(1);
+            }
+            return iocp_invalid_socket();
+        }
+        // 桥接：接受事件本身作为完成项投递回队列，与 AcceptEx 的完成项同构。
+        if (not self.post(key, 0)) {
+            let cf = self.api.sock_close;
+            let rc = cf(c);
+            if (rc != 0) {
+                self.errors.add(1);
+            }
+            return iocp_invalid_socket();
+        }
+        return c;
+    }
+
+    /// 建一个 TCP socket（`socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)`）。
+    /// 失败返回 [`iocp_invalid_socket`]。
+    /// 复杂度 O(1)；分配：无。
+    pub fn new_tcp_socket(self: &mut Reactor) -> usize {
+        let f = self.api.sock_new;
+        let s = f(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == iocp_invalid_socket()) {
+            self.errors.add(1);
+        }
+        return s;
+    }
+
+    /// 把 socket 置为监听态（`listen`，不带地址准备；带 `bind` 的完整版本见
+    /// [`Reactor.bind_listen`]）。
+    /// 返回 false 表示失败。
+    /// 复杂度 O(1)；分配：无。
+    pub fn listen(self: &mut Reactor, sock: usize, backlog: i32) -> bool {
+        let f = self.api.sock_listen;
+        let rc = f(sock, backlog);
+        if (rc != 0) {
+            let ef = self.api.sock_error;
+            self.win_error.store(ef());
+            self.errors.add(1);
+            return false;
+        }
+        return true;
+    }
+
+    /// 地址层：`bind` + `listen` 一次做完（`iocp_bind_listen` 的成员方法形式）。
+    ///
+    /// `addr_be` 是**网络序**的 IPv4 地址（[`iocp_ipv4`] / [`INADDR_ANY`]），
+    /// `port` 是主机序端口（内部 `htons`），`backlog` 是 `listen` 的排队上限。
+    /// `sockaddr_in` 在栈上构造（16 字节，见 [`SockAddrIn`]），生命周期只覆盖两次系统
+    /// 调用。
+    ///
+    /// 返回 true = 已进入监听态；false = `bind` 或 `listen` 失败
+    /// （错误码在 [`Reactor.last_win_error`]，已计入 `errors`）。
+    /// 复杂度 O(1)；分配：无。
+    pub fn bind_listen(self: &mut Reactor, sock: usize, addr_be: u32, port: u16, backlog: i32) -> bool {
+        var sa = iocp_sockaddr_in(addr_be, port);
+        let sap = ((&mut sa) as *mut SockAddrIn) as *mut u8;
+        let bf = self.api.sock_bind;
+        let brc = bf(sock, sap, SOCKADDR_IN_LEN as i32);
+        if (brc != 0) {
+            let ef = self.api.sock_error;
+            self.win_error.store(ef());
+            self.errors.add(1);
+            return false;
+        }
+        let lf = self.api.sock_listen;
+        let lrc = lf(sock, backlog);
+        if (lrc != 0) {
+            let ef = self.api.sock_error;
+            self.win_error.store(ef());
+            self.errors.add(1);
+            return false;
+        }
+        return true;
+    }
+
+    /// 关闭 socket（`closesocket`）。
+    /// 复杂度 O(1)；分配：无。
+    pub fn close_socket(self: &mut Reactor, sock: usize) -> bool {
+        let f = self.api.sock_close;
+        let rc = f(sock);
+        return rc == 0;
+    }
+
+    /// 已派发完成项总数。
+    /// 复杂度 O(1)；分配：无；线程安全：是。
+    pub fn total_completions(self: &Reactor) -> i64 {
+        return self.completions.load();
+    }
+
+    /// 失败次数。
+    /// 复杂度 O(1)；分配：无；线程安全：是。
+    pub fn total_errors(self: &Reactor) -> i64 {
+        return self.errors.load();
+    }
+
+    /// `post_queued` 成功次数。
+    /// 复杂度 O(1)；分配：无；线程安全：是。
+    pub fn total_posts(self: &Reactor) -> i64 {
+        return self.posts.load();
+    }
+
+    /// accept 完成次数。
+    /// 复杂度 O(1)；分配：无；线程安全：是。
+    pub fn total_accepts(self: &Reactor) -> i64 {
+        return self.accepts.load();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. 构造 + worker 入口
+// ---------------------------------------------------------------------------
+
+/// 建立一个完成端口（`workers` = `NumberOfConcurrentThreads`，0 = 默认 = CPU 数）。
+///
+/// `api` 是平台注入的 Win32/WinSock 签名表；失败时 `port` 为空，
+/// [`Reactor.valid`] 返回 false。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_reactor_new(api: WinApi, workers: u32) -> Reactor {
+    let f = api.create_port;
+    let h = f(iocp_invalid_handle(), iocp_null_handle(), 0, workers);
+    return Reactor {
+        port: h,
+        workers: workers,
+        running: new_atomic_i32(0),
+        completions: new_atomic_i64(0),
+        posts: new_atomic_i64(0),
+        accepts: new_atomic_i64(0),
+        recvs: new_atomic_i64(0),
+        sends: new_atomic_i64(0),
+        errors: new_atomic_i64(0),
+        handler: iocp_noop_handler,
+        api: api,
+        worker_handles: [16]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        worker_live: 0,
+        accept_socks: [16]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        accept_listens: [16]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        accept_contexts: new_atomic_i64(0),
+        win_error: new_atomic_i32(0),
+    };
+}
+
+/// 地址层的自由函数形式：
+/// `iocp_bind_listen((&mut r) as *mut Reactor, sock, iocp_ipv4(127, 0, 0, 1), 8080, 64)`。
+///
+/// 与 [`Reactor.bind_listen`] 等价（成员方法在跨模块处必须显式给 receiver，
+/// 因此保留这个与外层约定同名的入口）。`addr_be` 用 [`iocp_ipv4`] / [`INADDR_ANY`]。
+/// 接收 `*mut Reactor` 而不是 `&mut Reactor`：Z 当前无法对 `&mut X` 形参调用
+/// `self: &mut X` 的方法（`z check` 报 E0303「cannot call method on an immutable value」，
+/// 已实测），与 [`iocp_worker_entry`] 用 `*mut` 的做法一致。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_bind_listen(r: *mut Reactor, sock: usize, addr_be: u32, port: u16, backlog: i32) -> bool {
+    return (*r).bind_listen(sock, addr_be, port, backlog);
+}
+
+/// worker 线程入口（`LPTHREAD_START_ROUTINE`：`arg` 是 `*mut Reactor`）。
+/// 复杂度 O(完成项数)；分配：无。
+pub fn iocp_worker_entry(arg: *mut u8) -> u32 {
+    let r = arg as *mut Reactor;
+    let n = (*r).run(INFINITE, 0);
+    return n as u32;
+}
+
+// ---------------------------------------------------------------------------
+// 8. 主机自测（`z test std`；Z 写的 stub API 表，**不碰任何 Windows 符号**）
+// ---------------------------------------------------------------------------
+
+// Stub API 表：全部返回「成功/零」，只用于在 Linux 上验证纯 Z 逻辑。
+// 真 Windows 行为从未被这些测试覆盖（见模块头「平台边界」）。
+// 注：参数故意不使用 —— Z 允许未使用的 fn 参数，且这样不会有整数溢出风险。
+fn stub_create_port(handle: *mut u8, existing: *mut u8, key: usize, threads: u32) -> *mut u8 {
+    // 假端口句柄：非零即可（不参与任何系统调用）
+    return (0x1000 as usize) as *mut u8;
+}
+
+fn stub_get_queued(port: *mut u8, bytes: *mut u32, key: *mut usize, ov: *mut *mut u8, timeout_ms
+    : u32) -> i32 {
+    // 永远「失败 + 空 OVERLAPPED」：主机测试里 `poll_one` 会读到 `last_error`=WAIT_TIMEOUT
+    return 0;
+}
+
+fn stub_post_queued(port: *mut u8, bytes: u32, key: usize, ov: *mut u8) -> i32 {
+    return 1;
+}
+
+fn stub_close_handle(h: *mut u8) -> i32 {
+    return 1;
+}
+
+fn stub_last_error() -> u32 {
+    return WAIT_TIMEOUT;
+}
+
+fn stub_get_module(name: *mut u8) -> *mut u8 {
+    return iocp_null_handle();
+}
+
+fn stub_load_library(name: *mut u8) -> *mut u8 {
+    return iocp_null_handle();
+}
+
+fn stub_get_proc(mod: *mut u8, name: *mut u8) -> *mut u8 {
+    return iocp_null_handle();
+}
+
+fn stub_create_thread(attrs: *mut u8, stack: usize, start: fn (*mut u8) -> u32, arg: *mut u8,
+    flags: u32, id: *mut u32) -> *mut u8 {
+    return (0x2000 as usize) as *mut u8;
+}
+
+fn stub_wsa_start(version: u16, data: *mut u8) -> i32 {
+    return 0;
+}
+
+fn stub_wsa_stop() -> i32 {
+    return 0;
+}
+
+fn stub_sock_new(af: i32, kind: i32, proto: i32) -> usize {
+    return 0x3000;
+}
+
+fn stub_sock_close(s: usize) -> i32 {
+    return 0;
+}
+
+fn stub_sock_listen(s: usize, backlog: i32) -> i32 {
+    return 0;
+}
+
+fn stub_sock_accept(s: usize, addr: *mut u8, len: *mut i32) -> usize {
+    return 0x4000;
+}
+
+fn stub_recv(s: usize, bufs: *mut u8, count: u32, got: *mut u32, flags: *mut u32, ov: *mut u8,
+    routine: *mut u8) -> i32 {
+    return 0;
+}
+
+fn stub_send(s: usize, bufs: *mut u8, count: u32, sent: *mut u32, flags: u32, ov: *mut u8,
+    routine: *mut u8) -> i32 {
+    return 0;
+}
+
+fn stub_sock_error() -> i32 {
+    return 0;
+}
+
+fn stub_wait_single(h: *mut u8, ms: u32) -> u32 {
+    // 假线程总是「立刻已信号」：主机测试用验证 join 的正常路径
+    return WAIT_OBJECT_0;
+}
+
+/// 假装等待超时的 `WaitForSingleObject`（只给 `join_worker` 的失败路径用）。
+fn stub_wait_timeout(h: *mut u8, ms: u32) -> u32 {
+    return WAIT_TIMEOUT;
+}
+
+fn stub_overlapped_result(h: *mut u8, ov: *mut u8, got: *mut u32, wait_flag: i32) -> i32 {
+    // 假字节数：只验证 `poll_result` 把 lpNumberOfBytesTransferred 原样透传
+    (*got) = 13;
+    return 1;
+}
+
+fn stub_overlapped_result_fail(h: *mut u8, ov: *mut u8, got: *mut u32, wait_flag: i32) -> i32 {
+    return 0;
+}
+
+fn stub_cancel_io(h: *mut u8, ov: *mut u8) -> i32 {
+    return 1;
+}
+
+fn stub_cancel_io_fail(h: *mut u8, ov: *mut u8) -> i32 {
+    return 0;
+}
+
+fn stub_sock_bind(s: usize, addr: *mut u8, len: i32) -> i32 {
+    return 0;
+}
+
+fn stub_sock_bind_fail(s: usize, addr: *mut u8, len: i32) -> i32 {
+    return -1;
+}
+
+fn stub_sock_setopt(s: usize, level: i32, opt: i32, val: *mut u8, len: i32) -> i32 {
+    return 0;
+}
+
+fn stub_sock_setopt_fail(s: usize, level: i32, opt: i32, val: *mut u8, len: i32) -> i32 {
+    return -1;
+}
+
+/// **全 stub 的 API 表**：每个字段都指向一个"永远成功/返回零"的 Z 函数。
+///
+/// 两种用途：
+/// 1. 主机自测（`z test std`，Linux）——反应堆逻辑照跑，但不碰任何 Windows 符号；
+/// 2. 交叉编译夹具的**起点**：夹具拿到这张表后把 23 个字段逐个改写成真的
+///    `extern fn`（`api.create_port = CreateIoCompletionPort; ...`），
+///    因为 Z 不支持跨模块的 `Type { ... }` 字面量构造。
+/// 复杂度 O(1)；分配：无。
+pub fn iocp_winapi_stub() -> WinApi {
+    return WinApi {
+        create_port: stub_create_port,
+        get_queued: stub_get_queued,
+        post_queued: stub_post_queued,
+        close_handle: stub_close_handle,
+        last_error: stub_last_error,
+        get_module: stub_get_module,
+        load_library: stub_load_library,
+        get_proc: stub_get_proc,
+        create_thread: stub_create_thread,
+        wsa_start: stub_wsa_start,
+        wsa_stop: stub_wsa_stop,
+        sock_new: stub_sock_new,
+        sock_close: stub_sock_close,
+        sock_listen: stub_sock_listen,
+        sock_accept: stub_sock_accept,
+        recv: stub_recv,
+        send: stub_send,
+        sock_error: stub_sock_error,
+        wait_single: stub_wait_single,
+        overlapped_result: stub_overlapped_result,
+        cancel_io: stub_cancel_io,
+        sock_bind: stub_sock_bind,
+        sock_setopt: stub_sock_setopt,
+    };
+}
+
+/// 完成键编解码回环：`op`/`id` 能原样取回。
+#[test]
+fn test_key_roundtrip() -> !void {
+    let k = iocp_key(OP_RECV, 42);
+    if (iocp_key_op(k) != OP_RECV) {
+        return error.key_op_mismatch;
+    }
+    if (iocp_key_id(k) != 42) {
+        return error.key_id_mismatch;
+    }
+    let post_key = iocp_key(OP_POST, 0x00FFFFFFFFFFFFF0);
+    if (iocp_key_id(post_key) != 0x00FFFFFFFFFFFFF0) {
+        return error.key_id_mask_broken;
+    }
+    return;
+}
+
+/// 每个操作码编码后仍能区分（高 8 位互不干扰）。
+#[test]
+fn test_key_ops_distinct() -> !void {
+    let ops = [5]usize{ OP_POST, OP_ACCEPT, OP_RECV, OP_SEND, OP_STOP };
+    var i: usize = 0;
+    while (i < 5) {
+        var j: usize = 0;
+        while (j < 5) {
+            if (i != j) {
+                let a = iocp_key(ops[i], 7);
+                let b = iocp_key(ops[j], 7);
+                if (a == b) {
+                    return error.key_collision;
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return;
+}
+
+/// `dispatch` 分类计数 + `OP_STOP` 关闭语义。
+#[test]
+fn test_dispatch_counts() -> !void {
+    var r = iocp_reactor_new(iocp_winapi_stub(), 2);
+    if (not r.valid()) {
+        return error.mock_reactor_invalid;
+    }
+    r.running.store(1);
+    r.dispatch(iocp_key(OP_RECV, 1), 10, 0);
+    r.dispatch(iocp_key(OP_SEND, 2), 4, 0);
+    r.dispatch(iocp_key(OP_ACCEPT, 3), 0, 0);
+    r.dispatch(iocp_key(OP_POST, 4), 0, 0);
+    if (r.total_completions() != 4) {
+        return error.completions_mismatch;
+    }
+    if (r.accepts.load() != 1) {
+        return error.accepts_mismatch;
+    }
+    if (r.recvs.load() != 1) {
+        return error.recvs_mismatch;
+    }
+    if (r.sends.load() != 1) {
+        return error.sends_mismatch;
+    }
+    if (not r.is_running()) {
+        return error.should_still_run;
+    }
+    // OP_STOP：既计数又把 running 清 0
+    r.dispatch(iocp_key(OP_STOP, 0), 0, 0);
+    if (r.is_running()) {
+        return error.stop_did_not_clear_running;
+    }
+    if (r.total_completions() != 5) {
+        return error.stop_not_counted;
+    }
+    r.close();
+    if (r.valid()) {
+        return error.close_did_not_release_port;
+    }
+    return;
+}
+
+/// 错误码非零时计入 `errors`（重叠操作 abort 的路径）。
+#[test]
+fn test_dispatch_error_counting() -> !void {
+    var r = iocp_reactor_new(iocp_winapi_stub(), 1);
+    if (not r.valid()) {
+        return error.mock_reactor_invalid;
+    }
+    r.dispatch(iocp_key(OP_RECV, 9), 0, 1234);
+    if (r.total_errors() != 1) {
+        return error.errors_mismatch;
+    }
+    return;
+}
+
+/// `poll_one` 在假端口上得到「超时」而不是错误（0 而非 -1）。
+#[test]
+fn test_poll_one_timeout() -> !void {
+    var r = iocp_reactor_new(iocp_winapi_stub(), 1);
+    if (not r.valid()) {
+        return error.mock_reactor_invalid;
+    }
+    let got = r.poll_one(10);
+    if (got != 0) {
+        return error.poll_timeout_mismatch;
+    }
+    if (r.total_errors() != 0) {
+        return error.timeout_counted_as_error;
+    }
+    return;
+}
+
+/// `post` / `post_callback` 走假端口成功，计数与键一起验证。
+#[test]
+fn test_post_callback() -> !void {
+    var r = iocp_reactor_new(iocp_winapi_stub(), 1);
+    if (not r.valid()) {
+        return error.mock_reactor_invalid;
+    }
+    if (not r.post_callback(7)) {
+        return error.post_failed;
+    }
+    if (r.total_posts() != 1) {
+        return error.posts_mismatch;
+    }
+    let key = iocp_key(OP_POST, 7);
+    if (iocp_key_op(key) != OP_POST) {
+        return error.post_key_op_mismatch;
+    }
+    if (iocp_key_id(key) != 7) {
+        return error.post_key_id_mismatch;
+    }
+    return;
+}
+
+/// `stop` 按 worker 数投递 `OP_STOP`，并清掉运行标志。
+#[test]
+fn test_stop_posts_per_worker() -> !void {
+    var r = iocp_reactor_new(iocp_winapi_stub(), 3);
+    if (not r.valid()) {
+        return error.mock_reactor_invalid;
+    }
+    r.running.store(1);
+    r.stop();
+    if (r.is_running()) {
+        return error.stop_did_not_clear_running;
+    }
+    if (r.total_posts() != 3) {
+        return error.stop_post_count_mismatch;
+    }
+    return;
+}
+
+/// `OVERLAPPED` 的宽度即 x64 期望值的 32 字节（Win32 头文件 8+8+4+4+8）。
+#[test]
+fn test_overlapped_layout() -> !void {
+    if (@sizeOf(Overlapped) != 32) {
+        return error.overlapped_size_mismatch;
+    }
+    var ov = iocp_overlapped_new();
+    iocp_overlapped_set_progress(&mut ov, 777);
+    if (iocp_overlapped_progress(&ov) != 777) {
+        return error.overlapped_progress_mismatch;
+    }
+    return;
+}
+
+/// `iocp_cstr` 的 ABI 判据：返回的是**一个字**的 `char*`（不是两字 `str`），
+/// 且指向的字面量自带结尾 `0` —— 这正是 `LPCSTR` 需要的形状。
+#[test]
+fn test_cstr_abi_pointer() -> !void {
+    if (@sizeOf(*mut u8) != 8 or @sizeOf(str) != 16) {
+        return error.cstr_width_mismatch;
+    }
+    let p = iocp_cstr("mswsock.dll");
+    if ((p as usize) == 0) {
+        return error.cstr_null;
+    }
+    // 12 字节字面量："mswsock.dll" 长 11，第 12 个字节是结尾 0。
+    if ((*p) != 0x6D) {
+        return error.cstr_first_byte_mismatch;
+    }
+    let last = unsafe {
+        *(p + 10)
+    };
+    if (last != 0x6C) {
+        return error.cstr_last_byte_mismatch;
+    }
+    let term = unsafe {
+        *(p + 11)
+    };
+    if (term != 0) {
+        return error.cstr_not_nul_terminated;
+    }
+    return;
+}
+
+/// 假 API 表能撑起一次完整的「建端口 → post → stop → close」。
+#[test]
+fn test_mock_lifecycle() -> !void {
+    // Z 的数组长度只能用字面量（模块级 const 不能当数组长度，E0201，已实测），
+    // 所以 `worker_handles` / `accept_socks` / `accept_listens` 是 `[16]` 字面量，
+    // 而越界检查用 MAX_WORKERS / MAX_ACCEPT_SLOTS。两者必须相等，这里钉住：
+    // 改了常量却忘了改数组字面量，就会在 start_worker / track_accept 里越界写。
+    if (MAX_WORKERS != 16 or MAX_ACCEPT_SLOTS != 16) {
+        return error.slot_capacity_drift;
+    }
+    let api = iocp_winapi_stub();
+    var r = iocp_reactor_new(api, 2);
+    if (not r.valid()) {
+        return error.mock_reactor_invalid;
+    }
+    if (r.wsa_startup() != 0) {
+        return error.stub_wsa_startup_failed;
+    }
+    let wsa_rc = r.wsa_cleanup();
+    if (wsa_rc != 0) {
+        return error.mock_wsa_cleanup_failed;
+    }
+    if (r.accept_ex_available()) {
+        return error.mock_accept_ex_should_be_unavailable;
+    }
+    let before = r.total_completions();
+    r.dispatch(iocp_key(OP_POST, 0), 0, 0);
+    if (r.total_completions() != before + 1) {
+        return error.lifecycle_completions_mismatch;
+    }
+    r.stop();
+    r.close();
+    if (r.valid()) {
+        return error.close_did_not_release_port;
+    }
+    return;
+}
+
+/// worker 句柄数组 + `join_all` + `close` 的拒绝语义。
+#[test]
+fn test_worker_join_and_close_refusal() -> !void {
+    var r = iocp_reactor_new(iocp_winapi_stub(), 2);
+    if (not r.valid()) {
+        return error.mock_reactor_invalid;
+    }
+    if (not r.start_worker()) {
+        return error.worker_start_failed;
+    }
+    if (not r.start_worker()) {
+        return error.worker_start_failed;
+    }
+    if (r.live_workers() != 2) {
+        return error.worker_live_mismatch;
+    }
+    // 还有 worker 没 join：close 必须拒绝（端口保持有效，errors 加一）
+    let before_err = r.total_errors();
+    r.close();
+    if (not r.valid()) {
+        return error.close_should_have_refused;
+    }
+    if (r.total_errors() != before_err + 1) {
+        return error.close_refusal_not_counted;
+    }
+    let joined = r.join_all(INFINITE);
+    if (joined != 2) {
+        return error.join_all_mismatch;
+    }
+    if (r.live_workers() != 0) {
+        return error.worker_live_after_join;
+    }
+    // join 完再 close 就正常关
+    r.close();
+    if (r.valid()) {
+        return error.close_did_not_release_port;
+    }
+    return;
+}
+
+/// `join_worker` 的超时路径：句柄与槽位都保留（线程可能还在跑）。
+#[test]
+fn test_join_worker_timeout_keeps_slot() -> !void {
+    var api = iocp_winapi_stub();
+    api.wait_single = stub_wait_timeout;
+    var r = iocp_reactor_new(api, 1);
+    if (not r.start_worker()) {
+        return error.worker_start_failed;
+    }
+    if (r.join_worker(0, 1)) {
+        return error.join_should_have_timed_out;
+    }
+    if (r.live_workers() != 1) {
+        return error.worker_live_after_timeout;
+    }
+    if (r.last_win_error() != WAIT_TIMEOUT) {
+        return error.win_error_not_recorded;
+    }
+    // 换回「立刻已信号」的假实现后能正常回收
+    r.api.wait_single = stub_wait_single;
+    if (not r.join_worker(0, 1)) {
+        return error.join_after_timeout_failed;
+    }
+    if (r.live_workers() != 0) {
+        return error.worker_live_after_retry;
+    }
+    // 空槽位不是错误，只是没有可等的线程
+    let err_before = r.total_errors();
+    if (r.join_worker(0, 1)) {
+        return error.empty_slot_should_not_join;
+    }
+    if (r.total_errors() != err_before) {
+        return error.empty_slot_counted_as_error;
+    }
+    return;
+}
+
+/// accept 槽位登记 → 完成派发时套 `SO_UPDATE_ACCEPT_CONTEXT`（一次性）。
+#[test]
+fn test_accept_context_on_dispatch() -> !void {
+    var r = iocp_reactor_new(iocp_winapi_stub(), 1);
+    if (not r.track_accept(3, 0x500, 0x600)) {
+        return error.track_accept_failed;
+    }
+    r.dispatch(iocp_key(OP_ACCEPT, 3), 0, 0);
+    if (r.accepts.load() != 1) {
+        return error.accepts_mismatch;
+    }
+    if (r.total_accept_contexts() != 1) {
+        return error.accept_context_not_applied;
+    }
+    // 槽位已清空：再派发同一 id 不会重复套
+    r.dispatch(iocp_key(OP_ACCEPT, 3), 0, 0);
+    if (r.total_accept_contexts() != 1) {
+        return error.accept_context_applied_twice;
+    }
+    // 槽位 id 越界：计错并拒绝登记
+    let err_before = r.total_errors();
+    if (r.track_accept(MAX_ACCEPT_SLOTS, 0x500, 0x600)) {
+        return error.out_of_range_slot_accepted;
+    }
+    if (r.total_errors() != err_before + 1) {
+        return error.out_of_range_slot_not_counted;
+    }
+    return;
+}
+
+/// accept 上下文的失败路径：`setsockopt` 失败计错、不计数。
+#[test]
+fn test_accept_context_failure() -> !void {
+    var api = iocp_winapi_stub();
+    api.sock_setopt = stub_sock_setopt_fail;
+    var r = iocp_reactor_new(api, 1);
+    if (r.apply_accept_context(0x500, 0x600)) {
+        return error.accept_context_should_fail;
+    }
+    if (r.total_accept_contexts() != 0) {
+        return error.accept_context_counted_on_failure;
+    }
+    if (r.total_errors() != 1) {
+        return error.accept_context_failure_not_counted;
+    }
+    return;
+}
+
+/// 地址层：`sockaddr_in` 布局、`htons`、`ipv4` 拼接、`bind_listen` 成败两条路径。
+#[test]
+fn test_bind_listen_and_addr() -> !void {
+    if (@sizeOf(SockAddrIn) != 16) {
+        return error.sockaddr_in_size_mismatch;
+    }
+    // 手抄常量钉住：`SO_UPDATE_ACCEPT_CONTEXT` 的值必须与随工具链发布的 MinGW 头
+    // 一致（`winsock.h` / `mswsock.h` 都是 0x700B；曾经错抄成 0x7009 = SO_MAXDG，
+    // 真机上 `setsockopt` 会以 WSAENOPROTOOPT 失败）。
+    if (SO_UPDATE_ACCEPT_CONTEXT != 0x700B) {
+        return error.so_update_accept_context_wrong;
+    }
+    if (SOL_SOCKET != 0xFFFF) {
+        return error.sol_socket_wrong;
+    }
+    // AcceptEx 自洽：最小缓冲 = 本地 + 远端各 ACCEPT_ADDR_LEN，再加 2 字节余量。
+    // 两处只要有一处漂移（例如把 32 写回 64），调用方按文档传 66 字节就会被内核越界写。
+    if (ACCEPT_ADDR_LEN != SOCKADDR_IN_LEN + 16) {
+        return error.accept_addr_len_wrong;
+    }
+    if (ACCEPT_ADDR_BUF_MIN != 2 * ACCEPT_ADDR_LEN + 2 or ACCEPT_ADDR_BUF_MIN != 66) {
+        return error.accept_addr_buf_min_wrong;
+    }
+    if (iocp_htons(8080) != 0x901F) {
+        return error.htons_mismatch;
+    }
+    if (iocp_ipv4(127, 0, 0, 1) != 0x0100007F) {
+        return error.ipv4_mismatch;
+    }
+    let sa = iocp_sockaddr_in(INADDR_ANY, 8080);
+    if (sa.family != AF_INET as u16) {
+        return error.sockaddr_family_mismatch;
+    }
+    if (sa.port != 0x901F) {
+        return error.sockaddr_port_mismatch;
+    }
+    if (sa.addr != 0) {
+        return error.sockaddr_addr_mismatch;
+    }
+    var r = iocp_reactor_new(iocp_winapi_stub(), 1);
+    if (not r.bind_listen(0x3000, INADDR_ANY, 8080, 16)) {
+        return error.bind_listen_failed;
+    }
+    // 自由函数形式（`iocp_bind_listen`）走同一条路
+    if (not iocp_bind_listen((&mut r) as *mut Reactor, 0x3000, iocp_ipv4(127, 0, 0, 1), 8080, 16)) {
+        return error.bind_listen_free_fn_failed;
+    }
+    // bind 失败 → false + 计数
+    var api = iocp_winapi_stub();
+    api.sock_bind = stub_sock_bind_fail;
+    var bad = iocp_reactor_new(api, 1);
+    if (bad.bind_listen(0x3000, INADDR_ANY, 8080, 16)) {
+        return error.bind_failure_not_detected;
+    }
+    if (bad.total_errors() != 1) {
+        return error.bind_failure_not_counted;
+    }
+    return;
+}
+
+/// `GetOverlappedResult` / `CancelIoEx` 封装：成功透传字节数，失败计数并记错误码。
+#[test]
+fn test_poll_result_and_cancel() -> !void {
+    var r = iocp_reactor_new(iocp_winapi_stub(), 1);
+    var ov = iocp_overlapped_new();
+    if (r.poll_result(iocp_null_handle(), &mut ov, false) != 13) {
+        return error.poll_result_bytes_mismatch;
+    }
+    if (not r.cancel_socket(0x3000, &mut ov)) {
+        return error.cancel_should_succeed;
+    }
+    // 失败路径：错误码经 `last_win_error` 暴露（假 `GetLastError` = WAIT_TIMEOUT）
+    var api = iocp_winapi_stub();
+    api.overlapped_result = stub_overlapped_result_fail;
+    api.cancel_io = stub_cancel_io_fail;
+    var bad = iocp_reactor_new(api, 1);
+    if (bad.poll_result(iocp_null_handle(), &mut ov, true) != -1) {
+        return error.poll_result_failure_not_detected;
+    }
+    if (bad.last_win_error() != WAIT_TIMEOUT) {
+        return error.poll_result_error_not_recorded;
+    }
+    if (bad.cancel(iocp_null_handle(), &mut ov)) {
+        return error.cancel_should_fail;
+    }
+    if (bad.total_errors() != 2) {
+        return error.poll_cancel_errors_mismatch;
+    }
+    return;
+}
+
+/// scatter/gather：2 个 `WSABUF` 的数组写入口 + `count == 0` 拒绝。
+#[test]
+fn test_scatter_gather_bufs() -> !void {
+    let size = @sizeOf(WsaBuf) * 2;
+    let raw = @alloc(size) catch |e| {
+        return error.alloc_failed;
+    };
+    defer @free(raw, size);
+    let bufs = raw as *mut WsaBuf;
+    let page = @alloc(64) catch |e| {
+        return error.alloc_failed;
+    };
+    defer @free(page, 64);
+    let p0 = page as *mut u8;
+    iocp_wsabuf_set(bufs, 0, 16, p0);
+    iocp_wsabuf_set(bufs, 1, 32, p0);
+    let b0 = unsafe {
+        bufs + 0
+    };
+    let b1 = unsafe {
+        bufs + 1
+    };
+    if ((*b0).len != 16 or (*b1).len != 32) {
+        return error.wsabuf_len_mismatch;
+    }
+    if ((*b1).buf as usize != (p0 as usize)) {
+        return error.wsabuf_ptr_mismatch;
+    }
+    var r = iocp_reactor_new(iocp_winapi_stub(), 1);
+    var ov = iocp_overlapped_new();
+    // 假 WSARecv/WSASend 返回 0（同步完成）
+    if (r.submit_recv_bufs(0x3000, bufs, 2, &mut ov, 5) != 0) {
+        return error.submit_recv_bufs_failed;
+    }
+    if (r.submit_send_bufs(0x3000, bufs, 2, &mut ov, 6) != 0) {
+        return error.submit_send_bufs_failed;
+    }
+    // count == 0 会被拒绝（内核同样以 WSAEINVAL 拒绝）
+    if (r.submit_recv_bufs(0x3000, bufs, 0, &mut ov, 7) != -1) {
+        return error.zero_count_recv_accepted;
+    }
+    if (r.submit_send_bufs(0x3000, bufs, 0, &mut ov, 8) != -1) {
+        return error.zero_count_send_accepted;
+    }
+    if (r.total_errors() != 2) {
+        return error.zero_count_not_counted;
+    }
+    // 单缓冲区入口仍然等价于 count = 1
+    if (r.submit_recv(0x3000, p0, 8, &mut ov, 9) != 0) {
+        return error.submit_recv_failed;
+    }
+    if (r.submit_send(0x3000, p0, 8, &mut ov, 10) != 0) {
+        return error.submit_send_failed;
+    }
+    return;
+}

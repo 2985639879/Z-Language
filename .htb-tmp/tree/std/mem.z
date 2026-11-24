@@ -1,0 +1,559 @@
+#![unsafe]
+
+import std.obs_rt;
+
+//! Z M1 标准库：内存分配（Arena / 堆辅助）。
+//!
+//! 本文件需要 `#![unsafe]`（§10.6）：`Arena` 直接持有 `[*]u8` 裸指针并做指针算术。
+//! 安全边界：Arena 的所有裸指针读写都在本模块内部完成，对外只暴露
+//! `Arena` 方法与 `align_up`，调用方不接触裸指针（例外：`heap_alloc` 返回 `[*]u8`，
+//! 调用方必须自行保证 `@free` 的大小与来源一致）。
+//!
+//! 分配策略（§2.2「分配」行）：单调 bump 指针 Arena，分配 O(1) 摊销、
+//! 重置 O(1)、释放 O(1)；不做空闲链表合并（M1 不支持单独释放单块）。
+//! 线程安全：否（Arena 不是 Send/Sync，调用方不得跨线程共享）。
+
+/// 安全清零（尽量防优化消除）：逐字节写 0 后，对清零后的内容做校验并把校验值
+/// 通过 runtime static slot 保存/恢复（可观察副作用，迫使读取与写入保留）。
+/// 说明：Z 当前无语言级 `volatile` 内置（M4），此实现为 best-effort；严格场景待
+/// 语言 volatile/secure-zero 内置。slot 14 在当前 std 中未占用，保存后立即恢复。
+pub fn secure_zero(p: *mut u8, len: usize) -> void {
+    var i: usize = 0;
+    while (i < len) {
+        *(p + i) = 0;
+        i += 1;
+    }
+    var h: u64 = 0;
+    i = 0;
+    while (i < len) {
+        h = h ^ (((*(p + i)) as u64) + (i as u64));
+        h = (h << 1) |(h >> 63);
+        i += 1;
+    }
+    let prev = obs_rt.zrt_static_slot_set(14, h);
+    let _ = obs_rt.zrt_static_slot_set(14, prev);
+}
+
+/// 对 str 视图的底层字节清零（仅用于调用方拥有/确定可写的缓冲视图）。
+pub fn secure_zero_str(s: str) -> void {
+    if (@len(s) == 0) {
+        return;
+    }
+    secure_zero((&s[0]) as *mut u8, @len(s));
+}
+
+/// 分配块的默认对齐（与 `@alloc` 的 16 字节对齐一致，§7）。
+const CHUNK_ALIGN: usize = 16;
+
+/// Arena 初始化的具体错误集（RFC-0002 标准库示范）：失败原因只有 out_of_memory。
+/// `arena_init` 用 `AllocError!Arena` 精确声明契约，调用方可以穷尽 match。
+error AllocError {
+    out_of_memory
+}
+
+/// 单调递增的 bump Arena。
+///
+/// 约束：`cap` 必须来自一次 `@alloc(cap)`；`deinit` 之后不得再分配。
+/// 复杂度：`alloc` O(1) 摊销，`reset`/`deinit` O(1)。
+/// 分配：`arena_init` 分配一块 `cap` 字节；单个 `alloc` 不额外分配。
+/// 线程安全：否。
+class Arena {
+    base: [*]u8
+    cap: usize
+    used: usize
+
+    /// 从 Arena 分配 `n` 字节，起始地址按 16 字节对齐。
+    /// 错误条件：剩余空间不足时返回 `error.arena_out_of_memory`（不扩容、不降级）。
+    /// 复杂度 O(1) 摊销；分配：仅首次 `arena_init`；线程安全：否。
+    fn alloc(self: &mut Arena, n: usize) -> ![*]u8 {
+        let aligned = align_up(n, CHUNK_ALIGN);
+        let end = self.used + aligned;
+        if (end > self.cap) {
+            return error.arena_out_of_memory;
+        }
+        let p = self.base + self.used;
+        self.used = end;
+        return p;
+    }
+
+    /// 重置 Arena：已分配块仍归 Arena 所有，后续 `alloc` 从头开始。
+    /// 复杂度 O(1)；分配：无；线程安全：否。
+    fn reset(self: &mut Arena) -> void {
+        self.used = 0;
+    }
+
+    /// 释放底层块；之后不得再调用 `alloc`/`reset`。
+    /// 复杂度 O(1)；分配：无（释放一次）；线程安全：否。
+    fn deinit(self: &mut Arena) -> void {
+        if (self.cap > 0) {
+            @free(self.base, self.cap);
+        }
+        self.used = 0;
+        self.cap = 0;
+    }
+
+    /// 已使用字节数（含对齐填充）。
+    /// 复杂度 O(1)；分配：无；线程安全：否。
+    fn used_bytes(self: &Arena) -> usize {
+        return self.used;
+    }
+
+    /// 容量字节数。
+    /// 复杂度 O(1)；分配：无；线程安全：否。
+    fn capacity(self: &Arena) -> usize {
+        return self.cap;
+    }
+}
+
+/// 创建容量为 `cap` 字节的 Arena。
+/// 参数约束：`cap > 0`（0 容量会立即失败，由调用方决定是否合法）。
+/// 错误条件：`@alloc` 失败时返回 `error.out_of_memory`；错误集恰为 `AllocError`。
+/// 复杂度 O(1)；分配：一次 `cap` 字节；线程安全：否。
+pub fn arena_init(cap: usize) -> AllocError!Arena {
+    let mem = @alloc(cap) catch| e | {
+        return error.out_of_memory;
+    };
+    return Arena { base: mem, cap: cap, used: 0 };
+}
+
+/// 把 `n` 向上对齐到 `a` 的倍数（`a` 必须是 2 的幂）。
+/// 复杂度 O(1)；分配：无；线程安全：是。
+pub fn align_up(n: usize, a: usize) -> usize {
+    let rem = n % a;
+    if (rem == 0) {
+        return n;
+    }
+    return n + (a - rem);
+}
+
+/// 直接向堆申请 `n` 字节（16 字节对齐）。
+/// 错误条件：分配失败返回错误联合；调用方必须用 `try`/`catch` 消费。
+/// 复杂度 O(1)；分配：一次；线程安全：是（分配器内部同步由 runtime 保证）。
+pub fn heap_alloc(n: usize) -> ![*]u8 {
+    return @alloc(n);
+}
+
+/// 释放 `heap_alloc`/`@alloc` 返回的块。
+/// 参数约束：`p` 与 `n` 必须与分配时完全一致（大小不匹配是未定义行为）。
+/// 复杂度 O(1)；分配：无（释放）；线程安全：是。
+pub fn heap_free(p: [*]u8, n: usize) -> void {
+    @free(p, n);
+}
+
+// ---------------------------------------------------------------------------
+// stdlib 自测（`z test std`；不进入用户 API）
+// ---------------------------------------------------------------------------
+
+/// Arena 的 bump/对齐/重置/释放路径自测。
+#[test]
+fn test_arena_bump_reset_deinit() -> !void {
+    var arena = arena_init(64) catch |e| {
+        return e;
+    };
+    let p1 = arena.alloc(8) catch |e| {
+        return e;
+    };
+    // alloc(8) 按 16 字节对齐 => 实际消耗 16 字节。
+    if (arena.used_bytes() != 16) {
+        arena.deinit();
+        return error.arena_test_failed;
+    }
+    let p2 = arena.alloc(20) catch |e| {
+        arena.deinit();
+        return e;
+    };
+    // alloc(20) 对齐到 32 => 16 + 32 = 48 字节。
+    if (arena.used_bytes() != 48) {
+        arena.deinit();
+        return error.arena_test_failed;
+    }
+    arena.reset();
+    if (arena.used_bytes() != 0) {
+        arena.deinit();
+        return error.arena_test_failed;
+    }
+    let p3 = arena.alloc(16) catch |e| {
+        arena.deinit();
+        return e;
+    };
+    if (arena.used_bytes() != 16) {
+        arena.deinit();
+        return error.arena_test_failed;
+    }
+    arena.deinit();
+    return;
+}
+
+/// Arena 空间不足必须返回错误而不是越界写。
+#[test]
+fn test_arena_oom() -> !void {
+    var arena = arena_init(16) catch |e| {
+        return e;
+    };
+    let p = arena.alloc(100) catch |e| {
+        arena.deinit();
+        return;
+    };
+    arena.deinit();
+    return error.arena_test_expected_oom;
+}
+
+/// align_up 的边界：已对齐、跨多个对齐块、0。
+#[test]
+fn test_align_up() -> !void {
+    if (align_up(0, 16) != 0) {
+        return error.align_test_failed;
+    }
+    if (align_up(1, 16) != 16) {
+        return error.align_test_failed;
+    }
+    if (align_up(16, 16) != 16) {
+        return error.align_test_failed;
+    }
+    if (align_up(17, 16) != 32) {
+        return error.align_test_failed;
+    }
+    if (align_up(64, 16) != 64) {
+        return error.align_test_failed;
+    }
+    return;
+}
+
+/// 具体错误集 `AllocError` 可被穷尽 match（RFC-0002 标准库示范）。
+#[test]
+fn test_alloc_error_set_exhaustive() -> !void {
+    var arena = arena_init(16) catch |err| {
+        match err {
+            .out_of_memory => {
+                return error.arena_test_failed;
+            }
+        }
+        return;
+    };
+    arena.deinit();
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// M3-1：FixedBuffer（调用方缓冲上的 bump 分配器，零堆分配）与 CheckedSlice
+// ---------------------------------------------------------------------------
+
+/// 固定缓冲分配器：在调用方提供的 buf 上顺序分配；不支持 free/realloc。
+/// 复杂度：alloc O(1)（8 字节对齐）；分配：无；线程安全：否（单线程缓冲）。
+pub class FixedBuffer {
+    data: *mut u8
+    cap: usize
+    used: usize
+
+    /// 当前已用字节数。
+    pub fn fb_used(self: &FixedBuffer) -> usize {
+        return self.used;
+    }
+
+    /// 缓冲总容量。
+    pub fn fb_capacity(self: &FixedBuffer) -> usize {
+        return self.cap;
+    }
+
+    /// 剩余可分配字节数。
+    pub fn fb_remaining(self: &FixedBuffer) -> usize {
+        return self.cap - self.used;
+    }
+
+    /// 分配 n 字节（8 字节对齐）；容量不足返回 null（不移动已有分配）。
+    pub fn fb_alloc(self: &mut FixedBuffer, n: usize) -> ?[*]u8 {
+        let base = self.data;
+        let start = fb_align_up(self.used, 8);
+        if (start > self.cap) {
+            return null;
+        }
+        if (n > self.cap - start) {
+            return null;
+        }
+        self.used = start + n;
+        return (base + start) as [*]u8;
+    }
+
+    /// 重置（保留缓冲内容；新分配从 0 开始）。
+    pub fn fb_reset(self: &mut FixedBuffer) -> void {
+        self.used = 0;
+    }
+}
+
+fn fb_align_up(n: usize, a: usize) -> usize {
+    return (n + a - 1) / a * a;
+}
+
+/// 初始化调用方缓冲为 FixedBuffer（buf 生命周期须覆盖使用期）。
+pub fn fb_init(buf: *mut u8, cap: usize) -> FixedBuffer {
+    return FixedBuffer { data: buf, cap: cap, used: 0 };
+}
+
+error CheckedError {
+    out_of_bounds
+}
+
+/// 带显式边界检查错误的切片视图（与 §8.4.3(5) CheckedSlice 目标仍有差距：
+/// 每次访问都检查、返回错误而非 panic；未来可做一次校验后免检）。
+pub class CheckedSlice {
+    data: *mut u8
+    len: usize
+
+    pub fn checked_len(self: &CheckedSlice) -> usize {
+        return self.len;
+    }
+
+    /// 读取下标 i（越界 → error.out_of_bounds）。
+    pub fn checked_get(self: &CheckedSlice, i: usize) -> CheckedError!u8 {
+        if (i >= self.len) {
+            return error.out_of_bounds;
+        }
+        let p = self.data;
+        return *(p + i);
+    }
+
+    /// 写下标 i（越界 → error.out_of_bounds）。
+    pub fn checked_set(self: &mut CheckedSlice, i: usize, v: u8) -> CheckedError!void {
+        if (i >= self.len) {
+            return error.out_of_bounds;
+        }
+        let p = self.data;
+        * (p + i) = v;
+        return;
+    }
+}
+
+/// 构造 CheckedSlice（ptr+len；调用方保证内存可写/有效）。
+pub fn checked_slice_init(ptr: *mut u8, len: usize) -> CheckedSlice {
+    return CheckedSlice { data: ptr, len: len };
+}
+
+#[test]
+fn test_fixed_buffer() -> !void {
+    var raw: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var fb = fb_init((&mut raw[0]) as *mut u8, 64);
+    if (fb.fb_used() == 0) {
+    } else {
+        return error.mem_initial_used_failed;
+    }
+    if (fb.fb_capacity() == 64) {
+    } else {
+        return error.mem_capacity_failed;
+    }
+    let p1 = fb.fb_alloc(10) orelse {
+        return error.mem_p1_failed;
+    };
+    var q1: *mut u8 = p1 as *mut u8;
+    * (q1) = 7;
+    * (q1 + 1) = 9;
+    let p2 = fb.fb_alloc(8) orelse {
+        return error.mem_p2_failed;
+    };
+    let base_u: usize = ((&mut raw[0]) as *mut u8) as usize;
+    let off1 = (p1 as usize) - base_u;
+    let off2 = (p2 as usize) - base_u;
+    if (off1 == 0) {
+    } else {
+        return error.mem_off1_failed;
+    }
+    if (off2 == 16) {
+    } else {
+        return error.mem_off2_failed;
+    }
+    if (fb.fb_used() == 24) {
+    } else {
+        return error.mem_used_failed;
+    }
+    let p3 = fb.fb_alloc(100);
+    if (p3) |_| {
+        return error.mem_p3_failed;
+    }
+    fb.fb_reset();
+    if (fb.fb_used() == 0) {
+    } else {
+        return error.mem_reset_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_checked_slice() -> !void {
+    var raw: [8]u8 = [8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    var cs = checked_slice_init((&mut raw[0]) as *mut u8, 4);
+    if (cs.checked_len() == 4) {
+    } else {
+        return error.mem_test_failed;
+    }
+    cs.checked_set(0, 65) catch |e| {
+        return error.mem_test_failed;
+    };
+    cs.checked_set(3, 90) catch |e| {
+        return error.mem_test_failed;
+    };
+    let v0 = cs.checked_get(0) catch |e| {
+        return error.mem_test_failed;
+    };
+    let v3 = cs.checked_get(3) catch |e| {
+        return error.mem_test_failed;
+    };
+    if (v0 == 65 and v3 == 90) {
+    } else {
+        return error.mem_test_failed;
+    }
+    cs.checked_get(4) catch |e| {
+        cs.checked_set(4, 1) catch |e2| {
+            return;
+        };
+        return error.mem_test_failed;
+    };
+    return error.mem_test_failed;
+}
+
+#[test]
+fn test_secure_zero_bytes() -> !void {
+    let raw = @alloc(32) catch |e| {
+        return error.mem_test_failed;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    var i: usize = 0;
+    while (i < 32) {
+        *(buf + i) = 0xAB;
+        i += 1;
+    }
+    secure_zero(buf, 32);
+    i = 0;
+    while (i < 32) {
+        let v = *(buf + i);
+        if (v != 0) {
+            @free(raw, 32);
+            return error.mem_test_failed;
+        }
+        i += 1;
+    }
+    @free(raw, 32);
+    return;
+}
+
+#[test]
+fn test_secure_zero_range_and_str() -> !void {
+    let raw = @alloc(40) catch |e| {
+        return error.mem_test_failed;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    var i: usize = 0;
+    while (i < 40) {
+        *(buf + i) = 0x5A;
+        i += 1;
+    }
+    // 只清 [8, 24)
+    secure_zero(buf + 8, 16);
+    i = 0;
+    while (i < 40) {
+        let v = *(buf + i);
+        if (i >= 8 and i < 24) {
+            if (v != 0) {
+                @free(raw, 40);
+                return error.mem_test_failed;
+            }
+        } else if (v != 0x5A) {
+            @free(raw, 40);
+            return error.mem_test_failed;
+        }
+        i += 1;
+    }
+    // secure_zero_str: 清零视图覆盖的字节
+    var j: usize = 0;
+    while (j < 40) {
+        *(buf + j) = 0x33;
+        j += 1;
+    }
+    // 长度 0 边界：不得改写任何字节
+    secure_zero(buf + 4, 0);
+    if ((*(buf + 4)) != 0x33) {
+        @free(raw, 40);
+        return error.mem_test_failed;
+    }
+    let view = obs_rt.zrt_str_make(buf + 4, 8);
+    secure_zero_str(view);
+    j = 0;
+    while (j < 12) {
+        let v = *(buf + j);
+        if (j >= 4 and j < 12) {
+            if (v != 0) {
+                @free(raw, 40);
+                return error.mem_test_failed;
+            }
+        } else if (v != 0x33) {
+            @free(raw, 40);
+            return error.mem_test_failed;
+        }
+        j += 1;
+    }
+    @free(raw, 40);
+    return;
+}

@@ -1,0 +1,409 @@
+#![unsafe]
+
+//! Z M2-12 标准库：测试断言与属性测试（RFC-0013 / 规范 §19.1）。
+//!
+//! * 断言失败时打印 `assertion failed: <msg>` 到 stderr 并返回
+//!   `error.assertion_failed`（具体错误集 `TestError`）；
+//! * `test_for_all_i64(seed, iters, pred)`：确定性 PRNG（xorshift64*，由 seed 初始化）
+//!   生成 i64 输入，谓词失败时打印首个反例并返回 false（**无 shrinking**，M3）；
+//! * 快照测试（§19.1.2，M2-26）：`test_snapshot(name, value)` 读取
+//!   `tests/snapshots/<name>.snap` 比较；`Z_UPDATE_SNAPSHOTS=1` 时写入并成功；
+//!   缺失/不匹配/非法 name（防穿越）返回明确 `TestError` 并通过 `#[test]` 失败。
+//! * 顶层符号统一 `test_` 前缀，避免与其他 std 模块 E0201。
+//!
+//! 限制（M2）：无捕获/快照、无参数化测试、无并发测试框架、无输出格式化（整数先只打印
+//! 固定文案）；`z test` 的 `--filter/--bench/--iters` 与 `#[should_panic]/#[ignore]/#[bench]`
+//! 由编译器测试模式提供（见 RFC-0013）。
+
+import std.fs;
+import std.io;
+import std.mock;
+import std.obs_rt;
+import std.process;
+import std.text;
+
+/// 断言错误集（具体错误集）。
+error TestError {
+    assertion_failed
+    snapshot_missing
+    snapshot_mismatch
+    snapshot_update_failed
+    snapshot_invalid_name
+    snapshot_oom
+}
+
+/// 断言条件为真；失败打印 msg 并返回 error.assertion_failed。
+pub fn test_expect_true(cond: bool, msg: str) -> TestError!void {
+    if (cond) {
+        return;
+    }
+    io.eprintln(msg);
+    return error.assertion_failed;
+}
+
+/// 断言两个 i64 相等。
+pub fn test_expect_eq_i64(a: i64, b: i64, msg: str) -> TestError!void {
+    if (a == b) {
+        return;
+    }
+    io.eprintln(msg);
+    return error.assertion_failed;
+}
+
+/// M3-37（§19.1）：断言 mock 的所有期望已消费且次数匹配（std.mock 集成）。
+/// 失败打印 msg 并返回 error.assertion_failed。
+pub fn test_expect_mock_verified(id: i32, msg: str) -> TestError!void {
+    if (mock.mock_verify(id)) {
+        return;
+    }
+    io.eprintln(msg);
+    return error.assertion_failed;
+}
+
+/// 断言 mock 被调用了恰好 n 次。
+pub fn test_expect_mock_calls(id: i32, n: usize, msg: str) -> TestError!void {
+    if (mock.mock_call_count(id) == n) {
+        return;
+    }
+    io.eprintln(msg);
+    return error.assertion_failed;
+}
+
+/// 断言两个 str 相等。
+pub fn test_expect_eq_str(a: str, b: str, msg: str) -> TestError!void {
+    if (text.eql(a, b)) {
+        return;
+    }
+    io.eprintln(msg);
+    return error.assertion_failed;
+}
+
+/// 断言错误码非 0（测试内部用；0 视为“未收到预期错误”）。
+pub fn test_expect_err(code: i32, msg: str) -> TestError!void {
+    if (code != 0) {
+        return;
+    }
+    io.eprintln(msg);
+    return error.assertion_failed;
+}
+
+/// 确定性 xorshift64 步进（仅测试用；非密码学；仅移位/XOR，避免乘法溢出检查）。
+fn test_next_u64(state: u64) -> u64 {
+    var x = state;
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    return x;
+}
+
+/// 属性测试：跑 iters 次 pred(prng(seed))；首次失败打印固定文案并返回 false。
+/// PRNG 由 seed 确定（同 seed 可复现）；无 shrinking（M3）。
+pub fn test_for_all_i64(seed: u64, iters: usize, pred: fn (i64) -> bool) -> bool {
+    var state = seed;
+    if (state == 0) {
+        state = 0x9E3779B97F4A7C15;
+    }
+    var i: usize = 0;
+    while (i < iters) {
+        state = test_next_u64(state);
+        let value = state as i64;
+        if (pred(value)) {
+        } else {
+            io.eprintln("for_all_i64: counterexample found (see docs: no shrinking in M2)");
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// stdlib 自测（`z test std`；M2-12 测试模式属性）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_expect_pass() -> TestError!void {
+    try test_expect_true(true, "expect_true(true)");
+    try test_expect_eq_i64(42, 42, "expect_eq_i64");
+    try test_expect_eq_str("abc", "abc", "expect_eq_str");
+    try test_expect_err(7, "expect_err(nonzero)");
+    return;
+}
+
+#[should_panic]
+fn test_expect_fail_should_panic() -> TestError!void {
+    try test_expect_true(false, "intentional failure (expected by #[should_panic])");
+    return;
+}
+
+#[test]
+fn test_for_all_sample() -> !void {
+    let ok = test_for_all_i64(7, 16, test_pred_always_true);
+    if (ok) {
+        return;
+    }
+    return error.for_all_test_failed;
+}
+
+fn test_pred_always_true(x: i64) -> bool {
+    return x == x;
+}
+
+// ---------------------------------------------------------------------------
+// 快照测试（§19.1.2，M2-26）
+// 目录固定 `tests/snapshots`（相对仓库根）；name 仅 [A-Za-z0-9_.-]（防路径穿越）。
+// ---------------------------------------------------------------------------
+
+fn test_snapshot_name_ok(name: str) -> bool {
+    let n = @len(name);
+    if (n == 0 or n > 128) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        let c = name[i];
+        let ok_alpha = (c >= 65 and c <= 90) or (c >= 97 and c <= 122);
+        let ok_digit = c >= 48 and c <= 57;
+        let ok_punct = c == 95 or c == 46 or c == 45; // _ . -
+        if (ok_alpha or ok_digit or ok_punct) {
+        } else {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// 写 `tests/snapshots/<name>.snap` 到 out，返回长度（不含 NUL）。
+fn test_snapshot_build_path(name: str, out: *mut u8, cap: usize) -> usize {
+    let prefix = "tests/snapshots/";
+    let suffix = ".snap";
+    var p: usize = 0;
+    var i: usize = 0;
+    while (i < @len(prefix) and p < cap) {
+        *(out + p) = prefix[i];
+        p += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < @len(name) and p < cap) {
+        *(out + p) = name[i];
+        p += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < @len(suffix) and p < cap) {
+        *(out + p) = suffix[i];
+        p += 1;
+        i += 1;
+    }
+    return p;
+}
+
+/// 打印 `<prefix><path><suffix>` 到 stderr（快照失败诊断）。
+fn test_snapshot_report(prefix: str, path: str, suffix: str) -> void {
+    let total = @len(prefix) + @len(path) + @len(suffix);
+    let raw = @alloc(total + 1) catch |e| {
+        io.eprintln("snapshot error (message allocation failed)");
+        return;
+    };
+    var p: *mut u8 = raw as *mut u8;
+    var k: usize = 0;
+    var i: usize = 0;
+    while (i < @len(prefix)) {
+        *(p + k) = prefix[i];
+        k += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < @len(path)) {
+        *(p + k) = path[i];
+        k += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < @len(suffix)) {
+        *(p + k) = suffix[i];
+        k += 1;
+        i += 1;
+    }
+    io.eprintln(obs_rt.zrt_str_make(p, k));
+    @free(raw, total + 1);
+}
+
+fn test_snapshot_is_update_mode() -> bool {
+    if (process.proc_env("Z_UPDATE_SNAPSHOTS")) |v| {
+        return text.eql(v, "1");
+    }
+    return false;
+}
+
+/// 快照比较：`tests/snapshots/<name>.snap` 内容必须与 value 完全一致。
+/// `Z_UPDATE_SNAPSHOTS=1` 时写入该文件并成功（更新模式）。
+/// 复杂度 O(len)；分配：读/写缓冲（M2 不深释放读取结果）；线程安全：是（文件系统层面）。
+pub fn test_snapshot(name: str, value: str) -> TestError!void {
+    if (test_snapshot_name_ok(name)) {
+    } else {
+        io.eprintln("snapshot invalid name: only [A-Za-z0-9_.-] is allowed");
+        return error.snapshot_invalid_name;
+    }
+    let praw = @alloc(256) catch |e| {
+        return error.snapshot_oom;
+    };
+    var pbuf: *mut u8 = praw as *mut u8;
+    let plen = test_snapshot_build_path(name, pbuf, 256);
+    let path = obs_rt.zrt_str_make(pbuf, plen);
+    defer @free(praw, 256);
+
+    if (test_snapshot_is_update_mode()) {
+        let vlen = @len(value);
+        let vraw = @alloc(vlen + 1) catch |e| {
+            return error.snapshot_oom;
+        };
+        var vp: *mut u8 = vraw as *mut u8;
+        var i: usize = 0;
+        while (i < vlen) {
+            *(vp + i) = value[i];
+            i += 1;
+        }
+        fs.fs_write_file(path, vp, vlen) catch |e| {
+            @free(vraw, vlen + 1);
+            test_snapshot_report("snapshot update failed: ", path, "");
+            return error.snapshot_update_failed;
+        };
+        @free(vraw, vlen + 1);
+        return;
+    }
+
+    let got = fs.fs_read_file(path) catch |e| {
+        test_snapshot_report("snapshot missing: ", path, " (run with Z_UPDATE_SNAPSHOTS=1)");
+        return error.snapshot_missing;
+    };
+    if (text.eql(got, value)) {
+        return;
+    }
+    test_snapshot_report("snapshot mismatch: ", path,
+        " (run with Z_UPDATE_SNAPSHOTS=1 to update)");
+    return error.snapshot_mismatch;
+}
+
+/// i64 快照便捷封装（十进制格式）。
+pub fn test_snapshot_i64(name: str, value: i64) -> TestError!void {
+    var buf: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var n: usize = 0;
+    var neg = false;
+    var x = value;
+    if (x < 0) {
+        neg = true;
+        x = 0 - x;
+    }
+    var digits: [24]u8 = [24]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var dn: usize = 0;
+    if (x == 0) {
+        digits[0] = 48;
+        dn = 1;
+    }
+    while (x > 0) {
+        digits[dn] = (48 + (x % 10)) as u8;
+        x = x / 10;
+        dn += 1;
+    }
+    if (neg) {
+        buf[0] = 45;
+        n = 1;
+    }
+    var i = dn;
+    while (i > 0) {
+        i -= 1;
+        buf[n] = digits[i];
+        n += 1;
+    }
+    return test_snapshot(name, obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, n));
+}
+
+#[test]
+fn test_snapshot_name_validation() -> !void {
+    if (test_snapshot_name_ok("valid_name-1.2")) {
+    } else {
+        return error.snapshot_test_failed;
+    }
+    if (test_snapshot_name_ok("../escape")) {
+        return error.snapshot_test_failed;
+    }
+    if (test_snapshot_name_ok("a/b")) {
+        return error.snapshot_test_failed;
+    }
+    if (test_snapshot_name_ok("")) {
+        return error.snapshot_test_failed;
+    }
+    if (test_snapshot_name_ok("bad name")) {
+        return error.snapshot_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_snapshot_invalid_name_rejected() -> !void {
+    test_snapshot("../escape", "x") catch |e| {
+        return;
+    };
+    return error.snapshot_test_failed;
+}

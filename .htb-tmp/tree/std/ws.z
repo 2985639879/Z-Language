@@ -1,0 +1,1534 @@
+#![unsafe]
+
+//! Z M2-24 标准库：WebSocket 服务端（RFC 6455 最小子集；规范 §15.2）。
+//!
+//! 与 `std.http` handler 配合：`ws_upgrade(req, res)` 校验 `Sec-WebSocket-Key`、
+//! 设置 101/Upgrade/Connection/Sec-WebSocket-Accept 并由 runtime 完成升级；返回
+//! `Conn{fd}` 后在 handler 内收发帧（runtime 在 handler 返回后关闭连接）。
+//!
+//! 帧语义（M2）：
+//! * `send_text` opcode=1、`send_binary` opcode=2（未分片、服务端不 mask、≤1MiB）；
+//! * `send_ping` opcode=9；`recv` 自动回 pong（opcode=9→回 10 并继续读下一帧），
+//!   自动忽略 pong（opcode=10）；收到 close（8）→ 回 close 帧，返回 opcode=8 消息；
+//! * 只支持 FIN=1 单帧；分片重组 / permessage-deflate / TLS 未实现（M3）。
+//! M3-16 增加客户端：`ws_connect(host, port, path)`（TCP+HTTP Upgrade；随机 16B key、
+//! 校验 101 与 Sec-WebSocket-Accept）+ 客户端**掩码**发送/接收帧
+//! （`ws_send_text/binary/ping/close`、`ws_recv`；ping 自动 pong，分片拒绝）。
+//!
+//! 错误码映射 runtime `ZRT_ERR_WS_*`：-4010 protocol / -4011 too_large /
+//! -4012 io / -4013 closed / -4014 invalid；客户端握手失败 `bad_handshake`、
+//! 分片 `fragmented_unsupported`。限制（M4）：无 TLS/wss、无分片重组/扩展/代理。
+
+import std.crypto;
+import std.http;
+import std.net;
+import std.obs_rt;
+import std.text;
+
+error WsError {
+    protocol
+    too_large
+    io
+    closed
+    invalid
+    bad_handshake
+    fragmented_unsupported
+    truncated
+}
+
+pub const WS_ERR_PROTOCOL: i64 = -4010;
+pub const WS_ERR_TOO_LARGE: i64 = -4011;
+pub const WS_ERR_IO: i64 = -4012;
+pub const WS_ERR_CLOSED: i64 = -4013;
+pub const WS_ERR_INVALID: i64 = -4014;
+
+pub const WS_OP_TEXT: i32 = 1;
+pub const WS_OP_BINARY: i32 = 2;
+pub const WS_OP_CLOSE: i32 = 8;
+pub const WS_OP_PING: i32 = 9;
+pub const WS_OP_PONG: i32 = 10;
+
+/// 控制帧（close/ping/pong）。
+pub fn ws_is_control(opcode: i32) -> bool {
+    return opcode >= 8;
+}
+
+/// 收到的一帧：opcode（1=text,2=binary,8=close）+ payload 字节数（写入 recv 的 buf）。
+pub struct WsMsg {
+    opcode: i32
+    len: usize
+}
+
+extern fn zrt_ws_accept_key(key: str) -> str;
+extern fn zrt_http_res_upgrade_ws(res: u64) -> i32;
+extern fn zrt_http_req_take_conn(req: u64) -> i64;
+extern fn zrt_ws_send(fd: i64, opcode: i32, payload: *mut u8, len: usize) -> i64;
+extern fn zrt_ws_recv(fd: i64, buf: *mut u8, cap: usize, opcode: *mut i32) -> i64;
+extern fn zrt_ws_close(fd: i64, code: i32) -> i32;
+
+/// `Sec-WebSocket-Accept` = base64(SHA1(key + GUID))（runtime 静态缓冲视图）。
+pub fn ws_accept(key: str) -> str {
+    return zrt_ws_accept_key(key);
+}
+
+fn ws_write_u64_dec(out: *mut u8, pos: usize, v: u64) -> usize {
+    var digits: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var n: usize = 0;
+    var x = v;
+    if (x == 0) {
+        digits[0] = 48;
+        n = 1;
+    }
+    while (x > 0 and n < 20) {
+        digits[n] = (48 + (x % 10)) as u8;
+        x = x / 10;
+        n += 1;
+    }
+    var p = pos;
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        * (out + p) = digits[i];
+        p += 1;
+    }
+    return p;
+}
+
+/// 已升级的 WebSocket 连接（fd 句柄；handler 返回后由 runtime 关闭）。
+pub class Conn {
+    fd: i64
+
+    fn send(self: &Conn, opcode: i32, s: str) -> WsError!void {
+        let n = @len(s);
+        if (n > 1048576) {
+            return error.too_large;
+        }
+        let raw = @alloc(n + 1) catch |e| {
+            return error.io;
+        };
+        var buf: *mut u8 = raw as *mut u8;
+        var i: usize = 0;
+        while (i < n) {
+            *(buf + i) = s[i];
+            i += 1;
+        }
+        let rc = zrt_ws_send(self.fd, opcode, buf, n);
+        @free(raw, n + 1);
+        if (rc >= 0) {
+            return;
+        }
+        if (rc == WS_ERR_PROTOCOL) {
+            return error.protocol;
+        }
+        if (rc == WS_ERR_TOO_LARGE) {
+            return error.too_large;
+        }
+        if (rc == WS_ERR_CLOSED) {
+            return error.closed;
+        }
+        if (rc == WS_ERR_INVALID) {
+            return error.invalid;
+        }
+        if (rc == WS_ERR_IO) {
+            return error.io;
+        }
+        return error.io;
+    }
+
+    /// 发送文本帧（opcode=1）。
+    pub fn send_text(self: &Conn, s: str) -> WsError!void {
+        return self.send(WS_OP_TEXT, s);
+    }
+
+    /// 发送二进制帧（opcode=2；`bytes` 为原始字节视图）。
+    pub fn send_binary(self: &Conn, bytes: str) -> WsError!void {
+        return self.send(WS_OP_BINARY, bytes);
+    }
+
+    /// 发送 ping（opcode=9）。
+    pub fn send_ping(self: &Conn, payload: str) -> WsError!void {
+        return self.send(WS_OP_PING, payload);
+    }
+
+    /// 接收一帧（阻塞）：
+    /// * ping 自动回 pong 并继续等待下一帧；pong 自动忽略；
+    /// * close 自动回 close 帧，返回 `WsMsg{opcode=8}`；
+    /// * 返回 `WsMsg{opcode,len}`，payload 写入 `buf`（cap 不足 → too_large）。
+    pub fn recv(self: &Conn, buf: *mut u8, cap: usize) -> WsError!WsMsg {
+        var guard: usize = 0;
+        while (guard < 64) {
+            guard += 1;
+            var op: i32 = 0;
+            let n = zrt_ws_recv(self.fd, buf, cap, (&mut op) as *mut i32);
+            if (n < 0) {
+                if (n == WS_ERR_PROTOCOL) {
+                    return error.protocol;
+                }
+                if (n == WS_ERR_TOO_LARGE) {
+                    return error.too_large;
+                }
+                if (n == WS_ERR_CLOSED) {
+                    return WsMsg { opcode: WS_OP_CLOSE, len: 0 };
+                }
+                if (n == WS_ERR_INVALID) {
+                    return error.invalid;
+                }
+                if (n == WS_ERR_IO) {
+                    return error.io;
+                }
+                return error.io;
+            }
+            if (op == WS_OP_PING) {
+                let _ = zrt_ws_send(self.fd, WS_OP_PONG, buf, n as usize);
+                continue;
+            }
+            if (op == WS_OP_PONG) {
+                continue;
+            }
+            if (op == WS_OP_CLOSE) {
+                let _ = zrt_ws_close(self.fd, 1000);
+            }
+            return WsMsg { opcode: op, len: n as usize };
+        }
+        return error.protocol;
+    }
+
+    /// 发送 close 帧并关闭连接（幂等；错误忽略）。
+    pub fn close(self: &Conn, code: i32) -> void {
+        let rc = zrt_ws_close(self.fd, code);
+    }
+}
+
+/// 显式设置升级响应头（Upgrade/Connection/Sec-WebSocket-Accept）。
+/// runtime 在 take_conn 时对用户提供的这三个头抑制自动副本、原样输出 handler 值
+/// （M2-24 回归修复后）；不调用时由 runtime 自动生成等价头。
+pub fn ws_set_upgrade_headers(req: &Request, res: &mut Response) -> WsError!void {
+    let key_opt = req.header("Sec-WebSocket-Key");
+    if (key_opt) |key| {
+    } else {
+        return error.protocol;
+    }
+    let key = key_opt orelse {
+        return error.protocol;
+    };
+    res.header("Upgrade", "websocket");
+    res.header("Connection", "Upgrade");
+    res.header("Sec-WebSocket-Accept", ws_accept(key));
+    return;
+}
+
+/// 握手升级：读 `Sec-WebSocket-Key`、设置 101/Upgrade/Connection/
+/// `Sec-WebSocket-Accept`，由 runtime 完成升级并返回连接 fd。
+pub fn ws_upgrade(req: &Request, res: &mut Response) -> WsError!Conn {
+    let key_opt = req.header("Sec-WebSocket-Key");
+    if (key_opt) |key| {
+    } else {
+        return error.protocol;
+    }
+    let key = key_opt orelse {
+        return error.protocol;
+    };
+    // 只设 101；Upgrade/Connection/Sec-WebSocket-Accept 由 runtime 在
+    // take_conn 时按 Sec-WebSocket-Key 自动写出（runtime 当前从 res headers 里
+    // 过滤用户预设的这三个名字但不回写，见 M2-24 联调记录；M3 可改回显式设置）。
+    res.status(101);
+    let rc = zrt_http_res_upgrade_ws(res.handle());
+    if (rc != 0) {
+        return error.protocol;
+    }
+    let fd = zrt_http_req_take_conn(req.handle());
+    if (fd < 0) {
+        return error.protocol;
+    }
+    return Conn { fd: fd };
+}
+
+#[test]
+fn test_ws_pure_constants() -> !void {
+    if (ws_is_control(WS_OP_CLOSE)) {
+    } else {
+        return error.ws_test_failed;
+    }
+    if (ws_is_control(WS_OP_PING)) {
+    } else {
+        return error.ws_test_failed;
+    }
+    if (ws_is_control(WS_OP_TEXT)) {
+        return error.ws_test_failed;
+    }
+    if (WS_ERR_PROTOCOL == WS_ERR_TOO_LARGE) {
+        return error.ws_test_failed;
+    }
+    var b: [8]u8 = [8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    let p = ws_write_u64_dec((&mut b[0]) as *mut u8, 0, 12345);
+    if (p != 5) {
+        return error.ws_test_failed;
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// M3-16：WebSocket 客户端（TCP + HTTP Upgrade + 客户端掩码帧）
+// ---------------------------------------------------------------------------
+
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+pub const WS_CLIENT_MAX_FRAME: usize = 1048576;
+
+/// `Sec-WebSocket-Accept` = base64(SHA1(key + GUID))（纯 Z：std.crypto）。
+pub fn ws_client_accept_key(key: str) -> str {
+    var inbuf: [128]u8 = [128]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var p: usize = 0;
+    var i: usize = 0;
+    while (i < @len(key)) {
+        inbuf[p] = key[i];
+        p += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < @len(WS_GUID)) {
+        inbuf[p] = WS_GUID[i];
+        p += 1;
+        i += 1;
+    }
+    var digest: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    crypto_sha1(obs_rt.zrt_str_make((&mut inbuf[0]) as *mut u8, p), (&mut digest[0]) as *mut u8);
+    let b64raw = @alloc(40) catch |e| {
+        return "";
+    };
+    var b64: *mut u8 = b64raw as *mut u8;
+    let bn = crypto_base64_encode(obs_rt.zrt_str_make((&mut digest[0]) as *mut u8, 20), b64, 40);
+    return obs_rt.zrt_str_make(b64, bn);
+}
+
+/// 帧头解析结果（客户端接收用；纯函数可单测）。
+pub struct WsHeader {
+    opcode: i32
+    fin: bool
+    masked: bool
+    len: usize
+    hdr_len: usize
+}
+
+fn ws_u8_at(s: str, i: usize) -> u8 {
+    return s[i];
+}
+
+/// 解析服务器帧头（hdr 至少 2 字节；扩展长度按需取字节）。
+pub fn ws_parse_header(hdr: str) -> WsError!WsHeader {
+    if (@len(hdr) < 2) {
+        return error.truncated;
+    }
+    let b0 = ws_u8_at(hdr, 0);
+    let b1 = ws_u8_at(hdr, 1);
+    let fin = (b0 & 0x80) != 0;
+    let opcode = (b0 & 0x0F) as i32;
+    let masked = (b1 & 0x80) != 0;
+    let l7 = (b1 & 0x7F) as usize;
+    var len: usize = l7;
+    var hlen: usize = 2;
+    if (l7 == 126) {
+        if (@len(hdr) < 4) {
+            return error.truncated;
+        }
+        len = ((ws_u8_at(hdr, 2) as usize) << 8) |(ws_u8_at(hdr, 3) as usize);
+        hlen = 4;
+    } else if (l7 == 127) {
+        if (@len(hdr) < 10) {
+            return error.truncated;
+        }
+        var v: usize = 0;
+        var i: usize = 0;
+        while (i < 8) {
+            v = (v << 8)| (ws_u8_at(hdr, 2 + i) as usize);
+            i += 1;
+        }
+        len = v;
+        hlen = 10;
+    }
+    if (masked) {
+        hlen += 4;
+    }
+    return WsHeader { opcode: opcode, fin: fin, masked: masked, len: len, hdr_len: hlen };
+}
+
+fn ws_mask_at(mask: [4]u8, j: usize) -> u8 {
+    let k = j & 3;
+    if (k == 0) {
+        return mask[0];
+    }
+    if (k == 1) {
+        return mask[1];
+    }
+    if (k == 2) {
+        return mask[2];
+    }
+    return mask[3];
+}
+
+fn ws_mask_bytes(p: *mut u8, len: usize, mask: [4]u8) -> void {
+    var i: usize = 0;
+    while (i < len) {
+        *(p + i) = (*(p + i)) ^ ws_mask_at(mask, i);
+        i += 1;
+    }
+}
+
+/// 构造客户端掩码帧（header+masked payload）写入 out；返回总长度（cap 不足 → too_large）。
+pub fn ws_build_client_frame(opcode: i32, payload: str, mask: [4]u8, out: *mut u8, cap: usize) -> WsError!usize {
+    let n = @len(payload);
+    var hlen: usize = 2;
+    if (n < 126) {
+        hlen = 2;
+    } else if (n <= 65535) {
+        hlen = 4;
+    } else {
+        hlen = 10;
+    }
+    let total = hlen + 4 + n;
+    if (total > cap) {
+        return error.too_large;
+    }
+    var p: usize = 0;
+    * (out + p) = 0x80 | (opcode as u8);
+    p += 1;
+    if (n < 126) {
+        *(out + p) = 0x80 | (n as u8);
+        p += 1;
+    } else if (n <= 65535) {
+        *(out + p) = 0x80 | 126;
+        p += 1;
+        * (out + p) = ((n >> 8) & 0xFF) as u8;
+        p += 1;
+        * (out + p) = (n & 0xFF) as u8;
+        p += 1;
+    } else {
+        *(out + p) = 0x80 | 127;
+        p += 1;
+        var k: usize = 0;
+        while (k < 8) {
+            *(out + p) = 0;
+            p += 1;
+            k += 1;
+        }
+        var q: usize = 0;
+        while (q < 8) {
+            *(out + hlen - 1 - q) = ((n >>(q * 8)) & 0xFF) as u8;
+            q += 1;
+        }
+        p = hlen;
+    }
+    var i: usize = 0;
+    while (i < 4) {
+        *(out + p) = mask[i];
+        p += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < n) {
+        *(out + p) = payload[i] ^ ws_mask_at(mask, i);
+        p += 1;
+        i += 1;
+    }
+    return p;
+}
+
+/// 已连接的 WebSocket 客户端。
+pub class WsClient {
+    stream: net.TcpStream
+
+    fn send_masked(self: &mut WsClient, opcode: i32, payload: str) -> WsError!void {
+        let n = @len(payload);
+        if (n > WS_CLIENT_MAX_FRAME) {
+            return error.too_large;
+        }
+        var mask: [4]u8 = [4]u8{ 0, 0, 0, 0 };
+        crypto_secure_random((&mut mask[0]) as *mut u8, 4) catch |e| {
+            return error.io;
+        };
+        var hdr: [14]u8 = [14]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        var hlen: usize = 2;
+        if (n < 126) {
+            hlen = 2;
+        } else if (n <= 65535) {
+            hlen = 4;
+        } else {
+            hlen = 10;
+        }
+        hdr[0] = 0x80 | (opcode as u8);
+        if (n < 126) {
+            hdr[1] = 0x80 | (n as u8);
+        } else if (n <= 65535) {
+            hdr[1] = 0x80 | 126;
+            hdr[2] = ((n >> 8) & 0xFF) as u8;
+            hdr[3] = (n & 0xFF) as u8;
+        } else {
+            hdr[1] = 0x80 | 127;
+            var q: usize = 0;
+            while (q < 8) {
+                hdr[hlen - 1 - q] = ((n >>(q * 8)) & 0xFF) as u8;
+                q += 1;
+            }
+        }
+        var m: [18]u8 = [18]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        var hp: usize = 0;
+        var i: usize = 0;
+        while (i < hlen) {
+            m[hp] = hdr[i];
+            hp += 1;
+            i += 1;
+        }
+        i = 0;
+        while (i < 4) {
+            m[hp] = mask[i];
+            hp += 1;
+            i += 1;
+        }
+        var s = self.stream;
+        var sent: usize = 0;
+        while (sent < hp) {
+            let w = s.send((&mut m[sent]) as *mut u8, hp - sent) catch |e| {
+                return error.io;
+            };
+            if (w == 0) {
+                return error.closed;
+            }
+            sent += w;
+        }
+        var chunk: [128]u8 = [128]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        var off: usize = 0;
+        while (off < n) {
+            let take = n - off;
+            if (take > 128) {
+                let lim: usize = 128;
+                var c: usize = 0;
+                while (c < lim) {
+                    chunk[c] = payload[off + c];
+                    c += 1;
+                }
+                var j: usize = 0;
+                while (j < lim) {
+                    chunk[j] = chunk[j] ^ ws_mask_at(mask, off + j);
+                    j += 1;
+                }
+                var sent2: usize = 0;
+                while (sent2 < lim) {
+                    let w2 = s.send((&mut chunk[sent2]) as *mut u8, lim - sent2) catch |e| {
+                        return error.io;
+                    };
+                    if (w2 == 0) {
+                        return error.closed;
+                    }
+                    sent2 += w2;
+                }
+                off += 128;
+            } else {
+                var c: usize = 0;
+                while (c < take) {
+                    chunk[c] = payload[off + c];
+                    c += 1;
+                }
+                var j: usize = 0;
+                while (j < take) {
+                    chunk[j] = chunk[j] ^ ws_mask_at(mask, off + j);
+                    j += 1;
+                }
+                var sent3: usize = 0;
+                while (sent3 < take) {
+                    let w3 = s.send((&mut chunk[sent3]) as *mut u8, take - sent3) catch |e| {
+                        return error.io;
+                    };
+                    if (w3 == 0) {
+                        return error.closed;
+                    }
+                    sent3 += w3;
+                }
+                off += take;
+            }
+        }
+        return;
+    }
+
+    pub fn send_text(self: &mut WsClient, s: str) -> WsError!void {
+        return self.send_masked(WS_OP_TEXT, s);
+    }
+
+    pub fn send_binary(self: &mut WsClient, b: str) -> WsError!void {
+        return self.send_masked(WS_OP_BINARY, b);
+    }
+
+    pub fn send_ping(self: &mut WsClient, p: str) -> WsError!void {
+        return self.send_masked(WS_OP_PING, p);
+    }
+
+    pub fn send_close(self: &mut WsClient, code: u32, reason: str) -> WsError!void {
+        var payload: [120]u8 = [120]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        payload[0] = ((code >> 8) & 0xFF) as u8;
+        payload[1] = (code & 0xFF) as u8;
+        var n: usize = 2;
+        var i: usize = 0;
+        while (i < @len(reason) and n < 120) {
+            payload[n] = reason[i];
+            n += 1;
+            i += 1;
+        }
+        let view = obs_rt.zrt_str_make((&mut payload[0]) as *mut u8, n);
+        return self.send_masked(WS_OP_CLOSE, view);
+    }
+
+    fn recv_exact(self: &mut WsClient, buf: *mut u8, len: usize) -> WsError!void {
+        var s = self.stream;
+        var got: usize = 0;
+        while (got < len) {
+            let n = s.recv(buf + got, len - got) catch |e| {
+                return error.io;
+            };
+            if (n == 0) {
+                return error.closed;
+            }
+            got += n;
+        }
+        return;
+    }
+
+    /// 接收一帧；ping 自动回 pong，pong 忽略；close 返回 opcode=8；分片 → fragmented_unsupported。
+    pub fn ws_recv(self: &mut WsClient, buf: *mut u8, cap: usize) -> WsError!WsFrame {
+        var guard: usize = 0;
+        while (guard < 16) {
+            guard += 1;
+            var hb: [14]u8 = [14]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            self.recv_exact((&mut hb[0]) as *mut u8, 2) catch |e| {
+                return e;
+            };
+            let b1 = hb[1];
+            var hlen: usize = 2;
+            let l7 = (b1 & 0x7F) as usize;
+            if (l7 == 126) {
+                hlen = 4;
+            } else if (l7 == 127) {
+                hlen = 10;
+            }
+            if (hlen > 2) {
+                self.recv_exact((&mut hb[2]) as *mut u8, hlen - 2) catch |e| {
+                    return e;
+                };
+            }
+            let hdr = obs_rt.zrt_str_make((&mut hb[0]) as *mut u8, hlen);
+            let h = ws_parse_header(hdr) catch |e| {
+                return e;
+            };
+            if (h.masked) {
+                return error.protocol;
+            }
+            if (h.fin == false) {
+                return error.fragmented_unsupported;
+            }
+            if (h.len > cap) {
+                return error.too_large;
+            }
+            if (h.len > 0) {
+                self.recv_exact(buf, h.len) catch |e| {
+                    return e;
+                };
+            }
+            if (h.opcode == WS_OP_PING) {
+                let p = obs_rt.zrt_str_make(buf, h.len);
+                self.send_masked(WS_OP_PONG, p) catch |e| {
+                    return e;
+                };
+                continue;
+            }
+            if (h.opcode == WS_OP_PONG) {
+                continue;
+            }
+            if (h.opcode == WS_OP_CLOSE) {
+                self.ws_send_ignored(WS_OP_CLOSE, obs_rt.zrt_str_make(buf, h.len));
+                return WsFrame { opcode: WS_OP_CLOSE, len: h.len, fin: true };
+            }
+            return WsFrame { opcode: h.opcode, len: h.len, fin: true };
+        }
+        return error.protocol;
+    }
+
+    fn ws_send_ignored(self: &mut WsClient, opcode: i32, payload: str) -> void {
+        self.send_masked(opcode, payload) catch |e| {
+            return;
+        };
+    }
+
+    pub fn close(self: &mut WsClient) -> void {
+        self.send_close(1000, "") catch |e| {
+            return;
+        };
+        var s = self.stream;
+        s.close();
+    }
+}
+
+/// 收到的一帧（payload 写入 ws_recv 的 buf）。
+pub struct WsFrame {
+    opcode: i32
+    len: usize
+    fin: bool
+}
+
+fn ws_send_all(stream: &net.TcpStream, p: *mut u8, len: usize) -> WsError!void {
+    var s = *stream;
+    var sent: usize = 0;
+    while (sent < len) {
+        let w = s.send(p + sent, len - sent) catch |e| {
+            return error.io;
+        };
+        if (w == 0) {
+            return error.closed;
+        }
+        sent += w;
+    }
+    return;
+}
+
+fn ws_lit_len(first: str, second: str) -> usize {
+    return @len(first) + @len(second);
+}
+
+fn ws_put_literal(buf: *mut u8, pos: usize, s: str) -> usize {
+    var p = pos;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        *(buf + p) = s[i];
+        p += 1;
+        i += 1;
+    }
+    return p;
+}
+
+fn ws_put_u64_dec2(buf: *mut u8, pos: usize, v: u64) -> usize {
+    var digits: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var n: usize = 0;
+    var x = v;
+    if (x == 0) {
+        digits[0] = 48;
+        n = 1;
+    }
+    while (x > 0 and n < 20) {
+        digits[n] = (48 + (x % 10)) as u8;
+        x = x / 10;
+        n += 1;
+    }
+    var p = pos;
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        * (buf + p) = digits[i];
+        p += 1;
+    }
+    return p;
+}
+
+fn ws_header_value(hay: str, name: str) -> ?str {
+    let needle = text.find(hay, name) orelse {
+        return null;
+    };
+    let start = needle + @len(name);
+    var end = start;
+    while (end < @len(hay) and hay[end] != 13 and hay[end] != 10) {
+        end += 1;
+    }
+    var a = start;
+    while (a < end and hay[a] == 32) {
+        a += 1;
+    }
+    var b = end;
+    while (b > a and hay[b - 1] == 32) {
+        b -= 1;
+    }
+    return hay[a..b];
+}
+
+/// 连接并完成 WebSocket 握手；失败 `error.bad_handshake`（非 101 / accept 不匹配）。
+pub fn ws_connect(host: str, port: u16, path: str) -> WsError!WsClient {
+    let stream = net.net_connect(host, port) catch |e| {
+        return error.io;
+    };
+    stream.set_timeout(5000) catch |e| {
+        return error.io;
+    };
+    var keyraw: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    crypto_secure_random((&mut keyraw[0]) as *mut u8, 16) catch |e| {
+        return error.io;
+    };
+    var keyb64: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let keyn = crypto_base64_encode(obs_rt.zrt_str_make((&mut keyraw[0]) as *mut u8, 16), (&mut keyb64
+        [0]) as *mut u8, 32);
+    let reqraw = @alloc(1024) catch |e| {
+        return error.io;
+    };
+    var reqbuf: *mut u8 = reqraw as *mut u8;
+    var p: usize = 0;
+    p = ws_put_literal(reqbuf, p, "GET ");
+    p = ws_put_literal(reqbuf, p, path);
+    p = ws_put_literal(reqbuf, p, " HTTP/1.1\r\nHost: ");
+    p = ws_put_literal(reqbuf, p, host);
+    p = ws_put_literal(reqbuf, p, ":");
+    p = ws_put_u64_dec2(reqbuf, p, port as u64);
+    p = ws_put_literal(reqbuf, p,
+        "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
+    p = ws_put_literal(reqbuf, p, obs_rt.zrt_str_make((&mut keyb64[0]) as *mut u8, keyn));
+    p = ws_put_literal(reqbuf, p, "\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    ws_send_all(&stream, reqbuf, p) catch |e| {
+        @free(reqraw, 1024);
+        return error.io;
+    };
+    @free(reqraw, 1024);
+    let rraw = @alloc(4096) catch |e| {
+        return error.bad_handshake;
+    };
+    var rbuf: *mut u8 = rraw as *mut u8;
+    var total: usize = 0;
+    var found: i64 = -1;
+    while (total < 4096) {
+        let n = stream.recv(rbuf + total, 4096 - total) catch |e| {
+            return error.io;
+        };
+        if (n == 0) {
+            return error.bad_handshake;
+        }
+        total += n;
+        let view = obs_rt.zrt_str_make(rbuf, total);
+        if (text.find(view, "\r\n\r\n")) |idx| {
+            found = idx as i64;
+            break;
+        }
+    }
+    if (found < 0) {
+        return error.bad_handshake;
+    }
+    let resp = obs_rt.zrt_str_make(rbuf, total);
+    if (text.find(resp, " 101 ")) |_| {
+    } else {
+        return error.bad_handshake;
+    }
+    let accept = ws_header_value(resp, "Sec-WebSocket-Accept:") orelse {
+        return error.bad_handshake;
+    };
+    let expect = ws_client_accept_key(obs_rt.zrt_str_make((&mut keyb64[0]) as *mut u8, keyn));
+    if (text.eql(accept, expect) == false) {
+        @free(rraw, 4096);
+        return error.bad_handshake;
+    }
+    @free(rraw, 4096);
+    return WsClient { stream: stream };
+}
+
+#[test]
+fn test_ws_client_accept_vector() -> !void {
+    let a = ws_client_accept_key("dGhlIHNhbXBsZSBub25jZQ==");
+    if (text.eql(a, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")) {
+    } else {
+        return error.ws_test_failed;
+    }
+    let b = ws_client_accept_key("dGhlIHNhbXBsZSBub25jZQ==");
+    if (text.eql(b, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") == false) {
+        return error.ws_test_failed;
+    }
+    return;
+}
+
+fn ws_test_mask_roundtrip() -> bool {
+    var buf: [8]u8 = [8]u8{ 104, 101, 108, 108, 111, 0, 0, 0 };
+    let mask: [4]u8 = [4]u8{ 1, 2, 3, 4 };
+    let before = obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, 5);
+    var orig: [5]u8 = [5]u8{ 104, 101, 108, 108, 111 };
+    ws_mask_bytes((&mut buf[0]) as *mut u8, 5, mask);
+    ws_mask_bytes((&mut buf[0]) as *mut u8, 5, mask);
+    var i: usize = 0;
+    while (i < 5) {
+        if (buf[i] != orig[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+#[test]
+fn test_ws_client_mask_roundtrip() -> !void {
+    if (ws_test_mask_roundtrip() == false) {
+        return error.ws_test_failed;
+    }
+    return;
+}
+
+fn ws_test_build_frame(opcode: i32, payload: str, expect_hdr: u8) -> bool {
+    var out: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let mask: [4]u8 = [4]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
+    let n = ws_build_client_frame(opcode, payload, mask, (&mut out[0]) as *mut u8, 64) catch |e| {
+        return false;
+    };
+    if (n != 2 + 4 + @len(payload)) {
+        return false;
+    }
+    if (out[0] != expect_hdr) {
+        return false;
+    }
+    if ((out[1] & 0x80) == 0) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < @len(payload)) {
+        let masked = payload[i] ^ ws_mask_at(mask, i);
+        if (out[6 + i] != masked) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+#[test]
+fn test_ws_client_frame_build() -> !void {
+    if (ws_test_build_frame(WS_OP_TEXT, "hello", 0x81) == false) {
+        return error.ws_test_failed;
+    }
+    if (ws_test_build_frame(WS_OP_BINARY, "hi", 0x82) == false) {
+        return error.ws_test_failed;
+    }
+    if (ws_test_build_frame(WS_OP_PING, "p", 0x89) == false) {
+        return error.ws_test_failed;
+    }
+    if (ws_test_build_frame(WS_OP_CLOSE, "\x03\xe8", 0x88) == false) {
+        return error.ws_test_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_ws_parse_server_frames() -> !void {
+    let h1 = "\x81\x05hello";
+    let a = ws_parse_header(h1) catch |e| {
+        return error.ws_test_failed;
+    };
+    if (a.opcode != WS_OP_TEXT or a.len != 5 or a.fin == false or a.masked) {
+        return error.ws_test_failed;
+    }
+    let h2 = "\x82\x7e\x00\x80";
+    let b = ws_parse_header(h2) catch |e| {
+        return error.ws_test_failed;
+    };
+    if (b.opcode != WS_OP_BINARY or b.len != 128 or b.hdr_len != 4) {
+        return error.ws_test_failed;
+    }
+    let h3 = "\x88\x02\x03\xe8";
+    let c = ws_parse_header(h3) catch |e| {
+        return error.ws_test_failed;
+    };
+    if (c.opcode != WS_OP_CLOSE or c.len != 2) {
+        return error.ws_test_failed;
+    }
+    let masked = "\x81\x85\x00\x00\x00\x00hello";
+    let d = ws_parse_header(masked) catch |e| {
+        return error.ws_test_failed;
+    };
+    if (d.masked == false) {
+        return error.ws_test_failed;
+    }
+    return;
+}
+
+fn ws_test_fragmented() -> bool {
+    let h = "\x01\x05hello";
+    let r = ws_parse_header(h) catch |e| {
+        return false;
+    };
+    if (r.fin) {
+        return false;
+    }
+    return true;
+}
+
+#[test]
+fn test_ws_client_fragmented_detection() -> !void {
+    if (ws_test_fragmented() == false) {
+        return error.ws_test_failed;
+    }
+    return;
+}
+
+fn ws_test_bad_handshake_status() -> bool {
+    let resp = "HTTP/1.1 400 Bad Request\r\n\r\n";
+    if (text.find(resp, " 101 ")) |_| {
+        return false;
+    }
+    return true;
+}
+
+#[test]
+fn test_ws_client_bad_handshake() -> !void {
+    if (ws_test_bad_handshake_status() == false) {
+        return error.ws_test_failed;
+    }
+    // accept 不匹配同样应失败（通过 accept 比较语义）。
+    let expect = ws_client_accept_key("dGhlIHNhbXBsZSBub25jZQ==");
+    if (text.eql(expect, "wrong-accept")) {
+        return error.ws_test_failed;
+    }
+    return;
+}

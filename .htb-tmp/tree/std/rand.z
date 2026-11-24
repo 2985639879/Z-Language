@@ -1,0 +1,68 @@
+#![unsafe]
+
+//! Z M2-13 标准库：随机数（RFC-0014）。
+//!
+//! 基于 runtime `zrt_random_u64`（非密码学、线程安全 TLS PRNG）；
+//! `rand_below/rand_i64` 用拒绝采样避免取模偏置；`rand_shuffle_i64` Fisher–Yates。
+//! 限制（M2）：无 seed 控制（runtime 自播种）、无加密安全承诺（M3）。
+
+import std.obs_rt;
+
+/// 原始 u64（非密码学）。
+pub fn rand_u64() -> u64 {
+    return obs_rt.zrt_random_u64();
+}
+
+/// [0, n) 均匀随机；n==0 返回 0。拒绝采样避免偏置。
+pub fn rand_below(n: u64) -> u64 {
+    if (n == 0) {
+        return 0;
+    }
+    let limit = 18446744073709551615 - (18446744073709551615 % n);
+    var x = rand_u64();
+    while (x >= limit) {
+        x = rand_u64();
+    }
+    return x % n;
+}
+
+/// [min, max) 均匀随机；min>=max 返回 min。
+pub fn rand_i64(min: i64, max: i64) -> i64 {
+    if (max <= min) {
+        return min;
+    }
+    let span = (max - min) as u64;
+    return min + (rand_below(span) as i64);
+}
+
+/// Fisher–Yates 原地洗牌（i64 缓冲，指针参数）。
+pub fn rand_shuffle_i64(p: *mut i64, len: usize) -> void {
+    if (len < 2) {
+        return;
+    }
+    var i = len;
+    while (i > 1) {
+        i -= 1;
+        let j = rand_below((i + 1) as u64) as usize;
+        let tmp = *(p + i);
+        * (p + i) = *(p + j);
+        * (p + j) = tmp;
+    }
+}
+
+#[test]
+fn test_rand_ranges() -> !void {
+    var i: usize = 0;
+    while (i < 200) {
+        let a = rand_below(10);
+        if (a >= 10) {
+            return error.rand_test_failed;
+        }
+        let b = rand_i64(-5, 5);
+        if (b < -5 or b >= 5) {
+            return error.rand_test_failed;
+        }
+        i += 1;
+    }
+    return;
+}

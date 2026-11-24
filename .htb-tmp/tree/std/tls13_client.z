@@ -1,0 +1,3093 @@
+#![unsafe]
+
+//! Z M3-48 标准库：TLS 1.3 客户端握手（规范 §18.2；RFC 8446 §4）。
+//!
+//! 阶段 1（本文件当前能力）：完整 **ClientHello / ServerHello / ECDH / 握手密钥 /
+//! 解密服务器加密握手消息 / 校验 server Finished / 发送 client Finished / 应用数据**。
+//!
+//! 已与 `openssl s_server -tls1_3` 互操作验证（见 `tests/tls13/`）。
+//!
+//! **安全边界（必须知道）**：
+//! * 不校验证书链与主机名（`x509` 只做结构解析）→ 不可用于生产；
+//! * Finished 校验有效，证明对端持有握手密钥（可防被动窃听者伪造记录）。
+//!
+//! 编码注意事项（Z 当前实现约束，见 docs/m1-language.md §15.1）：
+//! * 不使用出参（out-param），全部以「结构体返回值」表达结果；
+//! * 不通过 `*mut [N]T` 写数组元素（M3-47 已修，但此处仍以按值返回为主，便于阅读）；
+//! * 指针偏移写统一 `*(p + i) = v`。
+
+import std.crl;
+import std.crypto;
+import std.fs;
+import std.io;
+import std.net;
+import std.obs_rt;
+import std.p256;
+import std.p384;
+import std.rsa;
+import std.process;
+import std.tls;
+import std.tls13;
+import std.time;
+import std.x25519;
+import std.x509;
+
+error ClientError {
+    io
+    protocol
+    auth_failed
+    unsupported
+    too_large
+}
+
+const CS_AES128: u16 = 0x1301;
+const CS_CHACHA: u16 = 0x1303;
+const GRP_X25519: u16 = 0x001d;
+/// 记录缓冲上限。
+const REC_CAP: usize = 17000;
+
+// ---------------------------------------------------------------------------
+// 字节工具（全部返回值/偏移，不用出参）
+// ---------------------------------------------------------------------------
+
+fn p8(p: *mut u8, off: usize, v: u8) -> usize {
+    *(p + off) = v;
+    return off + 1;
+}
+
+fn p16(p: *mut u8, off: usize, v: u16) -> usize {
+    let hi: u8 = ((v >> 8) & 0xFF) as u8;
+    let lo: u8 = (v & 0xFF) as u8;
+    * (p + off) = hi;
+    * (p + off + 1) = lo;
+    return off + 2;
+}
+
+fn p24(p: *mut u8, off: usize, v: usize) -> usize {
+    let b0: u8 = (((v >> 16) & 0xFF) as u32) as u8;
+    let b1: u8 = (((v >> 8) & 0xFF) as u32) as u8;
+    let b2: u8 = ((v & 0xFF) as u32) as u8;
+    * (p + off) = b0;
+    * (p + off + 1) = b1;
+    * (p + off + 2) = b2;
+    return off + 3;
+}
+
+fn cp(dst: *mut u8, off: usize, src: *mut u8, n: usize) -> usize {
+    var i: usize = 0;
+    while (i < n) {
+        *(dst + off + i) = *(src + i);
+        i += 1;
+    }
+    return off + n;
+}
+
+fn g8(p: *mut u8, off: usize) -> u8 {
+    return *(p + off);
+}
+
+fn g16(p: *mut u8, off: usize) -> u16 {
+    let hi: u16 = (*(p + off)) as u16;
+    let lo: u16 = (*(p + off + 1)) as u16;
+    return (hi << 8) |lo;
+}
+
+fn g24(p: *mut u8, off: usize) -> usize {
+    let b0: usize = (*(p + off)) as usize;
+    let b1: usize = (*(p + off + 1)) as usize;
+    let b2: usize = (*(p + off + 2)) as usize;
+    return (b0 << 16)| (b1 << 8) |b2;
+}
+
+fn z32() -> [32]u8 {
+    return [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+}
+
+fn cpy32(dst: *mut u8, src: *mut u8) {
+    var i: usize = 0;
+    while (i < 32) {
+        *(dst + i) = *(src + i);
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ClientHello
+// ---------------------------------------------------------------------------
+
+/// 构造 ClientHello 握手消息（含 4 字节握手头），返回总长度。
+fn build_client_hello(host: str, pubkey: *mut u8, random: *mut u8, out: *mut u8) -> usize {
+    var o: usize = 4; // 握手头预留
+    o = p16(out, o, 0x0303); // legacy_version
+    o = cp(out, o, random, 32);
+    // legacy_session_id：32 字节（取 random 复用，避免额外熵）
+    o = p8(out, o, 32);
+    o = cp(out, o, random, 32);
+    // cipher_suites
+    o = p16(out, o, 4);
+    o = p16(out, o, CS_AES128);
+    o = p16(out, o, CS_CHACHA);
+    // compression_methods = [null]
+    o = p8(out, o, 1);
+    o = p8(out, o, 0);
+    // 扩展长度占位
+    let elen_off = o;
+    o = p16(out, o, 0);
+    let ext_start = o;
+
+    // server_name
+    let hl = @len(host);
+    o = p16(out, o, 0x0000);
+    o = p16(out, o, (hl + 5) as u16);
+    o = p16(out, o, (hl + 3) as u16);
+    o = p8(out, o, 0);
+    o = p16(out, o, hl as u16);
+    var hi: usize = 0;
+    while (hi < hl) {
+        *(out + o + hi) = host[hi];
+        hi += 1;
+    }
+    o = o + hl;
+
+    // supported_groups: x25519
+    o = p16(out, o, 0x000a);
+    o = p16(out, o, 4);
+    o = p16(out, o, 2);
+    o = p16(out, o, GRP_X25519);
+
+    // signature_algorithms
+    o = p16(out, o, 0x000d);
+    o = p16(out, o, 10);
+    o = p16(out, o, 8);
+    o = p16(out, o, 0x0403);
+    o = p16(out, o, 0x0804);
+    o = p16(out, o, 0x0401);
+    o = p16(out, o, 0x0503);
+
+    // supported_versions: TLS 1.3
+    o = p16(out, o, 0x002b);
+    o = p16(out, o, 3);
+    o = p8(out, o, 2);
+    o = p16(out, o, 0x0304);
+
+    // ALPN：application_layer_protocol_negotiation（RFC 7301）
+    // ext_data = ProtocolNameList: uint16 len ‖ (uint8 len ‖ name)*
+    o = p16(out, o, 0x0010);
+    o = p16(out, o, 11); // ext_data 长度 = 2(list len) + 1(name len) + 8
+    o = p16(out, o, 9); // ProtocolNameList 长度 = 1 + 8
+    o = p8(out, o, 8); // "http/1.1"
+    let alpn_proto = "http/1.1";
+    var ai: usize = 0;
+    while (ai < 8) {
+        *(out + o + ai) = alpn_proto[ai];
+        ai += 1;
+    }
+    o = o + 8;
+
+    // key_share (x25519)
+    o = p16(out, o, 0x0033);
+    o = p16(out, o, 38);
+    o = p16(out, o, 36);
+    o = p16(out, o, GRP_X25519);
+    o = p16(out, o, 32);
+    o = cp(out, o, pubkey, 32);
+
+    let ext_total = o - ext_start;
+    let ehi: u8 = ((ext_total >> 8) & 0xFF) as u8;
+    let elo: u8 = (ext_total & 0xFF) as u8;
+    * (out + elen_off) = ehi;
+    * (out + elen_off + 1) = elo;
+
+    let body = o - 4;
+    * (out + 0) = 1; // handshake type client_hello
+    * (out + 1) = (((body >> 16) & 0xFF) as u32) as u8;
+    * (out + 2) = (((body >> 8) & 0xFF) as u32) as u8;
+    * (out + 3) = ((body & 0xFF) as u32) as u8;
+    return o;
+}
+
+// ---------------------------------------------------------------------------
+// ServerHello 解析
+// ---------------------------------------------------------------------------
+
+struct SrvHello {
+    cipher: u16
+    pubkey: [32]u8
+    /// 握手消息总长度（含 4 字节头）。
+    msg_len: usize
+    ok: bool
+}
+
+fn parse_server_hello(buf: *mut u8, avail: usize) -> SrvHello {
+    var sh = SrvHello { cipher: 0, pubkey: z32(), msg_len: 0, ok: false };
+    if (avail < 4 + 38) {
+        return sh;
+    }
+    if (g8(buf, 0) != 2) {
+        // server_hello
+        return sh;
+    }
+    let body = g24(buf, 1);
+    let total = 4 + body;
+    if (avail < total) {
+        return sh;
+    }
+    var o: usize = 4;
+    o += 2; // legacy_version
+    o += 32; // random
+    let sid_len: usize = (g8(buf, o)) as usize;
+    o += 1 + sid_len;
+    let cs = g16(buf, o);
+    o += 2;
+    o += 1; // compression
+    if (cs != CS_AES128 and cs != CS_CHACHA) {
+        return sh;
+    }
+    let ext_total: usize = (g16(buf, o)) as usize;
+    o += 2;
+    let ext_end = o + ext_total;
+    var pubkey: [32]u8 = z32();
+    var have = false;
+    while (o + 4 <= ext_end) {
+        let et = g16(buf, o);
+        let el: usize = (g16(buf, o + 2)) as usize;
+        o += 4;
+        if (et == 0x0033 and el >= 36) {
+            let grp = g16(buf, o);
+            let kl: usize = (g16(buf, o + 2)) as usize;
+            if (grp == GRP_X25519 and kl == 32) {
+                var k: usize = 0;
+                while (k < 32) {
+                    pubkey[k] = g8(buf, o + 4 + k);
+                    k += 1;
+                }
+                have = true;
+            }
+        }
+        o += el;
+    }
+    if (have == false) {
+        return sh;
+    }
+    return SrvHello { cipher: cs, pubkey: pubkey, msg_len: total, ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// 记录读写
+// ---------------------------------------------------------------------------
+
+fn send_all(fd: i64, buf: *mut u8, n: usize) -> ClientError!void {
+    var sent: usize = 0;
+    while (sent < n) {
+        let w = net.zrt_net_send(fd, buf + sent, n - sent);
+        if (w <= 0) {
+            return error.io;
+        }
+        sent = sent + (w as usize);
+    }
+    return;
+}
+
+/// 读满一条记录（含 5 字节头），返回整条记录长度。
+fn read_record(fd: i64, buf: *mut u8, cap: usize) -> ClientError!usize {
+    var have: usize = 0;
+    while (have < 5) {
+        let r = net.zrt_net_recv(fd, buf + have, 5 - have);
+        if (r <= 0) {
+            return error.io;
+        }
+        have = have + (r as usize);
+    }
+    let body: usize = (g16(buf, 3)) as usize;
+    let total = 5 + body;
+    if (total > cap) {
+        return error.too_large;
+    }
+    while (have < total) {
+        let r = net.zrt_net_recv(fd, buf + have, total - have);
+        if (r <= 0) {
+            return error.io;
+        }
+        have = have + (r as usize);
+    }
+    return total;
+}
+
+// ---------------------------------------------------------------------------
+// 握手阶段的密钥（客户端视角）
+// ---------------------------------------------------------------------------
+
+struct HsKeys {
+    client_key: [16]u8
+    client_iv: [12]u8
+    client_finished: [32]u8
+    server_key: [16]u8
+    server_iv: [12]u8
+    server_finished: [32]u8
+    ok: bool
+}
+
+fn empty_hs_keys() -> HsKeys {
+    return HsKeys {
+        client_key: [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        client_iv: [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        client_finished: z32(),
+        server_key: [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        server_iv: [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        server_finished: z32(),
+        ok: false,
+    };
+}
+
+fn derive_label(secret: *mut u8, label: str, out: *mut u8, n: usize) -> bool {
+    return crypto.crypto_tls13_expand_label(obs_rt.zrt_str_make(secret, 32), label, "", out, n,);
+}
+
+/// 由 ECDH 共享密钥与握手 transcript hash 派生握手阶段密钥。
+fn hs_keys(ecdh: *mut u8, th: *mut u8) -> HsKeys {
+    var keys = empty_hs_keys();
+    var salt: [32]u8 = z32();
+    var ikm: [32]u8 = z32();
+    var empty_th: [32]u8 = z32();
+    crypto.crypto_sha256("", (&mut empty_th[0]) as *mut u8);
+
+    var early: [32]u8 = z32();
+    crypto.crypto_hkdf_extract(obs_rt.zrt_str_make((&mut salt[0]) as *mut u8, 32), obs_rt.
+        zrt_str_make((&mut ikm[0]) as *mut u8, 32), (&mut early[0]) as *mut u8,);
+    var derived: [32]u8 = z32();
+    let d1 = crypto.crypto_tls13_expand_label(obs_rt.zrt_str_make((&mut early[0]) as *mut u8, 32),
+        "derived", obs_rt.zrt_str_make((&mut empty_th[0]) as *mut u8, 32), (&mut derived[0]) as *mut u8,
+        32,);
+    var hs: [32]u8 = z32();
+    crypto.crypto_hkdf_extract(obs_rt.zrt_str_make((&mut derived[0]) as *mut u8, 32), obs_rt.
+        zrt_str_make(ecdh, 32), (&mut hs[0]) as *mut u8,);
+    var c_hs: [32]u8 = z32();
+    var s_hs: [32]u8 = z32();
+    let d2 = crypto.crypto_tls13_expand_label(obs_rt.zrt_str_make((&mut hs[0]) as *mut u8, 32),
+        "c hs traffic", obs_rt.zrt_str_make(th, 32), (&mut c_hs[0]) as *mut u8, 32,);
+    let d3 = crypto.crypto_tls13_expand_label(obs_rt.zrt_str_make((&mut hs[0]) as *mut u8, 32),
+        "s hs traffic", obs_rt.zrt_str_make(th, 32), (&mut s_hs[0]) as *mut u8, 32,);
+    if (d1 == false or d2 == false or d3 == false) {
+        return keys;
+    }
+    var ck: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var civ: [12]u8 = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var cfin: [32]u8 = z32();
+    var sk: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var siv: [12]u8 = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var sfin: [32]u8 = z32();
+    let f1 = derive_label((&mut c_hs[0]) as *mut u8, "key", (&mut ck[0]) as *mut u8, 16);
+    let f2 = derive_label((&mut c_hs[0]) as *mut u8, "iv", (&mut civ[0]) as *mut u8, 12);
+    let f3 = derive_label((&mut c_hs[0]) as *mut u8, "finished", (&mut cfin[0]) as *mut u8, 32);
+    let f4 = derive_label((&mut s_hs[0]) as *mut u8, "key", (&mut sk[0]) as *mut u8, 16);
+    let f5 = derive_label((&mut s_hs[0]) as *mut u8, "iv", (&mut siv[0]) as *mut u8, 12);
+    let f6 = derive_label((&mut s_hs[0]) as *mut u8, "finished", (&mut sfin[0]) as *mut u8, 32);
+    if (f1 == false or f2 == false or f3 == false or f4 == false or f5 == false or f6 == false) {
+        return keys;
+    }
+    return HsKeys {
+        client_key: ck,
+        client_iv: civ,
+        client_finished: cfin,
+        server_key: sk,
+        server_iv: siv,
+        server_finished: sfin,
+        ok: true,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 调试辅助（仅在 Z_TLS13_DEBUG=1 时输出；用于互操作排障）
+// ---------------------------------------------------------------------------
+
+fn dbg_on() -> bool {
+    if (process.proc_env("Z_TLS13_DEBUG"))| v | {
+        return @len(v) > 0 and v[0] == 49; // '1'
+    }
+    return false;
+}
+
+fn dbg_hex(label: str, p: *mut u8, n: usize) {
+    if (dbg_on() == false) {
+        return;
+    }
+    let digits = "0123456789abcdef";
+    var buf: [520]u8 = [520]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let maxn = if (n > 256) {
+        256 as usize
+    } else {
+        n
+    };
+    var i: usize = 0;
+    while (i < maxn) {
+        let v = *(p + i);
+        buf[i * 2] = digits[((v >> 4) as usize)];
+        buf[i * 2 + 1] = digits[((v & 15) as usize)];
+        i += 1;
+    }
+    io.print(label);
+    io.println(obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, maxn * 2));
+}
+
+// ---------------------------------------------------------------------------
+// 握手驱动（阶段 2）
+// ---------------------------------------------------------------------------
+
+/// 连接对象（应用数据阶段）。
+pub struct Conn {
+    fd: i64
+    cipher: u16
+    use_chacha: bool
+    wkey: [16]u8
+    wiv: [12]u8
+    rkey: [16]u8
+    riv: [12]u8
+    /// 应用流量密钥（用于 KeyUpdate 前进一代）
+    wsecret: [32]u8
+    rsecret: [32]u8
+    wseq: u64
+    rseq: u64
+    /// 记录读取缓冲 + 已读字节数
+    rbuf: *mut u8
+    rlen: usize
+    /// 明文缓冲
+    pbuf: *mut u8
+    /// 已解出的应用数据长度与读取偏移
+    plen: usize
+    poff: usize
+    /// 服务器首张证书的主机名匹配（1 命中 / 0 不命中 / -1 无 SAN 无 CN）与有效期（1 有效 / 0 过期）。
+    cert_host: i32
+    cert_time: i32
+    /// 是否收到并解析了证书。
+    cert_seen: bool
+    /// CertificateVerify 验签结果：1 通过、0 失败、-1 不支持的算法、-2 未收到。
+    cert_verify: i32
+    /// 证书链验证结果（X509_CHAIN_* 或 -2 表示未提供信任锚）。
+    cert_chain: i32
+    /// 叶证书是否允许 TLS 服务器认证（EKU）：1 允许、0 不允许、-1 未收到证书。
+    cert_eku: i32
+    /// 吊销检查结果：1 未吊销、0 已吊销、-1 未提供 CRL 或未收到证书。
+    cert_revoked: i32
+    /// 服务器选择的 ALPN 协议（空串表示未协商）。
+    alpn: [16]u8
+    alpn_len: usize
+    ok: bool
+}
+
+fn new_conn(fd: i64) -> Conn {
+    return Conn {
+        fd: fd,
+        cipher: 0,
+        use_chacha: false,
+        wkey: [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        wiv: [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        rkey: [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        riv: [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        wsecret: [32]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        },
+        rsecret: [32]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        },
+        wseq: 0,
+        rseq: 0,
+        rbuf: (0 as usize) as *mut u8,
+        rlen: 0,
+        pbuf: (0 as usize) as *mut u8,
+        plen: 0,
+        poff: 0,
+        cert_host: -2,
+        cert_time: -1,
+        cert_seen: false,
+        cert_verify: -2,
+        cert_chain: -2,
+        cert_eku: -1,
+        cert_revoked: -1,
+        alpn: [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        alpn_len: 0,
+        ok: false,
+    };
+}
+
+/// transcript 累积器（堆缓冲 + 长度）。
+struct Tr {
+    buf: *mut u8
+    len: usize
+    cap: usize
+}
+
+fn tr_new(cap: usize) -> Tr {
+    var t = Tr { buf: (0 as usize) as *mut u8, len: 0, cap: 0 };
+    let raw = @alloc(cap) catch |e| {
+        return t;
+    };
+    t.buf = raw as *mut u8;
+    t.cap = cap;
+    return t;
+}
+
+fn tr_add(t: *mut Tr, data: *mut u8, n: usize) -> bool {
+    if ((*t).len + n >(*t).cap) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        *((*t).buf + (*t).len + i) = *(data + i);
+        i += 1;
+    }
+    (*t).len = (*t).len + n;
+    return true;
+}
+
+fn tr_hash(t: *mut Tr, out: *mut u8) {
+    if ((*t).len == 0) {
+        crypto.crypto_sha256("", out);
+        return;
+    }
+    crypto.crypto_sha256(obs_rt.zrt_str_make((*t).buf, (*t).len), out);
+}
+
+/// 一条已解出的记录（明文或其内层类型）。
+struct PlainRec {
+    len: usize
+    ctype: u8
+    ok: bool
+}
+
+/// 读一条记录；若 `enc` 为真按当前读密钥解密。
+/// `rbuf`/`rlen` 由调用方维护（跨调用保留半条记录）。
+fn next_record(fd: i64, rbuf: *mut u8, rlen: *mut usize, enc: bool, use_chacha: bool, rkey: *mut u8,
+    riv: *mut u8, seq: u64, out: *mut u8, cap: usize,) -> PlainRec {
+    var have = *rlen;
+    // 补齐 5 字节头
+    while (have < 5) {
+        let r = net.zrt_net_recv(fd, rbuf + have, 5 - have);
+        if (r <= 0) {
+            return PlainRec { len: 0, ctype: 0, ok: false };
+        }
+        have = have + (r as usize);
+    }
+    let body: usize = (g16(rbuf, 3)) as usize;
+    let total = 5 + body;
+    if (total > REC_CAP) {
+        return PlainRec { len: 0, ctype: 0, ok: false };
+    }
+    while (have < total) {
+        let r = net.zrt_net_recv(fd, rbuf + have, total - have);
+        if (r <= 0) {
+            return PlainRec { len: 0, ctype: 0, ok: false };
+        }
+        have = have + (r as usize);
+    }
+    * rlen = 0;
+    // 中间盒兼容用的 dummy ChangeCipherSpec（type=20）始终是**明文**记录，
+    // 即使在握手密钥生效之后也可能出现，必须不参与解密、也不消耗序号。
+    if (g8(rbuf, 0) == 20) {
+        if (body > cap) {
+            return PlainRec { len: 0, ctype: 0, ok: false };
+        }
+        var ci0: usize = 0;
+        while (ci0 < body) {
+            *(out + ci0) = *(rbuf + 5 + ci0);
+            ci0 += 1;
+        }
+        return PlainRec { len: body, ctype: 20, ok: true };
+    }
+    if (enc == false) {
+        if (body > cap) {
+            return PlainRec { len: 0, ctype: 0, ok: false };
+        }
+        var i: usize = 0;
+        while (i < body) {
+            *(out + i) = *(rbuf + 5 + i);
+            i += 1;
+        }
+        return PlainRec { len: body, ctype: g8(rbuf, 0), ok: true };
+    }
+    dbg_hex("dbg_rec=", rbuf, total);
+    if (dbg_on()) {
+        io.print("dbg_args enc=");
+        io.print_int((if (enc) {
+                1 as i64
+        } else {
+                0 as i64
+        }));
+        io.print(" chacha=");
+        io.print_int((if (use_chacha) {
+                1 as i64
+        } else {
+                0 as i64
+        }));
+        io.print(" seq=");
+        io.print_int(seq as i64);
+        io.print(" k0=");
+        io.print_int((*(rkey)) as i64);
+        io.print(" iv0=");
+        io.print_int((*(riv)) as i64);
+        io.print(" cap=");
+        io.print_int(cap as i64);
+        io.println("");
+    }
+    var ct: [1]u8 = [1]u8{ 0 };
+    let n = tls13.tls13_record_open(rkey, riv, seq, use_chacha, rbuf, total, out, cap, (&mut ct[
+        0]) as *mut u8);
+    if (dbg_on()) {
+        io.print("dbg_open n=");
+        io.print_int(n as i64);
+        io.print(" ct=");
+        io.print_int(ct[0] as i64);
+        io.print(" total=");
+        io.print_int(total as i64);
+        io.println("");
+    }
+    if (n == 0 and ct[0] == 0) {
+        return PlainRec { len: 0, ctype: 0, ok: false };
+    }
+    return PlainRec { len: n, ctype: ct[0], ok: true };
+}
+
+/// 握手结果（内部）。
+pub struct HsOut {
+    conn: Conn
+    ok: bool
+    err: u8
+}
+
+fn hs_fail(fd: i64, code: u8) -> HsOut {
+    let _c = net.zrt_net_close(fd);
+    return HsOut { conn: new_conn(-1), ok: false, err: code };
+}
+
+/// 建立 TLS 1.3 连接并完成握手。返回的连接可用于 `client_write`/`client_read`。
+///
+/// `err` 语义：1=io、2=protocol、3=auth_failed、4=unsupported、5=too_large。
+pub fn tls13_connect(host: str, port: u16) -> HsOut {
+    return tls13_connect_mode(host, port, false);
+}
+
+/// 严格模式：若收到服务器证书而主机名不匹配或已过期，则**拒绝连接**（`err=5`）。
+///
+/// 仍然**没有签名校验**（M4），所以严格模式只能挡住"证书明显是别人的/过期的"这类错误，
+/// 不能挡住伪造证书——这一点在文档中明确说明，不要当作生产级校验。
+pub fn tls13_connect_strict(host: str, port: u16) -> HsOut {
+    return tls13_connect_mode(host, port, true);
+}
+
+/// 显式选择模式的入口（供测试/工具使用；`strict` 语义见 `tls13_connect_strict`）。
+pub fn tls13_connect_mode_public(host: str, port: u16, strict: bool) -> HsOut {
+    return tls13_connect_mode(host, port, strict);
+}
+
+/// 系统默认 CA bundle 路径（按顺序尝试第一个存在的）。
+pub fn tls13_system_bundle_path() -> str {
+    if (fs.fs_exists("/etc/ssl/certs/ca-certificates.crt")) {
+        return "/etc/ssl/certs/ca-certificates.crt";
+    }
+    if (fs.fs_exists("/etc/pki/tls/certs/ca-bundle.crt")) {
+        return "/etc/pki/tls/certs/ca-bundle.crt";
+    }
+    if (fs.fs_exists("/etc/ssl/cert.pem")) {
+        return "/etc/ssl/cert.pem";
+    }
+    return "";
+}
+
+/// 用宿主系统的 CA bundle 作为信任锚连接（零配置，前提是系统装有 CA 证书）。
+///
+/// 找不到 bundle 时返回 `err=7`。语义与 `tls13_connect_trusted` 相同（严格校验 + 链必须通过）。
+pub fn tls13_connect_system(host: str, port: u16) -> HsOut {
+    let path = tls13_system_bundle_path();
+    if (@len(path) == 0) {
+        return HsOut { conn: new_conn(-1), ok: false, err: 7 };
+    }
+    let text = fs.fs_read_file(path) catch |e| {
+        return HsOut { conn: new_conn(-1), ok: false, err: 7 };
+    };
+    let raw = @alloc(@len(text) + 1) catch |e| {
+        return HsOut { conn: new_conn(-1), ok: false, err: 1 };
+    };
+    let buf: *mut u8 = raw as *mut u8;
+    var i: usize = 0;
+    while (i < @len(text)) {
+        *(buf + i) = text[i];
+        i += 1;
+    }
+    let out = tls13_connect_trusted(host, port, buf, @len(text));
+    @free(raw, @len(text) + 1);
+    return out;
+}
+
+/// 带信任锚的连接（信任锚 = 调用方信任的签发者证书 DER）。
+///
+/// 要求：证书主机名匹配 + 有效期 + CertificateVerify 验签 + **证书由该信任锚签发**。
+/// 任一不满足即拒绝（`err=6`）。这使客户端可以用钉住的 CA/自签证书做真实校验，
+/// 而不依赖系统 CA bundle（那部分仍未实现，M4）。
+/// 带信任锚 + **CRL 吊销检查**的连接：叶证书序列号在 CRL 中被吊销则拒绝（`err=5`）。
+pub fn tls13_connect_trusted_crl(host: str, port: u16, trust_der: *mut u8, trust_len: usize,
+    crl_der: *mut u8, crl_len: usize,) -> HsOut {
+    return tls13_connect_full(host, port, true, trust_der, trust_len, crl_der, crl_len);
+}
+
+pub fn tls13_connect_trusted(host: str, port: u16, trust_der: *mut u8, trust_len: usize,) -> HsOut {
+    return tls13_connect_full(host, port, true, trust_der, trust_len, (0 as usize) as *mut u8, 0);
+}
+
+fn tls13_connect_mode(host: str, port: u16, strict: bool) -> HsOut {
+    return tls13_connect_full(host, port, strict, (0 as usize) as *mut u8, 0, (0 as usize) as *mut u8,
+        0);
+}
+
+fn tls13_connect_full(host: str, port: u16, strict: bool, trust_der: *mut u8, trust_len: usize,
+    crl_der: *mut u8, crl_len: usize,) -> HsOut {
+    let fd = net.zrt_net_connect(host, port);
+    if (fd < 0) {
+        return HsOut { conn: new_conn(-1), ok: false, err: 1 };
+    }
+    let rbuf_raw = @alloc(REC_CAP) catch |e| {
+        return hs_fail(fd, 1);
+    };
+    let rbuf: *mut u8 = rbuf_raw as *mut u8;
+    let pbuf_raw = @alloc(REC_CAP) catch |e| {
+        return hs_fail(fd, 1);
+    };
+    let pbuf: *mut u8 = pbuf_raw as *mut u8;
+    let send_raw = @alloc(REC_CAP) catch |e| {
+        return hs_fail(fd, 1);
+    };
+    let sbuf: *mut u8 = send_raw as *mut u8;
+
+    // ---- 1) 生成密钥对与 ClientHello
+    var priv: [32]u8 = z32();
+    var rnd_ok = true;
+    crypto.crypto_secure_random((&mut priv[0]) as *mut u8, 32) catch |e| {
+        rnd_ok = false;
+    };
+    if (rnd_ok == false) {
+        return hs_fail(fd, 1);
+    }
+    var pubkey: [32]u8 = z32();
+    x25519.x25519_base((&mut priv[0]) as *mut u8, (&mut pubkey[0]) as *mut u8);
+    var random: [32]u8 = z32();
+    crypto.crypto_secure_random((&mut random[0]) as *mut u8, 32) catch |e| {
+        random = priv;
+    };
+
+    let ch_raw = @alloc(2048) catch |e| {
+        return hs_fail(fd, 1);
+    };
+    let ch: *mut u8 = ch_raw as *mut u8;
+    let ch_len = build_client_hello(host, (&mut pubkey[0]) as *mut u8, (&mut random[0]) as *mut u8,
+        ch);
+    let rn = tls13.tls13_record_encode_plain(22, ch, ch_len, sbuf, REC_CAP);
+    if (rn == 0) {
+        return hs_fail(fd, 2);
+    }
+    send_all(fd, sbuf, rn) catch |e| {
+        return hs_fail(fd, 1);
+    };
+
+    dbg_hex("dbg_ch=", ch, ch_len);
+    var tr = tr_new(65536);
+    if (tr_add(&mut tr, ch, ch_len) == false) {
+        return hs_fail(fd, 5);
+    }
+
+    // ---- 2) 读 ServerHello（明文记录）
+    var rl: usize = 0;
+    let sh_rec = next_record(fd, rbuf, &mut rl, false, false, rbuf, rbuf, 0, pbuf, REC_CAP);
+    if (sh_rec.ok == false or sh_rec.ctype != 22) {
+        return hs_fail(fd, 2);
+    }
+    var sh = parse_server_hello(pbuf, sh_rec.len);
+    if (sh.ok == false) {
+        return hs_fail(fd, 4);
+    }
+    dbg_hex("dbg_sh=", pbuf, sh.msg_len);
+    if (tr_add(&mut tr, pbuf, sh.msg_len) == false) {
+        return hs_fail(fd, 5);
+    }
+
+    // ---- 3) ECDH + 握手密钥
+    var ecdh: [32]u8 = z32();
+    x25519.x25519_scalarmult((&mut priv[0]) as *mut u8, (&mut sh.pubkey[0]) as *mut u8, (&mut ecdh
+        [0]) as *mut u8);
+    var th_hs: [32]u8 = z32();
+    tr_hash(&mut tr, (&mut th_hs[0]) as *mut u8);
+    dbg_hex("dbg_priv=", (&mut priv[0]) as *mut u8, 32);
+    dbg_hex("dbg_ecdh=", (&mut ecdh[0]) as *mut u8, 32);
+    dbg_hex("dbg_th_hs=", (&mut th_hs[0]) as *mut u8, 32);
+    dbg_hex("dbg_srv_pub=", (&mut sh.pubkey[0]) as *mut u8, 32);
+    var keys = hs_keys((&mut ecdh[0]) as *mut u8, (&mut th_hs[0]) as *mut u8);
+    dbg_hex("dbg_srv_key=", (&mut keys.server_key[0]) as *mut u8, 16);
+    dbg_hex("dbg_srv_iv=", (&mut keys.server_iv[0]) as *mut u8, 12);
+    if (keys.ok == false) {
+        return hs_fail(fd, 31);
+    }
+    let use_chacha = (sh.cipher == CS_CHACHA);
+
+    // ---- 4) 解密服务器握手消息流，直到 Finished
+    // 握手消息可能跨记录，也可能一条记录含多条消息：累积到 hbuf 并按 4 字节头切分。
+    let hbuf_raw = @alloc(65536) catch |e| {
+        return hs_fail(fd, 1);
+    };
+    let hbuf: *mut u8 = hbuf_raw as *mut u8;
+    var hlen: usize = 0;
+    var rseq: u64 = 0;
+    var got_fin = false;
+    var cert_seen = false;
+    var cert_host: i32 = -2;
+    var cert_time: i32 = -1;
+    var cert_eku: i32 = -1;
+    var cert_revoked: i32 = -1;
+    var alpn_bytes: [16]u8 = [16]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var alpn_len: usize = 0;
+    var cert_pub_ok = false;
+    var cert_pub_x: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var cert_pub_y: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var cert_verify: i32 = -2;
+    var cert_spki_off: usize = 0;
+    var cert_spki_len: usize = 0;
+    var cert_key_rsa = false;
+    var cert_key_ec = false;
+    var cert_chain: i32 = -2;
+    var leaf_ready = false;
+    // 叶证书单独拷到稳定缓冲（hbuf 会随握手推进被 memmove，偏移不能留到循环之后用）
+    let leaf_raw = @alloc(8192) catch |e| {
+        return hs_fail(fd, 1);
+    };
+    let leaf_buf: *mut u8 = leaf_raw as *mut u8;
+    var leaf_len: usize = 0;
+    // 中间证书（服务器 Certificate 消息里 leaf 之后的部分）
+    let certs_raw = @alloc(65536) catch |e| {
+        return hs_fail(fd, 1);
+    };
+    let certs_buf: *mut u8 = certs_raw as *mut u8;
+    var certs_used: usize = 0;
+    var extra_ptrs: [6] * mut u8 = [6] * mut u8 {
+        certs_buf, certs_buf, certs_buf, certs_buf, certs_buf, certs_buf
+    };
+    var extra_lens: [6]usize = [6]usize{ 0, 0, 0, 0, 0, 0 };
+    var n_extras: usize = 0;
+    var srv_fin: [32]u8 = z32();
+    var th_before_ccs: [32]u8 = z32();
+    var guard: usize = 0;
+    while (got_fin == false and guard < 32) {
+        guard += 1;
+        // 把读密钥拷到局部（Z 不允许同一结构体两个字段同时 &mut）
+        var sk: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        var siv: [12]u8 = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        var ski: usize = 0;
+        while (ski < 16) {
+            sk[ski] = keys.server_key[ski];
+            ski += 1;
+        }
+        var svi: usize = 0;
+        while (svi < 12) {
+            siv[svi] = keys.server_iv[svi];
+            svi += 1;
+        }
+        let rec = next_record(fd, rbuf, &mut rl, true, use_chacha, (&mut sk[0]) as *mut u8, (&mut siv
+            [0]) as *mut u8, rseq, pbuf, REC_CAP);
+        if (rec.ok == false) {
+            return hs_fail(fd, 32);
+        }
+        if (rec.ctype == 20) {
+            // 兼容中间盒的 dummy ChangeCipherSpec：明文记录，不消耗 AEAD 序号
+            continue;
+        }
+        rseq = rseq + 1;
+        if (rec.ctype != 22) {
+            return hs_fail(fd, 2);
+        }
+        if (hlen + rec.len > 65536) {
+            return hs_fail(fd, 5);
+        }
+        var ci: usize = 0;
+        while (ci < rec.len) {
+            *(hbuf + hlen + ci) = *(pbuf + ci);
+            ci += 1;
+        }
+        hlen = hlen + rec.len;
+
+        // 切分完整握手消息
+        var off: usize = 0;
+        while (off + 4 <= hlen) {
+            let mlen = 4 + g24(hbuf, off + 1);
+            if (off + mlen > hlen) {
+                break;
+            }
+            let mt = g8(hbuf, off);
+            if (mt == 20) {
+                // Finished
+                tr_hash(&mut tr, (&mut th_before_ccs[0]) as *mut u8);
+                var expect: [32]u8 = z32();
+                tls13.tls13_finished_verify_data((&mut keys.server_finished[0]) as *mut u8, (&mut th_before_ccs
+                    [0]) as *mut u8, (&mut expect[0]) as *mut u8,);
+                if (mlen < 4 + 32) {
+                    return hs_fail(fd, 2);
+                }
+                var diff: u8 = 0;
+                var k: usize = 0;
+                while (k < 32) {
+                    diff = diff | (expect[k] ^ g8(hbuf, off + 4 + k));
+                    k += 1;
+                }
+                if (diff != 0) {
+                    return hs_fail(fd, 33);
+                }
+                var mk: usize = 0;
+                while (mk < 32) {
+                    srv_fin[mk] = g8(hbuf, off + 4 + mk);
+                    mk += 1;
+                }
+                if (tr_add(&mut tr, hbuf + off, mlen) == false) {
+                    return hs_fail(fd, 5);
+                }
+                got_fin = true;
+                off = off + mlen;
+                break;
+            }
+            if (mt == 8) {
+                let proto = parse_alpn_from_ee(hbuf + off, mlen);
+                var pk: usize = 0;
+                while (pk < 16) {
+                    if (proto[pk] != 0) {
+                        alpn_len = pk + 1;
+                    }
+                    pk += 1;
+                }
+                if (alpn_len > 16) {
+                    alpn_len = 16;
+                }
+                alpn_bytes = proto;
+            }
+            if (mt == 15) {
+                if (dbg_on()) {
+                    io.print("dbg_cv pubok=");
+                    io.print_int((if (cert_pub_ok) {
+                            1 as i64
+                    } else {
+                            0 as i64
+                    }));
+                    io.println("");
+                }
+                if (cert_pub_ok) {
+                    var th_cv: [32]u8 = [32]u8{
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0
+                    };
+                    tr_hash(&mut tr, (&mut th_cv[0]) as *mut u8);
+                    cert_verify = verify_certificate_verify(hbuf + off, mlen, (&mut cert_pub_x[0])
+                        as *mut u8, (&mut cert_pub_y[0]) as *mut u8, (&mut th_cv[0]) as *mut u8,
+                        leaf_buf + cert_spki_off, cert_spki_len, cert_key_rsa,);
+                } else {
+                    cert_verify = -1;
+                }
+            }
+            if (mt == 11) {
+                // Certificate：记录主机名/有效期事实（签名校验仍缺，M4）
+                let now_ns = time.time_wall_clock_ns();
+                let now_secs: i64 = (now_ns / 1000000000) as i64;
+                let cc = check_certificate(hbuf + off, mlen, host, now_secs);
+                cert_seen = cc.seen;
+                cert_host = cc.host;
+                cert_time = cc.time_ok;
+                cert_eku = cc.eku_ok;
+                // 取首张证书公钥（供 CertificateVerify 验签）
+                let first_cert = first_cert_range(hbuf + off, mlen);
+                if (first_cert.ok) {
+                    // 收集 leaf 之后的所有证书（中间证书）
+                    var ei: usize = 0;
+                    while (ei < 6) {
+                        let er = nth_cert_range(hbuf + off, mlen, ei + 1);
+                        if (er.ok == false) {
+                            break;
+                        }
+                        if (er.len <= 8192 and certs_used + er.len <= 65536) {
+                            var ec: usize = 0;
+                            while (ec < er.len) {
+                                *(certs_buf + certs_used + ec) = *(hbuf + off + er.off + ec);
+                                ec += 1;
+                            }
+                            extra_ptrs[ei] = certs_buf + certs_used;
+                            extra_lens[ei] = er.len;
+                            certs_used = certs_used + er.len;
+                            n_extras = ei + 1;
+                        }
+                        ei += 1;
+                    }
+                    if (first_cert.len <= 8192) {
+                        var lc: usize = 0;
+                        while (lc < first_cert.len) {
+                            *(leaf_buf + lc) = *(hbuf + off + first_cert.off + lc);
+                            lc += 1;
+                        }
+                        leaf_len = first_cert.len;
+                        leaf_ready = true;
+                    }
+                    let pubk = cert_public_key(hbuf + off + first_cert.off, first_cert.len);
+                    if (pubk.ok) {
+                        cert_pub_ok = true;
+                        cert_pub_x = pubk.x;
+                        cert_pub_y = pubk.y;
+                        cert_spki_off = pubk.spki_off;
+                        cert_spki_len = pubk.spki_len;
+                        cert_key_rsa = pubk.is_rsa;
+                        cert_key_ec = pubk.is_ec;
+                        if (dbg_on()) {
+                            io.print("dbg_pub ok=");
+                            io.print_int((if (pubk.ok) {
+                                    1 as i64
+                            } else {
+                                    0 as i64
+                            }));
+                            io.print(" rsa=");
+                            io.print_int((if (pubk.is_rsa) {
+                                    1 as i64
+                            } else {
+                                    0 as i64
+                            }));
+                            io.print(" spki_len=");
+                            io.print_int(pubk.spki_len as i64);
+                            io.println("");
+                        }
+                    }
+                }
+            }
+            // 其它握手消息：仅纳入 transcript
+            if (tr_add(&mut tr, hbuf + off, mlen) == false) {
+                return hs_fail(fd, 5);
+            }
+            off = off + mlen;
+        }
+        // 丢弃已处理部分
+        if (off > 0) {
+            let rest = hlen - off;
+            var ri: usize = 0;
+            while (ri < rest) {
+                *(hbuf + ri) = *(hbuf + off + ri);
+                ri += 1;
+            }
+            hlen = rest;
+        }
+    }
+    if (got_fin == false) {
+        return hs_fail(fd, 2);
+    }
+
+    // ---- 4b) 证书链验证（提供信任锚时）：leaf ← intermediates ← 任一锚
+    if (trust_len > 0 and leaf_ready) {
+        let now_ns2 = time.time_wall_clock_ns();
+        let now2: i64 = (now_ns2 / 1000000000) as i64;
+        // 信任锚：可能是 PEM（可含多张证书）或单张 DER
+        let anchor_raw = @alloc(524288) catch |e| {
+            return hs_fail(fd, 1);
+        };
+        let anchor_buf: *mut u8 = anchor_raw as *mut u8;
+        var anchor_ptrs: [8] * mut u8 = [8] * mut u8 {
+            anchor_buf, anchor_buf, anchor_buf, anchor_buf, anchor_buf, anchor_buf, anchor_buf, anchor_buf
+        };
+        var anchor_lens: [8]usize = [8]usize{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        var n_anchors: usize = 0;
+        if (is_pem(trust_der, trust_len)) {
+            let set = x509.x509_pem_decode_all(trust_der, trust_len, anchor_buf, 524288);
+            n_anchors = set.count;
+            var ai: usize = 0;
+            while (ai < set.count) {
+                anchor_ptrs[ai] = anchor_buf + set.off[ai];
+                anchor_lens[ai] = set.len[ai];
+                ai += 1;
+            }
+        } else {
+            var ci2: usize = 0;
+            while (ci2 < trust_len and ci2 < 524288) {
+                *(anchor_buf + ci2) = *(trust_der + ci2);
+                ci2 += 1;
+            }
+            anchor_ptrs[0] = anchor_buf;
+            anchor_lens[0] = trust_len;
+            n_anchors = 1;
+        }
+        if (n_anchors > 0) {
+            let r = x509.x509_build_path(leaf_buf, leaf_len, (&mut extra_ptrs[0]) as [*] * mut u8, (
+                &mut extra_lens[0]) as *mut usize, n_extras, (&mut anchor_ptrs[0]) as [*] * mut u8, (
+                &mut anchor_lens[0]) as *mut usize, n_anchors, now2,);
+            if (r == x509.X509_PATH_OK) {
+                cert_chain = 1;
+            } else {
+                cert_chain = 0;
+            }
+        }
+    }
+
+    // ---- 4c) 吊销检查（提供 CRL 时）
+    if (crl_len > 0 and leaf_ready) {
+        var lcert = x509.x509_parse(leaf_buf, leaf_len) catch {
+            return hs_fail(fd, 3);
+        };
+        let ser = x509.x509_serial_range(leaf_buf, &mut lcert);
+        if (ser.ok) {
+            if (crl.crl_is_revoked(crl_der, crl_len, leaf_buf + ser.off, ser.len)) {
+                cert_revoked = 0;
+            } else {
+                cert_revoked = 1;
+            }
+        }
+    }
+
+    // ---- 5) 应用密钥（transcript 到 server Finished 为止）
+    var th_ap: [32]u8 = z32();
+    tr_hash(&mut tr, (&mut th_ap[0]) as *mut u8);
+    var ks = tls13.tls13_key_schedule((&mut ecdh[0]) as *mut u8, (&mut th_hs[0]) as *mut u8, (&mut th_ap
+        [0]) as *mut u8);
+
+    // ---- 6) 客户端 Finished
+    var cfin: [32]u8 = z32();
+    tls13.tls13_finished_verify_data((&mut keys.client_finished[0]) as *mut u8, (&mut th_ap[0])
+        as *mut u8, (&mut cfin[0]) as *mut u8,);
+    let fin_raw = @alloc(64) catch |e| {
+        return hs_fail(fd, 1);
+    };
+    let fin: *mut u8 = fin_raw as *mut u8;
+    * (fin + 0) = 20;
+    * (fin + 1) = 0;
+    * (fin + 2) = 0;
+    * (fin + 3) = 32;
+    var fk: usize = 0;
+    while (fk < 32) {
+        *(fin + 4 + fk) = cfin[fk];
+        fk += 1;
+    }
+    var ck: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var civ: [12]u8 = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var cki: usize = 0;
+    while (cki < 16) {
+        ck[cki] = keys.client_key[cki];
+        cki += 1;
+    }
+    var cvi: usize = 0;
+    while (cvi < 12) {
+        civ[cvi] = keys.client_iv[cvi];
+        cvi += 1;
+    }
+    let fn_rec = tls13.tls13_record_encode_aead((&mut ck[0]) as *mut u8, (&mut civ[0]) as *mut u8,
+        0, 22, use_chacha, fin, 36, sbuf, REC_CAP,);
+    if (fn_rec == 0) {
+        return hs_fail(fd, 2);
+    }
+    send_all(fd, sbuf, fn_rec) catch |e| {
+        return hs_fail(fd, 1);
+    };
+
+    // ---- 7) 组装连接对象（应用数据阶段使用 c ap / s ap 密钥）
+    var c = new_conn(fd);
+    c.cipher = sh.cipher;
+    c.use_chacha = use_chacha;
+    c.wkey = ks.client_ap.key;
+    c.wiv = ks.client_ap.iv;
+    c.rkey = ks.server_ap.key;
+    c.riv = ks.server_ap.iv;
+    c.wsecret = ks.client_ap_secret;
+    c.rsecret = ks.server_ap_secret;
+    c.wseq = 0;
+    c.rseq = 0;
+    c.rbuf = rbuf;
+    c.rlen = rl;
+    c.pbuf = pbuf;
+    c.plen = 0;
+    c.poff = 0;
+    c.cert_seen = cert_seen;
+    c.cert_host = cert_host;
+    c.cert_time = cert_time;
+    c.alpn = alpn_bytes;
+    c.alpn_len = alpn_len;
+    c.cert_verify = cert_verify;
+    c.cert_chain = cert_chain;
+    c.cert_eku = cert_eku;
+    c.cert_revoked = cert_revoked;
+    c.ok = true;
+    if (strict) {
+        var chain_ok = true;
+        if (trust_len > 0) {
+            chain_ok = (cert_chain == x509.X509_CHAIN_OK);
+        }
+        if (cert_seen == false or cert_host != 1 or cert_time != 1 or cert_verify != 1 or
+            chain_ok == false or cert_eku != 1 or cert_revoked == 0) {
+            // 严格模式：证书主机名不匹配/过期/缺失 → 拒绝（签名校验仍缺，见模块文档）
+            let _cl = net.zrt_net_close(fd);
+            var bad = new_conn(-1);
+            bad.cert_seen = cert_seen;
+            bad.cert_host = cert_host;
+            bad.cert_time = cert_time;
+            bad.cert_verify = cert_verify;
+            bad.cert_chain = cert_chain;
+            bad.cert_eku = cert_eku;
+            bad.cert_revoked = cert_revoked;
+            return HsOut { conn: bad, ok: false, err: 5 };
+        }
+    }
+    return HsOut { conn: c, ok: true, err: 0 };
+}
+
+// ---------------------------------------------------------------------------
+// 应用数据（阶段 3）
+// ---------------------------------------------------------------------------
+
+/// 写入应用数据（自动按 16KiB 分片）。返回 0 成功、1 io、2 protocol。
+pub fn client_write(c: *mut Conn, data: *mut u8, n: usize) -> u8 {
+    if ((*c).ok == false) {
+        return 2;
+    }
+    let rec_raw = @alloc(REC_CAP) catch |e| {
+        return 1;
+    };
+    let rec: *mut u8 = rec_raw as *mut u8;
+    var off: usize = 0;
+    while (off < n) {
+        var chunk = n - off;
+        if (chunk > 16384) {
+            chunk = 16384;
+        }
+        let rn = tls13.tls13_record_encode_aead((&mut (*c).wkey[0]) as *mut u8, (&mut (*c).wiv[0])
+            as *mut u8, (*c).wseq, 23, (*c).use_chacha, data + off, chunk, rec, REC_CAP,);
+        if (rn == 0) {
+            @free(rec_raw, REC_CAP);
+            return 2;
+        }
+        send_all((*c).fd, rec, rn) catch |e| {
+            @free(rec_raw, REC_CAP);
+            return 1;
+        };
+        (*c).wseq = (*c).wseq + 1;
+        off = off + chunk;
+    }
+    @free(rec_raw, REC_CAP);
+    return 0;
+}
+
+/// 读取应用数据明文；返回读取字节数（0 表示对端关闭或错误）。
+pub fn client_read(c: *mut Conn, out: *mut u8, cap: usize) -> usize {
+    if ((*c).ok == false) {
+        return 0;
+    }
+    // 先消费已解出的明文
+    if ((*c).poff < (*c).plen) {
+        var avail = (*c).plen - (*c).poff;
+        if (avail > cap) {
+            avail = cap;
+        }
+        var i: usize = 0;
+        while (i < avail) {
+            *(out + i) = *((*c).pbuf + (*c).poff + i);
+            i += 1;
+        }
+        (*c).poff = (*c).poff + avail;
+        return avail;
+    }
+    var guard: usize = 0;
+    while (guard < 16) {
+        guard += 1;
+        let rec = next_record((*c).fd, (*c).rbuf, &mut (*c).rlen, true, (*c).use_chacha, (&mut (
+            *c).rkey[0]) as *mut u8, (&mut (*c).riv[0]) as *mut u8, (*c).rseq, (*c).pbuf, REC_CAP,);
+        if (rec.ok == false) {
+            return 0;
+        }
+        if (rec.ctype == 20) {
+            continue;
+        }
+        (*c).rseq = (*c).rseq + 1;
+        if (rec.ctype == 23) {
+            (*c).plen = rec.len;
+            (*c).poff = 0;
+            var avail2 = rec.len;
+            if (avail2 > cap) {
+                avail2 = cap;
+            }
+            var k: usize = 0;
+            while (k < avail2) {
+                *(out + k) = *((*c).pbuf + k);
+                k += 1;
+            }
+            (*c).poff = avail2;
+            return avail2;
+        }
+        if (rec.ctype == 22) {
+            // 应用数据阶段的握手消息：KeyUpdate（type 24）
+            let mt = g8((*c).pbuf, 0);
+            if (mt == 24 and rec.len >= 5) {
+                let req = g8((*c).pbuf, 4);
+                advance_read_keys(c);
+                if (req == 1) {
+                    let _wu = client_key_update(c, 0);
+                }
+                continue;
+            }
+            continue;
+        }
+        if (rec.ctype == 21) {
+            // alert：对端关闭
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/// 关闭连接并释放缓冲；发送 `close_notify`（RFC 8446 §6.1）。
+pub fn client_close(c: *mut Conn) {
+    if ((*c).fd >= 0) {
+        // close_notify：alert(level=warning(1), description=close_notify(0))，
+        // 用当前写密钥加密为应用数据记录发送（尽力而为，不影响后续清理）。
+        var alert: [2]u8 = [2]u8{ 1, 0 };
+        let rec_raw = @alloc(256) catch |e| {
+            let _r2 = net.zrt_net_close((*c).fd);
+            (*c).fd = -1;
+            return;
+        };
+        let rec: *mut u8 = rec_raw as *mut u8;
+        let rn = tls13.tls13_record_encode_aead((&mut (*c).wkey[0]) as *mut u8, (&mut (*c).wiv[0])
+            as *mut u8, (*c).wseq, 21, // alert
+            (*c).use_chacha, (&mut alert[0]) as *mut u8, 2, rec, 256,);
+        if (rn > 0) {
+            (*c).wseq = (*c).wseq + 1;
+            send_all((*c).fd, rec, rn) catch |e| {
+                @free(rec_raw, 256);
+                let _r3 = net.zrt_net_close((*c).fd);
+                (*c).fd = -1;
+                return;
+            };
+        }
+        @free(rec_raw, 256);
+        let _r = net.zrt_net_close((*c).fd);
+        (*c).fd = -1;
+    }
+    if ((*c).rbuf != (0 as usize) as *mut u8) {
+        @free((*c).rbuf as [*]u8, REC_CAP);
+    }
+    if ((*c).pbuf != (0 as usize) as *mut u8) {
+        @free((*c).pbuf as [*]u8, REC_CAP);
+    }
+    (*c).ok = false;
+}
+
+/// 协商到的密码套件（0x1301 = AES-128-GCM，0x1303 = ChaCha20-Poly1305）。
+pub fn client_cipher(c: *mut Conn) -> u16 {
+    return (*c).cipher;
+}
+
+/// 服务器证书的主机名匹配结果：1 命中、0 不命中、-1 证书无 SAN/CN、-2 未收到证书。
+/// **注意**：主机名匹配不代表可信——签名校验尚未实现（M4）。
+pub fn client_cert_hostname(c: *mut Conn) -> i32 {
+    return (*c).cert_host;
+}
+
+/// 服务器证书在连接建立时刻是否处于有效期内：1 有效、0 过期/未生效、-1 未收到证书。
+pub fn client_cert_time_ok(c: *mut Conn) -> i32 {
+    return (*c).cert_time;
+}
+
+/// 是否收到并解析了服务器证书（结构层）。
+pub fn client_cert_seen(c: *mut Conn) -> bool {
+    return (*c).cert_seen;
+}
+
+/// CertificateVerify 验签结果：1 通过、0 失败、-1 算法不支持、-2 未收到。
+///
+/// 通过说明服务器持有该证书私钥（**不等于**证书由可信 CA 签发——信任锚/证书链仍未实现）。
+pub fn client_cert_verify_ok(c: *mut Conn) -> i32 {
+    return (*c).cert_verify;
+}
+
+/// 取证书 SubjectPublicKeyInfo 的 EC 点（0x04‖X‖Y，65 字节）。
+struct CertPub {
+    x: [32]u8
+    y: [32]u8
+    /// SPKI 公钥字节在证书内的偏移/长度（EC: 65 字节点；RSA: RSAPublicKey DER）
+    spki_off: usize
+    spki_len: usize
+    is_ec: bool
+    is_rsa: bool
+    ok: bool
+}
+
+fn cert_public_key(cert_der: *mut u8, cert_len: usize) -> CertPub {
+    var out = CertPub {
+        x: [32]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        },
+        y: [32]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        },
+        spki_off: 0,
+        spki_len: 0,
+        is_ec: false,
+        is_rsa: false,
+        ok: false,
+    };
+    var cert = x509.x509_parse(cert_der, cert_len) catch {
+        return out;
+    };
+    let spki = x509.x509_spki_bits_range(cert_der, &mut cert);
+    if (spki.ok == false) {
+        return out;
+    }
+    out.spki_off = spki.off;
+    out.spki_len = spki.len;
+    if (x509.x509_is_rsa(&mut cert)) {
+        out.is_rsa = true;
+        out.ok = true;
+        return out;
+    }
+    if (x509.x509_is_ec(&mut cert) == false) {
+        return out;
+    }
+    if ((*(cert_der + spki.off)) != 4) {
+        return out;
+    }
+    if (spki.len == 97) {
+        // P-384：只记录 SPKI 范围，验签时按 97 字节点处理
+        out.is_ec = true;
+        out.ok = true;
+        return out;
+    }
+    if (spki.len != 65) {
+        return out;
+    }
+    out.is_ec = true;
+    var i: usize = 0;
+    while (i < 32) {
+        out.x[i] = *(cert_der + spki.off + 1 + i);
+        out.y[i] = *(cert_der + spki.off + 33 + i);
+        i += 1;
+    }
+    out.ok = true;
+    return out;
+}
+
+/// 校验 CertificateVerify（RFC 8446 §4.4.3，仅 ecdsa_secp256r1_sha256）。
+///
+/// 待签内容 = 64×0x20 ‖ "TLS 1.3, server CertificateVerify" ‖ 0x00 ‖ transcript_hash，
+/// 签名值为 r‖s（各 32 字节），摘要算法 SHA-256。
+fn verify_certificate_verify(msg: *mut u8, mlen: usize, qx: *mut u8, qy: *mut u8, th: *mut u8,
+    rsa_spki: *mut u8, rsa_spki_len: usize, key_is_rsa: bool,) -> i32 {
+    if (mlen < 4 + 4) {
+        return 0;
+    }
+    let alg = g16(msg, 4);
+    // 0x0403 = ecdsa_secp256r1_sha256，0x0804 = rsa_pss_rsae_sha256
+    if (alg != 0x0403 and alg != 0x0804 and alg != 0x0503) {
+        return -1;
+    }
+    let sig_len: usize = (g16(msg, 6)) as usize;
+    if (sig_len == 0 or 8 + sig_len > mlen) {
+        return 0;
+    }
+    let content = @alloc(256) catch |e| {
+        return 0;
+    };
+    let cp: *mut u8 = content as *mut u8;
+    var i: usize = 0;
+    while (i < 64) {
+        *(cp + i) = 0x20;
+        i += 1;
+    }
+    let ctx = "TLS 1.3, server CertificateVerify";
+    var k: usize = 0;
+    while (k < 33) {
+        *(cp + 64 + k) = ctx[k];
+        k += 1;
+    }
+    * (cp + 97) = 0;
+    var d: usize = 0;
+    while (d < 32) {
+        *(cp + 98 + d) = *(th + d);
+        d += 1;
+    }
+    var digest: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    crypto.crypto_sha256(obs_rt.zrt_str_make(cp, 130), (&mut digest[0]) as *mut u8);
+    var rr: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var ss: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    if (alg == 0x0503) {
+        // ecdsa_secp384r1_sha384：content 用 SHA-384 摘要，公钥点 97 字节
+        if (rsa_spki_len != 97 or (*(rsa_spki)) != 4) {
+            @free(content, 256);
+            return -1;
+        }
+        var d384: [48]u8 = [48]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        p384.p384_sha384(cp, 130, (&mut d384[0]) as *mut u8);
+        var qx3: [48]u8 = [48]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        var qy3: [48]u8 = [48]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        var k3: usize = 0;
+        while (k3 < 48) {
+            qx3[k3] = *(rsa_spki + 1 + k3);
+            qy3[k3] = *(rsa_spki + 49 + k3);
+            k3 += 1;
+        }
+        var es3 = x509.x509_ecdsa_sig_split48(msg + 8, sig_len);
+        if (es3.ok == false) {
+            @free(content, 256);
+            return 0;
+        }
+        var r3: [48]u8 = [48]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        var s3: [48]u8 = [48]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        k3 = 0;
+        while (k3 < 48) {
+            r3[k3] = es3.r[k3];
+            s3[k3] = es3.s[k3];
+            k3 += 1;
+        }
+        let ok3 = p384.p384_ecdsa_verify((&mut qx3[0]) as *mut u8, (&mut qy3[0]) as *mut u8, (&mut d384
+            [0]) as *mut u8, (&mut r3[0]) as *mut u8, (&mut s3[0]) as *mut u8);
+        @free(content, 256);
+        if (ok3) {
+            return 1;
+        }
+        return 0;
+    }
+    if (alg == 0x0804) {
+        if (key_is_rsa == false) {
+            @free(content, 256);
+            return -1;
+        }
+        // PSS 对内容本身做 SHA-256（内部计算 mHash），所以传 130 字节内容
+        if (dbg_on()) {
+            let kk = rsa.rsa_parse_public_key(rsa_spki, rsa_spki_len);
+            io.print("dbg_pss keyok=");
+            io.print_int((if (kk.ok) {
+                    1 as i64
+            } else {
+                    0 as i64
+            }));
+            io.print(" nlen=");
+            io.print_int(kk.n_len as i64);
+            io.print(" elen=");
+            io.print_int(kk.e_len as i64);
+            io.print(" siglen=");
+            io.print_int(sig_len as i64);
+            io.print(" b0=");
+            io.print_int((*(rsa_spki)) as i64);
+            io.print(" b1=");
+            io.print_int((*(rsa_spki + 1)) as i64);
+            io.print(" b2=");
+            io.print_int((*(rsa_spki + 2)) as i64);
+            io.print(" b3=");
+            io.print_int((*(rsa_spki + 3)) as i64);
+            io.println("");
+        }
+        let okp = rsa.rsa_verify_pss_sha256(rsa_spki, rsa_spki_len, msg + 8, sig_len, cp, 130);
+        @free(content, 256);
+        if (okp) {
+            return 1;
+        }
+        return 0;
+    }
+    // TLS 1.3 的 ECDSA 签名是 **DER 编码**的 ECDSA-Sig-Value（不是 r‖s）
+    var es = x509.x509_ecdsa_sig_split(msg + 8, sig_len);
+    if (es.ok == false) {
+        @free(content, 256);
+        return 0;
+    }
+    i = 0;
+    while (i < 32) {
+        rr[i] = es.r[i];
+        ss[i] = es.s[i];
+        i += 1;
+    }
+    let ok = p256.p256_ecdsa_verify(qx, qy, (&mut digest[0]) as *mut u8, (&mut rr[0]) as *mut u8, (
+        &mut ss[0]) as *mut u8);
+    @free(content, 256);
+    if (ok) {
+        return 1;
+    }
+    return 0;
+}
+
+/// 证书链验证结果：1 通过、0 签名不符、-1 名称不匹配、-2 未提供信任锚/未收到证书、
+/// -3 签发者过期、-4 非 EC 公钥。
+pub fn client_cert_chain(c: *mut Conn) -> i32 {
+    return (*c).cert_chain;
+}
+
+/// 叶证书 EKU 是否允许 TLS 服务器认证：1 允许（无 EKU 或含 serverAuth）、0 不允许
+/// （EKU 存在但无 serverAuth）、-1 未收到证书。
+pub fn client_cert_eku_ok(c: *mut Conn) -> i32 {
+    return (*c).cert_eku;
+}
+
+/// 吊销检查：1 未吊销、0 已吊销（CRL 命中）、-1 未提供 CRL 或未收到证书。
+pub fn client_cert_not_revoked(c: *mut Conn) -> i32 {
+    return (*c).cert_revoked;
+}
+
+/// 服务器选择的 ALPN 协议（未协商返回空串）。
+pub fn client_alpn(c: *mut Conn) -> str {
+    if ((*c).alpn_len == 0) {
+        return "";
+    }
+    return obs_rt.zrt_str_make((&mut (*c).alpn[0]) as *mut u8, (*c).alpn_len);
+}
+
+/// 从 EncryptedExtensions 里取 ALPN 选择结果（RFC 7301）。
+/// 结构：EE = type(8) ‖ len(3) ‖ extensions<2>；ALPN ext = 0x0010,
+/// ext_data = ProtocolNameList: uint16 len ‖ (uint8 len ‖ name)*。
+fn parse_alpn_from_ee(msg: *mut u8, mlen: usize) -> [16]u8 {
+    var out: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    if (mlen < 4 + 2) {
+        return out;
+    }
+    let ext_total: usize = (g16(msg, 4)) as usize;
+    var o: usize = 6;
+    let end = o + ext_total;
+    if (end > mlen) {
+        return out;
+    }
+    while (o + 4 <= end) {
+        let et = g16(msg, o);
+        let el: usize = (g16(msg, o + 2)) as usize;
+        o = o + 4;
+        if (et == 0x0010 and el >= 3) {
+            let list_len: usize = (g16(msg, o)) as usize;
+            if (list_len >= 1 and o + 2 + list_len <= end + 4) {
+                let plen: usize = (g8(msg, o + 2)) as usize;
+                if (plen <= 16 and plen > 0) {
+                    var k: usize = 0;
+                    while (k < plen) {
+                        out[k] = g8(msg, o + 3 + k);
+                        k += 1;
+                    }
+                }
+            }
+            return out;
+        }
+        o = o + el;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Certificate 消息解析（RFC 8446 §4.4.2）与证书事实检查
+// ---------------------------------------------------------------------------
+
+/// 证书检查结果。
+struct CertCheck {
+    host: i32
+    time_ok: i32
+    eku_ok: i32
+    seen: bool
+}
+
+/// Certificate 消息中首张证书 DER 在消息内的偏移/长度。
+struct CertRange {
+    off: usize
+    len: usize
+    ok: bool
+}
+
+/// 是否为 PEM 文本（以 "-----BEGIN" 开头，允许前置空白）。
+fn is_pem(buf: *mut u8, n: usize) -> bool {
+    var i: usize = 0;
+    while (i < n and (*(buf + i) == 10 or *(buf + i) == 13 or *(buf + i) == 32)) {
+        i += 1;
+    }
+    if (i + 10 > n) {
+        return false;
+    }
+    let probe = "-----BEGIN";
+    var k: usize = 0;
+    while (k < 10) {
+        if (*(buf + i + k) != probe[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    return true;
+}
+
+/// Certificate 消息中第 `idx` 张证书（0 = 叶子）的 DER 范围。
+fn nth_cert_range(msg: *mut u8, mlen: usize, idx: usize) -> CertRange {
+    var r = CertRange { off: 0, len: 0, ok: false };
+    if (mlen < 4 + 4) {
+        return r;
+    }
+    var o: usize = 4;
+    let ctx_len: usize = (g8(msg, o)) as usize;
+    o = o + 1 + ctx_len;
+    if (o + 3 > mlen) {
+        return r;
+    }
+    let list_len = g24(msg, o);
+    o = o + 3;
+    let list_end = o + list_len;
+    var i: usize = 0;
+    while (i <= idx) {
+        if (o + 3 > mlen or o > list_end) {
+            return r;
+        }
+        let clen = g24(msg, o);
+        o = o + 3;
+        if (clen == 0 or o + clen > mlen) {
+            return r;
+        }
+        if (i == idx) {
+            return CertRange { off: o, len: clen, ok: true };
+        }
+        o = o + clen;
+        // 跳过该条目的 extensions
+        if (o + 2 > mlen) {
+            return r;
+        }
+        let elen: usize = (g16(msg, o)) as usize;
+        o = o + 2 + elen;
+        i += 1;
+    }
+    return r;
+}
+
+fn first_cert_range(msg: *mut u8, mlen: usize) -> CertRange {
+    var r = CertRange { off: 0, len: 0, ok: false };
+    if (mlen < 4 + 4) {
+        return r;
+    }
+    var o: usize = 4;
+    let ctx_len: usize = (g8(msg, o)) as usize;
+    o = o + 1 + ctx_len;
+    if (o + 3 > mlen) {
+        return r;
+    }
+    o = o + 3; // certificate_list 长度
+    if (o + 3 > mlen) {
+        return r;
+    }
+    let clen = g24(msg, o);
+    o = o + 3;
+    if (clen == 0 or o + clen > mlen) {
+        return r;
+    }
+    return CertRange { off: o, len: clen, ok: true };
+}
+
+/// 解析 Certificate 握手消息体，取首张证书做主机名/有效期检查。
+///
+/// 结构：`certificate_request_context<0..255>` ‖ `CertificateEntry list<0..2^24-1>`，
+/// 每个 entry 为 `cert_data<1..2^24-1>` ‖ `extensions<0..2^16-1>`。
+fn check_certificate(msg: *mut u8, mlen: usize, host: str, now_secs: i64) -> CertCheck {
+    var res = CertCheck { host: -2, time_ok: -1, eku_ok: -1, seen: false };
+    if (mlen < 4 + 4) {
+        return res;
+    }
+    var o: usize = 4; // 跳过握手头
+    let ctx_len: usize = (g8(msg, o)) as usize;
+    o = o + 1 + ctx_len;
+    if (o + 3 > mlen) {
+        return res;
+    }
+    let list_len = g24(msg, o);
+    o = o + 3;
+    if (o + 3 > mlen or list_len < 3) {
+        return res;
+    }
+    let cert_len = g24(msg, o);
+    o = o + 3;
+    if (cert_len == 0 or o + cert_len > mlen) {
+        return res;
+    }
+    let cert_der: *mut u8 = msg + o;
+    var cert = x509.x509_parse(cert_der, cert_len) catch {
+        return res;
+    };
+    res.seen = true;
+    res.host = x509.x509_hostname_matches(cert_der, &mut cert, host);
+    if (x509.x509_allows_server_auth(cert_der, &mut cert)) {
+        res.eku_ok = 1;
+    } else {
+        res.eku_ok = 0;
+    }
+    if (x509.x509_valid_at(&mut cert, now_secs)) {
+        res.time_ok = 1;
+    } else {
+        res.time_ok = 0;
+    }
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+// KeyUpdate（RFC 8446 §4.6.3 / §7.2）
+//
+// 语义：KeyUpdate 是**握手类型**消息，但作为应用数据记录（inner type 22）发送。
+// 发送后立即用自己的新密钥；收到后立即用对端的新密钥。
+// ---------------------------------------------------------------------------
+
+/// 发送 KeyUpdate 并前进发送密钥。`request_update` 非 0 时请求对端也更新。
+/// 返回 0 成功、1 io、2 protocol。
+pub fn client_key_update(c: *mut Conn, request_update: u8) -> u8 {
+    if ((*c).ok == false) {
+        return 2;
+    }
+    // 1) 用**当前**写密钥发送 KeyUpdate
+    var msg: [5]u8 = [5]u8{ 24, 0, 0, 1, 0 }; // type=24, len=1, request_update
+    if (request_update != 0) {
+        msg[4] = 1;
+    }
+    let rec_raw = @alloc(REC_CAP) catch |e| {
+        return 1;
+    };
+    let rec: *mut u8 = rec_raw as *mut u8;
+    let rn = tls13.tls13_record_encode_aead((&mut (*c).wkey[0]) as *mut u8, (&mut (*c).wiv[0])
+        as *mut u8, (*c).wseq, 22, // inner type = handshake（KeyUpdate 属于握手消息命名空间）
+        (*c).use_chacha, (&mut msg[0]) as *mut u8, 5, rec, REC_CAP,);
+    if (rn == 0) {
+        @free(rec_raw, REC_CAP);
+        return 2;
+    }
+    (*c).wseq = (*c).wseq + 1;
+    send_all((*c).fd, rec, rn) catch |e| {
+        @free(rec_raw, REC_CAP);
+        return 1;
+    };
+    @free(rec_raw, REC_CAP);
+    // 2) 前进发送密钥
+    advance_write_keys(c);
+    return 0;
+}
+
+/// 发送密钥前进一代（`traffic upd`）。
+fn advance_write_keys(c: *mut Conn) {
+    var ns: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let ks = tls13.tls13_update_traffic_secret((&mut (*c).wsecret[0]) as *mut u8, (&mut ns[0])
+        as *mut u8);
+    (*c).wsecret = ns;
+    (*c).wkey = ks.key;
+    (*c).wiv = ks.iv;
+    (*c).wseq = 0;
+}
+
+/// 接收密钥前进一代（`traffic upd`）。
+fn advance_read_keys(c: *mut Conn) {
+    var ns: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let ks = tls13.tls13_update_traffic_secret((&mut (*c).rsecret[0]) as *mut u8, (&mut ns[0])
+        as *mut u8);
+    (*c).rsecret = ns;
+    (*c).rkey = ks.key;
+    (*c).riv = ks.iv;
+    (*c).rseq = 0;
+}
+
+// ---------------------------------------------------------------------------
+// 双向别名（M3-67）：`write`/`read`/`close`（与连接生命周期习惯写法一致）
+// ---------------------------------------------------------------------------
+
+/// 向 TLS 连接写入应用数据；`c` 为 `tls13_connect*` 返回的连接。
+/// 返回 0 成功；错误时返回非 0（见 `client_write`）。
+pub fn write(c: *mut Conn, data: *mut u8, n: usize) -> u8 {
+    return client_write(c, data, n);
+}
+
+/// 从 TLS 连接读应用数据；返回读取字节数（0 = 对端关闭或错误）。
+pub fn read(c: *mut Conn, out: *mut u8, cap: usize) -> usize {
+    return client_read(c, out, cap);
+}
+
+/// 关闭连接并释放资源。
+pub fn close(c: *mut Conn) {
+    client_close(c);
+}
