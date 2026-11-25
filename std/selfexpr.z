@@ -6589,6 +6589,28 @@ fn fe_sym_find_sub_idx(ctx: *mut usize, so: *mut usize, sl: *mut usize, ns: usiz
     return last_ok;
 }
 
+/// 复合赋值专用消歧（M3-288 第 146 轮）：`x <op>= …` 只对**单槽标量**有意义
+/// （`VKIND == usize_max()` 且 `ARR == 0` 且 `ELEM == 0`）⇒ 同名行叠加时优先选这类
+/// （取最后一个）。没有匹配行返回 `usize_max()`，调用方退回普通查找（拒绝照旧）。
+/// 为什么需要：自举 stage-2 报 `compound assignment on \`c\`` —— `c` 本身是标量形参，
+/// 但同名行里有别的东西（数组/结构体行）排在后面对吧，于是假拒绝。
+fn fe_sym_find_scalar(ctx: *mut usize, so: *mut usize, sl: *mut usize, ns: usize, src: str, off:
+    usize, len: usize) -> usize {
+    var last_ok: usize = usize_max();
+    var i: usize = 0;
+    while (i < ns) {
+        let ln_i = *(sl + i);
+        if ((ln_i == len or ln_i > 64) and str_eq_at(src, *(so + i), off, len)) {
+            if (*(ctx + FE_CTX_VKIND + i) == usize_max() and *(ctx + FE_CTX_ARR + i) == 0 and *(
+                ctx + FE_CTX_ELEM + i) == 0) {
+                last_ok = i;
+            }
+        }
+        i += 1;
+    }
+    return last_ok;
+}
+
 /// 在所有已登记枚举里找变体名，返回变体序号；找不到返回 usize_max()。
 fn fe_variant_index(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
     var si: usize = 0;
@@ -22253,7 +22275,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             let olds = if (is_let) {
                 usize_max()
             } else {
-                fe_sym_find(so, sl, *ns, src, vo, vl)
+                fe_sym_find_scalar(ctx, so, sl, *ns, src, vo, vl)
             };
             if (olds == usize_max() or *(ctx + FE_CTX_VKIND + olds) != usize_max() or *(ctx +
                 FE_CTX_ARR + olds) != 0) {
