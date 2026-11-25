@@ -6348,3 +6348,33 @@ io.print_int((*(rp + 1)) as i64);      // 参考 99 / 我们 **0**
    `p + k` 的升序语义与堆一致 —— 与 `fe_arr_slot` 的单点算术一起改，面大但根治；
 2. 或在**调用点**把 `(&帧数组[0]) as *mut T` 实参转成"**堆副本 + 回写**"；
 3. 或给 ABI 增加"降序指针"标记，被调方按标记取负偏移。
+
+## 附 455：M3-288（2026-11-25）— 帧数组升序翻转：**4 处 STEP 2 不够**（门禁 201/15，已回退）
+
+按源码里预留的 4 个 `STEP 2` 标记实施"帧数组改升序"：
+
+1. `fe_arr_slot`：`base + i*nf + f` → `base + (n-1-i)*nf + f`
+2. `fe_arr_origin_slot`：`base` → `base + (n-1)*nf`（`n == 1` 时仍为 `base`）
+3. `fe_arr_ix`：删除 `neg rcx`
+4. `fe_arr_fix`：`bd = -(base + f + 1)*8` → `bd = -(base + (n-1)*nf + f + 1)*8`
+
+**结果**：最小复现仍然打印 0（而非 99），且门禁 **219 → 201 passed / 15 failed**：
+
+```
+FAIL control flow programs            FAIL Z backend vs reference
+FAIL z build --cc=self                FAIL z run --cc=self
+FAIL frame slot capacity              FAIL ctx pool overlap
+FAIL z build --cc=self std.sort / 4-arg ABI / forward-call gate
+FAIL ccself coverage floor (identical)   …（共 15）
+```
+
+**结论**：**"任何站点都不许自己算数组槽"这条注释今天并不成立** —— 还有别处按老布局手算，
+与翻转后的助手函数不一致。`frame slot capacity` / `ctx pool overlap` 这两项说明**槽数与槽起点
+也跟着变**，即槽预算记账与布局纠缠在一起。
+
+**已回退**（树干净）。清单已交办：数组**字面量初始化**与 `var a:[N]T;` 清零、**数组返回的 sret 拷贝**
+（正是复现器走的路 —— `r_zero()` 按值返回）、`for x in a`、`@len`、`&a[0]`、按值传参、
+`[N]u8` 字节紧凑（**VBASE 已指向最低地址，不能再翻一次**）、`[N]S` 结构体元素。
+
+**教训**：这类"预留标记 + 声称单点"的重构，必须先用**门禁的名字**当清单逐项核对，
+而不是相信注释；本轮正是靠门禁的 15 个失败名把范围重新界定清楚。
