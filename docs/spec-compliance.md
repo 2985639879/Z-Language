@@ -6037,3 +6037,20 @@ arena 一修对，解析器第一次真正运行，多变量路径立刻暴露 `
 - **顺带修掉同族静默点**：`fe_if_chain` 里**第一个** arm 的"分支不交值"分支原来只有 `*err = true`。
 - **门禁**：**219 passed, 0 failed**；`ccself-diff` identical 90 / differs 0 / refused-unnamed 0；
   `zig build test` 全绿；stage-2 的两条具名诊断与基线**逐字节相同**（本次改动不触碰该缺口）。
+
+## 附 443：M3-288（2026-11-25）— 多变量提升 panic 的**排除清单与最后一跳**
+
+- **已排除（都实测过，下一轮不必重做）**：
+  1. `rx_rd`/`rx_wr` 的越界偏移 —— 给两者加了 `if (off >= 256) diag`，**从未触发**；
+  2. `rx_new` 返回 `usize_max()` 未检查 —— 三处 `rx_wr(st, RX_W + nn, …)` **都已先判**；
+  3. arena 表常量越界 —— `RX_VS 192 / RX_VR 197 / RX_VM 202 / RX_N 207 / RX_SN 208 / RX_VC 209 /
+     RX_VW 237 / RX_NV 242 / RX_CUW 243`，各宽 5，全部 < 256；
+  4. `rx_regnum` —— 纯 if 链，无算术；
+  5. 两个计数器错位 —— `rx_wr(st, RX_NV, rx_rd(st, RX_VC))` 之后才 `rx_hoist_inv`（从 VC 开始往上加），
+     **提升变量占 0..VC-1、不变量占 VC..NV-1，不重叠**；
+  6. `rx_count_sites` 之前的所有计数器（`SN/N/VC/NV`）—— 加探针判"越界才报"，**从未触发**
+     ⇒ panic 在 `rx_count_sites` **之前**。
+- **打点（`rx_e_add` 入口）的最后三条**：`add@100) {` → `add@3;` → `add@1;` 之后 panic
+  ⇒ 位置在**第二条语句右值解析完成之后、`rx_count_sites` 之前**，即语句登记（`RX_ST/RX_SO/RX_SE + nst`）
+  及其紧邻处。
+- **判据回顾**：**1 个提升变量正常，2 个 panic**，且发生在**解析期**。
