@@ -23673,13 +23673,27 @@ fn cg_and_imm(code: *mut u8, c: usize, regf: u8, v: usize) -> usize {
 /// 递推：`2*e <= d` 时 `(M, e) → (2M, 2e)`，否则 `(2M-1, 2e-d)`；M 单调增，超过 2^63 再
 /// 翻倍就溢出 u64 → 放弃（回落 idiv）。
 fn cg_div_magic(d: usize, mo: *mut usize, so: *mut usize) -> bool {
-    let umax = usize_max();
-    let two63 = umax / 2 + 1; // 2^63
+    // **每个局部都写了 `: usize` 标注，别删**（M3-290）：`--cc=self` 的宽度类别只认
+    // **声明上的类型标注**（FE_CTX_SW）；`let x = <算术表达式>;` 这种"由初值推宽度"的形态
+    // 它记不下来，于是后续对 x 的 `+ - *` 一律按**有符号**发 `jo`。这些值是真无符号
+    // （2^64-1 / 2^63），按有符号判就必然在 2^63 处**假陷阱**：
+    // `z panic: integer overflow`，而参考实现算得好好的。
+    // 实测（M3-290）：不标注时，本函数在**自举第二阶段**（stage-2 后端）里第一次
+    // `umax / 2 + 1` 就陷阱，于是任何走常量除法/取模强度削减的程序（`s %= 7`、
+    // `x / 7`）在 stage-2 下全部 `z panic: integer overflow`。
+    let umax: usize = usize_max();
+    // **别把这两行合成 `umax / 2 + 1`**（M3-290 实测）：`fe_operand_wcode` 只从**操作数
+    // 文本**认宽度，`umax / 2` 这种"复合子表达式"它认不出来（返回 0 = 未知），于是外侧的
+    // `+ 1` 退化成**有符号** `jo` 判溢出 —— 而 2^63-1 + 1 正好是 2^63，有符号 OF 置位，
+    // 于是**假陷阱** `z panic: integer overflow`。拆成两个带标注的局部就没有这个问题
+    // （中间值有了声明宽度 128 = u64/usize，外侧的 `+` 按无符号 `jc` 判）。
+    let half: usize = umax / 2;
+    let two63: usize = half + 1; // 2^63
     let one: usize = 1;
-    let a = umax / d; // d 非 2 的幂时 = floor(2^64/d)
-    let b = a * d; // <= 2^64-1，不会溢出
-    var e = d - ((umax - b) + 1); // e_0 = d - (2^64 mod d)，落在 1..d
-    var m = a + 1;
+    let a: usize = umax / d; // d 非 2 的幂时 = floor(2^64/d)
+    let b: usize = a * d; // <= 2^64-1，不会溢出
+    var e: usize = d - ((umax - b) + 1); // e_0 = d - (2^64 mod d)，落在 1..d
+    var m: usize = a + 1;
     var s: usize = 0;
     while (s <= 62) {
         // s+1 > 32 时两条不等式都自动成立（e <= d < 2^31 < 2^(s+1)），不必也不该去移位
