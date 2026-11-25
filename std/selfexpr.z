@@ -15482,9 +15482,13 @@ fn rx_e_prim(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut u
     // 宽度类别放行面（M3-289）：i64/isize(129)、i32(65)、u32(64)、u64/usize(128)。
     // 注意：这里**只用内联条件、不调用任何函数**（见文件顶部"踩坑记录"）。
     let wcode = *(ctx + FE_CTX_SW + sym);
-    let w_bad = (wcode != 129 and wcode != 65 and wcode != 64) or (wcode == 129 and *(ctx +
-        FE_CTX_U64W + sym) != 0) or *(ctx + FE_CTX_VKIND + sym) != usize_max() or *(ctx + FE_CTX_ARR
-        + sym) != 0 or *(ctx + FE_CTX_ELEM + sym) != 0;
+    // **u64/usize(128) 重新放行（M3-288 第 149 轮）**：当初关闭它的理由是"放行 128 会让
+    // 自举被编坏"——而那个误编译的真实根因是 `cg_div_magic` 里 `umax / 2 + 1` 的宽度判据
+    // 退化（复合子表达式返回 0 ⇒ 有符号 `jo` ⇒ 假溢出陷阱），已在 `789cea5` 修好。
+    // 因此这里重新接上 128，让 usize 循环也能进寄存器。
+    let w_bad = (wcode != 129 and wcode != 65 and wcode != 64 and wcode != 128) or (wcode == 129
+        and *(ctx + FE_CTX_U64W + sym) != 0) or *(ctx + FE_CTX_VKIND + sym) != usize_max() or *(ctx
+        + FE_CTX_ARR + sym) != 0 or *(ctx + FE_CTX_ELEM + sym) != 0;
     if (w_bad) {
         *ok = false;
         return usize_max();
