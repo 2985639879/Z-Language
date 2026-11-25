@@ -6223,3 +6223,39 @@ stage-1 与 stage-2 产物相同: 47 / 48
 **下一步（极窄）**：在 `0x540ea2` 那个被调方（以及同型 8 形参函数）上对照 stage-1 与 stage-2 的
 反汇编；若 stage-2 少了某个"把结果写回 rax / 写回调用方槽"的指令，就是它。
 也可直接查 `ct_res_set` 的 5 个形参在 stage-2 下是否错位。
+
+## 附 451：M3-288（2026-11-25）— **无符号表也能把 rip 映射回函数名**（可复用工具）
+
+stage-2 二进制没有符号表，但我们的后端**按源码顺序发射函数**，且每个函数前导固定为
+`push rbp; mov rbp,rsp; sub rsp,imm32` = `55 48 89 e5 48 81 ec`。于是：
+
+```python
+pat = bytes([0x55,0x48,0x89,0xe5,0x48,0x81,0xec])
+addrs = [0x400000+i for i in 所有出现位置]     # bClean.bin 里共 461 个
+# rip 落在 [addrs[k], addrs[k+1]) ⇒ 函数序号 k
+# 再与 `grep '^fn NAME' std/selfexpr.z` 的顺序对齐
+```
+
+实测：`rip = 0x540ce1` → **函数 #417 = `ct_add`**；它 `call` 的 `0x540ea2` → **#418 = `ct_mul`** ✓
+与源码 `ct_add` 里 `ct_mul(ctx, src, pos, st, env, rp, err)` 完全对应。
+
+**崩溃现场（`ct_add` 内）**：
+
+```
+5408e7  函数起点（push rbp; mov rbp,rsp; sub rsp,…）
+540938  mov 0x28(%rbp),%rax   ← 从**栈实参**读一个值（第 4 个栈槽）
+54093f  mov %rax,-0x40(%rbp)  ← 存进 rp 槽
+...
+540cd1  call 0x540ea2         ← ct_mul(...)
+540cd6  add  $0x20,%rsp       ← 收回 4 个栈实参
+540cda  mov -0x40(%rbp),%rax  ← 取回 rp
+540ce1  mov (%rax),%rax       ← **段错误：rp 是垃圾**
+```
+
+⇒ `ct_add` 的 `rp` 来自 `[rbp+0x28]`（第 4 个栈实参槽），而按签名
+`(ctx, src: str, pos, st, env, res, err)`（8 槽）本应只有 2 个栈实参（`+0x10` = res、`+0x18` = err）。
+**要么被调方多读了两个栈槽，要么调用方少压了两个** —— 这就是 stage-2 comptime 崩溃的直接机制。
+
+**已排除**：用户级构造一个**完全同形的 8 槽 7 参函数**（`ctx, src: str, pos, st, env, res, err`），
+两级后端编译结果一致（`11136 = 11136`）⇒ 不是"这种签名本身"，而是 `ct_add`/`ct_logic` 这一对
+在**参数个数与栈槽数的记账**上不一致。
