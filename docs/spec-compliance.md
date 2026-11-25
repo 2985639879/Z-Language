@@ -6107,3 +6107,31 @@ H2 与 H3 之间只有两行：`rx_var_reg_num(st, sym)` 与 `rx_wclass(ctx, sym
 **为什么重要**：我们的后端连"两个寄存器"的循环都编不对自己，这既是**自举 stage-2 的候选根因**，
 也是任何用户拿 stage-2 后端构建程序时会踩的坑。**下一步**：在 `NV = 2` 的路径上找
 "第二个寄存器"相关的那处误编译（`rx_regnum(1)` = r12 / `rx_push` / `rx_emit` 的保存-恢复序列）。
+
+## 附 446：M3-288（2026-11-25）— stage-2 误编译的**黄金复现器**（5 秒、静默错值）
+
+用两级后端编译**同一批语料**并逐字节对比产物（`tests/selfhost/progs` 48 个程序）：
+
+```
+stage-1 与 stage-2 产物相同: 47 / 48
+不同的那一个: comptime_reflect         （产物 580 B vs 579 B，差 1 字节）
+```
+
+**行为差异（静默错值，不是崩溃）**：
+
+| | 输出 |
+|---|---|
+| stage-1（参考编译） | `Point y blue` ← 正确（`@fieldName(Point,1)` = `y`，`@variantName(Color,2)` = `blue`） |
+| **stage-2（自己编译自己）** | **`Point x red`** ← **索引被当成 0** |
+
+⇒ **stage-2 把 `@fieldName`/`@variantName` 的数字下标参数编成了 0**。
+相关代码在 comptime 求值器里：`let iv = (*(irp + CT_RES_V)) as i64; ... let idx = iv as usize;`
+然后 `*(ctx + FE_CTX_FLD_OFF + si * FE_MAX_FIELDS + idx)` 取字段名 ——
+**指针解引用 + 两次窄化/宽化转换**，正是本仓库反复出问题的那一族。
+
+**这是本轮最重要的资产**：
+
+1. 它是**静默错值**（不是崩溃），违反"宁可报不可误报"的铁律；
+2. **5 秒可复现**：`zself progs/comptime_reflect.z` 与 `stage2 progs/comptime_reflect.z` 产物 `cmp` 一下即可；
+3. 它把 stage-2 的问题从"某些循环崩"变成"**某处指针+转换被编错**"，可直接用
+   `objdump -d` 对比两个 580 字节产物，**分歧点只有一字节**。
