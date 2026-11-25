@@ -6135,3 +6135,21 @@ stage-1 与 stage-2 产物相同: 47 / 48
 2. **5 秒可复现**：`zself progs/comptime_reflect.z` 与 `stage2 progs/comptime_reflect.z` 产物 `cmp` 一下即可；
 3. 它把 stage-2 的问题从"某些循环崩"变成"**某处指针+转换被编错**"，可直接用
    `objdump -d` 对比两个 580 字节产物，**分歧点只有一字节**。
+
+## 附 447：M3-288（2026-11-25）— stage-2 误编译**全部集中在 comptime 反射**
+
+- **更广的差分扫描**（`tests/cases` 前 60 个）：
+  ```
+  相同 28 / 不同 2      → comptime_reflection_fieldtypes、comptime_reflection_names
+  （另有数个程序 stage-2 **段错误**）
+  ```
+  连同附 446 的 `comptime_reflect`，**三处分歧全部落在 comptime 反射**
+  （`@fieldName` / `@variantName` / `@fieldTypeName` / `@fieldTypeKind`）⇒ **单一构造**。
+- **已排除**（用户级构造实验，两级后端都正确）：
+  - `*(p + CT_RES_V)` 这类**指针 + 小常量偏移**的读（`CT_RES_V = 1`）；
+  - `*(p + base + i * k + i)` 这类**乘法 + 两项加法**的多项指针读（`470 = 470`）。
+  ⇒ 不是通用指针寻址，而是反射路径特有的东西（结果槽 `ct_res_set` 的 str 写入、
+  或 `si * FE_MAX_FIELDS + idx` 的 struct 下标计算）。
+- **影响范围（重要）**：`z build --cc=self` 走的是 **stage-1**，所以**门禁与日常使用都正确**；
+  缺陷只在**"用我们后端编出来的后端"（stage-2）**上出现 ⇒ 它精确地卡住**自举**，
+  而不影响当前发布的编译器。
