@@ -6772,12 +6772,21 @@ fn fe_agg_payload(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 return c;
             }
             let vb0 = *(ctx + FE_CTX_VBASE + sym0);
-            c = cg_ld_q(code, c, vb0); // mov rax,[rbp-word0 槽]
+            // **两个字在数组载荷上不是"相邻两槽"**（升序布局）：元素 0 落在块里**槽号最大**
+            // 的那一端（`VBASE + (n-1)`），元素 1 在它前面（`VBASE + (n-2)`）。结构体载荷
+            // （kind 4）的字段仍按 `VBASE + 字段号`（字段向低地址），所以分开算。
+            var w0s: usize = vb0;
+            var w1s: usize = vb0 + 1;
+            if (kind == 5) {
+                w0s = vb0 + (arg - 1);
+                w1s = vb0 + (arg - 2);
+            }
+            c = cg_ld_q(code, c, w0s); // mov rax,[rbp-word0 槽]
             * (code + c) = 0x49; // mov r11,rax
             * (code + (c + 1)) = 0x89;
             * (code + (c + 2)) = 0xc3;
             c += 3;
-            c = cg_ld_q(code, c, vb0 + 1); // mov rax,[rbp-word1 槽]
+            c = cg_ld_q(code, c, w1s); // mov rax,[rbp-word1 槽]
             * (code + c) = 0x49; // mov r10,rax
             * (code + (c + 1)) = 0x89;
             * (code + (c + 2)) = 0xc2;
@@ -12736,8 +12745,24 @@ fn fe_addr_of(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
     // **`[N]u8` 的取地址**（字节紧凑）：base 已指向**最后一个槽** ⇒ `lea` 出来就是**字节原点**，
     // 于是 `&buf[i]` = 原点 + i（`+`，不是槽模型里的 `-8*i`）。
     let u8a6 = *(ctx + FE_CTX_U8SL + sym) == 1 and *(ctx + FE_CTX_ARR + sym) > 0;
-    c = cg_lea_rax(code, c, base); // lea rax,[rbp-8*(base+1)]
-    var off: usize = usize_max(); // 以"格"为单位的偏移；usize_max() = 由运行期下标决定
+    // **槽数组的取地址（升序布局）**：元素 0 的字段 0 在槽 `base + (n-1)*nf`，元素步长 = nf 槽
+    // 且**向高地址**（`+8*nf`）；元素内字段 f 仍向低地址（`-8*f`）。所以 `&a[i]` 必须从
+    // **原点（元素 0）**算起并**加** —— 从 `base` 算起再减是降序布局的写法，会指到元素 n-1
+    // （`&a[0]` 于是成了块的最后一个元素，被调方 `*(p+1)` 就写到块外，静默错值）。
+    let an6e = *(ctx + FE_CTX_ARR + sym);
+    var nf6e: usize = 1;
+    if (an6e > 0 and vk != usize_max()) {
+        nf6e = *(ctx + FE_CTX_ST_NF + vk); // 结构体元素：每元素占 ST_NF 个槽
+    }
+    let slot_arr6 = an6e > 0 and not u8a6;
+    let aorg6 = if (slot_arr6) {
+        fe_arr_addr_slot(base, an6e, nf6e, 0)
+    } else {
+        base
+    };
+    c = cg_lea_rax(code, c, aorg6); // lea rax,[rbp-8*(aorg6+1)]
+    var off: usize = usize_max(); // 常量**元素下标**（usize_max() = 没有 / 由运行期下标决定）
+    var foff: usize = usize_max(); // 常量**字段号**（结构体元素的字段 / 结构体值的字段）
     var islot: usize = usize_max(); // 运行期下标的槽号
     var isym: usize = usize_max(); // 运行期下标的符号（决定要不要清高位）
     ce_skip_ws(src, pos);
@@ -12798,37 +12823,53 @@ fn fe_addr_of(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             *err = true;
             return c;
         }
-        off = fi;
+        foff = fi;
     }
-    if (off != usize_max() and off > 0) {
-        if (u8a6) {
+    // 不是数组却有下标：`&x[i]` 的 `x` 不是定长数组 ⇒ 没有"元素"这回事。
+    // 以前这里按槽号 `base - 8*i` 算（指到别的变量上，静默错值）；现在具名拒绝。
+    if ((off != usize_max() or islot != usize_max()) and an6e == 0) {
+        fe_diag("selfexpr", "error[E0901]: 对**非数组值**取地址下标 `&", src, no, nl,
+            "…`：取地址的下标只支持定长数组（`[N]T`）的元素；标量/结构体值没有元素");
+        * err = true;
+        return c;
+    }
+    if (u8a6) {
+        // 字节数组：元素 = 字节偏移，向**高地址**（原点已 = 字节原点）
+        if (off != usize_max() and off > 0) {
             *(code + c) = 0x48; // add rax, off（字节数组：元素 i 在 原点 + i）
             * (code + (c + 1)) = 0x05;
             put32le(code, c + 2, (off as i64) as u32);
             c += 6;
-        } else {
-            // **方向**：帧槽号越大地址越低（槽 k 在 rbp-8*(k+1)），所以"第 off 个元素"
-            // 是 base - 8*off，不是 +。写成 + 就是往 saved rbp 上写（静默错值 + 段错误）。
-            *(code + c) = 0x48; // sub rax, 8*off
-            * (code + (c + 1)) = 0x2d;
-            put32le(code, c + 2, ((off * 8) as i64) as u32);
-            c += 6;
-        }
-    } else if (islot != usize_max()) {
-        c = cg_ld_q_cx(code, c, islot); // mov rcx,[rbp-下标槽]
-        if (u8a6) {
-            *(code + c) = 0x48; // add rax,rcx（字节数组：下标单位 = 1 字节）
+        } else if (islot != usize_max()) {
+            c = cg_ld_q_cx(code, c, islot); // mov rcx,[rbp-下标槽]
+            * (code + c) = 0x48; // add rax,rcx（字节数组：下标单位 = 1 字节）
             * (code + (c + 1)) = 0x01;
             * (code + (c + 2)) = 0xc8;
             c += 3;
-        } else {
-            c = fe_arr_ix(code, c, 1); // 元素槽偏移（nf=1：槽数组的标量元素）
-            * (code + c) = 0x48; // lea rax,[rax+rcx*8]（下标单位 = 一格 = 8 字节）
+        }
+    } else if (slot_arr6) {
+        // 槽数组（升序）：元素 i 在 原点 + 8*i*nf —— 加，不是减。
+        if (off != usize_max() and off > 0) {
+            *(code + c) = 0x48; // add rax, 8*下标*nf
+            * (code + (c + 1)) = 0x05;
+            put32le(code, c + 2, ((off * nf6e * 8) as i64) as u32);
+            c += 6;
+        } else if (islot != usize_max()) {
+            c = cg_ld_q_cx(code, c, islot); // mov rcx,[rbp-下标槽]
+            c = fe_arr_ix(code, c, nf6e); // rcx *= nf（升序布局：不取负）
+            * (code + c) = 0x48; // lea rax,[rax+rcx*8]
             * (code + (c + 1)) = 0x8d;
             * (code + (c + 2)) = 0x04;
             * (code + (c + 3)) = 0xc8;
             c += 4;
         }
+    }
+    if (foff != usize_max() and foff > 0) {
+        // **字段方向**：帧槽号越大地址越低，同一元素内字段 f 在元素基址 **- 8*f**。
+        *(code + c) = 0x48; // sub rax, 8*字段号
+        * (code + (c + 1)) = 0x2d;
+        put32le(code, c + 2, ((foff * 8) as i64) as u32);
+        c += 6;
     }
     return c;
 }
@@ -12871,12 +12912,16 @@ fn fe_cast_frame_arr(src: str, a: usize, b: usize, so: *mut usize, sl: *mut usiz
 // 定长数组元素槽算术的**唯一真相**（M3-288 Step 1）
 // =============================================================================
 //
-// 为什么要有这一层：帧槽数组的元素 k 现在放在槽 `VBASE + k*nf + f`（**降序**：槽号增大 =
-// 地址减小）。这个布局与参考实现（C 后端，数组天然升序）不一致，是 `*(p + k)` 静默错值的
-// 根源。Step 2 会把它改为**升序**（`VBASE + (n-1-k)*nf + f`）—— 那时**只改这里的两处**，
-// 所有站点自动跟随，不可能出现"半翻转"（混合布局是最坏结果）。
+// 为什么要有这一层：帧槽数组的元素 k 放在槽 `VBASE + (n-1-k)*nf + f`（**升序**布局：
+// 元素 0 在整个块的**最低地址**，元素步长 = nf 个槽且地址**增大**）。这与参考实现
+// （C 后端，数组天然升序）一致，于是被调方通过 `*mut T` 形参做的 `*(p + k)` 升序指针
+// 运算**与源码语义一致**（修掉"跨函数写帧数组落到别处"的静默错值，附 454）。
 //
-// 因此 Step 1 的要求是：**任何站点都不许自己算数组槽**，一律走下面两个函数。
+// 结构体**字段**在元素内部仍是**降序**（字段 f 在元素基址 - 8*f）—— 参考实现里结构体
+// 字段是升序的，但指针只需要"元素步长 + 字段偏移"两者**自洽**：本后端的 `(*p).f` 也按
+// `-8*f` 寻址，所以 `*mut S` 指向元素 0 的**字段 0（元素内最高地址）**时两侧一致。
+//
+// 因此规则是：**任何站点都不许自己算数组槽**，一律走下面这几个函数。
 // 形态表达不出来（nf == 0 / 数组长度 0 / 字段偏移 ≥ nf / nf 超过 imm8）时**具名拒绝**，
 // 绝不静默回退到调用点自己的算术 —— 否则漏掉的站点只会给出错误值。
 //
@@ -12892,8 +12937,11 @@ fn fe_arr_slot(base: usize, n: usize, nf: usize, i: usize, f: usize, src: str, a
         * err = true;
         return usize_max();
     }
-    // STEP 2 会在这里改成：base + (n - 1 - i) * nf + f
-    return base + i * nf + f;
+    // **STEP 2 已实施（M3-288 第 144 轮）：帧数组改为升序布局** —— 元素 i 落在
+    // `base + (n - 1 - i) * nf + f`，于是元素 0 在整个块的**最低地址**，
+    // 被调方通过 `*mut T` 形参做的 `*(p + k)` 升序指针运算**与源码语义一致**。
+    // 这修掉了"跨函数写帧数组落到别处"的静默错值（附 454）。
+    return base + (n - 1 - i) * nf + f;
 }
 
 /// 动态下标：下标已求值在 **rax**；本函数把 `(rdx, rcx)` 备好，调用方自己
@@ -12914,8 +12962,8 @@ fn fe_arr_fix(code: *mut u8, c0: usize, base: usize, n: usize, nf: usize, f: usi
         c += 3;
     }
     c = fe_arr_ix(code, c, nf);
-    // STEP 2 会在这里改成：base + (n - 1) * nf + f
-    let bd = 4294967296 - ((base + f + 1) * 8);
+    // STEP 2 已实施：基址用元素 0 的槽号 base + (n - 1) * nf + f
+    let bd = 4294967296 - ((base + (n - 1) * nf + f + 1) * 8);
     * (code + c) = 0x48; // lea rdx,[rbp+disp32]
     * (code + (c + 1)) = 0x8d;
     * (code + (c + 2)) = 0x95;
@@ -12924,7 +12972,7 @@ fn fe_arr_fix(code: *mut u8, c0: usize, base: usize, n: usize, nf: usize, f: usi
     return c;
 }
 
-/// `rcx` 里的元素下标 → `rcx` 里的**槽偏移**（乘 nf，再按当前布局取符号）。
+/// `rcx` 里的元素下标 → `rcx` 里的**槽偏移**（乘 nf；升序布局下不分正负）。
 /// 单独抽出来是因为取地址路径的基址已经在别的寄存器里，只需要这一段。
 fn fe_arr_ix(code: *mut u8, c0: usize, nf: usize) -> usize {
     var c = c0;
@@ -12935,42 +12983,50 @@ fn fe_arr_ix(code: *mut u8, c0: usize, nf: usize) -> usize {
         * (code + (c + 3)) = nf as u8;
         c += 4;
     }
-    * (code + c) = 0x48; // neg rcx（降序：槽号增大 = 地址减小）—— STEP 2 删除
-    * (code + (c + 1)) = 0xf7;
-    * (code + (c + 2)) = 0xd9;
-    c += 3;
+    // STEP 2 已实施：升序布局下不再需要 neg rcx
     return c;
 }
 
-/// 数组「元素 0」的**槽号**（地址原点，供 `lea` 取地址）：今天 = base；STEP 2 → base + (n-1)*nf。
-/// `n` 传 1 表示"不是数组"（结构体值按地址传）—— 两种布局下都等于 base，所以结构体实参
-/// 不受翻转影响。
+/// 数组「元素 0 字段 0」的**槽号**（地址原点，供 `lea` 取地址）：`base + (n-1)*nf`。
+/// `n` 传 1 表示"不是数组"（结构体值按地址传）—— 此时等于 base，所以结构体值不受翻转影响。
+/// 升序布局下元素 i 的字段 f 在地址 `原点 + 8*(i*nf - f)`（元素步长 = +nf 槽，字段向低地址）。
 fn fe_arr_origin_slot(base: usize, n: usize, nf: usize) -> usize {
-    // STEP 2: return base + (n - 1) * nf;
-    return base;
+    // STEP 2 已实施：元素 0 的槽号 = base + (n - 1) * nf（n == 1 时仍等于 base）
+    return base + (n - 1) * nf;
+}
+
+/// 数组**地址原点**的槽号（供 `lea` 取地址），按数组种类分派 —— **唯一真相**：
+///   * `[N]u8`（字节紧凑，`u8sl == 1`）：`VBASE` **本身**就是字节原点（约定：它指向最后一个
+///     槽 = 最低地址，字节向上长），所以**原样返回**；再套一层 `fe_arr_origin_slot` 会把
+///     原点抬到块外（`+n-1` 个槽），`&buf[0]` 立刻错位。
+///   * 槽数组（`[N]T`，元素各占 nf 个 8 字节槽）：元素 0 的字段 0 在 `base + (n-1)*nf`。
+fn fe_arr_addr_slot(base: usize, n: usize, nf: usize, u8sl: usize) -> usize {
+    if (u8sl == 1) {
+        return base;
+    }
+    return fe_arr_origin_slot(base, n, nf);
 }
 
 /// 槽块线性复制（数组形参绑定 / sret 数组返回）：「地址升序第 k 个槽」↔ 本地槽号。
 fn fe_arr_blk(base: usize, ntot: usize, k: usize) -> usize {
-    // STEP 2: return base + (ntot - 1 - k);
-    return base + k;
+    // STEP 2 已实施：升序布局下"地址升序第 k 个槽"是本块里**槽号最大**的那一端
+    // （块 = 槽 base .. base+ntot-1，槽号越大地址越低）。
+    return base + (ntot - 1 - k);
 }
 
 /// 槽块线性复制的**源**相对偏移（字节；调用方按 `[reg+disp]` 用）。
 fn fe_arr_src_disp(k: usize) -> u32 {
-    // STEP 2: return (k * 8) as u32;
-    return (4294967296 - (k * 8)) as u32;
+    // STEP 2 已实施：源地址指向**元素 0（最低地址）**，第 k 个槽在 +8k 处。
+    return (k * 8) as u32;
 }
 
-/// 帧槽指针的**元素偏移**（下标在 rax → 字节偏移）：今天 = 取负 + ×8（降序帧槽）；
-/// STEP 2 → 只 ×8（帧数组升序后，帧指针与堆指针的算术完全一致，模型分歧消失）。
+/// 帧槽指针的**元素偏移**（下标在 rax → 字节偏移）：STEP 2 之后 = 只 ×8
+/// （帧数组升序后，帧指针与堆指针的算术完全一致，模型分歧消失）。
 /// 注意这里**只**用于"指针 + 元素下标"；"槽号 → 地址"（`rbp-8*(slot+1)`）**不翻**。
 fn fe_ptr_off_rax(code: *mut u8, c0: usize) -> usize {
     var c = c0;
-    * (code + c) = 0x48; // neg rax（STEP 2 删除）
-    * (code + (c + 1)) = 0xf7;
-    * (code + (c + 2)) = 0xd8;
-    c += 3;
+    // STEP 2 已实施：帧数组升序后，帧槽指针的元素步长与堆指针一致（+8/元素），
+    // 不再需要 `neg rax` —— 这里**只**乘步长。
     * (code + c) = 0x48; // shl rax,3（帧槽步长恒为 8 字节）
     * (code + (c + 1)) = 0xc1;
     * (code + (c + 2)) = 0xe0;
@@ -12981,8 +13037,8 @@ fn fe_ptr_off_rax(code: *mut u8, c0: usize) -> usize {
 
 /// sret 数组返回：元素 k 相对目标原点的字节偏移。
 fn fe_arr_sret_disp(k: usize, nf: usize) -> u32 {
-    // STEP 2: return (k * 8 * nf) as u32;
-    return (4294967296 - (k * 8 * nf)) as u32;
+    // STEP 2 已实施：sret 目标是**元素 0 在低地址**的升序块，第 k 个元素在 +8k*nf 处。
+    return (k * 8 * nf) as u32;
 }
 
 /// 指针**写**语句：`*P = v;` / `* (P + k) = v;` / `(*P)[i] = v;` / `(*P).f = v;`。
@@ -13206,7 +13262,8 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
     // ---- 形状确认后正式解析（pos 从这里开始前进） ----
     var cq: usize = *pos;
     var pbase: usize = usize_max(); // 指针变量的槽号
-    var off: usize = 0; // 静态偏移（格）
+    var off: usize = 0; // 静态**元素下标**（格）；元素步长向高地址（升序布局）
+    var foff: usize = usize_max(); // 静态**字段号**；字段在元素内向低地址
     var islot: usize = usize_max(); // 运行期下标槽
     var pcop: u8 = 0; // 0 = 普通赋值 `=`；否则是复合赋值运算符（`+ - * / %`）
     var has_ptr = false;
@@ -13365,7 +13422,7 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
                 * err = true;
                 return c;
             }
-            off = fi2;
+            foff = fi2;
         }
         ce_skip_ws(src, &mut cq);
         if (ce_peek(src, cq) != 61) {
@@ -13398,21 +13455,25 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             * (code + (c + 2)) = 0xc8;
             c += 3;
         } else if (off > 0) {
-            *(code + c) = 0x48; // sub rax, 8*off（槽号增大 = 地址减小）
-            * (code + (c + 1)) = 0x2d;
+            // 升序布局：指针 + 元素下标 = **加** 8*off（元素步长向高地址）
+            *(code + c) = 0x48; // add rax, 8*off
+            * (code + (c + 1)) = 0x05;
             put32le(code, c + 2, ((off * 8) as i64) as u32);
             c += 6;
         } else if (islot != usize_max()) {
             c = cg_ld_q_cx(code, c, islot); // mov rcx,[rbp-下标槽]
-            * (code + c) = 0x48; // neg rcx
-            * (code + (c + 1)) = 0xf7;
-            * (code + (c + 2)) = 0xd9;
-            c += 3;
-            * (code + c) = 0x48; // lea rax,[rax+rcx*8]
+            * (code + c) = 0x48; // lea rax,[rax+rcx*8]（升序：不取负）
             * (code + (c + 1)) = 0x8d;
             * (code + (c + 2)) = 0x04;
             * (code + (c + 3)) = 0xc8;
             c += 4;
+        }
+        if (foff != usize_max() and foff > 0) {
+            // 元素内字段 f 在**低地址**（`(*P).f`：槽号越大地址越低）⇒ 减 8*f
+            *(code + c) = 0x48; // sub rax, 8*字段号
+            * (code + (c + 1)) = 0x2d;
+            put32le(code, c + 2, ((foff * 8) as i64) as u32);
+            c += 6;
         }
         c = cg_st_rax(code, c, aslot); // 地址 → 临时槽
         c = fe_expr(code, c, src, &mut cq, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
@@ -13815,17 +13876,14 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
     }
     c = cg_ld_rax(code, c, pbase); // mov rax,[rbp-指针槽]
     if (off > 0) {
-        *(code + c) = 0x48; // sub rax, 8*off（槽号增大 = 地址减小）
-        * (code + (c + 1)) = 0x2d;
+        // 升序布局：指针 + 元素偏移 = **加** 8*off。写成减就是往块外写（静默错值）。
+        *(code + c) = 0x48; // add rax, 8*off
+        * (code + (c + 1)) = 0x05;
         put32le(code, c + 2, ((off * 8) as i64) as u32);
         c += 6;
     } else if (islot != usize_max()) {
         c = cg_ld_q_cx(code, c, islot); // mov rcx,[rbp-偏移槽]
-        * (code + c) = 0x48; // neg rcx
-        * (code + (c + 1)) = 0xf7;
-        * (code + (c + 2)) = 0xd9;
-        c += 3;
-        * (code + c) = 0x48; // lea rax,[rax+rcx*8]
+        * (code + c) = 0x48; // lea rax,[rax+rcx*8]（升序：不取负）
         * (code + (c + 1)) = 0x8d;
         * (code + (c + 2)) = 0x04;
         * (code + (c + 3)) = 0xc8;
@@ -16942,9 +17000,9 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         } else {
                             c = cg_ld_rdx(code, c, srstn);
                             while (kk9 < retn) {
-                                c = cg_ld_q(code, c, rb9 + kk9); // rax = 本地元素 k
-                                c = cg_mem32(code, c, 0x48, 0x89, 0, 2, (4294967296 - (kk9 * 8))
-                                    as u32);
+                                // 升序布局：本地元素 k 在槽 rb9+(retn-1-k)，sret 目标在 +8k
+                                c = cg_ld_q(code, c, rb9 + (retn - 1 - kk9)); // rax = 本地元素 k
+                                c = cg_mem32(code, c, 0x48, 0x89, 0, 2, fe_arr_sret_disp(kk9, 1));
                                 kk9 += 1;
                             }
                         }
@@ -17819,11 +17877,20 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                             *(ctx + FE_CTX_SW + *ns) = 65;
                         }
                         * ns += 1;
+                        // **数组载荷（pk9 == 5）的两个字要倒着落地**：升序布局下元素 0 在块的
+                        // 高槽号端（`pslot9 + (n-1)`），元素 1 在 `pslot9 + (n-2)`。结构体载荷
+                        // （字段向低地址）与 `str`（ptr/len）仍是 `pslot9` / `pslot9+1`。
+                        var pw0: usize = pslot9;
+                        var pw1: usize = pslot9 + 1;
+                        if (pk9 == 5) {
+                            pw0 = pslot9 + (arrn9 - 1);
+                            pw1 = pslot9 + (arrn9 - 2);
+                        }
                         c = cg_ld_q(code, c, tslot + 1); // mov rax,[rbp-payload 临时槽]（word0）
-                        c = cg_st_q(code, c, pslot9); // mov [rbp-绑定槽],rax
+                        c = cg_st_q(code, c, pw0); // mov [rbp-绑定槽],rax
                         if (ptwo9) {
                             c = cg_ld_q(code, c, tslot + 2); // mov rax,[rbp-len 临时槽]（word1）
-                            c = cg_st_q(code, c, pslot9 + 1); // mov [rbp-绑定 槽+1],rax
+                            c = cg_st_q(code, c, pw1); // mov [rbp-绑定 槽+1],rax
                         }
                     }
                 }
@@ -18021,7 +18088,8 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     if (*err) {
                         return c;
                     }
-                    c = cg_store_slot(code, c, lbase6 + lk6);
+                    // 升序布局：临时数组的元素 k 在槽 (an6-1-k)
+                    c = cg_store_slot(code, c, lbase6 + (an6 - 1 - lk6));
                     ce_skip_ws(src, pos);
                     if (ce_peek(src, *pos) == 44) {
                         *pos += 1;
@@ -18229,8 +18297,9 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             * (code + (c + 1)) = 0x8d; // jge
             put32le(code, c + 2, 0);
             c += 6;
-            // 元素 = ARR[索引]：rcx = -idx*元素槽数 ; rdx = &slot[abase]（数组）或 ptr 槽（切片）；
-            // 逐字段拷进元素槽
+            // 元素 = ARR[索引]：rcx = +idx*元素槽数 ; rdx = **元素 0**（数组：原点槽；
+            // 切片：ptr 槽）；逐字段拷进元素槽。
+            // 升序布局：元素步长向**高地址**（+8*nf），元素内字段仍向**低地址**（-8*f）。
             c = cg_ld_q(code, c, ind6); // mov rax,[rbp-idx]
             * (code + c) = 0x48; // mov rcx,rax（下标是 64 位值，直接整字取）
             * (code + (c + 1)) = 0x89;
@@ -18243,16 +18312,12 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 * (code + (c + 3)) = nfe6 as u8;
                 c += 4;
             }
-            if (not byte6) {
-                *(code + c) = 0x48; // neg rcx
-                * (code + (c + 1)) = 0xf7;
-                * (code + (c + 2)) = 0xd9;
-                c += 3;
-            }
             if (isl6) {
                 c = cg_fslot(code, c, 0x48, 0x8b, 2, abase6); // mov rdx,[rbp-ptr]
             } else {
-                c = cg_lea_rdx(code, c, abase6); // lea rdx,[rbp-8*(abase6+1)]
+                // 基址 = 元素 0 的字段 0（升序布局的原点 = 块的最高槽号那一端）
+                let u8sl6 = *(ctx + FE_CTX_U8SL + asym6);
+                c = cg_lea_rdx(code, c, fe_arr_addr_slot(abase6, alen6, nfe6, u8sl6));
             }
             var fj6: usize = 0;
             while (fj6 < nfe6) {
@@ -19322,8 +19387,15 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                                         * (ctx + FE_CTX_ELEM + nidx7) = avk7 + 1;
                                     }
                                     * ns += 1;
-                                    // 切片指针 = 元素 0 的地址（槽号走 fe_arr_origin_slot）
-                                    c = cg_lea_rax(code, c, fe_arr_origin_slot(abase7, alen7, 1));
+                                    // 切片指针 = **元素 0 的字段 0**（升序布局的原点）；
+                                    // 结构体元素每元素占 nf 个槽，原点必须按 nf 算
+                                    // （传 1 会指到块中间，`sl[i]` 读出来是别的元素）。
+                                    var nf7: usize = 1;
+                                    if (avk7 != usize_max()) {
+                                        nf7 = *(ctx + FE_CTX_ST_NF + avk7);
+                                    }
+                                    c = cg_lea_rax(code, c, fe_arr_addr_slot(abase7, alen7, nf7,
+                                        *(ctx + FE_CTX_U8SL + asym7)));
                                     c = cg_st_rax(code, c, pslot7); // mov [rbp-8*(pslot+1)],rax
                                     // mov qword [rbp-8*(pslot+2)],len
                                     c = cg_st_imm_q(code, c, pslot7 + 1, alen7 as u32);
@@ -19804,7 +19876,9 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                                         if (*err) {
                                             return c;
                                         }
-                                        c = cg_store_slot(code, c, base4s + k4s * nfp4 + fi4);
+                                        // 升序布局：元素 k 在槽 (n-1-k)*nf，元素内字段 j 在 +j
+                                        c = cg_store_slot(code, c, base4s + (n4 - 1 - k4s) *
+                                            nfp4 + fi4);
                                         ce_skip_ws(src, pos);
                                         if (ce_peek(src, *pos) == 44) {
                                             *pos += 1;
@@ -19884,7 +19958,8 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                                         k4) as u32);
                                     c += 6;
                                 } else {
-                                    c = cg_store_slot(code, c, base4 + k4);
+                                    // 升序布局：元素 k 在槽 base + (n-1-k)（元素 0 = 最低地址）
+                                    c = cg_store_slot(code, c, base4 + (n4 - 1 - k4));
                                 }
                                 k4 += 1;
                                 ce_skip_ws(src, pos);
@@ -20104,10 +20179,8 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                                 * (code + (c + 3)) = nfsl as u8;
                                 c += 4;
                             }
-                            * (code + c) = 0x48; // neg rcx
-                            * (code + (c + 1)) = 0xf7;
-                            * (code + (c + 2)) = 0xd9;
-                            c += 3;
+                            // 升序布局：切片 ptr 指向**元素 0**，元素步长向高地址 ⇒ 不取负；
+                            // 元素内字段仍向低地址（下面的 -8*字段号）。
                             * (code + c) = 0x48; // lea rdx,[rdx+rcx*8]
                             * (code + (c + 1)) = 0x8d;
                             * (code + (c + 2)) = 0x14;
@@ -20341,11 +20414,12 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         * (ctx + FE_CTX_U64W + ai3) = 0;
                         * (ctx + FE_CTX_SW + ai3) = 0;
                         * ns += 1;
-                        // sret 目标原点 = 元素 0 的槽号（`[N]u8` 保持字节原点）
-                        var psr3: usize = fe_arr_origin_slot(vb3a, fnarr3, 1);
-                        if (fnarr_u8) {
-                            psr3 = vb3a;
-                        }
+                        // sret 目标原点 = 数组的地址原点（`[N]u8` 保持字节原点）
+                        let psr3: usize = if (fnarr_u8) {
+                            vb3a
+                        } else {
+                            fe_arr_origin_slot(vb3a, fnarr3, 1)
+                        };
                         * (ctx + FE_CTX_PSRET) = psr3;
                         * (ctx + FE_CTX_PSREG) = 1;
                         * pos = co;
@@ -25747,8 +25821,15 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                                         }
                                         let ibase8 = *(ctx + FE_CTX_VBASE + isym8);
                                         let ilen8 = *(ctx + FE_CTX_ARR + isym8);
-                                        // lea rax,[rbp-8*(base+1)] → 实参槽 k（切片指针，整字）
-                                        c = cg_fslot(code, c, 0x48, 0x8d, 0, ibase8);
+                                        // 切片 ptr = **元素 0 的字段 0**（升序布局的原点；
+                                        // 结构体元素按 nf 个槽一步 → 原点要按 nf 算）
+                                        var nf8: usize = 1;
+                                        let ivk8 = *(ctx + FE_CTX_VKIND + isym8);
+                                        if (ivk8 != usize_max()) {
+                                            nf8 = *(ctx + FE_CTX_ST_NF + ivk8);
+                                        }
+                                        c = cg_fslot(code, c, 0x48, 0x8d, 0, fe_arr_addr_slot(
+                                            ibase8, ilen8, nf8, *(ctx + FE_CTX_U8SL + isym8)));
                                         c = cg_st_rax(code, c, abase + nargs);
                                         // mov dword [rbp-实参槽 k+1], imm32(len)
                                         c = cg_st_imm_q(code, c, abase + nargs + 1, ilen8 as u32);
@@ -26084,7 +26165,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                             if (an2 > 0) {
                                 an2e = an2;
                             }
-                            let aorg2 = fe_arr_origin_slot(vbase2, an2e, anf2);
+                            let aorg2 = fe_arr_addr_slot(vbase2, an2e, anf2, *(ctx + FE_CTX_U8SL
+                                + asym));
                             c = cg_fslot(code, c, 0x48, 0x8d, 0, aorg2);
                             c = cg_st_rax(code, c, abase + nargs);
                             * pos = aa;
@@ -26406,11 +26488,13 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     var kk: usize = 0;
                     while (kk < kn) {
                         let kv = (*(ctx + FE_CTX_K_ELEM + cki * CT_MAX_ARR + kk)) as i64;
+                        // 升序布局：元素 kk 落在槽 kbase + (kn-1-kk)（元素 0 = 最低地址）
+                        let kslot = kbase + (kn - 1 - kk);
                         if (kv >= -2147483648 and kv <= 2147483647) {
-                            ck = cg_st_imm_q(code, ck, kbase + kk, kv as u32);
+                            ck = cg_st_imm_q(code, ck, kslot, kv as u32);
                         } else {
                             ck = cg_imm64(code, ck, kv);
-                            ck = cg_st_rax(code, ck, kbase + kk);
+                            ck = cg_st_rax(code, ck, kslot);
                         }
                         kk += 1;
                     }
@@ -26435,14 +26519,11 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     * (code + (c2k + 1)) = 0x89;
                     * (code + (c2k + 2)) = 0xc1;
                     c2k += 3;
-                    * (code + c2k) = 0x48; // neg rcx
-                    * (code + (c2k + 1)) = 0xf7;
-                    * (code + (c2k + 2)) = 0xd9;
-                    c2k += 3;
-                    * (code + c2k) = 0x48; // lea rdx,[rbp-8*(元素基址+1)]
+                    // 升序布局：不再 `neg rcx`；基址 = **元素 0**（块的最高槽号 = 最低地址）
+                    * (code + c2k) = 0x48; // lea rdx,[rbp-8*(元素 0 槽号+1)]
                     * (code + (c2k + 1)) = 0x8d;
                     * (code + (c2k + 2)) = 0x95;
-                    put32le(code, c2k + 3, (4294967296 - ((kbase + 1) * 8)) as u32);
+                    put32le(code, c2k + 3, (4294967296 - ((kbase + kn) * 8)) as u32);
                     c2k += 7;
                     * (code + c2k) = 0x48; // mov rax,[rdx+rcx*8]
                     * (code + (c2k + 1)) = 0x8b;
@@ -26575,10 +26656,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 * (code + (csl + 3)) = nf1 as u8;
                 csl += 4;
             }
-            * (code + csl) = 0x48; // neg rcx
-            * (code + (csl + 1)) = 0xf7;
-            * (code + (csl + 2)) = 0xd9;
-            csl += 3;
+            // 升序布局：切片 ptr 指向**元素 0**，元素步长向高地址 ⇒ 不取负
             if (nf1 != 1) {
                 *(code + csl) = 0x48; // lea rdx,[rdx+rcx*8]
                 * (code + (csl + 1)) = 0x8d;
