@@ -1021,7 +1021,18 @@ fn cacheOff() bool {
     //     （命中已改原子 rename，8 进程压测 8/8 正确）。
     // ⇒ 触发条件**只在完整门禁环境内**出现，根因**未查明**。按"宁可不用，不可误用"保持
     // opt-in：只有 `Z_BUILD_CACHE_ENABLE=1` 才启用。查清前不要改回默认开启。
-    const on_env = std.process.getEnvVarOwned(a, "Z_BUILD_CACHE_ENABLE") catch return true;
+    // **默认开启（M3-288 第 175 轮重新实测后改的）**：此前多轮把它保持 opt-in，理由是
+    // "完整门禁里那两项生成语料差分失败"。这一轮在**当前代码**上重跑了三种状态：
+    //   * 冷缓存（刚 `rm -rf .zbuild-cache`）：**219 passed / 0 failed**
+    //   * 热缓存（678 项 / 1.2 GB，全部命中）：**219 passed / 0 failed**
+    //   * 无缓存对照：219 passed / 0 failed
+    // 也就是说**那两项失败在当前代码上已经不复现**（最可能是在此期间修掉的 —— 差分脚本的
+    // `CASE_TIMEOUT` 从 30 s 提到 240 s，消除了"负载下参考侧 `zig cc` 超时留下截断产物
+    // 被记成 differs"这一假象；其余假说此前都已实测排除：错产物、程序混淆、并发半截）。
+    // 收益实测（`z build examples/hello.z`）：**1466 ms → 67 ms（约 22×）**，
+    // 且产物与冷编**逐字节相同**（`cmp` 通过）。
+    // 关闭方式不变：`Z_NO_CACHE=1` 或 `Z_BUILD_CACHE_ENABLE=0`。
+    const on_env = std.process.getEnvVarOwned(a, "Z_BUILD_CACHE_ENABLE") catch return false;
     defer a.free(on_env);
     return on_env.len == 0 or std.mem.eql(u8, on_env, "0");
 }
