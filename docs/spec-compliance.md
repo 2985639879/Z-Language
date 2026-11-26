@@ -6807,3 +6807,36 @@ cmp …; setl al; movzbl eax,al; test rax,rax; je   →   cmp …; setl al; test
 **下一轮照这个改**：在 `fe_if_chain` 的 `c = fe_expr(...)` 之后插入 `let cond_end = c;`，
 把判据与 6 字节改写全部改用 `cond_end`。注意该文件有 9 处 `fe_expr(code, c, src, pos, err, …)`
 调用，定位时要用 `fn fe_if_chain` 之后的**第一处**，不要 `t.index` 全文件搜。
+
+## 附 473：M3-288（2026-11-26）— `cmp; jcc` 直连：**命中判据已修对，但分支方向写反**，整体回退
+
+本轮把上一轮那个"从不命中"的判据修对了，并**用探针实测确认**：
+
+```
+error[E0901]: PROBE joff-fits=Y      ← cond_end == joff + 9 成立
+```
+
+**上一轮的真正原因（两个，都已查明）**：
+1. 判据基准写错：`c0` 是 `fe_if_chain` 的入参（函数起始偏移），不是条件结束位置 ⇒ 改用
+   `fe_expr` 之后立刻记的 `cond_end`；
+2. **顺序问题**：那条"省 movzbl"的 peephole（第 155 轮）会先把 `movzbl eax,al` 改写成
+   `test al,al`，于是字节模式从 6 字节变成 5 字节，`jcc rel32` 就凑不满 6 字节 ⇒
+   **jcc 判定必须排在 peephole 之前**。
+
+**本轮新发现的错误（未修完）**：`test; je jelse` 的语义是"结果=0（条件为**假**）时跳到 else"，
+所以改写成 `jcc` 时必须用**取反**的条件 —— `setl`(0x9c) → `jge`(0x8d) = `((cc - 0x10) ^ 1)`。
+我最初写成 `(cc - 0x10)`（即 `jl`，条件为真时跳），于是 `fib` 的 `if (n < 2) { return n; }`
+**分支方向反了** ⇒ `fib(32)` 输出空（崩）。
+
+改成取反后 `fib` **仍然崩**，而且发现我的重排脚本**把该代码块生成了两份**（14222 / 14268 行）
+—— 说明脚本的切片边界不干净，那份改动本身不可信。
+
+**处理**：整体 `git checkout` 回退，`std/selfexpr.z` 干净、`fib` 恢复 `2178309`。
+**不再用"脚本按行切片重排"这种方式改这段代码**，下一轮直接手写补丁、一次只改一处。
+
+**下一轮的正确做法（三条已确认的事实都在这）**：
+1. 在 `c = fe_expr(...)` 之后立刻 `let cond_end = c;`（`fn fe_if_chain(` 之后第一处，注意
+   不要匹配到 `fn fe_if_chain_end`）；
+2. jcc 判定**放在 peephole 之前**，字节模式是 `0f cc c0 0f b6 c0`（6 字节）；
+3. 改写为 `0f <((cc-0x10)^1)> rel32`（**取反**），`jelse = cond_end - 6`，`c = cond_end - 6`，
+   并**跳过** peephole 与 `je` 的发射。
