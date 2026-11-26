@@ -14193,10 +14193,25 @@ fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
         if (*err) {
             return c;
         }
-        * (code + c) = 0x48; // test rax,rax（64 位）
-        * (code + (c + 1)) = 0x85;
-        * (code + (c + 2)) = 0xc0;
-        c += 3;
+        // **条件里省掉一次零扩展**（M3-288 第 155 轮）：`fe_cmp` 把比较结果落成
+        // `setcc al` + `movzbl eax,al`（后者只为把高 56 位清 0），而这里紧接着只做
+        // `test` + `je` —— 判的是"结果是否为 0/1"，高 56 位根本不参与。所以当末尾
+        // **精确**是这两条时，把 `movzbl` 回退掉，改成 `test al,al`：
+        //   cmp …; setl al; movzbl eax,al; test rax,rax; je   →   cmp …; setl al; test al,al; je
+        // 省 1 条指令 / 3 字节，`if`/`while` 每次条件判定都吃到。模式不匹配就按原样发。
+        if (c >= c0 + 7 and *(code + (c - 3)) == 0x0f and *(code + (c - 2)) == 0xb6 and *(code + (
+            c - 1)) == 0xc0 and *(code + (c - 6)) == 0x0f and *(code + (c - 5)) >= 0x90 and *(code + (
+            c - 5)) <= 0x9f and *(code + (c - 4)) == 0xc0) {
+            c -= 3; // 去掉 movzbl eax,al
+            * (code + c) = 0x84; // test al,al
+            * (code + (c + 1)) = 0xc0;
+            c += 2;
+        } else {
+            *(code + c) = 0x48; // test rax,rax（64 位）
+            * (code + (c + 1)) = 0x85;
+            * (code + (c + 2)) = 0xc0;
+            c += 3;
+        }
         ce_skip_ws(src, pos);
         if (ce_peek(src, *pos) != 41) {
             *err = true;
@@ -26848,7 +26863,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // `[4]u8{6,1,8,9}` 的 `buf[0..]` 后 `s[0]` 读出 `0x09080106 = 151519494` —— 静默错值。
             // `[]u8` 的 ptr 槽已指向字节原点 ⇒ 正确发射是 `movzx eax,byte [rdx+rcx]`（步长 1）。
             if (*(ctx + FE_CTX_U8SL + sym) == 1) {
-                * (code + csl) = 0x0f; // movzx eax,byte [rdx+rcx]
+                *(code + csl) = 0x0f; // movzx eax,byte [rdx+rcx]
                 * (code + (csl + 1)) = 0xb6;
                 * (code + (csl + 2)) = 0x04;
                 * (code + (csl + 3)) = 0x0a;
