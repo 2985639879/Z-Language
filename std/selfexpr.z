@@ -14869,13 +14869,13 @@ fn rx_wchk_reg(code: *mut u8, c0: usize, reg: usize, cls: usize, ctx: *mut usize
         // 上一轮只改了非提升路径的 `cg_wcheck_signed`，这里是提升路径的对应处。
         // `reg >= 8`（r8..r15）需要 REX.B ⇒ 0x49；modrm 的低 3 位取 reg&7。
         if (reg < 16) {
-            * (code + c) = if (reg < 8) {
+            *(code + c) = if (reg < 8) {
                 0x48
             } else {
                 0x49
             };
             * (code + (c + 1)) = 0x63; // movsxd rcx, r/m32
-            * (code + (c + 2)) = (0xc8 | (reg & 7)) as u8;
+            * (code + (c + 2)) = (0xc8| (reg & 7)) as u8;
             c += 3;
             // **`cmp` 必须保留**：判据是"符号扩展后的值 == 原值"，
             // 少了这一条就变成无条件读 rcx（第 181 轮实测：漏掉它立刻误报溢出陷阱）。
@@ -14921,7 +14921,7 @@ fn rx_mul_chk(code: *mut u8, c0: usize, reg: usize, cls: usize, ctx: *mut usize,
 fn rx_mul_reg(code: *mut u8, c: usize, reg: usize) -> usize {
     *(code + c) = rx_rex(reg, 1); // r/m 字段 → REX.B
     * (code + (c + 1)) = 0xf7;
-    * (code + (c + 2)) = (0xe0| (reg & 7)) as u8; // /4 = mul
+    * (code + (c + 2)) = (0xe0 | (reg & 7)) as u8; // /4 = mul
     return c + 3;
 }
 
@@ -18678,22 +18678,43 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             if (*err) {
                 return c;
             }
-            // 比较结果在 rax：0 表示不成立（64 位 test：高 32 位非零也算真）
-            * (code + c) = 0x48;
-            * (code + (c + 1)) = 0x85;
-            * (code + (c + 2)) = 0xc0;
-            c += 3;
+            // **`cmp; jcc` 直连（while 版）**
+            let wce = c;
+            let wjoff = *(ctx + FE_CTX_JCMP_OFF);
+            let wjcc = *(ctx + FE_CTX_JCMP_CC);
+            var jout_direct: usize = usize_max();
+            if (wjcc != 0 and wjoff != usize_max() and wce == wjoff + 9 and *(code + (wce - 6))
+                == 0x0f and *(code + (wce - 5)) == (wjcc as u8) and *(code + (wce - 4)) == 0xc0 and
+                *(code + (wce - 3)) == 0x0f and *(code + (wce - 2)) == 0xb6 and *(code + (wce - 1))
+                == 0xc0) {
+                *(code + (wce - 6)) = 0x0f;
+                * (code + (wce - 5)) = ((wjcc as u8) - 0x10) ^ 1;
+                put32le(code, wce - 4, 0);
+                jout_direct = wce - 6;
+                c = wce;
+            } else {
+                // 比较结果在 rax：0 表示不成立（64 位 test）
+                *(code + c) = 0x48;
+                * (code + (c + 1)) = 0x85;
+                * (code + (c + 2)) = 0xc0;
+                c += 3;
+            }
+            * (ctx + FE_CTX_JCMP_OFF) = usize_max();
+            * (ctx + FE_CTX_JCMP_CC) = 0;
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) != 41) {
                 *err = true;
                 return c;
             }
             * pos += 1;
-            let jout = c;
-            * (code + c) = 0x0f;
-            * (code + (c + 1)) = 0x84;
-            put32le(code, c + 2, 0);
-            c += 6;
+            var jout: usize = jout_direct;
+            if (jout == usize_max()) {
+                jout = c;
+                * (code + c) = 0x0f;
+                * (code + (c + 1)) = 0x84;
+                put32le(code, c + 2, 0);
+                c += 6;
+            }
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) != 123) {
                 *err = true;
@@ -23725,16 +23746,16 @@ fn cg_mid_wcheck(code: *mut u8, c0: usize, ctx: *mut usize, wc: usize, err: *mut
         }
         * (code + c) = 0x48; // REX.W
         if (wc == 65) {
-            * (code + (c + 1)) = 0x63; // movsxd rcx,eax
+            *(code + (c + 1)) = 0x63; // movsxd rcx,eax
             * (code + (c + 2)) = 0xc8;
             c += 3;
         } else if (wc == 33) {
-            * (code + (c + 1)) = 0x0f; // movsx rcx,ax
+            *(code + (c + 1)) = 0x0f; // movsx rcx,ax
             * (code + (c + 2)) = 0xbf;
             * (code + (c + 3)) = 0xc8;
             c += 4;
         } else {
-            * (code + (c + 1)) = 0x0f; // movsx rcx,al
+            *(code + (c + 1)) = 0x0f; // movsx rcx,al
             * (code + (c + 2)) = 0xbe;
             * (code + (c + 3)) = 0xc8;
             c += 4;
@@ -24216,7 +24237,7 @@ fn cg_div_const(code: *mut u8, c0: usize, d: usize, is_mod: bool, err: *mut bool
         c = cg_b3(code, c, 0x48, 0x69, 0xc8); // imul rcx,rax,imm32（rax = q）
         put32le(code, c, d as u32);
         c += 4;
-        *(code + c) = 0x58; // pop rax（被除数直接回 rax）
+        * (code + c) = 0x58; // pop rax（被除数直接回 rax）
         c += 1;
         c = cg_b3(code, c, 0x48, 0x29, 0xc8); // sub rax,rcx → r = x - q*d
     }
@@ -24277,7 +24298,7 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                             continue;
                         }
                     } else {
-                        * (code + left) = 0x48; // shr rax, imm8
+                        *(code + left) = 0x48; // shr rax, imm8
                         * (code + (left + 1)) = 0xc1;
                         * (code + (left + 2)) = 0xe8;
                         * (code + (left + 3)) = kw as u8;
