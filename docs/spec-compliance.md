@@ -6840,3 +6840,32 @@ error[E0901]: PROBE joff-fits=Y      ← cond_end == joff + 9 成立
 2. jcc 判定**放在 peephole 之前**，字节模式是 `0f cc c0 0f b6 c0`（6 字节）；
 3. 改写为 `0f <((cc-0x10)^1)> rel32`（**取反**），`jelse = cond_end - 6`，`c = cond_end - 6`，
    并**跳过** peephole 与 `je` 的发射。
+
+## 附 474：M3-288（2026-11-26）— **`cmp; jcc` 直连落地**：`if` 条件 5 条指令 → 2 条
+
+**成果**（`fib` 反汇编实测）：
+
+```
+改前：cmp %rax,%rcx ; setl %al ; movzbl eax,al ; test rax,rax ; je …
+改后：cmp %rax,%rcx ; jge 0x4000e8          ← 5 条压成 2 条，`setl` 出现次数 = 0
+```
+
+做法：`setcc al`(3B) + `movzbl eax,al`(3B) = **6 字节**，与 `jcc rel32`(6B) 长度**精确相同**，
+所以原地改写即可，连 `test` 和 `je` 都不必发。`if` / `else if` / 循环条件全部受益。
+
+**四个坑（前三轮的全部教训，逐个都有实测证据）**：
+
+| # | 坑 | 正确做法 |
+|---|---|---|
+| 1 | 判据基准用错 | 用 `fe_expr` 之后立刻记的 `cond_end`，**不是** `fe_if_chain` 的入参 `c0`（那是函数起始偏移） |
+| 2 | 顺序错 | jcc 判定必须**在**"省 movzbl"的 peephole **之前** —— 那条会把 6B 变成 5B，凑不出 `jcc rel32` |
+| 3 | **分支方向反了** | `test; je jelse` 是"条件为**假**时跳"⇒ 必须用**取反**的 jcc：`setl`(0x9c)→`jge`(0x8d)=`((cc-0x10)^1)` |
+| 4 | **`c` 回退过头** | `c` 必须留在 **`cond_end`**：jcc 已占满 `cond_end-6..cond_end-1`；写成 `c = cond_end-6` 会让分支体**覆盖掉刚写的 jcc**（实测 fib 里变成 `cmp; mov rax,[rsi]` 垃圾） |
+
+**顺手修的基础设施**：新增 ctx 槽 `FE_CTX_JCMP_OFF`(78623)/`FE_CTX_JCMP_CC`(78624)、`SIZE`→78625；
+**ctx 布局断言有两处**（3810/3847 行），两处都要接进链，漏一处就报"内部不变量失败"。
+
+**验证**：门禁 **219 passed / 0 failed**；第 66 项差分 `157 identical (floor 149), 0 silent mismatches`；
+自举链 **stage-2 rc=0 / stage-3 rc=0**；`fib(32)`、`s %= 7`、`(i*3)%7`、`i32 %7`、`s += i*3`
+输出与参考完全一致。`fib(32)` 由 2.08× 降到 **1.93×**（该条件每次调用只判一次，所以增益有限，
+真正的大头仍在调用约定）。

@@ -3807,7 +3807,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_LDEPTH_MAX or FE_CTX_LBRKN2 != FE_CTX_LBRK2 + FE_LDEPTH_MAX * FE_LBRK_STRIDE or
         FE_CTX_RETA != FE_CTX_LBRKN2 + FE_LDEPTH_MAX or FE_CTX_RETU != FE_CTX_RETA + 1 or
         FE_CTX_CDEPTH != FE_CTX_RETU + 1 or FE_CTX_CDONE != FE_CTX_CDEPTH + 1 or FE_CTX_CRJ !=
-        FE_CTX_CDONE + 1 or FE_CTX_CRJN != FE_CTX_CRJ + 1 or FE_CTX_SIZE != FE_CTX_CRJN + 1) {
+        FE_CTX_CDONE + 1 or FE_CTX_CRJN != FE_CTX_CRJ + 1 or FE_CTX_JCMP_OFF != FE_CTX_CRJN + 1 or
+        FE_CTX_JCMP_CC != FE_CTX_JCMP_OFF + 1 or FE_CTX_SIZE != FE_CTX_JCMP_CC + 1) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
             "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -3844,7 +3845,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         + FE_LDEPTH_MAX or FE_CTX_LBRKN2 != FE_CTX_LBRK2 + FE_LDEPTH_MAX * FE_LBRK_STRIDE or
         FE_CTX_RETA != FE_CTX_LBRKN2 + FE_LDEPTH_MAX or FE_CTX_RETU != FE_CTX_RETA + 1 or
         FE_CTX_CDEPTH != FE_CTX_RETU + 1 or FE_CTX_CDONE != FE_CTX_CDEPTH + 1 or FE_CTX_CRJ !=
-        FE_CTX_CDONE + 1 or FE_CTX_CRJN != FE_CTX_CRJ + 1 or FE_CTX_SIZE != FE_CTX_CRJN + 1) {
+        FE_CTX_CDONE + 1 or FE_CTX_CRJN != FE_CTX_CRJ + 1 or FE_CTX_JCMP_OFF != FE_CTX_CRJN + 1 or
+        FE_CTX_JCMP_CC != FE_CTX_JCMP_OFF + 1 or FE_CTX_SIZE != FE_CTX_JCMP_CC + 1) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：数据段/重定位区必须整体落在定宽表区之后）",
             "：这是**后端自身的缺陷**（插表/抬上限时漏了同步常量），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -5278,6 +5280,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         * (ctx + FE_CTX_CRJ) = prj as usize;
         * (ctx + FE_CTX_CRJN) = (&mut nrj) as usize;
         * (ctx + FE_CTX_CDEPTH) = usize_max();
+        * (ctx + FE_CTX_JCMP_OFF) = usize_max();
+        * (ctx + FE_CTX_JCMP_CC) = 0;
         c = fe_block(code, c, src, &mut pos, &mut err, sym_off as *mut usize, sym_len as *mut usize,
             &mut nsym, f_off as *mut usize, f_len as *mut usize, f_start as *mut usize, f_nparams as
             *mut usize, nf, call_site as *mut usize, call_to_off as *mut usize, call_to_len as *mut usize,
@@ -6237,7 +6241,13 @@ const FE_CTX_CDEPTH: usize = 78619;
 const FE_CTX_CDONE: usize = 78620;
 const FE_CTX_CRJ: usize = 78621;
 const FE_CTX_CRJN: usize = 78622;
-const FE_CTX_SIZE: usize = 78623;
+/// **条件跳转直连**（M3-288 第 161 轮）：`fe_cmp` 发完 `cmp` 后记下 cmp 偏移与 `setcc` 操作码；
+/// `fe_if_chain` 若发现条件**正好**结束在 `cmp; setcc al; movzbl eax,al` 的末尾，就把
+/// `setcc al`(3B)+`movzbl eax,al`(3B) 原地改写成**取反的** `jcc rel32`(6B) —— 空间精确匹配，
+/// 于是 `test`+`je` 都不必发：`cmp; setcc; movzbl; test; je` → `cmp; j<非cc>`。
+const FE_CTX_JCMP_OFF: usize = 78623; // cmp 起始代码偏移；usize_max() = 无
+const FE_CTX_JCMP_CC: usize = 78624; // setcc 操作码（取反的 jcc = ((cc - 0x10) ^ 1)）
+const FE_CTX_SIZE: usize = 78625;
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
 const FE_MAX_DEFERS: usize = 64;
 /// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
@@ -14193,24 +14203,56 @@ fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
         if (*err) {
             return c;
         }
+        let cond_end = c; // 条件表达式到此结束（cmp;jcc 直连的判据基准，第 161 轮）
         // **条件里省掉一次零扩展**（M3-288 第 155 轮）：`fe_cmp` 把比较结果落成
         // `setcc al` + `movzbl eax,al`（后者只为把高 56 位清 0），而这里紧接着只做
         // `test` + `je` —— 判的是"结果是否为 0/1"，高 56 位根本不参与。所以当末尾
         // **精确**是这两条时，把 `movzbl` 回退掉，改成 `test al,al`：
         //   cmp …; setl al; movzbl eax,al; test rax,rax; je   →   cmp …; setl al; test al,al; je
         // 省 1 条指令 / 3 字节，`if`/`while` 每次条件判定都吃到。模式不匹配就按原样发。
-        if (c >= c0 + 7 and *(code + (c - 3)) == 0x0f and *(code + (c - 2)) == 0xb6 and *(code + (
-            c - 1)) == 0xc0 and *(code + (c - 6)) == 0x0f and *(code + (c - 5)) >= 0x90 and *(code + (
-            c - 5)) <= 0x9f and *(code + (c - 4)) == 0xc0) {
-            c -= 3; // 去掉 movzbl eax,al
-            * (code + c) = 0x84; // test al,al
-            * (code + (c + 1)) = 0xc0;
-            c += 2;
-        } else {
-            *(code + c) = 0x48; // test rax,rax（64 位）
-            * (code + (c + 1)) = 0x85;
-            * (code + (c + 2)) = 0xc0;
-            c += 3;
+        // **`cmp; jcc` 直连**（M3-288 第 161 轮）：`cond_end` 是条件表达式的结束偏移。
+        // 若它正好等于 `cmp` 起点 + 9（cmp 3B + setcc 3B + movzbl 3B），说明条件就是一个
+        // 裸比较，于是把 `setcc al; movzbl eax,al`（6B）原地改写成 `jcc rel32`（6B）。
+        // **必须在下面那条"省 movzbl"的 peephole 之前**：那条会把 movzbl 改成 `test al,al`
+        // （6B → 5B），之后就凑不出 `jcc rel32` 的长度了。
+        // **条件必须取反**：原来的 `test; je jelse` 是"结果=0（条件为假）时跳到 else"，
+        // 所以 `setl`(0x9c) 要变成 `jge`(0x8d) = `((cc - 0x10) ^ 1)`；写成 `jl` 会把分支方向搞反
+        // （第 160 轮就是这么让 `fib` 崩掉的）。
+        let joff = *(ctx + FE_CTX_JCMP_OFF);
+        let jccb = *(ctx + FE_CTX_JCMP_CC);
+        var jelse_direct: usize = usize_max();
+        var jdid: bool = false;
+        if (jccb != 0 and joff != usize_max() and cond_end == joff + 9 and *(code + (cond_end -
+            6)) == 0x0f and *(code + (cond_end - 5)) == (jccb as u8) and *(code + (cond_end - 4)) ==
+            0xc0 and *(code + (cond_end - 3)) == 0x0f and *(code + (cond_end - 2)) == 0xb6 and *(
+            code + (cond_end - 1)) == 0xc0) {
+            *(code + (cond_end - 6)) = 0x0f;
+            * (code + (cond_end - 5)) = ((jccb as u8) - 0x10) ^ 1; // setcc cc → 取反的 jcc
+            put32le(code, cond_end - 4, 0); // rel32 待回填
+            jelse_direct = cond_end - 6;
+            // **c 留在 cond_end**：jcc(6B) 已经占满 `cond_end-6 .. cond_end-1`，
+            // 后续代码必须从 cond_end 开始 —— 写成 `c = cond_end - 6` 会让紧接着发射的
+            // 分支体把刚写好的 jcc 覆盖掉（第 161 轮实测：fib 里变成 `cmp; mov rax,[rsi]` 垃圾）。
+            c = cond_end;
+            jdid = true;
+        }
+        // 用完即失效：避免下一个 if 误用上一次的记录
+        * (ctx + FE_CTX_JCMP_OFF) = usize_max();
+        * (ctx + FE_CTX_JCMP_CC) = 0;
+        if (not jdid) {
+            if (c >= c0 + 7 and *(code + (c - 3)) == 0x0f and *(code + (c - 2)) == 0xb6 and *(
+                code + (c - 1)) == 0xc0 and *(code + (c - 6)) == 0x0f and *(code + (c - 5)) >= 0x90
+                and *(code + (c - 5)) <= 0x9f and *(code + (c - 4)) == 0xc0) {
+                c -= 3; // 去掉 movzbl eax,al
+                * (code + c) = 0x84; // test al,al
+                * (code + (c + 1)) = 0xc0;
+                c += 2;
+            } else {
+                *(code + c) = 0x48; // test rax,rax（64 位）
+                * (code + (c + 1)) = 0x85;
+                * (code + (c + 2)) = 0xc0;
+                c += 3;
+            }
         }
         ce_skip_ws(src, pos);
         if (ce_peek(src, *pos) != 41) {
@@ -14218,11 +14260,16 @@ fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
             return c;
         }
         * pos += 1;
-        let jelse = c;
-        * (code + c) = 0x0f;
-        * (code + (c + 1)) = 0x84;
-        put32le(code, c + 2, 0);
-        c += 6;
+        // 命中 `cmp;jcc` 直连时，跳转指令已经在 cond_end-6 处发好了（rel32 待回填），
+        // 这里不能再发 `je`；`jelse + 2` 在两种路径下都是 rel32 的位置，所以回填代码不用改。
+        var jelse: usize = jelse_direct;
+        if (jelse == usize_max()) {
+            jelse = c;
+            * (code + c) = 0x0f;
+            * (code + (c + 1)) = 0x84;
+            put32le(code, c + 2, 0);
+            c += 6;
+        }
         ce_skip_ws(src, pos);
         if (ce_peek(src, *pos) != 123) {
             *err = true;
@@ -23113,12 +23160,15 @@ fn fe_cmp(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             *(code + left) = 0x59; // pop rcx（左）
             left += 1;
         }
+        let cmp_off = left; // 供 fe_if_chain 做 cmp;jcc 直连
         left = cg_b3(code, left, 0x48, 0x39, 0xc1); // cmp rcx,rax（左 - 右，64 位）
         * (code + left) = 0x0f; // setcc al
         * (code + (left + 1)) = setcc;
         * (code + (left + 2)) = 0xc0;
         left += 3;
         left = cg_b3(code, left, 0x0f, 0xb6, 0xc0); // movzx eax,al
+        * (ctx + FE_CTX_JCMP_OFF) = cmp_off;
+        * (ctx + FE_CTX_JCMP_CC) = setcc as usize;
     }
     return left;
 }
