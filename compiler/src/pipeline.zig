@@ -959,6 +959,153 @@ pub fn buildTimed(alloc: std.mem.Allocator, opts: BuildOptions) !BuildResult {
     const path = try buildWith(alloc, opts, compiled, zig, runtime_dir, c_path, out_path, stem, build_dir, stats_ptr, &stats, timing);
     return finishTimed(alloc, opts, path, &timing_obj, timing);
 }
+// ---------------------------------------------------------------------------
+// 打包缓存（冷/热，M3-288 第 156 轮）
+//
+// 动机：`z build`（C 通道）一次约 469 ms，绝大部分耗在 `zig cc`（进程启动 +
+// 编 runtime + 链接）。重复编同一个没改过的程序完全没必要。这里做内容寻址的产物
+// 缓存：键 = 生成 C 源全文 + runtime 源（zrt.c/zrt.h）内容 + `zig` 路径 +
+// BuildOptions 全字段指纹 + 缓存格式版本。命中就把上次的二进制复制到输出路径，
+// 整个 `zig cc` 阶段跳过。
+//
+// 为什么键里必须有 BuildOptions 全字段：漏掉任何一个影响产物的字段（-O 档位、
+// target、coverage、test_filter…）就会把别的配置的产物当成本次结果 —— 正是本
+// 项目最不能接受的「静默错产物」。所以下面用 @typeInfo 自动遍历所有字段，将来
+// 加字段自动纳入，不依赖人记得改。
+//
+// 关闭：Z_NO_CACHE=1；改位置：Z_BUILD_CACHE=<dir>（默认 <cwd>/.zbuild-cache）。
+// 条目先写 bin.tmp 再 rename，最后写 .ok；没有 .ok 一律不算命中，所以中断过的
+// 半成品不会被误当成有效缓存。
+// ---------------------------------------------------------------------------
+const cache_fmt = "zc1";
+
+fn cacheOff() bool {
+    const a = std.heap.page_allocator;
+    const v = std.process.getEnvVarOwned(a, "Z_NO_CACHE") catch return false;
+    defer a.free(v);
+    return !(v.len == 0 or std.mem.eql(u8, v, "0"));
+}
+
+fn cacheRoot(alloc: std.mem.Allocator) ![]const u8 {
+    const a = std.heap.page_allocator;
+    if (std.process.getEnvVarOwned(a, "Z_BUILD_CACHE")) |d| {
+        defer a.free(d);
+        if (d.len > 0) return try alloc.dupe(u8, d);
+    } else |_| {}
+    return try alloc.dupe(u8, ".zbuild-cache");
+}
+
+fn cacheHashAny(h: anytype, v: anytype) void {
+    const T = @TypeOf(v);
+    switch (@typeInfo(T)) {
+        .bool => h.update(if (v) "1" else "0"),
+        .int, .comptime_int => {
+            var b: [32]u8 = undefined;
+            const s = std.fmt.bufPrint(&b, "{d}", .{v}) catch "!";
+            h.update(s);
+        },
+        .@"enum" => h.update(@tagName(v)),
+        .optional => {
+            if (v) |x| {
+                h.update("S");
+                cacheHashAny(h, x);
+            } else {
+                h.update("N");
+            }
+        },
+        .pointer => |p| {
+            if (p.size == .slice and p.child == u8) {
+                var b: [32]u8 = undefined;
+                const s = std.fmt.bufPrint(&b, "{d}:", .{v.len}) catch "!:";
+                h.update(s);
+                h.update(v);
+            } else {
+                h.update("P");
+            }
+        },
+        else => h.update("?"),
+    }
+}
+
+fn cacheKeyFor(alloc: std.mem.Allocator, c_source: []const u8, zig: []const u8, runtime_dir: []const u8, opts: BuildOptions) ![]const u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(cache_fmt);
+    h.update("\x00");
+    h.update(zig);
+    h.update("\x00");
+    // 只跳过**已确认不影响产物**的字段（路径/开关/统计），其余一律进键。
+    // 反向（把"影响产物的"列白名单）更危险：漏一个就是静默错产物。
+    const cache_skip = [_][]const u8{ "input", "output", "keep_c", "emit_c", "timing", "timing_json", "stats", "run_args" };
+    inline for (@typeInfo(BuildOptions).@"struct".fields) |f| {
+        var skip_f = false;
+        for (cache_skip) |s| {
+            if (std.mem.eql(u8, s, f.name)) skip_f = true;
+        }
+        if (!skip_f) {
+            h.update(f.name);
+            h.update("=");
+            cacheHashAny(&h, @field(opts, f.name));
+            h.update("\x01");
+        }
+    }
+    const rt_files = [_][]const u8{ "zrt.c", "zrt.h" };
+    for (rt_files) |name| {
+        const path = try std.fs.path.join(alloc, &.{ runtime_dir, name });
+        defer alloc.free(path);
+        h.update(name);
+        h.update("\x02");
+        if (std.fs.cwd().openFile(path, .{})) |f| {
+            defer f.close();
+            if (f.readToEndAlloc(alloc, 64 * 1024 * 1024)) |d| {
+                defer alloc.free(d);
+                h.update(d);
+            } else |_| {
+                h.update("?unreadable");
+            }
+        } else |_| {
+            h.update("?missing");
+        }
+        h.update("\x03");
+    }
+    h.update(c_source);
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return try std.fmt.allocPrint(alloc, "{}", .{std.fmt.fmtSliceHexLower(&digest)});
+}
+
+fn cacheTryRestore(alloc: std.mem.Allocator, root: []const u8, key: []const u8, out_path: []const u8) bool {
+    const dir = std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, key }) catch return false;
+    defer alloc.free(dir);
+    const ok_path = std.fmt.allocPrint(alloc, "{s}/.ok", .{dir}) catch return false;
+    defer alloc.free(ok_path);
+    std.fs.cwd().access(ok_path, .{}) catch return false;
+    const bin_path = std.fmt.allocPrint(alloc, "{s}/bin", .{dir}) catch return false;
+    defer alloc.free(bin_path);
+    if (std.fs.path.dirname(out_path)) |d| std.fs.cwd().makePath(d) catch {};
+    std.fs.cwd().copyFile(bin_path, std.fs.cwd(), out_path, .{}) catch return false;
+    if (std.fs.cwd().openFile(out_path, .{ .mode = .read_write })) |f| {
+        defer f.close();
+        f.chmod(0o755) catch {};
+    } else |_| {}
+    return true;
+}
+
+fn cacheStore(alloc: std.mem.Allocator, root: []const u8, key: []const u8, out_path: []const u8) void {
+    const dir = std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, key }) catch return;
+    defer alloc.free(dir);
+    std.fs.cwd().makePath(dir) catch return;
+    const tmp_path = std.fmt.allocPrint(alloc, "{s}/bin.tmp", .{dir}) catch return;
+    defer alloc.free(tmp_path);
+    std.fs.cwd().deleteFile(tmp_path) catch {};
+    std.fs.cwd().copyFile(out_path, std.fs.cwd(), tmp_path, .{}) catch return;
+    const bin_path = std.fmt.allocPrint(alloc, "{s}/bin", .{dir}) catch return;
+    defer alloc.free(bin_path);
+    std.fs.cwd().deleteFile(bin_path) catch {};
+    std.fs.cwd().rename(tmp_path, bin_path) catch return;
+    const ok_path = std.fmt.allocPrint(alloc, "{s}/.ok", .{dir}) catch return;
+    defer alloc.free(ok_path);
+    std.fs.cwd().writeFile(.{ .sub_path = ok_path, .data = cache_fmt }) catch return;
+}
 
 fn buildWith(
     alloc: std.mem.Allocator,
@@ -1005,7 +1152,21 @@ fn buildWith(
             return ok;
         }
     };
-    var built = try Attempt.go(alloc, zig, opts, runtime_dir, c_path, out_path, stem, build_dir, .static, true, timing);
+    // **打包缓存**：内容键命中就复制上次产物、跳过整个 `zig cc`（runtime 编译 + 链接）
+    var cache_hit = false;
+    var ckey: []const u8 = "";
+    var croot: []const u8 = "";
+    if (!cacheOff()) {
+        croot = cacheRoot(alloc) catch "";
+        if (croot.len > 0) {
+            ckey = cacheKeyFor(alloc, c_source, zig, runtime_dir, opts) catch "";
+            if (ckey.len > 0) cache_hit = cacheTryRestore(alloc, croot, ckey, out_path);
+        }
+    }
+    var built = true;
+    if (!cache_hit) {
+        built = try Attempt.go(alloc, zig, opts, runtime_dir, c_path, out_path, stem, build_dir, .static, true, timing);
+    }
     if (!built) {
         std.debug.print("z: note: static link unavailable, falling back to a dynamically linked binary\n", .{});
         built = try Attempt.go(alloc, zig, opts, runtime_dir, c_path, out_path, stem, build_dir, .dynamic, false, timing);
@@ -1013,6 +1174,10 @@ fn buildWith(
     if (!built) {
         std.debug.print("z: C compilation failed; generated C kept at '{s}' for inspection\n", .{c_path});
         return error.CompileFailed;
+    }
+    // 产物落地后写入缓存（缓存失败绝不影响本次构建结果）
+    if (!cache_hit and ckey.len > 0 and croot.len > 0) {
+        cacheStore(alloc, croot, ckey, out_path);
     }
     if (opts.stats) {
         std.io.getStdOut().writer().print(

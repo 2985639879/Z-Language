@@ -20,3 +20,4 @@ coverage.info
 # patch/fmt 残留
 *.orig
 *.rej
+.zbuild-cache/
