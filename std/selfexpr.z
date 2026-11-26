@@ -24249,6 +24249,45 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             // 只认**纯十进制字面量**除数（`fe_div_lit`）且左操作数不是宽无符号形态；
             // 其余一切形态（0、超范围、`-d`、`(d)`、`3u64`、复合表达式、u64/usize 左值）
             // 都原样落到下面的 idiv 路径 —— 宁可慢，不可错值。
+            // **u64/usize 的 2 的幂除数**（M3-288 第 184 轮）：无符号的 `x / 2^k` 就是
+            // `shr`、`x % 2^k` 就是 `and (2^k-1)` —— 两条都是**精确**的、与符号无关，
+            // 所以**宽无符号也安全**。原来这条被下面的 `fe_operand_is_wide` 守卫整个挡掉，
+            // 退回通用 `div`（含除数零检查 + `div` 指令，约 10 条 + 除法延迟）。
+            // 实测 `usize % 64` 的**非提升**循环靠这一条从 ~10 条降到 1 条。
+            // 掩码上界：`and rax,imm32` 的 imm32 是**符号扩展**的，所以掩码必须 ≤ 0x7fffffff。
+            if (fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend)) {
+                let rsw0 = *pos;
+                var dcw: usize = 0;
+                let dendw = fe_div_lit(src, rsw0, &mut dcw);
+                if (dendw > 0 and dcw >= 2 and dcw <= 2147483648 and (dcw & (dcw - 1)) == 0) {
+                    var kw: usize = 0;
+                    var tw = dcw;
+                    while (tw > 1) {
+                        tw = tw >> 1;
+                        kw += 1;
+                    }
+                    if (is_mod) {
+                        if (dcw - 1 <= 2147483647) {
+                            *(code + left) = 0x48; // and rax, imm32
+                            * (code + (left + 1)) = 0x25;
+                            put32le(code, left + 2, (dcw - 1) as u32);
+                            left += 6;
+                            * pos = dendw;
+                            lstart = rsw0;
+                            continue;
+                        }
+                    } else {
+                        * (code + left) = 0x48; // shr rax, imm8
+                        * (code + (left + 1)) = 0xc1;
+                        * (code + (left + 2)) = 0xe8;
+                        * (code + (left + 3)) = kw as u8;
+                        left += 4;
+                        * pos = dendw;
+                        lstart = rsw0;
+                        continue;
+                    }
+                }
+            }
             if (not fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend)) {
                 let rstart0 = *pos; // 右操作数原文起点（链式运算下一轮的"左操作数"文本）
                 var dc: usize = 0;
