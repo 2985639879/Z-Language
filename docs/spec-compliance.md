@@ -6781,3 +6781,29 @@ cmp …; setl al; movzbl eax,al; test rax,rax; je   →   cmp …; setl al; test
 
 **下一轮若要重启这条线**，第一步应当是在**门禁脚本内部**加打点，记录两次失败那一轮里
 `ccself_diff.sh` 每个程序的 `$d` 是否被复用、以及 `z` 的子进程是否并发写同一个 `.zbuild-cache/<key>`。
+
+## 附 472：M3-288（2026-11-26）— `cmp; jcc` 直连：做到 90%，**未生效，已回退**
+
+**目标**：把 `if` 条件从 `cmp; setcc al; movzbl eax,al; test rax,rax; je`（4–5 条）压成
+`cmp; jcc rel32`（1 条）。空间上**恰好可行** —— `setcc al`(3) + `movzbl eax,al`(3) = 6 字节
+= `jcc rel32`(6) 完全一致，可以原地改写。
+
+**已实现的部分**（都验证过能编能跑、输出与参考一致）：
+1. 新增两个 ctx 槽 `FE_CTX_JCMP_OFF`(78623) / `FE_CTX_JCMP_CC`(78624)，`FE_CTX_SIZE` → 78625；
+2. **ctx 布局断言有两处**（3810 / 3847 行），都要把新槽接进链
+   （`FE_CTX_JCMP_OFF != FE_CTX_CRJN + 1 or FE_CTX_JCMP_CC != FE_CTX_JCMP_OFF + 1 or
+   FE_CTX_SIZE != FE_CTX_JCMP_CC + 1`）—— 漏一处就报"内部不变量失败"；
+3. `fe_cmp` 在发 `cmp` 前记下偏移、发完 `setcc` 记下操作码（`jcc = cc - 0x10`）；
+4. `fe_if_chain` 里加命中判定 + 原地改写 + `jelse` 复用（`jelse+2` 就是 rel32，与原路径一致）。
+
+**为什么没生效**：命中判据我写成了 `c0 >= joff + 9`，而 **`c0` 是 `fe_if_chain` 的入参
+（函数起始偏移）**，不是条件表达式的结束位置。正确写法是**在 `fe_expr` 之后立刻记
+`let cond_end = c;`**，再用 `cond_end == joff + 9` 判定。
+实测反汇编仍是 `cmp; setl; test al,al`（即上一轮那条"省 movzbl"的 peephole 兜住了），说明
+命中分支从未进入。
+
+**处理**：已 `git checkout` 回退整个改动（不留"注释声称有效但实际不生效"的死代码）。
+
+**下一轮照这个改**：在 `fe_if_chain` 的 `c = fe_expr(...)` 之后插入 `let cond_end = c;`，
+把判据与 6 字节改写全部改用 `cond_end`。注意该文件有 9 处 `fe_expr(code, c, src, pos, err, …)`
+调用，定位时要用 `fn fe_if_chain` 之后的**第一处**，不要 `t.index` 全文件搜。
