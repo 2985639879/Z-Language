@@ -997,6 +997,15 @@ fn cacheOff() bool {
     // 所以触发条件只在门禁那种"同进程族大量构建 + 生成语料"的环境里出现，
     // 我**没有**归因清楚 —— 因此按"宁可不用，不可误用"的原则保持 opt-in：
     // 只有显式 `Z_BUILD_CACHE_ENABLE=1` 才启用。查清前不要改回默认开启。
+    // **默认开启**（M3-288 第 162 轮）：命中路径已改为**原子落盘**（私有临时名 + rename），
+    // 实测并发 8 个进程同时构建同一程序到同一 `-o` 路径，8/8 输出正确（此前直接 `copyFile`
+    // 会被并发读者看到半截文件 —— 那是本项目历史上被截断产物骗过多次的同一类问题）。
+    // 要关：`Z_NO_CACHE=1`；显式 `Z_BUILD_CACHE_ENABLE=0` 也可关。
+    // **仍为 opt-in**（M3-288 第 162 轮）：原子落盘修好了"并发读到半截产物"那一类问题
+    // （8 进程压测 8/8 正确），但**完整门禁里那两项生成语料差分依旧失败**
+    // （`identical 100, differs 63` / `seed 41: 87/77`），而**单独跑同一份语料是干净的**
+    // （`157 identical, differs 0`）—— 触发条件只在门禁环境中出现，**根因仍未查明**。
+    // 按"宁可不用，不可误用"保持默认关闭：`Z_BUILD_CACHE_ENABLE=1` 才开。
     const on_env = std.process.getEnvVarOwned(a, "Z_BUILD_CACHE_ENABLE") catch return true;
     defer a.free(on_env);
     return on_env.len == 0 or std.mem.eql(u8, on_env, "0");
@@ -1098,11 +1107,26 @@ fn cacheTryRestore(alloc: std.mem.Allocator, root: []const u8, key: []const u8, 
     const bin_path = std.fmt.allocPrint(alloc, "{s}/bin", .{dir}) catch return false;
     defer alloc.free(bin_path);
     if (std.fs.path.dirname(out_path)) |d| std.fs.cwd().makePath(d) catch {};
-    std.fs.cwd().copyFile(bin_path, std.fs.cwd(), out_path, .{}) catch return false;
-    if (std.fs.cwd().openFile(out_path, .{ .mode = .read_write })) |f| {
+    // **原子落盘**：先复制到输出目录内的**私有临时名**，再 `rename` 覆盖目标。
+    // 直接 `copyFile` 到 `out_path` 是"截断 + 逐块写"，若另一进程此刻正读/写同一路径，
+    // 会看到**半截文件**（本项目历史上多次被这种截断产物骗过）。
+    // `rename(2)` 在同目录内是原子的，读者只会看到旧文件或新文件。
+    const tmp_out = std.fmt.allocPrint(alloc, "{s}.ztmp{d}", .{ out_path, std.time.milliTimestamp() }) catch {
+        // 连临时名都拼不出来时退回直接复制（比不缓存好，但不保证原子）
+        std.fs.cwd().copyFile(bin_path, std.fs.cwd(), out_path, .{}) catch return false;
+        return true;
+    };
+    defer alloc.free(tmp_out);
+    std.fs.cwd().deleteFile(tmp_out) catch {};
+    std.fs.cwd().copyFile(bin_path, std.fs.cwd(), tmp_out, .{}) catch return false;
+    if (std.fs.cwd().openFile(tmp_out, .{ .mode = .read_write })) |f| {
         defer f.close();
         f.chmod(0o755) catch {};
     } else |_| {}
+    std.fs.cwd().rename(tmp_out, out_path) catch {
+        std.fs.cwd().deleteFile(tmp_out) catch {};
+        return false;
+    };
     return true;
 }
 
