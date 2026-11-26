@@ -18427,7 +18427,18 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             }
             var fj6: usize = 0;
             while (fj6 < nfe6) {
-                if (isl6) {
+                if (isl6 and *(ctx + FE_CTX_U8SL + asym6) == 1) {
+                    // **`[]u8` 切片的 `for` 迭代也按字节读**（M3-288 第 153 轮）：
+                    // 以前走下面的切片分支发 `mov rax,[rdx+rcx*8]`（8 字节步长），实测
+                    // `for c in s`（`[4]u8{1,2,3,4}`）打出 `67305985041944291` 而不是 `1234`。
+                    // 注意**不改**原来的 `byte6` 判定与它的分支（那是 `[N]u8` 帧数组的路径，
+                    // 上一轮试图把它扩到切片时抢占了原分支，导致 40 个程序差分不一致）。
+                    *(code + c) = 0x0f; // movzx eax,byte [rdx+rcx]
+                    * (code + (c + 1)) = 0xb6;
+                    * (code + (c + 2)) = 0x04;
+                    * (code + (c + 3)) = 0x0a;
+                    c += 4;
+                } else if (isl6) {
                     // mov rax,[rdx+rcx*8-8*字段号]（切片的元素按元素步长从 ptr 向低地址走）
                     *(code + c) = 0x48;
                     * (code + (c + 1)) = 0x8b;
@@ -26830,6 +26841,18 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 csl += 4;
                 // mov rax,[rdx-8*字段号]（disp32）
                 csl = cg_mem32(code, csl, 0x48, 0x8b, 0, 2, (4294967296 - (fo1 * 8)) as u32);
+                return csl;
+            }
+            // **`[]u8` 切片下标按字节读**（M3-288 第 153 轮）：以前无条件发
+            // `mov rax,[rdx+rcx*8]`（8 字节步长 + qword 加载），于是 `fn f(s: []u8)` 收到
+            // `[4]u8{6,1,8,9}` 的 `buf[0..]` 后 `s[0]` 读出 `0x09080106 = 151519494` —— 静默错值。
+            // `[]u8` 的 ptr 槽已指向字节原点 ⇒ 正确发射是 `movzx eax,byte [rdx+rcx]`（步长 1）。
+            if (*(ctx + FE_CTX_U8SL + sym) == 1) {
+                * (code + csl) = 0x0f; // movzx eax,byte [rdx+rcx]
+                * (code + (csl + 1)) = 0xb6;
+                * (code + (csl + 2)) = 0x04;
+                * (code + (csl + 3)) = 0x0a;
+                csl += 4;
                 return csl;
             }
             * (code + csl) = 0x48; // mov rax,[rdx+rcx*8]
