@@ -1078,6 +1078,124 @@ fn cacheHashAny(h: anytype, v: anytype) void {
     }
 }
 
+var g_ci_seen: [48]u64 = undefined;
+var g_ci_n: usize = 0;
+var g_ci_dbg: bool = false;
+
+fn ci_hash_path(path: []const u8) u64 {
+    var ph: u64 = 1469598103934665603;
+    for (path) |ch| {
+        ph = (ph ^ ch) *% 1099511628211;
+    }
+    return ph;
+}
+
+/// 只统计 `import` 闭包的**总字节数**（不读内容、不算哈希），用于决定"值不值得开缓存"。
+/// 判据必须用**闭包总大小**而不是入口文件大小：`selfhost/calc.z` 只有 5 KB，
+/// 它 import 的 `std/selfexpr.z` 有 1.47 MB —— 按入口判会漏掉最需要缓存的那个场景。
+fn ciTotalSize(alloc: std.mem.Allocator, root_dir: []const u8, path: []const u8, depth: u32) usize {
+    if (depth > 3) return 0;
+    const data = std.fs.cwd().readFileAlloc(alloc, path, 64 * 1024 * 1024) catch return 0;
+    defer alloc.free(data);
+    var total: usize = data.len;
+    var i: usize = 0;
+    while (i + 7 <= data.len) : (i += 1) {
+        const at_line_start = (i == 0) or (data[i - 1] == '\n') or
+            (data[i - 1] == ' ' and i >= 2 and data[i - 2] == '\n');
+        if (!at_line_start) continue;
+        if (!std.mem.eql(u8, data[i .. i + 6], "import")) continue;
+        var j = i + 6;
+        while (j < data.len and (data[j] == ' ' or data[j] == '\t')) j += 1;
+        const st = j;
+        while (j < data.len) : (j += 1) {
+            const ch = data[j];
+            const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or
+                (ch >= '0' and ch <= '9') or ch == '.' or ch == '_';
+            if (!ok) break;
+        }
+        if (j == st) continue;
+        const mod = data[st..j];
+        var rel_buf: [512]u8 = undefined;
+        var reln: usize = 0;
+        var k: usize = 0;
+        while (k < mod.len and reln + 1 < rel_buf.len) : (k += 1) {
+            rel_buf[reln] = if (mod[k] == '.') '/' else mod[k];
+            reln += 1;
+        }
+        if (reln + 2 < rel_buf.len) {
+            rel_buf[reln] = '.';
+            rel_buf[reln + 1] = 'z';
+            reln += 2;
+        }
+        var full_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const full = std.fmt.bufPrint(&full_buf, "{s}/{s}", .{ root_dir, rel_buf[0..reln] }) catch continue;
+        std.fs.cwd().access(full, .{}) catch continue;
+        total += ciTotalSize(alloc, root_dir, full, depth + 1);
+        i = j;
+    }
+    return total;
+}
+
+fn cacheHashImportClosure(alloc: std.mem.Allocator, h: anytype, root_dir: []const u8,
+    path: []const u8, depth: u32) void {
+    if (depth > 3) return;
+    const ph = ci_hash_path(path);
+    var s: usize = 0;
+    while (s < g_ci_n) : (s += 1) {
+        if (g_ci_seen[s] == ph) return;
+    }
+    if (g_ci_n < g_ci_seen.len) {
+        g_ci_seen[g_ci_n] = ph;
+        g_ci_n += 1;
+    }
+    if (g_ci_dbg) std.debug.print("[key] file d={d} path={s}\n", .{ depth, path });
+    const data = std.fs.cwd().readFileAlloc(alloc, path, 64 * 1024 * 1024) catch {
+        h.update(path);
+        h.update("?unreadable");
+        return;
+    };
+    defer alloc.free(data);
+    h.update(path);
+    h.update("\x06");
+    h.update(data);
+    h.update("\x07");
+    var i: usize = 0;
+    while (i + 7 <= data.len) : (i += 1) {
+        const at_line_start = (i == 0) or (data[i - 1] == '\n') or
+            (data[i - 1] == ' ' and i >= 2 and data[i - 2] == '\n');
+        if (!at_line_start) continue;
+        if (!std.mem.eql(u8, data[i .. i + 6], "import")) continue;
+        var j = i + 6;
+        while (j < data.len and (data[j] == ' ' or data[j] == '\t')) j += 1;
+        const st = j;
+        while (j < data.len) : (j += 1) {
+            const ch = data[j];
+            const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or
+                (ch >= '0' and ch <= '9') or ch == '.' or ch == '_';
+            if (!ok) break;
+        }
+        if (j == st) continue;
+        const mod = data[st..j];
+        var rel_buf: [512]u8 = undefined;
+        var reln: usize = 0;
+        var k: usize = 0;
+        while (k < mod.len and reln + 1 < rel_buf.len) : (k += 1) {
+            rel_buf[reln] = if (mod[k] == '.') '/' else mod[k];
+            reln += 1;
+        }
+        if (reln + 2 < rel_buf.len) {
+            rel_buf[reln] = '.';
+            rel_buf[reln + 1] = 'z';
+            reln += 2;
+        }
+        var full_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const full = std.fmt.bufPrint(&full_buf, "{s}/{s}", .{ root_dir, rel_buf[0..reln] }) catch continue;
+        std.fs.cwd().access(full, .{}) catch continue;
+        cacheHashImportClosure(alloc, h, root_dir, full, depth + 1);
+        i = j;
+    }
+}
+
 fn cacheKeyFor(alloc: std.mem.Allocator, c_source: []const u8, zig: []const u8, runtime_dir: []const u8, opts: BuildOptions) ![]const u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update(cache_fmt);
@@ -1452,6 +1570,43 @@ fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
     // ② 建议行属于"分析阶段"，不会和后面的后端进度/日志输出交错。
     // 扫描器不存在时 selfCheck 什么都不打印，后端路径与之前完全一致。
     try selfCheck(alloc, opts);
+    const zc_root0 = findRoot(alloc) catch ".";
+    const zc_closure: usize = ciTotalSize(alloc, zc_root0, opts.input, 0);
+    const zc_on = !cacheOff() and zc_closure > 100 * 1024;
+    var zc_key: []const u8 = "";
+    if (zc_on) {
+        g_ci_dbg = (std.process.getEnvVarOwned(alloc, "Z_DEBUG_CACHE_KEY") catch null) != null;
+        const root_dir = findRoot(alloc) catch ".";
+        g_ci_n = 0;
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("ccself\x00");
+        cacheHashImportClosure(alloc, &h, root_dir, opts.input, 0);
+        h.update("\x00");
+        if (std.fs.cwd().readFileAlloc(alloc, backend, 256 * 1024 * 1024)) |bd| {
+            defer alloc.free(bd);
+            h.update(bd);
+            if (g_ci_dbg) std.debug.print("[key] backend={s} len={d}\n", .{ backend, bd.len });
+        } else |_| {
+            h.update("?backend-unreadable");
+            if (g_ci_dbg) std.debug.print("[key] backend={s} UNREADABLE\n", .{backend});
+        }
+        var digest: [32]u8 = undefined;
+        h.final(&digest);
+        zc_key = try std.fmt.allocPrint(alloc, "self-{s}", .{std.fmt.fmtSliceHexLower(&digest)});
+        if (g_ci_dbg) std.debug.print("[key] root={s} key={s}\n", .{ root_dir, zc_key });
+        if (cacheRoot(alloc)) |root| {
+            defer alloc.free(root);
+            if (root.len > 0 and cacheTryRestore(alloc, root, zc_key, out)) {
+                if (comptime @import("builtin").os.tag != .windows) {
+                    if (std.fs.cwd().openFile(out, .{ .mode = .read_write })) |f| {
+                        defer f.close();
+                        f.chmod(0o755) catch {};
+                    } else |_| {}
+                }
+                return out;
+            }
+        } else |_| {}
+    }
     const src_arg = try std.fmt.allocPrint(alloc, "@{s}", .{opts.input});
     var child = std.process.Child.init(&.{ backend, out, src_arg }, alloc);
     child.stdout_behavior = .Inherit;
@@ -1476,6 +1631,12 @@ fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
         if (std.fs.cwd().openFile(out, .{ .mode = .read_write })) |f| {
             defer f.close();
             f.chmod(0o755) catch {};
+        } else |_| {}
+    }
+    if (zc_on and zc_key.len > 0) {
+        if (cacheRoot(alloc)) |root2| {
+            defer alloc.free(root2);
+            if (root2.len > 0) cacheStore(alloc, root2, zc_key, out);
         } else |_| {}
     }
     return out;
