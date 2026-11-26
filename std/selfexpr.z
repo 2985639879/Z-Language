@@ -25211,9 +25211,9 @@ fn fe_try_inline(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize, nar
         //   i64(129) / i32(65) / u32(64) / i8(17) 各自经 stage-3 验证为 rc=0；
         //   排除 u64,usize(128)：展开体里 `a > b` 会退化成**有符号**比较
         //     （`fe_operand_is_wide` 还依赖 `FE_CTX_U64W`，光把 SW 设成 128 不够）；
-        //   排除 i16(19)/u8(16)/u16(18)：加入后 stage-3 会 `z panic: integer overflow`
-        //     （逐运算溢出检查的粒度与参考在某个形态上不一致，未定位到具体表达式）。
-        if (ptc != 129 and ptc != 65 and ptc != 64 and ptc != 17) {
+        //   排除 u8(16)：加入后 **stage-3 立刻 `z panic: integer overflow`**（第 172 轮实测）。
+        //   i16(19) 与 u16(18) 各加一档都验过 stage-3 = rc=0，所以放行。
+        if (ptc == 16 or ptc == 128 or ptc == 0) {
             return false;
         }
         psw[kw2] = ptc; // **必须用真实类型码**，不能写成常量 129（否则 i8 会按 i64 宽度检查，
