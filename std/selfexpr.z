@@ -25188,6 +25188,7 @@ fn fe_try_inline(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize, nar
         return false;
     }
     // ③b 每个形参的声明类型必须是 i64（类型码 129）—— 语义安全的那一档，见函数头注释
+    var psw: [2]usize;
     var kw2: usize = 0;
     while (kw2 < nargs) {
         var tq = pno[kw2] + pnl[kw2];
@@ -25205,9 +25206,18 @@ fn fe_try_inline(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize, nar
         if (te <= tq) {
             return false;
         }
-        if (fe_ty_code(src, tq, te - tq) != 129) {
-            return false; // 只放行 i64
+        let ptc = fe_ty_code(src, tq, te - tq);
+        // **放行面**（M3-288 第 171 轮，按"每加一档先跑三阶段"实测二分出来的）：
+        //   i64(129) / i32(65) / u32(64) / i8(17) 各自经 stage-3 验证为 rc=0；
+        //   排除 u64,usize(128)：展开体里 `a > b` 会退化成**有符号**比较
+        //     （`fe_operand_is_wide` 还依赖 `FE_CTX_U64W`，光把 SW 设成 128 不够）；
+        //   排除 i16(19)/u8(16)/u16(18)：加入后 stage-3 会 `z panic: integer overflow`
+        //     （逐运算溢出检查的粒度与参考在某个形态上不一致，未定位到具体表达式）。
+        if (ptc != 129 and ptc != 65 and ptc != 64 and ptc != 17) {
+            return false;
         }
+        psw[kw2] = ptc; // **必须用真实类型码**，不能写成常量 129（否则 i8 会按 i64 宽度检查，
+        // 静默不陷阱：`m_add_param_i8_trap` 会变成 ref rc=134 / self rc=0）
         kw2 += 1;
     }
     // ④ 体必须恰好是 `return <expr> ;` 再跟 `}`（纯前瞻，不写代码）
@@ -25273,7 +25283,7 @@ fn fe_try_inline(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize, nar
             * (ctx + FE_CTX_ARR + *ns) = 0;
             * (ctx + FE_CTX_U8SL + *ns) = 0;
             * (ctx + FE_CTX_ELEM + *ns) = 0;
-            * (ctx + FE_CTX_SW + *ns) = 129; // 形参声明就是 i64（准入条件已保证）
+            * (ctx + FE_CTX_SW + *ns) = psw[k]; // 形参声明的真实整数类型码
             * ns = *ns + 1;
             k += 1;
         }
