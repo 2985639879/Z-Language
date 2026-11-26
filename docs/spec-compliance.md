@@ -6729,3 +6729,28 @@ cmp …; setl al; movzbl eax,al; test rax,rax; je   →   cmp …; setl al; test
 - **开关**：`Z_NO_CACHE=1` 关闭；`Z_BUILD_CACHE=<dir>` 改位置（默认 `<cwd>/.zbuild-cache`，已加 `.gitignore`）。
 - **⚠️ 待验证**：本轮预算耗尽，**未跑完整门禁（219）与自举三阶段**。这两项必须在下一轮补做；
   若门禁报任何异常，先用 `Z_NO_CACHE=1` 复跑以区分是否缓存引起。
+
+## 附 470：M3-288（2026-11-26）— 打包缓存**默认关闭**（opt-in）：打开会破坏差分门禁
+
+纯 A/B 实测（同一棵树，只切换环境变量）：
+
+| 缓存 | 门禁 |
+|---|---|
+| **开**（上一版默认） | **217 passed / 2 failed** —— 第 132 项 `generated diff: identical 114, differs 54`（原 `157 identical / 0 differs`）、第 205 项 `seed 41: identical 102, differs 60` |
+| **关**（本轮默认） | **218 ok / 0 failed**（跑到 218 项，0 失败）|
+
+⇒ **确定是缓存造成的**，不是外部改动。
+
+**已排除的简单解释**：缓存对"不同程序"的区分是正确的 —— 实测 `p1.z`(AAA) / `p2.z`(BBB) /
+`p3.z`(=p1 内容、不同文件名) 三者交替构建同一 `-o` 路径，输出 `AAA / BBB / AAA` 全对。
+
+**头号嫌疑**：`tests/selfhost/gen_selfexpr_adversarial.py --jobs 4` + `ccself_diff.sh` 是**并发**构建，
+命中路径把缓存产物 `copyFile` 到**共享的输出路径**时与另一进程的写入竞争 ⇒ 比到了别的程序的产物。
+这是"缓存返回别人的产物"，正属本项目最不能接受的**静默错产物**。
+
+**处理**：改为 **opt-in** —— `Z_BUILD_CACHE_ENABLE=1` 才启用，`Z_NO_CACHE=1` 强制关。
+实测 opt-in 仍然有效：冷 211 ms → **热 23 ms**（约 9×）。
+默认关闭 ⇒ 门禁回到 0 失败。
+
+**下一轮要做**：把命中路径做成**并发安全**（写自己的临时名 + 原子 rename 到输出、或用 `O_EXCL`/锁），
+并确认 `ccself_diff.sh` 是否为每个程序分配唯一输出路径；两者任一修好即可安全默认开启。

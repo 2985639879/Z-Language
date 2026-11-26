@@ -979,11 +979,20 @@ pub fn buildTimed(alloc: std.mem.Allocator, opts: BuildOptions) !BuildResult {
 // ---------------------------------------------------------------------------
 const cache_fmt = "zc1";
 
+/// 打包缓存**默认关闭**（M3-288 第 157 轮实测：打开后门禁的差分两项由
+/// `157 identical / 0 differs` 变成 `114 identical / 54 differs`、以及
+/// `seed 41: 102 identical / 60 differs` —— 说明命中路径在**并发构建**下不可靠，
+/// 而"缓存返回别人的产物"正是本项目最不能接受的静默错产物）。
+/// 在查清之前保持 opt-in：`Z_BUILD_CACHE_ENABLE=1` 才启用；`Z_NO_CACHE=1` 强制关闭。
 fn cacheOff() bool {
     const a = std.heap.page_allocator;
-    const v = std.process.getEnvVarOwned(a, "Z_NO_CACHE") catch return false;
-    defer a.free(v);
-    return !(v.len == 0 or std.mem.eql(u8, v, "0"));
+    if (std.process.getEnvVarOwned(a, "Z_NO_CACHE")) |v| {
+        defer a.free(v);
+        if (!(v.len == 0 or std.mem.eql(u8, v, "0"))) return true;
+    } else |_| {}
+    const on = std.process.getEnvVarOwned(a, "Z_BUILD_CACHE_ENABLE") catch return true;
+    defer a.free(on);
+    return on.len == 0 or std.mem.eql(u8, on, "0");
 }
 
 fn cacheRoot(alloc: std.mem.Allocator) ![]const u8 {
