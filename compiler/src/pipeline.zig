@@ -990,9 +990,16 @@ fn cacheOff() bool {
         defer a.free(v);
         if (!(v.len == 0 or std.mem.eql(u8, v, "0"))) return true;
     } else |_| {}
-    const on = std.process.getEnvVarOwned(a, "Z_BUILD_CACHE_ENABLE") catch return true;
-    defer a.free(on);
-    return on.len == 0 or std.mem.eql(u8, on, "0");
+    // **默认关闭**（M3-288 第 158 轮，两次复现）：把默认改成开启后，完整门禁**两次**都停
+    // 在同样两项差分检查上（第 132 项 `identical 109, differs 49`、第 205 项 `seed 41:
+    // 97/66`），而 `Z_NO_CACHE=1` 时是 `219 passed / 0 failed`。
+    // 注意：**单独**跑 `tools/ccself_diff.sh`（缓存开）是干净的 `157 identical / 0 differs`，
+    // 所以触发条件只在门禁那种"同进程族大量构建 + 生成语料"的环境里出现，
+    // 我**没有**归因清楚 —— 因此按"宁可不用，不可误用"的原则保持 opt-in：
+    // 只有显式 `Z_BUILD_CACHE_ENABLE=1` 才启用。查清前不要改回默认开启。
+    const on_env = std.process.getEnvVarOwned(a, "Z_BUILD_CACHE_ENABLE") catch return true;
+    defer a.free(on_env);
+    return on_env.len == 0 or std.mem.eql(u8, on_env, "0");
 }
 
 fn cacheRoot(alloc: std.mem.Allocator) ![]const u8 {
