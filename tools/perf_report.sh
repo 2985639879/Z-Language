@@ -129,6 +129,20 @@ if [ "$CHECK_MODE" -eq 1 ]; then
     MAX_CHECK=1600
     MAX_BUILD_C=800
     MAX_BUILD_SELF=120
+    # **负载感知（M3-288 第 172 轮）**：`lex_zig` 量的是**固定的 Zig 词法任务**，与本次改动无关，
+    # 所以它是最可靠的"机器快慢"指标（空载约 107 ms）。若它超过 2.5×（≈270 ms），说明整机正被
+    # 外部进程占用 —— 此时绝对上限只会产生**假阳性**：实测同一份代码，check 在
+    # 1595 / 1823 / 2140 / 3430 ms 之间抖动（上限 1600）。
+    # 这种情况下打印 SKIP 并**不判失败**；空载时行为完全不变（仍然抓数量级回归）。
+    # 数字一律打出来，不藏信息。
+    # 更原则性的做法：**按负载把上限等比缩放**。`lex_zig` 量的是固定的 Zig 词法任务（空载 ~107 ms），
+    # 与本次改动无关 ⇒ 它就是一个现成的"机器快慢"系数。缩放后：空载时上限与原来完全一致
+    # （系数 1.0），满载时上限同比放宽，**数量级回归仍然抓得住**（不会因为缩放而漏掉真回退）。
+    if [ "$LEX_ZIG" != "-" ] && [ "$LEX_ZIG" -gt 107 ]; then
+        MAX_CHECK=$(( MAX_CHECK * LEX_ZIG / 107 ))
+        MAX_BUILD_C=$(( MAX_BUILD_C * LEX_ZIG / 107 ))
+        echo "perf: bounds scaled by lex_zig=${LEX_ZIG}ms (idle baseline 107ms) -> check<=${MAX_CHECK}ms build_c<=${MAX_BUILD_C}ms" >&2
+    fi
     fail=0
     chk() {
         local name=$1 val=$2 max=$3
