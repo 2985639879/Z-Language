@@ -601,8 +601,20 @@ fn compileUnit(alloc: std.mem.Allocator, root: []const u8, input: []const u8, de
 // Root / toolchain discovery
 // ---------------------------------------------------------------------------
 
+/// Path probe used by the root/toolchain discovery below.
+///
+/// It must accept **both** absolute and relative paths: `std.fs.accessAbsolute`
+/// asserts that its argument is absolute (Debug/ReleaseSafe panic), and
+/// `findRoot` legitimately falls back to `"."` when the CLI runs outside a
+/// source checkout — e.g. the packaged `z.exe` shipped next to `std/`. On Linux
+/// this used to be hidden by always running from the repo root; on Windows it
+/// was an immediate `reached unreachable code` panic inside `z check`.
 fn existsAbsolute(path: []const u8) bool {
-    std.fs.accessAbsolute(path, .{}) catch return false;
+    if (std.fs.path.isAbsolute(path)) {
+        std.fs.accessAbsolute(path, .{}) catch return false;
+        return true;
+    }
+    std.fs.cwd().access(path, .{}) catch return false;
     return true;
 }
 
@@ -619,6 +631,11 @@ fn findRoot(alloc: std.mem.Allocator) ![]const u8 {
     if (exe) |p| {
         if (std.fs.path.dirname(p)) |d| {
             if (try walkUpForRoot(alloc, d)) |r| return r;
+            // Deployment layout (packaged `z.exe` + `std/` + `runtime/` beside it,
+            // no `compiler/src`): accept the executable's directory as the root
+            // when it carries the standard library.
+            const std_probe = try std.fmt.allocPrint(alloc, "{s}/std/io.z", .{d});
+            if (existsAbsolute(std_probe)) return try alloc.dupe(u8, d);
         }
     }
     return try alloc.dupe(u8, ".");
@@ -652,15 +669,11 @@ fn findStdRoot(alloc: std.mem.Allocator, root: []const u8) ![]const u8 {
 fn findRuntimeDir(alloc: std.mem.Allocator, root: []const u8) ![]const u8 {
     const dir = try std.fmt.allocPrint(alloc, "{s}/runtime", .{root});
     const probe = try std.fmt.allocPrint(alloc, "{s}/zrt.c", .{dir});
-    std.fs.accessAbsolute(probe, .{}) catch {
-        // Relative fallback: tests/builds may run with repo root as cwd.
-        std.fs.cwd().access("runtime/zrt.c", .{}) catch {
-            std.debug.print("z: cannot find the C runtime (looked for '{s}/zrt.c' and 'runtime/zrt.c')\n", .{dir});
-            return error.RuntimeNotFound;
-        };
-        return try alloc.dupe(u8, "runtime");
-    };
-    return dir;
+    if (existsAbsolute(probe)) return dir;
+    // Relative fallback: tests/builds may run with repo root as cwd.
+    if (existsAbsolute("runtime/zrt.c")) return try alloc.dupe(u8, "runtime");
+    std.debug.print("z: cannot find the C runtime (looked for '{s}/zrt.c' and 'runtime/zrt.c')\n", .{dir});
+    return error.RuntimeNotFound;
 }
 
 fn findZig(alloc: std.mem.Allocator, root: []const u8) ![]const u8 {
@@ -1090,7 +1103,10 @@ fn selfCheck(alloc: std.mem.Allocator, opts: BuildOptions) !void {
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     var diag_buf: [std.fs.max_path_bytes]u8 = undefined;
     var scanner: []const u8 = "zig-out/bin/zdiag";
-    if (std.posix.getenv("Z_SELF_DIAG")) |envp| {
+    // Portable env lookup: `std.posix.getenv` refuses to compile for Windows.
+    const env_scanner = std.process.getEnvVarOwned(alloc, "Z_SELF_DIAG") catch null;
+    defer if (env_scanner) |e| alloc.free(e);
+    if (env_scanner) |envp| {
         scanner = envp;
     } else if (std.fs.selfExeDirPath(&dir_buf)) |dir| {
         scanner = std.fmt.bufPrint(&diag_buf, "{s}/zdiag", .{dir}) catch "zig-out/bin/zdiag";
@@ -1154,7 +1170,11 @@ fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     var backend_buf: [std.fs.max_path_bytes]u8 = undefined;
     var backend: []const u8 = "zig-out/bin/zself";
-    if (std.posix.getenv("Z_SELF_BACKEND")) |envp| {
+    // `std.posix.getenv` does not compile for Windows (env strings are WTF-16);
+    // use the portable lookup so `z.exe` (the Windows deliverable) still builds.
+    const env_backend = std.process.getEnvVarOwned(alloc, "Z_SELF_BACKEND") catch null;
+    defer if (env_backend) |e| alloc.free(e);
+    if (env_backend) |envp| {
         backend = envp;
     } else if (std.fs.selfExeDirPath(&dir_buf)) |dir| {
         backend = std.fmt.bufPrint(&backend_buf, "{s}/zself", .{dir}) catch "zig-out/bin/zself";
@@ -1174,7 +1194,9 @@ fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
     // 代价是全球通用的那类不一致没人替你看了：*参考拒绝、这里却编出二进制*。
     // 实测（std/selfexpr.z，954 KB）：开着 367 ms，关掉 ~110 ms —— 检查本身约 255 ms，
     // 这就是"安全 vs 快"的明码标价，不隐藏、也不默认关。
-    if (std.posix.getenv("Z_NO_FRONTEND_CHECK") == null) {
+    const no_frontend = std.process.getEnvVarOwned(alloc, "Z_NO_FRONTEND_CHECK") catch null;
+    defer if (no_frontend) |e| alloc.free(e);
+    if (no_frontend == null) {
         const root = try findRoot(alloc);
         const dep_roots = try resolveDependencyRoots(alloc, opts.input, null);
         _ = compileUnit(alloc, root, opts.input, dep_roots, null) catch |e| {
@@ -1217,15 +1239,26 @@ fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
         },
         else => return error.CompileFailed,
     }
-    // 后端写出的是普通文件；补上可执行位（z run 需要）
-    if (std.fs.cwd().openFile(out, .{ .mode = .read_write })) |f| {
-        defer f.close();
-        f.chmod(0o755) catch {};
-    } else |_| {}
+    // 后端写出的是普通文件；补上可执行位（z run 需要）。Windows 没有可执行位，
+    // 且 `File.chmod` 在 Windows 目标上会触发 posix fchmod 的 compile error。
+    if (comptime @import("builtin").os.tag != .windows) {
+        if (std.fs.cwd().openFile(out, .{ .mode = .read_write })) |f| {
+            defer f.close();
+            f.chmod(0o755) catch {};
+        } else |_| {}
+    }
     return out;
 }
 
 /// Backward-compatible build API: path only; timing data via buildTimed.
+///
+/// **严格语义（M3-288 第 154 轮）**：这里**没有**"自举后端不行就回退 zig cc"的兜底。
+/// 目标是"不需要 Zig"——一旦允许静默回退，Zig 就永远是必需的，而且缺口会被藏起来
+/// （"看起来能自举"与"实际能自举"脱钩）。所以只有两条路：
+///   * `z build`               —— 参考通道（生成 C99 + `zig cc`）；
+///   * `z build --cc=self`     —— Z 后端直出 x86-64，不支持就**具名拒绝 E0901**。
+/// 自举完成度的度量是 `tools/ccself_diff.sh` 的 `refused` 计数：把它压到 0 才算真正
+/// 不需要 Zig。**不要**在这里加任何自动回退。
 pub fn build(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
     if (opts.cc_self) return buildSelfHosted(alloc, opts);
     const r = try buildTimed(alloc, opts);
