@@ -7282,3 +7282,31 @@ fi
 
 **注意**：自举后端编译时间（111–121 s vs 早先 85–89 s）**不是回退**——测量时段机器负载是早先的
 2.5 倍以上，同段 C 通道也从 2.4 s 涨到 384 s（约 160 倍）。这个数字要在空载机重测才有意义。
+
+## 附 488：M3-288（2026-11-27）— `while` 条件照搬 `cmp; jcc` **会误编译**，已回退
+
+想法：`fe_if_chain` 里的 `cmp; jcc` 直连（条件 5 条→2 条）对**非提升的 `while`** 应同样有效 ——
+那条路径也是 `fe_expr(条件)` + `test rax,rax` + `je jout`，结构完全相同。照搬实现后：
+
+- `z check` 通过、构建通过；
+- 六个用例（`w1`/`w2`/`fib(32)`/`add2`/i8 溢出×2）**输出与参考一致**；
+- 反汇编确认 jcc 已生效（`w2` 里 `setl/setb` 从 4 条降到 2 条）。
+
+**但门禁报 4 项失败**：
+
+```
+FAIL FizzBuzz stdout mismatch
+FAIL numeric output mismatch
+FAIL z build --cc=self std.sort / 4-arg ABI / forward-call gate
+FAIL ccself coverage floor (identical)
+```
+
+`FizzBuzz` 是最经典的"条件 + 取模"循环，直接说明**误编译**。已整体 `git checkout` 回退；
+回退后 FizzBuzz 与参考一致、门禁回到全绿。
+
+**为什么 `if` 版正确、`while` 版不正确（尚未定位，但线索明确）**：两者结构看似相同，差异在于
+`while` 的条件**每轮都要重新求值**，而 `jout` 的回填发生在循环体编译之后；另外 `while` 条件下的
+**取模/除法**路径会用 `push/pop` 与 `rdx`，与 `if` 下的典型条件形态不同。
+**下一轮要接着做的话**，第一步应当是拿 `FizzBuzz` 做最小复现，把 `i % 3 == 0` 的
+`cmp; setcc; movzbl` 与实际发出的 6 字节逐字节对比，确认改写落点是否与 `jout` 回填位置一致
+（`jout+2` 必须是 rel32 —— 这一点在 `if` 版验过，`while` 版还没验）。
