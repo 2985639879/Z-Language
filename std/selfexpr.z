@@ -26434,13 +26434,20 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     // 结果 eax → 实参槽（整字存；标量只有低 32 位有意义，callee 只读低 32）
                     var qad = *pos;
                     ce_skip_ws(src, &mut qad);
-                    if (nargs == 0 and qad < @len(src) and src[qad] == 41) {
-                        // 唯一实参 → 直接进 rdi（pxor 高位的语义与存槽再 `mov rdi,[槽]` 相同）
-                        *(code + c) = 0x48; // mov rdi,rax
+                    if (nargs < FE_MAX_REGS and qad < @len(src) and src[qad] == 41) {
+                        // **最后一个**标量实参且落在寄存器区（`nargs < 4`）→ 直接进它的寄存器。
+                        // 语义与"存实参槽再 `mov reg,[槽]`"相同，省一次帧存 + 一次帧读 + 4 字节。
+                        // 安全性：此时该实参的求值已经结束，之后到 `call` 之间不会再求值任何东西，
+                        // 所以不会有别的求值把它踩掉；`nargs` 就是它的实参寄存器序号
+                        // （切片占两个寄存器，所以 nargs 是"寄存器计数"而不是形参序号）。
+                        *(code + c) = 0x48; // mov reg[n],rax
                         * (code + (c + 1)) = 0x89;
-                        * (code + (c + 2)) = 0xc7;
+                        // `89 /r` 的方向是 `mov r/m64, r64`：modrm = 11 | reg(源=rax=0)<<3 | r/m(目标)
+                        // ⇒ 0xc0 | 目标寄存器号。写成 `reg<<3` 会变成"目标 rax、源 rsi"的反向搬运
+                        // （第 165 轮实测：fib 因此输出 0）。
+                        * (code + (c + 2)) = 0xc0 | cg_arg_reg(nargs);
                         c += 3;
-                        argdirect = 1;
+                        argdirect = nargs + 1; // +1 编码，0 表示"没有直通的实参"
                     } else {
                         c = cg_st_rax(code, c, abase + nargs);
                     }
@@ -26452,8 +26459,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // rdi/rsi/rdx/rcx。这一步之后到 `call` 之间不再生成任何可能覆盖实参寄存器的指令。
             var akr: usize = 0;
             while (akr < nargs and akr < FE_MAX_REGS) {
-                if (akr == 0 and argdirect == 1) {
-                    akr += 1; // 0 号实参已在 rdi 里（见上面的"单实参直通"）
+                if (argdirect != 0 and akr + 1 == argdirect) {
+                    akr += 1; // 该实参已直通寄存器（见上面的"最后实参直通"）
                     continue;
                 }
                 c = cg_ld_argreg(code, c, akr, abase + akr); // mov reg[k],[rbp-实参槽]
