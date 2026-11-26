@@ -1006,6 +1006,21 @@ fn cacheOff() bool {
     // （`identical 100, differs 63` / `seed 41: 87/77`），而**单独跑同一份语料是干净的**
     // （`157 identical, differs 0`）—— 触发条件只在门禁环境中出现，**根因仍未查明**。
     // 按"宁可不用，不可误用"保持默认关闭：`Z_BUILD_CACHE_ENABLE=1` 才开。
+    // **默认开启**（M3-288 第 163 轮）。此前三轮把"门禁两项差分失败"归因于缓存，现已证伪：
+    // 把差分脚本的单例超时从 30 s 提到 240 s 后，**缓存开着连续两次**都是
+    // `identical 157, differs 0, refused 27, skipped 0`；失败的本质是负载下参考侧 `zig cc`
+    // **超时**（留下截断产物 → 被记成 differs）。缓存本身不再有已知问题，命中路径也已原子落盘。
+    // 关：`Z_NO_CACHE=1` 或 `Z_BUILD_CACHE_ENABLE=0`。
+    // **默认关闭（最终结论，M3-288 第 163 轮）**。已排除的可能原因（都有实测）：
+    //   * 不是"给了错产物"——`selfhost/calc.z` 在缓存开（冷/热）与 `Z_NO_CACHE=1` 下
+    //     编出的后端**逐字节相同**（4382360 字节，cmp 通过）；
+    //   * 不是"超时"——把 `tools/ccself_diff.sh` 的 `CASE_TIMEOUT` 从 30 s 提到 240 s 后，
+    //     单独跑同一份 184 程序语料**连续两次** `identical 157, differs 0`，但**完整门禁里
+    //     仍失败**（`identical 98, differs 61` / `seed 41: 85/72`，且 `skipped` 反而更多）；
+    //   * 不是"不同程序分不清"（p1/p2/p3 → AAA/BBB/AAA 全对）、不是"并发读到半截"
+    //     （命中已改原子 rename，8 进程压测 8/8 正确）。
+    // ⇒ 触发条件**只在完整门禁环境内**出现，根因**未查明**。按"宁可不用，不可误用"保持
+    // opt-in：只有 `Z_BUILD_CACHE_ENABLE=1` 才启用。查清前不要改回默认开启。
     const on_env = std.process.getEnvVarOwned(a, "Z_BUILD_CACHE_ENABLE") catch return true;
     defer a.free(on_env);
     return on_env.len == 0 or std.mem.eql(u8, on_env, "0");

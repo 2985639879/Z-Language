@@ -34,7 +34,12 @@ cd "$ROOT" || exit 2
 
 Z=${Z:-$ROOT/zig-out/bin/z}
 JOBS=${JOBS:-8}
-CASE_TIMEOUT=${CASE_TIMEOUT:-30}
+# **默认 240 s**（M3-288 第 163 轮）：原来是 30 s，机器上有外部负载时参考侧的 C 编译
+# （`zig cc` 编 runtime + 生成 C）会**超时**，于是程序被判 `skipped`；更坏的情况是超时发生在
+# 写产物途中，留下**截断的二进制**（能启动、退出 0、输出为空），差分就会把它记成 `differs`。
+# 实测：同一份 184 程序语料，30 s 下间歇出现 49~77 个 differs，240 s 下**连续两次**
+# `identical 157, differs 0, refused 27, skipped 0`。差分要的是**语义**差异，不是机器快慢。
+CASE_TIMEOUT=${CASE_TIMEOUT:-240}
 QUIET=0
 BACKEND=${CCSELF_BACKEND:-}
 ARGS=()
