@@ -25101,6 +25101,202 @@ fn fe_unsafe_shape(src: str, bo: usize) -> usize {
     return 1;
 }
 
+/// **叶子函数内联**（M3-288 第 169 轮）：把
+///   `fn f(a: i64, b: i64) -> i64 { return <expr>; }`
+/// 在**调用点原地展开**，消掉整个调用约定开销（序言 `push rbp`/`mov rbp,rsp`/`sub rsp`、
+/// 形参 spill、`call`、`leave/ret`，以及调用方的实参搬运）。
+///
+/// 为什么值得：实测"两实参调用循环 2000 万次"参考 12 ms、本后端 116 ms（**9.67×**），
+/// 原因就是 clang -O2 把这种小函数内联掉了。上一轮实测内联后降到 **4.57×**。
+///
+/// **准入条件刻意收窄**（任何一条不满足就返回 false 且**一行代码都不写**，调用方照常走普通调用）：
+///   * 形参格数 1..2，且 `f_np[callee] == nargs`（切片占两格、结构体按地址传 ⇒ 自动排除）；
+///   * 被调方**已登记**（声明在调用点之前；本后端按源码顺序编译，前向引用直接放弃）；
+///   * 函数体**恰好**是 `return <expr>;` 紧跟 `}`（没有 if/while/let/嵌套调用）；
+///   * **每个形参的声明类型都必须是 `i64`**（类型码 129）。
+///     这是上一轮最关键的教训：窄类型（i8/i16/i32）在参考实现里可能按**更宽的中间类型**求值、
+///     只在赋值处截断，而我们按形参宽度做溢出检查 —— 内联后语义就不一致了
+///     （上一轮实测：窄类型侧 `m_add_param_i8_trap` 一度 rc 不一致；u64 侧 `a > b` 退化成有符号比较）。
+///     `i64 + i64` 的溢出行为两侧完全一致，所以只放行 i64 是**语义安全**的一档。
+///
+/// 形参在展开体里被登记成**指向调用方实参槽**的局部符号（`abase + k`），所以 `fe_expr`
+/// 读到它们就是这次实参的值 —— 不需要任何文本替换或重命名。失败的路径把符号表、槽水位与
+/// `*err` 全部回滚，因此"内联不成"与"没尝试内联"对调用方完全等价。
+fn fe_try_inline(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize, nargs: usize, abase
+    : usize, argdirect: usize, err: *mut bool, so: *mut usize, sl: *mut usize, ns: *mut usize, f_off
+    : *mut usize, f_len: *mut usize, f_start: *mut usize, f_np: *mut usize, nf: usize, cs: *mut usize,
+    cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize, out_c: *mut usize) -> bool {
+    if (nargs == 0 or nargs > 2) {
+        return false;
+    }
+    // ① 查被调方（只认已登记的）
+    var itgt: usize = usize_max();
+    var ifi: usize = 0;
+    while (ifi < nf) {
+        if (*(f_len + ifi) == cnl and str_eq_at(src, *(f_off + ifi), cno, cnl)) {
+            itgt = ifi;
+            break;
+        }
+        ifi += 1;
+    }
+    if (itgt == usize_max()) {
+        return false;
+    }
+    if (*(f_np + itgt) != nargs) {
+        return false;
+    }
+    // ② 定位函数体的 `{`
+    var b0 = *(f_off + itgt) + *(f_len + itgt);
+    var g0: usize = 0;
+    while (b0 < @len(src) and src[b0] != 123 and g0 < 4000) {
+        b0 += 1;
+        g0 += 1;
+    }
+    if (b0 >= @len(src) or src[b0] != 123) {
+        return false;
+    }
+    // ③ 形参名：`(` 与 `{` 之间、"前一个非空字符是 `(` 或 `,`"的标识符
+    var pno: [2]usize;
+    var pnl: [2]usize;
+    var got: usize = 0;
+    var q = *(f_off + itgt) + *(f_len + itgt);
+    var sep: bool = false;
+    while (q < b0 and got < 2) {
+        let chq = src[q];
+        if (chq == 40 or chq == 44) {
+            sep = true;
+            q += 1;
+        } else if (chq == 32 or chq == 9 or chq == 10 or chq == 13) {
+            q += 1;
+        } else if (sep) {
+            let ne = sx_scan_ident(src, q);
+            if (ne > q) {
+                pno[got] = q;
+                pnl[got] = ne - q;
+                got += 1;
+                q = ne;
+                sep = false;
+            } else {
+                sep = false;
+                q += 1;
+            }
+        } else {
+            q += 1;
+        }
+    }
+    if (got != nargs) {
+        return false;
+    }
+    // ③b 每个形参的声明类型必须是 i64（类型码 129）—— 语义安全的那一档，见函数头注释
+    var kw2: usize = 0;
+    while (kw2 < nargs) {
+        var tq = pno[kw2] + pnl[kw2];
+        var g1: usize = 0;
+        while (tq < b0 and src[tq] != 58 and g1 < 64) {
+            tq += 1;
+            g1 += 1;
+        }
+        if (tq >= b0 or src[tq] != 58) {
+            return false;
+        }
+        tq += 1;
+        ce_skip_ws(src, &mut tq);
+        let te = sx_scan_ident(src, tq);
+        if (te <= tq) {
+            return false;
+        }
+        if (fe_ty_code(src, tq, te - tq) != 129) {
+            return false; // 只放行 i64
+        }
+        kw2 += 1;
+    }
+    // ④ 体必须恰好是 `return <expr> ;` 再跟 `}`（纯前瞻，不写代码）
+    var r0 = b0 + 1;
+    ce_skip_ws(src, &mut r0);
+    if (not kw_at(src, r0, "return")) {
+        return false;
+    }
+    let e0 = r0 + 6;
+    var e1 = e0;
+    var depth: usize = 0;
+    var semi: bool = false;
+    while (e1 < @len(src)) {
+        let ch2 = src[e1];
+        if (ch2 == 40 or ch2 == 91) {
+            depth += 1;
+        } else if (ch2 == 41 or ch2 == 93) {
+            if (depth == 0) {
+                return false;
+            }
+            depth -= 1;
+        } else if (ch2 == 59 and depth == 0) {
+            semi = true;
+            break;
+        } else if (depth == 0 and (ch2 == 123 or ch2 == 125)) {
+            return false;
+        }
+        e1 += 1;
+    }
+    if (not semi) {
+        return false;
+    }
+    var e2 = e1 + 1;
+    ce_skip_ws(src, &mut e2);
+    if (e2 >= @len(src) or src[e2] != 125) {
+        return false;
+    }
+    // ⑤ 到这里才真正写代码。先快照，出错整体回滚。
+    let ns_snap = *ns;
+    let slot_snap = *(ctx + FE_CTX_SLOT);
+    let err_snap = *err;
+    var c = c0;
+    // 已直通到寄存器的最后一个实参先落回它的槽，让形参统一从槽读
+    if (argdirect != 0) {
+        let di = argdirect - 1;
+        * (code + c) = 0x48; // mov [rbp-实参槽],reg[di]
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = cg_arg_st_modrm(di);
+        put32le(code, c + 3, (4294967296 - ((abase + di + 1) * 8)) as u32);
+        c += 7;
+    }
+    var k: usize = 0;
+    var full: bool = false;
+    while (k < nargs) {
+        if (fe_sym_full(*ns)) {
+            full = true;
+            k = nargs;
+        } else {
+            *(so + *ns) = pno[k];
+            * (sl + *ns) = pnl[k];
+            * (ctx + FE_CTX_VKIND + *ns) = usize_max();
+            * (ctx + FE_CTX_VBASE + *ns) = abase + k;
+            * (ctx + FE_CTX_ARR + *ns) = 0;
+            * (ctx + FE_CTX_U8SL + *ns) = 0;
+            * (ctx + FE_CTX_ELEM + *ns) = 0;
+            * (ctx + FE_CTX_SW + *ns) = 129; // 形参声明就是 i64（准入条件已保证）
+            * ns = *ns + 1;
+            k += 1;
+        }
+    }
+    if (full) {
+        *ns = ns_snap;
+        * (ctx + FE_CTX_SLOT) = slot_snap;
+        return false;
+    }
+    var pb = e0;
+    c = fe_expr(code, c, src, &mut pb, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
+        ctl, nc, ctx);
+    let ok = not *err;
+    * ns = ns_snap;
+    * (ctx + FE_CTX_SLOT) = slot_snap;
+    if (not ok) {
+        *err = err_snap;
+        return false;
+    }
+    * out_c = c;
+    return true;
+}
+
 fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
@@ -26457,6 +26653,13 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             }
             // 实参全部求值完毕（实参位置的嵌套调用都已结束）→ **紧贴 `call`** 把帧槽搬进
             // rdi/rsi/rdx/rcx。这一步之后到 `call` 之间不再生成任何可能覆盖实参寄存器的指令。
+            // **叶子内联**（M3-288 第 169 轮；只放行 i64 形参，见 fe_try_inline 头注释）。
+            // 成功直接 `return` —— 调用路径末尾本来就是 `return c;`，不必包裹任何东西。
+            var ic0: usize = 0;
+            if (fe_try_inline(code, c, src, cno, cnl, nargs, abase, argdirect, err, so, sl, ns,
+                f_off, f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx, &mut ic0)) {
+                return ic0;
+            }
             var akr: usize = 0;
             while (akr < nargs and akr < FE_MAX_REGS) {
                 if (argdirect != 0 and akr + 1 == argdirect) {
