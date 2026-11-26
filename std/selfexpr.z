@@ -24208,12 +24208,16 @@ fn cg_div_const(code: *mut u8, c0: usize, d: usize, is_mod: bool, err: *mut bool
     c = cg_b3(code, c, 0x48, 0x31, 0xc8); // xor rax,rcx
     c = cg_b3(code, c, 0x48, 0x29, 0xc8); // sub rax,rcx → q = trunc(x/d)
     if (is_mod) {
-        *(code + c) = 0x5a; // pop rdx（被除数）
-        c += 1;
-        c = cg_b3(code, c, 0x48, 0x69, 0xc8); // imul rcx,rax,imm32
+        // **先乘、再 pop 到 rax**（M3-288 第 182 轮）：原来顺序是
+        // `pop rdx; imul rcx,rax,d; mov rax,rdx; sub rax,rcx`（4 条）。
+        // `imul rcx,rax,imm32` 只读 rax（此时还是商），所以把它挪到 pop **之前**，
+        // pop 就可以直接落到 **rax**（被除数），省掉 `mov rax,rdx` 这一条。
+        // 语义逐位相同：rcx 仍是 q*d，rax 仍是 x，最后一步仍是 sub。
+        c = cg_b3(code, c, 0x48, 0x69, 0xc8); // imul rcx,rax,imm32（rax = q）
         put32le(code, c, d as u32);
         c += 4;
-        c = cg_b3(code, c, 0x48, 0x89, 0xd0); // mov rax,rdx
+        *(code + c) = 0x58; // pop rax（被除数直接回 rax）
+        c += 1;
         c = cg_b3(code, c, 0x48, 0x29, 0xc8); // sub rax,rcx → r = x - q*d
     }
     return c;
