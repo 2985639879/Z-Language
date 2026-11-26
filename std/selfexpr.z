@@ -25944,6 +25944,10 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 }
             }
             var nargs: usize = 0;
+            // **单实参直通 `rdi`**（M3-288 第 164 轮）：`f(x)` 只有一个标量实参时，把结果
+            // 直接 `mov rdi,rax`，不必"先存实参槽再读回"（省一次帧存 + 一次帧读 + 4 字节）。
+            // 1 = 0 号实参已直接进 rdi，加载循环要跳过它。每个调用点重置。
+            var argdirect: usize = 0;
             // 形参序号（0 起，**每个实参 +1**，与 nargs 的"实参寄存器数"不同：一个切片/str
             // 实参占两格但只算一个形参）—— 只用于查被调方第 k 个形参的类型。
             var nparg: usize = 0;
@@ -26428,7 +26432,18 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         return c;
                     }
                     // 结果 eax → 实参槽（整字存；标量只有低 32 位有意义，callee 只读低 32）
-                    c = cg_st_rax(code, c, abase + nargs);
+                    var qad = *pos;
+                    ce_skip_ws(src, &mut qad);
+                    if (nargs == 0 and qad < @len(src) and src[qad] == 41) {
+                        // 唯一实参 → 直接进 rdi（pxor 高位的语义与存槽再 `mov rdi,[槽]` 相同）
+                        *(code + c) = 0x48; // mov rdi,rax
+                        * (code + (c + 1)) = 0x89;
+                        * (code + (c + 2)) = 0xc7;
+                        c += 3;
+                        argdirect = 1;
+                    } else {
+                        c = cg_st_rax(code, c, abase + nargs);
+                    }
                 }
                 nargs += 1;
                 nparg += 1;
@@ -26437,6 +26452,10 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // rdi/rsi/rdx/rcx。这一步之后到 `call` 之间不再生成任何可能覆盖实参寄存器的指令。
             var akr: usize = 0;
             while (akr < nargs and akr < FE_MAX_REGS) {
+                if (akr == 0 and argdirect == 1) {
+                    akr += 1; // 0 号实参已在 rdi 里（见上面的"单实参直通"）
+                    continue;
+                }
                 c = cg_ld_argreg(code, c, akr, abase + akr); // mov reg[k],[rbp-实参槽]
                 akr += 1;
             }
