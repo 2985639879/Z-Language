@@ -14861,12 +14861,33 @@ fn rx_wchk_reg(code: *mut u8, c0: usize, reg: usize, cls: usize, ctx: *mut usize
         return c0;
     }
     var c = c0;
-    c = rx_rcx_from(code, c, reg);
     if (cls == RXW_I32) {
-        c = rx_rcx_sh32(code, c, 0xe1); // shl rcx,32
-        c = rx_rcx_sh32(code, c, 0xf9); // sar rcx,32
-        c = rx_cmp_rcx_reg(code, c, reg); // cmp rcx,reg
+        // **一条 `movsxd rcx,<reg 的 32 位别名>` 代替 `mov rcx,reg; shl rcx,32; sar rcx,32;
+        // cmp rcx,reg`**（M3-288 第 181 轮）。语义完全相同：前三句就是"把 reg 的低 32 位
+        // 按符号扩展成 64 位"，而 `movsxd` 正是这条指令。**11 B / 3 条 → 3 B / 1 条**。
+        // 这是**提升路径**里每次窄宽算术后都发的检查（反汇编 i32 取模循环：每轮 2 次），
+        // 上一轮只改了非提升路径的 `cg_wcheck_signed`，这里是提升路径的对应处。
+        // `reg >= 8`（r8..r15）需要 REX.B ⇒ 0x49；modrm 的低 3 位取 reg&7。
+        if (reg < 16) {
+            * (code + c) = if (reg < 8) {
+                0x48
+            } else {
+                0x49
+            };
+            * (code + (c + 1)) = 0x63; // movsxd rcx, r/m32
+            * (code + (c + 2)) = (0xc8 | (reg & 7)) as u8;
+            c += 3;
+            // **`cmp` 必须保留**：判据是"符号扩展后的值 == 原值"，
+            // 少了这一条就变成无条件读 rcx（第 181 轮实测：漏掉它立刻误报溢出陷阱）。
+            c = rx_cmp_rcx_reg(code, c, reg);
+        } else {
+            c = rx_rcx_from(code, c, reg);
+            c = rx_rcx_sh32(code, c, 0xe1);
+            c = rx_rcx_sh32(code, c, 0xf9);
+            c = rx_cmp_rcx_reg(code, c, reg);
+        }
     } else {
+        c = rx_rcx_from(code, c, reg);
         c = rx_rcx_sh32(code, c, 0xe9); // shr rcx,32
     }
     return cg_ovf_site(code, c, ctx, 0x85, err); // jne → 陷阱（装不下）
@@ -23692,26 +23713,35 @@ fn cg_mid_wcheck(code: *mut u8, c0: usize, ctx: *mut usize, wc: usize, err: *mut
     var c = c0;
     let signed = (wc % 2) == 1;
     if (signed) {
+        // **一条 `movsx` 代替 `mov + shl + sar`**（M3-288 第 181 轮，与 `cg_wcheck_signed`
+        // 同一 peephole）：前三句就是"把低 w 位按符号扩展成 64 位"。i32 **11 B/3 条 → 3 B/1 条**。
+        // 这是**提升路径**（`rx_`）里每轮都会发的检查 —— 上一个 peephole 只覆盖了非提升路径，
+        // 反汇编 i32 取模循环才看出这里还是旧的（400194 那一段）。
         var sh: u8 = 32;
         if (wc == 17) {
             sh = 56;
         } else if (wc == 33) {
             sh = 48;
         }
-        * (code + c) = 0x48; // mov rcx,rax
-        * (code + (c + 1)) = 0x89;
-        * (code + (c + 2)) = 0xc1;
-        c += 3;
-        * (code + c) = 0x48; // shl rcx,64-w
-        * (code + (c + 1)) = 0xc1;
-        * (code + (c + 2)) = 0xe1;
-        * (code + (c + 3)) = sh;
-        c += 4;
-        * (code + c) = 0x48; // sar rcx,64-w
-        * (code + (c + 1)) = 0xc1;
-        * (code + (c + 2)) = 0xf9;
-        * (code + (c + 3)) = sh;
-        c += 4;
+        * (code + c) = 0x48; // REX.W
+        if (wc == 65) {
+            * (code + (c + 1)) = 0x63; // movsxd rcx,eax
+            * (code + (c + 2)) = 0xc8;
+            c += 3;
+        } else if (wc == 33) {
+            * (code + (c + 1)) = 0x0f; // movsx rcx,ax
+            * (code + (c + 2)) = 0xbf;
+            * (code + (c + 3)) = 0xc8;
+            c += 4;
+        } else {
+            * (code + (c + 1)) = 0x0f; // movsx rcx,al
+            * (code + (c + 2)) = 0xbe;
+            * (code + (c + 3)) = 0xc8;
+            c += 4;
+        }
+        if (sh == 0) {
+            return c; // 不可能发生，仅为让 `sh` 不成为未使用变量
+        }
         * (code + c) = 0x48; // cmp rcx,rax
         * (code + (c + 1)) = 0x39;
         * (code + (c + 2)) = 0xc1;
