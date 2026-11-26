@@ -7310,3 +7310,30 @@ FAIL ccself coverage floor (identical)
 **下一轮要接着做的话**，第一步应当是拿 `FizzBuzz` 做最小复现，把 `i % 3 == 0` 的
 `cmp; setcc; movzbl` 与实际发出的 6 字节逐字节对比，确认改写落点是否与 `jout` 回填位置一致
 （`jout+2` 必须是 rel32 —— 这一点在 `if` 版验过，`while` 版还没验）。
+
+## 附 489：M3-288（2026-11-27）— `while` 版 `cmp; jcc`：**loop head 正确，但整体仍误编译**（线索）
+
+本轮把失败用例缩到了门禁里那段原文（`let i = 1; while (i <= 15) { if (i % 15 == 0) … }`），
+用 `/tmp/zselfW`（带 while 版优化的后端）编出来对比：**输出 `n n Fizz`（应为 `1 2 Fizz`）**。
+
+**反汇编显示 loop head 是对的**：
+
+```
+4000c9: mov -0x8(%rbp),%rax        ← check_pos：load i
+4000d0: mov %rax,%rcx
+4000d3: mov $0xf,%eax
+4000d8: cmp %rax,%rcx
+4000db: 0f 8f 86 01 00 00  jg  0x400267   ← **取反正确**（<= 的取反是 jg）、目标正确
+4000e1: mov -0x8(%rbp),%rax        ← 循环体起点
+```
+
+所以**不是"分支方向反了"或"jout 回填位置错"**——这两条在 `if` 版和这里都验过了。
+
+**剩下的怀疑点（下一轮从这儿开始）**：
+1. 循环体里 `i % 15` 走 `cg_div_const`，它会 `push rax … pop rdx`；while 条件改写让整个函数**少了 9 字节**，
+   若某处 RIP 相对寻址（字符串字面量的 `lea rsi,[rip+X]`）依赖了改写前的代码偏移，就会读到错的
+   `.rodata` —— 这能解释"打印出单个 `n`"（末字节、长度错）。
+2. 或与 `if` 的 `jelse` 回填、`break` 的 `FE_CTX_LBRK2` 站点补丁相互作用。
+
+**处理**：已回退（`std/selfexpr.z` 干净、门禁全绿）。这条线暂缓：它只省**非提升循环**的 3 条指令，
+而收益更大的方向是 **LICM / 寄存器分配**。
