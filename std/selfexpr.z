@@ -23634,27 +23634,29 @@ fn cg_wcheck_signed(code: *mut u8, c0: usize, ctx: *mut usize, wcode: usize, err
     if (wcode != 17 and wcode != 33 and wcode != 65) {
         return c0;
     }
-    var sh: u8 = 32;
-    if (wcode == 17) {
-        sh = 56;
-    } else if (wcode == 33) {
-        sh = 48;
-    }
+    // **一条 `movsx` 代替 `mov + shl + sar`**（M3-288 第 180 轮）。
+    // 语义**完全相同**：原序列是 `rcx = rax; rcx <<= 64-w; rcx >>= 64-w;`（算术右移），
+    // 即"把低 w 位按符号扩展成 64 位"；`movsx rcx, <w 位寄存器>` 正好是同一件事。
+    // 收益：i32 从 **11 字节 / 3 条指令**降到 **3 字节 / 1 条指令**（i8/i16 为 4 字节）。
+    // 这条检查在**每次窄宽度算术之后**都会发一次 —— 实测 i32 取模循环里每轮 2 次，
+    // 所以这条 peephole 直接吃掉循环里 4 条指令（约 11%）。
     var c = c0;
-    * (code + c) = 0x48; // mov rcx,rax
-    * (code + (c + 1)) = 0x89;
-    * (code + (c + 2)) = 0xc1;
-    c += 3;
-    * (code + c) = 0x48; // shl rcx,64-w
-    * (code + (c + 1)) = 0xc1;
-    * (code + (c + 2)) = 0xe1;
-    * (code + (c + 3)) = sh;
-    c += 4;
-    * (code + c) = 0x48; // sar rcx,64-w
-    * (code + (c + 1)) = 0xc1;
-    * (code + (c + 2)) = 0xf9;
-    * (code + (c + 3)) = sh;
-    c += 4;
+    * (code + c) = 0x48; // REX.W
+    if (wcode == 65) {
+        *(code + (c + 1)) = 0x63; // movsxd rcx,eax
+        * (code + (c + 2)) = 0xc8;
+        c += 3;
+    } else if (wcode == 33) {
+        *(code + (c + 1)) = 0x0f; // movsx rcx,ax
+        * (code + (c + 2)) = 0xbf;
+        * (code + (c + 3)) = 0xc8;
+        c += 4;
+    } else {
+        *(code + (c + 1)) = 0x0f; // movsx rcx,al
+        * (code + (c + 2)) = 0xbe;
+        * (code + (c + 3)) = 0xc8;
+        c += 4;
+    }
     * (code + c) = 0x48; // cmp rcx,rax
     * (code + (c + 1)) = 0x39;
     * (code + (c + 2)) = 0xc1;
