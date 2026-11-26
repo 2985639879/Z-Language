@@ -5119,6 +5119,27 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             } else if (arrv > 0) {
                 // 数组形参：寄存器里是地址，按 [reg-8k] 拷 n 个元素进本地槽
                 let na = arrv;
+                // **字节紧凑元素数组形参按名拒绝**（M3-288 第 150 轮）：`[N]u8` / `[N]i8`
+                // 在帧里是**字节紧凑**的（整个数组挤在 ceil(N/8) 个槽里，VBASE 指向字节原点），
+                // 而下面的拷贝循环按"每元素一个 8 字节槽"走 `cg_st_q`、拷 `na` 个 qword ——
+                // 实测 `fn sum4(b: [4]u8)` 传 `[4]u8{5,7,11,13}` 时参考给 36、我们给
+                // **223020931**（静默错值，还越界读了调用方 28 字节）。这条路径没有实现
+                // 字节拷贝，按项目铁律**绝不静默给错值** ⇒ 具名拒绝。
+                // （`[]u8` **切片**形参不受影响，走 `FE_VK_SLICE` 分支。）
+                var bwf: bool = false;
+                var bp0: usize = ty_p;
+                while (bp0 + 1 < ty_e) {
+                    if ((src[bp0] == 117 or src[bp0] == 105) and src[bp0 + 1] == 56) {
+                        bwf = true; // `u8` / `i8`
+                    }
+                    bp0 += 1;
+                }
+                if (bwf) {
+                    fe_diag("selfexpr", "error[E0901]: 字节紧凑元素数组按值传参 `", src, ty_p, ty_e - ty_p,
+                        "`：--cc=self 的数组形参复制按【每元素一个 8 字节槽】实现，而 `[N]u8` / `[N]i8` 在帧里是字节紧凑布局（元素共用槽），逐槽拷贝会读越界并给出**静默错值**，因此这里按名拒绝。请改用 `[]u8` 切片形参，或在调用点先把数组逐元素复制进 `[N]usize`");
+                    err = true;
+                    break;
+                }
                 var nfp2: usize = 1;
                 if (psi != usize_max()) {
                     // 结构体数组形参 `[N]S`：元素占 nfp2 个槽，共拷 na*nfp2 个 dword。
