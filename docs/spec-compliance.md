@@ -6651,3 +6651,28 @@ F3.bin g3.bin @g3.z && ./g3.bin          → 输出 "gen3 works"
 **验证**：自举链 **stage-2 rc=0 / stage-3 rc=0**（产物 1,490,971 字节）；`ccself-diff`
 `identical 90, differs 0, refused 19, skipped 0`、`refused-unnamed 0`；门禁跑到第 144 项
 **144 ok / 0 FAIL**（含关键的第 66 项差分：`157 identical`）。
+
+## 附 467：M3-288（2026-11-26）— **自举缺口的可执行清单**（"不需要 Zig"的度量）
+
+**约定（已写进 `compiler/src/pipeline.zig` 的注释，`--cc=self` 严格语义）**：只有两条路 ——
+`z build`（参考通道，C99 + `zig cc`）与 `z build --cc=self`（Z 后端直出 x86-64，不支持即具名 `E0901`）。
+**永不自动回退**：一旦允许静默回退，Zig 就永远必需，而且缺口会被藏起来
+（"看起来能自举"与"实际能自举"脱钩）。**自举完成度 = `tools/ccself_diff.sh` 的 `refused` 计数，必须压到 0。**
+
+**当前 `refused 19`（`identical 90, differs 0, refused-unnamed 0`）按根因归族**：
+
+| 族 | 文件 | 后端缺什么 |
+|---|---|---|
+| **泛型（最大）** | `generics`、`generics_explicit`、`generic_aggregates`、`generic_enums`、`generic_interfaces`、`comptime_params` | `fn name<T>(…)` **单态化**完全没有 |
+| **f64/浮点** | `core_math`、`error_payload_ext`、`x25519_dh`、`tls13_key_schedule`、`tls13_keyschedule`、`tls_aead_chacha20`、`tls_aes_gcm`、`x509_parse` | **没有浮点表示**（`--cc=self 没有浮点表示`）|
+| **并发** | `concurrency`、`channels` | `spawn` / channel / scope 没有 |
+| **共享所有权** | `shared_class` | `shared` 声明没有 |
+| **import 白名单** | `xmod_struct_lit`（`std.collections`） | 白名单只有 `std.io/text/core/mem/sort/fs`；而 `std.collections` 本体**需要泛型** |
+
+⇒ **`std.collections` 被泛型阻塞**，所以"泛型单态化"是**一次解锁最多文件**的点：
+5 个泛型用例 + collections 及其下游（TLS/x509 系列大概率也用 collections）。
+其次是 **f64 表示**（8 个用例）。
+
+**打包速度实测（顺带记录，用于后续优化打包）**：小程序 `z build`（C 通道）**469 ms**、
+`z build --cc=self`（Z 通道）**9 ms** —— 快 **52×**；后端自身冷编 C 通道 93 s、热 2.4 s、Z 通道 89 s。
+打包提速的正确做法是**让 Z 后端能编更多程序**（压 `refused` 到 0），而**不是**加静默回退。
