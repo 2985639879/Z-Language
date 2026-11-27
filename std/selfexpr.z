@@ -22591,7 +22591,13 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             cop = ce_peek(src, *pos);
             * pos += 2;
         } else {
-            *err = true;
+            // **具名拒绝**（M3-288 第 209 轮）：这里以前是**静默点** —— `s.v += 1;`、
+            // `a[0] += 1;`（名字后面是 `.`/`[` 而不是 `=` 或 `<op>=`）只置 `err`，
+            // 用户只看到兜底诊断，完全不知道是哪种形态被拒（差分套件记为 refused-unnamed）。
+            // 字段/元素的**普通**赋值（`s.v = …` / `a[0] = …`）走另外的路径，不受影响。
+            fe_diag("selfexpr", "error[E0901]: 名字 `", src, vo, vl,
+                "` 后面既不是 `=` 也不是 `+=` `-=` `*=` `/=` `%=`（字段/元素的复合赋值目前不支持，请改写成 `NAME.字段 = NAME.字段 + …` / `NAME[下标] = NAME[下标] + …`）");
+            * err = true;
             return c;
         }
         ce_skip_ws(src, pos);
