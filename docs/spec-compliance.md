@@ -8556,3 +8556,49 @@ error[E0901]: 名字 `s` 后面既不是 `=` 也不是 `+=` `-=` `*=` `/=` `%=`
 
 **意义**：从那以后，如果 `字段/元素复合赋值` 又退回"静默中止"，差分会**立刻**从
 `refused-unnamed 0` 变成非零 —— 这一格从此有机器判据兜住，不再靠人记得。
+
+## 附 524：M3-288（2026-11-28）— 单元测试复跑 + `x += <小字面量>` 直达加法的**失败定位**
+
+### 一、全验收面复跑（HEAD `837be17`）
+
+| 项 | 结果 |
+|---|---|
+| 完整门禁 | **219 passed / 0 failed** ✅ |
+| 差分套件 | **identical 90 / differs 0 / refused 20 / skipped 0**；unnamed **0** ✅ |
+| 自举三阶段 | **stage-2 rc=0 / stage-3 rc=0** ✅ |
+| 溢出矩阵 | **500/500** ✅ |
+| **单元测试 `zig build test`** | **All 19 tests passed**（rc=0）✅ |
+
+### 二、本轮尝试：`x += <小字面量>` 直接 `add rax,imm32`
+
+**目标**（非提升循环每轮都跑）：现在 `i += 1` 发 5 条
+
+```
+mov rax,[i] ; mov rcx,rax ; mov eax,1 ; add rcx,rax ; mov [i],rax
+```
+
+改成 3 条（`mov rax,[i]; add rax,imm32; mov [i],rax`），**省 2 条/轮**。
+只在目标是 **i64 / u64 / usize** 时做（窄类型要靠写回时的宽度范围检查，那条要读寄存器，
+省不下来）；溢出检查用 `add` 自己的 CF/OF，语义不变。
+
+### 三、**失败**：补丁插错了函数 —— 已整体回退
+
+我用的锚点是 `c = cg_ld_q(... VBASE + olds)); // 旧值 → rax` + `if (cop_rleaf) {`，
+但那两行属于 **`fe_ptr_store`（指针/`(*P)` 写路径）**，不是**普通名字**的复合赋值路径
+（那条在语句分派里，约 22684 行，`tsx/tsw/tuns` 在那里才在作用域内）。
+
+结果：`tuns` 未定义 + 包裹用的 `if (not fast_lit) {` 与那个函数的括号结构不匹配 ⇒
+`z check` 报「expected top-level declaration」。
+
+**按纪律整体回退**（不提交半成品）：`std/selfexpr.z` 干净，**stage-2 rc=0 / stage-3 rc=0**。
+
+### 四、下一轮的正确做法（已经查清，直接照做）
+
+在**普通名字**的复合赋值路径（约 22684 行 `if (cop != 0) {` 内、装载旧值之前）：
+
+1. 先算 `tsx/tsw/tuns`（该路径已有这段代码，第 207 轮加的）；
+2. 若 `cop ∈ {+,-}`、`tuns or tsw == 129`、且 `fe_div_lit(src, *pos, &mut fv)` 命中
+   `0 ≤ fv ≤ 0x7fffffff`：发 `48 05 imm32`（add）或 `48 2D imm32`（sub），紧跟
+   `cg_ovf_jno(code, c, ctx, tuns, err)`，`*pos = 字面量末尾`，置 `fast_lit = true`；
+3. 把**右值求值 + 算术 + 第 206 轮的溢出检查**整段包进 `if (not fast_lit) { … }`；
+4. 写回 `mov [slot],rax` 保持不动（`add` 的结果就在 rax）。
