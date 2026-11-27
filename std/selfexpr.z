@@ -14445,35 +14445,35 @@ fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
 /// 既包括被循环体写过的"提升变量"，也包括条件里那个只读的"循环不变量"。
 const RX_MAX_VARS: usize = 5;
 /// 单个循环里最多解析的表达式节点数 / 语句条数（超出即放弃优化）。
-const RX_MAX_NODES: usize = 24;
+const RX_MAX_NODES: usize = 30;
 const RX_MAX_STMTS: usize = 16;
 
 // IR 表的布局：全部放在 rx_try_while 里那块 `ce_zero_usize()`（256 格）中。
 // 节点表是 6 张平行的 24 格数组；语句表 3 张 16 格数组；其余是几个标量。
 const RX_K: usize = 0; // 节点类型（RXK_*）
-const RX_A: usize = 24; // 节点附加：变量节点 = 符号下标，二元节点 = 运算符字节
-const RX_L: usize = 48; // 左子树
-const RX_R: usize = 72; // 右子树
-const RX_V: usize = 96; // 字面量值（i64 按位存进 usize：同宽转换，零指令）
-const RX_W: usize = 120; // 变量节点的帧槽号
-const RX_ST: usize = 144; // 语句的目标变量下标
-const RX_SO: usize = 160; // 语句的运算符（0 = `=`，否则是 `+ - * / %` 的字节）
-const RX_SE: usize = 176; // 语句的右值表达式节点
-const RX_VS: usize = 192; // 常驻变量的帧槽号（[0, RX_VC) 是提升变量，其余是循环不变量）
-const RX_VR: usize = 197; // 提升变量的寄存器号
-const RX_VM: usize = 202; // 提升变量的符号下标
-const RX_N: usize = 207; // 已用节点数
-const RX_SN: usize = 208; // 已用语句数
-const RX_VC: usize = 209; // 提升变量个数（**被循环体写过**的那些）
-const RX_CL: usize = 210; // 条件的左叶子节点
-const RX_CR: usize = 211; // 条件的右叶子节点
-const RX_COP: usize = 212; // 条件的关系符（0 `<` 1 `<=` 2 `>` 3 `>=` 4 `==` 5 `!=`）
+const RX_A: usize = 30; // 节点附加：变量节点 = 符号下标，二元节点 = 运算符字节
+const RX_L: usize = 60; // 左子树
+const RX_R: usize = 90; // 右子树
+const RX_V: usize = 120; // 字面量值（i64 按位存进 usize：同宽转换，零指令）
+const RX_W: usize = 150; // 变量节点的帧槽号
+const RX_ST: usize = 180; // 语句的目标变量下标
+const RX_SO: usize = 196; // 语句的运算符（0 = `=`，否则是 `+ - * / %` 的字节）
+const RX_SE: usize = 212; // 语句的右值表达式节点
+const RX_VS: usize = 228; // 常驻变量的帧槽号（[0, RX_VC) 是提升变量，其余是循环不变量）
+const RX_VR: usize = 233; // 提升变量的寄存器号
+const RX_VM: usize = 238; // 提升变量的符号下标
+const RX_N: usize = 243; // 已用节点数
+const RX_SN: usize = 244; // 已用语句数
+const RX_VC: usize = 245; // 提升变量个数（**被循环体写过**的那些）
+const RX_CL: usize = 246; // 条件的左叶子节点
+const RX_CR: usize = 247; // 条件的右叶子节点
+const RX_COP: usize = 248; // 条件的关系符（0 `<` 1 `<=` 2 `>` 3 `>=` 4 `==` 5 `!=`）
 // ---- M3-289 追加（刻意放在 213..：256 格的 arena 还有空位，不动既有编号）----
 // 节点类别**不另开表**：二元/一元节点把它写在自己的 RX_W 槽（对这两类节点 RX_W 本来闲置），
 // 变量节点由 rx_node_class 按符号现查 —— 这样所有写入都落在 < 144 的低偏移里。
-const RX_VW: usize = 237; // [5]  每个寄存器变量的宽度类别
-const RX_NV: usize = 242; // 常驻寄存器的变量**总数**（提升变量 + 循环不变量）
-const RX_CUW: usize = 243; // 循环条件是否按**无符号**比较（1 = 是）
+const RX_VW: usize = 249; // [5]  每个寄存器变量的宽度类别
+const RX_NV: usize = 254; // 常驻寄存器的变量**总数**（提升变量 + 循环不变量）
+const RX_CUW: usize = 255; // 循环条件是否按**无符号**比较（1 = 是）
 
 /// 表达式节点类型。
 const RXK_LIT: usize = 1; // 整数字面量
