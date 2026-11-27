@@ -1661,8 +1661,8 @@ fn skip_struct_decls(src: str, pos: *mut usize) -> void {
     }
 }
 
-fn ce_zero_usize() -> [256]usize {
-    return [256]usize{
+fn ce_zero_usize() -> [264]usize {
+    return [264]usize{
         0,
         0,
         0,
@@ -1918,7 +1918,15 @@ fn ce_zero_usize() -> [256]usize {
         0,
         0,
         0,
-        0
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
     };
 }
 
@@ -14476,7 +14484,14 @@ const RX_COP: usize = 248; // 条件的关系符（0 `<` 1 `<=` 2 `>` 3 `>=` 4 `
 // 变量节点由 rx_node_class 按符号现查 —— 这样所有写入都落在 < 144 的低偏移里。
 const RX_VW: usize = 249; // [5]  每个寄存器变量的宽度类别
 const RX_NV: usize = 254; // 常驻寄存器的变量**总数**（提升变量 + 循环不变量）
-const RX_CUW: usize = 255; // 循环条件是否按**无符号**比较（1 = 是）
+const RX_CUW: usize = 255;
+/// **符号查找的单条缓存**（M3-288 第 219 轮）：`fe_sym_find` 要线性扫符号表，
+/// 而同一段循环体里同一个标识符会被反复解析。`ns` 只增不减，所以用
+/// `(偏移, 长度, ns)` 三元组做键是**精确**的（命中即与重新查找同值）。
+const RX_SC_O: usize = 256;
+const RX_SC_L: usize = 257;
+const RX_SC_S: usize = 258;
+const RX_SC_N: usize = 259; // 循环条件是否按**无符号**比较（1 = 是）
 
 /// 表达式节点类型。
 const RXK_LIT: usize = 1; // 整数字面量
@@ -15625,7 +15640,17 @@ fn rx_e_prim(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut u
     }
     * p = a;
     let l = a - o;
-    let sym = fe_sym_find(so, sl, ns, src, o, l);
+    // 先查单条缓存：`(偏移, 长度, ns)` 全等就复用（见 RX_SC_* 的说明）
+    var sym = usize_max();
+    if (rx_rd(st, RX_SC_N) == ns and rx_rd(st, RX_SC_O) == o and rx_rd(st, RX_SC_L) == l) {
+        sym = rx_rd(st, RX_SC_S);
+    } else {
+        sym = fe_sym_find(so, sl, ns, src, o, l);
+        rx_wr(st, RX_SC_O, o);
+        rx_wr(st, RX_SC_L, l);
+        rx_wr(st, RX_SC_S, sym);
+        rx_wr(st, RX_SC_N, ns);
+    }
     if (sym == usize_max()) {
         *ok = false;
         return usize_max();
