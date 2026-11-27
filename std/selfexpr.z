@@ -14222,7 +14222,11 @@ fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
         let jccb = *(ctx + FE_CTX_JCMP_CC);
         var jelse_direct: usize = usize_max();
         var jdid: bool = false;
-        if (jccb != 0 and joff != usize_max() and cond_end == joff + 9 and *(code + (cond_end -
+        // **接受两种前缀长度**（第 203 轮）：`cmp rcx,rax`（3 字节）⇒ 前缀 9；
+        // 立即数形态 `cmp rcx,imm32`（7 字节）⇒ 前缀 13。两者后面都是 `setcc+movzbl`（6 字节），
+        // 改写方式完全相同。**漏掉 13 会让立即数比较退回 4 条分支指令**（比不加立即数优化还差）。
+        if (jccb != 0 and joff != usize_max() and
+            (cond_end == joff + 9 or cond_end == joff + 13) and *(code + (cond_end -
             6)) == 0x0f and *(code + (cond_end - 5)) == (jccb as u8) and *(code + (cond_end - 4)) ==
             0xc0 and *(code + (cond_end - 3)) == 0x0f and *(code + (cond_end - 2)) == 0xb6 and *(
             code + (cond_end - 1)) == 0xc0) {
@@ -18882,7 +18886,8 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             let wjoff = *(ctx + FE_CTX_JCMP_OFF);
             let wjcc = *(ctx + FE_CTX_JCMP_CC);
             var jout_direct: usize = usize_max();
-            if (wjcc != 0 and wjoff != usize_max() and wce == wjoff + 9 and *(code + (wce - 6))
+            if (wjcc != 0 and wjoff != usize_max() and
+                (wce == wjoff + 9 or wce == wjoff + 13) and *(code + (wce - 6))
                 == 0x0f and *(code + (wce - 5)) == (wjcc as u8) and *(code + (wce - 4)) == 0xc0 and
                 *(code + (wce - 3)) == 0x0f and *(code + (wce - 2)) == 0xb6 and *(code + (wce - 1))
                 == 0xc0) {
