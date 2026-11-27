@@ -14480,6 +14480,7 @@ const RXK_LIT: usize = 1; // 整数字面量
 const RXK_VAR: usize = 2; // 本函数标量变量
 const RXK_BIN: usize = 3; // 二元（+ - * / %）
 const RXK_NEG: usize = 4; // 一元负号
+const RXK_AELEM: usize = 5;
 
 // ---- 宽度类别（M3-289：把提升从"只放 i64"扩到 i32/u32/u64/usize）----
 //
@@ -15582,6 +15583,28 @@ fn rx_e_prim(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut u
         *ok = false;
         return usize_max();
     }
+    ce_skip_ws(src, p);
+    if (ce_peek(src, *p) == 91) {
+        if (*(ctx + FE_CTX_ARR + sym) == 0 or *(ctx + FE_CTX_U8SL + sym) != 0 or
+            *(ctx + FE_CTX_VKIND + sym) != usize_max()) {
+            *ok = false;
+            return usize_max();
+        }
+        * p += 1;
+        let ix = rx_e_add(st, src, p, so, sl, ns, ctx, ok);
+        if (not *ok or ix == usize_max()) {
+            *ok = false;
+            return usize_max();
+        }
+        ce_skip_ws(src, p);
+        if (ce_peek(src, *p) != 93) {
+            *ok = false;
+            return usize_max();
+        }
+        * p += 1;
+        return rx_new(st, RXK_AELEM, *(ctx + FE_CTX_ARR + sym), 0,
+            *(ctx + FE_CTX_VBASE + sym), ix, 0);
+    }
     // 只放行"本函数的 i64 单槽标量"：切片/结构体/枚举/数组/可空/堆指针一律出局
     // 宽度类别放行面（M3-289）：i64/isize(129)、i32(65)、u32(64)、u64/usize(128)。
     // 注意：这里**只用内联条件、不调用任何函数**（见文件顶部"踩坑记录"）。
@@ -15603,6 +15626,23 @@ fn rx_e_prim(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut u
 /// 表达式的值 → rax（结果永远在 rax，与 fe_expr 的约定一致）。
 fn rx_expr(code: *mut u8, c0: usize, st: *mut usize, n: usize, ctx: *mut usize, err: *mut bool) -> usize {
     let k = rx_rd(st, RX_K + n);
+    if (k == RXK_AELEM) {
+        var ca = rx_expr(code, c0, st, rx_rd(st, RX_L + n), ctx, err);
+        if (*err) {
+            return ca;
+        }
+        let abase = rx_rd(st, RX_W + n);
+        let acnt = rx_rd(st, RX_A + n);
+        * (code + ca) = 0x48;
+        * (code + (ca + 1)) = 0x8b;
+        * (code + (ca + 2)) = 0x84;
+        * (code + (ca + 3)) = 0xc5;
+        // 帧数组**升序**：元素 0 在槽 `base+cnt-1`，而槽 j 的地址是 `-8*(j+1)`
+        // ⇒ 元素 k 的地址 = `-8*(base+cnt) + 8k`。偏移必须带 `cnt`，
+        // **写成 `base+cnt-1` 会整体错一格**（第 193 轮实测：读到相邻槽 ⇒ 输出恒 0）。
+        put32le(code, ca + 4, (4294967296 - ((abase + acnt) * 8)) as u32);
+        return ca + 8;
+    }
     if (k == RXK_LIT) {
         return cg_imm64(code, c0, (rx_rd(st, RX_V + n)) as i64);
     }
