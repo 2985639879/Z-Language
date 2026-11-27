@@ -22678,6 +22678,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
         let cop_rleaf = cop != 0 and not kw_at(src, *pos, "if") and fe_leaf_ahead(src, so, sl, *ns,
             ctx, *pos);
         var ctmp: usize = usize_max();
+        var fast_lit: bool = false; // 见下面的"直达加法"
         if (cop != 0) {
             let olds = if (is_let) {
                 usize_max()
@@ -22691,22 +22692,51 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 * err = true;
                 return c;
             }
-            if (not cop_rleaf) {
-                ctmp = cg_slot_take(ctx, 1);
-                if (ctmp == usize_max()) {
-                    *err = true; // 槽预算越界（FE_MAX_SLOTS）
-                    return c;
+            // **`x += <小字面量>` 的直达加法**（M3-288 第 212 轮）：右操作数是纯十进制
+            // 小字面量、目标是 i64 / u64 / usize 时，不必"搬 rcx + 字面量进 eax + add"
+            // （3 条），直接 `add rax,imm32`（1 条）。溢出检查用 `add` 自己的 CF/OF，
+            // 语义不变。窄类型不走这条：它靠**写回时的宽度范围检查**兜住，那条要读寄存器。
+            let fw = *(ctx + FE_CTX_SW + olds);
+            let funs = (fw == 128) or (*(ctx + FE_CTX_U64W + olds) != 0);
+            if ((cop == 43 or cop == 45) and (funs or fw == 129)) {
+                var fv: usize = 0;
+                let fe_ = fe_div_lit(src, *pos, &mut fv);
+                if (fe_ > 0 and fv <= 2147483647) {
+                    c = cg_ld_q(code, c, *(ctx + FE_CTX_VBASE + olds)); // 旧值 → rax
+                    * (code + c) = 0x48;
+                    if (cop == 43) {
+                        *(code + (c + 1)) = 0x05; // add rax,imm32
+                    } else {
+                        *(code + (c + 1)) = 0x2d; // sub rax,imm32
+                    }
+                    put32le(code, c + 2, fv as u32);
+                    c += 6;
+                    c = cg_ovf_jno(code, c, ctx, funs, err);
+                    if (*err) {
+                        return c;
+                    }
+                    * pos = fe_;
+                    fast_lit = true;
                 }
             }
-            c = cg_ld_q(code, c, *(ctx + FE_CTX_VBASE + olds)); // 旧值 → rax
-            if (cop_rleaf) {
-                // mov rcx,rax：叶子右操作数只碰 rax，左值留在 rcx 里，省掉 push/pop 的内存往返 // 旧值 → rcx（叶子求值不会碰 rcx）
-                *(code + c) = 0x48;
-                * (code + (c + 1)) = 0x89;
-                * (code + (c + 2)) = 0xc1;
-                c += 3;
-            } else {
-                c = cg_st_q(code, c, ctmp); // → 临时槽
+            if (not fast_lit) {
+                if (not cop_rleaf) {
+                    ctmp = cg_slot_take(ctx, 1);
+                    if (ctmp == usize_max()) {
+                        *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                        return c;
+                    }
+                }
+                c = cg_ld_q(code, c, *(ctx + FE_CTX_VBASE + olds)); // 旧值 → rax
+                if (cop_rleaf) {
+                    // mov rcx,rax：叶子右操作数只碰 rax，左值留在 rcx 里，省掉 push/pop 的内存往返 // 旧值 → rcx（叶子求值不会碰 rcx）
+                    *(code + c) = 0x48;
+                    * (code + (c + 1)) = 0x89;
+                    * (code + (c + 2)) = 0xc1;
+                    c += 3;
+                } else {
+                    c = cg_st_q(code, c, ctmp); // → 临时槽
+                }
             }
         }
         // 右值可以是 `if` / `else if` 链（`preg += if (c) { 2 } else { 1 };`）——
@@ -22714,94 +22744,98 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
         // 其它表达式原样走 fe_expr）。以前这里直接 fe_expr ⇒ if 链被吃掉一半，
         // 分派器停在 `} else {`（静默；自举的 `preg += if (arrv == …) { 2 } else { 1 };`
         // 正是这条）。
-        let rstart8 = *pos; // 右值起点：下面判"是不是纯十进制字面量"
-        c = fe_ptr_value(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
-            cto, ctl, nc, depth, done, rj, nrj, data, ctx);
-        if (*err) {
-            return c;
-        }
-        if (cop != 0) {
-            // **目标变量的宽度**先算出来：`*=` 的宽无符号变体要据此改发 `mul`（见下）。
-            let tsx = fe_sym_find(so, sl, *ns, src, vo, vl);
-            if (tsx == usize_max()) {
-                // **具名拒绝**（M3-288 第 208 轮）：第 206 轮我在这里只写了 `*err = true`，
-                // 于是 `s.v += 1` / `a[0] += 1`（目标不是**单个标量变量**）会让后端
-                // **静默失败** —— 只剩兜底诊断，没有具名原因（差分套件把这类记为
-                // refused-unnamed，是缺陷）。这里点名说清。
-                fe_diag("selfexpr",
-                    "error[E0901]: 复合赋值（`+=` `-=` `*=` `/=` `%=`）的目标必须是**单个标量变量**；`", src, vo, vl,
-                    "` 不是（`NAME.字段 += …` / `NAME[下标] += …` 目前不支持，请改写成 `NAME.字段 = NAME.字段 + …`）");
-                * err = true;
+        if (not fast_lit) {
+            let rstart8 = *pos; // 右值起点：下面判"是不是纯十进制字面量"
+            c = fe_ptr_value(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
+                cs, cto, ctl, nc, depth, done, rj, nrj, data, ctx);
+            if (*err) {
                 return c;
             }
-            let tsw = *(ctx + FE_CTX_SW + tsx);
-            let tuns = (tsw == 128) or (*(ctx + FE_CTX_U64W + tsx) != 0);
-            // 与 fe_expr / fe_mul 同一约定：ecx = 左、eax = 右 → 结果回 eax
-            if (not cop_rleaf) {
-                c = cg_ld_q_cx(code, c, ctmp); // 左操作数（旧值）→ rcx
-            }
-            // **复合赋值的常量除数削减（M3-288）**：`x /= 7`、`x %= 7` 以前只能 `idiv`
-            // （`fe_emit_binop` 拿不到右操作数文本）。这里在右值**就是**一个纯十进制
-            // 字面量、且左值不是宽无符号形态时，走与 `x / 7` 同一条"乘魔数+移位"路径：
-            // 约定是**被除数在 rax**，而复合赋值此刻是"旧值在 rcx、右值在 rax"，
-            // 所以先 `xchg rax,rcx` 交换，再调 `cg_div_const`（结果回 rax）。
-            var dc8: usize = 0;
-            var lit8: bool = false;
-            if (cop == 47 or cop == 37) {
-                if (fe_div_lit(src, rstart8, &mut dc8) != 0) {
-                    var pe8 = *pos;
-                    ce_skip_ws(src, &mut pe8);
-                    let ts8 = fe_sym_find(so, sl, *ns, src, vo, vl);
-                    if (pe8 == *pos and (ts8 == usize_max() or *(ctx + FE_CTX_U64W + ts8) == 0)) {
-                        lit8 = true;
+            if (cop != 0) {
+                // **目标变量的宽度**先算出来：`*=` 的宽无符号变体要据此改发 `mul`（见下）。
+                let tsx = fe_sym_find(so, sl, *ns, src, vo, vl);
+                if (tsx == usize_max()) {
+                    // **具名拒绝**（M3-288 第 208 轮）：第 206 轮我在这里只写了 `*err = true`，
+                    // 于是 `s.v += 1` / `a[0] += 1`（目标不是**单个标量变量**）会让后端
+                    // **静默失败** —— 只剩兜底诊断，没有具名原因（差分套件把这类记为
+                    // refused-unnamed，是缺陷）。这里点名说清。
+                    fe_diag("selfexpr",
+                        "error[E0901]: 复合赋值（`+=` `-=` `*=` `/=` `%=`）的目标必须是**单个标量变量**；`", src, vo,
+                        vl,
+                        "` 不是（`NAME.字段 += …` / `NAME[下标] += …` 目前不支持，请改写成 `NAME.字段 = NAME.字段 + …`）");
+                    * err = true;
+                    return c;
+                }
+                let tsw = *(ctx + FE_CTX_SW + tsx);
+                let tuns = (tsw == 128) or (*(ctx + FE_CTX_U64W + tsx) != 0);
+                // 与 fe_expr / fe_mul 同一约定：ecx = 左、eax = 右 → 结果回 eax
+                if (not cop_rleaf) {
+                    c = cg_ld_q_cx(code, c, ctmp); // 左操作数（旧值）→ rcx
+                }
+                // **复合赋值的常量除数削减（M3-288）**：`x /= 7`、`x %= 7` 以前只能 `idiv`
+                // （`fe_emit_binop` 拿不到右操作数文本）。这里在右值**就是**一个纯十进制
+                // 字面量、且左值不是宽无符号形态时，走与 `x / 7` 同一条"乘魔数+移位"路径：
+                // 约定是**被除数在 rax**，而复合赋值此刻是"旧值在 rcx、右值在 rax"，
+                // 所以先 `xchg rax,rcx` 交换，再调 `cg_div_const`（结果回 rax）。
+                var dc8: usize = 0;
+                var lit8: bool = false;
+                if (cop == 47 or cop == 37) {
+                    if (fe_div_lit(src, rstart8, &mut dc8) != 0) {
+                        var pe8 = *pos;
+                        ce_skip_ws(src, &mut pe8);
+                        let ts8 = fe_sym_find(so, sl, *ns, src, vo, vl);
+                        if (pe8 == *pos and (ts8 == usize_max() or *(ctx + FE_CTX_U64W + ts8) ==
+                            0)) {
+                            lit8 = true;
+                        }
                     }
                 }
-            }
-            if (cop == 42 and tuns) {
-                // 宽无符号 `*=`：`imul` 的 OF 对有符号才有意义 ⇒ 必须 `mul` 取高半。
-                // `F7 /4` = MUL（`/6` 是 DIV！modrm 的 reg 字段：4 → 0xE1，6 → 0xF1。
-                // 第 206 轮我误写成 0xF1，编成 `div rcx` ⇒ 余数非零 ⇒ in-range 格假陷阱）。
-                c = cg_b3(code, c, 0x48, 0xf7, 0xe1); // mul rcx（rdx:rax = rax*rcx）
-                c = cg_b3(code, c, 0x48, 0x85, 0xd2); // test rdx,rdx
-                c = cg_ovf_site(code, c, ctx, 0x85, err); // jnz → 陷阱
-                if (*err) {
-                    return c;
+                if (cop == 42 and tuns) {
+                    // 宽无符号 `*=`：`imul` 的 OF 对有符号才有意义 ⇒ 必须 `mul` 取高半。
+                    // `F7 /4` = MUL（`/6` 是 DIV！modrm 的 reg 字段：4 → 0xE1，6 → 0xF1。
+                    // 第 206 轮我误写成 0xF1，编成 `div rcx` ⇒ 余数非零 ⇒ in-range 格假陷阱）。
+                    c = cg_b3(code, c, 0x48, 0xf7, 0xe1); // mul rcx（rdx:rax = rax*rcx）
+                    c = cg_b3(code, c, 0x48, 0x85, 0xd2); // test rdx,rdx
+                    c = cg_ovf_site(code, c, ctx, 0x85, err); // jnz → 陷阱
+                    if (*err) {
+                        return c;
+                    }
+                } else if (lit8) {
+                    c = cg_b3(code, c, 0x48, 0x87, 0xc8); // xchg rax,rcx（rax=旧值）
+                    c = cg_div_const(code, c, dc8, cop == 37, err);
+                    if (*err) {
+                        return c;
+                    }
+                } else {
+                    c = fe_emit_binop(code, c, cop);
                 }
-            } else if (lit8) {
-                c = cg_b3(code, c, 0x48, 0x87, 0xc8); // xchg rax,rcx（rax=旧值）
-                c = cg_div_const(code, c, dc8, cop == 37, err);
-                if (*err) {
-                    return c;
-                }
-            } else {
-                c = fe_emit_binop(code, c, cop);
-            }
-            // **i64 与 u64/usize 复合赋值的溢出检查**（M3-288 第 206 轮，见附 518）。
-            // 窄类型不需要：**写回时的宽度范围检查**已兜住。但 i64 与 u64/usize 的写回
-            // 检查按"64 位填满寄存器"放行 ⇒ 进位/符号溢出会被**静默丢弃**
-            // （实测 `var i: usize = 2^64-1; i += 1;`：参考 panic、我们回绕成 0 —— 错值）。
-            // 结果在 rax：`+ -` 按目标宽度发 `jc`（无符号）或 `jo`（有符号）。
-            // `*` 的 `imul` OF 只对有符号有意义 ⇒ **只有 i64** 发 `jo`；
-            // 宽无符号的 `*=` 仍是已知缺口（附 518 记录在案，不在这里"猜着修"）。
-            if (cop == 43 or cop == 45 or cop == 42) {
-                if (cop == 42) {
-                    if (tsw == 129) {
+                // **i64 与 u64/usize 复合赋值的溢出检查**（M3-288 第 206 轮，见附 518）。
+                // 窄类型不需要：**写回时的宽度范围检查**已兜住。但 i64 与 u64/usize 的写回
+                // 检查按"64 位填满寄存器"放行 ⇒ 进位/符号溢出会被**静默丢弃**
+                // （实测 `var i: usize = 2^64-1; i += 1;`：参考 panic、我们回绕成 0 —— 错值）。
+                // 结果在 rax：`+ -` 按目标宽度发 `jc`（无符号）或 `jo`（有符号）。
+                // `*` 的 `imul` OF 只对有符号有意义 ⇒ **只有 i64** 发 `jo`；
+                // 宽无符号的 `*=` 仍是已知缺口（附 518 记录在案，不在这里"猜着修"）。
+                if (cop == 43 or cop == 45 or cop == 42) {
+                    if (cop == 42) {
+                        if (tsw == 129) {
+                            c = cg_ovf_jno(code, c, ctx, false, err);
+                        }
+                    } else if (tuns) {
+                        c = cg_ovf_jno(code, c, ctx, true, err);
+                    } else if (tsw == 129) {
                         c = cg_ovf_jno(code, c, ctx, false, err);
                     }
-                } else if (tuns) {
-                    c = cg_ovf_jno(code, c, ctx, true, err);
-                } else if (tsw == 129) {
-                    c = cg_ovf_jno(code, c, ctx, false, err);
+                    if (*err) {
+                        return c;
+                    }
                 }
-                if (*err) {
+                // 叶子分支没取临时槽（ctmp 仍是 usize_max()）→ 不能拿它去 `cg_slot_mark`
+                // （那是"抬起槽水位"，越界值会被当成预算用尽而误报 E0901）。
+                if (not cop_rleaf and not cg_slot_mark(ctx, ctmp)) {
+                    *err = true;
                     return c;
                 }
-            }
-            // 叶子分支没取临时槽（ctmp 仍是 usize_max()）→ 不能拿它去 `cg_slot_mark`
-            // （那是"抬起槽水位"，越界值会被当成预算用尽而误报 E0901）。
-            if (not cop_rleaf and not cg_slot_mark(ctx, ctmp)) {
-                *err = true;
-                return c;
             }
         }
         // **堆指针（FE_VK_HPTR）的绑定传播**：`let q = p;`（p 是 `mem.heap_alloc` 的返回值）
