@@ -208,11 +208,9 @@ HEADER = "module main;\nimport std.io;\n"
 def known_reference_defect(pos, op, ty):
     if pos == "opt" and op == "-" and ty == "i64":
         return True
-    # **本后端的已知缺口（M3-288 附 519，挂账不假装通过）**：`u64/usize` 的 `*=` 无法用
-    # `imul` 的 OF 判溢出（OF 是"有符号溢出"）；正确做法需要 `mul` + 判高半，
-    # 而那一版实现会误伤 in-range 格（`2^63-1 × 2` 这类合法乘积），已回退。
-    # 这一格**明确跳过**，并在 `docs/spec-compliance.md` 附 519 记在案。
-    return pos == "compound" and op == "*" and ty == "u64"
+    # （`u64 *=` 的缺口已在第 207 轮修好：改用 `mul` + 判高半，见附 520。
+    #   那一格现在**必须**留在矩阵里跑，不要再跳过。）
+    return False
 
 
 def cases():

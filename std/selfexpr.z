@@ -22744,7 +22744,17 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     }
                 }
             }
-            if (lit8) {
+            if (cop == 42 and tuns) {
+                // 宽无符号 `*=`：`imul` 的 OF 对有符号才有意义 ⇒ 必须 `mul` 取高半。
+                // `F7 /4` = MUL（`/6` 是 DIV！modrm 的 reg 字段：4 → 0xE1，6 → 0xF1。
+                // 第 206 轮我误写成 0xF1，编成 `div rcx` ⇒ 余数非零 ⇒ in-range 格假陷阱）。
+                c = cg_b3(code, c, 0x48, 0xf7, 0xe1); // mul rcx（rdx:rax = rax*rcx）
+                c = cg_b3(code, c, 0x48, 0x85, 0xd2); // test rdx,rdx
+                c = cg_ovf_site(code, c, ctx, 0x85, err); // jnz → 陷阱
+                if (*err) {
+                    return c;
+                }
+            } else if (lit8) {
                 c = cg_b3(code, c, 0x48, 0x87, 0xc8); // xchg rax,rcx（rax=旧值）
                 c = cg_div_const(code, c, dc8, cop == 37, err);
                 if (*err) {
