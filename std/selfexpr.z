@@ -15585,8 +15585,8 @@ fn rx_e_prim(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut u
     }
     ce_skip_ws(src, p);
     if (ce_peek(src, *p) == 91) {
-        if (*(ctx + FE_CTX_ARR + sym) == 0 or *(ctx + FE_CTX_U8SL + sym) != 0 or
-            *(ctx + FE_CTX_VKIND + sym) != usize_max()) {
+        if (*(ctx + FE_CTX_ARR + sym) == 0 or *(ctx + FE_CTX_U8SL + sym) != 0 or *(ctx +
+            FE_CTX_VKIND + sym) != usize_max()) {
             *ok = false;
             return usize_max();
         }
@@ -15602,8 +15602,8 @@ fn rx_e_prim(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut u
             return usize_max();
         }
         * p += 1;
-        return rx_new(st, RXK_AELEM, *(ctx + FE_CTX_ARR + sym), 0,
-            *(ctx + FE_CTX_VBASE + sym), ix, 0);
+        return rx_new(st, RXK_AELEM, *(ctx + FE_CTX_ARR + sym), 0, *(ctx + FE_CTX_VBASE + sym),
+            ix, 0);
     }
     // 只放行"本函数的 i64 单槽标量"：切片/结构体/枚举/数组/可空/堆指针一律出局
     // 宽度类别放行面（M3-289）：i64/isize(129)、i32(65)、u32(64)、u64/usize(128)。
@@ -16091,13 +16091,13 @@ fn rx_try_while(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: *mut u
     let slot_snap = *(ctx + FE_CTX_SLOT);
     let ok = rx_try_while_inner(code, c0, src, posp, cp, ctx, so, sl, ns, err);
     if (not ok) {
-        * (ctx + FE_CTX_SLOT) = slot_snap;
+        *(ctx + FE_CTX_SLOT) = slot_snap;
     }
     return ok;
 }
 
-fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: *mut usize, ctx: *mut usize,
-    so: *mut usize, sl: *mut usize, ns_in: usize, err: *mut bool) -> bool {
+fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: *mut usize, ctx:
+    *mut usize, so: *mut usize, sl: *mut usize, ns_in: usize, err: *mut bool) -> bool {
     // **可变副本**（第 189 轮）：体内声明要往符号表里加一项，所以 `ns` 必须可变。
     // 这里只是把参数改名、再建一个同名可变局部 —— **函数体里原来所有 `ns` 的用法都不用动**。
     // 这个局部**只在本 pass 内有效**：调用方（`fe_primary`）的 `*ns` 不受影响，
@@ -16212,23 +16212,29 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             }
             p = dn_a;
             ce_skip_ws(src, &mut p);
-            if (ce_peek(src, p) != 58) { // ':'
-                return false;
+            // **类型标注可选**（M3-288 第 194 轮）：`let j = i % 64;` 这种省略类型的写法
+            // 以前直接 `return false` ⇒ 整个循环失去提升（实测提升寄存器 0 次，而写了
+            // `: usize` 的是 13 次）。没有标注时用 pass 自己的宽度推断 `rx_node_class`
+            // 反推类型码：**推不出来（RXW_NONE）就放弃**，不猜。
+            var dtc: usize = 0;
+            if (ce_peek(src, p) == 58) {
+                // ':'
+                p += 1;
+                ce_skip_ws(src, &mut p);
+                let dt_o = p;
+                let dt_a = sx_scan_ident(src, p);
+                if (dt_a == dt_o) {
+                    return false;
+                }
+                p = dt_a;
+                dtc = fe_ty_code(src, dt_o, dt_a - dt_o);
+                if (dtc != 129 and dtc != 128 and dtc != 65 and dtc != 64) {
+                    return false; // 只接受可提升的整数标量
+                }
             }
-            p += 1;
             ce_skip_ws(src, &mut p);
-            let dt_o = p;
-            let dt_a = sx_scan_ident(src, p);
-            if (dt_a == dt_o) {
-                return false;
-            }
-            p = dt_a;
-            let dtc = fe_ty_code(src, dt_o, dt_a - dt_o);
-            if (dtc != 129 and dtc != 128 and dtc != 65 and dtc != 64) {
-                return false; // 只接受可提升的整数标量
-            }
-            ce_skip_ws(src, &mut p);
-            if (ce_peek(src, p) != 61) { // '='
+            if (ce_peek(src, p) != 61) {
+                // '='
                 return false;
             }
             p += 1;
@@ -16237,8 +16243,24 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             if (not ok or de == usize_max()) {
                 return false;
             }
+            if (dtc == 0) {
+                // 由表达式宽度类别反推类型码；RXW_NONE（混宽/推不出）⇒ 放弃
+                let wc9 = rx_node_class(st, de, ctx);
+                if (wc9 == RXW_I64) {
+                    dtc = 129;
+                } else if (wc9 == RXW_I32) {
+                    dtc = 65;
+                } else if (wc9 == RXW_U32) {
+                    dtc = 64;
+                } else if (wc9 == RXW_U64) {
+                    dtc = 128;
+                } else {
+                    return false;
+                }
+            }
             ce_skip_ws(src, &mut p);
-            if (ce_peek(src, p) != 59) { // ';'
+            if (ce_peek(src, p) != 59) {
+                // ';'
                 return false;
             }
             p += 1;
@@ -16250,7 +16272,7 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             if (dslot == usize_max()) {
                 return false;
             }
-            *(so + ns) = dn_o;
+            * (so + ns) = dn_o;
             * (sl + ns) = dn_a - dn_o;
             * (ctx + FE_CTX_VKIND + ns) = usize_max();
             * (ctx + FE_CTX_VBASE + ns) = dslot;
@@ -25407,8 +25429,8 @@ fn fe_try_inline_vars(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize
         if (s0 == usize_max()) {
             return false;
         }
-        if (*(ctx + FE_CTX_VKIND + s0) != usize_max() or *(ctx + FE_CTX_ARR + s0) != 0 or
-            *(ctx + FE_CTX_ELEM + s0) != 0) {
+        if (*(ctx + FE_CTX_VKIND + s0) != usize_max() or *(ctx + FE_CTX_ARR + s0) != 0 or *(ctx
+            + FE_CTX_ELEM + s0) != 0) {
             return false;
         }
         let w0 = *(ctx + FE_CTX_SW + s0);
@@ -25543,7 +25565,7 @@ fn fe_try_inline_vars(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize
             * (ctx + FE_CTX_U8SL + *ns) = 0;
             * (ctx + FE_CTX_ELEM + *ns) = 0;
             * (ctx + FE_CTX_SW + *ns) = vsw[kk];
-            *ns = *ns + 1;
+            * ns = *ns + 1;
             kk += 1;
         }
     }
@@ -25553,10 +25575,10 @@ fn fe_try_inline_vars(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize
         return false;
     }
     var pb = e0;
-    c = fe_expr(code, c, src, &mut pb, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto, ctl, nc,
-        ctx);
+    c = fe_expr(code, c, src, &mut pb, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
+        ctl, nc, ctx);
     let ok2 = not *err;
-    *ns = ns_snap;
+    * ns = ns_snap;
     * (ctx + FE_CTX_SLOT) = slot_snap;
     if (not ok2) {
         *err = err_snap;
@@ -26624,8 +26646,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // `mrecv == usize_max()` ⇒ 没走方法接收者 ⇒ `c == c0`、`nargs == 0`、`*pos` 停在 `(` 前。
             if (mrecv == usize_max() and nargs == 0 and c == c0) {
                 var iv0: usize = 0;
-                if (fe_try_inline_vars(code, c0, src, cno, cnl, pos, err, so, sl, ns, f_off, f_len,
-                    f_start, f_np, nf, cs, cto, ctl, nc, ctx, &mut iv0)) {
+                if (fe_try_inline_vars(code, c0, src, cno, cnl, pos, err, so, sl, ns, f_off,
+                    f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx, &mut iv0)) {
                     return iv0;
                 }
             }
