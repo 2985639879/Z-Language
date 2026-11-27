@@ -16042,8 +16042,27 @@ fn rx_hoist_inv(st: *mut usize, node: usize, ctx: *mut usize) -> void {
 /// 槽水位 / ctx 全没动），调用方必须原样走原来的通用 `while` 路径。
 /// 发射期若有预算类失败（理论上不会发生，见下面的预算预判），置 `*err` 并仍返回 true，
 /// 调用方据此中止（与其它发射器的约定一致）。
+/// 包装层（M3-288 第 189 轮）：本 pass 现在会在**解析段**为"体内声明的变量"登记符号并分配帧槽。
+/// 任何一条失败路径返回 false 时，这些帧槽都必须**回滚**（否则每个没提升的循环都漏一格，
+/// 大文件里会累积到 `FE_MAX_SLOTS` 上限）。这里在唯一出口统一处理，避免去改那 20 多个
+/// `return false`。成功时槽照常保留（emit 段本来也会用）。
 fn rx_try_while(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: *mut usize, ctx: *mut usize,
     so: *mut usize, sl: *mut usize, ns: usize, err: *mut bool) -> bool {
+    let slot_snap = *(ctx + FE_CTX_SLOT);
+    let ok = rx_try_while_inner(code, c0, src, posp, cp, ctx, so, sl, ns, err);
+    if (not ok) {
+        * (ctx + FE_CTX_SLOT) = slot_snap;
+    }
+    return ok;
+}
+
+fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: *mut usize, ctx: *mut usize,
+    so: *mut usize, sl: *mut usize, ns_in: usize, err: *mut bool) -> bool {
+    // **可变副本**（第 189 轮）：体内声明要往符号表里加一项，所以 `ns` 必须可变。
+    // 这里只是把参数改名、再建一个同名可变局部 —— **函数体里原来所有 `ns` 的用法都不用动**。
+    // 这个局部**只在本 pass 内有效**：调用方（`fe_primary`）的 `*ns` 不受影响，
+    // 而循环体已经由本 pass 自己发码完毕，出去之后没人再需要这个符号。
+    var ns: usize = ns_in;
     var p = *posp;
     p += 5; // 吃掉 `while`
     ce_skip_ws(src, &mut p);
@@ -16136,6 +16155,80 @@ fn rx_try_while(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: *mut u
         }
         if (nst >= RX_MAX_STMTS) {
             return false;
+        }
+        // **体内声明 `var j: T = <expr>;`**（M3-288 第 189 轮）：以前这里必然 `return false`
+        // ⇒ 整个循环放弃提升（实测同一计算只因多一个 `var` 就慢 **2.4×**）。现在把 `j` 当作
+        // 一个**额外的提升变量**：登记符号（指向新槽）、解析初始化表达式、记成一条普通赋值。
+        // 变量在 pass 里完全驻留寄存器，那个槽只在进出循环时被 spill/填充。
+        // 护栏：类型必须是可提升的标量；初始化表达式由 `rx_e_add` 解析，含调用/取地址等
+        // 不支持的形态时它会令 `ok == false` ⇒ 照旧整个放弃（不会错值）。
+        if (kw_at(src, p, "var") or kw_at(src, p, "let")) {
+            p += 3;
+            ce_skip_ws(src, &mut p);
+            let dn_o = p;
+            let dn_a = sx_scan_ident(src, p);
+            if (dn_a == dn_o) {
+                return false;
+            }
+            p = dn_a;
+            ce_skip_ws(src, &mut p);
+            if (ce_peek(src, p) != 58) { // ':'
+                return false;
+            }
+            p += 1;
+            ce_skip_ws(src, &mut p);
+            let dt_o = p;
+            let dt_a = sx_scan_ident(src, p);
+            if (dt_a == dt_o) {
+                return false;
+            }
+            p = dt_a;
+            let dtc = fe_ty_code(src, dt_o, dt_a - dt_o);
+            if (dtc != 129 and dtc != 128 and dtc != 65 and dtc != 64) {
+                return false; // 只接受可提升的整数标量
+            }
+            ce_skip_ws(src, &mut p);
+            if (ce_peek(src, p) != 61) { // '='
+                return false;
+            }
+            p += 1;
+            ce_skip_ws(src, &mut p);
+            let de = rx_e_add(st, src, &mut p, so, sl, ns, ctx, &mut ok);
+            if (not ok or de == usize_max()) {
+                return false;
+            }
+            ce_skip_ws(src, &mut p);
+            if (ce_peek(src, p) != 59) { // ';'
+                return false;
+            }
+            p += 1;
+            // 登记符号（指向新帧槽；pass 失败时由包装层回滚槽水位）
+            if (fe_sym_full(ns)) {
+                return false;
+            }
+            let dslot = cg_slot_take(ctx, 1);
+            if (dslot == usize_max()) {
+                return false;
+            }
+            *(so + ns) = dn_o;
+            * (sl + ns) = dn_a - dn_o;
+            * (ctx + FE_CTX_VKIND + ns) = usize_max();
+            * (ctx + FE_CTX_VBASE + ns) = dslot;
+            * (ctx + FE_CTX_ARR + ns) = 0;
+            * (ctx + FE_CTX_U8SL + ns) = 0;
+            * (ctx + FE_CTX_ELEM + ns) = 0;
+            * (ctx + FE_CTX_SW + ns) = dtc;
+            let dnsym = ns;
+            ns += 1;
+            let dvi = rx_promote(st, dnsym, src, dn_o, dn_a - dn_o, ctx, so, sl, ns);
+            if (dvi == usize_max()) {
+                return false;
+            }
+            rx_wr(st, RX_ST + nst, dvi);
+            rx_wr(st, RX_SO + nst, 0);
+            rx_wr(st, RX_SE + nst, de);
+            nst += 1;
+            continue;
         }
         // 目标：标识符，且必须是可提升的 i64 标量
         let o = p;
