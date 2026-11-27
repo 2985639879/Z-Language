@@ -14445,23 +14445,23 @@ fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
 /// 既包括被循环体写过的"提升变量"，也包括条件里那个只读的"循环不变量"。
 const RX_MAX_VARS: usize = 5;
 /// 单个循环里最多解析的表达式节点数 / 语句条数（超出即放弃优化）。
-const RX_MAX_NODES: usize = 30;
+const RX_MAX_NODES: usize = 42;
 const RX_MAX_STMTS: usize = 16;
 
 // IR 表的布局：全部放在 rx_try_while 里那块 `ce_zero_usize()`（256 格）中。
 // 节点表是 6 张平行的 24 格数组；语句表 3 张 16 格数组；其余是几个标量。
 const RX_K: usize = 0; // 节点类型（RXK_*）
-const RX_A: usize = 30; // 节点附加：变量节点 = 符号下标，二元节点 = 运算符字节
-const RX_L: usize = 60; // 左子树
-const RX_R: usize = 90; // 右子树
-const RX_V: usize = 120; // 字面量值（i64 按位存进 usize：同宽转换，零指令）
-const RX_W: usize = 150; // 变量节点的帧槽号
-const RX_ST: usize = 180; // 语句的目标变量下标
-const RX_SO: usize = 196; // 语句的运算符（0 = `=`，否则是 `+ - * / %` 的字节）
-const RX_SE: usize = 212; // 语句的右值表达式节点
-const RX_VS: usize = 228; // 常驻变量的帧槽号（[0, RX_VC) 是提升变量，其余是循环不变量）
-const RX_VR: usize = 233; // 提升变量的寄存器号
-const RX_VM: usize = 238; // 提升变量的符号下标
+const RX_A: usize = 42; // 节点附加：变量节点 = 符号下标，二元节点 = 运算符字节
+const RX_LR: usize = 168; // [11] 打包的左/右子树索引（每节点 1 字节，0 = 无） // 左子树
+const RX_R_GONE: usize = 0; // 右子树
+const RX_V: usize = 84; // 字面量值（i64 按位存进 usize：同宽转换，零指令）
+const RX_W: usize = 126; // 变量节点的帧槽号
+const RX_ST: usize = 179; // 语句的目标变量下标
+const RX_SO: usize = 195; // 语句的运算符（0 = `=`，否则是 `+ - * / %` 的字节）
+const RX_SE: usize = 211; // 语句的右值表达式节点
+const RX_VS: usize = 227; // 常驻变量的帧槽号（[0, RX_VC) 是提升变量，其余是循环不变量）
+const RX_VR: usize = 232; // 提升变量的寄存器号
+const RX_VM: usize = 237; // 提升变量的符号下标
 const RX_N: usize = 243; // 已用节点数
 const RX_SN: usize = 244; // 已用语句数
 const RX_VC: usize = 245; // 提升变量个数（**被循环体写过**的那些）
@@ -14520,6 +14520,50 @@ fn rx_wr(st: *mut usize, off: usize, v: usize) -> void {
     *(st + off) = v;
 }
 
+/// **L/R 子树索引的打包读写**（M3-288 第 200 轮）：节点索引 < 42，每节点只需 1 字节
+/// （0 = 无，1..42 = 索引+1）。原来 L、R 各占一个 30 格的 usize 数组（共 60 格 ≈ 480 字节），
+/// 打包成字节后只要 11 格，腾出的空间把 `RX_MAX_NODES` 从 30 提到 **42**（≈14 条语句），
+/// 而状态 arena **仍然是 `[256]usize`** ⇒ 那个函数的帧槽占用不变 ⇒ 自举不受影响。
+fn rx_lr_get(st: *mut usize, which: usize, n: usize) -> usize {
+    let byteo = which * RX_MAX_NODES + n;
+    let cell = rx_rd(st, RX_LR + byteo / 8);
+    let sh = (byteo % 8) * 8;
+    let b = (cell >> sh) & 0xff;
+    if (b == 0) {
+        return usize_max();
+    }
+    return b - 1;
+}
+
+fn rx_lr_set(st: *mut usize, which: usize, n: usize, v: usize) -> void {
+    let byteo = which * RX_MAX_NODES + n;
+    let idx = RX_LR + byteo / 8;
+    let sh = (byteo % 8) * 8;
+    let cell = rx_rd(st, idx);
+    let nb: usize = if (v == usize_max()) {
+        0
+    } else {
+        v + 1
+    };
+    rx_wr(st, idx, (cell & (((255 as usize) << sh) ^ usize_max())) |(nb << sh));
+}
+
+fn rx_lget(st: *mut usize, n: usize) -> usize {
+    return rx_lr_get(st, 0, n);
+}
+
+fn rx_lset(st: *mut usize, n: usize, v: usize) -> void {
+    rx_lr_set(st, 0, n, v);
+}
+
+fn rx_rget(st: *mut usize, n: usize) -> usize {
+    return rx_lr_get(st, 1, n);
+}
+
+fn rx_rset(st: *mut usize, n: usize, v: usize) -> void {
+    rx_lr_set(st, 1, n, v);
+}
+
 /// 第 i 个提升变量放哪个 callee-saved 寄存器（x86 寄存器号）。
 fn rx_regnum(i: usize) -> usize {
     if (i == 0) {
@@ -14541,7 +14585,7 @@ fn rx_regnum(i: usize) -> usize {
 fn rx_rex(reg: usize, extbit: usize) -> u8 {
     var v: usize = 0x48;
     if (reg >= 8) {
-        v = v | extbit;
+        v = v| extbit;
     }
     return v as u8;
 }
@@ -15256,8 +15300,8 @@ fn rx_new(st: *mut usize, kind: usize, aux: usize, lit: i64, w: usize, l: usize,
     rx_wr(st, RX_A + n, aux);
     rx_wr(st, RX_V + n, lit as usize);
     rx_wr(st, RX_W + n, w);
-    rx_wr(st, RX_L + n, l);
-    rx_wr(st, RX_R + n, r);
+    rx_lset(st, n, l);
+    rx_rset(st, n, r);
     rx_wr(st, RX_N, n + 1);
     return n;
 }
@@ -15627,7 +15671,7 @@ fn rx_e_prim(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut u
 fn rx_expr(code: *mut u8, c0: usize, st: *mut usize, n: usize, ctx: *mut usize, err: *mut bool) -> usize {
     let k = rx_rd(st, RX_K + n);
     if (k == RXK_AELEM) {
-        var ca = rx_expr(code, c0, st, rx_rd(st, RX_L + n), ctx, err);
+        var ca = rx_expr(code, c0, st, rx_lget(st, n), ctx, err);
         if (*err) {
             return ca;
         }
@@ -15654,7 +15698,7 @@ fn rx_expr(code: *mut u8, c0: usize, st: *mut usize, n: usize, ctx: *mut usize, 
         return cg_ld_q(code, c0, rx_rd(st, RX_W + n));
     }
     if (k == RXK_NEG) {
-        var c = rx_expr(code, c0, st, rx_rd(st, RX_L + n), ctx, err);
+        var c = rx_expr(code, c0, st, rx_lget(st, n), ctx, err);
         if (*err) {
             return c;
         }
@@ -15673,8 +15717,8 @@ fn rx_expr(code: *mut u8, c0: usize, st: *mut usize, n: usize, ctx: *mut usize, 
 ///   * 其余（i64 / 判不出类别）：`imul`/`add`/`sub` + `jo`（有符号 OF）。
 fn rx_bin(code: *mut u8, c0: usize, st: *mut usize, n: usize, ctx: *mut usize, err: *mut bool) -> usize {
     let op = rx_rd(st, RX_A + n);
-    let ln = rx_rd(st, RX_L + n);
-    let rn = rx_rd(st, RX_R + n);
+    let ln = rx_lget(st, n);
+    let rn = rx_rget(st, n);
     let cls = rx_node_class(st, n, ctx); // 本节点的运算宽度类别（字面量对端已按 peer 规则折进来）
     var c = c0;
     if (op == 47 or op == 37) {
@@ -15931,8 +15975,8 @@ fn rx_stmt(code: *mut u8, c0: usize, st: *mut usize, k: usize, ctx: *mut usize, 
     if (op == 0 and rx_rd(st, RX_K + e) == RXK_BIN) {
         let bop = rx_rd(st, RX_A + e);
         if (bop == 43 or bop == 45 or bop == 42) {
-            let bl = rx_rd(st, RX_L + e);
-            let br = rx_rd(st, RX_R + e);
+            let bl = rx_lget(st, e);
+            let br = rx_rget(st, e);
             let tsym = rx_rd(st, RX_VM + vi);
             var hit: usize = usize_max();
             if (rx_rd(st, RX_K + bl) == RXK_VAR and rx_rd(st, RX_A + bl) == tsym) {
