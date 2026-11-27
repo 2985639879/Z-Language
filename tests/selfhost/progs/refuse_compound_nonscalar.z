@@ -1,0 +1,25 @@
+// **具名拒绝回归用例**（M3-288 第 209 轮）：`NAME.字段 += …` / `NAME[下标] += …`
+// 目前不支持。它们曾经让后端**静默中止**（只剩兜底诊断，差分套件记为
+// refused-unnamed 的缺陷类）；现在是点名拒绝 `error[E0901]`。
+// 这个文件存在的意义：差分套件的 `refused-unnamed 0` 判据从此**真的覆盖**这一格。
+module main;
+
+import std.io;
+
+struct Pair {
+    lo: u64
+    hi: u64
+}
+
+fn main() -> i32 {
+    var p: Pair = Pair { lo: 1, hi: 2 };
+    p.lo += 1;
+    var a: [4]u64;
+    a[0] = 7;
+    a[0] += 1;
+    io.print_uint(p.lo);
+    io.newline();
+    io.print_uint(a[0]);
+    io.newline();
+    return 0;
+}
