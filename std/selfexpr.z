@@ -25218,6 +25218,222 @@ fn fe_unsafe_shape(src: str, bo: usize) -> usize {
 /// 形参在展开体里被登记成**指向调用方实参槽**的局部符号（`abase + k`），所以 `fe_expr`
 /// 读到它们就是这次实参的值 —— 不需要任何文本替换或重命名。失败的路径把符号表、槽水位与
 /// `*err` 全部回滚，因此"内联不成"与"没尝试内联"对调用方完全等价。
+/// **实参全是简单变量时的零拷贝内联**（M3-288 第 188 轮）：`f(t, i)` 里如果实参都是可提升的
+/// 标量局部变量，就把形参**直接绑定到调用方的变量槽**，于是「存实参槽 ×2 + 读回 ×2」
+/// 四次帧访问全部省掉。实测 `add2(t,i)` 调用循环 3.45× 的主要开销就是这四次往返。
+///
+/// 与 `fe_try_inline` 的关系：那个走"实参已存槽、形参绑到实参槽"的通用路径（能吃任意表达式
+/// 实参）；这个更窄但更便宜，**先试它**。失败时一行代码都不写、且把符号表/槽水位/`*err`
+/// 全部回滚 ⇒ "内联不成" ≡ "没尝试"。
+///
+/// 准入（任何一条不满足就返回 false）：实参是 1–2 个纯标识符、都能解析成非数组/非结构体/
+/// 非 str 的 **i64 或 i32** 标量（`u64/usize` 排除：会引出符号/无符号比较的宽度问题）；
+/// 被调方**已登记**、形参格数相符、每个形参声明为 `i64`；函数体恰好是 `return <expr>;` 紧跟 `}`。
+fn fe_try_inline_vars(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize, pos: *mut usize,
+    err: *mut bool, so: *mut usize, sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize,
+    f_start: *mut usize, f_np: *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize,
+    nc: *mut usize, ctx: *mut usize, out_c: *mut usize) -> bool {
+    // **注意**：调用方（`fe_primary`）在进入实参循环**之前**已经消费了 `(`，
+    // 所以这里 `*pos` 停在第一个实参之前 —— 不要再找 `(`（第 188 轮实测：找 `(` 必然失败，
+    // 缓存值 `inline_vars: no '(' at` 就是这么来的）。
+    var p = *pos;
+    var ao: [2]usize;
+    var al: [2]usize;
+    var na: usize = 0;
+    while (na < 2) {
+        ce_skip_ws(src, &mut p);
+        let o = p;
+        let e = sx_scan_ident(src, p);
+        if (e <= o) {
+            return false;
+        }
+        ao[na] = o;
+        al[na] = e - o;
+        na += 1;
+        p = e;
+        ce_skip_ws(src, &mut p);
+        if (p < @len(src) and src[p] == 44) {
+            p += 1;
+        } else {
+            break;
+        }
+    }
+    if (na == 0) {
+        return false;
+    }
+    ce_skip_ws(src, &mut p);
+    if (p >= @len(src) or src[p] != 41) {
+        return false;
+    }
+    let pend = p + 1;
+    var vsym: [2]usize;
+    var vsw: [2]usize;
+    var k0: usize = 0;
+    while (k0 < na) {
+        let s0 = fe_sym_find(so, sl, *ns, src, ao[k0], al[k0]);
+        if (s0 == usize_max()) {
+            return false;
+        }
+        if (*(ctx + FE_CTX_VKIND + s0) != usize_max() or *(ctx + FE_CTX_ARR + s0) != 0 or
+            *(ctx + FE_CTX_ELEM + s0) != 0) {
+            return false;
+        }
+        let w0 = *(ctx + FE_CTX_SW + s0);
+        if (w0 != 129 and w0 != 65) {
+            return false;
+        }
+        vsym[k0] = s0;
+        vsw[k0] = w0;
+        k0 += 1;
+    }
+    var itgt: usize = usize_max();
+    var ifi: usize = 0;
+    while (ifi < nf) {
+        if (*(f_len + ifi) == cnl and str_eq_at(src, *(f_off + ifi), cno, cnl)) {
+            itgt = ifi;
+            break;
+        }
+        ifi += 1;
+    }
+    if (itgt == usize_max() or *(f_np + itgt) != na) {
+        return false;
+    }
+    var b0 = *(f_off + itgt) + *(f_len + itgt);
+    var g0: usize = 0;
+    while (b0 < @len(src) and src[b0] != 123 and g0 < 4000) {
+        b0 += 1;
+        g0 += 1;
+    }
+    if (b0 >= @len(src) or src[b0] != 123) {
+        return false;
+    }
+    var pno: [2]usize;
+    var pnl: [2]usize;
+    var got: usize = 0;
+    var q = *(f_off + itgt) + *(f_len + itgt);
+    var sep: bool = false;
+    while (q < b0 and got < 2) {
+        let chq = src[q];
+        if (chq == 40 or chq == 44) {
+            sep = true;
+            q += 1;
+        } else if (chq == 32 or chq == 9 or chq == 10 or chq == 13) {
+            q += 1;
+        } else if (sep) {
+            let ne = sx_scan_ident(src, q);
+            if (ne > q) {
+                pno[got] = q;
+                pnl[got] = ne - q;
+                got += 1;
+                q = ne;
+                sep = false;
+            } else {
+                sep = false;
+                q += 1;
+            }
+        } else {
+            q += 1;
+        }
+    }
+    if (got != na) {
+        return false;
+    }
+    var kw3: usize = 0;
+    while (kw3 < na) {
+        var tq = pno[kw3] + pnl[kw3];
+        var g1: usize = 0;
+        while (tq < b0 and src[tq] != 58 and g1 < 64) {
+            tq += 1;
+            g1 += 1;
+        }
+        if (tq >= b0 or src[tq] != 58) {
+            return false;
+        }
+        tq += 1;
+        ce_skip_ws(src, &mut tq);
+        let te = sx_scan_ident(src, tq);
+        if (te <= tq or fe_ty_code(src, tq, te - tq) != 129) {
+            return false;
+        }
+        kw3 += 1;
+    }
+    var r0 = b0 + 1;
+    ce_skip_ws(src, &mut r0);
+    if (not kw_at(src, r0, "return")) {
+        return false;
+    }
+    let e0 = r0 + 6;
+    var e1 = e0;
+    var depth: usize = 0;
+    var semi: bool = false;
+    while (e1 < @len(src)) {
+        let ch2 = src[e1];
+        if (ch2 == 40 or ch2 == 91) {
+            depth += 1;
+        } else if (ch2 == 41 or ch2 == 93) {
+            if (depth == 0) {
+                return false;
+            }
+            depth -= 1;
+        } else if (ch2 == 59 and depth == 0) {
+            semi = true;
+            break;
+        } else if (depth == 0 and (ch2 == 123 or ch2 == 125)) {
+            return false;
+        }
+        e1 += 1;
+    }
+    if (not semi) {
+        return false;
+    }
+    var e2 = e1 + 1;
+    ce_skip_ws(src, &mut e2);
+    if (e2 >= @len(src) or src[e2] != 125) {
+        return false;
+    }
+    let ns_snap = *ns;
+    let slot_snap = *(ctx + FE_CTX_SLOT);
+    let err_snap = *err;
+    var c = c0;
+    var kk: usize = 0;
+    var full: bool = false;
+    while (kk < na) {
+        if (fe_sym_full(*ns)) {
+            full = true;
+            kk = na;
+        } else {
+            *(so + *ns) = pno[kk];
+            * (sl + *ns) = pnl[kk];
+            * (ctx + FE_CTX_VKIND + *ns) = usize_max();
+            * (ctx + FE_CTX_VBASE + *ns) = *(ctx + FE_CTX_VBASE + vsym[kk]);
+            * (ctx + FE_CTX_ARR + *ns) = 0;
+            * (ctx + FE_CTX_U8SL + *ns) = 0;
+            * (ctx + FE_CTX_ELEM + *ns) = 0;
+            * (ctx + FE_CTX_SW + *ns) = vsw[kk];
+            *ns = *ns + 1;
+            kk += 1;
+        }
+    }
+    if (full) {
+        *ns = ns_snap;
+        * (ctx + FE_CTX_SLOT) = slot_snap;
+        return false;
+    }
+    var pb = e0;
+    c = fe_expr(code, c, src, &mut pb, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto, ctl, nc,
+        ctx);
+    let ok2 = not *err;
+    *ns = ns_snap;
+    * (ctx + FE_CTX_SLOT) = slot_snap;
+    if (not ok2) {
+        *err = err_snap;
+        return false;
+    }
+    * pos = pend;
+    * out_c = c;
+    return true;
+}
+
 fn fe_try_inline(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize, nargs: usize, abase
     : usize, argdirect: usize, err: *mut bool, so: *mut usize, sl: *mut usize, ns: *mut usize, f_off
     : *mut usize, f_len: *mut usize, f_start: *mut usize, f_np: *mut usize, nf: usize, cs: *mut usize,
@@ -26269,6 +26485,16 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 c = cg_st_rax(code, c, abase); // 接收者地址 → 实参槽 0
                 nargs = 1;
                 nparg = 1; // 第 1 个形参是 `self`：用户实参从形参序号 1 开始
+            }
+            // **零拷贝内联**（M3-288 第 188 轮）：必须在**实参循环之前**试，否则实参已经
+            // 存进实参槽，那四次帧访问就省不掉了。此处的状态由上面 `mrecv` 块保证：
+            // `mrecv == usize_max()` ⇒ 没走方法接收者 ⇒ `c == c0`、`nargs == 0`、`*pos` 停在 `(` 前。
+            if (mrecv == usize_max() and nargs == 0 and c == c0) {
+                var iv0: usize = 0;
+                if (fe_try_inline_vars(code, c0, src, cno, cnl, pos, err, so, sl, ns, f_off, f_len,
+                    f_start, f_np, nf, cs, cto, ctl, nc, ctx, &mut iv0)) {
+                    return iv0;
+                }
             }
             while (not *err) {
                 ce_skip_ws(src, pos);
