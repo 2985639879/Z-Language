@@ -23376,6 +23376,50 @@ fn fe_cmp(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             left += 1;
         }
         let rstart = *pos; // 右操作数起点
+        // **立即数比较**（M3-288 第 202 轮）：右操作数是"纯十进制小字面量"时，不必把它
+        // 求值进 rax 再 `cmp rcx,rax`（2 条），直接 `cmp rcx,imm32`（1 条）。
+        // `n < 2`、`i < 20000000` 这类形态在**每个非提升循环的条件里**都出现，实测省 1 条/次。
+        // 约束：imm32 会被符号扩展，所以只接受 `0 <= v <= 0x7fffffff`（负数字面量走原路）；
+        // 无符号性只看**左**操作数（一个 < 2^31 的正字面量永远不是宽值）。
+        var litv: usize = 0;
+        let litend = fe_div_lit(src, rstart, &mut litv);
+        if (litend > 0 and litv <= 2147483647) {
+            var lw = false;
+            if (fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend)) {
+                lw = true;
+            }
+            if (lw) {
+                if (setcc == 0x9c) {
+                    setcc = 0x92;
+                } else if (setcc == 0x9e) {
+                    setcc = 0x96;
+                } else if (setcc == 0x9f) {
+                    setcc = 0x97;
+                } else if (setcc == 0x9d) {
+                    setcc = 0x93;
+                }
+            }
+            if (not cmp_rleaf) {
+                *(code + left) = 0x59; // pop rcx（左）
+                left += 1;
+            }
+            let cmp_off2 = left;
+            *(code + left) = 0x48; // cmp rcx, imm32
+            * (code + (left + 1)) = 0x81;
+            * (code + (left + 2)) = 0xf9;
+            put32le(code, left + 3, litv as u32);
+            left += 7;
+            * (code + left) = 0x0f; // setcc al
+            * (code + (left + 1)) = setcc;
+            * (code + (left + 2)) = 0xc0;
+            left += 3;
+            left = cg_b3(code, left, 0x0f, 0xb6, 0xc0); // movzx eax,al
+            * (ctx + FE_CTX_JCMP_OFF) = cmp_off2;
+            * (ctx + FE_CTX_JCMP_CC) = setcc as usize;
+            * pos = litend;
+            lstart = rstart;
+            return left;
+        }
         let right = fe_bor(code, left, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
             nf, cs, cto, ctl, nc, ctx);
         if (*err) {
