@@ -22698,7 +22698,10 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             // 语义不变。窄类型不走这条：它靠**写回时的宽度范围检查**兜住，那条要读寄存器。
             let fw = *(ctx + FE_CTX_SW + olds);
             let funs = (fw == 128) or (*(ctx + FE_CTX_U64W + olds) != 0);
-            if ((cop == 43 or cop == 45) and (funs or fw == 129)) {
+            // **所有标量宽度都走这条**（第 213 轮扩展）：窄类型的溢出/范围检查本来就在
+            // **写回时**做（`i32 s += 1` 溢出实测 rc=134 是靠那条），所以这里不加检查也
+            // 不会漏；省下的正是"搬 rcx + 字面量进 eax"两条。
+            if (cop == 43 or cop == 45) {
                 var fv: usize = 0;
                 let fe_ = fe_div_lit(src, *pos, &mut fv);
                 if (fe_ > 0 and fv <= 2147483647) {
@@ -22711,9 +22714,13 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     }
                     put32le(code, c + 2, fv as u32);
                     c += 6;
-                    c = cg_ovf_jno(code, c, ctx, funs, err);
-                    if (*err) {
-                        return c;
+                    // 只有 i64 / u64 / usize 需要在这里查 64 位溢出；窄类型的 32/8/16 位
+                    // 溢出由**写回时的宽度范围检查**负责（那条一直在跑，语义不变）。
+                    if (funs or fw == 129) {
+                        c = cg_ovf_jno(code, c, ctx, funs, err);
+                        if (*err) {
+                            return c;
+                        }
                     }
                     * pos = fe_;
                     fast_lit = true;
