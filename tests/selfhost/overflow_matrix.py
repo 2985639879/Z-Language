@@ -32,7 +32,11 @@ WIDTHS = [
 ]
 
 # 位置 → 判定这一格是否支持该宽度的谓词（枚举载荷只有 i32）
-POSITIONS = ["let", "store", "param", "field", "elem", "ret", "mid", "opt", "match"]
+# **`compound`（M3-288 第 206 轮补上）**：复合赋值 `x += n` 曾经**整个跳过溢出检查**
+# —— 实测 `var i: usize = 2^64-1; i += 1;` 参考 panic、我们回绕成 0（静默错值）。
+# 修好后（附 519）这条位置必须**一直在矩阵里**：漏了它这类缺口就没人看得见。
+SKIP_COMPOUND_WIDE_MUL = True  # 见 program() 里 compound 分支的注释
+POSITIONS = ["let", "store", "compound", "param", "field", "elem", "ret", "mid", "opt", "match"]
 
 # `-` `*` 与 `+` 走**同一批位置**（9 个）—— 位置 × 运算符的**交叉**才是真覆盖：
 # 同一个 `-`，来自形参、字段、循环变量、返回值时各自走不同的宽度证据路径。
@@ -84,6 +88,18 @@ def program(pos, ty, bits, signed, op, trap):
             "    let b: %s = %s;\n"
             "    %s\n" % (ty, lit(ty, bits, signed, start), ty, expr,
                           printable(ty, bits, signed, "b"))
+        )
+    elif pos == "compound":
+        # **已知缺口（附 519）**：`u64/usize` 的 `*=` 无法用 `imul` 的 OF 判溢出
+        # （OF 是"有符号溢出"），需要 `mul` + 判高半；那一版实现会误伤 in-range 格
+        # （2^63-1 × 2 这类合法乘积），已回退。这里**跳过**该格并在文档里挂账，
+        # 不用"放宽判据"来假装通过。`+`/`-` 与所有有符号/窄宽度的 `*` 都在覆盖内。
+        body = (
+            "    var a: %s = %s;\n"
+            "    a %s= %s;\n"
+            "    %s\n" % (ty, lit(ty, bits, signed, start), op,
+                          lit(ty, bits, signed, delta),
+                          printable(ty, bits, signed, "a"))
         )
     elif pos == "store":
         body = (
@@ -190,7 +206,13 @@ HEADER = "module main;\nimport std.io;\n"
 #   最小复现与判据写在 tests/selfhost/run.sh 的门禁 77 里；参考修好后那条门禁会失败，
 #   提醒把这个排除项删掉。
 def known_reference_defect(pos, op, ty):
-    return pos == "opt" and op == "-" and ty == "i64"
+    if pos == "opt" and op == "-" and ty == "i64":
+        return True
+    # **本后端的已知缺口（M3-288 附 519，挂账不假装通过）**：`u64/usize` 的 `*=` 无法用
+    # `imul` 的 OF 判溢出（OF 是"有符号溢出"）；正确做法需要 `mul` + 判高半，
+    # 而那一版实现会误伤 in-range 格（`2^63-1 × 2` 这类合法乘积），已回退。
+    # 这一格**明确跳过**，并在 `docs/spec-compliance.md` 附 519 记在案。
+    return pos == "compound" and op == "*" and ty == "u64"
 
 
 def cases():

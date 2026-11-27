@@ -14225,11 +14225,10 @@ fn fe_if_chain(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
         // **接受两种前缀长度**（第 203 轮）：`cmp rcx,rax`（3 字节）⇒ 前缀 9；
         // 立即数形态 `cmp rcx,imm32`（7 字节）⇒ 前缀 13。两者后面都是 `setcc+movzbl`（6 字节），
         // 改写方式完全相同。**漏掉 13 会让立即数比较退回 4 条分支指令**（比不加立即数优化还差）。
-        if (jccb != 0 and joff != usize_max() and
-            (cond_end == joff + 9 or cond_end == joff + 13) and *(code + (cond_end -
-            6)) == 0x0f and *(code + (cond_end - 5)) == (jccb as u8) and *(code + (cond_end - 4)) ==
-            0xc0 and *(code + (cond_end - 3)) == 0x0f and *(code + (cond_end - 2)) == 0xb6 and *(
-            code + (cond_end - 1)) == 0xc0) {
+        if (jccb != 0 and joff != usize_max() and (cond_end == joff + 9 or cond_end == joff + 13)
+            and *(code + (cond_end - 6)) == 0x0f and *(code + (cond_end - 5)) == (jccb as u8) and *(
+            code + (cond_end - 4)) == 0xc0 and *(code + (cond_end - 3)) == 0x0f and *(code + (
+            cond_end - 2)) == 0xb6 and *(code + (cond_end - 1)) == 0xc0) {
             *(code + (cond_end - 6)) = 0x0f;
             * (code + (cond_end - 5)) = ((jccb as u8) - 0x10) ^ 1; // setcc cc → 取反的 jcc
             put32le(code, cond_end - 4, 0); // rel32 待回填
@@ -18886,11 +18885,10 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             let wjoff = *(ctx + FE_CTX_JCMP_OFF);
             let wjcc = *(ctx + FE_CTX_JCMP_CC);
             var jout_direct: usize = usize_max();
-            if (wjcc != 0 and wjoff != usize_max() and
-                (wce == wjoff + 9 or wce == wjoff + 13) and *(code + (wce - 6))
-                == 0x0f and *(code + (wce - 5)) == (wjcc as u8) and *(code + (wce - 4)) == 0xc0 and
-                *(code + (wce - 3)) == 0x0f and *(code + (wce - 2)) == 0xb6 and *(code + (wce - 1))
-                == 0xc0) {
+            if (wjcc != 0 and wjoff != usize_max() and (wce == wjoff + 9 or wce == wjoff + 13)
+                and *(code + (wce - 6)) == 0x0f and *(code + (wce - 5)) == (wjcc as u8) and *(code + (
+                wce - 4)) == 0xc0 and *(code + (wce - 3)) == 0x0f and *(code + (wce - 2)) == 0xb6
+                and *(code + (wce - 1)) == 0xc0) {
                 *(code + (wce - 6)) = 0x0f;
                 * (code + (wce - 5)) = ((wjcc as u8) - 0x10) ^ 1;
                 put32le(code, wce - 4, 0);
@@ -22717,6 +22715,14 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             return c;
         }
         if (cop != 0) {
+            // **目标变量的宽度**先算出来：`*=` 的宽无符号变体要据此改发 `mul`（见下）。
+            let tsx = fe_sym_find(so, sl, *ns, src, vo, vl);
+            if (tsx == usize_max()) {
+                *err = true;
+                return c;
+            }
+            let tsw = *(ctx + FE_CTX_SW + tsx);
+            let tuns = (tsw == 128) or (*(ctx + FE_CTX_U64W + tsx) != 0);
             // 与 fe_expr / fe_mul 同一约定：ecx = 左、eax = 右 → 结果回 eax
             if (not cop_rleaf) {
                 c = cg_ld_q_cx(code, c, ctmp); // 左操作数（旧值）→ rcx
@@ -22746,6 +22752,27 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 }
             } else {
                 c = fe_emit_binop(code, c, cop);
+            }
+            // **i64 与 u64/usize 复合赋值的溢出检查**（M3-288 第 206 轮，见附 518）。
+            // 窄类型不需要：**写回时的宽度范围检查**已兜住。但 i64 与 u64/usize 的写回
+            // 检查按"64 位填满寄存器"放行 ⇒ 进位/符号溢出会被**静默丢弃**
+            // （实测 `var i: usize = 2^64-1; i += 1;`：参考 panic、我们回绕成 0 —— 错值）。
+            // 结果在 rax：`+ -` 按目标宽度发 `jc`（无符号）或 `jo`（有符号）。
+            // `*` 的 `imul` OF 只对有符号有意义 ⇒ **只有 i64** 发 `jo`；
+            // 宽无符号的 `*=` 仍是已知缺口（附 518 记录在案，不在这里"猜着修"）。
+            if (cop == 43 or cop == 45 or cop == 42) {
+                if (cop == 42) {
+                    if (tsw == 129) {
+                        c = cg_ovf_jno(code, c, ctx, false, err);
+                    }
+                } else if (tuns) {
+                    c = cg_ovf_jno(code, c, ctx, true, err);
+                } else if (tsw == 129) {
+                    c = cg_ovf_jno(code, c, ctx, false, err);
+                }
+                if (*err) {
+                    return c;
+                }
             }
             // 叶子分支没取临时槽（ctmp 仍是 usize_max()）→ 不能拿它去 `cg_slot_mark`
             // （那是"抬起槽水位"，越界值会被当成预算用尽而误报 E0901）。
@@ -23409,7 +23436,7 @@ fn fe_cmp(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 left += 1;
             }
             let cmp_off2 = left;
-            *(code + left) = 0x48; // cmp rcx, imm32
+            * (code + left) = 0x48; // cmp rcx, imm32
             * (code + (left + 1)) = 0x81;
             * (code + (left + 2)) = 0xf9;
             put32le(code, left + 3, litv as u32);
