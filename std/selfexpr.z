@@ -15208,6 +15208,22 @@ fn rx_cond_exit_jcc(cop: usize, uns: usize) -> u8 {
 ///
 /// 为什么 SW == 0 一律不接：无标注的符号可能是 bool、浮点、错误码……本后端对它们
 /// 没有宽度表；把它们当 64 位整数做算术会产出**静默错值**（这是本优化唯一不能容忍的失败形态）。
+/// **带单条缓存的符号查找**（M3-288 第 219/220 轮）。
+/// `fe_sym_find` 线性扫符号表，而 pass 里同一个标识符会被反复解析；`ns` 只增不减，
+/// 所以 `(偏移, 长度, ns)` 三元组做键是**精确**的 —— 命中与重新查找同值，无陈旧风险。
+fn rx_sym_find(st: *mut usize, so: *mut usize, sl: *mut usize, ns: usize, src: str, off: usize,
+    len: usize) -> usize {
+    if (rx_rd(st, RX_SC_N) == ns and rx_rd(st, RX_SC_O) == off and rx_rd(st, RX_SC_L) == len) {
+        return rx_rd(st, RX_SC_S);
+    }
+    let s = fe_sym_find(so, sl, ns, src, off, len);
+    rx_wr(st, RX_SC_O, off);
+    rx_wr(st, RX_SC_L, len);
+    rx_wr(st, RX_SC_S, s);
+    rx_wr(st, RX_SC_N, ns);
+    return s;
+}
+
 fn rx_wclass(ctx: *mut usize, sym: usize) -> usize {
     if (sym == usize_max()) {
         return RXW_NONE;
@@ -15640,17 +15656,7 @@ fn rx_e_prim(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut u
     }
     * p = a;
     let l = a - o;
-    // 先查单条缓存：`(偏移, 长度, ns)` 全等就复用（见 RX_SC_* 的说明）
-    var sym = usize_max();
-    if (rx_rd(st, RX_SC_N) == ns and rx_rd(st, RX_SC_O) == o and rx_rd(st, RX_SC_L) == l) {
-        sym = rx_rd(st, RX_SC_S);
-    } else {
-        sym = fe_sym_find(so, sl, ns, src, o, l);
-        rx_wr(st, RX_SC_O, o);
-        rx_wr(st, RX_SC_L, l);
-        rx_wr(st, RX_SC_S, sym);
-        rx_wr(st, RX_SC_N, ns);
-    }
+    let sym = rx_sym_find(st, so, sl, ns, src, o, l);
     if (sym == usize_max()) {
         *ok = false;
         return usize_max();
@@ -16372,7 +16378,7 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         }
         p = a;
         let l = a - o;
-        let sym = fe_sym_find(so, sl, ns, src, o, l);
+        let sym = rx_sym_find(st, so, sl, ns, src, o, l);
         let vi = rx_promote(st, sym, src, o, l, ctx, so, sl, ns);
         if (vi == usize_max()) {
             return false;
