@@ -24052,6 +24052,17 @@ fn cg_wcheck_signed(code: *mut u8, c0: usize, ctx: *mut usize, wcode: usize, err
     // 收益：i32 从 **11 字节 / 3 条指令**降到 **3 字节 / 1 条指令**（i8/i16 为 4 字节）。
     // 这条检查在**每次窄宽度算术之后**都会发一次 —— 实测 i32 取模循环里每轮 2 次，
     // 所以这条 peephole 直接吃掉循环里 4 条指令（约 11%）。
+    // **去掉紧邻的重复宽度检查**（M3-288 第 223 轮）：`s = s + 1;` 里算术路径已经查过一次，
+    // **写回**时又查一次 —— 两次之间只隔着一条 `jne`（不碰 rax），所以第二次是**恒等冗余**。
+    // 只在 i32（wcode==65，3 字节 `movsxd` 形态）且**前 12 字节正好**是
+    // `movsxd rcx,eax` + `cmp rax,rcx` + `jne rel32` 时跳过；其它宽度形态长度不同，
+    // 判据不匹配 ⇒ 照旧发（保守）。
+    if (wcode == 65 and c0 >= 12 and *(code + (c0 - 12)) == 0x48 and *(code + (c0 - 11)) == 0x63
+        and *(code + (c0 - 10)) == 0xc8 and *(code + (c0 - 9)) == 0x48 and *(code + (c0 - 8)) ==
+        0x39 and *(code + (c0 - 7)) == 0xc1 and *(code + (c0 - 6)) == 0x0f and *(code + (c0 - 5)) ==
+        0x85) {
+        return c0;
+    }
     var c = c0;
     * (code + c) = 0x48; // REX.W
     if (wcode == 65) {
