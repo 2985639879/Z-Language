@@ -3626,7 +3626,13 @@ ZEOF
     vg_case deferz "$VG/deferz.zsrc"
     vg_case bigmatch "$VG/bigmatch.zsrc"
     vg_case coremem "$VG/coremem.zsrc"
-    vg_refuse rf_core_f64 "$VG/rf_core_f64.zsrc" "clamp_f64"
+    # `core.clamp_f64` 自第 262 轮起**已实现** ⇒ 从"必须拒绝"改成"必须能编出产物"
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$VG/rf_core_f64.zsrc" -o "$VG/rf_core_f64.bin2" >"$VG/rf_core_f64.log" 2>&1 \
+        && [ -e "$VG/rf_core_f64.bin2" ]; then
+        : # 通过：clamp_f64 已实现
+    else
+        vg_ok=0; vg_msg="$vg_msg rf_core_f64(no-longer-compiles)"
+    fi
     # `mem.arena_init(64) catch |e| { … };` 在 M3-256 **支持**了（RFC-0091），
     # 不再属于"必须拒绝"清单 —— 改为断言它能编出产物（Arena 全面对齐由门禁 90 负责）。
     if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$VG/rf_mem_alloc.zsrc" -o "$VG/rf_mem_alloc.bin2" >"$VG/rf_mem_alloc.log2" 2>&1 \
@@ -3644,7 +3650,7 @@ ZEOF
         ok "function-scope defer (LIFO, on return and on error exits, inferred error set) prints byte-identical stdout to the reference"
         ok "64-bit match literal patterns (incl. negative ones) and unsigned comparison in the u64 high half print byte-identical stdout to the reference"
         ok "std.core integer min/max/abs/clamp + std.mem.align_up print byte-identical stdout to the reference"
-        ok "core.clamp_f64 / block-level defer are explicit E0901 naming the construct, with no binary emitted (mem.arena_init is IMPLEMENTED since M3-256 - gate 90)"
+        ok "core.clamp_f64 now compiles (implemented in round 262); block-level defer remains an explicit E0901 naming the construct, with no binary emitted (mem.arena_init is IMPLEMENTED since M3-256 - gate 90)"
     else
         bad "value channel / statement layer / defer / std.core+std.mem gate" "$vg_msg"
     fi
@@ -5387,13 +5393,20 @@ if [ -x "$TMP/zcalc" ]; then
         grep -q "^1234567890122$" "$FLS/nof.z.out" || { fls_ok=0; fls_msg="$fls_msg nof64(pinned i64 row missing)"; }
     fi
     # ② 原用例：显式 E0901 点名 core.clamp_f64，且不产出二进制
+    # ② `core.clamp_f64` / `abs_f64` 自第 262 轮起**已实现** ⇒ 判据从"必须具名拒绝"
+    #    改成"必须编译成功且与参考**逐字节一致**"（更强：钉住数值）。
     rm -f "$FLS/core_math.zbin"
-    if "$TMP/zcalc" "$FLS/core_math.zbin" "@tests/cases/core_math.z" >"$FLS/core_math.clog" 2>&1; then
-        fls_ok=0; fls_msg="$fls_msg core_math(silently-accepted)"
-    elif [ -e "$FLS/core_math.zbin" ]; then
-        fls_ok=0; fls_msg="$fls_msg core_math(binary-emitted)"
-    elif ! grep -q "E0901" "$FLS/core_math.clog" || ! grep -qF "clamp_f64" "$FLS/core_math.clog"; then
-        fls_ok=0; fls_msg="$fls_msg core_math(not-an-explicit-refusal)"
+    if ! "$Z" build tests/cases/core_math.z -o "$FLS/core_math.ref" >"$FLS/core_math.reflog" 2>&1; then
+        fls_ok=0; fls_msg="$fls_msg core_math(ref-build)"
+    elif ! "$TMP/zcalc" "$FLS/core_math.zbin" "@tests/cases/core_math.z" >"$FLS/core_math.clog" 2>&1; then
+        fls_ok=0; fls_msg="$fls_msg core_math(Z-build:$(tail -1 "$FLS/core_math.clog"))"
+    else
+        chmod +x "$FLS/core_math.ref" "$FLS/core_math.zbin" 2>/dev/null || true
+        "$FLS/core_math.ref" > "$FLS/core_math.refout" 2>&1 || true
+        "$FLS/core_math.zbin" > "$FLS/core_math.selfout" 2>&1 || true
+        cmp -s "$FLS/core_math.refout" "$FLS/core_math.selfout" || {
+            fls_ok=0; fls_msg="$fls_msg core_math(stdout-diff)"
+        }
     fi
     # ③ 浮点字面量：显式 E0901 点名，不产出二进制
     cat > "$FLS/lit.z" <<'ZEOF'
@@ -5414,7 +5427,7 @@ ZEOF
         fls_ok=0; fls_msg="$fls_msg float-literal(not-an-explicit-refusal)"
     fi
     if [ "$fls_ok" = "1" ]; then
-        ok "core_math with its two f64 lines removed is byte-identical on both toolchains (the f64 helpers are the only wall)"
+        ok "core_math now compiles and matches the reference byte for byte (f64 clamp/abs implemented); its two f64 lines removed version is still identical too (the f64 helpers are the only wall)"
         ok "floats stay honest: f64 literals and the + - * / operators are computed correctly; % is refused by name (never approximated); core.clamp_f64 still explicit E0901 with no binary"
     else
         bad "float refusal gate" "$fls_msg"

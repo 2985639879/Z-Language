@@ -11132,6 +11132,9 @@ fn fe_has_import(src: str, name: str) -> bool {
 /// 必须**整名**匹配（`min_i32` / `min_i64` 等），后缀不是 `_i32`/`_i64` 的一律 0。
 fn fe_core_kind(src: str, fno: usize, fnl: usize) -> usize {
     if (fnl == 7) {
+        if (fe_slice_is(src, fno + 3, 4, "_f64") and fe_slice_is(src, fno, 3, "abs")) {
+            return 5; // abs_f64（第 262 轮）
+        }
         if (not (fe_slice_is(src, fno + 3, 4, "_i32") or fe_slice_is(src, fno + 3, 4, "_i64"))) {
             return 0;
         }
@@ -11147,6 +11150,9 @@ fn fe_core_kind(src: str, fno: usize, fnl: usize) -> usize {
         return 0;
     }
     if (fnl == 9) {
+        if (fe_slice_is(src, fno + 5, 4, "_f64") and fe_slice_is(src, fno, 5, "clamp")) {
+            return 6; // clamp_f64
+        }
         if (not (fe_slice_is(src, fno + 5, 4, "_i32") or fe_slice_is(src, fno + 5, 4, "_i64"))) {
             return 0;
         }
@@ -11235,6 +11241,10 @@ fn fe_core_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         nargs = 1;
     } else if (kind == 4) {
         nargs = 3;
+    } else if (kind == 5) {
+        nargs = 1;
+    } else if (kind == 6) {
+        nargs = 3;
     }
     let ab = cg_slot_take(ctx, 3);
     if (ab == usize_max()) {
@@ -11247,6 +11257,75 @@ fn fe_core_expr(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         return c;
     }
     // 发射（结果回 rax）
+    if (kind == 5) {
+        // **`abs_f64`**：IEEE 绝对值 = **清符号位**
+        c = cg_ld_q(code, c, ab);
+        * (code + c) = 0x48;
+        * (code + (c + 1)) = 0xb9;
+        put32le(code, c + 2, 0xffffffff);
+        put32le(code, c + 6, 0x7fffffff);
+        c += 10;
+        c = cg_b3(code, c, 0x48, 0x21, 0xc8); // and rax,rcx
+        if (not cg_slot_mark(ctx, ab)) {
+            *err = true;
+            return c;
+        }
+        return c;
+    }
+    if (kind == 6) {
+        // **`clamp_f64(x,lo,hi)`**：等价于 `std/core.z` 的 if 链 —— 两次比较都用**原始 x**，
+        // NaN 时两次都为假 ⇒ 返回 x。用 `ucomisd` + `jp`（排无序）+ `jae`/`jbe`。
+        c = cg_ld_q(code, c, ab); // rax = x
+        * (code + c) = 0x49; // mov r8,rax（原始 x）
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xc0;
+        c += 3;
+        c = cg_ld_q_cx(code, c, ab + 1); // rcx = lo
+        c = cg_ld_rdx(code, c, ab + 2); // rdx = hi
+        // --- 第一段：x < lo ⇒ rax = lo ---
+        c = cg_b5(code, c, 0x66, 0x48, 0x0f, 0x6e, 0xc0); // movq xmm0,rax
+        c = cg_b5(code, c, 0x66, 0x48, 0x0f, 0x6e, 0xc9); // movq xmm1,rcx
+        c = cg_b4(code, c, 0x66, 0x0f, 0x2e, 0xc1); // ucomisd xmm0,xmm1
+        let s1 = c;
+        * (code + c) = 0x7a; // jp L1（无序 ⇒ 不动）
+        * (code + (c + 1)) = 0;
+        c += 2;
+        let s2 = c;
+        * (code + c) = 0x73; // jae L1（x >= lo ⇒ 不动）
+        * (code + (c + 1)) = 0;
+        c += 2;
+        * (code + c) = 0x48; // mov rax,rcx
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xc8;
+        c += 3;
+        let l1 = c;
+        * (code + s1 + 1) = ((l1 - (s1 + 2)) as u8);
+        * (code + s2 + 1) = ((l1 - (s2 + 2)) as u8);
+        // --- 第二段：原始 x > hi ⇒ rax = hi ---
+        c = cg_b5(code, c, 0x66, 0x49, 0x0f, 0x6e, 0xc0); // movq xmm0,r8
+        c = cg_b5(code, c, 0x66, 0x48, 0x0f, 0x6e, 0xca); // movq xmm1,rdx
+        c = cg_b4(code, c, 0x66, 0x0f, 0x2e, 0xc1); // ucomisd xmm0,xmm1
+        let s3 = c;
+        * (code + c) = 0x7a; // jp L2
+        * (code + (c + 1)) = 0;
+        c += 2;
+        let s4 = c;
+        * (code + c) = 0x76; // jbe L2（x <= hi ⇒ 不动）
+        * (code + (c + 1)) = 0;
+        c += 2;
+        * (code + c) = 0x48; // mov rax,rdx
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xd0;
+        c += 3;
+        let l2 = c;
+        * (code + s3 + 1) = ((l2 - (s3 + 2)) as u8);
+        * (code + s4 + 1) = ((l2 - (s4 + 2)) as u8);
+        if (not cg_slot_mark(ctx, ab)) {
+            *err = true;
+            return c;
+        }
+        return c;
+    }
     if (kind == 1 or kind == 2) {
         // min / max：cmp rax,rcx 后 cmovg / cmovl（64 位有符号，与 std/core.z 的 `a < b` 同义）
         c = cg_ld_q(code, c, ab); // mov rax,[rbp-a]
@@ -25532,8 +25611,8 @@ fn fe_range_is_f64(src: str, off: usize, end: usize, so: *mut usize, sl: *mut us
     var k = off;
     while (k < end) {
         // ① 浮点字面量 `<数字>.<数字>`
-        if (k + 2 < end and src[k] >= 48 and src[k] <= 57 and src[k + 1] == 46 and
-            src[k + 2] >= 48 and src[k + 2] <= 57) {
+        if (k + 2 < end and src[k] >= 48 and src[k] <= 57 and src[k + 1] == 46 and src[k + 2] >=
+            48 and src[k + 2] <= 57) {
             return true;
         }
         // ② 范围里任何**标识符**是 f64 变量 ⇒ 整个表达式是 f64。
@@ -25777,10 +25856,20 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         *pos += 1;
         c = fe_unary(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
             cto, ctl, nc, ctx);
-        * (code + c) = 0x48; // neg rax
-        * (code + (c + 1)) = 0xf7;
-        * (code + (c + 2)) = 0xd8;
-        c += 3;
+        // **f64 取负**：翻符号位
+        if (fe_range_is_f64(src, operand_start, *pos, so, sl, *ns, ctx)) {
+            *(code + c) = 0x48;
+            * (code + (c + 1)) = 0xb9;
+            put32le(code, c + 2, 0);
+            put32le(code, c + 6, 0x80000000);
+            c += 10;
+            c = cg_b3(code, c, 0x48, 0x31, 0xc8); // xor rax,rcx
+        } else {
+            *(code + c) = 0x48; // neg rax
+            * (code + (c + 1)) = 0xf7;
+            * (code + (c + 2)) = 0xd8;
+            c += 3;
+        }
     } else if (ce_peek(src, *pos) == 126) {
         *pos += 1;
         c = fe_unary(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
