@@ -11,18 +11,46 @@
 #   sh tools/clean.sh --all    # 连 zig-out/bin/ 一起清
 #   sh tools/clean.sh --dry    # 只列出来，不删
 #   sh tools/clean.sh --keep 8 # 缓存保留条数（默认 64）
+#   sh tools/clean.sh --report # 只打印仓库各目录占用与建议，不做任何改动
 set -u
 
 OUT="${ZIG_OUT:-zig-out}"
 keep_bin=1
 dry=0
+report=0
 for a in "$@"; do
     case "$a" in
         --all|-a) keep_bin=0 ;;
         --dry|-n) dry=1 ;;
-        *) echo "clean.sh: unknown option '$a'" >&2; exit 2 ;;
+        --report|-r) report=1 ;;
+        --keep) : ;;
+        *) ;; # --keep 的数值在下面单独取
     esac
 done
+
+# **占用报告**（M3-288 第 236 轮）：把仓库里的大目录摊开，并标明哪些是本工具链的、
+# 哪些属于其它工作流。用户报"占用太大"时先跑这个，比盲删安全。
+if [ "$report" = 1 ]; then
+    echo "repository: $(du -sh . 2>/dev/null | cut -f1)"
+    echo
+    for d in zig-out .zbuild-cache build .cache .toolchain .git .htb-tmp .tmp; do
+        [ -e "$d" ] || continue
+        case "$d" in
+            zig-out)        note="ours: build products only (bin/); strays cleaned" ;;
+            .zbuild-cache)  note="ours: build cache, bounded to 64 entries" ;;
+            build)          note="ours: build intermediates, regenerable, auto-pruned" ;;
+            .cache)         note="ours: Zig global cache, 1.9 GB is normal; --all reclaims" ;;
+            .toolchain)     note="toolchain itself (zig 0.14.1), do not delete" ;;
+            .git)           note="repository history, do not delete" ;;
+            *)              note="another workstream, left alone" ;;
+        esac
+        printf '  %-14s %-8s %s\n' "$d" "$(du -sh "$d" 2>/dev/null | cut -f1)" "$note"
+    done
+    echo
+    echo "reclaim: sh tools/clean.sh        # zig-out strays + build/ + cache eviction"
+    echo "         sh tools/clean.sh --all  # also zig-out/bin, Zig .cache, .tmp (next build slower)"
+    exit 0
+fi
 
 if [ ! -d "$OUT" ]; then
     echo "clean.sh: nothing to do (no $OUT)"

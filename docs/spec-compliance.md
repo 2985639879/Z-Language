@@ -9374,3 +9374,44 @@ FAIL overflow matrix: m_add_let_i64_trap ref rc=134 self rc=0
 | `clean.sh --dry` | 正确报告"将清 `build/` 118 项 414 MB" ✅ |
 | 实跑 | `build` 414 MB → 0，仓库 2.9 GB ✅ |
 | **完整门禁（含末尾自动清理）** | **219 passed / 0 failed** ✅ |
+
+## 附 543：M3-288（2026-11-28）— `clean.sh --report`：占用一眼看全，并说明**每一项归谁**
+
+用户又提了一次"`zig-out` 和 `.zig-out` 占用太大"。**全仓库 `find`（不限深度）只有 `./zig-out`
+（38 MB，仅 `bin/`），没有 `.zig-out` 这个目录** —— 所以问题不是它，而是别处。为了让这件事
+不再靠猜，`clean.sh` 加了 `--report`：
+
+```
+repository: 2.9G
+
+  zig-out        38M      ours: build products only (bin/); strays cleaned
+  .zbuild-cache  113M     ours: build cache, bounded to 64 entries
+  build          12K      ours: build intermediates, regenerable, auto-pruned
+  .cache         1.9G     ours: Zig global cache, 1.9 GB is normal; --all reclaims
+  .toolchain     340M     toolchain itself (zig 0.14.1), do not delete
+  .git           168M     repository history, do not delete
+  .htb-tmp       251M     another workstream, left alone
+  .tmp           40M      another workstream, left alone
+
+reclaim: sh tools/clean.sh        # zig-out strays + build/ + cache eviction
+         sh tools/clean.sh --all  # also zig-out/bin, Zig .cache, .tmp (next build slower)
+```
+
+### 结论
+
+| 目录 | 归属 | 处置 |
+|---|---|---|
+| `zig-out` 38 MB | 本工具链 | 只剩 `bin/`；散落项由默认清理带走 |
+| `.zbuild-cache` 113 MB | 本工具链 | **写入时淘汰到 64 条**（附 541）|
+| `build/` | 本工具链 | **门禁末尾自动清**（附 542）|
+| **`.cache` 1.9 GB** | 本工具链（Zig 全局缓存，wrapper 把它设在了仓库里）| `--all` 回收；默认保留，因为删了下次构建会全量重编 |
+| `.toolchain` 340 MB / `.git` 168 MB | 工具链本体 / 仓库历史 | **不能删** |
+| `.htb-tmp` 251 MB / `.tmp` 40 MB | **其它工作流** | **不碰**（不越界删别人的文件）|
+
+⇒ 从 33 GB 降到 **2.9 GB** 之后，其中**只有 1.9 GB 是可回收的**（Zig 全局缓存），
+而它会以"下次构建变慢"为代价。**默认策略故意不删它** —— 这符合"打包速度"这个目标。
+
+### 验证
+
+`sh -n tools/clean.sh` rc=0；`--report` / `--dry` / 默认实跑三种模式都正确；
+**完整门禁 219 passed / 0 failed**。
