@@ -23998,6 +23998,23 @@ fn cg_wcheck_unsigned(code: *mut u8, c0: usize, ctx: *mut usize, wcode: usize, e
     if (wcode != 16 and wcode != 32 and wcode != 64) {
         return c0;
     }
+    // **去掉紧邻的重复无符号检查**（M3-288 第 224 轮，与第 223 轮的 i32 版本同源）：
+    // 算术路径查过一次、**写回**又查一次，中间只隔着一条条件跳转（不碰 rax）。
+    // u32 形态是 `mov rcx,rax` + `shr rcx,32` + `jz rel8`，共 **9 字节**；判据全等才跳过。
+    // 两种"前一模一样"的形态都要认：
+    //   ① 本函数自己的形态：`mov rcx,rax` + `shr rcx,32` + `jz rel8`（9 字节）
+    //   ② 算术路径的形态：同前两条 + `jne rel32`（13 字节）
+    if (wcode == 64 and c0 >= 9 and *(code + (c0 - 9)) == 0x48 and *(code + (c0 - 8)) == 0x89
+        and *(code + (c0 - 7)) == 0xc1 and *(code + (c0 - 6)) == 0x48 and *(code + (c0 - 5)) == 0xc1
+        and *(code + (c0 - 4)) == 0xe9 and *(code + (c0 - 3)) == 0x20 and *(code + (c0 - 2)) == 0x74) {
+        return c0;
+    }
+    if (wcode == 64 and c0 >= 13 and *(code + (c0 - 13)) == 0x48 and *(code + (c0 - 12)) == 0x89
+        and *(code + (c0 - 11)) == 0xc1 and *(code + (c0 - 10)) == 0x48 and *(code + (c0 - 9)) ==
+        0xc1 and *(code + (c0 - 8)) == 0xe9 and *(code + (c0 - 7)) == 0x20 and *(code + (c0 - 6)) ==
+        0x0f and *(code + (c0 - 5)) == 0x85) {
+        return c0;
+    }
     var c = c0;
     if (wcode == 64) {
         // u32：值必须落在这 32 位内 → `mov rcx,rax; shr rcx,32; jz ok`
