@@ -15258,6 +15258,27 @@ fn rx_sym_find(st: *mut usize, so: *mut usize, sl: *mut usize, ns: usize, src: s
     return s;
 }
 
+/// 比较运算符的**取反**码（守卫 `else` 分支用）：`<`↔`>=`、`<=`↔`>`、`==`↔`!=`
+/// （编码与 while 条件同一套：0 `<` 1 `<=` 2 `>` 3 `>=` 4 `==` 5 `!=`）。
+fn rx_inv_cop(op: usize) -> usize {
+    if (op == 0) {
+        return 3;
+    }
+    if (op == 1) {
+        return 2;
+    }
+    if (op == 2) {
+        return 1;
+    }
+    if (op == 3) {
+        return 0;
+    }
+    if (op == 4) {
+        return 5;
+    }
+    return 4;
+}
+
 fn rx_wclass(ctx: *mut usize, sym: usize) -> usize {
     if (sym == usize_max()) {
         return RXW_NONE;
@@ -16293,6 +16314,10 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
     // **守卫**（M3-288 第 241 轮）：`if (c) { … }` 里的**所有**语句都挂同一个条件节点。
     // 它跨语句循环迭代生效，遇到守卫体的 `}` 清掉（见循环头）。
     var guard: usize = usize_max();
+    // 守卫的操作数与运算符：`else` 分支要用**取反**的同一组操作数（见 `}` 处）
+    var gleft: usize = usize_max();
+    var grigh: usize = usize_max();
+    var gop0: usize = 0;
     while (true) {
         ce_skip_ws(src, &mut p);
         if (p >= @len(src)) {
@@ -16300,9 +16325,23 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         }
         if (ce_peek(src, p) == 125) {
             if (guard != usize_max()) {
-                // **守卫体结束**（不是循环体结束）：清掉守卫，继续解析后面的语句。
+                // **守卫体结束**（不是循环体结束）：清掉守卫。
                 guard = usize_max();
                 p += 1;
+                // **`else { … }` 分支**（M3-288 第 242 轮）：用**取反**的比较节点做守卫，
+                // 于是 else 体里的语句在条件为假时执行 —— 与真实分支语义一致。
+                ce_skip_ws(src, &mut p);
+                if (kw_at(src, p, "else")) {
+                    var qe = p + 4;
+                    ce_skip_ws(src, &mut qe);
+                    if (ce_peek(src, qe) != 123) {
+                        return false; // 只认 `else { … }`（`else if` / 单语句一律不提升）
+                    }
+                    qe += 1;
+                    guard = rx_new(st, RXK_CMP, 0, 0, rx_inv_cop(gop0), gleft, grigh);
+                    p = qe;
+                    ce_skip_ws(src, &mut p);
+                }
                 continue;
             }
             // 循环体结束
@@ -16469,6 +16508,9 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             }
             q += 1;
             guard = rx_new(st, RXK_CMP, 0, 0, gop, gl, gr);
+            gleft = gl;
+            grigh = gr;
+            gop0 = gop;
             p = q;
             ce_skip_ws(src, &mut p); // `{` 之后可能有空白；"目标：标识符"路径不做跳过
         }
