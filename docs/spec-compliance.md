@@ -9870,3 +9870,42 @@ ok   guard promotion: if / else / multi-statement all promote (callee-saved regs
 * 非顶层函数、有副作用、多语句体照旧不内联。
 
 **下一步**：实参里允许嵌套内联（递归一次即可覆盖 `f(g(x))`）、或转向量化。
+
+## 附 554：M3-288（2026-11-28）— `refused 20` 的**精确清单与攻坚顺序**
+
+### 一、先确认绿状态（本轮实测）
+
+```
+ccself-diff: identical 90, differs 0, refused 20, skipped 0
+ccself-diff: refused-unnamed 0 (counted in differs)
+```
+
+### 二、20 个 refused 按**根因**分组（已逐个查过拒绝理由）
+
+| 组 | 文件 | 首个拒绝理由 | 工作量 |
+|---|---|---|---|
+| **f64 / 浮点（7）** | `core_math`、`error_payload_ext`、`tls13_key_schedule`、`tls13_keyschedule`、`tls_aead_chacha20`、`tls_aes_gcm`、`x25519_dh` | `--cc=self 没有浮点表示`（连字面量都拒）| **大**（xmm 子系统）|
+| **泛型（6）** | `generics`、`generics_explicit`、`generic_aggregates`、`generic_enums`、`generic_interfaces`、`comptime_params` | `fn 泛型函数：--cc=self 不做单态化` | **大**（单态化）|
+| **并发（3）** | `concurrency`、`channels`、`shared_class` | 线程/通道/`shared` | **大**（运行时 + 调度）|
+| **dyn 分发（1）** | `dyn_dispatch` | `dyn` 构造 | 中 |
+| **import 白名单（1）** | `xmod_struct_lit` | `import std.collections` 不在白名单 | 中（collections 依赖 class ✗）|
+| **固定面（1）** | `x509_parse` | `std.obs_rt` 的固定面未实现 | 中 |
+| **按设计拒绝（1）** | `refuse_compound_nonscalar` | `NAME.field +=` / `NAME[i] +=` **具名拒绝** | —（这是**特性**，不是缺陷）|
+
+### 三、攻坚顺序（按"解锁文件数 / 工作量"排）
+
+1. **f64（7 个）** —— 一个子系统解锁 7 个，是**性价比最高**的一项。需要：
+   - 字面量常量池 + `.rodata` 里的 `double`；
+   - `movsd` 装/存（含栈槽与 xmm0–xmm7 的分配）；
+   - `addsd`/`subsd`/`mulsd`/`divsd`；
+   - 比较 `ucomisd` + `setcc`（浮点比较的 NaN 语义要单独对）；
+   - `cvtsi2sd` / `cvttsd2si`（`as` 转换）；
+   - `@print_f` 走已有运行时入口。
+2. **dyn 分发 / `x509_parse` 固定面**（各 1–2 个，中等）；
+3. **泛型单态化 / 并发**（6 + 3 个，但都是大工程，放最后）。
+
+### 四、本轮为什么不动手
+
+f64 子系统预计 300–500 行（xmm 分配 + 常量池 + 5 类指令 + NaN 语义），本轮剩余预算不足以
+"实现 + 三阶段 + 门禁"闭环。按纪律**宁可不做，也不提交未过门禁的半成品**，所以本轮交付
+的是**精确清单与顺序**，下一轮从 f64 字面量 + `addsd/subsd` 这两小块开始，逐块过门禁。
