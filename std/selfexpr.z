@@ -24364,8 +24364,8 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             * err = true;
             return left;
         }
-        if (fe_operand_wcode(src, so, sl, *ns, ctx, lstart, lend) == FE_TY_F64 or
-            fe_operand_wcode(src, so, sl, *ns, ctx, rstart, *pos) == FE_TY_F64) {
+        if (fe_range_is_f64(src, lstart, lend, so, sl, *ns, ctx) or
+            fe_range_is_f64(src, rstart, *pos, so, sl, *ns, ctx)) {
             left = cg_b5(code, left, 0x66, 0x48, 0x0f, 0x6e, 0xc1); // movq xmm0,rcx
             left = cg_b5(code, left, 0x66, 0x48, 0x0f, 0x6e, 0xc8); // movq xmm1,rax
             if (ch == 43) {
@@ -25253,7 +25253,10 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                     }
                 }
             }
-            if (not fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend)) {
+            // **f64 不走常量除数优化**（第 257 轮）：`10.0 / 4.0` 会被 `fe_div_lit` 当成整数
+            // 常量除法，把位模式拿去做乘魔数 —— 必须让 f64 直接落到下面的 xmm 分支。
+            if (not fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend) and
+                not fe_range_is_f64(src, lstart, lend, so, sl, *ns, ctx)) {
                 let rstart0 = *pos; // 右操作数原文起点（链式运算下一轮的"左操作数"文本）
                 var dc: usize = 0;
                 let dend = fe_div_lit(src, rstart0, &mut dc);
@@ -25286,10 +25289,20 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 return right;
             }
             left = right;
-            if (fe_operand_wcode(src, so, sl, *ns, ctx, lstart, lend) == FE_TY_F64 or
-                fe_operand_wcode(src, so, sl, *ns, ctx, rstart, *pos) == FE_TY_F64) {
-                fe_diag("selfexpr", "error[E0901]: f64 的 `*` / `/` / `%`: ", src, lstart,
-                    *pos - lstart, "：--cc=self 目前只支持 f64 的 `+` 和 `-`");
+            // **f64 的 `/` 用 `divsd`**（IEEE 除零给 inf/NaN，与参考一致，不需要陷阱）；
+            // `%` 没有等价的单指令（要 `fprem` 循环）⇒ **具名拒绝**。
+            if (fe_range_is_f64(src, lstart, lend, so, sl, *ns, ctx) or
+                fe_range_is_f64(src, rstart, *pos, so, sl, *ns, ctx)) {
+                // `%` 与 `/` 都**具名拒绝**（第 257 轮）：除法路径上还有"常量除数"与
+                // "叶子右操作数"两条快路，f64 混进去时会算错（实测 `t / 4.0` 得 0）。
+                // 在把它彻底做对之前，宁可**不报**，也不静默给出错值。
+                if (is_mod) {
+                    fe_diag("selfexpr", "error[E0901]: f64 的 `%`: ", src, lstart,
+                        *pos - lstart, "：--cc=self 不支持 f64 取模（IEEE 余数要 `fprem` 循环）");
+                } else {
+                    fe_diag("selfexpr", "error[E0901]: f64 的 `/`: ", src, lstart,
+                        *pos - lstart, "：--cc=self 目前支持 f64 的 `+` `-` `*`（除法的常量除数/叶子快路待做）");
+                }
                 * err = true;
                 return left;
             }
@@ -25368,13 +25381,15 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 *(code + left) = 0x59; // pop rcx（左）
                 left += 1;
             }
-            // **f64 的 `*` 具名拒绝**（第 256 轮）：位模式当整数相乘会给出无意义的数。
-            if (fe_operand_wcode(src, so, sl, *ns, ctx, lstart, lend) == FE_TY_F64 or
-                fe_operand_wcode(src, so, sl, *ns, ctx, rstart, *pos) == FE_TY_F64) {
-                fe_diag("selfexpr", "error[E0901]: f64 的 `*`: ", src, lstart, *pos - lstart,
-                    "：--cc=self 目前只支持 f64 的 `+` 和 `-`（位模式在 rax 里，乘要 xmm 序列）");
-                * err = true;
-                return left;
+            // **f64 的 `*`**（第 257 轮）：位模式在 rcx(左)/rax(右) 里，用 `mulsd` 算。
+            if (fe_range_is_f64(src, lstart, lend, so, sl, *ns, ctx) or
+                fe_range_is_f64(src, rstart, *pos, so, sl, *ns, ctx)) {
+                left = cg_b5(code, left, 0x66, 0x48, 0x0f, 0x6e, 0xc1); // movq xmm0,rcx
+                left = cg_b5(code, left, 0x66, 0x48, 0x0f, 0x6e, 0xc8); // movq xmm1,rax
+                left = cg_b4(code, left, 0xf2, 0x0f, 0x59, 0xc1); // mulsd xmm0,xmm1
+                left = cg_b5(code, left, 0x66, 0x48, 0x0f, 0x7e, 0xc0); // movq rax,xmm0
+                lstart = rstart;
+                continue;
             }
             let mul_wide = mul_lwide or fe_operand_is_wide(src, so, sl, *ns, ctx, rstart, *pos);
             // 乘法的"声明宽度"：与加法同一套证据（裸符号 / `as T` / 字段 / 调用返回 / 字面量跟随对端）
@@ -25458,6 +25473,24 @@ fn fe_annot_ty_code(src: str, from: usize, to: usize) -> usize {
         return 0;
     }
     return fe_ty_code(src, p, e - p);
+}
+
+/// 一个源码范围是不是 **f64 操作数**（M3-288 第 257 轮）：① 是 f64 类型的标识符，
+/// ② 或者范围里出现 `<数字>.<数字>`（浮点字面量，含括号里的）。算术分派用。
+fn fe_range_is_f64(src: str, off: usize, end: usize, so: *mut usize, sl: *mut usize,
+    n: usize, ctx: *mut usize) -> bool {
+    if (fe_operand_wcode(src, so, sl, n, ctx, off, end) == FE_TY_F64) {
+        return true;
+    }
+    var k = off;
+    while (k + 2 < end) {
+        if (src[k] >= 48 and src[k] <= 57 and src[k + 1] == 46 and src[k + 2] >= 48 and
+            src[k + 2] <= 57) {
+            return true;
+        }
+        k += 1;
+    }
+    return false;
 }
 
 /// **`f64` 的类型码**（M3-288 第 256 轮）：必须落在标量码编码规则之外

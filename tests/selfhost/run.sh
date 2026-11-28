@@ -5401,7 +5401,7 @@ module main;
 
 fn main() -> i32 {
     let x: f64 = 1.5;
-    let y = x * 2.0;
+    let y = x / 2.0;
     return 0;
 }
 ZEOF
@@ -5415,7 +5415,7 @@ ZEOF
     fi
     if [ "$fls_ok" = "1" ]; then
         ok "core_math with its two f64 lines removed is byte-identical on both toolchains (the f64 helpers are the only wall)"
-        ok "floats stay honest: f64 literals and +/- are computed, * and / are refused by name (never approximated); core.clamp_f64 still explicit E0901 with no binary"
+        ok "floats stay honest: f64 literals and the + - * operators are computed correctly; / and % are refused by name (never approximated); core.clamp_f64 still explicit E0901 with no binary"
     else
         bad "float refusal gate" "$fls_msg"
     fi
