@@ -6216,6 +6216,13 @@ const Checker = struct {
             if (args.len > 0) _ = try self.checkExprExpected(args[0], self.t_str);
             return self.t_void;
         }
+        if (std.mem.eql(u8, name, "now_ns")) {
+            // `@now_ns()` → CLOCK_MONOTONIC 纳秒（u64）。Z 里唯一读时间的手段
+            // （M3-288 第 229 轮）：参考通道映射到 `zrt_now_ns()`，自举通道发
+            // `clock_gettime` 的 syscall。
+            try self.expectNArgs(name, args, 0, x.span);
+            return self.t_u64;
+        }
         if (std.mem.eql(u8, name, "print_i")) {
             if (args.len > 0) _ = try self.checkExprExpected(args[0], self.t_i64);
             try self.expectNArgs(name, args, 1, x.span);

@@ -6916,6 +6916,10 @@ const Self = struct {
             const fn_name: []const u8 = if (std.mem.eql(u8, name, "@print")) "zrt_print" else "zrt_println";
             return .{ .text = try self.fmt("{s}({s})", .{ fn_name, v.text }), .ty = Ty.void };
         }
+        if (std.mem.eql(u8, name, "@now_ns")) {
+            // CLOCK_MONOTONIC 纳秒（M3-288 第 229 轮）：运行时已提供 `zrt_now_ns()`。
+            return .{ .text = try self.fmt("zrt_now_ns()", .{}), .ty = Ty{ .int = .{ .bits = 64, .signed = false } } };
+        }
         if (std.mem.eql(u8, name, "@print_i")) {
             const v = try self.expr(buf, args[0], Ty{ .int = .{ .bits = 64, .signed = true } });
             return .{ .text = try self.fmt("zrt_print_i((int64_t)({s}))", .{v.text}), .ty = Ty.void };

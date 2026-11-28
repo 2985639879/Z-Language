@@ -26162,6 +26162,67 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         return cg_imm64(code, c0, (*(crp + CT_RES_V)) as i64);
     }
     let ch = ce_peek(src, *pos);
+    // **`@now_ns()`：CLOCK_MONOTONIC 纳秒**（M3-288 第 229 轮）。这是 Z 里**唯一**能
+    // 读到时间的手段（Z 没有 syscall 原语、也不链接外部符号），门禁与后端自测都要用它。
+    // 参考通道把它映射到运行时的 `zrt_now_ns()`（`runtime/zrt.c`，已提交）；
+    // 自举通道直接发 `clock_gettime` 的 syscall（rax=228、rdi=CLOCK_MONOTONIC=1）。
+    // `syscall` 会**破坏 rcx 与 r11**，所以进出各保存一次（调用方可能正用 rcx 存左操作数）。
+    if (ch == 64 and kw_at(src, *pos, "@now_ns")) {
+        *pos += 7;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 40) {
+            fe_diag("selfexpr", "error[E0901]: `@now_ns` 的实参表", src, *pos, 0,
+                "：`@now_ns` 不带参数，必须写成 `@now_ns()`");
+            * err = true;
+            return c0;
+        }
+        * pos += 1;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 41) {
+            fe_diag("selfexpr", "error[E0901]: `@now_ns` 的实参表", src, *pos, 0,
+                "：`@now_ns` 不带参数，`()` 里不能有东西");
+            * err = true;
+            return c0;
+        }
+        * pos += 1;
+        var nn = c0;
+        * (code + nn) = 0x51; // push rcx
+        nn += 1;
+        * (code + nn) = 0x41; // push r11
+        * (code + (nn + 1)) = 0x53;
+        nn += 2;
+        nn = cg_b4(code, nn, 0x48, 0x83, 0xec, 16); // sub rsp,16（timespec）
+        * (code + nn) = 0xbf; // mov edi,1（CLOCK_MONOTONIC）
+        * (code + (nn + 1)) = 0x01;
+        * (code + (nn + 2)) = 0x00;
+        * (code + (nn + 3)) = 0x00;
+        * (code + (nn + 4)) = 0x00;
+        nn += 5;
+        nn = cg_b3(code, nn, 0x48, 0x89, 0xe6); // mov rsi,rsp
+        * (code + nn) = 0xb8; // mov eax,228
+        * (code + (nn + 1)) = 0xe4;
+        * (code + (nn + 2)) = 0x00;
+        * (code + (nn + 3)) = 0x00;
+        * (code + (nn + 4)) = 0x00;
+        nn += 5;
+        * (code + nn) = 0x0f; // syscall
+        * (code + (nn + 1)) = 0x05;
+        nn += 2;
+        nn = cg_b4(code, nn, 0x48, 0x8b, 0x04, 0x24); // mov rax,[rsp]（tv_sec）
+        * (code + nn) = 0x48; // imul rax,rax,1000000000
+        * (code + (nn + 1)) = 0x69;
+        * (code + (nn + 2)) = 0xc0;
+        put32le(code, nn + 3, 1000000000);
+        nn += 7;
+        nn = cg_b5(code, nn, 0x48, 0x03, 0x44, 0x24, 0x08); // add rax,[rsp+8]（+tv_nsec）
+        nn = cg_b4(code, nn, 0x48, 0x83, 0xc4, 16); // add rsp,16
+        * (code + nn) = 0x41; // pop r11
+        * (code + (nn + 1)) = 0x5b;
+        nn += 2;
+        * (code + nn) = 0x59; // pop rcx
+        nn += 1;
+        return nn;
+    }
     // `@len(数组名)` / `@len(字符串字面量)` / `@len(字符串值)` → 常量长度
     if (ch == 64 and kw_at(src, *pos, "@len")) {
         *pos += 4;
