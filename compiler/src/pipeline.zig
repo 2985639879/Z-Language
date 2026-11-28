@@ -1289,6 +1289,49 @@ fn cacheStore(alloc: std.mem.Allocator, root: []const u8, key: []const u8, out_p
     const ok_path = std.fmt.allocPrint(alloc, "{s}/.ok", .{dir}) catch return;
     defer alloc.free(ok_path);
     std.fs.cwd().writeFile(.{ .sub_path = ok_path, .data = cache_fmt }) catch return;
+    // **淘汰旧条目**（M3-288 第 234 轮）：这个缓存以前**只写不删** —— 实测一次开发会话
+    // 就把它堆到 **30 GB / 17 119 个条目**（每个条目是一份约 1.8 MB 的产物）。
+    // 每次写入后按 mtime 保留最新 `CACHE_MAX_ENTRIES` 个，其余删掉；刚写入的这条
+    // 永不删除。删错了不会坏 —— 只是那一次要重新编译。
+    cachePrune(alloc, root, key);
+}
+
+/// 缓存保留上限（条目数）。每条约 1.8 MB ⇒ 64 条约 115 MB。
+const CACHE_MAX_ENTRIES: usize = 64;
+
+fn cachePrune(alloc: std.mem.Allocator, root: []const u8, keep_key: []const u8) void {
+    var dir = std.fs.cwd().openDir(root, .{ .iterate = true }) catch return;
+    defer dir.close();
+    const Ent = struct {
+        name: []u8,
+        mtime: i128,
+    };
+    var list = std.ArrayList(Ent).init(alloc);
+    defer {
+        for (list.items) |e| alloc.free(e.name);
+        list.deinit();
+    }
+    var it = dir.iterate();
+    while (it.next() catch return) |ent| {
+        if (ent.kind != .directory) continue;
+        const st = dir.statFile(ent.name) catch continue;
+        const dup = alloc.dupe(u8, ent.name) catch continue;
+        list.append(.{ .name = dup, .mtime = st.mtime }) catch alloc.free(dup);
+    }
+    if (list.items.len <= CACHE_MAX_ENTRIES) return;
+    const Ctx = struct {
+        fn less(_: void, a: Ent, b: Ent) bool {
+            return a.mtime < b.mtime;
+        }
+    };
+    std.sort.heap(Ent, list.items, {}, Ctx.less);
+    var excess = list.items.len - CACHE_MAX_ENTRIES;
+    for (list.items) |e| {
+        if (excess == 0) break;
+        if (std.mem.eql(u8, e.name, keep_key)) continue;
+        dir.deleteTree(e.name) catch continue;
+        excess -= 1;
+    }
 }
 
 fn buildWith(

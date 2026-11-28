@@ -10,6 +10,7 @@
 #   sh tools/clean.sh          # 清散落文件，保留 zig-out/bin/
 #   sh tools/clean.sh --all    # 连 zig-out/bin/ 一起清
 #   sh tools/clean.sh --dry    # 只列出来，不删
+#   sh tools/clean.sh --keep 8 # 缓存保留条数（默认 64）
 set -u
 
 OUT="${ZIG_OUT:-zig-out}"
@@ -54,3 +55,43 @@ fi
 # 大文件提醒：`bin/` 里的四个产物是正常的（z ≈ 18 MB、zide ≈ 12 MB、zself ≈ 4 MB、
 # zast ≈ 3 MB）。如果 `bin/` 之外还有 >1 MB 的单个文件，说明又有脚本往这里写了东西 ——
 # 默认清理会把它们都带走，所以**工具脚本请把日志写到临时目录**，不要写进 zig-out。
+
+# ---------------------------------------------------------------------------
+# **构建缓存淘汰**（M3-288 第 234 轮）
+#
+# `.zbuild-cache/` 是 `z build` 的产物缓存（每条 ≈ 1.8 MB 的可执行文件）。它以前
+# **只写不删**：实测一次开发会话就堆到 **30 GB / 17 119 条**，整个仓库 33 GB。
+# 现在两头都管：
+#   * `compiler/src/pipeline.zig` 的 `cacheStore()` 每次写入后按 mtime 淘汰，
+#     保留最新 `CACHE_MAX_ENTRIES`（64）条；
+#   * 这里再兜一次 —— 门禁结束时自动跑，把历史遗留的堆积也清掉。
+#
+# `--keep <N>` 可改保留条数（默认 64）。
+keep_n=64
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--keep" ]; then keep_n="$a"; fi
+    prev="$a"
+done
+
+CACHE="${Z_BUILD_CACHE:-.zbuild-cache}"
+if [ -d "$CACHE" ]; then
+    cb=$(du -sk "$CACHE" 2>/dev/null | cut -f1)
+    cn=$(ls -1 "$CACHE" 2>/dev/null | wc -l)
+    if [ "$dry" = 1 ]; then
+        if [ "$cn" -gt "$keep_n" ]; then
+            echo "would prune: $CACHE has $cn entries, keeping newest $keep_n"
+        else
+            echo "$CACHE: $cn entries, within budget ($keep_n)"
+        fi
+    elif [ "$cn" -gt "$keep_n" ]; then
+        # `ls -t` = 按 mtime 新到旧；跳过前 keep_n 个，其余删掉
+        ls -t "$CACHE" | tail -n +$((keep_n + 1)) | while IFS= read -r d; do
+            [ -n "$d" ] && rm -rf "$CACHE/$d"
+        done
+        ca=$(du -sk "$CACHE" 2>/dev/null | cut -f1)
+        echo "clean.sh: pruned $CACHE $((cb / 1024)) MB ($cn entries) -> $((ca / 1024)) MB ($(ls -1 "$CACHE" 2>/dev/null | wc -l) entries)"
+    else
+        echo "clean.sh: $CACHE $((cb / 1024)) MB, $cn entries (within budget)"
+    fi
+fi
