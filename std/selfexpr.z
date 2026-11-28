@@ -24102,11 +24102,16 @@ fn fe_cmp(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 left = cg_b3(code, left, 0x0f, 0x97, 0xc0); // seta al（无序⇒CF=1⇒假）
             } else if (setcc == 0x9d) {
                 left = cg_b3(code, left, 0x0f, 0x93, 0xc0); // setae al（无序⇒CF=1⇒假）
+            } else if (setcc == 0x94) {
+                // `==`：ZF=1 **且** 非无序（`NaN == x` 必须为假）
+                left = cg_b3(code, left, 0x0f, 0x94, 0xc0); // sete al
+                left = cg_b3(code, left, 0x0f, 0x9b, 0xc1); // setnp cl
+                left = cg_b2(code, left, 0x20, 0xc8); // and al,cl
             } else {
-                fe_diag("selfexpr", "error[E0901]: f64 的 `==` / `!=`: ", src, lstart, *pos -
-                    lstart, "：--cc=self 支持 f64 的 `<` `<=` `>` `>=`；相等比较要处理 NaN 组合");
-                * err = true;
-                return left;
+                // `!=`：ZF=0 **或** 无序（`NaN != x` 必须为真）—— IEEE 语义，与 C 一致
+                left = cg_b3(code, left, 0x0f, 0x95, 0xc0); // setne al
+                left = cg_b3(code, left, 0x0f, 0x9a, 0xc1); // setp cl
+                left = cg_b2(code, left, 0x08, 0xc8); // or al,cl
             }
             left = cg_b3(code, left, 0x0f, 0xb6, 0xc0); // movzbl eax,al
             lstart = frstart;

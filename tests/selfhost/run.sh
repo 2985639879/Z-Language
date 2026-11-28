@@ -11902,6 +11902,8 @@ fn main() -> i32 {
     if (b <= a) { c = c + 100; }
     if (n < 1.0) { c = c + 1000; }
     if (n >= 1.0) { c = c + 10000; }
+    if (a != b) { c = c + 100000; }
+    if (n == n) { c = c + 1000000; }
     io.print_int(c); io.newline();
     return 0;
 }
@@ -11917,7 +11919,7 @@ ZEOF
         "$TMP/f64num.bin" > "$TMP/f64num.selfout" 2>&1 || true
         cmp -s "$TMP/f64num.refout" "$TMP/f64num.selfout" || f64_bad="stdout-diff"
         # 钉住：NaN 的三个比较都必须是假（1111），四则各自的值也在里面
-        grep -q "^111$" "$TMP/f64num.selfout" || f64_bad="$f64_bad pinned-111-missing"
+        grep -q "^100111$" "$TMP/f64num.selfout" || f64_bad="$f64_bad pinned-100111-missing"
     fi
     # `%` 必须具名拒绝且不产出二进制
     printf 'module main;\nfn main() -> i32 {\n    var x: f64 = 1.5;\n    var y = x %% 2.0;\n    return 0;\n}\n' > "$TMP/f64mod.z"
@@ -11930,7 +11932,7 @@ ZEOF
         f64_bad="$f64_bad mod(not-an-explicit-refusal)"
     fi
     if [ -z "$f64_bad" ]; then
-        ok "f64: literals, casts, + - * / and < <= > >= (incl. NaN) match the reference byte for byte; % refuses by name"
+        ok "f64: literals, casts, + - * / and all six comparisons (incl. NaN) match the reference byte for byte; % refuses by name"
     else
         bad "f64 numerics regressed:$f64_bad"
     fi
