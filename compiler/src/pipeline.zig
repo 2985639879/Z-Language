@@ -1695,9 +1695,48 @@ fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
 /// 自举完成度的度量是 `tools/ccself_diff.sh` 的 `refused` 计数：把它压到 0 才算真正
 /// 不需要 Zig。**不要**在这里加任何自动回退。
 pub fn build(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
-    if (opts.cc_self) return buildSelfHosted(alloc, opts);
-    const r = try buildTimed(alloc, opts);
-    return r.path;
+    const path = if (opts.cc_self) try buildSelfHosted(alloc, opts) else (try buildTimed(alloc, opts)).path;
+    // **构建后自动清扫**（M3-288 第 237 轮）：`zig-out` 根目录的散落文件、以及 `build/`
+    // 里超过 1 小时的中间产物，在这里顺手清掉 —— 不需要谁记得跑 `tools/clean.sh`。
+    // 只删**可重建**的东西；`zig-out/bin/`（构建产物）与 `.zbuild-cache` 的条目一律不动
+    // （缓存有它自己的写入时淘汰策略，见 `cacheStore`）。
+    sweepOutputDirs();
+    return path;
+}
+
+/// 见 `build()` 的说明。**绝不报错**：清理失败不能影响构建结果。
+fn sweepOutputDirs() void {
+    // 1) `zig-out`：只留 `bin/`。
+    if (std.fs.cwd().openDir("zig-out", .{ .iterate = true })) |d| {
+        var dir = d;
+        defer dir.close();
+        var it = dir.iterate();
+        while (true) {
+            const ent = (it.next() catch break) orelse break;
+            if (std.mem.eql(u8, ent.name, "bin")) continue;
+            switch (ent.kind) {
+                .directory => dir.deleteTree(ent.name) catch {},
+                else => dir.deleteFile(ent.name) catch {},
+            }
+        }
+    } else |_| {}
+    // 2) `build/`：只删**1 小时前**的条目（正在跑的构建/测试不会被误伤）。
+    if (std.fs.cwd().openDir("build", .{ .iterate = true })) |d| {
+        var dir = d;
+        defer dir.close();
+        const hour_ns: i128 = 3600 * std.time.ns_per_s;
+        const now = std.time.nanoTimestamp();
+        var it = dir.iterate();
+        while (true) {
+            const ent = (it.next() catch break) orelse break;
+            const st = dir.statFile(ent.name) catch continue;
+            if (now - st.mtime <= hour_ns) continue;
+            switch (ent.kind) {
+                .directory => dir.deleteTree(ent.name) catch {},
+                else => dir.deleteFile(ent.name) catch {},
+            }
+        }
+    } else |_| {}
 }
 
 /// Parse + check only; no C, no binary.

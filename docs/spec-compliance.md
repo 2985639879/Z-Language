@@ -9415,3 +9415,41 @@ reclaim: sh tools/clean.sh        # zig-out strays + build/ + cache eviction
 
 `sh -n tools/clean.sh` rc=0；`--report` / `--dry` / 默认实跑三种模式都正确；
 **完整门禁 219 passed / 0 failed**。
+
+## 附 544：M3-288（2026-11-28）— 清理做到**每次 `z build` 之后自动跑**（不再依赖谁记得跑脚本）
+
+附 541–543 把清理做成了"门禁末尾自动跑"，但用户反馈的是**日常构建**也在堆。所以把清扫接进了
+构建本身：
+
+### 改法
+
+`compiler/src/pipeline.zig` 的 `pub fn build()` 在**构建成功后**调 `sweepOutputDirs()`：
+
+1. **`zig-out/` 根目录**：只保留 `bin/`，其余（散落文件/子目录）一律删；
+2. **`build/`**：删掉**修改时间超过 1 小时**的条目（正在跑的构建/测试不会被误伤）。
+
+**只删可重建的东西**：`zig-out/bin/`（构建产物）与 `.zbuild-cache` 的条目**一律不动**
+（缓存有自己的写入时淘汰，见附 541）。清扫**绝不报错** —— 清理失败不能影响构建结果。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 造一个 `zig-out/stray_test.txt` 后跑 `z build examples/hello.z` | **自动消失**，`bin/` 保留 ✅ |
+| `zig build`（工具链本体）| 无错误 ✅ |
+| **完整门禁（会跑几十次 `z build`）** | **219 passed / 0 failed** ✅ |
+
+### 现在"自动"覆盖到的三个时机
+
+| 时机 | 动作 |
+|---|---|
+| **每次 `z build` 之后** | 清 `zig-out` 散落项 + 清 `build/` 里 1 小时前的条目 |
+| **每次写入缓存** | `.zbuild-cache` 淘汰到 64 条（附 541）|
+| **每次门禁结束** | `tools/clean.sh` 兜底跑一遍（附 542）|
+
+外加 `tools/clean.sh --report` 看清全部占用与归属、`--all` 极限回收（Zig 全局缓存 1.9 GB）。
+
+### 关于 `.zig-out`
+
+再确认：全仓库 `find`（不限深度）**没有 `.zig-out` 这个目录**；`zig-cache` 只有 8 KB。
+当前仓库 **2.9 GB**，其中 1.9 GB 是 Zig 全局缓存（`--all` 才回收，删了下次构建变慢）。
