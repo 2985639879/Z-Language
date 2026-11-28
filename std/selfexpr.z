@@ -23891,19 +23891,9 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 // `cg_mid_wcheck` 里的 `cmp` 会**改掉 CF** —— 顺序颠倒时 `jc` 读到的是
                 // `cmp rax,256` 的进位，`u8 245+5`（=250，完全合法）被**假陷阱**。
                 // 这是本项目第三次"检查之间互相踩标志位"，顺序纪律写在这里。
-                // **窄宽度时 `jo` 是死检查**（M3-288 第 226 轮）：`mwc` 是**真正的窄**宽度
-                // （i8/i16/i32/u8/u16/u32，每个都装得下 32 位）时，两操作数的 64 位和/差
-                // 不可能溢出 i64 ⇒ `jo` 永不触发；宽度越界由下面的 `cg_mid_wcheck` 负责。
-                // **注意**：i64(129)/u64(128) 的 `mwc` 也非零，它们的 64 位溢出必须靠
-                // `jo`/`jc`（第一版用 `mwc == 0` 判断，把 i64 的检查也删了 —— 门禁的
-                // 64 位溢出用例当场抓住，未流出静默错值）。
-                let mnarrow: bool = (mwc == 16 or mwc == 17 or mwc == 32 or mwc == 33 or mwc == 64 or
-                    mwc == 65);
-                if (not mnarrow) {
-                    left = cg_ovf_jno(code, left, ctx, awide, err);
-                    if (*err) {
-                        return left;
-                    }
+                left = cg_ovf_jno(code, left, ctx, awide, err);
+                if (*err) {
+                    return left;
                 }
                 left = cg_mid_wcheck(code, left, ctx, mwc, err);
                 if (*err) {
@@ -23922,14 +23912,9 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 // （`mov rcx,rax; shl; sar`），插在中间会把差值改坏 —— 这正是差分测试当场抓到的
                 // 静默错值（`sub=-40` 变成 `-49`）。`jo` 要在 `sub` 之后立刻读标志位，
                 // 而 `mov` 不改标志位，所以"先 jo、再搬值、最后范围检查"是安全顺序。
-                let mnarrow2: bool = (mwc == 16 or mwc == 17 or mwc == 32 or mwc == 33 or mwc == 64 or
-                    mwc == 65);
-                if (not mnarrow2) {
-                    left = cg_ovf_jno(code, left, ctx, awide, err);
-                    if (*err) {
-                        return left;
-                    }
-                }
+                left = cg_ovf_jno(code, left, ctx, awide, err);
+                if (*err) {
+                    return left;
                 }
                 left = cg_b3(code, left, 0x48, 0x89, 0xc8); // mov rax,rcx
                 left = cg_mid_wcheck(code, left, ctx, mwc, err);
