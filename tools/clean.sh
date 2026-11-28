@@ -46,6 +46,22 @@ for p in "$OUT"/* "$OUT"/.[!.]*; do
 done
 after=$(du -sk "$OUT" 2>/dev/null | cut -f1)
 
+# `--all` 额外回收**可重建但会让下次构建变慢**的东西：Zig 的全局缓存（1.9 GB）与
+# `.tmp/` 里的调试产物。默认不动它们 —— 删掉 zig 缓存会让下一次 `zig build` 全量重编。
+if [ "$keep_bin" = 0 ]; then
+    for extra in .cache .tmp; do
+        if [ -d "$extra" ]; then
+            eb=$(du -sk "$extra" 2>/dev/null | cut -f1)
+            if [ "$dry" = 1 ]; then
+                echo "would remove: $extra ($((eb / 1024)) MB) — regenerable, next build slower"
+            else
+                rm -rf "$extra"
+                echo "clean.sh: removed $extra ($((eb / 1024)) MB) — regenerable, next build slower"
+            fi
+        fi
+    done
+fi
+
 if [ "$dry" = 1 ]; then
     echo "clean.sh: $n item(s) would be removed (dry run)"
 else
@@ -73,6 +89,27 @@ for a in "$@"; do
     if [ "$prev" = "--keep" ]; then keep_n="$a"; fi
     prev="$a"
 done
+
+# ---------------------------------------------------------------------------
+# **构建中间产物 `build/`**（M3-288 第 235 轮）
+#
+# `z build` / 门禁会在 `build/` 里留下测试二进制与 `zrt_*.o` —— 实测 **414 MB**。
+# 它们全部可重建（`z build` 有自己的产物缓存 `.zbuild-cache`，不依赖这里）。
+# 只删**修改时间超过 1 小时**的条目：正在跑的构建/测试不会被误伤。
+BUILD="${Z_BUILD_DIR:-build}"
+if [ -d "$BUILD" ]; then
+    bb=$(du -sk "$BUILD" 2>/dev/null | cut -f1)
+    bn=$(find "$BUILD" -mindepth 1 -maxdepth 1 -mmin +60 2>/dev/null | wc -l)
+    if [ "$dry" = 1 ]; then
+        echo "would prune: $BUILD has $bn item(s) older than 1h ($((bb / 1024)) MB total)"
+    elif [ "$bn" -gt 0 ]; then
+        find "$BUILD" -mindepth 1 -maxdepth 1 -mmin +60 -exec rm -rf {} + 2>/dev/null
+        ba=$(du -sk "$BUILD" 2>/dev/null | cut -f1)
+        echo "clean.sh: pruned $BUILD $((bb / 1024)) MB -> $((ba / 1024)) MB ($bn item(s))"
+    else
+        echo "clean.sh: $BUILD $((bb / 1024)) MB (all recent, left alone)"
+    fi
+fi
 
 CACHE="${Z_BUILD_CACHE:-.zbuild-cache}"
 if [ -d "$CACHE" ]; then
