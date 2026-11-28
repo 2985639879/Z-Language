@@ -1661,8 +1661,16 @@ fn skip_struct_decls(src: str, pos: *mut usize) -> void {
     }
 }
 
-fn ce_zero_usize() -> [296]usize {
-    return [296]usize{
+fn ce_zero_usize() -> [304]usize {
+    return [304]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -14525,6 +14533,13 @@ const RX_SC_L: usize = 257;
 const RX_SC_S: usize = 258;
 const RX_SC_N: usize = 259;
 const RX_G: usize = 264;
+/// **内联别名表**（M3-288 第 245 轮）：pass 把"函数体就是 `return <expr>;`"的小函数
+/// **在 IR 层展开** —— 形参名绑定到实参节点，`rx_e_prim` 解析到的标识符命中别名时
+/// 直接返回那个节点。最多 2 个形参（覆盖 `add2` / `max2` 这类）。
+const RX_AL_N: usize = 296;
+const RX_AL_OFF: usize = 297; // [2]
+const RX_AL_LEN: usize = 299; // [2]
+const RX_AL_NODE: usize = 301; // [2]
 const RXK_CMP: usize = 6; // 循环条件是否按**无符号**比较（1 = 是）
 
 /// 表达式节点类型。
@@ -15279,6 +15294,152 @@ fn rx_inv_cop(op: usize) -> usize {
     return 4;
 }
 
+/// **窄形态内联**（M3-288 第 245 轮）：把 `NAME(x, y)` 展开成 `x <op> y`。
+/// 只接受**恰好两个标量形参**、函数体是 `{ return <形参1> <op> <形参2>; }` 的函数
+/// —— 正好覆盖 `add2(a,b) = a + b` / `max2` / `min2` 这类。
+/// 成功时 `*p` 前进到调用**之后**、`*out` 是展开后的二元节点。
+/// 为什么值得：循环体里只要有调用，整个提升就放弃了（`add2` 调用循环实测 3.79×）；
+/// 把这种"表达式函数"在 IR 层展开后，循环就能进寄存器。
+fn rx_inline_binop(st: *mut usize, src: str, p: *mut usize, fi: usize, so: *mut usize, sl: *mut usize,
+    ns: usize, ctx: *mut usize, out: *mut usize, ok: *mut bool) -> bool {
+    if (fi >= *(ctx + FE_CTX_FN_N)) {
+        return false;
+    }
+    let no = *(ctx + FE_CTX_FN_O + fi);
+    let nl = *(ctx + FE_CTX_FN_L + fi);
+    var s = no + nl;
+    ce_skip_ws(src, &mut s);
+    if (ce_peek(src, s) != 40) {
+        return false;
+    }
+    s += 1;
+    // 形参 1
+    ce_skip_ws(src, &mut s);
+    let p1o = s;
+    let p1a = sx_scan_ident(src, s);
+    if (p1a == p1o) {
+        return false;
+    }
+    s = p1a;
+    ce_skip_ws(src, &mut s);
+    if (ce_peek(src, s) != 58) {
+        return false;
+    }
+    s += 1;
+    ce_skip_ws(src, &mut s);
+    let t1a = sx_scan_ident(src, s);
+    if (t1a == s) {
+        return false;
+    }
+    s = t1a;
+    ce_skip_ws(src, &mut s);
+    if (ce_peek(src, s) != 44) {
+        return false; // 只认恰好两个形参
+    }
+    s += 1;
+    // 形参 2
+    ce_skip_ws(src, &mut s);
+    let p2o = s;
+    let p2a = sx_scan_ident(src, s);
+    if (p2a == p2o) {
+        return false;
+    }
+    s = p2a;
+    ce_skip_ws(src, &mut s);
+    if (ce_peek(src, s) != 58) {
+        return false;
+    }
+    s += 1;
+    ce_skip_ws(src, &mut s);
+    let t2a = sx_scan_ident(src, s);
+    if (t2a == s) {
+        return false;
+    }
+    s = t2a;
+    ce_skip_ws(src, &mut s);
+    if (ce_peek(src, s) != 41) {
+        return false;
+    }
+    s += 1;
+    // 可选返回类型
+    ce_skip_ws(src, &mut s);
+    if (ce_peek(src, s) == 45 and ce_peek(src, s + 1) == 62) {
+        s += 2;
+        ce_skip_ws(src, &mut s);
+        let ra = sx_scan_ident(src, s);
+        if (ra == s) {
+            return false;
+        }
+        s = ra;
+        ce_skip_ws(src, &mut s);
+    }
+    if (ce_peek(src, s) != 123) {
+        return false;
+    }
+    s += 1;
+    ce_skip_ws(src, &mut s);
+    if (not kw_at(src, s, "return")) {
+        return false;
+    }
+    s += 6;
+    ce_skip_ws(src, &mut s);
+    // 体：`<p1> <op> <p2> ;`
+    let b1o = s;
+    let b1a = sx_scan_ident(src, s);
+    if (b1a - b1o != p1a - p1o or not str_eq_at(src, b1o, p1o, p1a - p1o)) {
+        return false;
+    }
+    s = b1a;
+    ce_skip_ws(src, &mut s);
+    let opc = ce_peek(src, s);
+    if (opc != 43 and opc != 45 and opc != 42 and opc != 47 and opc != 37) {
+        return false;
+    }
+    s += 1;
+    ce_skip_ws(src, &mut s);
+    let b2o = s;
+    let b2a = sx_scan_ident(src, s);
+    if (b2a - b2o != p2a - p2o or not str_eq_at(src, b2o, p2o, p2a - p2o)) {
+        return false;
+    }
+    s = b2a;
+    ce_skip_ws(src, &mut s);
+    if (ce_peek(src, s) != 59) {
+        return false;
+    }
+    s += 1;
+    // ---- 实参 ----
+    var cq = sx_scan_ident(src, *p);
+    ce_skip_ws(src, &mut cq);
+    if (ce_peek(src, cq) != 40) {
+        return false;
+    }
+    cq += 1;
+    ce_skip_ws(src, &mut cq);
+    let a1 = rx_e_add(st, src, &mut cq, so, sl, ns, ctx, ok);
+    if (not *ok or a1 == usize_max()) {
+        return false;
+    }
+    ce_skip_ws(src, &mut cq);
+    if (ce_peek(src, cq) != 44) {
+        return false;
+    }
+    cq += 1;
+    ce_skip_ws(src, &mut cq);
+    let a2 = rx_e_add(st, src, &mut cq, so, sl, ns, ctx, ok);
+    if (not *ok or a2 == usize_max()) {
+        return false;
+    }
+    ce_skip_ws(src, &mut cq);
+    if (ce_peek(src, cq) != 41) {
+        return false;
+    }
+    cq += 1;
+    * out = rx_new(st, RXK_BIN, 0, 0, opc as usize, a1, a2);
+    * p = cq;
+    return true;
+}
+
 fn rx_wclass(ctx: *mut usize, sym: usize) -> usize {
     if (sym == usize_max()) {
         return RXW_NONE;
@@ -15711,6 +15872,15 @@ fn rx_e_prim(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut u
     }
     * p = a;
     let l = a - o;
+    // **内联别名**（见 RX_AL_*）：命中直接返回绑定的实参节点
+    let alc = rx_rd(st, RX_AL_N);
+    var ali: usize = 0;
+    while (ali < alc) {
+        if (rx_rd(st, RX_AL_OFF + ali) == o and rx_rd(st, RX_AL_LEN + ali) == l) {
+            return rx_rd(st, RX_AL_NODE + ali);
+        }
+        ali += 1;
+    }
     let sym = rx_sym_find(st, so, sl, ns, src, o, l);
     if (sym == usize_max()) {
         *ok = false;
@@ -16542,7 +16712,30 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             p += 2;
         }
         ce_skip_ws(src, &mut p);
-        let e = rx_e_add(st, src, &mut p, so, sl, ns, ctx, &mut ok);
+        var e = usize_max();
+        var inl = false;
+        // **先试窄形态内联**（M3-288 第 245 轮）：`t = add2(t, i)` → `t = t + i`
+        if (sc_tk_start(src, p)) {
+            let io2 = p;
+            let ia2 = sx_scan_ident(src, p);
+            var iq2 = ia2;
+            ce_skip_ws(src, &mut iq2);
+            if (ia2 > io2 and ce_peek(src, iq2) == 40) {
+                let nfn2 = *(ctx + FE_CTX_FN_N);
+                var kf: usize = 0;
+                while (kf < nfn2) {
+                    if (*(ctx + FE_CTX_FN_L + kf) == ia2 - io2 and str_eq_at(src, *(ctx +
+                        FE_CTX_FN_O + kf), io2, ia2 - io2)) {
+                        inl = rx_inline_binop(st, src, &mut p, kf, so, sl, ns, ctx, &mut e, &mut ok);
+                        break;
+                    }
+                    kf += 1;
+                }
+            }
+        }
+        if (not inl) {
+            e = rx_e_add(st, src, &mut p, so, sl, ns, ctx, &mut ok);
+        }
         if (not ok or e == usize_max()) {
             return false;
         }
