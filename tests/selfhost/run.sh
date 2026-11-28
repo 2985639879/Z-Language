@@ -11809,6 +11809,11 @@ else
     bad "stage-2 calc gate: backend missing"
 fi
 
+# **自动清理**（M3-288 第 233 轮）：`zig-out` 根目录的散落文件（日志/临时产物）在每次
+# 门禁结束时自动清掉；`zig-out/bin/` 的构建产物（z / zide / zself / zast）保留。
+# 之所以做成"门禁自带"：这是仓库里**每次都会跑**的入口，不需要谁记得手动 clean。
+sh tools/clean.sh >/dev/null 2>&1 || true
+
 echo
 echo "selfhost tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1
