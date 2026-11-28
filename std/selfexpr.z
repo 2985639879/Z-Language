@@ -15294,13 +15294,14 @@ fn rx_inv_cop(op: usize) -> usize {
     return 4;
 }
 
-/// **窄形态内联**（M3-288 第 245 轮）：把 `NAME(x, y)` 展开成 `x <op> y`。
-/// 只接受**恰好两个标量形参**、函数体是 `{ return <形参1> <op> <形参2>; }` 的函数
-/// —— 正好覆盖 `add2(a,b) = a + b` / `max2` / `min2` 这类。
-/// 成功时 `*p` 前进到调用**之后**、`*out` 是展开后的二元节点。
-/// 为什么值得：循环体里只要有调用，整个提升就放弃了（`add2` 调用循环实测 3.79×）；
-/// 把这种"表达式函数"在 IR 层展开后，循环就能进寄存器。
-fn rx_inline_binop(st: *mut usize, src: str, p: *mut usize, fi: usize, so: *mut usize, sl: *mut usize,
+/// **表达式内联**（M3-288 第 245–246 轮）：把 `NAME(args)` 展开成函数体的表达式。
+/// 只接受**顶层函数**、**0–2 个标量形参**、函数体是 `{ return <expr>; }`。
+/// 做法：先把实参解析成节点、绑到别名表（`RX_AL_*`），再在**函数体源码位置**上用
+/// `rx_e_add` 解析表达式 —— 形参标识符命中别名就直接取到实参节点，于是形参名
+/// 在体里出现几次、出现在什么位置都不影响正确性。
+/// 成功时 `*p` 前进到调用**之后**、`*out` 是展开后的表达式节点。
+/// 为什么值得：循环体里只要有调用，整个提升就放弃（`add2` 循环实测 3.79×）。
+fn rx_inline_expr(st: *mut usize, src: str, p: *mut usize, fi: usize, so: *mut usize, sl: *mut usize,
     ns: usize, ctx: *mut usize, out: *mut usize, ok: *mut bool) -> bool {
     if (fi >= *(ctx + FE_CTX_FN_N)) {
         return false;
@@ -15313,55 +15314,49 @@ fn rx_inline_binop(st: *mut usize, src: str, p: *mut usize, fi: usize, so: *mut 
         return false;
     }
     s += 1;
-    // 形参 1
+    // ---- 形参名（0–2 个）----
+    var np: usize = 0;
     ce_skip_ws(src, &mut s);
-    let p1o = s;
-    let p1a = sx_scan_ident(src, s);
-    if (p1a == p1o) {
-        return false;
+    while (ce_peek(src, s) != 41) {
+        if (np >= 2) {
+            return false; // 超过两个形参：不内联
+        }
+        let po = s;
+        let pa = sx_scan_ident(src, s);
+        if (pa == po) {
+            return false;
+        }
+        s = pa;
+        ce_skip_ws(src, &mut s);
+        if (ce_peek(src, s) != 58) {
+            return false; // `:`
+        }
+        s += 1;
+        ce_skip_ws(src, &mut s);
+        let ta = sx_scan_ident(src, s);
+        if (ta == s) {
+            return false;
+        }
+        s = ta;
+        rx_wr(st, RX_AL_OFF + np, po);
+        rx_wr(st, RX_AL_LEN + np, pa - po);
+        np += 1;
+        ce_skip_ws(src, &mut s);
+        if (ce_peek(src, s) == 44) {
+            s += 1;
+            ce_skip_ws(src, &mut s);
+            continue;
+        }
+        if (ce_peek(src, s) != 41) {
+            return false;
+        }
+        break;
     }
-    s = p1a;
-    ce_skip_ws(src, &mut s);
-    if (ce_peek(src, s) != 58) {
-        return false;
-    }
-    s += 1;
-    ce_skip_ws(src, &mut s);
-    let t1a = sx_scan_ident(src, s);
-    if (t1a == s) {
-        return false;
-    }
-    s = t1a;
-    ce_skip_ws(src, &mut s);
-    if (ce_peek(src, s) != 44) {
-        return false; // 只认恰好两个形参
-    }
-    s += 1;
-    // 形参 2
-    ce_skip_ws(src, &mut s);
-    let p2o = s;
-    let p2a = sx_scan_ident(src, s);
-    if (p2a == p2o) {
-        return false;
-    }
-    s = p2a;
-    ce_skip_ws(src, &mut s);
-    if (ce_peek(src, s) != 58) {
-        return false;
-    }
-    s += 1;
-    ce_skip_ws(src, &mut s);
-    let t2a = sx_scan_ident(src, s);
-    if (t2a == s) {
-        return false;
-    }
-    s = t2a;
-    ce_skip_ws(src, &mut s);
     if (ce_peek(src, s) != 41) {
         return false;
     }
     s += 1;
-    // 可选返回类型
+    // ---- 可选返回类型 + `{` ----
     ce_skip_ws(src, &mut s);
     if (ce_peek(src, s) == 45 and ce_peek(src, s + 1) == 62) {
         s += 2;
@@ -15383,59 +15378,54 @@ fn rx_inline_binop(st: *mut usize, src: str, p: *mut usize, fi: usize, so: *mut 
     }
     s += 6;
     ce_skip_ws(src, &mut s);
-    // 体：`<p1> <op> <p2> ;`
-    let b1o = s;
-    let b1a = sx_scan_ident(src, s);
-    if (b1a - b1o != p1a - p1o or not str_eq_at(src, b1o, p1o, p1a - p1o)) {
-        return false;
-    }
-    s = b1a;
-    ce_skip_ws(src, &mut s);
-    let opc = ce_peek(src, s);
-    if (opc != 43 and opc != 45 and opc != 42 and opc != 47 and opc != 37) {
-        return false;
-    }
-    s += 1;
-    ce_skip_ws(src, &mut s);
-    let b2o = s;
-    let b2a = sx_scan_ident(src, s);
-    if (b2a - b2o != p2a - p2o or not str_eq_at(src, b2o, p2o, p2a - p2o)) {
-        return false;
-    }
-    s = b2a;
-    ce_skip_ws(src, &mut s);
-    if (ce_peek(src, s) != 59) {
-        return false;
-    }
-    s += 1;
-    // ---- 实参 ----
+    let body_start = s;
+    // ---- 实参：从**调用点**解析 ----
     var cq = sx_scan_ident(src, *p);
     ce_skip_ws(src, &mut cq);
     if (ce_peek(src, cq) != 40) {
         return false;
     }
     cq += 1;
-    ce_skip_ws(src, &mut cq);
-    let a1 = rx_e_add(st, src, &mut cq, so, sl, ns, ctx, ok);
-    if (not *ok or a1 == usize_max()) {
-        return false;
-    }
-    ce_skip_ws(src, &mut cq);
-    if (ce_peek(src, cq) != 44) {
-        return false;
-    }
-    cq += 1;
-    ce_skip_ws(src, &mut cq);
-    let a2 = rx_e_add(st, src, &mut cq, so, sl, ns, ctx, ok);
-    if (not *ok or a2 == usize_max()) {
-        return false;
+    var ai: usize = 0;
+    while (ai < np) {
+        ce_skip_ws(src, &mut cq);
+        let an = rx_e_add(st, src, &mut cq, so, sl, ns, ctx, ok);
+        if (not *ok or an == usize_max()) {
+            return false;
+        }
+        rx_wr(st, RX_AL_NODE + ai, an);
+        ai += 1;
+        ce_skip_ws(src, &mut cq);
+        if (ai < np) {
+            if (ce_peek(src, cq) != 44) {
+                return false;
+            }
+            cq += 1;
+        }
     }
     ce_skip_ws(src, &mut cq);
     if (ce_peek(src, cq) != 41) {
         return false;
     }
     cq += 1;
-    * out = rx_new(st, RXK_BIN, 0, 0, opc as usize, a1, a2);
+    // ---- 函数体表达式（别名生效）----
+    rx_wr(st, RX_AL_N, np);
+    var bp = body_start;
+    let e = rx_e_add(st, src, &mut bp, so, sl, ns, ctx, ok);
+    rx_wr(st, RX_AL_N, 0); // 立刻清掉，别影响后面的解析
+    if (not *ok or e == usize_max()) {
+        return false;
+    }
+    ce_skip_ws(src, &mut bp);
+    if (ce_peek(src, bp) != 59) {
+        return false; // `;`
+    }
+    bp += 1;
+    ce_skip_ws(src, &mut bp);
+    if (ce_peek(src, bp) != 125) {
+        return false; // `}` —— 体里只允许这一条 return
+    }
+    * out = e;
     * p = cq;
     return true;
 }
@@ -15876,7 +15866,9 @@ fn rx_e_prim(st: *mut usize, src: str, p: *mut usize, so: *mut usize, sl: *mut u
     let alc = rx_rd(st, RX_AL_N);
     var ali: usize = 0;
     while (ali < alc) {
-        if (rx_rd(st, RX_AL_OFF + ali) == o and rx_rd(st, RX_AL_LEN + ali) == l) {
+        // **按名字文本**比较：形参名在**签名**里，被解析的标识符在**函数体**里，
+        // 偏移必然不同，只能比长度 + 逐字节内容。
+        if (rx_rd(st, RX_AL_LEN + ali) == l and str_eq_at(src, o, rx_rd(st, RX_AL_OFF + ali), l)) {
             return rx_rd(st, RX_AL_NODE + ali);
         }
         ali += 1;
@@ -16726,7 +16718,7 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
                 while (kf < nfn2) {
                     if (*(ctx + FE_CTX_FN_L + kf) == ia2 - io2 and str_eq_at(src, *(ctx +
                         FE_CTX_FN_O + kf), io2, ia2 - io2)) {
-                        inl = rx_inline_binop(st, src, &mut p, kf, so, sl, ns, ctx, &mut e, &mut ok);
+                        inl = rx_inline_expr(st, src, &mut p, kf, so, sl, ns, ctx, &mut e, &mut ok);
                         break;
                     }
                     kf += 1;
