@@ -24074,6 +24074,27 @@ fn cg_wcheck_signed(code: *mut u8, c0: usize, ctx: *mut usize, wcode: usize, err
     // 只在 i32（wcode==65，3 字节 `movsxd` 形态）且**前 12 字节正好**是
     // `movsxd rcx,eax` + `cmp rax,rcx` + `jne rel32` 时跳过；其它宽度形态长度不同，
     // 判据不匹配 ⇒ 照旧发（保守）。
+    // **i8 / i16 的重复检查**（第 225 轮）：setup 是 `movsbq|movswq rcx,al|ax`（4 字节）
+    // + `cmp rax,rcx`（3 字节），后面的跳转实测有两种形态：`jne rel32`（6）与 `je rel8`（2）。
+    // 两种都要认 —— 只认一种的话 peephole 根本不生效（第 224 轮的教训）。
+    if ((wcode == 17 or wcode == 33) and c0 >= 13) {
+        let m1: u8 = if (wcode == 17) {
+            0xbe
+        } else {
+            0xbf
+        };
+        if (*(code + (c0 - 13)) == 0x48 and *(code + (c0 - 12)) == 0x0f and *(code + (c0 - 11))
+            == m1 and *(code + (c0 - 10)) == 0xc8 and *(code + (c0 - 9)) == 0x48 and *(code + (c0 -
+            8)) == 0x39 and *(code + (c0 - 7)) == 0xc1 and *(code + (c0 - 6)) == 0x0f and *(code + (
+            c0 - 5)) == 0x85) {
+            return c0;
+        }
+        if (*(code + (c0 - 9)) == 0x48 and *(code + (c0 - 8)) == 0x0f and *(code + (c0 - 7)) ==
+            m1 and *(code + (c0 - 6)) == 0xc8 and *(code + (c0 - 5)) == 0x48 and *(code + (c0 - 4))
+            == 0x39 and *(code + (c0 - 3)) == 0xc1 and *(code + (c0 - 2)) == 0x74) {
+            return c0;
+        }
+    }
     if (wcode == 65 and c0 >= 12 and *(code + (c0 - 12)) == 0x48 and *(code + (c0 - 11)) == 0x63
         and *(code + (c0 - 10)) == 0xc8 and *(code + (c0 - 9)) == 0x48 and *(code + (c0 - 8)) ==
         0x39 and *(code + (c0 - 7)) == 0xc1 and *(code + (c0 - 6)) == 0x0f and *(code + (c0 - 5)) ==
