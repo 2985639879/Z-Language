@@ -10480,3 +10480,42 @@ self = 3/7/9/10/0/4/1234567890122/1234567890123/42/50/1/3/   ✅
 ### 五、接下来
 
 `@print_f`（输出）⇒ 然后重新跑差分确认 **refused 20 → 19**（`core_math` 应转 identical）。
+
+## 附 568：M3-288（2026-11-29）— 差分确认 **identical 90 → 91 / refused 20 → 19**
+
+`core.clamp_f64` / `abs_f64` 落地后重跑差分工具：
+
+```
+ccself-diff: identical 91, differs 0, refused 19, skipped 0
+ccself-diff: refused-unnamed 0 (counted in differs)
+```
+
+**`tests/cases/core_math.z` 从 `refused` 变成 `identical`** —— 这是本 session 第一次真正**减少**
+自举通道的拒绝数量（前面几轮都是"修 bug / 加保护"，没有改变总数）。`differs 0` 与
+`refused-unnamed 0` 保持不变 ⇒ 没有引入任何静默错值。
+
+### 剩下的 19 个（按根因）
+
+| 组 | 数量 | 缺什么 |
+|---|---|---|
+| 泛型 | 6 | 单态化 |
+| f64 家族（tls*/x25519 等）| 6 | **`@print_f`**（在生成代码里做 double→十进制；自举通道没有运行时符号可调，只发系统调用 ⇒ 需要自己实现格式化，约 200 行）+ 可能还缺 `%`/`==` |
+| 并发 | 3 | 线程/通道运行时 |
+| dyn 分发 | 1 | `dyn` 构造 |
+| import 白名单 | 1 | `std.collections`（依赖 class）|
+| `x509_parse` 固定面 | 1 | `std.obs_rt` 未实现部分 |
+| 按设计拒绝 | 1 | `refuse_compound_nonscalar`（**特性**，不是缺陷）|
+
+### 本轮为什么没做 `@print_f`
+
+原以为是"调一下运行时 `zrt_print_f`"，实际不可行：**自举后端不发外部符号调用**（`write` 之类的
+都是直接发系统调用），所以 double→十进制必须在**生成代码里**实现（IEEE 分解 + 十进制展开 +
+舍入），约 200 行。这是一件独立的事，硬塞进本轮尾巴只会得到半成品 —— 按纪律没做。
+
+### 状态
+
+| 项 | 值 |
+|---|---|
+| 门禁 | **221 passed / 0 failed** ✅ |
+| 差分 | **91 identical / 0 differs / 19 refused / 0 skipped / refused-unnamed 0** ✅ |
+| 自举三阶段 | **rc=0 / rc=0** ✅ |
