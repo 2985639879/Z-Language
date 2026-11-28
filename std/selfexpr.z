@@ -24364,6 +24364,18 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             * err = true;
             return left;
         }
+        if (fe_operand_wcode(src, so, sl, *ns, ctx, lstart, lend) == FE_TY_F64 or
+            fe_operand_wcode(src, so, sl, *ns, ctx, rstart, *pos) == FE_TY_F64) {
+            left = cg_b5(code, left, 0x66, 0x48, 0x0f, 0x6e, 0xc1); // movq xmm0,rcx
+            left = cg_b5(code, left, 0x66, 0x48, 0x0f, 0x6e, 0xc8); // movq xmm1,rax
+            if (ch == 43) {
+                left = cg_b4(code, left, 0xf2, 0x0f, 0x58, 0xc1); // addsd xmm0,xmm1
+            } else {
+                left = cg_b4(code, left, 0xf2, 0x0f, 0x5c, 0xc1); // subsd xmm0,xmm1
+            }
+            left = cg_b5(code, left, 0x66, 0x48, 0x0f, 0x7e, 0xc0); // movq rax,xmm0
+            continue;
+        }
         let awide = fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend) or fe_operand_is_wide(
             src, so, sl, *ns, ctx, rstart, *pos);
         // 中间表达式的**窄宽度**检查（两个操作数宽度码相同且窄时才做；判不出就不检查）
@@ -25274,6 +25286,13 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 return right;
             }
             left = right;
+            if (fe_operand_wcode(src, so, sl, *ns, ctx, lstart, lend) == FE_TY_F64 or
+                fe_operand_wcode(src, so, sl, *ns, ctx, rstart, *pos) == FE_TY_F64) {
+                fe_diag("selfexpr", "error[E0901]: f64 的 `*` / `/` / `%`: ", src, lstart,
+                    *pos - lstart, "：--cc=self 目前只支持 f64 的 `+` 和 `-`");
+                * err = true;
+                return left;
+            }
             let rwide = fe_operand_is_wide(src, so, sl, *ns, ctx, rstart, *pos);
             let lwide = fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend);
             if (not md_rleaf) {
@@ -25348,6 +25367,14 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             if (not mul_rleaf) {
                 *(code + left) = 0x59; // pop rcx（左）
                 left += 1;
+            }
+            // **f64 的 `*` 具名拒绝**（第 256 轮）：位模式当整数相乘会给出无意义的数。
+            if (fe_operand_wcode(src, so, sl, *ns, ctx, lstart, lend) == FE_TY_F64 or
+                fe_operand_wcode(src, so, sl, *ns, ctx, rstart, *pos) == FE_TY_F64) {
+                fe_diag("selfexpr", "error[E0901]: f64 的 `*`: ", src, lstart, *pos - lstart,
+                    "：--cc=self 目前只支持 f64 的 `+` 和 `-`（位模式在 rax 里，乘要 xmm 序列）");
+                * err = true;
+                return left;
             }
             let mul_wide = mul_lwide or fe_operand_is_wide(src, so, sl, *ns, ctx, rstart, *pos);
             // 乘法的"声明宽度"：与加法同一套证据（裸符号 / `as T` / 字段 / 调用返回 / 字面量跟随对端）
@@ -25433,6 +25460,10 @@ fn fe_annot_ty_code(src: str, from: usize, to: usize) -> usize {
     return fe_ty_code(src, p, e - p);
 }
 
+/// **`f64` 的类型码**（M3-288 第 256 轮）：必须落在标量码编码规则之外
+/// （标量码是 `(位宽 << 1) | 符号位`，`fe_emit_cast` 用 `>> 1`/`& 1` 拆）。
+const FE_TY_F64: usize = 256;
+
 fn fe_ty_code(src: str, off: usize, len: usize) -> usize {
     if (fe_ident_is(src, off, len, "i8")) {
         return 17;
@@ -25464,6 +25495,9 @@ fn fe_ty_code(src: str, off: usize, len: usize) -> usize {
     if (fe_ident_is(src, off, len, "usize")) {
         return 128;
     }
+    if (fe_ident_is(src, off, len, "f64")) {
+        return FE_TY_F64; // IEEE-754 位模式放在 rax / 8 字节槽里
+    }
     return 0;
 }
 
@@ -25477,6 +25511,14 @@ fn fe_ty_code(src: str, off: usize, len: usize) -> usize {
 ///   * 目标 16/8 位：`movsx`/`movzx` 从 ax/al 取（截断 + 按目标有符号性扩展）。
 /// `srck` = 当前值的已知类型码（0 = 未知，按 i32 有符号处理：字面量/变量/参数都是 i32 车道）。
 fn fe_emit_cast(code: *mut u8, c0: usize, dst: usize, srck: usize) -> usize {
+    if (dst == FE_TY_F64 or srck == FE_TY_F64) {
+        if (dst == FE_TY_F64) {
+            let q2 = cg_b5(code, c0, 0xf2, 0x48, 0x0f, 0x2a, 0xc0); // cvtsi2sd xmm0,rax
+            return cg_b5(code, q2, 0x66, 0x48, 0x0f, 0x7e, 0xc0); // movq rax,xmm0
+        }
+        let q3 = cg_b5(code, c0, 0x66, 0x48, 0x0f, 0x6e, 0xc0); // movq xmm0,rax
+        return cg_b5(code, q3, 0xf2, 0x48, 0x0f, 0x2c, 0xc0); // cvttsd2si rax,xmm0
+    }
     let dw = dst >> 1;
     let ds = dst & 1;
     // 源类型未知（0）：值已经是 64 位车道里的**精确值**（见文件头「整数模型」），
@@ -25633,6 +25675,7 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
     ce_skip_ws(src, pos);
     var c = c0;
+    let operand_start = *pos; // `as` 后缀判"整个操作数是不是 f64"用
     // 一元前缀：`-`（算术取负）、`~`（按位取反）、`not`（逻辑非，结果归一化成 0/1）。
     // 三者都**右结合递归**：`- -x` / `not not b` 与参考实现同形。`~` 直接对整个 64 位车道取反
     // （文件头「整数模型」：槽里存的是精确 64 位值，所以 `~i32` 的符号结果与参考一致）。
@@ -25991,6 +26034,35 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
     // `as T` 后缀链（`n as i64 as i32`）：链里每一步的"源类型"就是上一步的目标类型，
     // 所以 `x as u8 as i64` 按 u8 → i64 做零扩展（C 语义），而不是回落到 i32 猜测。
     var srck: usize = 0;
+    var f64op = false;
+    let opa = sx_scan_ident(src, operand_start);
+    if (opa > operand_start) {
+        var opq = opa;
+        ce_skip_ws(src, &mut opq);
+        if (opq >= @len(src) or ce_peek(src, opq) != 46) {
+            let osym = fe_sym_find(so, sl, *ns, src, operand_start, opa - operand_start);
+            if (osym != usize_max() and *(ctx + FE_CTX_SW + osym) == FE_TY_F64) {
+                f64op = true;
+            }
+        }
+    }
+    if (not f64op) {
+        var sk: usize = operand_start;
+        while (sk + 2 < @len(src)) {
+            if (fe_kw(src, sk, "as")) {
+                break;
+            }
+            if (src[sk] >= 48 and src[sk] <= 57 and src[sk + 1] == 46 and src[sk + 2] >= 48
+                and src[sk + 2] <= 57) {
+                f64op = true;
+                break;
+            }
+            sk += 1;
+        }
+    }
+    if (f64op) {
+        srck = FE_TY_F64;
+    }
     while (not *err) {
         ce_skip_ws(src, pos);
         if (not fe_kw(src, *pos, "as")) {
@@ -28835,10 +28907,53 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
     // （`core.abs_f64(-3.5) as i64` 会被算成别的东西），所以只能拒绝。
     if (*pos < @len(src) and src[*pos] == 46 and *pos + 1 < @len(src) and src[*pos + 1] >= 48
         and src[*pos + 1] <= 57) {
-        fe_diag("selfexpr", "error[E0901]: 浮点字面量 ", src, *pos, 0,
-            "（`<整数>.<小数>`）：--cc=self 没有浮点表示 —— 帧槽/寄存器模型只有 64 位整数，也没有 IEEE-754 的算术、比较、舍入与打印；把浮点近似成整数会算出**不同的值**，所以显式拒绝（`f64`/`f32` 的常量与 `std.core` 的 `*_f64` 内置同此）");
-        * err = true;
-        return c0;
+        var frac: u64 = 0;
+        var k: usize = 0;
+        var q = *pos + 1;
+        while (q < @len(src) and src[q] >= 48 and src[q] <= 57) {
+            if (k >= 18) {
+                fe_diag("selfexpr", "error[E0901]: 浮点字面量的小数位过多: ", src, *pos, 1,
+                    "：--cc=self 只接受小数部分 ≤ 18 位");
+                * err = true;
+                return c0;
+            }
+            frac = frac * 10 + ((src[q] - 48) as u64);
+            k += 1;
+            q += 1;
+        }
+        var ndig: usize = 1;
+        var vd = v;
+        while (vd > 0) {
+            ndig += 1;
+            vd = vd / 10;
+        }
+        if (ndig + k > 16) {
+            fe_diag("selfexpr", "error[E0901]: 浮点字面量有效数字超过 15 位: ", src, *pos, 1,
+                "：--cc=self 用 `cvtsi2sd`+`divsd` 算位模式，两次舍入可能与正确值差 1 ulp");
+            * err = true;
+            return c0;
+        }
+        var p10: u64 = 1;
+        var i2: usize = 0;
+        while (i2 < k) {
+            p10 = p10 * 10;
+            i2 += 1;
+        }
+        var cf = cg_imm64(code, c0, (v * p10 + frac) as i64);
+        cf = cg_b5(code, cf, 0xf2, 0x48, 0x0f, 0x2a, 0xc0);
+        cf = cg_imm64(code, cf, 0x3ff0000000000000); // 1.0
+        cf = cg_b5(code, cf, 0x66, 0x48, 0x0f, 0x6e, 0xc8); // movq xmm1,rax
+        var i3: usize = 0;
+        while (i3 < k) {
+            cf = cg_imm64(code, cf, 0x4024000000000000); // 10.0
+            cf = cg_b5(code, cf, 0x66, 0x48, 0x0f, 0x6e, 0xd0); // movq xmm2,rax
+            cf = cg_b4(code, cf, 0xf2, 0x0f, 0x59, 0xca); // mulsd xmm1,xmm2
+            i3 += 1;
+        }
+        cf = cg_b4(code, cf, 0xf2, 0x0f, 0x5e, 0xc1); // divsd xmm0,xmm1
+        cf = cg_b5(code, cf, 0x66, 0x48, 0x0f, 0x7e, 0xc0); // movq rax,xmm0
+        * pos = q;
+        return cf;
     }
     return cg_imm64(code, c0, v as i64);
 }

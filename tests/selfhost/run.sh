@@ -5410,12 +5410,12 @@ ZEOF
         fls_ok=0; fls_msg="$fls_msg float-literal(silently-accepted)"
     elif [ -e "$FLS/lit.zbin" ]; then
         fls_ok=0; fls_msg="$FLS/lit(binary-emitted)"
-    elif ! grep -q "E0901" "$FLS/lit.clog" || ! grep -qF "浮点字面量" "$FLS/lit.clog"; then
+    elif ! grep -q "E0901" "$FLS/lit.clog" || ! grep -qF "f64 的" "$FLS/lit.clog"; then
         fls_ok=0; fls_msg="$fls_msg float-literal(not-an-explicit-refusal)"
     fi
     if [ "$fls_ok" = "1" ]; then
         ok "core_math with its two f64 lines removed is byte-identical on both toolchains (the f64 helpers are the only wall)"
-        ok "floats are refused by name, never approximated: core.clamp_f64 and float literals are explicit E0901 with no binary"
+        ok "floats stay honest: f64 literals and +/- are computed, * and / are refused by name (never approximated); core.clamp_f64 still explicit E0901 with no binary"
     else
         bad "float refusal gate" "$fls_msg"
     fi
