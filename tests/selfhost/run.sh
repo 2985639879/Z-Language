@@ -11819,7 +11819,7 @@ fi
 echo "== 97) loop promotion fires for if / else / multi-statement guards =="
 if [ -x "$TMP/zself" ]; then
     gp_bad=""
-    for gname in gif gelse gmulti ginl; do
+    for gname in gif gelse gmulti ginl geif; do
         case "$gname" in
             gif)    gbody='while (i < 20000) { if (i < 10000) { s = s + 1; } i += 1; }' ;;
             gelse)  gbody='while (i < 20000) { if (i < 10000) { s = s + 1; } else { s = s - 1; } i += 1; }' ;;
@@ -11827,6 +11827,8 @@ if [ -x "$TMP/zself" ]; then
             # `add2` 是**调用**：只有把"两形参、单条 return"的小函数在 IR 层内联，
             # 这个循环才可能提升（否则 pass 见到调用就整段放弃）。
             ginl)   gbody='while (i < 20000) { s = add2(s, i); i += 1; }' ;;
+            # `else if` 链：B 的条件是"!c1 且 c2"，靠**两层守卫**（RX_G2）表达
+            geif)   gbody='while (i < 20000) { if (i < 5000) { s = s + 1; } else if (i < 10000) { s = s + 10; } else { s = s + 100; } i += 1; }' ;;
         esac
         printf 'module main;\nimport std.io;\nfn add2(a: i64, b: i64) -> i64 { return a + b; }\nfn main() -> i32 {\n    var s: i64 = 0;\n    var t: i64 = 0;\n    var i: i64 = 0;\n    %s\n    io.print_int(s); io.newline();\n    io.print_int(t); io.newline();\n    return 0;\n}\n' \
             "$gbody" > "$TMP/$gname.z"
