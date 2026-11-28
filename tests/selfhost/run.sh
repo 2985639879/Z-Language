@@ -11809,6 +11809,55 @@ else
     bad "stage-2 calc gate: backend missing"
 fi
 
+# 97) **守卫提升的机器判据**（M3-288 第 244 轮）
+#
+# 提升 pass（`rx_try_while`）这一轮扩到支持循环体内的 `if` / `else` / 多语句块。
+# 这类优化最容易的退化方式不是"算错"，而是**悄悄不生效**（整段回退到帧槽版本）——
+# 输出照样对，性能却回到 2.4× 那一档，人工评审看不出来。所以这里立一条机器判据：
+#   ① 三种形状**都必须出现 callee-saved 寄存器**（`%r12`–`%r15`，提升变量驻留处）；
+#   ② 输出必须与参考实现逐字节一致。
+echo "== 97) loop promotion fires for if / else / multi-statement guards =="
+if [ -x "$TMP/zself" ]; then
+    gp_bad=""
+    for gname in gif gelse gmulti; do
+        case "$gname" in
+            gif)    gbody='while (i < 20000) { if (i < 10000) { s = s + 1; } i += 1; }' ;;
+            gelse)  gbody='while (i < 20000) { if (i < 10000) { s = s + 1; } else { s = s - 1; } i += 1; }' ;;
+            gmulti) gbody='while (i < 20000) { if (i < 10000) { s = s + 1; t = t + 2; } i += 1; }' ;;
+        esac
+        printf 'module main;\nimport std.io;\nfn main() -> i32 {\n    var s: i64 = 0;\n    var t: i64 = 0;\n    var i: i64 = 0;\n    %s\n    io.print_int(s); io.newline();\n    io.print_int(t); io.newline();\n    return 0;\n}\n' \
+            "$gbody" > "$TMP/$gname.z"
+        # 参考通道
+        if ! "$Z" build "$TMP/$gname.z" -o "$TMP/$gname.ref" >"$TMP/$gname.reflog" 2>&1; then
+            gp_bad="$gp_bad $gname:ref-build"
+            continue
+        fi
+        # 自举通道（用本树现场构建的 zself）
+        if ! "$TMP/zself" "$TMP/$gname.bin" "@$TMP/$gname.z" >"$TMP/$gname.selflog" 2>&1; then
+            gp_bad="$gp_bad $gname:self-build"
+            continue
+        fi
+        chmod +x "$TMP/$gname.ref" "$TMP/$gname.bin" 2>/dev/null || true
+        "$TMP/$gname.ref" > "$TMP/$gname.refout" 2>&1 || true
+        "$TMP/$gname.bin" > "$TMP/$gname.selfout" 2>&1 || true
+        if ! cmp -s "$TMP/$gname.refout" "$TMP/$gname.selfout"; then
+            gp_bad="$gp_bad $gname:output"
+            continue
+        fi
+        gregs=$(objdump -D -b binary -m i386:x86-64 --adjust-vma=0x400000 "$TMP/$gname.bin" 2>/dev/null | grep -cE '%r1[2-5]' || true)
+        if [ "${gregs:-0}" -eq 0 ]; then
+            gp_bad="$gp_bad $gname:not-promoted"
+        fi
+    done
+    if [ -z "$gp_bad" ]; then
+        ok "guard promotion: if / else / multi-statement all promote (callee-saved regs present) with byte-identical output"
+    else
+        bad "guard promotion regressed:$gp_bad"
+    fi
+else
+    bad "guard promotion: backend missing"
+fi
+
 # **自动清理**（M3-288 第 233 轮）：`zig-out` 根目录的散落文件（日志/临时产物）在每次
 # 门禁结束时自动清掉；`zig-out/bin/` 的构建产物（z / zide / zself / zast）保留。
 # 之所以做成"门禁自带"：这是仓库里**每次都会跑**的入口，不需要谁记得手动 clean。
