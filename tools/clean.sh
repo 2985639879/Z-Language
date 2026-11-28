@@ -11,6 +11,7 @@
 #   sh tools/clean.sh --all    # 连 zig-out/bin/ 一起清
 #   sh tools/clean.sh --dry    # 只列出来，不删
 #   sh tools/clean.sh --keep 8 # 缓存保留条数（默认 64）
+#   sh tools/clean.sh --cache-max 4096  # Zig 全局缓存上限 MB（默认 2048，0=不管）
 #   sh tools/clean.sh --report # 只打印仓库各目录占用与建议，不做任何改动
 set -u
 
@@ -73,6 +74,34 @@ for p in "$OUT"/* "$OUT"/.[!.]*; do
     fi
 done
 after=$(du -sk "$OUT" 2>/dev/null | cut -f1)
+
+# **Zig 全局缓存体积上限**（M3-288 第 238 轮）
+#
+# `.cache/` 是 Zig 自己的全局缓存（`zig-local/` + `zig/`），它**同样只增不减** ——
+# 实测一次开发周期就到 **1.9 GB**。它全部可重建（删了只是下次构建全量重编），
+# 所以这里给它一个**默认上限 2 GB**：超过就整个清掉。这是唯一会让"下次构建变慢"
+# 的自动动作，因此阈值放得比较宽；`--cache-max <MB>` 可调，`0` 表示从不管。
+cache_max_mb=2048
+prev2=""
+for a in "$@"; do
+    if [ "$prev2" = "--cache-max" ]; then cache_max_mb="$a"; fi
+    prev2="$a"
+done
+if [ -d .cache ] && [ "$cache_max_mb" -gt 0 ]; then
+    cs=$(du -sm .cache 2>/dev/null | cut -f1)
+    if [ "$dry" = 1 ]; then
+        if [ "$cs" -gt "$cache_max_mb" ]; then
+            echo "would remove: .cache ($cs MB > ${cache_max_mb} MB cap) — regenerable, next build slower"
+        else
+            echo ".cache: $cs MB (cap ${cache_max_mb} MB)"
+        fi
+    elif [ "$cs" -gt "$cache_max_mb" ]; then
+        rm -rf .cache
+        echo "clean.sh: removed .cache ($cs MB > ${cache_max_mb} MB cap) — regenerable, next build slower"
+    else
+        echo "clean.sh: .cache $cs MB (cap ${cache_max_mb} MB, kept)"
+    fi
+fi
 
 # `--all` 额外回收**可重建但会让下次构建变慢**的东西：Zig 的全局缓存（1.9 GB）与
 # `.tmp/` 里的调试产物。默认不动它们 —— 删掉 zig 缓存会让下一次 `zig build` 全量重编。
