@@ -16290,12 +16290,21 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
     }
     p += 1;
     var nst: usize = 0;
+    // **守卫**（M3-288 第 241 轮）：`if (c) { … }` 里的**所有**语句都挂同一个条件节点。
+    // 它跨语句循环迭代生效，遇到守卫体的 `}` 清掉（见循环头）。
+    var guard: usize = usize_max();
     while (true) {
         ce_skip_ws(src, &mut p);
         if (p >= @len(src)) {
             return false;
         }
         if (ce_peek(src, p) == 125) {
+            if (guard != usize_max()) {
+                // **守卫体结束**（不是循环体结束）：清掉守卫，继续解析后面的语句。
+                guard = usize_max();
+                p += 1;
+                continue;
+            }
             // 循环体结束
             p += 1;
             break;
@@ -16405,8 +16414,7 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             nst += 1;
             continue;
         }
-        var guard: usize = usize_max();
-        if (kw_at(src, p, "if")) {
+        if (kw_at(src, p, "if") and guard == usize_max()) {
             var q = p + 2;
             ce_skip_ws(src, &mut q);
             if (ce_peek(src, q) != 40) {
@@ -16509,14 +16517,6 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             return false;
         }
         p += 1;
-        if (guard != usize_max()) {
-            // 守卫体：`;` 已被上面的检查消费，这里应当正好是 `}`
-            ce_skip_ws(src, &mut p);
-            if (ce_peek(src, p) != 125) {
-                return false;
-            }
-            p += 1;
-        }
         rx_wr(st, RX_G + nst, guard);
         rx_wr(st, RX_ST + nst, vi);
         rx_wr(st, RX_SO + nst, sop);
