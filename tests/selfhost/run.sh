@@ -11819,13 +11819,16 @@ fi
 echo "== 97) loop promotion fires for if / else / multi-statement guards =="
 if [ -x "$TMP/zself" ]; then
     gp_bad=""
-    for gname in gif gelse gmulti; do
+    for gname in gif gelse gmulti ginl; do
         case "$gname" in
             gif)    gbody='while (i < 20000) { if (i < 10000) { s = s + 1; } i += 1; }' ;;
             gelse)  gbody='while (i < 20000) { if (i < 10000) { s = s + 1; } else { s = s - 1; } i += 1; }' ;;
             gmulti) gbody='while (i < 20000) { if (i < 10000) { s = s + 1; t = t + 2; } i += 1; }' ;;
+            # `add2` 是**调用**：只有把"两形参、单条 return"的小函数在 IR 层内联，
+            # 这个循环才可能提升（否则 pass 见到调用就整段放弃）。
+            ginl)   gbody='while (i < 20000) { s = add2(s, i); i += 1; }' ;;
         esac
-        printf 'module main;\nimport std.io;\nfn main() -> i32 {\n    var s: i64 = 0;\n    var t: i64 = 0;\n    var i: i64 = 0;\n    %s\n    io.print_int(s); io.newline();\n    io.print_int(t); io.newline();\n    return 0;\n}\n' \
+        printf 'module main;\nimport std.io;\nfn add2(a: i64, b: i64) -> i64 { return a + b; }\nfn main() -> i32 {\n    var s: i64 = 0;\n    var t: i64 = 0;\n    var i: i64 = 0;\n    %s\n    io.print_int(s); io.newline();\n    io.print_int(t); io.newline();\n    return 0;\n}\n' \
             "$gbody" > "$TMP/$gname.z"
         # 参考通道
         if ! "$Z" build "$TMP/$gname.z" -o "$TMP/$gname.ref" >"$TMP/$gname.reflog" 2>&1; then
@@ -11850,12 +11853,12 @@ if [ -x "$TMP/zself" ]; then
         fi
     done
     if [ -z "$gp_bad" ]; then
-        ok "guard promotion: if / else / multi-statement all promote (callee-saved regs present) with byte-identical output"
+        ok "loop promotion: if / else / multi-statement guards and inlined add2 all promote (callee-saved regs present) with byte-identical output"
     else
-        bad "guard promotion regressed:$gp_bad"
+        bad "loop promotion regressed:$gp_bad"
     fi
 else
-    bad "guard promotion: backend missing"
+    bad "loop promotion: backend missing"
 fi
 
 # **自动清理**（M3-288 第 233 轮）：`zig-out` 根目录的散落文件（日志/临时产物）在每次

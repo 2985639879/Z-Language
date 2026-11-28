@@ -9909,3 +9909,33 @@ ccself-diff: refused-unnamed 0 (counted in differs)
 f64 子系统预计 300–500 行（xmm 分配 + 常量池 + 5 类指令 + NaN 语义），本轮剩余预算不足以
 "实现 + 三阶段 + 门禁"闭环。按纪律**宁可不做，也不提交未过门禁的半成品**，所以本轮交付
 的是**精确清单与顺序**，下一轮从 f64 字面量 + `addsd/subsd` 这两小块开始，逐块过门禁。
+
+## 附 555：M3-288（2026-11-28）— 门禁第 97 节扩到**内联**：`add2` 循环也进机器判据
+
+附 551 立的判据只管"守卫提升"（`if` / `else` / 多语句块）。第 245–246 轮又加了
+**IR 级内联**（`t = add2(t, i)` → `t = t + i`）——它同样属于"退化时输出照样对、
+性能悄悄回到 3.79×"的类型，所以一并纳入同一节：
+
+* 新增第四个形状 `ginl`：`while (i < 20000) { s = add2(s, i); i += 1; }`，
+  源程序里带上 `fn add2(a: i64, b: i64) -> i64 { return a + b; }`；
+* 判据不变：**必须出现 callee-saved 寄存器**（否则说明内联没发生、循环没提升）
+  **且**输出与参考逐字节一致；
+* 检查名改为 `loop promotion: … guards and inlined add2 all promote …`。
+
+手工预验证（提交前）：`ref=199990000 self=199990000 提升=8` ✅
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| **完整门禁** | **220 passed / 0 failed** ✅ |
+| 第 97 节 | `ok loop promotion: if / else / multi-statement guards and inlined add2 all promote (callee-saved regs present) with byte-identical output` ✅ |
+
+### 本轮同时记录：f64 为什么没动手
+
+原计划开工 f64（解锁 7 个 refused）。读代码后确认接入面比预估深：`fe_add` 的签名有 14 个
+参数、要经由 `fe_mul`…一路到 `fe_primary`，f64 需要**贯穿整条表达式链的类型信息**。
+设计方向已经定了（**f64 值按 IEEE 位放在 rax 里**，只有算术需要 xmm 往返，
+字面量用 `mov rax, imm64` 免常量池，且不能用宿主浮点 —— 必须用整数运算构造位模式，
+因为后端自己也要能在自举通道里编译），但落地至少需要 2–3 轮，
+本轮剩余预算不足以"实现 + 三阶段 + 门禁"闭环，故先做这条加固。
