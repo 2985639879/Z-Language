@@ -10570,3 +10570,39 @@ ccself-diff: refused-unnamed 0 (counted in differs)
 | 优化打包速度 | ✅ 热缓存 **30×/48×**（普通 1466→39 ms、自举 82 715→1 526 ms）| 附 500 前后 |
 | 门禁全程绿 | ✅ **221 passed / 0 failed**（219→221，两次**加强**）| 每轮实测 |
 | 自举三阶段全程绿 | ✅ 每轮提交前都跑，最近一次 **rc=0 / rc=0** | 每轮实测 |
+
+## 附 570：M3-288（2026-11-29）— **更正 refused 19 的真实分布**（之前附 554 的分类有误）
+
+逐个查了 19 个 refused 的**首个** E0901，发现之前按"f64 家族"归类的那几个其实都卡在
+**`import` 白名单**上，与 f64 无关：
+
+| 首阻塞点 | 文件数 | 具体文件 |
+|---|---|---|
+| **`import std.crypto`** | **5** | `tls_aes_gcm`、`tls_aead_chacha20`、`x25519_dh`、`tls13_key_schedule`、`tls13_keyschedule` |
+| `import std.sync` | 2 | `channels`、`concurrency` |
+| `import std.collections` | 1 | `xmod_struct_lit` |
+| `import std.obs_rt`（固定面不全）| 1 | `x509_parse` |
+| **泛型**（`fn name<T>` / 泛型 `Maybe`）| 5 | `generics`、`generics_explicit`、`generic_aggregates`、`generic_enums`、`comptime_params` |
+| **`interface` / `impl`（dyn）** | 3 | `dyn_dispatch`、`generic_interfaces`、`generics_explicit` |
+| `shared` | 1 | `shared_class` |
+| f64 **错误载荷** | 1 | `error_payload_ext` |
+| **按设计拒绝** | 1 | `refuse_compound_nonscalar`（特性，非缺陷）|
+
+### 结论
+
+* **最大一类是 import 白名单（9 个）**，而它背后是 **crypto / sync / collections** 三个模块，
+  每个都是子系统（crypto 还要 f64 打印与 extern）；
+* 泛型 5 + interface/impl 3 = **8 个**，都是单态化/trait object 级工程；
+* `error_payload_ext` 现在只差"**f64 作为错误载荷**"（f64 本身已支持，载荷通道只收 ≤32 位标量）；
+* 本轮 f64 的四则/比较/clamp/abs 让 **`core_math` 从 refused 变 identical**，但对 crypto
+  那几个**没有帮助**（它们卡在更前面）—— 这是本轮最重要的认知修正。
+
+### 因此：目标剩下的部分没有"小活"
+
+| 方向 | 解锁文件数 | 规模 |
+|---|---|---|
+| import 白名单（crypto/sync/collections/obs_rt）| **9** | 三个子系统 |
+| 泛型单态化 | 5 | 大 |
+| interface/impl（trait object）| 3 | 大 |
+| f64 错误载荷 | 1 | **中**（载荷通道加 8 字节 f64 槽）|
+| `shared` | 1 | 中 |
