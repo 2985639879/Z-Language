@@ -11863,6 +11863,68 @@ else
     bad "loop promotion: backend missing"
 fi
 
+# 98) **f64 数值正确性**（M3-288 第 260 轮）
+#
+# 第 255–259 轮给自举通道加了 f64：字面量、`as` 转换、四则、比较（含 NaN）。
+# 这些能力最危险的退化是**静默算错**（比如除法又读成栈垃圾、比较又回到按位模式比），
+# 所以这里把"数值结果与参考逐字节一致"钉住。
+echo "== 98) f64 arithmetic and comparisons match the reference byte for byte =="
+if [ -x "$TMP/zself" ]; then
+    cat > "$TMP/f64num.z" <<'ZEOF'
+module main;
+import std.io;
+fn main() -> i32 {
+    var a: f64 = 7.5;
+    var b: f64 = 2.5;
+    var n: f64 = 0.0 / 0.0;
+    io.print_int((a + b) as i64); io.newline();
+    io.print_int((a - b) as i64); io.newline();
+    io.print_int((a * b) as i64); io.newline();
+    io.print_int((a / b) as i64); io.newline();
+    io.print_int((10.0 / 4.0) as i64); io.newline();
+    io.print_int(3.14159 as i64); io.newline();
+    var c: i64 = 0;
+    if (a > b) { c = c + 1; }
+    if (b < a) { c = c + 10; }
+    if (b <= a) { c = c + 100; }
+    if (n < 1.0) { c = c + 1000; }
+    if (n >= 1.0) { c = c + 10000; }
+    io.print_int(c); io.newline();
+    return 0;
+}
+ZEOF
+    f64_bad=""
+    if ! "$Z" build "$TMP/f64num.z" -o "$TMP/f64num.ref" >"$TMP/f64num.reflog" 2>&1; then
+        f64_bad="ref-build"
+    elif ! "$TMP/zself" "$TMP/f64num.bin" "@$TMP/f64num.z" >"$TMP/f64num.selflog" 2>&1; then
+        f64_bad="self-build:$(tail -1 "$TMP/f64num.selflog")"
+    else
+        chmod +x "$TMP/f64num.ref" "$TMP/f64num.bin" 2>/dev/null || true
+        "$TMP/f64num.ref" > "$TMP/f64num.refout" 2>&1 || true
+        "$TMP/f64num.bin" > "$TMP/f64num.selfout" 2>&1 || true
+        cmp -s "$TMP/f64num.refout" "$TMP/f64num.selfout" || f64_bad="stdout-diff"
+        # 钉住：NaN 的三个比较都必须是假（1111），四则各自的值也在里面
+        grep -q "^111$" "$TMP/f64num.selfout" || f64_bad="$f64_bad pinned-111-missing"
+    fi
+    # `%` 必须具名拒绝且不产出二进制
+    printf 'module main;\nfn main() -> i32 {\n    var x: f64 = 1.5;\n    var y = x %% 2.0;\n    return 0;\n}\n' > "$TMP/f64mod.z"
+    rm -f "$TMP/f64mod.bin"
+    if "$TMP/zself" "$TMP/f64mod.bin" "@$TMP/f64mod.z" >"$TMP/f64mod.log" 2>&1; then
+        f64_bad="$f64_bad mod(silently-accepted)"
+    elif [ -e "$TMP/f64mod.bin" ]; then
+        f64_bad="$f64_bad mod(binary-emitted)"
+    elif ! grep -q "E0901" "$TMP/f64mod.log" || ! grep -qF "f64 的" "$TMP/f64mod.log"; then
+        f64_bad="$f64_bad mod(not-an-explicit-refusal)"
+    fi
+    if [ -z "$f64_bad" ]; then
+        ok "f64: literals, casts, + - * / and < <= > >= (incl. NaN) match the reference byte for byte; % refuses by name"
+    else
+        bad "f64 numerics regressed:$f64_bad"
+    fi
+else
+    bad "f64 numerics: backend missing"
+fi
+
 # **自动清理**（M3-288 第 233 轮）：`zig-out` 根目录的散落文件（日志/临时产物）在每次
 # 门禁结束时自动清掉；`zig-out/bin/` 的构建产物（z / zide / zself / zast）保留。
 # 之所以做成"门禁自带"：这是仓库里**每次都会跑**的入口，不需要谁记得手动 clean。

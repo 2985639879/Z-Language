@@ -25529,14 +25529,25 @@ fn fe_annot_ty_code(src: str, from: usize, to: usize) -> usize {
 /// ② 或者范围里出现 `<数字>.<数字>`（浮点字面量，含括号里的）。算术分派用。
 fn fe_range_is_f64(src: str, off: usize, end: usize, so: *mut usize, sl: *mut usize, n: usize,
     ctx: *mut usize) -> bool {
-    if (fe_operand_wcode(src, so, sl, n, ctx, off, end) == FE_TY_F64) {
-        return true;
-    }
     var k = off;
-    while (k + 2 < end) {
-        if (src[k] >= 48 and src[k] <= 57 and src[k + 1] == 46 and src[k + 2] >= 48 and src[k +
-            2] <= 57) {
+    while (k < end) {
+        // ① 浮点字面量 `<数字>.<数字>`
+        if (k + 2 < end and src[k] >= 48 and src[k] <= 57 and src[k + 1] == 46 and
+            src[k + 2] >= 48 and src[k + 2] <= 57) {
             return true;
+        }
+        // ② 范围里任何**标识符**是 f64 变量 ⇒ 整个表达式是 f64。
+        //    （`fe_operand_wcode` 只看 `as T` / 字段这类**文本证据**，不读符号表的
+        //    类型码 —— 所以这里必须自己查 `FE_CTX_SW`。）
+        if (src[k] == 95 or (src[k] >= 97 and src[k] <= 122) or (src[k] >= 65 and src[k] <= 90)) {
+            let io2 = k;
+            let ia2 = sx_scan_ident(src, k);
+            let sy = fe_sym_find(so, sl, n, src, io2, ia2 - io2);
+            if (sy != usize_max() and *(ctx + FE_CTX_SW + sy) == FE_TY_F64) {
+                return true;
+            }
+            k = ia2;
+            continue;
         }
         k += 1;
     }
@@ -26117,33 +26128,14 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
     // `as T` 后缀链（`n as i64 as i32`）：链里每一步的"源类型"就是上一步的目标类型，
     // 所以 `x as u8 as i64` 按 u8 → i64 做零扩展（C 语义），而不是回落到 i32 猜测。
     var srck: usize = 0;
-    var f64op = false;
-    let opa = sx_scan_ident(src, operand_start);
-    if (opa > operand_start) {
-        var opq = opa;
-        ce_skip_ws(src, &mut opq);
-        if (opq >= @len(src) or ce_peek(src, opq) != 46) {
-            let osym = fe_sym_find(so, sl, *ns, src, operand_start, opa - operand_start);
-            if (osym != usize_max() and *(ctx + FE_CTX_SW + osym) == FE_TY_F64) {
-                f64op = true;
-            }
-        }
+    // 操作数范围 = `operand_start` 到 `as` 之前；用**同一个** `fe_range_is_f64`
+    // 判定（它会查符号表的类型码，所以 `(a + b)` 这种没有字面量、只有 f64 变量的
+    // 括号表达式也能认出来）。
+    var as_at = operand_start;
+    while (as_at + 1 < @len(src) and not fe_kw(src, as_at, "as")) {
+        as_at += 1;
     }
-    if (not f64op) {
-        var sk: usize = operand_start;
-        while (sk + 2 < @len(src)) {
-            if (fe_kw(src, sk, "as")) {
-                break;
-            }
-            if (src[sk] >= 48 and src[sk] <= 57 and src[sk + 1] == 46 and src[sk + 2] >= 48 and
-                src[sk + 2] <= 57) {
-                f64op = true;
-                break;
-            }
-            sk += 1;
-        }
-    }
-    if (f64op) {
+    if (fe_range_is_f64(src, operand_start, as_at, so, sl, *ns, ctx)) {
         srck = FE_TY_F64;
     }
     while (not *err) {
