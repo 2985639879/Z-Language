@@ -25299,18 +25299,28 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 if (is_mod) {
                     fe_diag("selfexpr", "error[E0901]: f64 的 `%`: ", src, lstart,
                         *pos - lstart, "：--cc=self 不支持 f64 取模（IEEE 余数要 `fprem` 循环）");
-                } else {
-                    fe_diag("selfexpr", "error[E0901]: f64 的 `/`: ", src, lstart,
-                        *pos - lstart, "：--cc=self 目前支持 f64 的 `+` `-` `*`（除法的常量除数/叶子快路待做）");
+                    * err = true;
+                    return left;
                 }
-                * err = true;
-                return left;
             }
             let rwide = fe_operand_is_wide(src, so, sl, *ns, ctx, rstart, *pos);
             let lwide = fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend);
             if (not md_rleaf) {
                 *(code + left) = 0x59; // pop rcx（左 → rcx）
                 left += 1;
+            }
+            // **f64 的 `/`**（第 258 轮）：必须放在 **pop 之后** —— 此时 rcx=左、rax=右
+            // 才是确定的（`md_rleaf` 分支里 `mov rcx,rax` 发生在解析右操作数之前，
+            // 非叶子时要靠 `pop rcx` 把左值取回来）。IEEE 除零给 inf/NaN，与参考一致，
+            // 所以不需要除零陷阱。
+            if (not is_mod and (fe_range_is_f64(src, lstart, lend, so, sl, *ns, ctx) or
+                fe_range_is_f64(src, rstart, *pos, so, sl, *ns, ctx))) {
+                left = cg_b5(code, left, 0x66, 0x48, 0x0f, 0x6e, 0xc1); // movq xmm0,rcx
+                left = cg_b5(code, left, 0x66, 0x48, 0x0f, 0x6e, 0xc8); // movq xmm1,rax
+                left = cg_b4(code, left, 0xf2, 0x0f, 0x5e, 0xc1); // divsd xmm0,xmm1
+                left = cg_b5(code, left, 0x66, 0x48, 0x0f, 0x7e, 0xc0); // movq rax,xmm0
+                lstart = rstart;
+                continue;
             }
             * (code + left) = 0x48; // xchg rax, rcx → rax=左, rcx=右
             * (code + (left + 1)) = 0x91;
