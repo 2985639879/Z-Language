@@ -1661,8 +1661,40 @@ fn skip_struct_decls(src: str, pos: *mut usize) -> void {
     }
 }
 
-fn ce_zero_usize() -> [304]usize {
-    return [304]usize{
+fn ce_zero_usize() -> [336]usize {
+    return [336]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -14540,6 +14572,11 @@ const RX_AL_N: usize = 296;
 const RX_AL_OFF: usize = 297; // [2]
 const RX_AL_LEN: usize = 299; // [2]
 const RX_AL_NODE: usize = 301; // [2]
+
+/// [RX_MAX_STMTS] **第二守卫**（M3-288 第 249 轮）：`else if` 链要表达
+/// "`!c1` **且** `c2`"，单个比较节点做不到 —— 于是每条语句允许**两层**守卫，
+/// 发射时两段 `cmp`+跳过依次生效（等价于嵌套 if）。
+const RX_G2: usize = 304;
 const RXK_CMP: usize = 6; // 循环条件是否按**无符号**比较（1 = 是）
 
 /// 表达式节点类型。
@@ -16480,6 +16517,12 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
     var gleft: usize = usize_max();
     var grigh: usize = usize_max();
     var gop0: usize = 0;
+    // `else if` 链的**第二守卫**（见 RX_G2）；`usize_max()` = 没有
+    var guard2: usize = usize_max();
+    // 第二守卫的操作数与运算符（`else if` 链最终 else 要取反用）
+    var g2left: usize = usize_max();
+    var g2righ: usize = usize_max();
+    var g2op0: usize = 0;
     while (true) {
         ce_skip_ws(src, &mut p);
         if (p >= @len(src)) {
@@ -16489,6 +16532,26 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             if (guard != usize_max()) {
                 // **守卫体结束**（不是循环体结束）：清掉守卫。
                 guard = usize_max();
+                // `else if` 体结束 ⇒ 后面若还有 else 就是**第三层**，超出支持 ⇒ 不提升
+                if (guard2 != usize_max()) {
+                    guard2 = usize_max();
+                    p += 1;
+                    ce_skip_ws(src, &mut p);
+                    // **最终 `else { … }`**：两层守卫都取反（`!c1 && !c2`）
+                    if (kw_at(src, p, "else")) {
+                        var qf = p + 4;
+                        ce_skip_ws(src, &mut qf);
+                        if (ce_peek(src, qf) != 123) {
+                            return false;
+                        }
+                        qf += 1;
+                        guard = rx_new(st, RXK_CMP, 0, 0, rx_inv_cop(gop0), gleft, grigh);
+                        guard2 = rx_new(st, RXK_CMP, 0, 0, rx_inv_cop(g2op0), g2left, g2righ);
+                        p = qf;
+                        ce_skip_ws(src, &mut p);
+                    }
+                    continue;
+                }
                 p += 1;
                 // **`else { … }` 分支**（M3-288 第 242 轮）：用**取反**的比较节点做守卫，
                 // 于是 else 体里的语句在条件为假时执行 —— 与真实分支语义一致。
@@ -16496,8 +16559,72 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
                 if (kw_at(src, p, "else")) {
                     var qe = p + 4;
                     ce_skip_ws(src, &mut qe);
+                    // **`else if (<条件>) {`**：第一守卫取反、第二守卫取新条件
+                    if (kw_at(src, qe, "if") and guard2 == usize_max()) {
+                        qe += 2;
+                        ce_skip_ws(src, &mut qe);
+                        if (ce_peek(src, qe) != 40) {
+                            return false;
+                        }
+                        qe += 1;
+                        let g2l = rx_e_add(st, src, &mut qe, so, sl, ns, ctx, &mut ok);
+                        if (not ok or g2l == usize_max()) {
+                            return false;
+                        }
+                        ce_skip_ws(src, &mut qe);
+                        var g2op: usize = usize_max();
+                        var g2oln: usize = 0;
+                        let g2c1 = ce_peek(src, qe);
+                        let g2c2 = ce_peek(src, qe + 1);
+                        if (g2c1 == 60 and g2c2 == 61) {
+                            g2op = 1;
+                            g2oln = 2;
+                        } else if (g2c1 == 62 and g2c2 == 61) {
+                            g2op = 3;
+                            g2oln = 2;
+                        } else if (g2c1 == 61 and g2c2 == 61) {
+                            g2op = 4;
+                            g2oln = 2;
+                        } else if (g2c1 == 33 and g2c2 == 61) {
+                            g2op = 5;
+                            g2oln = 2;
+                        } else if (g2c1 == 60) {
+                            g2op = 0;
+                            g2oln = 1;
+                        } else if (g2c1 == 62) {
+                            g2op = 2;
+                            g2oln = 1;
+                        }
+                        if (g2op == usize_max()) {
+                            return false;
+                        }
+                        qe += g2oln;
+                        ce_skip_ws(src, &mut qe);
+                        let g2r = rx_e_add(st, src, &mut qe, so, sl, ns, ctx, &mut ok);
+                        if (not ok or g2r == usize_max()) {
+                            return false;
+                        }
+                        ce_skip_ws(src, &mut qe);
+                        if (ce_peek(src, qe) != 41) {
+                            return false;
+                        }
+                        qe += 1;
+                        ce_skip_ws(src, &mut qe);
+                        if (ce_peek(src, qe) != 123) {
+                            return false;
+                        }
+                        qe += 1;
+                        guard = rx_new(st, RXK_CMP, 0, 0, rx_inv_cop(gop0), gleft, grigh);
+                        guard2 = rx_new(st, RXK_CMP, 0, 0, g2op, g2l, g2r);
+                        g2left = g2l;
+                        g2righ = g2r;
+                        g2op0 = g2op;
+                        p = qe;
+                        ce_skip_ws(src, &mut p);
+                        continue;
+                    }
                     if (ce_peek(src, qe) != 123) {
-                        return false; // 只认 `else { … }`（`else if` / 单语句一律不提升）
+                        return false; // 只认 `else { … }`（单语句 else 不提升）
                     }
                     qe += 1;
                     guard = rx_new(st, RXK_CMP, 0, 0, rx_inv_cop(gop0), gleft, grigh);
@@ -16609,6 +16736,7 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
                 return false;
             }
             rx_wr(st, RX_G + nst, usize_max());
+            rx_wr(st, RX_G2 + nst, usize_max());
             rx_wr(st, RX_ST + nst, dvi);
             rx_wr(st, RX_SO + nst, 0);
             rx_wr(st, RX_SE + nst, de);
@@ -16745,6 +16873,7 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         }
         p += 1;
         rx_wr(st, RX_G + nst, guard);
+        rx_wr(st, RX_G2 + nst, guard2);
         rx_wr(st, RX_ST + nst, vi);
         rx_wr(st, RX_SO + nst, sop);
         rx_wr(st, RX_SE + nst, e);
@@ -16821,7 +16950,28 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             * (code + (c + 1)) = rx_cond_exit_jcc(gop2, guns);
             c += 6;
         }
+        // **第二守卫**（`else if` 链，见 RX_G2）：第一跳没跳过时再判一次
+        let g2_ = rx_rd(st, RX_G2 + k);
+        var jskip2: usize = usize_max();
+        if (g2_ != usize_max()) {
+            let gl3 = rx_lget(st, g2_);
+            let gr3 = rx_rget(st, g2_);
+            let gop3 = rx_rd(st, RX_W + g2_);
+            let gcls3 = rx_node_class(st, gl3, ctx);
+            var guns3: usize = 0;
+            if (gcls3 == RXW_U32 or gcls3 == RXW_U64) {
+                guns3 = 1;
+            }
+            c = rx_cmp(code, c, st, gl3, gr3, gop3);
+            jskip2 = c;
+            * (code + c) = 0x0f;
+            * (code + (c + 1)) = rx_cond_exit_jcc(gop3, guns3);
+            c += 6;
+        }
         c = rx_stmt(code, c, st, k, ctx, err);
+        if (jskip2 != usize_max()) {
+            put32le(code, jskip2 + 2, ((c as i64) - ((jskip2 + 6) as i64)) as u32);
+        }
         if (jskip != usize_max()) {
             put32le(code, jskip + 2, ((c as i64) - ((jskip + 6) as i64)) as u32);
         }
