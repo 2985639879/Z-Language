@@ -1661,8 +1661,40 @@ fn skip_struct_decls(src: str, pos: *mut usize) -> void {
     }
 }
 
-fn ce_zero_usize() -> [264]usize {
-    return [264]usize{
+fn ce_zero_usize() -> [296]usize {
+    return [296]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -14491,7 +14523,9 @@ const RX_CUW: usize = 255;
 const RX_SC_O: usize = 256;
 const RX_SC_L: usize = 257;
 const RX_SC_S: usize = 258;
-const RX_SC_N: usize = 259; // 循环条件是否按**无符号**比较（1 = 是）
+const RX_SC_N: usize = 259;
+const RX_G: usize = 264;
+const RXK_CMP: usize = 6; // 循环条件是否按**无符号**比较（1 = 是）
 
 /// 表达式节点类型。
 const RXK_LIT: usize = 1; // 整数字面量
@@ -16364,11 +16398,71 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             if (dvi == usize_max()) {
                 return false;
             }
+            rx_wr(st, RX_G + nst, usize_max());
             rx_wr(st, RX_ST + nst, dvi);
             rx_wr(st, RX_SO + nst, 0);
             rx_wr(st, RX_SE + nst, de);
             nst += 1;
             continue;
+        }
+        var guard: usize = usize_max();
+        if (kw_at(src, p, "if")) {
+            var q = p + 2;
+            ce_skip_ws(src, &mut q);
+            if (ce_peek(src, q) != 40) {
+                return false;
+            }
+            q += 1;
+            let gl = rx_e_add(st, src, &mut q, so, sl, ns, ctx, &mut ok);
+            if (not ok or gl == usize_max()) {
+                return false;
+            }
+            ce_skip_ws(src, &mut q);
+            var gop: usize = usize_max();
+            var opl2: usize = 0;
+            let gq1 = ce_peek(src, q);
+            let gq2 = ce_peek(src, q + 1);
+            if (gq1 == 60 and gq2 == 61) {
+                gop = 1;
+                opl2 = 2;
+            } else if (gq1 == 62 and gq2 == 61) {
+                gop = 3;
+                opl2 = 2;
+            } else if (gq1 == 61 and gq2 == 61) {
+                gop = 4;
+                opl2 = 2;
+            } else if (gq1 == 33 and gq2 == 61) {
+                gop = 5;
+                opl2 = 2;
+            } else if (gq1 == 60) {
+                gop = 0;
+                opl2 = 1;
+            } else if (gq1 == 62) {
+                gop = 2;
+                opl2 = 1;
+            }
+            if (gop == usize_max()) {
+                return false;
+            }
+            q += opl2;
+            ce_skip_ws(src, &mut q);
+            let gr = rx_e_add(st, src, &mut q, so, sl, ns, ctx, &mut ok);
+            if (not ok or gr == usize_max()) {
+                return false;
+            }
+            ce_skip_ws(src, &mut q);
+            if (ce_peek(src, q) != 41) {
+                return false;
+            }
+            q += 1;
+            ce_skip_ws(src, &mut q);
+            if (ce_peek(src, q) != 123) {
+                return false;
+            }
+            q += 1;
+            guard = rx_new(st, RXK_CMP, 0, 0, gop, gl, gr);
+            p = q;
+            ce_skip_ws(src, &mut p); // `{` 之后可能有空白；"目标：标识符"路径不做跳过
         }
         // 目标：标识符，且必须是可提升的 i64 标量
         let o = p;
@@ -16415,6 +16509,15 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             return false;
         }
         p += 1;
+        if (guard != usize_max()) {
+            // 守卫体：`;` 已被上面的检查消费，这里应当正好是 `}`
+            ce_skip_ws(src, &mut p);
+            if (ce_peek(src, p) != 125) {
+                return false;
+            }
+            p += 1;
+        }
+        rx_wr(st, RX_G + nst, guard);
         rx_wr(st, RX_ST + nst, vi);
         rx_wr(st, RX_SO + nst, sop);
         rx_wr(st, RX_SE + nst, e);
@@ -16472,7 +16575,29 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
     k = 0;
     while (k < nst) {
         // 4) 循环体
+        // **守卫短路**（M3-288 第 240 轮）：`if (c) { … }` 里的语句，条件不成立就跳过整条。
+        // `rx_cmp` 只发 `cmp`（设标志），随后用**取反**的 jcc 跳到语句之后。
+        let g_ = rx_rd(st, RX_G + k);
+        var jskip: usize = usize_max();
+        if (g_ != usize_max()) {
+            let gl2 = rx_lget(st, g_);
+            let gr2 = rx_rget(st, g_);
+            let gop2 = rx_rd(st, RX_W + g_);
+            let gcls = rx_node_class(st, gl2, ctx);
+            var guns: usize = 0;
+            if (gcls == RXW_U32 or gcls == RXW_U64) {
+                guns = 1;
+            }
+            c = rx_cmp(code, c, st, gl2, gr2, gop2);
+            jskip = c;
+            * (code + c) = 0x0f;
+            * (code + (c + 1)) = rx_cond_exit_jcc(gop2, guns);
+            c += 6;
+        }
         c = rx_stmt(code, c, st, k, ctx, err);
+        if (jskip != usize_max()) {
+            put32le(code, jskip + 2, ((c as i64) - ((jskip + 6) as i64)) as u32);
+        }
         if (*err) {
             *cp = c;
             * posp = p;
