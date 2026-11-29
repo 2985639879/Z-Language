@@ -11992,6 +11992,22 @@ fn main() -> i32 {
     var z3: i64 = 0;
     while (z3 < 20000000) { w2 = w2 + 2 * z3; z3 += 1; }
     io.print_int(w2); io.newline();
+    var n1: i64 = 100;
+    var m1: i64 = 0;
+    while (m1 < 10) { n1 = n1 + m1; m1 += 1; }
+    io.print_int(n1); io.newline();
+    var n2: i64 = 0;
+    var m2: i64 = 5;
+    while (m2 < 10) { n2 = n2 + m2; m2 += 1; }
+    io.print_int(n2); io.newline();
+    var n3: i64 = -50;
+    var m3: i64 = 0;
+    while (m3 < 10) { n3 = n3 + m3; m3 += 1; }
+    io.print_int(n3); io.newline();
+    var n4: i64 = 7;
+    var m4: i64 = 10;
+    while (m4 < 10) { n4 = n4 + m4; m4 += 1; }
+    io.print_int(n4); io.newline();
     return 0;
 }
 ZE
@@ -12005,7 +12021,9 @@ else
         chmod +x "$TMP/closedsum.ref" 2>/dev/null
         "$TMP/closedsum.ref" > "$TMP/closedsum.refout" 2>&1 || true
         if diff -q "$TMP/closedsum.refout" "$TMP/closedsum.selfout" >/dev/null; then
-            if grep -q "^60000000$" "$TMP/closedsum.selfout" && grep -q "^1000$" "$TMP/closedsum.selfout" && grep -q "^42$" "$TMP/closedsum.selfout" && grep -q "^399999980000000$" "$TMP/closedsum.selfout"; then
+            if grep -q "^60000000$" "$TMP/closedsum.selfout" && grep -q "^1000$" "$TMP/closedsum.selfout" && grep -q "^42$" "$TMP/closedsum.selfout" && grep -q "^399999980000000$" "$TMP/closedsum.selfout" &&
+        grep -q "^145$" "$TMP/closedsum.selfout" && grep -q "^35$" "$TMP/closedsum.selfout" &&
+        grep -q "^-5$" "$TMP/closedsum.selfout" && grep -q "^7$" "$TMP/closedsum.selfout"; then
                 # 必须真的变快：2e7 次求和在朴素循环下是 ~15ms，闭式应 ~2ms
                 t0=$(date +%s%N)
                 "$TMP/closedsum.self" >/dev/null 2>&1 || true

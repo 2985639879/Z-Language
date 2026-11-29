@@ -1,0 +1,55 @@
+// 闭式的**边界矩阵**（附 593 的方法学要求）：非零初值 / 负初值 / 计数器起点非零 /
+// 一轮都不跑 / 步长≠1（应回退到普通循环，但结果必须对）。
+module main;
+import std.io;
+fn main() -> i32 {
+    var s1: i64 = 100;
+    var i1: i64 = 0;
+    while (i1 < 10) {
+        s1 = s1 + i1;
+        i1 += 1;
+    }
+    io.print_int(s1);
+    io.newline();
+    var s2: i64 = 0;
+    var i2: i64 = 5;
+    while (i2 < 10) {
+        s2 = s2 + i2;
+        i2 += 1;
+    }
+    io.print_int(s2);
+    io.newline();
+    var s3: i64 = -50;
+    var i3: i64 = 0;
+    while (i3 < 10) {
+        s3 = s3 + i3;
+        i3 += 1;
+    }
+    io.print_int(s3);
+    io.newline();
+    var s4: i64 = 7;
+    var i4: i64 = 10;
+    while (i4 < 10) {
+        s4 = s4 + i4;
+        i4 += 1;
+    }
+    io.print_int(s4);
+    io.newline();
+    var s5: i64 = 0;
+    var i5: i64 = 0;
+    while (i5 < 2) {
+        s5 = s5 + 5 * i5;
+        i5 += 1;
+    }
+    io.print_int(s5);
+    io.newline();
+    var s6: i64 = 0;
+    var i6: i64 = 3;
+    while (i6 < 9) {
+        s6 = s6 + 2;
+        i6 += 2;
+    }
+    io.print_int(s6);
+    io.newline();
+    return 0;
+}

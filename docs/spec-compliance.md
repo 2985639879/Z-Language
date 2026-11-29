@@ -11611,3 +11611,46 @@ ok   closed-form honesty: i32 accumulation overflow traps like the reference (no
 **激进优化必须配"健全性测试矩阵"**：这次是"换类型"这一维发现的 —— 之前所有闭式测试都用
 `i64`，所以从来没碰到宽度检查。以后每加一种闭式变体，都要过一遍
 **类型 × 边界 × 守卫 × 溢出** 这四个维度的用例，并把最关键的那条写进门禁。
+
+## 附 594：M3-288（2026-11-29）— 闭式的**边界矩阵**进语料与门禁（identical 97 → 98）
+
+### 一、按附 593 的方法学补的边界维度
+
+| 维度 | 用例 | 期望 |
+|---|---|---|
+| 非零**累加器初值** | `var s = 100; s += i`（i<10）| 145 |
+| 非零**计数器起点** | `var i = 5; while (i<10) s += i` | 35 |
+| **负**初值 | `var s = -50; s += i` | -5 |
+| **一轮都不跑** | `var s = 7; var i = 10; while (i<10)` | 7 |
+| **步长≠1**（应回退）| `i += 2` 的 `s += 2` 循环 | 6 |
+| 加权 + 小 N | `s += 5*i`（i<2）| 5 |
+
+全部与参考**逐字节一致** ✅
+
+### 二、进语料 + 进门禁
+
+* 新增 `tests/selfhost/progs/opt_closedform_edge.z`（差分 identical **97 → 98**）；
+* 门禁第 99 节扩展：除原有变体 1/2/3、守卫、多循环外，再钉 `145`、`35`、`-5`、`7` 四个值。
+
+```
+ccself-diff: identical 98, differs 0, refused 19, skipped 0
+tests/selfhost/progs/opt_closedform_edge.z   identical          stdout+exit 0
+tests/selfhost/progs/opt_closedform.z        identical          stdout+exit 0
+```
+
+### 三、验证
+
+| 项 | 结果 |
+|---|---|
+| 边界矩阵 6 个用例 | 与参考一致 ✅ |
+| `z fmt --check` | **rc=0** ✅ |
+| **完整门禁** | **223 passed / 0 failed** ✅ |
+| **差分** | **identical 98 / differs 0 / refused 19 / skipped 0** ✅ |
+| 三阶段 | **rc=0 / rc=0** ✅ |
+
+### 四、剩余工作
+
+闭式这一类现在有三个变体 + 完整边界/溢出守护，够用了。若要继续，优先级是：
+1. `refused 19` 的三大子系统（crypto 5 / sync 2 / 泛型 5+trait object 3）—— 这才是
+   "不需要 Zig"这条目标真正的缺口；
+2. 平方和 `s += i*i` 等更多闭式形态（价值低于 1）。
