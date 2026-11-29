@@ -17251,7 +17251,17 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         * (code + (c + 1)) = 0x01;
         * (code + (c + 2)) = (0xc0 + (sreg % 8)) as u8;
         c += 3;
-        c = rx_ovf_j(code, c, rx_rd(st, RX_CUW), ctx, err);
+        // 宽度类别取**累加器自己的**（`RX_VW`）；`RX_CUW` 只是无符号性，不是宽度类别
+        // —— 第 288 轮第一次修就用错了它，宽度检查因此形同虚设。
+        let acls = rx_rd(st, RX_VW + rx_rd(st, RX_ST));
+        c = rx_ovf_j(code, c, acls, ctx, err);
+        if (*err) {
+            return false;
+        }
+        // **宽度检查同样不能省**（第 288 轮发现）：闭式在 64 位里算，结果写回**窄类型**槽
+        // 时必须和循环路径一样判范围 —— 否则 `var b: i32` 的求和溢出会**静默给错值**
+        // （实测：参考 `z panic: integer overflow`，我们却打印 19999900000）。
+        c = rx_wchk_reg(code, c, sreg, acls, ctx, err);
         if (*err) {
             return false;
         }

@@ -12027,6 +12027,39 @@ else
     fi
 fi
 
+
+# ---------------------------------------------------------------------------
+# 99b) **闭式的健全性**（M3-288 第 288 轮）：窄类型（i32）累加器溢出时，
+#      闭式路径**必须和循环路径一样陷阱** —— 曾经静默给出错值（19999900000），
+#      这是"宁可不报不可误报"最典型的反面。
+ovfsrc="$TMP/cfovf.z"
+cat > "$ovfsrc" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var b: i32 = 0;
+    var j: i32 = 0;
+    while (j < 200000) { b = b + j; j += 1; }
+    io.print_int(b as i64); io.newline();
+    return 0;
+}
+ZE
+"$Z" build --cc=self "$ovfsrc" -o "$TMP/cfovf.self" >/dev/null 2>&1
+if [ $? -ne 0 ]; then
+    bad "closed-form overflow: self channel refused to build"
+else
+    chmod +x "$TMP/cfovf.self" 2>/dev/null
+    so=$("$TMP/cfovf.self" 2>&1); sval=$?
+    "$Z" build "$ovfsrc" -o "$TMP/cfovf.ref" >/dev/null 2>&1
+    chmod +x "$TMP/cfovf.ref" 2>/dev/null
+    ro=$("$TMP/cfovf.ref" 2>&1); rval=$?
+    if [ "$sval" -eq "$rval" ] && printf '%s' "$so" | grep -q "integer overflow"; then
+        ok "closed-form honesty: i32 accumulation overflow traps like the reference (no silent wrong value)"
+    else
+        bad "closed-form honesty: i32 overflow did not trap like the reference (self rc=$sval: $(printf '%s' "$so" | head -1))"
+    fi
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo
