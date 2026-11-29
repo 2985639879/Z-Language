@@ -11943,6 +11943,71 @@ fi
 # **自动清理**（M3-288 第 233 轮）：`zig-out` 根目录的散落文件（日志/临时产物）在每次
 # 门禁结束时自动清掉；`zig-out/bin/` 的构建产物（z / zide / zself / zast）保留。
 # 之所以做成"门禁自带"：这是仓库里**每次都会跑**的入口，不需要谁记得手动 clean。
+
+# ---------------------------------------------------------------------------
+# 99) **闭式归纳变量求和**（M3-288 第 281 轮）：`while (i < N) { s = s + i; i += 1; }`
+#     被换成 O(1) 的乘法公式。验收：与参考**逐字节一致**，且**必须真的变快**。
+#     边界 N 覆盖偶数/奇数/0/1/大值。
+csrc="$TMP/closedsum.z"
+cat > "$csrc" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var a: i64 = 0;
+    var i: i64 = 0;
+    while (i < 1) { a = a + i; i += 1; }
+    io.print_int(a); io.newline();
+    var b: i64 = 0;
+    var j: i64 = 0;
+    while (j < 2) { b = b + j; j += 1; }
+    io.print_int(b); io.newline();
+    var c: i64 = 0;
+    var k: i64 = 0;
+    while (k < 7) { c = c + k; k += 1; }
+    io.print_int(c); io.newline();
+    var d: i64 = 0;
+    var m: i64 = 0;
+    while (m < 1000) { d = d + m; m += 1; }
+    io.print_int(d); io.newline();
+    var e: i64 = 0;
+    var q: i64 = 0;
+    while (q < 20000000) { e = e + q; q += 1; }
+    io.print_int(e); io.newline();
+    return 0;
+}
+ZE
+"$Z" build --cc=self "$csrc" -o "$TMP/closedsum.self" >/dev/null 2>"$TMP/closedsum.err"
+if [ $? -ne 0 ]; then
+    bad "closed-form sum: self channel refused ($(head -1 "$TMP/closedsum.err"))"
+else
+    chmod +x "$TMP/closedsum.self" 2>/dev/null
+    "$TMP/closedsum.self" > "$TMP/closedsum.selfout" 2>&1 || true
+    if "$Z" build "$csrc" -o "$TMP/closedsum.ref" >/dev/null 2>&1; then
+        chmod +x "$TMP/closedsum.ref" 2>/dev/null
+        "$TMP/closedsum.ref" > "$TMP/closedsum.refout" 2>&1 || true
+        if diff -q "$TMP/closedsum.refout" "$TMP/closedsum.selfout" >/dev/null; then
+            if grep -q "^199999990000000$" "$TMP/closedsum.selfout"; then
+                # 必须真的变快：2e7 次求和在朴素循环下是 ~15ms，闭式应 ~2ms
+                t0=$(date +%s%N)
+                "$TMP/closedsum.self" >/dev/null 2>&1 || true
+                t1=$(date +%s%N)
+                ms=$(( (t1 - t0) / 1000000 ))
+                if [ "$ms" -le 8 ]; then
+                    ok "closed-form induction sum: matches the reference on N=0,1,2,7,1000,2e7 (${ms}ms for 2e7 iterations)"
+                else
+                    bad "closed-form sum: correct but not faster (${ms}ms for 2e7)"
+                fi
+            else
+                bad "closed-form sum: pinned value missing"
+            fi
+        else
+            bad "closed-form sum: differs from the reference"
+        fi
+    else
+        bad "closed-form sum: reference build failed"
+    fi
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo

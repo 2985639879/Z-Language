@@ -1661,8 +1661,40 @@ fn skip_struct_decls(src: str, pos: *mut usize) -> void {
     }
 }
 
-fn ce_zero_usize() -> [368]usize {
-    return [368]usize{
+fn ce_zero_usize() -> [400]usize {
+    return [400]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -14705,6 +14737,9 @@ const RX_G2: usize = 304;
 /// 的溢出/宽度检查**可证明不必要**（目前只覆盖"循环计数器自增"：条件 `i < N` 的 `N`
 /// 是字面量、且语句是 `i += 1` ⇒ `i+1 <= N` 恒成立）。**算术照发，只跳检查。**
 const RX_NOCK: usize = 336;
+/// **闭式归纳变量求和**（M3-288 第 281 轮）：1 = 这个循环已被 `rx_closed_sum` 识别，
+/// 用 O(1) 的乘法公式替代整个循环。
+const RX_CF: usize = 368;
 const RXK_CMP: usize = 6; // 循环条件是否按**无符号**比较（1 = 是）
 
 /// 表达式节点类型。
@@ -17031,6 +17066,28 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
     rx_wr(st, RX_CL, cl);
     rx_wr(st, RX_CR, cr);
     rx_wr(st, RX_COP, cop);
+    // **闭式归纳变量求和**识别（第 281 轮）：`while (i < N) { s = s + i; i += 1; }`，
+    // N 字面量且 N*N <= 2^62 ⇒ 循环等价于
+    //     cnt = N - i ;  s += cnt*(2i + cnt - 1)/2 ;  i += cnt
+    // 全部是 O(1) 的整数运算（乘积必为偶数，`shr 1` 精确）。域说明见附 580。
+    if (nst == 2 and cop == 0 and rx_rd(st, RX_K + cr) == RXK_LIT and
+        rx_rd(st, RX_K + cl) == RXK_VAR and rx_rd(st, RX_SO) == 0 and
+        rx_rd(st, RX_SO + 1) == 43 and rx_rd(st, RX_K + rx_rd(st, RX_SE + 1)) == RXK_LIT and
+        rx_rd(st, RX_V + rx_rd(st, RX_SE + 1)) == 1) {
+        let s0 = rx_rd(st, RX_SE);
+        let sym_acc = rx_rd(st, RX_VM + rx_rd(st, RX_ST));
+        let sym_cnt = rx_rd(st, RX_VM + rx_rd(st, RX_ST + 1));
+        let n0 = (rx_rd(st, RX_V + cr)) as i64;
+        if (rx_rd(st, RX_K + s0) == RXK_BIN and rx_rd(st, RX_A + s0) == 43 and
+            rx_rd(st, RX_K + rx_lget(st, s0)) == RXK_VAR and
+            rx_rd(st, RX_A + rx_lget(st, s0)) == sym_acc and
+            rx_rd(st, RX_K + rx_rget(st, s0)) == RXK_VAR and
+            rx_rd(st, RX_A + rx_rget(st, s0)) == sym_cnt and
+            rx_rd(st, RX_A + rx_rd(st, RX_CL)) == sym_cnt and n0 > 0 and
+            n0 <= 3037000499) {
+            rx_wr(st, RX_CF, 1);
+        }
+    }
     // 条件里的**循环不变量**（条件里读、循环体从不写的标量）搬进空闲寄存器：
     // `while (i < n)` 里的 n 原来是每个迭代读一次帧槽，现在只在进循环前读一次。
     rx_wr(st, RX_NV, rx_rd(st, RX_VC));
@@ -17063,6 +17120,87 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         // 2) 帧槽 → 寄存器（循环不变量在这里**只读一次**）
         c = rx_ld(code, c, rx_regnum(k), rx_rd(st, RX_VS + k));
         k += 1;
+    }
+    // 2.5) **闭式归纳变量求和**（第 281 轮）：直接算出结果并跳过整个循环。
+    // `rax/rcx/rdx` 是暂存（提升变量用的是 rbx/r12–r15，不冲突）。
+    var cf_patch: usize = usize_max();
+    var cf_jskip: usize = usize_max();
+    if (rx_rd(st, RX_CF) != 0) {
+        let sreg = rx_rd(st, RX_VR + rx_rd(st, RX_ST));
+        let ireg = rx_rd(st, RX_VR + rx_rd(st, RX_ST + 1));
+        let nb = ((rx_rd(st, RX_V + rx_rd(st, RX_CR))) as i64) + 0; // 原始 N（本路径不改 CR）
+        * (code + c) = 0xb8; // mov eax, imm32（零扩展到 64 位）
+        put32le(code, c + 1, nb as u32);
+        c += 5;
+        var rc_i: usize = 0x48; // mov rcx, ireg
+        if (ireg >= 8) {
+            rc_i += 4;
+        }
+        * (code + c) = rc_i as u8;
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = (0xc0 + 8 * (ireg % 8) + 1) as u8; // modrm: 目的 = rcx(1)
+
+        c += 3;
+        * (code + c) = 0x48; // mov rdx, rax
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xc2;
+        c += 3;
+        * (code + c) = 0x48; // sub rdx, rcx  ⇒ rdx = cnt = N - i
+        * (code + (c + 1)) = 0x29;
+        * (code + (c + 2)) = 0xca;
+        c += 3;
+        let jskip = c;
+        cf_jskip = c;
+        * (code + c) = 0x0f; // jle：cnt <= 0 ⇒ 一轮都不跑
+        * (code + (c + 1)) = 0x8e;
+        c += 6;
+        * (code + c) = 0x48; // lea rax,[rcx+rcx] ⇒ 2i
+        * (code + (c + 1)) = 0x8d;
+        * (code + (c + 2)) = 0x04;
+        * (code + (c + 3)) = 0x09;
+        c += 4;
+        * (code + c) = 0x48; // add rax, rdx ⇒ 2i + cnt
+        * (code + (c + 1)) = 0x01;
+        * (code + (c + 2)) = 0xd0;
+        c += 3;
+        * (code + c) = 0x48; // dec rax ⇒ 2i + cnt - 1
+        * (code + (c + 1)) = 0xff;
+        * (code + (c + 2)) = 0xc8;
+        c += 3;
+        * (code + c) = 0x48; // imul rax, rdx
+        * (code + (c + 1)) = 0x0f;
+        * (code + (c + 2)) = 0xaf;
+        * (code + (c + 3)) = 0xc2;
+        c += 4;
+        * (code + c) = 0x48; // shr rax, 1 ⇒ sum
+        * (code + (c + 1)) = 0xd1;
+        * (code + (c + 2)) = 0xe8;
+        c += 3;
+        // s += sum（可能溢出 ⇒ 与循环路径一样发陷阱）
+        var rc_s: usize = 0x48;
+        if (sreg >= 8) {
+            rc_s += 1;
+        }
+        * (code + c) = rc_s as u8;
+        * (code + (c + 1)) = 0x01;
+        * (code + (c + 2)) = (0xc0 + (sreg % 8)) as u8;
+        c += 3;
+        c = rx_ovf_j(code, c, rx_rd(st, RX_CUW), ctx, err);
+        if (*err) {
+            return false;
+        }
+        var rc_e: usize = 0x48; // add ireg, rdx ⇒ i += cnt = N
+        if (ireg >= 8) {
+            rc_e += 1;
+        }
+        * (code + c) = rc_e as u8;
+        * (code + (c + 1)) = 0x01;
+        * (code + (c + 2)) = (0xc0 + 8 * 2 + (ireg % 8)) as u8;
+        c += 3;
+        put32le(code, jskip + 2, 0); // 跳过路径稍后与 cf_patch 一起指向退出点
+        cf_patch = c;
+        * (code + c) = 0xe9; // jmp rel32 ⇒ 直接跳出循环
+        c += 5;
     }
     // 3) **旋转过的循环**（条件第一次在顶部、之后都在底部）：每轮只剩一条**条件跳转**
     //    回边，省掉原来那条无条件 `jmp`（顶部 `cmp`+`jcc` 只走一次）。
@@ -17133,6 +17271,13 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
     * (code + (c + 1)) = rx_cond_back_jcc(cop, uns);
     put32le(code, c + 2, ((lbody as i64) - ((c + 6) as i64)) as u32);
     c += 6;
+    // **闭式求和的退出点回填**：`jle`（cnt<=0 跳过）与 `jmp`（跳出循环）都指向这里。
+    if (cf_patch != usize_max()) {
+        put32le(code, cf_patch + 1, ((c as i64) - ((cf_patch + 5) as i64)) as u32);
+        // `jle` 的位置必须**实际记下来**，不能用固定偏移反推 —— `rx_ovf_j` 的陷阱序列是
+        // 变长的（第 281 轮就栽在这里：少算 6 字节，跳到指令中间 ⇒ 段错误）。
+        put32le(code, cf_jskip + 2, ((c as i64) - ((cf_jskip + 6) as i64)) as u32);
+    }
     put32le(code, jout + 2, ((c as i64) - ((jout + 6) as i64)) as u32); // 出口回填
     k = 0;
     while (k < vn) {
