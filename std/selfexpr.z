@@ -4965,7 +4965,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         * (code + c) = 0x48;
         * (code + (c + 1)) = 0x81;
         * (code + (c + 2)) = 0xec;
-        put32le(code, c + 3, FE_FRAME);
+        put32le(code, c + 3, FE_FRAME); // 先按上限占位，函数体发完再回填实际用量
+        let frame_patch = c + 3;
         c += 7;
         // 形参入槽：标量直接 spill；结构体形参寄存器里是地址，按 [reg-8k] 拷进本地槽
         * (ctx + FE_CTX_SLOT) = 0;
@@ -5459,6 +5460,17 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             c = cg_ld_rdx(code, c, dsv + 1); // mov rdx,[rbp-槽+1]（恢复错误 tag）
         }
         let epi = c;
+        // **帧大小回填**（M3-288 第 266 轮）：以前每个函数都 `sub rsp,24576`（24 KB），
+        // 即使只用两三个槽也一样 —— 大帧会把栈推到没碰过的页上（首次访问要缺页），
+        // 对 `fib` 这类**深递归**尤其亏。这里改成"**实际用到的槽 + 512 字节安全边界**"，
+        // 并按 16 字节对齐（`call` 前 rsp 必须 16 对齐）。上限仍是 FE_FRAME。
+        let used = *(ctx + FE_CTX_SLOT); // 槽计数器的**高水位**（单调增长）
+        var fsz = 8 * (used + 1) + 512;
+        fsz = (fsz + 15) / 16 * 16;
+        if (fsz >(FE_FRAME as usize)) {
+            fsz = FE_FRAME as usize;
+        }
+        put32le(code, frame_patch, fsz as u32);
         // **函数尾声：两种模式下都是 `leave; ret`**（M3-287）。以前 PE 模式在这里发
         // `mov ecx,eax; call [ExitProcess]; int3` —— 等于**每个函数都直接结束进程**，
         // 于是"被调方的返回值永远回不到调用方"，凡是"调用结果参与后续计算 / 递归"的程序
