@@ -1,0 +1,138 @@
+module main;
+import std.io;
+
+// `%g`（默认精度 6）在 |x| ∈ [1e-4, 1e6) 上的子集，全部整数运算。
+fn fmt_g(x: f64) -> void {
+    var v: f64 = x;
+    if (v < 0.0) {
+        io.print("-");
+        v = 0.0 - v;
+    }
+    var ip: i64 = v as i64;
+    var frac: f64 = v - (ip as f64);
+    // 整数位数
+    var nd: i64 = 1;
+    var t: i64 = ip;
+    while (t >= 10) {
+        nd += 1;
+        t = t / 10;
+    }
+    if (ip == 0) {
+        // 6 位**有效数字**：小数点到第一个有效位之间的零不算位数
+        var zz: i64 = 0;
+        var fv: f64 = frac;
+        while (fv > 0.0 and fv < 0.1 and zz < 7) {
+            fv = fv * 10.0;
+            zz += 1;
+        }
+        nd = 0 - zz;
+    }
+    var p: i64 = 6 - nd;
+    if (p < 0) {
+        p = 0;
+    }
+    var scale: i64 = 1;
+    var q: i64 = 0;
+    while (q < p) {
+        scale = scale * 10;
+        q += 1;
+    }
+    // **银行家舍入**（round-half-to-even）：`%g` 用当前浮点环境的默认舍入，
+    // 实测 `123456.5` 打印成 `123456`（不是 `123457`）。
+    var xf: f64 = frac * (scale as f64);
+    var d: i64 = xf as i64;
+    let rr: f64 = xf - (d as f64);
+    if (rr > 0.5) {
+        d += 1;
+    } else if (rr == 0.5) {
+        if (d % 2 != 0) {
+            d += 1;
+        }
+    }
+    if (d >= scale and scale > 0) {
+        ip += 1;
+        d = 0;
+        if (ip >= 1000000) {
+            io.print("OVF");
+            return;
+        }
+    }
+    io.print_int(ip);
+    if (d != 0) {
+        // 逐位打印 p 位（含前导零），再去掉尾随零
+        var digits: [16]i64;
+        var k: usize = 0;
+        var dd: i64 = d;
+        var sc: i64 = scale / 10;
+        while ((k as i64) < p and k < 16) {
+            digits[k] = dd / sc;
+            dd = dd - digits[k] * sc;
+            sc = sc / 10;
+            k += 1;
+        }
+        // 最后一个非零位
+        var last: i64 = p - 1;
+        while (last >= 0 and digits[last as usize] == 0) {
+            last -= 1;
+        }
+        io.print(".");
+        var j: usize = 0;
+        while ((j as i64) <= last) {
+            io.print_int(digits[j]);
+            j += 1;
+        }
+    }
+}
+
+fn main() -> i32 {
+    fmt_g(0.5); io.newline();
+    fmt_g(0.75); io.newline();
+    fmt_g(1.25); io.newline();
+    fmt_g(2.5); io.newline();
+    fmt_g(3.75); io.newline();
+    fmt_g(10.5); io.newline();
+    fmt_g(99.99); io.newline();
+    fmt_g(1000.125); io.newline();
+    fmt_g(0.001); io.newline();
+    fmt_g(0.0025); io.newline();
+    fmt_g(6.022); io.newline();
+    fmt_g(7.5); io.newline();
+    fmt_g(1.0); io.newline();
+    fmt_g(65535.0); io.newline();
+    fmt_g(0.0625); io.newline();
+    fmt_g(12.0625); io.newline();
+    fmt_g(500000.5); io.newline();
+    fmt_g(1.5); io.newline();
+    fmt_g(2.0); io.newline();
+    fmt_g(0.1); io.newline();
+    fmt_g(0.2); io.newline();
+    fmt_g(0.3); io.newline();
+    fmt_g(2.71828); io.newline();
+    fmt_g(3.14159); io.newline();
+    io.print("|");
+    io.print_float(0.5); io.newline();
+    io.print_float(0.75); io.newline();
+    io.print_float(1.25); io.newline();
+    io.print_float(2.5); io.newline();
+    io.print_float(3.75); io.newline();
+    io.print_float(10.5); io.newline();
+    io.print_float(99.99); io.newline();
+    io.print_float(1000.125); io.newline();
+    io.print_float(0.001); io.newline();
+    io.print_float(0.0025); io.newline();
+    io.print_float(6.022); io.newline();
+    io.print_float(7.5); io.newline();
+    io.print_float(1.0); io.newline();
+    io.print_float(65535.0); io.newline();
+    io.print_float(0.0625); io.newline();
+    io.print_float(12.0625); io.newline();
+    io.print_float(500000.5); io.newline();
+    io.print_float(1.5); io.newline();
+    io.print_float(2.0); io.newline();
+    io.print_float(0.1); io.newline();
+    io.print_float(0.2); io.newline();
+    io.print_float(0.3); io.newline();
+    io.print_float(2.71828); io.newline();
+    io.print_float(3.14159); io.newline();
+    return 0;
+}
