@@ -1,0 +1,35 @@
+module main;
+
+// std.sort 的切片 API：固定数组经 `xs[0..]` 升为可变切片，覆盖
+// sort_i32 / heap_sort / insertion_sort / is_sorted。
+import std.io;
+import std.sort;
+
+fn print_slice_label(items: []i32, label: str) -> void {
+    io.print(label);
+    io.print(":");
+    var i: usize = 0;
+    while (i < @len(items)) {
+        io.print(" ");
+        io.print_int(items[i] as i64);
+        i += 1;
+    }
+    io.newline();
+}
+
+fn main() -> !void {
+    var xs = [8]i32{ 5, 2, 9, 1, 7, 3, 8, 4 };
+    print_slice_label(xs[0..], "before");
+    sort.sort_i32(xs[0..]);
+    print_slice_label(xs[0..], "sorted");
+    io.print_bool(sort.is_sorted(xs[0..]));
+    io.newline();
+
+    var ys = [8]i32{ 5, 2, 9, 1, 7, 3, 8, 4 };
+    sort.heap_sort(ys[0..]);
+    print_slice_label(ys[0..], "heap");
+
+    var small = [3]i32{ 3, 1, 2 };
+    sort.insertion_sort(small[0..]);
+    print_slice_label(small[0..], "small");
+}

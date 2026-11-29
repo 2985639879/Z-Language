@@ -1,0 +1,34 @@
+module main;
+import std.io;
+struct Point {
+    x: i32
+    y: i32
+}
+enum Color {
+    red
+    green
+    blue
+}
+const TN: str = comptime {
+    @typeName(Point)
+};
+const F0: str = comptime {
+    @fieldName(Point, 0)
+};
+const F1: str = comptime {
+    @fieldName(Point, 1)
+};
+const V1: str = comptime {
+    @variantName(Color, 1)
+};
+fn main() -> i32 {
+    io.print("TN=");
+    io.println(TN);
+    io.print("F0=");
+    io.println(F0);
+    io.print("F1=");
+    io.println(F1);
+    io.print("V1=");
+    io.println(V1);
+    return 0;
+}

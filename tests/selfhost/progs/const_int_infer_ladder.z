@@ -1,0 +1,112 @@
+module main;
+
+import std.io;
+
+// 模块级「无类型标注」整数 const 的推断阶梯：i32 → i64 → u64，与 `let` 同一
+// 条路径（checker.inferIntBinding）。装不进 u64 的值必须报 E0202，见
+// tests/negative/E0202_const_int_infer_overflow.z。
+//
+// 这里同时钉住三件事：
+//   * 阶梯每一档的类型都是真的（值不再被 C 静默截断到 i32）；
+//   * 推断出的宽类型能正确流入下游（实参、结构体字段、数组元素、match  scrutinee、
+//     comptime 块）；
+//   * 写了标注的 const 完全不受影响（`const N: i64 = 5;` 仍是 i64，
+//     显式 `as` 窄化按用户意图截断）。
+
+struct Wide {
+    n: i64
+}
+
+fn take_i64(v: i64) -> i64 {
+    return v;
+}
+
+fn line_int(name: str, v: i64) -> void {
+    io.print(name);
+    io.print_int(v);
+    io.newline();
+}
+
+fn main() -> !void {
+    // 阶梯最低档：常见路径仍是 i32。
+    let small = SMALL;
+    line_int("small=", small as i64);
+
+    // 超过 i32 上界 → i64（旧规则下是 int32_t，会打印 705032704）。
+    line_int("mid=", MID);
+
+    // 负数：超过 i32 下界 → i64。
+    line_int("neg=", NEG);
+
+    // 边界：i32 上界本身仍是 i32，上界 +1 落到 i64。
+    let i32_max = I32_MAX;
+    line_int("i32max=", i32_max as i64);
+    line_int("over_i32=", OVER_I32);
+
+    // 阶梯上端：i64 上界 → i64，u64 上界 → u64。
+    line_int("i64max=", I64_MAX);
+    io.print("umax=");
+    io.print_uint(U64_MAX);
+    io.newline();
+
+    // 宽 const 参与算术：结果跟着走 i64，不再截断。
+    line_int("sum=", MID + 1);
+
+    // 标注优先：`const N: i64 = 5;` 是 i64，不是阶梯结果 i32。
+    line_int("typed_i64=", TYPED_I64);
+
+    // 显式 `as` 窄化仍是用户意图（这里刻意截断），阶梯不介入。
+    line_int("cast_narrow=", TRUNCATED as i64);
+
+    // comptime 块读取宽 const 的值：按值参与常量求值，得到 2500000000。
+    line_int("half=", HALF);
+
+    // 宽 const 流入下游：i64 形参、i64 字段、i64 数组元素。
+    line_int("arg=", take_i64(MID));
+    let w = Wide { n: MID };
+    line_int("field=", w.n);
+    let arr = [2]i64{ MID, NEG };
+    line_int("arr0=", arr[0]);
+    line_int("arr1=", arr[1]);
+
+    // match scrutinee：模式字面量必须与推断出的 i64 一致。
+    io.print("match=");
+    match MID {
+        5000000000 => {
+            io.print("hit");
+        }
+        else => {
+            io.print("miss");
+        }
+    }
+    io.newline();
+}
+
+// 阶梯最低档。
+const SMALL = 42;
+
+// 超过 i32 上界 → i64。
+const MID = 5000000000;
+
+// 超过 i32 下界 → i64。
+const NEG = -3000000000;
+
+// 边界两侧。
+const I32_MAX = 2147483647;
+const OVER_I32 = 2147483648;
+
+// 阶梯上端。
+const I64_MAX = 9223372036854775807;
+const U64_MAX = 18446744073709551615;
+
+// 标注的 const 不受阶梯影响。
+const TYPED_I64: i64 = 5;
+
+// 显式 `as` 窄化：值被用户主动截断，不报 E0202。
+const TRUNCATED: i32 = 5000000000 as i32;
+
+// comptime const 引用一个宽 const 的值。
+const HALF = comptime {
+    let x = MID;
+    x / 2
+};

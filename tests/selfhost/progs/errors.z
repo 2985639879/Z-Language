@@ -1,0 +1,62 @@
+module main;
+
+import std.io;
+
+fn safe_div(a: i32, b: i32) -> !i32 {
+    if (b == 0) {
+        return error.divide_by_zero;
+    }
+    return a / b;
+}
+
+fn forward(a: i32, b: i32) -> !i32 {
+    let q = safe_div(a, b) catch |e| {
+        return e;
+    };
+    return q;
+}
+
+fn report_try(a: i32, b: i32) -> !void {
+    let q = try safe_div(a, b);
+    io.print("try=");
+    io.print_int(q as i64);
+    io.newline();
+}
+
+fn report_block(a: i32, b: i32) -> !void {
+    try {
+        let x = safe_div(a, b);
+        let y = safe_div(x, 2);
+        io.print("block=");
+        io.print_int(y as i64);
+        io.newline();
+    }
+}
+
+fn forward_or(a: i32, b: i32, d: i32) -> i32 {
+    let q = forward(a, b) catch |e| {
+        return d;
+    };
+    return q;
+}
+
+fn main() -> !void {
+    report_try(10, 2) catch |e| {
+        io.println("try-path failed");
+    };
+    report_try(7, 0) catch |e| {
+        io.println("caught try-path");
+    };
+    report_block(100, 5) catch |e| {
+        io.println("block-path failed");
+    };
+    report_block(100, 0) catch |e| {
+        io.println("caught block-path");
+    };
+    io.print("forward_ok=");
+    io.print_int(forward_or(9, 3, -1) as i64);
+    io.newline();
+    io.print("forward_err=");
+    io.print_int(forward_or(9, 0, -1) as i64);
+    io.newline();
+}

@@ -1,0 +1,31 @@
+module main;
+
+import std.io;
+import std.core;
+
+fn main() -> !void {
+    io.print_int(core.min_i32(3, 7) as i64);
+    io.newline();
+    io.print_int(core.max_i32(3, 7) as i64);
+    io.newline();
+    io.print_int(core.abs_i32(-9) as i64);
+    io.newline();
+    io.print_int(core.clamp_i32(15, 0, 10) as i64);
+    io.newline();
+    io.print_int(core.clamp_i32(-5, 0, 10) as i64);
+    io.newline();
+    io.print_int(core.clamp_i32(4, 0, 10) as i64);
+    io.newline();
+    io.print_int(core.min_i64(1234567890123, 1234567890122) as i64);
+    io.newline();
+    io.print_int(core.max_i64(1234567890123, 1234567890122) as i64);
+    io.newline();
+    io.print_int(core.abs_i64(-42) as i64);
+    io.newline();
+    io.print_int(core.clamp_i64(100, 0, 50) as i64);
+    io.newline();
+    io.print_int(core.clamp_f64(2.5, 0.0, 1.0) as i64);
+    io.newline();
+    io.print_int(core.abs_f64(-3.5) as i64);
+    io.newline();
+}

@@ -1,0 +1,39 @@
+#![unsafe]
+
+module main;
+
+import std.io;
+
+// M3-47 回归：通过指针解引用写**数组元素**与**结构体字段**必须真正落地
+// （此前 `(*p)[i] = v` 被降级为对临时副本赋值而静默丢弃）。
+struct Pair {
+    x: i32
+    y: i32
+}
+
+fn fill_array(p: *mut [4]u8) -> void {
+    (*p)[0] = 7;
+    (*p)[1] = 8;
+    (*p)[3] = 9;
+}
+
+fn fill_pair(p: *mut Pair) -> void {
+    (*p).x = 5;
+    (*p).y = 6;
+}
+
+fn main() -> i32 {
+    var a: [4]u8 = [4]u8{ 0, 0, 0, 0 };
+    fill_array((&mut a[0]) as *mut [4]u8);
+    io.print_int(a[0] as i64);
+    io.print_int(a[1] as i64);
+    io.print_int(a[2] as i64);
+    io.print_int(a[3] as i64);
+    io.println("");
+    var p = Pair { x: 0, y: 0 };
+    fill_pair((&mut p) as *mut Pair);
+    io.print_int(p.x as i64);
+    io.print_int(p.y as i64);
+    io.println("");
+    return 0;
+}

@@ -1,0 +1,26 @@
+module main;
+
+// M3-132 回归：`and`/`or` 短路链里对同一字符串/数组的下标访问，其边界检查临时量
+// 曾被子块外的兄弟表达式复用，生成引用未声明变量的 C 代码。
+import std.io;
+
+fn count_until_sep(s: str) -> usize {
+    var i: usize = 0;
+    while (i < @len(s) and s[i] != 44 and s[i] != 125) {
+        i += 1;
+    }
+    return i;
+}
+
+fn main() -> i32 {
+    let a = "abcd,ef";
+    let b = "xy}z";
+    io.print_int(count_until_sep(a) as i64);
+    io.newline();
+    io.print_int(count_until_sep(b) as i64);
+    io.newline();
+    if (@len(a) > 3 and a[4] == 44) {
+        io.println("sep-ok");
+    }
+    return 0;
+}

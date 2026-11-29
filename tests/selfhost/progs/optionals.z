@@ -1,0 +1,48 @@
+module main;
+
+import std.io;
+import std.text;
+
+fn main() -> !void {
+    let hay = "hello world";
+
+    let found = text.find(hay, "world");
+    if (found) |idx| {
+        io.print("found=");
+        io.print_int(idx as i64);
+        io.newline();
+    } else {
+        io.println("found=none");
+    }
+
+    let missing = text.find(hay, "zzz");
+    if (missing) |idx| {
+        io.println("missing=some");
+    } else {
+        io.println("missing=none");
+    }
+
+    let dflt = missing orelse 999;
+    io.print("orelse=");
+    io.print_int(dflt as i64);
+    io.newline();
+
+    let forced = found.?;
+    io.print("unwrap=");
+    io.print_int(forced as i64);
+    io.newline();
+
+    let empty = text.find(hay, "");
+    if (empty) |idx| {
+        io.print("empty=");
+        io.print_int(idx as i64);
+        io.newline();
+    }
+
+    let promoted: ?i32 = 42;
+    if (promoted) |v| {
+        io.print("promoted=");
+        io.print_int(v as i64);
+        io.newline();
+    }
+}

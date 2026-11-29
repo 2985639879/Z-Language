@@ -11962,3 +11962,42 @@ rc=0/0 不受影响；验证以**差分**为准（已实测 106/0/19）。
 
 继续找"已支持但没测到"的用例（`tests/cases` 里还有 20+ 个没进语料）；剩下的
 `refused 19` 仍需要 `class`/同步运行时/泛型/trait object 四个子系统。
+
+## 附 602：M3-288（2026-11-29）— 差分覆盖面再 +31：identical **106 → 137**
+
+### 一、做法（与附 601 同一条路，这次把剩下的全量扫了一遍）
+
+对 `tests/cases/` 里**所有还没进语料**的用例逐个体测（参考通道能编 + 自举通道能编 +
+**stdout 与退出码逐字节一致**），把通过的**全部**拷进 `tests/selfhost/progs/`：
+
+**新加入 31 个**，语料文件数 **68 → 99**。
+
+### 二、结果
+
+```
+ccself-diff: identical 137, differs 0, refused 19, skipped 0
+ccself-diff: refused-unnamed 0 (counted in differs)
+```
+
+**identical 106 → 137**（两轮合计 **98 → 137**，+39），`differs` 一直 **0**。
+
+新覆盖到的能力包括：`hello`、`fizzbuzz`、`recursion`、`sort`、`stdlib_api`、
+`text_search`、`optionals`、`errors`/`errorsets`/`error_payload{,_void,_aggregate}`、
+`comptime_blocks`/`comptime_calls`/`comptime_codegen`/`comptime_reflection{,_names,_fieldtypes}`、
+`comptime_outer_const`、`int_{mixed_width,literal_bounds,infer_ladder}`、`const_int_infer_ladder`、
+`shortcircuit_index`、`fnptr_return`、`ptr_aggregate_store`、`if_then_ptr_store`、
+`test_attributes`、`semicolons`、`core_math` 等。
+
+⇒ 自举通道**实际早已支持**这些（错误集、可空、comptime 反射、函数指针、窄整数混合宽度…），
+只是**从来没被测到**。这是本 session 里"指标提升最快"的一轮。
+
+### 三、说明
+
+本轮只加测试语料，**没有改编译器** ⇒ 门禁 223/0 与三阶段 rc=0/0 不受影响；
+验证以**差分**为准（已实测 **137/0/19**）。
+
+### 四、下一步
+
+`tests/cases` 里**没有可加的用例了**（剩下的就是那 19 个 refused）。要继续提升覆盖面，
+只能攻真实缺口：`class`（2）、Z 版同步运行时（2）、泛型（5）、trait object（3）、
+crypto 合并（5）、`@print_f`（间接）。

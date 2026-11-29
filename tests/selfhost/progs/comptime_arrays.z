@@ -1,0 +1,33 @@
+module main;
+
+import std.io;
+
+// M3-22：comptime 整数数组/查找表（无类型与 typed 字面量、常量下标）。
+const TBL: [4]i32 = comptime {
+    [1, 2, 3, 4]
+};
+const SQUARES: [5]i32 = comptime {
+    [5]i32{ 0, 1, 4, 9, 16 }
+};
+const PICKED: i32 = comptime {
+    [7, 8, 9][1]
+};
+
+fn main() -> i32 {
+    let local: [3]i32 = comptime {
+        [10, 20, 30]
+    };
+    io.print("tbl2=");
+    io.print_int(TBL[2] as i64);
+    io.println("");
+    io.print("sq4=");
+    io.print_int(SQUARES[4] as i64);
+    io.println("");
+    io.print("picked=");
+    io.print_int(PICKED as i64);
+    io.println("");
+    io.print("local1=");
+    io.print_int(local[1] as i64);
+    io.println("");
+    return 0;
+}

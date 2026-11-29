@@ -1,0 +1,68 @@
+module main;
+
+import std.io;
+
+// 分号语法（RFC-0001 / ADR-0004）覆盖：
+//   * 一行多语句：`let a = 1; let b = 2; return a + b;`
+//   * block-like 语句后可选 `;`（解析器接受；`z fmt` 之后会统一移除）
+//   * 括号内跨行表达式（换行在 () 内是纯 trivia）
+//   * 块尾表达式：if 表达式作为函数返回值，不带 `;`
+
+/// 用块尾 if 表达式返回符号值。
+fn sign(x: i32) -> i32 {
+    if (x > 0) {
+        1
+    } else if (x < 0) {
+        -1
+    } else {
+        0
+    }
+}
+
+/// 一行内多条语句。
+fn one_line() -> i32 {
+    let a = 1;
+    let b = 2;
+    return a + b;
+}
+
+/// 括号内换行的表达式（1 + 2 + 3）。
+fn paren_multiline() -> i32 {
+    let v = (1 + 2 + 3);
+    return v;
+}
+
+/// block-like 语句之后允许一个可选的 `;`（空语句）。
+fn block_like_optional_semi() -> void {
+    let x = 1;
+    if (x > 0) {
+        io.println("pos");
+    }
+    while (x < 2) {
+        break;
+    }
+}
+
+fn main() -> !void {
+    io.print("sign(5)=");
+    io.print_int(sign(5) as i64);
+    io.newline();
+
+    io.print("sign(-5)=");
+    io.print_int(sign(-5) as i64);
+    io.newline();
+
+    io.print("sign(0)=");
+    io.print_int(sign(0) as i64);
+    io.newline();
+
+    io.print("one_line=");
+    io.print_int(one_line() as i64);
+    io.newline();
+
+    io.print("paren=");
+    io.print_int(paren_multiline() as i64);
+    io.newline();
+
+    block_like_optional_semi();
+}

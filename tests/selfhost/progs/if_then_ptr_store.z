@@ -1,0 +1,33 @@
+#![unsafe]
+
+module main;
+
+import std.io;
+
+// M3-46 回归：block-like 语句之后的裸指针写入必须是**独立语句**
+// （此前 `if (c) { }` + `*(p + 0) = v;` 会被解析成 `(if ...) * (p + 0) = v`）。
+pub fn fill(flag: bool, v: u8, out: *mut u8) -> i32 {
+    if (flag) {
+        *(out + 0) = 1;
+    }
+    * (out + 1) = v;
+    return 0;
+}
+
+fn main() -> i32 {
+    var buf: [4]u8 = [4]u8{ 0, 0, 0, 0 };
+    let p = (&mut buf[0]) as *mut u8;
+    let _r = fill(true, 9, p);
+    io.print_int(buf[0] as i64);
+    io.print(" ");
+    io.print_int(buf[1] as i64);
+    io.println("");
+    var buf2: [4]u8 = [4]u8{ 0, 0, 0, 0 };
+    let p2 = (&mut buf2[0]) as *mut u8;
+    let _r2 = fill(false, 7, p2);
+    io.print_int(buf2[0] as i64);
+    io.print(" ");
+    io.print_int(buf2[1] as i64);
+    io.println("");
+    return 0;
+}
