@@ -1,0 +1,50 @@
+// 闭式归纳变量求和（附 586–591）：三个变体 + 多循环 + 守卫循环。
+// 进差分语料是为了让"闭式替换后仍然与参考逐字节一致"每次差分都被验证。
+module main;
+import std.io;
+
+fn main() -> i32 {
+    var s1: i64 = 0;
+    var i1: i64 = 0;
+    while (i1 < 1000) {
+        s1 = s1 + i1;
+        i1 += 1;
+    }
+    io.print_int(s1);
+    io.newline();
+    var s2: i64 = 0;
+    var i2: i64 = 0;
+    while (i2 < 1000) {
+        s2 = s2 + 3;
+        i2 += 1;
+    }
+    io.print_int(s2);
+    io.newline();
+    var s3: i64 = 0;
+    var i3: i64 = 0;
+    while (i3 < 1000) {
+        s3 = s3 + 2 * i3;
+        i3 += 1;
+    }
+    io.print_int(s3);
+    io.newline();
+    var s4: i64 = 0;
+    var i4: i64 = 0;
+    while (i4 < 1000) {
+        if (i4 < 400) {
+            s4 = s4 + i4;
+        }
+        i4 += 1;
+    }
+    io.print_int(s4);
+    io.newline();
+    var s5: i64 = 0;
+    var i5: i64 = 0;
+    while (i5 < 1) {
+        s5 = s5 + i5;
+        i5 += 1;
+    }
+    io.print_int(s5);
+    io.newline();
+    return 0;
+}
