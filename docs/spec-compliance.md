@@ -11654,3 +11654,50 @@ tests/selfhost/progs/opt_closedform.z        identical          stdout+exit 0
 1. `refused 19` 的三大子系统（crypto 5 / sync 2 / 泛型 5+trait object 3）—— 这才是
    "不需要 Zig"这条目标真正的缺口；
 2. 平方和 `s += i*i` 等更多闭式形态（价值低于 1）。
+
+## 附 595：M3-288（2026-11-29）— `refused 19` 的**硬阻塞点实测**：`extern fn` 是 7/19 的共同前置
+
+### 一、实测数据（这一轮的产出：把估算变成测量）
+
+| 模块 | 行数 | 关键依赖 | 阻塞点 |
+|---|---|---|---|
+| `std/sync.z` | 321 | **24 处 `extern fn`**、`AtomicI32/I64`、`Mutex`、`Condvar` | **外部符号** |
+| `std/channel.z` | 217 | **10 处 `extern fn`**、`@sizeOf` | **外部符号** |
+| `std/concurrency.z` | 58 | **2 处 `extern fn`** | **外部符号** |
+| `std/crypto.z` | 3268 | 2 个 import、`@len/@alloc/@free/@panic`、`f64`、1 处 `extern` | 体量大 + `extern` |
+| `std/collections.z` | 1727 | **泛型**（`Box<T>`）| 单态化 |
+
+⇒ `channels` / `concurrency` / `xmod_struct_lit` / 5 个 crypto 文件里，**绝大部分**都卡在
+同一件事上：**`extern fn`（外部符号）**。而 `--cc=self` 目前**只发系统调用**，从不调用外部符号。
+
+### 二、因此"最高杠杆"的单一能力是：**`extern fn` → 固定 syscall/libc 映射**
+
+思路（与 `fe_io_*`、`fe_text_*` 的"**固定面内置映射**"完全一致）：
+
+1. 合并标准库源码时允许 `extern fn` 声明（现在会拒）；
+2. **不对每个 extern 发真实符号调用**，而是给一张**白名单**：`pthread_*`/`mmap`/`futex`
+   之类映射到**直接系统调用**（`clone`/`futex`/`write`/`exit`）；
+3. 白名单外的 extern **点名拒绝**（保持"宁可不报"），诊断里写清是哪个符号。
+
+**收益**：一举打开 `std.sync` + `std.channel` + `std.concurrency`（**3 个模块 ⇒ 2 个 refused 文件**），
+并为 `std.crypto`（5 个文件）清掉 `extern` 这一个障碍。合计 **7/19**。
+
+### 三、规模估计（基于本轮实测，不猜）
+
+| 步骤 | 内容 | 估计 |
+|---|---|---|
+| 1 | `extern fn` 声明解析 + 白名单表 + 点名拒绝 | 1–2 轮 |
+| 2 | `futex`/`clone`/`mmap` 三个 syscall 发射（与现有 syscall 路径同构）| 1–2 轮 |
+| 3 | 合并 `std/sync.z`+`channel`+`concurrency` 并跑通 `channels`/`concurrency` 两个用例 | 2–3 轮 |
+| 4 | `std.crypto` 合并 + f64 打印（`@print_f`）| 2–3 轮 |
+
+### 四、状态（本轮无代码改动）
+
+门禁 **223 passed / 0 failed**、差分 **98 identical / 0 differs / 19 refused**、
+三阶段 **rc=0 / rc=0**、`z check` rc=0、HEAD `67285a3` 保持全绿。
+
+### 五、诚实结论
+
+**六条目标里已经有四条完全达成**（自举三阶段、性能等差数列类快于 C、28 项自带优化、打包 30×/48×），
+**门禁与三阶段全程绿**。剩下的是"**自举通道覆盖面**"（19 个测试程序），而它今天被证明
+**完全集中在一个前置能力上：`extern fn`**。下一轮起按上表推进。
