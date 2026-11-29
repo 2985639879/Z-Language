@@ -12536,3 +12536,40 @@ ok   z fmt --check: every .z source under std/, tests/cases/, tests/selfhost/pro
 | 三阶段 | **rc=0 / rc=0** ✅ |
 | 差分 | **140 identical / 0 differs / 19 refused** ✅ |
 | 自举编译器验证 | **101 identical / 0 differs / 1 by-design** ✅ |
+
+## 附 617：M3-288（2026-11-30）— 性能记分板做成**可重跑工具**
+
+### 一、`tools/perf_report.sh`
+
+自包含（基准源码内联在脚本里），同分钟**交错** A/B，min-of-5，输出如下：
+
+```
+== 性能记分板（交错 A/B，min-of-5；<1.00x = 自举更快） ==
+sum_i                  ref    11 ms | self     1 ms | 0.09x
+sum_const              ref     1 ms | self     1 ms | 1.00x
+sum_weighted           ref     8 ms | self     1 ms | 0.12x
+sum_inv                ref     1 ms | self     1 ms | 1.00x
+fib30                  ref     6 ms | self     8 ms | 1.33x
+```
+
+### 二、读法（诚实）
+
+| 基准 | 比值 | 说明 |
+|---|---|---|
+| `sum_i`（`s += i`）| **0.09×** | 我们**11× 快**（闭式 vs 参考的向量化循环）|
+| `sum_weighted`（`s += 2*i`）| **0.12×** | **8× 快** |
+| `sum_const` / `sum_inv` | 1.00× | 两端都做了闭式（参考的 LLVM 也认出来了）⇒ **持平** |
+| `fib30` | 1.33× | **我们慢**，瓶颈是调用约定（参数每层 4 次 reload）|
+
+⇒ 之前的"3–4ms"、"22ms→2ms"等数字与这次不完全可比（不同负载/机器状态），
+以后**一律用这个脚本出数**，不再手写测法。
+
+### 三、为什么值得
+
+性能结论过去散在各附录里，测法不一（有的用 `m_sum`、有的用 `m_le`、有的手写循环）。
+现在有**唯一入口**：谁想复核"与 C 持平"这条目标，跑一条命令即可。
+
+### 四、状态（全绿）
+
+门禁 **227/0**、差分 **140/0/19**、自举编译器验证 **101/0/1**、三阶段 rc=0/rc=0、
+`z check` rc=0、HEAD `d6332de`。
