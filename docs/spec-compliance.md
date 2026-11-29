@@ -12001,3 +12001,42 @@ ccself-diff: refused-unnamed 0 (counted in differs)
 `tests/cases` 里**没有可加的用例了**（剩下的就是那 19 个 refused）。要继续提升覆盖面，
 只能攻真实缺口：`class`（2）、Z 版同步运行时（2）、泛型（5）、trait object（3）、
 crypto 合并（5）、`@print_f`（间接）。
+
+## 附 603：M3-288（2026-11-29）— `class` 尝试：关键字能放行，但**类型注册**与**泛型**两道墙（已回退）
+
+### 一、本轮做过的（实测路径，供下一轮直接用）
+
+| 站点 | 改动 | 效果 |
+|---|---|---|
+| 预扫描 `is_struct` | `class`（5 字符）也按 struct 登记 | ✅ |
+| 顶层跳过 | `class` 与 `struct`/`enum`/`error` 并列 | ✅ |
+| `fe_unsupported_at`（两处）| 放行 `class`（`shared` 仍拒）| ✅ |
+
+改完后 `class` 关键字**不再被当成"不支持的语言构造"**，拒绝点前移到：
+
+1. **`&Counter` 引用形参**：`fe_ctx_find_struct` 查不到 ⇒ `class` 声明的**类型注册**路径
+   比 `struct` 多一步（不只是预扫描的 `is_struct` 分支，还有字段/种类登记）；
+2. **`fn 泛型函数`**：`std/sync.z` / `channel.z` 里有泛型 ⇒ 即便 1 修好，两个 sync 用例
+   仍会被**泛型单态化**挡住。
+
+### 二、为什么回退
+
+两道墙都要真正做（类型注册 + 泛型），本轮预算不够；按纪律回到全绿状态 `ac38aeb`。
+
+**重要结论**：`class` **不是**解锁 `channels`/`concurrency` 的关键 —— **泛型才是**。
+把 `class` 当 `struct` 只能解锁"**非泛型** class"这类程序（价值中等，可单独做一轮）。
+
+### 三、修正后的优先级（第二次修正）
+
+| 顺序 | 能力 | 解锁 | 说明 |
+|---|---|---|---|
+| **1** | **泛型单态化** | 5（+ sync 2 个也需要）| **最关键** |
+| 2 | `class` = `struct` + 类型注册 | 非泛型 class 程序 | 中等 |
+| 3 | Z 版同步运行时 | sync 2 | 大 |
+| 4 | trait object | 3 | 大 |
+| 5 | `@print_f`（算法已就绪）| 间接 | 中 |
+
+### 四、状态（全绿）
+
+`z check` rc=0、`zself` 构建 ok、HEAD `ac38aeb`、门禁 **223/0**、
+差分 **137 identical / 0 differs / 19 refused**、三阶段 rc=0/rc=0。
