@@ -17089,6 +17089,29 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             and rx_rd(st, RX_A + rx_rd(st, RX_CL)) == sym_cnt and n0 > 0 and n0 <= 3037000499) {
             rx_wr(st, RX_CF, 1);
         }
+        if (rx_rd(st, RX_CF) == 0 and rx_rd(st, RX_K + s0) == RXK_BIN and rx_rd(st, RX_A + s0)
+            == 43 and rx_rd(st, RX_K + rx_lget(st, s0)) == RXK_VAR and rx_rd(st, RX_A + rx_lget(st,
+            s0)) == sym_acc and rx_rd(st, RX_K + rx_rget(st, s0)) == RXK_BIN and rx_rd(st, RX_A +
+            rx_rget(st, s0)) == 42 and rx_rd(st, RX_A + rx_rd(st, RX_CL)) == sym_cnt and n0 > 0 and
+            n0 <= 3037000499) {
+            let m3 = rx_rget(st, s0);
+            let m3l = rx_lget(st, m3);
+            let m3r = rx_rget(st, m3);
+            var k3: i64 = 0;
+            var ok3: bool = false;
+            if (rx_rd(st, RX_K + m3l) == RXK_LIT and rx_rd(st, RX_K + m3r) == RXK_VAR and rx_rd(
+                st, RX_A + m3r) == sym_cnt) {
+                k3 = (rx_rd(st, RX_V + m3l)) as i64;
+                ok3 = true;
+            } else if (rx_rd(st, RX_K + m3r) == RXK_LIT and rx_rd(st, RX_K + m3l) == RXK_VAR and
+                rx_rd(st, RX_A + m3l) == sym_cnt) {
+                k3 = (rx_rd(st, RX_V + m3r)) as i64;
+                ok3 = true;
+            }
+            if (ok3 and k3 >= -128 and k3 <= 127) {
+                rx_wr(st, RX_CF, 3);
+            }
+        }
         // 变体 2：`s = s + <字面量 k>` ⇒ `s += cnt*k`
         if (rx_rd(st, RX_K + s0) == RXK_BIN and rx_rd(st, RX_A + s0) == 43 and rx_rd(st, RX_K +
             rx_lget(st, s0)) == RXK_VAR and rx_rd(st, RX_A + rx_lget(st, s0)) == sym_acc and rx_rd(
@@ -17146,6 +17169,13 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         var kvc: i64 = 0;
         if (cfk == 2) {
             kvc = (rx_rd(st, RX_V + rx_rget(st, s0n))) as i64;
+        } else if (cfk == 3) {
+            let m3b = rx_rget(st, s0n);
+            if (rx_rd(st, RX_K + rx_lget(st, m3b)) == RXK_LIT) {
+                kvc = (rx_rd(st, RX_V + rx_lget(st, m3b))) as i64;
+            } else {
+                kvc = (rx_rd(st, RX_V + rx_rget(st, m3b))) as i64;
+            }
         }
         * (code + c) = 0xb8; // mov eax, imm32（零扩展到 64 位）
         put32le(code, c + 1, nb as u32);
@@ -17172,7 +17202,7 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         * (code + c) = 0x0f; // jle：cnt <= 0 ⇒ 一轮都不跑
         * (code + (c + 1)) = 0x8e;
         c += 6;
-        if (cfk == 1) {
+        if (cfk == 1 or cfk == 3) {
             *(code + c) = 0x48; // lea rax,[rcx+rcx] ⇒ 2i
             * (code + (c + 1)) = 0x8d;
             * (code + (c + 2)) = 0x04;
@@ -17195,6 +17225,16 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             * (code + (c + 1)) = 0xd1;
             * (code + (c + 2)) = 0xe8;
             c += 3;
+            if (cfk == 3) {
+                // `imul rax, rax, a`（modrm = C0：源与目的都是 rax）
+                // **注意**：源必须是 rax（刚算出的 sum），写成 rdx(c7/c2) 会变成 a*cnt
+                // —— 第 286 轮就在这里出错，结果是 40000000 = 2*cnt。
+                *(code + c) = 0x48;
+                * (code + (c + 1)) = 0x6b;
+                * (code + (c + 2)) = 0xc0;
+                * (code + (c + 3)) = kvc as u8;
+                c += 4;
+            }
         } else {
             *(code + c) = 0x48; // imul rax, rdx, k
             * (code + (c + 1)) = 0x6b;

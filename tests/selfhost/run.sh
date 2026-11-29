@@ -11984,6 +11984,14 @@ fn main() -> i32 {
         v2 += 1;
     }
     io.print_int(u); io.newline();
+    var w: i64 = 0;
+    var z2: i64 = 0;
+    while (z2 < 7) { w = w + 2 * z2; z2 += 1; }
+    io.print_int(w); io.newline();
+    var w2: i64 = 0;
+    var z3: i64 = 0;
+    while (z3 < 20000000) { w2 = w2 + 2 * z3; z3 += 1; }
+    io.print_int(w2); io.newline();
     return 0;
 }
 ZE
@@ -11997,7 +12005,7 @@ else
         chmod +x "$TMP/closedsum.ref" 2>/dev/null
         "$TMP/closedsum.ref" > "$TMP/closedsum.refout" 2>&1 || true
         if diff -q "$TMP/closedsum.refout" "$TMP/closedsum.selfout" >/dev/null; then
-            if grep -q "^60000000$" "$TMP/closedsum.selfout" && grep -q "^1000$" "$TMP/closedsum.selfout"; then
+            if grep -q "^60000000$" "$TMP/closedsum.selfout" && grep -q "^1000$" "$TMP/closedsum.selfout" && grep -q "^42$" "$TMP/closedsum.selfout" && grep -q "^399999980000000$" "$TMP/closedsum.selfout"; then
                 # 必须真的变快：2e7 次求和在朴素循环下是 ~15ms，闭式应 ~2ms
                 t0=$(date +%s%N)
                 "$TMP/closedsum.self" >/dev/null 2>&1 || true
