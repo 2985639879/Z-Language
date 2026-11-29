@@ -1134,3 +1134,23 @@ sh tools/ccself_diff.sh       # 差分：identical 140, differs 0, refused 19, s
 **`class` 四次尝试都失败**（关键字别名不成立：`class` 声明体与 struct 解析路径不兼容，
 第四次甚至变成**零诊断**的静默失败）。要做只能**真正实现** class 的声明解析，
 验收标准：自举通道必须**具名拒绝或正确编译**，绝不允许零诊断。
+
+### 六、**自举编译器本身**的端到端验证（`tools/selfhost_validate.sh`）
+
+前面两个工具验证的是"**后端**"（`z build --cc=self`，由 Zig 引导）。这一节验证的是
+"**自举出来的编译器**"（`zig-out/bin/zself`，stage-2，由**我们自己的后端**编译出来）：
+
+```bash
+sh tools/selfhost_validate.sh
+# selfhost-validate: identical 101, differs 0, skipped 1
+```
+
+| 项 | 值 |
+|---|---|
+| 语料 | `tests/selfhost/progs/` 全部 **102** 个 `.z` |
+| 与参考**逐字节一致** | **101** |
+| 不一致 | **0** |
+| 跳过 | **1** —— `refuse_compound_nonscalar.z`（**按设计**具名拒绝）|
+
+⇒ **自举出来的编译器与参考通道在这 101 个用例上行为完全相同** —— 这是"用 Z 编译 Z"
+最直接的一条实证：不只是能编译自己（`calc.z`），而是**编出来的东西也对**。
