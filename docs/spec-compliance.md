@@ -12499,3 +12499,40 @@ fib(35) A/B: 折叠前 80 ms | 折叠后 87 ms
 | 门禁 219+ 全绿 | ✅ **226 passed / 0 failed** |
 | 自举三阶段全绿 | ✅ rc=0 / rc=0 |
 | （扩展）覆盖面 | ⚠️ 140 identical / 0 differs / **19 refused**（需四个语言特性子系统）|
+
+## 附 616：M3-288（2026-11-30）— 代码格式进禁门：**226 → 227**
+
+### 一、门禁第 102 节
+
+`AGENTS.md §1` 要求"所有 `.z` 源码必须通过 `z fmt`，且 `z fmt --check` 零改动"，
+但以前这条**只靠人盯**。现在机器验：
+
+```sh
+fmtset="$ROOT/std/*.z $ROOT/tests/cases/*.z $ROOT/tests/selfhost/progs/*.z $ROOT/examples/*.z"
+"$Z" fmt --check $fmtset
+```
+
+### 二、实测
+
+```
+ok   z fmt --check: every .z source under std/, tests/cases/, tests/selfhost/progs/ and examples/ is formatted
+门禁: 227 passed, 0 failed
+```
+
+### 三、门禁的 227 项现在覆盖的四类不变量
+
+| 类 | 节 | 内容 |
+|---|---|---|
+| **行为** | 1–99 | 语言 / ABI / 错误集 / 可空 / comptime / 切片 / 数组 / 优化器 / f64 |
+| **诚实性** | 99b、101 | 窄类型溢出必须陷阱；**任何编不过的程序必须有具名 `error[E…]`** |
+| **自举** | 每条用例 + 100 | 三阶段自举 + **自举编译器 101/102 与参考一致** |
+| **代码规范** | **102（新）** | **全仓 `.z` 通过 `z fmt --check`** |
+
+### 四、验证
+
+| 项 | 结果 |
+|---|---|
+| **完整门禁** | **227 passed / 0 failed**（226 → 227）✅ |
+| 三阶段 | **rc=0 / rc=0** ✅ |
+| 差分 | **140 identical / 0 differs / 19 refused** ✅ |
+| 自举编译器验证 | **101 identical / 0 differs / 1 by-design** ✅ |

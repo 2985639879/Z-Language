@@ -12176,6 +12176,18 @@ else
     bad "refusal honesty: $unnamed of $refused_n refusals produced no named diagnostic"
 fi
 
+
+# ---------------------------------------------------------------------------
+# 102) **仓库硬规则：所有 `.z` 源码必须通过 `z fmt --check` 零改动**
+#      （AGENTS.md §1）。以前这条只靠人盯，现在机器验。
+fmtset="$ROOT/std/*.z $ROOT/tests/cases/*.z $ROOT/tests/selfhost/progs/*.z $ROOT/examples/*.z"
+# shellcheck disable=SC2086
+if "$Z" fmt --check $fmtset >"$TMP/fmtchk.out" 2>&1; then
+    ok "z fmt --check: every .z source under std/, tests/cases/, tests/selfhost/progs/ and examples/ is formatted"
+else
+    bad "z fmt --check: unformatted sources ($(head -1 "$TMP/fmtchk.out"))"
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo
