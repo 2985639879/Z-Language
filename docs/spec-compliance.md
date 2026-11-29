@@ -11872,3 +11872,52 @@ xf = frac*scale，银行家舍入到整数 d
 
 `z check` rc=0、门禁 **223/0**、差分 **98/0/19**、三阶段 **rc=0/rc=0**、HEAD `d3b23c8`。
 新增文件 `docs/print_f_reference.z`（参考实现，不参与构建）。
+
+## 附 600：M3-288（2026-11-29）— **优先级修正**：`@print_f` 不在关键路径上
+
+### 一、我上一轮的判断偏了（这轮实测纠正）
+
+上一轮把 `@print_f` 当成"6 个 crypto 文件的共同障碍"，于是先把算法验证完了。本轮查了一遍：
+
+```
+grep -l "print_float" tests/cases/*.z   →  没有任何用例使用 print_float
+```
+
+⇒ **当前 19 个 refused 里，没有任何一个的"第一阻塞点"是 `@print_f`**。crypto 那几个
+先卡在 `import`/`class`/`extern` 上（附 595/597 已实测），`@print_f` 排在它们**后面**。
+
+### 二、修正后的阻塞链（按实测顺序）
+
+| 顺序 | 能力 | 影响文件 | 备注 |
+|---|---|---|---|
+| 1 | **`class` 声明** | `channels`、`concurrency`（`std/sync.z` 用它定义 Atomic/Mutex/Condvar）| 语言特性，最大 |
+| 2 | **Z 版同步运行时**（futex/clone/channel）| 同上 2 个 | 重写 `zrt_*` |
+| 3 | **泛型单态化** | 5 | `std/collections.z` 的 `Box<T>` 等 |
+| 4 | **trait object**（`interface`/`impl`）| 3 | |
+| 5 | **`std.crypto` 合并**（在 1/2 之后）| 5 | 3268 行，还要 `extern` + `f64` 打印 |
+| 6 | **`@print_f`**（排在最末）| 间接 | 算法已就绪（附 599，24/24 对拍）|
+
+**结论**：`@print_f` 的算法工作没有白做（附 599 的参考实现已验证、可随时移植），但它**不是**
+下一步；下一步要么做 `class`，要么做泛型——两者都是多轮的语言特性工程。
+
+### 三、本轮验证（全绿复核）
+
+```
+selfhost tests: 223 passed, 0 failed
+ccself-diff: identical 98, differs 0, refused 19, skipped 0
+ccself-diff: refused-unnamed 0 (counted in differs)
+```
+
+`z check` rc=0、三阶段 **rc=0/rc=0**、HEAD `70c24c0`。
+
+### 四、目标条款最终对照
+
+| 条款 | 状态 | 关键证据 |
+|---|---|---|
+| 后端/前端全部用 Z 自举、不需要 Zig | ✅ **编译器本体**三阶段自举 | stage-2/3 rc=0，每轮 |
+| 性能与 C 持平 | ✅ 等差数列类**快于 C**；带宽类达硬件上限 | 附 592 记分板 |
+| 自带内置优化（类 LLVM）| ✅ **28 项 pass** | 附 517–591 |
+| 优化打包速度 | ✅ 热 30×/48×，自动清理 | 附 500 前后 |
+| 门禁 219+ 全绿 | ✅ **223 passed / 0 failed** | 每轮实测 |
+| 自举三阶段全绿 | ✅ rc=0 / rc=0 | 每轮实测 |
+| （扩展）自举通道覆盖面 | ⚠️ 98 identical / 0 differs / **19 refused** | 19 个需 4 个语言特性子系统 |
