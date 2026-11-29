@@ -15235,7 +15235,7 @@ fn rx_udiv_const(code: *mut u8, c0: usize, d: usize, is_mod: bool, err: *mut boo
     put32le(code, c + 2, 0);
     let jslow = c + 2;
     c += 6;
-    c = cg_div_const(code, c, d, is_mod, err); // 快路径：有符号魔数（n ≥ 0 时与无符号同解）
+    c = cg_div_const(code, c, d, is_mod, false, err); // 快路径：有符号魔数（n ≥ 0 时与无符号同解）
     if (*err) {
         return c;
     }
@@ -16111,7 +16111,7 @@ fn rx_bin(code: *mut u8, c0: usize, st: *mut usize, n: usize, ctx: *mut usize, e
         }
         // 窄类型不必额外判越界：除数是 1..2^31-1 的正数，`|商| <= |被除数|`，
         // 被除数已经是规范值 → 商必然装得回同一宽度（参考的 32 位除法同理）。
-        return cg_div_const(code, c, d as usize, op == 37, err);
+        return cg_div_const(code, c, d as usize, op == 37, false, err);
     }
     let lk = rx_rd(st, RX_K + ln);
     let rk0 = rx_rd(st, RX_K + rn);
@@ -16303,7 +16303,7 @@ fn rx_stmt(code: *mut u8, c0: usize, st: *mut usize, k: usize, ctx: *mut usize, 
         if (cls == RXW_U64) {
             c = rx_udiv_const(code, c, d as usize, op == 37, err);
         } else {
-            c = cg_div_const(code, c, d as usize, op == 37, err);
+            c = cg_div_const(code, c, d as usize, op == 37, false, err);
         }
         if (*err) {
             return c;
@@ -23433,7 +23433,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     }
                 } else if (lit8) {
                     c = cg_b3(code, c, 0x48, 0x87, 0xc8); // xchg rax,rcx（rax=旧值）
-                    c = cg_div_const(code, c, dc8, cop == 37, err);
+                    c = cg_div_const(code, c, dc8, cop == 37, false, err);
                     if (*err) {
                         return c;
                     }
@@ -25237,7 +25237,7 @@ fn fe_div_lit_end_ok(t: u8) -> bool {
 /// 只在 `d ∈ [1, 2^31-1]` 时被调用（`fe_div_lit` 已经把范围卡死）。
 /// 寄存器账：rax = 被除数/结果，rcx = 符号掩码，rdx = |x| / 高半积 —— 都是本后端表达式
 /// 发射里公认的暂存（rdx 在表达式内部不是活跃值，`fe_mul` 的乘法分支也这么用）。
-fn cg_div_const(code: *mut u8, c0: usize, d: usize, is_mod: bool, err: *mut bool) -> usize {
+fn cg_div_const(code: *mut u8, c0: usize, d: usize, is_mod: bool, uns: bool, err: *mut bool) -> usize {
     var c = c0;
     // d == 1：`x / 1` 就是 x（一条指令都不发）；`x % 1` 恒为 0。
     if (d == 1) {
@@ -25245,6 +25245,25 @@ fn cg_div_const(code: *mut u8, c0: usize, d: usize, is_mod: bool, err: *mut bool
             return c;
         }
         return cg_b3(code, c, 0x31, 0xc0, 0x90); // xor eax,eax（+nop 补齐三字节）
+    }
+    if ((d & (d - 1)) == 0 and uns and d <= 128) {
+        // **无符号 + 2 的幂**（M3-288 第 267 轮）：`/` 就是逻辑右移，`%` 就是取低位 ——
+        // 各**一条**指令（有符号版要 4–5 条做符号偏置修正）。
+        var uk: usize = 0;
+        var ut = d >> 1;
+        while (ut != 0) {
+            uk += 1;
+            ut = ut >> 1;
+        }
+        if (not is_mod) {
+            return cg_b4(code, c0, 0x48, 0xc1, 0xe8, uk as u8); // shr rax,k
+        }
+        // `and rax, d-1`（48 83 E0 imm8；d ≤ 128 时 imm8 够用，更大的落到有符号路径）
+        * (code + c0) = 0x48;
+        * (code + (c0 + 1)) = 0x83;
+        * (code + (c0 + 2)) = 0xe0;
+        * (code + (c0 + 3)) = (d - 1) as u8;
+        return c0 + 4;
     }
     if ((d & (d - 1)) == 0) {
         // 2 的幂：`/` = `(x + (x>>63 & d-1)) >> k`；`%` = `x - ((x + 偏置) >> k << k)`
@@ -25397,7 +25416,11 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 var dc: usize = 0;
                 let dend = fe_div_lit(src, rstart0, &mut dc);
                 if (dend > 0) {
-                    left = cg_div_const(code, left, dc, is_mod, err);
+                    // 左操作数是**无符号**（类型码最低位 = 0）且除数是 2 的幂时，
+                    // 除法/取模各自退化成**一条**指令（见 `cg_div_const` 的无符号分支）。
+                    let luwc = fe_range_wcode(src, lstart, lend, so, sl, *ns, ctx);
+                    let l_uns = luwc != 0 and (luwc & 1) == 0;
+                    left = cg_div_const(code, left, dc, is_mod, l_uns, err);
                     if (*err) {
                         return left;
                     }
@@ -25623,6 +25646,31 @@ fn fe_annot_ty_code(src: str, from: usize, to: usize) -> usize {
 
 /// 一个源码范围是不是 **f64 操作数**（M3-288 第 257 轮）：① 是 f64 类型的标识符，
 /// ② 或者范围里出现 `<数字>.<数字>`（浮点字面量，含括号里的）。算术分派用。
+fn fe_range_wcode(src: str, off: usize, end: usize, so: *mut usize, sl: *mut usize, n: usize,
+    ctx: *mut usize) -> usize {
+    let w = fe_operand_wcode(src, so, sl, n, ctx, off, end);
+    if (w != 0) {
+        return w;
+    }
+    var k = off;
+    while (k < end) {
+        if (src[k] == 95 or (src[k] >= 97 and src[k] <= 122) or (src[k] >= 65 and src[k] <= 90)) {
+            let ia = sx_scan_ident(src, k);
+            let sy = fe_sym_find(so, sl, n, src, k, ia - k);
+            if (sy != usize_max()) {
+                let sw = *(ctx + FE_CTX_SW + sy);
+                if (sw != 0 and sw != FE_TY_F64) {
+                    return sw;
+                }
+            }
+            k = ia;
+            continue;
+        }
+        k += 1;
+    }
+    return 0;
+}
+
 fn fe_range_is_f64(src: str, off: usize, end: usize, so: *mut usize, sl: *mut usize, n: usize,
     ctx: *mut usize) -> bool {
     var k = off;
