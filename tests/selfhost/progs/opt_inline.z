@@ -1,0 +1,23 @@
+// 叶子函数内联（fib 调用约定那轮的产物）+ 多参数累加。
+module main;
+import std.io;
+
+fn add2(x: i64, y: i64) -> i64 {
+    return x + y;
+}
+
+fn sq(x: i64) -> i64 {
+    return x * x;
+}
+
+fn main() -> i32 {
+    var t: i64 = 0;
+    var i: i64 = 0;
+    while (i < 100000) {
+        t = add2(t, sq(i % 10));
+        i += 1;
+    }
+    io.print_int(t);
+    io.newline();
+    return 0;
+}

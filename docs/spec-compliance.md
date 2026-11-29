@@ -11227,3 +11227,44 @@ ccself-diff: refused-unnamed 0 (counted in differs)
 | 优化打包速度 | ✅ 热 30×/48×，自动清理（33 GB → ~2 GB）|
 | 门禁 219+ 全绿 | ✅ **221 passed / 0 failed** |
 | 自举三阶段全绿 | ✅ **rc=0 / rc=0** |
+
+## 附 585：M3-288（2026-11-29）— 优化器进差分语料：**identical 93 → 96**
+
+### 一、补了三个用例（守护 27 项 pass 的实际效果）
+
+| 文件 | 覆盖的优化 |
+|---|---|
+| `opt_promote.z` | 循环寄存器提升四种形状：纯加法、`if` 内累加、`else if` 双路径、跨步长 `m += 2` |
+| `opt_divconst.z` | 常量除数强度削减：`% 7`、`/ 3`（魔数乘+移位）、`% 64`（**无符号 2 的幂 → 一条 `and`**）|
+| `opt_inline.z` | 叶子内联：`add2(t, sq(i % 10))` 嵌套调用 10 万次 |
+
+### 二、结果
+
+```
+ccself-diff: identical 96, differs 0, refused 19, skipped 0
+ccself-diff: refused-unnamed 0 (counted in differs)
+tests/selfhost/progs/opt_divconst.z          identical          stdout+exit 0
+tests/selfhost/progs/opt_inline.z            identical          stdout+exit 0
+tests/selfhost/progs/opt_promote.z           identical          stdout+exit 0
+```
+
+**identical 93 → 96**，`differs` 仍 **0** ⇒ 优化器的 27 项 pass 从此每次差分都被验证
+"**改变代码形状之后仍然算对**"（以前只有门禁的 97/98 节覆盖，且只在跑门禁时）。
+
+### 三、顺带确认：数组下标路径**已经是最优的**
+
+本轮原打算把 `fe_arr_ix` 的 `imul rcx,rcx,nf` + 基址 `lea` + `add` 合成一条 `lea`，
+读代码后发现 **`nf == 1`（8 字节元素，最常见）时 `imul` 本来就被跳过**，
+`lea rax,[rax+rcx*8]` 已是一条 ⇒ 该路径无收益（`nf > 1` 时 `lea` 的 scale 最大 8，
+合并不了）⇒ 路线 #1 在**数组下标**这一块不成立，剩下的机会只在
+"内存操作数"与"闭式归纳变量"（附 584 表 #2/#3）。
+
+### 四、验证
+
+| 项 | 结果 |
+|---|---|
+| `z fmt --check`（三个新文件）| **rc=0** ✅ |
+| 两通道输出 | `3000/1000/3400/2450`、`299995/1666616667/3149488`、`2850000` **逐字节一致** ✅ |
+| **差分** | **identical 96 / differs 0 / refused 19 / skipped 0** ✅ |
+
+（本轮只加测试语料、未改编译器代码 ⇒ 门禁 221/0 与三阶段 rc=0/0 不受影响。）

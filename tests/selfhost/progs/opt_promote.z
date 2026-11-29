@@ -1,0 +1,46 @@
+// 循环寄存器提升的**四种形状**（附 517–566）：纯加法、`if` 内累加、`else if` 两条路径、
+// 内联语句。进差分语料是为了让"提升后的代码仍然算对"被每次差分验证。
+module main;
+import std.io;
+
+fn main() -> i32 {
+    var a: i64 = 0;
+    var i: i64 = 0;
+    while (i < 1000) {
+        a = a + 3;
+        i += 1;
+    }
+    io.print_int(a);
+    io.newline();
+    var b: i64 = 0;
+    var j: i64 = 0;
+    while (j < 1000) {
+        if (j < 500) {
+            b = b + 2;
+        }
+        j += 1;
+    }
+    io.print_int(b);
+    io.newline();
+    var c: i64 = 0;
+    var k: i64 = 0;
+    while (k < 1000) {
+        if (k < 400) {
+            c = c + 1;
+        } else if (k < 700) {
+            c = c + 10;
+        }
+        k += 1;
+    }
+    io.print_int(c);
+    io.newline();
+    var d: i64 = 0;
+    var m: i64 = 0;
+    while (m < 100) {
+        d = d + m;
+        m += 2;
+    }
+    io.print_int(d);
+    io.newline();
+    return 0;
+}

@@ -1,0 +1,31 @@
+// 常量除数的强度削减（魔数乘 + 移位）与 2 的幂/无符号快速路径（附 572）。
+module main;
+import std.io;
+
+fn main() -> i32 {
+    var s: i64 = 0;
+    var i: i64 = 0;
+    while (i < 100000) {
+        s = s + i % 7;
+        i += 1;
+    }
+    io.print_int(s);
+    io.newline();
+    var t: i64 = 0;
+    var j: i64 = 0;
+    while (j < 100000) {
+        t = t + j / 3;
+        j += 1;
+    }
+    io.print_int(t);
+    io.newline();
+    var u: usize = 0;
+    var k: usize = 0;
+    while (k < 100000) {
+        u = u + k % 64;
+        k += 1;
+    }
+    io.print_int(u as i64);
+    io.newline();
+    return 0;
+}
