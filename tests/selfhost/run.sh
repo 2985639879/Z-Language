@@ -12078,6 +12078,54 @@ else
     fi
 fi
 
+
+# ---------------------------------------------------------------------------
+# 99c) **`@print_f` 的诚实性**（M3-288 第 300 轮）：`io.print_float` 只用
+#      `%g` 的**整数值**分支；非整数与 |v|>=1e6 必须**响亮失败**（ud2/SIGILL），
+#      绝不打印"差不多的数"。
+pfsrc="$TMP/pfok.z"
+cat > "$pfsrc" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    io.print_float(100.0); io.newline();
+    io.print_float(0.0); io.newline();
+    io.print_float(-42.0); io.newline();
+    io.print_float(999999.0); io.newline();
+    return 0;
+}
+ZE
+"$Z" build "$pfsrc" -o "$TMP/pfok.ref" >/dev/null 2>&1
+"$Z" build --cc=self "$pfsrc" -o "$TMP/pfok.self" >/dev/null 2>&1
+if [ -x "$TMP/pfok.self" ] && [ -x "$TMP/pfok.ref" ]; then
+    "$TMP/pfok.ref" > "$TMP/pfok.refout" 2>&1
+    "$TMP/pfok.self" > "$TMP/pfok.selfout" 2>&1
+    if diff -q "$TMP/pfok.refout" "$TMP/pfok.selfout" >/dev/null; then
+        pfbad=0
+        for pv in 1.5 1234567.0; do
+            printf 'module main;\nimport std.io;\nfn main() -> i32 { io.print_float(%s); io.newline(); return 0; }\n' "$pv" > "$TMP/pfbad.z"
+            "$Z" build --cc=self "$TMP/pfbad.z" -o "$TMP/pfbad.self" >/dev/null 2>&1
+            if [ -x "$TMP/pfbad.self" ]; then
+                "$TMP/pfbad.self" >/dev/null 2>&1
+                prc=$?
+                if [ "$prc" -eq 0 ]; then
+                    pfbad=1
+                fi
+                rm -f "$TMP/pfbad.self"
+            fi
+        done
+        if [ "$pfbad" -eq 0 ]; then
+            ok "print_float honesty: integral %g path matches the reference; non-integral and >=1e6 fail loudly"
+        else
+            bad "print_float honesty: a non-integral or >=1e6 value printed successfully (silent wrong value)"
+        fi
+    else
+        bad "print_float: integral path differs from the reference"
+    fi
+else
+    bad "print_float: build failed in one of the two channels"
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo

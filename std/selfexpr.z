@@ -9506,6 +9506,79 @@ fn fe_io_write_dec(code: *mut u8, c0: usize, ctx: *mut usize, sgn: bool) -> usiz
 }
 
 /// `io.print_int(i64)`：**有符号** 64 位十进制（判符号 + 取绝对值 + 十进制展开）。
+/// **`@print_f` 的发射序列**（M3-288 第 300 轮）：`rax` 里是 f64 的 IEEE 位模式。
+/// 参考实现是 `snprintf("%g")`。本切片只覆盖 `%g` 的**整数值**分支
+/// （`%g` 对整数值就是整数的十进制文本：`100.0` → `100`、`-42.0` → `-42`）。
+///
+/// **非整数值**（`1.5`）与 **`|v| >= 1e6`**（`%g` 在那里切指数形式，实测
+/// `1234567.0` → `1.23457e+06`）一律发 `ud2` **响亮失败** ——
+/// 绝不打印一个"差不多的数"（那是静默错值）。完整 `%g` 规格与已验证的参考
+/// 算法见附 599 / `docs/print_f_reference.z`。
+fn fe_emit_print_f(code: *mut u8, c0: usize, ctx: *mut usize) -> usize {
+    var c = c0;
+    * (code + c) = 0x66; // movq xmm0,rax
+    * (code + (c + 1)) = 0x48;
+    * (code + (c + 2)) = 0x0f;
+    * (code + (c + 3)) = 0x6e;
+    * (code + (c + 4)) = 0xc0;
+    c += 5;
+    * (code + c) = 0xf2; // cvttsd2si rax,xmm0
+    * (code + (c + 1)) = 0x48;
+    * (code + (c + 2)) = 0x0f;
+    * (code + (c + 3)) = 0x2c;
+    * (code + (c + 4)) = 0xc0;
+    c += 5;
+    * (code + c) = 0xf2; // cvtsi2sd xmm1,rax
+    * (code + (c + 1)) = 0x48;
+    * (code + (c + 2)) = 0x0f;
+    * (code + (c + 3)) = 0x2a;
+    * (code + (c + 4)) = 0xc8;
+    c += 5;
+    * (code + c) = 0x66; // ucomisd xmm0,xmm1
+    * (code + (c + 1)) = 0x0f;
+    * (code + (c + 2)) = 0x2e;
+    * (code + (c + 3)) = 0xc1;
+    c += 4;
+    let jp1 = c;
+    * (code + c) = 0x0f; // jp bad（无序 = NaN）
+    * (code + (c + 1)) = 0x8a;
+    c += 6;
+    let jne1 = c;
+    * (code + c) = 0x0f; // jne bad（有小数部分）
+    * (code + (c + 1)) = 0x85;
+    c += 6;
+    * (code + c) = 0x48; // cmp rax,1000000（48 3D imm32）
+    * (code + (c + 1)) = 0x3d;
+    put32le(code, c + 2, 1000000);
+    c += 6;
+    let jge1 = c;
+    * (code + c) = 0x0f; // jge bad
+    * (code + (c + 1)) = 0x8d;
+    c += 6;
+    * (code + c) = 0x48; // cmp rax,-1000000
+    * (code + (c + 1)) = 0x3d;
+    put32le(code, c + 2, 4293967296); // -1000000 的 32 位补码（不能写 `0 - 1000000`：usize 会溢出）
+    c += 6;
+    let jle1 = c;
+    * (code + c) = 0x0f; // jle bad
+    * (code + (c + 1)) = 0x8e;
+    c += 6;
+    c = fe_io_write_int(code, c, ctx); // 打印 rax（有符号十进制）
+    let jmp1 = c;
+    * (code + c) = 0xe9;
+    c += 5;
+    let bad1 = c;
+    * (code + c) = 0x0f; // ud2
+    * (code + (c + 1)) = 0x0b;
+    c += 2;
+    put32le(code, jp1 + 2, (bad1 as u32) - ((jp1 + 6) as u32));
+    put32le(code, jne1 + 2, (bad1 as u32) - ((jne1 + 6) as u32));
+    put32le(code, jge1 + 2, (bad1 as u32) - ((jge1 + 6) as u32));
+    put32le(code, jle1 + 2, (bad1 as u32) - ((jle1 + 6) as u32));
+    put32le(code, jmp1 + 1, (c as u32) - ((jmp1 + 5) as u32));
+    return c;
+}
+
 fn fe_io_write_int(code: *mut u8, c0: usize, ctx: *mut usize) -> usize {
     return fe_io_write_dec(code, c0, ctx, true);
 }
@@ -9884,7 +9957,8 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
     let io_pu = fnl == 10 and fe_slice_is(src, fno, 10, "print_uint");
     let io_pb = fnl == 10 and fe_slice_is(src, fno, 10, "print_bool");
     let io_pc = fnl == 10 and fe_slice_is(src, fno, 10, "print_char");
-    if (io_pi or io_pu or io_pb or io_pc) {
+    let io_pf = fnl == 11 and fe_slice_is(src, fno, 11, "print_float");
+    if (io_pi or io_pu or io_pb or io_pc or io_pf) {
         ce_skip_ws(src, pos);
         c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
             ctl, nc, ctx);
@@ -9894,6 +9968,9 @@ fn fe_io_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         fe_io_close(src, pos, err);
         if (*err) {
             return c;
+        }
+        if (io_pf) {
+            return fe_emit_print_f(code, c, ctx);
         }
         if (fnl == 9) {
             return fe_io_write_int(code, c, ctx);
@@ -27333,6 +27410,32 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         return nn;
     }
     // `@len(数组名)` / `@len(字符串字面量)` / `@len(字符串值)` → 常量长度
+    // **`@print_f(x)`**：`std/io.z` 的 `print_float` 调它（序列见 `fe_emit_print_f`）。
+    if (ch == 64 and kw_at(src, *pos, "@print_f")) {
+        *pos += 8;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 40) {
+            fe_diag("selfexpr", "error[E0901]: `@print_f` 的实参表", src, *pos, 0,
+                "：`@print_f` 需要一个 f64 实参，写成 `@print_f(x)`");
+            * err = true;
+            return c0;
+        }
+        * pos += 1;
+        ce_skip_ws(src, pos);
+        var pfc = fe_expr(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
+            cs, cto, ctl, nc, ctx);
+        if (*err) {
+            return pfc;
+        }
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 41) {
+            fe_diag("selfexpr", "error[E0901]: `@print_f` 的实参表", src, *pos, 0, "：实参后面缺少 `)`");
+            * err = true;
+            return pfc;
+        }
+        * pos += 1;
+        return fe_emit_print_f(code, pfc, ctx);
+    }
     if (ch == 64 and kw_at(src, *pos, "@len")) {
         *pos += 4;
         ce_skip_ws(src, pos);
