@@ -1,0 +1,24 @@
+// `io.print_float` 的 `%g` **整数值**分支（附 605）：100.0 → `100`、0.0 → `0`、
+// -42.0 → `-42`、999999.0 → `999999`。非整数与 |v| >= 1e6 会响亮失败（不在这里测）。
+module main;
+import std.io;
+
+fn main() -> i32 {
+    io.print_float(100.0);
+    io.newline();
+    io.print_float(0.0);
+    io.newline();
+    io.print_float(-42.0);
+    io.newline();
+    io.print_float(999999.0);
+    io.newline();
+    var a: f64 = 7.0;
+    var b: f64 = 3.0;
+    io.print_float(a * b);
+    io.newline();
+    io.print_float(a - b);
+    io.newline();
+    io.print_float(1.0 / 1.0);
+    io.newline();
+    return 0;
+}
