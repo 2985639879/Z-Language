@@ -17070,22 +17070,34 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
     // N 字面量且 N*N <= 2^62 ⇒ 循环等价于
     //     cnt = N - i ;  s += cnt*(2i + cnt - 1)/2 ;  i += cnt
     // 全部是 O(1) 的整数运算（乘积必为偶数，`shr 1` 精确）。域说明见附 580。
-    if (nst == 2 and cop == 0 and rx_rd(st, RX_K + cr) == RXK_LIT and
-        rx_rd(st, RX_K + cl) == RXK_VAR and rx_rd(st, RX_SO) == 0 and
-        rx_rd(st, RX_SO + 1) == 43 and rx_rd(st, RX_K + rx_rd(st, RX_SE + 1)) == RXK_LIT and
-        rx_rd(st, RX_V + rx_rd(st, RX_SE + 1)) == 1) {
+    // **两条语句都必须没有守卫**：`if (c) { s = s + k; }` 是有条件累加，
+    // 按无条件算会多算（`opt_promote` 第二个循环 1000 变 2000 就是这个）。
+    if (nst == 2 and cop == 0 and rx_rd(st, RX_K + cr) == RXK_LIT and rx_rd(st, RX_K + cl) ==
+        RXK_VAR and rx_rd(st, RX_SO) == 0 and rx_rd(st, RX_SO + 1) == 43 and (rx_rd(st, RX_G) == 0
+        or rx_rd(st, RX_G) == usize_max()) and (rx_rd(st, RX_G + 1) == 0 or rx_rd(st, RX_G + 1) ==
+        usize_max()) and (rx_rd(st, RX_G2) == 0 or rx_rd(st, RX_G2) == usize_max()) and (rx_rd(st,
+        RX_G2 + 1) == 0 or rx_rd(st, RX_G2 + 1) == usize_max()) and rx_rd(st, RX_K + rx_rd(st, RX_SE
+        + 1)) == RXK_LIT and rx_rd(st, RX_V + rx_rd(st, RX_SE + 1)) == 1) {
         let s0 = rx_rd(st, RX_SE);
         let sym_acc = rx_rd(st, RX_VM + rx_rd(st, RX_ST));
         let sym_cnt = rx_rd(st, RX_VM + rx_rd(st, RX_ST + 1));
         let n0 = (rx_rd(st, RX_V + cr)) as i64;
-        if (rx_rd(st, RX_K + s0) == RXK_BIN and rx_rd(st, RX_A + s0) == 43 and
-            rx_rd(st, RX_K + rx_lget(st, s0)) == RXK_VAR and
-            rx_rd(st, RX_A + rx_lget(st, s0)) == sym_acc and
-            rx_rd(st, RX_K + rx_rget(st, s0)) == RXK_VAR and
-            rx_rd(st, RX_A + rx_rget(st, s0)) == sym_cnt and
-            rx_rd(st, RX_A + rx_rd(st, RX_CL)) == sym_cnt and n0 > 0 and
-            n0 <= 3037000499) {
+        // 变体 1：`s = s + <计数器>` ⇒ 等差求和 `cnt*(2i+cnt-1)/2`
+        if (rx_rd(st, RX_K + s0) == RXK_BIN and rx_rd(st, RX_A + s0) == 43 and rx_rd(st, RX_K +
+            rx_lget(st, s0)) == RXK_VAR and rx_rd(st, RX_A + rx_lget(st, s0)) == sym_acc and rx_rd(
+            st, RX_K + rx_rget(st, s0)) == RXK_VAR and rx_rd(st, RX_A + rx_rget(st, s0)) == sym_cnt
+            and rx_rd(st, RX_A + rx_rd(st, RX_CL)) == sym_cnt and n0 > 0 and n0 <= 3037000499) {
             rx_wr(st, RX_CF, 1);
+        }
+        // 变体 2：`s = s + <字面量 k>` ⇒ `s += cnt*k`
+        if (rx_rd(st, RX_K + s0) == RXK_BIN and rx_rd(st, RX_A + s0) == 43 and rx_rd(st, RX_K +
+            rx_lget(st, s0)) == RXK_VAR and rx_rd(st, RX_A + rx_lget(st, s0)) == sym_acc and rx_rd(
+            st, RX_K + rx_rget(st, s0)) == RXK_LIT and rx_rd(st, RX_A + rx_rd(st, RX_CL)) == sym_cnt
+            and n0 > 0 and n0 <= 3037000499) {
+            let kv0 = (rx_rd(st, RX_V + rx_rget(st, s0))) as i64;
+            if (kv0 >= -128 and kv0 <= 127) {
+                rx_wr(st, RX_CF, 2);
+            }
         }
     }
     // 条件里的**循环不变量**（条件里读、循环体从不写的标量）搬进空闲寄存器：
@@ -17129,6 +17141,12 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         let sreg = rx_rd(st, RX_VR + rx_rd(st, RX_ST));
         let ireg = rx_rd(st, RX_VR + rx_rd(st, RX_ST + 1));
         let nb = ((rx_rd(st, RX_V + rx_rd(st, RX_CR))) as i64) + 0; // 原始 N（本路径不改 CR）
+        let cfk = rx_rd(st, RX_CF);
+        let s0n = rx_rd(st, RX_SE);
+        var kvc: i64 = 0;
+        if (cfk == 2) {
+            kvc = (rx_rd(st, RX_V + rx_rget(st, s0n))) as i64;
+        }
         * (code + c) = 0xb8; // mov eax, imm32（零扩展到 64 位）
         put32le(code, c + 1, nb as u32);
         c += 5;
@@ -17154,28 +17172,36 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         * (code + c) = 0x0f; // jle：cnt <= 0 ⇒ 一轮都不跑
         * (code + (c + 1)) = 0x8e;
         c += 6;
-        * (code + c) = 0x48; // lea rax,[rcx+rcx] ⇒ 2i
-        * (code + (c + 1)) = 0x8d;
-        * (code + (c + 2)) = 0x04;
-        * (code + (c + 3)) = 0x09;
-        c += 4;
-        * (code + c) = 0x48; // add rax, rdx ⇒ 2i + cnt
-        * (code + (c + 1)) = 0x01;
-        * (code + (c + 2)) = 0xd0;
-        c += 3;
-        * (code + c) = 0x48; // dec rax ⇒ 2i + cnt - 1
-        * (code + (c + 1)) = 0xff;
-        * (code + (c + 2)) = 0xc8;
-        c += 3;
-        * (code + c) = 0x48; // imul rax, rdx
-        * (code + (c + 1)) = 0x0f;
-        * (code + (c + 2)) = 0xaf;
-        * (code + (c + 3)) = 0xc2;
-        c += 4;
-        * (code + c) = 0x48; // shr rax, 1 ⇒ sum
-        * (code + (c + 1)) = 0xd1;
-        * (code + (c + 2)) = 0xe8;
-        c += 3;
+        if (cfk == 1) {
+            *(code + c) = 0x48; // lea rax,[rcx+rcx] ⇒ 2i
+            * (code + (c + 1)) = 0x8d;
+            * (code + (c + 2)) = 0x04;
+            * (code + (c + 3)) = 0x09;
+            c += 4;
+            * (code + c) = 0x48; // add rax, rdx ⇒ 2i + cnt
+            * (code + (c + 1)) = 0x01;
+            * (code + (c + 2)) = 0xd0;
+            c += 3;
+            * (code + c) = 0x48; // dec rax ⇒ 2i + cnt - 1
+            * (code + (c + 1)) = 0xff;
+            * (code + (c + 2)) = 0xc8;
+            c += 3;
+            * (code + c) = 0x48; // imul rax, rdx
+            * (code + (c + 1)) = 0x0f;
+            * (code + (c + 2)) = 0xaf;
+            * (code + (c + 3)) = 0xc2;
+            c += 4;
+            * (code + c) = 0x48; // shr rax, 1 ⇒ sum
+            * (code + (c + 1)) = 0xd1;
+            * (code + (c + 2)) = 0xe8;
+            c += 3;
+        } else {
+            *(code + c) = 0x48; // imul rax, rdx, k
+            * (code + (c + 1)) = 0x6b;
+            * (code + (c + 2)) = 0xc2;
+            * (code + (c + 3)) = kvc as u8;
+            c += 4;
+        }
         // s += sum（可能溢出 ⇒ 与循环路径一样发陷阱）
         var rc_s: usize = 0x48;
         if (sreg >= 8) {
