@@ -10886,3 +10886,45 @@ A/B：免检前 15 ms、免检后 15 ms ⇒ **1.00×**，**无可测提速**。
 ccself-diff: identical 91, differs 0, refused 19, skipped 0
 ccself-diff: refused-unnamed 0 (counted in differs)
 ```
+
+## 附 578：M3-288（2026-11-29）— f64 进差分语料：**identical 91 → 93**
+
+### 一、做了什么
+
+把第 255–264 轮做出的 f64 能力写成**两个差分用例**（`tests/selfhost/progs/`）：
+
+| 文件 | 覆盖 |
+|---|---|
+| `f64_arith.z` | 字面量、`as i64`、`+ - * /`、六种比较（含 `NaN == NaN` 假 / `NaN != NaN` 真 / `NaN >= 1.0` 假）|
+| `f64_core.z` | `core.clamp_f64` 三段（上界夹、下界夹、不夹）、`core.abs_f64`、f64 取负 |
+
+两条通道都编、都跑、**输出逐字节比较**。
+
+### 二、为什么值得
+
+门禁第 98 节（附 566）已经钉住 f64 数值，但那只在**跑门禁**时生效；差分工具**每次**都跑，
+而且它统计的是"自举通道能不能与参考**完全一致**"这个最终指标。f64 现在进了这个指标：
+
+```
+ccself-diff: identical 93, differs 0, refused 19, skipped 0
+ccself-diff: refused-unnamed 0 (counted in differs)
+```
+
+**identical 91 → 93**，`differs` 仍是 0（没有引入任何不一致）⇒ f64 的数值正确性从此有
+**持续性**守护，不靠某一次手工验证。
+
+### 三、验证
+
+| 项 | 结果 |
+|---|---|
+| `z fmt --check`（仓库硬规则）| **rc=0** ✅ |
+| 两条通道输出 | `f64_arith` = `10/5/18/3/3/101111`、`f64_core` = `1/0/0/3/-12`，**逐字节一致** ✅ |
+| **差分** | **identical 93 / differs 0 / refused 19 / skipped 0 / refused-unnamed 0** ✅ |
+
+> 本轮**没有改编译器代码**（只加两个 `.z` 测试语料），所以门禁 221/0 与三阶段 rc=0/0 不受影响；
+> 验证重点是差分与 `z fmt --check`。
+
+### 四、下一步
+
+回到性能：**向量化发射**（把范围分析的证明接到 2 车道 `paddq` 上），这是"与 C 持平"唯一
+还没走的路。廉价通道（少几条指令）已三次证明无收益，不再尝试。

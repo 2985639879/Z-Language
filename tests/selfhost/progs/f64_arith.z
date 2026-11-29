@@ -1,0 +1,45 @@
+// f64 四则 + 转换 + 六种比较（含 NaN）—— M3-288 第 255–264 轮的能力面，
+// 进差分语料是为了让"数值正确性"被**每次**差分跑一遍，而不是只靠门禁第 98 节。
+module main;
+import std.io;
+
+fn main() -> i32 {
+    var a: f64 = 7.5;
+    var b: f64 = 2.5;
+    var n: f64 = 0.0 / 0.0;
+    io.print_int((a + b) as i64);
+    io.newline();
+    io.print_int((a - b) as i64);
+    io.newline();
+    io.print_int((a * b) as i64);
+    io.newline();
+    io.print_int((a / b) as i64);
+    io.newline();
+    io.print_int(3.14159 as i64);
+    io.newline();
+    var c: i64 = 0;
+    if (a > b) {
+        c = c + 1;
+    }
+    if (b < a) {
+        c = c + 10;
+    }
+    if (b <= a) {
+        c = c + 100;
+    }
+    if (a != b) {
+        c = c + 1000;
+    }
+    if (n == n) {
+        c = c + 10000;
+    }
+    if (n != n) {
+        c = c + 100000;
+    }
+    if (n >= 1.0) {
+        c = c + 1000000;
+    }
+    io.print_int(c);
+    io.newline();
+    return 0;
+}
