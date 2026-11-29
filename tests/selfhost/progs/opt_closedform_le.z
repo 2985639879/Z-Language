@@ -1,0 +1,23 @@
+// 闭式的 `<=` 上界（附 607）：`while (i <= 9)` 等价于 `i < 10`，
+// 公式复用，只把上界当 M+1 用。
+module main;
+import std.io;
+fn main() -> i32 {
+    var s: i64 = 0;
+    var i: i64 = 0;
+    while (i <= 9) {
+        s = s + i;
+        i += 1;
+    }
+    io.print_int(s);
+    io.newline();
+    var t: i64 = 0;
+    var j: i64 = 0;
+    while (j <= 20000000) {
+        t = t + j;
+        j += 1;
+    }
+    io.print_int(t);
+    io.newline();
+    return 0;
+}

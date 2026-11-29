@@ -17180,16 +17180,21 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
     // 全部是 O(1) 的整数运算（乘积必为偶数，`shr 1` 精确）。域说明见附 580。
     // **两条语句都必须没有守卫**：`if (c) { s = s + k; }` 是有条件累加，
     // 按无条件算会多算（`opt_promote` 第二个循环 1000 变 2000 就是这个）。
-    if (nst == 2 and cop == 0 and rx_rd(st, RX_K + cr) == RXK_LIT and rx_rd(st, RX_K + cl) ==
-        RXK_VAR and rx_rd(st, RX_SO) == 0 and rx_rd(st, RX_SO + 1) == 43 and (rx_rd(st, RX_G) == 0
-        or rx_rd(st, RX_G) == usize_max()) and (rx_rd(st, RX_G + 1) == 0 or rx_rd(st, RX_G + 1) ==
-        usize_max()) and (rx_rd(st, RX_G2) == 0 or rx_rd(st, RX_G2) == usize_max()) and (rx_rd(st,
-        RX_G2 + 1) == 0 or rx_rd(st, RX_G2 + 1) == usize_max()) and rx_rd(st, RX_K + rx_rd(st, RX_SE
-        + 1)) == RXK_LIT and rx_rd(st, RX_V + rx_rd(st, RX_SE + 1)) == 1) {
+    // 也接受 `<=`（cop == 1）：`i <= M` 等价于 `i < M+1`，闭式公式直接复用，
+    // 只要把上界当 `M+1` 用（下面的 `nlim` 就是这么算的）。
+    if (nst == 2 and (cop == 0 or cop == 1) and rx_rd(st, RX_K + cr) == RXK_LIT and rx_rd(st,
+        RX_K + cl) == RXK_VAR and rx_rd(st, RX_SO) == 0 and rx_rd(st, RX_SO + 1) == 43 and (rx_rd(st,
+        RX_G) == 0 or rx_rd(st, RX_G) == usize_max()) and (rx_rd(st, RX_G + 1) == 0 or rx_rd(st,
+        RX_G + 1) == usize_max()) and (rx_rd(st, RX_G2) == 0 or rx_rd(st, RX_G2) == usize_max()) and (
+        rx_rd(st, RX_G2 + 1) == 0 or rx_rd(st, RX_G2 + 1) == usize_max()) and rx_rd(st, RX_K + rx_rd(
+        st, RX_SE + 1)) == RXK_LIT and rx_rd(st, RX_V + rx_rd(st, RX_SE + 1)) == 1) {
         let s0 = rx_rd(st, RX_SE);
         let sym_acc = rx_rd(st, RX_VM + rx_rd(st, RX_ST));
         let sym_cnt = rx_rd(st, RX_VM + rx_rd(st, RX_ST + 1));
-        let n0 = (rx_rd(st, RX_V + cr)) as i64;
+        var n0 = (rx_rd(st, RX_V + cr)) as i64;
+        if (cop == 1) {
+            n0 += 1; // `i <= M` ⇒ 上界 M+1
+        }
         // 变体 1：`s = s + <计数器>` ⇒ 等差求和 `cnt*(2i+cnt-1)/2`
         if (rx_rd(st, RX_K + s0) == RXK_BIN and rx_rd(st, RX_A + s0) == 43 and rx_rd(st, RX_K +
             rx_lget(st, s0)) == RXK_VAR and rx_rd(st, RX_A + rx_lget(st, s0)) == sym_acc and rx_rd(
@@ -17271,7 +17276,10 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
     if (rx_rd(st, RX_CF) != 0) {
         let sreg = rx_rd(st, RX_VR + rx_rd(st, RX_ST));
         let ireg = rx_rd(st, RX_VR + rx_rd(st, RX_ST + 1));
-        let nb = ((rx_rd(st, RX_V + rx_rd(st, RX_CR))) as i64) + 0; // 原始 N（本路径不改 CR）
+        var nb = (rx_rd(st, RX_V + rx_rd(st, RX_CR))) as i64; // 原始上界
+        if (rx_rd(st, RX_COP) == 1) {
+            nb += 1; // `i <= M` ⇒ M+1
+        }
         let cfk = rx_rd(st, RX_CF);
         let s0n = rx_rd(st, RX_SE);
         var kvc: i64 = 0;
