@@ -12131,6 +12131,23 @@ else
     bad "print_float: build failed in one of the two channels"
 fi
 
+
+# ---------------------------------------------------------------------------
+# 100) **自举编译器本身**的端到端验证（M3-288 第 309 轮）：用 `zself`（stage-2，
+#      由我们自己的后端编出来）编译 `tests/selfhost/progs/` 全部用例，与参考逐字节比对。
+#      这与 `ccself_diff.sh` 互补：那个验的是后端，这个验的是**编出来的编译器**。
+if [ ! -x "$ROOT/zig-out/bin/zself" ]; then
+    "$Z" build "$ROOT/selfhost/calc.z" -o "$ROOT/zig-out/bin/zself" >/dev/null 2>&1
+fi
+svout=$(sh "$ROOT/tools/selfhost_validate.sh" 2>&1)
+svrc=$?
+svline=$(printf '%s' "$svout" | grep "selfhost-validate: identical" | tail -1)
+if [ "$svrc" -eq 0 ] && printf '%s' "$svline" | grep -q "differs 0"; then
+    ok "self-hosted compiler: $svline"
+else
+    bad "self-hosted compiler validation failed: $svline"
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo

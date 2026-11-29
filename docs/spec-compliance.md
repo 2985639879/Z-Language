@@ -12352,3 +12352,44 @@ selfexpr: error[E0901]: class `class` 声明：--cc=self 不支持 class 语法�
 
 `z check` rc=0、门禁 **224/0**、差分 **140 identical / 0 differs / 19 refused**、
 三阶段 rc=0/rc=0、HEAD `ce556de`。
+
+## 附 612：M3-288（2026-11-30）— 自举编译器的端到端验证进**门禁**：**224 → 225**
+
+### 一、门禁第 100 节
+
+```sh
+svout=$(sh "$ROOT/tools/selfhost_validate.sh" 2>&1)
+# 要求：rc=0 且输出含 "differs 0"
+```
+
+门禁现在同时钉住三件事：
+
+| 门禁节 | 钉住什么 |
+|---|---|
+| 第 97/98/99 节 | 优化器与浮点的**行为** |
+| 第 99b 节 | 窄类型溢出**必须陷阱**（诚实性）|
+| **第 100 节（新）** | **自举出来的编译器**（`zself`）编出的程序与参考**逐字节一致** |
+
+### 二、实测
+
+```
+ok   self-hosted compiler: selfhost-validate: identical 101, differs 0, skipped 1
+门禁: 225 passed, 0 failed
+```
+
+被跳过的 1 个是 `refuse_compound_nonscalar.z` —— **按设计**具名拒绝。
+
+### 三、为什么这条值得进门禁
+
+`zself` 是**我们自己的后端**编译出来的编译器。它在这 101 个程序上的行为与参考**完全相同**，
+说明"**用 Z 编译 Z**"不只是"能编过自己"，而是**编出来的东西也对**。任何一次回归
+（优化器改坏、f64 算错、错误集路径错）都会在这里被抓住，而不只依赖 `calc.z` 能否自举。
+
+### 四、验证
+
+| 项 | 结果 |
+|---|---|
+| **完整门禁** | **225 passed / 0 failed**（224 → 225）✅ |
+| 三阶段 | **rc=0 / rc=0** ✅ |
+| 差分 | **140 identical / 0 differs / 19 refused** ✅ |
+| 自举编译器验证 | **101 identical / 0 differs / 1 by-design** ✅ |
