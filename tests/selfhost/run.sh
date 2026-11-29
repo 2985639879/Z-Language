@@ -12148,6 +12148,34 @@ else
     bad "self-hosted compiler validation failed: $svline"
 fi
 
+
+# ---------------------------------------------------------------------------
+# 101) **绝不允许无名失败**（M3-288 第 310 轮）：凡是 --cc=self 编不过的用例，
+#      输出里**必须**有 `error[E…]`。零诊断的失败比具名拒绝糟糕得多 ——
+#      第九轮 `class` 那次就出现过 "no output produced" 而上面一句话都没有。
+unnamed=0
+refused_n=0
+for cf in "$ROOT"/tests/cases/*.z; do
+    cb=${cf##*/}
+    cb=${cb%.z}
+    [ -f "$ROOT/tests/selfhost/progs/$cb.z" ] && continue
+    "$Z" build --cc=self "$cf" -o "$TMP/rf.bin" > "$TMP/rf.err" 2>&1
+    frc=$?
+    rm -f "$TMP/rf.bin"
+    if [ "$frc" -ne 0 ]; then
+        refused_n=$((refused_n + 1))
+        if ! grep -q "error\[E" "$TMP/rf.err"; then
+            unnamed=$((unnamed + 1))
+            echo "selfhost: UNNAMED refusal for $cb"
+        fi
+    fi
+done
+if [ "$unnamed" -eq 0 ]; then
+    ok "refusal honesty: all $refused_n refused cases fail with a named error[E...] (no silent failure)"
+else
+    bad "refusal honesty: $unnamed of $refused_n refusals produced no named diagnostic"
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo

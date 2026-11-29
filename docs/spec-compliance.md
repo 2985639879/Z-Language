@@ -12393,3 +12393,41 @@ ok   self-hosted compiler: selfhost-validate: identical 101, differs 0, skipped 
 | 三阶段 | **rc=0 / rc=0** ✅ |
 | 差分 | **140 identical / 0 differs / 19 refused** ✅ |
 | 自举编译器验证 | **101 identical / 0 differs / 1 by-design** ✅ |
+
+## 附 613：M3-288（2026-11-30）— "**绝不允许无名失败**"进禁门：**225 → 226**
+
+### 一、门禁第 101 节
+
+逐个跑 `--cc=self`，凡是**编不过**的用例，输出里**必须**有 `error[E…]`：
+
+```sh
+if ! grep -q "error\[E" "$TMP/rf.err"; then unnamed=$((unnamed + 1)); fi
+```
+
+### 二、实测
+
+```
+ok   refusal honesty: all 18 refused cases fail with a named error[E...] (no silent failure)
+门禁: 226 passed, 0 failed
+```
+
+### 三、为什么这条重要
+
+第九轮做 `class` 时出现过：
+
+```
+calc: no output produced (see the named diagnostic above, if any)
+```
+
+—— 而**上面一句话都没有**。零诊断的失败比具名拒绝糟糕得多：用户既不知道哪里错、
+也不知道该改什么。这条门禁把"**任何编不过的程序都必须有具名诊断**"变成**机器可验证**的
+不变量，覆盖 `tests/cases` 里全部 18 个 refused 用例。
+
+### 四、验证
+
+| 项 | 结果 |
+|---|---|
+| **完整门禁** | **226 passed / 0 failed**（225 → 226）✅ |
+| 三阶段 | **rc=0 / rc=0** ✅ |
+| 差分 | **140 identical / 0 differs / 19 refused / 0 refused-unnamed** ✅ |
+| 自举编译器验证 | **101 identical / 0 differs / 1 by-design** ✅ |
