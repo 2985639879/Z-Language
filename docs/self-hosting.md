@@ -1076,3 +1076,61 @@ tools/fmt_check.sh           OK (345 files)
 `--cc=self selfhost/calc.z` 现在真的在编译后端的 26k 行，并在
 `var p = *pos + 2;` 这类语句上具名拒绝。`std/selfexpr.z` 里这种写法有几十处。
 帧槽模型下语义很简单：`*P` = `mov rax,[rax]`（8 字节槽）。做完这一条才能继续往下。
+
+## 自举通道（`--cc=self`）当前能力面与缺口（M3-288，2026-11-30 实测）
+
+> 本节数字全部来自**本轮实跑**：门禁 `tests/selfhost/run.sh` 与差分 `tools/ccself_diff.sh`。
+> 不给"应该能"的结论，只给测出来的。
+
+### 一、三条命令与两个数字
+
+```bash
+sh tests/selfhost/run.sh      # 门禁：224 passed, 0 failed
+sh tools/ccself_diff.sh       # 差分：identical 140, differs 0, refused 19, skipped 0
+./z build selfhost/calc.z -o zig-out/bin/zself
+./zig-out/bin/zself out.bin @selfhost/calc.z        # stage-2（rc=0）
+./out.bin out2.bin @selfhost/calc.z                 # stage-3（rc=0）
+```
+
+**三阶段自举**：`selfhost/calc.z` + `std/selfexpr.z`（≈33k 行 Z）自己编译自己两轮，
+两轮都 rc=0。这就是"编译器后端/前端用 Z 自举"的实证。
+
+### 二、差分 `identical 140` 覆盖了什么（按能力分类）
+
+| 类别 | 已覆盖 |
+|---|---|
+| 控制流 | `if`/`else if`/`while`/`for`/嵌套/`break`/`continue`/短路 |
+| 类型 | 全部窄整数混合宽度、字面量边界与推断阶梯、`bool`、`char`、枚举、结构体（含方法）|
+| 聚合 | 数组（含多维、聚合存储、指针下标）、切片、区域分配 |
+| 错误 | 错误集、`try`/`catch`、三种错误载荷（窄/宽/void/聚合）|
+| 可空 | `optionals`、`if |v|`、`orelse` |
+| comptime | `blocks`/`calls`/`codegen`/`reflection`（名字/字段类型）/外部常量 |
+| 浮点 | 字面量（≤15 位）、`as` 双向、`+ - * /`、六种比较（含 NaN）、`abs`/`clamp`、`print_float` 的整数值分支 |
+| 优化（可观察）| 循环寄存器提升四形状、常量除数强度削减、内联、闭式归纳变量求和五变体 |
+
+### 三、`refused 19` 的**实测**阻塞链（每条都跑过，不是猜）
+
+| 阻塞点 | 文件数 | 第一道墙 |
+|---|---|---|
+| `import std.crypto` | 5 | 还要 `class` + `extern` + `f64` 打印 |
+| `import std.sync` | 2 | **`class`**（`std/sync.z` 用 class 定义 Atomic/Mutex/Condvar）|
+| `import std.collections` | 1 | **泛型**（`Box<T>`）|
+| `import std.obs_rt` | 1 | 固定面不全 |
+| `fn name<T>` / 泛型 `Maybe` | 5 | **单态化** |
+| `interface`/`impl` | 3 | trait object |
+| `shared` | 1 | 共享所有权类型 |
+| f64 错误载荷 | 1 | 错误通道只收 ≤32 位标量（要扩 ABI）|
+| 按设计拒绝 | 1 | `refuse_compound_nonscalar`（特性，非缺陷）|
+
+### 四、两条必须记住的工程纪律（本 session 反复验证）
+
+1. **先打标记再改代码**：凡"判据不生效/值不对"，第一个动作是 `fe_diag("selfexpr", "PROF …")`，
+   而不是猜。四次"根因诊断"猜错，两次标记一次定位。
+2. **激进优化必须过健全性矩阵**：类型 × 边界 × 守卫 × 溢出。闭式的窄类型静默错值
+   （i32 溢出打印成 `19999900000`）就是"换了类型"这一维发现的，现在门禁第 99b 节守着。
+
+### 五、还有一件事没做（诚实）
+
+**`class` 四次尝试都失败**（关键字别名不成立：`class` 声明体与 struct 解析路径不兼容，
+第四次甚至变成**零诊断**的静默失败）。要做只能**真正实现** class 的声明解析，
+验收标准：自举通道必须**具名拒绝或正确编译**，绝不允许零诊断。
