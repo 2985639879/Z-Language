@@ -1661,8 +1661,40 @@ fn skip_struct_decls(src: str, pos: *mut usize) -> void {
     }
 }
 
-fn ce_zero_usize() -> [336]usize {
-    return [336]usize{
+fn ce_zero_usize() -> [368]usize {
+    return [368]usize{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         0,
@@ -14668,6 +14700,11 @@ const RX_AL_NODE: usize = 301; // [2]
 /// "`!c1` **且** `c2`"，单个比较节点做不到 —— 于是每条语句允许**两层**守卫，
 /// 发射时两段 `cmp`+跳过依次生效（等价于嵌套 if）。
 const RX_G2: usize = 304;
+
+/// [RX_MAX_STMTS] **免检标记**（M3-288 第 270 轮，范围分析第一块）：1 = 这条语句
+/// 的溢出/宽度检查**可证明不必要**（目前只覆盖"循环计数器自增"：条件 `i < N` 的 `N`
+/// 是字面量、且语句是 `i += 1` ⇒ `i+1 <= N` 恒成立）。**算术照发，只跳检查。**
+const RX_NOCK: usize = 336;
 const RXK_CMP: usize = 6; // 循环条件是否按**无符号**比较（1 = 是）
 
 /// 表达式节点类型。
@@ -16323,6 +16360,12 @@ fn rx_stmt(code: *mut u8, c0: usize, st: *mut usize, k: usize, ctx: *mut usize, 
             fast = true;
         }
         if (fast) {
+            // **范围分析免检**：这里**算术已经发出**（上一行的 `rx_reg_imm*`），
+            // 跳过的只是"算完再查"两步 —— 绝不能整条 return（那会把 `add` 也吞掉，
+            // 上一版就是这样把 `i += 1` 变成空语句、程序死循环）。
+            if (rx_rd(st, RX_NOCK + k) != 0) {
+                return c;
+            }
             c = rx_ovf_j(code, c, cls, ctx, err); // 紧贴算术指令读标志位
             if (*err) {
                 return c;
@@ -16963,6 +17006,17 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             return false;
         }
         p += 1;
+        // **范围分析：计数器自增可免检**（第 270 轮）。在**解析期**判定，因为此刻
+        // 既有语句的符号下标 `sym`，又有条件左右节点 `cl`/`cr` 与运算符 `cop`。
+        // ① `+=`；② 右值是字面量 1；③ 条件左值就是这个变量；④ 上界是字面量；
+        // ⑤ 运算符 `<`（有符号）⇒ 循环体内 `i < N` ⇒ `i+1 <= N` ⇒ 永不溢出/越宽。
+        var nock: usize = 0;
+        if (sop == 43 and rx_rd(st, RX_K + e) == RXK_LIT and rx_rd(st, RX_V + e) == 1 and rx_rd(
+            st, RX_K + cl) == RXK_VAR and rx_rd(st, RX_A + cl) == sym and rx_rd(st, RX_K + cr) ==
+            RXK_LIT and rx_rd(st, RX_COP) == 0) {
+            nock = 1;
+        }
+        rx_wr(st, RX_NOCK + nst, nock);
         rx_wr(st, RX_G + nst, guard);
         rx_wr(st, RX_G2 + nst, guard2);
         rx_wr(st, RX_ST + nst, vi);
