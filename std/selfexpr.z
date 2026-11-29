@@ -17225,6 +17225,14 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
                 rx_wr(st, RX_CF, 3);
             }
         }
+        // 变体 5：`s = s + <循环不变量变量 v>` ⇒ `s += cnt*v`（v 从帧槽读一次）
+        if (rx_rd(st, RX_K + s0) == RXK_BIN and rx_rd(st, RX_A + s0) == 43 and rx_rd(st, RX_K +
+            rx_lget(st, s0)) == RXK_VAR and rx_rd(st, RX_A + rx_lget(st, s0)) == sym_acc and rx_rd(
+            st, RX_K + rx_rget(st, s0)) == RXK_VAR and rx_rd(st, RX_A + rx_rget(st, s0)) != sym_cnt
+            and rx_rd(st, RX_A + rx_rget(st, s0)) != sym_acc and rx_rd(st, RX_A + rx_rd(st, RX_CL))
+            == sym_cnt and n0 > 0 and n0 <= 3037000499) {
+            rx_wr(st, RX_CF, 5);
+        }
         // 变体 2：`s = s + <字面量 k>` ⇒ `s += cnt*k`
         if (rx_rd(st, RX_K + s0) == RXK_BIN and rx_rd(st, RX_A + s0) == 43 and rx_rd(st, RX_K +
             rx_lget(st, s0)) == RXK_VAR and rx_rd(st, RX_A + rx_lget(st, s0)) == sym_acc and rx_rd(
@@ -17351,6 +17359,21 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
                 * (code + (c + 3)) = kvc as u8;
                 c += 4;
             }
+        } else if (cfk == 5) {
+            // `s += cnt * v`：v 在帧槽里（循环不变量，只读一次）
+            let vnode = rx_rget(st, s0n);
+            let vslot = rx_rd(st, RX_W + vnode);
+            * (code + c) = 0x48; // mov rax, rdx ⇒ rax = cnt
+            * (code + (c + 1)) = 0x89;
+            * (code + (c + 2)) = 0xd0;
+            c += 3;
+            * (code + c) = 0x48; // imul rax, [rbp+disp32]（48 0F AF 85 disp32）
+            * (code + (c + 1)) = 0x0f;
+            * (code + (c + 2)) = 0xaf;
+            * (code + (c + 3)) = 0x85;
+            // 负偏移的 32 位补码（不能写 `0 - …`：usize 会溢出）
+            put32le(code, c + 4, (4294967296 - 8 * (vslot + 1)) as u32);
+            c += 8;
         } else {
             *(code + c) = 0x48; // imul rax, rdx, k
             * (code + (c + 1)) = 0x6b;
