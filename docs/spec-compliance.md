@@ -12431,3 +12431,37 @@ calc: no output produced (see the named diagnostic above, if any)
 | 三阶段 | **rc=0 / rc=0** ✅ |
 | 差分 | **140 identical / 0 differs / 19 refused / 0 refused-unnamed** ✅ |
 | 自举编译器验证 | **101 identical / 0 differs / 1 by-design** ✅ |
+
+## 附 614：M3-288（2026-11-30）— 字面量折叠**未生效**（已回退）
+
+### 一、想做什么
+
+`fib` 里每次递归有两条 `n - 1` / `n - 2`，现在发成"左值进 rcx + `mov rax,imm` + `sub rcx,rax`"
+三条；折叠成 `sub rax, imm8` 一条，每次调用省 4 条。
+
+### 二、实测：**一条都没省**
+
+```
+指令数: 折叠前 159 | 折叠后 159
+fib(35) A/B: 折叠前 80 ms | 折叠后 87 ms
+```
+
+⇒ 判据 `fe_operand_is_int_lit(src, rstart, *pos)` 在这个位置**没有命中**
+（`fib` 的 `n - 1` 里 `1` 应当命中，但实际没有 ⇒ 说明该 helper 只认某种特定形态，
+或者我的 guard 里某个条件把它挡掉了）。
+
+### 三、为什么回退
+
+按本 session 反复确认的纪律：**改动必须可测地变快**，且**不能是死代码**。
+两条都不满足 ⇒ 回退。
+
+### 四、下次的正确做法
+
+**先打标记**确认 `fe_operand_is_int_lit` / `fe_ptr_operand_w` / `fe_range_is_f64` 三个 guard
+在 `fib` 的 `n - 1` 上各自的返回值，再决定判据怎么写 —— 这是本 session 已经证明
+唯一可靠的方法（附 566/577/583）。
+
+### 五、状态（全绿）
+
+`z check` rc=0、`zself` 构建 ok、门禁 **226/0**、差分 **140/0/19**、
+自举编译器验证 **101/0/1**、三阶段 rc=0/rc=0。
