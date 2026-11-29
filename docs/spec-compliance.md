@@ -12226,3 +12226,41 @@ while (j <= 20000000) { t = t + j; j += 1; }
 | `z check`（含 `z fmt`）| **rc=0** ✅ |
 | **自举三阶段** | **rc=0 / rc=0** ✅ |
 | **完整门禁** | **224 passed / 0 failed** ✅ |
+
+## 附 609：M3-288（2026-11-30）— 变体 5 进语料与门禁：identical **139 → 140**
+
+### 一、加了两道守护
+
+| 位置 | 内容 |
+|---|---|
+| 差分语料 | 新增 `tests/selfhost/progs/opt_closedform_inv.z`（`700` / `60000000`）|
+| 门禁第 99 节 | 再钉一个值 `700`（`s += step`，step=7，100 轮）|
+
+```
+ccself-diff: identical 140, differs 0, refused 19, skipped 0
+tests/selfhost/progs/opt_closedform_inv.z    identical          stdout+exit 0
+```
+
+### 二、闭式家族现在的完整守护面
+
+| 变体 | 形状 | 差分用例 | 门禁断言 |
+|---|---|---|---|
+| 1 | `s += i` | `opt_closedform.z` | `N=0,1,2,7,1000,2e7` + 钉值 |
+| 2 | `s += 常量` | 同上 | `60000000` |
+| 3 | `s += a*i` | 同上 | `42` / `399999980000000` |
+| 4 | 守卫循环（应回退）| 同上 | `1000` |
+| 5 | `s += 不变量` | `opt_closedform_inv.z` | `700` |
+| — | 边界矩阵 | `opt_closedform_edge.z` | `145/35/-5/7` |
+| — | `<=` 上界 | `opt_closedform_le.z` | `45` / `200000010000000` |
+| — | 窄类型溢出**必须陷阱** | — | 第 99b 节（i32 panic 对齐参考）|
+
+**5 个变体 + 7 类边界/诚实性检查**，全部既有差分又有门禁 —— 这是本 session 里守护最密的一块。
+
+### 三、验证
+
+| 项 | 结果 |
+|---|---|
+| `z fmt --check` | **rc=0** ✅ |
+| **完整门禁** | **224 passed / 0 failed** ✅ |
+| **差分** | **140 identical / 0 differs / 19 refused** ✅ |
+| 三阶段 | **rc=0 / rc=0** ✅ |

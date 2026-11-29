@@ -1,0 +1,25 @@
+// 闭式变体 5（附 608）：`s += <循环不变量>` ⇒ `s += cnt*v`。
+// 2e7 轮的那条必须走闭式（普通循环 ~22ms，闭式 ~2ms）。
+module main;
+import std.io;
+fn main() -> i32 {
+    var step: i64 = 7;
+    var s: i64 = 0;
+    var i: i64 = 0;
+    while (i < 100) {
+        s = s + step;
+        i += 1;
+    }
+    io.print_int(s);
+    io.newline();
+    var t: i64 = 0;
+    var j: i64 = 0;
+    var k: i64 = 3;
+    while (j < 20000000) {
+        t = t + k;
+        j += 1;
+    }
+    io.print_int(t);
+    io.newline();
+    return 0;
+}
