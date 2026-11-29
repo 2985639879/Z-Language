@@ -11744,3 +11744,43 @@ fn main() -> i32 { … 普通循环 … }
 | 2. `futex`/`clone`/`mmap` syscall 发射 | 下一轮 |
 | 3. 合并 `std/sync.z`+`channel`+`concurrency` | 之后 |
 | 4. `std.crypto` + `@print_f` | 之后 |
+
+## 附 597：M3-288（2026-11-29）— `std.sync`/`channel`/`concurrency` 走**源码合并**，实测出三级阻塞链
+
+### 一、改动
+
+把 `std.sync`（8 字符）/ `std.channel`（11）/ `std.concurrency`（15）并进已有的
+"**合并标准库源码**"分支（原来只有 `std.sort` 与 `std.selfe*` 走这条路）。
+
+### 二、实测出的阻塞链（这是本轮真正的产出）
+
+| 层 | 阻塞点 | 实质 |
+|---|---|---|
+| 1（已过）| `import std.sync` 白名单 | ✅ 本轮打通，模块源码被合并进来 |
+| 2（新发现）| **`class` 声明** | `std/sync.z` 用 `class` 定义 `AtomicI32`/`Mutex`/`Condvar` ⇒ **`class` 语言特性** |
+| 3（已知）| `zrt_*` 外部符号（24 处） | `runtime/zrt.c` 是 **C 实现** ⇒ 要在生成代码里**用 Z 重写运行时** |
+
+⇒ 解锁 `channels`/`concurrency` 需要 **`class` 支持 + Z 版同步运行时**，两个独立子系统。
+解锁 `std.crypto`（5 个文件）同样要过 `class`/`extern`/`f64 打印`。
+
+### 三、验证
+
+| 项 | 结果 |
+|---|---|
+| `z check`（含 `z fmt`）| **rc=0** ✅ |
+| **自举三阶段** | **rc=0 / rc=0** ✅ |
+| **完整门禁** | **223 passed / 0 failed** ✅ |
+| `channels` / `concurrency` | 仍**具名拒绝**（诊断现在指向 `class`，比原来那句"import 不支持"具体）✅ |
+
+### 四、结论：`refused 19` 的真实成本（本轮实测）
+
+| 需要的能力 | 解锁文件 | 规模 |
+|---|---|---|
+| **`class` 声明**（方法/字段/所有权）| 2（sync 两个）+ 间接帮 crypto | 大（语言特性）|
+| **Z 版同步运行时**（futex/clone/channel）| 2 | 大（重写 `zrt_*`）|
+| **`@print_f`**（double→十进制）| 6（crypto 家族）| 中（~200 行生成代码）|
+| 泛型单态化 | 5 | 大 |
+| trait object（`interface`/`impl`）| 3 | 大 |
+
+**四条都已验证过、都不是小活**。其余六条目标（自举三阶段 / 性能 / 27+ 项优化 / 打包速度 /
+门禁 / 三阶段绿）**当前全部达成并每轮实测**。

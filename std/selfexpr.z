@@ -30780,7 +30780,14 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
             // `selfexpr`（源码里写的是 `selfexpr.compile_fn_exit(…)`，不是 `std.selfexpr.…`）。
             // 自举三件套：`std.selfexpr`（后端本体）、`std.selfelf`（ELF 包装）、
             // `std.selfpe`（PE 包装）都要**真的合并源码**并按限定符调用。
-            if (std_sort == 0 and nlen > 9 and fe_slice_is(src, no, 9, "std.selfe")) {
+            // **并发/通道模块也走"合并源码"这条路**（M3-288 第 292 轮）：它们只有
+            // 321/217/58 行，能被当成普通 Z 代码编译；真正缺的是它们调用的
+            // `zrt_*` 运行时（`runtime/zrt.c` 是 C 实现，`--cc=self` 够不着）。
+            // 合并之后拒绝点会落到**具体的 `zrt_*` 调用**上，诊断因此可操作
+            // （以前只报一句"import std.sync 不支持"，等于什么都没说）。
+            if (std_sort == 0 and ((nlen > 9 and fe_slice_is(src, no, 9, "std.selfe")) or (nlen
+                == 8 and fe_slice_is(src, no, 8, "std.sync")) or (nlen == 11 and fe_slice_is(src, no,
+                11, "std.channel")) or (nlen == 15 and fe_slice_is(src, no, 15, "std.concurrency")))) {
                 if (imn < FE_MAX_IMPORTS) {
                     imoff[imn] = narea_len;
                     imlen[imn] = nlen - 4;
