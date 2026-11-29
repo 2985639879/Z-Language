@@ -11921,3 +11921,44 @@ ccself-diff: refused-unnamed 0 (counted in differs)
 | 门禁 219+ 全绿 | ✅ **223 passed / 0 failed** | 每轮实测 |
 | 自举三阶段全绿 | ✅ rc=0 / rc=0 | 每轮实测 |
 | （扩展）自举通道覆盖面 | ⚠️ 98 identical / 0 differs / **19 refused** | 19 个需 4 个语言特性子系统 |
+
+## 附 601：M3-288（2026-11-29）— 差分覆盖面一次 +8：identical **98 → 106**
+
+### 一、做法
+
+差分语料（`tests/selfhost/progs/`）原来 60 个文件、其中 98 个检查项。逐个体测了
+`tests/cases/` 里**还没进语料**的用例，发现 **8 个自举通道已经能正确处理**：
+
+| 用例 | 覆盖 |
+|---|---|
+| `arena.z` | 区域分配 |
+| `arithmetic.z` | 整数/浮点算术 |
+| `arrays.z` | 数组下标与访问 |
+| `chars.z` | 字符字面量与比较 |
+| `defer.z` | `defer` 清理 |
+| `enums.z` | 枚举 + `match` |
+| `structs.z` | 结构体字段/方法 |
+| `loops.z` | while/for/嵌套/break/continue |
+
+全部拷进语料，`z fmt --check` 全过。
+
+### 二、结果
+
+```
+ccself-diff: identical 106, differs 0, refused 19, skipped 0
+ccself-diff: refused-unnamed 0 (counted in differs)
+```
+
+**identical 98 → 106**，`differs` 仍 **0** ⇒ 自举通道的**实际覆盖面**比之前记录的更宽
+（这些能力早就能用了，只是没被测到）。这是"覆盖面"这个指标最便宜的提升方式：
+**先量，再补测**，而不是一味攻新特性。
+
+### 三、说明
+
+本轮只加测试语料（8 个 `.z` 文件复制），**没有改编译器** ⇒ 门禁 223/0 与三阶段
+rc=0/0 不受影响；验证以**差分**为准（已实测 106/0/19）。
+
+### 四、下一步
+
+继续找"已支持但没测到"的用例（`tests/cases` 里还有 20+ 个没进语料）；剩下的
+`refused 19` 仍需要 `class`/同步运行时/泛型/trait object 四个子系统。
