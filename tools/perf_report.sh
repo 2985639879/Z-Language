@@ -63,7 +63,7 @@ mk b5.z <<'Z'
 module main;
 import std.io;
 fn fib(n: i64) -> i64 { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }
-fn main() -> i32 { io.print_int(fib(30)); io.newline(); return 0; }
+fn main() -> i32 { io.print_int(fib(35)); io.newline(); return 0; }
 Z
 
 echo "== 性能记分板（交错 A/B，min-of-5；<1.00x = 自举更快） =="
@@ -71,4 +71,4 @@ bench sum_i        "$TMP/b1.z" 5
 bench sum_const    "$TMP/b2.z" 5
 bench sum_weighted "$TMP/b3.z" 5
 bench sum_inv      "$TMP/b4.z" 5
-bench fib30        "$TMP/b5.z" 5
+bench fib35        "$TMP/b5.z" 5
