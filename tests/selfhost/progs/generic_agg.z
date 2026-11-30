@@ -1,0 +1,99 @@
+module main;
+
+import std.io;
+
+// 泛型单态化**阶段 2**：泛型 struct + 方法、泛型 enum + `match`。
+//
+//   * `Box<T>`：标量字段 + `get`/`set` 方法（`&Box<T>` / `&mut Box<T>` 接收者）——
+//     两个实例 `Box<i32>` / `Box<i64>` 各带一个 `get`，所以方法名必须在这里**唯一化**
+//     （`zmono_Box_i32_get` / `zmono_Box_i64_get`），否则 `fe_desugar_methods` 会拒绝
+//     "两个结构体里的同名方法"；
+//   * `Pair<T>`：`T` 字段 + 具体标量字段混排；
+//   * `Maybe<T>`：无载荷变体 + `T` 载荷变体，`match` 两条都走；
+//   * 结构体字面量 `Box { value: v }` **没有类型实参** ⇒ 只靠**期望类型**定实例
+//     （`let/var NAME: Box<i32> = …`、函数声明返回类型 `-> Box<i32>`）；
+//   * 泛型聚合还能作**形参/返回值**按值传递（`fn read(b: Box<i32>)`）。
+struct Box<T> {
+    value: T
+
+    fn get(self: &Box<T>) -> T {
+        return self.value;
+    }
+
+    fn set(self: &mut Box<T>, v: T) -> void {
+        self.value = v;
+    }
+}
+
+struct Pair<T> {
+    a: T
+    b: i32
+
+    fn sum(self: &Pair<T>) -> i32 {
+        return (self.a as i32) + self.b;
+    }
+}
+
+enum Maybe<T> {
+    none
+    some(T)
+}
+
+fn unwrap_or(m: Maybe<i32>, d: i32) -> i32 {
+    match m {
+        .some(v) => {
+            return v;
+        }
+        .none => {
+            return d;
+        }
+    }
+}
+
+fn boxed(v: i32) -> Box<i32> {
+    let t: Box<i32> = Box { value: v };
+    return t;
+}
+
+fn read(b: Box<i32>) -> i32 {
+    return b.get();
+}
+
+fn main() -> !void {
+    // ① 泛型 struct + 两个方法（`&Box<T>` 读、`&mut Box<T>` 写）
+    var b: Box<i32> = Box { value: 5 };
+    io.print_int(b.get() as i64);
+    io.newline();
+    b.set(7);
+    io.print_int(b.get() as i64);
+    io.newline();
+
+    // ② 同一个泛型 struct 的第二个实例（方法名唯一化）
+    var c: Box<i64> = Box { value: 9000000007 };
+    io.print_int(c.get());
+    io.newline();
+    c.set(9000000009);
+    io.print_int(c.get());
+    io.newline();
+
+    // ③ 多字段 + 混排类型
+    let p: Pair<i32> = Pair { a: 3, b: 4 };
+    io.print_int(p.sum() as i64);
+    io.newline();
+
+    // ④ 泛型 enum 的两种变体 + match
+    let m: Maybe<i32> = .some(11);
+    io.print_int(unwrap_or(m, 0) as i64);
+    io.newline();
+    let n: Maybe<i32> = .none;
+    io.print_int(unwrap_or(n, 99) as i64);
+    io.newline();
+
+    // ⑤ 泛型聚合按值作形参/返回值（`-> Box<i32>` 也是结构体字面量的期望类型）
+    io.print("via_fn=");
+    let t = boxed(123);
+    io.print_int(read(t) as i64);
+    io.newline();
+
+    io.println("generic_agg: done");
+}

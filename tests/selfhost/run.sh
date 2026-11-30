@@ -12627,10 +12627,13 @@ fn main() -> i32 {
     return biggest(1, 2);
 }
 ZEOF
+        # **M3-290 起**"泛型 struct"已由阶段 2 接管（见门禁 140），所以这里的边界用例
+        # 改用**阶段 2 仍然具名拒绝**的泛型聚合形态（`str` 字段 = 聚合体里的非标量字段）。
         cat > "$TMP/gr_struct.z" <<'ZEOF'
 module main;
 
 struct Box<T> {
+    name: str
     v: T
 }
 
@@ -12693,7 +12696,7 @@ ZEOF
         gmono_refuse "$TMP/gr_slice.z" slice '[]T'
         gmono_refuse "$TMP/gr_turbo.z" turbofish 'turbofish'
         gmono_refuse "$TMP/gr_bound.z" bound '约束'
-        gmono_refuse "$TMP/gr_struct.z" generic-struct '泛型 struct'
+        gmono_refuse "$TMP/gr_struct.z" generic-aggregate '阶段 3'
         gmono_refuse "$TMP/gr_opt.z" optional-return '`?T`（可空）'
         gmono_refuse "$TMP/gr_method.z" generic-method '泛型**方法**'
         gmono_refuse "$TMP/gr_infer.z" inference-failure '无法从实参推出类型参数'
@@ -12993,6 +12996,194 @@ ZEOF
     fi
 else
     bad "unannotated local widths: backend missing"
+fi
+
+# ---------------------------------------------------------------------------
+# 140) **泛型单态化阶段 2：泛型 struct / enum + 方法**（M3-290）
+#
+#      阶段 1 只做标量类型参数的**函数**；泛型 struct/enum 仍是具名拒绝（阶段 3）。
+#      现在按同一套"源码→源码"办法实例化聚合：
+#        struct Box<T> { value: T  fn get(self: &Box<T>) -> T { … } }
+#      ⇒ struct zmono_Box_i32 { value: i32 } + fn zmono_Box_i32_get(self: &zmono_Box_i32) -> i32
+#      三个要点：
+#        * **方法在 mono 期唯一化**（`<实例>_<方法>`）并发成**顶层函数** —— 否则
+#          `fe_desugar_methods` 会拒绝"两个结构体里的同名方法"（`Box<i32>` 与 `Box<i64>`
+#          各带一个 `get`）；调用点 `b.get()` → `b.zmono_Box_i32_get()`（接收者类型来自
+#          `let b: Box<i32>` / 形参标注）。
+#        * 结构体字面量**没有类型实参** ⇒ 只靠**期望类型**定实例（`let/var NAME: Box<i32> = …`、
+#          函数声明返回类型 `-> Box<i32>`）；定不下来**具名拒绝**（参考实现报 E0502）。
+#        * 阶段 2 只做**标量**类型实参：`str`/切片/数组/嵌套泛型字段、多类型参数、`comptime N`、
+#          泛型方法、泛型 enum 的 64 位载荷、同一 enum 的多个实例 —— 全部**具名拒绝**。
+echo "== 140) generic monomorphization phase 2: generic struct/enum + methods =="
+if [ -x "$TMP/zself" ]; then
+    ga_bad=""
+    # (a) 新用例：泛型 struct + 方法（两个实例）、多字段、泛型 enum + match、作形参/返回值
+    ga="$ROOT/tests/selfhost/progs/generic_agg.z"
+    rm -f "$TMP/ga.bin"
+    if ! "$Z" build "$ga" -o "$TMP/ga.ref" >"$TMP/ga.reflog" 2>&1; then
+        ga_bad="ref-build"
+    elif ! "$TMP/zself" "$TMP/ga.bin" "@$ga" >"$TMP/ga.selflog" 2>&1; then
+        ga_bad="self-build:$(tail -1 "$TMP/ga.selflog")"
+    else
+        chmod +x "$TMP/ga.ref" "$TMP/ga.bin" 2>/dev/null || true
+        "$TMP/ga.ref" > "$TMP/ga.refout" 2>&1 || true
+        "$TMP/ga.bin" > "$TMP/ga.selfout" 2>&1 || true
+        cmp -s "$TMP/ga.refout" "$TMP/ga.selfout" || ga_bad="stdout-diff"
+        cat > "$TMP/ga.want" <<'ZW'
+5
+7
+9000000007
+9000000009
+7
+11
+99
+via_fn=123
+generic_agg: done
+ZW
+        cmp -s "$TMP/ga.want" "$TMP/ga.refout" || ga_bad="$ga_bad ref-not-pinned"
+        cmp -s "$TMP/ga.want" "$TMP/ga.selfout" || ga_bad="$ga_bad self-not-pinned"
+    fi
+
+    # (b) 阶段 2 之外 / 说不清的形态：**逐个具名拒绝**且不产出二进制
+    gr_n=0; gr_ok=0
+    gagg_refuse() {
+        gr_n=$((gr_n + 1))
+        rm -f "$TMP/gg.bin"
+        if "$TMP/zself" "$TMP/gg.bin" "@$1" >"$TMP/gg.log" 2>&1; then
+            ga_bad="$ga_bad $2(accepted)"
+            return
+        fi
+        if [ -e "$TMP/gg.bin" ]; then
+            ga_bad="$ga_bad $2(binary-emitted)"
+            return
+        fi
+        if ! grep -q "error\[E09" "$TMP/gg.log"; then
+            ga_bad="$ga_bad $2(unnamed)"
+            return
+        fi
+        if ! grep -qF "$3" "$TMP/gg.log"; then
+            ga_bad="$ga_bad $2(wrong-reason)"
+            return
+        fi
+        gr_ok=$((gr_ok + 1))
+    }
+    cat > "$TMP/gg_nested.z" <<'ZEOF'
+module main;
+
+struct Outer<T> {
+    inner: Box<T>
+}
+
+struct Box<T> {
+    v: T
+}
+
+fn main() -> i32 {
+    let o: Outer<i32> = Outer { inner: 0 };
+    return 0;
+}
+ZEOF
+    cat > "$TMP/gg_str.z" <<'ZEOF'
+module main;
+
+struct Holder<T> {
+    name: str
+    v: T
+}
+
+fn main() -> i32 {
+    return 0;
+}
+ZEOF
+    cat > "$TMP/gg_noexpect.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Box<T> {
+    value: T
+
+    fn get(self: &Box<T>) -> T {
+        return self.value;
+    }
+}
+
+fn main() -> !void {
+    let b = Box { value: 5 };
+    io.print_int(b.get() as i64);
+}
+ZEOF
+    cat > "$TMP/gg_twoinst.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+enum Maybe<T> {
+    none
+    some(T)
+}
+
+fn main() -> !void {
+    let a: Maybe<i32> = .some(1);
+    let b: Maybe<bool> = .some(true);
+    io.print_int(a as i64);
+    io.print_int(b as i64);
+}
+ZEOF
+    cat > "$TMP/gg_widepay.z" <<'ZEOF'
+module main;
+
+enum Wide<T> {
+    none
+    some(T)
+}
+
+fn main() -> i32 {
+    let w: Wide<i64> = .some(1);
+    return 0;
+}
+ZEOF
+    cat > "$TMP/gg_comptime.z" <<'ZEOF'
+module main;
+
+struct Buf<T, comptime N: usize> {
+    data: T
+}
+
+fn main() -> i32 {
+    return 0;
+}
+ZEOF
+    cat > "$TMP/gg_genmeth.z" <<'ZEOF'
+module main;
+
+struct Box<T> {
+    value: T
+
+    fn map<U>(self: &Box<T>, other: U) -> U {
+        return other;
+    }
+}
+
+fn main() -> i32 {
+    return 0;
+}
+ZEOF
+    gagg_refuse "$TMP/gg_nested.z" nested-field '阶段 3'
+    gagg_refuse "$TMP/gg_str.z" str-field '阶段 3'
+    gagg_refuse "$TMP/gg_noexpect.z" no-expected-type '期望类型'
+    gagg_refuse "$TMP/gg_twoinst.z" enum-two-instances '多个实例'
+    gagg_refuse "$TMP/gg_widepay.z" enum-wide-payload '64 位'
+    gagg_refuse "$TMP/gg_comptime.z" comptime-param 'comptime'
+    gagg_refuse "$TMP/gg_genmeth.z" generic-method '泛型方法'
+
+    if [ -z "$ga_bad" ]; then
+        ok "generic monomorphization (phase 2): generic struct Box<T> with get/set methods over TWO instantiations (i32 + i64, method names made unique at mono time and emitted as plain top-level functions), multi-field Pair<T>, generic enum Maybe<T> with match on both variants, and generic aggregates passed/returned by value all match the reference byte for byte (9 pinned lines); $gr_ok/$gr_n out-of-scope shapes are refused BY NAME with no binary (nested/str fields, literal without an expected type, two instances of one enum, 64-bit enum payload, comptime value params, generic methods)"
+    else
+        bad "generic monomorphization (phase 2) regressed:$ga_bad"
+    fi
+else
+    bad "generic monomorphization (phase 2): backend missing"
 fi
 
 sh tools/clean.sh >/dev/null 2>&1 || true
