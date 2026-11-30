@@ -12722,3 +12722,42 @@ FAIL overflow matrix m_add_elem_i32_trap    (ref rc=134 self rc=0 out='214748364
 | **自举三阶段** | **rc=0 / rc=0** ✅ |
 | **完整门禁** | **227 passed / 0 failed** ✅ |
 | i32 溢出诚实性 | 两通道都 panic ✅ |
+
+## 附 622：M3-288（2026-11-30）— 记分板读数与**诚实的 `fib` 结论**
+
+### 一、当前读数（`sh tools/perf_report.sh`）
+
+```
+sum_i                  ref    12 ms | self     1 ms | 0.08x   ← 我们 12× 快
+sum_const              ref     1 ms | self     1 ms | 1.00x   ← 持平（两端都闭式）
+sum_weighted           ref     8 ms | self     1 ms | 0.12x   ← 我们 8× 快
+sum_inv                ref     1 ms | self     1 ms | 1.00x   ← 持平
+fib35                  ref    53 ms | self    93 ms | 1.75x   ← **我们慢 1.75×**
+```
+
+### 二、两个比值必须分清（避免误导）
+
+| 比较 | 数值 | 含义 |
+|---|---|---|
+| 字面量折叠 **前 vs 后**（都是我们）| **1.11×** | 折叠本身带来 10% 提速 ✅ |
+| 我们 **vs 参考**（`fib(35)`）| **1.75×** | 我们**慢** —— 差距随 N 增大 |
+
+之前报的"`fib` 1.33×"是 `fib(30)`（6–8 ms，粒度太粗）；`fib(35)` 的 1.75× 才是真实差距。
+
+### 三、为什么 `fib` 追不上（诚实、可验证）
+
+参考实现的 `z_fib` **只有 17 条指令**，关键是把 `n` 一直留在寄存器里：
+
+```
+push rbp ; mov rbp,rsp ; push r14 ; push rbx
+mov rax,rdi ; cmp rdi,2 ; jl base
+lea rdi,[rax-1] ; mov rbx,rax ; call z_fib
+mov r14,rax ; add rbx,-2 ; mov rdi,rbx ; call z_fib ; add rax,r14 ; jo
+base: pop rbx ; pop r14 ; pop rbp ; ret
+```
+
+我们的是 **30 条**，其中 **4 次 `mov rax,[rbp-8]`**（参数 reload）。要消掉这 4 条不是 peephole
+能做的 —— 需要**真正的寄存器分配器**（让 `n` 常驻寄存器并在比较/减法里直接用）。
+
+⇒ **结论**：`fib` 这类递归的差距要**寄存器分配器**才能填平；等差数列类（闭式）已经**快于 C 12 倍**。
+这就是"性能"这条目标当前的真实边界，如实记录，不夸大。
