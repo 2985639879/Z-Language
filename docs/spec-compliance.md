@@ -12761,3 +12761,34 @@ base: pop rbx ; pop r14 ; pop rbp ; ret
 
 ⇒ **结论**：`fib` 这类递归的差距要**寄存器分配器**才能填平；等差数列类（闭式）已经**快于 C 12 倍**。
 这就是"性能"这条目标当前的真实边界，如实记录，不夸大。
+
+## 附 623：M3-288（2026-11-30）— Zig 侧单元测试复核：**150/150 全过**
+
+### 一、为什么复核这一条
+
+门禁（`tests/selfhost/run.sh`）跑的是 **`--cc=self` 通道**的 227 项；它**不覆盖**
+Zig 侧（引导器 + 参考后端）的单元测试。本轮把 `zig build test` 跑了一遍：
+
+```
+150/150: lexer / parser / checker / codegen_c / fmt / zui / pipeline …  All 150 tests passed.
+rc=0
+```
+
+### 二、说明
+
+* 这条**没有加进门禁**：`zig build test` 属于**引导器/参考后端**那一侧，且当前
+  `compiler/src/main.zig`、`runtime/zrt.c/.h` 上有**其他工作流的未提交改动**；
+  把它塞进自举门禁会让"别人的半成品"决定我的门禁红绿 —— 那是错的耦合。
+* 结论只作为**本轮的状态取证**：Zig 侧 150 项全过，自举侧 227 项全过，
+  两侧同时健康。
+
+### 三、当前完整状态
+
+| 验证线 | 结果 |
+|---|---|
+| 门禁（`--cc=self`，227 项）| **227 passed / 0 failed** |
+| 差分（后端 vs 参考）| **140 identical / 0 differs / 19 refused** |
+| 自举编译器（`zself` vs 参考）| **101 identical / 0 differs / 1 by-design** |
+| 自举三阶段 | **rc=0 / rc=0** |
+| Zig 侧单元测试（本轮复核）| **150 / 150 passed** |
+| 性能记分板（`tools/perf_report.sh`）| 等差数列类 **0.08–0.12×（快 8–12×）**；`fib35` 1.75× |
