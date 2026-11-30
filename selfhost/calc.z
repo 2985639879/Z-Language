@@ -33,7 +33,17 @@ fn main() -> i32 {
         };
         src = src_tmp;
     }
-    // **不支持形状的点名拒绝**：泛型 / `dyn` / `interface`+`impl` / `shared class` / 函数指针类型。
+    // **泛型单态化（阶段 1）**：把 `fn name<T>` 按调用点实例化成普通函数（源码→源码）。
+    // 没有真正的泛型声明时它**原样返回** `src`（同一块缓冲，不复制、不改一个字节），
+    // 所以下面所有路径的行为与单态化之前逐字节相同。做不了的泛型形态由它**具名拒绝**。
+    var mono_ok: bool = true;
+    let mono_src = selfexpr.monomorphize_shape(src, &mut mono_ok);
+    if (not mono_ok) {
+        return 2;
+    }
+    src = mono_src;
+    // **不支持形状的点名拒绝**：`dyn` / `interface`+`impl` / `shared class` / 函数指针类型，
+    // 以及单态化之后仍然不该出现的泛型形态（兜底）。
     // 过去这些只会掉到下面各条编译路径里失败，最后由兜底打一句 `calc: bad expression`
     // —— 拒绝**没有具名诊断码**，用户分不清"语言不支持"和"后端写错了"。
     // 现在在分派之前就点名拒绝并直接返回 2，诊断只有一条。

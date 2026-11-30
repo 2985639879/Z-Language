@@ -3879,11 +3879,22 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     // 其余所有程序的行为与搬迁前逐字节相同。
     // 先做"不支持形状"的点名预扫描：在**原始源码**上判断，偏移才对得上用户的文件
     // （`fe_desugar_methods` 之后偏移整体变化，诊断里的位置就没意义了）。
-    if (fe_refuse_unsupported(src0)) {
+    // **泛型单态化（阶段 1）先做**：把 `fn name<T>` 按调用点实例化成普通函数，
+    // 之后的每一步（不支持形状预扫描 / 结构体方法搬迁 / 函数表预扫描 / 代码发射）都只看得到
+    // 普通函数。源码里没有真正的泛型声明时它**原样返回 src0**（零成本），所以其余程序
+    // 的行为与单态化之前逐字节相同。
+    // 顺序是有讲究的：单态化**必须**在 `fe_refuse_unsupported` 之前 —— 那条预扫描会把
+    // `fn name<T>(…)` 当成"不支持的语言构造"直接拒绝。
+    var mono_ok: bool = true;
+    let src1 = fe_monomorphize(src0, &mut mono_ok);
+    if (not mono_ok) {
+        return 0;
+    }
+    if (fe_refuse_unsupported(src1)) {
         return 0;
     }
     var ds_ok: bool = true;
-    let src = fe_desugar_methods(src0, &mut ds_ok);
+    let src = fe_desugar_methods(src1, &mut ds_ok);
     if (not ds_ok) {
         return 0;
     }
@@ -32437,6 +32448,1716 @@ fn fe_mx_struct_body(src: str, body_open: usize, ms0: *mut usize, ms1: *mut usiz
         i += 1;
     }
     return usize_max();
+}
+
+// ===========================================================================
+// 泛型单态化（阶段 1：标量类型参数）
+//
+// `--cc=self` 是**源码→源码**后端：这里在最早的阶段把泛型函数按调用点实例化成普通
+// 非泛型函数，之后所有下游阶段（`fe_desugar_methods`、函数表预扫描、代码发射）都只看得到
+// 普通函数 —— 代码发射器一行都不用改。
+//
+//   fn identity<T>(x: T) -> T { return x; }
+//   identity(big)                 // big: i64
+// ⇒
+//   fn zmono_identity_i64(x: i64) -> i64 { return x; }
+//   zmono_identity_i64(big)
+//
+// 语义**对齐参考实现**（`compiler/src/checker.zig` 的 `instantiateGenericFn` /
+// `inferSubst` / `checkGenericArgConstraints`，`compiler/src/codegen_c.zig` 的
+// `mangleGenericArgs`）：
+//   * 实例**按需**（调用点驱动）：没人调用的泛型声明**不产生任何代码** ——
+//     泛型基座声明永不发射（与 `codegen_c.zig` 跳过泛型基座同源）；
+//   * 实例**去重**：同一个（函数, 类型实参）只有一份副本，多处调用共用；
+//   * 推不出类型实参 ⇒ **具名拒绝**（参考实现报 E0502；这里如实说阶段 1 只认哪几种实参）；
+//   * 实例名只用 `[A-Za-z0-9_]`（`sx_scan_ident` 的字符集），**不用**参考实现的 `$`。
+//
+// **阶段 1 的范围**（超出的一律具名 E0901，说清"阶段 2/3 才有"）：
+//   支持 `fn NAME<T>(形参: T 或 i32/i64/f64/bool/char) -> T 或标量`（单个类型参数），
+//   调用点实参可推断为 i32 / i64 / f64 / bool / char；
+//   不支持 `[]T` / `&T` / `?T` / `!T` / `Box<T>` / 约束 `T: Ordered` / `comptime N` /
+//   泛型 struct·enum·方法 / turbofish `f<i32>(…)`。
+//
+// **no-op 保证**：源码里没有真正的泛型声明时 `fe_monomorphize` **原样返回 `src`**
+// （`fe_mono_looks_generic` 一次预扫描就返回）。`std/selfexpr.z` 与 `selfhost/calc.z` 自己
+// 只有**注释和字符串**里出现 `fn name<T>`，所以它们的编译结果逐字节不变 —— 这是自举三阶段
+// 与 fixpoint 的前提。
+// ===========================================================================
+
+/// 单态化器处理的泛型函数声明数上限。
+const FE_MONO_GENS: usize = 64;
+/// 每个泛型函数的形参个数上限。
+const FE_MONO_PARS: usize = 8;
+/// 单态化实例数上限（同一个（函数, 类型实参）只算一个）。
+const FE_MONO_INSTS: usize = 128;
+/// 单个实例名的最大字节数。
+const FE_MONO_MNAME: usize = 96;
+/// 推断深度上限（`f(g(h(…)))` 这种嵌套调用链）。
+const FE_MONO_DEPTHMAX: usize = 32;
+
+/// 类型码：阶段 1 只认这五个标量（0 = 不认识）。
+const FE_MONO_I32: usize = 1;
+const FE_MONO_I64: usize = 2;
+const FE_MONO_F64: usize = 3;
+const FE_MONO_BOOL: usize = 4;
+const FE_MONO_CHAR: usize = 5;
+
+// 定宽表布局（`t[i]` 是**一个 usize**；整块在堆上，`compile_fn_core` 的帧装不下）。
+// **全部写成数字字面量**：参考 C 后端只接受"编译期常量初始化器"，`const A = B + C`
+// 会走运行期 `zrt_add_u64`（`initializer element is not a compile-time constant`）。
+// 推导（GENS=64, PARS=8, INSTS=128）见每行后面的算式。
+const FE_MO_GS_O: usize = 0; // 声明起点（含前面的 `pub`）            [64]
+const FE_MO_GS_L: usize = 64; // 声明终点（`}` 之后）                 [64]
+const FE_MO_GF_O: usize = 128; // `fn` 关键字位置                      [64]
+const FE_MO_GN_O: usize = 192; // 函数名 off                          [64]
+const FE_MO_GN_L: usize = 256; // 函数名 len                          [64]
+const FE_MO_GT_O: usize = 320; // 类型参数名 off（`<T>` 里的 T）      [64]
+const FE_MO_GT_L: usize = 384; // 类型参数名 len                      [64]
+const FE_MO_GP_OP: usize = 448; // 形参表 `(` 的位置                  [64]
+const FE_MO_GH_E: usize = 512; // 体 `{` 的位置                       [64]
+const FE_MO_GB_E: usize = 576; // 体 `}` 之后的位置                   [64]
+const FE_MO_GR_C: usize = 640; // 返回类型码（0 = 不是标量）          [64]
+const FE_MO_GR_T: usize = 704; // 返回类型是类型参数 → 1              [64]
+const FE_MO_GP_N: usize = 768; // 形参个数                            [64]
+const FE_MO_PK_O: usize = 832; // 形参名 off                          [64*8]
+const FE_MO_PK_L: usize = 1344; // 形参名 len                         [64*8]
+const FE_MO_PK_C: usize = 1856; // 形参类型码                         [64*8]
+const FE_MO_PK_T: usize = 2368; // 形参类型是 `T` → 1                 [64*8]
+const FE_MO_IN_G: usize = 2880; // 实例 → 泛型下标                    [128]
+const FE_MO_IN_C: usize = 3008; // 实例 → 类型实参码                  [128]
+const FE_MO_IN_O: usize = 3136; // 实例名在名字缓冲里的偏移           [128]
+const FE_MO_IN_L: usize = 3264; // 实例名长度                         [128]
+const FE_MO_ENV_N: usize = 3392; // 当前函数形参个数                  [1]
+const FE_MO_ENV_O: usize = 3393; // 形参名 off                        [8]
+const FE_MO_ENV_L: usize = 3401; // 形参名 len                        [8]
+const FE_MO_ENV_C: usize = 3409; // 形参类型码                        [8]
+const FE_MO_ENV_T: usize = 3417; // 形参类型是 `T` → 1                [8]
+const FE_MO_ENV_TP_O: usize = 3425; // 类型参数名 off                 [1]
+const FE_MO_ENV_TP_L: usize = 3426; // 类型参数名 len                 [1]
+const FE_MO_ENV_SUB: usize = 3427; // 类型实参码（0 = 不做替换）      [1]
+const FE_MO_ENV_BODY: usize = 3428; // 本函数体 `{` 的位置           [1]
+const FE_MO_NG: usize = 3429; // 泛型声明数                             [1]
+const FE_MO_NINST: usize = 3430; // 实例数                              [1]
+const FE_MO_TOT: usize = 3431; // 输出缓冲已写字节数                    [1]
+const FE_MO_BUF: usize = 3432; // 输出缓冲指针（以 usize 存一格）       [1]
+const FE_MO_NAME: usize = 3433; // 实例名缓冲指针                       [1]
+const FE_MO_NLEN: usize = 3434; // 实例名缓冲已用字节                  [1]
+const FE_MO_FAIL: usize = 3435; // 1 = 已打印过具名拒绝（后续短路）     [1]
+const FE_MO_SBUF: usize = 3436; // 发现阶段的临时输出缓冲指针           [1]
+const FE_MO_SLOTS: usize = 3437; // 表的总格数
+
+// ---------------------------------------------------------------------------
+// 类型码 ⇄ 类型名
+// ---------------------------------------------------------------------------
+
+/// 类型码 → 类型名（实例化时替换 `T` 用的文本，也是 mangled 名的后缀）。
+fn fe_mono_ty_text(k: usize) -> str {
+    if (k == FE_MONO_I32) {
+        return "i32";
+    }
+    if (k == FE_MONO_I64) {
+        return "i64";
+    }
+    if (k == FE_MONO_F64) {
+        return "f64";
+    }
+    if (k == FE_MONO_BOOL) {
+        return "bool";
+    }
+    if (k == FE_MONO_CHAR) {
+        return "char";
+    }
+    return "";
+}
+
+/// 类型名片段 → 类型码（整段必须**恰好**是五个标量名之一，否则 0 = 不认识）。
+fn fe_mono_ty_code(src: str, o: usize, l: usize) -> usize {
+    if (l == 0) {
+        return 0;
+    }
+    if (fe_ident_is(src, o, l, "i32")) {
+        return FE_MONO_I32;
+    }
+    if (fe_ident_is(src, o, l, "i64")) {
+        return FE_MONO_I64;
+    }
+    if (fe_ident_is(src, o, l, "f64")) {
+        return FE_MONO_F64;
+    }
+    if (fe_ident_is(src, o, l, "bool")) {
+        return FE_MONO_BOOL;
+    }
+    if (fe_ident_is(src, o, l, "char")) {
+        return FE_MONO_CHAR;
+    }
+    return 0;
+}
+
+/// 具名拒绝：`selfexpr: error[E0901]: 泛型单态化（阶段 1）：<源码片段><原因>`。
+/// **只打第一条**（`FE_MO_FAIL` 闩锁）：拒绝之后所有推断/发射函数立刻短路，不会连环报错。
+fn fe_mono_fail(src: str, t: *mut usize, off: usize, len: usize, why: str) -> void {
+    if (*(t + FE_MO_FAIL) != 0) {
+        return;
+    }
+    * (t + FE_MO_FAIL) = 1;
+    fe_diag("selfexpr", "error[E0901]: 泛型单态化（阶段 1）：", src, off, len, why);
+}
+
+// ---------------------------------------------------------------------------
+// 输出缓冲
+// ---------------------------------------------------------------------------
+
+/// 追加 `src[off..off+len)`；超预算 → 具名拒绝并返回 false。
+fn fe_mono_put(src: str, t: *mut usize, off: usize, len: usize) -> bool {
+    if (*(t + FE_MO_FAIL) != 0) {
+        return false;
+    }
+    let tot = *(t + FE_MO_TOT);
+    if (tot + len > FE_MAX_SRC) {
+        fe_mono_fail(src, t, off, 0,
+            "：单态化后的源码超出 --cc=self 的源码缓冲 FE_MAX_SRC（4 MiB）。这是本后端的定宽缓冲，不是语言限制：把泛型实例的调用点/函数拆到多个模块");
+        return false;
+    }
+    let buf: *mut u8 = (*(t + FE_MO_BUF)) as *mut u8;
+    var k: usize = 0;
+    while (k < len) {
+        *(buf + tot + k) = src[off + k];
+        k += 1;
+    }
+    * (t + FE_MO_TOT) = tot + len;
+    return true;
+}
+
+/// 追加一段独立文本（字面量 / 类型名）。
+fn fe_mono_put_text(src: str, t: *mut usize, txt: str) -> bool {
+    if (*(t + FE_MO_FAIL) != 0) {
+        return false;
+    }
+    let tot = *(t + FE_MO_TOT);
+    if (tot + @len(txt) > FE_MAX_SRC) {
+        fe_mono_fail(src, t, 0, 0,
+            "：单态化后的源码超出 --cc=self 的源码缓冲 FE_MAX_SRC（4 MiB）。这是本后端的定宽缓冲，不是语言限制");
+        return false;
+    }
+    let buf: *mut u8 = (*(t + FE_MO_BUF)) as *mut u8;
+    var k: usize = 0;
+    while (k < @len(txt)) {
+        *(buf + tot + k) = txt[k];
+        k += 1;
+    }
+    * (t + FE_MO_TOT) = tot + @len(txt);
+    return true;
+}
+
+/// 追加第 `k` 个实例的 mangled 名。
+fn fe_mono_put_name(src: str, t: *mut usize, k: usize) -> bool {
+    let nb: *mut u8 = (*(t + FE_MO_NAME)) as *mut u8;
+    let o = *(t + FE_MO_IN_O + k);
+    let l = *(t + FE_MO_IN_L + k);
+    return fe_mono_put_text(src, t, obs_rt.zrt_str_make(nb + o, l));
+}
+
+// ---------------------------------------------------------------------------
+// 小工具
+// ---------------------------------------------------------------------------
+
+/// 从 `p0` 起跳过空白与注释（不跨越行尾以外的任何东西），返回新位置。
+fn fe_mono_skip(src: str, p0: usize) -> usize {
+    var p = p0;
+    ce_skip_ws(src, &mut p);
+    return p;
+}
+
+/// `[p0, …)` 里第一个"非空白"字节的下标（往回找）；到 0 就 usize_max()。
+fn fe_mono_prev_nonspace(src: str, p0: usize) -> usize {
+    var p = p0;
+    while (p > 0 and fe_is_space_byte(src[p - 1])) {
+        p -= 1;
+    }
+    if (p == 0) {
+        return usize_max();
+    }
+    return p - 1;
+}
+
+/// 括号配对：`open` 指向开括号，返回**闭括号之后**的位置（不配对 → usize_max()）。
+/// 与 `fe_skip_pair` 等价，但把行内注释/字符串也算作噪声（`ce_skip_noise_at`）。
+fn fe_mono_pair(src: str, open: usize) -> usize {
+    if (open >= @len(src)) {
+        return usize_max();
+    }
+    let o = src[open];
+    var c: u8 = 41;
+    if (o == 91) {
+        c = 93;
+    }
+    if (o == 123) {
+        c = 125;
+    }
+    return fe_skip_pair(src, open, o, c);
+}
+
+/// 类型片段 / 表达式片段的结尾：从 `p0` 扫到**顶层**的 `,` 或 `)`（括号、方括号、
+/// 花括号、尖括号内的不再算），返回 trim 掉尾部空白后的结束位置。
+fn fe_mono_span_end(src: str, p0: usize) -> usize {
+    let n = @len(src);
+    var p = p0;
+    var dep: usize = 0;
+    while (p < n) {
+        let nz = ce_skip_noise_at(src, p);
+        if (nz != p) {
+            p = nz;
+            continue;
+        }
+        let ch = src[p];
+        if (ch == 40 or ch == 91 or ch == 123 or ch == 60) {
+            dep += 1;
+            p += 1;
+            continue;
+        }
+        if (ch == 41 or ch == 93 or ch == 125) {
+            if (dep == 0) {
+                break;
+            }
+            dep -= 1;
+            p += 1;
+            continue;
+        }
+        if (ch == 62 and dep > 0) {
+            dep -= 1;
+            p += 1;
+            continue;
+        }
+        if (dep == 0 and (ch == 44 or ch == 41)) {
+            break;
+        }
+        p += 1;
+    }
+    var e = p;
+    while (e > p0 and fe_is_space_byte(src[e - 1])) {
+        e -= 1;
+    }
+    return e;
+}
+
+/// **类型片段**的结尾：顶层 `,` / `)` / `=` / `;` / `{` 之前（类型后面可能紧跟
+/// 初始化式 `= …` 或声明结束 `;`，两者都不是类型的一部分）。
+fn fe_mono_type_end(src: str, p0: usize) -> usize {
+    let n = @len(src);
+    var p = p0;
+    var dep: usize = 0;
+    while (p < n) {
+        let nz = ce_skip_noise_at(src, p);
+        if (nz != p) {
+            p = nz;
+            continue;
+        }
+        let ch = src[p];
+        if (ch == 40 or ch == 91 or ch == 123 or ch == 60) {
+            if (ch == 123 and dep == 0) {
+                break;
+            }
+            dep += 1;
+            p += 1;
+            continue;
+        }
+        if (ch == 41 or ch == 93 or ch == 125) {
+            if (dep == 0) {
+                break;
+            }
+            dep -= 1;
+            p += 1;
+            continue;
+        }
+        if (ch == 62 and dep > 0) {
+            dep -= 1;
+            p += 1;
+            continue;
+        }
+        if (dep == 0 and (ch == 44 or ch == 61 or ch == 59)) {
+            break;
+        }
+        p += 1;
+    }
+    var e = p;
+    while (e > p0 and fe_is_space_byte(src[e - 1])) {
+        e -= 1;
+    }
+    return e;
+}
+
+/// 初始化器/表达式的结尾：顶层 `;` / `,` / `)` 之前。
+fn fe_mono_expr_end(src: str, p0: usize) -> usize {
+    let n = @len(src);
+    var p = p0;
+    var dep: usize = 0;
+    while (p < n) {
+        let nz = ce_skip_noise_at(src, p);
+        if (nz != p) {
+            p = nz;
+            continue;
+        }
+        let ch = src[p];
+        if (ch == 40 or ch == 91 or ch == 123) {
+            dep += 1;
+            p += 1;
+            continue;
+        }
+        if (ch == 41 or ch == 93 or ch == 125) {
+            if (dep == 0) {
+                break;
+            }
+            dep -= 1;
+            p += 1;
+            continue;
+        }
+        if (dep == 0 and (ch == 59 or ch == 44)) {
+            break;
+        }
+        p += 1;
+    }
+    var e = p;
+    while (e > p0 and fe_is_space_byte(src[e - 1])) {
+        e -= 1;
+    }
+    return e;
+}
+
+/// 类型参数名 == `src[o..o+l)`？
+fn fe_mono_is_tparam(src: str, t: *mut usize, g: usize, o: usize, l: usize) -> bool {
+    if (l == 0 or *(t + FE_MO_GT_L + g) == 0) {
+        return false;
+    }
+    if (l != *(t + FE_MO_GT_L + g)) {
+        return false;
+    }
+    return str_eq_at(src, o, *(t + FE_MO_GT_O + g), l);
+}
+
+/// 环境（当前实例）的类型参数名 == `src[o..o+l)`？
+fn fe_mono_is_env_tparam(src: str, t: *mut usize, o: usize, l: usize) -> bool {
+    if (l == 0 or *(t + FE_MO_ENV_TP_L) == 0) {
+        return false;
+    }
+    if (l != *(t + FE_MO_ENV_TP_L)) {
+        return false;
+    }
+    return str_eq_at(src, o, *(t + FE_MO_ENV_TP_O), l);
+}
+
+/// 泛型函数名 → 泛型下标（不是泛型名 → usize_max()）。
+fn fe_mono_gen_by_name(src: str, t: *mut usize, o: usize, l: usize) -> usize {
+    let ng = *(t + FE_MO_NG);
+    var g: usize = 0;
+    while (g < ng) {
+        if (*(t + FE_MO_GN_L + g) == l and str_eq_at(src, *(t + FE_MO_GN_O + g), o, l)) {
+            return g;
+        }
+        g += 1;
+    }
+    return usize_max();
+}
+
+/// 名字缓冲里的 `[o, o+l)` 是否**已经作为标识符**出现在源码里（mangled 名查重用）。
+fn fe_mono_ident_used(src: str, nb: *mut u8, o: usize, l: usize) -> bool {
+    let n = @len(src);
+    var p: usize = 0;
+    while (p < n) {
+        let nz = ce_skip_noise_at(src, p);
+        if (nz != p) {
+            p = nz;
+            continue;
+        }
+        if (sc_tk_start(src, p)) {
+            let e = sx_scan_ident(src, p);
+            if (e - p == l) {
+                var k: usize = 0;
+                var same = true;
+                while (k < l) {
+                    if (src[p + k] != *(nb + o + k)) {
+                        same = false;
+                        break;
+                    }
+                    k += 1;
+                }
+                if (same) {
+                    return true;
+                }
+            }
+            p = e;
+            continue;
+        }
+        p += 1;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// 数字 / 字面量的类型
+// ---------------------------------------------------------------------------
+
+/// 数字字面量的类型码（0 = 不是纯数字 / 装不下 / 说不清）。
+///
+/// `ladder = true`：**无标注局部量的初值**位置 —— 走参考实现的推断阶梯
+/// （`tests/cases/int_infer_ladder.z`：装得进 i32 → i32，否则 i64）。
+/// `ladder = false`：**实参**位置 —— 参考实现默认取 i32（装不下就报 E0202），
+/// 所以这里也只会给 i32；装不下 i32 的实参字面量说明程序在参考前端就被拒了，
+/// 这里**照样具名拒绝**，绝不当成 i64 去实例化（那会是静默错值）。
+/// 浮点一律 f64（参考实现同）。
+fn fe_mono_num_code(src: str, ao: usize, ae: usize, ladder: bool) -> usize {
+    var p = ao;
+    var neg = false;
+    if (p < ae and (src[p] == 45 or src[p] == 43)) {
+        neg = src[p] == 45;
+        p += 1;
+    }
+    let d0 = p;
+    var isf = false;
+    var ndig: usize = 0;
+    while (p < ae) {
+        let ch = src[p];
+        if (ch >= 48 and ch <= 57) {
+            ndig += 1;
+            p += 1;
+            continue;
+        }
+        if (ch == 46 or ch == 101 or ch == 69) {
+            isf = true;
+            p += 1;
+            continue;
+        }
+        return 0;
+    }
+    if (ndig == 0 or p != ae) {
+        return 0;
+    }
+    if (isf) {
+        return FE_MONO_F64;
+    }
+    var q = d0;
+    while (q < ae and src[q] == 48) {
+        q += 1; // 前导 0 不算位
+    }
+    var v: u64 = 0;
+    while (q < ae) {
+        if (v > 922337203685477580) {
+            return 0; // 超出 i64 的绝对值范围：阶段 1 不猜 u64
+        }
+        v = (v * 10) + ((src[q] - 48) as u64);
+        q += 1;
+    }
+    var lim: u64 = 2147483647;
+    if (neg) {
+        lim = 2147483648;
+    }
+    if (v <= lim) {
+        return FE_MONO_I32;
+    }
+    if (not ladder) {
+        return 0; // 实参位置的整数字面量装不进 i32：参考前端会先报 E0202
+    }
+    var lim64: u64 = 9223372036854775807;
+    if (neg) {
+        lim64 = 9223372036854775808;
+    }
+    if (v <= lim64) {
+        return FE_MONO_I64;
+    }
+    return 0;
+}
+
+/// 纯字面量（数字按**推断阶梯** / 布尔 / 字符）的类型码；不是纯字面量 → 0。
+fn fe_mono_lit_code(src: str, ao: usize, ae: usize) -> usize {
+    if (ae <= ao) {
+        return 0;
+    }
+    if (ae - ao == 4 and fe_ident_is(src, ao, 4, "true")) {
+        return FE_MONO_BOOL;
+    }
+    if (ae - ao == 5 and fe_ident_is(src, ao, 5, "false")) {
+        return FE_MONO_BOOL;
+    }
+    if (src[ao] == 39 and src[ae - 1] == 39 and ae - ao >= 3) {
+        return FE_MONO_CHAR;
+    }
+    return fe_mono_num_code(src, ao, ae, true);
+}
+
+// ---------------------------------------------------------------------------
+// 类型实参推断
+//
+// 阶段 1 只认这几种实参形态（其余**具名拒绝**，绝不猜 —— 猜错就是静默错值）：
+//   ① 整/浮点/布尔/字符字面量（整数按参考实现的阶梯）；
+//   ② 带**类型标注**的变量（形参 / 本函数里此前的 `let`/`var` / 顶层 `const`），
+//      以及 `let x = <字面量>` 这种"类型由初值决定"的无标注局部量；
+//   ③ `expr as T`（整段没有别的顶层运算符）；
+//   ④ 调用：泛型被调方递归推断、普通被调方看声明的返回类型；
+//   ⑤ 括号整体（递归）。
+// ---------------------------------------------------------------------------
+
+/// `[ao, ae)` 里**顶层**最后一个 `as` 的位置；同时把"还有别的顶层运算/标点"置进 `*bad`。
+fn fe_mono_top_as(src: str, ao: usize, ae: usize, bad: *mut bool) -> usize {
+    var p = ao;
+    var dep: usize = 0;
+    var aspos = usize_max();
+    while (p < ae) {
+        let nz = ce_skip_noise_at(src, p);
+        if (nz != p) {
+            p = nz;
+            continue;
+        }
+        let ch = src[p];
+        if (ch == 40 or ch == 91 or ch == 123) {
+            dep += 1;
+            p += 1;
+            continue;
+        }
+        if (ch == 41 or ch == 93 or ch == 125) {
+            dep -= 1;
+            p += 1;
+            continue;
+        }
+        if (dep != 0) {
+            p += 1;
+            continue;
+        }
+        if (fe_is_space_byte(ch)) {
+            p += 1;
+            continue;
+        }
+        if (sc_tk_start(src, p)) {
+            let e = sx_scan_ident(src, p);
+            if (fe_ident_is(src, p, e - p, "as")) {
+                aspos = p;
+            }
+            p = e;
+            continue;
+        }
+        // 数字字面量是**原子**（`7 as i64` 里的 `7` 不是"别的运算"）
+        if (ch >= 48 and ch <= 57) {
+            p += 1;
+            continue;
+        }
+        if (ch == 46) {
+            // `1.5` 里的小数点跟着数字 → 原子的一部分；`x.f` 里的 `.` 才是字段访问
+            let pv = fe_mono_prev_nonspace(src, p);
+            if (pv != usize_max() and src[pv] >= 48 and src[pv] <= 57) {
+                p += 1;
+                continue;
+            }
+            * bad = true;
+            p += 1;
+            continue;
+        }
+        // 顶层其它标点（`+` / `-` / `*` / `?` / `!` …）：类型就不是"最后一个 as 的类型"
+        * bad = true;
+        p += 1;
+    }
+    return aspos;
+}
+
+/// 顶层 `const NAME: T` 的类型码（同名多处不同型 → 0）。
+fn fe_mono_const_code(src: str, o: usize, l: usize) -> usize {
+    let n = @len(src);
+    var p: usize = 0;
+    var code: usize = 0;
+    while (p < n) {
+        let nz = ce_skip_noise_at(src, p);
+        if (nz != p) {
+            p = nz;
+            continue;
+        }
+        if (kw_at(src, p, "const")) {
+            var q = fe_mono_skip(src, p + 5);
+            if (sc_tk_start(src, q)) {
+                let qo = q;
+                let qa = sx_scan_ident(src, q);
+                q = fe_mono_skip(src, qa);
+                if (qa - qo == l and str_eq_at(src, qo, o, l) and q < n and src[q] == 58) {
+                    let to0 = fe_mono_skip(src, q + 1);
+                    let to1 = fe_mono_type_end(src, to0);
+                    let c = fe_mono_ty_code(src, to0, to1 - to0);
+                    if (c == 0) {
+                        return 0;
+                    }
+                    if (code != 0 and code != c) {
+                        return 0;
+                    }
+                    code = c;
+                }
+            }
+            p += 5;
+            continue;
+        }
+        p += 1;
+    }
+    return code;
+}
+
+/// 实参表达式的类型码（0 = 推不出来 ⇒ 调用方具名拒绝）。
+fn fe_mono_arg_code(src: str, t: *mut usize, at: usize, ao0: usize, ae0: usize, depth: usize) -> usize {
+    if (*(t + FE_MO_FAIL) != 0 or depth > FE_MONO_DEPTHMAX) {
+        return 0;
+    }
+    var ao = ao0;
+    var ae = ae0;
+    // 两端 trim（前导注释也算噪声）
+    var moved = true;
+    while (moved) {
+        moved = false;
+        while (ao < ae and fe_is_space_byte(src[ao])) {
+            ao += 1;
+            moved = true;
+        }
+        if (ao < ae) {
+            let nz = ce_skip_noise_at(src, ao);
+            if (nz > ao and nz <= ae) {
+                ao = nz;
+                moved = true;
+            }
+        }
+    }
+    while (ae > ao and fe_is_space_byte(src[ae - 1])) {
+        ae -= 1;
+    }
+    if (ae <= ao) {
+        return 0;
+    }
+    // ① 括号整体
+    if (src[ao] == 40) {
+        let c = fe_mono_pair(src, ao);
+        if (c == ae) {
+            return fe_mono_arg_code(src, t, at, ao + 1, ae - 1, depth + 1);
+        }
+    }
+    // ② 顶层 `as` 转换（整段只有一个值 + 一个 as）
+    var bad = false;
+    let aspos = fe_mono_top_as(src, ao, ae, &mut bad);
+    if (aspos != usize_max() and not bad) {
+        let to0 = fe_mono_skip(src, aspos + 2);
+        var toe = to0;
+        if (sc_tk_start(src, to0)) {
+            toe = sx_scan_ident(src, to0);
+        }
+        if (toe == ae and toe > to0) {
+            let c = fe_mono_ty_code(src, to0, toe - to0);
+            if (c != 0) {
+                return c;
+            }
+        }
+        return 0;
+    }
+    // ③ 布尔 / 字符 / 数字字面量（必须在"标识符"之前：`true` 也是标识符字符集）
+    if (ae - ao == 4 and fe_ident_is(src, ao, 4, "true")) {
+        return FE_MONO_BOOL;
+    }
+    if (ae - ao == 5 and fe_ident_is(src, ao, 5, "false")) {
+        return FE_MONO_BOOL;
+    }
+    if (src[ao] == 39 and src[ae - 1] == 39 and ae - ao >= 3) {
+        return FE_MONO_CHAR;
+    }
+    if (not sc_tk_start(src, ao)) {
+        return fe_mono_num_code(src, ao, ae, false);
+    }
+    // ④ 整个是一个标识符
+    if (sc_tk_start(src, ao)) {
+        let na = sx_scan_ident(src, ao);
+        if (na == ae) {
+            return fe_mono_name_code(src, t, at, ao, ae - ao, depth);
+        }
+        var q = fe_mono_skip(src, na);
+        if (q < ae and src[q] == 40) {
+            // ④ 调用 `callee(…)`
+            let c = fe_mono_pair(src, q);
+            if (c == ae) {
+                return fe_mono_callee_code(src, t, at, ao, na - ao, q, depth + 1);
+            }
+            return 0;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+/// 变量名 → 类型码：形参 → 本函数里此前的局部声明 → 顶层 `const`。
+/// 同名出现**两种不同**类型 ⇒ 0（歧义就拒绝，绝不猜）。
+fn fe_mono_name_code(src: str, t: *mut usize, at: usize, o: usize, l: usize, depth: usize) -> usize {
+    let en = *(t + FE_MO_ENV_N);
+    var i: usize = 0;
+    while (i < en) {
+        if (*(t + FE_MO_ENV_L + i) == l and str_eq_at(src, *(t + FE_MO_ENV_O + i), o, l)) {
+            if (*(t + FE_MO_ENV_T + i) != 0) {
+                return *(t + FE_MO_ENV_SUB);
+            }
+            return *(t + FE_MO_ENV_C + i);
+        }
+        i += 1;
+    }
+    let body = *(t + FE_MO_ENV_BODY);
+    if (body != usize_max() and body + 1 < at) {
+        var code: usize = 0;
+        var seen: usize = 0;
+        var p = body + 1;
+        while (p < at) {
+            let nz = ce_skip_noise_at(src, p);
+            if (nz != p) {
+                p = nz;
+                continue;
+            }
+            if (not sc_tk_start(src, p)) {
+                p += 1;
+                continue;
+            }
+            let e = sx_scan_ident(src, p);
+            let isdecl = fe_ident_is(src, p, e - p, "let") or fe_ident_is(src, p, e - p, "var");
+            p = e;
+            if (not isdecl) {
+                continue;
+            }
+            var q = fe_mono_skip(src, p);
+            if (not sc_tk_start(src, q)) {
+                continue;
+            }
+            let qo = q;
+            let qa = sx_scan_ident(src, q);
+            q = fe_mono_skip(src, qa);
+            if (qa - qo != l or not str_eq_at(src, qo, o, l)) {
+                p = qa;
+                continue;
+            }
+            var c: usize = 0;
+            if (q < @len(src) and src[q] == 58) {
+                let to0 = fe_mono_skip(src, q + 1);
+                let to1 = fe_mono_type_end(src, to0);
+                if (fe_mono_is_env_tparam(src, t, to0, to1 - to0)) {
+                    c = *(t + FE_MO_ENV_SUB);
+                } else {
+                    c = fe_mono_ty_code(src, to0, to1 - to0);
+                }
+                q = to1;
+            } else if (q < @len(src) and src[q] == 61) {
+                let v0 = fe_mono_skip(src, q + 1);
+                let ve = fe_mono_expr_end(src, v0);
+                c = fe_mono_lit_code(src, v0, ve);
+                if (c == 0) {
+                    c = fe_mono_arg_code(src, t, at, v0, ve, depth + 1);
+                }
+                q = ve;
+            }
+            if (c == 0 or (seen != 0 and code != c)) {
+                return 0;
+            }
+            code = c;
+            seen = 1;
+            p = q;
+        }
+        if (seen != 0) {
+            return code;
+        }
+    }
+    return fe_mono_const_code(src, o, l);
+}
+
+/// 被调方（普通函数）的返回类型码：`fn NAME(…) -> T`（没有 → 0）。
+fn fe_mono_fn_ret_code(src: str, o: usize, l: usize) -> usize {
+    let fdef = fe_find_fn_def(src, o, l);
+    if (fdef == usize_max()) {
+        return 0;
+    }
+    var p = fe_mono_skip(src, fdef + l);
+    if (p >= @len(src) or src[p] != 40) {
+        return 0;
+    }
+    let pe = fe_mono_pair(src, p);
+    if (pe == usize_max()) {
+        return 0;
+    }
+    p = fe_mono_skip(src, pe);
+    if (not (p + 1 < @len(src) and src[p] == 45 and src[p + 1] == 62)) {
+        return 0;
+    }
+    let to0 = fe_mono_skip(src, p + 2);
+    if (not sc_tk_start(src, to0)) {
+        return 0;
+    }
+    let toe = sx_scan_ident(src, to0);
+    return fe_mono_ty_code(src, to0, toe - to0);
+}
+
+/// 调用表达式的**结果**类型码。
+fn fe_mono_callee_code(src: str, t: *mut usize, at: usize, o: usize, l: usize, open: usize,
+    depth: usize) -> usize {
+    let g = fe_mono_gen_by_name(src, t, o, l);
+    if (g != usize_max()) {
+        let inst = fe_mono_call_inst(src, t, at, g, open, depth + 1);
+        if (inst == usize_max()) {
+            return 0;
+        }
+        if (*(t + FE_MO_GR_T + g) != 0) {
+            return *(t + FE_MO_IN_C + inst);
+        }
+        return *(t + FE_MO_GR_C + g);
+    }
+    return fe_mono_fn_ret_code(src, o, l);
+}
+
+// ---------------------------------------------------------------------------
+// 实例表
+// ---------------------------------------------------------------------------
+
+/// 给第 `k` 个实例起名：`zmono_<函数名>_<类型名>`，撞上源码里已有的标识符就追加 `_2`…
+/// 返回名字长度（0 = 失败，已具名拒绝）。
+fn fe_mono_mkname(src: str, t: *mut usize, k: usize, g: usize, code: usize) -> usize {
+    let cap = FE_MONO_INSTS * FE_MONO_MNAME;
+    let nb: *mut u8 = (*(t + FE_MO_NAME)) as *mut u8;
+    var off = *(t + FE_MO_NLEN);
+    if (off + FE_MONO_MNAME > cap) {
+        fe_mono_fail(src, t, *(t + FE_MO_GN_O + g), *(t + FE_MO_GN_L + g),
+            "：实例名缓冲用尽（FE_MONO_INSTS × FE_MONO_MNAME）—— 这是本后端的定宽缓冲，不是语言限制");
+        return 0;
+    }
+    let base = off;
+    let txt = fe_mono_ty_text(code);
+    off = fe_pb_push(nb, off, "zmono_", 0, 6);
+    off = fe_pb_push(nb, off, src, *(t + FE_MO_GN_O + g), *(t + FE_MO_GN_L + g));
+    off = fe_pb_push(nb, off, "_", 0, 1);
+    off = fe_pb_push(nb, off, txt, 0, @len(txt));
+    var suffix: usize = 2;
+    while (fe_mono_ident_used(src, nb, base, off - base)) {
+        if (suffix > 9 or off + 2 > cap) {
+            fe_mono_fail(src, t, *(t + FE_MO_GN_O + g), *(t + FE_MO_GN_L + g),
+                "：实例名与源码里已有的标识符撞名，且追加后缀也无法区分（阶段 1 只试 _2…_9）");
+            return 0;
+        }
+        * (nb + off) = 95; // '_'
+        off += 1;
+        * (nb + off) = (48 + (suffix as u8)) as u8;
+        off += 1;
+        suffix += 1;
+    }
+    * (t + FE_MO_IN_O + k) = base;
+    * (t + FE_MO_NLEN) = off;
+    return off - base;
+}
+
+/// 让（泛型 `g`, 类型实参 `code`）这个实例存在（**去重**：同键复用，绝不重克隆）。
+/// 返回实例下标；预算超限 → 具名拒绝 + usize_max()。
+fn fe_mono_ensure(src: str, t: *mut usize, g: usize, code: usize) -> usize {
+    if (*(t + FE_MO_FAIL) != 0) {
+        return usize_max();
+    }
+    let ni = *(t + FE_MO_NINST);
+    var j: usize = 0;
+    while (j < ni) {
+        if (*(t + FE_MO_IN_G + j) == g and *(t + FE_MO_IN_C + j) == code) {
+            return j;
+        }
+        j += 1;
+    }
+    if (ni >= FE_MONO_INSTS) {
+        fe_mono_fail(src, t, *(t + FE_MO_GN_O + g), *(t + FE_MO_GN_L + g),
+            "：单态化实例数超出阶段 1 的预算 FE_MONO_INSTS（=128 个实例/次编译）—— 这是本后端的定宽表，不是语言限制");
+        return usize_max();
+    }
+    let nl = fe_mono_mkname(src, t, ni, g, code);
+    if (nl == 0) {
+        return usize_max();
+    }
+    * (t + FE_MO_IN_G + ni) = g;
+    * (t + FE_MO_IN_C + ni) = code;
+    * (t + FE_MO_IN_L + ni) = nl;
+    * (t + FE_MO_NINST) = ni + 1;
+    return ni;
+}
+
+/// 推断调用点 `open`（指向 `(`）的类型实参，必要时创建实例；返回实例下标。
+fn fe_mono_call_inst(src: str, t: *mut usize, at: usize, g: usize, open: usize, depth: usize) -> usize {
+    if (*(t + FE_MO_FAIL) != 0 or open >= @len(src)) {
+        return usize_max();
+    }
+    let gno = *(t + FE_MO_GN_O + g);
+    let gnl = *(t + FE_MO_GN_L + g);
+    if (depth > FE_MONO_DEPTHMAX) {
+        fe_mono_fail(src, t, gno, gnl,
+            "：单态化推断深度超出阶段 1 的预算（FE_MONO_DEPTHMAX = 32 层嵌套调用）—— 把嵌套调用拆成几条语句");
+        return usize_max();
+    }
+    let np = *(t + FE_MO_GP_N + g);
+    var code: usize = 0;
+    var q = open + 1;
+    var k: usize = 0;
+    while (true) {
+        q = fe_mono_skip(src, q);
+        if (q >= @len(src)) {
+            fe_mono_fail(src, t, open, 1, "：调用点的实参表没有闭合");
+            return usize_max();
+        }
+        if (src[q] == 41) {
+            break;
+        }
+        if (k >= np) {
+            fe_mono_fail(src, t, q, 1, "：实参个数多于泛型函数的形参个数");
+            return usize_max();
+        }
+        let ao = q;
+        let ae = fe_mono_span_end(src, q);
+        if (ae <= ao) {
+            fe_mono_fail(src, t, q, 1, "：实参形态（空实参 / 缺少逗号）");
+            return usize_max();
+        }
+        if (*(t + FE_MO_PK_T + g * FE_MONO_PARS + k) != 0) {
+            let c = fe_mono_arg_code(src, t, at, ao, ae, depth + 1);
+            if (c == 0) {
+                fe_mono_fail(src, t, ao, ae - ao,
+                    "：无法从实参推出类型参数 —— 阶段 1 只认整/浮点/布尔/字符字面量、带类型标注的变量、`x as T` 转换、以及返回类型已知的调用。请写成显式形式（例如 `identity(x as i64)`）；显式类型实参 turbofish `identity<i64>(x)` 属于泛型阶段 2");
+                return usize_max();
+            }
+            if (code == 0) {
+                code = c;
+            } else if (code != c) {
+                fe_mono_fail(src, t, ao, ae - ao,
+                    "：同一个泛型函数的多个类型参数位置推出了**不同**的标量类型；阶段 1 不做隐式提升（参考实现同样拒绝）");
+                return usize_max();
+            }
+        }
+        k += 1;
+        q = fe_mono_skip(src, ae);
+        if (q < @len(src) and src[q] == 44) {
+            q += 1;
+            continue;
+        }
+        if (q < @len(src) and src[q] == 41) {
+            break;
+        }
+        fe_mono_fail(src, t, q, 1, "：实参表的形态（阶段 1 只认 `a, b, c` 这种平铺实参）");
+        return usize_max();
+    }
+    if (k != np) {
+        fe_mono_fail(src, t, gno, gnl, "：实参个数与泛型函数的形参个数不一致");
+        return usize_max();
+    }
+    if (code == 0) {
+        fe_mono_fail(src, t, gno, gnl,
+            "：这个泛型函数的形参里没有类型参数的位置，推不出类型实参（参考实现报 E0502）；显式类型实参 turbofish 属于泛型阶段 2");
+        return usize_max();
+    }
+    return fe_mono_ensure(src, t, g, code);
+}
+
+// ---------------------------------------------------------------------------
+// 声明预扫描
+// ---------------------------------------------------------------------------
+
+/// 源码里**有没有**真正的泛型声明（`fn n<` / `struct N<` / `enum N<` / `impl<`）。
+/// 没有 ⇒ 单态化器原样返回源码（零改动、零成本）。
+fn fe_mono_looks_generic(src: str) -> bool {
+    let n = @len(src);
+    var pos: usize = 0;
+    while (pos < n) {
+        let nz = ce_skip_noise_at(src, pos);
+        if (nz != pos) {
+            pos = nz;
+            continue;
+        }
+        if (sc_tk_start(src, pos)) {
+            let e = sx_scan_ident(src, pos);
+            let l = e - pos;
+            if (fe_ident_is(src, pos, l, "fn") or fe_ident_is(src, pos, l, "struct") or
+                fe_ident_is(src, pos, l, "enum")) {
+                let q = fe_mono_skip(src, e);
+                if (sc_tk_start(src, q)) {
+                    let qa = sx_scan_ident(src, q);
+                    let r = fe_mono_skip(src, qa);
+                    if (r < n and src[r] == 60) {
+                        return true;
+                    }
+                }
+            }
+            if (fe_ident_is(src, pos, l, "impl")) {
+                let q2 = fe_mono_skip(src, e);
+                if (q2 < n and src[q2] == 60) {
+                    return true;
+                }
+            }
+            pos = e;
+            continue;
+        }
+        pos += 1;
+    }
+    return false;
+}
+
+/// 解析 `<T>`：只接受**单个**类型参数、**不带**约束。`open` 指向 `<`。
+/// 返回 `>` 之后的位置（失败 → 具名拒绝 + usize_max()）。
+fn fe_mono_tparams(src: str, t: *mut usize, g: usize, open: usize) -> usize {
+    let n = @len(src);
+    var p = fe_mono_skip(src, open + 1);
+    if (not sc_tk_start(src, p)) {
+        fe_mono_fail(src, t, open, 1, "：类型参数表为空或形态不认识（阶段 1 只支持 `fn name<T>`）");
+        return usize_max();
+    }
+    let to = p;
+    let ta = sx_scan_ident(src, p);
+    p = fe_mono_skip(src, ta);
+    if (p < n and src[p] == 58) {
+        fe_mono_fail(src, t, to, ta - to, "：类型参数**约束**（`T: Ordered`）属于泛型阶段 3；阶段 1 只做无约束的标量类型参数");
+        return usize_max();
+    }
+    if (p < n and src[p] == 44) {
+        fe_mono_fail(src, t, to, ta - to,
+            "：多个类型参数（`fn name<A, B>`）或 comptime 形参（值参数 `comptime N: usize`）属于泛型阶段 2/3；阶段 1 只支持单个类型参数 `fn name<T>`");
+        return usize_max();
+    }
+    if (p >= n or src[p] != 62) {
+        fe_mono_fail(src, t, ta, 1, "：类型参数表没有闭合（期望 `>`）");
+        return usize_max();
+    }
+    * (t + FE_MO_GT_O + g) = to;
+    * (t + FE_MO_GT_L + g) = ta - to;
+    return p + 1;
+}
+
+/// 解析泛型声明的形参表（`open` 指向 `(`），登记形参名 / 类型码 / 是否类型参数。
+/// 阶段 1 只接受 `形参: T` 或 `形参: i32/i64/f64/bool/char`。返回 `)` 之后的位置。
+fn fe_mono_params(src: str, t: *mut usize, g: usize, open: usize) -> usize {
+    let n = @len(src);
+    var p = open + 1;
+    var k: usize = 0;
+    while (true) {
+        p = fe_mono_skip(src, p);
+        if (p >= n) {
+            fe_mono_fail(src, t, open, 1, "：泛型函数的形参表没有闭合");
+            return usize_max();
+        }
+        if (src[p] == 41) {
+            *(t + FE_MO_GP_N + g) = k;
+            return p + 1;
+        }
+        if (src[p] == 44) {
+            p += 1;
+            continue;
+        }
+        if (fe_kw_word(src, p, "mut")) {
+            p = fe_mono_skip(src, p + 3);
+        }
+        if (not sc_tk_start(src, p)) {
+            fe_mono_fail(src, t, p, 1, "：形参名形态（阶段 1 只认 `name: T` / `name: 标量`）");
+            return usize_max();
+        }
+        let no = p;
+        let na = sx_scan_ident(src, p);
+        p = fe_mono_skip(src, na);
+        if (p >= n or src[p] != 58) {
+            fe_mono_fail(src, t, no, na - no, "：泛型形参缺少类型标注（必须写成 `x: T`；参考实现不接受无标注形参）");
+            return usize_max();
+        }
+        let to0 = fe_mono_skip(src, p + 1);
+        let to1 = fe_mono_type_end(src, to0);
+        var isT = false;
+        var code: usize = 0;
+        if (to1 > to0) {
+            if (fe_mono_is_tparam(src, t, g, to0, to1 - to0)) {
+                isT = true;
+            } else {
+                code = fe_mono_ty_code(src, to0, to1 - to0);
+            }
+        }
+        if (not isT and code == 0) {
+            fe_mono_fail(src, t, to0, to1 - to0,
+                "：泛型阶段 1 的形参类型只能是类型参数 `T` 或标量 `i32`/`i64`/`f64`/`bool`/`char`。`[]T` / `&T` / `?T` / `!T` / `Box<T>`（聚合体、引用、可空、错误联合的单态化）属于泛型阶段 2/3");
+            return usize_max();
+        }
+        if (k >= FE_MONO_PARS) {
+            fe_mono_fail(src, t, no, na - no, "：泛型函数的形参个数超出阶段 1 的预算（FE_MONO_PARS = 8）");
+            return usize_max();
+        }
+        * (t + FE_MO_PK_O + g * FE_MONO_PARS + k) = no;
+        * (t + FE_MO_PK_L + g * FE_MONO_PARS + k) = na - no;
+        * (t + FE_MO_PK_C + g * FE_MONO_PARS + k) = code;
+        * (t + FE_MO_PK_T + g * FE_MONO_PARS + k) = if (isT) {
+            1
+        } else {
+            0
+        };
+        k += 1;
+        p = to1;
+    }
+    return usize_max(); // 不可达：上面的 `while (true)` 只在 `)` 处 return
+}
+
+/// 顶层预扫描：登记所有 `fn name<T>(…) -> T { … }`。阶段 1 做不了的形态**具名拒绝**。
+fn fe_mono_scan_gens(src: str, t: *mut usize) -> void {
+    let n = @len(src);
+    var pos: usize = 0;
+    var pending_pub = usize_max();
+    while (pos < n and *(t + FE_MO_FAIL) == 0) {
+        let nz = ce_skip_noise_at(src, pos);
+        if (nz != pos) {
+            pos = nz;
+            continue;
+        }
+        if (not sc_tk_start(src, pos)) {
+            if (not fe_is_space_byte(src[pos])) {
+                pending_pub = usize_max();
+            }
+            pos += 1;
+            continue;
+        }
+        let no = pos;
+        let na = sx_scan_ident(src, pos);
+        let nl = na - no;
+        if (fe_ident_is(src, no, nl, "pub")) {
+            pending_pub = no;
+            pos = na;
+            continue;
+        }
+        if (fe_ident_is(src, no, nl, "struct") or fe_ident_is(src, no, nl, "enum")) {
+            let q = fe_mono_skip(src, na);
+            if (sc_tk_start(src, q)) {
+                let qa = sx_scan_ident(src, q);
+                let r = fe_mono_skip(src, qa);
+                if (r < n and src[r] == 60) {
+                    fe_mono_fail(src, t, no, nl,
+                        "：泛型 struct / enum（`struct Box<T>` / `enum Maybe<T>` / `struct Buf<T, comptime N: usize>`）需要聚合体单态化，属于泛型阶段 3；comptime 形参（值参数 `comptime N: usize`）与 `[N]T` 一起属于同一阶段；阶段 1 只做**函数**的标量类型参数");
+                    return;
+                }
+            }
+            pos = na;
+            pending_pub = usize_max();
+            continue;
+        }
+        if (fe_ident_is(src, no, nl, "impl")) {
+            let q2 = fe_mono_skip(src, na);
+            if (q2 < n and src[q2] == 60) {
+                fe_mono_fail(src, t, no, nl, "：泛型 impl 块（`impl<T>`）属于泛型阶段 3");
+                return;
+            }
+            pos = na;
+            pending_pub = usize_max();
+            continue;
+        }
+        if (fe_ident_is(src, no, nl, "fn")) {
+            let q = fe_mono_skip(src, na);
+            if (q < n and src[q] != 40 and sc_tk_start(src, q)) {
+                let fo = q;
+                let fa = sx_scan_ident(src, q);
+                let r = fe_mono_skip(src, fa);
+                if (r < n and src[r] == 60) {
+                    // 泛型声明：`fn name<T>`
+                    if (fe_in_struct_body(src, no)) {
+                        fe_mono_fail(src, t, no, 0,
+                            "：泛型**方法**（struct 体里的 `fn name<T>`）属于泛型阶段 2；阶段 1 只做顶层自由函数的标量类型参数");
+                        return;
+                    }
+                    let g = *(t + FE_MO_NG);
+                    if (g >= FE_MONO_GENS) {
+                        fe_mono_fail(src, t, no, nl, "：泛型声明数超出阶段 1 的预算（FE_MONO_GENS = 64）");
+                        return;
+                    }
+                    if (fe_mono_gen_by_name(src, t, fo, fa - fo) != usize_max()) {
+                        fe_mono_fail(src, t, fo, fa - fo,
+                            "：同一个源码里有两个同名的泛型函数；实例名会撞（参考实现也不允许重复定义）");
+                        return;
+                    }
+                    * (t + FE_MO_GS_O + g) = if (pending_pub != usize_max()) {
+                        pending_pub
+                    } else {
+                        no
+                    };
+                    * (t + FE_MO_GF_O + g) = no;
+                    * (t + FE_MO_GN_O + g) = fo;
+                    * (t + FE_MO_GN_L + g) = fa - fo;
+                    var p = fe_mono_tparams(src, t, g, r);
+                    if (p == usize_max()) {
+                        return;
+                    }
+                    p = fe_mono_skip(src, p);
+                    if (p >= n or src[p] != 40) {
+                        fe_mono_fail(src, t, p, 1, "：泛型函数的形参表缺失");
+                        return;
+                    }
+                    * (t + FE_MO_GP_OP + g) = p;
+                    let pe = fe_mono_params(src, t, g, p);
+                    if (pe == usize_max()) {
+                        return;
+                    }
+                    var rp = fe_mono_skip(src, pe);
+                    if (rp + 1 < n and src[rp] == 45 and src[rp + 1] == 62) {
+                        let to0 = fe_mono_skip(src, rp + 2);
+                        if (not sc_tk_start(src, to0)) {
+                            fe_mono_fail(src, t, to0, 1,
+                                "：返回类型形态 —— 阶段 1 只认 `-> T` 或标量 `i32`/`i64`/`f64`/`bool`/`char`；`?T`（可空）、`!T`（错误联合）、`[]T`、`Box<T>` 属于泛型阶段 2/3");
+                            return;
+                        }
+                        let toe = sx_scan_ident(src, to0);
+                        if (fe_mono_is_tparam(src, t, g, to0, toe - to0)) {
+                            *(t + FE_MO_GR_T + g) = 1;
+                        } else {
+                            let rc = fe_mono_ty_code(src, to0, toe - to0);
+                            if (rc == 0) {
+                                fe_mono_fail(src, t, to0, toe - to0,
+                                    "：泛型阶段 1 的返回类型只能是类型参数 `T` 或标量 `i32`/`i64`/`f64`/`bool`/`char`；`[]T` / `?T` / `!T` / `Box<T>` 属于泛型阶段 2/3");
+                                return;
+                            }
+                            * (t + FE_MO_GR_C + g) = rc;
+                        }
+                        rp = fe_mono_skip(src, toe);
+                    }
+                    if (rp >= n or src[rp] != 123) {
+                        fe_mono_fail(src, t, rp, 1, "：泛型函数体缺失（阶段 1 只做有函数体的泛型函数）");
+                        return;
+                    }
+                    let be = fe_skip_pair(src, rp, 123, 125);
+                    if (be == usize_max()) {
+                        fe_mono_fail(src, t, rp, 1, "：泛型函数体的花括号不配对（参考实现会先报 E0102/E0104）");
+                        return;
+                    }
+                    * (t + FE_MO_GH_E + g) = rp;
+                    * (t + FE_MO_GB_E + g) = be;
+                    * (t + FE_MO_GS_L + g) = be;
+                    * (t + FE_MO_NG) = g + 1;
+                    pos = be;
+                    pending_pub = usize_max();
+                    continue;
+                }
+            }
+            pos = na;
+            pending_pub = usize_max();
+            continue;
+        }
+        pos = na;
+        pending_pub = usize_max();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 发射
+// ---------------------------------------------------------------------------
+
+/// 把 `src[from..to)` 追加到输出：替换类型参数、把泛型调用点改成实例名。
+/// `copy_calls = false` 只看替换（头部里不会有调用）。
+fn fe_mono_emit(src: str, t: *mut usize, from: usize, to: usize, copy_calls: bool) -> void {
+    var i = from;
+    while (i < to and *(t + FE_MO_FAIL) == 0) {
+        let nz = fe_mx_noise(src, i);
+        if (nz > i and nz <= to) {
+            // 注释 / 字符串 / 字符字面量：**原样**拷贝（里面的 `T` 不是类型参数）
+            if (not fe_mono_put(src, t, i, nz - i)) {
+                return;
+            }
+            i = nz;
+            continue;
+        }
+        if (sc_tk_start(src, i)) {
+            let e = sx_scan_ident(src, i);
+            let l = e - i;
+            if (e > to) {
+                if (not fe_mono_put(src, t, i, 1)) {
+                    return;
+                }
+                i += 1;
+                continue;
+            }
+            // ① 类型参数 → 类型实参
+            if (*(t + FE_MO_ENV_SUB) != 0 and fe_mono_is_env_tparam(src, t, i, l)) {
+                if (not fe_mono_put_text(src, t, fe_mono_ty_text(*(t + FE_MO_ENV_SUB)))) {
+                    return;
+                }
+                i = e;
+                continue;
+            }
+            // ② 泛型调用点 → 实例名
+            if (copy_calls) {
+                let g = fe_mono_gen_by_name(src, t, i, l);
+                if (g != usize_max()) {
+                    let q = fe_mono_skip(src, e);
+                    let prev = fe_mono_prev_nonspace(src, i);
+                    if (prev != usize_max() and src[prev] == 46) {
+                        fe_mono_fail(src, t, i, l,
+                            "：泛型函数名出现在 `.` 之后（方法调用形态）—— 阶段 1 只支持直接调用顶层泛型函数；泛型方法属于泛型阶段 2");
+                        return;
+                    }
+                    if (q < @len(src) and src[q] == 40) {
+                        let inst = fe_mono_call_inst(src, t, i, g, q, 0);
+                        if (inst == usize_max()) {
+                            return;
+                        }
+                        if (not fe_mono_put_name(src, t, inst)) {
+                            return;
+                        }
+                        i = e;
+                        continue;
+                    }
+                    if (q < @len(src) and src[q] == 60) {
+                        fe_mono_fail(src, t, i, l,
+                            "：显式类型实参（turbofish `name<T>(…)`）属于泛型阶段 2；阶段 1 只做**从实参推断**的实例化");
+                        return;
+                    }
+                    fe_mono_fail(src, t, i, l,
+                        "：泛型函数只能**直接调用**（`name(实参)`）；把泛型函数当值用（函数指针 / 别名）属于泛型阶段 2/3");
+                    return;
+                }
+            }
+            if (not fe_mono_put(src, t, i, l)) {
+                return;
+            }
+            i = e;
+            continue;
+        }
+        if (not fe_mono_put(src, t, i, 1)) {
+            return;
+        }
+        i += 1;
+    }
+}
+
+/// 环境清零（顶层上下文：没有形参、没有局部量、不做类型参数替换）。
+fn fe_mono_env_clear(t: *mut usize) -> void {
+    *(t + FE_MO_ENV_N) = 0;
+    * (t + FE_MO_ENV_TP_O) = 0;
+    * (t + FE_MO_ENV_TP_L) = 0;
+    * (t + FE_MO_ENV_SUB) = 0;
+    * (t + FE_MO_ENV_BODY) = usize_max();
+}
+
+/// 普通函数的形参表 → 环境（**宽松**：类型认不出就记 0；任何形态问题都不拒绝，
+/// 以免给本来能编的程序带来回归）。`open` 指向 `(`。返回 `)` 之后的位置（失败 → usize_max()）。
+fn fe_mono_env_params(src: str, t: *mut usize, open: usize) -> usize {
+    let n = @len(src);
+    var p = open + 1;
+    var k: usize = 0;
+    while (true) {
+        p = fe_mono_skip(src, p);
+        if (p >= n) {
+            return usize_max();
+        }
+        if (src[p] == 41) {
+            *(t + FE_MO_ENV_N) = k;
+            return p + 1;
+        }
+        if (src[p] == 44) {
+            p += 1;
+            continue;
+        }
+        if (fe_kw_word(src, p, "mut")) {
+            p = fe_mono_skip(src, p + 3);
+        }
+        if (not sc_tk_start(src, p)) {
+            return usize_max();
+        }
+        let no = p;
+        let na = sx_scan_ident(src, p);
+        p = fe_mono_skip(src, na);
+        if (p >= n or src[p] != 58) {
+            return usize_max();
+        }
+        let to0 = fe_mono_skip(src, p + 1);
+        let to1 = fe_mono_type_end(src, to0);
+        if (k < FE_MONO_PARS) {
+            *(t + FE_MO_ENV_O + k) = no;
+            * (t + FE_MO_ENV_L + k) = na - no;
+            * (t + FE_MO_ENV_C + k) = fe_mono_ty_code(src, to0, to1 - to0);
+            * (t + FE_MO_ENV_T + k) = 0;
+            k += 1;
+        }
+        p = to1;
+    }
+    return usize_max(); // 不可达：上面的 `while (true)` 只在 `)` 处 return
+}
+
+/// `struct` / `enum` 体里不许出现泛型函数名（方法体里的泛型调用是阶段 2：
+/// 那里的环境（`self` 等）阶段 1 说不清，放过去只会变成"调用了被删掉的泛型基座"）。
+fn fe_mono_check_no_gen(src: str, t: *mut usize, from: usize, to: usize) -> void {
+    var p = from;
+    while (p < to and *(t + FE_MO_FAIL) == 0) {
+        let nz = ce_skip_noise_at(src, p);
+        if (nz != p) {
+            p = nz;
+            continue;
+        }
+        if (not sc_tk_start(src, p)) {
+            p += 1;
+            continue;
+        }
+        let e = sx_scan_ident(src, p);
+        if (e > to) {
+            return;
+        }
+        if (fe_mono_gen_by_name(src, t, p, e - p) != usize_max()) {
+            fe_mono_fail(src, t, p, e - p,
+                "：泛型调用出现在 `struct` / `enum` 体里（方法体）—— 属于泛型阶段 2；阶段 1 只做顶层自由函数里的调用");
+            return;
+        }
+        p = e;
+    }
+}
+
+/// 生成最终源码的"原文部分"：泛型声明**整段删掉**，其余按原顺序发射（调用点改名）。
+fn fe_mono_emit_top(src: str, t: *mut usize) -> void {
+    let n = @len(src);
+    var pos: usize = 0;
+    while (pos < n and *(t + FE_MO_FAIL) == 0) {
+        let nz = fe_mx_noise(src, pos);
+        if (nz != pos) {
+            if (not fe_mono_put(src, t, pos, nz - pos)) {
+                return;
+            }
+            pos = nz;
+            continue;
+        }
+        // 泛型声明：整段跳过（连它前面的 `pub`）
+        let ng = *(t + FE_MO_NG);
+        var gi: usize = 0;
+        var ghit = usize_max();
+        while (gi < ng) {
+            if (*(t + FE_MO_GS_O + gi) == pos) {
+                ghit = gi;
+                break;
+            }
+            gi += 1;
+        }
+        if (ghit != usize_max()) {
+            pos = *(t + FE_MO_GS_L + ghit);
+            continue;
+        }
+        if (not sc_tk_start(src, pos)) {
+            if (not fe_mono_put(src, t, pos, 1)) {
+                return;
+            }
+            pos += 1;
+            continue;
+        }
+        let e = sx_scan_ident(src, pos);
+        let l = e - pos;
+        let isfn = fe_ident_is(src, pos, l, "fn");
+        if (isfn or fe_ident_is(src, pos, l, "struct") or fe_ident_is(src, pos, l, "enum")) {
+            let q = fe_mono_skip(src, e);
+            let named = q < n and sc_tk_start(src, q);
+            if (isfn and named) {
+                let fa = sx_scan_ident(src, q);
+                let r = fe_mono_skip(src, fa);
+                if (r < n and src[r] == 40) {
+                    // 普通函数：头部原样（env 先登记形参），体带调用点改名
+                    fe_mono_env_clear(t);
+                    if (not fe_mono_put(src, t, pos, r - pos)) {
+                        return;
+                    }
+                    let pe = fe_mono_env_params(src, t, r);
+                    if (pe != usize_max() and not fe_mono_put(src, t, r, pe - r)) {
+                        return;
+                    }
+                    if (pe == usize_max()) {
+                        fe_mono_env_clear(t);
+                        if (not fe_mono_put(src, t, r, 1)) {
+                            return;
+                        }
+                        pos = r + 1;
+                        continue;
+                    }
+                    // 头部其余部分（`-> 类型`）＋ 体
+                    var b = pe;
+                    while (b < n and src[b] != 123 and src[b] != 59) {
+                        let nb = fe_mx_noise(src, b);
+                        if (nb != b) {
+                            b = nb;
+                            continue;
+                        }
+                        b += 1;
+                    }
+                    if (b < n and src[b] == 123) {
+                        let be = fe_skip_pair(src, b, 123, 125);
+                        if (be == usize_max()) {
+                            if (not fe_mono_put(src, t, pe, b - pe)) {
+                                return;
+                            }
+                            pos = b;
+                            continue;
+                        }
+                        if (not fe_mono_put(src, t, pe, b - pe)) {
+                            return;
+                        }
+                        * (t + FE_MO_ENV_BODY) = b;
+                        fe_mono_emit(src, t, b, be, true);
+                        if (*(t + FE_MO_FAIL) != 0) {
+                            return;
+                        }
+                        fe_mono_env_clear(t);
+                        pos = be;
+                        continue;
+                    }
+                    if (not fe_mono_put(src, t, pe, b - pe)) {
+                        return;
+                    }
+                    fe_mono_env_clear(t);
+                    pos = b;
+                    continue;
+                }
+            }
+            if (not isfn and named) {
+                // `struct` / `enum`：体里出现泛型名 → 具名拒绝；否则原样发射
+                var b2 = q;
+                while (b2 < n and src[b2] != 123 and src[b2] != 59) {
+                    let nb2 = fe_mx_noise(src, b2);
+                    if (nb2 != b2) {
+                        b2 = nb2;
+                        continue;
+                    }
+                    b2 += 1;
+                }
+                if (b2 < n and src[b2] == 123) {
+                    let be2 = fe_skip_pair(src, b2, 123, 125);
+                    if (be2 != usize_max()) {
+                        fe_mono_check_no_gen(src, t, b2, be2);
+                        if (*(t + FE_MO_FAIL) != 0) {
+                            return;
+                        }
+                        fe_mono_env_clear(t);
+                        if (not fe_mono_put(src, t, pos, be2 - pos)) {
+                            return;
+                        }
+                        pos = be2;
+                        continue;
+                    }
+                }
+            }
+        }
+        // 其它标识符 / 顶层其它代码：清零环境后原样发射
+        fe_mono_env_clear(t);
+        if (not fe_mono_put(src, t, pos, l)) {
+            return;
+        }
+        pos = e;
+    }
+}
+
+/// 生成第 `k` 个实例的源码（`T` 替换 + 体内的泛型调用点改名）。
+fn fe_mono_emit_inst(src: str, t: *mut usize, k: usize) -> void {
+    let g = *(t + FE_MO_IN_G + k);
+    fe_mono_env_clear(t);
+    let np = *(t + FE_MO_GP_N + g);
+    var i: usize = 0;
+    while (i < np) {
+        *(t + FE_MO_ENV_O + i) = *(t + FE_MO_PK_O + g * FE_MONO_PARS + i);
+        * (t + FE_MO_ENV_L + i) = *(t + FE_MO_PK_L + g * FE_MONO_PARS + i);
+        * (t + FE_MO_ENV_C + i) = *(t + FE_MO_PK_C + g * FE_MONO_PARS + i);
+        * (t + FE_MO_ENV_T + i) = *(t + FE_MO_PK_T + g * FE_MONO_PARS + i);
+        i += 1;
+    }
+    * (t + FE_MO_ENV_N) = np;
+    * (t + FE_MO_ENV_TP_O) = *(t + FE_MO_GT_O + g);
+    * (t + FE_MO_ENV_TP_L) = *(t + FE_MO_GT_L + g);
+    * (t + FE_MO_ENV_SUB) = *(t + FE_MO_IN_C + k);
+    * (t + FE_MO_ENV_BODY) = *(t + FE_MO_GH_E + g);
+    if (not fe_mono_put_text(src, t, "fn ")) {
+        return;
+    }
+    if (not fe_mono_put_name(src, t, k)) {
+        return;
+    }
+    // 形参表（`<T>` 之后）到体 `{`：替换类型参数
+    fe_mono_emit(src, t, *(t + FE_MO_GP_OP + g), *(t + FE_MO_GH_E + g), false);
+    if (*(t + FE_MO_FAIL) != 0) {
+        return;
+    }
+    // 体（含花括号）：替换 + 调用点改名
+    fe_mono_emit(src, t, *(t + FE_MO_GH_E + g), *(t + FE_MO_GB_E + g), true);
+}
+
+// ---------------------------------------------------------------------------
+// 入口
+// ---------------------------------------------------------------------------
+
+/// 泛型单态化（阶段 1）的**唯一入口**。没有真正的泛型声明时**原样返回 `src`**。
+/// 拒绝时打印一条具名 `error[E0901]`、`*ok = false`、返回 ""。
+fn fe_monomorphize(src: str, ok: *mut bool) -> str {
+    *ok = true;
+    if (not fe_mono_looks_generic(src)) {
+        return src;
+    }
+    let t_raw = mem.heap_alloc(FE_MO_SLOTS * 8) catch |e| {
+        fe_diag("selfexpr", "error[E0901]: 泛型单态化（阶段 1）：", src, 0, 0, "：单态化表分配失败（内存不足）");
+        * ok = false;
+        return "";
+    };
+    let buf_raw = mem.heap_alloc(FE_MAX_SRC) catch |e| {
+        fe_diag("selfexpr", "error[E0901]: 泛型单态化（阶段 1）：", src, 0, 0,
+            "：单态化输出缓冲分配失败（内存不足，需要 FE_MAX_SRC = 4 MiB）");
+        * ok = false;
+        return "";
+    };
+    let nm_raw = mem.heap_alloc(FE_MONO_INSTS * FE_MONO_MNAME) catch |e| {
+        fe_diag("selfexpr", "error[E0901]: 泛型单态化（阶段 1）：", src, 0, 0, "：实例名缓冲分配失败（内存不足）");
+        * ok = false;
+        return "";
+    };
+    let sbuf_raw = mem.heap_alloc(FE_MAX_SRC) catch |e| {
+        fe_diag("selfexpr", "error[E0901]: 泛型单态化（阶段 1）：", src, 0, 0, "：单态化发现缓冲分配失败（内存不足）");
+        * ok = false;
+        return "";
+    };
+    let t: *mut usize = t_raw as *mut usize;
+    var i: usize = 0;
+    while (i < FE_MO_SLOTS) {
+        *(t + i) = 0;
+        i += 1;
+    }
+    * (t + FE_MO_BUF) = buf_raw as usize;
+    * (t + FE_MO_SBUF) = sbuf_raw as usize;
+    * (t + FE_MO_NAME) = nm_raw as usize;
+    fe_mono_env_clear(t);
+    fe_mono_scan_gens(src, t);
+    if (*(t + FE_MO_FAIL) != 0) {
+        *ok = false;
+        return "";
+    }
+    if (*(t + FE_MO_NG) == 0) {
+        return src;
+    }
+    // **发现遍**：把原文按"泛型声明删除 + 调用点改名"发一遍（输出丢弃），只为了把
+    // 调用点驱动的实例全部登记出来。实例自己的体内还会引出新实例（`twice<i64>` 的体里
+    // 调 `identity(x)`），那些由下面的工作列表处理。
+    * (t + FE_MO_BUF) = sbuf_raw as usize;
+    * (t + FE_MO_TOT) = 0;
+    fe_mono_emit_top(src, t);
+    if (*(t + FE_MO_FAIL) != 0) {
+        *ok = false;
+        return "";
+    }
+    // **正式输出**：实例副本**排在原源码之前**（与 `fe_desugar_methods` 同一做法，
+    // 避开前向调用回填那条拒绝），然后才是原文。
+    * (t + FE_MO_BUF) = buf_raw as usize;
+    * (t + FE_MO_TOT) = 0;
+    var k: usize = 0;
+    while (k < *(t + FE_MO_NINST)) {
+        if (not fe_mono_put_text(src, t, "\n")) {
+            *ok = false;
+            return "";
+        }
+        fe_mono_emit_inst(src, t, k);
+        if (*(t + FE_MO_FAIL) != 0) {
+            *ok = false;
+            return "";
+        }
+        k += 1;
+    }
+    if (not fe_mono_put_text(src, t, "\n")) {
+        *ok = false;
+        return "";
+    }
+    fe_mono_emit_top(src, t);
+    if (*(t + FE_MO_FAIL) != 0) {
+        *ok = false;
+        return "";
+    }
+    // 输出缓冲 / 表 / 名字缓冲**故意不释放**：返回值是这块缓冲的视图（`zrt_str_make`
+    // 不拷贝），与 `fe_desugar_methods` 同一做法（一次编译泄漏一块，进程随即退出）。
+    return obs_rt.zrt_str_make(buf_raw as *mut u8, *(t + FE_MO_TOT));
+}
+
+/// **公开**入口（`selfhost/calc.z` 在分派之前调用）：泛型单态化 + 具名拒绝。
+pub fn monomorphize_shape(src: str, ok: *mut bool) -> str {
+    return fe_monomorphize(src, ok);
 }
 
 /// 把结构体方法搬到新源码的最前面，返回新源码（没有方法时**原样返回 src**，零成本）。

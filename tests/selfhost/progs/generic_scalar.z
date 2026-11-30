@@ -1,0 +1,117 @@
+module main;
+
+import std.io;
+
+// 泛型单态化**阶段 1**（标量类型参数）的端到端用例（`--cc=self`）：
+//   * `identity<T>` 用 i32 / i64 / f64 / bool / char 五种类型实例化；
+//   * `twice<T>` 在体内**嵌套调用** `identity(identity(x))`（实例体内再发现实例）；
+//   * 去重：`identity<i32>` / `twice<i32>` 各被多处调用，源码级只应生成**一份**副本；
+//   * 混合形参（`T` + 具体标量）、具体标量返回、`as` 转换实参、无标注局部量（类型由初值决定）。
+// 参考通道（`z build`）与 `--cc=self` 的 stdout 必须**逐字节一致**（门禁见 tests/selfhost/run.sh）。
+fn identity<T>(x: T) -> T {
+    return x;
+}
+
+fn twice<T>(x: T) -> T {
+    return identity(identity(x));
+}
+
+fn describe<T>(x: T, tag: i32) -> T {
+    io.print_int(tag as i64);
+    io.print(":");
+    return x;
+}
+
+fn code_of<T>(x: T) -> i32 {
+    io.print_bool(x == x);
+    return 7;
+}
+
+fn main() -> !void {
+    io.print("id_i32=");
+    io.print_int(identity(7) as i64);
+    io.newline();
+
+    let big: i64 = 9000000007;
+    io.print("id_i64=");
+    io.print_int(identity(big));
+    io.newline();
+
+    io.print("id_f64=");
+    io.print_int(identity(2.5) as i64);
+    io.newline();
+
+    io.print("id_bool=");
+    io.print_bool(identity(true));
+    io.newline();
+
+    io.print("id_char=");
+    io.print_char(identity('Z'));
+    io.newline();
+
+    io.print("twice_i32=");
+    io.print_int(twice(5) as i64);
+    io.newline();
+
+    let big2: i64 = 9000000005;
+    io.print("twice_i64=");
+    io.print_int(twice(big2));
+    io.newline();
+
+    // 无标注局部量：类型只由初值决定（i32 / i64 / f64）
+    let u = 6;
+    io.print("unann_i32=");
+    io.print_int(identity(u) as i64);
+    io.newline();
+
+    // 注：这里显式标注 `i64`。**无标注**的宽整数字面量（`let w = 9000000009;`）在
+    // 自举后端里有一个**既存**缺陷（与本轮单态化无关，用改动前的后端同样复现：
+    // 只要同一函数里前面有过一次用户函数调用，运行期就会 `z panic: integer overflow`），
+    // 所以用例不把这个既存缺陷混进本门禁。
+    let w: i64 = 9000000009;
+    io.print("unann_i64=");
+    io.print_int(identity(w));
+    io.newline();
+
+    let f = 1.75;
+    io.print("unann_f64=");
+    io.print_int(identity(f) as i64);
+    io.newline();
+
+    // `as` 转换实参
+    io.print("cast_i64=");
+    io.print_int(identity(7 as i64));
+    io.newline();
+
+    // 混合形参（`T` + 具体标量）与具体标量返回
+    io.print("mixed=");
+    io.print_int(describe(42, 3) as i64);
+    io.newline();
+    io.print("code=");
+    io.print_int(code_of(1.5) as i64);
+    io.newline();
+
+    // 去重：同一个实例被多处调用（源码级只应生成一份副本）
+    io.print("dedup=");
+    io.print_int(identity(1) as i64);
+    io.print(" ");
+    io.print_int(identity(1) as i64);
+    io.print(" ");
+    io.print_int(twice(1) as i64);
+    io.print(" ");
+    io.print_int(twice(1) as i64);
+    io.newline();
+
+    // bool / char 实例出现在条件里
+    if (identity(true)) {
+        io.println("bool_branch=yes");
+    } else {
+        io.println("bool_branch=no");
+    }
+    if (identity('Q') == 'Q') {
+        io.println("char_eq=yes");
+    } else {
+        io.println("char_eq=no");
+    }
+    io.println("generic_scalar: done");
+}

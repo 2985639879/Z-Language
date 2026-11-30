@@ -1154,3 +1154,57 @@ sh tools/selfhost_validate.sh
 
 ⇒ **自举出来的编译器与参考通道在这 101 个用例上行为完全相同** —— 这是"用 Z 编译 Z"
 最直接的一条实证：不只是能编译自己（`calc.z`），而是**编出来的东西也对**。
+
+### 七、泛型单态化阶段 1（M3-289 落地）：只做**标量**类型参数
+
+过去 `--cc=self` 对 `fn name<T>` 只有一条具名拒绝（"本后端没有实例化表"），`generics` 桶的
+5 个用例因此全被挡在门外。M3-289 起后端在**源码→源码**阶段做单态化：把
+`fn identity<T>(x: T) -> T` 按**调用点**实例化成 `fn zmono_identity_<ty>(x: <ty>) -> <ty>`，
+调用点改名，之后再走原有的全部阶段（结构体方法搬迁 / 函数表预扫描 / 代码发射）—— **代码
+发射器一行没改**。
+
+语义对齐参考实现（`checker.zig` 的 `instantiateGenericFn` / `inferSubst`，`codegen_c.zig` 的
+`mangleGenericArgs`）：实例**按需**（没人调用的泛型声明不产码）、**去重**（同一（函数, 类型
+实参）只一份副本）、实例名只用 `[A-Za-z0-9_]`（不用参考实现的 `$`）。
+
+| 支持（阶段 1） | 具名拒绝（说清"阶段 2/3 才有"） |
+|---|---|
+| `fn NAME<T>(形参: T 或 `i32`/`i64`/`f64`/`bool`/`char`) -> T 或标量` | `[]T` / `&T` / `?T` / `!T` / `Box<T>`（聚合体、引用、可空、错误联合） |
+| 调用点实参可推断为 `i32`/`i64`/`f64`/`bool`/`char` | 约束 `T: Ordered`、`comptime N`、多类型参数 `fn f<A, B>` |
+| 字面量（整数按参考实现的 i32→i64 阶梯、浮点 `f64`、`true`/`false`、`'c'`） | 泛型 struct / enum / impl（阶段 3） |
+| 带类型标注的变量（形参 / `let`·`var` / 顶层 `const`）、`let x = <字面量>` | 泛型**方法**（`struct` 体里的 `fn m<U>`）、struct 方法体里的泛型调用 |
+| `expr as T`（整段没有别的顶层运算符）、返回类型已知的调用、括号整体 | turbofish `f<i32>(…)`（阶段 2）、把泛型函数当值用 |
+
+**推断推不出来 ⇒ 具名拒绝，绝不猜**（猜错就是静默错值）：信息里直接给出可用的写法，
+例如"请写成 `identity(x as i64)`"。预算超限（实例数 128 / 形参 8 / 声明 64 / 推断深度 32 /
+源码 4 MiB）也都是**具名** E0901，并说明"这是本后端的定宽表，不是语言限制"。
+
+**no-op 保证（自举三阶段的前提）**：源码里没有真正的泛型声明时单态化器**原样返回**输入
+（一次预扫描即返回；`std/selfexpr.z` / `selfhost/calc.z` 自己只有注释和字符串里出现
+`fn name<T>`）。实测：
+
+```text
+stage1  z build selfhost/calc.z            -> rc=0（Zig 引导，2m03s）
+stage2  z build --cc=self selfhost/calc.z  -> rc=0（我们自己构建的后端编自己，2m03s）
+stage3  用 stage2 产物再编 selfhost/calc.z -> rc=0（6m21s）
+cmp stage2 stage3 ⇒ **逐字节相同（fixpoint）**
+```
+
+用例：`tests/selfhost/progs/generic_scalar.z`（`identity<T>` 五种标量 + `twice<T>` 嵌套
+调用 + 去重 + 混合形参 + 标量返回 + `as` 实参 + 无标注局部量），门禁见 `tests/selfhost/run.sh`
+第 138 块：stdout 与参考**逐字节一致**且 17 行钉死；去重另有**可观察**判据（同一实例 20 个
+调用点的二进制只比 1 个调用点多 ~0.9 KiB，克隆 27 语句的函数体要多 ≥16 KiB）；8 种超范围
+形态逐个**具名拒绝**且不产出二进制；只在注释/字符串里提 `fn name<T>` 的程序照常编译。
+
+**本轮顺带查实的两个既有缺陷（都不是这次改动引入的）**：
+
+1. **`--cc=self`：函数里有过一次调用之后的"无标注宽整数字面量局部量"会在运行期假陷阱**
+   —— `fn f(x: i32)->i32{return x;} fn main(){ io.print_int(f(7) as i64); let w = 9000000009;
+   io.print_int(w); }` 在 `z build` 下打 `9000000009`，在 `--cc=self` 下 **rc=134
+   （`z panic: integer overflow`）**。用**改动前**的后端同样复现（`zig-out/bin/zself` 的旧二进制），
+   与单态化无关；加个标注（`let w: i64 = 9000000009;`）就正确。
+2. **`std/selfparse.z` 的声明表固定 768 条，满了会静默截断**：`std/selfexpr.z` 加上单态化器后
+   到 **771** 条顶层声明，门禁第 5 块因此报 `differing: selfexpr.z`（Z 版声明级 parser 丢掉了
+   最后两条）。已把上限抬到 **1024**（两处 `[768]usize` → `[1024]usize`），并在表满时往
+   **stderr** 打一条 `TRUNCATED` 警告（以前是无声无息）。
+

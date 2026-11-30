@@ -10277,17 +10277,21 @@ ZEOF
     # 反向 ④：**泛型函数**必须被说成"泛型/单态化"，不能说成"函数指针类型"（诊断不许张冠李戴）。
     #        `fn name<T>(…)` 与 `fn (…) -> …` 在源码里都以 `fn` 开头，早先的判别把前者也说成
     #        函数指针形状 —— 而函数指针类型其实早就支持了（M3-288 自测发现）。
+    #        **M3-289 起**标量类型参数的泛型函数已经**能编**了（门禁 138），所以这里的边界
+    #        用例改用**仍是具名拒绝**的泛型形态（`[]T` 形参），断言不受影响：
+    #        诊断里必须出现"单态化"、且**不能**把泛型说成函数指针形状。
     cat > "$FL/b4_generic.z" <<'ZEOF'
 module main;
 
 import std.io;
 
-fn id<T>(x: T) -> T {
-    return x;
+fn first_of<T>(xs: []T) -> T {
+    return xs[0];
 }
 
 fn main() -> void {
-    io.print_int(id(7) as i64);
+    let a = [3]i32{ 1, 2, 3 };
+    io.print_int(first_of(a[0..]) as i64);
 }
 ZEOF
     rm -f "$FL/b4_generic.sbin"
@@ -12461,6 +12465,283 @@ ZEOF
     fi
 else
     bad "f64 compound assignment: backend missing"
+fi
+
+# ---------------------------------------------------------------------------
+# 138) **泛型单态化阶段 1（标量类型参数）**（M3-289）：`--cc=self` 过去对 `fn name<T>` 只有
+#      一条具名拒绝（"本后端没有实例化表"），`tests/cases/generics*.z` 等 5 个用例因此被挡在
+#      门外。现在后端在**源码→源码**阶段按调用点实例化：`fn identity<T>(x: T) -> T` 用
+#      i32/i64/f64/bool/char 各生成一份 `zmono_identity_<ty>`，调用点改名，之后下游阶段只看得到
+#      普通函数。三条语义对齐参考实现（`checker.zig` 的 `instantiateGenericFn` / `inferSubst`）：
+#        * 实例**按需**（没人调用的泛型声明不产生代码）、**去重**（同键复用）、mangled 名唯一；
+#        * 推不出类型实参 ⇒ **具名**拒绝（参考是 E0502，这里是 E0901 并说清缺什么）。
+#      本块钉四件事：(a) 新用例与参考**逐字节一致**且输出钉死；(b) **去重**（20 个调用点的
+#      二进制只比 1 个调用点大 ~0.85 KiB，克隆 20 份 27 语句的函数体要多 ≥16 KiB）；
+#      (c) 超范围形态**逐个具名拒绝**且不产出二进制；(d) **no-op**：只有注释/字符串里出现
+#      `fn name<T>` 的程序必须照常编译并逐字节一致（`fe_mono_looks_generic` 跳过噪声）。
+echo "== 138) generic monomorphization phase 1: scalar type parameters =="
+if [ -x "$TMP/zself" ]; then
+    gs_bad=""
+    gs="$ROOT/tests/selfhost/progs/generic_scalar.z"
+    rm -f "$TMP/gs.bin"
+    if ! "$Z" build "$gs" -o "$TMP/gs.ref" >"$TMP/gs.reflog" 2>&1; then
+        gs_bad="ref-build"
+    elif ! "$TMP/zself" "$TMP/gs.bin" "@$gs" >"$TMP/gs.selflog" 2>&1; then
+        gs_bad="self-build:$(tail -1 "$TMP/gs.selflog")"
+    else
+        chmod +x "$TMP/gs.ref" "$TMP/gs.bin" 2>/dev/null || true
+        "$TMP/gs.ref" > "$TMP/gs.refout" 2>&1 || true
+        "$TMP/gs.bin" > "$TMP/gs.selfout" 2>&1 || true
+        cmp -s "$TMP/gs.refout" "$TMP/gs.selfout" || gs_bad="stdout-diff"
+        # 期望输出**钉死**（不只"两通道互相一致"：防两边一起错）
+        cat > "$TMP/gs.want" <<'ZW'
+id_i32=7
+id_i64=9000000007
+id_f64=2
+id_bool=true
+id_char=Z
+twice_i32=5
+twice_i64=9000000005
+unann_i32=6
+unann_i64=9000000009
+unann_f64=1
+cast_i64=7
+mixed=3:42
+code=true7
+dedup=1 1 1 1
+bool_branch=yes
+char_eq=yes
+generic_scalar: done
+ZW
+        cmp -s "$TMP/gs.want" "$TMP/gs.refout" || gs_bad="$gs_bad ref-not-pinned"
+        cmp -s "$TMP/gs.want" "$TMP/gs.selfout" || gs_bad="$gs_bad self-not-pinned"
+
+        # (b) 去重：同一个（函数, 类型实参）只生成**一份**副本。
+        #     两个程序只在 `heavy(1)` 的调用点数上不同（1 vs 20），泛型函数体完全相同
+        #     （27 条语句）。去重成立 ⇒ 差值只是 19 个调用点（实测 852 B）；
+        #     每个调用点克隆一份函数体 ⇒ 差值 ≥ 19 × ~870 B ≈ 16 KiB。
+        gen_dedup_prog() {
+            printf 'module main;\n\nimport std.io;\n\nfn heavy<T>(x: T) -> T {\n    var s: i32 = x;\n'
+            gd_i=0
+            while [ "$gd_i" -lt 26 ]; do
+                printf '    s = s + %d;\n' $((gd_i % 3 + 1))
+                gd_i=$((gd_i + 1))
+            done
+            printf '    return s;\n}\n\nfn main() -> !void {\n    var t: i32 = 0;\n'
+            gd_i=0
+            while [ "$gd_i" -lt "$1" ]; do
+                if [ "$gd_i" -eq 0 ]; then
+                    printf '    t = heavy(1);\n'
+                else
+                    printf '    t = t + heavy(1);\n'
+                fi
+                gd_i=$((gd_i + 1))
+            done
+            printf '    io.print_int(t as i64);\n    io.newline();\n}\n'
+        }
+        gsd="$TMP/gmono_dedup"
+        rm -rf "$gsd"; mkdir -p "$gsd"
+        gen_dedup_prog 1 > "$gsd/one.z"
+        gen_dedup_prog 20 > "$gsd/many.z"
+        gsd_d1=""; gsd_d20=""
+        if "$Z" build "$gsd/one.z" -o "$gsd/one.ref" >"$gsd/one.reflog" 2>&1 &&
+            "$Z" build "$gsd/many.z" -o "$gsd/many.ref" >"$gsd/many.reflog" 2>&1; then
+            "$TMP/zself" "$gsd/one.bin" "@$gsd/one.z" >"$gsd/one.log" 2>&1 || gs_bad="$gs_bad dedup-one-build"
+            "$TMP/zself" "$gsd/many.bin" "@$gsd/many.z" >"$gsd/many.log" 2>&1 || gs_bad="$gs_bad dedup-many-build"
+            if [ -f "$gsd/one.bin" ] && [ -f "$gsd/many.bin" ]; then
+                chmod +x "$gsd/one.ref" "$gsd/many.ref" "$gsd/one.bin" "$gsd/many.bin" 2>/dev/null || true
+                "$gsd/one.ref" > "$gsd/one.refout" 2>&1; "$gsd/one.bin" > "$gsd/one.out" 2>&1
+                "$gsd/many.ref" > "$gsd/many.refout" 2>&1; "$gsd/many.bin" > "$gsd/many.out" 2>&1
+                cmp -s "$gsd/one.refout" "$gsd/one.out" || gs_bad="$gs_bad dedup-one-diff"
+                cmp -s "$gsd/many.refout" "$gsd/many.out" || gs_bad="$gs_bad dedup-many-diff"
+                gsd_d1=$(wc -c < "$gsd/one.bin")
+                gsd_d20=$(wc -c < "$gsd/many.bin")
+                gsd_delta=$((gsd_d20 - gsd_d1))
+                # 19 个额外调用点 vs 19 份函数体副本：1500 B 这条线两边都离得很远
+                [ "$gsd_delta" -lt 1500 ] || gs_bad="$gs_bad no-dedup(delta=${gsd_delta}B)"
+            else
+                gs_bad="$gs_bad dedup-no-binary"
+            fi
+        else
+            gs_bad="$gs_bad dedup-ref-build"
+        fi
+
+        # (c) 超范围形态：**逐个具名拒绝**，不产出二进制。
+        #     `$TMP/zself` 直接跑后端（不经过参考前端），所以这里测的正是后端自己的话。
+        gr_n=0; gr_ok=0
+        gmono_refuse() {
+            gr_n=$((gr_n + 1))
+            rm -f "$TMP/gr.bin"
+            if "$TMP/zself" "$TMP/gr.bin" "@$1" >"$TMP/gr.log" 2>&1; then
+                gs_bad="$gs_bad $2(accepted)"
+                return
+            fi
+            if [ -e "$TMP/gr.bin" ]; then
+                gs_bad="$gs_bad $2(binary-emitted)"
+                return
+            fi
+            if ! grep -q "error\[E09" "$TMP/gr.log"; then
+                gs_bad="$gs_bad $2(unnamed)"
+                return
+            fi
+            if ! grep -qF "$3" "$TMP/gr.log"; then
+                gs_bad="$gs_bad $2(wrong-reason)"
+                return
+            fi
+            gr_ok=$((gr_ok + 1))
+        }
+        cat > "$TMP/gr_slice.z" <<'ZEOF'
+module main;
+
+fn first_of<T>(xs: []T) -> T {
+    return xs[0];
+}
+
+fn main() -> i32 {
+    let a = [3]i32{ 1, 2, 3 };
+    return first_of(a[0..]);
+}
+ZEOF
+        cat > "$TMP/gr_turbo.z" <<'ZEOF'
+module main;
+
+fn identity<T>(x: T) -> T {
+    return x;
+}
+
+fn main() -> i32 {
+    return identity<i32>(7);
+}
+ZEOF
+        cat > "$TMP/gr_bound.z" <<'ZEOF'
+module main;
+
+fn biggest<T: Ordered>(a: T, b: T) -> T {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+fn main() -> i32 {
+    return biggest(1, 2);
+}
+ZEOF
+        cat > "$TMP/gr_struct.z" <<'ZEOF'
+module main;
+
+struct Box<T> {
+    v: T
+}
+
+fn main() -> i32 {
+    return 0;
+}
+ZEOF
+        cat > "$TMP/gr_opt.z" <<'ZEOF'
+module main;
+
+fn maybe<T>(x: T) -> ?T {
+    return x;
+}
+
+fn main() -> i32 {
+    return maybe(7);
+}
+ZEOF
+        cat > "$TMP/gr_method.z" <<'ZEOF'
+module main;
+
+struct Cell {
+    v: i32
+
+    fn dup<U>(self: &Cell, other: U) -> U {
+        return other;
+    }
+}
+
+fn main() -> i32 {
+    return 0;
+}
+ZEOF
+        cat > "$TMP/gr_infer.z" <<'ZEOF'
+module main;
+
+fn identity<T>(x: T) -> T {
+    return x;
+}
+
+fn f2<T>(x: T) -> T {
+    return identity(x + 1);
+}
+
+fn main() -> i32 {
+    return f2(3);
+}
+ZEOF
+        cat > "$TMP/gr_multi.z" <<'ZEOF'
+module main;
+
+fn pair<A, B>(a: A, b: B) -> A {
+    return a;
+}
+
+fn main() -> i32 {
+    return pair(1, 2);
+}
+ZEOF
+        gmono_refuse "$TMP/gr_slice.z" slice '[]T'
+        gmono_refuse "$TMP/gr_turbo.z" turbofish 'turbofish'
+        gmono_refuse "$TMP/gr_bound.z" bound '约束'
+        gmono_refuse "$TMP/gr_struct.z" generic-struct '泛型 struct'
+        gmono_refuse "$TMP/gr_opt.z" optional-return '`?T`（可空）'
+        gmono_refuse "$TMP/gr_method.z" generic-method '泛型**方法**'
+        gmono_refuse "$TMP/gr_infer.z" inference-failure '无法从实参推出类型参数'
+        gmono_refuse "$TMP/gr_multi.z" multi-param '多个类型参数'
+
+        # (d) **no-op**：只有注释/字符串里出现 `fn name<T>` 的程序 —— 单态化器必须原样返回，
+        #     编译结果与参考逐字节一致（`std/selfexpr.z` / `selfhost/calc.z` 就是这种形态）。
+        cat > "$TMP/gr_noop.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+// 注释里写泛型不算泛型：`fn identity<T>(x: T) -> T { return x; }`
+/* 块注释同理：`fn twice<T>(x: T) -> T { return identity(identity(x)); }` */
+
+fn identity_of(x: i32) -> i32 {
+    return x;
+}
+
+fn main() -> !void {
+    io.print("text=");
+    io.print("fn name<T>(");
+    io.newline();
+    io.print("v=");
+    io.print_int(identity_of(5) as i64);
+    io.newline();
+}
+ZEOF
+        rm -f "$TMP/gr_noop.bin"
+        if ! "$Z" build "$TMP/gr_noop.z" -o "$TMP/gr_noop.ref" >"$TMP/gr_noop.reflog" 2>&1; then
+            gs_bad="$gs_bad noop-ref-build"
+        elif ! "$TMP/zself" "$TMP/gr_noop.bin" "@$TMP/gr_noop.z" >"$TMP/gr_noop.log" 2>&1; then
+            gs_bad="$gs_bad noop-refused:$(tail -1 "$TMP/gr_noop.log")"
+        else
+            chmod +x "$TMP/gr_noop.ref" "$TMP/gr_noop.bin" 2>/dev/null || true
+            "$TMP/gr_noop.ref" > "$TMP/gr_noop.refout" 2>&1 || true
+            "$TMP/gr_noop.bin" > "$TMP/gr_noop.out" 2>&1 || true
+            cmp -s "$TMP/gr_noop.refout" "$TMP/gr_noop.out" || gs_bad="$gs_bad noop-stdout-diff"
+        fi
+
+        if [ -z "$gs_bad" ]; then
+            ok "generic monomorphization (phase 1): identity<T> over i32/i64/f64/bool/char, nested twice<T> (instance bodies discover more instances), mixed T+scalar params and scalar returns all match the reference byte for byte (17 pinned lines); one instance per (fn, type) - 19 extra call sites cost ${gsd_delta}B, a cloned 27-statement body would cost >=16KiB; $gr_ok/$gr_n out-of-scope shapes are refused BY NAME with no binary ([]T / turbofish / T: Ordered / generic struct / ?T return / generic method / un-inferable argument / multiple type params); a program that only *mentions* 'fn name<T>' in a comment or string is compiled unchanged"
+        else
+            bad "generic monomorphization (phase 1) regressed:$gs_bad"
+        fi
+    fi
+else
+    bad "generic monomorphization (phase 1): backend missing"
 fi
 
 sh tools/clean.sh >/dev/null 2>&1 || true
