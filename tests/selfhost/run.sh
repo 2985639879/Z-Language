@@ -12744,6 +12744,257 @@ else
     bad "generic monomorphization (phase 1): backend missing"
 fi
 
+# ---------------------------------------------------------------------------
+# 139) **无标注宽度码的两个方向：假陷阱（误报）与漏掉的溢出（漏报）**（M3-289 第 2 轮）
+#
+#      缺陷（本轮修）：`fe_try_inline*` 会"试探性登记"形参符号（`SW` 写声明的宽度码），
+#      猜错时再 `*ns = snap` 回滚计数 —— **只退计数不退表**，于是**下一个新建的局部量**
+#      （下标一定被重用）顶着上一个试探登记残留的宽度码。实测最小形状：
+#          fn f(x: i32) -> i32 { return x; }
+#          io.print_int(f(7) as i64);   // 内联试探给 x 登记 SW=65（i32），随后回滚
+#          let w = 9000000009;          // w 拿到同一下标 ⇒ 继承 65
+#      ⇒ 对宽字面量做了 i32 存储检查 ⇒ `z panic: integer overflow`（rc=134），
+#      而参考打印 9000000009。**误报**与漏报同样违反仓库铁律（宁可不报，不可误报）。
+#      修法（根因）：`fe_sym_rollback()` 把回滚区间的 per-符号表**一起清零**（12 处回滚点），
+#      并在**新声明的无标注局部量**处只按**本声明的初值**定宽度（`fe_lit_wcode`，参考实现的
+#      i32→i64 推断阶梯），绝不读符号表里的残留。
+#
+#      另一半同样必须守住：真溢出**仍然陷阱**（参考实现给 `var a = 2147483647;` 推断 i32，
+#      `a = a + 1;` 陷阱；我们以前因为"无宽度 ⇒ 不检查"静默绕回成 2147483648 —— 漏报）。
+#      所以本块两组一起钉：
+#        (a) `progs/opt_widelit.z` 六种位置的宽字面量：两通道逐字节一致 + 9 行输出钉死；
+#        (b) 最小形状复现（前置调用 + 宽字面量）：**不许**再出现 integer overflow；
+#        (c) must-trap 组（8 个程序）：两通道都 rc=134、stderr 与 stdout 逐字节一致。
+echo "== 139) unannotated local widths: no false trap on wide literals, no lost overflow trap =="
+if [ -x "$TMP/zself" ]; then
+    ow_bad=""
+    # (a) 新用例：与参考逐字节一致 + 输出钉死
+    ow="$ROOT/tests/selfhost/progs/opt_widelit.z"
+    rm -f "$TMP/ow.bin"
+    if ! "$Z" build "$ow" -o "$TMP/ow.ref" >"$TMP/ow.reflog" 2>&1; then
+        ow_bad="ref-build"
+    elif ! "$TMP/zself" "$TMP/ow.bin" "@$ow" >"$TMP/ow.selflog" 2>&1; then
+        ow_bad="self-build:$(tail -1 "$TMP/ow.selflog")"
+    else
+        chmod +x "$TMP/ow.ref" "$TMP/ow.bin" 2>/dev/null || true
+        "$TMP/ow.ref" > "$TMP/ow.refout" 2>&1 || true
+        "$TMP/ow.bin" > "$TMP/ow.selfout" 2>&1 || true
+        cmp -s "$TMP/ow.refout" "$TMP/ow.selfout" || ow_bad="stdout-diff"
+        cat > "$TMP/ow.want" <<'ZW'
+7
+9000000009
+9000000011
+-9000000009
+27000000033
+9000000012
+9000000009
+42
+opt_widelit: done
+ZW
+        cmp -s "$TMP/ow.want" "$TMP/ow.refout" || ow_bad="$ow_bad ref-not-pinned"
+        cmp -s "$TMP/ow.want" "$TMP/ow.selfout" || ow_bad="$ow_bad self-not-pinned"
+    fi
+
+    # (b) 最小形状复现（原缺陷）：前置调用 + 无标注宽字面量 ⇒ **不许**陷阱
+    cat > "$TMP/ow_min.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn f(x: i32) -> i32 {
+    return x;
+}
+
+fn main() -> !void {
+    io.print_int(f(7) as i64);
+    io.newline();
+    let w = 9000000009;
+    io.print_int(w);
+    io.newline();
+}
+ZEOF
+    rm -f "$TMP/ow_min.bin"
+    if ! "$Z" build "$TMP/ow_min.z" -o "$TMP/ow_min.ref" >"$TMP/ow_min.reflog" 2>&1; then
+        ow_bad="$ow_bad min-ref-build"
+    elif ! "$TMP/zself" "$TMP/ow_min.bin" "@$TMP/ow_min.z" >"$TMP/ow_min.log" 2>&1; then
+        ow_bad="$ow_bad min-self-build"
+    else
+        chmod +x "$TMP/ow_min.ref" "$TMP/ow_min.bin" 2>/dev/null || true
+        "$TMP/ow_min.ref" > "$TMP/ow_min.refout" 2>&1; owr=$?
+        "$TMP/ow_min.bin" > "$TMP/ow_min.out" 2>&1; ows=$?
+        [ "$owr" = "$ows" ] || ow_bad="$ow_bad min-rc($owr/$ows)"
+        cmp -s "$TMP/ow_min.refout" "$TMP/ow_min.out" || ow_bad="$ow_bad min-stdout"
+        if grep -q "integer overflow" "$TMP/ow_min.out" 2>/dev/null; then
+            ow_bad="$ow_bad min-false-trap"
+        fi
+    fi
+
+    # (c) must-trap 组：真溢出**必须**两通道都陷阱（rc=134），且输出逐字节一致。
+    #     覆盖：有标注 i32（存储/算术/中间表达式/前置调用之后）、有标注 i64、u8、
+    #     **无标注窄字面量**（前置调用之前/之后）、循环累加。
+    wt_n=0; wt_ok=0
+    ow_trap() {
+        wt_n=$((wt_n + 1))
+        rm -f "$TMP/wt.bin"
+        if ! "$Z" build "$1" -o "$TMP/wt.ref" >"$TMP/wt.reflog" 2>&1; then
+            ow_bad="$ow_bad trap-$2(ref-build)"
+            return
+        fi
+        if ! "$TMP/zself" "$TMP/wt.bin" "@$1" >"$TMP/wt.log" 2>&1; then
+            ow_bad="$ow_bad trap-$2(self-build)"
+            return
+        fi
+        chmod +x "$TMP/wt.ref" "$TMP/wt.bin" 2>/dev/null || true
+        "$TMP/wt.ref" > "$TMP/wt.refout" 2>&1; wtr=$?
+        "$TMP/wt.bin" > "$TMP/wt.out" 2>&1; wts=$?
+        if [ "$wtr" -ne 134 ] || [ "$wts" -ne 134 ]; then
+            ow_bad="$ow_bad trap-$2(rc $wtr/$wts)"
+            return
+        fi
+        if ! grep -q "integer overflow" "$TMP/wt.out"; then
+            ow_bad="$ow_bad trap-$2(no-panic-text)"
+            return
+        fi
+        cmp -s "$TMP/wt.refout" "$TMP/wt.out" || ow_bad="$ow_bad trap-$2(output-diff)"
+        wt_ok=$((wt_ok + 1))
+    }
+
+    cat > "$TMP/wt1.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    var a: i32 = 2147483647;
+    a = a + 1;
+    io.print_int(a as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    cat > "$TMP/wt2.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    let a: i32 = 2000000000;
+    let b: i32 = 2000000000;
+    io.print_int((a + b) as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    cat > "$TMP/wt3.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    var x: u8 = 250;
+    x = x + 10;
+    io.print_int(x as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    cat > "$TMP/wt4.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn f(x: i32) -> i32 {
+    return x;
+}
+
+fn main() -> i32 {
+    io.print_int(f(7) as i64);
+    io.newline();
+    var a: i32 = 2147483647;
+    a = a + 1;
+    io.print_int(a as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    cat > "$TMP/wt5.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    var a: i64 = 9223372036854775807;
+    a = a + 1;
+    io.print_int(a);
+    io.newline();
+    return 0;
+}
+ZEOF
+    cat > "$TMP/wt6.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> !void {
+    var a = 2147483647;
+    a = a + 1;
+    io.print_int(a as i64);
+    io.newline();
+}
+ZEOF
+    cat > "$TMP/wt7.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn f(x: i32) -> i32 {
+    return x;
+}
+
+fn main() -> !void {
+    io.print_int(f(7) as i64);
+    io.newline();
+    var a = 2147483647;
+    a = a + 1;
+    io.print_int(a as i64);
+    io.newline();
+}
+ZEOF
+    cat > "$TMP/wt8.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn main() -> i32 {
+    var b: i32 = 0;
+    var j: i32 = 0;
+    while (j < 200000) {
+        b = b + j;
+        j += 1;
+    }
+    io.print_int(b as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+    ow_trap "$TMP/wt1.z" annotated-i32-store
+    ow_trap "$TMP/wt2.z" annotated-i32-midexpr
+    ow_trap "$TMP/wt3.z" annotated-u8
+    ow_trap "$TMP/wt4.z" annotated-i32-after-call
+    ow_trap "$TMP/wt5.z" annotated-i64
+    ow_trap "$TMP/wt6.z" unannotated-i32-ladder
+    ow_trap "$TMP/wt7.z" unannotated-i32-after-call
+    ow_trap "$TMP/wt8.z" loop-accumulation
+
+    if [ -z "$ow_bad" ]; then
+        ok "unannotated local widths: wide literals after a call no longer false-trap (opt_widelit.z, 6 positions, 9 pinned lines byte-identical to the reference; the original minimal shape prints 7/9000000009 instead of rc=134) while genuine overflow still traps - $wt_ok/$wt_n must-trap programs (annotated i32/i64/u8, unannotated i32 ladder, after-call variants, loop accumulation) exit 134 in BOTH channels with byte-identical output"
+    else
+        bad "unannotated local widths regressed:$ow_bad"
+    fi
+else
+    bad "unannotated local widths: backend missing"
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo

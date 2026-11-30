@@ -1,0 +1,66 @@
+module main;
+
+import std.io;
+
+// **无标注的宽整数字面量局部量**（M3-289 第 2 轮修的**假陷阱**）：
+//   * 函数里先有一次调用（会被内联试探），再声明无标注的宽字面量局部量 —— 过去会
+//     继承试探登记回滚后残留的 `i32` 宽度码，于是对宽字面量做 i32 存储检查 ⇒
+//     `z panic: integer overflow`（参考打印 9000000009）——**误报**，与漏报同样是缺陷；
+//   * 这里覆盖 `let` / `var` / 负数 / 循环体内 / 直接作实参 / 作返回值 六种位置；
+//   * 无标注的**窄**字面量局部量仍然是 i32（参考实现的推断阶梯 `int_infer_ladder`），
+//     它的溢出**必须**陷阱 —— 这一半由门禁 139 的 must-trap 组守着（陷阱程序不放进本用例）。
+fn tap(x: i32) -> i32 {
+    return x;
+}
+
+fn wide_value() -> i64 {
+    return 9000000009;
+}
+
+fn take(x: i64) -> i64 {
+    return x;
+}
+
+fn main() -> !void {
+    // ① 前置调用 + 无标注宽字面量（原缺陷的最小形状）
+    io.print_int(tap(7) as i64);
+    io.newline();
+    let w = 9000000009;
+    io.print_int(w);
+    io.newline();
+
+    // ② 前置调用之后的 `var` + 被赋值
+    var v = 9000000010;
+    v = v + 1;
+    io.print_int(v);
+    io.newline();
+
+    // ③ 负数宽字面量
+    let neg = -9000000009;
+    io.print_int(neg);
+    io.newline();
+
+    // ④ 循环体内的无标注宽字面量
+    var i: i32 = 0;
+    var sum: i64 = 0;
+    while (i < 3) {
+        let k = 9000000011;
+        sum = sum + k;
+        i = i + 1;
+    }
+    io.print_int(sum);
+    io.newline();
+
+    // ⑤ 宽字面量直接作实参 / 作返回值
+    io.print_int(take(9000000012));
+    io.newline();
+    io.print_int(wide_value());
+    io.newline();
+
+    // ⑥ 无标注的普通窄局部量：仍然是 i32（推断阶梯最低档），值照常正确
+    let n = 42;
+    io.print_int(n as i64);
+    io.newline();
+
+    io.println("opt_widelit: done");
+}

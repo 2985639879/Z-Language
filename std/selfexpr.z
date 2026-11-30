@@ -6839,6 +6839,42 @@ fn fe_sym_find(so: *mut usize, sl: *mut usize, ns: usize, src: str, off: usize, 
     return last;
 }
 
+/// **回滚符号登记**：`*ns` 退回 `snap`，并把退回区间的 per-符号表**一起清零**。
+///
+/// 为什么必须连表一起清（M3-289 第 2 轮，实测的**假陷阱**）：本后端有多处"**试探性登记**"
+/// —— `fe_try_inline_vars` / `fe_try_inline` 的内联试探、块 / match arm / catch handler /
+/// `for` 循环变量的作用域退出 —— 它们先照常登记符号（`SW` 写声明宽度码、`ELEM`/`ARR`/
+/// `ETO`/… 写元素信息），再 `*ns = snap` 把计数退回去。**只退计数不清表**，下一个新建的
+/// 局部量（下标一定被重用：符号下标每函数从 0 重新编号）就会顶着上一个试探登记留下的
+/// 宽度码。实测症状：
+///
+///   fn f(x: i32) -> i32 { return x; }
+///   io.print_int(f(7) as i64);   // 内联试探给形参 x 登记 SW = 65（i32），随后回滚
+///   let w = 9000000009;          // w 拿到同一个下标 ⇒ 继承 65 ⇒ 对宽字面量做 i32 检查
+///
+/// ⇒ **假陷阱**（`z panic: integer overflow` + rc=134，而参考打印 `9000000009`）。
+/// "宁可不报，不可误报"：误报和漏报同样是缺陷，所以这里按根因修（回滚必须连表一起回滚），
+/// 而不是在存储点放宽判据（那会放过**真**溢出）。
+fn fe_sym_rollback(ctx: *mut usize, so: *mut usize, sl: *mut usize, ns: *mut usize, snap: usize) -> void {
+    var i = snap;
+    while (i < *ns) {
+        *(so + i) = 0;
+        * (sl + i) = 0; // 墓碑：长度 0 的条目永远不会被 fe_sym_find 命中（与 `if |v|` 同一做法）
+        * (ctx + FE_CTX_VKIND + i) = usize_max();
+        * (ctx + FE_CTX_VBASE + i) = 0;
+        * (ctx + FE_CTX_ARR + i) = 0;
+        * (ctx + FE_CTX_U8SL + i) = 0;
+        * (ctx + FE_CTX_ELEM + i) = 0;
+        * (ctx + FE_CTX_AELEM + i) = 0;
+        * (ctx + FE_CTX_ETO + i) = 0;
+        * (ctx + FE_CTX_ETL + i) = 0;
+        * (ctx + FE_CTX_U64W + i) = 0;
+        * (ctx + FE_CTX_SW + i) = 0;
+        i += 1;
+    }
+    * ns = snap;
+}
+
 /// 按**操作要求**消歧（M3-288 第 96 轮）：`@len(x)` 只对 `str` / 切片 / 定长数组有意义，
 /// 所以同名符号有多行时**优先选种类匹配的那一行**（取最后一个匹配）。后端源码大量依赖
 /// "块内声明在块外仍可见"（泄漏行），加上同名遮蔽后同名行可能有多个；普通查找会选到标量行，
@@ -7924,6 +7960,86 @@ fn fe_i64max_digit(k: usize) -> u8 {
         return 53;
     }
     return 52; // k == 12：'4'
+}
+
+/// 十进制数字串 `src[d0..d1)`（**已去掉前导零**）是否 ≤ 同长度的十进制串 `lim`？
+/// 纯文本逐位比较，不做整数运算（超范围字面量在编译器自己身上做 `v*10+d` 会自陷）。
+fn fe_digits_le(src: str, d0: usize, d1: usize, lim: str) -> bool {
+    if (d1 - d0 != @len(lim)) {
+        return (d1 - d0) < @len(lim);
+    }
+    var k: usize = 0;
+    while (k < @len(lim)) {
+        if (src[d0 + k] > lim[k]) {
+            return false;
+        }
+        if (src[d0 + k] < lim[k]) {
+            return true;
+        }
+        k += 1;
+    }
+    return true; // 恰好相等
+}
+
+/// **无标注局部量的初值宽度码**（参考实现 `int_infer_ladder` 的推断阶梯，
+/// 见 `tests/cases/int_infer_ladder.z`：装得进 i32 → i32，否则 i64；再大是 u64）。
+///
+/// 只认"**纯十进制字面量**"（可选一个前导 `-`，允许前导零）：其它初值形态一律返回 0
+/// （= 宽度未知、不登记、不检查）—— **不猜**。
+/// 为什么需要它（M3-289 第 2 轮）：不登记宽度就**没有**窄型溢出检查，而参考实现会给
+/// `var a = 2147483647;` 推断 i32 并在 `a = a + 1;` 上陷阱 —— 我们静默绕回成 2147483648，
+/// 这是**漏报**（比误报更严重）。反过来也不能瞎登记（登记宽了漏检查、登记窄了假陷阱），
+/// 所以只按参考实现同一条阶梯、且只对纯字面量。
+/// 返回：65 = i32、129 = i64、0 = 说不清（含 > i64 的 u64 字面量：那一档本后端不登记宽度）。
+fn fe_lit_wcode(src: str, from: usize, to: usize) -> usize {
+    var p = from;
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    var e = to;
+    while (e > p and fe_is_space_byte(src[e - 1])) {
+        e -= 1;
+    }
+    var neg = false;
+    if (p < e and src[p] == 45) {
+        neg = true;
+        p += 1;
+    }
+    let d0 = p;
+    var ndig: usize = 0;
+    while (p < e) {
+        let ch = src[p];
+        if (ch < 48 or ch > 57) {
+            return 0; // 不是纯十进制字面量（`1.5` / `0x1f` / `x + 1` / 调用…）：不猜
+        }
+        ndig += 1;
+        p += 1;
+    }
+    if (ndig == 0 or p != e) {
+        return 0;
+    }
+    var q = d0;
+    while (q + 1 < e and src[q] == 48) {
+        q += 1; // 去前导零（保留最后一位，`0` 本身算一位）
+    }
+    // 上下界直接写字面量（**不放进 `str` 局部量**：`--cc=self` 对"str 局部量 + 赋值"
+    // 没有产生式，写进去会让这个函数自己都编不过 —— 实测自举 stage-1 就停在这里）。
+    if (neg) {
+        if (fe_digits_le(src, q, e, "2147483648")) {
+            return 65; // i32（负数下限 -2147483648）
+        }
+        if (fe_digits_le(src, q, e, "9223372036854775808")) {
+            return 129; // i64
+        }
+        return 0;
+    }
+    if (fe_digits_le(src, q, e, "2147483647")) {
+        return 65; // i32
+    }
+    if (fe_digits_le(src, q, e, "9223372036854775807")) {
+        return 129; // i64
+    }
+    return 0; // > i64（u64 档）：本后端不登记宽度（不猜）
 }
 
 /// 十进制数字串 `src[from..to)` 是否 **> 2^63-1**（i64 上界，也就是"只有 u64/usize 装得下"）。
@@ -18067,7 +18183,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 return c;
             }
             * (ctx + FE_CTX_SLOT) = tpsc;
-            * ns = nssc;
+            fe_sym_rollback(ctx, so, sl, ns, nssc);
             continue;
         }
         // "最后一条语句"标志：在**块终止判定之后**、语句开头清 0，`return` 分支置 1、
@@ -19769,7 +19885,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 if (ce_peek(src, *pos) == 125) {
                     *pos += 1;
                 }
-                * ns = ns_arm;
+                fe_sym_rollback(ctx, so, sl, ns, ns_arm);
                 // 该分支是否一定带走控制流（分支块的最后一条语句是 return；嵌套 match 会把
                 // 同一事实递归地写进 FE_CTX_LASTK 的对应深度格）
                 if (*(ctx + FE_CTX_LASTK + depth + 1) != 1) {
@@ -20230,7 +20346,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     bk6 += 1;
                 }
             }
-            * ns = nidx6;
+            fe_sym_rollback(ctx, so, sl, ns, nidx6);
             continue;
         }
 
@@ -23213,7 +23329,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                             return c;
                         }
                         * pos += 1;
-                        * ns = nse5;
+                        fe_sym_rollback(ctx, so, sl, ns, nse5);
                         put32le(code, jends5 + 1, ((c as i64) - ((jends5 + 5) as i64)) as u32);
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
@@ -23310,7 +23426,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                             return c;
                         }
                         * pos += 1;
-                        * ns = nseE5;
+                        fe_sym_rollback(ctx, so, sl, ns, nseE5);
                         put32le(code, jende5 + 1, ((c as i64) - ((jende5 + 5) as i64)) as u32);
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
@@ -23428,7 +23544,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         }
                         * pos += 1;
                         // handler 的 return 已经把控制流带走：这里只回填成功路径的出口
-                        * ns = ns_save5;
+                        fe_sym_rollback(ctx, so, sl, ns, ns_save5);
                         put32le(code, jend5 + 1, ((c as i64) - ((jend5 + 5) as i64)) as u32);
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
@@ -23443,7 +23559,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         return c;
                     }
                     c = cg_store_slot(code, c, cslot5); // handler 的值 → 结果槽
-                    * ns = ns_save5;
+                    fe_sym_rollback(ctx, so, sl, ns, ns_save5);
                     put32le(code, jend5 + 1, ((c as i64) - ((jend5 + 5) as i64)) as u32);
                     ce_skip_ws(src, pos);
                     if (ce_peek(src, *pos) == 59) {
@@ -23706,7 +23822,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         return c;
                     }
                     * pos += 1;
-                    * ns = ns_s9;
+                    fe_sym_rollback(ctx, so, sl, ns, ns_s9);
                     put32le(code, jend9 + 1, ((c as i64) - ((jend9 + 5) as i64)) as u32);
                     ce_skip_ws(src, pos);
                     if (ce_peek(src, *pos) == 59) {
@@ -24508,6 +24624,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             }
         }
         var sym: usize = fe_sym_find(so, sl, *ns, src, vo, vl);
+        var sym_new: bool = false;
         if (sym == usize_max()) {
             if (not is_let or fe_sym_full(*ns)) {
                 *err = true;
@@ -24523,6 +24640,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 return c;
             }
             sym = *ns;
+            sym_new = true;
             * (so + sym) = vo;
             * (sl + sym) = vl;
             if (init_hptr) {
@@ -24590,6 +24708,10 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             var wcode: usize = 0;
             if (is_let and ann_e > ann_o) {
                 wcode = fe_annot_ty_code(src, ann_o, ann_e);
+            } else if (is_let and sym_new) {
+                // **无标注的新声明**：宽度只由**本声明的初值**决定（参考实现的推断阶梯），
+                // 绝不读符号表 —— 那一格的 SW 只能是"上一个占用同下标的符号"的残留。
+                wcode = fe_lit_wcode(src, wstart, *pos);
             } else if (sym != usize_max()) {
                 wcode = *(ctx + FE_CTX_SW + sym);
             }
@@ -28110,7 +28232,7 @@ fn fe_try_inline_vars(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize
         }
     }
     if (full) {
-        *ns = ns_snap;
+        fe_sym_rollback(ctx, so, sl, ns, ns_snap);
         * (ctx + FE_CTX_SLOT) = slot_snap;
         return false;
     }
@@ -28118,7 +28240,7 @@ fn fe_try_inline_vars(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize
     c = fe_expr(code, c, src, &mut pb, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
         ctl, nc, ctx);
     let ok2 = not *err;
-    * ns = ns_snap;
+    fe_sym_rollback(ctx, so, sl, ns, ns_snap);
     * (ctx + FE_CTX_SLOT) = slot_snap;
     if (not ok2) {
         *err = err_snap;
@@ -28296,7 +28418,7 @@ fn fe_try_inline(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize, nar
         }
     }
     if (full) {
-        *ns = ns_snap;
+        fe_sym_rollback(ctx, so, sl, ns, ns_snap);
         * (ctx + FE_CTX_SLOT) = slot_snap;
         return false;
     }
@@ -28304,7 +28426,7 @@ fn fe_try_inline(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize, nar
     c = fe_expr(code, c, src, &mut pb, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
         ctl, nc, ctx);
     let ok = not *err;
-    * ns = ns_snap;
+    fe_sym_rollback(ctx, so, sl, ns, ns_snap);
     * (ctx + FE_CTX_SLOT) = slot_snap;
     if (not ok) {
         *err = err_snap;
