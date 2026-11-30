@@ -1,0 +1,231 @@
+// f64 **切片元素**的顺序（M3-288：`--cc=self` 曾把切片元素当整数位模式比）。
+//
+// 背景（与 `opt_arrf64.z` 同一条病灶，但走另一条登记路径）：定长数组那条链在上一轮
+// 修好了（元素类型码 `FE_CTX_AELEM` + `fe_range_is_f64` 判据 ③），切片当时**没覆盖**：
+//   * `[]T` 形参的元素**类型片段**（`FE_CTX_ETO/ETL`）从来没登记 ⇒ `for x in a` 的
+//     **循环变量无宽度**（`x as i64` 把 IEEE 位模式原样当整数）；
+//   * 局部切片视图 `let s = arr[0..];` 更是四样全无（`AELEM`/`ETO`/`ETL`/`SW` 都是 0、
+//     `ARR` 还是 0）⇒ `s[0] < s[1]` 按位模式整数比（-1.0 < -3.0 于是判真）、
+//     `s[2] as i64` 把位模式**重解释**成整数（4.5 ⇒ 4616752568008179712）。
+// 后果全是**静默错值**（不是拒绝），所以钉在这里**逐字节**比对参考实现。
+//
+// 覆盖：
+//   ① `[]f64` 形参：元素 vs 元素（两侧都是下标读）
+//   ② `[]f64` 形参：元素参与的 `as` / 加法 / 一元负（下标是变量）
+//   ③ `[]f64` 形参：`for x in a` 的**循环变量**（`x as i64` 是唯一证据：范围里既没有
+//      浮点字面量、也没有别的 f64 变量可以"顺带"把它染成 f64）
+//   ④ `[]f64` 形参：元素 vs **f64 变量阈值**（-1.0 > -2.0 为真、-3.0 > -2.0 为假；
+//      按位模式整数比会正好相反）
+//   ⑤ 局部切片视图 `let s: []f64 = arr[0..];`（源 = 局部定长数组），含**写穿**
+//   ⑥ 局部切片视图（源 = `[N]f64` **形参**：元素类型码在形参序言里登记）
+//   ⑦ 局部切片视图（源 = `[N]f64` **数组字面量**）
+//   ⑧ 无标注的视图 `let s = arr[0..];`
+//   ⑨ **必须不变**的对照：`[]i64` 切片仍是整数比较；同函数里 f64 视图后面紧跟 i32 视图
+//      不会串味（`AELEM` 是定宽 per-符号表，靠"每函数整体清零 + 视图照抄源数组"两条纪律）。
+module main;
+import std.io;
+
+// ① 元素 vs 元素
+fn elem_order(a: []f64) -> i64 {
+    if (a[0] < a[1]) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    if (a[0] > a[1]) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    if (a[2] > a[0]) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    return 0;
+}
+
+// ② `as` / 加法 / 一元负（下标是变量）
+fn elem_ops(a: []f64) -> i64 {
+    var i: usize = 0;
+    while (i < @len(a)) {
+        io.print_int(a[i] as i64);
+        io.newline();
+        io.print_int((a[i] + 1.0) as i64);
+        io.newline();
+        io.print_int((0.0 - a[i]) as i64);
+        io.newline();
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ③ 循环变量本身（`x as i64` 是整个范围里**唯一**的 f64 证据）
+fn iter_dump(a: []f64) -> i64 {
+    for x in a {
+        io.print_int(x as i64);
+        io.newline();
+    }
+    return 0;
+}
+
+// ④ 元素 vs f64 变量阈值（`for` / `while` 两条遍历路径各数一次）
+fn elem_above(a: []f64, t: f64) -> i64 {
+    var n: i64 = 0;
+    var i: usize = 0;
+    while (i < @len(a)) {
+        if (a[i] > t) {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    io.print_int(n);
+    io.newline();
+    var m: i64 = 0;
+    for x in a {
+        if (x > t) {
+            m = m + 1;
+        }
+    }
+    io.print_int(m);
+    io.newline();
+    return 0;
+}
+
+// ⑤ 局部视图（源 = 局部定长数组）+ 写穿
+fn view_of_local() -> i64 {
+    var arr: [3]f64;
+    arr[0] = 0.0 - 1.0;
+    arr[1] = 0.0 - 3.0;
+    arr[2] = 4.5;
+    var s: []f64 = arr[0..];
+    if (s[0] < s[1]) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    io.print_int(s[2] as i64);
+    io.newline();
+    s[2] = 0.0 - 8.0;
+    io.print_int(arr[2] as i64);
+    io.newline();
+    return 0;
+}
+
+// ⑥ 局部视图（源 = `[N]f64` 形参）
+fn view_of_param(p: [3]f64) -> i64 {
+    let s: []f64 = p[0..];
+    if (s[0] < s[1]) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    io.print_int(s[1] as i64);
+    io.newline();
+    return 0;
+}
+
+// ⑦ 局部视图（源 = 数组字面量）
+fn view_of_literal() -> i64 {
+    let xs = [3]f64{ 0.0 - 1.0, 0.0 - 3.0, 4.5 };
+    let s: []f64 = xs[0..];
+    io.print_int(s[2] as i64);
+    io.newline();
+    if (s[0] > s[1]) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    return 0;
+}
+
+// ⑧ 无标注的视图
+fn view_untyped() -> i64 {
+    var arr: [2]f64;
+    arr[0] = 0.0 - 1.0;
+    arr[1] = 0.0 - 3.0;
+    let s = arr[0..];
+    if (s[0] > s[1]) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    io.print_int(s[1] as i64);
+    io.newline();
+    return 0;
+}
+
+// ⑨ 对照：`[]i64` 形参（比较 / `for` / 下标读全是整数语义）
+fn i64_order(a: []i64) -> i64 {
+    if (a[0] < a[1]) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    var n: i64 = 0;
+    for x in a {
+        if (x > 0 - 2) {
+            n = n + 1;
+        }
+    }
+    io.print_int(n);
+    io.newline();
+    io.print_int(a[2]);
+    io.newline();
+    return 0;
+}
+
+// ⑨ 对照：同函数里 f64 视图后面紧跟 i32 视图（元素类型码不得串味）
+fn mixed_slices() -> i64 {
+    var fa: [2]f64;
+    fa[0] = 0.0 - 1.0;
+    fa[1] = 0.0 - 3.0;
+    let fs1: []f64 = fa[0..];
+    var ia: [2]i32;
+    ia[0] = 0 - 1;
+    ia[1] = 0 - 3;
+    let is1: []i32 = ia[0..];
+    if (fs1[0] < fs1[1]) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    if (is1[0] < is1[1]) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    return 0;
+}
+
+fn main() -> i32 {
+    var arr: [3]f64;
+    arr[0] = 0.0 - 1.0;
+    arr[1] = 0.0 - 3.0;
+    arr[2] = 4.5;
+    io.print_int(elem_order(arr[0..]));
+    io.print_int(elem_ops(arr[0..]));
+    io.print_int(iter_dump(arr[0..]));
+    io.print_int(elem_above(arr[0..], 0.0 - 2.0));
+    io.print_int(view_of_local());
+    io.print_int(view_of_param(arr));
+    io.print_int(view_of_literal());
+    io.print_int(view_untyped());
+    var ib: [3]i64;
+    ib[0] = 0 - 1;
+    ib[1] = 0 - 3;
+    ib[2] = 9;
+    io.print_int(i64_order(ib[0..]));
+    io.print_int(mixed_slices());
+    return 0;
+}

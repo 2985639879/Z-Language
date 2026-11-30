@@ -12223,6 +12223,44 @@ else
     bad "f64 array elements: backend missing"
 fi
 
+# ---------------------------------------------------------------------------
+# 134) **f64 切片元素的顺序**（M3-288）：`[]f64` 的 `a[0] > a[1]` / `a[i] as i64` /
+#      `for x in a`（循环变量）都必须按**浮点**处理。上一轮（133）只修了定长数组，
+#      切片当时漏了：`[]T` 形参的元素类型片段（`ETO`/`ETL`）没登记 ⇒ `for x in a` 的
+#      循环变量无宽度；局部切片视图 `let s = arr[0..];` 连元素类型码都没有 ⇒ 元素比较
+#      按 IEEE 位模式当**有符号整数**比（-1.0 < -3.0 判真）、`4.5 as i64` 给出
+#      4616752568008179712 —— 全是**静默错值**。用例在
+#      `tests/selfhost/progs/opt_slicef64.z`（同一条用例也走 gate 100 的 selfhost_validate），
+#      这里再要求**逐字节一致**，并把头三行钉成 `0` / `1` / `1`（位模式比会给 `1` / `0` / `1`）。
+echo "== 134) f64 slice elements compare as floats (slice param, local view, \`for\` loop variable) =="
+if [ -x "$TMP/zself" ]; then
+    sf64="$ROOT/tests/selfhost/progs/opt_slicef64.z"
+    sf64_bad=""
+    rm -f "$TMP/slicef64.bin"
+    if ! "$Z" build "$sf64" -o "$TMP/slicef64.ref" >"$TMP/slicef64.reflog" 2>&1; then
+        sf64_bad="ref-build"
+    elif ! "$TMP/zself" "$TMP/slicef64.bin" "@$sf64" >"$TMP/slicef64.selflog" 2>&1; then
+        sf64_bad="self-build:$(tail -1 "$TMP/slicef64.selflog")"
+    else
+        chmod +x "$TMP/slicef64.ref" "$TMP/slicef64.bin" 2>/dev/null || true
+        "$TMP/slicef64.ref" > "$TMP/slicef64.refout" 2>&1 || true
+        "$TMP/slicef64.bin" > "$TMP/slicef64.selfout" 2>&1 || true
+        cmp -s "$TMP/slicef64.refout" "$TMP/slicef64.selfout" || sf64_bad="stdout-diff"
+        # 钉住头三行：`-1.0 < -3.0` 为假、`-1.0 > -3.0` 为真、`4.5 > -1.0` 为真
+        # （按位模式的整数比较会正好给 1 / 0 / 1 里至少一处相反）
+        printf '0\n1\n1\n' > "$TMP/slicef64.pin"
+        head -3 "$TMP/slicef64.selfout" > "$TMP/slicef64.head" 2>/dev/null || true
+        cmp -s "$TMP/slicef64.pin" "$TMP/slicef64.head" || sf64_bad="$sf64_bad pinned-0-1-1-missing"
+    fi
+    if [ -z "$sf64_bad" ]; then
+        ok "f64 slice elements: comparisons / \`as\` / \`+\` / unary minus on \`[]f64\` elements (slice param, local view of array/param/literal, unannotated view) and the \`for x in xs\` loop variable match the reference byte for byte; -1.0 < -3.0 pinned false, and an i64/i32 slice right after an f64 slice still compares as integers"
+    else
+        bad "f64 slice element ordering regressed:$sf64_bad"
+    fi
+else
+    bad "f64 slice elements: backend missing"
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo

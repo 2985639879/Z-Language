@@ -4341,6 +4341,13 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             // 元素**类型码**（`[N]f64` ⇒ 256）同理：漏清就会让本函数的整数数组顶着上一个
             // 函数同下标 f64 数组的元素类型，`a[i] > b[i]` 被当浮点比 —— 静默算错。
             * (ctx + FE_CTX_AELEM + zarr9) = 0;
+            // **元素类型片段**（`ETO`/`ETL`：`for x in xs` 的循环变量宽度**只**看这两格）
+            // 必须一起清：`let t = "…"; for c in t` 这类**字符串值**符号不会登记它们，
+            // 若不清，上一个函数同下标数组留下的 `"f64"` 就会让循环变量变成浮点 ——
+            // `c + 1` 于是走 `addsd`（静默错值）。与 ARR/U8SL/ELEM/AELEM 同一个纪律：
+            // 符号下标每函数从 0 重新编号，靠"每处登记都记得写 0"不可靠。
+            * (ctx + FE_CTX_ETO + zarr9) = 0;
+            * (ctx + FE_CTX_ETL + zarr9) = 0;
             zarr9 += 1;
         }
         // 形参名
@@ -5266,6 +5273,26 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                     *(ctx + FE_CTX_VKIND + pidx) = FE_VK_SLICE;
                 }
                 * (ctx + FE_CTX_VBASE + pidx) = base;
+                // **切片形参的元素类型（M3-288）**：`[]f64` 的元素**类型码**记进
+                // `FE_CTX_AELEM`、元素**类型片段**记进 `FE_CTX_ETO`/`FE_CTX_ETL`。
+                // 为什么必须登记（三条都是实测出来的静默错值/隐患）：
+                //   ① `for x in a` 的循环变量宽度取的是**被遍历符号的** `ETO`/`ETL`
+                //      （见循环变量登记处）。`[]T` 形参的 `sym_tyo/tyl` 记的是**元素**
+                //      类型文本，所以下面那句 `fe_elem_ty_span(ty_p, ty_e)` 找不到 `[`
+                //      ⇒ 这两格一直是 0 ⇒ 循环变量无类型 ⇒ `x > 0.0 - 2.0` 落到整型
+                //      `cmp`，把 IEEE 位模式当有符号整数比（实测：`[]f64` 形参里 `for`
+                //      数出 0、参考数出 2）。
+                //   ② `fe_range_is_f64` 的判据 ③ 读的是 `AELEM`。切片过去只靠
+                //      "元素类型码恰好被当成**符号自身**的宽度记进 `SW`"这条历史巧合，
+                //      现在与定长数组共用同一张"元素类型码"表，判据只有一条。
+                //   ③ `str` 形参在这条路径上**同布局**：`fe_ty_code("str")` = 0、
+                //      `fe_ty_width` 也不认它 ⇒ 本段对 `str` 无副作用（VKIND 仍是
+                //      FE_VK_STRLIT，下标仍按字节走）。
+                if (ty_e > ty_p) {
+                    *(ctx + FE_CTX_ETO + pidx) = ty_p;
+                    * (ctx + FE_CTX_ETL + pidx) = ty_e - ty_p;
+                    * (ctx + FE_CTX_AELEM + pidx) = fe_ty_code(src, ty_p, ty_e - ty_p);
+                }
                 if (preg + 1 >= FE_MAX_ARGS) {
                     fe_diag("selfexpr", "error[E0901]: `", src, no, nl,
                         "` 的切片/`str` 形参超出了实参上限 FE_MAX_ARGS —— 具名拒绝");
@@ -5347,13 +5374,20 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 };
                 * (ctx + FE_CTX_VBASE + pidx) = base;
                 * (ctx + FE_CTX_ARR + pidx) = na;
-                // **元素类型码**（`fn f(a: [N]f64)`）：数组形参的符号本身 SW = 0（数组整体
-                // 不是标量），所以 `a[0] > a[1]` 的比较/算术要判 f64 只能靠这一格。取
-                // `fe_elem_ty_span` 给出的元素类型文本 → `fe_ty_code`（f64 ⇒ 256）。
-                var aeo2: usize = 0;
-                var ael2: usize = 0;
-                if (fe_elem_ty_span(src, ty_p, ty_e, &mut aeo2, &mut ael2)) {
-                    *(ctx + FE_CTX_AELEM + pidx) = fe_ty_code(src, aeo2, ael2);
+                // **元素类型码 / 元素类型片段**（`fn f(a: [N]f64)`）：`a[0] > a[1]`、
+                // `a[0] as i64`、`for x in a`（**没有**浮点字面量可依的形态）要判 f64
+                // 只能靠这两格。
+                // **注意 `ty_p..ty_e` 就是元素类型文本本身**（不是 `[N]f64`）：形参扫描
+                // 对 `[N]T` 只把 `T` 记进 `sym_tyo/tyl`（见形参扫描的"数组形参 `[N]T`"），
+                // 所以下面这句以前调的 `fe_elem_ty_span`（找 `[… ]`）**永远返回 false**
+                // —— 那段代码是**死代码**，`AELEM` 一直是 0，`for x in a` 的循环变量因此
+                // 没有宽度（`x > t` 落到整型 `cmp`，把 IEEE 位模式当有符号整数比：
+                // 静默错值）。现在直接取 `ty_p..ty_e`，并把 `ETO`/`ETL` 一起登记，
+                // 让定长数组形参与定长数组**局部变量**（声明处登记那三格）完全同构。
+                if (ty_e > ty_p) {
+                    *(ctx + FE_CTX_ETO + pidx) = ty_p;
+                    * (ctx + FE_CTX_ETL + pidx) = ty_e - ty_p;
+                    * (ctx + FE_CTX_AELEM + pidx) = fe_ty_code(src, ty_p, ty_e - ty_p);
                 }
                 var ak: usize = 0;
                 while (ak < ntot) {
@@ -6456,11 +6490,20 @@ const FE_CTX_JCMP_CC: usize = 78624; // setcc 操作码（取反的 jcc = ((cc -
 /// （a 是 `[N]f64`）里唯一的证据只剩"`a` 是数组"—— `fe_range_is_f64` 过去因此判成整数比较，
 /// 把 IEEE 位模式当**有符号整数**比：负数越大位模式越大 ⇒ **顺序整个反了**（静默错值，
 /// 参考通道给 1/0、自举通道给 0/1）。ARR/U8SL/ELEM 只记形状，没有一个格子写"元素是 f64"。
-/// `fe_range_is_f64` 的判据 ③ 就是"标识符后紧跟 `[` + ARR > 0 + 本表 == FE_TY_F64"。
+/// `fe_range_is_f64` 的判据 ③ 就是"标识符后紧跟 `[` + 符号是**定长数组或切片** + 本表 ==
+/// FE_TY_F64"（切片的形状门禁是 `VKIND == FE_VK_SLICE`）。
 ///
-/// 这是 per-符号定宽表，与 `FE_CTX_ARR`/`FE_CTX_U8SL`/`FE_CTX_ELEM` **同一个纪律**：
-/// 每函数在形参扫描**之前**整体清零（符号下标每函数从 0 重编号，不清就会把上一个函数的
-/// 元素类型静默继承到本函数的同下标符号上 —— 那会拿 f64 比较去吃整数数组）。
+/// 登记处（缺一处就静默错值一处，见 `tests/selfhost/progs/opt_arrf64.z` 与
+/// `opt_slicef64.z`）：定长数组的无初始化声明、数组字面量、`[N]T` **形参**序言、
+/// 被调方 `-> [N]T` 的调用点；**切片**侧是 `[]T` 形参序言、以及局部视图
+/// `let s = arr[0..];`（照抄源数组的三格：`AELEM`/`ETO`/`ETL`）。
+/// 注意 `[]T` / `[N]T` 形参的 `sym_tyo/tyl` 记的都是**元素**类型文本（不是 `[…]T` 整段），
+/// 所以形参序言里直接用 `ty_p..ty_e` 当元素类型，别再去 `fe_elem_ty_span` 找 `[`。
+///
+/// 这是 per-符号定宽表，与 `FE_CTX_ARR`/`FE_CTX_U8SL`/`FE_CTX_ELEM`/`FE_CTX_ETO`/
+/// `FE_CTX_ETL` **同一个纪律**：每函数在形参扫描**之前**整体清零（符号下标每函数从 0
+/// 重编号，不清就会把上一个函数的元素类型静默继承到本函数的同下标符号上 —— 那会拿 f64
+/// 比较去吃整数数组）。
 const FE_CTX_AELEM: usize = 78625;
 const FE_CTX_SIZE: usize = 79649; // = FE_CTX_AELEM(78625) + FE_MAX_SYMS(1024)
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
@@ -20918,6 +20961,21 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                                         }
                                         * (ctx + FE_CTX_ELEM + nidx7) = avk7 + 1;
                                     }
+                                    // **元素类型码 / 元素类型片段从源数组继承（M3-288）**：
+                                    // `let s = arr[0..];` 的 `s` 是 `arr` 的一个**视图**，
+                                    // 元素类型就是 `arr` 的元素类型，所以两格必须照抄。
+                                    // 不继承的后果是**静默错值**（实测，参考 vs 自举）：
+                                    //   * `s[0] > s[1]`（arr 是 `[3]f64`）走整型 `cmp` ——
+                                    //     IEEE 位模式当有符号整数比，负数顺序全反（参考 1、自举 0）；
+                                    //   * `s[2] as i64` 把位模式**重解释**成整数（参考 -2、
+                                    //     自举 -4611686018427387904）；
+                                    //   * `for x in s` 的循环变量宽度取的是切片的 `ETO`/`ETL`
+                                    //     （见循环变量登记处），这两格为 0 ⇒ 循环变量无类型。
+                                    // 这三格在每函数开头**整体清零**，所以照抄不会跨函数残留。
+                                    * (ctx + FE_CTX_AELEM + nidx7) = *(ctx + FE_CTX_AELEM +
+                                        asym7);
+                                    * (ctx + FE_CTX_ETO + nidx7) = *(ctx + FE_CTX_ETO + asym7);
+                                    * (ctx + FE_CTX_ETL + nidx7) = *(ctx + FE_CTX_ETL + asym7);
                                     * ns += 1;
                                     // 切片指针 = **元素 0 的字段 0**（升序布局的原点）；
                                     // 结构体元素每元素占 nf 个槽，原点必须按 nf 算
@@ -26280,8 +26338,13 @@ fn fe_range_is_f64(src: str, off: usize, end: usize, so: *mut usize, sl: *mut us
         //    `var a: [3]f64; … if (a[0] > a[1])` 里唯一标识符 `a` 是数组符号，SW = 0，
         //    于是整个比较落到按位模式的**整数**比较，负数越大位模式越大 ⇒ 顺序整个反转
         //    （参考给 1/0、自举给 0/1）。
-        //    判据里的 `ARR > 0` 是**安全网**：AELEM 是定宽 per-符号表，同一格被别的符号
-        //    复用（重登记）时可能残留，但残留只有在"符号确实是定长数组"时才会被信。
+        //    判据里的"形状门禁"是**安全网**：AELEM 是定宽 per-符号表，同一格被别的符号
+        //    复用（重登记）时可能残留，但残留只有在"符号确实是**定长数组**（`ARR > 0`）或
+        //    **切片**（`VKIND == FE_VK_SLICE`：`[]T` 形参、`let s = arr[0..]` 的局部视图）"
+        //    时才会被信。切片也必须放行（M3-288）：`let s = arr[0..];`（arr 是 `[3]f64`）
+        //    的 `s` 是 ARR == 0 的切片符号，过去因此整条判据不成立 ⇒ `s[0] > s[1]` 按位
+        //    模式整数比、`s[2] as i64` 重解释位模式（都是静默错值）。`str` 不会误命中：
+        //    它的 VKIND 是 FE_VK_STRLIT、元素类型码是 0。
         if (src[k] == 95 or (src[k] >= 97 and src[k] <= 122) or (src[k] >= 65 and src[k] <= 90)) {
             let io2 = k;
             let ia2 = sx_scan_ident(src, k);
@@ -26294,8 +26357,9 @@ fn fe_range_is_f64(src: str, off: usize, end: usize, so: *mut usize, sl: *mut us
                 while (kb < end and fe_is_space_byte(src[kb])) {
                     kb += 1;
                 }
-                if (kb < end and src[kb] == 91 and *(ctx + FE_CTX_ARR + sy) > 0 and *(ctx +
-                    FE_CTX_AELEM + sy) == FE_TY_F64) {
+                let shaped = *(ctx + FE_CTX_ARR + sy) > 0 or *(ctx + FE_CTX_VKIND + sy) == FE_VK_SLICE;
+                if (kb < end and src[kb] == 91 and shaped and *(ctx + FE_CTX_AELEM + sy) ==
+                    FE_TY_F64) {
                     return true;
                 }
             }
