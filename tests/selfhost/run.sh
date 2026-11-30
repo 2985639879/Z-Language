@@ -13536,6 +13536,33 @@ else
     bad "generic phase 3 (?T returns): backend missing"
 fi
 
+
+# ---------------------------------------------------------------------------
+# 144) **`str` 进聚合体** 的当前边界（M3-289 附 639）：这四种形状今天**必须具名拒绝**。
+#      将来实现它们时，这一节要**主动**改成"逐字节一致"，而不是让它悄悄变绿或悄悄变红。
+#      理由：两槽字段最危险的失败模式是"只拷 ptr 没拷 len"（静默错值），
+#      在实现之前必须先把"当前是拒绝"钉死。
+strcase=0
+strok=0
+printf 'module main;\nimport std.io;\nstruct S { value: str }\nfn main() -> i32 {\n    var s: S = S { value: "hello" };\n    io.println(s.value);\n    return 0;\n}\n' > "$TMP/sa1.z"
+printf 'module main;\nimport std.io;\nstruct P { tag: i32  name: str }\nfn main() -> i32 {\n    var p: P = P { tag: 7, name: "abcd" };\n    io.print_int(p.tag as i64); io.println(p.name);\n    return 0;\n}\n' > "$TMP/sa2.z"
+printf 'module main;\nimport std.io;\nstruct Box<T> { value: T }\nfn main() -> i32 {\n    var b: Box<str> = Box { value: "xyz" };\n    io.println(b.value);\n    return 0;\n}\n' > "$TMP/sa3.z"
+printf 'module main;\nimport std.io;\nenum Maybe<T> { none, some(T) }\nfn main() -> i32 {\n    var a: Maybe<str> = .some("q");\n    match a { .none => { io.println("n"); }, .some(x) => { io.println(x); } }\n    return 0;\n}\n' > "$TMP/sa4.z"
+for sf in "$TMP"/sa1.z "$TMP"/sa2.z "$TMP"/sa3.z "$TMP"/sa4.z; do
+    strcase=$((strcase + 1))
+    "$Z" build --cc=self "$sf" -o "$TMP/sa.bin" > "$TMP/sa.err" 2>&1
+    src=$?
+    rm -f "$TMP/sa.bin"
+    if [ "$src" -ne 0 ] && grep -q "error\[E09" "$TMP/sa.err"; then
+        strok=$((strok + 1))
+    fi
+done
+if [ "$strok" -eq "$strcase" ]; then
+    ok "str inside aggregates: all $strcase shapes (struct field, non-first str field, Box<str>, Maybe<str>) are refused BY NAME today - pinned so a future implementation must flip this deliberately"
+else
+    bad "str inside aggregates: only $strok of $strcase shapes refused by name (either implemented without updating this gate, or a silent failure appeared)"
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo

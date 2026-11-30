@@ -13686,3 +13686,31 @@ refused 一直是 19）。`generics.z` 是 `tests/cases` 里**第 6 复杂**的�
 
 门禁 **238/0**、三阶段 **rc=0/0 byte-identical**、语料 **113/0/1**、
 差分 **153/0/refused 18/unnamed 0**、`z check`×3 rc=0、`z fmt --check` rc=0、`docs_check` PASS。
+
+### 附 639 补充：把「`str` 进聚合体」的当前边界**钉进门禁**（门禁 **238 → 239**）
+
+第 1 步（`ST_NF` 槽数语义翻转）牵动 **34 处** `FE_CTX_ST_NF` 的使用（30 处当槽数、4 处当字段数），
+本轮可用预算不足以在"改完 + 三阶段 + 全门禁"一条链上安全完成 ⇒ 我自己也没有硬上。
+
+但**不能什么都不做**：`str` 字段最危险的失败模式是"只拷 ptr 没拷 len"（**静默错值**）。
+所以在实现之前，先用门禁把**当前边界**钉死 —— 新增第 **144** 节，对 4 种形状逐一断言"**必须具名拒绝**"：
+
+| 形状 | 断言 |
+|---|---|
+| `struct S { value: str }`（**首**字段是 str）| 具名拒绝 ✅ |
+| `struct P { tag: i32  name: str }`（str 在**非首**位置 —— 前缀和的关键）| 具名拒绝 ✅ |
+| `Box<str>`（泛型实参 = str）| 具名拒绝 ✅ |
+| `enum Maybe<str> { none, some(str) }`（枚举两槽载荷）| 具名拒绝 ✅ |
+
+```
+ok   str inside aggregates: all 4 shapes (struct field, non-first str field, Box<str>, Maybe<str>)
+     are refused BY NAME today - pinned so a future implementation must flip this deliberately
+门禁: 239 passed, 0 failed
+```
+
+**为什么这样钉**：将来实现 `str` 字段时，这一节会**变红**（形状能编了）——
+那是**好事**，它会强迫实现者**主动**把它改成"逐字节一致"，而不是让能力悄悄出现、
+或者更糟：让"只拷 ptr"的静默错值悄悄通过。
+
+**下一步（第 171 轮之后）**：按附 639 的 5 步计划做第 1 步，并把这一节从
+"必须拒绝"翻成"必须逐字节一致"。
