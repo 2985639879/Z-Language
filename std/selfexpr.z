@@ -23788,6 +23788,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
         //   边界（如实，都具名）：只支持**单槽标量**目标 —— 结构体 / 切片 / 枚举值 /
         //   定长数组要两格或按池寻址，显式拒绝，绝不半对。可空标注 `?T` 不走这里。
         if (cop == 0 and vl > 0 and not opt_ann and fe_kw(src, *pos, "if")) {
+            let ifo9 = *pos; // `if` 起点（"无标注 f64"的判据要用整条链的文本）
             var tsym9 = fe_sym_find(so, sl, *ns, src, vo, vl);
             var tslot9: usize = usize_max();
             if (tsym9 == usize_max()) {
@@ -23833,6 +23834,16 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             }
             * (ctx + FE_CTX_TAILK) = savk9;
             * (ctx + FE_CTX_TAILD) = savd9;
+            // **无标注的 f64 `if` 值**（M3-288 第 258 轮）：这条路径**自己**登记符号
+            // （`SW = 0`），不走下面 `let` 的登记处 —— 少了这一笔，`var z = if (c) { 1.5 }
+            // else { 2.5 };` 的 `z` 没有类型码，`z as i64` 就把 IEEE 位模式当整数
+            // （参考给 1、自举给 4609434218613702656）。判据 = 每个分支**块尾表达式**是 f64
+            // （`fe_ifexpr_is_f64`，条件与分支里的其它语句不参与）；判不出来就不登记。
+            if (*(ctx + FE_CTX_SW + tsym9) == 0 and *(ctx + FE_CTX_VKIND + tsym9) == usize_max()
+                and *(ctx + FE_CTX_ARR + tsym9) == 0 and *(ctx + FE_CTX_ELEM + tsym9) == 0 and
+                fe_ifexpr_is_f64(src, ifo9, *pos, so, sl, *ns, ctx)) {
+                *(ctx + FE_CTX_SW + tsym9) = FE_TY_F64;
+            }
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) == 59) {
                 *pos += 1;
@@ -24263,6 +24274,25 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         *(ctx + FE_CTX_ETO + sym) = eo3;
                         * (ctx + FE_CTX_ETL + sym) = el3;
                     }
+                }
+                // **无标注的 f64 局部量**（M3-288 第 258 轮）：`var m = 0.0 - 1.0;` 只由初值
+                // 决定类型，过去这条链上**没有任何一处**登记"m 是 f64"—— 于是后续
+                // `m > n` 按 IEEE 位模式的**整数**比较（负数顺序反转）、`m as i64` 把位模式
+                // **重解释**成整数（参考给 -1、自举给 -4616189618054758400），全是静默错值。
+                // 判据只用**已经对的** `fe_range_is_f64`（它现在还会按顶层 `as`/比较/被调方
+                // 返回类型定夺），并且只在"宽度未知、且是**普通单槽标量**"时补这一格：
+                //   * `wcode != 0` ⇒ 标注已经给出了整型宽度（`var x: i32 = …`），不碰；
+                //   * `VKIND/ARR/ELEM` 非默认 ⇒ 已是指针/数组/切片/可空/字符串，
+                //     各有自己的登记路径（`AELEM`/`ETO`/`ETL`/HPTR…），不碰；
+                //   * 初值里含 `..`（切片视图 `arr[0..]`）或 `&`（取址）⇒ 同上，不碰。
+                // 这一格写 FE_TY_F64 与 **f64 形参**（`fe_ty_code` 在形参序言里写 256）
+                // 同一个状态，既有读取方（`cg_wcheck_*` 只认 16/32/64/17/33/65、
+                // `rx_wclass` 只认 129/65/64/128）对它都是**空操作** —— 除了 f64 判据本身。
+                if (wcode == 0 and *(ctx + FE_CTX_VKIND + sym) == usize_max() and *(ctx +
+                    FE_CTX_ARR + sym) == 0 and *(ctx + FE_CTX_ELEM + sym) == 0 and not
+                    fe_range_has_view_shape(src, wstart, *pos) and fe_range_is_f64(src, wstart, *pos,
+                    so, sl, *ns, ctx)) {
+                    *(ctx + FE_CTX_SW + sym) = FE_TY_F64;
                 }
             }
         }
@@ -26321,12 +26351,349 @@ fn fe_range_wcode(src: str, off: usize, end: usize, so: *mut usize, sl: *mut usi
     return 0;
 }
 
-fn fe_range_is_f64(src: str, off: usize, end: usize, so: *mut usize, sl: *mut usize, n: usize,
-    ctx: *mut usize) -> bool {
+/// **被调方 `-> f64` 吗**（`fe_range_is_f64` 的判据 ⑥ 用）。
+///
+/// 先查函数表：`FE_CTX_FN_W` 记的就是返回类型的 `fe_ty_code`，`f64` ⇒ `FE_TY_F64`。
+/// 表里没有说明是**前向调用**（定义在调用点之后），回源码找 `fn NAME(` 的定义处再读一次
+/// —— 行走判据与 `fe_fn_ret_elem` 完全同一条（`fe_skip_pair` 跳形参表、认 `->`、读类型
+/// 标识符）。**判不出来一律 false**（保守方向是"退回整数旧行为"，绝不是"猜成浮点"）。
+fn fe_fn_ret_is_f64(ctx: *mut usize, src: str, off: usize, len: usize) -> bool {
+    if (len == 0) {
+        return false;
+    }
+    let n = *(ctx + FE_CTX_FN_N);
+    var i: usize = 0;
+    while (i < n) {
+        if (*(ctx + FE_CTX_FN_L + i) == len and str_eq_at(src, *(ctx + FE_CTX_FN_O + i), off,
+            len)) {
+            return *(ctx + FE_CTX_FN_W + i) == FE_TY_F64;
+        }
+        i += 1;
+    }
+    let d = fe_find_fn_def(src, off, len);
+    if (d == usize_max()) {
+        // 本程序的源码里找不到这个函数 ⇒ 只剩 **std.core 固定面**（`import std.core` 是内置
+        // 映射，core.z 的源码**不合并**进本程序）：`abs_f64` / `clamp_f64` 的返回值确实是
+        // f64（`fe_core_ret_is_f64`）。认不出来就 false（保守方向）。
+        return fe_core_ret_is_f64(src, off, len);
+    }
+    var p = d + len;
+    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    p = fe_skip_pair(src, p, 40, 41);
+    if (p == usize_max()) {
+        return false;
+    }
+    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    if (p + 1 >= @len(src) or src[p] != 45 or src[p + 1] != 62) {
+        return false; // 没有 `->`：返回类型缺省，不是 f64
+    }
+    p += 2;
+    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    let to = p;
+    let ta = sx_scan_ident(src, p);
+    if (ta == to) {
+        return false;
+    }
+    return fe_ty_code(src, to, ta - to) == FE_TY_F64;
+}
+
+/// `core.<fn>` 固定面里**返回 f64** 的名字吗（`abs_f64` / `min_f64` / `max_f64` / `clamp_f64`）。
+///
+/// 为什么函数表查不到它们：`import std.core;` 是**固定面内置映射**（源码**不合并**进本
+/// 程序，见 `fe_core_kind`），所以 `FE_CTX_FN_W` 里没有这几个名字 —— 但它们的返回值
+/// **确实是 f64**（`abs_f64` = 清符号位、`clamp_f64` = 两条 SSE 比较）。漏掉这一条，
+/// `core.clamp_f64(2.5, 0.0, 1.0) as i64` 就会被判成整数转换（把 double 位模式当整数）：
+/// 实测门禁 58「浮点拒绝门禁」当场抓到（参考 `1`、自举 `4607182418800017408`）。
+fn fe_core_ret_is_f64(src: str, off: usize, len: usize) -> bool {
+    if (len < 7) {
+        return false; // 最短的名字是 `abs_f64`（3 + 4）
+    }
+    if (not fe_slice_is(src, off + len - 4, 4, "_f64")) {
+        return false;
+    }
+    let hl = len - 4;
+    return fe_slice_is(src, off, hl, "abs") or fe_slice_is(src, off, hl, "min") or fe_slice_is(
+        src, off, hl, "max") or fe_slice_is(src, off, hl, "clamp");
+}
+
+/// 初值片段里有没有**形状**记号：`..`（切片视图 `arr[0..]`）或 `&`（取址）。
+///
+/// 用途（无标注 f64 局部量的登记判据）：`fe_range_is_f64` 对 `arr[0..]`（`arr` 是
+/// `[N]f64`）会给出 true —— 元素确实是 f64 —— 但这条声明产生的是**切片值**（两格
+/// ptr+len）或**指针值**，它的类型信息另有登记路径（`VKIND`+`AELEM`+`ETO`/`ETL`、
+/// 或 `FE_VK_HPTR`+`ELEM`）。把这些符号的 `FE_CTX_SW` 也写成 f64 只会让"切片整体/
+/// 指针整体"被当成标量 f64（`s as i64` 会去 `cvttsd2si`）。所以这种形状一律**不补写**
+/// —— 它们是本轮之前就已经**正确**的路径，不动。
+fn fe_range_has_view_shape(src: str, off: usize, end: usize) -> bool {
     var k = off;
     while (k < end) {
+        if (src[k] == 38) {
+            return true; // `&`
+        }
+        if (src[k] == 46 and k + 1 < end and src[k + 1] == 46) {
+            return true; // `..`
+        }
+        k += 1;
+    }
+    return false;
+}
+
+/// 片段里**顶层**（括号深度 0）有没有 `as` / 有没有比较或布尔运算符。
+///
+/// 用途（`fe_range_is_f64` 的判据 ④/⑤）：一段表达式的**结果类型**由最外层的运算符决定，
+/// 而"范围里出现过 f64 证据"是**不**够的：
+///   * `m as i64`（m 是 f64）的结果是 **i64** —— 只看 `m` 会判成 f64，于是 `as` 变成
+///     `cvttsd2si`、`+` 变成 `addsd`，把**整数**位模式当 double 用（静默错值）；
+///   * `m > 1.0` 的结果是 **bool** —— 只看字面量/`m` 会判成 f64。
+/// 括号里的 `as` 不算顶层：`(m as i64) + 1` 的顶层是 `+`，由 `fe_range_is_f64` 递归进
+/// 括号组时按 `as` 判（组内判 false ⇒ 整个组不是 f64 证据）。
+fn fe_range_top_scan(src: str, off: usize, end: usize, has_as: *mut bool, as_at: *mut usize,
+    has_cmp: *mut bool) -> void {
+    var d: usize = 0;
+    var k = off;
+    while (k < end) {
+        let nz = ce_skip_noise_at(src, k);
+        if (nz != k) {
+            k = nz; // 字符串字面量/注释整段跳过（里面的 `as`、`<` 都不算记号）
+            continue;
+        }
+        let ch = src[k];
+        if (ch == 39) {
+            k += 1; // 字符字面量 `'x'`
+            while (k < end and src[k] != 39) {
+                k += 1;
+            }
+            if (k < end) {
+                k += 1;
+            }
+            continue;
+        }
+        if (ch == 40 or ch == 91 or ch == 123) {
+            d += 1;
+            k += 1;
+            continue;
+        }
+        if (ch == 41 or ch == 93 or ch == 125) {
+            if (d > 0) {
+                d -= 1;
+            }
+            k += 1;
+            continue;
+        }
+        if (d == 0) {
+            if (ch == 61 or ch == 33 or ch == 60 or ch == 62 or ch == 63) {
+                *has_cmp = true; // `==` `!=` `<=` `>=` `<` `>` `?`
+                return;
+            }
+            if (ch == 95 or (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90)) {
+                let ia = sx_scan_ident(src, k);
+                if (kw_at(src, k, "as")) {
+                    *has_as = true;
+                    * as_at = k;
+                    k = ia;
+                    continue;
+                }
+                if (kw_at(src, k, "and") or kw_at(src, k, "or")) {
+                    *has_cmp = true;
+                    return;
+                }
+                k = ia;
+                continue;
+            }
+        }
+        k += 1;
+    }
+}
+
+/// `if` **作值**的整条链给不给 f64（`var z = if (c) { 1.5 } else { 2.5 };`）。
+///
+/// 值的类型 = **每个分支块的尾表达式**的类型，条件是什么类型**无关**。所以这里只做一件事：
+/// 把链上每个 `{…}` 的块尾表达式取出来，逐个交给 `fe_range_is_f64`，**全部**为真才算。
+/// 形状（与 `fe_if_chain` 认的链同一个）：`if (COND) { A } else if (COND) { B } else { C }`。
+/// 任何一处认不出（没有 `else`、空分支、条件不是括号形态、尾部还有剩余记号）⇒ **false**
+/// （= 不登记，退回旧行为）—— 判不出来就绝不猜。
+fn fe_ifexpr_is_f64(src: str, off: usize, end: usize, so: *mut usize, sl: *mut usize, n: usize,
+    ctx: *mut usize) -> bool {
+    var k = off;
+    var nb: usize = 0;
+    var allf: bool = true;
+    var anyif: bool = true; // 本轮的分支是 `if (…)` 还是 `else` 后面的裸块
+    while (k < end) {
+        if (anyif) {
+            if (not kw_at(src, k, "if")) {
+                return false;
+            }
+            k += 2;
+            while (k < end and fe_is_space_byte(src[k])) {
+                k += 1;
+            }
+            if (k >= end or src[k] != 40) {
+                return false;
+            }
+            let ced = fe_skip_pair(src, k, 40, 41);
+            if (ced == usize_max() or ced > end) {
+                return false;
+            }
+            k = ced;
+            while (k < end and fe_is_space_byte(src[k])) {
+                k += 1;
+            }
+        }
+        if (k >= end or src[k] != 123) {
+            return false;
+        }
+        let be = fe_skip_pair(src, k, 123, 125);
+        if (be == usize_max() or be > end) {
+            return false;
+        }
+        // 块尾表达式 = 块内**顶层**最后一个 `;` 之后（括号/方括号/嵌套块整段跳过）
+        var tail = k + 1;
+        var j = k + 1;
+        while (j < be - 1) {
+            let nz = ce_skip_noise_at(src, j);
+            if (nz != j) {
+                j = nz;
+                continue;
+            }
+            let ch = src[j];
+            if (ch == 40 or ch == 91 or ch == 123) {
+                let cl: u8 = if (ch == 40) {
+                    41
+                } else if (ch == 91) {
+                    93
+                } else {
+                    125
+                };
+                let q = fe_skip_pair(src, j, ch, cl);
+                if (q == usize_max() or q > be) {
+                    return false;
+                }
+                j = q;
+                continue;
+            }
+            if (ch == 59) {
+                tail = j + 1;
+            }
+            j += 1;
+        }
+        var ts = tail;
+        while (ts < be - 1 and fe_is_space_byte(src[ts])) {
+            ts += 1;
+        }
+        var te = be - 1;
+        while (te > ts and fe_is_space_byte(src[te - 1])) {
+            te -= 1;
+        }
+        if (te <= ts) {
+            return false; // 空分支：没有尾值 ⇒ 这不是"值 if"的形状
+        }
+        nb += 1;
+        if (not fe_range_is_f64(src, ts, te, so, sl, n, ctx)) {
+            allf = false;
+        }
+        k = be;
+        while (k < end and fe_is_space_byte(src[k])) {
+            k += 1;
+        }
+        if (not kw_at(src, k, "else")) {
+            break;
+        }
+        k += 4;
+        while (k < end and fe_is_space_byte(src[k])) {
+            k += 1;
+        }
+        anyif = kw_at(src, k, "if"); // `else if` → 下一轮按 if 分支；`else {` → 裸块
+    }
+    return nb > 0 and allf and k >= end;
+}
+
+/// 一段源码范围**是不是 f64 操作数**（`--cc=self` 没有类型推导，全靠这一处文本判据）。
+/// 判据按"外层先定、内层再递归"的顺序，缺任何一条都对应一类**静默错值**：
+///   ① 浮点字面量 `<数字>.<数字>`；
+///   ② 范围里的标识符本身是 f64 变量（`FE_CTX_SW == FE_TY_F64`）；
+///   ③ 标识符后紧跟 `[`，且符号是数组/切片、元素类型码是 f64（`FE_CTX_AELEM`）；
+///   ④ 顶层 `as T` ⇒ **只看 T**（`m as i64` 是 i64，不是 f64）；
+///   ⑤ 顶层比较/布尔运算 ⇒ 结果是 bool ⇒ 不是 f64；
+///   ⑥ 调用表达式 `CALLEE(…)` ⇒ **只看被调方返回类型**（`FE_CTX_FN_W`），
+///      实参**整段跳过**（`take(a[0])` 的类型是 take 的返回类型，与实参里的 `a[0]` 无关）；
+///   ⑦ `if` 作值 ⇒ 只看每个分支的**块尾表达式**（`fe_ifexpr_is_f64`）；
+///   括号组递归进去（组内的判据与顶层同一套）。
+/// 纪律：判不出来就返回 false —— 退回的是**旧的整数行为**，绝不"猜成浮点"。
+fn fe_range_is_f64(src: str, off: usize, end: usize, so: *mut usize, sl: *mut usize, n: usize,
+    ctx: *mut usize) -> bool {
+    // 去掉**整体**外层括号（`(m as i64)` / `(a[0])`）：判据与外层同一个。
+    var t0 = off;
+    while (t0 < end and fe_is_space_byte(src[t0])) {
+        t0 += 1;
+    }
+    var t1 = end;
+    while (t1 > t0 and fe_is_space_byte(src[t1 - 1])) {
+        t1 -= 1;
+    }
+    while (t1 - t0 >= 2 and src[t0] == 40) {
+        let mt = fe_skip_pair(src, t0, 40, 41);
+        if (mt == usize_max() or mt != t1) {
+            break;
+        }
+        t0 += 1;
+        t1 -= 1;
+        while (t0 < t1 and fe_is_space_byte(src[t0])) {
+            t0 += 1;
+        }
+        while (t1 > t0 and fe_is_space_byte(src[t1 - 1])) {
+            t1 -= 1;
+        }
+    }
+    if (t1 <= t0) {
+        return false;
+    }
+    // ④ 顶层 `as T`：结果类型**就是 T**，只按 T 判（不看操作数里的证据）。
+    // ⑤ 顶层比较/布尔运算：结果类型是 bool，**永远**不是 f64。
+    var has_as: bool = false;
+    var as_at: usize = 0;
+    var has_cmp: bool = false;
+    fe_range_top_scan(src, t0, t1, &mut has_as, &mut as_at, &mut has_cmp);
+    if (has_cmp) {
+        return false;
+    }
+    if (has_as) {
+        var q = as_at + 2;
+        while (q < t1 and fe_is_space_byte(src[q])) {
+            q += 1;
+        }
+        let qo = q;
+        let qa = sx_scan_ident(src, q);
+        var code: usize = 0;
+        if (qa > qo and qa <= t1) {
+            code = fe_ty_code(src, qo, qa - qo);
+        }
+        if (code == FE_TY_F64) {
+            return true;
+        }
+        if (code != 0) {
+            return false;
+        }
+        // 目标类型认不出（指针/数组/结构体…）：落回下面的扫描 = **旧行为**，不在这里猜
+    }
+    // ⑦ `if` 作值：按**分支块的尾表达式**判（条件与分支里的其它语句一概不算）
+    if (kw_at(src, t0, "if")) {
+        return fe_ifexpr_is_f64(src, t0, t1, so, sl, n, ctx);
+    }
+    var k = t0;
+    while (k < t1) {
+        let nz = ce_skip_noise_at(src, k);
+        if (nz != k) {
+            k = nz;
+            continue;
+        }
         // ① 浮点字面量 `<数字>.<数字>`
-        if (k + 2 < end and src[k] >= 48 and src[k] <= 57 and src[k + 1] == 46 and src[k + 2] >=
+        if (k + 2 < t1 and src[k] >= 48 and src[k] <= 57 and src[k + 1] == 46 and src[k + 2] >=
             48 and src[k + 2] <= 57) {
             return true;
         }
@@ -26345,20 +26712,58 @@ fn fe_range_is_f64(src: str, off: usize, end: usize, so: *mut usize, sl: *mut us
         //    的 `s` 是 ARR == 0 的切片符号，过去因此整条判据不成立 ⇒ `s[0] > s[1]` 按位
         //    模式整数比、`s[2] as i64` 重解释位模式（都是静默错值）。`str` 不会误命中：
         //    它的 VKIND 是 FE_VK_STRLIT、元素类型码是 0。
+        //    **调用实参不在扫描面内**（第 258 轮，判据 ⑥）：`CALLEE( … )` 由 `continue`
+        //    跳掉整段实参，否则实参里的 `a[0]` 会把**被调方的返回类型**顶掉。
+        //    括号组：递归进去（`(m as i64) + 1` 的组内是 i64 转换 ⇒ 整组不是 f64 证据；
+        //    `(m + 1.0) * 2` 的组内是浮点 ⇒ 整段是 f64）。组本身**整体跳过**：组内的
+        //    证据已经由递归判过，外层不再重复扫一遍。
+        if (src[k] == 40) {
+            let mp = fe_skip_pair(src, k, 40, 41);
+            if (mp == usize_max() or mp > t1) {
+                k += 1;
+                continue;
+            }
+            if (fe_range_is_f64(src, k + 1, mp - 1, so, sl, n, ctx)) {
+                return true;
+            }
+            k = mp;
+            continue;
+        }
         if (src[k] == 95 or (src[k] >= 97 and src[k] <= 122) or (src[k] >= 65 and src[k] <= 90)) {
             let io2 = k;
             let ia2 = sx_scan_ident(src, k);
+            var kc = ia2;
+            while (kc < t1 and fe_is_space_byte(src[kc])) {
+                kc += 1;
+            }
+            // ⑥ **调用表达式** `CALLEE( … )`：结果类型由**被调方返回类型**决定 ——
+            //    实参里的 f64 证据一概不算，实参本身也**整段跳过**。没有这一条，
+            //    `take(a[0]) as i64`（take 返回 i32）会被实参里的 `a[0]` 带成
+            //    `cvttsd2si`，把一个整数当 double 转 —— 静默错值（M3-288 第 258 轮）。
+            //    被调方认不出来 ⇒ 不当 f64 证据，但**仍然跳过实参**（保守方向）。
+            if (kc < t1 and src[kc] == 40) {
+                if (fe_fn_ret_is_f64(ctx, src, io2, ia2 - io2)) {
+                    return true;
+                }
+                let mc = fe_skip_pair(src, kc, 40, 41);
+                if (mc == usize_max() or mc > t1) {
+                    k = t1;
+                } else {
+                    k = mc;
+                }
+                continue;
+            }
             let sy = fe_sym_find(so, sl, n, src, io2, ia2 - io2);
             if (sy != usize_max()) {
                 if (*(ctx + FE_CTX_SW + sy) == FE_TY_F64) {
                     return true;
                 }
                 var kb = ia2;
-                while (kb < end and fe_is_space_byte(src[kb])) {
+                while (kb < t1 and fe_is_space_byte(src[kb])) {
                     kb += 1;
                 }
                 let shaped = *(ctx + FE_CTX_ARR + sy) > 0 or *(ctx + FE_CTX_VKIND + sy) == FE_VK_SLICE;
-                if (kb < end and src[kb] == 91 and shaped and *(ctx + FE_CTX_AELEM + sy) ==
+                if (kb < t1 and src[kb] == 91 and shaped and *(ctx + FE_CTX_AELEM + sy) ==
                     FE_TY_F64) {
                     return true;
                 }
@@ -26955,15 +27360,21 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
     // `as T` 后缀链（`n as i64 as i32`）：链里每一步的"源类型"就是上一步的目标类型，
     // 所以 `x as u8 as i64` 按 u8 → i64 做零扩展（C 语义），而不是回落到 i32 猜测。
     var srck: usize = 0;
-    // 操作数范围 = `operand_start` 到 `as` 之前；用**同一个** `fe_range_is_f64`
+    // 操作数范围 = `operand_start` 到**本层**的 `as` 之前；用**同一个** `fe_range_is_f64`
     // 判定（它会查符号表的类型码，所以 `(a + b)` 这种没有字面量、只有 f64 变量的
     // 括号表达式也能认出来）。
-    var as_at = operand_start;
-    while (as_at + 1 < @len(src) and not fe_kw(src, as_at, "as")) {
-        as_at += 1;
-    }
-    if (fe_range_is_f64(src, operand_start, as_at, so, sl, *ns, ctx)) {
-        srck = FE_TY_F64;
+    // **不能"从操作数开头往后找第一个 `as`"**（M3-288 第 258 轮）：子表达式解析器此刻
+    // 正好停在**本层**的 `as` 上，而"第一个 `as`"可能是**括号里面**那个 ——
+    // `((i as f64) - 2.0) as i64` 的范围会被截成 `((i ` ⇒ 判不出 f64 ⇒ 外层 `as i64`
+    // 把 double 的位模式当整数（实测参考给 `1`、自举给 `4607182418800017408`）；
+    // `acc + ((0.0 - 1.0) as i32) as i64` 更糟：内层 `as i32` 是对的，外层却按 f64 转
+    // ⇒ `cvttsd2si(NaN)` 出 INT64_MIN，累加时 **`z panic: integer overflow`**。
+    {
+        var ap2 = *pos;
+        ce_skip_ws(src, &mut ap2);
+        if (fe_range_is_f64(src, operand_start, ap2, so, sl, *ns, ctx)) {
+            srck = FE_TY_F64;
+        }
     }
     while (not *err) {
         ce_skip_ws(src, pos);

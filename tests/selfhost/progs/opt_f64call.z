@@ -1,0 +1,91 @@
+// **实参列表里的 f64 证据不该污染调用结果**（M3-288 第 258 轮：`--cc=self` 静默错值）。
+//
+// 病灶：`fe_range_is_f64` 拿到的是"整个表达式"的文本范围，而它过去的判据是"范围里**任何**
+// 标识符/字面量看着像 f64 ⇒ 整个表达式是 f64"。于是
+//     `take(a[0]) as i64`        （`take` 返回 **i32**、`a` 是 f64 数组）
+// 被实参里的 `a[0]` 一带 ⇒ 判成 f64 ⇒ 转换发 `cvttsd2si`（把**整数**当 double 转）⇒ 静默错值
+// （参考 `7`、自举 `0`）。切片形参同形：`sumall(a[0..]) as i64`。
+//
+// 修法：调用表达式的结果类型**只由被调方返回类型决定**（`FE_CTX_FN_W`：`fe_ty_code` 把
+// `-> f64` 记成 `FE_TY_F64`；表里没有就是**前向调用**，回源码找 `fn NAME(` 再读一次，
+// 与 `fe_fn_ret_elem` 同一条行走判据），实参**整段跳过**；被调方认不出来 ⇒ 判据给 false
+// （保守方向 = 退回旧的整数行为，绝不猜成浮点）。
+//
+// 覆盖：
+//   ① 返回 `i32` 的函数，实参是 f64 数组元素（`as i64` 必须按整数截断）
+//   ② 返回 `i32` 的函数，实参是 f64 切片（`a[0..]`）
+//   ③ 返回 `i32` 的函数，实参是**浮点算术**（`a[1] * 2.0`）—— 结果仍是 i32
+//   ④ 返回 `i32` 的函数结果参与算术（`(take(a[0]) + 1) as i64`）—— 整数加法
+//   ⑤ 返回 **i64** 的函数 + f64 实参
+//   ⑥ 返回 **f64** 的函数（这条**必须**继续按浮点判：`v as i64` 是转换而不是重解释）
+//   ⑦ 必须不变的对照：真 f64 操作数（`a[0] as i64` / `a[1] > a[0]`）分辨率不受影响；
+//      同一函数里 i32 数组元素的调用也照旧
+module main;
+import std.io;
+
+fn take(v: f64) -> i32 {
+    return 7;
+}
+
+fn sumall(a: []f64) -> i32 {
+    return 5;
+}
+
+fn big(v: f64) -> i64 {
+    return 9000000000;
+}
+
+fn ratio(v: f64) -> f64 {
+    return v * 0.5;
+}
+
+fn run() -> i64 {
+    var a: [3]f64;
+    a[0] = 0.0 - 1.0;
+    a[1] = 2.5;
+    a[2] = 4.0;
+    // ① f64 数组元素做实参，被调方返回 i32
+    io.print_int(take(a[0]) as i64);
+    io.newline();
+    // ② f64 切片做实参，被调方返回 i32
+    io.print_int(sumall(a[0..]) as i64);
+    io.newline();
+    // ③ 实参本身是浮点算术
+    io.print_int(take(a[1] * 2.0) as i64);
+    io.newline();
+    // ④ 调用结果参与整数算术
+    io.print_int((take(a[0]) + 1) as i64);
+    io.newline();
+    // ⑤ 被调方返回 i64
+    io.print_int(big(a[1]));
+    io.newline();
+    // ⑥ 被调方返回 f64：仍然必须是"浮点值"
+    io.print_int(ratio(a[2]) as i64);
+    io.newline();
+    if (ratio(a[2]) > 1.0) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    // ⑦ 对照：真 f64 操作数照旧按浮点判
+    io.print_int(a[0] as i64);
+    io.newline();
+    if (a[1] > a[0]) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    var ia: [2]i32;
+    ia[0] = 3;
+    ia[1] = 4;
+    io.print_int((ia[0] * 2) as i64);
+    io.newline();
+    return 0;
+}
+
+fn main() -> i32 {
+    io.print_int(run());
+    return 0;
+}

@@ -1,0 +1,218 @@
+// **无标注的 f64 局部量**（M3-288：`--cc=self` 曾把它们的比较/`as`/算术当整数位模式做）。
+//
+// 背景（与 `opt_arrf64.z` / `opt_slicef64.z` 同一类**静默错值**，只是走"局部标量"这条登记链）：
+// `var m = 0.0 - 1.0;` 的类型**只由初值决定**（没有标注），而声明处的宽度登记只看**类型标注**
+// （`fe_annot_ty_code`）—— 于是 m 的 `FE_CTX_SW` 一直是 0（"宽度未知"）。后果全是静默错值：
+//   * `m > n`：`fe_range_is_f64` 找不到任何 f64 证据 ⇒ 按 IEEE-754 **位模式**做**有符号
+//     整数**比较 ⇒ 负数越大位模式越大 ⇒ 顺序整个反转（参考 `1`、自举 `0`）；
+//   * `m as i64`：同一判据 ⇒ `fe_emit_cast` 不做 `cvttsd2si`，直接把位模式当整数
+//     （参考 `-1`、自举 `-4616189618054758400`）。
+//
+// 修法：声明处（`var NAME = <初始化式>`）在"宽度未知 + 普通单槽标量 + 初值里没有 `..`/`&`"
+// 时，用**同一个** `fe_range_is_f64` 判初值；是 f64 就把 `FE_CTX_SW` 记成 `FE_TY_F64`（256）
+// —— 与 **f64 形参**同一个状态，不引入任何新的宽度语义。
+//
+// 同一条判据这一轮还补了三条（缺了就会**新增**错值或漏判）：
+//   ④ 顶层 `as T` ⇒ 只看 T（`m as i64` 是 i64，不是 f64）；
+//   ⑤ 顶层比较/布尔运算 ⇒ 结果是 bool，永远不是 f64；
+//   ⑥ 调用表达式 ⇒ 只看**被调方返回类型**，实参整段跳过（`opt_f64call.z` 专测这一条）；
+//   ⑦ `if` 作值 ⇒ 只看**分支块尾表达式**（本文件的 ⑥）。
+//
+// 覆盖：
+//   ① 两个无标注 f64 局部量的顺序（`>` / `<`）+ `as i64`
+//   ② 由浮点字面量算出来的局部量（`*` / `/` / `+` / 一元负 / 括号 / 再赋值）
+//   ③ 带标注 `var t: f64 = …`（标注也是 f64，宽度码同样是 0，走同一条路）
+//   ④ 由 f64 变量派生的局部量（`var y = m + 1.0;`，判据 ② 生效）
+//   ⑤ 由**返回 f64 的调用**派生的局部量（`var v = get();`，判据 ⑥ 生效）
+//   ⑥ `if` 作值的局部量（`var z = if (c) { 1.5 } else { 2.5 };`，判据 ⑦ 生效）
+//   ⑦ 局部量在**循环里**累加（`s = s + 1.5`，写回的是浮点）
+//   ⑧ 必须**不变**的对照：i32/i64 局部量；`m as i64` / `(m as i64) + 2` 仍是整数语义；
+//      比较结果（bool）不被登记成 f64；`var p = m;` 这种拷贝也跟着 f64。
+module main;
+import std.io;
+
+// ① 顺序 + `as`（负数：位模式整数比会把 `>`/`<` 正好反过来）
+fn local_order() -> i64 {
+    var m = 0.0 - 1.0;
+    var n = 0.0 - 3.0;
+    if (m > n) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    if (m < n) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    io.print_int(m as i64);
+    io.newline();
+    io.print_int(n as i64);
+    io.newline();
+    return 0;
+}
+
+// ② 由浮点字面量算出来的局部量
+fn local_arith() -> i64 {
+    var x = 1.5 * 2.0; // 3.0
+    io.print_int(x as i64);
+    io.newline();
+    var q = 10.0 / 4.0; // 2.5
+    io.print_int(q as i64);
+    io.newline();
+    var a = 0.0 - 1.0;
+    var y = a + 1.0; // 0.0
+    io.print_int(y as i64);
+    io.newline();
+    if (y > a) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    var w = a * 2.0; // -2.0
+    io.print_int(w as i64);
+    io.newline();
+    var u = 0.0 - (a); // 1.0（一元负 + 括号）
+    io.print_int(u as i64);
+    io.newline();
+    var d = (a) - 0.5; // -1.5 → 截断 -1
+    io.print_int(d as i64);
+    io.newline();
+    d = d - 0.5; // -2.0
+    io.print_int(d as i64);
+    io.newline();
+    return 0;
+}
+
+// ③ 带标注的 `var t: f64 = …`（`fe_annot_ty_code` 对 f64 给 0，与无标注同一条路）
+fn annotated_local() -> i64 {
+    var t: f64 = 0.0 - 1.0;
+    if (t < 0.0) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    io.print_int(t as i64);
+    io.newline();
+    return 0;
+}
+
+// ④ 由 f64 变量派生的局部量
+fn derived_local() -> i64 {
+    var m = 0.0 - 1.0;
+    var k = m * 3.0; // -3.0
+    io.print_int(k as i64);
+    io.newline();
+    if (k < m) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    return 0;
+}
+
+fn get() -> f64 {
+    return 0.0 - 2.5;
+}
+
+// ⑤ 由返回 f64 的调用派生的局部量
+fn from_call() -> i64 {
+    var v = get();
+    if (v < 0.0) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    io.print_int(v as i64);
+    io.newline();
+    return 0;
+}
+
+// ⑥ `if` 作值
+fn if_value() -> i64 {
+    var c = true;
+    var z = if (c) {
+        1.5
+    } else {
+        2.5
+    };
+    io.print_int(z as i64);
+    io.newline();
+    if (z > 1.0) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    return 0;
+}
+
+// ⑦ 循环里累加
+fn loop_sum() -> i64 {
+    var s = 0.0;
+    var i: i64 = 0;
+    while (i < 4) {
+        s = s + 1.5;
+        i = i + 1;
+    }
+    io.print_int(s as i64); // 6.0
+    io.newline();
+    return 0;
+}
+
+// ⑧ 必须不变的对照
+fn controls() -> i64 {
+    var i: i64 = 0 - 5;
+    var j: i64 = 0 - 3;
+    if (i < j) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    var m = 0.0 - 1.0;
+    var p = m; // 拷贝：跟着 f64
+    io.print_int(p as i64);
+    io.newline();
+    var n = m as i64; // 顶层 `as i64` ⇒ n 是 i64，**不是** f64
+    io.print_int(n);
+    io.newline();
+    if (n > 0) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    var k = (m as i64) + 2; // 括号里的 `as i64` ⇒ 整数加法
+    io.print_int(k);
+    io.newline();
+    var b = m > 0.0 - 2.0; // 比较结果是 bool，不能被登记成 f64
+    if (b) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    var s: i32 = 7;
+    io.print_int((s * 2) as i64);
+    io.newline();
+    return 0;
+}
+
+fn main() -> i32 {
+    io.print_int(local_order());
+    io.print_int(local_arith());
+    io.print_int(annotated_local());
+    io.print_int(derived_local());
+    io.print_int(from_call());
+    io.print_int(if_value());
+    io.print_int(loop_sum());
+    io.print_int(controls());
+    return 0;
+}

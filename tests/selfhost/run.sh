@@ -12261,6 +12261,81 @@ else
     bad "f64 slice elements: backend missing"
 fi
 
+# ---------------------------------------------------------------------------
+# 135) **无标注的 f64 局部量**（M3-288 第 258 轮）：`var m = 0.0 - 1.0;` 的类型**只由初值
+#      决定**，而声明处的宽度登记只看类型标注 ⇒ `FE_CTX_SW` 一直是 0。后果是静默错值：
+#      `m > n` 按 IEEE-754 **位模式**做有符号整数比（负数顺序反转）、`m as i64` 不发
+#      `cvttsd2si` 而是把位模式当整数（参考 `-1`、自举 `-4616189618054758400`）。
+#      用例在 `tests/selfhost/progs/opt_f64infer.z`（同一条也走 gate 100 的 selfhost_validate），
+#      这里再要求**逐字节一致**，并把头四行钉成 `1` / `0` / `-1` / `-3`（位模式比会给
+#      `0` / `1` / 一个巨大的负数）。
+echo "== 135) unannotated f64 locals: comparison / \`as\` / arithmetic / if-value / call-return =="
+if [ -x "$TMP/zself" ]; then
+    finf="$ROOT/tests/selfhost/progs/opt_f64infer.z"
+    finf_bad=""
+    rm -f "$TMP/f64inf.bin"
+    if ! "$Z" build "$finf" -o "$TMP/f64inf.ref" >"$TMP/f64inf.reflog" 2>&1; then
+        finf_bad="ref-build"
+    elif ! "$TMP/zself" "$TMP/f64inf.bin" "@$finf" >"$TMP/f64inf.selflog" 2>&1; then
+        finf_bad="self-build:$(tail -1 "$TMP/f64inf.selflog")"
+    else
+        chmod +x "$TMP/f64inf.ref" "$TMP/f64inf.bin" 2>/dev/null || true
+        "$TMP/f64inf.ref" > "$TMP/f64inf.refout" 2>&1 || true
+        "$TMP/f64inf.bin" > "$TMP/f64inf.selfout" 2>&1 || true
+        cmp -s "$TMP/f64inf.refout" "$TMP/f64inf.selfout" || finf_bad="stdout-diff"
+        # 钉住头四行：`-1.0 > -3.0` 为真、`-1.0 < -3.0` 为假、`m as i64 == -1`、`n as i64 == -3`
+        # （按位模式的整数比较/重解释会正好反着来，或者给出一个巨大的负数）
+        printf '1\n0\n-1\n-3\n' > "$TMP/f64inf.pin"
+        head -4 "$TMP/f64inf.selfout" > "$TMP/f64inf.head" 2>/dev/null || true
+        cmp -s "$TMP/f64inf.pin" "$TMP/f64inf.head" || finf_bad="$finf_bad pinned-1-0-neg1-neg3-missing"
+    fi
+    if [ -z "$finf_bad" ]; then
+        ok "unannotated f64 locals: order / \`as i64\` / arithmetic / unary minus / annotated \`var t: f64\` / derived / callee returning f64 / \`if\` as a value / loop accumulation all match the reference byte for byte; -1.0 > -3.0 pinned, and \`m as i64\` / \`(m as i64) + 2\` / a comparison result still behave as integers"
+    else
+        bad "unannotated f64 locals regressed:$finf_bad"
+    fi
+else
+    bad "unannotated f64 locals: backend missing"
+fi
+
+# ---------------------------------------------------------------------------
+# 136) **实参列表里的 f64 证据不污染调用结果**（M3-288 第 258 轮）：`fe_range_is_f64` 过去
+#      是"范围里任何东西看着像 f64 ⇒ 整个表达式是 f64"，于是
+#      `take(a[0]) as i64`（`take` 返回 **i32**、`a` 是 f64 数组）会被实参里的 `a[0]` 带偏 ⇒
+#      `cvttsd2si`（把整数当 double 转）⇒ 静默错值（参考 `7`、自举 `0`）。现在调用表达式
+#      的结果类型只由**被调方返回类型**决定（`FE_CTX_FN_W`，前向调用回源码找 `fn NAME(`），
+#      实参整段跳过；认不出来 ⇒ 保守 false。用例在 `tests/selfhost/progs/opt_f64call.z`
+#      （同一条也走 gate 100 的 selfhost_validate），这里再要求**逐字节一致**，并把头四行
+#      钉成 `7` / `5` / `7` / `8`（被实参带偏时会全是 `0`）。
+echo "== 136) f64 evidence inside an argument list must not change the call's result type =="
+if [ -x "$TMP/zself" ]; then
+    fcll="$ROOT/tests/selfhost/progs/opt_f64call.z"
+    fcll_bad=""
+    rm -f "$TMP/f64call.bin"
+    if ! "$Z" build "$fcll" -o "$TMP/f64call.ref" >"$TMP/f64call.reflog" 2>&1; then
+        fcll_bad="ref-build"
+    elif ! "$TMP/zself" "$TMP/f64call.bin" "@$fcll" >"$TMP/f64call.selflog" 2>&1; then
+        fcll_bad="self-build:$(tail -1 "$TMP/f64call.selflog")"
+    else
+        chmod +x "$TMP/f64call.ref" "$TMP/f64call.bin" 2>/dev/null || true
+        "$TMP/f64call.ref" > "$TMP/f64call.refout" 2>&1 || true
+        "$TMP/f64call.bin" > "$TMP/f64call.selfout" 2>&1 || true
+        cmp -s "$TMP/f64call.refout" "$TMP/f64call.selfout" || fcll_bad="stdout-diff"
+        # 钉住头四行：`take(a[0])` / `sumall(a[0..])` / `take(a[1]*2.0)` / `take(a[0])+1`
+        # 全是 **i32** 结果（7/5/7/8）；被实参带成 f64 时会全是 `0`
+        printf '7\n5\n7\n8\n' > "$TMP/f64call.pin"
+        head -4 "$TMP/f64call.selfout" > "$TMP/f64call.head" 2>/dev/null || true
+        cmp -s "$TMP/f64call.pin" "$TMP/f64call.head" || fcll_bad="$fcll_bad pinned-7-5-7-8-missing"
+    fi
+    if [ -z "$fcll_bad" ]; then
+        ok "call result type comes from the callee's return type: i32/i64 callees that take f64 array elements, f64 slices or float arithmetic as arguments keep integer semantics, a callee returning f64 stays float, and genuine f64 operands are unaffected; 7/5/7/8 pinned"
+    else
+        bad "call result type vs f64 arguments regressed:$fcll_bad"
+    fi
+else
+    bad "call result type vs f64 arguments: backend missing"
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo
