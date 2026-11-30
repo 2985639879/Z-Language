@@ -6937,7 +6937,9 @@ OPEOF
     else
         bad "optional payload width: build failed"
     fi
-    # `-> ?T` 仍是**具名拒绝**（另一套返回 ABI），这里把拒绝本身钉住：绝不静默编出错值。
+    # `-> ?T`：**M3-293 起已支持**（payload rax + tag rdx + 调用点两格目标槽，见门禁 143）。
+    # 这里把它从"必须被拒绝"改成"必须与参考**逐字节一致**"—— 两者都是同一条铁律的两面：
+    # 绝不静默编出错值。（形参方向 `?T` 仍是具名拒绝，由门禁 143 断言。）
     OPTRSRC="$TMP/trap_optret.z"
     cat > "$OPTRSRC" <<'OPREOF'
 module main;
@@ -6953,13 +6955,19 @@ fn main() -> !void {
     io.newline();
 }
 OPREOF
-    if OUT_OPT=$(Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$OPTRSRC" -o "$TMP/optret.bin" 2>&1); then
-        bad "-> ?T should still be refused by --cc=self (it silently compiled)"
+    rm -f "$TMP/optret.bin" "$TMP/optret.ref"
+    if ! ./zig-out/bin/z build "$OPTRSRC" -o "$TMP/optret.ref" >/dev/null 2>&1; then
+        bad "-> ?T: reference build failed"
+    elif ! Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$OPTRSRC" -o "$TMP/optret.bin" >"$TMP/optret.log" 2>&1; then
+        bad "-> ?T return: --cc=self refused it (M3-293 should support it): $(grep -m1 'E09' "$TMP/optret.log")"
     else
-        if printf '%s' "$OUT_OPT" | grep -q "E0901"; then
-            ok "-> ?T is still an explicitly named refusal (E0901), never silently wrong"
+        chmod +x "$TMP/optret.ref" "$TMP/optret.bin" 2>/dev/null || true
+        "$TMP/optret.ref" > "$TMP/optret.refout" 2>&1 || true
+        "$TMP/optret.bin" > "$TMP/optret.selfout" 2>&1 || true
+        if cmp -s "$TMP/optret.refout" "$TMP/optret.selfout" && ! grep -q "error\[E09" "$TMP/optret.log"; then
+            ok "-> ?T cross-function return compiles (M3-293) and matches the reference byte for byte, with no diagnostic on success"
         else
-            bad "-> ?T refusal lost its E0901 name: $(printf '%s' "$OUT_OPT" | head -1)"
+            bad "-> ?T return mismatch (self='$(tr '\n' ' ' < "$TMP/optret.selfout")')"
         fi
     fi
 else
@@ -13373,24 +13381,159 @@ fn main() -> !void {
     }
 }
 ZEOF
-    rm -f "$TMP/g3o.bin"
-    if "$TMP/zself" "$TMP/g3o.bin" "@$TMP/g3_opt.z" >"$TMP/g3o.log" 2>&1; then
-        g3_bad="$g3_bad opt-return(accepted)"
-    elif [ -e "$TMP/g3o.bin" ]; then
-        g3_bad="$g3_bad opt-return(binary-emitted)"
-    elif ! grep -q "error\[E09" "$TMP/g3o.log"; then
-        g3_bad="$g3_bad opt-return(unnamed)"
-    elif ! grep -qF "泛型阶段 3 的最后一个缺口" "$TMP/g3o.log"; then
-        g3_bad="$g3_bad opt-return(wrong-reason)"
+    # **M3-293 起**泛型 `-> ?T` 返回已支持（见门禁 143），所以这里从"必须被拒"改成
+    # "必须与参考逐字节一致"—— 同一批能力的两面钉法。
+    rm -f "$TMP/g3o.bin" "$TMP/g3o.ref"
+    if ! "$Z" build "$TMP/g3_opt.z" -o "$TMP/g3o.ref" >/dev/null 2>&1; then
+        g3_bad="$g3_bad opt-return(ref-build)"
+    elif ! "$TMP/zself" "$TMP/g3o.bin" "@$TMP/g3_opt.z" >"$TMP/g3o.log" 2>&1; then
+        g3_bad="$g3_bad opt-return(refused: $(grep -m1 'E09' "$TMP/g3o.log" | head -c 50))"
+    else
+        chmod +x "$TMP/g3o.ref" "$TMP/g3o.bin" 2>/dev/null || true
+        "$TMP/g3o.ref" > "$TMP/g3o.refout" 2>&1 || true
+        "$TMP/g3o.bin" > "$TMP/g3o.selfout" 2>&1 || true
+        cmp -s "$TMP/g3o.refout" "$TMP/g3o.selfout" || g3_bad="$g3_bad opt-return(stdout-diff)"
     fi
 
     if [ -z "$g3_bad" ]; then
-        ok "generic phase 3: type-parameter constraints (\`T: Ordered\` = compile-time gate, violations are E0501 with type-arg/param/constraint/function names) and \`[]T\` slice parameters (element type substituted per instance, so \`[]f64\` compares as f64 - pinned by max_f64=4) match the reference byte for byte over 14 lines, together with generic \`!T\` + catch, nested generic calls and dedup; \`-> ?T\` cross-function returns stay refused BY NAME with the missing ABI spelled out (the remaining phase-3 gap, item 3)"
+        ok "generic phase 3: type-parameter constraints (\`T: Ordered\` = compile-time gate, violations are E0501 with type-arg/param/constraint/function names) and \`[]T\` slice parameters (element type substituted per instance, so \`[]f64\` compares as f64 - pinned by max_f64=4) match the reference byte for byte over 14 lines, together with generic \`!T\` + catch, nested generic calls and dedup and generic \`-> ?T\` returns (M3-293)"
     else
         bad "generic phase 3 regressed:$g3_bad"
     fi
 else
     bad "generic phase 3: backend missing"
+fi
+
+# ---------------------------------------------------------------------------
+# 143) **泛型阶段 3 的最后一块：`-> ?T` 跨函数返回**（M3-293）
+#
+#      值 = tag + payload 两槽；跨函数走 **payload → rax、tag → rdx**（与 `-> str` 的
+#      rax:rdx 同一形状），调用点用 FE_CTX_SPEND 两格目标接，`let NAME = f();` 绑成
+#      FE_VK_OPTL ⇒ `if (NAME) |v|` / `NAME orelse d` 的既有路径全接得上。
+#      载荷宽度（`SW`）必须跟着符号走 —— 否则 `?f64` 的 `v as i64` 会把**位模式**当整数
+#      （实测 `max_f64=4616189618054758400` 而不是 `4`），本门禁把 `max_f64=4` 钉死。
+#
+#      主验收：**`tests/cases/generics.z` 现在能编且与参考逐字节一致**（refused 19 → 18）。
+echo "== 143) generic phase 3: cross-function \`-> ?T\` returns =="
+if [ -x "$TMP/zself" ]; then
+    g4_bad=""
+    # (a) 新用例：?i32 / ?f64 / ?bool / ?char × 有值/无值 + orelse + 泛型 ?T
+    g4="$ROOT/tests/selfhost/progs/generic_optional.z"
+    rm -f "$TMP/g4.bin"
+    if ! "$Z" build "$g4" -o "$TMP/g4.ref" >"$TMP/g4.reflog" 2>&1; then
+        g4_bad="ref-build"
+    elif ! "$TMP/zself" "$TMP/g4.bin" "@$g4" >"$TMP/g4.selflog" 2>&1; then
+        g4_bad="self-build:$(tail -1 "$TMP/g4.selflog")"
+    elif grep -q "error\[E09" "$TMP/g4.selflog"; then
+        g4_bad="spurious-diagnostic"
+    else
+        chmod +x "$TMP/g4.ref" "$TMP/g4.bin" 2>/dev/null || true
+        "$TMP/g4.ref" > "$TMP/g4.refout" 2>&1 || true
+        "$TMP/g4.bin" > "$TMP/g4.selfout" 2>&1 || true
+        cmp -s "$TMP/g4.refout" "$TMP/g4.selfout" || g4_bad="stdout-diff"
+        cat > "$TMP/g4.want" <<'ZW'
+5
+none
+2
+none
+true
+a
+42
+9
+max_i32=9
+max_f64=4
+twice=10
+generic_optional: done
+ZW
+        cmp -s "$TMP/g4.want" "$TMP/g4.refout" || g4_bad="$g4_bad ref-not-pinned"
+        cmp -s "$TMP/g4.want" "$TMP/g4.selfout" || g4_bad="$g4_bad self-not-pinned"
+    fi
+    # (b) **主验收**：`tests/cases/generics.z` 能编且与参考逐字节一致
+    gz="$ROOT/tests/cases/generics.z"
+    rm -f "$TMP/gz.bin"
+    if ! "$TMP/zself" "$TMP/gz.bin" "@$gz" >"$TMP/gz.selflog" 2>&1; then
+        g4_bad="$g4_bad generics.z(refused: $(grep -m1 'error\[E09' "$TMP/gz.selflog" | head -c 60))"
+    elif [ ! -e "$TMP/gz.bin" ]; then
+        g4_bad="$g4_bad generics.z(no-binary)"
+    else
+        chmod +x "$TMP/gz.bin"
+        "$TMP/gz.bin" > "$TMP/gz.selfout" 2>&1 || true
+        "$TMP/gz.refbin" > "$TMP/gz.refout" 2>&1 || true
+        if [ ! -x "$TMP/gz.refbin" ]; then
+            if ! "$Z" build "$gz" -o "$TMP/gz.refbin" >"$TMP/gz.reflog" 2>&1; then
+                g4_bad="$g4_bad generics.z(ref-build)"
+            else
+                chmod +x "$TMP/gz.refbin"
+                "$TMP/gz.refbin" > "$TMP/gz.refout" 2>&1 || true
+            fi
+        fi
+        cmp -s "$TMP/gz.refout" "$TMP/gz.selfout" || g4_bad="$g4_bad generics.z(stdout-diff)"
+    fi
+    # (c) 仍不支持的两种形状：**具名拒绝**、无二进制
+    cat > "$TMP/g4_param.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn oi32(x: i32) -> ?i32 {
+    if (x > 0) {
+        return x;
+    }
+    return null;
+}
+
+fn use(o: ?i32, d: i32) -> i32 {
+    if (o) |v| {
+        return v;
+    }
+    return d;
+}
+
+fn main() -> !void {
+    io.print_int(use(oi32(3), 0) as i64);
+    io.newline();
+}
+ZEOF
+    cat > "$TMP/g4_direct.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn oi32(x: i32) -> ?i32 {
+    if (x > 0) {
+        return x;
+    }
+    return null;
+}
+
+fn main() -> !void {
+    if (oi32(3)) |v| {
+        io.print_int(v as i64);
+        io.newline();
+    } else {
+        io.println("none");
+    }
+}
+ZEOF
+    rm -f "$TMP/g4p.bin" "$TMP/g4d.bin"
+    if "$TMP/zself" "$TMP/g4p.bin" "@$TMP/g4_param.z" >"$TMP/g4p.log" 2>&1; then
+        g4_bad="$g4_bad opt-param(accepted)"
+    elif [ -e "$TMP/g4p.bin" ] || ! grep -q "error\[E09" "$TMP/g4p.log" || ! grep -qF "两寄存器实参 ABI" "$TMP/g4p.log"; then
+        g4_bad="$g4_bad opt-param(unnamed-or-binary)"
+    fi
+    if "$TMP/zself" "$TMP/g4d.bin" "@$TMP/g4_direct.z" >"$TMP/g4d.log" 2>&1; then
+        g4_bad="$g4_bad opt-direct-if(accepted)"
+    elif [ -e "$TMP/g4d.bin" ] || ! grep -q "error\[E09" "$TMP/g4d.log" || ! grep -qF "拿不到两格目标槽" "$TMP/g4d.log"; then
+        g4_bad="$g4_bad opt-direct-if(unnamed-or-binary)"
+    fi
+
+    if [ -z "$g4_bad" ]; then
+        ok "generic phase 3: cross-function \`-> ?T\` returns (payload in rax, tag in rdx, two-slot call-site target, \`let\` binding as a two-slot optional, payload width carried into \`if |v|\` bindings) match the reference byte for byte over 12 lines for ?i32/?f64/?bool/?char and both paths plus \`orelse\` and generic \`find_max<T: Ordered>(items: []T) -> ?T\`; **tests/cases/generics.z now compiles and matches the reference byte for byte**; \`?T\` parameters and \`if (f()) |v|\` stay refused BY NAME with the missing ABI spelled out"
+    else
+        bad "generic phase 3 (?T returns) regressed:$g4_bad"
+    fi
+else
+    bad "generic phase 3 (?T returns): backend missing"
 fi
 
 sh tools/clean.sh >/dev/null 2>&1 || true

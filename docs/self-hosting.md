@@ -1258,6 +1258,24 @@ cmp stage2 stage3 ⇒ **逐字节相同（fixpoint）**
    `return S { … };`）与参考逐字节一致，且**成功编译不许出现任何 error 诊断**（误报闸）；
    `mk(9).n` 逐个断言"具名拒绝 + 无二进制 + 原因含『拿不到目标槽』"。
 
+1b4. **泛型阶段 3 的最后一块：`-> ?T` 跨函数返回**（M3-293，**`tests/cases/generics.z` 由此解锁**）：
+
+   * ABI：`?T` 值 = tag + payload 两槽；跨函数 **payload → `rax`、tag → `rdx`**
+     （与 `-> str` 的 rax:rdx 同形），所以调用点的"两格目标槽"（`FE_CTX_SPEND`）整段复用。
+   * `FE_CTX_FN_S` / `FE_CTX_RETS` 双值化：`0` = 单值、`1` = `-> str`、`2` = `-> ?T`。
+   * callee `return <表达式>;` → payload 进 rax + `mov edx,1`；`return null;` → `eax=0` + `xor edx,edx`；
+     裸 `return;` 具名拒绝（"没有值时写 `return null;`"）。
+   * 调用点 → tag 溢到槽 0、payload 溢到槽 1（与枚举值同序，`if |v|`/`orelse` 按 base=tag、
+     base+1=payload 读）；`let NAME = f();` 绑成 `FE_VK_OPTL`。
+   * **载荷宽度必须跟着符号走**（`SW` ← 被调方 `-> ?X` 里的 X）：否则 `?f64` 的
+     `v as i64` 会把**位模式**当整数（实测 `max_f64=4616189618054758400` 而不是 `4`）。
+   * 仍不支持（**具名拒绝**，说清缺什么 + 绕法）：`?T` **形参**（要一条两寄存器实参 ABI）、
+     `if (f()) |v|` 直接形态与 `f() orelse d`（该位点没有两格目标槽 ⇒ 先 `let t = f();`）。
+
+   门禁 **143**：`progs/generic_optional.z`（四种载荷 × 两条路径 + `orelse` + 泛型
+   `find_max<T: Ordered>(items: []T) -> ?T`，12 行钉死）+ **`tests/cases/generics.z` 与参考
+   逐字节一致**（这是本轮主验收）+ 两种未支持形状的具名拒绝断言。
+
 1b3. **泛型阶段 3 的前一半：类型参数约束 + 切片形参 `[]T`**（M3-292）：
 
    | 特性 | 状态 |

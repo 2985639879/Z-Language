@@ -4498,7 +4498,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 // 把 tag 当值传过去）。
                 if (ce_peek(src, pos) == 63) {
                     fe_diag("selfexpr",
-                        "error[E0901]: 函数的形参类型是可空（`?T`）：--cc=self 的 `?T` 只在**本函数内**流转（两槽表示），跨函数传可空值需要另一套实参 ABI，本切片显式不支持",
+                        "error[E0901]: 函数的形参类型是可空（`?T`）：--cc=self 的 `?T` 是**两槽**值（tag + payload），目前只支持**返回**（payload 走 rax、tag 走 rdx + 调用点两格目标槽，M3-293）；**形参**方向要再开一条两寄存器实参 ABI（tag 一个寄存器、payload 下一个，与 `[]T` 的两寄存器实参同形），尚未实现。绕法：把可选值在**调用方**就地展开（`if (x) |v| { f(v) } else { … }`），或改传「值 + 有没有」两个标量",
                         src, pos, 0, "");
                     err = true;
                     break;
@@ -4724,6 +4724,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         // **只有不可失败函数可以**：`Set!str` / `!str` 里 rdx 已经是错误 tag 通道，
         // 第二个值通道不存在 —— 那一种组合在下面两处**点名叫停**。
         var rets = false;
+        var ret_opt = false;
         * (ctx + FE_CTX_FALL) = 0;
         // 每函数重置：sret 指针槽（可失败结构体返回时由序言填）/ 尾表达式结果槽与深度
         // / 调用点的"待用 sret 目标槽"（见 FE_CTX_PSRET）
@@ -4783,14 +4784,38 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             }
             ce_skip_ws(src, &mut pos);
             if (ce_peek(src, pos) == 63) {
-                // `-> ?T`：可空值只在**本函数内**是两槽值，跨函数返回需要另一套返回 ABI
-                // （tag 通道除了 eax 的值、edx 的错误 tag 还有第三个通道）。本切片不做 →
-                // 显式 E0901 点名，绝不把 tag 或 payload 之一当返回值发出去。
-                fe_diag("selfexpr",
-                    "error[E0901]: 函数的返回类型是可空（`?T`）：--cc=self 的 `?T` 是**两槽**值（tag + payload），只有**本函数内**流转这条通道；跨函数返回要新增一条返回 ABI（payload 走 rax、tag 走 rdx，与 `-> str` 的 rax:rdx 同形），以及调用点的两格目标槽 + `let` 绑定成 FE_VK_OPTL —— 这是**泛型阶段 3 的最后一个缺口**（`tests/cases/generics.z` 的 `find_max<T>(items: []T) -> ?T` 就卡在这里）。绕法：把 `?T` 换成「返回值 + 表示有没有」两个标量返回，或者用出参 `bool` + 可变切片元素",
-                    src, pos, 0, "");
-                err = true;
-                break;
+                // **`-> ?T`（可空返回）**（M3-293）：值 = tag + payload 两槽，跨函数走
+                // **payload 在 rax、tag 在 rdx**（与 `-> str` 的 rax:rdx 同一形状，所以调用点
+                // 的"两格目标槽"（FE_CTX_SPEND）可以整段复用）。这里只吃掉 `?`，内层类型
+                // 仍按标量解析（宽度/`ret_wcode` 都走原有那条路）。
+                ret_opt = true;
+                pos += 1;
+                ce_skip_ws(src, &mut pos);
+                if (pos >= @len(src) or not sc_tk_start(src, pos)) {
+                    fe_diag("selfexpr", "error[E0901]: 返回类型 `-> ?`：", src, pos, 1,
+                        " 缺少内层类型 —— 阶段 3 的 `?T` 只支持标量内层（`?i32` / `?i64` / `?f64` / `?bool` / `?char`）");
+                    err = true;
+                    break;
+                }
+                let poi = pos;
+                let pai = sx_scan_ident(src, pos);
+                let pii = fe_ctx_find_struct(ctx, src, poi, pai - poi);
+                if (pii != usize_max() or not (fe_ident_is(src, poi, pai - poi, "i32") or
+                    fe_ident_is(src, poi, pai - poi, "i64") or fe_ident_is(src, poi, pai - poi,
+                    "f64") or fe_ident_is(src, poi, pai - poi, "bool") or fe_ident_is(src, poi, pai
+                    - poi, "char"))) {
+                    fe_diag("selfexpr", "error[E0901]: 返回类型 `-> ?", src, poi, pai - poi,
+                        "`：阶段 3 的可空返回只支持**标量**内层（`?i32` / `?i64` / `?f64` / `?bool` / `?char`）；`?str`、`?[]T`、`?S`（聚合）仍是具名拒绝");
+                    err = true;
+                    break;
+                }
+                // 落到下面那条普通标量返回解析：`pos` 已指向内层类型名
+                if (ce_peek(src, pos) == 63) {
+                    fe_diag("selfexpr", "error[E0901]: 返回类型 `-> ??`：", src, pos, 1,
+                        " 嵌套可空没有意义，也不在本后端的表示里");
+                    err = true;
+                    break;
+                }
             }
             if (ce_peek(src, pos) == 33) {
                 // `-> !T`：错误集是**推断**的（参考实现给未声明错误集的函数推断错误集）
@@ -5007,7 +5032,10 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             err = true;
         }
         * (ctx + FE_CTX_RET) = ret_si;
-        * (ctx + FE_CTX_RETS) = if (rets) {
+        // 0 = 单值；1 = `-> str`（rax:rdx = ptr:len）；2 = `-> ?T`（rax:rdx = payload:tag）
+        * (ctx + FE_CTX_RETS) = if (ret_opt) {
+            2
+        } else if (rets) {
             1
         } else {
             0
@@ -5050,7 +5078,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             * (ctx + FE_CTX_FN_W + fnn2) = ret_wcode; // 调用点的窄型溢出检查靠它
             // 返回 `str`（两字返回 rax:rdx）：调用点靠这一格决定"这个调用要两格目标槽"，
             // 没有目标就显式拒绝（否则只拿到 ptr，len 静默丢失）。
-            * (ctx + FE_CTX_FN_S + fnn2) = if (rets) {
+            * (ctx + FE_CTX_FN_S + fnn2) = if (ret_opt) {
+                2
+            } else if (rets) {
                 1
             } else {
                 0
@@ -8317,6 +8347,47 @@ fn fe_annot_is_u64(src: str, from: usize, to: usize) -> bool {
 /// `?T` 标注的**载荷宽度码**（`fe_ty_code`）：跳过 `:` 与 `?` 后取内层类型名。
 /// 用途：`let x: ?i32 = …` 之后 `if (x) |v|` 的绑定 `v` 必须按 i32 判溢出 ——
 /// 载荷就是 T 的值，宽度跟着 T 走。不是 `?整型` 一律返回 0（不猜）。
+/// 被调方返回类型 `?X` 里 X 的**载荷宽度码**（0 = 认不出 / 不是可空返回）。
+/// `let t = f();`（f 返回 `?X`）绑定时要把这一格写进可选值符号的 `SW`，
+/// 否则 `if (t) |v|` 的 `v` 不知道自己是 f64 ⇒ `v as i64` 会把**位模式**当整数
+/// （实测 `max_f64=4616189618054758400` 而不是 `4` —— 正是这条缺口）。
+fn fe_fn_ret_opt_wcode(src: str, off: usize, len: usize) -> usize {
+    let d = fe_find_fn_def(src, off, len);
+    if (d == usize_max()) {
+        return 0;
+    }
+    var p = d + len;
+    while (p < @len(src) and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    p = fe_skip_pair(src, p, 40, 41);
+    if (p == usize_max()) {
+        return 0;
+    }
+    while (p < @len(src) and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    if (p + 1 >= @len(src) or src[p] != 45 or src[p + 1] != 62) {
+        return 0;
+    }
+    p += 2;
+    while (p < @len(src) and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    if (p >= @len(src) or src[p] != 63) {
+        return 0;
+    }
+    p += 1;
+    while (p < @len(src) and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    let a = sx_scan_ident(src, p);
+    if (a == p) {
+        return 0;
+    }
+    return fe_ty_code(src, p, a - p);
+}
+
 fn fe_annot_opt_wcode(src: str, from: usize, to: usize) -> usize {
     var p = from;
     while (p < to and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
@@ -10644,6 +10715,9 @@ fn fe_fn_ret_str1(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
     }
     if (p < @len(src) and src[p] == 33) {
         return 0; // `-> !str`：可失败，走双通道，不在这里认
+    }
+    if (p < @len(src) and src[p] == 63) {
+        return 2; // `-> ?T`：payload(rax) + tag(rdx)，同样是"要两格目标槽"的两槽返回
     }
     let eo = p;
     let ea = sx_scan_ident(src, p);
@@ -18469,6 +18543,50 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             // 本条语句是 `return`（三种返回形态都算）：块 handler 靠这个事实确认块以 return 收尾
             * (ctx + FE_CTX_LASTK + depth) = 1;
             ce_skip_ws(src, pos);
+            // **`-> ?T` 的返回出口**（M3-293）：payload → rax、tag → rdx（0 = null、1 = some）。
+            // 与 `-> str` 的 rax:rdx 同形，所以调用点的两格目标槽机制整段复用。
+            if (*(ctx + FE_CTX_RETS) == 2 and *(ctx + FE_CTX_FALL) == 0) {
+                if (ce_peek(src, *pos) == 59) {
+                    fe_diag("selfexpr", "error[E0901]: `-> ?T` 函数的裸 `return;`", src, *pos, 1,
+                        "：可空返回必须交出一个值 —— 没有值时写 `return null;`，有值时写 `return 表达式;`");
+                    * err = true;
+                    return c;
+                }
+                if (kw_at(src, *pos, "null")) {
+                    *pos += 4;
+                    * (code + c) = 0xb8; // mov eax,0（null 没有 payload）
+                    put32le(code, c + 1, 0);
+                    c += 5;
+                    * (code + c) = 0x31; // xor edx,edx（tag = 0 = null）
+                    * (code + (c + 1)) = 0xd2;
+                    c += 2;
+                } else {
+                    c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                        nf, cs, cto, ctl, nc, ctx);
+                    if (*err) {
+                        return c;
+                    }
+                    * (code + c) = 0xba; // mov edx,1（tag = 1 = some）
+                    put32le(code, c + 1, 1);
+                    c += 5;
+                }
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 59) {
+                    *pos += 1;
+                }
+                if (*nrj >= FE_MAX_RETS) {
+                    fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0, 0,
+                        "：这个函数的 `return` 太多，尾声回填表装不下");
+                    * err = true;
+                    return c;
+                }
+                * (rj + *nrj) = c;
+                * nrj += 1;
+                * (code + c) = 0xe9; // jmp 统一尾声
+                put32le(code, c + 1, 0);
+                c += 5;
+                continue;
+            }
             // `return match SUBJ { … };` —— **表达式位置的 match 作值**。分配一个结果槽，
             // 交给下面 match 语句分支的**同一份**派发代码去编（它看到 mvslot 就打开 arm 的
             // 尾值通道），编完由那个分支读槽 + 走 `fe_emit_ret_value` 的统一收尾。
@@ -22722,11 +22840,49 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     // 分支尾"解引用读 + `!=`"在 if-作值通道里会被写成 store 形态，
                     // 这里显式算成布尔再绑（语义等价）。
                     var isstr3 = false;
+                    var isopt3 = false;
                     if (fi3 < fcnt) {
                         let fnsp3 = *(ctx + FE_CTX_FN_S + fi3);
-                        isstr3 = fnsp3 != 0;
+                        isstr3 = fnsp3 == 1;
+                        isopt3 = fnsp3 == 2;
                     } else {
-                        isstr3 = fe_fn_ret_str1(ctx, src, callee_o, callee_l) != 0;
+                        let fnsp3 = fe_fn_ret_str1(ctx, src, callee_o, callee_l);
+                        isstr3 = fnsp3 == 1;
+                        isopt3 = fnsp3 == 2;
+                    }
+                    // `let NAME = <返回 ?T 的函数>(…) ;`（M3-293）：可空值 = 两格
+                    // （槽 0 = tag、槽 1 = payload），绑成 VKIND = FE_VK_OPTL，于是
+                    // `if (NAME) |v| { … }` / `NAME orelse d` / `match NAME` 的既有路径全接得上。
+                    if (plain3 and isopt3) {
+                        let sb3o = cg_slot_take(ctx, 2);
+                        if (sb3o == usize_max() or fe_sym_full(*ns)) {
+                            *err = true; // 槽预算越界（FE_MAX_SLOTS）/ 符号表满
+                            return c;
+                        }
+                        let si3o = *ns;
+                        * (so + si3o) = vo3;
+                        * (sl + si3o) = vl3;
+                        * (ctx + FE_CTX_VKIND + si3o) = FE_VK_OPTL;
+                        * (ctx + FE_CTX_VBASE + si3o) = sb3o;
+                        * (ctx + FE_CTX_ARR + si3o) = 0;
+                        * (ctx + FE_CTX_U8SL + si3o) = 0;
+                        // **载荷宽度**要跟着符号走：`if (t) |v|` 的 `v` 继承这一格，
+                        // 于是 `?f64` 的 `v as i64` 是 f64→i64 转换而不是位模式改写。
+                        * (ctx + FE_CTX_SW + si3o) = fe_fn_ret_opt_wcode(src, callee_o, callee_l);
+                        * ns += 1;
+                        * (ctx + FE_CTX_SPEND) = sb3o;
+                        * pos = co;
+                        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                            f_np, nf, cs, cto, ctl, nc, ctx);
+                        * (ctx + FE_CTX_SPEND) = usize_max();
+                        if (*err) {
+                            return c;
+                        }
+                        ce_skip_ws(src, pos);
+                        if (ce_peek(src, *pos) == 59) {
+                            *pos += 1;
+                        }
+                        continue;
                     }
                     // `let NAME = <str 物化表达式>;`（M3-288 本轮）：
                     // `let name = obs_rt.zrt_str_make(nb_p, nb_len);` /
@@ -29601,8 +29757,9 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // rax（ptr），len 留在 rdx 里没人接（rdx 在不可失败函数里是死值）——
             // 那是静默交出半截字符串，比拒绝糟得多。
             if (pstr == usize_max() and fe_fn_ret_str1(ctx, src, cno, cnl) != 0) {
-                fe_diag("selfexpr", "error[E0901]: 返回 `str` 的函数的调用 ", src, cno, cnl,
-                    " 出现在**拿不到两格目标槽**的位置（表达式内部 / 实参 / 直接当语句）：--cc=self 的字符串值是 ptr+len 两个机器字，只有 `let s = f();`、`io.print/println(f())`、`@len(f())`、`return f();`（在 `-> str` 函数里）这四种位置会为它准备两格；请先 `let s = f();` 再使用");
+                fe_diag("selfexpr", "error[E0901]: 返回**两槽值**（`-> str` 或 `-> ?T`）的函数的调用 ", src,
+                    cno, cnl,
+                    " 出现在**拿不到两格目标槽**的位置（`if (f()) |v|`、`f() orelse d`、实参、嵌套表达式）：--cc=self 的两槽返回是 rax:rdx 两个机器字，只有 `let s = f();` / `let t = f();` 这类**绑定语句**会为它准备两格；请先 `let t = f();` 再 `if (t) |v|` / `t orelse d`");
                 * err = true;
                 return c0;
             }
@@ -30418,6 +30575,13 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // （rax = ptr → ptr 槽、rdx = len → len 槽）。这之后 rdx 的值就没人依赖了，
             // 所以哪条指令先写无关紧要；这里不 clobber rax，`fe_primary` 的其余约定不变。
             if (pstr != usize_max()) {
+                if (fe_fn_ret_str1(ctx, src, cno, cnl) == 2) {
+                    // **`?T`**：rdx = tag → 槽 0、rax = payload → 槽 1（与枚举值同序：
+                    // `if |v|` / `orelse` 的既有路径都按 base = tag、base+1 = payload 读）
+                    c = cg_fslot(code, c, 0x48, 0x89, 2, pstr); // mov [rbp-槽0],rdx
+                    c = cg_st_rax(code, c, pstr + 1); // mov [rbp-槽1],rax
+                    return c;
+                }
                 c = cg_st_rax(code, c, pstr); // mov [rbp-ptr 槽],rax
                 // 内置 `fs.fs_read_file` 也是"可失败 str"（callee 名是模块名 `fs`，
                 // 用户函数表里查不到），所以这里同时认模块名。

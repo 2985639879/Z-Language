@@ -1,0 +1,143 @@
+module main;
+
+import std.io;
+
+// 泛型阶段 3 的**最后一块**（M3-293）：`-> ?T` **跨函数返回**。
+//
+//   值 = tag + payload 两槽；跨函数走 **payload → rax、tag → rdx**（与 `-> str` 的
+//   rax:rdx 同一形状），调用点用"两格目标槽"（FE_CTX_SPEND）接，`let NAME = f();`
+//   绑成可选取值（FE_VK_OPTL），于是 `if (NAME) |v|` / `NAME orelse d` 的既有路径全接得上。
+//
+// 覆盖：`?i32` / `?f64` / `?bool` / `?char` 四种载荷 × 有值/无值两条路径；
+// 泛型 `find_max<T: Ordered>(items: []T) -> ?T`（`?i32` 与 `?f64` 两个实例）——
+// `max_f64=4` 这条断言把"payload 宽度/类型丢了"直接挡在门里（丢了就会打印位模式）。
+//
+// 未覆盖（**具名拒绝**，不是静默）：`?T` **形参**、`if (f()) |v|` 直接形态、`f() orelse d`。
+fn oi32(x: i32) -> ?i32 {
+    if (x > 0) {
+        return x;
+    }
+    return null;
+}
+
+fn of64(x: f64) -> ?f64 {
+    if (x > 0.0) {
+        return x;
+    }
+    return null;
+}
+
+fn obool(x: bool) -> ?bool {
+    if (x) {
+        return x;
+    }
+    return null;
+}
+
+fn ochar(x: char) -> ?char {
+    if (x == 'a') {
+        return x;
+    }
+    return null;
+}
+
+fn find_max<T: Ordered>(items: []T) -> ?T {
+    let n = @len(items);
+    if (n == 0) {
+        return null;
+    }
+    var best = items[0];
+    var i: usize = 1;
+    while (i < n) {
+        if (items[i] > best) {
+            best = items[i];
+        }
+        i += 1;
+    }
+    return best;
+}
+
+fn dbl(v: i32) -> i32 {
+    return v + v;
+}
+
+fn main() -> !void {
+    // ① 四种载荷 × 有值 / 无值
+    let a = oi32(5);
+    if (a) |v| {
+        io.print_int(v as i64);
+        io.newline();
+    } else {
+        io.println("none");
+    }
+    let b = oi32(0);
+    if (b) |v| {
+        io.print_int(v as i64);
+        io.newline();
+    } else {
+        io.println("none");
+    }
+    let c = of64(2.5);
+    if (c) |v| {
+        io.print_int(v as i64);
+        io.newline();
+    } else {
+        io.println("none");
+    }
+    let d = of64(-1.0);
+    if (d) |v| {
+        io.print_int(v as i64);
+        io.newline();
+    } else {
+        io.println("none");
+    }
+    let e = obool(true);
+    if (e) |v| {
+        io.print_bool(v);
+        io.newline();
+    } else {
+        io.println("none");
+    }
+    let f = ochar('a');
+    if (f) |v| {
+        io.print_char(v);
+        io.newline();
+    } else {
+        io.println("none");
+    }
+    // ② `orelse`（主语是 let 绑定的可选值）
+    let g = oi32(0);
+    io.print_int((g orelse 42) as i64);
+    io.newline();
+    let h = oi32(9);
+    io.print_int((h orelse 42) as i64);
+    io.newline();
+    // ③ 泛型 `?T`：约束 + 切片 + 可空返回三件事同时成立
+    let xs = [5]i32{ 3, 9, 2, 8, 1 };
+    let mi = find_max(xs[0..]);
+    if (mi) |v| {
+        io.print("max_i32=");
+        io.print_int(v as i64);
+        io.newline();
+    } else {
+        io.println("max_i32=none");
+    }
+    let ys = [4]f64{ 1.0, 4.0, 2.0, 3.0 };
+    let mf = find_max(ys[0..]);
+    if (mf) |v| {
+        io.print("max_f64=");
+        io.print_int(v as i64);
+        io.newline();
+    } else {
+        io.println("max_f64=none");
+    }
+    // ④ 展开出来的 payload 照常参与普通调用
+    if (a) |v| {
+        io.print("twice=");
+        io.print_int(dbl(v) as i64);
+        io.newline();
+    } else {
+        io.println("twice=none");
+    }
+    io.println("generic_optional: done");
+}
