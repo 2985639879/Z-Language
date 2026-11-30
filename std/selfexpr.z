@@ -5769,6 +5769,14 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 // 语句形态的前向调用（发射时被调方还没登记，没来得及 lea 目标空间）
                 fe_diag("selfexpr", "error[E0901]: 语句形态的前向调用 `", src, to, tl,
                     "` —— 它在被调方声明之前就出现了，而回填阶段发现被调方返回**结构体**（需要调用方提供 sret 目标空间）：请把被调方声明提前到调用之前");
+            } else {
+                // **csm == 0：调用点根本没有 sret 目标**（M3-291 本轮具名化）。
+                // 以前这里只置 err、**不打诊断** —— 整份编译只剩"身体生成中止"兜底。
+                // 结构体返回的调用只能出现在有目标空间的位点：`let t = f(…);` /
+                // `take(f(…))` / `return f(…);`。别的位置（`f(…).字段`、`f(…)+1`、
+                // 条件里）都没有目标槽。
+                fe_diag("selfexpr", "error[E0901]: 返回**结构体**的调用 `", src, to, tl,
+                    "` 出现在没有 sret 目标空间的位点 —— --cc=self 里结构体返回的调用只能写在 `let t = f(…);` / `take(f(…))` / `return f(…);` 这三处；`f(…).字段` / `f(…)+1` / 条件里请先把结果落成变量");
             }
             mem.heap_free(code_raw, FE_CODE_BUF);
             return 0;
@@ -18040,6 +18048,79 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
     return true;
 }
 
+/// 把**结构体字面量** `S { f: e, … }` 物化到 `base` 起的连续槽（`*pos` 指向结构体名）。
+///
+/// 这是 `let x = S { … };` 那条语句路径的**可复用版本**：`return S { … };`（sret 返回）
+/// 与「结构体字面量作实参」两个位点都要"先物化到槽、再按 sret/地址用"，语义与 `let` 路径
+/// 一致（按字段名定位、可乱序、嵌套字面量具名拒绝）。
+fn fe_struct_lit_fill(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize,
+    si: usize, base: usize) -> usize {
+    var c = c0;
+    * pos = sx_scan_ident(src, *pos);
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) != 123) {
+        fe_name_it("error[E0901]: 结构体字面量缺少 `{`", "：形状必须是 `S { 字段: 表达式, … }`");
+        * err = true;
+        return c;
+    }
+    * pos += 1;
+    while (not *err) {
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 125) {
+            *pos += 1;
+            break;
+        }
+        let fo0 = *pos;
+        * pos = sx_scan_ident(src, *pos);
+        let fl0 = *pos - fo0;
+        if (fl0 == 0) {
+            fe_name_it("error[E0901]: 结构体字面量里缺少字段名", "：形状必须是 `S { 字段: 表达式, … }`");
+            * err = true;
+            return c;
+        }
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 58) {
+            fe_name_it("error[E0901]: 结构体字面量里缺少 `:`", "：形状必须是 `S { 字段: 表达式, … }`");
+            * err = true;
+            return c;
+        }
+        * pos += 1;
+        // 嵌套结构体字面量：与 `let` 路径同一句具名拒绝（嵌套字段布局没实现）
+        var nvp = *pos;
+        ce_skip_ws(src, &mut nvp);
+        if (nvp < @len(src) and fe_is_ident_byte(src[nvp])) {
+            let nv0 = nvp;
+            nvp = sx_scan_ident(src, nvp);
+            ce_skip_ws(src, &mut nvp);
+            if (nvp > nv0 and ce_peek(src, nvp) == 123) {
+                fe_diag("selfexpr", "error[E0901]: 嵌套结构体字面量", src, *pos, nvp - *pos + 1,
+                    " — --cc=self 不支持把结构体字面量当作另一个结构体的字段值（嵌套字段的布局/偏移没有实现）；先 `let inner = Inner { … };` 再用变量初始化该字段");
+                * err = true;
+                return c;
+            }
+        }
+        let fi0 = fe_ctx_find_field(ctx, si, src, fo0, fl0);
+        if (fi0 == usize_max()) {
+            fe_diag("selfexpr", "error[E0901]: 结构体字面量里没有字段 `", src, fo0, fl0, "`");
+            * err = true;
+            return c;
+        }
+        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
+            ctl, nc, ctx);
+        if (*err) {
+            return c;
+        }
+        c = cg_store_slot(code, c, base + fi0);
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 44) {
+            *pos += 1;
+        }
+    }
+    return c;
+}
+
 /// 语句块发射器。**这一层只做一件事**：把"当前块深度"登记进 ctx（FE_CTX_CDEPTH），
 /// 编完（无论走哪条出口）恢复成进入前的值 —— 表达式位置的值 `if`（`fe_if_value_expr`）
 /// 要按**真实块深度**设置 LASTK/TAILD 的下标，而 `fe_primary` 拿不到 `depth` 这个形参。
@@ -18464,18 +18545,83 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             // （sret 目标槽要先按字段逐个写，字面量分支只覆盖 `let x = S { … }`）。
             // 以前它掉到 calc 的兜底 `bad expression`（**未具名拒绝**）—— 差分测试的生成
             // 程序（struct 族里 `fn mk(k: i32) -> S { return S { … }; }`）把它挖出来。
+            // **`return S { … };`**（M3-291 本轮）：物化到临时槽 → 拷到 sret 指针。
+            // 以前这里具名拒绝（能力缺口）。现在与 `return <结构体变量>;` 走**同一段拷贝**：
+            // 字面量先按字段写进 `cg_slot_take` 拿到的临时槽，再整字搬进 sret 指针指向的
+            // 调用方空间；可失败函数收尾同样把 edx 清零（成功 = 没有错误）。
+            // 字面量类型与返回类型不一致 ⇒ 仍然是具名拒绝（绝不按错误的字段表写）。
             if (ce_peek(src, *pos) >= 65 and ce_peek(src, *pos) <= 122) {
                 var rp = *pos;
                 let ro = rp;
                 rp = sx_scan_ident(src, rp);
                 let rl = rp - ro;
                 ce_skip_ws(src, &mut rp);
-                if (rl > 0 and ce_peek(src, rp) == 123 and fe_ctx_find_struct(ctx, src, ro, rl)
-                    != usize_max()) {
-                    fe_diag("selfexpr", "error[E0901]: 结构体字面量直接作返回值 ", src, ro, rl,
-                        "：--cc=self 的 sret 返回要先拿到目标槽再按字段写，而结构体字面量目前只在 `let x = S { … };` / 实参位置发射；先 `let t = S { … };` 再 `return t;`");
-                    * err = true;
-                    return c;
+                let lsi = if (rl > 0) {
+                    fe_ctx_find_struct(ctx, src, ro, rl)
+                } else {
+                    usize_max()
+                };
+                if (lsi != usize_max() and ce_peek(src, rp) == 123) {
+                    let retli = *(ctx + FE_CTX_RET);
+                    if (retli == usize_max() or retli != lsi) {
+                        fe_diag("selfexpr", "error[E0901]: 结构体字面量直接作返回值 ", src, ro, rl,
+                            "：字面量的结构体类型与函数的返回类型不一致（--cc=self 按返回类型定字段表，绝不按字面量猜）");
+                        * err = true;
+                        return c;
+                    }
+                    let lrnf = *(ctx + FE_CTX_ST_NF + retli);
+                    let ltb = cg_slot_take(ctx, lrnf);
+                    if (ltb == usize_max()) {
+                        *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                        return c;
+                    }
+                    var lz: usize = 0;
+                    while (lz < lrnf) {
+                        c = cg_st_imm_q(code, c, ltb + lz, 0); // 未写的字段是 0（参考的行为）
+                        lz += 1;
+                    }
+                    c = fe_struct_lit_fill(code, c, src, pos, err, so, sl, ns, f_off, f_len,
+                        f_start, f_np, nf, cs, cto, ctl, nc, ctx, lsi, ltb);
+                    if (*err) {
+                        return c;
+                    }
+                    let lsrst = *(ctx + FE_CTX_SRET);
+                    if (lsrst == usize_max()) {
+                        *err = true; // 不应发生：结构体返回的序言必定分配了 sret 槽
+                        return c;
+                    }
+                    c = cg_ld_rdx(code, c, lsrst); // mov rdx,[rbp-sret 槽]
+                    var lk: usize = 0;
+                    while (lk < lrnf) {
+                        c = cg_ld_q(code, c, ltb + lk);
+                        c = cg_mem32(code, c, 0x48, 0x89, 0, 2, (4294967296 - (lk * 8)) as u32);
+                        lk += 1;
+                    }
+                    if (*(ctx + FE_CTX_FALL) != 0) {
+                        *(code + c) = 0x31; // xor edx,edx（成功：错误 tag = 0）
+                        * (code + (c + 1)) = 0xd2;
+                        c += 2;
+                    }
+                    if (not cg_slot_mark(ctx, ltb)) {
+                        *err = true;
+                        return c;
+                    }
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) == 59) {
+                        *pos += 1;
+                    }
+                    if (*nrj >= FE_MAX_RETS) {
+                        fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0, 0,
+                            "：这个函数的 `return` 太多，尾声回填表装不下");
+                        * err = true;
+                        return c;
+                    }
+                    * (rj + *nrj) = c;
+                    * nrj += 1;
+                    * (code + c) = 0xe9; // jmp 统一尾声
+                    put32le(code, c + 1, 0);
+                    c += 5;
+                    continue;
                 }
             }
             // `return;`（裸返回）：只在返回 void 的函数里合法 ——
@@ -18996,6 +19142,91 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 put32le(code, c + 1, 0);
                 c += 5;
                 continue;
+            }
+            // **`return f(…);`（返回结构体的调用直接作返回值，M3-291 本轮）**：
+            // 临时槽登记成被调方的 sret 目标，调用写进临时槽，再整字搬到本函数的 sret 指针。
+            // 以前这条路径没有 sret 目标供应点 → 回填阶段的静默点。判据全部来自函数表：
+            // 被调方必须是**已登记的顶层函数**、**不可失败**、**返回结构体（非枚举）**，
+            // 且结构体就是本函数的返回类型；整条 `return` 后面紧跟 `;`（或块尾）。
+            if (*(ctx + FE_CTX_RET) != usize_max() and sc_tk_start(src, *pos)) {
+                let rco = *pos;
+                let rca = sx_scan_ident(src, rco);
+                let rcl = rca - rco;
+                var rcq = rca;
+                ce_skip_ws(src, &mut rcq);
+                if (rcq < @len(src) and src[rcq] == 40 and fe_sym_find(so, sl, *ns, src, rco,
+                    rcl) == usize_max()) {
+                    let rce = fe_call_end(src, rco);
+                    if (rce != usize_max()) {
+                        var rcq2 = rce;
+                        ce_skip_ws(src, &mut rcq2);
+                        if (rcq2 < @len(src) and (src[rcq2] == 59 or src[rcq2] == 125)) {
+                            let rfni = fe_toplevel_fn_index(src, f_off, f_len, nf, rco, rcl);
+                            var rsi2 = usize_max();
+                            if (rfni != usize_max() and *(ctx + FE_CTX_FN_F + rfni) == 0) {
+                                let rrr = *(ctx + FE_CTX_FN_R + rfni);
+                                if (rrr != usize_max() and *(ctx + FE_CTX_ENUMS + rrr) == 0) {
+                                    rsi2 = rrr;
+                                }
+                            }
+                            if (rsi2 != usize_max() and rsi2 == *(ctx + FE_CTX_RET)) {
+                                let rrnf = *(ctx + FE_CTX_ST_NF + rsi2);
+                                let rtb = cg_slot_take(ctx, rrnf);
+                                if (rtb == usize_max()) {
+                                    *err = true;
+                                    return c;
+                                }
+                                * (ctx + FE_CTX_PSRET) = rtb;
+                                * (ctx + FE_CTX_PSREG) = 1;
+                                c = fe_primary(code, c, src, pos, err, so, sl, ns, f_off, f_len,
+                                    f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                * (ctx + FE_CTX_PSRET) = usize_max();
+                                if (*err) {
+                                    return c;
+                                }
+                                let rsrst = *(ctx + FE_CTX_SRET);
+                                if (rsrst == usize_max()) {
+                                    *err = true;
+                                    return c;
+                                }
+                                c = cg_ld_rdx(code, c, rsrst);
+                                var rkk: usize = 0;
+                                while (rkk < rrnf) {
+                                    c = cg_ld_q(code, c, rtb + rkk);
+                                    c = cg_mem32(code, c, 0x48, 0x89, 0, 2, (4294967296 - (rkk *
+                                        8)) as u32);
+                                    rkk += 1;
+                                }
+                                if (*(ctx + FE_CTX_FALL) != 0) {
+                                    *(code + c) = 0x31; // xor edx,edx
+                                    * (code + (c + 1)) = 0xd2;
+                                    c += 2;
+                                }
+                                if (not cg_slot_mark(ctx, rtb)) {
+                                    *err = true;
+                                    return c;
+                                }
+                                ce_skip_ws(src, pos);
+                                if (ce_peek(src, *pos) == 59) {
+                                    *pos += 1;
+                                }
+                                if (*nrj >= FE_MAX_RETS) {
+                                    fe_diag("selfexpr",
+                                        "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0, 0,
+                                        "：这个函数的 `return` 太多，尾声回填表装不下");
+                                    * err = true;
+                                    return c;
+                                }
+                                * (rj + *nrj) = c;
+                                * nrj += 1;
+                                * (code + c) = 0xe9;
+                                put32le(code, c + 1, 0);
+                                c += 5;
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
             // 结构体返回：`return <结构体变量>;` → 拷到 sret 指针
             //   * 不可失败函数：sret 指针由调用方放在 rdx（既有约定，不动）。
@@ -28046,6 +28277,43 @@ fn fe_unsafe_shape(src: str, bo: usize) -> usize {
 /// 准入（任何一条不满足就返回 false）：实参是 1–2 个纯标识符、都能解析成非数组/非结构体/
 /// 非 str 的 **i64 或 i32** 标量（`u64/usize` 排除：会引出符号/无符号比较的宽度问题）；
 /// 被调方**已登记**、形参格数相符、每个形参声明为 `i64`；函数体恰好是 `return <expr>;` 紧跟 `}`。
+/// 函数体 `src[o..e)` 里有没有**返回结构体的调用**（`f(…)`，且 f 的返回类型是结构体）。
+///
+/// 用途：**试探内联**的准入闸。内联是把被调方的体搬进**调用点的表达式位置**，而结构体
+/// 返回走 sret（调用方准备目标槽），表达式位置没有目标槽 ⇒ 只会得到一条**误报**诊断
+/// （M3-291 实测：`return mk(v);` 这样的单语句体被内联时，`mk` 的调用点被判成"拿不到
+/// 目标槽"，二进制与 stdout 都对，但 stderr 多出一条 E0901 —— 误报同样不可接受）。
+/// 有这种调用就**不内联**，走正常调用路径。
+fn fe_inline_body_has_struct_call(src: str, o: usize, e: usize, f_off: *mut usize, f_len: *mut usize,
+    nf: usize, ctx: *mut usize) -> bool {
+    var p = o;
+    while (p < e) {
+        let nz = ce_skip_noise_at(src, p);
+        if (nz != p) {
+            p = nz;
+            continue;
+        }
+        if (not sc_tk_start(src, p)) {
+            p += 1;
+            continue;
+        }
+        let a = sx_scan_ident(src, p);
+        var q = a;
+        ce_skip_ws(src, &mut q);
+        if (q < e and src[q] == 40) {
+            let fi = fe_toplevel_fn_index(src, f_off, f_len, nf, p, a - p);
+            if (fi != usize_max()) {
+                let rr = *(ctx + FE_CTX_FN_R + fi);
+                if (rr != usize_max() and *(ctx + FE_CTX_ENUMS + rr) == 0) {
+                    return true;
+                }
+            }
+        }
+        p = a;
+    }
+    return false;
+}
+
 fn fe_try_inline_vars(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize, pos: *mut usize,
     err: *mut bool, so: *mut usize, sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize,
     f_start: *mut usize, f_np: *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize,
@@ -28207,6 +28475,9 @@ fn fe_try_inline_vars(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize
     ce_skip_ws(src, &mut e2);
     if (e2 >= @len(src) or src[e2] != 125) {
         return false;
+    }
+    if (fe_inline_body_has_struct_call(src, b0 + 1, e1, f_off, f_len, nf, ctx)) {
+        return false; // 体里有返回结构体的调用：内联到表达式位置会缺 sret 目标（见 helper 注释）
     }
     let ns_snap = *ns;
     let slot_snap = *(ctx + FE_CTX_SLOT);
@@ -28383,6 +28654,9 @@ fn fe_try_inline(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize, nar
     ce_skip_ws(src, &mut e2);
     if (e2 >= @len(src) or src[e2] != 125) {
         return false;
+    }
+    if (fe_inline_body_has_struct_call(src, b0, e2, f_off, f_len, nf, ctx)) {
+        return false; // 同上：别把"要 sret 目标槽"的调用搬进表达式位置
     }
     // ⑤ 到这里才真正写代码。先快照，出错整体回滚。
     let ns_snap = *ns;
@@ -29337,7 +29611,12 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // 表达式位置（`f().x`、`add(mk(1,2), 3)`）没有目标槽 → 显式拒绝：
             // 否则 callee 会照着 rdx/r8 里的垃圾地址写结构体（旧版是段错误/静默错值）。
             if (psret == usize_max() and fe_fn_ret_struct1(ctx, src, cno, cnl) != 0) {
-                *err = true;
+                // **具名化（M3-291 本轮）**：这里以前是裸 `*err = true` —— 整份编译只剩
+                // "身体生成中止"兜底（零诊断）。结构体返回的调用需要调用方准备目标槽，
+                // 而只有 `let t = f(…);` / `take(f(…))` / `return f(…);` 三个位点会登记它。
+                fe_diag("selfexpr", "error[E0901]: 返回**结构体**的函数的调用 ", src, cno, cnl,
+                    " 出现在**拿不到目标槽**的位置（`f(…).字段`、`f(…)+1`、条件 / 嵌套表达式里）：--cc=self 的结构体返回走 sret（调用方准备空间），只有 `let t = f(…);`、`take(f(…))`、`return f(…);` 这三处会为它准备目标槽；请先把结果落成变量");
+                * err = true;
                 return c0;
             }
             // 定长数组返回走**同一条** sret 通道，所以同样必须有调用方提供的目标空间；
@@ -29848,6 +30127,94 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                             c = cg_st_rax(code, c, abase + nargs);
                             * pos = aa;
                             passed_struct = true;
+                        }
+                    }
+                }
+                // **结构体值但不是简单变量**（M3-291 本轮）：
+                //   * 结构体字面量 `take(P { n: 1 })`
+                //   * 返回结构体的调用 `take(mk(7))`
+                // 两者都先**物化到临时槽**，再按"结构体按地址传"发 `lea`（与变量实参同一形态，
+                // callee 序言按值拷进自己的槽）。以前这两条分别掉到"表达式起点标识符不是局部
+                // 符号"与**零诊断中止**。判据：必须是**整个实参**（后面紧跟 `,` 或 `)`），
+                // 否则 `mk(x).f` 这种"调用后取字段"会被误判成结构体值。
+                if (not passed_struct and nargs < FE_MAX_ARGS and sc_tk_start(src, *pos)) {
+                    let lvo = *pos;
+                    let lva = sx_scan_ident(src, lvo);
+                    let lvl = lva - lvo;
+                    var lvq = lva;
+                    while (lvq < @len(src) and (src[lvq] == 32 or src[lvq] == 9 or is_line_end(
+                        src[lvq]))) {
+                        lvq += 1;
+                    }
+                    var lsi: usize = usize_max(); // 字面量 → 结构体下标
+                    var lend: usize = usize_max(); // 整个值的结束位置
+                    if (lvq < @len(src) and src[lvq] == 123) {
+                        lsi = fe_ctx_find_struct(ctx, src, lvo, lvl);
+                        if (lsi != usize_max()) {
+                            lend = fe_skip_pair(src, lvq, 123, 125);
+                        }
+                    } else if (lvq < @len(src) and src[lvq] == 40) {
+                        lend = fe_call_end(src, lvo);
+                        if (lend != usize_max()) {
+                            // 只有**不可失败、返回结构体（非枚举）**的被调方才走这条
+                            let lfni = fe_toplevel_fn_index(src, f_off, f_len, nf, lvo, lvl);
+                            if (lfni != usize_max() and *(ctx + FE_CTX_FN_F + lfni) == 0) {
+                                let lrr = *(ctx + FE_CTX_FN_R + lfni);
+                                if (lrr != usize_max() and *(ctx + FE_CTX_ENUMS + lrr) == 0) {
+                                    lsi = lrr;
+                                } else {
+                                    lend = usize_max();
+                                }
+                            } else {
+                                lend = usize_max();
+                            }
+                        }
+                    }
+                    if (lsi != usize_max() and lend != usize_max()) {
+                        var le = lend;
+                        while (le < @len(src) and (src[le] == 32 or src[le] == 9 or is_line_end(
+                            src[le]))) {
+                            le += 1;
+                        }
+                        if (le < @len(src) and (src[le] == 44 or src[le] == 41)) {
+                            let lbf = *(ctx + FE_CTX_ST_NF + lsi);
+                            let ltb = cg_slot_take(ctx, lbf);
+                            if (ltb == usize_max()) {
+                                *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                                return c;
+                            }
+                            var lz2: usize = 0;
+                            while (lz2 < lbf) {
+                                c = cg_st_imm_q(code, c, ltb + lz2, 0);
+                                lz2 += 1;
+                            }
+                            if (src[lvq] == 123) {
+                                c = fe_struct_lit_fill(code, c, src, pos, err, so, sl, ns, f_off,
+                                    f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx, lsi, ltb);
+                                if (*err) {
+                                    return c;
+                                }
+                            } else {
+                                // 调用：把临时槽登记成它的 sret 目标，求值完就取回
+                                *(ctx + FE_CTX_PSRET) = ltb;
+                                * (ctx + FE_CTX_PSREG) = 1;
+                                c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len,
+                                    f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                * (ctx + FE_CTX_PSRET) = usize_max();
+                                if (*err) {
+                                    return c;
+                                }
+                            }
+                            c = cg_fslot(code, c, 0x48, 0x8d, 0, ltb); // lea rax,[rbp-临时槽]
+                            c = cg_st_rax(code, c, abase + nargs); // 结构体地址 → 实参槽
+                            * pos = lend;
+                            ce_skip_ws(src, pos);
+                            if (ce_peek(src, *pos) == 44) {
+                                *pos += 1;
+                            }
+                            nargs += 1;
+                            nparg += 1;
+                            continue;
                         }
                     }
                 }

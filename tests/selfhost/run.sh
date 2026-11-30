@@ -13186,6 +13186,92 @@ else
     bad "generic monomorphization (phase 2): backend missing"
 fi
 
+# ---------------------------------------------------------------------------
+# 141) **结构体按值返回 / 按值传参的"非变量"形态**（M3-291）
+#
+#      以前这三条是能力缺口，其中两条还**没有第一原因**（只剩"身体生成中止"兜底）：
+#        * `return P { n: v };`      具名拒绝（"结构体字面量直接作返回值"）
+#        * `return mk(v);`           零诊断中止
+#        * `take(mk(7))`             零诊断中止
+#        * `take(P { n: 1 })`        具名拒绝（"表达式起点标识符不是局部符号"）
+#      现在：先把值**物化到临时槽**（字面量走 `fe_struct_lit_fill`、调用走 FE_CTX_PSRET
+#      目标槽），再按既有约定用（结构体按地址传 / 拷到 sret 指针）。
+#      `mk(9).n`（调用结果上取字段）仍然**具名拒绝**并说清怎么改 —— 那条位点没有目标槽。
+echo "== 141) struct by-value return/argument: literals and call results =="
+if [ -x "$TMP/zself" ]; then
+    sb_bad=""
+    # (a) 新用例：8 种位点逐字节对拍 + 11 行钉死
+    sb="$ROOT/tests/selfhost/progs/struct_byvalue.z"
+    rm -f "$TMP/sb.bin"
+    if ! "$Z" build "$sb" -o "$TMP/sb.ref" >"$TMP/sb.reflog" 2>&1; then
+        sb_bad="ref-build"
+    elif ! "$TMP/zself" "$TMP/sb.bin" "@$sb" >"$TMP/sb.selflog" 2>&1; then
+        sb_bad="self-build:$(tail -1 "$TMP/sb.selflog")"
+    elif grep -q "error\[E09" "$TMP/sb.selflog"; then
+        # **误报闸**：成功编译不许有任何 error 诊断（M3-291 实测过"内联试探"把
+        # `return mk(v);` 误判成"拿不到 sret 目标"：stdout 对、stderr 多一条报错）
+        sb_bad="spurious-diagnostic"
+    else
+        chmod +x "$TMP/sb.ref" "$TMP/sb.bin" 2>/dev/null || true
+        "$TMP/sb.ref" > "$TMP/sb.refout" 2>&1 || true
+        "$TMP/sb.bin" > "$TMP/sb.selfout" 2>&1 || true
+        cmp -s "$TMP/sb.refout" "$TMP/sb.selfout" || sb_bad="stdout-diff"
+        cat > "$TMP/sb.want" <<'ZW'
+3
+4
+7
+1
+21
+3
+11
+22
+9000000007
+5
+struct_byvalue: done
+ZW
+        cmp -s "$TMP/sb.want" "$TMP/sb.refout" || sb_bad="$sb_bad ref-not-pinned"
+        cmp -s "$TMP/sb.want" "$TMP/sb.selfout" || sb_bad="$sb_bad self-not-pinned"
+    fi
+    # (b) `mk(9).n`（调用结果上取字段）：**具名拒绝**、不产出二进制
+    cat > "$TMP/sb_field.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct P {
+    n: i32
+}
+
+fn mk(v: i32) -> P {
+    let t: P = P { n: v };
+    return t;
+}
+
+fn main() -> !void {
+    io.print_int(mk(9).n as i64);
+    io.newline();
+}
+ZEOF
+    rm -f "$TMP/sbf.bin"
+    if "$TMP/zself" "$TMP/sbf.bin" "@$TMP/sb_field.z" >"$TMP/sbf.log" 2>&1; then
+        sb_bad="$sb_bad field-on-call(accepted)"
+    elif [ -e "$TMP/sbf.bin" ]; then
+        sb_bad="$sb_bad field-on-call(binary-emitted)"
+    elif ! grep -q "error\[E09" "$TMP/sbf.log"; then
+        sb_bad="$sb_bad field-on-call(unnamed)"
+    elif ! grep -qF "拿不到目标槽" "$TMP/sbf.log"; then
+        sb_bad="$sb_bad field-on-call(wrong-reason)"
+    fi
+
+    if [ -z "$sb_bad" ]; then
+        ok "struct by-value return/argument: \`return S { … };\` (sret literal), \`return mk(v);\` (call as return value), \`take(mk(7))\` (call as by-value argument) and \`take(S { … })\` (literal as by-value argument) all match the reference byte for byte (11 pinned lines, incl. an i64 field and two branches of \`return S { … };\`), with NO spurious diagnostic on success; \`mk(9).n\` (field read on a call result, which has no sret target slot) is refused BY NAME with the fix spelled out"
+    else
+        bad "struct by-value return/argument regressed:$sb_bad"
+    fi
+else
+    bad "struct by-value return/argument: backend missing"
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo

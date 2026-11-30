@@ -1,0 +1,101 @@
+module main;
+
+import std.io;
+
+// 结构体**按值返回 / 按值传参**的"非变量"形态（M3-291）：
+//
+//   * `return P { … };`      结构体字面量直接作返回值（sret）—— 以前具名拒绝；
+//   * `return mk(x);`        返回结构体的调用直接作返回值 —— 以前是零诊断中止；
+//   * `take(mk(x))`          返回结构体的调用作**按值实参** —— 同上；
+//   * `take(P { … })`        结构体字面量作按值实参 —— 以前是具名拒绝；
+//   * `let p = mk(x); take(p);`  既有路径（对照组，一直是好的）。
+//
+// 后端做法：先把值**物化到临时槽**，再按"结构体按地址传 / 拷到 sret 指针"的既有约定用；
+// 字面量与调用共用同一个 `fe_struct_lit_fill` / `FE_CTX_PSRET` 目标槽机制。
+struct P {
+    n: i32
+}
+
+struct Q {
+    a: i32
+    b: i32
+}
+
+struct W {
+    v: i64
+}
+
+fn mk(v: i32) -> P {
+    let t: P = P { n: v };
+    return t;
+}
+
+fn lit(v: i32) -> P {
+    return P { n: v };
+}
+
+fn pick(c: i32) -> P {
+    if (c > 0) {
+        return P { n: 11 };
+    }
+    return P { n: 22 };
+}
+
+fn mkq(x: i32) -> Q {
+    return Q { a: x, b: x + 1 };
+}
+
+fn mkw(v: i64) -> W {
+    return W { v: v };
+}
+
+fn getp(p: P) -> i32 {
+    return p.n;
+}
+
+fn sumq(q: Q) -> i32 {
+    return q.a + q.b;
+}
+
+fn getw(w: W) -> i64 {
+    return w.v;
+}
+
+fn retcall(v: i32) -> P {
+    return mk(v);
+}
+
+fn main() -> !void {
+    // ① 字面量直接作返回值
+    let a = lit(3);
+    io.print_int(a.n as i64);
+    io.newline();
+    // ② 调用直接作返回值（再作按值实参）
+    io.print_int(getp(retcall(4)) as i64);
+    io.newline();
+    // ③ 返回结构体的调用作**按值实参**
+    io.print_int(getp(mk(7)) as i64);
+    io.newline();
+    // ④ 字面量作**按值实参**
+    io.print_int(getp(P { n: 1 }) as i64);
+    io.newline();
+    // ⑤ 多字段：调用 / 字面量两种实参、字段乱序
+    io.print_int(sumq(mkq(10)) as i64);
+    io.newline();
+    io.print_int(sumq(Q { b: 2, a: 1 }) as i64);
+    io.newline();
+    // ⑥ 分支里两个 `return P { … };`
+    io.print_int(getp(pick(1)) as i64);
+    io.newline();
+    io.print_int(getp(pick(-1)) as i64);
+    io.newline();
+    // ⑦ i64 字段（宽度不能丢）
+    io.print_int(getw(mkw(9000000007)));
+    io.newline();
+    // ⑧ 对照：先落变量再传（既有路径）
+    let p = mk(5);
+    io.print_int(getp(p) as i64);
+    io.newline();
+
+    io.println("struct_byvalue: done");
+}
