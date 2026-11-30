@@ -10277,21 +10277,21 @@ ZEOF
     # 反向 ④：**泛型函数**必须被说成"泛型/单态化"，不能说成"函数指针类型"（诊断不许张冠李戴）。
     #        `fn name<T>(…)` 与 `fn (…) -> …` 在源码里都以 `fn` 开头，早先的判别把前者也说成
     #        函数指针形状 —— 而函数指针类型其实早就支持了（M3-288 自测发现）。
-    #        **M3-289 起**标量类型参数的泛型函数已经**能编**了（门禁 138），所以这里的边界
-    #        用例改用**仍是具名拒绝**的泛型形态（`[]T` 形参），断言不受影响：
-    #        诊断里必须出现"单态化"、且**不能**把泛型说成函数指针形状。
+    #        **M3-289 起**标量类型参数的泛型函数能编（门禁 138）、**M3-292 起** `[]T` 形参
+    #        也能编（门禁 142），所以这里改用**仍然具名拒绝**的泛型形态（多个类型参数
+    #        `fn name<A, B>`）：诊断里必须出现"单态化"、且**不能**把泛型说成函数指针形状。
     cat > "$FL/b4_generic.z" <<'ZEOF'
 module main;
 
 import std.io;
 
-fn first_of<T>(xs: []T) -> T {
+fn first_of<A, B>(xs: []A, k: B) -> A {
     return xs[0];
 }
 
 fn main() -> void {
     let a = [3]i32{ 1, 2, 3 };
-    io.print_int(first_of(a[0..]) as i64);
+    io.print_int(first_of(a[0..], 0) as i64);
 }
 ZEOF
     rm -f "$FL/b4_generic.sbin"
@@ -12590,16 +12590,18 @@ ZW
             fi
             gr_ok=$((gr_ok + 1))
         }
+        # **M3-292 起** `[]T` 形参已能编（门禁 142），所以这里换成**仍然具名拒绝**的
+        # 泛型形态：返回切片 `-> []T`（切片返回要 ptr+len+元素步长三样，没有这条 ABI）。
         cat > "$TMP/gr_slice.z" <<'ZEOF'
 module main;
 
-fn first_of<T>(xs: []T) -> T {
-    return xs[0];
+fn first_of<T>(xs: []T) -> []T {
+    return xs;
 }
 
 fn main() -> i32 {
     let a = [3]i32{ 1, 2, 3 };
-    return first_of(a[0..]);
+    return first_of(a[0..])[0];
 }
 ZEOF
         cat > "$TMP/gr_turbo.z" <<'ZEOF'
@@ -12613,10 +12615,12 @@ fn main() -> i32 {
     return identity<i32>(7);
 }
 ZEOF
+        # **M3-292 起**单个约束（`T: Ordered`）已能编（门禁 142），这里换成仍然拒绝的
+        # **多个约束**（`T: A + B`，交集约束还没做）。
         cat > "$TMP/gr_bound.z" <<'ZEOF'
 module main;
 
-fn biggest<T: Ordered>(a: T, b: T) -> T {
+fn biggest<T: Ordered + Copy>(a: T, b: T) -> T {
     if (a > b) {
         return a;
     }
@@ -12693,11 +12697,11 @@ fn main() -> i32 {
     return pair(1, 2);
 }
 ZEOF
-        gmono_refuse "$TMP/gr_slice.z" slice '[]T'
+        gmono_refuse "$TMP/gr_slice.z" slice '切片'
         gmono_refuse "$TMP/gr_turbo.z" turbofish 'turbofish'
-        gmono_refuse "$TMP/gr_bound.z" bound '约束'
+        gmono_refuse "$TMP/gr_bound.z" bound '多个约束'
         gmono_refuse "$TMP/gr_struct.z" generic-aggregate '阶段 3'
-        gmono_refuse "$TMP/gr_opt.z" optional-return '`?T`（可空）'
+        gmono_refuse "$TMP/gr_opt.z" optional-return '两槽'
         gmono_refuse "$TMP/gr_method.z" generic-method '泛型**方法**'
         gmono_refuse "$TMP/gr_infer.z" inference-failure '无法从实参推出类型参数'
         gmono_refuse "$TMP/gr_multi.z" multi-param '多个类型参数'
@@ -13270,6 +13274,123 @@ ZEOF
     fi
 else
     bad "struct by-value return/argument: backend missing"
+fi
+
+# ---------------------------------------------------------------------------
+# 142) **泛型阶段 3：类型参数约束 + 切片形参 `[]T`**（M3-292）
+#
+#      解锁 `tests/cases/generics.z` 差的那一块的**前一半**：
+#        * `T: Ordered` 约束 = **编译期门禁**、不产生代码（参考实现在这里报 E0501）；
+#        * 切片形参 `[]T`：`T` 在实例里被替换成具体元素类型 ⇒ 发给后端的实例头就是
+#          `items: []i32` / `items: []f64`，元素宽度与步长由后端按常量类型文本登记。
+#          `[]f64` 的元素比较必须是 f64 —— `max_f64=4` 就是把"按 i32 位模式读"挡在门里
+#          的那条断言（位模式读法会给出别的数）。
+#        * 泛型 `!T`（错误联合）与 `catch`、嵌套泛型调用、去重路径一并在用例里。
+#      **还差一条**：`-> ?T` 跨函数返回（payload rax + tag rdx 的返回 ABI + 调用点两格目标
+#      槽 + `let` 绑定 FE_VK_OPTL）。它就是 `tests/cases/generics.z` 的 `find_max` 卡住的那一步，
+#      本门禁反过来断言它**仍然具名拒绝**且说清缺什么（绝不静默）。
+echo "== 142) generic phase 3: type-parameter constraints and []T slice parameters =="
+if [ -x "$TMP/zself" ]; then
+    g3_bad=""
+    g3="$ROOT/tests/selfhost/progs/generic_slice.z"
+    rm -f "$TMP/g3.bin"
+    if ! "$Z" build "$g3" -o "$TMP/g3.ref" >"$TMP/g3.reflog" 2>&1; then
+        g3_bad="ref-build"
+    elif ! "$TMP/zself" "$TMP/g3.bin" "@$g3" >"$TMP/g3.selflog" 2>&1; then
+        g3_bad="self-build:$(tail -1 "$TMP/g3.selflog")"
+    elif grep -q "error\[E09" "$TMP/g3.selflog"; then
+        g3_bad="spurious-diagnostic"
+    else
+        chmod +x "$TMP/g3.ref" "$TMP/g3.bin" 2>/dev/null || true
+        "$TMP/g3.ref" > "$TMP/g3.refout" 2>&1 || true
+        "$TMP/g3.bin" > "$TMP/g3.selfout" 2>&1 || true
+        cmp -s "$TMP/g3.refout" "$TMP/g3.selfout" || g3_bad="stdout-diff"
+        cat > "$TMP/g3.want" <<'ZW'
+id_i32=7
+id_i64=9000000007
+id_f64=2
+id_bool=true
+id_char=Z
+max_i32=9
+max_f64=4
+twice_i32=5
+twice_i64=9000000005
+or_error_ok=42
+or_error_err=caught
+or_error_err=7
+dedup=1 1 1
+generic_slice: done
+ZW
+        cmp -s "$TMP/g3.want" "$TMP/g3.refout" || g3_bad="$g3_bad ref-not-pinned"
+        cmp -s "$TMP/g3.want" "$TMP/g3.selfout" || g3_bad="$g3_bad self-not-pinned"
+    fi
+    # (b) 约束不满足 ⇒ **E0501**（带类型实参名 + 类型参数名 + 约束名 + 函数名），不产二进制
+    cat > "$TMP/g3_con.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn f<T: Numeric>(x: T) -> T {
+    return x;
+}
+
+fn main() -> !void {
+    io.print_bool(f(true));
+    io.newline();
+}
+ZEOF
+    rm -f "$TMP/g3c.bin"
+    if "$TMP/zself" "$TMP/g3c.bin" "@$TMP/g3_con.z" >"$TMP/g3c.log" 2>&1; then
+        g3_bad="$g3_bad constraint(accepted)"
+    elif [ -e "$TMP/g3c.bin" ]; then
+        g3_bad="$g3_bad constraint(binary-emitted)"
+    elif ! grep -q "error\[E0501\]" "$TMP/g3c.log"; then
+        g3_bad="$g3_bad constraint(no-E0501)"
+    elif ! grep -qF "Numeric" "$TMP/g3c.log" || ! grep -qF "bool" "$TMP/g3c.log"; then
+        g3_bad="$g3_bad constraint(no-names)"
+    fi
+    # (c) `-> ?T` 跨函数返回：**仍然具名拒绝**，且诊断里点明缺什么（本轮的剩余缺口）
+    cat > "$TMP/g3_opt.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+fn find_first<T>(items: []T) -> ?T {
+    if (@len(items) == 0) {
+        return null;
+    }
+    return items[0];
+}
+
+fn main() -> !void {
+    let xs = [2]i32{ 7, 8 };
+    let r = find_first(xs[0..]);
+    if (r) |v| {
+        io.print_int(v as i64);
+        io.newline();
+    } else {
+        io.println("none");
+    }
+}
+ZEOF
+    rm -f "$TMP/g3o.bin"
+    if "$TMP/zself" "$TMP/g3o.bin" "@$TMP/g3_opt.z" >"$TMP/g3o.log" 2>&1; then
+        g3_bad="$g3_bad opt-return(accepted)"
+    elif [ -e "$TMP/g3o.bin" ]; then
+        g3_bad="$g3_bad opt-return(binary-emitted)"
+    elif ! grep -q "error\[E09" "$TMP/g3o.log"; then
+        g3_bad="$g3_bad opt-return(unnamed)"
+    elif ! grep -qF "泛型阶段 3 的最后一个缺口" "$TMP/g3o.log"; then
+        g3_bad="$g3_bad opt-return(wrong-reason)"
+    fi
+
+    if [ -z "$g3_bad" ]; then
+        ok "generic phase 3: type-parameter constraints (\`T: Ordered\` = compile-time gate, violations are E0501 with type-arg/param/constraint/function names) and \`[]T\` slice parameters (element type substituted per instance, so \`[]f64\` compares as f64 - pinned by max_f64=4) match the reference byte for byte over 14 lines, together with generic \`!T\` + catch, nested generic calls and dedup; \`-> ?T\` cross-function returns stay refused BY NAME with the missing ABI spelled out (the remaining phase-3 gap, item 3)"
+    else
+        bad "generic phase 3 regressed:$g3_bad"
+    fi
+else
+    bad "generic phase 3: backend missing"
 fi
 
 sh tools/clean.sh >/dev/null 2>&1 || true

@@ -1,0 +1,103 @@
+module main;
+
+import std.io;
+
+// 泛型单态化**阶段 3**（M3-292）：类型参数**约束** + 切片形参 `[]T`。
+//
+//   * `find_max<T: Ordered>(items: []T) -> T`：约束 `Ordered` 是**编译期门禁**
+//     （不产生代码；不满足报 E0501），切片形参 `[]T` 在实例里被替换成 `[]i32` / `[]f64`
+//     —— 元素宽度/步长由后端按常量类型文本自己登记，所以 `[]f64` 的元素比较是 f64，
+//     不是位模式（本用例 `max_f64=4` 把 i32 位模式读法直接挡在门里）；
+//   * `identity<T>` 五种标量实例 + 去重；`twice<T>` 嵌套调用泛型函数；
+//   * `or_error<T>(x: T, ok: bool) -> !T`：泛型 + 错误联合 + `catch`；
+//   * 还差一条（**不在本用例**）：`-> ?T` 跨函数返回 —— 后端没有这条返回 ABI，
+//     `tests/cases/generics.z` 的 `find_max` 就卡在那里（具名拒绝，见门禁 142）。
+
+fn identity<T>(x: T) -> T {
+    return x;
+}
+
+fn find_max<T: Ordered>(items: []T) -> T {
+    var best = items[0];
+    let n = @len(items);
+    var i: usize = 1;
+    while (i < n) {
+        if (items[i] > best) {
+            best = items[i];
+        }
+        i += 1;
+    }
+    return best;
+}
+
+fn twice<T>(x: T) -> T {
+    return identity(identity(x));
+}
+
+fn or_error<T>(x: T, ok: bool) -> !T {
+    if (ok) {
+        return x;
+    }
+    return error.generic_failed;
+}
+
+fn main() -> !void {
+    io.print("id_i32=");
+    io.print_int(identity(7) as i64);
+    io.newline();
+    let big: i64 = 9000000007;
+    io.print("id_i64=");
+    io.print_int(identity(big));
+    io.newline();
+    io.print("id_f64=");
+    io.print_int(identity(2.5) as i64);
+    io.newline();
+    io.print("id_bool=");
+    io.print_bool(identity(true));
+    io.newline();
+    io.print("id_char=");
+    io.print_char(identity('Z'));
+    io.newline();
+
+    let xs = [5]i32{ 3, 9, 2, 8, 1 };
+    io.print("max_i32=");
+    io.print_int(find_max(xs[0..]) as i64);
+    io.newline();
+
+    let ys = [4]f64{ 1.0, 4.0, 2.0, 3.0 };
+    io.print("max_f64=");
+    io.print_int(find_max(ys[0..]) as i64);
+    io.newline();
+
+    io.print("twice_i32=");
+    io.print_int(twice(5) as i64);
+    io.newline();
+    let big2: i64 = 9000000005;
+    io.print("twice_i64=");
+    io.print_int(twice(big2));
+    io.newline();
+
+    let ok: i32 = or_error(42, true) catch |e| {
+        io.println("or_error_ok=unexpected");
+        return;
+    };
+    io.print("or_error_ok=");
+    io.print_int(ok as i64);
+    io.newline();
+    let bad = or_error(0, false) catch |e| {
+        io.println("or_error_err=caught");
+        7
+    };
+    io.print("or_error_err=");
+    io.print_int(bad as i64);
+    io.newline();
+
+    io.print("dedup=");
+    io.print_int(identity(1) as i64);
+    io.print(" ");
+    io.print_int(identity(1) as i64);
+    io.print(" ");
+    io.print_int(twice(1) as i64);
+    io.newline();
+    io.println("generic_slice: done");
+}
