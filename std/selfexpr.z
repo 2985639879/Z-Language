@@ -3956,7 +3956,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_RETA != FE_CTX_LBRKN2 + FE_LDEPTH_MAX or FE_CTX_RETU != FE_CTX_RETA + 1 or
         FE_CTX_CDEPTH != FE_CTX_RETU + 1 or FE_CTX_CDONE != FE_CTX_CDEPTH + 1 or FE_CTX_CRJ !=
         FE_CTX_CDONE + 1 or FE_CTX_CRJN != FE_CTX_CRJ + 1 or FE_CTX_JCMP_OFF != FE_CTX_CRJN + 1 or
-        FE_CTX_JCMP_CC != FE_CTX_JCMP_OFF + 1 or FE_CTX_SIZE != FE_CTX_JCMP_CC + 1) {
+        FE_CTX_JCMP_CC != FE_CTX_JCMP_OFF + 1 or FE_CTX_AELEM != FE_CTX_JCMP_CC + 1 or FE_CTX_SIZE
+        != FE_CTX_AELEM + FE_MAX_SYMS) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
             "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -3994,7 +3995,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_RETA != FE_CTX_LBRKN2 + FE_LDEPTH_MAX or FE_CTX_RETU != FE_CTX_RETA + 1 or
         FE_CTX_CDEPTH != FE_CTX_RETU + 1 or FE_CTX_CDONE != FE_CTX_CDEPTH + 1 or FE_CTX_CRJ !=
         FE_CTX_CDONE + 1 or FE_CTX_CRJN != FE_CTX_CRJ + 1 or FE_CTX_JCMP_OFF != FE_CTX_CRJN + 1 or
-        FE_CTX_JCMP_CC != FE_CTX_JCMP_OFF + 1 or FE_CTX_SIZE != FE_CTX_JCMP_CC + 1) {
+        FE_CTX_JCMP_CC != FE_CTX_JCMP_OFF + 1 or FE_CTX_AELEM != FE_CTX_JCMP_CC + 1 or FE_CTX_SIZE
+        != FE_CTX_AELEM + FE_MAX_SYMS) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：数据段/重定位区必须整体落在定宽表区之后）",
             "：这是**后端自身的缺陷**（插表/抬上限时漏了同步常量），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -4325,9 +4327,10 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             break;
         }
         pos += 1;
-        // **每函数整体清三张 per-符号表**（M3-288：跨函数陈旧标记的病灶）。
+        // **每函数整体清四张 per-符号表**（M3-288：跨函数陈旧标记的病灶）。
         // 位置**必须在形参扫描之前** —— 形参扫描会给指针形参写 `FE_CTX_ELEM`（元素宽度）、
-        // 给数组形参写 `FE_CTX_ARR`/`FE_CTX_U8SL`；放后面会把刚扫出来的标记清掉
+        // 给数组形参写 `FE_CTX_ARR`/`FE_CTX_U8SL`/`FE_CTX_AELEM`（元素类型码）；放后面会把
+        // 刚扫出来的标记清掉
         // （实测：`[*]usize` 形参失去宽度 ⇒ 指针读写按 1 字节算 ⇒ 静默错值）。
         // 符号下标每个函数都从 0 重新编号，而登记路径有十几处，靠"每处都记得写 0"不可靠。
         var zarr9: usize = 0;
@@ -4335,6 +4338,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             *(ctx + FE_CTX_ARR + zarr9) = 0;
             * (ctx + FE_CTX_U8SL + zarr9) = 0;
             * (ctx + FE_CTX_ELEM + zarr9) = 0;
+            // 元素**类型码**（`[N]f64` ⇒ 256）同理：漏清就会让本函数的整数数组顶着上一个
+            // 函数同下标 f64 数组的元素类型，`a[i] > b[i]` 被当浮点比 —— 静默算错。
+            * (ctx + FE_CTX_AELEM + zarr9) = 0;
             zarr9 += 1;
         }
         // 形参名
@@ -5341,6 +5347,14 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 };
                 * (ctx + FE_CTX_VBASE + pidx) = base;
                 * (ctx + FE_CTX_ARR + pidx) = na;
+                // **元素类型码**（`fn f(a: [N]f64)`）：数组形参的符号本身 SW = 0（数组整体
+                // 不是标量），所以 `a[0] > a[1]` 的比较/算术要判 f64 只能靠这一格。取
+                // `fe_elem_ty_span` 给出的元素类型文本 → `fe_ty_code`（f64 ⇒ 256）。
+                var aeo2: usize = 0;
+                var ael2: usize = 0;
+                if (fe_elem_ty_span(src, ty_p, ty_e, &mut aeo2, &mut ael2)) {
+                    *(ctx + FE_CTX_AELEM + pidx) = fe_ty_code(src, aeo2, ael2);
+                }
                 var ak: usize = 0;
                 while (ak < ntot) {
                     // 源偏移 / 目标槽号一律走 fe_arr_src_disp / fe_arr_blk（Step 2 在那里翻转）
@@ -6434,7 +6448,21 @@ const FE_CTX_CRJN: usize = 78622;
 /// 于是 `test`+`je` 都不必发：`cmp; setcc; movzbl; test; je` → `cmp; j<非cc>`。
 const FE_CTX_JCMP_OFF: usize = 78623; // cmp 起始代码偏移；usize_max() = 无
 const FE_CTX_JCMP_CC: usize = 78624; // setcc 操作码（取反的 jcc = ((cc - 0x10) ^ 1)）
-const FE_CTX_SIZE: usize = 78625;
+/// **每个符号的数组元素类型码**（`fe_ty_code`：`f64` ⇒ FE_TY_F64(256)，整型 ⇒ 位宽×2|符号位，
+/// 0 = 未知 / 元素不是标量）。
+///
+/// 为什么需要单独一张表：`FE_CTX_SW` 记的是"**这个符号本身**的标量宽度码"，而数组符号的 SW
+/// 必须是 0（数组整体不是整型标量，见 `var a: [N]T;` 的登记处）。于是 `a[0] > a[1]`
+/// （a 是 `[N]f64`）里唯一的证据只剩"`a` 是数组"—— `fe_range_is_f64` 过去因此判成整数比较，
+/// 把 IEEE 位模式当**有符号整数**比：负数越大位模式越大 ⇒ **顺序整个反了**（静默错值，
+/// 参考通道给 1/0、自举通道给 0/1）。ARR/U8SL/ELEM 只记形状，没有一个格子写"元素是 f64"。
+/// `fe_range_is_f64` 的判据 ③ 就是"标识符后紧跟 `[` + ARR > 0 + 本表 == FE_TY_F64"。
+///
+/// 这是 per-符号定宽表，与 `FE_CTX_ARR`/`FE_CTX_U8SL`/`FE_CTX_ELEM` **同一个纪律**：
+/// 每函数在形参扫描**之前**整体清零（符号下标每函数从 0 重编号，不清就会把上一个函数的
+/// 元素类型静默继承到本函数的同下标符号上 —— 那会拿 f64 比较去吃整数数组）。
+const FE_CTX_AELEM: usize = 78625;
+const FE_CTX_SIZE: usize = 79649; // = FE_CTX_AELEM(78625) + FE_MAX_SYMS(1024)
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
 const FE_MAX_DEFERS: usize = 64;
 /// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
@@ -7664,6 +7692,49 @@ fn fe_fn_ret_array(src: str, off: usize, len: usize, isu8: *mut bool) -> usize {
     var e: usize = 0;
     var eo: usize = 0;
     return fe_arr_type_at(src, p, &mut e, isu8, &mut eo);
+}
+
+/// 被调方 `-> [N]T` 的**元素类型码**（`fe_ty_code`）：`[N]f64` ⇒ FE_TY_F64，其它标量元素 ⇒
+/// 位宽码，0 = 不是定长数组返回 / 元素类型名认不出。
+///
+/// 为什么需要它：`let p = mk();`（`mk` 返回 `[2]f64`）登记的符号 SW 必须是 0（数组整体不是
+/// 标量），而这条**数组返回**路径只写了 ARR/SW/ELEM，没有元素类型 —— 于是 `p[0] > p[1]`
+/// 又退回按位模式的整数比较（同一个静默错值：负数的顺序反转）。行走判据与
+/// `fe_fn_ret_array` **完全同一条**（`fe_skip_pair` 跳形参表、`->`、`fe_arr_type_at` 认 `[N]T`）。
+fn fe_fn_ret_elem(src: str, off: usize, len: usize) -> usize {
+    let d = fe_find_fn_def(src, off, len);
+    if (d == usize_max()) {
+        return 0;
+    }
+    var p = d + len;
+    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    p = fe_skip_pair(src, p, 40, 41);
+    if (p == usize_max()) {
+        return 0;
+    }
+    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    if (p + 1 >= @len(src) or src[p] != 45 or src[p + 1] != 62) {
+        return 0;
+    }
+    p += 2;
+    while (p < @len(src) and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
+        p += 1;
+    }
+    if (p < @len(src) and src[p] == 33) {
+        return 0; // `-> !T` / `-> Set!T`：数组返回不支持，调用点另有具名拒绝
+    }
+    var isu8: bool = false;
+    var e: usize = 0;
+    var eo: usize = 0;
+    let n = fe_arr_type_at(src, p, &mut e, &mut isu8, &mut eo);
+    if (n == usize_max()) {
+        return 0;
+    }
+    return fe_ty_code(src, eo, e - eo);
 }
 
 fn fe_fn_param_is_str(ctx: *mut usize, src: str, off: usize, len: usize, k: usize) -> usize {
@@ -21190,6 +21261,10 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 * (ctx + FE_CTX_ETO + idx4z) = eo4z;
                 * (ctx + FE_CTX_ETL + idx4z) = el4z;
                 * (ctx + FE_CTX_SW + idx4z) = 0; // 数组整体不是整型标量
+                // **元素类型码**（`var a: [3]f64;` ⇒ 256）：数组符号的 SW 必须是 0，所以
+                // `a[0] > a[1]` / `a[0] + a[1]` / `a[0] as i64` 判 f64 只能靠这一格
+                // （见 FE_CTX_AELEM 与 fe_range_is_f64 的判据 ③）。
+                * (ctx + FE_CTX_AELEM + idx4z) = fe_ty_code(src, eo4z, el4z);
                 * ns += 1;
                 * pos += 1; // `;`
                 continue;
@@ -21397,6 +21472,9 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                                 *(ctx + FE_CTX_ETO + idx4) = teo4;
                                 * (ctx + FE_CTX_ETL + idx4) = tel4;
                                 * (ctx + FE_CTX_SW + idx4) = 0; // 数组本身不是整型标量
+                                // 元素类型码（`let xs = [3]f64{…}` ⇒ 256）：同上，SW = 0 时
+                                // 只有这一格能证明 `xs[i]` 是 f64。
+                                * (ctx + FE_CTX_AELEM + idx4) = fe_ty_code(src, teo4, tel4);
                             }
                             * ns += 1;
                             var k4: usize = 0;
@@ -21872,6 +21950,9 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                             0
                         };
                         * (ctx + FE_CTX_ELEM + ai3) = 0;
+                        // **元素类型码**（`let p = mk();`，`mk -> [2]f64`）：这条数组返回路径
+                        // 的符号 SW 也是 0，`p[0] > p[1]` 判 f64 只能靠这一格（见 FE_CTX_AELEM）。
+                        * (ctx + FE_CTX_AELEM + ai3) = fe_fn_ret_elem(src, callee_o, callee_l);
                         * (ctx + FE_CTX_U64W + ai3) = 0;
                         * (ctx + FE_CTX_SW + ai3) = 0;
                         * ns += 1;
@@ -26194,12 +26275,29 @@ fn fe_range_is_f64(src: str, off: usize, end: usize, so: *mut usize, sl: *mut us
         // ② 范围里任何**标识符**是 f64 变量 ⇒ 整个表达式是 f64。
         //    （`fe_operand_wcode` 只看 `as T` / 字段这类**文本证据**，不读符号表的
         //    类型码 —— 所以这里必须自己查 `FE_CTX_SW`。）
+        //    ③ 数组/切片**元素**：标识符后面（跳过空白）紧跟 `[`，且该符号登记的元素类型码
+        //    是 f64 ⇒ 这个下标读是 f64。**没有这条判据的后果是静默错值**（M3-288）：
+        //    `var a: [3]f64; … if (a[0] > a[1])` 里唯一标识符 `a` 是数组符号，SW = 0，
+        //    于是整个比较落到按位模式的**整数**比较，负数越大位模式越大 ⇒ 顺序整个反转
+        //    （参考给 1/0、自举给 0/1）。
+        //    判据里的 `ARR > 0` 是**安全网**：AELEM 是定宽 per-符号表，同一格被别的符号
+        //    复用（重登记）时可能残留，但残留只有在"符号确实是定长数组"时才会被信。
         if (src[k] == 95 or (src[k] >= 97 and src[k] <= 122) or (src[k] >= 65 and src[k] <= 90)) {
             let io2 = k;
             let ia2 = sx_scan_ident(src, k);
             let sy = fe_sym_find(so, sl, n, src, io2, ia2 - io2);
-            if (sy != usize_max() and *(ctx + FE_CTX_SW + sy) == FE_TY_F64) {
-                return true;
+            if (sy != usize_max()) {
+                if (*(ctx + FE_CTX_SW + sy) == FE_TY_F64) {
+                    return true;
+                }
+                var kb = ia2;
+                while (kb < end and fe_is_space_byte(src[kb])) {
+                    kb += 1;
+                }
+                if (kb < end and src[kb] == 91 and *(ctx + FE_CTX_ARR + sy) > 0 and *(ctx +
+                    FE_CTX_AELEM + sy) == FE_TY_F64) {
+                    return true;
+                }
             }
             k = ia2;
             continue;

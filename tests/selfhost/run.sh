@@ -12188,6 +12188,41 @@ else
     bad "z fmt --check: unformatted sources ($(head -1 "$TMP/fmtchk.out"))"
 fi
 
+# ---------------------------------------------------------------------------
+# 133) **f64 数组元素的顺序**（M3-288）：`a[0] > a[1]`（`a` 是 `[N]f64`）必须按**浮点**比。
+#      过去自举后端只认"范围内的标识符自身是 f64 变量"，而数组符号的声明宽度码必须是 0，
+#      于是元素比较落到整型 `cmp`/`setl`：两个 IEEE-754 位模式被当有符号整数比，**负数顺序
+#      整个反转**（参考给 1/0、自举给 0/1）—— 静默错值。用例在
+#      `tests/selfhost/progs/opt_arrf64.z`（同一条用例也走 gate 100 的 selfhost_validate），
+#      这里再要求**逐字节一致**并把头两行钉成 `1` / `0`。
+echo "== 133) f64 array elements compare as floats, not as integer bit patterns =="
+if [ -x "$TMP/zself" ]; then
+    af64="$ROOT/tests/selfhost/progs/opt_arrf64.z"
+    af64_bad=""
+    rm -f "$TMP/arrf64.bin"
+    if ! "$Z" build "$af64" -o "$TMP/arrf64.ref" >"$TMP/arrf64.reflog" 2>&1; then
+        af64_bad="ref-build"
+    elif ! "$TMP/zself" "$TMP/arrf64.bin" "@$af64" >"$TMP/arrf64.selflog" 2>&1; then
+        af64_bad="self-build:$(tail -1 "$TMP/arrf64.selflog")"
+    else
+        chmod +x "$TMP/arrf64.ref" "$TMP/arrf64.bin" 2>/dev/null || true
+        "$TMP/arrf64.ref" > "$TMP/arrf64.refout" 2>&1 || true
+        "$TMP/arrf64.bin" > "$TMP/arrf64.selfout" 2>&1 || true
+        cmp -s "$TMP/arrf64.refout" "$TMP/arrf64.selfout" || af64_bad="stdout-diff"
+        # 钉住头两行：`-1.0 > -3.0` 为真、`-1.0 < -3.0` 为假（按位模式比会正好反过来）
+        printf '1\n0\n' > "$TMP/arrf64.pin"
+        head -2 "$TMP/arrf64.selfout" > "$TMP/arrf64.head" 2>/dev/null || true
+        cmp -s "$TMP/arrf64.pin" "$TMP/arrf64.head" || af64_bad="$af64_bad pinned-1-0-missing"
+    fi
+    if [ -z "$af64_bad" ]; then
+        ok "f64 array elements: comparisons / arithmetic / \`as\` on \`[N]f64\` elements (local decl, array literal, array param, callee returning \`[N]f64\`) match the reference byte for byte; -1.0 > -3.0 pinned, and an i32 array right after an f64 array still compares as integers"
+    else
+        bad "f64 array element ordering regressed:$af64_bad"
+    fi
+else
+    bad "f64 array elements: backend missing"
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo
