@@ -24874,6 +24874,103 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
         * pos += 1;
         let rstart = *pos; // 右操作数起点
         // 右操作数是叶子（只碰 rax）→ 左值直接进 rcx，省掉 push/pop 的内存往返
+        // **右操作数是十进制字面量 ⇒ `add/sub rax, imm` 一条搞定**（M3-288 第 318 轮）。
+        // 前三次都断自举链，根因是 `usize` 变量里可能存**地址**。所以这次只对
+        // **显式声明为 `i64`（码 129）或 `i32`（码 65）** 的具名变量折叠 ——
+        // `usize`/`u64`（128）、`u32`（64）以及一切指针/切片形态**一律不碰**。
+        // 收益：`fib(35)` 指令 159→149、108 ms→91 ms（1.19×）。
+        {
+            ce_skip_ws(src, pos);
+            var rend = *pos;
+            var rdigits = 0;
+            while (rend < @len(src)) {
+                let chd = src[rend];
+                if (chd >= 48 and chd <= 57) {
+                    rdigits += 1;
+                } else if (chd != 95) {
+                    break;
+                }
+                rend += 1;
+            }
+            var lend2 = lend;
+            while (lend2 > lstart and (src[lend2 - 1] == 32 or src[lend2 - 1] == 9)) {
+                lend2 -= 1;
+            }
+            var lbare = lstart < lend2;
+            var lq = lstart;
+            while (lq < lend2) {
+                let chl = src[lq];
+                if (not (chl == 95 or (chl >= 97 and chl <= 122) or (chl >= 65 and chl <= 90) or (
+                    chl >= 48 and chl <= 57))) {
+                    lbare = false;
+                    break;
+                }
+                lq += 1;
+            }
+            if (rdigits > 0 and rdigits <= 10 and lbare and fe_ptr_operand_w(ctx, src, so, sl, *ns,
+                lstart, lend) == 0 and fe_ptr_operand_w(ctx, src, so, sl, *ns, *pos, rend) == 0 and
+                not fe_range_is_f64(src, lstart, rend, so, sl, *ns, ctx)) {
+                let lwc1 = fe_range_wcode(src, lstart, lend2, so, sl, *ns, ctx);
+                // **只认显式 i64 / i32**
+                if (lwc1 == 129 or lwc1 == 65) {
+                    var lv: i64 = 0;
+                    var lok: bool = true;
+                    var li = *pos;
+                    while (li < rend) {
+                        let chd = src[li];
+                        if (chd == 95) {
+                            li += 1;
+                            continue;
+                        }
+                        lv = lv * 10 + ((chd - 48) as i64);
+                        if (lv > 2147483647) {
+                            lok = false;
+                            break;
+                        }
+                        li += 1;
+                    }
+                    if (lok) {
+                        let awide0 = fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend2);
+                        * pos = rend;
+                        if (lv != 0) {
+                            if (lv <= 128) {
+                                *(code + left) = 0x48;
+                                * (code + (left + 1)) = 0x83;
+                                * (code + (left + 2)) = if (ch == 43) {
+                                    0xc0
+                                } else {
+                                    0xe8
+                                };
+                                * (code + (left + 3)) = lv as u8;
+                                left += 4;
+                            } else {
+                                *(code + left) = 0x48;
+                                * (code + (left + 1)) = if (ch == 43) {
+                                    0x05
+                                } else {
+                                    0x2d
+                                };
+                                put32le(code, left + 2, lv as u32);
+                                left += 6;
+                            }
+                        }
+                        left = cg_ovf_jno(code, left, ctx, awide0, err);
+                        if (*err) {
+                            return left;
+                        }
+                        // **窄宽度范围检查不能省**（第 318 轮门禁抓到的 3 个失败）：
+                        // `i32` 的 `x + 1` 在 64 位里算完必须判是否越出 i32 ——
+                        // 窄宽度下 64 位和/差不可能溢出，所以 `jo` 那步其实是空转，
+                        // **真正拦溢出的是这一步**。省了它 ⇒ `i32` 变成静默错值。
+                        left = cg_mid_wcheck(code, left, ctx, lwc1, err);
+                        if (*err) {
+                            return left;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
         let add_rleaf = fe_leaf_ahead(src, so, sl, *ns, ctx, *pos);
         if (add_rleaf) {
             // mov rcx,rax：叶子右操作数只碰 rax，左值留在 rcx 里，省掉 push/pop 的内存往返
