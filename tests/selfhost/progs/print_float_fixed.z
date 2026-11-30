@@ -1,0 +1,129 @@
+// `io.print_float` 的 `%g` **定点小数段**（M3-288 第 3xx 轮）：|v| ∈ [0, 1e6) 上的
+// 整数 + 小数，全部与参考通道（`z build` → `zrt_print_f` → `snprintf("%g")`）**逐字节一致**。
+//
+// 算法与 `docs/print_f_reference.z` 一一对应；后端机器码的可审计模型是
+// `tools/print_f_seq.py`。覆盖的边界：
+//   * `p == 0` 的平局（整数部分占满 6 位有效数字）：`123456.5 → 123456`（末位偶，不动）、
+//     `100001.5 → 100002`、`123457.5 → 123458`、`123459.5 → 123460`；
+//   * 进位：`0.9999999 → 1`、`9.999999 → 10`、`99.99999 → 100`、`1.000001 → 1`；
+//   * 小数段去尾零 + 前导零：`0.0001`、`0.00012345`、`0.0625`、`12.0625`、`0.001`；
+//   * 负值（负号走 `fe_io_write_char`，整数部分仍非负）：`-42.0`、`-0.5`、`-123.456`；
+//   * 6 位有效数字截断：`1234.5678 → 1234.57`、`0.1234567 → 0.123457`。
+//
+// **不在本文件里**的是必须**响亮失败**的越界值（NaN / ±inf / |v| ≥ 1e6 / |v| < 1e-4）：
+// 它们会让进程 `ud2`（rc=132），只能各自单独成程序 —— 由 `tests/selfhost/run.sh` 第 99c
+// 节按值生成并断言 rc=132。
+module main;
+import std.io;
+
+fn main() -> i32 {
+    io.print_float(0.5);
+    io.newline();
+    io.print_float(0.75);
+    io.newline();
+    io.print_float(1.25);
+    io.newline();
+    io.print_float(2.5);
+    io.newline();
+    io.print_float(3.75);
+    io.newline();
+    io.print_float(10.5);
+    io.newline();
+    io.print_float(99.99);
+    io.newline();
+    io.print_float(1000.125);
+    io.newline();
+    io.print_float(0.001);
+    io.newline();
+    io.print_float(0.0025);
+    io.newline();
+    io.print_float(6.022);
+    io.newline();
+    io.print_float(7.5);
+    io.newline();
+    io.print_float(1.0);
+    io.newline();
+    io.print_float(65535.0);
+    io.newline();
+    io.print_float(0.0625);
+    io.newline();
+    io.print_float(12.0625);
+    io.newline();
+    io.print_float(500000.5);
+    io.newline();
+    io.print_float(1.5);
+    io.newline();
+    io.print_float(2.0);
+    io.newline();
+    io.print_float(0.1);
+    io.newline();
+    io.print_float(0.2);
+    io.newline();
+    io.print_float(0.3);
+    io.newline();
+    io.print_float(2.71828);
+    io.newline();
+    io.print_float(3.14159);
+    io.newline();
+    // ---- p == 0 的平局（参考算法原来看 d，这里是最终的 ip 末位奇偶）----
+    io.print_float(123456.5);
+    io.newline();
+    io.print_float(100001.5);
+    io.newline();
+    io.print_float(123457.5);
+    io.newline();
+    io.print_float(123459.5);
+    io.newline();
+    // ---- 更细的有效数字 / 进位 / 前导零 ----
+    io.print_float(1.00005);
+    io.newline();
+    io.print_float(100.5);
+    io.newline();
+    io.print_float(0.0001);
+    io.newline();
+    io.print_float(0.0009);
+    io.newline();
+    io.print_float(0.00015);
+    io.newline();
+    io.print_float(0.00012345);
+    io.newline();
+    io.print_float(0.9999999);
+    io.newline();
+    io.print_float(9.999999);
+    io.newline();
+    io.print_float(1.000001);
+    io.newline();
+    io.print_float(0.1234567);
+    io.newline();
+    io.print_float(123.456);
+    io.newline();
+    io.print_float(1234.5678);
+    io.newline();
+    io.print_float(99.99999);
+    io.newline();
+    io.print_float(999999.0);
+    io.newline();
+    // ---- 零与负值 ----
+    io.print_float(0.0);
+    io.newline();
+    io.print_float(0.0 - 42.0);
+    io.newline();
+    io.print_float(0.0 - 0.5);
+    io.newline();
+    io.print_float(0.0 - 1.25);
+    io.newline();
+    io.print_float(0.0 - 123.456);
+    io.newline();
+    io.print_float(0.0 - 0.0001);
+    io.newline();
+    // 变量的值（不是字面量）：`--cc=self` 只在表达式结果进 rax 后才发射这段序列
+    var a: f64 = 7.0;
+    var b: f64 = 8.0;
+    io.print_float(a / b);
+    io.newline();
+    io.print_float(a * b);
+    io.newline();
+    io.print_float(a - b);
+    io.newline();
+    return 0;
+}

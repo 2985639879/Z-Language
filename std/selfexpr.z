@@ -9619,77 +9619,365 @@ fn fe_io_write_dec(code: *mut u8, c0: usize, ctx: *mut usize, sgn: bool) -> usiz
     return c + 2;
 }
 
-/// `io.print_int(i64)`：**有符号** 64 位十进制（判符号 + 取绝对值 + 十进制展开）。
-/// **`@print_f` 的发射序列**（M3-288 第 300 轮）：`rax` 里是 f64 的 IEEE 位模式。
-/// 参考实现是 `snprintf("%g")`。本切片只覆盖 `%g` 的**整数值**分支
-/// （`%g` 对整数值就是整数的十进制文本：`100.0` → `100`、`-42.0` → `-42`）。
+/// **`@print_f` 的发射序列**（`io.print_float`；参考实现是 `snprintf("%g")`）。
 ///
-/// **非整数值**（`1.5`）与 **`|v| >= 1e6`**（`%g` 在那里切指数形式，实测
-/// `1234567.0` → `1.23457e+06`）一律发 `ud2` **响亮失败** ——
-/// 绝不打印一个"差不多的数"（那是静默错值）。完整 `%g` 规格与已验证的参考
-/// 算法见附 599 / `docs/print_f_reference.z`。
+/// 覆盖 `%g` 在 **|v| ∈ [0, 1e6)** 上的定点段（整数 + 小数）：整数部分按十进制打印，
+/// 小数段按 `%g` 的 6 位**有效数字**规则取舍，与参考通道（`zrt_print_f` → `%g`）
+/// **逐字节一致**。**指数形式**（|v| >= 1e6、|v| < 1e-4）、NaN、inf 一律 `ud2`
+/// **响亮失败** —— 绝不打印"差不多的数"（那是静默错值）。
+///
+/// 算法与 `docs/print_f_reference.z` 一一对应（纯整数，24/24 与 `%g` 对拍全对）：
+///
+///   ip = trunc(|v|)；nd = digits(ip)（ip==0 时 nd = -zz，zz = frac 的前导零个数）
+///   p = ip==0 ? 6+zz : max(0, 6-nd)；scale = 10^p；xf = frac*scale；d = RNE(xf)
+///   p==0 且 d==0 且 xf==0.5 的**平局**看 `ip` 末位奇偶（参考算法原来在这里看 d，
+///   导致 `123457.5` 打成 `123457`；已一并修正，见 docs/print_f_reference.z）
+///   d >= scale ⇒ ip++、d=0（ip>=1e6 ⇒ ud2）；再打印 ip，d!=0 ⇒ `'.'` + 去尾零的 d
+///
+/// **ud2 门禁（5 条，全部"响亮失败"）**：NaN（`jp`）、+inf/溢出（`cvttsd2si` →
+/// INT64_MIN 的 `js`）、|v|>=1e6（`jge 1000000`）、ip==0 且 zz>=4（|v|<1e-4 ⇒ `%g`
+/// 走指数形式）、进位后 ip>=1e6。
+///
+/// **可审计模型**：`tools/print_f_seq.py` 逐字节重现这段机器码（`--objdump` 反汇编核对、
+/// `--harness` 真机对拍、`--check-binary` 在本后端产物里找这串字节）。本函数是它的
+/// 转写，**两者必须逐字节一致**。字节数（ELF）：自有序列 558 B + 3×`fe_io_write_char`
+/// (31 B) + 2×`fe_io_write_int`(96 B) = **843 B**，30 个 rel32 回填点（PE 的 write 块更长，
+/// 跳转偏移在发射时回填，故 PE 同样正确）。
+///
+/// 寄存器纪律：只碰 rax rcx rdx r9 r10 r11 + xmm0–xmm4；**绝不碰** rbx / r12–r15 /
+/// rsi / rdi / rbp（callee-saved 或调用方约定）。栈：`sub rsp,0x30` … `add rsp,0x30`，
+/// 槽位见下面 `s_*` 常量。**承重墙**（省了就出静默错值）：① `[rsp+0x28]` 存**原始**
+/// frac —— zz 循环 `mulsd` 改的是 xmm0 本体（参考实现里 `fv` 是副本），省了它 `0.001`
+/// 会打成 `0.1`；② 每个 `div` 前 `xor edx,edx` 且用**无符号** `div`；③ 跨
+/// `fe_io_write_*` 的状态**必须落栈**（那些发射器毁掉所有 caller-saved 寄存器，PE 还毁
+/// xmm0–xmm5）。舍入只用 `cvtsd2si`（RNE = 银行家舍入，MXCSR 默认），**不手写舍入**。
 fn fe_emit_print_f(code: *mut u8, c0: usize, ctx: *mut usize) -> usize {
     var c = c0;
-    * (code + c) = 0x66; // movq xmm0,rax
-    * (code + (c + 1)) = 0x48;
-    * (code + (c + 2)) = 0x0f;
-    * (code + (c + 3)) = 0x6e;
-    * (code + (c + 4)) = 0xc0;
-    c += 5;
-    * (code + c) = 0xf2; // cvttsd2si rax,xmm0
-    * (code + (c + 1)) = 0x48;
-    * (code + (c + 2)) = 0x0f;
-    * (code + (c + 3)) = 0x2c;
-    * (code + (c + 4)) = 0xc0;
-    c += 5;
-    * (code + c) = 0xf2; // cvtsi2sd xmm1,rax
-    * (code + (c + 1)) = 0x48;
-    * (code + (c + 2)) = 0x0f;
-    * (code + (c + 3)) = 0x2a;
-    * (code + (c + 4)) = 0xc8;
-    c += 5;
-    * (code + c) = 0x66; // ucomisd xmm0,xmm1
-    * (code + (c + 1)) = 0x0f;
-    * (code + (c + 2)) = 0x2e;
-    * (code + (c + 3)) = 0xc1;
+    // 栈槽（`sub rsp,0x30` 之后的 [rsp+…]；48 = 16×3，`call` 前仍是 16 字节对齐）
+    let s_ip: u8 = 0; // IP：trunc(|v|)
+    let s_d: u8 = 8; // D：舍入后的数字段（0 = 无小数段）；去尾零后改成 d2
+    let s_sc: u8 = 16; // SC：scale = 10^p
+    let s_pl: u8 = 24; // P → n = p-tz → L = 前导零个数（同一个 scratch 槽）
+    let s_sign: u8 = 32; // SIGN：0/1
+    let s_frac: u8 = 40; // FRAC：**原始**小数部分（承重墙 ①）
+    // ---------------------------------------------------------------- 序言
+    c = cg_b4(code, c, 0x48, 0x83, 0xec, 0x30); // sub rsp,0x30
+    c = cg_b5(code, c, 0xc6, 0x44, 0x24, s_sign, 0); // mov byte [rsp+0x20],0（SIGN=0）
+    c = cg_b5(code, c, 0x66, 0x48, 0x0f, 0x6e, 0xc0); // movq xmm0,rax
+    c = cg_b4(code, c, 0x66, 0x0f, 0x2e, 0xc0); // ucomisd xmm0,xmm0
+    let j_nan = c + 2; // jp bad —— 门禁 1：NaN
+    c = cg_b2(code, c, 0x0f, 0x8a);
+    put32le(code, c, 0);
     c += 4;
-    let jp1 = c;
-    * (code + c) = 0x0f; // jp bad（无序 = NaN）
-    * (code + (c + 1)) = 0x8a;
-    c += 6;
-    let jne1 = c;
-    * (code + c) = 0x0f; // jne bad（有小数部分）
-    * (code + (c + 1)) = 0x85;
-    c += 6;
-    * (code + c) = 0x48; // cmp rax,1000000（48 3D imm32）
+    c = cg_b5(code, c, 0x48, 0x0f, 0xba, 0xe0, 0x3f); // bt rax,63（CF = 符号位）
+    let j_pos = c + 2; // jnc pos（非负）
+    c = cg_b2(code, c, 0x0f, 0x83);
+    put32le(code, c, 0);
+    c += 4;
+    c = cg_b5(code, c, 0xc6, 0x44, 0x24, s_sign, 1); // mov byte [rsp+0x20],1（SIGN=1）
+    c = cg_b5(code, c, 0x48, 0x0f, 0xba, 0xf0, 0x3f); // btr rax,63（清符号位）
+    c = cg_b5(code, c, 0x66, 0x48, 0x0f, 0x6e, 0xc0); // movq xmm0,rax（xmm0 = |v|）
+    let l_pos = c;
+    // ------------------------------------------------- ip = trunc(|v|) + 值域门禁
+    c = cg_b5(code, c, 0xf2, 0x48, 0x0f, 0x2c, 0xc0); // cvttsd2si rax,xmm0（截断）
+    c = cg_b3(code, c, 0x48, 0x85, 0xc0); // test rax,rax（cvttsd2si **不设标志**！）
+    let j_inf = c + 2; // js bad —— 门禁 2：+inf / 溢出 → INT64_MIN
+    c = cg_b2(code, c, 0x0f, 0x88);
+    put32le(code, c, 0);
+    c += 4;
+    * (code + c) = 0x48; // cmp rax,1000000
     * (code + (c + 1)) = 0x3d;
     put32le(code, c + 2, 1000000);
     c += 6;
-    let jge1 = c;
-    * (code + c) = 0x0f; // jge bad
-    * (code + (c + 1)) = 0x8d;
+    let j_big = c + 2; // jge bad —— 门禁 3：|v| >= 1e6（%g 走指数形式）
+    c = cg_b2(code, c, 0x0f, 0x8d);
+    put32le(code, c, 0);
+    c += 4;
+    c = cg_b5(code, c, 0x48, 0x89, 0x44, 0x24, s_ip); // mov [rsp+0x00],rax（IP = ip）
+    c = cg_b5(code, c, 0xf2, 0x48, 0x0f, 0x2a, 0xc8); // cvtsi2sd xmm1,rax
+    c = cg_b4(code, c, 0xf2, 0x0f, 0x5c, 0xc1); // subsd xmm0,xmm1（xmm0 = frac）
+    c = cg_b5(code, c, 0xf2, 0x0f, 0x11, 0x44, 0x24); // movsd [rsp+0x28],xmm0
+    * (code + c) = s_frac;
+    c += 1;
+    // ------------------------------------------------- nd = 整数位数
+    * (code + c) = 0x41; // mov r9d,1（nd）
+    * (code + (c + 1)) = 0xb9;
+    put32le(code, c + 2, 1);
     c += 6;
-    * (code + c) = 0x48; // cmp rax,-1000000
-    * (code + (c + 1)) = 0x3d;
-    put32le(code, c + 2, 4293967296); // -1000000 的 32 位补码（不能写 `0 - 1000000`：usize 会溢出）
+    * (code + c) = 0x41; // mov r10d,10（后面所有 div 的除数）
+    * (code + (c + 1)) = 0xba;
+    put32le(code, c + 2, 10);
     c += 6;
-    let jle1 = c;
-    * (code + c) = 0x0f; // jle bad
-    * (code + (c + 1)) = 0x8e;
-    c += 6;
-    c = fe_io_write_int(code, c, ctx); // 打印 rax（有符号十进制）
-    let jmp1 = c;
-    * (code + c) = 0xe9;
+    let l_nd = c;
+    c = cg_b4(code, c, 0x48, 0x83, 0xf8, 0x0a); // cmp rax,10
+    let j_ndout = c + 2; // jb nde（未够两位数字）
+    c = cg_b2(code, c, 0x0f, 0x82);
+    put32le(code, c, 0);
+    c += 4;
+    c = cg_b2(code, c, 0x31, 0xd2); // xor edx,edx（承重墙 ②）
+    c = cg_b3(code, c, 0x49, 0xf7, 0xf2); // div r10（无符号）
+    c = cg_b3(code, c, 0x41, 0xff, 0xc1); // inc r9d
+    * (code + c) = 0xe9; // jmp ndl
+    put32le(code, c + 1, 0);
+    let j_ndloop = c + 1;
     c += 5;
-    let bad1 = c;
-    * (code + c) = 0x0f; // ud2
-    * (code + (c + 1)) = 0x0b;
-    c += 2;
-    put32le(code, jp1 + 2, (bad1 as u32) - ((jp1 + 6) as u32));
-    put32le(code, jne1 + 2, (bad1 as u32) - ((jne1 + 6) as u32));
-    put32le(code, jge1 + 2, (bad1 as u32) - ((jge1 + 6) as u32));
-    put32le(code, jle1 + 2, (bad1 as u32) - ((jle1 + 6) as u32));
-    put32le(code, jmp1 + 1, (c as u32) - ((jmp1 + 5) as u32));
+    let l_nde = c;
+    c = cg_b4(code, c, 0x48, 0x83, 0x7c, 0x24); // cmp qword [rsp+0x00],0（ip == 0 ?）
+    * (code + c) = s_ip;
+    c += 1;
+    * (code + c) = 0x00; // imm8 = 0
+    c += 1;
+    let j_hasint = c + 2; // jne ndj（有整数位）
+    c = cg_b2(code, c, 0x0f, 0x85);
+    put32le(code, c, 0);
+    c += 4;
+    // ------------------------------- ip == 0：zz = 前导零个数（改**xmm0 本体**，故 frac 已落栈）
+    c = cg_b5(code, c, 0xf2, 0x49, 0x0f, 0x2a, 0xca); // cvtsi2sd xmm1,r10（10.0）
+    c = cg_b3(code, c, 0x0f, 0x57, 0xdb); // xorps xmm3,xmm3（0.0）
+    * (code + c) = 0x49; // mov r11,0x3fb999999999999a（0.1 的 IEEE 位模式）
+    * (code + (c + 1)) = 0xbb;
+    put32le(code, c + 2, 2576980378); // 0x9999999a（低 32 位）
+    put32le(code, c + 6, 1069128089); // 0x3fb99999（高 32 位）
+    c += 10;
+    c = cg_b5(code, c, 0x66, 0x49, 0x0f, 0x6e, 0xe3); // movq xmm4,r11（0.1）
+    c = cg_b2(code, c, 0x31, 0xc9); // xor ecx,ecx（zz = 0）
+    let l_zz = c;
+    c = cg_b4(code, c, 0x66, 0x0f, 0x2e, 0xc4); // ucomisd xmm0,xmm4（fv 与 0.1）
+    let j_zzge = c + 2; // jae zzd（fv >= 0.1 → 停）
+    c = cg_b2(code, c, 0x0f, 0x83);
+    put32le(code, c, 0);
+    c += 4;
+    c = cg_b4(code, c, 0x66, 0x0f, 0x2e, 0xc3); // ucomisd xmm0,xmm3（fv 与 0.0）
+    let j_zzzero = c + 2; // jbe zzd（fv <= 0 → 停；v == 0 走这里）
+    c = cg_b2(code, c, 0x0f, 0x86);
+    put32le(code, c, 0);
+    c += 4;
+    c = cg_b3(code, c, 0x83, 0xf9, 0x07); // cmp ecx,7
+    let j_zzmax = c + 2; // jae zzd（防御性上限）
+    c = cg_b2(code, c, 0x0f, 0x83);
+    put32le(code, c, 0);
+    c += 4;
+    c = cg_b4(code, c, 0xf2, 0x0f, 0x59, 0xc1); // mulsd xmm0,xmm1（fv *= 10）
+    c = cg_b2(code, c, 0xff, 0xc1); // inc ecx
+    * (code + c) = 0xe9; // jmp zzl
+    put32le(code, c + 1, 0);
+    let j_zzloop = c + 1;
+    c += 5;
+    let l_zzd = c;
+    c = cg_b3(code, c, 0x83, 0xf9, 0x04); // cmp ecx,4
+    let j_small = c + 2; // jge bad —— 门禁 4：|v| < 1e-4（指数形式）
+    c = cg_b2(code, c, 0x0f, 0x8d);
+    put32le(code, c, 0);
+    c += 4;
+    c = cg_b3(code, c, 0x49, 0x89, 0xc9); // mov r9,rcx（nd = zz）
+    c = cg_b3(code, c, 0x49, 0xf7, 0xd9); // neg r9（nd = -zz）
+    let l_ndj = c;
+    // ------------------------------------------------- p = max(0, 6 - nd)
+    c = cg_b5(code, c, 0xb9, 0x06, 0x00, 0x00, 0x00); // mov ecx,6
+    c = cg_b2(code, c, 0x31, 0xc0); // xor eax,eax（cmovs 的 0 源；mov 不动标志）
+    c = cg_b3(code, c, 0x4c, 0x29, 0xc9); // sub rcx,r9（rcx = 6 - nd，置 SF）
+    c = cg_b4(code, c, 0x48, 0x0f, 0x48, 0xc8); // cmovs rcx,rax（p = max(0, p)）
+    c = cg_b5(code, c, 0x48, 0x89, 0x4c, 0x24, s_pl); // mov [rsp+0x18],rcx（P = p）
+    // ------------------------------------------------- scale = 10^p
+    * (code + c) = 0x41; // mov r9d,1（scale）
+    * (code + (c + 1)) = 0xb9;
+    put32le(code, c + 2, 1);
+    c += 6;
+    let l_sc = c;
+    c = cg_b3(code, c, 0x48, 0x85, 0xc9); // test rcx,rcx
+    let j_scout = c + 2; // jz scd
+    c = cg_b2(code, c, 0x0f, 0x84);
+    put32le(code, c, 0);
+    c += 4;
+    c = cg_b4(code, c, 0x4d, 0x0f, 0xaf, 0xca); // imul r9,r10
+    c = cg_b3(code, c, 0x48, 0xff, 0xc9); // dec rcx
+    * (code + c) = 0xe9; // jmp scl
+    put32le(code, c + 1, 0);
+    let j_scloop = c + 1;
+    c += 5;
+    let l_scd = c;
+    c = cg_b5(code, c, 0x4c, 0x89, 0x4c, 0x24, s_sc); // mov [rsp+0x10],r9（SC = scale）
+    // ------------------------------------------------- xf = frac*scale；d = RNE(xf)
+    c = cg_b5(code, c, 0xf2, 0x0f, 0x10, 0x44, 0x24); // movsd xmm0,[rsp+0x28]
+    * (code + c) = s_frac; // （承重墙 ①：重新读回**原始** frac）
+    c += 1;
+    c = cg_b5(code, c, 0xf2, 0x49, 0x0f, 0x2a, 0xc9); // cvtsi2sd xmm1,r9（(double)scale）
+    c = cg_b4(code, c, 0xf2, 0x0f, 0x59, 0xc1); // mulsd xmm0,xmm1（xf）
+    c = cg_b5(code, c, 0xf2, 0x48, 0x0f, 0x2d, 0xc0); // cvtsd2si rax,xmm0（RNE）
+    c = cg_b5(code, c, 0x48, 0x89, 0x44, 0x24, s_d); // mov [rsp+0x08],rax（D = d）
+    // --------------------- p==0 平局修正：d==0 且 xf==0.5 且 ip 为奇数 ⇒ 进位（看 ip 末位！）
+    c = cg_b3(code, c, 0x48, 0x85, 0xc0); // test rax,rax
+    let j_dnz = c + 2; // jne fixd（d != 0 ⇒ 不是平局）
+    c = cg_b2(code, c, 0x0f, 0x85);
+    put32le(code, c, 0);
+    c += 4;
+    * (code + c) = 0x49; // mov r11,0x3fe0000000000000（0.5）
+    * (code + (c + 1)) = 0xbb;
+    put32le(code, c + 2, 0); // 低 32 位 = 0
+    put32le(code, c + 6, 1071644672); // 0x3fe00000（高 32 位）
+    c += 10;
+    c = cg_b5(code, c, 0x66, 0x49, 0x0f, 0x6e, 0xd3); // movq xmm2,r11（0.5）
+    c = cg_b4(code, c, 0x66, 0x0f, 0x2e, 0xc2); // ucomisd xmm0,xmm2（xf == 0.5 ?）
+    let j_notie = c + 2; // jne fixd（不是精确平局）
+    c = cg_b2(code, c, 0x0f, 0x85);
+    put32le(code, c, 0);
+    c += 4;
+    c = cg_b5(code, c, 0x48, 0x8b, 0x4c, 0x24, s_ip); // mov rcx,[rsp+0x00]
+    c = cg_b3(code, c, 0xf6, 0xc1, 0x01); // test cl,1
+    let j_even = c + 2; // jz fixd（ip 偶 ⇒ 保持不动）
+    c = cg_b2(code, c, 0x0f, 0x84);
+    put32le(code, c, 0);
+    c += 4;
+    * (code + c) = 0xe9; // jmp carry（复用进位路径：ip++/d=0/ip>=1e6 门禁）
+    put32le(code, c + 1, 0);
+    let j_tie = c + 1;
+    c += 5;
+    let l_fixd = c;
+    c = cg_b5(code, c, 0x48, 0x3b, 0x44, 0x24, s_sc); // cmp rax,[rsp+0x10]（d 与 scale）
+    let j_nocarry = c + 2; // jl nocarry
+    c = cg_b2(code, c, 0x0f, 0x8c);
+    put32le(code, c, 0);
+    c += 4;
+    let l_carry = c;
+    c = cg_b5(code, c, 0x48, 0xff, 0x44, 0x24, s_ip); // inc qword [rsp+0x00]
+    c = cg_b5(code, c, 0x48, 0xc7, 0x44, 0x24, s_d); // mov qword [rsp+0x08],0（d = 0）
+    put32le(code, c, 0);
+    c += 4;
+    * (code + c) = 0x48; // cmp qword [rsp+0x00],1000000
+    * (code + (c + 1)) = 0x81;
+    * (code + (c + 2)) = 0x7c;
+    * (code + (c + 3)) = 0x24;
+    * (code + (c + 4)) = s_ip;
+    put32le(code, c + 5, 1000000);
+    c += 9;
+    let j_carry = c + 2; // jge bad —— 门禁 5：进位后 ip >= 1e6
+    c = cg_b2(code, c, 0x0f, 0x8d);
+    put32le(code, c, 0);
+    c += 4;
+    let l_nocarry = c;
+    // ------------------------------------------------- 小数段预处理
+    c = cg_b5(code, c, 0x48, 0x8b, 0x44, 0x24, s_d); // mov rax,[rsp+0x08]
+    c = cg_b3(code, c, 0x48, 0x85, 0xc0); // test rax,rax
+    let j_nofrac = c + 2; // jz prip0（无小数段）
+    c = cg_b2(code, c, 0x0f, 0x84);
+    put32le(code, c, 0);
+    c += 4;
+    // 去尾零：d2 = d / 10^tz，P 槽同时递减成 n = p - tz
+    let l_strip = c;
+    c = cg_b3(code, c, 0x48, 0x89, 0xc1); // mov rcx,rax（保留除之前的值）
+    c = cg_b2(code, c, 0x31, 0xd2); // xor edx,edx（承重墙 ②）
+    c = cg_b3(code, c, 0x49, 0xf7, 0xf2); // div r10（无符号）
+    c = cg_b3(code, c, 0x48, 0x85, 0xd2); // test rdx,rdx（余数）
+    let j_stripout = c + 2; // jne std（余数非 0 ⇒ d2 = 除之前的值）
+    c = cg_b2(code, c, 0x0f, 0x85);
+    put32le(code, c, 0);
+    c += 4;
+    c = cg_b5(code, c, 0x48, 0xff, 0x4c, 0x24, s_pl); // dec qword [rsp+0x18]
+    * (code + c) = 0xe9; // jmp stl
+    put32le(code, c + 1, 0);
+    let j_striploop = c + 1;
+    c += 5;
+    let l_std = c;
+    c = cg_b5(code, c, 0x48, 0x89, 0x4c, 0x24, s_d); // mov [rsp+0x08],rcx（D = d2）
+    c = cg_b3(code, c, 0x48, 0x89, 0xc8); // mov rax,rcx（rax = d2）
+    * (code + c) = 0x41; // mov r9d,1（A = d2 的位数）
+    * (code + (c + 1)) = 0xb9;
+    put32le(code, c + 2, 1);
+    c += 6;
+    let l_dig = c;
+    c = cg_b2(code, c, 0x31, 0xd2); // xor edx,edx
+    c = cg_b3(code, c, 0x49, 0xf7, 0xf2); // div r10
+    c = cg_b3(code, c, 0x48, 0x85, 0xc0); // test rax,rax（商为 0 ⇒ 数完了）
+    let j_digout = c + 2; // jz dgd
+    c = cg_b2(code, c, 0x0f, 0x84);
+    put32le(code, c, 0);
+    c += 4;
+    c = cg_b3(code, c, 0x49, 0xff, 0xc1); // inc r9
+    * (code + c) = 0xe9; // jmp dgl
+    put32le(code, c + 1, 0);
+    let j_digloop = c + 1;
+    c += 5;
+    let l_dgd = c;
+    c = cg_b5(code, c, 0x48, 0x8b, 0x4c, 0x24, s_pl); // mov rcx,[rsp+0x18]（n = p - tz）
+    c = cg_b3(code, c, 0x4c, 0x29, 0xc9); // sub rcx,r9（L = n - A = 前导零个数）
+    c = cg_b5(code, c, 0x48, 0x89, 0x4c, 0x24, s_pl); // mov [rsp+0x18],rcx（P 槽复用为计数器）
+    // ------------------------------------------------- 打印
+    let l_prip0 = c;
+    c = cg_b5(code, c, 0x80, 0x7c, 0x24, s_sign, 0x00); // cmp byte [rsp+0x20],0
+    let j_nosign = c + 2; // jz prip（非负：不写 '-'）
+    c = cg_b2(code, c, 0x0f, 0x84);
+    put32le(code, c, 0);
+    c += 4;
+    c = cg_b2(code, c, 0xb0, 0x2d); // mov al,'-'
+    c = fe_io_write_char(code, c, ctx);
+    let l_prip = c;
+    c = cg_b5(code, c, 0x48, 0x8b, 0x44, 0x24, s_ip); // mov rax,[rsp+0x00]（IP）
+    c = fe_io_write_int(code, c, ctx); // 整数部分
+    c = cg_b5(code, c, 0x48, 0x8b, 0x44, 0x24, s_d); // mov rax,[rsp+0x08]（d2）
+    c = cg_b3(code, c, 0x48, 0x85, 0xc0); // test rax,rax
+    let j_done = c + 2; // jz done
+    c = cg_b2(code, c, 0x0f, 0x84);
+    put32le(code, c, 0);
+    c += 4;
+    c = cg_b2(code, c, 0xb0, 0x2e); // mov al,'.'
+    c = fe_io_write_char(code, c, ctx);
+    let l_zeros = c;
+    c = cg_b5(code, c, 0x48, 0x8b, 0x4c, 0x24, s_pl); // mov rcx,[rsp+0x18]（前导零个数）
+    c = cg_b3(code, c, 0x48, 0x85, 0xc9); // test rcx,rcx
+    let j_zerodone = c + 2; // jz zld
+    c = cg_b2(code, c, 0x0f, 0x84);
+    put32le(code, c, 0);
+    c += 4;
+    c = cg_b5(code, c, 0x48, 0xff, 0x4c, 0x24, s_pl); // dec qword [rsp+0x18]
+    c = cg_b2(code, c, 0xb0, 0x30); // mov al,'0'
+    c = fe_io_write_char(code, c, ctx);
+    * (code + c) = 0xe9; // jmp zll
+    put32le(code, c + 1, 0);
+    let j_zeroloop = c + 1;
+    c += 5;
+    let l_zld = c;
+    c = cg_b5(code, c, 0x48, 0x8b, 0x44, 0x24, s_d); // mov rax,[rsp+0x08]（d2）
+    c = fe_io_write_int(code, c, ctx); // 小数段（前面已补齐前导零）
+    let l_done = c;
+    c = cg_b4(code, c, 0x48, 0x83, 0xc4, 0x30); // add rsp,0x30
+    * (code + c) = 0xe9; // jmp over（ud2 只许被跳转到达）
+    put32le(code, c + 1, 0);
+    let j_over = c + 1;
+    c += 5;
+    let l_bad = c;
+    c = cg_b2(code, c, 0x0f, 0x0b); // ud2 —— 响亮失败（SIGILL / rc=132）
+    // ---------------------------------------------------------------- 回填 30 个 rel32
+    let bad = l_bad as i64;
+    put32le(code, j_nan, (bad - ((j_nan + 4) as i64)) as u32);
+    put32le(code, j_pos, ((l_pos as i64) - ((j_pos + 4) as i64)) as u32);
+    put32le(code, j_inf, (bad - ((j_inf + 4) as i64)) as u32);
+    put32le(code, j_big, (bad - ((j_big + 4) as i64)) as u32);
+    put32le(code, j_ndout, ((l_nde as i64) - ((j_ndout + 4) as i64)) as u32);
+    put32le(code, j_ndloop, ((l_nd as i64) - ((j_ndloop + 4) as i64)) as u32);
+    put32le(code, j_hasint, ((l_ndj as i64) - ((j_hasint + 4) as i64)) as u32);
+    put32le(code, j_zzge, ((l_zzd as i64) - ((j_zzge + 4) as i64)) as u32);
+    put32le(code, j_zzzero, ((l_zzd as i64) - ((j_zzzero + 4) as i64)) as u32);
+    put32le(code, j_zzmax, ((l_zzd as i64) - ((j_zzmax + 4) as i64)) as u32);
+    put32le(code, j_zzloop, ((l_zz as i64) - ((j_zzloop + 4) as i64)) as u32);
+    put32le(code, j_small, (bad - ((j_small + 4) as i64)) as u32);
+    put32le(code, j_scout, ((l_scd as i64) - ((j_scout + 4) as i64)) as u32);
+    put32le(code, j_scloop, ((l_sc as i64) - ((j_scloop + 4) as i64)) as u32);
+    put32le(code, j_dnz, ((l_fixd as i64) - ((j_dnz + 4) as i64)) as u32);
+    put32le(code, j_notie, ((l_fixd as i64) - ((j_notie + 4) as i64)) as u32);
+    put32le(code, j_even, ((l_fixd as i64) - ((j_even + 4) as i64)) as u32);
+    put32le(code, j_tie, ((l_carry as i64) - ((j_tie + 4) as i64)) as u32);
+    put32le(code, j_nocarry, ((l_nocarry as i64) - ((j_nocarry + 4) as i64)) as u32);
+    put32le(code, j_carry, (bad - ((j_carry + 4) as i64)) as u32);
+    put32le(code, j_nofrac, ((l_prip0 as i64) - ((j_nofrac + 4) as i64)) as u32);
+    put32le(code, j_stripout, ((l_std as i64) - ((j_stripout + 4) as i64)) as u32);
+    put32le(code, j_striploop, ((l_strip as i64) - ((j_striploop + 4) as i64)) as u32);
+    put32le(code, j_digout, ((l_dgd as i64) - ((j_digout + 4) as i64)) as u32);
+    put32le(code, j_digloop, ((l_dig as i64) - ((j_digloop + 4) as i64)) as u32);
+    put32le(code, j_nosign, ((l_prip as i64) - ((j_nosign + 4) as i64)) as u32);
+    put32le(code, j_done, ((l_done as i64) - ((j_done + 4) as i64)) as u32);
+    put32le(code, j_zerodone, ((l_zld as i64) - ((j_zerodone + 4) as i64)) as u32);
+    put32le(code, j_zeroloop, ((l_zeros as i64) - ((j_zeroloop + 4) as i64)) as u32);
+    put32le(code, j_over, ((c as i64) - ((j_over + 4) as i64)) as u32);
     return c;
 }
 

@@ -12085,47 +12085,117 @@ fi
 
 
 # ---------------------------------------------------------------------------
-# 99c) **`@print_f` 的诚实性**（M3-288 第 300 轮）：`io.print_float` 只用
-#      `%g` 的**整数值**分支；非整数与 |v|>=1e6 必须**响亮失败**（ud2/SIGILL），
-#      绝不打印"差不多的数"。
-pfsrc="$TMP/pfok.z"
-cat > "$pfsrc" <<'ZE'
-module main;
-import std.io;
-fn main() -> i32 {
-    io.print_float(100.0); io.newline();
-    io.print_float(0.0); io.newline();
-    io.print_float(-42.0); io.newline();
-    io.print_float(999999.0); io.newline();
-    return 0;
-}
-ZE
+# 99c) **`@print_f` 的诚实性与定点小数段**（M3-288 第 3xx 轮）：`io.print_float`
+#      现在打 `%g` 在 |v| ∈ [0, 1e6) 上的**定点段**（整数 + 小数），与参考通道逐字节一致；
+#      **只有**指数形式（|v| >= 1e6、|v| < 1e-4）与 NaN/±inf 才 `ud2`（SIGILL / rc=132），
+#      绝不打印"差不多的数"（那是静默错值）。
+#      算法：`docs/print_f_reference.z`；机器码的可审计模型：`tools/print_f_seq.py`。
+pfsrc="$ROOT/tests/selfhost/progs/print_float_fixed.z"
 "$Z" build "$pfsrc" -o "$TMP/pfok.ref" >/dev/null 2>&1
 "$Z" build --cc=self "$pfsrc" -o "$TMP/pfok.self" >/dev/null 2>&1
 if [ -x "$TMP/pfok.self" ] && [ -x "$TMP/pfok.ref" ]; then
     "$TMP/pfok.ref" > "$TMP/pfok.refout" 2>&1
     "$TMP/pfok.self" > "$TMP/pfok.selfout" 2>&1
-    if diff -q "$TMP/pfok.refout" "$TMP/pfok.selfout" >/dev/null; then
-        pfbad=0
-        for pv in 1.5 1234567.0; do
-            printf 'module main;\nimport std.io;\nfn main() -> i32 { io.print_float(%s); io.newline(); return 0; }\n' "$pv" > "$TMP/pfbad.z"
-            "$Z" build --cc=self "$TMP/pfbad.z" -o "$TMP/pfbad.self" >/dev/null 2>&1
-            if [ -x "$TMP/pfbad.self" ]; then
-                "$TMP/pfbad.self" >/dev/null 2>&1
-                prc=$?
-                if [ "$prc" -eq 0 ]; then
-                    pfbad=1
-                fi
-                rm -f "$TMP/pfbad.self"
+    # 期望输出**钉死**（不只"两通道互相一致"，防两边一起错）
+    cat > "$TMP/pfok.want" <<'ZW'
+0.5
+0.75
+1.25
+2.5
+3.75
+10.5
+99.99
+1000.12
+0.001
+0.0025
+6.022
+7.5
+1
+65535
+0.0625
+12.0625
+500000
+1.5
+2
+0.1
+0.2
+0.3
+2.71828
+3.14159
+123456
+100002
+123458
+123460
+1.00005
+100.5
+0.0001
+0.0009
+0.00015
+0.00012345
+1
+10
+1
+0.123457
+123.456
+1234.57
+100
+999999
+0
+-42
+-0.5
+-1.25
+-123.456
+-0.0001
+0.875
+56
+-1
+ZW
+    pfint=0
+    if ! diff -q "$TMP/pfok.refout" "$TMP/pfok.want" >/dev/null; then
+        pfint=1
+        echo "  -- print_float: reference channel output differs from the pinned values"
+        diff "$TMP/pfok.want" "$TMP/pfok.refout" | head -5
+    fi
+    if ! diff -q "$TMP/pfok.selfout" "$TMP/pfok.want" >/dev/null; then
+        pfint=1
+        echo "  -- print_float: --cc=self output differs from the pinned values"
+        diff "$TMP/pfok.want" "$TMP/pfok.selfout" | head -5
+    fi
+    # 越界值**必须响亮失败**：NaN / ±inf / |v| >= 1e6 / |v| < 1e-4 / 进位成 1e6。
+    # 程序里的写法都是**合法 Z 表达式**（`1e6`/`nan`/`inf` 不是 Z 字面量，前端会先拒）：
+    # `0.0 / 0.0` = NaN、`1.0 / 0.0` = +inf、`(0.0 - 1.0) / 0.0` = -inf。
+    # 同一份源码也编一遍**参考通道**：那些值它**能打**（`1e+06` / `nan` / `inf` / `9.9e-05`），
+    # 我们拒绝是**有意的范围限制**（指数形式未实现），不是错值 —— 见 docs/spec-compliance.md 附 632。
+    pfbad=0
+    pfref=""
+    for pv in "0.0 / 0.0" "1.0 / 0.0" "1000000.0" "999999.9" "999999.6" "0.000099" "0.00005" "(0.0 - 1.0) / 0.0" "0.0 - 1000000.0" "999999.5"; do
+        printf 'module main;\nimport std.io;\nfn main() -> i32 { io.print_float(%s); io.newline(); return 0; }\n' "$pv" > "$TMP/pfbad.z"
+        "$Z" build --cc=self "$TMP/pfbad.z" -o "$TMP/pfbad.self" >/dev/null 2>&1
+        if [ -x "$TMP/pfbad.self" ]; then
+            "$TMP/pfbad.self" >/dev/null 2>&1
+            prc=$?
+            # 132 = SIGILL（ud2）；别的值（0 = 打印了一个近似值）都是缺陷
+            if [ "$prc" -ne 132 ]; then
+                echo "  -- print_float($pv): expected ud2 (rc=132), got rc=$prc"
+                pfbad=1
             fi
-        done
-        if [ "$pfbad" -eq 0 ]; then
-            ok "print_float honesty: integral %g path matches the reference; non-integral and >=1e6 fail loudly"
+            rm -f "$TMP/pfbad.self"
         else
-            bad "print_float honesty: a non-integral or >=1e6 value printed successfully (silent wrong value)"
+            echo "  -- print_float($pv): --cc=self refused to build (must build then ud2)"
+            pfbad=1
         fi
+        "$Z" build "$TMP/pfbad.z" -o "$TMP/pfbad.ref" >/dev/null 2>&1
+        if [ -x "$TMP/pfbad.ref" ]; then
+            pfref="$pfref $("$TMP/pfbad.ref" 2>/dev/null)"
+            rm -f "$TMP/pfbad.ref"
+        fi
+    done
+    if [ "$pfint" -eq 0 ] && [ "$pfbad" -eq 0 ]; then
+        ok "print_float: fixed-point %g range (51 values: integer/fraction/carry/round-tie/leading-zero/negative) byte-identical to the reference; NaN/inf/|v|>=1e6/|v|<1e-4/carry-to-1e6 still ud2 (rc=132) where the reference prints [$pfref] - intentional range limit, documented"
+    elif [ "$pfint" -ne 0 ]; then
+        bad "print_float: a fixed-point value differs from the reference or from the pinned output (silent wrong value)"
     else
-        bad "print_float: integral path differs from the reference"
+        bad "print_float: an out-of-range value did not fail loudly (silent wrong value)"
     fi
 else
     bad "print_float: build failed in one of the two channels"

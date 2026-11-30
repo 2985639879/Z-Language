@@ -2,9 +2,19 @@ module main;
 import std.io;
 
 // `%g`（默认精度 6）在 |x| ∈ [1e-4, 1e6) 上的子集，全部整数运算。
+// 这份实现是 `--cc=self` 后端 `fe_emit_print_f` 的**算法规格**（两者的可审计机器码模型
+// 见 `tools/print_f_seq.py`）：算法一一对应，逐字节对拍见 `tests/selfhost/progs/
+// print_float_fixed.z`。`%g` 在 |x| < 1e-4 与 |x| >= 1e6 上切**指数形式**，本子集
+// 不覆盖 —— 后端在那里 `ud2` **响亮失败**（有意的范围限制，绝不打印"差不多的数"）。
 fn fmt_g(x: f64) -> void {
     var v: f64 = x;
-    if (v < 0.0) {
+    // 负号：`v < 0.0` 判不出 `-0.0`（IEEE 里 `-0.0 == 0.0`），但 `%g` 对 `-0.0` 打 `-0`。
+    // 判据：`1.0 / -0.0 == -inf < 0.0`。（后端等价做法：看 rax 的符号位 `bt rax,63`。）
+    var neg: bool = v < 0.0;
+    if (v == 0.0 and (1.0 / v) < 0.0) {
+        neg = true;
+    }
+    if (neg) {
         io.print("-");
         v = 0.0 - v;
     }
@@ -49,6 +59,20 @@ fn fmt_g(x: f64) -> void {
             d += 1;
         }
     }
+    // **`p == 0` 的平局**（M3-288 第 3xx 轮修正）：`ip` 已经占满 6 位有效数字、小数位
+    // 一个都不留 ⇒ 该看**最后一个保留位（`ip` 末位）**的奇偶。上面那段看的是 `d`，而
+    // `p == 0` 的平局里 `d` 恒为 0（偶）⇒ 永远是"不进位"：`123457.5` 打成 `123457`、
+    // `999999.5` 打成 `999999`（`%g` 给的是指数形式的 `1e+06`）。修后：`123457.5 →
+    // 123458`、`123459.5 → 123460`、`100001.5 → 100002`、`123456.5 → 123456`（6 是偶，
+    // 所以文档里的老示例恰好一致，掩盖了这个缺口）。
+    if (scale == 1 and xf == 0.5 and ip % 2 != 0) {
+        ip += 1;
+        d = 0;
+        if (ip >= 1000000) {
+            io.print("OVF");
+            return;
+        }
+    }
     if (d >= scale and scale > 0) {
         ip += 1;
         d = 0;
@@ -85,54 +109,161 @@ fn fmt_g(x: f64) -> void {
 }
 
 fn main() -> i32 {
-    fmt_g(0.5); io.newline();
-    fmt_g(0.75); io.newline();
-    fmt_g(1.25); io.newline();
-    fmt_g(2.5); io.newline();
-    fmt_g(3.75); io.newline();
-    fmt_g(10.5); io.newline();
-    fmt_g(99.99); io.newline();
-    fmt_g(1000.125); io.newline();
-    fmt_g(0.001); io.newline();
-    fmt_g(0.0025); io.newline();
-    fmt_g(6.022); io.newline();
-    fmt_g(7.5); io.newline();
-    fmt_g(1.0); io.newline();
-    fmt_g(65535.0); io.newline();
-    fmt_g(0.0625); io.newline();
-    fmt_g(12.0625); io.newline();
-    fmt_g(500000.5); io.newline();
-    fmt_g(1.5); io.newline();
-    fmt_g(2.0); io.newline();
-    fmt_g(0.1); io.newline();
-    fmt_g(0.2); io.newline();
-    fmt_g(0.3); io.newline();
-    fmt_g(2.71828); io.newline();
-    fmt_g(3.14159); io.newline();
+    // 上半：本文件的全整数实现 `fmt_g`；下半：参考通道 `io.print_float`（真 `%g`）。
+    // 两半必须**逐字节相同**（`diff <(head -n N) <(tail -n N)`），这是算法的唯一判据。
+    fmt_g(0.5);
+    io.newline();
+    fmt_g(0.75);
+    io.newline();
+    fmt_g(1.25);
+    io.newline();
+    fmt_g(2.5);
+    io.newline();
+    fmt_g(3.75);
+    io.newline();
+    fmt_g(10.5);
+    io.newline();
+    fmt_g(99.99);
+    io.newline();
+    fmt_g(1000.125);
+    io.newline();
+    fmt_g(0.001);
+    io.newline();
+    fmt_g(0.0025);
+    io.newline();
+    fmt_g(6.022);
+    io.newline();
+    fmt_g(7.5);
+    io.newline();
+    fmt_g(1.0);
+    io.newline();
+    fmt_g(65535.0);
+    io.newline();
+    fmt_g(0.0625);
+    io.newline();
+    fmt_g(12.0625);
+    io.newline();
+    fmt_g(500000.5);
+    io.newline();
+    fmt_g(1.5);
+    io.newline();
+    fmt_g(2.0);
+    io.newline();
+    fmt_g(0.1);
+    io.newline();
+    fmt_g(0.2);
+    io.newline();
+    fmt_g(0.3);
+    io.newline();
+    fmt_g(2.71828);
+    io.newline();
+    fmt_g(3.14159);
+    io.newline();
+    // p == 0 的平局（老算法在这里是错的）+ 进位 + 负零 + 边界
+    fmt_g(123456.5);
+    io.newline();
+    fmt_g(100001.5);
+    io.newline();
+    fmt_g(123457.5);
+    io.newline();
+    fmt_g(123459.5);
+    io.newline();
+    fmt_g(999999.5);
+    io.newline();
+    fmt_g(999999.0);
+    io.newline();
+    fmt_g(0.0);
+    io.newline();
+    fmt_g(0.0 - 0.0);
+    io.newline();
+    fmt_g(0.0 - 42.0);
+    io.newline();
+    fmt_g(0.0 - 0.5);
+    io.newline();
+    fmt_g(0.0 - 123.456);
+    io.newline();
+    fmt_g(0.0001);
+    io.newline();
+    fmt_g(0.1234567);
+    io.newline();
+    fmt_g(1234.5678);
+    io.newline();
     io.print("|");
-    io.print_float(0.5); io.newline();
-    io.print_float(0.75); io.newline();
-    io.print_float(1.25); io.newline();
-    io.print_float(2.5); io.newline();
-    io.print_float(3.75); io.newline();
-    io.print_float(10.5); io.newline();
-    io.print_float(99.99); io.newline();
-    io.print_float(1000.125); io.newline();
-    io.print_float(0.001); io.newline();
-    io.print_float(0.0025); io.newline();
-    io.print_float(6.022); io.newline();
-    io.print_float(7.5); io.newline();
-    io.print_float(1.0); io.newline();
-    io.print_float(65535.0); io.newline();
-    io.print_float(0.0625); io.newline();
-    io.print_float(12.0625); io.newline();
-    io.print_float(500000.5); io.newline();
-    io.print_float(1.5); io.newline();
-    io.print_float(2.0); io.newline();
-    io.print_float(0.1); io.newline();
-    io.print_float(0.2); io.newline();
-    io.print_float(0.3); io.newline();
-    io.print_float(2.71828); io.newline();
-    io.print_float(3.14159); io.newline();
+    io.print_float(0.5);
+    io.newline();
+    io.print_float(0.75);
+    io.newline();
+    io.print_float(1.25);
+    io.newline();
+    io.print_float(2.5);
+    io.newline();
+    io.print_float(3.75);
+    io.newline();
+    io.print_float(10.5);
+    io.newline();
+    io.print_float(99.99);
+    io.newline();
+    io.print_float(1000.125);
+    io.newline();
+    io.print_float(0.001);
+    io.newline();
+    io.print_float(0.0025);
+    io.newline();
+    io.print_float(6.022);
+    io.newline();
+    io.print_float(7.5);
+    io.newline();
+    io.print_float(1.0);
+    io.newline();
+    io.print_float(65535.0);
+    io.newline();
+    io.print_float(0.0625);
+    io.newline();
+    io.print_float(12.0625);
+    io.newline();
+    io.print_float(500000.5);
+    io.newline();
+    io.print_float(1.5);
+    io.newline();
+    io.print_float(2.0);
+    io.newline();
+    io.print_float(0.1);
+    io.newline();
+    io.print_float(0.2);
+    io.newline();
+    io.print_float(0.3);
+    io.newline();
+    io.print_float(2.71828);
+    io.newline();
+    io.print_float(3.14159);
+    io.newline();
+    io.print_float(123456.5);
+    io.newline();
+    io.print_float(100001.5);
+    io.newline();
+    io.print_float(123457.5);
+    io.newline();
+    io.print_float(123459.5);
+    io.newline();
+    io.print_float(999999.5);
+    io.newline();
+    io.print_float(999999.0);
+    io.newline();
+    io.print_float(0.0);
+    io.newline();
+    io.print_float(0.0 - 0.0);
+    io.newline();
+    io.print_float(0.0 - 42.0);
+    io.newline();
+    io.print_float(0.0 - 0.5);
+    io.newline();
+    io.print_float(0.0 - 123.456);
+    io.newline();
+    io.print_float(0.0001);
+    io.newline();
+    io.print_float(0.1234567);
+    io.newline();
+    io.print_float(1234.5678);
+    io.newline();
     return 0;
 }
