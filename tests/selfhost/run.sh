@@ -12336,6 +12336,63 @@ else
     bad "call result type vs f64 arguments: backend missing"
 fi
 
+# ---------------------------------------------------------------------------
+# 137) **f64 复合赋值**（M3-288 第 259 轮）：`NAME op= …` 有**自己的**发射路径，只认
+#      "单槽标量"，然后 `+=`/`-=` 走整型 `add`/`sub`、`*=` 走 `imul`、`/=` 走 `idiv`
+#      （外加"十进制字面量"两条整数快路）—— f64 目标因此把 IEEE 位模式当整数算：
+#      `var t: f64 = 1.0; t += 1.0;` 的 `t as i64` 参考 `2`、自举 `-9223372036854775808`。
+#      修法是让判据落在**目标符号的声明类型**（`FE_CTX_SW == FE_TY_F64`，登记处：
+#      f64 形参序言 / `: f64` 标注 / 初值文本判据），命中就整条走 SSE 并跳过整型检查。
+#      用例在 `tests/selfhost/progs/opt_f64compound.z`（同一条也走 gate 100 的
+#      selfhost_validate），这里再要求**逐字节一致**，把前四行钉成 `2` / `0` / `6` / `3`，
+#      并要求 `f64` 的 `%=` 是**具名拒绝**（不静默算整数取余）。
+echo "== 137) f64 compound assignment (\`+=\` \`-=\` \`*=\` \`/=\`) uses SSE, not integer ops =="
+if [ -x "$TMP/zself" ]; then
+    fcmp="$ROOT/tests/selfhost/progs/opt_f64compound.z"
+    fcmp_bad=""
+    rm -f "$TMP/f64cmp.bin"
+    if ! "$Z" build "$fcmp" -o "$TMP/f64cmp.ref" >"$TMP/f64cmp.reflog" 2>&1; then
+        fcmp_bad="ref-build"
+    elif ! "$TMP/zself" "$TMP/f64cmp.bin" "@$fcmp" >"$TMP/f64cmp.selflog" 2>&1; then
+        fcmp_bad="self-build:$(tail -1 "$TMP/f64cmp.selflog")"
+    else
+        chmod +x "$TMP/f64cmp.ref" "$TMP/f64cmp.bin" 2>/dev/null || true
+        "$TMP/f64cmp.ref" > "$TMP/f64cmp.refout" 2>&1 || true
+        "$TMP/f64cmp.bin" > "$TMP/f64cmp.selfout" 2>&1 || true
+        cmp -s "$TMP/f64cmp.refout" "$TMP/f64cmp.selfout" || fcmp_bad="stdout-diff"
+        # 钉住前四行：`t += 1.0` → 2、`t -= 2.5` → 0、`m *= 2.0` → 6、`d /= 2.0` → 3
+        # （整型 `add`/`sub`/`imul`/`idiv` 会给 -9223372036854775808 / 0 / 0 / 0）
+        printf '2\n0\n6\n3\n' > "$TMP/f64cmp.pin"
+        head -4 "$TMP/f64cmp.selfout" > "$TMP/f64cmp.head" 2>/dev/null || true
+        cmp -s "$TMP/f64cmp.pin" "$TMP/f64cmp.head" || fcmp_bad="$fcmp_bad pinned-2-0-6-3-missing"
+    fi
+    # `f64` 的 `%=`：必须**具名拒绝**（IEEE 余数要 `fprem` 循环；C 侧也编不出 `double % double`）
+    cat > "$TMP/f64mod.z" <<'ZEOF'
+module main;
+
+fn main() -> i32 {
+    var t: f64 = 7.0;
+    t %= 2.0;
+    return 0;
+}
+ZEOF
+    rm -f "$TMP/f64mod.bin"
+    if "$TMP/zself" "$TMP/f64mod.bin" "@$TMP/f64mod.z" >"$TMP/f64mod.log" 2>&1; then
+        fcmp_bad="$fcmp_bad f64-mod-assign(silently-accepted)"
+    elif [ -e "$TMP/f64mod.bin" ]; then
+        fcmp_bad="$fcmp_bad f64-mod-assign(binary-emitted)"
+    elif ! grep -q "E0901" "$TMP/f64mod.log" || ! grep -qF 'f64 的 `%=`' "$TMP/f64mod.log"; then
+        fcmp_bad="$fcmp_bad f64-mod-assign(not-an-explicit-refusal)"
+    fi
+    if [ -z "$fcmp_bad" ]; then
+        ok "f64 compound assignment: \`+=\` \`-=\` \`*=\` \`/=\` on annotated locals, unannotated locals, callee-derived locals and \`mut\` parameters all match the reference byte for byte (\`print_float\` after the assignment too), while i64/i32/u8 compound assignment keeps integer semantics; \`f64\` \`%=\` is a named E0901 refusal"
+    else
+        bad "f64 compound assignment regressed:$fcmp_bad"
+    fi
+else
+    bad "f64 compound assignment: backend missing"
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo

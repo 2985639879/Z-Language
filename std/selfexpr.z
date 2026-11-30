@@ -23886,10 +23886,18 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             // 语义不变。窄类型不走这条：它靠**写回时的宽度范围检查**兜住，那条要读寄存器。
             let fw = *(ctx + FE_CTX_SW + olds);
             let funs = (fw == 128) or (*(ctx + FE_CTX_U64W + olds) != 0);
+            // **f64 目标**（M3-288 第 259 轮）：判据落在**目标符号的声明类型**这一格
+            // `FE_CTX_SW == FE_TY_F64`（不是文本启发式）—— 它的登记处有三条：f64 **形参**
+            // 序言、`: f64` **标注**、以及"初值文本判据"（第 258 轮）。目标被上面
+            // `fe_sym_find_scalar` + `VKIND/ARR` 门禁限定成"单槽标量"，所以数组/切片/
+            // 结构体元素那几种目标根本走不到这里（它们另用具名拒绝）。
+            // 少了这一步，`t += 1.0` 会走**整数** `add`：把两个 IEEE 位模式当整数相加
+            // （实测参考 `2`、自举 `-9223372036854775808`）—— 静默错值。
+            let tf64 = fw == FE_TY_F64;
             // **所有标量宽度都走这条**（第 213 轮扩展）：窄类型的溢出/范围检查本来就在
             // **写回时**做（`i32 s += 1` 溢出实测 rc=134 是靠那条），所以这里不加检查也
             // 不会漏；省下的正是"搬 rcx + 字面量进 eax"两条。
-            if (cop == 43 or cop == 45) {
+            if (not tf64 and (cop == 43 or cop == 45)) {
                 var fv: usize = 0;
                 let fe_ = fe_div_lit(src, *pos, &mut fv);
                 if (fe_ > 0 and fv <= 2147483647) {
@@ -23963,6 +23971,14 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 }
                 let tsw = *(ctx + FE_CTX_SW + tsx);
                 let tuns = (tsw == 128) or (*(ctx + FE_CTX_U64W + tsx) != 0);
+                // **f64 目标**（M3-288 第 259 轮）：判据落在**目标符号的声明类型**这一格
+                // `FE_CTX_SW == FE_TY_F64`（不是文本启发式）—— 它的登记处有三条：f64
+                // **形参**序言、`: f64` **标注**、以及"初值文本判据"（第 258 轮）。目标已被
+                // `fe_sym_find_scalar` + `VKIND/ARR` 门禁限定成"单槽标量"，所以数组/切片/
+                // 结构体元素那几种目标走不到这里（它们另用具名拒绝）。
+                // 少了这一步，`t += 1.0` 会走**整数** `add`：两个 IEEE 位模式当整数相加
+                // （实测参考 `2`、自举 `-9223372036854775808`）—— 静默错值。
+                let tf64 = tsw == FE_TY_F64;
                 // 与 fe_expr / fe_mul 同一约定：ecx = 左、eax = 右 → 结果回 eax
                 if (not cop_rleaf) {
                     c = cg_ld_q_cx(code, c, ctmp); // 左操作数（旧值）→ rcx
@@ -23974,7 +23990,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 // 所以先 `xchg rax,rcx` 交换，再调 `cg_div_const`（结果回 rax）。
                 var dc8: usize = 0;
                 var lit8: bool = false;
-                if (cop == 47 or cop == 37) {
+                if (not tf64 and (cop == 47 or cop == 37)) {
                     if (fe_div_lit(src, rstart8, &mut dc8) != 0) {
                         var pe8 = *pos;
                         ce_skip_ws(src, &mut pe8);
@@ -23985,7 +24001,31 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         }
                     }
                 }
-                if (cop == 42 and tuns) {
+                if (tf64) {
+                    // **f64 的复合赋值**：约定仍是"rcx = 旧值（左）、rax = 右值"，
+                    // 与 `fe_expr` 的 f64 分支同一套 SSE 序列（`addsd`/`subsd`/`mulsd`/`divsd`），
+                    // 结果回 rax。
+                    // `%=` **具名拒绝**：IEEE 余数要 `fprem` 循环，本切片没有（与表达式路径的
+                    // `f64 的 %` 同一条纪律）；C 侧同样编不出来（`double % double` 非法）。
+                    if (cop == 37) {
+                        fe_diag("selfexpr", "error[E0901]: f64 的 `%=` : ", src, vo, vl,
+                            "：--cc=self 不支持 f64 取余（IEEE 余数要 `fprem` 循环；参考实现的 C 后端也编不出 `double % double`）。请改成 `t = t - floor(t/d)*d` 这类等价写法，或全程用整数");
+                        * err = true;
+                        return c;
+                    }
+                    c = cg_b5(code, c, 0x66, 0x48, 0x0f, 0x6e, 0xc1); // movq xmm0,rcx（旧值）
+                    c = cg_b5(code, c, 0x66, 0x48, 0x0f, 0x6e, 0xc8); // movq xmm1,rax（右值）
+                    if (cop == 43) {
+                        c = cg_b4(code, c, 0xf2, 0x0f, 0x58, 0xc1); // addsd xmm0,xmm1
+                    } else if (cop == 45) {
+                        c = cg_b4(code, c, 0xf2, 0x0f, 0x5c, 0xc1); // subsd xmm0,xmm1
+                    } else if (cop == 42) {
+                        c = cg_b4(code, c, 0xf2, 0x0f, 0x59, 0xc1); // mulsd xmm0,xmm1
+                    } else {
+                        c = cg_b4(code, c, 0xf2, 0x0f, 0x5e, 0xc1); // divsd xmm0,xmm1
+                    }
+                    c = cg_b5(code, c, 0x66, 0x48, 0x0f, 0x7e, 0xc0); // movq rax,xmm0
+                } else if (cop == 42 and tuns) {
                     // 宽无符号 `*=`：`imul` 的 OF 对有符号才有意义 ⇒ 必须 `mul` 取高半。
                     // `F7 /4` = MUL（`/6` 是 DIV！modrm 的 reg 字段：4 → 0xE1，6 → 0xF1。
                     // 第 206 轮我误写成 0xF1，编成 `div rcx` ⇒ 余数非零 ⇒ in-range 格假陷阱）。
@@ -24011,7 +24051,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 // 结果在 rax：`+ -` 按目标宽度发 `jc`（无符号）或 `jo`（有符号）。
                 // `*` 的 `imul` OF 只对有符号有意义 ⇒ **只有 i64** 发 `jo`；
                 // 宽无符号的 `*=` 仍是已知缺口（附 518 记录在案，不在这里"猜着修"）。
-                if (cop == 43 or cop == 45 or cop == 42) {
+                if (not tf64 and (cop == 43 or cop == 45 or cop == 42)) {
                     if (cop == 42) {
                         if (tsw == 129) {
                             c = cg_ovf_jno(code, c, ctx, false, err);
@@ -24289,10 +24329,21 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 // 同一个状态，既有读取方（`cg_wcheck_*` 只认 16/32/64/17/33/65、
                 // `rx_wclass` 只认 129/65/64/128）对它都是**空操作** —— 除了 f64 判据本身。
                 if (wcode == 0 and *(ctx + FE_CTX_VKIND + sym) == usize_max() and *(ctx +
-                    FE_CTX_ARR + sym) == 0 and *(ctx + FE_CTX_ELEM + sym) == 0 and not
-                    fe_range_has_view_shape(src, wstart, *pos) and fe_range_is_f64(src, wstart, *pos,
-                    so, sl, *ns, ctx)) {
-                    *(ctx + FE_CTX_SW + sym) = FE_TY_F64;
+                    FE_CTX_ARR + sym) == 0 and *(ctx + FE_CTX_ELEM + sym) == 0) {
+                    // 两条证据，都是"**声明类型**就是 f64"，不猜：
+                    //   ① 标注写着 `: f64`（**权威**，`fe_annot_ty_code` 对浮点给 0，
+                    //      所以走 `fe_annot_is_f64` 而不是宽度码）；
+                    //   ② 没有标注时看初值的文本判据（`var m = 0.0 - 1.0;`，第 258 轮）。
+                    var decl_f64: bool = false;
+                    if (ann_e > ann_o) {
+                        decl_f64 = fe_annot_is_f64(src, ann_o, ann_e);
+                    } else {
+                        decl_f64 = not fe_range_has_view_shape(src, wstart, *pos) and fe_range_is_f64(
+                            src, wstart, *pos, so, sl, *ns, ctx);
+                    }
+                    if (decl_f64) {
+                        *(ctx + FE_CTX_SW + sym) = FE_TY_F64;
+                    }
                 }
             }
         }
@@ -26322,6 +26373,34 @@ fn fe_annot_ty_code(src: str, from: usize, to: usize) -> usize {
         return 0;
     }
     return fe_ty_code(src, p, e - p);
+}
+
+/// 类型标注（`: T` 的文本片段，由 `fe_skip_type_annot` 给出）**正好是 `f64`** 吗？
+///
+/// 与 `fe_annot_ty_code` 的**分工**必须分清：那个函数对 `f64` 返回 0，而它的 0 在
+/// 溢出检查的调用方那里意思是"**不是**整型宽度，别做范围检查" —— 所以它**不能**改成
+/// 返回 `FE_TY_F64`（会把 256 喂给 `cg_wcheck_*` 之外的宽度判据）。想表达"这个符号是
+/// f64"必须走这一格 `FE_CTX_SW`（与 f64 形参同一状态），所以单独一个判据。
+fn fe_annot_is_f64(src: str, from: usize, to: usize) -> bool {
+    var p = from;
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    if (p >= to or src[p] != 58) {
+        return false; // 没有 `:`
+    }
+    p += 1;
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    var e = to;
+    while (e > p and fe_is_space_byte(src[e - 1])) {
+        e -= 1;
+    }
+    if (e <= p) {
+        return false;
+    }
+    return fe_ident_is(src, p, e - p, "f64");
 }
 
 /// 一个源码范围是不是 **f64 操作数**（M3-288 第 257 轮）：① 是 f64 类型的标识符，

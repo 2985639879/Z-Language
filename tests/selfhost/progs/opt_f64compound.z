@@ -1,0 +1,187 @@
+// **f64 复合赋值**（M3-288：`--cc=self` 曾把 `t += 1.0` 当**整数**加法做）。
+//
+// 背景（与 `opt_f64infer.z` / `opt_arrf64.z` / `opt_slicef64.z` 同一类**静默错值**）：
+// 复合赋值 `NAME op= <expr>` 有一条**自己的**发射路径（`fe_block_inner` 里 `cop != 0`
+// 那段），它只认"目标是一个单槽标量"，然后：
+//   * `x += <十进制字面量>` 走 `add rax,imm32` 快路；
+//   * `x /= <十进制字面量>` 走"乘魔数 + 移位"的常量除数削减；
+//   * 其余走 `fe_emit_binop`（`add`/`sub`/`imul`/`idiv`）—— **全是整数指令**。
+// f64 目标因此把 IEEE-754 位模式当整数算：`var t: f64 = 1.0; t += 1.0;` 的 `t as i64`
+// 参考给 `2`、自举给 `-9223372036854775808`（`0x3FF0000000000000 + 0x3FF0000000000000`
+// = `0x7FE0000000000000`，再 `cvttsd2si` 溢出成 INT64_MIN）。`-=` / `*=` / `/=` 同源。
+//
+// 修法：判据落在**目标符号的声明类型**这一格 `FE_CTX_SW == FE_TY_F64`（不是文本启发式）：
+// 它的登记处有三条 —— f64 **形参**序言、`: f64` **标注**、无标注声明的"初值文本判据"。
+// 命中就整条走 SSE（`addsd`/`subsd`/`mulsd`/`divsd`），并**跳过**整型快路与整型溢出检查；
+// `%=` 具名拒绝（IEEE 余数要 `fprem` 循环；参考的 C 后端同样编不出 `double % double`）。
+//
+// 覆盖：
+//   ① 带标注 `var t: f64 = …` 的 `+=` / `-=` / `*=` / `/=`（含负数、含截断方向）
+//   ② 无标注 f64 局部量（`var u = 1.5;`，第 258 轮登记的 `SW`）
+//   ③ 由 `-> f64` 调用派生的局部量
+//   ④ `mut` 形参（`fn bump(mut p: f64)`）上的 `+=` / `*=`
+//   ⑤ 循环里累加（`s += 0.5` ×4）
+//   ⑥ `io.print_float` 读**复合赋值之后**的值（只喂整数值 —— 非整数是 `ud2`，按设计）
+//   ⑦ 必须不变的对照：i64 / i32 的 `+=` `-=` `*=` `/=` `%=` 仍是整数语义
+module main;
+import std.io;
+
+// ① 带标注的 f64 局部量：四种复合赋值
+fn annotated_ops() -> i64 {
+    var t: f64 = 1.0;
+    t += 1.0; // 2.0
+    io.print_int(t as i64);
+    io.newline();
+    t -= 2.5; // -0.5 → 截断 0
+    io.print_int(t as i64);
+    io.newline();
+    var m: f64 = 3.0;
+    m *= 2.0; // 6.0
+    io.print_int(m as i64);
+    io.newline();
+    var d: f64 = 7.0;
+    d /= 2.0; // 3.5 → 截断 3
+    io.print_int(d as i64);
+    io.newline();
+    var n: f64 = 1.0;
+    n -= 3.0; // -2.0
+    io.print_int(n as i64);
+    io.newline();
+    var q: f64 = 10.0;
+    q /= 4.0; // 2.5 → 2
+    io.print_int(q as i64);
+    io.newline();
+    return 0;
+}
+
+// ② 无标注的 f64 局部量（类型只由初值决定）
+fn unannotated_ops() -> i64 {
+    var u = 1.5;
+    u += 1.5; // 3.0
+    io.print_int(u as i64);
+    io.newline();
+    var v = 0.0 - 1.0;
+    v *= 4.0; // -4.0
+    io.print_int(v as i64);
+    io.newline();
+    return 0;
+}
+
+fn get() -> f64 {
+    return 0.0 - 2.5;
+}
+
+// ③ 由 `-> f64` 调用派生的局部量
+fn from_call() -> i64 {
+    var g = get();
+    g += 1.0; // -1.5 → -1
+    io.print_int(g as i64);
+    io.newline();
+    if (g < 0.0) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    return 0;
+}
+
+// ④ `mut` 形参
+fn bump(mut p: f64) -> i64 {
+    p += 2.0; // 5.0
+    p *= 2.0; // 10.0
+    io.print_int(p as i64);
+    io.newline();
+    return 0;
+}
+
+// ⑤ 循环里累加 + ⑥ `print_float` 读赋值后的值
+fn loop_sum() -> i64 {
+    var s: f64 = 0.0;
+    var i: i64 = 0;
+    while (i < 4) {
+        s += 0.5;
+        i = i + 1;
+    }
+    io.print_int(s as i64); // 2.0
+    io.newline();
+    io.print_float(s); // 整数值 ⇒ `2`
+    io.newline();
+    var w: f64 = 1.0;
+    w += 1.0; // 2.0
+    io.print_float(w);
+    io.newline();
+    return 0;
+}
+
+// ⑧ 右值是 `if` 链 / 数组元素 / 形参（走的是"旧值先落临时槽"的那条路径，不是叶子快路）
+fn rhs_shapes() -> i64 {
+    var t: f64 = 1.0;
+    t += if (true) {
+        2.0
+    } else {
+        5.0
+    };
+    io.print_int(t as i64); // 3.0
+    io.newline();
+    var a: [2]f64;
+    a[0] = 1.0;
+    a[1] = 0.0 - 0.5;
+    var u: f64 = 10.0;
+    u += a[0]; // 11.0
+    io.print_int(u as i64);
+    io.newline();
+    u *= a[1]; // -5.5 → -5
+    io.print_int(u as i64);
+    io.newline();
+    return 0;
+}
+
+// ⑦ 必须不变的对照：整型复合赋值
+fn int_controls() -> i64 {
+    var a: i64 = 0;
+    a += 3; // 3
+    io.print_int(a);
+    io.newline();
+    var b: i64 = 10;
+    b -= 4; // 6
+    io.print_int(b);
+    io.newline();
+    var c: i64 = 3;
+    c *= 4; // 12
+    io.print_int(c);
+    io.newline();
+    var d: i64 = 9;
+    d /= 2; // 4
+    io.print_int(d);
+    io.newline();
+    var e: i64 = 17;
+    e %= 5; // 2
+    io.print_int(e);
+    io.newline();
+    var f: i32 = 10;
+    f -= 4; // 6（窄类型：写回时的宽度检查照旧）
+    io.print_int(f as i64);
+    io.newline();
+    var g: i32 = 7;
+    g *= 3; // 21
+    io.print_int(g as i64);
+    io.newline();
+    var h: u8 = 200;
+    h += 55; // 255（u8 上界，仍不越界）
+    io.print_int(h as i64);
+    io.newline();
+    return 0;
+}
+
+fn main() -> i32 {
+    io.print_int(annotated_ops());
+    io.print_int(unannotated_ops());
+    io.print_int(from_call());
+    var arg: f64 = 3.0;
+    io.print_int(bump(arg));
+    io.print_int(loop_sum());
+    io.print_int(rhs_shapes());
+    io.print_int(int_controls());
+    return 0;
+}
