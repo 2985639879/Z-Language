@@ -1258,6 +1258,22 @@ cmp stage2 stage3 ⇒ **逐字节相同（fixpoint）**
    `return S { … };`）与参考逐字节一致，且**成功编译不许出现任何 error 诊断**（误报闸）；
    `mk(9).n` 逐个断言"具名拒绝 + 无二进制 + 原因含『拿不到目标槽』"。
 
+1b5. **错误载荷扩展：`f64` 与 `char`**（M3-295，解锁 `tests/cases/error_payload_ext.z`）：
+
+   * `f64` 载荷进**宽载荷**通道（抛出 `mov r11,rax`、接住 `mov rax,r11`，对 IEEE-754 位模式逐位精确）；
+     类型码 `FE_TY_F64` 经 `fe_pw_arg` 落进 `match` 臂绑定的 `SW`，所以 `r > 1.0` 是 **f64 比较**
+     （门禁钉死 `big=1` / `small=0`，位模式比较会给出相反的判定）。
+   * `char` 载荷走既有窄通道 `rdx = (载荷 << 32) | tag`。
+   * 顺手堵掉一条**误报**：可失败函数（`!T`）不参与试探内联 —— 它的体里必有
+     `return error.X(载荷)`，内联到表达式位置会打一条"方法调用 `error.m(…)`"的假 E0901
+     （二进制与 stdout 都对、stderr 多一条）。`fe_try_inline` 里加一道
+     `FE_CTX_FN_F != 0 → 不内联` 的准入闸。
+   * 仍具名拒绝：`[3]T` 等**超过两元素**的数组载荷（载荷只有 r11/r10 两个寄存器）。
+
+   门禁 **145**：`progs/error_f64_payload.z`（`ratio: f64` + `letter: char` 两个变体、
+   `match` 两臂、`r > 1.0` 的 f64 比较、`char` 走 `print_char`）与参考逐字节一致，
+   成功编译**无 error 诊断**；`tests/cases/error_payload_ext.z` 本体也逐字节一致。
+
 1b4. **泛型阶段 3 的最后一块：`-> ?T` 跨函数返回**（M3-293，**`tests/cases/generics.z` 由此解锁**）：
 
    * ABI：`?T` 值 = tag + payload 两槽；跨函数 **payload → `rax`、tag → `rdx`**

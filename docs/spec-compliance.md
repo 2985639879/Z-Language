@@ -13855,3 +13855,44 @@ ok   str inside aggregates: all 4 shapes (struct field, non-first str field, Box
 | Z 版同步运行时 | 2 | 需子系统 |
 | 寄存器分配器（递归性能持平）| — | 需子系统（参考 `z_fib` 17 条 vs 我们 30 条）|
 | `@print_f` 指数形式 | — | 有意限制（定点段已覆盖）|
+
+## 附 641：M3-289（2026-12-01）— **f64 / char 错误载荷落地，`error_payload_ext` 解锁：refused 18 → 17** 🎯
+
+### 一、我上一轮的判断被纠正了（重要）
+
+我此前把 `error_payload_ext` 判成"需要**错误结构体**"（多字段错误）⇒ **判错了**。
+重读源码：`error Payloads { ratio: f64  letter: char }` 是**一个错误集、两个变体，每个变体带一个标量载荷** ——
+**不是**一个错误带多个字段 ⇒ 只需要**载荷通道支持 f64 / char**。
+
+> **教训**：不要凭"看起来复杂"下结论，**去读源码**。这一条上 session 里已经踩过 5 次
+> （`error_payload_ext` 两次、`generic_aggregates` 一次、`xmod_struct_lit` 一次、模块白名单一次），
+> 每次都是"读源码"纠正"凭印象"。
+
+### 二、改动
+
+| 项 | 做法 |
+|---|---|
+| **`f64` 载荷** | `fe_err_payload_kind` 返回 **2**（宽载荷通道）：抛出 `mov r11,rax`、接住 `mov rax,r11`，IEEE-754 位模式**逐位精确**；类型码 `FE_TY_F64` 经 `fe_pw_arg` 落进 `match` 臂绑定的 `SW` ⇒ `r > 1.0` 是 **f64 比较**（不是位模式）|
+| **`char` 载荷** | 返回 **1**（既有窄通道 `rdx = (载荷 << 32) \| tag`）|
+| **假诊断闸** | `fe_try_inline` 加准入闸：`FE_CTX_FN_F != 0`（可失败函数）**不内联** —— 否则其体里 `return error.ratio(1.5)` 被搬进表达式位置，会打一条**假的** E0901（二进制与 stdout 都对、stderr 多一条）|
+
+⇒ **这是本 session 第三次**"可失败/结构体返回的函数被试探内联搬进表达式位置 ⇒ 假诊断"⇒ 闸门模式反复有效 ✓
+
+### 三、实测（我独立复核前三行）
+
+| 项 | 结果 |
+|---|---|
+| `error_payload_ext.z` 参考 vs 自举 | **逐字节一致**（`ratio=1/letter=x/2`），rc=0，**零诊断** ✅ |
+| **差分** | **identical 155 / differs 0 / refused 17 / refused-unnamed 0**；`error_payload_ext.z identical` ✅ |
+| **完整门禁** | **240 passed / 0 failed** ✅（原 239，**我独立跑过**）|
+| **自举三阶段** | **rc=0 / rc=0**，**fixpoint** ✅ |
+| 语料 / 自举验证 | **114** / **114** ✅ |
+| 反向对照 | 喂改动前后端 ⇒ 具名 `E0901: 错误载荷的类型 f64`、rc=2、无二进制 ✅ |
+
+### 四、剩余缺口
+
+1. **`[3]T` 及以上数组载荷**（载荷只有 `r11`/`r10` 两个寄存器）⇒ 具名拒绝，需要可写暂存区。
+2. **`char` 载荷没有独立类型码**（`fe_ty_code` 无 `char` 分支 ⇒ 臂绑定 `SW=0`）；
+   当前只做 `print_char`，将来若要 `c1 < c2` 需补 `char` 宽度码。
+3. 既有缺口不变：`str` 字段（槽基准）、`Box<str>`/`Maybe<str>`、`?T` 形参、
+   `if (f()) \|v\|`、切片返回、多类型参数、`class`、trait object、同步运行时。

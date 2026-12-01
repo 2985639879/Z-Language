@@ -7086,8 +7086,19 @@ fn fe_err_payload_kind(src: str, off: usize, len: usize) -> usize {
     if (fe_ident_is(src, off, len, "bool")) {
         return 1;
     }
+    // **`char` 载荷（M3-295）**：32 位标量，走既有的 `rdx = (载荷 << 32) | tag` 窄通道。
+    if (fe_ident_is(src, off, len, "char")) {
+        return 1;
+    }
     if (fe_ident_is(src, off, len, "u64") or fe_ident_is(src, off, len, "i64") or fe_ident_is(
         src, off, len, "usize")) {
+        return 2;
+    }
+    // **`f64` 载荷（M3-295）**：同样是"一个机器字的宽载荷"，走 `r11` 的整字搬运
+    // （`mov r11,rax` / `mov rax,r11` 对 IEEE-754 位模式是逐位精确的）。
+    // 类型码 `FE_TY_F64` 会经 `fe_pw_arg` 落进臂绑定的 `SW`，于是 `r > 1.0`
+    // 按 **f64 比较**走（不是位模式比较）。
+    if (fe_ident_is(src, off, len, "f64")) {
         return 2;
     }
     // `str` 载荷（非拥有 16 字节视图）：ptr 走 r11、len 走 r10（两个寄存器，不落内存）。
@@ -28699,6 +28710,13 @@ fn fe_try_inline(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize, nar
         return false;
     }
     if (*(f_np + itgt) != nargs) {
+        return false;
+    }
+    // **可失败函数（`Set!T` / `!T`）不内联**（M3-295）：它的体里必然有
+    // `return error.X(载荷);` / `catch`，而内联把体搬进**表达式位置**，那里没有
+    // 错误通道（`fe_expr` 会把 `error.ratio(1.5)` 当方法调用，打一条**误报**诊断后回滚）。
+    // 内核化只是优化，不内联永远是对的路径。
+    if (*(ctx + FE_CTX_FN_F + itgt) != 0) {
         return false;
     }
     // ② 定位函数体的 `{`

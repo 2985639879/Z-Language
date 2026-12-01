@@ -1,0 +1,70 @@
+module main;
+
+import std.io;
+
+// 错误**载荷扩展**（M3-295）：`f64` 与 `char` 载荷。
+//
+//   * `f64` 载荷走**宽载荷**通道（抛出 `mov r11,rax`、接住 `mov rax,r11` —— 对 IEEE-754
+//     位模式逐位精确），类型码 `FE_TY_F64` 落进臂绑定的 `SW`，于是 `r > 1.0` 是 **f64 比较**
+//     （不是位模式比较：位模式下 `2.5 > 1.0` 的真假会由指数位决定，测试值特意取 2.5 与 0.25）。
+//   * `char` 载荷走既有的窄通道 `rdx = (载荷 << 32) | tag`。
+error Payloads {
+    ratio: f64
+    letter: char
+}
+
+fn fail_ratio(v: f64) -> Payloads!i32 {
+    return error.ratio(v);
+}
+
+fn fail_letter(c: char) -> Payloads!i32 {
+    return error.letter(c);
+}
+
+fn classify(v: f64) -> i32 {
+    let r = fail_ratio(v) catch |err| {
+        return match err {
+            .ratio(x) => {
+                if (x > 1.0) {
+                    1
+                } else {
+                    0
+                }
+            }
+            .letter(_c) => {
+                -1
+            }
+        };
+    };
+    return r;
+}
+
+fn take_letter(c: char) -> i32 {
+    let r = fail_letter(c) catch |err| {
+        return match err {
+            .ratio(_x) => {
+                -1
+            }
+            .letter(ch) => {
+                io.print("letter=");
+                io.print_char(ch);
+                io.newline();
+                7
+            }
+        };
+    };
+    return r;
+}
+
+fn main() -> !void {
+    io.print("big=");
+    io.print_int(classify(2.5) as i64);
+    io.newline();
+    io.print("small=");
+    io.print_int(classify(0.25) as i64);
+    io.newline();
+    io.print("take=");
+    io.print_int(take_letter('q') as i64);
+    io.newline();
+    io.println("error_f64_payload: done");
+}

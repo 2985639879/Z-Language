@@ -8888,7 +8888,7 @@ module main;
 import std.io;
 
 error E {
-    ratio: f64
+    ratio: [3]f64
 }
 
 fn f() -> E!i32 {
@@ -8903,11 +8903,13 @@ fn main() -> !void {
     io.newline();
 }
 ZEOF
-    wp_refuse b3_f64 b3_f64.z "只支持标量载荷"
+    # **M3-295 起** `f64` 标量载荷能编了（走 r11 宽载荷通道，见门禁 145），所以这条边界
+    # 换成仍然具名拒绝的形态：**3 个元素**的数组载荷（载荷只有 r11/r10 两个寄存器）。
+    wp_refuse b3_f64 b3_f64.z "只支持 **2 个元素**"
 
     if [ "$wp_bad" = "0" ]; then
         ok "wide error payloads: u64 survives the error channel intact (4294967297 round-trips, not truncated to 1), negative i32 payloads still sign-extend, try propagation keeps the payload - all byte-identical to the reference"
-        ok "wide-payload surface refusals are explicit E0901 with no binary (f64 payloads belong to the float bucket; struct payloads are supported now, see block 102)"
+        ok "wide-payload surface refusals are explicit E0901 with no binary (f64 scalar payloads are supported since M3-295 - see gate 145; 3+ element array payloads still need a scratch area, struct payloads are supported, see block 102)"
     else
         bad "z build --cc=self wide-error-payload gate" "$wp_msg"
     fi
@@ -9798,7 +9800,7 @@ module main;
 import std.io;
 
 error F {
-    arr: [2]f64
+    arr: [3]f64
 }
 
 fn f() -> F!i32 {
@@ -9809,7 +9811,8 @@ fn main() -> !void {
     io.println("ok");
 }
 ZEOF
-    ag_refuse b3_f64_arr b3_f64_arr.z "元素类型必须是**标量**"
+    # **M3-295 起** `f64` 元素能编（宽载荷通道），所以换成**3 个元素**（超过 r11/r10 两寄存器）
+    ag_refuse b3_f64_arr b3_f64_arr.z "只支持 **2 个元素**"
 
     if [ "$ag_bad" = "0" ]; then
         ok "aggregate error payloads: a 2-field struct and a [2]T array ride r11/r10 and are byte-identical to the reference (field order in the literal may be swapped - mapping is by field name)"
@@ -13561,6 +13564,70 @@ if [ "$strok" -eq "$strcase" ]; then
     ok "str inside aggregates: all $strcase shapes (struct field, non-first str field, Box<str>, Maybe<str>) are refused BY NAME today - pinned so a future implementation must flip this deliberately"
 else
     bad "str inside aggregates: only $strok of $strcase shapes refused by name (either implemented without updating this gate, or a silent failure appeared)"
+fi
+
+# ---------------------------------------------------------------------------
+# 145) **错误载荷扩展：`f64` 与 `char`**（M3-295）—— 解锁 `tests/cases/error_payload_ext.z`
+#
+#      `error Payloads { ratio: f64  letter: char }`：**一个错误集、两个变体，各带一个标量载荷**
+#      （不是"一个错误带多个字段"）。`f64` 载荷走**宽载荷**通道（抛出 `mov r11,rax`、
+#      接住 `mov rax,r11` —— 对 IEEE-754 位模式逐位精确），类型码 `FE_TY_F64` 经 `fe_pw_arg`
+#      落进臂绑定的 `SW`，于是 `r > 1.0` 是 **f64 比较**而不是位模式比较
+#      （断言 `big=1` / `small=0` 就是为这条设的：位模式比较下 0.25 的判定会反过来）。
+#      `char` 载荷走既有的窄通道 `rdx = (载荷 << 32) | tag`。
+#      另外顺手堵掉一条**误报**：可失败函数（`!T`）不参与试探内联 —— 它的体里有
+#      `return error.X(载荷)`，内联到表达式位置会打一条"方法调用 error.m(…)"的假错误
+#      （二进制与 stdout 都对、stderr 多一条 E0901）。
+echo "== 145) error payloads: f64 and char =="
+if [ -x "$TMP/zself" ]; then
+    e1_bad=""
+    efp="$ROOT/tests/selfhost/progs/error_f64_payload.z"
+    rm -f "$TMP/efp.bin"
+    if ! "$Z" build "$efp" -o "$TMP/efp.ref" >"$TMP/efp.reflog" 2>&1; then
+        e1_bad="ref-build"
+    elif ! "$TMP/zself" "$TMP/efp.bin" "@$efp" >"$TMP/efp.selflog" 2>&1; then
+        e1_bad="self-build:$(tail -1 "$TMP/efp.selflog")"
+    elif grep -q "error\[E09" "$TMP/efp.selflog"; then
+        e1_bad="spurious-diagnostic"
+    else
+        chmod +x "$TMP/efp.ref" "$TMP/efp.bin" 2>/dev/null || true
+        "$TMP/efp.ref" > "$TMP/efp.refout" 2>&1 || true
+        "$TMP/efp.bin" > "$TMP/efp.selfout" 2>&1 || true
+        cmp -s "$TMP/efp.refout" "$TMP/efp.selfout" || e1_bad="stdout-diff"
+        cat > "$TMP/efp.want" <<'ZW'
+big=1
+small=0
+take=letter=q
+7
+error_f64_payload: done
+ZW
+        cmp -s "$TMP/efp.want" "$TMP/efp.refout" || e1_bad="$e1_bad ref-not-pinned"
+        cmp -s "$TMP/efp.want" "$TMP/efp.selfout" || e1_bad="$e1_bad self-not-pinned"
+    fi
+    # `tests/cases/error_payload_ext.z` 本体也要一致（这是本轮的硬指标用例）
+    epx="$ROOT/tests/cases/error_payload_ext.z"
+    rm -f "$TMP/epx.bin"
+    if ! "$TMP/zself" "$TMP/epx.bin" "@$epx" >"$TMP/epx.log" 2>&1; then
+        e1_bad="$e1_bad cases-error_payload_ext(refused)"
+    elif [ ! -e "$TMP/epx.bin" ]; then
+        e1_bad="$e1_bad cases-error_payload_ext(no-binary)"
+    else
+        chmod +x "$TMP/epx.bin"
+        "$TMP/epx.bin" > "$TMP/epx.selfout" 2>&1 || true
+        if [ ! -e "$TMP/epx.refbin" ]; then
+            "$Z" build "$epx" -o "$TMP/epx.refbin" >/dev/null 2>&1 && chmod +x "$TMP/epx.refbin"
+        fi
+        "$TMP/epx.refbin" > "$TMP/epx.refout" 2>&1 || true
+        cmp -s "$TMP/epx.refout" "$TMP/epx.selfout" || e1_bad="$e1_bad cases-error_payload_ext(stdout-diff)"
+    fi
+
+    if [ -z "$e1_bad" ]; then
+        ok "error payloads f64 + char: \`error Payloads { ratio: f64  letter: char }\` throws through the 64-bit r11 channel (bit-exact for IEEE-754) and binds into \`match\` arms with the f64 width code, so \`r > 1.0\` is a FLOAT comparison (pinned big=1/small=0 rules out the bit-pattern reading); char payloads use the narrow tag-word channel; \`tests/cases/error_payload_ext.z\` now compiles and matches the reference byte for byte, with no spurious diagnostic from inlining a fallible callee"
+    else
+        bad "error payloads (f64/char) regressed:$e1_bad"
+    fi
+else
+    bad "error payloads (f64/char): backend missing"
 fi
 
 sh tools/clean.sh >/dev/null 2>&1 || true
