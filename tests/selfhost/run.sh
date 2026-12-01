@@ -10289,20 +10289,22 @@ ZEOF
     #        `fn name<T>(…)` 与 `fn (…) -> …` 在源码里都以 `fn` 开头，早先的判别把前者也说成
     #        函数指针形状 —— 而函数指针类型其实早就支持了（M3-288 自测发现）。
     #        **M3-289 起**标量类型参数的泛型函数能编（门禁 138）、**M3-292 起** `[]T` 形参
-    #        也能编（门禁 142），所以这里改用**仍然具名拒绝**的泛型形态（多个类型参数
-    #        `fn name<A, B>`）：诊断里必须出现"单态化"、且**不能**把泛型说成函数指针形状。
+    #        也能编（门禁 142）、**M3-296 起**多个类型参数 `<A, B>` 也能编（门禁 144），
+    #        所以这里改用**仍然具名拒绝**的泛型形态（返回切片 `-> []A`，没有那条 ABI）：
+    #        诊断里必须出现"单态化"、且**不能**把泛型说成函数指针形状。
     cat > "$FL/b4_generic.z" <<'ZEOF'
 module main;
 
 import std.io;
 
-fn first_of<A, B>(xs: []A, k: B) -> A {
-    return xs[0];
+fn first_of<A, B>(xs: []A, k: B) -> []A {
+    return xs;
 }
 
 fn main() -> void {
     let a = [3]i32{ 1, 2, 3 };
-    io.print_int(first_of(a[0..], 0) as i64);
+    let s = first_of(a[0..], 0);
+    io.print_int(@len(s) as i64);
 }
 ZEOF
     rm -f "$FL/b4_generic.sbin"
@@ -12697,15 +12699,17 @@ fn main() -> i32 {
     return f2(3);
 }
 ZEOF
-        cat > "$TMP/gr_multi.z" <<'ZEOF'
+        # **M3-296 起**多个类型参数 `<A, B>` 已能编（门禁 144），所以这里换成仍然具名拒绝的
+        # **`comptime` 值参数**（值参数要在实例名里带常量、并让 `[N]T` 随实例变形）。
+        cat > "$TMP/gr_comptime.z" <<'ZEOF'
 module main;
 
-fn pair<A, B>(a: A, b: B) -> A {
-    return a;
+fn rep<comptime N: usize>(x: i32) -> i32 {
+    return x;
 }
 
 fn main() -> i32 {
-    return pair(1, 2);
+    return rep(3);
 }
 ZEOF
         gmono_refuse "$TMP/gr_slice.z" slice '切片'
@@ -12715,7 +12719,7 @@ ZEOF
         gmono_refuse "$TMP/gr_opt.z" optional-return '两槽'
         gmono_refuse "$TMP/gr_method.z" generic-method '泛型**方法**'
         gmono_refuse "$TMP/gr_infer.z" inference-failure '无法从实参推出类型参数'
-        gmono_refuse "$TMP/gr_multi.z" multi-param '多个类型参数'
+        gmono_refuse "$TMP/gr_comptime.z" comptime-param 'comptime'
 
         # (d) **no-op**：只有注释/字符串里出现 `fn name<T>` 的程序 —— 单态化器必须原样返回，
         #     编译结果与参考逐字节一致（`std/selfexpr.z` / `selfhost/calc.z` 就是这种形态）。
@@ -12753,7 +12757,7 @@ ZEOF
         fi
 
         if [ -z "$gs_bad" ]; then
-            ok "generic monomorphization (phase 1): identity<T> over i32/i64/f64/bool/char, nested twice<T> (instance bodies discover more instances), mixed T+scalar params and scalar returns all match the reference byte for byte (17 pinned lines); one instance per (fn, type) - 19 extra call sites cost ${gsd_delta}B, a cloned 27-statement body would cost >=16KiB; $gr_ok/$gr_n out-of-scope shapes are refused BY NAME with no binary ([]T / turbofish / T: Ordered / generic struct / ?T return / generic method / un-inferable argument / multiple type params); a program that only *mentions* 'fn name<T>' in a comment or string is compiled unchanged"
+            ok "generic monomorphization (phase 1): identity<T> over i32/i64/f64/bool/char, nested twice<T> (instance bodies discover more instances), mixed T+scalar params and scalar returns all match the reference byte for byte (17 pinned lines); one instance per (fn, type) - 19 extra call sites cost ${gsd_delta}B, a cloned 27-statement body would cost >=16KiB; $gr_ok/$gr_n out-of-scope shapes are refused BY NAME with no binary ([]T / turbofish / T: Ordered / generic struct / ?T return / generic method / un-inferable argument / `comptime` value params); a program that only *mentions* 'fn name<T>' in a comment or string is compiled unchanged"
         else
             bad "generic monomorphization (phase 1) regressed:$gs_bad"
         fi
@@ -13027,8 +13031,9 @@ fi
 #          `let b: Box<i32>` / 形参标注）。
 #        * 结构体字面量**没有类型实参** ⇒ 只靠**期望类型**定实例（`let/var NAME: Box<i32> = …`、
 #          函数声明返回类型 `-> Box<i32>`）；定不下来**具名拒绝**（参考实现报 E0502）。
-#        * 阶段 2 只做**标量**类型实参：`str`/切片/数组/嵌套泛型字段、多类型参数、`comptime N`、
+#        * 阶段 2 只做**标量**类型实参：`str`/切片/数组/嵌套泛型字段、`comptime N`、
 #          泛型方法、泛型 enum 的 64 位载荷、同一 enum 的多个实例 —— 全部**具名拒绝**。
+#        * **多类型参数**（`struct Pair<A, B>`）由门禁 144 覆盖。
 echo "== 140) generic monomorphization phase 2: generic struct/enum + methods =="
 if [ -x "$TMP/zself" ]; then
     ga_bad=""
@@ -13564,6 +13569,153 @@ if [ "$strok" -eq "$strcase" ]; then
     ok "str inside aggregates: all $strcase shapes (struct field, non-first str field, Box<str>, Maybe<str>) are refused BY NAME today - pinned so a future implementation must flip this deliberately"
 else
     bad "str inside aggregates: only $strok of $strcase shapes refused by name (either implemented without updating this gate, or a silent failure appeared)"
+fi
+
+# ---------------------------------------------------------------------------
+# 144) **泛型：多个类型参数**（`struct Pair<A, B>` / `fn two<A, B>`）
+#
+#      以前"单个类型参数"是**写死在 15 处协同点**上的假设（类型参数名、实例的实参码、
+#      环境的替换码、"这个形参是不是 T"的布尔、mangling、逐位推断、去重键）。本轮把它拆成
+#      **数组 + 下标**：`FE_MO_GT_O/L/N`（名字表）、`FE_MO_IN_C`（每实例的实参码序列）、
+#      `FE_MO_ENV_SUB`（按名字下标查表的替换）、`FE_MO_PK_T`/`FE_MO_FL_T`/`FE_MO_GR_T`
+#      （"第几号参数"而不是"是不是 T"）。
+#
+#      最容易错的地方是**换位**：`Pair<A, B>.swap() -> Pair<B, A>`。若替换按名字的字母序
+#      或去重键按**集合**比，`Pair<i32, i64>` 换位后就静默合并回同一个实例、字段宽度错位。
+#      本门禁打印换位两侧的**两个字段**（`i64_i32.a=9000000007` 必须不是 i32 截断后的
+#      410229255），再换回来验证去重（不是第三份副本），最后用 `Pair<f64, i32>` 混排一位。
+echo "== 144) generic monomorphization: multiple type parameters =="
+if [ -x "$TMP/zself" ]; then
+    gm_bad=""
+    gm="$ROOT/tests/selfhost/progs/generic_multi.z"
+    rm -f "$TMP/gm.bin"
+    if ! "$Z" build "$gm" -o "$TMP/gm.ref" >"$TMP/gm.reflog" 2>&1; then
+        gm_bad="ref-build"
+    elif ! "$TMP/zself" "$TMP/gm.bin" "@$gm" >"$TMP/gm.selflog" 2>&1; then
+        gm_bad="self-build:$(tail -1 "$TMP/gm.selflog")"
+    elif grep -q "error\[E09" "$TMP/gm.selflog"; then
+        gm_bad="spurious-diagnostic"
+    else
+        chmod +x "$TMP/gm.ref" "$TMP/gm.bin" 2>/dev/null || true
+        "$TMP/gm.ref" > "$TMP/gm.refout" 2>&1 || true
+        "$TMP/gm.bin" > "$TMP/gm.selfout" 2>&1 || true
+        cmp -s "$TMP/gm.refout" "$TMP/gm.selfout" || gm_bad="stdout-diff"
+        cat > "$TMP/gm.want" <<'ZW'
+i32_i64.a=3
+i32_i64.b=9000000007
+i32_i64.first=3
+i32_i64.second=9000000007
+i64_i32.a=9000000007
+i64_i32.b=3
+back.a=3
+back.b=9000000007
+i64_i32b.a=9000000011
+i64_i32b.b=5
+two=11
+two_rev=9000000009
+second_of=9000000009
+second_of_bool=true
+f64_i32.first=2
+f64_i32.b=4
+generic_multi: done
+ZW
+        cmp -s "$TMP/gm.want" "$TMP/gm.refout" || gm_bad="$gm_bad ref-not-pinned"
+        cmp -s "$TMP/gm.want" "$TMP/gm.selfout" || gm_bad="$gm_bad self-not-pinned"
+    fi
+
+    # (b) 多类型参数**之外**的形态：**逐个具名拒绝**且不产出二进制
+    gr_n=0; gr_ok=0
+    gmulti_refuse() {
+        gr_n=$((gr_n + 1))
+        rm -f "$TMP/gmx.bin"
+        if "$TMP/zself" "$TMP/gmx.bin" "@$1" >"$TMP/gmx.log" 2>&1; then
+            gm_bad="$gm_bad $2(accepted)"
+            return
+        fi
+        if [ -e "$TMP/gmx.bin" ]; then
+            gm_bad="$gm_bad $2(binary-emitted)"
+            return
+        fi
+        if ! grep -q "error\[E09" "$TMP/gmx.log"; then
+            gm_bad="$gm_bad $2(unnamed)"
+            return
+        fi
+        if ! grep -qF "$3" "$TMP/gmx.log"; then
+            gm_bad="$gm_bad $2(wrong-reason)"
+            return
+        fi
+        gr_ok=$((gr_ok + 1))
+    }
+    # ① 嵌套聚合字段（`Pair<A, B>` 作字段类型）：阶段 3
+    cat > "$TMP/gmx_nested.z" <<'ZEOF'
+module main;
+
+struct Pair<A, B> {
+    a: A
+    b: B
+}
+
+struct Wrap<A, B> {
+    inner: Pair<A, B>
+    tag: A
+}
+
+fn main() -> i32 {
+    let w: Wrap<i32, i64> = Wrap { inner: 0, tag: 1 };
+    return 0;
+}
+ZEOF
+    # ② 类型实参**个数**对不上（`Pair` 要两个）
+    cat > "$TMP/gmx_arity.z" <<'ZEOF'
+module main;
+
+struct Pair<A, B> {
+    a: A
+    b: B
+}
+
+fn main() -> i32 {
+    let p: Pair<i32> = Pair { a: 1, b: 2 };
+    return p.a;
+}
+ZEOF
+    # ③ 有类型参数在形参表里**没有位置** ⇒ 推不出来（绝不猜）
+    cat > "$TMP/gmx_uninf.z" <<'ZEOF'
+module main;
+
+fn f<A, B>(a: A) -> A {
+    return a;
+}
+
+fn main() -> i32 {
+    return f(3);
+}
+ZEOF
+    # ④ 同一个类型参数的两处位置推出**不同**的标量类型
+    cat > "$TMP/gmx_conflict.z" <<'ZEOF'
+module main;
+
+fn both<A>(x: A, y: A) -> A {
+    return x;
+}
+
+fn main() -> i32 {
+    let big: i64 = 9000000007;
+    return both(1, big);
+}
+ZEOF
+    gmulti_refuse "$TMP/gmx_nested.z" nested-multi-field '嵌套泛型'
+    gmulti_refuse "$TMP/gmx_arity.z" type-arg-arity '个数'
+    gmulti_refuse "$TMP/gmx_uninf.z" uninferable-tparam '无法从实参推出类型参数'
+    gmulti_refuse "$TMP/gmx_conflict.z" conflicting-tparam '不同'
+
+    if [ -z "$gm_bad" ]; then
+        ok "generic monomorphization (multiple type parameters): \`struct Pair<A, B>\` instantiated at \`Pair<i32, i64>\` and at the SWAPPED \`Pair<i64, i32>\` (\`swap() -> Pair<B, A>\` substitutes BY POSITION, so the two instances stay distinct - \`i64_i32.a=9000000007\` rules out a set-based dedupe key that would truncate to an i32 field), swapping back reuses the first instance instead of cloning a third, and \`fn two<A, B>\` / \`fn second_of<A, B>\` infer each type argument from its OWN parameter position; output matches the reference byte for byte over 17 pinned lines; $gr_ok/$gr_n out-of-scope shapes are refused BY NAME with no binary (nested generic field, wrong type-argument count, an unbound type parameter, two conflicting types for one parameter)"
+    else
+        bad "generic monomorphization (multiple type parameters) regressed:$gm_bad"
+    fi
+else
+    bad "generic monomorphization (multiple type parameters): backend missing"
 fi
 
 # ---------------------------------------------------------------------------

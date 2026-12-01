@@ -1,0 +1,108 @@
+module main;
+
+import std.io;
+
+// 泛型单态化：**多个类型参数**（`struct Pair<A, B>` / `fn two<A, B>`）。
+//
+//   * `Pair<i32, i64>` 与 `Pair<i64, i32>` 是**两个不同**的实例：字段类型逐位替换，
+//     实例名 `zmono_Pair_i32_i64` / `zmono_Pair_i64_i32` 逐位 mangling，去重键是整条
+//     实参**序列**（不是集合）—— 否则换位会静默合并成一个实例、字段宽度错位；
+//   * `swap` 的返回类型 `Pair<B, A>` 是**参数换位**：`Pair<i32, i64>.swap() -> Pair<i64, i32>`
+//     （最容易错的地方：替换必须按**位置**而不是按名字的字母序）；
+//   * `fn two<A, B>(a: A, b: B) -> A`：逐位推断（`a` 定 A、`b` 定 B），返回类型取第 0 位；
+//   * 方法名在单态化时唯一化（`<实例名>_<方法名>`）并发成顶层函数。
+struct Pair<A, B> {
+    a: A
+    b: B
+
+    fn swap(self: &Pair<A, B>) -> Pair<B, A> {
+        let r: Pair<B, A> = Pair { a: self.b, b: self.a };
+        return r;
+    }
+
+    fn first(self: &Pair<A, B>) -> A {
+        return self.a;
+    }
+
+    fn second(self: &Pair<A, B>) -> B {
+        return self.b;
+    }
+}
+
+fn two<A, B>(a: A, b: B) -> A {
+    return a;
+}
+
+fn second_of<A, B>(a: A, b: B) -> B {
+    return b;
+}
+
+fn main() -> !void {
+    // ① `Pair<i32, i64>`：两个字段各按**自己那一位**的类型读
+    var p: Pair<i32, i64> = Pair { a: 3, b: 9000000007 };
+    io.print("i32_i64.a=");
+    io.print_int(p.a as i64);
+    io.newline();
+    io.print("i32_i64.b=");
+    io.print_int(p.b);
+    io.newline();
+    io.print("i32_i64.first=");
+    io.print_int(p.first() as i64);
+    io.newline();
+    io.print("i32_i64.second=");
+    io.print_int(p.second());
+    io.newline();
+
+    // ② **换位**：`swap` 的返回类型是 `Pair<B, A>` ⇒ 另一个实例 `Pair<i64, i32>`
+    let q: Pair<i64, i32> = p.swap();
+    io.print("i64_i32.a=");
+    io.print_int(q.a);
+    io.newline();
+    io.print("i64_i32.b=");
+    io.print_int(q.b as i64);
+    io.newline();
+
+    // ③ 再换回来（同一个实例 `Pair<i32, i64>` 的**去重**：不是第三份副本）
+    let r: Pair<i32, i64> = q.swap();
+    io.print("back.a=");
+    io.print_int(r.a as i64);
+    io.newline();
+    io.print("back.b=");
+    io.print_int(r.b);
+    io.newline();
+
+    // ④ 反方向的实例（逐位不同 ⇒ 不同的实例，字段宽度也不能抄错）
+    var s: Pair<i64, i32> = Pair { a: 9000000011, b: 5 };
+    io.print("i64_i32b.a=");
+    io.print_int(s.a);
+    io.newline();
+    io.print("i64_i32b.b=");
+    io.print_int(s.b as i64);
+    io.newline();
+
+    // ⑤ 多类型参数的泛型函数：逐位推断，返回第 0 位 / 第 1 位
+    let big: i64 = 9000000009;
+    io.print("two=");
+    io.print_int(two(11, big) as i64);
+    io.newline();
+    io.print("two_rev=");
+    io.print_int(two(big, 12));
+    io.newline();
+    io.print("second_of=");
+    io.print_int(second_of(13, big));
+    io.newline();
+    io.print("second_of_bool=");
+    io.print_bool(second_of(7, true));
+    io.newline();
+
+    // ⑥ 混排：一位类型参数 + 一位标量（`Pair<f64, i32>`）
+    let u: Pair<f64, i32> = Pair { a: 2.5, b: 4 };
+    io.print("f64_i32.first=");
+    io.print_int(u.first() as i64);
+    io.newline();
+    io.print("f64_i32.b=");
+    io.print_int(u.b as i64);
+    io.newline();
+
+    io.println("generic_multi: done");
+}
