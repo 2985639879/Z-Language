@@ -13782,6 +13782,27 @@ else
     bad "error payloads (f64/char): backend missing"
 fi
 
+
+# ---------------------------------------------------------------------------
+# 146) **普通结构体的 `f64` 字段**必须当 f64（M3-289 附 642）：此前 `f.v as i64`
+#      取的是 IEEE 位模式（2.5 → 4612811918334230528）。这条错值属于"f64 证据"家族，
+#      与定长数组/切片/无标注局部量/复合赋值四条同源。
+printf 'module main;\nimport std.io;\nstruct F { v: f64 }\nfn main() -> i32 {\n    var f: F = F { v: 2.5 };\n    io.print_int(f.v as i64); io.newline();\n    if (f.v > 2.0) { io.print_int(1); } else { io.print_int(0); }\n    io.newline();\n    return 0;\n}\n' > "$TMP/fld.z"
+"$Z" build "$TMP/fld.z" -o "$TMP/fld.ref" > /dev/null 2>&1
+"$Z" build --cc=self "$TMP/fld.z" -o "$TMP/fld.bin" > /dev/null 2>&1
+if [ -x "$TMP/fld.ref" ] && [ -x "$TMP/fld.bin" ]; then
+    "$TMP/fld.ref" > "$TMP/fld.o1" 2>&1
+    "$TMP/fld.bin" > "$TMP/fld.o2" 2>&1
+    if diff -q "$TMP/fld.o1" "$TMP/fld.o2" > /dev/null && grep -q "^2$" "$TMP/fld.o2"; then
+        ok "f64 struct field: 'f.v as i64' is 2 and 'f.v > 2.0' compares as f64 (was the IEEE bit pattern)"
+    else
+        bad "f64 struct field: got '$(tr '\n' '/' < "$TMP/fld.o2")', want '2/1/'"
+    fi
+else
+    bad "f64 struct field: could not build both channels"
+fi
+rm -f "$TMP"/fld.*
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo

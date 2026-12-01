@@ -27665,6 +27665,35 @@ fn fe_range_is_f64(src: str, off: usize, end: usize, so: *mut usize, sl: *mut us
                     FE_TY_F64) {
                     return true;
                 }
+                // **`NAME.field`（普通结构体的字段）**：字段的**声明类型文本**是 `f64` ⇒ 整个
+                // 表达式是 f64。之前漏了这一条 ⇒ `f.v as i64` 取的是 IEEE 位模式
+                // （`2.5` 打成 `4612811918334230528`，附 642）。字段类型文本在
+                // `FE_CTX_FLD_TO`/`FL_TL`（**不是** `FLD_OFF/LEN`，那是字段**名**）。
+                if (kb < t1 and src[kb] == 46) {
+                    let si2 = *(ctx + FE_CTX_VKIND + sy);
+                    if (si2 != usize_max() and si2 < FE_MAX_STRUCTS) {
+                        var fb = kb + 1;
+                        while (fb < t1 and fe_is_space_byte(src[fb])) {
+                            fb += 1;
+                        }
+                        let fe2 = sx_scan_ident(src, fb);
+                        if (fe2 > fb) {
+                            let fi2 = fe_ctx_find_field(ctx, si2, src, fb, fe2 - fb);
+                            if (fi2 != usize_max()) {
+                                let to2 = *(ctx + FE_CTX_FLD_TO + si2 * FE_MAX_FIELDS + fi2);
+                                let tl2 = *(ctx + FE_CTX_FLD_TL + si2 * FE_MAX_FIELDS + fi2);
+                                var tb2 = to2;
+                                while (tb2 < to2 + tl2 and fe_is_space_byte(src[tb2])) {
+                                    tb2 += 1;
+                                }
+                                if (tb2 + 3 <= to2 + tl2 and src[tb2] == 102 and src[tb2 + 1] ==
+                                    54 and src[tb2 + 2] == 52) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             k = ia2;
             continue;
