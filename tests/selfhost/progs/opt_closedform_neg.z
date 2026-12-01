@@ -1,0 +1,79 @@
+// **负入口值**（`while (j < N)` 里 j 从负数起）的**不误报**用例（附 645）。
+//
+// 背景：闭式变体 6 与提升循环只在 `i >= 0` 时能静态定界，所以负入口值一律**回退**到
+// 普通循环（`std/selfexpr.z` 的 `js` 守卫）。本用例的全部取值都**装得下**各自的声明宽度，
+// 因此两个通道都必须算出**同一个数**：
+//   * i32 平方和：`-10..9`(670) / `<=100`(676700) / `-1000..0`(333833500) /
+//     `-5..0`(55) / `0..0`(0) / 非零累加器初值 7 + `-10..9`(677)
+//   * i64 平方和：`-100000..0` = 333338333350000（公式若硬算 `6C` 会假陷阱，必须回退）
+//   * i32 等差数列 `-65535..-1` = -2147450880（**i32 下界之内**，一越界就得陷阱 ——
+//     真正溢出的同形状由 run.sh 第 99e 节断言"必须陷阱"）
+module main;
+import std.io;
+fn main() -> i32 {
+    var a: i32 = 0;
+    var i: i32 = -10;
+    while (i < 10) {
+        a = a + i * i;
+        i += 1;
+    }
+    io.print_int(a as i64);
+    io.newline();
+    var b: i32 = 0;
+    var j: i32 = -100;
+    while (j <= 100) {
+        b = b + j * j;
+        j += 1;
+    }
+    io.print_int(b as i64);
+    io.newline();
+    var c: i32 = 0;
+    var k: i32 = -1000;
+    while (k < 1) {
+        c = c + k * k;
+        k += 1;
+    }
+    io.print_int(c as i64);
+    io.newline();
+    var d: i32 = 0;
+    var m: i32 = -5;
+    while (m < 1) {
+        d = d + m * m;
+        m += 1;
+    }
+    io.print_int(d as i64);
+    io.newline();
+    var e: i32 = 0;
+    var n: i32 = 0;
+    while (n < 1) {
+        e = e + n * n;
+        n += 1;
+    }
+    io.print_int(e as i64);
+    io.newline();
+    var f: i32 = 7;
+    var p: i32 = -10;
+    while (p < 10) {
+        f = f + p * p;
+        p += 1;
+    }
+    io.print_int(f as i64);
+    io.newline();
+    var g: i64 = 0;
+    var q: i64 = -100000;
+    while (q < 1) {
+        g = g + q * q;
+        q += 1;
+    }
+    io.print_int(g);
+    io.newline();
+    var h: i32 = 0;
+    var r: i32 = -65535;
+    while (r < 0) {
+        h = h + r;
+        r += 1;
+    }
+    io.print_int(h as i64);
+    io.newline();
+    return 0;
+}
