@@ -8249,38 +8249,50 @@ fn fe_ty_is_u64(src: str, from: usize, to: usize) -> bool {
     return fe_ident_is(src, p, q - p, "u64") or fe_ident_is(src, p, q - p, "usize");
 }
 
+/// 裸符号 `src[p..q)` 的声明类型是不是**无符号 64 位**（`u64`/`usize`）。
+///
+/// 两条来源：
+///   * 本地符号：`FE_CTX_U64W`（声明处登记"槽里是全 64 位无符号值"）；
+///   * 不是本地符号时可能是**宽整数常量**（`const U64_MAX = 18446744073709551615;` 之后
+///     `U64_MAX > 0`）：参考实现里它的类型就是 u64，比较必须无符号，按有符号比会得
+///     false（静默错值）。这正是"类型本身就是无符号 64 位"这条判据的一部分，不是值域推测。
+///   * 都没有（函数名/枚举常量）⇒ false（保守按有符号）。
+fn fe_sym_is_wide_u64(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: *mut usize, p:
+    usize, q: usize) -> bool {
+    let sym = fe_sym_find(so, sl, ns, src, p, q - p);
+    if (sym == usize_max()) {
+        let cw = fe_ctx_find_const(ctx, src, p, q - p);
+        if (cw != usize_max() and *(ctx + FE_CTX_K_K + cw) == CT_K_U64) {
+            return true;
+        }
+        return false;
+    }
+    return *(ctx + FE_CTX_U64W + sym) != 0;
+}
+
 /// 比较运算的一个操作数（片段 `src[from..to)`）是否**可能落在 u64 高半区**（≥ 2^63）。
 /// 认这些形态（都是"类型本身就是无符号 64 位"的判据，不是值域分析）：
 ///   * 裸十进制字面量本身超 i64（fe_lit_is_wide）；
 ///   * 裸符号带 FE_CTX_U64W 标记（u64/usize 形参、绑定了宽值的 `let`、`as u64` 的结果）；
 ///   * 尾部 `as u64` / `as usize`（`n as u64 > 0`：i64 的 -1 转成 u64 后是最大值）；
 ///   * `base.field`，字段声明类型是 `u64`/`usize`（fe_field_is_wide）；
+///   * `f(…)`，被调方返回类型是**无符号**（u8/u16/u32/u64）—— 值按零扩展存放；
 ///   * 以上任意形态外面套**匹配的外层括号**（`(u as u64) > 0`）。
-/// 其它形态（复合表达式、下标、未知符号、`as i64`）一律按"不是"处理 —— 那与历史行为一致
-/// （有符号 64 位比较），不会让已通过的用例改行为。**已知边界**：`x as u64 + 1`、`xs[i]`
-/// 这类复合形态仍按有符号比较（判据只看片段文本的形状，不做表达式类型推导）。
+///
+/// **M3-290 起还认"算术尾巴"**：上面的首要操作数之后如果还有二元算术/位运算符
+/// （`a + 1`、`a * 2`、`a >> 1`、`u64f() + 1`、`p.n - 1`、`(x as u64) + 1`…），整段与
+/// 首要操作数**同类型**（Z 的严格类型规则：混宽必须显式 `as`，否则 `z check` 报 E0202），
+/// 所以符号性沿用首要操作数的。这条不做就像以前那样**静默错值**：
+/// `var a: u64 = 9223372036854775807; if (a + 1 > 0)` 参考 1、我们 0；
+/// `(a + b) / 3` 参考 6148914691236517204、我们 0（有符号 `idiv`）。
+///
+/// 仍然按"不是"处理（保守回落有符号，与历史行为一致）：下标 `xs[i]`、结构体/枚举取值、
+/// 比较/逻辑表达式（结果类型是 bool）、未知符号。
 fn fe_operand_is_wide(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: *mut usize, from
     : usize, to: usize) -> bool {
     var p = from;
-    while (p < to and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
-        p += 1;
-    }
     var e = to;
-    while (e > p and (src[e - 1] == 32 or src[e - 1] == 9 or is_line_end(src[e - 1]))) {
-        e -= 1;
-    }
-    var peel: usize = 0;
-    while (peel < 8 and p < e and fe_span_paren_wraps(src, p, e)) {
-        p += 1;
-        e -= 1;
-        while (p < e and (src[p] == 32 or src[p] == 9 or is_line_end(src[p]))) {
-            p += 1;
-        }
-        while (e > p and (src[e - 1] == 32 or src[e - 1] == 9 or is_line_end(src[e - 1]))) {
-            e -= 1;
-        }
-        peel += 1;
-    }
+    fe_span_trim_peel(src, &mut p, &mut e);
     if (p >= e) {
         return false;
     }
@@ -8299,6 +8311,15 @@ fn fe_operand_is_wide(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: 
         }
         return fe_lit_is_wide(src, p, q);
     }
+    // `( … ) <算术尾巴>`（M3-290）：括号**没有包住整段**时（`(a + 1) * 2`），
+    // 括号里的那一段就是整段的首要操作数 —— 类型相同（严格类型规则），递归判内层。
+    if (ch == 40) {
+        let cl = fe_skip_pair(src, p, 40, 41);
+        if (cl == usize_max() or not fe_tail_is_binop(src, cl, e)) {
+            return false;
+        }
+        return fe_operand_is_wide(src, so, sl, ns, ctx, p + 1, cl - 1);
+    }
     if ((ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or ch == 95) {
         let a = sx_scan_ident(src, p);
         if (a != e) {
@@ -8306,7 +8327,13 @@ fn fe_operand_is_wide(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: 
             // 值同权 —— 比较按无符号、加法的"溢出"是进位（`jc`）而不是有符号 OF（`jo`）。
             // 不认这一条就会**假陷阱**：`fn wid() -> u64 { … }` 的 `wid() + 4294967295`
             // 在参考里合法（9223372041149743102），这里曾按有符号判溢出。
-            if (src[a] == 40 and src[e - 1] == 41) {
+            //
+            // 调用之后**允许还有算术尾巴**（M3-290）：`u64f() + 1` 的类型就是 u64。
+            if (src[a] == 40) {
+                let cl = fe_skip_pair(src, a, 40, 41);
+                if (cl == usize_max() or not fe_tail_is_binop(src, cl, e)) {
+                    return false;
+                }
                 let nf3 = *(ctx + FE_CTX_FN_N);
                 var j3: usize = 0;
                 while (j3 < nf3) {
@@ -8319,21 +8346,44 @@ fn fe_operand_is_wide(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: 
                 }
                 return false; // 前向调用 / 未知：保守按有符号（与历史行为一致）
             }
-            return fe_field_is_wide(src, so, sl, ns, ctx, p, a, e); // `x.f` 或不是裸符号
-        }
-        let sym = fe_sym_find(so, sl, ns, src, p, e - p);
-        if (sym == usize_max()) {
-            // 不是本地符号：可能是**宽整数常量**（`const U64_MAX = 18446744073709551615;`
-            // 之后 `U64_MAX > 0`）。参考实现里它的类型就是 u64，比较是无符号的；按有符号
-            // 比会得 false（静默错值），所以这里必须认它。这正是"类型本身就是无符号 64 位"
-            // 这条判据的一部分，不是值域推测。
-            let cw = fe_ctx_find_const(ctx, src, p, e - p);
-            if (cw != usize_max() and *(ctx + FE_CTX_K_K + cw) == CT_K_U64) {
-                return true;
+            // `x as T` **后面还有算术尾巴**（M3-290，`(x as u64) + 1` 的括号已剥掉）：
+            // 整段的类型就是 `T`，与"尾部转换"（`fe_span_tail_cast`）同一判据。
+            var ra = a;
+            while (ra < e and fe_is_space_byte(src[ra])) {
+                ra += 1;
             }
-            return false; // 未登记的符号（函数名/枚举常量）：按有符号比较
+            if (ra + 1 < e and src[ra] == 97 and src[ra + 1] == 115 and (ra + 2 >= e or
+                fe_is_space_byte(src[ra + 2]))) {
+                var rt = ra + 2;
+                while (rt < e and fe_is_space_byte(src[rt])) {
+                    rt += 1;
+                }
+                let tt = sx_scan_ident(src, rt);
+                if (tt > rt and fe_tail_is_binop(src, tt, e)) {
+                    if (fe_ident_is(src, rt, tt - rt, "u64") or fe_ident_is(src, rt, tt - rt,
+                        "usize")) {
+                        return true;
+                    }
+                    return false; // 显式转成别的宽度：类型是那个宽度，不再是"宽无符号"
+                }
+                return false;
+            }
+            // `x.f`：字段读完就结束、或后面还有算术尾巴（M3-290）都认。
+            if (src[a] == 46) {
+                let fe2 = sx_scan_ident(src, a + 1);
+                if (fe2 > a + 1 and fe_tail_is_binop(src, fe2, e)) {
+                    return fe_field_is_wide(src, so, sl, ns, ctx, p, a, fe2);
+                }
+                return false;
+            }
+            // 裸符号 + **算术尾巴**（`a + 1`、`a * 2`、`a >> 1` …）：严格类型规则下
+            // 整段与这个符号同类型 ⇒ 符号是 u64/usize 时整段就是无符号 64 位（M3-290）。
+            if (fe_tail_is_binop(src, a, e)) {
+                return fe_sym_is_wide_u64(src, so, sl, ns, ctx, p, a);
+            }
+            return false; // 其它形态（`a[0]` 等）：保守按有符号
         }
-        return *(ctx + FE_CTX_U64W + sym) != 0;
+        return fe_sym_is_wide_u64(src, so, sl, ns, ctx, p, e);
     }
     return false;
 }
@@ -16458,6 +16508,63 @@ fn rx_wclass(ctx: *mut usize, sym: usize) -> usize {
     return RXW_NONE;
 }
 
+/// 表达式片段：**两端去空白 + 剥掉整段被一对括号包住**的外层括号（最多 8 层）。
+///
+/// 为什么要剥（M3-290 宽度矩阵）：Z 里括号只是分组，`(a)` / `(a as i8)` / `(a + b)`
+/// 与不带括号的形态**类型完全相同**，但原有的宽度判据（`fe_operand_wcode` /
+/// `fe_operand_is_wide`）一见到 `(` 就返回"判不出来" ⇒ 中间点范围检查、移位上限、
+/// 除法符号性、比较符号性全部失效。实测静默错值：
+///   `var a: i8 = 127; print((a) << 1)`      参考 -2，我们 254；
+///   `var a: u64 = 9223372036854775807; if (a + 1 > 0)` 参考 1，我们 0。
+fn fe_span_trim_peel(src: str, pp: *mut usize, ee: *mut usize) -> void {
+    var guard: usize = 0;
+    while (true) {
+        var p = *pp;
+        var e = *ee;
+        while (p < e and fe_is_space_byte(src[p])) {
+            p += 1;
+        }
+        while (e > p and fe_is_space_byte(src[e - 1])) {
+            e -= 1;
+        }
+        * pp = p;
+        * ee = e;
+        if (guard >= 8 or e <= p + 1 or not fe_span_paren_wraps(src, p, e)) {
+            return;
+        }
+        * pp = p + 1;
+        * ee = e - 1;
+        guard += 1;
+    }
+}
+
+/// `src[from..to)` 在"已认出这一段的**首要操作数**（到 `from` 为止的部分）"之后，
+/// 是否还是同一个类型的**算术表达式尾巴**？判据：剩下的要么是空，要么以二元
+/// 算术/位运算符开头。
+///
+/// 依据是 Z 的**严格类型规则**：不同宽度混算必须显式 `as`（`z check` 报 E0202），
+/// 所以 `a + b` / `a * 2` 的类型就是首要操作数 `a` 的类型 —— 这条推断可靠，不是值域猜测。
+/// 单字符 `<` `>` 是**比较**（结果类型是 bool），一律不算，否则 `(a < b) == c` 会被
+/// 误判成 u64 表达式；`<<` `>>` 是移位，算。
+fn fe_tail_is_binop(src: str, from: usize, to: usize) -> bool {
+    var p = from;
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    if (p >= to) {
+        return true;
+    }
+    let ch = src[p];
+    if (ch == 43 or ch == 45 or ch == 42 or ch == 47 or ch == 37 or ch == 38 or ch == 124 or ch
+        == 94) {
+        return true; // + - * / % & | ^
+    }
+    if ((ch == 60 or ch == 62) and p + 1 < to and src[p + 1] == ch) {
+        return true; // << >>
+    }
+    return false;
+}
+
 /// 一个二元节点的**运算宽度类别**（= 既有实现里 `mwc` / `awide` 那一套判据的等价物）：
 ///   * 两侧都是字面量 → 0（不检查；参考里那是编译期常量算术）；
 ///   * 一侧是字面量 → 跟随对端（peer resolution，与 fe_operand_wcode 的规则一致）；
@@ -17845,11 +17952,21 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         // **范围分析：计数器自增可免检**（第 270 轮）。在**解析期**判定，因为此刻
         // 既有语句的符号下标 `sym`，又有条件左右节点 `cl`/`cr` 与运算符 `cop`。
         // ① `+=`；② 右值是字面量 1；③ 条件左值就是这个变量；④ 上界是字面量；
-        // ⑤ 运算符 `<`（有符号）⇒ 循环体内 `i < N` ⇒ `i+1 <= N` ⇒ 永不溢出/越宽。
+        // ⑤ 运算符**必须**是 `<`（有符号）⇒ 循环体内 `i < N` ⇒ `i+1 <= N` ⇒ 永不溢出/越宽。
+        //
+        // **⑤ 曾经读错了格子**（M3-290 宽度矩阵抓到）：这里原来读的是 `rx_rd(st, RX_COP)`，
+        // 而 `RX_COP` 是在**循环体解析完之后**才写进 arena 的（见下面 `rx_wr(st, RX_COP, cop)`），
+        // 此刻它还是 `ce_zero_usize()` 的 0 ⇒ 判据**恒为真**，`<=` / `>` / `>=` 的循环
+        // 也被当成 `<` 免检了。实测（漏陷阱，我们 rc=0 / 参考 rc=134）：
+        //   `var i: i32 = 2147483647; while (i <= 2147483647) { i += 1; }`    ⇒ 打出 2147483648
+        //   `var i: i32 = 2147483640; var s: i32 = 0;
+        //    while (i <= 2147483647) { s = s + 1; i += 1; }`                ⇒ 打出 8
+        //   `var i: i32 = 2147483647; while (i > 0) { i += 1; }`            ⇒ **死循环**
+        // 现在直接用**本函数里的局部 `cop`**（它在此之前已经解析完毕），判据才真的只认 `<`。
         var nock: usize = 0;
         if (sop == 43 and rx_rd(st, RX_K + e) == RXK_LIT and rx_rd(st, RX_V + e) == 1 and rx_rd(
             st, RX_K + cl) == RXK_VAR and rx_rd(st, RX_A + cl) == sym and rx_rd(st, RX_K + cr) ==
-            RXK_LIT and rx_rd(st, RX_COP) == 0) {
+            RXK_LIT and cop == 0) {
             nock = 1;
             // ⑥ **这条语句之前不能有别的语句写过同一个变量**（M3-289 附 657）。
             // 上面那套推理只保证"进循环体时 `i < N`"，**不保证执行到这一条时**还成立：
@@ -18412,6 +18529,22 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         * (code + (c + 1)) = 0x01;
         * (code + (c + 2)) = (0xc0 + 8 * 2 + (ireg % 8)) as u8;
         c += 3;
+        // **计数器自己的宽度检查同样不能省**（M3-290 宽度矩阵发现）：闭式把整段循环折成
+        // 一条 `i += cnt`，而 `cnt` 是"到上界还剩几步"。参考实现是**逐轮**自增的：它会在
+        // 最后一轮 `i + 1` 越出声明宽度时陷阱（`zrt_add_i32` ⇒ `z panic: integer overflow`），
+        // 这里一条 `add` 直接跳到 `nb = M+1`，若 `M` 就是该宽度的 MAX，`i` 会**越过声明宽度**
+        // 却不报错。实测（漏陷阱，我们 rc=0 / 参考 rc=134）：
+        //   `var i: i32 = 2147483640; var s: i32 = 0;
+        //    while (i <= 2147483647) { s = s + 1; i += 1; }`   ⇒ 我们打出 `8`，参考陷阱。
+        // i64/u64（`rx_wchk_reg` 对它们是空操作）不受影响：它们的 `nb = MAX+1` 要么在字面量
+        // 解析期就溢出（⇒ 不提升、走通用路径），要么被 `rx_ovf_j` 抓住。
+        if (ireg != usize_max()) {
+            let icls = rx_rd(st, RX_VW + rx_rd(st, RX_ST + 1));
+            c = rx_wchk_reg(code, c, ireg, icls, ctx, err);
+            if (*err) {
+                return false;
+            }
+        }
         put32le(code, jskip + 2, 0); // 跳过路径稍后与 cf_patch 一起指向退出点
         cf_patch = c;
         * (code + c) = 0xe9; // jmp rel32 ⇒ 直接跳出循环
@@ -25263,7 +25396,9 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     if (tuns) {
                         c = fe_emit_udiv(code, c, cop == 37);
                     } else {
-                        c = cg_div_ovf_guard(code, c, true, false, ctx, err); // 除数 rax、被除数 rcx
+                        // 被除数的**声明宽度码**跟着目标变量走（`tsw`）：窄目标的 MIN/-1
+                        // 由 `cg_div_ovf_guard` 按该宽度的 MIN 判（M3-290）。
+                        c = cg_div_ovf_guard(code, c, true, false, ctx, err, tsw); // 除数 rax、被除数 rcx
                         if (*err) {
                             return c;
                         }
@@ -26295,12 +26430,27 @@ fn fe_shift(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         if (*err) {
             return left;
         }
-        left = cg_panic_seq(code, left, ctx, smsg, 36, err);
+        // 消息长度是 **35**（`"z panic: shift amount out of range\n"`），原来写的 36 多读了
+        // 一个字节（数据段里紧跟其后的那一字节，实测是个 `\n`）⇒ **stderr 多一个空行**，
+        // 与参考的 `zrt_panic_arithmetic("shift amount out of range")` 不是逐字节同形。
+        // 非零差异会被 `tools/width_probe.sh` 的"stdout/stderr 分开比"当场抓住。
+        left = cg_panic_seq(code, left, ctx, smsg, 35, err);
         if (*err) {
             return left;
         }
         if (ch == 60) {
             left = cg_b3(code, left, 0x48, 0xd3, 0xe0); // shl rax,cl
+            // **左移结果必须按声明宽度截断**（M3-290 宽度矩阵）：参考实现的 `zrt_shl_*`
+            // 是 `(T)((uT)a << s)` —— 只检查移位数，结果**截断回 T 的宽度**，不报溢出。
+            // 本后端的值在 64 位车道里算，高位留下来的 1 就是**静默错值**：
+            //   `var a: i8 = 127; print((a << 1) as i64)` 参考 `-2`，我们 `254`；
+            //   `var b: u8 = a << 1;` 则被存点检查当成"装不下" ⇒ **假陷阱**（参考 254）。
+            // 截断用现成的 `fe_emit_cast`（`movsx`/`movzx`/`movsxd`/`mov eax,eax`），
+            // i64/u64（129/128）没有动作。`>>` 不需要：值本来就是规范化形态，
+            // 右移只会变小，绝不会越出声明宽度。
+            if (wsh == 16 or wsh == 17 or wsh == 32 or wsh == 33 or wsh == 64 or wsh == 65) {
+                left = fe_emit_cast(code, left, wsh, 0);
+            }
         } else if (fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend)) {
             // 无符号 64 位（u64/usize 高半区）→ 逻辑右移，高位补 0
             left = cg_b3(code, left, 0x48, 0xd3, 0xe8); // shr rax,cl
@@ -26870,13 +27020,10 @@ fn cg_ovf_site(code: *mut u8, c0: usize, ctx: *mut usize, cond: u8, err: *mut bo
 fn fe_operand_wcode(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: *mut usize, from:
     usize, to: usize) -> usize {
     var p = from;
-    while (p < to and fe_is_space_byte(src[p])) {
-        p += 1;
-    }
     var e = to;
-    while (e > p and fe_is_space_byte(src[e - 1])) {
-        e -= 1;
-    }
+    // **括号剥离**（M3-290）：`(a)` / `(a as i8)` 与不带括号的形态类型完全相同，
+    // 原来一见到 `(` 就返回"判不出来" ⇒ 中间点范围检查 / 移位上限 / `MIN / -1` 全部失效。
+    fe_span_trim_peel(src, &mut p, &mut e);
     if (e <= p) {
         return 0;
     }
@@ -26884,6 +27031,9 @@ fn fe_operand_wcode(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: *m
     if (q == p) {
         return 0;
     }
+    // 首要操作数（裸符号 / 调用 / 字段 / `as T`）之后**允许还有算术尾巴**：
+    // 严格类型规则下整段与首要操作数同宽（`a + b` 里 a 是 i8 ⇒ 整段 i8），
+    // 所以中间点检查能覆盖 `(a + b) + 1`、`a * 2` 这类复合形态（M3-290）。
     if (q == e) {
         let sym = fe_sym_find(so, sl, ns, src, p, q - p);
         if (sym == usize_max()) {
@@ -26900,7 +27050,11 @@ fn fe_operand_wcode(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: *m
     // `f(…)`（函数调用）：返回值的宽度就是被调方声明的返回类型宽度（FE_CTX_FN_W）。
     // 查不到（前向调用 / 非整型返回）就返回 0 = **不检查** —— 这个方向是安全的：
     // 少一次检查不会假陷阱，而猜宽度会。
-    if (r < e and src[r] == 40 and src[e - 1] == 41) {
+    if (r < e and src[r] == 40) {
+        let cl = fe_skip_pair(src, r, 40, 41);
+        if (cl == usize_max() or not fe_tail_is_binop(src, cl, e)) {
+            return 0;
+        }
         let nf2 = *(ctx + FE_CTX_FN_N);
         var j2: usize = 0;
         while (j2 < nf2) {
@@ -26915,7 +27069,7 @@ fn fe_operand_wcode(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: *m
     if (r < e and src[r] == 46) {
         let fstart = r + 1;
         let fend = sx_scan_ident(src, fstart);
-        if (fend > fstart and fend == e) {
+        if (fend > fstart and fe_tail_is_binop(src, fend, e)) {
             let sym2 = fe_sym_find(so, sl, ns, src, p, q - p);
             if (sym2 == usize_max()) {
                 return 0;
@@ -26950,7 +27104,7 @@ fn fe_operand_wcode(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: *m
         }
         return 0;
     }
-    // `X as T`：只看"最后一个 as 之后"的类型名
+    // `X as T`：只看"最后一个 as 之后"的类型名（尾巴允许还有算术运算符）
     var r2 = q;
     while (r2 < e and fe_is_space_byte(src[r2])) {
         r2 += 1;
@@ -26961,9 +27115,17 @@ fn fe_operand_wcode(src: str, so: *mut usize, sl: *mut usize, ns: usize, ctx: *m
             r3 += 1;
         }
         let t2 = sx_scan_ident(src, r3);
-        if (t2 > r3 and t2 == e) {
+        if (t2 > r3 and fe_tail_is_binop(src, t2, e)) {
             return fe_ty_code(src, r3, t2 - r3);
         }
+    }
+    // 裸符号 + 算术尾巴（`a + 1`）：整段与 `a` 同宽 ⇒ 按 `a` 的声明宽度检查。
+    if (fe_tail_is_binop(src, q, e)) {
+        let sym3 = fe_sym_find(so, sl, ns, src, p, q - p);
+        if (sym3 == usize_max()) {
+            return 0;
+        }
+        return *(ctx + FE_CTX_SW + sym3);
     }
     return 0;
 }
@@ -27424,8 +27586,16 @@ fn cg_div_zero_guard(code: *mut u8, c0: usize, is_mod: bool, dv_is_rax: bool, ct
 /// （本来就要重写 rdx），所以不需要保存/恢复。
 ///
 /// 只对**有符号**除法有意义：无符号 `div` 在 `b = 2^64-1`、`a = 2^63` 上是合法的大商。
+///
+/// **`mwc` = 被除数的声明宽度码**（`fe_ty_code`：17/33/65/129；0 = 判不出来）。
+/// MIN 的取值必须跟着它走（M3-290 宽度矩阵）：参考实现的 `zrt_div_i8/i16/i32` 在
+/// `a == MIN(该宽度) && b == -1` 时同样 `z panic: integer overflow`，而本后端里窄值是
+/// **符号扩展**存进 64 位车道的，`MIN(i8) = -128` 既不等于 `i64::MIN`、也装不进 i8
+/// ⇒ 原来只比 `i64::MIN` 的判据在窄宽度上**恒不成立**：`idiv` 算出的 128 直接当结果
+/// 静默通过（实测 `var a: i8 = -128; var b: i8 = -1; print(a / b)`：参考陷阱，我们打 128）。
+/// imm64 的两段常量仍然分别写，指令长度不变 ⇒ 下面两条 `jne` 的相对偏移不用改。
 fn cg_div_ovf_guard(code: *mut u8, c0: usize, dv_is_rax: bool, av_is_rax: bool, ctx: *mut usize,
-    err: *mut bool) -> usize {
+    err: *mut bool, mwc: usize) -> usize {
     var c = c0;
     var dvcmp: u8 = 0xf9; // cmp rcx,imm8
     if (dv_is_rax) {
@@ -27435,6 +27605,20 @@ fn cg_div_ovf_guard(code: *mut u8, c0: usize, dv_is_rax: bool, av_is_rax: bool, 
     if (av_is_rax) {
         avcmp = 0xd0; // cmp rax,rdx
     }
+    // MIN 的高/低 32 位（`mov rdx,imm64` 的两段，小端：低段在 +2、高段在 +6）。
+    // 默认 = i64::MIN = 0x8000_0000_0000_0000 ⇒ 低 32 位 0、高 32 位 0x80000000。
+    var mnhi: u32 = 2147483648;
+    var mnlo: u32 = 0;
+    if (mwc == 17) {
+        mnhi = 4294967295; // -128  = 0xFFFF_FFFF_FFFF_FF80
+        mnlo = 4294967168;
+    } else if (mwc == 33) {
+        mnhi = 4294967295; // -32768 = 0xFFFF_FFFF_FFFF_8000
+        mnlo = 4294934528;
+    } else if (mwc == 65) {
+        mnhi = 4294967295; // -2^31  = 0xFFFF_FFFF_8000_0000
+        mnlo = 2147483648;
+    }
     * (code + c) = 0x48;
     * (code + (c + 1)) = 0x83;
     * (code + (c + 2)) = dvcmp;
@@ -27443,10 +27627,10 @@ fn cg_div_ovf_guard(code: *mut u8, c0: usize, dv_is_rax: bool, av_is_rax: bool, 
     * (code + c) = 0x75; // jne +53（跳过 mov+cmp+jne+陷阱 = 10+3+2+38）
     * (code + (c + 1)) = 53;
     c += 2;
-    * (code + c) = 0x48; // mov rdx,0x8000000000000000（= i64 MIN）
+    * (code + c) = 0x48; // mov rdx,<该宽度的 MIN>（i64 MIN 时就是 0x8000000000000000）
     * (code + (c + 1)) = 0xba;
-    put32le(code, c + 2, 0);
-    put32le(code, c + 6, 2147483648);
+    put32le(code, c + 2, mnlo); // imm64 的**低** 32 位在偏移 +2（小端）
+    put32le(code, c + 6, mnhi); // 高 32 位在 +6
     c += 10;
     * (code + c) = 0x48; // cmp av,rdx
     * (code + (c + 1)) = 0x39;
@@ -27642,7 +27826,10 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 left += 2;
                 left = cg_b3(code, left, 0x48, 0xf7, 0xf1); // div rcx
             } else {
-                left = cg_div_ovf_guard(code, left, false, true, ctx, err); // 除数 rcx、被除数 rax
+                // `MIN / -1` 的 MIN 取**被除数（左操作数）的声明宽度**（M3-290）：
+                // 判不出宽度（0）时退回 i64 MIN（既有行为，方向安全：少报不会假报）。
+                let div_mwc = fe_operand_wcode(src, so, sl, *ns, ctx, lstart, lend);
+                left = cg_div_ovf_guard(code, left, false, true, ctx, err, div_mwc); // 除数 rcx、被除数 rax
                 if (*err) {
                     return left;
                 }

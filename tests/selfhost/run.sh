@@ -14774,6 +14774,204 @@ else
     bad "counter check-elision: could not build the two shapes"
 fi
 
+
+# ---------------------------------------------------------------------------
+# 140) **窄整数宽度系统**（M3-290，附 658）
+#
+# 五个**根因**都是"判据读错了格子 / 少了一次检查"，全部会产出**静默错值**或**假陷阱**，
+# 由 `tools/width_probe.sh`（419 条对抗性探针）扫出来：
+#   R1  移位结果**没按声明宽度截断**：参考 `zrt_shl_*` 是 `(T)((uT)a << s)` —— 只查移位数，
+#       结果截断回 T 的宽度，**不报溢出**。原来只查移位数、不截断 ⇒
+#       `i8 127 << 1` 打出 254（参考 -2）；`var b: u8 = a << 1` 反而被存点检查当成装不下
+#       ⇒ **假陷阱**。同一处还有一个缺口：`fe_operand_wcode` 见到 `(` 就放弃 ⇒ `(a as i8) << 8`
+#       的**移位数上限**退回 64（参考陷阱，我们算出去）。
+#   R2  窄类型（i8/i16/i32）的 `MIN / -1` 不陷阱：`cg_div_ovf_guard` 只比 `i64::MIN`，
+#       而窄值是符号扩展进 64 位车道的（`MIN(i8) = -128 ≠ 2^63`）⇒ 判据恒不成立，
+#       `idiv` 算出的 128 直接当结果（参考 `z panic: integer overflow`）。`%` 同形。
+#   R3  `u64`/`usize` 的**复合表达式**操作数丢了无符号性：`fe_operand_is_wide` 只认
+#       "整段就是一个裸符号 / 字段 / 调用 / 尾随 `as`"，`(a + b) / 3`、`a + 1 > 0` 一律回落
+#       到有符号 ⇒ `hi / 2 > 0` 判成 false、`(a + b) / 3` 得 0（参考 6148914691236517204）。
+#   R4  `RX_NOCK`（计数器自增免检）读的是 `rx_rd(st, RX_COP)`，而 `RX_COP` 要等**循环体
+#       解析完**才写进 arena ⇒ 判据恒为真（0 = `<`），`<=` / `>` / `>=` 的 `i += 1` 也被免检
+#       ⇒ `while (i <= 2147483647) { i += 1; }` 静默算出 2147483648。
+#   R5  闭式（`RX_CF`）把整段循环折成一条 `i += cnt`，**缺计数器的宽度检查** ⇒
+#       `while (i <= 2147483647) { s = s + 1; i += 1; }` 不陷阱（参考陷阱）。
+#
+# 这一块钉两件事：
+#   (a) `progs/width_probe_bounds.z`（边界值正常面）：两通道 stdout/stderr 逐字节一致
+#       **且 20 行输出钉死**（R1/R3 的错值会被钉死输出当场抓住）；
+#   (b) 必陷阱清单（R2/R1b/R4/R5 的最小形状）：两通道都 rc=134、stderr 逐字节一致。
+echo "== 140) narrow integer widths: bounds pinned + five must-trap families =="
+if [ ! -x "$ROOT/zig-out/bin/zself" ]; then
+    "$Z" build "$ROOT/selfhost/calc.z" -o "$ROOT/zig-out/bin/zself" >/dev/null 2>&1
+fi
+wsc="$ROOT/tests/selfhost/progs/width_probe_bounds.z"
+wsc_bad=""
+rm -f "$TMP/ws.self"
+if ! "$Z" build "$wsc" -o "$TMP/ws.ref" >"$TMP/ws.reflog" 2>&1; then
+    wsc_bad="ref-build"
+elif ! "$ROOT/zig-out/bin/zself" "$TMP/ws.self" "@$wsc" >"$TMP/ws.selflog" 2>&1; then
+    wsc_bad="self-build:$(tail -1 "$TMP/ws.selflog")"
+else
+    chmod +x "$TMP/ws.ref" "$TMP/ws.self" 2>/dev/null || true
+    "$TMP/ws.ref" > "$TMP/ws.refout" 2> "$TMP/ws.referr"; wsr=$?
+    "$TMP/ws.self" > "$TMP/ws.selfout" 2> "$TMP/ws.selferr"; wss=$?
+    [ "$wsr" = "$wss" ] || wsc_bad="$wsc_bad rc($wsr/$wss)"
+    cmp -s "$TMP/ws.refout" "$TMP/ws.selfout" || wsc_bad="$wsc_bad stdout-diff"
+    cmp -s "$TMP/ws.referr" "$TMP/ws.selferr" || wsc_bad="$wsc_bad stderr-diff"
+    cat > "$TMP/ws.want" <<'ZW'
+-2
+254
+-5536
+-2
+254
+6148914691236517204
+1
+1
+614
+-1
+255
+-1
+255
+100
+101
+499500
+-42
+200
+-128
+width_probe_bounds: done
+ZW
+    cmp -s "$TMP/ws.want" "$TMP/ws.refout" || wsc_bad="$wsc_bad ref-not-pinned:$(head -3 "$TMP/ws.refout" | tr '\n' ' ')"
+    cmp -s "$TMP/ws.want" "$TMP/ws.selfout" || wsc_bad="$wsc_bad self-not-pinned:$(head -3 "$TMP/ws.selfout" | tr '\n' ' ')"
+fi
+if [ -z "$wsc_bad" ]; then
+    ok "width_probe_bounds: both channels identical on 20 pinned lines (shift truncation + unsigned spans + as-chains + narrow accumulators)"
+else
+    bad "width_probe_bounds" "$wsc_bad"
+fi
+
+# 必陷阱清单：`wtrap <tag> <期望消息> <源码 stdin>`
+wtrap() {
+    wtt=$1
+    wtm=$2
+    cat > "$TMP/wt_$wtt.z"
+    if ! "$Z" build "$TMP/wt_$wtt.z" -o "$TMP/wt_$wtt.ref" >"$TMP/wt_$wtt.rlog" 2>&1; then
+        bad "width trap $wtt: reference build failed: $(head -2 "$TMP/wt_$wtt.rlog")"
+        return
+    fi
+    if ! "$Z" build --cc=self "$TMP/wt_$wtt.z" -o "$TMP/wt_$wtt.bin" >"$TMP/wt_$wtt.slog" 2>&1; then
+        bad "width trap $wtt: self channel refused: $(grep -m1 'error\[' "$TMP/wt_$wtt.slog")"
+        return
+    fi
+    chmod +x "$TMP/wt_$wtt.ref" "$TMP/wt_$wtt.bin" 2>/dev/null
+    "$TMP/wt_$wtt.ref" > "$TMP/wt_$wtt.ro" 2> "$TMP/wt_$wtt.re"; wtr=$?
+    "$TMP/wt_$wtt.bin" > "$TMP/wt_$wtt.so" 2> "$TMP/wt_$wtt.se"; wts=$?
+    if [ "$wtr" = "$wts" ] && [ "$wts" = 134 ] && cmp -s "$TMP/wt_$wtt.ro" "$TMP/wt_$wtt.so" \
+        && cmp -s "$TMP/wt_$wtt.re" "$TMP/wt_$wtt.se" && grep -q -- "$wtm" "$TMP/wt_$wtt.se"; then
+        ok "width trap $wtt: identical to the reference (rc=134, '$wtm')"
+    else
+        bad "width trap $wtt: ref rc=$wtr self rc=$wts refstdout[$(cat "$TMP/wt_$wtt.ro" | head -1)] selfstdout[$(cat "$TMP/wt_$wtt.so" | head -1)]"
+    fi
+}
+
+# R2：窄类型的 `MIN / -1` / `MIN % -1`（i8 / i16 / i32）
+wtrap minneg1_i8 "integer overflow" <<'ZE'
+module main;
+import std.io;
+fn main() -> !void {
+    var a: i8 = 0 - 128;
+    var b: i8 = 0 - 1;
+    io.print_int((a / b) as i64);
+    io.newline();
+}
+ZE
+wtrap minmod1_i16 "integer overflow" <<'ZE'
+module main;
+import std.io;
+fn main() -> !void {
+    var a: i16 = 0 - 32768;
+    var b: i16 = 0 - 1;
+    io.print_int((a % b) as i64);
+    io.newline();
+}
+ZE
+wtrap minneg1_i32 "integer overflow" <<'ZE'
+module main;
+import std.io;
+fn main() -> !void {
+    var a: i32 = 0 - 2147483648;
+    var b: i32 = 0 - 1;
+    io.print_int((a / b) as i64);
+    io.newline();
+}
+ZE
+# R1b：`as` 之后的移位数上限（i8 的位宽是 8，移 8 位必须陷阱）
+wtrap shift_limit_cast "shift amount out of range" <<'ZE'
+module main;
+import std.io;
+fn main() -> !void {
+    var a: i64 = 200;
+    io.print_int(((a as i8) << 8) as i64);
+    io.newline();
+}
+ZE
+# R4：`<=` 上界的免检计数器（`<` 才有"i+1 <= N"这条推理）
+wtrap nock_le_i32 "integer overflow" <<'ZE'
+module main;
+import std.io;
+fn main() -> !void {
+    var i: i32 = 2147483647;
+    var c: i32 = 0;
+    while (i <= 2147483647) {
+        i += 1;
+        c += 1;
+    }
+    io.print_int(c as i64);
+    io.newline();
+}
+ZE
+wtrap nock_le_u32 "integer overflow" <<'ZE'
+module main;
+import std.io;
+fn main() -> !void {
+    var i: u32 = 4294967295;
+    while (i <= 4294967295) {
+        i += 1;
+    }
+    io.print_int(i as i64);
+    io.newline();
+}
+ZE
+# R5：闭式（`s = s + 1; i += 1;`）里折叠出来的 `i += cnt` 也要宽度检查
+wtrap cf_le_i32 "integer overflow" <<'ZE'
+module main;
+import std.io;
+fn main() -> !void {
+    var i: i32 = 2147483640;
+    var s: i32 = 0;
+    while (i <= 2147483647) {
+        s = s + 1;
+        i += 1;
+    }
+    io.print_int(s as i64);
+    io.newline();
+}
+ZE
+wtrap cf_le_u32 "integer overflow" <<'ZE'
+module main;
+import std.io;
+fn main() -> !void {
+    var i: u32 = 4294967290;
+    var s: u32 = 0;
+    while (i <= 4294967295) {
+        s = s + 1;
+        i += 1;
+    }
+    io.print_int(s as i64);
+    io.newline();
+}
+ZE
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo

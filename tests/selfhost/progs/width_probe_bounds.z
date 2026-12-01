@@ -1,0 +1,101 @@
+// 窄整数宽度系统的**正常面**（M3-290 宽度矩阵）。
+//
+// 每一条都是"参考实现（C99 通道）与自举通道必须逐字节同解"的形态，钉住的是
+// 宽度语义里**最容易错**的那几个判据：
+//   * 移位结果**按声明宽度截断**（参考的 `zrt_shl_*` 是 `(T)((uT)a << s)`，不报溢出）；
+//   * `u64`/`usize` 的 `/ %` 与 `<` 在**复合表达式**上也是无符号语义；
+//   * `as` 链的截断/扩展方向（有符号 ↔ 无符号、窄 ↔ 宽）；
+//   * 提升循环里的窄累加器、`<=` 上界的免检计数器（不该在这里陷阱）。
+module main;
+
+import std.io;
+
+fn main() -> !void {
+    // 1) 移位结果按声明宽度截断：u8 127<<1 = 254、i8 127<<1 = -2、u16 30000<<1 = 60000
+    var s8: i8 = 127;
+    var u8v: u8 = 127;
+    var s16: i16 = 30000;
+    io.print_int((s8 << 1) as i64);
+    io.newline();
+    io.print_int((u8v << 1) as i64);
+    io.newline();
+    io.print_int((s16 << 1) as i64);
+    io.newline();
+    // 2) 移位结果存回窄变量（截断而不是陷阱）
+    var s8b: i8 = s8 << 1;
+    var u8b: u8 = u8v << 1;
+    io.print_int(s8b as i64);
+    io.newline();
+    io.print_int(u8b as i64);
+    io.newline();
+    // 3) 无符号 64 位：复合表达式上的除法与比较
+    var big: u64 = 9223372036854775807;
+    io.print_int(((big + big) / 3) as i64);
+    io.newline();
+    var hi: u64 = 18446744073709551615;
+    if (hi / 2 + 1 > 0) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    if (hi - 1 > 5) {
+        io.print_int(1);
+    } else {
+        io.print_int(0);
+    }
+    io.newline();
+    io.print_int(((hi - 1) % 1000) as i64);
+    io.newline();
+    // 4) `as` 链：截断 + 符号/零扩展
+    var w: u64 = 18446744073709551615;
+    io.print_int((w as i8) as i64);
+    io.newline();
+    io.print_int((w as u8) as i64);
+    io.newline();
+    var n: i64 = 511;
+    io.print_int(((n as u8) as i8) as i64);
+    io.newline();
+    var neg: i32 = 0 - 1;
+    io.print_int((neg as u8) as i64);
+    io.newline();
+    // 5) 提升循环里的窄累加器（i8 计数器 + i32 累加器）
+    var i: i8 = 0;
+    var acc: i32 = 0;
+    while (i < 100) {
+        acc += 1;
+        i += 1;
+    }
+    io.print_int(acc as i64);
+    io.newline();
+    // 6) `<=` 上界的免检计数器（不该陷阱：上界远小于 i32::MAX）
+    var j: i32 = 0;
+    var c: i32 = 0;
+    while (j <= 100) {
+        j += 1;
+        c += 1;
+    }
+    io.print_int(c as i64);
+    io.newline();
+    // 7) 闭式归纳变量求和（i32 累加器，不溢出）
+    var k: i32 = 0;
+    var sum: i32 = 0;
+    while (k < 1000) {
+        sum = sum + k;
+        k += 1;
+    }
+    io.print_int(sum as i64);
+    io.newline();
+    // 8) 窄类型的 `MIN / -1` 之外的有符号除法（正常面）+ 泛型实例化
+    var d: i8 = 0 - 128;
+    io.print_int((d / 3) as i64);
+    io.newline();
+    var gw: u8 = 200;
+    io.print_int(gw as i64);
+    io.newline();
+    var gn: i16 = 0 - 128;
+    io.print_int(gn as i64);
+    io.newline();
+    io.print("width_probe_bounds: done");
+    io.newline();
+}
