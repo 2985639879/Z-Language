@@ -18030,6 +18030,11 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         // 而它不走共用的 `rx_ovf_j` —— 所以站点预算与码长预算各留 2 的余量。
         nsites = nsites + 2;
     }
+    if (rx_rd(st, RX_CF) == 2 or rx_rd(st, RX_CF) == 3 or rx_rd(st, RX_CF) == 5) {
+        // 变体 3/5 多一个"乘法中间量"陷阱站点；变体 2 多一个"`cnt` 回绕 ⇒ 必溢出"站点
+        // （附 649）—— 都是闭式块里额外发的，不在 rx_count_sites 的估算里。
+        nsites = nsites + 1;
+    }
     // 码长上界：prologue/epilogue + 每个语句 + 每个节点 + 每处检查站点。刻意取**宽**：
     // 估大了只是可能在这里放弃提升（安全方向），估小了会写穿缓冲。
     let need = 192 + nv * 32 + nst * 64 + rx_rd(st, RX_N) * 32 + nsites * 24;
@@ -18058,8 +18063,10 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
     // `rax/rcx/rdx` 是暂存（提升变量用的是 rbx/r12–r15，不冲突）。
     var cf_patch: usize = usize_max();
     var cf_jskip: usize = usize_max();
-    /// 变体 6 的**回退**跳转位置（`js`）与它的目标（闭式块之后的普通循环入口）。
-    var cf_jback: usize = usize_max();
+    /// 闭式块的两条**回退**跳转（`jl`：入口值 i < 0；`jo`：`nb - i` 自身溢出）的位置，
+    /// 与它们共同的目标（闭式块之后那条普通循环的入口，见下面的 `cf_lstart`）。
+    var cf_jlow: usize = usize_max();
+    var cf_jov: usize = usize_max();
     var cf_lstart: usize = 0;
     if (rx_rd(st, RX_CF) != 0) {
         let sreg = rx_rd(st, RX_VR + rx_rd(st, RX_ST));
@@ -18069,6 +18076,10 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             nb += 1; // `i <= M` ⇒ M+1
         }
         let cfk = rx_rd(st, RX_CF);
+        // 宽度类别取**累加器自己的**（`RX_VW`）；`RX_CUW` 只是无符号性，不是宽度类别
+        // —— 第 288 轮第一次修就用错了它，宽度检查因此形同虚设。
+        // （提到变体块之前：变体 3/5 的**乘法中间量**检查也要用它。）
+        let acls = rx_rd(st, RX_VW + rx_rd(st, RX_ST));
         let s0n = rx_rd(st, RX_SE);
         var kvc: i64 = 0;
         if (cfk == 2) {
@@ -18093,6 +18104,37 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         * (code + (c + 2)) = (0xc0 + 8 * (ireg % 8) + 1) as u8; // modrm: 目的 = rcx(1)
 
         c += 3;
+        // **跳不跳**用**原始条件** `i >= nb`（有符号 `jge`），**不能**用 `cnt <= 0`：
+        // ① `cnt = nb - i` 在 i 极负时**自身溢出**，而 `sub` 溢出后 OF=1、SF=1，
+        //    `jle`（ZF=1 或 SF≠OF）**不跳** ⇒ 带着回绕成垃圾的 cnt 进闭式块
+        //    （附 649 的错值就是这条路：`i64::MIN` 的计数器）；
+        // ② 这条判据同时给出"进入闭式块 ⇒ `i < nb`"这个前提，下面的守卫才有依据。
+        c = rx_cmp_reg_rax(code, c, 1); // cmp rcx, rax ⇒ i vs nb
+        let jskip = c;
+        cf_jskip = c;
+        * (code + c) = 0x0f; // jge：i >= nb ⇒ 一轮都不跑（与循环条件同源）
+        * (code + (c + 1)) = 0x8d;
+        c += 6;
+        // **下界守卫**（变体 1/2/3/5/6）：`i < 0` ⇒ **整段回退普通循环**。
+        // 为什么必须（三条，缺一条就是静默错值）：
+        //   ① 就算 `nb - i` 不溢出，i 很负时 `cnt = nb - i` 可以大到 1e18 ——
+        //      变体 1/3 的 `cnt*(2i+cnt-1)`、变体 2 的 `cnt*k`、变体 5 的 `cnt*v`
+        //      都会溢出中间量（且 `jo` 只盯最后的 `s += sum`，管不到中段）；
+        //   ② 变体 1/3 的 `shr rax,1` 是**逻辑**右移，只在乘积**非负**时等于除法；
+        //   ③ 收紧到 `i ∈ [0, nb)` 后 `cnt ∈ [1, nb]`，各变体原有的中间量界
+        //      （`nb*(nb-1) <= 3037000499² < 2^63` 等）**逐条重新成立**。
+        // 只给**真正需要 `i >= 0`** 的三个变体：1/3（乘积 `cnt*(2i+cnt-1)` 的界、
+        // 以及 `shr` 是**逻辑**右移，只在乘积非负时等于除法）与 6（`6C` 的静态界）。
+        // 变体 2/5 的中间量只有 `cnt*k` / `cnt*v`，已由**乘法检查**兜住，i 为负也能算对
+        // —— 对它们收紧只会把本来正确的输入推进回退路径（附 649 实测过的回归）。
+        if (cfk == 1 or cfk == 3 or cfk == 6) {
+            c = rx_cmp_reg_imm(code, c, 1, 0); // cmp rcx, 0
+            cf_jlow = c;
+            * (code + c) = 0x0f; // jl rel32：i < 0 ⇒ 回退普通循环
+            * (code + (c + 1)) = 0x8c;
+            put32le(code, c + 2, 0);
+            c += 6;
+        }
         * (code + c) = 0x48; // mov rdx, rax
         * (code + (c + 1)) = 0x89;
         * (code + (c + 2)) = 0xc2;
@@ -18101,11 +18143,28 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         * (code + (c + 1)) = 0x29;
         * (code + (c + 2)) = 0xca;
         c += 3;
-        let jskip = c;
-        cf_jskip = c;
-        * (code + c) = 0x0f; // jle：cnt <= 0 ⇒ 一轮都不跑
-        * (code + (c + 1)) = 0x8e;
-        c += 6;
+        // **保险**：减法自身溢出（`cnt` 的真值 > i64::MAX）⇒ 回退。
+        // 变体 1/3/6 下被 `jl 0` 证明不可能发生（`i ∈ [0, nb)` ⇒ `cnt ∈ [1, nb]`）；
+        // 变体 2/5 只剩 `i < i64::MIN + nb` 这条天文数字量级的路径。
+        // 回退永远正确（普通循环与参考同解），所以这里只回退、不陷阱。
+        // 变体 7 不发这条：它的 `p == 0` 零路径在前，`cnt >= 64` 用**无符号** `jae` 判，
+        // 回绕后的 cnt 在无符号意义下必然 >= 64 ⇒ 该陷阱的照样陷阱（附 649）。
+        if (cfk == 2 and kvc != 0) {
+            // 变体 2：`cnt` 的真值 > i64::MAX 时 `sum = k*cnt` 必然溢出 i64（`|k| >= 1`）
+            // ⇒ 参考会在第某轮 `s += k` 陷阱 ⇒ 这里**直接发陷阱站点**（判据同源）。
+            // `k == 0` 时不发：`sum = 0` 与 `cnt` 多大无关（回绕也不影响 `i += cnt`，
+            // 模 2^64 下 `i + (nb - i) == nb`）。
+            c = cg_ovf_site(code, c, ctx, 0x80, err); // jo → 陷阱
+            if (*err) {
+                return false;
+            }
+        } else if (cfk != 7) {
+            cf_jov = c;
+            * (code + c) = 0x0f; // jo rel32
+            * (code + (c + 1)) = 0x80;
+            put32le(code, c + 2, 0);
+            c += 6;
+        }
         if (cfk == 1 or cfk == 3) {
             *(code + c) = 0x48; // lea rax,[rcx+rcx] ⇒ 2i
             * (code + (c + 1)) = 0x8d;
@@ -18138,6 +18197,14 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
                 * (code + (c + 2)) = 0xc0;
                 * (code + (c + 3)) = kvc as u8;
                 c += 4;
+                // **乘法自身的溢出也必须抓**（附 649）：`a` 可达 ±127，`sum` 已到 2e18 量级
+                // 时 `a*sum` 会溢出 i64；而结尾那条 `jo`（盯 `s += sum`）看不到这个中段。
+                // 判据同源：`i >= 0` 时每轮加的是 `a*(i+k)`，与 `a` 同号 ⇒ 部分和单调
+                // ⇒ 总和不装得下就必在某一轮陷阱。
+                c = rx_mul_chk(code, c, 0, acls, ctx, err);
+                if (*err) {
+                    return false;
+                }
             }
         } else if (cfk == 5) {
             // `s += cnt * v`：v 在帧槽里（循环不变量，只读一次）
@@ -18154,23 +18221,23 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             // 负偏移的 32 位补码（不能写 `0 - …`：usize 会溢出）
             put32le(code, c + 4, (4294967296 - 8 * (vslot + 1)) as u32);
             c += 8;
+            // **同一个口子**（附 649）：`v` 是运行期量，`cnt*v` 可以溢出 i64，而结尾的
+            // `jo` 只看 `s += cnt*v`。判据同源：每轮加的都是 `v`（同一个值）⇒ 部分和单调
+            // ⇒ 总和不装得下就必在某一轮陷阱。
+            c = rx_mul_chk(code, c, 0, acls, ctx, err);
+            if (*err) {
+                return false;
+            }
         } else if (cfk == 6) {
             // 变体 6（附 644）：**平方和**。
             // 入口状态与其它变体一致：`rax = nb`（上界）、`rcx = i`（入口值）、`rdx = cnt = nb - i`
             // （`cnt <= 0` 已经在上面 `jle` 跳走了）。出口必须留下：**`rax = S`、`rdx = cnt`**
             // —— 后面共用的 `add sreg, rax` / `jo` / 宽度检查 / `add ireg, rdx` 靠这两条。
             //
-            // **运行时守卫 `i < 0` ⇒ 回退到普通循环**（这是本变体唯一的额外分支）：
-            // 静态上只能证明"`i >= 0` 时 `cnt <= N`、所有中间量都在 i64 里"；`i < 0` 时
-            // `cnt = N - i` 没有上界，`cnt*(cnt-1)*(2cnt-1)`（= 6C）会比结果大 6 倍，
-            // 于是可能在**参考不溢出**的输入上假陷阱。这种输入不能算错、也不能假 panic，
-            // 只能整段让给普通循环。闭式块之后紧跟的那条循环本来就是兜底路径（以前是死代码）。
-            c = rx_cmp_reg_imm(code, c, 1, 0); // cmp rcx,0
-            cf_jback = c;
-            * (code + c) = 0x0f; // js rel32：i < 0 → 普通循环入口（cf_lstart，稍后回填）
-            * (code + (c + 1)) = 0x88;
-            put32le(code, c + 2, 0);
-            c += 6;
+            // **`i < 0` 的回退已经由共用前段的 `jl` 守卫做掉了**（附 649）：本变体的
+            // 中间量 `cnt*(cnt-1)*(2cnt-1) = 6C` 比结果大 6 倍，只有 `i >= 0`（⇒ `cnt <= N`）
+            // 时才有 `6C <= 6.75e18` 这个静态界；所以那条守卫对变体 6 也是必需的，
+            // 现在统一在闭式块入口处发（不再在本块里重复一条 `js`）。
             // 暂存只用 r8–r11 + rax/rcx/rdx（都是 caller-saved；这块直落代码里没人依赖它们，
             // 而提升变量住在 rbx/r12–r15，不冲突）。
             // ① `A + B = cnt*i² + i*cnt*(cnt-1)`，用 `t1 = i*cnt` 串起来
@@ -18267,9 +18334,6 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             * (code + (c + 3)) = kvc as u8;
             c += 4;
         }
-        // 宽度类别取**累加器自己的**（`RX_VW`）；`RX_CUW` 只是无符号性，不是宽度类别
-        // —— 第 288 轮第一次修就用错了它，宽度检查因此形同虚设。
-        let acls = rx_rd(st, RX_VW + rx_rd(st, RX_ST));
         if (cfk == 7) {
             // 变体 7 是**赋值**不是累加：`mov sreg,rax`，**不能**发 `add` + `jo`
             // （`mov` 不设标志，`jo` 会读上一条指令的残留标志 ⇒ 假陷阱）。
@@ -18392,10 +18456,13 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         // `jle` 的位置必须**实际记下来**，不能用固定偏移反推 —— `rx_ovf_j` 的陷阱序列是
         // 变长的（第 281 轮就栽在这里：少算 6 字节，跳到指令中间 ⇒ 段错误）。
         put32le(code, cf_jskip + 2, ((c as i64) - ((cf_jskip + 6) as i64)) as u32);
-        if (cf_jback != usize_max()) {
-            // 变体 6 的**回退**跳转（见发射段）：指向闭式块之后那条普通循环的入口
-            // （cf_lstart，也就是上面记录的那个 `cmp` 的第一条字节）。
-            put32le(code, cf_jback + 2, ((cf_lstart as i64) - ((cf_jback + 6) as i64)) as u32);
+        // 两条**回退**跳转都指向闭式块之后那条普通循环的入口（cf_lstart = 那个 `cmp`
+        // 的第一条字节）：整段让给普通循环永远是**正确**的兜底（与参考同解）。
+        if (cf_jlow != usize_max()) {
+            put32le(code, cf_jlow + 2, ((cf_lstart as i64) - ((cf_jlow + 6) as i64)) as u32);
+        }
+        if (cf_jov != usize_max()) {
+            put32le(code, cf_jov + 2, ((cf_lstart as i64) - ((cf_jov + 6) as i64)) as u32);
         }
     }
     put32le(code, jout + 2, ((c as i64) - ((jout + 6) as i64)) as u32); // 出口回填

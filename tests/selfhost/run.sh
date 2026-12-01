@@ -12568,6 +12568,154 @@ fi
 
 
 # ---------------------------------------------------------------------------
+# 99g) **闭式的 `cnt = nb - i` 与中间量**（附 649）：入口计数器值为负时 `cnt = nb - i`
+#      会变大、甚至**自身溢出**（`i64::MIN` 时 `sub` 溢出 ⇒ OF=1/SF=1，旧的 `jle` 判据
+#      **不跳** ⇒ 带着垃圾 cnt 进闭式块：i64 静默错值 `4611686018427387914`、i32 假陷阱）。
+#      `i` 很负（`-5000` 就够）时 `cnt` 远大于 `nb`，各变体的中间量也会溢出。
+#      修法（见 std/selfexpr.z 闭式块的注释）：入口发 `jl`（`i < 0` ⇒ **整段回退普通循环**）
+#      + `jo`（`nb - i` 自身溢出 ⇒ 回退），变体 3/5 另加"乘法中间量"陷阱站点。
+#      本节钉住：**该陷阱的必须陷阱**、**该算对的必须算对**（后者也由
+#      `opt_closedform_cnt.z` 的 13 个钉值覆盖）。
+cntsrc="$ROOT/tests/selfhost/progs/opt_closedform_cnt.z"
+"$Z" build "$cntsrc" -o "$TMP/cnt.ref" >/dev/null 2>&1
+"$Z" build --cc=self "$cntsrc" -o "$TMP/cnt.self" >/dev/null 2>&1
+if [ -x "$TMP/cnt.ref" ] && [ -x "$TMP/cnt.self" ]; then
+    chmod +x "$TMP/cnt.ref" "$TMP/cnt.self" 2>/dev/null
+    "$TMP/cnt.ref" > "$TMP/cnt.refout" 2>&1
+    "$TMP/cnt.self" > "$TMP/cnt.selfout" 2>&1
+    cat > "$TMP/cnt.want" <<'ZW'
+-12502490
+5
+3015
+-10080
+385
+85
+0
+4950
+300
+9900
+700
+328350
+-12502490
+ZW
+    if diff -q "$TMP/cnt.refout" "$TMP/cnt.selfout" >/dev/null && diff -q "$TMP/cnt.refout" "$TMP/cnt.want" >/dev/null; then
+        ok "closed-form negative counter: 13 pinned values (v1/v2/v3/v5/v6/v7 with a negative entry, plus the positive-entry controls and an i32 case) match the reference byte for byte"
+    else
+        bad "closed-form negative counter: output differs from the reference or from the pinned values"
+    fi
+else
+    bad "closed-form negative counter: build failed in one of the two channels"
+fi
+
+# `cnt = nb - i` 自身溢出 / 入口值为负 ⇒ 闭式块整段回退普通循环，两通道结果必须一致。
+# 注意**只挑两侧都能快速结束的形态**：`s += 常数`（变体 2/5）配 `i64::MIN` 时，参考侧靠
+# clang 的归纳变量/常量折叠**瞬间**陷阱，而我们的回退是普通循环 ⇒ 要跑 3e18 轮（语义正确、
+# 实际不可观测）。这类输入留给文档说明，不做门禁断言。
+cat > "$TMP/px_cnt_v1.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var s: i64 = 0;
+    var i: i64 = 0 - 9223372036854775807 - 1;
+    while (i < 5) { s = s + i; i += 1; }
+    io.print_int(s); io.newline();
+    return 0;
+}
+ZE
+pq cnt_v1 134 "integer overflow"
+cat > "$TMP/px_cnt_v3.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var s: i64 = 0;
+    var i: i64 = -9223372036854775807;
+    while (i < 5) { s = s + 2 * i; i += 1; }
+    io.print_int(s); io.newline();
+    return 0;
+}
+ZE
+pq cnt_v3 134 "integer overflow"
+cat > "$TMP/px_cnt_v6.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var s: i64 = 0;
+    var i: i64 = 0 - 9223372036854775807 - 1;
+    while (i < 5) { s = s + i * i; i += 1; }
+    io.print_int(s); io.newline();
+    return 0;
+}
+ZE
+pq cnt_v6 134 "integer overflow"
+# 变体 7（倍增）不受 `cnt` 大小影响：`p != 0` 必陷阱（回退后普通循环 63 轮内就溢出）。
+cat > "$TMP/px_cnt_v7.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var p: i64 = 1;
+    var i: i64 = 0 - 9223372036854775807 - 1;
+    while (i < 5) { p = p * 2; i += 1; }
+    io.print_int(p); io.newline();
+    return 0;
+}
+ZE
+pq cnt_v7 134 "integer overflow"
+# i32：`i32::MIN` 入口必须陷阱；`-5000` 入口（曾经是**假陷阱**：i64 里算出的值被宽度检查误判）
+# 必须算对。
+cat > "$TMP/px_cnt_i32min.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var s: i32 = 0;
+    var i: i32 = 0 - 2147483647 - 1;
+    while (i < 5) { s = s + i; i += 1; }
+    io.print_int(s as i64); io.newline();
+    return 0;
+}
+ZE
+pq cnt_i32min 134 "integer overflow"
+cat > "$TMP/px_cnt_i32ok.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var s: i32 = 0;
+    var i: i32 = -5000;
+    while (i < 5) { s = s + i; i += 1; }
+    io.print_int(s as i64); io.newline();
+    return 0;
+}
+ZE
+pq cnt_i32ok 0 "^-12502490$"
+# 变体 3/5 的**乘法中间量**（`a*sum` / `cnt*v`）溢出也必须陷阱（附 649 的另一半：
+# 这两处以前没有检查，溢出后绕回、结尾的 `jo` 又只看 `s += sum` ⇒ 静默错值）。
+cat > "$TMP/px_cnt_mul3.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var s: i32 = 0;
+    var i: i32 = 0;
+    while (i < 400000000) { s = s + 127 * i; i += 1; }
+    io.print_int(s as i64); io.newline();
+    return 0;
+}
+ZE
+pq cnt_mul3 134 "integer overflow"
+cat > "$TMP/px_cnt_mul5.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var v: i64 = 10000000000000;
+    var s: i64 = 0;
+    var i: i64 = 0;
+    while (i < 1000000) { s = s + v; i += 1; }
+    io.print_int(s); io.newline();
+    return 0;
+}
+ZE
+pq cnt_mul5 134 "integer overflow"
+
+
+# ---------------------------------------------------------------------------
 # 99c) **`@print_f` 的诚实性与定点小数段**（M3-288 第 3xx 轮）：`io.print_float`
 #      现在打 `%g` 在 |v| ∈ [0, 1e6) 上的**定点段**（整数 + 小数），与参考通道逐字节一致；
 #      **只有**指数形式（|v| >= 1e6、|v| < 1e-4）与 NaN/±inf 才 `ud2`（SIGILL / rc=132），

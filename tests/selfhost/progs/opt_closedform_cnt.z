@@ -1,0 +1,130 @@
+// 闭式的**入口计数器值 = 负数**（`cnt = nb - i` 会变大）的用例（附 649）。
+//
+// 背景：闭式块的安全前提是"`i >= 0` ⇒ `cnt = nb - i ∈ [1, nb]`"。计数器从负数起时
+// `cnt` 会远大于 `nb`（甚至让 `nb - i` 自身溢出）⇒ 各变体的中间量（`cnt*(2i+cnt-1)`、
+// `cnt*k`、`cnt*v`）会溢出中间量、而结尾的 `jo` 只看 `s += sum` ⇒ **静默错值**。
+// 所以现在统一在闭式块入口发一条 `jl`（`i < 0` ⇒ **整段回退普通循环**）+ 一条 `jo`
+// （`nb - i` 自身溢出 ⇒ 回退）。回退路径就是普通循环，结果与参考逐字节一致。
+//
+// 本用例里的**每个**循环都是"负入口 + 结果装得下"，因此两个通道必须给出同一个数：
+//   * v1 `s += i`       i=-5000 → -12502490
+//   * v2 `s += 3`       i=-1000 → 3015
+//   * v3 `s += 2*i`     i=-100  → -10080
+//   * v5 `s += k(k=7)`  i=-50   → 385
+//   * v6 `s += i*i`     i=-5    → 85
+//   * v7 `p *= 2`(p=0)  i=-1000 → 0
+//   * 反例（正入口，仍然走闭式）i=0 时的几条，值一并钉住
+// **真溢出的负入口**（`i64::MIN` 之类）不放在这里（会终止进程），由 run.sh 第 99g 节断言。
+module main;
+import std.io;
+fn main() -> i32 {
+    // v1：等差求和，入口 -5000（cnt = 5005）
+    var s1: i64 = 0;
+    var i1: i64 = -5000;
+    while (i1 < 5) {
+        s1 = s1 + i1;
+        i1 += 1;
+    }
+    io.print_int(s1);
+    io.newline();
+    io.print_int(i1);
+    io.newline();
+    // v2：常量累加，入口 -1000（cnt = 1005）
+    var s2: i64 = 0;
+    var i2: i64 = -1000;
+    while (i2 < 5) {
+        s2 = s2 + 3;
+        i2 += 1;
+    }
+    io.print_int(s2);
+    io.newline();
+    // v3：加权求和，入口 -100（cnt = 105）
+    var s3: i64 = 0;
+    var i3: i64 = -100;
+    while (i3 < 5) {
+        s3 = s3 + 2 * i3;
+        i3 += 1;
+    }
+    io.print_int(s3);
+    io.newline();
+    // v5：循环不变量累加，入口 -50（cnt = 55）
+    var s5: i64 = 0;
+    var k5: i64 = 7;
+    var i5: i64 = -50;
+    while (i5 < 5) {
+        s5 = s5 + k5;
+        i5 += 1;
+    }
+    io.print_int(s5);
+    io.newline();
+    // v6：平方和，入口 -5（cnt = 10）
+    var s6: i64 = 0;
+    var i6: i64 = -5;
+    while (i6 < 5) {
+        s6 = s6 + i6 * i6;
+        i6 += 1;
+    }
+    io.print_int(s6);
+    io.newline();
+    // v7：倍增，p 恒 0 ⇒ 任意 cnt 都不溢出（入口 -1000，cnt = 1005）
+    var p7: i64 = 0;
+    var i7: i64 = -1000;
+    while (i7 < 5) {
+        p7 = p7 * 2;
+        i7 += 1;
+    }
+    io.print_int(p7);
+    io.newline();
+    // 正入口（仍然走闭式）：v1/v2/v3/v5/v6 各一条，值钉住（防止"守卫收得太紧 ⇒ 只回退"）
+    var t1: i64 = 0;
+    var j1: i64 = 0;
+    while (j1 < 100) {
+        t1 = t1 + j1;
+        j1 += 1;
+    }
+    io.print_int(t1);
+    io.newline();
+    var t2: i64 = 0;
+    var j2: i64 = 0;
+    while (j2 < 100) {
+        t2 = t2 + 3;
+        j2 += 1;
+    }
+    io.print_int(t2);
+    io.newline();
+    var t3: i64 = 0;
+    var j3: i64 = 0;
+    while (j3 < 100) {
+        t3 = t3 + 2 * j3;
+        j3 += 1;
+    }
+    io.print_int(t3);
+    io.newline();
+    var t5: i64 = 0;
+    var kk: i64 = 7;
+    var j5: i64 = 0;
+    while (j5 < 100) {
+        t5 = t5 + kk;
+        j5 += 1;
+    }
+    io.print_int(t5);
+    io.newline();
+    var t6: i64 = 0;
+    var j6: i64 = 0;
+    while (j6 < 100) {
+        t6 = t6 + j6 * j6;
+        j6 += 1;
+    }
+    io.print_int(t6);
+    io.newline();
+    // i32 负入口（曾经是**假陷阱**：i64 里算出来的值被宽度检查误判）
+    var w: i32 = 0;
+    var m: i32 = -5000;
+    while (m < 5) {
+        w = w + m;
+        m += 1;
+    }
+    io.print_int(w as i64);
+    io.newline();
+    return 0;
+}
