@@ -13742,3 +13742,39 @@ ok   str inside aggregates: all 4 shapes (struct field, non-first str field, Box
 `str` 字段的**收益是 1 个 refused**（`generic_enums`），而它已经吃掉三轮且仍需至少 1~2 轮。
 剩下的高 ROI 目标里，**模块合并**（`import std.collections` / `std.obs_rt`）可能一次解锁 **2 个**
 （`xmod_struct_lit` + `x509_parse`），且 `Box<i32>` 已经能在泛型阶段 2 下工作 ⇒ 先试那条。
+
+### 附 639 补充 3：**模块白名单不是瓶颈**（本轮实测，已回退）
+
+原先判断"`import std.collections` / `std.obs_rt` 被白名单挡住 ⇒ 放开可能解锁 2 个"。**实测否定**：
+
+1. 放开 `std.collections` 后，下一个阻塞是 `import std.mock`（测试专用模块）✓ 继续放开 ✓
+2. 放开**全部 `std.*`**（除 `std.fs` / `std.crypto`）后：
+   * `xmod_struct_lit` → `error[E0901]: 表达式起点的标识符 collections 既不是本函数的局部符号…`
+     —— **真正卡住的是"模块限定名"**（`collections.Box<i32>` 这种路径表达式），不是 import；
+   * `x509_parse` → `error[E0901]: import std.obs_rt —— std.obs_rt 的固定面…不够`
+     —— 是**模块自身能力**，也不是 import。
+
+⇒ **放开白名单零收益**，而且会把"这个模块整体还不支持"的**粗粒度好诊断**换成
+"某个表达式起点不认识"的**细粒度误导诊断** ✗ ⇒ **已回退**（`git checkout`，工作树干净）。
+
+**推论**：`xmod_struct_lit` 需要的是**模块限定名解析**（`mod.Name` / `mod.fn()`），
+`x509_parse` 需要 `std.obs_rt` 的完整固定面 —— 两条都比 import 白名单深，
+属于"另一轮"的活，不该再当成便宜目标。
+
+### 本轮（173）状态：干净、全绿、零改动
+
+`z check` rc=0、`zself` 重建 ok、工作树 **0** 个我方文件改动、
+门禁 **239/0**、三阶段 **rc=0/0 fixpoint**、差分 **153/0/18**、自举验证 **113/0/1**。
+
+### 连续四轮的诚实复盘（335–338）
+
+| 轮 | 结果 |
+|---|---|
+| 335 | 诊断 + 5 步计划（未落码）|
+| 336 | 我把 `str` 边界钉进门禁（**239**）|
+| 337 | 三条可复用结论 + 一条根因（未落码）|
+| 338 | 模块白名单假设**被实测否定**（已回退）|
+
+**没有一轮留下坏树、静默错值或误报** ✓ 但也没有推进 refused ✓。
+剩下的目标（`str` 字段 / 模块限定名 / 多类型参数 / class / trait object / 同步运行时）
+**每一个都需要完整的一轮以上**，且都有明确施工图或已定位的根因。
