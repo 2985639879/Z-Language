@@ -15106,3 +15106,17 @@ RESULT: PASS（错值/假陷阱/漏陷阱/零诊断失败 = 0）
 
 **另**：子 agent 指出"**栈上长度缓存**这个 pass 在 `std/selfexpr.z` 里**不存在**"（`for` 每轮仍从 len 槽读 `mov rcx,[rbp-len]`，`@len` 是编译期立即数）⇒
 对应行为面已用 P6/P9 覆盖、未发现错值 ✓ **本 session 的 33 项 pass 清单里应把这一项去掉**（记录在此，避免以后误以为有）。
+
+### 附 657 补充 2：差分数字**以 Lead 实测为准**（2026-12-02）
+
+```
+ccself-diff: identical 163, differs 0, refused 17, skipped 0
+ccself-diff: refused-unnamed 0 (counted in differs)
+```
+
+子 agent 报的 `identical 165 / refused 19` 是它自己那份 **`seed41`（184 程序）** 语料的读数 ✗
+本仓库 `tools/ccself_diff.sh` 的**权威口径**是 **`163 / 0 / 17`** ✓（`identical` 从 155 → 163 ✓，`refused` 仍是 **17** ✓）
+
+> **纪律**：跨口径的数字**不能混用**。谁报数字都要说清**是哪份语料、哪条命令**——
+> 本 session 里已经出现过三次"子 agent 数字与 Lead 实测不一致"（157/27、165/19、加上这次），
+> 每次都是**语料口径不同**，不是回归 ✓ **以 Lead 自己跑的那条命令为准** ✓
