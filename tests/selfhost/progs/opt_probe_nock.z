@@ -1,0 +1,65 @@
+// 计数器免检（`RX_NOCK`，M3-288 第 270 轮 / M3-289 附 657）的**正常面**。
+//
+// 免检的判据是"条件 `i < N` 成立 ⇒ `i+1 <= N`"。附 657 补上了缺的那一条：
+// **这条语句之前不能有别的语句写过 `i`**。这里钉的是补完之后"免检仍在生效、
+// 值仍与参考逐字节一致"——同一条循环的机器码在改动前后**逐字节相同**
+// （`cmp` 两份 `--cc=self` 产物），只有不成立的形状才多发检查。
+module main;
+import std.io;
+
+fn main() -> i32 {
+    // ① 3 条语句的循环（闭式不识别 ⇒ 走提升 + 免检）：2000 × 5
+    var s: i64 = 0;
+    var i: i64 = 0;
+    while (i < 2000) {
+        s = s + 5;
+        i += 1;
+        s = s + 0;
+    }
+    io.print_int(s);
+    io.newline();
+    // ② u32 计数器走到上界（`i+1 <= N` 精确落在 u32::MAX 上）
+    var t: u32 = 0;
+    var j: u32 = 4294967290;
+    while (j < 4294967295) {
+        t = t + 1;
+        j += 1;
+    }
+    io.print_int(t as i64);
+    io.newline();
+    io.print_int(j as i64);
+    io.newline();
+    // ③ i32 计数器走到上界
+    var w: i32 = 0;
+    var u: i32 = 2147483640;
+    while (u < 2147483647) {
+        w = w + 1;
+        u += 1;
+    }
+    io.print_int(w as i64);
+    io.newline();
+    io.print_int(u as i64);
+    io.newline();
+    // ④ 体内先写**别的**变量：免检仍然成立（第一条写 `i` 的语句之前 `i` 没被改过）
+    var acc: i64 = 0;
+    var k: i64 = 0;
+    while (k < 1000) {
+        acc = acc + 1;
+        k += 1;
+    }
+    io.print_int(acc);
+    io.newline();
+    // ⑤ 体内**先写计数器再自增**：免检必须关闭（否则 u32 会越界），值仍要对
+    var cnt: u32 = 0;
+    var m: u32 = 0;
+    while (m < 100) {
+        m = m + 1;
+        m += 1;
+        cnt = cnt + 1;
+    }
+    io.print_int(cnt as i64);
+    io.newline();
+    io.print_int(m as i64);
+    io.newline();
+    return 0;
+}

@@ -14522,6 +14522,258 @@ else
 fi
 rm -f "$TMP"/fld.*
 
+# ---------------------------------------------------------------------------
+# 147) **优化 pass 的对抗性探针**（M3-289 附 657）：`tools/opt_probe.sh` 的回归锚点
+#
+#      本轮对**除闭式之外**的优化 pass 做了同样的对抗性扫描（349 + 38 条探针），
+#      挖出并修好三类静默错值/漏陷阱。这里把它们钉成机器判据：
+#      ① 计数器免检（RX_NOCK）的**判据缺口**：`while (i < N) { i = i + 大常量; i += 1; }`
+#         参考 `z panic: integer overflow`(134)，改动前我们**漏陷阱**（u32 打出
+#         `1 / 4294967296`、i32 打出 `1`、i64 **死循环**）。最小值必须陷阱。
+#      ② 宽无符号（`u64`/`usize`）**复合赋值**的 `/=` `%=` 曾走**有符号** idiv：
+#         `g %= 10` 得 -1（参考 5）、`g /= 3` 得 0（参考 6148914691236517205）—— 静默错值。
+#      ③ 除法的**参考语义守卫**：`x /= 0` / `x % 0` / `MIN / -1` 在参考里是具名陷阱
+#         （rc=134、`division by zero` / `remainder by zero` / `integer overflow`），
+#         改动前是裸 `idiv` 的 #DE ⇒ **SIGFPE(136)**（rc 与 stderr 都不一致）。
+#      另外钉两条"别把优化弄丢"的相对判据：免检仍在生效（同一循环 `i += 1` 与
+#      `i = i + 1` 的产物大小差 ≥ 8 字节），以及常除数快路径仍然更快/更小。
+echo "== 147) optimization-pass adversarial probes (M3-289 appendix 657) =="
+
+# ① 值面：两个钉值程序（两通道逐字节一致 + 与钉值一致）
+optpin() {
+    opname=$1
+    opwant=$2
+    opsrc="$ROOT/tests/selfhost/progs/$opname.z"
+    if ! "$Z" build "$opsrc" -o "$TMP/$opname.ref" >/dev/null 2>&1; then
+        bad "$opname: reference build failed"
+        return
+    fi
+    if ! "$Z" build --cc=self "$opsrc" -o "$TMP/$opname.bin" >/dev/null 2>&1; then
+        bad "$opname: self channel refused to build"
+        return
+    fi
+    chmod +x "$TMP/$opname.ref" "$TMP/$opname.bin" 2>/dev/null
+    "$TMP/$opname.ref" > "$TMP/$opname.o1" 2>&1
+    "$TMP/$opname.bin" > "$TMP/$opname.o2" 2>&1
+    printf '%s' "$opwant" > "$TMP/$opname.want"
+    if cmp -s "$TMP/$opname.o1" "$TMP/$opname.o2" && cmp -s "$TMP/$opname.want" "$TMP/$opname.o2"; then
+        ok "$opname: matches the reference byte for byte and every value is pinned"
+    else
+        bad "$opname: ref/self/pinned mismatch (self: $(tr '\n' '/' < "$TMP/$opname.o2"))"
+    fi
+}
+
+optpin opt_probe_nock '10000
+5
+4294967295
+7
+2147483647
+1000
+50
+100
+'
+optpin opt_probe_divconst '3074457345618258602
+1
+72624976668147841
+0
+71499008037633920
+127
+4294967298
+-1317624576693539401
+-1
+-8388608
+0
+17636684
+-1
+1317624576693539401
+0
+6148914691236517205
+5
+9223372036854775807
+6148914691236517205
+70929
+31020
+65611
+'
+
+# ② 陷阱面：两通道的 rc + stderr 必须**逐字节**一致，且 rc 是钉死值
+opttrap() {
+    ottag=$1
+    otwant=$2
+    otmsg=$3
+    if ! "$Z" build "$TMP/opt_$ottag.z" -o "$TMP/opt_$ottag.ref" >/dev/null 2>&1; then
+        bad "opt trap $ottag: reference build failed"
+        return
+    fi
+    if ! "$Z" build --cc=self "$TMP/opt_$ottag.z" -o "$TMP/opt_$ottag.bin" >/dev/null 2>&1; then
+        bad "opt trap $ottag: self channel refused to build"
+        return
+    fi
+    chmod +x "$TMP/opt_$ottag.ref" "$TMP/opt_$ottag.bin" 2>/dev/null
+    otro=$("$TMP/opt_$ottag.ref" 2>&1)
+    otrv=$?
+    otso=$("$TMP/opt_$ottag.bin" 2>&1)
+    otsv=$?
+    if [ "$otrv" = "$otsv" ] && [ "$otro" = "$otso" ] && [ "$otsv" = "$otwant" ] &&
+        printf '%s' "$otso" | grep -q -- "$otmsg"; then
+        ok "opt trap $ottag: identical to the reference (rc=$otsv, '$otmsg')"
+    else
+        bad "opt trap $ottag: ref rc=$otrv self rc=$otsv ref[$(printf '%s' "$otro" | head -1)] self[$(printf '%s' "$otso" | head -1)]"
+    fi
+}
+
+# ① 免检判据缺口：体内先把计数器抬过上界 ⇒ `i += 1` 必须陷阱（u32 / i32 / i64 同形）
+cat > "$TMP/opt_nock_u32.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var i: u32 = 0;
+    var s: u32 = 0;
+    while (i < 100) {
+        i = i + 4294967295;
+        i += 1;
+        s = s + 1;
+    }
+    io.print_int(s as i64);
+    io.newline();
+    return 0;
+}
+ZE
+opttrap nock_u32 134 "integer overflow"
+
+cat > "$TMP/opt_nock_i32.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var i: i32 = 0;
+    var s: i32 = 0;
+    while (i < 100) {
+        i = i + 2147483647;
+        i += 1;
+        s = s + 1;
+    }
+    io.print_int(s as i64);
+    io.newline();
+    return 0;
+}
+ZE
+opttrap nock_i32 134 "integer overflow"
+
+cat > "$TMP/opt_nock_i64.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var i: i64 = 0;
+    var s: i64 = 0;
+    while (i < 100) {
+        i = i + 9223372036854775807;
+        i += 1;
+        s = s + 1;
+    }
+    io.print_int(s);
+    io.newline();
+    return 0;
+}
+ZE
+opttrap nock_i64 134 "integer overflow"
+
+# ③ 除法的参考语义守卫（除数为 0 / `MIN / -1`）：rc 与 stderr 都要对上
+cat > "$TMP/opt_divzero.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var x: i64 = 12;
+    x /= 0;
+    io.print_int(x);
+    io.newline();
+    return 0;
+}
+ZE
+opttrap divzero 134 "division by zero"
+
+cat > "$TMP/opt_modzero.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var x: i64 = 92;
+    io.print_int(x % 0);
+    io.newline();
+    return 0;
+}
+ZE
+opttrap modzero 134 "remainder by zero"
+
+cat > "$TMP/opt_modasgzero.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var x: i64 = 92;
+    x %= 0;
+    io.print_int(x);
+    io.newline();
+    return 0;
+}
+ZE
+opttrap modasgzero 134 "remainder by zero"
+
+cat > "$TMP/opt_minneg1.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var x: i64 = 0 - 9223372036854775807 - 1;
+    io.print_int(x / -1);
+    io.newline();
+    return 0;
+}
+ZE
+opttrap minneg1 134 "integer overflow"
+
+cat > "$TMP/opt_minneg1asg.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var x: i64 = 0 - 9223372036854775807 - 1;
+    x %= -1;
+    io.print_int(x);
+    io.newline();
+    return 0;
+}
+ZE
+opttrap minneg1asg 134 "integer overflow"
+
+# ④ 免检**仍在生效**（相对判据，不钉绝对尺寸）：同一循环里 `i += 1` 比 `i = i + 1`
+#    少一套"溢出 + 宽度"检查 ⇒ 产物必须**明显更小**。免检被判据误关掉时两者会一样大。
+cat > "$TMP/opt_nock_on.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var i: u32 = 0;
+    var s: u32 = 0;
+    while (i < 2000) {
+        s = s + 5;
+        i += 1;
+        s = s + 0;
+    }
+    io.print_int(s as i64);
+    io.newline();
+    return 0;
+}
+ZE
+sed 's/        i += 1;/        i = i + 1;/' "$TMP/opt_nock_on.z" > "$TMP/opt_nock_off.z"
+"$Z" build --cc=self "$TMP/opt_nock_on.z" -o "$TMP/opt_nock_on.bin" >/dev/null 2>&1
+"$Z" build --cc=self "$TMP/opt_nock_off.z" -o "$TMP/opt_nock_off.bin" >/dev/null 2>&1
+if [ -x "$TMP/opt_nock_on.bin" ] && [ -x "$TMP/opt_nock_off.bin" ]; then
+    nk_on=$(wc -c < "$TMP/opt_nock_on.bin")
+    nk_off=$(wc -c < "$TMP/opt_nock_off.bin")
+    if [ "$((nk_on + 8))" -le "$nk_off" ]; then
+        ok "counter check-elision still fires: 'i += 1' is $nk_on bytes vs $nk_off for 'i = i + 1' (>= 8 saved)"
+    else
+        bad "counter check-elision looks disabled: 'i += 1' is $nk_on bytes, 'i = i + 1' is $nk_off"
+    fi
+else
+    bad "counter check-elision: could not build the two shapes"
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo

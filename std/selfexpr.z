@@ -17851,6 +17851,21 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             st, RX_K + cl) == RXK_VAR and rx_rd(st, RX_A + cl) == sym and rx_rd(st, RX_K + cr) ==
             RXK_LIT and rx_rd(st, RX_COP) == 0) {
             nock = 1;
+            // ⑥ **这条语句之前不能有别的语句写过同一个变量**（M3-289 附 657）。
+            // 上面那套推理只保证"进循环体时 `i < N`"，**不保证执行到这一条时**还成立：
+            // 体内前面的语句可以把 `i` 抬到 N 以上，于是 `i + 1` 越出声明宽度。
+            // 改动前实测（漏陷阱，rc=0 而参考 134）：
+            //   `var i: u32 = 0; while (i < 100) { i = i + 4294967295; i += 1; s = s + 1; }`
+            //   参考 `z panic: integer overflow`，我们打出 `1 / 4294967296`；
+            //   i32 同形（`i = i + 2147483647`）打出 `1`；i64 同形则是**死循环**。
+            // 第一条写 `i` 的语句之前 `i` 仍等于条件检查时的值 ⇒ 免检成立。
+            var pe: usize = 0;
+            while (pe < nst) {
+                if (rx_rd(st, RX_VM + rx_rd(st, RX_ST + pe)) == sym) {
+                    nock = 0;
+                }
+                pe += 1;
+            }
         }
         rx_wr(st, RX_NOCK + nst, nock);
         rx_wr(st, RX_G + nst, guard);
@@ -25236,6 +25251,24 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     if (*err) {
                         return c;
                     }
+                } else if (cop == 47 or cop == 37) {
+                    // **复合赋值的除法**（附 657）：约定此刻 rcx = 旧值（被除数）、rax = 右值（除数）。
+                    // ① 除数 0 / `MIN / -1` 要像参考一样**具名陷阱**（裸 idiv 是 SIGFPE 136）；
+                    // ② 宽无符号（u64/usize）目标必须走**无符号** `div` —— 原来一律 `cqo; idiv`，
+                    //    `var g: u64 = 2^64-1; g %= 10;` 得到 -1（参考 5），`g /= 3` 得到 0。
+                    c = cg_div_zero_guard(code, c, cop == 37, true, ctx, err); // 除数在 rax
+                    if (*err) {
+                        return c;
+                    }
+                    if (tuns) {
+                        c = fe_emit_udiv(code, c, cop == 37);
+                    } else {
+                        c = cg_div_ovf_guard(code, c, true, false, ctx, err); // 除数 rax、被除数 rcx
+                        if (*err) {
+                            return c;
+                        }
+                        c = fe_emit_binop(code, c, cop);
+                    }
                 } else {
                     c = fe_emit_binop(code, c, cop);
                 }
@@ -27347,6 +27380,114 @@ fn cg_div_const(code: *mut u8, c0: usize, d: usize, is_mod: bool, uns: bool, err
     return c;
 }
 
+/// **除零守卫**（M3-289 附 657）：参考实现的 `/` `%` 是 checked 算术
+/// （`runtime/zrt.h` 的 `zrt_div_*` / `zrt_rem_*`）—— 除数为 0 时 stderr 一行 + 退出码
+/// **134**；裸 `div`/`idiv` 会触发 #DE ⇒ **SIGFPE(136)**，退出码与 stderr 都与参考不同。
+/// `%` 的消息与 `/` **不一样**（`remainder by zero` / `division by zero`），按 `is_mod` 选。
+///
+/// `dv_is_rax`：除数在 rax（复合赋值路径里"旧值在 rcx、右值在 rax"）还是 rcx
+/// （表达式路径 `xchg rax,rcx` 之后）。陷阱体固定 38 字节（`cg_panic_seq`），
+/// 所以跳过用的 `jnz rel8 = 38` 是常量。
+fn cg_div_zero_guard(code: *mut u8, c0: usize, is_mod: bool, dv_is_rax: bool, ctx: *mut usize,
+    err: *mut bool) -> usize {
+    var c = c0;
+    var dvtest: u8 = 0xc9; // test rcx,rcx
+    if (dv_is_rax) {
+        dvtest = 0xc0; // test rax,rax
+    }
+    * (code + c) = 0x48;
+    * (code + (c + 1)) = 0x85;
+    * (code + (c + 2)) = dvtest;
+    c += 3;
+    * (code + c) = 0x75; // jnz +38（跳过下面 38 字节的陷阱序列）
+    * (code + (c + 1)) = 38;
+    c += 2;
+    if (is_mod) {
+        let dmr = fe_data_text((*(ctx + FE_CTX_DATA_PTR)) as *mut u8, ctx,
+            "z panic: remainder by zero\n", err);
+        if (*err) {
+            return c;
+        }
+        return cg_panic_seq(code, c, ctx, dmr, 27, err);
+    }
+    let dmd = fe_data_text((*(ctx + FE_CTX_DATA_PTR)) as *mut u8, ctx,
+        "z panic: division by zero\n", err);
+    if (*err) {
+        return c;
+    }
+    return cg_panic_seq(code, c, ctx, dmd, 26, err);
+}
+
+/// **`MIN / -1` 守卫**（M3-289 附 657）：参考实现的 `zrt_div_i64` / `zrt_rem_i64` 对
+/// `a == MIN && b == -1` 报 `z panic: integer overflow`（rc=134）；裸 `idiv` 在这一格
+/// 同样是 #DE ⇒ SIGFPE(136)。`rdx` 只当 MIN 的载体 —— 调用点紧跟着就是 `cqo`
+/// （本来就要重写 rdx），所以不需要保存/恢复。
+///
+/// 只对**有符号**除法有意义：无符号 `div` 在 `b = 2^64-1`、`a = 2^63` 上是合法的大商。
+fn cg_div_ovf_guard(code: *mut u8, c0: usize, dv_is_rax: bool, av_is_rax: bool, ctx: *mut usize,
+    err: *mut bool) -> usize {
+    var c = c0;
+    var dvcmp: u8 = 0xf9; // cmp rcx,imm8
+    if (dv_is_rax) {
+        dvcmp = 0xf8; // cmp rax,imm8
+    }
+    var avcmp: u8 = 0xd1; // cmp rcx,rdx
+    if (av_is_rax) {
+        avcmp = 0xd0; // cmp rax,rdx
+    }
+    * (code + c) = 0x48;
+    * (code + (c + 1)) = 0x83;
+    * (code + (c + 2)) = dvcmp;
+    * (code + (c + 3)) = 0xff; // cmp dv,-1
+    c += 4;
+    * (code + c) = 0x75; // jne +53（跳过 mov+cmp+jne+陷阱 = 10+3+2+38）
+    * (code + (c + 1)) = 53;
+    c += 2;
+    * (code + c) = 0x48; // mov rdx,0x8000000000000000（= i64 MIN）
+    * (code + (c + 1)) = 0xba;
+    put32le(code, c + 2, 0);
+    put32le(code, c + 6, 2147483648);
+    c += 10;
+    * (code + c) = 0x48; // cmp av,rdx
+    * (code + (c + 1)) = 0x39;
+    * (code + (c + 2)) = avcmp;
+    c += 3;
+    * (code + c) = 0x75; // jne +38
+    * (code + (c + 1)) = 38;
+    c += 2;
+    let dso = fe_data_text((*(ctx + FE_CTX_DATA_PTR)) as *mut u8, ctx,
+        "z panic: integer overflow\n", err);
+    if (*err) {
+        return c;
+    }
+    return cg_panic_seq(code, c, ctx, dso, 26, err);
+}
+
+/// 复合赋值的**无符号** `/` `%=`（`u64`/`usize` 目标，M3-289 附 657）。
+///
+/// 原来这里直接落到 `fe_emit_binop` 的**有符号** `cqo; idiv`，于是
+/// `var g: u64 = 18446744073709551615; g %= 10;` 得到 **-1**（参考 5）、
+/// `g /= 3` 得到 **0**（参考 6148914691236517205）—— 静默错值。
+/// 表达式路径（`fe_mul` 的 `lwide or rwide`）早就修好了，复合赋值这条路漏了。
+/// 寄存器约定与 `fe_emit_binop` 一致：rcx = 左（被除数）、rax = 右（除数）。
+fn fe_emit_udiv(code: *mut u8, c0: usize, is_mod: bool) -> usize {
+    var c = c0;
+    * (code + c) = 0x48; // xchg rax,rcx → rax = 左、rcx = 右
+    * (code + (c + 1)) = 0x91;
+    c += 2;
+    * (code + c) = 0x31; // xor edx,edx（无符号除法的"高半"= 0）
+    * (code + (c + 1)) = 0xd2;
+    c += 2;
+    c = cg_b3(code, c, 0x48, 0xf7, 0xf1); // div rcx
+    if (is_mod) {
+        *(code + c) = 0x48; // mov rax,rdx（余数）
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xd0;
+        c += 3;
+    }
+    return c;
+}
+
 fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
@@ -27488,22 +27629,10 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             * (code + left) = 0x48; // xchg rax, rcx → rax=左, rcx=右
             * (code + (left + 1)) = 0x91;
             left += 2;
-            // **除零守卫**：参考实现的 `/` `%` 在除数为 0 时 `zrt_panic_arithmetic("division by zero")`
-            // → stderr 一行 + 退出码 134；而裸 `div`/`idiv` 会触发 #DE → SIGFPE(136)，
-            // 那与参考不一致（差分测试的生成程序里 `x % 0` 形状就撞到过）。这里显式陷阱。
-            * (code + left) = 0x48; // test rcx,rcx
-            * (code + (left + 1)) = 0x85;
-            * (code + (left + 2)) = 0xc9;
-            left += 3;
-            * (code + left) = 0x75; // jnz +38（跳过下面 38 字节的陷阱序列）
-            * (code + (left + 1)) = 0x26;
-            left += 2;
-            let dmsg = fe_data_text((*(ctx + FE_CTX_DATA_PTR)) as *mut u8, ctx,
-                "z panic: division by zero\n", err);
-            if (*err) {
-                return left;
-            }
-            left = cg_panic_seq(code, left, ctx, dmsg, 26, err);
+            // **除零 + `MIN / -1` 守卫**（附 657，两者都是参考实现的 checked 算术；
+            // 裸 div/idiv 在这两格上是 #DE ⇒ SIGFPE(136)，退出码与 stderr 都不一致）。
+            // 顺序与参考一致：先查除数 0，再查 `MIN / -1`。
+            left = cg_div_zero_guard(code, left, is_mod, false, ctx, err); // 除数在 rcx
             if (*err) {
                 return left;
             }
@@ -27513,7 +27642,11 @@ fn fe_mul(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 left += 2;
                 left = cg_b3(code, left, 0x48, 0xf7, 0xf1); // div rcx
             } else {
-                *(code + left) = 0x48; // cqo
+                left = cg_div_ovf_guard(code, left, false, true, ctx, err); // 除数 rcx、被除数 rax
+                if (*err) {
+                    return left;
+                }
+                * (code + left) = 0x48; // cqo
                 * (code + (left + 1)) = 0x99;
                 left += 2;
                 left = cg_b3(code, left, 0x48, 0xf7, 0xf9); // idiv rcx

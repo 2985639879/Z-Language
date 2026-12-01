@@ -1,0 +1,92 @@
+// 常量除数强度削减 + 有符号/无符号除法的**值面**（M3-289 附 657）。
+//
+// 钉四类：① `2^k` / `2^k±1` / `2^31-1` 的魔数与 `and`/`shr` 快路径（被除数取 MIN）；
+// ② 除数为负数（`-7`）与变量（走通用 idiv）；
+// ③ **宽无符号复合赋值**（`u64`/`usize` 的 `/= %=` 曾经走有符号 idiv：`g %= 10` 得 -1）；
+// ④ 提升循环里的常量除数（`s = s + i / 7`、`i % 127`、`usize % 64`）。
+module main;
+import std.io;
+
+fn main() -> i32 {
+    // ① 边界除数 × 边界被除数
+    var a: i64 = 9223372036854775807;
+    io.print_int(a / 3);
+    io.newline();
+    io.print_int(a % 3);
+    io.newline();
+    io.print_int(a / 127);
+    io.newline();
+    io.print_int(a % 127);
+    io.newline();
+    io.print_int(a / 129);
+    io.newline();
+    io.print_int(a % 129);
+    io.newline();
+    io.print_int(a / 2147483647);
+    io.newline();
+    var b: i64 = 0 - 9223372036854775807 - 1;
+    io.print_int(b / 7);
+    io.newline();
+    io.print_int(b % 7);
+    io.newline();
+    io.print_int(b / 1099511627776);
+    io.newline();
+    io.print_int(b % 1099511627776);
+    io.newline();
+    // ② 负数除数 / 变量除数
+    var c: i64 = 0 - 123456789;
+    io.print_int(c / -7);
+    io.newline();
+    io.print_int(c % -7);
+    io.newline();
+    var d: i64 = 7;
+    io.print_int(a / d);
+    io.newline();
+    io.print_int(a % d);
+    io.newline();
+    // ③ 宽无符号的复合赋值（改动前：`/= 3` 得 0、`%= 10` 得 -1）
+    var e: u64 = 18446744073709551615;
+    e /= 3;
+    io.print_int(e as i64);
+    io.newline();
+    var f: u64 = 18446744073709551615;
+    f %= 10;
+    io.print_int(f as i64);
+    io.newline();
+    var g: usize = 18446744073709551615;
+    g /= 2;
+    io.print_int(g as i64);
+    io.newline();
+    var h: u64 = 18446744073709551615;
+    var dd: u64 = 3;
+    h /= dd;
+    io.print_int(h as i64);
+    io.newline();
+    // ④ 提升循环里的常量除数（含无符号 2 的幂快路径）
+    var s1: i64 = 0;
+    var i1: i64 = 0;
+    while (i1 < 1000) {
+        s1 = s1 + i1 / 7;
+        i1 += 1;
+    }
+    io.print_int(s1);
+    io.newline();
+    var s2: usize = 0;
+    var i2: usize = 0;
+    while (i2 < 1000) {
+        s2 = s2 + i2 % 64;
+        i2 += 1;
+    }
+    io.print_int(s2 as i64);
+    io.newline();
+    var s3: i64 = 0;
+    var i3: i64 = 0;
+    while (i3 < 1000) {
+        s3 = s3 + i3 / 129;
+        i3 += 1;
+        s3 = s3 + i3 % 127;
+    }
+    io.print_int(s3);
+    io.newline();
+    return 0;
+}
