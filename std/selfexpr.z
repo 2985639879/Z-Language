@@ -15431,6 +15431,11 @@ const RX_SQ_NMAX: i64 = 1500000;
 /// 检查），`i` 一旦超过 46340 就先陷阱；折叠后不再有那条中间检查，所以只接
 /// `(N-1)² <= 2^31-1` 的形状（46341² > 2^31-1）。
 const RX_SQ_NMAX32: i64 = 46341;
+/// **闭式变体 7（几何倍增 `p *= 2`）的上界**：只需要"上界字面量装得进发射段的
+/// `mov eax, imm32`（零扩展）"这一条，所以取 4e9（`<=` 时还要 +1，仍未溢出 u32）。
+/// **溢出与位移范围不靠静态界** —— 倍增的边界在运行时才知道，全部由发射段的三条
+/// 运行时判据兜住（`p == 0` / `cnt >= 64` / `shl` 反算校验），见那里的注释。
+const RX_POW2_NMAX: i64 = 4000000000;
 
 // IR 表的布局：全部放在 rx_try_while 里那块 `ce_zero_usize()`（256 格）中。
 // 节点表是 6 张平行的 24 格数组；语句表 3 张 16 格数组；其余是几个标量。
@@ -17962,6 +17967,54 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
                 }
             }
         }
+        // 变体 7（附 647）：**几何倍增** `p = p * 2`（或 `p = 2 * p`）⇒ `p <<= cnt`。
+        // 域：两个变量都是**同一宽度类别**的 i64 / i32；`*` 的一侧是 `p`、另一侧是**字面量 2**。
+        // 溢出/边界不靠静态界（倍增的边界在运行时才知道），全部由发射段的三条运行时判据兜住，
+        // 见那里的注释（`p == 0` / `cnt >= 64` / `shl` 反算校验）。
+        if (rx_rd(st, RX_CF) == 0 and rx_rd(st, RX_K + s0) == RXK_BIN and rx_rd(st, RX_A + s0)
+            == 42 and rx_rd(st, RX_A + rx_rd(st, RX_CL)) == sym_cnt and sym_acc != sym_cnt) {
+            let q7l = rx_lget(st, s0);
+            let q7r = rx_rget(st, s0);
+            var ok7: bool = false;
+            if (rx_rd(st, RX_K + q7l) == RXK_VAR and rx_rd(st, RX_A + q7l) == sym_acc and rx_rd(
+                st, RX_K + q7r) == RXK_LIT and rx_rd(st, RX_V + q7r) == 2) {
+                ok7 = true;
+            } else if (rx_rd(st, RX_K + q7r) == RXK_VAR and rx_rd(st, RX_A + q7r) == sym_acc and
+                rx_rd(st, RX_K + q7l) == RXK_LIT and rx_rd(st, RX_V + q7l) == 2) {
+                ok7 = true;
+            }
+            if (ok7 and n0 > 0 and n0 <= RX_POW2_NMAX) {
+                let wacc7 = rx_rd(st, RX_VW + rx_rd(st, RX_ST));
+                let wcnt7 = rx_rd(st, RX_VW + rx_rd(st, RX_ST + 1));
+                if (wacc7 == wcnt7 and (wacc7 == RXW_I64 or wacc7 == RXW_I32)) {
+                    rx_wr(st, RX_CF, 7);
+                }
+            }
+        }
+    }
+    // 变体 7 的**第二种写法** `p *= 2`（附 647）。主检测门要求第一条语句是 `p = …`（`RX_SO == 0`）
+    // —— 既有五个变体全靠这个前提才不会错配（`p *= (p + 5)` 的右值是 `+` 节点，会被变体 2
+    // 误认成 `p += cnt*5`），所以这里**不放松主门**，而是单开一条窄门，只认 "`*=` 一个 2"。
+    if (rx_rd(st, RX_CF) == 0 and nst == 2 and (cop == 0 or cop == 1) and rx_rd(st, RX_SO) == 42
+        and rx_rd(st, RX_SO + 1) == 43 and rx_rd(st, RX_K + cl) == RXK_VAR and rx_rd(st, RX_K + cr)
+        == RXK_LIT and (rx_rd(st, RX_G) == 0 or rx_rd(st, RX_G) == usize_max()) and (rx_rd(st, RX_G
+        + 1) == 0 or rx_rd(st, RX_G + 1) == usize_max()) and (rx_rd(st, RX_G2) == 0 or rx_rd(st,
+        RX_G2) == usize_max()) and (rx_rd(st, RX_G2 + 1) == 0 or rx_rd(st, RX_G2 + 1) == usize_max())
+        and rx_rd(st, RX_K + rx_rd(st, RX_SE)) == RXK_LIT and rx_rd(st, RX_V + rx_rd(st, RX_SE)) ==
+        2 and rx_rd(st, RX_K + rx_rd(st, RX_SE + 1)) == RXK_LIT and rx_rd(st, RX_V + rx_rd(st, RX_SE
+        + 1)) == 1) {
+        let sym_p7 = rx_rd(st, RX_VM + rx_rd(st, RX_ST));
+        let sym_i7 = rx_rd(st, RX_VM + rx_rd(st, RX_ST + 1));
+        let wp7 = rx_rd(st, RX_VW + rx_rd(st, RX_ST));
+        let wi7 = rx_rd(st, RX_VW + rx_rd(st, RX_ST + 1));
+        var n7 = (rx_rd(st, RX_V + cr)) as i64;
+        if (cop == 1) {
+            n7 += 1; // `i <= M` ⇒ 上界 M+1
+        }
+        if (rx_rd(st, RX_A + cl) == sym_i7 and sym_p7 != sym_i7 and wp7 == wi7 and (wp7 ==
+            RXW_I64 or wp7 == RXW_I32) and n7 > 0 and n7 <= RX_POW2_NMAX) {
+            rx_wr(st, RX_CF, 7);
+        }
     }
     // 条件里的**循环不变量**（条件里读、循环体从不写的标量）搬进空闲寄存器：
     // `while (i < n)` 里的 n 原来是每个迭代读一次帧槽，现在只在进循环前读一次。
@@ -17971,7 +18024,12 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
     // ---- 预算预判（发码阶段因此不会中途失败）----
     let vn = rx_rd(st, RX_VC);
     let nv = rx_rd(st, RX_NV);
-    let nsites = rx_count_sites(st, ctx);
+    var nsites = rx_count_sites(st, ctx);
+    if (rx_rd(st, RX_CF) == 7) {
+        // 变体 7 在闭式块里**多发两个**陷阱站点（`cnt >= 64` 与 `shl` 反算校验），
+        // 而它不走共用的 `rx_ovf_j` —— 所以站点预算与码长预算各留 2 的余量。
+        nsites = nsites + 2;
+    }
     // 码长上界：prologue/epilogue + 每个语句 + 每个节点 + 每处检查站点。刻意取**宽**：
     // 估大了只是可能在这里放弃提升（安全方向），估小了会写穿缓冲。
     let need = 192 + nv * 32 + nst * 64 + rx_rd(st, RX_N) * 32 + nsites * 24;
@@ -18146,6 +18204,62 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             c += 3;
             c = rx_add_rr(code, c, 0, 10); // rax = A+B+C = S
             c = rx_mov_rr(code, c, 2, 11); // rdx = cnt（下面 `add ireg,rdx` 要用）
+        } else if (cfk == 7) {
+            // 变体 7（附 647）：**几何倍增** `p = p * 2` ⇒ `p <<= cnt`（一条 `shl`）。
+            // 入口状态同其它变体：`rax = nb`、`rcx = i`、`rdx = cnt = nb - i`（`cnt <= 0`
+            // 已经在上面 `jle` 跳走了，所以这里 `cnt >= 1`）。出口留 `rax = 结果`、`rdx = cnt`。
+            //
+            // **溢出语义（不靠静态界，三条运行时判据全部与参考同解）**：
+            //  循环里每轮 `p = p*2`（参考：`zrt_mul_i64/i32`）⇒ 值单调增长，所以
+            //  "参考会不会陷阱"只取决于**最终值 `p0*2^cnt` 装不装得进声明宽度**：
+            //   ① `p0 == 0` ⇒ 恒 0，任意 cnt 都不陷阱（`0*2 = 0`）；
+            //   ② `p0 != 0 且 cnt >= 64` ⇒ `|p0*2^cnt| >= 2^64` 必溢出 ⇒ **发陷阱站点**
+            //      （与参考同一条 `z panic: integer overflow` / rc=134）；
+            //   ③ `1 <= cnt <= 63`：`shl` 之后用**算术右移反算**校验是否精确：
+            //      `sar(shl(p,cnt),cnt) == p` ⇔ `p*2^cnt` 在 i64 里装得下
+            //      （证明：若反算相等，则 `r = p*2^cnt + s` 且 `r ≡ p*2^cnt (mod 2^64)`，
+            //       于是 `s ≡ 0 (mod 2^64)` 而 `0 <= s < 2^cnt <= 2^63` ⇒ `s = 0`）。
+            //      不精确 ⇒ **陷阱站点**（最终值装不下 ⇒ 参考必在第某轮陷阱，判据同源）。
+            //  窄类型（i32）另加**宽度检查**（共用尾段里的 `rx_wchk_reg`）：64 位精确但
+            //  装不进 i32 时同样陷阱 —— 与参考 `zrt_mul_i32` 的中间宽度检查同解。
+            //  `cnt >= 64` 之所以必须单独判：x86 的 `shl` 把移位数按 64 取模，
+            //  `shl p, 64` 等价于不移位（会静默给出 p）。
+            c = rx_cmp_reg_imm(code, c, sreg, 0); // cmp p, 0
+            let zero_j = c; // **jz 的位置**（不能取 cmp 的位置：回填会写坏 cmp 的 modrm）
+            * (code + c) = 0x0f; // jz 零路径（rax = 0，跳过位移）
+            * (code + (c + 1)) = 0x84;
+            put32le(code, c + 2, 0);
+            c += 6;
+            c = rx_cmp_reg_imm(code, c, 2, 64); // cmp cnt, 64
+            c = cg_ovf_site(code, c, ctx, 0x83, err); // jae ⇒ 陷阱（p != 0 且 cnt >= 64）
+            if (*err) {
+                return false;
+            }
+            c = rx_mov_rr(code, c, 1, 2); // mov rcx, rdx ⇒ cl = cnt
+            c = rx_mov_rr(code, c, 0, sreg); // mov rax, p
+            * (code + c) = 0x48; // shl rax, cl
+            * (code + (c + 1)) = 0xd3;
+            * (code + (c + 2)) = 0xe0;
+            c += 3;
+            c = rx_mov_rr(code, c, 9, 0); // mov r9, rax
+            * (code + c) = 0x49; // sar r9, cl
+            * (code + (c + 1)) = 0xd3;
+            * (code + (c + 2)) = 0xf9;
+            c += 3;
+            c = rx_cmp_reg_reg(code, c, 9, sreg); // cmp r9, p
+            c = cg_ovf_site(code, c, ctx, 0x85, err); // jne ⇒ 陷阱（乘出来装不下）
+            if (*err) {
+                return false;
+            }
+            let skip_zero = c;
+            * (code + c) = 0xe9; // jmp 尾段（跳过零路径）
+            put32le(code, c + 1, 0);
+            c += 5;
+            put32le(code, zero_j + 2, ((c as i64) - ((zero_j + 6) as i64)) as u32); // jz → 这里
+            * (code + c) = 0x31; // xor eax,eax ⇒ p0 == 0 时结果恒 0
+            * (code + (c + 1)) = 0xc0;
+            c += 2;
+            put32le(code, skip_zero + 1, ((c as i64) - ((skip_zero + 5) as i64)) as u32);
         } else {
             *(code + c) = 0x48; // imul rax, rdx, k
             * (code + (c + 1)) = 0x6b;
@@ -18153,28 +18267,39 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             * (code + (c + 3)) = kvc as u8;
             c += 4;
         }
-        // s += sum（可能溢出 ⇒ 与循环路径一样发陷阱）
-        var rc_s: usize = 0x48;
-        if (sreg >= 8) {
-            rc_s += 1;
-        }
-        * (code + c) = rc_s as u8;
-        * (code + (c + 1)) = 0x01;
-        * (code + (c + 2)) = (0xc0 + (sreg % 8)) as u8;
-        c += 3;
         // 宽度类别取**累加器自己的**（`RX_VW`）；`RX_CUW` 只是无符号性，不是宽度类别
         // —— 第 288 轮第一次修就用错了它，宽度检查因此形同虚设。
         let acls = rx_rd(st, RX_VW + rx_rd(st, RX_ST));
-        c = rx_ovf_j(code, c, acls, ctx, err);
-        if (*err) {
-            return false;
-        }
-        // **宽度检查同样不能省**（第 288 轮发现）：闭式在 64 位里算，结果写回**窄类型**槽
-        // 时必须和循环路径一样判范围 —— 否则 `var b: i32` 的求和溢出会**静默给错值**
-        // （实测：参考 `z panic: integer overflow`，我们却打印 19999900000）。
-        c = rx_wchk_reg(code, c, sreg, acls, ctx, err);
-        if (*err) {
-            return false;
+        if (cfk == 7) {
+            // 变体 7 是**赋值**不是累加：`mov sreg,rax`，**不能**发 `add` + `jo`
+            // （`mov` 不设标志，`jo` 会读上一条指令的残留标志 ⇒ 假陷阱）。
+            // 溢出已经由上面三条运行时判据处理完，这里只剩窄类型的**宽度检查**。
+            c = rx_into_reg(code, c, sreg); // mov sreg, rax
+            c = rx_wchk_reg(code, c, sreg, acls, ctx, err);
+            if (*err) {
+                return false;
+            }
+        } else {
+            // s += sum（可能溢出 ⇒ 与循环路径一样发陷阱）
+            var rc_s: usize = 0x48;
+            if (sreg >= 8) {
+                rc_s += 1;
+            }
+            * (code + c) = rc_s as u8;
+            * (code + (c + 1)) = 0x01;
+            * (code + (c + 2)) = (0xc0 + (sreg % 8)) as u8;
+            c += 3;
+            c = rx_ovf_j(code, c, acls, ctx, err);
+            if (*err) {
+                return false;
+            }
+            // **宽度检查同样不能省**（第 288 轮发现）：闭式在 64 位里算，结果写回**窄类型**槽
+            // 时必须和循环路径一样判范围 —— 否则 `var b: i32` 的求和溢出会**静默给错值**
+            // （实测：参考 `z panic: integer overflow`，我们却打印 19999900000）。
+            c = rx_wchk_reg(code, c, sreg, acls, ctx, err);
+            if (*err) {
+                return false;
+            }
         }
         var rc_e: usize = 0x48; // add ireg, rdx ⇒ i += cnt = N
         if (ireg >= 8) {

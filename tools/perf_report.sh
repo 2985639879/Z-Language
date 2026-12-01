@@ -90,10 +90,30 @@ fn main() -> i32 {
 }
 Z
 
+# `p = p * 2`（闭式变体 7，附 647）：倍增的"真实"轮数被宽度卡死在 <= 63 轮，
+# 所以长跑只能靠 `p = 0`（恒 0、任意 cnt 都不陷阱）。这里跑 2000 万轮，闭式是 O(1)。
+# 注意 `p` 的初值必须**对 C 编译器不透明**：写死 `var p: i64 = 0` 时 clang 会
+# 证明 `p ≡ 0` 把整个循环当死代码删掉（实测参考侧只剩 ~3ms 启动时间，比分毫无意义）。
+# `proc_argc() - 1` 在运行期恒为 0（无参数），但编译器证不出来 ⇒ 参考必须真跑 2e7 轮。
+mk b7.z <<'Z'
+module main;
+import std.io;
+import std.process;
+fn main() -> i32 {
+    var p: i64 = (process.proc_argc() as i64) - 1;
+    var i: i64 = 0;
+    while (i < 20000000) { p = p * 2; i += 1; }
+    io.print_int(p);
+    io.newline();
+    return 0;
+}
+Z
+
 echo "== 性能记分板（交错 A/B，min-of-5；<1.00x = 自举更快） =="
 bench sum_i        "$TMP/b1.z" 5
 bench sum_const    "$TMP/b2.z" 5
 bench sum_weighted "$TMP/b3.z" 5
 bench sum_inv      "$TMP/b4.z" 5
 bench sum_sq       "$TMP/b6.z" 5
+bench sum_pow2     "$TMP/b7.z" 5
 bench fib35        "$TMP/b5.z" 5

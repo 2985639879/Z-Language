@@ -1,0 +1,172 @@
+// 闭式变体 7（附 647）：**几何倍增**
+//     while (i < N) { p = p * 2; i += 1; }   ⇒   p <<= cnt   （cnt = N - i，一条 shl）
+// 三种写法都接：`p = p * 2` / `p = 2 * p` / `p *= 2`。
+//
+// 边界矩阵（每一项都必须与参考逐字节一致）：
+//   * N = 0, 1, 2, 3, 10, 62, 63（63 = i64 的 `2^63` 边界：`p=0` 不溢出、`p=-1` 恰好 i64::MIN）
+//   * p 初值 1 / 0 / -1 / 3；计数器初值非 0；`<=` 上界
+//   * **i64::MIN 恰好命中**（`-2^62 * 2` 精确、不陷阱）
+//   * i32 一组（`2^30` 放行、`-2^31` = i32::MIN 放行）
+//   * 大 N（`p = 0` 时恒 0 ⇒ 任意 cnt 都不陷阱，必须走闭式）
+//   * 非闭式形态（体内第三条语句）⇒ 必须回退到普通循环
+// **溢出陷阱**（`2^63`、`i32 2^31`、`p != 0 且 cnt >= 64`）不放在这里 —— 陷阱会终止进程，
+// 由 tests/selfhost/run.sh 第 99f 节单独断言。
+module main;
+import std.io;
+fn main() -> i32 {
+    // N = 0：一轮都不跑，p 保持入口值
+    var p0: i64 = 1;
+    var i0: i64 = 0;
+    while (i0 < 0) {
+        p0 = p0 * 2;
+        i0 += 1;
+    }
+    io.print_int(p0);
+    io.newline();
+    // N = 1 / 2 / 3（第三个用 `2 * p` 的写法）
+    var p1: i64 = 1;
+    var i1: i64 = 0;
+    while (i1 < 1) {
+        p1 = p1 * 2;
+        i1 += 1;
+    }
+    io.print_int(p1);
+    io.newline();
+    var p2: i64 = 1;
+    var i2: i64 = 0;
+    while (i2 < 2) {
+        p2 = p2 * 2;
+        i2 += 1;
+    }
+    io.print_int(p2);
+    io.newline();
+    var p3: i64 = 1;
+    var i3: i64 = 0;
+    while (i3 < 3) {
+        p3 = 2 * p3;
+        i3 += 1;
+    }
+    io.print_int(p3);
+    io.newline();
+    // N = 10，`p *= 2` 的写法
+    var p4: i64 = 1;
+    var i4: i64 = 0;
+    while (i4 < 10) {
+        p4 *= 2;
+        i4 += 1;
+    }
+    io.print_int(p4);
+    io.newline();
+    // p 初值 -1 / 3
+    var p5: i64 = -1;
+    var i5: i64 = 0;
+    while (i5 < 10) {
+        p5 = p5 * 2;
+        i5 += 1;
+    }
+    io.print_int(p5);
+    io.newline();
+    var p6: i64 = 3;
+    var i6: i64 = 0;
+    while (i6 < 10) {
+        p6 = p6 * 2;
+        i6 += 1;
+    }
+    io.print_int(p6);
+    io.newline();
+    // p = 0：恒 0，任意 cnt 都不陷阱（N=63 与 N=2000 万）
+    var p7: i64 = 0;
+    var i7: i64 = 0;
+    while (i7 < 63) {
+        p7 = p7 * 2;
+        i7 += 1;
+    }
+    io.print_int(p7);
+    io.newline();
+    var pc: i64 = 0;
+    var ic: i64 = 0;
+    while (ic < 20000000) {
+        pc = pc * 2;
+        ic += 1;
+    }
+    io.print_int(pc);
+    io.newline();
+    // 边界：2^62（放行）/ -1 连乘 63 次 = i64::MIN（**恰好装得下**）
+    var p8: i64 = 1;
+    var i8: i64 = 0;
+    while (i8 < 62) {
+        p8 = p8 * 2;
+        i8 += 1;
+    }
+    io.print_int(p8);
+    io.newline();
+    var p9: i64 = -1;
+    var i9: i64 = 0;
+    while (i9 < 63) {
+        p9 = p9 * 2;
+        i9 += 1;
+    }
+    io.print_int(p9);
+    io.newline();
+    // 计数器初值非 0（cnt = 5）/ `<=` 上界（cnt = 10）
+    var pa: i64 = 1;
+    var ia: i64 = 5;
+    while (ia < 10) {
+        pa = pa * 2;
+        ia += 1;
+    }
+    io.print_int(pa);
+    io.newline();
+    var pb: i64 = 1;
+    var ib: i64 = 0;
+    while (ib <= 9) {
+        pb = pb * 2;
+        ib += 1;
+    }
+    io.print_int(pb);
+    io.newline();
+    // i32：2^30 放行 / -2^31 = i32::MIN 放行 / `p *= 2` / p = 0 长循环
+    var q: i32 = 1;
+    var j: i32 = 0;
+    while (j < 30) {
+        q = q * 2;
+        j += 1;
+    }
+    io.print_int(q as i64);
+    io.newline();
+    var q2: i32 = -1;
+    var j2: i32 = 0;
+    while (j2 < 31) {
+        q2 = q2 * 2;
+        j2 += 1;
+    }
+    io.print_int(q2 as i64);
+    io.newline();
+    var q3: i32 = 3;
+    var j3: i32 = 0;
+    while (j3 < 3) {
+        q3 *= 2;
+        j3 += 1;
+    }
+    io.print_int(q3 as i64);
+    io.newline();
+    var q4: i32 = 0;
+    var j4: i32 = 0;
+    while (j4 < 1000000) {
+        q4 = q4 * 2;
+        j4 += 1;
+    }
+    io.print_int(q4 as i64);
+    io.newline();
+    // 非闭式形态（体内第三条语句）⇒ 必须回退，结果照旧正确：((5*2+1)*2+1)*2+1)*2+1 = 95
+    var r: i64 = 5;
+    var k: i64 = 0;
+    while (k < 4) {
+        r = r * 2;
+        k += 1;
+        r = r + 1;
+    }
+    io.print_int(r);
+    io.newline();
+    return 0;
+}

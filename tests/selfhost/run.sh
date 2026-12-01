@@ -12180,7 +12180,7 @@ cf6case() {
     crv=$?
     cso=$("$TMP/cf6_$cnm.self" 2>&1)
     csv=$?
-    if [ "$crv" = "$csv" ] && [ "$cro" = "$cso" ] && [ "$csv" -eq "$cwant" ] && printf '%s' "$cso" | grep -q "$cgrep"; then
+    if [ "$crv" = "$csv" ] && [ "$cro" = "$cso" ] && [ "$csv" -eq "$cwant" ] && printf '%s' "$cso" | grep -q -- "$cgrep"; then
         ok "closed-form squares ($cnm): identical to the reference (rc=$csv)"
     else
         bad "closed-form squares ($cnm): ref rc=$crv self rc=$csv; ref[$(printf '%s' "$cro" | head -1)] self[$(printf '%s' "$cso" | head -1)]"
@@ -12307,7 +12307,7 @@ pq() {
     prv=$?
     pso=$("$TMP/px_$pnm.self" 2>&1)
     psv=$?
-    if [ "$prv" = "$psv" ] && [ "$pro" = "$pso" ] && [ "$psv" -eq "$pwant" ] && printf '%s' "$pso" | grep -q "$pgrep"; then
+    if [ "$prv" = "$psv" ] && [ "$pro" = "$pso" ] && [ "$psv" -eq "$pwant" ] && printf '%s' "$pso" | grep -q -- "$pgrep"; then
         ok "overflow exactness ($pnm): both channels agree (rc=$psv)"
         return
     fi
@@ -12399,6 +12399,172 @@ fn main() -> i32 {
 }
 ZE
 pq i64neg 134 "integer overflow" 1
+
+
+# ---------------------------------------------------------------------------
+# 99f) **闭式变体 7：几何倍增**（附 647）：`while (i < N) { p = p * 2; i += 1; }` ⇒ `p <<= cnt`。
+#      三条验收：
+#      ① `opt_closedform_pow2.z` 的边界矩阵与参考逐字节一致，18 个值全部**钉死**
+#         （N=0,1,2,3,10,62,63 / p=1,0,-1,3 / i64::MIN 恰好命中 / i32 / `<=` / 计数器非零初值 /
+#          大 N `p=0` / 非闭式回退）；
+#      ② 溢出**必须陷阱**（i64 `2^63`、i32 `2^31`、`p != 0 且 cnt >= 64`），而
+#         `p == 0` 的任意 cnt、以及 `-2^62 * 2 = i64::MIN` **不许**假陷阱；
+#      ③ **真的变快**：同一次运行里编一个"非闭式孪生"（体内多一条语句 ⇒ 检测必然回退），
+#         要求闭式版 **≤ 孪生的 1/3**（相对判据，负载下不误报 —— 附 646 的教训）。
+pwsrc="$ROOT/tests/selfhost/progs/opt_closedform_pow2.z"
+"$Z" build "$pwsrc" -o "$TMP/pw2.ref" >/dev/null 2>&1
+"$Z" build --cc=self "$pwsrc" -o "$TMP/pw2.self" >/dev/null 2>&1
+if [ -x "$TMP/pw2.ref" ] && [ -x "$TMP/pw2.self" ]; then
+    chmod +x "$TMP/pw2.ref" "$TMP/pw2.self" 2>/dev/null
+    "$TMP/pw2.ref" > "$TMP/pw2.refout" 2>&1
+    "$TMP/pw2.self" > "$TMP/pw2.selfout" 2>&1
+    cat > "$TMP/pw2.want" <<'ZW'
+1
+2
+4
+8
+1024
+-1024
+3072
+0
+0
+4611686018427387904
+-9223372036854775808
+32
+1024
+1073741824
+-2147483648
+24
+0
+95
+ZW
+    if diff -q "$TMP/pw2.refout" "$TMP/pw2.selfout" >/dev/null && diff -q "$TMP/pw2.refout" "$TMP/pw2.want" >/dev/null; then
+        ok "closed-form pow2: 18 pinned values (N=0,1,2,3,10,62,63 / p=1,0,-1,3 / i64::MIN boundary / i32 / <= / non-zero counter / 2e7 rounds with p=0 / non-closed fallback) match the reference byte for byte"
+    else
+        bad "closed-form pow2: output differs from the reference or from the pinned values"
+    fi
+else
+    bad "closed-form pow2: build failed in one of the two channels"
+fi
+
+# ② 溢出必须陷阱 / 合法边界不许假陷阱（复用 99e 的 pq 小工具）。
+cat > "$TMP/px_pw_i64.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var p: i64 = 1;
+    var i: i64 = 0;
+    while (i < 63) { p = p * 2; i += 1; }
+    io.print_int(p); io.newline();
+    return 0;
+}
+ZE
+pq pw_i64 134 "integer overflow"
+cat > "$TMP/px_pw_i32.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var p: i32 = 1;
+    var i: i32 = 0;
+    while (i < 31) { p = p * 2; i += 1; }
+    io.print_int(p as i64); io.newline();
+    return 0;
+}
+ZE
+pq pw_i32 134 "integer overflow"
+# `cnt >= 64`（x86 的 shl 按 64 取模 ⇒ 必须单独判，否则会静默给出 p）。
+cat > "$TMP/px_pw_cnt64.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var p: i64 = 1;
+    var i: i64 = 0;
+    while (i < 64) { p = p * 2; i += 1; }
+    io.print_int(p); io.newline();
+    return 0;
+}
+ZE
+pq pw_cnt64 134 "integer overflow"
+# 合法边界：`-2^62 * 2 = i64::MIN` 恰好装得下 ⇒ **两通道都必须给 -9223372036854775808**。
+cat > "$TMP/px_pw_min.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var p: i64 = -4611686018427387904;
+    var i: i64 = 0;
+    while (i < 1) { p = p * 2; i += 1; }
+    io.print_int(p); io.newline();
+    return 0;
+}
+ZE
+pq pw_min 0 "-9223372036854775808"
+# `p == 0` + 巨大 cnt：恒 0，**不许**假陷阱。
+cat > "$TMP/px_pw_zero.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var p: i64 = 0;
+    var i: i64 = 0;
+    while (i < 5000) { p = p * 2; i += 1; }
+    io.print_int(p); io.newline();
+    return 0;
+}
+ZE
+pq pw_zero 0 "0"
+
+# ③ 相对判据：闭式 vs 同一次运行里编出来的**非闭式孪生**（体内多一条 `p = p + 0`）。
+cat > "$TMP/pw2_fast.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var p: i64 = 0;
+    var i: i64 = 0;
+    while (i < 20000000) { p = p * 2; i += 1; }
+    io.print_int(p); io.newline();
+    return 0;
+}
+ZE
+cat > "$TMP/pw2_twin.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var p: i64 = 0;
+    var i: i64 = 0;
+    while (i < 20000000) { p = p * 2; i += 1; p = p + 0; }
+    io.print_int(p); io.newline();
+    return 0;
+}
+ZE
+if "$Z" build --cc=self "$TMP/pw2_fast.z" -o "$TMP/pw2_fast.bin" >/dev/null 2>&1 && "$Z" build --cc=self "$TMP/pw2_twin.z" -o "$TMP/pw2_twin.bin" >/dev/null 2>&1; then
+    chmod +x "$TMP/pw2_fast.bin" "$TMP/pw2_twin.bin" 2>/dev/null
+    fout=$("$TMP/pw2_fast.bin" 2>&1)
+    tout=$("$TMP/pw2_twin.bin" 2>&1)
+    tmin=999999
+    for _pk in 1 2 3; do
+        q0=$(date +%s%N)
+        "$TMP/pw2_twin.bin" >/dev/null 2>&1 || true
+        q1=$(date +%s%N)
+        qms=$(( (q1 - q0) / 1000000 ))
+        [ "$qms" -lt "$tmin" ] && tmin=$qms
+    done
+    fmin=999999
+    for _pk in 1 2 3; do
+        q0=$(date +%s%N)
+        "$TMP/pw2_fast.bin" >/dev/null 2>&1 || true
+        q1=$(date +%s%N)
+        qms=$(( (q1 - q0) / 1000000 ))
+        [ "$qms" -lt "$fmin" ] && fmin=$qms
+    done
+    if [ "$fout" = "0" ] && [ "$tout" = "0" ] && [ "$tmin" -ge 3 ] && [ "$tmin" -ne 999999 ] && [ $((fmin * 3)) -le "$tmin" ]; then
+        ok "closed-form pow2: really faster — 2e7 doubling rounds in ${fmin}ms vs ${tmin}ms for the non-closed twin (<= 1/3)"
+    elif [ "$fout" = "0" ] && [ "$tout" = "0" ] && [ "$tmin" -lt 3 ]; then
+        ok "closed-form pow2: correct (twin too fast to compare: ${tmin}ms / ${fmin}ms)"
+    else
+        bad "closed-form pow2: correct but not faster (fold=${fmin}ms twin=${tmin}ms out=[$fout|$tout])"
+    fi
+else
+    bad "closed-form pow2: perf programs refused by the self channel"
+fi
 
 
 # ---------------------------------------------------------------------------
