@@ -1,0 +1,179 @@
+// 闭式变体 6（附 623）：**平方和**
+//     while (i < N) { s = s + i*i; i += 1; }
+// ⇒   s += cnt*i² + i*cnt*(cnt-1) + cnt*(cnt-1)*(2cnt-1)/6 ；i += cnt
+// 全部是 O(1) 的整数运算（`cnt*(cnt-1)*(2cnt-1)` 必被 6 整除，`idiv` 精确）。
+//
+// 这个用例是**边界矩阵**（每一项都必须与参考逐字节一致）：
+//   * N = 0, 1, 2, 3, 7, 100, 1000
+//   * 累加器初值 0 / 非 0；计数器初值 0 / 非 0（含负累加器初值）
+//   * `<=` 上界（等价于 `i < M+1`）
+//   * **负入口值**（超出公式的静态域 ⇒ 必须回退到普通循环，结果照旧正确）
+//   * 非闭式形状（体内有第二条语句）⇒ 必须回退
+//   * i32 累加器（窄类型：参考按 32 位车道算，折叠后仍须同解）
+//   * N = 1.5e6（走闭式）与 N = 1.5e6+1（超过静态上界 ⇒ 回退）
+// **溢出陷阱**不放在这里（陷阱会终止进程），由 tests/selfhost/run.sh 第 99d 节单独验。
+module main;
+import std.io;
+fn main() -> i32 {
+    // N = 0（一轮都不跑）/ 1 / 2 / 3 / 7 / 100 / 1000，累加器与计数器都从 0 起
+    var a0: i64 = 0;
+    var i0: i64 = 0;
+    while (i0 < 0) {
+        a0 = a0 + i0 * i0;
+        i0 += 1;
+    }
+    io.print_int(a0);
+    io.newline();
+    var a1: i64 = 0;
+    var i1: i64 = 0;
+    while (i1 < 1) {
+        a1 = a1 + i1 * i1;
+        i1 += 1;
+    }
+    io.print_int(a1);
+    io.newline();
+    var a2: i64 = 0;
+    var i2: i64 = 0;
+    while (i2 < 2) {
+        a2 = a2 + i2 * i2;
+        i2 += 1;
+    }
+    io.print_int(a2);
+    io.newline();
+    var a3: i64 = 0;
+    var i3: i64 = 0;
+    while (i3 < 3) {
+        a3 = a3 + i3 * i3;
+        i3 += 1;
+    }
+    io.print_int(a3);
+    io.newline();
+    var a7: i64 = 0;
+    var i7: i64 = 0;
+    while (i7 < 7) {
+        a7 = a7 + i7 * i7;
+        i7 += 1;
+    }
+    io.print_int(a7);
+    io.newline();
+    var a100: i64 = 0;
+    var i100: i64 = 0;
+    while (i100 < 100) {
+        a100 = a100 + i100 * i100;
+        i100 += 1;
+    }
+    io.print_int(a100);
+    io.newline();
+    var a1k: i64 = 0;
+    var i1k: i64 = 0;
+    while (i1k < 1000) {
+        a1k = a1k + i1k * i1k;
+        i1k += 1;
+    }
+    io.print_int(a1k);
+    io.newline();
+    // 累加器初值非 0（1000 + Σ_{0..6} i² = 1000 + 91）
+    var b: i64 = 1000;
+    var ib: i64 = 0;
+    while (ib < 7) {
+        b = b + ib * ib;
+        ib += 1;
+    }
+    io.print_int(b);
+    io.newline();
+    // 计数器初值非 0（Σ_{5..9} i² = 255）
+    var c: i64 = 0;
+    var ic: i64 = 5;
+    while (ic < 10) {
+        c = c + ic * ic;
+        ic += 1;
+    }
+    io.print_int(c);
+    io.newline();
+    // 两者都非 0，且累加器初值为负（-50 + Σ_{3..8} i² = 149）
+    var d: i64 = -50;
+    var id: i64 = 3;
+    while (id < 9) {
+        d = d + id * id;
+        id += 1;
+    }
+    io.print_int(d);
+    io.newline();
+    // 计数器起点 == 上界 ⇒ 一轮都不跑（7）
+    var e: i64 = 7;
+    var ie: i64 = 10;
+    while (ie < 10) {
+        e = e + ie * ie;
+        ie += 1;
+    }
+    io.print_int(e);
+    io.newline();
+    // `<=` 上界（Σ_{0..9} i² = 285）
+    var f: i64 = 0;
+    var iff: i64 = 0;
+    while (iff <= 9) {
+        f = f + iff * iff;
+        iff += 1;
+    }
+    io.print_int(f);
+    io.newline();
+    // **负入口值**：`i = -5, N = 10` ⇒ 公式域外，必须回退普通循环
+    // （Σ_{j=-5..9} j² = 340）。若公式硬算会得到别的值/假陷阱。
+    var g: i64 = 0;
+    var ig: i64 = -5;
+    while (ig < 10) {
+        g = g + ig * ig;
+        ig += 1;
+    }
+    io.print_int(g);
+    io.newline();
+    // **非闭式形状**：体内多一条语句 ⇒ 必须整段回退（Σ_{0..99} i² + 1 = 328351）
+    var h: i64 = 0;
+    var ih: i64 = 0;
+    while (ih < 100) {
+        h = h + ih * ih;
+        ih += 1;
+        if (ih == 50) {
+            h = h + 1;
+        }
+    }
+    io.print_int(h);
+    io.newline();
+    // i32 累加器（窄类型车道）：Σ_{0..99} i² = 328350，与 i64 版逐字节相同
+    var m: i32 = 0;
+    var im: i32 = 0;
+    while (im < 100) {
+        m = m + im * im;
+        im += 1;
+    }
+    io.print_int(m as i64);
+    io.newline();
+    // i32 累加器 + 非零初值（7 + Σ_{3..39} i² = 20542）
+    var n: i32 = 7;
+    var inn: i32 = 3;
+    while (inn < 40) {
+        n = n + inn * inn;
+        inn += 1;
+    }
+    io.print_int(n as i64);
+    io.newline();
+    // N = 1.5e6（静态上界之内 ⇒ 走闭式；普通循环要 ~1.5ms）
+    var p: i64 = 0;
+    var ip: i64 = 0;
+    while (ip < 1500000) {
+        p = p + ip * ip;
+        ip += 1;
+    }
+    io.print_int(p);
+    io.newline();
+    // N = 1.5e6+1（超过静态上界 ⇒ 回退；结果仍须正确）
+    var q: i64 = 0;
+    var iq: i64 = 0;
+    while (iq < 1500001) {
+        q = q + iq * iq;
+        iq += 1;
+    }
+    io.print_int(q);
+    io.newline();
+    return 0;
+}

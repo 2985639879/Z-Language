@@ -15415,6 +15415,22 @@ const RX_MAX_VARS: usize = 5;
 /// 单个循环里最多解析的表达式节点数 / 语句条数（超出即放弃优化）。
 const RX_MAX_NODES: usize = 42;
 const RX_MAX_STMTS: usize = 16;
+/// **闭式变体 6（平方和）的静态上界**：`while (i < N) { s = s + i*i; i += 1; }` 只在
+/// `N <= 本值` 时折叠。
+///
+/// 为什么必须设界（宁可少优化，不许算错）：公式
+/// `Σ(i+k)² = cnt*i² + i*cnt*(cnt-1) + cnt*(cnt-1)*(2cnt-1)/6` 里的
+/// `cnt*(cnt-1)*(2cnt-1) = 6C` 比结果 `S` 大 6 倍，若把它按数值算出来，
+/// **结果装得下、中间量装不下**就会出现"参考根本不溢出、我们假陷阱"。
+/// 守住 `N <= 1.5e6`（且运行时 `i >= 0` ⇒ `cnt <= N`）后：中间量最大是
+/// `6.75e18 < 2^63-1 = 9.22e18`，而 `A+B <= S`、`A,B <= S`，于是
+/// **所有中间量都在 i64 里**，唯一还会溢出的位置是最后的 `s += S` —— 那正是参考
+/// 循环唯一可能溢出的位置。推导全文见 rx_try_while 里变体 6 的两段注释。
+const RX_SQ_NMAX: i64 = 1500000;
+/// i32 版本的**更紧**上界：参考实现里 `i*i` 是 **32 位车道** 运算（`imul` + 中间宽度
+/// 检查），`i` 一旦超过 46340 就先陷阱；折叠后不再有那条中间检查，所以只接
+/// `(N-1)² <= 2^31-1` 的形状（46341² > 2^31-1）。
+const RX_SQ_NMAX32: i64 = 46341;
 
 // IR 表的布局：全部放在 rx_try_while 里那块 `ce_zero_usize()`（256 格）中。
 // 节点表是 6 张平行的 24 格数组；语句表 3 张 16 格数组；其余是几个标量。
@@ -15653,6 +15669,56 @@ fn rx_rax_op_reg(code: *mut u8, c: usize, reg: usize, mul: bool) -> usize {
     return c + 3;
 }
 
+/// `mov dst,src`（64 位，两个操作数都是寄存器号；≥ 8 的走 REX）。
+///
+/// **REX 位**：`89 /r` 的 reg 字段是**源**（→ REX.R）、r/m 字段是**目的**（→ REX.B），
+/// 与 `rx_into_reg` 同一约定。闭式变体 6（平方和）用它搬 `cnt` / `i` 与中间量。
+fn rx_mov_rr(code: *mut u8, c: usize, dst: usize, src: usize) -> usize {
+    var rex: usize = 0x48;
+    if (src >= 8) {
+        rex = rex | 4; // REX.R：源在 reg 字段
+    }
+    if (dst >= 8) {
+        rex = rex | 1; // REX.B：目的在 r/m 字段
+    }
+    * (code + c) = rex as u8;
+    * (code + (c + 1)) = 0x89;
+    * (code + (c + 2)) = (0xc0 | ((src & 7) * 8) |(dst & 7)) as u8;
+    return c + 3;
+}
+
+/// `imul dst,src`（`dst = dst × src`，64 位有符号；OF/CF 正常置位）。
+/// `0f af /r` 的 reg 字段是**目的**（→ REX.R）、r/m 字段是**源**（→ REX.B）。
+fn rx_imul_rr(code: *mut u8, c: usize, dst: usize, src: usize) -> usize {
+    var rex: usize = 0x48;
+    if (dst >= 8) {
+        rex = rex| 4;
+    }
+    if (src >= 8) {
+        rex = rex | 1;
+    }
+    * (code + c) = rex as u8;
+    * (code + (c + 1)) = 0x0f;
+    * (code + (c + 2)) = 0xaf;
+    * (code + (c + 3)) = (0xc0 | ((dst & 7) * 8) |(src & 7)) as u8;
+    return c + 4;
+}
+
+/// `add dst,src`（64 位；`01 /r`：reg 字段是源 → REX.R，r/m 字段是目的 → REX.B）
+fn rx_add_rr(code: *mut u8, c: usize, dst: usize, src: usize) -> usize {
+    var rex: usize = 0x48;
+    if (src >= 8) {
+        rex = rex| 4;
+    }
+    if (dst >= 8) {
+        rex = rex | 1;
+    }
+    * (code + c) = rex as u8;
+    * (code + (c + 1)) = 0x01;
+    * (code + (c + 2)) = (0xc0 | ((src & 7) * 8) |(dst & 7)) as u8;
+    return c + 3;
+}
+
 /// `add rax,[rbp-slot]` / `imul rax,[rbp-slot]`
 fn rx_rax_op_mem(code: *mut u8, c: usize, slot: usize, mul: bool) -> usize {
     *(code + c) = 0x48;
@@ -15689,7 +15755,7 @@ fn rx_reg_op_rax(code: *mut u8, c: usize, reg: usize, op: usize) -> usize {
         *(code + c) = rx_rex(reg, 4); // imul r64,r/m64：目标是 reg 字段
         * (code + (c + 1)) = 0x0f;
         * (code + (c + 2)) = 0xaf;
-        * (code + (c + 3)) = (0xc0 | ((reg & 7) * 8)) as u8;
+        * (code + (c + 3)) = (0xc0| ((reg & 7) * 8)) as u8;
         return c + 4;
     }
     var opb: u8 = 0x01; // add r/m64,r64
@@ -17865,6 +17931,37 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
                 rx_wr(st, RX_CF, 2);
             }
         }
+        // 变体 6（附 644）：**平方和** `s = s + i*i` ⇒
+        //     Σ_{k=0}^{cnt-1}(i+k)² = cnt*i² + i*cnt*(cnt-1) + cnt*(cnt-1)*(2cnt-1)/6
+        // 形状：和变体 3（`s += a*i`）**互斥** —— 变体 3 要求 `*` 的一侧是字面量，
+        // 这里要求**两侧都是计数器变量**。
+        //
+        // 域（缺一条就整段不接；宁可少优化，不许算错）：
+        //   ① 累加器与计数器的**声明宽度同一类别**，且必须是 **i64 / i32**
+        //      （usize/u64 不接：`usize` 里可能存地址，折叠会打断自举链 —— 第 318 轮的教训）；
+        //   ② 上界是字面量且 `N <= RX_SQ_NMAX`（i32 走更紧的 RX_SQ_NMAX32，见常量的注释）；
+        //   ③ 运行时**入口值 `i >= 0`** —— 这条静态证明不了，所以在发射段发一条 `js`
+        //      回退到紧跟闭式块之后的**普通循环**（那条循环本来就照发，正好当兜底）。
+        if (rx_rd(st, RX_CF) == 0 and rx_rd(st, RX_K + s0) == RXK_BIN and rx_rd(st, RX_A + s0)
+            == 43 and rx_rd(st, RX_K + rx_lget(st, s0)) == RXK_VAR and rx_rd(st, RX_A + rx_lget(st,
+            s0)) == sym_acc and rx_rd(st, RX_K + rx_rget(st, s0)) == RXK_BIN and rx_rd(st, RX_A +
+            rx_rget(st, s0)) == 42 and rx_rd(st, RX_A + rx_rd(st, RX_CL)) == sym_cnt and sym_acc !=
+            sym_cnt) {
+            let q6 = rx_rget(st, s0);
+            let q6l = rx_lget(st, q6);
+            let q6r = rx_rget(st, q6);
+            if (rx_rd(st, RX_K + q6l) == RXK_VAR and rx_rd(st, RX_A + q6l) == sym_cnt and rx_rd(
+                st, RX_K + q6r) == RXK_VAR and rx_rd(st, RX_A + q6r) == sym_cnt) {
+                // 宽度类别取**两个提升变量自己的**（RX_VW），不是条件节点的类别：
+                // 累加器的写回检查、计数器的比较/自增检查都由它决定。
+                let wacc = rx_rd(st, RX_VW + rx_rd(st, RX_ST));
+                let wcnt = rx_rd(st, RX_VW + rx_rd(st, RX_ST + 1));
+                if (wacc == wcnt and n0 > 0 and ((wacc == RXW_I64 and n0 <= RX_SQ_NMAX) or (wacc
+                    == RXW_I32 and n0 <= RX_SQ_NMAX32))) {
+                    rx_wr(st, RX_CF, 6);
+                }
+            }
+        }
     }
     // 条件里的**循环不变量**（条件里读、循环体从不写的标量）搬进空闲寄存器：
     // `while (i < n)` 里的 n 原来是每个迭代读一次帧槽，现在只在进循环前读一次。
@@ -17903,6 +18000,9 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
     // `rax/rcx/rdx` 是暂存（提升变量用的是 rbx/r12–r15，不冲突）。
     var cf_patch: usize = usize_max();
     var cf_jskip: usize = usize_max();
+    /// 变体 6 的**回退**跳转位置（`js`）与它的目标（闭式块之后的普通循环入口）。
+    var cf_jback: usize = usize_max();
+    var cf_lstart: usize = 0;
     if (rx_rd(st, RX_CF) != 0) {
         let sreg = rx_rd(st, RX_VR + rx_rd(st, RX_ST));
         let ireg = rx_rd(st, RX_VR + rx_rd(st, RX_ST + 1));
@@ -17996,6 +18096,56 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             // 负偏移的 32 位补码（不能写 `0 - …`：usize 会溢出）
             put32le(code, c + 4, (4294967296 - 8 * (vslot + 1)) as u32);
             c += 8;
+        } else if (cfk == 6) {
+            // 变体 6（附 644）：**平方和**。
+            // 入口状态与其它变体一致：`rax = nb`（上界）、`rcx = i`（入口值）、`rdx = cnt = nb - i`
+            // （`cnt <= 0` 已经在上面 `jle` 跳走了）。出口必须留下：**`rax = S`、`rdx = cnt`**
+            // —— 后面共用的 `add sreg, rax` / `jo` / 宽度检查 / `add ireg, rdx` 靠这两条。
+            //
+            // **运行时守卫 `i < 0` ⇒ 回退到普通循环**（这是本变体唯一的额外分支）：
+            // 静态上只能证明"`i >= 0` 时 `cnt <= N`、所有中间量都在 i64 里"；`i < 0` 时
+            // `cnt = N - i` 没有上界，`cnt*(cnt-1)*(2cnt-1)`（= 6C）会比结果大 6 倍，
+            // 于是可能在**参考不溢出**的输入上假陷阱。这种输入不能算错、也不能假 panic，
+            // 只能整段让给普通循环。闭式块之后紧跟的那条循环本来就是兜底路径（以前是死代码）。
+            c = rx_cmp_reg_imm(code, c, 1, 0); // cmp rcx,0
+            cf_jback = c;
+            * (code + c) = 0x0f; // js rel32：i < 0 → 普通循环入口（cf_lstart，稍后回填）
+            * (code + (c + 1)) = 0x88;
+            put32le(code, c + 2, 0);
+            c += 6;
+            // 暂存只用 r8–r11 + rax/rcx/rdx（都是 caller-saved；这块直落代码里没人依赖它们，
+            // 而提升变量住在 rbx/r12–r15，不冲突）。
+            // ① `A + B = cnt*i² + i*cnt*(cnt-1)`，用 `t1 = i*cnt` 串起来
+            c = rx_mov_rr(code, c, 11, 2); // r11 = cnt
+            c = rx_mov_rr(code, c, 10, 1); // r10 = i
+            c = rx_imul_rr(code, c, 10, 11); // r10 = t1 = i*cnt
+            c = rx_mov_rr(code, c, 8, 11); // r8 = cnt
+            c = rx_reg_imm8(code, c, 8, 45, 1); // r8 = cnt-1
+            c = rx_mov_rr(code, c, 9, 10); // r9 = t1
+            c = rx_imul_rr(code, c, 9, 1); // r9 = A = cnt*i²
+            c = rx_mov_rr(code, c, 0, 10); // rax = t1
+            c = rx_imul_rr(code, c, 0, 8); // rax = B = i*cnt*(cnt-1)
+            c = rx_add_rr(code, c, 0, 9); // rax = A+B（A+B = S-C <= S，装得下）
+            // ② `C = cnt*(cnt-1)*(2cnt-1)/6`：`P = 6C` 必被 6 整除，`N <= 1.5e6` ⇒
+            //    `P <= 6.75e18 < 2^63-1`，所以 64 位有符号乘 + `idiv` 精确、不陷阱。
+            c = rx_mov_rr(code, c, 9, 11); // r9 = cnt
+            c = rx_imul_rr(code, c, 9, 8); // r9 = cnt*(cnt-1)
+            c = rx_mov_rr(code, c, 10, 11); // r10 = cnt
+            c = rx_add_rr(code, c, 10, 10); // r10 = 2cnt
+            c = rx_reg_imm8(code, c, 10, 45, 1); // r10 = 2cnt-1
+            c = rx_imul_rr(code, c, 9, 10); // r9 = P = cnt*(cnt-1)*(2cnt-1)
+            c = rx_mov_rr(code, c, 10, 0); // r10 = A+B
+            c = rx_mov_rr(code, c, 0, 9); // rax = P
+            * (code + c) = 0x31; // xor edx,edx（P >= 0 ⇒ 有符号/无符号同解）
+            * (code + (c + 1)) = 0xd2;
+            c += 2;
+            c = rx_reg_imm_mov(code, c, 1, 6); // mov rcx,6
+            * (code + c) = 0x48; // idiv rcx ⇒ rax = C
+            * (code + (c + 1)) = 0xf7;
+            * (code + (c + 2)) = 0xf9;
+            c += 3;
+            c = rx_add_rr(code, c, 0, 10); // rax = A+B+C = S
+            c = rx_mov_rr(code, c, 2, 11); // rdx = cnt（下面 `add ireg,rdx` 要用）
         } else {
             *(code + c) = 0x48; // imul rax, rdx, k
             * (code + (c + 1)) = 0x6b;
@@ -18041,6 +18191,9 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
     }
     // 3) **旋转过的循环**（条件第一次在顶部、之后都在底部）：每轮只剩一条**条件跳转**
     //    回边，省掉原来那条无条件 `jmp`（顶部 `cmp`+`jcc` 只走一次）。
+    //    变体 6 的 `js` 回退**就跳到这里**（闭式块之后紧接着的正是普通循环的入口，
+    //    所以这条回退不需要任何额外标签 —— 以前这段循环对已折叠的循环是死代码）。
+    cf_lstart = c;
     c = rx_cmp(code, c, st, cl, cr, cop);
     let jout = c;
     * (code + c) = 0x0f;
@@ -18114,6 +18267,11 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         // `jle` 的位置必须**实际记下来**，不能用固定偏移反推 —— `rx_ovf_j` 的陷阱序列是
         // 变长的（第 281 轮就栽在这里：少算 6 字节，跳到指令中间 ⇒ 段错误）。
         put32le(code, cf_jskip + 2, ((c as i64) - ((cf_jskip + 6) as i64)) as u32);
+        if (cf_jback != usize_max()) {
+            // 变体 6 的**回退**跳转（见发射段）：指向闭式块之后那条普通循环的入口
+            // （cf_lstart，也就是上面记录的那个 `cmp` 的第一条字节）。
+            put32le(code, cf_jback + 2, ((cf_lstart as i64) - ((cf_jback + 6) as i64)) as u32);
+        }
     }
     put32le(code, jout + 2, ((c as i64) - ((jout + 6) as i64)) as u32); // 出口回填
     k = 0;

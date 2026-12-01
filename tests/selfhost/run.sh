@@ -12102,6 +12102,167 @@ fi
 
 
 # ---------------------------------------------------------------------------
+# 99d) **闭式变体 6：平方和**（附 644）：`while (i < N) { s = s + i*i; i += 1; }`
+#      ⇒ `s += cnt*i² + i*cnt*(cnt-1) + cnt*(cnt-1)*(2cnt-1)/6`（O(1)）。
+#      验收四条：
+#      ① `opt_closedform_sq.z` 的**边界矩阵**与参考逐字节一致，18 个值全部**钉死**
+#         （N=0,1,2,3,7,100,1000 / 初值 / `<=` / 负入口 / 非闭式形态 / i32 / 1.5e6）；
+#      ② 真的变快（4 × 1.5e6 轮，普通循环 ~8ms、闭式 ~2ms）；
+#      ③ 溢出**必须陷阱**（i32 与 i64 累加器各一条，rc 与输出都比参考）；
+#      ④ **不许假陷阱**：负入口 `i = -2000000, N = 1` 的结果 2.666668666667e18 装得下，
+#         但公式里的 `cnt*(cnt-1)*(2cnt-1)` = 1.6e19 装不下 —— 没有 `js` 回退就会
+#         **假 panic**。这条钉的就是"`i < 0` 整段让给普通循环"。
+sqsrc="$ROOT/tests/selfhost/progs/opt_closedform_sq.z"
+"$Z" build "$sqsrc" -o "$TMP/cfsq.ref" >/dev/null 2>&1
+"$Z" build --cc=self "$sqsrc" -o "$TMP/cfsq.self" >/dev/null 2>&1
+if [ -x "$TMP/cfsq.ref" ] && [ -x "$TMP/cfsq.self" ]; then
+    chmod +x "$TMP/cfsq.ref" "$TMP/cfsq.self" 2>/dev/null
+    "$TMP/cfsq.ref" > "$TMP/cfsq.refout" 2>&1
+    "$TMP/cfsq.self" > "$TMP/cfsq.selfout" 2>&1
+    cat > "$TMP/cfsq.want" <<'ZW'
+0
+0
+1
+5
+91
+328350
+332833500
+1091
+255
+149
+7
+285
+340
+328351
+328350
+20542
+1124998875000250000
+1125001125000250000
+ZW
+    if diff -q "$TMP/cfsq.refout" "$TMP/cfsq.selfout" >/dev/null && diff -q "$TMP/cfsq.refout" "$TMP/cfsq.want" >/dev/null; then
+        ok "closed-form squares: 18 pinned values (N=0,1,2,3,7,100,1000 / non-zero starts / <= / negative entry / non-closed shape / i32 / 1.5e6) match the reference byte for byte"
+    else
+        bad "closed-form squares: output differs from the reference or from the pinned values"
+    fi
+else
+    bad "closed-form squares: build failed in one of the two channels"
+fi
+
+# 平方和的**溢出/回退**断言共用一个小工具：同一份源码跑两个通道，比 rc + 完整输出。
+cf6case() {
+    cnm=$1
+    cwant=$2
+    cgrep=$3
+    "$Z" build "$TMP/cf6_$cnm.z" -o "$TMP/cf6_$cnm.ref" >/dev/null 2>&1 || { bad "closed-form squares ($cnm): reference build failed"; return; }
+    "$Z" build --cc=self "$TMP/cf6_$cnm.z" -o "$TMP/cf6_$cnm.self" >/dev/null 2>&1 || { bad "closed-form squares ($cnm): self channel refused to build"; return; }
+    chmod +x "$TMP/cf6_$cnm.ref" "$TMP/cf6_$cnm.self" 2>/dev/null
+    cro=$("$TMP/cf6_$cnm.ref" 2>&1)
+    crv=$?
+    cso=$("$TMP/cf6_$cnm.self" 2>&1)
+    csv=$?
+    if [ "$crv" = "$csv" ] && [ "$cro" = "$cso" ] && [ "$csv" -eq "$cwant" ] && printf '%s' "$cso" | grep -q "$cgrep"; then
+        ok "closed-form squares ($cnm): identical to the reference (rc=$csv)"
+    else
+        bad "closed-form squares ($cnm): ref rc=$crv self rc=$csv; ref[$(printf '%s' "$cro" | head -1)] self[$(printf '%s' "$cso" | head -1)]"
+    fi
+}
+
+# ③ i32 累加器溢出：参考在第 k 轮 mid-width 检查时陷阱，折叠后必须在写回点同样陷阱。
+cat > "$TMP/cf6_ovf32.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var b: i32 = 0;
+    var j: i32 = 0;
+    while (j < 2000) { b = b + j * j; j += 1; }
+    io.print_int(b as i64); io.newline();
+    return 0;
+}
+ZE
+cf6case ovf32 134 "integer overflow"
+
+# ③ i64 累加器溢出（i64::MAX + Σ_{0..9} i² 装不下 ⇒ 两通道都必须陷阱）。
+cat > "$TMP/cf6_ovf64.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var b: i64 = 9223372036854775807;
+    var j: i64 = 0;
+    while (j < 10) { b = b + j * j; j += 1; }
+    io.print_int(b); io.newline();
+    return 0;
+}
+ZE
+cf6case ovf64 134 "integer overflow"
+
+# ③' i64 累加器**刚好不溢出**（i64::MAX - 307 + Σ_{0..9} i² = 285 ⇒ 装得下）：
+#     闭式算得出来就**不许**假陷阱（同样是"溢出语义与参考同解"的一半）。
+cat > "$TMP/cf6_near.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var b: i64 = 9223372036854775500;
+    var j: i64 = 0;
+    while (j < 10) { b = b + j * j; j += 1; }
+    io.print_int(b); io.newline();
+    return 0;
+}
+ZE
+cf6case near 0 "9223372036854775785"
+
+# ④ 负入口值：结果装得下、中间量装不下 ⇒ 必须回退，既不许假陷阱也不许算错。
+cat > "$TMP/cf6_neg.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var b: i64 = 0;
+    var j: i64 = -2000000;
+    while (j < 1) { b = b + j * j; j += 1; }
+    io.print_int(b); io.newline();
+    return 0;
+}
+ZE
+cf6case neg 0 "2666668666667000000"
+
+# ② 必须真的变快：4 条 1.5e6 轮的平方和（共 6e6 轮）。普通循环实测 ~8ms，闭式 ~2ms。
+cat > "$TMP/cfsqperf.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var a: i64 = 0;
+    var i: i64 = 0;
+    while (i < 1500000) { a = a + i * i; i += 1; }
+    var b: i64 = 0;
+    var j: i64 = 0;
+    while (j < 1500000) { b = b + j * j; j += 1; }
+    var c: i64 = 0;
+    var k: i64 = 0;
+    while (k < 1500000) { c = c + k * k; k += 1; }
+    var d: i64 = 0;
+    var m: i64 = 0;
+    while (m < 1500000) { d = d + m * m; m += 1; }
+    io.print_int(a + b + c + d); io.newline();
+    return 0;
+}
+ZE
+if "$Z" build --cc=self "$TMP/cfsqperf.z" -o "$TMP/cfsqperf.self" >/dev/null 2>&1; then
+    chmod +x "$TMP/cfsqperf.self" 2>/dev/null
+    sqout=$("$TMP/cfsqperf.self" 2>&1)
+    t0=$(date +%s%N)
+    "$TMP/cfsqperf.self" >/dev/null 2>&1 || true
+    t1=$(date +%s%N)
+    sqms=$(( (t1 - t0) / 1000000 ))
+    if [ "$sqout" = "4499995500001000000" ] && [ "$sqms" -le 6 ]; then
+        ok "closed-form squares: really faster (6e6 square-sum iterations in ${sqms}ms; the plain loop needs ~8ms)"
+    else
+        bad "closed-form squares: correct but not faster (${sqms}ms for 6e6 iterations, out=$sqout)"
+    fi
+else
+    bad "closed-form squares: perf program refused by the self channel"
+fi
+
+
+# ---------------------------------------------------------------------------
 # 99c) **`@print_f` 的诚实性与定点小数段**（M3-288 第 3xx 轮）：`io.print_float`
 #      现在打 `%g` 在 |v| ∈ [0, 1e6) 上的**定点段**（整数 + 小数），与参考通道逐字节一致；
 #      **只有**指数形式（|v| >= 1e6、|v| < 1e-4）与 NaN/±inf 才 `ud2`（SIGILL / rc=132），

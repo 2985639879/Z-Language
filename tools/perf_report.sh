@@ -65,10 +65,35 @@ import std.io;
 fn fib(n: i64) -> i64 { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }
 fn main() -> i32 { io.print_int(fib(35)); io.newline(); return 0; }
 Z
+# `s += i*i`（闭式变体 6，附 644）：平方和的中间量长得比结果快，所以静态上界只到
+# N = 1.5e6（见 std/selfexpr.z 的 RX_SQ_NMAX）；跑 4 条这样的循环，把它抬到 6e6 轮，
+# 免得被进程启动时间淹没。四条各自 ≤ 1.13e18，加起来 4.5e18 仍在 i64 里。
+mk b6.z <<'Z'
+module main;
+import std.io;
+fn main() -> i32 {
+    var a: i64 = 0;
+    var i: i64 = 0;
+    while (i < 1500000) { a = a + i * i; i += 1; }
+    var b: i64 = 0;
+    var j: i64 = 0;
+    while (j < 1500000) { b = b + j * j; j += 1; }
+    var c: i64 = 0;
+    var k: i64 = 0;
+    while (k < 1500000) { c = c + k * k; k += 1; }
+    var d: i64 = 0;
+    var m: i64 = 0;
+    while (m < 1500000) { d = d + m * m; m += 1; }
+    io.print_int(a + b + c + d);
+    io.newline();
+    return 0;
+}
+Z
 
 echo "== 性能记分板（交错 A/B，min-of-5；<1.00x = 自举更快） =="
 bench sum_i        "$TMP/b1.z" 5
 bench sum_const    "$TMP/b2.z" 5
 bench sum_weighted "$TMP/b3.z" 5
 bench sum_inv      "$TMP/b4.z" 5
+bench sum_sq       "$TMP/b6.z" 5
 bench fib35        "$TMP/b5.z" 5
