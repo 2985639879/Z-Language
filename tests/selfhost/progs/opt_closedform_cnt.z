@@ -126,5 +126,35 @@ fn main() -> i32 {
     }
     io.print_int(w as i64);
     io.newline();
+    // **乘积溢出但累加器初值抵消**（附 651）：变体 5 的 `cnt*v = 3*2^62` 超出 i64，
+    // 但 `s0 = i64::MIN` 把每一轮都拉回范围内 ⇒ 参考不陷阱、给 2^62。我们以前会**假陷阱**。
+    var cv: i64 = 4611686018427387904;
+    var cs: i64 = 0 - 9223372036854775807 - 1;
+    var ci: i64 = 0;
+    while (ci < 3) {
+        cs = cs + cv;
+        ci += 1;
+    }
+    io.print_int(cs);
+    io.newline();
+    // 同款（i32）：`cnt*v = 3*2^30` 超出 i32，终值 2^30 装得下
+    var dv: i32 = 1073741824;
+    var ds: i32 = 0 - 2147483647 - 1;
+    var di: i32 = 0;
+    while (di < 3) {
+        ds = ds + dv;
+        di += 1;
+    }
+    io.print_int(ds as i64);
+    io.newline();
+    // 变体 3（i32）：`a*sum = 127 * Σ_{0..7119} i` 越过 i32，终值落回 1071158632
+    var es: i32 = 0 - 2147483647 - 1;
+    var ei: i32 = 0;
+    while (ei < 7120) {
+        es = es + 127 * ei;
+        ei += 1;
+    }
+    io.print_int(es as i64);
+    io.newline();
     return 0;
 }

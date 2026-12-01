@@ -18067,6 +18067,10 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
     /// 与它们共同的目标（闭式块之后那条普通循环的入口，见下面的 `cf_lstart`）。
     var cf_jlow: usize = usize_max();
     var cf_jov: usize = usize_max();
+    /// 变体 3/5 的**乘法中间量**溢出（`a*sum` / `cnt*v` 超出 i64）时的回退跳转：
+    /// 乘积溢出**不等于**参考会陷阱（尾项与累加器初值可能相互抵消，见附 651），
+    /// 所以只能整段让给普通循环。
+    var cf_jmul: usize = usize_max();
     var cf_lstart: usize = 0;
     if (rx_rd(st, RX_CF) != 0) {
         let sreg = rx_rd(st, RX_VR + rx_rd(st, RX_ST));
@@ -18197,13 +18201,24 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
                 * (code + (c + 2)) = 0xc0;
                 * (code + (c + 3)) = kvc as u8;
                 c += 4;
-                // **乘法自身的溢出也必须抓**（附 649）：`a` 可达 ±127，`sum` 已到 2e18 量级
-                // 时 `a*sum` 会溢出 i64；而结尾那条 `jo`（盯 `s += sum`）看不到这个中段。
-                // 判据同源：`i >= 0` 时每轮加的是 `a*(i+k)`，与 `a` 同号 ⇒ 部分和单调
-                // ⇒ 总和不装得下就必在某一轮陷阱。
-                c = rx_mul_chk(code, c, 0, acls, ctx, err);
-                if (*err) {
-                    return false;
+                // **乘法中间量也要管**（附 649/650）：`a` 可达 ±127，`sum` 已到 2e18 量级
+                // 时 `a*sum` 会溢出 i64，而结尾那条 `jo`（盯 `s += sum`）看不到这个中段。
+                // 但**乘积溢出 ≠ 参考必陷阱**：尾项同号 ⇒ 部分和单调，两端是 `s0` 与
+                // `s0 + a*sum` —— 累加器初值反向时可以**抵消**（附 651 的实测：
+                // `s0 = i64::MIN, a = 2^62, cnt = 3` 参考 rc=0 给 4611686018427387904）。
+                // 所以 i64 上**只能回退**；窄类型（i32）不同：`|乘积| > 2^63` 时
+                // `|终值| >= 2^63 - 2^31 >> i32::MAX` ⇒ 参考必陷阱 ⇒ 那里直接陷阱。
+                if (acls == RXW_I32) {
+                    c = cg_ovf_site(code, c, ctx, 0x80, err); // jo → 陷阱
+                    if (*err) {
+                        return false;
+                    }
+                } else {
+                    cf_jmul = c;
+                    * (code + c) = 0x0f; // jo rel32 → 回退（cf_lstart，稍后回填）
+                    * (code + (c + 1)) = 0x80;
+                    put32le(code, c + 2, 0);
+                    c += 6;
                 }
             }
         } else if (cfk == 5) {
@@ -18221,12 +18236,21 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
             // 负偏移的 32 位补码（不能写 `0 - …`：usize 会溢出）
             put32le(code, c + 4, (4294967296 - 8 * (vslot + 1)) as u32);
             c += 8;
-            // **同一个口子**（附 649）：`v` 是运行期量，`cnt*v` 可以溢出 i64，而结尾的
-            // `jo` 只看 `s += cnt*v`。判据同源：每轮加的都是 `v`（同一个值）⇒ 部分和单调
-            // ⇒ 总和不装得下就必在某一轮陷阱。
-            c = rx_mul_chk(code, c, 0, acls, ctx, err);
-            if (*err) {
-                return false;
+            // **同一个口子**（附 649/650）：`v` 是运行期量，`cnt*v` 可以溢出 i64，而结尾
+            // 的 `jo` 只看 `s += cnt*v`。同样地，乘积溢出**不等于**参考会陷阱
+            // （`s0` 反向可抵消）⇒ i64 上一律**回退**；i32 上 `|乘积| > 2^63` 时终值必然
+            // 远在 i32 之外 ⇒ 直接陷阱。
+            if (acls == RXW_I32) {
+                c = cg_ovf_site(code, c, ctx, 0x80, err); // jo → 陷阱
+                if (*err) {
+                    return false;
+                }
+            } else {
+                cf_jmul = c;
+                * (code + c) = 0x0f; // jo rel32 → 回退
+                * (code + (c + 1)) = 0x80;
+                put32le(code, c + 2, 0);
+                c += 6;
             }
         } else if (cfk == 6) {
             // 变体 6（附 644）：**平方和**。
@@ -18463,6 +18487,9 @@ fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: 
         }
         if (cf_jov != usize_max()) {
             put32le(code, cf_jov + 2, ((cf_lstart as i64) - ((cf_jov + 6) as i64)) as u32);
+        }
+        if (cf_jmul != usize_max()) {
+            put32le(code, cf_jmul + 2, ((cf_lstart as i64) - ((cf_jmul + 6) as i64)) as u32);
         }
     }
     put32le(code, jout + 2, ((c as i64) - ((jout + 6) as i64)) as u32); // 出口回填

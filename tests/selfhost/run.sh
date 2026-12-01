@@ -12597,9 +12597,14 @@ if [ -x "$TMP/cnt.ref" ] && [ -x "$TMP/cnt.self" ]; then
 700
 328350
 -12502490
+4611686018427387904
+1073741824
+1071158632
 ZW
     if diff -q "$TMP/cnt.refout" "$TMP/cnt.selfout" >/dev/null && diff -q "$TMP/cnt.refout" "$TMP/cnt.want" >/dev/null; then
-        ok "closed-form negative counter: 13 pinned values (v1/v2/v3/v5/v6/v7 with a negative entry, plus the positive-entry controls and an i32 case) match the reference byte for byte"
+        # 末 3 行是附 651 的**抵消**用例：乘积（`cnt*v` / `a*sum`）超出声明宽度，
+        # 但累加器初值反向把它们拉回范围内 ⇒ 参考不陷阱，我们也必须算对（曾经假陷阱）。
+        ok "closed-form negative counter: 16 pinned values (v1/v2/v3/v5/v6/v7 with a negative entry, positive-entry controls, an i32 case, and 3 multiplication-cancellation cases) match the reference byte for byte"
     else
         bad "closed-form negative counter: output differs from the reference or from the pinned values"
     fi
@@ -12713,6 +12718,20 @@ fn main() -> i32 {
 }
 ZE
 pq cnt_mul5 134 "integer overflow"
+# **抵消**（附 651）：`a*sum` 超出 i64，但 `s0 = i64::MIN` 让每一轮都落在范围内 ⇒
+# 参考 rc=0 给出终值；我们必须把这段让给普通循环（回退）而不是陷阱。
+cat > "$TMP/px_cnt_cancel3.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var s: i64 = 0 - 9223372036854775807 - 1;
+    var i: i64 = 0;
+    while (i < 3200000000) { s = s + 2 * i; i += 1; }
+    io.print_int(s); io.newline();
+    return 0;
+}
+ZE
+pq cnt_cancel3 0 "^1016627959945224192$"
 
 
 # ---------------------------------------------------------------------------
