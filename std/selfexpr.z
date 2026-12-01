@@ -25090,7 +25090,9 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             if (not tf64 and (cop == 43 or cop == 45)) {
                 var fv: usize = 0;
                 let fe_ = fe_div_lit(src, *pos, &mut fv);
-                if (fe_ > 0 and fv <= 2147483647) {
+                // 右值是**完整表达式**：字面量后面还有运算符（`s += 2 * i` / `s += 2 + 3`）
+                // ⇒ 它不是整个右值，必须让给 fe_expr（附 655 的误拒就是缺了这一问）。
+                if (fe_ > 0 and fv <= 2147483647 and fe_lit_ends_stmt(src, fe_)) {
                     c = cg_ld_q(code, c, *(ctx + FE_CTX_VBASE + olds)); // 旧值 → rax
                     * (code + c) = 0x48;
                     if (cop == 43) {
@@ -25181,7 +25183,10 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 var dc8: usize = 0;
                 var lit8: bool = false;
                 if (not tf64 and (cop == 47 or cop == 37)) {
-                    if (fe_div_lit(src, rstart8, &mut dc8) != 0) {
+                    var dce = fe_div_lit(src, rstart8, &mut dc8);
+                    // 除数必须**就是**整个右值：`s /= 7 * 2` / `s /= 7 + 2` 的除数是 14 / 9，
+                    // 不是 7。少了这一问 ⇒ 静默错值（参考 7/11、自举 14/14，附 655）。
+                    if (dce != 0 and fe_lit_ends_stmt(src, dce)) {
                         var pe8 = *pos;
                         ce_skip_ws(src, &mut pe8);
                         let ts8 = fe_sym_find(so, sl, *ns, src, vo, vl);
@@ -25978,7 +25983,9 @@ fn fe_cmp(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
         // 无符号性只看**左**操作数（一个 < 2^31 的正字面量永远不是宽值）。
         var litv: usize = 0;
         let litend = fe_div_lit(src, rstart, &mut litv);
-        if (litend > 0 and litv <= 2147483647) {
+        // `<` 的右操作数是**整个加法表达式**（比较比算术都松）：`x < 2 * i` / `x < 2 + 3`
+        // 里的 `2` 不能当立即数比较，否则条件被截断、剩下的运算符落到语句分发器（误拒）。
+        if (litend > 0 and litv <= 2147483647 and fe_lit_ends_cmp(src, litend)) {
             var lw = false;
             if (fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend)) {
                 lw = true;
@@ -26308,6 +26315,13 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 }
                 rend += 1;
             }
+            // **字面量必须是"整个乘法项"**：`*` `/` `%` 比 `+`/`-` 更紧（parser 的
+            // parseMul 在 parseAdd 之内），所以 `s + 2 * i` 的语义是 `s + (2 * i)`。
+            // 若字面量后面紧跟这三种运算符，这条 `add/sub rax, imm32` 折叠**必须让给
+            // fe_mul** —— 否则表达式会在 `2` 处提前收尾，语句被截成 `s = s + 2`，
+            // 剩下的 `* i;` 落到语句分发器 ⇒ 合法程序被 E0901 误拒（附 655）。
+            // `<<`/`>>`/`&`/`|`/`^`/比较都比 `+` 松，`;` `)` `,` 是正常收尾，不用管。
+            var rpure = rdigits > 0 and not fe_mul_follows(src, rend);
             var lend2 = lend;
             while (lend2 > lstart and (src[lend2 - 1] == 32 or src[lend2 - 1] == 9)) {
                 lend2 -= 1;
@@ -26323,7 +26337,7 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 }
                 lq += 1;
             }
-            if (rdigits > 0 and rdigits <= 10 and lbare and fe_ptr_operand_w(ctx, src, so, sl, *ns,
+            if (rpure and rdigits <= 10 and lbare and fe_ptr_operand_w(ctx, src, so, sl, *ns,
                 lstart, lend) == 0 and fe_ptr_operand_w(ctx, src, so, sl, *ns, *pos, rend) == 0 and
                 not fe_range_is_f64(src, lstart, rend, so, sl, *ns, ctx)) {
                 let lwc1 = fe_range_wcode(src, lstart, lend2, so, sl, *ns, ctx);
@@ -27156,6 +27170,69 @@ fn fe_div_lit_end_ok(t: u8) -> bool {
     }
     if (t == 63 or t == 58) {
         return true; // ? :
+    }
+    return false;
+}
+
+/// 字面量后面紧跟着**同级或更紧**的乘法运算符（`*` `/` `%`）吗？
+///
+/// `+`/`-` 的右操作数必须是**整个乘法项**（parser：parseMul 在 parseAdd 之内），
+/// 所以 `x + 2 * i` 里的 `2` 不能当"整项字面量"折叠 —— 那样表达式会在 `2` 处收尾、
+/// 语句被截成 `x = x + 2`。比 `*` 松的 `<< & | ^` 与比较都不影响本层，不用管。
+fn fe_mul_follows(src: str, p0: usize) -> bool {
+    var t = p0;
+    ce_skip_ws(src, &mut t);
+    if (t >= @len(src)) {
+        return false;
+    }
+    let c = src[t];
+    return (c == 42 or c == 47 or c == 37); // * / %
+}
+
+/// 字面量后面就是**语句/子句的终点**吗？（`;` `)` `]` `}` `,` 或 EOF）
+///
+/// 所有"把十进制字面量直接当立即数"的快路径（`x += <lit>`、`x /= <lit>`）都必须先问这个：
+/// 复合赋值的右值是一个**完整表达式**，字面量后面只要还有运算符，它就**不是**整个右值。
+/// 少这一问的后果是**静默错值**：`s /= 7 * 2` 会按 7 去算（参考 14、自举 7），
+/// `s /= 7 + 2` 按 7（参考 9）。见附 655。
+fn fe_lit_ends_stmt(src: str, p0: usize) -> bool {
+    var t = p0;
+    ce_skip_ws(src, &mut t);
+    if (t >= @len(src)) {
+        return true;
+    }
+    let c = src[t];
+    return (c == 59 or c == 41 or c == 93 or c == 125 or c == 44); // ; ) ] } ,
+}
+
+/// 字面量后面就是**比较操作数**的终点吗？
+///
+/// 比较比 `+ - * / % & | ^ <<` **都松**（parser：parseComparison 在所有算术之外），
+/// 所以 `<` 的右操作数必须是"整个加法表达式"：`x < 2 * i` 里的 `2` 不能当立即数比较
+/// （否则条件被截成 `x < 2`，剩下的 `* i` 落到语句分发器 ⇒ 合法程序被误拒，附 655）。
+/// 允许的收尾：语句/括号类终点，以及比比较**更松**的 `? :`、`&&`、`||`、`and`/`or`。
+fn fe_lit_ends_cmp(src: str, p0: usize) -> bool {
+    var t = p0;
+    ce_skip_ws(src, &mut t);
+    if (t >= @len(src)) {
+        return true;
+    }
+    let c = src[t];
+    if (c == 59 or c == 41 or c == 93 or c == 125 or c == 44) {
+        return true; // ; ) ] } ,
+    }
+    if (c == 63 or c == 58) {
+        return true; // ? :
+    }
+    if (c == 38 and t + 1 < @len(src) and src[t + 1] == 38) {
+        return true; // &&
+    }
+    if (c == 124 and t + 1 < @len(src) and src[t + 1] == 124) {
+        return true; // ||
+    }
+    // `and` / `or` 关键字：比比较松，也是合法收尾
+    if (kw_at(src, t, "and") or kw_at(src, t, "or")) {
+        return true;
     }
     return false;
 }

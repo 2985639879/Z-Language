@@ -12735,6 +12735,92 @@ pq cnt_cancel3 0 "^1016627959945224192$"
 
 
 # ---------------------------------------------------------------------------
+# 99h) **语句扫描器：字面量开头的乘法项**（附 655）：`s = s + 2 * i;` 这类"[字面量] × [变量]"
+#      出现在**加法右操作数 / 复合赋值右值 / 比较右操作数**时，都有"把字面量当立即数"的
+#      快路径（`add rax,imm32` / `cmp rcx,imm32` / 常量除数削减）。它们以前只看"后面还是
+#      不是数字"就收工 ⇒ 句子在字面量处被截断：
+#        · `s = s + 2 * i;`      ⇒ 剩下的 `* i;` 落到语句分发器 ⇒ **合法程序被 E0901 误拒**
+#        · `s /= 7 * 2;`         ⇒ 按 7 去除 ⇒ **静默错值**（参考 2、以前 5）
+#        · `s /= 7 / 2;`         ⇒ 按 7 去除 ⇒ **静默错值**（参考 2、以前 1）
+#      修法（`fe_mul_follows` / `fe_lit_ends_stmt` / `fe_lit_ends_cmp`）：字面量后面若还有
+#      同层或更紧的运算符，就把整段让给通用表达式解析器。本节钉住 18 个值。
+ltvsrc="$ROOT/tests/selfhost/progs/lit_times_var.z"
+"$Z" build "$ltvsrc" -o "$TMP/ltv.ref" >/dev/null 2>&1
+"$Z" build --cc=self "$ltvsrc" -o "$TMP/ltv.self" >/dev/null 2>&1
+if [ -x "$TMP/ltv.ref" ] && [ -x "$TMP/ltv.self" ]; then
+    chmod +x "$TMP/ltv.ref" "$TMP/ltv.self" 2>/dev/null
+    "$TMP/ltv.ref" > "$TMP/ltv.refout" 2>&1
+    "$TMP/ltv.self" > "$TMP/ltv.selfout" 2>&1
+    cat > "$TMP/ltv.want" <<'ZW'
+4
+8
+14
+4
+8
+12
+16
+22
+34
+30
+35
+36
+2
+8
+2
+2
+lt
+4
+ZW
+    if diff -q "$TMP/ltv.refout" "$TMP/ltv.selfout" >/dev/null && diff -q "$TMP/ltv.refout" "$TMP/ltv.want" >/dev/null; then
+        ok "literal-times-variable: 18 pinned values (add / compound / compare contexts, incl. the two silent-wrong-value shapes s/=7*2 and s/=7/2) match the reference byte for byte"
+    else
+        bad "literal-times-variable: 自举与参考不一致"
+        diff "$TMP/ltv.refout" "$TMP/ltv.want" | head -6
+    fi
+else
+    bad "literal-times-variable: 构建失败（参考或自举）"
+fi
+# 同款形状的正向算例（陷阱/不误拒）
+cat > "$TMP/px_ltv_add.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var s: i64 = 0;
+    var i: i64 = 2;
+    s = s + 2 * i;
+    i += 1;
+    io.print_int(s);
+    io.newline();
+    return 0;
+}
+ZE
+pq ltv_add 0 "^4$"
+cat > "$TMP/px_ltv_div.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var s: i64 = 100;
+    s /= 7 * 2;
+    io.print_int(s);
+    io.newline();
+    return 0;
+}
+ZE
+pq ltv_div 0 "7"
+cat > "$TMP/px_ltv_cmp.z" <<'ZE'
+module main;
+import std.io;
+fn main() -> i32 {
+    var s: i64 = 3;
+    var i: i64 = 2;
+    if (s < 2 * i) { io.print("lt"); } else { io.print("ge"); }
+    io.newline();
+    return 0;
+}
+ZE
+pq ltv_cmp 0 "lt"
+
+# ---------------------------------------------------------------------------
 # 99c) **`@print_f` 的诚实性与定点小数段**（M3-288 第 3xx 轮）：`io.print_float`
 #      现在打 `%g` 在 |v| ∈ [0, 1e6) 上的**定点段**（整数 + 小数），与参考通道逐字节一致；
 #      **只有**指数形式（|v| >= 1e6、|v| < 1e-4）与 NaN/±inf 才 `ud2`（SIGILL / rc=132），

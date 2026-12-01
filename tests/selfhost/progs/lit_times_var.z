@@ -1,0 +1,98 @@
+// `--cc=self` 的**语句扫描器**：十进制字面量开头的乘法项（`2 * i`）在加法、复合赋值、
+// 比较这三种上下文里都必须被**完整吃掉**（附 655）。
+//
+// 背景：这些位置都有一条"把字面量直接当立即数"的快路径（`add rax,imm32` /
+// `cmp rcx,imm32` / 常量除数削减）。以前它们只看"字面量后面还是不是数字"就收工，
+// 于是 `s = s + 2 * i` 被截成 `s = s + 2`，剩下的 `* i;` 落到语句分发器 ⇒
+// **合法程序被 E0901 误拒**；更糟的是 `s /= 7 * 2` 会按 7 去除 ⇒ **静默错值**。
+//
+// 本用例把每条形状都钉住一个值；参考通道与自举通道必须逐字节一致。
+module main;
+import std.io;
+
+fn main() -> i32 {
+    var i: i64 = 2;
+    var x: i64 = 3;
+    var s: i64 = 0;
+
+    // 1) 加法右操作数是"字面量 × 变量"（以前整份程序被误拒）
+    s = s + 2 * i;
+    io.print_int(s);
+    io.newline();
+    // 2) 反过来写（对照：一直正常）
+    s = s + i * 2;
+    io.print_int(s);
+    io.newline();
+    // 3) 字面量 × 别的变量
+    s = s + 2 * x;
+    io.print_int(s);
+    io.newline();
+    // 4) 不带 `+`：`s = 2 * i`
+    s = 2 * i;
+    io.print_int(s);
+    io.newline();
+    // 5) `let` 初始化式
+    let t: i64 = 2 * i;
+    s = s + t;
+    io.print_int(s);
+    io.newline();
+    // 6) 复合赋值 `+=`
+    s += 2 * i;
+    io.print_int(s);
+    io.newline();
+    // 7) 括号包起来（对照：一直正常）
+    s = s + (2 * i);
+    io.print_int(s);
+    io.newline();
+    // 8) 字面量 × 字面量
+    s = s + 2 * 3;
+    io.print_int(s);
+    io.newline();
+    // 9) 嵌套：`2 * 3 * i`
+    s = s + 2 * 3 * i;
+    io.print_int(s);
+    io.newline();
+    // 10) 减法右操作数
+    s = s - 2 * i;
+    io.print_int(s);
+    io.newline();
+    // 11) `+=` 的右值是加法表达式（不能只吃 `2`）
+    s += 2 + 3;
+    io.print_int(s);
+    io.newline();
+    // 12) `+=` 的右值是除法
+    s += 2 / i;
+    io.print_int(s);
+    io.newline();
+    // 13) **曾经静默错值**：`s /= 7 * 2` 的除数是 14（以前按 7 算）
+    s /= 7 * 2;
+    io.print_int(s);
+    io.newline();
+    // 14) `*=` 的右值是乘法项
+    s *= 2 * i;
+    io.print_int(s);
+    io.newline();
+    // 15) **曾经静默错值**：`s /= 7 / 2` 的除数是 3（以前按 7 算）
+    s /= 7 / 2;
+    io.print_int(s);
+    io.newline();
+    // 16) `%=` 的右值是乘法项
+    s %= 7 * 2;
+    io.print_int(s);
+    io.newline();
+    // 17) 比较的右操作数是"字面量 × 变量"（以前被误拒）
+    if (s < 2 * i + 10) {
+        io.print("lt");
+    } else {
+        io.print("ge");
+    }
+    io.newline();
+    // 18) 循环条件里的同款形状
+    var k: i64 = 0;
+    while (k < 2 * i) {
+        k += 1;
+    }
+    io.print_int(k);
+    io.newline();
+    return 0;
+}
