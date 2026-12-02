@@ -303,9 +303,18 @@ fn ce_primary(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs:
         *err = true;
         return 0;
     }
+    // **先纯文本判上界，再逐位乘加**：旧版直接 `v = v*10 + d`（v 是 i64），
+    // 遇到 `9223372036854775808` 就在编译器自己身上 `z panic: integer overflow`。
+    var d1: usize = 0;
+    if (not fe_digits_span_ok(src, *pos, "9223372036854775807", &mut d1)) {
+        fe_diag("selfexpr", "error[E0901]: 十进制字面量超出该上下文可接受的范围：", src, *pos, d1 - *pos,
+            " 超过了 i64 上界 9223372036854775807（`--cc=self` 的常量表达式求值器用 i64 累加器）—— 参考实现同样拒绝这段源码");
+        * err = true;
+        return 0;
+    }
     var v: i64 = 0;
-    while (ce_peek(src, *pos) >= 48 and ce_peek(src, *pos) <= 57) {
-        v = (v * 10) + ((ce_peek(src, *pos) - 48) as i64);
+    while (*pos < d1) {
+        v = (v * 10) + ((src[*pos] - 48) as i64); // 上面已文本证明 ≤ i64 上界，此处不可能自陷
         * pos += 1;
     }
     return ce_new_num(vals, kinds, lhs, rhs, np, err, v);
@@ -954,9 +963,18 @@ fn cs_primary(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs:
         *err = true;
         return 0;
     }
+    // 同 `ce_primary`：**先纯文本判上界，再逐位乘加**（否则超 i64 的十进制字面量当场
+    // 在编译器自己身上 `z panic: integer overflow`，用户拿不到任何诊断）。
+    var d1: usize = 0;
+    if (not fe_digits_span_ok(src, *pos, "9223372036854775807", &mut d1)) {
+        fe_diag("selfexpr", "error[E0901]: 十进制字面量超出该上下文可接受的范围：", src, *pos, d1 - *pos,
+            " 超过了 i64 上界 9223372036854775807（`--cc=self` 的 `let`/`return` 求值器用 i64 累加器）—— 参考实现同样拒绝这段源码");
+        * err = true;
+        return 0;
+    }
     var v: i64 = 0;
-    while (ce_peek(src, *pos) >= 48 and ce_peek(src, *pos) <= 57) {
-        v = (v * 10) + ((ce_peek(src, *pos) - 48) as i64);
+    while (*pos < d1) {
+        v = (v * 10) + ((src[*pos] - 48) as i64); // 上面已文本证明 ≤ i64 上界，此处不可能自陷
         * pos += 1;
     }
     return ce_new_num(vals, kinds, lhs, rhs, np, err, v);
@@ -3203,9 +3221,19 @@ fn sx_primary(src: str, pos: *mut usize, kinds: *mut usize, vals: *mut i64, lhs:
         *err = true;
         return 0;
     }
+    // 同 `ce_primary` / `cs_primary`：**先纯文本判上界，再逐位乘加**。这一处是同型自陷的
+    // 第三份拷贝（`compile_struct_exit` 的表达式求值器）：`struct P { x: i64 } let p =
+    // P{ x: 9223372036854775808 };` 在 `--cc=self` 下同样让编译器自己 panic。
+    var d1: usize = 0;
+    if (not fe_digits_span_ok(src, *pos, "9223372036854775807", &mut d1)) {
+        fe_diag("selfexpr", "error[E0901]: 十进制字面量超出该上下文可接受的范围：", src, *pos, d1 - *pos,
+            " 超过了 i64 上界 9223372036854775807（`--cc=self` 的结构体表达式求值器用 i64 累加器）—— 参考实现同样拒绝这段源码");
+        * err = true;
+        return 0;
+    }
     var v: i64 = 0;
-    while (ce_peek(src, *pos) >= 48 and ce_peek(src, *pos) <= 57) {
-        v = (v * 10) + ((ce_peek(src, *pos) - 48) as i64);
+    while (*pos < d1) {
+        v = (v * 10) + ((src[*pos] - 48) as i64); // 上面已文本证明 ≤ i64 上界，此处不可能自陷
         * pos += 1;
     }
     return ce_new_num(vals, kinds, lhs, rhs, np, err, v);
@@ -8052,6 +8080,31 @@ fn fe_digits_le(src: str, d0: usize, d1: usize, lim: str) -> bool {
         k += 1;
     }
     return true; // 恰好相等
+}
+
+/// 十进制字面量 `src[p0..)` 的**范围判定**（纯文本，绝不做整数运算 —— 见 `fe_digits_le`）。
+/// `*d1` 一律写回数字串的结束位置（没有数字时 = `p0`），供调用方逐位乘加与诊断定位。
+/// 返回 `false` 表示：去掉前导零后仍 **> `lim`**（同长度十进制上界文本）。
+///
+/// 为什么需要这个函数：三处（外加 `sx_primary`）字面量求值器都是"边乘边判"的老写法 ——
+/// `v = v*10 + d`，累加器是 i64 或 usize，遇到 `9223372036854775808` / 20 位以上的十进制
+/// 就**在编译器自己身上** `z panic: integer overflow`（死的是编译器，不是被编的程序）。
+/// 修法与 `rx_digits` 同一套：先把整段数字**文本上**证明 ≤ 上界，证明得了才允许乘加，
+/// 证明不了就由调用方**具名拒绝**（E0901），既不自陷也不零诊断。
+fn fe_digits_span_ok(src: str, p0: usize, lim: str, d1: *mut usize) -> bool {
+    var p = p0;
+    while (p < @len(src) and src[p] >= 48 and src[p] <= 57) {
+        p += 1;
+    }
+    * d1 = p;
+    if (p == p0) {
+        return true; // 没有数字：由调用方按"这里不是字面量"另行拒绝
+    }
+    var z = p0;
+    while (z + 1 < p and src[z] == 48) {
+        z += 1; // 前导零不参与长度比较（`007` 是 7，不是 3 位数）
+    }
+    return fe_digits_le(src, z, p, lim);
 }
 
 /// **无标注局部量的初值宽度码**（参考实现 `int_infer_ladder` 的推断阶梯，
@@ -20634,9 +20687,31 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         neg9 = true;
                         * pos += 1;
                     }
-                    while (*pos < @len(src) and ce_peek(src, *pos) >= 48 and ce_peek(src, *pos)
-                        <= 57) {
-                        pv9 = (pv9 * 10) + ((ce_peek(src, *pos) - 48) as usize);
+                    // 模式字面量：**先纯文本证明 ≤ 2^64-1，再逐位乘加**（同 `rx_digits` 的手法）。
+                    // 上界必须按 **64 位无符号**判 —— `match x { 18446744073709551615 => … }`
+                    // 是合法模式，拿 i64 界去卡就是**假拒绝**；旧版干脆什么都不判，
+                    // `pv9 = pv9*10 + d`（usize）遇到 `-99999999999999999999` 这种 20 位十进制
+                    // 在编译器自己身上 `z panic: integer overflow`（参考实现给 E0103
+                    // integer pattern is out of range）。
+                    var dend9: usize = 0;
+                    if (not fe_digits_span_ok(src, *pos, "18446744073709551615", &mut dend9)) {
+                        fe_diag("selfexpr", "error[E0901]: match 模式的十进制字面量超出该上下文可接受的范围：", src, *pos,
+                            dend9 - *pos,
+                            " 超过了 64 位无符号上界 18446744073709551615（负号按补码表示，绝对值同样以这个上界为准）—— 参考实现同样拒绝（E0103 integer pattern is out of range）");
+                        * err = true;
+                        return c;
+                    }
+                    if (dend9 > *pos and pv9 != 0) {
+                        // `Enum.variant` / `.variant` 的下标后面又跟数字 —— 标识符扫描已经把数字
+                        // 吃掉了，所以这一支实际不可达；留着是**显式拒绝**而不是接着做
+                        // `pv9*10+d`（下标做基数会溢出，且语义本来就没有定义）。
+                        fe_diag("selfexpr", "error[E0901]: match 模式在变体/字段下标之后又出现了十进制数字：", src, *pos,
+                            dend9 - *pos, " 这种形状本后端不支持（参考实现同样拒绝）");
+                        * err = true;
+                        return c;
+                    }
+                    while (*pos < dend9) {
+                        pv9 = (pv9 * 10) + ((src[*pos] - 48) as usize); // 已文本证明 ≤ 2^64-1，不可能自陷
                         * pos += 1;
                     }
                     if (neg9 and pv9 != 0) {

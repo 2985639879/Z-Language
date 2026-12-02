@@ -15233,6 +15233,187 @@ else
     bad "i64::MIN accumulation over 3 iterations" "$imt"
 fi
 
+# ---------------------------------------------------------------------------
+# 151) **另外三处仍在的编译期自陷**（M3-291 附 662）：十进制字面量求值全是
+#      `v = v*10 + d` 的老写法，累加器分别是 i64 / i64 / usize。遇到超大十进制
+#      （20 位以上，或恰好 2^63）就**在编译器自己身上** `z panic: integer overflow` ——
+#      死的是编译器，不是被编的程序。它们都只在参考通道**已经报错拒绝**的非法输入上触发，
+#      但"参考给诊断、我们 panic"仍然比诊断糟得多。
+#
+#      修法照上一轮 `rx_digits` 的成功做法（助手 `fe_digits_span_ok`）：扫出数字 span →
+#      跳前导零 → 与上界**文本**比较（i64 用 `9223372036854775807`；usize 用
+#      `18446744073709551615`，按 **64 位无符号**判，不拿 i64 界去卡）→ 证明得了才逐位乘加；
+#      超上界就**具名拒绝**（E0901，说清"字面量超出该上下文可接受的范围"），不自陷、不零诊断。
+#        a `ce_primary`    （`compile_expr_exit` 兜底层，i64）
+#          触发：文件内容只有 `9223372036854775808`
+#        b `cs_primary`    （`compile_prog_exit` / `compile_flow_exit` 层，i64）
+#          触发：`let x = 9223372036854775808; return x;`（无 `fn`）
+#        c `fe_block_inner`（`match` 模式里的十进制字面量，**usize** 累加器）
+#          触发：`match a { -99999999999999999999 => … }`
+#        d `sx_primary`    （`compile_struct_exit` 层，i64；同型的第四份拷贝 —— 本节顺带
+#          修掉的活体自陷，不是上轮点名的三处，但一模一样：`struct P { x: i64 }` +
+#          `let p = P{ x: 9223372036854775808 };` 过去同样 panic）
+#
+#      每条钉四件事：① 参考通道 rc=1 且带 `error[E…]`（不是崩溃）；
+#      ② 我们（`z build --cc=self`）的 rc **与参考一致**（=1）；③ 日志里**没有** `z panic`；
+#      ④ 日志里**有具名** `error[E09xx]`，且措辞点名"超出该上下文可接受的范围"。
+#      另外再用**自举出来的** `zself` 直接把同一份源码喂进去（那才是跑这段代码的产物），
+#      只要求"不 panic + 具名诊断"（它的失败码是 calc 的 2，与参考的 1 不同，属既有约定）。
+#      末尾两条**正向对照**防"一刀切假拒绝"：i64 上界本身 `9223372036854775807` 必须照旧
+#      编得过、两通道 stdout 逐字节相同；19 位的负模式 `-9223372036854775807` 也必须照旧
+#      编得过并命中 `min` 分支（`fe_digits_span_ok` 只拒绝**真超界**的字面量）。
+echo "== 151) compile-time self-traps: over-large decimal literals in four primary-parsers =="
+
+# 触发输入（全部是参考通道**必然拒绝**的源码，故只比 rc + 诊断，不比产物）
+cat > "$TMP/lt_a.z" <<'ZEOF'
+9223372036854775808
+ZEOF
+cat > "$TMP/lt_b.z" <<'ZEOF'
+let x = 9223372036854775808; return x;
+ZEOF
+cat > "$TMP/lt_c.z" <<'ZEOF'
+module main;
+import std.io;
+
+fn main() -> i32 {
+    let a: i32 = 1;
+    match a {
+        -99999999999999999999 => { return 1; }
+        else => { return 0; }
+    }
+}
+ZEOF
+cat > "$TMP/lt_d.z" <<'ZEOF'
+struct P { x: i64 }
+let p = P{ x: 9223372036854775808 };
+return p.x;
+ZEOF
+
+lst_bad=0
+lst_n=0
+for lt in a b c d; do
+    lst_n=$((lst_n + 1))
+    ltfile="$TMP/lt_$lt.z"
+    ltbad=""
+    rm -f "$TMP/lt.ref" "$TMP/lt.self"
+    "$Z" build "$ltfile" -o "$TMP/lt.ref" >"$TMP/lt.rlog" 2>&1
+    ltrc=$?
+    "$Z" build --cc=self "$ltfile" -o "$TMP/lt.self" >"$TMP/lt.slog" 2>&1
+    ltsc=$?
+    if [ "$ltrc" -ne 1 ]; then
+        ltbad="reference channel did not reject this source (rc=$ltrc, expected 1/error(s))"
+    elif ! grep -q "error\[E" "$TMP/lt.rlog"; then
+        ltbad="reference channel rejected it WITHOUT any error[E...] diagnostic"
+    elif [ "$ltsc" -ne "$ltrc" ]; then
+        ltbad="rc mismatch: reference rc=$ltrc, --cc=self rc=$ltsc"
+    elif grep -q "z panic" "$TMP/lt.slog"; then
+        ltbad="--cc=self self-trapped at COMPILE time: $(grep -m1 'z panic' "$TMP/lt.slog")"
+    elif ! grep -q "error\[E09" "$TMP/lt.slog"; then
+        ltbad="--cc=self refused with NO named error[E09xx]: $(head -2 "$TMP/lt.slog" | tr '\n' ' ')"
+    elif ! grep -q "超出该上下文可接受的范围" "$TMP/lt.slog"; then
+        ltbad="--cc=self diagnostic does not name the out-of-range literal: $(grep -m1 'error\[E09' "$TMP/lt.slog" | cut -c1-160)"
+    fi
+    # 自举出来的编译器（zself）也得拒绝而不是 panic
+    if [ -z "$ltbad" ]; then
+        ltbin=""
+        if [ -x "$TMP/zself" ]; then ltbin="$TMP/zself"; elif [ -x "$ROOT/zig-out/bin/zself" ]; then ltbin="$ROOT/zig-out/bin/zself"; fi
+        if [ -n "$ltbin" ]; then
+            rm -f "$TMP/lt.zself"
+            "$ltbin" "$TMP/lt.zself" "@$ltfile" >"$TMP/lt.zlog" 2>&1
+            ltzrc=$?
+            if [ "$ltzrc" -eq 0 ] || [ -f "$TMP/lt.zself" ]; then
+                ltbad="self-hosted zself ACCEPTED a source the reference rejects (rc=$ltzrc)"
+            elif grep -q "z panic" "$TMP/lt.zlog"; then
+                ltbad="self-hosted zself self-trapped at COMPILE time: $(grep -m1 'z panic' "$TMP/lt.zlog")"
+            elif ! grep -q "error\[E09" "$TMP/lt.zlog"; then
+                ltbad="self-hosted zself refused with NO named error[E09xx]: $(head -2 "$TMP/lt.zlog" | tr '\n' ' ')"
+            fi
+        fi
+    fi
+    if [ -z "$ltbad" ]; then
+        ok "compile-time self-trap ($lt): reference rc=1 with error[E...], --cc=self rc=1 (same), no \`z panic\`, named E09xx out-of-range diagnostic; zself refuses too"
+    else
+        lst_bad=$((lst_bad + 1))
+        bad "compile-time self-trap ($lt)" "$ltbad"
+    fi
+done
+
+# 正向对照 ①：i64 上界本身必须照旧编得过，且两通道输出逐字节一致
+cat > "$TMP/lt_pos.z" <<'ZEOF'
+module main;
+import std.io;
+
+fn main() -> i32 {
+    let hi: i64 = 9223372036854775807;
+    io.print_int(hi);
+    io.newline();
+    match hi {
+        -3 => { io.println("neg3"); }
+        else => { io.println("other"); }
+    }
+    return 0;
+}
+ZEOF
+ltp=""
+if ! "$Z" build "$TMP/lt_pos.z" -o "$TMP/lt_pos.ref" >"$TMP/lt_pos.rlog" 2>&1; then
+    ltp="reference build failed: $(head -2 "$TMP/lt_pos.rlog" | tr '\n' ' ')"
+elif ! "$Z" build --cc=self "$TMP/lt_pos.z" -o "$TMP/lt_pos.self" >"$TMP/lt_pos.slog" 2>&1; then
+    ltp="--cc=self build failed (false rejection of the i64 upper bound): $(head -2 "$TMP/lt_pos.slog" | tr '\n' ' ')"
+elif grep -q "z panic" "$TMP/lt_pos.slog"; then
+    ltp="--cc=self self-trapped: $(grep -m1 'z panic' "$TMP/lt_pos.slog")"
+else
+    chmod +x "$TMP/lt_pos.ref" "$TMP/lt_pos.self" 2>/dev/null
+    "$TMP/lt_pos.ref" > "$TMP/lt_pos.ro" 2>&1
+    "$TMP/lt_pos.self" > "$TMP/lt_pos.so" 2>&1
+    printf '9223372036854775807\nother\n' > "$TMP/lt_pos.want"
+    cmp -s "$TMP/lt_pos.ro" "$TMP/lt_pos.want" || ltp="reference stdout is not the pinned two lines"
+    if [ -z "$ltp" ]; then
+        cmp -s "$TMP/lt_pos.ro" "$TMP/lt_pos.so" || ltp="stdout differs between channels"
+    fi
+fi
+if [ -z "$ltp" ]; then
+    ok "no false rejection at the i64 upper bound: \`9223372036854775807\` and a 19-digit negative \`match\` pattern still build in both channels and print byte-identical stdout"
+else
+    lst_bad=$((lst_bad + 1))
+    bad "i64 upper-bound literal still accepted" "$ltp"
+fi
+
+# 正向对照 ②：19 位负模式（离 usize 上界只差 1 位长度）必须仍然命中自己的分支
+cat > "$TMP/lt_neg.z" <<'ZEOF'
+module main;
+import std.io;
+
+fn main() -> i32 {
+    let lo: i64 = -9223372036854775807;
+    match lo {
+        -9223372036854775807 => { io.println("min"); }
+        else => { io.println("other"); }
+    }
+    return 0;
+}
+ZEOF
+ltn=""
+if ! "$Z" build "$TMP/lt_neg.z" -o "$TMP/lt_neg.ref" >"$TMP/lt_neg.rlog" 2>&1; then
+    ltn="reference build failed: $(head -2 "$TMP/lt_neg.rlog" | tr '\n' ' ')"
+elif ! "$Z" build --cc=self "$TMP/lt_neg.z" -o "$TMP/lt_neg.self" >"$TMP/lt_neg.slog" 2>&1; then
+    ltn="--cc=self build failed (false rejection of a 19-digit negative pattern): $(head -2 "$TMP/lt_neg.slog" | tr '\n' ' ')"
+else
+    chmod +x "$TMP/lt_neg.ref" "$TMP/lt_neg.self" 2>/dev/null
+    "$TMP/lt_neg.ref" > "$TMP/lt_neg.ro" 2>&1
+    "$TMP/lt_neg.self" > "$TMP/lt_neg.so" 2>&1
+    printf 'min\n' > "$TMP/lt_neg.want"
+    cmp -s "$TMP/lt_neg.ro" "$TMP/lt_neg.want" || ltn="reference stdout is not the pinned \`min\` line"
+    if [ -z "$ltn" ]; then
+        cmp -s "$TMP/lt_neg.ro" "$TMP/lt_neg.so" || ltn="stdout differs between channels (the long negative arm was not matched)"
+    fi
+fi
+if [ -z "$ltn" ]; then
+    ok "19-digit negative match pattern still works: both channels build and print the pinned \`min\` line"
+else
+    lst_bad=$((lst_bad + 1))
+    bad "19-digit negative match pattern still accepted" "$ltn"
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo
