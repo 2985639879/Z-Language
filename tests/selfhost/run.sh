@@ -15414,6 +15414,290 @@ else
     bad "19-digit negative match pattern still accepted" "$ltn"
 fi
 
+# ---------------------------------------------------------------------------
+# 152) **同类自陷清扫（第二轮）**：`[N]T` 里的 N / 下标 / 偏移常量也是
+#      `v = v*10 + d` 的边乘边判 —— 20 位十进制就在编译器自己身上
+#      `z panic: integer overflow`（死的是编译器，不是被编的程序）。本轮把**六处**
+#      （上一轮 662 号报告点名的）全部收掉，另加一处同族（`*(P + k)` 偏移，实测同 panic）：
+#        ① `fe_block_inner`  数组字面量长度   `let a = [999…]i32{ 1 };`
+#        ② `compile_fn_core` 数组**形参** `[N]T`  `fn f(a: [999…]i32)`
+#        ③ `compile_fn_core` **返回**类型 `[N]T`  `fn f() -> [999…]i32`
+#        ④ `fe_ctx_scan_errors` 错误载荷 `[N]T`   `error Code { bad: [999…]i32 }`
+#        ⑤ `fe_addr_of`      `&a[N]` 下标        `let p = &a[999…];`
+#        ⑥ `ct_array_lit`    comptime 数组字面量 `const G = [999…]i32{ 1, 2 };`
+#        ⑦ `fe_block_inner`  `*(P + k)` 偏移     `*(p + 999…) = 5;`
+#        ⑧ `fe_block_inner`  `for k in [N]T{…}` 主语（数组字面量物化）`for k in [999…]i64{ 1 }`
+#      另有 `fe_arr_type_at` / `ct_layout` 两处按同法加固（前者是"返回/形参类型"的公共
+#      解析器，后者是 comptime 布局），`fe_annot_arr_n` 逐行核对确认**已安全**（先夹后乘，
+#      理由写在源码注释里）。修法统一：助手 `fe_count_scan(src, p0, cap, *nv, *nd)` ——
+#      **按各自的合法范围饱和**（帧槽预算 / 8×帧槽预算 / 错误载荷 2 / CT_MAX_ARR / 32 位布局），
+#      饱和即"超过预算"，判定一位不变、乘法一位不做，超界一律**具名 E0901 点明越界**。
+#
+#      每条负向钉：① 参考 rc=1 且带 `error[E…]`；② 我们 rc **与参考一致**；
+#      ③ 无 `z panic`；④ 有具名 `error[E09xx]` 且**措辞点明越界**（逐条匹配关键短语）；
+#      ⑤ 自举出来的 `zself` 也必须是具名拒绝（不 panic）。
+#      每条正向钉"**边界内仍然合法**"：两通道都编得过、stdout 逐字节相同且等于钉死值 ——
+#      防止一刀切假拒绝（`[N]u8` 字节紧凑使元素数上限是 8×帧槽预算，拿"元素数 ≤ N 槽"
+#      去卡会把合法的字节数组假拒掉）。
+echo "== 152) second sweep: over-large array lengths / indices / offsets (8 traps + 7 lawful cases) =="
+
+lt2_neg() {
+    lt2_name=$1
+    lt2_file=$2
+    lt2_phrase=$3
+    lt2_bad=""
+    rm -f "$TMP/l2.ref" "$TMP/l2.self"
+    "$Z" build "$lt2_file" -o "$TMP/l2.ref" >"$TMP/l2.rlog" 2>&1
+    lt2_rr=$?
+    "$Z" build --cc=self "$lt2_file" -o "$TMP/l2.self" >"$TMP/l2.slog" 2>&1
+    lt2_ss=$?
+    if [ "$lt2_rr" -ne 1 ]; then
+        lt2_bad="reference channel did not reject this source (rc=$lt2_rr, expected 1/error(s))"
+    elif ! grep -q "error\[E" "$TMP/l2.rlog"; then
+        lt2_bad="reference channel rejected it WITHOUT any error[E...] diagnostic"
+    elif [ "$lt2_ss" -ne "$lt2_rr" ]; then
+        lt2_bad="rc mismatch: reference rc=$lt2_rr, --cc=self rc=$lt2_ss"
+    elif grep -q "z panic" "$TMP/l2.slog"; then
+        lt2_bad="--cc=self self-trapped at COMPILE time: $(grep -m1 'z panic' "$TMP/l2.slog")"
+    elif ! grep -q "error\[E09" "$TMP/l2.slog"; then
+        lt2_bad="--cc=self refused with NO named error[E09xx]: $(head -2 "$TMP/l2.slog" | tr '\n' ' ')"
+    elif ! grep -q "$lt2_phrase" "$TMP/l2.slog"; then
+        lt2_bad="diagnostic does not name the out-of-range literal (missing '$lt2_phrase'): $(grep -m1 'error\[E09' "$TMP/l2.slog" | cut -c1-150)"
+    fi
+    if [ -z "$lt2_bad" ]; then
+        lt2bin=""
+        if [ -x "$TMP/zself" ]; then lt2bin="$TMP/zself"; elif [ -x "$ROOT/zig-out/bin/zself" ]; then lt2bin="$ROOT/zig-out/bin/zself"; fi
+        if [ -n "$lt2bin" ]; then
+            rm -f "$TMP/l2.zself"
+            "$lt2bin" "$TMP/l2.zself" "@$lt2_file" >"$TMP/l2.zlog" 2>&1
+            lt2_zrc=$?
+            if [ "$lt2_zrc" -eq 0 ] || [ -f "$TMP/l2.zself" ]; then
+                lt2_bad="self-hosted zself ACCEPTED a source the reference rejects (rc=$lt2_zrc)"
+            elif grep -q "z panic" "$TMP/l2.zlog"; then
+                lt2_bad="self-hosted zself self-trapped: $(grep -m1 'z panic' "$TMP/l2.zlog")"
+            elif ! grep -q "error\[E09" "$TMP/l2.zlog"; then
+                lt2_bad="self-hosted zself refused with NO named error[E09xx]: $(head -2 "$TMP/l2.zlog" | tr '\n' ' ')"
+            fi
+        fi
+    fi
+    if [ -z "$lt2_bad" ]; then
+        ok "array-length self-trap $lt2_name: reference rc=1 + error[E...], --cc=self rc=1 (same), no \`z panic\`, named E09xx naming the out-of-range literal; zself refuses too"
+        return 0
+    fi
+    bad "array-length self-trap $lt2_name" "$lt2_bad"
+    return 1
+}
+
+lt2_pos() {
+    lt2_name=$1
+    lt2_file=$2
+    lt2_want=$3
+    lt2_bad=""
+    if ! "$Z" build "$lt2_file" -o "$TMP/l2p.ref" >"$TMP/l2p.rlog" 2>&1; then
+        lt2_bad="reference build failed: $(head -2 "$TMP/l2p.rlog" | tr '\n' ' ')"
+    elif ! "$Z" build --cc=self "$lt2_file" -o "$TMP/l2p.self" >"$TMP/l2p.slog" 2>&1; then
+        lt2_bad="--cc=self build failed (FALSE rejection of an in-range length/index): $(head -2 "$TMP/l2p.slog" | tr '\n' ' ')"
+    elif grep -q "z panic" "$TMP/l2p.slog"; then
+        lt2_bad="--cc=self self-trapped: $(grep -m1 'z panic' "$TMP/l2p.slog")"
+    else
+        chmod +x "$TMP/l2p.ref" "$TMP/l2p.self" 2>/dev/null
+        "$TMP/l2p.ref" > "$TMP/l2p.ro" 2>&1
+        "$TMP/l2p.self" > "$TMP/l2p.so" 2>&1
+        printf '%s' "$lt2_want" > "$TMP/l2p.want"
+        cmp -s "$TMP/l2p.ro" "$TMP/l2p.want" || lt2_bad="reference stdout is not the pinned value: [$(head -2 "$TMP/l2p.ro" | tr '\n' ' ')]"
+        if [ -z "$lt2_bad" ]; then
+            cmp -s "$TMP/l2p.ro" "$TMP/l2p.so" || lt2_bad="stdout differs between channels: ref=[$(head -2 "$TMP/l2p.ro" | tr '\n' ' ')] self=[$(head -2 "$TMP/l2p.so" | tr '\n' ' ')]"
+        fi
+    fi
+    if [ -z "$lt2_bad" ]; then
+        ok "in-range length/index still lawful $lt2_name: both channels build and print the pinned value"
+        return 0
+    fi
+    bad "in-range length/index still lawful $lt2_name" "$lt2_bad"
+    return 1
+}
+
+# --- 七条负向（全部是参考通道必然拒绝的源码，故只比 rc + 诊断，不比产物）
+cat > "$TMP/l2a.z" <<'ZEOF'
+module main;
+
+fn main() -> i32 {
+    let a = [99999999999999999999]i32{ 1 };
+    return 0;
+}
+ZEOF
+cat > "$TMP/l2b.z" <<'ZEOF'
+module main;
+
+fn f(a: [99999999999999999999]i32) -> i32 { return 0; }
+
+fn main() -> i32 {
+    let b: [2]i32 = [2]i32{ 1, 2 };
+    return f(b);
+}
+ZEOF
+cat > "$TMP/l2c.z" <<'ZEOF'
+module main;
+
+fn f() -> [99999999999999999999]i32 {
+    let a: [2]i32 = [2]i32{ 1, 2 };
+    return a;
+}
+
+fn main() -> i32 { return 0; }
+ZEOF
+cat > "$TMP/l2d.z" <<'ZEOF'
+module main;
+
+error Code { bad: [99999999999999999999]i32 }
+
+fn main() -> i32 { return 0; }
+ZEOF
+cat > "$TMP/l2e.z" <<'ZEOF'
+module main;
+
+fn main() -> i32 {
+    let a: [4]i32 = [4]i32{ 1, 2, 3, 4 };
+    let p = &a[99999999999999999999];
+    return 0;
+}
+ZEOF
+cat > "$TMP/l2f.z" <<'ZEOF'
+module main;
+
+const G = [99999999999999999999]i32{ 1, 2 };
+
+fn main() -> i32 { return 0; }
+ZEOF
+cat > "$TMP/l2g.z" <<'ZEOF'
+#![unsafe]
+
+module main;
+
+fn main() -> i32 {
+    var x: i32 = 1;
+    let p = &x;
+    *(p + 99999999999999999999) = 5;
+    return 0;
+}
+ZEOF
+lt2_neg "(1) array literal length"            "$TMP/l2a.z" "超出该上下文可接受的范围"
+lt2_neg "(2) array parameter \`[N]T\`"        "$TMP/l2b.z" "超出该上下文可接受的范围"
+lt2_neg "(3) array return type \`-> [N]T\`"   "$TMP/l2c.z" "单函数帧槽预算"
+lt2_neg "(4) error payload \`[N]T\`"          "$TMP/l2d.z" "2 个元素"
+lt2_neg "(5) \`&a[N]\` element index"        "$TMP/l2e.z" "超出该上下文可接受的范围"
+lt2_neg "(6) comptime array literal length"   "$TMP/l2f.z" "超出该上下文可接受的范围"
+lt2_neg "(7) \`*(P + k)\` pointer offset"     "$TMP/l2g.z" "超出该上下文可接受的范围"
+cat > "$TMP/l2h.z" <<'ZEOF'
+module main;
+
+fn main() -> i32 {
+    var s: i64 = 0;
+    for k in [99999999999999999999]i64{ 1 } { s = s + k; }
+    return 0;
+}
+ZEOF
+lt2_neg "(8) \`for k in [N]T{…}\` subject"    "$TMP/l2h.z" "超出该上下文可接受的范围"
+
+# --- 七条正向（边界内仍然合法；两通道都编、输出逐字节相同且等于钉死值）
+cat > "$TMP/l2p1.z" <<'ZEOF'
+module main;
+import std.io;
+
+fn main() -> i32 {
+    let a = [4]i32{ 1, 2, 3, 4 };
+    io.print_int(a[2] as i64);
+    io.newline();
+    return 0;
+}
+ZEOF
+cat > "$TMP/l2p2.z" <<'ZEOF'
+module main;
+import std.io;
+
+fn f(a: [4]i64) -> i64 { return a[0] + a[3]; }
+
+fn main() -> i32 {
+    let b: [4]i64 = [4]i64{ 1, 2, 3, 4 };
+    io.print_int(f(b));
+    io.newline();
+    return 0;
+}
+ZEOF
+cat > "$TMP/l2p3.z" <<'ZEOF'
+module main;
+import std.io;
+
+fn f() -> [3]i64 {
+    var a: [3]i64 = [3]i64{ 5, 6, 7 };
+    return a;
+}
+
+fn main() -> i32 {
+    let b = f();
+    io.print_int(b[0] + b[1] + b[2]);
+    io.newline();
+    return 0;
+}
+ZEOF
+cat > "$TMP/l2p4.z" <<'ZEOF'
+module main;
+import std.io;
+
+error Code { bad: [2]i32 }
+
+fn main() -> i32 { return 0; }
+ZEOF
+cat > "$TMP/l2p5.z" <<'ZEOF'
+module main;
+import std.io;
+
+fn main() -> i32 {
+    var a: [4]i64 = [4]i64{ 1, 2, 3, 4 };
+    let p = &a[3];
+    io.print_int(*p);
+    io.newline();
+    return 0;
+}
+ZEOF
+cat > "$TMP/l2p6.z" <<'ZEOF'
+module main;
+import std.io;
+
+fn main() -> i32 {
+    var s: i64 = 0;
+    for k in [3]i64{ 10, 20, 30 } { s = s + k; }
+    io.print_int(s);
+    io.newline();
+    return 0;
+}
+ZEOF
+cat > "$TMP/l2p7.z" <<'ZEOF'
+module main;
+import std.io;
+
+const A = [3]i64{ 7, 8, 9 };
+
+fn main() -> i32 {
+    io.print_int(A[0] + A[1] + A[2]);
+    io.newline();
+    return 0;
+}
+ZEOF
+lt2_pos "(1) array literal \`[4]i32\`"          "$TMP/l2p1.z" "3
+"
+lt2_pos "(2) array parameter \`[4]i64\`"        "$TMP/l2p2.z" "5
+"
+lt2_pos "(3) array return \`-> [3]i64\`"        "$TMP/l2p3.z" "18
+"
+lt2_pos "(4) error payload \`[2]i32\`"          "$TMP/l2p4.z" ""
+lt2_pos "(5) \`&a[3]\` element index"          "$TMP/l2p5.z" "4
+"
+lt2_pos "(6) \`for k in [3]i64{…}\`"            "$TMP/l2p6.z" "60
+"
+lt2_pos "(7) comptime \`const A = [3]i64{…}\`"  "$TMP/l2p7.z" "24
+"
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo

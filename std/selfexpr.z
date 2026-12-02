@@ -4654,10 +4654,18 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 if (ce_peek(src, pos) == 91) {
                     pos += 1;
                     var npa: usize = 0;
-                    while (pos < @len(src) and ce_peek(src, pos) >= 48 and ce_peek(src, pos) <=
-                        57) {
-                        npa = (npa * 10) + ((ce_peek(src, pos) - 48) as usize);
-                        pos += 1;
+                    var npa_nd: usize = 0;
+                    // 饱和上界 = **8 × 帧槽预算**（`[N]u8` 字节紧凑，8 元素一格）：N 只用来和
+                    // 预算比较 / 判"是不是数组"，超过上界一律按"超过预算"处理，绝不做会自陷的
+                    // `n*10+d`（`[99999999999999999999]i32` 过去让编译器自己 panic）。
+                    let dpa_o = pos;
+                    pos = fe_count_scan(src, pos, FE_MAX_SLOTS * 8, &mut npa, &mut npa_nd);
+                    if (npa > FE_MAX_SLOTS * 8) {
+                        // 具名（不是那句笼统的"帧槽预算用尽"）：越界的那个字面量就是原因。
+                        fe_diag("selfexpr", "error[E0901]: 数组形参 `[", src, dpa_o, npa_nd,
+                            "]…` 的元素个数超出该上下文可接受的范围：大于本后端定长数组的元素数上限 8*FE_MAX_SLOTS（帧槽预算 × 8，`[N]u8` 每 8 元素一格）—— 数组形参要按槽拷进被调方帧，装不下就发不出拷贝；请把数组改小，或改用出参/`mem.heap_alloc` 堆缓冲");
+                        err = true;
+                        break;
                     }
                     if (pos < @len(src) and ce_peek(src, pos) == 93) {
                         pos += 1;
@@ -4929,12 +4937,11 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                     // 细分一：`[N]T` 形状**认**，但 N 超过了单函数帧槽预算 → 说清是预算。
                     var dp8 = rto2 + 1;
                     var dn8: usize = 0;
-                    var dh8 = false;
-                    while (dp8 < @len(src) and src[dp8] >= 48 and src[dp8] <= 57) {
-                        dn8 = (dn8 * 10) + ((src[dp8] - 48) as usize);
-                        dp8 += 1;
-                        dh8 = true;
-                    }
+                    var dh8nd: usize = 0;
+                    // 这条扫描只用来**判定要不要报"超预算"**（N 不参与任何真实分配）：
+                    // 饱和到 8*FE_MAX_SLOTS 就够，且绝不做会自陷的 `n*10+d`。
+                    dp8 = fe_count_scan(src, dp8, FE_MAX_SLOTS * 8, &mut dn8, &mut dh8nd);
+                    let dh8 = dh8nd > 0;
                     if (dh8 and dp8 < @len(src) and src[dp8] == 93) {
                         fe_diag("selfexpr", "error[E0901]: 返回类型 `-> [", src, rto2 + 1, dp8 -
                             rto2 - 1,
@@ -7492,12 +7499,10 @@ fn fe_ctx_scan_errors(ctx: *mut usize, src: str, pos: *mut usize, err: *mut bool
                     ce_skip_ws(src, pos);
                     var n0: usize = 0;
                     var nd0: usize = 0;
-                    while (ce_peek(src, *pos) >= 48 and ce_peek(src, *pos) <= 57) {
-                        let dg0: usize = (ce_peek(src, *pos) - 48) as usize;
-                        n0 = n0 * 10 + dg0;
-                        nd0 += 1;
-                        * pos += 1;
-                    }
+                    // 合法范围只有 **N == 2**（载荷走 r11/r10 两个寄存器），所以饱和上界取 2：
+                    // 任何更大的 N 都压成 3，下面的 `n0 != 2` 照旧具名拒绝 —— 同时绝不做会自陷的
+                    // `n*10+d`（`error Code { bad: [99999999999999999999]i32 }` 过去让编译器 panic）。
+                    * pos = fe_count_scan(src, *pos, 2, &mut n0, &mut nd0);
                     ce_skip_ws(src, pos);
                     if (nd0 == 0 or ce_peek(src, *pos) != 93) {
                         fe_diag("selfexpr", "error[E0901]: 定长数组载荷的元素个数", src, pto, 1,
@@ -7785,12 +7790,12 @@ fn fe_arr_type_at(src: str, q: usize, end: *mut usize, isu8: *mut bool, eoff: *m
     }
     var p = q + 1;
     var n: usize = 0;
-    var has: bool = false;
-    while (p < @len(src) and src[p] >= 48 and src[p] <= 57) {
-        n = (n * 10) + ((src[p] - 48) as usize);
-        p += 1;
-        has = true;
-    }
+    var nd: usize = 0;
+    // 饱和上界 = **8 × 帧槽预算**：`[N]u8` 是字节紧凑（8 个元素一格），所以 N 的合法上限是
+    // 8*FE_MAX_SLOTS；超过它 `need` 必 > FE_MAX_SLOTS ⇒ 下面照样返回 usize_max()（"不是这个
+    // 形状"），判定一位不变，但绝不做会自陷的 `n*10+d`。
+    p = fe_count_scan(src, p, FE_MAX_SLOTS * 8, &mut n, &mut nd);
+    let has = nd > 0;
     if (not has or p >= @len(src) or src[p] != 93) {
         return usize_max();
     }
@@ -8105,6 +8110,39 @@ fn fe_digits_span_ok(src: str, p0: usize, lim: str, d1: *mut usize) -> bool {
         z += 1; // 前导零不参与长度比较（`007` 是 7，不是 3 位数）
     }
     return fe_digits_le(src, z, p, lim);
+}
+
+/// 扫十进制数字串并**饱和到 `cap + 1`**：返回结束位置，`*nv = min(值, cap+1)`，`*nd` = 位数。
+///
+/// 用途：`[N]T` 里的 N、下标/偏移里的常量 —— 它们在这个后端只用来和**各自的预算**比较
+/// （`N ≤ FE_MAX_SLOTS`、`N ≤ 8*FE_MAX_SLOTS`、`N == 2`、`N ≤ CT_MAX_ARR`、布局进 32 位），
+/// 所以超过 `cap` 一律压成 `cap + 1`：**"超过预算"的判定一位不变**，但绝不做会自陷的
+/// `v*10+d`（20 位十进制会让编译器自己 `z panic: integer overflow`）。
+///
+/// 这样"按各自合法范围判"：cap 由调用方给出（数组长度用帧槽预算，错误载荷用 2，
+/// comptime 数组用 CT_MAX_ARR），拿 i64 界一刀切会把本来就合法的 `[1841]u8`（字节紧凑、
+/// 只占 231 格）之类的输入**假拒绝**掉。
+///
+/// 乘法安全性：只在 `n <= cap` 时做乘加，所以一次乘加最大 `cap*10+9`；本文件所有 cap
+/// 都 ≤ 2^32-1，远小于 `usize_max/10`。**饱和后不再乘加**（`n = cap+1` 直接跳过）。
+fn fe_count_scan(src: str, p0: usize, cap: usize, nv: *mut usize, nd: *mut usize) -> usize {
+    var p = p0;
+    var n: usize = 0;
+    var k: usize = 0;
+    while (p < @len(src) and src[p] >= 48 and src[p] <= 57) {
+        let dg = (src[p] - 48) as usize;
+        if (n <= cap) {
+            n = (n * 10) + dg;
+            if (n > cap) {
+                n = cap + 1; // 饱和：调用方的"超过预算"判定照旧成立
+            }
+        }
+        k += 1;
+        p += 1;
+    }
+    * nv = n;
+    * nd = k;
+    return p;
 }
 
 /// **无标注局部量的初值宽度码**（参考实现 `int_infer_ladder` 的推断阶梯，
@@ -8670,6 +8708,10 @@ fn fe_annot_arr_n(src: str, from: usize, to: usize, eo: *mut usize, el: *mut usi
     }
     var n: usize = 0;
     var got = false;
+    // **本处已安全（2026-12，自陷清扫复核）**：累加器在每次乘加后立刻夹到 `FE_MAX_SLOTS+1`
+    // = 3073，所以下一轮的 `n*10+d` 最大 30739 —— 永远不可能越界；而饱和值只用于
+    // "超过帧槽预算"的判定（不参与真实分配）。同类"边乘边判"的老写法之所以会自陷，
+    // 是因为判据放在乘加**之后**且允许 `n` 一路长到 2^63；这里先夹后乘，不存在那个缝隙。
     while (p < to and src[p] >= 48 and src[p] <= 57) {
         n = (n * 10) + ((src[p] - 48) as usize);
         if (n > FE_MAX_SLOTS) {
@@ -13976,9 +14018,15 @@ fn fe_addr_of(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         ce_skip_ws(src, pos);
         if (ce_peek(src, *pos) >= 48 and ce_peek(src, *pos) <= 57) {
             var n: usize = 0;
-            while (*pos < @len(src) and ce_peek(src, *pos) >= 48 and ce_peek(src, *pos) <= 57) {
-                n = (n * 10) + ((ce_peek(src, *pos) - 48) as usize);
-                * pos += 1;
+            var nnd: usize = 0;
+            // 常量下标：**饱和**扫到 8*帧槽预算（`[N]u8` 字节紧凑，元素数上限 = 8*FE_MAX_SLOTS）。
+            // 超过它不可能是合法的帧内下标，直接具名拒绝；绝不做会自陷的 `n*10+d`。
+            * pos = fe_count_scan(src, *pos, FE_MAX_SLOTS * 8, &mut n, &mut nnd);
+            if (n > FE_MAX_SLOTS * 8) {
+                fe_diag("selfexpr", "error[E0901]: 取地址下标 `&NAME[", src, *pos - nnd, nnd,
+                    "]` 的十进制字面量超出该上下文可接受的范围：大于本后端定长数组的元素数上限 8*FE_MAX_SLOTS（字节数组也是每 8 元素一格）—— 任何 `[N]T` 都装不下这么多个元素；参考实现同样拒绝这段源码");
+                * err = true;
+                return c;
             }
             off = n;
         } else {
@@ -14577,9 +14625,14 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             ce_skip_ws(src, &mut cq);
             if (ce_peek(src, cq) >= 48 and ce_peek(src, cq) <= 57) {
                 var n: usize = 0;
-                while (cq < @len(src) and ce_peek(src, cq) >= 48 and ce_peek(src, cq) <= 57) {
-                    n = (n * 10) + ((ce_peek(src, cq) - 48) as usize);
-                    cq += 1;
+                var nnd: usize = 0;
+                // 同 `&NAME[i]`：饱和扫描 + 超界具名拒绝，绝不做会自陷的 `n*10+d`。
+                cq = fe_count_scan(src, cq, FE_MAX_SLOTS * 8, &mut n, &mut nnd);
+                if (n > FE_MAX_SLOTS * 8) {
+                    fe_diag("selfexpr", "error[E0901]: `(*P)[", src, cq - nnd, nnd,
+                        "]` 的十进制下标超出该上下文可接受的范围：大于本后端定长数组的元素数上限 8*FE_MAX_SLOTS；参考实现同样拒绝这段源码");
+                    * err = true;
+                    return c;
                 }
                 off = n;
             } else {
@@ -14933,9 +14986,14 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         ce_skip_ws(src, &mut cq);
         if (ce_peek(src, cq) >= 48 and ce_peek(src, cq) <= 57) {
             var n2: usize = 0;
-            while (cq < @len(src) and ce_peek(src, cq) >= 48 and ce_peek(src, cq) <= 57) {
-                n2 = (n2 * 10) + ((ce_peek(src, cq) - 48) as usize);
-                cq += 1;
+            var n2nd: usize = 0;
+            // 同 `&NAME[i]` / `(*P)[i]`：饱和扫描 + 超界具名拒绝，绝不自陷。
+            cq = fe_count_scan(src, cq, FE_MAX_SLOTS * 8, &mut n2, &mut n2nd);
+            if (n2 > FE_MAX_SLOTS * 8) {
+                fe_diag("selfexpr", "error[E0901]: `*(P + ", src, cq - n2nd, n2nd,
+                    ")` 的十进制偏移超出该上下文可接受的范围：大于本后端定长数组的元素数上限 8*FE_MAX_SLOTS；参考实现同样拒绝这段源码");
+                * err = true;
+                return c;
             }
             off = n2;
         } else {
@@ -21001,19 +21059,19 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 *pos += 1;
                 ce_skip_ws(src, pos);
                 var an6: usize = 0;
-                var have_n6 = false;
-                while (*pos < @len(src) and src[*pos] >= 48 and src[*pos] <= 57) {
-                    an6 = (an6 * 10) + ((ce_peek(src, *pos) - 48) as usize);
-                    have_n6 = true;
-                    * pos += 1;
-                }
+                var an6nd: usize = 0;
+                // 饱和上界 = 帧槽预算：这里的 N 只用于 `an6 > FE_MAX_SLOTS` 这道预算判定，
+                // 饱和后判定不变，且绝不做会自陷的 `n*10+d`。
+                * pos = fe_count_scan(src, *pos, FE_MAX_SLOTS, &mut an6, &mut an6nd);
+                let have_n6 = an6nd > 0;
                 ce_skip_ws(src, pos);
                 if (not have_n6 or ce_peek(src, *pos) != 93 or an6 == 0 or an6 > FE_MAX_SLOTS) {
                     // `[0]T{ }`：参考实现接受（循环 0 次）。本后端的定长数组遍历要求
                     // `ARR > 0`，所以这个形状编不出来 —— 但**必须说话**（以前是零诊断失败，
                     // 实测 `for k in [0]i64{}` 只得到兜底那句）。
-                    fe_diag("selfexpr", "error[E0901]: `for` 主语的数组字面量长度是 0 或解析不出", src, ao6, 1,
-                        "：--cc=self 的定长数组遍历要求长度 > 0（参考实现接受零长度、循环 0 次）；请改成不需要遍历的写法，或用 `if (false) { … }` 这类显式分支");
+                    fe_diag("selfexpr", "error[E0901]: `for` 主语的数组字面量长度是 0、解析不出，或超出该上下文可接受的范围",
+                        src, ao6, 1,
+                        "：--cc=self 的定长数组遍历要求长度落在 1..=FE_MAX_SLOTS（单函数帧槽预算；`[N]u8` 是每 8 元素一格）。零长度参考实现接受、循环 0 次，但本后端的定长数组遍历要求 ARR > 0；长度超出帧槽预算则装不下临时数组 —— 两种都编不出，请改成不需要遍历的写法、`if (false) { … }` 这类显式分支，或把数组改小");
                     * err = true;
                     return c;
                 }
@@ -22785,7 +22843,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     *pos += 1;
                     ce_skip_ws(src, pos);
                     var n4: usize = 0;
-                    var got_n = false;
+                    var n4nd: usize = 0;
                     // `[_]T{…}`：长度由元素个数推断（`_` 走 fe_arr_count 预先数一遍）
                     var infer_n = false;
                     if (ce_peek(src, *pos) == 95) {
@@ -22793,14 +22851,22 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         * pos += 1;
                         ce_skip_ws(src, pos);
                     } else {
-                        while (*pos < @len(src) and ce_peek(src, *pos) >= 48 and ce_peek(src, *pos)
-                            <= 57) {
-                            n4 = (n4 * 10) + ((ce_peek(src, *pos) - 48) as usize);
-                            got_n = true;
-                            * pos += 1;
+                        // 饱和上界 = 帧槽预算：N 只用于 `n4 > 0 and n4 <= FE_MAX_SLOTS` 这道门，
+                        // 饱和后门照样关着（"超过预算"的处理路径不变），但绝不做会自陷的
+                        // `n*10+d`（`let a = [99999999999999999999]i32{ 1 };` 过去让编译器 panic）。
+                        let d4o = *pos;
+                        * pos = fe_count_scan(src, *pos, FE_MAX_SLOTS, &mut n4, &mut n4nd);
+                        if (n4 > FE_MAX_SLOTS) {
+                            // 具名（不是那句通用的"表达式起点 [ 没有产生式"）：越界就是原因，
+                            // 而 `[N]T{…}` 物化要 N 个帧槽，本后端不可能装下 N > 帧槽预算。
+                            fe_diag("selfexpr", "error[E0901]: 数组字面量 `[", src, d4o, n4nd,
+                                "]…{…}` 的元素个数超出该上下文可接受的范围：大于本后端**单函数帧槽预算** FE_MAX_SLOTS（定长数组每元素占一格，`[N]u8` 是每 8 元素一格）—— 数组字面量要物化成临时数组、N 个槽都落在调用者帧里，装不下就发不出代码；请把数组改小，或改用 `mem.heap_alloc` 堆缓冲");
+                            * err = true;
+                            return c;
                         }
                         ce_skip_ws(src, pos);
                     }
+                    let got_n = n4nd > 0;
                     if ((got_n or infer_n) and ce_peek(src, *pos) == 93) {
                         *pos += 1;
                         // 取元素类型名（`[N]S` 且 S 为结构体 → 结构体数组字面量）
@@ -38329,11 +38395,10 @@ fn ct_layout(ctx: *mut usize, src: str, off: usize, len: usize, depth: usize) ->
         p += 1;
         var n: usize = 0;
         var nd: usize = 0;
-        while (p < e and src[p] >= 48 and src[p] <= 57) {
-            n = (n * 10) + ((src[p] - 48) as usize);
-            p += 1;
-            nd += 1;
-        }
+        // 饱和上界 = 2^32-1：布局是 `(size << 32) | align`，size 撑不进 32 位就没法表示。
+        // 饱和既避免 `n*10+d` 自陷，也让下面 `n * esz` 在**已证明 ≤ 2^32-1** 的范围内做
+        // （超过就返回 usize_max() = 本函数的"布局说不清"契约，不改任何既有判定）。
+        p = fe_count_scan(src, p, 4294967295, &mut n, &mut nd);
         if (p < e and src[p] == 93) {
             p += 1;
         }
@@ -38345,6 +38410,9 @@ fn ct_layout(ctx: *mut usize, src: str, off: usize, len: usize, depth: usize) ->
         let eal = sub & 4294967295;
         if (nd == 0) {
             return ct_pack(16, 8); // []T 切片：ptr + len
+        }
+        if (esz == 0 or n > 4294967295 / esz) {
+            return usize_max(); // N*元素尺寸装不进 32 位：布局说不清（不做静默截断）
         }
         return ct_pack(n * esz, eal);
     }
@@ -39148,9 +39216,16 @@ fn ct_array_lit(ctx: *mut usize, src: str, pos: *mut usize, st: *mut usize, env:
     } else if (ce_peek(src, *pos) >= 48 and ce_peek(src, *pos) <= 57) {
         var q = *pos;
         var n: usize = 0;
-        while (q < @len(src) and src[q] >= 48 and src[q] <= 57) {
-            n = (n * 10) + ((src[q] - 48) as usize);
-            q += 1;
+        var nnd: usize = 0;
+        // `[N]T{…}` 的元素个数：合法范围 1..CT_MAX_ARR（本后端的 comptime 数组池是
+        // `[FE_MAX_CONSTS*CT_MAX_ARR]`）。饱和到 CT_MAX_ARR 后，"N 与元素个数不符"的判定
+        // 照旧（`cnt` 也受 CT_MAX_ARR 约束），但绝不做会自陷的 `n*10+d`。
+        q = fe_count_scan(src, q, CT_MAX_ARR, &mut n, &mut nnd);
+        if (n > CT_MAX_ARR) {
+            fe_diag("selfexpr", "error[E0901]: comptime 数组字面量 `[", src, *pos, nnd,
+                "]…{…}` 的十进制长度超出该上下文可接受的范围：大于 comptime 数组的元素数上限 CT_MAX_ARR（=16）—— 常量池按这个上限定宽，装不下更长的数组；参考实现同样拒绝这段源码");
+            * err = true;
+            return;
         }
         if (ce_peek(src, q) == 93) {
             typed = true;
