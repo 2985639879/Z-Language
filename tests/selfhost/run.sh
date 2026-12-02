@@ -15041,6 +15041,102 @@ ZE
     done
 done
 
+# ---------------------------------------------------------------------------
+# 149) **一条假陷阱 + 一条零诊断失败**（M3-291 附 660）。两条都只碰"一个惯用写法"，
+#      不扩大控制流后端的改动面（上一轮一次改 8 处把自举编译器改红了）。
+#   (a) **假陷阱**：`0 - 9223372036854775808`（i64::MIN 的字面量写法）过去在 --cc=self 里
+#       `z panic: integer overflow`（参考 rc=0、打印 -9223372036854775808）。
+#       用例 `tests/selfhost/progs/ctrl_fix2.z` 钉住六种位置：两通道 build 都成功、
+#       stdout / stderr 逐字节相同、8 行输出逐行等于钉死的期望值。
+#       这条用例同时走门禁 100（selfhost_validate），所以 zself 也要能编。
+#   (b) **零诊断失败**：`for v in xs { … continue; … }` 参考编得过，本后端今天**不做**
+#       （`for` 遍历不登记 continue 的跳回目标）—— 但**拒绝必须具名**（门禁 §101）。
+#       以前这里只打两条兜底（"身体生成中止" / "函数体代码生成失败"），一个字都没说
+#       是哪条语句、为什么、怎么改 ⇒ 零诊断失败。现在要求 `error[E0901]` **同时**
+#       点名 `for` 与 `continue`，并且**不是**只靠兜底那两句。
+#       将来真把它实现出来，这一节要**主动**改成"两通道逐字节一致"，不许悄悄变绿。
+cf2="$ROOT/tests/selfhost/progs/ctrl_fix2.z"
+cf2log=""
+if ! "$Z" build "$cf2" -o "$TMP/cf2.ref" >"$TMP/cf2.reflog" 2>&1; then
+    cf2log="reference channel failed to build ctrl_fix2.z: $(tail -3 "$TMP/cf2.reflog" | tr '\n' ' ')"
+elif ! "$Z" build --cc=self "$cf2" -o "$TMP/cf2.self" >"$TMP/cf2.selflog" 2>&1; then
+    cf2log="--cc=self failed to build ctrl_fix2.z: $(tail -3 "$TMP/cf2.selflog" | tr '\n' ' ')"
+else
+    chmod +x "$TMP/cf2.ref" "$TMP/cf2.self" 2>/dev/null
+    "$TMP/cf2.ref" >"$TMP/cf2.ro" 2>"$TMP/cf2.re"
+    cf2rr=$?
+    "$TMP/cf2.self" >"$TMP/cf2.so" 2>"$TMP/cf2.se"
+    cf2ss=$?
+    {
+        printf '%s\n' -9223372036854775808
+        printf '%s\n' -9223372036854775808
+        printf '%s\n' -9223372036854775808
+        printf '%s\n' -9223372036854775808
+        printf '%s\n' -9223372036854775808
+        printf '%s\n' -9223372036854775808
+        printf '%s\n' -9223372036854775807
+        printf '%s\n' -9223372036854775807
+    } >"$TMP/cf2.want"
+    if [ "$cf2rr" -ne 0 ] || [ "$cf2ss" -ne 0 ]; then
+        cf2log="exit codes differ / not zero (ref rc=$cf2rr, self rc=$cf2ss)"
+    elif ! cmp -s "$TMP/cf2.ro" "$TMP/cf2.want"; then
+        cf2log="reference stdout is not the pinned 8 lines: $(head -3 "$TMP/cf2.ro" | tr '\n' ' ')"
+    elif ! cmp -s "$TMP/cf2.ro" "$TMP/cf2.so"; then
+        cf2log="stdout differs between channels: ref=[$(head -3 "$TMP/cf2.ro" | tr '\n' ' ')] self=[$(head -3 "$TMP/cf2.so" | tr '\n' ' ')]"
+    elif ! cmp -s "$TMP/cf2.re" "$TMP/cf2.se"; then
+        cf2log="stderr differs between channels: ref=[$(head -2 "$TMP/cf2.re" | tr '\n' ' ')]"
+    fi
+fi
+if [ -z "$cf2log" ]; then
+    ok "i64::MIN literal write-up (0 - 9223372036854775808): both channels build, stdout/stderr byte-identical, 8 pinned lines, no false trap"
+else
+    bad "i64::MIN literal write-up (0 - 9223372036854775808)" "$cf2log"
+fi
+
+# 149b：`for` + `continue` 的**具名拒绝**（拒绝可以，零诊断不行）
+cat > "$TMP/cf2_for.z" <<'ZEOF'
+module main;
+import std.io;
+
+fn main() -> i32 {
+    var xs: [4]i32 = [4]i32{ 1, 2, 3, 4 };
+    var s: i64 = 0;
+    for v in xs {
+        if (v == 2) {
+            continue;
+        }
+        s += v as i64;
+    }
+    io.print_int(s);
+    io.newline();
+    return 0;
+}
+ZEOF
+cf2f=""
+if ! "$Z" build "$TMP/cf2_for.z" -o "$TMP/cf2_for.ref" >"$TMP/cf2_for.reflog" 2>&1; then
+    cf2f="reference channel failed to build the for/continue program: $(tail -3 "$TMP/cf2_for.reflog" | tr '\n' ' ')"
+elif [ "$("$TMP/cf2_for.ref")" != "8" ]; then
+    cf2f="reference program printed '$("$TMP/cf2_for.ref")' instead of 8"
+else
+    "$Z" build --cc=self "$TMP/cf2_for.z" -o "$TMP/cf2_for.self" >"$TMP/cf2_for.log" 2>&1
+    cf2frc=$?
+    rm -f "$TMP/cf2_for.self"
+    cf2names=$(grep "error\[E0901\]" "$TMP/cf2_for.log" 2>/dev/null |
+        grep -v "身体生成中止\|函数体代码生成失败")
+    if [ "$cf2frc" -eq 0 ]; then
+        cf2f="--cc=self accepted for/continue (implemented? then flip this gate to byte-compare)"
+    elif [ -z "$cf2names" ]; then
+        cf2f="zero-diagnostic failure: no named error[E09xx] beyond the fallback ($(head -2 "$TMP/cf2_for.log" | tr '\n' ' '))"
+    elif ! printf '%s' "$cf2names" | grep -q "for" || ! printf '%s' "$cf2names" | grep -q "continue"; then
+        cf2f="named refusal does not point at both 'for' and 'continue': $(printf '%s' "$cf2names" | head -1)"
+    fi
+fi
+if [ -z "$cf2f" ]; then
+    ok "for + continue is refused BY NAME (error[E0901] names 'for' and 'continue'), never a zero-diagnostic failure"
+else
+    bad "for + continue named refusal" "$cf2f"
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo

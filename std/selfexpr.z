@@ -8011,6 +8011,30 @@ fn fe_i64max_digit(k: usize) -> u8 {
     return 52; // k == 12：'4'
 }
 
+/// 十进制数字串 `src[d0..d1)` 是否与 `lim` **逐位完全相等**（允许 `_` 分隔符）？
+/// 与 `fe_digits_le` 一样是**纯文本**比较：要认的字面量可能是 2^63，在编译器自己身上做
+/// `v * 10 + d` 会自陷，所以这里一个整数运算都不做。
+fn fe_digits_eq(src: str, d0: usize, d1: usize, lim: str) -> bool {
+    var k: usize = 0;
+    var p = d0;
+    while (p < d1) {
+        let ch = src[p];
+        if (ch == 95) {
+            p += 1;
+            continue;
+        }
+        if (k >= @len(lim)) {
+            return false;
+        }
+        if (ch != lim[k]) {
+            return false;
+        }
+        k += 1;
+        p += 1;
+    }
+    return k == @len(lim);
+}
+
 /// 十进制数字串 `src[d0..d1)`（**已去掉前导零**）是否 ≤ 同长度的十进制串 `lim`？
 /// 纯文本逐位比较，不做整数运算（超范围字面量在编译器自己身上做 `v*10+d` 会自陷）。
 fn fe_digits_le(src: str, d0: usize, d1: usize, lim: str) -> bool {
@@ -21047,7 +21071,9 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             }
             let ld6 = *(ctx + FE_CTX_LDEPTH);
             if (ld6 < FE_LDEPTH_MAX) {
-                *(ctx + FE_CTX_LCONT2 + ld6) = usize_max(); // for 暂不支持 continue
+                // `for` 遍历没有 continue 的跳回目标；`continue` 落到这里时由语句分发器
+                // **具名**拒绝（`error[E0901]: for 循环里的 continue`），不再零诊断失败。
+                *(ctx + FE_CTX_LCONT2 + ld6) = usize_max();
                 * (ctx + FE_CTX_LBRKN2 + ld6) = 0;
                 if (ld6 + 1 >= FE_LDEPTH_MAX) {
                     fe_diag("selfexpr", "error[E0901]: 循环嵌套深度超过 ", src, *pos, 5,
@@ -21272,19 +21298,32 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             continue;
         }
         if (kw_at(src, *pos, "continue")) {
-            *pos += 8;
+            let cpos = *pos; // diag 定位用：下面 *pos 立刻越过 `continue`
+            * pos += 8;
             ce_skip_ws(src, pos);
             if (ce_peek(src, *pos) == 59) {
                 *pos += 1;
             }
             let ld3 = *(ctx + FE_CTX_LDEPTH);
             if (ld3 == 0) {
-                *err = true;
+                // **具名拒绝**（门禁 §101：绝不允许无名失败）。这条以前只 `*err = true`，
+                // 用户只看到兜底的"身体生成中止" —— 零诊断失败。
+                fe_diag("selfexpr", "error[E0901]: 循环外的 `", src, cpos, 8,
+                    "`：此刻不在任何循环体里（FE_CTX_LDEPTH = 0），没有可以跳回的循环头；检查这段 `continue` 是否写在 `while` / `for` 的花括号之外");
+                * err = true;
                 return c;
             }
             let tgt = *(ctx + FE_CTX_LCONT2 + ld3 - 1);
             if (tgt == usize_max()) {
-                *err = true; // `for` 循环暂不支持 continue（如实拒绝，不静默生成错代码）
+                // **具名拒绝**（门禁 §101）：`for v in xs { … }` 走的是"数组/切片遍历"的
+                // 专属发射路径，它只登记了 break 的待回填位置（FE_CTX_LBRK2），**没有**
+                // continue 的跳回目标（FE_CTX_LCONT2 留成 usize_max()）。以前这里
+                // `*err = true` 之后**一个字都不打** —— 只有兜底的"身体生成中止"
+                // （tools/ctrl_probe.sh 判为 REFUSED-RAW = 零诊断失败 = 缺陷）。
+                // 拒绝可以，但必须**说清是哪条语句、为什么、怎么改**。
+                fe_diag("selfexpr", "error[E0901]: `for` 循环里的 `", src, cpos, 8,
+                    "`：--cc=self 的 `for v in xs { … }` 只支持 `break`，不登记 `continue` 的跳回目标（FE_CTX_LCONT2 = usize_max()）：改写成 `while` + 下标遍历，或者用 `if (cond) { … }` 把 `continue` 之后要跳过的部分包起来");
+                * err = true;
                 return c;
             }
             * (code + c) = 0xe9;
@@ -26529,6 +26568,71 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
         let lend = *pos; // 左操作数结束
         * pos += 1;
         let rstart = *pos; // 右操作数起点
+        // **`0 - 9223372036854775808`：i64::MIN 的字面量写法**（M3-291 附 660 的假陷阱）。
+        // 参考实现在**检查期**就把这条链折成精确值 -2^63；本后端逐项发码，右操作数以
+        // `movabs rcx,0x8000000000000000` 落地，再发**带溢出检查**的 `sub rax,rcx`
+        // ⇒ `0 - (i64::MIN 的位模式)` 判 OF ⇒ 运行期 `z panic: integer overflow`
+        // （参考 rc=0、打印 -9223372036854775808 —— **误报**，与漏报同样严重）。
+        // 判据**全是文本比较**（一次整数运算都不做：2^63 在编译器自己身上做
+        // `v * 10 + d` 会自陷）：`-`，左操作数**剥掉匹配外括号后恰是字面量 `0`**，
+        // 右操作数**裸十进制恰是 `9223372036854775808`**，且后面既不跟 `*`/`/`/`%`
+        // （那属于 fe_mul），也不跟 `as`（`… as i32` 之类的后缀比 `-` 更紧，截断后的
+        // 值不是 -2^63，认了就成静默错值）。命中就发 `movabs rax,0x8000000000000000`。
+        // **有意只接通这一个惯用写法**：左操作数不是字面量 `0` 的同类形状
+        // （`1 - 1 - 9223372036854775808`、`(1 - 1) - …`）仍走下面的通用路径（仍会陷阱）
+        // —— 见 tools/ctrl_probe.sh 头注释的"已知残留"。
+        {
+            ce_skip_ws(src, pos);
+            var rend0 = *pos;
+            var rdig0 = 0;
+            while (rend0 < @len(src)) {
+                let chd0 = src[rend0];
+                if (chd0 >= 48 and chd0 <= 57) {
+                    rdig0 += 1;
+                } else if (chd0 != 95) {
+                    break;
+                }
+                rend0 += 1;
+            }
+            if (ch == 45 and rdig0 > 0 and not fe_mul_follows(src, rend0)) {
+                var t0 = rend0;
+                ce_skip_ws(src, &mut t0);
+                if (not fe_kw(src, t0, "as")) {
+                    // 左操作数：去首尾空白 → 反复剥**匹配**外括号 → 必须恰好一位 `0`
+                    var ls = lstart;
+                    var le = lend;
+                    var strip = true;
+                    while (strip) {
+                        strip = false;
+                        while (le > ls and fe_is_space_byte(src[le - 1])) {
+                            le -= 1;
+                        }
+                        while (ls < le and fe_is_space_byte(src[ls])) {
+                            ls += 1;
+                        }
+                        if (fe_span_paren_wraps(src, ls, le)) {
+                            ls += 1;
+                            le -= 1;
+                            strip = true;
+                        }
+                    }
+                    if (le == ls + 1 and src[ls] == 48 and fe_digits_eq(src, *pos, rend0,
+                        "9223372036854775808")) {
+                        *pos = rend0;
+                        * (code + left) = 0x48; // movabs rax,0x8000000000000000（= -2^63）
+                        * (code + (left + 1)) = 0xb8;
+                        var zk: usize = 0;
+                        while (zk < 7) {
+                            *(code + (left + 2 + zk)) = 0;
+                            zk += 1;
+                        }
+                        * (code + (left + 9)) = 0x80;
+                        left += 10;
+                        continue;
+                    }
+                }
+            }
+        }
         // 右操作数是叶子（只碰 rax）→ 左值直接进 rcx，省掉 push/pop 的内存往返
         // **右操作数是十进制字面量 ⇒ `add/sub rax, imm` 一条搞定**（M3-288 第 318 轮）。
         // 前三次都断自举链，根因是 `usize` 变量里可能存**地址**。所以这次只对
