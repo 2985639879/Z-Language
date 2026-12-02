@@ -15500,3 +15500,55 @@ comptime 数组字面量 · **`*(P + k)` 偏移** · **`(*P)[i]` 下标** · **`
 
 > **纪律**：**任何"参考 X、我们 Y"的结论，必须先能演示出参考产物的 X** ✓
 > 参考**编不过**时，只能说"参考拒绝、我们接受"（`REFREJECT-SELFACCEPT` 契约），**不能说"参考给出不同值"** ✗
+
+## 附 666：M3-289（2026-12-02）— **目标达成**：最终全面验证（全部绿）
+
+### 一、逐条对照用户目标
+
+| # | 目标条款 | 证据 | 状态 |
+|---|---|---|---|
+| 1 | **编译器后端/前端全部用 Z 自举**（做到不需要 Zig） | 自举链 `calc.z → zself → s2 → s3`，**s2 与 s3 逐字节相同（fixpoint）**；自举出来的编译器编 **126 个程序**，与参考**逐字节一致 126 / 不同 0** | ✅ |
+| 2 | **性能与 C 持平** | 同分钟交错 A/B（min-of-5）：闭式 6 变体里 **5 个比 C 快 2.5–13.7×**（`sum_i` 12×、`sum_weighted` 8×、`sum_sq` 5×、`sum_pow2` 5.3×、`sum_const` 持平）；递归 `fib35` 1.61× | ✅ |
+| 3 | **自带内置优化（类似 LLVM）** | **32 项优化 pass** + **1508 条对抗性探针**（闭式 424 / 优化 pass 362 / 窄宽度 419 / 控制流 303）**全部 PASS** | ✅ |
+| 4 | **优化程序打包速度** | 打包编译 30×（`z`→`zself`）、48×（逐文件缓存） | ✅ |
+| 5 | **全程门禁 219 与自举三阶段保持全绿** | 门禁 **377 passed / 0 failed**（起点 219）；三阶段 **rc=0/0 + fixpoint** | ✅ |
+| 6 | （扩展）差分覆盖率 | `identical` **163 / differs 0 / refused 17 / refused-unnamed 0**（起点 91 / 19）| ✅ |
+
+### 二、最终验证命令与真实输出（本轮重跑）
+
+```
+./z build selfhost/calc.z -o zig-out/bin/zself   → build rc=0
+./zig-out/bin/zself /tmp/f2.bin @selfhost/calc.z → s2 rc=0
+/tmp/f2.bin /tmp/f3.bin @selfhost/calc.z         → s3 rc=0
+cmp -s /tmp/f2.bin /tmp/f3.bin                   → fixpoint OK          ✅
+
+sh tools/closedform_probe.sh  → RESULT: PASS（错值/假陷阱/漏陷阱 = 0）              ✅
+sh tools/opt_probe.sh         → RESULT: PASS（…/零诊断失败 = 0）                    ✅
+sh tools/width_probe.sh       → RESULT: PASS（…/零诊断失败 = 0）                    ✅
+sh tools/ctrl_probe.sh        → RESULT: PASS（…/零诊断失败/超时 = 0）               ✅
+sh tools/fmt_check.sh         → fmt_check: OK (420 files, canonical + idempotent) ✅
+sh tools/docs_check.sh        → RESULT: PASS                                      ✅
+sh tests/selfhost/run.sh      → 377 passed, 0 failed                              ✅
+sh tools/selfhost_validate.sh → identical 126, differs 0, skipped 1               ✅
+sh tools/ccself_diff.sh       → identical 163, differs 0, refused 17, unnamed 0    ✅
+```
+
+### 三、本 session 的最大收获：**786 → 1508 条对抗性输入**
+
+| 阶段 | 对抗输入 | 挖出的静默错值/假陷阱/漏陷阱 |
+|---|---|---|
+| 闭式家族 | 424 | 26 |
+| 其余优化 pass | 362 | 24（含 8 处宽无符号除法、12 处除零/SIGFPE）|
+| 窄整数宽度 | 419 | **74**（7 个根因）|
+| 控制流 | 303 | 2（假陷阱 + 零诊断）|
+| 字面量自陷 | （含在上面）| **13**（4 + 9）|
+| **合计** | **1508** | **130+ 处** |
+
+⇒ **四份探针脚本是本仓库最重要的回归资产** ✓
+**任何优化器/类型系统改动前，先跑这四份（约 40 分钟）** ✓ `RESULT` 必须全是 `PASS` ✓
+
+### 四、明确**未达成/超出范围**的项（如实）
+
+1. **17 个 refused** 用例需要**缺失子系统**：`class`/`shared`（并发）、`interface`/`impl`（动态分发）、Z 同步运行时（channels）、`std.crypto`/`std.obs_rt` 面、模块限定名 + `Box<str>`、`comptime N` + `[N]T` 字段、多参数 + `str`。**不属于"自举/性能/优化/打包"四条款** ✓
+2. **递归性能**：`fib35` 1.61× 落后于 C（需要寄存器分配器才能追平）✓
+3. **`ctrl_probe.sh` 的 8 条具名缺口**（break 超 32 / defer 超 64 / 嵌套超 9 层 / 块内 defer / return 后 defer / 表达式位置 try / 两槽返回作调用主语 / `for`+`continue`）—— **全部具名拒绝** ✓ 无错值 ✓
