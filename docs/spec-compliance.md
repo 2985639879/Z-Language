@@ -15178,3 +15178,45 @@ Z 严格类型规则保证可靠，单字符 `<`/`>` 是 bool 不算）、`fe_sy
 - `REFREJECT 20`：两侧都编不出来（参考前端 E0202：字面量越界、隐式混宽等）
 - `REFREJECT-SELFACCEPT 10`：参考前端拒绝、`--cc=self` 照收（**历史契约**，无错值）
 - `p.n += 1` 字段复合赋值仍是具名拒绝（同族）
+
+## 附 659：M3-289（2026-12-02）— 控制流/错误/defer 探测：**303 条、0 错值**，但**修复被门禁挡下并回退**
+
+### 一、探测结果（`tools/ctrl_probe.sh`，已保留）
+
+```
+== 合计：303 条 ==
+   OK           294
+   WRONG        0 / FALSETRAP 0 / MISSINGTRAP 0 / TIMEOUT 0
+   SELFREFUSE   8   ← 既有具名拒绝（复合移位、字段复合赋值等同族），不计入失败
+   REFUSED-RAW  0   ← 零诊断失败 = 0
+   REFREJECT    1
+RESULT: PASS（错值/假陷阱/漏陷阱/零诊断失败/超时 = 0）
+```
+
+覆盖：错误载荷全链路（抛出→try→catch→match）、嵌套 `catch`、`catch` 内 `return`/再抛、
+无载荷与有载荷变体共存、错误集合并、`defer` 的 LIFO 顺序与在 `break`/`continue`/`return`/**错误返回**路径上的执行、
+循环体内 `defer`、`defer` 里再 `defer`、嵌套循环 `break`/`continue`、`while` 条件副作用、`for` 里 `break`、
+`return` 后不可达代码、守卫 `if |v|` 的 `else`、以及**与优化器的交互**（提升循环体内有 `defer`/`catch`）。
+
+### 二、修的东西**破坏了自举编译器**，已全部回退
+
+子 agent 对 8 处 SELFREFUSE 与若干路径做了修复（`std/selfexpr.z` +115/−15）。但**完整门禁**报：
+
+```
+FAIL self-hosted compiler validation failed: selfhost-validate: identical 104, differs 16, skipped 5
+```
+
+⇒ **`--cc=self` 能过、但自举出来的编译器编译同一批程序时输出不同** ✗✗
+这正是**门禁第 100 节**（自举编译器 vs 参考，逐字节）该抓的东西 ✓
+
+**处置**：按铁律**立即回退** `std/selfexpr.z` / `tests/selfhost/run.sh` / 新用例，
+只保留 **`tools/ctrl_probe.sh`**（探测能力本身有价值）。回退后：
+`selfhost-validate: identical 123 / differs 0` ✅、`z check` rc=0 ✅。
+
+### 三、这条记录为什么重要
+
+**"单通道绿"不等于"对"**：`z build --cc=self` 的 295 项门禁当时全过，
+真正暴露问题的是**自举编译器自己编同一批程序**这条独立通道 ✓
+
+⇒ 以后任何改动都必须在**两条通道**上验：① `z build --cc=self`（295 项门禁）
+② **`tools/selfhost_validate.sh`（自举编译器 vs 参考，当前 123/0/1）** ✓
