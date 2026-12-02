@@ -16635,28 +16635,39 @@ fn rx_node_class(st: *mut usize, n: usize, ctx: *mut usize) -> usize {
 }
 
 /// 十进制整数（不含符号与后缀）→ `*val`；返回新位置。失败时 `*ok = false`。
+///
+/// **范围判定一律是纯文本比较**（`fe_digits_le`），先证明"这段十进制 ≤ i64 上界"，
+/// 再逐位乘加 —— 后一步因此**不可能**自陷。理由是本文件自己就是被它编译的对象：
+/// 旧版是"边乘边判"（`if (v > 922337203685477580) 放弃` + 乘完再看 `v < 0`），
+/// 判据差一格：`9223372036854775808`（= 2^63，`i64::MIN` 的常见字面量写法）逐位走到
+/// `v == 922337203685477580` 时前置判据放行，`v * 10 + 8` 当场 `z panic: integer overflow`，
+/// 而"乘完再看符号"根本轮不到执行（Z 的算术是**带检查**的，绕不回去）。
+/// 复现：`while (i < 3) { s = s + (0 - 9223372036854775808); i += 1; }`。
 fn rx_digits(src: str, p0: usize, val: *mut i64, ok: *mut bool) -> usize {
     var p = p0;
-    var v: i64 = 0;
-    var nd: usize = 0;
     while (p < @len(src) and src[p] >= 48 and src[p] <= 57) {
-        if (v > 922337203685477580) {
-            // 再来一位必然溢出 i64
-            *ok = false;
-            return p;
-        }
-        v = v * 10 + ((src[p] - 48) as i64);
-        if (v < 0) {
-            // 乘法/加法已经绕回去了
-            *ok = false;
-            return p;
-        }
-        nd += 1;
         p += 1;
     }
-    if (nd == 0) {
+    if (p == p0) {
         *ok = false;
         return p0;
+    }
+    // 前导零不参与长度比较（`007` 是 7，不是 3 位数）
+    var z = p0;
+    while (z < p and src[z] == 48) {
+        z += 1;
+    }
+    if (z < p and not fe_digits_le(src, z, p, "9223372036854775807")) {
+        // 超出 i64：闭式检测整条放弃（绝不在这里做会自陷的整数运算）
+        *ok = false;
+        return p0;
+    }
+    var v: i64 = 0;
+    var i = z;
+    while (i < p) {
+        // 上面已经**文本上**证明这串十进制 ≤ i64 上界，所以这里的乘加是安全的
+        v = v * 10 + ((src[i] - 48) as i64);
+        i += 1;
     }
     * val = v;
     return p;

@@ -15137,6 +15137,102 @@ else
     bad "for + continue named refusal" "$cf2f"
 fi
 
+# ---------------------------------------------------------------------------
+# 150) **编译期自陷**（M3-291 附 661）：`0 - 9223372036854775808` 出现在 `while` 循环体里，
+#      `--cc=self` 会 `z panic: integer overflow` —— 死的是**编译器自己**，不是生成的程序。
+#
+#      根因（打点定位，不是猜）：闭式检测 `rx_try_while` → `rx_e_prim` → `rx_digits`
+#      的十进制扫描是"边乘边判"（`if (v > 922337203685477580) 放弃；v = v*10 + d`），
+#      扫 `9223372036854775808` 时前缀 18 位恰好 `v == 922337203685477580` 放行，
+#      `v * 10 + 8` 越过 i64 上界 ⇒ 编译器自陷。现在上限判定是**纯文本比较**
+#      （`fe_digits_le`），超 i64 就整条放弃闭式检测，逐位乘加只在已证明 ≤ i64 上界后做。
+#
+#      本节钉两条，一条也不能少：
+#   150a 值正确：`tests/selfhost/progs/i64min_loop.z`（带括号 / 不带括号 / 循环体里不累加
+#        / 普通累加循环 / i64 上界邻居，共 7 行）两通道都编得过，stdout+stderr **逐字节相同**，
+#        7 行输出**逐行**等于钉死的期望值（该文件同时被门禁 100 selfhost_validate 覆盖）。
+#   150b 对齐参考：复现原形的**运行期**溢出（`s + (0 - 9223372036854775808)` 跑三轮）
+#        以前在**编译期**就死。现在 `--cc=self` 构建必须成功（日志里不许有 `z panic`），
+#        生成的两个程序都必须与参考**一样**在运行期陷阱：rc=134、stdout/stderr 逐字节相同、
+#        stderr 含 `integer overflow`。
+final_min="$ROOT/tests/selfhost/progs/i64min_loop.z"
+ilm=""
+if ! "$Z" build "$final_min" -o "$TMP/ilm.ref" >"$TMP/ilm.rlog" 2>&1; then
+    ilm="reference build failed: $(head -2 "$TMP/ilm.rlog" | tr '\n' ' ')"
+elif ! "$Z" build --cc=self "$final_min" -o "$TMP/ilm.self" >"$TMP/ilm.slog" 2>&1; then
+    ilm="--cc=self build failed: $(head -2 "$TMP/ilm.slog" | tr '\n' ' ')"
+elif grep -q "z panic" "$TMP/ilm.slog"; then
+    ilm="--cc=self self-trapped at COMPILE time: $(grep -m1 'z panic' "$TMP/ilm.slog")"
+else
+    chmod +x "$TMP/ilm.ref" "$TMP/ilm.self" 2>/dev/null
+    "$TMP/ilm.ref" > "$TMP/ilm.ro" 2> "$TMP/ilm.re"; ilmrr=$?
+    "$TMP/ilm.self" > "$TMP/ilm.so" 2> "$TMP/ilm.se"; ilmss=$?
+    {
+        printf '%s\n' -9223372036854775808
+        printf '%s\n' -9223372036854775808
+        printf '%s\n' -9223372036854775808
+        printf '%s\n' -9223372036854775808
+        printf '%s\n' -9223372036854775808
+        printf '%s\n' 21
+        printf '%s\n' -9223372036854775807
+    } > "$TMP/ilm.want"
+    if [ "$ilmrr" -ne 0 ] || [ "$ilmss" -ne 0 ]; then
+        ilm="exit codes differ / not zero (ref rc=$ilmrr, self rc=$ilmss)"
+    elif ! cmp -s "$TMP/ilm.ro" "$TMP/ilm.want"; then
+        ilm="reference stdout is not the pinned 7 lines: $(head -3 "$TMP/ilm.ro" | tr '\n' ' ')"
+    elif ! cmp -s "$TMP/ilm.ro" "$TMP/ilm.so"; then
+        ilm="stdout differs between channels: ref=[$(head -3 "$TMP/ilm.ro" | tr '\n' ' ')] self=[$(head -3 "$TMP/ilm.so" | tr '\n' ' ')]"
+    elif ! cmp -s "$TMP/ilm.re" "$TMP/ilm.se"; then
+        ilm="stderr differs between channels: ref=[$(head -2 "$TMP/ilm.re" | tr '\n' ' ')]"
+    fi
+fi
+if [ -z "$ilm" ]; then
+    ok "i64::MIN literal inside a while body (rx_digits text-compare): both channels build, 7 pinned lines, no COMPILE-time self-trap"
+else
+    bad "i64::MIN literal inside a while body" "$ilm"
+fi
+
+# 150b：复现原形的运行期溢出 —— 两个通道都必须**构建成功**，然后**一样**地陷阱。
+cat > "$TMP/ilm_tr.z" <<'ZEOF'
+module main;
+import std.io;
+
+fn main() -> i32 {
+    var s: i64 = 0;
+    var i: i64 = 0;
+    while (i < 3) { s = s + (0 - 9223372036854775808); i += 1; }
+    io.print_int(s);
+    io.newline();
+    return 0;
+}
+ZEOF
+imt=""
+if ! "$Z" build "$TMP/ilm_tr.z" -o "$TMP/ilm_tr.ref" >"$TMP/ilm_tr.rlog" 2>&1; then
+    imt="reference build failed: $(head -2 "$TMP/ilm_tr.rlog" | tr '\n' ' ')"
+elif ! "$Z" build --cc=self "$TMP/ilm_tr.z" -o "$TMP/ilm_tr.self" >"$TMP/ilm_tr.slog" 2>&1; then
+    imt="--cc=self build failed (this is the compile-time self-trap): $(head -2 "$TMP/ilm_tr.slog" | tr '\n' ' ')"
+elif grep -q "z panic" "$TMP/ilm_tr.slog"; then
+    imt="--cc=self self-trapped at COMPILE time: $(grep -m1 'z panic' "$TMP/ilm_tr.slog")"
+else
+    chmod +x "$TMP/ilm_tr.ref" "$TMP/ilm_tr.self" 2>/dev/null
+    "$TMP/ilm_tr.ref" > "$TMP/ilm_tr.ro" 2> "$TMP/ilm_tr.re"; tr_rr=$?
+    "$TMP/ilm_tr.self" > "$TMP/ilm_tr.so" 2> "$TMP/ilm_tr.se"; tr_ss=$?
+    if [ "$tr_rr" != "$tr_ss" ] || [ "$tr_ss" != 134 ]; then
+        imt="runtime rc differs from the reference (ref rc=$tr_rr, self rc=$tr_ss)"
+    elif ! cmp -s "$TMP/ilm_tr.ro" "$TMP/ilm_tr.so"; then
+        imt="runtime stdout differs between channels"
+    elif ! cmp -s "$TMP/ilm_tr.re" "$TMP/ilm_tr.se"; then
+        imt="runtime stderr differs: ref=[$(head -1 "$TMP/ilm_tr.re")] self=[$(head -1 "$TMP/ilm_tr.se")]"
+    elif ! grep -q "integer overflow" "$TMP/ilm_tr.se"; then
+        imt="runtime stderr does not name 'integer overflow': $(head -1 "$TMP/ilm_tr.se")"
+    fi
+fi
+if [ -z "$imt" ]; then
+    ok "i64::MIN accumulation over 3 iterations: both channels BUILD (no compile-time self-trap) and trap identically at run time (rc=134, 'integer overflow')"
+else
+    bad "i64::MIN accumulation over 3 iterations" "$imt"
+fi
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo
