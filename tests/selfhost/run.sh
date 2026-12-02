@@ -14972,6 +14972,75 @@ fn main() -> !void {
 }
 ZE
 
+# 148) **复合移位赋值 `<<=` / `>>=`**（M3-290 收尾）
+# ---------------------------------------------------------------------------
+# 语义由参考实现钉死：`zrt_shl_*` / `zrt_shr_*` 是 `(T)((uT)a << s)` —— **只检查移位数
+# 越界**（`s >= 位宽` ⇒ `z panic: shift amount out of range` + rc 134），结果**截断回
+# 声明宽度、不报溢出**（R1）。`--cc=self` 的复合赋值以前是**具名拒绝**（E0901），现在走
+# `fe_shift` 的**同一份**核（`fe_shift_core`：守卫 + 左移截断只有一处实现 ⇒ 不可能漂移），
+# 所以这里两个方向都验：
+#   148a 正常值必须与参考**逐字节一致**（310 格全类型矩阵，输出 cksum 钉住）；
+#   148b 越界移位数必须**与表达式 `a << n` 一样陷阱**（rc=134 + stderr 逐字节一致）。
+echo "== 148) compound shift assignment (<<= / >>=): full-type matrix vs the reference =="
+# 148a：`tests/selfhost/progs/shift_assign.z` = 9 类型（i8/i16/i32/i64/u8/u16/u32/u64/usize）
+#       × `<<=` / `>>=` × 有效移位数（0/1/7，≥32 位加 31，64 位加 63）× 边值
+#       （0 / 1 / MAX / MIN / -1；无符号类型没有 -1）= **310 格**，每格一行输出。
+#       `cksum` 是**参考通道**输出的校验和，而且本轮先用独立的 Python 整数语义把这 310 行
+#       复算过一遍（两边一致）—— 所以它钉住的是"语义"，不是"我们自己的另一个后端"。
+sa_p="$ROOT/tests/selfhost/progs/shift_assign.z"
+sa_bad=""
+if ! "$Z" build "$sa_p" -o "$TMP/sa_ref" >"$TMP/sa_rlog" 2>&1; then
+    sa_bad="ref-build: $(head -2 "$TMP/sa_rlog" | tr '\n' ' ')"
+fi
+if ! "$Z" build --cc=self "$sa_p" -o "$TMP/sa_self" >"$TMP/sa_slog" 2>&1; then
+    sa_bad="$sa_bad self-refused: $(grep -m1 'error\[' "$TMP/sa_slog")"
+fi
+if [ -z "$sa_bad" ]; then
+    chmod +x "$TMP/sa_ref" "$TMP/sa_self" 2>/dev/null
+    "$TMP/sa_ref" > "$TMP/sa_ro" 2> "$TMP/sa_re"; sa_rr=$?
+    "$TMP/sa_self" > "$TMP/sa_so" 2> "$TMP/sa_se"; sa_sr=$?
+    [ "$sa_rr" = 0 ] || sa_bad="ref rc=$sa_rr"
+    [ "$sa_sr" = 0 ] || sa_bad="$sa_bad self rc=$sa_sr"
+    cmp -s "$TMP/sa_ro" "$TMP/sa_so" ||
+        sa_bad="$sa_bad stdout-differs:$(diff "$TMP/sa_ro" "$TMP/sa_so" | head -4 | tr '\n' ' ')"
+    cmp -s "$TMP/sa_re" "$TMP/sa_se" || sa_bad="$sa_bad stderr-differs"
+    sa_n=$(wc -l < "$TMP/sa_ro" | tr -d ' ')
+    sa_ck=$(cksum < "$TMP/sa_ro" | awk '{print $1}')
+    [ "$sa_n" = 310 ] || sa_bad="$sa_bad lines=$sa_n (expected 310)"
+    [ "$sa_ck" = 439157074 ] || sa_bad="$sa_bad cksum=$sa_ck (expected 439157074)"
+fi
+if [ -z "$sa_bad" ]; then
+    ok "shift-assign matrix: 310 cells byte-identical both channels (9 types x <<= / >>= x 0/1/7/31/63 x 0/1/MAX/MIN/-1), cksum pinned"
+else
+    bad "shift-assign matrix" "$sa_bad"
+fi
+
+# 148b：**越界移位数必须陷阱**。每种类型取它**第一个越界档**（8 位 → 31 也越界，
+# 16 位 → 31 越界，32 位 → 63 越界，64 位 → 64 越界）再加 65（超出 64 位车道），
+# `<<=` / `>>=` 各一遍。判据由 `wtrap` 给出：rc=134、stdout/stderr 与参考**逐字节**相同、
+# stderr 里含 `shift amount out of range`。
+for sa_spec in "i8 31 63 64 65" "i16 31 63 64 65" "i32 63 64 65" "i64 64 65" \
+    "u8 31 63 64 65" "u16 31 63 64 65" "u32 63 64 65" "u64 64 65" "usize 64 65"; do
+    set -- $sa_spec
+    sa_ty=$1
+    shift
+    for sa_amt in "$@"; do
+        for sa_op in "<<=" ">>="; do
+            if [ "$sa_op" = "<<=" ]; then sa_opn=shl; else sa_opn=shr; fi
+            wtrap "shift_oob_${sa_ty}_${sa_opn}_${sa_amt}" "shift amount out of range" <<ZE
+module main;
+import std.io;
+fn main() -> !void {
+    var a: $sa_ty = 1;
+    a $sa_op $sa_amt;
+    io.print_int(a as i64);
+    io.newline();
+}
+ZE
+        done
+    done
+done
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo

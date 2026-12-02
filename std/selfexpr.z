@@ -25094,7 +25094,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             * err = true;
             return c;
         }
-        // `NAME = expr` / `NAME <op>= expr`（复合赋值 `+=` `-=` `*=` `/=` `%=`）。
+        // `NAME = expr` / `NAME <op>= expr`（复合赋值 `+=` `-=` `*=` `/=` `%=` `<<=` `>>=`）。
         // 复合赋值只在"左值就是一个标量变量的一个槽"时开放：结构体/切片/枚举/数组
         // 元素/字段都不是单槽（先算旧值再写回会静默错位）→ 显式 E0901，绝不猜。
         var cop: u8 = 0;
@@ -25105,13 +25105,25 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             ce_peek(src, *pos) == 37)) {
             cop = ce_peek(src, *pos);
             * pos += 2;
+        } else if (*pos + 2 < @len(src) and (ce_peek(src, *pos) == 60 or ce_peek(src, *pos) ==
+            62) and ce_peek(src, *pos + 1) == ce_peek(src, *pos) and src[*pos + 2] == 61) {
+            // **复合移位赋值 `NAME <<= n` / `NAME >>= n`**（M3-290 收尾）：
+            // 以前这里是**具名拒绝**（E0901）—— 既有能力缺口（`tools/width_probe.sh` 的
+            // `W8/shl-compound` 就记为 SELFREFUSE）。
+            // 语义与表达式 `a << n` / `a >> n` **完全相同**（参考 `zrt_shl_*` 是
+            // `(T)((uT)a << s)`：只查移位数越界，结果截断回声明宽度、不报溢出），
+            // 所以**不新写一套移位**：右值编出来后 `xchg rax,rcx`（rax = 旧值、rcx = 移位量），
+            // 直接调 `fe_shift_core`（与 `fe_shift` 同一份守卫与截断）。
+            // `cop` 沿用 `<<` / `>>` 的 ASCII 码（60 / 62），下面按这两个值分派。
+            cop = ce_peek(src, *pos);
+            * pos += 3;
         } else {
             // **具名拒绝**（M3-288 第 209 轮）：这里以前是**静默点** —— `s.v += 1;`、
             // `a[0] += 1;`（名字后面是 `.`/`[` 而不是 `=` 或 `<op>=`）只置 `err`，
             // 用户只看到兜底诊断，完全不知道是哪种形态被拒（差分套件记为 refused-unnamed）。
             // 字段/元素的**普通**赋值（`s.v = …` / `a[0] = …`）走另外的路径，不受影响。
             fe_diag("selfexpr", "error[E0901]: 名字 `", src, vo, vl,
-                "` 后面既不是 `=` 也不是 `+=` `-=` `*=` `/=` `%=`（字段/元素的复合赋值目前不支持，请改写成 `NAME.字段 = NAME.字段 + …` / `NAME[下标] = NAME[下标] + …`）");
+                "` 后面既不是 `=` 也不是 `+=` `-=` `*=` `/=` `%=` `<<=` `>>=`（字段/元素的复合赋值目前不支持，请改写成 `NAME.字段 = NAME.字段 + …` / `NAME[下标] = NAME[下标] + …`）");
             * err = true;
             return c;
         }
@@ -25303,8 +25315,8 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     // **静默失败** —— 只剩兜底诊断，没有具名原因（差分套件把这类记为
                     // refused-unnamed，是缺陷）。这里点名说清。
                     fe_diag("selfexpr",
-                        "error[E0901]: 复合赋值（`+=` `-=` `*=` `/=` `%=`）的目标必须是**单个标量变量**；`", src, vo,
-                        vl,
+                        "error[E0901]: 复合赋值（`+=` `-=` `*=` `/=` `%=` `<<=` `>>=`）的目标必须是**单个标量变量**；`",
+                        src, vo, vl,
                         "` 不是（`NAME.字段 += …` / `NAME[下标] += …` 目前不支持，请改写成 `NAME.字段 = NAME.字段 + …`）");
                     * err = true;
                     return c;
@@ -25403,6 +25415,25 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                             return c;
                         }
                         c = fe_emit_binop(code, c, cop);
+                    }
+                } else if (cop == 60 or cop == 62) {
+                    // **复合移位赋值 `<<=` / `>>=`**（M3-290 收尾）：与表达式 `a << n` / `a >> n`
+                    // 走**同一个**核（`fe_shift_core`）—— 判据（移位量 `>= 声明宽度` ⇒
+                    // `z panic: shift amount out of range` + rc 134）与左移截断（`(T)((uT)a << s)`，
+                    // 只截断不报溢出）都在那一处，这里不重复。
+                    // 约定此刻 rcx = 旧值（被移位值）、rax = 右值（移位量）；`fe_shift_core`
+                    // 要"rax = 值、rcx = 移位量" ⇒ 先 `xchg rax,rcx`（与 `/=` 的常量除数路径同形）。
+                    c = cg_b3(code, c, 0x48, 0x87, 0xc8); // xchg rax,rcx（rax=旧值、rcx=移位量）
+                    // 宽度：目标变量的**声明宽度码**（`tsw`，与 `fe_shift` 里的
+                    // `fe_operand_wcode` 同源 —— 都是符号登记时记下的宽度）；
+                    // `>>` 的符号性用**与表达式路径同一条判据** `fe_operand_is_wide`
+                    // （u64/usize ⇒ `shr` 逻辑右移，其余 `sar`），不另立门户。
+                    // 注意它的两个参数是**片段起点 / 终点**（`vo + vl`，不是长度 `vl`）：
+                    // 传成长度会得到空片段 ⇒ 判成有符号 ⇒ `u64 >>= 1` 静默错值。
+                    let wrsh = fe_operand_is_wide(src, so, sl, *ns, ctx, vo, vo + vl);
+                    c = fe_shift_core(code, c, tsw, cop == 60, wrsh, err, ctx);
+                    if (*err) {
+                        return c;
                     }
                 } else {
                     c = fe_emit_binop(code, c, cop);
@@ -26353,6 +26384,71 @@ fn fe_band(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, 
     return left;
 }
 
+/// **移位核**（M3-290 收尾）：表达式 `a << n` / `a >> n` 与复合赋值 `a <<= n` / `a >>= n`
+/// **共用这一份**判据与截断 —— 复合赋值绝不开第二套移位（两套必然漂移，一处修好另一处
+/// 静默错值）。入口约定：**rax = 被移位的值、rcx = 移位量**；出口 rax = 结果。
+///
+/// `wsh` = 被移位值的**声明宽度码**（`fe_operand_wcode`：8/16/32/64 位 ± 符号位；
+/// 0 = 判不出来）。判不出来就按 64 —— 那是**放宽**，只会漏报不会误报。
+/// `is_shl` = `<<`；`>>` 时 `wide_rsh`（`fe_operand_is_wide`）决定逻辑 / 算术右移。
+fn fe_shift_core(code: *mut u8, c0: usize, wsh: usize, is_shl: bool, wide_rsh: bool, err: *mut bool,
+    ctx: *mut usize) -> usize {
+    var left = c0;
+    // **移位量越界守卫**：参考实现对每个宽度都检查 `s >= 位宽` 并 `zrt_panic_arithmetic
+    // ("shift amount out of range")`（stderr + 退出码 134）；x86 的 `shl rax,cl` 只取低 6 位
+    // （64 → 0、72 → 8），会**静默算出另一个值**。
+    //
+    // 上限取**被移位值的声明宽度**：i8→8、i16→16、i32→32，其余（含判不出来）→64。
+    var shlim: u8 = 64;
+    if (wsh == 17 or wsh == 16) {
+        shlim = 8; // i8 / u8
+    } else if (wsh == 33 or wsh == 32) {
+        shlim = 16; // i16 / u16
+    } else if (wsh == 65 or wsh == 64) {
+        shlim = 32; // i32 / u32
+    }
+    * (code + left) = 0x48; // cmp rcx, shlim
+    * (code + (left + 1)) = 0x83;
+    * (code + (left + 2)) = 0xf9;
+    * (code + (left + 3)) = shlim;
+    left += 4;
+    * (code + left) = 0x72; // jb +38（落进下面的陷阱序列才处理越界）
+    * (code + (left + 1)) = 0x26;
+    left += 2;
+    let smsg = fe_data_text((*(ctx + FE_CTX_DATA_PTR)) as *mut u8, ctx,
+        "z panic: shift amount out of range\n", err);
+    if (*err) {
+        return left;
+    }
+    // 消息长度是 **35**（`"z panic: shift amount out of range\n"`），原来写的 36 多读了
+    // 一个字节（数据段里紧跟其后的那一字节，实测是个 `\n`）⇒ **stderr 多一个空行**，
+    // 与参考的 `zrt_panic_arithmetic("shift amount out of range")` 不是逐字节同形。
+    // 非零差异会被 `tools/width_probe.sh` 的"stdout/stderr 分开比"当场抓住。
+    left = cg_panic_seq(code, left, ctx, smsg, 35, err);
+    if (*err) {
+        return left;
+    }
+    if (is_shl) {
+        left = cg_b3(code, left, 0x48, 0xd3, 0xe0); // shl rax,cl
+        // **左移结果必须按声明宽度截断**（M3-290 宽度矩阵）：参考实现的 `zrt_shl_*`
+        // 是 `(T)((uT)a << s)` —— 只检查移位数，结果**截断回 T 的宽度**，不报溢出。
+        // 本后端的值在 64 位车道里算，高位留下来的 1 就是**静默错值**：
+        //   `var a: i8 = 127; print((a << 1) as i64)` 参考 `-2`，我们 `254`；
+        //   `var b: u8 = a << 1;` 则被存点检查当成"装不下" ⇒ **假陷阱**（参考 254）。
+        // 截断用现成的 `fe_emit_cast`（`movsx`/`movzx`/`movsxd`/`mov eax,eax`），
+        // i64/u64（129/128）没有动作。`>>` 不需要：值本来就是规范化形态，
+        // 右移只会变小，绝不会越出声明宽度。
+        if (wsh == 16 or wsh == 17 or wsh == 32 or wsh == 33 or wsh == 64 or wsh == 65) {
+            left = fe_emit_cast(code, left, wsh, 0);
+        }
+    } else if (wide_rsh) {
+        left = cg_b3(code, left, 0x48, 0xd3, 0xe8); // shr rax,cl（无符号 64 位高位补 0）
+    } else {
+        left = cg_b3(code, left, 0x48, 0xd3, 0xf8); // sar rax,cl
+    }
+    return left;
+}
+
 /// `<<` / `>>`：移位数必须在 cl，所以左值先 `xchg` 回 rax。
 /// `>>` 的**符号性**：左操作数是"类型本身就是无符号 64 位"的形态（`u64`/`usize` 标注绑定、
 /// 宽字面量、尾随 `as u64`、u64 字段 —— 判据与 `fe_cmp` 共用 `fe_operand_is_wide`）时发
@@ -26401,61 +26497,15 @@ fn fe_shift(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
             left += 1;
         }
         left = cg_b2(code, left, 0x48, 0x91); // xchg rax,rcx → rax = 左、rcx = 移位量
-        // **移位量越界守卫**：参考实现对每个宽度都检查 `s >= 位宽` 并 `zrt_panic_arithmetic
-        // ("shift amount out of range")`（stderr + 退出码 134）；x86 的 `shl rax,cl` 只取低 6 位
-        // （64 → 0、72 → 8），会**静默算出另一个值**。
-        //
-        // 上限取**左操作数的声明宽度**（`fe_operand_wcode`：裸符号的标注宽度 / `as T` / 字段 /
-        // 调用返回）：i8→8、i16→16、i32→32，其余（含判不出来）→64。
-        // 判不出来就按 64 —— 那是**放宽**，只会漏报不会误报，与"宁可不报"一致。
+        // 越界守卫 + 移位 + 左移截断**全部**在 `fe_shift_core` 里（与复合赋值 `<<=` / `>>=`
+        // 共用同一份判据 —— 两套必然漂移）。宽度/符号性判据仍在这里取：
+        // 宽度取**左操作数的声明宽度**（`fe_operand_wcode`：裸符号的标注宽度 / `as T` /
+        // 字段 / 调用返回），`>>` 的符号性取 `fe_operand_is_wide`（u64/usize → 逻辑右移）。
         let wsh = fe_operand_wcode(src, so, sl, *ns, ctx, lstart, lend);
-        var shlim: u8 = 64;
-        if (wsh == 17 or wsh == 16) {
-            shlim = 8; // i8 / u8
-        } else if (wsh == 33 or wsh == 32) {
-            shlim = 16; // i16 / u16
-        } else if (wsh == 65 or wsh == 64) {
-            shlim = 32; // i32 / u32
-        }
-        * (code + left) = 0x48; // cmp rcx, shlim
-        * (code + (left + 1)) = 0x83;
-        * (code + (left + 2)) = 0xf9;
-        * (code + (left + 3)) = shlim;
-        left += 4;
-        * (code + left) = 0x72; // jb +38（落进下面的陷阱序列才处理越界）
-        * (code + (left + 1)) = 0x26;
-        left += 2;
-        let smsg = fe_data_text((*(ctx + FE_CTX_DATA_PTR)) as *mut u8, ctx,
-            "z panic: shift amount out of range\n", err);
+        let wrsh = fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend);
+        left = fe_shift_core(code, left, wsh, ch == 60, wrsh, err, ctx);
         if (*err) {
             return left;
-        }
-        // 消息长度是 **35**（`"z panic: shift amount out of range\n"`），原来写的 36 多读了
-        // 一个字节（数据段里紧跟其后的那一字节，实测是个 `\n`）⇒ **stderr 多一个空行**，
-        // 与参考的 `zrt_panic_arithmetic("shift amount out of range")` 不是逐字节同形。
-        // 非零差异会被 `tools/width_probe.sh` 的"stdout/stderr 分开比"当场抓住。
-        left = cg_panic_seq(code, left, ctx, smsg, 35, err);
-        if (*err) {
-            return left;
-        }
-        if (ch == 60) {
-            left = cg_b3(code, left, 0x48, 0xd3, 0xe0); // shl rax,cl
-            // **左移结果必须按声明宽度截断**（M3-290 宽度矩阵）：参考实现的 `zrt_shl_*`
-            // 是 `(T)((uT)a << s)` —— 只检查移位数，结果**截断回 T 的宽度**，不报溢出。
-            // 本后端的值在 64 位车道里算，高位留下来的 1 就是**静默错值**：
-            //   `var a: i8 = 127; print((a << 1) as i64)` 参考 `-2`，我们 `254`；
-            //   `var b: u8 = a << 1;` 则被存点检查当成"装不下" ⇒ **假陷阱**（参考 254）。
-            // 截断用现成的 `fe_emit_cast`（`movsx`/`movzx`/`movsxd`/`mov eax,eax`），
-            // i64/u64（129/128）没有动作。`>>` 不需要：值本来就是规范化形态，
-            // 右移只会变小，绝不会越出声明宽度。
-            if (wsh == 16 or wsh == 17 or wsh == 32 or wsh == 33 or wsh == 64 or wsh == 65) {
-                left = fe_emit_cast(code, left, wsh, 0);
-            }
-        } else if (fe_operand_is_wide(src, so, sl, *ns, ctx, lstart, lend)) {
-            // 无符号 64 位（u64/usize 高半区）→ 逻辑右移，高位补 0
-            left = cg_b3(code, left, 0x48, 0xd3, 0xe8); // shr rax,cl
-        } else {
-            left = cg_b3(code, left, 0x48, 0xd3, 0xf8); // sar rax,cl
         }
         lstart = rstart; // 链式 `a >> 1 >> 2`：下一轮的左操作数是这一轮的右操作数
     }

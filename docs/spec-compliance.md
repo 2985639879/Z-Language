@@ -15220,3 +15220,46 @@ FAIL self-hosted compiler validation failed: selfhost-validate: identical 104, d
 
 ⇒ 以后任何改动都必须在**两条通道**上验：① `z build --cc=self`（295 项门禁）
 ② **`tools/selfhost_validate.sh`（自举编译器 vs 参考，当前 123/0/1）** ✓
+
+## 附 660：M3-289（2026-12-02）— **复合移位赋值** `a <<= n` / `a >>= n` 落地，门禁 **295 → 352**
+
+### 一、能力
+
+`a <<= n` / `a >>= n`（8 种整数宽度 + `usize`）此前是**具名 E0901 拒绝**（`tools/ctrl_probe.sh` 里 8 处 SELFREFUSE 之一）。
+现在走 `fe_shift` 的**同一套判据与截断逻辑**（参考语义：`(T)((uT)a << s)`，**只查移位数、结果截断回声明宽度、不报溢出**，
+见附 658 R1）✓ **没有新写一套移位** ✓
+
+### 二、实测（我独立复核前两行）
+
+| 项 | 结果 |
+|---|---|
+| `shift_assign.z` 参考 vs 自举 | **逐字节一致（310 行）** ✅ |
+| **自举验证** | **identical 124 / differs 0 / skipped 1** ✅（原 123，+1 = 新用例）|
+| **完整门禁** | **352 passed / 0 failed** ✅（原 295；子 agent 把"宽度 × 算子 × 移位量"矩阵都做成了断言）|
+| `tools/ctrl_probe.sh` | **SELFREFUSE 8 → 7** ✅（复合移位这一条缺口关掉）|
+
+### 三、⚠️ **Lead 的调度错误（必须记录）**
+
+上一轮我让 `ctrl-probe` 收尾时**又开了一个 `shift-assign` 同时改 `std/selfexpr.z`** ✗
+⇒ 两边并发改动同一个文件 ⇒ 我跑的门禁看到 `selfhost-validate: differs 16` ✗ ⇒ 我把 `ctrl-probe` 的成果**整体回退**了 ✗
+
+而 `ctrl-probe` 用**受控实验**证明：它的补丁在**干净树**上是 **`identical 123 / differs 0`** ✓
+⇒ **那次 `differs 16` 是并发污染，不是它的 bug** ✗ —— **这是我的调度错误，不是它的错** ✓
+
+**纪律（写给以后）**：
+> **同一时刻只允许一个 agent 改 `std/selfexpr.z`** ✓ 探针脚本可以并行跑，但**源码改动必须串行** ✓
+> 出现 `selfhost-validate` 变红时，**先确认是不是并发污染**（看 `git status` 有没有别人在改同一个文件）✓
+
+### 四、`ctrl-probe` 的成果已交接（下一轮在干净树上重放）
+
+`.tmp/handover/` 里有它留下的三件东西：
+- `selfexpr_merged.diff`（补丁，含两处真缺陷的修复）
+- `ctrl_probe_errflow.z`（自举回归用例）
+- `gate148.sh`（`run.sh` 新增节原文）
+
+它发现的两处**真缺陷**（现在是 `ctrl_probe.sh` 里唯一的 FAIL 原因）：
+1. **假陷阱**：`let v: i64 = 0 - 9223372036854775808;` ⇒ 参考 `-9223372036854775808`、我们 `rc=134 panic`（7 条探针）
+2. **零诊断失败**：`for … { continue; }` ⇒ 参考编得过、我们失败但**只打兜底**（`*err = true` 却没打 `fe_diag`）
+   ⇒ **违反门禁第 101 节**（"任何编不过的程序必须有具名诊断"）
+
+⇒ **下一轮第一件事**：在**干净树**上应用 `selfexpr_merged.diff`，逐条过两条通道，把它变成 `ctrl_probe.sh` 的 PASS ✓
