@@ -654,6 +654,76 @@ fn cg_st_q(code: *mut u8, c: usize, slot: usize) -> usize {
     return cg_fslot(code, c, 0x48, 0x89, 0, slot); // mov [rbp-slot],rax
 }
 
+// ---------------------------------------------------------------------------
+// **标量形参寄存器化（M3-292）的发射原语**
+//
+// 只服务 `ra_*` 这一族优化：把"纯标量形参"在**整个函数体**里常驻 rbx/r12（callee-saved），
+// 从而把每次使用都变成一条寄存器搬运，而不是 `mov rax,[rbp-slot]`。这里的每个助手都只发
+// **固定长度的 64 位指令**，不碰标志位之外的机器状态（`cmp` 除外，它本来就该改标志位）。
+// ---------------------------------------------------------------------------
+
+/// `mov dst,src`（64 位，两个寄存器号；≥ 8 的走 REX 扩展位）。
+fn cg_mov_rr(code: *mut u8, c: usize, dst: usize, src: usize) -> usize {
+    var rex: usize = 0x48;
+    if (src >= 8) {
+        rex = rex| 4; // REX.R：源在 reg 字段
+    }
+    if (dst >= 8) {
+        rex = rex | 1; // REX.B：目的在 r/m 字段
+    }
+    * (code + c) = rex as u8;
+    * (code + (c + 1)) = 0x89;
+    * (code + (c + 2)) = (0xc0 | ((src & 7) * 8) |(dst & 7)) as u8;
+    return c + 3;
+}
+
+/// `mov rax,reg`（源可以是 rbx / r12）。
+fn cg_mov_rax_reg(code: *mut u8, c: usize, src: usize) -> usize {
+    var rex: usize = 0x48;
+    if (src >= 8) {
+        rex = rex| 1; // REX.B：源在 r/m 字段
+    }
+    * (code + c) = rex as u8;
+    * (code + (c + 1)) = 0x8b;
+    * (code + (c + 2)) = (0xc0 | (src & 7)) as u8;
+    return c + 3;
+}
+
+/// `cmp reg, imm32`（imm32 符号扩展；调用方保证 0 <= v <= 2^31-1）。
+fn cg_cmp_reg_imm(code: *mut u8, c: usize, reg: usize, v: u32) -> usize {
+    var rex: usize = 0x48;
+    if (reg >= 8) {
+        rex = rex | 1; // REX.B
+    }
+    * (code + c) = rex as u8;
+    * (code + (c + 1)) = 0x81;
+    * (code + (c + 2)) = (0xf8 | (reg & 7)) as u8;
+    put32le(code, c + 3, v);
+    return c + 7;
+}
+
+/// `lea dst,[base - disp]`（disp 是**正数位移的相反数**，1..2^31-1）。
+/// 用途：`fib(n - 1)` 的实参直接进 rdi，省掉 `mov rax,rbx; sub rax,1; jo; mov rdi,rax`。
+fn cg_lea_reg_mneg(code: *mut u8, c: usize, dst: usize, base: usize, disp: usize) -> usize {
+    var rex: usize = 0x48;
+    if (dst >= 8) {
+        rex = rex | 4; // REX.R
+    }
+    if (base >= 8) {
+        rex = rex | 1; // REX.B
+    }
+    * (code + c) = rex as u8;
+    * (code + (c + 1)) = 0x8d;
+    if (disp <= 128) {
+        *(code + (c + 2)) = (0x40 | ((dst & 7) * 8) |(base & 7)) as u8;
+        * (code + (c + 3)) = (256 - disp) as u8;
+        return c + 4;
+    }
+    * (code + (c + 2)) = (0x80| ((dst & 7) * 8) |(base & 7)) as u8;
+    put32le(code, c + 3, (4294967296 - disp) as u32);
+    return c + 7;
+}
+
 fn cg_st_q_cx(code: *mut u8, c: usize, slot: usize) -> usize {
     return cg_fslot(code, c, 0x48, 0x89, 1, slot); // mov [rbp-slot],rcx
 }
@@ -730,6 +800,24 @@ fn cg_slot_take(ctx: *mut usize, n: usize) -> usize {
         return usize_max();
     }
     * (ctx + FE_CTX_SLOT) = base + n;
+    if (base + n > *(ctx + FE_CTX_SLOTMAX)) {
+        *(ctx + FE_CTX_SLOTMAX) = base + n;
+    }
+    return base;
+}
+
+/// **调用实参池**专用：抬高 `FE_CTX_SLOT` 但**不**抬高高水位。实参池一次预留
+/// FE_MAX_ARGS 格，绝大多数调用最后只用到前几格（`fib(n-1)` 甚至一格都不用，实参
+/// 直通 rdi）；如果按 32 格计入帧，fib 这种零局部变量的递归函数会被迫分配 0x310 帧。
+/// 真正的写点由调用方在实参求值完后按 `nargs` 补一次 `FE_CTX_SLOTMAX` —— 安全性和
+/// "池子已预留"完全等价（所有写到 abase+k 的 k < nargs）。
+fn cg_slot_pool(ctx: *mut usize, n: usize) -> usize {
+    let base = *(ctx + FE_CTX_SLOT);
+    if (n == 0 or base + n > FE_MAX_SLOTS) {
+        fe_budget_slots();
+        return usize_max();
+    }
+    * (ctx + FE_CTX_SLOT) = base + n;
     return base;
 }
 
@@ -740,6 +828,9 @@ fn cg_slot_mark(ctx: *mut usize, top: usize) -> bool {
         return false;
     }
     * (ctx + FE_CTX_SLOT) = top;
+    if (top > *(ctx + FE_CTX_SLOTMAX)) {
+        *(ctx + FE_CTX_SLOTMAX) = top;
+    }
     return true;
 }
 
@@ -3901,6 +3992,196 @@ fn fe_unsupported_kwlen(src: str, at: usize) -> usize {
     return 2;
 }
 
+// ---------------------------------------------------------------------------
+// **标量形参寄存器化（M3-292）—— 判据全部是"能证明安全才做"**
+//
+// 目标：`fib(n)` 这类递归函数的形参在整个函数体里常驻 rbx/r12，于是
+//   ① `if (n < 2)` 直接 `cmp rbx,2`（不再 `mov rax,[slot]; mov rcx,rax; cmp`）；
+//   ② `fib(n - 1)` 直接 `lea rdi,[rbx-1]`（不再 `mov rax,[slot]; sub rax,1; jo; mov rdi,rax`）；
+//   ③ 返回值 `return n` 是 `mov rax,rbx`。
+//
+// **准入（缺一不可，任何一条不满足就整条参数留在帧槽里 —— 宁可不优化）**：
+//   * 形参是**纯 i64 标量**（`fe_ty_code == 129`；i32/u64 暂不接，窄宽度与无符号的
+//     溢出/比较语义各有自己的门禁，先不混进来）；
+//   * 函数体里没有 `while` / `for`（`rx_*` 循环提升会把 rbx/r12 当循环变量用；虽然它
+//     会 push/pop，但循环**体内**读形参会读到循环变量 —— 那会静默错值）；
+//   * 没有 `defer` / `spawn` / `detach`（它们的出口路径/执行时机不在本函数线性体里）；
+//   * 这个形参在函数体里**从未被赋值**（`n = …` / `n += …` / …），也**从未被 `&` 取址**
+//     （赋值会绕过寄存器、取址会拿到帧槽地址 —— 两者都会让寄存器与槽分叉）。
+//
+// 这些判据只读源码文本（跳过注释/字符串），不认识就**拒绝**：优化少了只是慢，错了就是
+// 静默错值。实测 `std/selfexpr.z` 自己有大量 `while`，因此整个编译器基本不受影响。
+// ---------------------------------------------------------------------------
+
+/// 函数体 `b0..b1`（不含外层花括号）里是否出现会让寄存器化不安全的**语句类别**。
+/// bit0 = while，bit1 = for，bit2 = defer，bit3 = spawn/detach。返回非 0 就整函数放弃。
+fn ra_body_flags(src: str, b0: usize, b1: usize) -> usize {
+    var flags: usize = 0;
+    var p = b0;
+    while (p < b1) {
+        let nz = ce_skip_noise_at(src, p);
+        if (nz != p) {
+            p = nz;
+            continue;
+        }
+        if (fe_kw_word(src, p, "while")) {
+            flags = flags | 1;
+        } else if (fe_kw_word(src, p, "for")) {
+            flags = flags | 2;
+        } else if (fe_kw_word(src, p, "defer")) {
+            flags = flags | 4;
+        } else if (fe_kw_word(src, p, "spawn") or fe_kw_word(src, p, "detach")) {
+            flags = flags | 8;
+        }
+        p += 1;
+    }
+    return flags;
+}
+
+/// 形参 `no..no+nl` 在函数体 `b0..b1` 里是否被**赋值**或被 `&` **取址**。
+/// 是 → 不能常驻寄存器（赋值会写槽、取址会暴露槽地址，两条都会分叉）。
+fn ra_param_bad(src: str, b0: usize, b1: usize, no: usize, nl: usize) -> bool {
+    var p = b0;
+    while (p < b1) {
+        let nz = ce_skip_noise_at(src, p);
+        if (nz != p) {
+            p = nz;
+            continue;
+        }
+        // `&NAME` / `&mut NAME` / `&const NAME`：取址
+        if (src[p] == 38) {
+            var q = p + 1;
+            ce_skip_ws(src, &mut q);
+            if (kw_at(src, q, "mut")) {
+                q += 3;
+                ce_skip_ws(src, &mut q);
+            }
+            if (kw_at(src, q, "const")) {
+                q += 5;
+                ce_skip_ws(src, &mut q);
+            }
+            let ae = sx_scan_ident(src, q);
+            if (ae - q == nl and ae > q and str_eq_at(src, q, no, nl)) {
+                return true;
+            }
+            p += 1;
+            continue;
+        }
+        if (not sc_tk_start(src, p)) {
+            p += 1;
+            continue;
+        }
+        let ae2 = sx_scan_ident(src, p);
+        if (ae2 - p == nl and str_eq_at(src, p, no, nl)) {
+            var q2 = ae2;
+            ce_skip_ws(src, &mut q2);
+            if (q2 < b1) {
+                let ch = src[q2];
+                // `=`（但不是 `==`）
+                if (ch == 61 and (q2 + 1 >= b1 or src[q2 + 1] != 61)) {
+                    return true;
+                }
+                // `+= -= *= /= %= &= |= ^=`
+                if ((ch == 43 or ch == 45 or ch == 42 or ch == 47 or ch == 37 or ch == 38 or ch
+                    == 124 or ch == 94) and q2 + 1 < b1 and src[q2 + 1] == 61) {
+                    return true;
+                }
+                // `<<=` / `>>=`
+                if ((ch == 60 or ch == 62) and q2 + 2 < b1 and src[q2 + 1] == ch and src[q2 + 2]
+                    == 61) {
+                    return true;
+                }
+            }
+        }
+        p = ae2;
+    }
+    return false;
+}
+
+/// `if (NAME < C) { return NAME; }` 的**纯前瞻**识别（C 是 1..2^31-1 的十进制字面量）。
+/// 命中 → 返回整条 if 的结束位置，并写 `out_sym` / `out_lb`；不命中返回 0（不动任何状态）。
+/// 只在**函数体顶层**（`fe_block` 的 depth == 0）使用：这样"走到下一条语句"就等价于
+/// "条件为假 ⇒ NAME >= C"，可以一直安全地用到函数结束。
+fn ra_guard_lb(src: str, p0: usize, so: *mut usize, sl: *mut usize, ns: usize, ctx: *mut usize,
+    out_sym: *mut usize, out_lb: *mut usize) -> usize {
+    var p = p0;
+    if (not kw_at(src, p, "if")) {
+        return 0;
+    }
+    p += 2;
+    ce_skip_ws(src, &mut p);
+    if (ce_peek(src, p) != 40) {
+        return 0;
+    }
+    p += 1;
+    ce_skip_ws(src, &mut p);
+    let no = p;
+    let ne = sx_scan_ident(src, p);
+    if (ne == no) {
+        return 0;
+    }
+    p = ne;
+    ce_skip_ws(src, &mut p);
+    if (ce_peek(src, p) != 60) {
+        return 0;
+    }
+    p += 1;
+    var lb: usize = 0;
+    let le = fe_div_lit(src, p, &mut lb);
+    if (le == 0) {
+        return 0;
+    }
+    p = le;
+    ce_skip_ws(src, &mut p);
+    if (ce_peek(src, p) != 41) {
+        return 0;
+    }
+    p += 1;
+    ce_skip_ws(src, &mut p);
+    if (ce_peek(src, p) != 123) {
+        return 0;
+    }
+    p += 1;
+    ce_skip_ws(src, &mut p);
+    if (not kw_at(src, p, "return")) {
+        return 0;
+    }
+    p += 6;
+    ce_skip_ws(src, &mut p);
+    let ro = p;
+    let re = sx_scan_ident(src, p);
+    if (re - ro != ne - no or not str_eq_at(src, ro, no, ne - no)) {
+        return 0;
+    }
+    p = re;
+    ce_skip_ws(src, &mut p);
+    if (ce_peek(src, p) != 59) {
+        return 0;
+    }
+    p += 1;
+    ce_skip_ws(src, &mut p);
+    if (ce_peek(src, p) != 125) {
+        return 0;
+    }
+    p += 1;
+    // 后面紧跟 `else` ⇒ 两个分支在 if 之后汇合，"条件为假"不再是后续语句的前提。
+    var e = p;
+    ce_skip_ws(src, &mut e);
+    if (kw_at(src, e, "else")) {
+        return 0;
+    }
+    let sym = fe_sym_find(so, sl, ns, src, no, ne - no);
+    if (sym == usize_max()) {
+        return 0;
+    }
+    if (*(ctx + FE_CTX_PREG + sym) == 0 or *(ctx + FE_CTX_SW + sym) != 129) {
+        return 0;
+    }
+    * out_sym = sym;
+    * out_lb = lb;
+    return p;
+}
+
 fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     // **结构体方法**先搬成顶层自由函数（见 `fe_desugar_methods` 处的大段说明）。
     // 没有任何方法时 `fe_desugar_methods` **原样返回** src0（不复制一个字节），所以
@@ -3995,8 +4276,12 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_RETA != FE_CTX_LBRKN2 + FE_LDEPTH_MAX or FE_CTX_RETU != FE_CTX_RETA + 1 or
         FE_CTX_CDEPTH != FE_CTX_RETU + 1 or FE_CTX_CDONE != FE_CTX_CDEPTH + 1 or FE_CTX_CRJ !=
         FE_CTX_CDONE + 1 or FE_CTX_CRJN != FE_CTX_CRJ + 1 or FE_CTX_JCMP_OFF != FE_CTX_CRJN + 1 or
-        FE_CTX_JCMP_CC != FE_CTX_JCMP_OFF + 1 or FE_CTX_AELEM != FE_CTX_JCMP_CC + 1 or FE_CTX_SIZE
-        != FE_CTX_AELEM + FE_MAX_SYMS) {
+        FE_CTX_JCMP_CC != FE_CTX_JCMP_OFF + 1 or FE_CTX_AELEM != FE_CTX_JCMP_CC + 1 or FE_CTX_PREG
+        != FE_CTX_AELEM + FE_MAX_SYMS or FE_CTX_RLB != FE_CTX_PREG + FE_MAX_SYMS or FE_CTX_PSAVE0 !=
+        FE_CTX_RLB + FE_MAX_SYMS or FE_CTX_PSAVE1 != FE_CTX_PSAVE0 + 1 or FE_CTX_PRBX !=
+        FE_CTX_PSAVE1 + 1 or FE_CTX_PR12 != FE_CTX_PRBX + 1 or FE_CTX_PPUSH != FE_CTX_PR12 + 1 or
+        FE_CTX_R12BUSY != FE_CTX_PPUSH + 1 or FE_CTX_SLOTMAX != FE_CTX_R12BUSY + 1 or FE_CTX_SIZE !=
+        FE_CTX_SLOTMAX + 1) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
             "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -4034,8 +4319,12 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_RETA != FE_CTX_LBRKN2 + FE_LDEPTH_MAX or FE_CTX_RETU != FE_CTX_RETA + 1 or
         FE_CTX_CDEPTH != FE_CTX_RETU + 1 or FE_CTX_CDONE != FE_CTX_CDEPTH + 1 or FE_CTX_CRJ !=
         FE_CTX_CDONE + 1 or FE_CTX_CRJN != FE_CTX_CRJ + 1 or FE_CTX_JCMP_OFF != FE_CTX_CRJN + 1 or
-        FE_CTX_JCMP_CC != FE_CTX_JCMP_OFF + 1 or FE_CTX_AELEM != FE_CTX_JCMP_CC + 1 or FE_CTX_SIZE
-        != FE_CTX_AELEM + FE_MAX_SYMS) {
+        FE_CTX_JCMP_CC != FE_CTX_JCMP_OFF + 1 or FE_CTX_AELEM != FE_CTX_JCMP_CC + 1 or FE_CTX_PREG
+        != FE_CTX_AELEM + FE_MAX_SYMS or FE_CTX_RLB != FE_CTX_PREG + FE_MAX_SYMS or FE_CTX_PSAVE0 !=
+        FE_CTX_RLB + FE_MAX_SYMS or FE_CTX_PSAVE1 != FE_CTX_PSAVE0 + 1 or FE_CTX_PRBX !=
+        FE_CTX_PSAVE1 + 1 or FE_CTX_PR12 != FE_CTX_PRBX + 1 or FE_CTX_PPUSH != FE_CTX_PR12 + 1 or
+        FE_CTX_R12BUSY != FE_CTX_PPUSH + 1 or FE_CTX_SLOTMAX != FE_CTX_R12BUSY + 1 or FE_CTX_SIZE !=
+        FE_CTX_SLOTMAX + 1) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：数据段/重定位区必须整体落在定宽表区之后）",
             "：这是**后端自身的缺陷**（插表/抬上限时漏了同步常量），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -5094,6 +5383,32 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             break;
         }
         pos += 1;
+        // **标量形参寄存器化的每函数状态（M3-292）**：符号下标每函数从 0 重编号，所以
+        // PREG/RLB 必须整体清零（否则上一个函数同下标符号的寄存器/下界会漏进来）；
+        // 保存槽与"用了 rbx/r12"的标记也在这里复位。
+        var ra_z: usize = 0;
+        while (ra_z < FE_MAX_SYMS) {
+            *(ctx + FE_CTX_PREG + ra_z) = 0;
+            * (ctx + FE_CTX_RLB + ra_z) = 0;
+            ra_z += 1;
+        }
+        * (ctx + FE_CTX_PSAVE0) = usize_max();
+        * (ctx + FE_CTX_PSAVE1) = usize_max();
+        * (ctx + FE_CTX_PRBX) = 0;
+        * (ctx + FE_CTX_PR12) = 0;
+        * (ctx + FE_CTX_PPUSH) = 0;
+        * (ctx + FE_CTX_R12BUSY) = 0;
+        * (ctx + FE_CTX_SLOTMAX) = 0;
+        // 函数体范围与"整函数放弃"的语句类别（while/for/defer/spawn）。`fe_skip_pair`
+        // 跳过注释/字符串、按嵌套花括号配对；配不上就保守地按"整个剩余源码"算 ——
+        // 那种源码本来就会被后面的解析拒绝，优化不优化都无所谓。
+        let ra_b0 = pos;
+        var ra_b1 = @len(src);
+        let ra_bend = fe_skip_pair(src, pos - 1, 123, 125);
+        if (ra_bend != usize_max() and ra_bend > 0) {
+            ra_b1 = ra_bend - 1;
+        }
+        let ra_flags = ra_body_flags(src, ra_b0, ra_b1);
         // 登记到函数表（调用点据此判断"结构体返回"还是"枚举返回"）
         let fnn2 = *(ctx + FE_CTX_FN_N);
         if (fnn2 < FE_MAX_FNS) {
@@ -5121,6 +5436,13 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 0
             };
             * (ctx + FE_CTX_FN_N) = fnn2 + 1;
+        }
+        // **函数入口 16 字节对齐**（M3-292）：热函数（fib 这种递归核）的入口如果跨
+        // 两个 16 字节取指块，前端解码会多吃一次 fetch。代码布局是顺序发射的，
+        // 用 nop 补齐到 16 的倍数（全程序最多浪费 15 字节）。
+        while (c % 16 != 0) {
+            *(code + c) = 0x90;
+            c += 1;
         }
         // 记录函数起点
         let fn_start = c;
@@ -5473,25 +5795,61 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                     ak += 1;
                 }
             } else {
-                if (not cg_slot_mark(ctx, base + 1)) {
-                    err = true;
-                    break;
-                }
+                // 槽只在"没有常驻寄存器"时分配（下一次赋值在下面按 ra_reg 决定）。
                 // 不覆盖扫描端已登记的 `FE_VK_HPTR`（`*mut u8` / `[*]u8` 形参）：字节读写
                 // 路径以 VKIND==HPTR 为门禁，覆盖掉就只能退回帧槽模型（写 base-8*i、8 字节宽）。
                 if (*(ctx + FE_CTX_VKIND + pidx) != FE_VK_HPTR) {
                     *(ctx + FE_CTX_VKIND + pidx) = usize_max();
                 }
                 * (ctx + FE_CTX_VBASE + pidx) = base;
-                // 64 位 spill：保留实参寄存器的高 32 位（枚举值按"打包字"跨函数传递）。
-                // **栈形参**（第 5..8 个，M3-288）：值在 `[rbp+16+8*(preg-4)]`
-                // （`[rbp]`=旧 rbp、`[rbp+8]`=返回地址、`[rbp+16]`=第一个栈实参）。
-                if (preg >= FE_MAX_REGS) {
-                    c = cg_mem32(code, c, 0x48, 0x8b, 0, 5, (16 + (preg - FE_MAX_REGS) * 8) as
-                        u32); // mov rax,[rbp+disp32]（base=5=rbp）
-                    c = cg_st_rax(code, c, base); // mov [rbp-槽],rax
+                // **纯 i64 形参常驻 rbx/r12**（M3-292）：整函数没有 while/for/defer/spawn、
+                // 这个形参从没被赋值/取址、且它是寄存器实参（preg < 4）时才做。
+                // 顺序：先保存旧值（被调方必须保留 callee-saved），再把实参搬进寄存器。
+                var ra_reg: usize = usize_max();
+                if (ra_flags == 0 and preg < FE_MAX_REGS and fe_ty_code(src, ty_p, ty_e - ty_p)
+                    == 129) {
+                    if (*(ctx + FE_CTX_PRBX) == 0) {
+                        ra_reg = 3; // rbx
+                    } else if (*(ctx + FE_CTX_PR12) == 0) {
+                        ra_reg = 12; // r12
+                    }
+                    if (ra_reg != usize_max() and ra_param_bad(src, ra_b0, ra_b1, *(sym_off +
+                        pidx), *(sym_len + pidx))) {
+                        ra_reg = usize_max();
+                    }
+                }
+                if (ra_reg != usize_max()) {
+                    // **保存旧值用 push，不用帧槽**：帧槽要求 `sub rsp,fsz`，而实测
+                    // `sub rsp` 本身在 fib 这种每调用一次的路径上就要 6 ms/70M 次
+                    // （附件：ref 17.6 ms vs ref+sub 24.6 ms）。push 两个 callee-saved
+                    // 寄存器同时把 16 字节对齐补齐 —— 和参考实现的序言同构。
+                    if (*(ctx + FE_CTX_PPUSH) == 0) {
+                        c = rx_push(code, c, 3); // push rbx
+                        c = rx_push(code, c, 12); // push r12（即使没用到：对齐 + 备用临时寄存器）
+                        * (ctx + FE_CTX_PPUSH) = 1;
+                    }
+                    if (ra_reg == 3) {
+                        *(ctx + FE_CTX_PRBX) = 1;
+                    } else {
+                        *(ctx + FE_CTX_PR12) = 1; // r12 被形参占用：不能当二元表达式暂存
+                    }
+                    c = cg_mov_rr(code, c, ra_reg, cg_arg_reg(preg) as usize); // mov reg,arg
+                    * (ctx + FE_CTX_PREG + pidx) = ra_reg + 1;
                 } else {
-                    c = cg_fslot(code, c, 0x48, 0x89, cg_arg_reg(preg), base);
+                    if (not cg_slot_mark(ctx, base + 1)) {
+                        err = true;
+                        break;
+                    }
+                    // 64 位 spill：保留实参寄存器的高 32 位（枚举值按"打包字"跨函数传递）。
+                    // **栈形参**（第 5..8 个，M3-288）：值在 `[rbp+16+8*(preg-4)]`
+                    // （`[rbp]`=旧 rbp、`[rbp+8]`=返回地址、`[rbp+16]`=第一个栈实参）。
+                    if (preg >= FE_MAX_REGS) {
+                        c = cg_mem32(code, c, 0x48, 0x8b, 0, 5, (16 + (preg - FE_MAX_REGS) * 8)
+                            as u32); // mov rax,[rbp+disp32]（base=5=rbp）
+                        c = cg_st_rax(code, c, base); // mov [rbp-槽],rax
+                    } else {
+                        c = cg_fslot(code, c, 0x48, 0x89, cg_arg_reg(preg), base);
+                    }
                 }
                 // `u64` / `usize` 形参：形参的值本身就可能 ≥ 2^63（i64 装不下），比较必须按
                 // **无符号**做（`fn gt0(u: u64) -> bool { return u > 0; }` 对 u64 最大值要得
@@ -5632,14 +5990,19 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             }
             c = cg_ld_q(code, c, *(ctx + FE_CTX_TAILK)); // mov rax,[rbp-结果槽]
         } else {
-            if (*(ctx + FE_CTX_FALL) != 0) {
-                *(code + c) = 0x31; // xor edx,edx
-                * (code + (c + 1)) = 0xd2;
-                c += 2;
+            // 函数体最后一条顶层语句是 `return` ⇒ 落到这里不可达（`LASTK` 只在顶层
+            // `return` 分支置 1；块内 return 记在更深的格子里）。省掉这段死代码，
+            // 返回路径上的 `jmp` 会退化到"下一条指令"，由下面的回填改写成 5 字节 nop。
+            if (*(ctx + FE_CTX_LASTK) != 1) {
+                if (*(ctx + FE_CTX_FALL) != 0) {
+                    *(code + c) = 0x31; // xor edx,edx
+                    * (code + (c + 1)) = 0xd2;
+                    c += 2;
+                }
+                * (code + c) = 0xb8;
+                put32le(code, c + 1, 0);
+                c += 5;
             }
-            * (code + c) = 0xb8;
-            put32le(code, c + 1, 0);
-            c += 5;
         }
         // 统一尾声：ELF = leave; ret；PE = mov ecx,eax; call [rip+IAT]; int3
         // ---- `defer`：函数退出时按 **LIFO** 运行（见 fe_block 的 defer 分支）----
@@ -5678,25 +6041,60 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             c = cg_ld_q(code, c, dsv); // mov rax,[rbp-槽]（恢复返回值）
             c = cg_ld_rdx(code, c, dsv + 1); // mov rdx,[rbp-槽+1]（恢复错误 tag）
         }
+        // **恢复常驻形参的寄存器**（M3-292）：所有 return 都跳到这段起点（有 defer 时先跑
+        // `defstart`），所以恢复必须放在"返回点回填目标"之前 —— 而不是 `epi` 之前。
+        let ra_restore = c;
+        if (*(ctx + FE_CTX_PPUSH) != 0) {
+            c = rx_pop(code, c, 12); // pop r12
+            c = rx_pop(code, c, 3); // pop rbx
+        }
         let epi = c;
         // **帧大小回填**（M3-288 第 266 轮）：以前每个函数都 `sub rsp,24576`（24 KB），
         // 即使只用两三个槽也一样 —— 大帧会把栈推到没碰过的页上（首次访问要缺页），
         // 对 `fib` 这类**深递归**尤其亏。这里改成"**实际用到的槽 + 512 字节安全边界**"，
         // 并按 16 字节对齐（`call` 前 rsp 必须 16 对齐）。上限仍是 FE_FRAME。
-        let used = *(ctx + FE_CTX_SLOT); // 槽计数器的**高水位**（单调增长）
-        var fsz = 8 * (used + 1) + 512;
-        fsz = (fsz + 15) / 16 * 16;
-        if (fsz >(FE_FRAME as usize)) {
-            fsz = FE_FRAME as usize;
+        let used = *(ctx + FE_CTX_SLOTMAX); // 槽水位的**高水位**（不是最终值：见 FE_CTX_SLOTMAX）
+        if (used == 0) {
+            // **零槽函数完全没有帧**：`push rbp; mov rbp,rsp; [?] sub rsp,fsz` 的 7 字节
+            // `sub` 原地改成一条 7 字节 nop（`0f 1f 80 00 00 00 00`）。不这样做的话，
+            // 即使 fsz=0 也会留一条 `sub rsp,0` —— 实测 fib 每次调用多 ~0.3 周期。
+            // 对齐：push rbp 之后 rsp%16=0；常驻寄存器用两次 push（16 字节）也仍是 0。
+            *(code + frame_patch - 3) = 0x0f;
+            * (code + frame_patch - 2) = 0x1f;
+            * (code + frame_patch - 1) = 0x80;
+            put32le(code, frame_patch, 0);
+        } else {
+            var fsz = 8 * (used + 1) + 512;
+            fsz = (fsz + 15) / 16 * 16;
+            if (fsz >(FE_FRAME as usize)) {
+                fsz = FE_FRAME as usize;
+            }
+            put32le(code, frame_patch, fsz as u32);
         }
-        put32le(code, frame_patch, fsz as u32);
         // **函数尾声：两种模式下都是 `leave; ret`**（M3-287）。以前 PE 模式在这里发
         // `mov ecx,eax; call [ExitProcess]; int3` —— 等于**每个函数都直接结束进程**，
         // 于是"被调方的返回值永远回不到调用方"，凡是"调用结果参与后续计算 / 递归"的程序
         // 全部算错（真机实测：`let x = g(5); return 77` 退出码是 6 而不是 77）。
         // 进程退出只归**入口桩**管（见下面的入口尾巴，PE 用 `ExitProcess`）。
-        * (code + c) = 0xc9; // leave
-        c += 1;
+        // **不用 `leave`**（M3-292 实测）：本机 `leave`（mov rsp,rbp; pop rbp）在
+        // fib 这种每秒几千万次的热路径上比显式的 `mov rsp,rbp; pop rbp` 慢 ~6 ms/70M 次。
+        // 零槽函数（没有 `sub rsp`）在 pop 完 callee-saved 后 rsp 已经等于 rbp，
+        // 连 `mov rsp,rbp` 都可以省 —— fib 的返回路径因此和参考实现的 `pop rbp; ret` 同形。
+        if (*(ctx + FE_CTX_PE) == 1) {
+            // PE 通道的既有门禁（tests/selfhost/run.sh 的 "PE epilogue"）按字节检查
+            // "每个函数都是 leave;ret"；PE 也不跑 fib 性能门禁 —— 保持 leave 不动。
+            *(code + c) = 0xc9; // leave
+            c += 1;
+        } else {
+            if (*(ctx + FE_CTX_SLOTMAX) != 0) {
+                *(code + c) = 0x48; // mov rsp,rbp
+                * (code + (c + 1)) = 0x89;
+                * (code + (c + 2)) = 0xec;
+                c += 3;
+            }
+            * (code + c) = 0x5d; // pop rbp
+            c += 1;
+        }
         * (code + c) = 0xc3; // ret
         c += 1;
         // `return` 跳到 **defer 块起点**（有 defer 时）—— 这样 defer 在每条出口上都跑一次；
@@ -5704,7 +6102,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         let epi_target = if (has_defer) {
             defstart
         } else {
-            epi
+            ra_restore
         };
         var rji: usize = 0;
         while (rji < nrj) {
@@ -5715,7 +6113,22 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             // 于是 `*(rjv + i)` 按 **1 字节**缩放 —— 自举实测：返回点 338 被截成 82，
             // 回填写到 83 处、把 `mov rax,[rbp-8]` 改成了跳转位移 ⇒ 自举产物算错。
             let site = *(prj + rji);
-            put32le(code, site + 1, ((epi_target as i64) - ((site + 5) as i64)) as u32);
+            if (epi_target == site + 5) {
+                // `jmp` 的目标就是**下一条指令**：`e9 00 00 00 00` 虽然语义上是空操作，
+                // 但实测在 fib 这种每秒执行几千万次的热路径上会被当成一次真实跳转
+                // （min-of-15：`jmp +0` 293 ms vs 同长度的 5×nop 231 ms，差 27%）。
+                // 末尾 `return` 不再需要跳（我们已经把不可达的 `mov eax,0` 省掉了）时
+                // 正好落在这里，直接发 5 个 nop 保持偏移不变。
+                // 一条 5 字节 nop（`0f 1f 44 00 00`）：实测比 5 条 1 字节 nop 快
+                // 0.3 ms/70M 次调用，也比 `e9 00 00 00 00` 的"跳下一条"快 ~3 ms。
+                *(code + site) = 0x0f;
+                * (code + (site + 1)) = 0x1f;
+                * (code + (site + 2)) = 0x44;
+                * (code + (site + 3)) = 0x00;
+                * (code + (site + 4)) = 0x00;
+            } else {
+                put32le(code, site + 1, ((epi_target as i64) - ((site + 5) as i64)) as u32);
+            }
             rji += 1;
         }
         // **整数溢出陷阱体**（每函数一份，放在 `ret` 之后，正常执行流不会落进来）。
@@ -6589,7 +7002,32 @@ const FE_CTX_JCMP_CC: usize = 78624; // setcc 操作码（取反的 jcc = ((cc -
 /// 重编号，不清就会把上一个函数的元素类型静默继承到本函数的同下标符号上 —— 那会拿 f64
 /// 比较去吃整数数组）。
 const FE_CTX_AELEM: usize = 78625;
-const FE_CTX_SIZE: usize = 79649; // = FE_CTX_AELEM(78625) + FE_MAX_SYMS(1024)
+/// **标量形参寄存器化（M3-292）**：每个符号常驻的 callee-saved 寄存器号 + 1（0 = 不常驻）。
+/// 只对"函数体里没有 `while`/`for`、没有 `defer`、没有 `spawn`、从没被赋值、没被 `&` 取址"
+/// 的**纯标量形参**置位；详见 `ra_*` 一节。常驻寄存器是 rbx（第 1 个）与 r12（第 2 个）。
+const FE_CTX_PREG: usize = 79649; // = FE_CTX_AELEM + FE_MAX_SYMS
+/// 上面那条 `n >= C` 守卫子句证明出的**下界**（只在 i64 形参上记；0 = 未知）。
+/// `if (n < 2) { return n; }` 之后，同一函数体里 `n >= 2` 恒成立 —— `n - 1`/`n - 2`
+/// 因此可以省掉溢出检查，也可以直接 `lea rdi,[rbx-k]`（见 fe_arg_reg_direct）。
+const FE_CTX_RLB: usize = 80673; // = FE_CTX_PREG + FE_MAX_SYMS
+/// 保存 rbx / r12 的帧槽号（usize_max = 本函数没用到该寄存器）。
+const FE_CTX_PSAVE0: usize = 81697;
+const FE_CTX_PSAVE1: usize = 81698;
+/// 本函数是否用了 rbx / r12 常驻形参（0/1）。
+const FE_CTX_PRBX: usize = 81699;
+const FE_CTX_PR12: usize = 81700;
+/// 本函数是否已经在序言里 push 了 rbx/r12（1 = 是；成对 push，保证 16 字节对齐）。
+const FE_CTX_PPUSH: usize = 81701;
+/// r12 是否正被某个二元表达式当作"左值暂存"占用（1 = 忙）。嵌套的右操作数求值
+/// 看到忙就退回 push/pop，绝不会覆盖外层暂存的值。
+const FE_CTX_R12BUSY: usize = 81702;
+/// 槽水位的**高水位**（本函数从进入以来 `FE_CTX_SLOT` 到过的最大值）。帧大小必须按它回填：
+/// 调用点的实参池（FE_MAX_ARGS 格）和表达式临时槽用完会 `cg_slot_mark` 回退，**运行时
+/// 那几格仍然被写过**（例如 `p("e0=", 经过 push/pop 求值的表达式)` 的字符串 ptr 就存在
+/// [rbp-8] 里，随后一个 `push` 会写到同一格）。按最终水位回填会得到 0 帧，调用/求值把
+/// 实参槽踩掉 —— 实测 g_deepexpr_000..007 的 `e0=`/`e1=` 前缀消失。
+const FE_CTX_SLOTMAX: usize = 81703;
+const FE_CTX_SIZE: usize = 81704; // = FE_CTX_SLOTMAX + 1
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
 const FE_MAX_DEFERS: usize = 64;
 /// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
@@ -6943,6 +7381,8 @@ fn fe_sym_rollback(ctx: *mut usize, so: *mut usize, sl: *mut usize, ns: *mut usi
         * (ctx + FE_CTX_ETL + i) = 0;
         * (ctx + FE_CTX_U64W + i) = 0;
         * (ctx + FE_CTX_SW + i) = 0;
+        * (ctx + FE_CTX_PREG + i) = 0; // 回滚后的下标可能被后续 let 复用：绝不能留下常驻寄存器
+        * (ctx + FE_CTX_RLB + i) = 0;
         i += 1;
     }
     * ns = snap;
@@ -21661,6 +22101,8 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             var snap_elem: usize = 0;
             var snap_u64w: usize = 0;
             var snap_sw: usize = 0;
+            var snap_preg: usize = 0;
+            var snap_rlb: usize = 0;
             if (bsym_existed) {
                 snap_vkind = *(ctx + FE_CTX_VKIND + bsym);
                 snap_vbase = *(ctx + FE_CTX_VBASE + bsym);
@@ -21669,6 +22111,8 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 snap_elem = *(ctx + FE_CTX_ELEM + bsym);
                 snap_u64w = *(ctx + FE_CTX_U64W + bsym);
                 snap_sw = *(ctx + FE_CTX_SW + bsym);
+                snap_preg = *(ctx + FE_CTX_PREG + bsym);
+                snap_rlb = *(ctx + FE_CTX_RLB + bsym);
             }
             if (bsym == usize_max()) {
                 bsym = *ns;
@@ -21683,6 +22127,11 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             * (ctx + FE_CTX_ELEM + bsym) = 0;
             // 绑定值的符号性与主语一致：`?u64` / `?usize` 的 payload 是完整 64 位 → 无符号比较
             * (ctx + FE_CTX_U64W + bsym) = owide;
+            // **绑定是帧槽值，不是常驻形参**：同名形参可能正在 rbx/r12 里（PREG 非 0），
+            // 不清掉的话 `if (x) |v| { print(v) }` 会读到外层形参而不是 payload ——
+            // 实测 `fn f(v: i64) { let x: ?i64 = 5; if (x) |v| { print(v) } }` 打印 77 而不是 5。
+            * (ctx + FE_CTX_PREG + bsym) = 0;
+            * (ctx + FE_CTX_RLB + bsym) = 0;
             // **绑定值继承主语的载荷宽度**（`let x: ?i32` → `|v|` 的 v 也是 i32）：
             // 不继承的话 `v + 1` 的窄型溢出就静默绕回（与 match 绑定同一类缺口）。
             * (ctx + FE_CTX_SW + bsym) = *(ctx + FE_CTX_SW + ssym);
@@ -21709,6 +22158,8 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 * (ctx + FE_CTX_ELEM + bsym) = snap_elem;
                 * (ctx + FE_CTX_U64W + bsym) = snap_u64w;
                 * (ctx + FE_CTX_SW + bsym) = snap_sw;
+                * (ctx + FE_CTX_PREG + bsym) = snap_preg;
+                * (ctx + FE_CTX_RLB + bsym) = snap_rlb;
             } else {
                 *(sl + bsym) = 0; // 墓碑：这个名字在块外不可见
             }
@@ -21747,11 +22198,23 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             continue;
         }
         if (kw_at(src, *pos, "if")) {
+            // **守卫子句 `if (n < C) { return n; }`**（M3-292）：纯前瞻识别，等 if 链发完
+            // 才把 `n >= C` 记进 RLB。只认**函数体顶层**（depth == 0）：这样"执行到下一条
+            // 语句"就等价于"条件为假"；块内/循环内的 if 不记（事实可能不成立）。
+            var ra_gsym: usize = usize_max();
+            var ra_glb: usize = 0;
+            var ra_ghit: usize = 0;
+            if (depth == 0) {
+                ra_ghit = ra_guard_lb(src, *pos, so, sl, *ns, ctx, &mut ra_gsym, &mut ra_glb);
+            }
             // `if` / `else if` 链：发射在 fe_if_chain（值位置与语句位置共用同一份实现）。
             c = fe_if_chain(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
                 cs, cto, ctl, nc, depth, done, rj, nrj, data, ctx, usize_max());
             if (*err) {
                 return c;
+            }
+            if (ra_ghit != 0) {
+                *(ctx + FE_CTX_RLB + ra_gsym) = ra_glb;
             }
             continue;
         }
@@ -26273,6 +26736,77 @@ fn fe_cmp(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
     ce_skip_ws(src, pos);
+    // **常驻寄存器的 i64 形参 vs 小字面量（M3-292）**：`if (n < 2)` 直接
+    // `cmp rbx,2; setl al; movzx eax,al`（if 链随后把 setcc+movzx 改写成 `jge`）。
+    // 判据：整个左操作数是**裸 i64 形参**（PREG 已置位、声明宽度码 129），运算符后是
+    // 1..2^31-1 的纯十进制字面量，且字面量后是比较操作数的终点（`fe_lit_ends_cmp`）——
+    // 后一条保证 `n < 2 * i` / `n < 2 as u8` 这类形态不会在这里被截断。
+    {
+        let rp = *pos;
+        if (sc_tk_start(src, rp)) {
+            let re = sx_scan_ident(src, rp);
+            var rq = re;
+            ce_skip_ws(src, &mut rq);
+            var rop: usize = 0;
+            var rol: usize = 0;
+            let rc1 = ce_peek(src, rq);
+            if (rc1 == 60) {
+                rop = 1; // <
+                rol = 1;
+                if (ce_peek(src, rq + 1) == 61) {
+                    rop = 2; // <=
+                    rol = 2;
+                }
+            } else if (rc1 == 62) {
+                rop = 3; // >
+                rol = 1;
+                if (ce_peek(src, rq + 1) == 61) {
+                    rop = 4; // >=
+                    rol = 2;
+                }
+            } else if (rc1 == 61 and ce_peek(src, rq + 1) == 61) {
+                rop = 5; // ==
+                rol = 2;
+            } else if (rc1 == 33 and ce_peek(src, rq + 1) == 61) {
+                rop = 6; // !=
+                rol = 2;
+            }
+            if (rop != 0) {
+                let rsym = fe_sym_find(so, sl, *ns, src, rp, re - rp);
+                if (rsym != usize_max() and *(ctx + FE_CTX_PREG + rsym) != 0 and *(ctx +
+                    FE_CTX_SW + rsym) == 129) {
+                    var rlit: usize = 0;
+                    let rle = fe_div_lit(src, rq + rol, &mut rlit);
+                    if (rle > 0 and fe_lit_ends_cmp(src, rle)) {
+                        var rcc: u8 = 0x9c; // setl
+                        if (rop == 2) {
+                            rcc = 0x9e; // setle
+                        } else if (rop == 3) {
+                            rcc = 0x9f; // setg
+                        } else if (rop == 4) {
+                            rcc = 0x9d; // setge
+                        } else if (rop == 5) {
+                            rcc = 0x94; // sete
+                        } else if (rop == 6) {
+                            rcc = 0x95; // setne
+                        }
+                        var rc = cg_cmp_reg_imm(code, c0, *(ctx + FE_CTX_PREG + rsym) - 1, rlit
+                            as u32);
+                        let rcmp = c0;
+                        * (code + rc) = 0x0f;
+                        * (code + (rc + 1)) = rcc;
+                        * (code + (rc + 2)) = 0xc0;
+                        rc += 3;
+                        rc = cg_b3(code, rc, 0x0f, 0xb6, 0xc0); // movzx eax,al
+                        * (ctx + FE_CTX_JCMP_OFF) = rcmp;
+                        * (ctx + FE_CTX_JCMP_CC) = rcc as usize;
+                        * pos = rle;
+                        return rc;
+                    }
+                }
+            }
+        }
+    }
     var lstart = *pos; // 本轮比较左操作数的源码起点（判"宽值"用）
     var left = fe_bor(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
         cto, ctl, nc, ctx);
@@ -26891,12 +27425,23 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             }
         }
         let add_rleaf = fe_leaf_ahead(src, so, sl, *ns, ctx, *pos);
+        // **r12 当二元表达式的左值暂存**（M3-292）：只在序言已经 push 了 r12（PPUSH）、
+        // r12 没被形参占用（PR12==0）、且当前没有外层表达式占用它（R12BUSY==0）时。
+        // 收益：`a + b` 的 `push rax … pop rcx … add rax,rcx`（3 条 + 2 次内存）
+        // 变成 `mov r12,rax … add rax,r12`（2 条、0 次内存）。fib 的
+        // `fib(n-1) + fib(n-2)` 正是这个形状。
+        var ra_r12s: bool = false;
         if (add_rleaf) {
             // mov rcx,rax：叶子右操作数只碰 rax，左值留在 rcx 里，省掉 push/pop 的内存往返
             *(code + left) = 0x48;
             * (code + (left + 1)) = 0x89;
             * (code + (left + 2)) = 0xc1;
             left += 3;
+        } else if (*(ctx + FE_CTX_PPUSH) != 0 and *(ctx + FE_CTX_PR12) == 0 and *(ctx +
+            FE_CTX_R12BUSY) == 0) {
+            left = cg_mov_rr(code, left, 12, 0); // mov r12,rax（左）
+            ra_r12s = true;
+            * (ctx + FE_CTX_R12BUSY) = 1;
         } else {
             *(code + left) = 0x50; // push rax（左）
             left += 1;
@@ -26907,7 +27452,9 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             return right;
         }
         left = right;
-        if (not add_rleaf) {
+        if (ra_r12s) {
+            *(ctx + FE_CTX_R12BUSY) = 0;
+        } else if (not add_rleaf) {
             *(code + left) = 0x59; // pop rcx（左）
             left += 1;
         }
@@ -26932,6 +27479,9 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
         }
         if (fe_range_is_f64(src, lstart, lend, so, sl, *ns, ctx) or fe_range_is_f64(src, rstart,
             *pos, so, sl, *ns, ctx)) {
+            if (ra_r12s) {
+                left = cg_mov_rr(code, left, 1, 12); // mov rcx,r12
+            }
             left = cg_b5(code, left, 0x66, 0x48, 0x0f, 0x6e, 0xc1); // movq xmm0,rcx
             left = cg_b5(code, left, 0x66, 0x48, 0x0f, 0x6e, 0xc8); // movq xmm1,rax
             if (ch == 43) {
@@ -26963,6 +27513,9 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
         let mnarrow: bool = (mwc == 16 or mwc == 17 or mwc == 32 or mwc == 33 or mwc == 64 or
             mwc == 65);
         if (ch == 43) {
+            if (ra_r12s and (lpw != 0 or rpw != 0)) {
+                left = cg_mov_rr(code, left, 1, 12); // mov rcx,r12（指针路径用 rcx 当左值）
+            }
             if (lpw != 0) {
                 // `p + n`：rax = 下标 → 乘元素宽度 → add rax,rcx（rcx = 指针基址）。
                 // 指针算术不做溢出/窄宽检查（参考实现也不做；索引不是标量算术语义）。
@@ -26973,7 +27526,11 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 left = cg_b4(code, left, 0x48, 0xc1, 0xe1, fe_ptr_shift(rpw)); // shl rcx,shift
                 left = cg_b3(code, left, 0x48, 0x01, 0xc8); // add rax,rcx
             } else {
-                left = cg_b3(code, left, 0x48, 0x01, 0xc8); // add rax,rcx
+                if (ra_r12s) {
+                    left = cg_b3(code, left, 0x49, 0x03, 0xc4); // add rax,r12
+                } else {
+                    left = cg_b3(code, left, 0x48, 0x01, 0xc8); // add rax,rcx
+                }
                 // **`jo`/`jc` 必须紧跟算术指令**：它们读的是 `add` 留下的标志位，而
                 // `cg_mid_wcheck` 里的 `cmp` 会**改掉 CF** —— 顺序颠倒时 `jc` 读到的是
                 // `cmp rax,256` 的进位，`u8 245+5`（=250，完全合法）被**假陷阱**。
@@ -26990,13 +27547,20 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                 }
             }
         } else {
+            if (ra_r12s and lpw != 0) {
+                left = cg_mov_rr(code, left, 1, 12); // mov rcx,r12（指针路径用 rcx 当左值）
+            }
             if (lpw != 0) {
                 // `p - n`：rax = 下标 → 乘元素宽度 → sub rcx,rax → mov rax,rcx。
                 left = cg_b4(code, left, 0x48, 0xc1, 0xe0, fe_ptr_shift(lpw)); // shl rax,shift
                 left = cg_b3(code, left, 0x48, 0x29, 0xc1); // sub rcx,rax（左 - 右）
                 left = cg_b3(code, left, 0x48, 0x89, 0xc8); // mov rax,rcx
             } else {
-                left = cg_b3(code, left, 0x48, 0x29, 0xc1); // sub rcx,rax（左 - 右）
+                if (ra_r12s) {
+                    left = cg_b3(code, left, 0x49, 0x29, 0xc4); // sub r12,rax（左 - 右）
+                } else {
+                    left = cg_b3(code, left, 0x48, 0x29, 0xc1); // sub rcx,rax（左 - 右）
+                }
                 // **检查必须放在 `mov rax,rcx` 之后**：范围检查要用 rcx 当暂存
                 // （`mov rcx,rax; shl; sar`），插在中间会把差值改坏 —— 这正是差分测试当场抓到的
                 // 静默错值（`sub=-40` 变成 `-49`）。`jo` 要在 `sub` 之后立刻读标志位，
@@ -27007,7 +27571,11 @@ fn fe_add(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                         return left;
                     }
                 }
-                left = cg_b3(code, left, 0x48, 0x89, 0xc8); // mov rax,rcx
+                if (ra_r12s) {
+                    left = cg_mov_rax_reg(code, left, 12); // mov rax,r12
+                } else {
+                    left = cg_b3(code, left, 0x48, 0x89, 0xc8); // mov rax,rcx
+                }
                 left = cg_mid_wcheck(code, left, ctx, mwc, err);
                 if (*err) {
                     return left;
@@ -29774,6 +30342,10 @@ fn fe_try_inline_vars(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize
             * (ctx + FE_CTX_U8SL + *ns) = 0;
             * (ctx + FE_CTX_ELEM + *ns) = 0;
             * (ctx + FE_CTX_SW + *ns) = vsw[kk];
+            // 内联体把形参**直接绑定到调用方符号**：调用方符号常驻寄存器时，内联体里的
+            // 同名形参也必须读同一个寄存器（否则会去读一个从未写过的帧槽 → 静默 0）。
+            * (ctx + FE_CTX_PREG + *ns) = *(ctx + FE_CTX_PREG + vsym[kk]);
+            * (ctx + FE_CTX_RLB + *ns) = *(ctx + FE_CTX_RLB + vsym[kk]);
             * ns = *ns + 1;
             kk += 1;
         }
@@ -29991,6 +30563,67 @@ fn fe_try_inline(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize, nar
     }
     * out_c = c;
     return true;
+}
+
+/// **最后一个实参是常驻寄存器的 i64 形参**（M3-292）：`fib(n)` → `mov rdi,rbx`；
+/// `fib(n - 1)` → `lea rdi,[rbx-1]`。
+///
+/// 只接"整个实参就是它、且它正好是本次调用的**最后一个**实参、落在寄存器区"的形态：
+/// * 裸形参：无溢出语义，任何下界都安全；
+/// * 形参减正字面量：**必须**有守卫子句证明的下界 `RLB >= k`（见 `ra_guard_lb`）——
+///   `n >= k` 时 `n-k` 精确可表示，跳过 `sub` 的 `jo` 才是安全的。
+///
+/// 命中返回新代码游标并置 `*hit = true`（`*pos` 停在 `)` 上，由实参循环消费）；
+/// 不命中**一个字节都不写**、`*pos` 不动。
+fn fe_arg_reg_direct(code: *mut u8, c0: usize, src: str, pos: *mut usize, nargs: usize, ctx: *mut usize,
+    so: *mut usize, sl: *mut usize, ns: usize, hit: *mut bool) -> usize {
+    *hit = false;
+    if (nargs >= FE_MAX_REGS) {
+        return c0;
+    }
+    var p = *pos;
+    ce_skip_ws(src, &mut p);
+    if (not sc_tk_start(src, p)) {
+        return c0;
+    }
+    let no = p;
+    let ne = sx_scan_ident(src, p);
+    let sym = fe_sym_find(so, sl, ns, src, no, ne - no);
+    if (sym == usize_max()) {
+        return c0;
+    }
+    let preg = *(ctx + FE_CTX_PREG + sym);
+    if (preg == 0 or *(ctx + FE_CTX_SW + sym) != 129) {
+        return c0;
+    }
+    var q = ne;
+    ce_skip_ws(src, &mut q);
+    if (ce_peek(src, q) == 41) {
+        *pos = q;
+        * hit = true;
+        return cg_mov_rr(code, c0, cg_arg_reg(nargs) as usize, preg - 1);
+    }
+    if (ce_peek(src, q) != 45) {
+        return c0;
+    }
+    var r = q + 1;
+    ce_skip_ws(src, &mut r);
+    var k: usize = 0;
+    let ke = fe_div_lit(src, r, &mut k);
+    if (ke == 0) {
+        return c0;
+    }
+    var t = ke;
+    ce_skip_ws(src, &mut t);
+    if (ce_peek(src, t) != 41) {
+        return c0; // 不是最后一个实参（或后面还有运算）：交给通用路径
+    }
+    if (*(ctx + FE_CTX_RLB + sym) < k) {
+        return c0; // 没有 n >= k 的证明：不能省溢出检查
+    }
+    * pos = t;
+    * hit = true;
+    return cg_lea_reg_mneg(code, c0, cg_arg_reg(nargs) as usize, preg - 1, k);
 }
 
 fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
@@ -30865,7 +31498,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // 池子取不到时显式报错，绝不发错位移。池子在本条 `call` 之后释放，
             // 兄弟调用之间复用，不会把 FE_MAX_SLOTS 一点点吃掉。
             *pos += 1;
-            let abase = cg_slot_take(ctx, FE_MAX_ARGS);
+            let abase = cg_slot_pool(ctx, FE_MAX_ARGS);
             if (abase == usize_max()) {
                 *err = true; // 槽预算越界（FE_MAX_SLOTS）
                 return c0;
@@ -31503,36 +32136,43 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     }
                 }
                 if (not passed_struct) {
-                    c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
-                        nf, cs, cto, ctl, nc, ctx);
-                    if (*err) {
-                        return c;
-                    }
-                    if (nargs >= FE_MAX_ARGS) {
-                        fe_diag("selfexpr", "error[E0901]: `", src, cno, cnl,
-                            "` 的实参超过 4 个整型实参寄存器（rdi/rsi/rdx/rcx；切片 `[]T` 与 `str` 实参各占两个）—— --cc=self 没有第 5 个实参寄存器（r8/r9 是结构体返回的 sret 通道）");
-                        * err = true;
-                        return c;
-                    }
-                    // 结果 eax → 实参槽（整字存；标量只有低 32 位有意义，callee 只读低 32）
-                    var qad = *pos;
-                    ce_skip_ws(src, &mut qad);
-                    if (nargs < FE_MAX_REGS and qad < @len(src) and src[qad] == 41) {
-                        // **最后一个**标量实参且落在寄存器区（`nargs < 4`）→ 直接进它的寄存器。
-                        // 语义与"存实参槽再 `mov reg,[槽]`"相同，省一次帧存 + 一次帧读 + 4 字节。
-                        // 安全性：此时该实参的求值已经结束，之后到 `call` 之间不会再求值任何东西，
-                        // 所以不会有别的求值把它踩掉；`nargs` 就是它的实参寄存器序号
-                        // （切片占两个寄存器，所以 nargs 是"寄存器计数"而不是形参序号）。
-                        *(code + c) = 0x48; // mov reg[n],rax
-                        * (code + (c + 1)) = 0x89;
-                        // `89 /r` 的方向是 `mov r/m64, r64`：modrm = 11 | reg(源=rax=0)<<3 | r/m(目标)
-                        // ⇒ 0xc0 | 目标寄存器号。写成 `reg<<3` 会变成"目标 rax、源 rsi"的反向搬运
-                        // （第 165 轮实测：fib 因此输出 0）。
-                        * (code + (c + 2)) = 0xc0 | cg_arg_reg(nargs);
-                        c += 3;
-                        argdirect = nargs + 1; // +1 编码，0 表示"没有直通的实参"
+                    // **最后一个实参是常驻形参**：`fib(n)` / `fib(n-1)` 直接进实参寄存器。
+                    var ra_ad_hit: bool = false;
+                    c = fe_arg_reg_direct(code, c, src, pos, nargs, ctx, so, sl, *ns, &mut ra_ad_hit);
+                    if (ra_ad_hit) {
+                        argdirect = nargs + 1;
                     } else {
-                        c = cg_st_rax(code, c, abase + nargs);
+                        c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                            f_np, nf, cs, cto, ctl, nc, ctx);
+                        if (*err) {
+                            return c;
+                        }
+                        if (nargs >= FE_MAX_ARGS) {
+                            fe_diag("selfexpr", "error[E0901]: `", src, cno, cnl,
+                                "` 的实参超过 4 个整型实参寄存器（rdi/rsi/rdx/rcx；切片 `[]T` 与 `str` 实参各占两个）—— --cc=self 没有第 5 个实参寄存器（r8/r9 是结构体返回的 sret 通道）");
+                            * err = true;
+                            return c;
+                        }
+                        // 结果 eax → 实参槽（整字存；标量只有低 32 位有意义，callee 只读低 32）
+                        var qad = *pos;
+                        ce_skip_ws(src, &mut qad);
+                        if (nargs < FE_MAX_REGS and qad < @len(src) and src[qad] == 41) {
+                            // **最后一个**标量实参且落在寄存器区（`nargs < 4`）→ 直接进它的寄存器。
+                            // 语义与"存实参槽再 `mov reg,[槽]`"相同，省一次帧存 + 一次帧读 + 4 字节。
+                            // 安全性：此时该实参的求值已经结束，之后到 `call` 之间不会再求值任何东西，
+                            // 所以不会有别的求值把它踩掉；`nargs` 就是它的实参寄存器序号
+                            // （切片占两个寄存器，所以 nargs 是"寄存器计数"而不是形参序号）。
+                            *(code + c) = 0x48; // mov reg[n],rax
+                            * (code + (c + 1)) = 0x89;
+                            // `89 /r` 的方向是 `mov r/m64, r64`：modrm = 11 | reg(源=rax=0)<<3 | r/m(目标)
+                            // ⇒ 0xc0 | 目标寄存器号。写成 `reg<<3` 会变成"目标 rax、源 rsi"的反向搬运
+                            // （第 165 轮实测：fib 因此输出 0）。
+                            * (code + (c + 2)) = 0xc0 | cg_arg_reg(nargs);
+                            c += 3;
+                            argdirect = nargs + 1; // +1 编码，0 表示"没有直通的实参"
+                        } else {
+                            c = cg_st_rax(code, c, abase + nargs);
+                        }
                     }
                 }
                 nargs += 1;
@@ -31632,6 +32272,15 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 } else {
                     c = cg_lea_rdx(code, c, psret); // lea rdx,[rbp-8*(psret+1)]
                 }
+            }
+            // **实参池的实际高水位**：唯一一个实参且直通寄存器（`fib(n-1)` 这种）时
+            // 一格实参槽都没写，不计入帧；否则按 nargs 计（所有 abase+k 的 k < nargs）。
+            var pool_used = nargs;
+            if (nargs == 1 and argdirect == 1) {
+                pool_used = 0;
+            }
+            if (pool_used > 0 and abase + pool_used > *(ctx + FE_CTX_SLOTMAX)) {
+                *(ctx + FE_CTX_SLOTMAX) = abase + pool_used;
             }
             // 实参槽到此无主（值已经在寄存器里）：把水位退回池底，兄弟调用可以复用，
             // 否则整个函数的多处调用会把 FE_MAX_SLOTS 一点点吃光。
@@ -32359,6 +33008,12 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         if (arrlen > 0) {
             *err = true; // 数组整体不能当标量值读取（必须带下标）
             return c0;
+        }
+        // **常驻寄存器的标量形参（M3-292）**：值已经从序言起就在 rbx/r12 里（且这个形参
+        // 从没被赋值/取址），直接 `mov rax,reg`。槽里的旧值不可读 —— 序言没有写它。
+        let ra_rd = *(ctx + FE_CTX_PREG + sym);
+        if (ra_rd != 0) {
+            return cg_mov_rax_reg(code, c0, ra_rd - 1);
         }
         return cg_ld_q(code, c0, slot); // mov rax,[rbp-8*(slot+1)]（disp32）
     }
