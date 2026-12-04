@@ -14265,8 +14265,10 @@ fi
 
 
 # ---------------------------------------------------------------------------
-# 144) **`str` 进聚合体** 的当前边界（M3-289 附 639）：这四种形状今天**必须具名拒绝**。
-#      将来实现它们时，这一节要**主动**改成"逐字节一致"，而不是让它悄悄变绿或悄悄变红。
+# 144) **`str` 进聚合体** 的当前边界（M3-289 附 639）：sa1/sa2（str 字段，含非首字段）
+#      与 sa3（`Box<str>`，str 作泛型 struct 的类型实参）已实现；sa4（`Maybe<str>`，泛型
+#      enum 的 str 载荷走本后端 32 位通道，会截断）今天**必须具名拒绝**。将来实现 sa4 时，
+#      这一节要**主动**改成"逐字节一致"，而不是让它悄悄变绿或悄悄变红。
 #      理由：两槽字段最危险的失败模式是"只拷 ptr 没拷 len"（静默错值），
 #      在实现之前必须先把"当前是拒绝"钉死。
 strcase=0
@@ -14275,7 +14277,8 @@ printf 'module main;\nimport std.io;\nstruct S { value: str }\nfn main() -> i32 
 printf 'module main;\nimport std.io;\nstruct P {\n    tag: i32\n    name: str\n}\nfn main() -> i32 {\n    var p: P = P { tag: 7, name: "abcd" };\n    io.print_int(p.tag as i64);\n    io.println(p.name);\n    return 0;\n}\n' > "$TMP/sa2.z"
 printf 'module main;\nimport std.io;\nstruct Box<T> { value: T }\nfn main() -> i32 {\n    var b: Box<str> = Box { value: "xyz" };\n    io.println(b.value);\n    return 0;\n}\n' > "$TMP/sa3.z"
 printf 'module main;\nimport std.io;\nenum Maybe<T> { none, some(T) }\nfn main() -> i32 {\n    var a: Maybe<str> = .some("q");\n    match a { .none => { io.println("n"); }, .some(x) => { io.println(x); } }\n    return 0;\n}\n' > "$TMP/sa4.z"
-for sf in "$TMP"/sa1.z "$TMP"/sa2.z "$TMP"/sa3.z "$TMP"/sa4.z; do
+printf 'module main;\nimport std.io;\nstruct Pair<A, B> {\n    first: A\n    second: B\n}\nfn main() -> i32 {\n    var p: Pair<i32, str> = Pair { first: 7, second: "one" };\n    io.print_int(p.first as i64);\n    io.print(":");\n    io.println(p.second);\n    var q: Pair<str, i32> = Pair { first: "aa", second: 42 };\n    io.println(q.first);\n    io.print_int(q.second as i64);\n    io.newline();\n    return 0;\n}\n' > "$TMP/sa5.z"
+for sf in "$TMP"/sa4.z; do
     strcase=$((strcase + 1))
     "$Z" build --cc=self "$sf" -o "$TMP/sa.bin" > "$TMP/sa.err" 2>&1
     src=$?
@@ -14284,10 +14287,11 @@ for sf in "$TMP"/sa1.z "$TMP"/sa2.z "$TMP"/sa3.z "$TMP"/sa4.z; do
         strok=$((strok + 1))
     fi
 done
-# sa1/sa2（结构体 str 字段，含非首字段）**已实现** ⇒ 两通道逐字节比；sa3/sa4（str 作泛型实参）仍须具名拒绝
+# sa1/sa2（结构体 str 字段，含非首字段）与 sa3（`Box<str>` 的 str 类型实参）**已实现** ⇒ 两通道逐字节比；
+# sa4（`Maybe<str>` 的 str 枚举载荷）仍须具名拒绝。
 strwok=0
 strwbad=""
-for sf in "$TMP"/sa1.z "$TMP"/sa2.z; do
+for sf in "$TMP"/sa1.z "$TMP"/sa2.z "$TMP"/sa3.z "$TMP"/sa5.z; do
     rm -f "$TMP/sa.ref" "$TMP/sa.bin" "$TMP/sa.rout" "$TMP/sa.sout"
     "$Z" build "$sf" -o "$TMP/sa.ref" > /dev/null 2>&1
     "$Z" build --cc=self "$sf" -o "$TMP/sa.bin" > /dev/null 2>&1
@@ -14304,15 +14308,15 @@ for sf in "$TMP"/sa1.z "$TMP"/sa2.z; do
         strwbad="$strwbad $(basename "$sf"):build"
     fi
 done
-if [ "$strwok" -eq 2 ]; then
-    ok "str inside aggregates: str as first field and str as NON-FIRST field both work and match the reference byte for byte"
+if [ "$strwok" -eq 4 ]; then
+    ok "str inside aggregates: str as first field, str as NON-FIRST field, str as a generic struct type argument (Box<str>), and str in both positions of a multi-parameter generic struct (Pair<i32, str> / Pair<str, i32>) all work and match the reference byte for byte"
 else
     bad "str inside aggregates: implemented shapes must match the reference byte for byte (bad:$strwbad)"
 fi
-if [ "$strok" -eq 2 ]; then
-    ok "remaining str-in-aggregate shapes (Box<str>, Maybe<str>): still refused BY NAME - pinned so a future implementation must flip this deliberately"
+if [ "$strok" -eq 1 ]; then
+    ok "remaining str-in-aggregate shape (Maybe<str>: generic enum with a str payload): still refused BY NAME - pinned so a future implementation must flip this deliberately"
 else
-    bad "remaining str-in-aggregate shapes: expected 2 of 4 refused ($strok) - either implemented without updating this gate, or a silent failure appeared"
+    bad "remaining str-in-aggregate shape: expected 1 of 4 refused ($strok) - either implemented without updating this gate, or a silent failure appeared"
 fi
 
 # ---------------------------------------------------------------------------

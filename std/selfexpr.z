@@ -35340,12 +35340,15 @@ const FE_MONO_AMETH: usize = 8;
 /// 阶段 2：聚合实例数上限。
 const FE_MONO_AINSTS: usize = 48;
 
-/// 类型码：阶段 1 只认这五个标量（0 = 不认识）。
+/// 类型码：阶段 1 只认这五个标量 + `str`（0 = 不认识）。
+/// `str` 是**两字宽**（ptr + len）的非数值类型：绝不能进算术/数值约束路径，
+/// 也绝不能进本后端只有 32 位的枚举载荷通道。
 const FE_MONO_I32: usize = 1;
 const FE_MONO_I64: usize = 2;
 const FE_MONO_F64: usize = 3;
 const FE_MONO_BOOL: usize = 4;
 const FE_MONO_CHAR: usize = 5;
+const FE_MONO_STR: usize = 6;
 
 // 定宽表布局（`t[i]` 是**一个 usize**；整块在堆上，`compile_fn_core` 的帧装不下）。
 // **全部写成数字字面量**：参考 C 后端只接受"编译期常量初始化器"，`const A = B + C`
@@ -35451,10 +35454,13 @@ fn fe_mono_ty_text(k: usize) -> str {
     if (k == FE_MONO_CHAR) {
         return "char";
     }
+    if (k == FE_MONO_STR) {
+        return "str";
+    }
     return "";
 }
 
-/// 类型名片段 → 类型码（整段必须**恰好**是五个标量名之一，否则 0 = 不认识）。
+/// 类型名片段 → 类型码（整段必须**恰好**是五个标量名或 `str` 之一，否则 0 = 不认识）。
 fn fe_mono_ty_code(src: str, o: usize, l: usize) -> usize {
     if (l == 0) {
         return 0;
@@ -35473,6 +35479,9 @@ fn fe_mono_ty_code(src: str, o: usize, l: usize) -> usize {
     }
     if (fe_ident_is(src, o, l, "char")) {
         return FE_MONO_CHAR;
+    }
+    if (fe_ident_is(src, o, l, "str")) {
+        return FE_MONO_STR;
     }
     return 0;
 }
@@ -36317,7 +36326,8 @@ fn fe_mono_constraint_ok(src: str, t: *mut usize, g: usize, ci: usize, code: usi
     let co = *(t + FE_MO_GC_O + g * FE_MONO_TPARS + ci);
     let numeric = code == FE_MONO_I32 or code == FE_MONO_I64 or code == FE_MONO_F64;
     if (fe_ident_is(src, co, cl, "Ordered")) {
-        return numeric or code == FE_MONO_CHAR or code == FE_MONO_BOOL;
+        // 参考实现：`Ordered` 接受数值 / `char` / `bool` / `str`（`str` 按字典序可比）。
+        return numeric or code == FE_MONO_CHAR or code == FE_MONO_BOOL or code == FE_MONO_STR;
     }
     if (fe_ident_is(src, co, cl, "Numeric")) {
         return numeric;
@@ -36522,6 +36532,11 @@ fn fe_mono_call_inst(src: str, t: *mut usize, at: usize, g: usize, open: usize, 
                 c = fe_mono_slice_elem_code(src, t, at, ao, ae);
             } else {
                 c = fe_mono_arg_code(src, t, at, ao, ae, depth + 1);
+            }
+            if (c == FE_MONO_STR) {
+                fe_mono_fail(src, t, ao, ae - ao,
+                    "：泛型切片的元素类型推出为 `str`（两字宽）—— 本后端的切片按单槽元素寻址，会静默错位；`[]str` 的泛型实例属于阶段 3，请改用标量元素");
+                return usize_max();
             }
             if (c == 0) {
                 fe_mono_fail(src, t, ao, ae - ao,
@@ -36740,6 +36755,11 @@ fn fe_mono_params(src: str, t: *mut usize, g: usize, open: usize) -> usize {
                             kind = 1;
                         } else {
                             let ec = fe_mono_ty_code(src, eo, ea - eo);
+                            if (ec == FE_MONO_STR) {
+                                fe_mono_fail(src, t, eo, ea - eo,
+                                    "：泛型形参的切片元素是 `str`（两字宽）—— 本后端的切片按单槽元素寻址，会静默错位；`[]str` 的泛型实例属于阶段 3，请改用标量元素");
+                                return usize_max();
+                            }
                             if (ec != 0) {
                                 code = ec;
                                 kind = 2;
@@ -36969,8 +36989,9 @@ fn fe_mono_scan_gens(src: str, t: *mut usize) -> void {
 //     替换按**位置**走（`Pair<A, B>` 的第 0 位实参 → A、第 1 位 → B），所以
 //     `Pair<i32, i64>` 的 `swap() -> Pair<B, A>` 给出的是**另一个**实例 `Pair<i64, i32>`；
 //     实例去重键是整条实参**序列**（不是集合 —— 否则换位会静默合并成一个实例、字段宽度错位）。
-//   * 阶段 2 **只做标量类型实参**：`str` / 切片 / 数组 / 嵌套泛型（`Pair<Box<i32>, i32>`）
-//     **具名拒绝**（阶段 3）。泛型 **enum** 的载荷走本后端的
+//   * 阶段 2 只做**标量 + `str`** 类型实参：切片 / 数组 / 嵌套泛型（`Pair<Box<i32>, i32>`）
+//     **具名拒绝**（阶段 3）。`str` 是 16 字节两字值，复用的正是阶段 1 已实现的 str 字段布局
+//     （`Box<str>` → `struct zmono_Box_str { value: str }`）。泛型 **enum** 的载荷走本后端的
 //     32 位载荷通道 ⇒ 只接受宽度 ≤ 32 位的载荷（`i32`/`bool`/`char`），`i64`/`f64` 载荷
 //     具名拒绝（否则就是静默截断），且**同一个泛型 enum 只允许一个实例**（多个实例时
 //     变体下标/载荷宽度会混，属于阶段 3）。
@@ -37249,7 +37270,7 @@ fn fe_mono_agg_from_type(src: str, t: *mut usize, o0: usize, l0: usize) -> usize
     let te = fe_mono_typeapp_end(src, p);
     if (te == usize_max() or te != e) {
         fe_mono_fail(src, t, o, e - o,
-            "：泛型聚合的类型实参形状 —— 只支持**标量**类型实参或本聚合的类型参数（`Box<i32>` / `Pair<i32, i64>` / `Pair<A, B>`）；嵌套（`Box<Box<i32>>`）、`Box<str>`、`Box<[]i32>` 属于阶段 3");
+            "：泛型聚合的类型实参形状 —— 只支持**标量 / `str`** 类型实参或本聚合的类型参数（`Box<i32>` / `Box<str>` / `Pair<i32, i64>` / `Pair<A, B>`）；嵌套（`Box<Box<i32>>`）、`Box<[]i32>` 属于阶段 3");
         return usize_max();
     }
     let tn = *(t + FE_MO_AG_GT_N + g);
@@ -37271,7 +37292,7 @@ fn fe_mono_agg_from_type(src: str, t: *mut usize, o0: usize, l0: usize) -> usize
         let c = fe_mono_targ_code(src, t, to0, t1);
         if (c == 0) {
             fe_mono_fail(src, t, to0, t1 - to0,
-                "：泛型聚合的类型实参必须是标量 `i32`/`i64`/`f64`/`bool`/`char`，或当前实例的类型参数（阶段 2）—— `str` / 切片 / 数组 / 嵌套泛型字段属于阶段 3");
+                "：泛型聚合的类型实参必须是标量 `i32`/`i64`/`f64`/`bool`/`char`、`str`，或当前实例的类型参数（阶段 2）—— 切片 / 数组 / 嵌套泛型字段属于阶段 3");
             return usize_max();
         }
         codes[cnt] = c;
@@ -37299,7 +37320,7 @@ fn fe_mono_ftype(src: str, t: *mut usize, g: usize, o: usize, e: usize) -> usize
     }
     let a = sx_scan_ident(src, o);
     if (a != e) {
-        return 0; // `[]T` / `&T` / `?T` / `str` 之外的复合形态：不支持
+        return 0; // `[]T` / `&T` / `?T` 之外的复合形态：不支持（裸 `str` 走下面的类型码）
     }
     let tn = *(t + FE_MO_AG_GT_N + g);
     var i: usize = 0;
@@ -37414,7 +37435,7 @@ fn fe_mono_agg_body(src: str, t: *mut usize, g: usize) -> void {
                     let rt = fe_mono_ftype(src, t, g, to0, toe);
                     if (rt == 0 and not fe_is_void_name(src, to0, toe - to0)) {
                         fe_mono_fail(src, t, to0, toe - to0,
-                            "：方法的返回类型只能是类型参数、标量、或泛型聚合实例（阶段 2）；`str` / 切片 / 数组 / 非泛型聚合 返回值属于阶段 3");
+                            "：方法的返回类型只能是类型参数、标量、`str`、或泛型聚合实例（阶段 2）；切片 / 数组 / 非泛型聚合 返回值属于阶段 3");
                         return;
                     }
                 }
@@ -37459,9 +37480,16 @@ fn fe_mono_agg_body(src: str, t: *mut usize, g: usize) -> void {
             let to0 = fe_mono_skip(src, q2 + 1);
             let to1 = fe_mono_ftype_end(src, to0);
             let ty = fe_mono_ftype(src, t, g, to0, to1);
+            if (ty == FE_MONO_STR + 10) {
+                // 本轮只支持"**类型参数**实例化为 str"（`Box<str>` 的 `value: T`）这条路；
+                // 泛型 struct 里**字面写死**的 `str` 字段仍是阶段 3（门禁 140 的 gg_str 就钉这个）。
+                fe_mono_fail(src, t, to0, to1 - to0,
+                    "：泛型 struct 的字面 `str` 字段属于阶段 3 —— 本轮只支持类型参数被实例化为 `str`（`Box<str>` 的 `value: T`）；请把字段写成类型参数 `T`");
+                return;
+            }
             if (ty == 0) {
                 fe_mono_fail(src, t, to0, to1 - to0,
-                    "：泛型 struct 的字段类型只能是**本聚合的某个类型参数**（`A`/`B`/…）或标量 `i32`/`i64`/`f64`/`bool`/`char`（阶段 2）；`str` / 切片 / 数组 / 嵌套泛型（`Pair<Box<i32>, i32>`）属于阶段 3");
+                    "：泛型 struct 的字段类型只能是**本聚合的某个类型参数**（`A`/`B`/…）或标量 `i32`/`i64`/`f64`/`bool`/`char`（阶段 2）；字面 `str` 字段 / 切片 / 数组 / 嵌套泛型（`Pair<Box<i32>, i32>`）属于阶段 3");
                 return;
             }
             if (ty <= FE_MONO_TPARS) {
@@ -37495,12 +37523,22 @@ fn fe_mono_agg_body(src: str, t: *mut usize, g: usize) -> void {
                             "：泛型 enum 的载荷是这个类型参数，而它的类型实参是 64 位（`i64`/`f64`）—— 本后端的枚举载荷通道只有 **32 位**，64 位载荷会被截断（静默错值）；请用 `i32`/`bool`/`char` 实例化");
                         return;
                     }
+                    if (sc == FE_MONO_STR) {
+                        fe_mono_fail(src, t, to0, to1 - to0,
+                            "：泛型 enum 的载荷是这个类型参数，而它的类型实参是 `str`（16 字节两字值）—— 本后端的枚举载荷通道只有 **32 位**，会被截断（静默错值）；请用 `i32`/`bool`/`char` 实例化");
+                        return;
+                    }
                     ft = ty;
                 } else {
                     fc = ty - 10;
                     if (fc == FE_MONO_I64 or fc == FE_MONO_F64) {
                         fe_mono_fail(src, t, to0, to1 - to0,
                             "：泛型 enum 的载荷是 64 位标量 —— 本后端的枚举载荷通道只有 **32 位**（会截断 = 静默错值）；请用 `i32`/`bool`/`char` 载荷");
+                        return;
+                    }
+                    if (fc == FE_MONO_STR) {
+                        fe_mono_fail(src, t, to0, to1 - to0,
+                            "：泛型 enum 的载荷是 `str`（16 字节两字值）—— 本后端的枚举载荷通道只有 **32 位**（会截断 = 静默错值）；请用 `i32`/`bool`/`char` 载荷");
                         return;
                     }
                 }
@@ -37572,7 +37610,7 @@ fn fe_mono_check_mparams(src: str, t: *mut usize, g: usize, open: usize, close: 
             let ty = fe_mono_ftype(src, t, g, to0, to1);
             if (ty == 0) {
                 fe_mono_fail(src, t, to0, to1 - to0,
-                    "：方法形参类型只能是**本聚合的某个类型参数**或标量（阶段 2）；`str` / 切片 / 聚合 / 引用 形参属于阶段 3");
+                    "：方法形参类型只能是**本聚合的某个类型参数**、标量、或 `str`（阶段 2）；切片 / 聚合 / 引用 形参属于阶段 3");
                 return false;
             }
         }
@@ -37754,12 +37792,12 @@ fn fe_mono_emit_agg(src: str, t: *mut usize, k: usize) -> void {
         if (fT != 0) {
             fcode = *(t + FE_MO_AI_C + k * FE_MONO_TPARS + fT - 1);
         }
-        // **枚举载荷只有 32 位通道**：载荷是 64 位（`i64`/`f64`）时打包会**截断**
+        // **枚举载荷只有 32 位通道**：载荷是 64 位（`i64`/`f64`）或 16 字节的 `str` 时打包会**截断**
         // （静默错值）⇒ 在实例化点具名拒绝。
         if (*(t + FE_MO_AG_KIND + g) == 1 and (fT != 0 or fc != 0) and (fcode == FE_MONO_I64 or
-            fcode == FE_MONO_F64)) {
+            fcode == FE_MONO_F64 or fcode == FE_MONO_STR)) {
             fe_mono_fail(src, t, fo, fl,
-                "：泛型 enum 的载荷是 64 位（本实例的类型实参是 `i64`/`f64`）—— 本后端的枚举载荷通道只有 **32 位**，打包会截断（静默错值）；请用 `i32`/`bool`/`char` 实例化");
+                "：泛型 enum 的载荷是 64 位（`i64`/`f64`）或 `str`（16 字节）—— 本后端的枚举载荷通道只有 **32 位**，打包会截断（静默错值）；请用 `i32`/`bool`/`char` 实例化");
             return;
         }
         if (fT != 0 or fc != 0) {

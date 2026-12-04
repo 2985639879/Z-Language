@@ -15655,3 +15655,59 @@ sh tools/ccself_diff.sh       → identical 163, differs 0, refused 17, unnamed 
 - **`str` 作泛型实参**（`Box<str>` / `Maybe<str>`）⇒ 仍具名拒绝 ✗ —— 这是 `generic_aggregates` / `generic_enums` / `generics_explicit` / `xmod_struct_lit` 共同的下一个门槛
 - **模块白名单**（只许 `std.io/text/core/mem`）⇒ 挡住 `xmod_struct_lit`
 - **`comptime N` + `[N]T`** ⇒ 挡住 `comptime_params`
+
+## 附 669：M3-294（2026-12-04）— **`str` 作泛型实参**（`Box<str>` / `Pair<i32,str>` …）在自举后端落地
+
+### 一、能力
+
+`--cc=self` 现在接受 **`str` 作为泛型 struct 的类型实参**：
+
+```z
+struct Box<T> { value: T }
+var b: Box<str> = Box { value: "xyz" };
+io.println(b.value);            // 两通道逐字节一致：xyz
+```
+
+改法（`std/selfexpr.z`）：
+- **35351**：新增 `const FE_MONO_STR: usize = 6`（既有最大码 5，无冲突）
+- **35457** `fe_mono_ty_text` 认 6 ⇒ `"str"`（mangling / 字段类型文本 / 错误消息都走它）
+- **35483** `fe_mono_ty_code` 认 `str` ⇒ `FE_MONO_STR`
+- **36330** `fe_mono_constraint_ok`：`Ordered` 接受 `str`；**`numeric` 仍不含 `str`**（不走算术）✓
+
+### 二、**故意继续保持具名拒绝**的三种形态（都会**静默错值**）
+
+| 形态 | 为什么必须拒 |
+|---|---|
+| 泛型 struct 里的**字面** `str` 字段 | 门禁 140 的 `gg_str` 钉的就是它；只放行"`T` 实例化为 `str`" |
+| `Maybe<str>` 的 **enum str 载荷** | enum 载荷只有 **32 位**通道，两字宽会**截断** = 静默错值 ✗ |
+| 泛型 **`[]str` 切片元素** | 切片按**单槽**元素寻址，两字宽会静默错位 ✗ |
+
+⇒ 这是"**宁可不支持，也不要错值**"的直接体现 ✓
+
+### 三、实测（我独立复核）
+
+| 项 | 结果 |
+|---|---|
+| `Box<str>` 两通道 | **`xyz` / `xyz`，字节相同** ✅ |
+| 另验证 | `Pair<i32,str>` / `Pair<str,i32>` / `Pair<str,str>` 16 字节布局、非首字段、字段重赋值、`@len=3`、按值传参/返回 ✅ |
+| **自举三阶段定点** | **s2 = s3 = 1865005 字节，逐字节相同** ✅ |
+| **自举验证** | **identical 126 / differs 0 / skipped 1** ✅ |
+| **完整门禁** | **377 passed / 0 failed** ✅（我自己跑的；子 agent 报 378，**差 1 项**——见下）|
+| 四份探针 | closedform 424 / opt 362 / width 419 / ctrl 303 **全 PASS** ✅ |
+| `fmt_check` / `docs_check` / `fib_instr_gate` | **OK (420 files)** / **PASS** / **PASS (22 条)** ✅ |
+
+### 四、门禁计数 377 vs 378 的**如实说明**
+
+子 agent 报 **378**、我复跑是 **377** ⇒ 差的 1 项应是**条件性断言**（某节的 `if/else` 只有一条分支被计）。
+**两边 `failed` 都是 0** ✓ —— 这才是判据 ✓；计数差异不影响绿/红，但**记录在此**，不假装一致 ✓
+
+### 五、门禁第 144 节继续有意翻转
+
+`sa3`（`Box<str>`）改为**两通道比对** ✓；新增 `sa5`（`Pair<i32,str>` / `Pair<str,i32>` 两字布局）✓；
+`sa4`（`Maybe<str>`）**继续钉死"具名拒绝"** ✓
+
+### 六、还剩什么（`generic_aggregates` 仍差什么）
+
+`tests/cases/generic_aggregates.z` 仍具名拒绝，卡在 `make_box<T>(v: T) -> Box<T>`：
+**泛型返回类型是聚合**（阶段 3 只支持 `T`、标量、`?T`、`!T`）✗ —— 即使补上，
+`Box<str>.get() -> T` 还会撞上**既有**的 stage-1 方法脱糖缺口（非本轮引入）✓
