@@ -14272,7 +14272,7 @@ fi
 strcase=0
 strok=0
 printf 'module main;\nimport std.io;\nstruct S { value: str }\nfn main() -> i32 {\n    var s: S = S { value: "hello" };\n    io.println(s.value);\n    return 0;\n}\n' > "$TMP/sa1.z"
-printf 'module main;\nimport std.io;\nstruct P { tag: i32  name: str }\nfn main() -> i32 {\n    var p: P = P { tag: 7, name: "abcd" };\n    io.print_int(p.tag as i64); io.println(p.name);\n    return 0;\n}\n' > "$TMP/sa2.z"
+printf 'module main;\nimport std.io;\nstruct P {\n    tag: i32\n    name: str\n}\nfn main() -> i32 {\n    var p: P = P { tag: 7, name: "abcd" };\n    io.print_int(p.tag as i64);\n    io.println(p.name);\n    return 0;\n}\n' > "$TMP/sa2.z"
 printf 'module main;\nimport std.io;\nstruct Box<T> { value: T }\nfn main() -> i32 {\n    var b: Box<str> = Box { value: "xyz" };\n    io.println(b.value);\n    return 0;\n}\n' > "$TMP/sa3.z"
 printf 'module main;\nimport std.io;\nenum Maybe<T> { none, some(T) }\nfn main() -> i32 {\n    var a: Maybe<str> = .some("q");\n    match a { .none => { io.println("n"); }, .some(x) => { io.println(x); } }\n    return 0;\n}\n' > "$TMP/sa4.z"
 for sf in "$TMP"/sa1.z "$TMP"/sa2.z "$TMP"/sa3.z "$TMP"/sa4.z; do
@@ -14284,10 +14284,35 @@ for sf in "$TMP"/sa1.z "$TMP"/sa2.z "$TMP"/sa3.z "$TMP"/sa4.z; do
         strok=$((strok + 1))
     fi
 done
-if [ "$strok" -eq "$strcase" ]; then
-    ok "str inside aggregates: all $strcase shapes (struct field, non-first str field, Box<str>, Maybe<str>) are refused BY NAME today - pinned so a future implementation must flip this deliberately"
+# sa1/sa2（结构体 str 字段，含非首字段）**已实现** ⇒ 两通道逐字节比；sa3/sa4（str 作泛型实参）仍须具名拒绝
+strwok=0
+strwbad=""
+for sf in "$TMP"/sa1.z "$TMP"/sa2.z; do
+    rm -f "$TMP/sa.ref" "$TMP/sa.bin" "$TMP/sa.rout" "$TMP/sa.sout"
+    "$Z" build "$sf" -o "$TMP/sa.ref" > /dev/null 2>&1
+    "$Z" build --cc=self "$sf" -o "$TMP/sa.bin" > /dev/null 2>&1
+    if [ -x "$TMP/sa.ref" ] && [ -x "$TMP/sa.bin" ]; then
+        chmod +x "$TMP/sa.ref" "$TMP/sa.bin" 2>/dev/null
+        "$TMP/sa.ref" > "$TMP/sa.rout" 2>&1 || true
+        "$TMP/sa.bin" > "$TMP/sa.sout" 2>&1 || true
+        if cmp -s "$TMP/sa.rout" "$TMP/sa.sout"; then
+            strwok=$((strwok + 1))
+        else
+            strwbad="$strwbad $(basename "$sf"):output"
+        fi
+    else
+        strwbad="$strwbad $(basename "$sf"):build"
+    fi
+done
+if [ "$strwok" -eq 2 ]; then
+    ok "str inside aggregates: str as first field and str as NON-FIRST field both work and match the reference byte for byte"
 else
-    bad "str inside aggregates: only $strok of $strcase shapes refused by name (either implemented without updating this gate, or a silent failure appeared)"
+    bad "str inside aggregates: implemented shapes must match the reference byte for byte (bad:$strwbad)"
+fi
+if [ "$strok" -eq 2 ]; then
+    ok "remaining str-in-aggregate shapes (Box<str>, Maybe<str>): still refused BY NAME - pinned so a future implementation must flip this deliberately"
+else
+    bad "remaining str-in-aggregate shapes: expected 2 of 4 refused ($strok) - either implemented without updating this gate, or a silent failure appeared"
 fi
 
 # ---------------------------------------------------------------------------
