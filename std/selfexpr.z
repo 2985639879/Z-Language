@@ -4280,8 +4280,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         != FE_CTX_AELEM + FE_MAX_SYMS or FE_CTX_RLB != FE_CTX_PREG + FE_MAX_SYMS or FE_CTX_PSAVE0 !=
         FE_CTX_RLB + FE_MAX_SYMS or FE_CTX_PSAVE1 != FE_CTX_PSAVE0 + 1 or FE_CTX_PRBX !=
         FE_CTX_PSAVE1 + 1 or FE_CTX_PR12 != FE_CTX_PRBX + 1 or FE_CTX_PPUSH != FE_CTX_PR12 + 1 or
-        FE_CTX_R12BUSY != FE_CTX_PPUSH + 1 or FE_CTX_SLOTMAX != FE_CTX_R12BUSY + 1 or FE_CTX_SIZE !=
-        FE_CTX_SLOTMAX + 1) {
+        FE_CTX_R12BUSY != FE_CTX_PPUSH + 1 or FE_CTX_SLOTMAX != FE_CTX_R12BUSY + 1 or FE_CTX_SEID !=
+        FE_CTX_SLOTMAX + 1 or FE_CTX_SIZE != FE_CTX_SEID + FE_MAX_SYMS) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
             "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -4323,8 +4323,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         != FE_CTX_AELEM + FE_MAX_SYMS or FE_CTX_RLB != FE_CTX_PREG + FE_MAX_SYMS or FE_CTX_PSAVE0 !=
         FE_CTX_RLB + FE_MAX_SYMS or FE_CTX_PSAVE1 != FE_CTX_PSAVE0 + 1 or FE_CTX_PRBX !=
         FE_CTX_PSAVE1 + 1 or FE_CTX_PR12 != FE_CTX_PRBX + 1 or FE_CTX_PPUSH != FE_CTX_PR12 + 1 or
-        FE_CTX_R12BUSY != FE_CTX_PPUSH + 1 or FE_CTX_SLOTMAX != FE_CTX_R12BUSY + 1 or FE_CTX_SIZE !=
-        FE_CTX_SLOTMAX + 1) {
+        FE_CTX_R12BUSY != FE_CTX_PPUSH + 1 or FE_CTX_SLOTMAX != FE_CTX_R12BUSY + 1 or FE_CTX_SEID !=
+        FE_CTX_SLOTMAX + 1 or FE_CTX_SIZE != FE_CTX_SEID + FE_MAX_SYMS) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：数据段/重定位区必须整体落在定宽表区之后）",
             "：这是**后端自身的缺陷**（插表/抬上限时漏了同步常量），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -5095,6 +5095,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             // `FE_CTX_SW`（声明宽度码）同理每函数清零：符号下标每函数从 0 重编号，
             // 不清就会把上一个函数的宽度继承到本函数的同下标符号上（→ 发错范围检查）。
             * (ctx + FE_CTX_SW + uw) = 0;
+            // enum 实例下标表同理：不清会把上一个函数的 enum 实例继承到本函数的同下标
+            // 符号上（match 解构按错误实例的载荷宽度取槽 = 静默错值）。
+            * (ctx + FE_CTX_SEID + uw) = 0;
             uw += 1;
         }
         var arr_end8: usize = 0;
@@ -7027,7 +7030,16 @@ const FE_CTX_R12BUSY: usize = 89894;
 /// [rbp-8] 里，随后一个 `push` 会写到同一格）。按最终水位回填会得到 0 帧，调用/求值把
 /// 实参槽踩掉 —— 实测 g_deepexpr_000..007 的 `e0=`/`e1=` 前缀消失。
 const FE_CTX_SLOTMAX: usize = 89895;
-const FE_CTX_SIZE: usize = 89896; // = FE_CTX_SLOTMAX + 1
+/// [FE_MAX_SYMS] 每个符号的**枚举池下标 + 1**（0 = 该符号不是枚举值）。
+///
+/// 为什么需要：单态化后同一个泛型 enum 的多个实例（`Maybe<i32>` / `Maybe<str>`）
+/// 在 enum 池里是**两个条目**，变体名相同、变体序号相同，只有载荷宽度不同。局部变量
+/// 的 `VKIND` 只说明"是枚举值"，match 解构/构造点要按**这个变量的实例**判断载荷是
+/// `str`（两槽）还是标量（一槽）——按变体名全局找只会拿到第一个实例，那是静默错值。
+/// 与 VKIND/VBASE 同一纪律：每函数整体清零（见 compile_fn_core 的 uw 循环），
+/// 符号回滚时也清（`fe_sym_rollback`）。
+const FE_CTX_SEID: usize = 89896;
+const FE_CTX_SIZE: usize = 90920; // = FE_CTX_SEID + FE_MAX_SYMS
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
 const FE_MAX_DEFERS: usize = 64;
 /// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
@@ -7216,6 +7228,67 @@ fn fe_st_has_str(ctx: *mut usize, src: str, si: usize) -> bool {
     return false;
 }
 
+/// 名字文本是不是 --cc=self 单态化器生成的聚合实例名（`zmono_<Agg>_<ty>…`）。
+/// **enum 的 str 载荷表示只对单态化实例开放**（每个实例独立布局：tag 1 槽 +
+/// payload 1 槽，载荷是 `str` 时 payload 2 槽）；手写非泛型 enum 的既有行为不变。
+fn fe_is_mono_agg_name(src: str, o: usize, l: usize) -> bool {
+    if (l <= 6) {
+        return false;
+    }
+    return fe_slice_is(src, o, 6, "zmono_");
+}
+
+/// `si` 的第 `fi` 个字段/变体载荷的类型文本是不是裸 `str`（enum 的变体载荷类型
+/// 也登记在 FLD_TO/FLD_TL 里，见 `fe_ctx_scan_structs`）。
+fn fe_enum_variant_is_str(ctx: *mut usize, src: str, si: usize, fi: usize) -> bool {
+    if (si >= FE_MAX_STRUCTS or fi >= FE_MAX_FIELDS) {
+        return false;
+    }
+    return fe_fld_is_str(ctx, src, si, fi);
+}
+
+/// `si` 是不是**单态化出来的 enum 实例**，且至少有一个变体载荷是 `str`。
+/// 只有这种实例用「tag 槽 + ptr 槽 + len 槽」三槽局部布局；其余 enum 仍是两槽。
+fn fe_enum_is_mono_str(ctx: *mut usize, src: str, si: usize) -> bool {
+    if (si >= FE_MAX_STRUCTS or *(ctx + FE_CTX_ENUMS + si) == 0) {
+        return false;
+    }
+    if (not fe_is_mono_agg_name(src, *(ctx + FE_CTX_ST_OFF + si), *(ctx + FE_CTX_ST_LEN + si))) {
+        return false;
+    }
+    var k: usize = 0;
+    while (k < FE_MAX_FIELDS) {
+        if (*(ctx + FE_CTX_FLD_LEN + si * FE_MAX_FIELDS + k) == 0) {
+            break;
+        }
+        if (fe_enum_variant_is_str(ctx, src, si, k)) {
+            return true;
+        }
+        k += 1;
+    }
+    return false;
+}
+
+/// 是否存在**某个单态化 enum 实例**带这个变体名、且该变体的载荷是 `str`。
+/// 用于表达式位置的 `.variant(str 值)`：那里没有期望类型，无法确定实例布局 ⇒
+/// 必须具名拒绝（绝不能按第一个同名变体猜 32 位载荷 = 静默截断）。
+fn fe_variant_name_has_mono_str(ctx: *mut usize, src: str, off: usize, len: usize) -> bool {
+    var si: usize = 0;
+    while (si < FE_MAX_STRUCTS) {
+        if (*(ctx + FE_CTX_ST_LEN + si) == 0) {
+            return false;
+        }
+        if (*(ctx + FE_CTX_ENUMS + si) != 0 and fe_enum_is_mono_str(ctx, src, si)) {
+            let fi = fe_ctx_find_field(ctx, si, src, off, len);
+            if (fi != usize_max() and fe_enum_variant_is_str(ctx, src, si, fi)) {
+                return true;
+            }
+        }
+        si += 1;
+    }
+    return false;
+}
+
 /// 在顶层 `const` 常量表里按名字找（找不到 → usize_max()）。
 fn fe_ctx_find_const(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
     var i: usize = 0;
@@ -7345,16 +7418,27 @@ fn fe_ctx_scan_structs(ctx: *mut usize, src: str, pos: *mut usize, err: *mut boo
                     nslots += 1;
                 }
                 if (ce_peek(src, *pos) == 40) {
-                    // 载荷变体 `number(i32)`：跳过括号内容（载荷暂不支持）
-                    var dp: usize = 1;
-                    * pos += 1;
-                    while (*pos < @len(src) and dp > 0) {
-                        if (ce_peek(src, *pos) == 40) {
-                            dp += 1;
-                        } else if (ce_peek(src, *pos) == 41) {
-                            dp -= 1;
-                        }
-                        * pos += 1;
+                    // 载荷变体 `number(i32)` / `some(str)`：**登记载荷类型文本**
+                    // （FLD_TO/FLD_TL，enum 池条目里原本空着）。enum 载荷的槽布局
+                    // （标量 1 槽 / `str` 2 槽）与 match 绑定形态都靠这段文本判定。
+                    *pos += 1;
+                    ce_skip_ws(src, pos);
+                    let pto = *pos;
+                    ct_skip_ty(src, pos);
+                    var pte = *pos;
+                    while (pte > pto and fe_is_space_byte(src[pte - 1])) {
+                        pte -= 1;
+                    }
+                    if (nf > 0 and nf <= FE_MAX_FIELDS) {
+                        *(ctx + FE_CTX_FLD_TO + si * FE_MAX_FIELDS + (nf - 1)) = pto;
+                        * (ctx + FE_CTX_FLD_TL + si * FE_MAX_FIELDS + (nf - 1)) = pte - pto;
+                    }
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) == 41) {
+                        *pos += 1;
+                    } else {
+                        *err = true;
+                        return;
                     }
                 }
                 if (ce_peek(src, *pos) == 44) {
@@ -7467,6 +7551,7 @@ fn fe_sym_rollback(ctx: *mut usize, so: *mut usize, sl: *mut usize, ns: *mut usi
         * (ctx + FE_CTX_ETL + i) = 0;
         * (ctx + FE_CTX_U64W + i) = 0;
         * (ctx + FE_CTX_SW + i) = 0;
+        * (ctx + FE_CTX_SEID + i) = 0;
         * (ctx + FE_CTX_PREG + i) = 0; // 回滚后的下标可能被后续 let 复用：绝不能留下常驻寄存器
         * (ctx + FE_CTX_RLB + i) = 0;
         i += 1;
@@ -9727,6 +9812,35 @@ fn fe_skip_type_annot(src: str, pos: *mut usize) -> void {
     ce_skip_ws(src, pos);
 }
 
+/// 与 `fe_skip_type_annot` 相同，但把标注里的**类型文本** [起点, 终点) 交出来
+/// （两端空白已 trim）。enum 的 `let NAME: Maybe<str> = …` 必须知道实例才能选
+/// 载荷布局（str 两槽 / 标量一槽）；以前这里把标注整段丢掉，下游只能看到 `.none`。
+fn fe_type_annot_span(src: str, pos: *mut usize, ao: *mut usize, al: *mut usize) -> void {
+    *ao = 0;
+    * al = 0;
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) != 58) {
+        return;
+    }
+    * pos += 1;
+    ce_skip_ws(src, pos);
+    let o = *pos;
+    while (*pos < @len(src)) {
+        let ch = ce_peek(src, *pos);
+        if (ch == 61 or ch == 59 or ch == 44 or ch == 41) {
+            break;
+        }
+        * pos += 1;
+    }
+    var e = *pos;
+    while (e > o and fe_is_space_byte(src[e - 1])) {
+        e -= 1;
+    }
+    * ao = o;
+    * al = e - o;
+    ce_skip_ws(src, pos);
+}
+
 /// `[_]T{ e0, e1, … }` 的**长度推断**：从 `{` 出发数一级元素个数。
 /// 嵌套的 `{}`/`[]`/`()` 与字符串字面量都整段跳过（`[N]S{ S{…}, … }` 也只数外层元素）。
 /// 只在数组字面量处使用；数不出来（如空字面量 `{}`）时返回 0，调用方显式拒绝。
@@ -11534,6 +11648,31 @@ fn fe_str_expr_probe(ctx: *mut usize, src: str, so: *mut usize, sl: *mut usize, 
         return true;
     }
     return false;
+}
+
+/// `p` 处是不是一个**字符串值表达式**（字符串字面量 / `str` 变量 / str 字段 /
+/// 返回 `str` 的调用 / `obs_rt.zrt_str_make`）。
+/// 只用于**具名拒绝**：enum 载荷没有实例类型可依据时，把 str 值当 32 位标量打包
+/// 只会留下 ptr 低 32 位 —— 静默错值。真正支持的构造点在 `let NAME: <Enum>` 的
+/// `fe_str_expr` 通道里。
+fn fe_str_value_expr(ctx: *mut usize, src: str, so: *mut usize, sl: *mut usize, ns: usize, p:
+    usize) -> bool {
+    if (p < @len(src) and src[p] == 34) {
+        return true;
+    }
+    let o = p;
+    let e = sx_scan_ident(src, p);
+    if (e == o) {
+        return false;
+    }
+    let sym = fe_sym_find(so, sl, ns, src, o, e - o);
+    if (sym != usize_max()) {
+        let vk = *(ctx + FE_CTX_VKIND + sym);
+        if (vk == FE_VK_STRLIT or (vk == FE_VK_SLICE and *(ctx + FE_CTX_U8SL + sym) == 1)) {
+            return true;
+        }
+    }
+    return fe_str_expr_probe(ctx, src, so, sl, ns, p);
 }
 
 /// 求值一个**字符串值表达式**，物化到两格帧槽（ptr 槽 + len 槽）。
@@ -20777,6 +20916,14 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         let ends9 = qe9 >= @len(src) or src[qe9] == 59 or src[qe9] == 125;
                         if (ends9 and sy9 != usize_max() and *(ctx + FE_CTX_VKIND + sy9) ==
                             FE_VK_ENUMV) {
+                            let rse9 = *(ctx + FE_CTX_SEID + sy9);
+                            if (rse9 != 0 and fe_enum_is_mono_str(ctx, src, rse9 - 1)) {
+                                fe_diag("selfexpr", "error[E0901]: `return ", src, io9, ia9 -
+                                    io9,
+                                    "`：--cc=self 的 `Maybe<str>` 实例载荷是 ptr+len 两字，而枚举返回通道是按 64 位打包字（tag+32 位载荷）约定的 —— 16 字节载荷装不下，显式拒绝（绝不截断）；请在**同一个函数内** `match` 消费它");
+                                * err = true;
+                                return c;
+                            }
                             evb9 = *(ctx + FE_CTX_VBASE + sy9) + 1; // payload 槽
                             * pos = ia9;
                         }
@@ -21179,6 +21326,9 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             var packed_subj = false;
             // 主语是 `catch |e|` 绑定的错误值（FE_VK_ERRV）时，模式名按错误 tag 名字空间解析
             var err_subj = false;
+            // 主语的**枚举实例池下标**（usize_max() = 不是带实例信息的枚举变量）。
+            // `Maybe<i32>` / `Maybe<str>` 变体名相同，只有实例能说明 `.some` 载荷宽度。
+            var subj_enum: usize = usize_max();
             if (sidx == usize_max()) {
                 // 主语是**调用结果**时必须区分返回形态：返回枚举的被调方把值按跨函数打包字
                 // （高 32 = 变体序号、低 32 = 载荷）放在 rax 里。若把它当 32 位标量存，tag 槽
@@ -21214,6 +21364,12 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 let svb = *(ctx + FE_CTX_VBASE + sidx);
                 if (svk == FE_VK_ERRV) {
                     err_subj = true;
+                }
+                if (svk == FE_VK_ENUMV) {
+                    let sse = *(ctx + FE_CTX_SEID + sidx);
+                    if (sse != 0) {
+                        subj_enum = sse - 1;
+                    }
                 }
                 if (svk == FE_VK_ENUMV or svk == FE_VK_ERRV) {
                     c = cg_ld_q(code, c, svb); // tag → tmp
@@ -21501,6 +21657,11 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         var pk9: usize = 0;
                         if (err_subj) {
                             pk9 = fe_pw_kind(*(ctx + FE_CTX_E_PW + arm_tag));
+                        } else if (subj_enum != usize_max() and fe_enum_variant_is_str(ctx, src,
+                            subj_enum, arm_tag)) {
+                            // 单态化 enum 实例的 `str` 载荷：绑定占两槽（ptr+len），
+                            // VKIND 登记成 FE_VK_STRLIT，于是 io.println/@len/let 都可用。
+                            pk9 = 3;
                         }
                         let ptwo9 = pk9 == 3 or pk9 == 4 or pk9 == 5;
                         let pn9: usize = if (ptwo9) {
@@ -21596,6 +21757,11 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 * (ctx + FE_CTX_TAILK) = ptk9;
                 * (ctx + FE_CTX_TAILD) = ptd9;
                 if (ce_peek(src, *pos) == 125) {
+                    *pos += 1;
+                }
+                // arm 之间允许逗号（`match a { .some(v) => { … }, .none => { … } }`）。
+                // 参考实现接受这种写法；此前本后端把 `,` 当下一 arm 的模式起点 ⇒ 零诊断失败。
+                if (ce_peek(src, *pos) == 44) {
                     *pos += 1;
                 }
                 fe_sym_rollback(ctx, so, sl, ns, ns_arm);
@@ -24511,8 +24677,19 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             * pos = sx_scan_ident(src, *pos);
             let vle = *pos - voe;
             ce_skip_ws(src, pos);
-            // 可选类型标注 `: TYPE`（`Color` / `[N]E` 同样扫到 `=` 为止跳过）
-            fe_skip_type_annot(src, pos);
+            // 可选类型标注 `: TYPE`：**记下类型文本**（enum 实例布局要靠它判定：
+            // `let b: Maybe<str> = .none;` 在单态化后是 `zmono_Maybe_str`，载荷 2 槽）。
+            var aeo: usize = 0;
+            var ael: usize = 0;
+            fe_type_annot_span(src, pos, &mut aeo, &mut ael);
+            var ann_si: usize = usize_max();
+            if (ael > 0) {
+                ann_si = fe_ctx_find_struct(ctx, src, aeo, ael);
+            }
+            var ann_str3 = false;
+            if (ann_si != usize_max()) {
+                ann_str3 = fe_enum_is_mono_str(ctx, src, ann_si);
+            }
             if (vle > 0 and ce_peek(src, *pos) == 61) {
                 *pos += 1;
                 ce_skip_ws(src, pos);
@@ -24521,11 +24698,23 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     ce_skip_ws(src, pos);
                     let vdo = *pos;
                     let vda = sx_scan_ident(src, *pos);
-                    let vidx = fe_variant_index(ctx, src, vdo, vda - vdo);
+                    // 变体序号按**标注里的实例**找（多个单态化实例时变体名相同、
+                    // 序号也相同；但只有实例内部查表才能保证 payload 类型是同一条目）。
+                    var vidx = usize_max();
+                    if (ann_si != usize_max() and *(ctx + FE_CTX_ENUMS + ann_si) != 0) {
+                        vidx = fe_ctx_find_field(ctx, ann_si, src, vdo, vda - vdo);
+                    } else {
+                        vidx = fe_variant_index(ctx, src, vdo, vda - vdo);
+                    }
                     if (vidx != usize_max()) {
                         *pos = vda;
                         ce_skip_ws(src, pos);
-                        let basee = cg_slot_take(ctx, 2);
+                        // `str` 载荷的 enum 实例：tag 1 槽 + payload 2 槽（ptr/len）。
+                        let basee = cg_slot_take(ctx, if (ann_str3) {
+                                3
+                        } else {
+                                2
+                        });
                         if (basee == usize_max()) {
                             *err = true; // 槽预算越界（FE_MAX_SLOTS）
                             return c;
@@ -24533,12 +24722,39 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         // payload 先求值（符号此时尚未登记，名字解析仍指向外层）
                         if (ce_peek(src, *pos) == 40) {
                             *pos += 1;
-                            c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len,
-                                f_start, f_np, nf, cs, cto, ctl, nc, ctx);
-                            if (*err) {
-                                return c;
+                            ce_skip_ws(src, pos);
+                            if (ann_str3 and fe_enum_variant_is_str(ctx, src, ann_si, vidx)) {
+                                // `str` 载荷：按**字符串值**求值（ptr+len 两字），分别写进
+                                // base+1 / base+2。`fe_expr` 只交 rax 一个出口，会把 len 丢掉。
+                                var sb: usize = 0;
+                                var scode: usize = 0;
+                                sb = fe_str_expr(code, c, &mut scode, src, pos, err, so, sl, ns,
+                                    f_off, f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                c = scode;
+                                if (*err) {
+                                    return c;
+                                }
+                                c = cg_ld_q(code, c, sb);
+                                c = cg_store_slot(code, c, basee + 1);
+                                c = cg_ld_q(code, c, sb + 1);
+                                c = cg_store_slot(code, c, basee + 2);
+                            } else {
+                                // 标注不是 str 载荷实例，但实参看起来是字符串值 ⇒ 拒绝
+                                // （旧路径只把 rax=ptr 塞进 i32 载荷 = 静默截断）。
+                                if (fe_str_value_expr(ctx, src, so, sl, *ns, *pos)) {
+                                    fe_diag("selfexpr", "error[E0901]: 枚举载荷 `.variant(", src,
+                                        vdo, vda - vdo,
+                                        "…)` 的实参是 `str` 值，而类型标注不是带 `str` 载荷的单态化 enum 实例：--cc=self 的 str 载荷占 ptr+len 两槽，没有实例类型就不知道布局（会截断）；请写成 `let x: <Enum> = .variant(字符串值);`，其中 `<Enum>` 是该载荷为 `str` 的泛型 enum 实例");
+                                    * err = true;
+                                    return c;
+                                }
+                                c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len,
+                                    f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                if (*err) {
+                                    return c;
+                                }
+                                c = cg_store_slot(code, c, basee + 1);
                             }
-                            c = cg_store_slot(code, c, basee + 1);
                             ce_skip_ws(src, pos);
                             if (ce_peek(src, *pos) == 41) {
                                 *pos += 1;
@@ -24547,8 +24763,11 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                                 return c;
                             }
                         } else {
-                            // 无载荷变体：payload 槽清零
+                            // 无载荷变体：payload 槽清零（str 实例的 len 槽也清，match 会读）
                             c = cg_st_imm_q(code, c, basee + 1, 0);
+                            if (ann_str3) {
+                                c = cg_st_imm_q(code, c, basee + 2, 0);
+                            }
                         }
                         if (fe_sym_full(*ns)) {
                             *err = true;
@@ -24559,6 +24778,11 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         * (ctx + FE_CTX_VKIND + *ns) = FE_VK_ENUMV;
                         * (ctx + FE_CTX_VBASE + *ns) = basee;
                         * (ctx + FE_CTX_ARR + *ns) = 0;
+                        * (ctx + FE_CTX_SEID + *ns) = if (ann_si != usize_max()) {
+                            ann_si + 1
+                        } else {
+                            0
+                        };
                         * ns += 1;
                         // mov qword [rbp-tag 槽],变体序号
                         c = cg_st_imm_q(code, c, basee, vidx as u32);
@@ -24568,6 +24792,13 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         }
                         continue;
                     }
+                    // 变体名在所有已登记 enum 里都找不到：最常见的原因是泛型 enum 的
+                    // 实例没被创建（`let b = .some("x");` 没有类型标注 ⇒ 单态化器不知道
+                    // 该实例化哪个类型实参）。以前这里静默落到通用表达式路径。
+                    fe_diag("selfexpr", "error[E0901]: `let ", src, voe, vle,
+                        " = .<variant>` 推断不出枚举实例：该变体不在任何已登记的 enum 里（泛型 enum 要先由**类型标注**触发单态化）；请写成 `let NAME: <Enum> = .<variant>(…);`，例如 `let b: Maybe<str> = .none;`");
+                    * err = true;
+                    return c;
                 } else if (sc_tk_start(src, *pos)) {
                     // `let p = o;`（o 是枚举值变量）→ 复制 tag/payload 两槽
                     let cdo = *pos;
@@ -24581,12 +24812,21 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     if (cdsym != usize_max() and *(ctx + FE_CTX_VKIND + cdsym) == FE_VK_ENUMV
                         and (cdq >= @len(src) or src[cdq] == 59)) {
                         let sbase2 = *(ctx + FE_CTX_VBASE + cdsym);
+                        let sse2 = *(ctx + FE_CTX_SEID + cdsym);
+                        var cpy3 = false;
+                        if (sse2 != 0) {
+                            cpy3 = fe_enum_is_mono_str(ctx, src, sse2 - 1);
+                        }
                         if (fe_sym_full(*ns)) {
                             *err = true;
                             return c;
                         }
                         * pos = cdq;
-                        let bb = cg_slot_take(ctx, 2);
+                        let bb = cg_slot_take(ctx, if (cpy3) {
+                                3
+                        } else {
+                                2
+                        });
                         if (bb == usize_max()) {
                             *err = true; // 槽预算越界（FE_MAX_SLOTS）
                             return c;
@@ -24596,11 +24836,16 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         * (ctx + FE_CTX_VKIND + *ns) = FE_VK_ENUMV;
                         * (ctx + FE_CTX_VBASE + *ns) = bb;
                         * (ctx + FE_CTX_ARR + *ns) = 0;
+                        * (ctx + FE_CTX_SEID + *ns) = sse2;
                         * ns += 1;
                         c = cg_ld_q(code, c, sbase2); // mov rax,[rbp-源 tag 槽]
                         c = cg_st_q(code, c, bb); // mov [rbp-目标 tag 槽],rax
                         c = cg_ld_q(code, c, sbase2 + 1); // mov rax,[rbp-源 payload 槽]
                         c = cg_st_q(code, c, bb + 1); // mov [rbp-目标 payload 槽],rax
+                        if (cpy3) {
+                            c = cg_ld_q(code, c, sbase2 + 2); // str 载荷 len 槽
+                            c = cg_st_q(code, c, bb + 2);
+                        }
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
                             *pos += 1;
@@ -24629,19 +24874,56 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         ce_skip_ws(src, pos);
                         let vdo2 = *pos;
                         let vda2 = sx_scan_ident(src, *pos);
-                        let vid2 = fe_variant_index(ctx, src, vdo2, vda2 - vdo2);
+                        let ase = *(ctx + FE_CTX_SEID + asym0);
+                        var a3 = false;
+                        if (ase != 0) {
+                            a3 = fe_enum_is_mono_str(ctx, src, ase - 1);
+                        }
+                        var vid2 = usize_max();
+                        if (ase != 0) {
+                            vid2 = fe_ctx_find_field(ctx, ase - 1, src, vdo2, vda2 - vdo2);
+                        } else {
+                            vid2 = fe_variant_index(ctx, src, vdo2, vda2 - vdo2);
+                        }
                         if (vid2 != usize_max()) {
                             *pos = vda2;
                             ce_skip_ws(src, pos);
                             let abase = *(ctx + FE_CTX_VBASE + asym0);
                             if (ce_peek(src, *pos) == 40) {
                                 *pos += 1;
-                                c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len,
-                                    f_start, f_np, nf, cs, cto, ctl, nc, ctx);
-                                if (*err) {
-                                    return c;
+                                ce_skip_ws(src, pos);
+                                if (a3 and fe_enum_variant_is_str(ctx, src, ase - 1, vid2)) {
+                                    var asb: usize = 0;
+                                    var asc: usize = 0;
+                                    asb = fe_str_expr(code, c, &mut asc, src, pos, err, so, sl,
+                                        ns, f_off, f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                    c = asc;
+                                    if (*err) {
+                                        return c;
+                                    }
+                                    c = cg_ld_q(code, c, asb);
+                                    c = cg_store_slot(code, c, abase + 1);
+                                    c = cg_ld_q(code, c, asb + 1);
+                                    c = cg_store_slot(code, c, abase + 2);
+                                } else {
+                                    if (fe_str_value_expr(ctx, src, so, sl, *ns, *pos)) {
+                                        fe_diag("selfexpr",
+                                            "error[E0901]: 枚举赋值 `NAME = .variant(", src, vdo2, vda2
+                                            - vdo2,
+                                            "…)` 的载荷是 `str` 值，但目标变量不是带 `str` 载荷的单态化 enum 实例：--cc=self 不知道载荷布局（会截断），显式拒绝");
+                                        * err = true;
+                                        return c;
+                                    }
+                                    c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len,
+                                        f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                    if (*err) {
+                                        return c;
+                                    }
+                                    c = cg_store_slot(code, c, abase + 1);
+                                    if (a3) {
+                                        c = cg_st_imm_q(code, c, abase + 2, 0);
+                                    }
                                 }
-                                c = cg_store_slot(code, c, abase + 1);
                                 ce_skip_ws(src, pos);
                                 if (ce_peek(src, *pos) == 41) {
                                     *pos += 1;
@@ -24650,8 +24932,11 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                                     return c;
                                 }
                             } else {
-                                // 无载荷变体：payload 槽清零
+                                // 无载荷变体：payload 槽清零（str 实例的 len 槽也清）
                                 c = cg_st_imm_q(code, c, abase + 1, 0);
+                                if (a3) {
+                                    c = cg_st_imm_q(code, c, abase + 2, 0);
+                                }
                             }
                             // mov qword [rbp-tag 槽],变体序号
                             c = cg_st_imm_q(code, c, abase, vid2 as u32);
@@ -24692,10 +24977,30 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         FE_VK_ENUMV and (crq >= @len(src) or src[crq] == 59)) {
                         let lb2 = *(ctx + FE_CTX_VBASE + clsym);
                         let rb2 = *(ctx + FE_CTX_VBASE + crsym);
+                        let lse2 = *(ctx + FE_CTX_SEID + clsym);
+                        let rse2 = *(ctx + FE_CTX_SEID + crsym);
+                        var l3b = false;
+                        var r3b = false;
+                        if (lse2 != 0) {
+                            l3b = fe_enum_is_mono_str(ctx, src, lse2 - 1);
+                        }
+                        if (rse2 != 0) {
+                            r3b = fe_enum_is_mono_str(ctx, src, rse2 - 1);
+                        }
+                        if (l3b != r3b) {
+                            fe_diag("selfexpr", "error[E0901]: 枚举赋值 `", src, clo, cll,
+                                " = …` 的两边实例布局不同（一边是带 `str` 载荷的 `Maybe<str>` 三槽，一边是两槽枚举）—— 显式拒绝，绝不按错误槽数拷贝");
+                            * err = true;
+                            return c;
+                        }
                         c = cg_ld_q(code, c, rb2); // mov rax,[rbp-源 tag 槽]
                         c = cg_st_q(code, c, lb2); // mov [rbp-目标 tag 槽],rax
                         c = cg_ld_q(code, c, rb2 + 1); // mov rax,[rbp-源 payload 槽]
                         c = cg_st_q(code, c, lb2 + 1); // mov [rbp-目标 payload 槽],rax
+                        if (l3b) {
+                            c = cg_ld_q(code, c, rb2 + 2);
+                            c = cg_st_q(code, c, lb2 + 2);
+                        }
                         * pos = crq;
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
@@ -31334,9 +31639,18 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         * pos = dv_a;
         ce_skip_ws(src, pos);
         if (ce_peek(src, *pos) == 40) {
+            // 载荷是 `str` 的单态化 enum 实例：表达式位置**没有期望类型**，无法确定
+            // 载荷布局（ptr+len 两槽 vs 32 位标量）⇒ 具名拒绝。支持点只有
+            // `let NAME: <Enum> = .variant(str 值);`（专用路径能拿到实例）。
+            if (fe_variant_name_has_mono_str(ctx, src, dv_o, dv_l)) {
+                fe_diag("selfexpr", "error[E0901]: 枚举变体 `.", src, dv_o, dv_l,
+                    "` 的载荷在某个单态化 enum 实例里是 `str`：这个表达式位置没有期望类型可依据，--cc=self 不知道载荷是 32 位标量还是 ptr+len 两字（猜错 = 静默截断）；请写成 `let x: <Enum> = .variant(载荷);`（`<Enum>` 是标注了具体类型实参的泛型 enum 实例）");
+                * err = true;
+                return c0;
+            }
             // 带载荷的枚举值构造 `.variant(载荷)`：载荷求值结果留在 eax，随即打包成跨函数
             // 传递的形态（高 32 = tag、低 32 = payload）放进 rax。不额外占栈槽。
-            *pos += 1;
+            * pos += 1;
             var c = fe_expr(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
                 cs, cto, ctl, nc, ctx);
             if (*err) {
@@ -32254,6 +32568,13 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     let esym = fe_sym_find(so, sl, *ns, src, eo, el);
                     if (el > 0 and esym != usize_max() and *(ctx + FE_CTX_VKIND + esym) ==
                         FE_VK_ENUMV) {
+                        let ese9 = *(ctx + FE_CTX_SEID + esym);
+                        if (ese9 != 0 and fe_enum_is_mono_str(ctx, src, ese9 - 1)) {
+                            fe_diag("selfexpr", "error[E0901]: 带 `str` 载荷的枚举值 `", src, eo, el,
+                                "` 作实参：--cc=self 的 `Maybe<str>` 载荷是 ptr+len 两字（局部三槽），跨函数实参通道只有**一个** 64 位字（目前按 tag+32 位载荷打包）—— 装不下 16 字节载荷，显式拒绝（绝不截断）");
+                            * err = true;
+                            return c;
+                        }
                         var eq = ea;
                         while (eq < @len(src) and (src[eq] == 32 or src[eq] == 9 or is_line_end(
                             src[eq]))) {
@@ -33404,6 +33725,19 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         if (arrlen > 0) {
             *err = true; // 数组整体不能当标量值读取（必须带下标）
             return c0;
+        }
+        // **带 `str` 载荷的单态化 enum 变量**只有两种合法消费形态：
+        //   `let c = b;`（上面的整对拷贝路径）与 `match b { … }`（主语按三槽直读）。
+        // 其它任何"把枚举值当标量/打包字"的位置（算术、比较、print_int、传参、
+        // 作为字段值……）都不能只读 tag 槽 —— 显式拒绝，绝不静默交出 tag。
+        if (*(ctx + FE_CTX_VKIND + sym) == FE_VK_ENUMV) {
+            let se3 = *(ctx + FE_CTX_SEID + sym);
+            if (se3 != 0 and fe_enum_is_mono_str(ctx, src, se3 - 1)) {
+                fe_diag("selfexpr", "error[E0901]: 带 `str` 载荷的枚举值 `", src, no, nl,
+                    "` 被当成标量/打包字使用：--cc=self 的 `Maybe<str>` 实例局部布局是 tag + ptr + len 三槽，只有 `let c = b;` 拷贝与 `match b { .some(s) => … }` 解构能消费它；算术/比较/传参/返回都不在固定面里（返回要跨函数打包 64 位字，装不下 16 字节载荷）");
+                * err = true;
+                return c0;
+            }
         }
         // **常驻寄存器的标量形参（M3-292）**：值已经从序言起就在 rbx/r12 里（且这个形参
         // 从没被赋值/取址），直接 `mov rax,reg`。槽里的旧值不可读 —— 序言没有写它。
@@ -37117,18 +37451,37 @@ fn fe_mono_agg_ensure(src: str, t: *mut usize, g: usize, codes: *mut usize) -> u
         }
         j += 1;
     }
-    // **泛型 enum 只允许一个实例**：变体下标与载荷宽度是按**名字/声明**解析的，两个实例
-    // （比如 `Maybe<i32>` 与 `Maybe<bool>`）并存时值构造点的载荷宽度会取到"第一个找到的"
-    // 那份 —— 那是**静默错值**。阶段 2 直接拒绝第二个实例。
+    // **泛型 enum 的多个实例**：`Maybe<str>` 与一个标量实例（`Maybe<i32>`）可以并存 ——
+    // 每个实例在池里是独立条目，载荷布局按**变量的实例**（FE_CTX_SEID）判定，变体名/
+    // 序号相同，三槽局部布局只在本函数内消费（跨函数传参/返回由下游具名拒绝）。
+    // **但纯标量实例之间的多实例仍按旧行为具名拒绝**（`Maybe<i32>` + `Maybe<bool>`）：
+    // 本轮的实例感知布局只为 `str` 载荷而开，标量路径一行不改。
     if (*(t + FE_MO_AG_KIND + g) == 1 and ni > 0) {
+        var has_str: bool = false;
+        var wi0: usize = 0;
+        while (wi0 < tn) {
+            if (*(codes + wi0) == FE_MONO_STR) {
+                has_str = true;
+            }
+            wi0 += 1;
+        }
         var jj: usize = 0;
         while (jj < ni) {
             if (*(t + FE_MO_AI_G + jj) == g) {
-                fe_mono_fail(src, t, *(t + FE_MO_AG_GN_O + g), *(t + FE_MO_AG_GN_L + g),
-                    "：同一个泛型 enum 的**多个实例**（例如 `Maybe<i32>` 与 `Maybe<bool>` 各一份）属于阶段 3 —— 本后端按变体**名字**解析枚举/载荷，多份实例会让载荷宽度取到错的那一份；请只用一个类型实参");
-                return usize_max();
+                var qi0: usize = 0;
+                while (qi0 < tn) {
+                    if (*(t + FE_MO_AI_C + jj * FE_MONO_TPARS + qi0) == FE_MONO_STR) {
+                        has_str = true;
+                    }
+                    qi0 += 1;
+                }
             }
             jj += 1;
+        }
+        if (not has_str) {
+            fe_mono_fail(src, t, *(t + FE_MO_AG_GN_O + g), *(t + FE_MO_AG_GN_L + g),
+                "：同一个泛型 enum 的**多个实例**（例如 `Maybe<i32>` 与 `Maybe<bool>` 各一份）属于阶段 3 —— 本后端按变体**名字**解析枚举/载荷，多份标量实例会让载荷宽度取到错的那一份；请只用一个类型实参（`Maybe<str>` 可以和一个标量实例并存，见本轮实现）");
+            return usize_max();
         }
     }
     if (ni >= FE_MONO_AINSTS) {
@@ -37523,22 +37876,12 @@ fn fe_mono_agg_body(src: str, t: *mut usize, g: usize) -> void {
                             "：泛型 enum 的载荷是这个类型参数，而它的类型实参是 64 位（`i64`/`f64`）—— 本后端的枚举载荷通道只有 **32 位**，64 位载荷会被截断（静默错值）；请用 `i32`/`bool`/`char` 实例化");
                         return;
                     }
-                    if (sc == FE_MONO_STR) {
-                        fe_mono_fail(src, t, to0, to1 - to0,
-                            "：泛型 enum 的载荷是这个类型参数，而它的类型实参是 `str`（16 字节两字值）—— 本后端的枚举载荷通道只有 **32 位**，会被截断（静默错值）；请用 `i32`/`bool`/`char` 实例化");
-                        return;
-                    }
                     ft = ty;
                 } else {
                     fc = ty - 10;
                     if (fc == FE_MONO_I64 or fc == FE_MONO_F64) {
                         fe_mono_fail(src, t, to0, to1 - to0,
                             "：泛型 enum 的载荷是 64 位标量 —— 本后端的枚举载荷通道只有 **32 位**（会截断 = 静默错值）；请用 `i32`/`bool`/`char` 载荷");
-                        return;
-                    }
-                    if (fc == FE_MONO_STR) {
-                        fe_mono_fail(src, t, to0, to1 - to0,
-                            "：泛型 enum 的载荷是 `str`（16 字节两字值）—— 本后端的枚举载荷通道只有 **32 位**（会截断 = 静默错值）；请用 `i32`/`bool`/`char` 载荷");
                         return;
                     }
                 }
@@ -37792,12 +38135,14 @@ fn fe_mono_emit_agg(src: str, t: *mut usize, k: usize) -> void {
         if (fT != 0) {
             fcode = *(t + FE_MO_AI_C + k * FE_MONO_TPARS + fT - 1);
         }
-        // **枚举载荷只有 32 位通道**：载荷是 64 位（`i64`/`f64`）或 16 字节的 `str` 时打包会**截断**
-        // （静默错值）⇒ 在实例化点具名拒绝。
+        // **枚举载荷布局按实例算**：载荷是 `str` 时该实例的局部布局是
+        // tag + ptr + len（三槽），标量载荷仍是 tag + payload（两槽）。
+        // 64 位标量（`i64`/`f64`）仍走 32 位打包字 ⇒ 具名拒绝；`str` 由下游的
+        // 实例感知构造/match 路径支持（只在本函数内消费，跨函数返回/传参显式拒绝）。
         if (*(t + FE_MO_AG_KIND + g) == 1 and (fT != 0 or fc != 0) and (fcode == FE_MONO_I64 or
-            fcode == FE_MONO_F64 or fcode == FE_MONO_STR)) {
+            fcode == FE_MONO_F64)) {
             fe_mono_fail(src, t, fo, fl,
-                "：泛型 enum 的载荷是 64 位（`i64`/`f64`）或 `str`（16 字节）—— 本后端的枚举载荷通道只有 **32 位**，打包会截断（静默错值）；请用 `i32`/`bool`/`char` 实例化");
+                "：泛型 enum 的载荷是 64 位（`i64`/`f64`）—— 本后端的枚举载荷打包通道只有 **32 位**，打包会截断（静默错值）；请用 `i32`/`bool`/`char` 实例化");
             return;
         }
         if (fT != 0 or fc != 0) {
@@ -38217,6 +38562,34 @@ fn fe_mono_check_no_gen(src: str, t: *mut usize, from: usize, to: usize) -> void
 }
 
 /// 生成最终源码的"原文部分"：泛型声明**整段删掉**，其余按原顺序发射（调用点改名）。
+/// 顶层声明（`const …;`）的结束位置（含 `;`）。括号/花括号/方括号与注释/字符串都
+/// 整段跳过，`;` 只在深度 0 才是声明结束。
+fn fe_mono_top_stmt_end(src: str, from: usize) -> usize {
+    var p = from;
+    var dep: usize = 0;
+    while (p < @len(src)) {
+        let nz = fe_mx_noise(src, p);
+        if (nz != p) {
+            p = nz;
+            continue;
+        }
+        let ch = src[p];
+        if (ch == 123 or ch == 40 or ch == 91) {
+            dep += 1;
+        } else if (ch == 125 or ch == 41 or ch == 93) {
+            if (dep > 0) {
+                dep -= 1;
+            } else {
+                return p;
+            }
+        } else if (ch == 59 and dep == 0) {
+            return p + 1;
+        }
+        p += 1;
+    }
+    return p;
+}
+
 fn fe_mono_emit_top(src: str, t: *mut usize) -> void {
     let n = @len(src);
     var pos: usize = 0;
@@ -38381,6 +38754,20 @@ fn fe_mono_emit_top(src: str, t: *mut usize) -> void {
                     }
                 }
             }
+        }
+        // **顶层 `const`**：初始化式里的泛型类型应用（`@sizeOf(Maybe<str>)` /
+        // `Pair<i32, i64>` 常量）要改写成实例名 —— 否则下游 comptime 求值器看到
+        // `Maybe<str>` 这种带尖括号的类型文本会判成"布局说不清"。整条声明交给
+        // `fe_mono_emit`（它能跨 token 改写 `<…>`），而不是逐个标识符原样拷贝。
+        if (fe_ident_is(src, pos, l, "const")) {
+            fe_mono_env_clear(t);
+            let cend = fe_mono_top_stmt_end(src, pos);
+            fe_mono_emit(src, t, pos, cend, false);
+            if (*(t + FE_MO_FAIL) != 0) {
+                return;
+            }
+            pos = cend;
+            continue;
         }
         // 其它标识符 / 顶层其它代码：清零环境后原样发射
         fe_mono_env_clear(t);
@@ -39537,6 +39924,29 @@ fn ct_layout(ctx: *mut usize, src: str, off: usize, len: usize, depth: usize) ->
         return usize_max();
     }
     if (*(ctx + FE_CTX_ENUMS + si) != 0) {
+        // 单态化 enum 实例：布局与参考实现一致（tag 4 字节 + 载荷，按载荷对齐）。
+        //   * 载荷是 `str` → 4 + pad + 16 = 24（align 8）；
+        //   * 标量载荷（≤8 字节）→ 8（tag 4 + pad + payload，align 8）；
+        //   * 无载荷 / 手写非泛型 enum → 保持既有 4（行为不变）。
+        if (fe_is_mono_agg_name(src, no, nl)) {
+            if (fe_enum_is_mono_str(ctx, src, si)) {
+                return ct_pack(24, 8);
+            }
+            var hp: bool = false;
+            var hk: usize = 0;
+            while (hk < FE_MAX_FIELDS) {
+                if (*(ctx + FE_CTX_FLD_LEN + si * FE_MAX_FIELDS + hk) == 0) {
+                    break;
+                }
+                if (*(ctx + FE_CTX_FLD_TL + si * FE_MAX_FIELDS + hk) > 0) {
+                    hp = true;
+                }
+                hk += 1;
+            }
+            if (hp) {
+                return ct_pack(8, 8);
+            }
+        }
         return ct_pack(4, 4); // 枚举按 C int 布局
     }
     let nf = fe_st_field_count(ctx, si);

@@ -14265,33 +14265,21 @@ fi
 
 
 # ---------------------------------------------------------------------------
-# 144) **`str` 进聚合体** 的当前边界（M3-289 附 639）：sa1/sa2（str 字段，含非首字段）
-#      与 sa3（`Box<str>`，str 作泛型 struct 的类型实参）已实现；sa4（`Maybe<str>`，泛型
-#      enum 的 str 载荷走本后端 32 位通道，会截断）今天**必须具名拒绝**。将来实现 sa4 时，
-#      这一节要**主动**改成"逐字节一致"，而不是让它悄悄变绿或悄悄变红。
-#      理由：两槽字段最危险的失败模式是"只拷 ptr 没拷 len"（静默错值），
-#      在实现之前必须先把"当前是拒绝"钉死。
-strcase=0
-strok=0
+# 144) **`str` 进聚合体**（M3-289 附 639 / M3-296）：sa1/sa2（str 字段，含非首字段）、
+#      sa3（`Box<str>`，str 作泛型 struct 的类型实参）与 sa4（`Maybe<str>`，泛型 enum 的
+#      str 载荷：实例局部布局 = tag + ptr + len 三槽）全部实现 ⇒ 本节全部**逐字节一致**。
+#      理由：两槽值最危险的失败模式是"只拷 ptr 没拷 len"（静默错值）；sa4 的实现按实例
+#      （`FE_CTX_SEID`）判载荷宽度，构造/解构/赋值/拷贝都有 ptr+len 两条通道。
 printf 'module main;\nimport std.io;\nstruct S { value: str }\nfn main() -> i32 {\n    var s: S = S { value: "hello" };\n    io.println(s.value);\n    return 0;\n}\n' > "$TMP/sa1.z"
 printf 'module main;\nimport std.io;\nstruct P {\n    tag: i32\n    name: str\n}\nfn main() -> i32 {\n    var p: P = P { tag: 7, name: "abcd" };\n    io.print_int(p.tag as i64);\n    io.println(p.name);\n    return 0;\n}\n' > "$TMP/sa2.z"
 printf 'module main;\nimport std.io;\nstruct Box<T> { value: T }\nfn main() -> i32 {\n    var b: Box<str> = Box { value: "xyz" };\n    io.println(b.value);\n    return 0;\n}\n' > "$TMP/sa3.z"
 printf 'module main;\nimport std.io;\nenum Maybe<T> { none, some(T) }\nfn main() -> i32 {\n    var a: Maybe<str> = .some("q");\n    match a { .none => { io.println("n"); }, .some(x) => { io.println(x); } }\n    return 0;\n}\n' > "$TMP/sa4.z"
 printf 'module main;\nimport std.io;\nstruct Pair<A, B> {\n    first: A\n    second: B\n}\nfn main() -> i32 {\n    var p: Pair<i32, str> = Pair { first: 7, second: "one" };\n    io.print_int(p.first as i64);\n    io.print(":");\n    io.println(p.second);\n    var q: Pair<str, i32> = Pair { first: "aa", second: 42 };\n    io.println(q.first);\n    io.print_int(q.second as i64);\n    io.newline();\n    return 0;\n}\n' > "$TMP/sa5.z"
-for sf in "$TMP"/sa4.z; do
-    strcase=$((strcase + 1))
-    "$Z" build --cc=self "$sf" -o "$TMP/sa.bin" > "$TMP/sa.err" 2>&1
-    src=$?
-    rm -f "$TMP/sa.bin"
-    if [ "$src" -ne 0 ] && grep -q "error\[E09" "$TMP/sa.err"; then
-        strok=$((strok + 1))
-    fi
-done
-# sa1/sa2（结构体 str 字段，含非首字段）与 sa3（`Box<str>` 的 str 类型实参）**已实现** ⇒ 两通道逐字节比；
-# sa4（`Maybe<str>` 的 str 枚举载荷）仍须具名拒绝。
+# sa1/sa2（结构体 str 字段，含非首字段）、sa3（`Box<str>` 的 str 类型实参）与
+# sa4（`Maybe<str>` 的 str 枚举载荷）**都已实现** ⇒ 两通道逐字节比。
 strwok=0
 strwbad=""
-for sf in "$TMP"/sa1.z "$TMP"/sa2.z "$TMP"/sa3.z "$TMP"/sa5.z; do
+for sf in "$TMP"/sa1.z "$TMP"/sa2.z "$TMP"/sa3.z "$TMP"/sa4.z "$TMP"/sa5.z; do
     rm -f "$TMP/sa.ref" "$TMP/sa.bin" "$TMP/sa.rout" "$TMP/sa.sout"
     "$Z" build "$sf" -o "$TMP/sa.ref" > /dev/null 2>&1
     "$Z" build --cc=self "$sf" -o "$TMP/sa.bin" > /dev/null 2>&1
@@ -14308,15 +14296,10 @@ for sf in "$TMP"/sa1.z "$TMP"/sa2.z "$TMP"/sa3.z "$TMP"/sa5.z; do
         strwbad="$strwbad $(basename "$sf"):build"
     fi
 done
-if [ "$strwok" -eq 4 ]; then
-    ok "str inside aggregates: str as first field, str as NON-FIRST field, str as a generic struct type argument (Box<str>), and str in both positions of a multi-parameter generic struct (Pair<i32, str> / Pair<str, i32>) all work and match the reference byte for byte"
+if [ "$strwok" -eq 5 ]; then
+    ok "str inside aggregates: str as first field, str as NON-FIRST field, str as a generic struct type argument (Box<str>), str in both positions of a multi-parameter generic struct (Pair<i32, str> / Pair<str, i32>), and str as a generic enum payload (Maybe<str>) all work and match the reference byte for byte"
 else
     bad "str inside aggregates: implemented shapes must match the reference byte for byte (bad:$strwbad)"
-fi
-if [ "$strok" -eq 1 ]; then
-    ok "remaining str-in-aggregate shape (Maybe<str>: generic enum with a str payload): still refused BY NAME - pinned so a future implementation must flip this deliberately"
-else
-    bad "remaining str-in-aggregate shape: expected 1 of 4 refused ($strok) - either implemented without updating this gate, or a silent failure appeared"
 fi
 
 # ---------------------------------------------------------------------------
