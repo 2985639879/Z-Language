@@ -5906,7 +5906,9 @@ fn main() -> !void {
     io.newline();
 }
 ZEOF
-    mrs_refuse copilet "$MRS/copilet.z" "成员访问"
+    # M3-298：`let q = b;`（结构体拷贝）之后的字段访问**现在已实现**（两通道都是 42）⇒
+    # 按本节自己的规矩"实现时主动改成逐字节一致"，从"必须具名拒绝"翻正为正向比对 ✓
+    mrs_case copilet "$MRS/copilet.z" "42"
     if [ "$mrs_ok" = "1" ]; then
         ok "references (\`&T\`/\`&mut T\` params, \`&x\` args) and method calls \`x.m(…)\` print byte-identical stdout with the same exit code as the reference (0→3→13, write-through 1→42, copy-param 101 vs caller 1)"
         ok "method-self refusals are explicit E0901 with no binary (\`&i32\`, foreign-method receiver, \`let r = &x\` receiver, struct-copy field access)"
@@ -15787,6 +15789,144 @@ lt2_pos "(5) \`&a[3]\` element index"          "$TMP/l2p5.z" "4
 lt2_pos "(6) \`for k in [3]i64{…}\`"            "$TMP/l2p6.z" "60
 "
 lt2_pos "(7) comptime \`const A = [3]i64{…}\`"  "$TMP/l2p7.z" "24
+"
+
+# ---------------------------------------------------------------------------
+# 149b) 嵌套结构体字段（M3-298）：字段本身是结构体时，槽数/偏移按内层布局递归计算。
+#   四个形态：多字段嵌套 / 两层嵌套 / 嵌套 + str 混合 / 嵌套结构体传参+返回。
+#   每条同时要求参考通道 stdout == 钉住值、--cc=self stdout 与参考逐字节相同。
+# ---------------------------------------------------------------------------
+nest_pos() {
+    nest_name=$1
+    nest_file=$2
+    nest_want=$3
+    nest_bad=""
+    if ! "$Z" build "$nest_file" -o "$TMP/np.ref" >"$TMP/np.rlog" 2>&1; then
+        nest_bad="reference build failed: $(head -2 "$TMP/np.rlog" | tr '\n' ' ')"
+    elif ! "$Z" build --cc=self "$nest_file" -o "$TMP/np.self" >"$TMP/np.slog" 2>&1; then
+        nest_bad="--cc=self build failed: $(head -2 "$TMP/np.slog" | tr '\n' ' ')"
+    else
+        chmod +x "$TMP/np.ref" "$TMP/np.self" 2>/dev/null
+        "$TMP/np.ref" >"$TMP/np.ro" 2>&1
+        "$TMP/np.self" >"$TMP/np.so" 2>&1
+        printf '%s' "$nest_want" >"$TMP/np.want"
+        cmp -s "$TMP/np.ro" "$TMP/np.want" || nest_bad="reference stdout is not the pinned value: [$(head -3 "$TMP/np.ro" | tr '\n' ' ')]"
+        if [ -z "$nest_bad" ]; then
+            cmp -s "$TMP/np.ro" "$TMP/np.so" || nest_bad="stdout differs between channels: ref=[$(head -3 "$TMP/np.ro" | tr '\n' ' ')] self=[$(head -3 "$TMP/np.so" | tr '\n' ' ')]"
+        fi
+    fi
+    if [ -z "$nest_bad" ]; then
+        ok "nested struct $nest_name: both channels build and print the pinned value"
+        return 0
+    fi
+    bad "nested struct $nest_name" "$nest_bad"
+    return 1
+}
+
+cat > "$TMP/np1.z" <<'ZEOF'
+module main;
+import std.io;
+
+struct Inner {
+    a: i64
+    b: i64
+}
+struct Outer {
+    inner: Inner
+    tag: i64
+}
+
+fn main() -> i32 {
+    var i = Inner { a: 1, b: 2 };
+    var o = Outer { inner: i, tag: 3 };
+    io.print_int(o.inner.a + o.inner.b + o.tag);
+    io.newline();
+    return 0;
+}
+ZEOF
+cat > "$TMP/np2.z" <<'ZEOF'
+module main;
+import std.io;
+
+struct A {
+    x: i64
+    y: i64
+}
+struct B {
+    a: A
+    z: i64
+}
+struct C {
+    b: B
+    tail: i64
+}
+
+fn main() -> i32 {
+    var c = C { b: B { a: A { x: 1, y: 2 }, z: 3 }, tail: 4 };
+    io.print_int(c.b.a.x + c.b.a.y + c.b.z + c.tail);
+    io.newline();
+    return 0;
+}
+ZEOF
+cat > "$TMP/np3.z" <<'ZEOF'
+module main;
+import std.io;
+
+struct I {
+    s: str
+    v: i64
+}
+struct O {
+    i: I
+    tag: i64
+}
+
+fn main() -> i32 {
+    var o = O { i: I { s: "hi", v: 5 }, tag: 7 };
+    io.println(o.i.s);
+    io.print_int(o.i.v + o.tag);
+    io.newline();
+    return 0;
+}
+ZEOF
+cat > "$TMP/np4.z" <<'ZEOF'
+module main;
+import std.io;
+
+struct I {
+    v: i64
+    w: i64
+}
+struct O {
+    inner: I
+    tag: i64
+}
+
+fn take(o: O) -> i64 {
+    return o.inner.v + o.inner.w + o.tag;
+}
+
+fn mk(v: i64) -> O {
+    let i = I { v: v, w: v + 1 };
+    let o = O { inner: i, tag: 9 };
+    return o;
+}
+
+fn main() -> i32 {
+    let o = mk(20);
+    io.print_int(take(o));
+    io.newline();
+    return 0;
+}
+ZEOF
+nest_pos "(1) multi-field"            "$TMP/np1.z" "6
+"
+nest_pos "(2) two-level"              "$TMP/np2.z" "10
+"
+nest_pos "(3) nested + str"           "$TMP/np3.z" "hi
+12
+"
+nest_pos "(4) pass + return"          "$TMP/np4.z" "50
 "
 
 sh tools/clean.sh >/dev/null 2>&1 || true
