@@ -15757,3 +15757,60 @@ match c { .some(s) => { io.println(s); }, .none => { … } }   // 两通道一�
 子 agent 又一次**中途死掉、无报告** ✗ 但**留下了可用成果** ✓（靠"每绿一步存快照"的纪律 ✓）
 ⇒ **纪律有效**：快照救回了全部工作 ✓ 我只需自己补跑验证 ✓
 ⇒ 以后凡是"大改动 + 长验证"的任务，**必须要求快照** ✓
+
+## 附 671：M3-297（2026-12-05）— **泛型函数返回聚合实例**落地（`make<T>(v:T) -> Box<T>`）；嵌套聚合实参仍缺
+
+### 一、完成的部分
+
+```z
+struct Box<T> { value: T
+    fn get(self: &Box<T>) -> T { return self.value; } }
+fn make<T>(v: T) -> Box<T> { return Box { value: v }; }
+let a = make<i32>(5);  a.get()          // 两通道逐字节一致：5
+```
+
+顺带补上：
+- **标量 turbofish**（`make<i32>(5)`，`<…>` 从输出里删掉）✓
+- **字符串字面量推 `str`**（`make("boxed")` → `boxed`；此前实参 trim 把字符串当噪声吃掉 ⇒ "无法从实参推出" ✗）✓
+- 额外实测一致：`make(7)` + 无标注局部量；`mkpair<A,B>(3, big).swap()`；`wrap<T> -> Maybe<T>` ✓
+
+改法要点（`std/selfexpr.z`）：`FE_MO_GR_O/GR_L`（泛型声明的**返回类型整段文本**）+ `fe_mono_ret_typeapp`/`fe_mono_agg_ret_ok`/`fe_mono_scan_ret_aggs`（形状判定与事后校验）+
+`fe_mono_env_swap_in/out` + `fe_mono_inst_ret_agg`/`fe_mono_meth_ret_agg`/`fe_mono_fn_ret_agg`（**调用点用临时 env 解析"这个调用交出哪个聚合实例"**）+
+`fe_mono_expr_agg`/`fe_mono_name_agg_d`（无标注局部量的接收者实例，支持 `f().m().n()` 链）✓
+
+### 二、**未完成**：`Box<Box<i32>>`（嵌套聚合实参）——根因在后端**布局**，不在单态化器
+
+实测三条独立缺口（都有最小复现）：
+1. **布局**：`fe_ctx_scan_structs`/`fe_fld_slot` 是"**一字段一格**"（`str` 两格）⇒ 字段本身是结构体时没有槽数/偏移算法 ✗
+2. **字段链**：`fe_primary` 成员访问直接 `E0901: 嵌套结构体字段`（`o.inner.v` 定位不到）✗
+3. **字面量**：`E0901: 嵌套结构体字面量`（`Outer{ inner: Inner{…} }` 不收）✗
+4. **sret 临时槽**：`f().字段` / `bb.get().get()` 没有目标槽（只有 `let`/`take`/`return` 三处有）✗
+
+⇒ 这是一整块**布局工作**（嵌套槽数/偏移、嵌套字面量递归填充、字段链、结构体返回值的临时槽+取地址），不是 `fe_mono_*` 的局部改动 ✓
+⇒ **按纪律保留具名拒绝**，没有硬编 ✓
+
+### 三、`generic_aggregates.z` 现在的真实状态
+
+**仍不通过** ✗，唯一卡点就是第 58 行 `Box<Box<i32>>` ✓
+把该段去掉、并把两处 `-> str` 方法调用改成字段访问后，**整份（含 `make_box`）两通道逐字节一致**，7 行钉死输出全中：
+`box_i32=7 / box_i32_after_set=42 / box_str=hello / pair_first=one / pair_second=1 / make_i32=5 / make_str=boxed` ✓
+
+**还发现两个独立的后端缺口**（都已具名拒绝，不会错值）：
+- **`-> str` 方法**：`struct S{s:str  fn get(self:&S)->str{…}}` + `io.println(x.get())` ⇒ `E0901: 结构体没有字段 get`
+  （`fe_str_expr` 只认字面量/str 变量/`-> str` 自由函数/str 字段，**没有"方法调用返回 str"通道** ✗）
+- 嵌套结构体（见上）
+
+### 四、验收（**我自己跑的三项**）
+
+| 项 | 结果 |
+|---|---|
+| `make<i32>(5)` 两通道 | **`5` / `5`** ✅ |
+| **自举三阶段定点** | **s2 = s3 = 1904403 字节**，逐字节相同 ✅ |
+| **自举验证** | **identical 126 / differs 0 / skipped 1** ✅ |
+| **完整门禁** | **378 passed / 0 failed** ✅（与子 agent 一致 ⇒ 上轮 377/378 的差异已消解）|
+| 四份探针 / `fmt` / `docs` / `fib` | 子 agent 在**同一份源码**上跑：4×PASS / OK(420) / PASS / PASS(22) ✅ |
+
+### 五、**16 个用例计数：仍 1 / 16**
+
+`generic_aggregates` 差①（嵌套聚合布局）；`generics_explicit` 需要 **interface/impl/`dyn` 动态分发**（B 档）✗
+⇒ 下一步应该做**嵌套结构体字段**（它同时是 `Box<Box<i32>>`、`sret`、字段链的共同根因，收益最大）

@@ -13336,15 +13336,23 @@ fn main() -> i32 {
     return first_of(a[0..])[0];
 }
 ZEOF
+        # **M3-297 起**标量类型实参的 turbofish（`identity<i32>(7)`）已能编（见门禁 144b 的正向用例），
+        # 所以这里换成**仍然具名拒绝**的 turbofish 形态：显式类型实参是**聚合实例**
+        # （`identity<Box<i32>>(b)` —— 聚合实参要走嵌套聚合那条路，仍未支持）。
         cat > "$TMP/gr_turbo.z" <<'ZEOF'
 module main;
+
+struct Box<T> {
+    value: T
+}
 
 fn identity<T>(x: T) -> T {
     return x;
 }
 
 fn main() -> i32 {
-    return identity<i32>(7);
+    let b: Box<i32> = Box { value: 7 };
+    return identity<Box<i32>>(b).value;
 }
 ZEOF
         # **M3-292 起**单个约束（`T: Ordered`）已能编（门禁 142），这里换成仍然拒绝的
@@ -14447,6 +14455,77 @@ ZEOF
     fi
 else
     bad "generic monomorphization (multiple type parameters): backend missing"
+fi
+
+# ---------------------------------------------------------------------------
+# 144b) 泛型函数**返回**泛型聚合实例（`fn make<T>(v: T) -> Box<T>`）+ 标量 turbofish
+#
+#   此前 `fe_mono_scan_gens` 只认"返回 `T` / 标量 / `?T` / `!T`"：`-> Box<T>` 一律具名拒绝
+#   （"泛型返回类型 —— 阶段 3 支持 …"）。本轮把返回类型**整段文本**记进 `FE_MO_GR_O/GR_L`，
+#   实例化时按位置替换掉类型参数 ⇒ 得到聚合**实例名** ⇒ 复用既有的**按值结构体返回**
+#   （sret）通道 —— 不新增返回 ABI。调用点要回答"这个调用交出的是哪个实例"
+#   （`let a = make(5); a.get()` 的接收者），由 `fe_mono_inst_ret_agg` 用**临时换环境**
+#   的方式复用 `fe_mono_agg_from_type` 解析（绝不假设"此刻的 env 就是那个实例"）。
+#   顺带两条推断缺口：标量 turbofish（`make<i32>(5)`，显式类型实参）与
+#   "字符串字面量推 `str`"（`make("boxed")` —— 以前实参 trim 把整个字符串当噪声吃掉了）。
+echo "== 144b) generic function returning a generic aggregate instance + scalar turbofish =="
+if [ -x "$TMP/zself" ]; then
+    gr_ret_bad=""
+    cat > "$TMP/gr_ret.z" <<'ZEOF'
+module main;
+
+import std.io;
+
+struct Box<T> {
+    value: T
+
+    fn get(self: &Box<T>) -> T {
+        return self.value;
+    }
+}
+
+fn make<T>(v: T) -> Box<T> {
+    return Box { value: v };
+}
+
+fn main() -> !void {
+    let a = make<i32>(5);
+    io.print_int(a.get() as i64);
+    io.newline();
+    let b = make(7);
+    io.print_int(b.get() as i64);
+    io.newline();
+    let c = make("boxed");
+    io.println(c.value);
+}
+ZEOF
+    cat > "$TMP/gr_ret.want" <<'ZW'
+5
+7
+boxed
+ZW
+    rm -f "$TMP/gr_ret.ref" "$TMP/gr_ret.bin"
+    if ! "$Z" build "$TMP/gr_ret.z" -o "$TMP/gr_ret.ref" >"$TMP/gr_ret.reflog" 2>&1; then
+        gr_ret_bad="ref-build"
+    elif ! "$TMP/zself" "$TMP/gr_ret.bin" "@$TMP/gr_ret.z" >"$TMP/gr_ret.selflog" 2>&1; then
+        gr_ret_bad="self-build:$(tail -1 "$TMP/gr_ret.selflog")"
+    elif grep -q "error\[E09" "$TMP/gr_ret.selflog"; then
+        gr_ret_bad="spurious-diagnostic"
+    else
+        chmod +x "$TMP/gr_ret.ref" "$TMP/gr_ret.bin" 2>/dev/null || true
+        "$TMP/gr_ret.ref" > "$TMP/gr_ret.refout" 2>&1 || true
+        "$TMP/gr_ret.bin" > "$TMP/gr_ret.selfout" 2>&1 || true
+        cmp -s "$TMP/gr_ret.refout" "$TMP/gr_ret.selfout" || gr_ret_bad="stdout-diff"
+        cmp -s "$TMP/gr_ret.want" "$TMP/gr_ret.refout" || gr_ret_bad="$gr_ret_bad ref-not-pinned"
+        cmp -s "$TMP/gr_ret.want" "$TMP/gr_ret.selfout" || gr_ret_bad="$gr_ret_bad self-not-pinned"
+    fi
+    if [ -z "$gr_ret_bad" ]; then
+        ok "\`fn make<T>(v: T) -> Box<T>\` returns a generic aggregate instance by value: turbofish \`make<i32>(5)\`, an inferred \`make(7)\` bound to an UNANNOTATED local, and a str-inferred \`make(\"boxed\")\` all match the reference byte for byte over 3 pinned lines"
+    else
+        bad "generic function returning a generic aggregate regressed:$gr_ret_bad"
+    fi
+else
+    bad "generic function returning a generic aggregate: backend missing"
 fi
 
 # ---------------------------------------------------------------------------
