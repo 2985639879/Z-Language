@@ -15929,6 +15929,39 @@ nest_pos "(3) nested + str"           "$TMP/np3.z" "hi
 nest_pos "(4) pass + return"          "$TMP/np4.z" "50
 "
 
+# ---------------------------------------------------------------------------
+# 149c) **跨模块结构体字面量**（M3-299）：解锁 `tests/cases/xmod_struct_lit.z`
+#   `import std.collections;` / `import std.mock;` 走**固定面**（注入 Box<T>/Pair<A,B>/
+#   Expectation 的普通 Z 声明，不合并带 class 的 collections.z）；模块限定名
+#   `collections.Box<i32> { … }` / `mock.Expectation { … }` 剥前缀后就是普通字面量；
+#   `let named: Box<str> = collections.Box { … };` 由标注补出类型实参。
+#   判据：参考通道是钉住值 `5 16 z`，`--cc=self` 与其**逐字节相同**（stdout + 退出码）。
+# ---------------------------------------------------------------------------
+xmod_pos() {
+    xm_bad=""
+    if ! "$Z" build "$ROOT/tests/cases/xmod_struct_lit.z" -o "$TMP/xm.ref" >"$TMP/xm.rlog" 2>&1; then
+        xm_bad="reference build failed: $(head -2 "$TMP/xm.rlog" | tr '\n' ' ')"
+    elif ! env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self "$ROOT/tests/cases/xmod_struct_lit.z" -o "$TMP/xm.self" >"$TMP/xm.slog" 2>&1; then
+        xm_bad="--cc=self build failed: $(head -2 "$TMP/xm.slog" | tr '\n' ' ')"
+    else
+        chmod +x "$TMP/xm.ref" "$TMP/xm.self" 2>/dev/null
+        "$TMP/xm.ref" >"$TMP/xm.ro" 2>&1
+        "$TMP/xm.self" >"$TMP/xm.so" 2>&1
+        printf '5 16 z\n' >"$TMP/xm.want"
+        cmp -s "$TMP/xm.ro" "$TMP/xm.want" || xm_bad="reference stdout is not pinned: [$(head -3 "$TMP/xm.ro" | tr '\n' ' ')]"
+        if [ -z "$xm_bad" ]; then
+            cmp -s "$TMP/xm.ro" "$TMP/xm.so" || xm_bad="stdout differs: ref=[$(head -3 "$TMP/xm.ro" | tr '\n' ' ')] self=[$(head -3 "$TMP/xm.so" | tr '\n' ' ')]"
+        fi
+    fi
+    if [ -z "$xm_bad" ]; then
+        ok "cross-module struct literals (xmod_struct_lit.z): collections.Box<i32>/mock.Expectation literals and context-inferred collections.Box with a str field print the pinned \`5 16 z\` on BOTH channels byte-identically"
+    else
+        bad "cross-module struct literals (xmod_struct_lit.z)" "$xm_bad"
+    fi
+}
+xmod_pos
+
 sh tools/clean.sh >/dev/null 2>&1 || true
 
 echo

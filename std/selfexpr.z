@@ -36181,6 +36181,62 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 mem.heap_free(nb_raw, FE_MAX_MSG);
                 continue;
             }
+            // `import std.collections;` / `import std.mock;`（M3-299）：**固定面内置映射**，
+            // 不合并真实源码 —— collections.z 还带 `pub class Vec<T>`（本后端没有 class），
+            // mock.z 带 `@alloc` / 指针状态机（本后端没有堆）。这里只把这两个模块里本切片
+            // 需要的**普通结构体声明**注入合并结果（纯 Z 源码）：泛型实例化 / 字段访问 /
+            // 方法调用全部复用既有通道，不新增第二套发射路径。未注入的名字（Vec、Mock、
+            // mock_verify…）仍然不存在，用到时会得到具名"未定义"诊断，绝不静默。
+            //
+            // 限定符登记成**模块段**（`collections` / `mock`）：第 3 步会把主源码里的
+            // `collections.Box<i32> { … }` / `mock.Expectation { … }` 前缀剥掉，下游只看
+            // 普通类型名 —— 与本地 `import helper;` 的命名空间语义一致。
+            if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.collections")) {
+                if (imn < FE_MAX_IMPORTS) {
+                    imoff[imn] = narea_len;
+                    imlen[imn] = nlen - 4;
+                    narea_len = fe_pb_push(narea, narea_len, src, no + 4, nlen - 4);
+                    imn += 1;
+                }
+                let shim: str = "pub struct Box<T> {\n    value: T\n\n    fn get(self: &Box<T>) -> T {\n        return self.value;\n    }\n\n    fn set(self: &mut Box<T>, v: T) -> void {\n        self.value = v;\n    }\n}\n\npub struct Pair<A, B> {\n    first: A\n    second: B\n\n    fn swap(self: &mut Pair<A, B>) -> Pair<B, A> {\n        return Pair { first: self.second, second: self.first };\n    }\n}\n";
+                if (tot + @len(shim) + 1 > FE_MAX_SRC) {
+                    fe_diag("selfexpr",
+                        "error[E0901]: merged source exceeds FE_MAX_SRC while importing 'std.collections'",
+                        src, 0, 0, "");
+                    * ok = false;
+                    mem.heap_free(narea_raw, FE_MAX_MSG);
+                    mem.heap_free(buf_raw, FE_MAX_SRC);
+                    return "";
+                }
+                tot = fe_pb_push(buf, tot, shim, 0, @len(shim));
+                * (buf + tot) = 10;
+                tot += 1;
+                mem.heap_free(nb_raw, FE_MAX_MSG);
+                continue;
+            }
+            if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.mock")) {
+                if (imn < FE_MAX_IMPORTS) {
+                    imoff[imn] = narea_len;
+                    imlen[imn] = nlen - 4;
+                    narea_len = fe_pb_push(narea, narea_len, src, no + 4, nlen - 4);
+                    imn += 1;
+                }
+                let shim: str = "pub struct Expectation {\n    arg: i64\n    ret: i64\n}\n";
+                if (tot + @len(shim) + 1 > FE_MAX_SRC) {
+                    fe_diag("selfexpr",
+                        "error[E0901]: merged source exceeds FE_MAX_SRC while importing 'std.mock'",
+                        src, 0, 0, "");
+                    * ok = false;
+                    mem.heap_free(narea_raw, FE_MAX_MSG);
+                    mem.heap_free(buf_raw, FE_MAX_SRC);
+                    return "";
+                }
+                tot = fe_pb_push(buf, tot, shim, 0, @len(shim));
+                * (buf + tot) = 10;
+                tot += 1;
+                mem.heap_free(nb_raw, FE_MAX_MSG);
+                continue;
+            }
             if (nlen > 4 and fe_slice_is(src, no, 4, "std.")) {
                 if (std_sort == 1) {
                     // std.sort：源码已经合并完（见上面那段），这里没有别的检查要做
@@ -36192,7 +36248,7 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                             "` —— `std.fs` 在 --cc=self 上还差两块：① 文件系统调用（open/read/write/close，要像 `io.*` 那样直连系统调用）；② `fs_read_file` 返回 `FsError!str`，需要**分配器**把读到的字节放进可写内存（本后端还没有堆）。这两块都没做，所以显式拒绝（RFC-0089 M6第 1 堵墙）");
                     } else {
                         fe_diag("selfexpr", "error[E0901]: `import ", src, no, nlen,
-                            "` — only `import std.io;` / `std.text;` / `std.core;` / `std.mem;` (builtin shims with a fixed surface) and `import std.sort;` (real source merge) are mapped by --cc=self; other standard-library imports are still unsupported (RFC-0089 M6 wall #1)");
+                            "` — only `import std.io;` / `std.text;` / `std.core;` / `std.mem;` / `std.collections;` / `std.mock;` (builtin shims with a fixed surface) and `import std.sort;` (real source merge) are mapped by --cc=self; other standard-library imports are still unsupported (RFC-0089 M6 wall #1)");
                     }
                     * ok = false;
                     mem.heap_free(narea_raw, FE_MAX_MSG);
@@ -39762,6 +39818,26 @@ fn fe_mono_expr_agg(src: str, t: *mut usize, at: usize, from: usize, to: usize, 
         let na = sx_scan_ident(src, ao);
         if (na == ae) {
             return fe_mono_name_agg_d(src, t, at, ao, na - ao, depth + 1);
+        }
+    }
+    // ④ 泛型聚合的**结构体字面量** `Box<i32> { … }`（带 turbofish）：表达式本身交出的
+    // 就是这个实例 —— `let boxed = Box<i32> { value: 5 };` 没有类型标注，`boxed.get()`
+    // 的接收者类型只能从这里推出来。判据看**类型名后面紧跟 `<…>` 再紧跟 `{`**：
+    // 字段访问 `a.b` 后面永远不会有 `{`，所以与 `a.b` 不歧义。
+    if (sc_tk_start(src, ao)) {
+        let na = sx_scan_ident(src, ao);
+        let g = fe_mono_agg_by_name(src, t, ao, na - ao);
+        if (g != usize_max()) {
+            let lt = fe_mono_skip(src, na);
+            if (lt < ae and src[lt] == 60) {
+                let te = fe_mono_typeapp_end(src, lt);
+                if (te != usize_max() and te < ae) {
+                    let br = fe_mono_skip(src, te);
+                    if (br < ae and src[br] == 123) {
+                        return fe_mono_agg_from_type(src, t, ao, te - ao, depth + 1);
+                    }
+                }
+            }
         }
     }
     return usize_max();

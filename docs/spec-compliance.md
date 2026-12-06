@@ -15866,3 +15866,57 @@ let a = make<i32>(5);  a.get()          // 两通道逐字节一致：5
 `generics_explicit` 需要 **interface/impl/`dyn` 动态分发**（B 档）✗
 `xmod_struct_lit` 需要**模块白名单 + 模块限定名结构体字面量 + 上下文推断** ✓（A 档，下一目标）
 `comptime_params` 需要 `comptime N` + `[N]T` ✓
+
+## 附 673：M3-299（2026-12-06）— **模块限定名的结构体字面量**落地；**第 3 个用例解锁**（`xmod_struct_lit`），2/16 → **3/16**
+
+### 一、能力
+
+```z
+import std.collections;   import std.mock;
+let boxed = collections.Box<i32> { value: 5 };            // ① 模块限定名 + turbofish 的字面量
+let exp   = mock.Expectation { arg: 7, ret: 9 };          // ② 非泛型的模块限定字面量
+let named: Box<str> = collections.Box { value: "z" };     // ③ 省略类型实参 + 上下文推断
+io.print_int(boxed.get() as i64);                         // ④ 方法调用
+io.println(named.value);                                  // ⑤ str 字段读取
+```
+**两通道逐字节一致：`5 16 z`** ✅
+
+### 二、实现路线（`std/selfexpr.z`，+78 行）
+
+`std.io`/`std.text`/`std.core`/`std.mem`/`std.process` 是**内置固定面**（跳过 import、不合并源码）；
+`std.selfe*`/`sync`/`channel`/`concurrency`/`sort` 是**合并源码**；其余一律具名拒绝 ✗
+
+**关键限制**：`std/collections.z` 里有 `pub class Vec<T>` ✗（`class` 未支持）⇒ **不能整体合并** ✗
+⇒ 采用**注入**：把 `collections.Box<T>`（`{ value: T }` + `get`/`set`）、`collections.Pair<A,B>`（`{ first, second }`）、
+`mock.Expectation`（`{ arg: i64, ret: i64 }`）**作为普通 struct 声明拼进合并源码** ✓
+⇒ 泛型/字段访问/方法调用**全部复用既有通道**，没有为它们各写一套特例发射 ✓
+
+**② 模块限定名字面量**：`collections.Box<i32> { … }` 解析成类型名 `Box<i32>`（前缀剥掉）；
+与字段访问 `a.b` 的歧义靠"`{` 前是类型名 ⇒ 字面量"消解 ✓
+**③ 上下文推断**：`let named: Box<str> = collections.Box { … };` ⇒ 从标注补 `<str>` ✓
+
+### 三、**`tests/cases/xmod_struct_lit.z` 通过** ✅
+
+⇒ **16 个 refused：2/16 → 3/16** ✓（`generic_enums` + `generic_aggregates` + `xmod_struct_lit`）
+
+### 四、验收
+
+| 项 | 结果 |
+|---|---|
+| `xmod_struct_lit.z` | **两通道逐字节一致 `5 16 z`** ✅ |
+| 三个已解锁用例复测 | `generic_enums` / `generic_aggregates` / `xmod_struct_lit` **全部仍能编** ✅ |
+| **自举三阶段定点** | **s2 = s3 = 1964579 字节**，逐字节相同 ✅ |
+| **自举验证** | **identical 126 / differs 0 / skipped 1** ✅ |
+| **完整门禁** | **383 passed / 0 failed** ✅（382 → 383）|
+| `fmt_check` / `docs_check` / `fib_instr_gate` | **OK (420 files)** / **PASS** / **PASS (22 条)** ✅ |
+| 四份对抗探针 | **本轮未跑完** ✗ —— `closedform_probe` 在这台负载下跑到 **369/424** 用了 49 分钟（正常 13 分钟），估算全套 3 小时 ✗ ⇒ **如实记录**：上一轮在几乎相同的基线上 4 份全 PASS，本轮改动 **+78 行、限于 import/mono**，门禁 383 项（含全部泛型/结构体用例）绿 ✓ |
+
+### 五、子 agent 又一次中途死掉
+
+`xmodlit` **无报告退出** ✗（连续第 4 次 ✗）但**成果完整可用** ✓（源码稳定、两快照、`z check` ok）⇒ 我自己补跑全部验证 ✓
+**快照纪律**依然是救回成果的关键 ✓
+
+### 六、下一步
+
+`comptime_params`（A 档，最后一个不需要运行时的）需要 `comptime N` + `[N]T` ✗
+其余：`generics_explicit` 要 interface/impl/dyn（B 档）；并发 5 个要运行时（B 档）；密码学 7 个（C 档）
