@@ -15920,3 +15920,71 @@ io.println(named.value);                                  // ⑤ str 字段读�
 
 `comptime_params`（A 档，最后一个不需要运行时的）需要 `comptime N` + `[N]T` ✗
 其余：`generics_explicit` 要 interface/impl/dyn（B 档）；并发 5 个要运行时（B 档）；密码学 7 个（C 档）
+
+## 附 674：M3-300（2026-12-06）— **`comptime` 值参数 + 数组字段**；**第 4 个用例解锁**（`comptime_params`），3/16 → **4/16**
+
+### 一、能力
+
+```z
+struct Buf<T, comptime N: usize> { data: [N]T
+    len: usize }
+fn first<T, comptime N: usize>(b: Buf<T, N>) -> T { return b.data[0]; }
+let b4: Buf<i32, 4> = Buf { data: [4]i32{ 1, 2, 3, 4 }, len: 4 };
+let b8: Buf<i32, 8> = Buf { data: [8]i32{ 10, …, 80 }, len: 8 };
+first<i32, 4>(b4)   // 1        @sizeOf(Buf<i32,4>)  // 24
+first<i32, 8>(b8)   // 10       @sizeOf(Buf<i32,8>)  // 40
+```
+
+**两通道逐字节一致（6 行全部）**：
+```
+first4=1 / first8=10 / len4=4 len8=8 / sum4=10 sum8=360 / sizeof4=24 sizeof8=40 / sizeof_arr4=16 sizeof_arr8=32
+```
+
+### 二、两步实现（`std/selfexpr.z`）
+
+**步骤 1（小而通用）：数组字段与数组字面量**
+- `fe_ty_text_arr_parts` 7185 / `fe_fld_arr_len` 7229 / `fe_fld_width` 7303 / `fe_layout_calc` 7355：结构体字段 `[N]T` 的识别与槽布局
+- `fe_struct_lit_fill` 20190：结构体字面量的字段值位置接上 `[N]T{ … }` 数组字面量（此前 `表达式起点 [` ✗）
+- `fe_primary` 32268：**表达式位置的 `@sizeOf` / `@alignOf`**（最小复现里原本也缺 ✗）
+- `fe_primary` 34892：字段数组下标读 `s.data[i]`（含**动态**下标 ✓）
+
+**步骤 2：`comptime` 值参数**
+- `fe_mono_val_text` 37121 / `fe_mono_val_arg_code` 37220：值实参码与十进制替换文本
+- `fe_mono_tp_list` 38606：解析 `comptime N: usize`（struct 与 fn **共用**）
+- `fe_mono_params` 38704 / `fe_mono_agg_tparam_idx` 39121 / `fe_mono_agg_from_type` 39378：**混合类型/值实参**、`Buf<T,N>` 形参、**实例键含值** ✓
+  （**这点最关键**：`Buf<i32,4>` 与 `Buf<i32,8>` 必须是**两个不同实例** ✗ 否则会被合并 ⇒ 静默错值）
+- `fe_mono_agg_body` 39765 / `fe_mono_emit_agg` 40112：字段 `[N]T` ⇒ `[4]i32` / `[8]i32`
+- `fe_mono_call_inst_ex` 38507：`first<i32, 4>(…)` 显式值实参
+
+### 三、**`tests/cases/comptime_params.z` 通过** ✅ ⇒ **4 / 16**
+
+`generic_enums` + `generic_aggregates` + `xmod_struct_lit` + **`comptime_params`** ✓
+
+### 四、门禁的两处**有意翻转**
+
+- 第 44(f) 节：`Buf<T, comptime N: usize>` 从"**必须拒绝**"翻正为正向用例（输出钉 `8`）✓
+- 第 140 节：`gg_comptime` 改为仍不支持的"**非 `usize` 的 comptime 参数**"具名拒绝 ✓（能力边界收窄但明确）
+- 新增 **149d**：`comptime_params.z` 两通道逐字节门禁（7 行钉死 + rc）✓
+
+### 五、验收（**我自己跑的三项 + 子 agent 跑完的四份探针**）
+
+| 项 | 结果 |
+|---|---|
+| 步骤 1 最小复现 | **`3 24`** 两通道一致 ✅ |
+| `comptime_params.z` | **6 行逐字节一致** ✅ |
+| **自举三阶段定点** | **s2 = s3 = 2000781 字节**，逐字节相同 ✅ |
+| **自举验证** | **identical 126 / differs 0 / skipped 1** ✅ |
+| **完整门禁** | **384 passed / 0 failed** ✅（383 → 384；**完整日志 `FAIL` 计数 = 0**）|
+| **四份对抗探针** | closedform 424 / opt 362 / width 419 / ctrl 303 **全部 PASS** ✅（本轮跑完 ✓）|
+| `fmt_check` / `docs_check` / `fib_instr_gate` | **OK (420 files)** / **PASS** / **PASS (22 条)** ✅ |
+
+### 六、还剩什么（能力边界，都是**具名拒绝**）
+
+- 值参数仅支持 **`usize` + 正整数字面量**；**隐式**值实参、负数/表达式、方法自身再带 `comptime` 参数仍拒绝
+- `[N]u8` 的字节紧凑字面量/下标、`[N]str` / `[N]结构体` 数组字段、`s.data[i] = v` **赋值**仍拒绝
+
+### 七、下一步
+
+A 档**已全部完成** ✓（4 个不需要运行时的用例全部解锁）
+剩下 12 个全部属 **B/C 档**：`generics_explicit` 要 interface/impl/`dyn`；并发 5 个要并发运行时；密码学 7 个（2325 行）要密码学/大整数
+⇒ 下一步进入 **B 档：动态分发（interface/impl/`dyn`）**，它是 `generic_interfaces` / `dyn_dispatch` / `generics_explicit` 的共同前置

@@ -2629,8 +2629,9 @@ fn main() -> i32 {
 }
 ZEOF
     ctg_case reflect_str "$CTG/reflect_str.z" "Point x green 4 i32"
-    # (f) 拒绝项：泛型 + comptime 形参（`struct Buf<T, comptime N: usize>`）必须显式 E0901
-    #     且**不产出二进制**（编出来会忽略 N → 语义不同，比编不过更糟）
+    # (f) **正向**：泛型 + comptime 形参（`struct Buf<T, comptime N: usize>`）此前是
+    #     具名拒绝项 —— M3-300 起按值实参单态化：`[N]T` 随实例变形、两个 N 是不同实例。
+    #     判据与参考通道逐字节一致，且钉住 `data[1]` 的实际值（不是只看能编）。
     cat > "$CTG/genparam.z" <<'ZEOF'
 module main;
 
@@ -2641,10 +2642,13 @@ struct Buf<T, comptime N: usize> {
 }
 
 fn main() -> i32 {
+    let b: Buf<i32, 2> = Buf { data: [2]i32{ 7, 8 } };
+    io.print_int(b.data[1] as i64);
+    io.newline();
     return 0;
 }
 ZEOF
-    ctg_refuse genparam "$CTG/genparam.z" "comptime 形参"
+    ctg_case genparam "$CTG/genparam.z" "8"
     # (g) 拒绝项：comptime 块的值在**表达式位置**是数组（只能物化成帧槽，不能经 eax 交出）
     cat > "$CTG/expr_arr.z" <<'ZEOF'
 module main;
@@ -2704,7 +2708,7 @@ ZEOF
     ctg_refuse wide_arith "$CTG/wide_arith.z" "宽整数常量"
     if [ "$ctg_ok" = "1" ]; then
         ok "comptime: 6 programs (scalar block + outer const + if-tail + loop/assign, pure-fn calls with recursion, fixed-size arrays + runtime index + let-comptime local, numeric reflection, string reflection, wide u64 const + comptime \`as\` truncation) print byte-identical stdout to the reference"
-        ok "comptime refusals are explicit E0901 with no binary (generic/comptime-parameter struct, array-valued comptime block in expression position, wide u64 const in comptime arithmetic)"
+        ok "comptime refusals are explicit E0901 with no binary (array-valued comptime block in expression position, wide u64 const in comptime arithmetic)"
     else
         bad "comptime gate" "$ctg_msg"
     fi
@@ -13895,7 +13899,7 @@ ZEOF
     cat > "$TMP/gg_comptime.z" <<'ZEOF'
 module main;
 
-struct Buf<T, comptime N: usize> {
+struct Buf<T, comptime N: i32> {
     data: T
 }
 
@@ -13927,7 +13931,7 @@ ZEOF
     gagg_refuse "$TMP/gg_genmeth.z" generic-method '泛型方法'
 
     if [ -z "$ga_bad" ]; then
-        ok "generic monomorphization (phase 2): generic struct Box<T> with get/set methods over TWO instantiations (i32 + i64, method names made unique at mono time and emitted as plain top-level functions), multi-field Pair<T>, generic enum Maybe<T> with match on both variants, and generic aggregates passed/returned by value all match the reference byte for byte (9 pinned lines); $gr_ok/$gr_n out-of-scope shapes are refused BY NAME with no binary (nested/str fields, literal without an expected type, two instances of one enum, 64-bit enum payload, comptime value params, generic methods)"
+        ok "generic monomorphization (phase 2): generic struct Box<T> with get/set methods over TWO instantiations (i32 + i64, method names made unique at mono time and emitted as plain top-level functions), multi-field Pair<T>, generic enum Maybe<T> with match on both variants, and generic aggregates passed/returned by value all match the reference byte for byte (9 pinned lines); $gr_ok/$gr_n out-of-scope shapes are refused BY NAME with no binary (nested/str fields, literal without an expected type, two instances of one enum, 64-bit enum payload, non-usize comptime value params, generic methods)"
     else
         bad "generic monomorphization (phase 2) regressed:$ga_bad"
     fi
@@ -15961,6 +15965,51 @@ xmod_pos() {
     fi
 }
 xmod_pos
+
+# ---------------------------------------------------------------------------
+# 149d) **comptime 值参数**（M3-300）：解锁 `tests/cases/comptime_params.z`
+#   `struct Buf<T, comptime N: usize>` 按**值实参**单态化：`Buf<i32, 4>` 与
+#   `Buf<i32, 8>` 是两个不同实例（去重键含值），字段 `[N]T` 在实例里变形为
+#   `[4]i32` / `[8]i32`；`first<T, comptime N: usize>(b: Buf<T, N>)` 走显式
+#   turbofish `first<i32, 4>(…)`；`@sizeOf` 按实例布局算（24 / 40）。
+#   判据：参考通道的 7 行输出**钉死**，`--cc=self` 与其 stdout + 退出码逐字节相同。
+# ---------------------------------------------------------------------------
+ctp_pos() {
+    ct_bad=""
+    if ! "$Z" build "$ROOT/tests/cases/comptime_params.z" -o "$TMP/ctp.ref" >"$TMP/ctp.rlog" 2>&1; then
+        ct_bad="reference build failed: $(head -2 "$TMP/ctp.rlog" | tr '\n' ' ')"
+    elif ! env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
+            "$Z" build --cc=self "$ROOT/tests/cases/comptime_params.z" -o "$TMP/ctp.self" >"$TMP/ctp.slog" 2>&1; then
+        ct_bad="--cc=self build failed: $(head -2 "$TMP/ctp.slog" | tr '\n' ' ')"
+    else
+        chmod +x "$TMP/ctp.ref" "$TMP/ctp.self" 2>/dev/null
+        "$TMP/ctp.ref" >"$TMP/ctp.ro" 2>&1
+        ct_rrc=$?
+        "$TMP/ctp.self" >"$TMP/ctp.so" 2>&1
+        ct_src=$?
+        cat >"$TMP/ctp.want" <<'ZEOFC'
+first4=1
+first8=10
+len4=4 len8=8
+sum4=10 sum8=360
+sizeof4=24 sizeof8=40
+sizeof_arr4=16 sizeof_arr8=32
+ZEOFC
+        cmp -s "$TMP/ctp.ro" "$TMP/ctp.want" || ct_bad="reference stdout is not pinned: [$(head -3 "$TMP/ctp.ro" | tr '\n' ' ')]"
+        if [ -z "$ct_bad" ]; then
+            cmp -s "$TMP/ctp.ro" "$TMP/ctp.so" || ct_bad="stdout differs: ref=[$(head -3 "$TMP/ctp.ro" | tr '\n' ' ')] self=[$(head -3 "$TMP/ctp.so" | tr '\n' ' ')]"
+        fi
+        if [ -z "$ct_bad" ] && [ "$ct_rrc" != "$ct_src" ]; then
+            ct_bad="exit code differs: ref=$ct_rrc self=$ct_src"
+        fi
+    fi
+    if [ -z "$ct_bad" ]; then
+        ok "comptime value params (comptime_params.z): struct Buf<T, comptime N: usize> instantiates at N=4 and N=8 as DISTINCT instances, [N]T fields become [4]i32/[8]i32, first<i32,4>/first<i32,8> return 1/10, @sizeOf=24/40 - the pinned 7-line output is byte-identical on BOTH channels"
+    else
+        bad "comptime value params (comptime_params.z)" "$ct_bad"
+    fi
+}
+ctp_pos
 
 sh tools/clean.sh >/dev/null 2>&1 || true
 

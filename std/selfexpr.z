@@ -7176,6 +7176,67 @@ fn fe_ty_text_is_str(src: str, from: usize, to: usize) -> bool {
     return e - p == 3 and fe_ident_is(src, p, 3, "str");
 }
 
+/// 一段**类型文本**如果是 `[N]T`（N = 十进制字面量），返回 N，并把元素类型片段
+/// （去掉两端空白）写进 `eo/el`；不是这种形态 → 0。
+///
+/// 这是"**结构体字段类型是定长数组**"（M3-300）的唯一判据，和 `fe_ty_text_is_str`
+/// 同一纪律：只读类型文本，绝不拿字段名/值当类型。`[N]u8` 也返回 N —— 字节紧凑
+/// 存储的宽度由 `fe_fld_width` 另外换算。
+fn fe_ty_text_arr_parts(src: str, from: usize, to: usize, eo: *mut usize, el: *mut usize) -> usize {
+    var p = from;
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    var e = to;
+    while (e > p and fe_is_space_byte(src[e - 1])) {
+        e -= 1;
+    }
+    if (p >= e or src[p] != 91) {
+        return 0;
+    }
+    var n: usize = 0;
+    var nd: usize = 0;
+    var q = fe_count_scan(src, p + 1, FE_MAX_SLOTS, &mut n, &mut nd);
+    if (nd == 0 or q >= e or src[q] != 93) {
+        return 0;
+    }
+    var ep = q + 1;
+    while (ep < e and fe_is_space_byte(src[ep])) {
+        ep += 1;
+    }
+    if (ep >= e) {
+        return 0;
+    }
+    * eo = ep;
+    * el = e - ep;
+    return n;
+}
+
+/// 元素类型片段是不是 `u8`（`[N]u8` 字段的字节紧凑存储）。
+fn fe_ty_text_is_u8(src: str, from: usize, to: usize) -> bool {
+    var p = from;
+    while (p < to and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    var e = to;
+    while (e > p and fe_is_space_byte(src[e - 1])) {
+        e -= 1;
+    }
+    return e - p == 2 and fe_ident_is(src, p, 2, "u8");
+}
+
+/// `si` 的第 `fi` 个字段的类型如果是定长数组，返回长度 N（否则 0）。
+fn fe_fld_arr_len(ctx: *mut usize, src: str, si: usize, fi: usize) -> usize {
+    if (si >= FE_MAX_STRUCTS or fi >= FE_MAX_FIELDS) {
+        return 0;
+    }
+    let to = *(ctx + FE_CTX_FLD_TO + si * FE_MAX_FIELDS + fi);
+    let tl = *(ctx + FE_CTX_FLD_TL + si * FE_MAX_FIELDS + fi);
+    var eo: usize = 0;
+    var el: usize = 0;
+    return fe_ty_text_arr_parts(src, to, to + tl, &mut eo, &mut el);
+}
+
 /// `si` 的第 `fi` 个字段是不是 `str`（= 占 **2 个连续帧槽**：ptr 槽、len 槽）。
 fn fe_fld_is_str(ctx: *mut usize, src: str, si: usize, fi: usize) -> bool {
     if (si >= FE_MAX_STRUCTS or fi >= FE_MAX_FIELDS) {
@@ -7236,11 +7297,34 @@ fn fe_fld_ty_struct(ctx: *mut usize, src: str, si: usize, fi: usize) -> usize {
 
 /// `si` 的第 `fi` 个字段占多少个**连续帧槽**：
 ///   * `str` = 2（ptr + len）；
+///   * 定长数组 `[N]T` = N × 元素槽数（`[N]u8` 字节紧凑 = ceil(N/8)）；
 ///   * 字段本身是结构体 = 内层结构体的 `ST_NF`（递归布局的结果）；
 ///   * 其余标量/枚举 = 1。
 fn fe_fld_width(ctx: *mut usize, src: str, si: usize, fi: usize) -> usize {
     if (fe_fld_is_str(ctx, src, si, fi)) {
         return 2;
+    }
+    let an = fe_fld_arr_len(ctx, src, si, fi);
+    if (an > 0) {
+        let to = *(ctx + FE_CTX_FLD_TO + si * FE_MAX_FIELDS + fi);
+        let tl = *(ctx + FE_CTX_FLD_TL + si * FE_MAX_FIELDS + fi);
+        var eo: usize = 0;
+        var el: usize = 0;
+        fe_ty_text_arr_parts(src, to, to + tl, &mut eo, &mut el);
+        if (fe_ty_text_is_u8(src, eo, eo + el)) {
+            return (an + 7) / 8; // 字节紧凑：8 个 u8 一格
+        }
+        if (fe_ty_text_is_str(src, eo, eo + el)) {
+            return an * 2; // 每个元素 ptr+len 两槽
+        }
+        let inner = fe_ty_text_struct(ctx, src, eo, eo + el);
+        if (inner != usize_max()) {
+            let w = *(ctx + FE_CTX_ST_NF + inner);
+            if (w > 0) {
+                return an * w;
+            }
+        }
+        return an; // 标量元素一槽
     }
     let inner = fe_fld_ty_struct(ctx, src, si, fi);
     if (inner != usize_max()) {
@@ -7294,11 +7378,32 @@ fn fe_layout_calc(ctx: *mut usize, src: str, si: usize, depth: usize, memo: *mut
         if (fe_fld_is_str(ctx, src, si, k)) {
             total += 2;
         } else {
-            let inner = fe_fld_ty_struct(ctx, src, si, k);
-            if (inner != usize_max()) {
-                total += fe_layout_calc(ctx, src, inner, depth + 1, memo, err);
+            let an = fe_fld_arr_len(ctx, src, si, k);
+            if (an > 0) {
+                let to = *(ctx + FE_CTX_FLD_TO + si * FE_MAX_FIELDS + k);
+                let tl = *(ctx + FE_CTX_FLD_TL + si * FE_MAX_FIELDS + k);
+                var eo: usize = 0;
+                var el: usize = 0;
+                fe_ty_text_arr_parts(src, to, to + tl, &mut eo, &mut el);
+                if (fe_ty_text_is_u8(src, eo, eo + el)) {
+                    total += (an + 7) / 8;
+                } else if (fe_ty_text_is_str(src, eo, eo + el)) {
+                    total += an * 2;
+                } else {
+                    let inner = fe_ty_text_struct(ctx, src, eo, eo + el);
+                    if (inner != usize_max()) {
+                        total += an * fe_layout_calc(ctx, src, inner, depth + 1, memo, err);
+                    } else {
+                        total += an;
+                    }
+                }
             } else {
-                total += 1;
+                let inner = fe_fld_ty_struct(ctx, src, si, k);
+                if (inner != usize_max()) {
+                    total += fe_layout_calc(ctx, src, inner, depth + 1, memo, err);
+                } else {
+                    total += 1;
+                }
             }
         }
         k += 1;
@@ -20082,6 +20187,116 @@ fn fe_struct_lit_fill(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: 
             }
             continue;
         }
+        // **字段类型是定长数组**（M3-300）：`data: [4]i32` 的字段值写成
+        // `[4]i32{ 1, 2, 3, 4 }`，直接物化到该字段自己的槽块。槽布局与 `let` 的数组
+        // 字面量完全一致（升序：元素 k 在 dsl0 + (N-1-k)）。
+        let farr0 = fe_fld_arr_len(ctx, src, si, fi0);
+        if (farr0 > 0) {
+            let fto0 = *(ctx + FE_CTX_FLD_TO + si * FE_MAX_FIELDS + fi0);
+            let ftl0 = *(ctx + FE_CTX_FLD_TL + si * FE_MAX_FIELDS + fi0);
+            var feo0: usize = 0;
+            var fel0: usize = 0;
+            fe_ty_text_arr_parts(src, fto0, fto0 + ftl0, &mut feo0, &mut fel0);
+            if (fe_ty_text_is_u8(src, feo0, feo0 + fel0)) {
+                fe_diag("selfexpr", "error[E0901]: 结构体字段 `", src, fo0, fl0,
+                    "` 的类型是 `[N]u8`（字节紧凑存储）：--cc=self 的数组字面量里 `[N]u8` 按 8 元素一槽压缩，而字段填充/下标读的字节寻址还没有接上；请把字段改成 `[N]i32`/`[N]i64`，或先用 `let buf: [N]u8 = …` 再逐字节拷进结构体");
+                * err = true;
+                return c;
+            }
+            if (fe_ty_text_is_str(src, feo0, feo0 + fel0) or fe_ty_text_struct(ctx, src, feo0,
+                feo0 + fel0) != usize_max()) {
+                fe_diag("selfexpr", "error[E0901]: 结构体字段 `", src, fo0, fl0,
+                    "` 是 `[N]str` / `[N]结构体` 数组：多槽元素数组的字段字面量还没有接上（会按错槽距填充）；请改用标量元素，或逐元素赋值");
+                * err = true;
+                return c;
+            }
+            var vq0 = *pos;
+            ce_skip_ws(src, &mut vq0);
+            if (vq0 >= @len(src) or src[vq0] != 91) {
+                fe_diag("selfexpr", "error[E0901]: 数组字段 `", src, fo0, fl0,
+                    "` 的值必须是**类型化数组字面量** `[N]T{ … }`（--cc=self 按字段声明类型定槽布局，不做隐式推断）");
+                * err = true;
+                return c;
+            }
+            var ln0: usize = 0;
+            var lnd0: usize = 0;
+            var q0 = fe_count_scan(src, vq0 + 1, FE_MAX_SLOTS, &mut ln0, &mut lnd0);
+            if (lnd0 == 0 or q0 >= @len(src) or src[q0] != 93) {
+                fe_diag("selfexpr", "error[E0901]: 数组字段 `", src, fo0, fl0,
+                    "` 的值：`[` 之后必须是十进制长度 `]元素类型{ … }`");
+                * err = true;
+                return c;
+            }
+            var eo0 = q0 + 1;
+            while (eo0 < @len(src) and fe_is_space_byte(src[eo0])) {
+                eo0 += 1;
+            }
+            let ea0 = sx_scan_ident(src, eo0);
+            if (ea0 == eo0) {
+                fe_diag("selfexpr", "error[E0901]: 数组字段 `", src, fo0, fl0, "` 的值：数组字面量缺少元素类型名");
+                * err = true;
+                return c;
+            }
+            if (ea0 - eo0 != fel0 or not str_eq_at(src, eo0, feo0, fel0)) {
+                fe_diag("selfexpr", "error[E0901]: 数组字段 `", src, fo0, fl0,
+                    "` 的值：数组字面量的元素类型与字段声明类型不一致（--cc=self 按字段声明类型定布局，绝不按字面量猜）");
+                * err = true;
+                return c;
+            }
+            var b0 = ea0;
+            while (b0 < @len(src) and fe_is_space_byte(src[b0])) {
+                b0 += 1;
+            }
+            if (b0 >= @len(src) or src[b0] != 123) {
+                fe_diag("selfexpr", "error[E0901]: 数组字段 `", src, fo0, fl0, "` 的值：数组字面量缺少 `{`");
+                * err = true;
+                return c;
+            }
+            if (ln0 != farr0) {
+                fe_diag("selfexpr", "error[E0901]: 数组字段 `", src, fo0, fl0,
+                    "` 的值：字面量长度与字段声明的 `[N]` 不一致");
+                * err = true;
+                return c;
+            }
+            * pos = b0 + 1;
+            var k0: usize = 0;
+            while (not *err) {
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 125) {
+                    *pos += 1;
+                    break;
+                }
+                if (k0 >= farr0) {
+                    fe_diag("selfexpr", "error[E0901]: 数组字段 `", src, fo0, fl0,
+                        "` 的值：元素个数多于字段声明的 `[N]`");
+                    * err = true;
+                    return c;
+                }
+                c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
+                    cs, cto, ctl, nc, ctx);
+                if (*err) {
+                    return c;
+                }
+                // 升序布局：元素 0 = 最低地址 = 槽号最大的一端
+                c = cg_store_slot(code, c, dsl0 + (farr0 - 1 - k0));
+                k0 += 1;
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 44) {
+                    *pos += 1;
+                }
+            }
+            if (k0 != farr0) {
+                fe_diag("selfexpr", "error[E0901]: 数组字段 `", src, fo0, fl0,
+                    "` 的值：元素个数少于字段声明的 `[N]`");
+                * err = true;
+                return c;
+            }
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) == 44) {
+                *pos += 1;
+            }
+            continue;
+        }
         if (fe_fld_is_str(ctx, src, si, fi0)) {
             // `str` 字段占两槽：字段值走 `fe_str_expr`（字面量 / str 变量 / str 字段 /
             // 返回 str 的调用），物化到两格后整对写进目标槽。
@@ -32050,6 +32265,57 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         * pos += 1;
         return fe_emit_print_f(code, pfc, ctx);
     }
+    // `@sizeOf(T)` / `@alignOf(T)` 在**表达式位置**（M3-300）：编译期常量 → 直接发
+    // `mov rax, imm64`。布局走 comptime 求值器同一套 `ct_layout`（结构体字段、
+    // 定长数组 `[N]T`、标量宽度都按同一张表算），因此 `@sizeOf(Buf)` 与
+    // `const SZ: usize = comptime { @sizeOf(Buf) };` 不可能给出两个答案。
+    if (ch == 64 and (kw_at(src, *pos, "@sizeOf") or kw_at(src, *pos, "@alignOf"))) {
+        let is_size2 = kw_at(src, *pos, "@sizeOf");
+        let kwo2 = *pos;
+        * pos += if (is_size2) {
+            7
+        } else {
+            8
+        };
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 40) {
+            fe_diag("selfexpr", "error[E0901]: `@", src, kwo2, 7,
+                "` 的实参表：需要写成 `@sizeOf(T)` / `@alignOf(T)`");
+            * err = true;
+            return c0;
+        }
+        * pos += 1;
+        var so2: usize = 0;
+        var sl2: usize = 0;
+        let sa2 = ct_type_arg(src, pos, &mut so2, &mut sl2);
+        if (sa2 == usize_max()) {
+            fe_diag("selfexpr", "error[E0901]: `@", src, kwo2, 7, "` 的类型实参没有闭合（期望 `@sizeOf(T)`）");
+            * err = true;
+            return c0;
+        }
+        * pos = sa2;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 41) {
+            *pos += 1;
+        } else {
+            fe_diag("selfexpr", "error[E0901]: `@", src, kwo2, 7, "` 的类型实参之后期望 `)`");
+            * err = true;
+            return c0;
+        }
+        let lay2 = ct_layout(ctx, src, so2, sl2, 0);
+        if (lay2 == usize_max()) {
+            fe_diag("selfexpr", "error[E0901]: `@", src, kwo2, 7,
+                "` 的类型布局说不清（未知类型 / `?T` / `!T` / 泛型未实例化）：--cc=self 的布局表只认标量、`str`、定长数组、结构体与单态化实例；参考实现同样拒绝不可布局的类型");
+            * err = true;
+            return c0;
+        }
+        let vv2: usize = if (is_size2) {
+            lay2 >> 32
+        } else {
+            lay2 & 4294967295
+        };
+        return cg_imm64(code, c0, vv2 as i64);
+    }
     if (ch == 64 and kw_at(src, *pos, "@len")) {
         *pos += 4;
         ce_skip_ws(src, pos);
@@ -34623,6 +34889,63 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 chain_off += fe_fld_slot(ctx, src, cur_si, cur_fi);
                 chain_done = true;
             }
+            // **字段本身是定长数组**（M3-300）：`s.data[i]` 按数组字段的槽块下标读。
+            // 块基址 = 结构体基槽 + 字段偏移；元素 i 在块的升序槽 `base + (N-1-i)*nf + f`。
+            let farrc = fe_fld_arr_len(ctx, src, cur_si, cur_fi);
+            if (farrc > 0) {
+                let fto2 = *(ctx + FE_CTX_FLD_TO + cur_si * FE_MAX_FIELDS + cur_fi);
+                let ftl2 = *(ctx + FE_CTX_FLD_TL + cur_si * FE_MAX_FIELDS + cur_fi);
+                var eo2: usize = 0;
+                var el2: usize = 0;
+                fe_ty_text_arr_parts(src, fto2, fto2 + ftl2, &mut eo2, &mut el2);
+                var aq: usize = cur_after;
+                while (aq < @len(src) and fe_is_space_byte(src[aq])) {
+                    aq += 1;
+                }
+                if (aq >= @len(src) or src[aq] != 91) {
+                    fe_diag("selfexpr", "error[E0901]: 数组字段 `", src, foff, flen2,
+                        "` 被当成整体值使用：--cc=self 的结构体字段是 `[N]T` 数组（N 个槽），表达式通道只交出一个机器字；请写下标 `字段[i]` 逐元素读");
+                    * err = true;
+                    return c0;
+                }
+                if (fe_ty_text_is_u8(src, eo2, eo2 + el2)) {
+                    fe_diag("selfexpr", "error[E0901]: `[N]u8` 数组字段的下标读 `", src, foff, flen2,
+                        "`：--cc=self 的 `[N]u8` 是字节紧凑存储（8 元素一槽），字段内的字节寻址还没有接上；请改用 `[N]i32`/`[N]i64` 字段");
+                    * err = true;
+                    return c0;
+                }
+                if (fe_ty_text_is_str(src, eo2, eo2 + el2) or fe_ty_text_struct(ctx, src, eo2,
+                    eo2 + el2) != usize_max()) {
+                    fe_diag("selfexpr", "error[E0901]: `[N]str` / `[N]结构体` 数组字段的下标读 `", src,
+                        foff, flen2, "`：元素占多个槽，本后端的数组下标通道只认单槽标量元素；请逐元素用 `let` 接住或改写字段布局");
+                    * err = true;
+                    return c0;
+                }
+                * pos = aq + 1;
+                var ca2 = fe_expr(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                    f_np, nf, cs, cto, ctl, nc, ctx);
+                if (*err) {
+                    return ca2;
+                }
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) != 93) {
+                    fe_diag("selfexpr", "error[E0901]: 数组字段下标 `", src, foff, flen2,
+                        "`：`]` 前必须是单个标量下标表达式");
+                    * err = true;
+                    return ca2;
+                }
+                * pos += 1;
+                ca2 = fe_arr_fix(code, ca2, slot + chain_off, farrc, 1, 0, true, src, *pos, err);
+                if (*err) {
+                    return ca2;
+                }
+                * (code + ca2) = 0x48; // mov rax,[rdx+rcx*8]
+                * (code + (ca2 + 1)) = 0x8b;
+                * (code + (ca2 + 2)) = 0x04;
+                * (code + (ca2 + 3)) = 0xca;
+                ca2 += 4;
+                return ca2;
+            }
             slot = slot + chain_off;
             * pos = cur_after;
         }
@@ -36643,6 +36966,13 @@ const FE_MONO_F64: usize = 3;
 const FE_MONO_BOOL: usize = 4;
 const FE_MONO_CHAR: usize = 5;
 const FE_MONO_STR: usize = 6;
+/// `usize`（M3-300）：8 字节无符号标量。`comptime N: usize` 的声明类型与
+/// `Buf<T, N>` 的 `len: usize` 字段都要它 —— 以前没有这个码，泛型 struct 里
+/// 写 `len: usize` 会被当成"阶段 3 的未知类型"具名拒绝。
+const FE_MONO_USIZE: usize = 7;
+/// **值实参码**（M3-300）：`FE_MONO_VAL_BASE + 值`。类型码都在 1024..FE_MONO_VAL_BASE
+/// 之间，所以"这是类型还是值"只看一个比较；实例名/替换文本对值码输出十进制字面量。
+const FE_MONO_VAL_BASE: usize = 4294967296;
 /// **聚合实例类型码**（M3-298）：`FE_MONO_AGG_CODE + k + 1`，`k` = 聚合实例下标。
 /// 1..=6 留给标量/str，聚合码从 1024 起，两者永不混淆。
 const FE_MONO_AGG_CODE: usize = 1024;
@@ -36738,7 +37068,21 @@ const FE_MO_LITN: usize = 7053; // 当前活跃的顶层字面量层数 [1]
 const FE_MO_LITBAS: usize = 7054; // 每层字面量体的花括号深度 [16]
 const FE_MO_LITPEND: usize = 7070; // 刚发过字面量名、等待下一个 `{` [1]
 const FE_MO_BRACE: usize = 7071; // 当前花括号深度 [1]
-const FE_MO_SLOTS: usize = 7072; // 表的总格数（7072 格 × 8 B）
+// **comptime 值参数（M3-300）**的附加定宽表。全部追加在原有 7072 格之后，
+// 既有偏移一格不动（自举产物逐字节稳定的前提）。
+const FE_MO_FL_AK: usize = 7072; // 字段是定长数组 `[N]T`（1 = 是） [96]
+const FE_MO_FL_LP: usize = 7168; // 数组长度是第几号 comptime 参数（下标+1；0 = 无） [96]
+const FE_MO_FL_ET: usize = 7264; // 数组元素是第几号类型参数（下标+1；0 = 标量） [96]
+const FE_MO_FL_EC: usize = 7360; // 数组元素标量类型码（0 = 元素是类型参数） [96]
+const FE_MO_GK: usize = 7456; // fn 泛型参数种类（0 = 类型 / 1 = comptime 值） [64*4=256]
+const FE_MO_AG_GK: usize = 7712; // 聚合泛型参数种类 [12*4=48]
+const FE_MO_VTXT: usize = 7760; // 值 → 十进制文本的临时区（24 字节） [16]
+const FE_MO_SLOTS: usize = 7776; // 表的总格数（7776 格 × 8 B）
+
+/// 泛型声明 `g` 的第 `i` 号参数是不是 `comptime` 值参数（gko 传 FE_MO_GK / FE_MO_AG_GK）。
+fn fe_mono_gk_is_val(t: *mut usize, gko: usize, g: usize, i: usize) -> bool {
+    return *(t + gko + g * FE_MONO_TPARS + i) != 0;
+}
 
 // ---------------------------------------------------------------------------
 // 类型码 ⇄ 类型名
@@ -36765,12 +37109,69 @@ fn fe_mono_ty_text(k: usize) -> str {
     if (k == FE_MONO_STR) {
         return "str";
     }
+    if (k == FE_MONO_USIZE) {
+        return "usize";
+    }
     return "";
+}
+
+/// 值实参码 → **十进制文本**（实例名后缀 / `[N]T` 里的 N 替换）。
+/// 写进 `t + FE_MO_VTXT` 的 24 字节临时区；调用方必须**立刻**用（`fe_pb_push` /
+/// `fe_mono_put_text` 都会拷贝），与 `fe_mono_ty_text` 的返回契约一致。
+fn fe_mono_val_text(t: *mut usize, v: usize) -> str {
+    let b: *mut u8 = (t + FE_MO_VTXT) as *mut u8;
+    if (v == 0) {
+        *(b + 0) = 48;
+        return obs_rt.zrt_str_make(b, 1);
+    }
+    var tmp = [24]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var n: usize = 0;
+    var x = v;
+    while (x > 0 and n < 24) {
+        tmp[n] = (48 + (x % 10)) as u8;
+        x = x / 10;
+        n += 1;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        *(b + i) = tmp[n - 1 - i];
+        i += 1;
+    }
+    return obs_rt.zrt_str_make(b, n);
 }
 
 /// 类型码 → 类型名，**含聚合实例码**（M3-298）：`FE_MONO_AGG_CODE + k + 1` 返回第 k 个
 /// 聚合实例的 mangled 名（`zmono_Box_i32` / `zmono_Box_Box_i32`）。
+/// **值实参码**（M3-300）→ 十进制字面量（`Buf<i32, 4>` 的实例名后缀 / `[N]T` 的 N）。
 fn fe_mono_ty_text_t(src: str, t: *mut usize, k: usize) -> str {
+    if (k >= FE_MONO_VAL_BASE) {
+        return fe_mono_val_text(t, k - FE_MONO_VAL_BASE);
+    }
     if (k < FE_MONO_AGG_CODE) {
         return fe_mono_ty_text(k);
     }
@@ -36806,6 +37207,53 @@ fn fe_mono_ty_code(src: str, o: usize, l: usize) -> usize {
     }
     if (fe_ident_is(src, o, l, "str")) {
         return FE_MONO_STR;
+    }
+    if (fe_ident_is(src, o, l, "usize")) {
+        return FE_MONO_USIZE;
+    }
+    return 0;
+}
+
+/// 类型实参片段是不是一个**正整数十进制字面量**（`comptime N: usize` 的实参）？
+/// 是 → 值实参码（`FE_MONO_VAL_BASE + 值`）；不是字面量时再看是不是当前环境里的
+/// comptime 值参数名（`first<T, N>` 里把 N 传到 `Buf<T, N>`）。其它 → 0。
+fn fe_mono_val_arg_code(src: str, t: *mut usize, o0: usize, e0: usize) -> usize {
+    var o = o0;
+    var e = e0;
+    while (o < e and fe_is_space_byte(src[o])) {
+        o += 1;
+    }
+    while (e > o and fe_is_space_byte(src[e - 1])) {
+        e -= 1;
+    }
+    if (e <= o) {
+        return 0;
+    }
+    if (src[o] >= 48 and src[o] <= 57) {
+        var p = o;
+        var v: u64 = 0;
+        if (not fe_int_lit(src, &mut p, &mut v)) {
+            return 0;
+        }
+        while (p < e and fe_is_space_byte(src[p])) {
+            p += 1;
+        }
+        if (p != e or v >= 4294967296) {
+            return 0;
+        }
+        return FE_MONO_VAL_BASE + (v as usize);
+    }
+    if (sc_tk_start(src, o)) {
+        let a = sx_scan_ident(src, o);
+        if (a == e) {
+            let ti = fe_mono_env_tparam_idx(src, t, o, e - o);
+            if (ti != 0) {
+                let c = *(t + FE_MO_ENV_SUB + ti - 1);
+                if (c >= FE_MONO_VAL_BASE) {
+                    return c;
+                }
+            }
+        }
     }
     return 0;
 }
@@ -37573,6 +38021,9 @@ fn fe_mono_name_code(src: str, t: *mut usize, at: usize, o: usize, l: usize, dep
                 let ti = fe_mono_env_tparam_idx(src, t, to0, to1 - to0);
                 if (ti != 0) {
                     c = *(t + FE_MO_ENV_SUB + ti - 1);
+                    if (c >= FE_MONO_VAL_BASE) {
+                        c = 0; // 值参数不是类型
+                    }
                 } else {
                     c = fe_mono_ty_code(src, to0, to1 - to0);
                 }
@@ -37774,7 +38225,7 @@ fn fe_mono_constraint_ok(src: str, t: *mut usize, g: usize, ci: usize, code: usi
         return true;
     }
     let co = *(t + FE_MO_GC_O + g * FE_MONO_TPARS + ci);
-    let numeric = code == FE_MONO_I32 or code == FE_MONO_I64 or code == FE_MONO_F64;
+    let numeric = code == FE_MONO_I32 or code == FE_MONO_I64 or code == FE_MONO_F64 or code == FE_MONO_USIZE;
     if (fe_ident_is(src, co, cl, "Ordered")) {
         // 参考实现：`Ordered` 接受数值 / `char` / `bool` / `str`（`str` 按字典序可比）。
         return numeric or code == FE_MONO_CHAR or code == FE_MONO_BOOL or code == FE_MONO_STR;
@@ -37950,6 +38401,17 @@ fn fe_mono_call_inst(src: str, t: *mut usize, at: usize, g: usize, open: usize, 
         fe_mono_fail(src, t, gno, gnl, "：泛型声明的类型参数个数与单态化表不一致（内部错误）");
         return usize_max();
     }
+    // **comptime 值参数不可推断**（RFC-0015）：必须写显式实参 `name<类型, 值>(…)`。
+    // 静默按 0 填进去就是"实例化了另一个 N"—— 那比编不过糟得多。
+    var gvi: usize = 0;
+    while (gvi < tn) {
+        if (fe_mono_gk_is_val(t, FE_MO_GK, g, gvi)) {
+            fe_mono_fail(src, t, gno, gnl,
+                "：带 `comptime` 值参数的泛型函数必须写出**显式实参**（`first<i32, 4>(b)`）—— 值实参不可推断（RFC-0015；参考实现报 E0500）");
+            return usize_max();
+        }
+        gvi += 1;
+    }
     var q = open + 1;
     var k: usize = 0;
     while (true) {
@@ -38063,10 +38525,19 @@ fn fe_mono_call_inst_ex(src: str, t: *mut usize, at: usize, g: usize, lt: usize,
             fe_mono_fail(src, t, lt, 1, "：显式类型实参是空的（`name<>`）");
             return usize_max();
         }
-        let c = fe_mono_targ_code(src, t, to0, t1);
+        let c = if (fe_mono_gk_is_val(t, FE_MO_GK, g, cnt)) {
+            fe_mono_val_arg_code(src, t, to0, t1)
+        } else {
+            fe_mono_targ_code(src, t, to0, t1)
+        };
         if (c == 0) {
-            fe_mono_fail(src, t, to0, t1 - to0,
-                "：显式类型实参（turbofish）只支持标量 `i32`/`i64`/`f64`/`bool`/`char`、`str`，或本函数的类型参数；聚合实例实参（`make<Box<i32>>(…)`）属于阶段 3");
+            if (fe_mono_gk_is_val(t, FE_MO_GK, g, cnt)) {
+                fe_mono_fail(src, t, to0, t1 - to0,
+                    "：`comptime` 值实参必须是**正整数字面量**（`Buf<i32, 4>` / `first<i32, 4>(…)`），或本函数环境里的 comptime 值参数名；负数/表达式/类型名都不接受（RFC-0015）");
+            } else {
+                fe_mono_fail(src, t, to0, t1 - to0,
+                    "：显式类型实参（turbofish）只支持标量 `i32`/`i64`/`f64`/`bool`/`char`/`usize`、`str`，或本函数的类型参数；聚合实例实参（`make<Box<i32>>(…)`）属于阶段 3");
+            }
             return usize_max();
         }
         codes[cnt] = c;
@@ -38133,7 +38604,7 @@ fn fe_mono_looks_generic(src: str) -> bool {
 /// `[gco, …)` / `[gcl, …)`（`allow_con = false` 时调用方传 0，约束一律具名拒绝）。
 /// 返回 `>` 之后的位置（失败 → 具名拒绝 + usize_max()）。
 fn fe_mono_tp_list(src: str, t: *mut usize, gto: usize, gtl: usize, gtn: usize, gco: usize, gcl:
-    usize, allow_con: bool, open: usize) -> usize {
+    usize, gko: usize, allow_con: bool, open: usize) -> usize {
     let n = @len(src);
     var p = fe_mono_skip(src, open + 1);
     var cnt: usize = 0;
@@ -38146,44 +38617,73 @@ fn fe_mono_tp_list(src: str, t: *mut usize, gto: usize, gtl: usize, gtn: usize, 
         if (p >= n or not sc_tk_start(src, p)) {
             if (cnt == 0) {
                 fe_mono_fail(src, t, open, 1,
-                    "：类型参数表为空或形态不认识（支持 `fn name<T>` / `struct N<A, B>` 这种**类型**参数列表）");
+                    "：类型参数表为空或形态不认识（支持 `fn name<T>` / `struct N<A, B>` 这种**类型**参数列表，以及 `comptime N: usize` 值参数）");
             } else {
-                fe_mono_fail(src, t, p, 1, "：类型参数表的形态（期望 `名字` 或 `名字: 约束`，用 `,` 分隔）");
+                fe_mono_fail(src, t, p, 1,
+                    "：类型参数表的形态（期望 `名字` / `名字: 约束` / `comptime 名字: usize`，用 `,` 分隔）");
             }
             return usize_max();
         }
         let to = p;
         let ta = sx_scan_ident(src, p);
         if (fe_ident_is(src, to, ta - to, "comptime")) {
-            fe_mono_fail(src, t, to, ta - to,
-                "：comptime 形参（**值参数** `comptime N: usize`）不属于本次实现的范围 —— 本后端只做**类型**参数（`<A, B>`）；值参数要在实例名里带上常量、并让 `[N]T` 字段随实例变形，那是下一阶段的事");
-            return usize_max();
+            // **`comptime N: usize` 值参数**（M3-300）：只接受 usize 一种类型。
+            // 值参数与类型参数共用一个位置编号（实例键按位置混排）。
+            var np = fe_mono_skip(src, ta);
+            if (np >= n or not sc_tk_start(src, np)) {
+                fe_mono_fail(src, t, ta, 0, "：`comptime` 之后缺少值参数名（期望 `comptime N: usize`）");
+                return usize_max();
+            }
+            let no2 = np;
+            let na2 = sx_scan_ident(src, np);
+            np = fe_mono_skip(src, na2);
+            if (np >= n or src[np] != 58) {
+                fe_mono_fail(src, t, no2, na2 - no2,
+                    "：`comptime` 值参数缺少类型标注（必须是 `comptime N: usize`）");
+                return usize_max();
+            }
+            np = fe_mono_skip(src, np + 1);
+            let tyo2 = np;
+            let tya2 = sx_scan_ident(src, np);
+            if (tya2 == tyo2 or not fe_ident_is(src, tyo2, tya2 - tyo2, "usize")) {
+                fe_mono_fail(src, t, tyo2, tya2 - tyo2,
+                    "：`comptime` 值参数的类型只能是 `usize`（RFC-0015；其它类型属于阶段 3）");
+                return usize_max();
+            }
+            np = fe_mono_skip(src, tya2);
+            * (t + gko + cnt) = 1;
+            * (t + gto + cnt) = no2;
+            * (t + gtl + cnt) = na2 - no2;
+            p = np;
+        } else {
+            p = fe_mono_skip(src, ta);
+            if (p < n and src[p] == 58) {
+                // **类型参数约束**（`T: Ordered`）：编译期门禁，不产生代码
+                p = fe_mono_skip(src, p + 1);
+                if (p >= n or not sc_tk_start(src, p)) {
+                    fe_mono_fail(src, t, to, ta - to, "：类型参数约束的名字缺失（期望 `T: Ordered` 这种形态）");
+                    return usize_max();
+                }
+                let co = p;
+                let ca = sx_scan_ident(src, p);
+                p = fe_mono_skip(src, ca);
+                if (p < n and src[p] == 43) {
+                    fe_mono_fail(src, t, co, ca - co,
+                        "：**多个约束**（`T: A + B`）属于泛型阶段 3 之后；现在只做单个约束名");
+                    return usize_max();
+                }
+                if (not allow_con) {
+                    fe_mono_fail(src, t, to, ta - to,
+                        "：泛型**聚合**的类型参数上的约束（`T: Ordered`）属于泛型阶段 3 —— 本后端的聚合没有约束门禁（字段类型只按类型实参替换）");
+                    return usize_max();
+                }
+                * (t + gco + cnt) = co;
+                * (t + gcl + cnt) = ca - co;
+            }
+            * (t + gko + cnt) = 0;
+            * (t + gto + cnt) = to;
+            * (t + gtl + cnt) = ta - to;
         }
-        p = fe_mono_skip(src, ta);
-        if (p < n and src[p] == 58) {
-            // **类型参数约束**（`T: Ordered`）：编译期门禁，不产生代码
-            p = fe_mono_skip(src, p + 1);
-            if (p >= n or not sc_tk_start(src, p)) {
-                fe_mono_fail(src, t, to, ta - to, "：类型参数约束的名字缺失（期望 `T: Ordered` 这种形态）");
-                return usize_max();
-            }
-            let co = p;
-            let ca = sx_scan_ident(src, p);
-            p = fe_mono_skip(src, ca);
-            if (p < n and src[p] == 43) {
-                fe_mono_fail(src, t, co, ca - co, "：**多个约束**（`T: A + B`）属于泛型阶段 3 之后；现在只做单个约束名");
-                return usize_max();
-            }
-            if (not allow_con) {
-                fe_mono_fail(src, t, to, ta - to,
-                    "：泛型**聚合**的类型参数上的约束（`T: Ordered`）属于泛型阶段 3 —— 本后端的聚合没有约束门禁（字段类型只按类型实参替换）");
-                return usize_max();
-            }
-            * (t + gco + cnt) = co;
-            * (t + gcl + cnt) = ca - co;
-        }
-        * (t + gto + cnt) = to;
-        * (t + gtl + cnt) = ta - to;
         cnt += 1;
         if (p < n and src[p] == 44) {
             p = fe_mono_skip(src, p + 1);
@@ -38240,6 +38740,11 @@ fn fe_mono_params(src: str, t: *mut usize, g: usize, open: usize) -> usize {
         var kind: usize = 0;
         if (to1 > to0) {
             ti = fe_mono_tparam_idx(src, t, g, to0, to1 - to0);
+            if (ti != 0 and fe_mono_gk_is_val(t, FE_MO_GK, g, ti - 1)) {
+                fe_mono_fail(src, t, to0, to1 - to0,
+                    "：`comptime N: usize` 是**值**参数，不能当类型用（`x: N` 不是类型标注；参考实现报 E0202）");
+                return usize_max();
+            }
             if (ti != 0) {
                 kind = 0; // 直接是类型参数（非 0 的 ti 就是标记）
             } else if (src[to0] == 91) {
@@ -38272,9 +38777,17 @@ fn fe_mono_params(src: str, t: *mut usize, g: usize, open: usize) -> usize {
                 code = fe_mono_ty_code(src, to0, to1 - to0);
             }
         }
-        if (ti == 0 and code == 0) {
+        // **聚合类型应用形参**（M3-300）：`b: Buf<T, N>` 这种整段是 `Ident<…>` 的形参。
+        // 这里只认形态（聚合可能后面才声明）；发射实例头时由 `fe_mono_emit` 的
+        // "泛型聚合类型应用 → 实例名"分支按类型/值实参替换。kind = 3 表示"不从实参推断"。
+        if (ti == 0 and code == 0 and kind == 0 and to1 > to0) {
+            if (fe_mono_ret_typeapp(src, to0, to1 - to0) or src[to0] == 91) {
+                kind = 3;
+            }
+        }
+        if (ti == 0 and code == 0 and kind != 3) {
             fe_mono_fail(src, t, to0, to1 - to0,
-                "：泛型形参类型 —— 支持类型参数（`<A, B>` 里任意一个）、标量 `i32`/`i64`/`f64`/`bool`/`char`、以及**切片** `[]T` / `[]标量`；`&T` 引用、`?T`、`!T`、`Box<T>`（聚合体）形参仍未支持");
+                "：泛型形参类型 —— 支持类型参数（`<A, B>` 里任意一个）、标量 `i32`/`i64`/`f64`/`bool`/`char`/`usize`、**切片** `[]T` / `[]标量`、定长数组 `[N]T`，以及**泛型聚合实例**（`b: Buf<T, N>`）；`&T` 引用、`?T`、`!T`、非泛型聚合形参仍未支持");
             return usize_max();
         }
         if (k >= FE_MONO_PARS) {
@@ -38425,7 +38938,7 @@ fn fe_mono_scan_gens(src: str, t: *mut usize) -> void {
                     * (t + FE_MO_GN_L + g) = fa - fo;
                     var p = fe_mono_tp_list(src, t, FE_MO_GT_O + g * FE_MONO_TPARS, FE_MO_GT_L +
                         g * FE_MONO_TPARS, FE_MO_GT_N + g, FE_MO_GC_O + g * FE_MONO_TPARS,
-                        FE_MO_GC_L + g * FE_MONO_TPARS, true, r);
+                        FE_MO_GC_L + g * FE_MONO_TPARS, FE_MO_GK + g * FE_MONO_TPARS, true, r);
                     if (p == usize_max()) {
                         return;
                     }
@@ -38467,6 +38980,11 @@ fn fe_mono_scan_gens(src: str, t: *mut usize) -> void {
                             return;
                         }
                         let rti = fe_mono_tparam_idx(src, t, g, core_o, toe - core_o);
+                        if (rti != 0 and fe_mono_gk_is_val(t, FE_MO_GK, g, rti - 1)) {
+                            fe_mono_fail(src, t, core_o, toe - core_o,
+                                "：返回类型是 `comptime` **值**参数（`-> N`）—— 值参数不是类型（参考实现报 E0202）");
+                            return;
+                        }
                         if (rti != 0) {
                             if (core_o == to0) {
                                 *(t + FE_MO_GR_T + g) = rti;
@@ -38595,6 +39113,22 @@ fn fe_mono_ftype_end(src: str, p0: usize) -> usize {
         e -= 1;
     }
     return e;
+}
+
+/// 泛型**聚合** `g` 的第几号参数叫 `[o,o+l)`？返回下标+1（0 = 不是）。
+/// 注意：聚合的参数表是 `FE_MO_AG_GT_*`，与泛型函数的 `FE_MO_GT_*` 是两套表 ——
+/// `fe_mono_tparam_idx` 只认后者，混用会把 `[N]T` 的 N 判成"不是值参数"。
+fn fe_mono_agg_tparam_idx(src: str, t: *mut usize, g: usize, o: usize, l: usize) -> usize {
+    let tn = *(t + FE_MO_AG_GT_N + g);
+    var i: usize = 0;
+    while (i < tn) {
+        if (*(t + FE_MO_AG_GT_L + g * FE_MONO_TPARS + i) == l and str_eq_at(src, o, *(t +
+            FE_MO_AG_GT_O + g * FE_MONO_TPARS + i), l)) {
+            return i + 1;
+        }
+        i += 1;
+    }
+    return 0;
 }
 
 /// 泛型聚合法名 → 下标（不是 → usize_max()）。
@@ -38761,7 +39295,12 @@ fn fe_mono_targ_code_x(src: str, t: *mut usize, o: usize, e: usize, depth: usize
     }
     let ti = fe_mono_env_tparam_idx(src, t, o, e - o);
     if (ti != 0) {
-        return *(t + FE_MO_ENV_SUB + ti - 1);
+        let c = *(t + FE_MO_ENV_SUB + ti - 1);
+        // 值参数名不能当**类型**实参（`Box<N>` 是类型错误）—— 返回 0 交给调用点具名拒绝。
+        if (c >= FE_MONO_VAL_BASE) {
+            return 0;
+        }
+        return c;
     }
     return fe_mono_ty_code(src, o, e - o);
 }
@@ -38888,10 +39427,19 @@ fn fe_mono_agg_from_type(src: str, t: *mut usize, o0: usize, l0: usize, depth: u
             fe_mono_fail(src, t, o, e - o, "：泛型聚合的类型实参是空的（`Box<>`）");
             return usize_max();
         }
-        let c = fe_mono_targ_code_x(src, t, to0, t1, depth, true);
+        let c = if (cnt < tn and fe_mono_gk_is_val(t, FE_MO_AG_GK, g, cnt)) {
+            fe_mono_val_arg_code(src, t, to0, t1)
+        } else {
+            fe_mono_targ_code_x(src, t, to0, t1, depth, true)
+        };
         if (c == 0) {
-            fe_mono_fail(src, t, to0, t1 - to0,
-                "：泛型聚合的类型实参必须是标量 `i32`/`i64`/`f64`/`bool`/`char`、`str`、当前实例的类型参数，或**嵌套泛型聚合实例**（`Box<Box<i32>>`）—— 切片 / 数组实参属于阶段 3");
+            if (cnt < tn and fe_mono_gk_is_val(t, FE_MO_AG_GK, g, cnt)) {
+                fe_mono_fail(src, t, to0, t1 - to0,
+                    "：`comptime` 值实参必须是正整数十进制字面量（`Buf<i32, 4>`），或当前函数环境里的 comptime 值参数名（`Buf<T, N>`）；负数 / 表达式 / 类型名都不接受（RFC-0015）");
+            } else {
+                fe_mono_fail(src, t, to0, t1 - to0,
+                    "：泛型聚合的类型实参必须是标量 `i32`/`i64`/`f64`/`bool`/`char`/`usize`、`str`、当前实例的类型参数，或**嵌套泛型聚合实例**（`Box<Box<i32>>`）—— 切片 / 数组实参属于阶段 3");
+            }
             return usize_max();
         }
         codes[cnt] = c;
@@ -39057,6 +39605,11 @@ fn fe_mono_ftype(src: str, t: *mut usize, g: usize, o: usize, e: usize) -> usize
     while (i < tn) {
         if (*(t + FE_MO_AG_GT_L + g * FE_MONO_TPARS + i) == e - o and str_eq_at(src, o, *(t +
             FE_MO_AG_GT_O + g * FE_MONO_TPARS + i), e - o)) {
+            // `comptime N: usize` 是**值**参数：把它写在类型位置是类型错误，
+            // 不能按类型参数替换成十进制字面量（那会发出非法的 `x: 4`）。
+            if (fe_mono_gk_is_val(t, FE_MO_AG_GK, g, i)) {
+                return 0;
+            }
             return i + 1; // 第 i 号类型参数
         }
         i += 1;
@@ -39209,6 +39762,55 @@ fn fe_mono_agg_body(src: str, t: *mut usize, g: usize) -> void {
             }
             let to0 = fe_mono_skip(src, q2 + 1);
             let to1 = fe_mono_ftype_end(src, to0);
+            // **定长数组字段 `[N]T`**（M3-300）：N 必须是本聚合的 `comptime N: usize`
+            // 值参数，元素必须是本聚合的类型参数或标量。实例化时 N 换成具体值、
+            // T 换成类型实参，发出 `[4]i32`（槽布局交给下游的普通 struct 扫描）。
+            if (to1 > to0 and src[to0] == 91) {
+                var qa = fe_mono_skip(src, to0 + 1);
+                let lno = qa;
+                let lna = sx_scan_ident(src, qa);
+                qa = fe_mono_skip(src, lna);
+                if (lna == lno or qa >= to1 or src[qa] != 93) {
+                    fe_mono_fail(src, t, to0, to1 - to0,
+                        "：泛型 struct 的定长数组字段必须写成 `[N]T`（N = 本聚合的 `comptime N: usize` 参数名）");
+                    return;
+                }
+                let eo = fe_mono_skip(src, qa + 1);
+                let ea = sx_scan_ident(src, eo);
+                if (ea != to1) {
+                    fe_mono_fail(src, t, eo, to1 - eo,
+                        "：定长数组字段的元素类型必须是单个标识符（本聚合的类型参数或标量 `i32`/`i64`/`f64`/`bool`/`char`/`usize`）；切片 / `str` / 嵌套聚合数组属于阶段 3");
+                    return;
+                }
+                let lpi = fe_mono_agg_tparam_idx(src, t, g, lno, lna - lno);
+                if (lpi == 0 or not fe_mono_gk_is_val(t, FE_MO_AG_GK, g, lpi - 1)) {
+                    fe_mono_fail(src, t, lno, lna - lno,
+                        "：`[N]T` 里的 N 不是本聚合声明的 `comptime N: usize` 值参数（RFC-0015：数组长度只能由 comptime 值参数或字面量给出）");
+                    return;
+                }
+                let eti = fe_mono_agg_tparam_idx(src, t, g, eo, ea - eo);
+                var ec: usize = 0;
+                if (eti == 0) {
+                    ec = fe_mono_ty_code(src, eo, ea - eo);
+                    if (ec == 0 or ec == FE_MONO_STR) {
+                        fe_mono_fail(src, t, eo, ea - eo,
+                            "：定长数组字段的元素类型只支持标量 `i32`/`i64`/`f64`/`bool`/`char`/`usize` 或本聚合的类型参数；`str` / 聚合元素属于阶段 3");
+                        return;
+                    }
+                }
+                * (t + FE_MO_FL_O + g * FE_MONO_AFLDS + nf) = no;
+                * (t + FE_MO_FL_L + g * FE_MONO_AFLDS + nf) = nl;
+                * (t + FE_MO_FL_C + g * FE_MONO_AFLDS + nf) = 0;
+                * (t + FE_MO_FL_T + g * FE_MONO_AFLDS + nf) = 0;
+                * (t + FE_MO_FL_AK + g * FE_MONO_AFLDS + nf) = 1;
+                * (t + FE_MO_FL_LP + g * FE_MONO_AFLDS + nf) = lpi;
+                * (t + FE_MO_FL_ET + g * FE_MONO_AFLDS + nf) = eti;
+                * (t + FE_MO_FL_EC + g * FE_MONO_AFLDS + nf) = ec;
+                nf += 1;
+                * (t + FE_MO_AG_NF + g) = nf;
+                p = to1;
+                continue;
+            }
             let ty = fe_mono_ftype(src, t, g, to0, to1);
             if (ty == FE_MONO_STR + 10) {
                 // 本轮只支持"**类型参数**实例化为 str"（`Box<str>` 的 `value: T`）这条路；
@@ -39370,7 +39972,7 @@ fn fe_mono_agg_decl(src: str, t: *mut usize, kind: usize, kw_o: usize, kw_l: usi
     }
     // 类型参数表（`<A, B>`）：与泛型函数共用同一个解析器；聚合这边**不收约束**
     let after_tp = fe_mono_tp_list(src, t, FE_MO_AG_GT_O + g * FE_MONO_TPARS, FE_MO_AG_GT_L + g
-        * FE_MONO_TPARS, FE_MO_AG_GT_N + g, 0, 0, false, lt);
+        * FE_MONO_TPARS, FE_MO_AG_GT_N + g, 0, 0, FE_MO_AG_GK + g * FE_MONO_TPARS, false, lt);
     if (after_tp == usize_max()) {
         return usize_max();
     }
@@ -39507,6 +40109,39 @@ fn fe_mono_emit_agg(src: str, t: *mut usize, k: usize) -> void {
         }
         let fT = *(t + FE_MO_FL_T + g * FE_MONO_AFLDS + i);
         let fc = *(t + FE_MO_FL_C + g * FE_MONO_AFLDS + i);
+        // **定长数组字段 `[N]T`**（M3-300）：N 取本实例的 comptime 值实参，
+        // 元素取本实例的类型实参（或声明的标量码），发出 `[4]i32`。
+        if (*(t + FE_MO_FL_AK + g * FE_MONO_AFLDS + i) != 0) {
+            if (*(t + FE_MO_AG_KIND + g) != 0) {
+                fe_mono_fail(src, t, fo, fl, "：泛型 enum 的 `[N]T` 载荷数组属于阶段 3");
+                return;
+            }
+            if (not fe_mono_put_text(src, t, ": [")) {
+                return;
+            }
+            let lp = *(t + FE_MO_FL_LP + g * FE_MONO_AFLDS + i);
+            let lcode = *(t + FE_MO_AI_C + k * FE_MONO_TPARS + lp - 1);
+            if (not fe_mono_put_text(src, t, fe_mono_ty_text_t(src, t, lcode))) {
+                return;
+            }
+            if (not fe_mono_put_text(src, t, "]")) {
+                return;
+            }
+            let et = *(t + FE_MO_FL_ET + g * FE_MONO_AFLDS + i);
+            if (et != 0) {
+                let ecode = *(t + FE_MO_AI_C + k * FE_MONO_TPARS + et - 1);
+                if (not fe_mono_put_text(src, t, fe_mono_ty_text_t(src, t, ecode))) {
+                    return;
+                }
+            } else {
+                if (not fe_mono_put_text(src, t, fe_mono_ty_text_t(src, t, *(t + FE_MO_FL_EC + g
+                    * FE_MONO_AFLDS + i)))) {
+                    return;
+                }
+            }
+            i += 1;
+            continue;
+        }
         // 这一位字段/载荷在本实例里的实际类型码
         var fcode = fc;
         if (fT != 0) {
