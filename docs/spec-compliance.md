@@ -16026,3 +16026,49 @@ io.print_int(p.area());      // **两通道逐字节一致：12**
 ### 四、下一步
 
 B 档第 2 片：**`dyn` 胖指针 + vtable 调用**（`let d: dyn Shape = &p; d.area();`）⇒ 解锁 `dyn_dispatch` / `generic_interfaces` / `generics_explicit`
+
+## 附 676：M3-302（2026-12-07）— **`dyn` 最小复现**（单 impl 动态分发）落地（B 档第 2 片）
+
+### 一、能力
+
+```z
+interface Shape { fn area(self: &Self) -> i64; }
+struct Point { x: i64
+    y: i64 }
+impl Shape for Point { fn area(self: &Point) -> i64 { return self.x * self.y; } }
+var p = Point { x: 3, y: 4 };
+let d: dyn Shape = &p;
+io.print_int(d.area());      // **两通道逐字节一致：12**
+```
+
+**表示**：`dyn Shape` = **两槽胖指针**（data ptr + vtable ptr），与 `str` 的两槽通道同一约定 ✓
+**vtable**：按 `interface` 声明顺序存方法地址（**布局按表设计**，便于下一片扩到多 impl）✓
+**调用**：`d.area()` ⇒ 从 vtable 取函数指针 + data 作 `self` ⇒ **间接调用**（复用 `SW==200` 通道 ✓）
+
+### 二、**本片只做单 impl**（切片纪律）
+
+`dyn_dispatch.z` 现在仍具名拒绝，但**卡点已变**：
+`error[E0901]: 结构体方法 area 在不止一个结构体里同名：…` ✗
+⇒ 多 impl（`Point`/`Rect` 都有 `area`）的**登记冲突** ✗ 这是**下一片**要解的 ✓（不是本片欠账 ✓）
+
+### 三、验收（全部我自己跑；子 agent 第 7 次中途死掉无报告）
+
+| 项 | 结果 |
+|---|---|
+| dyn 最小复现 | **`12` / `12`** 两通道一致 ✅ |
+| 四个已解锁用例复测 | `generic_enums/aggregates` / `xmod_struct_lit` / `comptime_params` **全部仍能编** ✅ |
+| **自举三阶段定点** | **s2 = s3 = 2048989 字节**，逐字节相同 ✅ |
+| **自举验证** | **identical 126 / differs 0 / skipped 1** ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| `fmt_check` / `docs_check` | **OK (420 files)** / **PASS** ✅ |
+
+### 四、子 agent 死掉的情况（本轮两次）
+
+- `agent-1`：**零快照零改动**起步即死 ✗ ⇒ 工作树干净 ✓
+- `agent-2`：**14 个快照**后死 ✗ ⇒ 成果完整 ✓ 我补跑全部验证 ✓
+**快照纪律再次救场** ✓
+
+### 五、下一步（B 档第 3 片）
+
+**多个 impl 的同名方法**（`impl Shape for Point` + `impl Shape for Rect`）：方法登记要按 **(类型, 接口, 方法名)** 而非仅方法名 ✗
+⇒ 修掉它 ⇒ `dyn_dispatch.z` 就只差 `dyn` 形参 / `?dyn` / f64 边界 ✓

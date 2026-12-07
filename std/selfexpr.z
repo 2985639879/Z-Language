@@ -3465,7 +3465,9 @@ fn fe_unsupported_at(src: str) -> usize {
             return pos;
         }
         if (fe_kw_word(src, pos, "dyn")) {
-            return pos;
+            // 由公开编译入口统一放行局部 dyn；calc 的直接预扫描只用于旧夹具。
+            pos += 3;
+            continue;
         }
         if (fe_kw_word(src, pos, "fn")) {
             // 关键字 → 空白 → **名字** → 空白 → `<`（泛型）；`fn (` 是函数指针类型。
@@ -4204,6 +4206,173 @@ fn ra_guard_lb(src: str, p0: usize, so: *mut usize, sl: *mut usize, ns: usize, c
     return p;
 }
 
+/// dyn 最小切片的元数据。interface 的方法表按声明顺序登记，impl 的方法下标也按
+/// 这个顺序排列（不是按 impl 内书写顺序），后续扩成真正的多槽 vtable 不用改布局。
+/// 本片构造只接受「一份 interface + 一份 impl」，多 impl 继续具名拒绝。
+fn fe_dyn_relocate_span(newsrc: str, oldsrc: str, off: usize, len: usize) -> usize {
+    var i: usize = 0;
+    while (i < @len(newsrc)) {
+        if (sc_tk_start(newsrc, i)) {
+            let a = sx_scan_ident(newsrc, i);
+            if (a - i == len and fe_cross_eq(newsrc, i, oldsrc, off, len)) {
+                return i;
+            }
+            i = a;
+            continue;
+        }
+        i += 1;
+    }
+    return usize_max();
+}
+
+fn fe_dyn_prepare(ctx: *mut usize, src: str, err: *mut bool) -> void {
+    let mt: [*]usize = (ctx + FE_CTX_DYN_META) as [*]usize;
+    var nif: usize = 0;
+    var nim: usize = 0;
+    var ni: usize = 0;
+    var i: usize = 0;
+    while (i < @len(src)) {
+        let nz = fe_mx_noise(src, i);
+        if (nz != i) {
+            i = nz;
+            continue;
+        }
+        if (fe_kw_word(src, i, "interface")) {
+            var q = i + 9;
+            ce_skip_ws(src, &mut q);
+            let no = q;
+            let na = sx_scan_ident(src, q);
+            if (na == no or nif >= FE_MAX_IFACES) {
+                fe_diag("selfexpr", "error[E0901]: dyn interface 头解析失败", src, i, 9, "");
+                * err = true;
+                return;
+            }
+            * (mt + FE_DYN_IF_O + nif) = no;
+            * (mt + FE_DYN_IF_L + nif) = na - no;
+            * (mt + FE_DYN_IF_M0 + nif) = nim;
+            var b = na;
+            while (b < @len(src) and src[b] != 123) {
+                b += 1;
+            }
+            if (b >= @len(src)) {
+                *err = true;
+                return;
+            }
+            let e = fe_mx_iface_body(src, b, mt, &mut nim, err);
+            if (e == usize_max() or *err) {
+                fe_diag("selfexpr", "error[E0901]: dyn 的 interface 方法表", src, no, na - no,
+                    "：登记失败或方法总数超过 FE_MAX_IMETHS；本片不接受无法完整登记的 interface");
+                * err = true;
+                return;
+            }
+            * (mt + FE_DYN_IF_MN + nif) = nim - *(mt + FE_DYN_IF_M0 + nif);
+            nif += 1;
+            i = e;
+            continue;
+        }
+        if (fe_kw_word(src, i, "impl")) {
+            var q = i + 4;
+            ce_skip_ws(src, &mut q);
+            let io = q;
+            let ia = sx_scan_ident(src, q);
+            q = ia;
+            ce_skip_ws(src, &mut q);
+            if (not fe_kw_word(src, q, "for")) {
+                *err = true;
+                return;
+            }
+            q += 3;
+            ce_skip_ws(src, &mut q);
+            let to = q;
+            let ta = sx_scan_ident(src, q);
+            var ifi: usize = 0;
+            while (ifi < nif and not (*(mt + FE_DYN_IF_L + ifi) == ia - io and str_eq_at(src, *(
+                mt + FE_DYN_IF_O + ifi), io, ia - io))) {
+                ifi += 1;
+            }
+            let si = fe_ctx_find_struct(ctx, src, to, ta - to);
+            if (ifi >= nif or si == usize_max() or ni >= FE_MAX_IMPLS) {
+                fe_diag("selfexpr", "error[E0901]: dyn impl 类型/interface 解析失败", src, to, ta - to,
+                    "：找不到对应声明，或 impl 预算已满");
+                * err = true;
+                return;
+            }
+            var b = ta;
+            while (b < @len(src) and src[b] != 123) {
+                b += 1;
+            }
+            var a0 = fe16();
+            var a1 = fe16();
+            var mo = fe16();
+            var ml = fe16();
+            var oldnm: usize = 0;
+            var full = false;
+            let e = fe_mx_struct_body(src, b, (&mut a0[0]) as *mut usize, (&mut a1[0]) as *mut usize, (
+                &mut mo[0]) as *mut usize, (&mut ml[0]) as *mut usize, &mut oldnm, &mut full);
+            if (e == usize_max() or full) {
+                fe_diag("selfexpr", "error[E0901]: dyn impl 方法扫描失败", src, to, ta - to, "");
+                * err = true;
+                return;
+            }
+            * (mt + FE_DYN_IMPL_IF + ni) = ifi;
+            * (mt + FE_DYN_IMPL_SI + ni) = si + 1;
+            let m0 = *(mt + FE_DYN_IF_M0 + ifi);
+            let mn = *(mt + FE_DYN_IF_MN + ifi);
+            var j: usize = 0;
+            while (j < mn) {
+                var k: usize = 0;
+                while (k < oldnm) {
+                    if (ml[k] == *(mt + FE_DYN_IM_L + m0 + j) and str_eq_at(src, mo[k], *(mt +
+                        FE_DYN_IM_O + m0 + j), ml[k])) {
+                        break;
+                    }
+                    k += 1;
+                }
+                if (k >= oldnm) {
+                    fe_diag("selfexpr", "error[E0901]: dyn vtable 缺方法", src, *(mt + FE_DYN_IM_O
+                        + m0 + j), *(mt + FE_DYN_IM_L + m0 + j), "");
+                    * err = true;
+                    return;
+                }
+                * (mt + FE_DYN_IMPL_M0 + ni * FE_MAX_IMETHS + j) = k;
+                j += 1;
+            }
+            ni += 1;
+            i = e;
+            continue;
+        }
+        if (fe_kw_word(src, i, "fn")) {
+            var fb = i + 2;
+            while (fb < @len(src) and src[fb] != 123 and src[fb] != 59) {
+                fb += 1;
+            }
+            if (fb < @len(src) and src[fb] == 123) {
+                let fe = fe_skip_pair(src, fb, 123, 125);
+                if (fe == usize_max()) {
+                    *err = true;
+                    return;
+                }
+                i = fe;
+                continue;
+            }
+        }
+        if (sc_tk_start(src, i)) {
+            let sk = sx_scan_ident(src, i);
+            if (sk - i == 3 and fe_ident_is(src, i, 3, "dyn") and ni != 1) {
+                fe_diag("selfexpr", "error[E0901]: `dyn` 的最小复现只接受恰好一个 impl", src, i, 3,
+                    "：多个 impl、零 impl 的动态分发尚未实现；vtable 方法槽已经按 interface 声明顺序登记，下一片再扩展");
+                * err = true;
+                return;
+            }
+            i = sk;
+            continue;
+        }
+        i += 1;
+    }
+    * (ctx + FE_CTX_DYN_NIF) = nif;
+    * (ctx + FE_CTX_DYN_NIMPL) = ni;
+}
+
 fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     // **结构体方法**先搬成顶层自由函数（见 `fe_desugar_methods` 处的大段说明）。
     // 没有任何方法时 `fe_desugar_methods` **原样返回** src0（不复制一个字节），所以
@@ -4225,7 +4394,11 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         return 0;
     }
     var ds_ok: bool = true;
-    let src = fe_desugar_methods(src1, &mut ds_ok);
+    var dyn_meta_raw = mem.heap_alloc(FE_DYN_META_SIZE * 8) catch |e| {
+        return 0;
+    };
+    let dyn_meta: [*]usize = dyn_meta_raw as [*]usize;
+    let src = fe_desugar_methods(src1, &mut ds_ok, dyn_meta);
     if (not ds_ok) {
         return 0;
     }
@@ -4266,6 +4439,50 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     let data: *mut u8 = data_raw as *mut u8;
     var ctx_buf = fe_ctx_zero();
     let ctx: *mut usize = ctx_buf as *mut usize;
+    var dmc: usize = 0;
+    while (dmc < FE_DYN_META_SIZE) {
+        *(ctx + FE_CTX_DYN_META + dmc) = *(dyn_meta + dmc);
+        dmc += 1;
+    }
+    * (ctx + FE_CTX_DYN_NIF) = *(dyn_meta + FE_DYN_META_SIZE - 2);
+    * (ctx + FE_CTX_DYN_NIMPL) = *(dyn_meta + FE_DYN_META_SIZE - 1);
+    var drj: usize = 0;
+    while (drj < *(ctx + FE_CTX_DYN_NIF)) {
+        let dro = fe_dyn_relocate_span(src, src1, *(ctx + FE_CTX_DYN_META + FE_DYN_IF_O + drj),
+            *(ctx + FE_CTX_DYN_META + FE_DYN_IF_L + drj));
+        if (dro == usize_max()) {
+            return 0;
+        }
+        * (ctx + FE_CTX_DYN_META + FE_DYN_IF_O + drj) = dro;
+        drj += 1;
+    }
+    drj = 0;
+    while (drj < *(ctx + FE_CTX_DYN_NIF)) {
+        let ds0 = *(ctx + FE_CTX_DYN_META + FE_DYN_IF_M0 + drj);
+        let dsn = *(ctx + FE_CTX_DYN_META + FE_DYN_IF_MN + drj);
+        var dsk: usize = 0;
+        while (dsk < dsn) {
+            let dso = fe_dyn_relocate_span(src, src1, *(ctx + FE_CTX_DYN_META + FE_DYN_IM_O +
+                ds0 + dsk), *(ctx + FE_CTX_DYN_META + FE_DYN_IM_L + ds0 + dsk));
+            if (dso == usize_max()) {
+                return 0;
+            }
+            * (ctx + FE_CTX_DYN_META + FE_DYN_IM_O + ds0 + dsk) = dso;
+            dsk += 1;
+        }
+        drj += 1;
+    }
+    var dri: usize = 0;
+    while (dri < *(ctx + FE_CTX_DYN_NIMPL)) {
+        let dto = fe_dyn_relocate_span(src, src1, *(dyn_meta + FE_DYN_IMPL_TO + dri), *(dyn_meta
+            + FE_DYN_IMPL_TL + dri));
+        if (dto == usize_max()) {
+            return 0;
+        }
+        * (ctx + FE_CTX_DYN_META + FE_DYN_IMPL_TO + dri) = dto;
+        * (ctx + FE_CTX_DYN_META + FE_DYN_IMPL_SI + dri) = 0;
+        dri += 1;
+    }
     // 数据段指针存进 ctx：表达式位置（`fe_primary` → `fe_text_strarg`）物化字符串字面量时
     // 需要它，而把 `data` 再透传进 40+ 个表达式解析调用点不值得（见 FE_CTX_DATA_PTR 的说明）。
     * (ctx + FE_CTX_DATA_PTR) = data as usize;
@@ -4303,7 +4520,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_RLB + FE_MAX_SYMS or FE_CTX_PSAVE1 != FE_CTX_PSAVE0 + 1 or FE_CTX_PRBX !=
         FE_CTX_PSAVE1 + 1 or FE_CTX_PR12 != FE_CTX_PRBX + 1 or FE_CTX_PPUSH != FE_CTX_PR12 + 1 or
         FE_CTX_R12BUSY != FE_CTX_PPUSH + 1 or FE_CTX_SLOTMAX != FE_CTX_R12BUSY + 1 or FE_CTX_SEID !=
-        FE_CTX_SLOTMAX + 1 or FE_CTX_SIZE != FE_CTX_SEID + FE_MAX_SYMS) {
+        FE_CTX_SLOTMAX + 1 or FE_CTX_DYN_META != FE_CTX_SEID + FE_MAX_SYMS or FE_CTX_DYN_NIF !=
+        FE_CTX_DYN_META + FE_DYN_META_SIZE or FE_CTX_DYN_NIMPL != FE_CTX_DYN_NIF + 1 or FE_CTX_DYNS
+        != FE_CTX_DYN_NIMPL + 1 or FE_CTX_SIZE != FE_CTX_DYNS + FE_MAX_SYMS) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
             "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -4346,7 +4565,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_RLB + FE_MAX_SYMS or FE_CTX_PSAVE1 != FE_CTX_PSAVE0 + 1 or FE_CTX_PRBX !=
         FE_CTX_PSAVE1 + 1 or FE_CTX_PR12 != FE_CTX_PRBX + 1 or FE_CTX_PPUSH != FE_CTX_PR12 + 1 or
         FE_CTX_R12BUSY != FE_CTX_PPUSH + 1 or FE_CTX_SLOTMAX != FE_CTX_R12BUSY + 1 or FE_CTX_SEID !=
-        FE_CTX_SLOTMAX + 1 or FE_CTX_SIZE != FE_CTX_SEID + FE_MAX_SYMS) {
+        FE_CTX_SLOTMAX + 1 or FE_CTX_DYN_META != FE_CTX_SEID + FE_MAX_SYMS or FE_CTX_DYN_NIF !=
+        FE_CTX_DYN_META + FE_DYN_META_SIZE or FE_CTX_DYN_NIMPL != FE_CTX_DYN_NIF + 1 or FE_CTX_DYNS
+        != FE_CTX_DYN_NIMPL + 1 or FE_CTX_SIZE != FE_CTX_DYNS + FE_MAX_SYMS) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：数据段/重定位区必须整体落在定宽表区之后）",
             "：这是**后端自身的缺陷**（插表/抬上限时漏了同步常量），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -4356,6 +4577,19 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     var sc_err = false;
     var scan_pos: usize = 0;
     fe_ctx_scan_structs(ctx, src, &mut scan_pos, &mut sc_err);
+    var dri2: usize = 0;
+    while (dri2 < *(ctx + FE_CTX_DYN_NIMPL)) {
+        let dsi3 = fe_ctx_find_struct(ctx, src, *(ctx + FE_CTX_DYN_META + FE_DYN_IMPL_TO + dri2),
+            *(ctx + FE_CTX_DYN_META + FE_DYN_IMPL_TL + dri2));
+        if (dsi3 == usize_max()) {
+            fe_diag("selfexpr", "error[E0901]: dyn impl 类型未登记", src, *(ctx + FE_CTX_DYN_META +
+                FE_DYN_IMPL_TO + dri2), *(ctx + FE_CTX_DYN_META + FE_DYN_IMPL_TL + dri2), "");
+            sc_err = true;
+        } else {
+            *(ctx + FE_CTX_DYN_META + FE_DYN_IMPL_SI + dri2) = dsi3 + 1;
+        }
+        dri2 += 1;
+    }
     // 顶层 `error Set { v1, v2 }`：登记错误变体 → tag（切片 ABI：tag 在 edx，0 = 成功）
     var escan_pos: usize = 0;
     fe_ctx_scan_errors(ctx, src, &mut escan_pos, &mut sc_err);
@@ -4587,6 +4821,23 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                     }
                     pos += 1;
                 }
+            }
+            continue;
+        }
+        // interface 只提供 dyn 元数据，没有运行期代码；impl 已在脱糖阶段搬成顶层函数。
+        if (kw_at(src, pos, "interface")) {
+            var ib = pos;
+            while (ib < @len(src) and src[ib] != 123) {
+                ib += 1;
+            }
+            if (ib >= @len(src)) {
+                err = true;
+                break;
+            }
+            pos = fe_skip_pair(src, ib, 123, 125);
+            if (pos == usize_max()) {
+                err = true;
+                break;
             }
             continue;
         }
@@ -5120,6 +5371,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             // enum 实例下标表同理：不清会把上一个函数的 enum 实例继承到本函数的同下标
             // 符号上（match 解构按错误实例的载荷宽度取槽 = 静默错值）。
             * (ctx + FE_CTX_SEID + uw) = 0;
+            * (ctx + FE_CTX_DYNS + uw) = 0;
             uw += 1;
         }
         var arr_end8: usize = 0;
@@ -7061,7 +7313,26 @@ const FE_CTX_SLOTMAX: usize = 89895;
 /// 与 VKIND/VBASE 同一纪律：每函数整体清零（见 compile_fn_core 的 uw 循环），
 /// 符号回滚时也清（`fe_sym_rollback`）。
 const FE_CTX_SEID: usize = 89896;
-const FE_CTX_SIZE: usize = 90920; // = FE_CTX_SEID + FE_MAX_SYMS
+// dyn 最小切片：interface/impl 元数据由 fe_dyn_prepare 登记；每个 dyn 局部量的
+// interface 下标 + 1 存在 DYNS。胖指针本体是 VBASE=data、VBASE+1=单项 vtable。
+const FE_CTX_DYN_META: usize = 90920;
+const FE_CTX_DYN_NIF: usize = 91202;
+const FE_CTX_DYN_NIMPL: usize = 91203;
+const FE_CTX_DYNS: usize = 91204;
+const FE_CTX_SIZE: usize = 92228; // = FE_CTX_DYNS + FE_MAX_SYMS
+const FE_VK_DYN: usize = 246;
+const FE_DYN_IF_O: usize = 0; // [8] interface 名 off
+const FE_DYN_IF_L: usize = 8; // [8] interface 名 len
+const FE_DYN_IF_M0: usize = 16; // [8] 首个方法在 IM 中的下标
+const FE_DYN_IF_MN: usize = 24; // [8] 方法数（最小调用片只开放 1）
+const FE_DYN_IM_O: usize = 32; // [32] 方法名 off，严格按声明顺序
+const FE_DYN_IM_L: usize = 64; // [32]
+const FE_DYN_IMPL_IF: usize = 96; // [8] impl 对应 interface 下标
+const FE_DYN_IMPL_SI: usize = 104; // [8] impl 对应 struct 下标 + 1
+const FE_DYN_IMPL_M0: usize = 112; // [8] 首个被搬顶层方法在 FN 表的下标
+const FE_DYN_IMPL_TO: usize = 264; // [8] impl 类型名 off（后文本扫描后解析）
+const FE_DYN_IMPL_TL: usize = 272; // [8]
+const FE_DYN_META_SIZE: usize = 282;
 /// 每个函数最多登记多少条 `defer`（超出即显式拒绝，绝不静默丢掉某一条）。
 const FE_MAX_DEFERS: usize = 64;
 /// 顶层 `const` 声明个数上限（超过即显式 E0901，不静默丢常量）。
@@ -7837,6 +8108,7 @@ fn fe_sym_rollback(ctx: *mut usize, so: *mut usize, sl: *mut usize, ns: *mut usi
         * (ctx + FE_CTX_U64W + i) = 0;
         * (ctx + FE_CTX_SW + i) = 0;
         * (ctx + FE_CTX_SEID + i) = 0;
+        * (ctx + FE_CTX_DYNS + i) = 0;
         * (ctx + FE_CTX_PREG + i) = 0; // 回滚后的下标可能被后续 let 复用：绝不能留下常驻寄存器
         * (ctx + FE_CTX_RLB + i) = 0;
         i += 1;
@@ -26993,6 +27265,114 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
         var opt_ann = false;
         var opt_ann_wide = false;
         opt_ann = fe_annot_is_opt(src, ann_o, ann_e, &mut opt_ann_wide);
+        // dyn 最小构造：`let d: dyn Shape = &p;`。两槽分别为 data 与一张
+        // 单项 vtable（本片直接放方法地址；方法序号按 interface 声明顺序）。
+        if (is_let and vl > 0 and ann_e > ann_o) {
+            var da = ann_o;
+            ce_skip_ws(src, &mut da);
+            if (da < ann_e and src[da] == 58) {
+                da += 1;
+            }
+            ce_skip_ws(src, &mut da);
+            var dyn_ann = false;
+            var difi: usize = 0;
+            if (fe_kw_word(src, da, "dyn")) {
+                da += 3;
+                ce_skip_ws(src, &mut da);
+                let dio = da;
+                let dia = sx_scan_ident(src, da);
+                dyn_ann = true;
+                let mt: [*]usize = (ctx + FE_CTX_DYN_META) as [*]usize;
+                while (difi < *(ctx + FE_CTX_DYN_NIF) and not (*(mt + FE_DYN_IF_L + difi) == dia
+                    - dio and str_eq_at(src, *(mt + FE_DYN_IF_O + difi), dio, dia - dio))) {
+                    difi += 1;
+                }
+                if (difi >= *(ctx + FE_CTX_DYN_NIF) or *(mt + FE_DYN_IF_MN + difi) != 1) {
+                    fe_diag("selfexpr", "error[E0901]: dyn 类型标注 `", src, dio, dia - dio,
+                        "`：最小切片只接受已声明且恰好一个方法的 interface（多方法 vtable 留到下一片）");
+                    * err = true;
+                    return c;
+                }
+            }
+            if (dyn_ann) {
+                var dp = *pos;
+                ce_skip_ws(src, &mut dp);
+                if (ce_peek(src, dp) != 61) {
+                    fe_diag("selfexpr", "error[E0901]: dyn 绑定缺少初始化式", src, vo, vl, "");
+                    * err = true;
+                    return c;
+                }
+                dp += 1;
+                ce_skip_ws(src, &mut dp);
+                if (ce_peek(src, dp) != 38) {
+                    fe_diag("selfexpr", "error[E0901]: dyn 构造 `", src, vo, vl,
+                        "`：最小切片只接受 `&结构体局部变量`，不支持 dyn 形参/返回值或其它右值");
+                    * err = true;
+                    return c;
+                }
+                dp += 1;
+                ce_skip_ws(src, &mut dp);
+                let dpo = dp;
+                let dpa = sx_scan_ident(src, dp);
+                var dend = dpa;
+                ce_skip_ws(src, &mut dend);
+                let dsym = fe_sym_find(so, sl, *ns, src, dpo, dpa - dpo);
+                let mt: [*]usize = (ctx + FE_CTX_DYN_META) as [*]usize;
+                var dtype_ok = false;
+                if (dsym != usize_max()) {
+                    let dv = *(ctx + FE_CTX_VKIND + dsym);
+                    dtype_ok = dv != usize_max() and dv + 1 == *(mt + FE_DYN_IMPL_SI);
+                }
+                if (not dtype_ok or *(ctx + FE_CTX_ARR + dsym) != 0 or dend >= @len(src) or src[
+                    dend] != 59) {
+                    fe_diag("selfexpr", "error[E0901]: dyn 构造失败 `", src, dpo, dpa - dpo,
+                        "`：右值必须是唯一 impl 所对应的结构体局部变量，并且语句必须正好是 `&p;`（E0705 的 --cc=self 映射）");
+                    * err = true;
+                    return c;
+                }
+                let dfn = *(mt + FE_DYN_IMPL_M0);
+                if (dfn >= nf or *(f_np + dfn) != 1 or not fe_fnptr_target_ok(ctx, src, *(f_off
+                    + dfn), *(f_len + dfn))) {
+                    fe_diag("selfexpr", "error[E0901]: dyn 方法 ABI", src, dpo, dpa - dpo,
+                        "：最小切片只支持 `self` 一个形参与标量返回；结构体/str 返回需要额外通道，显式拒绝");
+                    * err = true;
+                    return c;
+                }
+                if (fe_sym_full(*ns) or fe_patch_full(ctx)) {
+                    *err = true;
+                    return c;
+                }
+                let dbase = cg_slot_take(ctx, 2);
+                if (dbase == usize_max()) {
+                    *err = true;
+                    return c;
+                }
+                c = cg_lea_rax(code, c, *(ctx + FE_CTX_VBASE + dsym));
+                c = cg_st_rax(code, c, dbase); // data = &p
+                * (code + c) = 0x48; // vtable[0] = impl 方法地址
+                * (code + (c + 1)) = 0x8d;
+                * (code + (c + 2)) = 0x05;
+                put32le(code, c + 3, 0);
+                * (ctx + FE_CTX_PATCH_SITES + *(ctx + FE_CTX_NPATCH)) = c + 3;
+                * (ctx + FE_CTX_PATCH_DATA + *(ctx + FE_CTX_NPATCH)) = FE_PATCH_FN_MARK + dfn;
+                * (ctx + FE_CTX_NPATCH) = *(ctx + FE_CTX_NPATCH) + 1;
+                c += 7;
+                c = cg_st_rax(code, c, dbase + 1);
+                * (so + *ns) = vo;
+                * (sl + *ns) = vl;
+                * (ctx + FE_CTX_VKIND + *ns) = FE_VK_DYN;
+                * (ctx + FE_CTX_VBASE + *ns) = dbase;
+                * (ctx + FE_CTX_ARR + *ns) = 0;
+                * (ctx + FE_CTX_U8SL + *ns) = 0;
+                * (ctx + FE_CTX_ELEM + *ns) = 0;
+                * (ctx + FE_CTX_U64W + *ns) = 0;
+                * (ctx + FE_CTX_SW + *ns) = 0;
+                * (ctx + FE_CTX_DYNS + *ns) = difi + 1;
+                * ns += 1;
+                * pos = dend + 1;
+                continue;
+            }
+        }
         // **`let f: fn (i32) -> i32 = 顶层函数名;`**（M3-288）
         //   值 = 一枚**代码地址**（`lea rax,[rip+disp32]` + `FE_PATCH_FN_MARK` 重定位补丁），
         //   占一槽；符号登记 `SW = 200`，于是调用点的"间接调用"分支认得它。
@@ -33160,6 +33540,50 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     return ca;
                 }
                 let rsym = fe_sym_find(so, sl, *ns, src, no, nl);
+                // dyn 方法调用：只开放 `d.area()` 这一种最小形态。data 进 rdi，
+                // 第二槽（单项 vtable 的方法地址）最后取进 rax，避免覆盖 self。
+                if (rsym != usize_max() and *(ctx + FE_CTX_VKIND + rsym) == FE_VK_DYN) {
+                    var dap = mq2 + 1;
+                    ce_skip_ws(src, &mut dap);
+                    let difi2 = *(ctx + FE_CTX_DYNS + rsym) - 1;
+                    let mt2: [*]usize = (ctx + FE_CTX_DYN_META) as [*]usize;
+                    let dm0 = *(mt2 + FE_DYN_IF_M0 + difi2);
+                    let dmn = *(mt2 + FE_DYN_IF_MN + difi2);
+                    var dmi: usize = 0;
+                    while (dmi < dmn and not (*(mt2 + FE_DYN_IM_L + dm0 + dmi) == ml and
+                        str_eq_at(src, *(mt2 + FE_DYN_IM_O + dm0 + dmi), mo, ml))) {
+                        dmi += 1;
+                    }
+                    if (dmi >= dmn) {
+                        fe_diag("selfexpr", "error[E0901]: dyn 方法 `", src, mo, ml,
+                            "` 不在 interface 声明的方法表里");
+                        * err = true;
+                        return c0;
+                    }
+                    if (dmi != 0) {
+                        fe_diag("selfexpr", "error[E0901]: dyn 方法 `", src, mo, ml,
+                            "` 的 vtable 槽非 0：本片只发射单方法/单 impl 最小复现");
+                        * err = true;
+                        return c0;
+                    }
+                    let dfn2 = *(mt2 + FE_DYN_IMPL_M0 + dmi);
+                    if (ce_peek(src, dap) != 41 or dfn2 >= nf or *(f_np + dfn2) != 1 or
+                        fe_fn_ret_str1(ctx, src, *(f_off + dfn2), *(f_len + dfn2)) != 0 or
+                        fe_fn_ret_struct1(ctx, src, *(f_off + dfn2), *(f_len + dfn2)) != 0 or
+                        fe_fn_fallible(ctx, src, *(f_off + dfn2), *(f_len + dfn2)) != 2) {
+                        fe_diag("selfexpr", "error[E0901]: dyn 调用 `", src, mo, ml,
+                            "`：最小切片只支持零用户实参、不可失败、标量返回（dyn 形参/返回值不做）");
+                        * err = true;
+                        return c0;
+                    }
+                    var dc = cg_ld_argreg(code, c0, 0, *(ctx + FE_CTX_VBASE + rsym));
+                    dc = cg_ld_q(code, dc, *(ctx + FE_CTX_VBASE + rsym) + 1);
+                    * (code + dc) = 0xff; // call rax
+                    * (code + (dc + 1)) = 0xd0;
+                    dc += 2;
+                    * pos = dap + 1;
+                    return dc;
+                }
                 var rbad = true;
                 // 接收者的**结构体池下标**（两种形态都归一到它，供类型核对）
                 var rstr = usize_max();
@@ -41415,7 +41839,7 @@ pub fn monomorphize_shape(src: str, ok: *mut bool) -> str {
 
 /// 把结构体方法搬到新源码的最前面，返回新源码（没有方法时**原样返回 src**，零成本）。
 /// 失败（重名 / 超预算 / 括号不配对 / 缓冲区不够）→ 打印 E0901、`*ok = false`、返回 ""。
-fn fe_desugar_methods(src: str, ok: *mut bool) -> str {
+fn fe_desugar_methods(src: str, ok: *mut bool, dynctx: [*]usize) -> str {
     var ms0 = fe16();
     var ms1 = fe16();
     var mno = fe16();
@@ -41586,8 +42010,8 @@ fn fe_desugar_methods(src: str, ok: *mut bool) -> str {
                     return "";
                 }
                 * (mt + MX_IF_MN + ifi) = nim - mstart;
-                * (mt + MX_RM0 + nrm) = d0;
-                * (mt + MX_RM1 + nrm) = iend;
+                * (mt + MX_RM0 + nrm) = iend;
+                * (mt + MX_RM1 + nrm) = iend; // 空区间：保留 interface 供 dyn 元数据扫描
                 nrm += 1;
                 i = iend;
                 continue;
@@ -41698,6 +42122,8 @@ fn fe_desugar_methods(src: str, ok: *mut bool) -> str {
     if (nm == 0 and nif == 0 and nimp == 0) {
         return src;
     }
+    // dyn 元数据还要按 interface 名/声明方法序查询；interface 的删除区间在登记处
+    // 设为空区间，顶层跳过器保留它。impl 仍整段搬走并删除，静态调用路径不变。
     // 2) interface / impl 记录校验（**先于**方法重名检查：重复 impl 要报"重复 impl"，
     //    而不是被"方法同名"抢先）。全部是具名拒绝，绝不静默丢方法。
     var ii2: usize = 0;
@@ -41792,6 +42218,59 @@ fn fe_desugar_methods(src: str, ok: *mut bool) -> str {
         }
         k += 1;
     }
+    // 将已验证的脱糖表转换给 dyn：方法下标严格按 interface 声明顺序。
+    var di: usize = 0;
+    while (di < nif) {
+        *(dynctx + FE_DYN_IF_O + di) = *(mt + MX_IF_O + di);
+        * (dynctx + FE_DYN_IF_L + di) = *(mt + MX_IF_L + di);
+        * (dynctx + FE_DYN_IF_M0 + di) = *(mt + MX_IF_M0 + di);
+        * (dynctx + FE_DYN_IF_MN + di) = *(mt + MX_IF_MN + di);
+        di += 1;
+    }
+    di = 0;
+    while (di < nim) {
+        *(dynctx + FE_DYN_IM_O + di) = *(mt + MX_IM_O + di);
+        * (dynctx + FE_DYN_IM_L + di) = *(mt + MX_IM_L + di);
+        di += 1;
+    }
+    di = 0;
+    while (di < nimp) {
+        let dsrc = dynctx;
+        let difi = fe_mx_find_iface(src, mt, nif, *(mt + MX_IMPL_IO + di), *(mt + MX_IMPL_IL +
+            di));
+        if (difi == usize_max()) {
+            fe_diag("selfexpr", "error[E0901]: dyn impl 元数据", src, *(mt + MX_IMPL_TO + di), *(mt
+                + MX_IMPL_TL + di), "：找不到 interface 或 struct");
+            * ok = false;
+            return "";
+        }
+        * (dsrc + FE_DYN_IMPL_IF + di) = difi;
+        * (dsrc + FE_DYN_IMPL_SI + di) = 0;
+        * (dsrc + FE_DYN_IMPL_TO + di) = *(mt + MX_IMPL_TO + di);
+        * (dsrc + FE_DYN_IMPL_TL + di) = *(mt + MX_IMPL_TL + di);
+        let dm0 = *(mt + MX_IF_M0 + difi);
+        let dmn = *(mt + MX_IF_MN + difi);
+        var dj: usize = 0;
+        while (dj < dmn) {
+            var dk: usize = 0;
+            while (dk < nm) {
+                if (*(mt + MX_METH_IMPL + dk) == di + 1 and mnl[dk] == *(mt + MX_IM_L + dm0 + dj)
+                    and str_eq_at(src, mno[dk], *(mt + MX_IM_O + dm0 + dj), mnl[dk])) {
+                    break;
+                }
+                dk += 1;
+            }
+            if (dk >= nm) {
+                *ok = false;
+                return "";
+            }
+            * (dsrc + FE_DYN_IMPL_M0 + di * FE_MAX_IMETHS + dj) = dk;
+            dj += 1;
+        }
+        di += 1;
+    }
+    * (dynctx + FE_DYN_META_SIZE - 2) = nif;
+    * (dynctx + FE_DYN_META_SIZE - 1) = nimp;
     // 3) 生成新源码：方法段在前（原样），其后是去掉方法段的原源码
     var buf_raw = mem.heap_alloc(FE_MAX_SRC) catch |e| {
         *ok = false;
@@ -41819,8 +42298,13 @@ fn fe_desugar_methods(src: str, ok: *mut bool) -> str {
     while (a < @len(src)) {
         // interface / impl 声明整段删除；删掉的 impl 里被搬走的方法要在 `mi` 上一起跳过。
         if (rmi < nrm and a == *(mt + MX_RM0 + rmi)) {
-            a = *(mt + MX_RM1 + rmi);
+            let rend = *(mt + MX_RM1 + rmi);
             rmi += 1;
+            if (rend == a) {
+                // interface 空保留区间：不消费 mi，也不跳字节。
+                continue;
+            }
+            a = rend;
             while (mi < nm and *((&mut ms0[0]) as *mut usize + mi) < a) {
                 mi += 1;
             }
