@@ -16072,3 +16072,54 @@ io.print_int(d.area());      // **两通道逐字节一致：12**
 
 **多个 impl 的同名方法**（`impl Shape for Point` + `impl Shape for Rect`）：方法登记要按 **(类型, 接口, 方法名)** 而非仅方法名 ✗
 ⇒ 修掉它 ⇒ `dyn_dispatch.z` 就只差 `dyn` 形参 / `?dyn` / f64 边界 ✓
+
+## 附 677：M3-303（2026-12-08）— **多 impl 实现同一接口**（同名方法按接收者类型区分）（B 档第 3 片）
+
+### 一、能力
+
+```z
+impl Shape for Point { fn area(self: &Point) -> i64 { … } }
+impl Shape for Rect  { fn area(self: &Rect)  -> i64 { … } }
+p.area()  r.area()                  // 静态：12 30
+let dp: dyn Shape = &p; dr: dyn Shape = &r;
+dp.area()  dr.area()                // 动态：12 30
+```
+**两通道逐字节一致（`12 30` / `12 30`）** ✅
+
+### 二、改法（`std/selfexpr.z`，+185/−34）
+
+1. **方法表加接收者类型键**（`MX_METH_TO/TL`，`MX_SIZE` 176→208）：struct 方法记所属 struct、impl 方法记 `for` 之后的类型；
+   重名检查改为「**名字 + 接收者类型**」，只有**同一接收者类型**的同名方法才报 E0901 ✓（方法 vs 顶层自由函数的冲突保持拒绝 ✓）
+2. impl 方法搬顶时改名 `area__Point`（**实例名 mangling**）；struct 固有方法**只在基名撞名时**改名，否则**逐字节不变**（fixpoint 前提 ✓）
+   调用点新增 `fe_method_resolve`：按「基名 + 接收者结构体」在 FN 表挑目标 ✓
+3. dyn 多 impl：按「interface + 右值具体结构体」选 impl，**每个 impl 一张 vtable** ✓
+
+### 三、额外验证（子 agent 做的，我复核了核心）
+
+| 形态 | 结果 |
+|---|---|
+| 两个 impl 静态 + 动态 | **`12 30` / `12 30`** ✅（我独立复测）|
+| 3 个 impl 静态 + dyn 累加 | `70` ✅ |
+| 同名**固有**方法跨 struct（非 impl）| `7 18` ✅ |
+| 含 `&mut self` 方法带参的多 impl | `12 30 7` / `48 270 48` ✅ |
+
+### 四、验收（**我独立跑的三项**）
+
+| 项 | 结果 |
+|---|---|
+| **自举三阶段定点** | **s2 = s3 = 2056393 字节**，逐字节相同 ✅ |
+| **自举验证** | **identical 126 / differs 0 / skipped 1** ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| `fmt_check` / `docs_check` | **OK (420 files)** / **PASS** ✅ |
+| 四份探针 / `fib_instr_gate` | 子 agent 在同一源码上跑：4×PASS / PASS(22) ✅ |
+
+### 五、`dyn_dispatch.z` 仍差什么（如实）
+
+首个具名诊断现在是 `fn total(s: dyn Shape)` ⇒ **`dyn` 作形参**未支持 ✗
+还差：`dyn` 形参/返回值、`?dyn`、**多方法 vtable**（`scale`）、**f64 方法**
+⚠️ 子 agent 报告：**f64 方法在 `dyn` 上会"编过但 panic"（既有缺陷，与本次无关）** ✗
+⇒ **下一片**：`dyn` 形参 + 多方法 vtable；**并把 f64 方法在 dyn 上改成具名拒绝**（不许"编过但 panic" ✗）
+
+### 六、下一步
+
+B 档第 4 片：`dyn` 作形参/返回值 + 多方法 vtable + f64 方法具名拒绝 ⇒ `dyn_dispatch.z` 就应能通 ✓

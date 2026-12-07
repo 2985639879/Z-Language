@@ -8861,7 +8861,21 @@ fn fe_fn_self_struct(ctx: *mut usize, src: str, off: usize, len: usize) -> usize
     while (i < n) {
         if (*(ctx + FE_CTX_FN_L + i) == len and str_eq_at(src, *(ctx + FE_CTX_FN_O + i), off,
             len)) {
-            var p = *(ctx + FE_CTX_FN_O + i) + len;
+            return fe_fn_self_def(ctx, src, *(ctx + FE_CTX_FN_O + i), len);
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+/// `fn NAME(self: &S, …)` 定义处的**接收者结构体**：`noff`/`nlen` 是函数名在源码里的
+/// 位置，返回 S 的结构体池下标 + 1（0 = 不是这个形状 / 认不出）。
+/// 从 `fe_fn_self_struct` 拆出来的原因是：多 impl 之后要按「方法基名 + 接收者类型」
+/// 在函数表里挑目标，每个候选都要做一次这个判定。
+fn fe_fn_self_def(ctx: *mut usize, src: str, noff: usize, nlen: usize) -> usize {
+    {
+        if (true) {
+            var p = noff + nlen;
             ce_skip_ws(src, &mut p);
             if (p >= @len(src) or src[p] != 40) {
                 return 0; // 不是 `fn NAME(` 形状
@@ -8905,9 +8919,39 @@ fn fe_fn_self_struct(ctx: *mut usize, src: str, off: usize, len: usize) -> usize
             }
             return psi + 1;
         }
-        i += 1;
     }
     return 0;
+}
+
+/// **多 impl 的方法解析**（M3-303）：按「方法基名 + 接收者结构体」在函数表里挑目标，
+/// 返回 FN 表下标（usize_max() = 没有接收者类型对得上的候选）。
+///
+/// 为什么需要它：`fe_desugar_methods` 现在把 `impl I for S` 的方法改名成 `m__S`
+/// （两个 impl 实现同一接口时同名方法不再撞名），所以调用点 `p.area()` 看到的名字
+/// `area` 与函数表里的 `area__Point` / `area__Rect` 不再是逐字相等。这里认两种候选：
+///   * 逐字相等（struct 的固有方法 / 泛型实例方法，名字没改过）；
+///   * 前缀 `m` + `__`（impl 方法，后缀是实现类型名）。
+/// 候选再逐一核对 `self: &S` 的 S 是否就是接收者的结构体 —— 类型对不上的一律不算，
+/// 绝不"按名字接上就算"（那是拿 A 的槽当 B 的字段读，静默错值）。
+fn fe_method_resolve(ctx: *mut usize, src: str, mo: usize, ml: usize, rstr: usize) -> usize {
+    let n = *(ctx + FE_CTX_FN_N);
+    var i: usize = 0;
+    while (i < n) {
+        let fo = *(ctx + FE_CTX_FN_O + i);
+        let fl = *(ctx + FE_CTX_FN_L + i);
+        var cand = false;
+        if (fl == ml and str_eq_at(src, fo, mo, ml)) {
+            cand = true;
+        } else if (fl > ml + 2 and str_eq_at(src, fo, mo, ml) and src[fo + ml] == 95 and src[fo
+            + ml + 1] == 95) {
+            cand = true;
+        }
+        if (cand and rstr != usize_max() and fe_fn_self_def(ctx, src, fo, fl) == rstr + 1) {
+            return i;
+        }
+        i += 1;
+    }
+    return usize_max();
 }
 
 /// 被调方第 `k` 个形参（0 起）是不是 **`str`**：1 = 是、2 = 已登记但**不是** `str`（含"第 k 个
@@ -27199,7 +27243,35 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 let mth_mo = mth_q;
                 let mth_ma = sx_scan_ident(src, mth_q);
                 let mth_ml = mth_ma - mth_mo;
-                if (fe_fn_fallible(ctx, src, mth_mo, mth_ml) != 2) {
+                // 多 impl：impl 方法已改名 `m__S`，这里同样先按「基名 + 接收者结构体」
+                // 解析出真正的目标名，再做可失败 / 结构体返回判定；dyn 接收者的这两步
+                // 由 fe_primary 的 dyn 分支自己把守（它的目标在 vtable 里，不在名字表）。
+                var mth_no = mth_mo;
+                var mth_nl = mth_ml;
+                var mth_rstr = usize_max();
+                if (*(ctx + FE_CTX_VKIND + mth_sym) == FE_VK_REF) {
+                    let mth_el = *(ctx + FE_CTX_ELEM + mth_sym);
+                    if (mth_el != 0) {
+                        mth_rstr = mth_el - 1;
+                    }
+                } else if (*(ctx + FE_CTX_VKIND + mth_sym) != FE_VK_DYN and *(ctx + FE_CTX_VKIND
+                    + mth_sym) != usize_max() and *(ctx + FE_CTX_VKIND + mth_sym) != FE_VK_ENUMV and
+                    *(ctx + FE_CTX_ARR + mth_sym) == 0) {
+                    mth_rstr = *(ctx + FE_CTX_VKIND + mth_sym);
+                }
+                if (mth_rstr != usize_max()) {
+                    let mth_fi = fe_method_resolve(ctx, src, mth_mo, mth_ml, mth_rstr);
+                    if (mth_fi == usize_max()) {
+                        fe_diag("selfexpr", "error[E0901]: 语句形态的方法调用 `", src, mth_mo, mth_ml,
+                            "(…)`：找不到接收者类型对得上的方法（多 impl 之后按名字+接收者结构体解析，见 fe_method_resolve）");
+                        * err = true;
+                        return c;
+                    }
+                    mth_no = *(ctx + FE_CTX_FN_O + mth_fi);
+                    mth_nl = *(ctx + FE_CTX_FN_L + mth_fi);
+                }
+                if (*(ctx + FE_CTX_VKIND + mth_sym) != FE_VK_DYN and fe_fn_fallible(ctx, src,
+                    mth_no, mth_nl) != 2) {
                     fe_diag("selfexpr", "error[E0901]: 语句形态的方法调用 `", src, mth_mo, mth_ml,
                         "(…)`：--cc=self 的语句形态只支持**不可失败**的方法（返回值被丢弃的同时，可失败调用的错误 tag 也会被丢掉 = 算得不一样）；可失败的方法请写成 `try x.m();` / `x.m() catch |e| { … };`，或把结果绑定到变量");
                     * err = true;
@@ -27208,7 +27280,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 // 结构体返回（sret）：值被丢弃 → 本次调用专用的临时目标槽
                 // （与上面的自由函数语句形态同一做法：PSRET 登记，fe_primary 在 `call`
                 // 之前紧贴 lea rdx）。
-                let mth_sret = fe_fn_ret_struct1(ctx, src, mth_mo, mth_ml);
+                let mth_sret = fe_fn_ret_struct1(ctx, src, mth_no, mth_nl);
                 var mth_sb: usize = usize_max();
                 if (mth_sret != 0) {
                     let mth_nf = *(ctx + FE_CTX_ST_NF + (mth_sret - 1));
@@ -27318,19 +27390,31 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 ce_skip_ws(src, &mut dend);
                 let dsym = fe_sym_find(so, sl, *ns, src, dpo, dpa - dpo);
                 let mt: [*]usize = (ctx + FE_CTX_DYN_META) as [*]usize;
+                // 多 impl（M3-303）：按「interface + 右值的具体结构体」在 impl 表里挑
+                // 那一张 vtable —— 每个 `impl Shape for X` 一张表，方法地址各是各的。
+                var dimpl: usize = 0;
                 var dtype_ok = false;
                 if (dsym != usize_max()) {
                     let dv = *(ctx + FE_CTX_VKIND + dsym);
-                    dtype_ok = dv != usize_max() and dv + 1 == *(mt + FE_DYN_IMPL_SI);
+                    if (dv != usize_max() and dv != FE_VK_REF and dv != FE_VK_DYN) {
+                        while (dimpl < *(ctx + FE_CTX_DYN_NIMPL)) {
+                            if (*(mt + FE_DYN_IMPL_IF + dimpl) == difi and *(mt + FE_DYN_IMPL_SI
+                                + dimpl) == dv + 1) {
+                                dtype_ok = true;
+                                break;
+                            }
+                            dimpl += 1;
+                        }
+                    }
                 }
                 if (not dtype_ok or *(ctx + FE_CTX_ARR + dsym) != 0 or dend >= @len(src) or src[
                     dend] != 59) {
                     fe_diag("selfexpr", "error[E0901]: dyn 构造失败 `", src, dpo, dpa - dpo,
-                        "`：右值必须是唯一 impl 所对应的结构体局部变量，并且语句必须正好是 `&p;`（E0705 的 --cc=self 映射）");
+                        "`：右值必须是**某个 `impl <这个 interface> for <右值结构体>`** 所对应的结构体局部变量，并且语句必须正好是 `&p;`（E0705 的 --cc=self 映射）；`&mut` 引用、其它 interface 的 impl、没有 impl 的类型都具名拒绝");
                     * err = true;
                     return c;
                 }
-                let dfn = *(mt + FE_DYN_IMPL_M0);
+                let dfn = *(mt + FE_DYN_IMPL_M0 + dimpl * FE_MAX_IMETHS);
                 if (dfn >= nf or *(f_np + dfn) != 1 or not fe_fnptr_target_ok(ctx, src, *(f_off
                     + dfn), *(f_len + dfn))) {
                     fe_diag("selfexpr", "error[E0901]: dyn 方法 ABI", src, dpo, dpa - dpo,
@@ -27367,7 +27451,8 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 * (ctx + FE_CTX_ELEM + *ns) = 0;
                 * (ctx + FE_CTX_U64W + *ns) = 0;
                 * (ctx + FE_CTX_SW + *ns) = 0;
-                * (ctx + FE_CTX_DYNS + *ns) = difi + 1;
+                // 低 8 位 = interface 下标+1，高位 = impl 下标+1（多 impl 各拿各的 vtable）。
+                * (ctx + FE_CTX_DYNS + *ns) = (difi + 1) + (dimpl + 1) * 256;
                 * ns += 1;
                 * pos = dend + 1;
                 continue;
@@ -33073,25 +33158,20 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                                             * err = true;
                                             return ch_c;
                                         }
-                                        let ch_fni2 = fe_toplevel_fn_index(src, f_off, f_len, nf,
-                                            ch_no2, ch_na2 - ch_no2);
+                                        // 多 impl：同样按「基名 + 接收者结构体」挑目标
+                                        // （ch_si 是链上一步的结构体池下标）。
+                                        let ch_fni2 = fe_method_resolve(ctx, src, ch_no2, ch_na2
+                                            - ch_no2, ch_si);
                                         if (ch_fni2 == usize_max() or *(ctx + FE_CTX_FN_F +
                                             ch_fni2) != 0) {
                                             fe_diag("selfexpr", "error[E0901]: 结构体返回值上的方法链 `",
                                                 src, ch_no2, ch_na2 - ch_no2,
-                                                "`：方法不是已登记的不可失败顶层函数（--cc=self 只按名字解析方法，显式拒绝）");
+                                                "`：方法不是已登记的不可失败顶层函数，或接收者类型对不上（--cc=self 按名字+接收者类型解析方法，显式拒绝）");
                                             * err = true;
                                             return ch_c;
                                         }
-                                        let ch_mself = fe_fn_self_struct(ctx, src, ch_no2,
-                                            ch_na2 - ch_no2);
-                                        if (ch_mself == 0 or ch_mself - 1 != ch_si) {
-                                            fe_diag("selfexpr", "error[E0901]: 结构体返回值上的方法链 `",
-                                                src, ch_no2, ch_na2 - ch_no2,
-                                                "`：方法第 1 个形参不是当前结构体的 `self: &S`（接收者类型对不上，显式拒绝）");
-                                            * err = true;
-                                            return ch_c;
-                                        }
+                                        let ch_mno = *(ctx + FE_CTX_FN_O + ch_fni2);
+                                        let ch_mnl = *(ctx + FE_CTX_FN_L + ch_fni2);
                                         let ch_rr = *(ctx + FE_CTX_FN_R + ch_fni2);
                                         var ch_hasret = false;
                                         var ch_nt: usize = 0;
@@ -33121,8 +33201,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                                             0
                                         };
                                         * (cs + *nc) = ch_c;
-                                        * (cto + *nc) = ch_no2;
-                                        * (ctl + *nc) = ch_na2 - ch_no2;
+                                        * (cto + *nc) = ch_mno;
+                                        * (ctl + *nc) = ch_mnl;
                                         * nc += 1;
                                         * (code + ch_c) = 0xe8;
                                         put32le(code, ch_c + 1, 0);
@@ -33545,7 +33625,15 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 if (rsym != usize_max() and *(ctx + FE_CTX_VKIND + rsym) == FE_VK_DYN) {
                     var dap = mq2 + 1;
                     ce_skip_ws(src, &mut dap);
-                    let difi2 = *(ctx + FE_CTX_DYNS + rsym) - 1;
+                    let dysv = *(ctx + FE_CTX_DYNS + rsym);
+                    if (dysv < 257) {
+                        fe_diag("selfexpr", "error[E0901]: dyn 调用 `", src, mo, ml,
+                            "`：这个 dyn 绑定没有登记 interface/impl（--cc=self 内部不变量，具名拒绝而不是猜一张 vtable）");
+                        * err = true;
+                        return c0;
+                    }
+                    let difi2 = (dysv % 256) - 1;
+                    let dimpl2 = dysv / 256 - 1;
                     let mt2: [*]usize = (ctx + FE_CTX_DYN_META) as [*]usize;
                     let dm0 = *(mt2 + FE_DYN_IF_M0 + difi2);
                     let dmn = *(mt2 + FE_DYN_IF_MN + difi2);
@@ -33562,11 +33650,11 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     }
                     if (dmi != 0) {
                         fe_diag("selfexpr", "error[E0901]: dyn 方法 `", src, mo, ml,
-                            "` 的 vtable 槽非 0：本片只发射单方法/单 impl 最小复现");
+                            "` 的 vtable 槽非 0：本片只发射**单方法 interface** 的 vtable（多 impl 已支持，多方法 vtable 留到下一片）");
                         * err = true;
                         return c0;
                     }
-                    let dfn2 = *(mt2 + FE_DYN_IMPL_M0 + dmi);
+                    let dfn2 = *(mt2 + FE_DYN_IMPL_M0 + dimpl2 * FE_MAX_IMETHS + dmi);
                     if (ce_peek(src, dap) != 41 or dfn2 >= nf or *(f_np + dfn2) != 1 or
                         fe_fn_ret_str1(ctx, src, *(f_off + dfn2), *(f_len + dfn2)) != 0 or
                         fe_fn_ret_struct1(ctx, src, *(f_off + dfn2), *(f_len + dfn2)) != 0 or
@@ -33703,16 +33791,19 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         }
                     }
                 }
-                let mself = fe_fn_self_struct(ctx, src, mo, ml);
-                if (mself == 0 or rstr == usize_max() or mself - 1 != rstr) {
+                // 多 impl：按「方法基名 + 接收者结构体」挑目标函数（见 fe_method_resolve）。
+                // cno/cnl 直接指到**选中那份定义**的名字上（impl 方法已改名 `m__S`），
+                // 于是回填 / 可失败 / 返回类型 / 形参类型全部沿用既有按名查表通道。
+                let mrfi = fe_method_resolve(ctx, src, mo, ml, rstr);
+                if (mrfi == usize_max()) {
                     fe_diag("selfexpr", "error[E0901]: 方法调用 `", src, no, nl,
                         ".m(…)`：接收者的结构体与方法第 1 个形参 `self: &S` 对不上（或被调方不是 `self: &S` 的形态）：--cc=self 的字段访问按结构体的槽序号算偏移，接收者类型不对就是**静默错值**，所以这里拒绝；请确认方法确实定义在接收者的结构体里");
                     * err = true;
                     return c0;
                 }
                 mrecv = rsym;
-                cno = mo;
-                cnl = ml;
+                cno = *(ctx + FE_CTX_FN_O + mrfi);
+                cnl = *(ctx + FE_CTX_FN_L + mrfi);
                 * pos = mq2; // 停在 `(` 上：下面的调用分支直接接着吃实参
             }
         }
@@ -37244,7 +37335,12 @@ const MX_IMPL_TL: usize = 120; // impl 的类型名 len [FE_MAX_IMPLS]
 const MX_METH_IMPL: usize = 128; // 被搬方法 → impl 下标+1（0 = struct 方法） [FE_MAX_METHODS]
 const MX_RM0: usize = 144; // 要从源码里整段删掉的声明起点 [16]
 const MX_RM1: usize = 160; // 同上，终点（`}` 之后） [16]
-const MX_SIZE: usize = 176;
+// 多 impl（M3-303）：每个被搬方法的**接收者类型名**（struct 方法 = 所属 struct，
+// impl 方法 = `for` 之后的类型）。重名检查按「名字 + 接收者类型」而不是只按名字，
+// impl 方法发射时改名成 `m__S`（见下方发射循环）。
+const MX_METH_TO: usize = 176; // 接收者类型名 off [FE_MAX_METHODS]
+const MX_METH_TL: usize = 192; // 接收者类型名 len [FE_MAX_METHODS]
+const MX_SIZE: usize = 208;
 
 /// `no` 前面（只隔空白）是不是 `pub`；是就返回 `pub` 的偏移，让整段声明一起删。
 /// 顶层 `pub impl I for T` / `pub interface I` 的 `pub` 不属于任何块，必须一起跳过。
@@ -41870,6 +41966,8 @@ fn fe_desugar_methods(src: str, ok: *mut bool, dynctx: [*]usize) -> str {
     var mz: usize = 0;
     while (mz < FE_MAX_METHODS) {
         *(mt + MX_METH_IMPL + mz) = 0;
+        * (mt + MX_METH_TO + mz) = 0;
+        * (mt + MX_METH_TL + mz) = 0;
         mz += 1;
     }
     // 1) 顶层预扫描：自由函数名（重名检查）+ 各 struct 体的方法段
@@ -41922,6 +42020,11 @@ fn fe_desugar_methods(src: str, ok: *mut bool, dynctx: [*]usize) -> str {
                 continue;
             }
             if (is_struct) {
+                // 结构体名（`struct S { … }` 的 S）：记成这批方法的接收者类型。
+                var sno = na;
+                ce_skip_ws(src, &mut sno);
+                let snl = sx_scan_ident(src, sno) - sno;
+                let oldnm_s = nm;
                 var b = na;
                 while (b < @len(src) and src[b] != 123 and src[b] != 59) {
                     let nb = fe_mx_noise(src, b);
@@ -41947,6 +42050,12 @@ fn fe_desugar_methods(src: str, ok: *mut bool, dynctx: [*]usize) -> str {
                 if (e == usize_max()) {
                     *ok = false; // 花括号不配对：交给下游拒绝（不搬半个方法）
                     return "";
+                }
+                var smk = oldnm_s;
+                while (smk < nm) {
+                    *(mt + MX_METH_TO + smk) = sno;
+                    * (mt + MX_METH_TL + smk) = snl;
+                    smk += 1;
                 }
                 i = e;
                 continue;
@@ -42106,6 +42215,8 @@ fn fe_desugar_methods(src: str, ok: *mut bool, dynctx: [*]usize) -> str {
                 var mk = oldnm;
                 while (mk < nm) {
                     *(mt + MX_METH_IMPL + mk) = ii + 1;
+                    * (mt + MX_METH_TO + mk) = Ito;
+                    * (mt + MX_METH_TL + mk) = Itl;
                     mk += 1;
                 }
                 * (mt + MX_RM0 + nrm) = d0;
@@ -42190,16 +42301,22 @@ fn fe_desugar_methods(src: str, ok: *mut bool, dynctx: [*]usize) -> str {
         }
         ii2 += 1;
     }
-    // 2) 重名检查：方法 vs 方法、方法 vs 顶层自由函数
+    // 2) 重名检查：方法 vs 方法（**按名字 + 接收者类型**）、方法 vs 顶层自由函数。
+    //    多 impl（M3-303）：`impl Shape for Point { area }` 与 `impl Shape for Rect { area }`
+    //    是**不同接收者类型**的同名方法，合法 —— 发射时分别改名 `area__Point` / `area__Rect`，
+    //    调用点按 `fe_method_resolve` 用接收者类型挑选。只有「同一接收者类型的同名方法」
+    //    （同一 struct 里写两遍、或 struct 固有方法与它的 impl 方法重名）才是错误。
     var k: usize = 0;
     while (k < nm) {
         let ko = mno[k];
         let kl = mnl[k];
         var j: usize = 0;
         while (j < k) {
-            if (mnl[j] == kl and str_eq_at(src, *((&mut mno[0]) as *mut usize + j), ko, kl)) {
-                fe_diag("selfexpr", "error[E0901]: 结构体方法 `", src, ko, kl,
-                    "` 在不止一个结构体里同名：--cc=self 把方法搬成顶层函数、方法调用按**名字**解析函数表，重名会让某个调用静默接到错的那一个；请给其中一个改名");
+            if (mnl[j] == kl and str_eq_at(src, *((&mut mno[0]) as *mut usize + j), ko, kl) and
+                *(mt + MX_METH_TL + j) == *(mt + MX_METH_TL + k) and str_eq_at(src, *(mt +
+                MX_METH_TO + j), *(mt + MX_METH_TO + k), *(mt + MX_METH_TL + k))) {
+                fe_diag("selfexpr", "error[E0901]: 方法 `", src, ko, kl,
+                    "` 在**同一个接收者类型**里定义了不止一遍：--cc=self 把方法搬成顶层函数（impl 方法改名 `方法__类型`），同一类型同名会让调用静默接到错的那一份；请删掉重复定义");
                 * ok = false;
                 return "";
             }
@@ -42282,6 +42399,40 @@ fn fe_desugar_methods(src: str, ok: *mut bool, dynctx: [*]usize) -> str {
     while (mi < nm) {
         let m0 = *((&mut ms0[0]) as *mut usize + mi);
         let m1 = *((&mut ms1[0]) as *mut usize + mi);
+        // 多 impl（M3-303）：**要改名的方法**在搬运时把名字写成 `m__S`。
+        //   * impl 方法一律改名（两个 impl 实现同一接口时同名是常态）；
+        //   * struct 固有方法只在**基名与别的方法撞名**时改名 —— 没撞名的保持原样，
+        //     于是自举与既有程序的新源码逐字节不变（fixpoint 的前提）。
+        var mangle = *(mt + MX_METH_IMPL + mi) != 0;
+        if (not mangle) {
+            var mj2: usize = 0;
+            while (mj2 < nm) {
+                if (mj2 != mi and mnl[mj2] == mnl[mi] and str_eq_at(src, mno[mj2], mno[mi], mnl[
+                    mi])) {
+                    mangle = true;
+                    break;
+                }
+                mj2 += 1;
+            }
+        }
+        if (mangle) {
+            let mtl = *(mt + MX_METH_TL + mi);
+            if (m1 > @len(src) or m1 < m0 or mno[mi] < m0 or mno[mi] + mnl[mi] > m1 or mtl == 0
+                or tot + (m1 - m0) + 2 + 2 + mtl > FE_MAX_SRC) {
+                mem.heap_free(buf_raw, FE_MAX_SRC);
+                * ok = false;
+                return "";
+            }
+            tot = fe_pb_push(buf, tot, "\n", 0, 1);
+            tot = fe_pb_push(buf, tot, src, m0, mno[mi] - m0);
+            tot = fe_pb_push(buf, tot, src, mno[mi], mnl[mi]);
+            tot = fe_pb_push(buf, tot, "__", 0, 2);
+            tot = fe_pb_push(buf, tot, src, *(mt + MX_METH_TO + mi), mtl);
+            tot = fe_pb_push(buf, tot, src, mno[mi] + mnl[mi], m1 - mno[mi] - mnl[mi]);
+            tot = fe_pb_push(buf, tot, "\n", 0, 1);
+            mi += 1;
+            continue;
+        }
         if (m1 > @len(src) or m1 < m0 or tot + (m1 - m0) + 2 > FE_MAX_SRC) {
             mem.heap_free(buf_raw, FE_MAX_SRC);
             * ok = false;
