@@ -16180,3 +16180,59 @@ drop_normal:body  drop:1  drop:2  caught:boom
 ### 七、下一步
 
 B 档剩余：`generic_interfaces` / `generics_explicit`（泛型接口/泛型方法）；并发 3 个（`shared_class`/`concurrency`/`channels`，需要并发运行时）；C 档密码学 7 个
+
+## 附 679：M3-305（2026-12-08）— **泛型 interface + 参数化 dyn**；**第 6 个用例解锁**（`generic_interfaces`），5/16 → **6/16**
+
+### 一、能力
+
+```z
+interface Container<T> { fn get(self: &Self) -> T; }
+impl Container<i32> for Box<i32> { fn get(self: &Box<i32>) -> i32 { … } }
+impl Container<str>  for Box<str>  { fn get(self: &Box<str>)  -> str  { … } }
+fn dyn_get_i32(c: dyn Container<i32>) -> i32 { return c.get(); }
+```
+**两通道逐字节一致（11 行）**：
+```
+static_i32=7  dyn_i32=7  dyn_label_i32=1  dyn_fn_i32=7
+static_str=hi  dyn_str=hi  dyn_label_str=2
+sizeof_dyn_i32=16  sizeof_dyn_str=16
+static_dyn_consistent=true  str_static_dyn_consistent=true
+```
+
+### 二、实现要点（`std/selfexpr.z`）
+
+- **泛型 interface 实例化**（43261）：`interface Container<T>` / `dyn|impl Container<i32>` ⇒ 独立具体接口实例
+  （`zmonoif_Container_i32` 等），**每个实例独立登记、独立 vtable，绝不合并** ✓
+- **impl 类型改写**（42761）：`impl I for Box<i32>` 的 `Box<i32>` 交给**现有聚合单态化** ⇒ `impl I for zmono_Box_i32` ✓
+- **dyn str 返回**（12672）：允许 `str` 返回的 dyn 方法；调用点在 `FE_CTX_SPEND` 用**两格 ABI**（`rax=ptr / rdx=len`）✓
+  没有两格目标的位置**具名拒绝** ✗
+- **静态 impl str 方法识别**（12698）：识别 `get__zmono_Box_str`，不再误落成"结构体字段 get" ✓
+- **`@sizeOf(dyn I)`**（44766）：固定 **16/8** 布局，并校验接口声明存在 ✓
+
+### 三、**`tests/cases/generic_interfaces.z` 通过** ✅ ⇒ **6 / 16**
+
+`generic_enums` + `generic_aggregates` + `xmod_struct_lit` + `comptime_params` + `dyn_dispatch` + **`generic_interfaces`** ✓
+
+### 四、验收（**我独立跑的三项**）
+
+| 项 | 结果 |
+|---|---|
+| `generic_interfaces.z` 11 行 | **逐字节一致** ✅（我独立 cmp）|
+| **自举三阶段定点** | **s2 = s3 = 2130587 字节**，逐字节相同 ✅ |
+| **自举验证** | **identical 126 / differs 0 / skipped 1** ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| **差分** | **identical 173 / differs 0 / refused 11 / refused-unnamed 0** ✅（12 → **11**）|
+| 四份探针 / fmt / docs / fib | 子 agent 在同一源码跑：4×PASS / OK / PASS / PASS(22) ✅ |
+
+### 五、仍具名拒绝（如实）
+
+- 泛型 interface 的**嵌套/多类型实参**、`impl<T>` ⇒ 具名拒绝 ✗（已实测嵌套实参）
+- dyn `str` 返回**只在能提供两格目标的位置**支持，其它位置具名拒绝 ✗
+
+### 六、计数
+
+**16 个 refused：5/16 → 6/16** ✓ **差分 refused：12 → 11** ✓
+
+### 七、下一步
+
+B 档剩余：`generics_explicit`（泛型方法 `fn name<U>` + interface）；并发 3 个（`shared_class`/`concurrency`/`channels`，需要并发运行时）；C 档密码学 7 个
