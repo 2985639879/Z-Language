@@ -15988,3 +15988,41 @@ first4=1 / first8=10 / len4=4 len8=8 / sum4=10 sum8=360 / sizeof4=24 sizeof8=40 
 A 档**已全部完成** ✓（4 个不需要运行时的用例全部解锁）
 剩下 12 个全部属 **B/C 档**：`generics_explicit` 要 interface/impl/`dyn`；并发 5 个要并发运行时；密码学 7 个（2325 行）要密码学/大整数
 ⇒ 下一步进入 **B 档：动态分发（interface/impl/`dyn`）**，它是 `generic_interfaces` / `dyn_dispatch` / `generics_explicit` 的共同前置
+
+## 附 675：M3-301（2026-12-07）— **`interface` / `impl` 静态分发**（B 档第一片，切片推进）
+
+### 一、能力（本片**只做静态分发**，`dyn`/vtable 留下一片）
+
+```z
+interface Shape { fn area(self: &Self) -> i64; }
+struct Point { x: i64
+    y: i64 }
+impl Shape for Point { fn area(self: &Point) -> i64 { return self.x * self.y; } }
+var p = Point { x: 3, y: 4 };
+io.print_int(p.area());      // **两通道逐字节一致：12**
+```
+
+**改法**：解析 `interface` 声明（登记方法签名）+ `impl <Iface> for <Type> { … }` 把块内方法**当成普通方法登记**
+（接收者 = `<Type>`）⇒ `p.area()` 走**已有的静态方法解析**，不需要新发射逻辑 ✓（`std/selfexpr.z` +427/−7）
+
+### 二、**第一次"大块"尝试的教训（如实记录）**
+
+第一次派 agent 做"完整 dyn 分发"（+1092 行）—— **做完后 `interface` 仍被拒** ✗ 且消息还写成 `interface interface` 重复 ✗
+⇒ **无收益半成品 ⇒ 回退** ✓ 改为**切片推进**（一次一片）⇒ 本片 +427 行**一次成功** ✓
+> **纪律**：B 档特性巨大，**必须切片**（静态分发 → dyn 胖指针 → vtable → 边界），每片独立可验证 ✓
+
+### 三、验收（全部我自己跑；子 agent 第 6 次中途死掉无报告）
+
+| 项 | 结果 |
+|---|---|
+| 静态分发最小复现 | **`12` / `12`** 两通道一致 ✅ |
+| **自举三阶段定点** | **s2 = s3 = 2021440 字节**，逐字节相同 ✅ |
+| **自举验证** | **identical 126 / differs 0 / skipped 1** ✅ |
+| **完整门禁** | **384 passed / 0 failed** ✅ |
+| 四份对抗探针 | **1508 条全 PASS** ✅ |
+| `fmt` / `docs` / `fib` | **OK (420)** / **PASS** / **PASS (22 条)** ✅ |
+| 边界 | `dyn_dispatch.z` / `generic_interfaces.z` 仍具名拒绝（它们要 `dyn`，不在本片 ✓）|
+
+### 四、下一步
+
+B 档第 2 片：**`dyn` 胖指针 + vtable 调用**（`let d: dyn Shape = &p; d.area();`）⇒ 解锁 `dyn_dispatch` / `generic_interfaces` / `generics_explicit`

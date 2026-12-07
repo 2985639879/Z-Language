@@ -3403,7 +3403,8 @@ fn fe_kw_word(src: str, pos: usize, kw: str) -> bool {
 /// `refused-unnamed`（计进缺陷），本轮据此把它们全部改成点名的 E0901。
 ///
 /// 判据（都在源码文本上扫，跳过注释/字符串/字符字面量，所以注释里写 `interface` 不算）：
-///   * `interface` / `impl` —— trait object、`dyn` 分发的声明；
+///   * `interface I<T>` / `impl<T>` / `impl I<T> for S` —— **泛型** interface / impl
+///     （非泛型的 `interface I` + `impl I for S` 已由静态分发切片支持）；
 ///   * `shared` / `class` —— `shared class` 与 class 语法；
 ///   * `dyn` —— 类型位置上的 `dyn Shape`；
 ///   * `struct N<` / `enum N<` / `fn n<` —— 泛型声明与泛型函数（含 `<T: Bound>` 约束形态）；
@@ -3417,8 +3418,29 @@ fn fe_unsupported_at(src: str) -> usize {
             pos = nz;
             continue;
         }
+        // `interface` / `impl` 的**非泛型**形态已经支持（interface 只登记方法名、impl 块的
+        // 方法搬成普通方法）；泛型形态仍要单态化，本后端不做，必须具名拒绝。
         if (fe_kw_word(src, pos, "interface") or fe_kw_word(src, pos, "impl")) {
-            return pos;
+            let is_iface = fe_kw_word(src, pos, "interface");
+            var q = pos + 9;
+            if (not is_iface) {
+                q = pos + 4;
+            }
+            while (q < n and fe_is_space_byte(src[q])) {
+                q += 1;
+            }
+            if (q < n and src[q] == 60) {
+                return pos; // `impl<T>` / `interface <T>`（非法形态，也是泛型）
+            }
+            if (q < n and sc_tk_start(src, q)) {
+                q = sx_scan_ident(src, q);
+                while (q < n and fe_is_space_byte(src[q])) {
+                    q += 1;
+                }
+                if (q < n and src[q] == 60) {
+                    return pos; // `interface I<T>` / `impl I<T> for S`
+                }
+            }
         }
         // `extern fn NAME(…)`（外部/FFI 声明）：本后端没有外部符号表、也不会链 libc/Win32，
         // 所以只能点名拒绝。以前它落到 `calc: no output produced` —— **零诊断**
@@ -3907,7 +3929,7 @@ fn fe_unsupported_what(src: str, at: usize) -> str {
         return " `extern fn` 声明（外部 / FFI 符号）：--cc=self 没有外部符号表，也不会链接 libc/Win32 —— `z build --cc=self` 只产出**自包含**可执行文件（系统调用直连）。请改成用 `std.io`/`std.text` 等内置面，或用参考后端（`z build`）编译 FFI 程序";
     }
     if (fe_kw_word(src, at, "interface") or fe_kw_word(src, at, "impl")) {
-        return " interface / impl 声明（trait object、`dyn` 动态分发）：--cc=self 不支持接口与 impl 块，调用点是静态派发的普通函数调用";
+        return " 泛型 interface / impl（`interface I<T>` / `impl<T>` / `impl I<T> for S`）：--cc=self 的静态分发切片只接受**非泛型** interface 与 impl；泛型实例化属于阶段 3（`dyn` 动态分发同样不在本片，非泛型写法请直接用 `p.m()` 静态调用）";
     }
     if (fe_kw_word(src, at, "shared")) {
         return " `shared` 声明（`shared class` / 共享所有权类型）：--cc=self 不支持共享所有权与引用计数";
@@ -36765,15 +36787,155 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
 // 方法；`op: fn(i32) -> i32` 这种函数指针字段类型紧跟 `(`，不属于这里（那条路本来就在
 // 形参扫描处显式拒绝）。
 //
-// 边界（如实）：`impl … for …` 块里的方法**不搬**（那是 dyn 分发的领域，本切片不支持，
-// 顶层循环照旧拒绝 `impl`）；`shared class` 同理。搬运只做"整段移动"，**不改一个字节**，
-// 所以方法体里的任何语法都与它作为自由函数时逐字节相同。
+// 静态分发切片（M3-301）：`interface I { fn m(self: &Self) -> T; }` 只登记方法名并整段跳过；
+// `impl I for S { fn m(self: &S) … { … } }` 的方法走**同一套**搬运通道（接收者 = S），
+// 所以 `p.m()` 复用既有的静态方法解析，不新增发射逻辑。`dyn` / vtable 仍由预扫描具名拒绝。
+// 搬运只做"整段移动"，**不改一个字节**，所以方法体里的任何语法都与它作为自由函数时逐字节相同。
 // ---------------------------------------------------------------------------
 
 /// 一次编译最多搬运多少个结构体方法（超出即显式 E0901，**绝不**静默丢方法）。
 const FE_MAX_METHODS: usize = 16;
 /// 顶层自由函数名登记上限（只用于"方法名 vs 自由函数名"的重名检查）。
 const FE_MAX_FNAMES: usize = 1024;
+
+/// **静态分发切片**：一次编译最多接受多少个 `interface` 声明。
+const FE_MAX_IFACES: usize = 8;
+/// 所有 `interface` 声明的方法名总数上限（本片只登记名字/签名位置）。
+const FE_MAX_IMETHS: usize = 32;
+/// `impl <Iface> for <Type> { … }` 块个数上限。
+const FE_MAX_IMPLS: usize = 8;
+/// interface / impl 的元数据表（堆上；每个条目一个 usize）。
+/// 本片只做**静态分发**：interface 只登记方法名，impl 块里的方法按既有
+/// "整段搬到顶层"通道登记，不引入第二套发射路径，也没有 vtable。
+const MX_IF_O: usize = 0; // interface 名字 off [FE_MAX_IFACES]
+const MX_IF_L: usize = 8; // interface 名字 len [FE_MAX_IFACES]
+const MX_IF_M0: usize = 16; // interface 的第一个方法在名字表里的下标 [FE_MAX_IFACES]
+const MX_IF_MN: usize = 24; // interface 的方法个数 [FE_MAX_IFACES]
+const MX_IM_O: usize = 32; // interface 方法名 off [FE_MAX_IMETHS]
+const MX_IM_L: usize = 64; // interface 方法名 len [FE_MAX_IMETHS]
+const MX_IMPL_IO: usize = 96; // impl 的 interface 名字 off [FE_MAX_IMPLS]
+const MX_IMPL_IL: usize = 104; // impl 的 interface 名字 len [FE_MAX_IMPLS]
+const MX_IMPL_TO: usize = 112; // impl 的类型名 off [FE_MAX_IMPLS]
+const MX_IMPL_TL: usize = 120; // impl 的类型名 len [FE_MAX_IMPLS]
+const MX_METH_IMPL: usize = 128; // 被搬方法 → impl 下标+1（0 = struct 方法） [FE_MAX_METHODS]
+const MX_RM0: usize = 144; // 要从源码里整段删掉的声明起点 [16]
+const MX_RM1: usize = 160; // 同上，终点（`}` 之后） [16]
+const MX_SIZE: usize = 176;
+
+/// `no` 前面（只隔空白）是不是 `pub`；是就返回 `pub` 的偏移，让整段声明一起删。
+/// 顶层 `pub impl I for T` / `pub interface I` 的 `pub` 不属于任何块，必须一起跳过。
+fn fe_mx_pub_start(src: str, no: usize) -> usize {
+    var p = no;
+    while (p > 0 and fe_is_space_byte(src[p - 1])) {
+        p -= 1;
+    }
+    if (p >= 3) {
+        let q = p - 3;
+        if (fe_kw_word(src, q, "pub")) {
+            return q;
+        }
+    }
+    return no;
+}
+
+/// 按名字查 interface 下标；找不到返回 usize_max()。
+fn fe_mx_find_iface(src: str, mt: [*]usize, nif: usize, o: usize, l: usize) -> usize {
+    var i: usize = 0;
+    while (i < nif) {
+        if (*(mt + MX_IF_L + i) == l and str_eq_at(src, *(mt + MX_IF_O + i), o, l)) {
+            return i;
+        }
+        i += 1;
+    }
+    return usize_max();
+}
+
+/// interface `ifi` 的方法表里有没有名字 `o`/`l`。
+fn fe_mx_iface_has(src: str, mt: [*]usize, ifi: usize, o: usize, l: usize) -> bool {
+    let st = *(mt + MX_IF_M0 + ifi);
+    let cnt = *(mt + MX_IF_MN + ifi);
+    var j: usize = 0;
+    while (j < cnt) {
+        if (*(mt + MX_IM_L + st + j) == l and str_eq_at(src, *(mt + MX_IM_O + st + j), o, l)) {
+            return true;
+        }
+        j += 1;
+    }
+    return false;
+}
+
+/// 扫一个 `interface` 体（`body_open` 指向 `{`），把**深度 1** 的 `fn NAME` 方法名登记进
+/// `mt` 的 `MX_IM_*` 区（只登记名字；签名里的 `self: &Self` 由这里整段跳过，不做 dyn）。
+/// 返回体闭合 `}` **之后**的位置；认不出/预算满 → usize_max()（调用方**具名拒绝**）。
+fn fe_mx_iface_body(src: str, body_open: usize, mt: [*]usize, nmeth: *mut usize, full: *mut bool) -> usize {
+    var i = body_open + 1;
+    var depth: usize = 1;
+    while (i < @len(src)) {
+        let nz = fe_mx_noise(src, i);
+        if (nz != i) {
+            i = nz;
+            continue;
+        }
+        let ch = src[i];
+        if (ch == 123) {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (ch == 125) {
+            depth -= 1;
+            i += 1;
+            if (depth == 0) {
+                return i;
+            }
+            continue;
+        }
+        if (sc_tk_start(src, i)) {
+            let no = i;
+            let na = sx_scan_ident(src, i);
+            let nl = na - no;
+            if (depth == 1 and nl == 2 and fe_ident_is(src, no, nl, "fn")) {
+                var q = na;
+                ce_skip_ws(src, &mut q);
+                if (sc_tk_start(src, q)) {
+                    let mo = q;
+                    let ma = sx_scan_ident(src, q);
+                    let ml = ma - mo;
+                    if (*nmeth >= FE_MAX_IMETHS) {
+                        *full = true;
+                        return usize_max();
+                    }
+                    * (mt + MX_IM_O + *nmeth) = mo;
+                    * (mt + MX_IM_L + *nmeth) = ml;
+                    * nmeth += 1;
+                    // 方法签名到 `;` 为止；若签名后直接是 `}` 就停在那里交给外层配对。
+                    var s = ma;
+                    while (s < @len(src)) {
+                        let ns = fe_mx_noise(src, s);
+                        if (ns != s) {
+                            s = ns;
+                            continue;
+                        }
+                        if (src[s] == 59) {
+                            s += 1;
+                            break;
+                        }
+                        if (src[s] == 125) {
+                            break;
+                        }
+                        s += 1;
+                    }
+                    i = s;
+                    continue;
+                }
+            }
+            i = na;
+            continue;
+        }
+        i += 1;
+    }
+    return usize_max();
+}
 
 /// 结构扫描的噪声跳过：在 `ce_skip_noise_at`（字符串 / 行注释 / 可嵌套块注释）之上补
 /// **字符字面量**。扫描只关心花括号配对，而 `'{'` 里的花括号不是结构 —— 不跳过它就会把
@@ -41270,7 +41432,24 @@ fn fe_desugar_methods(src: str, ok: *mut bool) -> str {
     var fnl: [*]usize = fnl_raw as [*]usize;
     var nf: usize = 0;
     var full = false;
+    // interface / impl 元数据表（堆；帧里放不下）。只有出现 interface/impl 时才写。
+    var mt_raw = mem.heap_alloc(MX_SIZE * 8) catch |e| {
+        *ok = false;
+        return "";
+    };
+    let mt: [*]usize = mt_raw as [*]usize;
+    var nif: usize = 0; // interface 声明数
+    var nim: usize = 0; // interface 方法名总数
+    var nimp: usize = 0; // impl 块数
+    var nrm: usize = 0; // 要整段删除的 interface/impl 声明数
+    // 被搬方法默认都是 struct 方法（impl 方法在下面逐块标成 impl 下标+1）。
+    var mz: usize = 0;
+    while (mz < FE_MAX_METHODS) {
+        *(mt + MX_METH_IMPL + mz) = 0;
+        mz += 1;
+    }
     // 1) 顶层预扫描：自由函数名（重名检查）+ 各 struct 体的方法段
+    //    + interface 声明（只登记方法名，整段删除）+ impl 块（方法走同一搬运通道，整段删除）
     var i: usize = 0;
     while (i < @len(src)) {
         let nz = fe_mx_noise(src, i);
@@ -41284,6 +41463,8 @@ fn fe_desugar_methods(src: str, ok: *mut bool) -> str {
             let nl = na - no;
             let is_struct = nl == 6 and fe_ident_is(src, no, nl, "struct");
             let is_fn = nl == 2 and fe_ident_is(src, no, nl, "fn");
+            let is_iface = nl == 9 and fe_ident_is(src, no, nl, "interface");
+            let is_impl = nl == 4 and fe_ident_is(src, no, nl, "impl");
             if (is_fn) {
                 var q = na;
                 ce_skip_ws(src, &mut q);
@@ -41346,13 +41527,242 @@ fn fe_desugar_methods(src: str, ok: *mut bool) -> str {
                 i = e;
                 continue;
             }
+            if (is_iface) {
+                // `interface I { fn m(self: &Self) -> T; … }`：只登记方法名，整段删除。
+                let d0 = fe_mx_pub_start(src, no);
+                var q = na;
+                ce_skip_ws(src, &mut q);
+                if (q >= @len(src) or not sc_tk_start(src, q)) {
+                    fe_diag("selfexpr", "error[E0901]: `interface` 声明缺少名字", src, no, nl, "");
+                    * ok = false;
+                    return "";
+                }
+                let ino = q;
+                let ina = sx_scan_ident(src, q);
+                let inl = ina - ino;
+                var b = ina;
+                while (b < @len(src) and src[b] != 123 and src[b] != 59) {
+                    let nb = fe_mx_noise(src, b);
+                    if (nb != b) {
+                        b = nb;
+                        continue;
+                    }
+                    if (src[b] == 60) {
+                        fe_diag("selfexpr", "error[E0901]: 泛型 interface `", src, ino, inl,
+                            "`：--cc=self 的静态分发切片只接受非泛型 interface（泛型实例化属于阶段 3）");
+                        * ok = false;
+                        return "";
+                    }
+                    b += 1;
+                }
+                if (b >= @len(src) or src[b] != 123) {
+                    fe_diag("selfexpr", "error[E0901]: `interface` 声明缺少 `{` 体", src, no, nl, "");
+                    * ok = false;
+                    return "";
+                }
+                if (nif >= FE_MAX_IFACES) {
+                    fe_diag("selfexpr",
+                        "error[E0901]: interface 声明数超出 --cc=self 的预算 FE_MAX_IFACES（=8）：这是本后端的定宽表，不是语言限制；把 interface 拆到多个模块，或减少声明数",
+                        src, ino, inl, "");
+                    * ok = false;
+                    return "";
+                }
+                let ifi = nif;
+                nif += 1;
+                * (mt + MX_IF_O + ifi) = ino;
+                * (mt + MX_IF_L + ifi) = inl;
+                * (mt + MX_IF_M0 + ifi) = nim;
+                let mstart = nim;
+                let iend = fe_mx_iface_body(src, b, mt, &mut nim, &mut full);
+                if (full) {
+                    fe_diag("selfexpr",
+                        "error[E0901]: interface 方法名总数超出 --cc=self 的预算 FE_MAX_IMETHS（=32）：这是本后端的定宽表，不是语言限制；把 interface 拆小，或减少方法数",
+                        src, ino, inl, "");
+                    * ok = false;
+                    return "";
+                }
+                if (iend == usize_max()) {
+                    *ok = false; // 括号不配对：交给下游拒绝
+                    return "";
+                }
+                * (mt + MX_IF_MN + ifi) = nim - mstart;
+                * (mt + MX_RM0 + nrm) = d0;
+                * (mt + MX_RM1 + nrm) = iend;
+                nrm += 1;
+                i = iend;
+                continue;
+            }
+            if (is_impl) {
+                // `impl I for S { fn m(self: &S) … { … } }`：方法走与 struct 方法**同一条**
+                // 搬运通道（接收者 = S），块本身整段删除；方法名/缺方法/重复 impl 下面校验。
+                let d0 = fe_mx_pub_start(src, no);
+                var q = na;
+                ce_skip_ws(src, &mut q);
+                if (q < @len(src) and src[q] == 60) {
+                    fe_diag("selfexpr",
+                        "error[E0901]: 泛型 impl 块（`impl<T>`）：--cc=self 不做泛型实例化（阶段 3），静态分发切片只接受非泛型 `impl I for S`",
+                        src, no, nl, "");
+                    * ok = false;
+                    return "";
+                }
+                if (q >= @len(src) or not sc_tk_start(src, q)) {
+                    fe_diag("selfexpr", "error[E0901]: `impl` 块缺少 interface 名字", src, no, nl, "");
+                    * ok = false;
+                    return "";
+                }
+                let iio = q;
+                let iia = sx_scan_ident(src, q);
+                let iil = iia - iio;
+                q = iia;
+                ce_skip_ws(src, &mut q);
+                if (not fe_kw_word(src, q, "for")) {
+                    fe_diag("selfexpr", "error[E0901]: `impl` 块期望 `impl <Iface> for <Type>`：",
+                        src, iio, iil, " 之后缺少 `for`");
+                    * ok = false;
+                    return "";
+                }
+                q += 3;
+                ce_skip_ws(src, &mut q);
+                if (q >= @len(src) or not sc_tk_start(src, q)) {
+                    fe_diag("selfexpr", "error[E0901]: `impl … for` 之后缺少类型名", src, no, nl, "");
+                    * ok = false;
+                    return "";
+                }
+                let Ito = q;
+                let Ita = sx_scan_ident(src, q);
+                let Itl = Ita - Ito;
+                var b = Ita;
+                while (b < @len(src) and src[b] != 123 and src[b] != 59) {
+                    let nb = fe_mx_noise(src, b);
+                    if (nb != b) {
+                        b = nb;
+                        continue;
+                    }
+                    if (src[b] == 60) {
+                        fe_diag("selfexpr", "error[E0901]: impl 的类型 `", src, Ito, Itl,
+                            "` 带泛型实参：--cc=self 的静态分发切片只接受非泛型类型（泛型实例化属于阶段 3）");
+                        * ok = false;
+                        return "";
+                    }
+                    b += 1;
+                }
+                if (b >= @len(src) or src[b] != 123) {
+                    fe_diag("selfexpr", "error[E0901]: `impl` 块缺少 `{` 体", src, no, nl, "");
+                    * ok = false;
+                    return "";
+                }
+                if (nimp >= FE_MAX_IMPLS) {
+                    fe_diag("selfexpr",
+                        "error[E0901]: impl 块数超出 --cc=self 的预算 FE_MAX_IMPLS（=8）：这是本后端的定宽表，不是语言限制；把 impl 拆到多个模块，或减少个数",
+                        src, Ito, Itl, "");
+                    * ok = false;
+                    return "";
+                }
+                let ii = nimp;
+                nimp += 1;
+                * (mt + MX_IMPL_IO + ii) = iio;
+                * (mt + MX_IMPL_IL + ii) = iil;
+                * (mt + MX_IMPL_TO + ii) = Ito;
+                * (mt + MX_IMPL_TL + ii) = Itl;
+                let oldnm = nm;
+                let bend = fe_mx_struct_body(src, b, (&mut ms0[0]) as *mut usize, (&mut ms1[0])
+                    as *mut usize, (&mut mno[0]) as *mut usize, (&mut mnl[0]) as *mut usize, &mut nm,
+                    &mut full);
+                if (full) {
+                    fe_diag("selfexpr",
+                        "error[E0901]: 方法数超出 --cc=self 的预算 FE_MAX_METHODS（=16 个方法/次编译）：这是本后端的定宽表，不是语言限制；把方法拆到多个结构体/impl，或减少方法个数",
+                        src, Ito, Itl, "");
+                    * ok = false;
+                    return "";
+                }
+                if (bend == usize_max()) {
+                    *ok = false; // 括号不配对：交给下游拒绝（不搬半个方法）
+                    return "";
+                }
+                var mk = oldnm;
+                while (mk < nm) {
+                    *(mt + MX_METH_IMPL + mk) = ii + 1;
+                    mk += 1;
+                }
+                * (mt + MX_RM0 + nrm) = d0;
+                * (mt + MX_RM1 + nrm) = bend;
+                nrm += 1;
+                i = bend;
+                continue;
+            }
             i = na;
             continue;
         }
         i += 1;
     }
-    if (nm == 0) {
+    if (nm == 0 and nif == 0 and nimp == 0) {
         return src;
+    }
+    // 2) interface / impl 记录校验（**先于**方法重名检查：重复 impl 要报"重复 impl"，
+    //    而不是被"方法同名"抢先）。全部是具名拒绝，绝不静默丢方法。
+    var ii2: usize = 0;
+    while (ii2 < nimp) {
+        // 2.1 同一个类型有不止一个 impl：方法调用按名字+接收者类型静态解析，重复 impl
+        //     会让其中一份方法永远接不到（或接到错的那份）—— 显式拒绝。
+        var jj: usize = 0;
+        while (jj < ii2) {
+            if (*(mt + MX_IMPL_TL + jj) == *(mt + MX_IMPL_TL + ii2) and str_eq_at(src, *(mt +
+                MX_IMPL_TO + jj), *(mt + MX_IMPL_TO + ii2), *(mt + MX_IMPL_TL + ii2))) {
+                fe_diag("selfexpr", "error[E0901]: 重复 impl：类型 `", src, *(mt + MX_IMPL_TO + ii2),
+                    *(mt + MX_IMPL_TL + ii2),
+                    "` 有不止一个 impl 块。--cc=self 把方法搬成**按名字**解析的顶层函数，同一类型的多份 impl 会让调用静默接到错的那一份；本片一个类型只允许一个 impl");
+                * ok = false;
+                return "";
+            }
+            jj += 1;
+        }
+        // 2.2 impl 的 interface 必须在本源码里声明（只做静态分发，不做 trait object）。
+        let ifj = fe_mx_find_iface(src, mt, nif, *(mt + MX_IMPL_IO + ii2), *(mt + MX_IMPL_IL +
+            ii2));
+        if (ifj == usize_max()) {
+            fe_diag("selfexpr", "error[E0901]: impl 引用的 interface `", src, *(mt + MX_IMPL_IO +
+                ii2), *(mt + MX_IMPL_IL + ii2),
+                "` 没有在本源码里声明：--cc=self 的静态分发需要 interface 方法表来校验 impl（本片不做 dyn，也不猜方法表）");
+            * ok = false;
+            return "";
+        }
+        // 2.3 impl 里的每个方法都必须在 interface 的方法表里。
+        var kk: usize = 0;
+        while (kk < nm) {
+            if (*(mt + MX_METH_IMPL + kk) == ii2 + 1 and not fe_mx_iface_has(src, mt, ifj, mno[
+                kk], mnl[kk])) {
+                fe_diag("selfexpr", "error[E0901]: impl 块里的方法 `", src, mno[kk], mnl[kk],
+                    "` 不在 interface 的方法表里：impl 的具体方法名必须与 interface 声明逐字一致（本片不做 dyn，方法调用按名字静态解析）");
+                * ok = false;
+                return "";
+            }
+            kk += 1;
+        }
+        // 2.4 interface 的每个方法都必须在 impl 里有实现（缺方法必须具名拒绝）。
+        let mst = *(mt + MX_IF_M0 + ifj);
+        let mct = *(mt + MX_IF_MN + ifj);
+        var mj: usize = 0;
+        while (mj < mct) {
+            var found = false;
+            var kf: usize = 0;
+            while (kf < nm) {
+                if (*(mt + MX_METH_IMPL + kf) == ii2 + 1 and mnl[kf] == *(mt + MX_IM_L + mst +
+                    mj) and str_eq_at(src, mno[kf], *(mt + MX_IM_O + mst + mj), mnl[kf])) {
+                    found = true;
+                    break;
+                }
+                kf += 1;
+            }
+            if (not found) {
+                fe_diag("selfexpr", "error[E0901]: interface 的方法 `", src, *(mt + MX_IM_O + mst +
+                    mj), *(mt + MX_IM_L + mst + mj),
+                    "` 在 impl 里没有实现：impl 必须实现 interface 的全部方法（本片只做静态分发，但缺方法同样是程序错误）");
+                * ok = false;
+                return "";
+            }
+            mj += 1;
+        }
+        ii2 += 1;
     }
     // 2) 重名检查：方法 vs 方法、方法 vs 顶层自由函数
     var k: usize = 0;
@@ -41405,7 +41815,17 @@ fn fe_desugar_methods(src: str, ok: *mut bool) -> str {
     }
     var a: usize = 0;
     mi = 0;
+    var rmi: usize = 0;
     while (a < @len(src)) {
+        // interface / impl 声明整段删除；删掉的 impl 里被搬走的方法要在 `mi` 上一起跳过。
+        if (rmi < nrm and a == *(mt + MX_RM0 + rmi)) {
+            a = *(mt + MX_RM1 + rmi);
+            rmi += 1;
+            while (mi < nm and *((&mut ms0[0]) as *mut usize + mi) < a) {
+                mi += 1;
+            }
+            continue;
+        }
         if (mi < nm and a == *((&mut ms0[0]) as *mut usize + mi)) {
             a = *((&mut ms1[0]) as *mut usize + mi);
             mi += 1;
