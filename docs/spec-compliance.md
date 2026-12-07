@@ -16123,3 +16123,60 @@ dp.area()  dr.area()                // 动态：12 30
 ### 六、下一步
 
 B 档第 4 片：`dyn` 作形参/返回值 + 多方法 vtable + f64 方法具名拒绝 ⇒ `dyn_dispatch.z` 就应能通 ✓
+
+## 附 678：M3-304（2026-12-08）— **`dyn` 形参/返回值/多方法 vtable/`?dyn`** + **f64 方法 panic 根因修复**；**第 5 个用例解锁**（`dyn_dispatch`），4/16 → **5/16**
+
+### 一、能力（`tests/cases/dyn_dispatch.z` 全部 14 行两通道逐字节一致）
+
+```
+static_point=12  static_rect=10  dyn_point=12  total=12  total_rect=10  returned=12
+optdyn=none  optdyn=some:12  scaled=18  mixed_total=22
+drop_normal:body  drop:1  drop:2  caught:boom
+```
+
+涵盖：**静态分发**、**动态分发**（vtable 按实现不同 ✓）、**`dyn` 作形参**（`fn total(s: dyn Shape)`）、
+**`dyn` 返回值**（`returned=12`）、**`?dyn` 可空**（none/some 两路）、**多方法 vtable**（`scaled=18` 走第二个方法 ✓）、
+**混合累加**、**`defer r.drop()`**（dyn 接收者的 defer 重放 ✓）
+
+### 二、**修好一个既有缺陷（"编过但 panic" ✗）**
+
+**f64 方法在 `dyn`/引用接收者上 panic** ✗ —— 根因是 `fe_range_is_f64` 的**字段判据不接受 `&T` 引用接收者** ⇒
+`self.x * self.y`（x/y 是 f64 字段）被当成**整数 `imul`+`jo`** ⇒ 陷阱 ✗
+⇒ 修复：字段判据接受引用接收者 ⇒ 走 **`mulsd`** ⇒ **静态/动态 f64 方法全部算对**（不再需要拒绝 ✓）
+
+### 三、实现要点（`std/selfexpr.z`，+1117/−104）
+
+- **dyn 元数据布局修正**：`FE_DYN_IMPL_M0` 区 152→256 格（**旧布局 impl≥5 会写穿到相邻区** ✗），新增 `FE_DYN_IMPL_VT`
+- **静态 vtable**：每 impl 一张表，数据段 8 字节对齐、按声明顺序存**绝对地址**；ELF `0x400000+0x78+f_start`、PE `ImageBase+0x1000+f_start` 回填
+- **dyn 形参/返回**：两槽两寄存器 / 两槽返回（rax:rdx）；`?dyn` 三槽（tag+data+vtable）
+- **多方法 vtable**：按声明序号 `[vtable+8*dmi]` 调用；impl 未知时校验该 interface 的**全部 impl** 签名
+- **dyn 实参**：`&结构体局部`/`&mut`/`&T` 引用形参/另一个 dyn；**廉价形状门禁**（否则自举慢 4 倍 ✗）
+
+### 四、验收（**我独立跑的三项**）
+
+| 项 | 结果 |
+|---|---|
+| `dyn_dispatch.z` 14 行 | **逐字节一致** ✅（我独立 cmp）|
+| **自举三阶段定点** | **s2 = s3 = 2102353 字节**，逐字节相同 ✅ |
+| **自举验证** | **identical 126 / differs 0 / skipped 1** ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| **差分** | **identical 172 / differs 0 / refused 12 / refused-unnamed 0** ✅（17 → **12**）|
+| 四份探针 / fmt / docs / fib | 子 agent 在同一源码跑：4×PASS / OK / PASS / PASS(22) ✅ |
+| 自编译耗时 | 3m17s（基线 3m24s，**未回退** ✅）|
+
+### 五、已知边界（都是具名拒绝或已知取舍，如实）
+
+- `dyn` 形参不能落在**第 4 实参寄存器之后**（栈传参位置）→ 具名拒绝 ✗
+- dyn 方法用户形参仅**标量**；聚合/str 形参 → 具名拒绝 ✗
+- `?dyn` **作形参**（跨函数传）仍是既有具名拒绝 ✗
+- dyn 右值仅 `&局部`/`&mut`/`&T` 引用形参/已有 dyn；字段/常量/任意表达式 → 具名拒绝 ✗
+- ⚠️ **取舍**：非法程序（如 `total(42)`，实参非 dyn 形态）会按标量实参发出 —— 参考侧本就拒绝该类程序；为保住"廉价门禁"（否则自举慢 4 倍）未做逐实参签名解析 ⇒ **已知边界，如实记录** ✓
+
+### 六、计数
+
+**16 个 refused：4/16 → 5/16** ✓（`generic_enums` + `generic_aggregates` + `xmod_struct_lit` + `comptime_params` + **`dyn_dispatch`**）
+**差分 refused：17 → 12** ✓
+
+### 七、下一步
+
+B 档剩余：`generic_interfaces` / `generics_explicit`（泛型接口/泛型方法）；并发 3 个（`shared_class`/`concurrency`/`channels`，需要并发运行时）；C 档密码学 7 个
