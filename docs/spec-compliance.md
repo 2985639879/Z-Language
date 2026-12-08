@@ -16236,3 +16236,54 @@ static_dyn_consistent=true  str_static_dyn_consistent=true
 ### 七、下一步
 
 B 档剩余：`generics_explicit`（泛型方法 `fn name<U>` + interface）；并发 3 个（`shared_class`/`concurrency`/`channels`，需要并发运行时）；C 档密码学 7 个
+
+## 附 680：M3-306（2026-12-08）— **泛型方法**（方法自带类型参数）；**第 7 个用例解锁**（`generics_explicit`），6/16 → **7/16**
+
+### 一、能力
+
+```z
+struct Box<T> { value: T
+    fn with<U>(self: &Box<T>, other: U) -> Pair<T, U> {   // **泛型方法**（聚合 T + 方法自己的 U）
+        return Pair { first: self.value, second: other };
+    } }
+fn make<T>() -> ?T { return null; }                        // 无实参泛型
+fn find_max<T: Ordered>(items: []T) -> ?T { … }            // Ordered 约束 + []T 切片
+b.with("x")          // U 由实参推断
+b.with<i64>(5)       // 显式 turbofish
+@sizeOf(dyn Shape)   // dyn 的 sizeOf
+```
+**两通道逐字节一致（11 行）**：
+```
+make_i32=none  make_str=none  explicit_max=9  infer_max=9  box_i32=7
+pair=x 1  with=7 hi  with_explicit=7 5  sizeof_i32=4  sizeof_dyn=16  sizeof_array=64
+```
+
+### 二、实现要点（`std/selfexpr.z`）
+
+- **泛型方法的实例键**：**聚合类型实参 + 方法类型实参**联合；mangling 含**聚合名 + 方法名 + 全部实参** ✓
+  （**最关键**：不同 `U` 的实例必须不同（`with<str>` vs `with<i64>`），否则合并 ⇒ 静默错值 ✗）
+- **`?str` 返回 ABI**：`rax=ptr / rdx=len / r11=tag`，支持 `null` / 非空值 / `if (x) |v|` 解包 ✓
+- 复用已有：turbofish ✓、`Ordered`+`[]T` ✓、显式 struct init（无期望类型上下文）✓、`@sizeOf` ✓
+- **未调用的泛型方法**仍按既有负向契约**具名 E0901 拒绝** ✓（能力边界明确 ✓）
+
+### 三、**`tests/cases/generics_explicit.z` 通过** ✅ ⇒ **7 / 16**
+
+### 四、验收（**我独立跑的三项**）
+
+| 项 | 结果 |
+|---|---|
+| `generics_explicit.z` 11 行 | **逐字节一致** ✅（我独立 cmp）|
+| **自举三阶段定点** | **s2 = s3 = 2154371 字节**，逐字节相同 ✅ |
+| **自举验证** | **identical 126 / differs 0 / skipped 1** ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| **差分** | **identical 174 / differs 0 / refused 10 / refused-unnamed 0** ✅（11 → **10**）|
+| 四份探针 / fmt / docs / fib | 子 agent 在同一源码跑：4×PASS / OK / PASS / PASS(22) ✅ |
+
+### 五、计数
+
+**16 个 refused：6/16 → 7/16** ✓ **差分 refused：11 → 10** ✓
+
+### 六、下一步
+
+B 档剩**并发 3 个**：`shared_class`（21 行）→ `concurrency`（103 行）→ `channels`（216 行）—— 需要**并发运行时**（`shared`/`scope`/`spawn`/channel）
+C 档：密码学 7 个（2325 行）
